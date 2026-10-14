@@ -2812,7 +2812,9 @@ namespace Corpus
 		bool fill = false; float minShare = 0.25f;
 		bool pixel = false; float pixLo = 1.0f, pixHi = 2.5f;
 		bool rolloff = false; float pixLoU = 0.0f, pixHiU = 0.0f; bool pixAll = false;
+		float rollHi = 24.0f, rollFloor = 0.25f;
 		float ownTexture = 0.0f, ownError = 3.0f; bool crossfade = false;
+		bool taste = false;   // D2 / D4 / R-A as deployed; scored where the picture is actually shown
 	};
 	// VP_TEST_CORPUS_SET=fixes: today and the motion fixes (M1 texture
 	// tolerance, M2 two global candidates, M3 regional hold, a wider coarse
@@ -2825,6 +2827,30 @@ namespace Corpus
 		const std::string which = _dupenv_s(&set, &n, "VP_TEST_CORPUS_SET") == 0 && set ? set : "";
 		std::free(set);
 		const bool fixes = which == "fixes";
+		if (which == "d1")
+		{
+			// Planner D1: the damage with R-A and D2/D4 on (as deployed). Each
+			// in-between picture is scored where it is shown: the warp's
+			// effective shift (shift x the strength) against the true frame at
+			// that position; positions never shown are skipped.
+			auto add = [&](const char* name, bool pixel, bool rolloff, float rollHi, float rollFloor)
+			{
+				Variant v{ name, 4.5f, 0.5f, true };
+				v.globalTwo = true; v.regional = true; v.coarseRange = 8; v.consistency = 2.0f;
+				v.textureTol = 0.25f; v.fade = true; v.split = false; v.pixel = pixel; v.pixLo = 3.0f; v.pixHi = 8.0f;
+				v.taste = true; v.rolloff = rolloff; v.rollHi = rollHi; v.rollFloor = rollFloor;
+				variants.push_back(v);
+			};
+			Variant today{ "today (before 2026-10-13), D2/D4/R-A", 3.0f, 0.5f, true };
+			today.taste = true; today.rolloff = true;
+			variants.push_back(today);
+			add("M6 off (block decision), D2/D4/R-A", false, true, 24.0f, 0.25f);
+			add("M6 on (defaults), D2/D4/R-A", true, true, 24.0f, 0.25f);
+			add("M6 on, D2/D4, no R-A", true, false, 24.0f, 0.25f);
+			add("M6 on, R-A floor 0.1", true, true, 24.0f, 0.1f);
+			add("M6 on, R-A hi 16", true, true, 16.0f, 0.25f);
+			return variants;
+		}
 		if (which == "pixmotion")
 		{
 			// M6: a partial weight as a share of the motion (the default) or as
@@ -3174,8 +3200,16 @@ namespace Corpus
 		{
 			s.motionRolloff = true;
 			s.rollLo = 8.0f;
-			s.rollHi = 24.0f;
-			s.rollFloor = 0.25f;
+			s.rollHi = v.rollHi;
+			s.rollFloor = v.rollFloor;
+		}
+		if (v.taste)
+		{
+			// The renderer's D2 / D4 and the fade floor (taste, as deployed).
+			s.motionScaleLo = 0.25f;
+			s.motionScaleHi = 1.5f;
+			s.trustScaleFull = 0.6f;
+			s.fadeFloor = 0.25f;
 		}
 		s.fadeFloor = 1.0f;
 		s.motionScaleHi = 0.0f;   // accuracy only: D2 and D4 off
@@ -3890,9 +3924,28 @@ void RunBetaRealFootage()
 				for (size_t i = 0; i < static_cast<size_t>(blocksX) * blocksY; ++i)
 					trusted += (fieldHalf[i * 4 + 2] & 0x7FFF) >= 0x3800 ? 1 : 0;   // half float >= 0.5
 				const double trustedShare = static_cast<double>(trusted) / (static_cast<double>(blocksX) * blocksY);
+				// D1 (taste on): the strength this pair is shown at.
+				float strength = 1.0f;
+				if (variants[vi].taste)
+				{
+					std::vector<uint16_t> ft(4);
+					d.tex = warp.FrameTrust(); d.ptr = ft.data();
+					Check(pl_tex_download(g, &d), "real: frame trust download");
+					const uint16_t h = ft[1];
+					const int e = (h >> 10) & 31, m = h & 1023;
+					strength = e == 0 ? std::ldexp(static_cast<float>(m), -24) : std::ldexp(1.0f + m / 1024.0f, e - 15);
+				}
 				for (int k = 1; k < clip.spacing; ++k)
 				{
-					const float shift = static_cast<float>(k) / clip.spacing;
+					float shift = static_cast<float>(k) / clip.spacing;
+					if (variants[vi].taste)
+					{
+						// Shown at shift x strength: the true frame k is that
+						// picture when the refresh's shift is k/spacing / strength.
+						if (strength < 1e-3f || shift / strength > 1.0f)
+							continue;   // never shown at this position
+						shift /= strength;
+					}
 					Dejudder::Planes out;
 					Check(warp.Warp(a, shift, out, true), "real: warp: " + warp.LastError());
 					d.tex = out.luma; d.ptr = warped.data();
