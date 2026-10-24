@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 #include <VP-V/modules/input/source_analysis/SubtitleBoxDetector.h>
 #include <VP-V/modules/input/source_analysis/SubtitleOpaqueCardRefinement.h>
+#include <VP-V/modules/input/source_analysis/SubtitleTemporalFill.h>
 #include <vector>
 #include <RendererConfigView.h>
 #include <RendererProfileConfig.h>
@@ -2199,5 +2200,18 @@ public:
         auto first=d.Analyze(Source(f),45,315,1,1);
         auto repeat=d.Analyze(Source(f),45,315,1,1);
         Assert::AreEqual(first.observations,repeat.observations);Assert::IsTrue(f==original);
+    }
+    // Module findings 2026-10-24 item 7: the temporal-fill donor window scales with the source,
+    // identical to the former fixed pixels at 1920x1080.
+    TEST_METHOD(TemporalFillWindowScalesWithTheSource) {
+        Assert::AreEqual(192,SubtitleTemporalFill::SearchMarginX(1920));
+        Assert::AreEqual(120,SubtitleTemporalFill::SearchMarginY(1080));
+        Assert::AreEqual(4,SubtitleTemporalFill::GuardBand(1080));
+        Assert::AreEqual(384,SubtitleTemporalFill::SearchMarginX(3840));
+        Assert::AreEqual(240,SubtitleTemporalFill::SearchMarginY(2160));
+        Assert::AreEqual(8,SubtitleTemporalFill::GuardBand(2160));
+        Assert::AreEqual(72,SubtitleTemporalFill::SearchMarginX(720));
+        Assert::AreEqual(64,SubtitleTemporalFill::SearchMarginY(576));
+        Assert::AreEqual(2,SubtitleTemporalFill::GuardBand(576));
     }
 }; }

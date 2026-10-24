@@ -134,3 +134,12 @@ is identical with and without the flag across gamma and range.
   measured every new raw frame (about 2–3 ms per 4K frame) for predictions nothing read. It now
   returns `LookaheadWantedLocked()`. The renderer already re-reads `WantsPredictions` on every
   `Reconfigure`. Test: `CompensateWithoutLookaheadWantsNoPredictions`.
+- **Subtitle temporal-fill margins (done).** `SubtitleTemporalFill::Matches` searched ±192 / ±120
+  px around the cleanup box with a 4 px guard, whatever the resolution. The window is now a
+  fraction of the picture (`SearchMarginX` / `SearchMarginY` / `GuardBand`). It is identical at
+  1920x1080 and scales elsewhere. The 120 / 32 thresholds are 10-bit code differences, not
+  pixels, and are unchanged. Test: `TemporalFillWindowScalesWithTheSource`.
+  **Hand-off:** the renderer's default `subtitleNearBarDistance = 20` source pixels
+  (LibplaceboVideoRenderer.cpp, `RendererSettings`) has the same problem. Derive it from the source
+  height, e.g. `(20 * height + 540) / 1080` at the point it is applied, or document it as a source
+  pixel count chosen at 1080p.
