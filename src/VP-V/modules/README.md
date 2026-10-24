@@ -28,6 +28,7 @@ The tree mirrors `docs/design/slots.json`. The master component list is
   - `input/source_analysis`: subtitle detection (`SubtitleBoxDetector.*`, bar evidence, look-ahead, opaque-card refinement, temporal fill; forwarders for the three headers the renderer includes).
   - `scaling/geometry`: NLS geometry policy (`NlsGeometryPolicy.*`).
   - `colour/tone_gamut`: libplacebo output policy (`LibplaceboOutputPolicy.*`; forwarder for the header the renderer includes).
+  - `output/calibration_lut/calibration/`: the automatic-calibration code (meter, ArgyllCMS, sessions, patterns; forwarders for the five headers the renderer, `IRenderer.h`, `MainConfigSchema.h` and `RendererCaptureHarnessTests.cpp` include).
 - **Order and moves:** see `src/VP-V/core/README.md`. A module moves only within its zone
   (ADR-0021).
 
