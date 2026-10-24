@@ -1,5 +1,5 @@
 #pragma once
-#include <SubtitleBoxLookahead.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

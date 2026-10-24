@@ -1,6 +1,6 @@
 #include "pch.h"
 #include "CppUnitTest.h"
-#include <SubtitleBoxLookahead.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h>
 #include <SubtitleCutPaste.h>
 #include <SubtitleMeasurementWorker.h>
 #include <future>

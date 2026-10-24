@@ -2,7 +2,7 @@
 // measurement, lookahead and presentation path. stdin: packed BGRA8 frames.
 // Default operation discovers bars from pixels; --diagnostic-bars is explicitly
 // labelled and only isolates spatial detection while investigating a failure.
-#include <SubtitleBoxLookahead.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h>
 #include <SubtitleCutPaste.h>
 #include <chrono>
 #include <cstdio>

@@ -1,6 +1,6 @@
 #pragma once
 #include <AnalysisLumaSource.h>
-#include <SubtitleBoxDetector.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxDetector.h>
 #include <algorithm>
 #include <array>
 #include <cstdlib>

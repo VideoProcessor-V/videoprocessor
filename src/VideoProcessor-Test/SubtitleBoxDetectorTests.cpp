@@ -1,7 +1,7 @@
 ﻿#include "pch.h"
 #include "CppUnitTest.h"
-#include <SubtitleBoxDetector.h>
-#include <SubtitleOpaqueCardRefinement.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxDetector.h>
+#include <VP-V/modules/input/source_analysis/SubtitleOpaqueCardRefinement.h>
 #include <vector>
 #include <RendererConfigView.h>
 #include <RendererProfileConfig.h>

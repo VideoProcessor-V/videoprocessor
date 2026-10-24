@@ -1,6 +1,6 @@
 // Offline replay of the exact production detector. stdin: little-endian P010
 // frames (luma followed by interleaved CbCr, codes in bits 15..6). stdout: CSV. No video decoder needed.
-#include <SubtitleBoxDetector.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxDetector.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>

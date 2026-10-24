@@ -4,8 +4,8 @@
 #include <ActivePictureEvidence.h>
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include <AnalysisFrame.h>
-#include <SubtitleBoxDetector.h>
-#include <SubtitleBoxLookahead.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxDetector.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h>
 #include <SubtitleMeasurementWorker.h>
 #include <VideoFrame.h>
 #include <VideoState.h>

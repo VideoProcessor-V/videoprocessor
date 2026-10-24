@@ -4,17 +4,27 @@
   "unit": "input",
   "order": 40,
   "status": "partial",
-  "code_location": "legacy",
+  "code_location": "partly migrated",
   "live_files": [
+    "src/VP-V/modules/scaling/rebase/KernelInverse.cpp",
+    "src/VP-V/modules/input/source_analysis/SubtitleBoxDetector.cpp",
+    "src/VP-V/modules/input/source_analysis/SubtitleBoxDetector.h",
+    "src/VP-V/modules/input/source_analysis/SubtitleBarEvidence.h",
+    "src/VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h",
+    "src/VP-V/modules/input/source_analysis/SubtitleOpaqueCardRefinement.h",
+    "src/VP-V/modules/input/source_analysis/SubtitleTemporalFill.h",
     "src/VideoProcessor-Lib/SourceResolutionDetector.cpp",
     "src/VideoProcessor-Lib/SourceResolutionDetector.h",
     "src/VideoProcessor-Lib/vprenderer/SourceResolutionMonitor.cpp",
     "src/VideoProcessor-Lib/vprenderer/SourceResolutionMonitor.h",
-    "src/VP-V/modules/scaling/rebase/KernelInverse.cpp",
     "src/VideoProcessor-Lib/ActivePictureAnalyzer.cpp",
     "src/VideoProcessor-Lib/SceneDetector.cpp",
-    "src/VideoProcessor-Lib/SubtitleBoxDetector.cpp",
     "src/VideoProcessor-Lib/AnalysisFrame.cpp"
+  ],
+  "forwarding_headers": [
+    "src/VideoProcessor-Lib/SubtitleBoxDetector.h",
+    "src/VideoProcessor-Lib/SubtitleBoxLookahead.h",
+    "src/VideoProcessor-Lib/SubtitleTemporalFill.h"
   ],
   "components": {
     "files": {

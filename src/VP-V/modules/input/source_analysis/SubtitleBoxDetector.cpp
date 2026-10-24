@@ -1,6 +1,6 @@
 #include "pch.h"
-#include <SubtitleBoxDetector.h>
-#include <SubtitleOpaqueCardRefinement.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxDetector.h>
+#include <VP-V/modules/input/source_analysis/SubtitleOpaqueCardRefinement.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>

@@ -324,12 +324,12 @@
     <ClInclude Include="AnalysisFrame.h" />
     <ClInclude Include="AnalysisDiagnosticTrace.h" />
     <ClInclude Include="AnalysisDiagnosticHooks.h" />
-    <ClInclude Include="SubtitleBoxDetector.h" />
-    <ClInclude Include="SubtitleOpaqueCardRefinement.h" />
-    <ClInclude Include="SubtitleBoxLookahead.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\SubtitleBoxDetector.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\SubtitleOpaqueCardRefinement.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\SubtitleBoxLookahead.h" />
     <ClInclude Include="SubtitleCutPaste.h" />
     <ClInclude Include="SubtitleCutPasteShader.h" />
-    <ClInclude Include="SubtitleBarEvidence.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\SubtitleBarEvidence.h" />
 	<ClInclude Include="ActivePictureAnalyzer.h" />
     <ClInclude Include="ActivePictureEvidence.h" />
     <ClInclude Include="LocalBoundaryDiagnostics.h" />
@@ -460,7 +460,7 @@
 	<ClCompile Include="AnalysisLumaSource.cpp" />
     <ClCompile Include="AnalysisFrame.cpp" />
     <ClCompile Include="AnalysisDiagnosticTrace.cpp" />
-    <ClCompile Include="SubtitleBoxDetector.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\SubtitleBoxDetector.cpp" />
 	<ClCompile Include="ActivePictureAnalyzer.cpp" />
     <ClCompile Include="ActivePictureEvidence.cpp" />
     <ClCompile Include="LocalBoundaryDiagnostics.cpp" />

@@ -1,5 +1,5 @@
 #pragma once
-#include <SubtitleBoxLookahead.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h>
 #include <AnalysisDiagnosticHooks.h>
 #include <condition_variable>
 #include <deque>

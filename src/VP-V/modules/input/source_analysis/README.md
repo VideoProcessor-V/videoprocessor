@@ -56,17 +56,30 @@ Chain tests:
 
 ## Where the code lives (live file list)
 
-Code location: **legacy**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
+Code location: **partly migrated**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
 
+- `src/VP-V/modules/scaling/rebase/KernelInverse.cpp`
+- `src/VP-V/modules/input/source_analysis/SubtitleBoxDetector.cpp`
+- `src/VP-V/modules/input/source_analysis/SubtitleBoxDetector.h`
+- `src/VP-V/modules/input/source_analysis/SubtitleBarEvidence.h`
+- `src/VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h`
+- `src/VP-V/modules/input/source_analysis/SubtitleOpaqueCardRefinement.h`
+- `src/VP-V/modules/input/source_analysis/SubtitleTemporalFill.h`
 - `src/VideoProcessor-Lib/SourceResolutionDetector.cpp`
 - `src/VideoProcessor-Lib/SourceResolutionDetector.h`
 - `src/VideoProcessor-Lib/vprenderer/SourceResolutionMonitor.cpp`
 - `src/VideoProcessor-Lib/vprenderer/SourceResolutionMonitor.h`
-- `src/VP-V/modules/scaling/rebase/KernelInverse.cpp`
 - `src/VideoProcessor-Lib/ActivePictureAnalyzer.cpp`
 - `src/VideoProcessor-Lib/SceneDetector.cpp`
-- `src/VideoProcessor-Lib/SubtitleBoxDetector.cpp`
 - `src/VideoProcessor-Lib/AnalysisFrame.cpp`
+
+Forwarding headers at the legacy path (early migration, removed in M2; they only keep files on active branches building, new code includes the `<VP-V/...>` path):
+
+- `src/VideoProcessor-Lib/SubtitleBoxDetector.h`
+- `src/VideoProcessor-Lib/SubtitleBoxLookahead.h`
+- `src/VideoProcessor-Lib/SubtitleTemporalFill.h`
+
+Migrated so far: subtitle detection (box detector, bar evidence, look-ahead, opaque-card refinement, temporal fill). Scene, active-picture and source-resolution analysis stay at their legacy paths (cross-cutting crop pipeline, srcres latch work). Subtitle placement headers stay with the renderer.
 
 ## Migration directive
 

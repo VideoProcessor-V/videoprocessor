@@ -1,6 +1,6 @@
 #include "pch.h"
 #include "CppUnitTest.h"
-#include <SubtitleOpaqueCardRefinement.h>
+#include <VP-V/modules/input/source_analysis/SubtitleOpaqueCardRefinement.h>
 #include <vector>
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Tests {

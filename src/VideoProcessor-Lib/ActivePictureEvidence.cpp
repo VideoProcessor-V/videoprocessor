@@ -1,8 +1,8 @@
 #include "pch.h"
 
 #include "ActivePictureEvidence.h"
-#include "SubtitleBarEvidence.h"
-#include "SubtitleBoxLookahead.h"
+#include <VP-V/modules/input/source_analysis/SubtitleBarEvidence.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h>
 
 #include <algorithm>
 #include <cmath>

@@ -2,7 +2,7 @@
 #include <vprenderer/SubtitleBarRecovery.h>
 
 #include <ActivePictureEvidence.h>
-#include <SubtitleBoxLookahead.h>
+#include <VP-V/modules/input/source_analysis/SubtitleBoxLookahead.h>
 #include <vprenderer/SubtitleAspectRetention.h>
 #include <ActivePictureDecisionTimeline.h>
 #include <vprenderer/AlphaSourceCropPolicy.h>
