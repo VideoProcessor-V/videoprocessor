@@ -94,3 +94,32 @@ Test: `CrashStateTests::UnlockedInstanceIsNeverKeptAsAFalseCrash`.
 **Optional GUI follow-up (VideoProcessorDlg.cpp, on dv-l8's change list):** show
 `CrashState::Global().InstanceLocked() == false` as a state line, e.g.
 `crash state: unlocked (not kept after a crash)`.
+
+## 6. `diagnostic_allow_full_g22` had no effect (done + hand-off)
+
+**Finding.** `MakePlan` never reads `Request::allowFullG22Experiment` and never sets
+`Plan::strictContract`, so every strict-contract branch in `Finalize` was dead. History: the strict
+Full/pure-2.2 experiment (e8d5d077) was superseded upstream by Bill in 9941b80c. A Full-range
+gamma 2.2 display is now an ordinary display target (`TargetTransfer::GAMMA22` under the standard
+Full/sRGB declaration), and the flag was left behind.
+
+**Done (LibplaceboOutputPolicy, behaviour unchanged).** The dead strict-contract branches are
+removed from `Finalize`. The two fields are documented as "no effect" and "always false". They
+stay only because the renderer still sets and reports them.
+
+Test: `LibplaceboOutputPolicyTests::AllowFullG22ExperimentHasNoEffect`, which checks that the plan
+is identical with and without the flag across gamma and range.
+
+**Hand-off (retire the key):**
+
+- `LibplaceboVideoRenderer.cpp`: stop reading `diagnostic_allow_full_g22` (settings struct, the
+  `readBoolean` / `TryGetDisplayBool` sites, the settings hash) and stop setting
+  `outputRequest.allowFullG22Experiment` / `requestedTransport.allowFullG22Experiment`. Drop
+  `status.strictContract` and the `outputPlan.strictContract` log field.
+- `RendererOutputContractStatus.h`: remove `strictContract`.
+- `ConfigEditorWindow.cpp`: remove the "Full-range 2.2 transport experiment (Bill, diagnostic)"
+  control and the key from its lists.
+- `VideoProcessorDlg.cpp`: remove its `SetKnown(section, "diagnostic_allow_full_g22", ...)`.
+- `RendererConfigView.h` and `ConfigurationApplyPolicy.h`: move the key to the retired-keys list,
+  so old files load silently and Config drops it on save.
+- Then remove `allowFullG22Experiment` and `strictContract` from LibplaceboOutputPolicy.h.

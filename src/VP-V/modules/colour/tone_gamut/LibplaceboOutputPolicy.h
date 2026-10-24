@@ -120,6 +120,12 @@ namespace LibplaceboOutput
 		GammaRequest gamma = GammaRequest::AUTO;
 		PrimariesRequest primaries = PrimariesRequest::REC709;
 		bool allowLimitedG22Experiment = false;
+		// No effect (module findings 2026-10-24 item 6). The strict Full/pure-2.2 experiment it
+		// enabled (e8d5d077) was superseded upstream in 9941b80c: a Full-range gamma 2.2 display
+		// is now an ordinary display target (TargetTransfer::GAMMA22 under the standard Full/sRGB
+		// declaration), so MakePlan never read it and its strict-contract branches were dead
+		// (removed). Kept only because the renderer still sets it from diagnostic_allow_full_g22;
+		// the key's retirement is handed off in docs/design/module-findings-2026-10-24.md.
 		bool allowFullG22Experiment = false;
 		bool vpOwnedPresenter = false;
 	};
@@ -148,6 +154,9 @@ namespace LibplaceboOutput
 		bool useBlit = true;
 		bool valid = true;
 		bool requiresDxgiOverride = false;
+		// Always false (module findings 2026-10-24 item 6: the strict Full/pure-2.2 experiment was
+		// superseded upstream and nothing sets it). Kept because the renderer still reports it
+		// (RendererOutputContractStatus); remove both with the key's retirement.
 		bool strictContract = false;
 		DxgiEncoding desiredEncoding = DxgiEncoding::FULL_G22_P709;
 		TargetTransfer targetTransfer = TargetTransfer::SWAPCHAIN;

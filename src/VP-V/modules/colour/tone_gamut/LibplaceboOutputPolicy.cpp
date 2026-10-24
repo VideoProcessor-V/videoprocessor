@@ -356,15 +356,8 @@ namespace LibplaceboOutput
 		}
 		if (!plan.valid)
 		{
-			result.safeToRender = !plan.strictContract;
+			result.safeToRender = true;   // a rejected request renders on Full/sRGB
 			result.reason = plan.reason;
-			return result;
-		}
-		if (plan.strictContract && !evidence.vpOwnsPresentation)
-		{
-			result.safeToRender = false;
-			result.reason =
-				"the strict calibrated-display contract requires VP-owned presentation";
 			return result;
 		}
 		if (plan.request.primaries == PrimariesRequest::BT2020 &&
@@ -388,7 +381,7 @@ namespace LibplaceboOutput
 
 		if (!evidence.hasSwapchain3)
 		{
-			result.safeToRender = !plan.strictContract;
+			result.safeToRender = true;   // a rejected request renders on Full/sRGB
 			result.reason = "IDXGISwapChain3 is unavailable";
 			return result;
 		}
@@ -403,20 +396,20 @@ namespace LibplaceboOutput
 		}
 		if (!evidence.presentSupportedBeforeSet)
 		{
-			result.safeToRender = !plan.strictContract;
+			result.safeToRender = true;   // a rejected request renders on Full/sRGB
 			result.reason =
 				"the requested studio color space was not advertised for presentation";
 			return result;
 		}
 		if (!evidence.setSucceeded)
 		{
-			result.safeToRender = !plan.strictContract;
+			result.safeToRender = true;   // a rejected request renders on Full/sRGB
 			result.reason = "SetColorSpace1 rejected the requested studio color space";
 			return result;
 		}
 		if (!evidence.presentSupportedAfterSet)
 		{
-			result.safeToRender = !plan.strictContract;
+			result.safeToRender = true;   // a rejected request renders on Full/sRGB
 			result.reason =
 				"the requested studio color space was not present-capable after configuration";
 			return result;
@@ -425,10 +418,7 @@ namespace LibplaceboOutput
 		result.encoding = plan.desiredEncoding;
 		result.targetTransfer = plan.targetTransfer;
 		result.requestedEncodingActive = true;
-		result.reason =
-			plan.strictContract
-				? "DXGI accepted the nominal Full-G22 declaration; pure-2.2 pixel response remains unverified"
-				: "DXGI advertised and accepted the requested color space";
+		result.reason = "DXGI advertised and accepted the requested color space";
 		return result;
 	}
 

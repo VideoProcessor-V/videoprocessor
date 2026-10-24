@@ -555,7 +555,6 @@ namespace Tests
 			request.gamma = GammaRequest::GAMMA22;
 			const Plan plan = MakePlan(request);
 			Assert::IsTrue(plan.valid);
-			Assert::IsFalse(plan.strictContract);
 			Assert::IsFalse(plan.requiresDxgiOverride);
 			Assert::AreEqual(static_cast<int>(DxgiEncoding::FULL_G22_P709),
 				static_cast<int>(plan.desiredEncoding));
@@ -571,6 +570,28 @@ namespace Tests
 				static_cast<int>(actual.targetTransfer));
 		}
 
+		// Module findings 2026-10-24 item 6: diagnostic_allow_full_g22 (allowFullG22Experiment) has no
+		// effect on the plan or its outcome; the strict experiment was superseded upstream.
+		TEST_METHOD(AllowFullG22ExperimentHasNoEffect)
+		{
+			for (GammaRequest gamma : { GammaRequest::AUTO, GammaRequest::GAMMA22, GammaRequest::GAMMA24 })
+				for (RangeRequest range : { RangeRequest::FULL, RangeRequest::LIMITED })
+				{
+					Request off;
+					off.range = range;
+					off.gamma = gamma;
+					Request on = off;
+					on.allowFullG22Experiment = true;
+					const Plan a = MakePlan(off), b = MakePlan(on);
+					Assert::AreEqual(a.valid, b.valid);
+					Assert::AreEqual(a.useBlit, b.useBlit);
+					Assert::AreEqual(a.requiresDxgiOverride, b.requiresDxgiOverride);
+					Assert::AreEqual(static_cast<int>(a.desiredEncoding), static_cast<int>(b.desiredEncoding));
+					Assert::AreEqual(static_cast<int>(a.targetTransfer), static_cast<int>(b.targetTransfer));
+					Assert::AreEqual(a.reason, b.reason);
+				}
+		}
+
 		TEST_METHOD(FullPureG22SeparatesDisplayPixelsFromWindowsRgbDeclaration)
 		{
 			Request request;
@@ -578,7 +599,6 @@ namespace Tests
 			request.gamma = GammaRequest::GAMMA22;
 			const Plan plan = MakePlan(request);
 			Assert::IsTrue(plan.valid);
-			Assert::IsFalse(plan.strictContract);
 			Assert::IsFalse(plan.requiresDxgiOverride);
 			Assert::AreEqual(static_cast<int>(DxgiEncoding::FULL_G22_P709),
 				static_cast<int>(plan.desiredEncoding));
