@@ -123,3 +123,9 @@ is identical with and without the flag across gamma and range.
 - `RendererConfigView.h` and `ConfigurationApplyPolicy.h`: move the key to the retired-keys list,
   so old files load silently and Config drops it on save.
 - Then remove `allowFullG22Experiment` and `strictContract` from LibplaceboOutputPolicy.h.
+
+## 7. Smaller items
+
+- **`.ccss` letter case (done).** `CalibrationController::CreateMeter` matched only ".ccss" and
+  ".CCSS", so ".Ccss" got past the "takes only .ccmx" refusal. Now `IsSpectralSampleFile`, which
+  ignores case. Test: `SpectralSampleFileIsRecognisedInAnyCase`.
