@@ -52,11 +52,18 @@ Chain tests:
 
 ## Where the code lives (live file list)
 
-Code location: **legacy**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
+Code location: **partly migrated**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
 
+- `src/VP-V/modules/colour/tone_gamut/LibplaceboOutputPolicy.cpp`
+- `src/VP-V/modules/colour/tone_gamut/LibplaceboOutputPolicy.h`
 - `src/VideoProcessor-Lib/vprenderer/LibplaceboRenderParameters.cpp`
-- `src/VideoProcessor-Lib/vprenderer/LibplaceboOutputPolicy.cpp`
 - `src/VideoProcessor-Lib/ToneMappingTuning.h`
+
+Forwarding headers at the legacy path (early migration, removed in M2; they only keep files on active branches building, new code includes the `<VP-V/...>` path):
+
+- `src/VideoProcessor-Lib/vprenderer/LibplaceboOutputPolicy.h`
+
+`LibplaceboRenderParameters.cpp` stays (compiled by `VideoProcessor-Test.vcxproj`, changed by active branches); `ToneMappingTuning.h` stays (included by `RendererProfileConfig.h`, changed by dv-l8).
 
 ## Migration directive
 

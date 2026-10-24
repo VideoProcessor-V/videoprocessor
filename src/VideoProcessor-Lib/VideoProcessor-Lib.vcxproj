@@ -340,7 +340,7 @@
     <ClInclude Include="ShaderConfigValidation.h" />
     <ClInclude Include="vprenderer\\AlphaSourceCropPolicy.h" />
     <ClInclude Include="vprenderer\\BufferedPictureExpansion.h" />
-    <ClInclude Include="vprenderer\\LibplaceboOutputPolicy.h" />
+    <ClInclude Include="..\VP-V\modules\colour\tone_gamut\LibplaceboOutputPolicy.h" />
 	<ClInclude Include="vprenderer\\LibplaceboCalibrationLutPolicy.h" />
     <ClInclude Include="vprenderer\\LibplaceboRenderParameters.h" />
     <ClInclude Include="vprenderer\\HdrPeakAnalysisCrop.h" />
@@ -550,7 +550,7 @@
     <ClCompile Include="vprenderer\\AlphaSourceCropPolicy.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
-    <ClCompile Include="vprenderer\\LibplaceboOutputPolicy.cpp">
+    <ClCompile Include="..\VP-V\modules\colour\tone_gamut\LibplaceboOutputPolicy.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="vprenderer\\LibplaceboPluginVideoRenderer.cpp">

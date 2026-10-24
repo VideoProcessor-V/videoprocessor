@@ -4,11 +4,15 @@
   "unit": "colour",
   "order": 170,
   "status": "built",
-  "code_location": "legacy",
+  "code_location": "partly migrated",
   "live_files": [
+    "src/VP-V/modules/colour/tone_gamut/LibplaceboOutputPolicy.cpp",
+    "src/VP-V/modules/colour/tone_gamut/LibplaceboOutputPolicy.h",
     "src/VideoProcessor-Lib/vprenderer/LibplaceboRenderParameters.cpp",
-    "src/VideoProcessor-Lib/vprenderer/LibplaceboOutputPolicy.cpp",
     "src/VideoProcessor-Lib/ToneMappingTuning.h"
+  ],
+  "forwarding_headers": [
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboOutputPolicy.h"
   ],
   "components": {
     "files": {

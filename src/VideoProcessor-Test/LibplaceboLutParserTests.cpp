@@ -7,7 +7,7 @@
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboRenderParameters.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
-#include <vprenderer/LibplaceboOutputPolicy.h>
+#include <VP-V/modules/colour/tone_gamut/LibplaceboOutputPolicy.h>
 #include <vprenderer/AnamorphicPresentation.h>
 #include <vprenderer/NativeStatsOverlayPlacement.h>
 #include <vprenderer/NlsHookRecovery.h>

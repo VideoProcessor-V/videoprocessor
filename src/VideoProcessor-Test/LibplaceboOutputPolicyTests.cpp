@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
-#include <vprenderer/LibplaceboOutputPolicy.h>
+#include <VP-V/modules/colour/tone_gamut/LibplaceboOutputPolicy.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
 #include <ActiveOutputSweepPolicy.h>
 #include <WindowsDisplayDiagnostics.h>
