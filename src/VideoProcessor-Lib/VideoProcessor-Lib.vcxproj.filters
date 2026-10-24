@@ -459,7 +459,7 @@
 	<ClInclude Include="microsoft_directshow\MadVRShaderRuntimeState.h">
 	  <Filter>Header Files\microsoft_directshow</Filter>
 	</ClInclude>
-	<ClInclude Include="NlsGeometryPolicy.h">
+	<ClInclude Include="..\VP-V\modules\scaling\geometry\NlsGeometryPolicy.h">
 	  <Filter>Header Files</Filter>
 	</ClInclude>
   </ItemGroup>
@@ -705,7 +705,7 @@
 	<ClCompile Include="microsoft_directshow\MadVRShaderRuntimeState.cpp">
 	  <Filter>Source Files\microsoft_directshow</Filter>
 	</ClCompile>
-	<ClCompile Include="NlsGeometryPolicy.cpp">
+	<ClCompile Include="..\VP-V\modules\scaling\geometry\NlsGeometryPolicy.cpp">
 	  <Filter>Source Files</Filter>
 	</ClCompile>
   </ItemGroup>

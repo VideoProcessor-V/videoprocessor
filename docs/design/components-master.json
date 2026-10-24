@@ -512,9 +512,10 @@
       "slot": "scaling.geometry",
       "order": 150,
       "status": "built",
-      "code_location": "legacy",
+      "code_location": "partly migrated",
       "live_files": [
-        "src/VideoProcessor-Lib/NlsGeometryPolicy.cpp",
+        "src/VP-V/modules/scaling/geometry/NlsGeometryPolicy.cpp",
+        "src/VP-V/modules/scaling/geometry/NlsGeometryPolicy.h",
         "src/VideoProcessor-Lib/vprenderer/NlsMaskMapping.h",
         "src/VideoProcessor-Lib/vprenderer/NlsHookRecovery.h",
         "src/VideoProcessor-Lib/vprenderer/AnamorphicPresentation.h",

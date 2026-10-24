@@ -55,7 +55,7 @@
 #include <vprenderer/NlsMaskMapping.h>
 #include <led/LedMeasurementHook.h>
 #include <led/LedRawTransfer.h>
-#include <NlsGeometryPolicy.h>
+#include <VP-V/modules/scaling/geometry/NlsGeometryPolicy.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/shaders/custom.h>

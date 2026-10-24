@@ -3,7 +3,7 @@
 #include <ActivePictureTransitionModel.h>
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include <vprenderer/BufferedPictureExpansion.h>
-#include <NlsGeometryPolicy.h>
+#include <VP-V/modules/scaling/geometry/NlsGeometryPolicy.h>
 #include <utility>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;

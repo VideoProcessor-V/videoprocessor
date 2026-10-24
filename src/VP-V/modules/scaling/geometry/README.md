@@ -53,15 +53,18 @@ Chain tests:
 
 ## Where the code lives (live file list)
 
-Code location: **legacy**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
+Code location: **partly migrated**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
 
-- `src/VideoProcessor-Lib/NlsGeometryPolicy.cpp`
+- `src/VP-V/modules/scaling/geometry/NlsGeometryPolicy.cpp`
+- `src/VP-V/modules/scaling/geometry/NlsGeometryPolicy.h`
 - `src/VideoProcessor-Lib/vprenderer/NlsMaskMapping.h`
 - `src/VideoProcessor-Lib/vprenderer/NlsHookRecovery.h`
 - `src/VideoProcessor-Lib/vprenderer/AnamorphicPresentation.h`
 - `src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp`
 - `shaders/NLS.glsl`
 - `shaders/NLSPlus.glsl`
+
+The NLS mask/hook headers, `AnamorphicPresentation.h` and `AlphaSourceCropPolicy.*` stay at their legacy paths for now (renderer and crop-pipeline includers).
 
 ## Migration directive
 

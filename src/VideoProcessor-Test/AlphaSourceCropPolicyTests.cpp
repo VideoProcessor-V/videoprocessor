@@ -10,7 +10,7 @@
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include <vprenderer/AnamorphicPresentation.h>
 #include <vprenderer/EdgeBlanking.h>
-#include <NlsGeometryPolicy.h>
+#include <VP-V/modules/scaling/geometry/NlsGeometryPolicy.h>
 #include <vprenderer/BufferedPictureExpansion.h>
 #include <vprenderer/SubtitleAspectRetention.h>
 
