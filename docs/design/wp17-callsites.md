@@ -168,7 +168,7 @@ Old-to-new paths: `docs/design/migration-path-map.md`.
   applied: `wp17-build7.log`.
 - CPU tests (targeted, per the 2026-10-25 policy; the full filtered suite runs per integration
   group) on d73b2ac0 + patch: area classes, PipelineSkeletonTests, DvSignalL8HoldTests, WP-11's
-  VpStatusAdapterTests/StatusTextTests: 163/163 (TRX `D:\codexideoprocessor\wp17-trx	argeted2` with
+  VpStatusAdapterTests/StatusTextTests: 163/163 (TRX `D:\codex\videoprocessor\wp17-trx\targeted2` with
   LibplaceboPluginProxyTests re-run in `targeted3` after the renderer relink: 16/16).
 - Not run here (GPU / on-screen, list for WP-20): Ctrl+Alt+D bundle with a running renderer (the
   bundle's VP sections: state-history rows from both modules), report thumbnail, a rendered-output
