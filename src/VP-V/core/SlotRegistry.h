@@ -26,6 +26,8 @@ namespace PipelineSlots
 		case Id::ScalingRebase: case Id::RepairDeband: case Id::RepairTextureRestore:
 		case Id::ColourSdrToneShape: case Id::DriveLedMeasure: case Id::DriveLedCompensation:
 		case Id::OutputCalibrationLut: case Id::DriveProjectorControl:
+		// WP-13 (m2-output-callsites.patch): the dither/output glue stages honour their switches.
+		case Id::ColourExtendedRange: case Id::OutputDither: case Id::ScalingOutput:
 			return true;
 		default:
 			return false;
