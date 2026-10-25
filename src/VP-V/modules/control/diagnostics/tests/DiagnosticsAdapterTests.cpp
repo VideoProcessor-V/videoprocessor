@@ -65,6 +65,37 @@ namespace
 			out.swap(g_log);
 			return out;
 		}
+		// Only the lines under test (a background thread of an earlier test may still log).
+		static std::vector<std::string> Take(const char* prefix)
+		{
+			std::vector<std::string> out;
+			for (std::string& line : Take())
+				if (line.compare(0, std::strlen(prefix), prefix) == 0)
+					out.push_back(std::move(line));
+			return out;
+		}
+	};
+
+	// Saves an environment variable (OS and CRT copies) and restores it at scope exit: a GPU run
+	// sets VP_TEST_ADAPTER for the whole test process, later tests must still see it.
+	struct EnvRestore
+	{
+		explicit EnvRestore(const char* name) : name(name)
+		{
+			char value[32768] = {};
+			const DWORD length = GetEnvironmentVariableA(name, value, sizeof(value));
+			wasSet = length > 0 && length < sizeof(value);
+			if (wasSet)
+				saved.assign(value, length);
+		}
+		~EnvRestore()
+		{
+			SetEnvironmentVariableA(name, wasSet ? saved.c_str() : nullptr);
+			_putenv_s(name, wasSet ? saved.c_str() : "");
+		}
+		const char* name;
+		bool wasSet = false;
+		std::string saved;
 	};
 
 	// ---- ring comparison (the stamped qpc is the only field that differs between two runs) ----
@@ -395,6 +426,9 @@ namespace VideoProcessorTest
 			Assert::AreEqual("VP_TEST_SCREENSHOT_DIR", VpDiagnostics::TestFolderVariable(VpDiagnostics::TestFolder::Screenshots));
 			Assert::AreEqual("VP_TEST_SHADER_DIR", VpDiagnostics::TestFolderVariable(VpDiagnostics::TestFolder::Shaders));
 			Assert::AreEqual("VP_TEST_SHADER_CACHE_DIR", VpDiagnostics::TestFolderVariable(VpDiagnostics::TestFolder::ShaderCache));
+			const EnvRestore restoreScreenshots("VP_TEST_SCREENSHOT_DIR");
+			const EnvRestore restoreShaders("VP_TEST_SHADER_DIR");
+			const EnvRestore restoreCache("VP_TEST_SHADER_CACHE_DIR");
 			const std::wstring longValue(1100, L'x');
 			for (const wchar_t* value : { L"", L"C:\\tmp\\vp-test", longValue.c_str() })
 			{
@@ -413,13 +447,11 @@ namespace VideoProcessorTest
 					Assert::AreEqual(oldA, newA);
 				}
 			}
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
-			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
-			SetEnvironmentVariableA("VP_TEST_SHADER_CACHE_DIR", nullptr);
 		}
 
 		TEST_METHOD(TestAdapterUnsetLeavesLibplacebosChoice)
 		{
+			const EnvRestore restore("VP_TEST_ADAPTER");
 			SetEnvironmentVariableA("VP_TEST_ADAPTER", nullptr);
 			_putenv_s("VP_TEST_ADAPTER", "");
 			IDXGIAdapter1* adapter = reinterpret_cast<IDXGIAdapter1*>(1);
@@ -428,7 +460,36 @@ namespace VideoProcessorTest
 			_putenv_s("VP_TEST_ADAPTER", "no GPU has this name 7f3a");
 			VpDiagnostics::TestAdapterFromEnvironment(&adapter);
 			Assert::IsTrue(adapter == nullptr);
-			_putenv_s("VP_TEST_ADAPTER", "");
+		}
+
+		// The match path (DXGI enumeration only, no device): the first adapter's own name selects
+		// it, the choice is logged, and the caller owns one reference.
+		TEST_METHOD(TestAdapterMatchSelectsAndLogs)
+		{
+			IDXGIFactory1* factory = nullptr;
+			if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+				return;
+			IDXGIAdapter1* first = nullptr;
+			DXGI_ADAPTER_DESC1 desc{};
+			const bool any = factory->EnumAdapters1(0, &first) != DXGI_ERROR_NOT_FOUND && first &&
+				SUCCEEDED(first->GetDesc1(&desc));
+			if (first)
+				first->Release();
+			factory->Release();
+			if (!any || !desc.Description[0])
+				return;   // no adapter on this machine: nothing to match
+			const EnvRestore restore("VP_TEST_ADAPTER");
+			_putenv_s("VP_TEST_ADAPTER", std::string(CStringA(desc.Description).GetString()).c_str());
+			LogCapture capture;
+			IDXGIAdapter1* adapter = nullptr;
+			VpDiagnostics::TestAdapterFromEnvironment(&adapter);
+			Assert::IsTrue(adapter != nullptr);
+			DXGI_ADAPTER_DESC1 chosen{};
+			Assert::IsTrue(SUCCEEDED(adapter->GetDesc1(&chosen)));
+			Assert::IsTrue(std::wstring(chosen.Description).find(desc.Description) != std::wstring::npos);
+			adapter->Release();   // the caller's reference
+			const auto lines = LogCapture::Take("libplacebo: VP_TEST_ADAPTER selects ");
+			Assert::AreEqual(size_t(1), lines.size());
 		}
 
 		TEST_METHOD(PresentedRowsAreByteIdentical)
@@ -519,11 +580,11 @@ namespace VideoProcessorTest
 			for (const Step& s : steps)
 				oldOnly.Hold(*scratch, s.why, 1, 1, s.ra, s.open, 1, s.now);
 			oldOnly.Flush();
-			const auto oldLines = LogCapture::Take();
+			const auto oldLines = LogCapture::Take("De-judder: hold");
 			for (const Step& s : steps)
 				newOnly.Hold(*scratch, s.why, 1, 1, s.ra, s.open, 1, s.now);
 			newOnly.log.Flush(newOnly.holds);
-			const auto newLines = LogCapture::Take();
+			const auto newLines = LogCapture::Take("De-judder: hold");
 			Assert::IsTrue(oldLines.size() >= 4, L"the scenario logs lines");
 			Assert::IsTrue(oldLines == newLines, L"hold lines differ");
 		}
@@ -548,10 +609,10 @@ namespace VideoProcessorTest
 			LogCapture::Take();
 			for (const Step& s : steps)
 				OldEntrance(oldInterval, oldAt, s.c, t0 + std::chrono::milliseconds(s.ms));
-			const auto oldLines = LogCapture::Take();
+			const auto oldLines = LogCapture::Take("Entrance ");
 			for (const Step& s : steps)
 				VpDiagnostics::LogEntranceCounters(s.c, newAt, newInterval, t0 + std::chrono::milliseconds(s.ms));
-			const auto newLines = LogCapture::Take();
+			const auto newLines = LogCapture::Take("Entrance ");
 			Assert::IsTrue(oldLines.size() >= 6, L"the scenario logs lines");
 			Assert::IsTrue(oldLines == newLines, L"entrance lines differ");
 			Assert::AreEqual(oldAt, newAt);
@@ -603,7 +664,7 @@ namespace VideoProcessorTest
 			LogCapture::Take();
 			Assert::IsFalse(run.AllowAutomatic(true, "liveness-recovery", 500000));
 			Assert::AreEqual(0, run.AutomaticCount());
-			auto lines = LogCapture::Take();
+			auto lines = LogCapture::Take("Automatic problem report");
 			Assert::AreEqual(size_t(1), lines.size());
 			Assert::AreEqual(std::string("Automatic problem report skipped (a report is being saved): reason=liveness-recovery saved_this_run=0"), lines[0]);
 
@@ -614,7 +675,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1, run.AutomaticCount());
 			LogCapture::Take();
 			Assert::IsFalse(run.AllowAutomatic(true, "reset-failed", 600001));
-			lines = LogCapture::Take();
+			lines = LogCapture::Take("Automatic problem report");
 			Assert::AreEqual(std::string("Automatic problem report skipped (rate limit): reason=reset-failed saved_this_run=1"), lines.at(0));
 
 			Assert::IsTrue(run.TryBegin(700000));
@@ -625,7 +686,7 @@ namespace VideoProcessorTest
 			ok->entries = { "README.md", "manifest.json" };
 			LogCapture::Take();
 			Assert::AreEqual(std::string("saved vp-report-1.zip"), run.Finish(reinterpret_cast<LPARAM>(ok)));
-			lines = LogCapture::Take();
+			lines = LogCapture::Take("Problem report saved");
 			Assert::AreEqual(std::string("Problem report saved: logs\\reports\\vp-report-1.zip bytes=1234 files=2 removed_old=0"), lines.at(0));
 			Assert::IsFalse(run.Busy());
 
@@ -633,6 +694,75 @@ namespace VideoProcessorTest
 			failed->error = "disk full";
 			Assert::AreEqual(std::string("failed (disk full)"), run.Finish(reinterpret_cast<LPARAM>(failed)));
 			Assert::IsTrue(run.WaitForExit(GetTickCount64(), 0), L"no worker: nothing to wait for");
+		}
+
+		// The shared report inputs that moved out of SaveStateReport (verbatim copy of the old
+		// block, no renderer), then a whole run: worker, StateReport::Write, exit wait. The
+		// report goes to %TEMP%, never beside the test host.
+		TEST_METHOD(ReportRunInputsMatchTheOldDialogCodeAndARunWritesABundle)
+		{
+			// Old SaveStateReport (ac49a1de), the parts NewInputs took over, without a renderer.
+			StateReport::Inputs old;
+			old.trigger = "test";
+			old.vpRoot = VpDiagnostics::ExecutableFolder();
+			old.reportsDirectory = old.vpRoot + L"\\logs\\reports";
+			old.binaries.push_back({ "VideoProcessor.exe", old.vpRoot + L"\\VideoProcessor.exe" });
+			for (const bool beta : { false, true })
+			{
+				const std::wstring plugin = OptionalRendererLayout::PluginPath(old.vpRoot, beta);
+				if (GetFileAttributesW(plugin.c_str()) == INVALID_FILE_ATTRIBUTES)
+					continue;
+				std::wstring relative = plugin.size() > old.vpRoot.size() + 1 ?
+					plugin.substr(old.vpRoot.size() + 1) : plugin;
+				std::replace(relative.begin(), relative.end(), L'\\', L'/');
+				old.binaries.push_back({ std::string(CStringA(relative.c_str()).GetString()), plugin });
+			}
+			{
+				std::string live = CrashState::Global().LivePath();
+				const size_t separator = live.find_last_of("\\/");
+				if (separator != std::string::npos)
+					old.crashStateDirectory = VpDiagnostics::WidenAnsi(live.substr(0, separator));
+			}
+			old.configFiles = VpDiagnostics::ReportConfigFiles();
+
+			VpDiagnostics::ReportRun run;
+			Assert::IsTrue(run.TryBegin(GetTickCount64()));
+			auto inputs = run.NewInputs("test", nullptr);
+			Assert::AreEqual(old.trigger, inputs->trigger);
+			Assert::IsTrue(old.vpRoot == inputs->vpRoot);
+			Assert::IsTrue(old.reportsDirectory == inputs->reportsDirectory);
+			Assert::AreEqual(old.binaries.size(), inputs->binaries.size());
+			for (size_t i = 0; i < old.binaries.size(); ++i)
+			{
+				Assert::AreEqual(old.binaries[i].name, inputs->binaries[i].name);
+				Assert::IsTrue(old.binaries[i].path == inputs->binaries[i].path);
+			}
+			Assert::IsFalse(inputs->rendererContributed);
+			Assert::IsTrue(inputs->historyRenderer.empty());
+			Assert::IsTrue(inputs->historyExe.find("\"src\":\"exe\"") != std::string::npos, L"exe rings serialised");
+			Assert::IsTrue(inputs->historyExe.find("state-report") != std::string::npos, L"the request is a decision row");
+			Assert::IsTrue(old.crashStateDirectory == inputs->crashStateDirectory);
+			Assert::IsTrue(old.configFiles == inputs->configFiles);
+
+			run.RequestThumbnail(*inputs, false, nullptr);
+			Assert::IsFalse(inputs->thumbnailEnabled);
+			Assert::IsTrue(inputs->thumbnailNote.empty());
+			VpDiagnostics::ReportRun probe;
+			StateReport::Inputs probeInputs;
+			probe.RequestThumbnail(probeInputs, true, nullptr);
+			Assert::AreEqual(std::string("no active VP Renderer"), probeInputs.thumbnailNote);
+
+			const std::wstring folder = TempFolder(L"vp-wp17-reports");
+			inputs->reportsDirectory = folder;
+			const size_t before = StateReport::ListReports(folder).size();
+			Assert::IsTrue(run.Start(inputs, nullptr, 0));   // no window: the result is dropped
+			Assert::IsTrue(run.WaitForExit(GetTickCount64() + 60000, 60000), L"the worker finishes");
+			const auto reports = StateReport::ListReports(folder);
+			Assert::AreEqual(before + 1, reports.size(), L"one bundle written");
+			for (const std::wstring& report : reports)
+				DeleteFileW((folder + L"\\" + report).c_str());
+			RemoveDirectoryW(folder.c_str());
+			run.End();
 		}
 
 		TEST_METHOD(NewestScreenshotSinceFindsTheThumbnailSource)

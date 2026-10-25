@@ -37,7 +37,7 @@ header although they were written for VP (048b8477); the move leaves it unchange
 
 | Hook point | Before | After |
 |---|---|---|
-| include | `vprenderer/RendererDiagnosticCodes.h` | `VP-V/modules/control/diagnostics/DiagnosticsAdapter.h` (brings the codes) |
+| include | the codes header through its forwarder | `VP-V/modules/control/diagnostics/DiagnosticsAdapter.h` (brings the codes) |
 | env-gated test switch | `ScreenshotDirectory`, `ReadUserShader`, `ShaderCacheTestFolder`: three inline `GetEnvironmentVariable` blocks | `VpDiagnostics::TestFolderOverride(...)` each |
 | env-gated test switch | `VP_TEST_ADAPTER`: 24-line DXGI enumeration in device creation | `VpDiagnostics::TestAdapterFromEnvironment(&testAdapter)` |
 | capture requested | rendered-output capture sidecar: VP's `scene_min_present` / `scene_min_nits` expression inside Bill's JSON chain | `<< VpDiagnostics::DvSceneMinFields{...}` in the same chain (same stream, same locale/precision) |
@@ -110,6 +110,20 @@ Behaviour notes (deliberate, not visible in any output):
 - **WP-8 (S1 entrance)**: if the entrance counters move into S1, pass them to
   `VpDiagnostics::LogEntranceCounters` from there.
 
+## Plan goal items not in this patch
+
+- Render-ahead logs: `LogRenderAhead` stays for WP-7 (above).
+- Crash-state contributions of VP modules: the crash-state keys move with WP-11's GUI status
+  adapter (`RecordCrashState`); the crash state itself is this module (migrated earlier).
+- B3 history-break counter readout: no such counter exists at ac49a1de (B3's downgrades are
+  `Fallbacks engaged` entries and the entrance counters above). Nothing to move; a future counter
+  should be a `VpDiagnostics` row or decision, not host code.
+- The dialog header now includes `DiagnosticsReportRun.h` instead of `StateReport.h` (audit LOW-6:
+  a forward-declared `unique_ptr` member would need constructor/destructor edits in Bill's files for
+  a small compile-time gain; not done).
+- Audit: `D:\codex\videoprocessor\skeleton-notes\audit-feat-wp17-diag.md` (0 HIGH, 3 MED, 8 LOW);
+  fixes in the commit after this file's first version.
+
 ## After feat/dv-l8 merges (DV comparison capture)
 
 feat/dv-l8 keeps `DvCompareCapture::Recorder dvCompare` in `Impl`, calls it at three places and adds
@@ -122,7 +136,9 @@ feat/dv-l8 keeps `DvCompareCapture::Recorder dvCompare` in `Impl`, calls it at t
 2. Host: `VpDiagnostics::RenderedFrameCaptures captures;` replaces `dvCompare`; the constructor
    registers `std::make_unique<DvCompareCaptureSink>(DvCompareCapture::Options::FromEnvironment())`.
 3. The render hook keeps dv-l8's side effect order (`std::exchange(dvTrimsEvaluated, false)` runs
-   only while a capture is enabled):
+   only while a capture is enabled). Register only in the constructor: the capture list is then
+   read-only and needs no lock (each capture locks its own state; one more `Enabled()` lock per
+   rendered frame than dv-l8 while a capture is on, none extra when off beyond `AnyEnabled`):
    ```
    captures.Configure("dv_compare_capture", activeSettings.dvCompareCaptureFolder);
    if (captures.AnyEnabled())
@@ -139,17 +155,19 @@ I will cut this as part of the rebase onto `integ/batch1` once dv-l8 is in it.
 
 ## Forwarding headers (removed in M2 step 0 with their includers)
 
-`src/VideoProcessor-Lib/DiagnosticHistory.h` (`IRenderer.h`, `VideoProcessorDlg.cpp`),
-`src/VideoProcessor-Lib/vprenderer/RendererDiagnosticCodes.h` (`LibplaceboVideoRenderer.cpp`; this
-patch removes that includer), `src/VideoProcessor-Lib/RawCaptureRecorder.h` (`VideoProcessorDlg.cpp`,
-dv-l8's `DvCompareCapture.h`, WP-11's `VpStatusAdapter.h`).
+The three listed in the module's MANIFEST.json `forwarding_headers`: the `DiagnosticHistory.h` forwarder
+(included by `IRenderer.h`, `VideoProcessorDlg.cpp`), the `RendererDiagnosticCodes.h` forwarder
+(`LibplaceboVideoRenderer.cpp`; this patch removes that includer) and the `RawCaptureRecorder.h`
+forwarder (`VideoProcessorDlg.cpp`, dv-l8's `DvCompareCapture.h`, WP-11's `VpStatusAdapter.h`).
+Old-to-new paths: `docs/design/migration-path-map.md`.
 
 ## Verify
 
 - Build (Release x64, slot runner): moves alone: Lib, Test, GUI, VPRenderer clean
   (`D:\codex\videoprocessor\wp17-build1.log`); with the adapter and this patch applied: Test, GUI,
   VPRenderer (+Beta) clean (`wp17-build2.log`).
-- CPU tests: see the branch's report (run after the independent audit, per the owner rule).
+- CPU tests: `DiagnosticsAdapterTests` (+ the moved files' classes) and the filtered CPU suite after
+  the audit fixes; results in the branch's last commit.
 - Not run here (GPU / on-screen, list for WP-20): Ctrl+Alt+D bundle with a running renderer (the
   bundle's VP sections: state-history rows from both modules), report thumbnail, a rendered-output
   capture on DV content (sidecar fields), `VP_TEST_ADAPTER` on the two-GPU laptop.

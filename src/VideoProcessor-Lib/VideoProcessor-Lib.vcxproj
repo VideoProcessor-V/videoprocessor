@@ -246,6 +246,7 @@
     <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticHistory.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticsAdapter.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticsReportRun.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\RendererDiagnosticCodes.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\StateReport.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\StateReportSettings.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\StoreZipWriter.h" />

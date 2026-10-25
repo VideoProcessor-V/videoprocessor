@@ -71,10 +71,10 @@ namespace VpDiagnostics
 	// False when unset, empty or 1024 characters or longer: the caller keeps its normal path.
 	inline bool TestFolderOverride(TestFolder folder, std::wstring& path)
 	{
-		const char* name = TestFolderVariable(folder);
-		const std::wstring wide(name, name + std::strlen(name));
+		const wchar_t* name = folder == TestFolder::Screenshots ? L"VP_TEST_SCREENSHOT_DIR" :
+			folder == TestFolder::Shaders ? L"VP_TEST_SHADER_DIR" : L"VP_TEST_SHADER_CACHE_DIR";
 		wchar_t value[1024] = {};
-		const DWORD length = GetEnvironmentVariableW(wide.c_str(), value, 1024);
+		const DWORD length = GetEnvironmentVariableW(name, value, 1024);
 		if (length == 0 || length >= 1024)
 			return false;
 		path.assign(value, length);
@@ -175,6 +175,9 @@ namespace VpDiagnostics
 	};
 
 	// The renderer's captures: one member in the host, one hook per point.
+	// Threading: Register only while the renderer is constructed (before the render thread
+	// starts); afterwards the list is read-only, so the render thread (OnFrameRendered) and the
+	// GUI/plugin thread (Invoke, Configure) need no lock here. Each capture locks its own state.
 	class RenderedFrameCaptures
 	{
 	public:
@@ -198,12 +201,19 @@ namespace VpDiagnostics
 			return false;
 		}
 
-		// Frame rendered (render thread): only enabled captures see the frame.
-		void OnFrameRendered(const RenderedFrameContext& frame)
+		// Frame rendered (render thread): only enabled captures see the frame. Returns whether any
+		// did. A host whose context has side effects (dv-l8 consumes its trim selection) builds it
+		// only when AnyEnabled() is true.
+		bool OnFrameRendered(const RenderedFrameContext& frame)
 		{
+			bool taken = false;
 			for (const auto& c : captures)
 				if (c->Enabled())
+				{
 					c->OnFrameRendered(frame);
+					taken = true;
+				}
+			return taken;
 		}
 
 		// Capture requested: false when no capture has this command.
