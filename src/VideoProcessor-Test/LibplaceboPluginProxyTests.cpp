@@ -10,8 +10,8 @@
 #include <UnifiedProfileRuntime.h>
 #include "../VideoProcessor-Lib/vprenderer/LibplaceboRendererPluginApi.h"
 #include "../VideoProcessor-Lib/VpBuildIdentity.h"
-#include <VP-V/modules/control/diagnostics/RendererDiagnosticCodes.h>
-#include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
+#include "../VideoProcessor-Lib/vprenderer/RendererDiagnosticCodes.h"
+#include <DiagnosticHistory.h>
 #include <memory>
 #include <sstream>
 #include <string>

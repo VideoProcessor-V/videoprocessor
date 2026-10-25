@@ -22,7 +22,7 @@
 #include <vprenderer/DolbyVisionTunnelUnpackReference.h>
 #include <video_frame_formatter/CR210DolbyVisionTunnelFormatter.h>
 #include "DolbyVisionTunnelSender.h"
-#include <VP-V/modules/control/diagnostics/RawCaptureCorpus.h>
+#include <RawCaptureCorpus.h>
 #include <vprenderer/EarlyUpload.h>
 #include <vprenderer/SourceRebase.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>

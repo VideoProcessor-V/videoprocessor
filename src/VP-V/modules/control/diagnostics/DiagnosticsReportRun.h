@@ -285,6 +285,13 @@ namespace VpDiagnostics
 			catch (const std::exception& exception)
 			{
 				busy.store(false);
+				// No thread: nothing to wait for at exit (audit 2026-10-25; the dialog code it
+				// replaced left the published state "running", so the exit waited its full timeout).
+				{
+					std::lock_guard<std::mutex> lock(state->mutex);
+					state->done = true;
+				}
+				state->doneChanged.notify_all();
 				DebugLog::Log("Problem report could not start: %s", exception.what());
 				return false;
 			}
