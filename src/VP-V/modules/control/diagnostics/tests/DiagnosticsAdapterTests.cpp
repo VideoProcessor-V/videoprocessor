@@ -3,6 +3,7 @@
 
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
+#include <VP-V/modules/input/signal/DvCompareCaptureSink.h>
 
 #include <algorithm>
 #include <cstring>
@@ -763,6 +764,24 @@ namespace VideoProcessorTest
 				DeleteFileW((folder + L"\\" + report).c_str());
 			RemoveDirectoryW(folder.c_str());
 			run.End();
+		}
+
+		// The DV comparison capture through the adapter (feat/dv-l8 wiring): registered under its
+		// command, off without a folder, and its toggle reply is the recorder's own.
+		TEST_METHOD(DvCompareCaptureIsTheRenderersRenderedFrameCapture)
+		{
+			const EnvRestore restore("VP_DV_COMPARE_PATH");
+			SetEnvironmentVariableA("VP_DV_COMPARE_PATH", nullptr);
+			_putenv_s("VP_DV_COMPARE_PATH", "");
+			VpDiagnostics::RenderedFrameCaptures captures = DvCompareCapture::RendererCaptures();
+			Assert::AreEqual(size_t(1), captures.Count());
+			Assert::IsFalse(captures.AnyEnabled(), L"off without VP_DV_COMPARE_PATH or a Config folder");
+			std::string reply;
+			Assert::IsTrue(captures.Invoke(DvCompareCapture::kCommand, reply));
+			DvCompareCapture::Recorder direct{ DvCompareCapture::Options::FromEnvironment() };
+			Assert::AreEqual(direct.Toggle(), reply);
+			VpDiagnostics::RenderedFrameContext frame;
+			Assert::IsFalse(captures.OnFrameRendered(frame), L"a disabled capture takes no frame");
 		}
 
 		TEST_METHOD(NewestScreenshotSinceFindsTheThumbnailSource)

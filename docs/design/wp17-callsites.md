@@ -1,7 +1,8 @@
 # WP-17: VP diagnostics and captures behind one adapter (call sites)
 
 Work package WP-17 of `docs/design/integration-batch-plan.md` (branch `docs/integration-batch-plan`).
-Branch `feat/wp17-diag`, from `chore/early-migrations` ac49a1de. **VP-ONLY** (nothing here is offered
+Branch `feat/wp17-diag`, started from `chore/early-migrations` ac49a1de, **rebased onto `integ/batch1`
+43ebff50** (feat/dv-l8 included). **VP-ONLY** (nothing here is offered
 upstream).
 
 The rule is "host = call sites only": the adapter, the moved files and the tests are committed on
@@ -14,18 +15,20 @@ git apply --check --cached docs/design/wp17-callsites.patch   # passes at the co
 git apply docs/design/wp17-callsites.patch
 ```
 
-Generated against this branch (base files of `chore/early-migrations` ac49a1de plus this branch's
-moves). On a later base use `git apply -3`. Files: `LibplaceboVideoRenderer.cpp`,
+Generated against this branch on `integ/batch1` 43ebff50 (no file the patch touches differs between
+43ebff50 and this branch, so it applies on 43ebff50 as well). On a later base use `git apply -3`. Files: `LibplaceboVideoRenderer.cpp`,
 `VideoProcessorDlg.cpp`, `VideoProcessorDlg.h`. No plugin API change, no new export, no new setting.
 
 ## Commits on the branch
 
 | Commit | What |
 |---|---|
-| d5ab5a9a | M2 move: `DiagnosticHistory.h`, `RendererDiagnosticCodes.h`, `StoreZipWriter.h` -> `src/VP-V/modules/control/diagnostics/` (forwarders at the two old paths Bill's files include) |
-| 8d73eb9f | M2 move: `RawCaptureRecorder.h/.cpp`, `RawCaptureCorpus.h` -> same folder (forwarder for `RawCaptureRecorder.h`) |
-| c4328ba7 | `DiagnosticsAdapter.h` (renderer side), `DiagnosticsReportRun.h` (GUI side), `tests/DiagnosticsAdapterTests.cpp`, README pass, slots/manifest keys |
-| this one | `wp17-callsites.patch` + this file |
+| c6ed2cab | M2 move: `DiagnosticHistory.h`, `RendererDiagnosticCodes.h`, `StoreZipWriter.h` -> `src/VP-V/modules/control/diagnostics/` |
+| 5ee1599b | M2 move: `RawCaptureRecorder.h/.cpp`, `RawCaptureCorpus.h` -> same folder |
+| 2ef4d3b9 | `DiagnosticsAdapter.h` (renderer side), `DiagnosticsReportRun.h` (GUI side), `tests/DiagnosticsAdapterTests.cpp`, README pass, slots/manifest keys |
+| 81500a5b, a8c66d3d | first patch + this file; `docs/design/.gitattributes` keeps `*.patch` LF on checkout |
+| 19e7d414, 7d9ba653 | audit fixes (first auditor and second reader) incl. forwarders for all five moved headers |
+| this one | patch regenerated on 43ebff50 without the entrance hunk; DV comparison capture through the adapter (`DvCompareCaptureSink.h`) |
 
 All moved files are VP's: none exists in `origin/v1.4.02-beta` (`git cat-file -e`), the drift
 guard passes. `RawCaptureRecorder.*` / `RawCaptureCorpus.h` carry a copied "Bill Slack / GPL-3.0-only"
@@ -33,7 +36,7 @@ header although they were written for VP (048b8477); the move leaves it unchange
 
 ## What the patch changes (hook points)
 
-### LibplaceboVideoRenderer.cpp (+56 / -186)
+### LibplaceboVideoRenderer.cpp
 
 | Hook point | Before | After |
 |---|---|---|
@@ -42,13 +45,13 @@ header although they were written for VP (048b8477); the move leaves it unchange
 | env-gated test switch | `VP_TEST_ADAPTER`: 24-line DXGI enumeration in device creation | `VpDiagnostics::TestAdapterFromEnvironment(&testAdapter)` |
 | capture requested | rendered-output capture sidecar: VP's `scene_min_present` / `scene_min_nits` expression inside Bill's JSON chain | `<< VpDiagnostics::DvSceneMinFields{...}` in the same chain (same stream, same locale/precision) |
 | frame rendered | `DejudderHold`: row + decision block, per-reason pending list, 5 s tick, `FlushDejudderHolds` loop; three members | `RecordDejudderHold({...}, diagLastHoldCode)` + `dejudderHoldLog.OnHold(...)`; one member `VpDiagnostics::HoldLog`; `FlushDejudderHolds()` is one line |
-| frame rendered | `LogEntranceCounters`: 17 lines | one call with the counters (the interval stays one per module, as the function-local static was) |
 | frame rendered | presented row: 40-line `FrameRecord` build | `PresentedFacts` fields from the values at hand + `RecordPresented` (flag/latency logic in the adapter) |
 | frame rendered | `RecordRendererFrame` (anonymous namespace) | `using VpDiagnostics::RecordRendererFrame;` (the 12 call sites unchanged) |
 | frame rendered | drift-correction repeat row (11 lines) | `RecordCadenceRepeat(...)` |
 | state report | `WriteDiagnosticHistory` body | `VpDiagnostics::WriteRendererHistory(...)` |
+| capture requested / frame rendered | feat/dv-l8: `DvCompareCapture::Recorder dvCompare` member, `Configure` + `Enabled` + `OnRender` in the render path, `Toggle` in `ToggleDvCompareCapture` | `VpDiagnostics::RenderedFrameCaptures captures = DvCompareCapture::RendererCaptures()`; `captures.Configure(...)`, `if (captures.AnyEnabled()) captures.OnFrameRendered({...})` (the context, which consumes the trim selection, is built only while a capture is on, as before); `captures.Invoke(kCommand, reply)` |
 
-### VideoProcessorDlg.cpp / .h (+15 / -242)
+### VideoProcessorDlg.cpp / .h
 
 | Hook point | Before | After |
 |---|---|---|
@@ -65,7 +68,7 @@ events and the 1 Hz stats row, the crash-state `SetValue` calls (WP-11 moves tho
 
 ### Effect on the patch set against Bill (end-state rule: smaller or no larger)
 
-Host lines: -357 net (renderer -130, dialog/header -227). Our diff against Bill's beta in these
+Host lines: 80 added, 419 removed (net -339) in the three files. Our diff against Bill's beta in these
 files shrinks by the same amount; what remains per hook point is one call.
 
 ## Byte identity
@@ -80,7 +83,10 @@ the replaced host code and compares:
 - presented, renderer (ingest/drop) and cadence-repeat rows: `memcmp` of the ring records;
 - de-judder hold rows and decisions over reason changes and the 5 s interval (stamped `qpc`
   excluded), and the "De-judder: hold" lines including the teardown flush (DebugLog sink);
-- the "Entrance cost" / "Entrance stages" lines over first-run, batch and interval triggers;
+- the "Entrance cost" / "Entrance stages" lines over first-run, batch and interval triggers (the
+  adapter function S1 will call; the host hunk is not in this patch);
+- the DV comparison capture through the adapter: registered under `dv_compare_capture`, off
+  without a folder, toggle reply identical to the recorder's own;
 - the test-switch reads (unset, set, 1024+ characters) for all three folder variables;
 - report run: busy expiry at exactly 120000 ms vs 120001 ms, automatic-report skips (busy: no slot
   spent; rate limit) with their exact log lines, `Finish` texts and log line, thumbnail file search.
@@ -107,8 +113,11 @@ Behaviour notes (deliberate, not visible in any output):
 - **WP-7 / motion-timing**: no overlapping hunk (checked against `motion-timing-callsites.patch`).
   `LogRenderAhead` (the `Render-ahead:` line) stays in the host for WP-7: its ~30 inputs are the
   render-ahead state that WP-7 extracts; the line moves with it.
-- **WP-8 (S1 entrance)**: if the entrance counters move into S1, pass them to
-  `VpDiagnostics::LogEntranceCounters` from there.
+- **WP-8 / feat/m2-entrance (S1 entrance)**: S1 moves `LogEntranceCounters`, its counters and its
+  interval into `src/VP-V/segments/EntranceSegment.cpp` (`Segment::LogCounters`). This patch
+  therefore leaves the host's `LogEntranceCounters` alone; once both are merged, `Segment::LogCounters`
+  calls `VpDiagnostics::LogEntranceCounters(...)` (one VP-side line, done by the m2-entrance agent;
+  `EntranceCounterLinesAreByteIdentical` pins the lines).
 
 ## Plan goal items not in this patch
 
@@ -124,50 +133,42 @@ Behaviour notes (deliberate, not visible in any output):
 - Audit: `D:\codex\videoprocessor\skeleton-notes\audit-feat-wp17-diag.md` (0 HIGH, 3 MED, 8 LOW);
   fixes in the commit after this file's first version.
 
-## After feat/dv-l8 merges (DV comparison capture)
+## DV comparison capture (feat/dv-l8, in integ/batch1)
 
-feat/dv-l8 keeps `DvCompareCapture::Recorder dvCompare` in `Impl`, calls it at three places and adds
-`ToggleDvCompareCapture` (API 43). With this adapter:
+`src/VP-V/modules/input/signal/DvCompareCaptureSink.h` wraps `DvCompareCapture::Recorder` as a
+`VpDiagnostics::RenderedFrameCapture` (same calls, same order, same files) and `RendererCaptures()`
+builds the renderer's capture list at construction (the list is read-only afterwards: no lock; each
+capture locks its own state). Cost while off: one `Configure` (unchanged folder: a compare) and one
+`Enabled()` per rendered frame, as before. With WP-11's generic entry, `ToggleDvCompareCapture` can
+become `InvokeModuleCommand("vp", "dv_compare_capture", reply)` answered by `captures.Invoke` and
+leave the vtable (WP-11 step 3).
 
-1. In `src/VP-V/modules/input/signal/` add a small `DvCompareCaptureSink : VpDiagnostics::RenderedFrameCapture`
-   holding the `Recorder`: `Command()` = `"dv_compare_capture"`, `Configure` -> `Recorder::Configure`,
-   `Enabled` -> `Recorder::Enabled`, `OnFrameRendered(f)` -> `Recorder::OnRender(*f.state, f.rawFrame,
-   f.counter, f.dvMetadata, f.dvTrimsEnabled, f.dvTrims, f.targetNits)`, `Toggle` -> `Recorder::Toggle`.
-2. Host: `VpDiagnostics::RenderedFrameCaptures captures;` replaces `dvCompare`; the constructor
-   registers `std::make_unique<DvCompareCaptureSink>(DvCompareCapture::Options::FromEnvironment())`.
-3. The render hook keeps dv-l8's side effect order (`std::exchange(dvTrimsEvaluated, false)` runs
-   only while a capture is enabled). Register only in the constructor: the capture list is then
-   read-only and needs no lock (each capture locks its own state; one more `Enabled()` lock per
-   rendered frame than dv-l8 while a capture is on, none extra when off beyond `AnyEnabled`):
-   ```
-   captures.Configure("dv_compare_capture", activeSettings.dvCompareCaptureFolder);
-   if (captures.AnyEnabled())
-       captures.OnFrameRendered({ &state, convertedPayload ? convertedPayload->rawFrame.get() : nullptr,
-           videoFrame.GetCounter(), convertedPayload && state.dolbyVisionTunnel ? &convertedPayload->dolby : nullptr,
-           activeSettings.dvTrims, std::exchange(dvTrimsEvaluated, false) ? &dvTrimsSelection : nullptr,
-           dvTrimsTargetNits });
-   ```
-4. `ToggleDvCompareCapture` body -> `captures.Invoke("dv_compare_capture", reply)`; with WP-11's
-   generic entry it is answered by `InvokeModuleCommand("vp", "dv_compare_capture", reply)` and the
-   virtual can leave the vtable (WP-11 step 3).
+## Modularity: diagnostics off = picture and slots unchanged
 
-I will cut this as part of the rebase onto `integ/batch1` once dv-l8 is in it.
+Nothing in the adapter touches a texture, a hook, a render parameter or a slot decision: it records
+ring rows and decisions from values the host already computed, writes log lines, reads test-only
+environment variables where the host read them before, and (only when a capture is switched on)
+copies frames to disk. With the captures off and no `VP_TEST_*` / `VP_RAW_CAPTURE_PATH` /
+`VP_DV_COMPARE_PATH` set, the render path does exactly what it did before. Byte identity of the
+picture is not affected by any hunk; the frozen-reference GPU check is still listed for WP-20.
 
 ## Forwarding headers (removed in M2 step 0 with their includers)
 
-The three listed in the module's MANIFEST.json `forwarding_headers`: the `DiagnosticHistory.h` forwarder
+Five, listed in the module's MANIFEST.json `forwarding_headers`: the `DiagnosticHistory.h` forwarder
 (included by `IRenderer.h`, `VideoProcessorDlg.cpp`), the `RendererDiagnosticCodes.h` forwarder
 (`LibplaceboVideoRenderer.cpp`; this patch removes that includer) and the `RawCaptureRecorder.h`
-forwarder (`VideoProcessorDlg.cpp`, dv-l8's `DvCompareCapture.h`, WP-11's `VpStatusAdapter.h`).
+forwarder (`VideoProcessorDlg.cpp`, WP-11's `VpStatusAdapter.h`; `DvCompareCapture.h` now uses the new
+path), and the `StoreZipWriter.h` / `RawCaptureCorpus.h` forwarders (so Bill's test files keep
+their includes).
 Old-to-new paths: `docs/design/migration-path-map.md`.
 
 ## Verify
 
-- Build (Release x64, slot runner): moves alone: Lib, Test, GUI, VPRenderer clean
-  (`D:\codex\videoprocessor\wp17-build1.log`); with the adapter and this patch applied: Test, GUI,
-  VPRenderer (+Beta) clean (`wp17-build2.log`).
-- CPU tests: `DiagnosticsAdapterTests` (+ the moved files' classes) and the filtered CPU suite after
-  the audit fixes; results in the branch's last commit.
+- Build (Release x64, slot runner): before the rebase, moves alone: Lib, Test, GUI, VPRenderer
+  clean (`D:\codex\videoprocessor\wp17-build1.log`); adapter + patch applied: clean
+  (`wp17-build2.log`, `wp17-build3.log`). On 43ebff50 with this patch applied: `wp17-build4.log`.
+- CPU tests (targeted, per the 2026-10-25 policy; the full filtered suite runs per integration
+  group): see the branch's last commit.
 - Not run here (GPU / on-screen, list for WP-20): Ctrl+Alt+D bundle with a running renderer (the
   bundle's VP sections: state-history rows from both modules), report thumbnail, a rendered-output
   capture on DV content (sidecar fields), `VP_TEST_ADAPTER` on the two-GPU laptop.
