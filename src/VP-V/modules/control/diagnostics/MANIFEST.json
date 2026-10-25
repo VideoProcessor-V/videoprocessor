@@ -11,10 +11,17 @@
     "src/VP-V/modules/control/diagnostics/CrashState.h",
     "src/VP-V/modules/control/diagnostics/StateReport.h",
     "src/VP-V/modules/control/diagnostics/StateReportSettings.h",
+    "src/VP-V/modules/control/diagnostics/DiagnosticHistory.h",
+    "src/VP-V/modules/control/diagnostics/RendererDiagnosticCodes.h",
+    "src/VP-V/modules/control/diagnostics/StoreZipWriter.h",
     "src/VP-V/core/SlotTiming.h",
     "src/VP-V/core/FallbackStatus.h",
     "src/VideoProcessor-GUI/StatsOverlayWindow.cpp",
     "src/VideoProcessor-Lib/DebugLog.h"
+  ],
+  "forwarding_headers": [
+    "src/VideoProcessor-Lib/DiagnosticHistory.h",
+    "src/VideoProcessor-Lib/vprenderer/RendererDiagnosticCodes.h"
   ],
   "components": {
     "files": {
