@@ -661,7 +661,7 @@ void testEveryNewRendererControlReachesVp()
         { "dejudder_pixel_trust_lo", "2", false }, { "dejudder_pixel_trust_hi", "7", false },
         { "dejudder_landing_check", "off", true }, { "dejudder_pixel_trust", "off", true },
         { "dejudder_pulldown", "on", true },
-        { "dv_tunnel_gpu_unpack", "off", true }, { "dv_trims", "off", true },
+        { "dv_tunnel_gpu_unpack", "off", true }, { "dv_trims", "off", true }, { "dv_tone_mapping", "dolby_style", true },
         { "dejudder_verify_share", "0.3", false },
         { "dejudder_verify", "on", true }, { "dejudder_low_res", "search", true },
         { "dejudder_estimate_ahead", "off", true }, { "dejudder_hold_feather_px", "3", false },
@@ -1932,6 +1932,7 @@ void testInheritedButtonsAndReorganisedSections()
     require(inSection("config.vprenderer.native_rgb_ingest", QStringLiteral("fixesUnderTest")), "native RGB left Fixes under test");
     require(inSection("config.vprenderer.dv_tunnel_gpu_unpack", QStringLiteral("fixesUnderTest")), "DV GPU unpack left Fixes under test");
     require(inSection("config.vprenderer.dv_trims", QStringLiteral("fixesUnderTest")), "DV trims left Fixes under test");
+    require(inSection("config.vprenderer.dv_tone_mapping", QStringLiteral("fixesUnderTest")), "DV tone mapping left Fixes under test");
     require(inSection("config.vprenderer.capture_upload", QStringLiteral("fixesUnderTest")), "capture_upload left Fixes under test");
     auto* profiles = requireControl<QListWidget>(window, "config.vprenderer.profiles");
     profiles->setCurrentRow(1);
@@ -9381,7 +9382,7 @@ void testEverySchemaKeyHasAConfigControl()
         { "renderer:pipeline_order", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.pipeline_order); also read from [vprenderer]" },
         { "renderer:pipeline_slots_off", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.pipeline_slots_off); also read from [vprenderer]" },
         { "renderer:calibration_lut_stage", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.calibration_lut_stage); also read from [vprenderer]" },
-        { "renderer:pipeline_entrance_once", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.pipeline_entrance_once); also read from [vprenderer]" },
+        { "renderer:pipeline_entrance_once", "hidden diagnostic/test key (ADR-0024): B3 is the default and the pre-B3 path is retired; no Config control" },
     };
     std::set<std::string> usedAllowList;
     std::vector<std::string> missing;
