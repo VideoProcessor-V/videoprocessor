@@ -1,8 +1,8 @@
 # WP-17: VP diagnostics and captures behind one adapter (call sites)
 
 Work package WP-17 of `docs/design/integration-batch-plan.md` (branch `docs/integration-batch-plan`).
-Branch `feat/wp17-diag`, started from `chore/early-migrations` ac49a1de, **rebased onto `integ/batch1`
-43ebff50** (feat/dv-l8 included). **VP-ONLY** (nothing here is offered
+Branch `feat/wp17-diag`, started from `chore/early-migrations` ac49a1de, **rebased onto `integ-group-c`
+d73b2ac0** (integ/batch1 43ebff50 with feat/dv-l8, plus WP-15, WP-12 and WP-11 applied; plugin API 44). **VP-ONLY** (nothing here is offered
 upstream).
 
 The rule is "host = call sites only": the adapter, the moved files and the tests are committed on
@@ -15,8 +15,8 @@ git apply --check --cached docs/design/wp17-callsites.patch   # passes at the co
 git apply docs/design/wp17-callsites.patch
 ```
 
-Generated against this branch on `integ/batch1` 43ebff50 (no file the patch touches differs between
-43ebff50 and this branch, so it applies on 43ebff50 as well). On a later base use `git apply -3`. Files: `LibplaceboVideoRenderer.cpp`,
+Generated against this branch on `integ-group-c` d73b2ac0 (no file the patch touches differs between
+d73b2ac0 and this branch, so `git apply --check` passes on d73b2ac0 as well). On a later base use `git apply -3`. Files: `LibplaceboVideoRenderer.cpp`,
 `VideoProcessorDlg.cpp`, `VideoProcessorDlg.h`. No plugin API change, no new export, no new setting.
 
 ## Commits on the branch
@@ -28,7 +28,8 @@ Generated against this branch on `integ/batch1` 43ebff50 (no file the patch touc
 | 2ef4d3b9 | `DiagnosticsAdapter.h` (renderer side), `DiagnosticsReportRun.h` (GUI side), `tests/DiagnosticsAdapterTests.cpp`, README pass, slots/manifest keys |
 | 81500a5b, a8c66d3d | first patch + this file; `docs/design/.gitattributes` keeps `*.patch` LF on checkout |
 | 19e7d414, 7d9ba653 | audit fixes (first auditor and second reader) incl. forwarders for all five moved headers |
-| this one | patch regenerated on 43ebff50 without the entrance hunk; DV comparison capture through the adapter (`DvCompareCaptureSink.h`) |
+| (prev.) | patch on 43ebff50 without the entrance hunk; DV comparison capture through the adapter (`DvCompareCaptureSink.h`) |
+| this one | rebased onto d73b2ac0, patch regenerated on top of WP-11/12/15's applied call sites; WP-11's `VpStatusAdapter.h` includes the raw capture recorder by its new path |
 
 All moved files are VP's: none exists in `origin/v1.4.02-beta` (`git cat-file -e`), the drift
 guard passes. `RawCaptureRecorder.*` / `RawCaptureCorpus.h` carry a copied "Bill Slack / GPL-3.0-only"
@@ -104,12 +105,9 @@ Behaviour notes (deliberate, not visible in any output):
 
 ## Conflicts to expect at integration
 
-- **WP-11** (`wp11-callsites.patch`) replaces the renderer-status block in `SaveStateReport` with
-  `VpvGui::AppendBundleSettings(...)`. Its trailing context is the config-file block this patch
-  removes: apply both with `git apply -3`; the result keeps WP-11's line and none of the removed
-  block. WP-11's `VpStatusAdapter.h` includes `<RawCaptureRecorder.h>`: the forwarder keeps it
-  building; switch it to `<VP-V/modules/control/diagnostics/RawCaptureRecorder.h>` when convenient.
-  WP-11 already routes the `state_report` shortcut to `SaveStateReport`; nothing to change.
+- **WP-11 / WP-12 / WP-15**: already applied on d73b2ac0; this patch is generated on top of them
+  (WP-11's `VpvGui::AppendBundleSettings` line in `SaveStateReport` stays; WP-11 routes the
+  `state_report` command to `SaveStateReport`, which calls the adapter).
 - **WP-7 / motion-timing**: no overlapping hunk (checked against `motion-timing-callsites.patch`).
   `LogRenderAhead` (the `Render-ahead:` line) stays in the host for WP-7: its ~30 inputs are the
   render-ahead state that WP-7 extracts; the line moves with it.
@@ -157,7 +155,7 @@ picture is not affected by any hunk; the frozen-reference GPU check is still lis
 Five, listed in the module's MANIFEST.json `forwarding_headers`: the `DiagnosticHistory.h` forwarder
 (included by `IRenderer.h`, `VideoProcessorDlg.cpp`), the `RendererDiagnosticCodes.h` forwarder
 (`LibplaceboVideoRenderer.cpp`; this patch removes that includer) and the `RawCaptureRecorder.h`
-forwarder (`VideoProcessorDlg.cpp`, WP-11's `VpStatusAdapter.h`; `DvCompareCapture.h` now uses the new
+forwarder (`VideoProcessorDlg.cpp`; `DvCompareCapture.h` and `VpStatusAdapter.h` now use the new
 path), and the `StoreZipWriter.h` / `RawCaptureCorpus.h` forwarders (so Bill's test files keep
 their includes).
 Old-to-new paths: `docs/design/migration-path-map.md`.
@@ -166,9 +164,12 @@ Old-to-new paths: `docs/design/migration-path-map.md`.
 
 - Build (Release x64, slot runner): before the rebase, moves alone: Lib, Test, GUI, VPRenderer
   clean (`D:\codex\videoprocessor\wp17-build1.log`); adapter + patch applied: clean
-  (`wp17-build2.log`, `wp17-build3.log`). On 43ebff50 with this patch applied: `wp17-build4.log`.
+  (`wp17-build2.log`, `wp17-build3.log`). On 43ebff50 with the patch applied: clean (`wp17-build5/6.log`). On d73b2ac0 with this patch
+  applied: `wp17-build7.log`.
 - CPU tests (targeted, per the 2026-10-25 policy; the full filtered suite runs per integration
-  group): see the branch's last commit.
+  group) on d73b2ac0 + patch: area classes, PipelineSkeletonTests, DvSignalL8HoldTests, WP-11's
+  VpStatusAdapterTests/StatusTextTests: 163/163 (TRX `D:\codexideoprocessor\wp17-trx	argeted2` with
+  LibplaceboPluginProxyTests re-run in `targeted3` after the renderer relink: 16/16).
 - Not run here (GPU / on-screen, list for WP-20): Ctrl+Alt+D bundle with a running renderer (the
   bundle's VP sections: state-history rows from both modules), report thumbnail, a rendered-output
   capture on DV content (sidecar fields), `VP_TEST_ADAPTER` on the two-GPU laptop.

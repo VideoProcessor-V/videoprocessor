@@ -1,5 +1,5 @@
 diff --git a/src/VideoProcessor-GUI/VideoProcessorDlg.cpp b/src/VideoProcessor-GUI/VideoProcessorDlg.cpp
-index 996c07af..2995de71 100644
+index ff3586b7..66a5659b 100644
 --- a/src/VideoProcessor-GUI/VideoProcessorDlg.cpp
 +++ b/src/VideoProcessor-GUI/VideoProcessorDlg.cpp
 @@ -41,7 +41,7 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
@@ -11,7 +11,7 @@ index 996c07af..2995de71 100644
  #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
  #include <AmbientConfig.h>
  #include <IntentInterpreterSupport.h>
-@@ -8809,22 +8809,8 @@ void CVideoProcessorDlg::ShowStateReportToast(const std::string& value)
+@@ -8820,22 +8820,8 @@ void CVideoProcessorDlg::ShowStateReportToast(const std::string& value)
  
  void CVideoProcessorDlg::MaybeAutoReport(const char* reason)
  {
@@ -36,7 +36,7 @@ index 996c07af..2995de71 100644
  }
  
  void CVideoProcessorDlg::RecordDiagnosticStats(double sourceHz, double displayHz)
-@@ -8860,66 +8846,15 @@ void CVideoProcessorDlg::RecordDiagnosticStats(double sourceHz, double displayHz
+@@ -8871,66 +8857,15 @@ void CVideoProcessorDlg::RecordDiagnosticStats(double sourceHz, double displayHz
  	DiagnosticHistory::Global().RecordStats(record);
  }
  
@@ -106,7 +106,7 @@ index 996c07af..2995de71 100644
  	inputs->buildId = VpBuildIdentity::Id();
  	inputs->commit = VpBuildIdentity::Commit();
  	inputs->version = std::string(CStringA(VERSION_DESCRIBE).GetString()) + " (" +
-@@ -8927,32 +8862,6 @@ void CVideoProcessorDlg::SaveStateReport(const char* trigger)
+@@ -8938,32 +8873,6 @@ void CVideoProcessorDlg::SaveStateReport(const char* trigger)
  	inputs->pluginApi = VP_LIBPLACEBO_PLUGIN_API_VERSION;
  	inputs->rendererName = !m_videoRenderer ? "none" :
  		(m_activeRendererIsDirectShow ? "DirectShow" : "VP Renderer");
@@ -139,9 +139,9 @@ index 996c07af..2995de71 100644
  
  	// Live settings: the effective choices now (values are redacted on write).
  	auto& settings = inputs->liveSettings;
-@@ -9000,131 +8909,19 @@ void CVideoProcessorDlg::SaveStateReport(const char* trigger)
- 			settings.emplace_back("output_mode", std::string(CStringA(text).GetString()));
- 	}
+@@ -8997,131 +8906,19 @@ void CVideoProcessorDlg::SaveStateReport(const char* trigger)
+ 			settings.emplace_back("profile." + selection.first, selection.second);
+ 	VpvGui::AppendBundleSettings(settings, m_videoRenderer.get());   // VP-V (WP-11)
  
 -	// Configuration files VP reads (full paths stay local; the bundle gets names).
 -	{
@@ -277,7 +277,7 @@ index 996c07af..2995de71 100644
  	return 0;
  }
  
-@@ -10566,18 +10363,7 @@ bool CVideoProcessorDlg::WaitForShutdownWorkers(DWORD timeoutMs)
+@@ -10554,18 +10351,7 @@ bool CVideoProcessorDlg::WaitForShutdownWorkers(DWORD timeoutMs)
  	}
  	// Bug hunt 3 (SH11): a problem report being written is finished (its
  	// thumbnail wait cut short), not killed mid-write.
@@ -298,7 +298,7 @@ index 996c07af..2995de71 100644
  	{
  		DebugLog::Log(
 diff --git a/src/VideoProcessor-GUI/VideoProcessorDlg.h b/src/VideoProcessor-GUI/VideoProcessorDlg.h
-index 9f28b439..04496286 100644
+index c73f119f..ed0f5e8f 100644
 --- a/src/VideoProcessor-GUI/VideoProcessorDlg.h
 +++ b/src/VideoProcessor-GUI/VideoProcessorDlg.h
 @@ -29,7 +29,7 @@
@@ -333,10 +333,10 @@ index 9f28b439..04496286 100644
  	std::atomic<uint64_t> m_diagnosticRejectedFrames{ 0 };
  	uint64_t m_diagnosticLastCapturedFrames = 0;
 diff --git a/src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp b/src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp
-index 395b11a0..0c4ead7d 100644
+index dc4dbfb9..3d43c426 100644
 --- a/src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp
 +++ b/src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp
-@@ -60,7 +60,7 @@
+@@ -61,7 +61,7 @@
  #include <vprenderer/GpuDolbyVisionTunnelUnpack.h>
  #include <vprenderer/DolbyVisionTrims.h>
  #include <VP-V/modules/colour/sdr_tone_shape/DvTrimSelection.h>   // feat/dv-l8: the L8 / L2 trim choice
@@ -345,7 +345,7 @@ index 395b11a0..0c4ead7d 100644
  #include <VP-V/modules/input/signal/DvTunnelPolicy.h>            // feat/dv-l8: no plane deband on the tunnel
  #include <vprenderer/EarlyUpload.h>
  #include <vprenderer/DejudderPolicy.h>
-@@ -69,7 +69,7 @@
+@@ -70,7 +70,7 @@
  #include <vprenderer/RenderAheadPolicy.h>
  #include <vprenderer/UploadReuse.h>
  #include <vprenderer/OpenLoopDisplayRate.h>
@@ -354,7 +354,7 @@ index 395b11a0..0c4ead7d 100644
  #include <vprenderer/FrameInterpolator.h>
  #include <vprenderer/GrainPreserve.h>
  #include <vprenderer/OcclusionMaskHook.h>
-@@ -243,11 +243,9 @@ namespace
+@@ -239,11 +239,9 @@ namespace
  		// Tests only: a writable folder when the process lives somewhere
  		// read-only (the test runner in Program Files). Unset: beside the exe.
  		{
@@ -369,7 +369,7 @@ index 395b11a0..0c4ead7d 100644
  		}
  		std::vector<wchar_t> buffer(32768);
  		const DWORD length = GetModuleFileNameW(
-@@ -459,10 +457,9 @@ namespace
+@@ -455,10 +453,9 @@ namespace
  		// runner's executable lives elsewhere). Unset: beside the exe, as always.
  		std::string executablePath = CurrentExecutablePath();
  		{
@@ -383,7 +383,7 @@ index 395b11a0..0c4ead7d 100644
  		}
  		if (!MadVRShaderLoader::ResolveShaderFilename(
  			filename, executablePath, resolvedPath, reason))
-@@ -670,11 +667,10 @@ namespace
+@@ -666,11 +663,10 @@ namespace
  	// the exe, as always.
  	bool ShaderCacheTestFolder(const char* relative, std::string& path)
  	{
@@ -398,7 +398,7 @@ index 395b11a0..0c4ead7d 100644
  		return true;
  	}
  
-@@ -6856,11 +6852,7 @@ struct LibplaceboVideoRenderer::Impl
+@@ -6852,11 +6848,7 @@ struct LibplaceboVideoRenderer::Impl
  	CComPtr<IDXGIOutput> dejudderOutput;
  	IDXGISwapChain* dejudderOutputSwapchain = nullptr;   // identity only, not owned
  	IDXGISwapChain* dejudderOutputFailedSwapchain = nullptr;   // GetContainingOutput failed (identity only)
@@ -411,7 +411,7 @@ index 395b11a0..0c4ead7d 100644
  	double dejudderPredictedVsync = 0.0;   // where the frame after extras should show (s)
  	uint64_t dejudderPredictedGeneration = 0;
  	uint64_t dejudderPredictedSequence = 0;   // the source frame the prediction is for
-@@ -7945,7 +7937,7 @@ struct LibplaceboVideoRenderer::Impl
+@@ -7926,7 +7918,7 @@ struct LibplaceboVideoRenderer::Impl
  	DvTrimSelection::Selection dvTrimsSelection;
  	bool dvTrimsEvaluated = false;
  	double dvTrimsTargetNits = 0.0;
@@ -420,7 +420,7 @@ index 395b11a0..0c4ead7d 100644
  	// feat/dv-l8 task 5: the Dolby-style DV tone mapping (dv_tone_mapping), its status, and the
  	// reference viewing conditions of the last DV picture (for the later CAM16 stage).
  	DvDolbyStyle::ToneSwitch dvToneSwitch;
-@@ -9715,10 +9707,8 @@ struct LibplaceboVideoRenderer::Impl
+@@ -9496,10 +9488,8 @@ struct LibplaceboVideoRenderer::Impl
  				", \"source_max_nits\": " << sourceImage.color.hdr.max_luma <<
  				", \"scene_peak_pq\": " << sourceImage.color.hdr.max_pq_y <<
  				", \"scene_average_pq\": " << sourceImage.color.hdr.avg_pq_y <<
@@ -433,7 +433,7 @@ index 395b11a0..0c4ead7d 100644
  			<< "  \"source_levels\": \"" <<
  				(sourceImage.repr.levels == PL_COLOR_LEVELS_LIMITED ?
  					"limited" : "full") << "\",\n"
-@@ -12006,29 +11996,7 @@ struct LibplaceboVideoRenderer::Impl
+@@ -11757,29 +11747,7 @@ struct LibplaceboVideoRenderer::Impl
  		// (e.g. Intel, the laptop screen's own GPU, for real display timing);
  		// unset = libplacebo's choice, as always.
  		CComPtr<IDXGIAdapter1> testAdapter;
@@ -464,7 +464,7 @@ index 395b11a0..0c4ead7d 100644
  		if (testAdapter)
  			deviceParams.adapter = testAdapter;
  		d3d11 = pl_d3d11_create(log, &deviceParams);
-@@ -17248,57 +17216,20 @@ struct LibplaceboVideoRenderer::Impl
+@@ -16989,57 +16957,20 @@ struct LibplaceboVideoRenderer::Impl
  
  	void DejudderHold(const char* why)
  	{
@@ -529,7 +529,7 @@ index 395b11a0..0c4ead7d 100644
  
  	bool PresentDejudderExtras(const DejudderExtrasFrame& f)
  	{
-@@ -24277,11 +24208,13 @@ struct LibplaceboVideoRenderer::Impl
+@@ -24018,11 +23949,13 @@ struct LibplaceboVideoRenderer::Impl
                  DebugLog::Log("Dolby Vision trims (non-certified): %s", params.c_str());
              }
          }
@@ -544,10 +544,10 @@ index 395b11a0..0c4ead7d 100644
                  convertedPayload && state.dolbyVisionTunnel ? &convertedPayload->dolby : nullptr, activeSettings.dvTrims,
 -                std::exchange(dvTrimsEvaluated, false) ? &dvTrimsSelection : nullptr, dvTrimsTargetNits);
 +                std::exchange(dvTrimsEvaluated, false) ? &dvTrimsSelection : nullptr, dvTrimsTargetNits });
-         // Automatic calibration phase 2 (HDR verify): VP's own tone curve for this
-         // frame's colour mapping, rebuilt only when that changes (a hash per frame).
-         if (target.color.transfer == PL_COLOR_TRC_PQ)
-@@ -25748,48 +25681,37 @@ struct LibplaceboVideoRenderer::Impl
+         // Automatic calibration phase 2 (HDR verify): VP's own tone curve (PQ targets).
+         calibrationHost.NoteToneCurve(renderImage.color, target.color, renderParams.color_map_params);
+         // S2 Dynamic Drive (WP-15 host adapter): gain in, then the LED measurement and compensation
+@@ -25290,48 +25223,37 @@ struct LibplaceboVideoRenderer::Impl
  					presentationTargetTimingKnown = true;
  				}
  			}
@@ -622,7 +622,7 @@ index 395b11a0..0c4ead7d 100644
  			}
  
  			const uint64_t nowTick = GetTickCount64();
-@@ -26375,27 +26297,8 @@ bool LibplaceboVideoRenderer::OnVideoState(VideoStateComPtr& videoState)
+@@ -25909,27 +25831,8 @@ bool LibplaceboVideoRenderer::OnVideoState(VideoStateComPtr& videoState)
  }
  
  
@@ -652,7 +652,7 @@ index 395b11a0..0c4ead7d 100644
  
  void LibplaceboVideoRenderer::OnVideoFrame(VideoFrame& videoFrame)
  {
-@@ -29371,7 +29274,10 @@ bool LibplaceboVideoRenderer::ToggleDvCompareCapture(CString& status)
+@@ -28649,7 +28552,10 @@ bool LibplaceboVideoRenderer::ToggleDvCompareCapture(CString& status)
  	status.Empty();
  	if (!m_impl)
  		return false;
@@ -664,7 +664,7 @@ index 395b11a0..0c4ead7d 100644
  	return true;
  }
  
-@@ -32564,17 +32470,8 @@ void LibplaceboVideoRenderer::RenderLoop()
+@@ -31814,17 +31720,8 @@ void LibplaceboVideoRenderer::RenderLoop()
  					m_sceneCorrectionRepeatCount.load(
  						std::memory_order_relaxed);
  				// Report-a-problem: a drift-correction repeat queued (shown twice).
@@ -684,7 +684,7 @@ index 395b11a0..0c4ead7d 100644
  				{
  					std::lock_guard<std::mutex> renderGuard(
  						m_impl->renderMutex);
-@@ -33075,17 +32972,8 @@ void LibplaceboVideoRenderer::SetAmbientLux(double lux, bool valid, double nowSe
+@@ -32325,17 +32222,8 @@ void LibplaceboVideoRenderer::SetAmbientLux(double lux, bool valid, double nowSe
  bool LibplaceboVideoRenderer::WriteDiagnosticHistory(
  	VpDiagnosticHistorySink sink, void* context, int64_t referenceQpc) const
  {
