@@ -25,7 +25,7 @@
 #include <vprenderer/GpuRgbUnpack.h>
 #include <vprenderer/GpuDolbyVisionTunnelUnpack.h>
 #include <vprenderer/DolbyVisionTunnelUnpackReference.h>
-#include <video_frame_formatter/CR210DolbyVisionTunnelFormatter.h>
+#include <video_frame_formatter/CRGBDolbyVisionTunnelFormatter.h>
 #include "DolbyVisionTunnelSender.h"
 #include <RawCaptureCorpus.h>
 #include <vprenderer/EarlyUpload.h>
