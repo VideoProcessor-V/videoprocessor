@@ -38,6 +38,7 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(len(sweep.variants_down()), 2 * 7 + 2)
         self.assertEqual(len(sweep.variants_up(2, "0.2")), 1 + 1 + 5 * 2 * 2 * 2)   # controls + (direct, route) x grid
         self.assertEqual(len(sweep.variants_up(3, "0.2")), 1 + 2 * 2)
+        self.assertEqual(len(sweep.variants_up(3, "0.2", one_axis=True)), 1 + 2 * 2 + 2 * 4)
         m = sweep.variants_motion("down", "0.2")
         self.assertEqual(len(m), 1 + 3 * 2 * 2)
         self.assertEqual(m[0]["stages"][0][0]["adaptive_motion"], "off")
@@ -61,6 +62,48 @@ class SweepTests(unittest.TestCase):
         self.assertEqual((ctrl[0]["adaptive_upscale"], ctrl[0]["upscaler"], ctrl[1]), ("off", "ewa_lanczossharp", []))
         self.assertEqual(sweep.route_size((1920, 1080)), (3840, 2160))
         self.assertEqual(sweep.route_size((1280, 720)), (2560, 1440))
+
+    def test_one_axis_branches(self):
+        a = self.args()
+        g3 = {g["id"]: g for g in sweep.geometries(a) if g["sweep"] == 3}
+        self.assertEqual({k: g["axis"] for k, g in g3.items()},
+                         {"s3_v_only_2560x1080_2560x1440": "y", "s3_h_only_1920x1440_2560x1440": "x", "s3_anamorphic_2048x1080_2560x1440": None})
+        v = {x["id"]: x for x in sweep.geom_variants(a, g3["s3_h_only_1920x1440_2560x1440"])}
+        s = v["oa_edge_directed_w0p5"]["stages"][0][0]
+        self.assertEqual((s["adaptive_upscale_one_axis"], s["adaptive_upscale_w_base"], s["adaptive_upscale"]), ("edge_directed", "0.5", "on"))
+        self.assertEqual(v["d_w1p0_sron_linear"]["stages"][0][0]["adaptive_upscale_one_axis"], "faithful")
+        self.assertEqual(v["oa_sharp_kernel_w1p0"]["base"], "ctrl_ewa")
+        self.assertIn("adaptive_upscale_one_axis: sharp_kernel", sweep.cfg_text(v["oa_sharp_kernel_w0p25"]["stages"][0][0]))
+        ana = [x["id"] for x in sweep.geom_variants(a, g3["s3_anamorphic_2048x1080_2560x1440"])]
+        self.assertFalse(any(i.startswith("oa_") for i in ana), "two-axis geometry: the key has no effect")
+        self.assertNotIn("adaptive_upscale_one_axis", sweep.variants_up(2, "0.2")[2]["stages"][0][0], "sweep 2 cfgs unchanged")
+
+    def test_axis_metrics(self):
+        rng = np.random.default_rng(0)
+        ref = rng.normal(500, 40, (32, 48))
+        soft = ref.copy()
+        soft[:, 1:-1] = (ref[:, :-2] + 2 * ref[:, 1:-1] + ref[:, 2:]) / 4
+        m = sweep.axis_metrics(ref, soft, "x")
+        self.assertLess(m["axis_hf_ratio"], 0.6)
+        self.assertAlmostEqual(sweep.axis_metrics(ref, ref, "y")["axis_hf_ratio"], 1.0)
+        self.assertGreater(m["cross_hf_ratio"], 0.3)
+        # Through the files: one geometry, one picture, the capture = the reference -> ratios 1.
+        g = dict(id="s3_h", window=(48, 32), axis="x", pics=[dict(tag="a_f001", master="a", frame=1, n=1, offset=0)])
+        work = os.path.join(self.dir, "w")
+        os.makedirs(os.path.join(work, "ref"))
+        Y = np.clip(np.round(ref), 64, 940).astype("<u2")
+        with open(os.path.join(work, "ref", "s3_h.yuv"), "wb") as f:
+            f.write(sweep.yuv420p10_bytes(Y))
+        cap = os.path.join(work, "cap")
+        os.makedirs(cap)
+        with open(os.path.join(cap, "000000.yuv"), "wb") as f:
+            f.write(sweep.yuv420p10_bytes(Y))
+        with open(os.path.join(cap, "capture.json"), "w") as f:
+            json.dump(dict(frames=[dict(file="000000.yuv", source_frame_index=0)]), f)
+        out = sweep.write_axis_json(work, g, cap, os.path.join(work, "score", "axis.json"))
+        self.assertAlmostEqual(out["axis_hf_ratio"], 1.0)
+        self.assertAlmostEqual(out["cross_hf_ratio"], 1.0)
+        self.assertEqual(out["frames"], 1)
 
     def test_camera_model_doubles(self):
         a0, a1 = self.args(), self.args("--camera-model-key", "camera_model")

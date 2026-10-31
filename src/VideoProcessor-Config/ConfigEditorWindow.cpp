@@ -9839,6 +9839,20 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         upscaleSuperres->setToolTip(QStringLiteral(
             "With SSimSuperRes enabled, its refinement is scaled down where there is grain, so it does not "
             "refine noise."));
+        // VP-V scaling.output (owner 2026-10-31): the one-axis sharp branch, a candidate (faithful by default).
+        auto* upscaleOneAxis = addChoice(QStringLiteral("One-axis upscale: sharp branch (candidate)"),
+            QStringLiteral("adaptive_upscale_one_axis"),
+            { QStringLiteral("faithful"), QStringLiteral("sharp_kernel"), QStringLiteral("edge_directed") });
+        upscaleOneAxis->setItemText(upscaleOneAxis->findData(QStringLiteral("faithful")), QStringLiteral("faithful only"));
+        upscaleOneAxis->setItemText(upscaleOneAxis->findData(QStringLiteral("sharp_kernel")), QStringLiteral("sharp kernel (de-blur + Lanczos 4)"));
+        upscaleOneAxis->setItemText(upscaleOneAxis->findData(QStringLiteral("edge_directed")), QStringLiteral("edge-directed (WENO)"));
+        upscaleOneAxis->setToolTip(QStringLiteral(
+            "For pictures enlarged on one axis only (an anamorphic squeeze, a width-only or height-only upscale), "
+            "where the CNN cannot run because it doubles both axes. Faithful only: today's plain upscale. Sharp kernel "
+            "or edge-directed: a sharp upscale of the enlarged axis alone, blended with a faithful one exactly like the "
+            "CNN blend (grain and, when on, fast motion lean toward the faithful one). The other axis is never "
+            "resampled. The status line names the branch in use."));
+        MarkGpuCost(form, upscaleOneAxis, 1);
         auto* upscaleLight = addChoice(QStringLiteral("Upscale light"),
             QStringLiteral("upscale_light"), { QStringLiteral("linear"), QStringLiteral("gamma") });
         upscaleLight->setItemText(upscaleLight->findData(QStringLiteral("linear")),
@@ -9851,11 +9865,11 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "above-white). Gamma: gamma light everywhere, like madVR."));
         MarkGpuCost(form, upscaleOn, 2);
         {
-            auto greyUpscale = [upscaleOn, upscaleWBase, upscaleSuperres, upscaleLight]()
+            auto greyUpscale = [upscaleOn, upscaleWBase, upscaleSuperres, upscaleOneAxis, upscaleLight]()
             {
                 const bool on = upscaleOn->currentData().toString() == QStringLiteral("on");
                 for (QWidget* row : { static_cast<QWidget*>(upscaleWBase), static_cast<QWidget*>(upscaleSuperres),
-                        static_cast<QWidget*>(upscaleLight) })
+                        static_cast<QWidget*>(upscaleOneAxis), static_cast<QWidget*>(upscaleLight) })
                 {
                     row->setProperty("greyedOff", !on);
                     row->setEnabled(on);
@@ -10965,7 +10979,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     { "dejudder_fade_match", "on" }, { "dejudder_low_res", "all" }, { "dejudder_estimate_ahead", "on" },
                     { "dejudder_block_taper", "off" }, { "dither_vectors", "auto" }, { "adaptive_downscale", "off" },
                     { "adaptive_chroma_ssim", "off" }, { "adaptive_faithful", "auto" }, { "adaptive_grain_map", "on" },
-                    { "adaptive_upscale", "off" }, { "adaptive_upscale_superres_scale", "on" }, { "upscale_light", "linear" },
+                    { "adaptive_upscale", "off" }, { "adaptive_upscale_superres_scale", "on" }, { "adaptive_upscale_one_axis", "faithful" }, { "upscale_light", "linear" },
                     { "downscale_light", "linear" }, { "preserve_extended_range", "on" }, { "extended_range_more_cases", "on" }, { "sdr_tone_shape", "off" },
                     { "motion_ahead_frames", "4" }, { "source_resolution_mixed_guard", "on" }, { "source_resolution_latch_fixes", "on" }, { "source_resolution_cut_fixes", "on" }, { "active_picture_startup_hold", "on" }, { "pulldown_fixes", "on" }, { "timing_continuity_fixes", "on" }, { "cadence_class_fixes", "on" }, { "motion_history_fixes", "on" }, { "vector_demand", "on" }, { "queue_timing_fixes", "on" }, { "general_rate_fixes", "on" }, { "efficiency_fixes", "on" },
                     // Render-ahead (docs/VP-render-ahead-design.md).

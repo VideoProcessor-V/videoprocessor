@@ -1593,6 +1593,7 @@ namespace
 			<< settings.adaptive.grainMap << '|' << settings.adaptive.grainMapSmoothMs << '|'
 			<< settings.adaptive.motionAdaptive << '|' << settings.adaptive.motionSpeedLo << '|' << settings.adaptive.motionSpeedHi << '|'
 			<< settings.adaptive.motionFloor << '|' << settings.adaptive.motionSmoothMs << '|'
+			<< static_cast<int>(settings.adaptive.oneAxisBranch) << '|'
             << settings.motion.Fingerprint() << '|'
 			<< settings.debandStrength << '|'
 			<< static_cast<int>(settings.deband) << '|'
@@ -2846,6 +2847,10 @@ namespace
 			settings.adaptive.grainHi = settings.adaptive.grainLo + 0.5f;
 		if (settings.adaptive.motionSpeedHi <= settings.adaptive.motionSpeedLo)
 			settings.adaptive.motionSpeedHi = settings.adaptive.motionSpeedLo + 0.05f;
+		// adaptive_upscale_one_axis (VP-V scaling.output, owner 2026-10-31): the one-axis sharp branch.
+		if (tryChoice("adaptive_upscale_one_axis", raw) && !OneAxisSharp::Parse(raw, settings.adaptive.oneAxisBranch))
+			DebugLog::Log("profile '%s': invalid adaptive_upscale_one_axis '%s'; keeping %s", rule.section.c_str(), raw.c_str(),
+				OneAxisSharp::Name(settings.adaptive.oneAxisBranch));
 		if (tryChoice("adaptive_faithful", raw))
 		{
 			// "polar" retired 2026-10-17 (owner: Auto or 1D): runs as auto (RetiredSettings).
@@ -3652,6 +3657,7 @@ namespace
 		settings.adaptive.cnnResidualStabilise = false;    // key=cnn_residual_stabilise
 		settings.adaptive.residualGrainGuard = false;      // key=residual_stabilise_grain_guard
 		settings.adaptive.motionAdaptive = false;          // key=adaptive_motion
+		settings.adaptive.oneAxisBranch = OneAxisSharp::Branch::Faithful; // key=adaptive_upscale_one_axis
 		settings.dejudderEstimateAhead = false;            // key=dejudder_estimate_ahead
 		settings.interpolationFallback = InterpolationPolicy::Fallback::Hold; // key=interpolation_fallback
 		settings.pipelineOrder.clear();                    // the designed order
@@ -12239,6 +12245,7 @@ struct LibplaceboVideoRenderer::Impl
 		changed(current.textureRestoreCap != next.textureRestoreCap, "texture_restore_cap");
 		changed(current.adaptive.residualGrainGuard != next.adaptive.residualGrainGuard, "residual_stabilise_grain_guard");
 		changed(current.adaptive.motionAdaptive != next.adaptive.motionAdaptive, "adaptive_motion");
+		changed(current.adaptive.oneAxisBranch != next.adaptive.oneAxisBranch, "adaptive_upscale_one_axis");
 		changed(current.interpolation != next.interpolation, "interpolation");
 		changed(current.interpolationFallback != next.interpolationFallback, "interpolation_fallback");
 		changed(current.interpolationFillGaps != next.interpolationFillGaps, "interpolation_fill_gaps");
@@ -31755,6 +31762,7 @@ extern "C" __declspec(dllexport) int __cdecl VideoProcessorLibplaceboDescribeSet
 		<< "adaptive_motion_speed_hi=" << s.adaptive.motionSpeedHi << "\n"
 		<< "adaptive_motion_floor=" << s.adaptive.motionFloor << "\n"
 		<< "adaptive_motion_smooth_ms=" << s.adaptive.motionSmoothMs << "\n"
+		<< "adaptive_upscale_one_axis=" << OneAxisSharp::Name(s.adaptive.oneAxisBranch) << "\n"
 		<< "interpolation=" << InterpolationPolicy::Name(s.interpolation) << "\n"
 		<< "interpolation_fallback=" << InterpolationPolicy::Name(s.interpolationFallback) << "\n"
 		<< "interpolation_fill_gaps=" << (s.interpolationFillGaps ? "on" : "off") << "\n"

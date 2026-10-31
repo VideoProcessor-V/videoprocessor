@@ -147,7 +147,7 @@ namespace AdaptiveDownscaleStage
 		bool oneAxisThisFrame = false;   // ... upscaled on one axis only (faithful only)
 		int droppedPrescalers = 0;
 		bool motionAdaptiveOn = false;   // adaptive_motion on this frame (the blend registered)
-		bool oneAxisLogged = false;
+		int oneAxisLogged = 0;              // 0 two-axis, 1 + OneAxisSharp::Branch on a one-axis frame
 		std::string statusPublished;     // the StatusLines last published
 		int upscaleRatioLogged = -1;
 		bool mapNlsLogged = false;       // 8-3

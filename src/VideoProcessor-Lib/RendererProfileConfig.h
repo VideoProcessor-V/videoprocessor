@@ -864,6 +864,8 @@ namespace RendererProfileConfig
 			if (key == "adaptive_motion_speed_lo" || key == "adaptive_motion_speed_hi") return IsNumberInRange(value, 0.0, 10.0);
 			if (key == "adaptive_motion_floor") return IsNumberInRange(value, 0.0, 1.0);
 			if (key == "adaptive_motion_smooth_ms") return IsNumberInRange(value, 0.0, 10000.0);
+			// The one-axis sharp branch (VP-V scaling.output, owner 2026-10-31; candidate, faithful).
+			if (key == "adaptive_upscale_one_axis") return IsChoice(value, { "faithful", "sharp_kernel", "edge_directed" });
 			// Stage 10: BTB/WTW kept through libplacebo's scaling (SDR).
 			if (key == "preserve_extended_range") return IsChoice(value, { "on", "off" });
 			if (key == "extended_range_more_cases") return IsChoice(value, { "on", "off" });

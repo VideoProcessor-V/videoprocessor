@@ -109,6 +109,12 @@ The grain keys are shared with Stage 8 (`adaptive_grain_*`); the
   the source. The faithful branch is separable there (adaptive_faithful auto), identity on the 1:1 axis.
   Status line: "Adaptive upscale: faithful only (one-axis upscale; CNN doubler skipped)".
 - Both axes: unchanged (CNN + faithful blend). Off / slot off (Original pathway): unchanged.
+- One-axis sharp branch (`adaptive_upscale_one_axis`, owner 2026-10-31; default faithful = the form above):
+  `sharp_kernel` (1-D regularised kernel-inverse de-blur + Lanczos 4) or `edge_directed` (1-D WENO) as the
+  sharp branch, blended with a 1-D Lanczos 3 faithful branch exactly like the CNN blend (w = w_base x grain
+  [x motion]; luma only, chroma the faithful branch's; SuperRes 0). Both branches are single-axis passes, so the
+  1:1 axis is never resampled (the libplacebo faithful branch of the default form runs an approximately-identity
+  pass there). See `src/VP-V/modules/scaling/output/OneAxisSharp.h`; sweep 3 in `tools/scaling_sweep` scores it.
 - Not in this package (N9-P12 remainder): MC stabilisation of the CNN residual via DetailPulse, the 50/60p
   grain map from low-latency backward vectors.
 

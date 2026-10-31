@@ -4,6 +4,7 @@
 #include <libplacebo/shaders.h>
 
 #include <VP-V/modules/scaling/geometry/NlsMaskMapping.h>
+#include <VP-V/modules/scaling/output/OneAxisSharp.h>
 
 #include <algorithm>
 #include <cmath>
@@ -104,6 +105,11 @@ namespace AdaptiveDownscale
 		float motionSpeedHi = 0.4f;      // picture heights per second: the floor above
 		float motionFloor = 0.0f;        // the factor on fast / untrusted motion (0 = faithful only)
 		float motionSmoothMs = 250.0f;
+		// adaptive_upscale_one_axis (owner 2026-10-31; candidate, faithful until the sweep): the sharp
+		// branch of a one-axis upscale (one axis enlarged, the other 1:1), where the CNN cannot run.
+		// faithful = today's faithful-only form; sharp_kernel / edge_directed = a single-axis sharp
+		// branch blended like the two-axis case (OneAxisSharp.h). Two-axis frames: no effect.
+		OneAxisSharp::Branch oneAxisBranch = OneAxisSharp::Branch::Faithful;
 	};
 
 	inline bool operator==(const Settings& a, const Settings& b)
@@ -116,7 +122,8 @@ namespace AdaptiveDownscale
 			a.residualGrainGuard == b.residualGrainGuard &&
 			a.float32Picture == b.float32Picture &&
 			a.motionAdaptive == b.motionAdaptive && a.motionSpeedLo == b.motionSpeedLo && a.motionSpeedHi == b.motionSpeedHi &&
-			a.motionFloor == b.motionFloor && a.motionSmoothMs == b.motionSmoothMs;
+			a.motionFloor == b.motionFloor && a.motionSmoothMs == b.motionSmoothMs &&
+			a.oneAxisBranch == b.oneAxisBranch;
 	}
 
 	// 8-3: the de-judder's field for the source frame being rendered.
@@ -286,7 +293,9 @@ namespace AdaptiveDownscale
 		float nativeHeight = 0.0f;  // the source crop's height (the doubler test)
 		// Stage 8b one-axis (N9-P12): the source crop's width (0 = not given: the height decides
 		// alone, as before) and a frame upscaled on one axis only: faithful branch only (w = 0;
-		// with superresAlpha the grain term handed to SSimSuperRes is 0, so it adds nothing).
+		// with superresAlpha the grain term handed to SSimSuperRes is 0, so it adds nothing), or,
+		// with Settings::oneAxisBranch set, the single-axis sharp branch blended with a single-axis
+		// faithful branch (SuperRes still handed 0).
 		float nativeWidth = 0.0f;
 		bool oneAxis = false;
 	};
@@ -336,6 +345,8 @@ namespace AdaptiveDownscale
 		// The last measured frame's source-resolution base: 1 (PRE_KERNEL),
 		// 2 (a doubler's output averaged), 0 not applied; tests and the log.
 		int LastUpscaleRatio() const { return upscaleRatio; }
+		// The one-axis branch the last measured frame ran (Faithful: today's form, or not one-axis).
+		OneAxisSharp::Branch LastOneAxisBranch() const { return oneAxisRan; }
 		// 8-3: after SetFrame, the field for this source frame (none: the
 		// scalar). Call every frame; the textures are the matcher's.
 		void SetGrainField(const GrainField& field) { grainField = field; }
@@ -375,6 +386,7 @@ namespace AdaptiveDownscale
 		void PollStats();
 		bool UpdateMap(pl_dispatch dispatch, bool advance);
 		bool UpdateMotionMap(pl_dispatch dispatch, bool advance);
+		bool RunOneAxisBranches(pl_dispatch dispatch, pl_tex base, float sx0, float sy0, float sx1, float sy1, int dw, int dh);
 
 		pl_hook measure{};
 		pl_hook blend{};
@@ -387,6 +399,9 @@ namespace AdaptiveDownscale
 		pl_tex faithful = nullptr;
 		pl_tex faithfulMid = nullptr;   // the ortho branch's vertical pass
 		pl_tex lowres = nullptr;          // 8b: a doubler's output at source resolution
+		pl_tex oneAxisPre = nullptr;      // one-axis sharp branch: the de-blurred luma (source size)
+		pl_tex oneAxisSharp = nullptr;    // one-axis sharp branch luma (destination size)
+		OneAxisSharp::Branch oneAxisRan = OneAxisSharp::Branch::Faithful;
 		Upscale upscale{};
 		int upscaleRatio = 0;
 		pl_tex edge = nullptr;

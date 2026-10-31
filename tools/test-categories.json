@@ -82,6 +82,13 @@
   },
   {
    "kind": "class",
+   "value": "AdaptiveScalingOneAxisSharpHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/output/tests/AdaptiveScalingOneAxisSharpTests.cpp",
+   "note": "One-axis sharp branch hook tests (shaders vs the CPU reference, unchanged axis bit-exact, status); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture). The CPU class in the same file is AdaptiveScalingOneAxisSharpTests."
+  },
+  {
+   "kind": "class",
    "value": "CaptureUnpackHookTests",
    "category": "GpuWarp",
    "file": "src/VP-V/modules/input/capture/tests/CaptureUnpackHookTests.cpp",

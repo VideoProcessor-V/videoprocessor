@@ -80,3 +80,6 @@ setting is still there, once. Details: `organisation.md` (the map) and `VP-setti
   and a width-only upscale (e.g. anamorphic) now goes through the adaptive upscale. Shown on the status line.
   Off by default and off in the Original pathway, so Bill's behaviour is unchanged.
 - New `adaptive_motion` (off until the sweep sets its values): motion-adapted scaler blend.
+- New `adaptive_upscale_one_axis` (faithful until the one-axis sweep decides): a single-axis sharp branch
+  (`sharp_kernel` or `edge_directed`) for one-axis upscales, blended with a single-axis faithful upscale like the
+  CNN blend; the 1:1 axis is never resampled. Faithful (today's) by default and in the Original pathway.

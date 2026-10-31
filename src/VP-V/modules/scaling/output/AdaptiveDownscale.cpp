@@ -246,8 +246,18 @@ if (q.x < size.x && q.y < size.y) {
     ga = 0.0;
 #endif
     const vec3 ku = vec3(0.2126, 0.7152, 0.0722);
+#ifdef AD_ONE_AXIS_SHARP
+    // adaptive_upscale_one_axis: both branches are single-axis passes (the unchanged axis never
+    // resampled); luma = faithful + w (sharp - faithful), the chroma the faithful branch's; no
+    // SuperRes correction (a two-axis refinement).
+    ga = 0.0;
+    vec4 o = fa;
+    o.rgb = fa.rgb + vec3(w * (texelFetch(oa_sharp, q, 0).r - dot(fa.rgb, ku)));
+    o.a = ss.a;
+#else
     vec4 o = ss;
     o.rgb = ss.rgb + vec3((1.0 - w) * (dot(fa.rgb, ku) - dot(ss.rgb, ku)));
+#endif
 #ifdef AD_SUPERRES_ALPHA
     o.a = ga;   // for SSimSuperRes's final pass (vp_grain_strength), which writes 1
 #endif
@@ -497,7 +507,7 @@ float rs_slope(float y)
 	{
 		if (gpu)
 		{
-			for (pl_tex* tex : { &faithful, &faithfulMid, &lowres, &edge, &partial, &state, &map[0], &map[1], &motionMap[0], &motionMap[1] })
+			for (pl_tex* tex : { &faithful, &faithfulMid, &lowres, &oneAxisPre, &oneAxisSharp, &edge, &partial, &state, &map[0], &map[1], &motionMap[0], &motionMap[1] })
 				if (*tex)
 					pl_tex_destroy(gpu, tex);
 			if (readback)
@@ -508,7 +518,8 @@ float rs_slope(float y)
 		for (pl_shader_obj& lut : orthoLut)
 			if (lut)
 				pl_shader_obj_destroy(&lut);
-		faithful = faithfulMid = lowres = edge = partial = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
+		faithful = faithfulMid = lowres = oneAxisPre = oneAxisSharp = edge = partial = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
+		oneAxisRan = OneAxisSharp::Branch::Faithful;
 		motionIndex = 0;
 		motionReady = false;
 		motionSequence = 0;
@@ -618,6 +629,7 @@ float rs_slope(float y)
 		const pl_hook_res unchanged = Unchanged(p);
 		active = false;
 		upscaleRatio = 0;
+		oneAxisRan = OneAxisSharp::Branch::Faithful;
 		motionState = MotionState::Off;   // set again by UpdateMotionMap when the measure runs
 		if (!p->tex)
 			return unchanged;
@@ -704,7 +716,18 @@ float rs_slope(float y)
 		// axes' ratios differ by more than 10 %.
 		const double ratioX = (sx1 - sx0) / std::max(1, dw), ratioY = (sy1 - sy0) / std::max(1, dh);
 		const bool unequal = std::max(ratioX, ratioY) > 1.1 * std::max(1e-6, std::min(ratioX, ratioY));
-		if (settings.faithfulOrtho || (settings.faithfulAuto && unequal))
+		// adaptive_upscale_one_axis (owner 2026-10-31): a one-axis upscale with a sharp branch chosen
+		// takes both branches as single-axis passes (the unchanged axis never resampled).
+		const bool oneAxisSharpChosen = upscale.on && upscale.oneAxis && settings.oneAxisBranch != OneAxisSharp::Branch::Faithful;
+		if (oneAxisSharpChosen)
+		{
+			if (!RunOneAxisBranches(p->dispatch, base, sx0, sy0, sx1, sy1, dw, dh))
+			{
+				++failures;
+				return unchanged;
+			}
+		}
+		else if (settings.faithfulOrtho || (settings.faithfulAuto && unequal))
 		{
 			if (!EnsurePicture(gpu, faithfulMid, w, dh, settings.float32Picture))
 			{
@@ -852,8 +875,48 @@ float rs_slope(float y)
 		edgeOrigin[0] = origin[0];
 		edgeOrigin[1] = origin[1];
 		upscaleRatio = upscale.on ? ratio : 0;
+		// Audit: the branch is recorded only for a measure that completed (a later failing pass
+		// leaves Faithful, so nothing claims it).
+		oneAxisRan = oneAxisSharpChosen ? settings.oneAxisBranch : OneAxisSharp::Branch::Faithful;
 		active = true;
 		return unchanged;
+	}
+
+	bool Module::RunOneAxisBranches(pl_dispatch dispatch, pl_tex base, float sx0, float sy0, float sx1, float sy1, int dw, int dh)
+	{
+		// The enlarged axis: the one whose source extent is shorter than the destination's (the
+		// gate's one-axis form: the other is 1:1 within half a pixel).
+		const bool alongY = (sy1 - sy0) + 0.5f < static_cast<float>(dh);
+		const OneAxisSharp::Branch branch = settings.oneAxisBranch;
+		const bool sharpKernel = branch == OneAxisSharp::Branch::SharpKernel;
+		if (!EnsurePicture(gpu, faithful, dw, dh, settings.float32Picture) || !Ensure(gpu, oneAxisSharp, dw, dh, 1, 32, false, false) ||
+			!Ensure(gpu, oneAxisPre, base->params.w, base->params.h, 1, 32, false, false))
+			return false;
+		const std::string header = std::string(alongY ? "#define OA_AXIS_Y 1\n" : "") +
+			(sharpKernel ? "#define OA_SHARP_KERNEL 1\n" : "") + OneAxisSharp::GlslCommon();
+		{
+			const pl_shader_desc d[2] = { Sampled("src", base, false), Storage("pre_out", oneAxisPre) };
+			if (!Compute(dispatch, "VideoProcessor adaptive upscale: one-axis de-blur", header.c_str(),
+				OneAxisSharp::GlslDeblurBody().c_str(), d, 2, nullptr, 0, (base->params.w + 15) / 16, (base->params.h + 15) / 16))
+				return false;
+		}
+		const float axOrigin = alongY ? sy0 : sx0;
+		const float axStep = alongY ? (sy1 - sy0) / static_cast<float>(dh) : (sx1 - sx0) / static_cast<float>(dw);
+		const float fxOrigin = alongY ? sx0 : sy0;
+		const float fxStep = alongY ? (sx1 - sx0) / static_cast<float>(dw) : (sy1 - sy0) / static_cast<float>(dh);
+		const pl_shader_desc d[4] = { Sampled("src", base, false), Sampled("pre", oneAxisPre, false), Storage("fa_out", faithful),
+			Storage("sh_out", oneAxisSharp) };
+		const pl_shader_var v[5] = {
+			{ pl_var_float("ax_origin"), &axOrigin, true },
+			{ pl_var_float("ax_step"), &axStep, true },
+			{ pl_var_float("fx_origin"), &fxOrigin, true },
+			{ pl_var_float("fx_step"), &fxStep, true },
+			{ pl_var_float("antiring"), &settings.antiring, true } };
+		if (!Compute(dispatch, sharpKernel ? "VideoProcessor adaptive upscale: one-axis faithful + sharp kernel" :
+			"VideoProcessor adaptive upscale: one-axis faithful + edge-directed", header.c_str(), OneAxisSharp::GlslBranchBody().c_str(),
+			d, 4, v, 5, (dw + 15) / 16, (dh + 15) / 16))
+			return false;
+		return true;
 	}
 
 	bool Module::UpdateMap(pl_dispatch dispatch, bool advance)
@@ -1040,7 +1103,13 @@ float rs_slope(float y)
 		// Both residual textures exist while stabilising: the one not written is
 		// bound as rs_prev even when it is not read (a texture may be bound only
 		// once per pass - binding another in its place broke the write).
-		bool stabilise = stabiliseWanted && Ensure(gpu, residual[writeIndex], w, h, 1, 16, false, true) &&
+		// The one-axis sharp branch measured for this picture. Its residual is not held along the vectors:
+		// the hold moves it in 2-D, which would resample the unchanged axis (audit 2026-10-31).
+		const bool oneAxisSharpWanted = upscale.on && upscale.oneAxis && oneAxisRan != OneAxisSharp::Branch::Faithful;
+		const bool oneAxisSharpBlend = oneAxisSharpWanted && oneAxisSharp && oneAxisSharp->params.w == w && oneAxisSharp->params.h == h;
+		if (oneAxisSharpWanted && !oneAxisSharpBlend)
+			++failures;   // (never: the sizes match by construction) visible as a module failure, faithful only
+		bool stabilise = stabiliseWanted && !oneAxisSharpWanted && Ensure(gpu, residual[writeIndex], w, h, 1, 16, false, true) &&
 			Ensure(gpu, residual[1 - writeIndex], w, h, 1, 16, false, true);
 		if (readIndex >= 0 && readIndex != 1 - writeIndex)
 			readIndex = -1;   // (never: the previous residual is always the other texture)
@@ -1064,6 +1133,8 @@ float rs_slope(float y)
 		const bool useMotion = settings.motionAdaptive && motionState == MotionState::Used && motionReady &&
 			motionSequence == sequence && motionMap[motionIndex];
 		if (useMotion) d.push_back(Sampled("motion_map", motionMap[motionIndex], false));
+		// The one-axis sharp branch (else no binding, no code).
+		if (oneAxisSharpBlend) d.push_back(Sampled("oa_sharp", oneAxisSharp, false));
 		if (stabilise)
 		{
 			d.push_back(Sampled("rs_field", motion.field, false));
@@ -1076,7 +1147,7 @@ float rs_slope(float y)
 		// 8b: the upscale form (and alpha for SSimSuperRes) as defines.
 		const std::string upHeader = upscale.on ? std::string("#define AD_UPSCALE 1\n") +
 			(upscale.superresAlpha ? "#define AD_SUPERRES_ALPHA 1\n" : "") +
-			(upscale.oneAxis ? "#define AD_FAITHFUL_ONLY 1\n" : "") : std::string();
+			(upscale.oneAxis ? (oneAxisSharpBlend ? "#define AD_ONE_AXIS_SHARP 1\n" : "#define AD_FAITHFUL_ONLY 1\n") : "") : std::string();
 		const bool guard = stabilise && settings.residualGrainGuard;
 		const std::string header = upHeader + (useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 			(useMap ? mapHeader : std::string()) +

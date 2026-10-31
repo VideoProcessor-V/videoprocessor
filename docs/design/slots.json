@@ -1128,7 +1128,8 @@
         "adaptive_motion_speed_lo",
         "adaptive_motion_speed_hi",
         "adaptive_motion_floor",
-        "adaptive_motion_smooth_ms"
+        "adaptive_motion_smooth_ms",
+        "adaptive_upscale_one_axis"
       ],
       "planned_keys": [
         "hybrid_refine_d"
@@ -1176,7 +1177,8 @@
           "ssim_residual_stabilise": "off",
           "cnn_residual_stabilise": "off",
           "residual_stabilise_grain_guard": "off",
-          "adaptive_motion": "off"
+          "adaptive_motion": "off",
+          "adaptive_upscale_one_axis": "faithful"
         }
       },
       "zone": "libplacebo",

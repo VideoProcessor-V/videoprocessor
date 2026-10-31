@@ -11,7 +11,7 @@ variant), scored by the common eval harness (`tools/eval` on branch `test/eval-h
 |---|---|---|
 | 1 downscale | best hybrid `adaptive_w_base` / faithful branch | 4K master -> 2560x1440 and 1920x1080; `adaptive_w_base` {0,.1,.2,.3,.5,.7,1} x `adaptive_faithful` {auto,ortho}; controls `ctrl_lanczos` (adaptive off) and `ssim_only` (adaptive off + SSimDownscaler) = 16 variants |
 | 2 upscale | 8b grid, direct vs 2-stage route | sources 1920x1080, 2560x1440 (1:1 control), 1280x720 -> 2560x1440, plus 1920x1080 in a 2560x1600 window; `adaptive_upscale_w_base` {0,.25,.5,.75,1} x `superres_scale` {on,off} x `upscale_light` {linear,gamma}, `d_*` direct and `r_*` route (stage 1 = same 8b to 2x capped at 3840x2160, captured; stage 2 = hybrid downscale at `--down-w-base`); control `ctrl_ewa` (+ `r_ctrl_ewa`) = 42 variants |
-| 3 one-axis | one-axis / anamorphic upscale | 2560x1080 (V only), 1920x1440 (H only), 2048x1080 (two axes, V > H) -> 2560x1440; w_base {0,1} x superres {on,off} + `ctrl_ewa` = 5 variants |
+| 3 one-axis | one-axis / anamorphic upscale; the one-axis sharp branch | 2560x1080 (V only), 1920x1440 (H only), 2048x1080 (two axes, V > H) -> 2560x1440; w_base {0,1} x superres {on,off} (faithful form, `adaptive_upscale_one_axis: faithful` on the one-axis geometries) + `ctrl_ewa` = 5 variants; on V only / H only also `oa_<branch>_w<w>` = `adaptive_upscale_one_axis` {sharp_kernel, edge_directed} x w_base {.25,.5,.75,1} = 8 more (13) |
 | 4 motion | motion-adapted vs optimal | 24-frame sequences (`picture_seq`, 24/1, `motion vectors`, `capture per_frame`, settle 3, `require_motion 0.5`), downscale form (4K -> 2560x1440) and upscale form (1080p -> 2560x1440); `opt` (adaptive_motion off at `--best-w-base`) vs `adaptive_motion on` x speed_lo {.05,.1,.2} x speed_hi {.3,.6} x floor {0,.5} x smooth_ms 250 (lo >= hi skipped) = 13 variants |
 | 5 camera model | on/off | `--camera-model-key KEY` doubles sweeps 1, 2, 4 (`KEY: on` / `KEY: off`, controls included; each variant's baseline is the control with the same tag) |
 
@@ -79,6 +79,11 @@ the harness runs once per (variant, geometry) with `--baseline capture:<control 
 - Content type is `film24` for every case; `gop`/`minigop` are omitted (GOP rows NA). Stills are 1-frame
   cases, so temporal rows (flicker, ghost, smear, grain_hf/lag1) are NA there; they apply to sweep 4.
 - LPIPS needs the torch venv (`--score-python D:\hfr\venv\Scripts\python.exe --lpips`).
+
+Sweep 3's one-axis geometries also get `score\<geom>\<variant>\axis.json` (written by `score`, numpy only): `axis_hf_ratio`
+= high-frequency energy (mean squared first difference) along the enlarged axis, capture vs the 4K-master reference
+(1 = as sharp as the master), and `cross_hf_ratio`, the same on the 1:1 axis (a control: it should not move between
+variants). The report adds both columns there, plus a cost proxy (taps per output pixel) since captures carry no GPU time.
 
 `report` writes `report\sweep<k>_<name>.md`: per geometry and variant the guard FAILs and the mean of
 psnr_Y, ssim_Y, lpips, halo_overshoot_Y, grain_rms_ratio_Y, grain_keep_vs_input_Y, flicker_excess_Y,

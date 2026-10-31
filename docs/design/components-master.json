@@ -740,6 +740,7 @@
           "adaptive_motion_speed_hi",
           "adaptive_motion_speed_lo",
           "adaptive_upscale",
+          "adaptive_upscale_one_axis",
           "adaptive_upscale_superres_scale",
           "adaptive_upscale_w_base",
           "adaptive_w_base",

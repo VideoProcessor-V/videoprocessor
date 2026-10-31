@@ -44,6 +44,13 @@ MASTERS = [  # 4K masters (read-only corpus), same list as tools/upscale_study
 W_BASES = ["0", "0.1", "0.2", "0.3", "0.5", "0.7", "1.0"]
 UP_W_BASES = ["0", "0.25", "0.5", "0.75", "1.0"]
 AXIS_W_BASES = ["0", "1.0"]
+# Sweep 3, one-axis geometries only: the single-axis sharp branch (adaptive_upscale_one_axis) x its weight.
+ONE_AXIS_BRANCHES = ["sharp_kernel", "edge_directed"]
+ONE_AXIS_W_BASES = ["0.25", "0.5", "0.75", "1.0"]
+# Taps per output pixel on the enlarged axis (cost proxy: the captures carry no GPU time).
+ONE_AXIS_TAPS = {"faithful": "6 (libplacebo ortho, 2 passes)", "sharp_kernel": "9 de-blur (source res) + 6 faithful + 8 Lanczos-4 + 4 limit",
+                 "edge_directed": "9 de-blur (source res) + 6 faithful + 6 WENO + 4 limit"}
+AXIS_METRICS = ["axis_hf_ratio", "cross_hf_ratio"]
 MOTION_LO, MOTION_HI, MOTION_FLOOR, MOTION_SMOOTH = ["0.05", "0.1", "0.2"], ["0.3", "0.6"], ["0", "0.5"], ["250"]
 GUARDS = ["grain_rms_ratio_Y", "grain_keep_vs_input_Y", "grain_lag1_delta_Y", "grain_lag1_vs_input_Y",
           "halo_overshoot_Y", "flicker_excess_Y", "ghost_coeff_Y", "smear_Y"]
@@ -98,11 +105,13 @@ def down_stage(w, faithful="ortho", adaptive="on", shaders=True):
     return d, (sh if shaders else [])
 
 
-def up_stage(w, sr="on", light="linear", adaptive="on", upscaler=None, shaders=True):
+def up_stage(w, sr="on", light="linear", adaptive="on", upscaler=None, shaders=True, one_axis=None):
     u, sh = split_shaders(S["up"])
     u.update(adaptive_upscale=adaptive, adaptive_upscale_w_base=w, adaptive_upscale_superres_scale=sr, upscale_light=light)
     if upscaler:
         u["upscaler"] = upscaler
+    if one_axis:
+        u["adaptive_upscale_one_axis"] = one_axis
     return u, (sh if shaders else [])
 
 
@@ -119,8 +128,10 @@ def variants_down():
     return v
 
 
-def variants_up(sweep, down_w):
-    """Direct 8b grid + the 2-stage route (stage 1 = the same 8b settings, stage 2 = hybrid downscale at down_w)."""
+def variants_up(sweep, down_w, one_axis=False):
+    """Direct 8b grid + the 2-stage route (stage 1 = the same 8b settings, stage 2 = hybrid downscale at down_w).
+    Sweep 3 on a one-axis geometry adds the single-axis sharp branch (adaptive_upscale_one_axis) x ONE_AXIS_W_BASES;
+    its d_* variants there are the faithful form (explicit)."""
     ws = UP_W_BASES if sweep == 2 else AXIS_W_BASES
     lights = ("linear", "gamma") if sweep == 2 else ("linear",)
     v = [_V("ctrl_ewa", sweep, [up_control()], "ctrl_ewa")]
@@ -130,10 +141,14 @@ def variants_up(sweep, down_w):
         for sr in ("on", "off"):
             for light in lights:
                 n = f"w{vtag(w)}_sr{sr}_{light}"
-                st = up_stage(w, sr, light)
+                st = up_stage(w, sr, light, one_axis="faithful" if one_axis else None)
                 v.append(_V("d_" + n, sweep, [st], "ctrl_ewa"))
                 if sweep == 2:
                     v.append(_V("r_" + n, sweep, [st, down_stage(down_w)], "ctrl_ewa", "route"))
+    if sweep == 3 and one_axis:
+        for branch in ONE_AXIS_BRANCHES:
+            for w in ONE_AXIS_W_BASES:
+                v.append(_V(f"oa_{branch}_w{vtag(w)}", sweep, [up_stage(w, "on", "linear", one_axis=branch)], "ctrl_ewa"))
     return v
 
 
@@ -179,16 +194,16 @@ def geometries(a):
     n_seq = [m[0] for m in MASTERS[:a.n_seq_masters]]
     g = []
 
-    def add(gid, sweep, form, kind, src, out, window=None, masters=None):
-        g.append(dict(id=gid, sweep=sweep, form=form, kind=kind, src=src, out=out, window=window or out,
+    def add(gid, sweep, form, kind, src, out, window=None, masters=None, axis=None):
+        g.append(dict(id=gid, sweep=sweep, form=form, kind=kind, src=src, out=out, window=window or out, axis=axis,
                       pics=make_pics(a, gid, masters or n_still, kind)))
     for o in ((2560, 1440), (1920, 1080)):
         add(f"s1_down_{o[0]}x{o[1]}", 1, "down", "still", CANVAS, o)
     for s in ((1920, 1080), (2560, 1440), (1280, 720)):
         add(f"s2_up_{s[0]}x{s[1]}_2560x1440", 2, "up", "still", s, (2560, 1440))
     add("s2_up_1920x1080_win2560x1600", 2, "up", "still", (1920, 1080), (2560, 1440), (2560, 1600))
-    for tag, s in (("v_only", (2560, 1080)), ("h_only", (1920, 1440)), ("anamorphic", (2048, 1080))):
-        add(f"s3_{tag}_{s[0]}x{s[1]}_2560x1440", 3, "up", "still", s, (2560, 1440))
+    for tag, s, axis in (("v_only", (2560, 1080), "y"), ("h_only", (1920, 1440), "x"), ("anamorphic", (2048, 1080), None)):
+        add(f"s3_{tag}_{s[0]}x{s[1]}_2560x1440", 3, "up", "still", s, (2560, 1440), axis=axis)
     for m in n_seq:
         add(f"s4_down_{m}", 4, "down", "seq", CANVAS, (2560, 1440), masters=[m])
         add(f"s4_up_{m}", 4, "up", "seq", (1920, 1080), (2560, 1440), masters=[m])
@@ -199,7 +214,7 @@ def geom_variants(a, g):
     if g["sweep"] == 1:
         v = variants_down()
     elif g["sweep"] in (2, 3):
-        v = variants_up(g["sweep"], a.down_w_base)
+        v = variants_up(g["sweep"], a.down_w_base, one_axis=g.get("axis") is not None)
     else:
         v = variants_motion(g["form"], a.best_w_base)
     if a.camera_model_key and g["sweep"] in (1, 2, 4):
@@ -613,6 +628,8 @@ def score(a, plan):
             print("   ", " ".join(f'"{c}"' if " " in c else c for c in cmd))
             continue
         if os.path.exists(os.path.join(out, "results.csv")):
+            if g.get("axis"):   # resumed: the enlarged-axis metric is still written once
+                write_axis_json(plan.work, g, cap, os.path.join(out, "axis.json"))
             continue
         for jj in (j, next(x for x in plan.jobs if x["geom"] == g["id"] and x["variant"] == j["base"] and x["final"])):
             d = os.path.join(plan.work, "cap", g["id"], jj["variant"])
@@ -620,7 +637,55 @@ def score(a, plan):
                 write_capture_dir(d, g, result_rows(os.path.join(jj["dir"], "result.txt")))
         if subprocess.run(cmd).returncode != 0:
             bad += 1
+        if g.get("axis"):
+            write_axis_json(plan.work, g, cap, os.path.join(out, "axis.json"))
     return 1 if bad else 0
+
+
+def read_y_frames(path, w, h):
+    """Planar yuv420p10le file -> list of (h, w) luma arrays."""
+    data = np.fromfile(path, "<u2")
+    per = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
+    return [data[i * per:i * per + w * h].reshape(h, w).astype(np.float64) for i in range(len(data) // per)]
+
+
+def axis_energy(Y, axis):
+    """Mean squared first difference along `axis` ("x" or "y"): the high-frequency energy on that axis."""
+    d = np.diff(Y, axis=1 if axis == "x" else 0)
+    return float(np.mean(d * d))
+
+
+def axis_metrics(ref, cap, axis):
+    """Enlarged-axis sharpness vs the master: axis_hf_ratio = capture/reference HF energy along the enlarged axis
+    (1 = the master's sharpness; < 1 softer, > 1 over-sharpened or noisier); cross_hf_ratio = the same on the 1:1 axis
+    (a control: every variant leaves that axis alone, so it should match across variants)."""
+    cross = "y" if axis == "x" else "x"
+    er, ec = axis_energy(ref, axis), axis_energy(ref, cross)
+    return dict(axis_hf_ratio=axis_energy(cap, axis) / er if er > 0 else float("nan"),
+                cross_hf_ratio=axis_energy(cap, cross) / ec if ec > 0 else float("nan"))
+
+
+def write_axis_json(work, g, cap_dir, out_path):
+    """Per one-axis geometry and variant: the enlarged-axis metrics averaged over the captured frames."""
+    if os.path.exists(out_path) or not os.path.exists(os.path.join(cap_dir, "capture.json")):
+        return None
+    W, H = g["window"]
+    refs = read_y_frames(os.path.join(work, "ref", g["id"] + ".yuv"), W, H)
+    with open(os.path.join(cap_dir, "capture.json"), encoding="utf8") as f:
+        frames = json.load(f)["frames"]
+    rows = []
+    for fr in frames:
+        caps = read_y_frames(os.path.join(cap_dir, fr["file"]), W, H)
+        if caps and fr["source_frame_index"] < len(refs):
+            rows.append(axis_metrics(refs[fr["source_frame_index"]], caps[0], g["axis"]))
+    if not rows:
+        return None
+    m = {k: float(np.mean([r[k] for r in rows])) for k in AXIS_METRICS}
+    m["frames"] = len(rows)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w", newline="\n") as f:
+        json.dump(m, f, indent=1)
+    return m
 
 
 def num(v):
@@ -662,15 +727,24 @@ def report(a, plan):
                 p = os.path.join(plan.work, "score", g["id"], j["variant"], "results.csv")
                 if os.path.exists(p):
                     m, fails, flags = summarise(p)
+                    ax = os.path.join(plan.work, "score", g["id"], j["variant"], "axis.json")
+                    if os.path.exists(ax):
+                        with open(ax, encoding="utf8") as f:
+                            m.update({k: v for k, v in json.load(f).items() if k in AXIS_METRICS})
                     rows.append(dict(v=j["variant"], base=j["base"], m=m, fails=fails, flags=flags))
             lines += [f"## {g['id']}", "", f"{g['src'][0]}x{g['src'][1]} -> {g['out'][0]}x{g['out'][1]}, window {g['window'][0]}x{g['window'][1]}, "
                       f"{len(g['pics'])} picture(s); {len(rows)} variants scored.", ""]
             if not rows:
                 lines += ["No scored variants yet.", ""]
                 continue
-            lines += ["| variant | guard FAILs | " + " | ".join(GATING) + " |", "|---|---|" + "---|" * len(GATING)]
+            cols = GATING + (AXIS_METRICS if g.get("axis") else [])
+            if g.get("axis"):
+                lines += [f"Enlarged axis: {g['axis']}. axis_hf_ratio = HF energy along it vs the master (1 = as sharp); "
+                          "cross_hf_ratio = the same on the 1:1 axis (control). Cost proxy (taps per output pixel): " +
+                          "; ".join(f"{k} {v}" for k, v in ONE_AXIS_TAPS.items()) + ". GPU time is not in the captures.", ""]
+            lines += ["| variant | guard FAILs | " + " | ".join(cols) + " |", "|---|---|" + "---|" * len(cols)]
             for r in rows:
-                lines.append(f"| {r['v']} | {', '.join(r['fails']) or '-'} | " + " | ".join("NA" if r["m"].get(k) is None else f"{r['m'][k]:.4g}" for k in GATING) + " |")
+                lines.append(f"| {r['v']} | {', '.join(r['fails']) or '-'} | " + " | ".join("NA" if r["m"].get(k) is None else f"{r['m'][k]:.4g}" for k in cols) + " |")
             b = best_variant(rows)
             lines += ["", f"Best variant that breaks no hard guard (max ssim_Y): **{b['v'] if b else 'none'}**", ""]
         os.makedirs(out_dir, exist_ok=True) if not a.dry_run else None

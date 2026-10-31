@@ -123,11 +123,18 @@ namespace AdaptiveDownscaleStage
 			up.nativeHeight = sourceCropH;
 			up.nativeWidth = sourceCropW;
 			up.oneAxis = oneAxis;
-			if (oneAxis != oneAxisLogged)
+			// adaptive_upscale_one_axis: the chosen one-axis branch (logged with the form).
+			const int oneAxisForm = oneAxis ? 1 + static_cast<int>(adaptive.oneAxisBranch) : 0;
+			if (oneAxisForm != oneAxisLogged)
 			{
-				oneAxisLogged = oneAxis;
-				DebugLog::Log("Adaptive upscale: %s", oneAxis ?
-					"faithful only (one-axis upscale; CNN doubler skipped)" : "both axes (CNN + faithful blend)");
+				oneAxisLogged = oneAxisForm;
+				if (!oneAxis)
+					DebugLog::Log("Adaptive upscale: both axes (CNN + faithful blend)");
+				else if (adaptive.oneAxisBranch == OneAxisSharp::Branch::Faithful)
+					DebugLog::Log("Adaptive upscale: faithful only (one-axis upscale; CNN doubler skipped)");
+				else
+					DebugLog::Log("Adaptive upscale: one-axis %s + faithful blend (one-axis upscale; CNN doubler skipped)",
+						OneAxisSharp::Describe(adaptive.oneAxisBranch));
 			}
 			module.SetUpscale(up);
 			module.ClearGrainField();
@@ -261,6 +268,10 @@ namespace AdaptiveDownscaleStage
 				lines.push_back(oneAxisThisFrame && droppedPrescalers > 0 ?
 					"Adaptive upscale: not applied on the last frame (no picture yet or prescale ratio not 1 or 2; CNN doubler skipped: one-axis)" :
 					"Adaptive upscale: not applied on the last frame (no picture yet or prescale ratio not 1 or 2)");
+			else if (oneAxisThisFrame && module.LastOneAxisBranch() != OneAxisSharp::Branch::Faithful)
+				// adaptive_upscale_one_axis: the branch the last measured frame ran (never the setting alone).
+				lines.push_back(std::string("Adaptive upscale: one-axis ") + OneAxisSharp::Describe(module.LastOneAxisBranch()) +
+					" + faithful blend (one-axis upscale" + (droppedPrescalers > 0 ? "; CNN doubler skipped)" : ")"));
 			else
 				lines.push_back(oneAxisThisFrame ?
 					(droppedPrescalers > 0 ? "Adaptive upscale: faithful only (one-axis upscale; CNN doubler skipped)" :

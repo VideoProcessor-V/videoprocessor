@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -60,4 +61,31 @@ namespace KernelInverse
 	// The floor for content of `effectiveBits` in a signal of `signalBits` (RMS codes of
 	// the signal): rounding to the content's step, with a 20% allowance.
 	double FloorCodes(double effectiveBits, int signalBits = 10);
+
+	// One-axis sharp branch (scaling.output, 2026-10-31): the same least-squares machinery for a
+	// symmetric blur `blur` (odd length, centred) on one grid - the Tikhonov-regularised inverse
+	// H = B / (B^2 + lambda), B the blur's (real) frequency response, through a DFT of a long
+	// period as Make() does, truncated to 2 radius + 1 taps with DC kept exact. Header-only (the
+	// adaptive scaling module is built into projects that do not link this module's .cpp).
+	inline std::vector<double> RegularisedInverse(const std::vector<double>& blur, double lambda, int radius)
+	{
+		const double pi = 3.14159265358979323846;
+		const int n = 512;
+		const int half = static_cast<int>(blur.size()) / 2;
+		std::vector<double> taps(static_cast<size_t>(2 * radius + 1), 0.0);
+		for (int w = 0; w < n; ++w)
+		{
+			const double omega = 2.0 * pi * w / n;
+			double b = 0.0;
+			for (int k = 0; k < static_cast<int>(blur.size()); ++k)
+				b += blur[static_cast<size_t>(k)] * std::cos(omega * (k - half));
+			const double h = b / (b * b + lambda);
+			for (int d = -radius; d <= radius; ++d)
+				taps[static_cast<size_t>(d + radius)] += h * std::cos(omega * d) / n;
+		}
+		double sum = 0.0;
+		for (double t : taps) sum += t;
+		for (double& t : taps) t /= sum;
+		return taps;
+	}
 }

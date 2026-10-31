@@ -25,9 +25,9 @@ namespace OriginalPathway
 		const char* slot;   // the slot whose VP additions it removes (slots.json id)
 	};
 
-	inline const std::array<Override, 65>& Overrides()
+	inline const std::array<Override, 66>& Overrides()
 	{
-		static const std::array<Override, 65> table = { {
+		static const std::array<Override, 66> table = { {
 			{ "capture_path", "standard", "input.capture" },
 			{ "capture_upload", "render", "input.capture" },
 			{ "native_rgb_ingest", "off", "input.capture" },
@@ -91,6 +91,7 @@ namespace OriginalPathway
 			{ "cnn_residual_stabilise", "off", "scaling.output" },
 			{ "residual_stabilise_grain_guard", "off", "scaling.output" },
 			{ "adaptive_motion", "off", "scaling.output" },   // the motion-adapted blend (2026-10-31)
+			{ "adaptive_upscale_one_axis", "faithful", "scaling.output" },   // the one-axis sharp branch (2026-10-31)
 			{ "dejudder_estimate_ahead", "off", "motion.estimation" },
 			{ "dejudder_est_still_zero", "off", "motion.estimation" },
 			{ "interpolation_fallback", "hold", "motion.consumers" },
