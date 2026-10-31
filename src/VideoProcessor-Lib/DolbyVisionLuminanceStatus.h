@@ -15,5 +15,4 @@ struct DolbyVisionLuminanceStatus
     // The L1 scene minimum (2026-10-17): status only; libplacebo has no scene
     // minimum input (see DolbyVisionLuminancePolicy::SceneMinNits).
     bool sceneMinAvailable = false;
-    float sceneMin = 0;
 };

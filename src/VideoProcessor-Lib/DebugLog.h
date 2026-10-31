@@ -294,8 +294,7 @@ private:
 			}
 			for (const std::string& diagnostic : diagnostics)
 			{
-				file << diagnostic << "
-";
+				file << diagnostic << '\n';
 				bytesWritten += diagnostic.size() + 1;
 			}
 			file.flush();

@@ -45,7 +45,7 @@ struct DebugLogTestAccess
             record.timestamp = 1700000000;
         }
         std::ofstream file(path, std::ios::binary);
-        DebugLog::FileSink sink(file);
+        DebugLog::FileSink sink(file,path); // REHEARSAL: VP-V FileSink takes the log path
         const size_t bytes = sink.WriteBatch(batch->data(), batch->size());
         sink.Flush();
         return bytes;

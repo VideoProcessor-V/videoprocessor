@@ -65,10 +65,7 @@ struct DolbyVisionTunnelFrameMetadata
     uint16_t sceneMinPq = 0;
     uint16_t sceneMaxPq = 0;
     uint16_t sceneAvgPq = 0;
-    // audit 2026-10-16: L1 scene minimum (12-bit PQ code), valid when
-    // hasSceneMetadata. libplacebo has no scene-minimum input; carried for
-    // VP-owned curves and status only.
-    uint16_t sceneMinPq = 0;
+    // (sceneMinPq above: the L1 scene minimum, 12-bit PQ code, valid when hasSceneMetadata.)
 
     // audit 2026-10-16: L2 / L8 display trims, parsed generically but NOT
     // applied (no rendering change). Fields use the same big-endian 16-bit

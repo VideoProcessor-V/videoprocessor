@@ -34382,7 +34382,7 @@ void LibplaceboVideoRenderer::ConversionLoop()
 			// no conversion. The frame is marked prepared with an empty payload
 			// (the queue waits for one now that these encodings have a
 			// formatter; the native upload reads the frame itself).
-			if (!rgbRaw && IsNativeRgbUpload(state->videoFrameEncoding, m_videoConversionOverride))
+			if (!rgbRaw && IsNativeRgbUpload(state->videoFrameEncoding, m_videoConversionOverride, state->dolbyVisionTunnel))
 			{
 				converted = std::make_shared<QueuedFrame::ConvertedPayload>();
 				converted->contract.sampleRange = VideoFrameSampleRange::FULL;

@@ -63,9 +63,6 @@ const TCHAR* ToString(const VideoFrameEncoding videoFrameEncoding)
 	case VideoFrameEncoding::NV12:
 		return TEXT("YUV 4:2:0 8-bit (NV12)");
 
-	case VideoFrameEncoding::P010:
-		return TEXT("YUV 4:2:0 10-bit (P010)");
-
 	case VideoFrameEncoding::P016:
 		return TEXT("YUV 4:2:0 16-bit (P016)");
 	}
@@ -106,7 +103,6 @@ uint32_t VideoFrameEncodingBitsPerPixel(const VideoFrameEncoding videoFrameEncod
 	case VideoFrameEncoding::NV12:
 		return 12;
 
-	case VideoFrameEncoding::P010:
 	case VideoFrameEncoding::P016:
 		return 24;
 	}

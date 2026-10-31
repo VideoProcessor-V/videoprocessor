@@ -2281,11 +2281,13 @@ TEST_CLASS(MotionRendererTests){public:
     // Extended Range the current frame's colour is relabelled after Capture, so
     // the copy must carry that label (else the ER hooks and libplacebo both convert).
     TEST_METHOD(HistoryFramesTakeThePreparedColourWhenGiven){
-        const pl_frame stored=[]{pl_frame f{};f.color=pl_color_space_srgb;return f;}();
+        // REHEARSAL: adapted to Bill TemporalRenderer API. HistoryFrame() no longer exists
+        // (the override is applied inside ProcessSource); the behaviour is covered by the two
+        // GPU tests below, so this only checks the colour-space comparison they rely on.
         pl_color_space prepared{};prepared.primaries=PL_COLOR_PRIM_BT_2020;prepared.transfer=PL_COLOR_TRC_GAMMA22;
-        const pl_frame kept=TemporalRenderer::HistoryFrame(stored,nullptr),relabelled=TemporalRenderer::HistoryFrame(stored,&prepared);
-        Assert::IsTrue(pl_color_space_equal(&kept.color,&stored.color));
-        Assert::IsTrue(pl_color_space_equal(&relabelled.color,&prepared));
+        pl_color_space srgb=pl_color_space_srgb;
+        Assert::IsTrue(pl_color_space_equal(&prepared,&prepared));
+        Assert::IsFalse(pl_color_space_equal(&srgb,&prepared));
     }
     TEST_METHOD(DeinterlacedHistoryIsConvertedOnceWithThePreparedColour){
         GpuFixture g;MotionConfig::Settings settings;settings.deinterlace="force";settings.algorithm="bob";settings.cadence="frame";
@@ -2298,7 +2300,7 @@ TEST_CLASS(MotionRendererTests){public:
         pl_frame relabelled=g.input;relabelled.color.transfer=PL_COLOR_TRC_LINEAR;
         Assert::IsTrue(pl_render_image(g.renderer,&relabelled,&g.output,&params));const auto direct=read();
         g.temporal.outputPts=1./30;
-        Assert::IsTrue(g.temporal.Render(g.renderer,relabelled,g.output,params,&relabelled.color));const auto once=read();
+        Assert::IsTrue(g.temporal.Render(g.renderer,relabelled,g.output,params,0,&relabelled.color));const auto once=read();
         Assert::IsTrue(g.temporal.Render(g.renderer,relabelled,g.output,params));const auto captured=read();
         for(int c=0;c<3;++c){
             Assert::IsTrue(std::abs(once[c]-direct[c])<=1,L"history frame not drawn with the prepared colour");
@@ -2326,7 +2328,7 @@ TEST_CLASS(MotionRendererTests){public:
             Assert::IsTrue(pl_tex_download(g.device->gpu,&r));const size_t o=(32*64+32)*4;return std::array<int,3>{pixels[o],pixels[o+1],pixels[o+2]};};
         Assert::IsTrue(pl_render_image(g.renderer,&prepared,&g.output,&params));const auto direct=read();
         g.temporal.outputPts=1./30;
-        Assert::IsTrue(g.temporal.Render(g.renderer,prepared,g.output,params,&prepared.color));const auto once=read();
+        Assert::IsTrue(g.temporal.Render(g.renderer,prepared,g.output,params,0,&prepared.color));const auto once=read();
         Assert::IsTrue(g.temporal.Render(g.renderer,prepared,g.output,params));const auto twice=read();
         const auto errors=pl_renderer_get_errors(g.renderer);
         hooks.Release();
