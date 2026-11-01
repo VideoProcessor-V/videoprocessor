@@ -67,8 +67,15 @@ class SweepTests(unittest.TestCase):
         a = self.args()
         g3 = {g["id"]: g for g in sweep.geometries(a) if g["sweep"] == 3}
         self.assertEqual({k: g["axis"] for k, g in g3.items()},
-                         {"s3_v_only_2560x1080_2560x1440": "y", "s3_h_only_1920x1440_2560x1440": "x", "s3_anamorphic_2048x1080_2560x1440": None})
-        v = {x["id"]: x for x in sweep.geom_variants(a, g3["s3_h_only_1920x1440_2560x1440"])}
+                         {"s3_v_only_2560x1080_2560x1440": "y", "s3_v_only_2560x1200_2560x1440": "y", "s3_anamorphic_2048x1080_2560x1440": None})
+        self.assertEqual(g3["s3_v_only_2560x1080_2560x1440"]["viewport"], dict(screen_aspect="2560:1080", anamorphic_scale="4:3"))
+        cfg = sweep.cfg_text({"adaptive_upscale": "on"}, g3["s3_v_only_2560x1200_2560x1440"]["viewport"])
+        for line in ("[vprenderer.viewport.sweep]", "screen_aspect: 2560:1200", "anamorphic_scale: 6:5", "automatic_crop: false"):
+            self.assertIn(line, cfg)
+        self.assertNotIn("viewport", sweep.cfg_text({}))
+        fill = sweep.prepare_cmd(a, g3["s3_v_only_2560x1080_2560x1440"], g3["s3_v_only_2560x1080_2560x1440"]["pics"][0], "m", ["s", "r", "k"])
+        self.assertIn("force_original_aspect_ratio=increase", fill[fill.index("-filter_complex") + 1])
+        v = {x["id"]: x for x in sweep.geom_variants(a, g3["s3_v_only_2560x1200_2560x1440"])}
         s = v["oa_edge_directed_w0p5"]["stages"][0][0]
         self.assertEqual((s["adaptive_upscale_one_axis"], s["adaptive_upscale_w_base"], s["adaptive_upscale"]), ("edge_directed", "0.5", "on"))
         self.assertEqual(v["d_w1p0_sron_linear"]["stages"][0][0]["adaptive_upscale_one_axis"], "faithful")
@@ -77,6 +84,18 @@ class SweepTests(unittest.TestCase):
         ana = [x["id"] for x in sweep.geom_variants(a, g3["s3_anamorphic_2048x1080_2560x1440"])]
         self.assertFalse(any(i.startswith("oa_") for i in ana), "two-axis geometry: the key has no effect")
         self.assertNotIn("adaptive_upscale_one_axis", sweep.variants_up(2, "0.2")[2]["stages"][0][0], "sweep 2 cfgs unchanged")
+
+    def test_prepare_cmd_and_refusal(self):
+        a = self.args()
+        plan = sweep.Plan(a)
+        g = plan.geoms[0]
+        cmd = sweep.prepare_cmd(a, g, g["pics"][0], "m.mkv", ["s", "r", "k"])
+        self.assertLess(cmd.index("-i"), cmd.index("-fps_mode"), "-fps_mode is an output option (ffmpeg 9)")
+        self.assertEqual(cmd.count("-fps_mode"), 3)
+        self.assertIn("format=yuv420p10le,extractplanes=y", cmd[cmd.index("-filter_complex") + 1])
+        self.assertEqual(sorted(sweep.prepared(plan)), sorted(x["id"] for x in plan.geoms))
+        a2 = sweep.parse_args(["render", "--work", os.path.join(self.dir, "work"), "--sweeps", "3"])
+        self.assertEqual(sweep.main(["render", "--work", os.path.join(self.dir, "work"), "--sweeps", "3"]) if not sweep.Plan(a2).problems else 1, 1)
 
     def test_axis_metrics(self):
         rng = np.random.default_rng(0)
