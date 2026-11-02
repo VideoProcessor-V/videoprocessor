@@ -34,7 +34,7 @@ param(
     [string]$RunRoot = "D:\codex\looprig-run",
     [string]$Recorder = "",            # default: <BuildDir>\VideoProcessorStreamRecorder.exe
     [string]$Match = "Mini Recorder 4K",
-    [string]$PlayerArgs = '/file "{clip}"',
+    [string]$PlayerArgs = '',          # VP has no file input (capture only); set only when a file-playing build exists
     [int]$Seed = 1,
     [switch]$OwnerAttended,
     [switch]$AllowBattery,
@@ -90,6 +90,7 @@ $device = 0
 if (-not (Test-Path $Recorder)) {
     Finish "SKIP-NO-RIG StreamRecorder not found: $Recorder"
 }
+if (-not $PlayerArgs) { Finish "SKIP-NO-RIG no source path: VideoProcessor.exe has no file input (capture devices only) and the rig has a single DeckLink; the stamped clip needs a separate source device feeding VP's capture card" }
 $det = Py $helper detect --recorder $Recorder --match $Match
 $det | ForEach-Object { $_ }
 if ($LASTEXITCODE -ne 0) { Finish ("" + ($det | Select-Object -First 1)) }
