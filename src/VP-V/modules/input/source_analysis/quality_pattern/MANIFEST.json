@@ -1,0 +1,13 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "input.source_analysis.quality_pattern",
+  "unit": "input",
+  "order": 45,
+  "status": "contract-only",
+  "code_location": "none yet (offline prototype: tools/eval/td2/anchors_v2.py, branch td/s0-anchors)",
+  "live_files": [],
+  "products_produced": ["quality_pattern", "quality_pattern.causal"],
+  "products_consumed": ["coding_evidence"],
+  "inputs_optional": ["source_identity.geometry"],
+  "notes": "Standalone unit, not part of temporal-detail internals. Product ids are the ones reserved in doc 72; this manifest does not define new ids."
+}
