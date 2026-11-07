@@ -13,6 +13,8 @@
 #include <VP-V/modules/motion/estimation/global_model/link/CameraUsable.h>
 
 #include <chrono>
+#include <cstring>
+#include <string>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -116,6 +118,123 @@ namespace VideoProcessorTest
 			Assert::IsFalse(CameraLink::DecodeRecordPod(buf, n, d), L"bad magic");
 			uint8_t tiny[8];
 			Assert::AreEqual(size_t(0), CameraLink::EncodeRecordPod(m, tiny, sizeof(tiny)));
+		}
+
+		// A record carrying every field the version 2 POD adds over version 1.
+		static CameraModel::CameraMotion RichRecord()
+		{
+			CameraModel::CameraMotion m;
+			m.seq = 91; m.pairFrom = 90; m.pairTo = 91; m.pairSeconds = 0.0417; m.valid = true;
+			m.params.type = CameraModel::ModelType::Similarity;
+			m.reason = CameraModel::Reason::Ambiguous;
+			m.confidence = 0.4375;
+			m.verdictFlags = CameraModel::kVerdictStaticCamera | CameraModel::kVerdictDynamicTexture;
+			m.layerFlags = 1 | 2 | 8 | 32;
+			m.haveObjectLayer = true;
+			m.objectLayer.id = 7; m.objectLayer.type = CameraModel::ModelType::Homography;
+			for (int i = 0; i < 9; ++i) m.objectLayer.h[i] = 0.25 * (i + 1);
+			m.objectLayer.blocks = 4321; m.objectLayer.cx = -12.5; m.objectLayer.cy = 33.25;
+			m.layerRisk = 0.625;
+			m.signals.dynShare = 0.11; m.signals.dynTemporal = 0.22; m.signals.dynSpatial = 0.33; m.signals.dynField = 0.44;
+			m.signals.staticRing = 0.55; m.signals.staticFit = 0.66; m.signals.border = 0.77; m.signals.continuity = 0.88;
+			m.signals.inlierShare = 0.9;
+			m.picture.right = 3840; m.picture.bottom = 2160;
+			return m;
+		}
+
+		TEST_METHOD(PodVersion2RoundTripsTheVerdictAndTwoLayerFields)
+		{
+			const CameraModel::CameraMotion m = RichRecord();
+			uint8_t buf[CameraLink::kRecordPodMaxBytes];
+			const size_t n = CameraLink::EncodeRecordPod(m, buf, sizeof(buf));
+			Assert::IsTrue(n > 0 && n <= CameraLink::kRecordPodMaxBytes);
+			uint32_t magic = 0;
+			std::memcpy(&magic, buf, sizeof(magic));
+			Assert::IsTrue(magic == CameraLink::kRecordPodMagicV2 && CameraLink::kRecordPodVersion == 2);
+			CameraModel::CameraMotion d;
+			Assert::IsTrue(CameraLink::DecodeRecordPod(buf, n, d));
+			Assert::AreEqual(int(m.verdictFlags), int(d.verdictFlags));
+			Assert::IsTrue((d.verdictFlags & CameraModel::kVerdictStaticCamera) != 0);
+			Assert::AreEqual(int(m.layerFlags), int(d.layerFlags));
+			Assert::IsTrue(d.haveObjectLayer);
+			Assert::AreEqual(int(7), int(d.objectLayer.id));
+			Assert::IsTrue(d.objectLayer.type == CameraModel::ModelType::Homography);
+			for (int i = 0; i < 9; ++i) Assert::AreEqual(m.objectLayer.h[i], d.objectLayer.h[i]);
+			Assert::AreEqual(m.objectLayer.blocks, d.objectLayer.blocks);
+			Assert::AreEqual(m.objectLayer.cx, d.objectLayer.cx);
+			Assert::AreEqual(m.objectLayer.cy, d.objectLayer.cy);
+			Assert::AreEqual(m.layerRisk, d.layerRisk);
+			Assert::AreEqual(m.signals.dynShare, d.signals.dynShare);
+			Assert::AreEqual(m.signals.dynTemporal, d.signals.dynTemporal);
+			Assert::AreEqual(m.signals.dynSpatial, d.signals.dynSpatial);
+			Assert::AreEqual(m.signals.dynField, d.signals.dynField);
+			Assert::AreEqual(m.signals.staticRing, d.signals.staticRing);
+			Assert::AreEqual(m.signals.staticFit, d.signals.staticFit);
+			Assert::AreEqual(m.signals.border, d.signals.border);
+			Assert::AreEqual(m.signals.continuity, d.signals.continuity);
+			// The version 1 fields are unchanged by the trailer.
+			Assert::AreEqual(m.seq, d.seq);
+			Assert::AreEqual(m.confidence, d.confidence);
+			Assert::AreEqual(m.signals.inlierShare, d.signals.inlierShare);
+			Assert::AreEqual(3840, d.picture.right);
+			// A version 2 record cut inside the trailer is refused whole, and the target is left untouched.
+			CameraModel::CameraMotion untouched;
+			untouched.seq = 555;
+			Assert::IsFalse(CameraLink::DecodeRecordPod(buf, n - 1, untouched), L"short trailer");
+			Assert::AreEqual(uint64_t(555), untouched.seq);
+			// The reason text derives from the decoded flags (the static-camera wording survives the codec).
+			CameraModel::CameraMotion s;
+			s.reason = CameraModel::Reason::Ambiguous; s.verdictFlags = CameraModel::kVerdictStaticCamera; s.valid = true;
+			const size_t sn = CameraLink::EncodeRecordPod(s, buf, sizeof(buf));
+			Assert::IsTrue(CameraLink::DecodeRecordPod(buf, sn, d));
+			Assert::AreEqual(std::string(CameraModel::ReasonTextOf(s.reason, s.verdictFlags)),
+				std::string(CameraModel::ReasonTextOf(d.reason, d.verdictFlags)));
+		}
+
+		TEST_METHOD(PodVersion1StillDecodesWithTheNewFieldsAtTheirDefaults)
+		{
+			const CameraModel::CameraMotion m = RichRecord();
+			uint8_t v1[CameraLink::kRecordPodMaxBytes], v2[CameraLink::kRecordPodMaxBytes];
+			const size_t n1 = CameraLink::EncodeRecordPodV1(m, v1, sizeof(v1));
+			const size_t n2 = CameraLink::EncodeRecordPod(m, v2, sizeof(v2));
+			Assert::IsTrue(n1 > 0 && n1 < n2, L"version 1 is the version 2 body without the trailer");
+			Assert::IsTrue(std::memcmp(v1 + 4, v2 + 4, n1 - 4) == 0, L"the shared body is byte-identical");
+			uint32_t magic = 0;
+			std::memcpy(&magic, v1, sizeof(magic));
+			Assert::IsTrue(magic == CameraLink::kRecordPodMagicV1);
+			CameraModel::CameraMotion d;
+			d.verdictFlags = 99; d.layerFlags = 99; d.haveObjectLayer = true; d.layerRisk = 9.0;   // must be reset, not left over
+			d.signals.staticFit = 9.0;
+			Assert::IsTrue(CameraLink::DecodeRecordPod(v1, n1, d));
+			Assert::AreEqual(m.seq, d.seq);
+			Assert::AreEqual(m.confidence, d.confidence);
+			Assert::IsTrue(d.reason == CameraModel::Reason::Ambiguous);
+			Assert::AreEqual(m.signals.inlierShare, d.signals.inlierShare);
+			Assert::AreEqual(int(0), int(d.verdictFlags));
+			Assert::AreEqual(int(0), int(d.layerFlags));
+			Assert::IsFalse(d.haveObjectLayer);
+			Assert::AreEqual(0.0, d.layerRisk);
+			Assert::AreEqual(0.0, d.signals.staticFit);
+			Assert::AreEqual(0.5, d.signals.border);   // the neutral default of an unavailable signal
+			// A version 1 buffer in a full-size slot (trailing bytes are not read) decodes the same.
+			CameraModel::CameraMotion e;
+			Assert::IsTrue(CameraLink::DecodeRecordPod(v1, sizeof(v1), e));
+			Assert::AreEqual(m.seq, e.seq);
+			Assert::AreEqual(int(0), int(e.verdictFlags));
+			Assert::IsFalse(CameraLink::DecodeRecordPod(v1, n1 - 1, e), L"short version 1 body");
+		}
+
+		TEST_METHOD(AnUnknownPodVersionIsRefusedVisibly)
+		{
+			const CameraModel::CameraMotion m = RichRecord();
+			uint8_t buf[CameraLink::kRecordPodMaxBytes];
+			const size_t n = CameraLink::EncodeRecordPod(m, buf, sizeof(buf));
+			const uint32_t future = 0x43524433u;   // "CRD3"
+			std::memcpy(buf, &future, sizeof(future));
+			CameraModel::CameraMotion d;
+			d.seq = 4242;
+			Assert::IsFalse(CameraLink::DecodeRecordPod(buf, n, d), L"a newer version is refused, never half-read");
+			Assert::AreEqual(uint64_t(4242), d.seq);
 		}
 
 		TEST_METHOD(ALateFitIsFittedNotPublishedAndTheHistoryIsUnchanged)

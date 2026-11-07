@@ -110,7 +110,7 @@ namespace CameraLink
 			std::lock_guard<std::mutex> lock(m_traceMutex);
 			m_trace.open(path.c_str(), std::ios::out | std::ios::trunc);
 			if (m_trace.is_open())
-				m_trace << "seq,pairFrom,pairTo,pairSeconds,reason,confidence,type,params,costUs,late,published\n";
+				m_trace << "seq,pairFrom,pairTo,pairSeconds,reason,confidence,type,params,costUs,late,published,verdictFlags,layerFlags,haveObjectLayer\n";
 		}
 		if (m_gpu && m_settings.readbackEntries >= 3)
 			m_ring.reset(new FieldReadbackRing(m_gpu, static_cast<int>(m_settings.readbackEntries), m_log));
@@ -310,13 +310,14 @@ namespace CameraLink
 		std::lock_guard<std::mutex> lock(m_traceMutex);
 		if (m_trace.is_open() && rec)
 		{
-			char b[512];
-			std::snprintf(b, sizeof(b), "%llu,%llu,%llu,%.9g,%s,%.6g,%d,%.9g/%.9g/%.9g/%.9g/%.9g/%.9g/%.9g/%.9g/%.9g,%lld,%d,%d\n",
+			char b[640];
+			std::snprintf(b, sizeof(b), "%llu,%llu,%llu,%.9g,%s,%.6g,%d,%.9g/%.9g/%.9g/%.9g/%.9g/%.9g/%.9g/%.9g/%.9g,%lld,%d,%d,%u,%u,%d\n",
 				(unsigned long long)job.seq, (unsigned long long)rec->pairFrom, (unsigned long long)rec->pairTo, rec->pairSeconds,
 				CameraModel::ReasonTextOf(rec->reason, rec->verdictFlags), rec->confidence, int(rec->params.type),
 				rec->params.h[0], rec->params.h[1], rec->params.h[2], rec->params.h[3], rec->params.h[4], rec->params.h[5],
 				rec->params.h[6], rec->params.h[7], rec->params.h[8],
-				(long long)rec->costMicros, o == PublishOutcome::Published ? 0 : 1, o == PublishOutcome::Published ? 1 : 0);
+				(long long)rec->costMicros, o == PublishOutcome::Published ? 0 : 1, o == PublishOutcome::Published ? 1 : 0,
+				(unsigned)rec->verdictFlags, (unsigned)rec->layerFlags, rec->haveObjectLayer ? 1 : 0);
 			m_trace << b;
 		}
 	}
