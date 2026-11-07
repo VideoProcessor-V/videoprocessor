@@ -41,3 +41,14 @@ the lock re-forms. Never a silent fallback: state shown in Ctrl+I, Config status
 | quality_pattern_threshold | same | float | 0.4..0.9 | 0.6 | advanced | n/a | none | all |
 | quality_pattern_lock | same | bool | on/off | on | advanced | n/a | off -> per-frame decision only | all |
 | quality_pattern_abstain_band | same | float | 0..0.3 | 0.2 | advanced | n/a | widen -> more abstain | all |
+
+## Mapping to the reserved product format (doc 72 items 2 and 3; checked 2026-11-07)
+`core/Products.h` / `ProductCatalog.h` at this base do not yet contain `quality_pattern`, `quality_pattern.causal` or `coding_evidence`
+(the lead appends the reservations at integration, doc 72 step 3), so there is no token mismatch to fix; this unit declares no ids.
+Graph edges per doc 72: `quality_pattern` reads `coding_evidence` lag 0, lead 1, lead 2 and itself at lag 1; `quality_pattern.causal`
+reads `coding_evidence` lag 0 and itself at lag 1 (never `quality_pattern`). Field mapping to the ~64 B record: role I -> anchor-I,
+P -> anchor-P, b -> B-level, abstain -> unknown, repeat -> never recorded (Indicator skips it). Two additions the lead must accept or
+refuse: (a) `HALT` is carried as role unknown + reason bit `overlay_halt` + `halt` flag (no new role value); (b) the lock fields
+(`lock_state`, `lock_period_I/P`, `lock_phase`) extend "GOP-period estimate" and "mini-GOP depth" and need 3 bytes. Reason bits (u16):
+cut_I, pattern_predicted, pixel_confirmed, pixel_override, weak_evidence, overlay_excluded, overlay_halt, lock_acquired,
+lock_reset_cut, lock_reset_overlay, lock_reset_misses, lock_reset_disagreement, short_lead.
