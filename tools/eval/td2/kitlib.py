@@ -89,15 +89,16 @@ def psnr(sse, n, peak=1023.0):
 class FlowSet:
     """dense flows for one clip from a vector directory; thin wrapper on available_detail.Flows."""
 
-    def __init__(self, d, h, w):
-        self.f = ad.Flows(d, h, w)
+    def __init__(self, d, h, w, off=0):
+        """off: absolute index of array frame 0 (flow files are named by absolute frame index)."""
+        self.f = ad.Flows(d, h, w); self.off = off
         self.h, self.w = h, w
 
     def pair(self, a, b):
-        return self.f.pair(a, b)
+        return self.f.pair(a + self.off, b + self.off)
 
     def trim(self, keep):
-        self.f.trim(keep)
+        self.f.trim(keep + self.off)
 
     def has(self, a, b):
         return os.path.isfile(os.path.join(self.f.d, "flow_%06d_%06d.npy" % (a, b)))

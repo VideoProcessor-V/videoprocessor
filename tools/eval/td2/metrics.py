@@ -44,39 +44,70 @@ def flicker_energy(frames_o, fps, mask_b, band=(0.5, 4.0), block_means=None):
     return float(p[sel].sum(0).mean())
 
 
-def istep_ratio(X, Y, anchors_I, mask_b, floor=0.5):
-    """per detected I (frame index i): per block |mean Y(i-1) - mean Y(i)| / |mean X(i-1) - mean X(i)| where the
-    denominator exceeds floor codes; returns dict(p50, p95, agg, n). agg = sum|dY| / sum|dX| over blocks."""
-    rat, sy, sx = [], 0.0, 0.0
+def istep_ratio(X, Y, anchors_I, mask_b, floor=2.0):
+    """F6: per detected I, per-region aggregate ratio sum|dY|/sum|dX| over blocks of mask_b whose |dX| > floor codes
+    (dX, dY = block-mean step between frames I-1 and I); p50/p95 over events (>= 4 I's wanted)."""
+    ev = []
     for i in anchors_I:
         if i < 1:
             continue
         dx = np.abs(bmean(X[i - 1]) - bmean(X[i]))[mask_b]
         dy = np.abs(bmean(Y[i - 1]) - bmean(Y[i]))[mask_b]
         ok = dx > floor
-        rat.extend((dy[ok] / dx[ok]).tolist())
-        sy += float(dy.sum()); sx += float(dx.sum())
-    if not rat:
+        if ok.sum() >= 4:
+            ev.append(float(dy[ok].sum() / dx[ok].sum()))
+    if not ev:
         return dict(p50=float("nan"), p95=float("nan"), agg=float("nan"), n=0)
-    r = np.asarray(rat)
-    return dict(p50=float(np.percentile(r, 50)), p95=float(np.percentile(r, 95)), agg=sy / max(sx, 1e-9), n=len(r))
+    r = np.asarray(ev)
+    return dict(p50=float(np.percentile(r, 50)), p95=float(np.percentile(r, 95)), agg=float(r.mean()), n=len(r))
 
 
-def flat_tiles(ref_frames, tile=32, max_tiles=24, lo=0.15, hi=0.85, grad_max=1.0):
-    """flat, mid-tone tiles chosen from the reference: [(y, x)] by lowest mean gradient (time-mean of the reference)."""
-    m = np.mean(ref_frames[:min(len(ref_frames), 8)], axis=0)
-    L = G(m, 2.0)
-    gy, gx = np.gradient(L)
-    gm = np.hypot(gy, gx)
-    h, w = m.shape
+def istep_bands(X, Y, anchors_I, mask_b, sigmas=(6.0, 2.0)):
+    """per-BAND I-step ratio (Fable A4): bands = low (G6), mid (G2 - G6), fine (x - G2); per block RMS of the band
+    difference across the I boundary, ratio output/received per event, p95 over events."""
+    def bands(x):
+        l, m_ = G(x, sigmas[0]), G(x, sigmas[1])
+        return dict(low=l, mid=m_ - l, fine=x - m_)
+    out = {}
+    for name in ("low", "mid", "fine"):
+        ev = []
+        for i in anchors_I:
+            if i < 1:
+                continue
+            bx0, bx1, by0, by1 = bands(X[i - 1])[name], bands(X[i])[name], bands(Y[i - 1])[name], bands(Y[i])[name]
+            dx = np.sqrt(bmean((bx0 - bx1) ** 2))[mask_b]
+            dy = np.sqrt(bmean((by0 - by1) ** 2))[mask_b]
+            ok = dx > 0.5
+            if ok.sum() >= 4:
+                ev.append(float(dy[ok].sum() / dx[ok].sum()))
+        out[name] = dict(p95=float(np.percentile(ev, 95)) if ev else float("nan"), n=len(ev))
+    return out
+
+
+def flat_tiles(ref_frames, tile=32, max_tiles=24, lo=0.0, hi=0.85, grad_max=1.0, step=4, min_tiles=12):
+    """F9: tiles flat in EVERY (sampled) frame of the reference, dark range included (mean luma 64..., no lower
+    bound beyond 0). Returns ([(y, x)], tile) or ([], tile) = UNTESTABLE when fewer than min_tiles qualify."""
+    idx = list(range(0, len(ref_frames), step))
+    h, w = ref_frames[0].shape
+    gmax = None
+    mean = None
+    for i in idx:
+        L = G(ref_frames[i], 2.0)
+        gy, gx = np.gradient(L)
+        g = np.hypot(gy, gx)
+        gmax = g if gmax is None else np.maximum(gmax, g)
+        mean = L if mean is None else mean + L
+    mean = mean / len(idx)
     cand = []
     for y in range(0, h - tile + 1, tile):
         for x in range(0, w - tile + 1, tile):
-            v = (L[y:y + tile, x:x + tile].mean() - 64) / 876.0
-            g = gm[y:y + tile, x:x + tile].mean()
+            v = (mean[y:y + tile, x:x + tile].mean() - 64) / 876.0
+            g = gmax[y:y + tile, x:x + tile].mean()
             if lo <= v <= hi and g <= grad_max:
                 cand.append((g, y, x))
     cand.sort()
+    if len(cand) < min_tiles:
+        return [], tile
     return [(y, x) for _, y, x in cand[:max_tiles]], tile
 
 
@@ -84,7 +115,7 @@ def grain_stats(frames, tiles):
     """RMS and lag-1 temporal correlation of the (x - G2(x)) residual on the tiles; frames (T,H,W)."""
     tl, t = tiles
     if not tl or len(frames) < 3:
-        return dict(rms=float("nan"), lag1=float("nan"), tiles=0)
+        return dict(rms=float("nan"), lag1=float("nan"), tiles=0, untestable=True)
     res = np.stack([f - G(f, 2.0) for f in frames])
     rms, lag = [], []
     for (y, x) in tl:
@@ -108,12 +139,49 @@ def ghost_share(m, o, valid_px, thr=12.0, c=None):
     return int((v & wrong).sum()), int(v.sum())
 
 
+def ghost_report(M, O, C, valid_px, thr=12.0):
+    """F7: wrong share (>thr codes after G2) over VALID pixels for the received frame (off) and for the output, plus
+    the share of |delta| > 1 pixels whose delta sign disagrees with sign(M - C)."""
+    v = np.asarray(valid_px, bool)
+    if not v.any():
+        return dict(valid=0, wrong_off=0, wrong_out=0, sign_bad=0, sign_n=0)
+    wo = int((v & (np.abs(G(C, 2.0) - G(M, 2.0)) > thr)).sum())
+    wm = int((v & (np.abs(G(O, 2.0) - G(M, 2.0)) > thr)).sum())
+    d = (O - C)
+    sel = v & (np.abs(d) > 1.0)
+    bad = int((sel & (np.sign(d) != np.sign(M - C))).sum())
+    return dict(valid=int(v.sum()), wrong_off=wo, wrong_out=wm, sign_bad=bad, sign_n=int(sel.sum()))
+
+
+def contour_count(o, mask_px, step=1.0):
+    """F8: visibility-weighted contour density on flat blocks: share of pixels in mask where the (sigma 1.5)-smoothed
+    output changes its integer level (a quantisation contour), weighted by 1/(1 + local gradient / 2 codes)."""
+    q = np.round(G(o, 1.5) / step)
+    cx = (np.diff(q, axis=1, prepend=q[:, :1]) != 0)
+    cy = (np.diff(q, axis=0, prepend=q[:1]) != 0)
+    gx = np.abs(G(o, 2.0) - G(o, 6.0))
+    wv = 1.0 / (1.0 + gx / 2.0)
+    c = (cx | cy).astype(np.float32) * wv
+    mk = np.asarray(mask_px, np.float32)
+    return float((c * mk).sum() / max(mk.sum(), 1.0))
+
+
 def retention(m, o, mask_px):
     """fine-band energy ratio E[H(o)^2]/E[H(m)^2] over mask_px (1.0 = detail kept; the TD target is no decay)."""
     mk = np.asarray(mask_px, bool)
     if not mk.any():
         return float("nan")
-    return float((hb(o)[mk] ** 2).mean() / max((hb(m)[mk] ** 2).mean(), 1e-9))
+    ho, hm = hb(o)[mk], hb(m)[mk]
+    return float((ho ** 2).mean() / max((hm ** 2).mean(), 1e-9))
+
+
+def retention_corr(m, o, mask_px):
+    """correlation of the fine bands of output and master over mask_px."""
+    mk = np.asarray(mask_px, bool)
+    if not mk.any():
+        return float("nan")
+    ho, hm = hb(o)[mk].astype(np.float64), hb(m)[mk].astype(np.float64)
+    return float((ho * hm).sum() / max(np.sqrt((ho * ho).sum() * (hm * hm).sum()), 1e-9))
 
 
 def detail_slope(ratios_by_pos):

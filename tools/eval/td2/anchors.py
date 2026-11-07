@@ -24,7 +24,7 @@ def _trim_mean(x, lo=0.1, hi=0.9):
 
 def frame_features(C):
     T = len(C)
-    out = dict(detail=np.zeros(T), block=np.zeros(T), diff=np.zeros(T))
+    out = dict(detail=np.zeros(T), block=np.zeros(T), diff=np.zeros(T), skip=np.zeros(T))
     for t in range(T):
         x = C[t]
         e = bmean(hb(x) ** 2)
@@ -36,9 +36,12 @@ def frame_features(C):
         bs = (dx[:, edge].mean() - dx[:, ~edge].mean())
         out["block"][t] = bs
         if t > 0:
-            out["diff"][t] = np.log(_trim_mean(bmean(np.abs(x - C[t - 1]))) + 1e-3)
+            ad_ = bmean(np.abs(x - C[t - 1]))
+            out["diff"][t] = np.log(_trim_mean(ad_) + 1e-3)
+            out["skip"][t] = float((ad_ < 1.0).mean())     # refresh/skip: share of blocks copied from the previous frame
         else:
             out["diff"][t] = np.nan
+            out["skip"][t] = 0.0
     return out
 
 
@@ -48,9 +51,23 @@ def _z(v):
     return (v - np.nanmean(v)) / (s if s > 1e-9 else 1.0)
 
 
+SKIP_W = 0.5
+
+
+def truth_anchor_flags(types, qp, win=3):
+    """F5: truth anchor = I/P frame OR QP <= local minimum (+-win) + 1."""
+    n = len(types)
+    out = []
+    for t in range(n):
+        q = qp[t] if qp else None
+        loc = [x for x in (qp[max(0, t - win):t + win + 1] if qp else []) if x is not None]
+        out.append(types[t] in "IP" or (q is not None and loc and q <= min(loc) + 1.0))
+    return out
+
+
 def detect(feat, lead=2, delta=0.5):
     """returns string over {I,P,B} (display order). lead 0 = causal (past + current only)."""
-    s = _z(feat["detail"]) + _z(feat["block"])
+    s = _z(feat["detail"]) + _z(feat["block"]) - SKIP_W * _z(feat["skip"])
     T = len(s)
     flags = np.zeros(T, bool)
     for t in range(T):
@@ -74,13 +91,14 @@ def detect(feat, lead=2, delta=0.5):
     return "".join(ty)
 
 
-def score(truth, pred):
+def score(truth, pred, truth_flags=None):
     """recall/precision of anchors (I|P) and of I, over all frames; confident-wrong = predicted anchor that is a B."""
     n = min(len(truth), len(pred))
-    ta = np.array([c in "IP" for c in truth[:n]])
+    ta = np.array(truth_flags[:n] if truth_flags is not None else [c in "IP" for c in truth[:n]], bool)
     pa = np.array([c in "IP" for c in pred[:n]])
     ti = np.array([c == "I" for c in truth[:n]])
     pi = np.array([c == "I" for c in pred[:n]])
+    ta[0] = pa[0] = ti[0] = pi[0] = False          # frame 0 excluded from scoring
 
     def rp(t, p):
         tp = int((t & p).sum())

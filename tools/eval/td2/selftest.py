@@ -33,7 +33,7 @@ class ZeroFlows:
         pass
 
 
-def synth(T=40, h=96, w=128, seed=1, fade=None, step=8.0):
+def synth(T=40, h=96, w=128, seed=1, fade=None, step=8.0, grain=1.2):
     """banded static ramp (steps of `step` codes) + frame-independent texture + per-frame grain; returns (T,h,w) float32."""
     rng = np.random.default_rng(seed)
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -42,7 +42,7 @@ def synth(T=40, h=96, w=128, seed=1, fade=None, step=8.0):
     out = np.empty((T, h, w), np.float32)
     for t in range(T):
         g = 1.0 if fade is None else fade(t)
-        out[t] = banded * g + rng.normal(0, 1.2, (h, w)).astype(np.float32)
+        out[t] = banded * g + rng.normal(0, grain, (h, w)).astype(np.float32)
     return out
 
 
@@ -60,11 +60,21 @@ def unit(log=print):
     # off = identity
     O, _ = carry.run_stage0(C, fl, types, 30.0, mode="off")
     check("off = identity (bit exact)", np.array_equal(O, C))
-    # grain re-add exact: S + (C - S) == C (float32, after integer rounding and in float within 1e-3)
-    S = kl.G(C[3], 2.0)
-    R = C[3] - S
-    check("grain split/re-add exact", np.abs((S + R) - C[3]).max() < 1e-3 and np.array_equal(np.round(S + R), np.round(C[3])),
-          "max err %.2e" % float(np.abs((S + R) - C[3]).max()))
+    # F2: grain is preserved: known white grain sigma 3 (temporally white) -> RMS +-2 %, lag-1 +-0.02, and the carried
+    # delta has ~no energy above the B1 cut (sigma 3)
+    Cg = synth(T, h, w, seed=3, step=8.0, grain=3.0)
+    Og, tg = carry.run_stage0(Cg, fl, types, 30.0, mode="carry", band="b01")
+    tiles = ([(y, x) for y in (0, 32, 64) for x in (0, 32, 64, 96)], 32)
+    g0, g1 = mt.grain_stats(Cg, tiles), mt.grain_stats(Og, tiles)
+    check("grain RMS within +-2 % (known grain sigma 3)", abs(g1["rms"] / g0["rms"] - 1) < 0.02, "%.3f -> %.3f" % (g0["rms"], g1["rms"]))
+    check("grain lag-1 within +-0.02", abs(g1["lag1"] - g0["lag1"]) < 0.02, "%.3f -> %.3f" % (g0["lag1"], g1["lag1"]))
+    dlt = Og[5] - Cg[5]
+    hf = dlt - kl.G(dlt, 3.0)
+    check("carried delta energy above the B1 cut ~ 0", float((hf ** 2).sum()) <= 0.05 * float((dlt ** 2).sum() + 1e-9),
+          "hf/total %.3f" % (float((hf ** 2).sum()) / float((dlt ** 2).sum() + 1e-9)))
+    # anchors output exactly the carried representation (F1): O[a] - C[a] has no energy above the cut either
+    da = Og[24] - Cg[24]
+    check("anchor delta is band-limited like the carry", float(((da - kl.G(da, 3.0)) ** 2).sum()) <= 0.05 * float((da ** 2).sum() + 1e-9))
     # carry with zero delta (flat input: law finds nothing) leaves B frames bit-identical
     flat = np.full((T, h, w), 500.0, np.float32)
     O, _ = carry.run_stage0(flat, fl, types, 30.0, mode="carry", band="b01")
@@ -80,7 +90,7 @@ def unit(log=print):
         import deband_stack as ds
         Y = C[0].astype(np.float64)
         ref = ds.deband_vp(Y, carry.THR_SDR10, Y.shape[0], 0) - Y
-        mine = carry.deband_delta(C[0])
+        mine = carry.deband_delta_hash(C[0])
         # NB deband_stack ring radius uses the same 16 x ref_h/1080 scaling
         check("cv2 law port = deband_stack.deband_vp", np.abs(ref - mine).max() < 0.05, "max diff %.4f codes" % float(np.abs(ref - mine).max()))
     except Exception as e:  # pragma: no cover
@@ -106,7 +116,18 @@ def unit(log=print):
     Cf = synth(T, h, w, fade=lambda t: 1.0 - 0.004 * t)
     Of, _ = carry.run_stage0(Cf, fl, types, 30.0, mode="carry", band="b01")
     dm = np.array([float((Of[t] - Cf[t]).mean()) for t in range(T)])
-    check("fade: mean added delta within +-0.5 code at every frame", np.abs(dm).max() < 0.5, "max |dm| %.3f" % np.abs(dm).max())
+    check("fade: mean added delta within +-0.25 code at every frame", np.abs(dm).max() < 0.25, "max |dm| %.3f" % np.abs(dm).max())
+    # non-zero flows: content translates 2 px/frame; carry must stay valid and apply
+    class ShiftFlows(ZeroFlows):
+        def pair(self, a, b):
+            f = np.zeros((h, w, 2), np.float32)
+            f[..., 0] = -2.0 if b < a else 2.0     # frame_b(p + F) ~ frame_a(p)
+            return f
+    base = synth(1, h, w, seed=5, step=8.0)[0]
+    Cs = np.stack([np.roll(base, 2 * t, axis=1) + np.random.default_rng(t).normal(0, 1.2, (h, w)).astype(np.float32) for t in range(T)])
+    Os, ts = carry.run_stage0(Cs, ShiftFlows(h, w), types, 30.0, mode="carry", band="b01")
+    ap_ = [r["applied"] for r in ts["frames"] if r["type"] == "B"]
+    check("non-zero flows: carry applies on B frames", max(ap_) > 0.2, "max applied %.2f" % max(ap_))
     # metrics sanity
     check("istep_ratio identity = 1", abs(mt.istep_ratio(C, C, [24], np.ones((h // 16, w // 16), bool), floor=0.0)["agg"] - 1.0) < 1e-9)
     return res

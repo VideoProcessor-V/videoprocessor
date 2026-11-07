@@ -48,7 +48,7 @@ def _ring_avg(L, rad, ang):
     return 0.25 * acc
 
 
-def deband_delta(Y, thr=THR_SDR10):
+def deband_delta_hash(Y, thr=THR_SDR10):
     """WP4/5 anchor law (deband_stack.deband_vp, same hash field and ring) as a DELTA: wgt * (ring_avg(L) - L), L the
     sigma-2 low band; the grain residual Y - L is untouched by construction."""
     Y = Y.astype(np.float32)
@@ -59,6 +59,45 @@ def deband_delta(Y, thr=THR_SDR10):
     d = np.abs(L - avg)
     wgt = np.clip((thr - d) / (0.4 * thr), 0.0, 1.0)
     return (wgt * (avg - L)).astype(np.float32)
+
+
+def _ring8(L, rad):
+    h, w = L.shape
+    xx, yy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    acc = 0.0
+    for k in range(8):
+        a = k * np.pi / 4
+        acc = acc + cv2.remap(L, xx + np.float32(rad * np.cos(a)), yy + np.float32(rad * np.sin(a)), cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_REPLICATE)
+    return acc / 8.0
+
+
+S_DENOISE = 3.0     # sigma of the grain-free layer the law reads (F2: the law must not see grain)
+S_BAND = 3.0        # delta is band-limited to this sigma BEFORE the clamp (F1)
+
+
+def deband_delta(Y, thr=THR_SDR10):
+    """smooth anchor law: reads a denoised layer S = G(Y, 3) (no grain), fixed-radius 8-tap ring (no per-pixel hash),
+    weight 1 -> 0 as |S - ring| goes 0.6 x thr -> thr, delta band-limited (sigma 3) before the caller clamps."""
+    Y = Y.astype(np.float32)
+    S = G(Y, S_DENOISE)
+    avg = _ring8(S, 12.0 * Y.shape[0] / 1080.0)
+    d = np.abs(S - avg)
+    wgt = np.clip((thr - d) / (0.4 * thr), 0.0, 1.0)
+    return G((wgt * (avg - S)).astype(np.float32), S_BAND)
+
+
+class Bound:
+    """pixel-domain bound INTERFACE (Fable A5): limits(qp, Y) -> (lo, hi) half-widths in codes for the delta
+    (negative side, positive side); scalars or per-pixel arrays. A verified-grid transform-domain bound plugs in here.
+    Default: QP-derived step estimate, symmetric (lower hard / upper soft asymmetry needs a per-block step estimate)."""
+
+    def limits(self, qp, Y=None):
+        b = anchor_bound(qp)
+        return b, b
+
+
+BOUND = Bound()
 
 
 def anchor_bound(qp):
@@ -72,12 +111,23 @@ def anchor_bound(qp):
 
 def anchor_repair(Y, bound, thr=THR_SDR10):
     """repair delta of an anchor: law, then clamp |delta| <= bound and to the 10-bit range."""
-    d = np.clip(deband_delta(Y, thr), -bound, bound)
+    lo, hi = bound if isinstance(bound, tuple) else (bound, bound)
+    d = np.clip(deband_delta(Y, thr), -lo, hi)
     return np.clip(Y + d, 0.0, 1023.0).astype(np.float32) - Y
 
 
+def rep_delta(slot, band, shape):
+    """the delta in the form that is CARRIED (zero flow): anchors output exactly this (F1)."""
+    h, w = shape
+    if band == "b0":
+        return cv2.resize(slot["b0q"], (w, h), interpolation=cv2.INTER_LINEAR)
+    if band == "b01":
+        return cv2.resize(slot["b0q"], (w, h), interpolation=cv2.INTER_LINEAR) + slot["b1"]
+    return slot["d"]
+
+
 # ---------------------------------------------------------------- bands
-def split_bands(d, s0=4.0, s1=1.5):
+def split_bands(d, s0=6.0, s1=3.0):
     """B0 = G(d, s0) stored at 1/4 res; B1 = G(d, s1) - G(d, s0) at full res (mid band); full = d."""
     h, w = d.shape
     g0 = G(d, s0)
@@ -169,6 +219,8 @@ class Cfg:
     resid_k = 2.5
     agree_hi, agree_lo, change = 0.85, 0.70, 0.25
     rise_s, suspect_s, light_s = 0.15, 0.25, 0.25
+    bound = BOUND
+    cut_hop_floor = 0.15          # one-hop residual share below this = cut (checked BEFORE the anchor branch)
     cut_fb_floor = 0.12           # valid share below this on a frame = cut/flash guard (all EMPTY)
 
 
@@ -187,7 +239,8 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
     wgt = np.zeros((gh, gw), np.float32)
     timer = np.zeros((gh, gw), np.int16)
     slots = {1: None, 2: None}
-    tel = dict(frames=[], mode=mode, band=band)
+    tel = dict(frames=[], mode=mode, band=band, cuts=[])
+    Lstate = {"lt": None}
     cnt_trans = {}
 
     def trans(a, b, why):
@@ -201,14 +254,23 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
         if mode == "off":
             O[t] = Ct
             continue
-        bound = anchor_bound(qp[t] if qp else None)
+        bound_lohi = cfg.bound.limits(qp[t] if qp else None, Ct)
         if mode == "perframe":
-            O[t] = Ct + anchor_repair(Ct, bound, cfg.thr)
+            O[t] = Ct + anchor_repair(Ct, bound_lohi, cfg.thr)
             continue
         # ---- advance chains of live slots
         pb = pf = None
-        if t > 0 and (slots[1] or slots[2]):
+        flows.trim(t - 3)
+        if t > 0:
             pb, pf = flows.pair(t, t - 1), flows.pair(t - 1, t)
+            # F4: cut test BEFORE the anchor branch (one hop: share of pixels explained by the previous frame)
+            hop = np.abs(G(Ct, 2.0) - G(warp(C[t - 1], pb), 2.0)) < 24.0
+            if float(hop.mean()) < cfg.cut_hop_floor:
+                state[:] = EMPTY; origin[:] = 0; wgt[:] = 0; timer[:] = 0
+                slots = {1: None, 2: None}
+                Lstate["lt"] = None
+                tel["cuts"].append(t)
+                cnt_trans["*->EMPTY:cut"] = cnt_trans.get("*->EMPTY:cut", 0) + 1
         for s in (1, 2):
             sl = slots[s]
             if sl is None or t <= sl["idx"]:
@@ -218,18 +280,21 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             else:
                 sl["F"] = pb + bilinear(sl["F"], pb)
                 sl["Gc"] = sl["Gc"] + bilinear(pf, sl["Gc"])
-            sl["light"] = sl.get("light")
         # ---- cut guard (valid share of the I/last slot chain too low)
         if ty in ("I", "P"):
             # ---- anchor: own repair, state updates (REFRESH at I, re-fill at P)
-            D = anchor_repair(Ct, bound, cfg.thr)
-            O[t] = Ct + D
-            S = G(Ct, 2.0)
+            D = anchor_repair(Ct, bound_lohi, cfg.thr)
+            S = G(Ct, S_DENOISE)
             slot = dict(idx=t, d=D, C=Ct)
             if mode == "carry":
                 slot["b0q"], slot["b1"] = split_bands(D)
+                Drep = np.clip(rep_delta(slot, band, (H, W)), -bound_lohi[0], bound_lohi[1])
             else:
                 slot["pa"], slot["pb"] = fit_params(S, S + D)
+                Drep = cv2.resize(slot["pa"], (W, H)) * S + cv2.resize(slot["pb"], (W, H))
+                Drep = np.clip(Drep, -bound_lohi[0], bound_lohi[1])
+            O[t] = Ct + Drep
+            D = Drep
             if ty == "I":
                 slots = {1: slot, 2: None}
                 for a in (EMPTY, INVALID):
@@ -246,6 +311,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
                 slots[2] = slot
                 m = (state == EMPTY) | (state == INVALID) | (state == SUSPECT)
                 if slots[1] is None:
+                    cnt_trans["*->FILLED:re-origin-no-LT"] = cnt_trans.get("*->FILLED:re-origin-no-LT", 0) + 1
                     m = np.ones_like(m)
                 if m.any():
                     cnt_trans["*->FILLED:P-refill"] = cnt_trans.get("*->FILLED:P-refill", 0) + int(m.sum())
@@ -276,7 +342,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             sig = 1.4826 * float(np.median(np.abs(d0[::4, ::4] - np.median(d0[::4, ::4]))))
             ok0 = fbv & (np.abs(d0) < max(40.0, 6 * sig))
             g, o, sup = fit_light(R, Ct, ok0)
-            lt = sl.get("light")
+            lt = Lstate["lt"]      # one causal layer, not reset per slot (F12)
             if lt is None:
                 lt = (np.ones_like(g), np.zeros_like(o))
             else:
@@ -287,7 +353,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
                            for m_ in lt)
             wa = alpha_l * np.clip(sup * 4.0, 0.0, 1.0)   # no support -> keep the previous layer
             lt = ((1 - wa) * lt[0] + wa * g, (1 - wa) * lt[1] + wa * o)
-            sl["light"] = lt
+            Lstate["lt"] = lt
             gF = cv2.resize(lt[0], (W, H), interpolation=cv2.INTER_LINEAR)
             oF = cv2.resize(lt[1], (W, H), interpolation=cv2.INTER_LINEAR)
             d1 = G(Ct, 2.0) - G(gF * R + oF, 2.0)
@@ -349,7 +415,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
                       for x_ in (sl["pa"], sl["pb"])]
                 d_ = mp[0] * St + mp[1]
             msk = px_mask((origin == s), H, W)
-            delta += d_ * msk
+            delta += np.clip(d_, -bound_lohi[0], bound_lohi[1]) * msk
         wpx = cv2.resize(wgt, (gw * BLK, gh * BLK), interpolation=cv2.INTER_LINEAR)
         wpx = np.pad(wpx, ((0, H - wpx.shape[0]), (0, W - wpx.shape[1])), mode="edge")
         vpx = np.zeros((H, W), np.float32)
@@ -363,6 +429,5 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             rec.update(states=np.bincount(state.ravel(), minlength=5).tolist(), applied=float((applied > 0.5).mean()),
                        mean_abs_delta=float(np.abs(applied * delta).mean()), valid=float(vF.mean()))
             tel["frames"].append(rec)
-        flows.trim(t - 2 - 1)
     tel["transitions"] = cnt_trans
     return O, tel

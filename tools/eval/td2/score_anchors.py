@@ -34,7 +34,7 @@ def main(argv=None):
         C = kl.read_luma(c["coded"], c["w"], c["h"], 0, c["frames"])
         f = an.frame_features(C)
         for lead in (2, 0):
-            s = an.score(c["types"], an.detect(f, lead))
+            s = an.score(c["types"], an.detect(f, lead), an.truth_anchor_flags(c["types"], c.get("qp")))
             lines.append("| %s | %s | %d/%d | %.2f | %.2f | %.2f | %.2f | %.2f |" % (
                 c["id"], "L2" if lead else "causal", s["truth_anchors"], s["pred_anchors"], s["anchor_recall"],
                 s["anchor_precision"], s["I_recall"], s["I_precision"], s["false_anchor_share"]))
