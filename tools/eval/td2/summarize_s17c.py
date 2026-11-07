@@ -172,17 +172,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--study", default=r"D:\codex\td2-study")
     ap.add_argument("--final", action="store_true")
+    ap.add_argument("--tag", default="s17c", help="result file prefix / summary name (s17d = fit-carry study)")
     a = ap.parse_args(argv)
-    L = ["# TD2 S-17c summary: law 'rangefit' (range-constrained reconstruction), TWO gates per case", "",
+    L = ["# TD2 %s summary: law 'rangefit' (range-constrained reconstruction), TWO gates per case" % a.tag, "",
          "LAW gate = banding vs off, band_true primary, ratio <= %.2f on still dark AND still sky (ramp-fixture panels; ground truth)." % LAW_MAX,
          "CARRY gate = carry vs the per-frame run of the same law: band_true ratio within +-%.2f, lower cost per frame, flicker/ghost/I-step/grain no worse, A.5 gates." % CARRY_BAND_TOL,
          "Real clips (no band_true ground truth) are labelled NO-GT: the LAW gate is not scored there; only ghost and flicker gate.",
          "Tolerances and exact definitions: tools/eval/td2/summarize_s17c.py docstring. Every verdict prints absolute values.", ""]
-    files = sorted(glob.glob(os.path.join(a.study, "res", "s17c_*.json")))
+    files = sorted(glob.glob(os.path.join(a.study, "res", a.tag + "_*.json")))
     law_tab, carry_tab = [], []
     for f in files:
         d = json.load(open(f))
-        name = os.path.basename(f)[5:-5]
+        name = os.path.basename(f)[len(a.tag) + 1:-5]
         off = d["modes"].get("off")
         if off is None:
             continue
@@ -209,6 +210,11 @@ def main(argv=None):
                 law_tab.append((name, spec, law if syn else None))
             L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.2f |" % (
                 spec, lc, cg, c["ghost"], c["flicker"], c["istep"], c["grain"], c["ret"], r["psnr_all"], r["seconds"] / nf))
+        L += ["", "law cost per mode: fit s/call x calls (anchors; every frame in per-frame) | carried re-evaluation s/call x calls:", ""]
+        for spec, r in d["modes"].items():
+            if r.get("n_fit") or r.get("n_eval"):
+                L.append("- %s: fit %.2f s x %d%s" % (spec, (r.get("t_fit") or 0) / max(r.get("n_fit") or 1, 1), r.get("n_fit") or 0,
+                         ("; re-eval %.2f s x %d" % (r["t_eval"] / max(r["n_eval"], 1), r["n_eval"])) if r.get("n_eval") else ""))
         if syn:
             L += ["", "per-panel band_true net (codes; ratio vs off) per mode:", "", "| mode | " + " | ".join(sorted(off["band_true_panels"])) + " |",
                   "|---|" + "---|" * len(off["band_true_panels"])]
@@ -225,8 +231,8 @@ def main(argv=None):
     L += ["- %s %s: %s" % (n, m, ok(v)) for n, m, v in carry_tab] or ["- none"]
     L += [""]
     if a.final:
-        L += ["<!-- END s17c -->", ""]
-    open(os.path.join(a.study, "SUMMARY-s17c.md"), "w", encoding="utf8").write("\n".join(L))
+        L += ["<!-- END %s -->" % a.tag, ""]
+    open(os.path.join(a.study, "SUMMARY-%s.md" % a.tag), "w", encoding="utf8").write("\n".join(L))
     return 0
 
 
