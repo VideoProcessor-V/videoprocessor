@@ -18,7 +18,11 @@
 //
 // Event contract (doc 78 section 5 / ChainLatch.h): the monitor calls NoteEvent(Cut | Blank | Fade, seq) when its analysis sees one; the
 // event is consumed by the FIRST evaluation of a frame with seq >= the event's seq (so the latch gets the flag on the first Step after the
-// event). A discontinuity (NoteDiscontinuity, a stream-key change, a format change) resets everything at once. A repeat (NoteRepeat) is
+// event; a job replaced by a newer one hands its consumed events to the replacement; while latched an event pulls the next evaluation
+// forward, at most once per second). The monitor reports events from its own analysis worker, so an evaluation that already ran may
+// miss one: the next evaluation carries it with the event's own time (chain/README.md, EVENT TIMING LIMIT). A discontinuity
+// (NoteDiscontinuity, a stream-key change, a format change) resets everything at once and publishes a reset record whose evalSeq is the
+// era's first sequence (one past the newest announced frame). A repeat (NoteRepeat) is
 // skipped without consuming the due slot. The active area and the source time of a frame come from NoteFrame (the monitor's per-frame
 // call on the render thread); a frame whose time is not known yet is extrapolated from the newest two, else skipped (counted).
 //
@@ -96,7 +100,9 @@ namespace SourceIdentity
 			double kernelMargin = 0.0;
 			double familyMargin = 0.0;
 			int linesGated = 0;          // informative lines (the line gate; exact stage only, else 0)
-			bool informative = false;
+			bool informative = false;    // the estimator would use this candidate (judged, enough gated lines, not clustered away)
+			bool evJudged = false;       // ChainEvidence::Judge reached its statistic (exact stage; the gate and the spatial agreement passed)
+			double evStat = 0.0;         // that statistic: the trimmed mean over the gated AND unmasked lines (the LLR input); valid when evJudged
 		};
 		struct AxisDetail
 		{
@@ -112,6 +118,7 @@ namespace SourceIdentity
 			uint64_t seq = 0;
 			int64_t timeUs = 0;
 			uint64_t streamKey = 0;
+			uint32_t shotId = 0;         // the estimator's own detected shot id (the cuts it consumed since the start / reset)
 			int stepCodes = 1;           // 4 = an 8-bit picture, 1 = 10-bit
 			AxisDetail axis[2];
 		};
@@ -191,6 +198,8 @@ namespace SourceIdentity
 			bool WaitIdle(int timeoutMs) const;
 			// Holds the worker back (jobs queue up, newest wins, nothing is processed) / lets it go on. Synchronous mode ignores it.
 			void PauseForTest(bool pause);
+			// Sets the "both axes latched" power flag (the long cadence, the event pull-forward) without a real latch; the next evaluation recomputes it.
+			void ForceLatchedPowerForTest(bool on);
 			// The replay entry: feeds a (dumped) snapshot to the worker as if it had been delivered - its flags, source time and active
 			// rectangle included, no due check, no clock lookup. False when the estimator does not run.
 			bool SubmitLines(const LineSnapshot& snapshot);

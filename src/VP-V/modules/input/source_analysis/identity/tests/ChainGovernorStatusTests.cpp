@@ -193,6 +193,35 @@ namespace Tests
 			Assert::AreEqual(std::string("Source identity: classical only (no frame tap)"), Line(in), L"running without a tap: nothing can arrive");
 		}
 
+		TEST_METHOD(ALostTapAStalledWorkerAndAnUnusableAreaAreOnTheLineNotOnlyInTheDetail)
+		{
+			Input in = Running();
+			in.governor.intervalSec = 1.0;
+			in.wallMsSinceLastEvaluation = 3500.0;
+			Assert::IsTrue(Line(in).find("stalled") == std::string::npos, L"2.5 x the planned interval + 1 s is the limit");
+			in.wallMsSinceLastEvaluation = 3600.0;
+			Assert::AreEqual(std::string("Source identity: stalled (no frames for 4 s)"), Line(in));
+			in.unusableReason = "active area too small for the lines";
+			Assert::AreEqual(std::string("Source identity: stalled (no frames for 4 s, active area too small for the lines)"), Line(in));
+			in.shadow = true;
+			Assert::AreEqual(std::string("Source identity: stalled (no frames for 4 s, active area too small for the lines) [shadow: would-be, classical decides]"), Line(in));
+			in = Running();
+			in.haveRecord = false;
+			in.unusableReason = "active area too small for the lines";
+			Assert::AreEqual(std::string("Source identity: starting (no evaluation yet, active area too small for the lines)"), Line(in));
+			in = Running();
+			in.tapLost = true;
+			in.tapAttached = false;
+			Assert::AreEqual(std::string("Source identity: classical only (frame tap lost: no new frames reach the estimator)"), Line(in),
+				L"a registration that vanished is not shown as a healthy latch");
+			Input slow = Running();
+			slow.governor.intervalSec = 10.0;   // a stretched cadence: the stall limit follows the planned interval
+			slow.wallMsSinceLastEvaluation = 20000.0;
+			Assert::IsTrue(Line(slow).find("stalled") == std::string::npos);
+			slow.wallMsSinceLastEvaluation = 27000.0;
+			Assert::IsTrue(Line(slow).find("stalled") != std::string::npos);
+		}
+
 		TEST_METHOD(TheDetailTextHasTheFieldsGovernorCountsAndEvidenceStatus)
 		{
 			Input in = Running();

@@ -11,10 +11,12 @@
 #include "CppUnitTest.h"
 
 #include "ChainEstimatorFixtures.h"
+#include "GeometryFixtures.h"
 
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -454,6 +456,155 @@ namespace Tests
 			Assert::IsTrue(est.TakeNotice(notice));
 			Assert::IsTrue(notice.find("evidence logging on (shadow)") != std::string::npos, L"a visible one-time notice");
 		}
+
+		// ---- SID-C2b round-2 audit fixes ----------------------------------------------------------------------------------------
+		TEST_METHOD(AnEventConsumedByADroppedJobMovesToTheJobThatReplacedIt)
+		{
+			ManualClock clk;
+			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());   // a real worker thread
+			est.SetMode(C::EstimatorMode::Shadow);
+			est.PauseForTest(true);
+			const Plane plane = MakePlane(kW, kH, 41, 4);
+			est.NoteEvent(C::EstimatorEvent::Cut, 5);
+			est.NoteEvent(C::EstimatorEvent::Blank, 6);
+			Feed(est, plane, 10, 1.0);   // consumes both events; this job is replaced below
+			clk.Set(2000.0);
+			Feed(est, plane, 70, 2.0);   // no event of its own
+			Assert::AreEqual<uint64_t>(1, est.GetCounters().dropped);
+			est.PauseForTest(false);
+			Assert::IsTrue(est.WaitIdle(30000));
+			Assert::AreEqual<uint64_t>(1, est.GetCounters().evaluations);
+			Assert::AreEqual<uint32_t>(C::kEvCut | C::kEvBlank, est.StatusInput().last.flags, L"the latch still sees the cut and the blank on its first Step");
+		}
+
+		TEST_METHOD(ALateEventIsCarriedByTheNextEvaluationWithItsOwnTime)
+		{
+			ManualClock clk;
+			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
+			StartShadow(est);
+			const Plane plane = MakePlane(kW, kH, 42, 4);
+			est.NoteFrame(1, 1.0, 0, 0, 0, 0);
+			est.NoteFrame(5, 1.4, 0, 0, 0, 0);
+			est.NoteFrame(9, 1.8, 0, 0, 0, 0);
+			est.Deliver(View(plane, 5));   // evaluated before the monitor's analysis of frame 4 reported its cut
+			Assert::AreEqual<uint32_t>(0u, est.StatusInput().last.flags);
+			est.NoteEvent(C::EstimatorEvent::Cut, 4);   // late: the analysis worker reports it after the evaluation
+			clk.Set(1100.0);
+			est.Deliver(View(plane, 9));
+			Assert::AreEqual<uint32_t>(C::kEvCut, est.StatusInput().last.flags, L"the next evaluation carries it (the contract holds statistically)");
+			clk.Set(2200.0);
+			est.NoteFrame(13, 2.2, 0, 0, 0, 0);
+			est.Deliver(View(plane, 13));
+			Assert::AreEqual<uint32_t>(0u, est.StatusInput().last.flags, L"and only once");
+		}
+
+		TEST_METHOD(AnEventPullsTheNextEvaluationForwardWhileLatchedAtMostOncePerSecond)
+		{
+			ManualClock clk;
+			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
+			StartShadow(est);
+			const Plane plane = MakePlane(kW, kH, 43, 4);
+			Feed(est, plane, 10, 1.0);
+			Assert::IsFalse(est.Wants());
+			est.NoteEvent(C::EstimatorEvent::Cut, 11);
+			Assert::IsFalse(est.Wants(), L"not latched: the acquiring cadence is already short, nothing is pulled");
+			est.ForceLatchedPowerForTest(true);
+			clk.Set(100.0);
+			est.NoteEvent(C::EstimatorEvent::Cut, 12);
+			Assert::IsTrue(est.Wants(), L"latched: a cut makes the next frame due at once");
+			Feed(est, plane, 20, 2.0);   // evaluated at 100 ms (the evaluation itself recomputes the power flag)
+			Assert::IsFalse(est.Wants());
+			est.ForceLatchedPowerForTest(true);
+			clk.Set(600.0);
+			est.NoteEvent(C::EstimatorEvent::Cut, 21);
+			Assert::IsFalse(est.Wants(), L"a second pull inside one second is refused");
+		}
+
+		TEST_METHOD(ABackToBackDiscontinuityPublishesAResetRecordAtOrAboveTheMonitorFloor)
+		{
+			const Plane plane = MakePlane(kW, kH, 44, 4);
+			{
+				ManualClock clk;
+				C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
+				StartShadow(est);
+				Feed(est, plane, 10, 1.0);
+				est.NoteFrame(20, 2.0, 0, 0, 0, 0);   // announced by the render thread, not delivered
+				est.NoteFrame(30, 3.0, 0, 0, 0, 0);
+				est.NoteDiscontinuity("resync");
+				est.NoteDiscontinuity("format change");   // the monitor sends both at a FULL resync
+				// The monitor's floor is the row sequence after its last analysed frame: at worst the newest announced frame + 1.
+				Assert::IsTrue(Newest(est).evalSeq >= 31u, L"synchronous: the reset record is never below the floor");
+			}
+			ManualClock clk;
+			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());   // a real worker: the two calls coalesce into one reset
+			est.SetMode(C::EstimatorMode::Shadow);
+			Feed(est, plane, 10, 1.0);
+			Assert::IsTrue(est.WaitIdle(30000));
+			est.PauseForTest(true);
+			est.NoteFrame(20, 2.0, 0, 0, 0, 0);
+			est.NoteFrame(30, 3.0, 0, 0, 0, 0);
+			est.NoteDiscontinuity("resync");
+			est.NoteDiscontinuity("format change");
+			est.PauseForTest(false);
+			Assert::IsTrue(est.WaitIdle(30000));
+			const G::Record r = Newest(est);
+			Assert::AreEqual<uint64_t>(31, r.evalSeq, L"the second call keeps the first call's reset clock: the era's first sequence is one past the newest frame");
+			Assert::AreEqual<uint64_t>(1, est.GetCounters().discontinuities);
+		}
+
+		TEST_METHOD(AHotkeyPressWhileOffOrAtLevelLogIsRefusedVisiblyNeverKeptForLater)
+		{
+			const std::string folder = "mem\\sid-evidence";
+			std::shared_ptr<MemFs> fs = std::make_shared<MemFs>();
+			ManualClock clk;
+			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn(), fs, FixedStamp());
+			est.SetSynchronous(true);
+			est.SetEvidence(folder, C::EvidenceLevel::Lines);
+			est.RequestEvidenceDump("early press");   // the estimator is off
+			std::string notice, all;
+			while (est.TakeNotice(notice))
+				all += notice + "\n";
+			Assert::IsTrue(all.find("evidence dump ignored") != std::string::npos, L"a visible notice");
+			est.SetMode(C::EstimatorMode::Shadow);
+			const Plane plane = MakePlane(kW, kH, 45, 4);
+			Feed(est, plane, 10, 1.0);
+			Assert::AreEqual<size_t>(0, fs->CountWithSuffix(folder, ".sidl"), L"the early press does not dump an unrelated moment later");
+
+			ManualClock clk2;
+			C::ChainEstimator logOnly(C::EstimatorSettings(), clk2.Fn(), fs, FixedStamp());
+			logOnly.SetSynchronous(true);
+			logOnly.SetEvidence("mem\\other", C::EvidenceLevel::Log);
+			logOnly.SetMode(C::EstimatorMode::Shadow);
+			Feed(logOnly, plane, 10, 1.0);
+			logOnly.RequestEvidenceDump("press at level log");
+			all.clear();
+			while (logOnly.TakeNotice(notice))
+				all += notice + "\n";
+			Assert::IsTrue(all.find("level log keeps no lines") != std::string::npos, L"said, not only a log row");
+		}
+
+		TEST_METHOD(AStatusLineNamesALostTapAndAStalledEstimator)
+		{
+			int key = 0;
+			ManualClock clk;
+			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
+			est.SetSynchronous(true);
+			Assert::IsTrue(est.AttachTap(&key));
+			est.SetMode(C::EstimatorMode::Shadow);
+			const Plane plane = MakePlane(kW, kH, 46, 4);
+			Feed(est, plane, 10, 1.0);
+			Assert::IsTrue(est.StatusInput().tapAttached);
+			Assert::IsFalse(est.StatusInput().tapLost);
+			Assert::IsTrue(est.StatusLine().find("stalled") == std::string::npos && est.StatusLine().find("tap lost") == std::string::npos,
+				L"a healthy line while frames flow");
+			clk.Set(60000.0);   // a minute without a frame
+			Assert::IsTrue(est.StatusLine().find("stalled (no frames for 60 s") != std::string::npos, L"a stopped worker is not shown as healthy");
+			Tap::UnregisterAll(&key);   // the host tore its registrations down
+			Assert::IsTrue(est.StatusInput().tapLost);
+			Assert::IsFalse(est.StatusInput().tapAttached);
+			Assert::IsTrue(est.StatusLine().find("frame tap lost") != std::string::npos);
+			est.DetachTap();
+		}
 	};
 
 	TEST_CLASS(ChainEstimatorThreadingTests)
@@ -580,6 +731,66 @@ namespace Tests
 			Assert::IsTrue(m.Read().chainNote.empty());
 			Assert::IsFalse(m.SetChainEvidence(std::string(), "bogus"), L"not a level: refused");
 			Assert::IsTrue(m.SetChainEvidence(std::string(), "log+lines"));
+		}
+	};
+
+	// The monitor's feeds into the estimator and its gate clock (SID-C2b round-2 audit fixes 8 and 9). CPU only, synthetic tiles.
+	TEST_CLASS(ChainMonitorFeedTests)
+	{
+	public:
+		typedef SourceResolutionMonitor::Monitor Mon;
+
+		static void AnalyseFlat(Mon& m, double seconds, uint64_t seq)
+		{
+			const int tile = 128, tiles = 8;
+			const std::vector<float> data(static_cast<size_t>(tile) * tile * tiles, 0.5f);   // a flat field: no informative tile
+			const std::vector<float> none;
+			m.AnalyseTilesForTest(data, tiles, seconds, 3840, 2160, none, none, tiles, tile, 64.0 / 1023.0, seq);
+		}
+
+		TEST_METHOD(BlankIsFedOnTheRisingEdgeOnlyNotOnEveryDarkFrame)
+		{
+			Mon m;
+			m.SetChainEnabled(true);
+			C::ChainEstimator& est = m.ChainEstimatorRef();
+			est.SetSynchronous(true);
+			m.SetSourceIdMode(Mon::SourceIdMode::Shadow);
+			Assert::IsTrue(est.Running());
+			const Plane plane = MakePlane(kW, kH, 47, 4);
+			AnalyseFlat(m, 10.0, 2);   // the first flat frame: the Blank edge
+			est.NoteFrame(2, 10.0, 0, 0, 0, 0);
+			est.NoteFrame(3, 10.1, 0, 0, 0, 0);
+			est.Deliver(View(plane, 3));
+			Assert::IsTrue((est.StatusInput().last.flags & C::kEvBlank) != 0u, L"the edge reaches the estimator");
+			AnalyseFlat(m, 10.5, 4);   // still flat: no new edge
+			est.NoteFrame(4, 10.5, 0, 0, 0, 0);
+			est.NoteFrame(5, 10.6, 0, 0, 0, 0);
+			for (int i = 0; i < 200 && !est.Wants(); ++i)   // the estimator's own (real) clock: due again after its interval
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			Assert::IsTrue(est.Wants(), L"fixture: the next evaluation became due");
+			est.Deliver(View(plane, 5));
+			Assert::IsTrue(est.GetCounters().evaluations >= 2, L"fixture: a second evaluation ran");
+			Assert::AreEqual<uint32_t>(0u, est.StatusInput().last.flags & C::kEvBlank, L"a dark scene flags blank once, not on every evaluation");
+		}
+
+		TEST_METHOD(TheChainGateAgeIsMeasuredOnTheRawSourceClockAfterABackwardsSeek)
+		{
+			Mon m;
+			GeoFx::G::HeldState geo;
+			m.SetFrameBound(true, 0);
+			m.SetGeometrySource(&geo);
+			m.SetSourceIdMode(Mon::SourceIdMode::On);
+			auto record = [](uint64_t seq, double timeSec) {
+				return GeoFx::MakeRecord(seq, static_cast<int64_t>(timeSec * 1e6), GeoFx::AppliedAxis(1920, 3840, 5), GeoFx::AppliedAxis(1080, 2160, 5));
+			};
+			std::string why;
+			double fx = 1.0, fy = 1.0;
+			geo.Publish(record(2, 99.6));
+			m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 100.0, 2);
+			Assert::IsFalse(m.SourceIdGeometryFallback().engaged, L"fresh before the seek");
+			geo.Publish(record(3, 39.6));   // the source clock jumped back 60 s; the estimator stamps raw source seconds
+			m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 40.0, 3);
+			Assert::IsFalse(m.SourceIdGeometryFallback().engaged, L"the record stays fresh: the age is measured on the raw clock, not the never-backwards one");
 		}
 	};
 }

@@ -180,6 +180,7 @@ namespace SourceIdentity
 			uint64_t evicted = 0;          // files removed by the FIFO cap
 			uint64_t rows = 0;             // JSON rows written
 			uint64_t failedWrites = 0;
+			bool noFolder = false;         // a level was requested while the estimator runs, but there is no folder (nothing is logged)
 			std::string error;             // the last failure ("" = fine)
 			std::string lastTrigger;       // "<why> @ seq N" of the last raised trigger
 		};
@@ -217,10 +218,13 @@ namespace SourceIdentity
 			// Worker. Handles a requested dump without waiting for the next evaluation (uses the last evaluation's seq).
 			void Poll();
 
+			// Any thread. A one-time notice from outside the log (the estimator's refused hotkey, ...).
+			void PostNotice(const std::string& text);
 			// Any thread.
 			bool TakeNotice(std::string& text);
 			EvidenceStatus GetStatus() const;
-			// "evidence: log+lines, 12.3 MB in sid-evidence (cap 2048 MB), 2 dumps" / "evidence: off" / "evidence: write failed (...)".
+			// "evidence: log+lines, 12.3 MB in sid-evidence (cap 2048 MB), 2 dumps" / "evidence: off" / "evidence: write failed (...)" /
+			// "evidence: log+lines requested, no folder (set the history folder)".
 			std::string StatusText() const;
 
 		private:
@@ -287,6 +291,7 @@ namespace SourceIdentity
 			EvidenceLevel level_ = EvidenceLevel::Off;
 			std::string folder_, mode_, session_, format_;
 			bool noticeGiven_ = false;
+			bool noFolder_ = false, noFolderNoticed_ = false;
 			bool folderLoaded_ = false;
 			std::map<std::string, uint64_t> sizes_;      // managed files: name -> bytes
 			std::string logName_;

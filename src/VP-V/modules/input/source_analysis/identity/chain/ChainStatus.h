@@ -33,7 +33,8 @@ namespace SourceIdentity
 		struct ChainStatusInput
 		{
 			bool running = false;           // the estimator runs (mode shadow or on, not Original)
-			bool tapAttached = false;       // a frame tap owner is attached (without one no frame ever arrives)
+			bool tapAttached = false;       // a frame tap owner is attached and the sink is still registered with it (without one no frame arrives)
+			bool tapLost = false;           // an owner was attached but the registration is gone (host teardown): no frame will come
 			bool shadow = false;            // SHADOW: published and logged, the classical decision stands
 			std::string off;                // why it does not run ("" while running)
 			bool haveRecord = false;
@@ -43,6 +44,7 @@ namespace SourceIdentity
 			GovernorPlan governor;
 			uint64_t evaluations = 0, delivered = 0, dropped = 0, repeatsSkipped = 0, noClock = 0, unusable = 0, stale = 0;
 			std::string unusableReason;     // the latest "no lines" reason ("" = none)
+			double wallMsSinceLastEvaluation = -1.0;   // wall time since the newest evaluation (or the clean start); -1 = not known
 			EvidenceStatus evidence;
 			std::string evidenceText;
 		};
@@ -112,11 +114,19 @@ namespace SourceIdentity
 			const std::string prefix = "Source identity: ";
 			if (!in.running)
 				return prefix + "classical only (" + (in.off.empty() ? std::string("chain estimator off") : in.off) + ")";
+			if (in.tapLost)
+				return prefix + "classical only (frame tap lost: no new frames reach the estimator)";
 			if (!in.tapAttached && !in.haveRecord)
 				return prefix + "classical only (no frame tap)";
 			const std::string tail = in.shadow ? " [shadow: would-be, classical decides]" : "";
+			const std::string noLines = in.unusableReason.empty() ? std::string() : ", " + in.unusableReason;
+			// A worker that stopped, or a source that gives no frames: the line must not keep showing the last result as healthy.
+			const double stallMs = 2.5 * in.governor.intervalSec * 1000.0 + 1000.0;
+			if (in.wallMsSinceLastEvaluation > stallMs)
+				return prefix + "stalled (no frames for " + std::to_string(static_cast<long long>(in.wallMsSinceLastEvaluation / 1000.0 + 0.5)) +
+					" s" + noLines + ")" + tail;
 			if (!in.haveRecord)
-				return prefix + "starting (no evaluation yet)" + tail;
+				return prefix + "starting (no evaluation yet" + noLines + ")" + tail;
 			const Geometry::Record& r = in.record;
 			const bool dec0 = Decided(r.applied[0]), dec1 = Decided(r.applied[1]);
 			std::string body;

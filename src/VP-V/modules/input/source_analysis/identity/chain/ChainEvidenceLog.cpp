@@ -523,6 +523,15 @@ namespace SourceIdentity
 				frames_.clear();
 				probes_.clear();
 				noticeGiven_ = false;   // a later start announces itself again
+				// A level was asked for while the estimator runs, but there is nowhere to write: said on the status line and once as a notice.
+				noFolder_ = active && level != EvidenceLevel::Off && folder.empty();
+				if (noFolder_ && !noFolderNoticed_)
+				{
+					noFolderNoticed_ = true;
+					Notice(std::string("Source identity: evidence logging (") + EvidenceLevelText(level) + ") requested but no history folder is set: nothing is logged");
+				}
+				if (!noFolder_)
+					noFolderNoticed_ = false;
 				PublishStatus();
 				return;
 			}
@@ -548,6 +557,8 @@ namespace SourceIdentity
 			}
 			level_ = level;
 			active_ = true;
+			noFolder_ = false;
+			noFolderNoticed_ = false;
 			if (!WantsLines())
 				ring_.clear();
 			if (!WantsFrames())
@@ -567,6 +578,8 @@ namespace SourceIdentity
 			std::lock_guard<std::mutex> g(pub_);
 			notices_.push_back(text);
 		}
+
+		void EvidenceLog::PostNotice(const std::string& text) { Notice(text); }
 
 		bool EvidenceLog::TakeNotice(std::string& text)
 		{
@@ -595,6 +608,7 @@ namespace SourceIdentity
 			status_.folder = folder_;
 			status_.bytes = bytes;
 			status_.files = static_cast<int>(sizes_.size());
+			status_.noFolder = noFolder_;
 		}
 
 		std::string EvidenceLog::StatusText() const
@@ -603,7 +617,11 @@ namespace SourceIdentity
 			if (!st.error.empty())
 				return "evidence: write failed (" + st.error + ")";
 			if (!st.active)
+			{
+				if (st.noFolder)
+					return std::string("evidence: ") + EvidenceLevelText(st.level) + " requested, no folder (set the history folder)";
 				return "evidence: off";
+			}
 			char b[200];
 			std::snprintf(b, sizeof(b), "evidence: %s, %.1f MB in sid-evidence (cap %.0f MB), %llu dumps", EvidenceLevelText(st.level),
 				static_cast<double>(st.bytes) / (1024.0 * 1024.0), static_cast<double>(s_.capBytes) / (1024.0 * 1024.0),
@@ -1035,7 +1053,20 @@ namespace SourceIdentity
 
 		void EvidenceLog::Poll()
 		{
-			if (!active_ || !haveLastEval_)
+			if (!active_)
+			{
+				// A deliberate press is never silently kept for later (it would dump an unrelated moment): it is refused, visibly.
+				bool pending = false;
+				{
+					std::lock_guard<std::mutex> g(pub_);
+					pending = hotkeyPending_;
+					hotkeyPending_ = false;
+				}
+				if (pending)
+					Notice("Source identity: evidence dump ignored (evidence logging is off or has no folder)");
+				return;
+			}
+			if (!haveLastEval_)
 				return;
 			bool pending = false;
 			std::string why;
@@ -1188,6 +1219,10 @@ namespace SourceIdentity
 				}
 			}
 			const bool writes = allowed && WantsLines();
+			if (hotkey && !allowed)
+				Notice("Source identity: evidence dump ignored (a dump was made a moment ago)");
+			else if (hotkey && !writes)
+				Notice("Source identity: evidence dump ignored (level log keeps no lines: use log+lines)");
 			Json j;
 			j.Obj();
 			j.Key("t").Str("trigger");

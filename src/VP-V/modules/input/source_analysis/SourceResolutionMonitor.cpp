@@ -88,7 +88,10 @@ if (tile < int(tiles) && g.y < ts) {
 			}
 		}
 		if (GetEnvironmentVariableA("VP_SOURCE_ID_EVIDENCE", value, sizeof(value)) > 0)
-			SetChainEvidence(std::string(), value);
+		{
+			if (!SetChainEvidence(std::string(), value))
+				DebugLog::Log("VP_SOURCE_ID_EVIDENCE=%s is not an evidence level (off | log | log+lines | log+lines+frames): ignored", value);
+		}
 	}
 
 	Monitor::~Monitor()
@@ -472,8 +475,11 @@ if (tile < int(tiles) && g.y < ts) {
 			sourceIdResetPending.store(true, std::memory_order_release);
 		}
 		if (chainEnabled.load(std::memory_order_acquire))
+		{
+			chainEst->SetOriginalPathway(originalPathway.load(std::memory_order_acquire));   // the estimator's own status says "Original pathway"
 			chainEst->SetMode(mode == SourceIdMode::On ? SourceIdentity::Chain::EstimatorMode::On :
 				(mode == SourceIdMode::Shadow ? SourceIdentity::Chain::EstimatorMode::Shadow : SourceIdentity::Chain::EstimatorMode::Off));   // SID-C2b
+		}
 	}
 
 	namespace
@@ -569,6 +575,7 @@ if (tile < int(tiles) && g.y < ts) {
 		if (on)
 		{
 			SetGeometrySource(&chainEst->Held());
+			chainEst->SetOriginalPathway(originalPathway.load(std::memory_order_acquire));
 			const SourceIdMode mode = GetSourceIdMode();
 			chainEst->SetMode(mode == SourceIdMode::On ? Chain::EstimatorMode::On :
 				(mode == SourceIdMode::Shadow ? Chain::EstimatorMode::Shadow : Chain::EstimatorMode::Off));
@@ -584,7 +591,7 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::SetChainTap(const void* owner)
 	{
-		chainTapExplicit = owner != nullptr;
+		chainTapExplicit.store(owner != nullptr, std::memory_order_release);
 		if (owner != nullptr) chainEst->AttachTap(owner);
 		else chainEst->DetachTap();
 	}
@@ -937,7 +944,7 @@ if (tile < int(tiles) && g.y < ts) {
 			const float ax1 = (std::min)(static_cast<float>(luma->params.w), (std::max)(source.crop.x0, source.crop.x1));
 			const float ay1 = (std::min)(static_cast<float>(luma->params.h), (std::max)(source.crop.y0, source.crop.y1));
 			const bool hasCrop = ax1 > ax0 && ay1 > ay0;
-			if (!chainTapExplicit && (chainProbe++ % 60u) == 0u)
+			if (!chainTapExplicit.load(std::memory_order_acquire) && (chainProbe++ % 60u) == 0u)
 			{
 				const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
 				if (owners.size() == 1)
@@ -1194,6 +1201,7 @@ if (tile < int(tiles) && g.y < ts) {
 		qualitySmoothed = -1.0;
 		bitsSmoothed = 0.0;
 		lastAnalysedSeconds = -1.0;
+		chainWasBlank = false;   // a new era: the first blank frame is an edge again
 		// Source identity (worker thread): a new title/source starts from native/unknown (no stamp: the Indicator's FULL
 		// already bumps both axes).
 		// The era's first sequence: P14g records sealed before it are never used (SourceIdPipeline.h GeometryFloor).
@@ -1508,7 +1516,11 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			// SID-C2b: the events the chain latch needs on its first evaluation after them, and the classical decision to compare with.
 			if (cutFlag) chainEst->NoteEvent(SourceIdentity::Chain::EstimatorEvent::Cut, rowSequence);
-			if (!frame.informative()) chainEst->NoteEvent(SourceIdentity::Chain::EstimatorEvent::Blank, rowSequence);
+			// Blank is an edge: a dark or flat scene flags it once, not on every evaluation (that would restart the contrary runs and
+			// open the T_min bypass in the latch). Fade is not fed today (no fade source: listed in the chain README gaps).
+			const bool blankNow = !frame.informative();
+			if (blankNow && !chainWasBlank) chainEst->NoteEvent(SourceIdentity::Chain::EstimatorEvent::Blank, rowSequence);
+			chainWasBlank = blankNow;
 			chainEst->SetClassical(snapshot.reading, snapshot.axisRatioX < 1.0 ? snapshot.axisRatioX : snapshot.declaredRatio,
 				snapshot.axisRatioY < 1.0 ? snapshot.axisRatioY : snapshot.declaredRatio);
 		}
@@ -1801,7 +1813,10 @@ if (tile < int(tiles) && g.y < ts) {
 		// SID-C2a: the chain gate is evaluated on every call (the fallback decision and the hold text stay current). While the CLASSICAL
 		// uniform path holds a re-base the factors are that uniform one: the chain's per-axis value takes over only when it ends (a
 		// documented limitation; the chain never deepens a classical re-base).
-		const ChainGate chain = SourceIdChainGate(now, nativeWidth, nativeHeight);
+		// The chain records are stamped in the frame's RAW source seconds (the estimator and the P14 pipeline use them); the mapped,
+		// never-backwards decision clock would read every record stale for the rest of the session after a backwards seek.
+		const double gateNow = seconds >= 0.0 ? seconds : now;
+		const ChainGate chain = SourceIdChainGate(gateNow, nativeWidth, nativeHeight);
 		if (uniform < 1.0)
 		{
 			factorX = factorY = uniform;

@@ -105,9 +105,11 @@ namespace SourceIdentity
 			EvaluationObserver observer;   // set before the estimator runs
 			std::atomic<double> nextDueMs{ 0.0 };
 			std::atomic<double> intervalMs{ 1000.0 };
+			std::atomic<double> lastEventDueMs{ -1e18 };   // the last time an event pulled the next evaluation forward (at most once per second)
+			std::atomic<double> lastEvalWallMs{ -1.0 };    // wall time the newest evaluation finished (-1: none since the start)
+			std::atomic<double> runStartMs{ 0.0 };         // wall time of the clean start
 			std::atomic<uint64_t> streamKeyA{ 0 };
 			std::atomic<bool> haveKeyA{ false };
-			std::atomic<int> outstanding{ 0 };
 			std::atomic<uint64_t> cEvaluations{ 0 }, cDelivered{ 0 }, cDropped{ 0 }, cRepeats{ 0 }, cNoClock{ 0 }, cUnusable{ 0 },
 				cStale{ 0 }, cDiscontinuities{ 0 };
 
@@ -177,16 +179,19 @@ namespace SourceIdentity
 			}
 
 			// ---- lifecycle ------------------------------------------------------------------------------------------------
-			void RecomputeRunning()
+			// With `m` held: the requested mode / Original flag and `running` change together (two threads cannot leave running true
+			// beside an applied Off).
+			void RecomputeRunningLocked()
 			{
 				const bool now = modeA.load(std::memory_order_acquire) != static_cast<int>(EstimatorMode::Off) &&
 					!originalA.load(std::memory_order_acquire) && !stopped.load(std::memory_order_acquire);
 				const bool was = running.exchange(now, std::memory_order_acq_rel);
 				if (now && !was)
 				{
-					std::lock_guard<std::mutex> lk(m);
 					++runEpoch;
 					cfgDirty = true;
+					runStartMs.store(nowMs(), std::memory_order_release);   // the status must not read "stalled" before the worker's first pass
+					lastEvalWallMs.store(-1.0, std::memory_order_release);
 				}
 			}
 
@@ -243,9 +248,9 @@ namespace SourceIdentity
 					std::lock_guard<std::mutex> lk(m);
 					reqMode = mode;
 					cfgDirty = true;
+					modeA.store(static_cast<int>(mode), std::memory_order_release);
+					RecomputeRunningLocked();
 				}
-				modeA.store(static_cast<int>(mode), std::memory_order_release);
-				RecomputeRunning();
 				UpdateTap();
 				Wake();
 			}
@@ -256,9 +261,9 @@ namespace SourceIdentity
 					std::lock_guard<std::mutex> lk(m);
 					reqOriginal = original;
 					cfgDirty = true;
+					originalA.store(original, std::memory_order_release);
+					RecomputeRunningLocked();
 				}
-				originalA.store(original, std::memory_order_release);
-				RecomputeRunning();
 				UpdateTap();
 				Wake();
 			}
@@ -324,6 +329,12 @@ namespace SourceIdentity
 
 			void RequestDump(const std::string& why)
 			{
+				if (!running.load(std::memory_order_acquire))
+				{
+					// A press while nothing runs is refused visibly, never kept to dump an unrelated moment after a later start.
+					log.PostNotice("Source identity: evidence dump ignored (the chain estimator is not running)");
+					return;
+				}
 				{
 					std::lock_guard<std::mutex> lk(m);
 					hotkeyPending = true;
@@ -357,10 +368,25 @@ namespace SourceIdentity
 				EventRec e;
 				e.seq = seq;
 				e.kind = static_cast<int>(kind);
-				std::lock_guard<std::mutex> lk(m);
-				events.push_back(e);
-				while (static_cast<int>(events.size()) > cfg.eventCap)
-					events.erase(events.begin());
+				{
+					std::lock_guard<std::mutex> lk(m);
+					events.push_back(e);
+					while (static_cast<int>(events.size()) > cfg.eventCap)
+						events.erase(events.begin());
+				}
+				if (latchedPower.load(std::memory_order_acquire))
+				{
+					// While latched the cadence is long (5 s, more when stretched): a cut / blank / fade pulls the next evaluation forward
+					// (at most once per second) so the regime boundary is seen at the cut, not seconds later (doc 78 section 3).
+					const double now = nowMs();
+					const double last = lastEventDueMs.load(std::memory_order_acquire);
+					if (now - last >= 1000.0 || now < last)
+					{
+						lastEventDueMs.store(now, std::memory_order_release);
+						if (nextDueMs.load(std::memory_order_acquire) > now)
+							nextDueMs.store(now, std::memory_order_release);
+					}
+				}
 			}
 
 			void NoteRepeat(uint64_t seq)
@@ -380,13 +406,12 @@ namespace SourceIdentity
 				{
 					std::lock_guard<std::mutex> lk(m);
 					++gen;
-					haveResetClock = !clock.empty();
-					if (haveResetClock)
+					if (!clock.empty())   // a second call right behind the first (the clock is already cleared) keeps the first call's record
 					{
+						haveResetClock = true;
 						resetSeq = clock.back().seq;
 						resetTimeUs = static_cast<int64_t>(std::llround(clock.back().seconds * 1e6));
 					}
-					outstanding.fetch_sub(static_cast<int>(jobs.size()), std::memory_order_acq_rel);
 					jobs.clear();
 					events.clear();
 					repeats.clear();
@@ -543,6 +568,10 @@ namespace SourceIdentity
 					nextDueMs.store(now + interval, std::memory_order_release);
 					return;
 				}
+				{
+					std::lock_guard<std::mutex> lk(statusMutex);
+					unusableReason.clear();   // lines were taken: an earlier "area too small" no longer applies
+				}
 				snap->seq = v.seq;
 				snap->timeUs = static_cast<int64_t>(std::llround(seconds * 1e6));
 				snap->streamKey = key;
@@ -599,12 +628,20 @@ namespace SourceIdentity
 					job.snap = snap;
 					while (static_cast<int>(jobs.size()) >= cfg.queueDepth)
 					{
-						jobs.pop_front();   // newest wins
-						outstanding.fetch_sub(1, std::memory_order_acq_rel);
+						// Newest wins, but the events the dropped job carried were consumed from the pending list: they move to the new
+						// snapshot, so the latch still sees them on its first Step (ChainLatch contract).
+						const std::shared_ptr<const LineSnapshot>& old = jobs.front().snap;
+						if (old)
+						{
+							snap->flags |= old->flags;
+							snap->cuts += old->cuts;
+							if (snap->eventTimeUs < 0)
+								snap->eventTimeUs = old->eventTimeUs;
+						}
+						jobs.pop_front();
 						cDropped.fetch_add(1, std::memory_order_relaxed);
 					}
 					jobs.push_back(std::move(job));
-					outstanding.fetch_add(1, std::memory_order_acq_rel);
 				}
 				cDelivered.fetch_add(1, std::memory_order_relaxed);
 				nextDueMs.store(now + interval, std::memory_order_release);
@@ -627,11 +664,9 @@ namespace SourceIdentity
 					while (static_cast<int>(jobs.size()) >= cfg.queueDepth)
 					{
 						jobs.pop_front();
-						outstanding.fetch_sub(1, std::memory_order_acq_rel);
 						cDropped.fetch_add(1, std::memory_order_relaxed);
 					}
 					jobs.push_back(std::move(job));
-					outstanding.fetch_add(1, std::memory_order_acq_rel);
 				}
 				if (sync.load(std::memory_order_acquire))
 					Pump();
@@ -642,7 +677,10 @@ namespace SourceIdentity
 
 			void Pause(bool pause)
 			{
-				paused.store(pause, std::memory_order_release);
+				{
+					std::lock_guard<std::mutex> lk(m);   // under the worker's wait lock: no lost wake-up
+					paused.store(pause, std::memory_order_release);
+				}
 				if (!pause)
 					cv.notify_all();
 			}
@@ -667,10 +705,11 @@ namespace SourceIdentity
 			// All the work that is waiting, on the calling thread (the worker, or any thread in synchronous mode).
 			void Pump()
 			{
-				if (paused.load(std::memory_order_acquire) && !sync.load(std::memory_order_acquire))
+				auto heldBack = [this]() { return paused.load(std::memory_order_acquire) && !sync.load(std::memory_order_acquire); };
+				if (heldBack())
 					return;
 				std::lock_guard<std::mutex> pl(procMutex);
-				while (Step())
+				while (!heldBack() && Step())   // a pause set while draining takes effect before the next job
 				{
 				}
 			}
@@ -721,7 +760,6 @@ namespace SourceIdentity
 						cStale.fetch_add(1, std::memory_order_relaxed);
 					else
 						Process(job);
-					outstanding.fetch_sub(1, std::memory_order_acq_rel);
 				}
 				log.Poll();
 				return true;
@@ -763,6 +801,13 @@ namespace SourceIdentity
 				held.Reset();
 				nextDueMs.store(0.0, std::memory_order_release);
 				intervalMs.store(cfg.governor.acquiringIntervalSec * 1000.0, std::memory_order_release);
+				lastEventDueMs.store(-1e18, std::memory_order_release);
+				lastEvalWallMs.store(-1.0, std::memory_order_release);
+				runStartMs.store(nowMs(), std::memory_order_release);
+				{
+					std::lock_guard<std::mutex> lm(m);
+					haveResetClock = false;   // the discontinuity record of an earlier run is meaningless now
+				}
 				std::lock_guard<std::mutex> lk(statusMutex);
 				haveStatusEval = false;
 				statusPlan = gov.Plan(false);
@@ -779,12 +824,12 @@ namespace SourceIdentity
 
 			static bool AxisLatched(const ChainLatch& l) { return l.HasApplied(); }
 
-			Geometry::Record MakeRecord(const LatchOutput out[2], uint64_t seq, int64_t timeUs, const LineRect& area, double costMs,
-				double intervalSec)
+			Geometry::Record MakeRecord(const LatchOutput out[2], uint64_t seq, int64_t timeUs, uint64_t recordStreamKey, const LineRect& area,
+				double costMs, double intervalSec)
 			{
 				Geometry::Record rec;
 				rec.flags = static_cast<uint16_t>(modeA.load(std::memory_order_acquire) == static_cast<int>(EstimatorMode::Shadow) ? Geometry::kFlagShadow : 0);
-				rec.streamKey = streamKeyA.load(std::memory_order_acquire);
+				rec.streamKey = recordStreamKey;   // the evaluated snapshot's key, not the live one (a key change mid-evaluation)
 				rec.evalSeq = seq;
 				rec.evalTimeUs = timeUs;
 				rec.maxAgeUs = Geometry::MaxAgeUs(static_cast<int64_t>(std::llround(intervalSec * 1e6)));
@@ -841,20 +886,27 @@ namespace SourceIdentity
 				if (haveEvaluated)
 				{
 					const GovernorPlan plan = gov.Plan(false);
-					// evalSeq >= the era's first sequence: the newest frame the monitor had announced when the discontinuity came.
-					uint64_t seq = lastSeq;
+					// evalSeq = the era's FIRST sequence: one past the newest frame the monitor had announced (or evaluated) when the
+					// discontinuity came. The monitor's floor is the row sequence after the last analysed frame, so the newest announced
+					// frame itself can sit just below it; one past never does. The reset clock is consumed here.
+					uint64_t base = lastSeq;
 					int64_t timeUs = lastTimeUs;
 					{
 						std::lock_guard<std::mutex> lk(m);
-						if (haveResetClock && resetSeq >= seq)
+						if (haveResetClock)
 						{
-							seq = resetSeq;
-							timeUs = resetTimeUs;
+							if (resetSeq >= base)
+							{
+								base = resetSeq;
+								timeUs = resetTimeUs;
+							}
+							haveResetClock = false;
 						}
 					}
+					const uint64_t seq = base + 1;
 					lastSeq = seq;
 					lastTimeUs = timeUs;
-					held.Publish(MakeRecord(out, seq, timeUs, lastActive, 0.0, plan.intervalSec));
+					held.Publish(MakeRecord(out, seq, timeUs, streamKeyA.load(std::memory_order_acquire), lastActive, 0.0, plan.intervalSec));
 				}
 				log.OnDiscontinuity(lastTimeUs, cause);
 				std::lock_guard<std::mutex> lk(statusMutex);
@@ -1012,6 +1064,7 @@ namespace SourceIdentity
 					d.seq = s.seq;
 					d.timeUs = s.timeUs;
 					d.streamKey = s.streamKey;
+					d.shotId = shotId;   // the estimator's own detected shot (obs.shotId above)
 					d.stepCodes = step;
 					for (int a = 0; a < 2; ++a)
 					{
@@ -1044,7 +1097,9 @@ namespace SourceIdentity
 								if (cr.lineCount >= 1 && k < run[a].up.candidateCount)
 								{
 									cd.linesGated = run[a].up.cand[k].linesGated;
-									cd.informative = run[a].up.cand[k].informative;
+									cd.informative = run[a].up.cand[k].informative && run[a].up.cand[k].statValid;
+									cd.evJudged = run[a].up.cand[k].statValid;
+									cd.evStat = run[a].up.cand[k].stat;
 									++k;
 								}
 							}
@@ -1109,12 +1164,13 @@ namespace SourceIdentity
 				nextDueMs.store(t0 + plan.intervalSec * 1000.0, std::memory_order_release);
 				intervalMs.store(plan.intervalSec * 1000.0, std::memory_order_release);
 
-				const Geometry::Record rec = MakeRecord(out, s.seq, s.timeUs, s.active, cost, plan.intervalSec);
+				const Geometry::Record rec = MakeRecord(out, s.seq, s.timeUs, s.streamKey, s.active, cost, plan.intervalSec);
 				held.Publish(rec);
 				haveEvaluated = true;
 				lastTimeUs = s.timeUs;
 				lastSeq = s.seq;
 				cEvaluations.fetch_add(1, std::memory_order_relaxed);
+				lastEvalWallMs.store(nowMs(), std::memory_order_release);
 
 				LogEval le;
 				le.seq = s.seq;
@@ -1153,8 +1209,20 @@ namespace SourceIdentity
 				ChainStatusInput in;
 				const int mode = modeA.load(std::memory_order_acquire);
 				in.shadow = mode == static_cast<int>(EstimatorMode::Shadow);
-				in.tapAttached = TapAttachedConst();
+				{
+					namespace Tap = VpFrameAnalysis::SourceFrameTap;
+					const void* owner = tapOwnerAtomic.load(std::memory_order_acquire);
+					// Attached = an owner is set AND the sink is still registered with it (a host teardown removes registrations silently).
+					in.tapAttached = owner != nullptr && Tap::Registered(owner, kSinkName);
+					in.tapLost = running.load(std::memory_order_acquire) && owner != nullptr && !in.tapAttached;
+				}
 				in.running = running.load(std::memory_order_acquire);
+				if (in.running)
+				{
+					const double last = lastEvalWallMs.load(std::memory_order_acquire);
+					const double since = nowMs() - (last >= 0.0 ? last : runStartMs.load(std::memory_order_acquire));
+					in.wallMsSinceLastEvaluation = since < 0.0 ? 0.0 : since;
+				}
 				if (!in.running)
 				{
 					if (originalA.load(std::memory_order_acquire))
@@ -1283,6 +1351,7 @@ namespace SourceIdentity
 		void ChainEstimator::SetSynchronous(bool on) { st_->sync.store(on, std::memory_order_release); }
 		bool ChainEstimator::WaitIdle(int timeoutMs) const { return st_->WaitIdle(timeoutMs); }
 		void ChainEstimator::PauseForTest(bool pause) { st_->Pause(pause); }
+		void ChainEstimator::ForceLatchedPowerForTest(bool on) { st_->latchedPower.store(on, std::memory_order_release); }
 		bool ChainEstimator::SubmitLines(const LineSnapshot& snapshot) { return st_->SubmitSnapshot(snapshot); }
 	}
 }

@@ -577,7 +577,8 @@ namespace SourceResolutionMonitor
 		mutable std::string chainStatusText, chainNotice;
 		mutable std::chrono::steady_clock::time_point chainStatusAt{}, chainNoticeAt{};
 		mutable bool chainStatusValid = false;
-		bool chainTapExplicit = false;       // SetChainTap(owner) was called: no auto-discovery
+		std::atomic<bool> chainTapExplicit{ false };   // SetChainTap(owner) was called (any thread): no auto-discovery (render thread reads it)
+		bool chainWasBlank = false;         // worker: the previous analysed frame was non-informative (the Blank event fires on the rising edge only)
 		unsigned chainProbe = 0;             // render thread: frames since the last owner probe
 		std::string chainFormatSent;         // render thread: the input format text last handed to the estimator
 		// The chain gate at `now` (render thread): which axes the chain may engage (latched, kernel verified, consensus agrees).

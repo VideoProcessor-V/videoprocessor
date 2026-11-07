@@ -155,7 +155,14 @@ namespace Tests
 			env.log->Close(3000000, "test");
 			Assert::IsFalse(env.log->Active());
 			Assert::AreEqual<size_t>(0, env.fs->FileCount());
-			Assert::AreEqual(std::string("evidence: off"), env.log->StatusText());
+			Assert::AreEqual(std::string("evidence: log+lines requested, no folder (set the history folder)"), env.log->StatusText(),
+				L"a level asked for while the estimator runs, with nowhere to write: said, not silently off");
+			std::string notice, all;
+			while (env.log->TakeNotice(notice))
+				all += notice + "\n";
+			Assert::IsTrue(all.find("no history folder is set") != std::string::npos, L"and said once as a notice");
+			env.log->Configure(kFolder, C::EvidenceLevel::Off, false, "shadow");
+			Assert::AreEqual(std::string("evidence: off"), env.log->StatusText(), L"nothing requested while nothing runs: plainly off");
 		}
 
 		TEST_METHOD(AVisibleNoticeComesOnceWhenItStarts)
@@ -325,6 +332,49 @@ namespace Tests
 					Assert::AreEqual(std::string("SIDF"), data.substr(0, 4));
 				}
 			}
+		}
+
+		TEST_METHOD(AHotkeyPressWhileTheLogIsInactiveIsRefusedWithANoticeAndNotKept)
+		{
+			Env env;
+			env.log->Configure(kFolder, C::EvidenceLevel::Lines, false, "shadow");   // the estimator is off
+			env.log->RequestDump("hotkey");
+			env.log->Poll();
+			std::string notice, all;
+			while (env.log->TakeNotice(notice))
+				all += notice + "\n";
+			Assert::IsTrue(all.find("evidence dump ignored") != std::string::npos, L"a visible refusal");
+			env.log->Configure(kFolder, C::EvidenceLevel::Lines, true, "shadow");
+			env.log->OnEvaluation(MakeEval(1, 1.0), nullptr);
+			env.log->Poll();
+			Assert::AreEqual<uint64_t>(0, env.log->GetStatus().dumps, L"the old press does not fire at an unrelated later moment");
+		}
+
+		TEST_METHOD(ADebouncedOrLevelLogHotkeyPressSaysSo)
+		{
+			Env env(C::EvidenceLogSettings(), C::EvidenceLevel::Log);
+			env.log->OnEvaluation(MakeEval(1, 1.0), nullptr);
+			std::string notice, all;
+			while (env.log->TakeNotice(notice))
+				all += notice + "\n";
+			env.clk.Set(1000.0);
+			env.log->RequestDump("hotkey");
+			env.log->Poll();
+			while (env.log->TakeNotice(notice))
+				all += notice + "\n";
+			Assert::IsTrue(all.find("level log keeps no lines") != std::string::npos, L"the press at level log is said, not only a log row");
+			Env lines;
+			lines.log->OnEvaluation(MakeEval(1, 1.0), nullptr);
+			lines.clk.Set(1000.0);
+			lines.log->RequestDump("hotkey");
+			lines.log->Poll();
+			lines.clk.Set(2000.0);
+			lines.log->RequestDump("hotkey");   // inside the 5 s debounce
+			lines.log->Poll();
+			all.clear();
+			while (lines.log->TakeNotice(notice))
+				all += notice + "\n";
+			Assert::IsTrue(all.find("a dump was made a moment ago") != std::string::npos, L"a debounced press is said");
 		}
 
 		TEST_METHOD(TheHotkeyMayComeFromAnotherThread)
