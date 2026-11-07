@@ -79,7 +79,8 @@ def extract_v3(coded, w, h, nframes, dedupe_tol=0, progress=None):
     flow_prev_to_prev = None
     nin = 0
     onset_t = -10 ** 6
-    with open(coded, "rb") as f:
+    import contextlib
+    with (contextlib.nullcontext(coded) if hasattr(coded, "read") else open(coded, "rb")) as f:    # path or readable stream (decode pipe)
         for i in range(T):
             x = av.read_frame(f, w, h)
             if x is None:
