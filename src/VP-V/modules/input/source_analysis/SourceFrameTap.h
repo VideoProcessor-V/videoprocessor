@@ -285,6 +285,17 @@ namespace VpFrameAnalysis
 			return it == r.generations.end() ? 0u : it->second;
 		}
 		inline uint64_t Epoch() { return Reg().epoch.load(std::memory_order_acquire); }
+		// The renderer identities that registered a store (Host::Owner): a module that is not told its renderer finds it here when
+		// exactly one exists.
+		inline std::vector<const void*> StoreOwners()
+		{
+			Registry& r = Reg();
+			std::lock_guard<std::mutex> lock(r.mutex);
+			std::vector<const void*> out;
+			for (const auto& s : r.stores)
+				out.push_back(s.first);
+			return out;
+		}
 		inline FrameAnalysis::Store* StoreFor(const void* owner)
 		{
 			if (!owner)

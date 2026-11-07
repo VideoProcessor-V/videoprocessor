@@ -559,8 +559,13 @@ namespace Tests
 			Assert::IsTrue(m.ChainEstimatorRef().WaitIdle(5000));
 			Assert::AreEqual<uint64_t>(0, m.ChainEstimatorRef().GetCounters().discontinuities);
 			Assert::IsFalse(m.GeometryView().latched.fromRecord, L"no record: the delivered geometry stands in, visibly");
+			Assert::IsTrue(m.Read().chainNote.empty(), L"disabled: the stats line is the one it was");
 			m.SetChainEnabled(true);
 			Assert::IsTrue(m.ChainEstimatorRef().Running());
+			const SourceResolutionMonitor::Snapshot shown = m.Read();
+			Assert::IsTrue(shown.chainNote.find("Source identity") != std::string::npos, L"the chain status rides on the snapshot");
+			Assert::IsTrue(SourceResolutionMonitor::Describe(shown, 1.0, false).find(shown.chainNote) != std::string::npos,
+				L"and on the existing Describe line");
 			m.Discontinuity("after enable");
 			Assert::IsTrue(m.ChainEstimatorRef().WaitIdle(5000));
 			Assert::AreEqual<uint64_t>(1, m.ChainEstimatorRef().GetCounters().discontinuities);
@@ -572,6 +577,7 @@ namespace Tests
 			Assert::IsFalse(m.ChainEstimatorRef().Running(), L"consensus off: the estimator follows");
 			m.SetChainEnabled(false);
 			Assert::IsFalse(m.ChainEnabled());
+			Assert::IsTrue(m.Read().chainNote.empty());
 			Assert::IsFalse(m.SetChainEvidence(std::string(), "bogus"), L"not a level: refused");
 			Assert::IsTrue(m.SetChainEvidence(std::string(), "log+lines"));
 		}

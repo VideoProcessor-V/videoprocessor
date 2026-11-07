@@ -264,7 +264,10 @@ namespace SourceIdentity
 				if (owner == nullptr)
 					return false;
 				{
+					namespace Tap = VpFrameAnalysis::SourceFrameTap;
 					std::lock_guard<std::mutex> lk(tapMutex);
+					if (tapOwner != nullptr && tapOwner != owner)
+						Tap::Unregister(tapOwner, kSinkName);   // moved to another renderer: the old registration goes
 					tapOwner = owner;
 				}
 				tapOwnerAtomic.store(owner, std::memory_order_release);

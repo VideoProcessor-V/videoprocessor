@@ -75,6 +75,9 @@ namespace SourceResolutionMonitor
 		bool frameMixed = false;
 		bool holdingMixed = false;
 		std::string historyNote;
+		// SID-C2b: the chain estimator's status line (+ evidence status, + a recent one-time notice) when `SetChainEnabled(true)`;
+		// "" otherwise. Describe() appends it to the stats line the renderer already shows.
+		std::string chainNote;
 		double effectiveBits = 0.0;    // spec 2d (0 = unknown)
 		double coherenceV = 0.0, coherenceH = 0.0;
 		unsigned long long frames = 0, cuts = 0, discontinuities = 0;
@@ -243,7 +246,9 @@ namespace SourceResolutionMonitor
 		void SetChainEnabled(bool on);
 		bool ChainEnabled() const { return chainEnabled.load(std::memory_order_acquire); }
 		// The renderer identity (the owner key of VpFrameAnalysis::Host::Owner) whose source frames the estimator reads; nullptr
-		// detaches. Idempotent (called at every settings apply): a lost registration is made again.
+		// detaches. Idempotent: a lost registration is made again. OPTIONAL: the monitor is not told its renderer by any existing
+		// call, so while no owner was given, Frame() finds it itself (once a second): the owner is the only renderer with a registered
+		// store (VpFrameAnalysis::Host::Owner). With none or several, nothing is attached and the status says "no frame tap".
 		void SetChainTap(const void* owner);
 		// source_id_evidence: setter only (key plumbing waits for P3). `level` is "off", "log", "log+lines" or "log+lines+frames"
 		// (false: not a level, nothing changed); an empty `folder` means "sid-evidence" beside the history CSV folder.
@@ -556,6 +561,13 @@ namespace SourceResolutionMonitor
 		std::string chainEvidenceLevel = "off";
 		void ApplyChainEvidence();           // pushes the effective folder + level into the estimator (any thread)
 		void ApplyChainEvidenceLocked();     // the same with `mutex` held
+		std::string ChainStatusCached() const;   // the Snapshot::chainNote text, rebuilt at most every 500 ms
+		mutable std::mutex chainStatusMutex;
+		mutable std::string chainStatusText, chainNotice;
+		mutable std::chrono::steady_clock::time_point chainStatusAt{}, chainNoticeAt{};
+		mutable bool chainStatusValid = false;
+		bool chainTapExplicit = false;       // SetChainTap(owner) was called: no auto-discovery
+		unsigned chainProbe = 0;             // render thread: frames since the last owner probe
 		std::string chainFormatSent;         // render thread: the input format text last handed to the estimator
 		// The chain gate at `now` (render thread): which axes the chain may engage (latched, kernel verified, consensus agrees).
 		struct ChainGate

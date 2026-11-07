@@ -1,5 +1,6 @@
 #include <pch.h>
 #include "SourceResolutionMonitor.h"
+#include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
 
@@ -73,6 +74,20 @@ if (tile < int(tiles) && g.y < ts) {
 		chainEst.reset(new SourceIdentity::Chain::ChainEstimator());   // inert until SetChainEnabled(true): no thread, no tap
 		worker = std::thread([this] { Worker(); });
 		aheadThread = std::thread([this] { AheadWorker(); });
+		// Test / debug switches (VP-V; the loop rig runs shadow mode before the keys are plumbed): VP_SOURCE_ID_CONSENSUS = off | shadow | on,
+		// VP_SOURCE_ID_EVIDENCE = off | log | log+lines | log+lines+frames. Unset: nothing changes. A value that is not one of these is ignored.
+		char value[64] = {};
+		if (GetEnvironmentVariableA("VP_SOURCE_ID_CONSENSUS", value, sizeof(value)) > 0)
+		{
+			const std::string v = value;
+			if (v == "shadow" || v == "on")
+			{
+				SetSourceIdMode(v == "on" ? SourceIdMode::On : SourceIdMode::Shadow);
+				SetChainEnabled(true);
+			}
+		}
+		if (GetEnvironmentVariableA("VP_SOURCE_ID_EVIDENCE", value, sizeof(value)) > 0)
+			SetChainEvidence(std::string(), value);
 	}
 
 	Monitor::~Monitor()
@@ -404,10 +419,18 @@ if (tile < int(tiles) && g.y < ts) {
 
 	Snapshot Monitor::Read() const
 	{
+		const std::string chainText = chainEnabled.load(std::memory_order_acquire) ? ChainStatusCached() : std::string();   // SID-C2b
 		std::lock_guard<std::mutex> lock(mutex);
-		if (!frameBound.load(std::memory_order_acquire)) return snapshot;
+		if (!frameBound.load(std::memory_order_acquire))
+		{
+			if (chainText.empty()) return snapshot;
+			Snapshot plain = snapshot;
+			plain.chainNote = chainText;
+			return plain;
+		}
 		// Frame-bound: the released analysis; the GPU-side status and the counters are live.
 		Snapshot out = visible;
+		out.chainNote = chainText;
 		out.notRead = snapshot.notRead;
 		out.error = snapshot.error;
 		out.frameBound = true;
@@ -540,8 +563,35 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::SetChainTap(const void* owner)
 	{
+		chainTapExplicit = owner != nullptr;
 		if (owner != nullptr) chainEst->AttachTap(owner);
 		else chainEst->DetachTap();
+	}
+
+	std::string Monitor::ChainStatusCached() const
+	{
+		std::lock_guard<std::mutex> g(chainStatusMutex);
+		const auto now = std::chrono::steady_clock::now();
+		if (!chainStatusValid || now - chainStatusAt > std::chrono::milliseconds(500))
+		{
+			std::string t = chainEst->StatusLine();
+			const std::string evidence = chainEst->EvidenceStatusText();
+			if (evidence != "evidence: off")
+				t += " | " + evidence;
+			std::string notice;
+			while (chainEst->TakeNotice(notice))   // one-time notices: the log, and the status line for 30 s
+			{
+				DebugLog::Log("%s", notice.c_str());
+				chainNotice = notice;
+				chainNoticeAt = now;
+			}
+			if (!chainNotice.empty() && now - chainNoticeAt < std::chrono::seconds(30))
+				t += " | " + chainNotice;
+			chainStatusText = t;
+			chainStatusAt = now;
+			chainStatusValid = true;
+		}
+		return chainStatusText;
 	}
 
 	void Monitor::ApplyChainEvidenceLocked()
@@ -844,6 +894,12 @@ if (tile < int(tiles) && g.y < ts) {
 			const float ax1 = (std::min)(static_cast<float>(luma->params.w), (std::max)(source.crop.x0, source.crop.x1));
 			const float ay1 = (std::min)(static_cast<float>(luma->params.h), (std::max)(source.crop.y0, source.crop.y1));
 			const bool hasCrop = ax1 > ax0 && ay1 > ay0;
+			if (!chainTapExplicit && (chainProbe++ % 60u) == 0u)
+			{
+				const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+				if (owners.size() == 1)
+					chainEst->AttachTap(owners[0]);   // idempotent; a lost registration is made again
+			}
 			chainEst->NoteFrame(sourceSequence, raw, hasCrop ? static_cast<int>(std::lround(ax0)) : 0, hasCrop ? static_cast<int>(std::lround(ay0)) : 0,
 				hasCrop ? static_cast<int>(std::lround(ax1 - ax0)) : 0, hasCrop ? static_cast<int>(std::lround(ay1 - ay0)) : 0);
 			if (chainFormatSent != signature)
@@ -2212,6 +2268,7 @@ if (tile < int(tiles) && g.y < ts) {
 		std::string text = DescribeBase(s, autoRatio, autoSelected);
 		if (s.holdingMixed) text += std::string("; ") + kHoldingMixedText;
 		if (!s.historyNote.empty()) text += "; " + s.historyNote;
+		if (!s.chainNote.empty()) text += "; " + s.chainNote;
 		if (!s.frameBound) return text;
 		char bound[200];
 		snprintf(bound, sizeof(bound), "; frame-bound D=%u: held %u, dropped %llu, stale %llu, jobs dropped %llu, copies skipped %llu, waits missed %llu, clock steps back %llu",

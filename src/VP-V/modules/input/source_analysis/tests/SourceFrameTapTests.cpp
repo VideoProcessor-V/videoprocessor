@@ -299,6 +299,19 @@ namespace SourceFrameTapTestsNs
 			host.Configure(false);
 		}
 
+		TEST_METHOD(StoreOwnersListsTheRenderersThatRegisteredAStore)
+		{
+			Assert::AreEqual<size_t>(0, Tap::StoreOwners().size());
+			{
+				VpFrameAnalysis::Host host;
+				host.Owner(&host);
+				const std::vector<const void*> owners = Tap::StoreOwners();
+				Assert::AreEqual<size_t>(1, owners.size());
+				Assert::IsTrue(owners[0] == &host);
+			}
+			Assert::AreEqual<size_t>(0, Tap::StoreOwners().size());
+		}
+
 		TEST_METHOD(AHostTakesEverySinkOfItsOwnerWithIt)
 		{
 			const void* key = nullptr;
