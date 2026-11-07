@@ -15,14 +15,14 @@ S16 = list(csv.DictReader(open(sys.argv[2])))
 
 def cell(kernel, mode, n):
     for r in rows:
-        if r["kernel"] == kernel and r["mode"] == mode and int(r["n"]) == n:
+        if r["kernel"] == kernel and r["mode"] == mode and (r.get("n") or "").strip() == str(n):
             return r
     return None
 def safe_div(a, b): return a / b if b else float("nan")
 
 def f(r, k):
     try: return float(r[k]) if r else float("nan")
-    except (ValueError, KeyError): return float("nan")
+    except (ValueError, KeyError, TypeError): return float("nan")
 
 out = []
 w = out.append
