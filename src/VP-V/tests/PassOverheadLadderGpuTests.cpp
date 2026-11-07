@@ -137,7 +137,8 @@ if (g.x < w && g.y < h) {
 		pl_d3d11 d3d = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
-		pl_timer timer = nullptr;
+		pl_timer timer = nullptr;               // timers[0]
+		pl_timer timers[32] = {};               // one pl_timer per pass of a burst (a single pl_timer keeps only 16 results)
 		std::string name;
 		Dev() = default;
 		Dev(const Dev&) = delete;
@@ -176,12 +177,12 @@ if (g.x < w && g.y < h) {
 			Assert::IsNotNull(d3d, L"libplacebo D3D11 device");
 			gpu = d3d->gpu;
 			dispatch = pl_dispatch_create(log, gpu);
-			timer = pl_timer_create(gpu);
-			Assert::IsNotNull(timer, L"pl_timer");
+			for (auto& t : timers) { t = pl_timer_create(gpu); Assert::IsNotNull(t, L"pl_timer"); }
+			timer = timers[0];
 		}
 		~Dev()
 		{
-			if (timer && gpu) pl_timer_destroy(gpu, &timer);
+			if (gpu) for (auto& t : timers) if (t) pl_timer_destroy(gpu, &t);
 			pl_dispatch_destroy(&dispatch);
 			pl_d3d11_destroy(&d3d);
 			pl_log_destroy(&log);
@@ -291,7 +292,7 @@ if (g.x < w && g.y < h) {
 			cp.dispatch_size[1] = (h + 15) / 16;
 		}
 		cp.dispatch_size[2] = 1;
-		cp.timer = d.timer;
+		cp.timer = d.timers[idx & 31];
 		return pl_dispatch_compute(d.dispatch, &cp);
 	}
 
@@ -304,7 +305,7 @@ if (g.x < w && g.y < h) {
 
 	inline void DrainTimer(Dev& d)
 	{
-		while (pl_timer_query(d.gpu, d.timer) > 0) {}
+		for (auto t : d.timers) while (pl_timer_query(d.gpu, t) > 0) {}
 	}
 
 	// reps bursts of n passes; gap: idle out to a 41.7 ms period from each burst's start.
@@ -328,11 +329,11 @@ if (g.x < w && g.y < h) {
 			Assert::IsTrue(ok, L"pass issue failed");
 			double ns = 0;
 			int count = 0;
-			for (int tries = 0; tries < 200 && count < n; ++tries)
+			for (int i = 0; i < n; ++i)
 			{
-				uint64_t v;
-				while ((v = pl_timer_query(d.gpu, d.timer)) > 0) { ns += static_cast<double>(v); ++count; }
-				if (count < n) Sleep(1);
+				uint64_t v = 0;
+				for (int tries = 0; tries < 200 && (v = pl_timer_query(d.gpu, d.timers[i & 31])) == 0; ++tries) Sleep(1);
+				if (v > 0) { ns += static_cast<double>(v); ++count; }
 			}
 			if (r >= warm)
 			{
@@ -450,7 +451,6 @@ public:
 		{
 			// An existing VP pass: GpuRgbUnpack R210 at 4K from an already-uploaded rgba8 frame.
 			GpuRgbUnpack unpack(d.log, d.gpu);
-			unpack.SetTimerForTest(d.timer);
 			pl_fmt rgba8 = pl_find_fmt(d.gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
 			Assert::IsNotNull(rgba8);
 			std::vector<uint8_t> rawFrame(static_cast<size_t>(W) * H * 4);
@@ -461,7 +461,7 @@ public:
 			TexHolder uploaded(d), rgb(d), luma(d);
 			uploaded.t = pl_tex_create(d.gpu, &rp);
 			Assert::IsNotNull(uploaded.t);
-			auto call = [&](int) { return unpack.Unpack(VideoFrameEncoding::R210, false, nullptr, static_cast<size_t>(W) * 4, W, H, rgb.t, luma.t, false, uploaded.t); };
+			auto call = [&](int i) { unpack.SetTimerForTest(d.timers[i & 31]); return unpack.Unpack(VideoFrameEncoding::R210, false, nullptr, static_cast<size_t>(W) * 4, W, H, rgb.t, luma.t, false, uploaded.t); };
 			double t0 = Now();
 			Assert::IsTrue(call(0), L"GpuRgbUnpack");
 			pl_gpu_finish(d.gpu);

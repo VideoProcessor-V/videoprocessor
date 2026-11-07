@@ -32,7 +32,8 @@ struct Buf { ComPtr<ID3D11Buffer> b; ComPtr<ID3D11ShaderResourceView> srv; ComPt
 
 static UINT BytesPerPixel(DXGI_FORMAT f)
 {
-    switch (f) { case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_FLOAT: return 2;
+    switch (f) { case DXGI_FORMAT_R8_SNORM: return 1;
+                 case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_FLOAT: return 2;
                  case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_FLOAT: return 4;
                  default: return 8; }
 }
@@ -42,11 +43,12 @@ static Tex MakeTex(UINT w, UINT h, DXGI_FORMAT fmt)
 {
     Tex r; r.w = w; r.h = h;
     UINT bpp = BytesPerPixel(fmt);
-    std::vector<uint16_t> data((size_t)w * h * bpp / 2);
+    std::vector<uint16_t> data((size_t)w * h * std::max(bpp, 2u) / 2);
+    if (bpp == 1) { auto* b8 = (uint8_t*)data.data(); for (size_t i = 0; i < (size_t)w * h; ++i) b8[i] = (uint8_t)Rnd(); }
     bool fl = IsFloatFmt(fmt);
     for (UINT y = 0; y < h; ++y)
         for (UINT x = 0; x < w; ++x)
-            for (UINT c = 0; c < bpp / 2; ++c)
+            for (UINT c = 0; c < bpp / 2 && bpp > 1; ++c)
             {
                 uint16_t v;
                 if (fl) v = (uint16_t)(0x2800 + (Rnd() % 0x1400));           // half floats ~0.03 .. 1.0
@@ -147,7 +149,7 @@ static ID3D11ComputeShader* CS(const char* name) { return g_cs.at(name).Get(); }
 static bool CompileAll(const std::wstring& path)
 {
     const char* names[] = { "K_nop","K_host","K_evid_alone","K_evid_fused","K_trail","K_warp4","K_down4","K_zncc","K_refine","K_light",
-        "K_delta0","K_delta1","K_grainY","K_grainC","K_grainApplyY","K_grainApplyC","K_applyY","K_applyC","K_dbH","K_dbHC","K_dbV","K_dbVC",
+        "K_delta0","K_delta1","K_grainY","K_grainC","K_grainApplyY","K_grainApplyC","K_applyY","K_applyC","K_grainApplyYh","K_grainApplyYs","K_grainApplyY0","K_dbH","K_dbHC","K_dbV","K_dbVC",
         "K_cfl_prep","K_boxH2","K_boxVsolve","K_boxH1","K_boxV1","K_cflapply" };
     for (auto n : names)
     {
@@ -175,7 +177,7 @@ struct Res
     Tex Y[3], C[3], Yo, Co, OY, OC, TmpY, TmpC;
     Tex R4Y, R4C, P4Y, P4C, O4Y, O4C;
     Tex SA0, SA1, SB0, SB1, ABa, ABb, ABout;
-    Tex D0Y, D0C, Atlas;
+    Tex D0Y, D0C, Atlas, AtlasH, AtlasS;
     Tex NopA, NopB, WMap;
     Buf trailPrev, trailCur, bW, lightPrev, lightCur, bZ, evPrev, evCur, refOut;
     ComPtr<ID3D11Buffer> cb;
@@ -270,6 +272,10 @@ static SrvList applyY(Res& R, int s) { return { {0, SV(R.Y[s])}, {10, SV(R.D0Y)}
 static SrvList applyC(Res& R, int s) { return { {1, SV(R.C[s])}, {11, SV(R.D0C)}, {16, SV(R.WMap)} }; }
 static Step st_gaY(Res& R, int s) { return S("grain+apply_Y", "K_grainApplyY", applyY(R, s), { {0, UV(R.OY)} }, R.W / 8, R.H / 8, 4.75); }
 static Step st_gaC(Res& R, int s) { return S("grain+apply_C", "K_grainApplyC", applyC(R, s), { {1, UV(R.OC)} }, R.W2 / 8, R.H2 / 8, 2.25); }
+static SrvList applyYv(Res& R, int s, Tex& atlas) { return { {0, SV(R.Y[s])}, {10, SV(R.D0Y)}, {12, SV(atlas)}, {14, R.bW.srv.Get()} }; }
+static Step st_gaYh(Res& R, int s) { return S("grain+apply_Y_B1half", "K_grainApplyYh", applyYv(R, s, R.AtlasH), { {0, UV(R.OY)} }, R.W / 8, R.H / 8, 4.4); }
+static Step st_gaYs(Res& R, int s) { return S("grain+apply_Y_B1snorm", "K_grainApplyYs", applyYv(R, s, R.AtlasS), { {0, UV(R.OY)} }, R.W / 8, R.H / 8, 4.5); }
+static Step st_gaY0(Res& R, int s) { return S("grain+apply_Y_noB1", "K_grainApplyY0", { {0, SV(R.Y[s])}, {10, SV(R.D0Y)} }, { {0, UV(R.OY)} }, R.W / 8, R.H / 8, 4.1); }
 static Step st_apY(Res& R, int s) { return S("apply_Y", "K_applyY", applyY(R, s), { {0, UV(R.OY)} }, R.W / 8, R.H / 8, 4.75); }
 static Step st_apC(Res& R, int s) { return S("apply_C", "K_applyC", applyC(R, s), { {1, UV(R.OC)} }, R.W2 / 8, R.H2 / 8, 2.25); }
 static Step st_dbH(Res& R, int s) { return S("deband_H_Y", "K_dbH", { {0, SV(R.Y[s])} }, { {0, UV(R.TmpY)} }, CeilDiv(R.W, 128), R.H, 4.0); }
@@ -299,6 +305,9 @@ static std::vector<FamDef> Families()
         { "P10_host_grain", { st_grainY, st_grainC } },
         { "P10_fused", { st_gaY, st_gaC } },
         { "P10_standalone", { st_apY, st_apC } },
+        { "P10v_noB1", { st_gaY0, st_gaC } },
+        { "P10v_B1half", { st_gaYh, st_gaC } },
+        { "P10v_B1snorm", { st_gaYs, st_gaC } },
         { "P11_deband", { st_dbH, st_dbV, st_dbHC, st_dbVC } },
         { "P13_cfl_fit", { st_cprep, st_cbh2, st_cbvs, st_cbh1, st_cbv1 } },
         { "P17_cfl_apply", { st_capply } },

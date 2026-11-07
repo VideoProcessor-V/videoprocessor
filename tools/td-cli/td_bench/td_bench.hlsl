@@ -365,6 +365,52 @@ float2 DeltaC(uint2 p)
     uC[id.xy] = saturate(tC[id.xy] + DeltaC(id.xy));
 }
 
+// Pass-10 atlas variants (S-16a follow-up): B1 delta atlas at 1/2 res (R16F, bilinear) and R8_SNORM full res with a fixed scale.
+float DeltaYHalf(uint2 p)
+{
+    uint blk = (p.y / 16) * BXn + (p.x / 16);
+    float2 uv = (float2(p) + 0.5f) / float2(W, H);
+    float d = tD0Y.SampleLevel(sLin, uv, 0);
+    float4 w = bW[blk];
+    if (w.z >= 0)
+    {
+        uint ax, ay;
+        tAtl.GetDimensions(ax, ay);
+        float2 q = float2(w.z * 0.5f, w.w * 0.5f) + (float2(p & 15) + 0.5f) * 0.5f;
+        d += w.y * tAtl.SampleLevel(sLin, q / float2(ax, ay), 0);
+    }
+    return d;
+}
+float DeltaYSnorm(uint2 p)
+{
+    uint blk = (p.y / 16) * BXn + (p.x / 16);
+    float2 uv = (float2(p) + 0.5f) / float2(W, H);
+    float d = tD0Y.SampleLevel(sLin, uv, 0);
+    float4 w = bW[blk];
+    if (w.z >= 0)
+        d += w.y * 0.05f * tAtl[uint2((uint)w.z + (p.x & 15), (uint)w.w + (p.y & 15))];
+    return d;
+}
+[numthreads(8, 8, 1)] void K_grainApplyYh(uint3 id : SV_DispatchThreadID)
+{
+    float v = tY[id.xy] + DeltaYHalf(id.xy);
+    float g = grainNoise(id.xy, frame) + 0.5f * grainNoise(id.xy >> 1, frame + 1);
+    uY[id.xy] = saturate(v + g * 0.006f * (1.2f - v));
+}
+[numthreads(8, 8, 1)] void K_grainApplyYs(uint3 id : SV_DispatchThreadID)
+{
+    float v = tY[id.xy] + DeltaYSnorm(id.xy);
+    float g = grainNoise(id.xy, frame) + 0.5f * grainNoise(id.xy >> 1, frame + 1);
+    uY[id.xy] = saturate(v + g * 0.006f * (1.2f - v));
+}
+// no-atlas reference (Delta0 only): the floor the atlas variants are compared against
+[numthreads(8, 8, 1)] void K_grainApplyY0(uint3 id : SV_DispatchThreadID)
+{
+    float v = tY[id.xy] + tD0Y.SampleLevel(sLin, (float2(id.xy) + 0.5f) / float2(W, H), 0);
+    float g = grainNoise(id.xy, frame) + 0.5f * grainNoise(id.xy >> 1, frame + 1);
+    uY[id.xy] = saturate(v + g * 0.006f * (1.2f - v));
+}
+
 // ---------------- pass 11: deband (filter-then-clamp), radius 8 separable ----------------
 groupshared float shrowY[144];
 groupshared float2 shrowC[144];
