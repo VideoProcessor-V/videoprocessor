@@ -745,6 +745,43 @@ namespace
 		return codes;
 	}
 
+	// Two renders of the same still picture compared as the DV GPU/CPU unpack tests need
+	// (2026-11-07, FX-DV). The raw_r10_sha256 of a capture is not reproducible between renderer
+	// instances even with the same settings and the CPU unpack on both sides: about one run in ten
+	// presents a second state that differs from the usual one in about 0.1-0.4% of the channel
+	// values by exactly 1 (rarely 2) code, at scattered positions (a render-path rounding
+	// difference, independent of the unpack: CPU-vs-CPU runs show it too). A wrong unpack changes
+	// whole planes (the bit-exact shader reference tests cover that), so equality is the hash, or
+	// codes that differ by at most 2 in at most 0.5% of the channel values. Empty when they match;
+	// otherwise the reason.
+	std::wstring RenderDifference(const RunResult& a, const RunResult& b)
+	{
+		const std::string ha = CaptureHash(a), hb = CaptureHash(b);
+		if (ha.empty() || hb.empty())
+			return L"a capture is missing";
+		if (ha == hb)
+			return std::wstring();
+		int wa = 0, ha2 = 0, wb = 0, hb2 = 0;
+		const std::vector<int> ca = LoadCaptureCodesExact(a.captureMetadata, wa, ha2);
+		const std::vector<int> cb = LoadCaptureCodesExact(b.captureMetadata, wb, hb2);
+		if (ca.empty() || ca.size() != cb.size() || wa != wb || ha2 != hb2)
+			return L"the captures cannot be compared (unreadable or different size)";
+		size_t different = 0;
+		int maxDiff = 0;
+		for (size_t i = 0; i < ca.size(); ++i)
+			if (ca[i] != cb[i])
+			{
+				++different;
+				maxDiff = (std::max)(maxDiff, std::abs(ca[i] - cb[i]));
+			}
+		Logger::WriteMessage(("render noise floor: " + std::to_string(different) + " of " + std::to_string(ca.size()) +
+			" channel values differ, max " + std::to_string(maxDiff) + " codes\n").c_str());
+		if (maxDiff <= 2 && different * 200 <= ca.size())
+			return std::wstring();
+		return L"the renders differ beyond the render noise floor (" + std::to_wstring(different) + L" of " +
+			std::to_wstring(ca.size()) + L" values, max " + std::to_wstring(maxDiff) + L" codes)";
+	}
+
 	template <typename T>
 	double Median(std::vector<T> values)
 	{
@@ -3841,7 +3878,7 @@ namespace Tests
 			const std::string gpuHash = hashOf("dv_tunnel_gpu_unpack: on\n", L"GPU unpack", on);
 			Assert::IsTrue(on.Logged(gpuLine), (L"on: the GPU unpack ran\n" + on.Tail()).c_str());
 			Assert::IsFalse(on.Logged(failLine), (L"on: no fallback\n" + on.Tail()).c_str());
-			Assert::AreEqual(cpuHash, gpuHash, L"the GPU unpack presents the CPU unpack's codes");
+			Assert::IsTrue(RenderDifference(off, on).empty(), (L"the GPU unpack presents the CPU unpack's codes: " + RenderDifference(off, on)).c_str());
 			// dv_trims on: this DM carries no L2 trim, so the stage reports neutral and
 			// the picture is unchanged (the wiring, not the maths: DolbyVisionTrimsTests).
 			{
@@ -3849,13 +3886,13 @@ namespace Tests
 				const std::string trimHash = hashOf("dv_tunnel_gpu_unpack: on\ndv_trims: on\n", L"GPU unpack + dv_trims", trims);
 				Assert::IsTrue(trims.Logged("Dolby Vision trims (non-certified): neutral: no L2/L8 trim"),
 					(L"dv_trims: neutral without L2\n" + trims.Tail()).c_str());
-				Assert::AreEqual(cpuHash, trimHash, L"dv_trims without L2: unchanged");
+				Assert::IsTrue(RenderDifference(off, trims).empty(), (L"dv_trims without L2: unchanged: " + RenderDifference(off, trims)).c_str());
 			}
 			SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", L"1");
 			const std::string fallbackHash = hashOf("dv_tunnel_gpu_unpack: on\n", L"GPU unpack forced to fail", fallback);
 			Assert::IsTrue(fallback.Logged(failLine), (L"fail: the fallback ran\n" + fallback.Tail()).c_str());
 			Assert::IsFalse(fallback.Logged(gpuLine), (L"fail: no GPU picture\n" + fallback.Tail()).c_str());
-			Assert::AreEqual(cpuHash, fallbackHash, L"the CPU fallback presents the same codes");
+			Assert::IsTrue(RenderDifference(off, fallback).empty(), (L"the CPU fallback presents the same codes: " + RenderDifference(off, fallback)).c_str());
 			// DM loss in every mode: black while the header is untrusted, the
 			// picture back after it (never the packed pixels or a stale picture).
 			// The damaged window is counted from the first picture the renderer analysed with a
@@ -3884,8 +3921,7 @@ namespace Tests
 				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 12.0, true,
 					std::string(mode == 0 ? "dv_tunnel_gpu_unpack: off\n" : "dv_tunnel_gpu_unpack: on\n") + settings, false, &loss);
 				Assert::IsTrue(r.presented, (std::wstring(name) + L": frames presented\n" + r.Tail()).c_str());
-				Assert::IsTrue(r.Logged("Dolby Vision RGB tunnel: CRC-validated"), (std::wstring(name) + L": the DV lock before the loss window
-" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Dolby Vision RGB tunnel: CRC-validated"), (std::wstring(name) + L": the DV lock before the loss window\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.Logged("Dolby Vision transition: presenting black"), (std::wstring(name) + L": black on DM loss\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.Logged("Dolby Vision transition: trusted DV picture restored"), (std::wstring(name) + L": picture restored\n" + r.Tail()).c_str());
 				Assert::IsFalse(r.Logged("Alpha conversion failed"), (std::wstring(name) + L": no conversion failure\n" + r.Tail()).c_str());
@@ -3959,15 +3995,15 @@ namespace Tests
 			still.rateNumerator = 24000;
 			still.captureAtSeconds = 2.5;
 			still.step = [](int) { return FrameStep{ true, 14, 0 }; };
-			std::string hashes[2];
+			RunResult stills[2];
 			for (int gpu = 0; gpu < 2; ++gpu)
 			{
-				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 3.5, true,
+				stills[gpu] = Run(VideoFrameEncoding::R210, "standard", 3.5, true,
 					std::string(gpu ? "dv_tunnel_gpu_unpack: on\n" : "dv_tunnel_gpu_unpack: off\n") + settings, false, &still);
-				hashes[gpu] = CaptureHash(r);
-				Assert::IsFalse(hashes[gpu].empty(), (L"capture written\n" + r.Tail()).c_str());
+				Assert::IsFalse(CaptureHash(stills[gpu]).empty(), (L"capture written\n" + stills[gpu].Tail()).c_str());
 			}
-			Assert::AreEqual(hashes[0], hashes[1], L"CPU and GPU unpack present the same codes for the loop pattern");
+			Assert::IsTrue(RenderDifference(stills[0], stills[1]).empty(),
+				(L"CPU and GPU unpack present the same codes for the loop pattern: " + RenderDifference(stills[0], stills[1])).c_str());
 		}
 
 		// DV loopback (2026-10-17), GPU: a neutral IPT ramp (Ct = Cp = 2048,
