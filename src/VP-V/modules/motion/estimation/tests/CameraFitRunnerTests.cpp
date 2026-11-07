@@ -147,7 +147,7 @@ namespace VideoProcessorTest
 			const CameraModel::CameraMotion m = RichRecord();
 			uint8_t buf[CameraLink::kRecordPodMaxBytes];
 			const size_t n = CameraLink::EncodeRecordPod(m, buf, sizeof(buf));
-			Assert::IsTrue(n > 0 && n <= CameraLink::kRecordPodMaxBytes);
+			Assert::IsTrue(n > 0 && n <= 600, L"the v2 record is 535 B; a growth past 600 B must be a deliberate change");
 			uint32_t magic = 0;
 			std::memcpy(&magic, buf, sizeof(magic));
 			Assert::IsTrue(magic == CameraLink::kRecordPodMagicV2 && CameraLink::kRecordPodVersion == 2);

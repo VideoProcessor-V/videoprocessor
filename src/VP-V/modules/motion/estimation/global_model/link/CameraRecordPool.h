@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Camera link (K1-3): the record pool parallel to P7's SlotSet, and the POD codec for the P7 slot bytes.
-// The slot holds a fixed, small CameraRecordPod (declared 1 KB; the encoded form is about 330 B in version 1 and about 500 B in
+// The slot holds a fixed, small CameraRecordPod (declared 1 KB; the encoded form is 366 B in version 1 and 535 B in
 // version 2); the heavy parts (the
 // per-block arrays and the CPU field copy) are shared_ptrs kept here, indexed by seq mod ring like the SlotSet. The
 // producer writes an entry only while it holds the claim for that seq; readers use an entry only for a seq whose slot
