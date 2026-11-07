@@ -1,0 +1,226 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// The ONE read API of P14g `source_geometry` (doc 78 D14, section 6): every consumer that wants the geometry of the delivered
+// picture calls Latched() or Provisional(), never the record's fields directly. Registered as a shared unit
+// (tools/check_shared_units.py, U13).
+//
+//   Latched(rec, delivered, nowUs)      the APPLIED (sticky) geometry: only fields the latch has decided. For re-base, TD's coded
+//                                       raster, the adaptive scaler and the chroma stage.
+//   Provisional(rec, delivered, nowUs)  the MEASURED geometry (the current best, moves at boundaries). For the frame-pattern
+//                                       (quality_pattern / coding_evidence) detector's grid placement and for discontinuity gens.
+//
+// The two return DIFFERENT types (LatchedGeometry, ProvisionalGeometry; neither converts to the other), so a consumer cannot
+// hand a provisional value to code that needs a decision by accident.
+//
+// Record absent, stale or another unit version: the DELIVERED geometry (ratio 1, n = N = the delivered size) and an engaged
+// FallbackCatalog decision `product.source_geometry` with the reason (Ctrl+I line, Config status, Ctrl+Alt+D); it recovers by
+// itself when a fresh record returns (the next call). A fresh record whose fields are not latched yet is NOT a fallback: the
+// axis simply makes no claim (latched = false, delivered values).
+//
+// Pure functions over plain structs (no monitor, no clock: `nowUs` is passed in). Header-only, C++14.
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+namespace SourceIdentity
+{
+	namespace Geometry
+	{
+		// The delivered raster (the active area when the caller knows it, else the frame): the stand-in geometry.
+		struct Delivered
+		{
+			int width = 0, height = 0;
+		};
+
+		struct KernelView
+		{
+			uint8_t family = kKernelFamilyUnknown;
+			int index = -1;                 // KernelBank index, -1 = unknown ("n known, kernel unsure")
+			double paramA = 0.0, paramB = 0.0;
+			double conf = 0.0;
+			bool Known() const { return index >= 0; }
+		};
+
+		struct LatchedAxis
+		{
+			bool latched = false;           // the latch has decided this axis (applied state == Latched, or Unstable: the higher n)
+			LatchState state = LatchState::Unknown;
+			int n = 0, N = 0;               // n == N when native or when no claim is made
+			double ratio = 1.0;
+			double phase = 0.0;
+			KernelView kernel;
+			SharpenGeom sharpen;
+			DoubleGeom dbl;
+			double conf = 0.0;
+			double llr = 0.0;
+			uint32_t reasonBits = 0;
+		};
+
+		struct LatchedGeometry
+		{
+			bool fromRecord = false;        // false: the delivered geometry stands in (see fallback / reason)
+			LatchedAxis axis[2];
+			uint64_t appliedGen = 0;        // bumps when an applied field changed (0 without a record)
+			ActiveArea area;
+			CodedRaster codedRaster = CodedRaster::Unknown;
+			std::string reason;             // why the delivered geometry stands in ("" with a fresh record)
+			FallbackCatalog::Decision fallback;   // engaged exactly when !fromRecord
+			bool AnyLatched() const { return axis[0].latched || axis[1].latched; }
+		};
+
+		struct ProvisionalAxis
+		{
+			bool known = false;             // a best hypothesis exists (state != Unknown, n > 0)
+			LatchState state = LatchState::Unknown;   // the MEASURED state (the provisional hypothesis, not the decision)
+			int n = 0, N = 0;
+			double ratio = 1.0;
+			double phase = 0.0;
+			KernelView kernel;
+			SharpenGeom sharpen;
+			DoubleGeom dbl;
+			double conf = 0.0;
+			double llr = 0.0;
+			uint32_t reasonBits = 0;
+		};
+
+		struct ProvisionalGeometry
+		{
+			bool fromRecord = false;
+			ProvisionalAxis axis[2];
+			uint64_t geometryGen = 0;       // bumps when a measured field changed (a discontinuity source for pattern detectors)
+			uint64_t appliedGen = 0;
+			ActiveArea area;
+			CodedRaster codedRaster = CodedRaster::Unknown;
+			std::string reason;
+			FallbackCatalog::Decision fallback;
+			bool AnyKnown() const { return axis[0].known || axis[1].known; }
+		};
+
+		namespace detail
+		{
+			// nullptr = usable; else the reason text. The same three reasons for both views.
+			inline const char* Unusable(const Record* rec, int64_t nowUs)
+			{
+				if (rec == nullptr)
+					return "no record";
+				if (rec->unitVersion != kUnitVersion)
+					return "unit version";
+				if (rec->IsStale(nowUs))
+					return "stale";
+				return nullptr;
+			}
+
+			inline KernelView KernelOf(const AxisGeom& a)
+			{
+				KernelView k;
+				k.family = a.kernelFamily;
+				k.index = a.kernelIndex;
+				k.paramA = a.kernelParamA;
+				k.paramB = a.kernelParamB;
+				k.conf = a.kernelConf;
+				return k;
+			}
+
+			inline int DeliveredSize(const Delivered& d, int axis) { return axis == 0 ? d.width : d.height; }
+		}
+
+		inline LatchedGeometry Latched(const Record* rec, const Delivered& delivered, int64_t nowUs)
+		{
+			LatchedGeometry g;
+			for (int a = 0; a < 2; ++a)
+			{
+				g.axis[a].n = g.axis[a].N = detail::DeliveredSize(delivered, a);   // the delivered geometry stands in
+			}
+			const char* why = detail::Unusable(rec, nowUs);
+			if (why != nullptr)
+			{
+				g.reason = why;
+				g.fallback = FallbackCatalog::ProductFallback(kFallbackId, why);
+				return g;
+			}
+			g.fromRecord = true;
+			g.fallback = FallbackCatalog::Released(kFallbackId);
+			g.appliedGen = rec->appliedGen;
+			g.area = rec->area;
+			g.codedRaster = rec->codedRaster;
+			for (int a = 0; a < 2; ++a)
+			{
+				const AxisGeom& s = rec->applied[a];
+				LatchedAxis& o = g.axis[a];
+				o.state = s.state;
+				o.conf = s.conf;
+				o.llr = s.llr;
+				o.reasonBits = s.reasonBits;
+				// Only a decided axis makes a claim; Unstable applies the higher n by design (visible through the state).
+				o.latched = (s.state == LatchState::Latched || s.state == LatchState::Unstable) && s.n > 0 && s.N > 0;
+				if (!o.latched)
+					continue;
+				o.n = s.n;
+				o.N = s.N;
+				o.ratio = s.ratio;
+				o.phase = s.phase;
+				o.kernel = detail::KernelOf(s);
+				o.sharpen = s.sharpen;
+				o.dbl = s.dbl;
+			}
+			return g;
+		}
+
+		inline ProvisionalGeometry Provisional(const Record* rec, const Delivered& delivered, int64_t nowUs)
+		{
+			ProvisionalGeometry g;
+			for (int a = 0; a < 2; ++a)
+			{
+				g.axis[a].n = g.axis[a].N = detail::DeliveredSize(delivered, a);
+			}
+			const char* why = detail::Unusable(rec, nowUs);
+			if (why != nullptr)
+			{
+				g.reason = why;
+				g.fallback = FallbackCatalog::ProductFallback(kFallbackId, why);
+				return g;
+			}
+			g.fromRecord = true;
+			g.fallback = FallbackCatalog::Released(kFallbackId);
+			g.geometryGen = rec->geometryGen;
+			g.appliedGen = rec->appliedGen;
+			g.area = rec->area;
+			g.codedRaster = rec->codedRaster;
+			for (int a = 0; a < 2; ++a)
+			{
+				const AxisGeom& s = rec->measured[a];
+				ProvisionalAxis& o = g.axis[a];
+				o.state = s.state;
+				o.conf = s.conf;
+				o.llr = s.llr;
+				o.reasonBits = s.reasonBits;
+				o.known = s.state != LatchState::Unknown && s.n > 0 && s.N > 0;
+				if (!o.known)
+					continue;
+				o.n = s.n;
+				o.N = s.N;
+				o.ratio = s.ratio;
+				o.phase = s.phase;
+				o.kernel = detail::KernelOf(s);
+				o.sharpen = s.sharpen;
+				o.dbl = s.dbl;
+			}
+			return g;
+		}
+
+		// The status wording of the latched view: its fallback while the delivered geometry stands in, else the per-axis states.
+		inline std::string StatusText(const LatchedGeometry& g)
+		{
+			if (!g.fromRecord)
+				return std::string("Source geometry: delivered (") + g.reason + ")";
+			char b[160];
+			std::snprintf(b, sizeof(b), "Source geometry: H %s, V %s", StateText(g.axis[0].state), StateText(g.axis[1].state));
+			return b;
+		}
+	}
+}

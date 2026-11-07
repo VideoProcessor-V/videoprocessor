@@ -100,6 +100,10 @@ REGISTRY = [
      "owning_unit": ["src/VP-V/modules/input/source_analysis/identity"],
      "signatures": _c(r"snap(shot)?\.bitrateQuality", r"\.bitrateQuality.*(strength|allowance|tier)"),
      "allow": _c(r"SourceQuality::")},
+    {"id": "U13", "name": "source_geometry",
+     "owning_unit": ["src/VP-V/modules/input/source_analysis/identity"],
+     "signatures": _c(r"\.(applied|measured)\s*\[[^\]]*\]\s*\.(n|N|ratio|kernelIndex)\b"),
+     "allow": _c(r"Geometry::(Latched|Provisional)\b", r"SourceGeometryView")},
 ]
 
 DECLARATION_PATHS = _c(

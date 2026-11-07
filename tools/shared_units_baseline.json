@@ -230,6 +230,12 @@
    "blocking": false,
    "baseline_duplicates": 0,
    "known_false_positive": []
+  },
+  "U13": {
+   "name": "source_geometry",
+   "blocking": false,
+   "baseline_duplicates": 0,
+   "known_false_positive": []
   }
  }
 }
