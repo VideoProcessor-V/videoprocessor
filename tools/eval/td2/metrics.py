@@ -96,11 +96,16 @@ def grain_stats(frames, tiles):
     return dict(rms=float(np.mean(rms)), lag1=float(np.mean(lag)), tiles=len(tl))
 
 
-def ghost_share(m, o, valid_px, thr=12.0):
-    """(valid-but-wrong pixels, valid pixels): |G2(o) - G2(m)| > thr among valid_px (bool (H,W))."""
+def ghost_share(m, o, valid_px, thr=12.0, c=None):
+    """(valid-but-wrong pixels, valid pixels): |G2(o) - G2(m)| > thr among valid_px (bool (H,W)). With the received
+    frame c given, only NEWLY wrong pixels count (|G2(c) - G2(m)| <= thr), so pre-existing coding error is not
+    charged to the repair."""
     d = np.abs(G(o, 2.0) - G(m, 2.0))
     v = np.asarray(valid_px, bool)
-    return int((v & (d > thr)).sum()), int(v.sum())
+    wrong = d > thr
+    if c is not None:
+        wrong = wrong & (np.abs(G(c, 2.0) - G(m, 2.0)) <= thr)
+    return int((v & wrong).sum()), int(v.sum())
 
 
 def retention(m, o, mask_px):

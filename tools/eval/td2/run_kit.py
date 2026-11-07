@@ -61,7 +61,7 @@ def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, base=None):
         for k in cls:
             sse[k] += float((d * d * pm[k]).sum())
         mod = np.abs(O[t] - C[t]) > 0.5
-        gi, gv = mt.ghost_share(M[t], O[t], mod)
+        gi, gv = mt.ghost_share(M[t], O[t], mod, c=C[t])
         for name, lo, hi in DBINS:
             if lo <= dist[t] <= hi and dist[t] > 0:
                 ghost[("all", name)][0] += gi; ghost[("all", name)][1] += gv
