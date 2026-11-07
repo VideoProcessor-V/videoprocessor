@@ -285,7 +285,26 @@ def score_seq(s):
                 raise SystemExit('score_flow failed for %s %s %d' % (s['name'], c, t))
 
 
+def cpu_diag(a):
+    """Ground-truth diagnosis: camera_eval match --dump-blocks into DIR/diag (match.csv + pair_*.blk: per-block vectors, SAD,
+    path and trust of the NVOF block seed, the unseeded engine, the seeded and residual-gated variants and the camera plan),
+    then gt_datasets.score_seq_diag. Leaves DIR/match and DIR/scores (the earlier matrix) untouched."""
+    import gt_datasets
+    for s in select(load_reg(a.data), a.only):
+        if s['truth'] != 'gt':
+            continue
+        print('== diag %s' % s['name'], flush=True)
+        vec = dump_nvof(s)
+        d = pdir(s['dir'], 'diag')
+        sh([a.camera_eval, 'match', '--yuv', s['yuv'], '--w', s['W'], '--h', s['H'], '--bitdepth', 10, '--frames', s['N'], '--vec', vec,
+            '--ref', vec, '--fps', s['fps'], '--start', START, '--count', s['N'], '--dump-blocks', d, '--out', os.path.join(d, 'match.csv')])
+        gt_datasets.score_seq_diag(s)
+    return 0
+
+
 def cpu(a):
+    if a.diag:
+        return cpu_diag(a)
     for s in select(load_reg(a.data), a.only):
         print('== %s' % s['name'], flush=True)
         if s['truth'] == 'raft':
@@ -443,6 +462,7 @@ def main(argv=None):
     ap.add_argument('--check-determinism', action='store_true')
     ap.add_argument('--determinism-scene', default='pan_small_fast')
     ap.add_argument('--keep-flo', action='store_true')
+    ap.add_argument('--diag', action='store_true', help='cpu: ground-truth diagnosis variants (--dump-blocks), see cpu_diag')
     a = ap.parse_args(argv)
     return {'prep': prep, 'gpu': gpu, 'cpu': cpu, 'report': report}[a.stage](a)
 

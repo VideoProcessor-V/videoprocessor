@@ -6,7 +6,14 @@
 //
 //   camera_eval fit   --vec DIR --frames N --w W --h H --block 16 --fps F --out FILE.camf [--csv FILE] [--phase1] [--two-layer [--dyn-texture [--dt-share F] [--dt-temporal F] [--dt-spatial F] [--dt-agree F]] [--tl-ring F] [--tl-swap S] [--tl-veto R] [--tl-floor F] [--tl-comp R]]
 //   camera_eval match --yuv CODED.yuv --w W --h H --bitdepth 10 --frames N --vec DIR --ref DIR --fps F
-//                     [--start 2] [--count 40] [--phase1] [--dump-flo DIR] --out FILE.csv
+//                     [--start 2] [--count 40] [--phase1] [--dump-flo DIR] [--dump-blocks DIR] --out FILE.csv
+//
+// --dump-blocks DIR (match, ground-truth diagnosis): per judged pair t writes DIR/pair_%06d.blk (Diag::WriteBlocks) with
+// five block fields and their trust: seed (this pair's engine vectors, block median), engine (unseeded reference search),
+// engine_seeded (seed -> the reference second sweep: production's opticalFlowSeed), engine_seeded_gated (the refined
+// vector only where its SAD is below the seed's) and engine_camera (plan on). Trust = the production consistency test
+// (forward/backward within 1 matcher px, SAD <= tolerance). Adds the cost / coverage columns to the CSV; self-checks the
+// tool refinement against the reference matcher on the first judged pair (stderr; a difference is fatal).
 //
 // --dump-flo DIR (match): per judged pair t writes DIR/pair_%06d/pred_off.flo and pred_on.flo, Middlebury .flo, full
 // picture size, source px, frame t-1 -> t (p in t-1 moves to p + flow in t). Block vectors are expanded to pixels
@@ -184,7 +191,7 @@ template <class T> static void Put(FILE* fp, T v) { fwrite(&v, sizeof(T), 1, fp)
 
 struct Args
 {
-	std::string mode, vec, ref, yuv, out, csv, dumpFlo;
+	std::string mode, vec, ref, yuv, out, csv, dumpFlo, dumpBlocks;
 	int N = 0, W = 0, H = 0, block = 16, bitdepth = 10, start = 2, count = 40;
 	double fps = 0;
 	bool phase1 = false, twoLayer = false, dynTexture = false;
@@ -204,6 +211,7 @@ static bool Parse(int argc, char** argv, Args& a)
 		else if (s == "--out") a.out = next();
 		else if (s == "--csv") a.csv = next();
 		else if (s == "--dump-flo") a.dumpFlo = next();
+		else if (s == "--dump-blocks") a.dumpBlocks = next();
 		else if (s == "--frames") a.N = atoi(next());
 		else if (s == "--w") a.W = atoi(next());
 		else if (s == "--h") a.H = atoi(next());
@@ -337,6 +345,211 @@ static bool WriteFlo(const std::string& path, const Reference::MatchResult& r, c
 	return fclose(fp) == 0 || Fail("write failed: " + path);
 }
 
+// ---- ground-truth diagnosis (--dump-blocks): tool-side seeded refinement, trust test, block dump ----
+// The seeded variant emulates the production default (DejudderWarp.h opticalFlowCandidate + opticalFlowSeed:
+// the engine's vectors stand in for the first sweep, then the refinement and the half-pixel step). Its second
+// sweep is a verbatim copy of ReferenceMatcher.cpp's (plan off, no previous field, no global candidate); --dump-blocks
+// self-checks it against Reference::Match on the first judged pair (first sweep from Match with secondSweep off,
+// then this refinement, must equal Match with the second sweep: byte-identical vectors and SADs).
+namespace Diag
+{
+	const int kBlock = 8, kMargin = 2, kWin = kBlock + 2 * kMargin;
+	inline int Clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+	inline float Tap(const Reference::Plane& p, int x, int y) { return p.px[(size_t)Clamp(y, 0, p.h - 1) * (size_t)p.w + (size_t)Clamp(x, 0, p.w - 1)]; }
+
+	// ReferenceMatcher.cpp WindowSad, norm = false.
+	double WindowSad(const Reference::Plane& f, const Reference::Plane& t, int ox, int oy, int ww, int wh, double vx, double vy, uint64_t& evals)
+	{
+		++evals;
+		const int n = ww * wh;
+		const double fx = std::floor(vx), fy = std::floor(vy);
+		const int ix = (int)fx, iy = (int)fy;
+		const float ax = (float)(vx - fx), ay = (float)(vy - fy);
+		const bool whole = ax == 0.0f && ay == 0.0f;
+		if (whole)
+		{
+			double sum = 0;
+			const bool inside = ox >= 0 && oy >= 0 && ox + ww <= f.w && oy + wh <= f.h && ox + ix >= 0 && oy + iy >= 0 && ox + ix + ww <= t.w && oy + iy + wh <= t.h;
+			if (inside)
+			{
+				for (int y = 0; y < wh; ++y)
+				{
+					const float* a = f.px + (size_t)(oy + y) * (size_t)f.w + ox;
+					const float* b = t.px + (size_t)(oy + y + iy) * (size_t)t.w + ox + ix;
+					for (int x = 0; x < ww; ++x) sum += std::fabs(a[x] - b[x]);
+				}
+			}
+			else
+				for (int y = 0; y < wh; ++y)
+					for (int x = 0; x < ww; ++x) sum += std::fabs(Tap(f, ox + x, oy + y) - Tap(t, ox + x + ix, oy + y + iy));
+			return sum / n;
+		}
+		double sum = 0;
+		const double mf = 0, mt = 0;
+		for (int y = 0; y < wh; ++y)
+			for (int x = 0; x < ww; ++x)
+			{
+				const float fs = Tap(f, ox + x, oy + y);
+				const int sx = ox + x + ix, sy = oy + y + iy;
+				const float a = Tap(t, sx, sy), b = Tap(t, sx + 1, sy), cc = Tap(t, sx, sy + 1), d = Tap(t, sx + 1, sy + 1);
+				const float ts = (1 - ay) * ((1 - ax) * a + ax * b) + ay * ((1 - ax) * cc + ax * d);
+				sum += std::fabs((fs - mf) - (ts - mt));
+			}
+		return sum / n;
+	}
+
+	inline int Origin(int origin, int extent) { return Clamp(origin - kMargin, 0, std::max(0, extent - kWin)); }
+
+	double Median(std::vector<float>& v)
+	{
+		std::sort(v.begin(), v.end());
+		const size_t n = v.size();
+		return (n & 1u) ? v[n / 2] : 0.5 * ((double)v[n / 2 - 1] + v[n / 2]);
+	}
+
+	struct Field { std::vector<float> vx, vy, sad; uint64_t evals = 0; double ms = 0; };
+
+	// ReferenceMatcher.cpp second sweep (plan off, no previous, no global) from first-sweep vectors fvx/fvy (matcher px).
+	Field Refine(const Reference::MatchConfig& cfg, const Reference::Plane& from, const Reference::Plane& to, int bw, int bh,
+		const std::vector<float>& fvx, const std::vector<float>& fvy)
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		Field r; r.vx = fvx; r.vy = fvy; r.sad.assign(fvx.size(), 0.f);
+		std::vector<float> nbx, nby, cand;
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				const size_t i = (size_t)by * bw + bx;
+				nbx.clear(); nby.clear(); cand.clear();
+				cand.push_back(fvx[i]); cand.push_back(fvy[i]);
+				for (int dy = -1; dy <= 1; ++dy)
+					for (int dx = -1; dx <= 1; ++dx)
+					{
+						if (dx == 0 && dy == 0) continue;
+						const int nx = bx + dx, ny = by + dy;
+						if (nx < 0 || ny < 0 || nx >= bw || ny >= bh) continue;
+						const size_t ni = (size_t)ny * bw + nx;
+						nbx.push_back(fvx[ni]); nby.push_back(fvy[ni]);
+						cand.push_back(fvx[ni]); cand.push_back(fvy[ni]);
+					}
+				const double medx = nbx.empty() ? fvx[i] : Median(nbx);
+				const double medy = nby.empty() ? fvy[i] : Median(nby);
+				const int ox = Origin(bx * kBlock, from.w), oy = Origin(by * kBlock, from.h);
+				double bestScore = 1e30, bestSad = 0, bvx = fvx[i], bvy = fvy[i];
+				auto consider = [&](double vx, double vy)
+				{
+					const double s = WindowSad(from, to, ox, oy, kWin, kWin, vx, vy, r.evals);
+					const double score = s + cfg.lambda * 2.0 * std::hypot(vx - medx, vy - medy);
+					if (score < bestScore) { bestScore = score; bestSad = s; bvx = vx; bvy = vy; }
+				};
+				for (size_t k = 0; k + 1 < cand.size(); k += 2) consider(cand[k], cand[k + 1]);
+				const double cvx = bvx, cvy = bvy;
+				for (int dy = -1; dy <= 1; ++dy)
+					for (int dx = -1; dx <= 1; ++dx)
+					{
+						if (dx == 0 && dy == 0) continue;
+						consider(cvx + 0.5 * dx, cvy + 0.5 * dy);
+					}
+				r.vx[i] = (float)bvx; r.vy[i] = (float)bvy; r.sad[i] = (float)bestSad;
+			}
+		r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		return r;
+	}
+
+	// SAD of each block at the given vectors (matcher px).
+	std::vector<float> SadAt(const Reference::Plane& from, const Reference::Plane& to, int bw, int bh, const std::vector<float>& vx, const std::vector<float>& vy, uint64_t& evals)
+	{
+		std::vector<float> s(vx.size());
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				const size_t i = (size_t)by * bw + bx;
+				s[i] = (float)WindowSad(from, to, Origin(bx * kBlock, from.w), Origin(by * kBlock, from.h), kWin, kWin, vx[i], vy[i], evals);
+			}
+		return s;
+	}
+
+	// Production trust (DejudderWarp.cpp CONSISTENCY_BODY, no taper / texture / engine weights): the forward vector lands in
+	// a block whose backward vector cancels it within `cons` matcher px, and the forward SAD <= tol. Matcher px throughout.
+	std::vector<uint8_t> Trust(int bw, int bh, const std::vector<float>& fx, const std::vector<float>& fy, const std::vector<float>& fsad,
+		const std::vector<float>& gx, const std::vector<float>& gy, double tol, double cons)
+	{
+		std::vector<uint8_t> tr(fx.size(), 0);
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				const size_t i = (size_t)by * bw + bx;
+				const double lx = bx * kBlock + 4.0 + fx[i], ly = by * kBlock + 4.0 + fy[i];
+				const int tx = Clamp((int)std::floor(lx / kBlock), 0, bw - 1), ty = Clamp((int)std::floor(ly / kBlock), 0, bh - 1);
+				const size_t j = (size_t)ty * bw + tx;
+				const bool consistent = std::hypot(fx[i] + gx[j], fy[i] + gy[j]) <= cons;
+				tr[i] = (consistent && fsad[i] <= tol) ? 1 : 0;
+			}
+		return tr;
+	}
+
+	// Per-component median of the 4 px cells in each block (production: "the median of a block's" engine cells), source px.
+	bool SeedOf(const Flow& f, int gridW, int gridH, int block, std::vector<float>& x, std::vector<float>& y)
+	{
+		const int k = block / 4;
+		if (f.gw < gridW * k || f.gh < gridH * k) return Fail("seed field smaller than the grid");
+		x.assign((size_t)gridW * gridH, 0.f); y = x;
+		std::vector<float> cx, cy;
+		for (int by = 0; by < gridH; ++by)
+			for (int bx = 0; bx < gridW; ++bx)
+			{
+				cx.clear(); cy.clear();
+				for (int j = 0; j < k; ++j)
+					for (int i = 0; i < k; ++i)
+					{
+						const float* v = &f.d[(((size_t)(by * k + j)) * f.gw + (bx * k + i)) * 2];
+						if (std::isfinite(v[0]) && std::isfinite(v[1])) { cx.push_back(v[0]); cy.push_back(v[1]); }
+					}
+				if (cx.empty()) continue;
+				x[(size_t)by * gridW + bx] = (float)Median(cx);
+				y[(size_t)by * gridW + bx] = (float)Median(cy);
+			}
+		return true;
+	}
+
+	struct Method { const char* name; std::vector<float> vx, vy, sad; std::vector<uint8_t> path, trust; };
+
+	// DIR/pair_%06d.blk: "BLK1"; i32 bw, bh, nMethods; u8 refLabel[n]; u8 planHint[n] (255 = no plan block); u8 planEligible[n];
+	// i32 refValid; f64 refH[9]; i32 prevValid; f64 prevH[9]; per method: char name[24]; f32 vx[n], vy[n] (SOURCE px,
+	// frame t-1 -> t); f32 sad[n] (codes per sample); u8 path[n]; u8 trust[n].
+	bool WriteBlocks(const std::string& path, int bw, int bh, const std::vector<uint8_t>& lab, const MeasurementPlan& plan,
+		const CameraMotion& ref, const CameraMotion& prev, const std::vector<Method>& ms, double s2m)
+	{
+		FILE* fp = fopen(path.c_str(), "wb");
+		if (!fp) return Fail("cannot write " + path);
+		const size_t n = (size_t)bw * bh;
+		fwrite("BLK1", 1, 4, fp);
+		Put<int32_t>(fp, bw); Put<int32_t>(fp, bh); Put<int32_t>(fp, (int32_t)ms.size());
+		fwrite(lab.data(), 1, n, fp);
+		const bool havePlan = plan.Active() && plan.hint.size() == n && plan.eligible.size() == n;
+		std::vector<uint8_t> h(n, 255), e(n, 0);
+		if (havePlan) { h = plan.hint; e = plan.eligible; }
+		fwrite(h.data(), 1, n, fp); fwrite(e.data(), 1, n, fp);
+		Put<int32_t>(fp, ref.valid ? 1 : 0); fwrite(ref.params.h, sizeof(double), 9, fp);
+		Put<int32_t>(fp, prev.valid ? 1 : 0); fwrite(prev.params.h, sizeof(double), 9, fp);
+		std::vector<float> tmp(n);
+		for (const Method& m : ms)
+		{
+			char name[24] = {};
+			strncpy(name, m.name, sizeof name - 1);
+			fwrite(name, 1, sizeof name, fp);
+			for (size_t i = 0; i < n; ++i) tmp[i] = (float)(m.vx[i] / s2m);
+			fwrite(tmp.data(), 4, n, fp);
+			for (size_t i = 0; i < n; ++i) tmp[i] = (float)(m.vy[i] / s2m);
+			fwrite(tmp.data(), 4, n, fp);
+			fwrite(m.sad.data(), 4, n, fp);
+			fwrite(m.path.data(), 1, n, fp);
+			fwrite(m.trust.data(), 1, n, fp);
+		}
+		return fclose(fp) == 0 || Fail("write failed: " + path);
+	}
+}
+
 struct EpeStats { int n = 0; double mean = 0, median = 0, gt1 = 0, gt3 = 0; };
 
 static EpeStats Stats(std::vector<double>& e)
@@ -377,7 +590,12 @@ static int RunMatch(const Args& a)
 	for (const char* run : { "off", "on" })
 		for (const char* set : { "all", "cam", "rest" })
 			fprintf(out, ",%s_%s_n,%s_%s_mean,%s_%s_median,%s_%s_gt1,%s_%s_gt3", run, set, run, set, run, set, run, set, run, set);
+	const bool diag = !a.dumpBlocks.empty();
+	if (diag)
+		fprintf(out, ",msEngineBwd,msSeededFwd,msSeededBwd,evalsSeeded,covSeed,covEngine,covSeeded,covGated,covCamera,gatedRefinedShare,selftest");
 	fprintf(out, "\n");
+	if (diag) _mkdir(a.dumpBlocks.c_str());
+	int selftest = -1;   // -1 not run, 1 identical, 0 differs (fatal)
 
 	const int last = std::min(a.N - 1, a.start + a.count - 1);
 	std::vector<float> lumaPrev, lumaCur; int mw = 0, mh = 0;
@@ -446,6 +664,63 @@ static int RunMatch(const Args& a)
 			}
 			const std::vector<uint8_t> refLab = LabelsOf(refRec, (size_t)g.gridW * g.gridH);
 			int cam = 0; for (uint8_t l : refLab) if (l == 1) ++cam;
+			char diagCols[512] = "";
+			if (diag)
+			{
+				const int bw = off.bw, bh = off.bh;
+				const size_t nb = (size_t)bw * bh;
+				const double s2m = mc.sourceToMatcher, tol = mc.tolerance, cons = 1.0;   // consistencyPixels 1 (x1 at <= 2160 lines)
+				// Self-check of the tool-side refinement against the reference matcher (first judged pair of the run).
+				if (selftest < 0)
+				{
+					Reference::MatchConfig m1 = mc; m1.secondSweep = false;
+					const Reference::MatchResult first = Reference::Match(m1, from, to, nullptr, nullptr);
+					const Diag::Field chk = Diag::Refine(mc, from, to, bw, bh, first.vx, first.vy);
+					selftest = (chk.vx == off.vx && chk.vy == off.vy && chk.sad == off.sad) ? 1 : 0;
+					fprintf(stderr, "camera_eval: selftest (tool refinement == ReferenceMatcher second sweep) pair %d: %s\n", t, selftest ? "IDENTICAL" : "DIFFERS");
+					if (!selftest) { fclose(out); fclose(yuv); Fail("selftest failed"); return 2; }
+				}
+				const Reference::MatchResult offB = Reference::Match(mc, to, from, nullptr, nullptr);
+				// THIS pair's engine vectors (forward t-1 -> t, backward t -> t-1), block median, matcher px.
+				Flow ff, bf;
+				if (!ReadNpy(FlowPath(a.vec, t - 1, t), ff) || !ReadNpy(FlowPath(a.vec, t, t - 1), bf)) { fclose(out); fclose(yuv); return 2; }
+				std::vector<float> sfx, sfy, sbx, sby;
+				if (!Diag::SeedOf(ff, bw, bh, g.block, sfx, sfy) || !Diag::SeedOf(bf, bw, bh, g.block, sbx, sby)) { fclose(out); fclose(yuv); return 2; }
+				for (size_t i = 0; i < nb; ++i) { sfx[i] = (float)(sfx[i] * s2m); sfy[i] = (float)(sfy[i] * s2m); sbx[i] = (float)(sbx[i] * s2m); sby[i] = (float)(sby[i] * s2m); }
+				uint64_t ev = 0;
+				const std::vector<float> seedSadF = Diag::SadAt(from, to, bw, bh, sfx, sfy, ev), seedSadB = Diag::SadAt(to, from, bw, bh, sbx, sby, ev);
+				const Diag::Field rf = Diag::Refine(mc, from, to, bw, bh, sfx, sfy), rb = Diag::Refine(mc, to, from, bw, bh, sbx, sby);
+				// Residual gate: the refined vector only where its own SAD is below the seed's at that block.
+				auto gate = [&](const Diag::Field& r, const std::vector<float>& sx, const std::vector<float>& sy, const std::vector<float>& ss, Diag::Method& m, size_t& kept)
+				{
+					m.vx = sx; m.vy = sy; m.sad = ss; m.path.assign(nb, 22);
+					for (size_t i = 0; i < nb; ++i)
+						if (r.sad[i] < ss[i]) { m.vx[i] = r.vx[i]; m.vy[i] = r.vy[i]; m.sad[i] = r.sad[i]; m.path[i] = 21; ++kept; }
+				};
+				size_t keptF = 0, keptB = 0;
+				Diag::Method gF{ "engine_seeded_gated" }, gB{ "gB" };
+				gate(rf, sfx, sfy, seedSadF, gF, keptF);
+				gate(rb, sbx, sby, seedSadB, gB, keptB);
+				std::vector<Diag::Method> ms(5);
+				ms[0].name = "seed"; ms[0].vx = sfx; ms[0].vy = sfy; ms[0].sad = seedSadF; ms[0].path.assign(nb, 20);
+				ms[0].trust = Diag::Trust(bw, bh, sfx, sfy, seedSadF, sbx, sby, tol, cons);
+				ms[1].name = "engine"; ms[1].vx = off.vx; ms[1].vy = off.vy; ms[1].sad = off.sad; ms[1].path = off.path;
+				ms[1].trust = Diag::Trust(bw, bh, off.vx, off.vy, off.sad, offB.vx, offB.vy, tol, cons);
+				ms[2].name = "engine_seeded"; ms[2].vx = rf.vx; ms[2].vy = rf.vy; ms[2].sad = rf.sad; ms[2].path.assign(nb, 21);
+				ms[2].trust = Diag::Trust(bw, bh, rf.vx, rf.vy, rf.sad, rb.vx, rb.vy, tol, cons);
+				ms[3] = gF;
+				ms[3].trust = Diag::Trust(bw, bh, gF.vx, gF.vy, gF.sad, gB.vx, gB.vy, tol, cons);
+				// Camera plan: forward with the plan; its backward partner is the unseeded backward search (the plan is forward-only).
+				ms[4].name = "engine_camera"; ms[4].vx = on.vx; ms[4].vy = on.vy; ms[4].sad = on.sad; ms[4].path = on.path;
+				if (on.skipped) { ms[4].vx = std::vector<float>(nb, 0.f); ms[4].vy = ms[4].vx; }
+				ms[4].trust = Diag::Trust(bw, bh, ms[4].vx, ms[4].vy, ms[4].sad, offB.vx, offB.vy, tol, cons);
+				char bp[64];
+				snprintf(bp, sizeof bp, "/pair_%06d.blk", t);
+				if (!Diag::WriteBlocks(a.dumpBlocks + bp, bw, bh, refLab, plan, refRec, prevRecord, ms, s2m)) { fclose(out); fclose(yuv); return 2; }
+				auto cov = [&](const Diag::Method& m) { size_t k = 0; for (uint8_t v : m.trust) k += v; return (double)k / nb; };
+				snprintf(diagCols, sizeof diagCols, ",%.3f,%.3f,%.3f,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d", offB.ms, rf.ms, rb.ms, (unsigned long long)(rf.evals + rb.evals),
+					cov(ms[0]), cov(ms[1]), cov(ms[2]), cov(ms[3]), cov(ms[4]), (double)keptF / nb, selftest);
+			}
 			fprintf(out, "%d,%d,%.4f,%s,%s,%u,%u,%llu,%llu,%.3f,%.3f,%u,%u,%d", t, plan.Active() ? 1 : 0, prevRecord.confidence, ReasonText(prevRecord.reason),
 				plan.fallbackReason ? plan.fallbackReason : "", plan.counters.narrowBlocks, plan.counters.fullBlocks,
 				(unsigned long long)off.evaluations, (unsigned long long)on.evaluations, off.ms, on.ms, on.narrowAccepted, on.escalated, cam);
@@ -463,7 +738,7 @@ static int RunMatch(const Args& a)
 				}
 				PrintStats(out, Stats(eAll)); PrintStats(out, Stats(eCam)); PrintStats(out, Stats(eRest));
 			}
-			fprintf(out, "\n");
+			fprintf(out, "%s\n", diagCols);
 			fflush(out);
 		}
 		prevRecord = rec;
