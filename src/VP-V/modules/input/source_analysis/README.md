@@ -217,7 +217,7 @@ Cost when off: zero detection work. `type` = `off` and `classic` both leave `Sub
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `source_resolution` | input group (`[vprenderer.input.<Name>]`) | enum / int / string | native, auto, a height 144..8640, WIDTHxHEIGHT | auto | Input tab (settings reference section 2) | forced native | "Source resolution: not read (...)" on the stats line; auto stays native | same on all |
+| `source_resolution` | input group (`[vprenderer.input.<Name>]`) | string | native, auto, a height 144..8640, WIDTHxHEIGHT | auto | Input tab (settings reference section 2) | forced native | "Source resolution: not read (...)" on the stats line; auto stays native | same on all |
 | `source_resolution_auto_min_confidence` | input group | float | 0..1 | 0.8 | Input tab | n/a (VP-only) | below it the classical reading does not engage | same on all |
 | `source_resolution_evidence_shots` | input group | int | 1..10 | 3 | Input tab (Picture slider) | n/a (VP-only) | - | same on all |
 | `source_resolution_evidence_seconds` | input group | float | 2..120 | 10 | Input tab (Picture slider) | n/a (VP-only) | - | same on all |

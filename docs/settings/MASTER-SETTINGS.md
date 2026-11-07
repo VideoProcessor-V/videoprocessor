@@ -11,11 +11,11 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 
 | Count | Value |
 |---|---|
-| Modules | 44 |
-| Documented rows | 5 |
+| Modules | 45 |
+| Documented rows | 12 |
 | VP-V keys in code (outside Bill's schema lists) | 364 |
-| of which documented | 2 |
-| of which undocumented (appendix A) | 362 |
+| of which documented | 9 |
+| of which undocumented (appendix A) | 355 |
 | Documented keys with no code entry (appendix B) | 0 |
 
 ## Modules index
@@ -25,8 +25,9 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Input | `input.capture` | built | [README](../../src/VP-V/modules/input/capture/README.md) | 0 | 3 | 0/3 |
 | Input | `input.signal` | built | [README](../../src/VP-V/modules/input/signal/README.md) | 0 | 8 | 0/8 |
 | Input | `input.queue_timing` | built | [README](../../src/VP-V/modules/input/queue_timing/README.md) | 0 | 15 | 0/15 |
-| Input | `input.source_analysis` | partial | [README](../../src/VP-V/modules/input/source_analysis/README.md) | 0 | 19 | 0/19 |
+| Input | `input.source_analysis` | partial | [README](../../src/VP-V/modules/input/source_analysis/README.md) | 7 | 19 | 7/19 |
 | Input | `input.light_level` | draft | [README](../../src/VP-V/modules/input/source_analysis/light_level/README.md) | 0 | 33 | 0/33 |
+| Input | `input.source_analysis.identity.chain` | draft | [README](../../src/VP-V/modules/input/source_analysis/identity/chain/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.lane.shared.half_luma` | draft | [README](../../src/VP-V/modules/input/source_analysis/lane/shared/README.md) | 1 | 0 | 0/0 |
 | Input | `input.source_analysis.picture.shared.picture_rect` | draft | [README](../../src/VP-V/modules/input/source_analysis/picture/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.events.shared.cut_fade_judge` | draft | [README](../../src/VP-V/modules/input/source_analysis/events/shared/README.md) | 0 | 0 | 0/0 |
@@ -69,10 +70,17 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 
 ## Input
 
-Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_analysis`, `input.light_level`, `input.source_analysis.lane.shared.half_luma`, `input.source_analysis.picture.shared.picture_rect`, `input.source_analysis.events.shared.cut_fade_judge`, `input.source_analysis.identity.shared.source_quality`.
+Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_analysis`, `input.light_level`, `input.source_analysis.identity.chain`, `input.source_analysis.lane.shared.half_luma`, `input.source_analysis.picture.shared.picture_rect`, `input.source_analysis.events.shared.cut_fade_judge`, `input.source_analysis.identity.shared.source_quality`.
 
 | Key | Module | Section | Type | Range / values | Default | Golden default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `source_resolution` | `input.source_analysis` | input group (`[vprenderer.input.<Name>]`) | string | native, auto, a height 144..8640, WIDTHxHEIGHT | auto | auto | Input tab (settings reference section 2) | forced native | "Source resolution: not read (...)" on the stats line; auto stays native | same on all |
+| `source_resolution_auto_min_confidence` | `input.source_analysis` | input group | float | 0..1 | 0.8 | 0.8 | Input tab | n/a (VP-only) | below it the classical reading does not engage | same on all |
+| `source_resolution_cut_fixes` | `input.source_analysis` | input group | bool | on, off | on | on | Input tab | forced off | needs latch fixes | same on all |
+| `source_resolution_evidence_seconds` | `input.source_analysis` | input group | float | 2..120 | 10 | 10 | Input tab (Picture slider) | n/a (VP-only) | - | same on all |
+| `source_resolution_evidence_shots` | `input.source_analysis` | input group | int | 1..10 | 3 | 3 | Input tab (Picture slider) | n/a (VP-only) | - | same on all |
+| `source_resolution_latch_fixes` | `input.source_analysis` | input group | bool | on, off | on | on | Input tab | forced off | off = the behaviour before, INCLUDING the pre-SID-B instant revert (the sustained native rule needs it on) | same on all |
+| `source_resolution_mixed_guard` | `input.source_analysis` | input group | bool | on, off | on | on | Input tab | n/a (VP-only) | a mixed frame is native for new declarations and a visible HOLD (`holding: mixed picture (overlay)`) for a declared one (SID-B) | same on all |
 | `source_stats_authority` | `input.source_analysis.lane.shared.half_luma` | profile (deferred) | enum | original, p4 | original |  | not in Config (deferred to SA3; needs the SCHEMA lock, RendererProfileConfig.h / MainConfigSchema.h) | Original = Bill's SceneDetector and analysis | Declared: deferred to SA3, not implemented in this package (the key is documented once, here; events/shared shares it) | same on all |
 
 ## Motion
@@ -502,15 +510,8 @@ the defaults golden and `vpv-tiers.json`; they are not documentation.
 | `source_class` | motion.consumers | legacy |  | RendererProfileConfig.h |
 | `source_coding_fixes` | input.source_analysis | on |  | RendererProfileConfig.h |
 | `source_range` | unassigned | auto | VP-V > Input > Source range (when the source mislabels it) | RendererProfileConfig.h |
-| `source_resolution` | input.source_analysis, scaling.rebase | auto |  | RendererProfileConfig.h |
-| `source_resolution_auto_min_confidence` | input.source_analysis | 0.8 |  | RendererProfileConfig.h |
 | `source_resolution_crossfade_s` | input.source_analysis | 1.5 |  | RendererProfileConfig.h |
-| `source_resolution_cut_fixes` | input.source_analysis | on |  | RendererProfileConfig.h |
 | `source_resolution_engage_max_wait_s` | input.source_analysis | 20 |  | RendererProfileConfig.h |
-| `source_resolution_evidence_seconds` | input.source_analysis | 10 |  | RendererProfileConfig.h |
-| `source_resolution_evidence_shots` | input.source_analysis | 3 |  | RendererProfileConfig.h |
-| `source_resolution_latch_fixes` | input.source_analysis | on |  | RendererProfileConfig.h |
-| `source_resolution_mixed_guard` | input.source_analysis | on | VP-V > Scaling > Never re-base a mixed screen (menu, picture-in-picture) | RendererProfileConfig.h |
 | `source_resolution_release_fade_s` | input.source_analysis | 0.25 |  | RendererProfileConfig.h |
 | `source_resolution_text_guard` | input.source_analysis | on | VP-V > Scaling > Re-base ignores the player's own subtitles | RendererProfileConfig.h |
 | `ssim_bitrate_aware` | scaling.output | on | VP-V > Scaling > Gentler sharpening on poor streams | RendererProfileConfig.h |
