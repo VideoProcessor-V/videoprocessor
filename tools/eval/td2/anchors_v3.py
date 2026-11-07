@@ -340,7 +340,7 @@ class Detector3:
         p1[0] = 0.5
         pI0 = self.mI0.proba(X)
         S, (st, off, per, reason) = self._s2(p1, F, pI0)
-        pa = self.m2.proba(S)
+        pa = p1 if os.environ.get("TD2_NO_S2") else self.m2.proba(S)
         pi = self.mI.proba(np.hstack([X, S]))
         cut = np.nan_to_num(F["cut1"]) > 0.6
         halt = F["halt"] > 0

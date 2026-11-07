@@ -216,7 +216,7 @@ def family_tables(D, res, lead):
     groups = [("x265 (native)", lambda d: native(d) and d["codec"] == "x265", "full"),
               ("x264 (native)", lambda d: native(d) and d["codec"] == "x264", "full"),
               ("av1 (native)", lambda d: native(d) and d["codec"] == "av1", "full"),
-              ("native 4K only (x265/x264/av1)", lambda d: native(d) and d["w"] >= 3840, "full"),
+              ("native 4K only (x265/x264/av1)", lambda d: native(d) and d["c"]["w"] >= 3840, "full"),
               ("scaled 4K (grid-free)", lambda d: d["family"] == "scaled", "full"),
               ("native, grid-free features", lambda d: native(d), "#gf")]
     lines.append(HEAD.rstrip())
