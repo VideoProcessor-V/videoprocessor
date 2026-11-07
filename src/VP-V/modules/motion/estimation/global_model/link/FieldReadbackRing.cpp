@@ -224,7 +224,7 @@ namespace CameraLink
 			{
 				const int idx = static_cast<int>(&e - m_entries.data());
 				if (!m_native || !m_native->Ready(idx))
-					break;   // the event query says the copy is not done: never wait (and keep request order)
+					break;   // the staging map says the copy is not done: never wait (and keep request order)
 				tmp.resize(PlaneBytes(e.gridW, e.gridH) * 2 / sizeof(float));
 				if (!m_native->Read(idx, tmp.data()))
 					break;   // DXGI_ERROR_WAS_STILL_DRAWING: try again next poll

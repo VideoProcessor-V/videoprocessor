@@ -4,8 +4,8 @@
 // Camera link (K1-4, finding on D3D11): libplacebo's D3D11 backend has NO buffer transfers (limits.buf_transfer is false:
 // pl_tex_download into a pl_buf is refused), its pl_tex_download is a blocking Map, and pl_buf_poll always says "ready"
 // (see drive/led_measure/NativeReadback.h). So the non-blocking GPU -> CPU readback on D3D11 is the existing shared
-// LedDrive::NativeTexReadback: a VP-owned texture a shader writes (imageStore), a native copy into a staging texture and an
-// event query; read with Map(DO_NOT_WAIT). This class adds the copy pass: it copies one or two sampled rgba32f textures
+// LedDrive::NativeTexReadback: a VP-owned texture a shader writes (imageStore), a native copy into a staging texture, read
+// with Map(DO_NOT_WAIT) (that map is the readiness probe; no event query). This class adds the copy pass: it copies one or two sampled rgba32f textures
 // (the P3 forward / backward field, or the 1x1 guidance counts) into a slot, stacked vertically (second plane below the first),
 // and reads it back without ever waiting. Not D3D11 -> Create returns false and the caller keeps the pl_buf path.
 // Render thread only.

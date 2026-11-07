@@ -574,8 +574,8 @@ if (tile < int(tiles) && g.y < ts) {
 		}
 		LedDrive::NativeTexReadback* const native = Native(nativeHolder);
 
-		// Collect finished copies (never waits: D3D11, the copy's event query and a DO_NOT_WAIT
-		// map; elsewhere libplacebo's poll).
+		// Collect finished copies (never waits: D3D11, a DO_NOT_WAIT map of the staging copy;
+		// elsewhere libplacebo's poll).
 		for (int i = 0; i < 2; ++i)
 		{
 			if (!busy[i]) continue;

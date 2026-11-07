@@ -17,9 +17,15 @@
 // Why: on D3D11 libplacebo's pl_buf_poll always reports "ready" and pl_buf_read is a
 // CopyResource followed by a blocking Map, so a "polled" readback makes the render thread wait
 // for the GPU frame (ReadbackRing.h). Here each slot is a VP-owned D3D11 texture wrapped for
-// libplacebo (a shader writes it with imageStore), copied natively into a staging texture with
-// an event query after the pass. A slot is read only once its query reports done (GetData with
-// DO_NOT_FLUSH) and is mapped with DO_NOT_WAIT, so the render thread never waits.
+// libplacebo (a shader writes it with imageStore) and copied natively into a staging texture
+// after the pass. A slot is ready when a Map with DO_NOT_WAIT succeeds (DXGI_ERROR_WAS_STILL_DRAWING
+// while the GPU still holds the copy), so the render thread never waits.
+//
+// No event query (fx/dv-determinism, 2026-11-07): an End(D3D11_QUERY_EVENT) issued here between
+// libplacebo's passes, and its GetData, made the renders that followed differ from run to run by a
+// whole-picture sub-code scalar (nested +-1 codes on a still, ~8 % of 24p renders on the laptop
+// GPU; 2 in 854 with the query removed, none in 180 with libplacebo's own readback). The readiness
+// probe below is the Map itself, which the D3D11 contract already makes non-blocking.
 //
 // Header-only (no project changes). Render thread only, like libplacebo's immediate context.
 // Not D3D11 (or a format that cannot be stored): Create returns false and the caller keeps
@@ -56,16 +62,13 @@ namespace LedDrive
 			staging.Usage = D3D11_USAGE_STAGING;
 			staging.BindFlags = 0;
 			staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-			D3D11_QUERY_DESC query{};
-			query.Query = D3D11_QUERY_EVENT;
 			bool ok = immediate != nullptr;
 			slot.resize(static_cast<size_t>(slots));
 			for (Slot& s : slot)
 			{
 				if (!ok) break;
 				ok = SUCCEEDED(d3d->device->CreateTexture2D(&desc, nullptr, &s.tex)) &&
-					SUCCEEDED(d3d->device->CreateTexture2D(&staging, nullptr, &s.staging)) &&
-					SUCCEEDED(d3d->device->CreateQuery(&query, &s.done));
+					SUCCEEDED(d3d->device->CreateTexture2D(&staging, nullptr, &s.staging));
 				if (ok)
 				{
 					pl_d3d11_wrap_params wrap{};
@@ -95,14 +98,18 @@ namespace LedDrive
 			if (!Valid(i) || !immediate) return;
 			Slot& s = slot[static_cast<size_t>(i)];
 			immediate->CopyResource(s.staging, s.tex);
-			immediate->End(s.done);
 		}
 
-		// Never blocks: the copy's event query, without a flush.
+		// Never blocks: a DO_NOT_WAIT map of the staging copy (no event query, see the note on top).
+		// True means the copy is complete: the Read that follows maps it again without waiting.
 		bool Ready(int i) const
 		{
 			if (!Valid(i) || !immediate) return false;
-			return immediate->GetData(slot[static_cast<size_t>(i)].done, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+			D3D11_MAPPED_SUBRESOURCE mapped{};
+			if (FAILED(immediate->Map(slot[static_cast<size_t>(i)].staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)))
+				return false;
+			immediate->Unmap(slot[static_cast<size_t>(i)].staging, 0);
+			return true;
 		}
 
 		// Copies `rows` rows of `rowBytes` each into dst (tightly packed). False while the GPU
@@ -138,7 +145,6 @@ namespace LedDrive
 		{
 			ID3D11Texture2D* tex = nullptr;
 			ID3D11Texture2D* staging = nullptr;
-			ID3D11Query* done = nullptr;
 			pl_tex wrapped = nullptr;
 		};
 
@@ -150,7 +156,6 @@ namespace LedDrive
 			{
 				if (s.tex) s.tex->Release();
 				if (s.staging) s.staging->Release();
-				if (s.done) s.done->Release();
 			}
 			slot.clear();
 			if (immediate) { immediate->Release(); immediate = nullptr; }
