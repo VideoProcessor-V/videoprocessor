@@ -11,6 +11,9 @@
               (c) flicker / ghost / I-step / grain no worse than per-frame (tolerances below) and (d) inside the A.5 gates:
               grain +-2 % and lag-1 +-0.02, 0.5-4 Hz <= +0.5 dB, I-step p95 <= 1 with n >= 3, ghost <= off, retention slope
               >= -0.5 %/frame.
+  GRAIN (S-17d): where the received tiles carry temporal noise (rms_n >= 0.05 codes) grain RMS/lag-1 are scored on the temporal
+  noise measure (per-pixel temporal mean removed); on tiles without it the static-inclusive RMS is only the staircase's own
+  high-pass leakage: the law gate prints NOT-GRAIN (unscored), the carry gate stays relative to the per-frame run.
   no-worse tolerances vs per-frame: flicker +0.10 dB, ghost +5 % relative (and +2e-4 absolute), I-step p95 +0.05, grain +-0.5 %
   and lag-1 +-0.005 of the per-frame deviation.
 """

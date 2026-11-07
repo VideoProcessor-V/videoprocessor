@@ -253,7 +253,10 @@ def _fit_core(Sd, m1d, kappa, qmin, curv_cap=None):
     jf2 = _floor_idx(slopes, sig, q, kappa, Sd.shape)      # step-width floor from the MEASURED q
     if (jf2 > jj).any():
         U, idx = _lerp_levels(levels, np.maximum(jj, jf2), rs)
-    return U, q, idx
+    lab = np.zeros(Sd.shape, np.int16)
+    for i, (m, *_box) in enumerate(comps):
+        lab[m] = i + 1
+    return U, q, idx, lab
 
 
 def _up(a, H, W):
@@ -262,7 +265,8 @@ def _up(a, H, W):
 
 def rangefit_fit(Y, kappa=KAPPA, qmin=QMIN, qmax=QMAX, curv=True):
     """the FIT of one frame: returns (S, P). S = G(Y, 3) (full res), P = the fit parameters on the work grid:
-    U smooth surface, q effective step, idx support index (ladder), m1 region mask, f0 work-grid factor, shape (H, W)."""
+    U smooth surface, q effective step (the anchor's interval), idx support index (ladder), m1 region mask, lab region
+    labels (0 = none), f0 work-grid factor, shape (H, W)."""
     Y = Y.astype(np.float32)
     H, W = Y.shape
     rs = H / 1080.0
@@ -276,8 +280,8 @@ def rangefit_fit(Y, kappa=KAPPA, qmin=QMIN, qmax=QMAX, curv=True):
         m1d = cv2.resize(m1, sh, interpolation=cv2.INTER_AREA)
     else:
         Sd, m1d = S, m1
-    Ud, qd, idd = _fit_core(Sd, m1d, kappa, qmin, cap)
-    return S, dict(U=Ud, q=qd, idx=idd, m1=m1d, f0=f0, shape=(H, W))
+    Ud, qd, idd, lab = _fit_core(Sd, m1d, kappa, qmin, cap)
+    return S, dict(U=Ud, q=qd, idx=idd, m1=m1d, lab=lab, f0=f0, shape=(H, W))
 
 
 def rangefit_apply(S, U, q, m1, qmax=QMAX, iters=2, debug=None):
@@ -299,38 +303,62 @@ def rangefit_apply(S, U, q, m1, qmax=QMAX, iters=2, debug=None):
     return d
 
 
-def warp_work(a, F, f0):
-    """work-grid array `a` sampled along the full-res flow F (resized to the work grid; displacement in work px)."""
+def warp_work(a, F, f0=None, nearest=False):
+    """work-grid array `a` sampled along the full-res flow F (resized to the work grid; displacement in work px, scale per
+    axis: the work grid is H // f0 rows, so its true factor is H / rows)."""
     hd, wd = a.shape
-    Fw = cv2.resize(F, (wd, hd), interpolation=cv2.INTER_AREA) / float(f0)
+    Fw = cv2.resize(F, (wd, hd), interpolation=cv2.INTER_AREA)
+    Fw = Fw * np.array([wd / float(F.shape[1]), hd / float(F.shape[0])], np.float32)
     xx, yy = np.meshgrid(np.arange(wd, dtype=np.float32), np.arange(hd, dtype=np.float32))
-    return cv2.remap(a, xx + Fw[..., 0], yy + Fw[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return cv2.remap(a, xx + Fw[..., 0], yy + Fw[..., 1], cv2.INTER_NEAREST if nearest else cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
 
 
-def rangefit_reeval(Sd, U, q, idx, m1, qmin=QMIN):
-    """re-evaluate a (warped) fit against the current frame's work-grid layer Sd: U_t = U + L with L the validity-weighted
-    smooth of (Sd - U) at the carried support scale (level / lighting correction at scales above the steps), and the
-    step q re-measured from rms(Sd - U_t) at that scale. Returns (U_t, q_t)."""
-    Hd = Sd.shape[0]
-    rs = Hd / 1080.0
-    sig = ladder(Hd)
-    wv = (m1 > 0.5).astype(np.float32)
+def _boxes(lab):
+    out = []
+    for i in np.unique(lab):
+        if i == 0:
+            continue
+        yy, xx = np.nonzero(lab == i)
+        out.append((int(i), int(yy.min()), int(yy.max()) + 1, int(xx.min()), int(xx.max()) + 1))
+    return out
+
+
+def rangefit_reeval(Sd, U, idx, lab, m1, qmin=QMIN):
+    """re-evaluate a (warped) fit against the current frame's work-grid layer Sd. Per region (labels carried with the fit, so
+    a level change in one region never leaks into its neighbour across an edge): U_t = U + L, L the validity-weighted
+    smooth of (Sd - U) at the carried support scale (level / lighting correction above the step scale), and the step
+    q_t re-measured from rms(Sd - U_t) at that scale. Returns (U_t, q_t); pixels of no region keep U and q = qmin."""
+    H, W = Sd.shape
+    rs = H / 1080.0
+    sig = ladder(H)
     r = (Sd - U).astype(np.float32)
-    L = np.zeros(Sd.shape, np.float32)
+    boxes = _boxes(lab)
     wl = []
     for j in range(len(sig)):
         a = np.maximum(0.0, 1.0 - np.abs(idx - j)).astype(np.float32)
-        if a.max() < 1e-3:
-            continue
-        wl.append((j, a))
-        L += a * (_blur_ds(r * wv, sig[j]) / np.maximum(_blur_ds(wv, sig[j]), 1e-3))
-    Ut = U + L
-    r2 = ((Sd - Ut) ** 2 * wv).astype(np.float32)
-    rr = np.zeros(Sd.shape, np.float32)
-    for j, a in wl:
-        wnd = max(2.0 * sig[j], 8.0 * rs)
-        rr += a * np.sqrt(np.maximum(_blur_ds(r2, wnd) / np.maximum(_blur_ds(wv, wnd), 1e-3), 0))
-    return Ut.astype(np.float32), np.clip(np.sqrt(12.0) * rr, qmin, None).astype(np.float32)
+        if a.max() >= 1e-3:
+            wl.append((j, a))
+
+    def per_region(field, wnd_of):
+        """sum_j a_j * (blur_j(field * wv) / blur_j(wv)) inside each region (crop + margin)."""
+        out = np.zeros((H, W), np.float32)
+        for i, y0, y1, x0, x1 in boxes:
+            for j, a in wl:
+                sg = wnd_of(j)
+                mar = int(3 * sg) + 2
+                c0, c1, d0, d1 = max(0, y0 - mar), min(H, y1 + mar), max(0, x0 - mar), min(W, x1 + mar)
+                wv = ((lab[c0:c1, d0:d1] == i) & (m1[c0:c1, d0:d1] > 0.5)).astype(np.float32)
+                v = _blur_ds(field[c0:c1, d0:d1] * wv, sg) / np.maximum(_blur_ds(wv, sg), 1e-3)
+                sl = (slice(y0, y1), slice(x0, x1))
+                inner = (slice(y0 - c0, y1 - c0), slice(x0 - d0, x1 - d0))
+                out[sl] += a[sl] * v[inner] * wv[inner]
+        return out
+
+    L = per_region(r, lambda j: sig[j])
+    Ut = (U + L).astype(np.float32)
+    rr = np.sqrt(np.maximum(per_region(((Sd - Ut) ** 2).astype(np.float32), lambda j: max(2.0 * sig[j], 8.0 * rs)), 0))
+    return Ut, np.clip(np.sqrt(12.0) * rr, qmin, None).astype(np.float32)
 
 
 def rangefit_delta(Y, kappa=KAPPA, qmax=QMAX, iters=2, qmin=QMIN, curv=True, debug=None):

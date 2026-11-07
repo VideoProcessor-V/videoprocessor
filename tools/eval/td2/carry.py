@@ -27,6 +27,7 @@ import numpy as np
 
 import cv2
 
+import rangefit  # noqa: E402
 from kitlib import BLK, G, bmean, bilinear, warp, px_mask, block_motion  # noqa: F401
 
 EMPTY, FILLED, VALID, SUSPECT, INVALID = 0, 1, 2, 3, 4
@@ -124,7 +125,6 @@ def anchor_repair(Y, bound, thr=THR_SDR10, rad_mul=1.0, iters=1, cfg=None, param
     parameters of the rangefit law (carry_fit)."""
     lo, hi = bound if isinstance(bound, tuple) else (bound, bound)
     if cfg is not None and cfg.law == "rangefit":
-        import rangefit
         S, P = rangefit.rangefit_fit(Y, kappa=cfg.rf_kappa, qmax=cfg.rf_qmax, curv=cfg.rf_curv)
         d0 = rangefit.rangefit_apply(S, P["U"], P["q"], P["m1"], cfg.rf_qmax, cfg.rf_iters)
         if params is not None:
@@ -137,12 +137,12 @@ def anchor_repair(Y, bound, thr=THR_SDR10, rad_mul=1.0, iters=1, cfg=None, param
 
 def carried_fit_delta(P, F, Ct, cfg):
     """carry_fit: warp the stored fit parameters P along F (current -> anchor), re-evaluate against Ct, project."""
-    import rangefit
     f0 = P["f0"]
     S = G(Ct, 3.0)
     Sd = cv2.resize(S, (P["U"].shape[1], P["U"].shape[0]), interpolation=cv2.INTER_AREA) if f0 > 1 else S
-    U, idx, m1 = (rangefit.warp_work(P[k], F, f0) for k in ("U", "idx", "m1"))
-    Ut, qt = rangefit.rangefit_reeval(Sd, U, P["q"], idx, m1)
+    U, idx, m1 = (rangefit.warp_work(P[k], F) for k in ("U", "idx", "m1"))
+    lab = rangefit.warp_work(P["lab"].astype(np.float32), F, nearest=True).astype(np.int16)
+    Ut, qt = rangefit.rangefit_reeval(Sd, U, idx, lab, m1)
     return rangefit.rangefit_apply(S, Ut, qt, m1, cfg.rf_qmax, cfg.rf_iters)
 
 
@@ -275,6 +275,8 @@ def cfg_from_spec(flags):
             c.rf_kappa = float(f[3:])
         elif f.startswith("rfq"):
             c.rf_qmax = float(f[3:])
+            if c.rf_qmax <= 0:
+                raise ValueError("rfq must be > 0")
         elif f.startswith("rfi"):
             c.rf_iters = int(f[3:])
         elif f in ("rfc0", "rfc1"):
@@ -534,6 +536,8 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
         applied = wpx * vpx
         # exact grain re-add: out = (S + applied*delta) + (C - S) == C + applied*delta
         O[t] = Ct + applied * delta
+        if mode == "carry_fit":
+            O[t] = np.clip(O[t], 0.0, 1023.0)      # anchors and per-frame stay in the 10-bit range; so does the carried frame
         if telemetry:
             rec.update(states=np.bincount(state.ravel(), minlength=5).tolist(), applied=float((applied > 0.5).mean()),
                        mean_abs_delta=float(np.abs(applied * delta).mean()), valid=float(vF.mean()))
