@@ -39,9 +39,10 @@ CLIPS = {
                     frames=144, cls="dark + sky/smooth gradients (animation; 8-bit compressed master)"),
 }
 # rungs: id -> (raster, kbps). "1080p" keeps the master width for the 1920x800 clips.
-RUNGS = {"r25": ("1080p", 2500), "r45": ("1080p", 4500), "r8k4": ("2160p", 8000)}
-CASE_RUNGS = {"bos": ["r25", "r45", "r8k4"], "yacht": ["r25", "r45"], "jockey": ["r25", "r45"],
-              "shake": ["r25", "r45"], "tosdark": ["r25", "r45"], "cosdark": ["r25", "r45"]}
+RUNGS = {"r25": ("1080p", 2500), "r45": ("1080p", 4500), "r8k4": ("2160p", 8000),
+         "c30": ("1080p", 4500)}      # c30: capped CRF 30 (per-shot CRF emulation; easy content gets high QP -> banding)
+CASE_RUNGS = {"bos": ["r25", "r45", "r8k4", "c30"], "yacht": ["r25", "r45"], "jockey": ["r25", "r45"],
+              "shake": ["r25", "r45"], "tosdark": ["r25", "r45", "c30"], "cosdark": ["r25", "r45", "c30"]}
 
 
 def run(cmd, cwd=None):
@@ -131,9 +132,10 @@ def encode(name, c, rung, master, w, h, n, out):
     mp4 = os.path.join(ed, cid + ".mp4")
     csvp = cid + ".csv"
     if not os.path.isfile(mp4):
+        rc = "crf=30" if rung == "c30" else "bitrate=%d" % kbps
         xp = ("keyint=%d:min-keyint=%d:scenecut=0:open-gop=0:bframes=4:b-adapt=2:b-pyramid=1:aq-mode=2:"
-              "bitrate=%d:vbv-maxrate=%d:vbv-bufsize=%d:csv=%s:csv-log-level=1:log-level=error"
-              % (key, key, kbps, int(kbps * 1.5), int(kbps * 2), csvp))
+              "%s:vbv-maxrate=%d:vbv-bufsize=%d:csv=%s:csv-log-level=1:log-level=error"
+              % (key, key, rc, int(kbps * 1.5), int(kbps * 2), csvp))
         run([FFMPEG, "-hide_banner", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", "%dx%d" % (w, h),
              "-framerate", "%.6f" % c["fps"], "-i", master, "-frames:v", str(n), "-c:v", "libx265", "-preset", "medium",
              "-pix_fmt", "yuv420p10le", "-x265-params", xp, "-an", cid + ".mp4"], cwd=ed)

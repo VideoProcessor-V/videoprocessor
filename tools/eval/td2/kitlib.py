@@ -103,7 +103,7 @@ class FlowSet:
         return os.path.isfile(os.path.join(self.f.d, "flow_%06d_%06d.npy" % (a, b)))
 
 
-def classes(m, mot, rows_frac=None):
+def classes(m, mot, tdiff=None, static_tdiff=2.5):
     """per-16 px block class masks from a MASTER (or reference) frame and block motion magnitude (px/frame).
     The f045d945 definitions (region4k.classes) plus sky and camera-moving classes. Returns dict name -> bool (gh,gw)."""
     H_, W_ = m.shape
@@ -115,7 +115,9 @@ def classes(m, mot, rows_frac=None):
     grad = bmean(np.sqrt(gx * gx + gy * gy))
     em = bmean(hm * hm)
     v = np.clip((ym - 64) / 876.0, 0, 1)
-    static = mot < 0.25
+    # f045d945: static = master-derived flow < 0.25 px. Kit runs pass tdiff (block mean |G2(M_t) - G2(M_t-1)|, codes,
+    # from the MASTER): coded-stream flows are noisy at low rungs and call nearly every block "moving".
+    static = (mot < 0.25) if tdiff is None else (tdiff < static_tdiff)
     d1 = v < 0.287
     d2 = (v >= 0.287) & (v < 0.749)
     smooth = (em < 6) & (grad < 1.0)
@@ -126,7 +128,7 @@ def classes(m, mot, rows_frac=None):
     cl = {"all": np.ones_like(static), "static": static, "dark<5nit": d1, "dark5-50nit": d2,
           "static&dark<50nit": static & (d1 | d2), "smooth": smooth, "static_smooth": static & smooth,
           "sky": smooth & top & (v > 0.35), "texture": tex, "edge": edge,
-          "camera": (mot >= 0.5) & ~edge, "fast>2px": mot > 2.0}
+          "camera": (mot >= 1.5) & ~edge & ~static, "fast>2px": mot > 2.0}
     return cl
 
 

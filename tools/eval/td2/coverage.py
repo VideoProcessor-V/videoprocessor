@@ -36,7 +36,9 @@ def main(argv=None):
         vd = os.path.join(a.study, "vec", c["id"], "disref")
         nv = len(glob.glob(os.path.join(vd, "flow_*.npy"))) // 2 if os.path.isdir(vd) else 0
         area = "-"
-        kr = os.path.join(a.study, "res", "kit_%s.json" % c["id"])
+        kr = os.path.join(a.study, "res", "kit_%s_classes.json" % c["id"])
+        if not os.path.isfile(kr):
+            kr = os.path.join(a.study, "res", "kit_%s.json" % c["id"])
         if os.path.isfile(kr):
             ca = json.load(open(kr))["class_area"]
             area = " / ".join("%.1f" % (100 * ca[k]) for k in ("static_smooth", "static&dark<50nit", "sky", "texture", "camera"))

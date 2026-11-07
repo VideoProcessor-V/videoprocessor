@@ -32,7 +32,8 @@ def class_masks(M, flows, f0, f1, nsamp=6):
     idx = np.linspace(f0 + 1, f1 - 1, nsamp).astype(int)
     m = np.mean([M[i - f0] for i in idx], axis=0).astype(np.float32)
     mot = np.mean([kl.block_motion(flows.pair(i, i - 1)) for i in idx], axis=0)
-    cl = kl.classes(m, mot)
+    td = np.mean([kl.bmean(np.abs(G(M[i - f0], 2.0) - G(M[i - f0 - 1], 2.0))) for i in idx], axis=0)
+    cl = kl.classes(m, mot, tdiff=td)
     return {k: cl[k] for k in CLASSES}, mot
 
 

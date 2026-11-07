@@ -132,7 +132,7 @@ def study(case, vec_dir, M, C, log=print):
             hm, hc = hb(m), hb(c)
             lm, lc = m - hm, c - hc
             e_hb, e_lo = hm - hc, lm - lc
-            cl_, _ = kl.classes(m, kl.block_motion(pair(t, t - 1)))
+            cl_ = kl.classes(m, kl.block_motion(pair(t, t - 1)))
             cl = dict(cl_)
             F = Fchain[t]
             R = warp(I0, F)
@@ -213,7 +213,7 @@ def study(case, vec_dir, M, C, log=print):
         Gchain.clear()
     for t in range(1, N):
         m, c = M[t], C[t]
-        cl_, _ = kl.classes(m, kl.block_motion(pair(t, t - 1)))
+        cl_ = kl.classes(m, kl.block_motion(pair(t, t - 1)))
         ss = cl_["static_smooth"]
         if ss.any():
             pm = kl.px_mask(ss, H, W)
