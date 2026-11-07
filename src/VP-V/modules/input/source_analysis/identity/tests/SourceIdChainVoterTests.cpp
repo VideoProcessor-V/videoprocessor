@@ -346,5 +346,42 @@ namespace Tests
 			g.applied[0].state = G::LatchState::Unknown;
 			Assert::IsFalse(SourceIdentity::ChainReadingOf(g).axis[0].latched);
 		}
+		TEST_METHOD(ARecordSealedBeforeTheLastDiscontinuityIsNeverAdoptedAgain)
+		{
+			using namespace GeoFx;
+			SourceIdentity::Pipeline p;
+			p.SetConsensusOn(true);
+			G::HeldState geo;
+			p.SetGeometrySource(&geo);
+			geo.Publish(MakeRecord(5, 4000000, AppliedAxis(1920, 3840, 5), AppliedAxis(1080, 2160, 5)));
+			SourceIdentity::Record r = p.Push(Frame(6, 4500000, 1));
+			Assert::IsTrue(r.ratioH == 0.5f, L"fixture: the latched record is adopted");
+			p.Discontinuity(7, 1);   // the first sequence of the new era is 7
+			Assert::IsTrue(p.GeometryFloor() == 7);
+			r = p.Push(Frame(7, 5000000, 1));
+			Assert::IsTrue(r.ratioH == 1.0f && (r.flags & SourceIdentity::kFlagChainVote) == 0,
+				L"the ring still holds the old LATCHED record (same stream key): it must not vote again");
+			r = p.Push(Frame(8, 5500000, 1));
+			Assert::IsTrue(r.ratioH == 1.0f);
+			geo.Publish(MakeRecord(9, 5400000, AppliedAxis(1920, 3840, 5), AppliedAxis(1080, 2160, 5)));   // the writer's post-reset record
+			r = p.Push(Frame(10, 6000000, 1));
+			Assert::IsTrue(r.ratioH == 0.5f && (r.flags & SourceIdentity::kFlagChainVote) != 0, L"a record of the new era is adopted");
+		}
+
+		TEST_METHOD(TheRecordsOwnMaximumAgeJudgesFreshnessNotTheConsensusEvidenceAge)
+		{
+			using namespace GeoFx;
+			SourceIdentity::Pipeline p;
+			p.SetConsensusOn(true);
+			G::HeldState geo;
+			p.SetGeometrySource(&geo);
+			// A governor-stretched cadence: the writer's maximum age is 60 s, the record is 30 s old: still alive, still the authority.
+			G::Record g = MakeRecord(1, 0, AppliedAxis(1920, 3840, 5), AppliedAxis(1080, 2160, 5));
+			g.maxAgeUs = 60000000;
+			geo.Publish(g);
+			const SourceIdentity::Record r = p.Push(Frame(2, 30000000, 1));
+			Assert::IsTrue(r.ratioH == 0.5f && (r.flags & SourceIdentity::kFlagChainVote) != 0, L"the 10 s consensus evidence age is not the judge");
+		}
+
 	};
 }

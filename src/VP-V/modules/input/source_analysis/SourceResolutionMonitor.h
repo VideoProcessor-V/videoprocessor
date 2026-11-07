@@ -211,7 +211,14 @@ namespace SourceResolutionMonitor
 		//   On     as above, and the consensus decides (the gate, the quality view, the re-base requests).
 		enum class SourceIdMode { Off = 0, Shadow = 1, On = 2 };
 		void SetSourceIdMode(SourceIdMode mode);
+		// The EFFECTIVE mode: the requested one, except that the Original pathway forces Off (below).
 		SourceIdMode GetSourceIdMode() const { return static_cast<SourceIdMode>(sourceIdMode.load(std::memory_order_acquire)); }
+		SourceIdMode RequestedSourceIdMode() const { return static_cast<SourceIdMode>(sourceIdRequested.load(std::memory_order_acquire)); }
+		// The host calls this with the Original (Bill) pathway selection: while it is on, source identity is OFF whatever was requested
+		// (no pipeline, no record, no chain gate, no fallback), exactly as before this feature; the requested mode is kept and takes
+		// effect again when the Original pathway is left. Status line: "Source identity: off (Original pathway)".
+		void SetOriginalPathway(bool on);
+		bool OriginalPathway() const { return originalPathway.load(std::memory_order_acquire); }
 		void SetSourceIdConsensus(bool on) { SetSourceIdMode(on ? SourceIdMode::On : SourceIdMode::Off); }
 		// True only in On: the consensus decides. (Shadow computes it but does not decide.)
 		bool SourceIdConsensus() const { return GetSourceIdMode() == SourceIdMode::On; }
@@ -540,7 +547,13 @@ namespace SourceResolutionMonitor
 		SourceResolution::Tracker tracker;
 		// Source identity (worker side; Held() is the only part other threads read).
 		SourceIdentity::Pipeline sourceId;
-		std::atomic<int> sourceIdMode{ 0 };   // SourceIdMode
+		std::atomic<int> sourceIdMode{ 0 };        // SourceIdMode, the effective one
+		std::atomic<int> sourceIdRequested{ 0 };   // SourceIdMode as requested (SetSourceIdMode)
+		std::atomic<bool> originalPathway{ false };
+		void ApplySourceIdMode();
+		uint64_t sourceIdLastRowSeq = 0;           // worker: the source sequence of the newest analysed frame (era floor for P14g records)
+		// The newest P14g record the gate may use: decodable, not from before the last discontinuity. `cause` = kCause* when none.
+		bool ReadGeometry(SourceGeometry::Record& rec, unsigned& cause) const;
 		std::atomic<bool> sourceIdNotice{ true };
 		std::atomic<bool> sourceIdNoticeDirty{ false };
 		std::atomic<bool> sourceIdResetPending{ false };

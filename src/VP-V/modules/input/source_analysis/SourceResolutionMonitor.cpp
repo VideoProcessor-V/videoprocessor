@@ -3,6 +3,7 @@
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
+#include <VP-V/modules/input/source_analysis/identity/shared/SourceQuality.h>
 
 #include <DebugLog.h>
 #include <GeneralRateLog.h>
@@ -449,6 +450,21 @@ if (tile < int(tiles) && g.y < ts) {
 	// ---- source identity (doc 61, P14) -------------------------------------------------------------------------------
 	void Monitor::SetSourceIdMode(SourceIdMode mode)
 	{
+		sourceIdRequested.store(static_cast<int>(mode), std::memory_order_release);
+		ApplySourceIdMode();
+	}
+
+	void Monitor::SetOriginalPathway(bool on)
+	{
+		originalPathway.store(on, std::memory_order_release);
+		ApplySourceIdMode();
+	}
+
+	void Monitor::ApplySourceIdMode()
+	{
+		// The Original pathway forces source identity off (doc 78 D16: Bill has no source-resolution feature to extend).
+		const SourceIdMode mode = originalPathway.load(std::memory_order_acquire) ? SourceIdMode::Off
+			: static_cast<SourceIdMode>(sourceIdRequested.load(std::memory_order_acquire));
 		const int was = sourceIdMode.exchange(static_cast<int>(mode), std::memory_order_acq_rel);
 		if (was == static_cast<int>(SourceIdMode::Off) && mode != SourceIdMode::Off)
 		{
@@ -473,7 +489,7 @@ if (tile < int(tiles) && g.y < ts) {
 		const Snapshot s = Read();
 		SourceIdentity::ClassicalQuality c;
 		c.reading = s.reading;
-		c.bitrateQuality = s.bitrateQuality;
+		VpUnit::SourceQuality::CopyClassical(c, s);   // U12
 		c.effectiveBits = s.effectiveBits;
 		const bool on = SourceIdConsensus();
 		if (!on)
@@ -485,6 +501,8 @@ if (tile < int(tiles) && g.y < ts) {
 
 	std::string Monitor::SourceIdStatusLine(double seconds) const
 	{
+		if (OriginalPathway())
+			return "Source identity: off (Original pathway)";
 		if (GetSourceIdMode() == SourceIdMode::Shadow)
 			return "Source identity: shadow (classical decides)";
 		const SourceIdentity::QualityView v = QualityView(seconds);
@@ -497,14 +515,17 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			namespace Geo = SourceIdentity::Geometry;
 			Geo::Record grec;
-			const bool haveGeo = source->ReadLatest(0, grec);
+			unsigned geoCause = 0;
+			const bool haveGeo = ReadGeometry(grec, geoCause);
 			const Snapshot s = Read();
 			Geo::Delivered delivered;
 			delivered.width = s.nativeWidth;
 			delivered.height = s.nativeHeight;
 			const int64_t nowUs = static_cast<int64_t>(std::llround(ClockNow(seconds) * 1e6));
-			const Geo::LatchedGeometry latched = Geo::Latched(haveGeo ? &grec : nullptr, delivered, nowUs);
-			const Geo::ProvisionalGeometry provisional = Geo::Provisional(haveGeo ? &grec : nullptr, delivered, nowUs);
+			const Geo::LatchedGeometry latched = Geo::Latched(haveGeo ? &grec : nullptr, delivered, nowUs, Geo::Consumer::Status,
+				Geo::detail::kAnySeq, haveGeo ? 0u : geoCause);
+			const Geo::ProvisionalGeometry provisional = Geo::Provisional(haveGeo ? &grec : nullptr, delivered, nowUs,
+				Geo::Consumer::Status, Geo::detail::kAnySeq, haveGeo ? 0u : geoCause);
 			line += " | " + Geo::ChainStatusText(latched, provisional);
 		}
 		return line;
@@ -645,6 +666,25 @@ if (tile < int(tiles) && g.y < ts) {
 		return v;
 	}
 
+	bool Monitor::ReadGeometry(SourceGeometry::Record& rec, unsigned& cause) const
+	{
+		cause = 0;
+		const SourceGeometry::HeldState* source = geometrySource.load(std::memory_order_acquire);
+		if (source == nullptr)
+		{
+			cause = SourceGeometry::kCauseAbsent;
+			return false;
+		}
+		if (!source->ReadLatest(0, rec, &cause))
+			return false;   // nothing yet (absent), another unit version or a corrupt record: the cause is named
+		if (rec.evalSeq < sourceId.GeometryFloor())
+		{
+			cause = SourceGeometry::kCauseAbsent;   // sealed before the last discontinuity: as if nothing were published
+			return false;
+		}
+		return true;
+	}
+
 	Monitor::ChainGate Monitor::SourceIdChainGate(double now, int nativeWidth, int nativeHeight)
 	{
 		namespace Geo = SourceIdentity::Geometry;
@@ -657,14 +697,15 @@ if (tile < int(tiles) && g.y < ts) {
 			chainHold.clear();
 			return g;
 		}
-		const Geo::HeldState* source = geometrySource.load(std::memory_order_acquire);
 		Geo::Record rec;
-		const bool have = source != nullptr && source->ReadLatest(0, rec);
+		unsigned readCause = 0;
+		const bool have = ReadGeometry(rec, readCause);
 		const int64_t nowUs = static_cast<int64_t>(std::llround(now * 1e6));
 		Geo::Delivered delivered;
 		delivered.width = nativeWidth;
 		delivered.height = nativeHeight;
-		const Geo::LatchedGeometry view = Geo::Latched(have ? &rec : nullptr, delivered, nowUs);
+		const Geo::LatchedGeometry view = Geo::Latched(have ? &rec : nullptr, delivered, nowUs, Geo::Consumer::Status,
+			Geo::detail::kAnySeq, have ? 0u : readCause);
 		{
 			std::lock_guard<std::mutex> lock(gateMutex);
 			geometryDecision = view.fallback;
@@ -693,10 +734,12 @@ if (tile < int(tiles) && g.y < ts) {
 			if (ax.ratio >= 1.0 - tol)
 				continue;   // a native claim: there is nothing to engage
 			const char* axisName = a == 0 ? "horizontal" : "vertical";
-			if (!ax.kernel.Known())
+			if (!ax.kernel.Known() || SourceIdentity::ChainKernelToClassical(ax.kernel.index) < 0)
 			{
+				// Known but without a classical (invertible) equivalent counts as unsure too: the re-base cannot undo that kernel.
 				if (g.hold.empty())
-					g.hold = std::string("chain: n known, kernel unsure (") + axisName + "): re-base held";
+					g.hold = std::string("chain: n known, kernel unsure") + (ax.kernel.Known() ? " (no inverse)" : "") + " (" + axisName +
+						"): re-base held";
 				continue;
 			}
 			const double consensus = a == 0 ? p14.ratioH : p14.ratioV;
@@ -1153,7 +1196,8 @@ if (tile < int(tiles) && g.y < ts) {
 		lastAnalysedSeconds = -1.0;
 		// Source identity (worker thread): a new title/source starts from native/unknown (no stamp: the Indicator's FULL
 		// already bumps both axes).
-		sourceId.Discontinuity(snapshot.frames, streamKey.load(std::memory_order_acquire));
+		// The era's first sequence: P14g records sealed before it are never used (SourceIdPipeline.h GeometryFloor).
+		sourceId.Discontinuity(sourceIdLastRowSeq + 1, streamKey.load(std::memory_order_acquire));
 		sourceIdLastCuts = tracker.Cuts();
 		snapshot.frameQuality = 1.0;
 		snapshot.frameNoise = -1.0;
@@ -1210,7 +1254,7 @@ if (tile < int(tiles) && g.y < ts) {
 		const SourceIdMode idMode = GetSourceIdMode();
 		const bool idOn = idMode != SourceIdMode::Off;   // running (Shadow or On)
 		if (sourceIdResetPending.exchange(false, std::memory_order_acq_rel))
-			sourceId.Discontinuity(snapshot.frames, streamKey.load(std::memory_order_acquire));   // switched on: a clean start
+			sourceId.Discontinuity(j.sequence != 0 ? j.sequence : snapshot.frames + 1, streamKey.load(std::memory_order_acquire));   // switched on: a clean start
 		sourceId.SetConsensusOn(idMode == SourceIdMode::On);
 		sourceId.SetShadow(idMode == SourceIdMode::Shadow);
 		std::vector<SourceIdentity::FrameQuality::TileNoise> idNoise;
@@ -1432,8 +1476,7 @@ if (tile < int(tiles) && g.y < ts) {
 				snapshot.axisConfidence = c;
 			}
 		}
-		snapshot.bitrateQuality = qualitySmoothed;
-		snapshot.effectiveBits = bitsSmoothed;
+		VpUnit::SourceQuality::Store(snapshot, qualitySmoothed, bitsSmoothed);   // U12
 		snapshot.coherenceV = frame.vertical.coherence;
 		snapshot.coherenceH = frame.horizontal.coherence;
 		snapshot.cuts = tracker.Cuts();
@@ -1458,6 +1501,7 @@ if (tile < int(tiles) && g.y < ts) {
 			trackerV.Ratio() >= 1.0 && trackerV.Candidate() >= 1.0 && trackerH.Ratio() >= 1.0 && trackerH.Candidate() >= 1.0 &&
 			tracker.SustainedNative() && trackerV.SustainedNative() && trackerH.SustainedNative();
 		const uint64_t rowSequence = j.sequence != 0 ? j.sequence : snapshot.frames;
+		sourceIdLastRowSeq = rowSequence;
 		const bool cutFlag = snapshot.cuts != sourceIdLastCuts;
 		sourceIdLastCuts = snapshot.cuts;
 		if (idOn && chainEnabled.load(std::memory_order_acquire))
@@ -1485,7 +1529,7 @@ if (tile < int(tiles) && g.y < ts) {
 			in.classical.kernel = snapshot.kernel;
 			in.classical.kernelVotes = snapshot.kernelVotes;
 			in.classical.kernelAgree = snapshot.kernelAgree;
-			in.classical.bitrateQuality = snapshot.bitrateQuality;
+			VpUnit::SourceQuality::CopyClassical(in.classical, snapshot);   // U12
 			in.classical.detailAbove = detailAbove;
 			in.deliveredRatio = frame.informative() ? frame.ratio : 0.0;
 			in.noise = idNoise;
@@ -1511,7 +1555,7 @@ if (tile < int(tiles) && g.y < ts) {
 		char row[256];
 		snprintf(row, sizeof(row), "reading,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.2f,%.1f,%llu,%d/%d,%.4f,%.1f ms%s",
 			frame.ratio, frame.vertical.coherence, frame.horizontal.coherence, snapshot.liveRatio, snapshot.declaredRatio,
-			snapshot.confidence, snapshot.bitrateQuality, snapshot.effectiveBits, snapshot.cuts, frame.informativeTiles,
+			snapshot.confidence, VpUnit::SourceQuality::Of(snapshot), snapshot.effectiveBits, snapshot.cuts, frame.informativeTiles,
 			frame.tiles, autoAppliedShared.load(std::memory_order_acquire), snapshot.analyseMs,
 			snapshot.holdingMixed ? (std::string("; ") + kHoldingMixedText).c_str() : "");
 		{
@@ -1754,6 +1798,10 @@ if (tile < int(tiles) && g.y < ts) {
 			axisApplied[0] = axisApplied[1] = axisPending[0] = axisPending[1] = 1.0;
 			axisDisengagePending = false;
 		}
+		// SID-C2a: the chain gate is evaluated on every call (the fallback decision and the hold text stay current). While the CLASSICAL
+		// uniform path holds a re-base the factors are that uniform one: the chain's per-axis value takes over only when it ends (a
+		// documented limitation; the chain never deepens a classical re-base).
+		const ChainGate chain = SourceIdChainGate(now, nativeWidth, nativeHeight);
 		if (uniform < 1.0)
 		{
 			factorX = factorY = uniform;
@@ -1779,7 +1827,6 @@ if (tile < int(tiles) && g.y < ts) {
 		}
 		// SID-C2a (consensus ON only): the chain ADDS a re-base for an axis it has latched with a verified kernel, whether or not the
 		// classical trackers have declared it. WHEN stays with the engage moments below. Shadow and Off: nothing here.
-		const ChainGate chain = SourceIdChainGate(now, nativeWidth, nativeHeight);
 		for (int a = 0; a < 2; ++a)
 			if (chain.engage[a])
 				ratios[a] = chain.ratio[a];

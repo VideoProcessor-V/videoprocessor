@@ -2,194 +2,365 @@
  * Copyright(C) 2026 VP-V contributors
  * SPDX-License-Identifier: GPL-3.0-only
  */
-// P14g source_geometry (SID-C2a): the record codec (fixed little-endian layout, at most 512 bytes), the version refusal and the
-// held-state holder (single writer, lag-1 reads, ring). CPU only, no files, no clock.
-#include "pch.h"
+// P14g source_geometry (wave S2, doc 78 section 6): the reservation. Id 29 appended after the doc 72 list, the held-state declaration (Cpu, T0,
+// no live fill, lag-1 readers, single writer), the catalog row and readers, the ABSENT placeholder and the absent-tested read of every
+// provisional consumer (not requested = byte-identical, requested = classical form visibly), the staleness rule, the byte order. CPU only.
+// Built without the test project's precompiled header (as ProductCatalogTests): keep windows.h from defining min/max.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "CppUnitTest.h"
 
-#include "GeometryFixtures.h"
+#include <VP-V/core/ProductCatalog.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
 
-#include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <thread>
+#include <limits>
+#include <string>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests
 {
-	TEST_CLASS(SourceGeometryProductTests)
+	namespace SourceGeometryNs
 	{
-	public:
-		static GeoFx::G::Record FullRecord()
+		using namespace SourceGeometry;
+		using VpSkeleton::Registry;
+		using VpSkeleton::SkeletonProducts;
+
+		const Consumer kAll[] = { Consumer::QualityPattern, Consumer::CodingEvidence, Consumer::TemporalDetail,
+		                          Consumer::AdaptiveScaler, Consumer::ChromaStage, Consumer::Status };
+
+		Entry Fresh(uint64_t seq = 10, int64_t timeUs = 1000000, int64_t maxAgeUs = 500000)
 		{
-			using namespace GeoFx;
-			G::Record r = MakeRecord(123456789012ull, -42, AppliedAxis(1080, 2160, 5), AppliedAxis(540, 2160, -1));
-			r.flags = G::kFlagShadow;
-			r.streamKey = 99;
-			r.publishSerial = 5;
-			r.maxAgeUs = 12000000;
-			r.geometryGen = 11;
-			r.appliedGen = 7;
-			r.discontinuities = 3;
-			r.costMs = 41.5f;
-			r.measured[0] = MeasuredAxis(G::LatchState::Candidate, 1080, 3840);
-			r.measured[1] = MeasuredAxis(G::LatchState::Hold, 0, 2160);
-			r.measured[0].phase = 0.25f;
-			r.measured[0].sharpen.present = true;
-			r.measured[0].sharpen.amount = 0.6f;
-			r.measured[0].sharpen.radius = 1.5f;
-			r.measured[0].sharpen.conf = 0.7f;
-			r.measured[1].dbl.present = true;
-			r.measured[1].dbl.n1 = 720;
-			r.measured[1].dbl.conf = 0.8f;
-			r.measured[0].reasonBits = 0x1234u;
-			r.applied[1].state = G::LatchState::Unstable;
-			r.applied[0].kernelParamA = 0.0f;
-			r.applied[0].kernelParamB = 0.5f;
-			r.area.x = 0; r.area.y = 276; r.area.w = 3840; r.area.h = 1608; r.area.conf = 0.95f;
-			r.codedRaster = G::CodedRaster::PlayerUpscaled;
-			r.effectiveBandwidth[0] = 0.4f;
-			r.effectiveBandwidth[1] = 0.45f;
-			r.chroma[0].originSampling = 1; r.chroma[0].playerUpsampled = 2; r.chroma[0].kernel = 3; r.chroma[0].siting = -2; r.chroma[0].conf = 0.5f;
-			r.chroma[1].conf = 0.25f;
-			return r;
+			Entry e;
+			e.published = true;
+			e.unitVersion = kUnitVersion;
+			e.seq = seq;
+			e.timeUs = timeUs;
+			e.maxAgeUs = maxAgeUs;
+			return e;
 		}
 
-		TEST_METHOD(TheCodecRoundTripsEveryFieldAndFitsTheDeclaredBytes)
+		TEST_CLASS(SourceGeometryProductTests)
 		{
-			using namespace GeoFx;
-			const G::Record r = FullRecord();
-			const G::Packed p = G::Pack(r);
-			G::Record u;
-			Assert::IsTrue(G::Unpack(p, u));
-			// Re-packing the unpacked record must give the same bytes (every field survived, none was invented).
-			const G::Packed p2 = G::Pack(u);
-			Assert::AreEqual(0, std::memcmp(p.bytes, p2.bytes, sizeof(p.bytes)), L"unpack then pack is the identity");
-			Assert::IsTrue(u.evalSeq == r.evalSeq && u.evalTimeUs == r.evalTimeUs && u.streamKey == r.streamKey);
-			Assert::IsTrue(u.geometryGen == 11 && u.appliedGen == 7 && u.discontinuities == 3 && u.maxAgeUs == 12000000);
-			Assert::IsTrue(u.costMs == 41.5f);
-			Assert::IsTrue(u.applied[0].n == 1080 && u.applied[0].N == 2160 && u.applied[0].ratio == 0.5f);
-			Assert::IsTrue(u.applied[0].kernelIndex == 5 && u.applied[0].kernelFamily == static_cast<uint8_t>(C::Kernel(5).family));
-			Assert::IsTrue(u.applied[1].kernelIndex == -1 && u.applied[1].kernelFamily == G::kKernelFamilyUnknown);
-			Assert::IsTrue(u.applied[1].state == G::LatchState::Unstable);
-			Assert::IsTrue(u.measured[0].state == G::LatchState::Candidate && u.measured[0].phase == 0.25f);
-			Assert::IsTrue(u.measured[0].sharpen.present && u.measured[0].sharpen.amount == 0.6f && u.measured[0].sharpen.radius == 1.5f);
-			Assert::IsTrue(u.measured[1].dbl.present && u.measured[1].dbl.n1 == 720 && u.measured[1].dbl.conf == 0.8f);
-			Assert::IsTrue(u.measured[0].reasonBits == 0x1234u);
-			Assert::IsTrue(u.area.y == 276 && u.area.h == 1608 && u.area.conf == 0.95f);
-			Assert::IsTrue(u.codedRaster == G::CodedRaster::PlayerUpscaled);
-			Assert::IsTrue(u.effectiveBandwidth[1] == 0.45f);
-			Assert::IsTrue(u.chroma[0].siting == -2 && u.chroma[0].playerUpsampled == 2 && u.chroma[1].conf == 0.25f);
-			Assert::IsTrue((u.flags & G::kFlagShadow) != 0);
-			// The layout: the packed fields are the documented count and fit the 512-byte frame.
-			Assert::IsTrue(G::kRecordBytes == 512);
-			Assert::IsTrue(G::kPackedFieldBytes <= G::kRecordBytes);
-			Assert::IsTrue(G::PackedBytesUsed() == G::kPackedFieldBytes, L"Pack writes exactly the declared field bytes");
-			// The unused tail is zero (a fixed, deterministic frame).
-			for (size_t i = G::kPackedFieldBytes; i < G::kRecordBytes; ++i)
-				Assert::IsTrue(p.bytes[i] == 0);
-		}
-
-		TEST_METHOD(TheLayoutIsLittleEndianAndFixed)
-		{
-			GeoFx::G::Record r;
-			r.evalSeq = 0x0102030405060708ull;
-			const GeoFx::G::Packed p = GeoFx::G::Pack(r);
-			// unitVersion (4) + flags (2) + streamKey (8) = 14 bytes, then evalSeq little endian.
-			Assert::IsTrue(p.bytes[0] == 1 && p.bytes[1] == 0 && p.bytes[2] == 0 && p.bytes[3] == 0, L"unit version 1 first");
-			Assert::IsTrue(p.bytes[14] == 0x08 && p.bytes[15] == 0x07 && p.bytes[21] == 0x01);
-			Assert::IsTrue(GeoFx::G::kUnitVersion == 1);
-		}
-
-		TEST_METHOD(AnotherUnitVersionOrACorruptEnumerationIsRefused)
-		{
-			using namespace GeoFx;
-			G::Packed p = G::Pack(FullRecord());
-			G::Record u;
-			u.evalSeq = 77;
-			G::Packed v = p;
-			v.bytes[0] = 2;   // unit version 2
-			Assert::IsFalse(G::Unpack(v, u), L"another version is refused");
-			Assert::IsTrue(u.evalSeq == 77, L"and the output is untouched");
-			G::Packed e = p;
-			e.bytes[70] = 200;   // the first axis block starts after the 70 header bytes: its state byte
-			Assert::IsFalse(G::Unpack(e, u), L"an out-of-range state is refused, not guessed");
-		}
-
-		TEST_METHOD(StaleMeansOlderThanMaxAgeAndAZeroMaxAgeNeverGoesStale)
-		{
-			GeoFx::G::Record r;
-			r.evalTimeUs = 10000000;
-			r.maxAgeUs = 5000000;
-			Assert::IsFalse(r.IsStale(10000000));
-			Assert::IsFalse(r.IsStale(15000000));
-			Assert::IsTrue(r.IsStale(15000001));
-			Assert::IsTrue(r.IsStale(4999999), L"a record from the future beyond the bound is stale too (a time step back)");
-			r.maxAgeUs = 0;
-			Assert::IsFalse(r.IsStale(1000000000));
-		}
-
-		TEST_METHOD(HeldStateReadsTheLatestSealedRecordAtOrBeforeTheSequence)
-		{
-			using namespace GeoFx;
-			G::HeldState h;
-			G::Record out;
-			Assert::IsFalse(h.ReadLatest(0, out), L"nothing published yet");
-			for (uint64_t i = 1; i <= 3; ++i)
+		public:
+			TEST_METHOD(TheIdIsAppendedAfterTheDoc72ListAndTheRegistryValidates)
 			{
-				G::Record r = MakeRecord(i * 10, static_cast<int64_t>(i) * 1000000, AppliedAxis(1080, 2160, 5), AppliedAxis(1080, 2160, 5));
-				r.appliedGen = i;
-				Assert::IsTrue(h.Publish(r) == i, L"the serial is stamped last and returned");
+				using namespace VpSkeleton;
+				const Registry reg = SkeletonProducts();
+				const char* why = nullptr;
+				Assert::IsTrue(reg.Validate(&why), L"dense ids, inputs known");
+				Assert::AreEqual(28, int(kTdTrailSummary), L"the doc 72 list ends at 28");
+				Assert::AreEqual(29, int(kSourceGeometry), L"the new id follows it");
+				Assert::AreEqual(30, int(kSkeletonProductEnd));
+				Assert::AreEqual(size_t(kSkeletonProductEnd), reg.Size());
+				Assert::AreEqual(int(kProduct), int(kSourceGeometry));
+				Assert::AreEqual(std::string("source_geometry"), std::string(reg.Get(kSourceGeometry).token));
 			}
-			Assert::IsTrue(h.ReadLatest(0, out) && out.appliedGen == 3, L"0 = the newest");
-			Assert::IsTrue(h.ReadLatest(25, out) && out.appliedGen == 2, L"lag: the record that was current for an earlier frame");
-			Assert::IsTrue(h.ReadLatest(10, out) && out.appliedGen == 1);
-			Assert::IsFalse(h.ReadLatest(9, out), L"nothing that old");
-			h.Reset();
-			Assert::IsFalse(h.ReadLatest(0, out));
-			Assert::IsTrue(h.Serial() == 0);
-		}
 
-		TEST_METHOD(TheRingKeepsTheLastEightRecords)
-		{
-			using namespace GeoFx;
-			G::HeldState h;
-			for (uint64_t i = 1; i <= 20; ++i)
+			TEST_METHOD(TheDeclarationIsHeldStateCpuT0AndAtMost512Bytes)
 			{
-				G::Record r = MakeRecord(i, static_cast<int64_t>(i), AppliedAxis(1080, 2160, 5), AppliedAxis(1080, 2160, 5));
-				r.appliedGen = i;
-				h.Publish(r);
+				using namespace VpSkeleton;
+				const Registry reg = SkeletonProducts();
+				const ProductDecl& p = reg.Get(kSourceGeometry);
+				Assert::IsTrue(p.backend == Backend::Cpu, L"Cpu");
+				Assert::IsTrue(p.tier == Tier::T0, L"T0");
+				Assert::IsTrue(p.residency == Residency::SystemRam);
+				Assert::AreEqual(1, int(p.history), L"one record, the latest sealed one (readers at lag 1)");
+				Assert::AreEqual(uint64_t(512), BytesOf(p.size, Dims{ 1920, 1080 }));
+				Assert::AreEqual(BytesOf(p.size, Dims{ 1920, 1080 }), BytesOf(p.size, Dims{ 7680, 4320 }), L"independent of the frame size");
+				Assert::IsTrue(BytesOf(p.size, Dims{ 3840, 2160 }) <= kRecordBytesMax);
+				Assert::AreEqual(size_t(512), kRecordBytesMax);
+				Assert::IsFalse(p.orderedChain || p.singletonStore, L"a plain record product");
+				Assert::IsTrue(p.heldState, L"enforced held state: lag >= 1 readers only, no live pool");
+				Assert::IsTrue(p.shortQueueSubstitute == kNoProduct && p.noOfaSubstitute == kNoProduct);
+				// The same single writer family as P14: it follows the monitor evaluation (P5), stamps = content + the analysis settings.
+				Assert::AreEqual(1, int(p.inputCount));
+				Assert::AreEqual(int(kP5MonitorTiles), int(p.inputs[0].product));
+				Assert::AreEqual(0, int(p.inputs[0].lag) + int(p.inputs[0].lead));
+				Assert::IsTrue((p.settings & VpIndicator::Bit(VpIndicator::kSettingsAnalysis)) != 0);
+				// P14 itself is untouched (id, size).
+				Assert::AreEqual(19, int(kSourceIdentity));
+				Assert::AreEqual(uint32_t(256), reg.Get(kSourceIdentity).size.fixedBytes);
+				Assert::IsTrue(reg.Get(kSourceIdentity).heldState, L"P14 is the same held state: every reader is a lag-1 read");
 			}
-			G::Record out;
-			Assert::IsTrue(h.ReadLatest(13, out) && out.appliedGen == 13, L"the 8th newest is still there");
-			Assert::IsFalse(h.ReadLatest(12, out), L"older ones were overwritten");
-			Assert::IsTrue(h.Serial() == 20);
-		}
 
-		TEST_METHOD(AReaderNeverSeesATornRecordWhileTheWriterPublishes)
-		{
-			using namespace GeoFx;
-			G::HeldState h;
-			std::atomic<bool> stop{ false };
-			std::atomic<int> torn{ 0 };
-			std::thread reader([&] {
-				G::Record out;
-				while (!stop.load())
-					if (h.ReadLatest(0, out) && (out.appliedGen != out.geometryGen || out.applied[0].n != static_cast<int32_t>(out.appliedGen)))
-						++torn;
-			});
-			for (uint64_t i = 1; i <= 3000; ++i)
+			TEST_METHOD(TheCatalogRowIsHeldStateWithNoLaneProducerAndNoLiveFill)
 			{
-				G::Record r = MakeRecord(i, static_cast<int64_t>(i), AppliedAxis(static_cast<int>(i), 5000, 5), AppliedAxis(1080, 2160, 5));
-				r.appliedGen = i;
-				r.geometryGen = i;
-				h.Publish(r);
+				using namespace VpSkeleton;
+				using namespace VpSkeleton::Catalog;
+				const ProductRow* row = RowOf(kSourceGeometry);
+				Assert::IsNotNull(row);
+				Assert::AreEqual(std::string("input/source_analysis/identity"), std::string(row->unit));
+				Assert::AreEqual(kUnitVersion, row->unitVersion, L"catalog expectation equals the unit constant");
+				Assert::AreEqual(kExpectedSourceGeometryUnit, kUnitVersion);
+				Assert::AreEqual(std::string(), std::string(row->laneProducer), L"held state: no lane producer");
+				Assert::IsNull(LiveFillOwner(kSourceGeometry), L"no consumer can fill it live: every read is lag >= 1");
+				// The provisional readers: temporal detail (with quality_pattern and coding_evidence), the adaptive scaler, the chroma stage, status.
+				const std::vector<const ConsumerRow*> readers = ConsumersOf(kSourceGeometry);
+				Assert::AreEqual(size_t(4), readers.size());
+				std::vector<std::string> families;
+				for (const ConsumerRow* c : readers)
+				{
+					families.push_back(c->family);
+					bool read = false;
+					for (const ConsumerRow& r : ConsumerRows())
+						if (std::string(r.family) == c->family)
+							for (size_t k = 0; k < r.decl.count; ++k)
+								if (r.decl.consumes[k].product == kSourceGeometry)
+								{
+									read = true;
+									Assert::IsTrue(r.decl.consumes[k].lag >= 1, L"a held-state read is lag >= 1");
+								}
+					Assert::IsTrue(read);
+				}
+				auto has = [&](const char* f) { for (const std::string& x : families) if (x == f) return true; return false; };
+				Assert::IsTrue(has("temporal detail"));
+				Assert::IsTrue(has("adaptive downscale (grain map)"));
+				Assert::IsTrue(has("chroma from luma"));
+				Assert::IsTrue(has("source geometry status"));
+				// The unit version check engages a visible fallback for a reader built against another number.
+				FallbackCatalog::Decision d;
+				Assert::IsTrue(VerifyUnit(kSourceGeometry, kUnitVersion, &d));
+				Assert::IsFalse(d.engaged);
+				Assert::IsFalse(VerifyUnit(kSourceGeometry, kUnitVersion + 1, &d));
+				Assert::IsTrue(d.engaged);
+				Assert::IsNotNull(FallbackCatalog::FindProductEntry("product.source_geometry"));
 			}
-			stop.store(true);
-			reader.join();
-			Assert::AreEqual(0, torn.load(), L"every record read is one whole record");
-		}
-	};
+
+			TEST_METHOD(EveryProvisionalConsumerReadsAbsentAsItsClassicalFormAndNotRequestedIsByteIdentical)
+			{
+				// This build: the placeholder producer, nothing requested. No line, nothing engaged, no string built.
+				for (Consumer c : kAll)
+				{
+					const ReadResult r = ReadToday(c);
+					Assert::IsFalse(r.requested);
+					Assert::IsFalse(r.usable, L"the classical form runs exactly as before");
+					Assert::AreEqual(0u, r.cause);
+					Assert::AreEqual(std::string(), r.reason);
+					Assert::IsFalse(r.fallback.engaged);
+					Assert::AreEqual(std::string(), r.fallback.id);
+					Assert::AreEqual(std::string(), StatusLine(c, r));
+				}
+				Assert::IsFalse(Requested(false), L"source_id_consensus off asks for nothing");
+				Assert::IsTrue(Requested(true), L"source_id_consensus on is the request");
+				Assert::IsFalse(PlaceholderEntry()->published, L"the placeholder publishes absent");
+				// Requested with the placeholder (absent): every consumer takes its classical form VISIBLY.
+				for (Consumer c : kAll)
+				{
+					const ReadResult r = Read(c, PlaceholderEntry(), true, 5, 100);
+					Assert::IsTrue(r.requested);
+					Assert::IsFalse(r.usable);
+					Assert::AreEqual(unsigned(kCauseAbsent), r.cause);
+					Assert::IsTrue(r.fallback.engaged);
+					Assert::AreEqual(std::string("product.source_geometry"), r.fallback.id);
+					Assert::IsTrue(r.fallback.reason.find(Name(c)) != std::string::npos, L"names the consumer");
+					Assert::IsTrue(r.fallback.reason.find("absent") != std::string::npos, L"names the cause");
+					Assert::IsTrue(r.fallback.reason.find(ClassicalForm(c)) != std::string::npos, L"says what runs instead");
+					Assert::IsFalse(StatusLine(c, r).empty());
+				}
+				// No producer at all (a null entry) is its own cause.
+				const ReadResult none = Read(Consumer::Status, nullptr, true, 5, 100);
+				Assert::AreEqual(unsigned(kCauseNoProducer), none.cause);
+				Assert::IsTrue(none.fallback.engaged);
+			}
+
+			TEST_METHOD(AFreshRecordIsUsableAndEveryOtherStateIsAVisibleCause)
+			{
+				const Entry fresh = Fresh();
+				for (Consumer c : kAll)
+				{
+					const ReadResult r = Read(c, &fresh, true, 10, 1000100);
+					Assert::IsTrue(r.usable && r.cause == 0u);
+					Assert::IsFalse(r.fallback.engaged);
+					Assert::AreEqual(std::string(), r.reason);
+				}
+				// Lag 1: a record sealed with seq <= N is visible to frame N (a reader of N + 1 sees the same one); a later one is not yet.
+				Assert::AreEqual(0u, CauseOf(&fresh, 10, 1000100));
+				Assert::AreEqual(0u, CauseOf(&fresh, 11, 1000100));
+				Assert::AreEqual(unsigned(kCauseNotYet), CauseOf(&fresh, 9, 1000100), L"never the future");
+				// Stale after maxAgeUs, in either direction of the clock.
+				Assert::AreEqual(0u, CauseOf(&fresh, 10, 1000000 + 500000));
+				Assert::AreEqual(unsigned(kCauseStale), CauseOf(&fresh, 10, 1000000 + 500001));
+				Assert::AreEqual(unsigned(kCauseStale), CauseOf(&fresh, 10, 1000000 - 500001));
+				// The writer states no maximum age until it has measured its interval: said plainly, never used.
+				Entry noAge = Fresh();
+				noAge.maxAgeUs = 0;
+				Assert::AreEqual(unsigned(kCauseNotMeasured), CauseOf(&noAge, 10, 1000000));
+				Assert::AreEqual(std::string("evaluation interval not measured yet"), std::string(CauseWord(kCauseNotMeasured)));
+				const ReadResult nm = Read(Consumer::AdaptiveScaler, &noAge, true, 10, 1000000);
+				Assert::IsFalse(nm.usable);
+				Assert::IsTrue(nm.fallback.engaged && nm.fallback.reason.find("evaluation interval not measured yet") != std::string::npos);
+				Assert::IsTrue(StatusLine(Consumer::AdaptiveScaler, nm).find("evaluation interval not measured yet") != std::string::npos);
+				// No signed overflow at the extremes of the clock: the age is exact for any pair of int64.
+				const int64_t lo = (std::numeric_limits<int64_t>::min)(), hi = (std::numeric_limits<int64_t>::max)();
+				Entry wide = Fresh(10, lo, hi);
+				Assert::AreEqual(unsigned(kCauseStale), CauseOf(&wide, 10, hi - 1), L"hi - lo does not fit int64 but is far beyond the limit");
+				Assert::AreEqual(unsigned(kCauseStale), CauseOf(&wide, 10, hi), L"age 2^64 - 1 exceeds the largest maximum age");
+				wide.timeUs = hi;
+				Assert::AreEqual(unsigned(kCauseStale), CauseOf(&wide, 10, lo), L"the clock far behind the record: stale, no UB");
+				wide.maxAgeUs = 5;
+				Assert::AreEqual(0u, CauseOf(&wide, 10, hi - 5));
+				Assert::AreEqual(unsigned(kCauseStale), CauseOf(&wide, 10, hi - 6));
+				Assert::AreEqual(uint64_t(~uint64_t(0)), AbsDiffUs(lo, hi));
+				Assert::AreEqual(uint64_t(0), AbsDiffUs(hi, hi));
+				Assert::AreEqual(uint64_t(7), AbsDiffUs(3, -4));
+				// Another unit version.
+				Entry other = Fresh();
+				other.unitVersion = kUnitVersion + 1;
+				const ReadResult r = Read(Consumer::TemporalDetail, &other, true, 10, 1000000);
+				Assert::IsFalse(r.usable);
+				Assert::AreEqual(unsigned(kCauseUnitVersion), r.cause);
+				Assert::IsTrue(r.fallback.engaged && r.fallback.reason.find("unit version") != std::string::npos);
+				// It recovers by itself when a fresh record returns.
+				Assert::IsTrue(Read(Consumer::TemporalDetail, &fresh, true, 10, 1000000).usable);
+				Assert::IsFalse(Read(Consumer::TemporalDetail, &fresh, true, 10, 1000000).fallback.engaged);
+			}
+
+			TEST_METHOD(OneDecisionCoversEveryConsumerSoOneRecoveryCannotReleaseAnotherEntry)
+			{
+				const Entry fresh = Fresh();
+				ReadResult reads[kConsumerCount];
+				for (size_t i = 0; i < kConsumerCount; ++i)
+					reads[i] = Read(kAll[i], &fresh, true, 10, 1000000);
+				Assert::IsFalse(Combine(reads, kConsumerCount).engaged, L"all usable: released");
+				Assert::AreEqual(std::string("product.source_geometry"), Combine(reads, kConsumerCount).id);
+				reads[2] = Read(Consumer::TemporalDetail, PlaceholderEntry(), true, 10, 1000000);
+				reads[4] = Read(Consumer::ChromaStage, PlaceholderEntry(), true, 10, 1000000);
+				const FallbackCatalog::Decision d = Combine(reads, kConsumerCount);
+				Assert::IsTrue(d.engaged);
+				Assert::IsTrue(d.reason.find("temporal detail") != std::string::npos && d.reason.find("chroma stage") != std::string::npos);
+				Assert::IsTrue(d.reason.find("adaptive scaling") == std::string::npos, L"only the consumers that fell back are named");
+				FallbackStatus::Registry registry;
+				Assert::IsTrue(FallbackCatalog::Sync(registry, d), L"engaged: the heading changes");
+				reads[2] = Read(Consumer::TemporalDetail, &fresh, true, 10, 1000000);
+				Assert::IsTrue(Combine(reads, kConsumerCount).engaged, L"the chroma stage still says it");
+				reads[4] = Read(Consumer::ChromaStage, &fresh, true, 10, 1000000);
+				Assert::IsFalse(Combine(reads, kConsumerCount).engaged);
+				Assert::IsTrue(FallbackCatalog::Sync(registry, Combine(reads, kConsumerCount)), L"released");
+			}
+
+			TEST_METHOD(TheMaximumAgeIsTwiceTheMeasuredEvaluationIntervalNeverAFixedRate)
+			{
+				Assert::AreEqual(int64_t(2), kMaxAgeIntervals);
+				Assert::AreEqual(int64_t(0), MaxAgeUs(0), L"no measurement: no age (the writer must state one)");
+				Assert::AreEqual(int64_t(0), MaxAgeUs(-5));
+				Assert::AreEqual(int64_t(2 * 41708), MaxAgeUs(41708));
+				Assert::AreEqual(int64_t(2 * 1000000), MaxAgeUs(1000000));
+				const int64_t top = (std::numeric_limits<int64_t>::max)();
+				Assert::AreEqual(top, MaxAgeUs(top), L"saturates, never overflows 2 x interval");
+				Assert::AreEqual(top, MaxAgeUs(top / 2 + 1));
+				Assert::AreEqual(top - 1, MaxAgeUs(top / 2), L"the largest interval that doubles exactly");
+				Assert::IsTrue(MaxAgeUs(2000000) > MaxAgeUs(1000000), L"follows the interval");
+			}
+
+			TEST_METHOD(TheRecordByteOrderIsLittleEndianWhateverTheHost)
+			{
+				unsigned char b[16] = {};
+				PutU16(b, 0x0102u);
+				Assert::AreEqual(0x02, int(b[0]));
+				Assert::AreEqual(0x01, int(b[1]));
+				PutU32(b + 2, 0x01020304u);
+				Assert::AreEqual(0x04, int(b[2]));
+				Assert::AreEqual(0x01, int(b[5]));
+				PutU64(b + 6, 0x0102030405060708ull);
+				Assert::AreEqual(0x08, int(b[6]));
+				Assert::AreEqual(0x01, int(b[13]));
+				Assert::AreEqual(uint16_t(0x0102u), GetU16(b));
+				Assert::AreEqual(uint32_t(0x01020304u), GetU32(b + 2));
+				Assert::AreEqual(uint64_t(0x0102030405060708ull), GetU64(b + 6));
+				unsigned char edge[8] = {};
+				PutU64(edge, ~uint64_t(0));
+				Assert::AreEqual(~uint64_t(0), GetU64(edge));
+				PutU64(edge, 0);
+				Assert::AreEqual(uint64_t(0), GetU64(edge));
+			}
+
+			TEST_METHOD(TheRecordHeaderIsAFixedEightBytesCheckedBeforeThePayload)
+			{
+				Assert::AreEqual(size_t(8), kHeaderBytes);
+				Assert::AreEqual(size_t(504), kPayloadBytesMax);
+				unsigned char b[kRecordBytesMax] = {};
+				Assert::IsTrue(WriteHeader(b, 320));
+				Assert::AreEqual(int(kMagic), int(b[1]), L"magic in the high byte of the first u16 (little-endian: offset 1)");
+				Assert::AreEqual(int(kUnitVersion), int(b[0]), L"unit version in the low byte");
+				Assert::AreEqual(uint16_t(320), GetU16(b + 2));
+				Assert::AreEqual(uint32_t(0), GetU32(b + 4), L"reserved written 0");
+				Header h;
+				Assert::IsTrue(ReadHeader(b, 320, &h) == HeaderStatus::Ok);
+				Assert::AreEqual(uint16_t(kUnitVersion), h.unitVersion);
+				Assert::AreEqual(uint16_t(320), h.lengthBytes);
+				// The reserved bytes are ignored on read.
+				PutU32(b + 4, 0xDEADBEEFu);
+				Assert::IsTrue(ReadHeader(b, 320, nullptr) == HeaderStatus::Ok);
+				PutU32(b + 4, 0u);
+				// Bounds: the whole record at 512, the bare header at 8; nothing outside is written.
+				Assert::IsTrue(WriteHeader(b, kRecordBytesMax) && WriteHeader(b, kHeaderBytes));
+				Assert::IsFalse(WriteHeader(b, kHeaderBytes - 1));
+				Assert::IsFalse(WriteHeader(b, kRecordBytesMax + 1));
+				// Every wrong header is a visible status, never a guess.
+				Assert::IsTrue(WriteHeader(b, 100));
+				Assert::IsTrue(ReadHeader(b, 7, nullptr) == HeaderStatus::TooShort);
+				Assert::IsTrue(ReadHeader(nullptr, 100, nullptr) == HeaderStatus::TooShort);
+				Assert::IsTrue(ReadHeader(b, 99, nullptr) == HeaderStatus::BadLength, L"length beyond the buffer");
+				unsigned char bad[8];
+				std::memcpy(bad, b, 8);
+				bad[1] = 0x00;
+				Assert::IsTrue(ReadHeader(bad, 100, nullptr) == HeaderStatus::BadMagic);
+				std::memcpy(bad, b, 8);
+				bad[0] = static_cast<unsigned char>(kUnitVersion + 1);
+				Assert::IsTrue(ReadHeader(bad, 100, nullptr) == HeaderStatus::UnitVersion);
+				std::memcpy(bad, b, 8);
+				PutU16(bad + 2, 7);
+				Assert::IsTrue(ReadHeader(bad, 100, nullptr) == HeaderStatus::BadLength, L"shorter than the header");
+				PutU16(bad + 2, 513);
+				Assert::IsTrue(ReadHeader(bad, 600, nullptr) == HeaderStatus::BadLength, L"beyond the 512 B bound");
+				for (HeaderStatus s : { HeaderStatus::Ok, HeaderStatus::TooShort, HeaderStatus::BadMagic, HeaderStatus::UnitVersion, HeaderStatus::BadLength })
+					Assert::IsTrue(std::string(HeaderText(s)) != "?" && !std::string(HeaderText(s)).empty());
+			}
+
+			TEST_METHOD(TheFieldBudgetOfDoc78FitsTheRecordWithRoomToGrow)
+			{
+				size_t n = 0;
+				const FieldBudget* f = FieldBudgets(&n);
+				Assert::IsTrue(n >= 20);
+				size_t total = 0;
+				bool bandwidth = false, area = false, chroma = false, gens = false, sharpen = false, dbl = false;
+				for (size_t i = 0; i < n; ++i)
+				{
+					Assert::IsTrue(f[i].bytes > 0 && f[i].count > 0 && f[i].name[0] != '\0');
+					total += size_t(f[i].bytes) * f[i].count;
+					const std::string name = f[i].name;
+					bandwidth = bandwidth || name.find("effective bandwidth per axis") != std::string::npos;
+					area = area || name.find("active area") != std::string::npos;
+					chroma = chroma || name.find("chroma chain") != std::string::npos;
+					gens = gens || name == "appliedGen";
+					sharpen = sharpen || name.find("sharpening") != std::string::npos;
+					dbl = dbl || name.find("double scaling") != std::string::npos;
+				}
+				Assert::IsTrue(bandwidth, L"doc 78 section 6: effective bandwidth per axis");
+				Assert::IsTrue(area && chroma && gens && sharpen && dbl);
+				Assert::AreEqual(total, FieldBudgetBytes());
+				Assert::IsTrue(kHeaderBytes + total <= kRecordBytesMax, L"header + every field fits 512 B");
+				Assert::IsTrue(total <= kPayloadBytesMax);
+				Assert::IsTrue(kHeaderBytes + total + 128 <= kRecordBytesMax, L"at least 128 B of headroom for the build to grow");
+				Assert::AreEqual(size_t(311), total, L"pinned: a change of the budget is a deliberate edit");
+			}
+
+			TEST_METHOD(TheStatusWordingNamesNoDisplayAndEveryConsumerHasAClassicalForm)
+			{
+				for (Consumer c : kAll)
+				{
+					Assert::IsTrue(std::string(Name(c)) != "?" && !std::string(Name(c)).empty());
+					Assert::IsFalse(std::string(ClassicalForm(c)).empty());
+				}
+				Assert::AreEqual(kConsumerCount, sizeof(kAll) / sizeof(kAll[0]));
+				const std::string text = FallbackCatalog::FindProductEntry("product.source_geometry")->text;
+				Assert::IsTrue(text.find("FL35") == std::string::npos);
+			}
+		};
+	}
 }

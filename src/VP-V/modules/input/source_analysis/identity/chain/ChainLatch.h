@@ -17,6 +17,22 @@
 // Call-site contract for the flags: cut / blank / fade are set on the FIRST Step after the event (a regime boundary needs the
 // flag at or before the first evaluation of the new hypothesis).
 //
+// CONTRACT WITH THE ESTIMATOR WORKER (SID-C2b), all of it required:
+//   - One Step per evaluation per axis, in source-time order. EvalContext: `cuts` = the number of cuts since the previous Step (a
+//     bool is not enough: each cut is a shot), `blank` / `fade` = such a frame since the previous Step, `eventTimeUs` = the source time
+//     of the newest of those events (-1: unknown, the evaluation time is used). The flags belong to the FIRST Step after the event.
+//   - Publish the P14g record after EVERY Step, including ABSTAIN, HOLD and repeat evaluations: the record's maxAgeUs is
+//     SourceGeometry::MaxAgeUs(the longest PLANNED evaluation interval, i.e. the governor's stretched interval, not the nominal one),
+//     so a published record is the proof that the estimator is alive. evalSeq = the newest source sequence behind the evaluation;
+//     evalTimeUs = source time in the SAME domain as the frame clock the pipeline uses; streamKey = the Indicator's FULL/era counter.
+//   - On a discontinuity (or an active-area change) call Step with `discontinuity` / `activeAreaChanged`, call
+//     ChainEvidence::ResetAxis when LatchOutput::resetEvidence is set, bump Record::discontinuities and PUBLISH THE RESET RECORD
+//     IMMEDIATELY (before the next pipeline read): until then the ring still holds the old LATCHED record, which the pipeline refuses
+//     only by its sequence floor (Pipeline::Discontinuity) and the time ordering below.
+//   - Tighten the cadence while LatchOutput::reason is ContraryBuilding or HeldMinHold (a regime switch needs >= 4 near-maximum native
+//     evaluations at +2.0 each, i.e. 15-20 s at a 5 s cadence): the planned interval, and with it maxAgeUs, follows.
+//   - Replay and tests publish SYNCHRONOUSLY (publish before the next pipeline frame): the live async worker is not reproducible.
+//
 // Usage (worker, one call per evaluation per axis):
 //   FieldEvidence ev = MakeFieldEvidence(evidence.Summary(axis), update, axisLen, latchSettings, &verifyResult);
 //   LatchOutput out = latch[axis].Step(ev, ctx);   // out.measured / out.applied fill Geometry::Record
@@ -26,6 +42,8 @@
 //
 // Header-only, standard library only, C++14, no clock (time = source time in EvalContext), deterministic.
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
+
+#include <VP-V/modules/input/source_analysis/identity/SourceIdVote.h>
 
 #include "ChainEvidence.h"
 #include "KernelBank.h"
@@ -52,7 +70,9 @@ namespace SourceIdentity
 			int regimeEvaluations = 3;             // informative evaluations of a hypothesis starting after a cut / blank / fade
 			int64_t unstableWindowUs = 60000000;   // two sizes alternating within this = UNSTABLE
 			double kernelConfMin = 0.5;            // a kernel is VERIFIED (re-base may use it) at or above this confidence
-			double kernelMarginScale = 0.05;       // family margin (ln units) -> confidence 1 - exp(-margin / scale); placeholder until CAL
+			double kernelMarginScale = 0.05;       // family margin (ln units) -> confidence 1 - exp(-margin / scale); only without per-kernel T
+			double kernelClassMargin = 0.05;       // kernels whose T is within this (ln units) of the best form ONE equivalence class; placeholder until CAL
+			double kernelDipMax = -0.15;           // the best kernel must dip at least this much (= ProbeSettings::seenThreshold) to count as verified
 			double phaseTolerance = 0.25;          // measured phase moves smaller than this are no change (= VerifierSettings::phaseStep)
 
 			int64_t TMinUs() const { return (std::max)(2 * dwellUs, minHoldFloorUs); }
@@ -79,6 +99,8 @@ namespace SourceIdentity
 			uint64_t seq = 0;
 			int64_t timeUs = 0;               // source time, non-decreasing
 			bool cut = false, blank = false, fade = false;
+			int cuts = 0;                     // cuts since the previous Step (0 with cut = true counts as 1); each is a shot
+			int64_t eventTimeUs = -1;         // source time of the newest cut / blank / fade since the previous Step (-1: unknown)
 			bool repeat = false;              // a cadence repeat of the previous frame: no evidence, no change
 			bool discontinuity = false;       // Indicator FULL/era, format change, resync, seek: everything back to UNKNOWN
 			bool activeAreaChanged = false;   // aspect / zoom toggle: the axis geometry changed, back to UNKNOWN
@@ -90,8 +112,9 @@ namespace SourceIdentity
 		{
 			int n = 0;                        // the latent size this increment belongs to (exact, refined)
 			double increment = 0.0;           // LLR increment of THIS evaluation, nats
-			int kernelIndex = -1;             // best kernel at n (KernelBank index), -1 = none
-			double kernelConf = 0.0;          // 0..1 (family margin)
+			int kernelIndex = -1;             // the kernel to use at n (KernelBank index WITH a classical equivalent), -1 = none / unsure
+			double kernelConf = 0.0;          // 0..1: 1 = a kernel verified (it dips) with an invertible member in its class, else 0
+			uint32_t kernelClass = 0;         // KernelBank indices (bit per kernel) indistinguishable from the best; 0 = just kernelIndex
 			double phase = 0.0;
 		};
 
@@ -230,15 +253,47 @@ namespace SourceIdentity
 				HypothesisIncrement& h = e.inc[e.incCount++];
 				h.n = c.n;
 				h.increment = c.increment;
-				h.kernelIndex = c.kernel;
-				h.kernelConf = KernelConfidence(c.familyMargin, ls.kernelMarginScale);
+				// Without per-kernel T: the verifier's best kernel, kept only when it has a classical equivalent.
+				h.kernelIndex = (c.kernel >= 0 && ChainKernelToClassical(c.kernel) >= 0) ? c.kernel : -1;
+				h.kernelConf = h.kernelIndex >= 0 ? KernelConfidence(c.familyMargin, ls.kernelMarginScale) : 0.0;
+				h.kernelClass = c.kernel >= 0 ? (1u << c.kernel) : 0u;
+				const CandidateResult* cr = nullptr;
 				if (verify != nullptr)
 					for (size_t k = 0; k < verify->candidates.size(); ++k)
 						if (verify->candidates[k].exactDone && verify->candidates[k].n == c.n)
 						{
-							h.phase = verify->candidates[k].phase;
+							cr = &verify->candidates[k];
 							break;
 						}
+				if (cr != nullptr)
+				{
+					h.phase = cr->phase;
+					if (cr->kernelMask != 0u)
+					{
+						// The kernel equivalence class: kernels whose T is within the class margin of the best one cannot be told apart
+						// (at exactly 2x bilinear and bicubic are nearly the same operator). The kernel to use is the best-scoring class
+						// member that the re-base can invert (it has a classical equivalent); a class without one, or a best kernel that
+						// does not dip at all (no LTI kernel verifies), is "kernel unsure".
+						uint32_t cls = 0u;
+						int pick = -1;
+						double pickT = 0.0;
+						for (int k = 0; k < kKernelCount; ++k)
+						{
+							if ((cr->kernelMask & (1u << k)) == 0u || cr->kernelT[k] - cr->stat > ls.kernelClassMargin)
+								continue;
+							cls |= 1u << k;
+							if (ChainKernelToClassical(k) >= 0 && (pick < 0 || cr->kernelT[k] < pickT))
+							{
+								pick = k;
+								pickT = cr->kernelT[k];
+							}
+						}
+						h.kernelClass = cls;
+						const bool dips = cr->stat <= ls.kernelDipMax;
+						h.kernelIndex = (dips && pick >= 0) ? pick : -1;
+						h.kernelConf = h.kernelIndex >= 0 ? 1.0 : 0.0;
+					}
+				}
 			}
 			e.nativeCounted = update.nativeCounted;
 			e.nativeIncrement = update.nativeIncrement;
@@ -271,6 +326,22 @@ namespace SourceIdentity
 					haveTime_ = true;
 				}
 				const int64_t now = nowUs_;
+				const int cuts = ctx.cuts > 0 ? ctx.cuts : (ctx.cut ? 1 : 0);
+				if (cuts > 0)
+					shotSerial_ += static_cast<uint64_t>(cuts);
+				if (cuts > 0 || ctx.blank || ctx.fade)
+				{
+					haveFlag_ = true;
+					flagUs_ = (ctx.eventTimeUs >= 0 && ctx.eventTimeUs <= now) ? ctx.eventTimeUs : now;
+					// A boundary: the positive runs of the contrary hypotheses restart and their gain is counted from here.
+					for (int i = 0; i < kContrarySlots; ++i)
+						if (contrary_[i].used)
+						{
+							contrary_[i].posEvals = 0;
+							contrary_[i].regimeBase = contrary_[i].score;
+							contrary_[i].regimeStart = false;
+						}
+				}
 				if (ctx.repeat || !ev.evaluated)
 				{
 					LatchOutput o = last_;
@@ -283,13 +354,6 @@ namespace SourceIdentity
 				}
 				if (ev.axisLen > 0)
 					axisLen_ = ev.axisLen;
-				if (ctx.cut)
-					++shotSerial_;
-				if (ctx.cut || ctx.blank || ctx.fade)
-				{
-					haveFlag_ = true;
-					flagUs_ = now;
-				}
 				LatchReason reason = LatchReason::NoEvidence;
 				bool bypass = false;
 				bool kernelChg = false;
@@ -336,6 +400,9 @@ namespace SourceIdentity
 				bool regimeStart = false;     // that run started after a cut / blank / fade flag, within one dwell of it
 				int c2Evals = 0;              // consecutive evaluations with score >= c2
 				int64_t c2StartUs = 0;
+				uint64_t touched = 0;         // the informative evaluation that last gave it an increment (runs are consecutive)
+				double regimeBase = 0.0;      // the score when the newest boundary flag arrived: a regime switch counts the gain after it
+				uint32_t kernelClass = 0;
 				int kernelIndex = -1;
 				double kernelConf = 0.0;
 				double phase = 0.0;
@@ -377,8 +444,6 @@ namespace SourceIdentity
 				runEvals_ = 0;
 				runNative_ = false;
 				runN_ = 0;
-				runStartUs_ = 0;
-				runStartShot_ = 0;
 				shotSerial_ = 0;
 				haveFlag_ = false;
 				flagUs_ = 0;
@@ -390,11 +455,16 @@ namespace SourceIdentity
 				kernelAltIndex_ = -1;
 				kernelAltEvals_ = 0;
 				kernelAltStartUs_ = 0;
+				c1Evals_ = 0;
+				c1StartUs_ = 0;
+				c1StartShot_ = 0;
+				evalSerial_ = 0;
+				reported_ = Geometry::AxisGeom();
 				hasLastChange_ = false;
 				lastChangeFromNative_ = false;
 				lastChangeFromN_ = 0;
 				lastChangeAtUs_ = 0;
-				unstableLastUs_ = 0;
+				unstableSinceUs_ = 0;
 				unstableLowN_ = 0;
 			}
 
@@ -408,6 +478,7 @@ namespace SourceIdentity
 			void ResetRuns()
 			{
 				runEvals_ = 0;
+				c1Evals_ = 0;
 				ClearContrary();
 				kernelAltEvals_ = 0;
 			}
@@ -488,6 +559,7 @@ namespace SourceIdentity
 					core_ = LatchState::Unknown;
 					measured_ = Measured();
 					runEvals_ = 0;
+					c1Evals_ = 0;
 					return LatchReason::NoEvidence;
 				}
 				const double llr = nat ? ev.nativeLlr : ev.bestLlr;
@@ -497,8 +569,7 @@ namespace SourceIdentity
 					runNative_ = nat;
 					runN_ = n;
 					runEvals_ = 0;
-					runStartUs_ = now;
-					runStartShot_ = shotSerial_;
+					c1Evals_ = 0;
 				}
 				runN_ = n;
 				++runEvals_;
@@ -524,11 +595,24 @@ namespace SourceIdentity
 					}
 				}
 				measured_ = m;
-				const uint64_t shots = shotSerial_ - runStartShot_ + 1;
+				// The dwell clock runs while the evidence is at c1 or above (doc 78 D9: c1 over >= 4 evaluations spanning >= 2 shots or
+				// >= 5 s); a dip below c1 or another hypothesis restarts it.
 				if (llr >= lv_.c1 - 1e-9)
 				{
-					if (runEvals_ >= s_.dwellEvaluations &&
-						(shots >= static_cast<uint64_t>(s_.dwellShots) || now - runStartUs_ >= s_.dwellUs))
+					if (c1Evals_ == 0)
+					{
+						c1StartUs_ = now;
+						c1StartShot_ = shotSerial_;
+					}
+					++c1Evals_;
+				}
+				else
+					c1Evals_ = 0;
+				const uint64_t shots = shotSerial_ - c1StartShot_ + 1;
+				if (c1Evals_ > 0)
+				{
+					if (c1Evals_ >= s_.dwellEvaluations &&
+						(shots >= static_cast<uint64_t>(s_.dwellShots) || now - c1StartUs_ >= s_.dwellUs))
 					{
 						LatchNow(m, now);
 						++stats_.latches;
@@ -577,6 +661,7 @@ namespace SourceIdentity
 
 			void UpdateSlot(Slot& s, double inc, int64_t now)
 			{
+				s.touched = evalSerial_;
 				if (!s.shotSet || s.shotId != shotSerial_)
 				{
 					s.shotBase = s.score;
@@ -666,6 +751,7 @@ namespace SourceIdentity
 			// ---- latched ---------------------------------------------------------------------------------------------------
 			LatchReason LatchedPath(const FieldEvidence& ev, int64_t now, bool& bypass, bool& kernelChg)
 			{
+				++evalSerial_;
 				const HypothesisIncrement* heldInc = nullptr;
 				for (int i = 0; i < ev.incCount && i < kMaxCandidates; ++i)
 				{
@@ -686,6 +772,7 @@ namespace SourceIdentity
 					s->n = h.n;
 					s->kernelIndex = h.kernelIndex;
 					s->kernelConf = h.kernelConf;
+					s->kernelClass = h.kernelClass;
 					s->phase = h.phase;
 					UpdateSlot(*s, h.increment, now);
 				}
@@ -710,7 +797,17 @@ namespace SourceIdentity
 					}
 				}
 
-				if (unstable_ && now - unstableLastUs_ >= s_.unstableWindowUs)
+				// The runs are consecutive: a contrary hypothesis that got no increment in this evaluation loses its runs (its score stays).
+				for (int i = 0; i < kContrarySlots; ++i)
+					if (contrary_[i].used && contrary_[i].touched != evalSerial_)
+					{
+						contrary_[i].posEvals = 0;
+						contrary_[i].c2Evals = 0;
+					}
+
+				// UNSTABLE ends once the window has passed since its entry (or the last real flip): the applied higher n stands, and a
+				// lower partner that persists is then an ordinary contrary hypothesis.
+				if (unstable_ && now - unstableSinceUs_ >= s_.unstableWindowUs)
 					unstable_ = false;
 
 				LatchReason reason = LatchReason::Agrees;
@@ -755,8 +852,9 @@ namespace SourceIdentity
 					if (!s.used)
 						continue;
 					const bool standard = s.c2Evals >= s_.contraryEvaluations && now - s.c2StartUs >= s_.contraryUs;
+					const double need = (std::min)(lv_.shotCap, lv_.c2 - s.regimeBase);
 					const bool regime = TowardNative(s) && s.posEvals >= s_.regimeEvaluations &&
-						s.score >= lv_.shotCap - 1e-9 && s.regimeStart;
+						s.score - s.regimeBase >= need - 1e-9 && s.regimeStart;
 					if (standard && tOk)
 					{
 						if (stdBest == nullptr || s.score > stdBest->score)
@@ -784,7 +882,14 @@ namespace SourceIdentity
 				return reason;
 			}
 
-			// The kernel of the held hypothesis: adopt when unknown and verified; change only on a sustained other kernel (T2, T_min).
+			static uint32_t ClassOf(const HypothesisIncrement& h)
+			{
+				return h.kernelClass != 0u ? h.kernelClass : (h.kernelIndex >= 0 ? (1u << h.kernelIndex) : 0u);
+			}
+
+			// The kernel of the held hypothesis. The first adoption needs the same persistence as a change (T2: >= 3 consecutive
+			// evaluations over >= 3 s); a CHANGE needs the evidence to leave the applied kernel's equivalence class (a within-class flip
+			// of the best member, e.g. bicubic 0.5 vs 0.6, is no change), a sustained run (T2) and T_min since the last kernel change.
 			// n and the latch state never move here.
 			bool AdoptKernel(const HypothesisIncrement& h, int64_t now)
 			{
@@ -793,18 +898,15 @@ namespace SourceIdentity
 					kernelAltEvals_ = 0;
 					return false;
 				}
-				if (applied_.kernelIndex < 0)
+				const uint32_t cls = ClassOf(h);
+				if (applied_.kernelIndex >= 0 && (cls & (1u << applied_.kernelIndex)) != 0u)
 				{
-					SetKernel(h, now);
-					return true;
-				}
-				if (h.kernelIndex == applied_.kernelIndex)
-				{
-					kernelAltEvals_ = 0;
+					kernelAltEvals_ = 0;   // still the same class: the applied kernel stands
 					applied_.kernelConf = h.kernelConf;
 					return false;
 				}
-				if (kernelAltEvals_ > 0 && kernelAltIndex_ == h.kernelIndex)
+				// The run continues while the kernel proposed first is still in the class of the evidence (the best member may flip).
+				if (kernelAltEvals_ > 0 && kernelAltIndex_ >= 0 && (cls & (1u << kernelAltIndex_)) != 0u)
 					++kernelAltEvals_;
 				else
 				{
@@ -812,18 +914,18 @@ namespace SourceIdentity
 					kernelAltEvals_ = 1;
 					kernelAltStartUs_ = now;
 				}
-				if (kernelAltEvals_ >= s_.contraryEvaluations && now - kernelAltStartUs_ >= s_.contraryUs &&
-					now - lastKernelChangeUs_ >= s_.TMinUs())
+				const bool tMinOk = applied_.kernelIndex < 0 || now - lastKernelChangeUs_ >= s_.TMinUs();
+				if (kernelAltEvals_ >= s_.contraryEvaluations && now - kernelAltStartUs_ >= s_.contraryUs && tMinOk)
 				{
-					SetKernel(h, now);
+					SetKernel(h, kernelAltIndex_, now);
 					return true;
 				}
 				return false;
 			}
 
-			void SetKernel(const HypothesisIncrement& h, int64_t now)
+			void SetKernel(const HypothesisIncrement& h, int index, int64_t now)
 			{
-				applied_.kernelIndex = h.kernelIndex;
+				applied_.kernelIndex = index;
 				applied_.kernelConf = h.kernelConf;
 				applied_.phase = h.phase;
 				lastKernelChangeUs_ = now;
@@ -847,21 +949,27 @@ namespace SourceIdentity
 				m.llr = c.score;
 				const bool inTMin = hasLatchChange_ && now - lastLatchChangeUs_ < s_.TMinUs();
 
-				// The alternation partner of an UNSTABLE field only refreshes the window (the higher n stands).
+				// The lower partner of an UNSTABLE field: inside the window since the entry the higher n stands; once the lower rung has
+				// persisted past it, UNSTABLE ends and the partner is applied like any other contrary hypothesis.
+				bool leavingUnstable = false;
 				if (unstable_ && SameN(newN, unstableLowN_))
 				{
-					unstableLastUs_ = now;
-					ClearContrary();
-					return LatchReason::Unstable;
+					if (now - unstableSinceUs_ < s_.unstableWindowUs)
+					{
+						ClearContrary();
+						return LatchReason::Unstable;
+					}
+					unstable_ = false;
+					leavingUnstable = true;
 				}
-				const bool alternation = hasLastChange_ && now - lastChangeAtUs_ < s_.unstableWindowUs &&
+				const bool alternation = !leavingUnstable && hasLastChange_ && now - lastChangeAtUs_ < s_.unstableWindowUs &&
 					lastChangeFromNative_ == toNative && (toNative || SameN(lastChangeFromN_, newN));
 				LatchReason reason = viaRegime ? LatchReason::RegimeNative : LatchReason::Reverted;
 				if (alternation)
 				{
 					++stats_.unstableEntries;
 					unstable_ = true;
-					unstableLastUs_ = now;
+					unstableSinceUs_ = now;
 					if (!(newN > oldN))
 					{
 						unstableLowN_ = newN;
@@ -912,7 +1020,10 @@ namespace SourceIdentity
 				else
 					o.applied = MakeGeom(false, false, 0, 0.0, -1, 0.0, 0.0, LatchState::Unknown, ev.reason);
 				o.stateChanged = o.state != last_.state;
-				o.measuredChanged = Moved(last_.measured, o.measured, s_.phaseTolerance);
+				// Against the last REPORTED measured geometry, so a slow phase drift cannot hide below the tolerance for ever.
+				o.measuredChanged = Moved(reported_, o.measured, s_.phaseTolerance);
+				if (o.measuredChanged)
+					reported_ = o.measured;
 				o.kernelChanged = last_.applied.kernelIndex != o.applied.kernelIndex || kernelChg;
 				o.appliedChanged = Moved(last_.applied, o.applied, 1e300) || last_.applied.state != o.applied.state;
 				last_ = o;
@@ -944,8 +1055,11 @@ namespace SourceIdentity
 			int runEvals_ = 0;
 			bool runNative_ = false;
 			int runN_ = 0;
-			int64_t runStartUs_ = 0;
-			uint64_t runStartShot_ = 0;
+			int c1Evals_ = 0;               // consecutive informative evaluations with the best hypothesis at c1 or above
+			int64_t c1StartUs_ = 0;
+			uint64_t c1StartShot_ = 0;
+			uint64_t evalSerial_ = 0;       // informative evaluations on the latched path
+			Geometry::AxisGeom reported_;   // the last measured geometry that was reported as changed
 			bool hasLatchChange_ = false;
 			int64_t lastLatchChangeUs_ = 0;
 			int64_t lastKernelChangeUs_ = 0;
@@ -957,7 +1071,7 @@ namespace SourceIdentity
 			bool lastChangeFromNative_ = false;
 			int lastChangeFromN_ = 0;
 			int64_t lastChangeAtUs_ = 0;
-			int64_t unstableLastUs_ = 0;
+			int64_t unstableSinceUs_ = 0;
 			int unstableLowN_ = 0;
 		};
 	}

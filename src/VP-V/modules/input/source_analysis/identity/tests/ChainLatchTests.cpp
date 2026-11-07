@@ -95,7 +95,9 @@ namespace Tests
 			o = Step(l, GeoFx::Ev(kN).Best(1080, c1 + 1.0).Inc(1080, 2.0, 5, 0.9), 4.0);
 			Assert::IsTrue(o.state == State::Candidate, L"4 evaluations over 3 s in one shot: not yet (needs 2 shots or 5 s)");
 			o = Step(l, GeoFx::Ev(kN).Best(1080, c1 + 1.0).Inc(1080, 2.0, 5, 0.9), 6.5);
-			Assert::IsTrue(o.state == State::Latched && o.reason == Reason::Latched, L"5.5 s since the run started: LATCHED");
+			Assert::IsTrue(o.state == State::Candidate, L"4 evaluations at c1 over 4.5 s (the clock runs from the first evaluation AT c1, t = 2)");
+			o = Step(l, GeoFx::Ev(kN).Best(1080, c1 + 1.0).Inc(1080, 2.0, 5, 0.9), 7.0);
+			Assert::IsTrue(o.state == State::Latched && o.reason == Reason::Latched, L"5.0 s at c1: LATCHED");
 			Assert::IsTrue(o.applied.state == State::Latched && o.applied.n == 1080 && o.appliedChanged && o.stateChanged);
 			Assert::IsTrue(o.applied.kernelIndex == 5 && o.applied.kernelConf > 0.8f, L"the kernel was verified at the latch");
 			Assert::IsTrue(l.Stats().latches == 1 && l.HasApplied() && l.AppliedN() == 1080 && !l.AppliedNative());
@@ -154,8 +156,13 @@ namespace Tests
 				L"n known, kernel unsure: the applied kernel is empty");
 			Assert::IsTrue(l.Last().measured.kernelIndex == 5, L"while the measured side shows the provisional kernel");
 			const uint64_t latches = l.Stats().latches;
-			// A verified kernel arrives: adopted, n and the state do not move.
+			// A verified kernel arrives: adopted after 3 consecutive evaluations over 3 s (not on the first), n and the state do not move.
 			Out o = Step(l, GeoFx::Ev(kN).Inc(1080, 1.0, 5, 0.9), 7.0);
+			Assert::IsTrue(o.reason != Reason::KernelAdopted && o.applied.kernelIndex == -1, L"one evaluation is not enough");
+			o = Step(l, GeoFx::Ev(kN).Inc(1080, 1.0, 5, 0.9), 8.0);
+			o = Step(l, GeoFx::Ev(kN).Inc(1080, 1.0, 5, 0.9), 9.0);
+			Assert::IsTrue(o.applied.kernelIndex == -1, L"3 evaluations over 2 s: not yet");
+			o = Step(l, GeoFx::Ev(kN).Inc(1080, 1.0, 5, 0.9), 10.0);
 			Assert::IsTrue(o.reason == Reason::KernelAdopted && o.kernelChanged && o.appliedChanged);
 			Assert::IsTrue(o.applied.kernelIndex == 5 && o.applied.n == 1080 && o.state == State::Latched);
 			Assert::IsTrue(l.Stats().latches == latches && l.Stats().kernelChanges == 1);
@@ -269,15 +276,36 @@ namespace Tests
 			Assert::IsTrue(lv.shotCap > 7.0);
 		}
 
-		TEST_METHOD(AHypothesisThatStartedBeforeTheBoundaryNeverBypassesTMin)
+		TEST_METHOD(NativeEvidenceThatStopsAtTheBoundaryNeverBypassesTMin)
 		{
 			Latch l = Make();
 			const double tL = LatchAt(l, 1080, 5, 0.9);   // 4 s
 			Assert::IsTrue(tL > 0.0);
 			Out o;
-			for (int t = 5; t <= 13; ++t)   // native evidence builds from 5 s; the cut comes at 8 s, mid-run
+			for (int t = 5; t <= 7; ++t)   // native evidence builds before the boundary ...
+				o = Step(l, GeoFx::Ev(kN).Inc(1080, -3.0, 5, 0.9).NativeInc(2.0), t);
+			for (int t = 8; t <= 14; ++t)   // ... the cut comes at 8 s and the evidence is gone: nothing counts after it
+				o = Step(l, GeoFx::Ev(kN).Inc(1080, 1.0, 5, 0.9), t, t == 8);
+			Assert::IsTrue(o.applied.n == 1080 && l.Stats().regimeBypasses == 0 && l.Stats().reverts == 0);
+		}
+
+		TEST_METHOD(AResidualScoreBeforeTheBoundaryDoesNotBlockTheRegimeSwitch)
+		{
+			Latch l = Make();
+			const double tL = LatchAt(l, 1080, 5, 0.9);   // 4 s
+			Assert::IsTrue(tL > 0.0);
+			Out o;
+			for (int t = 5; t <= 7; ++t)   // native evidence builds to a score of 6 before the boundary
+				o = Step(l, GeoFx::Ev(kN).Inc(1080, -3.0, 5, 0.9).NativeInc(2.0), t);
+			Assert::IsTrue(o.applied.n == 1080);
+			// The menu cut at 8 s: a full per-shot gain of native evidence AFTER the flag counts, whatever the score was before it.
+			for (int t = 8; t <= 10; ++t)
+			{
 				o = Step(l, GeoFx::Ev(kN).Inc(1080, -3.0, 5, 0.9).NativeInc(2.0), t, t == 8);
-			Assert::IsTrue(o.applied.n == 1080 && l.Stats().regimeBypasses == 0, L"it started before the flag: no bypass");
+				Assert::IsTrue(o.applied.n == 1080, L"gain after the flag is still below one saturated shot");
+			}
+			o = Step(l, GeoFx::Ev(kN).Inc(1080, -3.0, 5, 0.9).NativeInc(2.0), 11.0);
+			Assert::IsTrue(o.reason == Reason::RegimeNative && l.AppliedNative() && o.bypassedTMin);
 		}
 
 		TEST_METHOD(TowardTheRebaseNothingBypassesTMin)
@@ -392,6 +420,149 @@ namespace Tests
 			const Out o = l.Step(GeoFx::Ev(kN).Inc(720, 5.0).e, c);
 			Assert::IsTrue(o.reason == Reason::Repeat && !o.appliedChanged && !o.measuredChanged && !o.stateChanged);
 			Assert::IsTrue(o.applied.n == 1080 && l.Stats().reverts == reverts);
+		}
+
+		TEST_METHOD(ADipBelowC1RestartsTheDwellClock)
+		{
+			Latch l = Make();
+			const double c1 = l.Levels().c1;
+			Out o;
+			for (int t = 1; t <= 3; ++t)
+				o = Step(l, GeoFx::Ev(kN).Best(1080, c1 + 1.0), t);
+			o = Step(l, GeoFx::Ev(kN).Best(1080, c1 - 1.0), 4.0);   // the evidence dips below c1
+			Assert::IsTrue(o.state == State::Provisional);
+			for (int t = 5; t <= 8; ++t)
+				o = Step(l, GeoFx::Ev(kN).Best(1080, c1 + 1.0), t);
+			Assert::IsTrue(o.state == State::Candidate, L"4 evaluations at c1 again, but only 3 s: the clock restarted at the dip");
+			for (int t = 9; t <= 10; ++t)
+				o = Step(l, GeoFx::Ev(kN).Best(1080, c1 + 1.0), t);
+			Assert::IsTrue(o.state == State::Latched, L"5 s at c1");
+		}
+
+		TEST_METHOD(EachCutIsAShotWhenTheCallSiteCountsThem)
+		{
+			Latch l = Make();
+			const double c1 = l.Levels().c1;
+			Out o;
+			for (int i = 1; i <= 4; ++i)
+			{
+				GeoFx::C::EvalContext c = GeoFx::Ctx(Sec(1.0 + 0.1 * i));
+				if (i == 2)
+					c.cuts = 2;   // two cuts since the previous evaluation
+				o = l.Step(GeoFx::Ev(kN).Best(1080, c1 + 1.0).e, c);
+			}
+			Assert::IsTrue(o.state == State::Latched, L"4 evaluations over 3 shots inside half a second");
+		}
+
+		TEST_METHOD(ContraryRunsAreConsecutiveEvaluations)
+		{
+			Latch l = Make();
+			Assert::IsTrue(LatchAt(l, 1080, 5, 0.9) > 0.0);   // 4 s
+			Out o;
+			for (int t = 5; t <= 10; ++t)   // c2 is reached at 9 s (cuts at 6 and 8)
+				o = Step(l, GeoFx::Ev(kN).Inc(720, 5.0, 5, 0.9), t, t == 6 || t == 8);
+			o = Step(l, GeoFx::Ev(kN).Inc(1080, -1.0, 5, 0.9), 11.0);   // an evaluation WITHOUT the contrary hypothesis breaks the run
+			for (int t = 12; t <= 14; ++t)
+			{
+				o = Step(l, GeoFx::Ev(kN).Inc(720, 5.0, 5, 0.9), t);
+				Assert::IsTrue(o.applied.n == 1080, L"the run restarted at 12 s: 3 evaluations but only 2 s");
+			}
+			o = Step(l, GeoFx::Ev(kN).Inc(720, 5.0, 5, 0.9), 15.0);
+			Assert::IsTrue(o.reason == Reason::Reverted && o.applied.n == 720, L"4 evaluations over 3 s since the restart");
+		}
+
+		TEST_METHOD(AMeasuredPhaseDriftIsCaughtAgainstTheLastReportedValue)
+		{
+			Latch l = Make();
+			bool moved = false;
+			for (int i = 1; i <= 6; ++i)
+			{
+				GeoFx::Ev e(kN);
+				e.Best(1080, 3.0);
+				e.e.inc[e.e.incCount].n = 1080; e.e.inc[e.e.incCount].increment = 1.0; e.e.inc[e.e.incCount].phase = 0.1 * i; ++e.e.incCount;
+				const Out o = Step(l, e, i);
+				if (i >= 2 && o.measuredChanged)
+					moved = true;
+			}
+			Assert::IsTrue(moved, L"0.1 per evaluation adds up to a phase move against the last reported value");
+		}
+
+		TEST_METHOD(AWithinClassFlipOfTheBestKernelNeverChangesTheAppliedKernel)
+		{
+			Latch l = Make();
+			const double c1 = l.Levels().c1;
+			const uint32_t cls = (1u << 1) | (1u << 2);   // bicubic 0/0.5 and 0/0.6: indistinguishable
+			for (int i = 1; i <= 6; ++i)
+				Step(l, GeoFx::Ev(kN).Best(1080, c1 + 1.0).Inc(1080, 2.0, 1, 1.0, cls), i, i == 2);
+			Assert::IsTrue(l.Last().applied.kernelIndex == 1, L"fixture: bicubic 0/0.5 applied");
+			Out o;
+			for (int t = 7; t <= 60; ++t)   // the best member flips to 0/0.6 and stays there: still the same class
+				o = Step(l, GeoFx::Ev(kN).Inc(1080, 2.0, 2, 1.0, cls), t);
+			Assert::IsTrue(o.applied.kernelIndex == 1 && l.Stats().kernelChanges == 0, L"no kernel change inside the class");
+			// A class that no longer contains the applied kernel is a real change (after T2 and T_min).
+			for (int t = 61; t <= 70; ++t)
+				o = Step(l, GeoFx::Ev(kN).Inc(1080, 2.0, 5, 1.0, 1u << 5), t);
+			Assert::IsTrue(o.applied.kernelIndex == 5 && l.Stats().kernelChanges == 1);
+		}
+
+		TEST_METHOD(TheKernelClassPicksTheBestInvertibleMemberOrIsUnsure)
+		{
+			namespace C = GeoFx::C;
+			const C::LatchSettings ls;
+			C::EvidenceUpdate u;
+			u.informative = true;
+			u.candidateCount = 1;
+			u.cand[0].n = 1080; u.cand[0].informative = true; u.cand[0].increment = 4.0; u.cand[0].kernel = 0; u.cand[0].familyMargin = 0.0;
+			C::AxisSummary sum;
+			sum.hasBest = true; sum.n = 1080; sum.llrWithPrior = 5.0;
+			C::VerifyResult vr;
+			vr.candidates.resize(1);
+			C::CandidateResult& cr = vr.candidates[0];
+			cr.n = 1080; cr.valid = true; cr.exactDone = true; cr.kernel = 0; cr.stat = -0.40; cr.phase = 0.0;
+			// 2x: bilinear and bicubic 0/0.5 are tied to within the class margin, lanczos3 is clearly worse.
+			cr.kernelMask = (1u << 0) | (1u << 1) | (1u << 5);
+			cr.kernelT[0] = -0.40; cr.kernelT[1] = -0.395; cr.kernelT[5] = -0.20;
+			C::FieldEvidence e = C::MakeFieldEvidence(sum, u, kN, ls, &vr);
+			Assert::IsTrue(e.incCount == 1 && e.inc[0].kernelClass == ((1u << 0) | (1u << 1)), L"the class = the kernels within the margin of the best");
+			Assert::IsTrue(e.inc[0].kernelIndex == 0 && e.inc[0].kernelConf == 1.0, L"bilinear (best, invertible): familyMargin 0 no longer means unsure");
+			// The best member has no classical equivalent (spline): the best INVERTIBLE member of the class is used.
+			cr.kernelMask = (1u << 1) | (1u << 8);
+			cr.kernelT[1] = -0.38; cr.kernelT[8] = -0.40; cr.stat = -0.40;
+			e = C::MakeFieldEvidence(sum, u, kN, ls, &vr);
+			Assert::IsTrue(e.inc[0].kernelIndex == 1 && e.inc[0].kernelConf == 1.0, L"a spline in the class: bicubic is the member the re-base can invert");
+			// A class without an invertible member: kernel unsure.
+			cr.kernelMask = (1u << 7) | (1u << 8);
+			cr.kernelT[7] = -0.39; cr.kernelT[8] = -0.40; cr.stat = -0.40;
+			e = C::MakeFieldEvidence(sum, u, kN, ls, &vr);
+			Assert::IsTrue(e.inc[0].kernelIndex == -1 && e.inc[0].kernelConf == 0.0 && e.inc[0].kernelClass == ((1u << 7) | (1u << 8)));
+			// No kernel dips at all (a non-LTI scaler): unsure whatever the class.
+			cr.kernelMask = (1u << 0) | (1u << 1);
+			cr.kernelT[0] = -0.05; cr.kernelT[1] = -0.05; cr.stat = -0.05;
+			e = C::MakeFieldEvidence(sum, u, kN, ls, &vr);
+			Assert::IsTrue(e.inc[0].kernelIndex == -1 && e.inc[0].kernelConf == 0.0, L"no LTI kernel verifies");
+			// Without per-kernel T a kernel without an inverse is never reported as the kernel.
+			u.cand[0].kernel = 8;
+			e = C::MakeFieldEvidence(sum, u, kN, ls, nullptr);
+			Assert::IsTrue(e.inc[0].kernelIndex == -1 && e.inc[0].kernelConf == 0.0);
+		}
+
+		TEST_METHOD(AMenuPeekRoundTripWithTheLowerRungSustainedEndsLatchedAtTheLowerSize)
+		{
+			Latch l = Make();
+			Assert::IsTrue(LatchAt(l, 1080, 5, 0.9) > 0.0);   // A = 1080 at 4 s
+			Out o;
+			for (int t = 5; t <= 14; ++t)   // B = 720: reverted at 14 s
+				o = Step(l, GeoFx::Ev(kN).Inc(720, 5.0, 5, 0.9), t, t == 7 || t == 10);
+			Assert::IsTrue(o.reason == Reason::Reverted && o.applied.n == 720);
+			for (int t = 15; t <= 24; ++t)   // back to A inside the window: UNSTABLE, A applied
+				o = Step(l, GeoFx::Ev(kN).Inc(1080, 5.0, 5, 0.9), t, t == 17 || t == 20);
+			Assert::IsTrue(o.state == State::Unstable && o.applied.n == 1080);
+			// The lower rung (720) is the truth from now on and persists for 100 s: UNSTABLE ends and 720 is applied.
+			for (int t = 25; t <= 125; ++t)
+				o = Step(l, GeoFx::Ev(kN).Inc(720, 5.0, 5, 0.9), t, t % 3 == 0);
+			Assert::IsTrue(o.state == State::Latched && o.applied.n == 720 && o.applied.state == State::Latched,
+				L"the lower rung persisted past the window: no permanent UNSTABLE");
+			Assert::IsTrue(l.Stats().unstableEntries == 1);
 		}
 
 		TEST_METHOD(TheAdapterBuildsTheLatchEvidenceFromChainEvidence)
