@@ -176,7 +176,7 @@ struct Res
     Tex R4Y, R4C, P4Y, P4C, O4Y, O4C;
     Tex SA0, SA1, SB0, SB1, ABa, ABb, ABout;
     Tex D0Y, D0C, Atlas;
-    Tex NopA, NopB;
+    Tex NopA, NopB, WMap;
     Buf trailPrev, trailCur, bW, lightPrev, lightCur, bZ, evPrev, evCur, refOut;
     ComPtr<ID3D11Buffer> cb;
 };
@@ -202,7 +202,7 @@ static void BuildRes(Res& R, UINT W, UINT H)
     R.ABa = MakeTex(R.W4, R.H4, f4); R.ABb = MakeTex(R.W4, R.H4, f4); R.ABout = MakeTex(R.W4, R.H4, f4);
     R.D0Y = MakeTex(R.W4, R.H4, DXGI_FORMAT_R16_FLOAT); R.D0C = MakeTex(R.W4, R.H4, DXGI_FORMAT_R16G16_FLOAT);
     R.Atlas = MakeTex(R.d1Tiles * 16, R.d1Rows * 16, DXGI_FORMAT_R16_FLOAT);
-    R.NopA = MakeTex(64, 64, f4); R.NopB = MakeTex(64, 64, f4);
+    R.WMap = MakeTex(R.BXn, R.BYn, DXGI_FORMAT_R16_FLOAT); R.NopA = MakeTex(64, 64, f4); R.NopB = MakeTex(64, 64, f4);
 
     // trail: near-identity affine per block
     std::vector<float> tr((size_t)R.nBlk * 8);
@@ -212,8 +212,8 @@ static void BuildRes(Res& R, UINT W, UINT H)
     R.trailPrev = MakeBuf(tr); R.trailCur = MakeBuf(tr);
     // block weights: x=w0 y=w1 z=slot(-1) w=flag; Delta1 slot s -> block (s*10)/3
     std::vector<float> bw((size_t)R.nBlk * 4);
-    for (UINT b = 0; b < R.nBlk; ++b) { bw[b * 4] = 0.5f + 0.5f * Rf(); bw[b * 4 + 1] = 0.5f + 0.5f * Rf(); bw[b * 4 + 2] = -1.f; bw[b * 4 + 3] = 1.f; }
-    for (UINT s = 0; s < R.nD1; ++s) bw[((size_t)s * 10 / 3) * 4 + 2] = (float)s;
+    for (UINT b = 0; b < R.nBlk; ++b) { bw[b * 4] = 0.5f + 0.5f * Rf(); bw[b * 4 + 1] = 0.5f + 0.5f * Rf(); bw[b * 4 + 2] = -1.f; bw[b * 4 + 3] = -1.f; }
+    for (UINT s = 0; s < R.nD1; ++s) { size_t o = ((size_t)s * 10 / 3) * 4; bw[o + 2] = (float)((s % R.d1Tiles) * 16); bw[o + 3] = (float)((s / R.d1Tiles) * 16); }
     R.bW = MakeBuf(bw);
     UINT tiles = R.tilesX * R.tilesY;
     std::vector<float> lt((size_t)tiles * 8);
@@ -266,8 +266,8 @@ static Step st_delta0(Res& R, int) { return S("delta0_1_4", "K_delta0", { {4, SV
 static Step st_delta1(Res& R, int s) { return S("delta1_fullres_30pct", "K_delta1", { {0, SV(R.Y[s])}, {2, SV(R.Yo)}, {13, R.trailCur.srv.Get()}, {14, R.bW.srv.Get()} }, { {6, UV(R.Atlas)} }, R.nD1, 1, 1.8); }
 static Step st_grainY(Res& R, int s) { return S("grain_Y", "K_grainY", { {0, SV(R.Y[s])} }, { {0, UV(R.OY)} }, R.W / 8, R.H / 8, 4.0); }
 static Step st_grainC(Res& R, int s) { return S("grain_C", "K_grainC", { {1, SV(R.C[s])} }, { {1, UV(R.OC)} }, R.W2 / 8, R.H2 / 8, 2.0); }
-static SrvList applyY(Res& R, int s) { return { {0, SV(R.Y[s])}, {10, SV(R.D0Y)}, {12, SV(R.Atlas)}, {14, R.bW.srv.Get()} }; }
-static SrvList applyC(Res& R, int s) { return { {1, SV(R.C[s])}, {11, SV(R.D0C)}, {14, R.bW.srv.Get()} }; }
+static SrvList applyY(Res& R, int s) { return { {0, SV(R.Y[s])}, {10, SV(R.D0Y)}, {12, SV(R.Atlas)}, {14, R.bW.srv.Get()}, {16, SV(R.WMap)} }; }
+static SrvList applyC(Res& R, int s) { return { {1, SV(R.C[s])}, {11, SV(R.D0C)}, {16, SV(R.WMap)} }; }
 static Step st_gaY(Res& R, int s) { return S("grain+apply_Y", "K_grainApplyY", applyY(R, s), { {0, UV(R.OY)} }, R.W / 8, R.H / 8, 4.75); }
 static Step st_gaC(Res& R, int s) { return S("grain+apply_C", "K_grainApplyC", applyC(R, s), { {1, UV(R.OC)} }, R.W2 / 8, R.H2 / 8, 2.25); }
 static Step st_apY(Res& R, int s) { return S("apply_Y", "K_applyY", applyY(R, s), { {0, UV(R.OY)} }, R.W / 8, R.H / 8, 4.75); }

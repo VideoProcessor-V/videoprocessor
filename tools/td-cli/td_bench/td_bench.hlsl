@@ -313,31 +313,20 @@ float grainNoise(uint2 p, uint f)
 float DeltaY(uint2 p)
 {
     uint blk = (p.y / 16) * BXn + (p.x / 16);
-    float2 bf = (float2(p) + 0.5f) * (1.0f / 16.0f) - 0.5f;
-    int2 b0 = clamp((int2)floor(bf), int2(0, 0), int2((int)BXn - 2, (int)BYn - 2));
-    float2 f = saturate(bf - (float2)b0);
-    float w00 = bW[b0.y * BXn + b0.x].x, w10 = bW[b0.y * BXn + b0.x + 1].x;
-    float w01 = bW[(b0.y + 1) * BXn + b0.x].x, w11 = bW[(b0.y + 1) * BXn + b0.x + 1].x;
-    float w0 = lerp(lerp(w00, w10, f.x), lerp(w01, w11, f.x), f.y);
-    float d = w0 * tD0Y.SampleLevel(sLin, (float2(p) + 0.5f) / float2(W, H), 0);
+    float2 uv = (float2(p) + 0.5f) / float2(W, H);
+    float d = tD0Y.SampleLevel(sLin, uv, 0);   // Delta0 already carries w0 (U(w0.Delta0)); Delta1 tiles carry w1 via bW
     float4 w = bW[blk];
     if (w.z >= 0)
     {
-        uint slot = (uint)w.z;
-        d += w.y * tAtl[uint2((slot % d1Tiles) * 16 + (p.x & 15), (slot / d1Tiles) * 16 + (p.y & 15))];
+        d += w.y * tAtl[uint2((uint)w.z + (p.x & 15), (uint)w.w + (p.y & 15))];   // z,w = atlas tile origin (precomputed by the producer)
     }
     return d;
 }
 
 float2 DeltaC(uint2 p)
 {
-    float2 bf = (float2(p) + 0.5f) * (1.0f / 8.0f) - 0.5f;
-    int2 b0 = clamp((int2)floor(bf), int2(0, 0), int2((int)BXn - 2, (int)BYn - 2));
-    float2 f = saturate(bf - (float2)b0);
-    float w00 = bW[b0.y * BXn + b0.x].x, w10 = bW[b0.y * BXn + b0.x + 1].x;
-    float w01 = bW[(b0.y + 1) * BXn + b0.x].x, w11 = bW[(b0.y + 1) * BXn + b0.x + 1].x;
-    float w0 = lerp(lerp(w00, w10, f.x), lerp(w01, w11, f.x), f.y);
-    return w0 * tD0C.SampleLevel(sLin, (float2(p) + 0.5f) / float2(W2, H2), 0);
+    float2 uv = (float2(p) + 0.5f) / float2(W2, H2);
+    return tD0C.SampleLevel(sLin, uv, 0);
 }
 
 // host grain re-add (existing pass proxy)
