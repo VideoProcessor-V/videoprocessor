@@ -76,15 +76,19 @@ S_DENOISE = 3.0     # sigma of the grain-free layer the law reads (F2: the law m
 S_BAND = 3.0        # delta is band-limited to this sigma BEFORE the clamp (F1)
 
 
-def deband_delta(Y, thr=THR_SDR10):
+def deband_delta(Y, thr=THR_SDR10, rad_mul=1.0, iters=1):
     """smooth anchor law: reads a denoised layer S = G(Y, 3) (no grain), fixed-radius 8-tap ring (no per-pixel hash),
-    weight 1 -> 0 as |S - ring| goes 0.6 x thr -> thr, delta band-limited (sigma 3) before the caller clamps."""
+    weight 1 -> 0 as |S - ring| goes 0.6 x thr -> thr, delta band-limited (sigma 3) before the caller clamps.
+    S-17b knobs: rad_mul scales the ring radius (12 px at 1080 rows), iters repeats the ring step on the running layer."""
     Y = Y.astype(np.float32)
     S = G(Y, S_DENOISE)
-    avg = _ring8(S, 12.0 * Y.shape[0] / 1080.0)
-    d = np.abs(S - avg)
-    wgt = np.clip((thr - d) / (0.4 * thr), 0.0, 1.0)
-    return G((wgt * (avg - S)).astype(np.float32), S_BAND)
+    cur = S
+    for _ in range(max(1, int(iters))):
+        avg = _ring8(cur, rad_mul * 12.0 * Y.shape[0] / 1080.0)
+        d = np.abs(cur - avg)
+        wgt = np.clip((thr - d) / (0.4 * thr), 0.0, 1.0)
+        cur = cur + wgt * (avg - cur)
+    return G((cur - S).astype(np.float32), S_BAND)
 
 
 class Bound:
@@ -109,10 +113,10 @@ def anchor_bound(qp):
     return float(np.clip(2.0 + 0.08 * q10, 3.0, 12.0))
 
 
-def anchor_repair(Y, bound, thr=THR_SDR10):
+def anchor_repair(Y, bound, thr=THR_SDR10, rad_mul=1.0, iters=1):
     """repair delta of an anchor: law, then clamp |delta| <= bound and to the 10-bit range."""
     lo, hi = bound if isinstance(bound, tuple) else (bound, bound)
-    d = np.clip(deband_delta(Y, thr), -lo, hi)
+    d = np.clip(deband_delta(Y, thr, rad_mul, iters), -lo, hi)
     return np.clip(Y + d, 0.0, 1023.0).astype(np.float32) - Y
 
 
@@ -222,6 +226,32 @@ class Cfg:
     bound = BOUND
     cut_hop_floor = 0.15          # one-hop residual share below this = cut (checked BEFORE the anchor branch)
     cut_fb_floor = 0.12           # valid share below this on a frame = cut/flash guard (all EMPTY)
+    # ---- S-17b: law strength, validity method, still floor
+    rad_mul = 1.0                 # anchor-law ring radius multiplier
+    iters = 1                     # anchor-law iterations
+    val_mode = "base"             # base: fwd-bwd + pixel residual | bandres: grain-free G4 residual scaled by measured sigma
+    bandres_k, bandres_floor, bandres_cap, fb_loose = 3.0, 1.5, 6.0, 3.0
+    still = False                 # still-floor: near-copy static pixels carried with ZERO flow, no vector gate
+    still_k, still_floor, still_cap = 2.5, 1.0, 4.0
+
+
+def cfg_from_spec(flags):
+    """flags: list like ['still', 'thr20', 'rad2', 'it2', 'bandres'] -> Cfg (instance attributes)."""
+    c = Cfg()
+    for f in flags:
+        if f == "still":
+            c.still = True
+        elif f == "bandres":
+            c.val_mode = "bandres"
+        elif f.startswith("thr"):
+            c.thr = float(f[3:])
+        elif f.startswith("rad"):
+            c.rad_mul = float(f[3:])
+        elif f.startswith("it"):
+            c.iters = int(f[2:])
+        elif f:
+            raise ValueError("unknown kit flag " + f)
+    return c
 
 
 def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None, telemetry=True):
@@ -256,7 +286,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             continue
         bound_lohi = cfg.bound.limits(qp[t] if qp else None, Ct)
         if mode == "perframe":
-            O[t] = Ct + anchor_repair(Ct, bound_lohi, cfg.thr)
+            O[t] = Ct + anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters)
             continue
         # ---- advance chains of live slots
         pb = pf = None
@@ -289,7 +319,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
         # ---- cut guard (valid share of the I/last slot chain too low)
         if ty in ("I", "P"):
             # ---- anchor: own repair, state updates (REFRESH at I, re-fill at P)
-            D = anchor_repair(Ct, bound_lohi, cfg.thr)
+            D = anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters)
             S = G(Ct, S_DENOISE)
             slot = dict(idx=t, d=D, C=Ct, bound=bound_lohi)
             if mode == "carry":
@@ -345,6 +375,16 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             R = warp(sl["C"], F)
             back = bilinear(sl["Gc"], F)
             fbv = np.sqrt(((F + back) ** 2).sum(-1)) < cfg.fb_thr
+            still = None
+            if cfg.still:
+                dt = G(Ct, 2.0) - G(sl["C"], 2.0)
+                sg_t = 1.4826 * float(np.median(np.abs(dt[::4, ::4] - np.median(dt[::4, ::4]))))
+                tol_s = float(np.clip(cfg.still_k * sg_t, cfg.still_floor, cfg.still_cap))
+                still = np.abs(dt) < tol_s
+                rec["still_share"] = float(still.mean())
+                F = np.where(still[..., None], 0.0, F).astype(np.float32)
+                R = warp(sl["C"], F)
+                fbv = fbv | still
             d0 = G(Ct, 2.0) - G(R, 2.0)
             sig = 1.4826 * float(np.median(np.abs(d0[::4, ::4] - np.median(d0[::4, ::4]))))
             ok0 = fbv & (np.abs(d0) < max(40.0, 6 * sig))
@@ -358,9 +398,22 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
                 Lstate["lt"] = lt; Lstate["upd"] = True
             gF = cv2.resize(lt[0], (W, H), interpolation=cv2.INTER_LINEAR)
             oF = cv2.resize(lt[1], (W, H), interpolation=cv2.INTER_LINEAR)
-            d1 = G(Ct, 2.0) - G(gF * R + oF, 2.0)
-            tn = float(np.clip(cfg.resid_k * sig, cfg.resid_floor, cfg.resid_cap))
-            Vpx[s] = fbv & (np.abs(d1) < tn)
+            if cfg.val_mode == "bandres":
+                # (a) grain-free validity: G4 residual against the lit reference, threshold scaled by the measured sigma of
+                # that residual; the vector gate is only the loose backstop fb_loose
+                lb = G(Ct, 4.0) - G(gF * R + oF, 4.0)
+                sb = 1.4826 * float(np.median(np.abs(lb[::4, ::4] - np.median(lb[::4, ::4]))))
+                tb = float(np.clip(cfg.bandres_k * sb, cfg.bandres_floor, cfg.bandres_cap))
+                fbl = np.sqrt(((F + back) ** 2).sum(-1)) < cfg.fb_loose
+                if still is not None:
+                    fbl = fbl | still
+                Vpx[s] = fbl & (np.abs(lb) < tb)
+                rec["bandres_tol"] = tb
+            else:
+                d1 = G(Ct, 2.0) - G(gF * R + oF, 2.0)
+                tn = float(np.clip(cfg.resid_k * sig, cfg.resid_floor, cfg.resid_cap))
+                Vpx[s] = fbv & (np.abs(d1) < tn)
+            rec["fb_share"] = float(fbv.mean())
             Fs[s] = F
             rec["light_g"] = float(np.mean(lt[0])); rec["light_o"] = float(np.mean(lt[1]))
         # cut / flash guard on the best chain

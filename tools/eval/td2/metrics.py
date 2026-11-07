@@ -206,3 +206,48 @@ def psnr_by_type(M, O, types):
         a = acc.setdefault(ty, [0.0, 0])
         a[0] += e; a[1] += M[t].size
     return {k: float(psnr(a[0], a[1])) for k, a in acc.items()}
+
+
+# ------------------------------------------------------------------ S-17b banding measures (grain-aware)
+def _fill_state(st, axis):
+    """forward-fill zeros of a {-1,0,1} state array along axis with the last nonzero value."""
+    a = np.moveaxis(st, axis, -1)
+    n = a.shape[-1]
+    idx = np.where(a != 0, np.arange(n), 0)
+    idx = np.maximum.accumulate(idx, axis=-1)
+    return np.moveaxis(np.take_along_axis(a, idx, axis=-1), -1, axis)
+
+
+def contour_density(o, mask_px, sig=1.5, trend=12.0, thr=0.3):
+    """H2 primary contour measure, visibility-weighted. e = G(o, sig) - G(o, trend) is the staircase deviation from the
+    local trend (a ramp, however steep, has e ~ 0; a quantisation staircase of step h is a sawtooth of amplitude h/2).
+    A contour = a sign change of e that clears +-thr codes (hysteresis). Grain leaves a floor (correlated grain sigma 3
+    gives ~40 per 1000 px, as much as a 3-code staircase): ALWAYS read it as excess over the master's own value, counted along rows and columns, each weighted by the visibility min(1, amplitude / 1 code)
+    of the segment it ends. Returns (contours per 1000 masked pixels, mask pixel count). A flat ramp with no banding
+    gives ~0; the same measure on the received frame is the 'off-state banding' of a variant."""
+    o = o.astype(np.float32)
+    mk = np.asarray(mask_px, bool)
+    L = G(o, sig)
+    e = L - G(L, trend)
+    st = np.where(e > thr, 1, np.where(e < -thr, -1, 0)).astype(np.int8)
+    amp = np.minimum(cv2.dilate(np.abs(e), np.ones((1, int(4 * sig) + 1), np.uint8)) if False else cv2.dilate(np.abs(e), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(4 * sig) + 1, int(4 * sig) + 1))), 1.0)
+    tot = 0.0
+    for ax in (1, 0):
+        f = _fill_state(st, ax)
+        ch = np.diff(f, axis=ax) != 0
+        a1 = np.moveaxis(f, ax, -1)
+        ok = (a1[..., 1:] != 0) & (a1[..., :-1] != 0)
+        chm = np.moveaxis(np.moveaxis(ch, ax, -1) & ok, -1, ax)
+        w = np.take(amp, np.arange(1, amp.shape[ax]), axis=ax)
+        mm = np.take(mk, np.arange(1, mk.shape[ax]), axis=ax)
+        tot += float((chm * w * mm).sum())
+    n = float(mk.sum())
+    return 1000.0 * tot / max(n, 1.0), int(n)
+
+
+def band_gf(m, o, mask_px, s_lo=4.0, s_hi=12.0):
+    """grain-reduced banding index: RMS of G(d, 4) - G(d, 12), d = o - m (m = master, or the clean float truth)."""
+    d = (o - m).astype(np.float32)
+    b = G(d, s_lo) - G(d, s_hi)
+    mk = np.asarray(mask_px, np.float32)
+    return float(np.sqrt((b * b * mk).sum() / max(float(mk.sum()), 1.0)))

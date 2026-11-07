@@ -132,7 +132,7 @@ def encode(name, c, rung, master, w, h, n, out):
     mp4 = os.path.join(ed, cid + ".mp4")
     csvp = cid + ".csv"
     if not os.path.isfile(mp4):
-        rc = "crf=30" if rung == "c30" else "bitrate=%d" % kbps
+        rc = ("crf=%d" % int(rung[1:])) if rung[0] == "c" and rung[1:].isdigit() else "bitrate=%d" % kbps
         xp = ("keyint=%d:min-keyint=%d:scenecut=0:open-gop=0:bframes=4:b-adapt=2:b-pyramid=1:aq-mode=2:"
               "%s:vbv-maxrate=%d:vbv-bufsize=%d:csv=%s:csv-log-level=1:log-level=error"
               % (key, key, rc, int(kbps * 1.5), int(kbps * 2), csvp))

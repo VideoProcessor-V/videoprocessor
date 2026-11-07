@@ -51,7 +51,7 @@ def dist_from_anchor(types):
     return d
 
 
-def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=None):
+def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=None, clean=None):
     T, H, W = M.shape
     pm = {k: px_mask(v, H, W) for k, v in cls.items()}
     nb = {k: float(pm[k].sum()) for k in cls}
@@ -62,6 +62,8 @@ def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=N
     ghost = {d[0]: dict(valid=0, wrong_off=0, wrong_out=0, sign_bad=0, sign_n=0) for d in DBINS}
     ret, retc, cc = {}, {}, {k: 0.0 for k in ("static_smooth", "sky", "static&dark<50nit")}
     cc_m = dict(cc)
+    gf = {k: 0.0 for k in cc}; gf_m = dict(gf); gf_t = dict(gf); gf_tm = dict(gf)    # grain-reduced band index (vs master / vs clean truth)
+    ncc = {k: 0 for k in cc}
     for t in range(T):
         d = G(O[t] - M[t], 2.0)
         d = d - G(d, 10.0)
@@ -69,7 +71,13 @@ def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=N
             sse[k] += float((d * d * pm[k]).sum())
         if t % 4 == 0:
             for k in cc:
-                cc[k] += mt.contour_count(O[t], pm[k]); cc_m[k] += mt.contour_count(M[t], pm[k])
+                if pm[k].sum() < 256:
+                    continue
+                cc[k] += mt.contour_density(O[t], pm[k])[0]; cc_m[k] += mt.contour_density(M[t], pm[k])[0]
+                gf[k] += mt.band_gf(M[t], O[t], pm[k]) ** 2
+                if clean is not None:
+                    gf_t[k] += mt.band_gf(clean[t], O[t], pm[k]) ** 2; gf_tm[k] += mt.band_gf(clean[t], M[t], pm[k]) ** 2
+                ncc[k] += 1
         mod = np.abs(O[t] - C[t]) > 0.5
         for name, lo, hi in DBINS:
             if lo <= dist[t] <= hi and dist[t] > 0:
@@ -90,7 +98,13 @@ def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=N
         res["flicker_off"][k] = mt.flicker_energy(None, fps, cls[k], block_means=C_bm[sl])
         res["flicker_master"][k] = mt.flicker_energy(None, fps, cls[k], block_means=M_bm[sl])
         res["istep"][k] = mt.istep_ratio(C, O, I_idx, cls[k])
-    res["contours"] = {k: dict(out=cc[k] / nT, master=cc_m[k] / nT) for k in cc}
+    # contour_density: per 1000 masked px (grain floor = master value; read the EXCESS); band_gf: RMS codes of G4-G12 of (out - master);
+    # band_true: same vs the clean float truth with the master's grain floor removed in quadrature (synthetic cases only)
+    res["contours"] = {k: dict(out=cc[k] / max(ncc[k], 1), master=cc_m[k] / max(ncc[k], 1), n=ncc[k], area_px=float(pm[k].sum())) for k in cc}
+    res["band_gf"] = {k: dict(out=float(np.sqrt(gf[k] / max(ncc[k], 1))), n=ncc[k]) for k in cc}
+    if clean is not None:
+        res["band_true"] = {k: dict(raw=float(np.sqrt(gf_t[k] / max(ncc[k], 1))), floor=float(np.sqrt(gf_tm[k] / max(ncc[k], 1))),
+                                    net=float(np.sqrt(max(gf_t[k] - gf_tm[k], 0.0) / max(ncc[k], 1))), n=ncc[k]) for k in cc}
     res["istep_bands"] = mt.istep_bands(C, O, I_idx, cls["all"]) if len(I_idx) else {}
     res["ghost"] = {d: dict(g, share_out=g["wrong_out"] / max(g["valid"], 1), share_off=g["wrong_off"] / max(g["valid"], 1),
                             sign_bad_share=g["sign_bad"] / max(g["sign_n"], 1)) for d, g in ghost.items()}
@@ -142,12 +156,25 @@ def main(argv=None):
                class_area={k: float(v.mean()) for k, v in cls.items()}, modes={})
     M_bm = np.stack([kl.bmean(f) for f in M]); C_bm = np.stack([kl.bmean(f) for f in C])
     base = None
+    clean = None
+    if case.get("clean"):
+        import synth_fixture as sf
+        cc_ = case["clean"]
+        assert (list(sf.SKY), list(sf.DARK), list(sf.FADE)) == (cc_["sky"], cc_["dark"], cc_["fade"]), "fixture constants differ from the case"
+        bf = sf.base_field()
+        clean = np.stack([sf.clean_frame(t, bf) for t in range(f0, f1)]).astype(np.float32)
     for spec in a.modes.split(","):
-        mode, _, band = spec.partition(":")
+        head, *flags = spec.split("+")
+        if head == "still":
+            head = "carry:b01"; flags = ["still"] + flags
+        mode, _, band = head.partition(":")
         t0 = time.time()
-        O, tel = carry.run_stage0(C, fl, atype, fps, qp, mode=mode, band=band or "b01")
-        r = evaluate(M, C, O, truth, fps, cls, tiles, I_idx, f0, dist, M_bm, C_bm)
+        O, tel = carry.run_stage0(C, fl, atype, fps, qp, mode=mode, band=band or "b01", cfg=carry.cfg_from_spec(flags))
+        r = evaluate(M, C, O, truth, fps, cls, tiles, I_idx, f0, dist, M_bm, C_bm, clean)
         r["seconds"] = time.time() - t0
+        fr = [f for f in tel.get("frames", []) if f["type"] == "B"]
+        r["gate_shares_B"] = {k: float(np.mean([f[k] for f in fr if k in f])) for k in ("fb_share", "still_share", "valid", "bandres_tol")
+                              if any(k in f for f in fr)}
         r["transitions"] = tel.get("transitions", {})
         r["cuts"] = tel.get("cuts")
         nonanc = [f for f in tel.get("frames", []) if f["type"] == "B" and "states" in f]
