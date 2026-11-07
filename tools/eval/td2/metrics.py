@@ -149,7 +149,9 @@ def ghost_report(M, O, C, valid_px, thr=12.0):
     wm = int((v & (np.abs(G(O, 2.0) - G(M, 2.0)) > thr)).sum())
     d = (O - C)
     sel = v & (np.abs(d) > 1.0)
-    bad = int((sel & (np.sign(d) != np.sign(M - C))).sum())
+    dm = G(M, 2.0) - G(C, 2.0)
+    sel = v & (np.abs(d) > 1.0) & (np.abs(dm) > 1.0)
+    bad = int((sel & (np.sign(d) != np.sign(dm))).sum())
     return dict(valid=int(v.sum()), wrong_off=wo, wrong_out=wm, sign_bad=bad, sign_n=int(sel.sum()))
 
 

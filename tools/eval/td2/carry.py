@@ -263,6 +263,12 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
         flows.trim(t - 3)
         if t > 0:
             pb, pf = flows.pair(t, t - 1), flows.pair(t - 1, t)
+            Lstate["upd"] = False
+            if Lstate["lt"] is not None:      # advance the lighting layer one hop on EVERY frame (anchors included)
+                Fq = _flow_q(pb, W, H)
+                xx, yy = np.meshgrid(np.arange(W // 4, dtype=np.float32), np.arange(H // 4, dtype=np.float32))
+                Lstate["lt"] = tuple(cv2.remap(m_, xx + Fq[..., 0], yy + Fq[..., 1], cv2.INTER_LINEAR,
+                                               borderMode=cv2.BORDER_REPLICATE) for m_ in Lstate["lt"])
             # F4: cut test BEFORE the anchor branch (one hop: share of pixels explained by the previous frame)
             hop = np.abs(G(Ct, 2.0) - G(warp(C[t - 1], pb), 2.0)) < 24.0
             if float(hop.mean()) < cfg.cut_hop_floor:
@@ -285,7 +291,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             # ---- anchor: own repair, state updates (REFRESH at I, re-fill at P)
             D = anchor_repair(Ct, bound_lohi, cfg.thr)
             S = G(Ct, S_DENOISE)
-            slot = dict(idx=t, d=D, C=Ct)
+            slot = dict(idx=t, d=D, C=Ct, bound=bound_lohi)
             if mode == "carry":
                 slot["b0q"], slot["b1"] = split_bands(D)
                 Drep = np.clip(rep_delta(slot, band, (H, W)), -bound_lohi[0], bound_lohi[1])
@@ -293,9 +299,10 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
                 slot["pa"], slot["pb"] = fit_params(S, S + D)
                 Drep = cv2.resize(slot["pa"], (W, H)) * S + cv2.resize(slot["pb"], (W, H))
                 Drep = np.clip(Drep, -bound_lohi[0], bound_lohi[1])
-            O[t] = Ct + Drep
+            O[t] = np.clip(Ct + Drep, 0.0, 1023.0)
             D = Drep
             if ty == "I":
+                Lstate["lt"] = None      # new reference: the old GOP's gain must not leak
                 slots = {1: slot, 2: None}
                 for a in (EMPTY, INVALID):
                     m = state == a
@@ -342,18 +349,13 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             sig = 1.4826 * float(np.median(np.abs(d0[::4, ::4] - np.median(d0[::4, ::4]))))
             ok0 = fbv & (np.abs(d0) < max(40.0, 6 * sig))
             g, o, sup = fit_light(R, Ct, ok0)
-            lt = Lstate["lt"]      # one causal layer, not reset per slot (F12)
+            lt = Lstate["lt"]      # one causal layer (already warped to this frame at the top of the loop), one update per frame
             if lt is None:
                 lt = (np.ones_like(g), np.zeros_like(o))
-            else:
-                # causal EMA in the current frame's coordinates (warp the previous map one hop, 1/4 res)
-                Fq = _flow_q(pb, W, H)
-                xx, yy = np.meshgrid(np.arange(W // 4, dtype=np.float32), np.arange(H // 4, dtype=np.float32))
-                lt = tuple(cv2.remap(m_, xx + Fq[..., 0], yy + Fq[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                           for m_ in lt)
-            wa = alpha_l * np.clip(sup * 4.0, 0.0, 1.0)   # no support -> keep the previous layer
-            lt = ((1 - wa) * lt[0] + wa * g, (1 - wa) * lt[1] + wa * o)
-            Lstate["lt"] = lt
+            if not Lstate.get("upd"):
+                wa = alpha_l * np.clip(sup * 4.0, 0.0, 1.0)   # no support -> keep the previous layer
+                lt = ((1 - wa) * lt[0] + wa * g, (1 - wa) * lt[1] + wa * o)
+                Lstate["lt"] = lt; Lstate["upd"] = True
             gF = cv2.resize(lt[0], (W, H), interpolation=cv2.INTER_LINEAR)
             oF = cv2.resize(lt[1], (W, H), interpolation=cv2.INTER_LINEAR)
             d1 = G(Ct, 2.0) - G(gF * R + oF, 2.0)
@@ -401,7 +403,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
         target = smoothstep(vF)
         wgt = np.where(state == VALID, np.minimum(wgt + 1.0 / n_rise, target), 0.0).astype(np.float32)
         # ---- carried delta per pixel
-        St = G(Ct, 2.0)
+        St = G(Ct, S_DENOISE)
         delta = np.zeros((H, W), np.float32)
         for s, F in Fs.items():
             sl = slots[s]
@@ -415,7 +417,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
                       for x_ in (sl["pa"], sl["pb"])]
                 d_ = mp[0] * St + mp[1]
             msk = px_mask((origin == s), H, W)
-            delta += np.clip(d_, -bound_lohi[0], bound_lohi[1]) * msk
+            delta += np.clip(d_, -sl["bound"][0], sl["bound"][1]) * msk
         wpx = cv2.resize(wgt, (gw * BLK, gh * BLK), interpolation=cv2.INTER_LINEAR)
         wpx = np.pad(wpx, ((0, H - wpx.shape[0]), (0, W - wpx.shape[1])), mode="edge")
         vpx = np.zeros((H, W), np.float32)

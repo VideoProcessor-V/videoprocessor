@@ -35,7 +35,7 @@ def class_masks(M, flows, f0, f1, nsamp=6):
     idx = np.linspace(1, T - 1, nsamp).astype(int)
     mot = np.mean([kl.block_motion(flows.pair(i, i - 1)) for i in idx], axis=0)
     td = None
-    for i in range(1, T, 2):
+    for i in range(1, T):
         d = kl.bmean(np.abs(G(M[i], 2.0) - G(M[i - 1], 2.0)))
         td = d if td is None else np.maximum(td, d)
     cl = kl.classes(m, mot, tdiff=td)
@@ -133,7 +133,7 @@ def main(argv=None):
         lead = int(a.anchors[-1])
         feats = an.frame_features(C)
         atype = an.detect(feats, lead)
-    sc = an.score(truth, atype)
+    sc = an.score(truth, atype, an.truth_anchor_flags(truth, qp))
     cls, mot = class_masks(M, fl, f0, f1)
     tiles = mt.flat_tiles(M)
     I_idx = [t for t, ty in enumerate(truth) if ty == "I" and t > 0]
