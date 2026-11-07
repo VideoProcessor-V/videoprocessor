@@ -25,6 +25,7 @@
 #include <VP-V/modules/input/capture/GpuRgbUnpack.h>
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -124,8 +125,23 @@ if (g.x < w && g.y < h) {
 		return desc;
 	}
 
+	// VP_S16A_TRACE=1: a flushed trace file next to the csv (survives a hard crash) plus libplacebo's
+	// log at PL_LOG_DEBUG. Off by default so ordinary runs measure undisturbed.
+	inline FILE*& TraceFile() { static FILE* f = nullptr; return f; }
+	inline void Trace(const char* fmt, ...)
+	{
+		FILE* f = TraceFile();
+		if (!f) return;
+		va_list ap;
+		va_start(ap, fmt);
+		vfprintf(f, fmt, ap);
+		va_end(ap);
+		fflush(f);
+	}
+
 	inline void LogCb(void*, enum pl_log_level, const char* msg)
 	{
+		if (FILE* f = TraceFile()) { fprintf(f, "[pl] %s\n", msg); fflush(f); return; }
 		Logger::WriteMessage(msg);
 		Logger::WriteMessage("\n");
 	}
@@ -146,7 +162,7 @@ if (g.x < w && g.y < h) {
 		void Init()
 		{
 			pl_log_params lp{};
-			lp.log_level = Env("VP_TEST_PL_LOG") == "1" ? PL_LOG_ERR : PL_LOG_NONE;
+			lp.log_level = TraceFile() ? PL_LOG_DEBUG : (Env("VP_TEST_PL_LOG") == "1" ? PL_LOG_ERR : PL_LOG_NONE);
 			lp.log_cb = LogCb;
 			log = pl_log_create(PL_API_VER, &lp);
 			std::string want = Env("VP_TEST_ADAPTER");
@@ -225,10 +241,45 @@ if (g.x < w && g.y < h) {
 		return static_cast<uint16_t>(0x2800 + ((s >> 16) % 0x1400));
 	}
 
+	// pl_tex_create under SEH: the C0000005 seen at the 2nd rung is reported with the faulting module and
+	// address instead of taking the test host down. No C++ objects with destructors in these functions.
+	struct SehInfo { DWORD code = 0; void* addr = nullptr; ULONG_PTR rw = 0, target = 0; };
+	inline int SehFilter(EXCEPTION_POINTERS* ep, SehInfo* out)
+	{
+		out->code = ep->ExceptionRecord->ExceptionCode;
+		out->addr = ep->ExceptionRecord->ExceptionAddress;
+		if (ep->ExceptionRecord->NumberParameters >= 2)
+		{
+			out->rw = ep->ExceptionRecord->ExceptionInformation[0];
+			out->target = ep->ExceptionRecord->ExceptionInformation[1];
+		}
+		return EXCEPTION_EXECUTE_HANDLER;
+	}
+	inline pl_tex CreateGuarded(pl_gpu gpu, const pl_tex_params* params, SehInfo* info, bool* faulted)
+	{
+		__try { return pl_tex_create(gpu, params); }
+		__except (SehFilter(GetExceptionInformation(), info)) { *faulted = true; return nullptr; }
+	}
+	inline std::string DescribeFault(const SehInfo& e)
+	{
+		char mod[MAX_PATH] = "?";
+		HMODULE hm = nullptr;
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCSTR>(e.addr), &hm) && hm)
+			GetModuleFileNameA(hm, mod, MAX_PATH);
+		char buf[MAX_PATH + 160];
+		_snprintf_s(buf, sizeof(buf), _TRUNCATE, "SEH %08lX at %p in %s (rw=%llu target=%p)", e.code, e.addr, mod,
+			static_cast<unsigned long long>(e.rw), reinterpret_cast<void*>(e.target));
+		return buf;
+	}
+
 	inline pl_tex MakeTex(Dev& d, const char* fmtName, int w, int h, bool noise, int comps)
 	{
 		pl_fmt fmt = pl_find_named_fmt(d.gpu, fmtName);
 		Assert::IsNotNull(fmt, L"format");
+		// A texel is `comps` 16-bit halves: the initial data must be exactly pitch x h bytes or the driver reads past it.
+		Assert::AreEqual(static_cast<size_t>(comps) * 2u, static_cast<size_t>(fmt->texel_size), L"texel_size vs the host data layout");
+		Assert::IsTrue((fmt->caps & PL_FMT_CAP_SAMPLEABLE) && (fmt->caps & PL_FMT_CAP_STORABLE), L"format needs sampleable+storable");
 		pl_tex_params p{};
 		p.w = w; p.h = h; p.format = fmt;
 		p.sampleable = true; p.storable = true; p.host_writable = true;
@@ -240,8 +291,20 @@ if (g.x < w && g.y < h) {
 			for (auto& v : data) v = RandHalf(s);
 			p.initial_data = data.data();
 		}
-		pl_tex t = pl_tex_create(d.gpu, &p);
+		Trace("MakeTex %s %dx%d texel_size=%d caps=0x%x data=%p bytes=%zu\n", fmtName, w, h, static_cast<int>(fmt->texel_size),
+			static_cast<unsigned>(fmt->caps), static_cast<const void*>(data.data()), data.size() * 2);
+		SehInfo info;
+		bool faulted = false;
+		pl_tex t = CreateGuarded(d.gpu, &p, &info, &faulted);
+		if (faulted)
+		{
+			const std::string what = DescribeFault(info) + " in pl_tex_create(" + fmtName + " " + std::to_string(w) + "x" + std::to_string(h) + ")";
+			Trace("%s\n", what.c_str());
+			Logger::WriteMessage((what + "\n").c_str());
+			Assert::Fail(std::wstring(what.begin(), what.end()).c_str());
+		}
 		Assert::IsNotNull(t, L"texture create");
+		Trace("MakeTex ok %p\n", static_cast<void*>(t));
 		return t;
 	}
 
@@ -312,6 +375,7 @@ if (g.x < w && g.y < h) {
 	inline Cell Measure(Dev& d, const std::string& kernel, int w, int h, int n, bool gap, int reps,
 		const std::function<bool(int)>& issue, double firstCallMs)
 	{
+		Trace("Measure %s n=%d %s\n", kernel.c_str(), n, gap ? "gap" : "tight");
 		Cell c;
 		c.kernel = kernel; c.w = w; c.h = h; c.n = n; c.mode = gap ? "gap" : "tight"; c.reps = reps; c.firstCallMs = firstCallMs;
 		std::vector<double> cpu, gpu, wall, results;
@@ -320,6 +384,7 @@ if (g.x < w && g.y < h) {
 		{
 			pl_gpu_finish(d.gpu);
 			DrainTimer(d);
+			pl_dispatch_reset_frame(d.dispatch);   // one burst = one "frame" for the dispatch's pass cache
 			const double t0 = Now();
 			bool ok = true;
 			for (int i = 0; i < n; ++i) ok = issue(i) && ok;
@@ -382,8 +447,6 @@ public:
 		}
 		timeBeginPeriod(1);
 		struct Restore { ~Restore() { timeEndPeriod(1); } } restore;
-		Dev d;
-		d.Init();
 		std::string csvPath = Env("VP_S16A_CSV");
 		if (csvPath.empty())
 		{
@@ -396,6 +459,15 @@ public:
 				csvPath = std::string(tmp) + "S16a-insitu.csv";
 			}
 		}
+		if (Env("VP_S16A_TRACE") == "1")
+		{
+			FILE* tf = nullptr;
+			fopen_s(&tf, (csvPath + ".trace.txt").c_str(), "w");
+			TraceFile() = tf;
+		}
+		struct TraceCloser { ~TraceCloser() { if (FILE*& f = TraceFile()) { fclose(f); f = nullptr; } } } traceCloser;
+		Dev d;
+		d.Init();
 		FILE* raw = nullptr;
 		fopen_s(&raw, csvPath.c_str(), "w");
 		FilePtr fileOwner(raw);
@@ -416,6 +488,7 @@ public:
 		{
 			keepAlive.push_back(std::make_unique<Planes>());
 			Planes& P = *keepAlive.back();
+			Trace("rung %d %dx%d\n", ri, resW[ri], resH[ri]);
 			MakePlanes(d, P, resW[ri], resH[ri]);
 			// first call = shader generation + D3D11 shader compile (fxc) hitch
 			double t0 = Now();
