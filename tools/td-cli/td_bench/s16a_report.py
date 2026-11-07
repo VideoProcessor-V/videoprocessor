@@ -18,6 +18,8 @@ def cell(kernel, mode, n):
         if r["kernel"] == kernel and r["mode"] == mode and int(r["n"]) == n:
             return r
     return None
+def safe_div(a, b): return a / b if b else float("nan")
+
 def f(r, k):
     try: return float(r[k]) if r else float("nan")
     except (ValueError, KeyError): return float("nan")
@@ -40,7 +42,7 @@ for res in ("tiny64", "quarter", "half", "full"):
         t, g = cell("trivial_" + res, "tight", n), cell("trivial_" + res, "gap", n)
         if not t or not g: continue
         w("| %s | %d | %.1f | %.1f | %.4f | %.4f | %.2f | %.3f | %s |" % (res, n, f(t, "cpu_us_per_dispatch_med"), f(g, "cpu_us_per_dispatch_med"),
-            f(t, "gpu_ms_per_pass_med"), f(g, "gpu_ms_per_pass_med"), f(g, "gpu_ms_per_pass_med") / f(t, "gpu_ms_per_pass_med"), f(g, "burst_wall_ms_med"), g["timer_results_med"]))
+            f(t, "gpu_ms_per_pass_med"), f(g, "gpu_ms_per_pass_med"), safe_div(f(g, "gpu_ms_per_pass_med"), f(t, "gpu_ms_per_pass_med")), f(g, "burst_wall_ms_med"), g["timer_results_med"]))
 fq = cell("trivial_quarter", "tight", 1)
 w("\nFirst call (shader generation + D3D11 compile, once per kernel): %.1f ms (quarter res trivial kernel), i.e. an fxc hitch per new pass variant.\n" % f(fq, "first_call_ms"))
 
@@ -76,7 +78,7 @@ w("## 3. Gather efficiency and calibration constants\n")
 ft, fg = cell("trivial_full", "tight", 1), cell("trivial_full", "gap", 1)
 def bw_eff(r, bytes_per_px, px):
     ms = f(r, "gpu_ms_per_pass_med")
-    gbps = bytes_per_px * px / (ms * 1e-3) / 1e9
+    gbps = safe_div(bytes_per_px * px, ms * 1e-3) / 1e9
     return gbps, gbps / BW
 W4K = 3840 * 2160
 cp_t, cp_g = bw_eff(ft, 4, W4K), bw_eff(fg, 4, W4K)
@@ -86,7 +88,7 @@ w("| copy R16F read+write, 4K | gap | %.4f | %.0f GB/s | %.2f x BW |" % (f(fg, "
 at, ag = cell("alu2048flop_1080p", "tight", 1), cell("alu2048flop_1080p", "gap", 1)
 def alu_eff(r):
     ms = f(r, "gpu_ms_per_pass_med")
-    g = 2048.0 * 1920 * 1080 / (ms * 1e-3) / 1e9
+    g = safe_div(2048.0 * 1920 * 1080, ms * 1e-3) / 1e9
     return g, g / PEAK
 a_t, a_g = alu_eff(at), alu_eff(ag)
 w("| ALU kernel 8 independent FMA chains, 2048 flop/px, 1080p (peak constant) | tight | %.4f | %.0f GFLOPS | %.2f x peak |" % (f(at, "gpu_ms_per_pass_med"), a_t[0], a_t[1]))
@@ -110,8 +112,8 @@ if missing:
     w("**WARNING: missing/NaN values: %s - affected rows are unreliable.**\n" % ", ".join(missing))
 # 4 multipliers
 w("## 4. Multipliers versus the standalone table (S-16)\n")
-clock = [f(fg, "gpu_ms_per_pass_med") / f(ft, "gpu_ms_per_pass_med"), f(gg_, "gpu_ms_per_pass_med") / f(gt_, "gpu_ms_per_pass_med"), f(ag, "gpu_ms_per_pass_med") / f(at, "gpu_ms_per_pass_med")]
-clock = [c for c in clock if c == c]
+clock = [safe_div(f(fg, "gpu_ms_per_pass_med"), f(ft, "gpu_ms_per_pass_med")), safe_div(f(gg_, "gpu_ms_per_pass_med"), f(gt_, "gpu_ms_per_pass_med")), safe_div(f(ag, "gpu_ms_per_pass_med"), f(at, "gpu_ms_per_pass_med"))]
+clock = [c for c in clock if c == c and c > 0]
 clock_mult = math.exp(sum(math.log(c) for c in clock) / len(clock)) if clock else float("nan")
 w("- Clock-state multiplier (gap / tight GPU time; copy 4K, gather, ALU): %s; geometric mean %.2f. Applies to every standalone GPU number measured tight." % (", ".join("%.2f" % c for c in clock), clock_mult))
 w("- Fixed GPU per pass in situ: %.1f us tight / %.1f us gap versus 2.2 us standalone gap (x%.1f / x%.1f)." % (gpu_fixed_t * 1000, gpu_fixed_g * 1000, gpu_fixed_t * 1000 / 2.2, gpu_fixed_g * 1000 / 2.2))
@@ -131,7 +133,7 @@ for res in ("1920x1080", "3840x2160"):
 ratio3090 = {"1920x1080": 0.164 / 0.452, "3840x2160": 0.709 / 1.775}   # S16 3090 [estimate] / laptop, chain + anchor amortised
 NP = 12
 # The S-16 chain was timed as one interval and already contains a ~2.2 us dispatch gap per pass, so only the excess is added.
-add_gpu = NP * max(0.0, gpu_fixed_g * 1000 - 2.2) / 1000.0
+add_gpu = NP * max(0.0, gpu_fixed_g * 1000 - 2.2) / 1000.0 if gpu_fixed_g == gpu_fixed_g else float("nan")
 cpu_add = NP * cpu_fixed_g / 1000.0
 w("## 5. Revised stage-0 totals per source frame (ms)\n")
 w("Revised GPU = standalone chain (S-16, incl. anchor 11+13 / 48) x clock multiplier %.2f + %d passes x (in-situ fixed GPU %.1f us - 2.2 us). Render-thread CPU for the %d dispatches is separate: %.2f ms (gap-mode CPU wall, %.1f us x %d). 3090 = S-16 [estimate] ratio applied to the same method, fixed per-pass costs unchanged [estimate].\n" % (clock_mult, NP, gpu_fixed_g * 1000, NP, cpu_add, cpu_fixed_g, NP))

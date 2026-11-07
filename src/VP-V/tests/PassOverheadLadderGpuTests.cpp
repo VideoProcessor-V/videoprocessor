@@ -127,8 +127,7 @@ if (g.x < w && g.y < h) {
 	inline void LogCb(void*, enum pl_log_level, const char* msg)
 	{
 		Logger::WriteMessage(msg);
-		Logger::WriteMessage("
-");
+		Logger::WriteMessage("\n");
 	}
 
 	// RAII: every member is released by the destructor whatever stage Init() reached.
@@ -329,11 +328,11 @@ if (g.x < w && g.y < h) {
 			Assert::IsTrue(ok, L"pass issue failed");
 			double ns = 0;
 			int count = 0;
-			for (int tries = 0; tries < 20 && count < n; ++tries)
+			for (int tries = 0; tries < 200 && count < n; ++tries)
 			{
 				uint64_t v;
 				while ((v = pl_timer_query(d.gpu, d.timer)) > 0) { ns += static_cast<double>(v); ++count; }
-				if (count < n) Sleep(0);
+				if (count < n) Sleep(1);
 			}
 			if (r >= warm)
 			{
@@ -387,8 +386,8 @@ public:
 		std::string csvPath = Env("VP_S16A_CSV");
 		if (csvPath.empty())
 		{
-			if (GetFileAttributesA("D:\codex\td2-study") != INVALID_FILE_ATTRIBUTES)
-				csvPath = "D:\codex\td2-study\S16a-insitu.csv";
+			if (GetFileAttributesA("D:\\codex\\td2-study") != INVALID_FILE_ATTRIBUTES)
+				csvPath = "D:\\codex\\td2-study\\S16a-insitu.csv";
 			else
 			{
 				char tmp[MAX_PATH] = {};
