@@ -1,22 +1,25 @@
 # Scaling-chain estimator (`input.source_analysis (identity/chain/)`, SID-C1)
 
-Pure units that find out from the picture lines alone whether, and from which size, the delivered picture was upscaled by the player, and with which kernel (doc 78 sections 2-4). Header-only C++14, deterministic. SID-C1 units return evidence and reason bits; SID-C2a adds the latch state machine (`ChainLatch.h`), the P14g record and view (`../SourceGeometryProduct.h`, `../SourceGeometryView.h`) and the consensus voter (`../SourceIdVote.h`, `../SourceIdConsensus.h`); SID-C2b adds the worker that runs the units and publishes P14g, and the SourceFrameTap sink.
+Pure units that find out from the picture lines alone whether, and from which size, the delivered picture was upscaled by the player, and with which kernel (doc 78 sections 2-4). Header-only C++14, deterministic. SID-C1 units return evidence and reason bits; SID-C2a adds the latch state machine (`ChainLatch.h`), the P14g record and view (`../SourceGeometryProduct.h`, `../SourceGeometryView.h`) and the consensus voter (`../SourceIdVote.h`, `../SourceIdConsensus.h`); SID-C2b adds the worker that runs the units and publishes P14g (`ChainEstimator`), the SourceFrameTap sink, the CPU-share governor, the evidence log and the status texts (see "Estimator worker" below).
 
 Unit: input/source_analysis (identity/chain)
 
 ## Settings
 
-No keys: the estimator is not user-configurable. Its hidden tunables are listed under "Tuning (not in Config)" below.
+One key, setter only for now: `ChainEstimator::SetEvidence` / `Monitor::SetChainEvidence` take the value; the key itself is plumbed with P3 (VP-owned lists). The estimator's other hidden tunables are listed under "Tuning (not in Config)" below.
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| (none) | | | | | | | | |
+| source_id_evidence | (P3: VP-owned lists) | enum | off, log, log+lines, log+lines+frames | log+lines (only active in shadow / on; until P3 the setter default is off) | VP-V > Input > Source identity | forced off | Config status row "evidence: <level>, <size> in sid-evidence (cap 2048 MB), <n> dumps"; one-time notice "Source identity: evidence logging on (shadow)"; a failing disk is a visible notice once per episode | storage-budgeted (2 GB FIFO cap), never GPU-dependent |
 
 ## Environment and diagnostics
 
 | Name | Purpose | Default | Scope |
 |---|---|---|---|
-| (none) | | | |
+| `sid-evidence\` folder | the evidence log: `<stamp>-log-NNN.jsonl`, `<stamp>-dump-NN-<why>.sidl`, `...-frameK.u16`, `coverage.txt`; beside the history CSV unless a folder is given | not created while the log is off | local only, never committed or uploaded (film-frame rule), 2 GB FIFO cap |
+| Ctrl+I line, Config status | `Monitor::ChainStatusLine()` (e.g. "Source identity: 1080 -> 2160 lanczos-like + sharpening, latched 0.99") | shown when the estimator runs | per renderer |
+| Ctrl+Alt+D | `Monitor::ChainDetailText()`: per axis state, LLR, power probe, line gate, candidates, governor interval and cost, counters, evidence status | | per renderer |
+| report-a-problem hotkey | `Monitor::RequestChainEvidenceDump(why)`: dumps the evidence ring now (debounced at 5 s, exempt from the rate limits) | hotkey call site: P11 | per renderer |
 
 ## Products
 
@@ -25,6 +28,8 @@ P14g `source_geometry` (`../SourceGeometryProduct.h`, held state, single writer,
 ## Status and fallbacks
 
 Every abstention carries reason bits that C2 turns into the Ctrl+I line, the Config status and Ctrl+Alt+D: `LowDetail`, `Flat`, `Dark`, `Soft`, `NoPower`, `Mixed` (HOLD hint), `Masked`, `NoCandidates`, `ShortLines`, `NoReference`, `CoarseOnly`, `BadInput`. A native verdict is never produced without power, and a flat, dark or soft picture is UNSURE, never native.
+
+SID-C2b turns them into the status line (`ChainStatusLine`, doc 78 section 7): "Source identity: 1080 -> 2160 lanczos-like + sharpening, latched 0.99", "native, latched 0.97", "H ... ; V ..." when the axes differ, "unsure (dark, flat)", "holding (overlay)", "acquiring, 7.2 of 15.0 nats", "shadow" (suffix "[shadow: would-be, classical decides]"), "classical only (<reason>)" (estimator off, Original pathway, no frame tap, an absent / stale record), "starting (no evaluation yet)". No silent fallback: a dropped job is counted (newest wins), a frame without a source time or with no room for the lines is counted, a stretched cadence and an over-budget evaluation are named in Ctrl+Alt+D, a failing evidence disk is a notice.
 
 ## Latch (SID-C2a, doc 78 section 5, `ChainLatch.h`)
 
@@ -38,7 +43,29 @@ One `ChainLatch` per axis. `MakeFieldEvidence(summary, update, axisLen, settings
 - Absence of evidence keeps the latched value. Two sizes alternating within ~60 s: UNSTABLE, the higher n is applied (native counts as the highest); the lower partner returning only refreshes the window. Kernel and phase changes never re-latch while n holds: an applied kernel is set when verified (conf >= `kernelConfMin`, "n known, kernel unsure" until then), changed only on a sustained other kernel (>= 3 evaluations, >= 3 s, >= T_min since the last kernel change); n, the state and the latch timers do not move. A measured phase move below the tolerance is no change.
 - A discontinuity or an active-area change = UNKNOWN (everything cleared, `resetEvidence`). A repeat changes nothing. Source time never steps backwards inside the latch. Runs (acquisition, contrary) are consecutive: a gap of informative evaluations longer than T_min, or a HOLD, restarts them.
 
+## Estimator worker (SID-C2b, `ChainEstimator.{h,cpp}`)
+
+```
+SourceFrameTap sink "chain" (frame-analysis worker)  -> copies only the LineSampler lines (integer codes, ~0.4 MB at 4K), releases the plane
+   -> bounded queue (1-2 jobs, newest wins, counted) -> worker thread: proposer -> verifier -> power probe -> ChainEvidence -> ChainLatch x2
+   -> Geometry::HeldState::Publish (P14g, single writer) -> evidence log (worker-side file I/O only)
+```
+
+- Due predicate: the sink registers with `SourceFrameTap::Register(owner, "chain", sink, wants)`; `wants` is true only when `now >= nextDue` (the governor's interval), so the Host decodes a plane for it only when an evaluation is due. The old single-sink API is the name "", unchanged (the skeleton's analysis lane): `Wants(owner)` is true for any sink of the owner that wants a frame, `Deliver` hands the frame to every sink in name order, `Unregister(owner)` removes only the name "" (a module's own teardown), `UnregisterAll(owner)` is the Host's. The skeleton may use `Registered(owner, "")` to learn that ITS sink was lost (`Wants` is also true while the chain sink is due).
+- Source time and active area come from `NoteFrame(seq, seconds, x, y, w, h)` (the monitor's per-frame call on the render thread: a short leaf lock, nothing else); a frame beyond the newest entry is extrapolated from the newest two, else skipped (`noClock`). Events: `NoteEvent(Cut | Blank | Fade, seq)` are consumed by the first evaluation of a frame with seq >= the event's (the latch contract: the flag on the FIRST Step after the event); `NoteRepeat(seq)` skips a cadence repeat without using the due slot; `NoteDiscontinuity` / a stream-key change / a format change clear everything and publish a reset record (`discontinuities` bumps); an active-area change restarts the latch at the first frame of the new area.
+- Deterministic: the record bytes are a pure function of the job sequence (lines, source time, consumed flags); wall-clock reads only decide WHEN an evaluation runs and the reported cost. A dumped ring replays exactly (`SubmitLines`, tested).
+- Modes: Off (no work, sink unregistered, held record reset), Shadow (published with `kFlagShadow`, logged; the classical decision stands), On. The Original pathway forces Off. One persistent worker thread, created the first time it runs, joined by `Stop()` / the destructor; start / stop / reset never wait for an evaluation.
+- Governor (`ChainGovernor.h`): interval = max(nominal, costMs / share); nominal 1 s while acquiring and 5 s while both axes are latched; share 15% acquiring, 2% latched. `costMs` is the wall time of the evaluation (cold evaluations do not stretch the cadence once a warm one was seen); an evaluation above 250 ms is flagged and the interval is stretched, visibly in Ctrl+Alt+D. Latched: 16 + 16 lines and the exact stage on 16 lines (the latched n always gets it).
+- Output step: 4 when every sampled code is a multiple of 4 (an 8-bit picture carried in 10-bit codes), else 1 (`outputStepOverride` forces it); the floor handed to the evidence stage is 1.155 / 0.289.
+- Monitor wiring (`SourceResolutionMonitor.h`): default OFF, byte-identical to before until `SetChainEnabled(true)`; then the monitor drives the mode from `SetSourceIdMode`, feeds `NoteFrame` (Frame), cuts / blanks / the classical decision (Analyse), discontinuities (`Discontinuity` and the analysis gaps) and the stream key, wires its geometry source to the estimator's holder, and exposes `GeometryView()` (latched + provisional on the frame clock), `ChainStatusLine()`, `ChainDetailText()`, `TakeChainNotice()`. Call sites still needed in Bill's renderer (list for M2 P11): `monitor.SetChainTap(host)` with the `VpFrameAnalysis::Host::Owner` key at settings apply, the `source_id_evidence` key plumbing, the hotkey, and the status / notice display.
+
+### Evidence log (`ChainEvidenceLog.{h,cpp}`, doc 78 section 9b)
+
+Worker-side file I/O only; off in the Original pathway, when the estimator is off or the level is `off`. Rows (JSON lines): one per SEGMENT (the span between discontinuities, regime boundaries and applied changes: wall and source times, input format, active area, time in each state per axis, final measured / applied values, LLR, top-3 candidates, power-probe seen share, line-gate share, spatial masked share, classical ratio vs the chain's would-be ratio with a disagreement flag, cost mean / p95; tier, ABR events, would-be notices and the quality-pattern summary are `null` until SID-E), one per state change (full detail), one aggregate row per 10 s of source time, one per trigger. RAM ring of the last 30 evaluations' lines, dumped (uncompressed binary + JSON header, `SerializeDump` / `ParseDump`) on a trigger at level log+lines and above; at most 4 evaluation frames beside it at level log+lines+frames. Triggers: a latch that disagrees with the classical decision, a revert within 60 s of a latch (flap), a latch with LLR <= c1 + 1 nat (thin), HOLD for more than 60 s, UNSTABLE, power unseen in more than 80% of the probes over 5 minutes, a coverage bucket (ratio class x kernel family x bit depth x content class x sharpening; the content class and the sharpening are placeholders until the harness / SID-C3) below its target count (`coverage.txt` keeps the counts), the hotkey. Rate limits: <= 1 dump per 5 minutes and <= 20 per 24 hours; the hotkey is exempt from both (5 s debounce) so a deliberate press is never silently dropped. Cap: 2 GB in `sid-evidence`, oldest file first (FIFO), the open log file is never evicted.
+
 ## Tests
+
+`identity/tests/ChainEstimatorTests.cpp` (SID-C2b, `ChainEstimatorTests`, `ChainEstimatorThreadingTests`), `ChainEvidenceLogTests.cpp` (`ChainEvidenceLogTests`), `ChainGovernorStatusTests.cpp` (`ChainGovernorTests`, `ChainStatusTests`), the tap tests in `input/source_analysis/tests/SourceFrameTapTests.cpp` (`SourceFrameTapTests`, the SID-C2b methods: several named sinks, order, wants predicate, the skeleton sink unchanged). CPU only, fixed seeds, injected clocks, an in-memory evidence folder (`ChainEstimatorFixtures.h`). Focused filter: `/TestCaseFilter:"FullyQualifiedName~ChainEstimatorTests|FullyQualifiedName~ChainEstimatorThreadingTests|FullyQualifiedName~ChainEvidenceLogTests|FullyQualifiedName~ChainGovernorTests|FullyQualifiedName~ChainStatusTests|FullyQualifiedName~SourceFrameTapTests"`.
 
 `identity/tests/ChainLatchTests.cpp` (CPU, hand-made evidence; levels from the shipped evidence settings): `ChainLatchTests` (acquisition, T_min, regime boundary, HOLD, ABSTAIN, UNSTABLE, kernel changes, discontinuity, repeat, adapter, determinism). The estimator units' tests:
 
@@ -123,6 +150,33 @@ Every tunable is a member of a settings struct with its default in the header (h
 | chain_kernel_conf_min | LatchSettings::kernelConfMin | float | 0..1 | 0.5 | a kernel is VERIFIED (the re-base may use it) at or above this confidence; the setting the Monitor gate's "kernel unsure" hold refers to; tiers: same on all |
 | chain_kernel_margin_scale | LatchSettings::kernelMarginScale | float ln units | 1e-3..1 | 0.05 | family margin -> confidence 1 - exp(-margin / scale); PLACEHOLDER until the calibration run; tiers: same on all |
 | chain_phase_tolerance | LatchSettings::phaseTolerance | float | 0..1 | 0.25 | a measured phase move below this is no change (= VerifierSettings::phaseStep); tiers: same on all |
+| chain_queue_depth | EstimatorSettings::queueDepth | int | 1..2 | 1 | jobs waiting for the worker; a newer job replaces the oldest, counted; tiers: same on all |
+| chain_output_step_override | EstimatorSettings::outputStepOverride | int | 0, 1, 4 | 0 (detect) | forces the output quantisation step in 10-bit codes (4 = 8-bit picture); tiers: same on all |
+| chain_latched_exact_lines | EstimatorSettings::latchedExactLines | int | 4..64 | 16 | exact-stage lines while latched; tiers: budget-governed |
+| chain_clock_ring | EstimatorSettings::clockRing | int | 4..4096 | 64 | frames of (seq, source time, active area) remembered for the sink; tiers: same on all |
+| chain_event_cap | EstimatorSettings::eventCap | int | 1.. | 64 | pending cut / blank / fade events kept (oldest dropped); tiers: same on all |
+| chain_repeat_cap | EstimatorSettings::repeatCap | int | 1.. | 16 | pending repeat marks kept; tiers: same on all |
+| chain_acquiring_interval_s | GovernorSettings::acquiringIntervalSec | float s | 0.1.. | 1 | nominal interval while acquiring; tiers: budget-governed |
+| chain_latched_interval_s | GovernorSettings::latchedIntervalSec | float s | 0.1.. | 5 | nominal interval while latched; tiers: budget-governed |
+| chain_acquiring_share | GovernorSettings::acquiringShare | float | 0.01..1 | 0.15 | CPU share of one core while acquiring (interval >= cost / share); tiers: budget-governed |
+| chain_latched_share | GovernorSettings::latchedShare | float | 0.005..1 | 0.02 | CPU share while latched with power; tiers: budget-governed |
+| chain_budget_eval_ms | GovernorSettings::budgetEvalMs | float ms | 10.. | 250 | per-evaluation wall time above which the cadence is flagged as stretched; tiers: same on all |
+| chain_max_interval_s | GovernorSettings::maxIntervalSec | float s | 1.. | 120 | the interval never exceeds this; tiers: same on all |
+| evidence_cap_bytes | EvidenceLogSettings::capBytes | uint64 | 1 MB.. | 2 GB | FIFO cap of the sid-evidence folder; tiers: storage-budgeted |
+| evidence_ring_evaluations | EvidenceLogSettings::ringEvaluations | int | 1..300 | 30 | evaluations of lines kept in RAM (about 0.4 MB each at 4K); tiers: memory-budgeted |
+| evidence_trigger_gap_s | EvidenceLogSettings::triggerGapMs | float ms | 0.. | 300000 | at most one dump per this gap (the hotkey is exempt); tiers: same on all |
+| evidence_max_per_day | EvidenceLogSettings::maxPerDay | int | 1.. | 20 | dumps per 24 hours (the hotkey is exempt); tiers: same on all |
+| evidence_hotkey_debounce_ms | EvidenceLogSettings::hotkeyDebounceMs | float ms | 0.. | 5000 | a second hotkey press inside this is dropped; tiers: same on all |
+| evidence_aggregate_us | EvidenceLogSettings::aggregateEveryUs | int64 us | 1e6.. | 10000000 | one aggregate row per this much source time; tiers: same on all |
+| evidence_rotate_bytes | EvidenceLogSettings::rotateBytes | uint64 | 64 KB.. | 20 MB | the JSON-lines file rotates here; tiers: same on all |
+| evidence_frames_per_dump | EvidenceLogSettings::framesPerDump | int | 0..8 | 4 | evaluation frames beside a dump at level log+lines+frames; tiers: memory-budgeted |
+| evidence_thin_margin_nats | EvidenceLogSettings::thinMarginNats | float nats | 0..5 | 1 | a latch with LLR <= c1 + this triggers; tiers: same on all |
+| evidence_flap_window_us | EvidenceLogSettings::flapWindowUs | int64 us | 1e6.. | 60000000 | a revert within this of a latch triggers; tiers: same on all |
+| evidence_hold_trigger_us | EvidenceLogSettings::holdTriggerUs | int64 us | 1e6.. | 60000000 | HOLD longer than this triggers; tiers: same on all |
+| evidence_power_window_us | EvidenceLogSettings::powerWindowUs | int64 us | 1e6.. | 300000000 | the power-probe window; tiers: same on all |
+| evidence_power_unseen_share | EvidenceLogSettings::powerUnseenShare | float | 0.5..1 | 0.8 | unseen share of the window that triggers; tiers: same on all |
+| evidence_coverage_target | EvidenceLogSettings::coverageTarget | int | 0.. | 3 | latches wanted per coverage bucket; tiers: same on all |
+| evidence_disagree_tolerance | EvidenceLogSettings::disagreeTolerance | float | 0.001..0.5 | 0.02 | relative ratio difference from the classical decision that counts as a disagreement; tiers: same on all |
 
 ## Files
 
@@ -136,6 +190,11 @@ Every tunable is a member of a settings struct with its default in the header (h
 | `ChainNullTables.h` | 4 | `NullTables` (placeholder, conservative), `ClassifyLatent` (k/8, k/16, rationals <= 6, generic) |
 | `ChainEvidence.h` | 4 | `ChainEvidence`: line gate, spatial agreement, LLR increments, clustering, per-shot cap, two-axis prior, thresholds c1/c2 |
 | `ChainLatch.h` | C2a | `ChainLatch` (one per axis), `LatchSettings`, `LatchLevels` (c1, c2, per-shot cap from the evidence thresholds), `FieldEvidence` + `MakeFieldEvidence`, `EvalContext`, `LatchOutput`, `LatchReason`, `LatchStats` |
+| `ChainLines.h` | C2b | `LineSnapshot` (the sampled lines as integer codes + the consumed event flags + source time), `CaptureLines`, `ToLineSet`, `DetectStepCodes`, `SnapshotHash` |
+| `ChainGovernor.h` | C2b | `Governor`: interval = max(nominal, cost / share), warm / cold cost memory, due logic |
+| `ChainStatus.h` | C2b | `ChainStatusInput`, `ChainStatusLine`, `ChainDetailText` |
+| `ChainEvidenceLog.{h,cpp}` | C2b | `EvidenceLog`, `IEvidenceFs` (Win32 disk behind it), `SerializeDump` / `ParseDump`, the rate limits and the FIFO cap |
+| `ChainEstimator.{h,cpp}` | C2b | `ChainEstimator`: the sink, the bounded queue, the worker, the held record, the status |
 | `PowerProbe.h` | 5 | `PowerProbe::Run`: synthetic upscale of the sampled lines at ratio 0.61, "seen" / "unseen" with reason; give it a verifier instance of its own |
 
 ## Method (analysis by synthesis)

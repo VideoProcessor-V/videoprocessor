@@ -14,7 +14,7 @@ Today the classical source-resolution monitor (`input.source_analysis`) decides 
 - `AbrNoticePolicy.h`: the one-time notice and its wording.
 - `SourceIdProduct.h`, `FrameQuality.h`, `SourceIdPipeline.h`, `SourceQualityView.h`: the P14 record and holder, the frame-level quality signal, the worker pipeline and the consumer read API (sections below).
 - `SourceIdReplay.h`: replays a source-resolution history CSV through the pipeline (section "History CSV and replay").
-- `chain/`: the scaling-chain estimator units (line sampler, polyphase proposer, descale verifier, chain evidence, power probe), pure and not wired yet; see `chain/README.md`.
+- `chain/`: the scaling-chain estimator: the pure units (line sampler, polyphase proposer, descale verifier, chain evidence, power probe, latch) and, SID-C2b, the worker (`ChainEstimator`), the CPU-share governor, the evidence log and the status texts; see `chain/README.md`.
 
 ## Voters and trust
 
@@ -92,6 +92,10 @@ TODO (skeleton finisher, doc 78 section 11): reserve `source_geometry` in `core/
 ### Chain engage gate (SourceResolutionMonitor, VP-V file; a VP-own behaviour change)
 
 With `source_id_consensus` ON and a fresh geometry record, `AutoFactors` may ADD a re-base for an axis the chain has LATCHED whose kernel is VERIFIED (applied kernel set: confidence at or above `kernelConfMin`), whether or not the classical trackers declared it, and only when the consensus (P14) has adopted the chain's ratio (a standing classical veto, or the one-evaluation lag, keeps it from re-basing against the consensus). WHEN stays with the unchanged engage moments (cut, black, low detail, fast pan, else the crossfade after the max wait). "n known, kernel unsure" holds the re-base: the decision text and `Monitor::SourceIdChainHold()` say so once per reason. A chain-latched return to native is immediate (it is the chain latch's own decision). Shadow: the would-be is computed and logged, `AutoFactors` is the classical decision, byte-identical to Off. Off and the Original pathway (forced off): inert even with a geometry source set. A record that is absent, stale or of another version engages the `product.source_geometry` fallback (`Monitor::SourceIdGeometryFallback()`), and the status line adds the chain part: "Source identity: ... | chain: H 1080->2160 lanczos3; V ..." or "| classical (chain: <state or reason>)".
+
+## Chain estimator wiring (SID-C2b)
+
+The monitor owns the `ChainEstimator` (`chain/ChainEstimator.h`), created inert: `Monitor::SetChainEnabled(true)` switches it on (default OFF: nothing runs and every value is byte-identical to before). Enabled, `SetSourceIdMode` Off / Shadow / On drives the estimator's mode, `Frame()` feeds the frame clock and active rectangle, the worker's analysis feeds cuts, blanks and the classical decision, `Discontinuity()` and the analysis gaps feed discontinuities, `SetStreamKey` the era, and the monitor's geometry source is the estimator's own P14g holder. `GeometryView()` returns the latched and provisional geometry on the frame clock; `ChainStatusLine()`, `ChainDetailText()` and `TakeChainNotice()` are the Ctrl+I / Config, Ctrl+Alt+D and one-time-notice texts. `SetChainTap(owner)` registers the sink "chain" with the SourceFrameTap for the renderer identity `owner` (a renderer call site, listed for M2 P11); `SetChainEvidence(folder, level)` is the setter of `source_id_evidence` (key plumbing waits for P3).
 
 ## Frame-level quality (the signal the ABR detector needed)
 

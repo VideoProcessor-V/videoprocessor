@@ -1,5 +1,6 @@
 #include <pch.h>
 #include "SourceResolutionMonitor.h"
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
 
 #include <DebugLog.h>
@@ -69,12 +70,14 @@ if (tile < int(tiles) && g.y < ts) {
 
 	Monitor::Monitor()
 	{
+		chainEst.reset(new SourceIdentity::Chain::ChainEstimator());   // inert until SetChainEnabled(true): no thread, no tap
 		worker = std::thread([this] { Worker(); });
 		aheadThread = std::thread([this] { AheadWorker(); });
 	}
 
 	Monitor::~Monitor()
 	{
+		if (chainEst) chainEst->Stop();   // its worker never calls back into the monitor; stopped first
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			stopping = true;
@@ -331,6 +334,8 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::SetHistoryFolder(const std::string& folder)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
+		chainHistoryFolder = folder;   // SID-C2b: the evidence folder defaults to "sid-evidence" beside the history CSV
+		ApplyChainEvidenceLocked();
 		if (folder.empty()) { historyLog.Open(std::string(), std::string(), std::string()); return; }
 		SYSTEMTIME t{};
 		GetLocalTime(&t);
@@ -387,6 +392,7 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::Discontinuity(const char* cause)
 	{
 		const char* const text = cause ? cause : "discontinuity";
+		if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(text);   // SID-C2b (any thread: a leaf lock)
 		discontinuityCause.store(text, std::memory_order_release);
 		// Frame-bound: a new era (results and jobs of the old one are dropped), taking effect at the
 		// render thread's next Frame / AutoFactor.
@@ -426,6 +432,9 @@ if (tile < int(tiles) && g.y < ts) {
 			sourceId.Held().Reset();   // records from before an off period must not read as fresh (HeldState is mutex-guarded)
 			sourceIdResetPending.store(true, std::memory_order_release);
 		}
+		if (chainEnabled.load(std::memory_order_acquire))
+			chainEst->SetMode(mode == SourceIdMode::On ? SourceIdentity::Chain::EstimatorMode::On :
+				(mode == SourceIdMode::Shadow ? SourceIdentity::Chain::EstimatorMode::Shadow : SourceIdentity::Chain::EstimatorMode::Off));   // SID-C2b
 	}
 
 	namespace
@@ -500,6 +509,90 @@ if (tile < int(tiles) && g.y < ts) {
 	{
 		std::lock_guard<std::mutex> lock(gateMutex);
 		return chainHold;
+	}
+
+	// ---- SID-C2b: the chain estimator ---------------------------------------------------------------------------------
+	void Monitor::SetStreamKey(uint64_t key)
+	{
+		streamKey.store(key, std::memory_order_release);
+		if (chainEnabled.load(std::memory_order_acquire)) chainEst->SetStreamKey(key);
+	}
+
+	void Monitor::SetChainEnabled(bool on)
+	{
+		namespace Chain = SourceIdentity::Chain;
+		chainEnabled.store(on, std::memory_order_release);
+		if (on)
+		{
+			SetGeometrySource(&chainEst->Held());
+			const SourceIdMode mode = GetSourceIdMode();
+			chainEst->SetMode(mode == SourceIdMode::On ? Chain::EstimatorMode::On :
+				(mode == SourceIdMode::Shadow ? Chain::EstimatorMode::Shadow : Chain::EstimatorMode::Off));
+			ApplyChainEvidence();
+		}
+		else
+		{
+			chainEst->SetMode(Chain::EstimatorMode::Off);
+			if (geometrySource.load(std::memory_order_acquire) == &chainEst->Held())
+				SetGeometrySource(nullptr);
+		}
+	}
+
+	void Monitor::SetChainTap(const void* owner)
+	{
+		if (owner != nullptr) chainEst->AttachTap(owner);
+		else chainEst->DetachTap();
+	}
+
+	void Monitor::ApplyChainEvidenceLocked()
+	{
+		namespace Chain = SourceIdentity::Chain;
+		const std::string folder = !chainEvidenceFolder.empty() ? chainEvidenceFolder :
+			(chainHistoryFolder.empty() ? std::string() : Chain::JoinPath(chainHistoryFolder, "sid-evidence"));
+		Chain::EvidenceLevel level = Chain::EvidenceLevel::Off;
+		Chain::ParseEvidenceLevel(chainEvidenceLevel, level);
+		chainEst->SetEvidence(folder, level);
+	}
+
+	void Monitor::ApplyChainEvidence()
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		ApplyChainEvidenceLocked();
+	}
+
+	bool Monitor::SetChainEvidence(const std::string& folder, const std::string& level)
+	{
+		SourceIdentity::Chain::EvidenceLevel parsed = SourceIdentity::Chain::EvidenceLevel::Off;
+		if (!SourceIdentity::Chain::ParseEvidenceLevel(level, parsed))
+			return false;
+		std::lock_guard<std::mutex> lock(mutex);
+		chainEvidenceFolder = folder;
+		chainEvidenceLevel = SourceIdentity::Chain::EvidenceLevelText(parsed);
+		ApplyChainEvidenceLocked();
+		return true;
+	}
+
+	void Monitor::SetChainOriginalPathway(bool original) { chainEst->SetOriginalPathway(original); }
+	void Monitor::RequestChainEvidenceDump(const std::string& why) { chainEst->RequestEvidenceDump(why); }
+	bool Monitor::TakeChainNotice(std::string& text) { return chainEst->TakeNotice(text); }
+	std::string Monitor::ChainStatusLine() const { return chainEst->StatusLine(); }
+	std::string Monitor::ChainDetailText() const { return chainEst->DetailText(); }
+	std::string Monitor::ChainEvidenceStatusText() const { return chainEst->EvidenceStatusText(); }
+
+	Monitor::GeometryViews Monitor::GeometryView(double seconds) const
+	{
+		namespace Geo = SourceIdentity::Geometry;
+		GeometryViews v;
+		Geo::Record rec;
+		const bool have = chainEst->Held().ReadLatest(0, rec);
+		const Snapshot s = Read();
+		Geo::Delivered delivered;
+		delivered.width = s.nativeWidth;
+		delivered.height = s.nativeHeight;
+		const int64_t nowUs = static_cast<int64_t>(std::llround(ClockNow(seconds) * 1e6));
+		v.latched = Geo::Latched(have ? &rec : nullptr, delivered, nowUs);
+		v.provisional = Geo::Provisional(have ? &rec : nullptr, delivered, nowUs);
+		return v;
 	}
 
 	Monitor::ChainGate Monitor::SourceIdChainGate(double now, int nativeWidth, int nativeHeight)
@@ -742,6 +835,22 @@ if (tile < int(tiles) && g.y < ts) {
 			notReadLogged = notRead;
 			std::lock_guard<std::mutex> lock(mutex);
 			snapshot.notRead = notRead;
+		}
+		if (luma && chainEnabled.load(std::memory_order_acquire))
+		{
+			// SID-C2b: the frame's source time and active rectangle for the chain estimator (a short leaf lock, nothing else).
+			const float ax0 = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1));
+			const float ay0 = (std::max)(0.0f, (std::min)(source.crop.y0, source.crop.y1));
+			const float ax1 = (std::min)(static_cast<float>(luma->params.w), (std::max)(source.crop.x0, source.crop.x1));
+			const float ay1 = (std::min)(static_cast<float>(luma->params.h), (std::max)(source.crop.y0, source.crop.y1));
+			const bool hasCrop = ax1 > ax0 && ay1 > ay0;
+			chainEst->NoteFrame(sourceSequence, raw, hasCrop ? static_cast<int>(std::lround(ax0)) : 0, hasCrop ? static_cast<int>(std::lround(ay0)) : 0,
+				hasCrop ? static_cast<int>(std::lround(ax1 - ax0)) : 0, hasCrop ? static_cast<int>(std::lround(ay1 - ay0)) : 0);
+			if (chainFormatSent != signature)
+			{
+				chainFormatSent = signature;
+				chainEst->SetFormatInfo(signature);
+			}
 		}
 		if (!notRead.empty() || seconds - lastSubmit < intervalSeconds) return;
 
@@ -1085,6 +1194,7 @@ if (tile < int(tiles) && g.y < ts) {
 				if (gap < 0.0) snprintf(text, sizeof(text), "the source clock went backwards");
 				else snprintf(text, sizeof(text), "a gap of %.1f s with no frames", gap);
 				gapReason = text;
+				if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(gapReason.c_str());   // SID-C2b
 				ResetEvidence(gapReason.c_str());
 				if (bound) workerReset = true;
 				else autoReset.store(true, std::memory_order_release);
@@ -1103,6 +1213,7 @@ if (tile < int(tiles) && g.y < ts) {
 		if (fixes && tracker.Discontinuities() != trackerResets)
 		{
 			gapReason = tracker.LastDiscontinuity();
+			if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(gapReason.c_str());   // SID-C2b
 			kernelVotes.clear();
 			coherence.clear();
 			coherenceV.clear();
@@ -1293,6 +1404,14 @@ if (tile < int(tiles) && g.y < ts) {
 		const uint64_t rowSequence = j.sequence != 0 ? j.sequence : snapshot.frames;
 		const bool cutFlag = snapshot.cuts != sourceIdLastCuts;
 		sourceIdLastCuts = snapshot.cuts;
+		if (idOn && chainEnabled.load(std::memory_order_acquire))
+		{
+			// SID-C2b: the events the chain latch needs on its first evaluation after them, and the classical decision to compare with.
+			if (cutFlag) chainEst->NoteEvent(SourceIdentity::Chain::EstimatorEvent::Cut, rowSequence);
+			if (!frame.informative()) chainEst->NoteEvent(SourceIdentity::Chain::EstimatorEvent::Blank, rowSequence);
+			chainEst->SetClassical(snapshot.reading, snapshot.axisRatioX < 1.0 ? snapshot.axisRatioX : snapshot.declaredRatio,
+				snapshot.axisRatioY < 1.0 ? snapshot.axisRatioY : snapshot.declaredRatio);
+		}
 		bool haveRecord = false;
 		SourceIdentity::Record rec;
 		if (idOn)

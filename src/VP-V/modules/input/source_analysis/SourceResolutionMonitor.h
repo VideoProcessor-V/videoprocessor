@@ -22,6 +22,8 @@
 #include <thread>
 #include <vector>
 
+namespace SourceIdentity { namespace Chain { class ChainEstimator; } }
+
 // Stage 12 step B in the renderer (owner 2026-10-15): the effective
 // resolution, bitrate quality and effective bit depth of every source, and
 // `source_resolution: auto` acting on them.
@@ -187,7 +189,7 @@ namespace SourceResolutionMonitor
 		// (its era and FULL count; 0 = not driven, the default). Tile copies and worker jobs carry the
 		// key they were taken under; one taken under another key (a frame of the source before a FULL
 		// resync, still in flight) is dropped instead of being analysed into the new source's evidence.
-		void SetStreamKey(uint64_t key) { streamKey.store(key, std::memory_order_release); }
+		void SetStreamKey(uint64_t key);
 		uint64_t StreamKey() const { return streamKey.load(std::memory_order_acquire); }
 		// Copies and jobs dropped that way (diagnostics, tests).
 		unsigned long long StaleJobsDropped() const { return staleJobsDropped.load(std::memory_order_relaxed); }
@@ -233,6 +235,38 @@ namespace SourceResolutionMonitor
 		FallbackCatalog::Decision SourceIdGeometryFallback() const;
 		// Why the chain re-base is held right now ("" = not held): n known with the kernel unsure, or the classical veto standing.
 		std::string SourceIdChainHold() const;
+		// ---- SID-C2b: the chain estimator (identity/chain/ChainEstimator.h) ------------------------------------------------
+		// DEFAULT OFF: until SetChainEnabled(true) nothing below runs and every value is byte-identical to before. Enabled, the monitor
+		// owns the estimator: it drives its mode from SetSourceIdMode (Off / Shadow / On), feeds it the frame clock (Frame), the cuts /
+		// blanks / discontinuities / stream key / classical decision (the worker's analysis), and exposes P14g through GeometryView().
+		// The estimator publishes into its own held-state holder, which the monitor wires as its geometry source (SetGeometrySource).
+		void SetChainEnabled(bool on);
+		bool ChainEnabled() const { return chainEnabled.load(std::memory_order_acquire); }
+		// The renderer identity (the owner key of VpFrameAnalysis::Host::Owner) whose source frames the estimator reads; nullptr
+		// detaches. Idempotent (called at every settings apply): a lost registration is made again.
+		void SetChainTap(const void* owner);
+		// source_id_evidence: setter only (key plumbing waits for P3). `level` is "off", "log", "log+lines" or "log+lines+frames"
+		// (false: not a level, nothing changed); an empty `folder` means "sid-evidence" beside the history CSV folder.
+		bool SetChainEvidence(const std::string& folder, const std::string& level);
+		// The Original pathway: forces the estimator and its evidence log off.
+		void SetChainOriginalPathway(bool original);
+		// The report-a-problem hotkey: dumps the estimator's evidence ring (rate limited except for this).
+		void RequestChainEvidenceDump(const std::string& why);
+		// Render thread (or any): one-time notices of the estimator ("Source identity: evidence logging on (shadow)", write failures).
+		bool TakeChainNotice(std::string& text);
+		// Ctrl+I / Config status line of the chain estimator, and the Ctrl+Alt+D detail text.
+		std::string ChainStatusLine() const;
+		std::string ChainDetailText() const;
+		std::string ChainEvidenceStatusText() const;
+		// The geometry of the delivered picture as the consumers read it (SourceGeometryView.h), on the monitor's frame clock.
+		struct GeometryViews
+		{
+			SourceIdentity::Geometry::LatchedGeometry latched;
+			SourceIdentity::Geometry::ProvisionalGeometry provisional;
+		};
+		GeometryViews GeometryView(double seconds = -1.0) const;
+		// The estimator itself (diagnostics, tests). Never null.
+		SourceIdentity::Chain::ChainEstimator& ChainEstimatorRef() { return *chainEst; }
 		// Render thread: apply the consensus's re-base requests to the Indicator port, each generation exactly once.
 		int ApplySourceIdRebase(SourceIdentity::IndicatorPort& port);
 		// Render thread: true once per firing of the one-time "stream quality dropped" notice (`seen`: the caller's serial).
@@ -514,6 +548,15 @@ namespace SourceResolutionMonitor
 		std::string chainHold;                          // the chain gate's current hold reason (gateMutex)
 		std::string chainHoldLogged;                    // render thread: the hold reason already given as a decision text
 		std::atomic<const SourceIdentity::Geometry::HeldState*> geometrySource{ nullptr };
+		// SID-C2b: the chain estimator (created by the constructor, never null; inert until SetChainEnabled(true)).
+		std::unique_ptr<SourceIdentity::Chain::ChainEstimator> chainEst;
+		std::atomic<bool> chainEnabled{ false };
+		std::string chainHistoryFolder;      // SetHistoryFolder's folder (guarded by `mutex`)
+		std::string chainEvidenceFolder;     // SetChainEvidence's folder ("" = beside the history CSV)
+		std::string chainEvidenceLevel = "off";
+		void ApplyChainEvidence();           // pushes the effective folder + level into the estimator (any thread)
+		void ApplyChainEvidenceLocked();     // the same with `mutex` held
+		std::string chainFormatSent;         // render thread: the input format text last handed to the estimator
 		// The chain gate at `now` (render thread): which axes the chain may engage (latched, kernel verified, consensus agrees).
 		struct ChainGate
 		{
