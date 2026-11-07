@@ -40,6 +40,13 @@
   },
   {
    "kind": "class",
+   "value": "PassOverheadLadderGpuTests",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/PassOverheadLadderGpuTests.cpp",
+   "note": "S-16a in-situ pass-overhead ladder (hardware timing, NVIDIA adapter, mains only)."
+  },
+  {
+   "kind": "class",
    "value": "PlNetRunnerGpuTests",
    "category": "GpuHardware",
    "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
