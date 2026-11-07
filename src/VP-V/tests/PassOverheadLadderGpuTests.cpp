@@ -409,9 +409,13 @@ public:
 		const int resW[4] = { 64, W / 4, W / 2, W }, resH[4] = { 64, H / 4, H / 2, H };
 		const char* resName[4] = { "tiny64", "quarter", "half", "full" };
 		const int Ns[5] = { 1, 4, 8, 16, 32 };
+		// Planes of earlier rungs stay alive until the end of the test: destroying textures that a cached
+		// pl_dispatch pass has bound crashed the next pl_tex_create on this driver (access violation).
+		std::vector<std::unique_ptr<Planes>> keepAlive;
 		for (int ri = 0; ri < 4; ++ri)
 		{
-			Planes P;
+			keepAlive.push_back(std::make_unique<Planes>());
+			Planes& P = *keepAlive.back();
 			MakePlanes(d, P, resW[ri], resH[ri]);
 			// first call = shader generation + D3D11 shader compile (fxc) hitch
 			double t0 = Now();
@@ -439,7 +443,8 @@ public:
 		}
 		{
 			// ALU-bound calibration at 1080p
-			Planes P;
+			keepAlive.push_back(std::make_unique<Planes>());
+			Planes& P = *keepAlive.back();
 			MakePlanes(d, P, 1920, 1080);
 			double t0 = Now();
 			Assert::IsTrue(IssueKernel(d, Kind::Alu, P, 0));
@@ -450,6 +455,7 @@ public:
 		}
 		{
 			// An existing VP pass: GpuRgbUnpack R210 at 4K from an already-uploaded rgba8 frame.
+			TexHolder uploaded(d), rgb(d), luma(d);   // declared before unpack: unpack (and its cached passes) is destroyed first
 			GpuRgbUnpack unpack(d.log, d.gpu);
 			pl_fmt rgba8 = pl_find_fmt(d.gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
 			Assert::IsNotNull(rgba8);
@@ -458,7 +464,6 @@ public:
 			for (auto& b : rawFrame) { s = s * 1664525u + 1013904223u; b = static_cast<uint8_t>(s >> 24); }
 			pl_tex_params rp{};
 			rp.w = W; rp.h = H; rp.format = rgba8; rp.sampleable = true; rp.host_writable = true; rp.initial_data = rawFrame.data();
-			TexHolder uploaded(d), rgb(d), luma(d);
 			uploaded.t = pl_tex_create(d.gpu, &rp);
 			Assert::IsNotNull(uploaded.t);
 			auto call = [&](int i) { unpack.SetTimerForTest(d.timers[i & 31]); return unpack.Unpack(VideoFrameEncoding::R210, false, nullptr, static_cast<size_t>(W) * 4, W, H, rgb.t, luma.t, false, uploaded.t); };
@@ -471,6 +476,9 @@ public:
 					Row(f, Measure(d, "VP_GpuRgbUnpack_R210_4k", W, H, n, gap != 0, gap ? 30 : 60, call, ufirst));
 		}
 		fprintf(f, "# END\n");
+		pl_gpu_finish(d.gpu);
+		pl_dispatch_destroy(&d.dispatch);   // passes cached against the planes go first
+		keepAlive.clear();
 		Logger::WriteMessage(("S-16a ladder written to " + csvPath + "\n").c_str());
 	}
 };
