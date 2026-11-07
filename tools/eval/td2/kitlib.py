@@ -86,13 +86,39 @@ def psnr(sse, n, peak=1023.0):
     return 10 * np.log10(peak ** 2 / max(sse / max(n, 1), 1e-9))
 
 
+class _RawFlows(ad.Flows):
+    """Flows whose raw 4 px-grid files can be preloaded (disk reads outside any timed region); the dense grid-up stays lazy."""
+
+    def __init__(self, d, h, w):
+        ad.Flows.__init__(self, d, h, w)
+        self.raw = {}
+
+    def pair(self, a, b):
+        k = (a, b)
+        if k not in self.cache:
+            arr = self.raw.get(k)
+            if arr is None:
+                arr = np.load(os.path.join(self.d, "flow_%06d_%06d.npy" % (a, b)))
+            self.cache[k] = vg.grid_up(arr, self.h, self.w)
+        return self.cache[k]
+
+
 class FlowSet:
     """dense flows for one clip from a vector directory; thin wrapper on available_detail.Flows."""
 
     def __init__(self, d, h, w, off=0):
         """off: absolute index of array frame 0 (flow files are named by absolute frame index)."""
-        self.f = ad.Flows(d, h, w); self.off = off
+        self.f = _RawFlows(d, h, w); self.off = off
         self.h, self.w = h, w
+
+    def preload(self, T):
+        """read every raw flow file the carry modes use (pairs (t, t-1) and (t-1, t), t < T) into memory, so no mode's timed
+        region contains a disk read (perframe reads none: the cost comparison must not charge carry for I/O)."""
+        for t in range(1, T):
+            for a, b in ((t, t - 1), (t - 1, t)):
+                k = (a + self.off, b + self.off)
+                if k not in self.f.raw and os.path.isfile(os.path.join(self.f.d, "flow_%06d_%06d.npy" % k)):
+                    self.f.raw[k] = np.load(os.path.join(self.f.d, "flow_%06d_%06d.npy" % k))
 
     def pair(self, a, b):
         return self.f.pair(a + self.off, b + self.off)

@@ -17,6 +17,7 @@ import math
 import os
 
 OFF_CONTOUR_MIN = 1.0       # per 1000 px: below this the off state has no contour banding to repair
+GRAIN_N_MIN = 0.05          # codes: below this the received tiles have no temporal grain to preserve
 OFF_BAND_MIN = 0.10         # codes (grain-free band vs clean): below this no banding either
 
 
@@ -88,8 +89,16 @@ def gate_rows(d, r, off):
         cells["grain"] = "untestable"
     else:
         dr, dl = 100 * (gr["rms"] / g0["rms"] - 1), gr["lag1"] - g0["lag1"]
-        g["grain"] = abs(dr) <= 2 and abs(dl) <= 0.02
-        cells["grain"] = "%+.1f%% %+.3f (rms %.3f, %d tiles) %s" % (dr, dl, gr["rms"], gr["tiles"], ok(g["grain"]))
+        if fin(g0.get("rms_n")) and g0["rms_n"] < GRAIN_N_MIN and fin(gr.get("rms_n")):
+            # the received tiles carry no temporal noise (rms_n ~ 0): the static-inclusive RMS is the staircase's own high-pass
+            # leakage, not grain. Not scored; printed. (A real-grain tile, rms_n >= GRAIN_N_MIN, is scored on the noise measure.)
+            g["grain"] = None
+            cells["grain"] = "NOT-GRAIN: no temporal noise in off tiles (rms_n %.3f); static-incl. %+.1f%% %+.3f" % (g0["rms_n"], dr, dl)
+        else:
+            if fin(g0.get("rms_n")) and fin(gr.get("rms_n")):
+                dr, dl = 100 * (gr["rms_n"] / g0["rms_n"] - 1), gr["lag1_n"] - g0["lag1_n"]
+            g["grain"] = abs(dr) <= 2 and abs(dl) <= 0.02
+            cells["grain"] = "%+.1f%% %+.3f (rms %.3f, %d tiles) %s" % (dr, dl, gr["rms"], gr["tiles"], ok(g["grain"]))
     gh = r["ghost"]
     so = sum(v["wrong_out"] for v in gh.values()); sf = sum(v["wrong_off"] for v in gh.values()); nv = sum(v["valid"] for v in gh.values())
     sb = sum(v["sign_bad"] for v in gh.values()); sn = sum(v["sign_n"] for v in gh.values())

@@ -112,19 +112,26 @@ def flat_tiles(ref_frames, tile=32, max_tiles=24, lo=0.0, hi=0.85, grad_max=1.0,
 
 
 def grain_stats(frames, tiles):
-    """RMS and lag-1 temporal correlation of the (x - G2(x)) residual on the tiles; frames (T,H,W)."""
+    """RMS and lag-1 temporal correlation of the (x - G2(x)) residual on the tiles; frames (T,H,W). rms_n / lag1_n: the same
+    after removing the per-pixel temporal mean (static staircase leakage excluded; the temporal-noise = grain measure)."""
     tl, t = tiles
     if not tl or len(frames) < 3:
         return dict(rms=float("nan"), lag1=float("nan"), tiles=0, untestable=True)
     res = np.stack([f - G(f, 2.0) for f in frames])
-    rms, lag = [], []
+    rms, lag, rms_n, lag_n = [], [], [], []
     for (y, x) in tl:
         r = res[:, y:y + t, x:x + t].reshape(len(frames), -1).astype(np.float64)
         rms.append(np.sqrt((r ** 2).mean()))
         a, b = r[:-1], r[1:]
         den = np.sqrt((a * a).sum() * (b * b).sum())
         lag.append(float((a * b).sum() / max(den, 1e-9)))
-    return dict(rms=float(np.mean(rms)), lag1=float(np.mean(lag)), tiles=len(tl))
+        # S-17d: the same on the residual with its temporal mean removed per pixel. A STATIC pattern (a quantisation staircase
+        # whose high-pass leaks into the G2 residual of a still tile) drops out; what is left is temporal noise = grain.
+        n = r - r.mean(0, keepdims=True)
+        rms_n.append(np.sqrt((n ** 2).mean()))
+        a, b = n[:-1], n[1:]
+        lag_n.append(float((a * b).sum() / max(np.sqrt((a * a).sum() * (b * b).sum()), 1e-9)))
+    return dict(rms=float(np.mean(rms)), lag1=float(np.mean(lag)), tiles=len(tl), rms_n=float(np.mean(rms_n)), lag1_n=float(np.mean(lag_n)))
 
 
 def ghost_share(m, o, valid_px, thr=12.0, c=None):

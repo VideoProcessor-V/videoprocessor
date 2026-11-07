@@ -11,6 +11,9 @@ Modes (run_stage0 `mode`):
   carry        anchor repair DELTA carried at band `band` ('b0' 1/4 res; 'b01' B0 + B1 at full res; 'full' unfiltered)
   carry_param  PARAMETER carry: guided-filter (a, b) fitted at the anchor (guide = low band, target = repaired low
                band), carried at 1/4 res, applied per frame to the CURRENT frame's low band
+  carry_fit    FIT carry (law 'rangefit' only): the anchor's fit PARAMETERS (smooth surface, support index, region mask on the
+               work grid) are warped along the trails; every frame re-evaluates them against its OWN received values (level
+               correction at the carried support, step re-measured) and projects into its OWN interval (S-17d)
 
 Pieces: anchor law (deband_stack.deband_vp, cv2 port, unit-checked), filter-then-clamp bound, band split B0/B1, delta
 carry along composed backward flows, validity (fwd-bwd + residual against the lit RECEIVED reference), per-frame
@@ -18,6 +21,8 @@ lighting layer (gain/offset, causal EMA longer than a mini-GOP, never clamped), 
 (out = S + delta + (C - S)), and the per-16 px state machine (EMPTY/FILLED/VALID/SUSPECT/INVALID) with hysteresis,
 rise-limited weights and one-frame falls.
 """
+import time
+
 import numpy as np
 
 import cv2
@@ -113,17 +118,32 @@ def anchor_bound(qp):
     return float(np.clip(2.0 + 0.08 * q10, 3.0, 12.0))
 
 
-def anchor_repair(Y, bound, thr=THR_SDR10, rad_mul=1.0, iters=1, cfg=None):
+def anchor_repair(Y, bound, thr=THR_SDR10, rad_mul=1.0, iters=1, cfg=None, params=None):
     """repair delta of an anchor: law, then clamp |delta| <= bound and to the 10-bit range. cfg.law 'rangefit' selects the
-    range-constrained law (rangefit.py); anything else is the S-17 fixed-ring law."""
+    range-constrained law (rangefit.py); anything else is the S-17 fixed-ring law. `params` (a dict) receives the fit
+    parameters of the rangefit law (carry_fit)."""
     lo, hi = bound if isinstance(bound, tuple) else (bound, bound)
     if cfg is not None and cfg.law == "rangefit":
         import rangefit
-        d0 = rangefit.rangefit_delta(Y, kappa=cfg.rf_kappa, qmax=cfg.rf_qmax, iters=cfg.rf_iters, pviol=cfg.rf_pviol)
+        S, P = rangefit.rangefit_fit(Y, kappa=cfg.rf_kappa, qmax=cfg.rf_qmax, curv=cfg.rf_curv)
+        d0 = rangefit.rangefit_apply(S, P["U"], P["q"], P["m1"], cfg.rf_qmax, cfg.rf_iters)
+        if params is not None:
+            params.update(P)
     else:
         d0 = deband_delta(Y, thr, rad_mul, iters)
     d = np.clip(d0, -lo, hi)
     return np.clip(Y + d, 0.0, 1023.0).astype(np.float32) - Y
+
+
+def carried_fit_delta(P, F, Ct, cfg):
+    """carry_fit: warp the stored fit parameters P along F (current -> anchor), re-evaluate against Ct, project."""
+    import rangefit
+    f0 = P["f0"]
+    S = G(Ct, 3.0)
+    Sd = cv2.resize(S, (P["U"].shape[1], P["U"].shape[0]), interpolation=cv2.INTER_AREA) if f0 > 1 else S
+    U, idx, m1 = (rangefit.warp_work(P[k], F, f0) for k in ("U", "idx", "m1"))
+    Ut, qt = rangefit.rangefit_reeval(Sd, U, P["q"], idx, m1)
+    return rangefit.rangefit_apply(S, Ut, qt, m1, cfg.rf_qmax, cfg.rf_iters)
 
 
 def rep_delta(slot, band, shape):
@@ -241,7 +261,8 @@ class Cfg:
     still_k, still_floor, still_cap = 2.5, 1.0, 4.0
     # ---- S-17c: law selection ('deband' = fixed ring, 'rangefit' = range-constrained reconstruction)
     law = "deband"
-    rf_kappa, rf_qmax, rf_iters, rf_pviol = 0.5, 4.0, 2, 0.10
+    rf_kappa, rf_qmax, rf_iters = 0.5, 4.0, 2
+    rf_curv = True                # S-17d: Richardson curvature correction of the ladder levels
 
 
 def cfg_from_spec(flags):
@@ -256,6 +277,8 @@ def cfg_from_spec(flags):
             c.rf_qmax = float(f[3:])
         elif f.startswith("rfi"):
             c.rf_iters = int(f[3:])
+        elif f in ("rfc0", "rfc1"):
+            c.rf_curv = f == "rfc1"
         elif f == "still":
             c.still = True
         elif f == "bandres":
@@ -275,6 +298,8 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
     """C (T,H,W) float32 received luma; flows FlowSet of the RECEIVED frames; atype string over {I,P,B} per frame
     (truth or detector output); qp list per frame (bounds). Returns (O float32 (T,H,W), telemetry dict)."""
     cfg = cfg or Cfg()
+    if mode == "carry_fit" and cfg.law != "rangefit":
+        raise ValueError("carry_fit needs the rangefit law")
     T, H, W = C.shape
     O = np.empty_like(C)
     gh, gw = H // BLK, W // BLK
@@ -286,7 +311,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
     wgt = np.zeros((gh, gw), np.float32)
     timer = np.zeros((gh, gw), np.int16)
     slots = {1: None, 2: None}
-    tel = dict(frames=[], mode=mode, band=band, cuts=[])
+    tel = dict(frames=[], mode=mode, band=band, cuts=[], t_fit=0.0, n_fit=0, t_eval=0.0, n_eval=0)
     Lstate = {"lt": None}
     cnt_trans = {}
 
@@ -303,7 +328,9 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             continue
         bound_lohi = cfg.bound.limits(qp[t] if qp else None, Ct)
         if mode == "perframe":
+            tf0 = time.perf_counter()
             O[t] = Ct + anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters, cfg)
+            tel["t_fit"] += time.perf_counter() - tf0; tel["n_fit"] += 1
             continue
         # ---- advance chains of live slots
         pb = pf = None
@@ -336,10 +363,16 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
         # ---- cut guard (valid share of the I/last slot chain too low)
         if ty in ("I", "P"):
             # ---- anchor: own repair, state updates (REFRESH at I, re-fill at P)
-            D = anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters, cfg)
+            tf0 = time.perf_counter()
+            fitp = {}
+            D = anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters, cfg, fitp if mode == "carry_fit" else None)
+            tel["t_fit"] += time.perf_counter() - tf0; tel["n_fit"] += 1
             S = G(Ct, S_DENOISE)
             slot = dict(idx=t, d=D, C=Ct, bound=bound_lohi)
-            if mode == "carry":
+            if mode == "carry_fit":
+                slot["P"] = fitp
+                Drep = D                      # the anchor outputs exactly its own law result (already inside bound and range)
+            elif mode == "carry":
                 slot["b0q"], slot["b1"] = split_bands(D)
                 Drep = np.clip(rep_delta(slot, band, (H, W)), -bound_lohi[0], bound_lohi[1])
             else:
@@ -477,7 +510,11 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
         delta = np.zeros((H, W), np.float32)
         for s, F in Fs.items():
             sl = slots[s]
-            if mode == "carry":
+            if mode == "carry_fit":
+                te0 = time.perf_counter()
+                d_ = carried_fit_delta(sl["P"], F, Ct, cfg)
+                tel["t_eval"] += time.perf_counter() - te0; tel["n_eval"] += 1
+            elif mode == "carry":
                 d_ = carried_delta(sl, F, band)
             else:
                 Fq = _flow_q(F, W, H)

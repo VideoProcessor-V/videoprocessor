@@ -68,7 +68,7 @@ def ratios(r, off):
 
 def law_key(spec):
     flags = spec.split("+")[1:]
-    return tuple(sorted(f for f in flags if f in LAW_FLAGS or f[:3] in ("rfk", "rfq", "rfp", "rfi") or f[:3] in ("rad", "thr") or f[:2] == "it"))
+    return tuple(sorted(f for f in flags if f in LAW_FLAGS or f[:3] in ("rfk", "rfq", "rfi", "rfc") or f[:3] in ("rad", "thr") or f[:2] == "it"))
 
 
 def perframe_of(d, spec):
@@ -153,8 +153,9 @@ def carry_gate(d, spec, off, rpf, rt_pf, spf_name):
     ra, rb = r["grain"], rpf["grain"]
     off_gr = off["grain"]
     if not (ra.get("untestable") or rb.get("untestable")) and fin(ra.get("rms")) and fin(rb.get("rms")) and fin(off_gr.get("rms")):
-        da, db = 100 * (ra["rms"] / off_gr["rms"] - 1), 100 * (rb["rms"] / off_gr["rms"] - 1)
-        la, lb = ra["lag1"] - off_gr["lag1"], rb["lag1"] - off_gr["lag1"]
+        k_, l_ = ("rms_n", "lag1_n") if fin(off_gr.get("rms_n")) and off_gr["rms_n"] >= s17b.GRAIN_N_MIN and fin(ra.get("rms_n")) and fin(rb.get("rms_n")) else ("rms", "lag1")
+        da, db = 100 * (ra[k_] / off_gr[k_] - 1), 100 * (rb[k_] / off_gr[k_] - 1)
+        la, lb = ra[l_] - off_gr[l_], rb[l_] - off_gr[l_]
         b = abs(da) <= abs(db) + 0.5 and abs(la) <= abs(lb) + 0.005
         parts.append("grain %+.1f%%/%+.3f vs %+.1f%%/%+.3f %s" % (da, la, db, lb, ok(b))); verd.append(b)
     a5, n5 = a5_ok(g)

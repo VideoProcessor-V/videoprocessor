@@ -11,7 +11,10 @@ The float master (grain-free, dither-free) is the clean truth; the coded input i
 (sigma 0 / 0.5 / 1 codes) + triangular +-1 LSB dither, rounded to 10-bit, a slow fade (gain 1 -> 0.92 over frames 36..66),
 x265 at 1.5 / 2.5 / 4.5 Mb/s (1080p) and 8 Mb/s (4K), keyint 30 (I at 0, 30, 60, 90: three I-step events).
 
-  python -I tools/eval/td2/ramp_fixture.py --out D:/codex/td2-study --grain 0.5 --rung r25 [--frames 96] [--keep-master]
+  python -I tools/eval/td2/ramp_fixture.py --out D:/codex/td2-study --grain 0.5 --rung r25 [--frames 96] [--keep-master] [--variant curved]
+The 'curved' variant (case id rc<grain>_<rung>) keeps the layout, panel names, fade and encode, but every panel is a CURVED
+gradient (curvature in codes per normalised panel coordinate, so 4K keeps the code range): dark0 quadratic ramp, dark1 radial
+vignette, dark2 hump; sky0 quadratic sky, sky1 radial glow, sky2 two-axis quadratic.
 Writes <out>/s17c/enc/<id>.mp4, <out>/s17c/data/<id>_coded.yuv and updates <out>/data/data_s17c.json (case carries clean+panels; pass it to run_kit --data).
 """
 import argparse
@@ -55,7 +58,31 @@ def panels(W, H):
     return out
 
 
-def base_field(W, H):
+def curved_field(W, H):
+    """curved variant of base_field: same layout, stripes and ranges, curved gradients (see module docstring)."""
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    sky_h = int(H * 0.55)
+    pw = W // 3
+    pan = np.minimum(xx // pw, 2).astype(np.int32)
+    u = (xx - pan * pw) / float(pw)                       # 0..1 across the panel
+    vs = yy / float(sky_h)                                # 0..1 down the sky
+    vd = (yy - sky_h) / float(H - sky_h)                  # 0..1 down the dark band
+    rho_s = np.hypot((u - 0.5) / 0.5, (sky_h - yy) / float(sky_h))      # glow centre at the bottom middle of the sky
+    rho_d = np.hypot((u - 0.5) / 0.5, (vd - 0.5) / 0.5)                 # vignette centre of the dark panel
+    sky = np.select([pan == 0, pan == 1], [SKY0 + 60.0 * (0.3 * vs + 0.7 * vs ** 2), SKY0 + 40.0 * rho_s ** 2],
+                    SKY0 + 45.0 * (vs ** 2 + 0.5 * u ** 2))
+    dark = np.select([pan == 0, pan == 1], [DARK0 + 40.0 * u ** 2, DARK0 + 24.0 * (1.0 - 0.5 * rho_d ** 2)],
+                     DARK0 + 20.0 * (1.0 - (2.0 * u - 1.0) ** 2))
+    f = np.where(yy < sky_h, sky, dark)
+    half = 10.0 / (1920.0 / W)
+    for b in (pw, 2 * pw):
+        f = np.where(np.abs(xx - b) < half, f + 120.0, f)
+    return f.astype(np.float32)
+
+
+def base_field(W, H, variant="ramp"):
+    if variant == "curved":
+        return curved_field(W, H)
     sc = 1920.0 / W
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
     sky_h = int(H * 0.55)
@@ -94,8 +121,8 @@ def master_frame(t, rng, base, grain):
     return np.clip(np.round(v + n + dith), 0, 1023).astype(np.uint16)
 
 
-def write_master(path, W, H, n, grain):
-    base = base_field(W, H)
+def write_master(path, W, H, n, grain, variant="ramp"):
+    base = base_field(W, H, variant)
     rng = np.random.default_rng(42)
     chroma = np.full((H // 2, W // 2), 512, np.uint16).tobytes()
     with open(path, "wb") as f:
@@ -130,24 +157,27 @@ def main(argv=None):
     ap.add_argument("--rung", required=True, choices=sorted(RUNGS))
     ap.add_argument("--frames", type=int, default=96)
     ap.add_argument("--keep-master", action="store_true")
+    ap.add_argument("--variant", default="ramp", choices=("ramp", "curved"))
     a = ap.parse_args(argv)
     W, H = dims(a.rung)
     n = a.frames
-    cid = "rg%02d_%s" % (int(round(a.grain * 10)), a.rung)
+    pre = "rg" if a.variant == "ramp" else "rc"
+    cid = "%s%02d_%s" % (pre, int(round(a.grain * 10)), a.rung)
     mdir = os.path.join(a.out, "s17c", "src")
     os.makedirs(mdir, exist_ok=True)
-    master = os.path.join(mdir, "rg%02d_%dp_master.yuv" % (int(round(a.grain * 10)), H))
+    master = os.path.join(mdir, "%s%02d_%dp_master.yuv" % (pre, int(round(a.grain * 10)), H))
     if not (os.path.isfile(master) and os.path.getsize(master) == W * H * 3 * n):
-        write_master(master, W, H, n, a.grain)
+        write_master(master, W, H, n, a.grain, a.variant)
     kbps = RUNGS[a.rung][1]
     mp4, csvp, dec = encode(cid, master, W, H, n, kbps, a.out)
     fpt, ct, refb, qp, bits = mc.truth(mp4, csvp, n)
     print(cid, "types agree", sum(1 for x, y in zip(fpt, ct) if x == y), "/", n, "I at", [i for i, t in enumerate(ct) if t == "I"], flush=True)
-    case = dict(id=cid, clip="rg%02d" % int(round(a.grain * 10)), tier=a.rung, content="S-17c ramp fixture (known slopes)", w=W, h=H,
+    case = dict(id=cid, clip="%s%02d" % (pre, int(round(a.grain * 10))), tier=a.rung,
+                content="S-17c ramp fixture (known slopes)" if a.variant == "ramp" else "S-17d curved-gradient fixture", w=W, h=H,
                 fps=FPS, frames=n, types=ct, ref_types=refb, ffprobe_types=fpt, qp=qp, bits=bits, kbps=kbps, keyint=KEY,
                 master=master.replace("\\", "/"), coded=dec.replace("\\", "/"), master_kind="synth", start_s=None,
                 grain_sigma=a.grain, fade=list(FADE),
-                clean=dict(kind="ramp", dark=list(DARK_SLOPES), sky=list(SKY_SLOPES), fade=list(FADE),
+                clean=dict(kind="ramp", variant=a.variant, dark=list(DARK_SLOPES), sky=list(SKY_SLOPES), fade=list(FADE),
                            panels={k: list(v) for k, v in panels(W, H).items()}))
     p = os.path.join(a.out, "data", "data_s17c.json")      # own file: the shared data.json belongs to the running study
     old = {x["id"]: x for x in json.load(open(p))["cases"]} if os.path.isfile(p) else {}

@@ -150,6 +150,7 @@ def main(argv=None):
     qp = (case.get("qp") or [None] * case["frames"])[f0:f1]
     vec = a.vec or os.path.join(kl.STUDY, "vec", a.case, "disref")
     fl = kl.FlowSet(vec, H, W, off=f0)
+    fl.preload(T)      # flow files read BEFORE any timed region (all modes)
     # the window must start on an I (closed GOP) so index t of the arrays equals frame f0 + t
     if a.anchors == "truth":
         atype = truth
@@ -173,7 +174,7 @@ def main(argv=None):
         if cc_.get("kind") == "ramp":
             import ramp_fixture as rf
             assert (list(rf.SKY_SLOPES), list(rf.DARK_SLOPES), list(rf.FADE)) == (cc_["sky"], cc_["dark"], cc_["fade"]), "fixture constants differ from the case"
-            bf = rf.base_field(W, H)
+            bf = rf.base_field(W, H, cc_.get("variant", "ramp"))
             clean = np.stack([rf.clean_frame(t, bf) for t in range(f0, f1)]).astype(np.float32)
             panels = {k: tuple(v) for k, v in cc_["panels"].items()}
         else:
@@ -191,6 +192,8 @@ def main(argv=None):
         t_law = time.time() - t0      # run_stage0 only (the cost gate must not include evaluate())
         r = evaluate(M, C, O, truth, fps, cls, tiles, I_idx, f0, dist, M_bm, C_bm, clean, panels)
         r["seconds"] = t_law
+        for k_ in ("t_fit", "n_fit", "t_eval", "n_eval"):
+            r[k_] = tel.get(k_)
         fr = [f for f in tel.get("frames", []) if f["type"] == "B"]
         r["gate_shares_B"] = {k: float(np.mean([f[k] for f in fr if k in f])) for k in ("fb_share", "still_share", "valid", "bandres_tol")
                               if any(k in f for f in fr)}

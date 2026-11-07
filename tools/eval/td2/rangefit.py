@@ -19,6 +19,15 @@ U - S; the caller adds it to the received frame, so the grain (C - S) is re-adde
   5. projection: U = clip(U, S - q/2, S + q/2); a few (<= iters) smooth+clip rounds. Regions whose q exceeds qmax are
      texture / structure: identity.
 Nothing is added that is not inside the received range: |U - S| <= q/2 <= qmax/2 by construction.
+
+S-17d additions:
+  curvature (C): the local-linear level at scale sigma is biased by (sigma^2 / 2) x Laplacian(z) on a curved gradient. The
+     bias is removed from the ladder by Richardson extrapolation between adjacent scales (U_s = z + beta s^2), capped at
+     CURV_CAP x qmax codes; no extra blur is computed.
+  carried fit (A): rangefit_fit returns the fit PARAMETERS (smooth surface U, step q, support index, region mask on the
+     work grid). rangefit_reeval re-evaluates a warped copy against the CURRENT frame (level correction at the carried
+     support scale, step q re-measured), rangefit_apply projects into that frame's own interval. rangefit_delta is
+     fit + apply, so anchors, per-frame and carried frames share one projection.
 """
 import numpy as np
 
@@ -31,8 +40,9 @@ JUMP_R = 3            # jump measure half-distance (px at 1080 rows, scaled)
 JUMP_EDGE = 1.5       # x QMAX: a jump above this is a real edge, not a quantisation step
 MAX_COMP, MIN_COMP = 12, 1500   # largest regions fitted; minimum seed area (px at 1080 rows)
 SAT_EPS = 0.08        # deviation growth per x1.5 ladder step below which the support has saturated
-PVIOL = 0.10          # tolerated range-violation probability of the support window
 DIL = 6               # edge influence radius (px at 1080 rows, scaled)
+CURV_RATIO = 8.0      # scale ratio of the Richardson pair
+CURV_CAP = 2.0        # x qmax: largest curvature bias correction applied to a ladder level (codes)
 
 
 def _blur_ds(x, sigma):
@@ -95,12 +105,6 @@ def local_linear(S, m, sigma):
         slope = cv2.resize(slope, (W, H), interpolation=cv2.INTER_LINEAR)
         sup = cv2.resize(sup, (W, H), interpolation=cv2.INTER_LINEAR)
     return a.astype(np.float32), slope.astype(np.float32), sup.astype(np.float32)
-
-
-def _grad_mag(x):
-    gx = cv2.Sobel(x, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REPLICATE) / 8.0
-    gy = cv2.Sobel(x, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REPLICATE) / 8.0
-    return np.sqrt(gx * gx + gy * gy)
 
 
 def region_mask(Y, S, rs):
@@ -191,7 +195,26 @@ def local_linear_regions(S, comps, sigma):
     return u, g, sup
 
 
-def _fit_core(Sd, m1d, kappa, qmin, pviol):
+def _curv_correct(levels, sig, cap):
+    """Richardson extrapolation of the ladder levels: U_s = z + beta s^2 (Gaussian local-linear bias on curved z). beta comes
+    from the pair (j, b) with the smallest b whose scale is >= CURV_RATIO x sigma_j (a wide pair keeps the difference well
+    above the staircase noise; a ratio of 1.5 amplified it), the top levels use the widest pair that still fits. The
+    correction is capped at +-cap codes."""
+    n = len(levels)
+    if n < 3:
+        return levels
+    s2 = [s * s for s in sig]
+    a_top = max([i for i in range(n - 1) if sig[i] * CURV_RATIO <= sig[-1]] or [0])
+    out = []
+    for j in range(n):
+        b = next((i for i in range(j + 1, n) if sig[i] >= CURV_RATIO * sig[j]), None)
+        a, b = (j, b) if b is not None else (a_top, n - 1)
+        beta = (levels[b] - levels[a]) / max(s2[b] - s2[a], 1e-6)
+        out.append((levels[j] - np.clip(beta * s2[j], -cap, cap)).astype(np.float32))
+    return out
+
+
+def _fit_core(Sd, m1d, kappa, qmin, curv_cap=None):
     """scale ladder, pass-1 effective step, pass-2 fit; everything in the work grid's own pixels."""
     Hd = Sd.shape[0]
     rs = Hd / 1080.0
@@ -203,11 +226,12 @@ def _fit_core(Sd, m1d, kappa, qmin, pviol):
         u, g, sup = local_linear_regions(Sd, comps, sg_)
         levels.append(np.where(sup > 0.05, u, Sd).astype(np.float32))
         slopes.append(np.where(sup > 0.05, g, 0.0).astype(np.float32))
+    if curv_cap:
+        levels = _curv_correct(levels, sig, curv_cap)
     # support and effective step from SATURATION of the deviation: rms(S - U_j) grows with the support while the fit still
     # removes structure and stalls once what is left is the received error itself (quantisation / coding error, white inside
     # the region). The first scale where the growth per ladder step drops below SAT_EPS is the support; sqrt(12) x that rms
     # is the effective step (uniform error model: a 1-code staircase gives 1, a +-1.5-code coded block error gives ~3).
-    area = np.maximum(_blur_ds(m1d, 16.0 * rs), 1e-3)
     n = len(levels)
     rms = []
     for j in range(n):
@@ -232,23 +256,36 @@ def _fit_core(Sd, m1d, kappa, qmin, pviol):
     return U, q, idx
 
 
-def rangefit_delta(Y, kappa=KAPPA, qmax=QMAX, iters=2, qmin=QMIN, pviol=PVIOL, debug=None):
-    """delta (float32, codes) = w * (U - S) with S = G(Y, 3). See the module docstring."""
+def _up(a, H, W):
+    return a if a.shape == (H, W) else cv2.resize(a, (W, H), interpolation=cv2.INTER_LINEAR)
+
+
+def rangefit_fit(Y, kappa=KAPPA, qmin=QMIN, qmax=QMAX, curv=True):
+    """the FIT of one frame: returns (S, P). S = G(Y, 3) (full res), P = the fit parameters on the work grid:
+    U smooth surface, q effective step, idx support index (ladder), m1 region mask, f0 work-grid factor, shape (H, W)."""
     Y = Y.astype(np.float32)
     H, W = Y.shape
     rs = H / 1080.0
     S = G(Y, 3.0)
     m1 = region_mask(Y, S, rs)
     f0 = max(1, int(round(H / WORK_ROWS)))
+    cap = CURV_CAP * qmax if curv else None
     if f0 > 1:
         sh = (W // f0, H // f0)
         Sd = cv2.resize(S, sh, interpolation=cv2.INTER_AREA)
         m1d = cv2.resize(m1, sh, interpolation=cv2.INTER_AREA)
-        Ud, qd, idd = _fit_core(Sd, m1d, kappa, qmin, pviol)
-        up = lambda a: cv2.resize(a, (W, H), interpolation=cv2.INTER_LINEAR)
-        U, q, idx = up(Ud), up(qd), up(idd)
     else:
-        U, q, idx = _fit_core(S, m1, kappa, qmin, pviol)
+        Sd, m1d = S, m1
+    Ud, qd, idd = _fit_core(Sd, m1d, kappa, qmin, cap)
+    return S, dict(U=Ud, q=qd, idx=idd, m1=m1d, f0=f0, shape=(H, W))
+
+
+def rangefit_apply(S, U, q, m1, qmax=QMAX, iters=2, debug=None):
+    """projection into THIS frame's interval: U, q, m1 (work grid or full res) -> delta (float32, codes) = w (V - S),
+    V = U clipped to [S - h, S + h], h = min(q, qmax) / 2, S the frame's own G(Y, 3)."""
+    H, W = S.shape
+    rs = H / 1080.0
+    U, q, m1 = _up(U, H, W), _up(q, H, W), _up(m1, H, W)
     h = np.minimum(0.5 * q, 0.5 * qmax)          # the range never exceeds qmax/2
     V = np.clip(U, S - h, S + h)
     for _ in range(max(0, int(iters) - 1)):
@@ -258,22 +295,45 @@ def rangefit_delta(Y, kappa=KAPPA, qmax=QMAX, iters=2, qmin=QMIN, pviol=PVIOL, d
     w = G(w.astype(np.float32), 3.0 * rs)
     d = np.clip(w * (V - S), -0.5 * qmax, 0.5 * qmax).astype(np.float32)
     if debug is not None:
-        debug.update(q=q, w=w, idx=idx, S=S, U=V, Uraw=U)
+        debug.update(q=q, w=w, S=S, U=V, Uraw=U)
     return d
 
 
-def consistent_fit(levels, slopes, sigmas, S, q, h, kappa, pviol, rs, mb):
-    """smoothest field inside the received range: the support is the LARGEST ladder scale whose unclipped fit violates the
-    range |U - S| <= h on at most pviol of its own support window (a probability, not a length), but never below the
-    step-width floor kappa * q / slope."""
-    n = len(levels)
-    jf = _floor_idx(slopes, sigmas, q, kappa, S.shape)
-    alive = np.ones(S.shape, bool)
-    jc = np.zeros(S.shape, np.float32)
-    for j in range(n):
-        v = (np.abs(levels[j] - S) > h).astype(np.float32)
-        alive &= _blur_ds(v, sigmas[j]) <= pviol
-        jc = np.where(alive, np.float32(j), jc)
-    return _lerp_levels(levels, np.maximum(jc, jf), rs)
+def warp_work(a, F, f0):
+    """work-grid array `a` sampled along the full-res flow F (resized to the work grid; displacement in work px)."""
+    hd, wd = a.shape
+    Fw = cv2.resize(F, (wd, hd), interpolation=cv2.INTER_AREA) / float(f0)
+    xx, yy = np.meshgrid(np.arange(wd, dtype=np.float32), np.arange(hd, dtype=np.float32))
+    return cv2.remap(a, xx + Fw[..., 0], yy + Fw[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
+def rangefit_reeval(Sd, U, q, idx, m1, qmin=QMIN):
+    """re-evaluate a (warped) fit against the current frame's work-grid layer Sd: U_t = U + L with L the validity-weighted
+    smooth of (Sd - U) at the carried support scale (level / lighting correction at scales above the steps), and the
+    step q re-measured from rms(Sd - U_t) at that scale. Returns (U_t, q_t)."""
+    Hd = Sd.shape[0]
+    rs = Hd / 1080.0
+    sig = ladder(Hd)
+    wv = (m1 > 0.5).astype(np.float32)
+    r = (Sd - U).astype(np.float32)
+    L = np.zeros(Sd.shape, np.float32)
+    wl = []
+    for j in range(len(sig)):
+        a = np.maximum(0.0, 1.0 - np.abs(idx - j)).astype(np.float32)
+        if a.max() < 1e-3:
+            continue
+        wl.append((j, a))
+        L += a * (_blur_ds(r * wv, sig[j]) / np.maximum(_blur_ds(wv, sig[j]), 1e-3))
+    Ut = U + L
+    r2 = ((Sd - Ut) ** 2 * wv).astype(np.float32)
+    rr = np.zeros(Sd.shape, np.float32)
+    for j, a in wl:
+        wnd = max(2.0 * sig[j], 8.0 * rs)
+        rr += a * np.sqrt(np.maximum(_blur_ds(r2, wnd) / np.maximum(_blur_ds(wv, wnd), 1e-3), 0))
+    return Ut.astype(np.float32), np.clip(np.sqrt(12.0) * rr, qmin, None).astype(np.float32)
+
+
+def rangefit_delta(Y, kappa=KAPPA, qmax=QMAX, iters=2, qmin=QMIN, curv=True, debug=None):
+    """delta (float32, codes) = w * (V - S) with S = G(Y, 3). See the module docstring."""
+    S, P = rangefit_fit(Y, kappa, qmin, qmax, curv)
+    return rangefit_apply(S, P["U"], P["q"], P["m1"], qmax, iters, debug)
