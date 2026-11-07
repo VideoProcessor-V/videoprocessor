@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -243,9 +244,11 @@ if (g.x < w && g.y < h) {
 
 	// pl_tex_create under SEH: the C0000005 seen at the 2nd rung is reported with the faulting module and
 	// address instead of taking the test host down. No C++ objects with destructors in these functions.
-	struct SehInfo { DWORD code = 0; void* addr = nullptr; ULONG_PTR rw = 0, target = 0; };
+	struct SehInfo { DWORD code = 0; void* addr = nullptr; ULONG_PTR rw = 0, target = 0; void* frames[16] = {}; USHORT nframes = 0; };
+	inline std::string& FaultPath() { static std::string p; return p; }
 	inline int SehFilter(EXCEPTION_POINTERS* ep, SehInfo* out)
 	{
+		out->nframes = RtlCaptureStackBackTrace(0, 16, out->frames, nullptr);   // the filter runs on top of the faulting stack
 		out->code = ep->ExceptionRecord->ExceptionCode;
 		out->addr = ep->ExceptionRecord->ExceptionAddress;
 		if (ep->ExceptionRecord->NumberParameters >= 2)
@@ -260,17 +263,31 @@ if (g.x < w && g.y < h) {
 		__try { return pl_tex_create(gpu, params); }
 		__except (SehFilter(GetExceptionInformation(), info)) { *faulted = true; return nullptr; }
 	}
+	// "module.dll+0xRVA" for an address (basename only, so ASLR-independent).
+	inline std::string ModRva(const void* addr)
+	{
+		char path[MAX_PATH] = "?";
+		HMODULE hm = nullptr;
+		unsigned long long rva = 0;
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCSTR>(addr), &hm) && hm)
+		{
+			GetModuleFileNameA(hm, path, MAX_PATH);
+			rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hm);
+		}
+		const char* base = strrchr(path, '\\');
+		char buf[MAX_PATH + 48];
+		_snprintf_s(buf, sizeof(buf), _TRUNCATE, "%s+0x%llx", base ? base + 1 : path, rva);
+		return buf;
+	}
 	inline std::string DescribeFault(const SehInfo& e)
 	{
-		char mod[MAX_PATH] = "?";
-		HMODULE hm = nullptr;
-		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-			reinterpret_cast<LPCSTR>(e.addr), &hm) && hm)
-			GetModuleFileNameA(hm, mod, MAX_PATH);
-		char buf[MAX_PATH + 160];
-		_snprintf_s(buf, sizeof(buf), _TRUNCATE, "SEH %08lX at %p in %s (rw=%llu target=%p)", e.code, e.addr, mod,
+		char buf[96];
+		_snprintf_s(buf, sizeof(buf), _TRUNCATE, "SEH %08lX rw=%llu target=%p at ", e.code,
 			static_cast<unsigned long long>(e.rw), reinterpret_cast<void*>(e.target));
-		return buf;
+		std::string out = buf + ModRva(e.addr) + " stack:";
+		for (USHORT i = 0; i < e.nframes; ++i) out += " " + ModRva(e.frames[i]);
+		return out;
 	}
 
 	inline pl_tex MakeTex(Dev& d, const char* fmtName, int w, int h, bool noise, int comps)
@@ -301,10 +318,16 @@ if (g.x < w && g.y < h) {
 			const std::string what = DescribeFault(info) + " in pl_tex_create(" + fmtName + " " + std::to_string(w) + "x" + std::to_string(h) + ")";
 			Trace("%s\n", what.c_str());
 			Logger::WriteMessage((what + "\n").c_str());
+			if (!FaultPath().empty())
+			{
+				FILE* ff = nullptr;
+				fopen_s(&ff, FaultPath().c_str(), "w");
+				if (ff) { fprintf(ff, "%s\n", what.c_str()); fclose(ff); }
+			}
 			Assert::Fail(std::wstring(what.begin(), what.end()).c_str());
 		}
 		Assert::IsNotNull(t, L"texture create");
-		Trace("MakeTex ok %p\n", static_cast<void*>(t));
+		Trace("MakeTex ok %p\n", static_cast<const void*>(t));
 		return t;
 	}
 
@@ -459,6 +482,7 @@ public:
 				csvPath = std::string(tmp) + "S16a-insitu.csv";
 			}
 		}
+		FaultPath() = csvPath + ".fault.txt";
 		if (Env("VP_S16A_TRACE") == "1")
 		{
 			FILE* tf = nullptr;
