@@ -9,15 +9,22 @@
 // reports its record. Stand-ins for what the renderer supplies in production, both deliberately simple: a scene-cut / black detector
 // (the monitor's cuts and blanks) and a debounced letterbox detector (Bill's active-picture rectangle).
 //
-// CALIBRATION DUMP: VP_SOURCE_ID_CAL_DUMP=<dir> writes <dir>\<reel id>.csv, one row per evaluation x axis x tested candidate:
+// CALIBRATION DUMP (v3; contract D:\codex\vp-handover\sid\cal-dump-v3-contract.md): VP_SOURCE_ID_CAL_DUMP=<dir> writes <dir>\<reel id>.csv,
+// one row per evaluation x axis x tested candidate, 27 columns (the 21 of v2, then the six of v3):
 //   reel_id,title,eval_seq,time_s,axis,N,n,class,T,stage,best_kernel,kernel_margin,lines_passed,lines,power_seen,floor_codes,
-//   truth_n,bit_depth,truth_kernel,truth_sharpen,shot_id
+//   truth_n,bit_depth,truth_kernel,truth_sharpen,shot_id,T_ev,informative,master,has_truth,truth_n1,cut_id
 // class = K8 | K16 | Rational | Generic (ClassifyLatent of n over N); T = the trimmed-mean statistic of `stage` (coarse | exact);
 // n and truth_n are in the SAME reference (the active-area axis the estimator measures: truth_n = reels.json truth_n x N / raster
 // size, 0 = native); lines_passed = the line gate's informative lines (exact stage only, else 0); power_seen = the power probe saw its
 // injection; floor_codes = the dof-normalised rounding floor handed to the evidence stage; shot_id = the reel truth's shot index
 // (the master's shot boundaries mapped through the segment, segment index x 10000 + shots before the frame), else this file's own cut
 // count. The truth comes from reels.json (VP_SOURCE_ID_REELS, the harness's own variable); without it the truth columns are 0 / empty.
+// v3 columns: T_ev = the statistic ChainEvidence::Judge feeds the LLR (trimmed mean over the gated AND unmasked lines; EMPTY when the
+// candidate was not judged: coarse rows, gate failure, mixed), while T keeps its v2 meaning for diagnostics; informative = 1 when the
+// estimator would use the candidate (judged, enough gated lines, not clustered away); master = the reel's footage id (reels.json
+// `master`), quoted; has_truth = 1 when the row has segment truth for this axis; truth_n1 = the intermediate latent of a double-scaled
+// reel (reels.json `double.n1`, same reference as truth_n), 0 if none; cut_id = the estimator's own detected shot id (shot_id stays the
+// reel truth's).
 // CPU only; the unit test below feeds a few synthetic frames through the seam and reads the dump back.
 #include "pch.h"
 #include "CppUnitTest.h"
@@ -52,6 +59,7 @@ namespace Tests
 		{
 			int idx = 0, start = 0, frames = 0, bits = 10, srcA = 0;
 			int truthN[2] = { 0, 0 };   // raster-referenced original size per axis
+			int n1[2] = { 0, 0 };       // raster-referenced intermediate size of a double-scaled segment (0 = none)
 			std::string kernel;         // "" = native / none
 			double sharpen = 0.0;
 		};
@@ -135,6 +143,16 @@ namespace Tests
 						{
 							s.truthN[0] = tn->Int("x");
 							s.truthN[1] = tn->Int("y");
+						}
+						const RealClip::Json* dbl = g.Find("double");
+						if (dbl && dbl->type == RealClip::Json::Object)
+						{
+							const RealClip::Json* n1 = dbl->Find("n1");
+							if (n1 && n1->type == RealClip::Json::Object)
+							{
+								s.n1[0] = n1->Int("x");
+								s.n1[1] = n1->Int("y");
+							}
 						}
 						const RealClip::Json* k = g.Find("kernel");
 						if (k && k->type == RealClip::Json::Object)
@@ -230,6 +248,9 @@ namespace Tests
 				long truthN = 0;
 				if (seg && rasterDim > 0 && seg->truthN[a] > 0 && seg->truthN[a] != rasterDim)
 					truthN = std::lround(static_cast<double>(seg->truthN[a]) * ax.N / rasterDim);   // active-area reference; 0 = native
+				long truthN1 = 0;   // the intermediate latent of a double-scaled reel, in the same (active-area) reference as truth_n
+				if (seg && rasterDim > 0 && seg->n1[a] > 0)
+					truthN1 = std::lround(static_cast<double>(seg->n1[a]) * ax.N / rasterDim);
 				for (const C::CandidateDetail& cd : ax.cands)
 				{
 					const int cls = C::ClassifyLatent(cd.n, ax.N);
@@ -239,7 +260,9 @@ namespace Tests
 						<< CsvText(cd.kernel >= 0 ? std::string(C::Kernel(cd.kernel).name) : std::string()) << ',' << Num(cd.kernelMargin) << ','
 						<< cd.linesGated << ',' << ax.lines << ',' << (ax.probeSeen ? 1 : 0) << ',' << Num(ax.floorCodes) << ',' << truthN << ','
 						<< (seg ? seg->bits : (d.stepCodes == 4 ? 8 : 10)) << ',' << CsvText(seg ? seg->kernel : std::string()) << ','
-						<< Num(seg ? seg->sharpen : 0.0) << ',' << ShotId(r, d.seq) << '\n';
+						<< Num(seg ? seg->sharpen : 0.0) << ',' << ShotId(r, d.seq) << ','
+						<< (cd.evJudged ? Num(cd.evStat) : std::string()) << ',' << (cd.informative && cd.evJudged ? 1 : 0) << ','
+						<< CsvText(r.cur.master) << ',' << (seg && seg->truthN[a] > 0 ? 1 : 0) << ',' << truthN1 << ',' << d.shotId << '\n';
 				}
 			}
 		}
@@ -293,7 +316,7 @@ namespace Tests
 				{
 					r.calOpen = true;
 					r.cal << "reel_id,title,eval_seq,time_s,axis,N,n,class,T,stage,best_kernel,kernel_margin,lines_passed,lines,power_seen,floor_codes,"
-						"truth_n,bit_depth,truth_kernel,truth_sharpen,shot_id\n";
+						"truth_n,bit_depth,truth_kernel,truth_sharpen,shot_id,T_ev,informative,master,has_truth,truth_n1,cut_id\n";
 				}
 			}
 		}
@@ -646,13 +669,67 @@ namespace Tests
 			std::string header, line;
 			std::getline(in, header);
 			Assert::AreEqual(std::string("reel_id,title,eval_seq,time_s,axis,N,n,class,T,stage,best_kernel,kernel_margin,lines_passed,lines,power_seen,"
-				"floor_codes,truth_n,bit_depth,truth_kernel,truth_sharpen,shot_id"), header);
-			int rows = 0;
+				"floor_codes,truth_n,bit_depth,truth_kernel,truth_sharpen,shot_id,T_ev,informative,master,has_truth,truth_n1,cut_id"), header);
+			// A CSV row split that honours the quoted fields (reel_id, title, best_kernel, truth_kernel, master).
+			auto fields = [](const std::string& l) {
+				std::vector<std::string> out;
+				std::string cur;
+				bool quoted = false;
+				for (size_t i = 0; i < l.size(); ++i)
+				{
+					const char ch = l[i];
+					if (quoted)
+					{
+						if (ch == '"')
+						{
+							if (i + 1 < l.size() && l[i + 1] == '"')
+							{
+								cur += '"';
+								++i;
+							}
+							else
+								quoted = false;
+						}
+						else
+							cur += ch;
+					}
+					else if (ch == '"')
+						quoted = true;
+					else if (ch == ',')
+					{
+						out.push_back(cur);
+						cur.clear();
+					}
+					else
+						cur += ch;
+				}
+				out.push_back(cur);
+				return out;
+			};
+			Assert::AreEqual<size_t>(27, fields(header).size(), L"dump v3: 21 v2 columns + 6");
+			int rows = 0, judged = 0;
 			while (std::getline(in, line))
 				if (!line.empty())
+				{
 					++rows;
+					const std::vector<std::string> f = fields(line);
+					Assert::AreEqual<size_t>(27, f.size(), L"every row has all 27 columns");
+					if (f[9] == "coarse")
+						Assert::AreEqual(std::string(), f[21], L"T_ev is empty for a candidate that was not judged (coarse rows)");
+					Assert::IsTrue(f[22] == "0" || f[22] == "1", L"informative is a flag");
+					if (f[22] == "1")
+					{
+						Assert::IsFalse(f[21].empty(), L"an informative row has its judged statistic");
+						++judged;
+					}
+					Assert::AreEqual(std::string(), f[23], L"no reels.json: the master is empty (quoted)");
+					Assert::AreEqual(std::string("0"), f[24], L"no reels.json: no truth");
+					Assert::AreEqual(std::string("0"), f[25], L"no double-scale truth");
+					Assert::IsFalse(f[26].empty(), L"cut_id is the estimator's own shot id");
+				}
 			in.close();
 			Assert::IsTrue(rows > 0, L"one row per evaluation x axis x tested candidate");
+			(void)judged;
 			DeleteFileA(file.c_str());
 			RemoveDirectoryA(dir.c_str());
 		}
