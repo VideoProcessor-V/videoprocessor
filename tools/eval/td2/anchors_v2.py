@@ -82,6 +82,7 @@ class FrameInfo:
         gy = cv2.Sobel(self.L2, cv2.CV_32F, 0, 1, ksize=3) / 8.0
         self.g = _bmean(np.sqrt(gx * gx + gy * gy))
         self.flat = self.g < 1.5
+        self.valid = np.ones_like(self.flat)     # blocks not excluded as overlay (set by the v3 extractor before use)
 
 
 def _fold_excess(prof, cnt):
@@ -99,10 +100,10 @@ def _fold_excess(prof, cnt):
 def abs_features(fi):
     x = fi.x
     h, w = x.shape
-    flat = fi.flat
+    flat = fi.flat & fi.valid
     nflat = int(flat.sum())
     out = {}
-    out["Eall"] = float(np.log(_trim(fi.e) + 0.05))
+    out["Eall"] = float(np.log(_trim(fi.e[fi.valid]) + 0.05)) if fi.valid.any() else np.nan
     out["Eflat"] = float(np.median(np.log(fi.e[flat] + 0.05))) if nflat >= 20 else np.nan
     # blockiness at the grid phase (flat pixels only, abs steps clipped so real edges do not dominate)
     fpx = np.kron(flat.astype(np.uint8), np.ones((BS, BS), np.uint8)).astype(bool)
@@ -143,13 +144,16 @@ def pair_features(a, b, k):
     d = np.abs(a.x - b.x)
     r = {}
     bm = _blk(d).max(axis=(1, 3))
-    r["copy"] = float((bm <= 1.0).mean())
-    r["mad"] = float(np.log(_trim(_bmean(d)) + 1e-3))
+    v = a.valid & b.valid
+    if not v.any():
+        v = np.ones_like(v)
+    r["copy"] = float((bm <= 1.0)[v].mean())
+    r["mad"] = float(np.log(_trim(_bmean(d)[v]) + 1e-3))
     lp = _bmean(np.abs(a.L2 - b.L2))
     match = lp < 1.5
-    r["msh"] = float(match.mean())
+    r["msh"] = float(match[v].mean())
     # re-coded blocks only: exact-copy (skip) blocks carry a zero step by construction and would pin the median at 0
-    sel = match & (bm > 1.0) & (a.e > 0.05) & (b.e > 0.05)
+    sel = match & (bm > 1.0) & (a.e > 0.05) & (b.e > 0.05) & v
     r["dE"] = float(np.median(np.log(a.e[sel] + 0.05) - np.log(b.e[sel] + 0.05))) if sel.sum() >= 0.02 * sel.size else np.nan
     r["nsel"] = float(sel.mean())
     if k == 1:

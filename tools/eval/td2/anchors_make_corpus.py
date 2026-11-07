@@ -26,7 +26,9 @@ CLIPS = {
     "yacht": ("yacht_1080p_master.yuv", 1920, 1080, 30.0, 120, 60),
     "jockey": ("jockey_1080p_master.yuv", 1920, 1080, 30.0, 120, 60),
     "shake": ("shake_1080p_master.yuv", 1920, 1080, 30.0, 75, 60),
+    "bos4k": ("bos_2160p_master.yuv", 3840, 2160, 30.0, 96, 60),
 }
+JOBS3 = [("bos4k", "x264", 8000), ("bos4k", "av1", 8000)]
 JOBS = [("bos", "x264", 2500), ("bos", "x264", 4500), ("tosdark", "x264", 2500), ("yacht", "x264", 2500),
         ("jockey", "x264", 2500), ("shake", "x264", 2500),
         ("bos", "av1", 2500), ("bos", "av1", 4500), ("tosdark", "av1", 2500), ("yacht", "av1", 2500),
@@ -144,13 +146,13 @@ def main(argv=None):
     a = ap.parse_args(argv)
     only = [s for s in a.only.split(",") if s]
     cases = []
-    for clip, codec, kbps in JOBS:
+    for clip, codec, kbps in (JOBS3 if os.environ.get("TD2_JOBS") == "3" else JOBS):
         cid = "%s_%s_r%d" % (clip, codec, kbps // 100)
         if only and cid not in only:
             continue
         cases.append(make(clip, codec, kbps, a.out))
-        json.dump(dict(cases=cases), open(os.path.join(a.out, "cases.json"), "w"))
-    json.dump(dict(cases=cases), open(os.path.join(a.out, "cases.json"), "w"))
+        json.dump(dict(cases=cases), open(os.path.join(a.out, "cases3_native.json" if os.environ.get("TD2_JOBS") == "3" else "cases.json"), "w"))
+    json.dump(dict(cases=cases), open(os.path.join(a.out, "cases3_native.json" if os.environ.get("TD2_JOBS") == "3" else "cases.json"), "w"))
     print("ENCODES DONE")
     return 0
 
