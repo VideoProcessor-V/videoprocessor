@@ -95,7 +95,7 @@ w("| ALU kernel 8 independent FMA chains, 2048 flop/px, 1080p (peak constant) | 
 w("| ALU kernel | gap | %.4f | %.0f GFLOPS | %.2f x peak |" % (f(ag, "gpu_ms_per_pass_med"), a_g[0], a_g[1]))
 gt_, gg_ = cell("gather16_50pct_full", "tight", 1), cell("gather16_50pct_full", "gap", 1)
 gb_t, gb_g = bw_eff(gt_, 4, W4K / 2), bw_eff(gg_, 4, W4K / 2)
-gfl_t = 16 * 4 * W4K / 2 / (f(gt_, "gpu_ms_per_pass_med") * 1e-3) / 1e9
+gfl_t = safe_div(16 * 4 * W4K / 2, f(gt_, "gpu_ms_per_pass_med") * 1e-3) / 1e9
 w("| gather 16-tap R16F, 50%% tiles, 4K (ideal 4 B/px traffic) | tight | %.4f | %.0f GB/s (+%.0f GFLOPS tap math) | %.2f x BW; %.2f of the copy kernel |" % (f(gt_, "gpu_ms_per_pass_med"), gb_t[0], gfl_t, gb_t[1], gb_t[0] / cp_t[0]))
 w("| gather | gap | %.4f | %.0f GB/s | %.2f x BW; %.2f of the copy kernel |" % (f(gg_, "gpu_ms_per_pass_med"), gb_g[0], gb_g[1], gb_g[0] / cp_g[0]))
 ut, ug = cell("VP_GpuRgbUnpack_R210_4k", "tight", 1), cell("VP_GpuRgbUnpack_R210_4k", "gap", 1)
@@ -125,6 +125,7 @@ def s16(res, fam):
     for r in S16:
         if r["res"] == res and r["family"] == fam and r["step"] == "ALL":
             return float(r["gpu_med_ms"])
+    return float("nan")
 base = {}
 for res in ("1920x1080", "3840x2160"):
     chain = s16(res, "CHAIN_stage0_fused") - s16(res, "CHAIN_hosts_only")

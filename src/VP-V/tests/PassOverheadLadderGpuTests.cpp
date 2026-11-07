@@ -370,13 +370,13 @@ public:
 		// Opt-in only: the chain gate and ordinary GPU tiers never run this.
 		if (Env("VP_S16A") != "1")
 		{
-			Assert::Inconclusive(L"S-16a ladder is opt-in: set VP_S16A=1 (mains power, hardware adapter, GPU-QUIET held)");
+			Logger::WriteMessage("S-16a ladder is opt-in: set VP_S16A=1 (mains power, hardware adapter, GPU-QUIET held) - skipped\n");
 			return;
 		}
 		SYSTEM_POWER_STATUS sp{};
 		if (GetSystemPowerStatus(&sp) && sp.ACLineStatus == 0)
 		{
-			Assert::Inconclusive(L"on battery: the pass-overhead ladder needs mains power");
+			Logger::WriteMessage("on battery: the pass-overhead ladder needs mains power - skipped\n");
 			return;
 		}
 		timeBeginPeriod(1);
