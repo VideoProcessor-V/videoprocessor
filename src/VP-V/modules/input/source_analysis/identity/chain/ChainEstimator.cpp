@@ -89,6 +89,9 @@ namespace SourceIdentity
 			double classicalRatio[2] = { 1.0, 1.0 };
 			uint64_t streamKey = 0;
 			bool haveStreamKey = false;
+			bool haveResetClock = false;       // NoteDiscontinuity saw a frame: the reset record's sequence and time
+			uint64_t resetSeq = 0;
+			int64_t resetTimeUs = 0;
 
 			// ---- lock free flags and counters ---------------------------------------------------------------------------
 			std::atomic<int> modeA{ 0 };
@@ -99,6 +102,7 @@ namespace SourceIdentity
 			std::atomic<bool> wantFrames{ false };
 			std::atomic<bool> latchedPower{ false };
 			std::atomic<bool> paused{ false };
+			EvaluationObserver observer;   // set before the estimator runs
 			std::atomic<double> nextDueMs{ 0.0 };
 			std::atomic<double> intervalMs{ 1000.0 };
 			std::atomic<uint64_t> streamKeyA{ 0 };
@@ -376,6 +380,12 @@ namespace SourceIdentity
 				{
 					std::lock_guard<std::mutex> lk(m);
 					++gen;
+					haveResetClock = !clock.empty();
+					if (haveResetClock)
+					{
+						resetSeq = clock.back().seq;
+						resetTimeUs = static_cast<int64_t>(std::llround(clock.back().seconds * 1e6));
+					}
 					outstanding.fetch_sub(static_cast<int>(jobs.size()), std::memory_order_acq_rel);
 					jobs.clear();
 					events.clear();
@@ -553,18 +563,39 @@ namespace SourceIdentity
 					if (gen != g)
 						return;   // a discontinuity during the copy: this frame belongs to the old source
 					uint32_t flags = 0;
+					int32_t cuts = 0;
+					bool haveEventSeq = false;
+					uint64_t newestEventSeq = 0;
 					for (size_t i = 0; i < events.size();)
 					{
 						if (events[i].seq <= v.seq)
 						{
-							flags |= events[i].kind == static_cast<int>(EstimatorEvent::Cut) ? kEvCut :
-								(events[i].kind == static_cast<int>(EstimatorEvent::Blank) ? kEvBlank : kEvFade);
+							if (events[i].kind == static_cast<int>(EstimatorEvent::Cut))
+							{
+								flags |= kEvCut;
+								++cuts;   // each cut is a shot (the latch contract)
+							}
+							else
+								flags |= events[i].kind == static_cast<int>(EstimatorEvent::Blank) ? kEvBlank : kEvFade;
+							if (!haveEventSeq || events[i].seq > newestEventSeq)
+							{
+								haveEventSeq = true;
+								newestEventSeq = events[i].seq;
+							}
 							events.erase(events.begin() + static_cast<std::ptrdiff_t>(i));
 						}
 						else
 							++i;
 					}
 					snap->flags = flags;
+					snap->cuts = cuts;
+					if (haveEventSeq)
+					{
+						double eventSeconds = 0.0;
+						LineRect eventRect;
+						if (ResolveClock(newestEventSeq, eventSeconds, eventRect))
+							snap->eventTimeUs = static_cast<int64_t>(std::llround(eventSeconds * 1e6));
+					}
 					job.snap = snap;
 					while (static_cast<int>(jobs.size()) >= cfg.queueDepth)
 					{
@@ -756,7 +787,7 @@ namespace SourceIdentity
 				rec.streamKey = streamKeyA.load(std::memory_order_acquire);
 				rec.evalSeq = seq;
 				rec.evalTimeUs = timeUs;
-				rec.maxAgeUs = static_cast<int64_t>(std::llround(2.0 * intervalSec * 1e6));
+				rec.maxAgeUs = Geometry::MaxAgeUs(static_cast<int64_t>(std::llround(intervalSec * 1e6)));
 				rec.geometryGen = geometryGen;
 				rec.appliedGen = appliedGen;
 				rec.discontinuities = static_cast<uint32_t>(discontinuities);
@@ -810,7 +841,20 @@ namespace SourceIdentity
 				if (haveEvaluated)
 				{
 					const GovernorPlan plan = gov.Plan(false);
-					held.Publish(MakeRecord(out, lastSeq, lastTimeUs, lastActive, 0.0, plan.intervalSec));
+					// evalSeq >= the era's first sequence: the newest frame the monitor had announced when the discontinuity came.
+					uint64_t seq = lastSeq;
+					int64_t timeUs = lastTimeUs;
+					{
+						std::lock_guard<std::mutex> lk(m);
+						if (haveResetClock && resetSeq >= seq)
+						{
+							seq = resetSeq;
+							timeUs = resetTimeUs;
+						}
+					}
+					lastSeq = seq;
+					lastTimeUs = timeUs;
+					held.Publish(MakeRecord(out, seq, timeUs, lastActive, 0.0, plan.intervalSec));
 				}
 				log.OnDiscontinuity(lastTimeUs, cause);
 				std::lock_guard<std::mutex> lk(statusMutex);
@@ -903,8 +947,8 @@ namespace SourceIdentity
 					proposer[0].Reset();
 					proposer[1].Reset();
 				}
-				if ((flags & kEvCut) != 0u)
-					++shotId;
+				const int cutsNow = s.cuts > 0 ? s.cuts : ((flags & kEvCut) != 0u ? 1 : 0);
+				shotId += static_cast<uint32_t>(cutsNow);
 				const bool latchedMode = latchedPower.load(std::memory_order_acquire);
 				const int step = cfg.outputStepOverride > 0 ? cfg.outputStepOverride : DetectStepCodes(s);
 				const double floorCodes = step >= 4 ? 1.155 : 0.289;   // the dof-normalised rounding / dither sigma (ChainEvidence.h)
@@ -962,6 +1006,53 @@ namespace SourceIdentity
 					obs.shotId = shotId;
 					evidence.Submit(a, obs, run[a].up);
 				}
+				if (observer)
+				{
+					EvaluationDetail d;
+					d.seq = s.seq;
+					d.timeUs = s.timeUs;
+					d.streamKey = s.streamKey;
+					d.stepCodes = step;
+					for (int a = 0; a < 2; ++a)
+					{
+						AxisDetail& ad = d.axis[a];
+						ad.have = run[a].have;
+						if (!run[a].have)
+							continue;
+						ad.N = run[a].ls.axisLen;
+						ad.lines = run[a].ls.count;
+						ad.probeRan = run[a].pr.ran;
+						ad.probeSeen = run[a].pr.seen;
+						ad.floorCodes = floorCodes;
+						int k = 0;   // ChainEvidence::Submit numbers the exact-stage candidates in order
+						for (size_t i = 0; i < run[a].vr.candidates.size(); ++i)
+						{
+							const CandidateResult& cr = run[a].vr.candidates[i];
+							if (!cr.valid)
+								continue;
+							CandidateDetail cd;
+							cd.nProposed = cr.nProposed;
+							cd.n = cr.n;
+							cd.exact = cr.exactDone;
+							cd.stat = cr.stat;
+							cd.coarseStat = cr.coarseStat;
+							if (cr.exactDone)
+							{
+								cd.kernel = cr.kernel;
+								cd.kernelMargin = cr.kernelMargin;
+								cd.familyMargin = cr.familyMargin;
+								if (cr.lineCount >= 1 && k < run[a].up.candidateCount)
+								{
+									cd.linesGated = run[a].up.cand[k].linesGated;
+									cd.informative = run[a].up.cand[k].informative;
+									++k;
+								}
+							}
+							ad.cands.push_back(cd);
+						}
+					}
+					observer(d);
+				}
 				LatchOutput out[2];
 				bool anyReset = false;
 				for (int a = 0; a < 2; ++a)
@@ -976,7 +1067,9 @@ namespace SourceIdentity
 					EvalContext ctx;
 					ctx.seq = s.seq;
 					ctx.timeUs = s.timeUs;
-					ctx.cut = (flags & kEvCut) != 0u;
+					ctx.cut = cutsNow > 0;
+					ctx.cuts = cutsNow;
+					ctx.eventTimeUs = s.eventTimeUs;
 					ctx.blank = (flags & kEvBlank) != 0u;
 					ctx.fade = (flags & kEvFade) != 0u;
 					ctx.activeAreaChanged = (flags & kEvAreaChanged) != 0u;
@@ -1006,7 +1099,13 @@ namespace SourceIdentity
 				gov.NoteCost(cost, cold);
 				const bool bothLatched = AxisLatched(latch[0]) && AxisLatched(latch[1]);
 				latchedPower.store(bothLatched, std::memory_order_release);
-				const GovernorPlan plan = gov.Plan(bothLatched);
+				// A regime switch needs several near-maximum evaluations: while contrary evidence builds (or waits for T_min) the planned
+				// interval is the acquiring one, and maxAgeUs follows the PLANNED interval, not the nominal one (ChainLatch contract).
+				bool contrary = false;
+				for (int a = 0; a < 2; ++a)
+					if (out[a].reason == LatchReason::ContraryBuilding || out[a].reason == LatchReason::HeldMinHold)
+						contrary = true;
+				const GovernorPlan plan = gov.Plan(bothLatched && !contrary);
 				nextDueMs.store(t0 + plan.intervalSec * 1000.0, std::memory_order_release);
 				intervalMs.store(plan.intervalSec * 1000.0, std::memory_order_release);
 
@@ -1180,6 +1279,7 @@ namespace SourceIdentity
 			return st_->statusPlan;
 		}
 
+		void ChainEstimator::SetEvaluationObserver(EvaluationObserver observer) { st_->observer = std::move(observer); }
 		void ChainEstimator::SetSynchronous(bool on) { st_->sync.store(on, std::memory_order_release); }
 		bool ChainEstimator::WaitIdle(int timeoutMs) const { return st_->WaitIdle(timeoutMs); }
 		void ChainEstimator::PauseForTest(bool pause) { st_->Pause(pause); }

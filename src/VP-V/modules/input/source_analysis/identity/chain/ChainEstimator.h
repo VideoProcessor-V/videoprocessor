@@ -40,8 +40,10 @@
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace SourceIdentity
 {
@@ -81,6 +83,40 @@ namespace SourceIdentity
 			uint64_t stale = 0;              // queued jobs of an earlier era / a stopped estimator
 			uint64_t discontinuities = 0;    // resets
 		};
+
+		// What one evaluation tested, per axis and candidate (the calibration dump of the harness reads it; any other observer may).
+		struct CandidateDetail
+		{
+			int nProposed = 0;           // the size asked for
+			int n = 0;                   // the refined size (exact stage) or the coarse-refined size
+			bool exact = false;          // verified on full lines (stat is the exact statistic), else coarse only
+			double stat = 0.0;           // T of the stage named by `exact`
+			double coarseStat = 0.0;
+			int kernel = -1;             // best kernel (KernelBank index; exact stage only)
+			double kernelMargin = 0.0;
+			double familyMargin = 0.0;
+			int linesGated = 0;          // informative lines (the line gate; exact stage only, else 0)
+			bool informative = false;
+		};
+		struct AxisDetail
+		{
+			bool have = false;           // the axis had lines
+			int N = 0;                   // active-area size along the axis
+			int lines = 0;               // lines offered
+			bool probeRan = false, probeSeen = false;
+			double floorCodes = 0.0;     // the (dof-normalised) rounding floor handed to the evidence stage
+			std::vector<CandidateDetail> cands;
+		};
+		struct EvaluationDetail
+		{
+			uint64_t seq = 0;
+			int64_t timeUs = 0;
+			uint64_t streamKey = 0;
+			int stepCodes = 1;           // 4 = an 8-bit picture, 1 = 10-bit
+			AxisDetail axis[2];
+		};
+		// Called on the thread that processes the evaluation (the worker; the caller in synchronous mode), after the evidence stage.
+		typedef std::function<void(const EvaluationDetail&)> EvaluationObserver;
 
 		class ChainEstimator
 		{
@@ -133,6 +169,9 @@ namespace SourceIdentity
 			// ---- the sink (the SourceFrameTap calls these) -----------------------------------------------------------
 			bool Wants() const;
 			void Deliver(const VpSkeleton::SourceFrameView& view);
+
+			// Set BEFORE the estimator runs (not synchronised with a running worker): one observer, called after each evaluation.
+			void SetEvaluationObserver(EvaluationObserver observer);
 
 			// ---- products and status ------------------------------------------------------------------------------------
 			// P14g: hand its address to Monitor::SetGeometrySource (valid for the estimator's lifetime).

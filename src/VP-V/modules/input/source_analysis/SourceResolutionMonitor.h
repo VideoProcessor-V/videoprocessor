@@ -260,8 +260,6 @@ namespace SourceResolutionMonitor
 		// source_id_evidence: setter only (key plumbing waits for P3). `level` is "off", "log", "log+lines" or "log+lines+frames"
 		// (false: not a level, nothing changed); an empty `folder` means "sid-evidence" beside the history CSV folder.
 		bool SetChainEvidence(const std::string& folder, const std::string& level);
-		// The Original pathway: forces the estimator and its evidence log off.
-		void SetChainOriginalPathway(bool original);
 		// The report-a-problem hotkey: dumps the estimator's evidence ring (rate limited except for this).
 		void RequestChainEvidenceDump(const std::string& why);
 		// Render thread (or any): one-time notices of the estimator ("Source identity: evidence logging on (shadow)", write failures).

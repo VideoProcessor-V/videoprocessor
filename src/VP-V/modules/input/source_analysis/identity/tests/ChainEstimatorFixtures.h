@@ -239,7 +239,7 @@ namespace Tests
 
 		inline bool SameBytes(const G::Packed& a, const G::Packed& b)
 		{
-			for (size_t i = 0; i < G::kRecordBytes; ++i)
+			for (size_t i = 0; i < G::kRecordBytesMax; ++i)
 				if (a.bytes[i] != b.bytes[i])
 					return false;
 			return true;

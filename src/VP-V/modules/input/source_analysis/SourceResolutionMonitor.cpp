@@ -643,7 +643,6 @@ if (tile < int(tiles) && g.y < ts) {
 		return true;
 	}
 
-	void Monitor::SetChainOriginalPathway(bool original) { chainEst->SetOriginalPathway(original); }
 	void Monitor::RequestChainEvidenceDump(const std::string& why) { chainEst->RequestEvidenceDump(why); }
 	bool Monitor::TakeChainNotice(std::string& text) { return chainEst->TakeNotice(text); }
 	std::string Monitor::ChainStatusLine() const { return chainEst->StatusLine(); }
@@ -655,14 +654,15 @@ if (tile < int(tiles) && g.y < ts) {
 		namespace Geo = SourceIdentity::Geometry;
 		GeometryViews v;
 		Geo::Record rec;
-		const bool have = chainEst->Held().ReadLatest(0, rec);
+		unsigned cause = 0;
+		const bool have = ReadGeometry(rec, cause);
 		const Snapshot s = Read();
 		Geo::Delivered delivered;
 		delivered.width = s.nativeWidth;
 		delivered.height = s.nativeHeight;
 		const int64_t nowUs = static_cast<int64_t>(std::llround(ClockNow(seconds) * 1e6));
-		v.latched = Geo::Latched(have ? &rec : nullptr, delivered, nowUs);
-		v.provisional = Geo::Provisional(have ? &rec : nullptr, delivered, nowUs);
+		v.latched = Geo::Latched(have ? &rec : nullptr, delivered, nowUs, Geo::Consumer::Status, ~0ull, cause);
+		v.provisional = Geo::Provisional(have ? &rec : nullptr, delivered, nowUs, Geo::Consumer::QualityPattern, ~0ull, cause);
 		return v;
 	}
 

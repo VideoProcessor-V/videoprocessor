@@ -271,7 +271,7 @@ namespace SourceIdentity
 		{
 			std::string s;
 			s += "SIDL";
-			PutU32(s, 1);
+			PutU32(s, 2);
 			PutU32(s, static_cast<uint32_t>(headerJson.size()));
 			s += headerJson;
 			PutU32(s, static_cast<uint32_t>(evals.size()));
@@ -284,6 +284,8 @@ namespace SourceIdentity
 				PutU64(s, static_cast<uint64_t>(e.timeUs));
 				PutU64(s, e.streamKey);
 				PutU32(s, e.flags);
+				PutI32(s, e.cuts);
+				PutU64(s, static_cast<uint64_t>(e.eventTimeUs));
 				PutI32(s, e.active.x); PutI32(s, e.active.y); PutI32(s, e.active.w); PutI32(s, e.active.h);
 				PutI32(s, e.inner.x); PutI32(s, e.inner.y); PutI32(s, e.inner.w); PutI32(s, e.inner.h);
 				PutU32(s, static_cast<uint32_t>(e.rowCount));
@@ -304,7 +306,7 @@ namespace SourceIdentity
 				return false;
 			Rd r(bytes);
 			r.pos = 4;
-			if (r.U32() != 1u)
+			if (r.U32() != 2u)
 				return false;
 			const uint32_t headerLen = r.U32();
 			if (!r.ok || r.Left() < headerLen)
@@ -321,6 +323,8 @@ namespace SourceIdentity
 				e.timeUs = static_cast<int64_t>(r.U64());
 				e.streamKey = r.U64();
 				e.flags = r.U32();
+				e.cuts = r.I32();
+				e.eventTimeUs = static_cast<int64_t>(r.U64());
 				e.active.x = r.I32(); e.active.y = r.I32(); e.active.w = r.I32(); e.active.h = r.I32();
 				e.inner.x = r.I32(); e.inner.y = r.I32(); e.inner.w = r.I32(); e.inner.h = r.I32();
 				const uint32_t rc = r.U32();

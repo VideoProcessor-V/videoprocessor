@@ -372,6 +372,8 @@ namespace Tests
 			{
 				std::shared_ptr<C::LineSnapshot> s = std::make_shared<C::LineSnapshot>(*Snap(i, static_cast<uint16_t>(10 * i)));
 				s->flags = C::kEvCut;
+				s->cuts = 2;
+				s->eventTimeUs = 1234;
 				s->streamKey = 9;
 				v.push_back(s);
 			}
@@ -387,7 +389,7 @@ namespace Tests
 			bad[0] = 'X';
 			Assert::IsFalse(C::ParseDump(bad, header, out), L"bad magic");
 			bad = bytes;
-			bad[4] = 2;
+			bad[4] = 9;
 			Assert::IsFalse(C::ParseDump(bad, header, out), L"another version");
 			Assert::IsFalse(C::ParseDump(bytes.substr(0, bytes.size() - 5), header, out), L"truncated");
 			Assert::IsFalse(C::ParseDump(std::string("SIDL"), header, out));

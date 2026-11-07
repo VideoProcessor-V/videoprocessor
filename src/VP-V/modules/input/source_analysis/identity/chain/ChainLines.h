@@ -33,6 +33,8 @@ namespace SourceIdentity
 			int64_t timeUs = 0;               // source time (the frame clock's domain)
 			uint64_t streamKey = 0;           // the Indicator's FULL / era key
 			uint32_t flags = 0;               // kEv* consumed with this evaluation
+			int32_t cuts = 0;                 // cuts consumed with this evaluation (each is a shot; kEvCut set means >= 1)
+			int64_t eventTimeUs = -1;         // source time of the newest consumed cut / blank / fade (-1: unknown)
 			LineRect active;                  // the active rectangle of the frame
 			LineRect inner;                   // active shrunk by the sampler margin (the lines' extent)
 			int rowCount = 0;
@@ -147,6 +149,8 @@ namespace SourceIdentity
 			mix(static_cast<uint64_t>(s.timeUs));
 			mix(s.streamKey);
 			mix(s.flags);
+			mix(static_cast<uint64_t>(static_cast<int64_t>(s.cuts)));
+			mix(static_cast<uint64_t>(s.eventTimeUs));
 			mix(static_cast<uint64_t>(s.active.x)); mix(static_cast<uint64_t>(s.active.y));
 			mix(static_cast<uint64_t>(s.active.w)); mix(static_cast<uint64_t>(s.active.h));
 			mix(static_cast<uint64_t>(s.inner.x)); mix(static_cast<uint64_t>(s.inner.y));
