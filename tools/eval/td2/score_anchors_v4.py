@@ -267,7 +267,7 @@ def final(out):
          "Method: features %s, second stage %s (v3 lock available as the `lock` variant, see the ablation). Truth = encoder structure "
          "(I / P / ref-B / b); anchor = I or P; ref-B has its own row and is excluded from the hits and false positives of every anchor "
          "row. Decision: anchor if P >= 0.60, non-anchor if <= 0.40, else abstain (a miss in recall, not a false positive). Confident = "
-         "P >= 0.8 or <= 0.2. Targets (unchanged): recall >= 0.95, precision >= 0.90, confident-wrong <= 2%, per codec. Fixed training "
+         "P >= 0.8 or <= 0.2. Targets (unchanged): recall >= 0.95, precision >= 0.90, confident-wrong <= 2%%, per codec. Fixed training "
          "set: %d rows (corpus rows + tos long clips; cosdark and every cosmos / meridian row excluded). Thresholds were fixed before "
          "the held-out rows were read." % (CFG["feats"], CFG["s2"], len(train)), "",
          "Caveats: (1) the 0.6/0.4 thresholds and ridge defaults come from v2/v3, which were tuned on corpus folds that included the cosdark "
