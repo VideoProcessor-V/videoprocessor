@@ -29,6 +29,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -55,7 +57,7 @@ namespace S16aLadder
 
 	inline double Pct(std::vector<double> v, double p)
 	{
-		if (v.empty()) return 0;
+		if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
 		std::sort(v.begin(), v.end());
 		return v[static_cast<size_t>(p * (v.size() - 1))];
 	}
@@ -68,17 +70,18 @@ if (g.x < w && g.y < h) {
 }
 )GLSL";
 
-	// ALU-bound: 128 iterations x 4 FMA = 1024 flops per pixel, one load, one store.
+	// ALU-bound: 8 independent bounded FMA chains (contraction x = fma(x, 0.97, c)), 128 steps each:
+	// 1024 FMA = 2048 flops per pixel, ILP 8 so it is throughput- not latency-bound; one load, one store.
 	const char* const ALU_BODY = R"GLSL(
 ivec2 g = ivec2(gl_GlobalInvocationID.xy);
 if (g.x < w && g.y < h) {
     float v = texelFetch(src, g, 0).x;
-    float a = v, b = v * 0.5 + 0.1, c = v + 0.3, d = 0.7 - v;
+    float x0 = v, x1 = v + 0.1, x2 = v + 0.2, x3 = v + 0.3, x4 = v + 0.4, x5 = v + 0.5, x6 = v + 0.6, x7 = v + 0.7;
     for (int i = 0; i < 128; i++) {
-        a = fma(a, b, c); b = fma(b, c, d); c = fma(c, d, a); d = fma(d, a, b);
-        a = fract(a); b = fract(b); c = fract(c); d = fract(d);
+        x0 = fma(x0, 0.97, 0.011); x1 = fma(x1, 0.97, 0.012); x2 = fma(x2, 0.97, 0.013); x3 = fma(x3, 0.97, 0.014);
+        x4 = fma(x4, 0.97, 0.015); x5 = fma(x5, 0.97, 0.016); x6 = fma(x6, 0.97, 0.017); x7 = fma(x7, 0.97, 0.018);
     }
-    imageStore(dst, g, vec4(a + b + c + d, 0.0, 0.0, 1.0));
+    imageStore(dst, g, vec4((x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7) * 0.125, 0.0, 0.0, 1.0));
 }
 )GLSL";
 
@@ -121,6 +124,14 @@ if (g.x < w && g.y < h) {
 		return desc;
 	}
 
+	inline void LogCb(void*, enum pl_log_level, const char* msg)
+	{
+		Logger::WriteMessage(msg);
+		Logger::WriteMessage("
+");
+	}
+
+	// RAII: every member is released by the destructor whatever stage Init() reached.
 	struct Dev
 	{
 		pl_log log = nullptr;
@@ -129,10 +140,14 @@ if (g.x < w && g.y < h) {
 		pl_dispatch dispatch = nullptr;
 		pl_timer timer = nullptr;
 		std::string name;
-		Dev()
+		Dev() = default;
+		Dev(const Dev&) = delete;
+		Dev& operator=(const Dev&) = delete;
+		void Init()
 		{
 			pl_log_params lp{};
-			lp.log_level = PL_LOG_NONE;
+			lp.log_level = Env("VP_TEST_PL_LOG") == "1" ? PL_LOG_ERR : PL_LOG_NONE;
+			lp.log_cb = LogCb;
 			log = pl_log_create(PL_API_VER, &lp);
 			std::string want = Env("VP_TEST_ADAPTER");
 			if (want.empty()) want = "NVIDIA";
@@ -167,17 +182,41 @@ if (g.x < w && g.y < h) {
 		}
 		~Dev()
 		{
-			pl_timer_destroy(gpu, &timer);
+			if (timer && gpu) pl_timer_destroy(gpu, &timer);
 			pl_dispatch_destroy(&dispatch);
 			pl_d3d11_destroy(&d3d);
 			pl_log_destroy(&log);
 		}
 	};
 
+	struct FileCloser { void operator()(FILE* f) const { if (f) fclose(f); } };
+	using FilePtr = std::unique_ptr<FILE, FileCloser>;
+
 	struct Planes
 	{
+		Dev* dev = nullptr;
 		pl_tex a = nullptr, b = nullptr, disp = nullptr;
 		int w = 0, h = 0, bw = 0, bh = 0;
+		Planes() = default;
+		Planes(const Planes&) = delete;
+		Planes& operator=(const Planes&) = delete;
+		~Planes()
+		{
+			if (!dev) return;
+			pl_tex_destroy(dev->gpu, &a);
+			pl_tex_destroy(dev->gpu, &b);
+			pl_tex_destroy(dev->gpu, &disp);
+		}
+	};
+	// Same for a texture owned for one scope.
+	struct TexHolder
+	{
+		Dev* dev;
+		pl_tex t = nullptr;
+		explicit TexHolder(Dev& d) : dev(&d) {}
+		TexHolder(const TexHolder&) = delete;
+		TexHolder& operator=(const TexHolder&) = delete;
+		~TexHolder() { if (dev && dev->gpu) pl_tex_destroy(dev->gpu, &t); }
 	};
 
 	inline uint16_t RandHalf(uint32_t& s)
@@ -206,20 +245,13 @@ if (g.x < w && g.y < h) {
 		return t;
 	}
 
-	inline Planes MakePlanes(Dev& d, int w, int h)
+	inline void MakePlanes(Dev& d, Planes& P, int w, int h)
 	{
-		Planes P;
+		P.dev = &d;
 		P.w = w; P.h = h; P.bw = (w + 15) / 16; P.bh = (h + 15) / 16;
 		P.a = MakeTex(d, "r16f", w, h, true, 1);
 		P.b = MakeTex(d, "r16f", w, h, true, 1);
 		P.disp = MakeTex(d, "rgba16f", P.bw, P.bh, true, 4);
-		return P;
-	}
-	inline void FreePlanes(Dev& d, Planes& P)
-	{
-		pl_tex_destroy(d.gpu, &P.a);
-		pl_tex_destroy(d.gpu, &P.b);
-		pl_tex_destroy(d.gpu, &P.disp);
 	}
 
 	enum class Kind { Trivial, Alu, Gather };
@@ -305,6 +337,7 @@ if (g.x < w && g.y < h) {
 			}
 			if (r >= warm)
 			{
+				Assert::AreEqual(n, count, L"pl_timer must return exactly one result per pass");
 				cpu.push_back((t1 - t0) / n);
 				wall.push_back((t2 - t0) / 1000.0);
 				if (count > 0) { gpu.push_back(ns / 1e6 / count); results.push_back(count); }
@@ -335,27 +368,51 @@ public:
 	TEST_METHOD(RunLadder)
 	{
 		using namespace S16aLadder;
+		// Opt-in only: the chain gate and ordinary GPU tiers never run this.
+		if (Env("VP_S16A") != "1")
+		{
+			Assert::Inconclusive(L"S-16a ladder is opt-in: set VP_S16A=1 (mains power, hardware adapter, GPU-QUIET held)");
+			return;
+		}
 		SYSTEM_POWER_STATUS sp{};
 		if (GetSystemPowerStatus(&sp) && sp.ACLineStatus == 0)
-			Assert::Fail(L"on battery: the pass-overhead ladder needs mains power");
+		{
+			Assert::Inconclusive(L"on battery: the pass-overhead ladder needs mains power");
+			return;
+		}
 		timeBeginPeriod(1);
 		struct Restore { ~Restore() { timeEndPeriod(1); } } restore;
 		Dev d;
+		d.Init();
 		std::string csvPath = Env("VP_S16A_CSV");
-		if (csvPath.empty()) csvPath = "D:\\codex\\td2-study\\S16a-insitu.csv";
-		FILE* f = nullptr;
-		fopen_s(&f, csvPath.c_str(), "w");
-		Assert::IsNotNull(f, L"cannot open the csv");
+		if (csvPath.empty())
+		{
+			if (GetFileAttributesA("D:\codex\td2-study") != INVALID_FILE_ATTRIBUTES)
+				csvPath = "D:\codex\td2-study\S16a-insitu.csv";
+			else
+			{
+				char tmp[MAX_PATH] = {};
+				GetTempPathA(MAX_PATH, tmp);
+				csvPath = std::string(tmp) + "S16a-insitu.csv";
+			}
+		}
+		FILE* raw = nullptr;
+		fopen_s(&raw, csvPath.c_str(), "w");
+		FilePtr fileOwner(raw);
+		Assert::IsNotNull(raw, L"cannot open the csv");
+		FILE* f = raw;
 		fprintf(f, "# adapter: %s\n", d.name.c_str());
 		fprintf(f, "kernel,w,h,n,mode,reps,cpu_us_per_dispatch_med,cpu_us_p90,gpu_ms_per_pass_med,gpu_ms_p90,burst_wall_ms_med,timer_results_med,first_call_ms\n");
 
 		const int W = 3840, H = 2160;
-		const int resW[3] = { W / 4, W / 2, W }, resH[3] = { H / 4, H / 2, H };
-		const char* resName[3] = { "quarter", "half", "full" };
+		// 64x64 is the fixed-cost rung (one group-sized dispatch); the others give the intercept fit.
+		const int resW[4] = { 64, W / 4, W / 2, W }, resH[4] = { 64, H / 4, H / 2, H };
+		const char* resName[4] = { "tiny64", "quarter", "half", "full" };
 		const int Ns[5] = { 1, 4, 8, 16, 32 };
-		for (int ri = 0; ri < 3; ++ri)
+		for (int ri = 0; ri < 4; ++ri)
 		{
-			Planes P = MakePlanes(d, resW[ri], resH[ri]);
+			Planes P;
+			MakePlanes(d, P, resW[ri], resH[ri]);
 			// first call = shader generation + D3D11 shader compile (fxc) hitch
 			double t0 = Now();
 			Assert::IsTrue(IssueKernel(d, Kind::Trivial, P, 0));
@@ -368,7 +425,7 @@ public:
 						[&](int i) { return IssueKernel(d, Kind::Trivial, P, i); }, first);
 					Row(f, c);
 				}
-			if (ri == 2)
+			if (ri == 3)
 			{
 				// gather-warp, 16 taps, 50% tiles, full res
 				t0 = Now();
@@ -379,18 +436,17 @@ public:
 					for (int n : { 1, 4 })
 						Row(f, Measure(d, "gather16_50pct_full", W, H, n, gap != 0, gap ? 30 : 60, [&](int i) { return IssueKernel(d, Kind::Gather, P, i); }, gfirst));
 			}
-			FreePlanes(d, P);
 		}
 		{
 			// ALU-bound calibration at 1080p
-			Planes P = MakePlanes(d, 1920, 1080);
+			Planes P;
+			MakePlanes(d, P, 1920, 1080);
 			double t0 = Now();
 			Assert::IsTrue(IssueKernel(d, Kind::Alu, P, 0));
 			pl_gpu_finish(d.gpu);
 			const double afirst = (Now() - t0) / 1000.0;
 			for (int gap = 0; gap < 2; ++gap)
-				Row(f, Measure(d, "alu1024flop_1080p", 1920, 1080, 1, gap != 0, gap ? 30 : 60, [&](int i) { return IssueKernel(d, Kind::Alu, P, i); }, afirst));
-			FreePlanes(d, P);
+				Row(f, Measure(d, "alu2048flop_1080p", 1920, 1080, 1, gap != 0, gap ? 30 : 60, [&](int i) { return IssueKernel(d, Kind::Alu, P, i); }, afirst));
 		}
 		{
 			// An existing VP pass: GpuRgbUnpack R210 at 4K from an already-uploaded rgba8 frame.
@@ -398,15 +454,15 @@ public:
 			unpack.SetTimerForTest(d.timer);
 			pl_fmt rgba8 = pl_find_fmt(d.gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
 			Assert::IsNotNull(rgba8);
-			std::vector<uint8_t> raw(static_cast<size_t>(W) * H * 4);
+			std::vector<uint8_t> rawFrame(static_cast<size_t>(W) * H * 4);
 			uint32_t s = 99u;
-			for (auto& b : raw) { s = s * 1664525u + 1013904223u; b = static_cast<uint8_t>(s >> 24); }
+			for (auto& b : rawFrame) { s = s * 1664525u + 1013904223u; b = static_cast<uint8_t>(s >> 24); }
 			pl_tex_params rp{};
-			rp.w = W; rp.h = H; rp.format = rgba8; rp.sampleable = true; rp.host_writable = true; rp.initial_data = raw.data();
-			pl_tex uploaded = pl_tex_create(d.gpu, &rp);
-			Assert::IsNotNull(uploaded);
-			pl_tex rgb = nullptr, luma = nullptr;
-			auto call = [&](int) { return unpack.Unpack(VideoFrameEncoding::R210, false, nullptr, static_cast<size_t>(W) * 4, W, H, rgb, luma, false, uploaded); };
+			rp.w = W; rp.h = H; rp.format = rgba8; rp.sampleable = true; rp.host_writable = true; rp.initial_data = rawFrame.data();
+			TexHolder uploaded(d), rgb(d), luma(d);
+			uploaded.t = pl_tex_create(d.gpu, &rp);
+			Assert::IsNotNull(uploaded.t);
+			auto call = [&](int) { return unpack.Unpack(VideoFrameEncoding::R210, false, nullptr, static_cast<size_t>(W) * 4, W, H, rgb.t, luma.t, false, uploaded.t); };
 			double t0 = Now();
 			Assert::IsTrue(call(0), L"GpuRgbUnpack");
 			pl_gpu_finish(d.gpu);
@@ -414,12 +470,8 @@ public:
 			for (int gap = 0; gap < 2; ++gap)
 				for (int n : { 1, 4 })
 					Row(f, Measure(d, "VP_GpuRgbUnpack_R210_4k", W, H, n, gap != 0, gap ? 30 : 60, call, ufirst));
-			pl_tex_destroy(d.gpu, &uploaded);
-			pl_tex_destroy(d.gpu, &rgb);
-			pl_tex_destroy(d.gpu, &luma);
 		}
 		fprintf(f, "# END\n");
-		fclose(f);
 		Logger::WriteMessage(("S-16a ladder written to " + csvPath + "\n").c_str());
 	}
 };

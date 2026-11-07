@@ -18,7 +18,9 @@ def cell(kernel, mode, n):
         if r["kernel"] == kernel and r["mode"] == mode and int(r["n"]) == n:
             return r
     return None
-def f(r, k): return float(r[k]) if r else float("nan")
+def f(r, k):
+    try: return float(r[k]) if r else float("nan")
+    except (ValueError, KeyError): return float("nan")
 
 out = []
 w = out.append
@@ -33,7 +35,7 @@ if not ok_end:
 w("## 1. Ladder: per-pass cost vs N (4K frame: quarter 960x540, half 1920x1080, full 3840x2160)\n")
 w("| res | N | CPU us/dispatch tight | CPU us/dispatch gap | GPU ms/pass tight | GPU ms/pass gap | gap/tight GPU | burst wall ms (gap) | timer results |")
 w("|---|---|---|---|---|---|---|---|---|")
-for res in ("quarter", "half", "full"):
+for res in ("tiny64", "quarter", "half", "full"):
     for n in (1, 4, 8, 16, 32):
         t, g = cell("trivial_" + res, "tight", n), cell("trivial_" + res, "gap", n)
         if not t or not g: continue
@@ -42,15 +44,30 @@ for res in ("quarter", "half", "full"):
 fq = cell("trivial_quarter", "tight", 1)
 w("\nFirst call (shader generation + D3D11 compile, once per kernel): %.1f ms (quarter res trivial kernel), i.e. an fxc hitch per new pass variant.\n" % f(fq, "first_call_ms"))
 
-# fixed per-pass numbers
-q16t, q16g = cell("trivial_quarter", "tight", 16), cell("trivial_quarter", "gap", 16)
+# fixed per-pass numbers: intercept of a linear fit of per-pass GPU time vs pixel count (64x64 .. 4K), N=32 rungs
+def fit_intercept(mode):
+    pts = []
+    for res, px in (("tiny64", 64 * 64), ("quarter", 960 * 540), ("half", 1920 * 1080), ("full", 3840 * 2160)):
+        r = cell("trivial_" + res, mode, 32)
+        if r and f(r, "gpu_ms_per_pass_med") == f(r, "gpu_ms_per_pass_med"):
+            pts.append((px, f(r, "gpu_ms_per_pass_med")))
+    if len(pts) < 2: return float("nan"), float("nan")
+    n = len(pts); sx = sum(p[0] for p in pts); sy = sum(p[1] for p in pts)
+    sxx = sum(p[0] * p[0] for p in pts); sxy = sum(p[0] * p[1] for p in pts)
+    slope = (n * sxy - sx * sy) / (n * sxx - sx * sx)
+    return (sy - slope * sx) / n, slope
+(icpt_t, slope_t), (icpt_g, slope_g) = fit_intercept("tight"), fit_intercept("gap")
 q32t, q32g = cell("trivial_quarter", "tight", 32), cell("trivial_quarter", "gap", 32)
-cpu_fixed_t, cpu_fixed_g = f(q32t, "cpu_us_per_dispatch_med"), f(q32g, "cpu_us_per_dispatch_med")
-gpu_fixed_t, gpu_fixed_g = f(q32t, "gpu_ms_per_pass_med"), f(q32g, "gpu_ms_per_pass_med")
-w("## 2. Fixed cost per pass (quarter res, N=32)\n")
+t64t, t64g = cell("trivial_tiny64", "tight", 32), cell("trivial_tiny64", "gap", 32)
+cpu_fixed_t, cpu_fixed_g = f(t64t, "cpu_us_per_dispatch_med"), f(t64g, "cpu_us_per_dispatch_med")
+gpu_fixed_t, gpu_fixed_g = icpt_t, icpt_g
+w("## 2. Fixed cost per pass (N=32)\n")
 w("| | tight | gap |\n|---|---|---|")
-w("| CPU wall per pass (us, render thread: shader gen + dispatch) | %.1f | %.1f |" % (cpu_fixed_t, cpu_fixed_g))
-w("| GPU time per trivial quarter-res pass (ms) | %.4f | %.4f |" % (gpu_fixed_t, gpu_fixed_g))
+w("| CPU wall per pass (us, render thread: shader gen + dispatch; 64x64 rung) | %.1f | %.1f |" % (cpu_fixed_t, cpu_fixed_g))
+w("| GPU fixed per pass: intercept of linear fit over 64x64..4K (us) | %.1f | %.1f |" % (gpu_fixed_t * 1000, gpu_fixed_g * 1000))
+w("| GPU measured at 64x64 (us) | %.1f | %.1f |" % (f(t64t, "gpu_ms_per_pass_med") * 1000, f(t64g, "gpu_ms_per_pass_med") * 1000))
+w("| GPU time per trivial quarter-res pass (us) | %.1f | %.1f |" % (f(q32t, "gpu_ms_per_pass_med") * 1000, f(q32g, "gpu_ms_per_pass_med") * 1000))
+w("| fit slope (ns per megapixel) | %.0f | %.0f |" % (slope_t * 1e12, slope_g * 1e12))
 w("| B.5 planned per-pass overhead (us) | 30 laptop / 15 3090 | |")
 w("| S-16 standalone D3D11 (us): GPU gap / CPU enqueue | 2.2 / 2.2 | |\n")
 
@@ -66,13 +83,13 @@ cp_t, cp_g = bw_eff(ft, 4, W4K), bw_eff(fg, 4, W4K)
 w("| kernel | mode | GPU ms | achieved | fraction of laptop peak |\n|---|---|---|---|---|")
 w("| copy R16F read+write, 4K (BW constant) | tight | %.4f | %.0f GB/s | %.2f x BW |" % (f(ft, "gpu_ms_per_pass_med"), cp_t[0], cp_t[1]))
 w("| copy R16F read+write, 4K | gap | %.4f | %.0f GB/s | %.2f x BW |" % (f(fg, "gpu_ms_per_pass_med"), cp_g[0], cp_g[1]))
-at, ag = cell("alu1024flop_1080p", "tight", 1), cell("alu1024flop_1080p", "gap", 1)
+at, ag = cell("alu2048flop_1080p", "tight", 1), cell("alu2048flop_1080p", "gap", 1)
 def alu_eff(r):
     ms = f(r, "gpu_ms_per_pass_med")
-    g = 1024.0 * 1920 * 1080 / (ms * 1e-3) / 1e9
+    g = 2048.0 * 1920 * 1080 / (ms * 1e-3) / 1e9
     return g, g / PEAK
 a_t, a_g = alu_eff(at), alu_eff(ag)
-w("| ALU kernel 1024 flop/px, 1080p (peak constant) | tight | %.4f | %.0f GFLOPS | %.2f x peak |" % (f(at, "gpu_ms_per_pass_med"), a_t[0], a_t[1]))
+w("| ALU kernel 8 independent FMA chains, 2048 flop/px, 1080p (peak constant) | tight | %.4f | %.0f GFLOPS | %.2f x peak |" % (f(at, "gpu_ms_per_pass_med"), a_t[0], a_t[1]))
 w("| ALU kernel | gap | %.4f | %.0f GFLOPS | %.2f x peak |" % (f(ag, "gpu_ms_per_pass_med"), a_g[0], a_g[1]))
 gt_, gg_ = cell("gather16_50pct_full", "tight", 1), cell("gather16_50pct_full", "gap", 1)
 gb_t, gb_g = bw_eff(gt_, 4, W4K / 2), bw_eff(gg_, 4, W4K / 2)
@@ -87,6 +104,10 @@ w("\nCalibration constants measured here: bandwidth-bound kernels reach about %.
   "The planner's 0.6 x BW / 0.25 x peak are %s.\n" % (cp_t[1], cp_g[1], a_t[1], a_g[1],
   "consistent" if 0.4 <= cp_g[1] <= 0.8 and 0.15 <= a_g[1] <= 0.4 else "NOT consistent - revisit"))
 
+# NaN guard: any missing/NaN headline value makes the report say so instead of printing garbage
+missing = [k for k, v in (("cpu_fixed", cpu_fixed_g), ("gpu_fixed", gpu_fixed_g), ("copy_bw", cp_t[1]), ("alu", a_t[1]), ("gather", gb_t[1])) if v != v]
+if missing:
+    w("**WARNING: missing/NaN values: %s - affected rows are unreliable.**\n" % ", ".join(missing))
 # 4 multipliers
 w("## 4. Multipliers versus the standalone table (S-16)\n")
 clock = [f(fg, "gpu_ms_per_pass_med") / f(ft, "gpu_ms_per_pass_med"), f(gg_, "gpu_ms_per_pass_med") / f(gt_, "gpu_ms_per_pass_med"), f(ag, "gpu_ms_per_pass_med") / f(at, "gpu_ms_per_pass_med")]
@@ -109,6 +130,7 @@ for res in ("1920x1080", "3840x2160"):
     base[res] = chain + anch
 ratio3090 = {"1920x1080": 0.164 / 0.452, "3840x2160": 0.709 / 1.775}   # S16 3090 [estimate] / laptop, chain + anchor amortised
 NP = 12
+# The S-16 chain was timed as one interval and already contains a ~2.2 us dispatch gap per pass, so only the excess is added.
 add_gpu = NP * max(0.0, gpu_fixed_g * 1000 - 2.2) / 1000.0
 cpu_add = NP * cpu_fixed_g / 1000.0
 w("## 5. Revised stage-0 totals per source frame (ms)\n")
