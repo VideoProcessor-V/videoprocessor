@@ -335,9 +335,11 @@ if (g.x < w && g.y < h) {
 	{
 		P.dev = &d;
 		P.w = w; P.h = h; P.bw = (w + 15) / 16; P.bh = (h + 15) / 16;
-		P.a = MakeTex(d, "r16f", w, h, true, 1);
-		P.b = MakeTex(d, "r16f", w, h, true, 1);
-		P.disp = MakeTex(d, "rgba16f", P.bw, P.bh, true, 4);
+		// NATIVE half-float formats ("r16hf"/"rgba16hf", 2/8 bytes per texel). "r16f"/"rgba16f" are EMULATED here (32-bit host floats,
+		// texel_size 4/16): uploading 16-bit halves into them read 2x past the buffer -> C0000005 in pl_tex_create at 960x540.
+		P.a = MakeTex(d, "r16hf", w, h, true, 1);
+		P.b = MakeTex(d, "r16hf", w, h, true, 1);
+		P.disp = MakeTex(d, "rgba16hf", P.bw, P.bh, true, 4);
 	}
 
 	enum class Kind { Trivial, Alu, Gather };
