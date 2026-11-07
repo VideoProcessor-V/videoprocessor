@@ -302,12 +302,13 @@ namespace VideoProcessorTest
 				std::ofstream(historyFolder + "\\source-resolution 2020010" + std::to_string(old) + "-000000.csv") << "old";
 			monitor.SetHistoryFolder(historyFolder);
 			const std::string historyPath = monitor.HistoryPath();
+			monitor.FlushHistoryNow();   // the session start (retention, the new file) happens on the first flush, not in SetHistoryFolder
 			{
 				int kept = 0;
 				WIN32_FIND_DATAA found{};
 				HANDLE search = FindFirstFileA((historyFolder + "\\source-resolution *.csv").c_str(), &found);
 				if (search != INVALID_HANDLE_VALUE) { do ++kept; while (FindNextFileA(search, &found)); FindClose(search); }
-				Assert::AreEqual(4, kept, L"the newest 4 earlier sessions kept before this one is written (5 with it)");
+				Assert::AreEqual(5, kept, L"the newest 4 earlier sessions kept, plus this one (its file is created at once with the header)");
 			}
 			double seconds = 0.0;
 			uint64_t sequence = 0;
@@ -443,15 +444,19 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1.0, factor, L"native after 5 s without a cut");
 			}
 
-			// Native detail: back to native at once (same shot level, no cut needed).
+			// Native detail: back to native on SUSTAINED real detail (SID-B: 3 native readings over 1.5 s, 0.5 s apart -
+			// one frame no longer reverts), same shot level, no cut needed.
 			{
-				pl_tex tex = upload(content(W, H, 999, 0.55));
-				step(tex);
+				for (int k = 0; k < 4; ++k)
+				{
+					pl_tex tex = upload(content(W, H, 999, 0.55), 0.0008 * k);
+					step(tex);
+					pl_tex_destroy(gpu, &tex);
+				}
 				factor = monitor.AutoFactor(H, 0.8, why);
 				Logger::WriteMessage(("native detail: " + why + "\n").c_str());
-				Assert::AreEqual(1.0, factor, L"native at once on real detail");
+				Assert::AreEqual(1.0, factor, L"native on sustained real detail");
 				Assert::AreEqual(1.0, monitor.Read().declaredRatio, L"declared native");
-				pl_tex_destroy(gpu, &tex);
 			}
 
 			// A discontinuity: native at once and the evidence starts again.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <VP-V/modules/input/source_analysis/SourceHistoryLog.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdPipeline.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
@@ -36,6 +37,9 @@
 // source or format change, seek / live queue reset) or a confidence drop.
 namespace SourceResolutionMonitor
 {
+	// The status / decision / CSV-note text while a mixed (overlay) screen holds a declared re-base (SID-B).
+	constexpr const char* kHoldingMixedText = "holding: mixed picture (overlay)";
+
 	struct Snapshot
 	{
 		bool reading = false;          // at least one frame analysed since the last discontinuity
@@ -62,6 +66,12 @@ namespace SourceResolutionMonitor
 		// and its raw noise sigma (8-bit units, -1 = none).
 		double frameQuality = 1.0;
 		double frameNoise = -1.0;
+		// SID-B: the last frame was a mixed screen (native UI over the video); holdingMixed: ... while a lower reading is
+		// declared, so the declaration STANDS (a mixed frame is no native evidence): the status says "holding: mixed picture
+		// (overlay)". historyNote: the history CSV's one-time status ("" = fine).
+		bool frameMixed = false;
+		bool holdingMixed = false;
+		std::string historyNote;
 		double effectiveBits = 0.0;    // spec 2d (0 = unknown)
 		double coherenceV = 0.0, coherenceH = 0.0;
 		unsigned long long frames = 0, cuts = 0, discontinuities = 0;
@@ -187,8 +197,20 @@ namespace SourceResolutionMonitor
 		// worker feeds the consensus with every analysed frame and publishes the held-state record; AutoFactor(s) then ask the
 		// record which source it is (the latched axes) and engage only on a latched field, falling back to the classical
 		// value - visibly - while the record is absent or stale.
-		void SetSourceIdConsensus(bool on);
-		bool SourceIdConsensus() const { return sourceIdOn.load(std::memory_order_acquire); }
+		// SID-B: source_id_consensus is Off / Shadow / On.
+		//   Off    nothing runs; every value is byte-identical to before.
+		//   Shadow the pipeline and consensus run, P14 and the CSV sid columns are published, one "source_id would-be: ..." log
+		//          line is written per consensus change - but AutoFactor(s), QualityView and the re-base port use the CLASSICAL
+		//          decision, byte-identical to Off. Status line "Source identity: shadow (classical decides)".
+		//   On     as above, and the consensus decides (the gate, the quality view, the re-base requests).
+		enum class SourceIdMode { Off = 0, Shadow = 1, On = 2 };
+		void SetSourceIdMode(SourceIdMode mode);
+		SourceIdMode GetSourceIdMode() const { return static_cast<SourceIdMode>(sourceIdMode.load(std::memory_order_acquire)); }
+		void SetSourceIdConsensus(bool on) { SetSourceIdMode(on ? SourceIdMode::On : SourceIdMode::Off); }
+		// True only in On: the consensus decides. (Shadow computes it but does not decide.)
+		bool SourceIdConsensus() const { return GetSourceIdMode() == SourceIdMode::On; }
+		// True in Shadow and On: the pipeline runs and publishes.
+		bool SourceIdRunning() const { return GetSourceIdMode() != SourceIdMode::Off; }
 		void SetSourceIdNotice(bool on) { sourceIdNotice.store(on, std::memory_order_release); sourceIdNoticeDirty.store(true, std::memory_order_release); }
 		// Any thread: the newest record (seq <= `sequence`; 0 = newest). False: none published yet.
 		bool SourceIdRecord(SourceIdentity::Record& out, uint64_t sequence = 0) const { return sourceId.Held().ReadLatest(sequence, out); }
@@ -203,7 +225,8 @@ namespace SourceResolutionMonitor
 		// Render thread: apply the consensus's re-base requests to the Indicator port, each generation exactly once.
 		int ApplySourceIdRebase(SourceIdentity::IndicatorPort& port);
 		// Render thread: true once per firing of the one-time "stream quality dropped" notice (`seen`: the caller's serial).
-		bool TakeSourceIdNotice(uint64_t& seen, std::string& text) const { return sourceId.TakeNotice(seen, text); }
+		// Only in On: a shadow ABR notice never reaches the user.
+		bool TakeSourceIdNotice(uint64_t& seen, std::string& text) const { return SourceIdConsensus() && sourceId.TakeNotice(seen, text); }
 		unsigned long long SourceIdEvents() const { return sourceIdEvents.load(std::memory_order_relaxed); }
 		// Bug hunt 34 item 1: true while the tiles are read back without waiting (D3D11 staging);
 		// false before the first frame, on another API, or when the staging could not be made on
@@ -300,16 +323,18 @@ namespace SourceResolutionMonitor
 		std::string Selection() const;
 
 		void Release(pl_gpu gpu);
-		// Owner 2026-10-16 (debugging auto): one file per session in `folder`,
-		// "source-resolution <yyyymmdd-hhmmss>.csv" - every analysed frame's reading and
-		// every auto decision with its reason, the newest kHistoryRows (about ten minutes,
-		// ~100 KB), rewritten every few seconds (temp + replace). The newest kHistorySessions
-		// files are kept; older ones are deleted when a session starts. Empty folder = off.
+		// Owner 2026-10-16 (debugging auto), SID-B 2026-11-07: one SESSION-LONG file family per session in `folder`,
+		// "source-resolution <yyyymmdd-hhmmss>.csv" - every analysed frame's reading and every auto decision with its
+		// reason, appended every few seconds; when a file reaches the rotation limit (default 20 MB) the log continues in
+		// "source-resolution <stamp>-002.csv", -003, ... of the same session (SourceHistoryLog.h). The newest
+		// kHistorySessions sessions are kept (all their files); older ones are deleted when a session starts. The columns
+		// after `note` let the identity consensus be replayed from the file alone. Empty folder = off.
 		void SetHistoryFolder(const std::string& folder);
-		const std::string& HistoryPath() const { return historyPath; }
-		static constexpr size_t kHistorySessions = 5;
+		// Before SetHistoryFolder (tests): the rotation limit in bytes (0 = the default).
+		void SetHistoryRotateBytes(uint64_t bytes) { historyRotateBytes = bytes; }
+		std::string HistoryPath() const { return historyLog.CurrentPath(); }
+		static constexpr size_t kHistorySessions = SourceHistory::kDefaultSessions;
 		void FlushHistoryNow() { FlushHistory(true); }
-		static constexpr size_t kHistoryRows = 1200;
 		double intervalSeconds = 0.5;   // tile copies per second: 2
 		// The largest analysis tile (the readback buffer's size); with the latch fixes the tile is
 		// SourceResolution::TileSize(picture height) (128 at 1080, 256 at 2160), else always kTile.
@@ -408,7 +433,9 @@ namespace SourceResolutionMonitor
 		void FinishSequence(uint64_t sequence);
 		void Worker();
 		void Fail(const char* what, double seconds);
-		void Record(const std::string& row);   // with `mutex` held
+		// One history row (event .. note, 13 fields) plus the replay / identity columns (SourceHistory::kExtraColumns fields
+		// as ",a,b,..."; empty for events that carry none).
+		void Record(const std::string& row, const std::string& extras = SourceHistory::EmptyExtras());
 		void FlushHistory(bool force);
 		void Analyse(Job& job);
 		void ResetEvidence(const char* cause);   // with `mutex` held: back to native, all evidence cleared
@@ -463,7 +490,7 @@ namespace SourceResolutionMonitor
 		SourceResolution::Tracker tracker;
 		// Source identity (worker side; Held() is the only part other threads read).
 		SourceIdentity::Pipeline sourceId;
-		std::atomic<bool> sourceIdOn{ false };
+		std::atomic<int> sourceIdMode{ 0 };   // SourceIdMode
 		std::atomic<bool> sourceIdNotice{ true };
 		std::atomic<bool> sourceIdNoticeDirty{ false };
 		std::atomic<bool> sourceIdResetPending{ false };
@@ -480,10 +507,9 @@ namespace SourceResolutionMonitor
 		unsigned long long lastCuts = 0;
 		double qualitySmoothed = -1.0, bitsSmoothed = 0.0;
 		Snapshot snapshot;
-		std::deque<std::string> history;
-		std::string historyPath;
+		SourceHistory::Log historyLog;
+		uint64_t historyRotateBytes = 0;
 		std::chrono::steady_clock::time_point lastFlush{};
-		bool historyDirty = false;
 
 		// Look-ahead (render thread, plus its worker under aheadMutex).
 		void AheadWorker();
@@ -550,6 +576,11 @@ namespace SourceResolutionMonitor
 		void Transit(double factorX, double factorY, double now);
 		double engageMaxWait = 20.0, crossfade = 1.5, releaseFade = 0.25;
 		double autoPendingSince = 0.0, axisPendingSince = 0.0;
+		// SID-B: the per-axis gentle revert (a confidence-only fall or a missing reading), as the uniform path's disengage*.
+		bool axisDisengagePending = false;
+		bool mixedHoldLogged = false;   // render thread: the "holding: mixed picture (overlay)" decision text was given
+		double axisDisengageSince = 0.0;
+		unsigned long long axisDisengageCuts = 0, axisDisengageFrames = 0;
 		unsigned long long cutsNotUsable = ~0ull;   // a cut whose moment is not known (a lost copy): not switched on
 		double nextFadeSeconds = 0.0;
 		double fadeFromX = 1.0, fadeFromY = 1.0, lastFactorX = 1.0, lastFactorY = 1.0, fadeStart = 0.0, fadeDuration = 0.0;
