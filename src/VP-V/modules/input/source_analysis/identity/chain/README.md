@@ -1,6 +1,6 @@
 # Scaling-chain estimator (`input.source_analysis (identity/chain/)`, SID-C1)
 
-Pure units that find out from the picture lines alone whether, and from which size, the delivered picture was upscaled by the player, and with which kernel (doc 78 sections 2-4). Header-only C++14, deterministic, not wired yet: SID-C2 adds the worker, the P14g record and the consensus voter; the latch state machine is NOT here, these units return evidence and reason bits.
+Pure units that find out from the picture lines alone whether, and from which size, the delivered picture was upscaled by the player, and with which kernel (doc 78 sections 2-4). Header-only C++14, deterministic. SID-C1 units return evidence and reason bits; SID-C2a adds the latch state machine (`ChainLatch.h`), the P14g record and view (`../SourceGeometryProduct.h`, `../SourceGeometryView.h`) and the consensus voter (`../SourceIdVote.h`, `../SourceIdConsensus.h`); SID-C2b adds the worker that runs the units and publishes P14g, and the SourceFrameTap sink.
 
 Unit: input/source_analysis (identity/chain)
 
@@ -20,13 +20,27 @@ No keys: the estimator is not user-configurable. Its hidden tunables are listed 
 
 ## Products
 
-None yet. P14g `source_geometry` and the consensus voter come in SID-C2; these units return `VerifyResult`, `EvidenceUpdate` / `AxisSummary` and `ProbeResult` with reason bits (`kReason*` in `ChainCommon.h`).
+P14g `source_geometry` (`../SourceGeometryProduct.h`, held state, single writer, 375 packed bytes in a 512-byte frame, unit `SourceGeometry` v1; consumers read it only through `../SourceGeometryView.h`: `Latched()` = the applied, sticky values, `Provisional()` = the measured, current best; absent / stale / other version = the delivered geometry plus the engaged fallback `product.source_geometry`). `ChainLatch` produces the two geometries per axis. TODO (skeleton finisher, doc 78 section 11): reserve `source_geometry` in `core/ProductCatalog.h`; until then only the token constants `Geometry::kProductToken` / `kFallbackId` exist in code. The estimator units return `VerifyResult`, `EvidenceUpdate` / `AxisSummary` and `ProbeResult` with reason bits (`kReason*` in `ChainCommon.h`).
 
 ## Status and fallbacks
 
 Every abstention carries reason bits that C2 turns into the Ctrl+I line, the Config status and Ctrl+Alt+D: `LowDetail`, `Flat`, `Dark`, `Soft`, `NoPower`, `Mixed` (HOLD hint), `Masked`, `NoCandidates`, `ShortLines`, `NoReference`, `CoarseOnly`, `BadInput`. A native verdict is never produced without power, and a flat, dark or soft picture is UNSURE, never native.
 
+## Latch (SID-C2a, doc 78 section 5, `ChainLatch.h`)
+
+One `ChainLatch` per axis. `MakeFieldEvidence(summary, update, axisLen, settings, verify)` turns ChainEvidence's output into the latch's plain `FieldEvidence`; `Step(evidence, EvalContext{seq, timeUs, cut, blank, fade, repeat, discontinuity, activeAreaChanged})` returns a `LatchOutput` {state, `measured` and `applied` `Geometry::AxisGeom`, changed flags (state, measured, applied, kernel), `bypassedTMin`, `resetEvidence`, reason, reason bits}. The worker (SID-C2b) sets `cut`, `blank` and `fade` on the first Step after the event and calls `ChainEvidence::ResetAxis` when `resetEvidence` is set.
+
+- Terms: LATCHED is the identity decision. CANDIDATE -> LATCHED when the best hypothesis (a size, or native with a proven power probe) has LLR >= c1 over >= 4 informative evaluations of the SAME hypothesis (+-1 px) spanning >= 2 shots (cuts) or >= 5 s. A visible re-base still waits for the Monitor's engage moments; the re-base is not a precondition of LATCHED. `applied` = the LATCHED (sticky) values, `measured` = the current best (provisional).
+- States: UNKNOWN, PROVISIONAL (LLR > 0), CANDIDATE (>= c1, dwell not met), LATCHED, HOLD (> 20% contradicting lines, ChainEvidence's `kReasonMixed` hint: no transitions, runs cleared), ABSTAIN (a non-informative evaluation: dark, flat, soft, no power; the latched value stands, reason bits kept), UNSTABLE.
+- While latched, contrary evidence is a CUSUM per hypothesis built from the per-evaluation increments (floor 0, ceiling c2, gain inside one shot capped at the per-shot cap): ChainEvidence's totals never forget, so after a long upscaled film they would bury a later native menu. The held hypothesis has its own CUSUM (it starts at c2), so `measured` can move to the contrary hypothesis within a few evaluations while `applied` waits.
+- Revert (the applied value changes): a contrary hypothesis with CUSUM >= c2 for >= 3 evaluations and >= 3 s (with power: native evidence exists only with a seen probe), and >= T_min (2 x dwell, floor 10 s) after the last LATCHED change. Inside T_min it reads "held: min hold".
+- Regime boundary toward native (a native hypothesis, or a larger n): a hypothesis whose positive run STARTED after a cut / blank / fade flag (within one dwell of it, flag after the last change), persisting >= 3 informative evaluations at the per-shot cap (c1 / 2: one shot cannot show more; c2 needs three shots) bypasses T_min. Toward a re-base nothing bypasses it.
+- Absence of evidence keeps the latched value. Two sizes alternating within ~60 s: UNSTABLE, the higher n is applied (native counts as the highest); the lower partner returning only refreshes the window. Kernel and phase changes never re-latch while n holds: an applied kernel is set when verified (conf >= `kernelConfMin`, "n known, kernel unsure" until then), changed only on a sustained other kernel (>= 3 evaluations, >= 3 s, >= T_min since the last kernel change); n, the state and the latch timers do not move. A measured phase move below the tolerance is no change.
+- A discontinuity or an active-area change = UNKNOWN (everything cleared, `resetEvidence`). A repeat changes nothing. Source time never steps backwards inside the latch. Runs (acquisition, contrary) are consecutive: a gap of informative evaluations longer than T_min, or a HOLD, restarts them.
+
 ## Tests
+
+`identity/tests/ChainLatchTests.cpp` (CPU, hand-made evidence; levels from the shipped evidence settings): `ChainLatchTests` (acquisition, T_min, regime boundary, HOLD, ABSTAIN, UNSTABLE, kernel changes, discontinuity, repeat, adapter, determinism). The estimator units' tests:
 
 `identity/tests/ChainUnitTests.cpp` (CPU only, synthetic only: a 1/f-like scene from value-noise octaves in the ratio 0.59 plus grain, fixed-seed LCG): `ChainKernelBankTests`, `ChainLineSamplerTests`, `ChainVerifierTests`, `ChainProposerTests`, `ChainEvidenceTests`, `ChainProbeTests`, `ChainTimingTests` (logs milliseconds for ONE evaluation at 3840x2160 with 1 and 3 candidates, cold and warm; no timing assertion). Chains: 1/2 with every kernel family, 2/3, 1/3, 5/12, 8- and 10-bit rounding after the upscale, USM 0.6, double scaling 1/3 to 1/2, letterbox; the loop-night case (textured 8-bit 1/2 bilinear and bicubic reach c1 within 15 evaluations); natives at several detail levels including an 8-px blocky one; flat frames abstain; the probe is seen on textured pictures and unseen on flat, soft and dark ones; two runs, other candidate order and a warm or tiny cache give identical bytes. Run: `vstest.console.exe x64\Release\VideoProcessor-Test.dll /TestCaseFilter:"FullyQualifiedName~ChainKernelBankTests|FullyQualifiedName~ChainLineSamplerTests|FullyQualifiedName~ChainVerifierTests|FullyQualifiedName~ChainProposerTests|FullyQualifiedName~ChainEvidenceTests|FullyQualifiedName~ChainProbeTests|FullyQualifiedName~ChainTimingTests" /Logger:trx`. No GPU. The class set builds about 25 synthetic 1080p scenes and runs about 100 analyses: allow a few minutes in Release.
 
@@ -98,6 +112,17 @@ Every tunable is a member of a settings struct with its default in the header (h
 | chain_probe_min_gate_lines_floor | ProbeSettings::minGateLinesFloor | int | 1..16 | 3 | gate as the evidence stage; tiers: same on all |
 | chain_probe_trim_fraction | ProbeSettings::trimFraction | float | 0..0.4 | 0.2 | trimmed mean of the probe statistic; tiers: same on all |
 | chain_probe_max_lines | ProbeSettings::maxLines | int | 4..64 | 16 | lines the probe uses, evenly spread (F0: the size is right down to 8 lines); tiers: budget-governed |
+| chain_dwell_evaluations | LatchSettings::dwellEvaluations | int | 1.. | 4 | informative evaluations a candidate must persist before LATCHED (doc 78 section 4); tiers: same on all |
+| chain_dwell_shots | LatchSettings::dwellShots | int | 1.. | 2 | ... spanning this many shots, or ...; tiers: same on all |
+| chain_dwell_us | LatchSettings::dwellUs | int64 us | 1e6.. | 5000000 | ... this long (source time); the dwell T_min is derived from; tiers: same on all |
+| chain_min_hold_floor_us | LatchSettings::minHoldFloorUs | int64 us | 1e6.. | 10000000 | T_min = max(2 x dwell, this floor): the shortest time between two LATCHED changes; tiers: same on all |
+| chain_contrary_evaluations | LatchSettings::contraryEvaluations | int | 1.. | 3 | T2: evaluations the contrary evidence must stay at c2 (also the kernel-change run); tiers: same on all |
+| chain_contrary_us | LatchSettings::contraryUs | int64 us | 1e6.. | 3000000 | T2: ... for this long; tiers: same on all |
+| chain_regime_evaluations | LatchSettings::regimeEvaluations | int | 1.. | 3 | informative evaluations of a hypothesis that started after a cut / blank / fade (T_min bypass toward native); tiers: same on all |
+| chain_unstable_window_us | LatchSettings::unstableWindowUs | int64 us | 1e6.. | 60000000 | two sizes alternating within this = UNSTABLE; tiers: same on all |
+| chain_kernel_conf_min | LatchSettings::kernelConfMin | float | 0..1 | 0.5 | a kernel is VERIFIED (the re-base may use it) at or above this confidence; the setting the Monitor gate's "kernel unsure" hold refers to; tiers: same on all |
+| chain_kernel_margin_scale | LatchSettings::kernelMarginScale | float ln units | 1e-3..1 | 0.05 | family margin -> confidence 1 - exp(-margin / scale); PLACEHOLDER until the calibration run; tiers: same on all |
+| chain_phase_tolerance | LatchSettings::phaseTolerance | float | 0..1 | 0.25 | a measured phase move below this is no change (= VerifierSettings::phaseStep); tiers: same on all |
 
 ## Files
 
@@ -110,6 +135,7 @@ Every tunable is a member of a settings struct with its default in the header (h
 | `DescaleVerifier.h` | 3b | `DescaleVerifier::Evaluate`: coarse scan, exact stage, kernel and family margins, floor, per-line values, segment map; operator cache keyed by (N, n, kernel, phase step, window) |
 | `ChainNullTables.h` | 4 | `NullTables` (placeholder, conservative), `ClassifyLatent` (k/8, k/16, rationals <= 6, generic) |
 | `ChainEvidence.h` | 4 | `ChainEvidence`: line gate, spatial agreement, LLR increments, clustering, per-shot cap, two-axis prior, thresholds c1/c2 |
+| `ChainLatch.h` | C2a | `ChainLatch` (one per axis), `LatchSettings`, `LatchLevels` (c1, c2, per-shot cap from the evidence thresholds), `FieldEvidence` + `MakeFieldEvidence`, `EvalContext`, `LatchOutput`, `LatchReason`, `LatchStats` |
 | `PowerProbe.h` | 5 | `PowerProbe::Run`: synthetic upscale of the sampled lines at ratio 0.61, "seen" / "unseen" with reason; give it a verifier instance of its own |
 
 ## Method (analysis by synthesis)

@@ -26,7 +26,7 @@ namespace SourceIdentity
 	// Why a field holds its value, as a compact code (FieldResult::reason strings, stable text via ReasonText).
 	enum class ReasonCode : uint8_t
 	{
-		NoVotes = 0, Agrees, Changed, HeldDisagreement, HeldWeak, HeldTooFew, HeldDwell, HeldMinHold, HeldStale, Veto, Count
+		NoVotes = 0, Agrees, Changed, HeldDisagreement, HeldWeak, HeldTooFew, HeldDwell, HeldMinHold, HeldStale, Veto, Chain, Count
 	};
 
 	inline const char* ReasonText(ReasonCode r)
@@ -43,6 +43,7 @@ namespace SourceIdentity
 		case ReasonCode::HeldMinHold: return "held: min hold";
 		case ReasonCode::HeldStale: return "held: stale";
 		case ReasonCode::Veto: return "safety veto";
+		case ReasonCode::Chain: return "chain latched";
 		default: return "?";
 		}
 	}
@@ -64,7 +65,8 @@ namespace SourceIdentity
 		kFlagNoticeFired = 1u << 1,     // the one-time notice fired for this title
 		kFlagConsensusOn = 1u << 2,     // the worker ran with source_id_consensus on when it published
 		kFlagReading = 1u << 3,         // the classical monitor had a reading
-		kFlagShadow = 1u << 4           // SHADOW mode: published and logged, but the classical decision stands (consumers must not act on it)
+		kFlagShadow = 1u << 4,          // SHADOW mode: published and logged, but the classical decision stands (consumers must not act on it)
+		kFlagChainVote = 1u << 5        // SID-C2a: a fresh chain (P14g) vote was submitted to the consensus on this evaluation
 	};
 
 	// What the source is (the latched consensus state) plus the evidence behind it. Logical form; Pack/Unpack are the codec.

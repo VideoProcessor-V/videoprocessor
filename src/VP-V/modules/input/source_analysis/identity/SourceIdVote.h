@@ -24,7 +24,9 @@ namespace SourceIdentity
 {
 	enum class Field { AxisH = 0, AxisV, Kernel, Codec, Quality, Count };
 	enum class CodecClass { Unknown = 0, Avc, Hevc, Vp9, Av1, Vvc, Lcevc, Other };
-	enum class VoterId { ClassicalResolution = 0, ClassicalKernel, BitrateQuality, IdNet, Count };
+	// Chain (SID-C2a): the scaling-chain estimator's LATCHED geometry (P14g applied values), read from the latest sealed record by the
+	// worker pipeline. With the consensus on it is the AUTHORITY for the fields it votes on (SourceIdConsensus.h).
+	enum class VoterId { ClassicalResolution = 0, ClassicalKernel, BitrateQuality, IdNet, Chain, Count };
 
 	constexpr int kFieldCount = static_cast<int>(Field::Count);
 	constexpr int kVoterCount = static_cast<int>(VoterId::Count);
@@ -172,6 +174,58 @@ namespace SourceIdentity
 				++tier;
 		v.h.qualityTier = tier;
 		SetField(v, Field::Quality, s.bitrateQualityConfidence);
+		return v;
+	}
+
+	// The chain estimator's LATCHED geometry as the voter sees it (the call site fills it from the sealed P14g record; plain, so this
+	// header does not include the product). A field the chain has not latched is not voted: the classical voters decide it.
+	struct ChainAxisReading
+	{
+		bool latched = false;                 // an applied claim exists for the axis (native included)
+		double ratio = 1.0;                   // applied n / N (1 = native)
+	};
+
+	struct ChainReading
+	{
+		bool valid = false;                   // a fresh, usable record
+		ChainAxisReading axis[2];
+		int kernelClassical = -1;             // the verified kernel as the classical (KernelInverse) index, -1 = none / unverified
+		double kernelConf = 0.0;
+		uint64_t seq = 0;
+		int64_t timeUs = 0;
+	};
+
+	// Chain KernelBank index (chain/KernelBank.h: bilinear, bicubic 0/0.5, 0/0.6, 1/3 1/3, lanczos2/3/4, spline16/36/64) to the classical
+	// KernelInverse index (bicubic C0.5, C0.6, C0.75, lanczos2/3/4, bilinear). No classical equivalent: -1 (the chain abstains on Kernel).
+	inline int ChainKernelToClassical(int chainIndex)
+	{
+		static const int kMap[10] = { 6, 0, 1, -1, 3, 4, 5, -1, -1, -1 };
+		return chainIndex >= 0 && chainIndex < 10 ? kMap[chainIndex] : -1;
+	}
+
+	inline Vote ChainVote(const ChainReading& r)
+	{
+		Vote v;
+		v.voter = VoterId::Chain;
+		v.evidenceSeq = r.seq;
+		v.evidenceTimeUs = r.timeUs;
+		if (!r.valid)
+			return v;
+		if (r.axis[0].latched && r.axis[0].ratio > 0.0)
+		{
+			v.h.ratioH = r.axis[0].ratio;
+			SetField(v, Field::AxisH, 1.0);
+		}
+		if (r.axis[1].latched && r.axis[1].ratio > 0.0)
+		{
+			v.h.ratioV = r.axis[1].ratio;
+			SetField(v, Field::AxisV, 1.0);
+		}
+		if (r.kernelClassical >= 0)
+		{
+			v.h.kernel = r.kernelClassical;
+			SetField(v, Field::Kernel, r.kernelConf > 0.0 ? r.kernelConf : 1.0);
+		}
 		return v;
 	}
 

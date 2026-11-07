@@ -27,6 +27,12 @@
 //     contrary hypothesis has persisted for >= regimeEvaluations evaluations after a cut / blank / fade flag
 //     (NoteRegimeFlag, fed from the QualitySample flags) that came after the field's last change, with the
 //     hypothesis starting at or after the flag and within one dwell of it. A boundary bypasses T_min only, never the dwell.
+//   - CHAIN AUTHORITY (SID-C2a): the Chain voter (the scaling-chain estimator's LATCHED geometry, already hysteretic in its own
+//     latch) is the authority for the fields it votes on: a NEW chain decision is adopted at once, without this consensus's dwell or
+//     T_min. The classical voters decide a field only while the chain does not vote on it (UNKNOWN / ABSTAIN / not latched). The
+//     classical safety veto stays the contrary evidence (it only arrives from the sustained-native rule); while it is active the chain
+//     value is not adopted, and when it lapses the chain value is re-adopted once T_min has passed. Settings::chainAuthority=false
+//     makes the chain a normal weighted voter.
 // Time is always SOURCE time passed by the caller; there is no clock, no thread, no randomness.
 //
 // The ONLY way consensus moves a re-base stamp is IndicatorPort::AdvanceRebase, once per changed
@@ -61,11 +67,13 @@ namespace SourceIdentity
 
 	struct Settings
 	{
-		// Trust per voter, indexed by VoterId: ClassicalResolution, ClassicalKernel, BitrateQuality, IdNet.
-		double trust[kVoterCount] = { 1.0, 1.0, 0.5, 1.0 };
+		// Trust per voter, indexed by VoterId: ClassicalResolution, ClassicalKernel, BitrateQuality, IdNet, Chain.
+		double trust[kVoterCount] = { 1.0, 1.0, 0.5, 1.0, 1.0 };
 		// Maximum evidence age (microseconds of source time) per voter. The classical voters are
 		// refreshed every few analysis intervals; the net is event-driven, so its vote may be old.
-		int64_t maxEvidenceAgeUs[kVoterCount] = { 4000000, 6000000, 4000000, 30000000 };
+		// The chain's record is republished at every analysed frame; its age is the evaluation interval when latched (5 s) x 2.
+		int64_t maxEvidenceAgeUs[kVoterCount] = { 4000000, 6000000, 4000000, 30000000, 10000000 };
+		bool chainAuthority = true;          // the Chain voter's latched fields are adopted without dwell (see the header comment)
 		double enterSupport = 0.67;          // weighted share a candidate needs to start
 		double enterMinWeight = 0.25;        // absolute weighted confidence a candidate needs
 		double exitDissent = 0.5;            // a pending candidate is dropped when dissent exceeds this
@@ -169,6 +177,7 @@ namespace SourceIdentity
 		uint64_t vetoes = 0;                 // safety vetoes that moved an axis to native
 		uint64_t regimeBypasses = 0;         // changes that bypassed T_min at a regime boundary towards native
 		uint64_t tMinHolds = 0;              // evaluations that held a change because of T_min
+		uint64_t chainAdoptions = 0;         // field changes adopted from the Chain voter
 		uint64_t discontinuities = 0;
 	};
 
@@ -265,6 +274,8 @@ namespace SourceIdentity
 			bool vetoActive = false;
 			int64_t vetoSinceUs = 0;
 			int vetoFlagEvals = 0;
+			bool chainSeen = false;          // the Chain voter's value was seen (adopted or already equal) ...
+			double chainValue = 0.0;         // ... and this was it: a different value is a NEW chain decision
 		};
 		struct Group
 		{
@@ -374,6 +385,52 @@ namespace SourceIdentity
 				}
 			}
 
+			// Chain authority: a fresh Chain vote on this field decides it (no dwell, no T_min for a NEW chain decision).
+			const int chainIdx = static_cast<int>(VoterId::Chain);
+			if (s_.chainAuthority)
+			{
+				const Slot& cs = slot_[chainIdx];
+				if (cs.present && (cs.vote.fieldMask & FieldBit(f)) && cs.vote.confidence[fi] > 0.0 && Fresh(chainIdx, now))
+				{
+					const double v = FieldValue(cs.vote.h, f);
+					st.hasCandidate = false;
+					fr.support = 1.0;
+					fr.voters = 1;
+					fr.weight = cs.vote.confidence[fi] * s_.trust[chainIdx];
+					const bool isNew = !st.chainSeen || !Same(f, st.chainValue, v);
+					const bool tMinOk = !st.hasChanged || now - st.lastChangeUs >= s_.MinTimeBetweenChangesUs();
+					st.chainSeen = true;
+					st.chainValue = v;
+					if (Same(f, v, cur))
+					{
+						fr.reason = "chain latched";
+						return;
+					}
+					if (isNew || tMinOk)
+					{
+						SetFieldValue(cur_, f, v);
+						fr.value = FieldValue(cur_, f);
+						fr.changed = true;
+						fr.reason = "chain latched";
+						r.changedMask |= FieldBit(f);
+						st.hasChanged = true;
+						st.lastChangeUs = now;
+						++stats_.changes;
+						++stats_.chainAdoptions;
+						if (IsAxis(f))
+							axisCause[fi] = "ratio";
+						return;
+					}
+					// Differs from the chain's standing value (a classical veto moved it): the chain re-asserts after T_min.
+					fr.held = true;
+					fr.reason = "held: min hold";
+					++stats_.holds;
+					++stats_.tMinHolds;
+					return;
+				}
+				st.chainSeen = false;
+			}
+
 			// Collect the fresh votes, grouped by equal value, in VoterId order.
 			Group groups[kVoterCount];
 			int groupCount = 0;
@@ -384,6 +441,8 @@ namespace SourceIdentity
 				const Slot& sl = slot_[vi];
 				if (!sl.present || !(sl.vote.fieldMask & FieldBit(f)))
 					continue;
+				if (s_.chainAuthority && vi == chainIdx)
+					continue;   // the chain decided above (or does not vote on this field right now)
 				if (!Fresh(vi, now))
 				{
 					++fr.stale;

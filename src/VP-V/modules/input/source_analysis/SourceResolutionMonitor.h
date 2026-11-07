@@ -2,6 +2,7 @@
 
 #include <VP-V/modules/input/source_analysis/SourceHistoryLog.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceGeometryView.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdPipeline.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
 
@@ -222,6 +223,16 @@ namespace SourceResolutionMonitor
 		std::string SourceIdStatusLine(double seconds = -1.0) const;
 		// The auto-engage gate's own fallback: engaged while consensus is on but the record could not be used.
 		FallbackCatalog::Decision SourceIdGateFallback() const;
+		// SID-C2a: the chain estimator's P14g holder (nullptr = none; the holder must outlive the monitor's worker). Feeds the chain
+		// voter of the pipeline and the chain engage gate of AutoFactors. With consensus ON the chain is the authority for its LATCHED
+		// axes: AutoFactors may ADD a re-base for a chain-latched axis whose kernel is verified, at the unchanged engage moments
+		// (cut, black, low detail, fast pan, else the crossfade after the max wait). "n known, kernel unsure" holds the re-base
+		// (SourceIdChainHold says so). Shadow and Off: AutoFactors is the classical decision, byte-identical to Off.
+		void SetGeometrySource(const SourceIdentity::Geometry::HeldState* held);
+		// Engaged (product.source_geometry) while consensus is on but the geometry record is absent, stale or of another version.
+		FallbackCatalog::Decision SourceIdGeometryFallback() const;
+		// Why the chain re-base is held right now ("" = not held): n known with the kernel unsure, or the classical veto standing.
+		std::string SourceIdChainHold() const;
 		// Render thread: apply the consensus's re-base requests to the Indicator port, each generation exactly once.
 		int ApplySourceIdRebase(SourceIdentity::IndicatorPort& port);
 		// Render thread: true once per firing of the one-time "stream quality dropped" notice (`seen`: the caller's serial).
@@ -499,6 +510,21 @@ namespace SourceResolutionMonitor
 		SourceIdentity::RebaseApplier sourceIdRebase;   // render thread
 		mutable std::mutex gateMutex;
 		FallbackCatalog::Decision gateDecision;         // written by AutoFactor(s), read for the status
+		FallbackCatalog::Decision geometryDecision;     // product.source_geometry, written by AutoFactors (gateMutex)
+		std::string chainHold;                          // the chain gate's current hold reason (gateMutex)
+		std::string chainHoldLogged;                    // render thread: the hold reason already given as a decision text
+		std::atomic<const SourceIdentity::Geometry::HeldState*> geometrySource{ nullptr };
+		// The chain gate at `now` (render thread): which axes the chain may engage (latched, kernel verified, consensus agrees).
+		struct ChainGate
+		{
+			bool on = false, fresh = false;
+			bool engage[2] = { false, false };
+			double ratio[2] = { 1.0, 1.0 };
+			bool claim[2] = { false, false };        // the chain has a latched claim for the axis (native included)
+			double claimRatio[2] = { 1.0, 1.0 };
+			std::string hold;
+		};
+		ChainGate SourceIdChainGate(double now, int nativeWidth, int nativeHeight);
 		// The gate's view of the record at `now` (render thread): fresh = usable; ratios are the latched axes (1 = native).
 		struct IdGate { bool on = false, fresh = false; double ratioH = 1.0, ratioV = 1.0; bool latchedH = false, latchedV = false; };
 		IdGate SourceIdGate(double now);

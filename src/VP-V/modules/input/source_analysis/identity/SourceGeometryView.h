@@ -22,6 +22,7 @@
 // Pure functions over plain structs (no monitor, no clock: `nowUs` is passed in). Header-only, C++14.
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/KernelBank.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -211,6 +212,65 @@ namespace SourceIdentity
 				o.dbl = s.dbl;
 			}
 			return g;
+		}
+
+		// The reasons of an abstention as words (Chain::kReason* bits), "" when none of them applies.
+		inline std::string ReasonWords(uint32_t bits)
+		{
+			std::string w;
+			auto add = [&](uint32_t bit, const char* text) {
+				if ((bits & bit) == 0)
+					return;
+				if (!w.empty())
+					w += ", ";
+				w += text;
+			};
+			add(Chain::kReasonDark, "dark");
+			add(Chain::kReasonFlat, "flat");
+			add(Chain::kReasonSoft, "soft");
+			add(Chain::kReasonNoPower, "no power");
+			add(Chain::kReasonLowDetail, "low detail");
+			add(Chain::kReasonMixed, "overlay");
+			return w;
+		}
+
+		// The chain part of the Ctrl+I / Config status line (doc 78 section 7): the latched geometry per axis, or why the classical
+		// voters decide ("classical (chain: <state>: <reasons>)"). `p` supplies the measured state and reasons of an unlatched axis.
+		inline std::string ChainStatusText(const LatchedGeometry& g, const ProvisionalGeometry& p)
+		{
+			if (!g.fromRecord)
+				return std::string("classical (chain: ") + g.reason + ")";
+			static const char* const kAxisName[2] = { "H", "V" };
+			std::string out;
+			bool any = false;
+			for (int a = 0; a < 2; ++a)
+			{
+				if (!out.empty())
+					out += "; ";
+				if (g.axis[a].latched)
+				{
+					any = true;
+					out += kAxisName[a];
+					if (g.axis[a].n == g.axis[a].N)
+						out += " native";
+					else
+					{
+						out += " " + std::to_string(g.axis[a].n) + "->" + std::to_string(g.axis[a].N) + " ";
+						out += g.axis[a].kernel.Known() ? Chain::Kernel(g.axis[a].kernel.index).name : "kernel unsure";
+					}
+					if (g.axis[a].state == LatchState::Unstable)
+						out += " (unstable)";
+				}
+				else
+				{
+					out += std::string(kAxisName[a]) + " classical (" + StateText(p.axis[a].state);
+					const std::string why = ReasonWords(p.axis[a].reasonBits);
+					if (!why.empty())
+						out += ": " + why;
+					out += ")";
+				}
+			}
+			return any ? "chain: " + out : "classical (chain: " + std::string(StateText(p.axis[0].state)) + ")";
 		}
 
 		// The status wording of the latched view: its fallback while the delivered geometry stands in, else the per-axis states.

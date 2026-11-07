@@ -458,13 +458,119 @@ if (tile < int(tiles) && g.y < ts) {
 		const SourceIdentity::QualityView v = QualityView(seconds);
 		SourceIdentity::Record rec;
 		const bool have = sourceId.Held().ReadLatest(0, rec);
-		return SourceIdentity::StatusLine(v, have ? &rec : nullptr);
+		std::string line = SourceIdentity::StatusLine(v, have ? &rec : nullptr);
+		// SID-C2a: with a chain estimator wired, say what it decided, or why the classical voters decide ("classical (chain: ...)").
+		const SourceIdentity::Geometry::HeldState* source = geometrySource.load(std::memory_order_acquire);
+		if (source != nullptr && SourceIdConsensus())
+		{
+			namespace Geo = SourceIdentity::Geometry;
+			Geo::Record grec;
+			const bool haveGeo = source->ReadLatest(0, grec);
+			const Snapshot s = Read();
+			Geo::Delivered delivered;
+			delivered.width = s.nativeWidth;
+			delivered.height = s.nativeHeight;
+			const int64_t nowUs = static_cast<int64_t>(std::llround(ClockNow(seconds) * 1e6));
+			const Geo::LatchedGeometry latched = Geo::Latched(haveGeo ? &grec : nullptr, delivered, nowUs);
+			const Geo::ProvisionalGeometry provisional = Geo::Provisional(haveGeo ? &grec : nullptr, delivered, nowUs);
+			line += " | " + Geo::ChainStatusText(latched, provisional);
+		}
+		return line;
 	}
 
 	FallbackCatalog::Decision Monitor::SourceIdGateFallback() const
 	{
 		std::lock_guard<std::mutex> lock(gateMutex);
 		return gateDecision;
+	}
+
+	void Monitor::SetGeometrySource(const SourceIdentity::Geometry::HeldState* held)
+	{
+		geometrySource.store(held, std::memory_order_release);
+		sourceId.SetGeometrySource(held);
+	}
+
+	FallbackCatalog::Decision Monitor::SourceIdGeometryFallback() const
+	{
+		std::lock_guard<std::mutex> lock(gateMutex);
+		return geometryDecision;
+	}
+
+	std::string Monitor::SourceIdChainHold() const
+	{
+		std::lock_guard<std::mutex> lock(gateMutex);
+		return chainHold;
+	}
+
+	Monitor::ChainGate Monitor::SourceIdChainGate(double now, int nativeWidth, int nativeHeight)
+	{
+		namespace Geo = SourceIdentity::Geometry;
+		ChainGate g;
+		g.on = SourceIdConsensus();
+		if (!g.on)
+		{
+			std::lock_guard<std::mutex> lock(gateMutex);
+			geometryDecision = FallbackCatalog::Released(Geo::kFallbackId);
+			chainHold.clear();
+			return g;
+		}
+		const Geo::HeldState* source = geometrySource.load(std::memory_order_acquire);
+		Geo::Record rec;
+		const bool have = source != nullptr && source->ReadLatest(0, rec);
+		const int64_t nowUs = static_cast<int64_t>(std::llround(now * 1e6));
+		Geo::Delivered delivered;
+		delivered.width = nativeWidth;
+		delivered.height = nativeHeight;
+		const Geo::LatchedGeometry view = Geo::Latched(have ? &rec : nullptr, delivered, nowUs);
+		{
+			std::lock_guard<std::mutex> lock(gateMutex);
+			geometryDecision = view.fallback;
+		}
+		if (!view.fromRecord)
+		{
+			std::lock_guard<std::mutex> lock(gateMutex);
+			chainHold.clear();
+			return g;
+		}
+		g.fresh = true;
+		// The consensus (P14) must have adopted the chain value: a classical veto standing, or the one-evaluation lag, keeps the
+		// chain from re-basing against it.
+		SourceIdentity::Record p14;
+		bool have14 = sourceId.Held().ReadLatest(0, p14);
+		if (have14 && p14.maxAgeUs > 0 && (nowUs - p14.timeUs > p14.maxAgeUs || nowUs < p14.timeUs - p14.maxAgeUs))
+			have14 = false;
+		const double tol = sourceId.Settings_().consensus.ratioTolerance;
+		for (int a = 0; a < 2; ++a)
+		{
+			const Geo::LatchedAxis& ax = view.axis[a];
+			if (!ax.latched)
+				continue;
+			g.claim[a] = true;
+			g.claimRatio[a] = ax.ratio;
+			if (ax.ratio >= 1.0 - tol)
+				continue;   // a native claim: there is nothing to engage
+			const char* axisName = a == 0 ? "horizontal" : "vertical";
+			if (!ax.kernel.Known())
+			{
+				if (g.hold.empty())
+					g.hold = std::string("chain: n known, kernel unsure (") + axisName + "): re-base held";
+				continue;
+			}
+			const double consensus = a == 0 ? p14.ratioH : p14.ratioV;
+			if (!have14 || std::fabs(consensus - ax.ratio) > tol * (std::max)(consensus, static_cast<double>(ax.ratio)))
+			{
+				if (g.hold.empty())
+					g.hold = std::string("chain: consensus has not adopted the latched ") + axisName + " size (classical veto or lag): re-base held";
+				continue;
+			}
+			g.engage[a] = true;
+			g.ratio[a] = ax.ratio;
+		}
+		{
+			std::lock_guard<std::mutex> lock(gateMutex);
+			chainHold = g.hold;
+		}
+		return g;
 	}
 
 	int Monitor::ApplySourceIdRebase(SourceIdentity::IndicatorPort& port)
@@ -1482,10 +1588,12 @@ if (tile < int(tiles) && g.y < ts) {
 		}
 		// The wanted per-axis factors: even sizes from the frame's own (general).
 		double wanted[2] = { 1.0, 1.0 };
+		const int sizes[2] = { nativeWidth, nativeHeight };
+		double ratios[2] = { 1.0, 1.0 };
 		if (s.reading && s.axisConfidence >= minimumConfidence)
 		{
-			const int sizes[2] = { nativeWidth, nativeHeight };
-			double ratios[2] = { s.axisRatioX, s.axisRatioY };
+			ratios[0] = s.axisRatioX;
+			ratios[1] = s.axisRatioY;
 			// Source identity: only latched axes engage, at the consensus's ratio (see AutoFactor).
 			const IdGate gate = SourceIdGate(now);
 			if (gate.fresh)
@@ -1493,20 +1601,34 @@ if (tile < int(tiles) && g.y < ts) {
 				ratios[0] = ratios[0] < 1.0 && gate.latchedH ? (std::max)(ratios[0], gate.ratioH) : 1.0;
 				ratios[1] = ratios[1] < 1.0 && gate.latchedV ? (std::max)(ratios[1], gate.ratioV) : 1.0;
 			}
-			for (int a = 0; a < 2; ++a)
-				if (ratios[a] < 1.0 && sizes[a] > 0)
-				{
-					const int px = 2 * static_cast<int>(std::lround(ratios[a] * sizes[a] * 0.5));
-					wanted[a] = px < sizes[a] ? static_cast<double>(px) / sizes[a] : 1.0;
-				}
 		}
+		// SID-C2a (consensus ON only): the chain ADDS a re-base for an axis it has latched with a verified kernel, whether or not the
+		// classical trackers have declared it. WHEN stays with the engage moments below. Shadow and Off: nothing here.
+		const ChainGate chain = SourceIdChainGate(now, nativeWidth, nativeHeight);
+		for (int a = 0; a < 2; ++a)
+			if (chain.engage[a])
+				ratios[a] = chain.ratio[a];
+		for (int a = 0; a < 2; ++a)
+			if (ratios[a] < 1.0 && sizes[a] > 0)
+			{
+				const int px = 2 * static_cast<int>(std::lround(ratios[a] * sizes[a] * 0.5));
+				wanted[a] = px < sizes[a] ? static_cast<double>(px) / sizes[a] : 1.0;
+			}
 		const double tolerance = 0.01;
 		std::string axisWhy;
 		const bool up = wanted[0] > axisApplied[0] + tolerance || wanted[1] > axisApplied[1] + tolerance;
 		// SID-B (D17): only a RISEN axis reading (the tracker's sustained rule) or a discontinuity (the reset above) is
 		// immediate; a confidence-only fall or a missing reading takes the gentle path, as the uniform path does.
-		const bool risen = s.reading && ((s.axisRatioX > axisApplied[0] + tolerance && wanted[0] > axisApplied[0] + tolerance) ||
-			(s.axisRatioY > axisApplied[1] + tolerance && wanted[1] > axisApplied[1] + tolerance));
+		// SID-C2a: a chain-latched return to native (its own latch decided: sustained contrary evidence or a regime boundary) is
+		// immediate too.
+		const double chainTol = sourceId.Settings_().consensus.ratioTolerance;
+		bool chainRisen = false;
+		for (int a = 0; a < 2; ++a)
+			if (chain.fresh && chain.claim[a] && chain.claimRatio[a] >= 1.0 - chainTol && axisApplied[a] < 1.0 - tolerance &&
+				wanted[a] > axisApplied[a] + tolerance)
+				chainRisen = true;
+		const bool risen = chainRisen || (s.reading && ((s.axisRatioX > axisApplied[0] + tolerance && wanted[0] > axisApplied[0] + tolerance) ||
+			(s.axisRatioY > axisApplied[1] + tolerance && wanted[1] > axisApplied[1] + tolerance)));
 		if (!up) axisDisengagePending = false;
 		auto applyUp = [&]() {
 			axisApplied[0] = (std::max)(axisApplied[0], wanted[0]);
@@ -1579,6 +1701,18 @@ if (tile < int(tiles) && g.y < ts) {
 		}
 		else if (!s.holdingMixed)
 			mixedHoldLogged = false;
+		// SID-C2a: the chain held re-base is said once per reason (n known, kernel unsure).
+		if (!chain.hold.empty())
+		{
+			if (chain.hold != chainHoldLogged)
+			{
+				chainHoldLogged = chain.hold;
+				if (axisWhy.empty())
+					axisWhy = chain.hold;
+			}
+		}
+		else
+			chainHoldLogged.clear();
 		if (!axisWhy.empty())
 		{
 			char row[200];

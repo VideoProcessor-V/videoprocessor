@@ -16,11 +16,13 @@
 #include <VP-V/modules/input/source_analysis/identity/AbrNoticePolicy.h>
 #include <VP-V/modules/input/source_analysis/identity/AbrStepDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/FrameQuality.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdConsensus.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdProduct.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdVote.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -83,6 +85,39 @@ namespace SourceIdentity
 		std::vector<Request> requests_;
 	};
 
+	// The chain voter's view of a sealed P14g record: the LATCHED (applied) axes, and the applied kernel when it is verified (the
+	// latch sets an applied kernel only above its confidence setting) mapped to the classical kernel index.
+	inline ChainReading ChainReadingOf(const Geometry::Record& g)
+	{
+		ChainReading r;
+		r.valid = true;
+		r.seq = g.evalSeq;
+		r.timeUs = g.evalTimeUs;
+		for (int a = 0; a < 2; ++a)
+		{
+			const Geometry::AxisGeom& ax = g.applied[a];
+			if ((ax.state == Geometry::LatchState::Latched || ax.state == Geometry::LatchState::Unstable) && ax.n > 0 && ax.N > 0)
+			{
+				r.axis[a].latched = true;
+				r.axis[a].ratio = static_cast<double>(ax.ratio);
+			}
+		}
+		for (int a = 0; a < 2 && r.kernelClassical < 0; ++a)
+		{
+			const Geometry::AxisGeom& ax = g.applied[a];
+			if (r.axis[a].latched && ax.kernelIndex >= 0)
+			{
+				const int k = ChainKernelToClassical(ax.kernelIndex);
+				if (k >= 0)
+				{
+					r.kernelClassical = k;
+					r.kernelConf = static_cast<double>(ax.kernelConf);
+				}
+			}
+		}
+		return r;
+	}
+
 	struct FrameInput
 	{
 		uint64_t seq = 0;
@@ -104,6 +139,9 @@ namespace SourceIdentity
 			: s_(s), consensus_(s.consensus), detector_(s.detector), notice_(s.notice), signal_(s.quality) {}
 
 		void SetConsensusOn(bool on) { consensusOn_ = on; }
+		// SID-C2a: the P14g holder the chain estimator publishes into (nullptr = no chain voter). Any thread; the worker reads it.
+		void SetGeometrySource(const Geometry::HeldState* source) { geometry_.store(source, std::memory_order_release); }
+		const Geometry::HeldState* GeometrySource() const { return geometry_.load(std::memory_order_acquire); }
 		// SHADOW: the record is published (P14) and the would-be changes are logged, but the classical decision stands.
 		void SetShadow(bool on) { shadow_ = on; }
 		void SetNoticeEnabled(bool on)
@@ -179,6 +217,23 @@ namespace SourceIdentity
 			if (in.cut || in.blank || in.fade)
 				consensus_.NoteRegimeFlag(in.timeUs);   // the QualitySample flags: a regime boundary may bypass T_min
 
+			// The chain voter: the latest sealed P14g record with evalSeq <= this frame (lag <= one evaluation), when it is fresh,
+			// of this stream and of this unit version. Anything else submits an empty vote: the classical voters decide.
+			bool chainVoted = false;
+			const Geometry::HeldState* geometry = geometry_.load(std::memory_order_acquire);
+			if (geometry != nullptr)
+			{
+				ChainReading cr;
+				Geometry::Record g;
+				if (geometry->ReadLatest(in.seq, g) && !g.IsStale(in.timeUs) &&
+					(in.streamKey == 0 || g.streamKey == 0 || g.streamKey == in.streamKey))
+				{
+					cr = ChainReadingOf(g);
+					chainVoted = cr.axis[0].latched || cr.axis[1].latched;
+				}
+				consensus_.Submit(ChainVote(cr));
+			}
+
 			DeferredIndicatorPort port;
 			const Result result = consensus_.Evaluate(in.seq, in.timeUs, &port);
 			latchedMask_ = static_cast<uint8_t>(latchedMask_ | result.changedMask);
@@ -211,7 +266,7 @@ namespace SourceIdentity
 			Record r;
 			r.flags = static_cast<uint16_t>((consensusOn_ ? kFlagConsensusOn : 0) | (shadow_ ? kFlagShadow : 0) | (in.classical.reading ? kFlagReading : 0) |
 				(haveEvent_ && lastEvent_.direction == AbrDirection::Drop ? kFlagDropEventSeen : 0) |
-				(noticeFired_ ? kFlagNoticeFired : 0));
+				(noticeFired_ ? kFlagNoticeFired : 0) | (chainVoted ? kFlagChainVote : 0));
 			r.seq = in.seq;
 			r.timeUs = in.timeUs;
 			r.consensusGen = consensusGen_;
@@ -278,6 +333,7 @@ namespace SourceIdentity
 		NoticePolicy notice_;
 		FrameQuality::Signal signal_;
 		HeldState held_;
+		std::atomic<const Geometry::HeldState*> geometry_{ nullptr };
 		bool consensusOn_ = false;
 		bool shadow_ = false;
 		double level_ = 1.0;
