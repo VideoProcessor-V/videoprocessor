@@ -123,10 +123,11 @@ class Acc:
         self.P.append(p); self.T.append(tr)
         pred = np.isin(ro, ["I", "P"])
         v["n"] += len(tr)
-        conf = (p >= 0.8) | (p <= 0.2)
+        nh = ro != "HALT"
+        conf = ((p >= 0.8) | (p <= 0.2)) & nh
         v["nconf"] += int(conf.sum())
         v["wrong"] += int((conf & (((p >= 0.8) & ~tr) | ((p <= 0.2) & tr))).sum())
-        v["conf_a"] += int((p >= 0.8).sum()); v["wrong_a"] += int(((p >= 0.8) & ~tr).sum())
+        v["conf_a"] += int((pred).sum()); v["wrong_a"] += int((pred & ~tr).sum())
         v["abst"] += int((ro == "?").sum()); v["halt"] += int((ro == "HALT").sum())
         v["ta"] += int(tr.sum()); v["pa"] += int(pred.sum()); v["tpa"] += int((tr & pred).sum())
         tI = ty == "I"; pI = ro == "I"
@@ -159,7 +160,7 @@ class Acc:
 
 
 HEAD = ("| set | frames | truth anchors | anchor recall | anchor precision | I truth | I recall / prec | P-anchor truth | "
-        "P-anchor recall / prec | confident-wrong | wrong among conf. anchors | abstain+HALT | high-precision op. point (thr: recall, precision) |\n"
+        "P-anchor recall / prec | confident-wrong | wrong among called anchors | abstain+HALT | high-precision op. point (thr: recall, precision) |\n"
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 
 

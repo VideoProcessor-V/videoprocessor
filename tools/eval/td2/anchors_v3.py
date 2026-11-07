@@ -3,14 +3,14 @@
 """Anchor detector v3 (offline study prototype for the quality_pattern unit, S-13). Adds to v2:
   1. GOP cadence lock: a phase-locked loop over the stage-1 anchor decisions (period / phase of the P anchors, and of the I's);
      it PREDICTS the next anchor position, each prediction is CONFIRMED frame by frame, the lock is held while confirmations
-     agree and RESET at a scene cut, an overlay onset (HALT), a repeat-drop discontinuity, a miss streak or sustained
+     agree and RESET at a scene cut, an overlay onset (HALT), a miss streak or sustained
      disagreement. The lock state and the offset to the predicted position are features of the stage-2 model (learned weights).
   2. "B is a stitch": per-frame residual of the motion-compensated blend of t-1 and t+1 (lead) / of t-1 (causal), half-res
      Farneback flow computed here (the kit vectors on disk cover only a few cases).
   3. Skip signature after an I: copy share of t+1 against t minus copy share of t against t-1.
   4. Overlay exclusion: blocks that are exact copies of the previous frame over 8 consecutive pairs and carry gradient (static
      sharp pixels: subtitles, menu panels) are excluded from the features; an abrupt compact change (overlay onset/removal)
-     raises HALT for 8 frames until the exclusion mask has formed, and resets the lock.
+     raises HALT for 8 frames until the exclusion mask has formed, and resets the lock once at the onset. (Repeat-drop discontinuities arrive as cut/onset flags of the next kept frame; no separate input.)
   5. Optional grid-free mode (gridfree=True): drops the coding-grid features (blockiness, DCT zero pattern); used for rescaled
      sources when no native-geometry estimate is available.
 The decision at t uses frames <= t + lead only: stage 1 sees `lead` frames ahead, the lock and stage 2 use past decisions and the
@@ -186,10 +186,10 @@ def feature_matrix3(F, lead, gridfree=False):
     add("d1_res_prev", rp - av._shift(rp, 1))
     if lead >= 1:
         rb = F["res_bi"]
-        add("z_res_bi", av._winz(rb, 8, lead), ind=True)
+        add("z_res_bi", av._winz(rb, 8, lead - 1), ind=True)
         add("res_ratio", F["res_bi"] - F["res_pair"])
-        add("z_res_ratio", av._winz(F["res_bi"] - F["res_pair"], 8, lead))
-        add("z_res_gap", av._winz(rp - rb, 8, lead))
+        add("z_res_ratio", av._winz(F["res_bi"] - F["res_pair"], 8, lead - 1))
+        add("z_res_gap", av._winz(rp - rb, 8, lead - 1))
         c1 = F["copy1"]
         add("skipsig", av._shift(c1, -1) - c1)
     X = np.hstack(cols)
@@ -218,8 +218,10 @@ def lock_run(p1, cut, halt, thr=0.6, pI=None):
         reset = None
         if cut[t] > 0.6:
             reset = "lock_reset_cut"
-        elif halt[t] > 0:
+        elif halt[t] > 0 and (t == 0 or halt[t - 1] == 0):
             reset = "lock_reset_overlay"
+        elif halt[t] > 0:
+            st, last, T, miss, dis, anchors = 0, None, None, 0, 0, []
         if reset:
             st, last, T, miss, dis, anchors = 0, None, None, 0, 0, []
             reason[t] = reset
@@ -319,7 +321,9 @@ class Detector3:
             tr = [j for j in range(len(items)) if groups[j] != groups[i]]
             m = av.Logit(self.l2).fit(np.vstack([X[j][1:] for j in tr]), np.concatenate([ya[j][1:] for j in tr]))
             oof.append(m.proba(X[i]))
-            oofI.append(self.mI0.proba(X[i]))
+            mi = av.Logit(self.l2).fit(np.vstack([X[j][1:][items[j][1][1:]] for j in tr]),
+                                       np.concatenate([isI[j][1:][items[j][1][1:]].astype(float) for j in tr]))
+            oofI.append(mi.proba(X[i]))
         S = []
         for p, pi_, (F, _, _) in zip(oof, oofI, items):
             p = p.copy(); p[0] = 0.5

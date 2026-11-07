@@ -147,8 +147,8 @@ def overlay_case(base, kind, out_id):
                 g.write(buf)
             for t in range(nb):
                 g.write(fb_.read(fb))
-        ta = av.truth_anchor(base["qp"][:na], base["types"][:na])
-        tb = av.truth_anchor(other["qp"][:nb], other["types"][:nb])
+        ta = av.truth_anchor(base["qp"], base["types"])[:na]
+        tb = av.truth_anchor(other["qp"], other["types"])[:nb]
         c["frames"] = na + nm + nb
         c["types"] = base["types"][:na] + "B" * nm + other["types"][:nb]
         c["ref_types"] = base["ref_types"][:na] + "b" * nm + other["ref_types"][:nb]
@@ -177,13 +177,14 @@ def overlay_case(base, kind, out_id):
         qa = av.truth_anchor(base["qp"], base["types"])
         tr, ty, rf, qp = [], "", "", []
         for i, f_ in zip(ids, fr):
-            if f_ <= 0.2 + 1e-6:
+            if f_ >= 0.8 - 1e-6:
+                tr.append(False); ty += base["types"][i + 1]; rf += base["ref_types"][i + 1]; qp.append(None)   # unscored twin phase
+            elif f_ <= 0.2 + 1e-6:
                 tr.append(bool(qa[i])); ty += base["types"][i]; rf += base["ref_types"][i]; qp.append(base["qp"][i])
-            elif f_ >= 0.8 - 1e-6:
-                tr.append(bool(qa[i + 1])); ty += base["types"][i + 1]; rf += base["ref_types"][i + 1]; qp.append(base["qp"][i + 1])
             else:
                 tr.append(False); ty += "B"; rf += "b"; qp.append(None)
-        c.update(frames=len(ids), types=ty, ref_types=rf, qp=qp, truth=tr, w=w, h=h)
+        c.update(frames=len(ids), types=ty, ref_types=rf, qp=qp, truth=tr, w=w, h=h,
+                 score=[not (f_ >= 0.8 - 1e-6) for f_ in fr])
         c["events"] = [[0, "fps_conv_blend_23.976_to_59.94"]]
     c.pop("_other", None)
     json.dump(c, open(out + ".json", "w"))
