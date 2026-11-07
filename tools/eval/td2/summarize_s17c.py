@@ -49,12 +49,20 @@ def panel_net(r, kind):
     return math.sqrt(max(raw - fl, 0.0))
 
 
+def worst_panel(r, off, kind):
+    p, p0 = r.get("band_true_panels") or {}, off.get("band_true_panels") or {}
+    v = [p[k]["net"] / p0[k]["net"] for k in p if k.startswith(kind) and p0[k]["net"] >= s17b.OFF_BAND_MIN]
+    return max(v) if v else None
+
+
 def ratios(r, off):
     """(dark, sky, detail) band_true ratio vs off from the panels; None when the case has no ground truth / no off banding."""
     out = {}
     for kind in ("dark", "sky"):
         a, b = panel_net(r, kind), panel_net(off, kind)
         out[kind] = None if (a is None or b is None or b < s17b.OFF_BAND_MIN) else a / b
+        wp = worst_panel(r, off, kind)
+        out[kind + "_worst"] = wp
     return out
 
 
@@ -83,9 +91,9 @@ def cells_for(d, spec, off):
     law = None
     if syn:
         if rt.get("dark") is not None and rt.get("sky") is not None:
-            law = rt["dark"] <= LAW_MAX and rt["sky"] <= LAW_MAX
-            lc = "dark %.2f (%.3f/%.3f), sky %.2f (%.3f/%.3f) %s" % (
-                rt["dark"], panel_net(r, "dark"), panel_net(off, "dark"), rt["sky"], panel_net(r, "sky"), panel_net(off, "sky"), ok(law))
+            law = max(rt["dark"], rt.get("dark_worst") or 0) <= LAW_MAX and max(rt["sky"], rt.get("sky_worst") or 0) <= LAW_MAX
+            lc = "worst-panel d %.2f s %.2f; dark %.2f (%.3f/%.3f), sky %.2f (%.3f/%.3f) %s" % (
+                rt.get("dark_worst") or 0, rt.get("sky_worst") or 0, rt["dark"], panel_net(r, "dark"), panel_net(off, "dark"), rt["sky"], panel_net(r, "sky"), panel_net(off, "sky"), ok(law))
         else:
             lc = "NO-BAND-OFF (dark %.3f sky %.3f net codes)" % (panel_net(off, "dark") or 0, panel_net(off, "sky") or 0)
     else:
@@ -99,6 +107,10 @@ def a5_ok(g):
     return (all(v) if v else None), len(v)
 
 
+def d_syn(r):
+    return bool(r.get("band_true_panels"))
+
+
 def carry_gate(d, spec, off, rpf, rt_pf, spf_name):
     """returns (cell text, verdict) for a carry mode against its per-frame twin."""
     r, c, g, rt, law, lc = cells_for(d, spec, off)
@@ -109,6 +121,8 @@ def carry_gate(d, spec, off, rpf, rt_pf, spf_name):
         parts.append("band d%+.2f s%+.2f vs per-frame %s" % (dd, ds, ok(b))); verd.append(b)
     else:
         parts.append("band n/a")
+        if d_syn(r):
+            verd.append(False)
     nf = max(d["f1"] - d["f0"], 1)
     tp = rpf["seconds"] / nf
     tc = r["seconds"] / nf

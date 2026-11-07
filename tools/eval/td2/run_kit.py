@@ -188,8 +188,9 @@ def main(argv=None):
         mode, _, band = head.partition(":")
         t0 = time.time()
         O, tel = carry.run_stage0(C, fl, atype, fps, qp, mode=mode, band=band or "b01", cfg=carry.cfg_from_spec(flags))
+        t_law = time.time() - t0      # run_stage0 only (the cost gate must not include evaluate())
         r = evaluate(M, C, O, truth, fps, cls, tiles, I_idx, f0, dist, M_bm, C_bm, clean, panels)
-        r["seconds"] = time.time() - t0
+        r["seconds"] = t_law
         fr = [f for f in tel.get("frames", []) if f["type"] == "B"]
         r["gate_shares_B"] = {k: float(np.mean([f[k] for f in fr if k in f])) for k in ("fb_share", "still_share", "valid", "bandres_tol")
                               if any(k in f for f in fr)}

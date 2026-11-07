@@ -226,6 +226,9 @@ def _fit_core(Sd, m1d, kappa, qmin, pviol):
     for j in range(n):
         rr += np.maximum(0.0, 1.0 - np.abs(idx - j)) * rms[j]
     q = np.clip(np.sqrt(12.0) * rr, qmin, None).astype(np.float32)
+    jf2 = _floor_idx(slopes, sig, q, kappa, Sd.shape)      # step-width floor from the MEASURED q
+    if (jf2 > jj).any():
+        U, idx = _lerp_levels(levels, np.maximum(jj, jf2), rs)
     return U, q, idx
 
 
@@ -246,14 +249,14 @@ def rangefit_delta(Y, kappa=KAPPA, qmax=QMAX, iters=2, qmin=QMIN, pviol=PVIOL, d
         U, q, idx = up(Ud), up(qd), up(idd)
     else:
         U, q, idx = _fit_core(S, m1, kappa, qmin, pviol)
-    h = 0.5 * q
+    h = np.minimum(0.5 * q, 0.5 * qmax)          # the range never exceeds qmax/2
     V = np.clip(U, S - h, S + h)
     for _ in range(max(0, int(iters) - 1)):
         V = np.clip(G(V, 3.0 * rs), S - h, S + h)
     cons = np.clip((2.5 * h - np.abs(U - S)) / (1.5 * h), 0.0, 1.0)       # range-consistency of the unclipped fit
-    w = G(m1, 3.0 * rs) * (q <= qmax) * G(cons.astype(np.float32), 3.0 * rs)
+    w = G(m1, 3.0 * rs) * np.clip((1.25 * qmax - q) / (0.5 * qmax), 0.0, 1.0) * G(cons.astype(np.float32), 3.0 * rs)
     w = G(w.astype(np.float32), 3.0 * rs)
-    d = (w * (V - S)).astype(np.float32)
+    d = np.clip(w * (V - S), -0.5 * qmax, 0.5 * qmax).astype(np.float32)
     if debug is not None:
         debug.update(q=q, w=w, idx=idx, S=S, U=V, Uraw=U)
     return d

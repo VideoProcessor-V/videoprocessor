@@ -47,9 +47,11 @@ def panels(W, H):
     out = {}
     pw = W // 3
     for k in range(3):
-        x0, x1 = k * pw + int(0.05 * pw), (k + 1) * pw - int(0.05 * pw)
-        out["sky%d" % k] = (int(0.05 * sky_h), int(0.95 * sky_h), x0, x1)
-        out["dark%d" % k] = (sky_h + int(0.05 * (H - sky_h)), H - int(0.05 * (H - sky_h)), x0, x1)
+        ins = int(64 * W / 1920.0) + int(0.03 * pw)     # >= one CTU + metric support clear of stripes and edges
+        x0, x1 = k * pw + ins, (k + 1) * pw - ins
+        vi = int(64 * H / 1080.0)
+        out["sky%d" % k] = (vi, sky_h - vi, x0, x1)
+        out["dark%d" % k] = (sky_h + vi, H - 8, x0, x1)
     return out
 
 

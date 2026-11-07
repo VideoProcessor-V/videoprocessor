@@ -254,8 +254,6 @@ def cfg_from_spec(flags):
             c.rf_kappa = float(f[3:])
         elif f.startswith("rfq"):
             c.rf_qmax = float(f[3:])
-        elif f.startswith("rfp"):
-            c.rf_pviol = float(f[3:])
         elif f.startswith("rfi"):
             c.rf_iters = int(f[3:])
         elif f == "still":
