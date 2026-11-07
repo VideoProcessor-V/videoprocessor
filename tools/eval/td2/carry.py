@@ -113,10 +113,16 @@ def anchor_bound(qp):
     return float(np.clip(2.0 + 0.08 * q10, 3.0, 12.0))
 
 
-def anchor_repair(Y, bound, thr=THR_SDR10, rad_mul=1.0, iters=1):
-    """repair delta of an anchor: law, then clamp |delta| <= bound and to the 10-bit range."""
+def anchor_repair(Y, bound, thr=THR_SDR10, rad_mul=1.0, iters=1, cfg=None):
+    """repair delta of an anchor: law, then clamp |delta| <= bound and to the 10-bit range. cfg.law 'rangefit' selects the
+    range-constrained law (rangefit.py); anything else is the S-17 fixed-ring law."""
     lo, hi = bound if isinstance(bound, tuple) else (bound, bound)
-    d = np.clip(deband_delta(Y, thr, rad_mul, iters), -lo, hi)
+    if cfg is not None and cfg.law == "rangefit":
+        import rangefit
+        d0 = rangefit.rangefit_delta(Y, kappa=cfg.rf_kappa, qmax=cfg.rf_qmax, iters=cfg.rf_iters, pviol=cfg.rf_pviol)
+    else:
+        d0 = deband_delta(Y, thr, rad_mul, iters)
+    d = np.clip(d0, -lo, hi)
     return np.clip(Y + d, 0.0, 1023.0).astype(np.float32) - Y
 
 
@@ -233,13 +239,26 @@ class Cfg:
     bandres_k, bandres_floor, bandres_cap, fb_loose = 3.0, 1.5, 6.0, 3.0
     still = False                 # still-floor: near-copy static pixels carried with ZERO flow, no vector gate
     still_k, still_floor, still_cap = 2.5, 1.0, 4.0
+    # ---- S-17c: law selection ('deband' = fixed ring, 'rangefit' = range-constrained reconstruction)
+    law = "deband"
+    rf_kappa, rf_qmax, rf_iters, rf_pviol = 0.5, 4.0, 2, 0.10
 
 
 def cfg_from_spec(flags):
     """flags: list like ['still', 'thr20', 'rad2', 'it2', 'bandres'] -> Cfg (instance attributes)."""
     c = Cfg()
     for f in flags:
-        if f == "still":
+        if f == "rangefit":
+            c.law = "rangefit"
+        elif f.startswith("rfk"):
+            c.rf_kappa = float(f[3:])
+        elif f.startswith("rfq"):
+            c.rf_qmax = float(f[3:])
+        elif f.startswith("rfp"):
+            c.rf_pviol = float(f[3:])
+        elif f.startswith("rfi"):
+            c.rf_iters = int(f[3:])
+        elif f == "still":
             c.still = True
         elif f == "bandres":
             c.val_mode = "bandres"
@@ -286,7 +305,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
             continue
         bound_lohi = cfg.bound.limits(qp[t] if qp else None, Ct)
         if mode == "perframe":
-            O[t] = Ct + anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters)
+            O[t] = Ct + anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters, cfg)
             continue
         # ---- advance chains of live slots
         pb = pf = None
@@ -319,7 +338,7 @@ def run_stage0(C, flows, atype, fps, qp=None, mode="carry", band="b01", cfg=None
         # ---- cut guard (valid share of the I/last slot chain too low)
         if ty in ("I", "P"):
             # ---- anchor: own repair, state updates (REFRESH at I, re-fill at P)
-            D = anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters)
+            D = anchor_repair(Ct, bound_lohi, cfg.thr, cfg.rad_mul, cfg.iters, cfg)
             S = G(Ct, S_DENOISE)
             slot = dict(idx=t, d=D, C=Ct, bound=bound_lohi)
             if mode == "carry":

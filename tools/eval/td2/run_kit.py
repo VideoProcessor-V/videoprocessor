@@ -51,7 +51,7 @@ def dist_from_anchor(types):
     return d
 
 
-def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=None, clean=None):
+def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=None, clean=None, panels=None):
     T, H, W = M.shape
     pm = {k: px_mask(v, H, W) for k, v in cls.items()}
     nb = {k: float(pm[k].sum()) for k in cls}
@@ -64,6 +64,10 @@ def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=N
     cc_m = dict(cc)
     gf = {k: 0.0 for k in cc}; gf_m = dict(gf); gf_t = dict(gf); gf_tm = dict(gf)    # grain-reduced band index (vs master / vs clean truth)
     ncc = {k: 0 for k in cc}
+    pn = {k: [0.0, 0.0, 0] for k in (panels or {})}      # per-panel band_true: [out vs clean, master vs clean, n]
+    pmask = {}
+    for k, (y0, y1, x0, x1) in (panels or {}).items():
+        m_ = np.zeros((H, W), np.float32); m_[y0:y1, x0:x1] = 1.0; pmask[k] = m_
     for t in range(T):
         d = G(O[t] - M[t], 2.0)
         d = d - G(d, 10.0)
@@ -78,6 +82,9 @@ def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=N
                 if clean is not None:
                     gf_t[k] += mt.band_gf(clean[t], O[t], pm[k]) ** 2; gf_tm[k] += mt.band_gf(clean[t], M[t], pm[k]) ** 2
                 ncc[k] += 1
+        if t % 4 == 0 and clean is not None:
+            for k, m_ in pmask.items():
+                pn[k][0] += mt.band_gf(clean[t], O[t], m_) ** 2; pn[k][1] += mt.band_gf(clean[t], M[t], m_) ** 2; pn[k][2] += 1
         mod = np.abs(O[t] - C[t]) > 0.5
         for name, lo, hi in DBINS:
             if lo <= dist[t] <= hi and dist[t] > 0:
@@ -105,6 +112,9 @@ def evaluate(M, C, O, types, fps, cls, tiles, I_idx, f0, dist, M_bm=None, C_bm=N
     if clean is not None:
         res["band_true"] = {k: dict(raw=float(np.sqrt(gf_t[k] / max(ncc[k], 1))), floor=float(np.sqrt(gf_tm[k] / max(ncc[k], 1))),
                                     net=float(np.sqrt(max(gf_t[k] - gf_tm[k], 0.0) / max(ncc[k], 1))), n=ncc[k]) for k in cc}
+    if panels:
+        res["band_true_panels"] = {k: dict(raw=float(np.sqrt(v[0] / max(v[2], 1))), floor=float(np.sqrt(v[1] / max(v[2], 1))),
+                                           net=float(np.sqrt(max(v[0] - v[1], 0.0) / max(v[2], 1))), n=v[2]) for k, v in pn.items()}
     res["istep_bands"] = mt.istep_bands(C, O, I_idx, cls["all"]) if len(I_idx) else {}
     res["ghost"] = {d: dict(g, share_out=g["wrong_out"] / max(g["valid"], 1), share_off=g["wrong_off"] / max(g["valid"], 1),
                             sign_bad_share=g["sign_bad"] / max(g["sign_n"], 1)) for d, g in ghost.items()}
@@ -157,12 +167,20 @@ def main(argv=None):
     M_bm = np.stack([kl.bmean(f) for f in M]); C_bm = np.stack([kl.bmean(f) for f in C])
     base = None
     clean = None
+    panels = None
     if case.get("clean"):
-        import synth_fixture as sf
         cc_ = case["clean"]
-        assert (list(sf.SKY), list(sf.DARK), list(sf.FADE)) == (cc_["sky"], cc_["dark"], cc_["fade"]), "fixture constants differ from the case"
-        bf = sf.base_field()
-        clean = np.stack([sf.clean_frame(t, bf) for t in range(f0, f1)]).astype(np.float32)
+        if cc_.get("kind") == "ramp":
+            import ramp_fixture as rf
+            assert (list(rf.SKY_SLOPES), list(rf.DARK_SLOPES), list(rf.FADE)) == (cc_["sky"], cc_["dark"], cc_["fade"]), "fixture constants differ from the case"
+            bf = rf.base_field(W, H)
+            clean = np.stack([rf.clean_frame(t, bf) for t in range(f0, f1)]).astype(np.float32)
+            panels = {k: tuple(v) for k, v in cc_["panels"].items()}
+        else:
+            import synth_fixture as sf
+            assert (list(sf.SKY), list(sf.DARK), list(sf.FADE)) == (cc_["sky"], cc_["dark"], cc_["fade"]), "fixture constants differ from the case"
+            bf = sf.base_field()
+            clean = np.stack([sf.clean_frame(t, bf) for t in range(f0, f1)]).astype(np.float32)
     for spec in a.modes.split(","):
         head, *flags = spec.split("+")
         if head == "still":
@@ -170,7 +188,7 @@ def main(argv=None):
         mode, _, band = head.partition(":")
         t0 = time.time()
         O, tel = carry.run_stage0(C, fl, atype, fps, qp, mode=mode, band=band or "b01", cfg=carry.cfg_from_spec(flags))
-        r = evaluate(M, C, O, truth, fps, cls, tiles, I_idx, f0, dist, M_bm, C_bm, clean)
+        r = evaluate(M, C, O, truth, fps, cls, tiles, I_idx, f0, dist, M_bm, C_bm, clean, panels)
         r["seconds"] = time.time() - t0
         fr = [f for f in tel.get("frames", []) if f["type"] == "B"]
         r["gate_shares_B"] = {k: float(np.mean([f[k] for f in fr if k in f])) for k in ("fb_share", "still_share", "valid", "bandres_tol")
