@@ -329,7 +329,8 @@ class Logit:
         n, d = X.shape
         self.mu = np.median(X, axis=0)
         q = np.percentile(X, 75, axis=0) - np.percentile(X, 25, axis=0)
-        self.sc = np.where(q > 1e-9, q, np.std(X, axis=0) + 1e-9)
+        sd = np.std(X, axis=0)
+        self.sc = np.where(q > 1e-9, q, np.where(sd > 1e-9, sd, 1.0))
         Z = np.hstack([(X - self.mu) / self.sc, np.ones((n, 1))])
         Z = np.clip(Z, -8, 8)
         if w is None:
@@ -359,7 +360,7 @@ class Logit:
 
 # ------------------------------------------------------------------ truth
 
-def truth_anchor(qp, types, win=4, tol=1.0):
+def truth_anchor(qp, types, win=2, tol=1.0):
     """anchor = I, or QP <= local-min(QP over +-win) + tol (so a ref-B at low QP counts, a high-QP P does not)."""
     q = np.array([np.nan if v is None else v for v in qp], float)
     T = len(q)
@@ -382,7 +383,7 @@ def _logit(p):
     return np.log(p / (1 - p))
 
 
-def stage2_matrix(pa, lead):
+def stage2_matrix(pa, lead):  # lead here = stage-2 lookahead only
     """local-peak context on the stage-1 score (learned weights, no hard suppression of close anchors)."""
     z = _logit(pa)
     cols = [z]
@@ -401,12 +402,16 @@ class Detector:
     """two-stage logistic anchor detector: stage 1 on the pixel features, stage 2 on the local pattern of stage-1 scores;
     plus P(I | anchor). Trained from lists of (F, truth_anchor, types)."""
 
-    def __init__(self, lead, l2=3.0):
+    def __init__(self, lead, l2=3.0, l1=None):
+        """lookahead budget: stage-1 rows see l1 future frames, stage-2 context rows see lead-l1 more, so the decision at t
+        never depends on frames beyond t+lead (stage 2 reads stage-1 scores of t+1.., each of which looks l1 ahead)."""
         self.lead = lead
+        self.l1 = (lead if lead == 0 else int(os.environ.get("TD2_L1", "2"))) if l1 is None else l1
+        self.s2 = lead - self.l1
         self.l2 = l2
 
     @staticmethod
-    def _xy(items, lead):
+    def _xy(items, lead):  # lead = stage-1 lookahead
         X, ya, xi, yi = [], [], [], []
         for F, truth, types in items:
             M, _ = feature_matrix(F, lead)
@@ -417,7 +422,7 @@ class Detector:
 
     def fit(self, items, groups=None):
         """groups: clip label per item, for the out-of-fold stage-1 scores that stage 2 is trained on."""
-        lead = self.lead
+        lead = self.l1
         X, ya, xi, yi = self._xy(items, lead)
         self.m1 = Logit(self.l2).fit(np.vstack(X), np.concatenate(ya))
         self.mI = Logit(self.l2).fit(np.vstack(xi), np.concatenate(yi))
@@ -427,15 +432,16 @@ class Detector:
             tr = [j for j in range(len(items)) if groups[j] != groups[i]]
             m = Logit(self.l2).fit(np.vstack([X[j] for j in tr]), np.concatenate([ya[j] for j in tr]))
             oof.append(m.proba(X[i]))
-        S = [stage2_matrix(np.concatenate([[0.5], p]), lead)[1:] for p in oof]
+        S = [stage2_matrix(np.concatenate([[0.5], p]), self.s2)[1:] for p in oof]
         self.m2 = Logit(self.l2).fit(np.vstack(S), np.concatenate(ya))
         return self
 
     def predict(self, F, hi=HI, lo=LO):
         """-> roles per unique frame ('I', 'P' P-like anchor, 'b' non-anchor, '?' abstain), p_anchor, p_I."""
-        M, _ = feature_matrix(F, self.lead)
+        M, _ = feature_matrix(F, self.l1)
         p1 = self.m1.proba(M)
-        pa = self.m2.proba(stage2_matrix(p1, self.lead))
+        p1[0] = 0.5
+        pa = self.m2.proba(stage2_matrix(p1, self.s2))
         pi = self.mI.proba(M)
         roles = []
         for t in range(len(pa)):

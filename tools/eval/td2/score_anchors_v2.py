@@ -1,7 +1,7 @@
 # Copyright(C) 2026 VP-V contributors
 # SPDX-License-Identifier: GPL-3.0-only
 """Scorer for anchors_v2 (S-13): extract features (cached), leave-one-clip-out training, per-codec I / P-anchor scoring,
-cadence-repeat test. Truth anchor = I, or QP <= local-min(QP, +-4 frames) + 1; raw I/P/B truth also reported. Frame 0 and
+cadence-repeat test. Truth anchor = I, or QP <= local-min(QP, +-2 frames) + 1; raw I/P/B truth also reported. Frame 0 and
 cadence repeats are never scored.
 
   python -I tools/eval/td2/score_anchors_v2.py extract [--workers 3]
@@ -128,6 +128,7 @@ def load_all():
         n = len(F["Eall"])
         types = c["types"][:n]
         qp = c["qp"][:n]
+        assert len(c["types"]) >= n and len(qp) == n and c.get("ref_types"), c["id"]
         D.append(dict(c=c, F=F, n=n, types=types, ref=c["ref_types"][:n] if c.get("ref_types") else types,
                       qp=qp, truth=av.truth_anchor(qp, types, win=WIN), codec=c["codec"], clip=c["clip"]))
     return D
@@ -208,7 +209,7 @@ def build_pulldown(c, noisy):
     rng = np.random.default_rng(7)
     ids = []
     with open(c["coded"], "rb") as f, open(out, "wb") as g:
-        for i in range(c["frames"]):
+        for i in range(min(c["frames"], c.get("n", c["frames"]))):
             b = f.read(fb)
             n = 3 if i % 2 == 0 else 2
             for r in range(n):
@@ -302,7 +303,7 @@ def main(argv=None):
             return 0
     D = load_all()
     lines = ["# Anchor detector v2 (S-13) - SUMMARY", "",
-             "Truth anchor = I, or frame QP <= local-min(QP over +-4 frames) + 1 (x264: debug-log frame QP; SVT-AV1: base_q_idx/5; "
+             "Truth anchor = I, or frame QP <= local-min(QP over +-%d frames) + 1" % WIN + " (x264: debug-log frame QP; SVT-AV1: base_q_idx/5; "
              "x265: --csv). Frame 0 excluded. Confident = P(anchor) >= 0.8 or <= 0.2; confident-wrong = wrong share of confident "
              "decisions. Decision: anchor if P >= %.2f, non-anchor if <= %.2f, else abstain (counts as a miss). Leave-one-clip-out "
              "(all rungs and codecs of the held-out clip are excluded from training). %d cases." % (av.HI, av.LO, len(D)), ""]
