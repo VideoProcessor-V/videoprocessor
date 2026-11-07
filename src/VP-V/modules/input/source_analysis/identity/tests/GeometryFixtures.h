@@ -77,10 +77,10 @@ namespace Tests
 			}
 			Ev& Best(int n, double llr) { e.hasBest = true; e.bestN = n; e.bestLlr = llr; return *this; }
 			Ev& Native(double llr, int evals = 1) { e.nativeLlr = llr; e.nativeEvals = evals; return *this; }
-			Ev& Inc(int n, double inc, int kernel = -1, double kconf = 0.0)
+			Ev& Inc(int n, double inc, int kernel = -1, double kconf = 0.0, uint32_t kernelClass = 0)
 			{
 				C::HypothesisIncrement& h = e.inc[e.incCount++];
-				h.n = n; h.increment = inc; h.kernelIndex = kernel; h.kernelConf = kconf;
+				h.n = n; h.increment = inc; h.kernelIndex = kernel; h.kernelConf = kconf; h.kernelClass = kernelClass;
 				return *this;
 			}
 			Ev& NativeInc(double inc) { e.nativeCounted = true; e.nativeIncrement = inc; return *this; }

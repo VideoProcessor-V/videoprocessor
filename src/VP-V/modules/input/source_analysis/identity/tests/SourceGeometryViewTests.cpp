@@ -66,8 +66,8 @@ namespace Tests
 			const G::LatchedGeometry l = G::Latched(nullptr, DeliveredUhd(), 1000);
 			Assert::IsFalse(l.fromRecord);
 			Assert::IsTrue(l.fallback.engaged && l.fallback.id == "product.source_geometry");
-			Assert::IsTrue(l.fallback.reason.find("no record") != std::string::npos);
-			Assert::IsTrue(l.reason == "no record");
+			Assert::IsTrue(l.fallback.reason.find("absent") != std::string::npos);
+			Assert::IsTrue(l.reason == "absent" && l.cause == G::kCauseAbsent);
 			Assert::IsTrue(l.axis[0].n == 3840 && l.axis[0].N == 3840 && l.axis[1].n == 2160 && l.axis[0].ratio == 1.0 && !l.AnyLatched());
 			const G::ProvisionalGeometry p = G::Provisional(nullptr, DeliveredUhd(), 1000);
 			Assert::IsTrue(!p.fromRecord && p.fallback.engaged && p.fallback.id == "product.source_geometry" && !p.AnyKnown());
@@ -136,10 +136,47 @@ namespace Tests
 			t = G::ChainStatusText(G::Latched(&r, DeliveredUhd(), 10000000), G::Provisional(&r, DeliveredUhd(), 10000000));
 			Assert::IsTrue(t.find("classical (chain: abstain)") == 0, L"nothing latched: the classical voters decide, visibly");
 			t = G::ChainStatusText(G::Latched(nullptr, DeliveredUhd(), 0), G::Provisional(nullptr, DeliveredUhd(), 0));
-			Assert::IsTrue(t == "classical (chain: no record)");
+			Assert::IsTrue(t == "classical (chain: absent)");
 			r.applied[1] = AppliedAxis(1080, 2160, 5);
 			t = G::ChainStatusText(G::Latched(&r, DeliveredUhd(), 10000000), G::Provisional(&r, DeliveredUhd(), 10000000));
 			Assert::IsTrue(t.find("H classical (abstain: dark)") != std::string::npos, L"an unlatched axis names its state and reason");
+		}
+		TEST_METHOD(ARecordWithoutAMeasuredIntervalIsNeverUsedAndSaysSo)
+		{
+			using namespace GeoFx;
+			G::Record r = MakeRecord(5, 10000000, AppliedAxis(1920, 3840, 5), AppliedAxis(1080, 2160, 5));
+			r.maxAgeUs = 0;
+			const G::LatchedGeometry l = G::Latched(&r, DeliveredUhd(), 10000000);
+			Assert::IsTrue(!l.fromRecord && l.cause == G::kCauseNotMeasured && l.reason == "evaluation interval not measured yet");
+			Assert::IsTrue(l.fallback.engaged && l.fallback.reason.find("evaluation interval not measured yet") != std::string::npos);
+		}
+
+		TEST_METHOD(AnUndecodableRecordIsNamedByItsReadCauseAndTheConsumerIsInTheWording)
+		{
+			using namespace GeoFx;
+			G::LatchedGeometry l = G::Latched(nullptr, DeliveredUhd(), 0, G::Consumer::AdaptiveScaler, ~0ull, G::kCauseUnitVersion);
+			Assert::IsTrue(!l.fromRecord && l.cause == G::kCauseUnitVersion && l.reason == "unit version");
+			Assert::IsTrue(l.fallback.engaged && l.fallback.reason.find("adaptive scaling") != std::string::npos, L"names the consumer");
+			l = G::Latched(nullptr, DeliveredUhd(), 0, G::Consumer::Status, ~0ull, G::kCauseCorrupt);
+			Assert::IsTrue(l.cause == G::kCauseCorrupt && l.reason == "corrupt record");
+			const G::ProvisionalGeometry p = G::Provisional(nullptr, DeliveredUhd(), 0, G::Consumer::QualityPattern, ~0ull, G::kCauseCorrupt);
+			Assert::IsTrue(!p.fromRecord && p.cause == G::kCauseCorrupt && p.fallback.engaged);
+			Assert::IsTrue(p.fallback.reason.find("quality pattern") != std::string::npos);
+			// A record that is not sealed yet for the reader's frame is "not sealed yet", through the same Read().
+			G::Record r = MakeRecord(50, 1000000, AppliedAxis(1920, 3840, 5), AppliedAxis(1080, 2160, 5));
+			l = G::Latched(&r, DeliveredUhd(), 1000000, G::Consumer::Status, 40);
+			Assert::IsTrue(!l.fromRecord && l.cause == G::kCauseNotYet);
+		}
+
+		TEST_METHOD(LatchedOfIsTheOneDefinitionOfAClaim)
+		{
+			using namespace GeoFx;
+			G::Record r = MakeRecord(5, 10000000, AppliedAxis(1920, 3840, 5), AppliedAxis(1080, 2160, 5));
+			r.applied[1].state = G::LatchState::Unstable;
+			r.applied[0].state = G::LatchState::Hold;   // an overlay state is not a decision (the field state lives in measured)
+			const G::LatchedGeometry l = G::LatchedOf(r, DeliveredUhd());
+			Assert::IsTrue(!l.axis[0].latched && l.axis[0].n == 3840);
+			Assert::IsTrue(l.axis[1].latched && l.axis[1].n == 1080);
 		}
 	};
 }

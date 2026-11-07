@@ -95,7 +95,7 @@ namespace Tests
 		{
 			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
-			geo.Publish(SidGate::Latched(1, 9.5, 5));
+			geo.Publish(SidGate::Latched(2, 9.5, 5));
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			const SidGate::Outcome o = SidGate::Script(m, 10.0);
@@ -126,7 +126,7 @@ namespace Tests
 			for (int i = 0; i <= 14; ++i)   // frames at 10.0 .. 17.0 s, each with a fresh chain record
 			{
 				const double t = 10.0 + 0.5 * i;
-				geo.Publish(SidGate::Latched(seq - 1, t - 0.4, 5));
+				geo.Publish(SidGate::Latched(seq, t - 0.4, 5));
 				SidGate::Analyse(m, t, seq);
 				m.InjectResultForTest(SidGate::CleanSnapshot(1, false), seq);   // never a cut, black or low-detail moment
 				std::string why;
@@ -147,7 +147,7 @@ namespace Tests
 		{
 			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
-			geo.Publish(SidGate::Latched(1, 9.5, -1));   // n known on both axes, the kernel is not verified
+			geo.Publish(SidGate::Latched(2, 9.5, -1));   // n known on both axes, the kernel is not verified
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			const SidGate::Outcome o = SidGate::Script(m, 10.0);
@@ -164,7 +164,7 @@ namespace Tests
 		{
 			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
-			geo.Publish(SidGate::Latched(1, 9.5, 5));
+			geo.Publish(SidGate::Latched(2, 9.5, 5));
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			const SidGate::Outcome o = SidGate::Script(m, 10.0);
@@ -188,9 +188,9 @@ namespace Tests
 		{
 			SidGate::Mon off, shadow, on;
 			GeoFx::G::HeldState geoOff, geoShadow, geoOn;
-			geoOff.Publish(SidGate::Latched(1, 9.5, 5));
-			geoShadow.Publish(SidGate::Latched(1, 9.5, 5));
-			geoOn.Publish(SidGate::Latched(1, 9.5, 5));
+			geoOff.Publish(SidGate::Latched(2, 9.5, 5));
+			geoShadow.Publish(SidGate::Latched(2, 9.5, 5));
+			geoOn.Publish(SidGate::Latched(2, 9.5, 5));
 			off.SetGeometrySource(&geoOff);
 			shadow.SetGeometrySource(&geoShadow);
 			on.SetGeometrySource(&geoOn);
@@ -221,9 +221,9 @@ namespace Tests
 			double fx = 1.0, fy = 1.0;
 			m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 10.0, 1);
 			Assert::IsTrue(m.SourceIdGeometryFallback().engaged && m.SourceIdGeometryFallback().id == "product.source_geometry");
-			Assert::IsTrue(m.SourceIdGeometryFallback().reason.find("no record") != std::string::npos, L"no estimator wired: a record that is not there");
+			Assert::IsTrue(m.SourceIdGeometryFallback().reason.find("absent") != std::string::npos, L"no estimator wired: a record that is not there");
 			Assert::AreEqual(1.0, fx);
-			Assert::IsTrue(m.SourceIdStatusLine(10.0).find("classical (chain: no record)") == std::string::npos, L"no source set: the base line is unchanged");
+			Assert::IsTrue(m.SourceIdStatusLine(10.0).find("classical (chain:") == std::string::npos, L"no source set: the base line is unchanged");
 			GeoFx::G::HeldState geo;
 			GeoFx::G::Record g = SidGate::Latched(1, 0.0, 5);
 			g.maxAgeUs = 1000000;
@@ -235,6 +235,51 @@ namespace Tests
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::Off);
 			m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 101.0, 3);
 			Assert::IsFalse(m.SourceIdGeometryFallback().engaged, L"off releases it");
+		}
+		TEST_METHOD(AKernelWithNoClassicalInverseHoldsTheReBaseEvenWhenKnown)
+		{
+			SidGate::Mon m;
+			GeoFx::G::HeldState geo;
+			geo.Publish(SidGate::Latched(2, 9.5, 8));   // spline36: a chain kernel the re-base cannot invert
+			m.SetGeometrySource(&geo);
+			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
+			const SidGate::Outcome o = SidGate::Script(m, 10.0);
+			Assert::AreEqual(1.0, o.fx, 1e-9);
+			Assert::AreEqual(1.0, o.fy, 1e-9);
+			Assert::IsTrue(o.why1.find("no inverse") != std::string::npos, L"visible: known, but no inverse");
+		}
+
+		TEST_METHOD(ATwoToOneChainWithTheBilinearBicubicTieEngagesThroughItsInvertibleMember)
+		{
+			SidGate::Mon m;
+			GeoFx::G::HeldState geo;
+			geo.Publish(SidGate::Latched(2, 9.5, 0));   // the latch picked bilinear out of the equivalence class (it has an inverse)
+			m.SetGeometrySource(&geo);
+			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
+			const SidGate::Outcome o = SidGate::Script(m, 10.0);
+			Assert::AreEqual(0.5, o.fx, 1e-9);
+			Assert::AreEqual(0.5, o.fy, 1e-9);
+		}
+
+		TEST_METHOD(TheOriginalPathwayForcesSourceIdentityOffWhateverWasRequested)
+		{
+			SidGate::Mon m;
+			GeoFx::G::HeldState geo;
+			geo.Publish(SidGate::Latched(2, 9.5, 5));
+			m.SetGeometrySource(&geo);
+			m.SetOriginalPathway(true);
+			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
+			Assert::IsTrue(m.RequestedSourceIdMode() == SidGate::Mon::SourceIdMode::On, L"the request is kept");
+			Assert::IsTrue(m.GetSourceIdMode() == SidGate::Mon::SourceIdMode::Off && !m.SourceIdConsensus() && !m.SourceIdRunning());
+			Assert::AreEqual(std::string("Source identity: off (Original pathway)"), m.SourceIdStatusLine(10.0));
+			const SidGate::Outcome o = SidGate::Script(m, 10.0);
+			Assert::AreEqual(1.0, o.fx, 1e-9);
+			Assert::AreEqual(1.0, o.fy, 1e-9);
+			SourceIdentity::Record rec;
+			Assert::IsFalse(m.SourceIdRecord(rec), L"no pipeline ran");
+			Assert::IsTrue(!m.SourceIdGeometryFallback().engaged && m.SourceIdChainHold().empty(), L"no fallback, no chain gate");
+			m.SetOriginalPathway(false);
+			Assert::IsTrue(m.SourceIdConsensus(), L"leaving the Original pathway the requested mode takes effect again");
 		}
 	};
 }

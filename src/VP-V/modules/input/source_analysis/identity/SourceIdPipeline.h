@@ -17,9 +17,11 @@
 #include <VP-V/modules/input/source_analysis/identity/AbrStepDetector.h>
 #include <VP-V/modules/input/source_analysis/identity/FrameQuality.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceGeometryView.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdConsensus.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdProduct.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdVote.h>
+#include <VP-V/modules/input/source_analysis/identity/shared/SourceQuality.h>
 
 #include <algorithm>
 #include <atomic>
@@ -93,28 +95,24 @@ namespace SourceIdentity
 		r.valid = true;
 		r.seq = g.evalSeq;
 		r.timeUs = g.evalTimeUs;
+		// Which axes carry a claim, and their applied values, is the view's definition (SourceGeometryView.h, LatchedOf).
+		const Geometry::LatchedGeometry l = Geometry::LatchedOf(g, Geometry::Delivered());
 		for (int a = 0; a < 2; ++a)
-		{
-			const Geometry::AxisGeom& ax = g.applied[a];
-			if ((ax.state == Geometry::LatchState::Latched || ax.state == Geometry::LatchState::Unstable) && ax.n > 0 && ax.N > 0)
+			if (l.axis[a].latched)
 			{
 				r.axis[a].latched = true;
-				r.axis[a].ratio = static_cast<double>(ax.ratio);
+				r.axis[a].ratio = l.axis[a].ratio;
 			}
-		}
 		for (int a = 0; a < 2 && r.kernelClassical < 0; ++a)
-		{
-			const Geometry::AxisGeom& ax = g.applied[a];
-			if (r.axis[a].latched && ax.kernelIndex >= 0)
+			if (l.axis[a].latched && l.axis[a].kernel.Known())
 			{
-				const int k = ChainKernelToClassical(ax.kernelIndex);
+				const int k = ChainKernelToClassical(l.axis[a].kernel.index);
 				if (k >= 0)
 				{
 					r.kernelClassical = k;
-					r.kernelConf = static_cast<double>(ax.kernelConf);
+					r.kernelConf = l.axis[a].kernel.conf;
 				}
 			}
-		}
 		return r;
 	}
 
@@ -142,6 +140,10 @@ namespace SourceIdentity
 		// SID-C2a: the P14g holder the chain estimator publishes into (nullptr = no chain voter). Any thread; the worker reads it.
 		void SetGeometrySource(const Geometry::HeldState* source) { geometry_.store(source, std::memory_order_release); }
 		const Geometry::HeldState* GeometrySource() const { return geometry_.load(std::memory_order_acquire); }
+		// The first source sequence of the current era (set by Discontinuity): a P14g record sealed below it is from before the
+		// discontinuity and is never used, whatever its stream key (the ring keeps the old LATCHED record until the writer publishes its
+		// reset). Any thread (the monitor's gate reads it too).
+		uint64_t GeometryFloor() const { return geometryFloor_.load(std::memory_order_acquire); }
 		// SHADOW: the record is published (P14) and the would-be changes are logged, but the classical decision stands.
 		void SetShadow(bool on) { shadow_ = on; }
 		void SetNoticeEnabled(bool on)
@@ -155,8 +157,10 @@ namespace SourceIdentity
 
 		// FULL / new title or source: everything back to native/unknown, the held records dropped. `streamKey` is the Indicator's
 		// FULL/era counter (it re-arms the one-time notice).
+		// `seq` = the first source sequence of the new era (records of the chain estimator sealed below it are ignored).
 		void Discontinuity(uint64_t seq, uint64_t streamKey)
 		{
+			geometryFloor_.store(seq, std::memory_order_release);
 			consensus_.Discontinuity(seq);
 			detector_.Reset();
 			signal_.Reset();
@@ -209,7 +213,7 @@ namespace SourceIdentity
 			c.seq = in.seq;
 			c.timeUs = in.timeUs;
 			if (c.reading)
-				c.bitrateQuality = (std::min)(c.bitrateQuality, level_);
+				c.bitrateQuality = VpUnit::SourceQuality::Combine(c.bitrateQuality, level_);   // U12
 			consensus_.Submit(ClassicalResolutionVote(c));
 			consensus_.Submit(ClassicalKernelVote(c, s_.vote));
 			consensus_.Submit(BitrateQualityVote(c, s_.vote));
@@ -225,10 +229,14 @@ namespace SourceIdentity
 			{
 				ChainReading cr;
 				Geometry::Record g;
-				if (geometry->ReadLatest(in.seq, g) && !g.IsStale(in.timeUs) &&
-					(in.streamKey == 0 || g.streamKey == 0 || g.streamKey == in.streamKey))
+				// Usable = decodable, sealed at or after the era's first sequence, of this stream, and fresh by ITS OWN maximum age (the
+				// writer's governed interval x 2): a fresh record is a live estimator whatever its cadence, so the vote is stamped with
+				// the frame's own time and the consensus's evidence age never judges it.
+				if (geometry->ReadLatest(in.seq, g) && g.evalSeq >= geometryFloor_.load(std::memory_order_acquire) &&
+					g.Cause(in.seq, in.timeUs) == 0u && (in.streamKey == 0 || g.streamKey == 0 || g.streamKey == in.streamKey))
 				{
 					cr = ChainReadingOf(g);
+					cr.timeUs = in.timeUs;
 					chainVoted = cr.axis[0].latched || cr.axis[1].latched;
 				}
 				consensus_.Submit(ChainVote(cr));
@@ -334,6 +342,7 @@ namespace SourceIdentity
 		FrameQuality::Signal signal_;
 		HeldState held_;
 		std::atomic<const Geometry::HeldState*> geometry_{ nullptr };
+		std::atomic<uint64_t> geometryFloor_{ 0 };
 		bool consensusOn_ = false;
 		bool shadow_ = false;
 		double level_ = 1.0;
