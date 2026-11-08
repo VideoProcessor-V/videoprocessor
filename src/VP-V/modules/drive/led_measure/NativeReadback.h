@@ -125,15 +125,23 @@ namespace LedDrive
 			if (s.failed) return ReadState::Failed;
 			if (s.mapped) return ReadState::Ready;
 			const HRESULT hr = immediate->Map(s.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &s.map);
-			if (SUCCEEDED(hr))
-			{
+			const ReadState state = ClassifyMapResult(hr);
+			if (state == ReadState::Ready)
 				s.mapped = true;
-				return ReadState::Ready;
+			else if (state == ReadState::Failed)
+			{
+				s.failed = true;
+				lastError = hr;
 			}
-			if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return ReadState::Pending;
-			s.failed = true;
-			lastError = hr;
-			return ReadState::Failed;
+			return state;
+		}
+
+		// The one rule for a DO_NOT_WAIT Map: success is Ready, DXGI_ERROR_WAS_STILL_DRAWING is the
+		// only Pending, every other HRESULT (device removed, invalid call, out of memory...) is Failed.
+		static ReadState ClassifyMapResult(HRESULT hr)
+		{
+			if (SUCCEEDED(hr)) return ReadState::Ready;
+			return hr == DXGI_ERROR_WAS_STILL_DRAWING ? ReadState::Pending : ReadState::Failed;
 		}
 
 		bool Ready(int i) { return Poll(i) == ReadState::Ready; }

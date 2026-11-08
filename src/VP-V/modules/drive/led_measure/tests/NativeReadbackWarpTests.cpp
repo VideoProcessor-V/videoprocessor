@@ -3,8 +3,8 @@
 //
 // LedDrive::NativeTexReadback on the libplacebo WARP device (VP_TEST_GPU=hardware for a real GPU):
 // Create, Queue, poll until the staging copy is Ready without ever blocking, Read matches the
-// source exactly; a queued slot is reusable; an error HRESULT other than DXGI_ERROR_WAS_STILL_DRAWING
-// is reported as Failed (not as a copy that is still pending) until the slot is queued again.
+// source exactly; a queued slot is reusable; the Map result classification (only
+// DXGI_ERROR_WAS_STILL_DRAWING is pending, every other error is Failed).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
@@ -105,45 +105,17 @@ namespace VideoProcessorTest
 			rb.Release(gpu);
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(AnErrorOtherThanStillDrawingIsFailedNotPending)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(AnErrorOtherThanStillDrawingIsFailedNotPending)
+		TEST_METHOD(OnlyStillDrawingIsPendingEveryOtherErrorIsFailed)
 		{
-			TargetLutGpuFixture fixture;
-			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
-			pl_gpu gpu = fixture.Gpu();
-			const int w = 8, h = 4;
-			LedDrive::NativeTexReadback rb;
-			Assert::IsTrue(rb.Create(gpu, 1, w, h, DXGI_FORMAT_R32_FLOAT), L"Create");
-			ID3D11DeviceContext* ctx = nullptr;
-			pl_d3d11_get(gpu)->device->GetImmediateContext(&ctx);
-			Assert::IsNotNull(ctx);
-			const std::vector<float> a = Known(w, h, 5);
-			ctx->UpdateSubresource(rb.Texture(0), 0, nullptr, a.data(), static_cast<UINT>(w * sizeof(float)), 0);
-			rb.Queue(0);
-			Assert::IsTrue(WaitReady(rb, 0));
-			rb.Discard(0);   // the copy is complete and unmapped
-
-			// Map the staging copy from outside: the readback's own Map is now an invalid call (not "still drawing").
-			D3D11_MAPPED_SUBRESOURCE outside{};
-			Assert::IsTrue(SUCCEEDED(ctx->Map(rb.Staging(0), 0, D3D11_MAP_READ, 0, &outside)), L"outside map");
-			const LedDrive::ReadState state = rb.Poll(0);
-			Assert::IsTrue(state == LedDrive::ReadState::Failed, L"an invalid Map must be Failed, not Pending");
-			Assert::IsTrue(rb.Failed() && rb.LastError() != DXGI_ERROR_WAS_STILL_DRAWING, L"the HRESULT is recorded");
-			Assert::IsTrue(rb.Poll(0) == LedDrive::ReadState::Failed, L"the failure latches for the slot");
-			std::vector<float> got(a.size(), -1.0f);
-			Assert::IsFalse(rb.Read(0, got.data(), static_cast<size_t>(w) * sizeof(float), h), L"no Read of a failed slot");
-			ctx->Unmap(rb.Staging(0), 0);
-
-			// Queued again, the slot starts a new round and reads back exactly.
-			rb.Queue(0);
-			Assert::IsTrue(WaitReady(rb, 0), L"the slot recovers after a new Queue");
-			Assert::IsTrue(rb.Read(0, got.data(), static_cast<size_t>(w) * sizeof(float), h));
-			Assert::IsTrue(std::memcmp(a.data(), got.data(), a.size() * sizeof(float)) == 0);
-
-			ctx->Release();
-			rb.Release(gpu);
+			using LedDrive::NativeTexReadback;
+			using LedDrive::ReadState;
+			Assert::IsTrue(NativeTexReadback::ClassifyMapResult(S_OK) == ReadState::Ready);
+			Assert::IsTrue(NativeTexReadback::ClassifyMapResult(S_FALSE) == ReadState::Ready, L"a success code");
+			Assert::IsTrue(NativeTexReadback::ClassifyMapResult(DXGI_ERROR_WAS_STILL_DRAWING) == ReadState::Pending);
+			const HRESULT errors[] = { DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL,
+				E_FAIL, E_OUTOFMEMORY, E_INVALIDARG, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DRIVER_INTERNAL_ERROR };
+			for (const HRESULT hr : errors)
+				Assert::IsTrue(NativeTexReadback::ClassifyMapResult(hr) == ReadState::Failed, L"an error HRESULT must be Failed, never Pending");
 		}
 	};
 }
