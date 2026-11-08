@@ -47,6 +47,28 @@ namespace VpMotion
 		pl_tex LiveField() const override { return dejudder ? dejudder->Field() : nullptr; }
 		uint64_t LiveFieldFrom() const override { return dejudderLiveFieldFrom; }
 		bool MatcherGlobalFromEngine() const override { return dejudder && dejudder->GlobalFromEngine(); }
+		bool LiveSeed(Seed& out) const override
+		{
+			Dejudder::MotionWarp::SeedState s;
+			out = Seed();
+			const pl_tex live = dejudder ? dejudder->Field() : nullptr;
+			if (!live || !dejudder->LastSeed(s))
+			{
+				out.skipped = live && s.skipped;
+				return false;
+			}
+			out.fwd = s.fwd;
+			out.bwd = s.bwd;
+			out.gridW = s.gridW;
+			out.gridH = s.gridH;
+			out.halvings = s.halvings;
+			out.tolerance = s.tolerance;
+			out.weightPenalty = s.weightPenalty;
+			out.consistencyPx = s.consistencyPx;
+			out.liveGridW = live->params.w;
+			out.liveGridH = live->params.h;
+			return true;
+		}
 
 		// ---- SK-MV pass-through (TEMPORARY until P5c): Dejudder::IFieldSource ----------------------------------
 		// The matcher's Field / FrameTrust / SubField accessors ask this when it is bound (RunDejudderEstimate binds it): the answer is the

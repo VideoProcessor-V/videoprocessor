@@ -81,6 +81,8 @@ namespace CameraLiveWiringTestsNs
 	struct FakeEngine : VpMotion::IVectorEngine
 	{
 		uint64_t latest = 0;
+		bool seeded = true;   // F2: the optical-flow seed fed every pair (the camera fit's only input)
+		bool skipped = false; // ... with seeded false: the latest pair's searches were skipped (a cut)
 		VpMotion::IPreEstimateHook* hook = nullptr;
 		std::vector<VpMotion::IPreEstimateHook*> history;
 		std::function<void(VpMotion::IPreEstimateHook*)> onSet;
@@ -101,6 +103,28 @@ namespace CameraLiveWiringTestsNs
 			return true;
 		}
 		float FieldScale() const override { return 1.0f; }
+		bool SeedFieldOf(uint64_t seq, VpMotion::SeedField& out) const override
+		{
+			out = VpMotion::SeedField();
+			if (!seeded || seq == 0 || seq > latest)
+			{
+				if (!seeded && skipped && seq == latest)
+					out.absence = VpMotion::SeedAbsence::Skipped;
+				return false;
+			}
+			out.seq = seq;
+			out.pairFrom = seq - 1;
+			out.pairTo = seq;
+			out.gridW = 120;
+			out.gridH = 68;
+			out.blockSize = 16;
+			out.scaleToSourcePx = 2.0f;
+			out.sourceGridW = 120;
+			out.sourceGridH = 68;
+			out.sadTrustMax = 3.0f;
+			out.consistencyPx = 1.5f;
+			return true;
+		}
 		bool GlobalFromEngine() const override { return false; }
 		bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
 		bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
@@ -380,6 +404,133 @@ namespace VideoProcessorTest
 			for (int64_t s = 5; s <= 8; ++s)
 				rig.Frame(s);
 			Assert::IsTrue(rig.ext.LiveBuilt(rig.Host()), L"built as soon as the engine has a field");
+		}
+
+		// F2: an engine with fields but no optical-flow seed (engine off or matcher-only): no fit, a visible camera_fit entry, never
+		// the guided live field instead; the seed's return builds the live parts.
+		TEST_METHOD(AnEngineWithoutTheOpticalFlowSeedIsAVisibleCameraFitFallback)
+		{
+			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n");
+			rig.engine.seeded = false;
+			rig.Start(4);
+			Assert::IsFalse(rig.ext.LiveBuilt(rig.Host()), L"FieldOf answers, but the fit never reads it");
+			const std::string want = "camera_fit: camera fit needs the optical-flow seed (engine off or matcher-only)";
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), want.c_str()), L"a fallback entry with id camera_fit");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Lines), "waiting for the first vector field"), L"named, not a plain wait");
+			// M2 condition 2: the Fallbacks kind is what the renderer's GetFallbacksStatus (Config status, Ctrl+I) shows; the camera
+			// status command (Ctrl+Alt+D) carries it too.
+			{
+				std::string reply;
+				RE::Context c;
+				c.host = rig.Host();
+				Assert::IsTrue(rig.ext.OnCommand(c, "camera", "status", reply));
+				Assert::IsTrue(reply.find(want) != std::string::npos, L"also in the Ctrl+Alt+D text");
+			}
+			rig.engine.seeded = true;
+			for (int64_t s = 5; s <= 8; ++s)
+				rig.Frame(s);
+			Assert::IsTrue(rig.ext.LiveBuilt(rig.Host()));
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), "optical-flow seed"), L"released with the seed");
+			rig.engine.seeded = false;
+			for (int64_t s = 9; s <= 17; ++s)   // the cached status refreshes at frames <= 8, then every 16th (frame 17)
+				rig.Frame(s);
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), want.c_str()), L"also visible once live");
+		}
+
+		// F2: a pair whose searches were skipped (a cut) has no seed: its own wording, not "engine off or matcher-only".
+		TEST_METHOD(ACutPairWithoutASeedSaysSo)
+		{
+			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n");
+			rig.engine.seeded = false;
+			rig.engine.skipped = true;
+			rig.Start(4);
+			Assert::IsFalse(rig.ext.LiveBuilt(rig.Host()));
+			const std::vector<std::string> fb = rig.Lines(RE::StatusKind::Fallbacks);
+			Assert::IsTrue(Has(fb, "camera_fit: camera fit skipped this pair (cut: no seed)"));
+			Assert::IsFalse(Has(fb, "engine off or matcher-only"), L"a cut is not an engine fault");
+			std::string reply;
+			RE::Context c;
+			c.host = rig.Host();
+			Assert::IsTrue(rig.ext.OnCommand(c, "camera", "status", reply));
+			Assert::IsTrue(reply.find("camera fit skipped this pair (cut: no seed)") != std::string::npos);
+		}
+
+		// ---- camera-live step 2: the lag bridge on the lease path -------------------------------------------------------------
+
+		// The lag bridge is a standing state, never log-only: Ctrl+I and Fallbacks say so while it carries the fit, nothing with the camera off.
+		TEST_METHOD(TheLagBridgeIsShownWhileItCarriesTheFitAndNothingWhenTheCameraIsOff)
+		{
+			const std::string text = CameraExtension::LagBridgeText();
+			Assert::IsTrue(text.find("private lag bridge") != std::string::npos);
+			Assert::IsTrue(text.find("N+6") != std::string::npos, L"the seal lag in the text (kSealLag)");
+			Assert::IsTrue(text.find("until SK-W2") != std::string::npos);
+			const std::string entry = std::string(CameraExtension::kLagBridgeId) + ": " + text;
+			{
+				Rig off("[general]\nx=1\n");
+				off.Start(6);
+				Assert::IsFalse(Has(off.Lines(RE::StatusKind::Lines), "lag bridge"));
+				Assert::IsFalse(Has(off.Lines(RE::StatusKind::Fallbacks), CameraExtension::kLagBridgeId), L"camera off: nothing");
+			}
+			{
+				Rig report(kLinkOn);
+				report.Start(6);
+				Assert::IsFalse(Has(report.Lines(RE::StatusKind::Fallbacks), CameraExtension::kLagBridgeId), L"no fit: no bridge, nothing shown");
+			}
+			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n");
+			rig.Start(6);
+			Assert::IsTrue(rig.ext.LiveBuilt(rig.Host()));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), ("camera: " + text).c_str()), L"the Ctrl+I line");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), entry.c_str()), L"the Fallbacks entry: id and text");
+			// The fit turned off: the bridge is released and the entry goes.
+			{
+				std::ofstream out(rig.cfg.path, std::ios::binary | std::ios::trunc);
+				out << std::string(kLinkOn);
+			}
+			rig.Life(RE::Lifecycle::SettingsApplied);
+			for (int64_t s = 7; s <= 8; ++s)
+				rig.Frame(s);
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), CameraExtension::kLagBridgeId));
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Lines), "lag bridge"));
+		}
+
+		TEST_METHOD(TheCameraRunsOnTheLagBridgeWithoutTheSkeletonLane)
+		{
+			// No skeleton module and no analysis lane: until SK-W2 the camera declares nothing to the skeleton and does not depend on its lane;
+			// the lag bridge carries the fit exactly as before, through the lease path.
+			TempCfg cfg(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n");
+			FakeEngine engine;
+			engine.latest = 8;
+			FakeRenderer r;
+			FakeDirectory dir;
+			dir.host = &r;
+			dir.engine = &engine;
+			ResyncExtension resync;
+			CameraExtension ext(cfg.Loader(), [&dir]() -> VpMotion::IVectorEngineDirectory* { return &dir; });
+			Tap::SetStore(&r, &r.store);
+			RE::LifecycleFacts lf;
+			lf.host = &r; lf.kind = RE::Lifecycle::SettingsApplied; lf.subject = "on"; lf.code = 0; lf.value = 0;
+			resync.OnLifecycle(lf);
+			lf.kind = RE::Lifecycle::GpuCreated; lf.subject = nullptr;
+			ext.OnLifecycle(lf);
+			for (int64_t s = 1; s <= 6; ++s)
+			{
+				RE::IngressContext c;
+				c.host = &r; c.seq = s; c.queueGeneration = 1; c.stateKey = 0x1000; c.formatKey = 7;
+				c.frameCounter = s; c.timestamp = s * 1000; c.ticksPerSecond = 24000; c.measuredRateHz = 24.0;
+				resync.OnIngress(c);
+				RE::FrameContext f;
+				f.host = &r; f.phase = RE::FramePhase::Begin; f.seq = s;
+				resync.OnFrame(f);
+				ext.OnFrame(f);
+				f.phase = RE::FramePhase::AfterRender;
+				ext.OnFrame(f);
+			}
+			Assert::IsTrue(ext.LiveBuilt(&r), L"the lag bridge carries the fit without the skeleton lane");
+			Assert::IsTrue(ext.CoreOf(&r)->Allocated());
+			Assert::IsTrue(ext.LaneOf(&r)->Lease(VpSkeleton::kP7CameraFit).Owned(), L"the fit holds an owned lease, not borrowed pointers");
+			lf.kind = RE::Lifecycle::GpuReleased;
+			ext.OnLifecycle(lf);
+			Tap::SetStore(&r, nullptr);
 		}
 	};
 }

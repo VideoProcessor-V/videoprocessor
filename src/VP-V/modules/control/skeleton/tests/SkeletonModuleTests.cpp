@@ -1102,6 +1102,69 @@ namespace SkeletonModuleTestsNs
 			Assert::IsFalse(eng.fitWanted, L"and the engine is told");
 		}
 
+		// A renderer released (or shut down) and recreated at the same address never inherits the old one's external demand.
+		TEST_METHOD(AReleasedHostLosesItsExternalDemandSoARecreatedOneStartsClean)
+		{
+			FakeEngine eng;
+			Rig rig(Lane("on"));
+			rig.sk.SetEngineProviderForTesting([&eng](const void*) { return &eng; });
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			int ownerA = 0, ownerB = 0, otherHost = 0;
+			rig.sk.SetExternalDemand(rig.Host(), &ownerA, CameraConsumers(), { VpSkeleton::kP7CameraFit });
+			rig.sk.SetExternalDemand(rig.Host(), &ownerB, {}, {});
+			rig.sk.SetExternalDemand(&otherHost, &ownerA, CameraConsumers(), {});
+			for (int64_t s = 1; s <= 3; ++s)
+				rig.Frame(s);
+			Assert::AreEqual<size_t>(2, rig.sk.ExternalEntriesOf(rig.Host()));
+			Assert::IsTrue(rig.sk.LaneOf(rig.Host())->State()->graph.Has(VpSkeleton::kP7CameraFit));
+			// The declaring components never cleared (they died with the renderer): the module erases every entry of the host itself.
+			rig.Life(RE::Lifecycle::GpuReleased);
+			Assert::AreEqual<size_t>(0, rig.sk.ExternalEntriesOf(rig.Host()), L"all entries of the released host are gone");
+			Assert::AreEqual<size_t>(1, rig.sk.ExternalEntriesOf(&otherHost), L"another renderer's entry is untouched");
+			rig.Life(RE::Lifecycle::GpuCreated);   // a renderer at the same pointer
+			Assert::AreEqual<size_t>(0, rig.sk.ExternalEntriesOf(rig.Host()), L"nothing inherited");
+			// Shutdown erases too.
+			rig.sk.SetExternalDemand(rig.Host(), &ownerA, CameraConsumers(), {});
+			Assert::AreEqual<size_t>(1, rig.sk.ExternalEntriesOf(rig.Host()));
+			rig.Life(RE::Lifecycle::Shutdown);
+			Assert::AreEqual<size_t>(0, rig.sk.ExternalEntriesOf(rig.Host()));
+			rig.sk.ClearExternalDemand(&otherHost, &ownerA);
+			Assert::AreEqual<size_t>(0, rig.sk.ExternalEntriesOf(&otherHost));
+		}
+
+		// camera-live step 2: the demand entry a component reaches through the hub query (without including this module), on a REAL module.
+		TEST_METHOD(TheExternalDemandQueryGivesTheModulesOwnSetAndClear)
+		{
+			FakeEngine eng;
+			Rig rig(Lane("on"));
+			rig.sk.SetEngineProviderForTesting([&eng](const void*) { return &eng; });
+			Assert::IsNull(rig.sk.Query("vpv.something.else"), L"other ids: nothing");
+			Assert::IsNull(rig.sk.Query(nullptr));
+			Vpv::Skeleton::IExternalDemand* demand =
+				static_cast<Vpv::Skeleton::IExternalDemand*>(rig.sk.Query(Vpv::Skeleton::kExternalDemandQueryId));
+			Assert::IsNotNull(demand);
+			Assert::IsTrue(static_cast<Vpv::Skeleton::IExternalDemand*>(&rig.sk) == demand, L"the module itself");
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			for (int64_t s = 1; s <= 2; ++s)
+				rig.Frame(s);
+			int owner = 0;
+			demand->SetExternalDemand(rig.Host(), &owner, CameraConsumers(), { VpSkeleton::kP7CameraFit, VpSkeleton::kP8CameraLabels });
+			for (int64_t s = 3; s <= 12; ++s)
+				rig.Frame(s);
+			VpSkeleton::AnalysisLane* lane = rig.sk.LaneOf(rig.Host());
+			Assert::IsTrue(lane->State()->graph.Has(VpSkeleton::kP7CameraFit), L"declared through the interface: the graph holds P7");
+			Assert::IsTrue(eng.fitWanted, L"and the engine is asked for the fit");
+			// Why the camera does NOT declare yet (until SK-W2's lagged seal): nothing published P7 before the seal of its frame, so the
+			// skeleton holds it absent for every frame.
+			Assert::IsTrue(lane->ReadOf(VpSkeleton::kP7CameraFit, 11).state == VpSkeleton::AnalysisLane::ProductRead::None);
+			demand->ClearExternalDemand(rig.Host(), &owner);
+			rig.Frame(13);
+			Assert::IsFalse(rig.sk.LaneOf(rig.Host())->State()->graph.Has(VpSkeleton::kP7CameraFit), L"cleared through the interface");
+			Assert::IsFalse(eng.fitWanted, L"and the engine is told");
+		}
+
 		TEST_METHOD(WithoutAnEngineTheFeedSaysSo)
 		{
 			Rig rig(Lane("on"));

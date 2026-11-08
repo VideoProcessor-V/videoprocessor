@@ -9,9 +9,10 @@
 //
 // CAMERA LIVE (default off; nothing below exists unless the keys ask for it):
 //   * camera_link = report AND camera_model = on: the fit is wanted (p7Wanted). The extension finds the renderer's vector engine
-//     through Query("vpv.vector_engine.v1") -> IVectorEngineDirectory::EngineFor(host), builds the camera's own product table
-//     (CameraLane.h: P7, and P8 when labels are wanted) at the first verified field, attaches the core to it and feeds the fit from
-//     the engine's fields. An absent engine is refused VISIBLY (Fallbacks "camera_engine"), never silently.
+//     through Query("vpv.vector_engine.v1") -> IVectorEngineDirectory::EngineFor(host). At the first verified field it builds the lag
+//     bridge (CameraLane.h: the lagged seal of P7 / P8 until SK-W2), attaches the core and the label fill to it through LEASES
+//     (AttachLane) and feeds the fit from the engine's seed fields. NO skeleton demand is declared until SK-W2 (the skeleton would
+//     seal P7 / P8 absent every frame and run its engine feed for nobody); LiveCameraDemand is the list SK-W2 declares. An absent engine is refused VISIBLY (Fallbacks "camera_engine"), never silently.
 //   * ... AND any camera_meas_* switch on (K3's keys, [vpv.camera]): a CameraGuidanceAdapter is attached to the engine, which
 //     registers the ONE pre-estimate hook (P5a's call site; nothing in the renderer changes). All switches off: no adapter, no hook.
 //   * Threading: everything runs on the render thread (OnLifecycle, OnFrame). The adapter's detach order: hook cleared first,
@@ -53,6 +54,10 @@ namespace Vpv
 			static constexpr const char* kLineKey = "camera";
 			static constexpr const char* kReportLine =
 				"camera: report mode; fit idle (no vector engine yet, P5a pending); guided matching (K4) off";
+			// The standing status while the lag bridge carries the fit (camera-live step 2, until SK-W2): the Ctrl+I line "camera: <text>" and
+			// the Fallbacks entry "camera_lag_bridge: <text>". Never log-only.
+			static constexpr const char* kLagBridgeId = "camera_lag_bridge";
+			static std::string LagBridgeText();
 
 			// Where the renderer's vector engines are looked up; empty = the hub's Query("vpv.vector_engine.v1") (tests pass a fake).
 			using EngineDirectoryProvider = std::function<VpMotion::IVectorEngineDirectory*()>;

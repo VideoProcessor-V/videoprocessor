@@ -3723,6 +3723,13 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		if (inner)
 			inner->cameraGuidanceUse = CameraGuidanceUse();
 		estimated = false;
+		// F2: cleared on EVERY Estimate, for this instance and its lowRes inners (an Estimate that fails before the inner
+		// runs must not leave the inner's last "seeded" standing); set below only where the seed stands in for the first sweep.
+		for (MotionWarp* w = this; w; w = w->inner.get())
+		{
+			w->seedFed = false;
+			w->seedSkipped = false;
+		}
 		grainErrorValid = false;
 		fillReady = false;
 		// Hunt 2 04 M1 (motion_history_fixes): the temporal state is the last estimated
@@ -3831,6 +3838,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				externalFlow.reset();   // a pair computed ahead is for this Estimate only
 				externalFlowUsed = false;
 				cameraGuidanceUse.matcherSkipped = true;
+				seedSkipped = true;   // F2: no seed for this pair (LastSeed says why)
 			}
 			else
 			{
@@ -3843,6 +3851,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			const bool replaced = opticalFlowUsed && !candidateMode;
 			// Seed: the engine's vectors stand in for the first sweep (no searches).
 			const bool seeded = opticalFlowUsed && candidateMode && settings.opticalFlowSeed;
+			seedFed = seeded;   // F2: LastSeed (CPU record only)
 			// Planner Q1: the engine's whole-frame motion when its field is known here and it
 			// seeds the refinement (the searches, which read M2's second candidate, do not run).
 			globalFromEngine = false;

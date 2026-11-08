@@ -15,6 +15,9 @@
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/ChainGpuProbe.h>
 #include <VP-V/tests/support/SigmaDeltaBiasProbe.h>
+#include <VP-V/modules/motion/estimation/global_model/GlobalModelFit.h>
+#include <VP-V/modules/motion/estimation/global_model/link/GuidanceScheduler.h>
+#include <VP-V/modules/motion/estimation/global_model/link/PairAssembly.h>
 
 #include <algorithm>
 #include <fstream>
@@ -29,6 +32,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <thread>
 #include <cmath>
@@ -3152,6 +3156,7 @@ namespace Corpus
 	{
 		std::string cls, name;
 		float panX = 0, panY = 0, zoom = 0, rot = 0, fade = 0, grain = 0, level = 1, fencePeriod = 0;
+		float originX = 0;   // the frame's place on the canvas moves right by this at t = 0 (0 = OX; the camera accuracy report uses it for long pans)
 		bool cut = false, blur = false, subtitle = false;
 		std::vector<Obj> objects;
 	};
@@ -3177,14 +3182,14 @@ namespace Corpus
 		const float scale = std::pow(1.0f + s.zoom, t);
 		const float a = -s.rot * t * 3.14159265f / 180.0f;
 		const float dx = (px - CX) / scale, dy = (py - CY) / scale;
-		wx = dx * std::cos(a) - dy * std::sin(a) + CX + OX - s.panX * t;
+		wx = dx * std::cos(a) - dy * std::sin(a) + CX + OX + s.originX - s.panX * t;
 		wy = dx * std::sin(a) + dy * std::cos(a) + CY + OY - s.panY * t;
 	}
 	void ToScreen(const Scene& s, float wx, float wy, float t, float& px, float& py)
 	{
 		const float scale = std::pow(1.0f + s.zoom, t);
 		const float a = s.rot * t * 3.14159265f / 180.0f;
-		const float dx = wx - CX - OX + s.panX * t, dy = wy - CY - OY + s.panY * t;
+		const float dx = wx - CX - OX - s.originX + s.panX * t, dy = wy - CY - OY + s.panY * t;
 		px = (dx * std::cos(a) - dy * std::sin(a)) * scale + CX;
 		py = (dx * std::sin(a) + dy * std::cos(a)) * scale + CY;
 	}
@@ -4110,6 +4115,1051 @@ void RunBetaMotionCorpus()
 	const Result& cutResult = results[scenes.size() - 3][0];
 	std::cout << "  the cut: trusted " << 100.0 * cutResult.trusted << "% of blocks (should hold: near 0)\n";
 	for (size_t f = 0; f < lumaT.size(); ++f) { pl_tex_destroy(g, &lumaT[f]); pl_tex_destroy(g, &chromaT[f]); }
+}
+
+// Camera-live accuracy (R1-CAMACC, 2026-11-07): the evidence for turning the camera guidance on by default. The REAL
+// production motion estimator (MotionWarp: NVIDIA optical flow engine on, seed mode, the renderer's refinements) is run on
+// the corpus's synthetic camera pans against the EXACT block truth, with the camera guidance OFF and ON:
+//   off           no guidance (today's matcher)
+//   model_global  the proposed default: only the model-as-D1 switch (vector_model_global)
+//   all_switches  information: every measurement switch on
+// The guide is what K4 hands the matcher, built by the production units and nothing else: the pair's forward field (F2: the
+// estimator's optical-flow seed, MotionWarp::LastSeed -> CameraLink::SeedToSourceGrid, source px; never the guided Field(),
+// which is still scored) -> CameraLink::AssemblePair -> CameraModel::Fitter::Fit (one record per pair, in order,
+// default Config) -> CameraLink::BuildGuide (BuildMeasurementPlan -> MakeGuidanceFrame) for the pair d = 2 later, from the
+// record d pairs back (d = kGuideLag, fixed so the test is deterministic) -> MotionWarp::SetCameraGuidance. No runtime code is
+// touched. Pairs 0 .. d-1 have no record yet and run unguided in every variant; scoring pools the pairs d .. last.
+// Scenes: pans of 120 / 480 / 1440 px/s at 24p and 59.94p (per-frame shift = rate x scale / fps; scale 1 = the rate in
+// harness px, VP_TEST_CAMERA_ACCURACY_RATE_SCALE=2 = the loop clips' fraction of the picture, they are 1920 px wide), a 480 px/s
+// pan with a fade to black over 3 s (as the loop clip), and a 480 px/s pan with an independent small mover.
+// Report only: VP_TEST_CAMERA_ACCURACY=1 (VP_TEST_GPU=hardware, VP_TEST_ADAPTER=NVIDIA for the engine; WARP runs the searches
+// only and says so), VP_TEST_REPORT_MODE=1 for the test host. Results (CSV + summary.md): VP_TEST_CAMERA_ACCURACY_DIR
+// (default D:\codex\videoprocessor\r1cam-camacc-results). Optional: VP_TEST_CAMERA_ACCURACY_SCENES=<name substring>,
+// VP_TEST_CAMERA_ACCURACY_ENGINE_GLOBAL=0 (D1 from the global search instead of the engine's field),
+// VP_TEST_CAMERA_ACCURACY_FRAMES=<n> (frames per scene, default 8, at least d + 4, at most 240 (three frame slots on the GPU); the 59.94p scenes need about 32 to get past the
+// fit warm-up; a pan that would leave the canvas is skipped and listed), VP_TEST_CAMERA_ACCURACY_ORDER=reverse (scenes and variants in reverse
+// order: the timing control), VP_TEST_CAMERA_ACCURACY_SIZE=1080 (the same scenes box-filtered to 1920x1080, so the picture fraction per frame is
+// the same; default 2160) and a comma list in _SCENES. The summary adds the per-instance GPU timing and the per-frame cost the camera adds.
+namespace CameraAccuracy
+{
+	using Corpus::Obj;
+	using Corpus::Scene;
+
+	constexpr int kDefaultFrames = 8;               // frames per scene (pairs 0 .. 6); the warp is scored on the last pair (VP_TEST_CAMERA_ACCURACY_FRAMES)
+	constexpr int kGuideLag = 2;                    // d: the guide of pair N is planned from the record of pair N - d
+	constexpr double kTexturedMinGradient = 4.0;    // textured block: mean |dx| + |dy| of A's luma, 10-bit codes per pixel
+	constexpr int kMoverSize = 256;                 // px (16 x 16 blocks)
+
+	struct Rate
+	{
+		const char* label; int num; int den;
+		double Fps() const { return static_cast<double>(num) / den; }
+	};
+
+	struct CamScene
+	{
+		std::string name, cls;
+		Scene scene;
+		double fps = 0, ratePxS = 0, pxPerFrame = 0, pxPerFrameSource = 0;   // pxPerFrame in the 4K scene, pxPerFrameSource in the source frame
+		bool fade = false, mover = false;
+		double Level(double t) const { return 1.0 - static_cast<double>(scene.fade) * t; }
+		double FadeGain(int pair) const { return fade ? Level(pair + 1.0) / Level(pair) : 1.0; }
+	};
+
+	std::string EnvText(const char* name)
+	{
+		char* v = nullptr;
+		size_t n = 0;
+		std::string value;
+		if (_dupenv_s(&v, &n, name) == 0 && v) value = v;
+		std::free(v);
+		return value;
+	}
+
+	double EnvDouble(const char* name, double fallback)
+	{
+		const std::string text = EnvText(name);
+		return text.empty() ? fallback : std::atof(text.c_str());
+	}
+
+	// VP_TEST_CAMERA_ACCURACY_FRAMES: frames per scene (default 8, the first run's). At least d + 4, so the scoring pools several pairs.
+	inline int Frames()
+	{
+		static const int frames = []()
+		{
+			const int n = static_cast<int>(EnvDouble("VP_TEST_CAMERA_ACCURACY_FRAMES", kDefaultFrames));
+			if (n < kGuideLag + 4 || n > 240)
+				throw std::runtime_error("camera accuracy: VP_TEST_CAMERA_ACCURACY_FRAMES must be " + std::to_string(kGuideLag + 4) + " to 240");
+			return n;
+		}();
+		return frames;
+	}
+
+	// VP_TEST_CAMERA_ACCURACY_SIZE: 2160 (default: 3840x2160) or 1080 (1920x1080: the same scenes box-filtered by 2). Returns the divisor.
+	inline int SizeDiv()
+	{
+		static const int divisor = []()
+		{
+			const int h = static_cast<int>(EnvDouble("VP_TEST_CAMERA_ACCURACY_SIZE", 2160));
+			if (h != 2160 && h != 1080)
+				throw std::runtime_error("camera accuracy: VP_TEST_CAMERA_ACCURACY_SIZE must be 2160 or 1080");
+			return h == 2160 ? 1 : 2;
+		}();
+		return divisor;
+	}
+
+	std::vector<CamScene> Scenes(double rateScale, std::vector<std::string>& skipped)
+	{
+		static const Rate rates[2] = { { "24p", 24000, 1001 }, { "59.94p", 60000, 1001 } };
+		static const double speeds[3] = { 120.0, 480.0, 1440.0 };
+		std::vector<CamScene> list;
+		// A scene is kept when its pan stays on the canvas over all frames (the frame's place on the canvas is moved right at t = 0 as far as it takes,
+		// as far as the canvas allows) and its mover stays inside the picture; otherwise it is skipped and listed (never run degenerate).
+		auto push = [&](CamScene c)
+		{
+			const double frames = static_cast<double>(Frames());
+			const double travel = std::fabs(c.pxPerFrame) * frames + 64.0;
+			const double originX = std::max(0.0, travel - static_cast<double>(Corpus::OX));
+			if (static_cast<double>(Corpus::OX) + originX > 2559.0)
+			{
+				skipped.push_back(c.name + ": the pan travels " + std::to_string(static_cast<int>(travel)) + " px over " + std::to_string(Frames()) +
+					" frames, more than the canvas holds");
+				return;
+			}
+			c.scene.originX = static_cast<float>(originX);
+			for (const Obj& o : c.scene.objects)
+			{
+				const double x0 = o.x0, y0 = o.y0, x1 = o.x0 + o.vx * (frames - 1.0), y1 = o.y0 + o.vy * (frames - 1.0);
+				if (std::min(x0, x1) < 64.0 || std::max(x0, x1) + o.w > Corpus::W - 64.0 || std::min(y0, y1) < 64.0 || std::max(y0, y1) + o.h > Corpus::H - 64.0)
+				{
+					skipped.push_back(c.name + ": the mover leaves the picture over " + std::to_string(Frames()) + " frames");
+					return;
+				}
+			}
+			list.push_back(c);
+		};
+		auto base = [&](const Rate& r, double speed, const std::string& name, const char* cls)
+		{
+			CamScene c;
+			c.fps = r.Fps();
+			c.ratePxS = speed;
+			c.pxPerFrame = speed * rateScale / c.fps;
+			c.pxPerFrameSource = c.pxPerFrame / SizeDiv();
+			c.name = name + "_" + r.label;
+			c.cls = cls;
+			c.scene.cls = cls;
+			c.scene.name = c.name;
+			c.scene.panX = static_cast<float>(c.pxPerFrame);
+			return c;
+		};
+		for (const Rate& r : rates)
+			for (double speed : speeds)
+				push(base(r, speed, "pan_" + std::to_string(static_cast<int>(speed)) + "pxs", "pan"));
+		for (const Rate& r : rates)
+		{
+			CamScene c = base(r, 480.0, "pan_480pxs_fade", "pan + fade");
+			c.fade = true;
+			c.scene.fade = static_cast<float>(1.0 / (3.0 * c.fps));   // to black over 3 s, as the loop clip
+			push(c);
+		}
+		for (const Rate& r : rates)
+		{
+			CamScene c = base(r, 480.0, "pan_480pxs_mover", "pan + small mover");
+			c.mover = true;
+			Obj o;
+			o.kind = 0;
+			o.w = o.h = static_cast<float>(kMoverSize);
+			o.vx = static_cast<float>(-0.5 * c.pxPerFrame);    // against the pan, at half its speed
+			o.vy = static_cast<float>(0.25 * c.pxPerFrame);
+			o.srcX = 4000.0f;
+			o.srcY = 2400.0f;
+			// Centred on the screen halfway through the last pair, so it stays inside the picture over all frames.
+			o.x0 = Corpus::W / 2.0f - o.w / 2.0f - o.vx * (Frames() - 1.5f);
+			o.y0 = Corpus::H / 2.0f - o.h / 2.0f - o.vy * (Frames() - 1.5f);
+			c.scene.objects.push_back(o);
+			push(c);
+		}
+		return list;
+	}
+
+	float HalfToFloat(uint16_t h)
+	{
+		const int e = (h >> 10) & 31, m = h & 1023;
+		const float mag = e == 0 ? std::ldexp(static_cast<float>(m), -24) : std::ldexp(1.0f + m / 1024.0f, e - 15);
+		return (h & 0x8000) ? -mag : mag;
+	}
+
+	// The estimator as the renderer builds it (MatcherSettingsFromProfile on the profile defaults): the corpus's accuracy-only
+	// settings (D2 / D4 / R-A off: the strength is taste) with the optical flow engine on, medium preset (the default), seed
+	// mode, plus the settings the corpus leaves at the object's defaults and the renderer sets.
+	Dejudder::Settings ProductionSettings(double fps, bool engineGlobal)
+	{
+		Corpus::Variant v{ "production (optical flow seed)", 4.5f, 0.5f, true };
+		v.globalTwo = true; v.regional = true; v.coarseRange = 8; v.consistency = 2.0f;
+		v.textureTol = 0.25f; v.fade = true; v.split = false; v.pixel = true; v.pixLo = 3.0f; v.pixHi = 8.0f;
+		v.opticalFlow = true; v.ofPreset = 1; v.ofCandidate = true; v.ofSeed = true;
+		v.ofGlobal = engineGlobal;   // the engine's whole-frame motion as D1 (the render-ahead path; the render-time engine is read back)
+		Dejudder::Settings s = Corpus::SettingsFor(v);
+		s.estStillZero = true;
+		s.historyFixes = true;
+		s.opticalFlowGlobalFallback = true;
+		s.opticalFlowCostTrust = false;
+		s.opticalFlowFbCheck = false;
+		s.sourceHz = fps;                       // measured content rate: per-frame values convert from the reference rate
+		s.referenceHeight = 2160.0f;
+		s.referenceRateHz = 24000.0 / 1001.0;
+		return s;
+	}
+
+	int64_t SteadyMicros()
+	{
+		return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	CameraModel::MeasurementSwitches ModelGlobalOnly()
+	{
+		CameraModel::MeasurementSwitches s;
+		s.modelGlobal = true;
+		return s;
+	}
+
+	CameraModel::MeasurementSwitches AllSwitches()
+	{
+		CameraModel::MeasurementSwitches s;
+		s.modelGlobal = s.guidedCandidate = s.narrowWindow = s.e1Skip = s.staticGate = s.cutSkip = s.fadeNormalised =
+			s.flashBridge = s.temporalSeed = s.tinyMoverRoi = s.objects = true;
+		return s;
+	}
+
+	// The camera's true translation over the pair at the picture centre (the model's own frame of reference).
+	void CameraTruth(const Scene& s, float t, double& tx, double& ty)
+	{
+		float wx, wy, qx, qy;
+		Corpus::ToWorld(s, Corpus::CX, Corpus::CY, t, wx, wy);
+		Corpus::ToScreen(s, wx, wy, t + 1.0f, qx, qy);
+		tx = qx - Corpus::CX;
+		ty = qy - Corpus::CY;
+	}
+
+	struct BlockClass { bool single = false, visible = false, textured = false; int entity = -1; };
+
+	// One 16x16 block of pair `t`: one moving entity over all 64 sample points (no object edge inside), every sample still
+	// visible at t + 1 inside the picture and not covered by another entity (non-occluded), and textured (A's luma gradient).
+	BlockClass Classify(const Scene& s, float t, int bx, int by, const std::vector<uint16_t>& lumaA, int sizeDiv, int srcW)
+	{
+		BlockClass c;
+		int first = -2;
+		bool single = true, visible = true;
+		for (int j = 0; j < 8; ++j)
+			for (int i = 0; i < 8; ++i)
+			{
+				const float px = static_cast<float>(sizeDiv * (bx * 16 + 1 + i * 2)), py = static_cast<float>(sizeDiv * (by * 16 + 1 + j * 2));   // 4K scene coordinates
+				const int k = Corpus::ObjectAt(s, px, py, t);
+				float vx, vy;
+				if (k >= 0)
+				{
+					vx = s.objects[k].vx;
+					vy = s.objects[k].vy;
+				}
+				else
+				{
+					float wx, wy, qx, qy;
+					Corpus::ToWorld(s, px, py, t, wx, wy);
+					Corpus::ToScreen(s, wx, wy, t + 1.0f, qx, qy);
+					vx = qx - px;
+					vy = qy - py;
+				}
+				if (first == -2) first = k;
+				else if (k != first) single = false;
+				const float dx = px + vx, dy = py + vy;
+				if (dx < 0.0f || dy < 0.0f || dx >= static_cast<float>(Corpus::W) || dy >= static_cast<float>(Corpus::H))
+					visible = false;
+				else if (Corpus::ObjectAt(s, dx, dy, t + 1.0f) != k)
+					visible = false;
+			}
+		double gradient = 0.0;
+		const int x0 = bx * 16, y0 = by * 16;
+		for (int y = y0; y < y0 + 16; ++y)
+			for (int x = x0; x < x0 + 16; ++x)
+			{
+				const int a = lumaA[static_cast<size_t>(y) * srcW + x];
+				gradient += std::abs(static_cast<int>(lumaA[static_cast<size_t>(y) * srcW + x + 1]) - a) +
+					std::abs(static_cast<int>(lumaA[static_cast<size_t>(y + 1) * srcW + x]) - a);
+			}
+		c.single = single;
+		c.visible = visible;
+		c.entity = first;
+		c.textured = gradient / 256.0 / 64.0 >= kTexturedMinGradient;
+		return c;
+	}
+
+	// One frame at the source size: the corpus's 4K render, box-filtered by SizeDiv() (luma and chroma means).
+	void RenderSource(const Scene& s, const Canvas& canvas, float t, uint32_t seed, std::vector<uint16_t>& luma, std::vector<uint16_t>& chroma)
+	{
+		const int d = SizeDiv();
+		if (d == 1)
+		{
+			Corpus::Render(s, canvas, t, seed, luma, chroma);
+			return;
+		}
+		std::vector<uint16_t> luma4k, chroma4k;
+		Corpus::Render(s, canvas, t, seed, luma4k, chroma4k);
+		const int w = Corpus::W / d, h = Corpus::H / d, cw = Corpus::W / 2 / d, ch = Corpus::H / 2 / d;
+		luma.assign(static_cast<size_t>(w) * h, 0);
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x)
+			{
+				unsigned sum = 0;
+				for (int j = 0; j < d; ++j)
+					for (int i = 0; i < d; ++i)
+						sum += luma4k[static_cast<size_t>(y * d + j) * Corpus::W + x * d + i];
+				luma[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>((sum + d * d / 2) / (d * d));
+			}
+		chroma.assign(static_cast<size_t>(cw) * ch * 2, 0);
+		for (int y = 0; y < ch; ++y)
+			for (int x = 0; x < cw; ++x)
+				for (int k = 0; k < 2; ++k)
+				{
+					unsigned sum = 0;
+					for (int j = 0; j < d; ++j)
+						for (int i = 0; i < d; ++i)
+							sum += chroma4k[(static_cast<size_t>(y * d + j) * (Corpus::W / 2) + x * d + i) * 2 + k];
+					chroma[(static_cast<size_t>(y) * cw + x) * 2 + k] = static_cast<uint16_t>((sum + d * d / 2) / (d * d));
+				}
+	}
+
+	struct SubsetStats
+	{
+		std::vector<double> epe;   // trusted blocks' vector error (source px)
+		long long eval = 0, trusted = 0, lt025 = 0, lt05 = 0;
+		void Add(bool isTrusted, double e)
+		{
+			++eval;
+			if (!isTrusted) return;
+			++trusted;
+			epe.push_back(e);
+			lt025 += e < 0.25 ? 1 : 0;
+			lt05 += e < 0.5 ? 1 : 0;
+		}
+		double Mean() const
+		{
+			double sum = 0.0;
+			for (double e : epe) sum += e;
+			return epe.empty() ? 0.0 : sum / epe.size();
+		}
+		double Percentile(double q) const
+		{
+			if (epe.empty()) return 0.0;
+			std::vector<double> sorted(epe);
+			std::sort(sorted.begin(), sorted.end());
+			const double pos = q * (sorted.size() - 1);
+			const size_t lo = static_cast<size_t>(pos), hi = std::min(lo + 1, sorted.size() - 1);
+			return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+		}
+		static double Share(long long n, long long d) { return d > 0 ? static_cast<double>(n) / d : 0.0; }
+	};
+
+	// Per block of pair `pair` (once per scene, shared by the variants): -2 not evaluated (mixed motion, occluded or flat), -1 background, k >= 0 object k.
+	std::vector<int8_t> ClassifyAll(const Scene& s, int pair, const std::vector<uint16_t>& lumaA, int blocksX, int blocksY)
+	{
+		std::vector<int8_t> out(static_cast<size_t>(blocksX) * blocksY, static_cast<int8_t>(-2));
+		for (int by = 2; by < blocksY - 2; ++by)
+			for (int bx = 2; bx < blocksX - 2; ++bx)
+			{
+				const BlockClass c = Classify(s, static_cast<float>(pair), bx, by, lumaA, SizeDiv(), Corpus::W / SizeDiv());
+				if (c.single && c.visible && c.textured)
+					out[static_cast<size_t>(by) * blocksX + bx] = static_cast<int8_t>(c.entity);
+			}
+		return out;
+	}
+
+	// The exact motion of each block in source px: the corpus's TrueField at 4K; at 1080 the same sample points in the 4K scene, halved.
+	std::vector<float> TruthField(const Scene& s, float t, int blocksX, int blocksY)
+	{
+		const int d = SizeDiv();
+		if (d == 1)
+			return Corpus::TrueField(s, t, blocksX, blocksY);
+		std::vector<float> v(static_cast<size_t>(blocksX) * blocksY * 2, 0.0f);
+		for (int by = 0; by < blocksY; ++by)
+			for (int bx = 0; bx < blocksX; ++bx)
+			{
+				float sx = 0, sy = 0;
+				for (int j = 0; j < 4; ++j)
+					for (int i = 0; i < 4; ++i)
+					{
+						const float px = static_cast<float>(d * (bx * 16 + 2 + i * 4)), py = static_cast<float>(d * (by * 16 + 2 + j * 4));
+						const int k = Corpus::ObjectAt(s, px, py, t);
+						if (k >= 0) { sx += s.objects[k].vx; sy += s.objects[k].vy; continue; }
+						float wx, wy, qx, qy;
+						Corpus::ToWorld(s, px, py, t, wx, wy);
+						Corpus::ToScreen(s, wx, wy, t + 1.0f, qx, qy);
+						sx += qx - px;
+						sy += qy - py;
+					}
+				v[(static_cast<size_t>(by) * blocksX + bx) * 2] = sx / 16.0f / d;
+				v[(static_cast<size_t>(by) * blocksX + bx) * 2 + 1] = sy / 16.0f / d;
+			}
+		return v;
+	}
+
+	// subsets: 0 all evaluated blocks, 1 background (camera-only) blocks, 2 mover blocks.
+	void ScorePair(const Scene& s, int pair, const std::vector<int8_t>& classes, const std::vector<uint16_t>& field,
+		int blocksX, int blocksY, SubsetStats* subsets)
+	{
+		const std::vector<float> truth = TruthField(s, static_cast<float>(pair), blocksX, blocksY);
+		for (int by = 2; by < blocksY - 2; ++by)
+			for (int bx = 2; bx < blocksX - 2; ++bx)
+			{
+				const size_t i = static_cast<size_t>(by) * blocksX + bx;
+				const int entity = classes[i];
+				if (entity == -2) continue;
+				const bool trusted = HalfToFloat(field[i * 4 + 2]) >= 0.5f;
+				const double e = std::hypot(HalfToFloat(field[i * 4]) - truth[i * 2], HalfToFloat(field[i * 4 + 1]) - truth[i * 2 + 1]);
+				subsets[0].Add(trusted, e);
+				subsets[entity < 0 ? 1 : 2].Add(trusted, e);
+			}
+	}
+
+	struct PairLog
+	{
+		int pair = 0;
+		bool eligible = false, guided = false, nvof = false;
+		std::string refusal, use, fitReason;
+		double gpuMs = 0, wallMs = 0, planMs = 0, fitMs = 0, fitConf = 0, fitTx = 0, fitTy = 0;
+		double guideGx = 0, guideGy = 0, truthTx = 0, truthTy = 0;
+		int passes = 0;                // timed passes of this pair
+		std::string topPass;           // the slowest pass and its ms
+		double topPassMs = 0;
+		double cpuMs = 0;              // AssemblePair + Fitter::Fit (fitMs) + BuildGuide (planMs), steady_clock (QPC)
+		int seedBlockPx = 0;           // F2: source px per seed texel of the fit's input (16 at 1080, 32 at a lowRes 4K search; 0 = no seed)
+	};
+
+	struct VariantResult
+	{
+		std::string name;
+		SubsetStats stats[3];
+		double hold = 0, warp = 0;
+		int instance = 0;   // the MotionWarp instance number in execution order (0 = the first of the run)
+		std::vector<PairLog> pairs;
+		// Mean over the pairs that can be guided (pair >= d): the same pairs in every variant.
+		double MeanEligible(double PairLog::*field) const
+		{
+			double sum = 0.0;
+			int n = 0;
+			for (const PairLog& p : pairs)
+				if (p.eligible) { sum += p.*field; ++n; }
+			return n ? sum / n : 0.0;
+		}
+		int Count(bool PairLog::*field, bool eligibleOnly) const
+		{
+			int n = 0;
+			for (const PairLog& p : pairs)
+				if ((!eligibleOnly || p.eligible) && p.*field) ++n;
+			return n;
+		}
+		double Last(double PairLog::*field) const { return pairs.empty() ? 0.0 : pairs.back().*field; }
+		double First(double PairLog::*field, size_t index) const { return index < pairs.size() ? pairs[index].*field : 0.0; }
+		// A quantile of a per-pair value over the pairs >= fromPair, optionally only the guided / eligible ones.
+		double Quantile(double PairLog::*field, int fromPair, bool guidedOnly, bool eligibleOnly, double q) const
+		{
+			std::vector<double> v;
+			for (const PairLog& p : pairs)
+				if (p.pair >= fromPair && (!guidedOnly || p.guided) && (!eligibleOnly || p.eligible))
+					v.push_back(p.*field);
+			if (v.empty()) return 0.0;
+			std::sort(v.begin(), v.end());
+			const double pos = q * (v.size() - 1);
+			const size_t lo = static_cast<size_t>(pos), hi = std::min(lo + 1, v.size() - 1);
+			return v[lo] + (v[hi] - v[lo]) * (pos - lo);
+		}
+	};
+
+	struct SceneResult
+	{
+		CamScene scene;
+		VariantResult variants[3];
+	};
+
+	const char* const kSubsetNames[3] = { "all", "background", "mover" };
+
+	void WriteCsv(const std::string& dir, const std::vector<SceneResult>& all)
+	{
+		std::ofstream csv(dir + "\\camera-accuracy.csv", std::ios::trunc);
+		csv << "scene,class,fps,rate_px_s,px_per_frame,variant,subset,eval_blocks,trusted_blocks,trusted_share,epe_mean_px,epe_p50_px,"
+			"epe_p95_px,share_lt025_of_eval,share_lt05_of_eval,share_lt025_of_trusted,share_lt05_of_trusted,hold_codes,warp_codes,"
+			"benefit_codes,gpu_ms_mean,gpu_ms_last,wall_ms_mean,wall_ms_last,fit_ms_mean,plan_ms_mean,guided_pairs,eligible_pairs,nvof_pairs,pairs,instance,gpu_ms_pair0,gpu_ms_pair1,gpu_ms_steady_median,wall_ms_steady_median,"
+			"cpu_ms_median,cpu_ms_p95,fit_ms_median,plan_ms_median,gpu_ms_guided_median,frame_height\n";
+		for (const SceneResult& s : all)
+			for (const VariantResult& v : s.variants)
+				for (int k = 0; k < 3; ++k)
+				{
+					const SubsetStats& st = v.stats[k];
+					if (st.eval == 0) continue;
+					char row[1536];
+					std::snprintf(row, sizeof(row),
+						"%s,%s,%.3f,%.0f,%.3f,%s,%s,%lld,%lld,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d\n",
+						s.scene.name.c_str(), s.scene.cls.c_str(), s.scene.fps, s.scene.ratePxS, s.scene.pxPerFrameSource, v.name.c_str(), kSubsetNames[k],
+						st.eval, st.trusted, SubsetStats::Share(st.trusted, st.eval), st.Mean(), st.Percentile(0.5), st.Percentile(0.95),
+						SubsetStats::Share(st.lt025, st.eval), SubsetStats::Share(st.lt05, st.eval),
+						SubsetStats::Share(st.lt025, st.trusted), SubsetStats::Share(st.lt05, st.trusted), v.hold, v.warp, v.hold - v.warp,
+						v.MeanEligible(&PairLog::gpuMs), v.Last(&PairLog::gpuMs), v.MeanEligible(&PairLog::wallMs), v.Last(&PairLog::wallMs),
+						v.MeanEligible(&PairLog::fitMs), v.MeanEligible(&PairLog::planMs), v.Count(&PairLog::guided, true),
+						static_cast<int>(Frames() - 1 - kGuideLag), v.Count(&PairLog::nvof, false), static_cast<int>(v.pairs.size()), v.instance,
+						v.First(&PairLog::gpuMs, 0), v.First(&PairLog::gpuMs, 1), v.Quantile(&PairLog::gpuMs, 1, false, false, 0.5),
+						v.Quantile(&PairLog::wallMs, 1, false, false, 0.5), v.Quantile(&PairLog::cpuMs, 1, false, true, 0.5),
+						v.Quantile(&PairLog::cpuMs, 1, false, true, 0.95), v.Quantile(&PairLog::fitMs, 1, false, true, 0.5),
+						v.Quantile(&PairLog::planMs, 1, true, true, 0.5), v.Quantile(&PairLog::gpuMs, 1, true, true, 0.5), Corpus::H / SizeDiv());
+					csv << row;
+				}
+		std::ofstream pairs(dir + "\\camera-accuracy-pairs.csv", std::ios::trunc);
+		pairs << "scene,variant,pair,eligible,guided,refusal,use,nvof,gpu_ms,wall_ms,plan_ms,fit_ms,fit_reason,fit_confidence,fit_tx_px,fit_ty_px,"
+			"guide_global_x_px,guide_global_y_px,truth_camera_x_px,truth_camera_y_px,passes,top_pass,top_pass_ms,cpu_ms,seed_block_px\n";
+		for (const SceneResult& s : all)
+			for (const VariantResult& v : s.variants)
+				for (const PairLog& p : v.pairs)
+				{
+					char row[1536];
+					std::snprintf(row, sizeof(row), "%s,%s,%d,%d,%d,\"%s\",\"%s\",%d,%.3f,%.3f,%.3f,%.3f,\"%s\",%.3f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,\"%s\",%.3f,%.3f,%d\n",
+						s.scene.name.c_str(), v.name.c_str(), p.pair, p.eligible ? 1 : 0, p.guided ? 1 : 0, p.refusal.c_str(), p.use.c_str(),
+						p.nvof ? 1 : 0, p.gpuMs, p.wallMs, p.planMs, p.fitMs, p.fitReason.c_str(), p.fitConf, p.fitTx, p.fitTy,
+						p.guideGx, p.guideGy, p.truthTx, p.truthTy, p.passes, p.topPass.c_str(), p.topPassMs, p.cpuMs, p.seedBlockPx);
+					pairs << row;
+				}
+	}
+
+	void WriteSummary(const std::string& dir, const std::vector<SceneResult>& all, bool hardware, const std::string& device,
+		double rateScale, bool engineGlobal, const std::vector<std::string>& skipped, bool reverse)
+	{
+		std::ofstream md(dir + "\\summary.md", std::ios::trunc);
+		char line[1400];
+		const std::time_t now = std::time(nullptr);
+		char stamp[64] = "";
+		std::tm local{};
+		if (localtime_s(&local, &now) == 0)
+			std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M", &local);
+		md << "# Camera guidance accuracy on synthetic camera pans (R1-CAMACC)\n\n";
+		md << "Run " << stamp << " on " << device << (hardware ? " (hardware GPU)" : " (NOT hardware: the optical flow engine did not run)") << ".\n\n";
+		md << "**What ran.** The production motion estimator (MotionWarp: optical flow engine on, medium preset, seed mode, the renderer's "
+			"refinements; accuracy-only strength settings as the motion corpus) on " << Frames() << "-frame synthetic camera pans at "
+			<< Corpus::W / SizeDiv() << "x" << Corpus::H / SizeDiv() << ", against the exact block truth. Variants: **off** (no guidance), **model_global** (the proposed "
+			"default: only vector_model_global), **all_switches** (every measurement switch, information only).\n\n";
+		md << "**Guide.** Built by the production units: the estimator's own forward field of each pair -> AssemblePair -> Fitter::Fit (default "
+			"Config, no backward field so the inverse signal is neutral) -> BuildGuide (BuildMeasurementPlan -> MakeGuidanceFrame, default "
+			"MeasurementConfig, minimum confidence 0.7) -> MotionWarp::SetCameraGuidance. Lag **d = " << kGuideLag << "** (fixed: the guide of "
+			"pair N is planned from the record of pair N-" << kGuideLag << "), so pairs 0-" << (kGuideLag - 1) << " run unguided in every variant and "
+			"the scoring pools pairs " << kGuideLag << "-" << (Frames() - 2) << " (" << (Frames() - 1 - kGuideLag) << " pairs per scene). The warp error is "
+			"the last pair's.\n\n";
+		std::snprintf(line, sizeof(line), "**Rates.** Pan speeds are px/s of the 4K scene (%dx%d) x %.2f (the frames are box-filtered by %d to the source size: the per-frame shift in source px is that divided by %d); per-frame shift = rate x scale / fps (24p = 23.976, "
+			"59.94p = 59.94). The loop clips are 1920 px wide: scale 2 gives the same fraction of the picture per second. D1 from the %s.\n\n",
+			Corpus::W, Corpus::H, rateScale, SizeDiv(), SizeDiv(), engineGlobal ? "optical flow engine's field (the render-ahead path; the render-time engine is read back)" :
+			"global search");
+		md << line;
+		md << "**Run shape.** " << Frames() << " frames per scene, source frames " << Corpus::W / SizeDiv() << "x" << Corpus::H / SizeDiv() << ", scenes and variants in "
+			<< (reverse ? "REVERSE" : "normal") << " order.\n\n";
+		if (!skipped.empty())
+		{
+			md << "**Skipped scenes** (they do not fit this frame count):\n\n";
+			for (const std::string& s : skipped)
+				md << "- " << s << "\n";
+			md << "\n";
+		}
+		md << "**Metrics.** Block EPE = |field vector - exact truth| (source px) over TRUSTED blocks that are textured (mean |dx|+|dy| of A's luma >= "
+			<< kTexturedMinGradient << " codes of 10 bit), single-motion (no object edge inside) and non-occluded (every sample visible at t+1). The "
+			"sub-pixel shares are given of the evaluated blocks (an untrusted block counts as a miss) and of the trusted blocks. Warp / hold = mean abs "
+			"error of the 0.5 in-between picture / of the held frame against the true midpoint, codes of 1023 (the corpus's measure). GPU ms = the "
+			"estimator's pass timers summed per pair (the optical flow engine is not a pass: see wall ms, a drained wall clock that includes it).\n\n";
+
+		md << "## Per scene and variant\n\n";
+		md << "| scene | variant | trusted | EPE mean | p50 | p95 | <0.25 px (eval / trusted) | <0.5 px (eval / trusted) | hold | warp | GPU ms | wall ms | guided |\n";
+		md << "|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
+		for (const SceneResult& s : all)
+			for (const VariantResult& v : s.variants)
+			{
+				const SubsetStats& st = v.stats[0];
+				std::snprintf(line, sizeof(line), "| %s | %s | %.1f%% | %.3f | %.3f | %.3f | %.1f%% / %.1f%% | %.1f%% / %.1f%% | %.2f | %.2f | %.2f | %.2f | %d/%d |\n",
+					s.scene.name.c_str(), v.name.c_str(), 100.0 * SubsetStats::Share(st.trusted, st.eval), st.Mean(), st.Percentile(0.5), st.Percentile(0.95),
+					100.0 * SubsetStats::Share(st.lt025, st.eval), 100.0 * SubsetStats::Share(st.lt025, st.trusted),
+					100.0 * SubsetStats::Share(st.lt05, st.eval), 100.0 * SubsetStats::Share(st.lt05, st.trusted), v.hold, v.warp,
+					v.MeanEligible(&PairLog::gpuMs), v.MeanEligible(&PairLog::wallMs), v.Count(&PairLog::guided, true), Frames() - 1 - kGuideLag);
+				md << line;
+			}
+
+		md << "\n## Camera on minus off (negative EPE / warp / ms = the camera is better)\n\n";
+		md << "| scene | variant | dEPE mean | dEPE p95 | d<0.25 px share (eval) | d<0.5 px share (eval) | dtrusted | dwarp | dGPU ms | dwall ms |\n";
+		md << "|---|---|---|---|---|---|---|---|---|---|\n";
+		for (const SceneResult& s : all)
+			for (int vi = 1; vi < 3; ++vi)
+			{
+				const VariantResult& off = s.variants[0];
+				const VariantResult& on = s.variants[vi];
+				const SubsetStats& a = off.stats[0];
+				const SubsetStats& b = on.stats[0];
+				std::snprintf(line, sizeof(line), "| %s | %s | %+.3f | %+.3f | %+.1f pts | %+.1f pts | %+.1f pts | %+.2f | %+.2f | %+.2f |\n", s.scene.name.c_str(),
+					on.name.c_str(), b.Mean() - a.Mean(), b.Percentile(0.95) - a.Percentile(0.95),
+					100.0 * (SubsetStats::Share(b.lt025, b.eval) - SubsetStats::Share(a.lt025, a.eval)),
+					100.0 * (SubsetStats::Share(b.lt05, b.eval) - SubsetStats::Share(a.lt05, a.eval)),
+					100.0 * (SubsetStats::Share(b.trusted, b.eval) - SubsetStats::Share(a.trusted, a.eval)), on.warp - off.warp,
+					on.MeanEligible(&PairLog::gpuMs) - off.MeanEligible(&PairLog::gpuMs), on.MeanEligible(&PairLog::wallMs) - off.MeanEligible(&PairLog::wallMs));
+				md << line;
+			}
+
+		bool anyMover = false;
+		for (const SceneResult& s : all) anyMover = anyMover || s.scene.mover;
+		if (anyMover)
+		{
+			md << "\n## The independent mover (blocks wholly on the mover; the rest of the scene is the background row)\n\n";
+			md << "| scene | variant | subset | blocks | trusted | EPE mean | p50 | p95 | <0.25 px (eval) | <0.5 px (eval) |\n|---|---|---|---|---|---|---|---|---|---|\n";
+			for (const SceneResult& s : all)
+				if (s.scene.mover)
+					for (const VariantResult& v : s.variants)
+						for (int k = 1; k < 3; ++k)
+						{
+							const SubsetStats& st = v.stats[k];
+							std::snprintf(line, sizeof(line), "| %s | %s | %s | %lld | %.1f%% | %.3f | %.3f | %.3f | %.1f%% | %.1f%% |\n", s.scene.name.c_str(), v.name.c_str(),
+								kSubsetNames[k], st.eval, 100.0 * SubsetStats::Share(st.trusted, st.eval), st.Mean(), st.Percentile(0.5), st.Percentile(0.95),
+								100.0 * SubsetStats::Share(st.lt025, st.eval), 100.0 * SubsetStats::Share(st.lt05, st.eval));
+							md << line;
+						}
+		}
+
+		md << "\n## What the camera adds per frame (steady state, pairs >= 1)\n\n";
+		md << "dGPU / dwall = the median of the GUIDED pairs of the variant minus the median of the same scene's off variant (pass timers / drained wall clock, ms). "
+			"CPU ms = AssemblePair + Fitter::Fit + BuildGuide of one pair, steady_clock (QueryPerformanceCounter), median and p95 over the pairs that can be guided. "
+			"Source frames " << Corpus::W / SizeDiv() << "x" << Corpus::H / SizeDiv() << ".\n\n";
+		md << "| scene | variant | GPU ms off | GPU ms guided | dGPU | dwall | CPU ms median | CPU ms p95 | fit ms median | BuildGuide ms median | guided pairs |\n|---|---|---|---|---|---|---|---|---|---|---|\n";
+		std::vector<double> dGpuAll[3], dWallAll[3], cpuMedAll[3], cpuP95All[3];
+		for (const SceneResult& s : all)
+			for (int vi = 1; vi < 3; ++vi)
+			{
+				const VariantResult& off = s.variants[0];
+				const VariantResult& on = s.variants[vi];
+				const double gpuOff = off.Quantile(&PairLog::gpuMs, 1, false, true, 0.5), gpuOn = on.Quantile(&PairLog::gpuMs, 1, true, true, 0.5);
+				const double wallOff = off.Quantile(&PairLog::wallMs, 1, false, true, 0.5), wallOn = on.Quantile(&PairLog::wallMs, 1, true, true, 0.5);
+				const double cpuMed = on.Quantile(&PairLog::cpuMs, 1, false, true, 0.5), cpu95 = on.Quantile(&PairLog::cpuMs, 1, false, true, 0.95);
+				const int guidedPairs = on.Count(&PairLog::guided, true);
+				if (guidedPairs > 0)
+				{
+					dGpuAll[vi].push_back(gpuOn - gpuOff);
+					dWallAll[vi].push_back(wallOn - wallOff);
+				}
+				cpuMedAll[vi].push_back(cpuMed);
+				cpuP95All[vi].push_back(cpu95);
+				std::snprintf(line, sizeof(line), "| %s | %s | %.2f | %.2f | %+.2f | %+.2f | %.3f | %.3f | %.3f | %.4f | %d |\n", s.scene.name.c_str(), on.name.c_str(), gpuOff, gpuOn,
+					gpuOn - gpuOff, wallOn - wallOff, cpuMed, cpu95, on.Quantile(&PairLog::fitMs, 1, false, true, 0.5), on.Quantile(&PairLog::planMs, 1, true, true, 0.5), guidedPairs);
+				md << line;
+			}
+		auto medianOf = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+		auto maxOf = [](const std::vector<double>& v) { double m = -1e30; for (double x : v) m = std::max(m, x); return v.empty() ? 0.0 : m; };
+		md << "\nAcross the scenes (the bound to quote): ";
+		for (int vi = 1; vi < 3; ++vi)
+		{
+			std::snprintf(line, sizeof(line), "**%s** dGPU median %+.2f max %+.2f ms, dwall median %+.2f max %+.2f ms, CPU ms median %.3f, worst p95 %.3f. ", vi == 1 ? "model_global" : "all_switches",
+				medianOf(dGpuAll[vi]), maxOf(dGpuAll[vi]), medianOf(dWallAll[vi]), maxOf(dWallAll[vi]), medianOf(cpuMedAll[vi]), maxOf(cpuP95All[vi]));
+			md << line;
+		}
+		md << "\n";
+
+		md << "\n## GPU ms per MotionWarp instance (execution order: " << (reverse ? "reversed" : "normal") << ")\n\n";
+		md << "Pair 0 is the instance's first estimate (initialisation); steady = the median of pairs >= 1. passes / slowest pass are of the instance's last pair. "
+			"A first-instance effect shows as the first instances differing from all later ones, timer accumulation as a drift with the instance number, a real cost as a step with the variant.\n\n";
+		md << "| instance | scene | variant | pair 0 GPU | pair 1 GPU | steady GPU median | steady wall median | passes | slowest pass (ms) |\n|---|---|---|---|---|---|---|---|---|\n";
+		std::vector<std::pair<int, std::pair<const SceneResult*, const VariantResult*>>> instances;
+		for (const SceneResult& s : all)
+			for (const VariantResult& v : s.variants)
+				instances.push_back(std::make_pair(v.instance, std::make_pair(&s, &v)));
+		std::sort(instances.begin(), instances.end(), [](const std::pair<int, std::pair<const SceneResult*, const VariantResult*>>& a,
+			const std::pair<int, std::pair<const SceneResult*, const VariantResult*>>& b) { return a.first < b.first; });
+		double minSteady = 1e30, maxSteady = 0.0;
+		int minInstance = 0, maxInstance = 0;
+		for (const auto& entry : instances)
+		{
+			const VariantResult& v = *entry.second.second;
+			const double steady = v.Quantile(&PairLog::gpuMs, 1, false, false, 0.5);
+			if (steady < minSteady) { minSteady = steady; minInstance = v.instance; }
+			if (steady > maxSteady) { maxSteady = steady; maxInstance = v.instance; }
+			const PairLog* last = v.pairs.empty() ? nullptr : &v.pairs.back();
+			std::snprintf(line, sizeof(line), "| %d | %s | %s | %.2f | %.2f | %.2f | %.2f | %d | %.2f %s |\n", v.instance, entry.second.first->scene.name.c_str(), v.name.c_str(),
+				v.First(&PairLog::gpuMs, 0), v.First(&PairLog::gpuMs, 1), steady, v.Quantile(&PairLog::wallMs, 1, false, false, 0.5), last ? last->passes : 0,
+				last ? last->topPassMs : 0.0, last ? last->topPass.c_str() : "");
+			md << line;
+		}
+
+		md << "\n## Plausibility checks (every number sanity-checked by the run itself)\n\n";
+		std::snprintf(line, sizeof(line), "- Steady GPU ms per instance ranges from %.2f (instance %d) to %.2f (instance %d), a factor %.1f: %s\n", minSteady, minInstance, maxSteady,
+			maxInstance, minSteady > 0.0 ? maxSteady / minSteady : 0.0, (minSteady > 0.0 && maxSteady / minSteady > 3.0) ?
+			"MORE THAN 3x between instances: a first-instance effect, timer accumulation or a measurement fault (see the instance table); do not quote an absolute GPU cost from this run." :
+			"consistent between instances.");
+		md << line;
+		int nvofPairs = 0, pairsTotal = 0;
+		double worstGuide = 0.0, worstFit = 0.0;
+		int guidedModelGlobal = 0, eligibleModelGlobal = 0;
+		for (const SceneResult& s : all)
+		{
+			for (const VariantResult& v : s.variants)
+			{
+				nvofPairs += v.Count(&PairLog::nvof, false);
+				pairsTotal += static_cast<int>(v.pairs.size());
+			}
+			const VariantResult& mg = s.variants[1];
+			for (const PairLog& p : mg.pairs)
+			{
+				if (p.eligible) ++eligibleModelGlobal;
+				if (p.guided && p.eligible)
+				{
+					++guidedModelGlobal;
+					worstGuide = std::max(worstGuide, std::max(std::fabs(p.guideGx - p.truthTx), std::fabs(p.guideGy - p.truthTy)));
+				}
+				if (p.pair >= 1 && p.fitReason == "ok")
+					worstFit = std::max(worstFit, std::max(std::fabs(p.fitTx - p.truthTx), std::fabs(p.fitTy - p.truthTy)));
+			}
+		}
+		std::snprintf(line, sizeof(line), "- Optical flow engine engaged on %d of %d estimates%s.\n", nvofPairs, pairsTotal,
+			nvofPairs == pairsTotal ? "" : (hardware ? " (A FAULT on hardware: the harness aborts in that case)" : " (WARP: the block searches ran, not the engine; do not read these as the production result)"));
+		md << line;
+		std::snprintf(line, sizeof(line), "- model_global guided %d of %d eligible pairs; the guide's global vector differs from the exact camera translation by at most %.3f px "
+			"(a guide that is far off would be a fit or timing fault); the fit's own translation, on the pairs it called ok, by at most %.3f px.\n", guidedModelGlobal,
+			eligibleModelGlobal, worstGuide, worstFit);
+		md << line;
+		int noBenefit = 0, scenesN = 0;
+		for (const SceneResult& s : all)
+		{
+			++scenesN;
+			if (!(s.variants[0].hold > s.variants[0].warp)) ++noBenefit;
+		}
+		std::snprintf(line, sizeof(line), "- Off variant: the 0.5 warp beat the hold on %d of %d scenes (a scene where it does not would be 'no output' or a fault; a pan with no benefit means the estimator failed there).\n",
+			scenesN - noBenefit, scenesN);
+		md << line;
+		double worstRatio = 0.0;
+		for (const SceneResult& s : all)
+			for (const VariantResult& v : s.variants)
+			{
+				const double gpu = v.MeanEligible(&PairLog::gpuMs), wall = v.MeanEligible(&PairLog::wallMs);
+				if (gpu > 0.0) worstRatio = std::max(worstRatio, wall / gpu);
+				if (gpu > wall * 1.05) md << "- TIMING FAULT: " << s.scene.name << " " << v.name << " pass timers sum to more than the wall clock.\n";
+			}
+		std::snprintf(line, sizeof(line), "- Wall / pass-timer ratio at most %.1f (the wall clock is drained and includes the optical flow engine and CPU work; a ratio far above 10 would be a measurement fault).\n", worstRatio);
+		md << line;
+
+		md << "\n## What is and is not the same as K4 live\n\n";
+		md << "- Same: the fit, plan and guide units (AssemblePair, Fitter, BuildGuide, MakeGuidanceFrame), the default Config / MeasurementConfig, "
+			"the matcher's SetCameraGuidance path and the optical flow seed mode. The matcher's response to a given guide is therefore what live gets.\n";
+		md << "- Different (a live run can differ by these): the lag d is fixed at " << kGuideLag << " here, live uses the measured lag (>= 2); the fit reads the "
+			"estimator's optical-flow seed (MotionWarp::LastSeed, F2) through the live readback's own CPU conversion (SeedToSourceGrid), here downloaded "
+			"synchronously; the fade flag and gain come from the scene's truth, live "
+			"from P4's detector; the guidance governor, the lane-versus-live race, a late record and a slip refusal are not modelled (a refused pair is today's "
+			"matcher, which this harness's off variant is); the temporal seed has no CPU flow here, so that switch (in all_switches) does nothing; "
+			"PairFacts.haveEngineGlobal is not set (the fit's engine-agreement signal stays neutral; live sets it when the engine's global is used); "
+			"all_switches understates guidedCandidate and tinyMoverRoi (the CPU plan only: the GPU matcher does not apply them yet).\n";
+	}
+}
+
+
+void RunBetaCameraAccuracy()
+{
+	using namespace CameraAccuracy;
+	Gpu gpu;
+	pl_gpu g = gpu.GpuHandle();
+	const bool hardware = ExtendedRangeGpuProbe::OnHardwareGpu();
+	std::string device;
+	ExtendedRangeGpuProbe::TestDeviceParams(&device);
+	std::string outDir = EnvText("VP_TEST_CAMERA_ACCURACY_DIR");
+	if (outDir.empty())
+		outDir = "D:\\codex\\videoprocessor\\r1cam-camacc-results";
+	CreateDirectoryA(outDir.c_str(), nullptr);
+	const double rateScale = EnvDouble("VP_TEST_CAMERA_ACCURACY_RATE_SCALE", 1.0);
+	const bool engineGlobal = EnvDouble("VP_TEST_CAMERA_ACCURACY_ENGINE_GLOBAL", 1.0) != 0.0;
+	const std::string filter = EnvText("VP_TEST_CAMERA_ACCURACY_SCENES");   // comma list of name substrings
+	const bool reverse = EnvText("VP_TEST_CAMERA_ACCURACY_ORDER") == "reverse";
+	auto sceneWanted = [&](const std::string& name)
+	{
+		if (filter.empty()) return true;
+		size_t from = 0;
+		while (from <= filter.size())
+		{
+			size_t comma = filter.find(',', from);
+			if (comma == std::string::npos) comma = filter.size();
+			const std::string token = filter.substr(from, comma - from);
+			if (!token.empty() && name.find(token) != std::string::npos) return true;
+			from = comma + 1;
+		}
+		return false;
+	};
+	const int srcW = Corpus::W / SizeDiv(), srcH = Corpus::H / SizeDiv();
+	std::cout << "Beta camera accuracy: building the canvas (" << (hardware ? "hardware GPU, " : "NOT a hardware GPU: the optical flow engine will not run, ")
+		<< device << ")\n" << std::flush;
+	Canvas canvas;
+	canvas.Build(6400, 3600);
+	auto plane = [&](int pw, int ph, int comps)
+	{
+		pl_tex_params p{};
+		p.w = pw; p.h = ph;
+		p.format = pl_find_fmt(g, PL_FMT_UNORM, comps, 16, 16,
+			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_READABLE));
+		p.sampleable = true; p.storable = true; p.host_writable = true; p.host_readable = true;
+		return pl_tex_create(g, &p);
+	};
+	// F2: three frame slots on the GPU (frame f in slot f % 3, uploaded before the pair that needs it; the matcher's A is the
+	// previous pair's B, still in its slot), the frames kept on the CPU: long runs (FRAMES=120 at 4K) fit the laptop's VRAM.
+	constexpr int kSlots = 3;
+	std::vector<pl_tex> lumaT(kSlots), chromaT(kSlots);
+	for (int f = 0; f < kSlots; ++f)
+	{
+		lumaT[f] = plane(srcW, srcH, 1);
+		chromaT[f] = plane(srcW / 2, srcH / 2, 2);
+		Check(lumaT[f] && chromaT[f], "camera accuracy: cannot create the frame planes");
+	}
+	const int blocksX = (srcW + 15) / 16, blocksY = (srcH + 15) / 16;   // one texel per 16x16 source block (240x135 at 4K, 120x68 at 1080)
+	struct Spec { const char* name; bool on; CameraModel::MeasurementSwitches sw; };
+	std::vector<Spec> specs;
+	specs.push_back(Spec{ "off", false, CameraModel::MeasurementSwitches() });
+	specs.push_back(Spec{ "model_global", true, ModelGlobalOnly() });
+	specs.push_back(Spec{ "all_switches", true, AllSwitches() });
+	std::vector<std::string> skipped;
+	const std::vector<CamScene> scenes = Scenes(rateScale, skipped);
+	for (const std::string& s : skipped)
+		std::cout << "Beta camera accuracy: SKIPPED " << s << "\n";
+	std::vector<size_t> sceneOrder;
+	for (size_t i = 0; i < scenes.size(); ++i)
+		sceneOrder.push_back(scenes.size() - 1 - i);
+	if (!reverse)
+		std::reverse(sceneOrder.begin(), sceneOrder.end());
+	int instance = 0;
+	std::vector<SceneResult> results;
+	std::vector<uint16_t> truthMid, truthChroma, warped(static_cast<size_t>(srcW) * srcH);
+	std::vector<uint16_t> fieldHalf(static_cast<size_t>(blocksX) * blocksY * 4);
+	for (size_t sceneIndex : sceneOrder)
+	{
+		const CamScene& cs = scenes[sceneIndex];
+		if (!sceneWanted(cs.name))
+			continue;
+		const auto renderStart = std::chrono::steady_clock::now();
+		std::vector<std::vector<uint16_t>> lumas(Frames()), chromas(Frames());
+		for (int f = 0; f < Frames(); ++f)
+			RenderSource(cs.scene, canvas, static_cast<float>(f), 1000u + f, lumas[f], chromas[f]);
+		auto uploadFrame = [&](int f)
+		{
+			pl_tex_transfer_params up{};
+			up.tex = lumaT[f % kSlots]; up.ptr = lumas[f].data();
+			Check(pl_tex_upload(g, &up), "camera accuracy: upload");
+			up.tex = chromaT[f % kSlots]; up.ptr = chromas[f].data();
+			Check(pl_tex_upload(g, &up), "camera accuracy: upload");
+		};
+		RenderSource(cs.scene, canvas, Frames() - 1.5f, 999u, truthMid, truthChroma);   // the true midpoint of the last pair
+		const double renderSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - renderStart).count();
+		std::cout << "Beta camera accuracy: " << cs.name << " (" << cs.pxPerFrameSource << " px per frame, " << cs.fps << " fps), render " << renderSeconds << " s\n" << std::flush;
+		SceneResult sr;
+		sr.scene = cs;
+		std::vector<std::vector<int8_t>> classes(Frames() - 1);   // the block classes of each scored pair, shared by the variants
+		for (int p = kGuideLag; p + 1 < Frames(); ++p)
+			classes[p] = ClassifyAll(cs.scene, p, lumas[p], blocksX, blocksY);
+		for (size_t vk = 0; vk < specs.size(); ++vk)
+		{
+			const size_t vi = reverse ? specs.size() - 1 - vk : vk;
+			const Spec& spec = specs[vi];
+			VariantResult& vr = sr.variants[vi];
+			vr.name = spec.name;
+			vr.instance = instance++;
+			Dejudder::MotionWarp warp(gpu.Log(), g, ProductionSettings(cs.fps, engineGlobal));
+			warp.SetPassTiming(true, false);   // GPU timers per pass, the GPU kept busy
+			CameraModel::Config fitConfig;
+			fitConfig.clock = &SteadyMicros;
+			CameraModel::Fitter fitter(fitConfig);
+			std::vector<CameraModel::CameraMotion> records(Frames() - 1);
+			std::vector<CameraLink::FieldCopy> fields(Frames() - 1);
+			const CameraModel::MeasurementConfig measurementConfig;
+			Dejudder::Planes lastA;
+			for (int p = 0; p + 1 < Frames(); ++p)
+			{
+				PairLog log;
+				log.pair = p;
+				log.eligible = p >= kGuideLag;
+				log.refusal = !spec.on ? "camera off" : (log.eligible ? "" : "no record yet (pair < d)");
+				CameraTruth(cs.scene, static_cast<float>(p), log.truthTx, log.truthTy);
+				log.truthTx /= SizeDiv();
+				log.truthTy /= SizeDiv();   // source px
+				std::shared_ptr<const CameraModel::GuidanceFrame> frame;
+				if (spec.on && log.eligible)
+				{
+					const auto planStart = std::chrono::steady_clock::now();
+					CameraLink::GuideInputs in;
+					in.record = &records[p - kGuideLag];
+					in.prevField = &fields[p - kGuideLag];
+					in.ctx.nextPairSeconds = 1.0 / cs.fps;
+					in.ctx.fade = cs.fade;
+					in.ctx.fadeGain = cs.FadeGain(p);
+					const CameraLink::GuideResult gr = CameraLink::BuildGuide(spec.sw, measurementConfig, in);
+					log.planMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planStart).count();
+					frame = gr.frame;
+					log.guided = frame != nullptr;
+					log.refusal = CameraLink::Text(gr.refusal);
+					if (gr.plan.fallbackReason && gr.plan.fallbackReason[0])
+						log.refusal += std::string("; ") + gr.plan.fallbackReason;
+					if (frame)
+					{
+						log.guideGx = frame->globalFwd[0];
+						log.guideGy = frame->globalFwd[1];
+					}
+				}
+				warp.SetCameraGuidance(frame);
+				Dejudder::Planes a, b;
+				if (p == 0)
+					uploadFrame(0);
+				uploadFrame(p + 1);   // overwrites frame p - 2's slot: nothing reads it any more
+				a.luma = lumaT[p % kSlots]; a.chroma = chromaT[p % kSlots]; b.luma = lumaT[(p + 1) % kSlots]; b.chroma = chromaT[(p + 1) % kSlots];
+				a.chromaShiftX = b.chromaShiftX = 1;
+				a.chromaShiftY = b.chromaShiftY = 1;
+				pl_gpu_finish(g);
+				const auto estimateStart = std::chrono::steady_clock::now();
+				Check(warp.Estimate(a, b), "camera accuracy: estimate: " + warp.LastError());
+				warp.FlushPassTimers();   // drains the GPU and collects the pass timers of this pair
+				log.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - estimateStart).count();
+				for (const auto& entry : warp.TakePassGpuMs())
+				{
+					log.gpuMs += entry.second;
+					++log.passes;
+					if (entry.second > log.topPassMs)
+					{
+						log.topPassMs = entry.second;
+						log.topPass = entry.first;
+					}
+				}
+				log.nvof = warp.OpticalFlowUsed();
+				Check(!hardware || log.nvof, "camera accuracy: the optical flow engine did not run on a hardware GPU: " + warp.OpticalFlowError());
+				const Dejudder::MotionWarp::CameraGuidanceUse u = warp.CameraGuidanceUsed();
+				auto flag = [&](bool on, const char* name)
+				{
+					if (!on) return;
+					if (!log.use.empty()) log.use += "+";
+					log.use += name;
+				};
+				flag(u.modelGlobal, "modelGlobal"); flag(u.staticFromModel, "static"); flag(u.matcherSkipped, "skipped"); flag(u.narrowPass, "narrow");
+				flag(u.e1Pass, "e1"); flag(u.fadeNormalised, "fade"); flag(u.narrowDroppedEngine, "narrowIdle");
+				if (u.rejected && u.rejected[0])
+					log.use += std::string(log.use.empty() ? "" : "; ") + "rejected: " + u.rejected;
+				if (log.use.empty())
+					log.use = "none";
+				Check(warp.Field() != nullptr && warp.Field()->params.w == blocksX && warp.Field()->params.h == blocksY,
+					"camera accuracy: the field grid is not the corpus's block grid");
+				pl_tex_transfer_params d{};
+				d.tex = warp.Field(); d.ptr = fieldHalf.data();
+				Check(pl_tex_download(g, &d), "camera accuracy: field download");   // the live (guided) field: scored, never fitted
+				// F2 (as production): the fit reads the optical-flow SEED of this pair (MotionWarp::LastSeed, the searching
+				// instance's ofSearch), converted onto the 16-px source grid by the live readback's own CPU step
+				// (CameraLink::SeedToSourceGrid). No seed (WARP: no engine) = no fit, as live (camera_fit fallback).
+				CameraLink::FieldCopy& fc = fields[p];
+				fc = CameraLink::FieldCopy();
+				fc.seq = static_cast<uint64_t>(p);
+				fc.pairFrom = static_cast<uint64_t>(p);
+				fc.pairTo = static_cast<uint64_t>(p + 1);
+				Dejudder::MotionWarp::SeedState seed;
+				const bool haveSeed = warp.LastSeed(seed);
+				Check(!hardware || haveSeed || seed.skipped, "camera accuracy: no optical-flow seed on a hardware GPU (the fit reads only the seed)");
+				if (haveSeed)
+				{
+					const int per = 1 << seed.halvings;
+					Check((blocksX + per - 1) / per == seed.gridW && (blocksY + per - 1) / per == seed.gridH,
+						"camera accuracy: the seed grid does not cover the 16-px source grid");
+					const size_t seedTexels = static_cast<size_t>(seed.gridW) * seed.gridH;
+					std::vector<uint16_t> seedHalf(seedTexels * 4);
+					std::vector<float> seedRgba[2];
+					for (int dir = 0; dir < 2; ++dir)
+					{
+						pl_tex_transfer_params ds{};
+						ds.tex = dir == 0 ? seed.fwd : seed.bwd; ds.ptr = seedHalf.data();
+						Check(ds.tex && ds.tex->params.format->num_components == 4 && ds.tex->params.format->texel_size == 8,
+							"camera accuracy: the seed is not rgba16f");
+						Check(pl_tex_download(g, &ds), "camera accuracy: seed download");
+						seedRgba[dir].resize(seedTexels * 4);
+						for (size_t i = 0; i < seedTexels * 4; ++i)
+							seedRgba[dir][i] = HalfToFloat(seedHalf[i]);
+					}
+					CameraLink::SeedLayout layout;
+					layout.gridW = seed.gridW;
+					layout.gridH = seed.gridH;
+					layout.per = per;
+					layout.scaleToSourcePx = 2.0f * static_cast<float>(per);
+					layout.sourceGridW = blocksX;
+					layout.sourceGridH = blocksY;
+					layout.sadTrustMax = seed.tolerance;
+					layout.weightPenalty = seed.weightPenalty;
+					layout.consistencyPx = seed.consistencyPx;
+					Check(CameraLink::SeedToSourceGrid(seedRgba[0].data(), seedRgba[1].data(), layout, fc), "camera accuracy: seed layout");
+					log.seedBlockPx = 16 * per;
+				}
+				if (spec.on && !haveSeed)
+				{
+					records[p] = CameraModel::CameraMotion();
+					log.fitReason = seed.skipped ? "no seed (camera fit skipped this pair: cut)" : "no seed (camera fit needs the optical-flow seed)";
+				}
+				else if (spec.on)
+				{
+					// The fit of this pair, in order, whether or not anything uses it yet (as the camera worker does).
+					const auto fitStart = std::chrono::steady_clock::now();
+					CameraLink::PairFacts facts;
+					facts.pairSeconds = 1.0 / cs.fps;
+					facts.fade = cs.fade;
+					facts.fadeGain = cs.FadeGain(p);
+					CameraModel::PairInput input;
+					const CameraLink::AssembleStatus status = CameraLink::AssemblePair(fc, facts, VpIndicator::Stamp(), input);
+					Check(status == CameraLink::AssembleStatus::Ready, std::string("camera accuracy: pair not assembled: ") + CameraLink::Text(status));
+					records[p] = fitter.Fit(input);
+					log.fitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fitStart).count();
+					log.fitReason = CameraModel::ReasonTextOf(records[p].reason, records[p].verdictFlags);
+					log.fitConf = records[p].confidence;
+					CameraModel::Displacement(records[p].params, 0.0, 0.0, &log.fitTx, &log.fitTy);
+					log.cpuMs = log.planMs + log.fitMs;
+				}
+				if (log.eligible)
+					ScorePair(cs.scene, p, classes[p], fieldHalf, blocksX, blocksY, vr.stats);
+				vr.pairs.push_back(log);
+				lastA = a;
+			}
+			// The warp error of the last pair: the 0.5 picture against the true midpoint (and the hold), as the corpus.
+			Dejudder::Planes out;
+			Check(warp.Warp(lastA, 0.5f, out, true), "camera accuracy: warp: " + warp.LastError());
+			pl_tex_transfer_params dw{};
+			dw.tex = out.luma; dw.ptr = warped.data();
+			Check(pl_tex_download(g, &dw), "camera accuracy: warped download");
+			const std::vector<uint16_t>& heldLuma = lumas[Frames() - 2];
+			double hold = 0.0, wr = 0.0;
+			long long n = 0;
+			const int margin = 64 / SizeDiv();
+			for (int y = margin; y < srcH - margin; y += 2)
+				for (int x = margin; x < srcW - margin; x += 2)
+				{
+					const size_t i = static_cast<size_t>(y) * srcW + x;
+					hold += std::abs(static_cast<int>(heldLuma[i]) - static_cast<int>(truthMid[i]));
+					wr += std::abs(static_cast<int>(warped[i]) - static_cast<int>(truthMid[i]));
+					++n;
+				}
+			vr.hold = hold / n / 64.0;
+			vr.warp = wr / n / 64.0;
+			const SubsetStats& st = vr.stats[0];
+			char line[600];
+			std::snprintf(line, sizeof(line), "  %-14s trusted %5.1f%%  EPE mean %6.3f p50 %6.3f p95 %6.3f  <0.25 px %5.1f%%  <0.5 px %5.1f%% (of evaluated)  hold %6.2f warp %6.2f  "
+				"GPU %6.2f ms wall %6.2f ms  guided %d/%d",
+				vr.name.c_str(), 100.0 * SubsetStats::Share(st.trusted, st.eval), st.Mean(), st.Percentile(0.5), st.Percentile(0.95),
+				100.0 * SubsetStats::Share(st.lt025, st.eval), 100.0 * SubsetStats::Share(st.lt05, st.eval), vr.hold, vr.warp,
+				vr.MeanEligible(&PairLog::gpuMs), vr.MeanEligible(&PairLog::wallMs), vr.Count(&PairLog::guided, true), Frames() - 1 - kGuideLag);
+			std::cout << line << "\n" << std::flush;
+		}
+		results.push_back(sr);
+	}
+	for (size_t f = 0; f < lumaT.size(); ++f) { pl_tex_destroy(g, &lumaT[f]); pl_tex_destroy(g, &chromaT[f]); }
+	Check(!results.empty(), "camera accuracy: no scene ran (VP_TEST_CAMERA_ACCURACY_SCENES matched nothing)");
+	WriteCsv(outDir, results);
+	WriteSummary(outDir, results, hardware, device, rateScale, engineGlobal, skipped, reverse);
+	std::cout << "Beta camera accuracy: results in " << outDir << " (camera-accuracy.csv, camera-accuracy-pairs.csv, summary.md)\n" << std::flush;
+}
+
+// R1-CAMACC dispatch (the Beta host's main calls only this; report only): VP_TEST_CAMERA_ACCURACY=1 runs the camera guidance's
+// accuracy report on synthetic pans against the exact block truth and returns true (the caller then stops as a report mode).
+bool RunBetaCameraAccuracyIfRequested()
+{
+	if (CameraAccuracy::EnvText("VP_TEST_CAMERA_ACCURACY") != "1")
+		return false;
+	RunBetaCameraAccuracy();
+	return true;
 }
 
 // The failure map's real part (owner 2026-10-13): high-frame-rate clips give

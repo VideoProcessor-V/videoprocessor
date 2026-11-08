@@ -793,7 +793,72 @@ namespace Dejudder
 		unsigned long long GlobalFallbacks() const { return globalFallbacks + (inner ? inner->GlobalFallbacks() : 0ull); }
 		// The last Estimate applied the engine's trust weights (cost / consistency).
 		bool EngineWeightsUsed() const { return ofWeighted || (inner && HalvesForSearch() && inner->EngineWeightsUsed()); }
+		// F2 (camera fit input): the optical-flow engine's seed of the last Estimate, read-only, no GPU work. The seed
+		// is the searching instance's ofSearch pair (the engine's block vectors that stood in for the first sweep:
+		// the camera guidance never writes them; its E1 pass only samples them). Layout, explicitly: one texel per
+		// 8x8 block of the SEARCHING instance's half size, rgba = (vx, vy) in that half size's px, the block SAD
+		// (8-bit codes per px; 1e4 = beyond the searches' reach), the engine weight (1 = none). The searching
+		// instance is the lowRes inner when this one halves (recursively), so one texel covers 16 x 2^halvings
+		// source px and a vector times 2 x 2^halvings is source px. False when the last Estimate was not seeded by
+		// the engine (engine off or failed, candidate / replace mode, a skipped pair) or before any Estimate. The
+		// textures are valid until the next Estimate (the caller copies, never keeps them).
+		struct SeedState
+		{
+			pl_tex fwd = nullptr, bwd = nullptr;
+			int gridW = 0, gridH = 0;        // seed texels
+			int halvings = 0;                // how often the search input was halved (lowRes)
+			// The live consistency pass's SAD rule (this instance's, the one that makes Field()): a block is good when
+			// SAD + (1 - weight) x weightPenalty <= tolerance. tolerance = taper_sad with block_taper on, else
+			// match_tolerance; weightPenalty = 2 x that limit when the engine's trust weights are applied (cost trust /
+			// fb check), else 0 (the weight is not read).
+			float tolerance = 0.0f;
+			float weightPenalty = 0.0f;
+			float consistencyPx = 0.0f;      // the searching instance's forward/backward agreement, in seed px
+			bool skipped = false;            // false return: the pair was skipped (camera guidance: a cut / flash)
+		};
+		bool LastSeed(SeedState& out) const
+		{
+			out = SeedState();
+			if (!LastSeedOfSearch(out))
+				return false;
+			// The SAD limit of the instance that makes the field (the outer; a lowRes inner copies its settings).
+			const float taperSad = settings.taperSad > 0.0f ? settings.taperSad : 2.0f * settings.matchTolerance;
+			const float limit = settings.blockTaper ? taperSad : settings.matchTolerance;
+			const bool ofTrust = settings.opticalFlow && (settings.opticalFlowCostTrust || settings.opticalFlowFbCheck);
+			out.tolerance = limit;
+			out.weightPenalty = ofTrust ? 2.0f * limit : 0.0f;
+			return true;
+		}
+		// Tests only: a stale "seeded" record on this instance and its inners, so a test can show every Estimate clears it.
+		void SetSeedFedForTest(bool on)
+		{
+			for (MotionWarp* w = this; w; w = w->inner.get())
+				w->seedFed = on;
+		}
 	private:
+		bool LastSeedOfSearch(SeedState& out) const
+		{
+			if (HalvesForSearch())
+			{
+				if (!inner || !inner->LastSeedOfSearch(out))
+					return false;
+				++out.halvings;
+				return true;
+			}
+			if (!seedFed || !ofSearch[0] || !ofSearch[1])
+			{
+				out.skipped = seedSkipped;
+				return false;
+			}
+			out.fwd = ofSearch[0];
+			out.bwd = ofSearch[1];
+			out.gridW = ofSearch[0]->params.w;
+			out.gridH = ofSearch[0]->params.h;
+			out.consistencyPx = ConsistencyPixels();
+			return true;
+		}
+		bool seedFed = false;             // F2: the last Estimate's first sweep was the engine's seed (ofSearch)
+		bool seedSkipped = false;         // F2: the last Estimate skipped the searches (camera guidance: a cut / flash)
 		bool globalFromEngine = false;
 		unsigned long long globalFallbacks = 0;
 		bool ofWeighted = false;          // this Estimate's engine block vectors carry trust weights (w)

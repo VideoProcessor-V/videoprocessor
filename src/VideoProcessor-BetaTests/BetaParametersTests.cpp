@@ -14,6 +14,7 @@ void RunBetaDejudderQuality(); // BetaGpuTests.cpp
 void RunBetaDitherCompare(); // BetaGpuTests.cpp
 void RunBetaTimingGate(); // BetaGpuTests.cpp
 void RunBetaMotionCorpus(); // BetaGpuTests.cpp
+bool RunBetaCameraAccuracyIfRequested(); // BetaGpuTests.cpp (R1-CAMACC, VP_TEST_CAMERA_ACCURACY=1) // VPV-HOOK
 void RunBetaRealFootage(); // BetaGpuTests.cpp
 void RunBetaChainBiasRegression(); // BetaGpuTests.cpp
 void RunBetaSigmaBias(); // BetaGpuTests.cpp
@@ -164,6 +165,7 @@ int main() {
                 RunBetaMotionCorpus();
                 return BetaReportMode("VP_TEST_MOTION_CORPUS");
             }
+            if (RunBetaCameraAccuracyIfRequested()) return BetaReportMode("VP_TEST_CAMERA_ACCURACY"); // VPV-HOOK
             char* rf = nullptr;
             size_t rfLength = 0;
             const bool runReal = _dupenv_s(&rf, &rfLength, "VP_TEST_REAL_FOOTAGE") == 0 && rf && *rf;

@@ -89,6 +89,7 @@ namespace Vpv
 			std::shared_ptr<VpIndicator::Indicator> indicator;   // keeps the Indicator the lane's stamps and the P4 reader read alive
 			std::string engineProblem;                  // the engine is absent (visible)
 			std::string graphProblem;                   // the camera graph was refused (visible)
+			std::string seedProblem;                    // F2: the engine has fields but no optical-flow seed (visible camera_fit)
 			uint64_t lastFieldNoted = 0;
 			CameraLink::TimingFacts timing;
 			bool haveTiming = false;
@@ -245,6 +246,12 @@ namespace Vpv
 				Teardown(st, false);
 		}
 
+		std::string CameraExtension::LagBridgeText()
+		{
+			return "private lag bridge (P7 / P8 sealed at N+" + std::to_string(static_cast<int>(CameraLink::CameraLane::kSealLag)) +
+				" in the camera's own table, not in the skeleton slots) until SK-W2";
+		}
+
 		bool CameraExtension::Active(const void* host) const
 		{
 			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
@@ -387,13 +394,20 @@ namespace Vpv
 			if (st.liveBuilt)
 				ReleaseLive(st);   // another engine, or another Indicator era: rebuild over the new ones
 
+			// F2: the fit's input is the optical-flow seed (its 16-px source grid sizes the declarations); never FieldOf.
 			const uint64_t latest = engine->LatestVerifiedFieldSeq();
-			VpMotion::VerifiedField vf;
-			if (latest == 0 || !engine->FieldOf(latest, vf) || vf.gridW <= 0 || vf.gridH <= 0 || vf.blockSize <= 0)
+			VpMotion::SeedField sf;
+			if (latest == 0)
 				return false;
-			const uint32_t width = static_cast<uint32_t>(vf.gridW) * static_cast<uint32_t>(vf.blockSize);
-			const uint32_t height = static_cast<uint32_t>(vf.gridH) * static_cast<uint32_t>(vf.blockSize);
-			if (!st.lane.Build(width, height, st.labelsWanted))
+			if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)
+			{
+				st.seedProblem = sf.absence == VpMotion::SeedAbsence::Skipped ? CameraLink::kSeedSkippedText : CameraLink::kSeedAbsentText;
+				return false;
+			}
+			st.seedProblem.clear();
+			const uint32_t width = static_cast<uint32_t>(sf.sourceGridW) * static_cast<uint32_t>(VpMotion::SeedField::kSourceBlockSize);
+			const uint32_t height = static_cast<uint32_t>(sf.sourceGridH) * static_cast<uint32_t>(VpMotion::SeedField::kSourceBlockSize);
+			if (!st.lane.Build(width, height, st.labelsWanted, indicator))
 			{
 				st.graphProblem = st.lane.Error();
 				st.graphRefused = true;   // the same registry gives the same answer: shown, not retried every frame
@@ -413,7 +427,8 @@ namespace Vpv
 				// P8 with CPU labels uploaded to a texture (camera_labels_gpu on: computed on the GPU instead).
 				const CameraLink::LabelMode mode = CameraLink::ChooseLabelMode(st.cam.LabelsGpu(), false);
 				st.labelProducer.reset(new CameraLink::CameraLabelProducer(nullptr, st.gpu, mode, st.lane.LabelRing(), st.lane.LabelLive()));
-				st.labelFill.reset(new CameraLink::CameraLabelFill(*st.lane.Table(), *st.core->Link(), *st.labelProducer, ind));
+				// The fill holds the table through a lease (rebinds on a new generation), as it will hold the skeleton lane's after SK-W2.
+				st.labelFill.reset(new CameraLink::CameraLabelFill(st.lane.Source(VpSkeleton::kP8CameraLabels), *st.core->Link(), *st.labelProducer));
 				st.lane.SetLabelFill(st.labelFill.get());
 				CameraLink::CameraLabelFill* fill = st.labelFill.get();
 				st.core->labelsProvider = [fill](uint64_t seq, CameraLink::CameraConsumer c, CameraLink::CameraLabelsView& out) {
@@ -456,10 +471,13 @@ namespace Vpv
 				std::unique_ptr<CameraLink::IGuidanceCountsSource> counts;
 				if (st.gpu)
 					counts.reset(new CameraLink::GuidanceCountsRing(st.gpu));
-				st.adapter->RebuildGraph(st.periodSeconds.load(std::memory_order_relaxed), false);   // d from the MEASURED costs, before AttachGraph restarts the meter
+				st.adapter->RebuildGraph(st.periodSeconds.load(std::memory_order_relaxed), false);   // d from the MEASURED costs, before AttachLane restarts the meter
 				st.adapter->Attach(engine, std::move(counts));                                      // registers the ONE hook (switches are on)
 			}
-			st.core->AttachGraph(st.lane.Table(), st.lane.P7Bytes(), ind);
+			// LEASE path (SK-W): the fit worker holds the table, the P7 bytes and the Indicator through an owned lease and rebinds when the
+			// generation changes (a job stamped with an older one is refused: PublishOutcome::StaleLane). Until SK-W2 the source is the lag
+			// bridge; then it becomes the skeleton lane's AnalysisLane::Lease(kP7CameraFit).
+			st.core->AttachLane(st.lane.Source(VpSkeleton::kP7CameraFit));
 			if (!st.core->Allocated())
 			{
 				st.graphProblem = "the camera link did not allocate its fit on the camera graph (no P7 node or the fit is not wanted)";
@@ -492,6 +510,7 @@ namespace Vpv
 					st.liveWait = "camera fit waits for resync_event: turn resync_event on";
 					st.liveWaitIsFault = true;
 				}
+				st.seedProblem.clear();   // not judged while nothing drives the fit
 				return;
 			}
 			st.liveWait.clear();
@@ -513,9 +532,16 @@ namespace Vpv
 				const uint64_t first = latest > st.lastFieldNoted + 16 ? latest - 15 : st.lastFieldNoted + 1;
 				for (uint64_t s = first; s <= latest && latest != 0; ++s)
 				{
-					VpMotion::VerifiedField vf;
-					if (engine->FieldOf(s, vf))
+					VpMotion::SeedField sf;   // F2: a frame has a fit input only when its pair has a seed
+					if (engine->SeedFieldOf(s, sf))
 						st.lane.NoteField(s);
+				}
+				{
+					VpMotion::SeedField sf;
+					if (latest != 0 && !engine->SeedFieldOf(latest, sf))
+						st.seedProblem = sf.absence == VpMotion::SeedAbsence::Skipped ? CameraLink::kSeedSkippedText : CameraLink::kSeedAbsentText;
+					else if (latest != 0)
+						st.seedProblem.clear();
 				}
 				st.lastFieldNoted = latest;
 				CameraLink::CameraLane::Sealed sealed;
@@ -537,7 +563,7 @@ namespace Vpv
 					st.labelFill->OnFrameStart(st.lane.NextFloor());
 				return;
 			}
-			if (st.fitWanted && st.engineProblem.empty() && st.graphProblem.empty())
+			if (st.fitWanted && st.engineProblem.empty() && st.graphProblem.empty() && st.seedProblem.empty())
 				st.liveWait = "waiting for the first vector field from the engine";
 			st.core->OnFrameStart(facts);   // not live (yet): the plain report-mode frame start (inert without a graph)
 		}
@@ -787,11 +813,21 @@ namespace Vpv
 					else
 						lines.push_back("camera: " + st.liveWait + "; no fit yet");
 				}
+				if (st.engineProblem.empty() && !st.seedProblem.empty())
+					fb.push_back("camera_fit: " + st.seedProblem);
 				if (!st.graphProblem.empty())
 					fb.push_back("camera_graph: " + st.graphProblem);
 				if (st.liveBuilt && st.lane.MarkerFailures() != 0)
 					fb.push_back("camera_graph: " + std::to_string(st.lane.MarkerFailures()) + " input marker(s) could not be published (an input slot "
 						"was missing); those frames get no fit");
+				if (st.liveBuilt)
+				{
+					// Standing state, never log-only (Ctrl+I and Fallbacks): P7 / P8 live in the camera's private lag bridge, not in the skeleton
+					// slots, until SK-W2 seals them at N + lag in the skeleton lane (link/README.md "Lag bridge until SK-W2").
+					const std::string bridge = std::string(kLagBridgeId) + ": " + LagBridgeText();
+					lines.push_back("camera: " + LagBridgeText());
+					fb.push_back(bridge);
+				}
 				if (!st.gpu)
 					fb.push_back("camera_gpu: no render device for this renderer; the fit cannot read the engine's fields back");
 				if (st.adapter)
