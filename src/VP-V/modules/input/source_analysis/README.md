@@ -304,7 +304,7 @@ Header-only producers for the analysis lane (`src/VP-V/core/AnalysisLane.h`), of
 
 - `LaneCpuProducts.h`: P1 half/quarter luma and P4 source stats (CPU, chunked, bit-identical to the one-shot live-fill form), `ClassifyEvents` (cut/fade/flash derived per consumer, never stored) and the `source_stats_walk` either/or (`original` = Bill's walk, the default).
 - `LaneGpuJobs.h`: `PlanChunks` and the generic `GpuComputeLaneJob` for the GPU-compute products (P3/P5/P6), dispatched by the host's `IGpuDispatcher`.
-- `LaneReadback.h`: `ReadbackRing`, non-blocking P5 readback (staging copy, event query, Map with DO_NOT_WAIT).
+- `LaneReadback.h`: `ReadbackRing`, non-blocking P5 readback (staging copy, device QueryDone, Map with DO_NOT_WAIT).
 
 Tests: `src/VP-V/tests/LaneProductsTests.cpp`.
 
