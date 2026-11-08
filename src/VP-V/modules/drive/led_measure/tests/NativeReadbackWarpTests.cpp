@@ -147,7 +147,15 @@ namespace VideoProcessorTest
 			rb.Queue(0);
 			ctx->Flush();
 			Assert::IsFalse(rb.Failed(), L"no error before the refused Map");
-			Assert::IsTrue(rb.Poll(0) == LedDrive::ReadState::Failed, L"a refused Map must be Failed, not Pending");
+			// The Map is attempted once the fence reports the copy complete (fx/dv-frame-quiet): Pending until then, never
+			// a still-pending answer for the refused Map itself.
+			LedDrive::ReadState refused = rb.Poll(0);
+			for (int i = 0; i < 5000 && refused == LedDrive::ReadState::Pending; ++i)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				refused = rb.Poll(0);
+			}
+			Assert::IsTrue(refused == LedDrive::ReadState::Failed, L"a refused Map must be Failed, not Pending");
 			Assert::IsTrue(rb.Failed());
 			const HRESULT err = rb.LastError();
 			Assert::IsTrue(FAILED(err) && err != DXGI_ERROR_WAS_STILL_DRAWING, L"LastError holds the error HRESULT");

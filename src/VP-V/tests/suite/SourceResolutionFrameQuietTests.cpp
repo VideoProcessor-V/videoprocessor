@@ -70,7 +70,7 @@ namespace VideoProcessorTest
 	TEST_CLASS(SourceResolutionFrameQuietTests)
 	{
 	public:
-		TEST_METHOD(FrameBeginIsCpuOnlyAndFrameSubmitWithoutAGpuIsCountedNotSilent)
+		TEST_METHOD(FrameBeginIsCpuOnlyAndFrameSubmitWithoutADeviceIsCountedNotSilent)
 		{
 			Monitor m;
 			m.SetFrameBound(true, 4);
@@ -187,7 +187,7 @@ namespace VideoProcessorTest
 		// deferral is armed before the render, the monitor's CPU part is before the render, the decisions take the source
 		// time, and End (the monitor's tile pass + copy, the recorded hook copies) is after the frame's submit - never
 		// before pl_render_image - and no direct monitor Frame() call is left.
-		TEST_METHOD(TheRendererCallSitesKeepTheMonitorsGpuWorkAfterTheFrame)
+		TEST_METHOD(TheRendererCallSitesKeepTheMonitorsDeviceWorkAfterTheFrame)
 		{
 			const std::string text = ReadText(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
 			Assert::IsFalse(text.empty(), L"the renderer source");

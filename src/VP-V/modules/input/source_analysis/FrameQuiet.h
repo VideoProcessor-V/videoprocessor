@@ -102,6 +102,10 @@ namespace FrameQuiet
 				pending = false;
 				monitor.FrameSubmit(gpu, dispatch, frame, frameSequence);
 			}
+			// Submit what was just issued (the copies and their fence signals): outside the frame, the batch the
+			// next frame starts is then its own. Without it the copies wait for the next frame's flush.
+			if (gpu)
+				pl_gpu_flush(gpu);
 			return FallbackCatalog::NativeReadback(LedDrive::FenceUnavailableReadbacks().load(std::memory_order_relaxed),
 				deferred.LateIssued());
 		}

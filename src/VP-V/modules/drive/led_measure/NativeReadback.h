@@ -262,9 +262,19 @@ namespace LedDrive
 			if (s.failed) return ReadState::Failed;
 			if (s.mapped) return ReadState::Ready;
 			const bool haveFence = FenceAvailable();
-			if (ReadyGate::Decide(s.issued, haveFence, s.signalValue, haveFence ? fence->GetCompletedValue() : 0) !=
-				ReadyGate::Step::MapProbe)
+			const ReadyGate::Step step = ReadyGate::Decide(s.issued, haveFence, s.signalValue, haveFence ? fence->GetCompletedValue() : 0);
+			if (step != ReadyGate::Step::MapProbe)
+			{
+				// An issued copy and its signal sit in the immediate context's batch until a flush submits them. The
+				// renderer flushes right after it issues them (FrameQuiet End), and Poll then runs inside its frame
+				// (armed): no flush here. A host that does not flush (tests, other hosts) gets one flush per copy.
+				if (step == ReadyGate::Step::FenceWaiting && !s.flushed && !DeferredCopies::ForThisThread().Armed())
+				{
+					immediate->Flush();
+					s.flushed = true;
+				}
 				return ReadState::Pending;
+			}
 			const HRESULT hr = immediate->Map(s.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &s.map);
 			const ReadState state = ClassifyMapResult(hr);
 			if (state == ReadState::Ready)
@@ -355,6 +365,7 @@ namespace LedDrive
 			bool failed = false;   // Poll got an error HRESULT (until the next Queue)
 			bool issued = false;   // the copy (and its fence signal) is on the immediate context
 			bool deferred = false; // recorded in DeferredCopies, not issued yet
+			bool flushed = false;  // a flush has been issued since the copy (Poll's one-shot, see Poll)
 			uint64_t signalValue = 0;   // the fence value this slot's copy signals (0: no fence)
 		};
 
@@ -371,6 +382,7 @@ namespace LedDrive
 			}
 			s.issued = true;
 			s.deferred = false;
+			s.flushed = false;
 		}
 
 		static void IssueDeferredThunk(void* self, int i)
