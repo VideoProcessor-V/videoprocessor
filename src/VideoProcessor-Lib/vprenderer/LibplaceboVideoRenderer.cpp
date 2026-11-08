@@ -131,6 +131,7 @@
 #include <vprenderer/DownscaleLight.h>
 #include <vprenderer/SourceRebase.h>
 #include <vprenderer/SourceResolutionMonitor.h>
+#include <VP-V/modules/input/source_analysis/FrameQuiet.h>   // VPV-HOOK
 #include <vprenderer/StartupCropHold.h>
 #include <vprenderer/VpDebander.h>
 #include <vprenderer/DetailPulse.h>
@@ -5083,6 +5084,7 @@ struct LibplaceboVideoRenderer::Impl
 	// Stage 12 step B: effective resolution, bitrate quality and bit depth
 	// of every source, read on the native frame; auto acts on it.
 	SourceResolutionMonitor::Monitor sourceMonitor;
+	FrameQuiet::Deferred frameQuiet;   // VPV-HOOK
 	uint64_t sourceMonitorSequence = 0;
 	bool sourceMonitorHistorySet = false;
 	bool sourceMonitorDvLogged = false;
@@ -24124,6 +24126,7 @@ releaseDriftBaseRetention =
 		// the source (the render call, the de-judder's source-warp extras) and
 		// where the scaling gates compare source and destination heights.
 		{
+			frameQuiet.Arm();   // VPV-HOOK
 			const pl_tex luma = renderImage.num_planes > 0 ? renderImage.planes[0].texture : nullptr;
 			const int nativeHeight = luma ? luma->params.h : 0;
 			// Step B: the native, unwarped, not re-based frame, once per new source frame.
@@ -24142,7 +24145,6 @@ releaseDriftBaseRetention =
 					sourceMonitorHistorySet = true;
 				}
 				if (!rebaseDispatch) rebaseDispatch = pl_dispatch_create(log, d3d11->gpu);
-				const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 				// R3 (resync_event on): the worker's copies carry the frame's stream key (copies from
 				// before a FULL are dropped), and a FULL resets the evidence on the frame that carries it.
 				if (resync.Driving())
@@ -24154,7 +24156,7 @@ releaseDriftBaseRetention =
 				}
 				else if (sourceMonitor.StreamKey() != 0)
 					sourceMonitor.SetStreamKey(0);
-				sourceMonitor.Frame(d3d11->gpu, rebaseDispatch, renderImage, sourceSequence, now);
+				frameQuiet.Begin(sourceMonitor, renderImage, sourceSequence, SourceRateHz(state) > 0.0 ? SourceRateHz(state) : captureRateHz);   // VPV-HOOK
 				if (renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION && !sourceMonitorDvLogged)
 				{
 					// 2026-10-17: no longer skipped as a packed signal.
@@ -24180,7 +24182,7 @@ releaseDriftBaseRetention =
 				// Per axis (owner 2026-10-16): the uniform factor when engaged, else the width
 				// and height factors of a source upscaled in one direction.
 				sourceMonitor.AutoFactors(luma ? luma->params.w : 0, nativeHeight, activeSettings.sourceResolutionAutoMinConfidence,
-					why, wantedX, wanted, -1.0, sourceSequence);
+					why, wantedX, wanted, frameQuiet.Seconds(), sourceSequence);
 				if (!why.empty())
 				{
 					const SourceResolutionMonitor::Snapshot snap = sourceMonitor.Read();
@@ -24245,7 +24247,7 @@ releaseDriftBaseRetention =
 			rebaseFade = 1.0;
 			if (activeSettings.sourceResolution == "auto" && activeSettings.sourceResolutionLatchFixes && !temporal && !rebasePaused)
 			{
-				const SourceResolutionMonitor::Monitor::Transition tr = sourceMonitor.AutoTransition();
+				const SourceResolutionMonitor::Monitor::Transition tr = sourceMonitor.AutoTransition(frameQuiet.Seconds());
 				if (tr.Active() && std::fabs(tr.toX - rebaseFactorX) < 1e-9 && std::fabs(tr.toY - rebaseFactor) < 1e-9)
 				{
 					rebaseFade = tr.weight;
@@ -24267,7 +24269,7 @@ releaseDriftBaseRetention =
 				double fadeUs = 0.0;
 				if (fadeAllowed)
 				{
-					const SourceResolutionMonitor::Monitor::Transition tr = sourceMonitor.AutoTransition();
+					const SourceResolutionMonitor::Monitor::Transition tr = sourceMonitor.AutoTransition(frameQuiet.Seconds());
 					if (tr.Active() && std::fabs(tr.toX - rebaseFactorX) < 1e-9 && std::fabs(tr.toY - rebaseFactor) < 1e-9)
 						fadeUs = tr.duration * 1.0e6;   // the length the monitor asks for; its clock is not used
 				}
@@ -25821,6 +25823,7 @@ releaseDriftBaseRetention =
             submitted = SubmitLibplaceboFrameChecked(TakeRenderAheadMainInterval(renderAheadPendingMainInterval));
 		}
 		const int64_t swapEndQpc = PerformanceCounterNow();
+		SyncFallback(frameQuiet.End(sourceMonitor, d3d11->gpu, rebaseDispatch));   // VPV-HOOK
 		passTimerHook.CpuMark("render: submit + present (may wait for the swap chain)", PassTimers::Kind::CpuWait);
 		passTimerHook.CpuEnd();
 		entranceSpans.Poll(passTimerHook.acc);   // T2: finished entrance spans (never waits)

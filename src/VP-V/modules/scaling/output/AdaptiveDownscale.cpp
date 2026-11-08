@@ -690,7 +690,8 @@ float rs_slope(float y)
 		};
 		if (NativeStatsReadback())
 		{
-			// Never waits: a slot is read only once its staging copy maps (DO_NOT_WAIT), oldest first.
+			// Never waits: a slot is read only once the fence reports its copy complete and the staging copy
+			// maps (DO_NOT_WAIT), oldest first.
 			// A slot whose copy reports an error is handed out too: released and counted as a failure
 			// (the "output scaling" fallback), never kept busy forever.
 			const std::vector<int> slots = statsSchedule.Collect(statsFrames, [this](int slot) {
@@ -972,7 +973,7 @@ float rs_slope(float y)
 				return unchanged;
 			}
 			if (statsSlot >= 0)
-				statsNative->Queue(statsSlot);
+				statsNative->QueueDeferred(statsSlot);   // this pass runs inside libplacebo's frame: the native copy follows the frame (NativeReadback.h)
 			if (advance > 0.5f)
 			{
 				advancedSequence = sequence;

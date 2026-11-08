@@ -3,35 +3,50 @@
 #pragma once
 
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/gpu.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 // A non-blocking GPU-to-CPU readback for D3D11 (bug hunt 34 item 1, 2026-10-31), shared by the
-// adaptive scaling statistics, the source-resolution tiles and the camera link. The LED
-// measurement's own copy (LedMeasurementHook) does NOT use this class: it still ends a
-// D3D11_QUERY_EVENT per copy and polls it. The ablation record below implicates that pattern, so
-// it is an OPEN determinism item (deliberately not changed in this branch).
+// adaptive scaling statistics, the source-resolution tiles, the LED measurement and the camera link.
 //
 // Why: on D3D11 libplacebo's pl_buf_poll always reports "ready" and pl_buf_read is a
 // CopyResource followed by a blocking Map, so a "polled" readback makes the render thread wait
-// for the GPU frame (ReadbackRing.h). Here each slot is a VP-owned D3D11 texture wrapped for
-// libplacebo (a shader writes it with imageStore) and copied natively into a staging texture
-// after the pass. Poll maps the staging copy with DO_NOT_WAIT: DXGI_ERROR_WAS_STILL_DRAWING means
-// the GPU still holds the copy (Pending); success keeps the mapping for Read (Ready); any other
-// result is an error (Failed), never "still pending": the slot is reported as failed so the
-// caller can release it and show the failure through its own visible status.
+// for the GPU frame (ReadbackRing.h). libplacebo's D3D11 backend also has no buffer transfers
+// (limits.buf_transfer is false: pl_tex_download into a host-readable pl_buf is refused, and
+// pl_tex_download itself is a blocking Map), so the readiness cannot come from pl_buf_poll. Here
+// each slot is a VP-owned D3D11 texture wrapped for libplacebo (a shader writes it with
+// imageStore) and copied natively into a staging texture after the pass.
 //
-// No event query (fx/dv-determinism, 2026-11-07): readiness is the Map itself, which D3D11
-// documents as non-blocking with DO_NOT_WAIT. With an End(D3D11_QUERY_EVENT) here (and its GetData)
-// the renders that followed varied from run to run in a whole-picture sub-code scalar; removing it
-// made that variation rare. Whether the query itself or a GPU ordering hazard that its timing
-// exposed is the cause is not established by that comparison; the branch's ablation record
-// (arms with a dummy query, with a Flush, and the D3D11 debug layer) holds the evidence.
+// Readiness (fx/dv-frame-quiet): a real D3D11 FENCE (ID3D11DeviceContext4::Signal after the copy,
+// ID3D11Fence::GetCompletedValue on the CPU). No D3D11 event query anywhere (the ablation record of
+// fx/dv-determinism implicated the End(D3D11_QUERY_EVENT) / GetData pattern: renders that followed
+// it varied from run to run). A fence read is a CPU-side value; Poll maps the staging copy with
+// DO_NOT_WAIT only once the fence says the copy is complete, so there is one Map per copy.
+// Poll: Pending (copy not issued yet, or the fence has not reached it, or DXGI_ERROR_WAS_STILL_DRAWING),
+// Ready (mapped; Read returns it) or Failed (any other HRESULT: LastError; the caller releases the
+// slot and shows the failure through its own status). A device-removed fence reads as
+// complete, so the Map reports the removal as Failed (visible, 55791fff).
+//
+// No fence (a device or runtime without ID3D11Device5 / ID3D11DeviceContext4 / CreateFence): the
+// readiness falls back to the DO_NOT_WAIT Map probe alone (the behaviour of fx/dv-determinism),
+// VISIBLY: FenceUnavailableReadbacks() counts the live readbacks without a fence and the renderer
+// shows FallbackCatalog::NativeReadback (never a log-only downgrade).
+//
+// Deferred copies (QueueDeferred): a shader pass that runs INSIDE libplacebo's frame (a hook) must
+// not be followed by native D3D11 work there (the render of the frame varied run to run with the
+// copy and its query issued between libplacebo's passes). While the host has Armed the deferral
+// (DeferredCopies::Arm, once per rendered frame) QueueDeferred only records the slot; the host's
+// DeferredCopies::Flush after the frame's submit issues every recorded copy and its fence signal.
+// Not armed (tests, other hosts): QueueDeferred is Queue, immediately.
 //
 // Header-only (no project changes). Render thread only, like libplacebo's immediate context.
 // Not D3D11 (or a format that cannot be stored): Create returns false and the caller keeps
@@ -44,6 +59,102 @@ namespace LedDrive
 		Pending,   // DXGI_ERROR_WAS_STILL_DRAWING: the GPU still holds the copy; poll again later
 		Ready,     // the copy is complete and mapped: Read returns it without waiting
 		Failed     // any other HRESULT: an error (LastError); release the slot and surface it
+	};
+
+	// The readiness rule, pure (no D3D): what Poll does for a slot, given the fence. CPU-tested.
+	struct ReadyGate
+	{
+		enum class Step
+		{
+			NotIssued,      // the copy has not been issued yet (never queued, or deferred): Pending
+			FenceWaiting,   // issued, the fence has not reached its signal: Pending, no Map is attempted
+			MapProbe        // the copy is complete (or there is no fence): the DO_NOT_WAIT Map decides
+		};
+		static Step Decide(bool copyIssued, bool haveFence, uint64_t signalValue, uint64_t completedValue)
+		{
+			if (!copyIssued) return Step::NotIssued;
+			if (haveFence && completedValue < signalValue) return Step::FenceWaiting;
+			return Step::MapProbe;
+		}
+	};
+
+	// Live readbacks that have no fence (their readiness is the Map probe alone). Process-wide per
+	// module; the renderer shows it through FallbackCatalog::NativeReadback.
+	inline std::atomic<unsigned>& FenceUnavailableReadbacks()
+	{
+		static std::atomic<unsigned> live{ 0 };
+		return live;
+	}
+
+	// Native copies recorded inside a frame and issued after it (pure bookkeeping, no D3D: the entries
+	// carry the issue function). Per render thread. Arm() once per rendered frame BEFORE its hooks run;
+	// Flush() after the frame's submit issues every recorded copy in order and disarms. Copies recorded
+	// in an earlier armed frame and issued by a later Flush (the flush of their own frame did not run)
+	// are counted in LateIssued(): shown, never silent. An owner that was destroyed meanwhile is skipped.
+	class DeferredCopies
+	{
+	public:
+		typedef void (*IssueFn)(void* owner, int slot);
+
+		static DeferredCopies& ForThisThread()
+		{
+			static thread_local DeferredCopies instance;
+			return instance;
+		}
+
+		void Arm() { armed = true; ++epoch; }
+		bool Armed() const { return armed; }
+
+		// False when not armed (the caller issues the copy now). A slot already recorded is not recorded twice.
+		bool Defer(const std::shared_ptr<int>& alive, void* owner, int slot, IssueFn fn)
+		{
+			if (!armed) return false;
+			for (const Entry& e : entries)
+				if (e.owner == owner && e.slot == slot)
+					return true;
+			Entry e;
+			e.alive = alive;
+			e.owner = owner;
+			e.slot = slot;
+			e.fn = fn;
+			e.epoch = epoch;
+			entries.push_back(e);
+			return true;
+		}
+
+		// Issues the recorded copies (FIFO) and disarms. Returns how many were issued.
+		size_t Flush()
+		{
+			std::vector<Entry> work;
+			work.swap(entries);
+			armed = false;
+			size_t issued = 0;
+			for (const Entry& e : work)
+			{
+				if (e.alive.expired()) continue;
+				if (e.epoch != epoch) ++lateIssued;
+				e.fn(e.owner, e.slot);
+				++issued;
+			}
+			return issued;
+		}
+
+		size_t Pending() const { return entries.size(); }
+		unsigned long long LateIssued() const { return lateIssued; }
+
+	private:
+		struct Entry
+		{
+			std::weak_ptr<int> alive;
+			void* owner = nullptr;
+			int slot = 0;
+			IssueFn fn = nullptr;
+			uint64_t epoch = 0;
+		};
+		std::vector<Entry> entries;
+		bool armed = false;
+		uint64_t epoch = 0;
+		unsigned long long lateIssued = 0;
 	};
 
 	class NativeTexReadback
@@ -63,6 +174,8 @@ namespace LedDrive
 			if (!d3d || !d3d->device || slots <= 0 || w <= 0 || h <= 0)
 				return false;
 			d3d->device->GetImmediateContext(&immediate);
+			alive = std::make_shared<int>(0);
+			CreateFence(d3d->device);
 			D3D11_TEXTURE2D_DESC desc{};
 			desc.Width = static_cast<UINT>(w);
 			desc.Height = static_cast<UINT>(h);
@@ -106,7 +219,8 @@ namespace LedDrive
 		pl_tex Target(int i) const { return Valid(i) ? slot[static_cast<size_t>(i)].wrapped : nullptr; }
 
 		// After the pass that wrote Target(i) has been dispatched: libplacebo issues its D3D11
-		// work on the immediate context as it goes, so the copy follows the pass on the GPU.
+		// work on the immediate context as it goes, so the copy follows the pass on the GPU. Issues the
+		// copy and its fence signal NOW: for a pass that ran outside libplacebo's frame.
 		// Starts a new round for the slot: a mapping or failure left from the last round is dropped.
 		void Queue(int i)
 		{
@@ -114,18 +228,43 @@ namespace LedDrive
 			Slot& s = slot[static_cast<size_t>(i)];
 			Unmap(s);
 			s.failed = false;
-			immediate->CopyResource(s.staging, s.tex);
+			s.deferred = false;
+			IssueCopy(s);
 		}
 
-		// Does not wait for the GPU: a DO_NOT_WAIT map of the staging copy. Ready keeps the mapping open for the
-		// Read that follows (one Map per copy, not a probe and a second Map); Failed latches the
-		// HRESULT in LastError() until the slot is queued again.
+		// The same for a pass that ran INSIDE libplacebo's frame (a hook): while the host has armed the
+		// deferral the copy is only recorded and issued by DeferredCopies::Flush after the frame's
+		// submit; otherwise it is issued now, as Queue.
+		void QueueDeferred(int i)
+		{
+			if (!Valid(i) || !immediate) return;
+			Slot& s = slot[static_cast<size_t>(i)];
+			Unmap(s);
+			s.failed = false;
+			if (!DeferredCopies::ForThisThread().Defer(alive, this, i, &IssueDeferredThunk))
+			{
+				s.deferred = false;
+				IssueCopy(s);
+				return;
+			}
+			s.issued = false;
+			s.deferred = true;
+		}
+
+		// Does not wait for the GPU and maps nothing until the copy is complete: Pending while the copy
+		// is not issued or the fence has not reached it, then a DO_NOT_WAIT map of the staging copy.
+		// Ready keeps the mapping open for the Read that follows (one Map per copy, not a probe and a
+		// second Map); Failed latches the HRESULT in LastError() until the slot is queued again.
 		ReadState Poll(int i)
 		{
 			if (!Valid(i) || !immediate) return ReadState::Pending;
 			Slot& s = slot[static_cast<size_t>(i)];
 			if (s.failed) return ReadState::Failed;
 			if (s.mapped) return ReadState::Ready;
+			const bool haveFence = FenceAvailable();
+			if (ReadyGate::Decide(s.issued, haveFence, s.signalValue, haveFence ? fence->GetCompletedValue() : 0) !=
+				ReadyGate::Step::MapProbe)
+				return ReadState::Pending;
 			const HRESULT hr = immediate->Map(s.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &s.map);
 			const ReadState state = ClassifyMapResult(hr);
 			if (state == ReadState::Ready)
@@ -137,6 +276,9 @@ namespace LedDrive
 			}
 			return state;
 		}
+
+		// True when the readiness comes from a D3D11 fence; false: the Map probe alone (shown by the host).
+		bool FenceAvailable() const { return fence != nullptr && context4 != nullptr; }
 
 		// The one rule for a DO_NOT_WAIT Map: success is Ready, DXGI_ERROR_WAS_STILL_DRAWING is the
 		// only Pending, every other HRESULT (device removed, invalid call, out of memory...) is Failed.
@@ -211,7 +353,58 @@ namespace LedDrive
 			D3D11_MAPPED_SUBRESOURCE map{};
 			bool mapped = false;   // Poll mapped the staging copy; Read / Discard / Queue unmap it
 			bool failed = false;   // Poll got an error HRESULT (until the next Queue)
+			bool issued = false;   // the copy (and its fence signal) is on the immediate context
+			bool deferred = false; // recorded in DeferredCopies, not issued yet
+			uint64_t signalValue = 0;   // the fence value this slot's copy signals (0: no fence)
 		};
+
+		// The copy and, with a fence, its signal: the signal follows the copy on the GPU timeline, so
+		// GetCompletedValue() >= signalValue means the staging copy is complete.
+		void IssueCopy(Slot& s)
+		{
+			immediate->CopyResource(s.staging, s.tex);
+			s.signalValue = 0;
+			if (FenceAvailable())
+			{
+				s.signalValue = ++fenceValue;
+				context4->Signal(fence, s.signalValue);
+			}
+			s.issued = true;
+			s.deferred = false;
+		}
+
+		static void IssueDeferredThunk(void* self, int i)
+		{
+			NativeTexReadback* rb = static_cast<NativeTexReadback*>(self);
+			if (!rb->Valid(i) || !rb->immediate) return;
+			Slot& s = rb->slot[static_cast<size_t>(i)];
+			if (s.deferred) rb->IssueCopy(s);
+		}
+
+		void CreateFence(ID3D11Device* device)
+		{
+			ID3D11Device5* device5 = nullptr;
+			if (device && SUCCEEDED(device->QueryInterface(__uuidof(ID3D11Device5), reinterpret_cast<void**>(&device5))) && device5)
+			{
+				if (immediate && SUCCEEDED(immediate->QueryInterface(__uuidof(ID3D11DeviceContext4), reinterpret_cast<void**>(&context4))) &&
+					context4 && SUCCEEDED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), reinterpret_cast<void**>(&fence))) &&
+					fence)
+				{
+					fenceValue = 0;
+				}
+				else
+				{
+					if (fence) { fence->Release(); fence = nullptr; }
+					if (context4) { context4->Release(); context4 = nullptr; }
+				}
+				device5->Release();
+			}
+			if (!FenceAvailable() && !countedWithoutFence)
+			{
+				countedWithoutFence = true;
+				FenceUnavailableReadbacks().fetch_add(1, std::memory_order_relaxed);
+			}
+		}
 
 		bool Valid(int i) const { return i >= 0 && static_cast<size_t>(i) < slot.size(); }
 
@@ -230,6 +423,14 @@ namespace LedDrive
 				if (s.staging) s.staging->Release();
 			}
 			slot.clear();
+			alive.reset();   // recorded deferred copies of this readback are skipped by the next Flush
+			if (fence) { fence->Release(); fence = nullptr; }
+			if (context4) { context4->Release(); context4 = nullptr; }
+			if (countedWithoutFence)
+			{
+				countedWithoutFence = false;
+				FenceUnavailableReadbacks().fetch_sub(1, std::memory_order_relaxed);
+			}
 			if (immediate) { immediate->Release(); immediate = nullptr; }
 			owner = nullptr;
 			lastError = S_OK;
@@ -237,6 +438,11 @@ namespace LedDrive
 
 		std::vector<Slot> slot;
 		ID3D11DeviceContext* immediate = nullptr;
+		ID3D11DeviceContext4* context4 = nullptr;
+		ID3D11Fence* fence = nullptr;
+		uint64_t fenceValue = 0;
+		bool countedWithoutFence = false;
+		std::shared_ptr<int> alive;   // deferred entries hold a weak reference
 		pl_gpu owner = nullptr;
 		HRESULT lastError = S_OK;
 	};

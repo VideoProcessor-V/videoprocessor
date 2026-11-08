@@ -232,7 +232,7 @@ namespace EntranceHookTest
 			Assert::IsTrue(text.find("RendererExtension::NotifyEntrance(", site + 1) == std::string::npos, L"exactly one site");
 			const size_t stepA = text.find("// Stage 12 step A: the re-base factor for this frame", site);
 			Assert::IsTrue(stepA != std::string::npos && stepA - site < 700, L"right before the entrance-decision block");
-			const size_t monitor = text.find("sourceMonitor.Frame(", site);
+			const size_t monitor = text.find("frameQuiet.Begin(", site);   // fx/dv-frame-quiet: the monitor's feed (its GPU part is after the submit)
 			const size_t hooks = text.find("customHooks.Ensure(hookTemplates)", site);
 			const size_t render = text.find("NlsHookRecovery::RenderOwned(", site);
 			const size_t after = text.find("RendererExtension::NotifyAfterRender(", site);

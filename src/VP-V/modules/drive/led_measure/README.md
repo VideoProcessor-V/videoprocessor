@@ -71,6 +71,7 @@ Measure the picture's light for the LED drive: the rendered picture at PRE_OUTPU
 - `LedDriveMeasurementTests` (CPU: stats units, cuts and fades, peak grid, `AreaPeakAccumulator` vs the reference, subtitle masks, 4K cost).
 - `LedDriveHunt3Tests` (StatsBuilder windows, look-ahead clock across rate changes).
 - `NativeReadbackWarpTests` (WARP: `NativeTexReadback` Create, Queue, Poll until Ready, Read equals the source exactly; an error HRESULT is Failed, not Pending).
+- `NativeReadbackFenceTests` (CPU: `ReadyGate`, the fence rule; `DeferredCopies`, the post-frame issue of native copies recorded inside a frame; WARP: a deferred copy is Pending until the flush, then reads back exactly; a device without a fence is counted visibly).
 - `LedScriptCorrelationTests`: a no-op unless `VP_TEST_LED_CORRELATION=1` and `VP_TEST_REAL_FOOTAGE` are set.
 - `DynamicDriveAdapterTests.PictureOnlyMasksCoverTheSubtitleAndFollowNls` (CPU: the picture-only masks, with and without a known NLS map).
 - GPU (in `LibplaceboLutParserTests`): `LedMeasurementHookMeasuresWithoutTouchingThePicture`, `LedMeasurementHookFullCoveragePeakAndPictureOnlyMask`, `LedHighlightStatisticIgnoresGrain`. They run on WARP; `VP_TEST_GPU=hardware` uses the real GPU.
@@ -139,7 +140,7 @@ Code location: **partly migrated**. The authoritative list is `live_files` in [M
 - `src/VP-V/modules/drive/led_measure/LedMeasurement.h`
 - `src/VP-V/modules/drive/led_measure/LedLookahead.h`
 - `src/VP-V/modules/drive/led_measure/ReadbackRing.h`
-- `src/VP-V/modules/drive/led_measure/NativeReadback.h` (the D3D11 non-blocking staging readback, shared with adaptive scaling's statistics and the source-resolution tiles; bug hunt 34 item 1)
+- `src/VP-V/modules/drive/led_measure/NativeReadback.h` (the D3D11 non-blocking staging readback, shared with adaptive scaling's statistics, the source-resolution tiles, this measurement and the camera link; bug hunt 34 item 1. fx/dv-frame-quiet: readiness is a D3D11 fence, never an event query; a copy for a pass that ran inside libplacebo's frame is issued after the frame's submit)
 - `src/VP-V/modules/drive/led_measure/LedMeasurementHook.cpp`
 - `src/VP-V/modules/drive/led_measure/LedMeasurementHook.h`
 - `src/VP-V/modules/drive/led_measure/FrameStats.h`
