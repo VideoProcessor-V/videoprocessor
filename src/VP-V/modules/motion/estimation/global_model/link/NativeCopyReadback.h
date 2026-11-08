@@ -44,9 +44,13 @@ namespace CameraLink
 
 		// Dispatches the copy of a (and b when planes == 2) into slot i and queues the native copy. False: dispatch failed.
 		bool Start(int slot, pl_tex a, pl_tex b);
-		bool Ready(int slot) const { return m_native && m_native->Ready(slot); }
-		// dst: w * h * planes * 4 floats. False while the GPU still holds the slot.
-		bool Read(int slot, float* dst) const;
+		// Never blocks. Pending: the GPU still holds the copy. Ready: mapped, Read returns it. Failed: an error
+		// HRESULT (LastError), not "still drawing": release the slot and show the failure.
+		LedDrive::ReadState Poll(int slot) { return m_native ? m_native->Poll(slot) : LedDrive::ReadState::Pending; }
+		bool Ready(int slot) { return Poll(slot) == LedDrive::ReadState::Ready; }
+		HRESULT LastError() const { return m_native ? m_native->LastError() : S_OK; }
+		// dst: w * h * planes * 4 floats. False while the GPU still holds the slot, and on an error.
+		bool Read(int slot, float* dst);
 		void Release();
 
 	private:

@@ -103,8 +103,15 @@ namespace CameraLink
 			if (e->native)
 			{
 				const int idx = static_cast<int>(e - m_entries.data());
-				if (!m_native || !m_native->Ready(idx) || !m_native->Read(idx, d.v))
-					continue;   // not done: never wait
+				const LedDrive::ReadState state = m_native ? m_native->Poll(idx) : LedDrive::ReadState::Pending;
+				if (state == LedDrive::ReadState::Pending)
+					continue;   // DXGI_ERROR_WAS_STILL_DRAWING: not done: never wait
+				if (state == LedDrive::ReadState::Failed || !m_native->Read(idx, d.v))
+				{
+					e->busy = false;   // an error HRESULT, not "still drawing": the pair is judged without counts (visible as an unjudged pair)
+					++m_failed;
+					continue;
+				}
 			}
 			else if (pl_buf_poll(m_gpu, e->buf, 0))
 				continue;   // still in flight

@@ -575,11 +575,20 @@ if (tile < int(tiles) && g.y < ts) {
 		LedDrive::NativeTexReadback* const native = Native(nativeHolder);
 
 		// Collect finished copies (never waits: D3D11, a DO_NOT_WAIT map of the staging copy;
-		// elsewhere libplacebo's poll).
+		// elsewhere libplacebo's poll). A copy that reports an error (not "still drawing") is
+		// released as a failed readback, shown as the monitor's error, never kept busy forever.
 		for (int i = 0; i < 2; ++i)
 		{
 			if (!busy[i]) continue;
-			if (native ? !native->Ready(i) : pl_buf_poll(gpu, ring[i], 0)) continue;
+			bool nativeFailed = false;
+			if (native)
+			{
+				const LedDrive::ReadState state = native->Poll(i);
+				if (state == LedDrive::ReadState::Pending) continue;
+				nativeFailed = state == LedDrive::ReadState::Failed;
+			}
+			else if (pl_buf_poll(gpu, ring[i], 0))
+				continue;
 			Job done = pendingMeta[i];
 			const size_t count = static_cast<size_t>(done.tiles) * done.tileSize * done.tileSize;
 			bool ok = false;
@@ -588,10 +597,14 @@ if (tile < int(tiles) && g.y < ts) {
 				// Whole rows of the R32F image, then trimmed to the tiles' samples.
 				const int rows = static_cast<int>((count + kReadbackWidth - 1) / kReadbackWidth);
 				done.values.resize(static_cast<size_t>(rows) * kReadbackWidth);
-				if (!native->Read(i, done.values.data(), kReadbackWidth * sizeof(float), rows))
-					continue;   // still drawing after all: the next frame takes it
-				done.values.resize(count);
-				ok = true;
+				if (nativeFailed || !native->Read(i, done.values.data(), kReadbackWidth * sizeof(float), rows))
+					DebugLog::Log("Source resolution: the native tile readback reported an error (HRESULT 0x%08lx)",
+						static_cast<unsigned long>(native->LastError()));
+				else
+				{
+					done.values.resize(count);
+					ok = true;
+				}
 			}
 			else
 			{

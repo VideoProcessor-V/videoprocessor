@@ -27,6 +27,7 @@ namespace CameraLink
 		bool Request(uint64_t pairSeq, pl_tex counts) override;
 		size_t Poll(std::vector<Done>& out) override;
 		uint64_t Dropped() const { return m_dropped; }
+		uint64_t Failed() const { return m_failed; }   // readbacks that reported an error (not "still drawing")
 
 	private:
 		struct Entry { pl_buf buf = nullptr; bool busy = false; bool native = false; uint64_t seq = 0; };
@@ -36,5 +37,6 @@ namespace CameraLink
 		bool m_nativeTried = false;
 		std::vector<Entry> m_entries;
 		uint64_t m_dropped = 0;
+		uint64_t m_failed = 0;
 	};
 }
