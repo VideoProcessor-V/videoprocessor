@@ -12,8 +12,10 @@
 #include <vector>
 
 // A non-blocking GPU-to-CPU readback for D3D11 (bug hunt 34 item 1, 2026-10-31), shared by the
-// adaptive scaling statistics, the source-resolution tiles and the camera link; the LED
-// measurement's own copy (LedMeasurementHook) follows the same pattern.
+// adaptive scaling statistics, the source-resolution tiles and the camera link. The LED
+// measurement's own copy (LedMeasurementHook) does NOT use this class: it still ends a
+// D3D11_QUERY_EVENT per copy and polls it. The ablation record below implicates that pattern, so
+// it is an OPEN determinism item (deliberately not changed in this branch).
 //
 // Why: on D3D11 libplacebo's pl_buf_poll always reports "ready" and pl_buf_read is a
 // CopyResource followed by a blocking Map, so a "polled" readback makes the render thread wait
@@ -36,7 +38,7 @@
 // libplacebo's readback, where pl_buf_poll does report "busy".
 namespace LedDrive
 {
-	// The outcome of polling one slot (never blocks).
+	// The outcome of polling one slot (a DO_NOT_WAIT Map: it does not wait for the GPU).
 	enum class ReadState
 	{
 		Pending,   // DXGI_ERROR_WAS_STILL_DRAWING: the GPU still holds the copy; poll again later
@@ -115,7 +117,7 @@ namespace LedDrive
 			immediate->CopyResource(s.staging, s.tex);
 		}
 
-		// Never blocks: a DO_NOT_WAIT map of the staging copy. Ready keeps the mapping open for the
+		// Does not wait for the GPU: a DO_NOT_WAIT map of the staging copy. Ready keeps the mapping open for the
 		// Read that follows (one Map per copy, not a probe and a second Map); Failed latches the
 		// HRESULT in LastError() until the slot is queued again.
 		ReadState Poll(int i)
@@ -146,7 +148,9 @@ namespace LedDrive
 
 		bool Ready(int i) { return Poll(i) == ReadState::Ready; }
 
-		// The first non-pending failure of any slot (S_OK when none).
+		// "Ever failed": the HRESULT of the most recent non-pending failure of any slot since Create
+		// (S_OK when none). A later successful Poll or Queue does not clear it; the per-slot state
+		// (Poll returning Failed) is what Queue resets.
 		HRESULT LastError() const { return lastError; }
 		bool Failed() const { return FAILED(lastError); }
 
@@ -170,6 +174,17 @@ namespace LedDrive
 		void Discard(int i)
 		{
 			if (Valid(i)) Unmap(slot[static_cast<size_t>(i)]);
+		}
+
+		// TESTS ONLY (induces a real Map failure): replaces slot i's staging texture with `staging`, taking over the
+		// caller's reference; the previous staging texture is released and the slot's mapping dropped (a Failed latch stays until Queue).
+		void ReplaceStagingForTest(int i, ID3D11Texture2D* staging)
+		{
+			if (!Valid(i)) { if (staging) staging->Release(); return; }
+			Slot& s = slot[static_cast<size_t>(i)];
+			Unmap(s);
+			if (s.staging) s.staging->Release();
+			s.staging = staging;
 		}
 
 		// Diagnostics and tests: the native textures behind slot i (not owned, no reference taken).

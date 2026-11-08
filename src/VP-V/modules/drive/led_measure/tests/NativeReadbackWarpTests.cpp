@@ -2,15 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // LedDrive::NativeTexReadback on the libplacebo WARP device (VP_TEST_GPU=hardware for a real GPU):
-// Create, Queue, poll until the staging copy is Ready without ever blocking, Read matches the
-// source exactly; a queued slot is reusable; the Map result classification (only
-// DXGI_ERROR_WAS_STILL_DRAWING is pending, every other error is Failed).
+// Create, Queue, poll (the Map is DO_NOT_WAIT; this test asserts no timing and does not show a
+// Pending result) until the staging copy is Ready, Read matches the source exactly; a queued slot
+// is reusable; the Map result classification (only DXGI_ERROR_WAS_STILL_DRAWING is pending, every
+// other error is Failed); and a REAL Failed path: the test maps the staging texture itself, so
+// the readback's own Map fails with an error HRESULT (see FailedMapIsReportedLatchedAndClearedByQueue).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -26,7 +30,7 @@ namespace VideoProcessorTest
 			return v;
 		}
 
-		// Polls (never waits inside a call) until the slot is Ready; false on Failed or after about 5 s.
+		// Polls (DO_NOT_WAIT maps; sleeps between polls) until the slot is Ready; false on Failed or after about 5 s.
 		bool WaitReady(LedDrive::NativeTexReadback& rb, int slot)
 		{
 			for (int i = 0; i < 5000; ++i)
@@ -39,6 +43,13 @@ namespace VideoProcessorTest
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 			return false;
+		}
+
+		std::string HexOf(HRESULT hr)
+		{
+			char buf[16];
+			std::snprintf(buf, sizeof(buf), "%08lx", static_cast<unsigned long>(hr));
+			return buf;
 		}
 	}
 
@@ -100,6 +111,66 @@ namespace VideoProcessorTest
 			// Out-of-range slots are never ready and never crash.
 			Assert::IsTrue(rb.Poll(-1) == LedDrive::ReadState::Pending && rb.Poll(2) == LedDrive::ReadState::Pending);
 			Assert::IsFalse(rb.Read(7, got.data(), 4, 1));
+
+			ctx->Release();
+			rb.Release(gpu);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(FailedMapIsReportedLatchedAndClearedByQueue)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FailedMapIsReportedLatchedAndClearedByQueue)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int w = 7, h = 3;
+			LedDrive::NativeTexReadback rb;
+			Assert::IsTrue(rb.Create(gpu, 2, w, h, DXGI_FORMAT_R32_FLOAT), L"Create");
+			ID3D11DeviceContext* ctx = nullptr;
+			pl_d3d11_get(gpu)->device->GetImmediateContext(&ctx);
+			Assert::IsNotNull(ctx);
+			const std::vector<float> a = Known(w, h, 5);
+			ctx->UpdateSubresource(rb.Texture(0), 0, nullptr, a.data(), static_cast<UINT>(w * sizeof(float)), 0);
+
+			// A real failure: slot 0's staging texture is swapped for one created without CPU read access, so the
+			// readback's own Map(READ) is refused by the runtime with an error HRESULT that is not 'still drawing'.
+			ID3D11Device* device = pl_d3d11_get(gpu)->device;
+			D3D11_TEXTURE2D_DESC stagingDesc{};
+			rb.Staging(0)->GetDesc(&stagingDesc);
+			D3D11_TEXTURE2D_DESC noRead = stagingDesc;
+			noRead.Usage = D3D11_USAGE_DEFAULT;
+			noRead.CPUAccessFlags = 0;
+			ID3D11Texture2D* unreadable = nullptr;
+			Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&noRead, nullptr, &unreadable)), L"unreadable staging");
+			rb.ReplaceStagingForTest(0, unreadable);
+			rb.Queue(0);
+			ctx->Flush();
+			Assert::IsFalse(rb.Failed(), L"no error before the refused Map");
+			Assert::IsTrue(rb.Poll(0) == LedDrive::ReadState::Failed, L"a refused Map must be Failed, not Pending");
+			Assert::IsTrue(rb.Failed());
+			const HRESULT err = rb.LastError();
+			Assert::IsTrue(FAILED(err) && err != DXGI_ERROR_WAS_STILL_DRAWING, L"LastError holds the error HRESULT");
+			Logger::WriteMessage((std::string("refused Map HRESULT 0x") + HexOf(err) + "\n").c_str());
+
+			// Latched: the same answer on every Poll, Ready() is false, Read returns false.
+			Assert::IsTrue(rb.Poll(0) == LedDrive::ReadState::Failed, L"Failed is latched until Queue");
+			Assert::IsFalse(rb.Ready(0));
+			std::vector<float> got(a.size(), -1.0f);
+			Assert::IsFalse(rb.Read(0, got.data(), static_cast<size_t>(w) * sizeof(float), h), L"Read on a Failed slot");
+			Assert::IsTrue(got[0] == -1.0f, L"Read wrote nothing");
+			Assert::IsTrue(rb.LastError() == err, L"LastError is the ever-failed record: not cleared by Polls");
+
+			// Queue starts a new round: the latch is cleared and the copy reads back exactly.
+			D3D11_TEXTURE2D_DESC again = stagingDesc;
+			ID3D11Texture2D* readable = nullptr;
+			Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&again, nullptr, &readable)), L"readable staging");
+			rb.ReplaceStagingForTest(0, readable);   // the slot is healthy again; only Queue may clear the latch
+			Assert::IsTrue(rb.Poll(0) == LedDrive::ReadState::Failed, L"swapping the texture back does not clear the latch; only Queue does");
+			rb.Queue(0);
+			Assert::IsTrue(WaitReady(rb, 0), L"slot 0 after Queue: the Failed latch must be cleared");
+			Assert::IsTrue(rb.Read(0, got.data(), static_cast<size_t>(w) * sizeof(float), h), L"Read after the failed round");
+			Assert::IsTrue(std::memcmp(a.data(), got.data(), a.size() * sizeof(float)) == 0, L"the new round differs from the source");
 
 			ctx->Release();
 			rb.Release(gpu);
