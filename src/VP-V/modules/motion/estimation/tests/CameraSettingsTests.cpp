@@ -69,12 +69,14 @@ namespace CameraSettingsTestsNs
 			Assert::IsTrue(s.model, L"camera defaults (b): the model is on by default");
 			Assert::IsTrue(s.overlay == OverlayMode::Off);
 			Assert::IsFalse(s.labelsGpu);
-			Assert::IsFalse(s.meas.Any());
+			Assert::IsTrue(s.meas.modelGlobal, L"option (a): camera_meas_model_global defaults on");
+			Assert::IsFalse(s.meas.guidedCandidate || s.meas.narrowWindow || s.meas.e1Skip || s.meas.staticGate || s.meas.cutSkip ||
+				s.meas.fadeNormalised || s.meas.flashBridge || s.meas.temporalSeed || s.meas.tinyMoverRoi, L"every other switch is off");
 			Assert::IsFalse(s.use.Any());
 			Assert::IsTrue(s.AnySet());
 			Assert::IsTrue(s.Wanted());
 			for (const auto& kv : KeyValues(s))
-				Assert::AreEqual(std::string(kv.first == "camera_model" ? "on" : "off"), kv.second, std::wstring(kv.first.begin(), kv.first.end()).c_str());
+				Assert::AreEqual(std::string(kv.first == "camera_model" || kv.first == "camera_meas_model_global" ? "on" : "off"), kv.second, std::wstring(kv.first.begin(), kv.first.end()).c_str());
 			// A file without the section, and an unreadable file, both give the defaults.
 			Assert::IsTrue(TempCfg("[general]\nx=1\n").Load() == s);
 			Assert::IsTrue(Vpv::Camera::Load([](ConfigFile&) { return false; }) == s);
@@ -119,7 +121,8 @@ namespace CameraSettingsTestsNs
 				const std::string key = kCameraKeys[i];
 				if (key.compare(0, 12, "camera_meas_") != 0)
 					continue;
-				const CameraSettings one = TempCfg("[vpv.camera]\n" + key + ": on\n").Load();
+				// camera_meas_model_global defaults on: every other key is read with it switched off, so exactly one member is set.
+				const CameraSettings one = TempCfg("[vpv.camera]\ncamera_meas_model_global: off\n" + key + ": on\n").Load();
 				const uint32_t mask = (one.meas.modelGlobal ? 1u : 0u) | (one.meas.guidedCandidate ? 2u : 0u) | (one.meas.narrowWindow ? 4u : 0u) |
 					(one.meas.e1Skip ? 8u : 0u) | (one.meas.staticGate ? 16u : 0u) | (one.meas.cutSkip ? 32u : 0u) |
 					(one.meas.fadeNormalised ? 64u : 0u) | (one.meas.flashBridge ? 128u : 0u) | (one.meas.temporalSeed ? 256u : 0u) |

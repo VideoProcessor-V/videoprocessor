@@ -1049,9 +1049,11 @@ namespace Vpv
 			for (size_t i = 0; i < boxes.size(); ++i)
 			{
 				const QString key = QString::fromLatin1(kBoxes[i].key);
-				QObject::connect(boxes[i], &QCheckBox::toggled, boxes[i], [write, key](bool on)
+				// camera_meas_model_global defaults ON (option (a)): its off box writes "off"; every other box removes the key.
+				const bool defaultOn = key == QStringLiteral("camera_meas_model_global");
+				QObject::connect(boxes[i], &QCheckBox::toggled, boxes[i], [write, key, defaultOn](bool on)
 				{
-					write(key, on ? QStringLiteral("on") : QString());
+					write(key, on ? QStringLiteral("on") : defaultOn ? QStringLiteral("off") : QString());
 				});
 			}
 
@@ -1087,7 +1089,9 @@ namespace Vpv
 				for (QCheckBox* box : boxes)
 				{
 					const QSignalBlocker blocker(box);
-					box->setChecked(isOn(get(camSection, box->objectName().mid(prefix))));
+					const QString boxKey = box->objectName().mid(prefix);
+					box->setChecked(boxKey == QStringLiteral("camera_meas_model_global") ?
+						get(camSection, boxKey).compare(QStringLiteral("off"), Qt::CaseInsensitive) != 0 : isOn(get(camSection, boxKey)));
 					box->setEnabled(!original && modelOn);
 					SetGreyReason(box, original ? originalReason : !modelOn ? modelReason : QString());
 				}

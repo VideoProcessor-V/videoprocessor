@@ -193,6 +193,7 @@ namespace CameraStatusTestsNs
 		{
 			StatusInput in;
 			in.cam.model = false;
+			in.cam.meas.modelGlobal = false;   // on by default (option (a))
 			in.cam.use.grain = true;
 			in.cam.meas.staticGate = true;
 			const StatusText t = BuildStatus(in);
@@ -407,7 +408,7 @@ namespace CameraStatusTestsNs
 
 		TEST_METHOD(ASwitchSetWhileTheModelIsOffIsAFallback)
 		{
-			Rig rig("[vpv.camera]\ncamera_model: off\ncamera_meas_static_gate: on\n");
+			Rig rig("[vpv.camera]\ncamera_model: off\ncamera_meas_model_global: off\ncamera_meas_static_gate: on\n");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			Assert::IsTrue(rig.ext.Active(rig.Host()));
 			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_model: camera_model is off, so camera_meas_static_gate have no effect"));
@@ -453,7 +454,7 @@ namespace CameraStatusTestsNs
 			char dir[MAX_PATH] = {};
 			GetTempPathA(MAX_PATH, dir);
 			const std::string target = std::string(dir) + "vp-camera-status-dump-" + std::to_string(GetCurrentProcessId());
-			const std::string text = "[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_model: on\n";
+			const std::string text = "[vpv.skeleton]\ncamera_link=report\n[vpv.camera]\ncamera_model: on\ncamera_meas_model_global: off\n";
 			{
 				EnvGuard unset("VP_CAMERA_DUMP", "");
 				Rig rig(text);

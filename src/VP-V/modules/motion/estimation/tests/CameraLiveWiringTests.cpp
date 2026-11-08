@@ -239,7 +239,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LinkOnModelOnAttachesTheFitButNoAdapterWithoutASwitch)
 		{
-			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n");
+			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=off\n");
 			rig.Start(6);
 			Assert::IsTrue(rig.ext.FitWanted(rig.Host()));
 			Assert::IsTrue(rig.ext.LiveBuilt(rig.Host()), L"the camera graph exists once the engine has a field");
@@ -306,7 +306,7 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(rig.engine.hook);
 			{
 				std::ofstream out(rig.cfg.path, std::ios::binary | std::ios::trunc);
-				out << std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n";
+				out << std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=off\n";
 			}
 			rig.Life(RE::Lifecycle::SettingsApplied);
 			Assert::IsNull(rig.engine.hook, L"hook cleared when the last switch went off");

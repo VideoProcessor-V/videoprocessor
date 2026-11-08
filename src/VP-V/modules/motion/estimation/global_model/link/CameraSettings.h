@@ -85,8 +85,18 @@ namespace Vpv
 			std::vector<std::string> problems;               // invalid values (kept at the default)
 			std::vector<std::string> unknownKeys;            // keys of [vpv.camera] this version does not know (kept in the file)
 
+			// Option (a): camera_meas_model_global also defaults ON (every other measurement and use switch stays off).
+			CameraSettings() { meas.modelGlobal = true; }
+
 			// True when any key is set on (before the Original pathway and the model switch are applied).
-			bool AnySet() const { return model || overlay != OverlayMode::Off || labelsGpu || meas.Any() || use.Any(); }
+			// camera_meas_model_global is on by default, so by itself it is not "something set": a user who switched the model off sees no
+			// status for it. Any OTHER switch, an overlay, the GPU labels or a use switch is.
+			bool AnySet() const
+			{
+				const bool otherMeas = meas.guidedCandidate || meas.narrowWindow || meas.e1Skip || meas.staticGate || meas.cutSkip || meas.fadeNormalised ||
+					meas.flashBridge || meas.temporalSeed || meas.tinyMoverRoi || meas.objects;
+				return model || overlay != OverlayMode::Off || labelsGpu || otherMeas || use.Any();
+			}
 			// The camera model runs (or would, once a vector engine exists).
 			bool ModelWanted() const { return !originalPathway && model; }
 			// Something is set that the status must show (a set switch under a model that is off is shown as inert).
@@ -106,7 +116,8 @@ namespace Vpv
 				if (!originalPathway)
 					return *this;
 				CameraSettings off;
-				off.model = false;   // the default is on: the Original pathway forces it off
+				off.model = false;   // the defaults are on: the Original pathway forces them off
+				off.meas.modelGlobal = false;
 				off.originalPathway = true;
 				return off;
 			}

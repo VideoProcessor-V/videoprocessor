@@ -433,7 +433,8 @@ namespace
 			for (const char* key : kBoolKeys)
 			{
 				auto* box = control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)));
-				require(!box->isChecked(), (std::string("off by default: ") + key).c_str());
+				require(box->isChecked() == (std::string(key) == "camera_meas_model_global"),
+					(std::string("off by default (camera_meas_model_global: on, option (a)): ") + key).c_str());
 				require(box->isEnabled(), (std::string("usable while the camera model is on (the default): ") + key).c_str());
 			}
 			require(overlay->isEnabled(), "the overlay is usable while the camera model is on (the default)");
@@ -475,9 +476,9 @@ namespace
 		{
 			const Vpv::Camera::CameraSettings read = Vpv::Camera::Parse(config);
 			require(read.model && read.overlay == Vpv::Camera::OverlayMode::Residual && read.labelsGpu, "the parser reads the model, overlay and labels");
-			require(read.meas.guidedCandidate && read.meas.staticGate && !read.meas.modelGlobal && !read.meas.narrowWindow &&
+			require(read.meas.guidedCandidate && read.meas.staticGate && read.meas.modelGlobal && !read.meas.narrowWindow &&
 				!read.meas.e1Skip && !read.meas.cutSkip && !read.meas.fadeNormalised && !read.meas.flashBridge &&
-				!read.meas.temporalSeed && !read.meas.tinyMoverRoi, "the parser reads exactly the two measurement switches the page set");
+				!read.meas.temporalSeed && !read.meas.tinyMoverRoi, "the parser reads the two measurement switches the page set, plus camera_meas_model_global (on by default)");
 			require(read.use.dejudder && read.use.grain && !read.use.detail && !read.use.dither && !read.use.deband && !read.use.filler,
 				"the parser reads exactly the two consumers the page set");
 			require(read.problems.empty() && read.unknownKeys.empty(), "the parser finds nothing invalid or unknown in the saved section");
