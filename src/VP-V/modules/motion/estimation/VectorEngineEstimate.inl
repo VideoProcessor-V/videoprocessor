@@ -338,6 +338,7 @@ bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(const Dejudder::Planes& 
 		dejudder->SetExternalFlow(std::move(flow));
 		vectorEngine.P2().Prune(aSequence);
 	}
+	bool gapSeedHanded = false;   // a valid seed was given to the matcher: counted "seeded" only if its D1 actually started from it (SearchSeedUsed)
 	if (!motionEngineWarming && bSequence > aSequence + 1)
 	{
 		// A fill pair across a gap (hiccup repair): start D1 from the last valid shared pair when the state moved only for this gap; else the
@@ -347,12 +348,13 @@ bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(const Dejudder::Planes& 
 			motionValidity.LastCause() == MotionValidity::Cause::Gap);
 		if (seed.valid)
 		{
-			dejudder->SetSearchSeed(seed.global);
-			++vectorEngine.motionGapSeeded;
+			dejudder->SetSearchSeed(seed.global);   // forwarded to the lowRes inner by the matcher, like the pair computed ahead
+			gapSeedHanded = true;
 		}
 		else
 			++vectorEngine.motionGapUnseeded;
 	}
+	SyncFallback(vectorEstimate.SnapshotLeaseDecision(GetTickCount64()));   // SK-MV: a lost snapshot lease is shown while recent
 	dejudder->SetFieldSource(&vectorEstimate);   // SK-MV pass-through (TEMPORARY until P5c): Field/FrameTrust/SubField read the shared view
 	dejudderLiveFieldFrom = 0;   // the live outputs are being replaced
 	motionSegment.Retract(VpMotion::Direction::Forward);
@@ -364,6 +366,14 @@ bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(const Dejudder::Planes& 
 		!motionEngineWarming, *dejudder, [&]() { return dejudder->Estimate(sa, sb, maskSlot, adaptiveGrainMapWanted); },
 		[this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
 	dejudder->ClearSearchSeed();
+	if (gapSeedHanded)
+	{
+		// Counted from what happened, not from what was handed over: an engine global (or the camera model) wins over the seed, and a failed estimate used none.
+		if (motionEstimated && dejudder->SearchSeedUsed())
+			++vectorEngine.motionGapSeeded;
+		else
+			++vectorEngine.motionGapUnseeded;
+	}
 	passTimerHook.AddGpuGroups("motion: ", dejudder->TakePassGpuMs());
 	if (!motionEstimated)
 	{
@@ -378,7 +388,7 @@ bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(const Dejudder::Planes& 
 	dejudderLiveFieldFrom = aSequence;
 	if (pipelineSlots.Runs(PipelineSlots::Id::MotionVectorDelivery))
 		motionSegment.Publish(VpMotion::Direction::Forward, aSequence, bSequence,
-		MotionShadowField{ aSequence, bSequence, dejudder->Field(), dejudder->FrameTrust(), dejudder->SubField(), dejudder->Camera() },   // SK-MV: P3 (+P2/P2m by the source) published with its textures
+		MotionShadowField{ aSequence, bSequence, dejudder->Field(), dejudder->FrameTrust(), dejudder->SubField(), dejudder->Camera(), dejudder->GrainError() },   // SK-MV: P3 (+P2/P2m by the source) published with its textures
 		dejudder->ExternalFlowUsed() ? VpMotion::Source::EngineAhead : VpMotion::Source::Matcher,   // SK-MV: no render-time engine (EngineAtRender is unreachable)
 		motionShadowEpoch, 0, bSequence != aSequence + 1);
 	if (motionEngineWarming)

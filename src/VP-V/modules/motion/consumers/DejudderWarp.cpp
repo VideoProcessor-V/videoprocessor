@@ -15,6 +15,7 @@
 #include <libplacebo/d3d11.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -3087,8 +3088,20 @@ if (li == 0) {
 		return true;
 	}
 
+	namespace
+	{
+		// SK-MV pass-through: snapshot lease generations are unique across matcher instances (a recreated matcher can never match a
+		// generation a source captured from its predecessor). Render thread; atomic for safety only.
+		uint64_t NextSnapshotGeneration()
+		{
+			static std::atomic<uint64_t> counter{ 0 };
+			return ++counter;
+		}
+	}
+
 	bool MotionWarp::SnapshotForWarp()
 	{
+		snapGeneration = 0;   // the copies are being replaced: any lease on the previous snapshot is lost from here
 		snapSubValid = false;
 		if (!estimated || !field || !frameTrust)
 		{
@@ -3126,6 +3139,16 @@ if (li == 0) {
 			if (PixelOwnVectors() && !copy(vectorOk, &snapVectorOk))
 				return false;
 			snapMaskValid = true;
+		}
+		// SK-MV pass-through: the copies are complete. A new lease generation; a bound source captures the shared view of the snapshot.
+		snapGeneration = NextSnapshotGeneration();
+		if (fieldSource)
+		{
+			IFieldSource::Set copies;
+			copies.field = snapField;
+			copies.frameTrust = snapTrust;
+			copies.subField = snapSubValid ? snapSub : nullptr;
+			fieldSource->CaptureSnapshot(copies, snapGeneration);
 		}
 		return true;
 	}
@@ -3277,19 +3300,20 @@ if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) {
 
 	pl_tex MotionWarp::LookAheadTrust()
 	{
-		if (!settings.motionRolloff || !snapTrust || !frameTrust || !estimated)
-			return snapTrust;
-		pl_tex_params params = snapTrust->params;
+		const pl_tex snap = SnapFrameTrust();   // SK-MV pass-through: the snapshot trust through the same lease as the renderer's own read
+		if (!settings.motionRolloff || !snap || !frameTrust || !estimated)
+			return snap;
+		pl_tex_params params = snap->params;
 		params.sampleable = true;
 		params.storable = true;
 		params.host_readable = settings.hostReadable && (params.format->caps & PL_FMT_CAP_HOST_READABLE);
 		if (!pl_tex_recreate(gpu, &aheadTrust, &params))
-			return snapTrust;
+			return snap;
 		const float minShare = settings.minTrustedShare;
 		const pl_shader_var v[1] = { { pl_var_float("min_share"), &minShare, true } };
-		const pl_shader_desc d[3] = { Sampled("snap", snapTrust, false), Sampled("next_trust", frameTrust, false), Storage("dst", aheadTrust) };
+		const pl_shader_desc d[3] = { Sampled("snap", snap, false), Sampled("next_trust", frameTrust, false), Storage("dst", aheadTrust) };
 		return Dispatch("VideoProcessor de-judder: the roll-off ahead (Q7)", nullptr, LOOKAHEAD_TRUST_BODY, d, 3, v, 1, 1, 1, 1) ?
-			aheadTrust : snapTrust;
+			aheadTrust : snap;
 	}
 
 	bool MotionWarp::CopyPair(pl_tex src0, pl_tex dst0, pl_tex src1, pl_tex dst1)
@@ -3444,11 +3468,20 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		// Plan 19 phase 2: the camera guidance belongs to the instance that searches (its pixels are half ours).
 		inner->SetCameraGuidance(cameraGuidance);
 		inner->cgInputScale = cgInputScale * 0.5f;
+		// SK-MV hiccup gap seed: like the pair computed ahead, it belongs to the instance that searches. The shared pair's whole-frame motion
+		// was handed to that instance in its own input pixels (the same space as an engine global seed), so it is forwarded as given. The
+		// outer's "used" answer is the inner's: the host counts "seeded" from SearchSeedUsed().
+		if (searchSeedValid)
+		{
+			inner->SetSearchSeed(searchSeed);
+			searchSeedValid = false;
+		}
 		if (!inner->Estimate(la, lb, -1, false))
 		{
 			error = "lowRes: " + inner->LastError();
 			return false;
 		}
+		searchSeedUsed = inner->SearchSeedUsed();
 		auto up = [&](pl_tex src, pl_tex dst) -> bool
 		{
 			const pl_shader_desc d[2] = { Sampled("src", src, false), Storage("dst", dst) };
@@ -3732,6 +3765,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		}
 		grainErrorValid = false;
 		fillReady = false;
+		searchSeedUsed = false;   // SK-MV gap seed: set again below only by the instance that searched with it (an early return reads false)
 		// Hunt 2 04 M1 (motion_history_fixes): the temporal state is the last estimated
 		// pair's; a pair whose A is not that pair's B (a pair in between was never
 		// estimated) starts it over - as ForgetHistory, the fade state kept. Before
