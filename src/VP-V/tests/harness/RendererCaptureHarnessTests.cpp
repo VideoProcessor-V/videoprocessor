@@ -7053,6 +7053,89 @@ namespace Tests
 					++n;
 			return n;
 		}
+		// W2-C1 A/B regression (owner 05:40, measurement only, not for landing): the reuse-only consumers with the
+		// motion engine present (a de-judder starter on film) and absent (optical_flow off, starters off), the same
+		// still picture, 1080 and 4K. (1) The source-resolution monitor: its input digests, its status line and its
+		// auto/re-base lines are the same in both runs. (2) Detail pulse stabilise runs without the engine (no matcher
+		// created, no inactive/not-applied/failed line); the capture hashes of pulse off, pulse on without the engine
+		// and pulse on with it are logged (a still picture: zero motion, so the field changes nothing).
+		static std::set<std::string> SourceLines(const RunResult& r)
+		{
+			std::set<std::string> found;
+			for (const std::string& line : r.log)
+				for (const char* key : { "Source resolution auto:", "Re-base:", "Source resolution input digest: " })
+				{
+					const size_t at = line.find(key);
+					if (at != std::string::npos) found.insert(line.substr(at));
+				}
+			return found;
+		}
+		BEGIN_TEST_METHOD_ATTRIBUTE(C1AbReuseOnlyWithAndWithoutTheEngine)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(C1AbReuseOnlyWithAndWithoutTheEngine)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("C1AbReuseOnlyWithAndWithoutTheEngine")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			const std::string engineOn = "dejudder_strength: 0.25\ninterpolation: off\ninterpolation_fill_gaps: on\n";
+			const std::string engineOff = "optical_flow: off\ndejudder_strength: 0\ninterpolation: off\ninterpolation_fill_gaps: off\n";
+			const std::string common = "source_resolution: auto\n[vprenderer.Default]\ndithering: off\ndeband: off\n";
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-c1-ab";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			const int sizes[2][2] = { { 1920, 1080 }, { 3840, 2160 } };
+			for (const auto& size : sizes)
+			{
+				g_harnessWidth = size[0];
+				g_harnessHeight = size[1];
+				FramePlan plan;
+				plan.captureAtSeconds = 2.5;
+				plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
+				// Warm-up (shader cache) with both stages' shaders, untimed and unasserted.
+				Run(VideoFrameEncoding::V210, "gpu", 4.0, true, engineOn + "detail_pulse_stabilise: on\n" + common, false, &plan);
+				SetEnvironmentVariableW(L"VP_TEST_SOURCE_MONITOR_DIGEST", L"1");
+				SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+				const RunResult on = Run(VideoFrameEncoding::V210, "gpu", 5.0, true, engineOn + "detail_pulse_stabilise: on\n" + common, false, &plan);
+				const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 5.0, true, engineOff + "detail_pulse_stabilise: on\n" + common, false, &plan);
+				const RunResult offNoPulse = Run(VideoFrameEncoding::V210, "gpu", 5.0, true, engineOff + "detail_pulse_stabilise: off\n" + common, false, &plan);
+				SetEnvironmentVariableW(L"VP_TEST_SOURCE_MONITOR_DIGEST", nullptr);
+				SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+				auto hashOf = [](const RunResult& r) {
+					if (r.captureMetadata.empty()) return std::string("(no capture)");
+					std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+					std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+					const size_t k = text.find("\"raw_r10_sha256\": \"");
+					return k == std::string::npos ? std::string("(no hash)") : text.substr(k + 19, 16);
+				};
+				const std::set<std::string> onLines = SourceLines(on), offLines = SourceLines(off);
+				int digestsOn = 0, digestsOff = 0, rebaseOn = 0, rebaseOff = 0, autoOn = 0, autoOff = 0;
+				for (const std::string& l : onLines) { digestsOn += l.find("digest") != std::string::npos; rebaseOn += l.find("Re-base:") == 0; autoOn += l.find("Source resolution auto:") == 0; }
+				for (const std::string& l : offLines) { digestsOff += l.find("digest") != std::string::npos; rebaseOff += l.find("Re-base:") == 0; autoOff += l.find("Source resolution auto:") == 0; }
+				for (const std::string& l : onLines) if (!offLines.count(l)) Logger::WriteMessage(("  only with the engine: " + l + "\n").c_str());
+				for (const std::string& l : offLines) if (!onLines.count(l)) Logger::WriteMessage(("  only without the engine: " + l + "\n").c_str());
+				const int createsOn = CountLogged(on, "Motion engine: created"), createsOff = CountLogged(off, "Motion engine: created");
+				const bool pulseOnOff = off.Logged("Detail pulse stabilise: on");
+				const bool pulseBad = off.Logged("Detail pulse stabilise: inactive") || off.Logged("Detail pulse stabilise: not applied") ||
+					off.Logged("Detail pulse stabilise failed");
+				char text[700];
+				snprintf(text, sizeof(text), "C1 A/B %dx%d: source status with the engine [%s] without [%s] same %d; distinct digests %d/%d, "
+					"auto lines %d/%d, re-base lines %d/%d, line sets same %d; Motion engine created %d/%d; detail pulse without the engine: "
+					"on-line %d, inactive/not-applied/failed %d; capture hash pulse off %s, pulse on without the engine %s, with it %s\n",
+					size[0], size[1], on.sourceStatus.c_str(), off.sourceStatus.c_str(), on.sourceStatus == off.sourceStatus ? 1 : 0,
+					digestsOn, digestsOff, autoOn, autoOff, rebaseOn, rebaseOff, onLines == offLines ? 1 : 0, createsOn, createsOff,
+					pulseOnOff ? 1 : 0, pulseBad ? 1 : 0, hashOf(offNoPulse).c_str(), hashOf(off).c_str(), hashOf(on).c_str());
+				Logger::WriteMessage(text);
+				Assert::IsTrue(on.presented && off.presented && offNoPulse.presented, HarnessWide(std::string("presented\n") + text).c_str());
+				Assert::AreEqual(0, createsOff, HarnessWide(std::string("no matcher without a starter\n") + text).c_str());
+				Assert::IsTrue(pulseOnOff && !pulseBad, HarnessWide(std::string("detail pulse runs without the engine\n") + text).c_str());
+				Assert::AreEqual(on.sourceStatus, off.sourceStatus, HarnessWide(std::string("the source monitor's call is the same\n") + text).c_str());
+			}
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(EngineAbsentWithoutAStarterOnTheRenderer)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
