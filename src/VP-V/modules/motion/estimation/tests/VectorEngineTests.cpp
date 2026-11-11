@@ -168,6 +168,7 @@ namespace VectorEngineTest
 			in.slotsRun = true;
 			in.queueAheadCapacity = 4;
 			in.starterEngaged = true;   // W2-C1: a starter runs the engine (reuse-only consumers are served then)
+			in.cameraFitRunning = true; // W2-C1 C1-5: the full engine (the rows below predate it; VectorDemandTests pins the rule)
 			in.wants[static_cast<int>(c)] = true;
 			return in;
 		}
