@@ -169,6 +169,7 @@ failure is counted, logged (first 20, then every 100th) and raised as the fallba
 | `estimation/EngineKeeper.inl` | the keeper | `NoteVramRelease(Pressured() && !engineHeld)` |
 | `estimation/VectorEngineEstimate.inl` | matcher create site; after `vectorEngine.Estimate` | `++matcherCreates`, `NoteVramRelease(false)`, `DeclareStepped(kUserMotionMatcher)` + `MarkActive`; `++matcherEstimates` (not warm-ups) |
 | `consumers/PhaseTimeline.inl` `ReleaseDejudder` (outside the C1 region, noted in Z3) | after `dejudder.reset()` | `VramUsers::Release(this, kUserMotionMatcher)` |
+| `estimation/VectorDemand.h` `DecideWith` (C1-5, VP-V module; no host line) | after the no-starter block | reuse-only consumers served only with the camera fit served (full engine); otherwise `Decision::partial`, `Reason::EnginePartial`; `DeriveEngineStatus` adds `MotionEngineReason::EnginePartial` + `MotionEngineStatus::partial`; `FallbackCatalog::MotionEngine` names them |
 | `LibplaceboVideoRenderer.cpp` Reset / ResetLiveQueue (VPV-HOOK, lane A4 one-liner) | next to `m_pulldownResetRequested.store(true ...)` | `m_pulldownAcquiring.store(false, relaxed)`: no stale acquiring cadence keeps the de-judder standing across a reset |
 
 ## 8. Open items (audit of bff1c35e..d8605823, not fixed by decision)

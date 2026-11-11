@@ -269,14 +269,12 @@ namespace VpMotion
 		motionOpticalFlow = facts.opticalFlow;   // this frame's setting (PlanProducer refreshes it too)
 		motionCameraGated = cameraWanted && (!motionOpticalFlow ||
 			(motionProducerStartRetry.Recovering() && now < motionProducerStartRetry.RetryAtMs()));
+		VectorDemand::Input merged = input;
+		// W2-C1 C1-5: the full engine needs the camera fit running: the engine's own gated read (wanted and not gated).
+		merged.cameraFitRunning = input.cameraFitRunning || (cameraWanted && !motionCameraGated);
 		if ((cameraWanted && !input.wants[cameraFit]) || (motionCameraGated && input.wants[cameraFit]))
-		{
-			VectorDemand::Input merged = input;   // the camera fit asked for the field: one more consumer of the same decision
-			merged.wants[cameraFit] = !motionCameraGated;
-			vectorDemand = VectorDemand::Decide(merged);
-		}
-		else
-			vectorDemand = VectorDemand::Decide(input);
+			merged.wants[cameraFit] = !motionCameraGated;   // the camera fit asked for the field: one more consumer of the same decision
+		vectorDemand = VectorDemand::Decide(merged);
 		// W2-C1: refused starts are counted, and the engine state is derived from this decision.
 		for (int i = 0; i < VectorDemand::kConsumerCount; ++i)
 			if ((vectorDemand.refused & (1u << i)) != 0)

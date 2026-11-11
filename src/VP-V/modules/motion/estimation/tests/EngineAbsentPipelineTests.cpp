@@ -261,7 +261,11 @@ namespace EngineAbsentPipelineTest
 			Assert::AreEqual(0ull, static_cast<unsigned long long>(r.work.producerPairs), L"producerPairs");
 			Assert::AreEqual(1ull, static_cast<unsigned long long>(r.matcher.creates), L"one matcher, kept (no churn)");
 			Assert::IsTrue(r.matcher.estimates >= 590, L"the matcher estimates (nearly) every frame");
-			Assert::IsFalse(Entry(r, "motion engine").engaged, L"optical flow off is deliberate: the entry is released");
+			// WAIVER-C1-07 (requested 07:30; W2-C1 C1-5, owner 2026-11-11 06:35): +1 engaged entry. Optical flow off is still deliberate for
+			// the starters, but the reuse-only consumers now go without vectors (engine partial: the camera fit is gated with optical flow
+			// off) and are named by design, so the entry is engaged with the partial text instead of released.
+			Assert::IsTrue(Entry(r, "motion engine").engaged, L"engine partial: the reuse-only consumers are named");
+			Assert::IsTrue(Contains(Entry(r, "motion engine").reason, "engine partial (the camera fit does not run)"), W(Entry(r, "motion engine").reason).c_str());
 			Assert::IsTrue(r.decision.refused == 0, L"a starter runs: no refused start at the end");
 		}
 

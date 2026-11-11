@@ -247,15 +247,27 @@ namespace FallbackCatalog
 	{
 		using R = VectorDemand::MotionEngineReason;
 		const unsigned deliberate = 1u << static_cast<int>(R::OpticalFlowOff);
-		if (st.state == VectorDemand::MotionEngineState::On || st.affected == 0 ||
-			(st.state == VectorDemand::MotionEngineState::Degraded && (st.reasons & ~deliberate) == 0))
+		// W2-C1 C1-5: an engine running without the camera fit (EnginePartial) keeps its state for the starters; the reuse-only consumers
+		// it leaves without vectors (st.partial) are named on their own, even while the state alone would release the entry.
+		const unsigned partialBit = 1u << static_cast<int>(R::EnginePartial);
+		const unsigned partial = st.Has(R::EnginePartial) ? st.partial : 0u;
+		const unsigned rest = st.affected & ~partial;
+		const bool restReleased = st.state == VectorDemand::MotionEngineState::On ||
+			(partial == 0 && st.affected == 0) ||
+			(st.state == VectorDemand::MotionEngineState::Degraded && (st.reasons & ~(deliberate | partialBit)) == 0);
+		if (partial == 0 && restReleased)
 			return Released("motion engine");
-		std::string why = VectorDemand::ReasonWords(st.reason);
+		std::string head = std::string("motion engine ") + VectorDemand::StateWord(st.state) + ": ";
+		const std::string partialText = std::string(VectorDemand::ReasonWords(R::EnginePartial)) + "; " + VectorDemand::NamesOf(partial) +
+			" take their non-motion path";
+		if (restReleased)
+			return Engaged("motion engine", head + partialText);
+		std::string why = st.reason == R::EnginePartial ? std::string() : std::string(VectorDemand::ReasonWords(st.reason));
 		for (int i = 0; i < VectorDemand::kMotionEngineReasonCount; ++i)
 		{
 			const R r = static_cast<R>(i);
-			if (r != st.reason && st.Has(r) && r != R::None)
-				why += std::string(", ") + VectorDemand::ReasonWords(r);
+			if (r != st.reason && st.Has(r) && r != R::None && r != R::EnginePartial)
+				why += (why.empty() ? std::string() : std::string(", ")) + VectorDemand::ReasonWords(r);
 		}
 		const bool off = st.state == VectorDemand::MotionEngineState::Off;
 		// Degraded: what the served consumers get instead. Without optical-flow pairs (the producer did not start or recovers) they
@@ -266,8 +278,12 @@ namespace FallbackCatalog
 			: st.Has(R::LowLatency) ? " use only the frames already queued (low latency)"
 			: st.Has(R::Resync) ? " take their non-motion path until the next valid pair"
 			: " use the block searches without optical-flow pairs";
-		return Engaged("motion engine", std::string("motion engine ") + VectorDemand::StateWord(st.state) + ": " + why + "; " +
-			VectorDemand::NamesOf(st.affected) + instead);
+		// C1-5: a degraded engine whose only affected consumers are the partial ones names its starters (they read the block searches).
+		const unsigned names = rest != 0 ? rest : st.starters;
+		std::string text = head + why + "; " + VectorDemand::NamesOf(names) + instead;
+		if (partial != 0)
+			text += "; " + partialText;
+		return Engaged("motion engine", text);
 	}
 
 	// W2-C1: the entry synced every frame, rebuilt only when what it says changes (state, reasons, leading reason, affected).
@@ -275,13 +291,16 @@ namespace FallbackCatalog
 	{
 		const Decision& For(const VectorDemand::MotionEngineStatus& st)
 		{
-			if (!valid || st.state != state || st.reason != reason || st.reasons != reasons || st.affected != affected)
+			if (!valid || st.state != state || st.reason != reason || st.reasons != reasons || st.affected != affected ||
+				st.partial != partial || st.starters != starters)
 			{
 				decision = MotionEngine(st);
 				state = st.state;
 				reason = st.reason;
 				reasons = st.reasons;
 				affected = st.affected;
+				partial = st.partial;
+				starters = st.starters;
 				valid = true;
 			}
 			return decision;
@@ -289,7 +308,7 @@ namespace FallbackCatalog
 		Decision decision;
 		VectorDemand::MotionEngineState state = VectorDemand::MotionEngineState::Off;
 		VectorDemand::MotionEngineReason reason = VectorDemand::MotionEngineReason::None;
-		unsigned reasons = 0, affected = 0;
+		unsigned reasons = 0, affected = 0, partial = 0, starters = 0;
 		bool valid = false;
 	};
 
