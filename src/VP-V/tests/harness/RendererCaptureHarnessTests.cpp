@@ -1784,7 +1784,11 @@ namespace Tests
 			// registered by the owner (testCase is "<case name> vs bill"); the list is empty on purpose.
 			// Never add an entry without that id.
 			struct AllowedMismatch { const char* testCase; const char* divergenceId; const char* reason; };
-			static const std::array<AllowedMismatch, 0> kRegisteredFixes = {};
+			// DIV-ORIG-01: OWNER-APPROVED 2026-11-11 16:30 (decision log refs\owner-decisions-2026-11-07.md),
+			// TEMPORARY: must be removed when Original == Bill again (rule 29 addendum 4).
+			static const std::array<AllowedMismatch, 2> kRegisteredFixes = { {
+				{ "v210 59.94 vs bill", "DIV-ORIG-01", "pre-existing Original vs Bill a591ad3b5 divergence, cause unknown, OPEN" },
+				{ "v210 23.976 vs bill", "DIV-ORIG-01", "pre-existing Original vs Bill a591ad3b5 divergence, cause unknown, OPEN" } } };
 			auto allowed = [&](const std::string& testCase) {
 				for (const AllowedMismatch& f : kRegisteredFixes)
 					if (testCase == f.testCase) return true;
