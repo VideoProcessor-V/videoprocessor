@@ -5223,8 +5223,8 @@ struct LibplaceboVideoRenderer::Impl
 	IDXGISwapChain* dejudderOutputSwapchain = nullptr;   // identity only, not owned
 	IDXGISwapChain* dejudderOutputFailedSwapchain = nullptr;   // GetContainingOutput failed (identity only)
 	VpDiagnostics::HoldLog dejudderHoldLog;   // "De-judder: hold" lines (WP-17 adapter)
-	// (P6 rest: the extras' present ids, the main presents' refreshes and their swapchain
-	// moved to the Presenter, aliased below it.)
+	// (P6 rest: the extras' present ids, the main presents' refreshes and their swapchain   // VPV-HOOK
+	// moved to the Presenter, aliased below it.)   // VPV-HOOK
 
 	// Render-ahead (docs/VP-render-ahead-design.md, render_ahead): A's extras planned from
 	// the film clock (RenderAhead::PlanFrame) and queued straight after A, FIFO
@@ -5232,24 +5232,24 @@ struct LibplaceboVideoRenderer::Impl
 	// lands (closed loop on DXGI's statistics, open loop without), the gate budgets per
 	// source period (dejudder_gate period) with the ladder and its hysteresis.
 	// Render-loop thread.
-	// VPV-HOOK M2 P6-4: the state lives in the Presenter (VP-V/modules/output/presentation/
-	// RenderAheadPolicy.h); one alias per member until P6 rest moves the present clusters.
-	RenderAhead::Presenter renderAheadPresenter;
-	// P6 rest S3: the present bookkeeping the de-judder extension reads (Presenter).
-	std::deque<uint32_t>& dejudderExtraIds = renderAheadPresenter.extraIds;
-	std::deque<std::pair<uint32_t, uint32_t>>& dejudderMainRefresh = renderAheadPresenter.mainRefresh;
-	const void*& dejudderIdsSwapchain = renderAheadPresenter.idsSwapchain;   // identity only, not owned
-	RenderAhead::Schedule& renderAheadSchedule = renderAheadPresenter.schedule;
-	RenderAhead::Gate& renderAheadGate = renderAheadPresenter.gate;
-	RenderAhead::CostWindow& renderAheadNewFrameCost = renderAheadPresenter.newFrameCost;
-	RenderAhead::KnownCost& renderAheadExtraCostOwn = renderAheadPresenter.extraCostOwn;
-	RenderAhead::KnownCost& renderAheadExtraCostExternal = renderAheadPresenter.extraCostExternal;
-	RenderAhead::KnownCost& renderAheadEstimateCost = renderAheadPresenter.estimateCost;
-	std::deque<std::pair<unsigned long long, bool>>& renderAheadExtraTimerModes = renderAheadPresenter.extraTimerModes;
-	RenderAhead::GateEpoch& renderAheadEpoch = renderAheadPresenter.epoch;
-	RenderAhead::SustainedLateness& renderAheadDriftLateness = renderAheadPresenter.driftLateness;
-	RenderAhead::CreditLatch& renderAheadCredit = renderAheadPresenter.credit;
-	RenderAhead::ChainDepth& renderAheadChainDepth = renderAheadPresenter.chainDepth;
+	// VPV-HOOK M2 P6-4: the state lives in the Presenter (VP-V/modules/output/presentation/   // VPV-HOOK
+	// RenderAheadPolicy.h); one alias per member until P6 rest moves the present clusters.   // VPV-HOOK
+	RenderAhead::Presenter renderAheadPresenter;   // VPV-HOOK
+	// P6 rest S3: the present bookkeeping the de-judder extension reads (Presenter).   // VPV-HOOK
+	std::deque<uint32_t>& dejudderExtraIds = renderAheadPresenter.extraIds;   // VPV-HOOK
+	std::deque<std::pair<uint32_t, uint32_t>>& dejudderMainRefresh = renderAheadPresenter.mainRefresh;   // VPV-HOOK
+	const void*& dejudderIdsSwapchain = renderAheadPresenter.idsSwapchain;   // identity only, not owned   // VPV-HOOK
+	RenderAhead::Schedule& renderAheadSchedule = renderAheadPresenter.schedule;   // VPV-HOOK
+	RenderAhead::Gate& renderAheadGate = renderAheadPresenter.gate;   // VPV-HOOK
+	RenderAhead::CostWindow& renderAheadNewFrameCost = renderAheadPresenter.newFrameCost;   // VPV-HOOK
+	RenderAhead::KnownCost& renderAheadExtraCostOwn = renderAheadPresenter.extraCostOwn;   // VPV-HOOK
+	RenderAhead::KnownCost& renderAheadExtraCostExternal = renderAheadPresenter.extraCostExternal;   // VPV-HOOK
+	RenderAhead::KnownCost& renderAheadEstimateCost = renderAheadPresenter.estimateCost;   // VPV-HOOK
+	std::deque<std::pair<unsigned long long, bool>>& renderAheadExtraTimerModes = renderAheadPresenter.extraTimerModes;   // VPV-HOOK
+	RenderAhead::GateEpoch& renderAheadEpoch = renderAheadPresenter.epoch;   // VPV-HOOK
+	RenderAhead::SustainedLateness& renderAheadDriftLateness = renderAheadPresenter.driftLateness;   // VPV-HOOK
+	RenderAhead::CreditLatch& renderAheadCredit = renderAheadPresenter.credit;   // VPV-HOOK
+	RenderAhead::ChainDepth& renderAheadChainDepth = renderAheadPresenter.chainDepth;   // VPV-HOOK
 	// PresentationOwner (owner decision 2): the swapchain frames the delay budget counts, written where
 	// the device / VP-owned chain latency is set, read by the queue-hold planner (another thread).
 	std::atomic<int> delaySwapchainFrames{ DelayBudget::kSwapchainFrames };
@@ -5258,46 +5258,46 @@ struct LibplaceboVideoRenderer::Impl
 	AlphaD3D11FrameGpuTimer renderAheadExtraTimer, renderAheadEstimateTimer;   // X and E on the GPU
 	bool renderAheadTimersReady = false;
 	unsigned long long renderAheadTimerOrdinal = 0, renderAheadTimerSerial = 0;
-	bool& renderAheadCommitted = renderAheadPresenter.committed;
-	bool& renderAheadL1 = renderAheadPresenter.l1;
-	int& renderAheadMainInterval = renderAheadPresenter.mainInterval;
-	uint32_t& renderAheadExpectedPresent = renderAheadPresenter.expectedPresent;
-	double& renderAheadLead = renderAheadPresenter.lead;
-	double& renderAheadTargetLeadMs = renderAheadPresenter.targetLeadMs;
-	std::atomic<double>& renderAheadEstimatedLeadMs = renderAheadPresenter.estimatedLeadMs;
-	std::atomic<size_t>& renderAheadCreditFrames = renderAheadPresenter.creditFrames;
-	unsigned long long& renderAheadFrames = renderAheadPresenter.frames;
-	unsigned long long& renderAheadRestarts = renderAheadPresenter.restarts;
-	unsigned long long& renderAheadLate = renderAheadPresenter.late;
-	unsigned long long& renderAheadDropped = renderAheadPresenter.dropped;
-	unsigned long long& renderAheadHeld = renderAheadPresenter.held;
-	unsigned long long& renderAheadIntervalPresents = renderAheadPresenter.intervalPresents;
+	bool& renderAheadCommitted = renderAheadPresenter.committed;   // VPV-HOOK
+	bool& renderAheadL1 = renderAheadPresenter.l1;   // VPV-HOOK
+	int& renderAheadMainInterval = renderAheadPresenter.mainInterval;   // VPV-HOOK
+	uint32_t& renderAheadExpectedPresent = renderAheadPresenter.expectedPresent;   // VPV-HOOK
+	double& renderAheadLead = renderAheadPresenter.lead;   // VPV-HOOK
+	double& renderAheadTargetLeadMs = renderAheadPresenter.targetLeadMs;   // VPV-HOOK
+	std::atomic<double>& renderAheadEstimatedLeadMs = renderAheadPresenter.estimatedLeadMs;   // VPV-HOOK
+	std::atomic<size_t>& renderAheadCreditFrames = renderAheadPresenter.creditFrames;   // VPV-HOOK
+	unsigned long long& renderAheadFrames = renderAheadPresenter.frames;   // VPV-HOOK
+	unsigned long long& renderAheadRestarts = renderAheadPresenter.restarts;   // VPV-HOOK
+	unsigned long long& renderAheadLate = renderAheadPresenter.late;   // VPV-HOOK
+	unsigned long long& renderAheadDropped = renderAheadPresenter.dropped;   // VPV-HOOK
+	unsigned long long& renderAheadHeld = renderAheadPresenter.held;   // VPV-HOOK
+	unsigned long long& renderAheadIntervalPresents = renderAheadPresenter.intervalPresents;   // VPV-HOOK
 	ULONGLONG renderAheadLogTick = 0;
 	// Diagnostics (render-ahead follow-up 2026-10-17): each planned present's SyncInterval
 	// and, from the statistics, shown - planned in refreshes per kind (interval 1 or a
 	// present after holds): whether the presentation honours queued holds.
-	std::deque<std::pair<uint32_t, int>>& renderAheadPresentIntervals = renderAheadPresenter.presentIntervals;
-	int& renderAheadLastMainInterval = renderAheadPresenter.lastMainInterval;
-	unsigned long long& renderAheadObservedSeen = renderAheadPresenter.observedSeen;
-	double (&renderAheadShownError)[2] = renderAheadPresenter.shownError;
-	unsigned long long (&renderAheadShownCount)[2] = renderAheadPresenter.shownCount;
-	unsigned long long (&renderAheadShownOnTime)[2] = renderAheadPresenter.shownOnTime;
+	std::deque<std::pair<uint32_t, int>>& renderAheadPresentIntervals = renderAheadPresenter.presentIntervals;   // VPV-HOOK
+	int& renderAheadLastMainInterval = renderAheadPresenter.lastMainInterval;   // VPV-HOOK
+	unsigned long long& renderAheadObservedSeen = renderAheadPresenter.observedSeen;   // VPV-HOOK
+	double (&renderAheadShownError)[2] = renderAheadPresenter.shownError;   // VPV-HOOK
+	unsigned long long (&renderAheadShownCount)[2] = renderAheadPresenter.shownCount;   // VPV-HOOK
+	unsigned long long (&renderAheadShownOnTime)[2] = renderAheadPresenter.shownOnTime;   // VPV-HOOK
 	bool renderAheadSwapchainLogged = false;
 	// Render-ahead without DXGI frame statistics (follow-up 2026-10-17): the display
 	// rate the extras plan with (OpenLoopDisplayRate), the system candidates (re-read
 	// every 2 s), the last-resort vblank cadence, and lateness seen by QPC (no
 	// statistics to say when a present was shown). Render-loop thread.
-	OpenLoopDisplayRate::Choice& dejudderDisplayRate = renderAheadPresenter.displayRate;
+	OpenLoopDisplayRate::Choice& dejudderDisplayRate = renderAheadPresenter.displayRate;   // VPV-HOOK
 	OpenLoopDisplayRate::Choice dejudderDisplayRateLogged;
 	ULONGLONG openLoopCandidatesTick = 0, openLoopCadenceTick = 0;
 	double openLoopDisplayConfigHz = 0.0, openLoopModeIntegerHz = 0.0;
 	OpenLoopDisplayRate::VBlankCadence openLoopCadence;
 	OpenLoopDisplayRate::VBlankGridRate openLoopGridRate;   // the real refresh from DWM's vblanks (hunt 2 05 M5)
 	bool openLoopGridRateLogged = false;
-	unsigned long long& renderAheadOpenLoopFrames = renderAheadPresenter.openLoopFrames;
-	unsigned long long& renderAheadLateByPresent = renderAheadPresenter.lateByPresent;
-	unsigned long long& renderAheadFlushReanchors = renderAheadPresenter.flushReanchors;
-	bool& renderAheadOpenLoopLate = renderAheadPresenter.openLoopLate;
+	unsigned long long& renderAheadOpenLoopFrames = renderAheadPresenter.openLoopFrames;   // VPV-HOOK
+	unsigned long long& renderAheadLateByPresent = renderAheadPresenter.lateByPresent;   // VPV-HOOK
+	unsigned long long& renderAheadFlushReanchors = renderAheadPresenter.flushReanchors;   // VPV-HOOK
+	bool& renderAheadOpenLoopLate = renderAheadPresenter.openLoopLate;   // VPV-HOOK
 	// Report-a-problem (DiagnosticHistory, 2026-10-17): render-loop thread only.
 	uint32_t diagRendererGeneration = 0;     // the renderer generation (set by the owner)
 	uint64_t diagExtrasCounter = 0;          // capture counter of the frame whose extras run
@@ -5439,7 +5439,7 @@ struct LibplaceboVideoRenderer::Impl
 
 	static double RenderAheadNow()
 	{
-		return RenderAhead::Presenter::Now();
+		return RenderAhead::Presenter::Now();   // VPV-HOOK
 	}
 
 	// The extras' and the estimate ahead's GPU times (resolved late, never flushing).
@@ -5447,12 +5447,12 @@ struct LibplaceboVideoRenderer::Impl
 	{
 		if (!renderAheadTimersReady || !renderTimingContext)
 			return;
-		renderAheadPresenter.ResolveTimers(renderAheadExtraTimer, renderAheadEstimateTimer, renderTimingContext.p,
-			RenderAheadNow(), dejudderExtraStats.ditherLastExternal);   // P6 rest S1
+		renderAheadPresenter.ResolveTimers(renderAheadExtraTimer, renderAheadEstimateTimer, renderTimingContext.p,   // VPV-HOOK
+			RenderAheadNow(), dejudderExtraStats.ditherLastExternal);   // P6 rest S1   // VPV-HOOK
 	}
 
-	// (P6 rest S1: the vector mode each extra's GPU timer ran with is the Presenter's,
-	// TakeExtraTimerMode / NoteExtraTimerMode.)
+	// (P6 rest S1: the vector mode each extra's GPU timer ran with is the Presenter's,   // VPV-HOOK
+	// TakeExtraTimerMode / NoteExtraTimerMode.)   // VPV-HOOK
 
 	// The gate per source period (dejudder_gate period): p95 costs over 5 s, the
 	// average and single-frame budgets, the ladder one step at a time (logged).
@@ -6405,14 +6405,14 @@ struct LibplaceboVideoRenderer::Impl
 	// r6 fix 4: render-ahead only inside the fixed delay budget (RenderAhead::FitDelayBudget).
 	// render_ahead on but its lead not given back by the queue: off for this source (the plain
 	// per-refresh path, exactly as render_ahead off), listed under "Fallbacks engaged".
-	bool& renderAheadBudgetVeto = renderAheadPresenter.budgetVeto;   // P6 rest S1 (Presenter)
-	size_t& renderAheadBudgetCredit = renderAheadPresenter.budgetCredit;
-	bool RenderAheadActive() const { return renderAheadPresenter.Active(activeSettings.renderAhead); }
+	bool& renderAheadBudgetVeto = renderAheadPresenter.budgetVeto;   // P6 rest S1 (Presenter)   // VPV-HOOK
+	size_t& renderAheadBudgetCredit = renderAheadPresenter.budgetCredit;   // VPV-HOOK
+	bool RenderAheadActive() const { return renderAheadPresenter.Active(activeSettings.renderAhead); }   // VPV-HOOK
 	void UpdateRenderAheadBudget(double captureRateHz)
 	{
 		if (!activeSettings.renderAhead)
 		{
-			renderAheadPresenter.ClearBudget();
+			renderAheadPresenter.ClearBudget();   // VPV-HOOK
 			ReleaseFallback("render-ahead");
 			return;
 		}
@@ -6424,16 +6424,16 @@ struct LibplaceboVideoRenderer::Impl
 		const size_t queueFrames = earlyUploadQueueTarget.load(std::memory_order_acquire);
 		const RenderAhead::BudgetDecision d = RenderAhead::FitDelayBudget(1.0 / captureRateHz, 1.0 / displayHz,
 			queueFrames, activeSettings.renderAheadQueueCredit);
-		const RenderAhead::PresenterBudgetChange budget = renderAheadPresenter.UpdateBudget(d);   // P6 rest S1
-		const bool veto = budget.veto;
-		if (budget.changed)
+		const RenderAhead::PresenterBudgetChange budget = renderAheadPresenter.UpdateBudget(d);   // P6 rest S1   // VPV-HOOK
+		const bool veto = budget.veto;   // VPV-HOOK
+		if (budget.changed)   // VPV-HOOK
 		{
 			DebugLog::Log("Render-ahead: %s - lead %.1f ms, queue %zu frames (%.1f ms budget), with render-ahead %.1f ms, "
 				"credit %zu frames (%s)", veto ? "OFF, outside the delay budget" : "on, inside the delay budget",
 				d.leadMs, queueFrames, d.budgetMs, d.totalMs, d.creditFrames, d.reason);
-			// Off: the chain breaks and the credit returns at once; on: the gate starts again
-			// (as render_ahead switched on).
-			renderAheadPresenter.ApplyBudgetVeto(veto, RenderAheadNow());
+			// Off: the chain breaks and the credit returns at once; on: the gate starts again   // VPV-HOOK
+			// (as render_ahead switched on).   // VPV-HOOK
+			renderAheadPresenter.ApplyBudgetVeto(veto, RenderAheadNow());   // VPV-HOOK
 		}
 		if (veto)
 		{
@@ -7253,7 +7253,7 @@ struct LibplaceboVideoRenderer::Impl
 				if (outputMerger) { outputMerger->Release(); outputMerger.reset(); }
 				dejudderOutput.Release();
 				dejudderOutputSwapchain = nullptr;
-				renderAheadPresenter.ClearPresentIds();   // P6 rest S3
+				renderAheadPresenter.ClearPresentIds();   // P6 rest S3   // VPV-HOOK
 				dejudderPredictedVsync = 0.0;
 				if (dejudderReasonChangesNotLogged > 0)
 				{
@@ -15222,7 +15222,7 @@ struct LibplaceboVideoRenderer::Impl
 			return false;
 		}
 		const UINT mainPresentId = presentId;   // A's own present
-		renderAheadPresenter.NoteIdsSwapchain(native.p);   // present ids belong to one swapchain (P6 rest S3)
+		renderAheadPresenter.NoteIdsSwapchain(native.p);   // present ids belong to one swapchain (P6 rest S3)   // VPV-HOOK
 
 		// Phase state: a new queue generation or source rate starts it again.
 		const double ratio = DejudderPolicy::CadenceRatio(f.captureRateHz, displayHz);
@@ -15241,7 +15241,7 @@ struct LibplaceboVideoRenderer::Impl
 			dejudderLoggedFloor = 0.0;
 			dejudderCallLatency = 0.0;
 			dejudderPhaseLogPending = true;
-			renderAheadPresenter.RestartChain();   // render-ahead: a new anchor (P6 rest S4)
+			renderAheadPresenter.RestartChain();   // render-ahead: a new anchor (P6 rest S4)   // VPV-HOOK
 		}
 		dejudderExtraStats.cadenceRatio = ratio;
 		const double callLatency = static_cast<double>(f.mainCallQpc - f.callbackQpc) / qpc;
@@ -15270,7 +15270,7 @@ struct LibplaceboVideoRenderer::Impl
 				ResetRenderAheadGate("new generation, cadence or render_ahead on");
 			else if ((renderAheadResync & (VpIndicator::Bit(VpIndicator::kContinuity) | VpIndicator::Bit(VpIndicator::kTiming))) != 0)
 			{
-				renderAheadPresenter.RestartChain();
+				renderAheadPresenter.RestartChain();   // VPV-HOOK
 				DiagnosticHistory::Global().RecordDecision("ra-reanchor",
 					(renderAheadResync & VpIndicator::Bit(VpIndicator::kContinuity)) != 0 ? "resync: continuity slip" : "resync: timing",
 					static_cast<int64_t>(f.sourceSequence));
@@ -15278,13 +15278,13 @@ struct LibplaceboVideoRenderer::Impl
 			// Presents outside the plan since the last one (a per-refresh timeline frame,
 			// a drift-correction repeat): the chain starts again.
 			if (renderAheadExpectedPresent != 0 && mainPresentId != renderAheadExpectedPresent)
-				renderAheadPresenter.RestartChain();
+				renderAheadPresenter.RestartChain();   // VPV-HOOK
 			// A backlog flush shed queued latency: a new anchor follows it, without the
 			// lead's holds (Schedule::AnchorLatency withoutLead).
 			const bool flushReanchor = renderAheadFlushReanchor.exchange(false, std::memory_order_acq_rel);
 			if (flushReanchor)
 			{
-				renderAheadPresenter.RestartChain();
+				renderAheadPresenter.RestartChain();   // VPV-HOOK
 				++renderAheadFlushReanchors;
 				DiagnosticHistory::Global().RecordDecision("ra-reanchor", "after a backlog flush",
 					static_cast<int64_t>(f.sourceSequence));
@@ -15311,8 +15311,8 @@ struct LibplaceboVideoRenderer::Impl
 				const double shownAt = gridVsync - static_cast<double>(static_cast<int32_t>(
 					statistics.SyncRefreshCount - statistics.PresentRefreshCount)) * displayPeriod;
 				late = renderAheadSchedule.Observe(statistics.PresentCount, shownAt, displayPeriod);
-				renderAheadPresenter.NoteObservation();   // shown - planned per kind (P6 rest S3)
-				renderAheadPresenter.NoteStatisticsPresent(statistics.PresentCount, statistics.PresentRefreshCount);
+				renderAheadPresenter.NoteObservation();   // shown - planned per kind (P6 rest S3)   // VPV-HOOK
+				renderAheadPresenter.NoteStatisticsPresent(statistics.PresentCount, statistics.PresentRefreshCount);   // VPV-HOOK
 			}
 			const double now = static_cast<double>(PerformanceCounterNow()) / qpc;
 			// Open loop (no statistics): no closed-loop correction. DWM's vblank, when it
@@ -15337,7 +15337,7 @@ struct LibplaceboVideoRenderer::Impl
 			// A new anchor: the old chain's pending presents no longer apply (else a
 			// correction already made by the restart is made again when they show).
 			if (restart)
-				renderAheadPresenter.RestartChain();
+				renderAheadPresenter.RestartChain();   // VPV-HOOK
 			// An anchor taken in a backlog (start-up) places every chained frame long before
 			// its time: replaced, sustained only, on this frame's own vsync (a re-anchor, not
 			// late; Schedule::AnchorTooLate).
@@ -15350,7 +15350,7 @@ struct LibplaceboVideoRenderer::Impl
 				DiagnosticHistory::Global().RecordDecision("ra-reanchor", "anchor latency too late",
 					static_cast<int64_t>(f.sourceSequence), 0,
 					(plannedFirstVsync - callbackA) * 1000.0);
-				renderAheadPresenter.RestartChain();
+				renderAheadPresenter.RestartChain();   // VPV-HOOK
 				restart = true;
 			}
 			late = late || behind;
@@ -15409,7 +15409,7 @@ struct LibplaceboVideoRenderer::Impl
 				return false;
 			}
 			plannedIds.emplace_back(mainPresentId, plannedFirstVsync);
-			renderAheadPresenter.NotePresentInterval(mainPresentId, renderAheadLastMainInterval, 0);
+			renderAheadPresenter.NotePresentInterval(mainPresentId, renderAheadLastMainInterval, 0);   // VPV-HOOK
 			renderAheadLastMainInterval = 1;
 			renderAheadTargetLeadMs = f.swapEndQpc > 0 ?
 				(plannedFirstVsync - static_cast<double>(f.swapEndQpc) / qpc) * 1000.0 : 0.0;
@@ -15428,11 +15428,11 @@ struct LibplaceboVideoRenderer::Impl
 			if (queuedMode && plan.valid && plan.rendered == 0 && RenderAhead::IntervalsFit(plan))
 			{
 				UINT lastPresent = 0;
-				RenderAhead::PresenterCommit commit;   // P6 rest S2: the credit is kept
-				commit.nextFirstVsync = plan.nextFirstVsync;
-				commit.nextInterval = plan.nextInterval;
-				commit.expectedPresent = SUCCEEDED(native->GetLastPresentCount(&lastPresent)) ? lastPresent + 1 : 0;
-				renderAheadPresenter.Commit(commit, plannedIds);
+				RenderAhead::PresenterCommit commit;   // P6 rest S2: the credit is kept   // VPV-HOOK
+				commit.nextFirstVsync = plan.nextFirstVsync;   // VPV-HOOK
+				commit.nextInterval = plan.nextInterval;   // VPV-HOOK
+				commit.expectedPresent = SUCCEEDED(native->GetLastPresentCount(&lastPresent)) ? lastPresent + 1 : 0;   // VPV-HOOK
+				renderAheadPresenter.Commit(commit, plannedIds);   // VPV-HOOK
 				LogRenderAhead(ratio, gateLevel);
 			}
 			return false;
@@ -15591,7 +15591,7 @@ struct LibplaceboVideoRenderer::Impl
 						DejudderHold("the frame after extras showed a refresh late");
 					}
 					if (statistics.PresentCount == mainPresentId)
-						renderAheadPresenter.NoteMainRefresh(mainPresentId, statistics.PresentRefreshCount);
+						renderAheadPresenter.NoteMainRefresh(mainPresentId, statistics.PresentRefreshCount);   // VPV-HOOK
 					dejudderLatencyFloor.Add(previousVsync - callbackA);
 					// A pipeline hiccup shows as the floor moving by more than a
 					// refresh (planner 6b-2a).
@@ -15974,7 +15974,7 @@ struct LibplaceboVideoRenderer::Impl
 			++dejudderExtraStats.extras;
 			extraTiming.Accept(++renderAheadTimerSerial);
 			if (timeExtra)
-				renderAheadPresenter.NoteExtraTimerMode(renderAheadTimerSerial, externalThisExtra);
+				renderAheadPresenter.NoteExtraTimerMode(renderAheadTimerSerial, externalThisExtra);   // VPV-HOOK
 			extraTimerSuspension.Resume();
 			if (ditherTotals.sigmaNs > 0.0)
 			{
@@ -15995,7 +15995,7 @@ struct LibplaceboVideoRenderer::Impl
 			if (queuedMode)
 			{
 				plannedIds.emplace_back(presentId, decision.targetVsync);
-				renderAheadPresenter.NotePresentInterval(presentId, static_cast<int>(syncInterval), 128);
+				renderAheadPresenter.NotePresentInterval(presentId, static_cast<int>(syncInterval), 128);   // VPV-HOOK
 			}
 			// Open loop: a present that returned more than a refresh after its planned
 			// vsync was not shown on time (OpenLoopDisplayRate::LateRefreshes).
@@ -16009,7 +16009,7 @@ struct LibplaceboVideoRenderer::Impl
 					openLoopLateRefreshes = std::max(openLoopLateRefreshes, lateBy);
 				}
 			}
-			renderAheadPresenter.NoteExtraPresent(presentId);
+			renderAheadPresenter.NoteExtraPresent(presentId);   // VPV-HOOK
 			static GeneralRate::LogInterval extrasLog = GeneralRate::LogInterval::ForFrames(240);   // fixed-constant batch B7 2026-10-18: seconds, not frames
 			if (dejudderExtraStats.extras <= 200 || extrasLog.Due())
 				DebugLog::Log("De-judder extra: source=%llu k=%d phi0=%.3f delta=%.3f shift=%.3f ms=%.2f block_ms=%.2f latency_floor_ms=%.2f extras=%llu%s%s",
@@ -16109,21 +16109,21 @@ struct LibplaceboVideoRenderer::Impl
 		if (queuedMode && !failure)
 		{
 			UINT lastPresent = 0;
-			RenderAhead::PresenterCommit commit;   // P6 rest S2
-			commit.nextFirstVsync = plan.nextFirstVsync;
-			commit.nextInterval = plan.nextInterval;
-			commit.expectedPresent = SUCCEEDED(native->GetLastPresentCount(&lastPresent)) ? lastPresent + 1 : 0;
-			// Open-loop lateness, as a statistics-observed late present: the chain moves, the
-			// next frame drops one extra, and the next frame counts it late and feeds the
-			// gate. The first after a new anchor re-anchors only (bug hunt 05 M2).
-			commit.lateRefreshes = openLoopLateRefreshes;
-			commit.displayPeriod = displayPeriod;
-			// render_ahead_queue_credit: the budget's frames, latched while the cadence holds
-			// (bug hunt 05 M4, r6 fix 4).
-			commit.storeCredit = true;
-			commit.queueCredit = activeSettings.renderAheadQueueCredit;
-			commit.cadenceRatio = ratio;
-			renderAheadPresenter.Commit(commit, plannedIds);
+			RenderAhead::PresenterCommit commit;   // P6 rest S2   // VPV-HOOK
+			commit.nextFirstVsync = plan.nextFirstVsync;   // VPV-HOOK
+			commit.nextInterval = plan.nextInterval;   // VPV-HOOK
+			commit.expectedPresent = SUCCEEDED(native->GetLastPresentCount(&lastPresent)) ? lastPresent + 1 : 0;   // VPV-HOOK
+			// Open-loop lateness, as a statistics-observed late present: the chain moves, the   // VPV-HOOK
+			// next frame drops one extra, and the next frame counts it late and feeds the   // VPV-HOOK
+			// gate. The first after a new anchor re-anchors only (bug hunt 05 M2).   // VPV-HOOK
+			commit.lateRefreshes = openLoopLateRefreshes;   // VPV-HOOK
+			commit.displayPeriod = displayPeriod;   // VPV-HOOK
+			// render_ahead_queue_credit: the budget's frames, latched while the cadence holds   // VPV-HOOK
+			// (bug hunt 05 M4, r6 fix 4).   // VPV-HOOK
+			commit.storeCredit = true;   // VPV-HOOK
+			commit.queueCredit = activeSettings.renderAheadQueueCredit;   // VPV-HOOK
+			commit.cadenceRatio = ratio;   // VPV-HOOK
+			renderAheadPresenter.Commit(commit, plannedIds);   // VPV-HOOK
 			LogRenderAhead(ratio, gateLevel);
 		}
 		// Report-a-problem: a frame with extras ends the hold; the next hold is a new decision.
@@ -25818,7 +25818,7 @@ releaseDriftBaseRetention =
 					static_cast<double>(qpcFrequency.QuadPart) : 0.0);
 			extrasFrame.nextFrameArrived = &dejudderNextFrameArrived;
 			extrasFrame.swapEndQpc = swapEndQpc;
-			renderAheadPresenter.BeginFrame();   // P6 rest S2
+			renderAheadPresenter.BeginFrame();   // P6 rest S2   // VPV-HOOK
 			diagExtrasCounter = videoFrame.GetCounter();   // DejudderHold's frame rows
 			diagExtrasSequence = sourceSequence;
 			dejudderExtrasSpentTime = PresentDejudderExtras(extrasFrame);
@@ -25832,7 +25832,7 @@ releaseDriftBaseRetention =
 			// Hunt 2 05-renderahead L3: in open loop the target is not measured (no
 			// statistics), so the planned lead is published as an estimate in the
 			// timing status (the measured figure stays unknown, "---").
-			renderAheadPresenter.PublishEstimatedLead(presentationTargetTimingKnown);
+			renderAheadPresenter.PublishEstimatedLead(presentationTargetTimingKnown);   // VPV-HOOK
 		}
 		else
 		{
