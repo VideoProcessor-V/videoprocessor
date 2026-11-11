@@ -5224,11 +5224,8 @@ struct LibplaceboVideoRenderer::Impl
 	IDXGISwapChain* dejudderOutputSwapchain = nullptr;   // identity only, not owned
 	IDXGISwapChain* dejudderOutputFailedSwapchain = nullptr;   // GetContainingOutput failed (identity only)
 	VpDiagnostics::HoldLog dejudderHoldLog;   // "De-judder: hold" lines (WP-17 adapter)
-	// Present ids of recent extras and the refresh each main present (A)
-	// showed on, so presentation telemetry sees what it would without extras.
-	std::deque<uint32_t> dejudderExtraIds;
-	std::deque<std::pair<uint32_t, uint32_t>> dejudderMainRefresh;
-	IDXGISwapChain* dejudderIdsSwapchain = nullptr;   // identity only, not owned
+	// (P6 rest: the extras' present ids, the main presents' refreshes and their swapchain
+	// moved to the Presenter, aliased below it.)
 
 	// Render-ahead (docs/VP-render-ahead-design.md, render_ahead): A's extras planned from
 	// the film clock (RenderAhead::PlanFrame) and queued straight after A, FIFO
@@ -5236,20 +5233,24 @@ struct LibplaceboVideoRenderer::Impl
 	// lands (closed loop on DXGI's statistics, open loop without), the gate budgets per
 	// source period (dejudder_gate period) with the ladder and its hysteresis.
 	// Render-loop thread.
-	// VPV-HOOK M2 P6-4: the state lives in the Presenter (VP-V/modules/output/presentation/   // VPV-HOOK
-	// RenderAheadPolicy.h); one alias per member until P6 rest moves the present clusters.   // VPV-HOOK
-	RenderAhead::Presenter renderAheadPresenter;   // VPV-HOOK
-	RenderAhead::Schedule& renderAheadSchedule = renderAheadPresenter.schedule;   // VPV-HOOK
-	RenderAhead::Gate& renderAheadGate = renderAheadPresenter.gate;   // VPV-HOOK
-	RenderAhead::CostWindow& renderAheadNewFrameCost = renderAheadPresenter.newFrameCost;   // VPV-HOOK
-	RenderAhead::KnownCost& renderAheadExtraCostOwn = renderAheadPresenter.extraCostOwn;   // VPV-HOOK
-	RenderAhead::KnownCost& renderAheadExtraCostExternal = renderAheadPresenter.extraCostExternal;   // VPV-HOOK
-	RenderAhead::KnownCost& renderAheadEstimateCost = renderAheadPresenter.estimateCost;   // VPV-HOOK
-	std::deque<std::pair<unsigned long long, bool>> renderAheadExtraTimerModes;   // timer serial -> de-judder vectors
-	RenderAhead::GateEpoch& renderAheadEpoch = renderAheadPresenter.epoch;   // VPV-HOOK
-	RenderAhead::SustainedLateness& renderAheadDriftLateness = renderAheadPresenter.driftLateness;   // VPV-HOOK
-	RenderAhead::CreditLatch& renderAheadCredit = renderAheadPresenter.credit;   // VPV-HOOK
-	RenderAhead::ChainDepth& renderAheadChainDepth = renderAheadPresenter.chainDepth;   // VPV-HOOK
+	// VPV-HOOK M2 P6-4: the state lives in the Presenter (VP-V/modules/output/presentation/
+	// RenderAheadPolicy.h); one alias per member until P6 rest moves the present clusters.
+	RenderAhead::Presenter renderAheadPresenter;
+	// P6 rest S3: the present bookkeeping the de-judder extension reads (Presenter).
+	std::deque<uint32_t>& dejudderExtraIds = renderAheadPresenter.extraIds;
+	std::deque<std::pair<uint32_t, uint32_t>>& dejudderMainRefresh = renderAheadPresenter.mainRefresh;
+	const void*& dejudderIdsSwapchain = renderAheadPresenter.idsSwapchain;   // identity only, not owned
+	RenderAhead::Schedule& renderAheadSchedule = renderAheadPresenter.schedule;
+	RenderAhead::Gate& renderAheadGate = renderAheadPresenter.gate;
+	RenderAhead::CostWindow& renderAheadNewFrameCost = renderAheadPresenter.newFrameCost;
+	RenderAhead::KnownCost& renderAheadExtraCostOwn = renderAheadPresenter.extraCostOwn;
+	RenderAhead::KnownCost& renderAheadExtraCostExternal = renderAheadPresenter.extraCostExternal;
+	RenderAhead::KnownCost& renderAheadEstimateCost = renderAheadPresenter.estimateCost;
+	std::deque<std::pair<unsigned long long, bool>>& renderAheadExtraTimerModes = renderAheadPresenter.extraTimerModes;
+	RenderAhead::GateEpoch& renderAheadEpoch = renderAheadPresenter.epoch;
+	RenderAhead::SustainedLateness& renderAheadDriftLateness = renderAheadPresenter.driftLateness;
+	RenderAhead::CreditLatch& renderAheadCredit = renderAheadPresenter.credit;
+	RenderAhead::ChainDepth& renderAheadChainDepth = renderAheadPresenter.chainDepth;
 	// PresentationOwner (owner decision 2): the swapchain frames the delay budget counts, written where
 	// the device / VP-owned chain latency is set, read by the queue-hold planner (another thread).
 	std::atomic<int> delaySwapchainFrames{ DelayBudget::kSwapchainFrames };
@@ -5258,41 +5259,46 @@ struct LibplaceboVideoRenderer::Impl
 	AlphaD3D11FrameGpuTimer renderAheadExtraTimer, renderAheadEstimateTimer;   // X and E on the GPU
 	bool renderAheadTimersReady = false;
 	unsigned long long renderAheadTimerOrdinal = 0, renderAheadTimerSerial = 0;
-	bool& renderAheadCommitted = renderAheadPresenter.committed;   // VPV-HOOK
-	bool& renderAheadL1 = renderAheadPresenter.l1;   // VPV-HOOK
-	int& renderAheadMainInterval = renderAheadPresenter.mainInterval;   // VPV-HOOK
-	uint32_t renderAheadExpectedPresent = 0;   // the present id the next main present should get (chain continuity)
-	double renderAheadLead = 0.0;           // the planned lead (s)
-	double& renderAheadTargetLeadMs = renderAheadPresenter.targetLeadMs;   // VPV-HOOK
-	std::atomic<double>& renderAheadEstimatedLeadMs = renderAheadPresenter.estimatedLeadMs;   // VPV-HOOK
-	std::atomic<size_t>& renderAheadCreditFrames = renderAheadPresenter.creditFrames;   // VPV-HOOK
-	unsigned long long renderAheadFrames = 0, renderAheadRestarts = 0, renderAheadLate = 0, renderAheadDropped = 0,
-		renderAheadHeld = 0;   // VPV-HOOK
-	unsigned long long& renderAheadIntervalPresents = renderAheadPresenter.intervalPresents;   // VPV-HOOK
+	bool& renderAheadCommitted = renderAheadPresenter.committed;
+	bool& renderAheadL1 = renderAheadPresenter.l1;
+	int& renderAheadMainInterval = renderAheadPresenter.mainInterval;
+	uint32_t& renderAheadExpectedPresent = renderAheadPresenter.expectedPresent;
+	double& renderAheadLead = renderAheadPresenter.lead;
+	double& renderAheadTargetLeadMs = renderAheadPresenter.targetLeadMs;
+	std::atomic<double>& renderAheadEstimatedLeadMs = renderAheadPresenter.estimatedLeadMs;
+	std::atomic<size_t>& renderAheadCreditFrames = renderAheadPresenter.creditFrames;
+	unsigned long long& renderAheadFrames = renderAheadPresenter.frames;
+	unsigned long long& renderAheadRestarts = renderAheadPresenter.restarts;
+	unsigned long long& renderAheadLate = renderAheadPresenter.late;
+	unsigned long long& renderAheadDropped = renderAheadPresenter.dropped;
+	unsigned long long& renderAheadHeld = renderAheadPresenter.held;
+	unsigned long long& renderAheadIntervalPresents = renderAheadPresenter.intervalPresents;
 	ULONGLONG renderAheadLogTick = 0;
 	// Diagnostics (render-ahead follow-up 2026-10-17): each planned present's SyncInterval
 	// and, from the statistics, shown - planned in refreshes per kind (interval 1 or a
 	// present after holds): whether the presentation honours queued holds.
-	std::deque<std::pair<uint32_t, int>> renderAheadPresentIntervals;
-	int& renderAheadLastMainInterval = renderAheadPresenter.lastMainInterval;   // VPV-HOOK
-	unsigned long long renderAheadObservedSeen = 0;
-	double renderAheadShownError[2] = { 0.0, 0.0 };
-	unsigned long long renderAheadShownCount[2] = { 0, 0 }, renderAheadShownOnTime[2] = { 0, 0 };
+	std::deque<std::pair<uint32_t, int>>& renderAheadPresentIntervals = renderAheadPresenter.presentIntervals;
+	int& renderAheadLastMainInterval = renderAheadPresenter.lastMainInterval;
+	unsigned long long& renderAheadObservedSeen = renderAheadPresenter.observedSeen;
+	double (&renderAheadShownError)[2] = renderAheadPresenter.shownError;
+	unsigned long long (&renderAheadShownCount)[2] = renderAheadPresenter.shownCount;
+	unsigned long long (&renderAheadShownOnTime)[2] = renderAheadPresenter.shownOnTime;
 	bool renderAheadSwapchainLogged = false;
 	// Render-ahead without DXGI frame statistics (follow-up 2026-10-17): the display
 	// rate the extras plan with (OpenLoopDisplayRate), the system candidates (re-read
 	// every 2 s), the last-resort vblank cadence, and lateness seen by QPC (no
 	// statistics to say when a present was shown). Render-loop thread.
-	OpenLoopDisplayRate::Choice dejudderDisplayRate;
+	OpenLoopDisplayRate::Choice& dejudderDisplayRate = renderAheadPresenter.displayRate;
 	OpenLoopDisplayRate::Choice dejudderDisplayRateLogged;
 	ULONGLONG openLoopCandidatesTick = 0, openLoopCadenceTick = 0;
 	double openLoopDisplayConfigHz = 0.0, openLoopModeIntegerHz = 0.0;
 	OpenLoopDisplayRate::VBlankCadence openLoopCadence;
 	OpenLoopDisplayRate::VBlankGridRate openLoopGridRate;   // the real refresh from DWM's vblanks (hunt 2 05 M5)
 	bool openLoopGridRateLogged = false;
-	unsigned long long renderAheadOpenLoopFrames = 0, renderAheadLateByPresent = 0;
-	unsigned long long renderAheadFlushReanchors = 0;   // new anchors after a backlog flush
-	bool renderAheadOpenLoopLate = false;   // seen on the last frame's extras: the gate's lateness for this one
+	unsigned long long& renderAheadOpenLoopFrames = renderAheadPresenter.openLoopFrames;
+	unsigned long long& renderAheadLateByPresent = renderAheadPresenter.lateByPresent;
+	unsigned long long& renderAheadFlushReanchors = renderAheadPresenter.flushReanchors;
+	bool& renderAheadOpenLoopLate = renderAheadPresenter.openLoopLate;
 	// Report-a-problem (DiagnosticHistory, 2026-10-17): render-loop thread only.
 	uint32_t diagRendererGeneration = 0;     // the renderer generation (set by the owner)
 	uint64_t diagExtrasCounter = 0;          // capture counter of the frame whose extras run
@@ -6429,8 +6435,8 @@ struct LibplaceboVideoRenderer::Impl
 	// r6 fix 4: render-ahead only inside the fixed delay budget (RenderAhead::FitDelayBudget).
 	// render_ahead on but its lead not given back by the queue: off for this source (the plain
 	// per-refresh path, exactly as render_ahead off), listed under "Fallbacks engaged".
-	bool renderAheadBudgetVeto = false;
-	size_t renderAheadBudgetCredit = 0;   // the frames the budget lets the queue give back
+	bool& renderAheadBudgetVeto = renderAheadPresenter.budgetVeto;   // P6 rest S1 (Presenter)
+	size_t& renderAheadBudgetCredit = renderAheadPresenter.budgetCredit;
 	bool RenderAheadActive() const { return activeSettings.renderAhead && !renderAheadBudgetVeto; }
 	void UpdateRenderAheadBudget(double captureRateHz)
 	{
