@@ -127,7 +127,8 @@ namespace RendererExtension
 	// ---- Per-frame phases --------------------------------------------------------------------
 	// New phases are appended (existing values never change). ResolveTime (R14) and DecideIngress (R15) are M2 P0b.
 	enum class FramePhase { Convert, AfterPublish, CollectAhead, QueueTarget, Begin, PlanOutputs, Entrance, Upload,
-		CollectHooks, Draw, AfterRender, PlanPresent, AfterPresent, PresentSample, ResolveTime, DecideIngress };
+		CollectHooks, Draw, AfterRender, PlanPresent, AfterPresent, PresentSample, ResolveTime, DecideIngress,
+		RenderTiming };   // append-only: B4 adds RenderTiming (fan-out observer)
 	// Fan-out phases: every extension is called in registration order and the result is the OR of the returns
 	// (informational). Of the first five, ResolveTime and DecideIngress are new in M2 P0b; AfterPublish, QueueTarget,
 	// AfterPresent and PresentSample already existed (first-wins, unused) and now fan out. M2 P4 adds Entrance
@@ -138,7 +139,7 @@ namespace RendererExtension
 	{
 		return phase == FramePhase::AfterPublish || phase == FramePhase::QueueTarget || phase == FramePhase::AfterPresent ||
 			phase == FramePhase::PresentSample || phase == FramePhase::ResolveTime || phase == FramePhase::Entrance ||
-			phase == FramePhase::CollectHooks || phase == FramePhase::AfterRender;
+			phase == FramePhase::CollectHooks || phase == FramePhase::AfterRender || phase == FramePhase::RenderTiming;
 	}
 	enum : uint32_t { kRequestMixerFlush = 1, kRequestComponentReset = 2 };
 
@@ -159,6 +160,9 @@ namespace RendererExtension
 		DrawResult result = DrawResult::Continue;         // Draw: out
 	};
 	struct QueueView { const void* queue = nullptr; size_t size = 0; };
+	// B4 RenderTiming (fan-out observer, render thread): the host-measured render-only CPU span of this frame (PassTimers'
+	// CpuBegin to its "hook assembly + libplacebo render" mark: no present, vblank or swap-chain wait). Negative = not measured.
+	struct RenderTimingFacts { double renderOnlyMs = -1.0; };
 
 	// R10 PlanOutputs (take-over; render loop, after the host's own timeline Begin, WITH renderMutex held: the loop's
 	// unique_lock, released only between draws (M2 P5b-1)). In: the facts.
@@ -507,6 +511,15 @@ namespace RendererExtension
 		if (!Any()) return;
 		DrawJob job; job.errors = errors; job.retried = retried; job.rendered = rendered; job.renderErrors = renderErrors;
 		FrameContext c; c.host = host; c.phase = FramePhase::AfterRender; c.seq = seq; c.generation = generation; c.phaseData = &job;
+		Frame(c);
+	}
+
+	// B4: one line after the host's render mark; observers only (skeleton: records; the regulator acts only when its gate is Act).
+	inline void NotifyRenderTiming(const void* host, int64_t seq, int64_t generation, double renderOnlyMs) noexcept
+	{
+		if (!Any()) return;
+		RenderTimingFacts facts; facts.renderOnlyMs = renderOnlyMs;
+		FrameContext c; c.host = host; c.phase = FramePhase::RenderTiming; c.seq = seq; c.generation = generation; c.phaseData = &facts;
 		Frame(c);
 	}
 

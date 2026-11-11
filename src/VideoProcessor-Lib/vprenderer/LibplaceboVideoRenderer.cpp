@@ -24736,6 +24736,7 @@ releaseDriftBaseRetention =
                     sourceSequence, frameGeneration, hookRender.retried ? 1 : 0);
             }
 			passTimerHook.CpuMark("render: hook assembly + libplacebo render (CPU)", PassTimers::Kind::CpuWork);
+			RendererExtension::NotifyRenderTiming(this, static_cast<int64_t>(sourceSequence), static_cast<int64_t>(frameGeneration), passTimerHook.RenderOnlyMsNow());   // VPV-HOOK
             // Render-ahead: the holds the last plan left after its last extra present with its interval.
             submitted = SubmitLibplaceboFrameChecked(TakeRenderAheadMainInterval(renderAheadPendingMainInterval));
 		}

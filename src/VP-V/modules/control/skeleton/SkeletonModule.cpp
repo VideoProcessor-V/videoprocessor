@@ -1246,6 +1246,13 @@ namespace Vpv
 				}
 				return false;
 			}
+			if (c.phase == RE::FramePhase::RenderTiming)
+			{
+				// B4 host call site: the PassTimers render-only span. Recorded in both gates; fed to the regulator only when it is Act.
+				if (c.phaseData != nullptr && c.seq > 0)
+					NoteRenderOnlyMs(c.host, static_cast<uint64_t>(c.seq), static_cast<const RE::RenderTimingFacts*>(c.phaseData)->renderOnlyMs);
+				return false;
+			}
 			if (c.phase != RE::FramePhase::Begin && c.phase != RE::FramePhase::AfterRender)
 				return false;
 			const std::shared_ptr<HostState> st = hosts_.Find(c.host);

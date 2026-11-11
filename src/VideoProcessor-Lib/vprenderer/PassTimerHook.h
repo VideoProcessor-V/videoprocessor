@@ -71,7 +71,11 @@ namespace PassTimerHook
 			QueryPerformanceCounter(&t);
 			return static_cast<double>(t.QuadPart) / perMs;
 		}
-		void CpuBegin() { if (sampling) split.Begin(NowMs()); }
+		// B4: the frame's start is taken on EVERY refresh (one QPC read), so the render-only span below is measured on every frame,
+		// not only on the 1-in-N timed ones.
+		void CpuBegin() { frameBeginMs = NowMs(); if (sampling) split.Begin(frameBeginMs); }
+		// B4: ms since this refresh's CpuBegin (call it at the render mark, before submit/present); negative before any CpuBegin.
+		double RenderOnlyMsNow() const { return frameBeginMs >= 0.0 ? NowMs() - frameBeginMs : -1.0; }
 		void CpuMark(const char* name, PassTimers::Kind kind) { if (sampling) split.Mark(acc, name, kind, NowMs()); }
 		void CpuEnd() { split.End(); }
 		void AddCpu(const char* name, PassTimers::Kind kind, double ms) { if (sampling) acc.Add(kind, name, ms); }
@@ -110,6 +114,7 @@ namespace PassTimerHook
 		uint64_t frames = 0;
 		uint64_t timedFrames = 0;
 		double lastReadout = -1.0;
+		double frameBeginMs = -1.0;
 		bool sampling = false;
 	};
 }
