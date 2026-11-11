@@ -1784,11 +1784,7 @@ namespace Tests
 			// registered by the owner (testCase is "<case name> vs bill"); the list is empty on purpose.
 			// Never add an entry without that id.
 			struct AllowedMismatch { const char* testCase; const char* divergenceId; const char* reason; };
-			// DIV-ORIG-01: OWNER-APPROVED 2026-11-11 16:30 (decision log refs\owner-decisions-2026-11-07.md),
-			// TEMPORARY: must be removed when Original == Bill again (rule 29 addendum 4).
-			static const std::array<AllowedMismatch, 2> kRegisteredFixes = { {
-				{ "v210 59.94 vs bill", "DIV-ORIG-01", "pre-existing Original vs Bill a591ad3b5 divergence, cause unknown, OPEN" },
-				{ "v210 23.976 vs bill", "DIV-ORIG-01", "pre-existing Original vs Bill a591ad3b5 divergence, cause unknown, OPEN" } } };
+			static const std::array<AllowedMismatch, 0> kRegisteredFixes = {};
 			auto allowed = [&](const std::string& testCase) {
 				for (const AllowedMismatch& f : kRegisteredFixes)
 					if (testCase == f.testCase) return true;
@@ -1801,25 +1797,47 @@ namespace Tests
 			const Case cases[] = { { "v210 59.94", VideoFrameEncoding::V210, false },
 				{ "v210 23.976", VideoFrameEncoding::V210, true } };
 			g_harnessPlainConfig = true;   // restored by HarnessScope
+			// DIV-ORIG-01 (CLOSED 2026-11-11): VP_TEST_ADAPTER is honoured only by VP-V's renderer; Bill's build
+			// renders on the default adapter. Unset for BOTH renders so both use the same adapter; restored below.
+			const std::string savedAdapter = HarnessEnvText("VP_TEST_ADAPTER");
+			_putenv_s("VP_TEST_ADAPTER", "");
+			// The adapter each render used: the renderer's "libplacebo initialized: D3D11 on <gpu>, ..." line.
+			auto adapterLine = [] {
+				const std::string key = "libplacebo initialized: D3D11 on ";
+				std::lock_guard<std::mutex> guard(g_logMutex);
+				for (const std::string& line : g_log)
+				{
+					const size_t at = line.find(key);
+					if (at == std::string::npos) continue;
+					const size_t from = at + key.size();
+					const size_t comma = line.find(',', from);
+					return line.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+				}
+				return std::string("(not logged)");
+			};
 			std::string failures;
 			for (const Case& c : cases)
 			{
 				g_harnessRendererDll.clear();
 				const std::string a = StillPictureHash(c.encoding, "standard", c.film, ours);
+				const std::string adapterOurs = adapterLine();
 				// The harness adds a [vpv] section itself when VP_TEST_ENTRANCE_ONCE=1: not for Bill's build.
 				const std::string savedOnce = HarnessEnvText("VP_TEST_ENTRANCE_ONCE");
 				_putenv_s("VP_TEST_ENTRANCE_ONCE", "");
 				g_harnessRendererDll = bill;
 				const std::string b = StillPictureHash(c.encoding, "standard", c.film, theirs);
+				const std::string adapterBill = adapterLine();
 				g_harnessRendererDll.clear();
 				_putenv_s("VP_TEST_ENTRANCE_ONCE", savedOnce.c_str());
 				Logger::WriteMessage((std::string("== ") + c.name + ": ours (original) " + a + ", bill " + b + "\n").c_str());
+				Logger::WriteMessage((std::string("   adapter: ours ") + adapterOurs + ", bill " + adapterBill + "\n").c_str());
 				const std::string vsBill = std::string(c.name) + " vs bill";
 				if (a.empty() || b.empty())
 					failures += std::string(c.name) + ": a capture is missing; ";
 				else if (a != b && !allowed(vsBill))
 					failures += vsBill + ": the Original pathway output differs (" + a + " vs " + b + "); ";
 			}
+			_putenv_s("VP_TEST_ADAPTER", savedAdapter.c_str());
 			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
 		}
 
