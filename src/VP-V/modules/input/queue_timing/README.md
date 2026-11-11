@@ -157,7 +157,7 @@ Open items:
   11674-11675, 25098 / 25106.
 - R20 `IQueueAdmission`: the file boundary is P2's vpv.timed_file_frames.v1; the admission view has no user yet.
 - Fix C F1 (StopLedDriveForShutdown) and F3 (the GUI status getters) read m_impl on other threads, in other zones.
-- ResyncExtension.cpp's "resync_fault: ..." fallback line contains a top-level "; " (FallbackStatus::Ids splits it).
+- DONE (W1-C2a A5): ResyncExtension.cpp's resync_fault fallback is one FallbackStatus id (`resync_fault (N ...)`, no top-level "; ").
 
 ## Known issues / open items
 
