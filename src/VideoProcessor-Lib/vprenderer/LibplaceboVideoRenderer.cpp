@@ -6414,6 +6414,7 @@ struct LibplaceboVideoRenderer::Impl
 		{
 			renderAheadPresenter.ClearBudget();   // VPV-HOOK
 			ReleaseFallback("render-ahead");
+			ReleaseFallback("queue analysis floor");   // VPV-HOOK
 			return;
 		}
 		double displayHz = renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
@@ -6422,8 +6423,8 @@ struct LibplaceboVideoRenderer::Impl
 		if (!(captureRateHz > 0.0) || !(displayHz > 0.0))
 			return;   // rates not known yet: the last decision stands
 		const size_t queueFrames = earlyUploadQueueTarget.load(std::memory_order_acquire);
-		const RenderAhead::BudgetDecision d = RenderAhead::FitDelayBudget(1.0 / captureRateHz, 1.0 / displayHz,
-			queueFrames, activeSettings.renderAheadQueueCredit);
+		const RenderAhead::BudgetDecision d = renderAheadPresenter.FitBudget(1.0 / captureRateHz, 1.0 / displayHz,   // VPV-HOOK
+			queueFrames, activeSettings.renderAheadQueueCredit);   // VPV-HOOK
 		const RenderAhead::PresenterBudgetChange budget = renderAheadPresenter.UpdateBudget(d);   // P6 rest S1   // VPV-HOOK
 		const bool veto = budget.veto;   // VPV-HOOK
 		if (budget.changed)   // VPV-HOOK
@@ -6444,6 +6445,12 @@ struct LibplaceboVideoRenderer::Impl
 		}
 		else
 			ReleaseFallback("render-ahead");
+		// P6 rest S1: the analysis floor and the credit compete: shown in both policies.   // VPV-HOOK
+		const std::string floorReport = RenderAhead::Presenter::FloorReport(d, renderAheadPresenter.floorPolicy);   // VPV-HOOK
+		if (!floorReport.empty())   // VPV-HOOK
+			EngageFallback("queue analysis floor", floorReport);   // VPV-HOOK
+		else   // VPV-HOOK
+			ReleaseFallback("queue analysis floor");   // VPV-HOOK
 	}
 	bool customHooksPublishedLowLatency = false;
 	double customHookRefreshHz = 0.0;
@@ -31674,9 +31681,12 @@ void LibplaceboVideoRenderer::RenderLoop()
 			// The look-ahead's frames while it is wanted (the producer's own condition):
 			// the floor of a credit-reduced queue target (hunt 2 13-timing M3).
 			// r6 fix 3: the time-based depth at this rate (3 queued at 24p, 5 at 60p), not 4 + 1 everywhere.
-			m_queueTargetFloor.store(m_impl->activeSettings.opticalFlow && m_impl->activeSettings.motionAheadFrames > 0 ?
-				MotionAhead::QueueFramesFor(MotionAhead::DepthAt(m_impl->activeSettings.motionAheadFrames, captureRateHz,
-					m_impl->activeSettings.generalRateFixes)) : 0, std::memory_order_relaxed);
+			// P6 rest S1: the analysis floor (VpQueueRules::AnalysisFloorFrames); no declared analysis lead is fed yet (0).   // VPV-HOOK
+			const size_t analysisFloor = VpQueueRules::AnalysisFloorFrames(m_impl->activeSettings.opticalFlow && m_impl->activeSettings.motionAheadFrames > 0 ?   // VPV-HOOK
+				MotionAhead::QueueFramesFor(MotionAhead::DepthAt(m_impl->activeSettings.motionAheadFrames, captureRateHz,   // VPV-HOOK
+					m_impl->activeSettings.generalRateFixes)) : 0, 0);   // VPV-HOOK
+			m_queueTargetFloor.store(analysisFloor, std::memory_order_relaxed);   // VPV-HOOK
+			m_impl->renderAheadPresenter.analysisFloor.store(analysisFloor, std::memory_order_release);   // VPV-HOOK
 			UpdateQueueDelayHold(captureRateHz, measuredCaptureRateHz > 0.0 ? measuredCaptureRateHz :
 				(state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0));   // VP-V delay budget (ADR-0020)
 			m_impl->contentIntent->Configure(m_impl->activeSettings.intentContent,
