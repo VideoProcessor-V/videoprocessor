@@ -176,6 +176,7 @@ opticalFlowGlobal=1
 opticalFlowGlobalFallback=1
 opticalFlowCostTrust=0
 opticalFlowFbCheck=0
+opticalFlowOnDemand=auto
 interpolation=0
 interpolationFallback=0
 interpolationFillGaps=1
@@ -14145,6 +14146,54 @@ fp live=g3 restart=g3
 + sigmoid=0
 + profileValues=
 ### optical_flow_global_fallback=zzz_invalid
+fp live=g3 restart=g3
++ rule=
++ peakDetection=0
++ hasContrastRecovery=0
++ contrastRecovery=0
++ upscaler=auto
++ downscaler=auto
++ debandStrength=auto
++ deband=0
++ sigmoid=0
++ profileValues=
+### optical_flow_on_demand=auto
+fp live=g3 restart=g3
++ rule=
++ peakDetection=0
++ hasContrastRecovery=0
++ contrastRecovery=0
++ upscaler=auto
++ downscaler=auto
++ debandStrength=auto
++ deband=0
++ sigmoid=0
++ profileValues=
+### optical_flow_on_demand=on
+fp live=g3 restart=g3
++ rule=
++ peakDetection=0
++ hasContrastRecovery=0
++ contrastRecovery=0
++ upscaler=auto
++ downscaler=auto
++ debandStrength=auto
++ deband=0
++ sigmoid=0
++ profileValues=
+### optical_flow_on_demand=off
+fp live=g3 restart=g3
++ rule=
++ peakDetection=0
++ hasContrastRecovery=0
++ contrastRecovery=0
++ upscaler=auto
++ downscaler=auto
++ debandStrength=auto
++ deband=0
++ sigmoid=0
++ profileValues=
+### optical_flow_on_demand=zzz_invalid
 fp live=g3 restart=g3
 + rule=
 + peakDetection=0
