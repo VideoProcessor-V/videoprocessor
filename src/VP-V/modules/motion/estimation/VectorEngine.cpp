@@ -204,6 +204,16 @@ namespace VpMotion
 		}
 		else
 			vectorDemand = VectorDemand::Decide(input);
+		// Camfix R1: the producer's diagnostic hints override is never silent (synced on change only).
+		{
+			const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+			const bool hintsOff = producer && !producer->TemporalHints();
+			if (hintsOff != motionHintsOffShown)
+			{
+				motionHintsOffShown = hintsOff;
+				host.SyncFallback(FallbackCatalog::NvofTemporalHintsOff(hintsOff));
+			}
+		}
 		const ULONGLONG now = GetTickCount64();
 		if (!facts.vectorDemandSetting)
 		{
