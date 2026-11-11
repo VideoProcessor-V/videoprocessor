@@ -6411,7 +6411,7 @@ struct LibplaceboVideoRenderer::Impl
 	bool RenderAheadActive() const { return renderAheadPresenter.Active(activeSettings.renderAhead); }   // VPV-HOOK
 	void UpdateRenderAheadBudget(double captureRateHz)
 	{
-		if (!activeSettings.renderAhead)
+		if (!renderAheadPresenter.On(activeSettings.renderAhead))   // VPV-HOOK F2
 		{
 			renderAheadPresenter.ClearBudget();   // VPV-HOOK
 			ReleaseFallback("render-ahead");
@@ -9179,7 +9179,7 @@ struct LibplaceboVideoRenderer::Impl
 	void CheckRenderAheadChainDepthLocked()
 	{
 		constexpr double kSettleSeconds = 1.0;
-		if (!activeSettings.renderAhead || !vpOwnedSwapchain || swapchainBlit || !swapchain)
+		if (!renderAheadPresenter.On(activeSettings.renderAhead) || !vpOwnedSwapchain || swapchainBlit || !swapchain)   // VPV-HOOK F2
 		{
 			renderAheadChainWantedSince = -1.0;
 			return;
@@ -10226,8 +10226,7 @@ struct LibplaceboVideoRenderer::Impl
         WindowsDisplayDiagnostics::Log(videoHwnd, "vp-before-initialize", L"VP Renderer", this);
 		const RendererSettings settings = LoadRendererSettings(
 			config, *state, activeDisplayRule, manualRule, manualUnifiedProfiles);
-		if (settings.renderAhead && !activeSettings.renderAhead)
-			renderAheadEpoch.Invalidate();   // render_ahead switched on: the gate starts again (bug hunt 05 H3)
+		renderAheadPresenter.ActivatesOn(activeSettings.renderAhead, settings.renderAhead);   // VPV-HOOK F2: render_ahead or TD switched on: the gate starts again (H3)
 		activeSettings = settings;
 		++activeSettingsGeneration;   // WP-24: the repeat key's settings generation
 		UpdatePipelineSlots(settings);
@@ -11267,8 +11266,7 @@ struct LibplaceboVideoRenderer::Impl
 			requestedTransport, target, settings.reportBt2020ToDisplay);
         const bool shaderProcessingChanged = EffectiveSettingsFingerprint(activeSettings, false) !=
             EffectiveSettingsFingerprint(settings, false);
-		if (settings.renderAhead && !activeSettings.renderAhead)
-			renderAheadEpoch.Invalidate();   // render_ahead switched on: the gate starts again (bug hunt 05 H3)
+		renderAheadPresenter.ActivatesOn(activeSettings.renderAhead, settings.renderAhead);   // VPV-HOOK F2: render_ahead or TD switched on: the gate starts again (H3)
 		activeSettings = settings;
 		++activeSettingsGeneration;   // WP-24: the repeat key's settings generation
 		UpdatePipelineSlots(settings);
