@@ -5439,7 +5439,7 @@ struct LibplaceboVideoRenderer::Impl
 
 	static double RenderAheadNow()
 	{
-		return std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+		return RenderAhead::Presenter::Now();
 	}
 
 	// The extras' and the estimate ahead's GPU times (resolved late, never flushing).
@@ -5447,41 +5447,12 @@ struct LibplaceboVideoRenderer::Impl
 	{
 		if (!renderAheadTimersReady || !renderTimingContext)
 			return;
-		const double now = RenderAheadNow();
-		for (int timer = 0; timer < 2; ++timer)
-		{
-			AlphaD3D11FrameGpuTimer& source = timer == 0 ? renderAheadExtraTimer : renderAheadEstimateTimer;
-			for (int resolved = 0; resolved < 8; ++resolved)
-			{
-				AlphaD3D11FrameGpuTimer::Sample sample;
-				const AlphaD3D11FrameGpuTimer::ResolveResult result = source.TryResolveOldest(renderTimingContext, sample);
-				if (result == AlphaD3D11FrameGpuTimer::ResolveResult::Resolved)
-				{
-					if (timer == 1)
-						renderAheadEstimateCost.Add(now, sample.milliseconds);
-					else
-						(TakeRenderAheadExtraTimerMode(sample.submissionSerial) ? renderAheadExtraCostExternal :
-							renderAheadExtraCostOwn).Add(now, sample.milliseconds);
-				}
-				else if (result != AlphaD3D11FrameGpuTimer::ResolveResult::Discarded)
-					break;
-			}
-		}
+		renderAheadPresenter.ResolveTimers(renderAheadExtraTimer, renderAheadEstimateTimer, renderTimingContext.p,
+			RenderAheadNow(), dejudderExtraStats.ditherLastExternal);   // P6 rest S1
 	}
 
-	// The vector mode an extra's GPU timer ran with (true: the de-judder's vectors),
-	// by its submission serial; older entries are dropped. Unknown: the last extra's.
-	bool TakeRenderAheadExtraTimerMode(unsigned long long serial)
-	{
-		bool external = dejudderExtraStats.ditherLastExternal;
-		while (!renderAheadExtraTimerModes.empty() && renderAheadExtraTimerModes.front().first <= serial)
-		{
-			if (renderAheadExtraTimerModes.front().first == serial)
-				external = renderAheadExtraTimerModes.front().second;
-			renderAheadExtraTimerModes.pop_front();
-		}
-		return external;
-	}
+	// (P6 rest S1: the vector mode each extra's GPU timer ran with is the Presenter's,
+	// TakeExtraTimerMode / NoteExtraTimerMode.)
 
 	// The gate per source period (dejudder_gate period): p95 costs over 5 s, the
 	// average and single-frame budgets, the ladder one step at a time (logged).
@@ -6436,13 +6407,12 @@ struct LibplaceboVideoRenderer::Impl
 	// per-refresh path, exactly as render_ahead off), listed under "Fallbacks engaged".
 	bool& renderAheadBudgetVeto = renderAheadPresenter.budgetVeto;   // P6 rest S1 (Presenter)
 	size_t& renderAheadBudgetCredit = renderAheadPresenter.budgetCredit;
-	bool RenderAheadActive() const { return activeSettings.renderAhead && !renderAheadBudgetVeto; }
+	bool RenderAheadActive() const { return renderAheadPresenter.Active(activeSettings.renderAhead); }
 	void UpdateRenderAheadBudget(double captureRateHz)
 	{
 		if (!activeSettings.renderAhead)
 		{
-			renderAheadBudgetVeto = false;
-			renderAheadBudgetCredit = 0;
+			renderAheadPresenter.ClearBudget();
 			ReleaseFallback("render-ahead");
 			return;
 		}
@@ -6454,22 +6424,16 @@ struct LibplaceboVideoRenderer::Impl
 		const size_t queueFrames = earlyUploadQueueTarget.load(std::memory_order_acquire);
 		const RenderAhead::BudgetDecision d = RenderAhead::FitDelayBudget(1.0 / captureRateHz, 1.0 / displayHz,
 			queueFrames, activeSettings.renderAheadQueueCredit);
-		renderAheadBudgetCredit = d.fits ? d.creditFrames : 0;
-		const bool veto = !d.fits;
-		if (veto != renderAheadBudgetVeto)
+		const RenderAhead::PresenterBudgetChange budget = renderAheadPresenter.UpdateBudget(d);   // P6 rest S1
+		const bool veto = budget.veto;
+		if (budget.changed)
 		{
 			DebugLog::Log("Render-ahead: %s - lead %.1f ms, queue %zu frames (%.1f ms budget), with render-ahead %.1f ms, "
 				"credit %zu frames (%s)", veto ? "OFF, outside the delay budget" : "on, inside the delay budget",
 				d.leadMs, queueFrames, d.budgetMs, d.totalMs, d.creditFrames, d.reason);
-			if (veto)
-			{
-				RenderAheadBreak();
-				renderAheadCredit.Reset();
-				renderAheadCreditFrames.store(0, std::memory_order_release);
-			}
-			else
-				renderAheadEpoch.Invalidate();   // as render_ahead switched on: the gate starts again
-			renderAheadBudgetVeto = veto;
+			// Off: the chain breaks and the credit returns at once; on: the gate starts again
+			// (as render_ahead switched on).
+			renderAheadPresenter.ApplyBudgetVeto(veto, RenderAheadNow());
 		}
 		if (veto)
 		{
@@ -7289,9 +7253,7 @@ struct LibplaceboVideoRenderer::Impl
 				if (outputMerger) { outputMerger->Release(); outputMerger.reset(); }
 				dejudderOutput.Release();
 				dejudderOutputSwapchain = nullptr;
-				dejudderExtraIds.clear();
-				dejudderMainRefresh.clear();
-				dejudderIdsSwapchain = nullptr;
+				renderAheadPresenter.ClearPresentIds();   // P6 rest S3
 				dejudderPredictedVsync = 0.0;
 				if (dejudderReasonChangesNotLogged > 0)
 				{
@@ -15260,13 +15222,7 @@ struct LibplaceboVideoRenderer::Impl
 			return false;
 		}
 		const UINT mainPresentId = presentId;   // A's own present
-		if (dejudderIdsSwapchain != native.p)
-		{
-			// Present ids belong to one swapchain.
-			dejudderExtraIds.clear();
-			dejudderMainRefresh.clear();
-			dejudderIdsSwapchain = native.p;
-		}
+		renderAheadPresenter.NoteIdsSwapchain(native.p);   // present ids belong to one swapchain (P6 rest S3)
 
 		// Phase state: a new queue generation or source rate starts it again.
 		const double ratio = DejudderPolicy::CadenceRatio(f.captureRateHz, displayHz);
@@ -15285,7 +15241,7 @@ struct LibplaceboVideoRenderer::Impl
 			dejudderLoggedFloor = 0.0;
 			dejudderCallLatency = 0.0;
 			dejudderPhaseLogPending = true;
-			renderAheadSchedule.Break();   // render-ahead: a new anchor
+			renderAheadPresenter.RestartChain();   // render-ahead: a new anchor (P6 rest S4)
 		}
 		dejudderExtraStats.cadenceRatio = ratio;
 		const double callLatency = static_cast<double>(f.mainCallQpc - f.callbackQpc) / qpc;
@@ -15314,7 +15270,7 @@ struct LibplaceboVideoRenderer::Impl
 				ResetRenderAheadGate("new generation, cadence or render_ahead on");
 			else if ((renderAheadResync & (VpIndicator::Bit(VpIndicator::kContinuity) | VpIndicator::Bit(VpIndicator::kTiming))) != 0)
 			{
-				renderAheadSchedule.Break();
+				renderAheadPresenter.RestartChain();
 				DiagnosticHistory::Global().RecordDecision("ra-reanchor",
 					(renderAheadResync & VpIndicator::Bit(VpIndicator::kContinuity)) != 0 ? "resync: continuity slip" : "resync: timing",
 					static_cast<int64_t>(f.sourceSequence));
@@ -15322,13 +15278,13 @@ struct LibplaceboVideoRenderer::Impl
 			// Presents outside the plan since the last one (a per-refresh timeline frame,
 			// a drift-correction repeat): the chain starts again.
 			if (renderAheadExpectedPresent != 0 && mainPresentId != renderAheadExpectedPresent)
-				renderAheadSchedule.Break();
+				renderAheadPresenter.RestartChain();
 			// A backlog flush shed queued latency: a new anchor follows it, without the
 			// lead's holds (Schedule::AnchorLatency withoutLead).
 			const bool flushReanchor = renderAheadFlushReanchor.exchange(false, std::memory_order_acq_rel);
 			if (flushReanchor)
 			{
-				renderAheadSchedule.Break();
+				renderAheadPresenter.RestartChain();
 				++renderAheadFlushReanchors;
 				DiagnosticHistory::Global().RecordDecision("ra-reanchor", "after a backlog flush",
 					static_cast<int64_t>(f.sourceSequence));
@@ -15355,28 +15311,8 @@ struct LibplaceboVideoRenderer::Impl
 				const double shownAt = gridVsync - static_cast<double>(static_cast<int32_t>(
 					statistics.SyncRefreshCount - statistics.PresentRefreshCount)) * displayPeriod;
 				late = renderAheadSchedule.Observe(statistics.PresentCount, shownAt, displayPeriod);
-				if (renderAheadSchedule.ObservedCount() != renderAheadObservedSeen)
-				{
-					renderAheadObservedSeen = renderAheadSchedule.ObservedCount();
-					const uint32_t id = renderAheadSchedule.LastObservedId();
-					const auto known = std::find_if(renderAheadPresentIntervals.begin(), renderAheadPresentIntervals.end(),
-						[id](const std::pair<uint32_t, int>& p) { return p.first == id; });
-					if (known != renderAheadPresentIntervals.end())
-					{
-						const int kind = known->second > 1 ? 1 : 0;
-						const double e = renderAheadSchedule.LastObservedError();
-						renderAheadShownError[kind] += e;
-						++renderAheadShownCount[kind];
-						if (std::abs(e) <= 0.5) ++renderAheadShownOnTime[kind];
-					}
-				}
-				if (std::find(dejudderExtraIds.begin(), dejudderExtraIds.end(), statistics.PresentCount) == dejudderExtraIds.end() &&
-					(dejudderMainRefresh.empty() || dejudderMainRefresh.back().first != statistics.PresentCount))
-				{
-					dejudderMainRefresh.emplace_back(statistics.PresentCount, statistics.PresentRefreshCount);
-					if (dejudderMainRefresh.size() > 64)
-						dejudderMainRefresh.pop_front();
-				}
+				renderAheadPresenter.NoteObservation();   // shown - planned per kind (P6 rest S3)
+				renderAheadPresenter.NoteStatisticsPresent(statistics.PresentCount, statistics.PresentRefreshCount);
 			}
 			const double now = static_cast<double>(PerformanceCounterNow()) / qpc;
 			// Open loop (no statistics): no closed-loop correction. DWM's vblank, when it
@@ -15401,7 +15337,7 @@ struct LibplaceboVideoRenderer::Impl
 			// A new anchor: the old chain's pending presents no longer apply (else a
 			// correction already made by the restart is made again when they show).
 			if (restart)
-				renderAheadSchedule.Break();
+				renderAheadPresenter.RestartChain();
 			// An anchor taken in a backlog (start-up) places every chained frame long before
 			// its time: replaced, sustained only, on this frame's own vsync (a re-anchor, not
 			// late; Schedule::AnchorTooLate).
@@ -15414,7 +15350,7 @@ struct LibplaceboVideoRenderer::Impl
 				DiagnosticHistory::Global().RecordDecision("ra-reanchor", "anchor latency too late",
 					static_cast<int64_t>(f.sourceSequence), 0,
 					(plannedFirstVsync - callbackA) * 1000.0);
-				renderAheadSchedule.Break();
+				renderAheadPresenter.RestartChain();
 				restart = true;
 			}
 			late = late || behind;
@@ -15473,7 +15409,7 @@ struct LibplaceboVideoRenderer::Impl
 				return false;
 			}
 			plannedIds.emplace_back(mainPresentId, plannedFirstVsync);
-			renderAheadPresentIntervals.emplace_back(mainPresentId, renderAheadLastMainInterval);
+			renderAheadPresenter.NotePresentInterval(mainPresentId, renderAheadLastMainInterval, 0);
 			renderAheadLastMainInterval = 1;
 			renderAheadTargetLeadMs = f.swapEndQpc > 0 ?
 				(plannedFirstVsync - static_cast<double>(f.swapEndQpc) / qpc) * 1000.0 : 0.0;
@@ -15491,11 +15427,12 @@ struct LibplaceboVideoRenderer::Impl
 			DejudderHold(timedHold);
 			if (queuedMode && plan.valid && plan.rendered == 0 && RenderAhead::IntervalsFit(plan))
 			{
-				renderAheadSchedule.Commit(plan.nextFirstVsync, plannedIds);
-				renderAheadMainInterval = plan.nextInterval;
 				UINT lastPresent = 0;
-				renderAheadExpectedPresent = SUCCEEDED(native->GetLastPresentCount(&lastPresent)) ? lastPresent + 1 : 0;
-				renderAheadCommitted = true;
+				RenderAhead::PresenterCommit commit;   // P6 rest S2: the credit is kept
+				commit.nextFirstVsync = plan.nextFirstVsync;
+				commit.nextInterval = plan.nextInterval;
+				commit.expectedPresent = SUCCEEDED(native->GetLastPresentCount(&lastPresent)) ? lastPresent + 1 : 0;
+				renderAheadPresenter.Commit(commit, plannedIds);
 				LogRenderAhead(ratio, gateLevel);
 			}
 			return false;
@@ -15654,11 +15591,7 @@ struct LibplaceboVideoRenderer::Impl
 						DejudderHold("the frame after extras showed a refresh late");
 					}
 					if (statistics.PresentCount == mainPresentId)
-					{
-						dejudderMainRefresh.emplace_back(mainPresentId, statistics.PresentRefreshCount);
-						if (dejudderMainRefresh.size() > 64)
-							dejudderMainRefresh.pop_front();
-					}
+						renderAheadPresenter.NoteMainRefresh(mainPresentId, statistics.PresentRefreshCount);
 					dejudderLatencyFloor.Add(previousVsync - callbackA);
 					// A pipeline hiccup shows as the floor moving by more than a
 					// refresh (planner 6b-2a).
@@ -16041,11 +15974,7 @@ struct LibplaceboVideoRenderer::Impl
 			++dejudderExtraStats.extras;
 			extraTiming.Accept(++renderAheadTimerSerial);
 			if (timeExtra)
-			{
-				renderAheadExtraTimerModes.emplace_back(renderAheadTimerSerial, externalThisExtra);
-				while (renderAheadExtraTimerModes.size() > 64)
-					renderAheadExtraTimerModes.pop_front();
-			}
+				renderAheadPresenter.NoteExtraTimerMode(renderAheadTimerSerial, externalThisExtra);
 			extraTimerSuspension.Resume();
 			if (ditherTotals.sigmaNs > 0.0)
 			{
@@ -16066,9 +15995,7 @@ struct LibplaceboVideoRenderer::Impl
 			if (queuedMode)
 			{
 				plannedIds.emplace_back(presentId, decision.targetVsync);
-				renderAheadPresentIntervals.emplace_back(presentId, static_cast<int>(syncInterval));
-				while (renderAheadPresentIntervals.size() > 128)
-					renderAheadPresentIntervals.pop_front();
+				renderAheadPresenter.NotePresentInterval(presentId, static_cast<int>(syncInterval), 128);
 			}
 			// Open loop: a present that returned more than a refresh after its planned
 			// vsync was not shown on time (OpenLoopDisplayRate::LateRefreshes).
@@ -16082,9 +16009,7 @@ struct LibplaceboVideoRenderer::Impl
 					openLoopLateRefreshes = std::max(openLoopLateRefreshes, lateBy);
 				}
 			}
-			dejudderExtraIds.push_back(presentId);
-			if (dejudderExtraIds.size() > 256)
-				dejudderExtraIds.pop_front();
+			renderAheadPresenter.NoteExtraPresent(presentId);
 			static GeneralRate::LogInterval extrasLog = GeneralRate::LogInterval::ForFrames(240);   // fixed-constant batch B7 2026-10-18: seconds, not frames
 			if (dejudderExtraStats.extras <= 200 || extrasLog.Due())
 				DebugLog::Log("De-judder extra: source=%llu k=%d phi0=%.3f delta=%.3f shift=%.3f ms=%.2f block_ms=%.2f latency_floor_ms=%.2f extras=%llu%s%s",
@@ -16183,22 +16108,22 @@ struct LibplaceboVideoRenderer::Impl
 		// chain instead (the caller breaks it): B then shows at its own time.
 		if (queuedMode && !failure)
 		{
-			renderAheadSchedule.Commit(plan.nextFirstVsync, plannedIds);
-			if (openLoopLateRefreshes > 0)
-			{
-				// As a statistics-observed late present: the chain moves, the next frame
-				// drops one extra, and the next frame counts it late and feeds the gate.
-				// The first after a new anchor re-anchors only (bug hunt 05 M2).
-				renderAheadOpenLoopLate = renderAheadSchedule.NoteLate(openLoopLateRefreshes, displayPeriod);
-			}
-			renderAheadMainInterval = plan.nextInterval;
 			UINT lastPresent = 0;
-			renderAheadExpectedPresent = SUCCEEDED(native->GetLastPresentCount(&lastPresent)) ? lastPresent + 1 : 0;
-			renderAheadCommitted = true;
-			// render_ahead_queue_credit: floor(lead / P_s), latched while the cadence holds
-			// (bug hunt 05 M4).
-			renderAheadCreditFrames.store(activeSettings.renderAheadQueueCredit ?
-				renderAheadCredit.CommitFrames(renderAheadBudgetCredit, ratio) : 0, std::memory_order_release);   // r6 fix 4
+			RenderAhead::PresenterCommit commit;   // P6 rest S2
+			commit.nextFirstVsync = plan.nextFirstVsync;
+			commit.nextInterval = plan.nextInterval;
+			commit.expectedPresent = SUCCEEDED(native->GetLastPresentCount(&lastPresent)) ? lastPresent + 1 : 0;
+			// Open-loop lateness, as a statistics-observed late present: the chain moves, the
+			// next frame drops one extra, and the next frame counts it late and feeds the
+			// gate. The first after a new anchor re-anchors only (bug hunt 05 M2).
+			commit.lateRefreshes = openLoopLateRefreshes;
+			commit.displayPeriod = displayPeriod;
+			// render_ahead_queue_credit: the budget's frames, latched while the cadence holds
+			// (bug hunt 05 M4, r6 fix 4).
+			commit.storeCredit = true;
+			commit.queueCredit = activeSettings.renderAheadQueueCredit;
+			commit.cadenceRatio = ratio;
+			renderAheadPresenter.Commit(commit, plannedIds);
 			LogRenderAhead(ratio, gateLevel);
 		}
 		// Report-a-problem: a frame with extras ends the hold; the next hold is a new decision.
@@ -25893,7 +25818,7 @@ releaseDriftBaseRetention =
 					static_cast<double>(qpcFrequency.QuadPart) : 0.0);
 			extrasFrame.nextFrameArrived = &dejudderNextFrameArrived;
 			extrasFrame.swapEndQpc = swapEndQpc;
-			renderAheadCommitted = false;
+			renderAheadPresenter.BeginFrame();   // P6 rest S2
 			diagExtrasCounter = videoFrame.GetCounter();   // DejudderHold's frame rows
 			diagExtrasSequence = sourceSequence;
 			dejudderExtrasSpentTime = PresentDejudderExtras(extrasFrame);
@@ -25907,8 +25832,7 @@ releaseDriftBaseRetention =
 			// Hunt 2 05-renderahead L3: in open loop the target is not measured (no
 			// statistics), so the planned lead is published as an estimate in the
 			// timing status (the measured figure stays unknown, "---").
-			renderAheadEstimatedLeadMs.store(renderAheadCommitted && !presentationTargetTimingKnown &&
-				dejudderDisplayRate.openLoop ? renderAheadTargetLeadMs : 0.0, std::memory_order_relaxed);
+			renderAheadPresenter.PublishEstimatedLead(presentationTargetTimingKnown);
 		}
 		else
 		{
