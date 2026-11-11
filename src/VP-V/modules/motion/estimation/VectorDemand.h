@@ -86,7 +86,10 @@ namespace VectorDemand
 
 	enum class Mode { Off, Forward, Backward };
 	// W2-C1 (B9): NoStarter appended (no index moved): reuse-only consumers want vectors but no starter runs the engine.
-	enum class Reason { Disabled, SlotsOff, NoConsumer, Interlaced, SmoothMotionExclusive, Forward, ForwardShallow, BackwardDepth0, NoStarter };
+	enum class Reason { Disabled, SlotsOff, NoConsumer, Interlaced, SmoothMotionExclusive, Forward, ForwardShallow, BackwardDepth0, NoStarter,
+		// W2-C1 C1-5 (owner 2026-11-11 06:35): appended (no index moved). A starter runs but the camera fit does not: the reuse-only
+		// consumers take their non-motion path (Decision::partial).
+		EnginePartial };
 
 	// W2-C1 (B9, owner 2026-11-10): the only consumers that may START the motion engine (matcher or producer): de-judder standing
 	// demand (de-judder extras; the interpolator is de-judder family), hiccup repair and the camera fit. Every other consumer is
@@ -110,6 +113,9 @@ namespace VectorDemand
 		// W2-C1: a starter runs the engine this frame (set by the host from the de-judder standing class, the hiccup warm and the
 		// camera want). Reuse-only consumers are served only while it is true; a served CameraFit want engages it by itself.
 		bool starterEngaged = false;
+		// W2-C1 C1-5: the camera fit runs (the engine's own gated read: VectorEngine::UpdateVectorEngine sets it from the fit's want while
+		// not motionCameraGated). The full engine = a starter AND (a served CameraFit want OR this fact); reuse-only consumers need it.
+		bool cameraFitRunning = false;
 		// W2-C1 (coordinator 2026-11-11): the motion engine exists while no starter runs it this frame (kept loaded and idle for hiccup
 		// repair, or held until its release). Wording only: the status never says "idle (no starter)" while an engine exists, it names
 		// why the engine is loaded. Serving is unchanged (an idle engine makes no vectors).
@@ -134,6 +140,9 @@ namespace VectorDemand
 		// unserved because no starter ran (each is a refused start: MotionEngineWork::refusedStarts).
 		unsigned starters = 0;
 		unsigned refused = 0;
+		// W2-C1 C1-5: the reuse-only consumers left unserved because the engine runs only partly (a starter but no camera fit);
+		// kept apart from `refused` (refusedStarts counts frames without any starter).
+		unsigned partial = 0;
 		// W2-C1: copied from Input (wording of the NoStarter status only).
 		bool engineLoaded = false;
 		bool engineLoadedForHiccupRepair = false;
@@ -226,6 +235,21 @@ namespace VectorDemand
 				return d;
 			}
 		}
+		// W2-C1 C1-5 (owner 2026-11-11 06:35): reuse-only consumers read vectors only from the FULL engine: a starter AND the camera fit
+		// served this frame. The served CameraFit bit is the engine's own running read: VectorEngine::UpdateVectorEngine drops the fit's want
+		// while it is gated (optical flow off, producer back-off; motionCameraGated) and sets Input::cameraFitRunning from the same read; no
+		// camera-package running state reaches this pure decision. With only the de-judder family / hiccup repair engaged, the reuse-only consumers take their non-motion path visibly.
+		if ((served & (1u << static_cast<int>(Consumer::CameraFit))) == 0 && !in.cameraFitRunning)
+		{
+			d.partial = served & ~StarterMask();
+			d.unserved |= d.partial;
+			served &= StarterMask();
+			if (served == 0)
+			{
+				d.reason = Reason::EnginePartial;
+				return d;
+			}
+		}
 		// Low latency (owner 2026-11-01): vectors never ADD queue depth. A mode that queues no frame ahead
 		// (competitive, capacity 0) runs backward pairs; a mode whose own queue holds frames ahead (games,
 		// capacity >= 1) uses those already-queued frames (ForwardShallow, EngageAhead bounded by the capacity).
@@ -292,6 +316,8 @@ namespace VectorDemand
 			return "interlaced";
 		if ((d.refused & (1u << static_cast<int>(c))) != 0)
 			return "no starter runs the motion engine";
+		if ((d.partial & (1u << static_cast<int>(c))) != 0)
+			return "engine partial: the camera fit does not run";
 		if (d.smoothMotion && (d.reason == Reason::SmoothMotionExclusive || DomainOf(c) == Domain::Output))
 			return "libplacebo smooth motion owns output";
 		return "needs a frame ahead";
@@ -358,6 +384,8 @@ namespace VectorDemand
 				d.engineLoaded ? "loaded, not running (no starter runs it); " : "idle (no starter); ";
 			return s + state + UnservedText(d);
 		}
+		if (d.reason == Reason::EnginePartial)
+			return s + "partial (no camera fit); " + UnservedText(d);
 		if (d.mode == Mode::Forward)
 			s += "on (forward)";
 		else if (d.mode == Mode::Backward)
@@ -409,9 +437,10 @@ namespace VectorDemand
 	enum class MotionEngineReason : uint8_t
 	{
 		None, NoStarter, OpticalFlowOff, LowLatency, ProducerRecovering, NvofUnavailable, SmoothMotion, VramRelease, Resync,
-		Interlaced, VectorDemandOff
+		Interlaced, VectorDemandOff,
+		EnginePartial   // W2-C1 C1-5: appended. A starter runs without the camera fit: the reuse-only consumers go without vectors (state stays)
 	};
-	constexpr int kMotionEngineReasonCount = 11;
+	constexpr int kMotionEngineReasonCount = 12;
 
 	struct MotionEngineStatus
 	{
@@ -420,6 +449,7 @@ namespace VectorDemand
 		unsigned reasons = 0;    // bit (1 << MotionEngineReason) per reason that holds
 		unsigned starters = 0;   // bit (1 << Consumer) per starter engaged
 		unsigned affected = 0;   // bit (1 << Consumer) per consumer without full motion: unserved, or served by a degraded engine
+		unsigned partial = 0;    // C1-5: bit (1 << Consumer) per reuse-only consumer unserved because the engine is partial (within affected)
 		uint64_t frame = 0;      // the frame the status was derived at
 		bool Has(MotionEngineReason r) const { return (reasons & (1u << static_cast<int>(r))) != 0; }
 	};
@@ -452,6 +482,7 @@ namespace VectorDemand
 		case MotionEngineReason::Resync: return "resync";
 		case MotionEngineReason::Interlaced: return "interlaced source";
 		case MotionEngineReason::VectorDemandOff: return "vector demand is off";
+		case MotionEngineReason::EnginePartial: return "engine partial (the camera fit does not run)";
 		}
 		return "?";
 	}
@@ -525,6 +556,12 @@ namespace VectorDemand
 			}
 			if (!degraded && !f.producerRunning)
 				degraded = true;   // a starter runs the matcher while the producer has not started yet (its first frame)
+			// C1-5: the starters keep their state; the partial is a reason of its own, and its consumers are named (affected via unserved).
+			if (d.partial != 0)
+			{
+				r |= bit(MotionEngineReason::EnginePartial);
+				st.partial = d.partial;
+			}
 		}
 		st.reasons = r;
 		// A hard off (VRAM release, low latency without vectors ...) leaves the decision's served consumers without motion too: affected,

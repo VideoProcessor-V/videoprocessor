@@ -31,6 +31,7 @@ namespace VectorDemandTest
 			in.slotsRun = true;
 			in.queueAheadCapacity = 4;
 			in.starterEngaged = true;   // W2-C1: a starter runs the engine (the reuse-only rows below need one)
+			in.cameraFitRunning = true; // W2-C1 C1-5: the full engine (the rows below predate it; ReuseOnlyConsumersNeedTheFullEngine pins the rule)
 			for (Consumer c : wants)
 				in.wants[static_cast<int>(c)] = true;
 			return in;
@@ -481,16 +482,100 @@ namespace VectorDemandTest
 		{
 			Input in = Make({ Consumer::DejudderExtras, Consumer::SigmaDelta, Consumer::DetailPulse, Consumer::DebandHold, Consumer::SourceMonitorPan });
 			in.starterEngaged = true;
+			in.cameraFitRunning = false;   // C1-5: the de-judder alone, without the camera fit
 			const Decision d = Decide(in);
 			Assert::AreEqual(0u, d.refused, L"nothing refused while a starter runs");
 			Assert::IsTrue(d.reason != Reason::NoStarter);
+			// WAIVER-C1-06 (W2-C1 C1-5, owner 2026-11-11 06:35, approved by the coordinator): the same 4 reuse-only consumers go served ->
+			// unserved (Decision::partial, reason EnginePartial) while the de-judder runs without the camera fit; served again with it.
 			for (Consumer c : { Consumer::SigmaDelta, Consumer::DetailPulse, Consumer::DebandHold, Consumer::SourceMonitorPan })
-				Assert::IsTrue(d.Serves(c), L"served");
+				Assert::IsTrue(!d.Serves(c) && (d.partial & (1u << static_cast<int>(c))) != 0, L"engine partial: not served");
+			Assert::IsTrue(d.reason == Reason::EnginePartial);
+			Input withCamera = in;
+			withCamera.wants[static_cast<int>(Consumer::CameraFit)] = true;
+			for (Consumer c : { Consumer::SigmaDelta, Consumer::DetailPulse, Consumer::DebandHold, Consumer::SourceMonitorPan })
+				Assert::IsTrue(Decide(withCamera).Serves(c), L"served with the camera fit");
 			in.starterEngaged = false;
 			const Decision off = Decide(in);
 			const unsigned reuse = (1u << static_cast<int>(Consumer::SigmaDelta)) | (1u << static_cast<int>(Consumer::DetailPulse)) |
 				(1u << static_cast<int>(Consumer::DebandHold)) | (1u << static_cast<int>(Consumer::SourceMonitorPan));
 			Assert::AreEqual(reuse, off.refused & reuse, L"the de-judder not running: the same consumers are refused");
+		}
+
+		// W2-C1 C1-5 (owner 2026-11-11 06:35): reuse-only consumers get vectors only from the FULL engine (a starter and the camera fit).
+		TEST_METHOD(ReuseOnlyConsumersNeedTheFullEngine)
+		{
+			const unsigned reuse = (1u << static_cast<int>(Consumer::SigmaDelta)) | (1u << static_cast<int>(Consumer::DetailPulse)) |
+				(1u << static_cast<int>(Consumer::DebandHold)) | (1u << static_cast<int>(Consumer::SourceMonitorPan)) |
+				(1u << static_cast<int>(Consumer::GrainMap));
+			const auto make = [](std::initializer_list<Consumer> starters, bool engaged)
+			{
+				Input in;
+				in.enabled = true;
+				in.slotsRun = true;
+				in.queueAheadCapacity = 4;
+				in.starterEngaged = engaged;
+				for (Consumer c : { Consumer::SigmaDelta, Consumer::DetailPulse, Consumer::DebandHold, Consumer::SourceMonitorPan, Consumer::GrainMap })
+					in.wants[static_cast<int>(c)] = true;
+				for (Consumer c : starters)
+					in.wants[static_cast<int>(c)] = true;
+				return in;
+			};
+			// De-judder only (hiccup repair, interpolation alike): partial.
+			for (Consumer s : { Consumer::DejudderExtras, Consumer::HiccupRepair, Consumer::Interpolator })
+			{
+				const Decision d = Decide(make({ s }, true));
+				Assert::IsTrue(d.reason == Reason::EnginePartial && d.mode == Mode::Off, L"partial: the reuse-only consumers are off");
+				Assert::AreEqual(0u, d.served);
+				Assert::AreEqual(reuse, d.partial);
+				Assert::AreEqual(reuse, d.unserved & reuse);
+				Assert::AreEqual(0u, d.refused, L"a starter runs: no refused start");
+				Assert::IsFalse(d.estimate || d.producer, L"the starters run through their own policies");
+				Assert::IsTrue(UnservedText(d).find("without vectors (engine partial: the camera fit does not run)") != std::string::npos);
+				Assert::AreEqual(std::string("Vector engine: partial (no camera fit); ") + UnservedText(d), StatusLine(d));
+				EngineFacts f;
+				f.decision = d;
+				f.starterEngaged = true;
+				f.producerRunning = true;
+				const MotionEngineStatus st = DeriveEngineStatus(f);
+				Assert::IsTrue(st.state == MotionEngineState::On && st.reason == MotionEngineReason::EnginePartial, L"state stays on");
+				Assert::AreEqual(reuse, st.partial);
+				Assert::AreEqual(reuse, st.affected & reuse, L"the partial consumers are affected");
+				const FallbackCatalog::Decision e = FallbackCatalog::MotionEngine(st);
+				Assert::IsTrue(e.engaged && e.id == "motion engine", L"visible");
+				Assert::IsTrue(e.reason.find("motion engine on: engine partial (the camera fit does not run); ") == 0, L"state and reason");
+				Assert::IsTrue(e.reason.find("detail pulse") != std::string::npos && e.reason.find("take their non-motion path") != std::string::npos);
+			}
+			// De-judder + camera fit: the full engine serves them.
+			{
+				const Decision d = Decide(make({ Consumer::DejudderExtras, Consumer::CameraFit }, true));
+				Assert::AreEqual(reuse, d.served & reuse);
+				Assert::AreEqual(0u, d.partial);
+				Assert::IsTrue(d.reason == Reason::Forward);
+			}
+			// Camera fit only: served (the camera fit is a starter).
+			{
+				const Decision d = Decide(make({ Consumer::CameraFit }, false));
+				Assert::AreEqual(reuse, d.served & reuse);
+				Assert::AreEqual(0u, d.partial | d.refused);
+			}
+			// No starter: still a refused start (NoStarter), never partial.
+			{
+				const Decision d = Decide(make({}, false));
+				Assert::IsTrue(d.reason == Reason::NoStarter);
+				Assert::AreEqual(reuse, d.refused);
+				Assert::AreEqual(0u, d.partial);
+			}
+			// Degraded and partial: the degraded words name the starters, the partial ones follow.
+			{
+				EngineFacts f;
+				f.decision = Decide(make({ Consumer::DejudderExtras }, true));
+				f.starterEngaged = true;
+				f.nvofStartError = true;
+				const FallbackCatalog::Decision e = FallbackCatalog::MotionEngine(DeriveEngineStatus(f));
+				Assert::IsTrue(e.reason.find("motion engine degraded: NVIDIA optical flow is not available; dejudder extras use the block searches") == 0);
+				Assert::IsTrue(e.reason.find("; engine partial (the camera fit does not run); ") != std::string::npos);
+			}
 		}
 
 		TEST_METHOD(SynthesisStartersAreRecordedButNeverServedHere)
