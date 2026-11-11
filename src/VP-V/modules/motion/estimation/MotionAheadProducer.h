@@ -238,6 +238,12 @@ namespace MotionAhead
 		void SetDepth(int depth) { maxPendingJobs.store(PendingJobsFor(depth), std::memory_order_release); }
 		// general_rate_fixes for the engine's global vote range (FlowVoteRange).
 		void SetGeneralRates(bool on) { generalRates.store(on, std::memory_order_release); }
+		// Camfix R1 (doc 103 s2: NVOF temporal-hint drift): the engine's temporal hints between consecutive pairs. On by
+		// default (unchanged); off = every pair runs with disableTemporalHints (NvOpticalFlow::Engine::Run continuous = false).
+		// A diagnostic switch for tests and A/B runs; the environment variable VP_NVOF_TEMPORAL_HINTS=0 turns it off at
+		// construction (no configuration key; a default change is an owner decision).
+		void SetTemporalHints(bool on) { temporalHints.store(on, std::memory_order_release); }
+		bool TemporalHints() const { return temporalHints.load(std::memory_order_acquire); }
 
 		// Reads of the slot this producer publishes into (for a standalone producer; the vector engine's consumers read
 		// through its P2View instead): the pair's flow if it is ready (a hit), else null (a miss).
@@ -246,7 +252,7 @@ namespace MotionAhead
 		VpMotion::P2Slot::Stats StoreStats() const { return slot->GetStats(); }
 
 		// extrasMs: the trust extras of the last pair (global, cost, consistency) on the worker.
-		struct Stats { unsigned long long frames = 0, pairs = 0, dropped = 0, failures = 0; double lastPairMs = 0.0, lumaMs = 0.0, extrasMs = 0.0; double pairMsSum = 0.0; /* SK-MV: the sum of all pair times, for the standing-cost line */ };
+		struct Stats { unsigned long long frames = 0, pairs = 0, dropped = 0, failures = 0; double lastPairMs = 0.0, lumaMs = 0.0, extrasMs = 0.0; double pairMsSum = 0.0; /* SK-MV: the sum of all pair times, for the standing-cost line */ unsigned long long hintedPairs = 0; /* camfix R1: pairs run with temporal hints */ };
 		Stats GetStats() const;
 
 		// Bug hunt 35 #1: the stop/restart state (FallbackCatalog::VectorProducer builds the entry).
@@ -280,6 +286,7 @@ namespace MotionAhead
 		std::atomic<uint64_t> lastSubmitted{ 0 };
 		std::atomic<size_t> maxPendingJobs{ 6 };
 		std::atomic<bool> generalRates{ true };
+		std::atomic<bool> temporalHints{ true };   // camfix R1 (SetTemporalHints)
 		std::atomic<int> targetW{ 0 }, targetH{ 0 };
 		std::vector<uint8_t> quarterBuffer;
 		std::string error;

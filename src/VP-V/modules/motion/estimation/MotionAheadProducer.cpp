@@ -175,7 +175,17 @@ namespace MotionAhead
 		return true;
 	}
 
-	Producer::Producer() = default;
+	Producer::Producer()
+	{
+		// Camfix R1: the diagnostic override of the temporal hints (default on, unchanged).
+		char value[8] = {};
+		const DWORD n = GetEnvironmentVariableA("VP_NVOF_TEMPORAL_HINTS", value, static_cast<DWORD>(sizeof(value)));
+		if (n > 0 && n < sizeof(value) && value[0] == '0')
+		{
+			temporalHints.store(false, std::memory_order_release);
+			DebugLog::Log("Motion ahead: NVOF temporal hints OFF (VP_NVOF_TEMPORAL_HINTS=0, diagnostic)");
+		}
+	}
 
 	Producer::~Producer()
 	{
@@ -490,7 +500,8 @@ namespace MotionAhead
 			const int prev = current;
 			// The temporal hints only when the engine's last pair ended at this pair's first frame
 			// (audit 2026-10-16: they carried across seeks, dropped jobs and size skips).
-			const bool continuous = hintSequence == previousSequence && hintGeneration == job.generation;
+			// Camfix R1: and only while the temporal hints are on (SetTemporalHints; default on).
+			const bool continuous = temporalHints.load(std::memory_order_acquire) && hintSequence == previousSequence && hintGeneration == job.generation;
 			hintSequence = UINT64_MAX;
 			// MV7: 1 pair in N is timed (the GPU idle first, then the engine's completion, on this worker's own device) and posted to the
 			// pass-timer inbox the render thread drains; the other pairs run untimed exactly as before.
@@ -551,6 +562,8 @@ namespace MotionAhead
 					stats.extrasMs = extrasMs;
 					stats.lastPairMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 					stats.pairMsSum += stats.lastPairMs;
+					if (continuous)
+						++stats.hintedPairs;
 				}
 			}
 		}
