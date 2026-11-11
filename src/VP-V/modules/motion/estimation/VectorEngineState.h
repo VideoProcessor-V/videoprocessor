@@ -16,6 +16,7 @@
 
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
+#include <VP-V/modules/motion/estimation/MotionResyncReaders.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/motion/estimation/MotionSegment.h>
@@ -88,7 +89,7 @@ namespace VpMotion
 		// SK-MV (MV3): the P2 slot, the ONE store of the NVOF pairs. The producer PUBLISHES into it (PlanProducer injects it with
 		// SetSlot); every consumer reads through P2() (a read-only view), never from the producer. It outlives a producer's
 		// stop and restart; a started producer clears it.
-		std::shared_ptr<VpMotion::P2Slot> p2Slot = std::make_shared<VpMotion::P2Slot>(16);
+		std::shared_ptr<VpMotion::P2Slot> p2Slot = std::make_shared<VpMotion::P2Slot>(MotionAhead::kP2RingPairs);
 		VpMotion::P2View P2() const { return VpMotion::P2View(p2Slot); }
 		// SK-MV (MV2): estimates (optical flow wanted) that found no pair computed ahead and took the matcher path; sustained runs or a
 		// sustained partial miss ratio make the visible "motion" fallback entry (NoPairTracker, VectorProducts.h). Render thread.
@@ -124,6 +125,9 @@ namespace VpMotion
 		// (ApplyMotionInvalidate) and every vector consumer checks the epoch its vectors were made in.
 		MotionValidity::State motionValidity;
 		uint64_t motionValiditySeen = MotionValidity::State::kInitialEpoch;   // render thread
+		// W1-C2a A1: the motion readers the resync "motion" provider registers on each era's Indicator (VectorEngine::RegisterResyncFor).
+		// Declared after motionValidity (its callbacks hold both addresses; the Indicator's owner, the host's Shadow, goes first).
+		VpMotionResync::Readers motionResyncReaders;
 		// S0 motion segment, SHADOW step (P-b1, 2026-10-24 draft): it shares motionValidity, records every live
 		// estimate and withdraws it where the host clears dejudderLiveFieldFrom. Mismatches are counted and
 		// logged; nothing is delivered from it yet, so pixels are unchanged.
