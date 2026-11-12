@@ -12,15 +12,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 43 |
-| Documented rows | 391 |
-| VP-V keys in code (outside Bill's schema lists) | 386 |
-| of which documented | 386 |
-| of which undocumented (appendix A) | 0 |
-| Modules | 45 |
-| Documented rows | 71 |
+| Documented rows | 393 |
 | VP-V keys in code (outside Bill's schema lists) | 387 |
-| of which documented | 66 |
-| of which undocumented (appendix A) | 321 |
+| of which documented | 387 |
+| of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
 ## Modules index
@@ -37,8 +32,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Input | `input.source_analysis.picture.shared.picture_rect` | draft | [README](../../src/VP-V/modules/input/source_analysis/picture/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.events.shared.cut_fade_judge` | draft | [README](../../src/VP-V/modules/input/source_analysis/events/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.identity.shared.source_quality` | draft | [README](../../src/VP-V/modules/input/source_analysis/identity/shared/README.md) | 0 | 0 | 0/0 |
-| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 51 | 32 | 30/32 |
-| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 51 | 33 | 31/33 |
+| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 53 | 33 | 31/33 |
 | Motion | `motion.vector_delivery` | partial | [README](../../src/VP-V/modules/motion/vector_delivery/README.md) | 0 | 9 | 0/9 |
 | Motion | `motion.consumers` | built | [README](../../src/VP-V/modules/motion/consumers/README.md) | 33 | 35 | 28/35 |
 | Repair | `repair.encoding` | placeholder | [README](../../src/VP-V/modules/repair/encoding/README.md) | 0 | 1 | 0/1 |
@@ -187,6 +181,7 @@ Modules: `motion.estimation`, `motion.vector_delivery`, `motion.consumers`.
 | `interpolation_fill_gaps` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Motion > Main > Motion engine and hiccup repair; also VP Renderer > Rendering > Fixes under test (upstream copy greyed while VP-V is on) | Original pathway sets `off` (ADR-0019) | Hiccup repair: when a stream loses up to about 1/6 s of frames the missing frames are filled from the frames either side. status line: motion consumers: <warp failed | same on all (not tiered) |
 | `interpolation_grain` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | enum | preserve, blend | preserve | preserve | VP-V > Proposed retirement > Experiments that lost, and superseded switches | n/a (VP-only): unchanged by the Original pathway | An interpolated picture keeps the grain of the nearer frame (preserve) instead of averaging two grains away (blend). proposed for retirement (group B) | same on all (not tiered) |
 | `motion_ahead_frames` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | int | 0, 1, 2, 3, 4 (above 0: the time-based MINIMUM depth at the content rate - queue floor and engage threshold; the look-ahead runs every frame queued ahead, at most 13 (B1, owner 2026-11-10, doc 91 C); 0 = none ahead) | 4 | 4 | VP-V > Advanced | Original pathway forces 0 | `vector_engine_producer` (look-ahead stores nothing for this size), `motion look-ahead`; "Motion ahead:" log | Motion tier presets: Classic 0, Low 0, Mid 4, Upper 4 |
+| `motion_ahead_frames` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | int | 0, 1, 2, 3, 4 (above 0: the time-based depth at the content rate; 0 = none ahead) | 4 | 4 | VP-V > Advanced | Original pathway forces 0 | `vector_engine_producer` (look-ahead stores nothing for this size), `motion look-ahead`; "Motion ahead:" log | Motion tier presets: Classic 0, Low 0, Mid 4, Upper 4 |
 | `motion_engine` | `motion.estimation` | profile (`vprenderer.<profile>`, motion group) | enum | auto, vp, smooth_motion | auto |  | Motion > Profile details | not forced (either/or: VP motion or libplacebo smooth motion) | smooth motion owns output: output-domain vector consumers fall back visibly ("libplacebo smooth motion owns output") | same on all |
 | `motion_history_fixes` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | on | on | VP-V > Proposed retirement | Original pathway forces off | none of its own (retirement candidate A) | same on all |
 | `optical_flow` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | on | on | VP-V > Advanced | Original pathway forces off | `vector_engine` (unserved consumers), `vector producer` (producer recovering / stopped), `motion look-ahead` (hand-off failures); status line "Vector engine" | Motion tier presets: Classic off, Low off, Mid on, Upper on |
@@ -194,8 +189,8 @@ Modules: `motion.estimation`, `motion.vector_delivery`, `motion.consumers`.
 | `optical_flow_fb_check` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | off | off | VP-V > Advanced | not forced; unused while the Original pathway runs no VP motion estimate | none of its own | same on all |
 | `optical_flow_global` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | on | on | VP-V > Advanced | not forced; unused while the Original pathway runs no VP motion estimate | none of its own | same on all |
 | `optical_flow_global_fallback` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | on | on | VP-V > Advanced | not forced; unused while the Original pathway runs no VP motion estimate | none of its own | same on all |
-| `source_class` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | enum | legacy, measured | legacy | legacy | VP Renderer > Rendering > Fixes under test | n/a (VP-only): unchanged by the Original pathway | Which sources count as film (the de-judder's) and which as video (the interpolator's): legacy = fixed rates (up to 30 fps and 48p are film), measured = film detected in the signal or 2+ refreshes per frame | same on all (not tiered) |
 | `optical_flow_on_demand` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | enum | auto, on, off | auto | auto | VP-V > Advanced | not forced; unused while the Original pathway runs no VP motion estimate | `vector_engine` (render-time pairs on the producer's session) | same on all |
+| `source_class` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | enum | legacy, measured | legacy | legacy | VP Renderer > Rendering > Fixes under test | n/a (VP-only): unchanged by the Original pathway | Which sources count as film (the de-judder's) and which as video (the interpolator's): legacy = fixed rates (up to 30 fps and 48p are film), measured = film detected in the signal or 2+ refreshes per frame | same on all (not tiered) |
 | `vector_demand` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | on | on | VP-V > Advanced; VP-V page > Motion (toggle) | Original pathway forces off | `vector_engine`, `vector_engine_producer`, `vector_engine_global`, `vector producer` (all released when off) | same on all |
 | `vpv.camera.camera_ahead_fit` | `motion.estimation` | [vpv.camera] | bool | on, off | off |  | none yet (a link key, not on the Camera model card: planned VP-V > Motion > Advanced > Camera model) | off (forced; no state, no line) | the fit reads the ahead NVOF pair (`IVectorEngine::FlowOf`) instead of the seed and publishes P7 on time when it can; Ctrl+I / Config status / Ctrl+Alt+D line `camera ahead fit: N on time, M bridged ...` with the on-time target (the skeleton lane through `IExternalDemand::LeaseFor`; `none` without a lane holding P7) and the informational `camera fit: N of M frames late (bridged)`; Fallbacks `camera.ahead.no_target` only while no lane holds P7; deterministic mode: `camera ahead fit: off in deterministic mode` (the bridge path); camera_model off: shown as inert; invalid value: `camera_settings`, default kept | none (switch, not tiered) |
 | `vpv.camera.camera_labels_gpu` | `motion.estimation` | [vpv.camera] | bool | on, off | off |  | VP-V > Motion > Advanced > Camera model (VpvSection; an off box removes the key) | off (forced; no state, no line) | Ctrl+Alt+D "camera labels:" line (computed on the GPU or uploaded from the fit); needs camera_model on, else inert; invalid value: `camera_settings` | none (switch, not tiered) |
