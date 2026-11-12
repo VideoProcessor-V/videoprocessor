@@ -50,7 +50,8 @@ namespace GrainSplit
 	// fallback, automatic recovery once a frame of the current version arrives).
 	constexpr uint32_t kUnitVersion = 4;   // 2: Compact blocks carry the band energies (e1, e2); 3: the v3 law (the two low
 	                                       // bands at half resolution, refs/116; WAIVER-P10V3-01 covers the v2 pins); 4: the grain-keep
-	                                       // law (7 x 7 energy window, kappa 2.5, base sigma floor 3.5 px; refs/116 s11, D4 GO)
+	                                       // law (7 x 7 energy window, kappa 2.5, base sigma floor 3.5 px; refs/116 s11, D4 GO;
+	                                       // e2 / e3 / d3 on the unfloored base so P11's region statistics keep their bands)
 
 	struct Plane
 	{
@@ -93,6 +94,9 @@ namespace GrainSplit
 	}
 	// The base sigma in plane px of a law (sigmaBase x scale with the v4 floor).
 	inline double BaseSigmaPx(const Params& p, double scale) { return (std::max)(p.sigmaBase * scale, p.sigmaBaseMinPx); }
+	// Whether the v4 floor changes the base (then the block energies e2 / e3 that P11 reads come from the UNFLOORED base,
+	// sigmaBase x scale, so the region statistics keep the v2/v3 bands: coordinator ruling 2026-11-12, refs/116 s11).
+	inline bool FloorActive(const Params& p, double scale) { return BaseSigmaPx(p, scale) != p.sigmaBase * scale; }
 
 	// The product of one frame. Planes are full size; N is on the block grid (bw x bh, block B px).
 	struct Split
@@ -102,7 +106,9 @@ namespace GrainSplit
 		Plane s1, s2;                  // grain-free structure bands: f D1, f D2
 		Plane clean, grain;            // clean = base + s1 + s2, grain = Y - clean
 		std::vector<double> N;         // block grain level (codes^2 of D)
-		std::vector<double> e1, e2, e3; // block means of d1^2, d2^2, d3^2 (codes^2; raster block order)
+		std::vector<double> e1, e2, e3; // block means of d1^2, d2u^2, d3^2 (codes^2; raster block order)
+		Plane d2u;                     // the mid band on the UNFLOORED base, G1 - G(sigmaBase s): the region statistics' band
+		                               // (P11); equals d2 when the v4 base floor is inactive (v4 refs/116 s11)
 	};
 
 	inline double Clamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
@@ -252,6 +258,7 @@ namespace GrainSplit
 				a.N[static_cast<size_t>(by) * a.bw + bx] = m;
 			}
 		BlockMeans(a, a.d1, a.d2, a.d3);
+		a.d2u = a.d2;
 		a.f = Plane(y.w, y.h); a.s1 = Plane(y.w, y.h); a.s2 = Plane(y.w, y.h);
 		a.clean = Plane(y.w, y.h); a.grain = Plane(y.w, y.h);
 		for (int yy = 0; yy < y.h; ++yy)
@@ -287,18 +294,23 @@ namespace GrainSplit
 		const Plane g1 = Gauss(y, p.sigmaFine * scale);
 		const Plane yh = V3Half(y);
 		const Plane gbh = V3HalfBlur(yh, BaseSigmaPx(p, scale)), g6h = V3HalfBlur(yh, p.sigmaLow * scale);
+		const bool floored = FloorActive(p, scale);
+		const Plane gbuh = floored ? V3HalfBlur(yh, p.sigmaBase * scale) : gbh;   // the unfloored base (P11's bands)
 		a.base = Plane(y.w, y.h);
 		a.d1 = Plane(y.w, y.h); a.d2 = Plane(y.w, y.h); a.d3 = Plane(y.w, y.h);
-		Plane d(y.w, y.h);
+		Plane d(y.w, y.h), d2u(y.w, y.h), du(y.w, y.h);
 		for (int yy = 0; yy < y.h; ++yy)
 			for (int xx = 0; xx < y.w; ++xx)
 			{
 				const double gb = V3LowAt(gbh, xx, yy), g6 = V3LowAt(g6h, xx, yy);
+				const double gbu = floored ? V3LowAt(gbuh, xx, yy) : gb;
 				a.base.at(xx, yy) = gb;
 				a.d1.at(xx, yy) = y.at(xx, yy) - g1.at(xx, yy);
 				a.d2.at(xx, yy) = g1.at(xx, yy) - gb;
-				a.d3.at(xx, yy) = gb - g6;
+				a.d3.at(xx, yy) = gbu - g6;   // the focus band on the unfloored base (v3 band)
+				d2u.at(xx, yy) = g1.at(xx, yy) - gbu;
 				d.at(xx, yy) = a.d1.at(xx, yy) + a.d2.at(xx, yy);
+				du.at(xx, yy) = y.at(xx, yy) - gbu;   // D on the unfloored base: the grain level N (product, P11) reads it
 			}
 		const size_t nb = static_cast<size_t>(a.bw) * a.bh;
 		std::vector<double> quiet(nb, 0.0);
@@ -314,7 +326,7 @@ namespace GrainSplit
 						if (x1 <= x0 || y1 <= y0) continue;
 						double sum = 0.0;
 						for (int yy = y0; yy < y1; ++yy)
-							for (int xx = x0; xx < x1; ++xx) sum += d.at(xx, yy) * d.at(xx, yy);
+							for (int xx = x0; xx < x1; ++xx) sum += du.at(xx, yy) * du.at(xx, yy);
 						e.push_back(sum / ((x1 - x0) * (y1 - y0)));
 					}
 				std::sort(e.begin(), e.end());
@@ -333,7 +345,8 @@ namespace GrainSplit
 						m = (std::min)(m, quiet[static_cast<size_t>((std::max)(0, (std::min)(a.bh - 1, by + j))) * a.bw + (std::max)(0, (std::min)(a.bw - 1, bx + i))]);
 				a.N[static_cast<size_t>(by) * a.bw + bx] = m;
 			}
-		BlockMeans(a, a.d1, a.d2, a.d3);
+		BlockMeans(a, a.d1, d2u, a.d3);   // e2 / e3 on the unfloored base (P11 reads them)
+		a.d2u = d2u;
 		a.f = Plane(y.w, y.h); a.s1 = Plane(y.w, y.h); a.s2 = Plane(y.w, y.h);
 		a.clean = Plane(y.w, y.h); a.grain = Plane(y.w, y.h);
 		for (int yy = 0; yy < y.h; ++yy)

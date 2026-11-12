@@ -502,12 +502,10 @@ public:
 			for (int f = 0; f < kNumFlags; ++f) total += std::string(" ") + kFlagName[f] + "=" + std::to_string(flagDiff[f]);
 			Logger::WriteMessage(total.c_str());
 			Assert::IsTrue(blocks > 0, L"blocks were compared");
-			// WAIVER-P10V4-02 (law v4, owner D4 GO; pending lead approval): the v4 law differs from v2 BY DESIGN at the 1080p law
-			// (B 16, scale 1: base sigma floor 2.5 -> 3.5 px, 7 x 7 energy window, kappa 2.5). Measured (CPU scratch, same planes,
-			// seeds): B 16 3916 / 4032 = 97.12 % (the 116 disagreements are on the edges class 56 blocks - banding 53, texture>=flatHi 52 -
-			// and the planted-grain classes' edgeContrast flag 60); B 32 1006 / 1008 = 99.80 %. OLD >= 99.5 % for both -> NEW
-			// B 16 >= 96.5 % (measured - 0.62 pt), B 32 unchanged >= 99.5 %.
-			const double minAgree = (B == 16) ? 0.965 : 0.995;
+			// Law v4 keeps the bands P11 reads (N, e2, e3 on the unfloored base; coordinator ruling 2026-11-12, no P11
+			// recalibration): measured on v4 (CPU scratch, same planes and seeds) B 16 4022 / 4032 = 99.75 %, B 32 1006 / 1008 =
+			// 99.80 % (the first v4 cut, with the floored bands, gave 97.12 % at B 16).
+			const double minAgree = 0.995;   // the approved WAIVER-P10V3-02 bound at both block sizes (v4 keeps P11's bands)
 			Assert::IsTrue(static_cast<double>(agree) >= minAgree * static_cast<double>(blocks), Wide(total).c_str());
 		}
 	}

@@ -113,7 +113,9 @@ namespace GrainSplitV3TestsNs
 	inline double EdgeKeepV4(int scaleIndex, Spec sp, double rms)
 	{
 		const bool r3 = rms > 2.0;
-		if (scaleIndex == 0) return sp == Spec::White ? (r3 ? 0.1113 : 0.0859) : (r3 ? 0.1010 : 0.0813);
+		// Re-measured after the coordinator's unfloored-band ruling (N, e2, e3 on the unfloored base): scale 1 white
+		// 0.0170 / 0.0787, film 0.0134 / 0.0681 (rms 1 / 3; first v4 pins 0.0859 / 0.1113, 0.0813 / 0.1010).
+		if (scaleIndex == 0) return sp == Spec::White ? (r3 ? 0.0787 : 0.0170) : (r3 ? 0.0681 : 0.0134);
 		return sp == Spec::White ? (r3 ? 0.3251 : 0.3228) : (r3 ? 0.3042 : 0.3031);
 	}
 
@@ -311,21 +313,18 @@ namespace GrainSplitV3TestsNs
 						// Measured R (v3 / v2; the v3 half-resolution low band carries less d3 energy than the full-resolution one):
 						//   flat, gradient: scale 1 0.8954 (|R - 1| = 0.105 > 0.05, so pinned to measured +- 0.05, reported to the lead),
 						//                   scale 2 0.9611 (|R - 1| <= 0.05 asserted);  texture: scale 1 0.7484, scale 2 0.8590.
-						// WAIVER-P10V4-02 (law v4, owner D4 GO; pending lead approval): the v4 base sigma floor (2.5 -> 3.5 px at scale 1)
-						// narrows the d3 band (base - low), so the v4 d3 energy at the 1080p law is a fraction of v2's. Measured R:
-						//   scale 1 flat/gradient 0.2688 (old pin 0.8954), scale 1 texture 0.0776 (old pin 0.7484); scale 2 unchanged
-						//   (0.9611 flat/gradient, 0.8590 texture). NEW pins (+- 0.05): 0.2688 / 0.0776 at scale 1; scale 2 as before.
-						const double pinCentre = (c == Cls::Texture) ? (si == 0 ? 0.0776 : 0.8590) : (si == 0 ? 0.2688 : 1.0);
+						// v4 keeps d3 / e3 (and e2, N) on the UNFLOORED base (coordinator ruling 2026-11-12: P11's bands unchanged), so
+						// the approved WAIVER-P10V3-02 pins apply unchanged: scale 1 flat/gradient 0.8954, texture 0.7484 (measured
+						// again on v4: 0.8954 / 0.7484); scale 2 |R - 1| <= 0.05 (0.9611), texture 0.8590.
+						const double pinCentre = (c == Cls::Texture) ? (si == 0 ? 0.7484 : 0.8590) : (si == 0 ? 0.8954 : 1.0);
 						Require(std::fabs(R - pinCentre) <= 0.05, std::string("e3 aggregate ratio within pin +- 0.05 (WAIVER-P10V3-02 / P10V4-02): ") + buf3);
 						if (c != Cls::Texture)
 						{
-							// WAIVER-P10V4-02 (law v4; pending lead approval): at scale 1 the v4 base sigma floor changes the block
-							// noise estimate N by design. Measured (flat / gradient): mean N rel 0.0296, worst 0.1006 / 0.1061.
-							// OLD 1 % / 5 % -> NEW scale 1: mean <= 3.5 % (measured + 0.0054), worst <= 12 % (measured + 0.0139).
-							// Scale 2 unchanged (measured mean 0.0005, worst 0.0021): still 1 % / 5 %.
-							const double meanLim = (si == 0) ? 0.035 : 0.01, worstLim = (si == 0) ? 0.12 : 0.05;
-							Require(sumN / cnt <= meanLim, std::string("N mean relative error limit (1 %; 3.5 % at scale 1, WAIVER-P10V4-02): ") + buf2);
-							Require(worstN <= worstLim, std::string("N worst block relative error limit (5 %; 12 % at scale 1, WAIVER-P10V4-02): ") + buf);
+							// N is computed on the unfloored base in v4 (the product's grain level, read by P11 and TD), so the
+							// original P10V3-T4-CAL limits apply at both laws: mean <= 1 %, worst block <= 5 %.
+							const double meanLim = 0.01, worstLim = 0.05;
+							Require(sumN / cnt <= meanLim, std::string("N mean relative error limit 1 %: ") + buf2);
+							Require(worstN <= worstLim, std::string("N worst block relative error limit 5 %: ") + buf);
 						}
 					}
 				}

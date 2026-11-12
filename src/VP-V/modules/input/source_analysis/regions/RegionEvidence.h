@@ -310,7 +310,9 @@ namespace RegionEvidence
 		for (int y = s.y0; y < s.y1; ++y)
 			for (int x = s.x0; x < s.x1; ++x)
 			{
-				const T a = T(split.d1.at(x, y)), b = T(split.d2.at(x, y)), c = T(split.d3.at(x, y));
+				// d2u: the mid band on the unfloored base (GrainSplit v4: equals d2 unless the base floor is active), so the
+				// region statistics keep their band (coordinator ruling 2026-11-12; P10's GPU blocks carry the same e2).
+				const T a = T(split.d1.at(x, y)), b = T(split.d2u.at(x, y)), c = T(split.d3.at(x, y));
 				e1 += a * a; e2 += b * b; e3 += c * c;
 			}
 		const T inv = T(1) / T((s.x1 - s.x0) * (s.y1 - s.y0));
