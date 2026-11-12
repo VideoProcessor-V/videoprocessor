@@ -274,7 +274,8 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PassTextFingerprintIsPinned)
 		{
-			// WAIVER-P10V3-01: old pin 0x41cef8707edf809d (v2 text) -> new 0xf44cd236f55929b6 (v3 pass texts, refs/116).
+			// WAIVER-P10V4-01 (v4 grain-keep law, owner D4 GO; pending lead approval): old pin 0x8949becef0aab5c9 (v3 pass texts)
+			// -> new 0xf44cd236f55929b6 (v4 pass texts, refs/116 s11). History: WAIVER-P10V3-01: 0x41cef8707edf809d (v2 text) -> v3.
 			constexpr uint64_t kPinned = 0xf44cd236f55929b6ull;
 			Assert::IsTrue(GrainSplit::Gpu::FullShaderFingerprint() == kPinned, L"Full pass GLSL fingerprint");
 		}

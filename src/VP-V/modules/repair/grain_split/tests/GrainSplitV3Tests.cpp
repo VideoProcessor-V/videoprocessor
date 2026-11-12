@@ -6,15 +6,18 @@
 #endif
 #include "CppUnitTest.h"
 
-// repair.grain_split v3 (refs/116 s4-s6): the CPU reference of the v3 law (GrainSplit::Compute, low bands at half
-// resolution) against the v2 law (GrainSplit::ComputeV2, the A/B baseline only). CPU only, deterministic (fixed seeds).
+// repair.grain_split v3/v4 (refs/116 s4-s6, s11): the CPU reference of the CURRENT law (GrainSplit::Compute = the v4 law:
+// v3 structure with the 7 x 7 energy window, kappa 2.5, base sigma floor 3.5 plane px) against the v2 law
+// (GrainSplit::ComputeV2 with ParamsV2(), the A/B baseline only). CPU only, deterministic (fixed seeds).
+// The Row fields and test names keep the 'v3' spelling for the current law (history); the law under test is v4.
 //
 // The grain-keep metric (refs/116 s4): paired frames S (structure) and S + Gt (planted zero-mean Gaussian grain),
 //   G_kept = grain(S + Gt) - grain(S);  keep = <G_kept, Gt> / <Gt, Gt>;  leak = ||Gt - G_kept||^2 / ||Gt||^2,
 // evaluated on the interior (a 2-block margin dropped), per region class. Every number is logged.
 //
-// Owner decision D4 (near-edge acceptance, film-like grain on flat at scale 1, texture) is OPEN: those rows are only
-// reported ('D4 pending'), never given a threshold here.
+// Owner decision D4 (GO 2026-11-12): the 1080p grain law must keep >= 0.95 on flat/gradient/dark-flat and >= 0.90 on
+// texture (GrainSplitV4MeetsTheOwnerBandAt1080pLaw); near-edge stays REPORT-ONLY (logged, its measured v4 keep pinned
+// only against drift, WAIVER-P10V4-02).
 
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
@@ -106,6 +109,14 @@ namespace GrainSplitV3TestsNs
 
 	struct Keep { double keep = 0.0, leak = 0.0; };
 
+	// WAIVER-P10V4-02: the measured v4 near-edge keep (this metric, seed 7, scalar CPU reference) per law / spectrum / rms.
+	inline double EdgeKeepV4(int scaleIndex, Spec sp, double rms)
+	{
+		const bool r3 = rms > 2.0;
+		if (scaleIndex == 0) return sp == Spec::White ? (r3 ? 0.1113 : 0.0859) : (r3 ? 0.1010 : 0.0813);
+		return sp == Spec::White ? (r3 ? 0.3251 : 0.3228) : (r3 ? 0.3042 : 0.3031);
+	}
+
 	inline GrainSplit::Split Law(bool v3, const Plane& y, const Geo& g)
 	{
 		return v3 ? GrainSplit::Compute(y, g.scale, g.B) : GrainSplit::ComputeV2(y, g.scale, g.B);
@@ -191,8 +202,14 @@ namespace GrainSplitV3TestsNs
 							Log(RowText(r));
 							if (c == Cls::Edges)
 							{
-								// The near-edge acceptance is open owner decision D4: no threshold invented, only the 0.02 guard.
-								Require(r.v3.keep >= r.v2.keep - 0.02, std::string("edges v3 keep >= v2 keep - 0.02 (D4 pending): ") + RowText(r));
+								// WAIVER-P10V4-02 (law v4, owner D4 GO; pending lead approval): near-edge is report-only per owner D4; v4
+								// trades near-edge keep for film/texture keep. OLD: edges v4 keep >= v2 keep - 0.02. NEW: the row is
+								// logged (above, with the v2 keep) and the measured v4 keep is pinned to +-0.03 (EdgeKeepV4):
+								// 1080p law (scale 1) 0.0859/0.1113 white, 0.0813/0.1010 film (rms 1/3) against v2 0.2005/0.2849 and
+								// 0.1768/0.2479 (the old guard failed by 0.09-0.17); 4K law (scale 2) 0.3228/0.3251 white,
+								// 0.3031/0.3042 film (>= v2 there).
+								const double pin = EdgeKeepV4(si, sp, rms);
+								Require(std::fabs(r.v3.keep - pin) <= 0.03, std::string("edges v4 keep within pin +- 0.03 (WAIVER-P10V4-02, report-only per D4): ") + RowText(r));
 							}
 							else
 								Require(r.v3.keep >= r.v2.keep - 0.01, std::string("v3 keep >= v2 keep - 0.01: ") + RowText(r));
@@ -201,7 +218,8 @@ namespace GrainSplitV3TestsNs
 
 		TEST_METHOD(GrainSplitV3ReportsOpenRows)
 		{
-			// No assertion: the rows the owner must decide (D4). Film-like flat and texture at scale 1, edges at both scales.
+			// No assertion: the rows that were owner decision D4 (film-like flat and texture at scale 1 are now asserted by
+			// GrainSplitV4MeetsTheOwnerBandAt1080pLaw; edges are report-only per D4). Logged for the record.
 			for (double rms : { 1.0, 3.0 })
 			{
 				Log("D4 pending: " + RowText(RunRow(Cls::Flat, Spec::Film, 0, rms)));
@@ -246,8 +264,14 @@ namespace GrainSplitV3TestsNs
 					std::snprintf(buf, sizeof(buf), "scale%d %-8s mean|clean_v3-clean_v2| whole %.4f, interior %.4f code, max %.4f code", si + 1, ClsName(c), mean, imean, mx);
 					Log(buf);
 					// The limits apply to the interior mean (the metric's own region; the clamped plane border is not graded).
-					if (c == Cls::Texture) Require(imean <= 0.40, std::string("texture interior mean clean difference <= 0.40: ") + buf);
-					else if (c != Cls::Edges) Require(imean <= 0.06, std::string("flat-class interior mean clean difference <= 0.06: ") + buf);
+					// WAIVER-P10V4-02 (law v4, owner D4 GO; pending lead approval): at the 1080p law (scale 1) the v4 law differs
+					// from v2 BY DESIGN (base sigma floor 2.5 -> 3.5 px, 7 x 7 energy window, kappa 2.5), so the v3 'closely' limits
+					// cannot describe it. Measured interior means (v4 vs v2): scale 1 flat/gradient/dark-flat 0.1370 code, texture
+					// 3.1457 code. OLD 0.06 / 0.40 -> NEW scale 1: 0.17 (measured + 0.033) / 3.5 (measured + 0.35).
+					// Scale 2 (4K law) unchanged and still asserted at the old limits (measured 0.0140 flat, 0.0319 texture).
+					const double flatLim = (si == 0) ? 0.17 : 0.06, texLim = (si == 0) ? 3.5 : 0.40;
+					if (c == Cls::Texture) Require(imean <= texLim, std::string("texture interior mean clean difference limit (0.40; 3.5 at scale 1, WAIVER-P10V4-02): ") + buf);
+					else if (c != Cls::Edges) Require(imean <= flatLim, std::string("flat-class interior mean clean difference limit (0.06; 0.17 at scale 1, WAIVER-P10V4-02): ") + buf);
 
 					if (c == Cls::Flat || c == Cls::Gradient || c == Cls::Texture)
 					{
@@ -281,17 +305,27 @@ namespace GrainSplitV3TestsNs
 						char buf3[160];
 						std::snprintf(buf3, sizeof(buf3), "scale%d %-8s e3 aggregate ratio R = sum e3_v3 / sum e3_v2 = %.4f", si + 1, ClsName(c), R);
 						Log(buf3);
-						// WAIVER-P10V3-02: band d3 has one live reader (P11); TD will read the split later; re-check at the TD build.
+						// WAIVER-P10V3-02 (v3) / WAIVER-P10V4-02 (v4 at scale 1): band d3 has one live reader (P11); TD will read the
+						// split later; re-check at the TD build.
 						// e3 is asserted as the aggregate ratio R over the interior blocks, pinned to the measured value +- 0.05.
 						// Measured R (v3 / v2; the v3 half-resolution low band carries less d3 energy than the full-resolution one):
 						//   flat, gradient: scale 1 0.8954 (|R - 1| = 0.105 > 0.05, so pinned to measured +- 0.05, reported to the lead),
 						//                   scale 2 0.9611 (|R - 1| <= 0.05 asserted);  texture: scale 1 0.7484, scale 2 0.8590.
-						const double pinCentre = (c == Cls::Texture) ? (si == 0 ? 0.7484 : 0.8590) : (si == 0 ? 0.8954 : 1.0);
-						Require(std::fabs(R - pinCentre) <= 0.05, std::string("e3 aggregate ratio within pin +- 0.05 (WAIVER-P10V3-02): ") + buf3);
+						// WAIVER-P10V4-02 (law v4, owner D4 GO; pending lead approval): the v4 base sigma floor (2.5 -> 3.5 px at scale 1)
+						// narrows the d3 band (base - low), so the v4 d3 energy at the 1080p law is a fraction of v2's. Measured R:
+						//   scale 1 flat/gradient 0.2688 (old pin 0.8954), scale 1 texture 0.0776 (old pin 0.7484); scale 2 unchanged
+						//   (0.9611 flat/gradient, 0.8590 texture). NEW pins (+- 0.05): 0.2688 / 0.0776 at scale 1; scale 2 as before.
+						const double pinCentre = (c == Cls::Texture) ? (si == 0 ? 0.0776 : 0.8590) : (si == 0 ? 0.2688 : 1.0);
+						Require(std::fabs(R - pinCentre) <= 0.05, std::string("e3 aggregate ratio within pin +- 0.05 (WAIVER-P10V3-02 / P10V4-02): ") + buf3);
 						if (c != Cls::Texture)
 						{
-							Require(sumN / cnt <= 0.01, std::string("N mean relative error <= 1 %: ") + buf2);
-							Require(worstN <= 0.05, std::string("N worst block relative error <= 5 %: ") + buf);
+							// WAIVER-P10V4-02 (law v4; pending lead approval): at scale 1 the v4 base sigma floor changes the block
+							// noise estimate N by design. Measured (flat / gradient): mean N rel 0.0296, worst 0.1006 / 0.1061.
+							// OLD 1 % / 5 % -> NEW scale 1: mean <= 3.5 % (measured + 0.0054), worst <= 12 % (measured + 0.0139).
+							// Scale 2 unchanged (measured mean 0.0005, worst 0.0021): still 1 % / 5 %.
+							const double meanLim = (si == 0) ? 0.035 : 0.01, worstLim = (si == 0) ? 0.12 : 0.05;
+							Require(sumN / cnt <= meanLim, std::string("N mean relative error limit (1 %; 3.5 % at scale 1, WAIVER-P10V4-02): ") + buf2);
+							Require(worstN <= worstLim, std::string("N worst block relative error limit (5 %; 12 % at scale 1, WAIVER-P10V4-02): ") + buf);
 						}
 					}
 				}
@@ -324,6 +358,33 @@ namespace GrainSplitV3TestsNs
 					}
 				}
 			}
+		}
+
+		TEST_METHOD(GrainSplitV4MeetsTheOwnerBandAt1080pLaw)
+		{
+			// Owner D4 GO 2026-11-12: the 1080p law (scale 1, B 16) keeps >= 0.95 of planted grain on flat / gradient / dark-flat and
+			// >= 0.90 on texture, white and film-like grain, rms 1 and 3. Near-edge is report-only (not asserted). Margins logged.
+			const Cls flatCls[] = { Cls::Flat, Cls::Gradient, Cls::DarkFlat };
+			double worstFlat = 1e9, worstTex = 1e9;
+			for (Spec sp : { Spec::White, Spec::Film })
+				for (double rms : { 1.0, 3.0 })
+				{
+					for (Cls c : flatCls)
+					{
+						const Row r = RunRow(c, sp, 0, rms);
+						Log(RowText(r));
+						worstFlat = (std::min)(worstFlat, r.v3.keep);
+						Require(r.v3.keep >= 0.95, std::string("v4 keep >= 0.95 (flat/gradient/dark-flat, 1080p law): ") + RowText(r));
+					}
+					const Row t = RunRow(Cls::Texture, sp, 0, rms);
+					Log(RowText(t));
+					worstTex = (std::min)(worstTex, t.v3.keep);
+					Require(t.v3.keep >= 0.90, std::string("v4 keep >= 0.90 (texture, 1080p law): ") + RowText(t));
+				}
+			char buf[200];
+			std::snprintf(buf, sizeof(buf), "1080p law margins: worst flat-class keep %.4f (margin %+.4f over 0.95), worst texture keep %.4f (margin %+.4f over 0.90)",
+				worstFlat, worstFlat - 0.95, worstTex, worstTex - 0.90);
+			Log(buf);
 		}
 
 		TEST_METHOD(GrainSplitV3KeepsGrainInTextureAt4kLaw)

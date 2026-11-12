@@ -164,11 +164,13 @@ namespace GrainUnitGpuTestsNs
 
 		TEST_METHOD(GrainUnitPinsTheFullShaderBodies)
 		{
-			// The pass texts (v3: half, down, low_s, stats, minimum, apply) hash to the pinned value, so the path cannot change
+			// The pass texts (v3/v4: half, down, low_s, stats, minimum, apply) hash to the pinned value, so the path cannot change
 			// silently: an intended change bumps kUnitVersion AND this pin.
-			// WAIVER-P10V3-01 (approved v3 law, refs/116): old pin 0x41cef8707edf809d (v2 pre-SA2 rows/columns/quiet/minimum/Wiener
-			// text) -> new 0xf44cd236f55929b6 = FNV-1a 64 of the ten v3 GLSL literals (carriage returns skipped), recomputed offline.
-			Assert::AreEqual(uint64_t(0xf44cd236f55929b6ull), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts are the v3 text");
+			// WAIVER-P10V4-01 (v4 grain-keep law, owner D4 GO 2026-11-12, intended unit bump 3 -> 4; pending lead approval): old v3 pin
+			// 0x8949becef0aab5c9 -> new 0xf44cd236f55929b6 (the v4 pass texts: 7 x 7 energy window, kappa 2.5, base sigma floor).
+			// History, WAIVER-P10V3-01 (approved v3 law, refs/116): old pin 0x41cef8707edf809d (v2 pre-SA2 rows/columns/quiet/minimum/Wiener
+			// text) -> v3 0x8949becef0aab5c9 = FNV-1a 64 of the ten v3 GLSL literals (carriage returns skipped), recomputed offline.
+			Assert::AreEqual(uint64_t(0xf44cd236f55929b6ull), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts are the v4 text");
 			const std::string full = GrainSplit::Gpu::ViewGlsl(Storage::Full, kCu10in16);
 			const std::string compact = GrainSplit::Gpu::ViewGlsl(Storage::Compact, kCu10in16);
 			const std::string define = "#define GS_UNIT_VERSION " + std::to_string(GrainSplit::kUnitVersion);

@@ -421,11 +421,12 @@ namespace ProductCatalogTestsNs
 				Assert::IsFalse(VerifyUnit(c.id, c.unitVersion + 1, &d), L"a reader of another version engages the fallback");
 				Assert::IsTrue(d.engaged);
 			}
-			// P10/P10c: the grain split unit's own constant (v3, GrainSplit::kUnitVersion = 3), checked above.
-			// WAIVER-P10V3-01 (rule 28): an INTENDED unit-version bump 2 -> 3 with the v3 law (refs/116; ProductCatalog.h
-			// kExpectedGrainSplitUnit = 3 in the same package), not a weakening: the assertion still pins one exact value.
-			Assert::AreEqual(3u, RowOf(kP10GrainSplit)->unitVersion);
-			Assert::AreEqual(3u, RowOf(kP10cGrainSplitChroma)->unitVersion);
+			// P10/P10c: the grain split unit's own constant (v4, GrainSplit::kUnitVersion = 4), checked above.
+			// WAIVER-P10V4-01 (rule 28; pending lead approval): an INTENDED unit-version bump 3 -> 4 with the v4 grain-keep law
+			// (refs/116 s11, owner D4 GO 2026-11-12; ProductCatalog.h kExpectedGrainSplitUnit = 4 in the same package), not a
+			// weakening: the assertion still pins one exact value. History: WAIVER-P10V3-01, 2 -> 3.
+			Assert::AreEqual(4u, RowOf(kP10GrainSplit)->unitVersion);
+			Assert::AreEqual(4u, RowOf(kP10cGrainSplitChroma)->unitVersion);
 
 			FallbackCatalog::Decision bad;
 			Assert::IsFalse(VerifyUnit(kP7CameraFit, CameraLink::kCameraUnitVersion + 1, &bad));
