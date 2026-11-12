@@ -70,6 +70,33 @@ namespace VpMotion
 			out.liveGridH = live->params.h;
 			return true;
 		}
+		// Y1b: the matcher's snapshot of the pair before the live one, over CaptureSnapshot / SnapshotFieldSet (the matcher's own lease
+		// generation). SnapFieldFrom is the one that asks first (VectorEngine::FieldOf): a LOST lease answers 0 and is counted there, exactly
+		// like every other lost read (NoteSnapshotLeaseLost -> the "motion snapshot" fallback); SnapField only reads.
+		uint64_t SnapFieldFrom() const override
+		{
+			Dejudder::IFieldSource::Set set;
+			if (!dejudder)
+				return 0;
+			switch (SnapshotFieldSet(dejudder->SnapshotGeneration(), set))
+			{
+			case Dejudder::IFieldSource::SnapshotState::Valid:
+				return set.field ? set.from : 0;
+			case Dejudder::IFieldSource::SnapshotState::Lost:
+				++snapshotLeaseLostReads_;   // what NoteSnapshotLeaseLost does (this reader is const)
+				snapshotLeaseLost_ = true;
+				return 0;
+			default:
+				return 0;
+			}
+		}
+		pl_tex SnapField() const override
+		{
+			Dejudder::IFieldSource::Set set;
+			if (!dejudder || SnapshotFieldSet(dejudder->SnapshotGeneration(), set) != Dejudder::IFieldSource::SnapshotState::Valid)
+				return nullptr;
+			return set.field;
+		}
 
 		// ---- SK-MV pass-through (TEMPORARY until P5c): Dejudder::IFieldSource ----------------------------------
 		// ONE source for the renderer's motion reads when the matcher is bound (RunDejudderEstimate binds it). Live: the motion segment's
@@ -232,8 +259,8 @@ namespace VpMotion
 		VectorEngine& engine_;
 		Dejudder::IFieldSource::Set snapshotSet_;   // render thread
 		uint64_t snapshotGeneration_ = 0;           // the matcher's snapshot lease generation it was captured under (0 = none)
-		bool snapshotLeaseLost_ = false;
-		unsigned long long snapshotLeaseLostReads_ = 0;
+		mutable bool snapshotLeaseLost_ = false;                  // mutable: the const IMatcherView read counts a lost lease
+		mutable unsigned long long snapshotLeaseLostReads_ = 0;
 		FallbackCatalog::SnapshotLeaseNotes snapshotLeaseNotes_;
 	};
 }

@@ -562,6 +562,7 @@ bool LibplaceboVideoRenderer::Impl::EstimateAhead(uint64_t sourceSequence, uint6
 	{
 		if (timing) timing->BeginStage(AlphaD3D11FrameGpuTimer::Stage::CoreRender);
 		const bool done = dejudder->SnapshotForWarp();
+		if (done) vectorEngine.NoteSnapshotTaken(dejudderLiveFieldFrom);   // Y1b: the engine's snapshot record follows only a snapshot that succeeded
 		if (timing) timing->EndStage();
 		return done;
 	};

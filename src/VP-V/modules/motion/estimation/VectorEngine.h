@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -74,6 +75,10 @@ namespace VpMotion
 			bool skipped = false;              // on a false return: the matcher skipped the pair (a cut / flash)
 		};
 		virtual bool LiveSeed(Seed& out) const { out = Seed(); return false; }
+		// Y1b: the matcher's SNAPSHOT of the pair before the live one (captured by SnapshotForWarp ahead of an ahead estimate) and the A of the
+		// pair it holds; null / 0 = none or the snapshot lease was lost (the implementer counts that: motion snapshot fallback). Defaults: none.
+		virtual pl_tex SnapField() const { return nullptr; }
+		virtual uint64_t SnapFieldFrom() const { return 0; }
 	};
 
 	// K4: the guidance sink handed to the pre-estimate hook, 1:1 onto the matcher's SetCameraGuidance.
@@ -325,6 +330,11 @@ namespace VpMotion
 		// calls it without a lock); the hook object may be destroyed only after the clear has returned.
 		void SetPreEstimateHook(IPreEstimateHook* hook) override { preEstimateHook_.store(hook, std::memory_order_release); }
 		void SetCameraFitWanted(bool wanted) override { cameraFitWanted_.store(wanted, std::memory_order_release); }
+		// Y1b: ONE observer of the P2 slot (IVectorEngine::SetP2PublishSink). Adds the validity epoch and the whole-frame usability to what the slot says.
+		void SetP2PublishSink(std::function<void(const VpMotion::P2Published&)> sink) override;
+		// Y1b: the estimate ahead took the matcher's snapshot of the live pair whose A is `liveFrom` (SnapshotForWarp returned true): the NEXT
+		// successful estimate moves that record to a snapshot slot (and only then). Render thread.
+		void NoteSnapshotTaken(uint64_t liveFrom) { snapshotOfFrom_ = liveFrom; }
 		bool CameraFitWanted() const { return cameraFitWanted_.load(std::memory_order_acquire); }
 		// Reservations (RefinedFieldOf, SubmitLongPair ...): IVectorEngine's "absent" defaults.
 
@@ -365,8 +375,23 @@ namespace VpMotion
 		std::atomic<IPreEstimateHook*> preEstimateHook_{ nullptr };
 		std::atomic<bool> cameraFitWanted_{ false };   // SK-W stage D: the external CameraFit want, merged into the next decision
 		struct FieldRecord { uint64_t from = 0, to = 0, epoch = 0; };
-		FieldRecord field_;                 // the last successful estimate (render thread)
-		uint64_t eraFirstFrom_ = 0;         // the A of the first successful estimate in field_.epoch
+		// Y1b: slot 0 = the LIVE record (the last successful estimate), slots 1.. = SNAPSHOT records (older pairs the matcher's snapshot still
+		// holds), newest first. B3-Z raises the depth to 1 + D by changing kFieldSlots; every access goes through the helpers below.
+		static constexpr size_t kFieldSlots = 2;
+		FieldRecord fields_[kFieldSlots];   // render thread
+		uint64_t snapshotOfFrom_ = 0;       // the A of the live pair the last ahead snapshot captured (0 = none pending)
+		FieldRecord& RecordLive() { return fields_[0]; }
+		const FieldRecord& RecordLive() const { return fields_[0]; }
+		const FieldRecord& RecordSnapshot(size_t i) const { return fields_[i + 1 < kFieldSlots ? i + 1 : kFieldSlots - 1]; }   // i = 0 .. kFieldSlots - 2
+		// The slot holding the pair that ends at `to` (0 = live), or kFieldSlots when none does.
+		size_t FindByTo(uint64_t to) const
+		{
+			for (size_t i = 0; i < kFieldSlots; ++i)
+				if (fields_[i].from != 0 && fields_[i].to == to)
+					return i;
+			return kFieldSlots;
+		}
+		uint64_t eraFirstFrom_ = 0;         // the A of the first successful estimate in RecordLive().epoch
 		struct GlobalRecord { uint64_t from = 0, to = 0, epoch = 0; bool valid = false; double x = 0, y = 0; };
 		static constexpr size_t kGlobalRing = 16;   // the link may ask about a pair a frame or so after it was taken
 		GlobalRecord global_[kGlobalRing];          // slot = to % kGlobalRing

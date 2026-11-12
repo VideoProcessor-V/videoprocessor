@@ -484,6 +484,7 @@ namespace VpMotion
 
 	VectorEngine::~VectorEngine()
 	{
+		p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // Y1b: no producer call may reach this engine after here
 		// Contract (SetPreEstimateHook): the consumer clears its hook before the engine goes; say so if it did not.
 		if (preEstimateHook_.load(std::memory_order_acquire) != nullptr)
 			DebugLog::Log("Vector engine: destroyed with the pre-estimate hook still registered (the consumer must clear it first)");
@@ -562,11 +563,35 @@ namespace VpMotion
 		// recorded (the old record stays and is no longer current either).
 		if (epochAtChoice == 0 || epochAtChoice != motionValidity.Epoch())
 			return;
-		if (epochAtChoice != field_.epoch || field_.from == 0)
+		FieldRecord& live = RecordLive();
+		if (epochAtChoice != live.epoch || live.from == 0)
 			eraFirstFrom_ = aSequence;
-		field_.from = aSequence;
-		field_.to = bSequence;
-		field_.epoch = epochAtChoice;
+		// Y1b: the old live record goes to the snapshot slot ONLY when the matcher's snapshot of exactly that pair succeeded (the ahead
+		// estimate's SnapshotForWarp, told through NoteSnapshotTaken) and it is still of the current epoch; otherwise it is gone, as before.
+		if (snapshotOfFrom_ != 0 && live.from == snapshotOfFrom_ && motionValidity.Current(live.epoch))
+			for (size_t i = kFieldSlots - 1; i > 0; --i)
+				fields_[i] = fields_[i - 1];
+		snapshotOfFrom_ = 0;
+		live.from = aSequence;
+		live.to = bSequence;
+		live.epoch = epochAtChoice;
+	}
+
+	void VectorEngine::SetP2PublishSink(std::function<void(const VpMotion::P2Published&)> sink)
+	{
+		if (!sink)
+		{
+			p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // returns only when no call is in flight
+			return;
+		}
+		// Runs on the producer worker, after the slot stored the pair, outside the store's mutex. `this` is safe: ~VectorEngine clears it first.
+		p2Slot->SetObserver([this, sink](const VpMotion::P2Published& info, const MotionAhead::FlowPtr& flow)
+		{
+			VpMotion::P2Published out = info;
+			out.epoch = motionValidity.Epoch();
+			out.globalUsable = flow && flow->globalSet && flow->global[0][2] < 0.9f;   // VectorDemand::SampleGlobal's rule (z < 0.9); a FACT, not a gate
+			sink(out);
+		});
 	}
 
 	FallbackCatalog::Decision VectorEngine::NoteHookOutcome(bool failed, const std::string& what)
@@ -607,7 +632,7 @@ namespace VpMotion
 	uint64_t VectorEngine::LatestVerifiedFieldSeq() const
 	{
 		VerifiedField field;
-		return FieldOf(field_.to, field) ? field_.to : 0;
+		return FieldOf(RecordLive().to, field) ? RecordLive().to : 0;   // the LIVE `to` (a snapshot slot never changes what "latest" means)
 	}
 
 	uint64_t VectorEngine::FieldEra() const
@@ -617,23 +642,42 @@ namespace VpMotion
 
 	bool VectorEngine::FieldOf(uint64_t seq, VerifiedField& out) const
 	{
-		if (!matcher_ || seq == 0 || field_.from == 0 || seq != field_.to || matcher_->LiveFieldFrom() != field_.from ||
-			!motionValidity.Current(field_.epoch))
+		if (!matcher_ || seq == 0)
 			return false;
-		const pl_tex fwd = matcher_->LiveField();
+		// Y1b: a pair in either slot, keyed by `to`. The live slot is read from the matcher's live outputs, a snapshot slot from its snapshot
+		// (which must still hold exactly that pair: a lost lease or a newer capture answers absent, counted by the matcher view).
+		const size_t slot = FindByTo(seq);
+		if (slot >= kFieldSlots)
+			return false;
+		const FieldRecord& rec = fields_[slot];
+		if (!motionValidity.Current(rec.epoch))
+			return false;
+		pl_tex fwd = nullptr;
+		if (slot == 0)
+		{
+			if (matcher_->LiveFieldFrom() != rec.from)
+				return false;
+			fwd = matcher_->LiveField();
+		}
+		else
+		{
+			if (matcher_->SnapFieldFrom() != rec.from)
+				return false;
+			fwd = matcher_->SnapField();
+		}
 		if (!fwd)
 			return false;
 		out = VerifiedField();
-		out.seq = field_.to;
-		out.pairFrom = field_.from;
-		out.pairTo = field_.to;
+		out.seq = rec.to;
+		out.pairFrom = rec.from;
+		out.pairTo = rec.to;
 		out.fwd = fwd;
 		out.gridW = fwd->params.w;
 		out.gridH = fwd->params.h;
 		out.blockSize = 16;          // one texel per 16x16 source block (MotionWarp::Field)
 		out.scaleToSourcePx = 1.0f;  // the field's vectors are in source px
 		// The stamp of the pair's later frame from the bound Indicator (resync on); unbound: the default Stamp.
-		motionValidity.StampAt(field_.to, out.stamp);
+		motionValidity.StampAt(rec.to, out.stamp);
 		return true;
 	}
 
@@ -645,8 +689,9 @@ namespace VpMotion
 	bool VectorEngine::SeedFieldOf(uint64_t pairTo, SeedField& out) const
 	{
 		out = SeedField();   // absence NotSeeded unless the matcher says the live pair was skipped
-		if (!matcher_ || pairTo == 0 || field_.from == 0 || pairTo != field_.to || matcher_->LiveFieldFrom() != field_.from ||
-			!motionValidity.Current(field_.epoch))
+		const FieldRecord& live = RecordLive();   // Y1b: the seed is LIVE-only (the matcher keeps no snapshot of it)
+		if (!matcher_ || pairTo == 0 || live.from == 0 || pairTo != live.to || matcher_->LiveFieldFrom() != live.from ||
+			!motionValidity.Current(live.epoch))
 			return false;
 		IMatcherView::Seed s;
 		if (!matcher_->LiveSeed(s))
@@ -668,9 +713,9 @@ namespace VpMotion
 		if (!(s.tolerance > 0.0f) || !(s.consistencyPx > 0.0f) || !(s.weightPenalty >= 0.0f))
 			return false;
 		out = SeedField();
-		out.seq = field_.to;
-		out.pairFrom = field_.from;
-		out.pairTo = field_.to;
+		out.seq = live.to;
+		out.pairFrom = live.from;
+		out.pairTo = live.to;
 		out.fwd = s.fwd;
 		out.bwd = s.bwd;
 		out.gridW = s.gridW;
@@ -682,7 +727,7 @@ namespace VpMotion
 		out.sadTrustMax = s.tolerance;
 		out.weightPenalty = s.weightPenalty;
 		out.consistencyPx = s.consistencyPx;
-		motionValidity.StampAt(field_.to, out.stamp);
+		motionValidity.StampAt(live.to, out.stamp);
 		return true;
 	}
 
@@ -847,7 +892,7 @@ namespace VpMotion
 		if (from == 0 || to <= from || to - from > kLongestKnownSpan)
 			return true;
 		// No estimate in the current epoch: where its run starts is unknown.
-		if (field_.from == 0 || !motionValidity.Current(field_.epoch) || from < eraFirstFrom_)
+		if (RecordLive().from == 0 || !motionValidity.Current(RecordLive().epoch) || from < eraFirstFrom_)
 			return true;
 		for (uint64_t k = from; k < to; ++k)
 			if (!motionValidity.PairValidAt(k, k + 1))
