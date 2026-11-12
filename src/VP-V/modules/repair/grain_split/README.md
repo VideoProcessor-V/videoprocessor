@@ -27,6 +27,18 @@ the debander's grain split (repair.deband, `GrainPreserve::kSplitSigma`) is a pu
 sigma-3 low band is "grain"), so fine structure would be added back untransferred; the Stage 8 grain map is a per-block
 flag/level, not a per-pixel split. The Wiener split is the one that separates fine structure from grain per pixel.
 
+## Law v4 (unit 4, refs/116 s11; owner D4 GO 2026-11-12)
+
+The v3 structure with three law parameters (GrainSplit::Params; ParamsV2() = the v2/v3 values for the A/B tests):
+a 7 x 7 energy window for the Wiener share (`energyRadius` 3; was 3 x 3), `kappa` 2.5 (was 2.0) and a floor on the
+base sigma in plane px (`sigmaBaseMinPx` 3.5: base sigma = max(sigmaBase x scale, 3.5); inactive at the 4K lane law where
+sigmaBase x scale = 5). Measured on planted grain (keep = projection of the planted grain onto G; GrainSplitV3Tests):
+1080p law flat/gradient/dark-flat white 0.988, film-like 0.952; texture white 0.988, film-like 0.951-0.952; 4K law >=
+0.976 on every class. Near strong edges (report-only, owner D4) keep falls 0.20 -> 0.09 at the 1080p law (structure wins
+there). At <= 720-line laws (block 8) the estimator stays weak for both laws (open ticket). GPU: the window is a separable
+box sum in shared memory (GS_ER); est. +0.05 ms at 1080p, +0.1-0.2 ms at 4K. P11 consumer impact: block flags agree on
+97.1 % at B 16 (99.8 % at B 32) against v2 - the bands P11 reads (e2, e3) change with the base sigma floor; decision open.
+
 ## Product and cost
 
 Owned as a skeleton product by [input.source_analysis/regions](../../input/source_analysis/regions/README.md) (coordinator
