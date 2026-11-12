@@ -50,7 +50,11 @@ if (q.x < GS_HW && q.y < GS_HH) {
     float ab = 0.0, a6 = 0.0;
     for (int k = -RB; k <= RB; k++) ab += wb(k) * s_r[c0 + k];
     for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_r[c0 + k];
-    imageStore(tmp_out, q, vec4(ab, a6, 0.0, 0.0));
+    float au = 0.0;
+#ifdef GS_UNF
+    for (int k = -RU; k <= RU; k++) au += wu(k) * s_r[c0 + k];
+#endif
+    imageStore(tmp_out, q, vec4(ab, a6, au, 0.0));
 }
 )GLSL";
 
@@ -59,7 +63,11 @@ if (q.x < GS_HW && q.y < GS_HH) {
 #define TC 16
 #define TR 64
 #define SH (TR + 2 * RL)
+#ifdef GS_UNF
+shared vec3 s_c[SH * TC];
+#else
 shared vec2 s_c[SH * TC];
+#endif
 )GLSL";
 			const char* const DOWN_BODY = R"GLSL(
 uint li = gl_LocalInvocationIndex;
@@ -68,7 +76,11 @@ ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TC, TR);
 for (uint i = li; i < uint(SH * TC); i += 256u) {
     int r = int(i / uint(TC)), c = int(i % uint(TC));
     ivec2 q = ivec2(clamp(org.x + c, 0, GS_HW - 1), clamp(org.y - RL + r, 0, GS_HH - 1));
+#ifdef GS_UNF
+    s_c[i] = texelFetch(tmp, q, 0).xyz;
+#else
     s_c[i] = texelFetch(tmp, q, 0).xy;
+#endif
 }
 barrier();
 for (int s = 0; s < TR / 16; s++) {
@@ -78,7 +90,11 @@ for (int s = 0; s < TR / 16; s++) {
         float ab = 0.0, a6 = 0.0;
         for (int k = -RB; k <= RB; k++) ab += wb(k) * s_c[(ry + RL + k) * TC + lid.x].x;
         for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_c[(ry + RL + k) * TC + lid.x].y;
-        imageStore(low_out, q, vec4(ab, a6, 0.0, 0.0));
+        float au = 0.0;
+#ifdef GS_UNF
+        for (int k = -RU; k <= RU; k++) au += wu(k) * s_c[(ry + RL + k) * TC + lid.x].z;
+#endif
+        imageStore(low_out, q, vec4(ab, a6, au, 0.0));
     }
 }
 )GLSL";
@@ -87,15 +103,15 @@ for (int s = 0; s < TR / 16; s++) {
 			// lo = org / 2 - 1, loaded clamped): bilinear at (p + 0.5) / 2 - 0.5, the arithmetic of GrainSplit::V3LowAt. Any
 			// origin parity: for p in [org, org + n - 1] the taps span lo + 1 .. lo + (n + 1) / 2 + 1 <= lo + n / 2 + 2.
 			const char* const LOW_S_GLSL = R"GLSL(
-vec2 low_s(ivec2 p, ivec2 lo)
+LT low_s(ivec2 p, ivec2 lo)
 {
     vec2 h = (vec2(p) + vec2(0.5)) * 0.5 - vec2(0.5);
     ivec2 i0 = ivec2(floor(h));
     vec2 f = h - vec2(i0);
     ivec2 a = i0 - lo;
-    vec2 v00 = s_l[a.y * LA + a.x], v10 = s_l[a.y * LA + a.x + 1];
-    vec2 v01 = s_l[(a.y + 1) * LA + a.x], v11 = s_l[(a.y + 1) * LA + a.x + 1];
-    vec2 top = v00 + (v10 - v00) * f.x, bot = v01 + (v11 - v01) * f.x;
+    LT v00 = s_l[a.y * LA + a.x], v10 = s_l[a.y * LA + a.x + 1];
+    LT v01 = s_l[(a.y + 1) * LA + a.x], v11 = s_l[(a.y + 1) * LA + a.x + 1];
+    LT top = v00 + (v10 - v00) * f.x, bot = v01 + (v11 - v01) * f.x;
     return top + (bot - top) * f.y;
 }
 )GLSL";
@@ -108,9 +124,16 @@ vec2 low_s(ivec2 p, ivec2 lo)
 #define AP (CH + 2 * R1)
 #define LA (CH / 2 + 3)
 #define NSUB (GS_SUB * GS_SUB)
+#ifdef GS_UNF
+#define LT vec3
+#define LSW xyz
+#else
+#define LT vec2
+#define LSW xy
+#endif
 shared float s_y[AP * AP];
 shared float s_hh[AP * CH];
-shared vec2 s_l[LA * LA];
+shared LT s_l[LA * LA];
 shared vec4 s_px[CH * CH];
 shared vec4 s_sum[NSUB];
 shared float s_cnt[NSUB];
@@ -132,7 +155,7 @@ for (int cy = 0; cy < GS_B; cy += CH) {
         }
         for (uint i = li; i < uint(LA * LA); i += 256u) {
             int r = int(i / uint(LA)), c = int(i % uint(LA));
-            s_l[i] = texelFetch(low, clamp(lo + ivec2(c, r), ivec2(0), ivec2(GS_HW - 1, GS_HH - 1)), 0).xy;
+            s_l[i] = texelFetch(low, clamp(lo + ivec2(c, r), ivec2(0), ivec2(GS_HW - 1, GS_HH - 1)), 0).LSW;
         }
         barrier();
         for (uint i = li; i < uint(AP * CH); i += 256u) {
@@ -147,8 +170,13 @@ for (int cy = 0; cy < GS_B; cy += CH) {
             float g1 = 0.0;
             for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_hh[(lid.y + R1 + k) * CH + lid.x];
             float y = s_y[(lid.y + R1) * AP + lid.x + R1];
-            vec2 l = low_s(p, lo);
-            float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
+            LT l = low_s(p, lo);
+            // N, e2, e3 on the UNFLOORED base (the P11 bands; equals the floored base when the floor is inactive)
+            float lu = l.x;
+#ifdef GS_UNF
+            lu = l.z;
+#endif
+            float d1 = y - g1, d2 = g1 - lu, d3 = lu - l.y, dd = y - lu;
             bool inside = p.x < GS_W && p.y < GS_H;
             s_px[lid.y * CH + lid.x] = inside ? vec4(dd * dd, d1 * d1, d2 * d2, d3 * d3) : vec4(-1.0);
         }
@@ -218,6 +246,7 @@ if (b.x < GS_BW && b.y < GS_BH) {
 #define AW (AC + 2 * GS_ER)
 #define AA (AW + 2 * R1)
 #define LA (AC / 2 + GS_ER + 4)
+#define LT vec2
 shared float s_y[AA * AA];
 shared float s_hh[AA * AC];
 shared vec2 s_l[LA * LA];
@@ -393,8 +422,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			a.scope = kArenaScope;
 			a.owner = kArenaOwner;
 			a.tier = VpSkeleton::Tier::T0;
-			a.shape.w = static_cast<uint32_t>(HalfOf(w)); a.shape.h = static_cast<uint32_t>(HalfOf(h)); a.shape.fmt = t2;
-			a.count = 2;   // tmp (across) + low (Gb, G6) at half resolution
+			a.shape.w = static_cast<uint32_t>(HalfOf(w)); a.shape.h = static_cast<uint32_t>(HalfOf(h)); a.shape.fmt = t4;
+			a.count = 2;   // tmp (across) + low (Gb, G6, Gb unfloored [v4, P11 bands]) at half resolution: rgba32f for every law
 			r.push_back(a);
 			a.shape.w = static_cast<uint32_t>(bw); a.shape.h = static_cast<uint32_t>(bh); a.shape.fmt = t4;
 			a.count = 1;   // quiet = (quiet, e3, e1, e2) per block
@@ -423,7 +452,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			struct PassText
 			{
 				std::string geo, w1, wlow, yread;
-				int r1 = 1, rb = 1, r6 = 1;
+				int r1 = 1, rb = 1, r6 = 1, ru = 0;
+				bool unf = false;
 			};
 			PassText MakePassText(int w, int h, int B, int bw, int bh, int component, double codeUnit, double scale, const Params& params)
 			{
@@ -432,14 +462,19 @@ if (p.x < GS_W && p.y < GS_H) {
 				PassText t;
 				t.geo = DefineInt("GS_W", w) + DefineInt("GS_H", h) + DefineInt("GS_HW", HalfOf(w)) + DefineInt("GS_HH", HalfOf(h)) +
 					DefineInt("GS_B", B) + DefineInt("GS_BW", bw) + DefineInt("GS_BH", bh) + DefineInt("GS_UNIT_VERSION", GrainSplit::kUnitVersion);
+				if (GrainSplit::FloorActive(params, scale)) t.geo += DefineInt("GS_UNF", 1);   // v4: every pass sees the unfloored-base switch
 				const double s1 = params.sigmaFine * scale, sb = GrainSplit::BaseSigmaPx(params, scale), s6 = params.sigmaLow * scale;
 				t.r1 = GaussRadius(s1);
 				t.rb = GrainSplit::V3HalfRadius(sb);
 				t.r6 = GrainSplit::V3HalfRadius(s6);
 				t.w1 = WeightsGlsl("w1", "R1", t.r1, [&](int k) { return GaussWeight(k, s1); });
+				t.unf = GrainSplit::FloorActive(params, scale);
+				const double su = params.sigmaBase * scale;
+				t.ru = t.unf ? GrainSplit::V3HalfRadius(su) : 0;
 				t.wlow = WeightsGlsl("wb", "RB", t.rb, [&](int k) { return GrainSplit::V3HalfWeight(k, sb); }) +
 					WeightsGlsl("w6", "R6", t.r6, [&](int k) { return GrainSplit::V3HalfWeight(k, s6); }) +
-					DefineInt("RL", (std::max)(t.rb, t.r6));
+					(t.unf ? WeightsGlsl("wu", "RU", t.ru, [&](int k) { return GrainSplit::V3HalfWeight(k, su); }) : std::string()) +
+					DefineInt("RL", (std::max)((std::max)(t.rb, t.r6), t.ru));
 				t.yread = "float gs_y(int x, int y) { return texelFetch(src, ivec2(x, y), 0)." + std::string(kComp[component]) + " * " +
 					Num(1.0 / codeUnit) + "; }\n";
 				return t;
@@ -473,7 +508,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			const int w = r.w, h = r.h, bw = r.bw, bh = r.bh, hw = HalfOf(w), hh = HalfOf(h);
 			const bool compact = r.compact;
 			const PassText txt = MakePassText(w, h, B, bw, bh, component, codeUnit, scale, params);
-			const int rl = (std::max)(txt.rb, txt.r6);
+			const int rl = (std::max)((std::max)(txt.rb, txt.r6), txt.ru);
 			auto fail = [&](const char* why) {
 				m_error = why;
 				m_run = Run();
@@ -496,7 +531,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			case 1:
 			{
 				const pl_shader_desc d[2] = { Sampled("tmp", r.tmp), VpvGpu::Storage("low_out", r.low) };
-				const size_t shmem = 2 * sizeof(float) * size_t(kDownTc) * size_t(kDownTr + 2 * rl);
+				const size_t shmem = (txt.unf ? 3 : 2) * sizeof(float) * size_t(kDownTc) * size_t(kDownTr + 2 * rl);
 				if (!Pass(dispatch, "VideoProcessor grain split: low bands down", txt.geo + txt.wlow + DOWN_HEADER, DOWN_BODY, d, 2, nullptr, 0,
 					(hw + kDownTc - 1) / kDownTc, (hh + kDownTr - 1) / kDownTr, shmem, 16, 16, options.timer))
 					return fail("grain split: low pass failed");
@@ -507,7 +542,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				const int ch = ChunkOf(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3, nsub = params.subBlocks * params.subBlocks;
 				const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_SUB", params.subBlocks) +
 					DefineInt("GS_QUIET", params.quietSubBlocks) + Define("GS_CAL", params.grainCal) + STATS_HEADER + LOW_S_GLSL;
-				const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch + 5u * size_t(nsub));
+				const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + (txt.unf ? 3u : 2u) * size_t(la) * la + 4u * size_t(ch) * ch + 5u * size_t(nsub));
 				const pl_shader_desc d[3] = { Sampled("src", plane), Sampled("low", r.low), VpvGpu::Storage("quiet_out", r.quiet) };
 				if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0, bw, bh, shmem, 16, 16, options.timer))
 					return fail("grain split: grain level pass failed");
@@ -575,6 +610,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				return false;
 			}
 			if (!(params.sigmaFine > 0.0) || !(GrainSplit::BaseSigmaPx(params, scale) >= GrainSplit::kV3MinLowSigma) || !(params.sigmaLow * scale >= GrainSplit::kV3MinLowSigma) ||
+				(GrainSplit::FloorActive(params, scale) && !(params.sigmaBase * scale >= GrainSplit::kV3MinLowSigma)) ||
 				params.subBlocks < 1 || params.subBlocks > 16)
 			{
 				m_error = "grain split: invalid law";
@@ -583,11 +619,13 @@ if (p.x < GS_W && p.y < GS_H) {
 			// The passes' shared memory against the device limit (a visible refusal, never a silent fallback).
 			{
 				const double s1 = params.sigmaFine * scale;
-				const int r1 = GaussRadius(s1), rl = (std::max)(GrainSplit::V3HalfRadius(GrainSplit::BaseSigmaPx(params, scale)), GrainSplit::V3HalfRadius(params.sigmaLow * scale));
+				const bool unf = GrainSplit::FloorActive(params, scale);
+				const int r1 = GaussRadius(s1), rl = (std::max)((std::max)(GrainSplit::V3HalfRadius(GrainSplit::BaseSigmaPx(params, scale)), GrainSplit::V3HalfRadius(params.sigmaLow * scale)),
+					unf ? GrainSplit::V3HalfRadius(params.sigmaBase * scale) : 0);
 				const int ch = ChunkOf(B), ap = ch + 2 * r1, la = ch / 2 + 3, nsub = params.subBlocks * params.subBlocks;
 				const int er = EnergyRadius(params), aw = kApplyTile + 2 * er, aa = aw + 2 * r1, lapp = kApplyTile / 2 + er + 4;
-				const size_t need[4] = { sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl), 2 * sizeof(float) * size_t(kDownTc) * size_t(kDownTr + 2 * rl),
-					sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch + 5u * size_t(nsub)),
+				const size_t need[4] = { sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl), (unf ? 3 : 2) * sizeof(float) * size_t(kDownTc) * size_t(kDownTr + 2 * rl),
+					sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + (unf ? 3u : 2u) * size_t(la) * la + 4u * size_t(ch) * ch + 5u * size_t(nsub)),
 					sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(lapp) * lapp + size_t(aw) * aw + size_t(aw) * kApplyTile) };
 				const size_t most = (std::max)((std::max)(need[0], need[1]), (std::max)(need[2], need[3]));
 				if (most > gpu->glsl.max_shmem_size)
@@ -647,7 +685,7 @@ if (p.x < GS_W && p.y < GS_H) {
 					return false;
 				}
 				VpSkeleton::TexShape half, qshape;
-				half.w = static_cast<uint32_t>(hw); half.h = static_cast<uint32_t>(hh); half.fmt = t2;
+				half.w = static_cast<uint32_t>(hw); half.h = static_cast<uint32_t>(hh); half.fmt = t4;
 				qshape.w = static_cast<uint32_t>(bw); qshape.h = static_cast<uint32_t>(bh); qshape.fmt = t4;
 				tmp = options.arena->Acquire(kArenaOwner, half);
 				low = options.arena->Acquire(kArenaOwner, half);
@@ -662,7 +700,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			else
 			{
-				if (!Ensure(gpu, m_tmp, hw, hh, f2) || !Ensure(gpu, m_low, hw, hh, f2) || !Ensure(gpu, m_quiet, bw, bh, f4))
+				const pl_fmt fHalf = f4;   // v4: rgba32f half planes (the unfloored base channel), for every law
+				if (!Ensure(gpu, m_tmp, hw, hh, fHalf) || !Ensure(gpu, m_low, hw, hh, fHalf) || !Ensure(gpu, m_quiet, bw, bh, f4))
 				{
 					m_error = "grain split: no rg32f / rgba32f storage texture";
 					return false;

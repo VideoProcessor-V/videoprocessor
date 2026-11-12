@@ -37,7 +37,7 @@ sigmaBase x scale = 5). Measured on planted grain (keep = projection of the plan
 0.976 on every class. Near strong edges (report-only, owner D4) keep falls 0.20 -> 0.09 at the 1080p law (structure wins
 there). At <= 720-line laws (block 8) the estimator stays weak for both laws (open ticket). GPU: the window is a separable
 box sum in shared memory (GS_ER); est. +0.05 ms at 1080p, +0.1-0.2 ms at 4K. P11 consumer impact: block flags agree on
-97.1 % at B 16 (99.8 % at B 32) against v2 - the bands P11 reads (e2, e3) change with the base sigma floor; decision open.
+97.1 % at B 16 (99.8 % at B 32) against v2 with the floored base, so (coordinator ruling 2026-11-12, no P11 recalibration) the grain level N and the block bands e2, e3 are computed on the UNFLOORED base G(sigmaBase s): the CPU law (GrainSplit.h d2u/du) and the GPU STATS pass (third half channel of the HALF/DOWN planes, rgba32f, GS_UNF; +0.05 ms at 1080p, 0 at 4K where the floor is inactive) agree; flag agreement 99.75 % (B 16) / 99.80 % (B 32) with no P11 change. The Wiener share f still uses the floored base.
 
 ## Product and cost
 
@@ -138,7 +138,7 @@ One code path, one instance per thread (audit 2): the lane thread and the render
 
 The declaration follows the GRANTED storage too: `NodeLayout::decl` is `GrainDecl(choice.storage)` (the one core P10 declaration, `AppendGrainSplitProducts`), and the host plans the governor with `GrainRegistryFor(luma grant, chroma grant)` (the chroma planes are granted separately). Declaring the requested storage would make a downgraded Compact (a Full layout at 16 B/px against an 8 B/px declaration) fail every allocation. `ProductTexLayout::MatchesDecl` matches per shift (Compact's A rg16f + B rg16 together carry the declared 8 B/px) and bounds an absolute grid in each axis (GrainNodeTests::DeclarationFollowsTheGrantedStorage, GpuAllocatorTests::ProductTexturesAllocateCompactAtBlock16And32).
 
-Full-mode identity is pinned, not assumed: `Gpu::FullShaderFingerprint()` (FNV-1a 64 over the HALF, DOWN, STATS, NMIN and APPLY header and body texts, carriage returns skipped) is pinned to 0xf44cd236f55929b6 for unit 4 (v3 pin 0x8949becef0aab5c9, WAIVER-P10V4-01; v2 pin 0x41cef8707edf809d, WAIVER-P10V3-01), and the temporal-detail shader text with `gs_fetch/gs_blocks` mapped back to `texelFetch(split/gblocks, ...)` equals its pre-SA2 text byte for byte (size + hash, GrainNodeTests). The chroma upscaler's shaders changed structurally (three per-plane accessors), so its Full-mode identity is asserted on output (bit-identical to its own split), not on text.
+Full-mode identity is pinned, not assumed: `Gpu::FullShaderFingerprint()` (FNV-1a 64 over the HALF, DOWN, STATS, NMIN and APPLY header and body texts, carriage returns skipped) is pinned to 0x35a6275804d29414 for unit 4 (interim floored-only text 0xf44cd236f55929b6; v3 pin 0x8949becef0aab5c9, WAIVER-P10V4-01; v2 pin 0x41cef8707edf809d, WAIVER-P10V3-01), and the temporal-detail shader text with `gs_fetch/gs_blocks` mapped back to `texelFetch(split/gblocks, ...)` equals its pre-SA2 text byte for byte (size + hash, GrainNodeTests). The chroma upscaler's shaders changed structurally (three per-plane accessors), so its Full-mode identity is asserted on output (bit-identical to its own split), not on text.
 
 ### Compact storage rules
 
