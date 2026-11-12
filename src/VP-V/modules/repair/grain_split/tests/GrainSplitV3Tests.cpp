@@ -266,14 +266,16 @@ namespace GrainSplitV3TestsNs
 					std::snprintf(buf, sizeof(buf), "scale%d %-8s mean|clean_v3-clean_v2| whole %.4f, interior %.4f code, max %.4f code", si + 1, ClsName(c), mean, imean, mx);
 					Log(buf);
 					// The limits apply to the interior mean (the metric's own region; the clamped plane border is not graded).
-					// WAIVER-P10V4-02 (law v4, owner D4 GO; pending lead approval): at the 1080p law (scale 1) the v4 law differs
-					// from v2 BY DESIGN (base sigma floor 2.5 -> 3.5 px, 7 x 7 energy window, kappa 2.5), so the v3 'closely' limits
-					// cannot describe it. Measured interior means (v4 vs v2): scale 1 flat/gradient/dark-flat 0.1370 code, texture
-					// 3.1457 code. OLD 0.06 / 0.40 -> NEW scale 1: 0.17 (measured + 0.033) / 3.5 (measured + 0.35).
-					// Scale 2 (4K law) unchanged and still asserted at the old limits (measured 0.0140 flat, 0.0319 texture).
-					const double flatLim = (si == 0) ? 0.17 : 0.06, texLim = (si == 0) ? 3.5 : 0.40;
-					if (c == Cls::Texture) Require(imean <= texLim, std::string("texture interior mean clean difference limit (0.40; 3.5 at scale 1, WAIVER-P10V4-02): ") + buf);
-					else if (c != Cls::Edges) Require(imean <= flatLim, std::string("flat-class interior mean clean difference limit (0.06; 0.17 at scale 1, WAIVER-P10V4-02): ") + buf);
+					// Audit M4 (P10-V4): the v3 limits are RESTORED (0.06 flat / 0.40 texture) at both scales; no unexplained loosening (rule 28).
+					// KNOWN at scale 1 (1080p law, v4 differs from v2 by design: base sigma floor 2.5 -> 3.5 px, 7 x 7 window, kappa 2.5):
+					// measured interior means v4 vs v2 flat/gradient/dark-flat 0.1370 code, texture 3.1457 code, so these two limits FAIL at
+					// scale 1 until the lead rules a waiver with law arithmetic (the sin(0.31x+0.53y) component, k = 0.614 rad/px, moves
+					// from the base to the grain split by G(2.5) - G(3.5) = 0.308 - 0.099 = 0.209, i.e. 3.1 code of its 15 code amplitude;
+					// the arithmetic bounds the PEAK, not the mean, and no structure-into-grain companion metric exists that is not
+					// the same quantity, since grain = Y - clean). Scale 2 (4K law) measured 0.0140 flat, 0.0319 texture.
+					const double flatLim = 0.06, texLim = 0.40;
+					if (c == Cls::Texture) Require(imean <= texLim, std::string("texture interior mean clean difference limit 0.40: ") + buf);
+					else if (c != Cls::Edges) Require(imean <= flatLim, std::string("flat-class interior mean clean difference limit 0.06: ") + buf);
 
 					if (c == Cls::Flat || c == Cls::Gradient || c == Cls::Texture)
 					{

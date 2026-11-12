@@ -28,7 +28,7 @@ namespace TemporalDetail
 	constexpr double kSigmaBase = 2.5;          // base = G(kSigmaBase x Scale) Y
 	constexpr double kSigmaLow = 6.0;           // E3 band = G(base) - G(kSigmaLow x Scale)
 	constexpr double kGrainCal = 2.2;           // pure grain reads about its own energy (quiet sub-blocks read low)
-	constexpr double kWienerKappa = 2.0;        // f = clamp(1 - kappa N / e3x3, 0, 1)
+	constexpr double kWienerKappa = 2.5;        // f = clamp(1 - kappa N / e, 0, 1): the shared law v4 value (GrainSplit::Params::kappa; one implementation per shared computation; TemporalDetailModelTests.OwnSplitUsesTheSharedLaw asserts the equality). Was 2.0 (v2/v3), which made the own split differ from the shared product.
 	constexpr double kEnergyFloor = 1e-3;       // codes^2, added to q and to divisions
 	constexpr int kSlots = 5;                   // K past slots (one more, the future slot, in queued modes)
 	constexpr uint32_t kUnitVersion = 1;        // THIS module's code is still v1 (td.analysis / td.refstore / td.admission layouts, 5 slots, ~415 MB at 4K); v2 is the doc 72 contract in repair/temporal_detail/products (TdProducts::kUnitVersion, the catalog's kExpectedTemporalDetailUnit) and is raised here only when the v2 engine replaces this code. The v1 GPU module (TemporalDetailGpu) is not wired into the renderer today (no call site outside its own tests).

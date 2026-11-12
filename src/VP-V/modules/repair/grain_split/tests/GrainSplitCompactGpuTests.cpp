@@ -572,7 +572,7 @@ if (p.x < TBW && p.y < TBH) imageStore(out_blocks, p, vec4(gs_blocks(p), 0.0, 0.
 						for (int xx = bx * B; xx < (std::min)(w, (bx + 1) * B); ++xx)
 						{
 							s1 += model.d1.at(xx, yy) * model.d1.at(xx, yy);
-							s2 += model.d2.at(xx, yy) * model.d2.at(xx, yy);
+							s2 += model.d2u.at(xx, yy) * model.d2u.at(xx, yy);
 							cnt += 1;
 						}
 					const size_t i = static_cast<size_t>(by) * comp.bw + bx;

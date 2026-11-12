@@ -22,7 +22,7 @@ the output size). Readers run it on their active picture (the bar boundary is th
 
 texture_restore's (`repair.texture_restore`, TextureRestore.cpp): the detail band `D = Y - G(2.5 s) Y` (fine `D1 = Y - G(1 s) Y`,
 mid `D2 = D - D1`), a per-block grain level `N` (mean of the 4 quietest of 16 sub-block energies x 2.2, minimum over 5 x 5
-blocks) and the per-pixel Wiener share `f = clamp(1 - 2 N / mean3x3(D^2), 0, 1)`. Other VP grain splits were considered:
+blocks) and the per-pixel Wiener share `f = clamp(1 - kappa N / mean7x7(D^2), 0, 1)` (law v4: kappa 2.5, a 7 x 7 window, D on the base floored to 3.5 px; N, e2 and e3 stay on the unfloored base for P11; v2/v3: 2.0 and 3 x 3). Other VP grain splits were considered:
 the debander's grain split (repair.deband, `GrainPreserve::kSplitSigma`) is a pure frequency split (everything above a
 sigma-3 low band is "grain"), so fine structure would be added back untransferred; the Stage 8 grain map is a per-block
 flag/level, not a per-pixel split. The Wiener split is the one that separates fine structure from grain per pixel.
@@ -36,8 +36,8 @@ sigmaBase x scale = 5). Measured on planted grain (keep = projection of the plan
 1080p law flat/gradient/dark-flat white 0.988, film-like 0.952; texture white 0.988, film-like 0.951-0.952; 4K law >=
 0.976 on every class. Near strong edges (report-only, owner D4) keep falls 0.20 -> 0.09 at the 1080p law (structure wins
 there). At <= 720-line laws (block 8) the estimator stays weak for both laws (open ticket). GPU: the window is a separable
-box sum in shared memory (GS_ER); est. +0.05 ms at 1080p, +0.1-0.2 ms at 4K. P11 consumer impact: block flags agree on
-97.1 % at B 16 (99.8 % at B 32) against v2 with the floored base, so (coordinator ruling 2026-11-12, no P11 recalibration) the grain level N and the block bands e2, e3 are computed on the UNFLOORED base G(sigmaBase s): the CPU law (GrainSplit.h d2u/du) and the GPU STATS pass (third half channel of the HALF/DOWN planes, rgba32f, GS_UNF; +0.05 ms at 1080p, 0 at 4K where the floor is inactive) agree; flag agreement 99.75 % (B 16) / 99.80 % (B 32) with no P11 change. The Wiener share f still uses the floored base.
+box sum in shared memory (GS_ER); est. +0.05 ms at 1080p, +0.1-0.2 ms at 4K (superseded by the rgba32f estimate at the Cost paragraph). P11 consumer impact: block flags agree on
+97.1 % at B 16 (99.8 % at B 32) against v2 with the floored base, so (coordinator ruling 2026-11-12, no P11 recalibration) the grain level N and the block bands e2, e3 are computed on the UNFLOORED base G(sigmaBase s): the CPU law (GrainSplit.h d2u/du) and the GPU STATS pass (third half channel of the HALF/DOWN planes, rgba32f, GS_UNF; cost: estimate +0.3-0.45 ms at 4K, to be measured by GrainSplitV3CostBench tonight; at 4K the floor is inactive) agree; flag agreement 99.75 % (B 16) / 99.80 % (B 32) with no P11 change. The Wiener share f still uses the floored base.
 
 ## Product and cost
 
@@ -53,14 +53,14 @@ Computed once per frame; readers never recompute it.
 
 **Law v3 (unit version 3, P10 efficiency redesign, refs/116; WAIVER-P10V3-01).** `GrainSplit::Compute` is v3; `ComputeV2` is the retained v2 law (the A/B baseline of the tests). v3 forms the base (sigma 2.5 x Scale) and the low band (sigma 6 x Scale) at HALF resolution: a 2 x 2 box of the plane, a half-resolution separable Gaussian (`BandFromBase::HalfSigma`, the box adds 0.25 px^2 per axis) and a bilinear read where the bands are used. G1 (sigma 1 x Scale) stays at full resolution. The block edge B must be even; the GPU form enforces a minimum low sigma `kV3MinLowSigma` = 0.55 half-pixels (the CPU form does not). The constants of `Params` (QUIET, CAL, kappa) are unchanged.
 
-**Cost (v3, estimate until the idle timing proof C6; the v2 measurement was 36.85 ms at 4K and 3.04 ms at 1080p on the laptop, refs/116 s1).** Five passes: HALF (2 x 2 box + half-resolution horizontal Gaussian), DOWN (the half-resolution vertical Gaussians for base and low), STATS (one workgroup per block, shared-memory reduction: N, e3, e1, e2), NMIN (5 x 5 block minimum) and APPLY (G1 in shared memory, D, 3 x 3 energy, f, split write, Full or Compact). No full-size intermediate exists; the plan target is 1.3-2.0 ms on the laptop GPU at 4K (refs/116 s3).
+**Cost (v3, estimate until the idle timing proof C6; the v2 measurement was 36.85 ms at 4K and 3.04 ms at 1080p on the laptop, refs/116 s1).** Five passes: HALF (2 x 2 box + half-resolution horizontal Gaussian), DOWN (the half-resolution vertical Gaussians for base and low), STATS (one workgroup per block, shared-memory reduction: N, e3, e1, e2), NMIN (5 x 5 block minimum) and APPLY (G1 in shared memory, D, 3 x 3 energy, f, split write, Full or Compact). No full-size intermediate exists; the plan target is 1.3-2.0 ms on the laptop GPU at 4K (refs/116 s3). Law v4 carries a third (unfloored-base) channel through the half planes, which are rgba32f for every law: the half-intermediate traffic roughly doubles, an estimate of +0.3-0.45 ms at 4K, to be measured by GrainSplitV3CostBench tonight (the earlier "+0.05 ms at 1080p, 0 at 4K" is withdrawn).
 
 ## Files
 
 - `GrainSplit.h`: header-only CPU reference model (`Plane`, `Gauss`, `Params` with texture_restore's values, `Compute`,
   `kProduct`). Deterministic (raster loops, double sums, no threads), C++14-compatible, no Windows headers.
 - `GrainSplitGpu.h/.cpp`: the same split as five libplacebo compute passes on any plane component (v3: half, down, stats, nmin, apply) -> `split` (s1, s2, f, base; rgba32f) and `blocks` (N, e3). v3: the passes are HALF, DOWN, STATS, NMIN, APPLY (see Law v3). Matches the v3 model
-  on WARP (`GrainSplitGpuMatchesModel`, `tests/GrainSplitV3Tests.cpp`). Intermediates: two half-size rg32f planes (tmp, low) plus the block grid (quiet); the Full product is its own rgba32f texture.
+  on WARP (`GrainSplitGpuMatchesModel`, `tests/GrainSplitV3Tests.cpp`). Intermediates: two half-size rgba32f planes (tmp, low) plus the block grid (quiet); the Full product is its own rgba32f texture.
 - `Splitter::Step(..., step)` / `Splitter::StepCount()` (70b G2, `GrainSplitGpu.h`): the same five passes as separate, resumable steps (0..4);
   `Compute()` is the loop over `Step` (same dispatches, same order, byte-identical). The skeleton's lane form runs one step per gap chunk
   (`LaneGpuGrainKernel.h`, `kP10SplitterSteps` = 5) and its live form all five at once.
@@ -85,10 +85,10 @@ integrator's node/settings, not here.
 N and e3 stay fp32 (they exceed the fp16 range); f and the base (the plane value, 0..1) are unorm16; s1, s2 are half floats in
 codes (11 significant bits). `Fits` needs `splitB` for a Compact frame only. `Compact(const Frame*)` tells the layout.
 
-**Intermediates (v3).** tmp, low (both half-size rg32f) and quiet (the rgba32f block grid) are temporaries, the same in both layouts. With `Options.arena` set they come from the shared scratch arena
+**Intermediates (v3).** tmp, low (both half-size rgba32f) and quiet (the rgba32f block grid) are temporaries, the same in both layouts. With `Options.arena` set they come from the shared scratch arena
 (scope `kArenaScope` = 0x0201, owner `grain_split`, tier T0, acquired in the fixed order tmp, low, quiet, scope closed by an
 RAII guard). The Full product is its own rgba32f texture (or `Targets.split`), not an arena temporary.
-`Splitter::ArenaRequests(gpu, w, h, B, storage)` lists the requests (both layouts: half rg32f x2 + block rgba32f x1 = 3 acquires).
+`Splitter::ArenaRequests(gpu, w, h, B, storage)` lists the requests (both layouts: half rgba32f x2 + block rgba32f x1 = 3 acquires).
 A null handle makes `Compute` return false with `LastError()` starting `scratch memory short (grain split)` and
 `ScratchShort()` true (reset on every Compute); no private temporaries are made then and the arena's `scratch_arena` fallback is
 engaged (visible), recovering on the first frame after a larger plan is reserved. `Options.targets` (split, splitB, blocks) lets a
@@ -114,7 +114,7 @@ Derived bounds: s1, s2 <= 2^-11 relative (0.03 codes at 64, asserted <= 0.05); b
 | 3840 x 2160 | 32 | 120 x 68 | 132,840,960 B (126.7 MiB) | 66,485,760 B (63.4 MiB) | 50 % |
 | 7680 x 4320 | 64 | 120 x 68 | 530,972,160 B (506.4 MiB) | 265,551,360 B (253.3 MiB) | 50 % |
 
-Scratch (arena, shared across scopes, not per slot), v3, the same for both layouts: two half-size rg32f planes = 2 x (w/2 x h/2) x 8 B = 4 B/px, plus 16 B/block (quiet): 8,424,960 B at 1080p, 33,308,160 B at 4K, 132,840,960 B at 8K (the lane form holds two splitters). `GrainNode.h` `StorageLedgerLines` still counts the v2 scratch (Full 16 B/px, Compact 32 B/px): known stale, not edited in this package.
+Scratch (arena, shared across scopes, not per slot), v3, the same for both layouts: two half-size rgba32f planes = 2 x (w/2 x h/2) x 16 B = 8 B/px, plus 16 B/block (quiet): 16,719,360 B at 1080p, 66,485,760 B at 4K, 265,551,360 B at 8K (the lane form holds two splitters). `GrainNode.h` `StorageLedgerLines` still counts the v2 scratch (Full 16 B/px, Compact 32 B/px): known stale, not edited in this package.
 
 ## Host call sites (for the wiring package; renderer-side, not in SA1/SA2)
 
@@ -142,7 +142,7 @@ Full-mode identity is pinned, not assumed: `Gpu::FullShaderFingerprint()` (FNV-1
 
 ### Compact storage rules
 
-Compact is refused (Full instead, status + FallbackCatalog "grain split storage") when 1 / codeUnit > 4096 (more than 12 bits of codes: the fp16 s1/s2 would lose precision) and when the plane format is not UNORM/UINT (a float plane can hold blacker-than-black and whiter-than-white that the unorm base would clamp). `Gpu::ChooseStorage`, tests at 12 bit (compact), 16 bit (full) and on a float plane with values < 0 and > 1. Peak bytes incl. the arena scratch (v3: two half-size rg32f planes = 4 B/px for both layouts, plus 16 B per block): compact 8 (ring + live) + 4 B/px against full 16 (ring + live) + 4: compact saves for every ring + live >= 1 (`GrainSplit::StorageLedgerLines`).
+Compact is refused (Full instead, status + FallbackCatalog "grain split storage") when 1 / codeUnit > 4096 (more than 12 bits of codes: the fp16 s1/s2 would lose precision) and when the plane format is not UNORM/UINT (a float plane can hold blacker-than-black and whiter-than-white that the unorm base would clamp). `Gpu::ChooseStorage`, tests at 12 bit (compact), 16 bit (full) and on a float plane with values < 0 and > 1. Peak bytes incl. the arena scratch (v3: two half-size rgba32f planes = 8 B/px for both layouts, plus 16 B per block): compact 8 (ring + live) + 8 B/px against full 16 (ring + live) + 8: compact saves for every ring + live >= 1 (`GrainSplit::StorageLedgerLines`).
 
 ### Private grain estimators outside the unit (not reachable in SA2)
 

@@ -294,14 +294,15 @@ namespace VideoProcessorTest
 			const uint64_t blocks = ((d.width + B - 1) / B) * ((d.height + B - 1) / B);
 			VpLaneProducts::GrainSplitKernel full(GrainSplit::Storage::Full);
 			VpLaneProducts::GrainSplitKernel compact(GrainSplit::Storage::Compact);
-			// WAIVER-P10V3-01 (working-set formula of the approved law change). Old: Full = px*16 + blocks*16, Compact = 2*px*16 +
+			// WAIVER-P10V4-03 (v4 rgba32f half planes, 16 B per half px: 33,308,160 -> 66,485,760 B at 4K; 1080p 16,719,360 B). WAIVER-P10V3-01 (working-set formula of the approved law change). Old: Full = px*16 + blocks*16, Compact = 2*px*16 +
 			// blocks*16. New (both layouts): 2 half-size rg32f planes (8 B per half px) + the rgba32f block grid (16 B per block).
 			// At 3840x2160: halfPx = 1920*1080 = 2,073,600; B = 32 -> 120*68 = 8,160 blocks;
 			// 2*2,073,600*8 + 8,160*16 = 33,177,600 + 130,560 = 33,308,160 B (old Full 132,710,400 + 130,560).
 			const uint64_t halfPx = ((uint64_t(d.width) + 1u) / 2u) * ((uint64_t(d.height) + 1u) / 2u);
-			const uint64_t one = 2u * halfPx * 8u + blocks * 16u;
+			const uint64_t one = 2u * halfPx * 16u + blocks * 16u;
+			Assert::IsTrue(one == 66485760ull && 2u * uint64_t(1920) * 1080 * 16u + 8160u * 16u == 66485760ull, L"4K: 2*2,073,600*16 + 8,160*16 = 66,355,200 + 130,560 = 66,485,760 B");
 			(void)px;
-			Assert::IsTrue(full.PrivateBytes(d, false) == one, L"Full live set: two half-size rg32f planes + block grid");
+			Assert::IsTrue(full.PrivateBytes(d, false) == one, L"Full live set: two half-size rgba32f planes + block grid");
 			Assert::IsTrue(full.PrivateBytes(d, true) == 2u * full.PrivateBytes(d, false), L"lane form = a second Splitter");
 			if (compact.Granted() == GrainSplit::Storage::Compact)
 				Assert::IsTrue(compact.PrivateBytes(d, false) == one, L"Compact live set: the same two half-size planes + grid");

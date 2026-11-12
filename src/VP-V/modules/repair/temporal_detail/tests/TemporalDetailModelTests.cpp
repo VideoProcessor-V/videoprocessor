@@ -363,6 +363,17 @@ namespace VideoProcessorTest
 	{
 	public:
 
+		TEST_METHOD(OwnSplitUsesTheSharedLaw)
+		{
+			// M2 (audit P10-V4): TD kappa is the shared law v4 value (2.5, was 2.0 = a different split from the shared product).
+			const GrainSplit::Params shared;
+			const GrainSplit::Params own = Detail::SplitParams();
+			Assert::AreEqual(shared.kappa, own.kappa, 0.0, L"kappa equals the shared law");
+			Assert::AreEqual(shared.kappa, kWienerKappa, 0.0, L"the constant equals the shared law");
+			Assert::AreEqual(shared.energyRadius, own.energyRadius, L"7 x 7 window");
+			Assert::AreEqual(shared.sigmaBaseMinPx, own.sigmaBaseMinPx, 0.0, L"base sigma floor");
+		}
+
 		TEST_METHOD(TemporalDetailOffIsByteIdentical)
 		{
 			const Stream s = BuildPan(Pattern("IBBBPBBB", 24), 0.0);
