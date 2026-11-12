@@ -2348,7 +2348,7 @@
    "id": "LVR.cpp-0002",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
    "start": 92,
-   "end": 95,
+   "end": 96,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2363,9 +2363,10 @@
     "#include <VP-V/modules/input/signal/ResyncExtension.h>   // VPV-HOOK: resync Q1 (Shadow, Drive, HostBinding, pulldown step)",
     "#include <VP-V/modules/motion/estimation/VectorEngineHost.h>   // P5a: the vector engine: state, logic and the host adapter   // VPV-HOOK",
     "#include <VP-V/modules/input/capture/CaptureHost.h>   // P10: the capture extension's binding and host adapter   // VPV-HOOK",
-    "#include <VP-V/modules/input/capture/CapturePayload.h>   // P10 R18: the payload's capture slot readers   // VPV-HOOK"
+    "#include <VP-V/modules/input/capture/CapturePayload.h>   // P10 R18: the payload's capture slot readers   // VPV-HOOK",
+    "#include <VP-V/core/hub/HostState.h>   // P11a-0: the S8 state anchor type (Vpv::HostState)   // VPV-HOOK"
    ],
-   "text": "#include <VP-V/modules/input/signal/ResyncExtension.h> #include <VP-V/modules/motion/estimation/VectorEngineHost.h> #include <VP-V/modules/input/capture/CaptureHost.h> #include <VP-V/modules/input/capture/CapturePayload.h>",
+   "text": "#include <VP-V/modules/input/signal/ResyncExtension.h> #include <VP-V/modules/motion/estimation/VectorEngineHost.h> #include <VP-V/modules/input/capture/CaptureHost.h> #include <VP-V/modules/input/capture/CapturePayload.h> #include <VP-V/core/hub/HostState.h>",
    "gate": "declaration",
    "seam": null,
    "expiry": null
@@ -4666,8 +4667,8 @@
   {
    "id": "LVR.cpp-0097",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26258,
-   "end": 26259,
+   "start": 26259,
+   "end": 26261,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4680,9 +4681,10 @@
    },
    "lines": [
     "\t// VPV-HOOK-END",
-    "\tVpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) };   // P10: last member (registered last, removed first)   // VPV-HOOK"
+    "\tVpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) };   // P10: last member (registered last, removed first)   // VPV-HOOK",
+    "\tVpv::HostState vpv;   // P11a-0: the S8 state anchor (data only, no binding; core/hub/HostState.h)   // VPV-HOOK"
    ],
-   "text": "Vpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) };",
+   "text": "Vpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) }; Vpv::HostState vpv;",
    "gate": "declaration",
    "seam": null,
    "expiry": null
