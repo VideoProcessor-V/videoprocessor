@@ -315,7 +315,7 @@ namespace VpMotion
 			to = nextSequence;
 			if (nextSequence == sequence + 1 &&
 				motionValidity.PairServes(from, to, motionValidity.EpochOfLastKept(), motionValidity.Epoch()))   // W1-C2a A1 / S2
-				flow = P2().Find(from, to);
+				flow = FindCurrent(from, to);   // C2a-F 2: never a pair of another stream generation
 			NoteGlobalPair(flow != nullptr);
 		}
 		else
@@ -324,7 +324,7 @@ namespace VpMotion
 				from = sequence - 1 - age;
 				to = sequence - age;
 				if (motionValidity.PairServes(from, to, motionValidity.EpochOfLastKept(), motionValidity.Epoch()))   // W1-C2a A1 / S2
-					flow = P2().Find(from, to);
+					flow = FindCurrent(from, to);   // C2a-F 2
 			}
 		// SK-MV row 24: the frame-analysis record carries the shared engine's global, or "absent" (never a stale value). The store is
 		// null while frame_analysis_store is off / the Original pathway runs.
@@ -341,24 +341,13 @@ namespace VpMotion
 		if (backward) ++vectorBackwardPairs;
 		++vectorPairs;
 		NoteVectorsDelivered(backward, backward ? "engine" : "engine ahead");
-		const VectorDemand::GlobalSample g = VectorDemand::SampleGlobal(DejudderPolicy::EngineGlobalSourcePixels(
-			static_cast<double>(flow->global[0][0]), static_cast<double>(flow->global[0][1]), halvings),
-			flow->global[0][2], flow->global[0][3], facts.pictureHeight);
+		// W1-C4: the pair's ONE sample, read by the record and by the one feed (MotionRecordPublish.h).
+		const MotionRecord::PairSample sample = MotionRecord::SampleOf(from, to, flow->global[0], halvings, facts.pictureHeight);
 		if (recordStore)
 			MotionRecord::Publish(recordStore, to, MotionRecord::SummaryOf(
-				motionValidity.PairServes(from, to, motionValidity.EpochOfLastKept(), motionValidity.Epoch()), from, to,
-				flow->global[0], halvings));   // W1-C2a A1 / S2
-		if (g.usable && vectorDemand.Serves(VectorDemand::Consumer::SourceMonitorPan))
-			host.NoteSourceMonitorMotion(g.sourcePixels, to);
-		if (vectorDemand.Serves(VectorDemand::Consumer::MotionIntent) && host.IntentActive())
-		{
-			IntentInterpreter::VectorSample vectors;
-			vectors.from = from;
-			vectors.to = to;
-			vectors.valid = g.intentValid;
-			vectors.heightsPerFrame = g.heightsPerFrame;
-			host.NoteIntentVectors(vectors);
-		}
+				motionValidity.PairServes(from, to, motionValidity.EpochOfLastKept(), motionValidity.Epoch()), sample));   // W1-C2a A1 / S2
+		MotionRecord::Feed(sample, vectorDemand.Serves(VectorDemand::Consumer::SourceMonitorPan),
+			vectorDemand.Serves(VectorDemand::Consumer::MotionIntent), host);
 		if (backward && facts.vectorDeliveryRuns)
 			motionSegment.Publish(VpMotion::Direction::Backward, from, to, MotionShadowField{ from, to },
 				VpMotion::Source::EngineAhead, motionValidity.Epoch(), 0, false);
@@ -587,6 +576,13 @@ namespace VpMotion
 
 	void VectorEngine::NoteEngineGlobal(uint64_t from, uint64_t to, const float* global, int searchHalvings)
 	{
+		// A caller without the pair's sample: sampled here (usable does not depend on the picture height).
+		NoteEngineGlobal(from, to, global, searchHalvings, global && from != 0 && to > from &&
+			MotionRecord::SampleOf(from, to, global, searchHalvings, 0).global.usable);
+	}
+
+	void VectorEngine::NoteEngineGlobal(uint64_t from, uint64_t to, const float* global, int searchHalvings, bool usable)
+	{
 		if (from == 0 || to <= from)
 			return;
 		GlobalRecord& r = global_[to % kGlobalRing];
@@ -597,9 +593,8 @@ namespace VpMotion
 			return;
 		const double cell = DejudderPolicy::EngineCellSourcePixels(searchHalvings);
 		r.epoch = motionValidity.Epoch();
-		// Usable as the statistics consumers use it (VectorDemand::SampleGlobal: ambiguity z < 0.9).
-		r.valid = VectorDemand::SampleGlobal(DejudderPolicy::EngineGlobalSourcePixels(static_cast<double>(global[0]),
-			static_cast<double>(global[1]), searchHalvings), global[2], global[3], 0).usable;
+		// Usable as the statistics consumers use it (W1-C4: the pair's one sample, MotionRecord::SampleOf: ambiguity z < 0.9).
+		r.valid = usable;
 		r.x = cell * static_cast<double>(global[0]);
 		r.y = cell * static_cast<double>(global[1]);
 	}
@@ -723,7 +718,11 @@ namespace VpMotion
 		if (!motionValidity.PairServes(from, to, motionValidity.EpochOfLastKept(), motionValidity.Epoch()))   // W1-C2a S2
 			return absent(flowReads_.invalidated);
 		// The shared pointer is copied out of the slot before anything can Prune it: from here the pair cannot be freed under us.
-		const MotionAhead::FlowPtr flow = P2().Find(from, to);
+		// C2a-F 2: a pair of another stream generation is refused (FindCurrent, VectorEngineState.h).
+		bool stalePair = false;
+		const MotionAhead::FlowPtr flow = FindCurrent(from, to, &stalePair);
+		if (stalePair)
+			return absent(flowReads_.invalidated);
 		if (!flow || flow->gridW <= 0 || flow->gridH <= 0 || flow->halfW <= 0 ||
 			flow->forward.size() < static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH) * 2)
 			return absent(flowReads_.noPair);
