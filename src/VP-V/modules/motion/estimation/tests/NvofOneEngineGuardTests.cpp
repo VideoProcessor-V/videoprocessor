@@ -235,6 +235,17 @@ namespace VideoProcessorTest
 					producer->Submit(submitted, engine.motionValidity.StreamGeneration(), source(submitted));
 				}
 				std::this_thread::sleep_for(std::chrono::milliseconds(42));   // one 24p period: the producer's pair (about 10 ms) is done well within it
+				// T-WARM-01 (C8, 2026-11-12): under machine load the producer's service time exceeds the 42 ms period (cost
+				// ledger PT0: 21-60 ms per pair contended), so the queue fell behind and the transient's pair was not made yet
+				// (WARM 1/3 on R2-5). The walk is paced like a stream that keeps its queue: before the next frame, wait (at most
+				// 500 ms) until the pair the NEXT frame will estimate exists. A broken wiring (no standing demand, no hand-off)
+				// still never makes it, so the assertion below fails exactly as before. Rule 28: the assertion is unchanged.
+				if (depth >= 2 && n + 1 < transient + 1)
+				{
+					const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+					while (!engine.P2().Find(n + 1, n + 2) && std::chrono::steady_clock::now() < until)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
 			}
 			Assert::IsTrue(pairBeforeThePlan, L"the idle but standing de-judder found the pair of its first transient estimate already made");
 			Assert::IsTrue(valid, L"and it is valid for the epoch (MotionValidity::PairValid)");
