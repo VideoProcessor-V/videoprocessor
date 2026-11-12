@@ -33,7 +33,7 @@
   },
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": {
    "limit": 156,
-   "reverts_to": 143,
+   "reverts_to": 141,
    "until": [
     "P4-e",
     "P4-f",
