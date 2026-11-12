@@ -48,8 +48,9 @@ namespace GrainSplit
 	// layouts. Bump on ANY change of the law, the passes or a layout: a published frame carries it (Gpu::Frame::version),
 	// the GLSL embeds it as a define GS_UNIT_VERSION, and a reader refuses a frame of another version (stale, visible
 	// fallback, automatic recovery once a frame of the current version arrives).
-	constexpr uint32_t kUnitVersion = 3;   // 2: Compact blocks carry the band energies (e1, e2); 3: the v3 law (the two low
-	                                       // bands at half resolution, refs/116; WAIVER-P10V3-01 covers the v2 pins)
+	constexpr uint32_t kUnitVersion = 4;   // 2: Compact blocks carry the band energies (e1, e2); 3: the v3 law (the two low
+	                                       // bands at half resolution, refs/116; WAIVER-P10V3-01 covers the v2 pins); 4: the grain-keep
+	                                       // law (7 x 7 energy window, kappa 2.5, base sigma floor 3.5 px; refs/116 s11, D4 GO)
 
 	struct Plane
 	{
@@ -72,9 +73,26 @@ namespace GrainSplit
 		int quietSubBlocks = 4;        // the quietest sub-blocks averaged
 		int neighbourhood = 2;         // minimum over (2 n + 1)^2 blocks
 		double grainCal = 2.2;         // pure grain reads about its own energy (quiet sub-blocks read low)
-		double kappa = 2.0;            // Wiener share f = clamp(1 - kappa N / e3x3, 0, 1)
+		double kappa = 2.5;            // Wiener share f = clamp(1 - kappa N / e, 0, 1) (v4; v2/v3: 2.0)
 		double energyFloor = 1e-3;     // codes^2
+		int energyRadius = 3;          // e = mean of D^2 over (2 r + 1)^2 px (v4: 7 x 7; v2/v3: 3 x 3)
+		double sigmaBaseMinPx = 3.5;   // the base sigma in plane px is max(sigmaBase x scale, this) (v4; v2/v3: 0 = none)
+		// v4 (refs/116 s11, owner D4 GO 2026-11-12): a larger energy window (fewer false Wiener shares on correlated grain),
+		// kappa 2.5 and a floor on the base sigma (less grain below the base cutoff at <= 1080-line laws); measured on the
+		// planted-grain classes: 1080p law film-like flat 0.863 -> 0.952, texture 0.766 -> 0.952, 4K law >= 0.976.
 	};
+
+	// The parameters of the v2 / v3 law (the A/B baselines): 3 x 3 window, kappa 2.0, no base sigma floor.
+	inline Params ParamsV2()
+	{
+		Params p;
+		p.kappa = 2.0;
+		p.energyRadius = 1;
+		p.sigmaBaseMinPx = 0.0;
+		return p;
+	}
+	// The base sigma in plane px of a law (sigmaBase x scale with the v4 floor).
+	inline double BaseSigmaPx(const Params& p, double scale) { return (std::max)(p.sigmaBase * scale, p.sigmaBaseMinPx); }
 
 	// The product of one frame. Planes are full size; N is on the block grid (bw x bh, block B px).
 	struct Split
@@ -184,7 +202,7 @@ namespace GrainSplit
 
 	// THE V2 LAW (kUnitVersion 2: every Gaussian at full resolution). Kept ONLY as the A/B baseline of the v3 equivalence
 	// tests (refs/116 s5); no production reader. scale multiplies the sigmas; B is the block edge (px).
-	inline Split ComputeV2(const Plane& y, double scale, int B, const Params& p = Params())
+	inline Split ComputeV2(const Plane& y, double scale, int B, const Params& p = ParamsV2())
 	{
 		Split a;
 		a.w = y.w; a.h = y.h; a.B = B;
@@ -254,7 +272,8 @@ namespace GrainSplit
 		return a;
 	}
 
-	// THE SPLIT (v3 law, kUnitVersion 3; refs/116 s6). The estimator of v2 unchanged (sub-block grain level, neighbourhood
+	// THE SPLIT (v4 law, kUnitVersion 4: the v3 structure of refs/116 s6 with the v4 parameters of Params - energy window,
+	// kappa, base sigma floor; ParamsV2() reproduces the v3 law exactly). The estimator of v2 unchanged (sub-block grain level, neighbourhood
 	// minimum, Wiener share on D = d1 + d2), with the two LOW bands computed at HALF resolution as texture_restore does:
 	//   Yh = the U3 half plane of Y; Gbh, G6h = half-resolution blurs at HalfSigma(sigmaBase s), HalfSigma(sigmaLow s), read at full
 	//   resolution bilinearly (V3LowAt). G1 (sigmaFine s) stays at full resolution.
@@ -267,7 +286,7 @@ namespace GrainSplit
 		a.bw = (y.w + B - 1) / B; a.bh = (y.h + B - 1) / B;
 		const Plane g1 = Gauss(y, p.sigmaFine * scale);
 		const Plane yh = V3Half(y);
-		const Plane gbh = V3HalfBlur(yh, p.sigmaBase * scale), g6h = V3HalfBlur(yh, p.sigmaLow * scale);
+		const Plane gbh = V3HalfBlur(yh, BaseSigmaPx(p, scale)), g6h = V3HalfBlur(yh, p.sigmaLow * scale);
 		a.base = Plane(y.w, y.h);
 		a.d1 = Plane(y.w, y.h); a.d2 = Plane(y.w, y.h); a.d3 = Plane(y.w, y.h);
 		Plane d(y.w, y.h);
@@ -321,9 +340,10 @@ namespace GrainSplit
 			for (int xx = 0; xx < y.w; ++xx)
 			{
 				double e = 0.0;
-				for (int j = -1; j <= 1; ++j)
-					for (int i = -1; i <= 1; ++i) { const double dv = d.get(xx + i, yy + j); e += dv * dv; }
-				e /= 9.0;
+				const int er = (std::max)(1, p.energyRadius);
+				for (int j = -er; j <= er; ++j)
+					for (int i = -er; i <= er; ++i) { const double dv = d.get(xx + i, yy + j); e += dv * dv; }
+				e /= static_cast<double>((2 * er + 1) * (2 * er + 1));
 				const double N = a.N[static_cast<size_t>(yy / B) * a.bw + (xx / B)];
 				const double f = Clamp01(1.0 - p.kappa * N / (std::max)(e, p.energyFloor));
 				a.f.at(xx, yy) = f;

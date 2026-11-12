@@ -208,25 +208,28 @@ if (b.x < GS_BW && b.y < GS_BH) {
 }
 )GLSL";
 
-			// 5. APPLY: 16 x 16 output px per workgroup; the plane with a 1 px border and the R1 apron in shared memory,
-			// G1 for the 16 x 16 centre, D = Y - Gb over the 18 x 18 (positions clamped, as GrainSplit's d.get), the 3 x 3
-			// energy, f = clamp(1 - kappa N / max(e, floor), 0, 1) -> the product (Full: split rgba32f; Compact: A, B).
+			// 5. APPLY: 16 x 16 output px per workgroup; the plane with a GS_ER px border and the R1 apron in shared memory,
+			// G1 for the 16 x 16 centre, D^2 = (Y - Gb)^2 over the (16 + 2 GS_ER)^2 (positions clamped, as GrainSplit's
+			// d.get), the (2 GS_ER + 1)^2 energy by separable box sums, f = clamp(1 - kappa N / max(e, floor), 0, 1)
+			// -> the product (Full: split rgba32f; Compact: A, B). The low tile s_l starts at lo = org / 2 - (GS_ER + 1) / 2 - 1
+			// and spans LA = AC / 2 + GS_ER + 4 half px (covers every clamped position of the border).
 			const char* const APPLY_HEADER = R"GLSL(
 #define AC 16
-#define AW (AC + 2)
+#define AW (AC + 2 * GS_ER)
 #define AA (AW + 2 * R1)
-#define LA (AC / 2 + 2)
+#define LA (AC / 2 + GS_ER + 4)
 shared float s_y[AA * AA];
 shared float s_hh[AA * AC];
 shared vec2 s_l[LA * LA];
-shared float s_d[AW * AW];
+shared float s_q[AW * AW];
+shared float s_rb[AW * AC];
 )GLSL";
 			const char* const APPLY_BODY = R"GLSL(
 uint li = gl_LocalInvocationIndex;
 ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 ivec2 org = ivec2(gl_WorkGroupID.xy) * AC;
-ivec2 so = org - ivec2(1 + R1);
-ivec2 lo = org / 2 - ivec2(1);
+ivec2 so = org - ivec2(GS_ER + R1);
+ivec2 lo = org / 2 - ivec2((GS_ER + 1) / 2 + 1);
 for (uint i = li; i < uint(AA * AA); i += 256u) {
     int r = int(i / uint(AA)), c = int(i % uint(AA));
     s_y[i] = gs_y(clamp(so.x + c, 0, GS_W - 1), clamp(so.y + r, 0, GS_H - 1));
@@ -239,29 +242,32 @@ barrier();
 for (uint i = li; i < uint(AA * AC); i += 256u) {
     int r = int(i / uint(AC)), c = int(i % uint(AC));
     float acc = 0.0;
-    for (int k = -R1; k <= R1; k++) acc += w1(k) * s_y[r * AA + c + 1 + R1 + k];
+    for (int k = -R1; k <= R1; k++) acc += w1(k) * s_y[r * AA + c + GS_ER + R1 + k];
     s_hh[i] = acc;
 }
 for (uint i = li; i < uint(AW * AW); i += 256u) {
     int r = int(i / uint(AW)), c = int(i % uint(AW));
-    ivec2 q = clamp(org - ivec2(1) + ivec2(c, r), ivec2(0), ivec2(GS_W - 1, GS_H - 1));
+    ivec2 q = clamp(org - ivec2(GS_ER) + ivec2(c, r), ivec2(0), ivec2(GS_W - 1, GS_H - 1));
     ivec2 sq = q - so;
-    s_d[i] = s_y[sq.y * AA + sq.x] - low_s(q, lo).x;
+    float dd = s_y[sq.y * AA + sq.x] - low_s(q, lo).x;
+    s_q[i] = dd * dd;
+}
+barrier();
+for (uint i = li; i < uint(AW * AC); i += 256u) {
+    int r = int(i / uint(AC)), c = int(i % uint(AC));
+    float acc = 0.0;
+    for (int k = -GS_ER; k <= GS_ER; k++) acc += s_q[r * AW + c + GS_ER + k];
+    s_rb[i] = acc;
 }
 barrier();
 ivec2 p = org + lid;
 if (p.x < GS_W && p.y < GS_H) {
     float g1 = 0.0;
-    for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_hh[(lid.y + 1 + R1 + k) * AC + lid.x];
-    int ci = (lid.y + 1) * AW + lid.x + 1;
+    for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_hh[(lid.y + GS_ER + R1 + k) * AC + lid.x];
     float e = 0.0;
-    for (int j = -1; j <= 1; j++)
-        for (int i = -1; i <= 1; i++) {
-            float v = s_d[ci + j * AW + i];
-            e += v * v;
-        }
-    e /= 9.0;
-    float y = s_y[(lid.y + 1 + R1) * AA + lid.x + 1 + R1];
+    for (int j = -GS_ER; j <= GS_ER; j++) e += s_rb[(lid.y + GS_ER + j) * AC + lid.x];
+    e /= float((2 * GS_ER + 1) * (2 * GS_ER + 1));
+    float y = s_y[(lid.y + GS_ER + R1) * AA + lid.x + GS_ER + R1];
     float gb = low_s(p, lo).x;
     float d1 = y - g1, d2 = g1 - gb;
     float nn = texelFetch(blocks, p / GS_B, 0).x;
@@ -298,6 +304,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 
 			int HalfOf(int v) { return (v + 1) / 2; }
+			// The energy window radius of the law (at least 1, as GrainSplit::Compute).
+			int EnergyRadius(const Params& p) { return (std::max)(1, p.energyRadius); }
 			int ChunkOf(int B) { return (std::min)(B, 16); }
 		}
 
@@ -424,7 +432,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				PassText t;
 				t.geo = DefineInt("GS_W", w) + DefineInt("GS_H", h) + DefineInt("GS_HW", HalfOf(w)) + DefineInt("GS_HH", HalfOf(h)) +
 					DefineInt("GS_B", B) + DefineInt("GS_BW", bw) + DefineInt("GS_BH", bh) + DefineInt("GS_UNIT_VERSION", GrainSplit::kUnitVersion);
-				const double s1 = params.sigmaFine * scale, sb = params.sigmaBase * scale, s6 = params.sigmaLow * scale;
+				const double s1 = params.sigmaFine * scale, sb = GrainSplit::BaseSigmaPx(params, scale), s6 = params.sigmaLow * scale;
 				t.r1 = GaussRadius(s1);
 				t.rb = GrainSplit::V3HalfRadius(sb);
 				t.r6 = GrainSplit::V3HalfRadius(s6);
@@ -515,10 +523,10 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			default:
 			{
-				const int aw = kApplyTile + 2, aa = aw + 2 * txt.r1, la = kApplyTile / 2 + 2;
-				const size_t shmem = sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw);
+				const int er = EnergyRadius(params), aw = kApplyTile + 2 * er, aa = aw + 2 * txt.r1, la = kApplyTile / 2 + er + 4;
+				const size_t shmem = sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw + size_t(aw) * kApplyTile);
 				std::string hdr = txt.geo + txt.w1 + txt.yread + Define("GS_KAPPA", params.kappa) + Define("GS_FLOOR", params.energyFloor) +
-					APPLY_HEADER + LOW_S_GLSL;
+					DefineInt("GS_ER", er) + APPLY_HEADER + LOW_S_GLSL;
 				const int gx = (w + kApplyTile - 1) / kApplyTile, gy = (h + kApplyTile - 1) / kApplyTile;
 				if (compact)
 				{
@@ -566,7 +574,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				m_error = "grain split: invalid input";
 				return false;
 			}
-			if (!(params.sigmaFine > 0.0) || !(params.sigmaBase * scale >= GrainSplit::kV3MinLowSigma) || !(params.sigmaLow * scale >= GrainSplit::kV3MinLowSigma) ||
+			if (!(params.sigmaFine > 0.0) || !(GrainSplit::BaseSigmaPx(params, scale) >= GrainSplit::kV3MinLowSigma) || !(params.sigmaLow * scale >= GrainSplit::kV3MinLowSigma) ||
 				params.subBlocks < 1 || params.subBlocks > 16)
 			{
 				m_error = "grain split: invalid law";
@@ -575,12 +583,12 @@ if (p.x < GS_W && p.y < GS_H) {
 			// The passes' shared memory against the device limit (a visible refusal, never a silent fallback).
 			{
 				const double s1 = params.sigmaFine * scale;
-				const int r1 = GaussRadius(s1), rl = (std::max)(GrainSplit::V3HalfRadius(params.sigmaBase * scale), GrainSplit::V3HalfRadius(params.sigmaLow * scale));
+				const int r1 = GaussRadius(s1), rl = (std::max)(GrainSplit::V3HalfRadius(GrainSplit::BaseSigmaPx(params, scale)), GrainSplit::V3HalfRadius(params.sigmaLow * scale));
 				const int ch = ChunkOf(B), ap = ch + 2 * r1, la = ch / 2 + 3, nsub = params.subBlocks * params.subBlocks;
-				const int aw = kApplyTile + 2, aa = aw + 2 * r1, lapp = kApplyTile / 2 + 2;
+				const int er = EnergyRadius(params), aw = kApplyTile + 2 * er, aa = aw + 2 * r1, lapp = kApplyTile / 2 + er + 4;
 				const size_t need[4] = { sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl), 2 * sizeof(float) * size_t(kDownTc) * size_t(kDownTr + 2 * rl),
 					sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch + 5u * size_t(nsub)),
-					sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(lapp) * lapp + size_t(aw) * aw) };
+					sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(lapp) * lapp + size_t(aw) * aw + size_t(aw) * kApplyTile) };
 				const size_t most = (std::max)((std::max)(need[0], need[1]), (std::max)(need[2], need[3]));
 				if (most > gpu->glsl.max_shmem_size)
 				{
