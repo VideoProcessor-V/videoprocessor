@@ -7017,8 +7017,13 @@ namespace Tests
 			if (VectorTestSkip("VectorEngineCompetitiveDepthZeroPublishesBackwardPairs")) return;
 			g_harnessApplySnapshot = true;
 			g_harnessQueueTarget = 1;   // the harness overrides the snapshot's target_frames after it applies
-			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false,
-				"deband_vp: on\nsource_resolution: auto\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n");
+			// T-CDZ-01 (C8, 2026-11-12; PROPOSED, evidence partial): the failing runs (mq-r27-cdz-trx) end with "0 pairs (... backward
+			// 0)": the backward-pair path had not delivered its first pair within the fixed 6 s window under load (producer start +
+			// first on-arrival pair). The window is "up to 20 s, until the delivery line, + 1 s". Rule 28: the assertions are
+			// unchanged (the named status line and "no look-ahead at depth zero" are checked over the whole, longer run).
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 20.0, false,
+				"deband_vp: on\nsource_resolution: auto\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n", false, nullptr,
+				"vectors delivered (backward", 1.0);
 			g_harnessApplySnapshot = false;
 			g_harnessQueueTarget = 0;
 			Logger::WriteMessage(VectorTestLines(r).c_str());
