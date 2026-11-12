@@ -7420,8 +7420,12 @@ namespace Tests
 			_putenv_s("VP_TEST_HARNESS_BETA", "1");
 			// Control: the same run without smooth motion. The sigma-delta must run in this harness and be
 			// served (so the smooth-motion run's output-dither fallback means something).
-			const RunResult control = Run(VideoFrameEncoding::V210, "gpu", 6.0, false,
-				"deband_vp: on\ntemporal_dither: sigma_delta\n", false, &plan);
+			// T-TH-SM-01 (C8, 2026-11-12): the control's served state comes one frame AFTER the sigma-delta's first run (the
+			// engine's want uses sigmaDeltaRanLast). With cold Beta-flavour shaders the first present landed at the end of a fixed
+			// 6 s window (mq-e1-trx run2: HLSL->DXBC 546 ms "slow!", one frame presented) and the served line never came. The
+			// window is now "up to 20 s, until the served line, + 1 s": the same assertion, the renderer's steady state reached.
+			const RunResult control = Run(VideoFrameEncoding::V210, "gpu", 20.0, false,
+				"deband_vp: on\ntemporal_dither: sigma_delta\n", false, &plan, "Vector engine: on (forward) for output dither", 1.0);
 			Logger::WriteMessage(("control (no smooth motion):\n" + ditherLines(control)).c_str());
 			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false,
 				"deband_vp: on\ntemporal_dither: sigma_delta\n[vprenderer.motion]\nmotion_engine: smooth_motion\nsmooth_motion: always\n", false, &plan);
