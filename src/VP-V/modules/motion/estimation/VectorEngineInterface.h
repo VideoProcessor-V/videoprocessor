@@ -218,6 +218,8 @@ namespace VpMotion
 		// Y1b: ONE observer of every P2 pair the engine's slot accepts (the skeleton's P2 feed). Called after the pair is stored, outside the store's
 		// mutex, on the producer worker; an empty function clears it and does not return while a call is in flight. The default ignores it (fakes unchanged).
 		virtual void SetP2PublishSink(std::function<void(const VpMotion::P2Published&)> /*sink*/) {}
+		// Y1b: the P2 slot's current continuity generation (a pair computed under another one is dropped by the sink's feed). 0 = none.
+		virtual uint64_t P2SlotGeneration() const { return 0; }
 		// (a) the refined field of seq (P3r / U15); false = absent.
 		virtual bool RefinedFieldOf(uint64_t /*seq*/, VerifiedField& /*out*/) const { return false; }
 		virtual bool RefinedFieldAvailable() const { return false; }

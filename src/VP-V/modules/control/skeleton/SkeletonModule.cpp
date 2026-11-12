@@ -14,6 +14,7 @@
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
+#include <VP-V/modules/control/skeleton/P2LaneFeed.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
@@ -59,6 +60,7 @@ namespace Vpv
 			constexpr double kLeadWindowSeconds = 0.5;   // source time the lane-lead feed keeps its lowest value over
 			constexpr double kLeadPeakHoldSeconds = 10.0;   // the lane lead's best value is held this long, then decays to the lead in use
 			constexpr size_t kFactsRing = 64;           // engine-field facts kept (frames)
+			constexpr size_t kFeedPendingRing = 4;      // Y1b: fields waiting to publish their slots (oldest first, published ascending)
 			constexpr unsigned kFeedRetries = 8;        // publish attempts per field before it is given up (Begin + AfterRender per frame)
 
 			uint64_t SteadyUs()
@@ -361,10 +363,18 @@ namespace Vpv
 			uint64_t feedEra = 0;
 			bool feedHadEra = false;
 			uint64_t feedLastEngineSeq = 0;      // the last field seq handled (published, slipped or given up)
-			uint64_t feedPendingSeq = 0;         // a field whose slots are still being published (0 = none)
-			unsigned feedPendingMask = 0;        // bit 1 P2, 2 P2m, 4 P3: slots done
-			unsigned feedAttempts = 0;
-			EngineFieldFacts feedPending;
+			// Y1b: the PENDING RING, oldest first (published ascending): fields whose slots are still being published. mask: bit 1 P2, 2 P2m, 4 P3
+			// done. A full ring pushes the oldest out (FeedCounters::overwritten).
+			struct FeedPendingEntry
+			{
+				uint64_t seq = 0;
+				unsigned mask = 0;
+				unsigned attempts = 0;
+				EngineFieldFacts facts;
+			};
+			FeedPendingEntry feedRing[kFeedPendingRing];
+			size_t feedRingCount = 0;
+			std::shared_ptr<P2LaneFeed> p2Feed;  // Y1b: the P2 publish sink's feed (installed on the engine once the graph holds P2); null = none
 			EngineFieldFacts facts[kFactsRing];
 
 			// The live lane-lead feed (CollectAhead phase; any thread that delivers it). The queue size jitters by a frame or two: the lead
@@ -742,11 +752,14 @@ namespace Vpv
 			}
 			if (st->engine != nullptr && gpuAlive && st->fitWantedPushed)
 				st->engine->SetCameraFitWanted(false);   // the engine is still valid at GpuReleased / Shutdown; not for a dead renderer's address
+			if (st->p2Feed && st->engine != nullptr && gpuAlive)
+				st->engine->SetP2PublishSink(nullptr);   // returns only when no sink call is in flight: the feed may go after this
+			st->p2Feed.reset();
 			st->engine = nullptr;
 			st->fitWantedPushed = false;
 			st->feedNeeded = false;
 			st->wantsCameraFit = false;
-			st->feedPendingSeq = 0;
+			st->feedRingCount = 0;
 			StopBundle(*st);
 			ReleaseDispatcher(*st, gpuAlive);   // 70b G5: the GPU textures go with the lane (GpuReleased / switched off)
 			{
@@ -872,6 +885,11 @@ namespace Vpv
 		{
 			const std::shared_ptr<HostState> st = hosts_.Find(host);
 			return st ? st->feed : FeedCounters();
+		}
+		P2LaneFeed::Counters SkeletonModule::P2FeedCountersOf(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			return st && st->p2Feed ? st->p2Feed->Read() : P2LaneFeed::Counters();
 		}
 
 		bool SkeletonModule::EngineFieldFactsOf(const void* host, uint64_t seq, EngineFieldFacts& out) const
@@ -1048,6 +1066,22 @@ namespace Vpv
 					++st.feed.noEngine;
 				return;
 			}
+			// Y1b: the P2 publish sink, once the graph holds P2. The engine calls it on its producer's worker as each pair lands; pairs it had to
+			// park (inputs / ring not ready) are retried here, at Begin and AfterRender.
+			if (!st.p2Feed)
+			{
+				const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State();
+				if (ls && ls->graph.valid && ls->table && ls->table->Find(VpSkeleton::kP2VectorPair))
+				{
+					const void* host = st.host;
+					const std::shared_ptr<P2LaneFeed> feed = std::make_shared<P2LaneFeed>(
+						[this, host]() { return LeaseFor(host, VpSkeleton::kP2VectorPair); }, [e]() { return e->P2SlotGeneration(); });
+					st.p2Feed = feed;
+					e->SetP2PublishSink([feed](const VpMotion::P2Published& p) { feed->Offer(p); });
+				}
+			}
+			if (st.p2Feed)
+				st.p2Feed->Drain();
 			const uint64_t era = e->FieldEra();
 			if (!st.feedHadEra || era != st.feedEra)
 			{
@@ -1056,12 +1090,16 @@ namespace Vpv
 				st.feedHadEra = true;
 				st.feedEra = era;
 				st.feedLastEngineSeq = 0;   // the numbering restarted: what was pending belongs to the old era
-				st.feedPendingSeq = 0;
+				st.feedRingCount = 0;
 			}
-			if (!retryOnly)
+			// Y1b: a NEW latest field is taken at Begin (retryOnly) as well as at AfterRender: the pair the estimate ahead made after the last
+			// AfterRender is published before the seal of its frame, not one frame later.
 			{
 				const uint64_t s = e->LatestVerifiedFieldSeq();
-				if (s != 0 && s != st.feedLastEngineSeq && s != st.feedPendingSeq)
+				bool queued = false;
+				for (size_t i = 0; i < st.feedRingCount; ++i)
+					queued = queued || st.feedRing[i].seq == s;
+				if (s != 0 && s != st.feedLastEngineSeq && !queued)
 				{
 					VpMotion::VerifiedField f;
 					if (!e->FieldOf(s, f))
@@ -1093,32 +1131,47 @@ namespace Vpv
 							ff.globalX = g.x;
 							ff.globalY = g.y;
 						}
-						st.feedPending = ff;
-						st.feedPendingSeq = s;
-						st.feedPendingMask = 0;
-						st.feedAttempts = 0;
+						if (st.feedRingCount == kFeedPendingRing)
+						{
+							// The oldest field goes (it never published): counted, and the numbering moves past it.
+							++st.feed.overwritten;
+							st.feedLastEngineSeq = (std::max)(st.feedLastEngineSeq, st.feedRing[0].seq);
+							for (size_t i = 1; i < st.feedRingCount; ++i)
+								st.feedRing[i - 1] = st.feedRing[i];
+							--st.feedRingCount;
+						}
+						HostState::FeedPendingEntry& slot = st.feedRing[st.feedRingCount++];
+						slot = HostState::FeedPendingEntry();
+						slot.seq = s;
+						slot.facts = ff;
 					}
 				}
 			}
-			if (st.feedPendingSeq == 0)
-				return;
-			++st.feedAttempts;
-			unsigned mask = st.feedPendingMask;
-			const bool all = PublishEngineSlots(st, *b, st.feedPending, mask);
-			st.feedPendingMask = mask;
-			if (all)
+			// Oldest first; a field that cannot finish yet holds the newer ones back (published ascending) until it is done or given up.
+			while (st.feedRingCount != 0)
 			{
-				st.facts[static_cast<size_t>(st.feedPendingSeq % kFactsRing)] = st.feedPending;
-				++st.feed.published;
-				st.feed.lastSeq = st.feedPendingSeq;
-				st.feedLastEngineSeq = st.feedPendingSeq;
-				st.feedPendingSeq = 0;
-			}
-			else if (st.feedAttempts >= kFeedRetries)
-			{
-				++st.feed.abandoned;
-				st.feedLastEngineSeq = st.feedPendingSeq;
-				st.feedPendingSeq = 0;
+				HostState::FeedPendingEntry& head = st.feedRing[0];
+				++head.attempts;
+				unsigned mask = head.mask;
+				const bool all = PublishEngineSlots(st, *b, head.facts, mask);
+				head.mask = mask;
+				if (all)
+				{
+					st.facts[static_cast<size_t>(head.seq % kFactsRing)] = head.facts;
+					++st.feed.published;
+					st.feed.lastSeq = head.seq;
+					st.feedLastEngineSeq = head.seq;
+				}
+				else if (head.attempts >= kFeedRetries)
+				{
+					++st.feed.abandoned;
+					st.feedLastEngineSeq = head.seq;
+				}
+				else
+					break;
+				for (size_t i = 1; i < st.feedRingCount; ++i)
+					st.feedRing[i - 1] = st.feedRing[i];
+				--st.feedRingCount;
 			}
 		}
 
@@ -1146,12 +1199,28 @@ namespace Vpv
 					continue;
 				if ((doneMask & bit) != 0)
 					continue;
-				if (n.id == VpSkeleton::kP2VectorPair && !facts.globalValid)
-				{
-					doneMask |= bit;   // the NVOF producer made no pair for this frame: the slot stays empty (its readers fall back)
-					continue;
-				}
 				VpSkeleton::SlotSet& set = table.At(i);
+				// Y1b: P2 is SKIP-IF-PRESENT. The publish sink (P2LaneFeed) makes the slot as the pair lands, whether or not the pair's global is
+				// usable (that is a FACT, EngineFieldFacts::globalValid, never a gate); a slot that already holds content is not claimed again.
+				// Without a sink pair (no sink, or the pair never landed) this path still publishes P2 itself, and only when the producer made a
+				// usable global (the earlier presence rule: otherwise the slot stays empty and its readers fall back).
+				std::unique_lock<std::mutex> p2Claim;
+				if (n.id == VpSkeleton::kP2VectorPair)
+				{
+					if (st.p2Feed)
+						p2Claim = st.p2Feed->LockClaim();   // one claimant at a time: the sink's worker publishes into the same slot
+					if (set.HonouredOf(seq, nullptr))
+					{
+						facts.p2Published = true;
+						doneMask |= bit;
+						continue;
+					}
+					if (!facts.globalValid)
+					{
+						doneMask |= bit;   // the NVOF producer made no pair for this frame: the slot stays empty (its readers fall back)
+						continue;
+					}
+				}
 				// The inputs are pinned BEFORE the claim (into a scratch header): a claim that is then abandoned leaves the slot Abandoned for
 				// this frame, and the retry would find it Stale (a lost frame, counted as a claim failure: the engine feed's retry for
 				// missing inputs could never succeed once a first attempt had claimed). Nothing is claimed while an input is missing.
@@ -1545,7 +1614,20 @@ namespace Vpv
 			uint32_t wait = 0;
 			for (int guard = 0; guard < 64 && (wait = b->lane.DeterministicWaitUs(seq, 0)) > 0; ++guard)
 				std::this_thread::sleep_for(std::chrono::microseconds(wait));   // N1: only a deterministic run or an explicit test wait
-			b->lane.OnRenderStart(seq, 0);
+			{
+				// Y1b: per-product ahead counters from the seal's frame results (by node id; P2 / P3 only; nothing is added to the lane).
+				const std::vector<VpSkeleton::ProductFrameResult>& results = b->lane.OnRenderStart(seq, 0);
+				for (const VpSkeleton::ProductFrameResult& r : results)
+				{
+					if (r.pending || r.late)
+						continue;
+					const bool ahead = r.final == VpSkeleton::SealOutcome::Sealed && !r.liveFilled;
+					if (r.id == VpSkeleton::kP2VectorPair)
+						++(ahead ? st.feed.p2Ahead : st.feed.p2Absent);
+					else if (r.id == VpSkeleton::kP3AnalysisField)
+						++(ahead ? st.feed.p3Ahead : st.feed.p3Absent);
+				}
+			}
 			{
 				std::lock_guard<std::mutex> cacheLock(st.sceneMutex);
 				st.sceneCacheValid = false;   // one frame's classification only
@@ -1790,7 +1872,22 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 						static_cast<unsigned long long>(st.externalConsumers), static_cast<unsigned long long>(st.externalDuplicates),
 						st.wantsCameraFit ? "wanted" : "not wanted");
 					full.push_back(feedLine);
-					const std::string claimNote = ClaimFailedNote(st.feed.claimFailed, st.queueUsed.laneLead == 0);
+											{
+							// Y1b: P2 sink + ahead counters (CPU-readable: P2FeedCountersOf / FeedCountersOf).
+							const P2LaneFeed::Counters pc = st.p2Feed ? st.p2Feed->Read() : P2LaneFeed::Counters();
+							char aheadLine[512] = {};
+							std::snprintf(aheadLine, sizeof(aheadLine),
+								"Skeleton motion products ahead: P2 %llu sealed ahead, %llu absent; P3 %llu ahead, %llu absent; P2 sink %s: %llu published, %llu parked (%llu waiting), %llu stale, %llu overwritten, %llu dropped (generation), %llu without a lane; %llu field(s) pushed out of the pending ring",
+								static_cast<unsigned long long>(st.feed.p2Ahead), static_cast<unsigned long long>(st.feed.p2Absent),
+								static_cast<unsigned long long>(st.feed.p3Ahead), static_cast<unsigned long long>(st.feed.p3Absent),
+								st.p2Feed ? "installed" : "not installed", static_cast<unsigned long long>(pc.published),
+								static_cast<unsigned long long>(pc.parked), static_cast<unsigned long long>(pc.pending),
+								static_cast<unsigned long long>(pc.stale), static_cast<unsigned long long>(pc.overwritten),
+								static_cast<unsigned long long>(pc.generationDropped), static_cast<unsigned long long>(pc.noLease),
+								static_cast<unsigned long long>(st.feed.overwritten));
+							full.push_back(aheadLine);
+						}
+const std::string claimNote = ClaimFailedNote(st.feed.claimFailed, st.queueUsed.laneLead == 0);
 					if (!claimNote.empty())
 						full.push_back(claimNote);
 				}

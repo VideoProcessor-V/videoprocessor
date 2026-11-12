@@ -332,6 +332,7 @@ namespace VpMotion
 		void SetCameraFitWanted(bool wanted) override { cameraFitWanted_.store(wanted, std::memory_order_release); }
 		// Y1b: ONE observer of the P2 slot (IVectorEngine::SetP2PublishSink). Adds the validity epoch and the whole-frame usability to what the slot says.
 		void SetP2PublishSink(std::function<void(const VpMotion::P2Published&)> sink) override;
+		uint64_t P2SlotGeneration() const override { return p2Slot->Generation(); }
 		// Y1b: the estimate ahead took the matcher's snapshot of the live pair whose A is `liveFrom` (SnapshotForWarp returned true): the NEXT
 		// successful estimate moves that record to a snapshot slot (and only then). Render thread.
 		void NoteSnapshotTaken(uint64_t liveFrom) { snapshotOfFrom_ = liveFrom; }
