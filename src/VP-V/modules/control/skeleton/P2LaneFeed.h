@@ -105,6 +105,9 @@ namespace Vpv
 			// For a publisher on the render thread that writes into the same P2 slot (FeedEngine's own claim): one claimant at a time.
 			std::unique_lock<std::mutex> LockClaim() { return std::unique_lock<std::mutex>(claimMutex_); }
 
+			// Tests only: called after the input pins and the claim, right before the stamp read (null in production).
+			void SetAfterPinsHookForTesting(std::function<void()> hook) { afterPinsHook_ = std::move(hook); }
+
 			size_t Pending() const
 			{
 				std::lock_guard<std::mutex> lock(ringMutex_);
@@ -167,6 +170,8 @@ namespace Vpv
 				hdr.ancestorCount = scratch.ancestorCount;
 				hdr.chainReduced = scratch.chainReduced;
 				hdr.reads = scratch.reads;
+				if (afterPinsHook_)
+					afterPinsHook_();   // tests only: a late event raised here lands between the pins and the stamp read
 				// K1: the stamp of the pair's later frame is read AFTER the pins (a late event then either precedes this read, and is honoured, or
 				// the seal sees the mismatch and the reader goes live). Never the stamp the engine made the field under.
 				hdr.honoured = lease.indicator ? lease.indicator->StampOf(p.to) : VpIndicator::Stamp();
@@ -196,6 +201,7 @@ namespace Vpv
 
 			LeaseFn lease_;
 			GenerationFn generation_;
+			std::function<void()> afterPinsHook_;
 			std::mutex claimMutex_;                 // one claimant at a time (the slot protocol has one producer per product)
 			mutable std::mutex ringMutex_;
 			std::array<VpMotion::P2Published, kPendingCap> ring_;
