@@ -9,11 +9,13 @@
 #pragma once
 
 #include <VP-V/core/Indicator.h>
+#include <VP-V/modules/motion/estimation/VectorProducts.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 
 #include <libplacebo/gpu.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace VpMotion
@@ -213,6 +215,9 @@ namespace VpMotion
 		// SK-W stage D: the camera link (through the skeleton's external demand) says the camera fit wants the verified field: the engine
 		// counts it as the consumer VectorDemand::Consumer::CameraFit at its next decision (any thread: an atomic). The default ignores it.
 		virtual void SetCameraFitWanted(bool /*wanted*/) {}
+		// Y1b: ONE observer of every P2 pair the engine's slot accepts (the skeleton's P2 feed). Called after the pair is stored, outside the store's
+		// mutex, on the producer worker; an empty function clears it and does not return while a call is in flight. The default ignores it (fakes unchanged).
+		virtual void SetP2PublishSink(std::function<void(const VpMotion::P2Published&)> /*sink*/) {}
 		// (a) the refined field of seq (P3r / U15); false = absent.
 		virtual bool RefinedFieldOf(uint64_t /*seq*/, VerifiedField& /*out*/) const { return false; }
 		virtual bool RefinedFieldAvailable() const { return false; }
