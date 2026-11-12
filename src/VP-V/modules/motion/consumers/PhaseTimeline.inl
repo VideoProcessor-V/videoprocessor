@@ -299,6 +299,10 @@ void LibplaceboVideoRenderer::Impl::PublishDejudderStatus(bool force)
 		// Turing or later, driver 528+; without it the block searches, as before).
 		if (!motionSourceLogged.empty())
 			text += ", motion: " + motionSourceLogged;
+		// W2-C5b: the on-demand path's counters while it runs (empty with off / auto: nothing issued).
+		const std::string onDemandSegment = vectorEngine.OnDemandStatusSegment();
+		if (!onDemandSegment.empty())
+			text += ", " + onDemandSegment;
 	}
 	if (activeSettings.vectorDemand)
 	{
@@ -418,6 +422,9 @@ bool LibplaceboVideoRenderer::Impl::DrawVpPhasePicture(const pl_frame& source, c
 // TemporalRenderer::WillMix / Begin then read the returned settings as before. Render loop, renderMutex held.
 MotionConfig::Settings LibplaceboVideoRenderer::Impl::ResolveMotionEngine(bool currentFileMotionOff)
 {
+	// W2-C5b, rule 32: the on-demand pair the walk staged (CollectQueueAhead) is posted here, at this existing call: after the
+	// queue block (queue mutex not held) and before RenderLocked's estimate claims it (OnDemandIssue.h). No stage: zero work.
+	MotionAhead::PostOnDemandIfHosted(this);
 	MotionConfig::Settings motionSettings=activeSettings.motion;
 	{
 	    const auto engine=DejudderPolicy::ResolveEngine(motionSettings.engine,
