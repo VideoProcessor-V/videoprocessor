@@ -5036,11 +5036,9 @@ struct LibplaceboVideoRenderer::Impl
 		Field FieldOf(uint64_t sequence) const override
 		{
 			Field f;
-			if (r.dejudder && r.dejudderLiveFieldFrom == sequence && r.motionValidity.Current(r.dejudderEstimatedEpoch))
-			{
-				f.field = r.dejudder->Field();
-				f.grainError = r.dejudder->GrainError();
-			}
+			const VpMotion::P3FieldSet live = r.vectorEstimate.LiveFrom(sequence);   // P5c: rule R2 of the P3 field view   // VPV-HOOK
+			f.field = live.field;   // VPV-HOOK
+			f.grainError = live.grainError;   // VPV-HOOK
 			return f;
 		}
 		NextUpload Next() const override
@@ -5103,7 +5101,7 @@ struct LibplaceboVideoRenderer::Impl
 	bool EntranceOnceSnapshotFor(uint64_t aSequence) const
 	{
 		return dejudder && aSequence != 0 && entranceOnceSnapFor == aSequence && motionValidity.Current(entranceOnceSnapEpoch) &&
-			dejudder->SnapField() && dejudder->SnapFrameTrust();
+			vectorEstimate.Snapshot().Usable();   // P5c: R4, the host keeps snapFor / epoch   // VPV-HOOK
 	}
 	bool EntranceOnceFieldAhead(uint64_t aSequence, uint64_t bSequence, std::string& why);   // VPV-HOOK P4-5: defined in VP-V/segments/EntranceHostMembers.inl
 
@@ -5190,13 +5188,8 @@ struct LibplaceboVideoRenderer::Impl
 	// VPV-HOOK-END
 	unsigned long long motionEngineIdleReleasesLogged = 0;
 	// Whether the matcher's live outputs (field, trust, grain error) are this source
-	// frame's (sequence, sequence + 1) pair of the current motion epoch.
-	bool DejudderLiveFieldFor(uint64_t sequence) const
-	{
-		return dejudder && sequence != 0 && dejudderEstimatedSequence == sequence &&
-			motionValidity.Current(dejudderEstimatedEpoch) &&
-			(!activeSettings.motionHistoryFixes || dejudderLiveFieldFrom == sequence);
-	}
+	// frame's (sequence, sequence + 1) pair of the current motion epoch (rule R1 of the P3 field view, EstimateState).   // VPV-HOOK
+	bool DejudderLiveFieldFor(uint64_t sequence) const { return vectorEstimate.LiveValidFor(sequence, activeSettings.motionHistoryFixes); }   // VPV-HOOK
 	unsigned long long dejudderEstimates = 0;
 	unsigned long long dejudderFailures = 0;
 	// 6b-2 extra presents: phase state, the vsync output and the counters.
@@ -5856,8 +5849,9 @@ struct LibplaceboVideoRenderer::Impl
 			dejudderNextVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
 		const Dejudder::Settings matcher = RenderedWarpSettings(h);
 		pl_tex next = nullptr;
-		if (dejudderNextVectorField->Run(dejudder->Field(), dejudder->FrameTrust(), dejudder->GetSettings().minTrustedShare, 0.0f,
-				dejudderGeometry, w, h, next, dejudder->SubField(), &matcher, dejudder->Camera(), true) && next)
+		const VpMotion::P3FieldSet live = vectorEstimate.Live();   // P5c: R0   // VPV-HOOK
+		if (dejudderNextVectorField->Run(live.field, live.frameTrust, vectorEstimate.MinTrustedShare(), 0.0f,   // VPV-HOOK
+				dejudderGeometry, w, h, next, live.subField, &matcher, live.camera, true) && next)   // VPV-HOOK
 		{
 			dejudderNextVectors = next;
 			dejudderNextVectorsSequence = nextSourceSequence;
@@ -15577,10 +15571,11 @@ struct LibplaceboVideoRenderer::Impl
 		int extras = 0;
 		// What the warps read: the matcher's own until (B, C) is estimated
 		// ahead, then the copy of (A, B)'s.
-		pl_tex warpField = dejudder->Field(), warpTrust = dejudder->FrameTrust(), warpSub = dejudder->SubField();
-		pl_tex warpCamera = dejudder->Camera();   // delta 14 R-B
-		pl_tex warpMask = dejudder->PixelMask();   // M6 (nullptr: the block decision)
-		pl_tex warpVectorOk = dejudder->VectorOk();
+		const VpMotion::P3FieldSet liveSet = vectorEstimate.Live();   // P5c: R0 (the P3 field view)   // VPV-HOOK
+		pl_tex warpField = liveSet.field, warpTrust = liveSet.frameTrust, warpSub = liveSet.subField;   // VPV-HOOK
+		pl_tex warpCamera = liveSet.camera;   // delta 14 R-B   // VPV-HOOK
+		pl_tex warpMask = liveSet.pixelMask;   // M6 (nullptr: the block decision)   // VPV-HOOK
+		pl_tex warpVectorOk = liveSet.vectorOk;   // VPV-HOOK
 		bool aheadTried = false;
 		float previousShift = 0.0f;   // A, shown at shift 0 (delta 8 R1)
 		DejudderPolicy::Stop stop = DejudderPolicy::Stop::None;
@@ -15761,12 +15756,13 @@ struct LibplaceboVideoRenderer::Impl
 						// B3 (i) estimated (B, C) ahead: this and the remaining extras read (A, B)'s snapshot,
 						// as after the rendered warp's own estimate ahead.
 						aheadTried = true;
-						warpField = dejudder->SnapField();
-						warpTrust = dejudder->LookAheadTrust();
-						warpSub = dejudder->SnapSubField();
-						if (warpCamera) warpCamera = dejudder->SnapCamera();
-						if (warpMask) warpMask = dejudder->SnapPixelMask();
-						if (warpVectorOk) warpVectorOk = dejudder->SnapVectorOk();
+						const auto snapSet = vectorEstimate.Snapshot();   // P5c: R4 (lazy: same lease reads, same order)   // VPV-HOOK
+						warpField = snapSet.Field();   // VPV-HOOK
+						warpTrust = vectorEstimate.LookAheadTrust();   // VPV-HOOK
+						warpSub = snapSet.SubField();   // VPV-HOOK
+						if (warpCamera) warpCamera = snapSet.Camera();   // VPV-HOOK
+						if (warpMask) warpMask = snapSet.PixelMask();   // VPV-HOOK
+						if (warpVectorOk) warpVectorOk = snapSet.VectorOk();   // VPV-HOOK
 					}
 				}
 				if (interpolating)
@@ -15785,7 +15781,7 @@ struct LibplaceboVideoRenderer::Impl
 					for (int slot = 0; slot < 2; ++slot)
 						if (dejudderMaskSequence[slot] == f.nextSourceSequence && f.nextSourceSequence != 0 &&
 							motionValidity.Current(dejudderMaskEpoch[slot]))
-							motion.occlusionB = dejudder->Occlusion(slot);
+							motion.occlusionB = vectorEstimate.Occlusion(slot);   // VPV-HOOK
 					if (!frameInterpolator)
 						frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, d3d11->gpu);
 					frameInterpolator->SetGrain(activeSettings.interpolationGrain);
@@ -16120,14 +16116,15 @@ struct LibplaceboVideoRenderer::Impl
 						std::chrono::duration<double, std::milli>(SteadyClock::now() - estimateStart).count());
 				if (estimatedAhead)
 				{
-					warpField = dejudder->SnapField();
+					const auto snapSet = vectorEstimate.Snapshot();   // P5c: R4 (lazy: same lease reads, same order)   // VPV-HOOK
+					warpField = snapSet.Field();   // VPV-HOOK
 					// Planner Q7: with R-A, the roll-off starts on a fast pan's
 					// first frame (the next pair's strength, rate-limited).
-					warpTrust = dejudder->LookAheadTrust();
-					warpSub = dejudder->SnapSubField();
-					if (warpCamera) warpCamera = dejudder->SnapCamera();
-					if (warpMask) warpMask = dejudder->SnapPixelMask();
-					if (warpVectorOk) warpVectorOk = dejudder->SnapVectorOk();
+					warpTrust = vectorEstimate.LookAheadTrust();   // VPV-HOOK
+					warpSub = snapSet.SubField();   // VPV-HOOK
+					if (warpCamera) warpCamera = snapSet.Camera();   // VPV-HOOK
+					if (warpMask) warpMask = snapSet.PixelMask();   // VPV-HOOK
+					if (warpVectorOk) warpVectorOk = snapSet.VectorOk();   // VPV-HOOK
 				}
 			}
 		}
@@ -23352,7 +23349,7 @@ releaseDriftBaseRetention =
 			// skip (or list) while the repair.deband slot is off (modularity sweep).
 			const bool dvVpDebandSkipped = dvStage.SkipVpDeband(renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
 				activeSettings.debandVp != "off" && pipelineSlots.Runs(PipelineSlots::Id::RepairDeband), debandState);
-			if (activeSettings.debandVp != "off" && luma && !dvVpDebandSkipped)
+			if (!pipelineSlots.OriginalPathway() && activeSettings.debandVp != "off" && luma && !dvVpDebandSkipped)   // VPV-HOOK P5c rule 32: the P3 view reads below are VP-V only
 			{
 				const SourceResolutionMonitor::Snapshot snap = sourceMonitor.Read();
 				const int depth = renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10;
@@ -23371,10 +23368,11 @@ releaseDriftBaseRetention =
 				// per-frame weight keeps its time constant above 60 Hz (unchanged at and below).
 				vpDebandParams.holdAlpha = GeneralRate::PerFrameWeight(vpDebandParams.holdAlpha, dejudderSourceHz,
 					activeSettings.generalRateFixes);
-				if (DejudderLiveFieldFor(sourceSequence))
+				const VpMotion::P3FieldSet debandLive = vectorEstimate.LiveFor(sourceSequence, activeSettings.motionHistoryFixes);   // P5c: R1   // VPV-HOOK
+				if (debandLive.valid)   // VPV-HOOK
 				{
-					vpDebandParams.field = dejudder->Field();
-					vpDebandParams.grainError = dejudder->GrainError();
+					vpDebandParams.field = debandLive.field;   // VPV-HOOK
+					vpDebandParams.grainError = debandLive.grainError;   // VPV-HOOK
 				}
 				vpDebandParams.fieldScale = rebaseFactor > 0.0 ? 1.0 / rebaseFactor : 1.0;
 				vpDebandParams.fieldScaleX = rebaseFactorX > 0.0 ? 1.0 / rebaseFactorX : 1.0;
@@ -23408,7 +23406,7 @@ releaseDriftBaseRetention =
 				detailPulseParams = DetailPulse::Params();
 				textureRestoreParams = TextureRestore::Params();
 				std::string pulseState, restoreState;
-				if ((activeSettings.detailPulseStabilise || activeSettings.textureRestore) && luma && !temporal)
+				if (!pipelineSlots.OriginalPathway() && (activeSettings.detailPulseStabilise || activeSettings.textureRestore) && luma && !temporal)   // VPV-HOOK P5c rule 32: the P3 view reads below are VP-V only
 				{
 					const SourceResolutionMonitor::Snapshot snap = sourceMonitor.Read();
 					const int depth = renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10;
@@ -23418,9 +23416,8 @@ releaseDriftBaseRetention =
 					if (!std::isfinite(contentHz) || contentHz <= 0.0) contentHz = 0.0;
 					// The de-judder's vectors only under the debander's validity condition: this source frame's
 					// live field (DejudderLiveFieldFor: the current motion epoch, and with motion_history_fixes the live-field sequence).
-					pl_tex field = nullptr;
-					if (dejudder && dejudderEstimatedSequence == sourceSequence && motionValidity.Current(dejudderEstimatedEpoch) && sourceSequence != 0)
-						field = dejudder->Field();
+					// P5c W1-G: R1 (the gate lacked the motion_history_fixes clause; unchanged with it off).   // VPV-HOOK
+					pl_tex field = vectorEstimate.LiveFor(sourceSequence, activeSettings.motionHistoryFixes).field;   // VPV-HOOK
 					const double fieldScale = rebaseFactor > 0.0 ? 1.0 / rebaseFactor : 1.0;
 					const double fieldScaleX = rebaseFactorX > 0.0 ? 1.0 / rebaseFactorX : 1.0;
 					const double quality = snap.reading ? snap.bitrateQuality : 1.0;
@@ -24169,13 +24166,14 @@ releaseDriftBaseRetention =
             adaptiveHost.ssimInChain = [&]() { return customHooks.SubmitsFile("SSimDownscaler.glsl", lowLatencyQueue); };
             adaptiveHost.motion = [&]() {
                 AdaptiveDownscaleStage::MotionSource m;
-                m.live = DejudderLiveFieldFor(sourceSequence) && !VpPhaseDrawn(renderImage);
+                const VpMotion::P3FieldSet live = vectorEstimate.LiveFor(sourceSequence, activeSettings.motionHistoryFixes);   // P5c: R1   // VPV-HOOK
+                m.live = live.valid && !VpPhaseDrawn(renderImage);   // VPV-HOOK
                 if (m.live)
                 {
-                    m.field = dejudder->Field();
-                    m.frameTrust = dejudder->FrameTrust();
-                    m.grainError = dejudder->GrainError();
-                    m.minTrustedShare = dejudder->GetSettings().minTrustedShare;
+                    m.field = live.field;   // VPV-HOOK
+                    m.frameTrust = live.frameTrust;   // VPV-HOOK
+                    m.grainError = live.grainError;   // VPV-HOOK
+                    m.minTrustedShare = vectorEstimate.MinTrustedShare();   // VPV-HOOK
                 }
                 return m;
             };
@@ -24268,8 +24266,8 @@ releaseDriftBaseRetention =
             // position, so they hold at any re-base size (the vectors are the
             // native frame's; a factor change does not touch them).
             // (A picture between frames is not A: A's mask would sit t * v off.)
-            bool install = activeSettings.occlusionMask && maskSlot >= 0 && dejudder && !cadenceRepeat && !VpPhaseDrawn(renderImage) &&
-                dejudder->Occlusion(maskSlot);
+            bool install = !pipelineSlots.OriginalPathway() && activeSettings.occlusionMask && maskSlot >= 0 && dejudder && !cadenceRepeat && !VpPhaseDrawn(renderImage) &&   // VPV-HOOK P5c rule 32: the P3 view reads below are VP-V only
+                vectorEstimate.Occlusion(maskSlot);   // VPV-HOOK
             bool grainInstall = grainMap != nullptr;
             // 6c-2: with NLS the mask follows the NLS shader's own map. Only
             // the bundled NLS / NLS+ maps are known; any other NLS shader, or
@@ -24309,9 +24307,9 @@ releaseDriftBaseRetention =
                 dejudderMaskState.clear();   // NLS is off again (audit 6c-2)
             // Set only when the parameter was really written as 1 (audit 6b-2b).
             dejudderMaskParamSet = install;
-            if (install || grainInstall)
+            if (!pipelineSlots.OriginalPathway() && (install || grainInstall))   // VPV-HOOK P5c rule 32: the P3 view reads below are VP-V only
             {
-                occlusionMaskHook.SetFrame(install ? dejudder->Occlusion(maskSlot) : nullptr, renderImage.crop, target.crop);
+                occlusionMaskHook.SetFrame(install ? vectorEstimate.Occlusion(maskSlot) : nullptr, renderImage.crop, target.crop);   // VPV-HOOK
                 occlusionMaskHook.SetGrain(grainInstall ? grainMap : nullptr,
                     static_cast<float>(activeSettings.adaptive.grainFloor));
                 // NLS's coordinates span the source crop (measured: the
