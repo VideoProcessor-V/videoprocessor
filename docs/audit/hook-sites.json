@@ -1,7 +1,7 @@
 {
  "_note": "a site = one maximal run of consecutive VPV-HOOK lines (vp_footprint hook_line_set widened to any line carrying `// VPV-HOOK`) in a Bill-owned file (present at the base ref, outside src/VP-V/); matched by file + whitespace-insensitive text; the anchor (enclosing symbol, Bill lines before / after) is for the re-graft script; seam / expiry are filled by hand from refs/107-host-seams-plan.md s2; regenerate with `python -I tools/check_hook_gating.py --write-manifest` (keeps hand-filled seam / expiry by id)",
  "base_ref": "a591ad3b5",
- "generated_at": "2026-11-11",
+ "generated_at": "2026-11-12",
  "sites": [
   {
    "id": "BPT.cpp-0001",
@@ -2374,8 +2374,8 @@
   {
    "id": "LVR.cpp-0003",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 97,
-   "end": 97,
+   "start": 98,
+   "end": 98,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2397,8 +2397,8 @@
   {
    "id": "LVR.cpp-0004",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 118,
-   "end": 121,
+   "start": 119,
+   "end": 122,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2423,8 +2423,8 @@
   {
    "id": "LVR.cpp-0005",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 154,
-   "end": 154,
+   "start": 155,
+   "end": 155,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2446,8 +2446,8 @@
   {
    "id": "LVR.cpp-0006",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 1287,
-   "end": 1287,
+   "start": 1288,
+   "end": 1288,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2469,8 +2469,8 @@
   {
    "id": "LVR.cpp-0007",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 1427,
-   "end": 1427,
+   "start": 1428,
+   "end": 1428,
    "anchor": {
     "symbol": "EffectiveSettingsFingerprint",
     "before": [
@@ -2492,8 +2492,8 @@
   {
    "id": "LVR.cpp-0008",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 2530,
-   "end": 2530,
+   "start": 2531,
+   "end": 2531,
    "anchor": {
     "symbol": "ApplyDisplayRuleOverrides",
     "before": [
@@ -2515,8 +2515,8 @@
   {
    "id": "LVR.cpp-0009",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 2643,
-   "end": 2643,
+   "start": 2644,
+   "end": 2644,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2538,8 +2538,8 @@
   {
    "id": "LVR.cpp-0010",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 3313,
-   "end": 3313,
+   "start": 3314,
+   "end": 3314,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2561,8 +2561,8 @@
   {
    "id": "LVR.cpp-0011",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 4655,
-   "end": 4655,
+   "start": 4656,
+   "end": 4656,
    "anchor": {
     "symbol": "LibplaceboRendererSettingsDumpForTest",
     "before": [
@@ -2584,8 +2584,8 @@
   {
    "id": "LVR.cpp-0012",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 4919,
-   "end": 4920,
+   "start": 4920,
+   "end": 4921,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2608,8 +2608,8 @@
   {
    "id": "LVR.cpp-0013",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 4930,
-   "end": 4930,
+   "start": 4931,
+   "end": 4931,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2631,8 +2631,8 @@
   {
    "id": "LVR.cpp-0014",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 4937,
-   "end": 4937,
+   "start": 4938,
+   "end": 4938,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2654,8 +2654,8 @@
   {
    "id": "LVR.cpp-0015",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 4939,
-   "end": 4939,
+   "start": 4940,
+   "end": 4940,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2677,8 +2677,8 @@
   {
    "id": "LVR.cpp-0016",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 4975,
-   "end": 4975,
+   "start": 4976,
+   "end": 4976,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2700,8 +2700,8 @@
   {
    "id": "LVR.cpp-0017",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5013,
-   "end": 5016,
+   "start": 5014,
+   "end": 5017,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2726,8 +2726,8 @@
   {
    "id": "LVR.cpp-0018",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5020,
-   "end": 5020,
+   "start": 5021,
+   "end": 5021,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2749,8 +2749,8 @@
   {
    "id": "LVR.cpp-0019",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5108,
-   "end": 5108,
+   "start": 5109,
+   "end": 5109,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2772,8 +2772,8 @@
   {
    "id": "LVR.cpp-0020",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5116,
-   "end": 5116,
+   "start": 5117,
+   "end": 5117,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2795,8 +2795,8 @@
   {
    "id": "LVR.cpp-0021",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5120,
-   "end": 5120,
+   "start": 5121,
+   "end": 5121,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2818,8 +2818,8 @@
   {
    "id": "LVR.cpp-0022",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5128,
-   "end": 5128,
+   "start": 5129,
+   "end": 5129,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2841,8 +2841,8 @@
   {
    "id": "LVR.cpp-0023",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5130,
-   "end": 5130,
+   "start": 5131,
+   "end": 5131,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2864,8 +2864,8 @@
   {
    "id": "LVR.cpp-0024",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5136,
-   "end": 5136,
+   "start": 5137,
+   "end": 5137,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2887,8 +2887,8 @@
   {
    "id": "LVR.cpp-0025",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5140,
-   "end": 5141,
+   "start": 5141,
+   "end": 5142,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2911,8 +2911,8 @@
   {
    "id": "LVR.cpp-0026",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5144,
-   "end": 5146,
+   "start": 5145,
+   "end": 5147,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2936,8 +2936,8 @@
   {
    "id": "LVR.cpp-0027",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5190,
-   "end": 5190,
+   "start": 5191,
+   "end": 5191,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2959,8 +2959,8 @@
   {
    "id": "LVR.cpp-0028",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5239,
-   "end": 5247,
+   "start": 5240,
+   "end": 5248,
    "anchor": {
     "symbol": "",
     "before": [
@@ -2990,8 +2990,8 @@
   {
    "id": "LVR.cpp-0029",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5249,
-   "end": 5252,
+   "start": 5250,
+   "end": 5253,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3016,8 +3016,8 @@
   {
    "id": "LVR.cpp-0030",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5257,
-   "end": 5257,
+   "start": 5258,
+   "end": 5258,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3039,8 +3039,8 @@
   {
    "id": "LVR.cpp-0031",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5261,
-   "end": 5263,
+   "start": 5262,
+   "end": 5264,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3064,8 +3064,8 @@
   {
    "id": "LVR.cpp-0032",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5266,
-   "end": 5268,
+   "start": 5267,
+   "end": 5269,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3089,8 +3089,8 @@
   {
    "id": "LVR.cpp-0033",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5270,
-   "end": 5271,
+   "start": 5271,
+   "end": 5272,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3113,8 +3113,8 @@
   {
    "id": "LVR.cpp-0034",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5277,
-   "end": 5277,
+   "start": 5278,
+   "end": 5278,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3136,8 +3136,8 @@
   {
    "id": "LVR.cpp-0035",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5306,
-   "end": 5306,
+   "start": 5307,
+   "end": 5307,
    "anchor": {
     "symbol": "RenderAheadBreak",
     "before": [
@@ -3159,8 +3159,8 @@
   {
    "id": "LVR.cpp-0036",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5314,
-   "end": 5314,
+   "start": 5315,
+   "end": 5315,
    "anchor": {
     "symbol": "ResetRenderAheadGate",
     "before": [
@@ -3182,8 +3182,8 @@
   {
    "id": "LVR.cpp-0037",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5485,
-   "end": 5503,
+   "start": 5486,
+   "end": 5504,
    "anchor": {
     "symbol": "UpdateRenderAheadGate",
     "before": [
@@ -3223,8 +3223,8 @@
   {
    "id": "LVR.cpp-0038",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5516,
-   "end": 5516,
+   "start": 5517,
+   "end": 5517,
    "anchor": {
     "symbol": "UpdateRenderAheadGate",
     "before": [
@@ -3246,8 +3246,8 @@
   {
    "id": "LVR.cpp-0039",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5555,
-   "end": 5555,
+   "start": 5556,
+   "end": 5556,
    "anchor": {
     "symbol": "TakeRenderAheadMainInterval",
     "before": [
@@ -3269,8 +3269,8 @@
   {
    "id": "LVR.cpp-0040",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5600,
-   "end": 5600,
+   "start": 5601,
+   "end": 5601,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3292,8 +3292,8 @@
   {
    "id": "LVR.cpp-0041",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5640,
-   "end": 5640,
+   "start": 5641,
+   "end": 5641,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3315,8 +3315,8 @@
   {
    "id": "LVR.cpp-0042",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5643,
-   "end": 5643,
+   "start": 5644,
+   "end": 5644,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3338,8 +3338,8 @@
   {
    "id": "LVR.cpp-0043",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5648,
-   "end": 5648,
+   "start": 5649,
+   "end": 5649,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3361,8 +3361,8 @@
   {
    "id": "LVR.cpp-0044",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5650,
-   "end": 5650,
+   "start": 5651,
+   "end": 5651,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3384,8 +3384,8 @@
   {
    "id": "LVR.cpp-0045",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5652,
-   "end": 5656,
+   "start": 5653,
+   "end": 5657,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3411,8 +3411,8 @@
   {
    "id": "LVR.cpp-0046",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5661,
-   "end": 5662,
+   "start": 5662,
+   "end": 5663,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3435,8 +3435,8 @@
   {
    "id": "LVR.cpp-0047",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5765,
-   "end": 5809,
+   "start": 5766,
+   "end": 5810,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3502,8 +3502,8 @@
   {
    "id": "LVR.cpp-0048",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 5886,
-   "end": 5887,
+   "start": 5887,
+   "end": 5888,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3526,8 +3526,8 @@
   {
    "id": "LVR.cpp-0049",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 6355,
-   "end": 6355,
+   "start": 6356,
+   "end": 6356,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3549,8 +3549,8 @@
   {
    "id": "LVR.cpp-0050",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 6381,
-   "end": 6381,
+   "start": 6382,
+   "end": 6382,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3572,8 +3572,8 @@
   {
    "id": "LVR.cpp-0051",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 6428,
-   "end": 6428,
+   "start": 6429,
+   "end": 6429,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3595,8 +3595,8 @@
   {
    "id": "LVR.cpp-0052",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 7233,
-   "end": 7233,
+   "start": 7234,
+   "end": 7234,
    "anchor": {
     "symbol": "RetireOutput",
     "before": [
@@ -3618,8 +3618,8 @@
   {
    "id": "LVR.cpp-0053",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 7305,
-   "end": 7305,
+   "start": 7306,
+   "end": 7306,
    "anchor": {
     "symbol": "RetireOutput",
     "before": [
@@ -3641,8 +3641,8 @@
   {
    "id": "LVR.cpp-0054",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 10283,
-   "end": 10292,
+   "start": 10284,
+   "end": 10293,
    "anchor": {
     "symbol": "Initialize",
     "before": [
@@ -3673,8 +3673,8 @@
   {
    "id": "LVR.cpp-0055",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 10296,
-   "end": 10296,
+   "start": 10297,
+   "end": 10297,
    "anchor": {
     "symbol": "Initialize",
     "before": [
@@ -3696,8 +3696,8 @@
   {
    "id": "LVR.cpp-0056",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 10793,
-   "end": 10793,
+   "start": 10794,
+   "end": 10794,
    "anchor": {
     "symbol": "LiveProfileSettingsCompatible",
     "before": [
@@ -3719,8 +3719,8 @@
   {
    "id": "LVR.cpp-0057",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 11042,
-   "end": 11043,
+   "start": 11043,
+   "end": 11044,
    "anchor": {
     "symbol": "PrepareFrameAnalysis",
     "before": [
@@ -3743,8 +3743,8 @@
   {
    "id": "LVR.cpp-0058",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 11211,
-   "end": 11211,
+   "start": 11212,
+   "end": 11212,
    "anchor": {
     "symbol": "ClassifyProfileSettingsLiveUpdate",
     "before": [
@@ -3766,8 +3766,8 @@
   {
    "id": "LVR.cpp-0059",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 11415,
-   "end": 11415,
+   "start": 11416,
+   "end": 11416,
    "anchor": {
     "symbol": "GetRenderStallStatus",
     "before": [
@@ -3789,8 +3789,8 @@
   {
    "id": "LVR.cpp-0060",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 12252,
-   "end": 12254,
+   "start": 12253,
+   "end": 12255,
    "anchor": {
     "symbol": "ApplyMotionInvalidate",
     "before": [
@@ -3814,8 +3814,8 @@
   {
    "id": "LVR.cpp-0061",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 12256,
-   "end": 12256,
+   "start": 12257,
+   "end": 12257,
    "anchor": {
     "symbol": "ApplyMotionInvalidate",
     "before": [
@@ -3837,8 +3837,8 @@
   {
    "id": "LVR.cpp-0062",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 12280,
-   "end": 12281,
+   "start": 12281,
+   "end": 12282,
    "anchor": {
     "symbol": "ApplyMotionInvalidate",
     "before": [
@@ -3861,8 +3861,8 @@
   {
    "id": "LVR.cpp-0063",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15056,
-   "end": 15056,
+   "start": 15057,
+   "end": 15057,
    "anchor": {
     "symbol": "UpdateDejudderEstimate",
     "before": [
@@ -3884,8 +3884,8 @@
   {
    "id": "LVR.cpp-0064",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15058,
-   "end": 15059,
+   "start": 15059,
+   "end": 15060,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3908,8 +3908,8 @@
   {
    "id": "LVR.cpp-0065",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15061,
-   "end": 15061,
+   "start": 15062,
+   "end": 15062,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3931,8 +3931,8 @@
   {
    "id": "LVR.cpp-0066",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15063,
-   "end": 15064,
+   "start": 15064,
+   "end": 15065,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3955,8 +3955,8 @@
   {
    "id": "LVR.cpp-0067",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15068,
-   "end": 15068,
+   "start": 15069,
+   "end": 15069,
    "anchor": {
     "symbol": "",
     "before": [
@@ -3978,8 +3978,8 @@
   {
    "id": "LVR.cpp-0068",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15072,
-   "end": 15072,
+   "start": 15073,
+   "end": 15073,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4001,8 +4001,8 @@
   {
    "id": "LVR.cpp-0069",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15074,
-   "end": 15074,
+   "start": 15075,
+   "end": 15075,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4024,8 +4024,8 @@
   {
    "id": "LVR.cpp-0070",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15076,
-   "end": 15076,
+   "start": 15077,
+   "end": 15077,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4047,8 +4047,8 @@
   {
    "id": "LVR.cpp-0071",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15078,
-   "end": 15078,
+   "start": 15079,
+   "end": 15079,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4070,8 +4070,8 @@
   {
    "id": "LVR.cpp-0072",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15080,
-   "end": 15080,
+   "start": 15081,
+   "end": 15081,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4093,8 +4093,8 @@
   {
    "id": "LVR.cpp-0073",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15115,
-   "end": 15115,
+   "start": 15116,
+   "end": 15116,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4116,8 +4116,8 @@
   {
    "id": "LVR.cpp-0074",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15118,
-   "end": 15118,
+   "start": 15119,
+   "end": 15119,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4139,8 +4139,8 @@
   {
    "id": "LVR.cpp-0075",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 15427,
-   "end": 15427,
+   "start": 15428,
+   "end": 15428,
    "anchor": {
     "symbol": "PresentDejudderExtras",
     "before": [
@@ -4162,8 +4162,8 @@
   {
    "id": "LVR.cpp-0076",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 16514,
-   "end": 16515,
+   "start": 16515,
+   "end": 16516,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4186,8 +4186,8 @@
   {
    "id": "LVR.cpp-0077",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 16558,
-   "end": 16558,
+   "start": 16559,
+   "end": 16559,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4209,8 +4209,8 @@
   {
    "id": "LVR.cpp-0078",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 16582,
-   "end": 16582,
+   "start": 16583,
+   "end": 16583,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4232,8 +4232,8 @@
   {
    "id": "LVR.cpp-0079",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 16718,
-   "end": 16718,
+   "start": 16719,
+   "end": 16719,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4255,8 +4255,8 @@
   {
    "id": "LVR.cpp-0080",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 16723,
-   "end": 16723,
+   "start": 16724,
+   "end": 16724,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4278,8 +4278,8 @@
   {
    "id": "LVR.cpp-0081",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 17614,
-   "end": 17614,
+   "start": 17615,
+   "end": 17615,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4301,8 +4301,8 @@
   {
    "id": "LVR.cpp-0082",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 17662,
-   "end": 17663,
+   "start": 17663,
+   "end": 17664,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4325,8 +4325,8 @@
   {
    "id": "LVR.cpp-0083",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 17681,
-   "end": 17681,
+   "start": 17682,
+   "end": 17682,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4348,8 +4348,8 @@
   {
    "id": "LVR.cpp-0084",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 17756,
-   "end": 17756,
+   "start": 17757,
+   "end": 17757,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4371,8 +4371,8 @@
   {
    "id": "LVR.cpp-0085",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 17819,
-   "end": 17819,
+   "start": 17820,
+   "end": 17820,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4394,8 +4394,8 @@
   {
    "id": "LVR.cpp-0086",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 19180,
-   "end": 19180,
+   "start": 19181,
+   "end": 19181,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4417,8 +4417,8 @@
   {
    "id": "LVR.cpp-0087",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 23130,
-   "end": 23140,
+   "start": 23131,
+   "end": 23141,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4450,8 +4450,8 @@
   {
    "id": "LVR.cpp-0088",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 23143,
-   "end": 23143,
+   "start": 23144,
+   "end": 23144,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4473,8 +4473,8 @@
   {
    "id": "LVR.cpp-0089",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 23245,
-   "end": 23255,
+   "start": 23246,
+   "end": 23256,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4506,8 +4506,8 @@
   {
    "id": "LVR.cpp-0090",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 24068,
-   "end": 24068,
+   "start": 24069,
+   "end": 24069,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4529,8 +4529,8 @@
   {
    "id": "LVR.cpp-0091",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 24076,
-   "end": 24076,
+   "start": 24077,
+   "end": 24077,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4552,8 +4552,8 @@
   {
    "id": "LVR.cpp-0092",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 24371,
-   "end": 24371,
+   "start": 24372,
+   "end": 24372,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4575,8 +4575,8 @@
   {
    "id": "LVR.cpp-0093",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 24542,
-   "end": 24542,
+   "start": 24543,
+   "end": 24543,
    "anchor": {
     "symbol": ", [&](const pl_frame& source, const pl_frame& destination, p",
     "before": [
@@ -4598,8 +4598,8 @@
   {
    "id": "LVR.cpp-0094",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 24656,
-   "end": 24656,
+   "start": 24657,
+   "end": 24657,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4621,8 +4621,8 @@
   {
    "id": "LVR.cpp-0095",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 24812,
-   "end": 24812,
+   "start": 24813,
+   "end": 24813,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -4644,8 +4644,8 @@
   {
    "id": "LVR.cpp-0096",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26251,
-   "end": 26251,
+   "start": 26252,
+   "end": 26252,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4692,8 +4692,8 @@
   {
    "id": "LVR.cpp-0098",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26261,
-   "end": 26266,
+   "start": 26263,
+   "end": 26268,
    "anchor": {
     "symbol": "",
     "before": [
@@ -4720,8 +4720,8 @@
   {
    "id": "LVR.cpp-0099",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26315,
-   "end": 26315,
+   "start": 26317,
+   "end": 26317,
    "anchor": {
     "symbol": "m_frameQueueMaxSize",
     "before": [
@@ -4743,8 +4743,8 @@
   {
    "id": "LVR.cpp-0100",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26336,
-   "end": 26336,
+   "start": 26338,
+   "end": 26338,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::~LibplaceboVideoRenderer",
     "before": [
@@ -4766,8 +4766,8 @@
   {
    "id": "LVR.cpp-0101",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26354,
-   "end": 26354,
+   "start": 26356,
+   "end": 26356,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::~LibplaceboVideoRenderer",
     "before": [
@@ -4789,8 +4789,8 @@
   {
    "id": "LVR.cpp-0102",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26360,
-   "end": 26360,
+   "start": 26362,
+   "end": 26362,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoState",
     "before": [
@@ -4812,8 +4812,8 @@
   {
    "id": "LVR.cpp-0103",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26407,
-   "end": 26407,
+   "start": 26409,
+   "end": 26409,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoState",
     "before": [
@@ -4835,8 +4835,8 @@
   {
    "id": "LVR.cpp-0104",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26418,
-   "end": 26418,
+   "start": 26420,
+   "end": 26420,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoState",
     "before": [
@@ -4858,8 +4858,8 @@
   {
    "id": "LVR.cpp-0105",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26459,
-   "end": 26459,
+   "start": 26461,
+   "end": 26461,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoState",
     "before": [
@@ -4881,8 +4881,8 @@
   {
    "id": "LVR.cpp-0106",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26482,
-   "end": 26482,
+   "start": 26484,
+   "end": 26484,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoState",
     "before": [
@@ -4904,8 +4904,8 @@
   {
    "id": "LVR.cpp-0107",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26513,
-   "end": 26513,
+   "start": 26515,
+   "end": 26515,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoFrame",
     "before": [
@@ -4927,8 +4927,8 @@
   {
    "id": "LVR.cpp-0108",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26524,
-   "end": 26524,
+   "start": 26526,
+   "end": 26526,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoFrame",
     "before": [
@@ -4950,8 +4950,8 @@
   {
    "id": "LVR.cpp-0109",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26535,
-   "end": 26535,
+   "start": 26537,
+   "end": 26537,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoFrame",
     "before": [
@@ -4973,8 +4973,8 @@
   {
    "id": "LVR.cpp-0110",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26537,
-   "end": 26537,
+   "start": 26539,
+   "end": 26539,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoFrame",
     "before": [
@@ -4996,8 +4996,8 @@
   {
    "id": "LVR.cpp-0111",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26575,
-   "end": 26576,
+   "start": 26577,
+   "end": 26578,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoFrame",
     "before": [
@@ -5020,8 +5020,8 @@
   {
    "id": "LVR.cpp-0112",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26586,
-   "end": 26586,
+   "start": 26588,
+   "end": 26588,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::EnqueueFrame",
     "before": [
@@ -5043,8 +5043,8 @@
   {
    "id": "LVR.cpp-0113",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26733,
-   "end": 26733,
+   "start": 26735,
+   "end": 26735,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::EnqueueFrame",
     "before": [
@@ -5066,8 +5066,8 @@
   {
    "id": "LVR.cpp-0114",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26746,
-   "end": 26750,
+   "start": 26748,
+   "end": 26752,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::EnqueueFrame",
     "before": [
@@ -5093,8 +5093,8 @@
   {
    "id": "LVR.cpp-0115",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26772,
-   "end": 26773,
+   "start": 26774,
+   "end": 26775,
    "anchor": {
     "symbol": "",
     "before": [
@@ -5117,8 +5117,8 @@
   {
    "id": "LVR.cpp-0116",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26776,
-   "end": 26776,
+   "start": 26778,
+   "end": 26778,
    "anchor": {
     "symbol": "",
     "before": [
@@ -5140,8 +5140,8 @@
   {
    "id": "LVR.cpp-0117",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26945,
-   "end": 26948,
+   "start": 26947,
+   "end": 26950,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::Build",
     "before": [
@@ -5166,8 +5166,8 @@
   {
    "id": "LVR.cpp-0118",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27611,
-   "end": 27611,
+   "start": 27599,
+   "end": 27599,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::Retire",
     "before": [
@@ -5189,8 +5189,8 @@
   {
    "id": "LVR.cpp-0119",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27650,
-   "end": 27650,
+   "start": 27638,
+   "end": 27638,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::FinalizeRetirementForShutdown",
     "before": [
@@ -5212,8 +5212,8 @@
   {
    "id": "LVR.cpp-0120",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27704,
-   "end": 27704,
+   "start": 27692,
+   "end": 27692,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::Reset",
     "before": [
@@ -5235,8 +5235,8 @@
   {
    "id": "LVR.cpp-0121",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27747,
-   "end": 27747,
+   "start": 27735,
+   "end": 27735,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::ResetLiveQueue",
     "before": [
@@ -5258,8 +5258,8 @@
   {
    "id": "LVR.cpp-0122",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27974,
-   "end": 27974,
+   "start": 27962,
+   "end": 27962,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnDisplayChange",
     "before": [
@@ -5281,63 +5281,16 @@
   {
    "id": "LVR.cpp-0123",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 28669,
-   "end": 28669,
-   "anchor": {
-    "symbol": "LibplaceboVideoRenderer::GetFallbacksStatus",
-    "before": [
-     "if (!m_impl)",
-     "return false;"
-    ],
-    "after": [
-     "return true;"
-    ]
-   },
-   "lines": [
-    "\tstatus = CString(RendererExtension::WithStatusLines(RendererExtension::StatusKind::Fallbacks, m_impl.get(), m_impl->fallbacks.Heading()).c_str()); // VPV-HOOK"
-   ],
-   "text": "status = CString(RendererExtension::WithStatusLines(RendererExtension::StatusKind::Fallbacks, m_impl.get(), m_impl->fallbacks.Heading()).c_str());",
-   "gate": "allowed",
-   "seam": null,
-   "expiry": null
-  },
-  {
-   "id": "LVR.cpp-0124",
-   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 28687,
-   "end": 28688,
-   "anchor": {
-    "symbol": "const bool answered = VpStatusText::RendererModuleStatus<wch",
-    "before": [
-     "take(lines.ledDrive, GetLedDriveStatus(line));",
-     "take(lines.sourceResolution, GetSourceResolutionStatus(line));"
-    ],
-    "after": [
-     "}, text);"
-    ]
-   },
-   "lines": [
-    "\t\t\tstd::vector<std::string> extensionLines; RendererExtension::CollectStatusLines(RendererExtension::StatusKind::Lines, m_impl.get(), extensionLines); // VPV-HOOK",
-    "\t\t\tVpStatusText::SetExtensionLines(lines, extensionLines, [](const std::string& text) { return std::wstring(CString(text.c_str()).GetString()); }); // VPV-HOOK"
-   ],
-   "text": "std::vector<std::string> extensionLines; RendererExtension::CollectStatusLines(RendererExtension::StatusKind::Lines, m_impl.get(), extensionLines); VpStatusText::SetExtensionLines(lines, extensionLines, [](const std::string& text) { return std::wstring(CString(text.c_str()).GetString()); });",
-   "gate": "vp-function",
-   "seam": null,
-   "expiry": null
-  },
-  {
-   "id": "LVR.cpp-0125",
-   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 28694,
-   "end": 28697,
+   "start": 28561,
+   "end": 28564,
    "anchor": {
     "symbol": "",
     "before": [
-     "return answered;",
+     "return m_presentationTargetTimingKnown.load(std::memory_order_acquire);",
      "}"
     ],
     "after": [
-     "// feat/dv-l8 WIP (plugin API 43): the dv_compare_capture shortcut (DvCompareCapture.h)."
+     "bool LibplaceboVideoRenderer::GetPresentationTimingStatus(CString& status) const"
     ]
    },
    "lines": [
@@ -5352,10 +5305,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0126",
+   "id": "LVR.cpp-0124",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 30634,
-   "end": 30635,
+   "start": 30467,
+   "end": 30468,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::ConversionLoop",
     "before": [
@@ -5376,10 +5329,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0127",
+   "id": "LVR.cpp-0125",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 30677,
-   "end": 30677,
+   "start": 30510,
+   "end": 30510,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::ConversionLoop",
     "before": [
@@ -5399,10 +5352,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0128",
+   "id": "LVR.cpp-0126",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 30725,
-   "end": 30726,
+   "start": 30558,
+   "end": 30559,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::ConversionLoop",
     "before": [
@@ -5423,10 +5376,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0129",
+   "id": "LVR.cpp-0127",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 30738,
-   "end": 30743,
+   "start": 30571,
+   "end": 30576,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::ConversionLoop",
     "before": [
@@ -5451,10 +5404,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0130",
+   "id": "LVR.cpp-0128",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 31142,
-   "end": 31143,
+   "start": 30975,
+   "end": 30976,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5475,10 +5428,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0131",
+   "id": "LVR.cpp-0129",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 31454,
-   "end": 31454,
+   "start": 31287,
+   "end": 31287,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5498,10 +5451,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0132",
+   "id": "LVR.cpp-0130",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 31480,
-   "end": 31480,
+   "start": 31313,
+   "end": 31313,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5521,10 +5474,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0133",
+   "id": "LVR.cpp-0131",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 31486,
-   "end": 31486,
+   "start": 31319,
+   "end": 31319,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5544,10 +5497,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0134",
+   "id": "LVR.cpp-0132",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 31495,
-   "end": 31495,
+   "start": 31328,
+   "end": 31328,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5567,10 +5520,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0135",
+   "id": "LVR.cpp-0133",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 31989,
-   "end": 31989,
+   "start": 31822,
+   "end": 31822,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5590,10 +5543,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0136",
+   "id": "LVR.cpp-0134",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 32010,
-   "end": 32010,
+   "start": 31843,
+   "end": 31843,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5613,10 +5566,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0137",
+   "id": "LVR.cpp-0135",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 32021,
-   "end": 32026,
+   "start": 31854,
+   "end": 31859,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5641,10 +5594,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0138",
+   "id": "LVR.cpp-0136",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 32306,
-   "end": 32306,
+   "start": 32139,
+   "end": 32139,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5664,10 +5617,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0139",
+   "id": "LVR.cpp-0137",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 32311,
-   "end": 32311,
+   "start": 32144,
+   "end": 32144,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5687,10 +5640,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0140",
+   "id": "LVR.cpp-0138",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 32642,
-   "end": 32642,
+   "start": 32475,
+   "end": 32475,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -5710,10 +5663,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0141",
+   "id": "LVR.cpp-0139",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 32846,
-   "end": 32846,
+   "start": 32679,
+   "end": 32679,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::BeginQueueGeneration",
     "before": [
@@ -5733,10 +5686,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0142",
+   "id": "LVR.cpp-0140",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 32922,
-   "end": 32923,
+   "start": 32755,
+   "end": 32756,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::PrefillTargetLocked",
     "before": [
@@ -5757,10 +5710,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0143",
+   "id": "LVR.cpp-0141",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 32929,
-   "end": 32929,
+   "start": 32762,
+   "end": 32763,
    "anchor": {
     "symbol": "",
     "before": [
@@ -5772,9 +5725,10 @@
     ]
    },
    "lines": [
-    "#include <VP-V/modules/input/queue_timing/QueueTarget.inl>   // P10-6: QueueTargetVp, LockedFilmQueueTarget (R19)   // VPV-HOOK"
+    "#include <VP-V/modules/input/queue_timing/QueueTarget.inl>   // P10-6: QueueTargetVp, LockedFilmQueueTarget (R19)   // VPV-HOOK",
+    "#include <VP-V/modules/control/diagnostics/StatusMethods.inl>   // P11a-e: the VP-V status / control methods (renderer members)   // VPV-HOOK"
    ],
-   "text": "#include <VP-V/modules/input/queue_timing/QueueTarget.inl>",
+   "text": "#include <VP-V/modules/input/queue_timing/QueueTarget.inl> #include <VP-V/modules/control/diagnostics/StatusMethods.inl>",
    "gate": "declaration",
    "seam": null,
    "expiry": null
