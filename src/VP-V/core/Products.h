@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Indicator.h"
+#include "QueueFrames.h"
 #include "RingContract.h"
 
 #include <algorithm>
@@ -89,6 +90,9 @@ enum : ProductId {
     kTdTrailSummary,      // 28 td.trail_summary: per-frame CPU summary for source identity / status
     // Wave S2 (SID lead request, doc 78 section 6): appended after the doc 72 list, never before it.
     kSourceGeometry,      // 29 source_geometry (P14g): HELD-STATE measured + applied source geometry (SourceGeometry unit v1)
+    // ECV (OD 11-14; lead 14 R14-15): the shared per-pixel composed vectors t<->t+-k. The lead's number is 33; ids are DENSE, so on this base it is the next free
+    // id (30); the merge agent renumbers it to 33 behind the lane products that land first (one enum line + the two pinned counts, WAIVER-ECV-ID33).
+    kComposedVectors,     // 30 composed_vectors: the chain of adjacent engine pairs per pixel (modules/motion/estimation/composed, CPU reference)
     kSkeletonProductEnd
 };
 
@@ -991,6 +995,26 @@ inline void AppendSourceGeometryProduct(std::vector<ProductDecl>& decls)
     decls.push_back(p);
 }
 
+// composed_vectors (ECV, OD 11-14): per-pixel composed vectors of frame N to N-k (k <= 8, low latency 10) and N+k (k <= 4, TD up to the ceiling 6),
+// read by P10g (multi-frame grain level) and TemporalDetail. A pure function of the adjacent P2 pairs (inputs: P2 at lag 0 and the pairs behind
+// it, history 8 + the ahead ceiling), so it is a LANE product, not held state. Cpu reference today (the GPU form is register row ECV-GPU-FORM);
+// the planes are kept per offset by VpComposed::Product, the record here is the per-frame handle (a header only: the planes live in the product).
+constexpr uint32_t kComposedVectorsHandleBytes = 256;
+inline void AppendComposedVectorsProduct(std::vector<ProductDecl>& decls)
+{
+    using detail::AddInput;
+    using detail::Make;
+    using namespace VpIndicator;
+    const CounterMask content = Bit(kFull) | Bit(kContinuity);
+    ProductDecl p = Make(kComposedVectors, "composed_vectors", "composed vectors", Backend::Cpu, 8, Tier::T1, content, Bit(kSettingsMotion));
+    AddInput(p, kP2VectorPair, 0);
+    p.residency = Residency::SystemRam;
+    p.spanMask = content;   // a chain across a slip / full change has no composed vector
+    p.size.fixedBytes = kComposedVectorsHandleBytes;
+    p.refRenderMs = 0.0f;
+    decls.push_back(p);
+}
+
 // p7g_camera_guide (doc 56, K4-1; claimed as id 20 by CameraGuideProduct.h, registered here): the measurement plan for pair N is a
 // pure function of camera(N) = P7(N) and P4(N), known ahead and declared as a lane product. d = 0 (refs 93-prep-cam-d0): the fit of
 // the SAME pair, published on time from the ahead field before the matcher of N runs; a pair whose camera is not ready in time runs
@@ -1044,7 +1068,7 @@ constexpr uint8_t kRecordHistoryMax = static_cast<uint8_t>(kSlotCountMax - kRing
 // Frames the configured queue holds: render-ahead R + lane lead L + the look-ahead walk (the GraphSettings terms the skeleton knows).
 inline unsigned QueueFramesFor(unsigned renderAhead, unsigned laneLead, unsigned lookAheadFrames)
 {
-    return renderAhead + laneLead + lookAheadFrames;
+    return unsigned(VpSkeleton::QueueFrames(renderAhead, laneLead, lookAheadFrames));   // THE one R + L + W (QueueFrames.h)
 }
 // max(floor, queue_multiple x queue_frames x period). Unmeasured (period <= 0): the floor (HistoryFramesFor then declares the cap).
 inline double RecordHistorySeconds(double floorSeconds, double queueMultiple, unsigned queueFrames, double sourcePeriodMs)
@@ -1263,6 +1287,7 @@ inline Registry SkeletonProducts(bool compactGrain, bool compactChroma, double s
     AppendCameraGuideProduct(d);
     AppendTemporalDetailEngineProducts(d, sourcePeriodMs, queueFrames);
     AppendSourceGeometryProduct(d);   // wave S2: P14g, appended after the doc 72 list
+    AppendComposedVectorsProduct(d);  // ECV: composed per-pixel vectors, appended after P14g
     return Registry(std::move(d));
 }
 inline Registry SkeletonProducts(bool compactGrain = false) { return SkeletonProducts(compactGrain, compactGrain); }
