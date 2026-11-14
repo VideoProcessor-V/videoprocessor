@@ -460,6 +460,130 @@ public:
 		pl_tex_destroy(gpu, &dummy);
 	}
 
+	// DOWN tap variants (diagnosis of the C1 mismatch, new test, logs only): which unrolled / contracted forms reproduce the
+	// function-array loop bit for bit on this adapter, and which CPU arithmetic (separate multiply and add, or fused) the
+	// reference loop equals. Variants: B literal taps; C literal taps with `precise` accumulators; D literal taps written as
+	// explicit fma(); E literal taps in a loop-free form that still reads the weight function (wb(k) with constant k);
+	// F the array loop with `precise` accumulators.
+	BEGIN_TEST_METHOD_ATTRIBUTE(P10SpeedDownTapVariants)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(P10SpeedDownTapVariants)
+	{
+		using namespace GrainSplitP10SpeedS0Ns;
+		if (!ExtendedRangeGpuProbe::OnHardwareGpu())
+		{
+			Logger::WriteMessage("P10S DOWN variants: not on a hardware GPU: no measurement");
+			return;
+		}
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		const GrainSplit::Params params;
+		const int w = 1920, h = 1080;
+		const int B = RegionEvidence::BlockSizeFor(h);
+		const double scale = B / 16.0;
+		const int hw = (w + 1) / 2, hh = (h + 1) / 2;
+		const double sb = params.sigmaBase * scale, s6 = params.sigmaLow * scale;
+		const int rb = GrainSplit::V3HalfRadius(sb), r6 = GrainSplit::V3HalfRadius(s6), rl = (std::max)(rb, r6);
+		std::vector<double> wbv, w6v;
+		for (int k = -rb; k <= rb; ++k) wbv.push_back(GrainSplit::V3HalfWeight(k, sb));
+		for (int k = -r6; k <= r6; ++k) w6v.push_back(GrainSplit::V3HalfWeight(k, s6));
+		std::vector<float> data(static_cast<size_t>(hw) * hh * 2);
+		std::mt19937 g(77u);
+		std::normal_distribution<float> noise(0.0f, 3.0f);
+		for (int yy = 0; yy < hh; ++yy)
+			for (int xx = 0; xx < hw; ++xx)
+			{
+				const size_t i = (static_cast<size_t>(yy) * hw + xx) * 2;
+				data[i] = 200.0f + 600.0f * static_cast<float>(xx) / hw + noise(g);
+				data[i + 1] = 300.0f + 400.0f * static_cast<float>(yy) / hh + noise(g);
+			}
+		pl_tex_params tp{};
+		tp.w = hw; tp.h = hh; tp.format = VpvGpu::FloatFormat(gpu, 2); tp.sampleable = true; tp.storable = true; tp.initial_data = data.data();
+		pl_tex tmp = pl_tex_create(gpu, &tp);
+		tp.initial_data = nullptr;
+		Assert::IsNotNull(tmp, L"tmp");
+		const std::string geo = VpvGpu::DefineInt("GS_HW", hw) + VpvGpu::DefineInt("GS_HH", hh);
+		const std::string wlow = WeightsFn("wb", "RB", rb, wbv) + WeightsFn("w6", "R6", r6, w6v) + VpvGpu::DefineInt("RL", rl);
+		const size_t shmem = 2 * sizeof(float) * size_t(16) * size_t(64 + 2 * rl);
+		auto head = [&](bool precise) {
+			std::string t = kDownBodyHead;
+			const std::string from = "float ab = 0.0, a6 = 0.0;";
+			const size_t at = t.find(from);
+			Assert::IsTrue(at != std::string::npos, L"DOWN head text");
+			if (precise) t.replace(at, from.size(), "precise float ab = 0.0; precise float a6 = 0.0;");
+			return t;
+		};
+		auto tap = [&](const char* acc, const std::string& lit, int k, const char* comp) {
+			return std::string("        ") + acc + " += " + lit + " * s_c[(ry + RL + (" + std::to_string(k) + ")) * TC + lid.x]." + comp + ";\n";
+		};
+		auto fmaTap = [&](const char* acc, const std::string& lit, int k, const char* comp) {
+			return std::string("        ") + acc + " = fma(" + lit + ", s_c[(ry + RL + (" + std::to_string(k) + ")) * TC + lid.x]." + comp + ", " + acc + ");\n";
+		};
+		std::string litB, fmaD, fnE;
+		for (int k = -rb; k <= rb; ++k) { const std::string l = VpvGpu::Num(wbv[static_cast<size_t>(k + rb)]); litB += tap("ab", l, k, "x"); fmaD += fmaTap("ab", l, k, "x"); fnE += "        ab += wb(" + std::to_string(k) + ") * s_c[(ry + RL + (" + std::to_string(k) + ")) * TC + lid.x].x;\n"; }
+		for (int k = -r6; k <= r6; ++k) { const std::string l = VpvGpu::Num(w6v[static_cast<size_t>(k + r6)]); litB += tap("a6", l, k, "y"); fmaD += fmaTap("a6", l, k, "y"); fnE += "        a6 += w6(" + std::to_string(k) + ") * s_c[(ry + RL + (" + std::to_string(k) + ")) * TC + lid.x].y;\n"; }
+		const std::string loop =
+			"        for (int k = -RB; k <= RB; k++) ab += wb(k) * s_c[(ry + RL + k) * TC + lid.x].x;\n"
+			"        for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_c[(ry + RL + k) * TC + lid.x].y;\n";
+		struct V { const char* name; std::string body; };
+		const V vars[6] = {
+			{ "A array loop", head(false) + loop + kDownBodyTail },
+			{ "B literal taps", head(false) + litB + kDownBodyTail },
+			{ "C literal taps precise", head(true) + litB + kDownBodyTail },
+			{ "D literal fma()", head(false) + fmaD + kDownBodyTail },
+			{ "E unrolled wb(const k)", head(false) + fnE + kDownBodyTail },
+			{ "F array loop precise", head(true) + loop + kDownBodyTail } };
+		std::vector<std::vector<float>> outs;
+		for (const V& v : vars)
+		{
+			pl_tex out = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(out, L"out");
+			const pl_shader_desc d[2] = { VpvGpu::Sampled("tmp", tmp), VpvGpu::Storage("low_out", out) };
+			const bool ok = VpvGpu::Pass(dev.dispatch, "P10S0 down tap variant", geo + wlow + kDownHeader, v.body.c_str(), d, 2, nullptr, 0, (hw + 15) / 16, (hh + 63) / 64, shmem, 16, 16);
+			pl_gpu_finish(gpu);
+			if (!ok) { Logger::WriteMessage((std::string("P10S DOWN variant failed to build/run: ") + v.name).c_str()); outs.emplace_back(); }
+			else outs.push_back(DownloadRGBA(gpu, dev.dispatch, out));
+			pl_tex_destroy(gpu, &out);
+		}
+		// CPU references of the loop: sequential float, separate multiply/add, and with fmaf.
+		std::vector<float> sep(static_cast<size_t>(hw) * hh * 4, 0.0f), fus(sep);
+		for (int yy = 0; yy < hh; ++yy)
+			for (int xx = 0; xx < hw; ++xx)
+				for (int c = 0; c < 2; ++c)
+				{
+					const int r = c == 0 ? rb : r6;
+					const std::vector<double>& wv = c == 0 ? wbv : w6v;
+					float as = 0.0f, af = 0.0f;
+					for (int k = -r; k <= r; ++k)
+					{
+						const int sy = (std::min)((std::max)(yy + k, 0), hh - 1);
+						const float x = data[(static_cast<size_t>(sy) * hw + xx) * 2 + c];
+						const float wf = static_cast<float>(wv[static_cast<size_t>(k + r)]);
+						volatile float prod = wf * x;
+						as = as + prod;
+						af = std::fmaf(wf, x, af);
+					}
+					sep[(static_cast<size_t>(yy) * hw + xx) * 4 + c] = as;
+					fus[(static_cast<size_t>(yy) * hw + xx) * 4 + c] = af;
+				}
+		auto diffs = [&](const std::vector<float>& a, const std::vector<float>& b) {
+			if (a.empty() || b.empty() || a.size() != b.size()) return -1.0;
+			size_t n = 0;
+			for (size_t i = 0; i < a.size(); ++i) if (std::memcmp(&a[i], &b[i], 4) != 0) ++n;
+			return static_cast<double>(n);
+		};
+		for (int i = 0; i < 6; ++i)
+		{
+			char line[256];
+			std::snprintf(line, sizeof line, "P10S DOWN variant %-26s: differing floats vs A %.0f, vs CPU separate %.0f, vs CPU fused %.0f (-1 = not comparable)", vars[i].name,
+				diffs(outs[static_cast<size_t>(i)], outs[0]), diffs(outs[static_cast<size_t>(i)], sep), diffs(outs[static_cast<size_t>(i)], fus));
+			Logger::WriteMessage(line);
+		}
+		pl_tex_destroy(gpu, &tmp);
+	}
+
 	BEGIN_TEST_METHOD_ATTRIBUTE(P10SpeedDownLiteralTaps)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 	END_TEST_METHOD_ATTRIBUTE()
