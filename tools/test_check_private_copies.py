@@ -136,5 +136,41 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(N1.main(["--root", tempfile.mkdtemp()]), 2)
 
 
+class ProducerRuleB(unittest.TestCase):
+    """N1 rule b for producers (refs/129 L-PROD): XP-X (private recompute / read outside Acquire) and XP-N (declared, never read)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(os.path.join(REPO, "tools/producer_chain_map.json")):
+            raise unittest.SkipTest("no producer chain map")
+        cls.hits = [h for h in N1.scan(REPO) if h["site"] in ("XP-X", "XP-N")]
+
+    def test_sites_detected_at_the_tip(self):
+        sites = {h["site"] for h in self.hits}
+        self.assertIn("XP-X", sites)
+        self.assertIn("XP-N", sites)
+
+    def test_expected_producer_rows_flagged(self):
+        keys = {N1.key(h).split("#", 1)[1] for h in self.hits}
+        for k in ["kP2VectorPair<-kP1HalfLuma", "kP2mMatcherPair<-kP1HalfLuma", "kP3AnalysisField<-kP1HalfLuma",
+                  "kP7CameraFit<-kP4SourceStats", "kP8CameraLabels<-kP3AnalysisField", "kP9CameraSmoothed<-kP7CameraFit",
+                  "kTdBlocks<-kP10GrainSplit", "kP10GrainSplit<-kP13SourceRing"]:
+            self.assertIn(k, keys)
+
+    def test_a_clean_read_is_not_flagged(self):
+        keys = {N1.key(h).split("#", 1)[1] for h in self.hits}
+        self.assertNotIn("kP4SourceStats<-kP1HalfLuma", keys)
+        self.assertNotIn("kP11RegionBlockStats<-kP10GrainSplit", keys)
+
+    def test_every_flagged_producer_edge_is_baselined(self):
+        base = {e["key"] for e in N1.load_baseline(REPO)["entries"]}
+        for h in self.hits:
+            self.assertIn(N1.key(h), base)
+
+    def test_fixture_tree_without_products_header_is_skipped(self):
+        root = make_tree({M + "x/a.cpp": "int a;"})
+        self.assertEqual(N1.producer_hits(root), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -1,0 +1,1841 @@
+{
+ "schema": 1,
+ "counts": {
+  "R": 8,
+  "X": 7,
+  "N": 9,
+  "NP": 37
+ },
+ "products": [
+  {
+   "id": "kP0RebaseDecision",
+   "label": "P0",
+   "token": "p0_rebase_decision",
+   "name": "re-base decision",
+   "backend": "RenderOnly",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [],
+   "producer_text": "",
+   "reserved": false,
+   "edges": []
+  },
+  {
+   "id": "kP1HalfLuma",
+   "label": "P1",
+   "token": "p1_half_luma",
+   "name": "half luma",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B4",
+   "producer_files": [
+    "input/source_analysis/lane/LaneCpuProducts.h"
+   ],
+   "producer_text": "HalfLumaProducer",
+   "reserved": false,
+   "edges": []
+  },
+  {
+   "id": "kP2VectorPair",
+   "label": "P2",
+   "token": "p2_vector_pair",
+   "name": "vector-engine pair",
+   "backend": "Ofa",
+   "variants": "NonIdentical",
+   "noOfaSubstitute": "kP2mMatcherPair",
+   "shortQueueSubstitute": null,
+   "lane": "L-B4",
+   "producer_files": [
+    "motion/estimation/MotionAheadProducer.cpp"
+   ],
+   "producer_text": "NVOF producer (MotionAheadProducer)",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP1HalfLuma",
+     "lags": [
+      0,
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "X",
+     "evidence": [
+      [
+       "motion/estimation/MotionAheadProducer.cpp",
+       28,
+       "bool HalfLuma8(const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH)"
+      ],
+      [
+       "motion/estimation/MotionAheadProducer.cpp",
+       492,
+       "if (!LumaAtTarget(job.luma, lumaBuffer, halfW, halfH))"
+      ],
+      [
+       "motion/estimation/MotionAheadProducer.cpp",
+       556,
+       "bool Producer::LumaAtTarget(const AnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& halfW, int& hal"
+      ]
+     ],
+     "kind": "recompute",
+     "note": "flag NotYetConsumed: C9"
+    }
+   ]
+  },
+  {
+   "id": "kP2mMatcherPair",
+   "label": "P2m",
+   "token": "p2m_matcher_pair",
+   "name": "matcher pair",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B4",
+   "producer_files": [
+    "motion/estimation/matcher/DejudderWarp.cpp"
+   ],
+   "producer_text": "matcher (DejudderWarp estimate)",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP1HalfLuma",
+     "lags": [
+      0,
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "X",
+     "evidence": [
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       2701,
+       "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
+      ],
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       2712,
+       "Pyramid(half, l1, l2, 0, levels);"
+      ],
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       2715,
+       "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels)"
+      ]
+     ],
+     "kind": "recompute",
+     "note": "flag NotYetConsumed: C9"
+    }
+   ]
+  },
+  {
+   "id": "kP3AnalysisField",
+   "label": "P3",
+   "token": "p3_analysis_field",
+   "name": "analysis motion field",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B4",
+   "producer_files": [
+    "motion/estimation/matcher/DejudderWarp.cpp"
+   ],
+   "producer_text": "analysis field pass",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP1HalfLuma",
+     "lags": [
+      0,
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "X",
+     "evidence": [
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       2701,
+       "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
+      ],
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       2712,
+       "Pyramid(half, l1, l2, 0, levels);"
+      ],
+      [
+       "motion/estimation/matcher/DejudderWarp.cpp",
+       2715,
+       "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels)"
+      ]
+     ],
+     "kind": "recompute",
+     "note": "flag NotYetConsumed: C9"
+    },
+    {
+     "input": "kP2VectorPair",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kP4SourceStats",
+   "label": "P4",
+   "token": "p4_source_stats",
+   "name": "source stats",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B4",
+   "producer_files": [
+    "input/source_analysis/lane/LaneCpuProducts.h"
+   ],
+   "producer_text": "SourceStatsProducer",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP1HalfLuma",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "input/source_analysis/lane/LaneCpuProducts.h",
+       292,
+       "|| job.inputData[0] == nullptr)"
+      ],
+      [
+       "input/source_analysis/lane/LaneCpuProducts.h",
+       304,
+       "if (job.out == nullptr || job.inputData[0] == nullptr || hh_ == 0)"
+      ]
+     ],
+     "kind": "",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kP5MonitorTiles",
+   "label": "P5",
+   "token": "p5_monitor_tiles",
+   "name": "monitor tiles",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [
+    "input/source_analysis/SourceResolutionMonitor.h"
+   ],
+   "producer_text": "tile pass + async readback",
+   "reserved": false,
+   "edges": []
+  },
+  {
+   "id": "kP6EntranceAhead",
+   "label": "P6",
+   "token": "p6_entrance_ahead",
+   "name": "entrance output ahead",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [],
+   "producer_text": "entrance B-ahead",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP0RebaseDecision",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP3AnalysisField",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kP7CameraFit",
+   "label": "P7",
+   "token": "p7_camera_fit",
+   "name": "camera fit",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B6",
+   "producer_files": [
+    "motion/estimation/global_model/link/CameraExtension.cpp",
+    "motion/estimation/global_model/link/CameraFitWorker.cpp"
+   ],
+   "producer_text": "camera fit (CPU worker)",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP4SourceStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "X",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       161,
+       "SceneRead ReadScene(FrameAnalysis::Store* store, uint64_t seq, bool& have, bool& cut, bool& fade, CameraModel:"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       204,
+       "ReadScene(store, f.pairTo, have, cut, fade, &facts.picture);"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       221,
+       "ReadScene(store, f.pairTo, have, cut, fade, &d.facts.picture);"
+      ]
+     ],
+     "kind": "outside-acquire",
+     "note": ""
+    },
+    {
+     "input": "kP2VectorPair",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": false,
+     "status": "X",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       239,
+       "if (!engine.FlowOf(seq, v))"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       480,
+       "if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       629,
+       "if (engine->SeedFieldOf(s, sf))"
+      ]
+     ],
+     "kind": "outside-acquire",
+     "note": "undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView)"
+    }
+   ]
+  },
+  {
+   "id": "kP8CameraLabels",
+   "label": "P8",
+   "token": "p8_camera_labels",
+   "name": "camera labels",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B6",
+   "producer_files": [
+    "motion/estimation/global_model/link/CameraLabelFill.cpp"
+   ],
+   "producer_text": "camera label pass",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP7CameraFit",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/CameraLabelFill.cpp",
+       40,
+       "VpSkeleton::SlotSet* p7 = m_lease.table->Find(VpSkeleton::kP7CameraFit);"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraLabelFill.cpp",
+       114,
+       "VpSkeleton::SlotSet* p7 = m_lease.table ? m_lease.table->Find(VpSkeleton::kP7CameraFit) : nullptr;"
+      ]
+     ],
+     "kind": "",
+     "note": ""
+    },
+    {
+     "input": "kP3AnalysisField",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "X",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/CameraLabelFill.cpp",
+       83,
+       "const std::shared_ptr<const FieldCopy> field = m_link.FieldOf(seq);"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraLabelFill.cpp",
+       125,
+       "if (!m_device.Produce(*rec, m_link.FieldOf(seq).get(), target))"
+      ]
+     ],
+     "kind": "outside-acquire",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kP9CameraSmoothed",
+   "label": "P9",
+   "token": "p9_camera_smoothed",
+   "name": "camera smoothed",
+   "backend": "Cpu",
+   "variants": "NonIdentical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": "kP7CameraFit",
+   "lane": "L-B4",
+   "producer_files": [
+    "motion/estimation/global_model/link/CameraLinkCore.cpp"
+   ],
+   "producer_text": "camera smoothing (CPU)",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP7CameraFit",
+     "lags": [
+      0
+     ],
+     "leads": [
+      2
+     ],
+     "declared": true,
+     "status": "X",
+     "evidence": [
+      [
+       "motion/estimation/global_model/link/CameraLinkCore.cpp",
+       630,
+       "++m_records;"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraLinkCore.cpp",
+       635,
+       "m_facts.ambiguousShare = m_records ? double(m_ambiguousRecords) / double(m_records) : 0.0;"
+      ]
+     ],
+     "kind": "recompute",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kP10GrainSplit",
+   "label": "P10",
+   "token": "grain.split",
+   "name": "grain split (shared)",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [
+    "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
+    "input/source_analysis/lane/LaneGpuProducts.cpp"
+   ],
+   "producer_text": "grain split pass",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP4SourceStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
+       496,
+       "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
+      ],
+      [
+       "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
+       571,
+       "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
+      ]
+     ],
+     "kind": "",
+     "note": ""
+    },
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": "flag ViewIsActual: C9b"
+    }
+   ]
+  },
+  {
+   "id": "kP10cGrainSplitChroma",
+   "label": "P10c",
+   "token": "grain.split.chroma",
+   "name": "grain split (chroma planes)",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [],
+   "producer_text": "reserved (no producer: built with C10)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kP4SourceStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kP11RegionBlockStats",
+   "label": "P11",
+   "token": "region_block_stats",
+   "name": "region block statistics",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B5",
+   "producer_files": [
+    "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
+    "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
+    "input/source_analysis/lane/LaneGpuJobs.h"
+   ],
+   "producer_text": "region block statistics pass",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP10GrainSplit",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
+       120,
+       "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
+      ]
+     ],
+     "kind": "",
+     "note": ""
+    },
+    {
+     "input": "kP4SourceStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
+       496,
+       "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
+      ],
+      [
+       "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
+       571,
+       "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
+      ]
+     ],
+     "kind": "",
+     "note": ""
+    },
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kP12LightLevel",
+   "label": "P12",
+   "token": "p12_light_level",
+   "name": "light level",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B5",
+   "producer_files": [
+    "input/source_analysis/lane/LaneGpuLightKernel.cpp"
+   ],
+   "producer_text": "light level pass",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP11RegionBlockStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "input/source_analysis/lane/LaneGpuLightKernel.cpp",
+       174,
+       "const GpuInput* p11 = c.Input(VpSkeleton::kP11RegionBlockStats);"
+      ]
+     ],
+     "kind": "",
+     "note": ""
+    },
+    {
+     "input": "kP4SourceStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "input/source_analysis/lane/LaneGpuLightKernel.cpp",
+       192,
+       "const GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
+      ]
+     ],
+     "kind": "",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kP13SourceRing",
+   "label": "P13",
+   "token": "p13_source_ring",
+   "name": "source ring (views)",
+   "backend": "RenderOnly",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [],
+   "producer_text": "",
+   "reserved": false,
+   "edges": []
+  },
+  {
+   "id": "kTdBlocks",
+   "label": "td.blocks",
+   "token": "td.blocks",
+   "name": "temporal detail blocks",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [
+    "repair/temporal_detail/TemporalDetailGpu.cpp"
+   ],
+   "producer_text": "reserved (engine: reset 2)",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP10GrainSplit",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "X",
+     "evidence": [
+      [
+       "repair/temporal_detail/TemporalDetailGpu.cpp",
+       97,
+       "GrainSplit::Gpu::Splitter split;"
+      ],
+      [
+       "repair/temporal_detail/TemporalDetailGpu.cpp",
+       394,
+       "const GrainSplit::Gpu::FitResult fit = GrainSplit::Gpu::CheckFit(sharedSplit, w, h, g.B, g.scale, cu, 0, param"
+      ],
+      [
+       "repair/temporal_detail/TemporalDetailGpu.cpp",
+       424,
+       "const GrainSplit::Gpu::Frame& gs = shared ? *sharedSplit : m.split.Out();"
+      ]
+     ],
+     "kind": "recompute",
+     "note": ""
+    },
+    {
+     "input": "kP11RegionBlockStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": ""
+    },
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": ""
+    },
+    {
+     "input": "kTdBlocks",
+     "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kTdMemory",
+   "label": "td.memory",
+   "token": "td.memory",
+   "name": "temporal detail memory (budget-governed store)",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [],
+   "producer_text": "",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kTdBlocks",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP10GrainSplit",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP3AnalysisField",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kTdAnchorPass",
+   "label": "td.anchor_pass",
+   "token": "td.anchor_pass",
+   "name": "temporal detail anchor pass",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [],
+   "producer_text": "reserved (engine: reset 2)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP10GrainSplit",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP11RegionBlockStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kTdMemory",
+     "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kSourceIdentity",
+   "label": "P14",
+   "token": "p14_source_identity",
+   "name": "source identity (held state)",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [
+    "input/source_analysis/identity/SourceIdPipeline.h"
+   ],
+   "producer_text": "",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP5MonitorTiles",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "R",
+     "evidence": [
+      [
+       "input/source_analysis/identity/SourceIdPipeline.h",
+       126,
+       "ClassicalReading classical;"
+      ],
+      [
+       "input/source_analysis/identity/SourceIdPipeline.h",
+       214,
+       "ClassicalReading c = in.classical;"
+      ]
+     ],
+     "kind": "",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kSourceGeometry",
+   "label": "P14g",
+   "token": "source_geometry",
+   "name": "source geometry (held state)",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [
+    "input/source_analysis/identity/SourceGeometryProduct.h"
+   ],
+   "producer_text": "",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP5MonitorTiles",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": "flag ViewIsActual: C9b"
+    }
+   ]
+  },
+  {
+   "id": "kP7gCameraGuide",
+   "label": "P7g",
+   "token": "p7g_camera_guide",
+   "name": "camera guide",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B6",
+   "producer_files": [
+    "motion/estimation/global_model/link/GuideLaneJob.cpp"
+   ],
+   "producer_text": "camera guide (camera worker)",
+   "reserved": false,
+   "edges": [
+    {
+     "input": "kP7CameraFit",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": ""
+    },
+    {
+     "input": "kP4SourceStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "N",
+     "evidence": [],
+     "kind": "",
+     "note": ""
+    }
+   ]
+  },
+  {
+   "id": "kCodingEvidence",
+   "label": "P16",
+   "token": "coding_evidence",
+   "name": "coding evidence (P16)",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B5",
+   "producer_files": [],
+   "producer_text": "reserved (fused with the region block statistics pass)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kP10GrainSplit",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP11RegionBlockStats",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kCodingEvidence",
+     "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kQualityPattern",
+   "label": "P15",
+   "token": "quality_pattern",
+   "name": "frame quality pattern (P15)",
+   "backend": "Cpu",
+   "variants": "NonIdentical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": "kQualityPatternCausal",
+   "lane": "L-B5",
+   "producer_files": [],
+   "producer_text": "reserved (lane CPU job)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kCodingEvidence",
+     "lags": [
+      0
+     ],
+     "leads": [
+      1,
+      2
+     ],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kQualityPattern",
+     "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP5MonitorTiles",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer; flag ViewIsActual: C9b"
+    },
+    {
+     "input": "kSourceIdentity",
+     "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kQualityPatternCausal",
+   "label": "P15c",
+   "token": "quality_pattern.causal",
+   "name": "frame quality pattern, causal (P15c)",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B5",
+   "producer_files": [],
+   "producer_text": "reserved (lane CPU job)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kCodingEvidence",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kQualityPatternCausal",
+     "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP5MonitorTiles",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer; flag ViewIsActual: C9b"
+    },
+    {
+     "input": "kSourceIdentity",
+     "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kRefinedField",
+   "label": "P3r",
+   "token": "refined_field",
+   "name": "refined field (P3r)",
+   "backend": "GpuCompute",
+   "variants": "NonIdentical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [],
+   "producer_text": "reserved (field refine pass after P3)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kP3AnalysisField",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP1HalfLuma",
+     "lags": [
+      0,
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP8CameraLabels",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kTdAnchorRefs",
+   "label": "td.anchor_refs",
+   "token": "td.anchor_refs",
+   "name": "td anchor references",
+   "backend": "GpuCompute",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [],
+   "producer_text": "reserved (engine: reset 2)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kQualityPattern",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kTdDelta",
+   "label": "td.delta",
+   "token": "td.delta",
+   "name": "td repair delta",
+   "backend": "GpuCompute",
+   "variants": "NonIdentical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [],
+   "producer_text": "reserved (engine: reset 2)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kTdBlocks",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kTdMemory",
+     "lags": [
+      1
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP13SourceRing",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kTdMaps",
+   "label": "td.maps",
+   "token": "td.maps",
+   "name": "td consumer maps (U19 TdMapsView)",
+   "backend": "GpuCompute",
+   "variants": "NonIdentical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [],
+   "producer_text": "reserved (engine: reset 2)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kTdBlocks",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kP10GrainSplit",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kCodingEvidence",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    },
+    {
+     "input": "kRefinedField",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  },
+  {
+   "id": "kTdTrailSummary",
+   "label": "td.trail_summary",
+   "token": "td.trail_summary",
+   "name": "td trail summary",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "L-B2",
+   "producer_files": [],
+   "producer_text": "reserved (engine: reset 2)",
+   "reserved": true,
+   "edges": [
+    {
+     "input": "kTdBlocks",
+     "lags": [
+      0
+     ],
+     "leads": [],
+     "declared": true,
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer"
+    }
+   ]
+  }
+ ],
+ "scheduler": {
+  "ordering_edges": [
+   [
+    "kCodingEvidence",
+    "kQualityPattern"
+   ],
+   [
+    "kCodingEvidence",
+    "kQualityPatternCausal"
+   ],
+   [
+    "kCodingEvidence",
+    "kTdMaps"
+   ],
+   [
+    "kP0RebaseDecision",
+    "kP6EntranceAhead"
+   ],
+   [
+    "kP10GrainSplit",
+    "kCodingEvidence"
+   ],
+   [
+    "kP10GrainSplit",
+    "kP11RegionBlockStats"
+   ],
+   [
+    "kP10GrainSplit",
+    "kTdAnchorPass"
+   ],
+   [
+    "kP10GrainSplit",
+    "kTdBlocks"
+   ],
+   [
+    "kP10GrainSplit",
+    "kTdMaps"
+   ],
+   [
+    "kP10GrainSplit",
+    "kTdMemory"
+   ],
+   [
+    "kP11RegionBlockStats",
+    "kCodingEvidence"
+   ],
+   [
+    "kP11RegionBlockStats",
+    "kP12LightLevel"
+   ],
+   [
+    "kP11RegionBlockStats",
+    "kTdAnchorPass"
+   ],
+   [
+    "kP11RegionBlockStats",
+    "kTdBlocks"
+   ],
+   [
+    "kP13SourceRing",
+    "kCodingEvidence"
+   ],
+   [
+    "kP13SourceRing",
+    "kP10GrainSplit"
+   ],
+   [
+    "kP13SourceRing",
+    "kP10cGrainSplitChroma"
+   ],
+   [
+    "kP13SourceRing",
+    "kP11RegionBlockStats"
+   ],
+   [
+    "kP13SourceRing",
+    "kTdAnchorPass"
+   ],
+   [
+    "kP13SourceRing",
+    "kTdAnchorRefs"
+   ],
+   [
+    "kP13SourceRing",
+    "kTdBlocks"
+   ],
+   [
+    "kP13SourceRing",
+    "kTdDelta"
+   ],
+   [
+    "kP13SourceRing",
+    "kTdMemory"
+   ],
+   [
+    "kP1HalfLuma",
+    "kP2VectorPair"
+   ],
+   [
+    "kP1HalfLuma",
+    "kP2mMatcherPair"
+   ],
+   [
+    "kP1HalfLuma",
+    "kP3AnalysisField"
+   ],
+   [
+    "kP1HalfLuma",
+    "kP4SourceStats"
+   ],
+   [
+    "kP1HalfLuma",
+    "kRefinedField"
+   ],
+   [
+    "kP2VectorPair",
+    "kP3AnalysisField"
+   ],
+   [
+    "kP3AnalysisField",
+    "kP6EntranceAhead"
+   ],
+   [
+    "kP3AnalysisField",
+    "kP8CameraLabels"
+   ],
+   [
+    "kP3AnalysisField",
+    "kRefinedField"
+   ],
+   [
+    "kP3AnalysisField",
+    "kTdMemory"
+   ],
+   [
+    "kP4SourceStats",
+    "kP10GrainSplit"
+   ],
+   [
+    "kP4SourceStats",
+    "kP10cGrainSplitChroma"
+   ],
+   [
+    "kP4SourceStats",
+    "kP11RegionBlockStats"
+   ],
+   [
+    "kP4SourceStats",
+    "kP12LightLevel"
+   ],
+   [
+    "kP4SourceStats",
+    "kP7CameraFit"
+   ],
+   [
+    "kP4SourceStats",
+    "kP7gCameraGuide"
+   ],
+   [
+    "kP5MonitorTiles",
+    "kQualityPattern"
+   ],
+   [
+    "kP5MonitorTiles",
+    "kQualityPatternCausal"
+   ],
+   [
+    "kP5MonitorTiles",
+    "kSourceGeometry"
+   ],
+   [
+    "kP5MonitorTiles",
+    "kSourceIdentity"
+   ],
+   [
+    "kP7CameraFit",
+    "kP7gCameraGuide"
+   ],
+   [
+    "kP7CameraFit",
+    "kP8CameraLabels"
+   ],
+   [
+    "kP7CameraFit",
+    "kP9CameraSmoothed"
+   ],
+   [
+    "kP8CameraLabels",
+    "kRefinedField"
+   ],
+   [
+    "kQualityPattern",
+    "kTdAnchorRefs"
+   ],
+   [
+    "kRefinedField",
+    "kTdMaps"
+   ],
+   [
+    "kTdBlocks",
+    "kTdDelta"
+   ],
+   [
+    "kTdBlocks",
+    "kTdMaps"
+   ],
+   [
+    "kTdBlocks",
+    "kTdMemory"
+   ],
+   [
+    "kTdBlocks",
+    "kTdTrailSummary"
+   ]
+  ],
+  "temporal_edges": [
+   {
+    "from": "kP1HalfLuma",
+    "to": "kP2VectorPair",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kP1HalfLuma",
+    "to": "kP2mMatcherPair",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kP1HalfLuma",
+    "to": "kP3AnalysisField",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kP7CameraFit",
+    "to": "kP9CameraSmoothed",
+    "kind": "lead",
+    "n": 2
+   },
+   {
+    "from": "kTdBlocks",
+    "to": "kTdBlocks",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kTdMemory",
+    "to": "kTdAnchorPass",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kCodingEvidence",
+    "to": "kCodingEvidence",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kCodingEvidence",
+    "to": "kQualityPattern",
+    "kind": "lead",
+    "n": 1
+   },
+   {
+    "from": "kCodingEvidence",
+    "to": "kQualityPattern",
+    "kind": "lead",
+    "n": 2
+   },
+   {
+    "from": "kQualityPattern",
+    "to": "kQualityPattern",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kSourceIdentity",
+    "to": "kQualityPattern",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kQualityPatternCausal",
+    "to": "kQualityPatternCausal",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kSourceIdentity",
+    "to": "kQualityPatternCausal",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kP1HalfLuma",
+    "to": "kRefinedField",
+    "kind": "lag",
+    "n": 1
+   },
+   {
+    "from": "kTdMemory",
+    "to": "kTdDelta",
+    "kind": "lag",
+    "n": 1
+   }
+  ],
+  "topological_order": [
+   "kP0RebaseDecision",
+   "kP13SourceRing",
+   "kP1HalfLuma",
+   "kP2VectorPair",
+   "kP2mMatcherPair",
+   "kP3AnalysisField",
+   "kP4SourceStats",
+   "kP10GrainSplit",
+   "kP10cGrainSplitChroma",
+   "kP11RegionBlockStats",
+   "kCodingEvidence",
+   "kP12LightLevel",
+   "kP5MonitorTiles",
+   "kP6EntranceAhead",
+   "kP7CameraFit",
+   "kP7gCameraGuide",
+   "kP8CameraLabels",
+   "kP9CameraSmoothed",
+   "kQualityPattern",
+   "kQualityPatternCausal",
+   "kRefinedField",
+   "kSourceGeometry",
+   "kSourceIdentity",
+   "kTdAnchorPass",
+   "kTdAnchorRefs",
+   "kTdBlocks",
+   "kTdDelta",
+   "kTdMaps",
+   "kTdMemory",
+   "kTdTrailSummary"
+  ],
+  "levels": {
+   "kP0RebaseDecision": 0,
+   "kP13SourceRing": 0,
+   "kP1HalfLuma": 0,
+   "kP2VectorPair": 1,
+   "kP2mMatcherPair": 1,
+   "kP3AnalysisField": 2,
+   "kP4SourceStats": 1,
+   "kP10GrainSplit": 2,
+   "kP10cGrainSplitChroma": 2,
+   "kP11RegionBlockStats": 3,
+   "kCodingEvidence": 4,
+   "kP12LightLevel": 4,
+   "kP5MonitorTiles": 0,
+   "kP6EntranceAhead": 3,
+   "kP7CameraFit": 2,
+   "kP7gCameraGuide": 3,
+   "kP8CameraLabels": 3,
+   "kP9CameraSmoothed": 3,
+   "kQualityPattern": 5,
+   "kQualityPatternCausal": 5,
+   "kRefinedField": 4,
+   "kSourceGeometry": 1,
+   "kSourceIdentity": 1,
+   "kTdAnchorPass": 4,
+   "kTdAnchorRefs": 6,
+   "kTdBlocks": 4,
+   "kTdDelta": 5,
+   "kTdMaps": 5,
+   "kTdMemory": 5,
+   "kTdTrailSummary": 5
+  },
+  "cycle_members": [],
+  "acyclic": true
+ }
+}

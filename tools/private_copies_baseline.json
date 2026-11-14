@@ -494,6 +494,159 @@
    "reason": "owner compute called outside its owning folder with no publish/Acquire path in the statement window; goes to 0 when the unit reads the skeleton product (B1+)",
    "seed": false,
    "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.cpp#kP10GrainSplit<-kP13SourceRing",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane L-B2",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.cpp#kP11RegionBlockStats<-kP13SourceRing",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane L-B5",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h#kSourceGeometry<-kP5MonitorTiles",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane -",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/motion/estimation/global_model/link/GuideLaneJob.cpp#kP7gCameraGuide<-kP4SourceStats",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane L-B6",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/motion/estimation/global_model/link/GuideLaneJob.cpp#kP7gCameraGuide<-kP7CameraFit",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane L-B6",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp#kP3AnalysisField<-kP2VectorPair",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane L-B4",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/repair/temporal_detail/TemporalDetailGpu.cpp#kTdBlocks<-kP11RegionBlockStats",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane L-B2",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/repair/temporal_detail/TemporalDetailGpu.cpp#kTdBlocks<-kP13SourceRing",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane L-B2",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-N|src/VP-V/modules/repair/temporal_detail/TemporalDetailGpu.cpp#kTdBlocks<-kTdBlocks",
+   "rule": "b",
+   "site": "XP-N",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "declared input the owner fill never reads (static declared-unread check, producer chain table); fix owner lane L-B2",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-X|src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp#kP2VectorPair<-kP1HalfLuma",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill recomputes the declared input privately or reads it outside Acquire (producer chain table); fix owner lane L-B4",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-X|src/VP-V/modules/motion/estimation/global_model/link/CameraExtension.cpp#kP7CameraFit<-kP2VectorPair",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill recomputes the declared input privately or reads it outside Acquire (producer chain table); fix owner lane L-B6",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-X|src/VP-V/modules/motion/estimation/global_model/link/CameraExtension.cpp#kP7CameraFit<-kP4SourceStats",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill recomputes the declared input privately or reads it outside Acquire (producer chain table); fix owner lane L-B6",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-X|src/VP-V/modules/motion/estimation/global_model/link/CameraLabelFill.cpp#kP8CameraLabels<-kP3AnalysisField",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill recomputes the declared input privately or reads it outside Acquire (producer chain table); fix owner lane L-B6",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-X|src/VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.cpp#kP9CameraSmoothed<-kP7CameraFit",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill recomputes the declared input privately or reads it outside Acquire (producer chain table); fix owner lane L-B4",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-X|src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp#kP2mMatcherPair<-kP1HalfLuma",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill recomputes the declared input privately or reads it outside Acquire (producer chain table); fix owner lane L-B4",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-X|src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp#kP3AnalysisField<-kP1HalfLuma",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill recomputes the declared input privately or reads it outside Acquire (producer chain table); fix owner lane L-B4",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
+   "key": "b|XP-X|src/VP-V/modules/repair/temporal_detail/TemporalDetailGpu.cpp#kTdBlocks<-kP10GrainSplit",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill recomputes the declared input privately or reads it outside Acquire (producer chain table); fix owner lane L-B2",
+   "seed": false,
+   "max_hits": 1
   }
  ],
  "note": "N1 baseline (job1 B0). Counts only shrink; --update-baseline refuses a rise and any new key."

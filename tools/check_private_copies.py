@@ -22,6 +22,7 @@ refs id. A count may only shrink; --strict exits 1 on any rise, any new (rule, s
 2 usage / IO error. Adding or raising an entry needs the coordinator approval (rule 21 style).
 """
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -257,7 +258,34 @@ def scan(root):
             if acc and not re.search(acc, blob):
                 hits.append({"rule": "b", "site": "X8", "file": fdir, "line": 0, "product": pr,
                              "text": "row %d '%s' declares %s but no file reads it" % (rid, name, pr)})
+    hits.extend(producer_hits(root))
     return hits
+
+
+def producer_hits(root):
+    """Rule b for PRODUCERS (refs/129 L-PROD): an owner fill that recomputes a declared input privately or reads it outside
+    Acquire is XP-X (evidence file:line); a declared input its owner fill never reads is XP-N (the static declared-unread check,
+    owned here, not by L-DET). The table comes from tools/producer_chain.py; skipped when the tree has no Products.h or map."""
+    if not (os.path.isfile(os.path.join(root, "src/VP-V/core/Products.h"))
+            and os.path.isfile(os.path.join(root, "tools/producer_chain_map.json"))):
+        return []
+    spec = importlib.util.spec_from_file_location("producer_chain", os.path.join(os.path.dirname(os.path.abspath(__file__)), "producer_chain.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = []
+    for t in mod.build(root)["products"]:
+        for e in t["edges"]:
+            if not e["declared"] and e["status"] != "X":
+                continue
+            if e["status"] not in ("X", "N"):
+                continue
+            site = "XP-X" if e["status"] == "X" else "XP-N"
+            first = e["evidence"][0] if e["evidence"] else None
+            rel = first[0] if first else (t["producer_files"][0] if t["producer_files"] else "")
+            what = ("private %s (%s)" % (e["kind"], first[2][:60]) if first else "declared input never read by the owner fill")
+            out.append({"rule": "b", "site": site, "file": "src/VP-V/modules/" + rel, "line": first[1] if first else 0,
+                        "product": t["id"] + "<-" + e["input"], "text": "producer %s: %s" % (t["label"], what)})
+    return out
 
 
 def key(h):
