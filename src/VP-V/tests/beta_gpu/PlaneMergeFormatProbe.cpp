@@ -13,7 +13,7 @@
 // Positive control: the same frame with r16hf chroma planes must merge into rg16hf (it is the format the float inputs
 // would wrongly collapse to), so a pass of the f32 case is not vacuous.
 //
-// GPU: VP_TEST_GPU=hardware, VP_TEST_ADAPTER=NVIDIA for the hardware answer (D3D11 format list order decides the pick;
+// GPU: VP_TEST_GPU=hardware (first NVIDIA adapter) for the hardware answer (D3D11 format list order decides the pick;
 // WARP runs the same code with its own list). Report-only extras: the full created-format list goes to the test log.
 // No VP code is touched; Original pathway unaffected (test-only).
 #include <CppUnitTest.h>
@@ -59,7 +59,8 @@ namespace
 		return line.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
 	}
 
-	// kind: 0 = float32 planes (r32f), 1 = float16 planes (r16hf; the positive control).
+	// kind: 0 = float32 planes, 1 = float16 planes, 2 = unorm16 planes (all with separate Cb and Cr planes);
+	// 3 = VP's shape: Y r32f + ONE interleaved CbCr rg32f plane (num_planes 2).
 	ProbeResult RunProbe(int kind)
 	{
 		ProbeResult result;
@@ -82,26 +83,42 @@ namespace
 
 		const int W = 128, H = 72, CW = W / 2, CH = H / 2;
 		const enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
-		pl_fmt planeFmt = kind == 0 ? pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, caps)
-			: pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 16, 16, caps);
-		Assert::IsNotNull(planeFmt, L"no one-component float plane format");
+		const bool vpShape = kind == 3;
+		pl_fmt planeFmt = kind == 1 ? pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 16, 16, caps)
+			: kind == 2 ? pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, caps)
+			: pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, caps);
+		Assert::IsNotNull(planeFmt, L"no one-component plane format");
+		pl_fmt lumaFmt = planeFmt;
+		pl_fmt chromaFmt = vpShape ? pl_find_fmt(gpu, PL_FMT_FLOAT, 2, 32, 32, caps) : planeFmt;
+		Assert::IsNotNull(chromaFmt, L"no two-component f32 chroma format");
 
-		std::vector<float> lumaF(static_cast<size_t>(W) * H), cbF(static_cast<size_t>(CW) * CH), crF(cbF.size());
+		std::vector<float> lumaF(static_cast<size_t>(W) * H), cbF(static_cast<size_t>(CW) * CH), crF(cbF.size()), cbcrF(cbF.size() * 2);
 		for (size_t i = 0; i < lumaF.size(); ++i) lumaF[i] = 0.25f + 0.5f * static_cast<float>(i % W) / W;
-		for (size_t i = 0; i < cbF.size(); ++i) { cbF[i] = 0.45f + 0.1f * static_cast<float>(i % CW) / CW; crF[i] = 0.55f; }
-		// Half-float constants for the control (1.0 = 0x3C00, 0.5 = 0x3800, 0.25 = 0x3400).
+		for (size_t i = 0; i < cbF.size(); ++i)
+		{
+			cbF[i] = 0.45f + 0.1f * static_cast<float>(i % CW) / CW; crF[i] = 0.55f;
+			cbcrF[2 * i] = cbF[i]; cbcrF[2 * i + 1] = crF[i];
+		}
+		// Half-float constants (1.0 = 0x3C00, 0.5 = 0x3800, 0.25 = 0x3400) and unorm16 mid values.
 		std::vector<uint16_t> lumaH(lumaF.size(), 0x3400), cbH(cbF.size(), 0x3800), crH(cbF.size(), 0x3800);
+		std::vector<uint16_t> lumaU(lumaF.size(), 16384), cbU(cbF.size(), 32768), crU(cbF.size(), 32768);
 
-		auto makePlane = [&](int w, int h, const void* data) {
+		auto makePlane = [&](pl_fmt fmt, int w, int h, const void* data) {
 			pl_tex_params p{};
-			p.w = w; p.h = h; p.format = planeFmt; p.sampleable = true; p.initial_data = data;
+			p.w = w; p.h = h; p.format = fmt; p.sampleable = true; p.initial_data = data;
 			pl_tex t = pl_tex_create(gpu, &p);
 			Assert::IsNotNull(t, L"plane texture create failed");
 			return t;
 		};
-		pl_tex y = makePlane(W, H, kind == 0 ? static_cast<const void*>(lumaF.data()) : static_cast<const void*>(lumaH.data()));
-		pl_tex cb = makePlane(CW, CH, kind == 0 ? static_cast<const void*>(cbF.data()) : static_cast<const void*>(cbH.data()));
-		pl_tex cr = makePlane(CW, CH, kind == 0 ? static_cast<const void*>(crF.data()) : static_cast<const void*>(crH.data()));
+		const void* lumaData = kind == 1 ? static_cast<const void*>(lumaH.data()) : kind == 2 ? static_cast<const void*>(lumaU.data())
+			: static_cast<const void*>(lumaF.data());
+		const void* cbData = kind == 1 ? static_cast<const void*>(cbH.data()) : kind == 2 ? static_cast<const void*>(cbU.data())
+			: vpShape ? static_cast<const void*>(cbcrF.data()) : static_cast<const void*>(cbF.data());
+		const void* crData = kind == 1 ? static_cast<const void*>(crH.data()) : kind == 2 ? static_cast<const void*>(crU.data())
+			: static_cast<const void*>(crF.data());
+		pl_tex y = makePlane(lumaFmt, W, H, lumaData);
+		pl_tex cb = makePlane(chromaFmt, CW, CH, cbData);
+		pl_tex cr = vpShape ? nullptr : makePlane(chromaFmt, CW, CH, crData);
 
 		pl_fmt targetFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
 			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE));
@@ -112,10 +129,15 @@ namespace
 		Assert::IsNotNull(target, L"target texture create failed");
 
 		pl_frame image{};
-		image.num_planes = 3;
+		image.num_planes = vpShape ? 2 : 3;
 		image.planes[0].texture = y;  image.planes[0].components = 1; image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
-		image.planes[1].texture = cb; image.planes[1].components = 1; image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
-		image.planes[2].texture = cr; image.planes[2].components = 1; image.planes[2].component_mapping[0] = PL_CHANNEL_CR;
+		image.planes[1].texture = cb; image.planes[1].components = vpShape ? 2 : 1;
+		image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+		if (vpShape) image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+		else
+		{
+			image.planes[2].texture = cr; image.planes[2].components = 1; image.planes[2].component_mapping[0] = PL_CHANNEL_CR;
+		}
 		image.repr.sys = PL_COLOR_SYSTEM_BT_709;
 		image.repr.levels = PL_COLOR_LEVELS_FULL;   // float planes hold normalised values
 		image.color = pl_color_space_bt709;
@@ -154,7 +176,7 @@ namespace
 			}
 		}
 
-		pl_tex_destroy(gpu, &y); pl_tex_destroy(gpu, &cb); pl_tex_destroy(gpu, &cr); pl_tex_destroy(gpu, &target);
+		pl_tex_destroy(gpu, &y); pl_tex_destroy(gpu, &cb); if (cr) pl_tex_destroy(gpu, &cr); pl_tex_destroy(gpu, &target);
 		pl_renderer_destroy(&renderer);
 		pl_d3d11_destroy(&d3d11);
 		pl_log_destroy(&log);
@@ -181,25 +203,61 @@ namespace
 TEST_CLASS(PlaneMergeFormatProbe)
 {
 public:
-	// #50: float32 Cb + Cr, deband + EWA plane scaling: the merge must not collapse them to rg16hf.
-	BEGIN_TEST_METHOD_ATTRIBUTE(FloatChromaPlanesAreNotMergedIntoHalfFloat)
+	// 12-bit requirement (refs/119 #50): float32 chroma handed to the plane merge must not be narrowed to half float. With SEPARATE
+	// Cb and Cr planes libplacebo merge_fmt picks the first two-component float format (rg16hf on D3D11; min_depth 0 for FLOAT).
+	// This is a DOCUMENTED FAIL (coordinator ruling): the assertion is not loosened; it stays red until lane LP-MERGEFMT lands.
+	// VP itself never builds this image (see VpShapedFrameNeverMergesPlanes); the red result is the "before" number.
+	BEGIN_TEST_METHOD_ATTRIBUTE(SplitFloat32ChromaKeepsFullPrecisionOnMerge)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 	END_TEST_METHOD_ATTRIBUTE()
-	TEST_METHOD(FloatChromaPlanesAreNotMergedIntoHalfFloat)
+	TEST_METHOD(SplitFloat32ChromaKeepsFullPrecisionOnMerge)
 	{
-		const ProbeResult control = RunProbe(1);
-		Report("control (r16hf chroma)", control);
-		Assert::IsTrue(control.rendered, L"control frame did not render");
-		Assert::IsTrue(control.mergeLines > 0, L"control: no 'Merging plane' line (the log hook or the merge path is not exercised)");
-		Assert::IsTrue(Contains(control.createdFormats, "rg16hf"),
-			L"control: the half-float chroma pair did not merge into rg16hf (probe cannot see the format; check the name list in the log)");
-
 		const ProbeResult f32 = RunProbe(0);
-		Report("f32 chroma", f32);
+		Report("split f32 chroma", f32);
 		Assert::IsTrue(f32.rendered, L"f32 frame did not render");
 		Assert::IsTrue(f32.mergeLines > 0, L"f32: no 'Merging plane' line: the merge path was not reached, the result is inconclusive");
-		Assert::IsTrue(Contains(f32.createdFormats, "rg32f"), L"f32: no rg32f texture was created (merged planes should be rg32f)");
 		Assert::IsFalse(Contains(f32.createdFormats, "rg16hf"),
-			L"#50 HIT: float32 chroma planes were merged into a half-float pair (rg16hf); see the created-format list in the log");
+			L"#50 HIT (documented FAIL, lane LP-MERGEFMT): f32 Cb/Cr merged into rg16hf; read the created-format list in the log");
+		Assert::IsTrue(Contains(f32.createdFormats, "rg32f"), L"f32: no rg32f texture created");
+	}
+
+	// Positive control: r16hf chroma planes DO merge into rg16hf, so the rg16hf search in the f32 case is not vacuous.
+	BEGIN_TEST_METHOD_ATTRIBUTE(SplitFloat16ChromaMergesIntoRg16hfControl)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(SplitFloat16ChromaMergesIntoRg16hfControl)
+	{
+		const ProbeResult f16 = RunProbe(1);
+		Report("split f16 chroma (control)", f16);
+		Assert::IsTrue(f16.rendered, L"f16 frame did not render");
+		Assert::IsTrue(f16.mergeLines > 0, L"control: no 'Merging plane' line (the merge path is not exercised)");
+		Assert::IsTrue(Contains(f16.createdFormats, "rg16hf"), L"control: no rg16hf texture (the probe cannot see the merge format)");
+	}
+
+	// Control: unorm16 chroma planes keep 16 bits (sample_depth inferred from the texture), so the merge is unorm rg16, not rg16hf.
+	BEGIN_TEST_METHOD_ATTRIBUTE(SplitUnorm16ChromaMergesIntoUnormRg16)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(SplitUnorm16ChromaMergesIntoUnormRg16)
+	{
+		const ProbeResult u16 = RunProbe(2);
+		Report("split unorm16 chroma (control)", u16);
+		Assert::IsTrue(u16.rendered, L"unorm16 frame did not render");
+		Assert::IsTrue(u16.mergeLines > 0, L"control: no 'Merging plane' line (the merge path is not exercised)");
+		Assert::IsFalse(Contains(u16.createdFormats, "rg16hf"), L"control: unorm16 chroma merged into rg16hf");
+		Assert::IsTrue(Contains(u16.createdFormats, "rg16"), L"control: no unorm rg16 texture (the probe cannot tell formats apart; read the log)");
+	}
+
+	// #50 NOT HIT: VP's frame shape (Y + one interleaved CbCr plane), f32, deband + EWA: no plane merge, so no merge format pick.
+	BEGIN_TEST_METHOD_ATTRIBUTE(VpShapedFrameNeverMergesPlanes)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(VpShapedFrameNeverMergesPlanes)
+	{
+		const ProbeResult vp = RunProbe(3);
+		Report("VP shape (Y r32f + CbCr rg32f)", vp);
+		Assert::IsTrue(vp.rendered, L"VP-shaped frame did not render");
+		Assert::IsFalse(Contains(vp.createdFormats, "rg16hf"), L"#50 HIT: a half-float pair was created for VP's frame shape; see the log");
+		Assert::AreEqual(0, vp.mergeLines, L"VP's Y + CbCr frame produced 'Merging plane' lines");
 	}
 };
