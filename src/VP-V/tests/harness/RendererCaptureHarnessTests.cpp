@@ -7446,7 +7446,7 @@ dejudder_strength: 0.25
 				char* temp = nullptr; size_t n = 0;
 				if (_dupenv_s(&temp, &n, "TEMP") == 0 && temp)
 				{
-					const std::string path = std::string(temp) + "\d30p-starter-full.log";
+					const std::string path = std::string(temp) + "\\d30p-starter-full.log";
 					std::ofstream out(path, std::ios::trunc);
 					for (const std::string& line : r.log) out << line << "\n";
 					Logger::WriteMessage(("30p starter: full log " + path + "\n").c_str());
