@@ -1,8 +1,8 @@
 {
  "schema": 1,
  "counts": {
-  "R": 8,
-  "X": 7,
+  "R": 7,
+  "X": 8,
   "N": 9,
   "NP": 37
  },
@@ -388,20 +388,25 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "R",
+     "status": "X",
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       40,
-       "VpSkeleton::SlotSet* p7 = m_lease.table->Find(VpSkeleton::kP7CameraFit);"
+       50,
+       "if (!m_link.CausalRecord(s))"
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       114,
-       "VpSkeleton::SlotSet* p7 = m_lease.table ? m_lease.table->Find(VpSkeleton::kP7CameraFit) : nullptr;"
+       82,
+       "const std::shared_ptr<const CameraModel::CameraMotion> rec = m_link.CausalRecord(seq);"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraLabelFill.cpp",
+       116,
+       "const std::shared_ptr<const CameraModel::CameraMotion> rec = p7Sealed ? m_link.CausalRecord(seq) : nullptr;"
       ]
      ],
-     "kind": "",
+     "kind": "partial",
      "note": ""
     },
     {
@@ -458,16 +463,21 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       630,
-       "++m_records;"
+       358,
+       "const bool have = m_pool->Get(seq, e, true);"
       ],
       [
        "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       635,
-       "m_facts.ambiguousShare = m_records ? double(m_ambiguousRecords) / double(m_records) : 0.0;"
+       457,
+       "if (m_pool->Get(f.seq, e))"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraLinkCore.cpp",
+       755,
+       "if (!m_pool->Get(seq, e))"
       ]
      ],
-     "kind": "recompute",
+     "kind": "outside-acquire",
      "note": ""
     }
    ]
@@ -510,7 +520,7 @@
       ]
      ],
      "kind": "",
-     "note": ""
+     "note": "shared dispatcher read; its picture feeds the ownsTap (P10) tap build"
     },
     {
      "input": "kP13SourceRing",
@@ -612,18 +622,13 @@
      "status": "R",
      "evidence": [
       [
-       "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       496,
-       "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
-      ],
-      [
-       "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       571,
-       "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
+       "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
+       141,
+       "const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);"
       ]
      ],
      "kind": "",
-     "note": ""
+     "note": "P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product)"
     },
     {
      "input": "kP13SourceRing",
@@ -955,7 +960,7 @@
       ]
      ],
      "kind": "",
-     "note": ""
+     "note": "type-token match only: FrameInput.classical is a monitor snapshot copied by the call site, not an Acquire"
     }
    ]
   },

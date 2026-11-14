@@ -2,9 +2,9 @@
 
 # Producer dependency table
 
-Machine-checked (refs/129 L-PROD). R = the owner fill reads the declared input through Acquire / the lane read; X = it recomputes it privately or reads it outside Acquire; N = declared but never read; NP = the product has no production producer. Fix owners are the lanes of refs/129. Counts count declared (product, input) pairs.
+Machine-checked (refs/129 L-PROD). R = read shape found (a regex hit on the owner fill, NOT proven Acquire); X = it recomputes it privately or reads it outside Acquire; N = declared but never read; NP = the product has no production producer. Fix owners are the lanes of refs/129. Counts count declared (product, input) pairs.
 
-Counts: R 8, X 7, N 9, NP 37.
+Counts: R 7, X 8, N 9, NP 37.
 
 | Product | Lane | Producer files | Input (lag/lead) | St | Evidence / note |
 |---|---|---|---|---|---|
@@ -20,15 +20,15 @@ Counts: R 8, X 7, N 9, NP 37.
 |  |  |  | P3 | NP | no production producer |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp | P4 | X | outside-acquire: CameraExtension.cpp:161; CameraExtension.cpp:204; CameraExtension.cpp:221 |
 |  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:239; CameraExtension.cpp:480; CameraExtension.cpp:629 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
-| **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | R | CameraLabelFill.cpp:40; CameraLabelFill.cpp:114 |
+| **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | X | partial: CameraLabelFill.cpp:50; CameraLabelFill.cpp:82; CameraLabelFill.cpp:116 |
 |  |  |  | P3 | X | outside-acquire: CameraLabelFill.cpp:83; CameraLabelFill.cpp:125 |
-| **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp | P7 lead2 | X | recompute: CameraLinkCore.cpp:630; CameraLinkCore.cpp:635 |
-| **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp | P4 | R | SkeletonGpuDispatcher.cpp:496; SkeletonGpuDispatcher.cpp:571 |
+| **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp | P7 lead2 | X | outside-acquire: CameraLinkCore.cpp:358; CameraLinkCore.cpp:457; CameraLinkCore.cpp:755 |
+| **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp | P4 | R | SkeletonGpuDispatcher.cpp:496; SkeletonGpuDispatcher.cpp:571 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
 |  |  |  | P13 | N | flag ViewIsActual: C9b |
 | **P10c** grain.split.chroma | L-B2 | - | P4 | NP | no production producer |
 |  |  |  | P13 | NP | no production producer |
 | **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h | P10 | R | LaneGpuRegionKernel.cpp:120 |
-|  |  |  | P4 | R | SkeletonGpuDispatcher.cpp:496; SkeletonGpuDispatcher.cpp:571 |
+|  |  |  | P4 | R | LaneGpuRegionKernel.cpp:141 / P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product) |
 |  |  |  | P13 | N |  |
 | **P12** p12_light_level | L-B5 | LaneGpuLightKernel.cpp | P11 | R | LaneGpuLightKernel.cpp:174 |
 |  |  |  | P4 | R | LaneGpuLightKernel.cpp:192 |
@@ -45,7 +45,7 @@ Counts: R 8, X 7, N 9, NP 37.
 |  |  |  | P10 | NP | no production producer |
 |  |  |  | P11 | NP | no production producer |
 |  |  |  | td.memory lag1 | NP | no production producer |
-| **P14** p14_source_identity | - | SourceIdPipeline.h | P5 | R | SourceIdPipeline.h:126; SourceIdPipeline.h:214 |
+| **P14** p14_source_identity | - | SourceIdPipeline.h | P5 | R | SourceIdPipeline.h:126; SourceIdPipeline.h:214 / type-token match only: FrameInput.classical is a monitor snapshot copied by the call site, not an Acquire |
 | **P14g** source_geometry | - | SourceGeometryProduct.h | P5 | N | flag ViewIsActual: C9b |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp | P7 | N |  |
 |  |  |  | P4 | N |  |

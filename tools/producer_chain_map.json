@@ -35,10 +35,12 @@
   "edges": {
     "kP4SourceStats<-kP1HalfLuma": {"read": ["\\binputData\\[0\\]"]},
     "kP12LightLevel<-kP12LightLevel": {"files": ["control/skeleton/SkeletonModule.cpp"], "read": ["\\bReadOf\\(\\s*VpSkeleton::kP12LightLevel"]},
-    "kSourceIdentity<-kP5MonitorTiles": {"read": ["\\bClassicalReading\\b"]},
+    "kSourceIdentity<-kP5MonitorTiles": {"read": ["\\bClassicalReading\\b"], "note": "type-token match only: FrameInput.classical is a monitor snapshot copied by the call site, not an Acquire"},
     "kSourceGeometry<-kP5MonitorTiles": {"read": ["\\bSnapshot\\b"]},
     "kP8CameraLabels<-kP7CameraFit": {"read": ["\\bFind\\(\\s*VpSkeleton::kP7CameraFit"]},
     "kP7CameraFit<-kP4SourceStats": {"read": ["\\bFrameAnalysis::Store\\b"]},
+    "kP10GrainSplit<-kP4SourceStats": {"note": "shared dispatcher read; its picture feeds the ownsTap (P10) tap build"},
+    "kP11RegionBlockStats<-kP4SourceStats": {"files": ["input/source_analysis/lane/LaneGpuRegionKernel.cpp"], "read": ["\\bc\\.picture\\b"], "note": "P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product)"},
     "kTdBlocks<-kP10GrainSplit": {"read": ["\\bparams\\.grain\\.Gpu\\("]}
   },
   "bypass": [
@@ -48,7 +50,8 @@
     {"input": "kP4SourceStats", "products": ["kP7CameraFit"], "regex": "\\bReadScene\\(", "kind": "outside-acquire"},
     {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP3AnalysisField", "products": ["kP8CameraLabels"], "regex": "\\bFieldOf\\(", "kind": "outside-acquire"},
-    {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\bm_records\\b", "kind": "recompute"},
+    {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\bm_pool->Get\\(", "kind": "outside-acquire"},
+    {"input": "kP7CameraFit", "products": ["kP8CameraLabels"], "regex": "\\bm_link\\.CausalRecord\\(", "kind": "partial"},
     {"input": "kP10GrainSplit", "products": ["kTdBlocks"], "regex": "\\b(GrainSplit::Gpu::Splitter\\s+split|GrainSplit::Gpu::CheckFit|m\\.split\\.Out\\()", "kind": "recompute"}
   ],
   "undeclared_external": [

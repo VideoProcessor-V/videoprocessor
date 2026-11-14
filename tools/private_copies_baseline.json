@@ -613,6 +613,15 @@
    "max_hits": 1
   },
   {
+   "key": "b|XP-X|src/VP-V/modules/motion/estimation/global_model/link/CameraLabelFill.cpp#kP8CameraLabels<-kP7CameraFit",
+   "rule": "b",
+   "site": "XP-X",
+   "refs": "128 producer chain; 129 L-PROD (docs/design/producer-chain.md)",
+   "reason": "owner fill reads the record from the private link pool (m_link.CausalRecord); the P7 slot only gates it (producer chain table); fix owner lane L-B6",
+   "seed": false,
+   "max_hits": 1
+  },
+  {
    "key": "b|XP-X|src/VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.cpp#kP9CameraSmoothed<-kP7CameraFit",
    "rule": "b",
    "site": "XP-X",
