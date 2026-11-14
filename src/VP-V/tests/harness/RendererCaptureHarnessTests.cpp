@@ -7431,14 +7431,26 @@ dejudder_strength: 0.25
 			int kept = 0;
 			for (const std::string& line : r.log)
 			{
-				if (kept >= 60) break;
+				if (kept >= 400) break;
 				if (line.find("render_failed") != std::string::npos || line.find("Present failed") != std::string::npos ||
 					line.find("Render-ahead") != std::string::npos || line.find("De-judder") != std::string::npos ||
-					line.find("Motion ahead") != std::string::npos || line.find("consecutive") != std::string::npos)
+					line.find("Motion ahead") != std::string::npos || line.find("consecutive") != std::string::npos ||
+					line.find("paused") != std::string::npos || line.find("stale") != std::string::npos || line.find("Alpha dropped") != std::string::npos)
 				{
 					why += line.substr(0, 300) + "
 ";
 					++kept;
+				}
+			}
+			{   // the whole run log, start to end, beside the TRX (the assert message carries only the filtered lines)
+				char* temp = nullptr; size_t n = 0;
+				if (_dupenv_s(&temp, &n, "TEMP") == 0 && temp)
+				{
+					const std::string path = std::string(temp) + "\d30p-starter-full.log";
+					std::ofstream out(path, std::ios::trunc);
+					for (const std::string& line : r.log) out << line << "\n";
+					Logger::WriteMessage(("30p starter: full log " + path + "\n").c_str());
+					free(temp);
 				}
 			}
 			const double ratio = HarnessMonitorHz() / (30000.0 / 1001.0);
