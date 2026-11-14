@@ -53,7 +53,7 @@ namespace QueueWindowWiringTestsNs
 	TEST_CLASS(QueueWindowWiringTests)
 	{
 	public:
-		// MEMO-T4b: QueueDepth only (no AfterPresent, no lane): the window carries R, and H / P / aheadNeed are named unwired.
+		// MEMO-T4b: QueueDepth only (no AfterPresent, no lane): the window carries R, P is named unwired (no AfterPresent), H and the ahead need are fed.
 		TEST_METHOD(NoPresentFactsKeepsRenderAheadDepth)
 		{
 			Rig r;
@@ -63,7 +63,8 @@ namespace QueueWindowWiringTestsNs
 			Assert::AreEqual(3, int(w.renderAhead));
 			Assert::IsTrue((w.wired & VpSkeleton::QueueWindowTerms::kRenderAhead) != 0);
 			Assert::IsTrue((w.wired & VpSkeleton::QueueWindowTerms::kPresentLag) == 0);
-			Assert::IsTrue((w.wired & VpSkeleton::QueueWindowTerms::kAheadNeed) == 0);
+			Assert::IsTrue((w.wired & VpSkeleton::QueueWindowTerms::kAheadNeed) != 0);   // fed by the memo's accessor: no consumer declared
+			Assert::IsTrue((w.wired & VpSkeleton::QueueWindowTerms::kHistory) != 0);
 			Assert::IsTrue(w.back >= 3);
 			VpSkeleton::QueueWindow b;
 			Assert::IsTrue(r.sk.WindowBoardOf(&r.host)->Read(&b));
