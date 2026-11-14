@@ -269,8 +269,8 @@
     {
      "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
      "pattern": "imageStore\\(dst, q, s \\* 0\\.25\\)",
-     "kind": "false_positive",
-     "reason": "the output downscaler own 2x2 mean of the RGBA picture (scaling.output stage), not analysis half luma (backspace repair M4; checker owner/lead to confirm)"
+     "kind": "residual",
+     "reason": "the output downscaler own 2x2 mean of the RGBA picture (scaling.output stage): a private box average kept counted until it is moved onto a shared unit or registered (review M-A, 2026-11-14)"
     }
    ]
   },
