@@ -401,5 +401,5 @@ TemporalDetail (owner 2026-11-14, option B weak texture: ONE shared neighbour-wa
 `IPairSource` (shared P2 / CellTrust memo, MotionValidity epochs; the adapter mirrors `SharedMotionSource`); no matcher, no private trust map (rules 21, N1).
 Depth: 8 back + 4 ahead, low latency 10 + 0; ahead = max active reader need capped by `VpSkeleton::kAheadCeiling` and the queue; every cap is visible
 (`Plan::note`, `Product::CurrentStatus`). Provenance: lead12\proof-weaktex-BC.md s11; register row ENGINE-COMPOSED-VECTORS. Skeleton product
-`kComposedVectors` (dense id 30 here, lead number 33 at merge; WAIVER-ECV-ID33). CPU reference; GPU form = register row ECV-GPU-FORM (trigger S-3c T3). Details: `composed/README.md`.
+`kComposedVectors` (dense id 31, after kEdgeMap 30; lead 14 R14-85: dense ids stand). CPU reference; GPU form = register row ECV-GPU-FORM (trigger S-3c T3). Details: `composed/README.md`.
 Tests: `tests/ComposedVectorsTests.cpp`.

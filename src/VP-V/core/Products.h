@@ -91,8 +91,8 @@ enum : ProductId {
     // Wave S2 (SID lead request, doc 78 section 6): appended after the doc 72 list, never before it.
     kSourceGeometry,      // 29 source_geometry (P14g): HELD-STATE measured + applied source geometry (SourceGeometry unit v1)
     kEdgeMap,             // 31 edge_map (per-frame memo; readers: L-FOCUS focus map, AdaptiveDownscale Sobel ramp (X5); later deband guard, occlusion, TD); lead 8 allocation 31, 05:2x 11-14
-    // ECV (OD 11-14; lead 14 R14-15): the shared per-pixel composed vectors t<->t+-k. The lead's number is 33; ids are DENSE, so after kEdgeMap (30) it is the next free
-    // id (31); the merge agent renumbers it to 33 behind the lane products that land first (one enum line + the two pinned counts, WAIVER-ECV-ID33).
+    // ECV (OD 11-14; lead 14 R14-15): the shared per-pixel composed vectors t<->t+-k. Ids are DENSE and not persisted (L-FOCUS reads by symbol), so after kEdgeMap (30) it is the next free
+    // id (31); lead 14 R14-85 ruled the dense ids stand (no renumbering to 33).
     kComposedVectors,     // 31 composed_vectors: the chain of adjacent engine pairs per pixel (modules/motion/estimation/composed, CPU reference)
     kSkeletonProductEnd
 };
