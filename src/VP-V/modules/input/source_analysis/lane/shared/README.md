@@ -15,7 +15,7 @@ The matcher's DOWNSAMPLE_BODY (`DejudderWarp.cpp`) calls `vpu_half_luma` from `G
 The adaptive upscaler's doubler-to-source halving (`AdaptiveDownscale.cpp` HALVE_BODY) calls `vpu_half_luma_box4` from `GlslBox4()` (additive, four channels with a crop origin; same taps, order, clamp and float operations as its former loop; a GPU byte-identity run is still owed).
 Not migrated (GPU float shader, no byte-identity proof without a GPU run): the interpolator's LOW_HALF_BODY (`FrameInterpolator.cpp`); recorded as a residual in `tools/shared_units_baseline.json`.
 
-Determinism: integer arithmetic, fixed tap order. Any change of the grid, tap order, rounding or GLSL entry names bumps `kUnitVersion`.
+Determinism: integer arithmetic on the CPU paths, fixed tap order and a fixed float operation order in the GLSL accessors. Any change of the grid, tap order, rounding or GLSL entry names bumps `kUnitVersion`.
 
 # EngineLumaGpu (the GPU twin of the optical-flow engine luma, `VpUnit::EngineLumaGpu`)
 
