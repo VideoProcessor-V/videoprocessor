@@ -19,6 +19,7 @@
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
+#include <VP-V/modules/input/source_analysis/focus_map/FocusMapFill.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
@@ -265,6 +266,17 @@ namespace Vpv
 				// L-CORE: the memo is the renderer's (it outlives this lane); off the render thread the lane's CPU products are read through
 				// `leaseOf` (the host's CURRENT bundle, held for the call: never this object after it ended).
 				VpSkeleton::BindLaneToMemo(lane, *memo, gpuHandleOf, std::move(leaseOf));
+				// L-FOCUS: the owner fill of kFocusMap (input/source_analysis/focus_map); the frame size is the lane graph's.
+				{
+					FocusMap::FillConfig focus;
+					const Dims frame = dims;
+					focus.geometry = [frame](uint64_t, int& w, int& h) {
+						w = int(frame.width);
+						h = int(frame.height);
+						return w > 0 && h > 0;
+					};
+					memo->RegisterOwnerFill(VpSkeleton::kFocusMap, VpSkeleton::AcquireForm::Cpu, FocusMap::kUnitPath, FocusMap::MakeOwnerFill(focus));
+				}
 			}
 			// The binding is dropped on the render thread by StopBundle / a rebuild's new bind; this is the safety net (by token: a newer
 			// lane's binding is kept).
