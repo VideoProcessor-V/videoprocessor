@@ -4,6 +4,7 @@
 #include <VP-V/modules/input/source_analysis/picture/shared/PictureRect.h>
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
 #include <VP-V/modules/motion/estimation/GapSeed.h>
@@ -42,12 +43,9 @@ if (p.x < size.x && p.y < size.y) {
     else
 #endif
     {
-        ivec2 full = textureSize(src, 0);
-        float sum = 0.0;
-        for (int y = 0; y < 2; y++)
-            for (int x = 0; x < 2; x++)
-                sum += texelFetch(src, min(p * 2 + ivec2(x, y), full - ivec2(1)), 0).r;
-        v = sum * 0.25 * codes;
+        // The 2x2 box (taps 2p and 2p+1 clamped to the edge, order (0,0) (1,0) (0,1) (1,1), mean x 0.25) is the shared unit U3,
+        // vpu_half_luma (VpUnit::HalfLuma::Glsl, lane/shared/HalfLuma.h); the same float operations as the loop it replaced.
+        v = vpu_half_luma(src, p) * codes;
 #ifdef FADE_APPLY
         // M4: B after the fade's global gain and offset (when active).
         vec4 fs = texelFetch(fade_state, ivec2(0), 0);
@@ -2704,10 +2702,12 @@ if (q.x < size.x && q.y < size.y) {
 		const float codes = lumaInCodes ? 1.0f : fullRange ? 219.0f : 255.0f;
 		const pl_shader_var variables[1] = { { pl_var_float("codes"), &codes, true } };
 		const bool withPlain = fade && plain;
+		const std::string header = std::string(withPlain ? "#define FADE_APPLY 1\n#define FADE_PLAIN 1\n" : fade ? "#define FADE_APPLY 1\n" : "") +
+			VpUnit::HalfLuma::Glsl();
 		const pl_shader_desc first[4] = { Sampled("src", luma, false), Storage("dst", half), Sampled("fade_state", fade, false),
 			Sampled("plain", plain, false) };
 		return Dispatch(fade ? "VideoProcessor de-judder: half-resolution luma after the fade (M4)" : "VideoProcessor de-judder: half-resolution luma",
-				withPlain ? "#define FADE_APPLY 1\n#define FADE_PLAIN 1\n" : fade ? "#define FADE_APPLY 1\n" : nullptr, DOWNSAMPLE_BODY,
+				header.c_str(), DOWNSAMPLE_BODY,
 				first, withPlain ? 4 : fade ? 3 : 2, variables, 1, halfW, halfH, 16) &&
 			Pyramid(half, l1, l2, 0, levels);
 	}
