@@ -258,6 +258,7 @@ public:
 		Report("VP shape (Y r32f + CbCr rg32f)", vp);
 		Assert::IsTrue(vp.rendered, L"VP-shaped frame did not render");
 		Assert::IsFalse(Contains(vp.createdFormats, "rg16hf"), L"#50 HIT: a half-float pair was created for VP's frame shape; see the log");
+		Assert::IsTrue(Contains(vp.createdFormats, "rg32f") || Contains(vp.createdFormats, "rgba32f"), L"VP shape: no 32-bit float FBO created (fbo_float32 path not exercised, result inconclusive)");
 		Assert::AreEqual(0, vp.mergeLines, L"VP's Y + CbCr frame produced 'Merging plane' lines");
 	}
 };
