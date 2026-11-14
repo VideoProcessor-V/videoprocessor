@@ -7415,7 +7415,7 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			// D-30P-DEJUDDER-STALL (102b; HF 2026-11-14 07:31): a 30p source with the de-judder starter (dejudder_strength) on a
-			// display that is an integer multiple of the source rate must still present frames. The rate is the source's own and the
+			// display (the ratio is logged; an integer multiple is the suspect case) must still present frames. The rate is the source's own and the
 			// display is the machine's (never a fixed 60 Hz: HarnessMonitorHz). New test only; the existing legs are unchanged.
 			if (!RequireHardwareOrSkip("ThirtyPDejudderStarterPresentsFrames")) return;
 			if (VectorTestSkip("ThirtyPDejudderStarterPresentsFrames")) return;
@@ -7423,9 +7423,7 @@ namespace Tests
 			plan.rateNumerator = 30000;
 			plan.rateDenominator = 1001;
 			plan.step = [](int n) { FrameStep f; f.content = n; return f; };
-			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, "deband_vp: on
-dejudder_strength: 0.25
-", false, &plan);
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, "deband_vp: on\ndejudder_strength: 0.25\n", false, &plan);
 			// The whole run's presentation-relevant lines (the 25-line Tail is too short to show why nothing presented).
 			std::string why;
 			int kept = 0;
@@ -7437,8 +7435,7 @@ dejudder_strength: 0.25
 					line.find("Motion ahead") != std::string::npos || line.find("consecutive") != std::string::npos ||
 					line.find("paused") != std::string::npos || line.find("stale") != std::string::npos || line.find("Alpha dropped") != std::string::npos)
 				{
-					why += line.substr(0, 300) + "
-";
+					why += line.substr(0, 300) + "\n";
 					++kept;
 				}
 			}
@@ -7454,12 +7451,9 @@ dejudder_strength: 0.25
 				}
 			}
 			const double ratio = HarnessMonitorHz() / (30000.0 / 1001.0);
-			Logger::WriteMessage(("30p starter: display/source ratio " + std::to_string(ratio) + "
-" + why).c_str());
-			Assert::IsTrue(r.presented, (L"30p + de-judder starter: frames presented
-" + HarnessWide(why.c_str()) + r.Tail()).c_str());
-			Assert::IsFalse(r.Logged("Alpha dropped frame: reason=render_failed"), (L"30p + de-judder starter: no render_failed drops
-" + r.Tail()).c_str());
+			Logger::WriteMessage(("30p starter: display/source ratio " + std::to_string(ratio) + "\n" + why).c_str());
+			Assert::IsTrue(r.presented, (L"30p + de-judder starter: frames presented\n" + HarnessWide(why.c_str()) + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("Alpha dropped frame: reason=render_failed"), (L"30p + de-judder starter: no render_failed drops\n" + r.Tail()).c_str());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(VectorEngineGamesDepthOneEngagesAtOneAhead)
