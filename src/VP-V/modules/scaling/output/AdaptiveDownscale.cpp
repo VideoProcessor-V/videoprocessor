@@ -8,6 +8,7 @@
 #include <libplacebo/shaders/sampling.h>
 
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
@@ -95,13 +96,9 @@ if (li == 0u)
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 size = imageSize(dst);
 if (q.x < size.x && q.y < size.y) {
-    ivec2 sz = textureSize(src, 0);
-    ivec2 p = ivec2(origin) + q * 2;
-    vec4 s = vec4(0.0);
-    for (int y = 0; y < 2; y++)
-        for (int x = 0; x < 2; x++)
-            s += texelFetch(src, clamp(p + ivec2(x, y), ivec2(0), sz - ivec2(1)), 0);
-    imageStore(dst, q, s * 0.25);
+    // The 2x2 box (taps clamped to the texture, order (0,0) (1,0) (0,1) (1,1), mean x 0.25) is the shared unit U3
+    // (vpu_half_luma_box4, VpUnit::HalfLuma::GlslBox4, lane/shared/HalfLuma.h); the same float operations as the loop it replaced.
+    imageStore(dst, q, vpu_half_luma_box4(src, q, ivec2(origin)));
 }
 )GLSL";
 
@@ -772,7 +769,8 @@ float rs_slope(float y)
 			const float halveOrigin[2] = { static_cast<float>(hx0), static_cast<float>(hy0) };
 			const pl_shader_desc d[2] = { Sampled("src", p->tex, false), Storage("dst", lowres) };
 			const pl_shader_var v[1] = { { pl_var_vec2("origin"), halveOrigin, true } };
-			if (!Compute(p->dispatch, "VideoProcessor adaptive upscale: doubler to source resolution", nullptr,
+			const std::string halveHeader = VpUnit::HalfLuma::GlslBox4();
+			if (!Compute(p->dispatch, "VideoProcessor adaptive upscale: doubler to source resolution", halveHeader.c_str(),
 				HALVE_BODY, d, 2, v, 1, (lw + 15) / 16, (lh + 15) / 16))
 			{
 				++failures;

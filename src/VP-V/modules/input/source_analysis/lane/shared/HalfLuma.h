@@ -100,5 +100,19 @@ namespace HalfLuma
 			"    float d = texelFetch(src, ivec2(p1.x, p1.y), 0)[comp];\n"
 			"    return (a + b + c + d) * 0.25;\n}\n");
 	}
+	// Additive (L-B6 U3 slice): the same four taps, order and mean on all four channels at once, for a crop whose first
+	// source texel is `origin` (taps clamped to the texture on both sides). Used by the adaptive upscaler's doubler-to-source
+	// halving. The existing entries are unchanged, so kUnitVersion stays.
+	inline std::string GlslBox4()
+	{
+		return std::string("vec4 vpu_half_luma_box4(sampler2D src, ivec2 q, ivec2 origin)\n{\n"
+			"    ivec2 hi = textureSize(src, 0) - ivec2(1);\n"
+			"    ivec2 p = origin + q * 2;\n"
+			"    vec4 a = texelFetch(src, clamp(p, ivec2(0), hi), 0);\n"
+			"    vec4 b = texelFetch(src, clamp(p + ivec2(1, 0), ivec2(0), hi), 0);\n"
+			"    vec4 c = texelFetch(src, clamp(p + ivec2(0, 1), ivec2(0), hi), 0);\n"
+			"    vec4 d = texelFetch(src, clamp(p + ivec2(1, 1), ivec2(0), hi), 0);\n"
+			"    return (a + b + c + d) * 0.25;\n}\n");
+	}
 }
 }

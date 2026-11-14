@@ -12,6 +12,7 @@ The one 2x2 box law of the half / quarter luma pyramid behind product P1 (doc 62
 Consumers migrated (identity, proven in their test files): the lane producer (`LaneCpuProducts.h` HalfLumaRows / QuarterFromHalf,
 `LaneProductsTests.cpp`) and the NVOF producer's 8-bit box (`MotionAheadProducer.cpp` HalfLuma8, `VectorStoreTests.cpp`).
 The matcher's DOWNSAMPLE_BODY (`DejudderWarp.cpp`) calls `vpu_half_luma` from `Glsl()` (same taps, order and float operations as its former loop; a GPU byte-identity run is still owed).
+The adaptive upscaler's doubler-to-source halving (`AdaptiveDownscale.cpp` HALVE_BODY) calls `vpu_half_luma_box4` from `GlslBox4()` (additive, four channels with a crop origin; same taps, order, clamp and float operations as its former loop; a GPU byte-identity run is still owed).
 Not migrated (GPU float shader, no byte-identity proof without a GPU run): the interpolator's LOW_HALF_BODY (`FrameInterpolator.cpp`); recorded as a residual in `tools/shared_units_baseline.json`.
 
 Determinism: integer arithmetic, fixed tap order. Any change of the grid, tap order, rounding or GLSL entry names bumps `kUnitVersion`.
