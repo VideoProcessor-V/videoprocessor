@@ -183,6 +183,124 @@ R16 unorm, uploaded in row bands). Unit version `VpLaneProducts::kTapFormUnitVer
 P13 both change, and every consumer's `CheckFit` falls back visibly (WrongSize / Stale) instead of reading a plane of another provenance.
 Nothing reads P10-P12 yet (the `skeleton.report` consumer only declares them).
 
+## Acquire: get-or-compute-and-publish (B1, refs/126 s1.2)
+
+The one access path to a shared product (owner rule 2026-11-12: reuse if computed for that frame, else the OWNING unit
+computes it once and publishes it into the skeleton spot; nobody computes privately). Code: `core/SkeletonAcquire.h`
+(`SkeletonMemo`), `core/SkeletonAcquireLane.h` (`BindLaneToMemo`); the module owns ONE MEMO PER RENDERER (`MemoOf(host)`,
+`MemoFor(host, seq)`), with or without the lane (L-CORE, below).
+
+- `Acquire(id, seq, AcquireForm::Cpu | Gpu, VariantKey = {})` -> `AcquireResult` {status Reused / FilledAtRead / Unavailable,
+  cause, source LaneSlot / Memo, cpu + bytes or `GpuMemoHandle`, `pin`}. Order: the lane's slot (default variant; a GPU
+  lane product returns its dispatcher texture + producer fence) -> the frame's memo spot (a fill in flight is waited for) ->
+  the one owner fill, run once outside the lock and published. The pointers stay valid while the reader holds `pin`.
+- `RegisterOwnerFill(id, form, unit, fill)`: one fill per (product, form); `unit` must be the catalog's owning unit
+  (`ProductRows`, e.g. P1 / P4 = `input/source_analysis/lane`, P10 = `repair/grain_split`). Another unit, a product not in
+  the catalog, or a second registration is refused and counted; a replacement is explicit (`ReplaceOwnerFill`). The lane's
+  CPU live computes are the owner fills of their products (the seal's own law, `AnalysisLane::RunCpuLive`).
+- Nested (owner 2026-11-13, recursive rule): an owner fill obtains every prerequisite through `Acquire` (computed by ITS owner
+  and published on the way). No lock is held across a fill; the re-entrancy guard is per key and cycles are detected by
+  key, on one thread or across threads waiting for each other's fills: the closing request is `Reentrant`, never a deadlock.
+- Variants: the owner declares the axes it serves (plane, size, scale, code unit, sigma, precision) and its own form; keys
+  are canonical (the owner's own value = default). An undeclared axis is refused: no private "does not fit" variant.
+- Lifetime: per frame. `OnSeal(seq)` (called after the lane's seal) releases the previous frame's spots; a released frame is
+  refused, never recomputed; frame numbers going back release everything. A GPU spot with a recorded read
+  (`NoteGpuRead`) is retired only after that fence completes (`SetFenceCompleted`).
+- Budget: GPU spots are reserved, before the fill, against the VRAM ledger grant of the plan's scratch arena users
+  (`kUserScratchArena` + `kUserScratchArenaExtra`, `SetGpuBudget` at each Configure). No grant = no GPU spot.
+- The seal reuses a default-variant CPU frame an Acquire reader published before it (copied, counted
+  `SealReusedPublished()`), only when no input is missing at the seal.
+
+Fallbacks (G5): while a product's last Acquire was Unavailable, the entry `skeleton acquire <product token>` is engaged
+with `<cause>, frame <seq>` (Ctrl+I line, Config status, Ctrl+Alt+D; released when it is served again). Causes: no owner
+fill, no GPU dispatcher, owner fill declined (false or an exception), dropped by the regulator, frame released, variant not
+served by the owner, VRAM ledger grant exceeded, no VRAM ledger grant, lane live fill pending, lane live fill failed, lane
+GPU texture not reachable, owner fill asked for its own product.
+
+Status lines (Ctrl+Alt+D), one per product asked:
+`skeleton acquire: <token> <n> reused (lane <a>, memo <b>), <f> filled at read, <u> unavailable; <cause> <count>...`,
+plus `skeleton acquire: owner registrations refused <n> (<last>)` and `skeleton acquire: <n> released GPU spot(s) held for
+a pending read fence`. Tests: `src/VP-V/tests/SkeletonAcquireTests.cpp`.
+
+## L-CORE: current frame, memo without the lane, axes, thread contract, P13 views (2026-11-14)
+
+Contract: `D:/codex/vp-handover/lead8/iface-L-CORE.md` (frozen v1). Zero Bill lines; no hook site, no hook-file line.
+
+- **Current frame** (`core/hub/CurrentFrame.h`): `ExtensionHub::OnFrame` records, before the fan-out, the frame a renderer is
+  rendering (host, seq, nextSeq, generation, phase, serial) on Begin / PlanOutputs / Entrance / CollectHooks / Draw /
+  AfterRender / AfterPresent. `Hub::ThisThreadFrame()` (sticky per thread: a hook's Run() inside the render sees it) and
+  `Hub::CurrentFrameOf(host)` (any thread, torn-free).
+- **Memo access** (`SkeletonAccess.h`): `Vpv::Skeleton::CurrentFrameMemo()` (render thread) and `MemoForHost(host, seq)`
+  (producer threads) over `IExternalDemand::MemoFor(host, seq)` -> `FrameMemo {memo (shared), host, seq, nextSeq, gpu}`.
+  Empty in the Original pathway (no memo is ever made there) and without the skeleton module.
+- **Without the lane**: the renderer's memo is made on the first `MemoFor` (or the first lane build) and sealed at EVERY Begin
+  (with a bound lane after the lane's seal, else directly). Owner fills are registered MODULE-WIDE through
+  `IExternalDemand::RegisterOwnerFill` (catalog unit only, one per (product, form), stage-0 defaults) and installed in every
+  memo, now and later; so a product with an owner fill is fillable on demand with analysis_lane off. A lane BINDS the memo
+  (`SkeletonMemo::BindLane`, token = the lane): its slots are the first source and its CPU live computes the fills while bound;
+  `StopBundle` / a rebuild's new bind / the bundle's end unbind by token (the module registrations stay). A graph rebuild and a
+  new resync era `Clear()` the memo. The memo's Unavailable entries are on the Fallbacks status with or without the lane;
+  `OnCommand("skeleton","status")` lists its counters when the lane is off. A GPU fill that allocates still needs the lane's
+  dispatcher and ledger grant: without a lane it is `no GPU dispatcher` (visible); views (`view`) need neither.
+- **Axes**: STAGE (`StageAfter(PipelineSlots::Id)`, 0 = source planes = every owner's default), CROP (source-pixel rectangle;
+  full frame / zero side = none), PARAM0 / PARAM1 (owner-defined thresholds), PRECISION values `kPrecisionUnorm16`,
+  `kPrecisionFloat32`, `kPrecisionFloat16` (not 12-bit safe; EVERY owner refuses it with `VariantUndeclared`, visibly, and the ledger has no format for it). `VariantKey::Hash()` is the
+  stable variant id (compute-once counters). `core/VariantShape.h` derives a variant's dims, ledger format and reserve bytes.
+- **Thread contract**: the render thread is declared at every Begin. CPU forms from any thread (pinned); a lane CPU product off
+  the render thread is its PUBLISHED bytes copied out through the lane lease (`reusedLaneCopy`), never a slot pointer and never
+  a recompute; GPU forms, render-bound fills (`renderThreadOnly`: the lane's CPU live computes) and lane slot reads off the render
+  thread are `WrongThread` (visible). The per-key guard is per memo instance. A fill must not hand a nested Acquire to another
+  thread and wait for it (a pool thread is not in the wait graph). Nested-fill input pins are held until the fill returns; a
+  lane-slot result pins the lane BUFFERS (a ring slot's content is the frame's while it is in the ring).
+- **Fill flags**: `frameScoped` (a one-render-frame VIEW, released at the next seal: P13), `view` (0 bytes: no dispatcher, no
+  grant), `keepFrames` (per-fill keep: 1 = the previous frame stays readable, e.g. the P1 GPU A/B pair), `declineReason`.
+- **GPU retire**: `SetFenceCompleted` is wired to "always complete": memo GPU spots are owner-made `pl_tex` objects on the
+  D3D11 backend, whose release with reads still queued is safe (the runtime keeps a resource alive until the GPU finished
+  with it), so a noted read never holds a spot past its release. `NoteGpuRead` stays the reader's call for a future backend.
+- **CPU memo spots** stay heap vectors made by the fill (G0 audit S6b): a fill runs only when the lane did not make the frame
+  (rare by design), the size is the owner's, and the arena is GPU-side; recorded in refs/102b (B1-MEMO-CPU-ARENA) with the
+  trigger "a CPU owner fill runs on > 1 % of frames on a real-clip replay (compute-once counters)".
+- **Seal ledger** (audit M5): the bound lane's seal reuses an Acquire publication (`sealReused`) and, when it computes, its slot is the
+  publication (`sealComputed`; Acquire after the seal returns that slot): `AcquireCounters::Computed()` = filled at read + seal computed
+  <= 1 per frame per product, in both orders (tests `SealAcquireComputeOnceTests`). A missing-input seal computes its own form and is not
+  looked up (another result). Status lines add `seal computed <n>, seal reused <n>, copied off thread <n>`.
+- **Memo creation** (audit M3): made and published under the module's registration lock, so a concurrent `RegisterOwnerFill` never
+  misses a memo and one host never gets two memos (`MemoHostConcurrencyTests`).
+- **No-lane GPU grant**: `core/MemoGpuGrant.h` `PlanMemoGpuGrant` (the scratch-arena ledger user; the other VP-V users' current holdings
+  fixed), planned at Begin by `PlanNoLaneGpu` when the need, the declared VRAM users or the binding changed (else every 240 frames);
+  no grant = `no VRAM ledger grant`, visible.
+- **P13 source-plane views** (`modules/input/capture/SourcePlanes.h`, owner `input/capture`): the planes on the render device in
+  the current render frame (the Entrance image + `SourcePlanes::Offer` by other VP-V uploaders), `Acquire(kP13SourceRing, seq,
+  Gpu, {plane})`; declines say why. Tests: `src/VP-V/tests/SkeletonCoreContextTests.cpp`.
+
+## Design goal, philosophy and decisions
+
+Goal: every shared computation exists ONCE per frame, owned by its unit as a skeleton product; modules get-or-compute-and-publish
+through Acquire. The skeleton is the only place modules meet; it never computes a product itself, it routes to the owner.
+Decisions (provenance: decision log = `D:/codex/vp-handover/refs/owner-decisions-2026-11-07.md:<line>`):
+- GET-OR-COMPUTE-AND-PUBLISH per source frame; no private computation without publishing (OWNER 11-12 17:26, log:624).
+- Bands and the GPU half picture stored once per frame in a per-frame memo spot; private "does not fit" variants forbidden, the
+  owner makes and publishes the variant (OWNER 11-12 17:31, log:626).
+- Recursive rule: prerequisites of a fill are Acquired and published on the way; per-key re-entrancy, no lock across a fill
+  (OWNER 11-13 13:34, log:640).
+- Compute-once proof by three detectors; the Acquire counters are one of them (OWNER 11-13 13:36-13:38, log:641-642).
+- Skeleton economy: variants (size, sigma, plane, stage, precision) are AXES of one product, not new products (OWNER 11-14
+  04:22, log:655).
+- Cross-thread CPU-form Acquire allowed (pinned); GPU forms render thread (COORDINATOR 11-14 04:26 (a), log:657).
+- The memo / owner fill must work without analysis_lane; TD crop requests served once a CROP axis exists (COORDINATOR 11-14 04:30,
+  log:659); one core task "skeleton current-frame context" with no Bill line (option B; option A, a new Bill hook line, refused)
+  (COORDINATOR 11-14 04:44, log:664).
+- STAGE axis, stage 0 = source planes (COORDINATOR rulings on L-B3, lead7/iface-L-B3.md s5 b; log:651).
+- The P1 GPU form must be 12-bit safe, never R16F in 8-bit-scale codes (COORDINATOR 11-14 05:11, log:668; advisor A6,
+  refs/102 s0); hence the precision values and their 12-bit predicate.
+- P13 first slice = render-device plane views; the queued-ahead ring stays with the D5 lane (LEAD 8 2026-11-14 05:2x ruling on
+  the L-CORE rule-33 note, lead8/iface-L-CORE.md s6).
+- GPU fills that allocate must work without the lane (default config): a no-lane VRAM ledger grant, same rule (LEAD 8 2026-11-14
+  ~05:45, 102b P13-NO-LANE-GPU-ALLOC).
+- The seal keeps the shared RunCpuLive law ONLY IF it reuses an Acquire publication and its own compute is the publication, computed
+  <= 1 per frame (COORDINATOR ruling on G0 S6, lead9/lead9-state.md 07:05 entry; 102b B1-SEAL-VIA-ACQUIRE).
+Times are EST (UTC = EST + 5 h); transcript session cf1d27fa-e9e0-4e7a-b3a8-9416d0edfd34 (D:/codex/vp-handover/TRANSCRIPT-INDEX.md).
+
 ## Status and fallbacks
 
 Every downgrade is visible (Ctrl+I line, Ctrl+Alt+D, Config status); none is log-only. Strings (FallbackCatalog ids):
@@ -255,6 +373,31 @@ vstest.console.exe x64\Release\VideoProcessor-Test.dll /Logger:trx /TestCaseFilt
 Read the TRX summary line (vstest prints none for this DLL). A WARP test that needs a `pl_gpu` through `SkeletonModule` itself (dispatcher built from `GpuCreated`
 with a real device, status lines of the engaged states) is not written yet: the fixture does not give a module a `pl_gpu`.
 
+### Design goal, philosophy and decisions (Acquire)
+
+Goal: every shared computation exists once per frame, owned by its unit, published into its skeleton spot; readers get it
+instead of recomputing (no private copy, no private "does not fit" variant, no silent fallback). Provenance: transcript session
+cf1d27fa-e9e0-4e7a-b3a8-9416d0edfd34 (see D:/codex/vp-handover/TRANSCRIPT-INDEX.md); times are given EST (UTC = EST + 5 h); decision log
+refs/owner-decisions-2026-11-07.md (line numbers below).
+
+- Get-or-compute-and-publish: reuse the shared predicate if already calculated for the frame, else the owner computes it and loads it
+  into the skeleton spot. Source: owner, 2026-11-12 17:26 EST (22:26 UTC), decision log line 624 ("they reuse the shared skeleton
+  predicates if they have already been calculated. if not the predicate that is generated is loaded into the skeleton spot as well").
+  Implemented by `Acquire` + `RegisterOwnerFill` (order: lane slot -> memo spot -> the one owner fill).
+- Recursive: prerequisites of a missing product are taken from the skeleton or published to their own spots on the way (an owner fill
+  calls `Acquire`, not its upstream compute). Source: owner, 2026-11-13 13:34 EST (18:34 UTC), decision log line 640. Therefore the
+  per-key re-entrancy guard, no lock across a fill, by-key cycle detection across threads (the closing request is `Reentrant`), and the
+  tests NestedFillPublishesThePrerequisite, CycleOnOneThreadIsDetectedByKey, CycleAcrossThreadsIsDetectedNotDeadlocked,
+  TwoWaitersOnOneInFlightKeyAreNotACycle, CycleWhereTheRefusedFillerDeclinesWakesTheOtherWaiter.
+- Owner makes the variant: a variant a reader needs is declared by the owner and published under a canonical key; an undeclared axis is
+  refused. Source: owner, 2026-11-12 17:31 EST, doc 124 A1/A1b / refs/126 s7 #2 (principles/skeleton-products.md rule 4).
+- Visible fallbacks: an Unavailable Acquire engages the `skeleton acquire <product>` entry (Ctrl+I, Config status, Ctrl+Alt+D). Source:
+  standing owner rule "no silent fallbacks" (memory vp-no-silent-fallbacks; 00-UNIVERSAL rule 5, doc 124 D1/D2).
+- Compute-once is measured, not assumed: per-product counters (`AcquireCounters`: ownerFillCalls <= 1 per frame/variant). Source: owner,
+  2026-11-13 13:36-13:38 EST, decision log lines 641-642.
+- Pins: a result's pointers are valid while the reader holds `pin`; lane-slot pointers pin the buffers, not the ring-slot CONTENT
+  (valid only while the pin is held; a reader must not keep the pointer past it). Design decision of B1 (lead 7 brief 130, rules 1-2).
+
 ## Why "skeleton first"
 
 Every analysis product has one owner and one sealed form; this module gives the lane a place to run under the real hub, with the real seal and real source
@@ -295,6 +438,7 @@ One place that owns VP's shared GPU temporaries (doc 51 section 3). Per-render t
 
 - Core (pure C++14, no GPU): `src/VP-V/core/GpuAllocator.h` (TexFormat, TexShape, `PlanArena`, `ScratchArenaUser`, `ArenaGrantFor`, `ProductTextures`, `VramLedgerLines`) and `src/VP-V/core/ScratchArena.h` (`ScratchArena<Backend>`).
 - Product-store backend: `GpuProductTexBackend.h` (this folder: the `ProductTextures` backend of the lane GPU products P10/P11/P12; creates product textures, host readback only where the format supports it, records why a create failed). The skeleton dispatcher also owns the small constant textures of those kernels (stand-ins, the light level LUT) through `IStaticTextures`: kernels never create textures.
+- Owner-fill GPU device (R2, lead 12): `gpu/OwnerGpuDevice.h`, one per renderer with its memo (lane or no lane). It is the device side of THE sanctioned GPU context of non-view GPU owner fills (`core/SkeletonAcquire.h` `OwnerGpuContext`: `OwnerFillRequest::gpu`, set only for a non-view GPU fill, valid for the call): the render pl_gpu, its own pl_dispatch and texture creation through `GpuProductTexBackend.h`, every texture accounted against the fill's `reserveBytes` (refused above it, counted and worded). No fill captures a pl_gpu of its own (`PrivateTextureScanTests::OwnerFillsTakeNoPrivateGpu`). Textures handed back at the seal are destroyed at AfterRender; at GpuReleased the memo releases its GPU spots first, a dead device's are forgotten (counted).
 - Backend: `PlTexBackend.h` (this folder, header-only, libplacebo: `pl_find_fmt` with fixed caps sampleable|storable, `pl_tex_create`/`pl_tex_destroy`).
 - Governor: user `kUserScratchArena`, levels [plan(T2), plan(T1), plan(T0), 0] (equal levels dropped), tier T1, not lossless. `Residency::Transient` products are not ring products (no lane grant, no governor user); the arena user counts them.
 - Determinism: the plan does not depend on request order; the k-th Acquire of a shape in a scope gets pool slot k; Acquire never allocates.
