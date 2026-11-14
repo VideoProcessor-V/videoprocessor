@@ -22,5 +22,7 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\tests\beta_gpu\AnalysisLumaSourceTestStub.cpp"/>
     <!-- refs/105 phase 0 (PT-A): the producer throughput bench (VP_PT_BENCH=1; drives the real producer only). -->
     <ClCompile Include="$(MSBuildThisFileDirectory)..\tests\beta_gpu\ProducerThroughputBench.cpp"/>
+    <!-- 12BIT-SWEEP #50 (brief-libplacebo-50-plane-check): does the plane merge collapse f32 chroma into rg16hf? -->
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\tests\beta_gpu\PlaneMergeFormatProbe.cpp"/>
   </ItemGroup>
 </Project>
