@@ -1,0 +1,528 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// S-3a S3 + S4 pure parts (lead9/brief-S-3a-scheduler.md s4 S3, S4): the Configure-time admission table (core/AdmissionTable.h) and the ONE
+// overload arbiter (core/OverloadOrder.h). Pure CPU. Rates and sizes appear only as test INPUTS (a sweep), never as branches in the code.
+// Not here yet: S3-T6 (refs/123 tier row: needs the 123 tier rows in code), S4-T6 (gap demotion: wiring) and the live GPU overload run.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "CppUnitTest.h"
+
+#include <VP-V/core/AdmissionTable.h>
+#include <VP-V/core/OverloadOrder.h>
+#include <VP-V/core/PostPresentSpare.h>
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+using namespace VpSkeleton;
+using namespace VpSkeleton::Admission;
+
+namespace AdmissionOverloadTest
+{
+	namespace
+	{
+		void Put(AdmissionFacts& f, ProductId id, double ms, bool measured = true)
+		{
+			f.present[id] = true;
+			f.costMs[id] = ms;
+			f.measured[id] = measured;
+		}
+
+		// A ledger-shaped fact set: core P1 / P3 / P4 / P11 / P16, fill P5 / P9 / P10, costs scaled by `scale` (the pixel ratio of a sweep).
+		AdmissionFacts Facts(double hz, double renderMs, double scale)
+		{
+			AdmissionFacts f;
+			f.periodMs = 1000.0 / hz;
+			f.renderMs = renderMs;
+			Put(f, kP1HalfLuma, 0.10 * scale);
+			Put(f, kP3AnalysisField, 1.00 * scale);
+			Put(f, kP4SourceStats, 0.05 * scale);
+			Put(f, kP11RegionBlockStats, 0.30 * scale);
+			Put(f, kCodingEvidence, 0.20 * scale);
+			Put(f, kP5MonitorTiles, 0.40 * scale);
+			Put(f, kP9CameraSmoothed, 0.05 * scale);
+			Put(f, kP10GrainSplit, 1.50 * scale);
+			f.tdMinMs = 1.0 * scale;
+			f.tdWantMs = 3.0 * scale;
+			return f;
+		}
+
+		bool CoreAllAdmitted(const AdmissionFacts& f, const Result& r)
+		{
+			const ProductId core[] = { kP1HalfLuma, kP3AnalysisField, kP4SourceStats, kP11RegionBlockStats, kCodingEvidence };
+			for (ProductId id : core)
+				if (f.present[id] && !r.admitted[id]) return false;
+			return true;
+		}
+
+		int FillOn(const AdmissionFacts& f, const Result& r)
+		{
+			int n = 0;
+			for (size_t i = 0; i < kProductCount; ++i)
+				if (f.present[i] && r.cls[i] == JobClass::Fill && r.admitted[i]) ++n;
+			return n;
+		}
+
+		SlotBudget Load(double periodMs, double renderMs, double usedMs)
+		{
+			SlotBudget b = {};
+			b.periodMs = periodMs;
+			b.renderMs = renderMs;
+			b.usedMs = usedMs;
+			b.budgetMs = periodMs - renderMs - periodMs * 0.1;
+			b.measured = true;
+			return b;
+		}
+	}
+
+	TEST_CLASS(AdmissionTableTests)
+	{
+	public:
+		// S3-T1: scaling the ledger up drops fill first, then shrinks the TD slice; core is never dropped.
+		TEST_METHOD(AdmissionFollowsMeasuredCosts)
+		{
+			int lastFill = 1000;
+			double lastSlice = 1e9;
+			bool sliceShrankAfterFill = false;
+			for (double scale = 0.5; scale <= 8.0; scale *= 1.25)
+			{
+				const AdmissionFacts f = Facts(30.0, 12.0, scale);
+				const Result r = Admit(f);
+				Assert::IsTrue(CoreAllAdmitted(f, r), L"core never dropped");
+				const int fill = FillOn(f, r);
+				Assert::IsTrue(fill <= lastFill, L"fill only drops as costs rise");
+				if (r.sliceMs < lastSlice - 1e-9 && fill == 0) sliceShrankAfterFill = true;
+				Assert::IsTrue(r.sliceMs <= f.tdWantMs + 1e-9);
+				Assert::IsTrue(r.sliceMs + r.fillMs <= (std::max)(0.0, r.budgetMs - r.coreMs) + 1e-9, L"slice + fill fit the remainder");
+				lastFill = fill;
+				lastSlice = r.sliceMs;
+			}
+			Assert::IsTrue(sliceShrankAfterFill);
+		}
+
+		// S3-T2: a sweep of rates and sizes; the budget follows the one law, no NaN, no constant branch.
+		TEST_METHOD(NoLiteralRatesSweep)
+		{
+			const double rates[] = { 23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 50.0, 59.94, 60.0, 100.0, 119.88, 120.0 };
+			const double pixels[] = { 1280.0 * 720.0, 1920.0 * 1080.0, 2560.0 * 1440.0, 3840.0 * 2160.0, 7680.0 * 4320.0 };
+			for (double hz : rates)
+				for (double px : pixels)
+				{
+					const double scale = px / (1920.0 * 1080.0);
+					const AdmissionFacts f = Facts(hz, 3.0 * scale, scale);
+					const Result r = Admit(f);
+					const double period = 1000.0 / hz;
+					Assert::AreEqual((std::max)(0.0, period - f.renderMs - period * 0.1), r.budgetMs, 1e-9);
+					Assert::IsTrue(std::isfinite(r.sliceMs) && r.sliceMs >= 0.0);
+					Assert::IsTrue(CoreAllAdmitted(f, r));
+					Assert::IsFalse(r.line.empty());
+				}
+		}
+
+		// S3-T3: the fixed core set is admitted even when it alone exceeds the budget (visible; the arbiter acts).
+		TEST_METHOD(CoreFixedSetAlwaysAdmitted)
+		{
+			AdmissionFacts f = Facts(60.0, 14.0, 4.0);
+			const Result r = Admit(f);
+			Assert::IsTrue(r.coreOver);
+			Assert::IsTrue(CoreAllAdmitted(f, r));
+			Assert::AreEqual(0, FillOn(f, r));
+			Assert::AreEqual(0.0, r.sliceMs);
+			Assert::IsTrue(r.line.find("OVER BUDGET") != std::string::npos);
+		}
+
+		// S3-T4: an unmeasured optional product is not admitted and says so; unmeasured core is still admitted and named.
+		TEST_METHOD(UnmeasuredCostAdmitsNothingOptional)
+		{
+			AdmissionFacts f = Facts(24.0, 8.0, 1.0);
+			f.measured[kP5MonitorTiles] = false;
+			f.measured[kP3AnalysisField] = false;
+			const Result r = Admit(f);
+			Assert::IsFalse(r.admitted[kP5MonitorTiles]);
+			Assert::IsTrue(r.notMeasured[kP5MonitorTiles]);
+			Assert::IsTrue(r.admitted[kP3AnalysisField]);
+			Assert::AreEqual(1u, r.unmeasuredCore);
+			Assert::IsTrue(r.line.find("not measured") != std::string::npos);
+			Assert::IsTrue(r.line.find("some core not measured") != std::string::npos);
+		}
+
+		// S3-T5 (pure part): the lines per mode. Competitive = no slot work; games = no fill and no TD slice; estimates are labelled.
+		TEST_METHOD(StatusLinesPerMode)
+		{
+			AdmissionFacts f = Facts(60.0, 6.0, 1.0);
+			f.mode = LatencyMode::Competitive;
+			Result r = Admit(f);
+			Assert::AreEqual(std::string("admission (competitive): no slot work (latency 0)"), r.line);
+			for (size_t i = 0; i < kProductCount; ++i) Assert::IsFalse(r.admitted[i]);
+
+			f.mode = LatencyMode::Games;
+			r = Admit(f);
+			Assert::AreEqual(0, FillOn(f, r));
+			Assert::AreEqual(0.0, r.sliceMs);
+			Assert::IsTrue(r.line.find("(games: none)") != std::string::npos);
+			Assert::IsTrue(CoreAllAdmitted(f, r));
+
+			f.mode = LatencyMode::AvrSafe;
+			f.estimated = true;
+			r = Admit(f);
+			Assert::IsTrue(r.line.find("AVR-safe, estimated") != std::string::npos);
+			f.mode = LatencyMode::Standard;
+			const Result s = Admit(f);
+			Assert::AreEqual(s.sliceMs, r.sliceMs, L"standard and AVR-safe admit the same way");
+		}
+
+		// Q3: the TD slice comes from the measured remainder; below TD's minimum it is the reduced tier, visibly.
+		TEST_METHOD(TdSliceFromMeasuredRemainder)
+		{
+			AdmissionFacts f = Facts(30.0, 26.0, 1.0);   // remainder ~2.36 ms: below want 3, above min 1
+			Result r = Admit(f);
+			const double left = r.budgetMs - r.coreMs;
+			Assert::AreEqual((std::min)(f.tdWantMs, left), r.sliceMs, 1e-9);
+			Assert::IsFalse(r.tdReduced);
+			f.renderMs = 27.5;
+			r = Admit(f);
+			Assert::IsTrue(r.tdReduced);
+			Assert::IsTrue(r.line.find("reduced tier") != std::string::npos);
+		}
+
+		// Owner answer via lead 11 (2026-11-14): the ahead work is sized to the VRAM grant in order - fewer products early, then fewer frames
+		// ahead, the queue shortened only last and never below the MODE's own minimum queue (no 200 ms floor: coordinator 2026-11-14 ruling via
+		// lead 11, design s9 :168-176); games/competitive queues never touched; nothing evicted, every step on the line.
+		TEST_METHOD(AheadPlanFollowsTheGrantInOrder)
+		{
+			AdmissionFacts f = Facts(60.0, 6.0, 1.0);
+			f.aheadBytes[kP3AnalysisField] = 100;
+			f.aheadBytes[kP5MonitorTiles] = 50;
+			f.aheadConsumers[0] = AheadConsumer{ "TD", true, kAheadCeiling };   // OD 11-14: aheadCompute from the declared need (= the ceiling itself)
+			f.queueFrames = 16;
+			f.queueAheadFrames = 15;
+			f.queueBytesPerFrame = 10;
+			f.vramGrantBytes = 2000;
+			Result r = Admit(f);
+			Assert::IsTrue(r.admitted[kP5MonitorTiles]);
+			Assert::IsTrue(r.aheadAdmitted[kP3AnalysisField] && r.aheadAdmitted[kP5MonitorTiles]);
+			Assert::AreEqual(int(kAheadCeiling), r.aheadFrames);
+			Assert::AreEqual(uint64_t(kAheadCeiling) * (100 + 50) + 16 * 10, r.aheadNeedBytes);
+
+			f.vramGrantBytes = 1000;   // 1. the optional product moves to render time
+			r = Admit(f);
+			Assert::AreEqual(1u, r.aheadProductsDropped);
+			Assert::IsFalse(r.aheadAdmitted[kP5MonitorTiles]);
+			Assert::IsTrue(r.aheadAdmitted[kP3AnalysisField]);
+			Assert::AreEqual(int(kAheadCeiling), r.aheadFrames);
+			Assert::IsTrue(r.aheadLine.find("fewer products early") != std::string::npos);
+
+			f.vramGrantBytes = 500;    // 2. fewer frames ahead
+			r = Admit(f);
+			Assert::AreEqual(3, r.aheadFrames);
+			Assert::AreEqual(16, r.queueFrames, L"the queue is untouched while fewer frames ahead suffice");
+			Assert::IsTrue(r.aheadLine.find("fewer frames ahead") != std::string::npos);
+
+			f.vramGrantBytes = 225;    // 3. LAST: the queue, only as far as the grant needs (1 ahead x 100 + 12 x 10 = 220)
+			r = Admit(f);
+			Assert::AreEqual(1, r.aheadFrames);
+			Assert::AreEqual(12, r.queueFrames);
+			Assert::AreEqual(4, r.queueFramesDropped);
+			Assert::IsTrue(r.aheadLine.find("queue shortened") != std::string::npos);
+
+			f.vramGrantBytes = 150;    // below 200 ms at 60 Hz is allowed: 100 + 5 x 10 = 150 fits
+			r = Admit(f);
+			Assert::IsFalse(r.aheadOverGrant);
+			Assert::AreEqual(5, r.queueFrames, L"no 200 ms floor on S-C");
+
+			f.vramGrantBytes = 110;    // over at the mode's floor (DelayBudget::kMinimumDepth): nothing early, visible
+			r = Admit(f);
+			Assert::IsTrue(r.aheadOverGrant);
+			Assert::AreEqual(DelayBudget::kMinimumDepth, r.queueFrames, L"never below the mode's minimum queue");
+			Assert::IsTrue(r.aheadLine.find("limited by VRAM at the queue floor") != std::string::npos);
+			Assert::IsFalse(r.aheadAdmitted[kP3AnalysisField]);
+			Assert::IsTrue(r.admitted[kP3AnalysisField], L"core still admitted: it fills at its own render (never evicted)");
+			Assert::IsTrue(r.aheadLine.find("ahead work at render") != std::string::npos);
+
+			f.mode = LatencyMode::AvrSafe;   // the 200 ms AVR-safe tier is a CEILING: the plan only shortens; its S-C floor is kMinimumDepth
+			const int avrQueue = int(200.0 / f.periodMs + 1e-9);   // the tier's queue (DelayBudget owns it); derived from the measured period
+			f.queueFrames = avrQueue;
+			f.queueAheadFrames = avrQueue - 1;
+			f.vramGrantBytes = 2000;
+			r = Admit(f);
+			Assert::AreEqual(avrQueue, r.queueFrames, L"AVR-safe: the plan never lengthens the queue past the 200 ms tier");
+			Assert::IsTrue(r.queueFrames * f.periodMs <= 200.0 + 1e-9);
+			f.vramGrantBytes = 110;
+			r = Admit(f);
+			Assert::AreEqual(DelayBudget::kMinimumDepth, r.queueFrames, L"AVR-safe: S-C floor = the ladder floor");
+			Assert::IsTrue(r.queueFrames <= avrQueue);
+
+			f.mode = LatencyMode::Games;
+			f.queueFrames = 1;
+			r = Admit(f);
+			Assert::AreEqual(0, r.aheadFrames, L"games: no look-ahead work");
+			Assert::AreEqual(1, r.queueFrames, L"games: S-C is a no-op, never a raise");
+			Assert::AreEqual(0, r.queueFramesDropped);
+
+			f.mode = LatencyMode::Competitive;
+			f.queueFrames = 0;
+			r = Admit(f);
+			Assert::AreEqual(0, r.queueFrames, L"competitive: no queueing added");
+
+			f.mode = LatencyMode::Standard;   // the ahead ceiling binds visibly (G7; OD 11-14 kAheadCeiling replaces kMaxLead 13)
+			f.queueFrames = 16;
+			f.vramGrantBytes = 2000;
+			f.aheadConsumers[0].need = kAheadCeiling + 3;
+			r = Admit(f);
+			Assert::AreEqual(int(kAheadCeiling), r.aheadFrames);
+			Assert::IsTrue(r.aheadBound == AheadBound::Ceiling);
+			Assert::IsTrue(r.aheadComputeLine.find("ceiling " + std::to_string(kAheadCeiling)) != std::string::npos);
+		}
+
+		// OD 11-14 (lead10/design-queue-keyed-products.md s10): aheadCompute = min(max over ACTIVE consumers of the declared need,
+		// kAheadCeiling, queue frames ahead); 0 with no active consumer; a ceiling, not a target (the budget may plan lower); the binding
+		// consumer and the bound (ceiling | budget | queue) are on the Ctrl+Alt+D line, and on Ctrl+I / Config status when ceiling or budget bind.
+		TEST_METHOD(AheadComputeIsTheLargestActiveNeedUnderTheCeiling)
+		{
+			AdmissionFacts f = Facts(60.0, 6.0, 1.0);
+			f.aheadBytes[kP3AnalysisField] = 100;
+			f.queueFrames = 16;
+			f.queueAheadFrames = 15;
+			f.queueBytesPerFrame = 10;
+			f.vramGrantBytes = 100000;
+
+			Result r = Admit(f);   // no consumer at all: nothing ahead
+			Assert::AreEqual(0, r.aheadFrames);
+			Assert::IsTrue(r.aheadBound == AheadBound::NoConsumer);
+			Assert::AreEqual(std::string("ahead compute 0 (no active consumer)"), r.aheadComputeLine);
+
+			f.aheadConsumers[0] = AheadConsumer{ "motion", true, 4 };
+			f.aheadConsumers[1] = AheadConsumer{ "TD", true, 5 };
+			f.aheadConsumers[2] = AheadConsumer{ "idle", false, kAheadCeiling };   // inactive: ignored
+			r = Admit(f);
+			Assert::AreEqual(5, r.aheadFrames, L"the max of the ACTIVE declared needs");
+			Assert::AreEqual(5, r.aheadComputeLimit);
+			Assert::AreEqual(std::string("ahead compute 5 (by TD)"), r.aheadComputeLine);
+			Assert::IsFalse(r.aheadShortNotice, L"consumer-bound: Ctrl+Alt+D only");
+			Assert::IsFalse(r.aheadCeilingInfo);
+
+			f.aheadConsumers[1].active = false;
+			f.aheadConsumers[0].active = false;
+			r = Admit(f);
+			Assert::AreEqual(0, r.aheadFrames, L"no ACTIVE consumer gives 0");
+
+			f.aheadConsumers[0] = AheadConsumer{ "TD", true, kAheadCeiling + 3 };
+			r = Admit(f);
+			Assert::AreEqual(int(kAheadCeiling), r.aheadFrames, L"a request above the ceiling gives the ceiling");
+			Assert::AreEqual("ahead compute " + std::to_string(kAheadCeiling) + " (by TD; ceiling " + std::to_string(kAheadCeiling) + ")", r.aheadComputeLine);
+			Assert::IsTrue(r.aheadCeilingInfo, L"held at the owner's cap: Ctrl+I info line");
+			Assert::IsFalse(r.aheadShortNotice, L"the cap is the designed state, not a downgrade (lead 12 R3)");
+
+			f.aheadConsumers[0].need = 4;
+			f.queueAheadFrames = 3;
+			r = Admit(f);
+			Assert::AreEqual(3, r.aheadFrames, L"never more than the frames queued ahead");
+			Assert::AreEqual(std::string("ahead compute 3 (by TD; queue)"), r.aheadComputeLine);
+			Assert::IsTrue(r.aheadShortNotice, L"less than asked within the cap: visible notice");
+
+			f.queueAheadFrames = 15;
+			f.vramGrantBytes = 100 * 2 + 16 * 10;   // the budget plans lower than the need (S-B): 2 frames
+			r = Admit(f);
+			Assert::AreEqual(4, r.aheadComputeLimit);
+			Assert::AreEqual(2, r.aheadFrames, L"the ceiling / the need is an upper bound, not a target");
+			Assert::AreEqual(std::string("ahead compute 2 (by TD; budget)"), r.aheadComputeLine);
+			Assert::IsTrue(r.aheadShortNotice);
+
+			f.mode = LatencyMode::Games;
+			f.queueFrames = 1;
+			f.queueAheadFrames = 0;
+			r = Admit(f);
+			Assert::AreEqual(0, r.aheadFrames);
+			Assert::AreEqual(std::string("ahead compute 0 (by TD; games: backward-only)"), r.aheadComputeLine);
+		}
+
+		TEST_METHOD(CostMarksFollowControlConfigRule4)
+		{
+			Assert::AreEqual(std::string(""), std::string(CostMark(1.0, false)));
+			Assert::AreEqual(std::string("+"), std::string(CostMark(0.4, true)));
+			Assert::AreEqual(std::string("++"), std::string(CostMark(1.5, true)));
+			Assert::AreEqual(std::string("+++"), std::string(CostMark(2.5, true)));
+		}
+	};
+
+	TEST_CLASS(OverloadOrderTests)
+	{
+	public:
+		// S4-T1: under sustained overload the steps come in the fixed order (TD before extras) across a rate x size x profile matrix.
+		TEST_METHOD(OrderHoldsAcrossMatrix)
+		{
+			const double rates[] = { 24.0, 25.0, 30.0, 50.0, 60.0 };
+			const double sizes[] = { 1.0, 4.0 };
+			const uint8_t tiers[] = { 0, 2 };
+			for (double hz : rates)
+				for (double sz : sizes)
+					for (uint8_t tier : tiers)
+					{
+						OverloadArbiter a;
+						const double period = 1000.0 / hz;
+						std::vector<OverloadStep> seen;
+						int tdSteps = 0;
+						uint8_t lastTier = tier;
+						for (double t = 0.0; t <= 20000.0; t += period)
+						{
+							const OverloadState s = a.Step(t, Load(period, 0.7 * period * sz / sz, 0.4 * period), true, tier);
+							if (seen.empty() || seen.back() != s.step) seen.push_back(s.step);
+							if (s.tdTier < lastTier) ++tdSteps;
+							lastTier = s.tdTier;
+						}
+						for (size_t i = 1; i < seen.size(); ++i)
+							Assert::IsTrue(uint8_t(seen[i]) > uint8_t(seen[i - 1]), L"never out of order under sustained overload");
+						Assert::IsTrue(seen.back() == OverloadStep::FeatureOff);
+						const bool hasTd = std::find(seen.begin(), seen.end(), OverloadStep::TdStepDown) != seen.end();
+						Assert::AreEqual(tier > 0, hasTd, L"the TD stage applies only when TD runs");
+						Assert::AreEqual(int(tier), tdSteps, L"TD down one tier per stage to its lowest");
+					}
+		}
+
+		// S4-T2 (CPU part): the slot never ends after the next vsync when costs are measured: used <= budget on every frame.
+		TEST_METHOD(SlotNeverOverrunsTheBudgetWhenMeasured)
+		{
+			const double rates[] = { 24.0, 30.0, 50.0, 60.0 };
+			for (double hz : rates)
+			{
+				const double period = 1000.0 / hz;
+				RenderBudget rb;
+				SpareHost host;
+				FunctionSpareWork core(kP3AnalysisField, SpareClass::Core, 1), fill(kP5MonitorTiles, SpareClass::Fill, 2);
+				const double coreMs = 0.2 * period, fillMs = 0.3 * period;
+				core.hasWork = [] { return true; };
+				fill.hasWork = [] { return true; };
+				core.run = [&](uint32_t) { return coreMs; };
+				fill.run = [&](uint32_t) { return fillMs; };
+				host.Slot().Register(&core);
+				host.Slot().Register(&fill);
+				int presents = 0;
+				for (uint64_t seq = 1; seq <= 200; ++seq)
+				{
+					const double render = (seq % 7 == 0 ? 0.6 : 0.45) * period;
+					rb.Note(render);
+					host.NotePresented(seq, false);
+					host.SetBudget(rb.BudgetMs(hz));
+					const SpareReport r = host.Fire(SpareTrigger::PostPresentNoExtras);
+					++presents;
+					if (seq > 3)
+						Assert::IsTrue(r.usedMs <= r.budgetMs + 1e-9, L"slot work ends before the next vsync's margin");
+				}
+				Assert::AreEqual(200, presents, L"one present per frame: the slot never skips or repeats one");
+			}
+		}
+
+		// S4-T3: one controller per signal: the extras gate is a function of the arbiter's state only.
+		TEST_METHOD(OneControllerPerSignal)
+		{
+			OverloadState s = {};
+			const OverloadStep steps[] = { OverloadStep::None, OverloadStep::FillOff, OverloadStep::TdStepDown, OverloadStep::ExtrasStepDown,
+				OverloadStep::CoreDeferred, OverloadStep::FeatureOff };
+			for (OverloadStep st : steps)
+			{
+				s.step = st;
+				Assert::AreEqual(uint8_t(st) < uint8_t(OverloadStep::ExtrasStepDown), ExtrasAllowed(s));
+				Assert::AreEqual(st == OverloadStep::None, FillAllowed(s));
+			}
+		}
+
+		// S4-T4: down after 2 s over, up after 5 s under u - 0.10; the band in between holds and restarts both timers.
+		TEST_METHOD(HysteresisTimes)
+		{
+			OverloadArbiter a;
+			const double p = 40.0;
+			const SlotBudget over = Load(p, 30.0, 10.0), under = Load(p, 20.0, 5.0), band = Load(p, 30.0, 4.0);
+			Assert::IsTrue(a.Step(0.0, over, false, 0).step == OverloadStep::None);
+			Assert::IsTrue(a.Step(1999.0, over, false, 0).step == OverloadStep::None);
+			Assert::IsTrue(a.Step(2000.0, over, false, 0).step == OverloadStep::FillOff);
+			Assert::IsTrue(a.Step(2100.0, band, false, 0).step == OverloadStep::FillOff, L"u in [0.9, 1]: hold");
+			Assert::IsTrue(a.Step(3000.0, under, false, 0).step == OverloadStep::FillOff);
+			Assert::IsTrue(a.Step(7999.0, under, false, 0).step == OverloadStep::FillOff);
+			Assert::IsTrue(a.Step(8000.0, under, false, 0).step == OverloadStep::None);
+			Assert::AreEqual(1ull, a.StepsDown());
+			Assert::AreEqual(1ull, a.StepsUp());
+			// unmeasured load never claims an overload
+			SlotBudget none = over;
+			none.measured = false;
+			OverloadArbiter b;
+			Assert::IsTrue(b.Step(0.0, none, true, 2).step == OverloadStep::None);
+			Assert::IsTrue(b.Step(10000.0, none, true, 2).step == OverloadStep::None);
+		}
+
+		// S4-T5 (pure part): every state has its own plain line.
+		TEST_METHOD(EveryStepVisible)
+		{
+			std::set<std::string> lines;
+			for (int i = 0; i <= int(OverloadStep::FeatureOff); ++i)
+			{
+				const std::string l = OverloadStepLine(OverloadStep(i));
+				Assert::IsTrue(l.find("overload: ") == 0);
+				Assert::IsTrue(l.find('?') == std::string::npos);
+				lines.insert(l);
+			}
+			Assert::AreEqual(size_t(6), lines.size());
+			OverloadArbiter a;
+			Assert::IsNotNull(a.State().line);
+		}
+
+		// Lead 13 ruling (2026-11-14): FillOff is the optional fills' step (the grain split included while it is optional fill) and it is
+		// VISIBLE by name: the Ctrl+I line names each fill turned off, and the one-time notice fires once per engagement.
+		TEST_METHOD(FillOffNamesEachFillAndNoticesOnce)
+		{
+			const double period = 1000.0 / 60.0;
+			OverloadArbiter a;
+			const char* fills[] = { "grain split (shared)", "monitor tiles" };
+			a.SetOptionalFills(fills, 2);
+			std::string notice;
+			Assert::IsFalse(a.TakeFillNotice(&notice), L"no notice without overload");
+			Assert::IsTrue(a.FillLine().empty());
+
+			const SlotBudget over = Load(period, 0.7 * period, 0.4 * period);
+			double t = 0.0;
+			for (; a.State().step == OverloadStep::None && t <= 5000.0; t += period) a.Step(t, over, false, 0);
+			Assert::IsTrue(a.State().step == OverloadStep::FillOff);
+			const std::string line = a.State().line;
+			Assert::AreEqual(std::string("overload: optional fill off: grain split (shared), monitor tiles"), line);
+			Assert::IsTrue(a.TakeFillNotice(&notice), L"the one-time notice fires on FillOff");
+			Assert::AreEqual(std::string("optional fill off: grain split (shared), monitor tiles"), notice);
+			Assert::IsFalse(a.TakeFillNotice(&notice), L"once per engagement");
+
+			for (; a.State().step == OverloadStep::FillOff && t <= 20000.0; t += period) a.Step(t, over, false, 0);
+			Assert::IsTrue(uint8_t(a.State().step) > uint8_t(OverloadStep::FillOff));
+			Assert::IsTrue(a.FillLine().find("grain split (shared)") != std::string::npos, L"deeper stages keep the fills-off list");
+
+			const SlotBudget none = Load(period, 0.2 * period, 0.0);
+			for (; a.State().step != OverloadStep::None && t <= 200000.0; t += period) a.Step(t, none, false, 0);
+			Assert::IsTrue(a.State().step == OverloadStep::None);
+			Assert::IsTrue(a.FillLine().empty());
+			for (; a.State().step == OverloadStep::None && t <= 210000.0; t += period) a.Step(t, over, false, 0);
+			Assert::IsTrue(a.TakeFillNotice(&notice), L"re-armed for a new engagement");
+		}
+
+		// Recovery returns in reverse order, TD tiers one per stage; the extras stage is left when extras stop.
+		TEST_METHOD(RecoveryIsReverseOrder)
+		{
+			OverloadArbiter a;
+			const double p = 40.0;
+			const SlotBudget over = Load(p, 30.0, 10.0), under = Load(p, 10.0, 2.0);
+			double t = 0.0;
+			for (; t <= 12000.0; t += 100.0) a.Step(t, over, true, 2);
+			Assert::IsTrue(a.State().step == OverloadStep::FeatureOff);
+			std::vector<OverloadStep> back;
+			for (double u = t; u <= t + 60000.0; u += 100.0)
+			{
+				const OverloadState s = a.Step(u, under, true, 2);
+				if (back.empty() || back.back() != s.step) back.push_back(s.step);
+			}
+			for (size_t i = 1; i < back.size(); ++i) Assert::IsTrue(uint8_t(back[i]) < uint8_t(back[i - 1]));
+			Assert::IsTrue(back.back() == OverloadStep::None);
+			Assert::AreEqual(uint8_t(2), a.State().tdTier, L"TD back at its full tier");
+		}
+	};
+}
