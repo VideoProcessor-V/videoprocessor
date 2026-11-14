@@ -477,13 +477,9 @@ namespace SkeletonModuleTestsNs
 			work.run = [&](uint32_t) -> double { ranKeys.push_back(spare->Key()); return 0.5; };
 			spare->Slot().Register(&work);
 			spare->SetBudget(8.0);
-			// PRE-C2 fixture (WAIVER-PREC2-S0-FIXTURE): the budget feed never guesses (SlotBudgetFeed.h: no render sample = budget 0 = NoBudget), so the
-			// module gets two real frames first (a measured period and a render-only time > 0 on its clock) and every present is a rendered frame.
-			rig.Frame(1);
-			rig.Frame(2);
 			const auto present = [&](int64_t seq, RE::AfterPresentKind kind, bool repeat) {
 				RE::FrameContext c; c.host = rig.Host(); c.seq = seq; c.phase = RE::FramePhase::AfterPresent;
-				RE::PresentContext pc; pc.kind = kind; pc.cadenceRepeat = repeat; pc.rendered = true;
+				RE::PresentContext pc; pc.kind = kind; pc.cadenceRepeat = repeat;
 				rig.sk.OnAfterPresent(c, pc);
 				return spare->LastReport();
 			};
