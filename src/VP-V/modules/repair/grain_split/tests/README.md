@@ -19,3 +19,4 @@ classification from the v3 split against the v2 split agrees on >= 99.5 % of blo
 TD will read the split later; re-check at the TD build).
 `tests/GrainSplitV3CostBench.cpp` (category GpuHardware, logs only): per-pass pl_timer mean / p95 and total mean / p95 / max of the lane
 kernel at 1080p and 2160p (Compact and Full, 20 warm-up + 120 timed frames) plus the dispatcher's live-form wall time.
+`tests/GrainSplitP10SpeedS0.cpp` (P10-SPEED S0, no product change): `P10SpeedHardwareV5Pins` pins the NVIDIA hardware hashes of the V5 cases, asserted only when the DXGI driver version equals the pinned one (else logs); `P10SpeedHalfAnomaly` (GpuHardware, logs) times HALF three times back to back after an untimed dummy pass; `P10SpeedDownLiteralTaps` (GpuHardware) times DOWN with function-array weights against generated literal taps and asserts bit equality.
