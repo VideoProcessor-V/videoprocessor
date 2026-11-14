@@ -389,3 +389,15 @@ Doc 91 D: one motion source, no private motion code in a consumer. The output si
 - **Engine absent / not serving** (vector_demand off, no matcher, no patch, no next frame): step 4, the sigma-delta's own search, i.e. the previous behaviour (rule 25 addendum 2), named by the reason.
 - **DEVIATION (accepted by lead 4)**: the search runs INSIDE the ONE sigma-delta `pl_hook`, named by the plain comment line `// VP_INCLUDE motion.output_domain_search`, not as a second hook. libplacebo keeps SAVEd pass textures and `//!TEXTURE` storage per parsed shader (fork `custom_mpv.c` `struct hook_priv` :920-940; `pl_mpv_user_shader_set_texture` :1737 swaps only SAMPLED textures), so a separately parsed search could not hand MV / LUMAQ / LUMAC to the quantiser nor keep LQPREV / MVPREV across refreshes. `output.dither` `VpShaderInclude.h` expands the line before templates and parsing.
 - Settings: none new (`dither_vectors` auto | own, owned by `output.dither`).
+
+## Composed vectors (ENGINE-COMPOSED-VECTORS, OD 11-14)
+
+`composed/ComposedVectors.h` + `composed/ComposedVectorPlan.h`: the shared per-pixel composed vectors of frame t to t-k (back) and t+k (ahead),
+chained from the engine's ADJACENT pairs (`d_k(p) = d_{k-1}(p) + V(p + d_{k-1}(p))`, bilinear per pixel) with a trust (pair CellTrust x landing
+consistency FallOff) and an uncertainty in px (the TemporalDetail rule, `repair/temporal_detail/TemporalDetailModel.h`). Readers: P10g grain level and
+TemporalDetail (owner 2026-11-14, option B weak texture: ONE shared neighbour-warp product, current frame excluded). Pairs and trust come only through
+`IPairSource` (shared P2 / CellTrust memo, MotionValidity epochs; the adapter mirrors `SharedMotionSource`); no matcher, no private trust map (rules 21, N1).
+Depth: 8 back + 4 ahead, low latency 10 + 0; ahead = max active reader need capped by `VpSkeleton::kAheadCeiling` and the queue; every cap is visible
+(`Plan::note`, `Product::CurrentStatus`). Provenance: lead12\proof-weaktex-BC.md s11; register row ENGINE-COMPOSED-VECTORS. Module-local product (not a
+`ProductId`: the pinned product count stays; proposed patch is in the lane report). CPU reference; GPU form = register row ECV-GPU-FORM (trigger S-3c T3).
+Tests: `tests/ComposedVectorsTests.cpp`.
