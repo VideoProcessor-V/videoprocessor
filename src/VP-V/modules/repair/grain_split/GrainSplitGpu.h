@@ -259,5 +259,7 @@ namespace GrainSplit
 		// skipped), in that order. A test pins it: any intended change of the law bumps GrainSplit::kUnitVersion AND this pin
 		// (v3: WAIVER-P10V3-01 replaced the pre-SA2 v2 pin).
 		uint64_t FullShaderFingerprint();
+		// The STATS G1 tap text (refs/P10-SPEED C1/C3) for a Gaussian sigma (a test pins it against the law's weights).
+		std::string StatsTapsGlsl(double sigma);
 	}
 }

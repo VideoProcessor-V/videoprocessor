@@ -514,6 +514,11 @@ if (p.x < GS_W && p.y < GS_H) {
 		}
 		}
 
+		std::string StatsTapsGlsl(double sigma)
+		{
+			return Taps1Glsl(GaussRadius(sigma), [&](int k) { return GaussWeight(k, sigma); });
+		}
+
 		uint64_t FullShaderFingerprint()
 		{
 			uint64_t h = 14695981039346656037ull;
