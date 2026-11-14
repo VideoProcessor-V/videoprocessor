@@ -316,6 +316,9 @@ TEST_CLASS(GrainSplitP10SpeedS0)
 {
 public:
 	// Hardware pins of the V5 cases (recorded from the 6aa5448cd hardware run, build-queue log 20261114-180611-L-B2-hw2-test.log).
+	BEGIN_TEST_METHOD_ATTRIBUTE(P10SpeedHardwareV5Pins)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
 	TEST_METHOD(P10SpeedHardwareV5Pins)
 	{
 		using namespace GrainSplitP10SpeedS0Ns;
@@ -368,6 +371,38 @@ public:
 		}
 		if (match)
 			Assert::IsTrue(all, L"hardware output is bit-identical to the recorded hardware hashes on the pinned driver");
+	}
+
+	// The generated STATS taps (unit 6) against the law's own weights at the 1080p and 4K scales: the same %.9g literals, the
+	// terms in k order (g1_row: one line per tap; g1_col: for each of the four output rows the literals ascend in k).
+	TEST_METHOD(P10SpeedStatsTapTextIsTheLaw)
+	{
+		const GrainSplit::Params prm;
+		for (double scale : { 1.0, 2.0 })
+		{
+			const double sigma = prm.sigmaFine * scale;
+			const int r = GrainSplit::Gpu::GaussRadius(sigma);
+			const std::string t = GrainSplit::Gpu::StatsTapsGlsl(sigma);
+			std::string row = "float g1_row(int o)\n{\n    float acc = 0.0;\n";
+			for (int j = 0; j <= 2 * r; ++j)
+				row += "    acc += " + VpvGpu::Num(GrainSplit::Gpu::GaussWeight(j - r, sigma)) + " * s_u[o + " + std::to_string(j) + "];\n";
+			row += "    return acc;\n}\n";
+			Assert::IsTrue(t.compare(0, row.size(), row) == 0, L"g1_row is the literal taps of the law, in k order");
+			const size_t col = t.find("vec4 g1_col(int o)");
+			Assert::IsTrue(col != std::string::npos);
+			const char* const comp[4] = { "x", "y", "z", "w" };
+			for (int j = 0; j < 4; ++j)
+			{
+				std::string want;
+				for (int k = -r; k <= r; ++k)
+					want += std::string("    a.") + comp[j] + " += " + VpvGpu::Num(GrainSplit::Gpu::GaussWeight(k, sigma)) + " * v;\n";
+				std::string got;
+				const std::string key = std::string("    a.") + comp[j] + " += ";
+				for (size_t at = t.find(key, col); at != std::string::npos; at = t.find(key, at + 1))
+					got += t.substr(at, t.find('\n', at) - at + 1);
+				Assert::AreEqual(want, got, L"g1_col: the four-row taps, each output in k order");
+			}
+		}
 	}
 
 	BEGIN_TEST_METHOD_ATTRIBUTE(P10SpeedHalfAnomaly)
