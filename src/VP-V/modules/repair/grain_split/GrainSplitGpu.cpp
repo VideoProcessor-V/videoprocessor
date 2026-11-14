@@ -514,11 +514,6 @@ if (p.x < GS_W && p.y < GS_H) {
 		}
 		}
 
-		std::string StatsTapsGlsl(double sigma)
-		{
-			return Taps1Glsl(GaussRadius(sigma), [&](int k) { return GaussWeight(k, sigma); });
-		}
-
 		uint64_t FullShaderFingerprint()
 		{
 			uint64_t h = 14695981039346656037ull;
@@ -639,6 +634,11 @@ if (p.x < GS_W && p.y < GS_H) {
 					Num(1.0 / codeUnit) + "; }\n";
 				return t;
 			}
+		}
+
+		std::string StatsTapsGlsl(double sigma)
+		{
+			return Taps1Glsl(GaussRadius(sigma), [&](int k) { return GaussWeight(k, sigma); });
 		}
 
 		bool Splitter::Step(pl_gpu gpu, pl_dispatch dispatch, pl_tex plane, int component, double codeUnit, double scale, int B, const Params& params,
