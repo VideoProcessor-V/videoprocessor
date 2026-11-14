@@ -7408,6 +7408,48 @@ namespace Tests
 			Assert::AreEqual(expectedPositive, positiveLegs, L"every non-repeat-served film-like rate reached the positive starter leg");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(ThirtyPDejudderStarterPresentsFrames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ThirtyPDejudderStarterPresentsFrames)
+		{
+			const HarnessScope harnessScope;
+			// D-30P-DEJUDDER-STALL (102b; HF 2026-11-14 07:31): a 30p source with the de-judder starter (dejudder_strength) on a
+			// display that is an integer multiple of the source rate must still present frames. The rate is the source's own and the
+			// display is the machine's (never a fixed 60 Hz: HarnessMonitorHz). New test only; the existing legs are unchanged.
+			if (!RequireHardwareOrSkip("ThirtyPDejudderStarterPresentsFrames")) return;
+			if (VectorTestSkip("ThirtyPDejudderStarterPresentsFrames")) return;
+			FramePlan plan;
+			plan.rateNumerator = 30000;
+			plan.rateDenominator = 1001;
+			plan.step = [](int n) { FrameStep f; f.content = n; return f; };
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, "deband_vp: on
+dejudder_strength: 0.25
+", false, &plan);
+			// The whole run's presentation-relevant lines (the 25-line Tail is too short to show why nothing presented).
+			std::string why;
+			int kept = 0;
+			for (const std::string& line : r.log)
+			{
+				if (kept >= 60) break;
+				if (line.find("render_failed") != std::string::npos || line.find("Present failed") != std::string::npos ||
+					line.find("Render-ahead") != std::string::npos || line.find("De-judder") != std::string::npos ||
+					line.find("Motion ahead") != std::string::npos || line.find("consecutive") != std::string::npos)
+				{
+					why += line.substr(0, 300) + "
+";
+					++kept;
+				}
+			}
+			const double ratio = HarnessMonitorHz() / (30000.0 / 1001.0);
+			Logger::WriteMessage(("30p starter: display/source ratio " + std::to_string(ratio) + "
+" + why).c_str());
+			Assert::IsTrue(r.presented, (L"30p + de-judder starter: frames presented
+" + HarnessWide(why.c_str()) + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("Alpha dropped frame: reason=render_failed"), (L"30p + de-judder starter: no render_failed drops
+" + r.Tail()).c_str());
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(VectorEngineGamesDepthOneEngagesAtOneAhead)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
