@@ -389,3 +389,11 @@ Doc 91 D: one motion source, no private motion code in a consumer. The output si
 - **Engine absent / not serving** (vector_demand off, no matcher, no patch, no next frame): step 4, the sigma-delta's own search, i.e. the previous behaviour (rule 25 addendum 2), named by the reason.
 - **DEVIATION (accepted by lead 4)**: the search runs INSIDE the ONE sigma-delta `pl_hook`, named by the plain comment line `// VP_INCLUDE motion.output_domain_search`, not as a second hook. libplacebo keeps SAVEd pass textures and `//!TEXTURE` storage per parsed shader (fork `custom_mpv.c` `struct hook_priv` :920-940; `pl_mpv_user_shader_set_texture` :1737 swaps only SAMPLED textures), so a separately parsed search could not hand MV / LUMAQ / LUMAC to the quantiser nor keep LQPREV / MVPREV across refreshes. `output.dither` `VpShaderInclude.h` expands the line before templates and parsing.
 - Settings: none new (`dither_vectors` auto | own, owned by `output.dither`).
+
+## FlowOf lease window (QKP slice E, design-queue-keyed-products s9.3)
+
+`VectorEngine::FlowOf` keeps a map of leases keyed (from, to, scale), not one. The bound is the host's derived queue window
+(`SetQueueWindowBoard`; core/QueueWindow.h): a lease whose frame is older than current - back leaves, never because a newer pair was
+asked. A pair no longer in the P2 slot drops its lease (a lease never extends P2 retention); a vectors-valid or board epoch move drops
+all. A view is valid until its pair leaves the window or an invalidation. Shown by `LeaseWindowLine()`: "vector lease window not fed" (no
+board: today's single lease) or "vector lease window capped by the P2 ring: behind 3 / ahead 13" (102b VE-P2-RETENTION, owner L-B4).
