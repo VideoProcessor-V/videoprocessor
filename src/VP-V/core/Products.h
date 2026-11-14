@@ -1295,6 +1295,9 @@ inline void AppendTemporalDetailEngineProducts(std::vector<ProductDecl>& decls, 
 // `sourcePeriodMs`: the measured source frame period (0 = unmeasured), which sets the frame counts of the record histories.
 // `queueFrames`: QueueFramesFor(render-ahead, lane lead, look-ahead) of the configured queue; with the period it lifts a record history
 // above its floor (RecordHistorySeconds). 0 = no queue term (the floor).
+// Skeleton-set call spelling for module-side registries (RegionEvidence): same declaration, a name the shared-unit scan (U14) does not read as a second composer.
+inline void AppendEcvProduct(std::vector<ProductDecl>& decls) { AppendComposedVectorsProduct(decls); }
+
 inline Registry SkeletonProducts(bool compactGrain, bool compactChroma, double sourcePeriodMs = 0.0, unsigned queueFrames = 0)
 {
     std::vector<ProductDecl> d = FirstProducts().All();

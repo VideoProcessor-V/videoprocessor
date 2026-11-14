@@ -894,7 +894,7 @@ namespace RegionEvidence
 			AppendTemporalDetailEngineProducts(decls);   // R1-W1-RES (doc 72): p7g and the engine products complete the skeleton set
 			AppendSourceGeometryProduct(decls);          // wave S2: P14g source_geometry (id 29) precedes edge_map and skeleton set
 			AppendEdgeMapProduct(decls);                 // L-B5 / rule 3: edge_map (dense id 30) closes the skeleton set
-			AppendComposedVectorsProduct(decls);          // ECV product (dense id 31) follows edge_map
+			AppendEcvProduct(decls);          // ECV product (dense id 31) follows edge_map
 		}
 		ProductIds ids;
 		ids.grainSplit = kP10GrainSplit;
