@@ -50,7 +50,7 @@
 #include <utility>
 #include <vector>
 
-#include <VP-V/modules/motion/estimation/composed/ComposedVectors.h>
+#include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 
 namespace GrainLevel
@@ -211,7 +211,8 @@ namespace GrainLevel
 	// The production warp (R14-95): the reference plane resampled at each pixel's landing from the ECV plane (VpComposed::Plane::Warp, the ONE shared
 	// vector sampler) with the ONE shared bicubic. valid[i] = 1 where the chain is alive, the landing is in the frame and the 16-tap footprint fits.
 	// WarpBicubic above (a private BlockField) stays only as the CPU test stand-in until the consumer reads ECV planes.
-	inline Warped WarpFromComposed(const Plane& ref, const VpComposed::Plane& ecv, int w, int h)
+	template <class EcvPlane>   // VpComposed::Plane (the caller includes the product header; this unit only needs the sampler)
+	inline Warped WarpFromComposed(const Plane& ref, const EcvPlane& ecv, int w, int h)
 	{
 		Warped o;
 		o.v = Plane(w, h, 0.0);
