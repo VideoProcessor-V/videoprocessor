@@ -93,6 +93,7 @@ constexpr uint32_t kExpectedCodingEvidenceUnit = 1;
 constexpr uint32_t kExpectedQualityPatternUnit = 1;
 constexpr uint32_t kExpectedFieldRefineUnit = 1;
 constexpr uint32_t kExpectedTdMapsViewUnit = 1;
+constexpr uint32_t kExpectedComposedVectorsUnit = 1;   // ECV: motion/estimation/composed (ComposedVectors.h)
 
 // Doc 83 MV4: SERVICE products. The long-pair field is not a per-frame ring product (its pair distance is the measured GOP length and the
 // service is asynchronous), so it has no id in the per-frame registry (adding one would move kSkeletonProductEnd and the live-fill owner
@@ -158,6 +159,8 @@ inline const std::vector<ProductRow>& ProductRows()
         // Wave S2: P14g source_geometry is HELD STATE like P14: the source-resolution side (single writer) publishes it on each evaluation, no lane
         // producer, no live fill; its readers take the latest sealed record (lag 1) and fall back visibly when it is absent or stale.
         { kSourceGeometry, "input/source_analysis/identity", kExpectedSourceGeometryUnit, "" },
+        // ECV: lane product of the vector engine's unit; the per-offset planes are made by VpComposed::Product on a consumer's demand (get-or-compute).
+        { kComposedVectors, "motion/estimation/composed", kExpectedComposedVectorsUnit, "reserved (VpComposed::Product; adapter + producer: the grain-level / TD lanes)" },
     };
     return rows;
 }
@@ -347,6 +350,22 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
             row.kind = own;
             row.fallbackId = "product.camera";
             row.family = "camera guidance";
+            r.push_back(row);
+        }
+        // ECV (OD 11-14): the composed per-pixel vectors have two readers, P10g's multi-frame grain level and TemporalDetail's neighbour warp; this one
+        // row is the live-fill owner (a reader row of its own per lane lands with that lane). Refusal: the readers run their single-frame form (visible).
+        {
+            ConsumerRow row;
+            row.decl.id = uint16_t(CameraLink::kCameraConsumerIdBase + 0x41);
+            row.decl.name = "composed vectors (grain level / neighbour warp)";
+            AddConsume(row.decl, kComposedVectors);
+            row.decl.hasReducedMode = true;
+            row.module = "VP-V/modules/motion/estimation/composed";
+            row.unit = PathwayUnit::Motion;
+            row.order = 25;
+            row.kind = own;
+            row.fallbackId = "product.composed_vectors";
+            row.family = "composed vectors";
             r.push_back(row);
         }
         // The consumers' READ PATHS of the temporal-detail engine's products (doc 72 section 3). Each reads what it will use when the
