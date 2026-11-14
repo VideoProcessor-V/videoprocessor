@@ -249,10 +249,11 @@ namespace MotionAhead
 		size_t PendingCapacity() const { return maxPendingJobs.load(std::memory_order_acquire); }
 		// general_rate_fixes for the engine's global vote range (FlowVoteRange).
 		void SetGeneralRates(bool on) { generalRates.store(on, std::memory_order_release); }
-		// Camfix R1 (doc 103 s2: NVOF temporal-hint drift): the engine's temporal hints between consecutive pairs. On by
-		// default (unchanged); off = every pair runs with disableTemporalHints (NvOpticalFlow::Engine::Run continuous = false).
-		// A diagnostic switch for tests and A/B runs; the environment variable VP_NVOF_TEMPORAL_HINTS=0 turns it off at
-		// construction (no configuration key; a default change is an owner decision).
+		// Camfix R1 (doc 103 s2: NVOF temporal-hint drift): the engine's temporal hints between consecutive pairs. OFF by
+		// default (doc 91 04:52, OD 630(4): hints stay off until the camera acceptance run passes; shown as the "nvof temporal hints"
+		// fallback entry); off = every pair runs with disableTemporalHints (NvOpticalFlow::Engine::Run continuous = false).
+		// A diagnostic switch for tests and A/B runs; the environment variable VP_NVOF_TEMPORAL_HINTS=1 turns it on (0 = off, the
+		// default) at construction (no configuration key; flipping the default on is the acceptance run's decision).
 		void SetTemporalHints(bool on) { temporalHints.store(on, std::memory_order_release); }
 		bool TemporalHints() const { return temporalHints.load(std::memory_order_acquire); }
 
@@ -367,7 +368,7 @@ namespace MotionAhead
 			maxPendingJobs.store(PendingJobsFor(d > l ? d : l), std::memory_order_release);
 		}
 		std::atomic<bool> generalRates{ true };
-		std::atomic<bool> temporalHints{ true };   // camfix R1 (SetTemporalHints)
+		std::atomic<bool> temporalHints{ false };   // camfix R1 (SetTemporalHints); default OFF until the camera acceptance run (doc 91 04:52, OD 630(4))
 		std::atomic<int> targetW{ 0 }, targetH{ 0 };
 		std::vector<uint8_t> quarterBuffer;
 		std::string error;

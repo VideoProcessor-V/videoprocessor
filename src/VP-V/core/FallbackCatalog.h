@@ -306,13 +306,13 @@ namespace FallbackCatalog
 			"): its causal substitute runs");
 	}
 
-	// Camfix R1: the diagnostic VP_NVOF_TEMPORAL_HINTS=0 override (MotionAhead::Producer) runs the NVOF engine without temporal hints.
-	// A test / A-B switch, never a setting; while it is in force it is shown, never log-only.
+	// Camfix R1: the NVOF temporal hints are OFF by default until the camera acceptance run passes (doc 91 04:52); the diagnostic
+	// VP_NVOF_TEMPORAL_HINTS=1 turns them on. A test / A-B switch, never a setting; while they are off it is shown, never log-only.
 	inline Decision NvofTemporalHintsOff(bool off)
 	{
 		if (!off)
 			return Released("nvof temporal hints");
-		return Engaged("nvof temporal hints", "motion engine: NVOF temporal hints OFF (VP_NVOF_TEMPORAL_HINTS=0, a diagnostic override)");
+		return Engaged("nvof temporal hints", "motion engine: NVOF temporal hints OFF (the default until the camera acceptance run passes; VP_NVOF_TEMPORAL_HINTS=1 turns them on)");
 	}
 
 	// SK-MV warm engine (protected tier): MotionEngineIdle released the matcher under video-memory pressure, which drops the de-judder's

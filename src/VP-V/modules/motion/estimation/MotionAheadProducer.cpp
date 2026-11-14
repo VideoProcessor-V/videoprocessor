@@ -177,13 +177,14 @@ namespace MotionAhead
 
 	Producer::Producer()
 	{
-		// Camfix R1: the diagnostic override of the temporal hints (default on, unchanged).
+		// Camfix R1: the temporal hints are OFF by default (doc 91 04:52, OD 630(4): off until the camera acceptance run passes; visible as
+		// FallbackCatalog::NvofTemporalHintsOff); the diagnostic environment variable VP_NVOF_TEMPORAL_HINTS=1 turns them on, 0 keeps them off.
 		char value[8] = {};
 		const DWORD n = GetEnvironmentVariableA("VP_NVOF_TEMPORAL_HINTS", value, static_cast<DWORD>(sizeof(value)));
-		if (n > 0 && n < sizeof(value) && value[0] == '0')
+		if (n > 0 && n < sizeof(value) && value[0] == '1')
 		{
-			temporalHints.store(false, std::memory_order_release);
-			DebugLog::Log("Motion ahead: NVOF temporal hints OFF (VP_NVOF_TEMPORAL_HINTS=0, diagnostic)");
+			temporalHints.store(true, std::memory_order_release);
+			DebugLog::Log("Motion ahead: NVOF temporal hints ON (VP_NVOF_TEMPORAL_HINTS=1, diagnostic)");
 		}
 	}
 

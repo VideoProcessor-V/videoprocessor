@@ -437,7 +437,7 @@ EPE spread) or +2 pts <0.25 px share), PASS-FLOOR (no headroom, non-inferior), N
 
 | Knob | Kind | Values | Default | Effect | Visible |
 |---|---|---|---|---|---|
-| `VP_NVOF_TEMPORAL_HINTS` (R1) | process env, read by `MotionAhead::Producer` | 0 / unset | unset (hints on) | 0 runs the NVOF engine without temporal hints | Ctrl+I fallback entry "nvof temporal hints" while 0 (`FallbackCatalog::NvofTemporalHintsOff`) |
+| `VP_NVOF_TEMPORAL_HINTS` (R1) | process env, read by `MotionAhead::Producer` | 1 / 0 / unset | unset (hints OFF until the camera acceptance run passes; doc 91 04:52, OD 630(4)) | 1 runs the NVOF engine with temporal hints; 0 / unset without | Ctrl+I fallback entry "nvof temporal hints" while off (`FallbackCatalog::NvofTemporalHintsOff`) |
 | `PairInput::quantumPx` (R2) | internal field | >= 0 source px | 0 (no NVOF field); set by `AheadFlow` and `FieldCopy` | quantum floor + competitor separation | the record's ambiguity / precision in the camera status |
 | `VP_TEST_CAMERA_ACCURACY_D0` (R8) | test env | 0 / 1 | unset | adds the d = 0 variants, the extra 480 px/s rows (29.97p too) and the acceptance table | report only |
 | `VP_TEST_CAMERA_ACCURACY_REPEATS` (R8) | test env | >= 1 | 1 | interleaved ABAB runs of off / d0; 3 or more are needed for a verdict (fewer = INCONCLUSIVE) | report only |
