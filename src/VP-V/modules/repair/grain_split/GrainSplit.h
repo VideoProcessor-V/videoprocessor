@@ -50,7 +50,7 @@ namespace GrainSplit
 	// layouts. Bump on ANY change of the law, the passes or a layout: a published frame carries it (Gpu::Frame::version),
 	// the GLSL embeds it as a define GS_UNIT_VERSION, and a reader refuses a frame of another version (stale, visible
 	// fallback, automatic recovery once a frame of the current version arrives).
-	constexpr uint32_t kUnitVersion = 5;   // 5: STATS per 16x16 chunk + REDUCE, same law and bits (refs/127 A1, WAIVER-P10V5-01); 4: N capped by the frame noise level function (refs/116b); 2: Compact blocks carry the band energies (e1, e2); 3: the v3 law (the two low
+	constexpr uint32_t kUnitVersion = 6;   // 6: STATS chunk 32 + literal taps + register blocking + parallel tail, same law and bits (refs/P10-SPEED S1); 5: STATS per 16x16 chunk + REDUCE, same law and bits (refs/127 A1, WAIVER-P10V5-01); 4: N capped by the frame noise level function (refs/116b); 2: Compact blocks carry the band energies (e1, e2); 3: the v3 law (the two low
 	                                       // bands at half resolution, refs/116; WAIVER-P10V3-01 covers the v2 pins)
 
 	struct Plane

@@ -100,54 +100,96 @@ vec2 low_s(ivec2 p, ivec2 lo)
 }
 )GLSL";
 
-			// 3a. STATS (refs/127 A1, unit 5): one workgroup per CH x CH chunk (CH = min(B, 16); GS_NC = ceil(B / CH) chunks per
-			// block edge, grid bw * GS_NC x bh * GS_NC, every chunk in parallel): the chunk and its R1 apron in shared memory, G1
-			// separably, the bands per pixel; per sub-block that meets the chunk (one thread each, the pixel order of unit 4) the
-			// sum of (D^2, d1^2, d2^2, d3^2) over its in-plane pixels -> part_out at ((bx * SUB + si) * GS_S + ox, (by * SUB + sj)
-			// * GS_S + oy), (ox, oy) = the chunk's place in the sub-block's chunk span (GS_S = the longest span, 1 when CH is a
-			// multiple of B / SUB). Deterministic: no atomics.
+			// 3a. STATS (refs/127 A1; unit 6 = refs/P10-SPEED S1: C1 literal taps, C2 chunk 32, C3 four rows per thread, C4 parallel
+			// tail, C7 aliased shared memory; the arithmetic of every output is unchanged, bit for bit): one workgroup per CH x CH
+			// chunk (CH = StatsChunk: 32 when every sub-block lies inside one 32-chunk and the shared memory fits, else min(B, 16);
+			// GS_NC = ceil(B / CH) chunks per block edge, grid bw * GS_NC x bh * GS_NC, every chunk in parallel): the chunk and its
+			// R1 apron in shared memory, G1 separably with the weights as generated literals (g1_row, g1_col: the same terms in the
+			// same order as the loops of unit 5, four output rows per thread), the bands per pixel; per (sub-block, channel) that
+			// meets the chunk (one thread each) the row-major sum of (D^2, d1^2, d2^2, d3^2) over the sub-block's in-plane pixels
+			// (the pixel order of unit 4) -> part_out at ((bx * SUB + si) * GS_S + ox, (by * SUB + sj) * GS_S + oy), (ox, oy) = the
+			// chunk's place in the sub-block's chunk span (GS_S = the longest span, 1 when CH is a multiple of B / SUB).
+			// Deterministic: no atomics. s_u holds the Y apron and the horizontal pass first, then (after a barrier) the four
+			// per-pixel planes: the planes alias them.
 			const char* const STATS_HEADER = R"GLSL(
 #define AP (CH + 2 * R1)
+#define CHR (((CH + 3) / 4) * 4)
+#define APR (CHR + 2 * R1)
 #define LA (CH / 2 + 3)
 #define NSUB (GS_SUB * GS_SUB)
-shared float s_y[AP * AP];
-shared float s_hh[AP * CH];
+#define HH0 (APR * AP)
+shared float s_u[GS_SU];
 shared vec2 s_l[LA * LA];
-shared vec4 s_px[CH * CH];
+shared float s_acc[NSUB * 4];
 )GLSL";
 			const char* const STATS_BODY = R"GLSL(
 uint li = gl_LocalInvocationIndex;
-ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 ivec2 blk = ivec2(gl_WorkGroupID.xy) / GS_NC;
 ivec2 kc = ivec2(gl_WorkGroupID.xy) - blk * GS_NC;
 int cx = kc.x * CH, cy = kc.y * CH;
 ivec2 org = blk * GS_B + ivec2(cx, cy);
 ivec2 lo = org / 2 - ivec2(1);
-for (uint i = li; i < uint(AP * AP); i += 256u) {
+for (uint i = li; i < uint(APR * AP); i += 256u) {
     int r = int(i / uint(AP)), c = int(i % uint(AP));
-    s_y[i] = gs_y(clamp(org.x - R1 + c, 0, GS_W - 1), clamp(org.y - R1 + r, 0, GS_H - 1));
+    s_u[i] = gs_y(clamp(org.x - R1 + c, 0, GS_W - 1), clamp(org.y - R1 + r, 0, GS_H - 1));
 }
 for (uint i = li; i < uint(LA * LA); i += 256u) {
     int r = int(i / uint(LA)), c = int(i % uint(LA));
     s_l[i] = texelFetch(low, clamp(lo + ivec2(c, r), ivec2(0), ivec2(GS_HW - 1, GS_HH - 1)), 0).xy;
 }
 barrier();
-for (uint i = li; i < uint(AP * CH); i += 256u) {
+for (uint i = li; i < uint(APR * CH); i += 256u) {
     int r = int(i / uint(CH)), c = int(i % uint(CH));
-    float acc = 0.0;
-    for (int k = -R1; k <= R1; k++) acc += w1(k) * s_y[r * AP + c + R1 + k];
-    s_hh[i] = acc;
+    s_u[HH0 + int(i)] = g1_row(r * AP + c);
 }
 barrier();
-if (lid.x < CH && lid.y < CH) {
-    ivec2 p = org + lid;
-    float g1 = 0.0;
-    for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_hh[(lid.y + R1 + k) * CH + lid.x];
-    float y = s_y[(lid.y + R1) * AP + lid.x + R1];
-    vec2 l = low_s(p, lo);
-    float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
-    bool inside = p.x < GS_W && p.y < GS_H;
-    s_px[lid.y * CH + lid.x] = inside ? vec4(dd * dd, d1 * d1, d2 * d2, d3 * d3) : vec4(-1.0);
+int pc = int(li) % CH, pr = (int(li) / CH) * 4;
+bool act = int(li) < CH * (CHR / 4);
+vec4 o0 = vec4(-1.0), o1 = vec4(-1.0), o2 = vec4(-1.0), o3 = vec4(-1.0);
+if (act) {
+    vec4 g = g1_col(pr * CH + pc);
+    for (int j = 0; j < 4; j++) {
+        int row = pr + j;
+        if (row < CH) {
+            ivec2 p = org + ivec2(pc, row);
+            float g1 = g[j];
+            float y = s_u[(row + R1) * AP + pc + R1];
+            vec2 l = low_s(p, lo);
+            float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
+            vec4 v = (p.x < GS_W && p.y < GS_H) ? vec4(dd * dd, d1 * d1, d2 * d2, d3 * d3) : vec4(-1.0);
+            if (j == 0) o0 = v; else if (j == 1) o1 = v; else if (j == 2) o2 = v; else o3 = v;
+        }
+    }
+}
+barrier();
+if (act) {
+    for (int j = 0; j < 4; j++) {
+        int row = pr + j;
+        if (row < CH) {
+            vec4 v = j == 0 ? o0 : (j == 1 ? o1 : (j == 2 ? o2 : o3));
+            int q = row * CH + pc;
+            s_u[q] = v.x;
+            s_u[CH * CH + q] = v.y;
+            s_u[2 * CH * CH + q] = v.z;
+            s_u[3 * CH * CH + q] = v.w;
+        }
+    }
+}
+barrier();
+for (uint t = li; t < uint(NSUB * 4); t += 256u) {
+    int si = (int(t) / 4) % GS_SUB, sj = (int(t) / 4) / GS_SUB, ch = int(t) % 4;
+    int sx0 = (si * GS_B) / GS_SUB, sy0 = (sj * GS_B) / GS_SUB;
+    int x0 = max(sx0, cx), x1 = min(((si + 1) * GS_B) / GS_SUB, cx + CH);
+    int y0 = max(sy0, cy), y1 = min(((sj + 1) * GS_B) / GS_SUB, cy + CH);
+    float acc = 0.0;
+    if (x0 < x1 && y0 < y1) {
+        for (int yy = y0; yy < y1; yy++)
+            for (int xx = x0; xx < x1; xx++) {
+                int q = (yy - cy) * CH + (xx - cx);
+                if (s_u[q] >= 0.0) acc += s_u[ch * CH * CH + q];
+            }
+    }
+    s_acc[t] = acc;
 }
 barrier();
 if (li < uint(NSUB)) {
@@ -156,14 +198,9 @@ if (li < uint(NSUB)) {
     int x0 = max(sx0, cx), x1 = min(((si + 1) * GS_B) / GS_SUB, cx + CH);
     int y0 = max(sy0, cy), y1 = min(((sj + 1) * GS_B) / GS_SUB, cy + CH);
     if (x0 < x1 && y0 < y1) {
-        vec4 acc = vec4(0.0);
-        for (int yy = y0; yy < y1; yy++)
-            for (int xx = x0; xx < x1; xx++) {
-                vec4 v = s_px[(yy - cy) * CH + (xx - cx)];
-                if (v.x >= 0.0) acc += v;
-            }
         ivec2 o = kc - ivec2(sx0 / CH, sy0 / CH);
-        imageStore(part_out, ivec2((blk.x * GS_SUB + si) * GS_S + o.x, (blk.y * GS_SUB + sj) * GS_S + o.y), acc);
+        imageStore(part_out, ivec2((blk.x * GS_SUB + si) * GS_S + o.x, (blk.y * GS_SUB + sj) * GS_S + o.y),
+            vec4(s_acc[li * 4u], s_acc[li * 4u + 1u], s_acc[li * 4u + 2u], s_acc[li * 4u + 3u]));
     }
 }
 )GLSL";
@@ -391,7 +428,7 @@ if (p.x < GS_W && p.y < GS_H) {
 
 			int HalfOf(int v) { return (v + 1) / 2; }
 			int ChunkOf(int B) { return (std::min)(B, 16); }
-			int ChunksPerBlock(int B) { const int ch = ChunkOf(B); return (B + ch - 1) / ch; }
+			int ChunksPerBlock(int B, int ch) { return (B + ch - 1) / ch; }
 			// The longest chunk span of a sub-block (in chunks, per axis): sub-block i covers [i B / sub, (i + 1) B / sub).
 			int SpanOf(int B, int sub)
 			{
@@ -403,6 +440,26 @@ if (p.x < GS_W && p.y < GS_H) {
 					if (x0 < x1) s = (std::max)(s, (x1 - 1) / ch - x0 / ch + 1);
 				}
 				return s;
+			}
+			// The STATS chunk edge (refs/P10-SPEED C2): 32 when B >= 32, every sub-block lies inside one 32-chunk (and inside one
+			// 16-chunk, so the partial layout and the REDUCE order are those of unit 5) and the pass's shared memory fits the
+			// 32 KB floor; else ChunkOf(B). The sums of a sub-block run in one thread in row-major order either way, so the
+			// result is bit-identical.
+			size_t StatsSharedBytes(int ch, int r1, int sub)
+			{
+				const int chr = (ch + 3) / 4 * 4, ap = ch + 2 * r1, apr = chr + 2 * r1, la = ch / 2 + 3;
+				const size_t su = (std::max)(size_t(apr) * ap + size_t(apr) * ch, size_t(4) * ch * ch);
+				return sizeof(float) * su + 2u * sizeof(float) * size_t(la) * la + sizeof(float) * 4u * size_t(sub) * sub;
+			}
+			int StatsChunk(int B, int sub, int r1)
+			{
+				if (B < 32 || SpanOf(B, sub) != 1) return ChunkOf(B);
+				for (int i = 0; i < sub; ++i)
+				{
+					const int x0 = (i * B) / sub, x1 = ((i + 1) * B) / sub;
+					if (x0 < x1 && (x1 - 1) / 32 != x0 / 32) return ChunkOf(B);
+				}
+				return StatsSharedBytes(32, r1, sub) <= 32768u ? 32 : ChunkOf(B);
 			}
 			// The partial-sum texture of the grain level pass: (bw * sub * span) x (bh * sub * span).
 			void PartialSize(int bw, int bh, int B, int sub, int* pw, int* ph)
@@ -529,9 +586,31 @@ if (p.x < GS_W && p.y < GS_H) {
 		{
 			struct PassText
 			{
-				std::string geo, w1, wlow, yread;
+				std::string geo, w1, wlow, yread, taps;
 				int r1 = 1, rb = 1, r6 = 1;
 			};
+			// The G1 taps of STATS as generated literals (refs/P10-SPEED C1/C3): the very literals of the w1 array (the same Num of the
+			// same weight), the terms in the order of the loops of unit 5 (k = -R .. R, acc += w * x), so each output's value is the
+			// same sequence of operations. g1_row: horizontal at s_u[o + R1 + k]; g1_col: four vertical outputs (rows 0..3 of the
+			// group) from the horizontal planes at s_u[HH0 + o + t * CH], t = 0 .. 2 R1 + 3, every shared value read once.
+			template <typename F>
+			std::string Taps1Glsl(int r, F weight)
+			{
+				using namespace VpvGpu;
+				static const char* const kC[4] = { "x", "y", "z", "w" };
+				std::string s = "float g1_row(int o)\n{\n    float acc = 0.0;\n";
+				for (int j = 0; j <= 2 * r; ++j)
+					s += "    acc += " + Num(weight(j - r)) + " * s_u[o + " + std::to_string(j) + "];\n";
+				s += "    return acc;\n}\nvec4 g1_col(int o)\n{\n    vec4 a = vec4(0.0);\n    float v;\n";
+				for (int t = 0; t <= 2 * r + 3; ++t)
+				{
+					s += "    v = s_u[HH0 + o + " + std::to_string(t) + " * CH];\n";
+					for (int j = 0; j < 4; ++j)
+						if (t - j >= 0 && t - j <= 2 * r)
+							s += std::string("    a.") + kC[j] + " += " + Num(weight(t - j - r)) + " * v;\n";
+				}
+				return s + "    return a;\n}\n";
+			}
 			PassText MakePassText(int w, int h, int B, int bw, int bh, int component, double codeUnit, double scale, const Params& params)
 			{
 				using namespace VpvGpu;
@@ -547,6 +626,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				t.rb = GrainSplit::V3HalfRadius(sb);
 				t.r6 = GrainSplit::V3HalfRadius(s6);
 				t.w1 = WeightsGlsl("w1", "R1", t.r1, [&](int k) { return GaussWeight(k, s1); });
+				t.taps = Taps1Glsl(t.r1, [&](int k) { return GaussWeight(k, s1); });
 				t.wlow = WeightsGlsl("wb", "RB", t.rb, [&](int k) { return GrainSplit::V3HalfWeight(k, sb); }) +
 					WeightsGlsl("w6", "R6", t.r6, [&](int k) { return GrainSplit::V3HalfWeight(k, s6); }) +
 					DefineInt("RL", (std::max)(t.rb, t.r6));
@@ -614,10 +694,11 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			case 2:
 			{
-				const int ch = ChunkOf(B), nc = ChunksPerBlock(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3;
+				const int ch = StatsChunk(B, params.subBlocks, txt.r1), nc = ChunksPerBlock(B, ch), chr = (ch + 3) / 4 * 4, ap = ch + 2 * txt.r1, apr = chr + 2 * txt.r1;
+				const int su = (std::max)(apr * ap + apr * ch, 4 * ch * ch);
 				const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) + DefineInt("GS_SUB", params.subBlocks) +
-					DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_HEADER + LOW_S_GLSL;
-				const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
+					DefineInt("GS_S", SpanOf(B, params.subBlocks)) + DefineInt("GS_SU", su) + STATS_HEADER + txt.taps + LOW_S_GLSL;
+				const size_t shmem = StatsSharedBytes(ch, txt.r1, params.subBlocks);
 				const pl_shader_desc d[3] = { Sampled("src", plane), Sampled("low", r.low), VpvGpu::Storage("part_out", r.part) };
 				if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0, bw * nc, bh * nc, shmem, 16, 16, options.timer))
 					return fail("grain split: grain level pass failed");
@@ -625,7 +706,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			case 3:
 			{
-				const std::string hdr = txt.geo + DefineInt("CH", ChunkOf(B)) + DefineInt("GS_SUB", params.subBlocks) + DefineInt("GS_S", SpanOf(B, params.subBlocks)) +
+				const std::string hdr = txt.geo + DefineInt("CH", StatsChunk(B, params.subBlocks, txt.r1)) + DefineInt("GS_SUB", params.subBlocks) + DefineInt("GS_S", SpanOf(B, params.subBlocks)) +
 					DefineInt("NSUB", params.subBlocks * params.subBlocks) + DefineInt("GS_QUIET", params.quietSubBlocks) + Define("GS_CAL", params.grainCal);
 				const pl_shader_desc d[2] = { Sampled("part", r.part), VpvGpu::Storage("quiet_out", r.quiet) };
 				if (!Pass(dispatch, "VideoProcessor grain split: grain level reduce", hdr, REDUCE_BODY, d, 2, nullptr, 0, (bw + 15) / 16, (bh + 15) / 16, 0, 16, 16,
@@ -714,10 +795,10 @@ if (p.x < GS_W && p.y < GS_H) {
 			{
 				const double s1 = params.sigmaFine * scale;
 				const int r1 = GaussRadius(s1), rl = (std::max)(GrainSplit::V3HalfRadius(params.sigmaBase * scale), GrainSplit::V3HalfRadius(params.sigmaLow * scale));
-				const int ch = ChunkOf(B), ap = ch + 2 * r1, la = ch / 2 + 3;
+				const int ch = StatsChunk(B, params.subBlocks, r1);
 				const int aw = kApplyTile + 2, aa = aw + 2 * r1, lapp = kApplyTile / 2 + 2;
 				const size_t need[5] = { sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl), 2 * sizeof(float) * size_t(kDownTc) * size_t(kDownTr + 2 * rl),
-					sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch),
+					StatsSharedBytes(ch, r1, params.subBlocks),
 					sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(lapp) * lapp + size_t(aw) * aw),
 					sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins)) };
 				const size_t most = (std::max)((std::max)(need[0], need[1]), (std::max)((std::max)(need[2], need[3]), need[4]));
