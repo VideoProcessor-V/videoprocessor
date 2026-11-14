@@ -262,8 +262,8 @@ namespace LaneAheadClaimTestsNs
 			r.lane.OnSourceFrame(r.View(0));
 			Assert::IsTrue(r.lane.RunAheadNow(kP1HalfLuma, 1).kind == AnalysisLane::AheadRun::NotNode, L"no render state before the first seal");
 			r.lane.OnRenderStart(0, 4000);
-			const AnalysisLane::AheadRunResult far = r.lane.RunAheadNow(kP1HalfLuma, 1000);
-			Assert::IsTrue(far.kind == AnalysisLane::AheadRun::Declined && Has(far.why, "beyond the lane's slots"), L"beyond the lane's slots (9.4 a)");
+			const AnalysisLane::AheadRunResult beyond = r.lane.RunAheadNow(kP1HalfLuma, 1000);
+			Assert::IsTrue(beyond.kind == AnalysisLane::AheadRun::Declined && Has(beyond.why, "beyond the lane's slots"), L"beyond the lane's slots (9.4 a)");
 			Assert::IsTrue(r.lane.AheadBeyondSlots() == 1u, L"counted");
 			Assert::IsTrue(r.lane.RunAheadNow(kP10GrainSplit, 1).kind == AnalysisLane::AheadRun::NotNode, L"not a node of this graph");
 			const AnalysisLane::AheadRunResult noInput = r.lane.RunAheadNow(kP4SourceStats, 2);
