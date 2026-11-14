@@ -835,5 +835,21 @@ namespace HalfLumaUnitTestsNs
 			Assert::IsTrue(g.find("vpu_quarter_luma(sampler2D halfSrc, ivec2 q)") != std::string::npos);
 			Assert::IsTrue(g.find("VPU_HALF_LUMA_VERSION 1") != std::string::npos);
 		}
+
+		// New test (L-B6 U3 slice, WAIVER-B6-U3-GLSLBOX4-TEST): pins the additive four-channel accessor the adaptive upscaler's
+		// halving pass calls. No existing assertion is touched.
+		TEST_METHOD(GlslBox4NamesTheFourChannelBoxWithCropOriginClampAndQuarterMean)
+		{
+			using namespace VpUnit::HalfLuma;
+			const std::string g = GlslBox4();
+			Assert::IsTrue(g.find("vec4 vpu_half_luma_box4(sampler2D src, ivec2 q, ivec2 origin)") != std::string::npos, L"signature");
+			Assert::IsTrue(g.find("ivec2 p = origin + q * 2;") != std::string::npos, L"crop origin, taps 2q");
+			Assert::IsTrue(g.find("clamp(p, ivec2(0), hi)") != std::string::npos, L"tap (0,0) clamped to the texture");
+			Assert::IsTrue(g.find("clamp(p + ivec2(1, 0), ivec2(0), hi)") != std::string::npos, L"tap (1,0)");
+			Assert::IsTrue(g.find("clamp(p + ivec2(0, 1), ivec2(0), hi)") != std::string::npos, L"tap (0,1)");
+			Assert::IsTrue(g.find("clamp(p + ivec2(1, 1), ivec2(0), hi)") != std::string::npos, L"tap (1,1)");
+			Assert::IsTrue(g.find("return (a + b + c + d) * 0.25;") != std::string::npos, L"mean x 0.25 in the fixed order");
+			Assert::IsTrue(g.find("VPU_HALF_LUMA_VERSION") == std::string::npos, L"additive: the version macro stays in Glsl()");
+		}
 	};
 }
