@@ -296,6 +296,16 @@ namespace VpMotion
 		motionEngineFacts.starterEngaged = input.starterEngaged || (vectorDemand.served & VectorDemand::StarterMask()) != 0;
 		motionEngineFacts.frame = ++motionEngineFrame;
 		RefreshEngineStatus(*this, now);
+		// Camfix R1: the producer's diagnostic hints override is never silent (synced on change only).
+		{
+			const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
+			const bool hintsOff = producer && !producer->TemporalHints();
+			if (hintsOff != motionHintsOffShown)
+			{
+				motionHintsOffShown = hintsOff;
+				host.SyncFallback(FallbackCatalog::NvofTemporalHintsOff(hintsOff));
+			}
+		}
 		if (!facts.vectorDemandSetting)
 		{
 			if (!vectorEngineLogged.empty())
