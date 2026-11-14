@@ -42,3 +42,13 @@ L-B5 lands it. Never a private gradient.
 ## Files
 `FocusMap.h` CPU reference (the tolerance oracle) | `FocusMapGlsl.h` the GPU mirror | `FocusMapFill.h` the owner fill (CPU form) |
 `tests/FocusMapTests.cpp` (ramp, rack focus, motion, Acquire single-build) | `tests/FocusMapWarpTests.cpp` (CPU vs GPU on the WARP device).
+
+## Merge checklist (lead 12 R1, ids 30/31/32)
+
+This branch is train-eligible ONLY together with L-B3 (kBandMemo = 30) and L-B5 (kEdgeMap = 31). On its own the registry has no decl at 30/31
+(Registry::Validate: "ids not dense"), so it must not merge alone; placeholder decls were rejected because they would collide with B3/B5's real ones.
+1. B3 and B5 each declare their product at the reserved enum slot (kReservedBandMemo30 / kReservedEdgeMap31 are renamed, not added).
+2. ProductCatalogTests "End - 4": B3 and B5 each add an expected[] row so the count still holds.
+3. Consumer ids 28/29 (focus map screen pass, TD focus read path) may duplicate B3/B5 consumer rows: renumber at merge.
+4. WAIVER record for tests must cite both steps: 30->31 (71575a3a4) and 30->32 (129a45b0f, lead 12 R1 10:27 2026-11-14).
+5. P11 lag-1 retention (keepFrames >= 1) is unverified; P2/P7 local layouts (FocusMap.h) stay private until their owners publish.
