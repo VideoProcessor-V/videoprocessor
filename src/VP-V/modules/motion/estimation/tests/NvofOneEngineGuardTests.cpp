@@ -268,15 +268,15 @@ namespace VideoProcessorTest
 			Assert::IsFalse(r.Sustained(4), L"a clean window releases it");
 		}
 
-		// Camfix R1: the temporal-hint switch defaults on (unchanged behaviour) unless the diagnostic environment variable says 0,
-		// and a set is read back; a producer that has run no pair has run none hinted.
-		TEST_METHOD(TemporalHintsSwitchDefaultsOnAndIsSettable)
+		// Camfix R1 (S3E-CAMERA: default OFF per doc 91 04:52 / OD 630(4), WAIVER-S3E-HINTS-DEFAULT-OFF): the temporal-hint switch defaults off
+		// unless the diagnostic environment variable says 1, and a set is read back; a producer that has run no pair has run none hinted.
+		TEST_METHOD(TemporalHintsSwitchDefaultsOffAndIsSettable)
 		{
 			char value[8] = {};
 			const DWORD n = GetEnvironmentVariableA("VP_NVOF_TEMPORAL_HINTS", value, static_cast<DWORD>(sizeof(value)));
-			const bool envOff = n > 0 && n < sizeof(value) && value[0] == '0';
+			const bool envOn = n > 0 && n < sizeof(value) && value[0] == '1';
 			MotionAhead::Producer producer;
-			Assert::AreEqual(!envOff, producer.TemporalHints(), L"default on (off only with VP_NVOF_TEMPORAL_HINTS=0)");
+			Assert::AreEqual(envOn, producer.TemporalHints(), L"default off (on only with VP_NVOF_TEMPORAL_HINTS=1)");
 			producer.SetTemporalHints(false);
 			Assert::IsFalse(producer.TemporalHints());
 			producer.SetTemporalHints(true);
