@@ -247,6 +247,30 @@
      "pattern": "avg = 0\\.25 \\* \\(texture",
      "kind": "false_positive",
      "reason": "4-tap ring average around the pixel (deband sampling), not a downsample (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
+     "pattern": "vec2 vpt = use_temporal",
+     "kind": "false_positive",
+     "reason": "previous-frame vector scale (x 0.25), not a 2x2 box (backspace repair M4, 2026-11-14)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
+     "pattern": "\\(1\\.0 - 0\\.(75|25)\\)",
+     "kind": "false_positive",
+     "reason": "linear interpolation weights 0.25/0.75 between smoothed rows, not a 2x2 box (backspace repair M4)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "length\\(vec2\\(gx, gy\\)\\) \\* 0\\.25",
+     "kind": "false_positive",
+     "reason": "Sobel gradient normalisation, not a downsample (backspace repair M4)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "imageStore\\(dst, q, s \\* 0\\.25\\)",
+     "kind": "false_positive",
+     "reason": "the output downscaler own 2x2 mean of the RGBA picture (scaling.output stage), not analysis half luma (backspace repair M4; checker owner/lead to confirm)"
     }
    ]
   },
