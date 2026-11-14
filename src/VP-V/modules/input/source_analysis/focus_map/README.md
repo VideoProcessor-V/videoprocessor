@@ -1,7 +1,7 @@
 # input.source_analysis / focus_map (P17, job #1 L-FOCUS)
 
 The per-region defocus level and the focus-change flag: one skeleton product (`kFocusMap`, token `focus_map`, unit
-`input/source_analysis/focus_map`, id 30 here = lead 8 allocation 32 after kBandMemo / kEdgeMap), a cheap screen pass that runs before temporal detail. Owner rule (2026-11-12 22:16 / 22:18):
+`input/source_analysis/focus_map`, id 32, fixed by lead 12 R1, after kBandMemo 30 / kEdgeMap 31), a cheap screen pass that runs before temporal detail. Owner rule (2026-11-12 22:16 / 22:18):
 built ONLY from shared units; nothing is measured here.
 
 ## Inputs (declared edges; every one read through `Acquire`, which publishes a missing one)

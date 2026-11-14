@@ -90,7 +90,11 @@ enum : ProductId {
     // Wave S2 (SID lead request, doc 78 section 6): appended after the doc 72 list, never before it.
     kSourceGeometry,      // 29 source_geometry (P14g): HELD-STATE measured + applied source geometry (SourceGeometry unit v1)
     // Job #1 L-FOCUS (owner 2026-11-12 22:16 / 22:18): the per-region defocus level + focus-change flag, built from shared units only.
-    kFocusMap,            // 30 here, lead 8 allocation 32 after kBandMemo 30 / kEdgeMap 31 land (sequential enum) focus_map (P17): per P11 block (defocus, focus change, confidence, flags); owner input/source_analysis/focus_map
+    // Lead 12 ruling R1 (10:27 2026-11-14): ids fixed, no renumbering at merge. 30 kBandMemo (L-B3) and 31 kEdgeMap (L-B5) are reserved here;
+    // those lanes name them. Until both land the registry holds no decl at 30/31 (Size() == kSkeletonProductEnd holds once they do).
+    kReservedBandMemo30 = 30,
+    kReservedEdgeMap31 = 31,
+    kFocusMap = 32,       // 32 focus_map (P17): per P11 block (defocus, focus change, confidence, flags); owner input/source_analysis/focus_map
     kSkeletonProductEnd
 };
 
