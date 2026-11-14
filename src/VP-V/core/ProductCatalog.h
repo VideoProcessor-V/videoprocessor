@@ -362,7 +362,7 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
             row.decl.hasReducedMode = true;
             row.module = "VP-V/modules/motion/estimation/composed";
             row.unit = PathwayUnit::Motion;
-            row.order = 25;
+            row.order = 28;
             row.kind = own;
             row.fallbackId = "product.composed_vectors";
             row.family = "composed vectors";
