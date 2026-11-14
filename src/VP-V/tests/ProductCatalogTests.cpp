@@ -186,6 +186,7 @@ namespace ProductCatalogTestsNs
 				{ kTdDelta, "temporal detail" },
 				{ kTdMaps, "temporal detail" },
 				{ kTdTrailSummary, "temporal detail" },
+				{ kComposedVectors, "composed vectors" },
 			};
 			const Registry reg = SkeletonProducts();
 			Assert::AreEqual(size_t(kSkeletonProductEnd) - 4u, sizeof(expected) / sizeof(expected[0]),
