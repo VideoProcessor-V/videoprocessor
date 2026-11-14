@@ -6173,31 +6173,6 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0157",
-   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 24937,
-   "end": 24939,
-   "anchor": {
-    "symbol": "",
-    "before": [
-     "[](void* self, RendererExtension::OutputPlan& plan) { return static_cast<Impl*>(self)->PlanVpOutputs(plan); },",
-     "[](void* self) { static_cast<Impl*>(self)->dejudderPolicy.vpQueueErrorReset.store(true, std::memory_order_release); }, this } };"
-    ],
-    "after": [
-     "};"
-    ]
-   },
-   "lines": [
-    "\t// VPV-HOOK-END",
-    "\tVpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) };   // P10: last member (registered last, removed first)   // VPV-HOOK",
-    "\tVpv::HostState vpv;   // P11a-0: the S8 state anchor (data only, no binding; core/hub/HostState.h)   // VPV-HOOK"
-   ],
-   "text": "Vpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) }; Vpv::HostState vpv;",
-   "gate": "declaration",
-   "seam": null,
-   "expiry": null
-  },
-  {
    "id": "LVR.cpp-0098",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
    "start": 24941,
@@ -6205,7 +6180,7 @@
    "anchor": {
     "symbol": "",
     "before": [
-     "[](void* self) { static_cast<Impl*>(self)->dejudderPolicy.vpQueueErrorReset.store(true, std::memory_order_release); }, this } };",
+     "[](void* self, RendererExtension::OutputPlan& plan) { return static_cast<Impl*>(self)->PlanVpOutputs(plan); },",
      "};"
     ],
     "after": [
@@ -6299,6 +6274,32 @@
     "\t// VPV-HOOK-END"
    ],
    "text": "VpMotion::VectorEngine vectorEngine{ this, &VpMotion::InvalidateHost<Impl> }; VectorDemand::Decision& vectorDemand = vectorEngine.vectorDemand; std::atomic<int>& queueAheadCapacity = vectorEngine.queueAheadCapacity; MotionValidity::State& motionValidity = vectorEngine.motionValidity; using MotionShadowField = VpMotion::VectorEngineState::MotionShadowField; VpMotion::MotionSegment<MotionShadowField>& motionSegment = vectorEngine.motionSegment; std::atomic<double>& motionHandoffMaxMs = vectorEngine.motionHandoffMaxMs; std::atomic<double>& motionHandoffTotalMs = vectorEngine.motionHandoffTotalMs; std::atomic<unsigned long long>& motionHandoffCount = vectorEngine.motionHandoffCount; uint64_t& motionInvalidations = vectorEngine.motionInvalidations; VpMotion::EstimateState<QueuedFrame::ConvertedPayload> vectorEstimate{ vectorEngine }; pl_tex (&dejudderNextTextures)[2] = vectorEstimate.dejudderNextTextures; std::shared_ptr<const QueuedFrame::ConvertedPayload>& dejudderAheadPayload = vectorEstimate.dejudderAheadPayload; uint64_t& dejudderAheadPayloadSequence = vectorEstimate.dejudderAheadPayloadSequence; pl_tex (&dejudderAheadTextures)[2] = vectorEstimate.dejudderAheadTextures; Dejudder::AheadSchedule& dejudderAhead = vectorEstimate.dejudderAhead; using DejudderUploadLayout = VpMotion::EstimateState<QueuedFrame::ConvertedPayload>::DejudderUploadLayout; DejudderUploadLayout& dejudderLayout = vectorEstimate.dejudderLayout; std::unique_ptr<Dejudder::MotionWarp>& dejudder = vectorEstimate.dejudder; uint64_t& dejudderEstimatedSequence = vectorEstimate.dejudderEstimatedSequence; uint64_t& dejudderEstimatedEpoch = vectorEstimate.dejudderEstimatedEpoch; CComPtr<IDXGIAdapter3>& motionEngineBudgetAdapter = vectorEstimate.motionEngineBudgetAdapter; bool& motionEngineWarmPending = vectorEstimate.motionEngineWarmPending; uint64_t& dejudderLiveFieldFrom = vectorEstimate.dejudderLiveFieldFrom;",
+   "gate": "declaration",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0160",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 24936,
+   "end": 24939,
+   "anchor": {
+    "symbol": "",
+    "before": [
+     "VpMotion::DejudderHostBinding dejudderBinding{ this, VpMotion::DejudderBindingSpec{ &dejudderView, &phaseTimelineView,",
+     "[](void* self, RendererExtension::OutputPlan& plan) { return static_cast<Impl*>(self)->PlanVpOutputs(plan); },"
+    ],
+    "after": [
+     "};"
+    ]
+   },
+   "lines": [
+    "\t\t[](void* self) { static_cast<Impl*>(self)->dejudderPolicy.vpQueueErrorReset.store(true, std::memory_order_release); }, this } };   // VPV-HOOK",
+    "\t// VPV-HOOK-END",
+    "\tVpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) };   // P10: last member (registered last, removed first)   // VPV-HOOK",
+    "\tVpv::HostState vpv;   // P11a-0: the S8 state anchor (data only, no binding; core/hub/HostState.h)   // VPV-HOOK"
+   ],
+   "text": "[](void* self) { static_cast<Impl*>(self)->dejudderPolicy.vpQueueErrorReset.store(true, std::memory_order_release); }, this } }; Vpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) }; Vpv::HostState vpv;",
    "gate": "declaration",
    "seam": null,
    "expiry": null
