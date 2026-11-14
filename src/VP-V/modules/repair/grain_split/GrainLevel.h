@@ -599,12 +599,17 @@ namespace GrainLevel
 	}
 
 	// One neighbour: its band plane D_k, the field current -> that frame, its epoch id and its signed offset (negative = behind).
+	// C8 per-neighbour repeat fact. Repeat: the neighbour repeats the current frame (leaves the set, no block test). Distinct: it does not
+	// (kept, no block test). Unknown (the default config, no producer fact exists): the block test decides.
+	enum class RepeatFact { Unknown, Repeat, Distinct };
+
 	struct Neighbour
 	{
 		const Plane* d = nullptr;
 		BlockField field;
 		int epoch = 0;
 		int offset = 0;
+		RepeatFact fact = RepeatFact::Unknown;   // C8: producer fact about this neighbour vs the current frame (Unknown = run the block test)
 	};
 
 	struct NeighbourResult
@@ -615,6 +620,9 @@ namespace GrainLevel
 		int droppedRepeat = 0;      // C8: repeated frames that left the set
 		int repeatJudged = 0;       // C8: neighbours the block test could judge (0 with neighbours offered = no signal; visible: FallbackCatalog::GrainSepRepeatGateOff)
 		int offered = 0;            // neighbours offered to the gate (in window, same epoch)
+		int droppedByFacts = 0;     // C8: repeats named by the neighbour's own fact (RepeatFact::Repeat), no block test run
+		int droppedByBlockTest = 0; // C8: repeats found by the per-neighbour block test (facts Unknown)
+		int blockTestRuns = 0;      // C8: neighbours the block test ran for (RepeatFact::Unknown with the gate on)
 		bool psdWhite = false;      // no flat tiles: the white PSD shape was used (visible)
 		double meanKeff = 0.0;      // over the non-fallback pixels
 	};
@@ -728,7 +736,7 @@ namespace GrainLevel
 		const std::string v = LowerTrim(raw);
 		char* end = nullptr;
 		const double d = v.empty() ? 0.0 : std::strtod(v.c_str(), &end);
-		if (!v.empty() && end && *end == ' ' && std::isfinite(d) && d >= kRepeatThresholdMin && d <= kRepeatThresholdMax) { value = d; return true; }
+		if (!v.empty() && end && *end == '\0' && std::isfinite(d) && d >= kRepeatThresholdMin && d <= kRepeatThresholdMax) { value = d; return true; }
 		problem = "grain_sep_repeat_threshold '" + raw + "' is not in 0.001-0.020; kept 0.005";
 		value = kRepeatThresholdDefault;
 		return false;
@@ -750,12 +758,14 @@ namespace GrainLevel
 				const size_t b = static_cast<size_t>(y / B) * bw + static_cast<size_t>(x / B);
 				sum[b] += r * r; ++cnt[b];
 			}
+		// grain_sep_repeat_threshold, clamped to 0.001-0.020: never the 0.05 that false-fired on textured crops.
+		const double thr = (std::max)(kRepeatThresholdMin, (std::min)(kRepeatThresholdMax, p.repeatFrac));
 		int judged = 0, quiet = 0;
 		for (size_t b = 0; b < sum.size() && b < Nb.size(); ++b)
 		{
 			if (cnt[b] < (B * B) / 4) continue;
 			++judged;
-			if (sum[b] / cnt[b] <= p.repeatFrac * Nb[b]) ++quiet;
+			if (sum[b] / cnt[b] <= thr * Nb[b]) ++quiet;
 		}
 		if (judgedOut) *judgedOut = judged > 0;
 		return judged > 0 && quiet >= p.repeatShare * judged;
@@ -781,14 +791,16 @@ namespace GrainLevel
 			if (n.epoch != curEpoch) { ++out.droppedCrossEpoch; continue; }
 			const bool behind = n.offset < 0;
 			if (n.offset == 0 || (behind ? -n.offset > win.back : n.offset > win.ahead)) continue;
-			Warped wk = WarpBicubic(*n.d, n.field, w, h);
 			++out.offered;
-			if (p.repeatGate)
+			if (p.repeatGate && n.fact == RepeatFact::Repeat) { ++out.droppedRepeat; ++out.droppedByFacts; continue; }
+			Warped wk = WarpBicubic(*n.d, n.field, w, h);
+			if (p.repeatGate && n.fact == RepeatFact::Unknown)
 			{
+				++out.blockTestRuns;
 				bool judged = false;
 				const bool rep = IsRepeat(wk, dCur, t1.Nb, B, bw, p, &judged);
 				if (judged) ++out.repeatJudged;
-				if (rep) { ++out.droppedRepeat; continue; }
+				if (rep) { ++out.droppedRepeat; ++out.droppedByBlockTest; continue; }
 			}
 			warps.push_back(std::move(wk));
 		}

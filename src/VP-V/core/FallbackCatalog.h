@@ -986,6 +986,16 @@ namespace FallbackCatalog
 		return Released("grain_sep.repeat_gate_off");
 	}
 
+	// P10g C8 status text for Config status and Ctrl+I (NOT a registry entry: the registry announces every entry once, and this is the
+	// DEFAULT state while no producer repeat fact exists). Empty when the gate is off (its entry covers that), nothing was offered, or the
+	// producer facts decided every neighbour; otherwise "repeat facts unavailable: block test" with the number of repeats it dropped.
+	inline std::string GrainSepRepeatStatus(bool keyOff, int offered, int blockTestRuns, int droppedByBlockTest)
+	{
+		if (keyOff || offered <= 0 || blockTestRuns <= 0)
+			return std::string();
+		return "grain separation: repeat facts unavailable: block test (" + std::to_string(droppedByBlockTest) + " repeated neighbour frame(s) dropped)";
+	}
+
 	inline Decision ProductFallback(const char* id, const std::string& why)
 	{
 		const ProductEntry* e = FindProductEntry(id);
