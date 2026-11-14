@@ -683,6 +683,12 @@
      "pattern": "AppendComposedVectorsProduct\\(decls\\);",
      "kind": "false_positive",
      "reason": "skeleton-set registry call appending the ECV product declaration (dense id 31); no vector composition (owner motion/estimation/composed); same call is a declaration in Products.h SkeletonProducts"
+    },
+    {
+     "file": "src/VP-V/modules/repair/grain_split/GrainLevel.h",
+     "pattern": "#include <VP-V/modules/motion/estimation/composed/ComposedVectors\\.h>",
+     "kind": "false_positive",
+     "reason": "consumer include of the ECV owner header (WarpFromComposed reads VpComposed::Plane::SampleLanded); no vector composition in grain_split"
     }
    ],
    "blocking": true,
