@@ -314,7 +314,7 @@ Doc 103 s3 R3: the only model source independent of the NVOF field. `Photometric
 InlierMask)` polishes the vector fit's chosen model on the PIXELS of the pair and returns `RefineResult` (model, gain/offset,
 mean Huber cost before / after on the same pixels and sigma, correction in source px, iterations, pixels, status).
 
-- Inputs: the producer's engine luma of frames N-1 (template) and N, 8-bit (`HalfLuma8` / quarter buffer) or R16 (P1 half
+- Inputs: the producer's engine luma of frames N-1 (template) and N, 8-bit (P1 engine half, `EngineHalf8` / quarter buffer) or R16 (P1 half
   luma, `codeScale` 255/65535); `sourcePxPerPixel` 2 (half) or 4 (quarter); the record's `BlockData` labels via `MaskOf`
   (Camera and not excluded only; an empty label array = no mask, `maskUsed` false).
 - Resolution per case (this CPU reference): 1080 sources refine on the 8-bit half luma (960x540, s = 2); 4K sources on
@@ -365,7 +365,7 @@ mean Huber cost before / after on the same pixels and sigma, correction in sourc
   the definition: `PhotometricRefineGpuTests` runs every CPU case on both and requires the same status, candidates and
   pixels, the model within 1e-4 engine px at the corners / centre, gain / offset within 1e-4, and byte-equal GPU repeats
   (device: `VP_TEST_ADAPTER` substring, else WARP; a named adapter that is absent fails). Input is one interface
-  (`RefineLumaInput`); stage 1 has the CPU-upload path only (`RefineUploadInput`: the `HalfLuma8` / quarter 8-bit buffer,
+  (`RefineLumaInput`); stage 1 has the CPU-upload path only (`RefineUploadInput`: the P1 engine half / quarter 8-bit buffer,
   or full-resolution 10-bit codes from `AnalysisLumaSource` as R16, codeScale 255/1023); the twin / fence inputs are a
   later swap behind it. Limits: luma at most 8191 x 2304 (else `SkippedNoLuma` with `LastError`). Not wired: no setting,
   no status line. Cost at Q / H / F for 1080 and 4K: `GpuCostLine` (opt-in `VP_R3_GPU_COST=1`, run under GPU-QUIET).
@@ -374,7 +374,7 @@ INPUT SCAN (rules 24/25). Read before writing: `PixelResidualReference.h/.cpp` (
 under a frozen shader-mirror spec; measures, never refines: extended would disturb that spec, so a new unit), `GlobalModelFit.h`
 (`PairInput`, `Config`, `Fitter`, `BlockData` use; warm start and stop rule), `GlobalModelGeometry.h/.cpp` (reused: `Compose`,
 `Invert`, `MaxCornerDifference`, `IsDegenerate`, `SplitMix64`), `CameraMotion.h` (conventions, `Apply`, `Rect`, labels),
-`MotionAheadProducer.cpp` (`HalfLuma8` 2x2 box and the quarter 2x2 box of it: the pixel-centre convention used here),
+`MotionAheadProducer.cpp` (`HalfLuma8` 2x2 box - since 15b A6 (2026-11-15) `input/source_analysis/lane/EngineHalf8.h` - and the quarter 2x2 box of it: the pixel-centre convention used here),
 `link/AheadFlow.h` (`AheadCopy` carries no luma: the plumbing is open), `core/Products.h` P1 (R16 half luma), `CameraProducts.h`
 (P7/P8/P9 consumers). No existing photometric / direct alignment code in the estimation module; the matcher's sub-pixel
 refine works per block on vectors, not on the global model.

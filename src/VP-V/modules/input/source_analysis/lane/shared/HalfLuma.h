@@ -3,7 +3,7 @@
 //
 // Shared unit U3 "half / quarter luma pyramid" (doc 62 section 1.2): the one 2x2 box law behind product P1.
 // The lane's CPU producer (LaneCpuProducts.h), the optical-flow producer's 8-bit engine view
-// (MotionAheadProducer.cpp HalfLuma8) and the GLSL accessors `vpu_half_luma` / `vpu_quarter_luma` all take their
+// (lane/EngineHalf8.h EngineHalf8) and the GLSL accessors `vpu_half_luma` / `vpu_quarter_luma` all take their
 // grid sizes, edge replication and rounding from here.
 //
 // Law (moved unchanged from the private copies):

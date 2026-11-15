@@ -3,7 +3,7 @@
 //
 // refs/105 phase 5a (owner O2 / O3): the GPU twin of the optical-flow producer's engine luma. On the producer's OWN
 // D3D11 device it reads the ONE uploaded raw frame (an EarlyUpload slot opened there, EarlyUpload::AcquireReader) and
-// writes the 8-bit engine view the NVOF engine takes - byte-identical to the CPU path (MotionAhead::HalfLuma8 and the
+// writes the 8-bit engine view the NVOF engine takes - byte-identical to the CPU path (VpFrameAnalysis::EngineHalf8, lane/EngineHalf8.h, and the
 // producer's quarter step) by construction: the same integer law (VpUnit::HalfLuma U3 taps, the engine-8 finish, the
 // quarter rounding), pinned by EngineLumaGpuTwinTests.
 //

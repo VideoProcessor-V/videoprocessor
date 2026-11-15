@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// refs/105 phase 5a: the GPU twin of the optical-flow producer's engine luma (MotionAhead::HalfLuma8 + the producer's
+// refs/105 phase 5a: the GPU twin of the optical-flow producer's engine luma (VpFrameAnalysis::EngineHalf8 + the producer's
 // quarter step, MotionAheadProducer.cpp). Compute shader, cs_5_0, compiled at run time by EngineLumaGpu.cpp, which
 // #includes this file as one C++ raw string literal (the R"VPHLSL( ... )VPHLSL" markers below). Integer arithmetic only:
 // the bytes equal the CPU law by construction (EngineLumaGpuTwinTests pins it).
@@ -36,7 +36,7 @@ uint WordAt(uint byteOffset, uint row)
 	return b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
 }
 
-// The 10-bit luma code of pixel (x, y), as MotionAhead::HalfLuma8 decodes it.
+// The 10-bit luma code of pixel (x, y), as VpFrameAnalysis::EngineHalf8 decodes it.
 uint CodeAt(uint x, uint y)
 {
 	if (packing == 0u)

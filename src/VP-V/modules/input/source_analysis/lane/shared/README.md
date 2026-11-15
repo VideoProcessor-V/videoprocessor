@@ -33,7 +33,7 @@ The one 2x2 box law of the half / quarter luma pyramid behind product P1 (doc 62
     work group, 64 x 64 tile `lq_tile_`); consumer the output-domain search's LUMAQ pass.
 
 Consumers migrated (identity, proven in their test files): the lane producer (`LaneCpuProducts.h` HalfLumaRows / QuarterFromHalf,
-`LaneProductsTests.cpp`) and the NVOF producer's 8-bit box (`MotionAheadProducer.cpp` HalfLuma8, `VectorStoreTests.cpp`).
+`LaneProductsTests.cpp`) and the NVOF producer's 8-bit box (`lane/EngineHalf8.h` EngineHalf8, moved from the producer by 15b A6, `VectorStoreTests.cpp`).
 GPU consumers above were moved with the arithmetic unchanged (same taps, order and IEEE operations, so bit-identical). The
 output-domain search's 4x4 output-luma boxes (`OutputDomainSearchGlsl.h` LUMAQ / LUMAC, an mpv user shader pinned
 byte-identical to `shaders/Temporal sigma-delta.glsl`) now splice the 4x4 variant; no private copy remains (U3 baseline 0).
@@ -55,7 +55,7 @@ view (R8_UNORM, half or quarter) the NVOF engine takes.
   YUV stay on the CPU path (the caller counts and shows it).
 - `Kernel`: `Open(device)`, `Run(context, raw, packing, width, height, quarter, out)`, `Close`, `LastError`; per device.
 - Phase 5a ships the kernel and its proof only; the producer switches to it in 5b.
-- Tests: `lane/tests/EngineLumaGpuTwinTests.cpp` (byte identity against `MotionAhead::HalfLuma8` + the quarter step for
+- Tests: `lane/tests/EngineLumaGpuTwinTests.cpp` (byte identity against `VpFrameAnalysis::EngineHalf8` + the quarter step for
   every twin format, odd half / quarter edges, v210 widths ending mid-group, padded strides, 4K; one case through an
   `EarlyUpload` slot on a second reader device).
 
@@ -74,7 +74,7 @@ view (R8_UNORM, half or quarter) the NVOF engine takes.
   it never uploads a second time.
 - CPU path stays (visible, never log-only): no slot on this publish (capture_upload render, pool full), a format
   outside O2 (RGB, DV, SDR tunnel, full range), `AcquireReader` / `Run` failure, or a reader detach that timed out
-  (`readerDetachTimeouts`). The frame then goes to the existing CPU `HalfLuma8` path. The reason is counted per
+  (`readerDetachTimeouts`). The frame then goes to the existing CPU path (P1, else the owner's `EngineHalf8`). The reason is counted per
   cause and shown: the Ctrl+I motion line ("engine luma: CPU (reason)"), a one-time notice on the first fallback
   per source, the Config status row and the Ctrl+Alt+D dump. A timed-out detach also stops the twin for that
   source until the next Open (no retry loop).

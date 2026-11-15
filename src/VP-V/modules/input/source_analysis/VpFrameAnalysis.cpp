@@ -345,7 +345,7 @@ namespace VpFrameAnalysis
 
 	bool P1EngineViewDiffersFromProducer(const AnalysisLumaSource& source)
 	{
-		// Mirrors MotionAheadProducer.cpp HalfLuma8's planar16 / rgbOwnDecode / full-range 4:2:2 split (the producer's own
+		// Mirrors lane/EngineHalf8.h EngineHalf8's planar16 / rgbOwnDecode / full-range 4:2:2 split (the producer's own
 		// codes): planar P010 / P210 at limited range equal the shared decode's codes; at full range they are raw words.
 		const VideoFrameEncoding e = source.encoding;
 		if (source.format == AnalysisLumaFormat::NativeRgb)

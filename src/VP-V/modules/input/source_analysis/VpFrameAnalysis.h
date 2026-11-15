@@ -82,7 +82,7 @@ namespace VpFrameAnalysis
 	// out = HalfDim(w) x HalfDim(h) bytes. False when there is no view.
 	bool LiveEngine8(const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& hw, int& hh);
 
-	// The named exception (doc 105 phase 4b, doc 91 D C9): formats whose producer half (MotionAhead::HalfLuma8) decodes its
+	// The named exception (doc 105 phase 4b, doc 91 D C9): formats whose producer half (VpFrameAnalysis::EngineHalf8) decodes its
 	// own codes, which are not the shared decode's - RGB structure luma (R + 2G + B) / 4 (R12B, R12L, r210, R10b, R10l, 8-bit
 	// BGRA / ARGB) and raw full-range 4:2:x words (P010 / P210 / v210 / UYVY at full range). For these the engine view of P1
 	// is NOT byte-identical to the producer's; commit B keeps the producer's own decode for them unless EPE evidence shows

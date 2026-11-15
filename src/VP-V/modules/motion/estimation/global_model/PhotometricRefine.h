@@ -19,7 +19,7 @@
 
 namespace CameraModel
 {
-	// One luma plane at engine scale: exactly one of data8 (the producer's 8-bit HalfLuma8 / quarter buffer) or
+	// One luma plane at engine scale: exactly one of data8 (the producer's 8-bit P1 engine half / quarter buffer) or
 	// data16 (R16 half luma, core/Products.h P1) is set.
 	struct LumaPlane
 	{
@@ -36,7 +36,7 @@ namespace CameraModel
 	// The pair: `from` = frame pairFrom (N-1, the template), `to` = frame pairTo (N). Both planes cover the WHOLE
 	// frame (not only the active picture) at the same size. Luma pixel (i, j) is the box of source pixels
 	// [s*i, s*(i+1)) x [s*j, s*(j+1)), centre s*(i + 0.5) in frame px (s = sourcePxPerPixel: 2 for the half-size
-	// search, 4 for the quarter-size 4K search; the producer's HalfLuma8 2x2 box and its quarter 2x2 box of that).
+	// search, 4 for the quarter-size 4K search; the P1 engine half's 2x2 box and its quarter 2x2 box of that).
 	struct LumaPairView
 	{
 		LumaPlane from, to;

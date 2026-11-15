@@ -10,7 +10,7 @@
 // ISeededBackend) with the visible entry LongPair::Decision / StatusLine ("motion: long-pair seeded search (NVOF with
 // hints unavailable: <reason>)"). A pair submitted WITHOUT a hint runs the same session unhinted (not a fallback).
 //
-// Inputs are CPU 8-bit half-luma planes (as the look-ahead producer's HalfLuma8 makes them); the service copies them
+// Inputs are CPU 8-bit half-luma planes (the P1 engine half the look-ahead producer reads); the service copies them
 // on submit. All GPU work happens on the service's own D3D11 device on the render adapter, never on the render thread.
 // Module side only: bound to IVectorEngine at P5a (the renderer item lists do not compile this file yet).
 #pragma once

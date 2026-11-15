@@ -14,7 +14,7 @@
 // improvement) run on the CPU from the read-back values with the CPU code's own geometry functions.
 //
 // Input: one interface (RefineLumaInput). Stage 1 implements the CPU-upload path only (RefineUploadInput: the
-// producer's HalfLuma8 / quarter 8-bit buffer, or full-resolution 10-bit codes from AnalysisLumaSource as R16);
+// producer's P1 engine half / quarter 8-bit buffer, or full-resolution 10-bit codes from AnalysisLumaSource as R16);
 // the twin / fence inputs (lane\shared EngineLumaGpu) are a later swap behind the same interface. Not wired
 // anywhere yet (no setting, no status line). See README.md "Photometric refinement (R3)".
 #pragma once
