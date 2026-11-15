@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // refs/105 phase 5a: the GPU twin of the optical-flow producer's engine luma (VpUnit::EngineLumaGpu) is byte-identical to
-// the CPU law - MotionAhead::HalfLuma8 for the half view, then the producer's quarter step (a copy of
+// the CPU law - VpFrameAnalysis::EngineHalf8 (the former MotionAhead::HalfLuma8, moved by 15b A6) for the half view, then the producer's quarter step (a copy of
 // MotionAheadProducer.cpp Producer::Process, the `quarterBuffer` loop) - for P010, P210, v210, UYVY and HDYC on random
 // bytes, odd half / quarter edges, v210 widths that end mid-group, padded strides and one 3840x2160 frame; and once
 // through an EarlyUpload slot opened on a second reader device (owner O3: one upload, read by the producer's own device).
@@ -102,7 +102,7 @@ namespace VideoProcessorTest
 		{
 			std::vector<uint8_t> lumaBuffer;
 			int halfW = 0, halfH = 0;
-			Assert::IsTrue(MotionAhead::HalfLuma8(source, lumaBuffer, halfW, halfH), L"HalfLuma8 refused the source");
+			Assert::IsTrue(VpFrameAnalysis::EngineHalf8(source, lumaBuffer, halfW, halfH), L"HalfLuma8 refused the source");
 			outW = halfW;
 			outH = halfH;
 			if (!quarter)

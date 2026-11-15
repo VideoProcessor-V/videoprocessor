@@ -254,9 +254,9 @@ namespace MotionAheadLumaTest
 			c.rowBytes = static_cast<size_t>(W) * 2; c.format = AnalysisLumaFormat::NativeYuv422; c.encoding = VideoFrameEncoding::UYVY; c.backingOwner = u;
 			std::vector<uint8_t> la, lb, lc;
 			int aw = 0, ah = 0, bw = 0, bh = 0, cw = 0, ch = 0;
-			Assert::IsTrue(MotionAhead::HalfLuma8(a, la, aw, ah), L"P010");
-			Assert::IsTrue(MotionAhead::HalfLuma8(b, lb, bw, bh), L"v210 (is the source valid?)");
-			Assert::IsTrue(MotionAhead::HalfLuma8(c, lc, cw, ch), L"UYVY");
+			Assert::IsTrue(VpFrameAnalysis::EngineHalf8(a, la, aw, ah), L"P010");
+			Assert::IsTrue(VpFrameAnalysis::EngineHalf8(b, lb, bw, bh), L"v210 (is the source valid?)");
+			Assert::IsTrue(VpFrameAnalysis::EngineHalf8(c, lc, cw, ch), L"UYVY");
 			Assert::IsTrue(aw == bw && ah == bh && aw == cw && ah == ch && aw == W / 2 && ah == H / 2);
 			int maxV = 0, maxU = 0;
 			for (size_t i = 0; i < la.size(); ++i)
@@ -330,9 +330,9 @@ namespace MotionAheadRgbLumaTest
 			};
 			std::vector<uint8_t> a, b, c;
 			int w1 = 0, h1 = 0, w2 = 0, h2 = 0, w3 = 0, h3 = 0;
-			Assert::IsTrue(MotionAhead::HalfLuma8(source(r12b, static_cast<size_t>(W / 8) * 36, VideoFrameEncoding::R12B), a, w1, h1), L"R12B");
-			Assert::IsTrue(MotionAhead::HalfLuma8(source(r12l, static_cast<size_t>(W / 2) * 9, VideoFrameEncoding::R12L), b, w2, h2), L"R12L");
-			Assert::IsTrue(MotionAhead::HalfLuma8(source(r210, static_cast<size_t>(W) * 4, VideoFrameEncoding::R210), c, w3, h3), L"r210");
+			Assert::IsTrue(VpFrameAnalysis::EngineHalf8(source(r12b, static_cast<size_t>(W / 8) * 36, VideoFrameEncoding::R12B), a, w1, h1), L"R12B");
+			Assert::IsTrue(VpFrameAnalysis::EngineHalf8(source(r12l, static_cast<size_t>(W / 2) * 9, VideoFrameEncoding::R12L), b, w2, h2), L"R12L");
+			Assert::IsTrue(VpFrameAnalysis::EngineHalf8(source(r210, static_cast<size_t>(W) * 4, VideoFrameEncoding::R210), c, w3, h3), L"r210");
 			int maxAB = 0, maxAC = 0, maxRef = 0;
 			for (int y = 0; y < h1; ++y)
 				for (int x = 0; x < w1; ++x)
@@ -610,7 +610,7 @@ namespace OpticalFlowTrustTest
 	};
 }
 
-// U3 / C1: MotionAhead::HalfLuma8's 2x2 box now calls VpUnit::HalfLuma (taps, sum and the engine-view finish); the decode
+// U3 / C1: VpFrameAnalysis::EngineHalf8's (the former MotionAhead::HalfLuma8, moved by 15b A6) 2x2 box now calls VpUnit::HalfLuma (taps, sum and the engine-view finish); the decode
 // path is untouched. The frozen loop below is the private box it replaced, applied to the decoded 10-bit codes.
 namespace MotionAheadHalfLumaUnitTest
 {
@@ -643,7 +643,7 @@ namespace MotionAheadHalfLumaUnitTest
 					a.format = AnalysisLumaFormat::NativeRgb; a.encoding = VideoFrameEncoding::R210; a.backingOwner = rgb;
 					std::vector<uint8_t> out;
 					int hw = 0, hh = 0;
-					Assert::IsTrue(MotionAhead::HalfLuma8(a, out, hw, hh), L"HalfLuma8");
+					Assert::IsTrue(VpFrameAnalysis::EngineHalf8(a, out, hw, hh), L"HalfLuma8");
 					Assert::AreEqual((W + 1) / 2, hw);
 					Assert::AreEqual((H + 1) / 2, hh);
 					// The frozen private box (verbatim) over the decoded codes.

@@ -82,7 +82,7 @@ namespace P1AcquireSourceTestsNs
 				if (Identical(kind))
 				{
 					Assert::IsTrue(read && how != P1ReadKind::None, KindName(kind));
-					Assert::IsTrue(MotionAhead::HalfLuma8(f.source, want, ww, wh), KindName(kind));
+					Assert::IsTrue(VpFrameAnalysis::EngineHalf8(f.source, want, ww, wh), KindName(kind));   // 15b A6: former HalfLuma8
 					Assert::IsTrue(gw == ww && gh == wh && got == want, KindName(kind));
 					Assert::AreEqual<uint64_t>(1u, reader.Acquired(), KindName(kind));
 				}

@@ -751,11 +751,12 @@ namespace ProductCatalogTestsNs
 					++dpTr;
 			Assert::AreEqual(size_t(6), dpTr, L"DP and TR each: P10, P11, P4 not read today");
 			// WAIVER-B3Z-02 (coordinator approved 2026-11-12): NotRead = DP / TR 6 + producer P1 + matcher P1, P4 + identification P4 = 10.
-			Assert::AreEqual(size_t(10), cNotRead, L"DP / TR's six + the F1 rows (782 P1, 781 P1 / P4, 776 P4)");
+			// WAIVER-15B-A6-TESTS (15b A6, 2026-11-15): the producer reads P1 now (P1EngineSource), its flag is gone: 6 + 2 + 1 = 9.
+			Assert::AreEqual(size_t(9), cNotRead, L"DP / TR's six + the F1 rows (781 P1 / P4, 776 P4)");
 			const uint16_t idProducer = uint16_t(kCatalogConsumerIdBase + 14), idMatcher = uint16_t(kCatalogConsumerIdBase + 13),
 				idIdentity = uint16_t(kCatalogConsumerIdBase + 8);
-			for (const ProductId p : { kP1HalfLuma })
-				Assert::IsTrue(ConsumerFlagOf(idProducer, p) && ConsumerFlagOf(idProducer, p)->kind == FlagKind::NotRead, L"782 P1 not read");
+			for (const ProductId p : { kP1HalfLuma })   // WAIVER-15B-A6-TESTS: 782 reads P1 (no flag of any kind on it)
+				Assert::IsNull(ConsumerFlagOf(idProducer, p), L"782 P1 read: no NotRead flag");
 			for (const ProductId p : { kP1HalfLuma, kP4SourceStats })
 				Assert::IsTrue(ConsumerFlagOf(idMatcher, p) && ConsumerFlagOf(idMatcher, p)->kind == FlagKind::NotRead, L"781 P1 / P4 not read");
 			Assert::IsTrue(ConsumerFlagOf(idIdentity, kP4SourceStats) && ConsumerFlagOf(idIdentity, kP4SourceStats)->kind == FlagKind::NotRead);
@@ -766,10 +767,10 @@ namespace ProductCatalogTestsNs
 				if (f.input == kP4SourceStats && (f.consumerId == kCatalogConsumerIdBase + 0 || f.consumerId == kCatalogConsumerIdBase + 1))
 					Assert::AreEqual(std::string("D10"), std::string(f.item), L"DP / TR P4: the D10 reader switch (C7 landed without it)");
 			// The exact P3 set: 4 synthesis consumers + DP, TR, adaptive downscale read the live matcher field at render (external view);
-			// the camera fit reads P3 through SeedFieldOf (view); identification reads P5 through the tap (view). 10 + 7 + 2 = 19.
+			// the camera fit reads P3 through SeedFieldOf (view); identification reads P5 through the tap (view). 9 + 7 + 2 = 18 (WAIVER-15B-A6-TESTS: was 10 + 7 + 2 = 19).
 			Assert::AreEqual(size_t(7), cExt, L"synthesis x4 + DP + TR + adaptive downscale: P3 read at render");
 			Assert::AreEqual(size_t(2), cViews, L"camera fit: P3 via SeedFieldOf; identification: P5 via the tap");   // WAIVER-B3Z-02 (coordinator approved 2026-11-12)
-			Assert::AreEqual(size_t(19), ConsumerFlags().size());   // WAIVER-B3Z-02 (coordinator approved 2026-11-12)
+			Assert::AreEqual(size_t(18), ConsumerFlags().size());   // WAIVER-B3Z-02 (coordinator approved 2026-11-12); WAIVER-15B-A6-TESTS 19 -> 18
 			for (const ConsumerFlag& f : ConsumerFlags())
 				if (f.kind != FlagKind::NotRead && !(f.consumerId == idIdentity && f.input == kP5MonitorTiles))
 					Assert::IsTrue(f.input == kP3AnalysisField, L"the view / external-view consumer flags are the P3 render-time reads (and 776 P5)");

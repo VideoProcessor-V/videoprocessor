@@ -259,8 +259,8 @@ namespace SharedLumaEquivalenceTestsNs
 				const Pair pair = MakePair(kind, 5);
 				std::vector<uint8_t> a, b;
 				int wa = 0, ha = 0, wb = 0, hb = 0;
-				Assert::IsTrue(MotionAhead::HalfLuma8(pair.plain.source, a, wa, ha));
-				Assert::IsTrue(MotionAhead::HalfLuma8(pair.shared.source, b, wb, hb));
+				Assert::IsTrue(VpFrameAnalysis::EngineHalf8(pair.plain.source, a, wa, ha));   // 15b A6: former HalfLuma8
+				Assert::IsTrue(VpFrameAnalysis::EngineHalf8(pair.shared.source, b, wb, hb));
 				Assert::IsTrue(wa == wb && ha == hb && a == b, Where(kind, 5, L"NVOF half luma").c_str());
 			}
 		}

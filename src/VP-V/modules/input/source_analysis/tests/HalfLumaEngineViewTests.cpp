@@ -396,7 +396,7 @@ namespace HalfLumaEngineViewTestsNs
 					std::vector<uint8_t> a, b;
 					int wa = 0, ha = 0, wb = 0, hb = 0;
 					Assert::IsTrue(FrozenHalfLuma8(f.source, a, wa, ha));
-					Assert::IsTrue(MotionAhead::HalfLuma8(f.source, b, wb, hb));
+					Assert::IsTrue(VpFrameAnalysis::EngineHalf8(f.source, b, wb, hb));   // 15b A6: the former MotionAhead::HalfLuma8, moved
 					Assert::IsTrue(wa == wb && ha == hb && a == b, Where(kind, w, h, L"frozen vs live HalfLuma8").c_str());
 				}
 			}
