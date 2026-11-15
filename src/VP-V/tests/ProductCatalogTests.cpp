@@ -676,7 +676,8 @@ namespace ProductCatalogTestsNs
 				}
 			}
 			// The exact set (a new unread declaration must add its flag here AND in ProductFlags()).
-			Assert::AreEqual(size_t(3), notYet, L"P2, P2m, P3 declare P1 and read private copies (C9)");
+			// WAIVER-15B-A6-TESTS2 (15b A6, 2026-11-15): P2 consumes P1 now (P1EngineSource), its flag is gone: 3 -> 2.
+			Assert::AreEqual(size_t(2), notYet, L"P2m, P3 declare P1 and read private copies (C9)");
 			Assert::AreEqual(size_t(4), views, L"P10 -> tap view, P14g -> source-frame tap view, P15 / P15c -> FrameQuality view of the P5 tiles (WAIVER-P15DECL-01: 2 + 2)");
 			for (ProductId p : { kQualityPattern, kQualityPatternCausal }) {
 				bool flagged = false;
@@ -687,8 +688,19 @@ namespace ProductCatalogTestsNs
 			Assert::AreEqual(size_t(1), ext, L"P7 reads P2 via FlowOf");
 			Assert::AreEqual(size_t(1), reserved, L"P10c has no producer");
 
-			// 2. The P2 / P2m / P3 declarations of P1 are KEPT (graph order unchanged), flagged rather than deleted.
-			for (ProductId p : { kP2VectorPair, kP2mMatcherPair, kP3AnalysisField }) {
+			// 2. The P2 / P2m / P3 declarations of P1 are KEPT (graph order unchanged); P2m / P3 flagged rather than deleted, P2 read
+			// (WAIVER-15B-A6-TESTS2: P2 reads P1 through P1EngineSource, so it carries no flag and its declaration is still kept).
+			{
+				bool p2Flagged = false, p2DeclaresP1 = false;
+				for (const ProductFlag& f : ProductFlags())
+					p2Flagged = p2Flagged || (f.product == kP2VectorPair && f.input == kP1HalfLuma);
+				const ProductDecl& d2 = reg.Get(kP2VectorPair);
+				for (size_t i = 0; i < d2.inputCount; ++i)
+					p2DeclaresP1 = p2DeclaresP1 || d2.inputs[i].product == kP1HalfLuma;
+				Assert::IsTrue(p2DeclaresP1, L"P2: the P1 declaration is kept");
+				Assert::IsFalse(p2Flagged, L"P2: reads P1 (no flag)");
+			}
+			for (ProductId p : { kP2mMatcherPair, kP3AnalysisField }) {
 				bool flagged = false;
 				for (const ProductFlag& f : ProductFlags())
 					flagged = flagged || (f.product == p && f.input == kP1HalfLuma && f.kind == FlagKind::NotYetConsumed);
