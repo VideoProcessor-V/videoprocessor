@@ -73,6 +73,9 @@ CROSS_UNIT_OWNER = {
     "fbo_float32": "scaling.output",               # card: Colour > Range and precision (named there; control on Bill's Processing page)
     "intent_display": "control.diagnostics",        # card: Input > Source intent; the display-intent report
     "intent_black": "drive.led_compensation",      # card: Input > Source intent; read by the LED compensation
+    # C5 batch B (lead 19 R19-24/R19-28): card Motion > Scene changes: soft reset; read by detail pulse, texture restore
+    # and temporal detail (repair). Not a detector setting (the scene/fade detector stays automatic, owner 2026-11-15 12:20).
+    "cut_soft_reset": "repair.texture_restore",
 }
 # A second row for a cross-unit key, documented where the control is presented (the card's own unit), is accepted
 # (P8-5: occlusion_mask, owned by motion.consumers, is presented on the Output > Temporal dither card).
