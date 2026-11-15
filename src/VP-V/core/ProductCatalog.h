@@ -598,10 +598,12 @@ inline const std::vector<ConsumerFlag>& ConsumerFlags()
         { uint16_t(kCatalogConsumerIdBase + 1), kP11RegionBlockStats, FlagKind::NotRead, "C10", "private 16-px tiles" },
         { uint16_t(kCatalogConsumerIdBase + 1), kP4SourceStats, FlagKind::NotRead, "D10", "private cut / fade logic" },
         // AUDIT-R2 F1 (B3-Z Z2): the optical-flow producer, the matcher and source identification print their declared reads as actual
-        // otherwise. The producer and the matcher keep private half-luma copies (the P2 / P2m -> P1 product flags above); the matcher's M3
+        // otherwise. The matcher keeps private half-luma copies (the P2m -> P1 product flag above); the matcher's M3
         // histogram is the shared unit U6 computed privately in its trust pass, not the P4 product; identification's chain reads the
         // source-frame tap (the P14g view above), and no P4 read exists in the identity tree.
-        { uint16_t(kCatalogConsumerIdBase + 14), kP1HalfLuma, FlagKind::NotRead, "C9", "own HalfLuma8 copy (MotionAheadProducer.h HalfLuma8)" },
+        // 15b A6 (2026-11-15): the optical-flow producer (consumer +14) READS P1 - only through the P1 owner's reader
+        // (input/source_analysis P1EngineSource.h: P1 via Acquire, else the owner's engine-codes variant lane/EngineHalf8.h); its private
+        // HalfLuma8 copy is deleted, so its NotRead flag is removed.
         { uint16_t(kCatalogConsumerIdBase + 13), kP1HalfLuma, FlagKind::NotRead, "C9", "own Downsample copies" },
         { uint16_t(kCatalogConsumerIdBase + 13), kP4SourceStats, FlagKind::NotRead, "D8",
           "M3 histogram computed privately (matcher/DejudderWarp.cpp FrameTrustHeader / FrameTrustBody, SourceStats::CoarseHist*)" },

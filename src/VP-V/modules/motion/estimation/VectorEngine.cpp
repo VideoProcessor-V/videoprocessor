@@ -11,7 +11,7 @@
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/MotionRecordPublish.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
-#include <VP-V/modules/input/source_analysis/P1AcquireSource.h>
+#include <VP-V/modules/input/source_analysis/P1EngineSource.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/motion/estimation/VectorEngineFallbackSync.h>
 
@@ -116,10 +116,11 @@ namespace VpMotion
 			// render-time fallback keeps the matcher's preset (medium).
 			const NvOpticalFlow::Preset preset = NvOpticalFlow::Preset::Slow;
 			producer->SetSlot(p2Slot);   // SK-MV: the producer publishes P2 into the engine's slot (it owns no store)
-			// L-B4 (a): the producer reads its engine luma from the skeleton's P1 (Acquire CPU form from its thread), never recomputes it.
+			// L-B4 (a) + 15b A6: the producer reads its engine luma only through the P1 owner's reader: the skeleton's P1 (Acquire CPU
+			// form from its thread), else the owner's engine-codes variant fill (RGB / full-range, or a P1 miss). It decodes nothing itself.
 			{
 				const void* memoHost = host_;
-				producer->SetP1Source(std::make_shared<VpFrameAnalysis::P1AcquireSource>([memoHost](uint64_t seq) {
+				producer->SetP1Source(std::make_shared<VpFrameAnalysis::P1EngineSource>([memoHost](uint64_t seq) {
 					const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(memoHost, seq);
 					return fm.Valid() ? fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu) : VpSkeleton::AcquireResult();
 				}));

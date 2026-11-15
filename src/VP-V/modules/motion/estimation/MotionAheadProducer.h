@@ -22,6 +22,7 @@
 
 #include <AnalysisLumaSource.h>
 #include <VP-V/core/LaneInterfaces.h>
+#include <VP-V/modules/input/source_analysis/lane/EngineHalf8.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/ProducerJobs.h>
 #include <VP-V/modules/motion/estimation/EngineLumaRing.h>
@@ -202,11 +203,6 @@ namespace MotionAhead
 			flow.fbError.clear();
 	}
 
-	// The half-size 8-bit luma of a frame ((w + 1) / 2 x (h + 1) / 2, 2 x 2
-	// averaged; 10-bit codes / 4): P010 / P210 planes read directly, other
-	// formats through the source's sampler. False when the source is not valid.
-	bool HalfLuma8(const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH);
-
 	class Producer
 	{
 	public:
@@ -241,9 +237,14 @@ namespace MotionAhead
 		void SetTargetSize(int w, int h) { targetW.store(w, std::memory_order_release); targetH.store(h, std::memory_order_release); }
 		// L-B4 (a): the frame's P1 (the skeleton's half luma) is the source of the 8-bit engine luma, read through this reader
 		// (Acquire(kP1HalfLuma, seq, Cpu) from this thread); null / a miss / a format whose engine codes differ from P1's
-		// (RGB, full-range 4:2:x: FIX-B4-RGB) = the producer's own HalfLuma8 decode. Any thread.
+		// (RGB, full-range 4:2:x: FIX-B4-RGB) = the P1 owner's engine-codes variant fill (15b A6: VpFrameAnalysis::P1EngineSource
+		// wraps both; the producer keeps no decode). Null = the owner's variant fill alone (EngineHalf8Fill, the default). Any thread.
 		void SetP1Source(std::shared_ptr<VpSkeleton::IP1Source> source)
-		{ std::lock_guard<std::mutex> lock(p1Mutex); p1Source = std::move(source); }
+		{
+			if (!source) source = std::make_shared<VpFrameAnalysis::EngineHalf8Fill>();
+			std::lock_guard<std::mutex> lock(p1Mutex);
+			p1Source = std::move(source);
+		}
 		uint64_t LastSubmitted() const { return lastSubmitted.load(std::memory_order_acquire); }
 		// Fixed-constant batch B3 (2026-10-18): the pending submissions follow the depth in use
 		// (MotionAhead::PendingJobsFor: 6 at the default depth, as before).
@@ -337,7 +338,7 @@ namespace MotionAhead
 		bool WalkActiveLocked() const;                    // W2-C5b, under mutex
 		void ReleaseStaleRequestTextures(int w, int h);   // W2-C5b: the off-chain textures go on an engine size change
 		void Answer(OnDemand::Pending& pending, OnDemand::PairResult result);
-		// The frame's 8-bit luma at the engine size (HalfLuma8, then the quarter step when the target asks for it).
+		// The frame's 8-bit luma at the engine size (the P1 reader's engine half, then the quarter step when the target asks for it).
 		// False = nothing to do: not a readable frame, or a size this producer does not make.
 		bool LumaAtTarget(uint64_t sequence, const AnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& w, int& h);
 		// One engine run on (a, b) at w x h, read back into a new Flow with its global motion and trust extras. ran = the

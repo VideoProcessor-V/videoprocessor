@@ -40,7 +40,9 @@ VP owns two file pairs in this folder (moved by `git mv` in M2 step 10): `Source
   - `LiveEngine8(source, out, hw, hh)`: the P1 engine half through the shared decode (the live fill): `DecodeSharedLuma`, `SourceViewOf`, `HalfLumaRows`, `Engine8Half`. False without a 10-bit view (`Engine8Half` is exact for msbShift 6 only).
   - `P1EngineViewDiffersFromProducer(source)`: the named exception (RGB structure luma; P010 / P210 / v210 / UYVY at full range). Commit B keeps the producer's own decode for these unless EPE evidence shows otherwise (doc 91 D C9).
   - `P1Reader` (implements `VpSkeleton::IP1Source`, `core/LaneInterfaces.h`): `ReadEngine8(seq, source, out, hw, hh, how)` returns the lane's published P1 under the slot seqlock (`PublishedEngine8Of`, `core/AnalysisLane.h`), else the live fill (`how`: `LanePublished` / `LiveFill`). Counters: `LanePublished`, `FilledByMotion` (p1FilledByMotion), `SeqlockRetries` (recycled copies), `Unread`. One reader per calling worker. No production user today (the motion producer reads through `P1AcquireSource`).
-- `P1AcquireSource.h` (L-B4 step (a); implements `VpSkeleton::IP1Source`): the motion producer's P1 reader over the skeleton, wired by `motion/estimation/VectorEngine.cpp` (`MemoForHost` -> `Acquire(kP1HalfLuma, seq, Cpu)`). Never recomputes P1: a miss reads false and the producer keeps its own `HalfLuma8`.
+- `P1AcquireSource.h` (L-B4 step (a); implements `VpSkeleton::IP1Source`): the motion producer's P1 reader over the skeleton, wired by `motion/estimation/VectorEngine.cpp` (`MemoForHost` -> `Acquire(kP1HalfLuma, seq, Cpu)`). Never recomputes P1: a miss reads false and `P1EngineSource` (below) runs the owner's engine-codes fill.
+- `lane/EngineHalf8.h` (15b A6, header-only, in the P1 lane owner folder): `EngineHalf8(source, out, hw, hh)`, the engine-codes variant of P1 (8-bit half luma from P010/P210, v210, UYVY/HDYC, R12B, R12L, r210/R10b/R10l, BGRA/ARGB, else the source's sampler; FIX-B4-RGB codes kept), moved unchanged from the motion producer's former `HalfLuma8`; `EngineHalf8Fill` is its `IP1Source` (counters `Filled`, `Unreadable`).
+- `P1EngineSource.h` (15b A6, header-only): the producer's ONE engine-luma reader (wired by `motion/estimation/VectorEngine.cpp`): `P1AcquireSource` first, else `EngineHalf8Fill`, counted `VariantFilled` (a format whose engine codes are not P1's, or another tap depth) or `MissFilled` (P1 not readable for the frame); neither = false, the producer publishes nothing and the consumer takes the matcher path (the existing fallback line). Bytes identical to the old producer path in every case.
   - Refuses (counted `OwnDecode`, no Acquire): the named exception formats (`P1EngineViewDiffersFromProducer`) and a reader constructed with a P1 tap shift other than 6 (`kExactP1TapMsbShift`; e.g. a 12-bit `SourceViewOf12` lane, msbShift 4), since `Engine8Half` is exact for msbShift 6 only.
   - Refuses (counted `Unread`): no Acquire function, an Unavailable result, or a result whose size is not exactly `HalfLumaBytes(dims)`.
   - `how`: `LanePublished` for a lane-slot hit, `LiveFill` for a memo result; the memo cases are counted apart as `FilledAtRead` (this read ran the owner fill) and `MemoReused`. Counters `Acquired`, `Unread`, `OwnDecode`, `FilledAtRead`, `MemoReused` have no on-screen consumer yet (102b L-B4-P1-COUNTERS-NO-CONSUMER). Tests: `tests/P1AcquireSourceTests.cpp`.
@@ -305,6 +307,11 @@ Chain tests:
 - srcres latch + crossfade checks
 
 ## Design goal, philosophy and decisions
+
+- 15b A6 (plan `D:/codex/vp-handover/lead18/coreplan-C10-15b-PC-grain.md` A6, lead18 2026-11-15; brief from batch-B lead 3, 2026-11-15): the
+  input owner holds every half-luma decode; the motion producer keeps none (rule 1, one computation per shared unit). The engine-codes
+  variant (`EngineHalf8`) is an owner fill reached through the producer's `IP1Source`, not a memo-published product: a memo variant would
+  need a per-seq `AnalysisLumaSource` provider for the owner fill, which does not exist yet (listed in the 15b report).
 
 - ONE analysis-luma decode unit (`AnalysisAxis10.h`, re-exported by `AnalysisLumaDomain.h`): 12-bit is carried as FRACTIONS on the
   10-bit axis (Q6 = axis * 64, the 16-bit lane scale), so every threshold keeps its 10-bit meaning and 10-bit sources stay
