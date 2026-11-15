@@ -78,6 +78,10 @@ namespace Vpv
 			uint64_t liveFills = 0;       // SceneOf answered by classifying the P4 records now (and filled the store when it holds the record)
 			uint64_t cacheHits = 0;       // SceneOf answered from this frame's live classification (no second classification)
 			uint64_t unknown = 0;         // SceneOf could not answer
+			// U7's multi-frame fade run (unit version 2) on a ring miss: rebuilt exactly from older P4 records (joined a ring entry or the
+			// stream start), or with REDUCED evidence (the run starts only a few pairs back; a slow fade may be found later). Rule 5.
+			uint64_t fadeRunRebuilt = 0;
+			uint64_t fadeRunReduced = 0;
 		};
 
 		// What the engine feed did (render thread): shown on the status lines, read by tests.
