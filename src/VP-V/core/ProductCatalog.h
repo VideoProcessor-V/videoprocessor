@@ -562,8 +562,9 @@ struct ConsumerFlag {
 inline const std::vector<ProductFlag>& ProductFlags()
 {
     static const std::vector<ProductFlag> flags = {
-        // D1: P2 / P2m / P3 keep their P1 declaration; they read their own half-luma copies until C9 makes it true (doc 93 section 2 D1).
-        { kP2VectorPair, kP1HalfLuma, FlagKind::NotYetConsumed, "C9", "reads its own half-luma copy (producer HalfLuma8); core/Products.h P2 declaration kept" },
+        // D1: P2m / P3 keep their P1 declaration; they read their own half-luma copies until C9 makes it true (doc 93 section 2 D1).
+        // 15b A6 (2026-11-15): P2 consumes P1 now (the producer reads only P1EngineSource: Acquire, else the owner's variant fill),
+        // so its not-yet-consumed flag is removed; the declaration was always kept.
         { kP2mMatcherPair, kP1HalfLuma, FlagKind::NotYetConsumed, "C9", "reads the matcher's own Downsample copies; core/Products.h P2m declaration kept" },
         { kP3AnalysisField, kP1HalfLuma, FlagKind::NotYetConsumed, "C9", "reads the matcher's own inner pyramids; core/Products.h P3 declaration kept" },
         // D2: P10 declares P13 and reads the lane's extended TAP (the one GPU luma of the frame), not the ring planes.

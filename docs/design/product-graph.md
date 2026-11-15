@@ -165,7 +165,6 @@ A declaration is what a product or consumer is wired to read, not proof the code
 
 | subject | input | flag | item | note |
 |---|---|---|---|---|
-| product p2_vector_pair | p1_half_luma | declared, not yet consumed | C9 | reads its own half-luma copy (producer HalfLuma8); core/Products.h P2 declaration kept |
 | product p2m_matcher_pair | p1_half_luma | declared, not yet consumed | C9 | reads the matcher's own Downsample copies; core/Products.h P2m declaration kept |
 | product p3_analysis_field | p1_half_luma | declared, not yet consumed | C9 | reads the matcher's own inner pyramids; core/Products.h P3 declaration kept |
 | product grain.split | p13_source_ring | actual input is a view | C9b | actual input = the lane tap view (modules/input/source_analysis/lane/LaneGpuProducts.cpp UploadTapRows: SourceFrameView luma uploaded to the tap texture) |
