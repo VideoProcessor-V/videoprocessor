@@ -103,6 +103,20 @@ namespace ScalerPass
 		}
 		const pl_filter_function kHermiteExact = { "hermite_exact", 2.0f, false, {}, {}, HermiteExactWeight };
 
+		// Bilinear (triangle 1 - x on [0,1]) is all-positive too, so libplacebo takes the same half-fetch
+		// hardware-bilinear path for it: one hardware fetch per pair of taps, the pair's split resolved by the
+		// texture unit's sub-texel fraction (8 fractional bits under D3D11, WARP included). On the parity picture
+		// (neighbour steps up to ~0.64) a fraction error up to 1/512 is 0.64 / 512 * 1023 = ~1.28 codes at 10-bit
+		// (TRX: 1.0084 at 2.22x). Same remedy as Hermite: identical weights on [0,1] plus the -1e-12 tail on
+		// (1,1.5), so radius > radius_zero and the exact one-tap-per-texel path runs with full-precision weights.
+		double BilinearExactWeight(const pl_filter_ctx*, double x)
+		{
+			x = x < 0 ? -x : x;
+			if (x < 1.0) return 1.0 - x;
+			return x < 1.5 ? -1e-12 : 0.0;
+		}
+		const pl_filter_function kBilinearExact = { "triangle_exact", 2.0f, false, {}, {}, BilinearExactWeight };
+
 		// True when libplacebo's ortho sampler will NOT use the half-fetch hardware-bilinear
 		// path for this filter (it does so exactly when radius == radius_zero).
 		bool ExactTapsTaken(const pl_filter_config& cfg)
@@ -118,9 +132,14 @@ namespace ScalerPass
 			return exact;
 		}
 
-		// The Hermite config is a constant (FilterConfig ignores the spec's parameters for it), so
-		// the filter is generated once, not on every Apply on the render thread.
+		// The Hermite and Bilinear configs are constants (FilterConfig ignores the spec's parameters for
+		// them), so each filter is generated once, not on every Apply on the render thread.
 		bool HermiteTakesExactTaps(const pl_filter_config& cfg)
+		{
+			static const bool exact = ExactTapsTaken(cfg);
+			return exact;
+		}
+		bool BilinearTakesExactTaps(const pl_filter_config& cfg)
 		{
 			static const bool exact = ExactTapsTaken(cfg);
 			return exact;
@@ -146,7 +165,10 @@ namespace ScalerPass
 			c = pl_filter_hermite;
 			c.kernel = &kHermiteExact;
 			break;
-		case ScalerKernels::Kind::Bilinear: c = pl_filter_bilinear; break;
+		case ScalerKernels::Kind::Bilinear:
+			c = pl_filter_bilinear;
+			c.kernel = &kBilinearExact;
+			break;
 		default: c = pl_filter_ewa_lanczossharp; break;
 		}
 		return c;
@@ -233,6 +255,8 @@ namespace ScalerPass
 		const pl_filter_config cfg = FilterConfig(st.filter);
 		if (st.filter.kind == ScalerKernels::Kind::Hermite && !HermiteTakesExactTaps(cfg))
 			return fail("Hermite did not take the exact-tap ortho path (hardware-bilinear half fetches would cost ~1 code)");
+		if (st.filter.kind == ScalerKernels::Kind::Bilinear && !BilinearTakesExactTaps(cfg))
+			return fail("Bilinear did not take the exact-tap ortho path (hardware-bilinear half fetches would cost ~1 code)");
 		bool ok = true;
 		if (polar)
 			ok = Polar(dispatch, src.tex, textures[slot], ax0, ay0, ax1, ay1, outW, outH, cfg, st.antiring, &luts[slot][0]);

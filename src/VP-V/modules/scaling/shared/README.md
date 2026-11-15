@@ -70,7 +70,8 @@ model. Each decision cites the owner lines of refs/123 N0.
   `ScalerGpuParityAtTheBriefsRatios`). `hermite` therefore uses the same weights with a -1e-12 tail on (1, 1.5): far below the LUT
   resolution, but it makes radius > radius_zero. Cost: about 4x the texture reads of the 2-fetch path. `Apply` checks this once on an
   equivalent generated filter and REFUSES visibly (`LastError`, "did not take the exact-tap ortho path") if the exact path would not run.
-  This tail trick is temporary: it expires when the explicit fork flag lands (102b UPSC1-EXACT-TAPS-FLAG).
+  This tail trick is temporary: it expires when the explicit fork flag lands (102b UPSC1-EXACT-TAPS-FLAG). `bilinear` (triangle,
+  also all-positive) takes the same tail and the same visible refusal.
 
 ## Migration identity (proved by tests, B0 does not switch any user)
 
@@ -90,9 +91,10 @@ libplacebo are not modelled by the reference (parity tests use antiring 0 and eq
 has no number yet.
 
 - Hermite exact-tap fix (6ea4251e1/c502b30ba): not yet shown on a TRX. `ScalerGpuParityAtTheBriefsRatios` must pass on the fixed tip.
-- Bilinear (radius 1 == radius_zero) still takes libplacebo's hardware-bilinear path, with the same ~8-bit sub-texel fraction. It
-  passes parity at the one tested 2.22x case only. Either confirm it at every factor in the parity TRX, or tie it to 102b
-  UPSC1-EXACT-TAPS-FLAG. The tolerance stays 1 code.
+- Bilinear (radius 1 == radius_zero) took libplacebo's hardware-bilinear path and failed parity on WARP at 2.22x (1.0084 codes,
+  C4 TRX 2026-11-15). Fixed like Hermite (r2/c4-scalerfix): `bilinear` uses the triangle weights with the same -1e-12 tail on
+  (1, 1.5), and `Apply` refuses visibly if the exact path would not run. Tied to 102b UPSC1-EXACT-TAPS-FLAG with Hermite. The
+  tolerance stays 1 code; the parity TRX on the fixed tip is still to be shown.
 
 ## How to build / test
 
