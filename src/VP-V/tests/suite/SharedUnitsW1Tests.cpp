@@ -235,7 +235,7 @@ namespace SharedUnitsW1TestsNs2
 		TEST_METHOD(UnitVersionsAreStampedAndMatchTheCatalog)
 		{
 			Assert::AreEqual(VpSkeleton::Catalog::kExpectedStatsUnit, VpUnit::SourceStats::kUnitVersion);
-			Assert::AreEqual(1u, VpUnit::CutFadeJudge::kUnitVersion);
+			Assert::AreEqual(2u, VpUnit::CutFadeJudge::kUnitVersion);   // 2: the multi-frame fade law (102b U7-MULTIFRAME-FADE-LAW)
 			Assert::AreEqual(1u, VpUnit::PictureRect::kUnitVersion);
 			Assert::AreEqual(1u, VpUnit::SourceQuality::kUnitVersion);
 			Assert::AreEqual(VpUnit::SourceStats::kUnitVersion, VpUnit::SourceStats::kRecordVersion);
@@ -500,7 +500,8 @@ namespace SharedUnitsW1TestsNs2
 			Assert::AreEqual(0x28b8a668c74cf3dbull, Fnv1a(VpUnit::CutFadeJudge::TrustCutRegionalLine()));
 			Assert::AreEqual(0x10da1f9152c0e32cull, Fnv1a(VpUnit::CutFadeJudge::TrustCutPlainLine()));
 			Assert::AreEqual(0x6b5eb81113219c2cull, Fnv1a(VpUnit::CutFadeJudge::MeanStepCutLine()));
-			Assert::AreEqual(1u, VpUnit::CutFadeJudge::kUnitVersion, L"additive, byte-identical: no unit version bump");
+			Assert::AreEqual(2u, VpUnit::CutFadeJudge::kUnitVersion,
+				L"the residual GLSL move was additive, byte-identical (no bump); version 2 is the CPU multi-frame fade law, the GLSL above is unchanged");
 		}
 
 		TEST_METHOD(FadeFitIsIdenticalToTheFrozenCopy)

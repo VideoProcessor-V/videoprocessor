@@ -6,7 +6,8 @@
 // instead of their retired private tile judges. This harness measures, on real clips from VP_TEST_CLIP_MANIFEST and on a synthetic
 // fade and a synthetic flash, how often the two decisions agree, and gates it:
 //   - per frame: decode (RealClipLibrary, 8-bit gray), P1 half luma + P4 source stats at the clip size (the lane's own functions),
-//     U7 verdict for seq >= 2 (prev, cur, false, false: exactly the skeleton's SceneFactsOf), published into a FrameAnalysis::Store
+//     U7 verdict for seq >= 2 (prev, cur, false, false, then the pair folded into the part's one CutFadeJudge::FadeRun, fade = pair
+//     law OR run: exactly the skeleton's SceneFactsOf since U7 unit version 2), published into a FrameAnalysis::Store
 //     registered as the one SourceFrameTap store (the harness plays the skeleton's seal; the skeleton itself is not run);
 //   - the CPU models twice: the retired TileJudgeReference law (sceneReader null) and the shared verdict (ReadSceneFromStore);
 //     restarts and agreement are counted, and the picture difference on the frames where the decisions differ;
@@ -310,6 +311,7 @@ namespace D8SceneJudgeAgreementNs
 		std::vector<uint16_t> view(static_cast<size_t>(W) * H), plane(static_cast<size_t>(pw) * ph);
 		VpLaneProducts::SourceStatsRecord prev, cur;
 		bool havePrev = false;
+		VpUnit::CutFadeJudge::FadeRun fadeRun;   // the part's stream: one run, every pair folded in order (the skeleton's seal)
 		for (int k = 0; k < end; ++k)
 		{
 			const auto t0 = std::chrono::steady_clock::now();
@@ -340,11 +342,12 @@ namespace D8SceneJudgeAgreementNs
 			{
 				Assert::IsTrue(havePrev, L"D8: the pair's previous P4");
 				const auto e = VpLaneProducts::ClassifyEvents(prev, cur, false, false);
+				const bool fade = VpUnit::CutFadeJudge::FoldFadeRun(prev, cur, e, fadeRun) || e.fade;
 				FrameAnalysis::Scene scene;
-				scene.cut = e.cut; scene.fade = e.fade; scene.origin = FrameAnalysis::SceneOrigin::Vp;
+				scene.cut = e.cut; scene.fade = fade; scene.origin = FrameAnalysis::SceneOrigin::Vp;
 				Assert::IsTrue(store.PublishScene(seq, scene), L"D8: the scene group is published");
 				facts.u7Cuts += e.cut ? 1 : 0;
-				facts.u7Fades += e.fade ? 1 : 0;
+				facts.u7Fades += fade ? 1 : 0;
 				facts.u7Flashes += e.flash ? 1 : 0;
 			}
 			prev = cur;
