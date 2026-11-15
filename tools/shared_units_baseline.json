@@ -180,7 +180,7 @@
   "U3": {
    "name": "half_luma_downsample",
    "blocking": true,
-   "baseline_duplicates": 3,
+   "baseline_duplicates": 0,
    "known_false_positive": [
     {
      "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
@@ -223,6 +223,12 @@
      "pattern": "0\\.25 \\* \\(",
      "kind": "false_positive",
      "reason": "exponential smoothing factor of a quality/bits statistic, not a 2x2 box"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fallback/OutputDomainSearchGlsl.h",
+     "pattern": "^shared float lq_tile_\\[4096\\];$|^\\s*lq_tile_\\[idx\\] = dot\\(c, vec3\\(0\\.2126, 0\\.7152, 0\\.0722\\)\\);$|^\\s*sum \\+= lq_tile_\\[\\(local\\.y \\+ y\\) \\* 64 \\+ local\\.x \\+ x\\];$",
+     "kind": "false_positive",
+     "reason": "not the U3 law: the output-domain search's LUMAQ pass (moved byte-for-byte from shaders/Temporal sigma-delta.glsl at b5ae6eda5, W2-C8; text pinned by OutputDomainSearchTests' FNV golden and the renderer capture hashes) is ONE 4x4 level on the PRESENTED output picture's gamma-encoded RGB luma in quantizer code units: :57 is the shared-memory tile, :71 the RGB -> luma fill (a U26 luma-weights line, not a downsample), :82 a sequential 16-term sum / 16 with min(p, size - 1) edges. U3 is the source-domain 2x2 half/quarter pyramid; its two-level mean differs in exact arithmetic at width/height % 4 == 2 edges ((s0 + 3 s1) / 4 vs (s0 + s1) / 2) and in float rounding inside (about 53-69% of texels, max 6.1e-05 codes, CPU float32 emulation, lead17/u3-one-copy-report.md). Moving it is a REGISTERED FIX (owner decision + rule-28 golden change + GPU run), not an identity move"
     },
     {
      "file": "src/VP-V/modules/control/skeleton/SkeletonModule.cpp",
