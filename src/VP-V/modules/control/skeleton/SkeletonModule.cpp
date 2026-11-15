@@ -64,6 +64,7 @@ namespace Vpv
 			constexpr double kLeadWindowSeconds = 0.5;   // source time the lane-lead feed keeps its lowest value over
 			constexpr double kLeadPeakHoldSeconds = 10.0;   // the lane lead's best value is held this long, then decays to the lead in use
 			constexpr size_t kFactsRing = 64;           // engine-field facts kept (frames)
+			constexpr size_t kSceneRunRing = 8;         // U7 fade runs kept (frames; storage only, the law has no frame count)
 			constexpr unsigned kFeedRetries = 8;        // publish attempts per field before it is given up (Begin + AfterRender per frame)
 
 			uint64_t SteadyUs()
@@ -410,6 +411,16 @@ namespace Vpv
 			uint64_t sceneCacheSeq = 0;
 			bool sceneCacheValid = false;
 			bool sceneCacheCut = false, sceneCacheFade = false;
+			// U7's multi-frame fade law (VpUnit::CutFadeJudge::FadeRun, unit version 2): per classified frame, the run that ends at its P4
+			// record (written by SceneFactsOf, under its own mutex). An entry is used only when it ends at the very record the next pair starts
+			// from, so a seek that restarts the frame numbering never continues an old run.
+			struct SceneRunEntry
+			{
+				uint64_t seq = 0;
+				VpUnit::CutFadeJudge::FadeRun run;
+			};
+			std::mutex sceneRunMutex;
+			SceneRunEntry sceneRuns[kSceneRunRing];
 			uint64_t feedEra = 0;
 			bool feedHadEra = false;
 			uint64_t feedLastEngineSeq = 0;      // the last field seq handled (published, slipped or given up)
@@ -1128,8 +1139,58 @@ namespace Vpv
 				FeedEngine(*st, true);
 		}
 
+		namespace
+		{
+			bool ReadSceneRecord(const Bundle& b, uint64_t seq, VpLaneProducts::SourceStatsRecord& out)
+			{
+				const AnalysisLane::ProductRead r = b.lane.ReadOf(VpSkeleton::kP4SourceStats, seq);
+				return r.cpu != nullptr && VpLaneProducts::ReadSourceStats(r.cpu, r.cpuBytes, &out);
+			}
+
+			// The U7 fade run that ends at P4(seq - 1) = `prev` (get-or-compute, rule 2): the ring's entry when it ends at that very record
+			// (the seal classifies every frame in order, so this is the normal case); else rebuilt forward from the older P4 records the lane
+			// still holds (at most kSceneRunRing - 1 pairs back, starting from a ring entry that ends at the oldest of them, or from an empty
+			// run); nothing older readable: an empty run, i.e. the pair law alone for this pair. Caller holds st.sceneRunMutex.
+			VpUnit::CutFadeJudge::FadeRun SceneRunBefore(HostState& st, const Bundle& b, uint64_t seq, const VpLaneProducts::SourceStatsRecord& prev)
+			{
+				using VpUnit::CutFadeJudge::FadeRun;
+				const auto entryEndingAt = [&st](uint64_t s, const VpLaneProducts::SourceStatsRecord& r, FadeRun& out) {
+					const HostState::SceneRunEntry& en = st.sceneRuns[static_cast<size_t>(s % kSceneRunRing)];
+					if (en.seq != s || !VpUnit::CutFadeJudge::FadeRunEndsAt(en.run, r))
+						return false;
+					out = en.run;
+					return true;
+				};
+				FadeRun run;
+				if (entryEndingAt(seq - 1, prev, run))
+					return run;
+				// recs[i] = P4(seq - 1 - i); the oldest one is P4(oldest).
+				std::vector<VpLaneProducts::SourceStatsRecord> recs(1, prev);
+				uint64_t oldest = seq - 1;
+				FadeRun start;
+				while (recs.size() < kSceneRunRing && oldest > 1)
+				{
+					VpLaneProducts::SourceStatsRecord older;
+					if (!ReadSceneRecord(b, oldest - 1, older))
+						break;
+					recs.push_back(older);
+					--oldest;
+					if (entryEndingAt(oldest, recs.back(), start))
+						break;
+				}
+				run = start;
+				for (size_t i = recs.size() - 1; i > 0; --i)
+				{
+					const VpLaneProducts::EventSignals e = VpLaneProducts::ClassifyEvents(recs[i], recs[i - 1], false, false);
+					VpUnit::CutFadeJudge::FoldFadeRun(recs[i], recs[i - 1], e, run);
+				}
+				return run;
+			}
+		}
+
 		// The scene of `seq` against `seq - 1`: the two P4 records, classified by the shared unit. This is the classification only; the SCENE PRODUCT
 		// (SceneOf / FillScene below) stores its cut / fade in the frame-analysis store's scene group once per frame and serves readers from there.
+		// The fade is the pair law's OR the multi-frame law's (U7 unit version 2: the run of earlier pairs, SceneRunBefore / FoldFadeRun).
 		bool SkeletonModule::SceneFactsOf(const void* host, uint64_t seq, SceneFacts& out) const
 		{
 			out = SceneFacts();
@@ -1146,7 +1207,16 @@ namespace Vpv
 			// Scene EVENTS (cut / fade / flash) are scene facts: classified from the two P4 records alone. This function reads NO validity source
 			// (no VpIndicator::TemporalValid, no Indicator at all): whether a vector pair is usable across a resync is answered only by the P5a
 			// MotionValidity facade (coordinator ruling 2026-11-08; tools/test_check_shared_units.py test_scene_facts_reads_no_validity_source).
-			const VpLaneProducts::EventSignals e = VpLaneProducts::ClassifyEvents(a, c, false, false);
+			VpLaneProducts::EventSignals e = VpLaneProducts::ClassifyEvents(a, c, false, false);
+			{
+				// The multi-frame fade law folds this pair into the run that ends at P4(seq - 1); the run that ends here is kept for seq + 1.
+				std::lock_guard<std::mutex> runLock(st->sceneRunMutex);
+				VpUnit::CutFadeJudge::FadeRun run = SceneRunBefore(*st, *b, seq, a);
+				e.fade = VpUnit::CutFadeJudge::FoldFadeRun(a, c, e, run) || e.fade;
+				HostState::SceneRunEntry& kept = st->sceneRuns[static_cast<size_t>(seq % kSceneRunRing)];
+				kept.seq = seq;
+				kept.run = run;
+			}
 			out.valid = true;
 			out.cut = e.cut;
 			out.cutPossible = e.cutPossible;

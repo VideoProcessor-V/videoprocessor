@@ -41,6 +41,8 @@ namespace Vpv
 		// The scene of frame `seq` against the previous frame, derived from the two P4 records exactly as every consumer does
 		// (VpUnit::CutFadeJudge::ClassifyEvents; the classification is derived, the cut / fade verdict is also stored once per frame by SceneOf's publisher). The raw record values are given so a reader can
 		// run the fade fit (CutFadeJudge::FadeFit) with its own scaling. Codes are the 16-bit half-plane sample codes of the P4 record.
+		// `fade` is the pair law's OR U7's multi-frame law (unit version 2: CutFadeJudge::FoldFadeRun over the run of earlier pairs that
+		// ends at the previous record); cut, cutPossible and flash are the pair law's alone.
 		struct SceneFacts
 		{
 			bool valid = false;               // both P4 records were readable
