@@ -424,15 +424,6 @@
    "max_hits": 2
   },
   {
-   "key": "c|C-halfluma|src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp",
-   "rule": "c",
-   "site": "C-halfluma",
-   "refs": "126 s1.3 / N1 (c)",
-   "reason": "owner compute called outside its owning folder with no publish/Acquire path in the statement window; goes to 0 when the unit reads the skeleton product (B1+)",
-   "seed": false,
-   "max_hits": 1
-  },
-  {
    "key": "c|C-halfluma|src/VP-V/modules/repair/grain_split/GrainSplit.h",
    "rule": "c",
    "site": "C-halfluma",

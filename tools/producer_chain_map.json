@@ -36,6 +36,7 @@
   },
   "edges": {
     "kP4SourceStats<-kP1HalfLuma": {"read": ["\\binputData\\[0\\]"]},
+    "kP2VectorPair<-kP1HalfLuma": {"read": ["\\bReadEngine8\\("], "note": "15b A6: the producer reads P1 only through IP1Source::ReadEngine8 (lane slot, else the P1 owner's EngineHalf8 variant fill); its private HalfLuma8 decode is gone"},
     "kCodingEvidence<-kCodingEvidence": {"read": ["\\bAcquire\\(\\s*(VpSkeleton::)?kCodingEvidence\\s*,\\s*req\\.seq\\s*-\\s*1\\b"], "note": "read shape scoped to the owner fill asking for its own previous frame (req.seq - 1, through its SkeletonMemo parameter); Hub::AcquireTiles is the consumer-side Acquire the monitor uses, not the fill's lag-1 read; MakeOwnerFill ignores its memo today, so the declared lag-1 edge is N"},
     "kP12LightLevel<-kP12LightLevel": {"files": ["control/skeleton/SkeletonModule.cpp"], "read": ["\\bReadOf\\(\\s*VpSkeleton::kP12LightLevel"]},
     "kSourceIdentity<-kP5MonitorTiles": {"read": ["\\bClassicalReading\\b"], "note": "type-token match only: FrameInput.classical is a monitor snapshot copied by the call site, not an Acquire"},
@@ -49,7 +50,6 @@
     "kTdBlocks<-kP10GrainSplit": {"read": ["\\bparams\\.grain\\.Gpu\\("]}
   },
   "bypass": [
-    {"input": "kP1HalfLuma", "products": ["kP2VectorPair"], "regex": "\\b(HalfLuma8|LumaAtTarget)\\(", "kind": "recompute"},
     {"input": "kP1HalfLuma", "products": ["kP2mMatcherPair", "kP3AnalysisField"], "regex": "\\b(Downsample|Pyramid)\\(", "kind": "recompute"},
     {"input": "kP2VectorPair", "products": ["kP3AnalysisField"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP4SourceStats", "products": ["kP7CameraFit"], "regex": "\\bReadScene\\(", "kind": "outside-acquire"},

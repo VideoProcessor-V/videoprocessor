@@ -149,7 +149,7 @@ ACCESSOR = {
     "kP3AnalysisField": r"AnalysisField|\banalysisField\b",
     "kP4SourceStats": r"SourceStats|\bsourceStats\b",
     "kP2VectorPair": r"VectorPair|\bP2\b|MotionIntent",
-    "kP1HalfLuma": r"HalfLuma",
+    "kP1HalfLuma": r"HalfLuma|IP1Source|ReadEngine8",   # 15b A6: the producer reads P1 through IP1Source::ReadEngine8
 }
 _ENUM_RE = re.compile(r"\b(k[A-Z]\w+)\b")
 

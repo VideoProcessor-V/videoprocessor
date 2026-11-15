@@ -4,13 +4,13 @@
 
 Machine-checked (refs/129 L-PROD). R = read shape found (a regex hit on the owner fill, NOT proven Acquire); X = it recomputes it privately or reads it outside Acquire; N = declared but never read; NP = the product has no production producer. Fix owners are the lanes of refs/129. Counts count declared (product, input) pairs.
 
-Counts: R 8, X 8, N 13, NP 33.
+Counts: R 9, X 7, N 13, NP 33.
 
 | Product | Lane | Producer files | Input (lag/lead) | St | Evidence / note |
 |---|---|---|---|---|---|
 | **P0** p0_rebase_decision | - | - | (no inputs) | - | |
 | **P1** p1_half_luma | L-B4 | LaneCpuProducts.h | (no inputs) | - | |
-| **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:30; MotionAheadProducer.cpp:513; MotionAheadProducer.cpp:589 / flag NotYetConsumed: C9 |
+| **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp | P1 lag0,1 | R | MotionAheadProducer.cpp:444 / 15b A6: the producer reads P1 only through IP1Source::ReadEngine8 (lane slot, else the P1 owner's EngineHalf8 variant fill); its private HalfLuma8 decode is gone |
 | **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2694; DejudderWarp.cpp:2708; DejudderWarp.cpp:2711 / flag NotYetConsumed: C9 |
 | **P3** p3_analysis_field | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2694; DejudderWarp.cpp:2708; DejudderWarp.cpp:2711 / flag NotYetConsumed: C9 |
 |  |  |  | P2 | N |  |

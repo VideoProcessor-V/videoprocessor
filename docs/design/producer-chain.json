@@ -1,8 +1,8 @@
 {
  "schema": 1,
  "counts": {
-  "R": 8,
-  "X": 8,
+  "R": 9,
+  "X": 7,
   "N": 13,
   "NP": 33
  },
@@ -69,26 +69,16 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "X",
+     "status": "R",
      "evidence": [
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       30,
-       "bool HalfLuma8(const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH)"
-      ],
-      [
-       "motion/estimation/MotionAheadProducer.cpp",
-       513,
-       "if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH))"
-      ],
-      [
-       "motion/estimation/MotionAheadProducer.cpp",
-       589,
-       "bool Producer::LumaAtTarget(uint64_t sequence, const AnalysisLumaSource& luma, std::vector<uint8_t>& buffer, i"
+       444,
+       "if (!(p1 && luma.IsValid() && p1->ReadEngine8(sequence, luma, buffer, halfW, halfH, how) && how != VpSkeleton:"
       ]
      ],
-     "kind": "recompute",
-     "note": "flag NotYetConsumed: C9",
+     "kind": "",
+     "note": "15b A6: the producer reads P1 only through IP1Source::ReadEngine8 (lane slot, else the P1 owner's EngineHalf8 variant fill); its private HalfLuma8 decode is gone",
      "interim": ""
     }
    ]

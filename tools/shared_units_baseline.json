@@ -201,24 +201,6 @@
      "reason": "names only: DEFINE_LOWBI(low_half_a/b) (:171/:172) instantiate a BILINEAR read (mix of 4 taps at fractional weights) of the half-resolution low band, and LOW_A/LOW_B (:174/:175) call it at p * 0.5 (a coordinate scale); the LOW_HALF_BODY raw-string opener (:329) and its Compute call in LowBand (:500). The 2x2 box itself calls the shared accessor vpu_half_luma_rgba_at(src, ivec2(0), q) (:333, header VpUnit::HalfLuma::GlslRgbaAt() :498) since r2/u3-one-copy b6584ab9b; no private box remains"
     },
     {
-     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp",
-     "pattern": "LumaOf",
-     "kind": "false_positive",
-     "reason": "RGB structure-luma formula (R + 2G + B + 2) >> 2, not a downsample"
-    },
-    {
-     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp",
-     "pattern": "HalfLuma8\\(",
-     "kind": "false_positive",
-     "reason": "the NVOF producer entry point; its 2x2 box now calls the unit (C1)"
-    },
-    {
-     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.h",
-     "pattern": "HalfLuma8\\(",
-     "kind": "false_positive",
-     "reason": "declaration of the NVOF producer entry point"
-    },
-    {
      "file": "src/VP-V/modules/input/source_analysis/SourceResolutionMonitor.cpp",
      "pattern": "0\\.25 \\* \\(",
      "kind": "false_positive",
