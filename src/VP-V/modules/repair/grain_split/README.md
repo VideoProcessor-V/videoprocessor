@@ -55,6 +55,12 @@ Computed once per frame; readers never recompute it.
   `Compute()` is the loop over `Step` (same dispatches, same order, byte-identical). The skeleton's lane form runs one step per gap chunk
   (`LaneGpuGrainKernel.h`, `kP10SplitterSteps` = 6) and its live form all six at once.
 - `GpuPassUtil.h`: the compute-pass helpers its readers share.
+- `GrainGuard.h` (15b A4, `GrainSplit::Guard`, kUnitVersion 1): the shared output-vs-input grain guard unit - its constants,
+  the seven per-block sums (`kSums`), `Violation` (pooled sums -> v), `AddBack` (the immediate add-back share) and `Step`
+  (trip / release with hysteresis, fast fall / slow rise of the weight). Imported byte for byte (content; line endings
+  normalised by git) from the lead18 set-aside `c5-jb2-setaside/GrainGuard.h` (sha256 eaebc102...b29, CRLF form).
+- `GrainGuardGlsl.h` (15b A4): the same law as GLSL - `Defines()` (the constants as `GS_GUARD_*`, formatted by
+  `VpvGpu::Define`) and `Functions()` (`gs_guard_violation`, `gs_guard_addback`, `gs_guard_step`).
 - Tests: see `tests/README.md`.
 
 ## Settings
@@ -202,6 +208,16 @@ Tiers: not tiered.
 ### Unit 4 costs and residuals (refs/116b)
 
 The LEVEL pass adds about 0.04-0.1 ms (one 256-thread workgroup over the block grid) and 128 B (the 8x1 rgba32f level table; not yet counted in `PrivateBytes`). With fewer than one valid level bin the cap is absent and N is the local value (no visible indicator yet). Residual classes: dense texture keeps its detail by the owner ruling (texture wins); the GPU LEVEL table is covered only indirectly (through `V3GpuMatchesCpuReference` N error) and the 12-bit GPU case is not covered: 102b row P10U4-GPU12.
+
+## Design goal, philosophy and decisions
+
+- Grain guard as one unit (15b A4, 2026-11-15; plan D:\codex\vp-handover\lead18\coreplan-C10-15b-PC-grain.md (c) A4 and
+  (d) "A4 IDENTICAL"; refs/129 L-B2 (d)): the output-vs-input grain guard that temporal_detail kept as its own constants
+  and inline law is owned here (`GrainGuard.h` + `GrainGuardGlsl.h`), so every reader that changes a grainy picture
+  judges grain loss, rise and freeze by the same law and values (one copy; doc 91 D "one computation per shared unit").
+  The law and the constants are unchanged (kRiseTrip 0.05, kMaxShare 0.2, kTemplateShare 0.25 and the rest equal to the
+  former TD values); the CPU form is `Violation` / `AddBack` / `Step`, the GLSL form mirrors it expression for
+  expression. The EMA of the sums stays in the reader (its own block state, time constant `kStatsSeconds`).
 
 ## Band memo (job 1, L-B3; product band_memo, id 30)
 
