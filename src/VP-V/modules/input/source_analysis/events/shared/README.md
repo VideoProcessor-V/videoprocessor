@@ -19,7 +19,9 @@ Unit: input/source_analysis (events/shared)
 ## Settings
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| (none) | | | | | | | | |
+| `cut_soft_reset` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | VP-V > Motion > Advanced > Scene changes: soft reset | n/a (VP-only): unchanged by the Original pathway (detail pulse and texture restore never run there) | Detail pulse and texture restore shrink their history on a near-cut the scene judge is very sure of (high bar, provisional until the D8 truth run); below the bar nothing happens; a cut still restarts, a fade still shrinks it. Off: status lines read "soft reset: off" | same on all (not tiered) |
+
+The judge itself stays automatic, with no setting (owner 2026-11-15 12:20; settings register row 11). `cut_soft_reset` (owner 2026-11-15 08:35, U7 Q4; register row 9) only decides whether the consumers apply this unit's soft-reset rule (`SoftResetStrength` at `kSoftResetBar`, keep `SoftResetKeep`); nothing in this unit reads it. Its owner row is here, with the rule it switches (lead 19 ruling R19-28; the row was in `repair.texture_restore` before). Readers: detail pulse and texture restore (`Params::softReset`, through `SceneRestart.h`) and temporal detail (`SharedSceneSource`, when it is wired). Its card is VP-V > Motion > Advanced > Scene changes: soft reset (R19-24).
 
 ## Environment and diagnostics
 | Name | Purpose | Default | Scope (test/debug/runtime) |

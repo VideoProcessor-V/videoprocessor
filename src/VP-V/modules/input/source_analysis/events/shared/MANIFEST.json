@@ -26,7 +26,9 @@
       "optional": []
     },
     "tools": [],
-    "config_keys": [],
+    "config_keys": [
+      "cut_soft_reset"
+    ],
     "upstream_modules": []
   },
   "fallback_when_missing": "Header-only law; no runtime component to miss.",
