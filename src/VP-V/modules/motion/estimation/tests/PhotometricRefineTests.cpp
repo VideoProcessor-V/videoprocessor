@@ -9,6 +9,7 @@
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h>
 #include "PhotometricRefineScenes.h"
 #include "CppUnitTest.h"
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -496,11 +497,9 @@ namespace VideoProcessorTest
 			// Without the variables the test logs that it did not run and passes (no repository test data).
 			const std::string path = EnvText("VP_R3_REAL_GRAY");
 			const int fullW = std::atoi(EnvText("VP_R3_REAL_W").c_str()), fullH = std::atoi(EnvText("VP_R3_REAL_H").c_str());
-			if (path.empty() || fullW <= 0 || fullH <= 0)
-			{
-				Log("real texture: VP_R3_REAL_GRAY / _W / _H not set, not run\n");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "RealTextureKnownShift",
+				!path.empty() && fullW > 0 && fullH > 0, "VP_R3_REAL_GRAY / _W / _H not set"))
 				return;
-			}
 			std::vector<uint8_t> full(static_cast<size_t>(fullW) * fullH);
 			{
 				std::ifstream in(path, std::ios::binary);
