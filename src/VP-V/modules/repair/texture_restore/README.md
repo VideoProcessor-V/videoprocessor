@@ -151,6 +151,10 @@ Chain tests:
 - efficiency rebuild (fused passes, shared-memory tile stats)
 - redesign to measure in the A-cleaned domain
 
+## Camera input (CE K6-2, camera_use_texture, default off)
+
+With the camera consumer switch on and valid vectors for the frame, the statistics pass (`vec_at`) and the reference pass (`carry`) read the vector through the shared `camera_field_vector` (P8 of the same source frame: Measured, Model, Blend or Hold; Hold = no vector, exactly an untrusted block). The variant shader text is built from the base text by one replacement at first use, so with the switch off the shader text and cache key are byte-identical to today's. The label grid must be the field's own 16 px block grid; a late / missing P8, a mismatching grid or a failed pass runs today's vectors and is counted (`CameraLateFrames`) and shown (`Texture restore: ... camera late (today's vectors)`; the per-consumer `late` count under the camera status). The query is `VpRepair::kCameraConsumerQueryId` (CameraConsumerInterface.h) keyed by `Params::hostId`; the module never fits its own model (rule 21). DetailPulse has no vector-warp site and takes no camera input.
+
 ## Where the code lives (live file list)
 
 Code location: **migrated**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).

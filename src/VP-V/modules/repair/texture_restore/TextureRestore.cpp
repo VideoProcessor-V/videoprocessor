@@ -1,6 +1,10 @@
 #include <pch.h>
 #include "TextureRestore.h"
 
+#include <VP-V/core/hub/HubQuery.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
+#include <VP-V/modules/repair/CameraConsumerInterface.h>
+
 #include <libplacebo/dispatch.h>
 
 #include <algorithm>
@@ -272,6 +276,52 @@ bool carry(ivec2 t, out vec2 uv)
 }
 #endif
 )GLSL";
+
+		// CE K6-2: the camera variants of the two vector reads (STATS vec_at, REF carry). Built from the base texts above by one
+		// replacement each, at first use, so the base shader text (and the cache key) is byte-identical while the camera is off;
+		// the accessor is the shared camera_field_vector (Measured / Model / Blend / Hold; Hold = no vector, as an untrusted
+		// block was). An empty string = the text did not match: the caller runs the base variant (a visible "late", never silent).
+		std::string ReplaceOnce(const char* base, const char* from, const std::string& to)
+		{
+			std::string s(base);
+			s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());   // a CRLF source file's raw string must still match
+			const size_t at = s.find(from);
+			if (at == std::string::npos)
+				return std::string();
+			s.replace(at, std::char_traits<char>::length(from), to);
+			return s;
+		}
+
+		const std::string& CameraHeader()
+		{
+			static const std::string header = std::string("#define camera_grid ivec2(camera_grid_w, camera_grid_h)\n") +
+				CameraModel::CameraFieldVectorGlsl();
+			return header;
+		}
+
+		const std::string& StatsHeaderCamera()
+		{
+			static const std::string text = ReplaceOnce(STATS_HEADER,
+				"    return f.z > 0.5 ? f.xy / to_field : vec2(0.0);\n",
+				"    vec2 cv;\n"
+				"    int ch = camera_field_vector(clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), f.z > 0.5, f.xy, cv);\n"
+				"    return ch == 3 ? vec2(0.0) : cv / to_field;\n");
+			return text;
+		}
+
+		const std::string& CarryGlslCamera()
+		{
+			static const std::string text = ReplaceOnce(CARRY_GLSL,
+				"    if (!(f.z > 0.5))\n"
+				"        return false;\n"
+				"    uv = (lp - f.xy) / to_field / float(TPX) - vec2(0.5);\n",
+				"    vec2 cv;\n"
+				"    int ch = camera_field_vector(clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), f.z > 0.5, f.xy, cv);\n"
+				"    if (ch == 3)\n"
+				"        return false;\n"
+				"    uv = (lp - cv) / to_field / float(TPX) - vec2(0.5);\n");
+			return text;
+		}
 
 		// The frame's restart flag for the REF pass: the shared judge's verdict (U7 via the P4 scene group, SceneRestart.h) or a
 		// forced restart. The retired private tile-change cut and two-step fade judge lived here (registered fix D8).
@@ -873,13 +923,60 @@ if (p.x < sz.x && p.y < sz.y) {
 			const std::string fieldDef = useField ? "#define FIELD 1\n" : "";
 			const std::string lowDef = "#define LOWN " + Num(kLowChangeNoise) + "\n";
 
+			// CE K6-2: the camera model vector under the field's blocks (rule 21: P8 of this source frame, never a private fit). Asked
+			// once per new frame and only while the frame has valid vectors (the field is what it refines). Off: nothing changes (the
+			// base texts below). Wanted but late / missing / the grids differ / the variant text absent / a pass failed: today's
+			// vectors, counted (Late) and shown. The label grid must be the field's own block grid.
+			VpRepair::ICameraConsumer* cameraConsumer = nullptr;
+			VpRepair::CameraConsumerInput cam;
+			bool cameraOn = false;
+			cameraWanted = false;
+			cameraApplied = false;
+			if (useField && params.hostId)
+			{
+				VpRepair::ICameraConsumerDirectory* directory = static_cast<VpRepair::ICameraConsumerDirectory*>(
+					Vpv::Hub::QueryHub(VpRepair::kCameraConsumerQueryId));
+				cameraConsumer = directory ? directory->ConsumersFor(params.hostId) : nullptr;
+				if (cameraConsumer)
+				{
+					const VpRepair::CameraConsumerOutcome o = cameraConsumer->Prepare(VpRepair::CameraConsumerKind::TextureRestore,
+						params.sequence, cam);
+					cameraWanted = o != VpRepair::CameraConsumerOutcome::Off;
+					cameraOn = o == VpRepair::CameraConsumerOutcome::Applied && cam.labels && cam.gridW == params.field->params.w &&
+						cam.gridH == params.field->params.h && !StatsHeaderCamera().empty() && !CarryGlslCamera().empty();
+					if (cameraWanted && !cameraOn)
+					{
+						++cameraLate;   // a late / missing P8, or a mismatching grid: today's vectors
+						if (o == VpRepair::CameraConsumerOutcome::Applied)
+							cameraConsumer->NotePassFailed(VpRepair::CameraConsumerKind::TextureRestore);
+					}
+				}
+			}
+			const int cameraEnabled = 1;
+			const pl_shader_desc cameraDesc = cameraOn ? Sampled("camera_model", cam.labels) : pl_shader_desc{};
+			const pl_shader_var cameraVars[7] = {
+				{ pl_var_int("camera_enabled"), &cameraEnabled, true },
+				{ pl_var_float("camera_weight"), &cam.weight, true },
+				{ pl_var_int("camera_prefer"), &cam.prefer, true },
+				{ pl_var_float("camera_abs_thr"), &cam.absThr, true },
+				{ pl_var_float("camera_rel_thr"), &cam.relThr, true },
+				{ pl_var_int("camera_grid_w"), &cam.gridW, true },
+				{ pl_var_int("camera_grid_h"), &cam.gridH, true } };
+			auto cameraPassFailed = [&]() {
+				if (cameraOn)
+				{
+					++cameraLate;
+					cameraConsumer->NotePassFailed(VpRepair::CameraConsumerKind::TextureRestore);
+				}
+			};
+
 			// 4: STATS.
 			{
 				const std::string header = tileDef + fieldDef + (restartAll ? "" : "#define PREV 1\n") + "#define QUIET " +
-					std::to_string(kQuietSubBlocks) + "\n" + w1 + LOW_AT_GLSL + STATS_HEADER;
+					std::to_string(kQuietSubBlocks) + "\n" + w1 + LOW_AT_GLSL + (cameraOn ? CameraHeader() + StatsHeaderCamera() : std::string(STATS_HEADER));
 				const int ap = 16 + 2 * r1;
 				const size_t shmem = sizeof(float) * (ap * ap + ap * 16 + 256 * 4 + 256 + 16 * 4 + 16 + 16);
-				pl_shader_desc d[6];
+				pl_shader_desc d[7];
 				int nd = 0;
 				d[nd++] = Sampled("src", luma);
 				d[nd++] = Sampled("low", low);
@@ -887,11 +984,19 @@ if (p.x < sz.x && p.y < sz.y) {
 				d[nd++] = Storage("stats_b", m.statsB);
 				if (!restartAll) d[nd++] = Sampled("low_prev", m.low[m.cur]);
 				if (useField) d[nd++] = Sampled("field", params.field);
-				pl_shader_var v[1];
+				if (cameraOn) d[nd++] = cameraDesc;
+				pl_shader_var v[8];
 				int nv = 0;
 				if (useField) v[nv++] = { pl_var_vec2("to_field"), toField, true };
-				if (!Pass(dispatch, "VideoProcessor texture restore: tile statistics", header, STATS_BODY, d, nd, v, nv, tw, th, shmem))
+				if (cameraOn)
+					for (int i = 0; i < 7; ++i)
+						v[nv++] = cameraVars[i];
+				if (!Pass(dispatch, cameraOn ? "VideoProcessor texture restore: tile statistics (camera)" : "VideoProcessor texture restore: tile statistics",
+					header, STATS_BODY, d, nd, v, nv, tw, th, shmem))
+				{
+					cameraPassFailed();
 					return fail("the statistics pass failed");
+				}
 			}
 			// 5: GRAIN.
 			{
@@ -914,8 +1019,9 @@ if (p.x < sz.x && p.y < sz.y) {
 					"#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
 					"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
 					"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
-					"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" + CARRY_GLSL + REF_HEADER;
-				pl_shader_desc d[7];
+					"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" +
+					(cameraOn ? CameraHeader() + CarryGlslCamera() : std::string(CARRY_GLSL)) + REF_HEADER;
+				pl_shader_desc d[8];
 				int nd = 0;
 				d[nd++] = Sampled("stats_cur", m.statsA);
 				d[nd++] = Sampled("grain", m.grain);
@@ -924,7 +1030,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				d[nd++] = Storage("ref_out", m.ref[next]);
 				d[nd++] = Storage("gains_out", m.gains);
 				if (useField) d[nd++] = Sampled("field", params.field);
-				pl_shader_var v[10];
+				if (cameraOn) d[nd++] = cameraDesc;
+				pl_shader_var v[17];
 				int nv = 0;
 				v[nv++] = { pl_var_float("allow2"), &allow2, true };
 				v[nv++] = { pl_var_float("fade_keep2"), &fadeKeep2, true };
@@ -938,8 +1045,20 @@ if (p.x < sz.x && p.y < sz.y) {
 					v[nv++] = { pl_var_vec2("to_field"), toField, true };
 					v[nv++] = { pl_var_vec2("plane_size"), planeSize, true };
 				}
-				if (!Pass(dispatch, "VideoProcessor texture restore: references and gains", header, REF_BODY, d, nd, v, nv, (tw + 15) / 16, (th + 15) / 16, 0))
+				if (cameraOn)
+					for (int i = 0; i < 7; ++i)
+						v[nv++] = cameraVars[i];
+				if (!Pass(dispatch, cameraOn ? "VideoProcessor texture restore: references and gains (camera)" : "VideoProcessor texture restore: references and gains",
+					header, REF_BODY, d, nd, v, nv, (tw + 15) / 16, (th + 15) / 16, 0))
+				{
+					cameraPassFailed();
 					return fail("the reference pass failed");
+				}
+				if (cameraOn)
+				{
+					cameraApplied = true;
+					++cameraFrames;
+				}
 			}
 		}
 

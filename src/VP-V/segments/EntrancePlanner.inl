@@ -370,10 +370,12 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 				p.fieldScaleX = fieldScaleX;
 				p.sequence = sourceSequence;
 				p.softReset = activeSettings.cutSoftReset;   // cut_soft_reset (C5 batch B; shown below when off or inert, M3)
+				p.hostId = this;   // CE K6-2: the camera consumer query key (the hub's host key; null = no camera input)
 				char text[200];
 				if (textureRestoreInactive.empty())
-					snprintf(text, sizeof(text), "Texture restore: statistical (cap %.2f%s)", p.cap,
-						VpDetailRestore::SoftResetStatusText(p.softReset, textureRestore.SceneSoftResetInactive()));
+					snprintf(text, sizeof(text), "Texture restore: statistical (cap %.2f%s%s)", p.cap,
+						VpDetailRestore::SoftResetStatusText(p.softReset, textureRestore.SceneSoftResetInactive()),
+						textureRestore.CameraLateNow() ? ", camera late (today's vectors)" : "");   // no silent fallbacks (K6-2)
 				else
 					snprintf(text, sizeof(text), "Texture restore: inactive (%s)", textureRestoreInactive.c_str());
 				restoreState = text;
