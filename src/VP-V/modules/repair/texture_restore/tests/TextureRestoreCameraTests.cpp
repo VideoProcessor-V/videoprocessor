@@ -28,6 +28,16 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CameraShaderText::Has(carry, "uv = (lp - f.xy) / to_field / float(TPX) - vec2(0.5);"));
 		}
 
+		TEST_METHOD(BaseTextsArePinnedToThePreCameraText)
+		{
+			const std::string stats = TextureRestore::StatsHeaderTextForTest(false);
+			const std::string carry = TextureRestore::CarryTextForTest(false);
+			Assert::AreEqual(size_t(1703), CameraShaderText::StrippedSize(stats), L"camera off: today's statistics header, same length as at dbbef8c07");
+			Assert::IsTrue(0xe5a8ec7b9a0a919dULL == CameraShaderText::Fnv1a64(stats), L"camera off: byte-identical to the pre-camera header (and so the pass key)");
+			Assert::AreEqual(size_t(944), CameraShaderText::StrippedSize(carry), L"camera off: today's carry text, same length as at dbbef8c07");
+			Assert::IsTrue(0x58cc2c1419a1b4d8ULL == CameraShaderText::Fnv1a64(carry), L"camera off: byte-identical to the pre-camera carry text");
+		}
+
 		TEST_METHOD(CameraStatsHeaderBuiltDefinesTheAccessorBeforeUseAndReplacesTheRead)
 		{
 			const std::string stats = TextureRestore::StatsHeaderTextForTest(true);

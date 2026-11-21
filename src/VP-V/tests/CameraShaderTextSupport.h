@@ -33,6 +33,20 @@ namespace CameraShaderText
 		return base.size() - p - s;
 	}
 
+	// FNV-1a 64 of the text after StripCr: the pin of a camera-off shader text. The pinned values were computed from the literal at the
+	// pre-camera base dbbef8c07 (git show dbbef8c07:<file>, raw string between R"GLSL( and )GLSL";, CR removed), which equals the tip's.
+	inline unsigned long long Fnv1a64(const std::string& text)
+	{
+		unsigned long long h = 0xcbf29ce484222325ULL;
+		for (unsigned char c : StripCr(text))
+		{
+			h ^= c;
+			h *= 0x100000001b3ULL;
+		}
+		return h;
+	}
+	inline size_t StrippedSize(const std::string& text) { return StripCr(text).size(); }
+
 	inline bool HasAnyCameraToken(const std::string& text)
 	{
 		return Has(text, "camera_field_vector") || Has(text, "camera_grid") || Has(text, "camera_enabled") ||

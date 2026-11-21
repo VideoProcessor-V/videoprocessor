@@ -25,6 +25,13 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CameraShaderText::Has(base, "if (f.z > 0.5 && m < thr) {"));
 		}
 
+		TEST_METHOD(BaseBodyIsPinnedToThePreCameraText)
+		{
+			const std::string base = VpDebander::BodyTextForTest(false);
+			Assert::AreEqual(size_t(4432), CameraShaderText::StrippedSize(base), L"camera off: today's deband hold body, same length as at dbbef8c07");
+			Assert::IsTrue(0x08cb97246caf7752ULL == CameraShaderText::Fnv1a64(base), L"camera off: byte-identical to the pre-camera body (and so the pass key)");
+		}
+
 		TEST_METHOD(CameraBodyBuiltAndReadsTheSharedAccessor)
 		{
 			const std::string camera = VpDebander::BodyTextForTest(true);

@@ -10,7 +10,9 @@
 // when the camera returns. The hub's query slot is swapped for a fake directory and restored (RAII).
 #include <VP-V/core/hub/HubQuery.h>
 #include <VP-V/modules/repair/CameraConsumerInterface.h>
+#include <VP-V/modules/repair/CameraLateStatus.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
+#include <VP-V/tests/CameraShaderTextSupport.h>
 
 #include <string>
 #include <vector>
@@ -335,6 +337,42 @@ namespace VideoProcessorTest
 			Assert::IsFalse(x.stage.CameraGrainForTest().wanted, L"grain map off: back to the default");
 			Assert::IsTrue(x.stage.CameraGrainForTest().labels == nullptr);
 			Assert::AreEqual(0.0f, x.stage.CameraGrainForTest().weight);
+		}
+
+		TEST_METHOD(BaseMapBodyIsPinnedToThePreCameraTextWithNoCameraToken)
+		{
+			const std::string base = AdaptiveDownscale::MapBodyTextForTest(false);
+			Assert::IsFalse(CameraShaderText::HasAnyCameraToken(base), L"camera off: the map body is today's");
+			Assert::IsTrue(CameraShaderText::Has(base, "vec2 pc = trusted ? c - f.xy : c;"), L"today's previous-centre line");
+			Assert::AreEqual(size_t(1128), CameraShaderText::StrippedSize(base), L"same length as MAP_BODY at dbbef8c07");
+			Assert::IsTrue(0xc335b96f7f38ba0dULL == CameraShaderText::Fnv1a64(base), L"byte-identical to the pre-camera MAP_BODY (and so the pass key)");
+		}
+
+		TEST_METHOD(CameraMapBodyIsBuiltAndDiffersFromTheBaseByExactlyThePreviousCentreLine)
+		{
+			const std::string camera = AdaptiveDownscale::MapBodyTextForTest(true);
+			Assert::IsFalse(camera.empty(), L"an empty camera body means the variant did not build (counted late, audit S1)");
+			Assert::IsTrue(CameraShaderText::Has(camera, "bool cam_comp; vec2 pc = gcr_prev_centre(b, c, trusted ? f.xy : vec2(0.0), cam_comp);"));
+			Assert::IsFalse(CameraShaderText::Has(camera, "vec2 pc = trusted ? c - f.xy : c;"));
+			const size_t changed = CameraShaderText::ChangedBaseBytes(AdaptiveDownscale::MapBodyTextForTest(false), camera);
+			Assert::IsTrue(changed > 0 && changed <= std::string("vec2 pc = trusted ? c - f.xy : c;").size(), L"no more than the one line is replaced");
+		}
+
+		TEST_METHOD(CameraMapHeaderDefinesTheGridTheAccessorAndTheGrainRule)
+		{
+			const std::string header = AdaptiveDownscale::MapHeaderCameraTextForTest();
+			Assert::IsFalse(header.empty());
+			Assert::IsTrue(CameraShaderText::Has(header, "#define camera_grid ivec2(camera_grid_w, camera_grid_h)"));
+			Assert::IsTrue(CameraShaderText::Has(header, "int camera_field_vector("));
+			Assert::IsTrue(CameraShaderText::Has(header, "gcr_prev_centre("), L"the grain rule the body calls");
+		}
+
+		TEST_METHOD(GrainLateLineIsExactWhenLateAndEmptyOtherwise)
+		{
+			using VpRepair::CameraLateLine;
+			Assert::AreEqual(std::string("grain: camera late (uncompensated map, 0 frames)"), VpRepair::CameraLateStatusText(CameraLateLine::GrainLine, true, 0));
+			Assert::AreEqual(std::string("grain: camera late (uncompensated map, 3 frames)"), VpRepair::CameraLateStatusText(CameraLateLine::GrainLine, true, 3));
+			Assert::AreEqual(std::string(), VpRepair::CameraLateStatusText(CameraLateLine::GrainLine, false, 3));
 		}
 
 		TEST_METHOD(TheHubSlotIsRestoredAfterTheGuard)

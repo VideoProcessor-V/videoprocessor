@@ -23,6 +23,13 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CameraShaderText::Has(base, "if (!held && field_vector(rw_source(p), v)) {"));
 		}
 
+		TEST_METHOD(BaseBodyIsPinnedToThePreCameraText)
+		{
+			const std::string base = DejudderRendered::FieldBodyTextForTest(false);
+			Assert::AreEqual(size_t(1205), CameraShaderText::StrippedSize(base), L"camera off: today's VectorField body, same length as at dbbef8c07");
+			Assert::IsTrue(0xe07f21c9ccfa799aULL == CameraShaderText::Fnv1a64(base), L"camera off: byte-identical to the pre-camera body (and so the pass key)");
+		}
+
 		TEST_METHOD(CameraBodyBuiltAndNeverOverridesACutHold)
 		{
 			const std::string camera = DejudderRendered::FieldBodyTextForTest(true);
