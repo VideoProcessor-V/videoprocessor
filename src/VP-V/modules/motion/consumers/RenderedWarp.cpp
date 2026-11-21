@@ -221,6 +221,8 @@ if (b.x < size.x && b.y < size.y) {
 		// moved by the real motion, which the P8 model estimates where the measured block is untrusted or the model is preferred).
 		// Built once from FIELD_BODY by one replacement, so FIELD_BODY, its text and the cache key stay byte-identical while the
 		// camera is off. An empty string = the base text did not match: the caller runs the base (a visible camera late).
+		// Audit N4: the replaced branch is the sigma-delta matcher's (object_strength is 1 there, so cv needs no object_scale);
+		// the object-strength warp branches (OBJECT) never take the camera.
 		const std::string& FieldBodyCamera()
 		{
 			static const std::string text = [] {

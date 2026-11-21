@@ -287,7 +287,7 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 		vpDebandParams.grainGuard = activeSettings.debandVpGrainGuard;
 		vpDebandParams.grainSplit = activeSettings.debandVpGrainSplit;
 		vpDebandParams.hostId = this;   // CE K7-3: the camera consumer query key (the hub's host key; null = no camera input)
-		char text[200];
+		char text[256];   // audit N6: room for the camera-late suffix
 		if (temporal)
 			snprintf(text, sizeof(text), "VP deband: not applied while smooth motion or deinterlacing runs (deband_vp %s)", activeSettings.debandVp.c_str());
 		else if (debandThreshold <= 0.0)
@@ -373,7 +373,7 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 				p.sequence = sourceSequence;
 				p.softReset = activeSettings.cutSoftReset;   // cut_soft_reset (C5 batch B; shown below when off or inert, M3)
 				p.hostId = this;   // CE K6-2: the camera consumer query key (the hub's host key; null = no camera input)
-				char text[200];
+				char text[256];   // audit N6: room for the camera-late suffix
 				if (textureRestoreInactive.empty())
 					snprintf(text, sizeof(text), "Texture restore: statistical (cap %.2f%s%s)", p.cap,
 						VpDetailRestore::SoftResetStatusText(p.softReset, textureRestore.SceneSoftResetInactive()),

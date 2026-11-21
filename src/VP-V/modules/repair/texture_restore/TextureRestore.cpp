@@ -926,7 +926,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			// CE K6-2: the camera model vector under the field's blocks (rule 21: P8 of this source frame, never a private fit). Asked
 			// once per new frame and only while the frame has valid vectors (the field is what it refines). Off: nothing changes (the
 			// base texts below). Wanted but late / missing / the grids differ / the variant text absent / a pass failed: today's
-			// vectors, counted (Late) and shown. The label grid must be the field's own block grid.
+			// vectors, counted (Late) and shown. The label grid must be the field's own block grid. Audit N5: the camera only refines
+		// the vectors the field already has (the stats read and the carry); it never creates a field where there is none.
 			VpRepair::ICameraConsumer* cameraConsumer = nullptr;
 			VpRepair::CameraConsumerInput cam;
 			bool cameraOn = false;
