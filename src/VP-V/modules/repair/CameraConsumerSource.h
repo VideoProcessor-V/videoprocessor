@@ -5,13 +5,16 @@
 // link: for the source frame N it takes camera(N) READY IN TIME (OnTimeRecord, check Full: the P2 epoch, the stamp and the seal, so
 // a resync, a gap / hiccup or a stale record all refuse it), then P8 of that frame (LabelsFor), and hands the host the uniform
 // values. Anything missing is counted per kind and shown (the status row's `late`); the host then runs the consumer's uncompensated
-// variant: today's output. Off = that kind's camera_use_* switch off: Update(off), no read at all. Render thread.
+// variant: today's output. Off = that kind's camera_use_* switch off: Update(off), no read at all. Render thread writes; the
+// counters are relaxed atomics so a status / Config thread may read them (audit S7). The object belongs to the camera extension
+// (lane B owns its lifetime: it must outlive every host that holds the pointer ConsumersFor returned; audit N8).
 #pragma once
 
 #include <VP-V/modules/motion/estimation/global_model/link/CameraConsumerBinding.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLink.h>
 #include <VP-V/modules/repair/CameraConsumerInterface.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -44,8 +47,19 @@ namespace CameraLink
 			}
 		}
 
-		void SetEnabled(VpRepair::CameraConsumerKind k, bool on) { m_binding[Index(k)]->SetEnabled(on); }
-		bool Enabled(VpRepair::CameraConsumerKind k) const { return m_binding[Index(k)]->Enabled(); }
+		// An invalid kind (out of range or Count) is ignored / Off / zero: it never aliases another kind (audit N2).
+		static bool Valid(VpRepair::CameraConsumerKind k)
+		{
+			const int i = static_cast<int>(k);
+			return i >= 0 && i < kKinds;
+		}
+
+		void SetEnabled(VpRepair::CameraConsumerKind k, bool on)
+		{
+			if (Valid(k))
+				m_binding[static_cast<int>(k)]->SetEnabled(on);
+		}
+		bool Enabled(VpRepair::CameraConsumerKind k) const { return Valid(k) && m_binding[static_cast<int>(k)]->Enabled(); }
 		bool AnyEnabled() const
 		{
 			for (int k = 0; k < kKinds; ++k)
@@ -55,10 +69,12 @@ namespace CameraLink
 		}
 
 		VpRepair::CameraConsumerOutcome Prepare(VpRepair::CameraConsumerKind kind, uint64_t sourceSeq,
-			VpRepair::CameraConsumerInput& out) override
+			VpRepair::CameraConsumerInput& out, uint64_t pairFrom = 0) override
 		{
 			out = VpRepair::CameraConsumerInput();
-			const int i = Index(kind);
+			if (!Valid(kind))
+				return VpRepair::CameraConsumerOutcome::Off;
+			const int i = static_cast<int>(kind);
 			CameraConsumerBinding& binding = *m_binding[i];
 			if (!binding.Enabled())
 			{
@@ -68,23 +84,40 @@ namespace CameraLink
 			ICameraLink* link = m_link ? m_link() : nullptr;
 			std::shared_ptr<const CameraModel::CameraMotion> record;
 			CameraLabelsView labels;
-			m_lastMiss[i] = OnTimeMiss::NoAheadPair;
+			OnTimeMiss miss = OnTimeMiss::NoAheadPair;
 			if (link)
 			{
-				record = link->OnTimeRecord(sourceSeq, OnTimeCheck::Full, m_lastMiss[i]);
+				record = link->OnTimeRecord(sourceSeq, OnTimeCheck::Full, miss);
+				// Audit S5: the record's pair must start where the consumer's field starts, else its model vector spans another
+				// interval than the field it replaces (a drop / repeat): refused, counted as not the pair.
+				if (record && pairFrom != 0 && record->pairFrom != pairFrom)
+				{
+					record.reset();
+					miss = OnTimeMiss::NotThePair;
+				}
 				if (record && !link->LabelsFor(sourceSeq, ConsumerOf(kind), labels))
 					labels = CameraLabelsView();
 			}
+			m_lastMiss[i].store(miss, std::memory_order_relaxed);
 			const BindOutcome o = binding.Update(sourceSeq, record.get(), labels);
 			if (o != BindOutcome::Applied && o != BindOutcome::RepeatedFrame)
 			{
-				++m_late[i];
+				m_late[i].fetch_add(1, std::memory_order_relaxed);
 				return o == BindOutcome::NoLabels ? VpRepair::CameraConsumerOutcome::NoLabels : VpRepair::CameraConsumerOutcome::NoRecord;
 			}
 			const CameraBinding& b = binding.Current();
+			// Audit N1: the texture's own grid (labelsFloats) is what the consumers compare with their field's grid; where it is
+			// known and differs from the record's grid the labels are unusable (counted, today's output).
+			const int texW = b.labelsFloats[0] > 0 ? b.labelsFloats[0] : b.constants.gridW;
+			const int texH = b.labelsFloats[1] > 0 ? b.labelsFloats[1] : b.constants.gridH;
+			if (texW != b.constants.gridW || texH != b.constants.gridH)
+			{
+				m_late[i].fetch_add(1, std::memory_order_relaxed);
+				return VpRepair::CameraConsumerOutcome::NoLabels;
+			}
 			out.labels = b.tex;
-			out.gridW = b.constants.gridW;
-			out.gridH = b.constants.gridH;
+			out.gridW = texW;
+			out.gridH = texH;
 			out.weight = b.constants.weight;
 			out.prefer = b.constants.prefer;
 			out.absThr = b.constants.absThr;
@@ -98,29 +131,35 @@ namespace CameraLink
 
 		void NotePassFailed(VpRepair::CameraConsumerKind kind) override
 		{
-			const int i = Index(kind);
-			++m_late[i];
-			++m_passFailed[i];
+			if (!Valid(kind))
+				return;
+			const int i = static_cast<int>(kind);
+			m_late[i].fetch_add(1, std::memory_order_relaxed);
+			m_passFailed[i].fetch_add(1, std::memory_order_relaxed);
 		}
 
-		// Frames the consumer was wanted but fell back (visible: ConsumerFact::late) and the last on-time miss cause.
-		int64_t Late(VpRepair::CameraConsumerKind k) const { return static_cast<int64_t>(m_late[Index(k)]); }
-		uint64_t PassFailed(VpRepair::CameraConsumerKind k) const { return m_passFailed[Index(k)]; }
-		OnTimeMiss LastMiss(VpRepair::CameraConsumerKind k) const { return m_lastMiss[Index(k)]; }
-		double Weight(VpRepair::CameraConsumerKind k) const { return m_binding[Index(k)]->Weight(); }
-		const BindingStats& Stats(VpRepair::CameraConsumerKind k) const { return m_binding[Index(k)]->Stats(); }
+		// Frames the consumer was wanted but fell back (visible: ConsumerFact::late) and the last on-time miss cause. A grid mismatch
+		// is counted in late; read the status label as "pass failed or grid mismatch" (audit N7).
+		int64_t Late(VpRepair::CameraConsumerKind k) const
+		{
+			return Valid(k) ? static_cast<int64_t>(m_late[static_cast<int>(k)].load(std::memory_order_relaxed)) : 0;
+		}
+		uint64_t PassFailed(VpRepair::CameraConsumerKind k) const
+		{
+			return Valid(k) ? m_passFailed[static_cast<int>(k)].load(std::memory_order_relaxed) : 0;
+		}
+		OnTimeMiss LastMiss(VpRepair::CameraConsumerKind k) const
+		{
+			return Valid(k) ? m_lastMiss[static_cast<int>(k)].load(std::memory_order_relaxed) : OnTimeMiss::NoAheadPair;
+		}
+		double Weight(VpRepair::CameraConsumerKind k) const { return Valid(k) ? m_binding[static_cast<int>(k)]->Weight() : 0.0; }
+		const BindingStats& Stats(VpRepair::CameraConsumerKind k) const { return m_binding[Valid(k) ? static_cast<int>(k) : 0]->Stats(); }
 
 	private:
-		static int Index(VpRepair::CameraConsumerKind k)
-		{
-			const int i = static_cast<int>(k);
-			return i < 0 || i >= kKinds ? kKinds - 1 : i;
-		}
-
 		LinkProvider m_link;
 		std::unique_ptr<CameraConsumerBinding> m_binding[kKinds];
-		uint64_t m_late[kKinds] = {};
-		uint64_t m_passFailed[kKinds] = {};
-		OnTimeMiss m_lastMiss[kKinds] = {};
+		std::atomic<uint64_t> m_late[kKinds] = {};
+		std::atomic<uint64_t> m_passFailed[kKinds] = {};
+		std::atomic<OnTimeMiss> m_lastMiss[kKinds] = {};
 	};
 }

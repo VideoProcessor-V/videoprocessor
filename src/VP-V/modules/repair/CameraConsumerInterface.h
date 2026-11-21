@@ -21,6 +21,14 @@ namespace VpRepair
 
 	enum class CameraConsumerOutcome : uint8_t { Off, Applied, NoRecord, NoLabels };
 
+	// Audit S6 (no silent fallbacks): a consumer kind whose switch may be on but that has no vector site to apply the camera to
+	// (never calls Prepare). Its status row must say so instead of reading as an effective 0-late consumer. Today: DetailPulse (its
+	// residual stabiliser has no vector warp; recorded dependency, 102b A2 / Q-CE10). The status shows the note; null = applicable.
+	inline const char* CameraConsumerNotApplicable(CameraConsumerKind k)
+	{
+		return k == CameraConsumerKind::DetailPulse ? "camera: not applicable (no motion step yet)" : nullptr;
+	}
+
 	struct CameraConsumerInput
 	{
 		pl_tex labels = nullptr;           // P8: rgba32f per block (modelX, modelY, |residual|, code), grid gridW x gridH (16 px source grid)
@@ -37,7 +45,11 @@ namespace VpRepair
 		virtual ~ICameraConsumer() {}
 		// `sourceSeq` = the source frame the consumer is about to process. Off / NoRecord / NoLabels: the consumer runs its
 		// uncompensated variant (visible, see the status rows).
-		virtual CameraConsumerOutcome Prepare(CameraConsumerKind kind, uint64_t sourceSeq, CameraConsumerInput& out) = 0;
+		// `pairFrom` (audit S5): the frame the consumer's own field starts from (the dither vectors: A). When non-zero and the record's
+		// pair starts elsewhere (a drop / repeat made the ahead pair differ from the live pair), the answer is NoRecord, counted:
+		// the model vector must have the span of the field it replaces. 0 = no check.
+		virtual CameraConsumerOutcome Prepare(CameraConsumerKind kind, uint64_t sourceSeq, CameraConsumerInput& out,
+			uint64_t pairFrom = 0) = 0;
 		// The consumer's pass failed after an Applied Prepare (output as without the camera): counted with the misses.
 		virtual void NotePassFailed(CameraConsumerKind kind) = 0;
 	};

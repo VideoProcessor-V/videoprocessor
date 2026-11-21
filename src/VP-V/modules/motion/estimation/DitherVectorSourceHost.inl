@@ -9,6 +9,9 @@
 // DejudderRendered::VectorField::Run exactly as before, each step counted and visible (status segment + fallback entries).
 // Render thread only. The extras' own VPVEC binding (PresentDejudderExtras) is unchanged here: it moves once, with P5c-3.
 
+#include <VP-V/core/hub/HubQuery.h>
+#include <VP-V/modules/repair/CameraConsumerInterface.h>
+
 // The sigma-delta's vectors on a frame whose extras do not run: B's first present takes the pair's field at the full vector
 // (previousShift 0), exactly as the extras path builds them (payback of the own search).
 void LibplaceboVideoRenderer::Impl::BuildSigmaDeltaVectorsWithoutExtras(uint64_t sourceSequence, uint64_t nextSourceSequence)
@@ -63,7 +66,7 @@ void LibplaceboVideoRenderer::Impl::BuildSigmaDeltaVectorsWithoutExtras(uint64_t
 					Vpv::Hub::QueryHub(VpRepair::kCameraConsumerQueryId)))
 				cameraConsumer = directory->ConsumersFor(this);
 			if (cameraConsumer &&
-				cameraConsumer->Prepare(VpRepair::CameraConsumerKind::DitherVectors, nextSourceSequence, cameraLabels) ==
+				cameraConsumer->Prepare(VpRepair::CameraConsumerKind::DitherVectors, nextSourceSequence, cameraLabels, sourceSequence) ==
 					VpRepair::CameraConsumerOutcome::Applied)
 				cameraIn = &cameraLabels;
 			// Steps 1-3 read the same matcher outputs (FieldOf's field IS the matcher's live field). A direct read: this file is

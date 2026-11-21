@@ -12,8 +12,6 @@
 
 #include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
-#include <VP-V/core/hub/HubQuery.h>
-#include <VP-V/modules/repair/CameraConsumerInterface.h>
 
 bool LibplaceboVideoRenderer::Impl::RunVpPhaseInterpolation()
 {
