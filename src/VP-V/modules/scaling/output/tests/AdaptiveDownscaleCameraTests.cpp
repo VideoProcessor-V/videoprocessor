@@ -28,6 +28,7 @@ namespace VideoProcessorTest
 			uint64_t lastSeq = 0, lastPairFrom = 99;
 			std::vector<uint64_t> seqs;
 			VpRepair::CameraConsumerOutcome answer = VpRepair::CameraConsumerOutcome::NoRecord;
+			VpRepair::CameraConsumerInput fill;   // handed out on Applied
 			int passFailed = 0;
 			VpRepair::CameraConsumerOutcome Prepare(VpRepair::CameraConsumerKind kind, uint64_t seq, VpRepair::CameraConsumerInput& out,
 				uint64_t pairFrom = 0) override
@@ -35,7 +36,7 @@ namespace VideoProcessorTest
 				++prepares;
 				lastKind = kind; lastSeq = seq; lastPairFrom = pairFrom;
 				seqs.push_back(seq);
-				out = VpRepair::CameraConsumerInput();
+				out = (answer == VpRepair::CameraConsumerOutcome::Applied) ? fill : VpRepair::CameraConsumerInput();
 				return answer;
 			}
 			void NotePassFailed(VpRepair::CameraConsumerKind) override { ++passFailed; }
@@ -232,20 +233,108 @@ namespace VideoProcessorTest
 			}
 		}
 
-		TEST_METHOD(EveryOutcomeIsAnsweredWithoutFailureAndNothingIsFailedByTheStage)
+		static VpRepair::CameraConsumerInput DistinctiveLabels()
 		{
-			const VpRepair::CameraConsumerOutcome outcomes[] = { VpRepair::CameraConsumerOutcome::Off, VpRepair::CameraConsumerOutcome::Applied,
-				VpRepair::CameraConsumerOutcome::NoRecord, VpRepair::CameraConsumerOutcome::NoLabels };
-			for (VpRepair::CameraConsumerOutcome o : outcomes)
+			VpRepair::CameraConsumerInput in;
+			in.labels = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1230));
+			in.gridW = 240; in.gridH = 135;
+			in.weight = 0.5f; in.prefer = 1;
+			in.absThr = 0.75f; in.relThr = 0.125f;
+			return in;
+		}
+
+		TEST_METHOD(AppliedCopiesEveryFieldIntoTheGrainMapsCameraInput)
+		{
+			FakeDirectory dir;
+			dir.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			dir.consumer.fill = DistinctiveLabels();
+			HubGuard guard(&dir);
+			CameraStageFixture x;
+			x.Run(x.DownFrame(5));
+			const AdaptiveDownscale::CameraGrain& g = x.stage.CameraGrainForTest();
+			Assert::IsTrue(g.wanted);
+			Assert::IsTrue(g.labels == dir.consumer.fill.labels);
+			Assert::AreEqual(240, g.gridW);
+			Assert::AreEqual(135, g.gridH);
+			Assert::AreEqual(0.5f, g.weight);
+			Assert::AreEqual(1, g.prefer);
+			Assert::AreEqual(0.75f, g.absThr);
+			Assert::AreEqual(0.125f, g.relThr);
+			Assert::AreEqual(0, dir.consumer.passFailed, L"the failure of a pass is the module's report, not the ask's");
+		}
+
+		TEST_METHOD(NoRecordAndNoLabelsAreWantedButLateWithNoLabels)
+		{
+			const VpRepair::CameraConsumerOutcome late[] = { VpRepair::CameraConsumerOutcome::NoRecord, VpRepair::CameraConsumerOutcome::NoLabels };
+			for (VpRepair::CameraConsumerOutcome o : late)
 			{
 				FakeDirectory dir;
 				dir.consumer.answer = o;
+				dir.consumer.fill = DistinctiveLabels();   // must not leak through a late answer
 				HubGuard guard(&dir);
 				CameraStageFixture x;
 				x.Run(x.DownFrame(5));
-				Assert::AreEqual(1, dir.consumer.prepares);
-				Assert::AreEqual(0, dir.consumer.passFailed, L"the failure of a pass is the module's report, not the ask's");
+				const AdaptiveDownscale::CameraGrain& g = x.stage.CameraGrainForTest();
+				Assert::IsTrue(g.wanted, L"the grain map wants the camera: the module counts the uncompensated map as late");
+				Assert::IsTrue(g.labels == nullptr);
+				Assert::AreEqual(0, g.gridW);
+				Assert::AreEqual(0.0f, g.weight);
+				Assert::AreEqual(0, dir.consumer.passFailed);
 			}
+		}
+
+		TEST_METHOD(OffAnswerLeavesTheDefaultCameraInput)
+		{
+			FakeDirectory dir;
+			dir.consumer.answer = VpRepair::CameraConsumerOutcome::Off;
+			dir.consumer.fill = DistinctiveLabels();
+			HubGuard guard(&dir);
+			CameraStageFixture x;
+			x.Run(x.DownFrame(5));
+			Assert::AreEqual(1, dir.consumer.prepares);
+			const AdaptiveDownscale::CameraGrain& g = x.stage.CameraGrainForTest();
+			Assert::IsFalse(g.wanted, L"Off: the map is exactly today's");
+			Assert::IsTrue(g.labels == nullptr);
+			Assert::AreEqual(0.0f, g.weight);
+		}
+
+		TEST_METHOD(NoDirectoryOrNoConsumerLeavesTheDefaultCameraInput)
+		{
+			{
+				HubGuard guard(nullptr);
+				CameraStageFixture x;
+				x.Run(x.DownFrame(5));
+				Assert::IsFalse(x.stage.CameraGrainForTest().wanted);
+			}
+			{
+				FakeDirectory dir;
+				dir.hasConsumer = false;
+				HubGuard guard(&dir);
+				CameraStageFixture x;
+				x.Run(x.DownFrame(5));
+				Assert::IsFalse(x.stage.CameraGrainForTest().wanted);
+			}
+		}
+
+		TEST_METHOD(AFrameWithNoHostOrGrainMapOffResetsAnAppliedInputToTheDefault)
+		{
+			FakeDirectory dir;
+			dir.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			dir.consumer.fill = DistinctiveLabels();
+			HubGuard guard(&dir);
+			CameraStageFixture x;
+			x.Run(x.DownFrame(5));
+			Assert::IsTrue(x.stage.CameraGrainForTest().wanted);
+			x.Run(x.DownFrame(6, false));
+			Assert::IsFalse(x.stage.CameraGrainForTest().wanted, L"no host key: back to the default");
+			Assert::IsTrue(x.stage.CameraGrainForTest().labels == nullptr);
+			x.Run(x.DownFrame(7));
+			Assert::IsTrue(x.stage.CameraGrainForTest().wanted);
+			x.settings.grainMap = false;
+			x.Run(x.DownFrame(8));
+			Assert::IsFalse(x.stage.CameraGrainForTest().wanted, L"grain map off: back to the default");
+			Assert::IsTrue(x.stage.CameraGrainForTest().labels == nullptr);
+			Assert::AreEqual(0.0f, x.stage.CameraGrainForTest().weight);
 		}
 
 		TEST_METHOD(TheHubSlotIsRestoredAfterTheGuard)
