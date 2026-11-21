@@ -581,6 +581,7 @@ namespace VideoProcessorTest
 			}
 			const int margin = 16;
 			const int shifts[6][2] = { { 3, 1 }, { 5, -2 }, { 7, 3 }, { -2, 5 }, { 1, -3 }, { 6, 2 } };
+			const int pairs = static_cast<int>(sizeof(shifts) / sizeof(shifts[0]));
 			const int scales[3] = { 1, 2, 4 };
 			for (int si = 0; si < 3; ++si)
 			{
@@ -589,7 +590,7 @@ namespace VideoProcessorTest
 				const Rect pic = Pic(cw, ch);
 				Eq eq;
 				int refined = 0;
-				for (int k = 0; k < 6; ++k)
+				for (int k = 0; k < pairs; ++k)
 				{
 					const int sx = shifts[k][0], sy = shifts[k][1];
 					const std::vector<uint8_t> A = BoxCrop(full, fullW, margin, margin, cw, ch, s, 900 + 2 * k, 1.0);
@@ -599,10 +600,10 @@ namespace VideoProcessorTest
 						++refined;
 				}
 				char name[96];
-				std::snprintf(name, sizeof(name), "real texture %dx%d s %d (refined %d/6)", fullW, fullH, s, refined);
+				std::snprintf(name, sizeof(name), "real texture %dx%d s %d (refined %d/%d)", fullW, fullH, s, refined, pairs);
 				Report(name, eq);
-				Assert::AreEqual(6, eq.calls, L"every real-texture pair ran on CPU and GPU");
-				Assert::AreEqual(6, refined, L"the CPU test's real-texture expectation: all six pairs refine");
+				Assert::AreEqual(pairs, eq.calls, L"every real-texture pair ran on CPU and GPU");
+				Assert::AreEqual(pairs, refined, L"the CPU test's real-texture expectation: every pair refines");
 			}
 		}
 
