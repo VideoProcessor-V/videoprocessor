@@ -522,6 +522,48 @@ namespace CameraProductsTestsNs
 			Assert::IsTrue(ded != none);
 		}
 
+		TEST_METHOD(EachUseSwitchDeclaresExactlyItsOwnConsumers)
+		{
+			// Opus gate CE-TGATE-B: one switch at a time, the active set is EXACTLY the live demand plus that switch's own rows (the
+			// K2/K3 table), so a swapped or missing mapping between the P8-only consumers cannot pass. Expected sets are written out
+			// here, not derived from LiveCameraDemand.
+			using CameraLink::CameraConsumer;
+			struct Row { const wchar_t* name; CameraLink::CameraUseFlags use; std::vector<CameraConsumer> own; };
+			CameraLink::CameraUseFlags g, d, di, db, f, dj;
+			g.grain = true; d.detail = true; di.dither = true; db.deband = true; f.filler = true; dj.dejudder = true;
+			const Row rows[] = {
+				{ L"grain", g, { CameraConsumer::GrainMap } },
+				{ L"detail", d, { CameraConsumer::DetailPulse, CameraConsumer::TextureRestore } },
+				{ L"dither", di, { CameraConsumer::DitherVectors } },
+				{ L"deband", db, { CameraConsumer::Debander } },
+				{ L"filler", f, { CameraConsumer::OcclusionFiller } },
+				{ L"dejudder", dj, { CameraConsumer::DejudderWarp, CameraConsumer::HiccupRepair } },
+			};
+			for (const bool labels : { false, true })
+				for (const Row& r : rows)
+				{
+					const CameraLink::CameraDemandInput in = CameraLink::LiveCameraDemand(labels, r.use);
+					for (int i = 0; i < CameraLink::kCameraConsumerCount; ++i)
+					{
+						const CameraConsumer c = CameraLink::ConsumerAt(i);
+						bool want = c == CameraConsumer::Measurement || (labels && c == CameraConsumer::Diagnostics);
+						for (CameraConsumer o : r.own)
+							want = want || o == c;
+						Assert::AreEqual(want, in.active[i], r.name);
+					}
+					std::vector<ConsumerDecl> cs;
+					CameraLink::DeclareCameraConsumers(in, cs);
+					Assert::AreEqual(size_t(1 + (labels ? 1 : 0) + r.own.size()), cs.size(), r.name);
+				}
+			// Never-switched consumers stay undeclared with every switch on.
+			CameraLink::CameraUseFlags all;
+			all.grain = all.detail = all.dither = all.deband = all.filler = all.dejudder = true;
+			const CameraLink::CameraDemandInput on = CameraLink::LiveCameraDemand(false, all);
+			for (CameraConsumer c : { CameraConsumer::ResidualStabilise, CameraConsumer::TemporalDetail, CameraConsumer::RollOff,
+					 CameraConsumer::ObjectSplit, CameraConsumer::Diagnostics })
+				Assert::IsFalse(on.active[static_cast<int>(c)], L"no switch declares this consumer");
+		}
+
 		TEST_METHOD(CpuLabelsAreNeededOnlyWhereADeclaredConsumerReadsThem)
 		{
 			using CameraLink::CameraConsumer;
