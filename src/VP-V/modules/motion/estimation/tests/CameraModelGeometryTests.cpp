@@ -298,6 +298,34 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0, MatrixError(c, a), 0.0, L"None composes as identity");
 		}
 
+		// GEM-136 AMEND-2: a product whose h[8] is 0 cannot be normalised. Compose reports it through `ok` (like Invert) and returns the
+		// unnormalised product, never an identity a caller could take as a real model.
+		TEST_METHOD(ComposeReportsAnUnnormalisableProduct)
+		{
+			Params a = IdentityParams(ModelType::Homography);
+			a.h[6] = 1.0 / 128;   // a projective row (w = x / 128 + 1); a power of two, so the products below are exact
+			Params b = IdentityParams(ModelType::Translation);
+			b.h[2] = -a.h[8] / a.h[6];   // the translation that sends the product's h[8] = a6 * b2 + a8 * b8 to 0
+			const double h8 = a.h[6] * b.h[2] + a.h[7] * b.h[5] + a.h[8] * b.h[8];
+			Assert::AreEqual(0.0, h8, 0.0, L"premise: the raw product's h[8] is exactly 0");
+			bool ok = true;
+			const Params bad = Compose(a, b, &ok);
+			Assert::IsFalse(ok, L"the unnormalisable product is reported");
+			Assert::IsTrue(bad.type == ModelType::Homography, L"the type is still the higher of the two");
+			Assert::AreEqual(0.0, bad.h[8], 0.0, L"the returned matrix is the unnormalised product (h[8] = 0)");
+			Assert::IsTrue(MatrixError(bad, IdentityParams(bad.type)) > 0.0, L"never an identity returned as a result");
+			// The default argument keeps the old callers working (no out parameter, same product).
+			const Params same = Compose(a, b);
+			Assert::AreEqual(0.0, MatrixError(same, bad), 0.0, L"the same value without `ok`");
+			// Control: half that translation normalises, ok stays true and h[8] is 1.
+			Params half = b;
+			half.h[2] = 0.5 * b.h[2];
+			ok = false;
+			const Params good = Compose(a, half, &ok);
+			Assert::IsTrue(ok, L"control: a normalisable product reports ok");
+			Assert::AreEqual(1.0, good.h[8], 0.0, L"control: normalised to h[8] = 1");
+		}
+
 		TEST_METHOD(SimilarityRoundTripOverPairDurations)
 		{
 			const Rect pic = Pic(3840, 2160);

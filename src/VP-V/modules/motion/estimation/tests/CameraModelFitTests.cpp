@@ -314,6 +314,100 @@ namespace VideoProcessorTest
 			Require(f.Previous()->seq == 5, "bridged changed Previous()");
 		}
 
+		// GEM-131 MUST-8: the post-cut seed and the flash bridge need a USABLE verdict on the next pair, not only a valid record. The next
+		// pair here is the half-and-half two-layer field (TwoLayerHalfAndHalfIsAmbiguous): valid, Ambiguous.
+		static Field AmbiguousNextField()
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12, 0));
+			f.AddObject(f.gridW / 2, 0, f.gridW - f.gridW / 2, f.gridH, -12, 3);
+			f.AddNoise(0.05, 52);
+			return f;
+		}
+
+		TEST_METHOD(CutWithAnAmbiguousNextPairIsNotSeeded)
+		{
+			const Field b = AmbiguousNextField();
+			const PairInput bin = b.Input(kPairSeconds, 7);
+			{
+				Fitter cold;
+				const CameraMotion premise = cold.Fit(bin);
+				Require(premise.valid && premise.reason == Reason::Ambiguous && !ReasonUsable(premise.reason),
+					Fmt("premise: the next pair alone is valid and Ambiguous", premise));
+			}
+			Field a(Grid4K());
+			a.FromModel(PanModel(10, 0)); a.AddNoise(0.05, 30);
+			Fitter f;
+			f.Fit(a.Input(kPairSeconds, 5));
+			Require(f.Previous() != nullptr, "premise: the fitter has a previous record before the cut");
+			PairInput c = a.Input(kPairSeconds, 6);
+			c.cut = true;
+			c.next = &bin;
+			const CameraMotion r = f.Fit(c);
+			Require(r.reason == Reason::Cut && !r.valid && !r.seededFromNext && r.confidence == 0, Fmt("an Ambiguous next pair seeds nothing", r));
+			Require(f.Previous() == nullptr, "m_previous is not set from the unusable seed");
+			// Not seeded: the next pair starts cold, exactly like a fresh fitter (no seeded h0, no pending seed).
+			const CameraMotion after = f.Fit(bin);
+			Fitter cold;
+			const CameraMotion coldRec = cold.Fit(bin);
+			Require(SameParams(after.params, coldRec.params) && after.hypotheses == coldRec.hypotheses && after.reason == coldRec.reason,
+				Fmt("after the unseeded cut", after) + " vs " + Fmt("cold", coldRec));
+		}
+
+		TEST_METHOD(FlashWithAnAmbiguousNextPairIsNotBridged)
+		{
+			const Field n = AmbiguousNextField();
+			const PairInput nin = n.Input(kPairSeconds, 7);
+			Field a(Grid4K());
+			a.FromModel(PanModel(10, 0)); a.AddNoise(0.05, 35);
+			{
+				// Premise: after the same previous pair the next pair is still valid and Ambiguous (the bridge fits it from the same prediction).
+				Fitter primed;
+				primed.Fit(a.Input(kPairSeconds, 5));
+				const CameraMotion premise = primed.Fit(nin);
+				Require(premise.valid && premise.reason == Reason::Ambiguous, Fmt("premise: the next pair is valid and Ambiguous", premise));
+			}
+			Fitter f;
+			const CameraMotion prev = f.Fit(a.Input(kPairSeconds, 5));
+			Require(prev.valid && f.Previous() != nullptr && f.Previous()->seq == 5, Fmt("premise: a usable previous record", prev));
+			PairInput fl = a.Input(kPairSeconds, 6);
+			fl.flash = true;
+			fl.next = &nin;
+			const CameraMotion r = f.Fit(fl);
+			Require(r.reason == Reason::Flash && !r.valid && !r.bridged && r.confidence == 0, Fmt("an Ambiguous next pair bridges nothing", r));
+			Require(f.Previous()->seq == 5, "the flash left Previous() alone");
+		}
+
+		// GEM-131: a usable post-cut seed carries the labels' home with the blocks (cpuLabels off: the GPU holds the labels).
+		TEST_METHOD(APostCutSeedCarriesLabelsOnGpu)
+		{
+			const Params pb = PanModel(-8, 2);
+			Field a(Grid4K()), b(Grid4K());
+			a.FromModel(PanModel(10, 0)); a.AddNoise(0.05, 30);
+			b.FromModel(pb); b.AddNoise(0.05, 31);
+			const PairInput bin = b.Input(kPairSeconds, 7);
+			Config gpuLabels;
+			gpuLabels.cpuLabels = false;
+			Require(!gpuLabels.objects, "premise: objects are off (objects force CPU labels)");
+			{
+				Fitter cold(gpuLabels);
+				const CameraMotion premise = cold.Fit(bin);
+				Require(premise.valid && ReasonUsable(premise.reason) && premise.labelsOnGpu, Fmt("premise: the next pair alone fits with GPU labels", premise));
+			}
+			for (int gpu = 0; gpu < 2; ++gpu)
+			{
+				Fitter f(gpu ? gpuLabels : Config());
+				f.Fit(a.Input(kPairSeconds, 5));
+				PairInput c = a.Input(kPairSeconds, 6);
+				c.cut = true;
+				c.next = &bin;
+				const CameraMotion r = f.Fit(c);
+				Require(r.reason == Reason::PostCutSeeded && r.valid && r.seededFromNext && r.blocks != nullptr, Fmt("seeded", r));
+				Require(r.labelsOnGpu == (gpu != 0), Fmt(gpu ? "GPU labels carried" : "CPU labels carried", r));
+				Require(gpu ? r.blocks->label.empty() : r.blocks->label.size() == b.Count(), "the blocks carried with the seed match its label home");
+			}
+		}
+
 		// ---- ambiguous scenes ----
 		TEST_METHOD(ParallaxLowConfidence)
 		{

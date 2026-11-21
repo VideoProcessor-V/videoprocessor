@@ -333,6 +333,166 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1.0, out.h[0], 1e-9, L"unit scale");
 		}
 
+		// ---- GEM-130 MUST-7 (amended): unusable members are left OUT of the window, a picture change ends it ----
+		// The window weight of a member k pairs from the centre is (lag + 1 - k), the centre's lag + 1 (GlobalModelTemporal.cpp).
+		static double WindowWeight(int lag, int k) { return static_cast<double>(lag + 1 - k); }
+
+		// A pan whose per-second speed differs per frame (not linear in seq, so a dropped or added member always moves the mean).
+		static double PanSpeed(uint64_t q) { return 100.0 + 7.0 * static_cast<double>((q * q) % 13); }
+
+		// Expected smoothed tx of `centre` (translation-like similarity records) over the members `ks` (offsets from the centre, 0 = centre).
+		static double ExpectedTx(uint64_t centre, int lag, const std::vector<int>& ks, double sec)
+		{
+			double sum = 0, wsum = 0;
+			for (int k : ks)
+			{
+				const double w = WindowWeight(lag, k < 0 ? -k : k);
+				sum += w * PanSpeed(static_cast<uint64_t>(static_cast<int64_t>(centre) + k));
+				wsum += w;
+			}
+			return sum / wsum * sec;
+		}
+
+		TEST_METHOD(SmootherLeavesAnAmbiguousMemberOutWithoutBreakingTheWindow)
+		{
+			const int lag = 2;
+			const double sec = 1.0 / 24.0;
+			const uint64_t centre = 15, excluded = 14;
+			auto build = [&](FixedLagSmoother& s, bool pushExcluded, Reason excludedReason, double excludedSpeed) {
+				for (uint64_t q = 10; q <= 20; ++q)
+				{
+					if (q == excluded)
+					{
+						if (pushExcluded)
+							s.Push(SimRecord(q, Rates(0, 0, excludedSpeed, 0), sec, excludedReason));
+						continue;
+					}
+					s.Push(SimRecord(q, Rates(0, 0, PanSpeed(q), 0), sec));
+				}
+			};
+			const double outlier = 900.0;
+			FixedLagSmoother amb(lag), absent(lag), cut(lag), ok(lag);
+			build(amb, true, Reason::Ambiguous, outlier);
+			build(absent, false, Reason::Ok, 0);
+			build(cut, true, Reason::Cut, outlier);
+			build(ok, true, Reason::Ok, outlier);
+			// Premise: the member is in the window range, valid, Ambiguous (unusable) and not a window breaker.
+			{
+				CameraMotion probe = SimRecord(excluded, Rates(0, 0, outlier, 0), sec, Reason::Ambiguous);
+				Assert::IsTrue(probe.valid && probe.reason == Reason::Ambiguous && !ReasonUsable(probe.reason), L"premise: valid + Ambiguous");
+				Assert::IsTrue(centre - excluded <= static_cast<uint64_t>(lag), L"premise: inside the lag window");
+				Params own;
+				Assert::IsTrue(amb.Smoothed(excluded, own), L"premise: the smoother holds the Ambiguous record");
+			}
+			Params a, b, c, d;
+			Assert::IsTrue(amb.Smoothed(centre, a) && absent.Smoothed(centre, b) && cut.Smoothed(centre, c) && ok.Smoothed(centre, d));
+			// Left out, not breaking: equal to the window without that member, and seq 13 (behind it) still counts.
+			Assert::AreEqual(0.0, MaxHDiff(a, b), 1e-12, L"the Ambiguous member is left out exactly like an absent one");
+			Assert::AreEqual(ExpectedTx(centre, lag, { -2, 0, 1, 2 }, sec), a.h[2], 1e-9, L"the window keeps 13, 15, 16 and 17");
+			Assert::IsTrue(std::fabs(a.h[2] - c.h[2]) > 1e-6, L"not the shortened window a break gives");
+			Assert::AreEqual(ExpectedTx(centre, lag, { 0, 1, 2 }, sec), c.h[2], 1e-9, L"control: a Cut there breaks the past side");
+			Assert::IsTrue(std::fabs(a.h[2] - d.h[2]) > 1e-6, L"control: the same member with Reason::Ok would contribute");
+		}
+
+		TEST_METHOD(SmootherPictureChangeBreaksTheWindow)
+		{
+			const int lag = 2;
+			const double sec = 1.0 / 24.0;
+			const uint64_t centre = 15, changed = 16;
+			const int w = 1920, h = 1080, letterboxH = 800;
+			auto build = [&](FixedLagSmoother& s, int changedHeight) {
+				for (uint64_t q = 10; q <= 20; ++q)
+					s.Push(SimRecord(q, Rates(0, 0, PanSpeed(q), 0), sec, Reason::Ok, w, q == changed ? changedHeight : h));
+			};
+			FixedLagSmoother same(lag), letterbox(lag);
+			build(same, h);
+			build(letterbox, letterboxH);
+			CameraMotion c16 = SimRecord(changed, Rates(0, 0, PanSpeed(changed), 0), sec, Reason::Ok, w, letterboxH);
+			CameraMotion c15 = SimRecord(centre, Rates(0, 0, PanSpeed(centre), 0), sec, Reason::Ok, w, h);
+			Assert::IsFalse(c16.picture == c15.picture, L"premise: the member's picture differs from the centre's");
+			Params a, b;
+			Assert::IsTrue(same.Smoothed(centre, a) && letterbox.Smoothed(centre, b));
+			Assert::AreEqual(ExpectedTx(centre, lag, { -2, -1, 0, 1, 2 }, sec), a.h[2], 1e-9, L"control: the same picture keeps the whole window");
+			Assert::AreEqual(ExpectedTx(centre, lag, { -2, -1, 0 }, sec), b.h[2], 1e-9, L"the picture change ends the future side at 16 (17 is gone too)");
+		}
+
+		TEST_METHOD(SmootherGenerationChangeOnAnExcludedMemberStillBreaks)
+		{
+			const int lag = 2;
+			const double sec = 1.0 / 24.0;
+			const uint64_t centre = 15, excluded = 14;
+			auto build = [&](FixedLagSmoother& s, uint64_t excludedGeneration) {
+				for (uint64_t q = 10; q <= 20; ++q)
+				{
+					CameraMotion m = SimRecord(q, Rates(0, 0, PanSpeed(q), 0), sec, q == excluded ? Reason::Ambiguous : Reason::Ok);
+					if (q == excluded)
+						m.resyncGeneration = excludedGeneration;
+					s.Push(m);
+				}
+			};
+			FixedLagSmoother sameGen(lag), newGen(lag);
+			build(sameGen, 0);
+			build(newGen, 1);
+			Params a, b;
+			Assert::IsTrue(sameGen.Smoothed(centre, a) && newGen.Smoothed(centre, b));
+			Assert::AreEqual(ExpectedTx(centre, lag, { -2, 0, 1, 2 }, sec), a.h[2], 1e-9, L"premise: same generation, the excluded member does not break");
+			Assert::AreEqual(ExpectedTx(centre, lag, { 0, 1, 2 }, sec), b.h[2], 1e-9, L"a generation change on the excluded member breaks the past side");
+		}
+
+		// Corner 4 is not forced (amendment 3): an affine window is solved from the 3 corners an affine needs (MinimalCount), and the result is
+		// the window's weighted mean affine; corner 4 of that result equals the window's mean corner-4 displacement anyway.
+		TEST_METHOD(SmootherAffineWindowSolvesFromThreeCornersAndKeepsCornerFour)
+		{
+			Assert::AreEqual(3, MinimalCount(ModelType::Affine), L"premise: an affine is fixed by 3 corners");
+			const int lag = 2;
+			const double sec = 1.0 / 24.0;
+			const uint64_t centre = 15;
+			auto affine = [&](uint64_t q) {
+				CameraMotion m = SimRecord(q, Rates(0, 0, 0, 0), sec);
+				m.params = Params();
+				m.params.type = ModelType::Affine;
+				const double t = static_cast<double>((q * 5) % 7);
+				m.params.h[0] = 1.0 + 0.001 * t;  m.params.h[1] = 0.0005 * (t - 3);  m.params.h[2] = 2.0 + 0.3 * t;
+				m.params.h[3] = -0.0004 * t;      m.params.h[4] = 1.0 - 0.0008 * t;  m.params.h[5] = -1.0 + 0.2 * t;
+				return m;
+			};
+			FixedLagSmoother s(lag);
+			for (uint64_t q = 10; q <= 20; ++q)
+				s.Push(affine(q));
+			Params out;
+			Assert::IsTrue(s.Smoothed(centre, out), L"smoothed");
+			Assert::IsTrue(out.type == ModelType::Affine, L"stays affine");
+			// The expected mean: every member has the same pairSeconds and picture, so the weighted mean of the corner displacements is the
+			// weighted mean of the affine entries.
+			double mean[6] = { 0, 0, 0, 0, 0, 0 }, wsum = 0;
+			for (int k = -lag; k <= lag; ++k)
+			{
+				const CameraMotion m = affine(static_cast<uint64_t>(static_cast<int64_t>(centre) + k));
+				const double wgt = WindowWeight(lag, k < 0 ? -k : k);
+				for (int i = 0; i < 6; ++i)
+					mean[i] += wgt * m.params.h[i];
+				wsum += wgt;
+			}
+			for (int i = 0; i < 6; ++i)
+				Assert::AreEqual(mean[i] / wsum, out.h[i], 1e-9, L"the weighted mean affine");
+			Assert::AreEqual(0.0, out.h[6], 0.0, L"no projective term");
+			Assert::AreEqual(0.0, out.h[7], 0.0, L"no projective term");
+			// Corner 4 (bottom right, picture-centred): the result's displacement equals the members' weighted mean displacement there.
+			const CameraMotion c = affine(centre);
+			const double hx = 0.5 * c.picture.Width(), hy = 0.5 * c.picture.Height();
+			double mdx = 0, mdy = 0;
+			for (int k = -lag; k <= lag; ++k)
+			{
+				const Params& p = affine(static_cast<uint64_t>(static_cast<int64_t>(centre) + k)).params;
+				const double wgt = WindowWeight(lag, k < 0 ? -k : k);
+				mdx += wgt * (p.h[0] * hx + p.h[1] * hy + p.h[2] - hx);
+				mdy += wgt * (p.h[3] * hx + p.h[4] * hy + p.h[5] - hy);
+			}
+			const double odx = out.h[0] * hx + out.h[1] * hy + out.h[2] - hx, ody = out.h[3] * hx + out.h[4] * hy + out.h[5] - hy;
+			Assert::AreEqual(mdx / wsum, odx, 1e-6, L"corner 4 x is reproduced by the 3-corner solve");
+			Assert::AreEqual(mdy / wsum, ody, 1e-6, L"corner 4 y is reproduced by the 3-corner solve");
+		}
+
 		// ---- temporal noise floor (robustness fix 2) ----
 		// A slow steady pan (0.5, 0.1 px per pair) whose per-pair measurement carries ~0.1 px of translation noise and ~1e-5 of
 		// scale / angle noise. Relative-only noise (phase 1) calls the near-zero components "inconsistent".
