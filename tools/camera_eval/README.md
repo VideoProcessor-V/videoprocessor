@@ -80,3 +80,6 @@ gains `staticRing` and `staticFit` (the identity model's and the fit's explained
 `run_eval.py --vs static` runs the default configuration against the hypothesis-on configuration (extra flags for the second
 configuration: `--tl-args "--sc-margin 0.3 --sc-share 0.4"`); truth stays pinned to the default fits. See `global_model/README.md` for the
 tuning table. Fixed on this base: two string literals in the `--dump-flo` skipped-list code had a raw newline inside the literal.
+
+## Confident-wrong gate (B6)
+`python -I gate_ladder.py --eval-out <run_eval --out dir> [--tag new|two|static] [--baseline-usable clip=0.80,...] [--json F]` re-scores the stored run_eval output and exits 0 (PASS), 1 (FAIL) or 2 (no input). Per clip and tier (master, 1080p, 1080p_low, 1080p_vlow) it checks confident-wrong at > 1 px and at > 1.5 px SEPARATELY against the table `THRESHOLDS` in the script (1 % at 1 px; the 1.5 px noise tier 0.5 % on master / 1080p, 1 % on the degraded tiers), the synthetic WRONG-confident count == 0, and optionally that the usable share per clip is not lower than the baseline by more than 0.03 (Q-CE3). `--selftest` checks the pass/fail logic without any data.
