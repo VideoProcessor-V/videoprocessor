@@ -94,5 +94,57 @@ namespace CameraModel
 		private:
 			size_t m_prev = 0;
 		};
+
+		// ---- Seam 3: MotionAhead::Producer R3 luma-attach observer -------------------------------------------------------
+		// Counts AttachCameraLuma outcomes (attached / skipped no luma / skipped size mismatch) while armed. Unarmed in
+		// production: one relaxed atomic load reading false (zero atomic RMW, zero behaviour change).
+		enum class ProducerLumaOutcome : int
+		{
+			Attached = 0,
+			SkippedNoLuma,
+			SkippedSizeMismatch,
+			Count
+		};
+
+		struct ProducerLumaAttachState
+		{
+			std::atomic<bool> armed{ false };
+			std::atomic<uint64_t> counts[static_cast<int>(ProducerLumaOutcome::Count)];
+		};
+
+		inline ProducerLumaAttachState& ProducerLumaAttach()
+		{
+			static ProducerLumaAttachState s;
+			return s;
+		}
+
+		inline void NoteProducerLumaAttach(ProducerLumaOutcome o)
+		{
+			ProducerLumaAttachState& s = ProducerLumaAttach();
+			if (s.armed.load(std::memory_order_relaxed))
+				s.counts[static_cast<int>(o)].fetch_add(1, std::memory_order_relaxed);
+		}
+
+		class ScopedProducerLumaAttachObserver
+		{
+		public:
+			ScopedProducerLumaAttachObserver()
+			{
+				ProducerLumaAttachState& s = ProducerLumaAttach();
+				for (int i = 0; i < static_cast<int>(ProducerLumaOutcome::Count); ++i)
+					s.counts[i].store(0, std::memory_order_relaxed);
+				s.armed.store(true, std::memory_order_release);
+			}
+			~ScopedProducerLumaAttachObserver()
+			{
+				ProducerLumaAttach().armed.store(false, std::memory_order_release);
+			}
+			uint64_t Count(ProducerLumaOutcome o) const
+			{
+				return ProducerLumaAttach().counts[static_cast<int>(o)].load(std::memory_order_acquire);
+			}
+			ScopedProducerLumaAttachObserver(const ScopedProducerLumaAttachObserver&) = delete;
+			ScopedProducerLumaAttachObserver& operator=(const ScopedProducerLumaAttachObserver&) = delete;
+		};
 	}
 }

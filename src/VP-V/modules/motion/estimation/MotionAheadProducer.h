@@ -335,6 +335,10 @@ namespace MotionAhead
 			std::function<bool(uint64_t sequence, uint64_t generation)> job;
 			std::function<bool(const OnDemand::PairRequest& request, OnDemand::Mode mode, Flow& flow)> request;
 			std::function<bool(uint64_t sequence, uint64_t generation)> lostPairStart;
+			// Test-only seam (Package D item 3): when true, ProcessJobForTest runs the same LumaAtTarget +
+			// CaptureCameraLuma + AttachCameraLuma path that Process() runs on the GPU producer worker. Inert in
+			// production (Start() clears testEngine; default false leaves existing TestEngine tests unchanged).
+			bool attachLuma = false;
 		};
 		bool StartForTest(std::shared_ptr<TestEngine> engine);
 
@@ -376,6 +380,10 @@ namespace MotionAhead
 		// The frame's 8-bit luma at the engine size (HalfLuma8, then the quarter step when the target asks for it).
 		// False = nothing to do: not a readable frame, or a size this producer does not make.
 		bool LumaAtTarget(uint64_t sequence, const AnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& w, int& h);
+		// R3 luma attach helpers shared by Process() (GPU worker) and ProcessJobForTest() (when TestEngine::attachLuma is set).
+		std::shared_ptr<const std::vector<uint8_t>> CaptureCameraLuma(const std::vector<uint8_t>& buffer) const;
+		void AttachCameraLuma(Flow& flow, int halfW, int halfH,
+			const std::shared_ptr<const std::vector<uint8_t>>& currentLuma) const;
 		// One engine run on (a, b) at w x h, read back into a new Flow with its global motion and trust extras. ran = the
 		// engine itself succeeded (the readback may still fail). False = failed (error set).
 		bool RunPair(ID3D11Texture2D* a, ID3D11Texture2D* b, int w, int h, bool continuous, uint64_t timedSequence, bool& ran,

@@ -7,14 +7,19 @@
 
 // Package D: Camera Test Seams (CPU-only deterministic tests using production-inert atomic seams in CameraTestSeams.h).
 #include "CameraLinkTestSupport.h"
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitFieldPod.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLabelFill.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLane.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -226,6 +231,176 @@ namespace VideoProcessorTest
 			const VpSkeleton::LaneLease fl = lane.Lease(VpSkeleton::kCameraFitField);
 			Assert::IsNotNull(fl.bytes);
 			Assert::IsTrue(fl.bytes->Bytes() >= worst, L"declared slot size must cover worst-case fit-field pod");
+		}
+	};
+
+	TEST_CLASS(CameraProducerLumaAttachSeamTests)
+	{
+	private:
+		struct ConstantP010Frame
+		{
+			std::vector<uint16_t> words;
+			AnalysisLumaSource source;
+
+			ConstantP010Frame(int w, int h, uint8_t value8)
+				: words(static_cast<size_t>(w) * static_cast<size_t>(h), static_cast<uint16_t>(static_cast<uint16_t>(value8) << 8))
+			{
+				source.data = reinterpret_cast<const uint8_t*>(words.data());
+				source.dataBytes = words.size() * sizeof(uint16_t);
+				source.width = w;
+				source.height = h;
+				source.rowBytes = w * static_cast<int>(sizeof(uint16_t));
+				source.format = AnalysisLumaFormat::P010;
+			}
+		};
+
+		static bool WaitForFrames(MotionAhead::Producer& producer, unsigned long long expectedFrames)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (producer.GetStats().frames < expectedFrames)
+			{
+				if (std::chrono::steady_clock::now() >= deadline)
+					return false;
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			return true;
+		}
+
+	public:
+		// Seam 3: MotionAhead::Producer attaches engine-size luma pairs to published P2 flows ONLY while
+		// CameraConsumes() is true, and shares one immutable luma buffer per frame across consecutive pairs.
+		TEST_METHOD(ProducerAttachesLumaOnlyWhileCameraConsumesAndSharesPerFrameCopy)
+		{
+			using CameraModel::CameraTestSeams::ProducerLumaOutcome;
+			CameraModel::CameraTestSeams::ScopedProducerLumaAttachObserver obs;
+
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->attachLuma = true;
+
+			MotionAhead::Producer producer;
+			Assert::IsTrue(producer.StartForTest(seam), L"StartForTest must start worker");
+
+			// Camera NOT consuming: pairs publish with null lumaFrom / lumaTo (no copy allocated).
+			producer.SetCameraConsumes(false);
+			ConstantP010Frame f1(32, 16, 40), f2(32, 16, 80);
+			producer.Submit(1, 1, f1.source);
+			producer.Submit(2, 1, f2.source);
+			Assert::IsTrue(WaitForFrames(producer, 2), L"frames 1..2 must finish");
+			MotionAhead::FlowPtr p12 = producer.Take(1, 2);
+			Assert::IsTrue(p12 != nullptr, L"pair (1,2) must be published");
+			Assert::IsTrue(p12->lumaFrom == nullptr && p12->lumaTo == nullptr, L"camera off: no luma attached");
+			Assert::AreEqual<uint64_t>(0, obs.Count(ProducerLumaOutcome::Attached));
+			Assert::AreEqual<uint64_t>(1, obs.Count(ProducerLumaOutcome::SkippedNoLuma));
+
+			// Camera consuming: start new generation so frame 3 seeds previousLuma, then pairs (3,4) and (4,5) attach luma.
+			producer.SetCameraConsumes(true);
+			ConstantP010Frame f3(32, 16, 50), f4(32, 16, 100), f5(32, 16, 150);
+			producer.Submit(3, 2, f3.source);
+			producer.Submit(4, 2, f4.source);
+			producer.Submit(5, 2, f5.source);
+			Assert::IsTrue(WaitForFrames(producer, 5), L"frames 3..5 must finish");
+
+			MotionAhead::FlowPtr p34 = producer.Take(3, 4);
+			MotionAhead::FlowPtr p45 = producer.Take(4, 5);
+			Assert::IsTrue(p34 != nullptr && p45 != nullptr, L"pairs (3,4) and (4,5) must be published");
+			Assert::IsTrue(p34->lumaFrom != nullptr && p34->lumaTo != nullptr, L"camera on: pair (3,4) must carry luma");
+			Assert::IsTrue(p45->lumaFrom != nullptr && p45->lumaTo != nullptr, L"camera on: pair (4,5) must carry luma");
+			const size_t expectedBytes = 16u * 8u;   // half of 32x16
+			Assert::AreEqual<size_t>(expectedBytes, p34->lumaFrom->size());
+			Assert::AreEqual<size_t>(expectedBytes, p34->lumaTo->size());
+			Assert::AreEqual<uint8_t>(50, (*p34->lumaFrom)[0], L"frame 3 luma value must match P010 input");
+			Assert::AreEqual<uint8_t>(100, (*p34->lumaTo)[0], L"frame 4 luma value must match P010 input");
+			Assert::AreEqual<uint8_t>(150, (*p45->lumaTo)[0], L"frame 5 luma value must match P010 input");
+			Assert::IsTrue(p34->lumaTo.get() == p45->lumaFrom.get(),
+				L"frame 4's luma must be one shared copy across neighbouring pairs (3,4) and (4,5)");
+			Assert::AreEqual<uint64_t>(2, obs.Count(ProducerLumaOutcome::Attached));
+			Assert::AreEqual<uint64_t>(0, obs.Count(ProducerLumaOutcome::SkippedSizeMismatch));
+			producer.Stop();
+		}
+
+		// Seam 3: toggling CameraConsumes() mid-stream never attaches a partial pair (null previousLuma on off->on,
+		// null currentLuma on on->off).
+		TEST_METHOD(ProducerTogglingCameraConsumesMidStreamAvoidsPartialAttach)
+		{
+			using CameraModel::CameraTestSeams::ProducerLumaOutcome;
+			CameraModel::CameraTestSeams::ScopedProducerLumaAttachObserver obs;
+
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->attachLuma = true;
+
+			MotionAhead::Producer producer;
+			Assert::IsTrue(producer.StartForTest(seam));
+
+			// Frame 1 with camera OFF -> previousLuma stays null.
+			producer.SetCameraConsumes(false);
+			ConstantP010Frame f1(32, 16, 30), f2(32, 16, 60), f3(32, 16, 90), f4(32, 16, 120);
+			producer.Submit(1, 1, f1.source);
+			Assert::IsTrue(WaitForFrames(producer, 1));
+
+			// Toggle ON before frame 2: pair (1,2) has no previousLuma -> neither side attached; frame 2 seeds previousLuma.
+			producer.SetCameraConsumes(true);
+			producer.Submit(2, 1, f2.source);
+			Assert::IsTrue(WaitForFrames(producer, 2));
+			MotionAhead::FlowPtr p12 = producer.Take(1, 2);
+			Assert::IsTrue(p12 != nullptr);
+			Assert::IsTrue(p12->lumaFrom == nullptr && p12->lumaTo == nullptr, L"off->on transition must not attach partial pair");
+
+			// Frame 3 while ON: pair (2,3) has both sides.
+			producer.Submit(3, 1, f3.source);
+			Assert::IsTrue(WaitForFrames(producer, 3));
+			MotionAhead::FlowPtr p23 = producer.Take(2, 3);
+			Assert::IsTrue(p23 != nullptr && p23->lumaFrom != nullptr && p23->lumaTo != nullptr, L"steady ON pair must attach both sides");
+
+			// Toggle OFF before frame 4: pair (3,4) has null currentLuma -> neither side attached.
+			producer.SetCameraConsumes(false);
+			producer.Submit(4, 1, f4.source);
+			Assert::IsTrue(WaitForFrames(producer, 4));
+			MotionAhead::FlowPtr p34 = producer.Take(3, 4);
+			Assert::IsTrue(p34 != nullptr);
+			Assert::IsTrue(p34->lumaFrom == nullptr && p34->lumaTo == nullptr, L"on->off transition must not attach partial pair");
+
+			Assert::AreEqual<uint64_t>(1, obs.Count(ProducerLumaOutcome::Attached));
+			Assert::AreEqual<uint64_t>(2, obs.Count(ProducerLumaOutcome::SkippedNoLuma));
+			producer.Stop();
+		}
+
+		// Seam 3: when previousLuma and currentLuma differ in dimensions (e.g. target switched half -> quarter between
+		// frames), AttachCameraLuma refuses the mismatched pair cleanly and counts SkippedSizeMismatch.
+		TEST_METHOD(ProducerRefusesMismatchedLumaSizeOnTargetResize)
+		{
+			using CameraModel::CameraTestSeams::ProducerLumaOutcome;
+			CameraModel::CameraTestSeams::ScopedProducerLumaAttachObserver obs;
+
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			seam->attachLuma = true;
+
+			MotionAhead::Producer producer;
+			Assert::IsTrue(producer.StartForTest(seam));
+			producer.SetCameraConsumes(true);
+
+			// Frame 1 at half size (16x8 from 32x16).
+			ConstantP010Frame f1(32, 16, 40), f2(32, 16, 80), f3(32, 16, 120);
+			producer.Submit(1, 1, f1.source);
+			Assert::IsTrue(WaitForFrames(producer, 1));
+
+			// Switch target to quarter size (8x4) before frame 2 -> previousLuma is 16x8, currentLuma is 8x4.
+			producer.SetTargetSize(8, 4);
+			producer.Submit(2, 1, f2.source);
+			Assert::IsTrue(WaitForFrames(producer, 2));
+			MotionAhead::FlowPtr p12 = producer.Take(1, 2);
+			Assert::IsTrue(p12 != nullptr);
+			Assert::IsTrue(p12->lumaFrom == nullptr && p12->lumaTo == nullptr, L"mismatched luma sizes must not attach");
+			Assert::AreEqual<uint64_t>(1, obs.Count(ProducerLumaOutcome::SkippedSizeMismatch), L"mismatch must be counted");
+
+			// Frame 3 at the same quarter size (8x4): now both match and attach cleanly.
+			producer.Submit(3, 1, f3.source);
+			Assert::IsTrue(WaitForFrames(producer, 3));
+			MotionAhead::FlowPtr p23 = producer.Take(2, 3);
+			Assert::IsTrue(p23 != nullptr && p23->lumaFrom != nullptr && p23->lumaTo != nullptr);
+			Assert::AreEqual<size_t>(8u * 4u, p23->lumaFrom->size());
+			Assert::AreEqual<size_t>(8u * 4u, p23->lumaTo->size());
+			Assert::AreEqual<uint64_t>(1, obs.Count(ProducerLumaOutcome::Attached));
+			producer.Stop();
 		}
 	};
 }

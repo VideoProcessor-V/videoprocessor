@@ -1,5 +1,6 @@
 #include <pch.h>
 #include "MotionAheadProducer.h"
+#include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 
 #include <DebugLog.h>
 #include "ProducerJobs.h"
@@ -221,6 +222,7 @@ namespace MotionAhead
 		requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b (Stop answered them already; never a broken promise)
 		testEngine.reset();
 		havePrevious = false;
+		previousLuma.reset();
 		engineReady = false;
 		sizeW = sizeH = 0;
 		consecutiveFailures = 0;
@@ -563,9 +565,7 @@ namespace MotionAhead
 		context->UpdateSubresource(lumaTex[texIndex], 0, nullptr, lumaBuffer.data(), static_cast<UINT>(halfW), 0);
 		// R3: this frame's engine luma is kept (one shared copy) only while the camera fit consumes the pair stream; the next pair takes it as
 		// its `from`. No copy otherwise.
-		std::shared_ptr<const std::vector<uint8_t>> currentLuma;
-		if (CameraConsumes())
-			currentLuma = std::make_shared<const std::vector<uint8_t>>(lumaBuffer);
+		const std::shared_ptr<const std::vector<uint8_t>> currentLuma = CaptureCameraLuma(lumaBuffer);
 		bool ok = true;
 		if (prevSlot != EngineLumaRing::kNoSlot)
 		{
@@ -586,11 +586,7 @@ namespace MotionAhead
 			}
 			if (ok && flow)
 			{
-				if (previousLuma && currentLuma && previousLuma->size() == currentLuma->size() && currentLuma->size() == static_cast<size_t>(halfW) * static_cast<size_t>(halfH))
-				{
-					flow->lumaFrom = previousLuma;
-					flow->lumaTo = currentLuma;
-				}
+				AttachCameraLuma(*flow, halfW, halfH, currentLuma);
 				slot->Publish(previousSequence, job.sequence, job.generation, flow);   // P2: the pair, for the readers' P2View
 				engineReady = true;
 				std::lock_guard<std::mutex> lock(mutex);
@@ -1037,6 +1033,33 @@ namespace MotionAhead
 			ReleaseRequestTextures();
 	}
 
+	std::shared_ptr<const std::vector<uint8_t>> Producer::CaptureCameraLuma(const std::vector<uint8_t>& buffer) const
+	{
+		if (!CameraConsumes())
+			return nullptr;
+		return std::make_shared<const std::vector<uint8_t>>(buffer);
+	}
+
+	void Producer::AttachCameraLuma(Flow& flow, int halfW, int halfH,
+		const std::shared_ptr<const std::vector<uint8_t>>& currentLuma) const
+	{
+		if (previousLuma && currentLuma && previousLuma->size() == currentLuma->size() &&
+			currentLuma->size() == static_cast<size_t>(halfW) * static_cast<size_t>(halfH))
+		{
+			flow.lumaFrom = previousLuma;
+			flow.lumaTo = currentLuma;
+			CameraModel::CameraTestSeams::NoteProducerLumaAttach(CameraModel::CameraTestSeams::ProducerLumaOutcome::Attached);
+		}
+		else if (previousLuma && currentLuma)
+		{
+			CameraModel::CameraTestSeams::NoteProducerLumaAttach(CameraModel::CameraTestSeams::ProducerLumaOutcome::SkippedSizeMismatch);
+		}
+		else
+		{
+			CameraModel::CameraTestSeams::NoteProducerLumaAttach(CameraModel::CameraTestSeams::ProducerLumaOutcome::SkippedNoLuma);
+		}
+	}
+
 	bool Producer::StartForTest(std::shared_ptr<TestEngine> seam)
 	{
 		Stop();
@@ -1047,6 +1070,7 @@ namespace MotionAhead
 		requests.FailAll(OnDemand::Status::Unavailable);
 		testEngine = seam ? std::move(seam) : std::make_shared<TestEngine>();
 		havePrevious = false;
+		previousLuma.reset();
 		engineReady = false;
 		sizeW = sizeH = 0;
 		consecutiveFailures = 0;
@@ -1065,6 +1089,10 @@ namespace MotionAhead
 	bool Producer::ProcessJobForTest(const Job& job)
 	{
 		// Process's chain bookkeeping without a device (the seam's engine stands in for the GPU work).
+		int halfW = 0, halfH = 0;
+		const bool withLuma = testEngine && testEngine->attachLuma;
+		if (withLuma && !LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH))
+			return true;   // identical to Process(): unreadable frame or unsupported target size publishes nothing
 		// Re-check S1: never back below a generation a no-walk request already started (it would wipe the request's pair).
 		if (requestOwnsGeneration && job.generation < slot->Generation())
 		{
@@ -1081,6 +1109,9 @@ namespace MotionAhead
 		if (job.breakBefore)
 			havePrevious = false;
 		NoteWalkJob(job);
+		std::shared_ptr<const std::vector<uint8_t>> currentLuma;
+		if (withLuma)
+			currentLuma = CaptureCameraLuma(lumaBuffer);
 		bool pairs = havePrevious && previousGeneration == job.generation && previousSequence + 1 == job.sequence;
 		if (pairs && testEngine->lostPairStart && testEngine->lostPairStart(job.sequence, job.generation))
 		{
@@ -1089,7 +1120,16 @@ namespace MotionAhead
 		}
 		const bool ok = testEngine->job ? testEngine->job(job.sequence, job.generation) : true;
 		if (ok && pairs)
-			slot->Publish(previousSequence, job.sequence, job.generation, std::make_shared<Flow>());
+		{
+			std::shared_ptr<Flow> flow = std::make_shared<Flow>();
+			if (withLuma)
+			{
+				flow->halfW = halfW;
+				flow->halfH = halfH;
+				AttachCameraLuma(*flow, halfW, halfH, currentLuma);
+			}
+			slot->Publish(previousSequence, job.sequence, job.generation, flow);
+		}
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			++stats.frames;
@@ -1098,6 +1138,8 @@ namespace MotionAhead
 		havePrevious = true;
 		previousSequence = job.sequence;
 		previousGeneration = job.generation;
+		if (withLuma)
+			previousLuma = currentLuma;
 		hintSequence = UINT64_MAX;
 		return ok;
 	}
