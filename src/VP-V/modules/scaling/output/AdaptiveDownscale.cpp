@@ -197,8 +197,9 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				const std::string from = "vec2 pc = trusted ? c - f.xy : c;";
 				const std::string to = "bool cam_comp; vec2 pc = gcr_prev_centre(b, c, trusted ? f.xy : vec2(0.0), cam_comp);";
 				const size_t at = t.find(from);
-				if (at != std::string::npos)
-					t.replace(at, from.size(), to);
+				if (at == std::string::npos)
+					return std::string();   // audit S1: no match = no camera variant (empty); the caller then counts it as late
+				t.replace(at, from.size(), to);
 				return t;
 			}();
 			return body;
@@ -1113,7 +1114,8 @@ float rs_slope(float y)
 		// K5-2: the camera variant needs P8 on time on the map's own block grid (RefineFrame's gridOk); wanted but not: the
 		// uncompensated variant (today's), counted and shown as "grain: camera late". Not wanted: nothing changes.
 		const CameraGrain& cg = cameraGrain;
-		const bool cameraVariant = cg.wanted && cg.labels && cg.gridW == bw && cg.gridH == bh;
+		// Audit S1: a variant text that did not build (empty) is a late frame, never "compensated".
+		const bool cameraVariant = cg.wanted && cg.labels && cg.gridW == bw && cg.gridH == bh && !MapBodyCamera().empty();
 		const pl_shader_desc d[7] = { Sampled("field", gf.field, false), Sampled("grain_error", gf.error, false),
 			Sampled("frame_trust", gf.frameTrust, false), Sampled("state", state, false),
 			Sampled("map_in", map[mapIndex], false), Storage("map_out", map[next]),
