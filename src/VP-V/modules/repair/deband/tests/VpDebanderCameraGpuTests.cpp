@@ -224,20 +224,20 @@ namespace VideoProcessorTest
 			}
 
 			// Source frames 10 (banded half) and 11 (texture) through one fresh module. `dir` null: no host key and no hub query.
-			Result Scene(pl_tex field, FakeDirectory* dir)
+			Result Scene(pl_tex field, FakeDirectory* dir, bool withHost = true, int slot = 0)
 			{
 				Result r;
 				VpDebander::Module m;
 				VpDebander::Params p = params;
 				p.field = field;
-				p.hostId = dir ? &dummyHost : nullptr;
+				p.hostId = (dir && withHost) ? &dummyHost : nullptr;
 				std::unique_ptr<HubGuard> guard;
 				if (dir) guard.reset(new HubGuard(dir));
 				pl_frame out{};
 				p.sequence = 10;
-				Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(halfTex), p, out), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
+				Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(halfTex), p, out, slot), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
 				p.sequence = 11;
-				Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(texTex), p, out), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
+				Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(texTex), p, out, slot), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
 				r.out = Readback(out.planes[0].texture);
 				r.moved = Change(r.out, 80, kW / 2 - 80);
 				r.beyond = Change(r.out, kW / 2 + 160, kW - 16);
@@ -396,6 +396,29 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, idle.asks, L"no field = no hold = no camera ask");
 			Assert::AreEqual(0ull, none.late);
 			Assert::AreEqual(0ull, none.frames);
+			// No host key: a directory is installed but the module has no hostId, so it is never asked.
+			FakeDirectory keyless;
+			keyless.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			keyless.consumer.fill = rig.Input(rig.cameraLabels);
+			const Result nokey = rig.Scene(rig.untrustedField, &keyless, false);
+			Assert::AreEqual(0, keyless.asks, L"no host key = no camera ask");
+			Assert::AreEqual(0, keyless.consumer.prepares);
+			Assert::AreEqual(0ull, nokey.frames);
+			Assert::AreEqual(0ull, nokey.late);
+			Assert::IsFalse(nokey.lateNow);
+			AssertIdentical(today.out, nokey.out, L"no host key: today's hold exactly");
+			// A secondary slot (not the main frame) never queries, whatever the directory would answer.
+			const Result todaySlot = rig.Scene(rig.untrustedField, nullptr, true, 1);
+			FakeDirectory side;
+			side.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			side.consumer.fill = rig.Input(rig.cameraLabels);
+			const Result slot1 = rig.Scene(rig.untrustedField, &side, true, 1);
+			Assert::AreEqual(0, side.asks, L"slot != 0 never queries");
+			Assert::AreEqual(0, side.consumer.prepares);
+			Assert::AreEqual(0ull, slot1.frames);
+			Assert::AreEqual(0ull, slot1.late);
+			Assert::IsFalse(slot1.lateNow);
+			AssertIdentical(todaySlot.out, slot1.out, L"slot 1: the same output as without a directory");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(AHoldLabelGivesNoHoldOnAnUntrustedBlockAndTrustedBlocksKeepTheirVector)
