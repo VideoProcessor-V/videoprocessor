@@ -783,7 +783,7 @@ void RunBetaFeatureGpuTests()
 // T17 checks executed across the two stages that host it (RunBetaDitherVectorsTests a-d, RunBetaSigmaDeltaCameraNoise e-f).
 static int g_t17Executed = 0;
 
-void RunBetaDitherVectorsTests()
+static void RunBetaDitherVectorsR1()
 {
 	Gpu gpu;
 	pl_gpu handle = gpu.GpuHandle();
@@ -1453,6 +1453,15 @@ void RunBetaDitherVectorsTests()
 	pl_tex_destroy(handle, &b.chroma);
 	CheckCleanLog(gpu, "R1");
 	std::cout << "Beta R1: fresh hooks agree exactly; own search unchanged with VPVEC bound; no dangling texture; untrusted field = no search\n";
+}
+
+void RunBetaSigmaDeltaCameraNoise();   // below (T17 e-f)
+
+// The Beta chain's entry (BetaParametersTests.cpp, Bill's file, stays untouched): R1 with T17 a-d, then T17 e-f on a fresh device.
+void RunBetaDitherVectorsTests()
+{
+	RunBetaDitherVectorsR1();
+	RunBetaSigmaDeltaCameraNoise();
 }
 
 // Stage 10 on libplacebo 377: BTB/WTW greys survive 1:1, upscaling and
