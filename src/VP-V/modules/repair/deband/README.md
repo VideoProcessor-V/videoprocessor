@@ -101,6 +101,10 @@ Run single-threaded:
 - Planned keys: (none)
 - Tiers: Classic libplacebo deband; Low..Upper VP deband
 
+## Camera input (CE K7-3, camera_use_deband, default off)
+
+While the hold runs (field present, consecutive frame), the held decision's vector (`prev = (lp - v) / to_field`) comes from the shared `camera_field_vector` (P8 of the same source frame: Measured, Model or Blend; Hold = no vector = no hold, as an untrusted block). The variant body is built from the base BODY by one replacement at first use: with the switch off the shader text and cache key are byte-identical. The label grid must be the field's own 16 px block grid; late / missing P8, mismatching grid or a failed pass runs today's measured vectors, counted (`CameraLateFrames`) and shown (`VP deband: ... camera late, today's vectors`; `late` under the camera status). Query: `VpRepair::kCameraConsumerQueryId` keyed by `Params::hostId`. The sigma-delta half of K7-2 (per-block carry reset on the mapped model vector) is NOT done: see the CE hand-back (the VPVEC producer is the de-judder warp, outside lane A).
+
 ## Fallbacks
 
 - "Fallbacks engaged" entry: `VP deband (off on the DV tunnel planes ...)` is the only one produced. The listed `Deband: libplacebo deband (VP debander idle: <reason>)` is not implemented.

@@ -4,6 +4,10 @@
 #include <vprenderer/GrainPreserve.h>
 #include <VP-V/modules/input/source_analysis/regions/BusyEdgeGlsl.h>
 
+#include <VP-V/core/hub/HubQuery.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
+#include <VP-V/modules/repair/CameraConsumerInterface.h>
+
 #include <libplacebo/dispatch.h>
 
 #include <algorithm>
@@ -118,6 +122,39 @@ if (p.x < sz.x && p.y < sz.y) {
 #endif
 }
 )GLSL";
+
+		// CE K7-3: the camera variant of the hold's vector read. Built from BODY by one replacement at first use, so the base shader text
+		// (and the cache key) is byte-identical while the camera is off. The accessor is the shared camera_field_vector; Hold (3) = no
+		// vector = no hold, exactly an untrusted block. An empty string = the text did not match: the caller runs the base (a visible late).
+		const std::string& BodyCamera()
+		{
+			static const std::string text = [] {
+				std::string s(BODY);
+				s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+				const std::string from =
+					"    if (f.z > 0.5 && m < thr) {\n"
+					"        // The previous frame's weight where this content was (constant motion).\n"
+					"        vec2 prev = (lp - f.xy) / to_field;\n";
+				const size_t at = s.find(from);
+				if (at == std::string::npos)
+					return std::string();
+				s.replace(at, from.size(),
+					"    vec2 cv;\n"
+					"    int ch = camera_field_vector(clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), f.z > 0.5, f.xy, cv);\n"
+					"    if (ch != 3 && m < thr) {\n"
+					"        // The previous frame's weight where this content was (the camera vector where P8 labels the block).\n"
+					"        vec2 prev = (lp - cv) / to_field;\n");
+				return s;
+			}();
+			return text;
+		}
+
+		const std::string& CameraHeader()
+		{
+			static const std::string header = std::string("#define camera_grid ivec2(camera_grid_w, camera_grid_h)\n") +
+				CameraModel::CameraFieldVectorGlsl();
+			return header;
+		}
 
 		// The spatial grain estimate per 16x16 block (one workgroup) is the owner's busy share
 		// (input.source_analysis/regions, RegionEvidence::BusyShareHeaderGlsl / BusyShareBodyGlsl,
@@ -416,6 +453,45 @@ if (b.x < size.x && b.y < size.y) {
 
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
+		// CE K7-3: P8 of this source frame for the hold, once per Apply, only while the hold runs on the main frame with a field.
+		// Not wanted (no host key, switch off, no hold): nothing below changes. Wanted but late / missing / grids differ / text absent:
+		// today's vectors, counted and shown. The label grid must be the field's own 16 px block grid.
+		VpRepair::ICameraConsumer* cameraConsumer = nullptr;
+		VpRepair::CameraConsumerInput cam;
+		bool cameraReady = false;
+		if (mainFrame)
+		{
+			cameraWanted = false;
+			cameraApplied = false;
+		}
+		if (mainFrame && hold && params.hostId)
+		{
+			VpRepair::ICameraConsumerDirectory* directory = static_cast<VpRepair::ICameraConsumerDirectory*>(
+				Vpv::Hub::QueryHub(VpRepair::kCameraConsumerQueryId));
+			cameraConsumer = directory ? directory->ConsumersFor(params.hostId) : nullptr;
+			if (cameraConsumer)
+			{
+				const VpRepair::CameraConsumerOutcome o = cameraConsumer->Prepare(VpRepair::CameraConsumerKind::Debander, params.sequence, cam);
+				cameraWanted = o != VpRepair::CameraConsumerOutcome::Off;
+				cameraReady = o == VpRepair::CameraConsumerOutcome::Applied && cam.labels && cam.gridW == params.field->params.w &&
+					cam.gridH == params.field->params.h && !BodyCamera().empty();
+				if (cameraWanted && !cameraReady)
+				{
+					++cameraLate;
+					if (o == VpRepair::CameraConsumerOutcome::Applied)
+						cameraConsumer->NotePassFailed(VpRepair::CameraConsumerKind::Debander);
+				}
+			}
+		}
+		const int cameraEnabled = 1;
+		const pl_shader_var cameraVars[7] = {
+			{ pl_var_int("camera_enabled"), &cameraEnabled, true },
+			{ pl_var_float("camera_weight"), &cam.weight, true },
+			{ pl_var_int("camera_prefer"), &cam.prefer, true },
+			{ pl_var_float("camera_abs_thr"), &cam.absThr, true },
+			{ pl_var_float("camera_rel_thr"), &cam.relThr, true },
+			{ pl_var_int("camera_grid_w"), &cam.gridW, true },
+			{ pl_var_int("camera_grid_h"), &cam.gridH, true } };
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
 			const pl_tex in = source.planes[plane].texture;
@@ -459,6 +535,7 @@ if (b.x < size.x && b.y < size.y) {
 					weightIn = weight[readIndex][plane];
 			}
 			const bool useHold = weightIn != nullptr;
+			const bool cameraOn = useHold && cameraReady;   // CE K7-3
 			anyHeld = anyHeld || useHold;
 			// deband_vp_grain_guard split: grain passes by construction, so neither veto runs
 			// (the vector grain veto read band pumping on a starved stream as grain: H1).
@@ -551,13 +628,14 @@ if (b.x < size.x && b.y < size.y) {
 				}
 			}
 
-			pl_shader_desc d[9];
+			pl_shader_desc d[10];
 			int nd = 0;
 			d[nd++] = Sampled("src", in, true);
 			d[nd++] = Storage("dst", out[slot][plane]);
 			if (weightOut) d[nd++] = Storage("w_out", weightOut);
 			if (useHold || useGrain) d[nd++] = Sampled("field", params.field, false);
 			if (useHold) d[nd++] = Sampled("prev_w", weightIn, true);
+			if (cameraOn) d[nd++] = Sampled("camera_model", cam.labels, false);
 			if (useGrain) d[nd++] = Sampled("grain", params.grainError, false);
 			if (useGuard) d[nd++] = Sampled("grain_spatial", guard[slot][plane], true);
 			if (useSplit)
@@ -565,12 +643,15 @@ if (b.x < size.x && b.y < size.y) {
 				d[nd++] = Sampled("split_low", splitLow[slot][plane], true);
 				d[nd++] = Sampled("split_tensor", splitTensor[slot][plane], true);
 			}
-			pl_shader_var v[20];
+			pl_shader_var v[27];
 			int nv = 0;
 			v[nv++] = { pl_var_float("thr"), &thr, true };
 			v[nv++] = { pl_var_float("radius"), &radius, true };
 			if (useHold || useGrain) v[nv++] = { pl_var_vec2("to_field"), toField, true };
 			if (useHold) v[nv++] = { pl_var_float("hold_alpha"), &alpha, true };
+			if (cameraOn)
+				for (int i = 0; i < 7; ++i)
+					v[nv++] = cameraVars[i];
 			if (useGrain) v[nv++] = { pl_var_float("grain_codes"), &grainCodes, true };
 			if (useGuard)
 			{
@@ -591,6 +672,7 @@ if (b.x < size.x && b.y < size.y) {
 			}
 			std::string header = "#define NCOMP " + std::to_string(ncomp) + "\n";
 			if (useHold) header += "#define HOLD 1\n";
+			if (cameraOn) header += CameraHeader();
 			if (useGrain) header += "#define GRAIN 1\n";
 			if (weightOut) header += "#define WRITE_W 1\n";
 			if (useGuard) header += "#define SPATIAL_GUARD 1\n";
@@ -599,7 +681,7 @@ if (b.x < size.x && b.y < size.y) {
 			custom.description = useHold ? (useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
 				(useSplit ? "VideoProcessor deband, grain split" : "VideoProcessor deband");
 			custom.header = header.c_str();
-			custom.body = BODY;
+			custom.body = cameraOn ? BodyCamera().c_str() : BODY;
 			custom.input = PL_SHADER_SIG_NONE;
 			custom.output = PL_SHADER_SIG_NONE;
 			custom.descriptors = d;
@@ -626,6 +708,11 @@ if (b.x < size.x && b.y < size.y) {
 			{
 				error = "the deband pass failed";
 				++failures;
+				if (cameraOn)
+				{
+					++cameraLate;
+					cameraConsumer->NotePassFailed(VpRepair::CameraConsumerKind::Debander);
+				}
 				return false;
 			}
 			frame.planes[plane].texture = out[slot][plane];
@@ -644,6 +731,11 @@ if (b.x < size.x && b.y < size.y) {
 				weightSequence = params.sequence;
 			}
 			if (anyHeld) ++held;
+			if (cameraReady && anyHeld)
+			{
+				cameraApplied = true;
+				++cameraFrames;
+			}
 		}
 		result = frame;
 		return true;

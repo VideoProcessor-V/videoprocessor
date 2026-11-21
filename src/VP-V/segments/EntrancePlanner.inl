@@ -286,14 +286,16 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 		vpDebandParams.sequence = sourceSequence;
 		vpDebandParams.grainGuard = activeSettings.debandVpGrainGuard;
 		vpDebandParams.grainSplit = activeSettings.debandVpGrainSplit;
+		vpDebandParams.hostId = this;   // CE K7-3: the camera consumer query key (the hub's host key; null = no camera input)
 		char text[200];
 		if (temporal)
 			snprintf(text, sizeof(text), "VP deband: not applied while smooth motion or deinterlacing runs (deband_vp %s)", activeSettings.debandVp.c_str());
 		else if (debandThreshold <= 0.0)
 			snprintf(text, sizeof(text), "VP deband: idle (deband_vp %s; %.1f-bit content, bitrate quality %.1f)", activeSettings.debandVp.c_str(), bits, quality);
 		else
-			snprintf(text, sizeof(text), "VP deband: threshold %.0f codes (deband_vp %s; %.1f-bit content, bitrate quality %.1f)",
-				debandThreshold, activeSettings.debandVp.c_str(), bits, quality);
+			snprintf(text, sizeof(text), "VP deband: threshold %.0f codes (deband_vp %s; %.1f-bit content, bitrate quality %.1f%s)",
+				debandThreshold, activeSettings.debandVp.c_str(), bits, quality,
+				debander.CameraLateNow() ? "; camera late, today's vectors" : "");   // no silent fallbacks (K7-3)
 		debandState = text;
 	}
 	else if (!dvVpDebandSkipped && !debandLogged.empty())

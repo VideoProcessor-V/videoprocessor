@@ -1,6 +1,7 @@
 #pragma once
 
 #include <VP-V/modules/repair/RepairStackOrder.h>
+#include <VP-V/modules/repair/CameraConsumerInterface.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
 
 #include <libplacebo/renderer.h>
@@ -55,6 +56,10 @@ namespace VpDebander
 		// debanded as before. false = the 2026-10-16 debander, byte for byte. Integration
 		// 2026-10-17: on is the struct's default as well as the profile's.
 		bool grainGuard = true;
+		// CE K7-3: the host key for the camera-consumer query (null = no camera input). With camera_use_deband on, the HELD decision
+		// follows the camera vector where P8 labels the block (the shared accessor: Measured / Model / Blend; Hold = no hold, as an
+		// untrusted block); late / failed = today's measured vectors, counted and shown. Never fits its own model (rule 21).
+		const void* hostId = nullptr;
 		// deband_vp_grain_guard split (hunt 2 07-scaling H1: the spatial-share veto above
 		// also vetoed real coded banding that kept some noise, the usual look of a starved
 		// stream): with grainGuard on, each pixel is split into a low band and a residual
@@ -127,6 +132,11 @@ namespace VpDebander
 		std::string StackStatusLine() const { return StackPlan().status; }
 		unsigned long long Failures() const { return failures; }
 		unsigned long long HeldFrames() const { return held; }
+		// CE K7-3 (no silent fallbacks): frames whose hold read the camera vector, and frames the camera was wanted (switch on, hold
+		// running) but late / missing / its pass failed (today's measured vectors ran). CameraLateNow = the last frame wanted it, not applied.
+		unsigned long long CameraFrames() const { return cameraFrames; }
+		unsigned long long CameraLateFrames() const { return cameraLate; }
+		bool CameraLateNow() const { return cameraWanted && !cameraApplied; }
 		static constexpr int kSlotLookAhead = 2;
 		static constexpr int kSlotCrossfade = 3;
 
@@ -146,6 +156,7 @@ namespace VpDebander
 		int weightW[PL_MAX_PLANES] = {}, weightH[PL_MAX_PLANES] = {};
 		std::string error;
 		TdProducts::ReadResult tdRead;
-		unsigned long long failures = 0, held = 0;
+		unsigned long long failures = 0, held = 0, cameraFrames = 0, cameraLate = 0;
+		bool cameraWanted = false, cameraApplied = false;
 	};
 }
