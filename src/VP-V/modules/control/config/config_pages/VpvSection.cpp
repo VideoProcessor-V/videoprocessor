@@ -4,6 +4,8 @@
 #include "VpvSection.h"
 
 #include "VpvOrganisation.h"
+#define VPV_RENDERING_DEFAULTS_PURE
+#include "VpvRenderingDefaults.h"
 #include "VpvSetBy.h"
 #include "VpvTierTable.generated.h"
 
@@ -893,6 +895,12 @@ namespace Vpv
 				q.profileName = PlainProfileName(state).toStdString();
 				q.profileRule = rule.toStdString();
 				q.builtInDefault = table.Default(key);
+				if (q.builtInDefault.empty())
+				{
+					QString def;
+					if (Vpv::VpvRenderingDefault(note.key, def) && !def.isEmpty())
+						q.builtInDefault = def.toStdString();
+				}
 				q.effectiveValue = state->Get(key);
 				if (const auto lock = note.lock.lock())
 					if (lock->locked)

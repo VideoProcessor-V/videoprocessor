@@ -1,11 +1,17 @@
 // VP-V section tests (settings agent, 2026-10-24): the tier data table and model, the delay
 // budget display, and the VP-V page inside the editor (off screen like the rest of the suite).
 // Registered from ConfigEditorWindowTests.cpp's main with one line: RunVpvConfigTests().
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <VP-V/modules/control/config/VpvRendererFields.h>
 
 #include "ConfigEditorWindow.h"
 #include <VP-V/modules/control/config/config_pages/VpvSection.h>
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
 #include <VP-V/modules/control/config/config_pages/VpvOrganisation.h>
+#define VPV_RENDERING_DEFAULTS_PURE
+#include <VP-V/modules/control/config/config_pages/VpvRenderingDefaults.h>
 #include <VP-V/modules/control/config/config_pages/VpvSetBy.h>
 
 #include <ConfigFile.h>
@@ -1862,6 +1868,74 @@ namespace
 		QCoreApplication::processEvents();
 		require(amount->isEnabled() && hiccup->isEnabled(), "engine on again frees both");
 	}
+
+	// W4 profile-defaults-parity (GEM-033, 042, 043): automated parity across VpvRenderer::Fields{},
+	// VpvSchemaKeys.h, VpvRenderingDefaults.h, and VpvTierTable.generated.h, plus intent_black unset button.
+	void testProfileDefaultsParity()
+	{
+		// 1. Key membership in IsVpvOnlyKey / IsVpvChoiceKey (sorted binary search).
+		require(Vpv::IsVpvOnlyKey(QStringLiteral("chroma_upscale_vp")), "chroma_upscale_vp in IsVpvOnlyKey");
+		for (const char* k : { "ambient_adapt", "chroma_upscale_vp", "intent_black", "intent_display",
+			"intent_motion", "sdr_contrast_recovery", "source_resolution_frame_bound" })
+			require(Vpv::IsVpvChoiceKey(QString::fromLatin1(k)),
+				(std::string("missing from IsVpvChoiceKey: ") + k).c_str());
+
+		// 2. Choice defaults match VpvRenderer::Fields{} and pass VpvSchemaKeys validation.
+		const VpvRenderer::Fields fields{};
+		const std::vector<std::pair<const char*, std::string>> expected = {
+			{ "adaptive_motion", fields.adaptive.motionAdaptive ? "on" : "off" },
+			{ "chroma_upscale_vp", "off" },
+			{ "fbo_float32", fields.fboFloat32 < 0 ? "auto" : (fields.fboFloat32 ? "on" : "off") },
+			{ "repeat_render_reuse", fields.repeatRenderReuse ? "on" : "off" },
+			{ "source_resolution_frame_bound", fields.sourceResolutionFrameBound ? "on" : "off" },
+			{ "temporal_dither", fields.temporalDither },
+			{ "optical_flow", fields.opticalFlow ? "on" : "off" },
+			{ "optical_flow_on_demand", fields.opticalFlowOnDemand },
+			{ "deband_vp", fields.debandVp },
+			{ "source_resolution", fields.sourceResolution },
+			{ "preserve_extended_range", fields.preserveExtendedRange ? "on" : "off" },
+			{ "downscale_light", fields.downscaleLight },
+			{ "upscale_light", fields.upscaleLight },
+		};
+		for (const auto& pair : expected)
+		{
+			QString def;
+			require(Vpv::VpvRenderingDefault(QString::fromLatin1(pair.first), def),
+				(std::string("VpvRenderingDefault missing key: ") + pair.first).c_str());
+			require(def.toStdString() == pair.second,
+				(std::string("VpvRenderingDefault mismatch for ") + pair.first + ": got " + def.toStdString() + ", expected " + pair.second).c_str());
+			require(RendererProfileConfig::ValidateBaseSetting(pair.first, pair.second),
+				(std::string("RendererProfileConfig rejected default for ") + pair.first + "=" + pair.second).c_str());
+		}
+
+		// 3. Tier table defaults agree with VpvRenderingDefault where both define a default.
+		const Vpv::Table& table = Vpv::TierTable();
+		for (const auto& unit : table.units)
+			for (const auto& toggle : unit.toggles)
+			{
+				const std::string tdef = table.Default(toggle.key);
+				if (tdef.empty())
+					continue;
+				QString rd;
+				if (Vpv::VpvRenderingDefault(QString::fromLatin1(toggle.key), rd) && !rd.isEmpty())
+				{
+					require(rd.toStdString() == tdef,
+						(std::string("Tier table default disagrees with VpvRenderingDefault for ") + toggle.key +
+							": tier=" + tdef + " rendering=" + rd.toStdString()).c_str());
+				}
+			}
+
+		// 4. intent_black keeps its "Not set" button (was stripped when absent from IsVpvChoiceKey) and clears overrides.
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir,
+			"[general]\nfullscreen: false\n[vprenderer]\nquality: high\n"
+			"[vprenderer.Movie]\nwhen: source_fps <= 30\nintent_black: report\n");
+		ConfigEditorWindow window(path, 0, true);
+		auto* unsetBtn = window.findChild<QToolButton*>(QStringLiteral("config.vprenderer.intent_black.unset"));
+		require(unsetBtn != nullptr, "config.vprenderer.intent_black.unset exists (IsVpvChoiceKey keeps item 0)");
+		auto* combo = window.findChild<QComboBox*>(QStringLiteral("config.vprenderer.intent_black"));
+		require(combo != nullptr && combo->findData(QString()) == 0, "intent_black keeps empty inherited item at index 0");
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -1898,5 +1972,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: the moved load-time migrations still apply", testLoadMigrationsMoved);
 	failures += run("VP-V: the moved refresh-key migration rewrites the NTSC band keys", testRefreshKeyMigrationMoved);
 	failures += run("VP-V: motion engine off greys the de-judder amount and hiccup repair (batch B)", testMotionEngineOffGreysDejudderAndHiccup);
+	failures += run("VP-V: profile defaults parity across Fields, SchemaKeys, RenderingDefaults and TierTable", testProfileDefaultsParity);
 	return failures;
 }

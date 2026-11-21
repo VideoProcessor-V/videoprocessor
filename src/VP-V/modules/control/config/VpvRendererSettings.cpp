@@ -261,8 +261,8 @@ namespace VpvRendererSettings
 			if (ParseInteger(raw, -100, 100, parsedSaturation))
 				settings.saturation = parsedSaturation;
 			else
-				DebugLog::Log("profile '%s': invalid saturation '%s'; using 0",
-					rule.section.c_str(), raw.c_str());
+				DebugLog::Log("profile '%s': invalid saturation '%s'; keeping %d",
+					rule.section.c_str(), raw.c_str(), settings.saturation);
 		}
 		if (tryChoice("dejudder_even_rates", raw))
 		{
