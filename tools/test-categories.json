@@ -334,6 +334,27 @@
   },
   {
    "kind": "method",
+   "value": "SkeletonModuleTests::AStoreRegisteringAfterGpuCreatedDoesNotDetachTheNewRenderersDevice",
+   "category": "Cpu",
+   "file": "src/VP-V/modules/control/skeleton/tests/SkeletonModuleTests.cpp",
+   "note": "Name mentions the GPU; the body is hardware-free: GpuCreatedWithDevice passes a fake pl_gpu (the address of a local int, presence only, never dereferenced). No device, no GPU call. Reviewed 2026-11-21 (A20-C5b, GF-P2b E2)."
+  },
+  {
+   "kind": "method",
+   "value": "SkeletonModuleTests::AStoreRegisteringAfterGpuReleasedDoesNotResurrectADevice",
+   "category": "Cpu",
+   "file": "src/VP-V/modules/control/skeleton/tests/SkeletonModuleTests.cpp",
+   "note": "Name mentions the GPU; the body is hardware-free: GpuCreatedWithDevice passes a fake pl_gpu (the address of a local int, presence only, never dereferenced). No device, no GPU call. Reviewed 2026-11-21 (A20-C5b, GF-P2b E2)."
+  },
+  {
+   "kind": "method",
+   "value": "SkeletonModuleTests::ADeadRenderersStaleDeviceIsKeptUntilTheNextGpuCreated",
+   "category": "Cpu",
+   "file": "src/VP-V/modules/control/skeleton/tests/SkeletonModuleTests.cpp",
+   "note": "Name mentions the GPU; the body is hardware-free: GpuCreatedWithDevice passes fake pl_gpu values (addresses of local ints, presence only, never dereferenced). No device, no GPU call. Reviewed 2026-11-21 (A20-C5b, GF-P2b E2)."
+  },
+  {
+   "kind": "method",
    "value": "LedDriveDelta1Tests::RawFramesAreMeasuredThroughTheTransferLikeTheGpuPass",
    "category": "Cpu",
    "file": "src/VP-V/tests/suite/LedDriveDelta1Tests.cpp",
