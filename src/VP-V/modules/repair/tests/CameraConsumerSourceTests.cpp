@@ -172,6 +172,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(int64_t(1), src.Late(CameraConsumerKind::GrainMap));
 			Assert::AreEqual(1, link.onTimeCalls);
 			Assert::AreEqual(0, link.labelCalls, L"an invalid record is not read for labels");
+			Assert::IsTrue(src.LastMiss(CameraConsumerKind::GrainMap) == CameraLink::OnTimeMiss::Stale, L"the cause is visible: Stale, not None (on time)");
 			Assert::IsTrue(in.gridW == 0 && in.picture[2] == 0);
 		}
 
