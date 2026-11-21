@@ -110,7 +110,10 @@ namespace VideoProcessorTest
 			Assert::AreEqual(3, in.gridH);
 			Assert::AreEqual(0.5f, in.absThr);
 			Assert::AreEqual(0.05f, in.relThr);
-			Assert::IsTrue(in.weight >= 0.0f && in.weight <= 1.0f);
+			Assert::AreEqual(0.25f, in.weight, L"first frame: the default rate limit 0.25 toward target 1");
+			Assert::AreEqual(1, in.prefer, L"the TextureRestore preset prefers the model");
+			Assert::AreEqual(1, link.onTimeCalls);
+			Assert::AreEqual(1, link.labelCalls);
 			Assert::AreEqual(static_cast<double>(in.weight), src.Weight(CameraConsumerKind::TextureRestore), 1e-6);
 			Assert::AreEqual(3, in.picture[0]); Assert::AreEqual(5, in.picture[1]);
 			Assert::AreEqual(1917, in.picture[2]); Assert::AreEqual(1075, in.picture[3]);
@@ -131,6 +134,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(src.LastMiss(CameraConsumerKind::Debander) == CameraLink::OnTimeMiss::Stale);
 			Assert::AreEqual(0, link.labelCalls, L"no record -> no P8 read");
 			Assert::IsTrue(in.labels == nullptr && in.weight == 0.0f, L"the consumer runs today's variant");
+			Assert::IsTrue(in.gridW == 0 && in.picture[2] == 0, L"nothing of a record is handed on");
 			Assert::IsTrue(src.Prepare(CameraConsumerKind::Debander, 4, in) == CameraConsumerOutcome::NoRecord);
 			Assert::AreEqual(int64_t(2), src.Late(CameraConsumerKind::Debander), L"one count per missed frame");
 		}
@@ -154,6 +158,34 @@ namespace VideoProcessorTest
 			Assert::IsTrue(src.Prepare(CameraConsumerKind::GrainMap, 5, in) == CameraConsumerOutcome::NoLabels);
 			Assert::AreEqual(int64_t(1), src.Late(CameraConsumerKind::GrainMap));
 			Assert::IsTrue(in.labels == nullptr);
+			Assert::IsTrue(in.gridW == 0 && in.picture[2] == 0, L"nothing of the record is handed on");
+		}
+
+		TEST_METHOD(AnInvalidRecordIsNoRecordAndSkipsLabels)
+		{
+			FakeLink link; link.record = CamRec(10);
+			std::const_pointer_cast<CameraModel::CameraMotion>(link.record)->valid = false;
+			CameraLink::CameraConsumerSource src([&]() -> CameraLink::ICameraLink* { return &link; });
+			src.SetEnabled(CameraConsumerKind::GrainMap, true);
+			VpRepair::CameraConsumerInput in;
+			Assert::IsTrue(src.Prepare(CameraConsumerKind::GrainMap, 5, in) == CameraConsumerOutcome::NoRecord);
+			Assert::AreEqual(int64_t(1), src.Late(CameraConsumerKind::GrainMap));
+			Assert::AreEqual(1, link.onTimeCalls);
+			Assert::AreEqual(0, link.labelCalls, L"an invalid record is not read for labels");
+			Assert::IsTrue(in.gridW == 0 && in.picture[2] == 0);
+		}
+
+		TEST_METHOD(GrainMapPreferComesFromItsOwnPresetNotAConstant)
+		{
+			FakeLink link; link.record = CamRec(10);
+			CameraLink::CameraConsumerSource src([&]() -> CameraLink::ICameraLink* { return &link; });
+			src.SetEnabled(CameraConsumerKind::GrainMap, true);
+			src.SetEnabled(CameraConsumerKind::Debander, true);
+			VpRepair::CameraConsumerInput g, d;
+			Assert::IsTrue(src.Prepare(CameraConsumerKind::GrainMap, 5, g) == CameraConsumerOutcome::Applied);
+			Assert::IsTrue(src.Prepare(CameraConsumerKind::Debander, 5, d) == CameraConsumerOutcome::Applied);
+			Assert::AreEqual(0, g.prefer, L"GrainMap does not prefer the model");
+			Assert::AreEqual(0, d.prefer, L"Debander does not prefer the model");
 		}
 
 		// T28: the pair check.
@@ -246,12 +278,17 @@ namespace VideoProcessorTest
 			VpRepair::CameraConsumerInput a, b;
 			Assert::IsTrue(src.Prepare(CameraConsumerKind::GrainMap, 20, a) == CameraConsumerOutcome::Applied);
 			const double w1 = src.Weight(CameraConsumerKind::GrainMap);
+			Assert::AreEqual(0.25, w1, 1e-6, L"below 1, so a second step would show");
 			Assert::IsTrue(src.Prepare(CameraConsumerKind::GrainMap, 20, b) == CameraConsumerOutcome::Applied, L"the repeat is not a miss");
 			Assert::AreEqual(w1, src.Weight(CameraConsumerKind::GrainMap), 0.0, L"the ramp advances once per SOURCE frame");
 			Assert::AreEqual(a.weight, b.weight);
 			Assert::AreEqual(int64_t(0), src.Late(CameraConsumerKind::GrainMap));
 			Assert::AreEqual(uint64_t(1), src.Stats(CameraConsumerKind::GrainMap).repeats);
 			Assert::AreEqual(uint64_t(1), src.Stats(CameraConsumerKind::GrainMap).applied);
+			VpRepair::CameraConsumerInput c;
+			Assert::IsTrue(src.Prepare(CameraConsumerKind::GrainMap, 21, c) == CameraConsumerOutcome::Applied);
+			Assert::AreEqual(0.5, src.Weight(CameraConsumerKind::GrainMap), 1e-6, L"a NEW source frame steps the ramp");
+			Assert::AreEqual(0.5f, c.weight);
 		}
 
 		TEST_METHOD(SwitchingOffAgainStopsReadsAndReturnsOff)
