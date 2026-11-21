@@ -20,6 +20,7 @@ void RunBetaChainBiasRegression(); // BetaGpuTests.cpp
 void RunBetaSigmaBias(); // BetaGpuTests.cpp
 void RunBetaFeatureGpuTests(); // BetaGpuTests.cpp
 void RunBetaDitherVectorsTests(); // BetaGpuTests.cpp
+void RunBetaDitherNeedWarpForkTests(); // BetaGpuTests.cpp (GEM-S10G: fork-only DitherNeedWarp cases, BETA-RAN evidence)
 void RunBetaSigmaDeltaCameraNoise(); // BetaGpuTests.cpp (T17 e-f)
 void RunBetaExtendedRangeGpuTests(); // BetaGpuTests.cpp
 void RunBetaChainGpuTest(); // BetaGpuTests.cpp
@@ -192,6 +193,7 @@ int main() {
         std::cout << "PASS Beta S2: output pass in rgba32f, highlights within 1/16 step, extended codes kept, the chain bias A/B\n";
         RunBetaFeatureGpuTests();
         RunBetaDitherVectorsTests();
+        RunBetaDitherNeedWarpForkTests();
         RunBetaSigmaDeltaCameraNoise();
         std::cout << "PASS Beta features: sigma-delta (8-in-10, true 10-bit), LED compensation, occlusion mask, de-judder\n";
         RunBetaExtendedRangeGpuTests();
