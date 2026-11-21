@@ -379,6 +379,10 @@ namespace VideoProcessorTest
 		}
 
 		// GEM-131: a usable post-cut seed carries the labels' home with the blocks (cpuLabels off: the GPU holds the labels).
+		// CPU only: "Gpu" in the name is the record flag labelsOnGpu; no device is used.
+		BEGIN_TEST_METHOD_ATTRIBUTE(APostCutSeedCarriesLabelsOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(APostCutSeedCarriesLabelsOnGpu)
 		{
 			const Params pb = PanModel(-8, 2);
