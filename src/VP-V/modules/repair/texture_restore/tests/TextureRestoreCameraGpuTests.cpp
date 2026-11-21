@@ -302,6 +302,37 @@ namespace VideoProcessorTest
 			Assert::IsTrue(withCamera < 0.25 * withoutCamera, L"with the camera the untrusted pan lands where the measured pan lands");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(AHalfWeightCameraBlendsBetweenTodaysAndTheFullCameraResult)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AHalfWeightCameraBlendsBetweenTodaysAndTheFullCameraResult)
+		{
+			Rig rig;
+			rig.Start();
+			const Result today = rig.Scene(rig.untrustedField, nullptr);
+			FakeDirectory full;
+			full.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			full.consumer.fill = rig.Input(rig.cameraLabels);
+			const Result fullCam = rig.Scene(rig.untrustedField, &full);
+			FakeDirectory half;
+			half.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			half.consumer.fill = rig.Input(rig.cameraLabels);
+			half.consumer.fill.weight = 0.5f;
+			const Result blend = rig.Scene(rig.untrustedField, &half);
+
+			Assert::IsTrue(blend.frames > 0, L"the half-weight camera was used");
+			Assert::AreEqual(static_cast<unsigned long long>(half.consumer.prepares), blend.frames, L"every ask was applied");
+			Assert::AreEqual(0ull, blend.late);
+			Assert::IsFalse(blend.lateNow);
+			const double vsToday = MeanAbsDiff(blend.out, today.out), vsFull = MeanAbsDiff(blend.out, fullCam.out);
+			char line[160];
+			snprintf(line, sizeof(line), "texture restore camera blend: mean |diff| %.4f vs today, %.4f vs the full-weight camera
+", vsToday, vsFull);
+			Logger::WriteMessage(line);
+			Assert::IsTrue(vsToday > 0.02, L"half weight is not today's result");
+			Assert::IsTrue(vsFull > 0.02, L"half weight is not the full camera result");
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(LateOrMissingLabelsRunTodaysVectorsAndAreCountedLate)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
