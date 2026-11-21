@@ -38,6 +38,7 @@
 #include "GlobalModelFit.h"
 #include "GlobalModelMeasurement.h"
 #include "ReferenceMatcher.h"
+#include "PhotometricRefine.h"
 
 using namespace CameraModel;
 
@@ -134,7 +135,8 @@ static double g_dt[4] = { -1, -1, -1, -1 };
 // Static-camera hypothesis overrides (tuning): minShare, margin, ringFraction. Negative = Config default.
 static double g_sc[3] = { -1, -1, -1 };
 static bool g_static = false;
-static double g_quantum = 0;   // W1: PairInput::quantumPx (the NVOF vector quantum in source px; 0 = none, the pre-R2 behaviour)
+static double g_quantum = 0;    // W1: PairInput::quantumPx (the NVOF vector quantum in source px; 0 = none, the pre-R2 behaviour)
+static double g_demotePx = 0;   // --demote-px: with --photometric, a fit whose photometric correction exceeds this (source px) becomes invalid (Ambiguous)
 
 static Config MakeConfig(bool phase1, bool twoLayer = false, bool dynTexture = false)
 {
@@ -189,6 +191,7 @@ struct Args
 	std::string mode, vec, ref, yuv, out, csv, dumpFlo;
 	int N = 0, W = 0, H = 0, block = 16, bitdepth = 10, start = 2, count = 40;
 	double fps = 0;
+	bool photometric = false;
 	bool phase1 = false, twoLayer = false, dynTexture = false;
 };
 
@@ -219,6 +222,8 @@ static bool Parse(int argc, char** argv, Args& a)
 		else if (s == "--dyn-texture") a.dynTexture = true;
 		else if (s == "--static-camera") g_static = true;
 		else if (s == "--quantum") g_quantum = atof(next());
+		else if (s == "--photometric") a.photometric = true;
+		else if (s == "--demote-px") g_demotePx = atof(next());
 		else if (s == "--sc-share") g_sc[0] = atof(next());
 		else if (s == "--sc-margin") g_sc[1] = atof(next());
 		else if (s == "--sc-ring") g_sc[2] = atof(next());
@@ -236,6 +241,24 @@ static bool Parse(int argc, char** argv, Args& a)
 	return true;
 }
 
+// Half-size luma (2x2 box mean, rounded) of frame f of a 4:2:0 planar 16-bit LE file, in the file's own code values.
+static bool ReadLuma16(FILE* fp, int W, int H, int f, std::vector<uint16_t>& out, int& mw, int& mh)
+{
+	const long long frameBytes = (long long)W * H * 3;
+	if (_fseeki64(fp, frameBytes * f, SEEK_SET) != 0) return Fail("seek failed");
+	std::vector<uint16_t> y((size_t)W * H);
+	if (fread(y.data(), 2, y.size(), fp) != y.size()) return Fail("short read of frame " + std::to_string(f));
+	mw = W / 2; mh = H / 2;
+	out.assign((size_t)mw * mh, 0);
+	for (int j = 0; j < mh; ++j)
+		for (int i = 0; i < mw; ++i)
+		{
+			const size_t o = (size_t)(2 * j) * W + 2 * i;
+			out[(size_t)j * mw + i] = (uint16_t)(((unsigned)y[o] + y[o + 1] + y[o + W] + y[o + W + 1] + 2) >> 2);
+		}
+	return true;
+}
+
 static int RunFit(const Args& a)
 {
 	if (a.vec.empty() || a.out.empty() || a.N < 2 || a.W <= 0 || a.H <= 0 || a.fps <= 0 || a.block < 4 || a.block % 4)
@@ -245,12 +268,23 @@ static int RunFit(const Args& a)
 	}
 	Geometry g; g.W = a.W; g.H = a.H; g.block = a.block; g.fps = a.fps; g.gridW = a.W / a.block; g.gridH = a.H / a.block;
 	Fitter fit(MakeConfig(a.phase1, a.twoLayer, a.dynTexture));
+	// W2: --photometric refines every valid pair's model on the CODED luma (--yuv, 4:2:0, 16-bit LE holding --bitdepth bits).
+	FILE* yuv = nullptr;
+	PhotometricRefiner refiner;
+	std::vector<uint16_t> lumaPrev, lumaCur;
+	int lumaPrevFrame = -10, lw = 0, lh = 0;
+	if (a.photometric)
+	{
+		yuv = fopen(a.yuv.c_str(), "rb");
+		if (!yuv) { Fail("--photometric needs a readable --yuv " + a.yuv); return 2; }
+	}
 	FILE* csv = nullptr;
 	if (!a.csv.empty())
 	{
 		csv = fopen(a.csv.c_str(), "wb");
 		if (!csv) { Fail("cannot write " + a.csv); return 2; }
-		fprintf(csv, "pair,valid,type,reason,confidence,samples,hypotheses,inlierShare,precision,coverage,temporal,conditioning,engineAgreement,inverse,ambiguity,logit,h0,h1,h2,h3,h4,h5,h6,h7,h8,labUnknown,labCamera,labObject,labOverlay,fitUs,layerFlags,layerRisk,border,continuity,haveObject,objId,objBlocks,objH2,objH5,dynShare,dynTemporal,dynSpatial,dynField,verdictFlags,staticRing,staticFit\n");
+		fprintf(csv, "pair,valid,type,reason,confidence,samples,hypotheses,inlierShare,precision,coverage,temporal,conditioning,engineAgreement,inverse,ambiguity,logit,h0,h1,h2,h3,h4,h5,h6,h7,h8,labUnknown,labCamera,labObject,labOverlay,fitUs,layerFlags,layerRisk,border,continuity,haveObject,objId,objBlocks,objH2,objH5,dynShare,dynTemporal,dynSpatial,dynField,verdictFlags,staticRing,staticFit");
+		fprintf(csv, a.photometric ? ",phStatus,phCorrPx,phBefore,phAfter,phSigma,demoted\n" : "\n");
 	}
 	struct Rec { int valid, type; double conf, h[9]; std::vector<uint8_t> label; };
 	std::vector<Rec> recs;
@@ -260,9 +294,25 @@ static int RunFit(const Args& a)
 		if (!ReadPair(a.vec, t, g.gridW, g.gridH, g.block, F, B)) { if (csv) fclose(csv); return 2; }
 		const auto tStart = std::chrono::steady_clock::now();
 		const CameraMotion m = FitPair(fit, F, &B, g, (uint64_t)t);
+		RefineResult rr;                           // status SkippedNoLuma unless --photometric ran on a valid pair
+		bool demoted = false;
+		if (a.photometric && m.valid && m.blocks)
+		{
+			if (lumaPrevFrame == t - 2) lumaPrev.swap(lumaCur);
+			else if (!ReadLuma16(yuv, g.W, g.H, t - 1, lumaPrev, lw, lh)) return 2;
+			if (!ReadLuma16(yuv, g.W, g.H, t, lumaCur, lw, lh)) return 2;
+			lumaPrevFrame = t - 1;
+			LumaPairView lv;
+			lv.from.data16 = lumaPrev.data(); lv.to.data16 = lumaCur.data();
+			lv.from.width = lv.to.width = lw; lv.from.height = lv.to.height = lh; lv.from.stride = lv.to.stride = lw;
+			lv.sourcePxPerPixel = 2; lv.codeScale = 1.0 / (double)(1 << (a.bitdepth - 8));
+			Rect pic; pic.left = 0; pic.top = 0; pic.right = g.W; pic.bottom = g.H;
+			rr = refiner.Refine(m.params, lv, pic, MaskOf(*m.blocks));
+			demoted = g_demotePx > 0 && rr.correctionPx > g_demotePx;
+		}
 		const double fitUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tStart).count();
-		Rec r; r.valid = m.valid ? 1 : 0; r.type = (int)m.params.type; r.conf = m.confidence;
-		memcpy(r.h, m.params.h, sizeof(r.h));
+		Rec r; r.valid = (m.valid && !demoted) ? 1 : 0; r.type = (int)m.params.type; r.conf = demoted ? 0.0 : m.confidence;
+		memcpy(r.h, rr.status == RefineStatus::Refined ? rr.model.h : m.params.h, sizeof(r.h));
 		r.label = LabelsOf(m, (size_t)g.gridW * g.gridH);
 		recs.push_back(r);
 		if (csv)
@@ -276,11 +326,14 @@ static int RunFit(const Args& a)
 			for (int i = 0; i < 9; ++i) fprintf(csv, ",%.9g", r.h[i]);
 			fprintf(csv, ",%.5f,%.5f,%.5f,%.5f", nl[0] / nb, nl[1] / nb, nl[2] / nb, nl[3] / nb);
 			const ObjectModel& ol = m.objectLayer;
-			fprintf(csv, ",%.1f,%u,%.4f,%.4f,%.4f,%d,%u,%u,%.6g,%.6g,%.4f,%.4f,%.4f,%.4f,%u,%.4f,%.4f\n", fitUs, (unsigned)m.layerFlags, m.layerRisk, s.border, s.continuity,
+			fprintf(csv, ",%.1f,%u,%.4f,%.4f,%.4f,%d,%u,%u,%.6g,%.6g,%.4f,%.4f,%.4f,%.4f,%u,%.4f,%.4f", fitUs, (unsigned)m.layerFlags, m.layerRisk, s.border, s.continuity,
 				m.haveObjectLayer ? 1 : 0, (unsigned)ol.id, ol.blocks, ol.h[2], ol.h[5], s.dynShare, s.dynTemporal, s.dynSpatial, s.dynField, (unsigned)m.verdictFlags, s.staticRing, s.staticFit);
+			if (a.photometric) fprintf(csv, ",%s,%.5f,%.5g,%.5g,%.5g,%d\n", RefineStatusText(rr.status), rr.correctionPx, rr.residualBefore, rr.residualAfter, rr.robustSigma, demoted ? 1 : 0);
+			else fprintf(csv, "\n");
 		}
 	}
 	if (csv) fclose(csv);
+	if (yuv) fclose(yuv);
 	FILE* fp = fopen(a.out.c_str(), "wb");
 	if (!fp) { Fail("cannot write " + a.out); return 2; }
 	fwrite("CAMF", 1, 4, fp);
