@@ -57,6 +57,10 @@
 //     between tile centres. Chroma untouched. Every frame keeps its own grain: nothing is copied.
 namespace TextureRestore
 {
+	// Test-only: the statistics header and the carry text, base or camera variant.
+	std::string StatsHeaderTextForTest(bool camera);
+	std::string CarryTextForTest(bool camera);
+
 	constexpr double kDefaultCap = 1.5;
 	constexpr double kCapMin = 1.0, kCapMax = 2.0;
 
@@ -140,6 +144,10 @@ namespace TextureRestore
 		// cut_soft_reset (default on): the soft reset on a high-confidence non-cut candidate (SceneRestart.h; the bar is
 		// CutFadeJudge::kSoftResetBar, provisional). Off = no soft reset; cuts restart and fades reduce exactly as before.
 		bool softReset = VpDetailRestore::kDefaultCutSoftReset;
+		// CE K6-2: the host key for the camera-consumer query (null = no camera: the field is used as it always was). With the
+		// camera_use_detail switch on, a frame with valid vectors takes the P8 model vector on blocks the camera labels (the
+		// shared accessor), else today's vectors; late / failed = today's vectors, counted and shown.
+		const void* hostId = nullptr;
 	};
 
 	// SA1: the scratch arena scopes (one per Apply / ApplyForeign call) and the temporaries they ask for.
@@ -178,6 +186,13 @@ namespace TextureRestore
 		unsigned long long Frames() const { return frames; }
 		// True when the LAST Apply / ApplyForeign failed because the scratch arena had no texture.
 		bool ScratchShort() const { return scratchShort; }
+		// CE K6-2 camera input (no silent fallbacks): frames run with the camera-compensated vectors, and frames the camera was
+		// wanted (switch on, vectors valid) but was late / missing / its pass failed (today's vectors ran). CameraWanted = the
+		// last judged frame wanted it; CameraLateNow = and it was not applied.
+		unsigned long long CameraFrames() const { return cameraFrames; }
+		unsigned long long CameraLateFrames() const { return cameraLate; }
+		bool CameraWanted() const { return cameraWanted; }
+		bool CameraLateNow() const { return cameraWanted && !cameraApplied; }
 		// Frames restarted because no scene group was readable (never judged privately).
 		unsigned long long SceneMissing() const { return sceneMissing; }
 		// The last judged frame had no scene record and restarted (shown in Ctrl+I / Config status, never silent).
@@ -209,6 +224,8 @@ namespace TextureRestore
 		std::string error;
 		unsigned long long failures = 0, frames = 0, sceneMissing = 0, scenePartials = 0, sceneFadeRestarts = 0;
 		unsigned long long sceneSoftResets = 0;
+		unsigned long long cameraFrames = 0, cameraLate = 0;
+		bool cameraWanted = false, cameraApplied = false;
 		double sceneSoftStrengthSum = 0.0;
 		VpDetailRestore::SoftResetWatch softWatch;
 		bool sceneUnavailable = false;

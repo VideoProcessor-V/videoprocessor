@@ -135,6 +135,21 @@ namespace GrainCameraRefine
 		}
 	}
 
+	// K5-2: the production mirror of the GLSL `gcr_prev_centre` (below): where a block's centre was in the PREVIOUS frame. A camera
+	// compensated block (Model / Blend choice) uses the camera's vector, any other block today's vector. Returns true when the camera
+	// vector was used. With the consumer off the map pass keeps its own `trusted ? c - f.xy : c` and none of this runs.
+	inline bool PrevCentreMirror(const CameraModel::Policy& policy, const CameraModel::BlendState& state,
+		const CameraModel::CameraMotion* record, int bx, int by, float cx, float cy, float todaysX, float todaysY,
+		float& outX, float& outY)
+	{
+		float ox = todaysX, oy = todaysY;
+		const CameraModel::Choice c = CameraModel::FieldVector(policy, state, record, bx, by, false, todaysX, todaysY, ox, oy);
+		const bool compensated = (c == CameraModel::Choice::Model || c == CameraModel::Choice::Blend);
+		outX = cx - (compensated ? ox : todaysX);
+		outY = cy - (compensated ? oy : todaysY);
+		return compensated;
+	}
+
 	// ---- the frame -----------------------------------------------------------------------------------------------------------
 
 	// One source frame. `record` null (or p8Available false) = P8 absent or late: the uncompensated variant. `policy` is the

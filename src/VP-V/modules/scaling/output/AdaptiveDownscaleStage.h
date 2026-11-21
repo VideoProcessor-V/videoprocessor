@@ -63,6 +63,9 @@ namespace AdaptiveDownscaleStage
 		// Motion vectors can run (motion.estimation and motion.vector_delivery on; feat/m2-motion's
 		// MotionVectorsRun()): false = the grain map never asks for an estimate (zero-cost rule).
 		bool vectorsRun = true;
+		// K5-2 (CE lane A): the renderer's key for the camera consumer query (its Impl; the same key the hub's calls carry).
+		// Null = no camera consumer asked (tests; the grain map is exactly today's).
+		const void* hostId = nullptr;
 	};
 
 	// What the stage asks the host for, only where today's code asked (each one is a pure read
@@ -127,6 +130,11 @@ namespace AdaptiveDownscaleStage
 		// them to the custom-shader status.
 		std::vector<std::string> StatusLines() const;
 
+		// K5-2: the camera grain consumer's counters (Config status / tests). Late = frames the map wanted the camera but ran the
+		// uncompensated variant (P8 absent, late, or on another grid).
+		unsigned long long CameraGrainFrames() const { return module.CameraGrainFrames(); }
+		unsigned long long CameraGrainLateFrames() const { return module.CameraGrainLateFrames(); }
+
 		// New module failures seen at `nowMs` (Register calls it each frame; tests drive it directly).
 		void NoteFailures(unsigned long long newFailures, unsigned long long nowMs)
 		{
@@ -160,6 +168,8 @@ namespace AdaptiveDownscaleStage
 		// bitrate-quality weights stand in VISIBLY: the "product.adaptive_downscale" decision is engaged and StatusLines() carries its line.
 		const TdProducts::ReadResult& TemporalDetailRead() const { return tdRead; }
 		FallbackCatalog::Decision TemporalDetailFallback() const { return tdRead.fallback; }
+		// Test-only: the camera answer ApplyCamera last stored for the module.
+		const AdaptiveDownscale::CameraGrain& CameraGrainForTest() const { return cameraGrain; }
 
 	private:
 		AdaptiveDownscale::Module& module;
@@ -171,6 +181,10 @@ namespace AdaptiveDownscaleStage
 		std::string statusPublished;     // the StatusLines last published
 		int upscaleRatioLogged = -1;
 		bool mapNlsLogged = false;       // 8-3
+		// K5-2: the camera consumer's answer for the last source frame (a repeat of the frame reuses it: one Prepare per frame).
+		uint64_t cameraSeq = ~0ull;
+		AdaptiveDownscale::CameraGrain cameraGrain{};
+		void ApplyCamera(const Frame& frame);
 		unsigned long long statsTick = 0;
 		int lightLogged = -1;            // Stage 8-1: the last logged light domain
 		bool requested = false;          // the blend asked for on this frame (downscale on, or the upscale form)

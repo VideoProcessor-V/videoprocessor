@@ -17,6 +17,7 @@
 #pragma once
 
 #include <VP-V/modules/input/source_analysis/FrameQuiet.h>   // fx/dv-frame-quiet
+#include <VP-V/modules/repair/CameraLateStatus.h>
 
 void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame& target, const pl_frame& image, uint64_t sourceSequence,
 	double captureRateHz, double nominalSourceRateHz, const VideoState& state)
@@ -286,14 +287,16 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 		vpDebandParams.sequence = sourceSequence;
 		vpDebandParams.grainGuard = activeSettings.debandVpGrainGuard;
 		vpDebandParams.grainSplit = activeSettings.debandVpGrainSplit;
-		char text[200];
+		vpDebandParams.hostId = this;   // CE K7-3: the camera consumer query key (the hub's host key; null = no camera input)
+		char text[256];   // audit N6: room for the camera-late suffix
 		if (temporal)
 			snprintf(text, sizeof(text), "VP deband: not applied while smooth motion or deinterlacing runs (deband_vp %s)", activeSettings.debandVp.c_str());
 		else if (debandThreshold <= 0.0)
 			snprintf(text, sizeof(text), "VP deband: idle (deband_vp %s; %.1f-bit content, bitrate quality %.1f)", activeSettings.debandVp.c_str(), bits, quality);
 		else
-			snprintf(text, sizeof(text), "VP deband: threshold %.0f codes (deband_vp %s; %.1f-bit content, bitrate quality %.1f)",
-				debandThreshold, activeSettings.debandVp.c_str(), bits, quality);
+			snprintf(text, sizeof(text), "VP deband: threshold %.0f codes (deband_vp %s; %.1f-bit content, bitrate quality %.1f%s)",
+				debandThreshold, activeSettings.debandVp.c_str(), bits, quality,
+				VpRepair::CameraLateStatusText(VpRepair::CameraLateLine::DebandSuffix, debander.CameraLateNow()).c_str());   // no silent fallbacks (K7-3)
 		debandState = text;
 	}
 	else if (!dvVpDebandSkipped && !debandLogged.empty())
@@ -370,10 +373,12 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 				p.fieldScaleX = fieldScaleX;
 				p.sequence = sourceSequence;
 				p.softReset = activeSettings.cutSoftReset;   // cut_soft_reset (C5 batch B; shown below when off or inert, M3)
-				char text[200];
+				p.hostId = this;   // CE K6-2: the camera consumer query key (the hub's host key; null = no camera input)
+				char text[256];   // audit N6: room for the camera-late suffix
 				if (textureRestoreInactive.empty())
-					snprintf(text, sizeof(text), "Texture restore: statistical (cap %.2f%s)", p.cap,
-						VpDetailRestore::SoftResetStatusText(p.softReset, textureRestore.SceneSoftResetInactive()));
+					snprintf(text, sizeof(text), "Texture restore: statistical (cap %.2f%s%s)", p.cap,
+						VpDetailRestore::SoftResetStatusText(p.softReset, textureRestore.SceneSoftResetInactive()),
+						VpRepair::CameraLateStatusText(VpRepair::CameraLateLine::TextureSuffix, textureRestore.CameraLateNow()).c_str());   // no silent fallbacks (K6-2)
 				else
 					snprintf(text, sizeof(text), "Texture restore: inactive (%s)", textureRestoreInactive.c_str());
 				restoreState = text;

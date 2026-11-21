@@ -9,6 +9,10 @@
 // DejudderRendered::VectorField::Run exactly as before, each step counted and visible (status segment + fallback entries).
 // Render thread only. The extras' own VPVEC binding (PresentDejudderExtras) is unchanged here: it moves once, with P5c-3.
 
+#include <VP-V/core/hub/HubQuery.h>
+#include <VP-V/modules/repair/CameraConsumerInterface.h>
+#include <VP-V/modules/repair/CameraDitherPrepare.h>
+
 // The sigma-delta's vectors on a frame whose extras do not run: B's first present takes the pair's field at the full vector
 // (previousShift 0), exactly as the extras path builds them (payback of the own search).
 void LibplaceboVideoRenderer::Impl::BuildSigmaDeltaVectorsWithoutExtras(uint64_t sourceSequence, uint64_t nextSourceSequence)
@@ -54,10 +58,20 @@ void LibplaceboVideoRenderer::Impl::BuildSigmaDeltaVectorsWithoutExtras(uint64_t
 				dejudderNextVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
 			const Dejudder::Settings matcher = RenderedWarpSettings(h);
 			pl_tex next = nullptr;
+			// CE K7-2 (camera_use_dither, default off: no directory consumer, no labels, today's call): B's P8 labels, once. The
+			// one camera product (rule 21); an Off / NoRecord / NoLabels / grid mismatch / failed pass runs today's vectors and is
+			// counted under the camera status by the source (NoRecord / NoLabels) or by NotePassFailed (never silent).
+			VpRepair::CameraConsumerInput cameraLabels;   // the ask's storage (see CameraDitherPrepare.h)
+			const VpRepair::DitherCameraAsk cameraAsk = VpRepair::PrepareDitherCamera(
+				static_cast<VpRepair::ICameraConsumerDirectory*>(Vpv::Hub::QueryHub(VpRepair::kCameraConsumerQueryId)), this,
+				sourceSequence, nextSourceSequence, cameraLabels);
+			const VpRepair::CameraConsumerInput* const cameraIn = cameraAsk.input;
 			// Steps 1-3 read the same matcher outputs (FieldOf's field IS the matcher's live field). A direct read: this file is
 			// motion.estimation's own (the P5c view rule covers readers outside the module), so it holds with or without P5c.
-			if (dejudderNextVectorField->Run(dejudder->Field(), dejudder->FrameTrust(), dejudder->GetSettings().minTrustedShare, 0.0f,
-					dejudderGeometry, w, h, next, dejudder->SubField(), &matcher, dejudder->Camera(), true) && next)
+			const bool fieldRan = dejudderNextVectorField->Run(dejudder->Field(), dejudder->FrameTrust(), dejudder->GetSettings().minTrustedShare, 0.0f,
+				dejudderGeometry, w, h, next, dejudder->SubField(), &matcher, dejudder->Camera(), true, cameraIn);
+			cameraAsk.NoteRun(dejudderNextVectorField->CameraApplied());
+			if (fieldRan && next)
 			{
 				dejudderNextVectors = next;
 				dejudderNextVectorsSequence = nextSourceSequence;

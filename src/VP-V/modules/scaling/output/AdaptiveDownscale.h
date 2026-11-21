@@ -56,6 +56,10 @@ namespace LedDrive { class NativeTexReadback; }
 
 namespace AdaptiveDownscale
 {
+	// Test-only: the grain-map pass texts (base / camera variant, empty = variant did not build) and the camera header.
+	std::string MapBodyTextForTest(bool camera);
+	std::string MapHeaderCameraTextForTest();
+
 	struct Settings
 	{
 		float wBase = 1.0f;
@@ -357,6 +361,21 @@ namespace AdaptiveDownscale
 	// Whether the map was used on the last rendered frame (for the stats line).
 	enum class MapState { Off, NoField, Used };
 
+	// K5-2 (CE lane A): the camera's P8 labels for the source frame being rendered, for the grain map's camera-compensated
+	// smoothing (GrainCameraRefine). `wanted` = camera_use_grain on; `labels` null while wanted = P8 absent or late (the
+	// uncompensated variant, shown as "grain: camera late"). Off (wanted false) changes nothing: same shader text, same cache key.
+	struct CameraGrain
+	{
+		bool wanted = false;
+		pl_tex labels = nullptr;           // rgba32f per 16 px block (modelX, modelY, |residual|, code)
+		int gridW = 0, gridH = 0;
+		float weight = 0.0f;
+		int prefer = 0;
+		float absThr = 0.0f, relThr = 0.0f;
+	};
+	// What the grain map did with the camera on the last advanced frame.
+	enum class CameraGrainState { Off, Compensated, Late };
+
 	class Module
 	{
 	public:
@@ -396,6 +415,14 @@ namespace AdaptiveDownscale
 		// scalar). Call every frame; the textures are the matcher's.
 		void SetGrainField(const GrainField& field) { grainField = field; }
 		void ClearGrainField() { grainField = GrainField(); }
+		// K5-2: after SetGrainField, every frame (a default CameraGrain = off). Only an advancing source frame reads it.
+		void SetCameraGrain(const CameraGrain& value) { cameraGrain = value; }
+		CameraGrainState LastCameraGrainState() const { return cameraGrainState; }
+		// Frames the map ran the camera variant / wanted it but ran the uncompensated one (status, tests).
+		unsigned long long CameraGrainFrames() const { return cameraGrainFrames; }
+		unsigned long long CameraGrainLateFrames() const { return cameraGrainLate; }
+		// GrainCameraRefine::VariantStamp of the variant that produced the newest map (0 = no map yet).
+		unsigned int MapVariantStamp() const { return mapVariantStamp; }
 		// Stage 12 §2c / S8-1: after SetFrame, the motion for this source frame
 		// (call every frame; ClearMotion when there is none or NLS is active).
 		void SetMotion(const Motion& value) { motion = value; }
@@ -480,6 +507,10 @@ namespace AdaptiveDownscale
 		uint64_t mapSequence = 0;
 		MapState mapState = MapState::Off;
 		GrainField grainField{};
+		CameraGrain cameraGrain{};
+		CameraGrainState cameraGrainState = CameraGrainState::Off;
+		unsigned long long cameraGrainFrames = 0, cameraGrainLate = 0;
+		unsigned int mapVariantStamp = 0;
 		Motion motion{};
 		pl_tex residual[2] = { nullptr, nullptr };   // luma residual: this source frame's and the previous one's
 		int residualIndex = 0;                        // residual[residualIndex] = residualSequence's

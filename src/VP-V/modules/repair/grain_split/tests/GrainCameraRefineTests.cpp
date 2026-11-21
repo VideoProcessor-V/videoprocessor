@@ -377,5 +377,93 @@ namespace GrainCameraRefineTestsNs
 			Require(t.find("VPU_GRAIN_CAMERA_REFINE_VERSION " + std::to_string(kRefineUnitVersion)) != std::string::npos, L"variant stamp define");
 			Require(t == GlslText(true), L"text is constant");
 		}
+
+		// T1: the production mirror of gcr_prev_centre. A compensated block's previous centre uses the CAMERA vector, not today's.
+		TEST_METHOD(PrevCentreMirrorUsesTheModelVectorForACompensatedBlock)
+		{
+			const CameraModel::Policy on = GrainPolicy(true);
+			auto rec = Record(0.95, Blocks(16.0, -8.0, CameraModel::Label::Camera));
+			CameraModel::BlendState st;
+			Settle(on, rec.get(), st);
+			float ox = 0, oy = 0;
+			const CameraModel::Choice c = CameraModel::FieldVector(on, st, rec.get(), 5, 4, false, 3.0f, 1.0f, ox, oy);
+			Require(c == CameraModel::Choice::Model || c == CameraModel::Choice::Blend, L"setup: the block is camera compensated");
+			Require(ox == 16.0f && oy == -8.0f, L"setup: the model vector at settled weight");
+			float px = 0, py = 0;
+			const bool used = PrevCentreMirror(on, st, rec.get(), 5, 4, 88.0f, 72.0f, 3.0f, 1.0f, px, py);
+			Require(used, L"reports that the camera vector was used");
+			Require(px == 88.0f - 16.0f && py == 72.0f - (-8.0f), L"previous centre = centre - MODEL vector (not today's 3,1)");
+		}
+
+		TEST_METHOD(PrevCentreMirrorKeepsTodaysVectorWithoutARecordOrWhenOff)
+		{
+			const CameraModel::Policy on = GrainPolicy(true), off = GrainPolicy(false);
+			auto rec = Record(0.95, Blocks(16.0, -8.0, CameraModel::Label::Camera));
+			CameraModel::BlendState st;
+			Settle(on, rec.get(), st);
+			float px = 0, py = 0;
+			Require(!PrevCentreMirror(on, st, nullptr, 5, 4, 88.0f, 72.0f, 3.0f, 1.0f, px, py), L"no record: not compensated");
+			Require(px == 85.0f && py == 71.0f, L"no record: centre - today's vector");
+			CameraModel::BlendState st2;
+			Settle(off, rec.get(), st2);
+			Require(!PrevCentreMirror(off, st2, rec.get(), 5, 4, 88.0f, 72.0f, 3.0f, 1.0f, px, py), L"switch off: not compensated");
+			Require(px == 85.0f && py == 71.0f, L"switch off: centre - today's vector");
+		}
+
+		TEST_METHOD(PrevCentreMirrorOffGridBlockKeepsTodaysVector)
+		{
+			const CameraModel::Policy on = GrainPolicy(true);
+			auto rec = Record(0.95, Blocks(16.0, -8.0, CameraModel::Label::Camera));
+			CameraModel::BlendState st;
+			Settle(on, rec.get(), st);
+			const int offGrid[][2] = { { kGw, 4 }, { -1, 4 }, { 5, -1 }, { 5, kGh }, { kGw + 7, kGh + 7 } };
+			for (const auto& b : offGrid)
+			{
+				float px = 0, py = 0;
+				Require(!PrevCentreMirror(on, st, rec.get(), b[0], b[1], 88.0f, 72.0f, 3.0f, 1.0f, px, py), L"off the record's grid: not compensated");
+				Require(px == 85.0f && py == 71.0f, L"off the record's grid: centre - today's vector");
+			}
+			float px = 0, py = 0;
+			Require(PrevCentreMirror(on, st, rec.get(), kGw - 1, kGh - 1, 88.0f, 72.0f, 3.0f, 1.0f, px, py), L"the last in-grid block is compensated");
+		}
+
+		TEST_METHOD(PrevCentreMirrorAgreesWithTheCompensatedChoiceOfFieldVector)
+		{
+			// For every block of a mixed-label record the mirror's flag equals "FieldVector chose Model or Blend", and the
+			// position equals centre minus the vector it returned for that case (today's otherwise).
+			const CameraModel::Policy on = GrainPolicy(true);
+			auto blocks = Blocks(16.0, 0.0, CameraModel::Label::Camera);
+			for (size_t i = 0; i < blocks->label.size(); i += 3)
+				blocks->label[i] = static_cast<uint8_t>(CameraModel::Label::Unknown);
+			auto rec = Record(0.95, blocks);
+			CameraModel::BlendState st;
+			Settle(on, rec.get(), st);
+			int compensated = 0, plain = 0;
+			for (int by = 0; by < kGh; ++by)
+				for (int bx = 0; bx < kGw; ++bx)
+				{
+					float ox = 2.0f, oy = 0.5f;
+					const CameraModel::Choice c = CameraModel::FieldVector(on, st, rec.get(), bx, by, false, 2.0f, 0.5f, ox, oy);
+					const bool want = (c == CameraModel::Choice::Model || c == CameraModel::Choice::Blend);
+					float px = 0, py = 0;
+					const bool got = PrevCentreMirror(on, st, rec.get(), bx, by, 100.0f, 50.0f, 2.0f, 0.5f, px, py);
+					Require(got == want, L"the flag is exactly Model-or-Blend");
+					Require(px == 100.0f - (want ? ox : 2.0f) && py == 50.0f - (want ? oy : 0.5f), L"the position follows the flag");
+					(want ? compensated : plain)++;
+				}
+			Require(compensated > 0 && plain > 0, L"the record exercises both branches");
+		}
+
+		// T1: the GLSL text carries the same rule; its integer codes are the C++ enum's.
+		TEST_METHOD(GlslPrevCentreRuleAndChoiceCodesMatchTheCpuMirror)
+		{
+			Require(static_cast<int>(CameraModel::Choice::Measured) == 0 && static_cast<int>(CameraModel::Choice::Model) == 1
+				&& static_cast<int>(CameraModel::Choice::Blend) == 2 && static_cast<int>(CameraModel::Choice::Hold) == 3,
+				L"the GLSL compares against 1 and 2");
+			const std::string t = GlslText(true);
+			Require(t.find("compensated = (choice == 1 || choice == 2);") != std::string::npos, L"Model or Blend, as the mirror");
+			Require(t.find("return c - (compensated ? o : todays);") != std::string::npos, L"camera vector only when compensated");
+			Require(t.find("vec2 gcr_prev_centre(ivec2 b, vec2 c, vec2 todays, out bool compensated)") != std::string::npos, L"signature");
+		}
 	};
 }

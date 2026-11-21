@@ -5,6 +5,7 @@
 
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
+#include <VP-V/modules/repair/CameraConsumerInterface.h>
 
 #include <array>
 #include <string>
@@ -36,6 +37,10 @@
 // warped source) for A/B and as the fallback.
 namespace DejudderRendered
 {
+	// Test-only: the VectorField body (base / camera variant, empty = the variant did not build) and the camera header.
+	std::string FieldBodyTextForTest(bool camera);
+	std::string CameraVectorsHeaderTextForTest();
+
 	struct Geometry
 	{
 		pl_rect2df sourceCrop{};   // source pixels libplacebo maps onto...
@@ -150,7 +155,13 @@ namespace DejudderRendered
 		// at the full vector - for the sigma-delta on B's refresh.
 		bool Run(pl_tex field, pl_tex frameTrust, float minTrustedShare, float shiftStep, const Geometry& geometry,
 			int w, int h, pl_tex& out, pl_tex subField = nullptr, const Dejudder::Settings* matcher = nullptr,
-			pl_tex camera = nullptr, bool toNext = false);
+			pl_tex camera = nullptr, bool toNext = false, const VpRepair::CameraConsumerInput* cameraLabels = nullptr);
+		// CE K7-2 (camera_use_dither, default off): cameraLabels (toNext only; ignored for the extras' warp, whose picture moves by the
+		// measured field) = the P8 labels of B. Where the label grid equals the field's grid, each block takes camera_field_vector (the
+		// model vector where P8 labels it, else the measured vector as today), so the sigma-delta carry follows the model motion per
+		// block. Null, a grid mismatch or a shader that does not build: the text, cache key and vectors are exactly today's (the
+		// caller counts it as camera late). CameraApplied() is true when the last Run used the labels.
+		bool CameraApplied() const { return cameraApplied; }
 		const std::string& Error() const { return error; }
 		static int Blocks(int pixels) { return (pixels + 15) / 16; }
 
@@ -159,6 +170,7 @@ namespace DejudderRendered
 		pl_dispatch dispatch = nullptr;
 		pl_tex vectors = nullptr;
 		bool hostReadable = false;
+		bool cameraApplied = false;
 		std::string error;
 	};
 

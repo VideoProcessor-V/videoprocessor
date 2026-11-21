@@ -57,6 +57,14 @@ namespace
 		if (!result) throw std::runtime_error("Beta GPU: " + message);
 	}
 
+	// Evidence line for a fork-only case that ran to its last check (Check throws first on a failure). The Beta host echoes
+	// these lines into the TRX; ids are BetaStage::SigmaDeltaCameraGoldenTests::T17a .. T17f.
+	void BetaRan(const char* id)
+	{
+		std::cout << "BETA-RAN " << id << "\n";
+		std::cout.flush();
+	}
+
 	struct Pixel { int r, g, b; };
 
 	class Gpu
@@ -772,6 +780,9 @@ void RunBetaFeatureGpuTests()
 
 // Delta 8 R1 on libplacebo 377 with fork patch 0004: the sigma-delta takes the
 // de-judder's vectors on the extras (VPVEC), along a (12, 6) pan, 6d path.
+// T17 checks executed across the two stages that host it (RunBetaDitherVectorsTests a-d, RunBetaSigmaDeltaCameraNoise e-f).
+static int g_t17Executed = 0;
+
 void RunBetaDitherVectorsTests()
 {
 	Gpu gpu;
@@ -1330,6 +1341,110 @@ void RunBetaDitherVectorsTests()
 		std::cout << "Beta R1: untrusted external field vs no motion compensation: max " << maxDiff << ", mean " << mean << "\n";
 		sigma.reset();
 		pl_tex_destroy(handle, &untrusted);
+	}
+	// CE K7-2 / T17 (camera_use_dither): the sigma-delta carries along the camera's model vector where the measured field has no
+	// vector. The vectors come from VectorField::Run (toNext, with the P8 labels of B) and reach the shader through VPVEC, the only
+	// way the shader takes them (fork patch 0004), so this stage is the one place the whole camera-to-carry route runs. Four cases,
+	// each printing "Beta T17.<n> PASS" with its executed check count:
+	//   a  labels at weight 0 (camera off): the sigma-delta output is byte-identical to no labels at all;
+	//   b  an all-untrusted measured field with Camera labels at the pan's model (12, 6): the carry follows the pan, agreeing with the
+	//      carry along the trusted measured field to within the R1 tolerance (1 code), and the labels were applied;
+	//   c  Hold labels on the same field: no vector, so the output is exactly the no-labels (no search) output;
+	//   d  sensitivity: a deliberately wrong model (-12, -6) gives a different output from the right one (the labels reach the shader).
+	{
+#ifndef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+		throw std::runtime_error("FORK-ONLY stage built without libplacebo patch 0004");
+#endif
+		const int fw = warp.Field()->params.w, fh = warp.Field()->params.h;
+		int& executed = g_t17Executed;
+		auto t17 = [&](bool ok, const std::string& message) { Check(ok, message); ++executed; };
+		auto makeTex = [&](enum pl_fmt_type type, int bits, int w, int h, const void* data)
+		{
+			pl_tex_params p{};
+			p.w = w;
+			p.h = h;
+			p.format = pl_find_fmt(handle, type, 4, bits, bits, PL_FMT_CAP_SAMPLEABLE);
+			p.sampleable = true;
+			p.initial_data = data;
+			return pl_tex_create(handle, &p);
+		};
+		const std::vector<uint16_t> zeroHalf(static_cast<size_t>(fw) * fh * 4, 0);
+		pl_tex untrustedField = makeTex(PL_FMT_FLOAT, 16, fw, fh, zeroHalf.data());
+		t17(untrustedField != nullptr, "T17: no rgba16f untrusted field");
+		auto makeLabels = [&](float mx, float my, float code)
+		{
+			std::vector<float> d(static_cast<size_t>(fw) * fh * 4);
+			for (size_t i = 0; i < d.size(); i += 4)
+			{
+				d[i] = mx;
+				d[i + 1] = my;
+				d[i + 2] = 0.0f;
+				d[i + 3] = code;
+			}
+			return makeTex(PL_FMT_FLOAT, 32, fw, fh, d.data());
+		};
+		auto camera = [&](pl_tex fieldTex, pl_tex labels, float weight, bool& applied)
+		{
+			VpRepair::CameraConsumerInput in;
+			in.labels = labels;
+			in.gridW = fw;
+			in.gridH = fh;
+			in.weight = weight;
+			in.prefer = 0;
+			in.absThr = 0.5f;
+			in.relThr = 0.0625f;
+			DejudderRendered::VectorField pass(gpu.Log(), handle, true);
+			pl_tex vectors = nullptr;
+			Check(pass.Run(fieldTex, warp.FrameTrust(), settings.minTrustedShare, shifts[2], g, width, height, vectors,
+				warp.SubField(), &warp.GetSettings(), nullptr, true, labels ? &in : nullptr),
+				"T17: vector field failed: " + pass.Error());
+			applied = pass.CameraApplied();
+			auto sigma = loadSigma();
+			renderA({ sigma->hook });
+			Check(pl_mpv_user_shader_set_texture(sigma->hook, "VPVEC", vectors), "T17: VPVEC not accepted");
+			Check(SetParam(sigma->hook, "vector_source", 1.0), "T17: no vector_source parameter");
+			const auto out = extra(shifts[0], sigma->hook);
+			Check(pl_mpv_user_shader_set_texture(sigma->hook, "VPVEC", nullptr), "T17: VPVEC not restored");
+			return out;
+		};
+		bool applied = false;
+		pl_tex rightLabels = makeLabels(static_cast<float>(dx), static_cast<float>(dy), 1.0f);
+		pl_tex wrongLabels = makeLabels(-static_cast<float>(dx), -static_cast<float>(dy), 1.0f);
+		pl_tex holdLabels = makeLabels(static_cast<float>(dx), static_cast<float>(dy), 3.0f);
+		t17(rightLabels && wrongLabels && holdLabels, "T17: no label textures");
+		int maxDiff = 0;
+		double mean = 0.0;
+		const auto measured = camera(warp.Field(), nullptr, 1.0f, applied);       // trusted measured field, no labels
+		t17(!applied, "T17: no labels must not report the camera applied");
+		const auto none = camera(untrustedField, nullptr, 1.0f, applied);          // untrusted, no labels = today (no search)
+		t17(!applied, "T17: no labels must not report the camera applied");
+		const auto off = camera(untrustedField, rightLabels, 0.0f, applied);       // case a: weight 0
+		difference(none, off, maxDiff, mean);
+		t17(maxDiff == 0, "T17.a: camera weight 0 differs from no labels (max " + std::to_string(maxDiff) + ")");
+		std::cout << "Beta T17.a PASS camera off (weight 0) is byte-identical to no labels, " << executed << " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17a");
+		const auto pan = camera(untrustedField, rightLabels, 1.0f, applied);      // case b
+		t17(applied, "T17.b: the labels were not applied");
+		difference(measured, pan, maxDiff, mean);
+		t17(maxDiff <= 1, "T17.b: the camera carry differs from the measured carry by " + std::to_string(maxDiff) + " codes");
+		std::cout << "Beta T17.b PASS camera carry vs measured carry: max " << maxDiff << ", mean " << mean << ", " << executed << " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17b");
+		const auto hold = camera(untrustedField, holdLabels, 1.0f, applied);       // case c
+		t17(applied, "T17.c: the Hold labels were not consumed");
+		difference(none, hold, maxDiff, mean);
+		t17(maxDiff == 0, "T17.c: Hold labels changed the output (max " + std::to_string(maxDiff) + ")");
+		std::cout << "Beta T17.c PASS Hold labels give no vector: identical to no labels, " << executed << " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17c");
+		const auto wrong = camera(untrustedField, wrongLabels, 1.0f, applied);    // case d
+		t17(applied, "T17.d: the labels were not applied");
+		difference(pan, wrong, maxDiff, mean);
+		t17(maxDiff >= 1, "T17.d: a wrong model gives the same output as the right one: the labels do not reach the shader");
+		std::cout << "Beta T17.d PASS a wrong model differs from the right one: max " << maxDiff << ", mean " << mean << "\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17d");
+		pl_tex_destroy(handle, &untrustedField);
+		pl_tex_destroy(handle, &rightLabels);
+		pl_tex_destroy(handle, &wrongLabels);
+		pl_tex_destroy(handle, &holdLabels);
 	}
 	pl_tex_destroy(handle, &targetTex);
 	pl_tex_destroy(handle, &a.luma);
@@ -7259,4 +7374,264 @@ void RunBetaSigmaBias()
 	if (_dupenv_s(&out, &length, "VP_BETA_SIGMA_BIAS_OUT") == 0 && out)
 		std::ofstream(out, std::ios::binary) << report;
 	std::free(out);
+}
+
+// CE K7-2 / T17 cases e and f (camera_use_dither): the sigma-delta's noise power on a gradient pan, and a static scene.
+// Scene: a slow luma ramp (0.25 code per pixel horizontally, 0.125 vertically: under one 8-bit code per few pixels, so the
+// 8-bit quantisation and the carried residual decide the result), neutral chroma. Present 0 is picture A (the ramp), present 1 is
+// picture B (the ramp panned by (12, 8)); B's refresh takes VPVEC from VectorField::Run (toNext, shiftStep 0: the full pan) over a
+// synthetic field of 16 px blocks and a synthetic P8 label texture, exactly as the host does. Metric (one, the same for every run):
+// NOISE POWER = the variance, in 8-bit codes squared, of the mean of the two presents' errors, each error being the 8-bit
+// sigma-delta output minus the same picture rendered to a 16-bit target without the sigma-delta, the two presents aligned by the
+// pan. A carry that follows the pan cancels the first present's residual in the second (the noise-shaped errors telescope); a carry
+// at the wrong place does not. The variance (not the mean square) removes the fixed offset between the 8-bit and 16-bit
+// limited-range code scales.
+//   e  gradient pan, field untrusted: today (no labels) vs camera (Camera labels at the pan's model): camera <= 0.8 x today, and
+//      today above a floor (0.01 code^2) so the case cannot pass on two near-zero numbers;
+//   f  static scene (a trusted zero field, B = A): Camera labels at model (0, 0), prefer off, are byte-identical to no labels.
+void RunBetaSigmaDeltaCameraNoise()
+{
+#ifndef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+	throw std::runtime_error("FORK-ONLY stage built without libplacebo patch 0004");
+#endif
+	Gpu gpu;
+	pl_gpu handle = gpu.GpuHandle();
+	int& executed = g_t17Executed;
+	auto t17 = [&](bool ok, const std::string& message) { Check(ok, message); ++executed; };
+	const int width = 256, height = 128, bw = DejudderRendered::VectorField::Blocks(width), bh = DejudderRendered::VectorField::Blocks(height);
+	const int panX = 12, panY = 8;
+	auto makeTex = [&](enum pl_fmt_type type, int comps, int bits, int w, int h, const void* data, bool readable)
+	{
+		const enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR |
+			(readable ? PL_FMT_CAP_HOST_READABLE : 0));
+		pl_tex_params p{};
+		p.w = w;
+		p.h = h;
+		p.format = pl_find_fmt(handle, type, comps, bits, bits, caps);
+		p.sampleable = true;
+		p.host_readable = readable;
+		p.initial_data = data;
+		return p.format ? pl_tex_create(handle, &p) : nullptr;
+	};
+	// The ramp, in 16-bit luma codes (64 codes of 16 bits = 0.25 of an 8-bit code).
+	auto ramp = [](int x, int y) { return static_cast<uint16_t>(16384 + 64 * x + 32 * y); };
+	auto makePlanes = [&](int shiftX, int shiftY, Dejudder::Planes& planes)
+	{
+		std::vector<uint16_t> luma(static_cast<size_t>(width) * height), chroma(static_cast<size_t>(width / 2) * height * 2, 32768);
+		for (int y = 0; y < height; ++y)
+			for (int x = 0; x < width; ++x)
+				luma[static_cast<size_t>(y) * width + x] = ramp(x - shiftX, y - shiftY);
+		planes.luma = makeTex(PL_FMT_UNORM, 1, 16, width, height, luma.data(), false);
+		planes.chroma = makeTex(PL_FMT_UNORM, 2, 16, width / 2, height, chroma.data(), false);
+		t17(planes.luma && planes.chroma, "T17: no 16-bit plane textures");
+		planes.chromaShiftX = 1;
+		planes.chromaShiftY = 0;
+	};
+	// Targets: RGBA8 (the sigma-delta's) and a 16-bit unorm reference.
+	auto makeTarget = [&](int bits)
+	{
+		pl_tex_params tp{};
+		tp.w = width;
+		tp.h = height;
+		tp.format = pl_find_fmt(handle, PL_FMT_UNORM, 4, bits, bits,
+			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+		tp.renderable = true;
+		tp.host_readable = true;
+		return tp.format ? pl_tex_create(handle, &tp) : nullptr;
+	};
+	pl_tex target8 = makeTarget(8), target16 = makeTarget(16);
+	t17(target8 && target16, "T17: no RGBA8 / RGBA16 render target");
+	pl_render_params params = pl_render_fast_params;
+	params.dither_params = nullptr;
+	params.error_diffusion = nullptr;
+	// One present of `planes` onto `targetTex`, with the hooks given; the pixels as codes in 8-bit units (3 per pixel).
+	auto present = [&](const Dejudder::Planes& planes, pl_tex targetTex, const std::vector<const pl_hook*>& hooks)
+	{
+		pl_frame image{};
+		image.num_planes = 2;
+		image.planes[0].texture = planes.luma;
+		image.planes[0].components = 1;
+		image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+		image.planes[1].texture = planes.chroma;
+		image.planes[1].components = 2;
+		image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+		image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+		image.repr.sys = PL_COLOR_SYSTEM_BT_709;
+		image.repr.levels = PL_COLOR_LEVELS_FULL;
+		image.color.primaries = PL_COLOR_PRIM_BT_709;
+		image.color.transfer = PL_COLOR_TRC_BT_1886;
+		pl_frame_set_chroma_location(&image, PL_CHROMA_LEFT);
+		pl_frame t = Gpu::Frame(targetTex);
+		t.repr.levels = PL_COLOR_LEVELS_LIMITED;
+		t.repr.bits = pl_bit_encoding{};
+		t.color.primaries = PL_COLOR_PRIM_BT_709;
+		t.color.transfer = PL_COLOR_TRC_BT_1886;
+		pl_render_params p = params;
+		p.hooks = hooks.empty() ? nullptr : hooks.data();
+		p.num_hooks = static_cast<int>(hooks.size());
+		Check(pl_render_image(gpu.RendererHandle(), &image, &t, &p), "T17: render failed");
+		pl_gpu_finish(handle);
+		const bool sixteen = targetTex == target16;
+		std::vector<double> codes(static_cast<size_t>(width) * height * 3);
+		if (sixteen)
+		{
+			std::vector<uint16_t> px(static_cast<size_t>(width) * height * 4);
+			pl_tex_transfer_params d{};
+			d.tex = targetTex;
+			d.ptr = px.data();
+			Check(pl_tex_download(handle, &d), "T17: 16-bit download failed");
+			for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i)
+				for (int ch = 0; ch < 3; ++ch)
+					codes[i * 3 + ch] = px[i * 4 + ch] * 255.0 / 65535.0;
+		}
+		else
+		{
+			std::vector<uint32_t> px(static_cast<size_t>(width) * height);
+			pl_tex_transfer_params d{};
+			d.tex = targetTex;
+			d.ptr = px.data();
+			Check(pl_tex_download(handle, &d), "T17: 8-bit download failed");
+			for (size_t i = 0; i < px.size(); ++i)
+				for (int ch = 0; ch < 3; ++ch)
+					codes[i * 3 + ch] = static_cast<double>((px[i] >> (8 * ch)) & 255u);
+		}
+		return codes;
+	};
+	const std::map<std::string, double> sigmaParams = { { "enabled", 1 }, { "levels_full", 0 }, { "swapchain_bits", 8 },
+		{ "color_bits", 8 }, { "noise_amplitude", 0 }, { "motion_compensation", 1 } };
+	DejudderRendered::Geometry g;
+	g.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+	g.targetCrop = g.sourceCrop;
+	// The synthetic measured field (rgba32f, one block per 16 px): zero vectors, trusted or not; trust share 1 (no cut).
+	auto makeField = [&](bool trusted)
+	{
+		std::vector<uint16_t> d(static_cast<size_t>(bw) * bh * 4, 0);   // half floats: zero vectors
+		if (trusted)
+			for (size_t i = 0; i < d.size(); i += 4)
+				d[i + 2] = 0x3C00;   // trust 1.0
+		return makeTex(PL_FMT_FLOAT, 4, 16, bw, bh, d.data(), false);
+	};
+	pl_tex trust = makeTex(PL_FMT_FLOAT, 4, 32, 1, 1, std::vector<float>{ 1.0f, 1.0f, 0.0f, 0.0f }.data(), false);
+	auto makeLabels = [&](float mx, float my)
+	{
+		std::vector<float> d(static_cast<size_t>(bw) * bh * 4);
+		for (size_t i = 0; i < d.size(); i += 4)
+		{
+			d[i] = mx;
+			d[i + 1] = my;
+			d[i + 2] = 0.0f;
+			d[i + 3] = 1.0f;   // Camera
+		}
+		return makeTex(PL_FMT_FLOAT, 4, 32, bw, bh, d.data(), false);
+	};
+	pl_tex untrusted = makeField(false), trustedZero = makeField(true);
+	pl_tex panLabels = makeLabels(static_cast<float>(panX), static_cast<float>(panY)), zeroLabels = makeLabels(0.0f, 0.0f);
+	t17(trust && untrusted && trustedZero && panLabels && zeroLabels, "T17: no field / label textures");
+
+	// Present A with the sigma-delta, take VPVEC from the field (and the labels, null = none), present B with it. Returns both
+	// 8-bit presents.
+	struct Pair { std::vector<double> first, second; bool applied = false; };
+	auto sequence = [&](const Dejudder::Planes& a, const Dejudder::Planes& b, pl_tex fieldTex, pl_tex labels, float weight)
+	{
+		Pair out;
+		auto sigma = Load(handle, "Temporal sigma-delta.glsl", sigmaParams, width, height);
+		out.first = present(a, target8, { sigma->hook });
+		VpRepair::CameraConsumerInput in;
+		in.labels = labels;
+		in.gridW = bw;
+		in.gridH = bh;
+		in.weight = weight;
+		in.prefer = 0;
+		in.absThr = 0.5f;
+		in.relThr = 0.0625f;
+		DejudderRendered::VectorField pass(gpu.Log(), handle, true);
+		pl_tex vectors = nullptr;
+		Check(pass.Run(fieldTex, trust, 0.5f, 0.0f, g, width, height, vectors, nullptr, nullptr, nullptr, true,
+			labels ? &in : nullptr), "T17: vector field failed: " + pass.Error());
+		out.applied = pass.CameraApplied();
+		Check(pl_mpv_user_shader_set_texture(sigma->hook, "VPVEC", vectors), "T17: VPVEC not accepted");
+		Check(SetParam(sigma->hook, "vector_source", 1.0), "T17: no vector_source parameter");
+		out.second = present(b, target8, { sigma->hook });
+		Check(pl_mpv_user_shader_set_texture(sigma->hook, "VPVEC", nullptr), "T17: VPVEC not restored");
+		return out;
+	};
+	// The noise power of a sequence against the 16-bit references of the same pictures.
+	auto noisePower = [&](const Pair& run, const std::vector<double>& ref0, const std::vector<double>& ref1)
+	{
+		double sum = 0.0, sumSq = 0.0;
+		long long n = 0;
+		for (int y = panY + 4; y < height - 4; ++y)
+			for (int x = panX + 4; x < width - 4; ++x)
+				for (int ch = 0; ch < 3; ++ch)
+				{
+					const size_t i1 = (static_cast<size_t>(y) * width + x) * 3 + ch;
+					const size_t i0 = (static_cast<size_t>(y - panY) * width + (x - panX)) * 3 + ch;
+					const double e = ((run.second[i1] - ref1[i1]) + (run.first[i0] - ref0[i0])) * 0.5;
+					sum += e;
+					sumSq += e * e;
+					++n;
+				}
+		const double mean = sum / n;
+		return sumSq / n - mean * mean;
+	};
+	auto maxDifference = [](const std::vector<double>& x, const std::vector<double>& y)
+	{
+		double m = 0.0;
+		for (size_t i = 0; i < x.size(); ++i)
+			m = (std::max)(m, std::fabs(x[i] - y[i]));
+		return m;
+	};
+
+	// e: the gradient pan.
+	{
+		Dejudder::Planes a, b;
+		makePlanes(0, 0, a);
+		makePlanes(panX, panY, b);
+		const auto ref0 = present(a, target16, {});
+		const auto ref1 = present(b, target16, {});
+		const Pair today = sequence(a, b, untrusted, nullptr, 1.0f);
+		t17(!today.applied, "T17.e: no labels must not report the camera applied");
+		const Pair camera = sequence(a, b, untrusted, panLabels, 1.0f);
+		t17(camera.applied, "T17.e: the Camera labels were not applied");
+		const double todayPower = noisePower(today, ref0, ref1), cameraPower = noisePower(camera, ref0, ref1);
+		std::cout << "Beta T17.e noise power (variance of the pan-aligned mean error, 8-bit codes^2): today " << todayPower
+			<< ", camera " << cameraPower << "\n";
+		t17(todayPower > 0.01, "T17.e: today's noise power is only " + std::to_string(todayPower) +
+			" code^2 (floor 0.01): the scene does not exercise the quantisation");
+		t17(cameraPower <= 0.8 * todayPower, "T17.e: camera noise power " + std::to_string(cameraPower) + " is not <= 0.8 x today's " +
+			std::to_string(todayPower));
+		std::cout << "Beta T17.e PASS gradient pan: camera " << cameraPower << " <= 0.8 x today " << todayPower << ", " << executed
+			<< " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17e");
+		pl_tex_destroy(handle, &a.luma);
+		pl_tex_destroy(handle, &a.chroma);
+		pl_tex_destroy(handle, &b.luma);
+		pl_tex_destroy(handle, &b.chroma);
+	}
+	// f: the static scene.
+	{
+		Dejudder::Planes a, b;
+		makePlanes(0, 0, a);
+		makePlanes(0, 0, b);
+		const Pair none = sequence(a, b, trustedZero, nullptr, 1.0f);
+		const Pair camera = sequence(a, b, trustedZero, zeroLabels, 1.0f);
+		t17(camera.applied, "T17.f: the Camera labels were not consumed");
+		const double d0 = maxDifference(none.first, camera.first), d1 = maxDifference(none.second, camera.second);
+		t17(d0 == 0.0 && d1 == 0.0, "T17.f: a static scene changed with the camera (max " + std::to_string((std::max)(d0, d1)) + " codes)");
+		std::cout << "Beta T17.f PASS static scene: camera labels at (0, 0) are byte-identical to no labels, " << executed << " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17f");
+		pl_tex_destroy(handle, &a.luma);
+		pl_tex_destroy(handle, &a.chroma);
+		pl_tex_destroy(handle, &b.luma);
+		pl_tex_destroy(handle, &b.chroma);
+	}
+	pl_tex_destroy(handle, &untrusted);
+	pl_tex_destroy(handle, &trustedZero);
+	pl_tex_destroy(handle, &panLabels);
+	pl_tex_destroy(handle, &zeroLabels);
+	pl_tex_destroy(handle, &trust);
+	pl_tex_destroy(handle, &target8);
+	pl_tex_destroy(handle, &target16);
+	CheckCleanLog(gpu, "T17");
+	std::cout << "Beta T17: 6 cases, " << executed << " checks executed\n";
 }

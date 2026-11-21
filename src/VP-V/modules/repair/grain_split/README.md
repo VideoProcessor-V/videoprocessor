@@ -188,7 +188,7 @@ at the P8 camera model position for camera blocks the accessor lets through, tod
 blocks under the trust floor, P8 absent or late = the uncompensated variant, flagged for "grain: camera late"). It changes
 smoothing parameters only, never the grain layer or the exact re-add. Today's smoothing site (K5-0): `scaling/output/AdaptiveDownscale.cpp`
 MAP_BODY (16x16 blocks, once per source frame). `GrainSplit::kUnitVersion` is not bumped by this refinement (it changes smoothing, not the split law); the variant has
-its own stamp (`GrainCameraRefine::VariantStamp`). Tests: `tests/GrainCameraRefineTests.cpp`. Wiring is K5-2.
+its own stamp (`GrainCameraRefine::VariantStamp`). Tests: `tests/GrainCameraRefineTests.cpp`. Wired at K5-2 (CE lane A): `PrevCentreMirror` is the CPU mirror of the shader's `gcr_prev_centre`; the map pass (`scaling/output/AdaptiveDownscale.cpp` `MapBodyCamera`, built from MAP_BODY) fetches the previous statistic at the camera position only while `camera_use_grain` is on and P8 is on time on the map's own grid (`Module::SetCameraGrain`, the stage's `ApplyCamera` asks the hub: `repair/CameraConsumerInterface.h` query `vpv.camera_consumers.v1`, answered by `repair/CameraConsumerSource.h` in the camera extension). Off: shader text and cache key unchanged. P8 absent, late or on another grid: the uncompensated map and the status line `grain: camera late (uncompensated map, N frames)`; the map's variant is `Module::MapVariantStamp()`.
 
 ## All settings (complete list)
 
