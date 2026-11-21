@@ -61,7 +61,7 @@ public:
 			size_t end = output.find('\n', pos);
 			if (end == std::string::npos) end = output.size();
 			const std::string line = output.substr(pos, end - pos);
-			if (line.rfind("BETA-RAN ", 0) == 0) Logger::WriteMessage((line + "\n").c_str());
+			if (line.rfind("BETA-RAN ", 0) == 0 || line.rfind("Beta T17: ", 0) == 0) Logger::WriteMessage((line + "\n").c_str());
 			pos = end + 1;
 		}
 		const bool wholeChain = output.find("PASS Beta whole chain") != std::string::npos;
