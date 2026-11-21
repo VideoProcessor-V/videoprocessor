@@ -262,12 +262,13 @@ namespace MotionAhead
 		// A diagnostic switch for tests and A/B runs; the environment variable VP_NVOF_TEMPORAL_HINTS=1 turns it on at
 		// construction (no configuration key); Ctrl+I shows the opt-in. Both the scheduled and the on-demand path decide through
 		// HintsApply, so the shown state is the real one.
-		// Interim ruling (coordinator, delegated; owner confirms): "camera hints OFF" (register 115 #40) is read NARROWLY. The
-		// setting is per consumer class: Camera (the camera-model fit, default OFF) and Other (de-judder, everyday viewing and every
-		// other NVOF consumer, default ON: hints off everywhere worsened slow pans, R1 120 px/s 59.94p bias +0.036 -> +0.464 px).
-		// The pair stream is computed once and shared (rule 21), so the rule is one resolution: while the camera fit consumes the
-		// stream (SetCameraConsumes, set by VectorEngine each update) the Camera setting governs the pair, otherwise the Other
-		// setting does. VP_NVOF_TEMPORAL_HINTS=1 turns the Camera setting on (the diagnostic opt-in); the Other setting has no env.
+		// Interim ruling (coordinator, delegated; owner confirms): "camera hints OFF" (register 115 #40). There are two settings:
+		// Camera (the camera-model fit, default OFF) and Other = everyday (default ON: hints off everywhere worsened slow pans, R1
+		// 120 px/s 59.94p bias +0.036 -> +0.464 px). The pair stream is computed ONCE and shared (rule 21), so the hint state is per
+		// STREAM, not per consumer: while the camera fit consumes the stream (SetCameraConsumes, set by VectorEngine each update) the
+		// Camera setting governs ALL pairs, de-judder, interpolation and every reuse consumer included; otherwise the Other setting
+		// does (audit 55ec5b497 MUST 1; Ctrl+I "nvof temporal hints" names the state in force and why). With the camera default OFF
+		// everyday viewing keeps hints ON. VP_NVOF_TEMPORAL_HINTS=1 turns the Camera setting on (the diagnostic opt-in); Other has no env.
 		enum class HintConsumer { Camera, Other };
 		void SetTemporalHints(HintConsumer who, bool on) { (who == HintConsumer::Camera ? hintsCamera : hintsOther).store(on, std::memory_order_release); }
 		bool TemporalHints(HintConsumer who) const { return (who == HintConsumer::Camera ? hintsCamera : hintsOther).load(std::memory_order_acquire); }
