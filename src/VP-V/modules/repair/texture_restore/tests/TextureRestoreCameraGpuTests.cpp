@@ -199,7 +199,7 @@ namespace VideoProcessorTest
 			}
 
 			// The eight frames through one fresh module. `dir` null: no host key and no hub query.
-			Result Scene(pl_tex field, FakeDirectory* dir)
+			Result Scene(pl_tex field, FakeDirectory* dir, bool withHost = true)
 			{
 				Result r;
 				TextureRestore::Module m;
@@ -216,11 +216,15 @@ namespace VideoProcessorTest
 					p.sceneReader = &NoCutReader;   // no frame is a cut or a fade
 					p.field = field;
 					p.fieldScale = 1.0;
-					p.hostId = dir ? &dummyHost : nullptr;
+					p.hostId = (dir && withHost) ? &dummyHost : nullptr;
 					pl_frame out{};
 					Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(tex), p, out), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
 					if (t == kFrames - 1)
+					{
+						const pl_fmt of = out.planes[0].texture->params.format;
+						Assert::IsTrue(of->type == PL_FMT_UNORM && of->component_depth[0] == 16, L"readback assumes r16 unorm");
 						r.out = Download(out.planes[0].texture);
+					}
 					pl_tex_destroy(gpu, &tex);
 				}
 				r.frames = m.CameraFrames();
@@ -280,7 +284,7 @@ namespace VideoProcessorTest
 
 			Assert::IsTrue(dir.consumer.lastKind == VpRepair::CameraConsumerKind::TextureRestore);
 			Assert::IsTrue(dir.consumer.lastSeq == kFirstSequence + kFrames - 1, L"asked for the frame being processed");
-			Assert::IsTrue(dir.lastHost != nullptr);
+			Assert::IsTrue(dir.lastHost == &rig.dummyHost, L"asked under this host's key");
 			Assert::IsTrue(dir.consumer.prepares >= 2, L"asked on the frames that have valid vectors");
 			Assert::IsTrue(cam.frames > 0, L"the camera's vectors were used");
 			Assert::AreEqual(static_cast<unsigned long long>(dir.consumer.prepares), cam.frames, L"every ask was applied");
@@ -365,11 +369,25 @@ namespace VideoProcessorTest
 			FakeDirectory off;
 			off.consumer.answer = VpRepair::CameraConsumerOutcome::Off;
 			const Result r = rig.Scene(rig.untrustedField, &off);
+			Assert::IsTrue(off.asks > 0, L"the directory was asked");
+			Assert::IsTrue(off.consumer.prepares >= 2, L"the consumer was asked on the frames with valid vectors");
+			Assert::IsTrue(off.consumer.lastKind == VpRepair::CameraConsumerKind::TextureRestore);
 			AssertIdentical(today.out, r.out, L"switch off: today's output exactly");
 			Assert::AreEqual(0ull, r.frames);
 			Assert::AreEqual(0ull, r.late, L"off is not late");
 			Assert::IsFalse(r.wanted);
 			Assert::IsFalse(r.lateNow);
+			// No host key: a directory is installed on the hub but the module has no hostId, so it is never asked.
+			FakeDirectory keyless;
+			keyless.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			keyless.consumer.fill = rig.Input(rig.cameraLabels);
+			const Result nokey = rig.Scene(rig.untrustedField, &keyless, false);
+			Assert::AreEqual(0, keyless.asks, L"no host key = no camera ask");
+			Assert::AreEqual(0, keyless.consumer.prepares);
+			Assert::AreEqual(0ull, nokey.late);
+			Assert::AreEqual(0ull, nokey.frames);
+			Assert::IsFalse(nokey.lateNow);
+			AssertIdentical(today.out, nokey.out, L"no host key: today's output exactly");
 			// No field (no valid vectors): the camera only refines vectors the field already has, so it is never asked.
 			FakeDirectory idle;
 			idle.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
