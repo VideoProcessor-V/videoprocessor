@@ -151,7 +151,7 @@ Chain tests:
 - efficiency rebuild (fused passes, shared-memory tile stats)
 - redesign to measure in the A-cleaned domain
 
-## Camera input (CE K6-2, camera_use_texture, default off)
+## Camera input (CE K6-2, camera_use_detail, default off)
 
 With the camera consumer switch on and valid vectors for the frame, the statistics pass (`vec_at`) and the reference pass (`carry`) read the vector through the shared `camera_field_vector` (P8 of the same source frame: Measured, Model, Blend or Hold; Hold = no vector, exactly an untrusted block). The variant shader text is built from the base text by one replacement at first use, so with the switch off the shader text and cache key are byte-identical to today's. The label grid must be the field's own 16 px block grid; a late / missing P8, a mismatching grid or a failed pass runs today's vectors and is counted (`CameraLateFrames`) and shown (`Texture restore: ... camera late (today's vectors)`; the per-consumer `late` count under the camera status). The query is `VpRepair::kCameraConsumerQueryId` (CameraConsumerInterface.h) keyed by `Params::hostId`; the module never fits its own model (rule 21). DetailPulse (the residual stabiliser): camera input waits for a DetailPulse vector-warp site (none exists at base; its history is a ring of energies, not a spatial warp), so K5b residual align (A2) is a recorded design dependency, like K6-3 (TD alignment).
 

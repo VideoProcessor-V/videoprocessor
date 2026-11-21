@@ -141,7 +141,7 @@ namespace TextureRestore
 		// CutFadeJudge::kSoftResetBar, provisional). Off = no soft reset; cuts restart and fades reduce exactly as before.
 		bool softReset = VpDetailRestore::kDefaultCutSoftReset;
 		// CE K6-2: the host key for the camera-consumer query (null = no camera: the field is used as it always was). With the
-		// camera_use_texture switch on, a frame with valid vectors takes the P8 model vector on blocks the camera labels (the
+		// camera_use_detail switch on, a frame with valid vectors takes the P8 model vector on blocks the camera labels (the
 		// shared accessor), else today's vectors; late / failed = today's vectors, counted and shown.
 		const void* hostId = nullptr;
 	};
