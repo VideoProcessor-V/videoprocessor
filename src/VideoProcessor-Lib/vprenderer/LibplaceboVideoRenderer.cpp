@@ -5074,30 +5074,7 @@ struct LibplaceboVideoRenderer::Impl
 	pl_frame entranceOnceExtraFrame{};   // the extra's processed A as drawn (EntranceSegment::OwnedFrame)
 
 	std::vector<BYTE> dvFallbackPixels;
-	// VPV-HOOK M2 P5b-2: the de-judder policy and per-vsync timeline state (VP-V/modules/motion/consumers/DejudderState.h);
-	// one alias per moved member, deleted with its last reader outside the module (module README, alias table).
-	VpMotion::DejudderPolicyState dejudderPolicy;
-	DejudderPolicy::Reason& dejudderReason = dejudderPolicy.dejudderReason;
-	unsigned long long& dejudderReasonChangesNotLogged = dejudderPolicy.dejudderReasonChangesNotLogged;
-	uint32_t& diagLastHoldCode = dejudderPolicy.diagLastHoldCode;
-	bool& dejudderExtrasAllowed = dejudderPolicy.dejudderExtrasAllowed;
-	bool& interpolating = dejudderPolicy.interpolating;
-	float& dejudderEffectiveStrength = dejudderPolicy.dejudderEffectiveStrength;
-	int& dejudderEvenCycle = dejudderPolicy.dejudderEvenCycle;
-	bool& smoothMotionEngine = dejudderPolicy.smoothMotionEngine;
-	double& dejudderSourceHz = dejudderPolicy.dejudderSourceHz;
-	DejudderPolicy::LatencyFloor& dejudderLatencyFloor = dejudderPolicy.dejudderLatencyFloor;
-	double& dejudderCallLatency = dejudderPolicy.dejudderCallLatency;
-	double& dejudderLoggedFloor = dejudderPolicy.dejudderLoggedFloor;
-	uint64_t& dejudderPhaseGeneration = dejudderPolicy.dejudderPhaseGeneration;
-	bool& dejudderPhaseLogPending = dejudderPolicy.dejudderPhaseLogPending;
-	double& dejudderPredictedVsync = dejudderPolicy.dejudderPredictedVsync;
-	uint64_t& dejudderPredictedGeneration = dejudderPolicy.dejudderPredictedGeneration;
-	uint64_t& dejudderPredictedSequence = dejudderPolicy.dejudderPredictedSequence;
-	bool& vpTimelineActive = dejudderPolicy.vpTimelineActive;
-	bool& vpSkipOutput = dejudderPolicy.vpSkipOutput;
-	double& vpOutputPhase = dejudderPolicy.vpOutputPhase;
-	// VPV-HOOK-END
+	#include <VP-V/host/LvrImplDejudderState.h>   // S8 (refs/112 P2 interim): the de-judder policy state + aliases, same place   // VPV-HOOK
 	unsigned long long motionEngineIdleReleasesLogged = 0;
 	unsigned long long dejudderEstimates = 0;
 	unsigned long long dejudderFailures = 0;
@@ -5138,19 +5115,7 @@ struct LibplaceboVideoRenderer::Impl
 	// lands (closed loop on DXGI's statistics, open loop without), the gate budgets per
 	// source period (dejudder_gate period) with the ladder and its hysteresis.
 	// Render-loop thread.
-	// VPV-HOOK M2 P6-4: the state lives in the Presenter (VP-V/modules/output/presentation/   // VPV-HOOK
-	// RenderAheadPolicy.h); one alias per member until P6 rest moves the present clusters.   // VPV-HOOK
-	RenderAhead::Presenter renderAheadPresenter;   // VPV-HOOK
-	RenderAhead::Schedule& renderAheadSchedule = renderAheadPresenter.schedule;   // VPV-HOOK
-	RenderAhead::CostWindow& renderAheadNewFrameCost = renderAheadPresenter.newFrameCost;   // VPV-HOOK
-	RenderAhead::KnownCost& renderAheadExtraCostOwn = renderAheadPresenter.extraCostOwn;   // VPV-HOOK
-	RenderAhead::KnownCost& renderAheadExtraCostExternal = renderAheadPresenter.extraCostExternal;   // VPV-HOOK
-	RenderAhead::KnownCost& renderAheadEstimateCost = renderAheadPresenter.estimateCost;   // VPV-HOOK
-	std::deque<std::pair<unsigned long long, bool>> renderAheadExtraTimerModes;   // timer serial -> de-judder vectors
-	RenderAhead::GateEpoch& renderAheadEpoch = renderAheadPresenter.epoch;   // VPV-HOOK
-	RenderAhead::SustainedLateness& renderAheadDriftLateness = renderAheadPresenter.driftLateness;   // VPV-HOOK
-	RenderAhead::CreditLatch& renderAheadCredit = renderAheadPresenter.credit;   // VPV-HOOK
-	RenderAhead::ChainDepth& renderAheadChainDepth = renderAheadPresenter.chainDepth;   // VPV-HOOK
+	#include <VP-V/host/LvrImplRenderAheadState.h>   // S8 (refs/112 P2 interim): the render-ahead Presenter + first aliases, same place   // VPV-HOOK
 	// PresentationOwner (owner decision 2): the swapchain frames the delay budget counts, written where
 	// the device / VP-owned chain latency is set, read by the queue-hold planner (another thread).
 	std::atomic<int> delaySwapchainFrames{ DelayBudget::kSwapchainFrames };
@@ -5619,33 +5584,7 @@ struct LibplaceboVideoRenderer::Impl
 	// M2 P5a: the vector engine's state (vector demand, producer, look-ahead, validity, invalidation) lives in
 	// VpMotion::VectorEngineState; the aliases keep every reader outside P5a's ranges unchanged. Each alias
 	// is deleted by the package that moves its last reader (VP-V/modules/motion/estimation/HOOKS.md).
-	// VPV-HOOK
-	VpMotion::VectorEngine vectorEngine{ this, &VpMotion::InvalidateHost<Impl> };   // registered for IVectorEngine (vpv.vector_engine.v1) under this host; queue-event invalidations reach RequestMotionInvalidate
-	VectorDemand::Decision& vectorDemand = vectorEngine.vectorDemand;
-	std::atomic<int>& queueAheadCapacity = vectorEngine.queueAheadCapacity;
-	MotionValidity::State& motionValidity = vectorEngine.motionValidity;
-	using MotionShadowField = VpMotion::VectorEngineState::MotionShadowField;
-	VpMotion::MotionSegment<MotionShadowField>& motionSegment = vectorEngine.motionSegment;
-	std::atomic<double>& motionHandoffMaxMs = vectorEngine.motionHandoffMaxMs;
-	std::atomic<double>& motionHandoffTotalMs = vectorEngine.motionHandoffTotalMs;
-	std::atomic<unsigned long long>& motionHandoffCount = vectorEngine.motionHandoffCount;
-	uint64_t& motionInvalidations = vectorEngine.motionInvalidations;
-	// P5a-5: the estimate state (item a; VP-V/modules/motion/estimation/EstimateState.h).
-	VpMotion::EstimateState<QueuedFrame::ConvertedPayload> vectorEstimate{ vectorEngine };
-	pl_tex (&dejudderNextTextures)[2] = vectorEstimate.dejudderNextTextures;
-	std::shared_ptr<const QueuedFrame::ConvertedPayload>& dejudderAheadPayload = vectorEstimate.dejudderAheadPayload;
-	uint64_t& dejudderAheadPayloadSequence = vectorEstimate.dejudderAheadPayloadSequence;
-	pl_tex (&dejudderAheadTextures)[2] = vectorEstimate.dejudderAheadTextures;
-	Dejudder::AheadSchedule& dejudderAhead = vectorEstimate.dejudderAhead;
-	using DejudderUploadLayout = VpMotion::EstimateState<QueuedFrame::ConvertedPayload>::DejudderUploadLayout;
-	DejudderUploadLayout& dejudderLayout = vectorEstimate.dejudderLayout;
-	std::unique_ptr<Dejudder::MotionWarp>& dejudder = vectorEstimate.dejudder;
-	uint64_t& dejudderEstimatedSequence = vectorEstimate.dejudderEstimatedSequence;
-	uint64_t& dejudderEstimatedEpoch = vectorEstimate.dejudderEstimatedEpoch;
-	CComPtr<IDXGIAdapter3>& motionEngineBudgetAdapter = vectorEstimate.motionEngineBudgetAdapter;
-	bool& motionEngineWarmPending = vectorEstimate.motionEngineWarmPending;
-	uint64_t& dejudderLiveFieldFrom = vectorEstimate.dejudderLiveFieldFrom;
-	// VPV-HOOK-END
+	#include <VP-V/host/LvrImplVectorEngineState.h>   // S8 (refs/112 P2 interim): the vector engine + estimate state and aliases, same place   // VPV-HOOK
 	bool sigmaDeltaRanLast = false;                   // the sigma-delta quantiser ran in the last frame's output pass
 	// C10: the debug switches are read once, not per frame.
 	const bool debugPhaseNoVectors = [] { char f[4] = {}; return GetEnvironmentVariableA("VP_DEBUG_PHASE_NOVECTORS", f, sizeof(f)) > 0 && f[0] == '1'; }();

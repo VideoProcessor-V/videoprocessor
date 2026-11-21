@@ -9,6 +9,7 @@ exactly once, at the place named in its header comment.
 | File | Included by | What it carries |
 |---|---|---|
 | `LvrImplMembers.h` | one `// VPV-HOOK` line near the end of the `Impl` struct body | the VP-V member-FUNCTION declarations of `Impl`, moved verbatim (CC slice 12.1); bodies stay in their module `.inl` files |
+| `LvrImplRenderAheadState.h`, `LvrImplDejudderState.h`, `LvrImplVectorEngineState.h` | one `// VPV-HOOK` line each, at the SAME place in the `Impl` body the block stood | the VP-V state members and their alias references, verbatim (CC slice 12.4); same member order, so layout and construction order are unchanged |
 | `LvrClassMembers.h` | one `// VPV-HOOK` line at the end of class `LibplaceboVideoRenderer` (private section, `LibplaceboVideoRenderer.h`) | the VP-V private member-function declarations of Bill's renderer class, moved verbatim (CC slice 12.3) |
 | `LvrHostAccess.inl` | one `// VPV-HOOK` line right after the `Impl` struct | the eleven module `.inl` includes with the out-of-line `Impl` member bodies, same order, same place in the translation unit (CC slice 12.2) |
 
