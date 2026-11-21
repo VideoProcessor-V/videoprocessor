@@ -57,6 +57,14 @@ namespace
 		if (!result) throw std::runtime_error("Beta GPU: " + message);
 	}
 
+	// Evidence line for a fork-only case that ran to its last check (Check throws first on a failure). The Beta host echoes
+	// these lines into the TRX; ids are BetaStage::SigmaDeltaCameraGoldenTests::T17a .. T17f.
+	void BetaRan(const char* id)
+	{
+		std::cout << "BETA-RAN " << id << "\n";
+		std::cout.flush();
+	}
+
 	struct Pixel { int r, g, b; };
 
 	class Gpu
@@ -1344,6 +1352,9 @@ void RunBetaDitherVectorsTests()
 	//   c  Hold labels on the same field: no vector, so the output is exactly the no-labels (no search) output;
 	//   d  sensitivity: a deliberately wrong model (-12, -6) gives a different output from the right one (the labels reach the shader).
 	{
+#ifndef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+		throw std::runtime_error("FORK-ONLY stage built without libplacebo patch 0004");
+#endif
 		const int fw = warp.Field()->params.w, fh = warp.Field()->params.h;
 		int& executed = g_t17Executed;
 		auto t17 = [&](bool ok, const std::string& message) { Check(ok, message); ++executed; };
@@ -1411,21 +1422,25 @@ void RunBetaDitherVectorsTests()
 		difference(none, off, maxDiff, mean);
 		t17(maxDiff == 0, "T17.a: camera weight 0 differs from no labels (max " + std::to_string(maxDiff) + ")");
 		std::cout << "Beta T17.a PASS camera off (weight 0) is byte-identical to no labels, " << executed << " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17a");
 		const auto pan = camera(untrustedField, rightLabels, 1.0f, applied);      // case b
 		t17(applied, "T17.b: the labels were not applied");
 		difference(measured, pan, maxDiff, mean);
 		t17(maxDiff <= 1, "T17.b: the camera carry differs from the measured carry by " + std::to_string(maxDiff) + " codes");
 		std::cout << "Beta T17.b PASS camera carry vs measured carry: max " << maxDiff << ", mean " << mean << ", " << executed << " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17b");
 		const auto hold = camera(untrustedField, holdLabels, 1.0f, applied);       // case c
 		t17(applied, "T17.c: the Hold labels were not consumed");
 		difference(none, hold, maxDiff, mean);
 		t17(maxDiff == 0, "T17.c: Hold labels changed the output (max " + std::to_string(maxDiff) + ")");
 		std::cout << "Beta T17.c PASS Hold labels give no vector: identical to no labels, " << executed << " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17c");
 		const auto wrong = camera(untrustedField, wrongLabels, 1.0f, applied);    // case d
 		t17(applied, "T17.d: the labels were not applied");
 		difference(pan, wrong, maxDiff, mean);
 		t17(maxDiff >= 1, "T17.d: a wrong model gives the same output as the right one: the labels do not reach the shader");
 		std::cout << "Beta T17.d PASS a wrong model differs from the right one: max " << maxDiff << ", mean " << mean << "\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17d");
 		pl_tex_destroy(handle, &untrustedField);
 		pl_tex_destroy(handle, &rightLabels);
 		pl_tex_destroy(handle, &wrongLabels);
@@ -7376,6 +7391,9 @@ void RunBetaSigmaBias()
 //   f  static scene (a trusted zero field, B = A): Camera labels at model (0, 0), prefer off, are byte-identical to no labels.
 void RunBetaSigmaDeltaCameraNoise()
 {
+#ifndef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+	throw std::runtime_error("FORK-ONLY stage built without libplacebo patch 0004");
+#endif
 	Gpu gpu;
 	pl_gpu handle = gpu.GpuHandle();
 	int& executed = g_t17Executed;
@@ -7584,6 +7602,7 @@ void RunBetaSigmaDeltaCameraNoise()
 			std::to_string(todayPower));
 		std::cout << "Beta T17.e PASS gradient pan: camera " << cameraPower << " <= 0.8 x today " << todayPower << ", " << executed
 			<< " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17e");
 		pl_tex_destroy(handle, &a.luma);
 		pl_tex_destroy(handle, &a.chroma);
 		pl_tex_destroy(handle, &b.luma);
@@ -7600,6 +7619,7 @@ void RunBetaSigmaDeltaCameraNoise()
 		const double d0 = maxDifference(none.first, camera.first), d1 = maxDifference(none.second, camera.second);
 		t17(d0 == 0.0 && d1 == 0.0, "T17.f: a static scene changed with the camera (max " + std::to_string((std::max)(d0, d1)) + " codes)");
 		std::cout << "Beta T17.f PASS static scene: camera labels at (0, 0) are byte-identical to no labels, " << executed << " checks so far\n";
+		BetaRan("BetaStage::SigmaDeltaCameraGoldenTests::T17f");
 		pl_tex_destroy(handle, &a.luma);
 		pl_tex_destroy(handle, &a.chroma);
 		pl_tex_destroy(handle, &b.luma);
