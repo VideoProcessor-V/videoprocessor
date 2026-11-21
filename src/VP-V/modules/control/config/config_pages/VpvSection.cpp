@@ -459,10 +459,17 @@ namespace Vpv
 				"<b>Recommended: %1 ms</b> (4 queued frames at 23.976p, the slowest rate, on a %2 Hz display; VP plans with "
 				"the display refresh it measures, so a faster display needs less). Shorter settings still work: the "
 				"look-ahead features fall back to 3 or 2 frames.").arg(recommended, 0, 'f', 0).arg(DelayBudget::kReferenceRefreshHz, 0, 'f', 0);
-			// The default queue profile's delay (the first [queue.*] profile; a literal [queue] in old files).
-			QStringList queues = host.profileSections ? host.profileSections(Q(table.delaySection)) : QStringList();
-			if (queues.isEmpty()) queues << Q(table.delaySection);
-			const QString stored = host.value ? host.value(queues.front(), Q(table.delayKey)).trimmed() : QString();
+			// The default queue profile's delay (prefer exact [queue] if present, else the first [queue.*] profile).
+			const QString delayRoot = Q(table.delaySection);
+			QStringList queues = host.profileSections ? host.profileSections(delayRoot) : QStringList();
+			QString baselineQueue = delayRoot;
+			if (!queues.isEmpty())
+			{
+				baselineQueue = queues.front();
+				for (const QString& q : queues)
+					if (q.compare(delayRoot, Qt::CaseInsensitive) == 0) { baselineQueue = q; break; }
+			}
+			const QString stored = host.value ? host.value(baselineQueue, Q(table.delayKey)).trimmed() : QString();
 			bool ok = false;
 			const double budget = stored.toDouble(&ok);
 			if (!ok || budget <= 0.0)
@@ -478,8 +485,7 @@ namespace Vpv
 					.arg(QString::fromLatin1(DelayBudget::LevelName(p)));
 			}
 			text += QStringLiteral("</table>Assumes a 60 Hz display, 2 swapchain frames, one frame of capture transfer and "
-				"8 ms processing. Until the total-delay budget lands in the renderer, VP still treats this value as "
-				"queue time.");
+				"8 ms processing.");
 			return text;
 		}
 
@@ -550,13 +556,6 @@ namespace Vpv
 					"and 960x720) that are recognised and named in the hold note and log but never re-based. conventional: only the "
 					"sizes re-base may apply. Or a list of ids (hdv_1440x1080, dvcprohd_1280x1080, dvcprohd_960x720, 1920x1080, ...). "
 					"This changes what is named, never what is applied; unknown ids are ignored and shown as a status line." },
-				// fx/dv-frame-quiet (refs/121 decision (i)): decisions on source time, a fixed frame delay behind the picture.
-				{ "source_resolution_frame_bound", "Source resolution: decide on a fixed frame delay (on | off)", "on",
-					"Default on (VP-V path only; the Original pathway never runs the source-resolution monitor). The source "
-					"resolution reading is decided a fixed 8 frames behind the picture (about a third of a second at 24p) and "
-					"its GPU work runs after the frame is submitted, so the same clip gives the same picture every time and "
-					"the work cannot disturb the frame in flight. The switch lands on the next cut, read ahead. Off: the earlier "
-					"mode, where the decision arrives whenever the GPU finishes." },
 			};
 			for (const TextRowSpec& r : kRows)
 				if (std::string(r.key) == key) return &r;
@@ -632,15 +631,24 @@ namespace Vpv
 
 		bool EffectiveOff(const std::shared_ptr<State>& state, const Lock& lock)
 		{
-			std::string v = state->Get(lock.masterKey ? lock.masterKey : "");
-			if (v.empty()) v = lock.fallback ? lock.fallback : "";
-			if (v.empty()) v = TierTable().Default(lock.masterKey ? lock.masterKey : "");
 			const QString offValues = Q(lock.offValues);
-			if (offValues.startsWith(QLatin1Char('!')))   // "!auto": usable only at that value
-				return !SameValue(v, offValues.mid(1).trimmed().toStdString());
-			for (const QString& off : offValues.split(QLatin1Char(','), Qt::SkipEmptyParts))
-				if (SameValue(v, off.trimmed().toStdString())) return true;
-			return false;
+			auto keyIsOff = [&](const std::string& key)
+			{
+				std::string v = state->Get(key);
+				if (v.empty()) v = lock.fallback ? lock.fallback : "";
+				if (v.empty()) v = TierTable().Default(key);
+				if (offValues.startsWith(QLatin1Char('!')))   // "!auto": usable only at that value
+					return !SameValue(v, offValues.mid(1).trimmed().toStdString());
+				for (const QString& off : offValues.split(QLatin1Char(','), Qt::SkipEmptyParts))
+					if (SameValue(v, off.trimmed().toStdString())) return true;
+				return false;
+			};
+			// Pipe-separated keys ("a|b"): off only when EVERY listed master is off (usable when any one is on).
+			const QStringList masters = Q(lock.masterKey).split(QLatin1Char('|'), Qt::SkipEmptyParts);
+			if (masters.isEmpty()) return keyIsOff("");
+			for (const QString& m : masters)
+				if (!keyIsOff(m.trimmed().toStdString())) return false;
+			return true;
 		}
 
 		QList<QWidget*> KeyControls(QWidget* root, const QString& key)
@@ -1003,6 +1011,12 @@ namespace Vpv
 				}
 				}
 			}
+			// Draft card (e.g. repeat_render_reuse): reserved, not wired in renderer, not a live control.
+			if (spec.id && std::string(spec.id) == "draft")
+			{
+				card.body->setEnabled(false);
+				card.body->setToolTip(QStringLiteral("Draft, no effect yet: reserved switch, not yet wired in the renderer."));
+			}
 			// Tier keys: their rows here are the one control of the key (no managed greying or hiding).
 			if (spec.lock.kind == LockKind::Tier) card.body->setProperty("vpvKeyHome", true);
 			if (spec.lock.kind == LockKind::None) return;
@@ -1016,12 +1030,13 @@ namespace Vpv
 				});
 			// A feature's tuning follows its switch as soon as it changes (also through its upstream control).
 			if (spec.lock.kind == LockKind::Feature)
-				for (QWidget* root : { state->host.upstreamRoot, state->root, static_cast<QWidget*>(card.frame) })   // the card is not placed yet
-					if (auto* master = root ? root->findChild<QComboBox*>(QStringLiteral("config.vprenderer.") + Q(spec.lock.masterKey)) : nullptr)
-						QObject::connect(master, qOverload<int>(&QComboBox::currentIndexChanged), card.body, [state, lock](int)
-						{
-							ApplyLock(state, lock);
-						});
+				for (const QString& masterKey : Q(spec.lock.masterKey).split(QLatin1Char('|'), Qt::SkipEmptyParts))
+					for (QWidget* root : { state->host.upstreamRoot, state->root, static_cast<QWidget*>(card.frame) })   // the card is not placed yet
+						if (auto* master = root ? root->findChild<QComboBox*>(QStringLiteral("config.vprenderer.") + masterKey.trimmed()) : nullptr)
+							QObject::connect(master, qOverload<int>(&QComboBox::currentIndexChanged), card.body, [state, lock](int)
+							{
+								ApplyLock(state, lock);
+							});
 			state->refreshers.push_back([state, lock, unit]()
 			{
 				// Custom follows the values: on a profile (re)load both ways (ticked when they differ from the
@@ -1358,11 +1373,12 @@ namespace Vpv
 					{ "input", "Queue page (total delay)", "Queue", nullptr },
 					{ "input", "DV page", "DV", nullptr },
 					{ "motion", "VP Renderer > Motion", "VP Renderer", "Motion" },
-					{ "repair", "VP Renderer > Rendering", "VP Renderer", "Rendering" },
-					{ "scaling", "VP Renderer > Scaling (scaler filters and sharpness)", "VP Renderer", "Scaling" },
-					{ "colour", "VP Renderer > Rendering (tone mapping)", "VP Renderer", "Rendering" },
+					{ "repair", "VP Renderer > Scaling / Quality (Debanding)", "VP Renderer", "Scaling / Quality" },
+					{ "scaling", "VP Renderer > Scaling / Quality (scaler filters and sharpness)", "VP Renderer", "Scaling / Quality" },
+					{ "colour", "VP Renderer > Tone Mapping", "VP Renderer", "Tone Mapping" },
 					{ "colour", "VP Renderer > Color / Output", "VP Renderer", "Color / Output" },
-					{ "output", "VP Renderer > Rendering (bit depth, libplacebo dither)", "VP Renderer", "Rendering" },
+					{ "output", "VP Renderer > Scaling / Quality (libplacebo dither)", "VP Renderer", "Scaling / Quality" },
+					{ "output", "VP Renderer > Color / Output (display bit depth)", "VP Renderer", "Color / Output" },
 				};
 				QStringList links;
 				for (const Link& l : kLinks)
@@ -1392,9 +1408,9 @@ namespace Vpv
 				for (const UnitCard& extra : state->host.unitCards(unitId))
 				{
 					if (!extra.body) continue;
-					CardBox card = MakeCard(ObjectName(unitId + QStringLiteral(".card.") + extra.id), extra.title, extra.help, false);
+					CardBox card = MakeCard(ObjectName(unitId + QStringLiteral(".card.") + extra.id), extra.title, extra.help, extra.advanced);
 					card.Add(extra.body);
-					layout->addWidget(card.frame);
+					(extra.advanced ? advanced : layout)->addWidget(card.frame);
 				}
 			// Pages of their own that the Config page host registered under this unit (e.g. Calibration
 			// under Output): one button each opens the page.

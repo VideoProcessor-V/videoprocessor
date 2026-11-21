@@ -684,7 +684,8 @@ namespace
 		QCoreApplication::processEvents();
 		require(picker->currentIndex() == 0, "the VP-V picker follows the Rendering list");
 		// A tier write reloads the upstream rows (no stale values next to the tier).
-		control<QSlider>(window, Vpv::ObjectName("repair.tier"))->setValue(3);
+		// Repair Upper is planned (owner Q6 / GEM-057); Mid (2) switches VP deband on.
+		control<QSlider>(window, Vpv::ObjectName("repair.tier"))->setValue(2);
 		QCoreApplication::processEvents();
 		require(control<QComboBox>(window, QStringLiteral("config.vprenderer.deband_vp"))->currentData().toString() == QStringLiteral("on"),
 			"the Rendering control shows the value the tier wrote");
@@ -1936,6 +1937,170 @@ namespace
 		auto* combo = window.findChild<QComboBox*>(QStringLiteral("config.vprenderer.intent_black"));
 		require(combo != nullptr && combo->findData(QString()) == 0, "intent_black keeps empty inherited item at index 0");
 	}
+
+	// CB W4-2 (config-placement-fixes: GEM-038, 039, 047, 048, 051, 052, 053, 055, 056, 057, 061, 223).
+	void testConfigPlacementFixes()
+	{
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir,
+			"[general]\nfullscreen: false\n"
+			"[vprenderer]\nsdr_target_nits: 100\n"
+			"[vprenderer.Cinema]\nquality: high\n"
+			"[queue.Cinema]\ntarget_latency_ms: 150\n"
+			"[queue]\ntarget_latency_ms: 250\n");
+		ConfigEditorWindow window(path, 0, true);
+		window.show();
+		QCoreApplication::processEvents();
+
+		// GEM-047 & GEM-051: toneCurves is NOT in allRaw; allRawGroup auto-hides once repeat_render_reuse is placed.
+		auto* allRawContent = window.findChild<QWidget*>(QStringLiteral("rendererSection.allRaw.content"));
+		auto* toneCurves = window.findChild<QWidget*>(QStringLiteral("rendererSection.toneCurves"));
+		require(toneCurves != nullptr, "Bill's toneCurves section exists");
+		require(!allRawContent || !allRawContent->isAncestorOf(toneCurves),
+			"toneCurves is NOT swept into All raw settings (expert)");
+		auto* allRawGroup = window.findChild<QWidget*>(QStringLiteral("rendererSection.allRawGroup"));
+		require(allRawGroup && allRawGroup->isHidden(),
+			"allRawGroup auto-hides once repeat_render_reuse is placed");
+		auto* draftBody = control<QWidget>(window, Vpv::ObjectName("output.card.draft.body"));
+		auto* reuse = control<QComboBox>(window, QStringLiteral("config.vprenderer.repeat_render_reuse"));
+		require(draftBody->isAncestorOf(reuse) && !draftBody->isEnabled() &&
+			draftBody->toolTip().contains(QStringLiteral("Draft, no effect yet")),
+			"repeat_render_reuse is placed under Output > Advanced > Draft (disabled, not a live control)");
+
+		// GEM-048 + 223: click every <a href> link in vpv.<unit>.more and verify target page/tab.
+		const QRegularExpression hrefRe(QStringLiteral("href=\"([^\"]+)\""));
+		int linkClicks = 0;
+		for (const char* unit : { "input", "motion", "repair", "scaling", "colour", "output" })
+		{
+			auto* more = window.findChild<QLabel*>(Vpv::ObjectName(QString::fromLatin1(unit) + QStringLiteral(".more")));
+			if (!more) continue;
+			auto it = hrefRe.globalMatch(more->text());
+			while (it.hasNext())
+			{
+				const QString target = it.next().captured(1);
+				const QString wantNav = target.section(QLatin1Char('|'), 0, 0);
+				const QString wantTab = target.section(QLatin1Char('|'), 1, 1);
+				QMetaObject::invokeMethod(more, "linkActivated", Qt::DirectConnection, Q_ARG(QString, target));
+				QCoreApplication::processEvents();
+				if (!wantTab.isEmpty())
+				{
+					auto* tabs = window.findChild<QTabBar*>(QStringLiteral("settingsSectionTabs"));
+					require(tabs != nullptr && tabs->currentIndex() >= 0 &&
+						tabs->tabText(tabs->currentIndex()) == wantTab,
+						("more link did not open tab " + wantTab.toStdString() + " for unit " + unit).c_str());
+				}
+				else
+				{
+					auto* sidebar = window.findChild<QWidget*>(QStringLiteral("sidebar"));
+					bool checked = false;
+					if (sidebar)
+						for (QAbstractButton* b : sidebar->findChildren<QAbstractButton*>())
+							if (b->text() == wantNav && b->isChecked()) { checked = true; break; }
+					require(checked, ("more link did not select sidebar page " + wantNav.toStdString()).c_str());
+				}
+				++linkClicks;
+			}
+		}
+		require(linkClicks >= 9, "all cross-page more links exercised");
+
+		// GEM-052: optical_flow_on_demand is a live QComboBox under Motion > Advanced > De-judder shaping.
+		auto* shapingBody = control<QWidget>(window, Vpv::ObjectName("motion.card.shaping.body"));
+		auto* ofod = control<QComboBox>(window, Vpv::ObjectName("motion.optical_flow_on_demand"));
+		require(shapingBody->isAncestorOf(ofod) && ofod->isEnabled(),
+			"optical_flow_on_demand is a live QComboBox under Motion > Advanced > De-judder shaping");
+		require(ofod->findData(QStringLiteral("auto")) >= 0 &&
+			ofod->findData(QStringLiteral("on")) >= 0 &&
+			ofod->findData(QStringLiteral("off")) >= 0,
+			"optical_flow_on_demand exposes auto/on/off");
+
+		// GEM-053: source_resolution_frame_bound is a QComboBox under Scaling > Advanced > Re-base timing.
+		auto* rebaseTimingBody = control<QWidget>(window, Vpv::ObjectName("scaling.card.rebase_timing.body"));
+		auto* frameBound = control<QComboBox>(window, Vpv::ObjectName("scaling.source_resolution_frame_bound"));
+		require(rebaseTimingBody->isAncestorOf(frameBound) &&
+			frameBound->findData(QStringLiteral("on")) >= 0 &&
+			frameBound->findData(QStringLiteral("off")) >= 0,
+			"source_resolution_frame_bound is a QComboBox (on/off) under Scaling > Advanced > Re-base timing");
+		require(!window.findChild<QLineEdit*>(Vpv::ObjectName("input.source_resolution_frame_bound")),
+			"source_resolution_frame_bound is no longer a QLineEdit under Input");
+
+		// GEM-039 + 055: chroma_upscale_vp is disabled under Scaling > Advanced (planned).
+		auto* scalingAdv = control<QWidget>(window, Vpv::ObjectName("scaling.advanced"));
+		auto* chromaPlanned = control<QWidget>(window, Vpv::ObjectName("scaling.card.chroma_planned.body"));
+		auto* chromaVp = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.chroma_upscale_vp"));
+		require(scalingAdv->isAncestorOf(chromaPlanned) && chromaPlanned->isAncestorOf(chromaVp) && !chromaVp->isEnabled(),
+			"chroma_upscale_vp is disabled under Scaling > Advanced (planned)");
+
+		// GEM-056: intent_black lives under Dynamic Drive, not Input > Readouts.
+		auto* driveBlack = control<QWidget>(window, Vpv::ObjectName("drive.card.black_protection.body"));
+		auto* intentBlack = control<QComboBox>(window, QStringLiteral("config.vprenderer.intent_black"));
+		require(driveBlack->isAncestorOf(intentBlack),
+			"intent_black moved to Dynamic Drive > Advanced > Black protection");
+
+		// GEM-038: stale wording removed and DelaySummary prefers exact [queue] (250 ms) over [queue.Cinema] (150 ms).
+		auto* lookaheadNote = control<QLabel>(window, QStringLiteral("config.queue.target_lookahead_note"));
+		require(!lookaheadNote->text().contains(QStringLiteral("at least 5 frames")),
+			"stale 'at least 5 frames' wording removed");
+		auto* delayLabel = control<QLabel>(window, Vpv::ObjectName("input.delay"));
+		require(!delayLabel->text().contains(QStringLiteral("Until the total-delay budget lands")),
+			"stale 'Until the total-delay budget lands' wording removed");
+		require(delayLabel->text().contains(QStringLiteral("250 ms")),
+			"DelaySummary prefers exact [queue] (250 ms) over [queue.Cinema] (150 ms)");
+
+		// GEM-061: upscale_light reunited with downscale_light on Scaling > Chroma, duplicate hidden,
+		// downscale_light tooltip fixed, and cut_soft_reset locked on detail_pulse_stabilise|texture_restore.
+		auto* chromaCard = control<QWidget>(window, Vpv::ObjectName("scaling.card.chroma.body"));
+		auto* downLight = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.downscale_light"));
+		auto* upLight = control<QComboBox>(window, QStringLiteral("config.vprenderer.scaling.upscale_light"));
+		require(chromaCard->isAncestorOf(downLight) && chromaCard->isAncestorOf(upLight),
+			"upscale_light sits beside downscale_light in Scaling > Chroma and scaling light");
+		require(!downLight->toolTip().contains(QStringLiteral("Upscaled frames always use linear light")),
+			"downscale_light tooltip no longer falsely claims upscaled frames always use linear light");
+		auto* dupUpLight = window.findChild<QWidget*>(QStringLiteral("config.vprenderer.upscale_light"));
+		require(!dupUpLight || !RowShown(dupUpLight),
+			"Bill-section duplicate upscale_light row is hidden in VP-V pathway");
+
+		auto* softResetBody = control<QWidget>(window, Vpv::ObjectName("repair.card.scene_events.body"));
+		auto* detailPulse = control<QComboBox>(window, QStringLiteral("config.vprenderer.detail_pulse_stabilise"));
+		auto* textureRestore = control<QComboBox>(window, QStringLiteral("config.vprenderer.texture_restore"));
+		require(!softResetBody->isEnabled(),
+			"cut_soft_reset is disabled while both detail_pulse_stabilise and texture_restore are off");
+		control<QCheckBox>(window, Vpv::ObjectName("repair.card.tier_keys.custom"))->setChecked(true);
+		QCoreApplication::processEvents();
+		detailPulse->setCurrentIndex(detailPulse->findData(QStringLiteral("on")));
+		QCoreApplication::processEvents();
+		require(softResetBody->isEnabled(),
+			"cut_soft_reset unlocks when detail_pulse_stabilise is turned on");
+		detailPulse->setCurrentIndex(detailPulse->findData(QStringLiteral("off")));
+		QCoreApplication::processEvents();
+		require(!softResetBody->isEnabled(),
+			"cut_soft_reset greys again when both are off");
+		textureRestore->setCurrentIndex(textureRestore->findData(QStringLiteral("statistical")));
+		QCoreApplication::processEvents();
+		require(softResetBody->isEnabled(),
+			"cut_soft_reset unlocks when texture_restore is turned on");
+		textureRestore->setCurrentIndex(textureRestore->findData(QStringLiteral("off")));
+		QCoreApplication::processEvents();
+
+		// GEM-057: non-planned distinct tier steps stick without bouncing (and Repair Upper is planned).
+		for (const Vpv::Unit& u : Vpv::TierTable().units)
+		{
+			if (!u.Tiered()) continue;
+			auto* slider = control<QSlider>(window, Vpv::ObjectName(QString::fromLatin1(u.id) + QStringLiteral(".tier")));
+			for (int step = 0; step < static_cast<int>(u.presets.size()); ++step)
+			{
+				// Skip steps intentionally identical to an earlier step (Repair Low == Classic until Low differs, owner Q6).
+				bool dupOfEarlier = false;
+				for (int prev = 0; prev < step; ++prev)
+					if (Vpv::SamePresetValues(u.presets[static_cast<size_t>(prev)], u.presets[static_cast<size_t>(step)]))
+						dupOfEarlier = true;
+				if (dupOfEarlier) continue;
+				slider->setValue(step);
+				QCoreApplication::processEvents();
+				require(slider->value() == step,
+					(std::string("non-planned tier step did not stick: ") + u.id + " step " + std::to_string(step)).c_str());
+			}
+		}
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -1973,5 +2138,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: the moved refresh-key migration rewrites the NTSC band keys", testRefreshKeyMigrationMoved);
 	failures += run("VP-V: motion engine off greys the de-judder amount and hiccup repair (batch B)", testMotionEngineOffGreysDejudderAndHiccup);
 	failures += run("VP-V: profile defaults parity across Fields, SchemaKeys, RenderingDefaults and TierTable", testProfileDefaultsParity);
+	failures += run("VP-V: config placement, links, planned tiers and feature locks (CB W4-2)", testConfigPlacementFixes);
 	return failures;
 }
