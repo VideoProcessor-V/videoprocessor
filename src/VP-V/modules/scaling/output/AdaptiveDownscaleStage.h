@@ -162,6 +162,8 @@ namespace AdaptiveDownscaleStage
 		// bitrate-quality weights stand in VISIBLY: the "product.adaptive_downscale" decision is engaged and StatusLines() carries its line.
 		const TdProducts::ReadResult& TemporalDetailRead() const { return tdRead; }
 		FallbackCatalog::Decision TemporalDetailFallback() const { return tdRead.fallback; }
+		// Test-only: the camera answer ApplyCamera last stored for the module.
+		const AdaptiveDownscale::CameraGrain& CameraGrainForTest() const { return cameraGrain; }
 
 	private:
 		AdaptiveDownscale::Module& module;

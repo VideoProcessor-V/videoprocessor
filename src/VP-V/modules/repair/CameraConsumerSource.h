@@ -88,6 +88,13 @@ namespace CameraLink
 			if (link)
 			{
 				record = link->OnTimeRecord(sourceSeq, OnTimeCheck::Full, miss);
+				// An invalid record (the fit did not hold) is never used and LabelsFor is never asked for it: counted, shown as the
+				// stale cause ("stale at use"), never silent.
+				if (record && !record->valid)
+				{
+					record.reset();
+					miss = OnTimeMiss::Stale;
+				}
 				// Audit S5: the record's pair must start where the consumer's field starts, else its model vector spans another
 				// interval than the field it replaces (a drop / repeat): refused, counted as not the pair.
 				if (record && pairFrom != 0 && record->pairFrom != pairFrom)
