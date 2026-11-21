@@ -238,6 +238,39 @@ namespace VideoProcessorTest
 				return r;
 			}
 
+			// The eight frames, then the last frame again with the same sequence (a repeat). Returns the asks before and after the repeat.
+			void RepeatAfterScene(pl_tex field, FakeDirectory* dir, int& before, int& after, unsigned long long& framesBefore,
+				unsigned long long& framesAfter)
+			{
+				TextureRestore::Module m;
+				HubGuard guard(dir);
+				for (int t = 0; t < kFrames + 1; ++t)
+				{
+					const int idx = t < kFrames ? t : kFrames - 1;   // the extra pass repeats the last frame and sequence
+					if (t == kFrames)
+					{
+						before = dir->consumer.prepares;
+						framesBefore = m.CameraFrames();
+					}
+					pl_tex tex = Upload(frames[idx]);
+					TextureRestore::Params p;
+					p.colorDepth = 10;
+					p.sourceHz = 24.0;
+					p.bitrateQuality = 1.0;
+					p.sequence = kFirstSequence + idx;
+					p.sceneReader = &NoCutReader;
+					p.field = field;
+					p.fieldScale = 1.0;
+					p.hostId = &dummyHost;
+					pl_frame out{};
+					Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(tex), p, out), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
+					pl_tex_destroy(gpu, &tex);
+				}
+				after = dir->consumer.prepares;
+				framesAfter = m.CameraFrames();
+				m.Release(gpu);
+			}
+
 			VpRepair::CameraConsumerInput Input(pl_tex labels, int gridW = kGw, int gridH = kGh) const
 			{
 				VpRepair::CameraConsumerInput in;
@@ -271,6 +304,24 @@ namespace VideoProcessorTest
 	TEST_CLASS(TextureRestoreCameraGpuTests)
 	{
 	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ARepeatedSequenceNeverAsksTheCamera)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ARepeatedSequenceNeverAsksTheCamera)
+		{
+			Rig rig;
+			rig.Start();
+			FakeDirectory dir;
+			dir.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			dir.consumer.fill = rig.Input(rig.cameraLabels);
+			int before = 0, after = 0;
+			unsigned long long framesBefore = 0, framesAfter = 0;
+			rig.RepeatAfterScene(rig.untrustedField, &dir, before, after, framesBefore, framesAfter);
+			Assert::IsTrue(before >= 2, L"the new frames asked");
+			Assert::AreEqual(before, after, L"a repeated sequence does not ask the camera again");
+			Assert::AreEqual(framesBefore, framesAfter, L"a repeat adds no camera frame");
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(CameraLabelsGiveAnUntrustedPanTheMeasuredPansResult)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
