@@ -134,6 +134,7 @@ static double g_dt[4] = { -1, -1, -1, -1 };
 // Static-camera hypothesis overrides (tuning): minShare, margin, ringFraction. Negative = Config default.
 static double g_sc[3] = { -1, -1, -1 };
 static bool g_static = false;
+static double g_quantum = 0;   // W1: PairInput::quantumPx (the NVOF vector quantum in source px; 0 = none, the pre-R2 behaviour)
 
 static Config MakeConfig(bool phase1, bool twoLayer = false, bool dynTexture = false)
 {
@@ -169,6 +170,7 @@ static CameraMotion FitPair(Fitter& fit, const Reduced& F, const Reduced* B, con
 	if (B) { in.bwdX = B->x.data(); in.bwdY = B->y.data(); in.bwdTrust = B->t.data(); }
 	in.pairSeconds = 1.0 / g.fps;
 	in.seq = t; in.pairFrom = t - 1; in.pairTo = t;
+	in.quantumPx = g_quantum;
 	return fit.Fit(in);
 }
 
@@ -216,6 +218,7 @@ static bool Parse(int argc, char** argv, Args& a)
 		else if (s == "--two-layer") a.twoLayer = true;
 		else if (s == "--dyn-texture") a.dynTexture = true;
 		else if (s == "--static-camera") g_static = true;
+		else if (s == "--quantum") g_quantum = atof(next());
 		else if (s == "--sc-share") g_sc[0] = atof(next());
 		else if (s == "--sc-margin") g_sc[1] = atof(next());
 		else if (s == "--sc-ring") g_sc[2] = atof(next());

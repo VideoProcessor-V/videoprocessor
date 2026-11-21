@@ -121,6 +121,7 @@ def main():
     ap.add_argument('--real-frames', type=int, default=72)
     ap.add_argument('--tl-args', default='', help='extra camera_eval flags for the two-layer configuration, e.g. "--tl-floor 0.5 --tl-veto 0.3"')
     ap.add_argument('--all-args', default='', help='extra camera_eval flags for BOTH configurations, e.g. "--dyn-texture" (dynamic-texture detector on)')
+    ap.add_argument('--nvof-quantum', type=float, default=0.0, help='camfix R2: PairInput.quantumPx (source px) for the nvof sources only; 0 = off. Needs a camera_eval built from R2 code')
     ap.add_argument('--match', action='store_true')
     ap.add_argument('--match-count', type=int, default=40)
     ap.add_argument('--match-clips', default='crowd,tos,sol,boat')
@@ -161,7 +162,8 @@ def main():
             synth[(tag, n)] = score_synth.score(os.path.join(synth_root, n), os.path.join(sd, n + '.camf'))
         for seq, src, d, w, h, fps in jobs:
             run([exe, 'fit', '--vec', d, '--frames', str(a.real_frames), '--w', str(w), '--h', str(h), '--fps', str(fps),
-                 '--out', os.path.join(rd, '%s_%s.camf' % (seq, src)), '--csv', os.path.join(rd, '%s_%s.csv' % (seq, src))] + flags)
+                 '--out', os.path.join(rd, '%s_%s.camf' % (seq, src)), '--csv', os.path.join(rd, '%s_%s.csv' % (seq, src))] + flags
+                + (['--quantum', str(a.nvof_quantum)] if (src == 'nvof' and a.nvof_quantum > 0) else []))
         fit_us[tag] = fit_times(rd)
         print('fitted', tag, flush=True)
     for tag, _ in CONFIGS:   # truth pinned to the default-configuration master fits for both columns
