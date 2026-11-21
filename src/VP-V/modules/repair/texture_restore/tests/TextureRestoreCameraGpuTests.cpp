@@ -98,7 +98,7 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			pl_gpu gpu = nullptr;
 			pl_dispatch dispatch = nullptr;
-			pl_tex trustedField = nullptr, untrustedField = nullptr, cameraLabels = nullptr, holdLabels = nullptr;
+			pl_tex trustedField = nullptr, untrustedField = nullptr, cameraLabels = nullptr, holdLabels = nullptr, otherModelLabels = nullptr;
 			std::vector<std::vector<int>> frames;   // the eight source frames, 10-bit codes
 			int dummyHost = 0;
 
@@ -111,6 +111,7 @@ namespace VideoProcessorTest
 					pl_tex_destroy(gpu, &untrustedField);
 					pl_tex_destroy(gpu, &cameraLabels);
 					pl_tex_destroy(gpu, &holdLabels);
+					pl_tex_destroy(gpu, &otherModelLabels);
 					pl_dispatch_destroy(&dispatch);
 				}
 			}
@@ -154,18 +155,20 @@ namespace VideoProcessorTest
 						for (int x = 0; x < kW; ++x)
 							frames[t][static_cast<size_t>(y) * kW + x] = static_cast<int>(std::lround(
 								big[static_cast<size_t>(y) * bigW + (x + kPan * (kFrames - 1 - t))] + grain(rng)));
-				std::vector<float> trusted, untrusted, cam, hold;
+				std::vector<float> trusted, untrusted, cam, hold, other;
 				for (int i = 0; i < kGw * kGh; ++i)
 				{
 					trusted.insert(trusted.end(), { static_cast<float>(kPan), 0.0f, 1.0f, 0.0f });
 					untrusted.insert(untrusted.end(), { 0.0f, 0.0f, 0.0f, 0.0f });
 					cam.insert(cam.end(), { static_cast<float>(kPan), 0.0f, 0.0f, 1.0f });
 					hold.insert(hold.end(), { static_cast<float>(kPan), 0.0f, 0.0f, 3.0f });
+					other.insert(other.end(), { 0.0f, 0.0f, 0.0f, 1.0f });   // Camera blocks whose model vector disagrees with the measured pan
 				}
 				trustedField = Rgba32f(trusted);
 				untrustedField = Rgba32f(untrusted);
 				cameraLabels = Rgba32f(cam);
 				holdLabels = Rgba32f(hold);
+				otherModelLabels = Rgba32f(other);
 			}
 
 			pl_frame FrameOf(pl_tex tex) const
@@ -456,6 +459,15 @@ namespace VideoProcessorTest
 				const Result r = rig.Scene(rig.trustedField, &dir);
 				Assert::IsTrue(r.frames > 0);
 				AssertIdentical(measured.out, r.out, L"a trusted block keeps its measured vector (prefer off)");
+			}
+			{
+				// The same with Camera labels (code 1, residual 0) whose model vector (0, 0) disagrees with the measured pan.
+				FakeDirectory dir;
+				dir.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+				dir.consumer.fill = rig.Input(rig.otherModelLabels);
+				const Result r = rig.Scene(rig.trustedField, &dir);
+				Assert::IsTrue(r.frames > 0);
+				AssertIdentical(measured.out, r.out, L"a trusted block keeps its measured vector against a disagreeing Camera model (prefer off)");
 			}
 		}
 	};

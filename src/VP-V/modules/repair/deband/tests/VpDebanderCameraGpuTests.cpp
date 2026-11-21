@@ -101,7 +101,7 @@ namespace VideoProcessorTest
 			pl_gpu gpu = nullptr;
 			pl_dispatch dispatch = nullptr;
 			pl_tex halfTex = nullptr, texTex = nullptr, untrustedField = nullptr, trustedField = nullptr;
-			pl_tex cameraLabels = nullptr, holdLabels = nullptr;
+			pl_tex cameraLabels = nullptr, holdLabels = nullptr, otherModelLabels = nullptr;
 			std::vector<int> texture;
 			int dummyHost = 0;
 			VpDebander::Params params;
@@ -117,6 +117,7 @@ namespace VideoProcessorTest
 					pl_tex_destroy(gpu, &trustedField);
 					pl_tex_destroy(gpu, &cameraLabels);
 					pl_tex_destroy(gpu, &holdLabels);
+					pl_tex_destroy(gpu, &otherModelLabels);
 					pl_dispatch_destroy(&dispatch);
 				}
 			}
@@ -170,14 +171,16 @@ namespace VideoProcessorTest
 				trustedField = Rgba32f(kGw, kGh, trusted);
 				untrustedField = Rgba32f(kGw, kGh, untrusted);
 				// P8 labels: every block Camera (code 1) with the model vector (64, 0); or every block Hold (code 3).
-				std::vector<float> cam, hold;
+				std::vector<float> cam, hold, other;
 				for (int i = 0; i < kGw * kGh; ++i)
 				{
 					cam.insert(cam.end(), { 64.0f, 0.0f, 0.0f, 1.0f });
 					hold.insert(hold.end(), { 64.0f, 0.0f, 0.0f, 3.0f });
+					other.insert(other.end(), { 0.0f, 0.0f, 0.0f, 1.0f });   // Camera blocks whose model vector disagrees with the measured (64, 0)
 				}
 				cameraLabels = Rgba32f(kGw, kGh, cam);
 				holdLabels = Rgba32f(kGw, kGh, hold);
+				otherModelLabels = Rgba32f(kGw, kGh, other);
 				params.thresholdCodes = VpDebander::Strength(8.0, 10, 1.0, true);
 				params.colorDepth = 10;
 				params.radiusScale = 1080.0 / kH;
@@ -449,6 +452,16 @@ namespace VideoProcessorTest
 				const Result r = rig.Scene(rig.trustedField, &dir);
 				Assert::AreEqual(1ull, r.frames);
 				AssertIdentical(measured.out, r.out, L"a trusted block keeps its measured vector (prefer off)");
+			}
+			// The same with Camera labels (code 1, residual 0) whose model vector (0, 0) differs from the measured (64, 0): the
+			// measured vector must still win with prefer off (a Hold label alone cannot show that).
+			{
+				FakeDirectory dir;
+				dir.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+				dir.consumer.fill = rig.Input(rig.otherModelLabels);
+				const Result r = rig.Scene(rig.trustedField, &dir);
+				Assert::AreEqual(1ull, r.frames);
+				AssertIdentical(measured.out, r.out, L"a trusted block keeps its measured vector against a disagreeing Camera model (prefer off)");
 			}
 		}
 	};
