@@ -70,6 +70,8 @@ namespace VideoProcessorTest
 			pl_gpu gpu = nullptr;
 			pl_tex field = nullptr, trust = nullptr, labels = nullptr;
 			std::vector<pl_rect2df> holds;   // source-pixel rectangles the extras hold still (Geometry::holds)
+			bool cropSet = false;            // a test's own destination rectangle (scaled / offset): the source stays the whole picture
+			pl_rect2df targetCrop{};
 
 			~Harness()
 			{
@@ -124,7 +126,7 @@ namespace VideoProcessorTest
 				DejudderRendered::VectorField pass(fixture.Log(), gpu, true);
 				DejudderRendered::Geometry g;
 				g.sourceCrop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
-				g.targetCrop = g.sourceCrop;
+				g.targetCrop = cropSet ? targetCrop : g.sourceCrop;
 				for (size_t i = 0; i < holds.size() && i < g.holds.size(); ++i)
 					g.holds[i] = holds[i];
 				g.numHolds = static_cast<int>((std::min)(holds.size(), g.holds.size()));
@@ -240,6 +242,44 @@ namespace VideoProcessorTest
 				for (int bx = 0; bx < kBw; ++bx)
 					if (bx != 2 || by != 1)
 						Assert::IsTrue(cam.X(bx, by) == base.X(bx, by) && cam.Y(bx, by) == base.Y(bx, by), L"every other block is today's");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AModelVectorMapsThroughAScaledOrOffsetTargetCropLikeAMeasuredOne)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AModelVectorMapsThroughAScaledOrOffsetTargetCropLikeAMeasuredOne)
+		{
+			// The camera model vector is in source pixels, like a measured one: it must go through the same crop mapping. So an
+			// untrusted Camera block whose model equals the measured (4, 2) gives exactly what a trusted block measuring (4, 2) gives,
+			// whatever the destination rectangle (the whole picture, scaled to half, or offset).
+			const pl_rect2df crops[3] = {
+				{ 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) },
+				{ 0.0f, 0.0f, kW / 2.0f, kH / 2.0f },
+				{ 8.0f, 4.0f, 8.0f + kW, 4.0f + kH } };
+			for (int c = 0; c < 3; ++c)
+			{
+				Harness h;
+				h.Start();
+				h.cropSet = true;
+				h.targetCrop = crops[c];
+				h.SetField(UniformField(), 1.0f);
+				std::vector<Label> labels(static_cast<size_t>(kBw) * kBh);
+				for (Label& x : labels) { x.mx = kVx; x.my = kVy; x.residual = 0.0f; x.code = 1; }
+				h.SetLabels(labels);
+				const Out measured = h.Run(nullptr, true);
+				std::vector<Block> allUntrusted = UniformField();
+				for (Block& b : allUntrusted) b.trusted = false;
+				h.SetField(allUntrusted, 1.0f);
+				const VpRepair::CameraConsumerInput in = h.Input(1.0f, 0);
+				const Out cam = h.Run(&in, true);
+				Assert::IsTrue(cam.applied, L"the camera variant ran under this crop");
+				Assert::IsTrue(std::fabs(measured.X(1, 1)) > 0.01f, L"the crop leaves a moving vector to compare");
+				for (int by = 0; by < kBh; ++by)
+					for (int bx = 0; bx < kBw; ++bx)
+						Assert::IsTrue(std::fabs(cam.X(bx, by) - measured.X(bx, by)) < 0.02f &&
+							std::fabs(cam.Y(bx, by) - measured.Y(bx, by)) < 0.02f,
+							L"the model vector goes through the same crop mapping as a measured one");
+			}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ABlendWeightMixesTheMeasuredAndTheModelVector)
