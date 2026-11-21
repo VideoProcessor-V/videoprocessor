@@ -12,8 +12,8 @@
 // complete-class contexts.
 // Tracked follow-up (CC-2, not a 102b row): each group becomes free functions over Vpv::HostAccess (refs/112 P2 end state)
 // and this fragment shrinks to nothing.
-// Lines moved to this fragment at 12.1: 116 non-blank source lines verbatim (128 deleted from LibplaceboVideoRenderer.cpp
-// with 12 blank lines); 66 carried a VPV-HOOK tag, 15 of them were counted by the Bill hook-LINE metric (lines ending in
+// Lines moved to this fragment at 12.1: 115 non-blank source lines verbatim (ReportRenderErrors() went back: a test pins
+// its declaration in Impl); 65 carried a VPV-HOOK tag, 15 of them were counted by the Bill hook-LINE metric (lines ending in
 // `// VPV-HOOK`). Bill's file gains the one counted include line.
 
 // ---- P10 input/capture (bodies: VP-V/modules/input/capture/CaptureImpl.inl)
@@ -110,7 +110,7 @@
 
 // ---- P4-2 / P4-4 / P4 f core segments (bodies: VP-V/segments/CoreSegments.inl)
 	void OrderFrameSlotHooks();   // VPV-HOOK P4-2: defined in VP-V/segments/CoreSegments.inl
-	void ReportRenderErrors();   // VPV-HOOK P4-4: defined in VP-V/segments/CoreSegments.inl
+	// ReportRenderErrors() stays declared in Impl in Bill's file: EntranceHookTests pins "the declaration stays in Impl".
 	void CollectFrameHooks(pl_frame& baseTarget, pl_frame& renderImage, pl_frame& target, const int width, const int height, bool cadenceRepeat, uint64_t frameGeneration, uint64_t sourceSequence, double captureRateHz, const double nominalSourceRateHz, const VideoState& state, const VideoFrame& videoFrame, const std::shared_ptr<const QueuedFrame::ConvertedPayload>& convertedPayload, HdrPeakAnalysisCrop::TrustedPicture& hdrTrustedPicture, SubtitleCutPasteGeometry& relocatedSubtitle, SubtitleBoxPadding& safeSubtitlePadding, bool subtitleCompositionSucceeded, const pl_hook* submittedNls, const bool lowLatencyQueue, CustomHookChain::TemplateValues& hookTemplates, SigmaDeltaVectors::NextVectorGuard& nextVectorGuard, pl_render_params& frameParams, pl_render_errors& renderErrors, bool& extendedRangeRelabelled, TemporalHistoryPolicy::Decision& temporalEntrance);   // VPV-HOOK P4 f: defined in VP-V/segments/CoreSegments.inl
 	void UpdatePipelineSlots(const RendererSettings& settings);   // VPV-HOOK P4-2: defined in VP-V/segments/CoreSegments.inl
 

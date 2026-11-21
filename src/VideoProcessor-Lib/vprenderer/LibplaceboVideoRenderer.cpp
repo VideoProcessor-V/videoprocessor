@@ -6112,6 +6112,7 @@ struct LibplaceboVideoRenderer::Impl
 		for (size_t i = start; i < frameHooks.size(); ++i)
 			frameSlotHooks.emplace_back(frameHooks[i], slot);
 	}
+	void ReportRenderErrors();   // VPV-HOOK P4-4: defined in VP-V/segments/CoreSegments.inl
 	// WP-12: VP's calibration glue (output.calibration_lut VP stage, patterns, calibration getters).
 	CalibrationLutHost::Adapter calibrationHost;
 	std::vector<const pl_hook*> userFrameHooks;   // the S2 edge: the user's shaders this frame
