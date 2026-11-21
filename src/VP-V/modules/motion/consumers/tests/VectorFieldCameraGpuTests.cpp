@@ -10,8 +10,10 @@
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/modules/repair/CameraConsumerInterface.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace VideoProcessorTest
@@ -67,6 +69,18 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			pl_gpu gpu = nullptr;
 			pl_tex field = nullptr, trust = nullptr, labels = nullptr;
+			std::vector<pl_rect2df> holds;   // source-pixel rectangles the extras hold still (Geometry::holds)
+
+			~Harness()
+			{
+				// the fixture (declared first) is still alive here
+				if (gpu)
+				{
+					pl_tex_destroy(gpu, &field);
+					pl_tex_destroy(gpu, &trust);
+					pl_tex_destroy(gpu, &labels);
+				}
+			}
 
 			void Start()
 			{
@@ -76,6 +90,8 @@ namespace VideoProcessorTest
 
 			void SetField(const std::vector<Block>& blocks, float trustedShare)
 			{
+				pl_tex_destroy(gpu, &field);
+				pl_tex_destroy(gpu, &trust);
 				std::vector<float> f;
 				for (const Block& b : blocks)
 				{
@@ -90,6 +106,7 @@ namespace VideoProcessorTest
 
 			void SetLabels(const std::vector<Label>& l)
 			{
+				pl_tex_destroy(gpu, &labels);
 				std::vector<float> d;
 				for (const Label& x : l)
 				{
@@ -108,6 +125,9 @@ namespace VideoProcessorTest
 				DejudderRendered::Geometry g;
 				g.sourceCrop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
 				g.targetCrop = g.sourceCrop;
+				for (size_t i = 0; i < holds.size() && i < g.holds.size(); ++i)
+					g.holds[i] = holds[i];
+				g.numHolds = static_cast<int>((std::min)(holds.size(), g.holds.size()));
 				pl_tex vectors = nullptr;
 				out.ok = pass.Run(field, trust, kMinShare, kShift, g, kW, kH, vectors, nullptr, nullptr, nullptr, toNext, input);
 				out.error = pass.Error();
@@ -157,8 +177,6 @@ namespace VideoProcessorTest
 			for (Label& x : l) { x.mx = mx; x.my = my; x.residual = 0.0f; x.code = 1; }
 			return l;
 		}
-
-		const wchar_t* const kNear = L"vector differs";
 
 		void AssertSame(const Out& a, const Out& b, const wchar_t* what)
 		{
@@ -325,6 +343,35 @@ namespace VideoProcessorTest
 			Assert::IsFalse(b.applied);
 			AssertSame(base, a, L"a grid that is not the field's: today's vectors");
 			AssertSame(base, b, L"a grid that is not the field's: today's vectors");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AHeldRectangleStaysHeldUnderTheCamera)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AHeldRectangleStaysHeldUnderTheCamera)
+		{
+			// The extras' held rectangles (a moved subtitle) keep A's picture: their vectors are zero, whatever the camera labels say.
+			Harness h;
+			h.Start();
+			std::vector<Block> blocks = UniformField();
+			blocks[1 * kBw + 2].trusted = false;                       // block (2, 1): untrusted, Camera label inside the hold
+			h.SetField(blocks, 1.0f);
+			std::vector<Label> labels(static_cast<size_t>(kBw) * kBh);
+			labels[1 * kBw + 2] = { -6.0f, 3.0f, 0.0f, 1 };
+			labels[1 * kBw + 1] = { 4.0f, 2.0f, 0.0f, 1 };             // block (1, 1): trusted, an agreeing Camera label inside the hold
+			h.SetLabels(labels);
+			h.holds.push_back(pl_rect2df{ 16.0f, 16.0f, 48.0f, 32.0f });   // blocks (1, 1) and (2, 1)
+			const Out base = h.Run(nullptr, true);
+			const VpRepair::CameraConsumerInput in = h.Input(1.0f, 1);
+			const Out cam = h.Run(&in, true);
+			Assert::IsTrue(cam.applied);
+			Assert::IsTrue(base.X(1, 1) == 0.0f && base.Y(1, 1) == 0.0f, L"today: the held rectangle holds the trusted block");
+			Assert::IsTrue(cam.X(1, 1) == 0.0f && cam.Y(1, 1) == 0.0f, L"camera: the trusted block inside the hold stays held");
+			Assert::IsTrue(cam.X(2, 1) == 0.0f && cam.Y(2, 1) == 0.0f, L"camera: the untrusted Camera block inside the hold stays held");
+			for (int by = 0; by < kBh; ++by)
+				for (int bx = 0; bx < kBw; ++bx)
+					if (!(by == 1 && (bx == 1 || bx == 2)))
+						Assert::IsTrue(cam.X(bx, by) == base.X(bx, by) && cam.Y(bx, by) == base.Y(bx, by), L"outside the hold: the same as without labels");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(NullLabelsAndAZeroWeightAreByteIdenticalToToday)
