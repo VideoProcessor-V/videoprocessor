@@ -14,6 +14,7 @@
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/modules/repair/grain_split/GrainCameraRefine.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
+#include <VP-V/modules/repair/CameraPassFailSeam.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 
 #include <algorithm>
@@ -1137,7 +1138,8 @@ float rs_slope(float y)
 			{ pl_var_float("camera_rel_thr"), &cg.relThr, true },
 			{ pl_var_int("camera_grid_w"), &cg.gridW, true },
 			{ pl_var_int("camera_grid_h"), &cg.gridH, true } };
-		if (!Compute(dispatch, cameraVariant ? "VideoProcessor adaptive downscale: grain map (camera)" : "VideoProcessor adaptive downscale: grain map",
+		if ((cameraVariant && VpRepair::CameraPassFailSeam::Take(VpRepair::CameraPassFailSeam::Site::GrainMap)) ||   // test seam (audit S5)
+			!Compute(dispatch, cameraVariant ? "VideoProcessor adaptive downscale: grain map (camera)" : "VideoProcessor adaptive downscale: grain map",
 			cameraVariant ? MapHeaderCamera().c_str() : nullptr, cameraVariant ? MapBodyCamera().c_str() : MAP_BODY,
 			d, cameraVariant ? 7 : 6, v, cameraVariant ? 15 : 8, (bw + 15) / 16, (bh + 15) / 16))
 		{

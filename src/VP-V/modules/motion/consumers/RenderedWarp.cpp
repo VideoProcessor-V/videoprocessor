@@ -5,6 +5,7 @@
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
+#include <VP-V/modules/repair/CameraPassFailSeam.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -703,7 +704,9 @@ if (b.x < size.x && b.y < size.y) {
 			(cameraOn ? CameraVectorsHeader() : std::string()) + WARP_FUNCTIONS_SOURCE_ONLY;
 		const char* const description = toNext ? "VideoProcessor sigma-delta vectors to the next frame (de-judder field)" :
 			"VideoProcessor sigma-delta vectors from the de-judder field (delta 8 R1)";
-		bool ran = Compute(dispatch, cameraOn ? "VideoProcessor sigma-delta vectors to the next frame (de-judder field, camera)" : description,
+		// Test seam (audit S5, T23(a)): an armed failure makes the camera variant report failed, so the base-text fallback below runs.
+		bool ran = !(cameraOn && VpRepair::CameraPassFailSeam::Take(VpRepair::CameraPassFailSeam::Site::VectorField)) &&
+			Compute(dispatch, cameraOn ? "VideoProcessor sigma-delta vectors to the next frame (de-judder field, camera)" : description,
 			header, cameraOn ? FieldBodyCamera().c_str() : FIELD_BODY, descriptors.data(), static_cast<int>(descriptors.size()), used, n, bw, bh);
 		if (!ran && cameraOn)
 		{

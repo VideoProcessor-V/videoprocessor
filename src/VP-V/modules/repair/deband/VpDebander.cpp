@@ -7,6 +7,7 @@
 #include <VP-V/core/hub/HubQuery.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
 #include <VP-V/modules/repair/CameraConsumerInterface.h>
+#include <VP-V/modules/repair/CameraPassFailSeam.h>
 
 #include <libplacebo/dispatch.h>
 
@@ -704,7 +705,8 @@ if (b.x < size.x && b.y < size.y) {
 			compute.dispatch_size[0] = (w + 15) / 16;
 			compute.dispatch_size[1] = (h + 15) / 16;
 			compute.dispatch_size[2] = 1;
-			if (!pl_dispatch_compute(dispatch, &compute))
+			if ((cameraOn && VpRepair::CameraPassFailSeam::Take(VpRepair::CameraPassFailSeam::Site::Debander)) ||   // test seam (audit S5)
+				!pl_dispatch_compute(dispatch, &compute))
 			{
 				error = "the deband pass failed";
 				++failures;

@@ -4,6 +4,7 @@
 #include <VP-V/core/hub/HubQuery.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
 #include <VP-V/modules/repair/CameraConsumerInterface.h>
+#include <VP-V/modules/repair/CameraPassFailSeam.h>
 
 #include <libplacebo/dispatch.h>
 
@@ -992,7 +993,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				if (cameraOn)
 					for (int i = 0; i < 7; ++i)
 						v[nv++] = cameraVars[i];
-				if (!Pass(dispatch, cameraOn ? "VideoProcessor texture restore: tile statistics (camera)" : "VideoProcessor texture restore: tile statistics",
+				if ((cameraOn && VpRepair::CameraPassFailSeam::Take(VpRepair::CameraPassFailSeam::Site::TextureStats)) ||   // test seam (audit S5)
+					!Pass(dispatch, cameraOn ? "VideoProcessor texture restore: tile statistics (camera)" : "VideoProcessor texture restore: tile statistics",
 					header, STATS_BODY, d, nd, v, nv, tw, th, shmem))
 				{
 					cameraPassFailed();
@@ -1049,7 +1051,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				if (cameraOn)
 					for (int i = 0; i < 7; ++i)
 						v[nv++] = cameraVars[i];
-				if (!Pass(dispatch, cameraOn ? "VideoProcessor texture restore: references and gains (camera)" : "VideoProcessor texture restore: references and gains",
+				if ((cameraOn && VpRepair::CameraPassFailSeam::Take(VpRepair::CameraPassFailSeam::Site::TextureRef)) ||   // test seam (audit S5)
+					!Pass(dispatch, cameraOn ? "VideoProcessor texture restore: references and gains (camera)" : "VideoProcessor texture restore: references and gains",
 					header, REF_BODY, d, nd, v, nv, (tw + 15) / 16, (th + 15) / 16, 0))
 				{
 					cameraPassFailed();
