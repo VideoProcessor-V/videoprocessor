@@ -410,6 +410,23 @@ namespace GrainCameraRefineTestsNs
 			Require(px == 85.0f && py == 71.0f, L"switch off: centre - today's vector");
 		}
 
+		TEST_METHOD(PrevCentreMirrorOffGridBlockKeepsTodaysVector)
+		{
+			const CameraModel::Policy on = GrainPolicy(true);
+			auto rec = Record(0.95, Blocks(16.0, -8.0, CameraModel::Label::Camera));
+			CameraModel::BlendState st;
+			Settle(on, rec.get(), st);
+			const int offGrid[][2] = { { kGw, 4 }, { -1, 4 }, { 5, -1 }, { 5, kGh }, { kGw + 7, kGh + 7 } };
+			for (const auto& b : offGrid)
+			{
+				float px = 0, py = 0;
+				Require(!PrevCentreMirror(on, st, rec.get(), b[0], b[1], 88.0f, 72.0f, 3.0f, 1.0f, px, py), L"off the record's grid: not compensated");
+				Require(px == 85.0f && py == 71.0f, L"off the record's grid: centre - today's vector");
+			}
+			float px = 0, py = 0;
+			Require(PrevCentreMirror(on, st, rec.get(), kGw - 1, kGh - 1, 88.0f, 72.0f, 3.0f, 1.0f, px, py), L"the last in-grid block is compensated");
+		}
+
 		TEST_METHOD(PrevCentreMirrorAgreesWithTheCompensatedChoiceOfFieldVector)
 		{
 			// For every block of a mixed-label record the mirror's flag equals "FieldVector chose Model or Blend", and the
