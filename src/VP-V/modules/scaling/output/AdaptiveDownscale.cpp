@@ -1404,4 +1404,14 @@ float rs_slope(float y)
 		res.rect = p->rect;
 		return res;
 	}
+
+	// Test-only: the map pass texts exactly as the pass uses them (camera = the camera variant body; empty when it did not build).
+	std::string MapBodyTextForTest(bool camera)
+	{
+		return camera ? MapBodyCamera() : std::string(MAP_BODY);
+	}
+	std::string MapHeaderCameraTextForTest()
+	{
+		return MapHeaderCamera();
+	}
 }

@@ -4,6 +4,7 @@
 #include <DebugLog.h>
 #include <VP-V/core/hub/HubQuery.h>
 #include <VP-V/modules/repair/CameraConsumerInterface.h>
+#include <VP-V/modules/repair/CameraLateStatus.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/scaling/output/DownscaleLight.h>
 #include <vprenderer/GrainPreserve.h>
@@ -340,7 +341,7 @@ namespace AdaptiveDownscaleStage
 			lines.push_back("Adaptive downscale: APL not read (" + module.AplCause() + ")");
 		// K5-2: never a silent downgrade. Wanted the camera for the grain map but P8 was not on time: the uncompensated map.
 		if (module.LastCameraGrainState() == AdaptiveDownscale::CameraGrainState::Late)
-			lines.push_back("grain: camera late (uncompensated map, " + std::to_string(module.CameraGrainLateFrames()) + " frames)");
+			lines.push_back(VpRepair::CameraLateStatusText(VpRepair::CameraLateLine::GrainLine, true, module.CameraGrainLateFrames()));
 		const std::string td = TdProducts::StatusLine(TdProducts::Consumer::AdaptiveScaler, tdRead);
 		if (!td.empty())
 			lines.push_back(td);

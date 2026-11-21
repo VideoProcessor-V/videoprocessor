@@ -17,6 +17,7 @@
 #pragma once
 
 #include <VP-V/modules/input/source_analysis/FrameQuiet.h>   // fx/dv-frame-quiet
+#include <VP-V/modules/repair/CameraLateStatus.h>
 
 void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame& target, const pl_frame& image, uint64_t sourceSequence,
 	double captureRateHz, double nominalSourceRateHz, const VideoState& state)
@@ -295,7 +296,7 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 		else
 			snprintf(text, sizeof(text), "VP deband: threshold %.0f codes (deband_vp %s; %.1f-bit content, bitrate quality %.1f%s)",
 				debandThreshold, activeSettings.debandVp.c_str(), bits, quality,
-				debander.CameraLateNow() ? "; camera late, today's vectors" : "");   // no silent fallbacks (K7-3)
+				VpRepair::CameraLateStatusText(VpRepair::CameraLateLine::DebandSuffix, debander.CameraLateNow()).c_str());   // no silent fallbacks (K7-3)
 		debandState = text;
 	}
 	else if (!dvVpDebandSkipped && !debandLogged.empty())
@@ -377,7 +378,7 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 				if (textureRestoreInactive.empty())
 					snprintf(text, sizeof(text), "Texture restore: statistical (cap %.2f%s%s)", p.cap,
 						VpDetailRestore::SoftResetStatusText(p.softReset, textureRestore.SceneSoftResetInactive()),
-						textureRestore.CameraLateNow() ? ", camera late (today's vectors)" : "");   // no silent fallbacks (K6-2)
+						VpRepair::CameraLateStatusText(VpRepair::CameraLateLine::TextureSuffix, textureRestore.CameraLateNow()).c_str());   // no silent fallbacks (K6-2)
 				else
 					snprintf(text, sizeof(text), "Texture restore: inactive (%s)", textureRestoreInactive.c_str());
 				restoreState = text;

@@ -30,6 +30,10 @@
 // untrusted block) it decides per frame. It never starts the matcher.
 namespace VpDebander
 {
+	// Test-only: the hold shader body (base / camera variant, empty = the variant did not build) and the camera header.
+	std::string BodyTextForTest(bool camera);
+	std::string CameraHeaderTextForTest();
+
 	struct Params
 	{
 		// The threshold, in codes of the signal (1023-scale for 10-bit): the

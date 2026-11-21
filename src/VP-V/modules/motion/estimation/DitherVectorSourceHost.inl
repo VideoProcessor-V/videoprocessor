@@ -11,6 +11,7 @@
 
 #include <VP-V/core/hub/HubQuery.h>
 #include <VP-V/modules/repair/CameraConsumerInterface.h>
+#include <VP-V/modules/repair/CameraDitherPrepare.h>
 
 // The sigma-delta's vectors on a frame whose extras do not run: B's first present takes the pair's field at the full vector
 // (previousShift 0), exactly as the extras path builds them (payback of the own search).
@@ -59,22 +60,16 @@ void LibplaceboVideoRenderer::Impl::BuildSigmaDeltaVectorsWithoutExtras(uint64_t
 			// CE K7-2 (camera_use_dither, default off: no directory consumer, no labels, today's call): B's P8 labels, once. The
 			// one camera product (rule 21); an Off / NoRecord / NoLabels / grid mismatch / failed pass runs today's vectors and is
 			// counted under the camera status by the source (NoRecord / NoLabels) or by NotePassFailed (never silent).
-			VpRepair::ICameraConsumer* cameraConsumer = nullptr;
-			VpRepair::CameraConsumerInput cameraLabels;
-			const VpRepair::CameraConsumerInput* cameraIn = nullptr;
-			if (VpRepair::ICameraConsumerDirectory* directory = static_cast<VpRepair::ICameraConsumerDirectory*>(
-					Vpv::Hub::QueryHub(VpRepair::kCameraConsumerQueryId)))
-				cameraConsumer = directory->ConsumersFor(this);
-			if (cameraConsumer &&
-				cameraConsumer->Prepare(VpRepair::CameraConsumerKind::DitherVectors, nextSourceSequence, cameraLabels, sourceSequence) ==
-					VpRepair::CameraConsumerOutcome::Applied)
-				cameraIn = &cameraLabels;
+			VpRepair::CameraConsumerInput cameraLabels;   // the ask's storage (see CameraDitherPrepare.h)
+			const VpRepair::DitherCameraAsk cameraAsk = VpRepair::PrepareDitherCamera(
+				static_cast<VpRepair::ICameraConsumerDirectory*>(Vpv::Hub::QueryHub(VpRepair::kCameraConsumerQueryId)), this,
+				sourceSequence, nextSourceSequence, cameraLabels);
+			const VpRepair::CameraConsumerInput* const cameraIn = cameraAsk.input;
 			// Steps 1-3 read the same matcher outputs (FieldOf's field IS the matcher's live field). A direct read: this file is
 			// motion.estimation's own (the P5c view rule covers readers outside the module), so it holds with or without P5c.
 			const bool fieldRan = dejudderNextVectorField->Run(dejudder->Field(), dejudder->FrameTrust(), dejudder->GetSettings().minTrustedShare, 0.0f,
 				dejudderGeometry, w, h, next, dejudder->SubField(), &matcher, dejudder->Camera(), true, cameraIn);
-			if (cameraIn && !dejudderNextVectorField->CameraApplied())
-				cameraConsumer->NotePassFailed(VpRepair::CameraConsumerKind::DitherVectors);
+			cameraAsk.NoteRun(dejudderNextVectorField->CameraApplied());
 			if (fieldRan && next)
 			{
 				dejudderNextVectors = next;

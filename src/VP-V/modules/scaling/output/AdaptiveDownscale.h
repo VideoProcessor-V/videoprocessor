@@ -56,6 +56,10 @@ namespace LedDrive { class NativeTexReadback; }
 
 namespace AdaptiveDownscale
 {
+	// Test-only: the grain-map pass texts (base / camera variant, empty = variant did not build) and the camera header.
+	std::string MapBodyTextForTest(bool camera);
+	std::string MapHeaderCameraTextForTest();
+
 	struct Settings
 	{
 		float wBase = 1.0f;

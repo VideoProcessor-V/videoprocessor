@@ -742,4 +742,14 @@ if (b.x < size.x && b.y < size.y) {
 		result = frame;
 		return true;
 	}
+
+	// Test-only: the hold shader body (base / camera variant, empty = variant did not build) and the camera header.
+	std::string BodyTextForTest(bool camera)
+	{
+		return camera ? BodyCamera() : std::string(BODY);
+	}
+	std::string CameraHeaderTextForTest()
+	{
+		return CameraHeader();
+	}
 }

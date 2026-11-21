@@ -57,6 +57,10 @@
 //     between tile centres. Chroma untouched. Every frame keeps its own grain: nothing is copied.
 namespace TextureRestore
 {
+	// Test-only: the statistics header and the carry text, base or camera variant.
+	std::string StatsHeaderTextForTest(bool camera);
+	std::string CarryTextForTest(bool camera);
+
 	constexpr double kDefaultCap = 1.5;
 	constexpr double kCapMin = 1.0, kCapMax = 2.0;
 

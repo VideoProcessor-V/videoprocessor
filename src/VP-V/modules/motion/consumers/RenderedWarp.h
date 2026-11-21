@@ -37,6 +37,10 @@
 // warped source) for A/B and as the fallback.
 namespace DejudderRendered
 {
+	// Test-only: the VectorField body (base / camera variant, empty = the variant did not build) and the camera header.
+	std::string FieldBodyTextForTest(bool camera);
+	std::string CameraVectorsHeaderTextForTest();
+
 	struct Geometry
 	{
 		pl_rect2df sourceCrop{};   // source pixels libplacebo maps onto...

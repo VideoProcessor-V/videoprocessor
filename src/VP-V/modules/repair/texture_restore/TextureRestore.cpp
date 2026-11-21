@@ -1093,4 +1093,15 @@ if (p.x < sz.x && p.y < sz.y) {
 		result = frame;
 		return true;
 	}
+
+	// Test-only: the statistics / carry shader header exactly as the passes compose it (camera = camera header + variant text;
+	// empty variant text = it did not build).
+	std::string StatsHeaderTextForTest(bool camera)
+	{
+		return camera ? CameraHeader() + StatsHeaderCamera() : std::string(STATS_HEADER);
+	}
+	std::string CarryTextForTest(bool camera)
+	{
+		return camera ? CameraHeader() + CarryGlslCamera() : std::string(CARRY_GLSL);
+	}
 }

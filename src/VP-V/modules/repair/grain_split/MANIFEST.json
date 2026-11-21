@@ -17,6 +17,8 @@
     "src/VP-V/modules/repair/grain_split/GrainCameraRefine.h",
     "src/VP-V/modules/repair/CameraConsumerInterface.h",
     "src/VP-V/modules/repair/CameraConsumerSource.h",
+    "src/VP-V/modules/repair/CameraLateStatus.h",
+    "src/VP-V/modules/repair/CameraDitherPrepare.h",
     "src/VP-V/modules/repair/grain_split/tests/GrainCameraRefineTests.cpp",
     "src/VP-V/modules/repair/grain_split/GrainSplitGpu.h",
     "src/VP-V/modules/repair/grain_split/GrainSplitGpu.cpp",

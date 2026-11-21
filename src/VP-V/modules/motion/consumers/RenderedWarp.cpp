@@ -762,4 +762,14 @@ if (b.x < size.x && b.y < size.y) {
 		p.lut_type = PL_LUT_UNKNOWN;
 		return p;
 	}
+
+	// Test-only: the VectorField body (base / camera variant, empty = the variant did not build) and the camera header.
+	std::string FieldBodyTextForTest(bool camera)
+	{
+		return camera ? FieldBodyCamera() : std::string(FIELD_BODY);
+	}
+	std::string CameraVectorsHeaderTextForTest()
+	{
+		return CameraVectorsHeader();
+	}
 }
