@@ -152,8 +152,77 @@ def fmt(x, p=2):
     return '-' if x is None else ('%.*f' % (p, x))
 
 
+SIGNALS = ['confidence', 'logit', 'inlierShare', 'precision', 'coverage', 'temporal', 'conditioning', 'engineAgreement', 'inverse', 'ambiguity',
+           'labCamera', 'labObject', 'labOverlay', 'reason']
+
+
+def list_misses(camdir, rows, real_root=DEFAULT_ROOT, floor=0.0):
+    """W0: one dict per confident-wrong pair (region metric, 1 px tier) with its fit signals from the CSV next to the .camf, the
+    p90 error and its threshold, the frame types of t-1 / t (data.json `types`) and whether an I frame is crossed."""
+    import csv
+    cs = {c['id']: c for c in json.load(open(os.path.join(real_root, 'data', 'data.json')))['cases']}
+    out = []
+    for r in rows:
+        if not r['wrong_pairs']:
+            continue
+        cp = os.path.join(camdir, '%s_%s.csv' % (r['seq'], r['src']))
+        crow = list(csv.DictReader(open(cp))) if os.path.isfile(cp) else []
+        types = cs.get(r['seq'], {}).get('types', '')
+        for (t, p90, thr) in r['wrong_pairs']:
+            if p90 <= floor:
+                continue
+            sig = crow[t] if t < len(crow) else {}
+            out.append(dict(seq=r['seq'], src=r['src'], t=t, p90=p90, thr=thr, over15=p90 > NOISE_TIER_PX,
+                            frames=(types[t:t + 2] if types else ''), crossesI=('I' in types[t:t + 2]) if types else None,
+                            **{k: sig.get(k) for k in SIGNALS}))
+    return out
+
+
+def print_misses(ms):
+    print('%-18s %-6s %3s %5s %5s %-3s %-5s %-6s %-6s %-6s %-6s %-6s %-6s %s' % ('seq', 'src', 't', 'p90', 'thr', 'frm', 'conf', 'logit', 'inlSh', 'prec', 'temp', 'ambig', 'cam', 'reason'))
+    for m in ms:
+        f = lambda k: '%.3f' % float(m[k]) if m.get(k) not in (None, '') else '-'
+        print('%-18s %-6s %3d %5.2f %5.2f %-3s %-5s %-6s %-6s %-6s %-6s %-6s %-6s %s' % (m['seq'], m['src'], m['t'], m['p90'], m['thr'], m['frames'], f('confidence'), f('logit'),
+              f('inlierShare'), f('precision'), f('temporal'), f('ambiguity'), f('labCamera'), m.get('reason')))
+
+
+def units(rows):
+    """Current unit (per clip x tier cell) and the PROPOSED unit (per clip, tiers and sources pooled, plus the > 1.5 px misses
+    on master / 1080p). Report only; the gate rule in gate_ladder.py is unchanged."""
+    cur, prop = {}, {}
+    for r in rows:
+        clip, tier = r['seq'].split('_', 1)
+        c = cur.setdefault((clip, tier), [0, 0, 0])
+        c[0] += r['region_judged']; c[1] += r['region_wrong']; c[2] += r['region_wrong15']
+        q = prop.setdefault(clip, dict(j=0, w=0, w15hi=0, us=[]))
+        q['j'] += r['region_judged']; q['w'] += r['region_wrong']
+        if tier in ('master', '1080p'):
+            q['w15hi'] += r['region_wrong15']
+        q['us'].append(r['usable'])
+    return cur, prop
+
+
+def print_units(rows):
+    cur, prop = units(rows)
+    for clip in CLIPS:
+        if clip not in prop:
+            continue
+        q = prop[clip]
+        cells = ['%s=%d/%d' % (t, cur[(clip, t)][1], cur[(clip, t)][0]) for t in TIERS if (clip, t) in cur]
+        failc = sum(1 for t in TIERS if (clip, t) in cur and cur[(clip, t)][0] and cur[(clip, t)][1] / cur[(clip, t)][0] > 0.01)
+        print('%-6s usable %.3f | current unit (clip x tier, miss/judged): %s -> %d cell(s) over 1 %% | proposed unit (per clip): %d/%d = %.3f %s, >1.5px on master/std: %d' % (
+            clip, sum(q['us']) / len(q['us']), ', '.join(cells), failc, q['w'], q['j'], q['w'] / q['j'] if q['j'] else 0.0,
+            'ok' if q['j'] and q['w'] / q['j'] <= 0.01 and q['w15hi'] == 0 else 'FAIL', q['w15hi']))
+
+
 def main():
-    rows, truths = evaluate(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else DEFAULT_ROOT)
+    rows, truths = evaluate(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith('--') else DEFAULT_ROOT)
+    if '--misses' in sys.argv:
+        print_misses(list_misses(sys.argv[1], rows, sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith('--') else DEFAULT_ROOT))
+        return
+    if '--units' in sys.argv:
+        print_units(rows)
+        return
     for c, (n, m, k) in truths.items():
         print('%s: region truth on %d/%d pairs, corner truth on %d' % (c, k, m, n))
     for r in rows:
