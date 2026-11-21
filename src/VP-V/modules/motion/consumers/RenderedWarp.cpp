@@ -4,9 +4,11 @@
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
 
 #include <libplacebo/shaders/custom.h>
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 
@@ -214,6 +216,47 @@ if (b.x < size.x && b.y < size.y) {
     imageStore(dst, b, o);
 }
 )GLSL";
+
+		// CE K7-2 (camera_use_dither): the to-next body with the camera's per-block vector (B's first present, no warp: the picture
+		// moved by the real motion, which the P8 model estimates where the measured block is untrusted or the model is preferred).
+		// Built once from FIELD_BODY by one replacement, so FIELD_BODY, its text and the cache key stay byte-identical while the
+		// camera is off. An empty string = the base text did not match: the caller runs the base (a visible camera late).
+		const std::string& FieldBodyCamera()
+		{
+			static const std::string text = [] {
+				std::string s(FIELD_BODY);
+				s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+				const std::string from =
+					"        if (!held && field_vector(rw_source(p), v)) {\n"
+					"            vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));\n"
+					"            o.xy = rw_moved(p, slope, (1.0 - shift * strength_scale() * block_strength(rw_source(p))) * v);\n"
+					"        }\n";
+				const size_t at = s.find(from);
+				if (at == std::string::npos)
+					return std::string();
+				s.replace(at, from.size(),
+					"        vec2 sp0 = rw_source(p);\n"
+					"        bool mt = field_vector(sp0, v);\n"
+					"        vec2 cv = v;\n"
+					"        int ch = mt ? 0 : 3;\n"
+					"        // A cut (too few trusted blocks) holds the whole frame: the camera never overrides that.\n"
+					"        if (texelFetch(frame_trust, ivec2(0), 0).r >= min_trusted_share)\n"
+					"            ch = camera_field_vector(clamp(ivec2(floor(sp0 / 16.0)), ivec2(0), textureSize(field, 0) - ivec2(1)), mt, v, cv);\n"
+					"        if (!held && ch != 3) {\n"
+					"            vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));\n"
+					"            o.xy = rw_moved(p, slope, (1.0 - shift * strength_scale() * block_strength(sp0)) * cv);\n"
+					"        }\n");
+				return s;
+			}();
+			return text;
+		}
+
+		const std::string& CameraVectorsHeader()
+		{
+			static const std::string header = std::string("#define camera_grid ivec2(camera_grid_w, camera_grid_h)\n") +
+				CameraModel::CameraFieldVectorGlsl();
+			return header;
+		}
 
 		// picture: the cached rendered picture and the warped extra built from
 		// it, rgba32f (2026-10-15: rgba16f resolved ~1/2048 near white, about 11
@@ -546,9 +589,11 @@ if (b.x < size.x && b.y < size.y) {
 	}
 
 	bool VectorField::Run(pl_tex field, pl_tex frameTrust, float minTrustedShare, float shiftStep, const Geometry& g,
-		int w, int h, pl_tex& out, pl_tex subField, const Dejudder::Settings* matcher, pl_tex camera, bool toNext)
+		int w, int h, pl_tex& out, pl_tex subField, const Dejudder::Settings* matcher, pl_tex camera, bool toNext,
+		const VpRepair::CameraConsumerInput* cameraLabels)
 	{
 		out = nullptr;
+		cameraApplied = false;
 		if (!dispatch || !field || !frameTrust || w <= 0 || h <= 0)
 		{
 			error = "no motion field";
@@ -599,7 +644,12 @@ if (b.x < size.x && b.y < size.y) {
 			holds[i][2] = std::max(r.x0, r.x1);
 			holds[i][3] = std::max(r.y0, r.y1);
 		}
-		pl_shader_var used[20];
+		// CE K7-2: the camera labels count only for B's first present (toNext) and only on the field's own block grid (else today's
+		// vectors run and the caller counts a camera late).
+		const bool cameraOn = cameraLabels && toNext && cameraLabels->labels && cameraLabels->gridW == field->params.w &&
+			cameraLabels->gridH == field->params.h && !FieldBodyCamera().empty();
+		const int cameraEnabled = 1;
+		pl_shader_var used[28];
 		int n = 0;
 		used[n++] = { pl_var_vec2("dst_origin"), dstOrigin, true };
 		used[n++] = { pl_var_vec2("src_origin"), srcOrigin, true };
@@ -635,12 +685,37 @@ if (b.x < size.x && b.y < size.y) {
 			Sampled("field", field), Sampled("frame_trust", frameTrust), Storage(vectors) };
 		if (subField) descriptors.push_back(Sampled("sub_field", subField));
 		if (object && camera) descriptors.push_back(Sampled("camera", camera));
+		if (cameraOn)
+		{
+			descriptors.push_back(Sampled("camera_model", cameraLabels->labels));
+			used[n++] = { pl_var_int("camera_enabled"), &cameraEnabled, true };
+			used[n++] = { pl_var_float("camera_weight"), &cameraLabels->weight, true };
+			used[n++] = { pl_var_int("camera_prefer"), &cameraLabels->prefer, true };
+			used[n++] = { pl_var_float("camera_abs_thr"), &cameraLabels->absThr, true };
+			used[n++] = { pl_var_float("camera_rel_thr"), &cameraLabels->relThr, true };
+			used[n++] = { pl_var_int("camera_grid_w"), &cameraLabels->gridW, true };
+			used[n++] = { pl_var_int("camera_grid_h"), &cameraLabels->gridH, true };
+		}
 		const std::string header = std::string(toNext ? "#define TO_NEXT 1\n" : "") + OcclusionMask::NlsMapGlsl() +
 			Dejudder::WarpHeader(fieldSettings, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
-			WARP_FUNCTIONS_SOURCE_ONLY;
-		if (!Compute(dispatch, toNext ? "VideoProcessor sigma-delta vectors to the next frame (de-judder field)" :
-			"VideoProcessor sigma-delta vectors from the de-judder field (delta 8 R1)", header,
-			FIELD_BODY, descriptors.data(), static_cast<int>(descriptors.size()), used, n, bw, bh))
+			(cameraOn ? CameraVectorsHeader() : std::string()) + WARP_FUNCTIONS_SOURCE_ONLY;
+		const char* const description = toNext ? "VideoProcessor sigma-delta vectors to the next frame (de-judder field)" :
+			"VideoProcessor sigma-delta vectors from the de-judder field (delta 8 R1)";
+		bool ran = Compute(dispatch, cameraOn ? "VideoProcessor sigma-delta vectors to the next frame (de-judder field, camera)" : description,
+			header, cameraOn ? FieldBodyCamera().c_str() : FIELD_BODY, descriptors.data(), static_cast<int>(descriptors.size()), used, n, bw, bh);
+		if (!ran && cameraOn)
+		{
+			// The camera variant failed: today's vectors (the caller counts a camera late; never silent).
+			descriptors.pop_back();
+			n -= 7;
+			const std::string baseHeader = std::string("#define TO_NEXT 1\n") + OcclusionMask::NlsMapGlsl() +
+				Dejudder::WarpHeader(fieldSettings, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
+				WARP_FUNCTIONS_SOURCE_ONLY;
+			ran = Compute(dispatch, description, baseHeader, FIELD_BODY, descriptors.data(), static_cast<int>(descriptors.size()), used, n, bw, bh);
+		}
+		else
+			cameraApplied = ran && cameraOn;
+		if (!ran)
 		{
 			error = "vector field rejected or failed";
 			return false;
