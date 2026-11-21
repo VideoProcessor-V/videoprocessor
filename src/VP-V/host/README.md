@@ -9,6 +9,7 @@ exactly once, at the place named in its header comment.
 | File | Included by | What it carries |
 |---|---|---|
 | `LvrImplMembers.h` | one `// VPV-HOOK` line near the end of the `Impl` struct body | the VP-V member-FUNCTION declarations of `Impl`, moved verbatim (CC slice 12.1); bodies stay in their module `.inl` files |
+| `LvrHostAccess.inl` | one `// VPV-HOOK` line right after the `Impl` struct | the eleven module `.inl` includes with the out-of-line `Impl` member bodies, same order, same place in the translation unit (CC slice 12.2) |
 
 ## Design goal, philosophy and decisions
 - Goal: Bill's file keeps one line per fragment, so the re-graft carries one anchor instead of
