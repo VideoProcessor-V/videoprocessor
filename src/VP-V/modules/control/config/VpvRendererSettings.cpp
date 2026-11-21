@@ -1391,6 +1391,8 @@ namespace VpvRendererSettings
 		changed(current.calibrationLutStage != next.calibrationLutStage, "calibration_lut_stage");
 		changed(current.hdrInference != next.hdrInference, "hdr_inference");
 		changed(current.pipelineEntranceOnce != next.pipelineEntranceOnce, "pipeline_entrance_once");
+		changed(current.frameAnalysisStore != next.frameAnalysisStore, "frame_analysis_store");
+		changed(current.resyncEvent != next.resyncEvent, "resync_event");
 		changed(current.outputSegmentsMerged != next.outputSegmentsMerged, "output_segments_merged");
 		changed(current.entranceGpuDrain != next.entranceGpuDrain, "entrance_gpu_drain");
 		changed(current.ditherNeed != next.ditherNeed, "dither_need");

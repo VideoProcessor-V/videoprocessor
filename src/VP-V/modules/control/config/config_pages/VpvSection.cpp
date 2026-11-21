@@ -2742,7 +2742,6 @@ namespace Vpv
 		root->setStyleSheet(ReadableButtons());
 
 		// Pathway: VP-V (our units) or Original (upstream exactly as upstream).
-		auto* pathwayRow = new QFormLayout;
 		auto* pathway = new QComboBox;
 		pathway->setObjectName(ObjectName(QStringLiteral("pathway")));
 		pathway->setAccessibleName(QStringLiteral("Pathway"));
@@ -2761,7 +2760,6 @@ namespace Vpv
 		strip->addWidget(pathway, 1);
 		strip->addSpacing(14);
 		layout->addLayout(strip);
-		delete pathwayRow;
 
 		auto* content = new QWidget;
 		content->setObjectName(ObjectName(QStringLiteral("content")));
@@ -2818,7 +2816,6 @@ namespace Vpv
 
 		// The renderer profile. It follows the Rendering page's profile list, whose selected profile
 		// the moved upstream rows edit (one current renderer profile on both pages).
-		auto* profileRow = new QFormLayout;
 		auto* profile = new QComboBox;
 		profile->setObjectName(ObjectName(QStringLiteral("profile")));
 		profile->setAccessibleName(QStringLiteral("Renderer profile"));
@@ -2860,7 +2857,6 @@ namespace Vpv
 		profileLabel->setToolTip(QStringLiteral("One renderer profile for both pages: choosing it here selects it in VP Renderer > Rendering, and the other way round."));
 		strip->addWidget(profileLabel);
 		strip->addWidget(profile, 1);
-		delete profileRow;
 
 		// The unit tabs; the first, Overview, holds the global tier, full precision, fallbacks, and the
 		// Proposed retirement and Pipeline (expert) pages (kept out of the unit tab row).
