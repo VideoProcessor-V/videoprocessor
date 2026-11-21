@@ -95,7 +95,7 @@ namespace CameraModel
 			return plan;
 		}
 
-		const bool wantBlocks = sw.narrowWindow || sw.temporalSeed || sw.guidedCandidate || sw.e1Skip || sw.tinyMoverRoi || sw.objects;
+		const bool wantBlocks = MeasurementWantsBlocks(sw);
 		const bool wantModel = sw.modelGlobal || sw.staticGate || wantBlocks;
 		if (!wantModel) return plan;
 

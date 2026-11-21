@@ -48,6 +48,13 @@ namespace CameraModel
 		}
 	};
 
+	// True when any switch makes the search read the previous record's per-block arrays (labels, vectors) on the CPU: the one
+	// expression, used by MeasurementPlan and by the live camera's "does anyone need CPU labels" rule (CpuLabelsNeeded).
+	inline bool MeasurementWantsBlocks(const MeasurementSwitches& sw)
+	{
+		return sw.narrowWindow || sw.temporalSeed || sw.guidedCandidate || sw.e1Skip || sw.tinyMoverRoi || sw.objects;
+	}
+
 	struct MeasurementConfig
 	{
 		double minConfidence = 0.7;      // record confidence needed for any model-driven saving

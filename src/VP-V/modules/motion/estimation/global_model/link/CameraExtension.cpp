@@ -85,6 +85,7 @@ namespace Vpv
 			bool guideWanted = false;                   // ... and any camera_meas_* switch on
 			bool labelsWanted = false;                  // ... and labels are wanted (overlay, a use switch, camera_labels_gpu)
 			CameraLink::CameraUseFlags useDemand;       // the camera_use_* switches the skeleton demand was declared for (a change redeclares)
+			bool cpuLabels = true;                      // CameraModel::Config::cpuLabels the fit was built with (CpuLabelsNeeded; a change rebuilds)
 			bool aheadWanted = false;                   // ... and camera_ahead_fit on (the fit reads the ahead NVOF pair, FlowOf)
 			bool guideLocked = false;                   // a camera_meas_* switch is set but the guidance lock holds it off (shown)
 			bool aheadDeterministic = false;            // camera_ahead_fit set, but the run is deterministic: the bridge path (shown)
@@ -792,15 +793,21 @@ namespace Vpv
 			// fit and no skeleton demand. Shown, never silent.
 			const bool deterministic = s.lane.deterministic == VpSkeleton::LaneSettings::Det::On;
 			const bool aheadWanted = fitWanted && cam.AheadFit() && !deterministic;
+			// F3: the fit fills the per-block labels on the CPU only when a declared consumer reads them there (CpuLabelsNeeded).
+			CameraLink::CpuLabelReaders readers;
+			readers.labelUpload = !cam.LabelsGpu();
+			readers.measurementBlocks = guideWanted && CameraModel::MeasurementWantsBlocks(cam.Measurement());
+			const bool cpuLabels = CameraLink::CpuLabelsNeeded(CameraLink::LiveCameraDemand(labelsWanted, UseFlagsOf(cam.Use())), readers);
 			st->aheadDeterministic = fitWanted && cam.AheadFit() && deterministic;
 			if (st->liveBuilt && (st->fitWanted != fitWanted || st->guideWanted != guideWanted || st->labelsWanted != labelsWanted ||
-				st->aheadWanted != aheadWanted || st->useDemand != UseFlagsOf(cam.Use()) || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu()))
+				st->aheadWanted != aheadWanted || st->useDemand != UseFlagsOf(cam.Use()) || st->cpuLabels != cpuLabels || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu()))
 				ReleaseLive(*st);   // rebuilt at the next frame over the new wants
 			st->fitWanted = fitWanted;
 			st->guideWanted = guideWanted;
 			st->labelsWanted = labelsWanted;
 			st->aheadWanted = aheadWanted;
 			st->useDemand = UseFlagsOf(cam.Use());
+			st->cpuLabels = cpuLabels;
 			st->gpu = gpu;
 			st->graphRefused = false;
 			if (!fitWanted)
@@ -834,6 +841,7 @@ namespace Vpv
 				CameraLink::CameraLinkSettings settings;
 				settings.p7Wanted = fitWanted;
 				settings.aheadFit = aheadWanted;
+				settings.fit.cpuLabels = cpuLabels;
 				st->core->OnSettings(settings);
 				if (st->adapter)
 				{

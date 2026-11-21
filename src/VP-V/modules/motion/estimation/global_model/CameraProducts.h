@@ -175,4 +175,36 @@ namespace CameraLink
 		if (use.dejudder) { on(CameraConsumer::DejudderWarp); on(CameraConsumer::HiccupRepair); }
 		return in;
 	}
+
+	// True when an ACTIVE consumer's declaration reads product `p` (the table above is the single source).
+	inline bool DemandConsumes(const CameraDemandInput& in, VpSkeleton::ProductId p)
+	{
+		for (int i = 0; i < kCameraConsumerCount; ++i)
+		{
+			if (!in.active[i])
+				continue;
+			const VpSkeleton::ConsumerDecl d = DeclarationOf(ConsumerAt(i));
+			for (uint8_t k = 0; k < d.count; ++k)
+				if (d.consumes[k].product == p)
+					return true;
+		}
+		return false;
+	}
+
+	// F3: where the fit must fill the per-block labels on the CPU (CameraModel::Config::cpuLabels). Derived from the declared demand, not a literal:
+	//   * labelUpload: P8 is produced by uploading the CPU labels (LabelMode::Upload, i.e. camera_labels_gpu off), so any P8 reader needs them;
+	//     with the GPU label pass (Compute) nobody reads the CPU arrays for P8 (the K8/K9 CPU mirrors are tests only);
+	//   * measurementBlocks: the Measurement consumer's search reads the previous record's blocks (MeasurementWantsBlocks of its switches).
+	// No declared reader: false, the fit skips the per-block label work and the record says labelsOnGpu.
+	struct CpuLabelReaders
+	{
+		bool labelUpload = true;
+		bool measurementBlocks = false;
+	};
+	inline bool CpuLabelsNeeded(const CameraDemandInput& in, const CpuLabelReaders& readers)
+	{
+		if (readers.measurementBlocks && in.active[static_cast<int>(CameraConsumer::Measurement)])
+			return true;
+		return readers.labelUpload && DemandConsumes(in, VpSkeleton::kP8CameraLabels);
+	}
 }

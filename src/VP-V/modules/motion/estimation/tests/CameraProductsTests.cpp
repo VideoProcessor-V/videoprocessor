@@ -522,6 +522,47 @@ namespace CameraProductsTestsNs
 			Assert::IsTrue(ded != none);
 		}
 
+		TEST_METHOD(CpuLabelsAreNeededOnlyWhereADeclaredConsumerReadsThem)
+		{
+			using CameraLink::CameraConsumer;
+			CameraLink::CpuLabelReaders upload;           // camera_labels_gpu off: P8 is uploaded from the CPU labels
+			CameraLink::CpuLabelReaders gpu;
+			gpu.labelUpload = false;                      // GPU label pass: P8 does not read the CPU arrays
+			CameraLink::CpuLabelReaders gpuMeas = gpu;
+			gpuMeas.measurementBlocks = true;
+			const CameraLink::CameraUseFlags none;
+			// Nothing but the fit's own measurement declared: no P8 reader, no CPU labels, whatever the mode.
+			const CameraLink::CameraDemandInput live = CameraLink::LiveCameraDemand(false, none);
+			Assert::IsFalse(CameraLink::CpuLabelsNeeded(live, upload));
+			Assert::IsFalse(CameraLink::CpuLabelsNeeded(live, gpu));
+			// Measurement search reading blocks: needed only while the Measurement consumer is declared (it always is in live demand).
+			Assert::IsTrue(CameraLink::CpuLabelsNeeded(live, gpuMeas));
+			CameraLink::CameraDemandInput noMeas = live;
+			noMeas.active[static_cast<int>(CameraConsumer::Measurement)] = false;
+			Assert::IsFalse(CameraLink::CpuLabelsNeeded(noMeas, gpuMeas));
+			// A P8 reader (the diagnostics overlay, or any use switch that reads P8) needs them in upload mode only.
+			Assert::IsTrue(CameraLink::CpuLabelsNeeded(CameraLink::LiveCameraDemand(true, none), upload));
+			Assert::IsFalse(CameraLink::CpuLabelsNeeded(CameraLink::LiveCameraDemand(true, none), gpu));
+			CameraLink::CameraUseFlags dej;
+			dej.dejudder = true;                          // DejudderWarp / HiccupRepair read P7 + P9, not P8
+			Assert::IsFalse(CameraLink::CpuLabelsNeeded(CameraLink::LiveCameraDemand(false, dej), upload));
+			CameraLink::CameraUseFlags fill;
+			fill.filler = true;                           // OcclusionFiller reads P8
+			Assert::IsTrue(CameraLink::CpuLabelsNeeded(CameraLink::LiveCameraDemand(false, fill), upload));
+			Assert::IsFalse(CameraLink::CpuLabelsNeeded(CameraLink::LiveCameraDemand(false, fill), gpu));
+			// The helper agrees with the declaration table for every consumer.
+			for (int i = 0; i < CameraLink::kCameraConsumerCount; ++i)
+			{
+				CameraLink::CameraDemandInput one;
+				one.active[i] = true;
+				const ConsumerDecl d = CameraLink::DeclarationOf(CameraLink::ConsumerAt(i));
+				bool p8 = false;
+				for (uint8_t k = 0; k < d.count; ++k)
+					p8 = p8 || d.consumes[k].product == kP8CameraLabels;
+				Assert::AreEqual(p8, CameraLink::DemandConsumes(one, kP8CameraLabels));
+			}
+		}
+
 		TEST_METHOD(ReaderPoliciesOnARealIndicator)
 		{
 			using namespace VpIndicator;
