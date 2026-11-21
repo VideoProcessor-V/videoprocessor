@@ -327,15 +327,12 @@ namespace VpMotion
 			const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
 			if (producer)
 				producer->SetCameraConsumes(cameraWanted);
-			const bool cameraActive = producer && producer->CameraConsumes();
-			const bool inForce = !producer || producer->HintsInForce();
-			const bool cameraOn = producer && producer->TemporalHints(MotionAhead::Producer::HintConsumer::Camera);
-			const bool otherOn = !producer || producer->TemporalHints(MotionAhead::Producer::HintConsumer::Other);
-			const int shown = (cameraOn ? 1 : 0) | (otherOn ? 2 : 0) | (cameraActive ? 4 : 0) | (inForce ? 8 : 0);
+			const MotionAhead::Producer::HintsState hs = producer ? producer->HintsShown() : MotionAhead::Producer::HintsState();
+			const int shown = (hs.cameraOn ? 1 : 0) | (hs.otherOn ? 2 : 0) | (hs.cameraActive ? 4 : 0) | (hs.inForce ? 8 : 0);
 			if (shown != motionHintsShown)
 			{
 				motionHintsShown = shown;
-				host.SyncFallback(FallbackCatalog::NvofTemporalHints(cameraActive, inForce, cameraOn, otherOn));
+				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn));
 			}
 		}
 		motionOpticalFlow = facts.opticalFlow;   // this frame's setting (PlanProducer refreshes it too)

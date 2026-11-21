@@ -276,6 +276,17 @@ namespace MotionAhead
 		bool CameraConsumes() const { return cameraConsumes.load(std::memory_order_acquire); }
 		// The hints state in force for the pairs now being made (what Ctrl+I shows and HintsApply uses).
 		bool HintsInForce() const { return TemporalHints(CameraConsumes() ? HintConsumer::Camera : HintConsumer::Other); }
+		// The one snapshot Ctrl+I's "nvof temporal hints" entry is built from (VectorEngine; FallbackCatalog::NvofTemporalHints).
+		struct HintsState { bool cameraActive = false, inForce = true, cameraOn = false, otherOn = true; };
+		HintsState HintsShown() const
+		{
+			HintsState s;
+			s.cameraActive = CameraConsumes();
+			s.inForce = HintsInForce();
+			s.cameraOn = TemporalHints(HintConsumer::Camera);
+			s.otherOn = TemporalHints(HintConsumer::Other);
+			return s;
+		}
 		// The one decision both RunPair call sites use: hints only while in force AND the engine's last pair ended at this pair's first frame.
 		bool HintsApply(bool chainContinuous) const { return chainContinuous && HintsInForce(); }
 
