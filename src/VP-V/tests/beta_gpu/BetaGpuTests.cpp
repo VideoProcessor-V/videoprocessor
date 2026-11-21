@@ -7534,8 +7534,9 @@ void RunBetaSigmaDeltaCameraNoise()
 		return makeTex(PL_FMT_FLOAT, 4, 32, bw, bh, d.data(), false);
 	};
 	pl_tex untrusted = makeField(false), trustedZero = makeField(true);
-	pl_tex panLabels = makeLabels(static_cast<float>(panX), static_cast<float>(panY)), zeroLabels = makeLabels(0.0f, 0.0f);
-	t17(trust && untrusted && trustedZero && panLabels && zeroLabels, "T17: no field / label textures");
+	pl_tex panLabels = makeLabels(static_cast<float>(panX), static_cast<float>(panY)), zeroLabels = makeLabels(0.0f, 0.0f),
+		wrongLabels = makeLabels(-static_cast<float>(panX), -static_cast<float>(panY));
+	t17(trust && untrusted && trustedZero && panLabels && zeroLabels && wrongLabels, "T17: no field / label textures");
 
 	// Present A with the sigma-delta, take VPVEC from the field (and the labels, null = none), present B with it. Returns both
 	// 8-bit presents.
@@ -7603,6 +7604,15 @@ void RunBetaSigmaDeltaCameraNoise()
 		const Pair camera = sequence(a, b, untrusted, panLabels, 1.0f);
 		t17(camera.applied, "T17.e: the Camera labels were not applied");
 		const double todayPower = noisePower(today, ref0, ref1), cameraPower = noisePower(camera, ref0, ref1);
+		// Wrong-model control: Camera labels at the opposite vector must NOT give the benefit, so the gain is the model and not
+		// merely the presence of labels.
+		const Pair wrong = sequence(a, b, untrusted, wrongLabels, 1.0f);
+		t17(wrong.applied, "T17.e: the wrong-model Camera labels were not consumed");
+		const double wrongPower = noisePower(wrong, ref0, ref1);
+		std::cout << "Beta T17.e wrong-model noise power " << wrongPower << "
+";
+		t17(wrongPower >= 0.9 * todayPower || wrongPower > cameraPower / 0.8, "T17.e: the opposite-vector labels gave noise power " +
+			std::to_string(wrongPower) + ", too close to the camera's " + std::to_string(cameraPower) + ": the gain is not from the model");
 		std::cout << "Beta T17.e noise power (variance of the pan-aligned mean error, 8-bit codes^2): today " << todayPower
 			<< ", camera " << cameraPower << "\n";
 		t17(todayPower > 0.01, "T17.e: today's noise power is only " + std::to_string(todayPower) +
@@ -7638,6 +7648,7 @@ void RunBetaSigmaDeltaCameraNoise()
 	pl_tex_destroy(handle, &trustedZero);
 	pl_tex_destroy(handle, &panLabels);
 	pl_tex_destroy(handle, &zeroLabels);
+	pl_tex_destroy(handle, &wrongLabels);
 	pl_tex_destroy(handle, &trust);
 	pl_tex_destroy(handle, &target8);
 	pl_tex_destroy(handle, &target16);
