@@ -17,6 +17,7 @@ namespace CameraLink
 	FieldReadbackRing::FieldReadbackRing(pl_gpu gpu, int entries, pl_log log)
 		: m_gpu(gpu), m_log(log), m_entries(static_cast<size_t>((std::max)(entries, 3)))
 	{
+		m_flying.reserve(m_entries.size());
 	}
 
 	FieldReadbackRing::~FieldReadbackRing()
@@ -73,7 +74,8 @@ namespace CameraLink
 				return false;   // a different geometry while copies are in flight: this request uses the buffer path / is dropped
 		if (!m_native)
 			m_native.reset(new NativeCopyReadback());
-		if (!m_native->Create(m_log, m_gpu, static_cast<int>(m_entries.size()), e.gridW, e.gridH, planes))
+		// GEM-143 (MC-READBACK): P3 / Seed motion fields are rgba16f, so R16G16B16A16_FLOAT staging halves VRAM and PCIe BW losslessly.
+		if (!m_native->Create(m_log, m_gpu, static_cast<int>(m_entries.size()), e.gridW, e.gridH, planes, true))
 		{
 			m_native.reset();
 			if (!m_nativeEverOk)
@@ -258,17 +260,26 @@ namespace CameraLink
 	size_t FieldReadbackRing::Poll(std::vector<std::shared_ptr<FieldCopy>>& ready)
 	{
 		DrainParked();
-		std::vector<Entry*> flying;
+		m_flying.clear();
 		for (Entry& e : m_entries)
 			if (e.state == State::InFlight && !e.mapped)
-				flying.push_back(&e);
-		std::sort(flying.begin(), flying.end(), [](const Entry* a, const Entry* b) { return a->ticket < b->ticket; });
+				m_flying.push_back(&e);
+		std::sort(m_flying.begin(), m_flying.end(), [](const Entry* a, const Entry* b) { return a->ticket < b->ticket; });
+		auto ensureScratch = [this](size_t count) -> float*
+		{
+			if (m_scratch.capacity() < count)
+			{
+				m_scratch.reserve(count);
+				++m_scratchReallocs;
+			}
+			m_scratch.resize(count);
+			return m_scratch.data();
+		};
 		size_t n = 0;
-		for (Entry* ep : flying)
+		for (Entry* ep : m_flying)
 		{
 			Entry& e = *ep;
 			const size_t need = PlaneBytes(e.gridW, e.gridH) * (e.haveBwd ? 2 : 1);
-			std::vector<float> tmp;
 			const float* base = nullptr;
 			if (e.native)
 			{
@@ -276,8 +287,8 @@ namespace CameraLink
 				const LedDrive::ReadState state = m_native ? m_native->Poll(idx) : LedDrive::ReadState::Pending;
 				if (state == LedDrive::ReadState::Pending)
 					break;   // DXGI_ERROR_WAS_STILL_DRAWING: the copy is not done: never wait (and keep request order)
-				tmp.resize(PlaneBytes(e.gridW, e.gridH) * 2 / sizeof(float));
-				if (state == LedDrive::ReadState::Failed || !m_native->Read(idx, tmp.data()))
+				float* dst = ensureScratch(PlaneBytes(e.gridW, e.gridH) * 2 / sizeof(float));
+				if (state == LedDrive::ReadState::Failed || !m_native->Read(idx, dst))
 				{
 					// An error HRESULT, not "still drawing": freed and counted as failed (CameraLinkCore turns
 					// it into a readback event), never an entry that stays in flight forever.
@@ -286,7 +297,7 @@ namespace CameraLink
 					++m_stats.failed;
 					continue;
 				}
-				base = tmp.data();
+				base = dst;
 			}
 			else if (pl_buf_poll(m_gpu, e.buf, 0))
 				break;   // still busy; never wait (and keep request order)
@@ -303,14 +314,14 @@ namespace CameraLink
 				base = reinterpret_cast<const float*>(e.buf->data);
 			if (!base)
 			{
-				tmp.resize(need / sizeof(float));
-				if (!pl_buf_read(m_gpu, e.buf, 0, tmp.data(), need))
+				float* dst = ensureScratch(need / sizeof(float));
+				if (!pl_buf_read(m_gpu, e.buf, 0, dst, need))
 				{
 					Release(e);
 					++m_stats.failed;
 					continue;
 				}
-				base = tmp.data();
+				base = dst;
 			}
 			if (e.seed)
 			{
