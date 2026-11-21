@@ -5,6 +5,7 @@
 #include "pch.h"
 #include <VP-V/modules/motion/estimation/global_model/CameraMotion.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelSearchHints.h>
 #include <cstring>
 #include <memory>
@@ -295,8 +296,10 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1.0, state.Weight(), L"full weight first");
 				auto bad = PanRecord(0.95);
 				bad->reason = reason;
+				Assert::IsFalse(ReasonUsable(reason), L"premise: the reason is outside the usable set");
+				// GEM-124 MUST-1: an unusable reason is a hard fallback like the floor, no rate limit (it used to ramp down at rateLimit).
 				const double w1 = state.Update(on, bad.get());
-				Assert::IsTrue(w1 < 1.0 && 1.0 - w1 <= on.rateLimit + 1e-12, L"first update falls by at most rateLimit");
+				Assert::AreEqual(0.0, w1, 0.0, L"the first update drops the settled weight to 0 at once");
 				Settle(state, on, bad.get());
 				Assert::AreEqual(0.0, state.Weight(), L"target 0 for the reason");
 			}
@@ -306,6 +309,72 @@ namespace VideoProcessorTest
 			seeded->reason = Reason::PostCutSeeded;
 			Settle(state, on, seeded.get());
 			Assert::AreEqual(1.0, state.Weight(), L"seeded reason allowed");
+		}
+
+		// GEM-124 MUST-1 (Gemini SUB:58): a valid record with a rejected verdict (Ambiguous) drops a SETTLED weight to 0 in the same Update,
+		// although its confidence is high. Control: the same record with Reason::Ok keeps the full weight.
+		TEST_METHOD(RejectedVerdictDropsSettledWeightImmediately)
+		{
+			using namespace CameraTestSupport;
+			Policy on = On();
+			BlendState state;
+			auto good = PanRecord(0.95);
+			Settle(state, on, good.get());
+			Assert::AreEqual(1.0, state.Weight(), L"premise: the weight is settled at 1");
+			auto ambiguous = PanRecord(good->confidence);
+			ambiguous->reason = Reason::Ambiguous;
+			Assert::IsTrue(ambiguous->valid && ambiguous->blocks != nullptr && ambiguous->confidence >= on.threshold + on.blendWidth,
+				L"premise: valid, with blocks, confident enough for full weight: only the verdict rejects it");
+			Assert::IsFalse(ReasonUsable(ambiguous->reason), L"premise: Ambiguous is not a usable reason");
+			{
+				BlendState control = state;
+				Assert::AreEqual(1.0, control.Update(on, good.get()), 0.0, L"control: the same confidence with Reason::Ok stays at 1");
+			}
+			Assert::AreEqual(0.0, state.Update(on, ambiguous.get()), 0.0, L"the rejected verdict drops the weight in the same Update");
+			Assert::AreEqual(0.0, state.Weight(), 0.0);
+		}
+
+		// GEM-124: one rule for CPU and GLSL. For EVERY reason, ModelUsable and the shader constants' `enabled` follow ReasonUsable on an
+		// otherwise usable record; an unusable reason gives enabled = 0 even with a settled weight of 1 (the gate is the verdict, not the weight).
+		TEST_METHOD(ModelUsableAndTheShaderConstantsFollowTheVerdictForEveryReason)
+		{
+			using namespace CameraTestSupport;
+			Policy on = On();
+			BlendState settled;
+			auto good = PanRecord(0.95);
+			Settle(settled, on, good.get());
+			Assert::AreEqual(1.0, settled.Weight(), L"premise: the weight is settled at 1");
+			int usable = 0, unusable = 0;
+			for (int i = 0; i <= static_cast<int>(Reason::Disabled); ++i)
+			{
+				const Reason reason = static_cast<Reason>(i);
+				auto rec = PanRecord(good->confidence);
+				rec->reason = reason;
+				Assert::IsTrue(rec->valid && rec->blocks != nullptr, L"premise: valid with blocks");
+				const AccessorConstants k = MakeAccessorConstants(on, settled, rec.get());
+				const std::wstring name = std::wstring(L"reason ") + std::to_wstring(i);
+				if (ReasonUsable(reason))
+				{
+					++usable;
+					Assert::IsTrue(ModelUsable(on, rec.get()), name.c_str());
+					Assert::AreEqual(1, k.enabled, name.c_str());
+					Assert::AreEqual(1.0f, k.weight, name.c_str());
+				}
+				else
+				{
+					++unusable;
+					Assert::IsFalse(ModelUsable(on, rec.get()), name.c_str());
+					Assert::AreEqual(0, k.enabled, name.c_str());
+					float ox = 0, oy = 0;
+					Assert::IsTrue(FieldVector(on, settled, rec.get(), 5, 5, false, 1.0f, 2.0f, ox, oy) == Choice::Hold && ox == 1.0f && oy == 2.0f,
+						name.c_str());
+				}
+			}
+			Assert::IsTrue(usable > 0 && unusable > 0, L"premise: the loop met both kinds");
+			auto ambiguous = PanRecord(good->confidence);
+			ambiguous->reason = Reason::Ambiguous;
+			Assert::IsFalse(ModelUsable(on, ambiguous.get()), L"Ambiguous: not usable");
+			Assert::AreEqual(0, MakeAccessorConstants(on, settled, ambiguous.get()).enabled, L"Ambiguous: the shader is disabled");
 		}
 
 		TEST_METHOD(BlendIsHalfwayAtHalfWeight)
