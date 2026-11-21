@@ -100,6 +100,13 @@ namespace VideoProcessorTest
 				Assert::AreEqual(static_cast<uint64_t>(4), static_cast<uint64_t>(counters.submitted.load()), L"all four jobs counted as submitted");
 				worker.Stop();   // stops and joins with jobs possibly still queued: no crash, no hang
 				Assert::IsFalse(worker.Running(), L"Running() is false after Stop()");
+				// A job submitted after Stop is accepted into the (cleared) queue but no thread exists to fit it: nothing is fitted or
+				// published until a thread is started or ProcessQueued is called (CameraFitWorker.cpp Submit / Stop).
+				const uint64_t fittedAtStop = counters.fitted.load(), publishedAtStop = counters.published.load();
+				Assert::IsTrue(worker.Submit(CameraLinkTest::PanJob(5, 5.0)), L"Submit after Stop queues (the queue was cleared)");
+				Assert::IsFalse(worker.Running(), L"a Submit does not restart the thread");
+				Assert::AreEqual(fittedAtStop, static_cast<uint64_t>(counters.fitted.load()), L"no job is fitted after Stop");
+				Assert::AreEqual(publishedAtStop, static_cast<uint64_t>(counters.published.load()), L"no job is published after Stop");
 			}   // the destructor after an explicit Stop() is a no-op
 		}
 		// Resets and relatches are stamped into the job at SUBMIT: a reset requested between two queued jobs applies before the
