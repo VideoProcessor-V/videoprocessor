@@ -19,6 +19,7 @@
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
+#include <VP-V/modules/motion/estimation/global_model/link/GuidanceStatus.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraExtension.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitWorker.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLane.h>
@@ -47,6 +48,22 @@ namespace CameraLiveWiringTestsNs
 			if (l.find(part) != std::string::npos)
 				return true;
 		return false;
+	}
+
+	// A camera status text as the Lines kind shows it: OnStatus renders "camera: text" as the key=value row "camera=text" (kLineKey).
+	std::string AsLine(const char* text)
+	{
+		const std::string t = text;
+		const std::string prefix = std::string(CameraExtension::kLineKey) + ": ";
+		return t.compare(0, prefix.size(), prefix) == 0 ? std::string(CameraExtension::kLineKey) + "=" + t.substr(prefix.size()) : t;
+	}
+
+	// The words of kEngineOffText after its "camera: " key: what any surface (a line or a fallback entry) would carry.
+	std::string EngineOffWords()
+	{
+		const std::string t = CameraExtension::kEngineOffText;
+		const std::string prefix = std::string(CameraExtension::kLineKey) + ": ";
+		return t.compare(0, prefix.size(), prefix) == 0 ? t.substr(prefix.size()) : t;
 	}
 
 	struct TempCfg
@@ -83,6 +100,7 @@ namespace CameraLiveWiringTestsNs
 		uint64_t latest = 0;
 		bool seeded = true;   // F2: the optical-flow seed fed every pair (the camera fit's only input)
 		bool skipped = false; // ... with seeded false: the latest pair's searches were skipped (a cut)
+		VectorDemand::MotionEngineStatus status;   // the ONE engine state (IVectorEngine::State); default Off / no reason, as the interface default
 		VpMotion::IPreEstimateHook* hook = nullptr;
 		std::vector<VpMotion::IPreEstimateHook*> history;
 		std::function<void(VpMotion::IPreEstimateHook*)> onSet;
@@ -130,6 +148,14 @@ namespace CameraLiveWiringTestsNs
 		bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
 		bool FlowIsCpuResident() const override { return false; }
 		bool FlowOf(uint64_t, VpMotion::FlowView&) const override { return false; }
+		VectorDemand::MotionEngineStatus State() const override { return status; }
+		// The engine switched off by its setting (vector_demand off): the reason the camera reads (CP-C3).
+		void SwitchOffByDemand()
+		{
+			status.state = VectorDemand::MotionEngineState::Off;
+			status.reason = VectorDemand::MotionEngineReason::VectorDemandOff;
+			status.reasons = 1u << static_cast<int>(VectorDemand::MotionEngineReason::VectorDemandOff);
+		}
 		void SetPreEstimateHook(VpMotion::IPreEstimateHook* h) override
 		{
 			if (onSet)
@@ -151,7 +177,8 @@ namespace CameraLiveWiringTestsNs
 		explicit Rig(const std::string& text, bool engineThere = true) : cfg(text),
 			ext(cfg.Loader(), [this]() -> VpMotion::IVectorEngineDirectory* { return &dir; })
 		{
-			ext.SetGuidanceLockForTesting(false);   // these tests pin the guidance wiring the next reset unlocks (the lock: GuidanceIsLocked...)
+			// No lock seam call: every rig runs on the SHIPPED default (guidance unlocked, CAM-GUIDANCE-LOCKED). The lock survives only as
+			// the test seam GuidanceIsLockedThisResetASetSwitchRegistersNoHookAndIsShown sets.
 			dir.host = &r;
 			dir.engine = engineThere ? &engine : nullptr;
 			engine.latest = 8;
@@ -286,22 +313,173 @@ namespace VideoProcessorTest
 			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), "off in deterministic mode"), L"shown");
 		}
 
-		// GUIDANCE LOCK (owner, reset 1): a guidance switch set with the camera live leaves guidance off, registers no hook and says so.
+		// GUIDANCE LOCK, now a TEST SEAM only (CAM-GUIDANCE-LOCKED: guidance is unlocked in production). With the seam set, a guidance
+		// switch with the camera live leaves guidance off, registers no hook and says so with kGuidanceLockedText.
 		TEST_METHOD(GuidanceIsLockedThisResetASetSwitchRegistersNoHookAndIsShown)
 		{
 			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=on\n");
-			rig.ext.SetGuidanceLockForTesting(true);   // the shipped default (the rig unlocks for the wiring tests)
+			Assert::IsFalse(rig.ext.GuidanceLocked(), L"premise: the shipped default is unlocked, so the seam below is what locks it");
+			rig.ext.SetGuidanceLockForTesting(true);   // the test seam (before the first lifecycle call)
 			Assert::IsTrue(rig.ext.GuidanceLocked());
+			const std::string lockText = CameraExtension::kGuidanceLockedText;
+			Assert::IsTrue(lockText.find("test seam only") != std::string::npos && lockText.find("unlocked in production") != std::string::npos,
+				L"the lock text says it is a test seam and that production is unlocked");
 			rig.Start(6);
 			Assert::IsTrue(rig.ext.FitWanted(rig.Host()), L"the fit itself still runs");
 			Assert::IsNull(rig.ext.AdapterOf(rig.Host()), L"no guidance adapter");
-			Assert::IsTrue(rig.engine.hook == nullptr, L"no pre-estimate hook registered");
-			bool line = false, entry = false;
-			for (const std::string& l : rig.Lines(RE::StatusKind::Lines))
-				line = line || l.find("camera guidance locked: the d=0 rule is built") != std::string::npos;
-			for (const std::string& l : rig.Lines(RE::StatusKind::Fallbacks))
-				entry = entry || l.find("camera_guidance: camera guidance locked: the d=0 rule is built") != std::string::npos;
-			Assert::IsTrue(line && entry, L"shown in Ctrl+I / Config status and Fallbacks");
+			Assert::IsTrue(rig.engine.hook == nullptr && rig.engine.history.empty(), L"no pre-estimate hook registered");
+			const std::string line = AsLine((std::string(CameraExtension::kLineKey) + ": " + lockText).c_str());
+			const std::string entry = std::string("camera_guidance: ") + lockText;
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), line.c_str()), L"shown in Ctrl+I / Config status");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), entry.c_str()), L"and as a Fallbacks entry");
+		}
+
+		// CAM-GUIDANCE-LOCKED: the SHIPPED default (no seam call) is unlocked. With camera_model and a camera_meas_* switch on, the adapter
+		// attaches and the ONE hook is registered once; no surface says "locked".
+		TEST_METHOD(TheShippedDefaultIsUnlockedASetSwitchAttachesTheAdapterAndShowsNoLock)
+		{
+			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=on\n");
+			Assert::IsFalse(rig.ext.GuidanceLocked(), L"a fresh extension is unlocked (no seam call anywhere on this rig)");
+			rig.Start(6);
+			Assert::IsTrue(rig.ext.FitWanted(rig.Host()) && rig.ext.LiveBuilt(rig.Host()), L"premise: the camera is live");
+			CameraLink::CameraGuidanceAdapter* adapter = rig.ext.AdapterOf(rig.Host());
+			Assert::IsNotNull(adapter, L"the guidance adapter exists");
+			Assert::IsTrue(adapter->Attached() && adapter->Hooked(), L"attached and hooked");
+			Assert::IsTrue(rig.engine.hook == static_cast<VpMotion::IPreEstimateHook*>(&adapter->Hook()), L"the ONE hook, on the engine");
+			Assert::AreEqual<size_t>(1, rig.engine.history.size(), L"registered once");
+			const char* const lockWords = "camera guidance locked";
+			Assert::IsTrue(std::string(CameraExtension::kGuidanceLockedText).find(lockWords) == 0, L"premise: the words the lock text starts with");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Lines), lockWords), L"no lock line");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), lockWords), L"no lock entry");
+		}
+
+		// Default off (camera OFF Monday): with camera_link = report and no [vpv.camera] key nothing of the camera live path exists, and
+		// the camera adds no guidance and no engine-off line, even with the engine switched off by its setting.
+		TEST_METHOD(DefaultOffAddsNoFitNoGuidanceAndNoEngineOffLine)
+		{
+			Rig rig(kLinkOn);
+			rig.engine.SwitchOffByDemand();
+			Assert::IsTrue(rig.engine.State().Has(VectorDemand::MotionEngineReason::VectorDemandOff), L"premise: the engine says off by its setting");
+			rig.Start(6);
+			Assert::IsTrue(rig.ext.Active(rig.Host()), L"premise: the link reports (the status path runs)");
+			Assert::IsFalse(rig.ext.FitWanted(rig.Host()), L"camera_model is off by default: no fit");
+			Assert::IsFalse(rig.ext.LiveBuilt(rig.Host()));
+			Assert::IsNull(rig.ext.AdapterOf(rig.Host()), L"no adapter");
+			Assert::IsTrue(rig.engine.history.empty() && rig.engine.hook == nullptr, L"no hook");
+			const std::string off = EngineOffWords();
+			for (RE::StatusKind kind : { RE::StatusKind::Lines, RE::StatusKind::Fallbacks })
+			{
+				const std::vector<std::string> lines = rig.Lines(kind);
+				Assert::IsFalse(Has(lines, off.c_str()), L"no engine-off line while the camera is off");
+				Assert::IsFalse(Has(lines, "camera_guidance"), L"no guidance entry");
+				Assert::IsFalse(Has(lines, CameraExtension::kGuidanceLockedText), L"no guidance lock line");
+				Assert::IsFalse(Has(lines, CameraExtension::kGuidanceNeedsAheadText), L"no guidance on-time line");
+			}
+		}
+
+		// Original == Bill: the Original pathway with camera_model and a switch on instantiates nothing and shows nothing of the camera.
+		TEST_METHOD(TheOriginalPathwayWithTheModelOnInstantiatesNothing)
+		{
+			const std::string keys = std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=on\n";
+			{
+				Rig control(keys);
+				control.Start(6);
+				Assert::IsNotNull(control.ext.AdapterOf(control.Host()), L"premise: the same keys attach guidance off the Original pathway");
+			}
+			const int threadsBefore = CameraLink::CameraFitWorker::ThreadsEverStarted();
+			Rig rig("[vpv]\npipeline_original_pathway=on\n" + keys);
+			rig.engine.SwitchOffByDemand();
+			rig.Start(6);
+			Assert::IsFalse(rig.ext.FitWanted(rig.Host()), L"no fit on the Original pathway");
+			Assert::IsFalse(rig.ext.Active(rig.Host()), L"the link is off");
+			Assert::IsNull(rig.ext.CoreOf(rig.Host()));
+			Assert::IsNull(rig.ext.AdapterOf(rig.Host()));
+			Assert::IsTrue(rig.engine.history.empty(), L"the engine's hook was never touched");
+			Assert::AreEqual(threadsBefore, CameraLink::CameraFitWorker::ThreadsEverStarted(), L"no thread started");
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty(), L"no camera line");
+			Assert::IsTrue(rig.Lines(RE::StatusKind::Fallbacks).empty(), L"no camera entry");
+		}
+
+		// CP-C3: the camera follows vector_demand. With the engine off by its setting kEngineOffText is a status LINE only: never a fallback
+		// entry, and it replaces the "waiting for the first vector field" line (which would be misleading).
+		TEST_METHOD(TheEngineOffBySettingIsALineOnlyAndReplacesTheWait)
+		{
+			const std::string keys = std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n";
+			const char* const wait = "waiting for the first vector field";
+			{
+				Rig control(keys);
+				control.engine.latest = 0;
+				control.Start(4);
+				Assert::IsTrue(Has(control.Lines(RE::StatusKind::Lines), wait), L"premise: with the engine on, the same rig shows the wait");
+				Assert::IsFalse(Has(control.Lines(RE::StatusKind::Lines), EngineOffWords().c_str()), L"premise: and no engine-off line");
+			}
+			Rig rig(keys);
+			rig.engine.latest = 0;
+			rig.engine.SwitchOffByDemand();
+			rig.Start(4);
+			Assert::IsTrue(rig.ext.FitWanted(rig.Host()) && rig.ext.EngineProblemOf(rig.Host()).empty(), L"premise: the fit is wanted, the engine is found");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), AsLine(CameraExtension::kEngineOffText).c_str()), L"the engine-off line");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), EngineOffWords().c_str()), L"never a fallback entry");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Lines), wait), L"no wait line while the engine is off by its setting");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), wait));
+		}
+
+		// The same with resync_event off: the "camera fit waits for resync_event" entry is not added while the engine is off by setting.
+		TEST_METHOD(TheEngineOffBySettingAddsNoResyncWaitEntry)
+		{
+			const std::string keys = std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\n";
+			const std::string resyncWait = "camera_fit: camera fit waits for resync_event";
+			auto start = [](Rig& r) {
+				r.ResyncApply("off");
+				r.Life(RE::Lifecycle::GpuCreated);
+				for (int64_t s = 1; s <= 6; ++s)
+					r.Frame(s);
+			};
+			{
+				Rig control(keys);
+				start(control);
+				Assert::IsTrue(Has(control.Lines(RE::StatusKind::Fallbacks), resyncWait.c_str()), L"premise: with the engine on, the entry is there");
+			}
+			Rig rig(keys);
+			rig.engine.SwitchOffByDemand();
+			start(rig);
+			Assert::IsTrue(rig.ext.FitWanted(rig.Host()));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), AsLine(CameraExtension::kEngineOffText).c_str()), L"the engine-off line");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), resyncWait.c_str()), L"no resync wait entry");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), EngineOffWords().c_str()), L"and the engine-off text is no entry");
+		}
+
+		// audit7 SHOULD 2: with a guidance switch on and the engine off by its setting, no camera_guidance "unguided" entry (register row 3:
+		// a setting gives a status line only). The control (engine on) shows that the same rig does produce the entry.
+		TEST_METHOD(TheEngineOffBySettingAddsNoGuidanceUnguidedEntry)
+		{
+			const std::string keys = std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=on\n";
+			// camera_ahead_fit is off on this rig: GuidanceStructuralCause names it, whatever the other facts are.
+			const std::string unguided = CameraLink::GuidanceUnguidedLine(CameraLink::GuidanceStructuralCause(false, false, true, false));
+			{
+				Rig control(keys);
+				control.Start(6);
+				Assert::IsTrue(Has(control.Lines(RE::StatusKind::Fallbacks), unguided.c_str()), L"premise: with the engine on, the entry is there");
+			}
+			Rig rig(keys);
+			rig.engine.SwitchOffByDemand();
+			rig.Start(6);
+			Assert::IsNotNull(rig.ext.AdapterOf(rig.Host()), L"premise: guidance is wanted (unlocked, a switch on)");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), AsLine(CameraExtension::kEngineOffText).c_str()), L"the engine-off line");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_guidance: unguided"), L"no unguided entry");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), EngineOffWords().c_str()), L"no engine-off entry");
+		}
+
+		// An ABSENT engine is not "off by setting": it stays the camera_engine fallback entry, with no engine-off line.
+		TEST_METHOD(AnAbsentEngineIsStillTheCameraEngineFallbackNotTheEngineOffLine)
+		{
+			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=on\n", false);
+			rig.engine.SwitchOffByDemand();   // the fake engine exists but the directory does not return it: its state is never read
+			rig.Start(6);
+			Assert::IsFalse(rig.ext.EngineProblemOf(rig.Host()).empty(), L"premise: the engine is absent");
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_engine: "), L"the camera_engine fallback entry");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Lines), EngineOffWords().c_str()), L"no engine-off line");
+			Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Fallbacks), EngineOffWords().c_str()));
 		}
 
 		TEST_METHOD(LinkOnModelOnWithGlobalAttachesTheAdapterAndRegistersTheHook)
