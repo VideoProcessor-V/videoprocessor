@@ -375,6 +375,16 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string(), VpRepair::CameraLateStatusText(CameraLateLine::GrainLine, false, 3));
 		}
 
+		TEST_METHOD(AModuleThatHasMadeNoMapHasNoVariantStamp)
+		{
+			// The stamp says which variant produced a map; with no map yet there is nothing to stamp, so a reader sees 0 and never a
+			// stale or invented variant (the stamp is written only where a map is made).
+			AdaptiveDownscale::Module module;
+			Assert::AreEqual(0u, module.MapVariantStamp(), L"no map made: no variant stamp");
+			Assert::AreEqual(0ull, module.CameraGrainFrames());
+			Assert::AreEqual(0ull, module.CameraGrainLateFrames());
+		}
+
 		TEST_METHOD(TheHubSlotIsRestoredAfterTheGuard)
 		{
 			const Vpv::Hub::QueryFn before = Vpv::Hub::QuerySlot().load();
