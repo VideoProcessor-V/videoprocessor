@@ -12,6 +12,7 @@
 #include <VP-V/modules/repair/CameraConsumerInterface.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
 
+#include <string>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -193,6 +194,7 @@ namespace VideoProcessorTest
 			HubGuard guard(&dir);
 			CameraStageFixture x;
 			x.settings.grainMap = false;
+			x.settings.motionAdaptive = true;   // the motion-adaptive-only form (grain map off) must not ask either
 			x.Run(x.DownFrame(5));
 			x.Run(x.UpFrame(5));
 			Assert::AreEqual(0, g_queries, L"grain map off: no camera ask in either form");
