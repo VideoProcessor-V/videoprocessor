@@ -326,8 +326,7 @@ namespace VideoProcessorTest
 			Assert::IsFalse(blend.lateNow);
 			const double vsToday = MeanAbsDiff(blend.out, today.out), vsFull = MeanAbsDiff(blend.out, fullCam.out);
 			char line[160];
-			snprintf(line, sizeof(line), "texture restore camera blend: mean |diff| %.4f vs today, %.4f vs the full-weight camera
-", vsToday, vsFull);
+			snprintf(line, sizeof(line), "texture restore camera blend: mean |diff| %.4f vs today, %.4f vs the full-weight camera\n", vsToday, vsFull);
 			Logger::WriteMessage(line);
 			Assert::IsTrue(vsToday > 0.02, L"half weight is not today's result");
 			Assert::IsTrue(vsFull > 0.02, L"half weight is not the full camera result");
