@@ -36,11 +36,25 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <VP-V/modules/control/config/config_pages/VpvDitherChoiceSet.h>
 #include <VideoProcessor-Config/ConfigPageHost.h>
 #include <vector>
 
 namespace Vpv
 {
+	// Updates the placeholder of [shortcuts] global_actions to reflect the active pathway's default
+	// ("state_report" in VP-V, none in Original), keeping the text empty when the key is absent so
+	// an absent key is never written (GEM-037).
+	inline void RefreshGlobalActionsPlaceholder(QWidget* root, bool vpvOn)
+	{
+		if (!root) return;
+		if (auto* edit = root->findChild<QLineEdit*>(QStringLiteral("config.shortcuts.global_actions")))
+		{
+			edit->setPlaceholderText(vpvOn ?
+				QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
+				QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
+		}
+	}
 	namespace BothPathwayDetail
 	{
 		inline QVBoxLayout* Column(QWidget* body)
@@ -216,11 +230,17 @@ namespace Vpv
 				auto* globalActionsLayout = new QHBoxLayout(globalActionsRow);
 				globalActionsLayout->setContentsMargins(0, 0, 0, 0);
 				auto* globalActionsLabel = new QLabel(QStringLiteral("Global actions"));
-				auto* globalActions = new QLineEdit(kit.value(QStringLiteral("shortcuts"),
-					QStringLiteral("global_actions"), QStringLiteral("state_report")));
+				// GEM-037: absent key stays empty with the pathway default as placeholder so saving never writes it.
+				const QString storedActions = kit.value(QStringLiteral("shortcuts"),
+					QStringLiteral("global_actions"), QString());
+				auto* globalActions = new QLineEdit(storedActions);
 				globalActions->setObjectName(kit.controlName(QStringLiteral("shortcuts"), QStringLiteral("global_actions")));
 				globalActions->setAccessibleName(QStringLiteral("Global actions"));
-				globalActions->setPlaceholderText(QStringLiteral("none (for example: state_report, config_editor, toggle_noui)"));
+				const bool originalOn = ConfigOriginalPathwayOn(
+					[&kit](const QString& s, const QString& key) { return kit.value(s, key, QString()); });
+				globalActions->setPlaceholderText(!originalOn ?
+					QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
+					QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
 				globalActions->setToolTip(QStringLiteral(
 					"Comma-separated [shortcuts] actions that act while another application has focus, such as "
 					"config_editor or toggle_noui. Default: state_report (Ctrl+Alt+D, report a problem) in the VP-V pathways, none in the "

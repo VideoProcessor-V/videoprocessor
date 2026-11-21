@@ -7,6 +7,7 @@
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 
 #include "ConfigEditorWindow.h"
+#include <VP-V/modules/control/config/config_pages/VpvConfigProviders.h>
 #include <VP-V/modules/control/config/config_pages/VpvSection.h>
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
 #include <VP-V/modules/control/config/config_pages/VpvOrganisation.h>
@@ -43,6 +44,7 @@
 #include <QListWidget>
 #include <QToolButton>
 #include <QSlider>
+#include <QSpinBox>
 #include <QSpinBox>
 #include <QTemporaryDir>
 #include <QWidget>
@@ -2101,6 +2103,86 @@ namespace
 			}
 		}
 	}
+
+	// CB W4-3 (editor-state-fixes: GEM-036, 037, 040, 050 Calibration).
+	void testEditorStateFixes()
+	{
+		Vpv::RegisterConfigProviders();
+
+		// GEM-036: named default queue [queue.Main] with target_latency_ms greys Target frames on first open,
+		// and a child queue setting its own target_frames ungreys it (QueueDelayShowsOff).
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\nsdr_target_nits: 100\n"
+				"[queue.Main]\ntarget_latency_ms: 250\n"
+				"[queue.Override]\ntarget_frames: 6\n");
+			ConfigEditorWindow window(path, 0, true);
+			auto* targetFrames = control<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
+			require(!targetFrames->isEnabled(),
+				"GEM-036: named default queue with target_latency_ms greys Target frames on first open");
+			auto* qList = control<QListWidget>(window, QStringLiteral("config.queue.profiles"));
+			require(qList->count() >= 2, "two queue profiles loaded");
+			qList->setCurrentRow(1);
+			QCoreApplication::processEvents();
+			require(targetFrames->isEnabled(),
+				"GEM-036: child queue with own target_frames honors QueueDelayShowsOff and keeps Target frames enabled");
+		}
+
+		// GEM-037: absent [shortcuts] global_actions shows empty text + pathway placeholder and is never written on save.
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\nsdr_target_nits: 100\n"
+				"[vprenderer.Cinema]\nquality: high\n");
+			{
+				ConfigEditorWindow window(path, 0, true);
+				auto* globalActions = control<QLineEdit>(window, QStringLiteral("config.shortcuts.global_actions"));
+				require(globalActions->text().isEmpty(),
+					"GEM-037: absent global_actions stays empty instead of pre-filling 'state_report'");
+				require(globalActions->placeholderText().contains(QStringLiteral("state_report")),
+					"GEM-037: VP-V pathway placeholder shows state_report");
+				auto* pathway = control<QComboBox>(window, Vpv::ObjectName("pathway"));
+				pathway->setCurrentIndex(1);   // Original
+				QCoreApplication::processEvents();
+				require(globalActions->text().isEmpty() &&
+					globalActions->placeholderText().contains(QStringLiteral("none")),
+					"GEM-037: Original pathway refreshes placeholder to none without setting text");
+				// GEM-050 (Calibration): Calibration inline note shows on Original and Open Calibration stays reachable.
+				auto* calNote = control<QLabel>(window, QStringLiteral("calibration.original_note"));
+				require(!calNote->isHidden(),
+					"GEM-050: Calibration shows inline Original-pathway note");
+				auto* openCal = control<QPushButton>(window, Vpv::ObjectName("original.open_calibration"));
+				require(!openCal->isHidden() && openCal->isEnabled(),
+					"GEM-050: Open Calibration stays enabled when Original pathway disables content");
+				pathway->setCurrentIndex(0);   // back to VP-V
+				QCoreApplication::processEvents();
+				require(calNote->isHidden(),
+					"GEM-050: Calibration Original-pathway note hides back on VP-V");
+
+				// GEM-040: switching Rendering profiles keeps managed controls greyed via OnBillField without derivedSetting.
+				auto* rList = control<QListWidget>(window, QStringLiteral("config.vprenderer.profiles"));
+				require(rList->count() >= 2, "two rendering profiles loaded");
+				rList->setCurrentRow(1);
+				QCoreApplication::processEvents();
+				auto* upstream = control<QWidget>(window, QStringLiteral("config.vprenderer.adaptive_upscale"));
+				require(!upstream->isEnabled() &&
+					upstream->toolTip().startsWith(QStringLiteral("Managed by VP-V")),
+					"GEM-040: Rendering profile switch preserves Managed by VP-V greying");
+				require(!upstream->property("derivedSetting").toBool(),
+					"GEM-040: managed greying does not set derivedSetting (preserves save-time freeze)");
+
+				save(window);
+			}
+			ConfigFile saved;
+			require(saved.Load(path.toStdString()), "saved config reloads");
+			std::string ga;
+			require(!saved.TryGetString("shortcuts", "global_actions", ga),
+				"GEM-037: saving without editing never writes absent global_actions");
+		}
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -2139,5 +2221,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: motion engine off greys the de-judder amount and hiccup repair (batch B)", testMotionEngineOffGreysDejudderAndHiccup);
 	failures += run("VP-V: profile defaults parity across Fields, SchemaKeys, RenderingDefaults and TierTable", testProfileDefaultsParity);
 	failures += run("VP-V: config placement, links, planned tiers and feature locks (CB W4-2)", testConfigPlacementFixes);
+	failures += run("VP-V: editor state fixes (queue grey, global_actions placeholder, managed grey, calibration note)", testEditorStateFixes);
 	return failures;
 }

@@ -2769,12 +2769,25 @@ namespace Vpv
 		contentLayout->setContentsMargins(0, 0, 0, 0);
 		auto* originalNote = Help(QStringLiteral("<b>Original pathway: every VP-V addition is OFF.</b> The values below are "
 			"kept for when you switch back, but none of them is used now. Bill's own settings are on his pages (VP "
-			"Renderer, DirectShow, General)."));
+			"Renderer, DirectShow, General). Display calibration remains usable on both pathways."));
 		originalNote->setTextFormat(Qt::RichText);
 		originalNote->setStyleSheet(QStringLiteral("background: #3a2a10; color: #ffd58a; padding: 8px; border-radius: 5px;"));
 		originalNote->setObjectName(ObjectName(QStringLiteral("original_note")));
 		originalNote->setVisible(false);
 		layout->addWidget(originalNote);
+		QPushButton* originalOpenCal = nullptr;
+		if (host.openPage)
+		{
+			// GEM-050 (owner Q5 option 1): Calibration stays reachable from VP-V even when Original pathway
+			// disables `content` (aligning Open Calibration with the Calibration sidebar leaf).
+			originalOpenCal = new QPushButton(QStringLiteral("Open Calibration"));
+			originalOpenCal->setObjectName(ObjectName(QStringLiteral("original.open_calibration")));
+			originalOpenCal->setMaximumWidth(220);
+			originalOpenCal->setToolTip(QStringLiteral("Display calibration (3D LUTs) works on both pathways; Dynamic Drive and room-light runs do nothing on Original."));
+			originalOpenCal->setVisible(false);
+			QObject::connect(originalOpenCal, &QPushButton::clicked, originalOpenCal, [state]() { state->host.openPage(QStringLiteral("Calibration")); });
+			layout->addWidget(originalOpenCal);
+		}
 		layout->addWidget(content);
 		// VP-V settings that act on both pathways (they used to sit on Bill's pages, P8 step 2): below
 		// the unit tabs and outside `content`, so the Original pathway does not grey them.
@@ -3106,11 +3119,21 @@ namespace Vpv
 				if (w) w->setEnabled(vpvOn);
 			if (QWidget* content = state->root->findChild<QWidget*>(ObjectName(QStringLiteral("content")))) content->setEnabled(vpvOn);
 			if (QWidget* note = state->root->findChild<QWidget*>(ObjectName(QStringLiteral("original_note")))) note->setVisible(!vpvOn);
+			if (QWidget* openCal = state->root->findChild<QWidget*>(ObjectName(QStringLiteral("original.open_calibration")))) openCal->setVisible(!vpvOn);
+			// GEM-037: refresh [shortcuts] global_actions placeholder on pathway toggle without writing absent keys.
+			if (auto* globalActions = state->root->findChild<QLineEdit*>(QStringLiteral("config.shortcuts.global_actions")))
+			{
+				globalActions->setPlaceholderText(vpvOn ?
+					QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
+					QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
+			}
 			// Dynamic Drive is a VP addition: off (and its page disabled) in the Original pathway.
+			// Calibration stays usable on both pathways with an inline note on Original (GEM-050, owner Q5).
 			if (QWidget* root = state->host.upstreamRoot)
 			{
 				if (QWidget* drive = root->findChild<QWidget*>(ObjectName(QStringLiteral("drivepage.pages")))) drive->setEnabled(vpvOn);
 				if (QWidget* note = root->findChild<QWidget*>(ObjectName(QStringLiteral("drivepage.original_note")))) note->setVisible(!vpvOn);
+				if (QWidget* calNote = root->findChild<QWidget*>(QStringLiteral("calibration.original_note"))) calNote->setVisible(!vpvOn);
 			}
 			ApplyManagedState(state->host, vpvOn);
 			ApplyManagedIn(state->host, state->root, vpvOn);   // the managed rows moved onto this page
