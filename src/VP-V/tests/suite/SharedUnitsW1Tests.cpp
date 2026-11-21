@@ -351,10 +351,11 @@ namespace SharedUnitsW1TestsNs2
 			Assert::IsFalse(VpUnit::SourceStats::ComputeRecord(half.data(), 40, 25, out.data(), 16), L"too small a buffer");
 		}
 
-		// 2026-11-21 precision fix (unit v2): two 12-bit codes inside ONE ten-bit bin keep their own values.
+		// 2026-11-21 precision fix (unit v3 on the CB train; v2 is C5's cell grid): two 12-bit codes inside ONE ten-bit bin keep
+		// their own values.
 		TEST_METHOD(LaneStatsTwelveBitPercentilesAreExact)
 		{
-			Assert::AreEqual(2u, VpUnit::SourceStats::kUnitVersion, L"the percentile law changed: unit v2");
+			Assert::AreEqual(3u, VpUnit::SourceStats::kUnitVersion, L"the percentile law changed after the v2 cell grid: unit v3");
 			// 12-bit codes 1001 and 1003 as lane words (code12 << 4): 16016 and 16048, both in ten-bit bin 250 (16000..16063).
 			const std::vector<uint16_t> half = { 16016, 16016, 16048, 16048 };
 			std::vector<uint8_t> out(VpUnit::SourceStats::kRecordBytes, 0);
