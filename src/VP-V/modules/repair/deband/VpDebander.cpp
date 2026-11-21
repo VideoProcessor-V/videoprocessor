@@ -736,6 +736,8 @@ if (b.x < size.x && b.y < size.y) {
 				cameraApplied = true;
 				++cameraFrames;
 			}
+			else if (cameraReady)
+				cameraWanted = false;   // audit N3: P8 was on time but no plane held, so the camera had nothing to do: not "late"
 		}
 		result = frame;
 		return true;
