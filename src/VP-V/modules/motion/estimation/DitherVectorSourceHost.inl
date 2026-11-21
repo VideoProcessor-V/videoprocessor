@@ -53,10 +53,26 @@ void LibplaceboVideoRenderer::Impl::BuildSigmaDeltaVectorsWithoutExtras(uint64_t
 				dejudderNextVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
 			const Dejudder::Settings matcher = RenderedWarpSettings(h);
 			pl_tex next = nullptr;
+			// CE K7-2 (camera_use_dither, default off: no directory consumer, no labels, today's call): B's P8 labels, once. The
+			// one camera product (rule 21); an Off / NoRecord / NoLabels / grid mismatch / failed pass runs today's vectors and is
+			// counted under the camera status by the source (NoRecord / NoLabels) or by NotePassFailed (never silent).
+			VpRepair::ICameraConsumer* cameraConsumer = nullptr;
+			VpRepair::CameraConsumerInput cameraLabels;
+			const VpRepair::CameraConsumerInput* cameraIn = nullptr;
+			if (VpRepair::ICameraConsumerDirectory* directory = static_cast<VpRepair::ICameraConsumerDirectory*>(
+					Vpv::Hub::QueryHub(VpRepair::kCameraConsumerQueryId)))
+				cameraConsumer = directory->ConsumersFor(this);
+			if (cameraConsumer &&
+				cameraConsumer->Prepare(VpRepair::CameraConsumerKind::DitherVectors, nextSourceSequence, cameraLabels) ==
+					VpRepair::CameraConsumerOutcome::Applied)
+				cameraIn = &cameraLabels;
 			// Steps 1-3 read the same matcher outputs (FieldOf's field IS the matcher's live field). A direct read: this file is
 			// motion.estimation's own (the P5c view rule covers readers outside the module), so it holds with or without P5c.
-			if (dejudderNextVectorField->Run(dejudder->Field(), dejudder->FrameTrust(), dejudder->GetSettings().minTrustedShare, 0.0f,
-					dejudderGeometry, w, h, next, dejudder->SubField(), &matcher, dejudder->Camera(), true) && next)
+			const bool fieldRan = dejudderNextVectorField->Run(dejudder->Field(), dejudder->FrameTrust(), dejudder->GetSettings().minTrustedShare, 0.0f,
+				dejudderGeometry, w, h, next, dejudder->SubField(), &matcher, dejudder->Camera(), true, cameraIn);
+			if (cameraIn && !dejudderNextVectorField->CameraApplied())
+				cameraConsumer->NotePassFailed(VpRepair::CameraConsumerKind::DitherVectors);
+			if (fieldRan && next)
 			{
 				dejudderNextVectors = next;
 				dejudderNextVectorsSequence = nextSourceSequence;
