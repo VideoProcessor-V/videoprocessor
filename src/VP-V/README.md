@@ -13,6 +13,7 @@ each an `#include <VP-V/...>` with a comment naming the folder.
 | [`gui/`](gui/README.md) | VP's GUI side: the status adapter (Ctrl+I rows, crash-state and report lines) and VP's shortcuts | `VideoProcessorDlg.cpp` includes `gui/VpStatusAdapter.h` (one call per site); the renderer answers `vpv.modules.v1` Status("vp") with `core/StatusText.h` |
 | [`config/`](config/README.md) | The VP-V Config section (the settings agent builds it, self-contained) | Generated from `docs/design/slots.json` |
 | [`tests/`](tests/README.md) | VP-V unit tests | Compiled by `VideoProcessor-Test` (filter "VP-V") |
+| [`host/`](host/README.md) | Fragments compiled inside Bill's renderer translation unit (refs/112 P2 interim) | One tagged `#include` line per fragment in `LibplaceboVideoRenderer.cpp` |
 
 ## Conventions (the reference example for future modules)
 

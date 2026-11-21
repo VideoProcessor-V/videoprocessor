@@ -4917,27 +4917,14 @@ struct LibplaceboVideoRenderer::Impl
 	std::atomic<bool> earlyEfficiency{ false };     // efficiency_fixes: every mode + guard (off: the old rule)
 	bool earlyGuardChecked = false;
 	SteadyClock::time_point earlyGuardCheckedAt{};
-	bool EarlyRequested() const;   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	bool EarlyActive() const;   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
 	const std::unique_ptr<EarlyUpload> earlyUpload = std::make_unique<EarlyUpload>();
 	bool earlyOpenFailed = false;
 	std::atomic<size_t> earlyUploadQueueTarget{ AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH + 1 };   // the queue target (L4)
 	uint64_t rawAnalysisLoggedGeneration = 0;
 	uint64_t earlyUsed = 0, earlyFallback = 0;
 	uint64_t earlyLate = 0, earlyWaited = 0;   // render thread: render upload because the early upload had not started / waits on a running upload
-	// Render thread, each raw frame: the pool open when wanted (closed when not).
-	// Efficiency audit 2026-10-24 #3: the decision is EarlyUploadPolicy's (VRAM guard by need,
-	// re-checked every 5 s while closed); a guard refusal is listed under "Fallbacks engaged".
-	void SyncEarlyUpload(size_t frameBytes);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	// Render thread: the early-uploaded texture of a payload (with its GPU wait
-	// queued), or nullptr (the unpack uploads from the frame).
-	// late: the render uploads because the early upload had not started; waitedMs: time blocked on
-	// a running conversion-thread upload (timed apart from the unpack submit).
 	struct EarlyTake { bool late = false; double waitedMs = 0.0; };
 	FallbackCatalog::EarlyUploadRenderUploads earlyRenderUploads;   // "Fallbacks engaged: early upload frames"
-	pl_tex EarlyTexture(const QueuedFrame::ConvertedPayload& payload, EarlyUpload::Slot*& slot, EarlyTake* take = nullptr);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	// The upload timers of one raw payload (efficiency timers T4), the wait booked apart.
-	void BookUploadTimers(pl_tex early, const EarlyTake& take, double startMs);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
 	std::atomic<int> rawBuffersPeak{ 0 };
 	std::atomic<bool> rgbGpuFailed{ false };
 	std::unique_ptr<GpuRgbUnpack> rgbUnpack;
@@ -5003,17 +4990,9 @@ struct LibplaceboVideoRenderer::Impl
 	bool dejudderRgbBt2020 = false;
 	pl_tex dejudderRgbScratch = nullptr;
 	bool rgbGpuLogged = false;
-	void CaptureApplySettings();   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	void CaptureReleaseGpu();   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	bool CaptureConvert(RendererExtension::ConvertContext& cc);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	void CaptureAfterPublish(RendererExtension::PublishView& pv);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
 	// entrance_gpu_drain (VP-V/modules/scaling/rebase/EntranceGpuDrain.h, group E): call sites only.
 	// S1 notes every entrance run through EntranceHost::OnStagesRun.
 	EntranceGpuDrain::Drain entranceDrain;
-	void DrainEntranceBeforeRender();   // VPV-HOOK P4-5: defined in VP-V/segments/EntranceHostMembers.inl
-	void PlanEntrance(pl_frame& renderImage, pl_frame& target, const pl_frame& image, uint64_t sourceSequence, double captureRateHz, double nominalSourceRateHz, const VideoState& state);   // VPV-HOOK P4 e: defined in VP-V/segments/EntrancePlanner.inl
-	void ResetEntrancePlan();   // VPV-HOOK P4 e: defined in VP-V/segments/EntrancePlanner.inl (the Original switch hands the planner outputs back to native)
-	bool DrawFrame(const pl_frame& source, const pl_frame& destination, pl_render_params& parameters, const pl_frame& image, uint64_t sourceSequence, uint64_t nextSourceSequence, bool cadenceRepeat, const pl_render_errors& renderErrors, const TemporalHistoryPolicy::Decision& temporalEntrance, bool extendedRangeRelabelled);   // VPV-HOOK P4 g: defined in VP-V/segments/EntranceHostMembers.inl
 
 	// S1, the entrance segment (VP-V/segments/EntranceSegment.h; WP-8, M2 steps 10-13): the input
 	// side at source size - re-base, [repair A], deband, texture restore / detail pulse, [4K route] -
@@ -5087,46 +5066,14 @@ struct LibplaceboVideoRenderer::Impl
 	bool entranceOnceAheadNow = false;     // set when this call made the estimate (the extras switch to the snapshot)
 	uint64_t entranceOnceAheadFailedFor = 0;
 	std::string entranceOnceAheadFailure;
-	bool EntranceOnceSnapshotFor(uint64_t aSequence) const;   // VPV-HOOK P4 g: defined in VP-V/segments/EntranceHostMembers.inl
-	bool EntranceOnceFieldAhead(uint64_t aSequence, uint64_t bSequence, std::string& why);   // VPV-HOOK P4-5: defined in VP-V/segments/EntranceHostMembers.inl
-	bool DejudderLiveFieldFor(uint64_t sequence) const;   // VPV-HOOK P4 g: defined in VP-V/segments/EntranceHostMembers.inl
 
 	// A crossfade between source resolutions renders both paths per picture: the per-picture
 	// stages there (visible), never a processed picture of the other path.
 	bool EntranceOnceCrossfading() const { return rebaseFade < 1.0 && !temporalRenderer.Active(); }
 
-	// B3 for the timeline's picture between frames (interpolation, hiccup gap pairs): interpolated
-	// from the processed A and B. True: `frame` is the picture (no further entrance stages).
-	bool EntranceOncePhasePicture(const pl_frame& source, uint64_t sequence, uint64_t nextSequence, const pl_frame* image, pl_frame& frame, const OwnedEntrance** heldA = nullptr);   // VPV-HOOK P4-5: defined in VP-V/segments/EntranceHostMembers.inl
-
-	// B3 for a de-judder extra on the source path (the warp, or Stage A interpolation): the
-	// processed A (and B). False: today's path (the raw planes, then the per-picture stages).
-	bool EntranceOnceExtra(const pl_frame& image, uint64_t sequence, uint64_t nextSequence, bool interpolating, const Dejudder::Planes& a, Dejudder::Planes& processedA, Dejudder::Planes& processedB, const pl_frame*& processedFrame);   // VPV-HOOK P4-5: defined in VP-V/segments/EntranceHostMembers.inl
 	pl_frame entranceOnceExtraFrame{};   // the extra's processed A as drawn (EntranceSegment::OwnedFrame)
 
-	// Hunt 3 F1: the crossfade mixed in the output signal domain (CrossfadeMix.h): `from` (the
-	// path being left) rendered with the picture-stage hooks and captured at PRE_OUTPUT, then
-	// `to` rendered with the mix hook right after the extended-range late restore. BTB/WTW are
-	// carried exactly (no linear-light clamp), the late restore runs once per path before the
-	// mix. False (nothing shown yet): the caller falls back to libplacebo's frame mixer.
-	bool RenderCrossfadeMix(const pl_frame& from, const pl_frame& to, const pl_frame& destination, const pl_render_params& parameters, const pl_color_space* historyColor, double weight);   // VPV-HOOK P4-5: defined in VP-V/segments/EntranceHostMembers.inl
-
-	bool UnpackRgbPayload(const QueuedFrame::ConvertedPayload& payload, int width, int height, bool bt2020, pl_tex& rgb, pl_tex& luma);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	// dv_tunnel_gpu_unpack: the CPU unpack of a tunnel picture handed on raw
-	// whose GPU unpack failed (the formatter's rows, single-threaded), into
-	// pixels in its P216 layout; false when the formatter no longer has the
-	// frame's geometry.
 	std::vector<BYTE> dvFallbackPixels;
-	bool UnpackDolbyVisionOnCpu(const QueuedFrame::ConvertedPayload& payload, int width, int height, std::vector<BYTE>& pixels);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	// dv_tunnel_gpu_unpack: a Dolby Vision tunnel picture's planes (the CPU
-	// formatter's, exactly) unpacked on the GPU, or false (and the session back
-	// to the CPU unpack, with the fallback shown: Ctrl+I line, one-time notice, Config status) when it fails.
-	bool UnpackDolbyVisionPayload(const QueuedFrame::ConvertedPayload& payload, int width, int height, pl_tex (&planes)[2],   // VPV-HOOK
-		bool sessionFallback);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
-	// The planes of a raw payload: the GPU unpack, or false (and the session
-	// back to the CPU path) when it fails.
-	bool UnpackRawPayload(const QueuedFrame::ConvertedPayload& payload, int width, int height, pl_tex (&planes)[2],   // VPV-HOOK
-		bool sessionFallback = true);   // P10: defined in VP-V/modules/input/capture/CaptureImpl.inl   // VPV-HOOK
 	// VPV-HOOK M2 P5b-2: the de-judder policy and per-vsync timeline state (VP-V/modules/motion/consumers/DejudderState.h);
 	// one alias per moved member, deleted with its last reader outside the module (module README, alias table).
 	VpMotion::DejudderPolicyState dejudderPolicy;
@@ -5535,8 +5482,6 @@ struct LibplaceboVideoRenderer::Impl
 	Dejudder::Planes vpPhaseA, vpPhaseB;
 	Interpolator::Motion vpPhaseMotion;
 	float vpPhaseT = 0.0f;
-	// The raw interpolation into vpPhasePlanes (today's path; B3's fallback).
-	bool RunVpPhaseInterpolation();   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
 	uint64_t dejudderNextUploadedSequence = 0;   // the source frame in dejudderNextTextures (B)
 	// Efficiency round 2026-10-18 (efficiency_fixes, UploadReuse.h): how dejudderNextTextures /
 	// dejudderAheadTextures were filled (swapped with them), so that the frame shown takes
@@ -5572,33 +5517,6 @@ struct LibplaceboVideoRenderer::Impl
 	// does not release, and a format change across it must still release.
 	std::atomic<bool> motionLastStateReset{ false };
 	unsigned long long vpSkippedFrames = 0, vpPhasePictures = 0, vpHeldPictures = 0, vpGapPairs = 0, vpGapPairsRefused = 0;
-	// The display rate the timeline schedules at: measured when known, else the monitor's.
-	// Bug hunt 2026-10-17 (timing_continuity_fixes): the last good measurement is held
-	// while a cadence reset zeroes it (DisplayRateHold); the monitor's rate only when
-	// nothing was measured since start or a mode change. Render thread.
-	double TimelineDisplayHz() const;   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	// The timeline presents while the interpolation policy interpolates (the last
-	// decision; a change takes effect from the next frame), never in low latency.
-	bool VpTimelineWanted() const;   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	// The picture at vpOutputPhase between A (the uploaded planes) and B (the next
-	// frame's planes, uploaded for the estimate), into vpPhasePlanes. With the pair's
-	// vectors valid: the interpolator; without (an invalidation, no estimate): its
-	// no-vector fallback (hold the nearest frame, or blend); B missing: A (hold).
-	void PrepareVpPhasePicture(uint64_t sourceSequence, uint64_t nextSourceSequence, bool lossless422, bool fullRange);   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	bool VpStageBFrame(uint64_t sourceSequence, uint64_t nextSourceSequence, bool phaseUploadable, bool lossless422Upload,
-		bool fullRange);   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	template<class AsADone> bool DrawVpPhasePicture(const pl_frame& source, const pl_frame& image, pl_frame& frame,
-		uint64_t sourceSequence, uint64_t nextSourceSequence, bool& entranceOnceDone, bool& bAlreadyA, const AsADone& bAsADone);   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	MotionConfig::Settings ResolveMotionEngine(bool fileMotionOff);   // VPV-HOOK M2 P5b-5: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	bool PlanVpOutputs(RendererExtension::OutputPlan& plan);   // VPV-HOOK M2 P5b-5: R10 PlanOutputs (PhaseTimeline.inl)
-	void NoteTimelinePlanned(bool planned);   // VPV-HOOK M2 P5b-5: no stale timeline flags without a plan (PhaseTimeline.inl)
-	void RegisterDejudderCacheFrame(const pl_frame& target, const pl_frame& renderImage, const SubtitleCutPasteGeometry& relocatedSubtitle,   // VPV-HOOK M2 P5b-6
-		bool subtitleCompositionSucceeded, bool nlsSubmitted, bool cadenceRepeat, uint64_t sourceSequence);   // defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	// A picture between frames is drawn for this image: Stage B's picture is ready and the
-	// image renders A's own planes (a subtitle-composed picture keeps A and its A-aligned
-	// consumers: the residual hold motion, the grain field, the occlusion mask).
-	bool VpPhaseDrawn(const pl_frame& image) const;   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	void LogVpTimeline(const char* what);   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
 	bool dejudderMaskParamSet = false;
 	bool grainToleranceParamSet = false;
 	bool dejudderFillIgnoredLogged = false;   // D5 with the rendered warp (logged once)
@@ -5758,8 +5676,6 @@ struct LibplaceboVideoRenderer::Impl
 		want(C::MotionIntent, vpv.motion.intent.intentInterpreter && vpv.motion.intent.intentInterpreter->Active());
 		return in;
 	}
-	// The sigma-delta's vectors on a frame whose extras do not run (W2-C8): defined in VP-V/modules/motion/estimation/DitherVectorSourceHost.inl.
-	void BuildSigmaDeltaVectorsWithoutExtras(uint64_t, uint64_t);   // (source sequence, next source sequence)
 	// output.dither's vector producers run only while the slot runs (WP-13, DitherSlot.h).
 	bool DitherVectorsSupported() const
 	{
@@ -5776,8 +5692,6 @@ struct LibplaceboVideoRenderer::Impl
 	std::mutex dejudderStatusMutex;
 	std::string dejudderStatus;
 	ULONGLONG dejudderStatusTick = 0;
-	void PublishDejudderStatus(bool force = false);   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
-	void ReleaseDejudder();   // VPV-HOOK M2 P5b-4: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
 	double sourceUploadCpuLastMs = 0.0;
 	double sourceUploadCpuIntervalTotalMs = 0.0;
 	double sourceUploadCpuIntervalPeakMs = 0.0;
@@ -6198,9 +6112,6 @@ struct LibplaceboVideoRenderer::Impl
 		for (size_t i = start; i < frameHooks.size(); ++i)
 			frameSlotHooks.emplace_back(frameHooks[i], slot);
 	}
-	void OrderFrameSlotHooks();   // VPV-HOOK P4-2: defined in VP-V/segments/CoreSegments.inl
-	void ReportRenderErrors();   // VPV-HOOK P4-4: defined in VP-V/segments/CoreSegments.inl
-	void CollectFrameHooks(pl_frame& baseTarget, pl_frame& renderImage, pl_frame& target, const int width, const int height, bool cadenceRepeat, uint64_t frameGeneration, uint64_t sourceSequence, double captureRateHz, const double nominalSourceRateHz, const VideoState& state, const VideoFrame& videoFrame, const std::shared_ptr<const QueuedFrame::ConvertedPayload>& convertedPayload, HdrPeakAnalysisCrop::TrustedPicture& hdrTrustedPicture, SubtitleCutPasteGeometry& relocatedSubtitle, SubtitleBoxPadding& safeSubtitlePadding, bool subtitleCompositionSucceeded, const pl_hook* submittedNls, const bool lowLatencyQueue, CustomHookChain::TemplateValues& hookTemplates, SigmaDeltaVectors::NextVectorGuard& nextVectorGuard, pl_render_params& frameParams, pl_render_errors& renderErrors, bool& extendedRangeRelabelled, TemporalHistoryPolicy::Decision& temporalEntrance);   // VPV-HOOK P4 f: defined in VP-V/segments/CoreSegments.inl
 	// WP-12: VP's calibration glue (output.calibration_lut VP stage, patterns, calibration getters).
 	CalibrationLutHost::Adapter calibrationHost;
 	std::vector<const pl_hook*> userFrameHooks;   // the S2 edge: the user's shaders this frame
@@ -6273,7 +6184,6 @@ struct LibplaceboVideoRenderer::Impl
 	// output hooks follow it. Rebuilt from the settings on every settings apply.
 	PipelineSlots::Registry pipelineSlots;
 	std::string pipelineStateLogged;
-	void UpdatePipelineSlots(const RendererSettings& settings);   // VPV-HOOK P4-2: defined in VP-V/segments/CoreSegments.inl
 	// r6 fix 4: render-ahead only inside the fixed delay budget (RenderAhead::FitDelayBudget).
 	// render_ahead on but its lead not given back by the queue: off for this source (the plain
 	// per-refresh path, exactly as render_ahead off), listed under "Fallbacks engaged".
@@ -14705,40 +14615,6 @@ struct LibplaceboVideoRenderer::Impl
 		RunDejudderPolicy(DejudderEstimateCall{ next, current, contract, width, height, rowBytes, chromaHeight, lossless422,
 			flipped, sourceSequence, cadenceRepeat, nativeRgb, interlaced, sourceHz, nextSourceSequence });   // VPV-HOOK M2 P5b-3
 	}
-	using DejudderEstimateCall = VpMotion::DejudderEstimateCallT<QueuedFrame::ConvertedPayload, VideoFrameFormatterOutputContract>;   // VPV-HOOK M2 P5b-3
-	void RunDejudderPolicy(const DejudderEstimateCall& call);   // VPV-HOOK M2 P5b-3: defined in VP-V/modules/motion/consumers/DejudderPolicyRunner.inl
-	void ConfigureIntentInterpreter();   // VPV-HOOK P11a-f: defined in VP-V/modules/drive/led_compensation/LedIntentMethods.inl
-	void ConfigureIntentMotion();   // VPV-HOOK P11a-f: defined in VP-V/modules/motion/consumers/IntentMotionMethods.inl
-	void ConfigureIntentAmbient();   // VPV-HOOK P11a-f: defined in VP-V/modules/drive/led_compensation/LedIntentMethods.inl
-	double IntentTargetBlackNits(uint64_t sourceSequence);   // VPV-HOOK P11a-f: defined in LedIntentMethods.inl
-	double EaseBlackShare(double measured, bool haveMeasurement);   // VPV-HOOK P11a-f: defined in IntentMotionMethods.inl
-	void EvaluateIntentBlackDisplay(const SceneDescriptor& scene, const DisplayProfile& display);   // VPV-HOOK P11a-f: defined in LedIntentMethods.inl
-	double IntentFrameBlackNits(uint64_t sourceSequence, bool inputIsSdr, const pl_frame& image);   // VPV-HOOK P11a-d: defined in VP-V/modules/drive/led_compensation/LedSdrLiftMethods.inl
-	void UpdateAmbientSdrLift(double renderBlackNits, bool inputIsSdr, const pl_frame& image);   // VPV-HOOK P11a-d: defined in LedSdrLiftMethods.inl
-	static double LedDisplayGamma(enum pl_color_transfer transfer);   // VPV-HOOK P11a-d: defined in LedSdrLiftMethods.inl
-	bool PresentCalibrationPattern();   // VPV-HOOK P11a-e: defined in VP-V/modules/output/calibration_lut/CalibrationPresentMethods.inl
-
-	void WarmIdleMotionEngine(const VideoFrameFormatterOutputContract& contract, bool lossless422, bool nativeRgb);   // VPV-HOOK P5a-5: defined in VP-V/modules/motion/estimation/EngineKeeper.inl
-
-	void PollMotionEngineBudget(int width, int height, bool engineHeld);   // VPV-HOOK P5a-5: defined in VP-V/modules/motion/estimation/EngineKeeper.inl
-	bool QueryMotionEngineBudget(uint64_t& usage, uint64_t& budget);   // VPV-HOOK P5a-5: defined in VP-V/modules/motion/estimation/EngineKeeper.inl
-
-	// Interpolation: the decision when it changes (at most one line per 5 s), with the
-	// measured rates it came from.
-	void LogInterpolationDecision(const InterpolationPolicy::Input& in);   // VPV-HOOK M2 P5b-3: defined in VP-V/modules/motion/consumers/DejudderPolicyRunner.inl
-
-	// Estimate ahead: at most one line per 5 s, with the paths so far and the
-	// last reason a frame was not estimated ahead.
-	void LogDejudderAhead();   // VPV-HOOK M2 P5b-3: defined in VP-V/modules/motion/consumers/DejudderPolicyRunner.inl
-
-	bool UploadDejudderPlanes(const std::shared_ptr<const QueuedFrame::ConvertedPayload>& payloadPtr, pl_tex (&dst)[2], DejudderPlaneUpload* upload = nullptr, uint64_t sequence = 0);   // VPV-HOOK P5a-5: defined in VP-V/modules/motion/estimation/VectorEngineEstimate.inl
-
-	bool TakeNextPlanes(const std::shared_ptr<const QueuedFrame::ConvertedPayload>& payload, uint64_t sourceSequence, int width, int height, int chromaHeight, size_t rowBytes, bool flipped, pl_plane* out);   // VPV-HOOK P5a-5: defined in VP-V/modules/motion/estimation/VectorEngineEstimate.inl
-
-	bool RunDejudderEstimate(const Dejudder::Planes& a, const Dejudder::Planes& b, uint64_t aSequence, uint64_t bSequence, bool ahead = false);   // VPV-HOOK P5a-5: defined in VP-V/modules/motion/estimation/VectorEngineEstimate.inl
-
-	bool EstimateAhead(uint64_t sourceSequence, uint64_t nextSourceSequence, bool renderedPath, AlphaFrameGpuTimingScope* timing = nullptr, bool forEntranceOnce = false);   // VPV-HOOK P5a-5: defined in VP-V/modules/motion/estimation/VectorEngineEstimate.inl
-
 	// Stage 6b-2: extra presents. After A's own present, each further
 	// refresh A owns gets one picture of A warped by s*delta, presented one
 	// at a time: wait until the previous picture is on screen, ask
@@ -14771,11 +14647,6 @@ struct LibplaceboVideoRenderer::Impl
 		const std::function<bool()>* nextFrameArrived = nullptr;
 		int64_t swapEndQpc = 0;   // render-ahead: when A's Present returned (the target lead's base)
 	};
-
-	void DejudderHold(const char* why);   // VPV-HOOK M2 P5b-3: defined in VP-V/modules/motion/consumers/DejudderPolicyRunner.inl
-
-	// The last hold lines at teardown, so the last holds are never lost.
-	void FlushDejudderHolds();   // VPV-HOOK M2 P5b-3: defined in VP-V/modules/motion/consumers/DejudderPolicyRunner.inl
 
 	bool PresentDejudderExtras(const DejudderExtrasFrame& f)
 	{
@@ -24928,6 +24799,7 @@ releaseDriftBaseRetention =
 		std::lock_guard<std::mutex> guard(renderMutex);
 		return d3d11 && pl_gpu_is_failed(d3d11->gpu);
 	}
+	#include <VP-V/host/LvrImplMembers.h>   // S8 (refs/112 P2 interim, A20-CC L2): the VP-V Impl member-function declarations, bodies in the .inl files after Impl   // VPV-HOOK
 	// VPV-HOOK M2 P5b-2: the de-judder module's views (vpv.dejudder.v1, vpv.phase_timeline.v1) and its host binding
 	VpMotion::DejudderView dejudderView{ dejudderPolicy, dejudderEstimatedSequence,
 		[](void* self, const char* why) { static_cast<Impl*>(self)->DejudderHold(why); }, this };
