@@ -242,6 +242,25 @@ namespace FillerEdgeEntryTestsNs
 			Require(e.kind == Kind::NewContent && e.entry == Entry::OutsideA, L"the blended vector is edge-checked");
 		}
 
+		TEST_METHOD(PhaseIndependentRuleMatchesEveryPhase)
+		{
+			CameraModel::Rect r;
+			r.left = 0; r.top = 0; r.right = 640; r.bottom = 352;
+			for (double px = 8.0; px < 640.0; px += 24.0)
+			{
+				const bool rule = AnyPhaseInside(r, px, 100.0, 24.0, 0.0, 0.0);
+				bool all = true;
+				for (int i = 0; i <= 10; ++i)
+				{
+					const double t = i / 10.0;
+					all = all && InsidePicture(r, px - t * 24.0, 100.0, 0.0) && InsidePicture(r, px + (1.0 - t) * 24.0, 100.0, 0.0);
+				}
+				Require(rule == all, L"the two-point rule equals the all-phase check");
+			}
+			Require(!AnyPhaseInside(r, 8.0, 100.0, 24.0, 0.0, 0.0), L"near the left edge: refused");
+			Require(AnyPhaseInside(r, 320.0, 100.0, 24.0, 0.0, 0.0), L"mid picture: accepted");
+		}
+
 		TEST_METHOD(MarginAndDeterminism)
 		{
 			auto rec = Record(Fill(24.0f), Fill(0.0f));

@@ -63,6 +63,20 @@ namespace Dejudder
 	const char* SweepMedianGlslForTest();
 	const char* SmoothHeaderGlslForTest();
 
+	// K8-2 (C4): the camera model's fill of the matcher's untrusted blocks (MotionWarp::FillFromCamera). Plain values (no camera
+	// types): the P8 label texture of the pair and the accessor constants the camera binding made for the occlusion filler.
+	struct CameraFill
+	{
+		pl_tex labels = nullptr;        // rgba32f per block (modelX, modelY, |residual|, code)
+		int gridW = 0, gridH = 0;
+		float weight = 0.0f;
+		int prefer = 0;
+		float absThr = 0.0f, relThr = 0.0f;
+		int picture[4] = { 0, 0, 0, 0 };   // active picture, source px (left, top, right, bottom); empty = the whole field
+	};
+	// The fill pass's GLSL header (camera_field_vector) and body, for the golden-text test.
+	const char* CameraFillBodyGlslForTest();
+
 
 	struct Planes
 	{
@@ -427,6 +441,15 @@ namespace Dejudder
 		// rule can be tested on a constructed field.
 		bool Smooth(pl_tex raw);
 
+		// K8-2 (C4): after Estimate, a block the matcher could not trust (trust 0) that the camera labels as a CAMERA block takes the
+		// model vector (CameraModel::FieldVector Step 2, the policy weight blends it with the held value) with trust 1 and error 0, in
+		// place in Field() (a scratch pass and a copy back: the pointer the motion segment published stays valid). A block whose
+		// back-projection (p - v or p + v) leaves the active picture is NEW content and stays as today (held): the rule holds for
+		// every phase in [0, 1] (the field is made before the phase is known; the CPU mirror is FillerEdgeEntry::AnyPhaseInside).
+		// Object / Unknown / Overlay blocks and trusted blocks are untouched. No Estimate yet, no labels or an empty grid: false and
+		// nothing changed. The frame trust and the cut / fade decisions are NOT recomputed (they were made on the measured field).
+		bool FillFromCamera(const CameraFill& fill);
+
 		// 11a E1's second sweep on a given first-sweep result (forward
 		// direction, half-resolution vectors as Forward()) into Forward(), with
 		// the last Estimate's planes, global vector and previous searches.
@@ -743,6 +766,7 @@ namespace Dejudder
 		bool snapMaskValid = false;
 		pl_tex stillField = nullptr, stillSub = nullptr;   // the identical-block pass's scratch outputs (copied back)
 		pl_tex verifyField = nullptr;   // M5's output, swapped with the field
+		pl_tex cameraFillField = nullptr;   // K8-2: FillFromCamera's scratch output (copied back, never swapped)
 		bool holdResetPending = false;  // H2's state cleared at the next Estimate
 		pl_tex pixelMask = nullptr;     // M6: A's half-resolution weights
 		pl_tex vectorOk = nullptr;      // M6: blocks whose vector M6 may use (r = 1)

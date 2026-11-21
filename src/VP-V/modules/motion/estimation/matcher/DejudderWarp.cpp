@@ -10,6 +10,7 @@
 #include <VP-V/modules/motion/estimation/GapSeed.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
 #include <VP-V/core/RobustStatsShaders.h>
 #include <VP-V/core/GpuAttributionPl.h>
 
@@ -2353,7 +2354,7 @@ if (q.x < size.x && q.y < size.y) {
 			&rawField, &globalVector[0], &globalVector[1], &strengthState, &fillOcclusion,
 			&sweep[0], &sweep[1], &ofSearch[0], &ofSearch[1], &ofNone, &previousSearch[0], &previousSearch[1], &qpelField, &subField,
 			&subSearch[0], &subSearch[1], &holdState[0], &holdState[1], &subHoldState[0], &subHoldState[1],
-			&hystField, &hystSub, &globalSad2, &globalSad1, &globalPick, &globalBothSad2, &globalBothSad1, &globalBothPick, &snapField, &snapTrust, &snapSub, &snapCamera, &camera, &globalSecond[0], &globalSecond[1], &fadeState, &aheadTrust, &verifyField, &stillField, &stillSub, &pixelMask, &snapMask, &vectorOk, &snapVectorOk, &picture,
+			&hystField, &hystSub, &globalSad2, &globalSad1, &globalPick, &globalBothSad2, &globalBothSad1, &globalBothPick, &snapField, &snapTrust, &snapSub, &snapCamera, &camera, &globalSecond[0], &globalSecond[1], &fadeState, &aheadTrust, &verifyField, &cameraFillField, &stillField, &stillSub, &pixelMask, &snapMask, &vectorOk, &snapVectorOk, &picture,
 			&ofFlowTex[0], &ofFlowTex[1], &ofWeight, &cgGuide, &cgCode, &cgKeep[0], &cgKeep[1], &cgCounts, &seedCheck })
 			pl_tex_destroy(gpu, tex);
 		for (int i = 0; i < 2; ++i) { ofFlow[i].Release(); }
@@ -4459,6 +4460,84 @@ if (b.x < blocks.x && b.y < blocks.y) {
 	const char* FieldVectorGlsl()
 	{
 		return WARP_HEADER;
+	}
+
+	namespace
+	{
+		// K8-2: untrusted blocks only; the vector is camera_field_vector's Step 2 (Model / Blend only); both back-projections p - v and
+		// p + v must stay inside the picture (inside is convex and p is inside, so every phase in [0, 1] is inside too).
+		const char* const CAMERA_FILL_BODY = R"GLSL(
+ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+ivec2 blocks = imageSize(dst);
+if (b.x < blocks.x && b.y < blocks.y) {
+    vec4 f = texelFetch(src_field, b, 0);
+    if (f.z < 0.5) {
+        vec2 o;
+        int c = camera_field_vector(b, false, f.xy, o);
+        if (c == 1 || c == 2) {
+            vec2 p = (vec2(b) + vec2(0.5)) * 16.0;
+            vec2 q0 = p - o;
+            vec2 q1 = p + o;
+            if (all(greaterThanEqual(q0, pic_min)) && all(lessThanEqual(q0, pic_max)) &&
+                all(greaterThanEqual(q1, pic_min)) && all(lessThanEqual(q1, pic_max)))
+                f = vec4(o, 1.0, 0.0);
+        }
+    }
+    imageStore(dst, b, f);
+}
+)GLSL";
+		const char* const CAMERA_FILL_COPY_BODY = R"GLSL(
+ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+ivec2 blocks = imageSize(dst);
+if (b.x < blocks.x && b.y < blocks.y)
+    imageStore(dst, b, texelFetch(src_field, b, 0));
+)GLSL";
+		const std::string& CameraFillHeader()
+		{
+			static const std::string header = std::string("#define camera_grid ivec2(camera_grid_w, camera_grid_h)\n") +
+				CameraModel::CameraFieldVectorGlsl();
+			return header;
+		}
+	}
+
+	const char* CameraFillBodyGlslForTest()
+	{
+		return CAMERA_FILL_BODY;
+	}
+
+	bool MotionWarp::FillFromCamera(const CameraFill& fill)
+	{
+		if (!estimated || !field || !fill.labels || fill.gridW <= 0 || fill.gridH <= 0)
+			return false;
+		pl_tex_params params = field->params;
+		if (!pl_tex_recreate(gpu, &cameraFillField, &params))
+		{
+			error = "cannot create the camera fill field";
+			return false;
+		}
+		const int enabled = 1;
+		const float weight = fill.weight, absThr = fill.absThr, relThr = fill.relThr;
+		const int prefer = fill.prefer, gridW = fill.gridW, gridH = fill.gridH;
+		const bool havePicture = fill.picture[2] > fill.picture[0] && fill.picture[3] > fill.picture[1];
+		const float picMin[2] = { havePicture ? static_cast<float>(fill.picture[0]) : 0.0f,
+			havePicture ? static_cast<float>(fill.picture[1]) : 0.0f };
+		const float picMax[2] = { havePicture ? static_cast<float>(fill.picture[2]) : static_cast<float>(blocksX * 16),
+			havePicture ? static_cast<float>(fill.picture[3]) : static_cast<float>(blocksY * 16) };
+		const pl_shader_var vars[8] = { { pl_var_int("camera_enabled"), &enabled, true }, { pl_var_float("camera_weight"), &weight, true },
+			{ pl_var_int("camera_prefer"), &prefer, true }, { pl_var_float("camera_abs_thr"), &absThr, true },
+			{ pl_var_float("camera_rel_thr"), &relThr, true }, { pl_var_int("camera_grid_w"), &gridW, true },
+			{ pl_var_int("camera_grid_h"), &gridH, true }, { pl_var_vec2("pic_min"), picMin, true } };
+		const pl_shader_var picMaxVar[1] = { { pl_var_vec2("pic_max"), picMax, true } };
+		std::vector<pl_shader_var> all(vars, vars + 8);
+		all.push_back(picMaxVar[0]);
+		const pl_shader_desc fillDesc[3] = { Sampled("camera_model", fill.labels, false), Sampled("src_field", field, false),
+			Storage("dst", cameraFillField) };
+		if (!Dispatch("VideoProcessor de-judder: camera fill (K8-2)", CameraFillHeader().c_str(), CAMERA_FILL_BODY, fillDesc, 3,
+				all.data(), static_cast<int>(all.size()), blocksX, blocksY, 8))
+			return false;
+		const pl_shader_desc copyDesc[2] = { Sampled("src_field", cameraFillField, false), Storage("dst", field) };
+		return Dispatch("VideoProcessor de-judder: camera fill copy back (K8-2)", nullptr, CAMERA_FILL_COPY_BODY, copyDesc, 2,
+			nullptr, 0, blocksX, blocksY, 8);
 	}
 
 	const char* SweepMedianGlslForTest()

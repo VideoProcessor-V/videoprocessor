@@ -70,6 +70,13 @@ namespace FillerEdgeEntry
 		return x >= r.left + margin && x <= r.right - margin && y >= r.top + margin && y <= r.bottom - margin;
 	}
 
+	// CPU mirror of the camera fill shader's edge rule (DejudderWarp FillFromCamera): the vector is applied only when both
+	// p - v and p + v are inside the picture; by convexity every phase in [0, 1] is then inside too, so no phase is needed.
+	inline bool AnyPhaseInside(const CameraModel::Rect& r, double px, double py, double vx, double vy, double margin)
+	{
+		return InsidePicture(r, px - vx, py - vy, margin) && InsidePicture(r, px + vx, py + vy, margin);
+	}
+
 	// One block. `measuredTrusted` / (mx, my) are the caller's measured vector and trust, or its hold value when untrusted.
 	inline BlockResult Classify(const CameraModel::Policy& policy, const CameraModel::BlendState& state,
 		const CameraModel::CameraMotion* record, const Geometry& geo, int bx, int by, bool measuredTrusted, float mx, float my)

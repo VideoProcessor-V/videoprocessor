@@ -29,6 +29,7 @@
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
+#include <VP-V/modules/motion/consumers/CameraFillInterface.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 
 #include <cstdint>
@@ -71,8 +72,11 @@ namespace Vpv
 			bool OnFrame(RE::FrameContext&) override;
 			void OnStatus(const RE::Context&, RE::StatusKind, std::vector<std::string>&, const char*, const char*) override;
 			bool OnCommand(const RE::Context&, const char*, const char*, std::string&) override;
+			// K8-2: Query("vpv.camera_fill.v1") -> VpMotion::ICameraFillDirectory (the de-judder host's filler binding; consumers/CameraFillInterface.h).
+			void* Query(const char* iid) override;
 
 			// Diagnostics and tests.
+			VpMotion::ICameraFill* FillOf(const void* host);   // null: no camera state for the host, or camera_use_filler off
 			bool Active(const void* host) const;                    // report mode is on for this renderer
 			CameraLink::CameraLinkCore* CoreOf(const void* host) const;   // null without one (render thread / tests)
 			size_t HostStates() const;

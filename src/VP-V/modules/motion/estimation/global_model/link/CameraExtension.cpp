@@ -5,6 +5,7 @@
 #include "CameraExtension.h"
 
 #include "CameraDump.h"
+#include "CameraFillSource.h"
 #include "CameraLabelFill.h"
 #include "CameraLabelProducer.h"
 #include "CameraLane.h"
@@ -109,6 +110,7 @@ namespace Vpv
 			std::unique_ptr<CameraLink::CameraLinkCore> core;   // render thread only
 			std::unique_ptr<CameraLink::CameraLabelProducer> labelProducer;
 			std::unique_ptr<CameraLink::CameraLabelFill> labelFill;
+			std::unique_ptr<CameraLink::CameraFillSource> fill;   // K8-2: the occlusion filler's binding (lazily built; render thread)
 			std::unique_ptr<CameraLink::CameraGuidanceAdapter> adapter;
 			uint64_t adapterEra = 0;   // W1-C2a A3: the engine's validity epoch (FieldEra) the adapter last saw (0 = none yet)
 
@@ -337,6 +339,42 @@ namespace Vpv
 			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
 			return st && st->active.load(std::memory_order_acquire);
 		}
+		namespace
+		{
+			class FillDirectory : public VpMotion::ICameraFillDirectory
+			{
+			public:
+				explicit FillDirectory(CameraExtension& ext) : ext_(ext) {}
+				VpMotion::ICameraFill* FillFor(const void* host) override { return ext_.FillOf(host); }
+			private:
+				CameraExtension& ext_;
+			};
+		}
+
+		void* CameraExtension::Query(const char* iid)
+		{
+			if (!iid || std::strcmp(iid, VpMotion::kCameraFillQueryId) != 0)
+				return nullptr;
+			static FillDirectory directory(*this);
+			return static_cast<void*>(static_cast<VpMotion::ICameraFillDirectory*>(&directory));
+		}
+
+		// Off and the Original pathway: null, so the host runs no pass and reads nothing. On: the binding exists even before the fit is
+		// live; every miss is then counted and shown (ConsumerFact::late), never silent.
+		VpMotion::ICameraFill* CameraExtension::FillOf(const void* host)
+		{
+			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
+			if (!st || !st->active.load(std::memory_order_acquire) || !st->cam.Use().filler)
+				return nullptr;
+			if (!st->fill)
+			{
+				CameraHostState* raw = st.get();
+				st->fill.reset(new CameraLink::CameraFillSource([raw]() -> CameraLink::ICameraLink* { return raw->core ? raw->core->Link() : nullptr; }, true));
+			}
+			st->fill->SetEnabled(true);
+			return st->fill.get();
+		}
+
 		CameraLink::CameraLinkCore* CameraExtension::CoreOf(const void* host) const
 		{
 			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);
@@ -1002,6 +1040,15 @@ namespace Vpv
 				in.dumpOn = true;
 				in.dumpDirectory = st.dumpWriter->ClipDirectory();
 				in.dump = st.dumpWriter->Stats();
+			}
+			if (st.fill && st.cam.Use().filler)   // K8-2: the filler's own row (late = frames it ran uncompensated)
+			{
+				ConsumerFact f;
+				f.name = "filler";
+				f.on = true;
+				f.weight = st.fill->Weight();
+				f.late = st.fill->Late();
+				in.consumers.push_back(f);
 			}
 			const StatusText k3 = BuildStatus(in);
 			for (const std::string& l : k3.lines)

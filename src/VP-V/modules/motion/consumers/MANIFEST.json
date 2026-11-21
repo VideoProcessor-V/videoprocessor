@@ -20,6 +20,8 @@
     "src/VP-V/modules/motion/consumers/FrameInterpolator.h",
     "src/VP-V/modules/motion/consumers/OcclusionMaskHook.h",
     "src/VP-V/modules/motion/consumers/FillerEdgeEntry.h",
+    "src/VP-V/modules/motion/consumers/CameraFillInterface.h",
+    "src/VP-V/modules/motion/consumers/CameraFillCall.h",
     "src/VP-V/modules/motion/consumers/tests/FillerEdgeEntryTests.cpp",
     "src/VP-V/modules/motion/consumers/tests/DejudderDecisionTableTests.cpp",
     "src/VP-V/modules/motion/consumers/tests/DejudderDecisionLegacyCopy.h",

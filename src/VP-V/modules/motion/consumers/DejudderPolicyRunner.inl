@@ -14,6 +14,7 @@
 // Render thread (RenderLocked, renderMutex held); FlushDejudderHolds also from the shutdown path (renderMutex).
 #pragma once
 
+#include <VP-V/modules/motion/consumers/CameraFillCall.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicyRunner.h>
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
 
@@ -273,6 +274,7 @@ void LibplaceboVideoRenderer::Impl::RunDejudderPolicy(const DejudderEstimateCall
 		dejudderAhead.NoteEpoch(dejudderEstimatedEpoch);   // E12: the next entry is made in this field's epoch
 		vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;   // T-AR3-N1: the P3 view's pair gate
 		vectorEstimate.dejudderEstimatedPeriods = 1;   // estimated ahead: an adjacent pair
+		if (dejudder) VpMotion::ApplyCameraFill(this, *dejudder, sourceSequence);   // K8-2: the camera fill of the pair now current (off: nothing)
 		LogDejudderAhead();
 		return;
 	}
@@ -309,6 +311,7 @@ void LibplaceboVideoRenderer::Impl::RunDejudderPolicy(const DejudderEstimateCall
 		vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;   // T-AR3-N1 (a gap pair: B != A + 1)
 		// Bug hunt 3 F10: a gap pair's field spans the missed periods too.
 		vectorEstimate.dejudderEstimatedPeriods = InterpolationTimeline::FieldPeriods(fillPair && vpFillGapFrames > 0, vpFillGapFrames);
+		if (dejudder) VpMotion::ApplyCameraFill(this, *dejudder, sourceSequence);   // K8-2: untrusted blocks from the camera product (off: nothing)
 	}
 }
 
