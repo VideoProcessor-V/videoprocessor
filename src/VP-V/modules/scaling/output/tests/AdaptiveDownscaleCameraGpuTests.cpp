@@ -11,6 +11,7 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace VideoProcessorTest
@@ -42,6 +43,22 @@ namespace VideoProcessorTest
 			const pl_hook* ssim = nullptr;
 			pl_tex source = nullptr, field = nullptr, error = nullptr, trust = nullptr, labels = nullptr, notCameraLabels = nullptr;
 			pl_fmt dstFmt = nullptr;
+
+			~Rig()
+			{
+				// the fixture (declared first) is still alive here
+				if (gpu)
+				{
+					pl_tex_destroy(gpu, &source);
+					pl_tex_destroy(gpu, &field);
+					pl_tex_destroy(gpu, &error);
+					pl_tex_destroy(gpu, &trust);
+					pl_tex_destroy(gpu, &labels);
+					pl_tex_destroy(gpu, &notCameraLabels);
+					if (ssim)
+						pl_mpv_user_shader_destroy(&ssim);
+				}
+			}
 
 			void Start()
 			{
@@ -99,6 +116,8 @@ namespace VideoProcessorTest
 			void Frame(AdaptiveDownscale::Module& module, const AdaptiveDownscale::Settings& st, uint64_t sequence, int band,
 				const AdaptiveDownscale::CameraGrain* camera)
 			{
+				pl_tex previousError = error;   // freed once the module no longer holds it (after the new field is set)
+				error = nullptr;
 				SetBand(band);
 				module.SetFrame(st, sequence, 1.0f / 24.0f);
 				module.ClearGrainField();
@@ -109,6 +128,7 @@ namespace VideoProcessorTest
 				gf.minTrustedShare = 0.25f;
 				gf.sourceCrop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
 				module.SetGrainField(gf);
+				pl_tex_destroy(gpu, &previousError);
 				if (camera)
 					module.SetCameraGrain(*camera);
 				pl_tex_params tp{};
