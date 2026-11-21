@@ -1331,6 +1331,104 @@ void RunBetaDitherVectorsTests()
 		sigma.reset();
 		pl_tex_destroy(handle, &untrusted);
 	}
+	// CE K7-2 / T17 (camera_use_dither): the sigma-delta carries along the camera's model vector where the measured field has no
+	// vector. The vectors come from VectorField::Run (toNext, with the P8 labels of B) and reach the shader through VPVEC, the only
+	// way the shader takes them (fork patch 0004), so this stage is the one place the whole camera-to-carry route runs. Four cases,
+	// each printing "Beta T17.<n> PASS" with its executed check count:
+	//   a  labels at weight 0 (camera off): the sigma-delta output is byte-identical to no labels at all;
+	//   b  an all-untrusted measured field with Camera labels at the pan's model (12, 6): the carry follows the pan, agreeing with the
+	//      carry along the trusted measured field to within the R1 tolerance (1 code), and the labels were applied;
+	//   c  Hold labels on the same field: no vector, so the output is exactly the no-labels (no search) output;
+	//   d  sensitivity: a deliberately wrong model (-12, -6) gives a different output from the right one (the labels reach the shader).
+	{
+		const int fw = warp.Field()->params.w, fh = warp.Field()->params.h;
+		int executed = 0;
+		auto t17 = [&](bool ok, const std::string& message) { Check(ok, message); ++executed; };
+		auto makeTex = [&](enum pl_fmt_type type, int bits, int w, int h, const void* data)
+		{
+			pl_tex_params p{};
+			p.w = w;
+			p.h = h;
+			p.format = pl_find_fmt(handle, type, 4, bits, bits, PL_FMT_CAP_SAMPLEABLE);
+			p.sampleable = true;
+			p.initial_data = data;
+			return pl_tex_create(handle, &p);
+		};
+		const std::vector<uint16_t> zeroHalf(static_cast<size_t>(fw) * fh * 4, 0);
+		pl_tex untrustedField = makeTex(PL_FMT_FLOAT, 16, fw, fh, zeroHalf.data());
+		t17(untrustedField != nullptr, "T17: no rgba16f untrusted field");
+		auto makeLabels = [&](float mx, float my, float code)
+		{
+			std::vector<float> d(static_cast<size_t>(fw) * fh * 4);
+			for (size_t i = 0; i < d.size(); i += 4)
+			{
+				d[i] = mx;
+				d[i + 1] = my;
+				d[i + 2] = 0.0f;
+				d[i + 3] = code;
+			}
+			return makeTex(PL_FMT_FLOAT, 32, fw, fh, d.data());
+		};
+		auto camera = [&](pl_tex fieldTex, pl_tex labels, float weight, bool& applied)
+		{
+			VpRepair::CameraConsumerInput in;
+			in.labels = labels;
+			in.gridW = fw;
+			in.gridH = fh;
+			in.weight = weight;
+			in.prefer = 0;
+			in.absThr = 0.5f;
+			in.relThr = 0.0625f;
+			DejudderRendered::VectorField pass(gpu.Log(), handle, true);
+			pl_tex vectors = nullptr;
+			Check(pass.Run(fieldTex, warp.FrameTrust(), settings.minTrustedShare, shifts[2], g, width, height, vectors,
+				warp.SubField(), &warp.GetSettings(), nullptr, true, labels ? &in : nullptr),
+				"T17: vector field failed: " + pass.Error());
+			applied = pass.CameraApplied();
+			auto sigma = loadSigma();
+			renderA({ sigma->hook });
+			Check(pl_mpv_user_shader_set_texture(sigma->hook, "VPVEC", vectors), "T17: VPVEC not accepted");
+			Check(SetParam(sigma->hook, "vector_source", 1.0), "T17: no vector_source parameter");
+			const auto out = extra(shifts[0], sigma->hook);
+			Check(pl_mpv_user_shader_set_texture(sigma->hook, "VPVEC", nullptr), "T17: VPVEC not restored");
+			return out;
+		};
+		bool applied = false;
+		pl_tex rightLabels = makeLabels(static_cast<float>(dx), static_cast<float>(dy), 1.0f);
+		pl_tex wrongLabels = makeLabels(-static_cast<float>(dx), -static_cast<float>(dy), 1.0f);
+		pl_tex holdLabels = makeLabels(static_cast<float>(dx), static_cast<float>(dy), 3.0f);
+		t17(rightLabels && wrongLabels && holdLabels, "T17: no label textures");
+		int maxDiff = 0;
+		double mean = 0.0;
+		const auto measured = camera(warp.Field(), nullptr, 1.0f, applied);       // trusted measured field, no labels
+		t17(!applied, "T17: no labels must not report the camera applied");
+		const auto none = camera(untrustedField, nullptr, 1.0f, applied);          // untrusted, no labels = today (no search)
+		t17(!applied, "T17: no labels must not report the camera applied");
+		const auto off = camera(untrustedField, rightLabels, 0.0f, applied);       // case a: weight 0
+		difference(none, off, maxDiff, mean);
+		t17(maxDiff == 0, "T17.a: camera weight 0 differs from no labels (max " + std::to_string(maxDiff) + ")");
+		std::cout << "Beta T17.a PASS camera off (weight 0) is byte-identical to no labels, " << executed << " checks so far\n";
+		const auto pan = camera(untrustedField, rightLabels, 1.0f, applied);      // case b
+		t17(applied, "T17.b: the labels were not applied");
+		difference(measured, pan, maxDiff, mean);
+		t17(maxDiff <= 1, "T17.b: the camera carry differs from the measured carry by " + std::to_string(maxDiff) + " codes");
+		std::cout << "Beta T17.b PASS camera carry vs measured carry: max " << maxDiff << ", mean " << mean << ", " << executed << " checks so far\n";
+		const auto hold = camera(untrustedField, holdLabels, 1.0f, applied);       // case c
+		t17(applied, "T17.c: the Hold labels were not consumed");
+		difference(none, hold, maxDiff, mean);
+		t17(maxDiff == 0, "T17.c: Hold labels changed the output (max " + std::to_string(maxDiff) + ")");
+		std::cout << "Beta T17.c PASS Hold labels give no vector: identical to no labels, " << executed << " checks so far\n";
+		const auto wrong = camera(untrustedField, wrongLabels, 1.0f, applied);    // case d
+		t17(applied, "T17.d: the labels were not applied");
+		difference(pan, wrong, maxDiff, mean);
+		t17(maxDiff >= 1, "T17.d: a wrong model gives the same output as the right one: the labels do not reach the shader");
+		std::cout << "Beta T17.d PASS a wrong model differs from the right one: max " << maxDiff << ", mean " << mean << "\n";
+		std::cout << "Beta T17: 4 cases, " << executed << " checks executed\n";
+		pl_tex_destroy(handle, &untrustedField);
+		pl_tex_destroy(handle, &rightLabels);
+		pl_tex_destroy(handle, &wrongLabels);
+		pl_tex_destroy(handle, &holdLabels);
+	}
 	pl_tex_destroy(handle, &targetTex);
 	pl_tex_destroy(handle, &a.luma);
 	pl_tex_destroy(handle, &a.chroma);
