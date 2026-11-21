@@ -93,10 +93,26 @@ def selftest():
     assert ok, 'good rows must pass'
     ok, cells, _ = gate([row('boat_master', 100, 3, 0)], 0)
     assert not ok and cells[0]['fail'], '3 % at 1 px must fail'
-    ok, cells, _ = gate([row('sol_master', 400, 1, 3)], 0)
+    # A > 1.5 px miss is also a > 1 px miss (xcheck_real: thr15 >= thr), so fixtures keep wrong15 <= wrong1.
+    ok, cells, _ = gate([row('sol_master', 400, 3, 3)], 0)
     assert not ok and cells[0]['fail'] and cells[0]['rate1'] <= 0.01, 'noise-tier-only failure is counted separately'
-    ok, _, _ = gate([row('sol_1080p_low', 400, 1, 3)], 0)
+    ok, _, _ = gate([row('sol_1080p_low', 400, 3, 3)], 0)
     assert ok, 'degraded tier allows 1 % at 1.5 px'
+    ok, cells, _ = gate([row('sol_1080p', 400, 3, 3)], 0)
+    assert not ok and cells[0]['limit15'] == 0.005, 'the standard 1080p tier keeps the strict 0.5 % noise-tier limit'
+    ok, _, _ = gate([row('boat_master', 100, 1, 0)], 0)
+    assert ok, 'exactly 1 % at 1 px passes (<= 1 %)'
+    ok, _, _ = gate([row('boat_master', 100, 2, 0)], 0)
+    assert not ok, '2 % at 1 px fails'
+    ok, _, _ = gate([row('boat_master', 200, 1, 1)], 0)
+    assert ok, 'exactly 0.5 % at 1.5 px on master passes (<= 0.5 %)'
+    ok, cells, _ = gate([row('crowd_1080p_vlow', 100, 1, 0), dict(row('crowd_1080p_vlow', 100, 2, 0), src='nvof')], 0)
+    assert not ok and len(cells) == 1 and cells[0]['judged'] == 200 and cells[0]['wrong1'] == 3, 'both sources pool into one cell'
+    ok, cells, _ = gate([row('boat_master', 100, 0, 0), row('boat_1080p_low', 100, 2, 0)], 0)
+    assert not ok and [c['fail'] for c in cells] == [True, False] or [c['fail'] for c in cells] == [False, True], \
+        'one failing tier fails the gate while the other tier passes'
+    ok, cells, _ = gate([row('boat_odd', 1000, 6, 6)], 0)
+    assert not ok and cells[0]['limit15'] == THRESHOLDS['1080p']['wrong15'], 'an unknown tier gets the strict 1080p limits'
     ok, _, n = gate(good, 2)
     assert not ok and any('synthetic' in x for x in n), 'synthetic wrong must fail'
     ok, _, n = gate([row('tos_master', 100, 0, 0, 0.70)], 0, baseline_usable={'tos': 0.80})
