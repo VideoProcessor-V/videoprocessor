@@ -2,6 +2,8 @@
 #include "AdaptiveDownscaleStage.h"
 
 #include <DebugLog.h>
+#include <VP-V/core/hub/HubQuery.h>
+#include <VP-V/modules/repair/CameraConsumerInterface.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/scaling/output/DownscaleLight.h>
 #include <vprenderer/GrainPreserve.h>
@@ -159,6 +161,7 @@ namespace AdaptiveDownscaleStage
 				if (known)
 					module.SetGrainField(field);
 			}
+			ApplyCamera(frame);
 			state.grainMapWanted = (adaptive.grainMap || adaptive.motionAdaptive) && module.Active() && frame.vectorsRun;
 			hooks.insert(hooks.begin(), module.Measure());
 			// The blend before SSimSuperRes (both POST_KERNEL): SuperRes refines the blended picture
@@ -225,6 +228,7 @@ namespace AdaptiveDownscaleStage
 				// The next source frame's estimate runs for the map when the blend acts on this
 				// picture (a downscale; Active() is the last measured frame's).
 				// The motion-adapted blend needs this frame's vectors as much as the map does.
+				ApplyCamera(frame);
 				state.grainMapWanted = (adaptive.grainMap || adaptive.motionAdaptive) && module.Active() && frame.vectorsRun;
 				hooks.insert(hooks.begin(), module.Measure());
 				hooks.push_back(module.Blend());
@@ -261,6 +265,49 @@ namespace AdaptiveDownscaleStage
 		}
 	}
 
+	// K5-2: the grain map's camera input for this source frame. Off (no host key, no directory, no consumer for the host, the
+	// grain switch off) leaves the module's CameraGrain default: the map is exactly today's. A frame is asked once; a repeat of it
+	// reuses the answer. NoRecord / NoLabels = wanted but late: the module runs the uncompensated variant and counts it.
+	void Stage::ApplyCamera(const Frame& frame)
+	{
+		AdaptiveDownscale::CameraGrain none;
+		if (!frame.hostId || !frame.adaptive || !frame.adaptive->grainMap)
+		{
+			cameraSeq = ~0ull;
+			cameraGrain = none;
+			module.SetCameraGrain(none);
+			return;
+		}
+		if (frame.sourceSequence != cameraSeq)
+		{
+			cameraSeq = frame.sourceSequence;
+			cameraGrain = none;
+			VpRepair::ICameraConsumerDirectory* directory = static_cast<VpRepair::ICameraConsumerDirectory*>(
+				Vpv::Hub::QueryHub(VpRepair::kCameraConsumerQueryId));
+			VpRepair::ICameraConsumer* consumer = directory ? directory->ConsumersFor(frame.hostId) : nullptr;
+			if (consumer)
+			{
+				VpRepair::CameraConsumerInput in;
+				const VpRepair::CameraConsumerOutcome o =
+					consumer->Prepare(VpRepair::CameraConsumerKind::GrainMap, frame.sourceSequence, in);
+				if (o == VpRepair::CameraConsumerOutcome::Applied)
+				{
+					cameraGrain.wanted = true;
+					cameraGrain.labels = in.labels;
+					cameraGrain.gridW = in.gridW;
+					cameraGrain.gridH = in.gridH;
+					cameraGrain.weight = in.weight;
+					cameraGrain.prefer = in.prefer;
+					cameraGrain.absThr = in.absThr;
+					cameraGrain.relThr = in.relThr;
+				}
+				else if (o != VpRepair::CameraConsumerOutcome::Off)
+					cameraGrain.wanted = true;   // late: labels stay null
+			}
+		}
+		module.SetCameraGrain(cameraGrain);
+	}
+
 	std::vector<std::string> Stage::StatusLines() const
 	{
 		std::vector<std::string> lines;
@@ -291,6 +338,9 @@ namespace AdaptiveDownscaleStage
 		// The APL (diagnostic mean luma) was not read from the P4 record: shown, not a cut fault.
 		if (!module.AplCause().empty())
 			lines.push_back("Adaptive downscale: APL not read (" + module.AplCause() + ")");
+		// K5-2: never a silent downgrade. Wanted the camera for the grain map but P8 was not on time: the uncompensated map.
+		if (module.LastCameraGrainState() == AdaptiveDownscale::CameraGrainState::Late)
+			lines.push_back("grain: camera late (uncompensated map, " + std::to_string(module.CameraGrainLateFrames()) + " frames)");
 		const std::string td = TdProducts::StatusLine(TdProducts::Consumer::AdaptiveScaler, tdRead);
 		if (!td.empty())
 			lines.push_back(td);

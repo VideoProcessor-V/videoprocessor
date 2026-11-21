@@ -12,6 +12,8 @@
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
+#include <VP-V/modules/repair/grain_split/GrainCameraRefine.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessorGlsl.h>
 #include <VP-V/modules/drive/led_measure/NativeReadback.h>
 
 #include <algorithm>
@@ -184,6 +186,30 @@ if (b.x < blocks.x && b.y < blocks.y) {
     imageStore(map_out, b, o);
 }
 )GLSL";
+
+		// K5-2: the map pass with the camera-compensated previous position (GrainCameraRefine::GlslText). The ONLY difference from
+		// MAP_BODY is the previous-centre line; built from MAP_BODY so the two cannot drift. Used only while camera_use_grain is on
+		// and P8 is on time; the off path never builds this text (its shader and cache key are today's).
+		const std::string& MapBodyCamera()
+		{
+			static const std::string body = []() {
+				std::string t = MAP_BODY;
+				const std::string from = "vec2 pc = trusted ? c - f.xy : c;";
+				const std::string to = "bool cam_comp; vec2 pc = gcr_prev_centre(b, c, trusted ? f.xy : vec2(0.0), cam_comp);";
+				const size_t at = t.find(from);
+				if (at != std::string::npos)
+					t.replace(at, from.size(), to);
+				return t;
+			}();
+			return body;
+		}
+
+		const std::string& MapHeaderCamera()
+		{
+			static const std::string header = std::string("#define camera_grid ivec2(camera_grid_w, camera_grid_h)\n") +
+				CameraModel::CameraFieldVectorGlsl() + GrainCameraRefine::GlslText(true);
+			return header;
+		}
 
 		// Motion-adapted blend (owner 2026-10-31): the factor per block, once per source frame.
 		// A trusted block of a trusted frame ramps from 1 (steady) to the floor (fast) by its
@@ -1084,10 +1110,16 @@ float rs_slope(float y)
 		const int next = 1 - mapIndex;
 		const float firstF = first ? 1.0f : 0.0f;
 		const float alpha = OnePole::AlphaForMs(frameSeconds * 1000.0f, settings.grainMapSmoothMs, OnePole::DtRule::AsGiven);
-		const pl_shader_desc d[6] = { Sampled("field", gf.field, false), Sampled("grain_error", gf.error, false),
+		// K5-2: the camera variant needs P8 on time on the map's own block grid (RefineFrame's gridOk); wanted but not: the
+		// uncompensated variant (today's), counted and shown as "grain: camera late". Not wanted: nothing changes.
+		const CameraGrain& cg = cameraGrain;
+		const bool cameraVariant = cg.wanted && cg.labels && cg.gridW == bw && cg.gridH == bh;
+		const pl_shader_desc d[7] = { Sampled("field", gf.field, false), Sampled("grain_error", gf.error, false),
 			Sampled("frame_trust", gf.frameTrust, false), Sampled("state", state, false),
-			Sampled("map_in", map[mapIndex], false), Storage("map_out", map[next]) };
-		const pl_shader_var v[8] = {
+			Sampled("map_in", map[mapIndex], false), Storage("map_out", map[next]),
+			cameraVariant ? Sampled("camera_model", cg.labels, false) : pl_shader_desc{} };
+		const int cameraEnabled = 1;
+		const pl_shader_var v[15] = {
 			{ pl_var_float("min_trusted_share"), &gf.minTrustedShare, true },
 			{ pl_var_float("first_map"), &firstF, true },
 			{ pl_var_float("shadow_bias"), &settings.shadowBias, true },
@@ -1095,14 +1127,40 @@ float rs_slope(float y)
 			{ pl_var_float("grain_lo"), &settings.grainLo, true },
 			{ pl_var_float("grain_hi"), &settings.grainHi, true },
 			{ pl_var_float("grain_floor"), &settings.grainFloor, true },
-			{ pl_var_float("smooth_alpha"), &alpha, true } };
-		if (!Compute(dispatch, "VideoProcessor adaptive downscale: grain map", nullptr, MAP_BODY, d, 6, v, 8,
-			(bw + 15) / 16, (bh + 15) / 16))
+			{ pl_var_float("smooth_alpha"), &alpha, true },
+			{ pl_var_int("camera_enabled"), &cameraEnabled, true },
+			{ pl_var_float("camera_weight"), &cg.weight, true },
+			{ pl_var_int("camera_prefer"), &cg.prefer, true },
+			{ pl_var_float("camera_abs_thr"), &cg.absThr, true },
+			{ pl_var_float("camera_rel_thr"), &cg.relThr, true },
+			{ pl_var_int("camera_grid_w"), &cg.gridW, true },
+			{ pl_var_int("camera_grid_h"), &cg.gridH, true } };
+		if (!Compute(dispatch, cameraVariant ? "VideoProcessor adaptive downscale: grain map (camera)" : "VideoProcessor adaptive downscale: grain map",
+			cameraVariant ? MapHeaderCamera().c_str() : nullptr, cameraVariant ? MapBodyCamera().c_str() : MAP_BODY,
+			d, cameraVariant ? 7 : 6, v, cameraVariant ? 15 : 8, (bw + 15) / 16, (bh + 15) / 16))
 		{
 			mapReady = false;
 			mapState = MapState::NoField;
+			if (cameraVariant)
+			{
+				cameraGrainState = CameraGrainState::Late;   // the pass failed: counted with the misses, never silent
+				++cameraGrainLate;
+			}
 			return false;
 		}
+		if (!cg.wanted)
+			cameraGrainState = CameraGrainState::Off;
+		else if (cameraVariant)
+		{
+			cameraGrainState = CameraGrainState::Compensated;
+			++cameraGrainFrames;
+		}
+		else
+		{
+			cameraGrainState = CameraGrainState::Late;
+			++cameraGrainLate;
+		}
+		mapVariantStamp = GrainCameraRefine::VariantStamp(cameraVariant ? GrainCameraRefine::Variant::Camera : GrainCameraRefine::Variant::Uncompensated);
 		mapIndex = next;
 		mapReady = true;
 		mapSequence = sequence;

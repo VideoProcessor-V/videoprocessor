@@ -384,6 +384,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         adaptiveFrame.nlsFile = nlsRule.filename.c_str();
         adaptiveFrame.slotRuns = pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput);
         adaptiveFrame.vectorsRun = MotionVectorsRun();   // motion.estimation / vector_delivery off: no grain-map estimate
+        adaptiveFrame.hostId = this;   // K5-2: the camera consumer query key (the hub's host key)
         AdaptiveDownscaleStage::Host adaptiveHost;
         adaptiveHost.fallbackFramePeriod = [this]() { return AdaptiveFallbackFramePeriod(); };
         adaptiveHost.bitrate = [this](double& quality) {
