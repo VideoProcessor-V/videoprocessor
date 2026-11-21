@@ -1703,7 +1703,7 @@ namespace
 			const QString path = WriteFixture(dir, text);
 			ConfigEditorWindow window(path, 0, true);
 			auto* section = control<QWidget>(window, Vpv::ObjectName(QStringLiteral("section")));
-			auto* card = control<QWidget>(window, Vpv::ObjectName(QStringLiteral("both.card.queue_target")));
+			auto* card = control<QWidget>(window, Vpv::ObjectName(QStringLiteral("input.card.queue_target")));
 			require(section->isAncestorOf(card), "the queue target card is not on the VP-V page");
 			for (const char* name : { "config.queue.low_latency_path", "config.queue.target_latency_ms", "config.queue.target_latency_note",
 					"config.queue.target_mode", "config.queue.target_lookahead_note", "config.queue.active_picture_lookahead_frames.vpv",
@@ -1741,7 +1741,7 @@ namespace
 		const QString path = WriteFixture(dir, text);
 		{
 			ConfigEditorWindow window(path, 0, true);
-			auto* card = control<QWidget>(window, Vpv::ObjectName(QStringLiteral("both.card.queue_target")));
+			auto* card = control<QWidget>(window, Vpv::ObjectName(QStringLiteral("input.card.queue_target")));
 			auto* queues = control<QListWidget>(window, QStringLiteral("config.queue.profiles"));
 			auto* vpv = control<QSpinBox>(window, QStringLiteral("config.queue.active_picture_lookahead_frames.vpv"));
 			auto* notice = control<QLabel>(window, QStringLiteral("config.queue.active_picture_lookahead_notice"));
@@ -2061,24 +2061,24 @@ namespace
 		require(!dupUpLight || !RowShown(dupUpLight),
 			"Bill-section duplicate upscale_light row is hidden in VP-V pathway");
 
-		auto* softResetBody = control<QWidget>(window, Vpv::ObjectName("repair.card.scene_events.body"));
+		auto* softReset = control<QComboBox>(window, Vpv::ObjectName("repair.cut_soft_reset"));
 		auto* detailPulse = control<QComboBox>(window, QStringLiteral("config.vprenderer.detail_pulse_stabilise"));
 		auto* textureRestore = control<QComboBox>(window, QStringLiteral("config.vprenderer.texture_restore"));
-		require(!softResetBody->isEnabled(),
+		require(!softReset->isEnabled(),
 			"cut_soft_reset is disabled while both detail_pulse_stabilise and texture_restore are off");
 		control<QCheckBox>(window, Vpv::ObjectName("repair.card.tier_keys.custom"))->setChecked(true);
 		QCoreApplication::processEvents();
 		detailPulse->setCurrentIndex(detailPulse->findData(QStringLiteral("on")));
 		QCoreApplication::processEvents();
-		require(softResetBody->isEnabled(),
+		require(softReset->isEnabled(),
 			"cut_soft_reset unlocks when detail_pulse_stabilise is turned on");
 		detailPulse->setCurrentIndex(detailPulse->findData(QStringLiteral("off")));
 		QCoreApplication::processEvents();
-		require(!softResetBody->isEnabled(),
+		require(!softReset->isEnabled(),
 			"cut_soft_reset greys again when both are off");
 		textureRestore->setCurrentIndex(textureRestore->findData(QStringLiteral("statistical")));
 		QCoreApplication::processEvents();
-		require(softResetBody->isEnabled(),
+		require(softReset->isEnabled(),
 			"cut_soft_reset unlocks when texture_restore is turned on");
 		textureRestore->setCurrentIndex(textureRestore->findData(QStringLiteral("off")));
 		QCoreApplication::processEvents();
@@ -2183,6 +2183,68 @@ namespace
 				"GEM-037: saving without editing never writes absent global_actions");
 		}
 	}
+
+	// CB W4-5 (OPT-BOTH-PATHWAYS-TAB: GEM-058 owner Q7 + GEM-049 queue_target move to Input).
+	void testBothPathwaysTabAndQueueTargetInInput()
+	{
+		Vpv::RegisterConfigProviders();
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir,
+			"[general]\nrenderer: VP Renderer\n"
+			"[vprenderer]\nsdr_target_nits: 100\n"
+			"[queue]\ntarget_latency_ms: 250\n");
+		ConfigEditorWindow window(path, 0, true);
+		auto* units = control<QTabWidget>(window, Vpv::ObjectName("units"));
+		auto* bothTab = control<QWidget>(window, Vpv::ObjectName("both"));
+		int bothIdx = -1;
+		for (int i = 0; i < units->count(); ++i)
+			if (units->widget(i) == bothTab) { bothIdx = i; break; }
+		require(bothIdx >= 0 && units->tabText(bothIdx) == QStringLiteral("Both pathways"),
+			"GEM-058: 'On both pathways' cards have their own tab on vpv.units");
+
+		// Both-pathway cards appear once inside Both pathways tab and never under any unit tab.
+		for (const char* id : { "input", "reports", "keyboard", "bill" })
+		{
+			const QString name = QStringLiteral("vpv.both.card.") + QString::fromLatin1(id);
+			const QList<QWidget*> found = window.findChildren<QWidget*>(name);
+			require(found.size() == 1 && bothTab->isAncestorOf(found.front()),
+				(std::string("GEM-058: both-pathway card not solely on Both pathways tab: ") + id).c_str());
+			for (const char* u : { "input", "motion", "repair", "scaling", "colour", "drive", "output" })
+			{
+				auto* unitPage = control<QWidget>(window, Vpv::ObjectName(QString::fromLatin1(u)));
+				require(!unitPage->isAncestorOf(found.front()),
+					(std::string("GEM-058: both-pathway card leaked under unit tab ") + u).c_str());
+			}
+		}
+
+		// GEM-049: queue_target moved from Both pathways to Input > Main.
+		auto* inputTab = control<QWidget>(window, Vpv::ObjectName("input"));
+		auto* queueCard = control<QWidget>(window, Vpv::ObjectName("input.card.queue_target"));
+		require(inputTab->isAncestorOf(queueCard) && !bothTab->isAncestorOf(queueCard),
+			"GEM-049: queue_target lives under Input, not Both pathways");
+
+		// Proposed retirement decision cards stay intact (REPLACE collapse per owner Q7).
+		auto* overviewMore = control<QTabWidget>(window, Vpv::ObjectName("overview.more"));
+		require(overviewMore->count() >= 2 && overviewMore->tabText(0) == QStringLiteral("Proposed retirement"),
+			"GEM-058: Proposed retirement tab stays intact");
+
+		// Original pathway disables Input + queue_target radios while keeping Both pathways tab unlocked.
+		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
+		QCoreApplication::processEvents();
+		auto* byFrames = control<QRadioButton>(window, QStringLiteral("config.queue.target_mode.frames"));
+		auto* byTime = control<QRadioButton>(window, QStringLiteral("config.queue.target_mode.time"));
+		auto* delaySpin = control<QSpinBox>(window, QStringLiteral("config.queue.target_latency_ms"));
+		require(!inputTab->isEnabled() && !byFrames->isEnabled() && !byTime->isEnabled(),
+			"GEM-049: Original pathway disables Input tab and queue target_mode radios");
+		const int beforeMs = delaySpin->value();
+		byFrames->click();
+		QCoreApplication::processEvents();
+		require(delaySpin->value() == beforeMs,
+			"GEM-049: clicking disabled By frames radio in Original leaves target_latency_ms unchanged");
+		require(bothTab->isEnabled() &&
+			control<QWidget>(window, QStringLiteral("config.shortcuts.global_actions"))->isEnabled(),
+			"GEM-058: Both pathways tab stays unlocked and editable in Original pathway");
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -2222,5 +2284,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: profile defaults parity across Fields, SchemaKeys, RenderingDefaults and TierTable", testProfileDefaultsParity);
 	failures += run("VP-V: config placement, links, planned tiers and feature locks (CB W4-2)", testConfigPlacementFixes);
 	failures += run("VP-V: editor state fixes (queue grey, global_actions placeholder, managed grey, calibration note)", testEditorStateFixes);
+	failures += run("VP-V: Both pathways tab unlocked and queue_target under Input (CB W4-5)", testBothPathwaysTabAndQueueTargetInInput);
 	return failures;
 }

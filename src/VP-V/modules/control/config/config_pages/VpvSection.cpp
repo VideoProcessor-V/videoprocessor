@@ -330,6 +330,7 @@ namespace Vpv
 			QWidget* root = nullptr;
 			QPointer<QListWidget> upstreamList;          // the Rendering page's profile list (the picker follows it)
 			std::vector<QPointer<QWidget>> own;          // VP-V's own controls: disabled in the Original pathway
+			std::vector<QPointer<QWidget>> vpvOnlyTabs;  // VP-V-only tab pages: disabled in Original (Both pathways tab stays unlocked)
 			QStringList missing;                         // organisation items the editor does not have (tests)
 			QStringList hidden;                          // upstream rows hidden while the VP-V pathway is on (Hide items)
 			bool vpvOn = true;                           // the pathway (locks to a tier apply only on VP-V)
@@ -928,7 +929,7 @@ namespace Vpv
 		// Fills one card from the organisation table: toggles of `unit` (null on the retirement tab),
 		// upstream rows and sections moved here, rows hidden, notes; then its lock.
 		void FillCard(const std::shared_ptr<State>& state, const Unit* unit, const QString& unitId, const Card& spec,
-			CardBox& card, std::set<std::string>& placedToggles)
+			CardBox& card, std::set<std::string>& placedToggles, QWidget* scope = nullptr)
 		{
 			const Table& table = TierTable();
 			auto lock = std::make_shared<LockState>();
@@ -1031,12 +1032,15 @@ namespace Vpv
 			// A feature's tuning follows its switch as soon as it changes (also through its upstream control).
 			if (spec.lock.kind == LockKind::Feature)
 				for (const QString& masterKey : Q(spec.lock.masterKey).split(QLatin1Char('|'), Qt::SkipEmptyParts))
-					for (QWidget* root : { state->host.upstreamRoot, state->root, static_cast<QWidget*>(card.frame) })   // the card is not placed yet
+					for (QWidget* root : { state->host.upstreamRoot, state->root, scope, static_cast<QWidget*>(card.frame) })   // scope: unit page not in tabs yet
 						if (auto* master = root ? root->findChild<QComboBox*>(QStringLiteral("config.vprenderer.") + masterKey.trimmed()) : nullptr)
+						{
 							QObject::connect(master, qOverload<int>(&QComboBox::currentIndexChanged), card.body, [state, lock](int)
 							{
 								ApplyLock(state, lock);
 							});
+							break;
+						}
 			state->refreshers.push_back([state, lock, unit]()
 			{
 				// Custom follows the values: on a profile (re)load both ways (ticked when they differ from the
@@ -1344,7 +1348,7 @@ namespace Vpv
 			{
 				if (unitId != Q(spec.unit)) continue;
 				CardBox card = MakeCard(ObjectName(unitId + QStringLiteral(".card.") + Q(spec.id)), Q(spec.title), Q(spec.help), spec.collapsed);
-				FillCard(state, &unit, unitId, spec, card, placed);
+				FillCard(state, &unit, unitId, spec, card, placed, page);
 				(spec.advanced ? advanced : layout)->addWidget(card.frame);
 			}
 			// A toggle the table does not place (nothing is lost) - unless it is a retirement candidate.
@@ -2761,13 +2765,9 @@ namespace Vpv
 		strip->addSpacing(14);
 		layout->addLayout(strip);
 
-		auto* content = new QWidget;
-		content->setObjectName(ObjectName(QStringLiteral("content")));
-		auto* contentLayout = new QVBoxLayout(content);
-		contentLayout->setContentsMargins(0, 0, 0, 0);
 		auto* originalNote = Help(QStringLiteral("<b>Original pathway: every VP-V addition is OFF.</b> The values below are "
 			"kept for when you switch back, but none of them is used now. Bill's own settings are on his pages (VP "
-			"Renderer, DirectShow, General). Display calibration remains usable on both pathways."));
+			"Renderer, DirectShow, General). Settings on the <b>Both pathways</b> tab and Display calibration remain usable."));
 		originalNote->setTextFormat(Qt::RichText);
 		originalNote->setStyleSheet(QStringLiteral("background: #3a2a10; color: #ffd58a; padding: 8px; border-radius: 5px;"));
 		originalNote->setObjectName(ObjectName(QStringLiteral("original_note")));
@@ -2777,7 +2777,7 @@ namespace Vpv
 		if (host.openPage)
 		{
 			// GEM-050 (owner Q5 option 1): Calibration stays reachable from VP-V even when Original pathway
-			// disables `content` (aligning Open Calibration with the Calibration sidebar leaf).
+			// disables VP-V-only tabs (aligning Open Calibration with the Calibration sidebar leaf).
 			originalOpenCal = new QPushButton(QStringLiteral("Open Calibration"));
 			originalOpenCal->setObjectName(ObjectName(QStringLiteral("original.open_calibration")));
 			originalOpenCal->setMaximumWidth(220);
@@ -2786,33 +2786,13 @@ namespace Vpv
 			QObject::connect(originalOpenCal, &QPushButton::clicked, originalOpenCal, [state]() { state->host.openPage(QStringLiteral("Calibration")); });
 			layout->addWidget(originalOpenCal);
 		}
-		layout->addWidget(content);
-		// VP-V settings that act on both pathways (they used to sit on Bill's pages, P8 step 2): below
-		// the unit tabs and outside `content`, so the Original pathway does not grey them.
-		if (host.bothPathwayCards)
-		{
-			auto* both = new QWidget;
-			both->setObjectName(ObjectName(QStringLiteral("both")));
-			auto* bothLayout = new QVBoxLayout(both);
-			bothLayout->setContentsMargins(0, 12, 0, 0);
-			bothLayout->setSpacing(8);
-			auto* bothTitle = Help(QStringLiteral("<b>On both pathways</b> - these VP-V settings are not switched off by the Original pathway."));
-			bothTitle->setTextFormat(Qt::RichText);
-			bothTitle->setObjectName(ObjectName(QStringLiteral("both.title")));
-			bothLayout->addWidget(bothTitle);
-			for (QWidget* card : host.bothPathwayCards())
-				if (card) bothLayout->addWidget(card);
-			// Cards Bill's pages built for this block (VpvProfileUseRows.h).
-			if (host.unitCards)
-				for (const UnitCard& extra : host.unitCards(QStringLiteral("both")))
-				{
-					if (!extra.body) continue;
-					CardBox card = MakeCard(ObjectName(QStringLiteral("both.card.") + extra.id), extra.title, extra.help, false);
-					card.Add(extra.body);
-					bothLayout->addWidget(card.frame);
-				}
-			layout->addWidget(both);
-		}
+		// Keep a named vpv.content wrapper inside Overview so VP-V-only content disables on Original while the
+		// top-level QTabWidget (vpv.units) stays enabled so the user can open the unlocked "Both pathways" tab (GEM-058).
+		auto* content = new QWidget;
+		content->setObjectName(ObjectName(QStringLiteral("content")));
+		auto* contentLayout = new QVBoxLayout(content);
+		contentLayout->setContentsMargins(0, 0, 0, 0);
+		state->vpvOnlyTabs.push_back(content);
 
 		// The renderer profile. It follows the Rendering page's profile list, whose selected profile
 		// the moved upstream rows edit (one current renderer profile on both pages).
@@ -2862,14 +2842,19 @@ namespace Vpv
 		// Proposed retirement and Pipeline (expert) pages (kept out of the unit tab row).
 		auto* tabs = new QTabWidget;
 		tabs->setObjectName(ObjectName(QStringLiteral("units")));
+		tabs->setUsesScrollButtons(true);
 		tabs->setStyleSheet(QStringLiteral("QTabWidget::pane { border: 0; background: transparent; } "
 			"QTabBar::tab { min-width: 0px; padding: 6px 10px; }"));
-		contentLayout->addWidget(tabs);   // first, so a card can find what an earlier card moved under root
+		layout->addWidget(tabs);   // directly in layout so the Both pathways tab stays clickable on Original
 		QWidget* overview = NewTabPage(QStringLiteral("Overview"));
 		overview->setObjectName(ObjectName(QStringLiteral("overview")));
-		auto* overviewLayout = new QVBoxLayout(overview);
+		auto* overviewOuter = new QVBoxLayout(overview);
+		overviewOuter->setContentsMargins(0, 0, 0, 0);
+		overviewOuter->addWidget(content);
+		auto* overviewLayout = contentLayout;
 		overviewLayout->setSpacing(8);
 		tabs->addTab(overview, QStringLiteral("Overview"));
+		state->vpvOnlyTabs.push_back(overview);
 		tabs->setTabToolTip(0, QStringLiteral("Every unit at once (the global tier), full precision, fallbacks engaged, the proposed retirements and the expert pipeline settings."));
 
 		// The global tier.
@@ -3012,8 +2997,38 @@ namespace Vpv
 
 		for (const Unit& u : table.units)
 		{
-			tabs->addTab(MakeUnitPage(state, u), Q(u.name));
+			QWidget* unitPage = MakeUnitPage(state, u);
+			state->vpvOnlyTabs.push_back(unitPage);
+			tabs->addTab(unitPage, Q(u.name));
 			tabs->setTabToolTip(tabs->count() - 1, Q(u.summary));
+		}
+		// GEM-058 (owner Q7): "On both pathways" cards get their own unlocked tab instead of repeating
+		// beneath every unit tab. Not added to state->vpvOnlyTabs so it remains enabled on Original.
+		if (host.bothPathwayCards)
+		{
+			QWidget* both = NewTabPage(QStringLiteral("Both pathways"));
+			both->setObjectName(ObjectName(QStringLiteral("both")));
+			auto* bothLayout = new QVBoxLayout(both);
+			bothLayout->setContentsMargins(4, 8, 4, 4);
+			bothLayout->setSpacing(8);
+			auto* bothTitle = Help(QStringLiteral("<b>On both pathways</b> - these VP-V settings are not switched off by the Original pathway."));
+			bothTitle->setTextFormat(Qt::RichText);
+			bothTitle->setObjectName(ObjectName(QStringLiteral("both.title")));
+			bothLayout->addWidget(bothTitle);
+			for (QWidget* card : host.bothPathwayCards())
+				if (card) bothLayout->addWidget(card);
+			// Cards Bill's pages built for this block (VpvProfileUseRows.h).
+			if (host.unitCards)
+				for (const UnitCard& extra : host.unitCards(QStringLiteral("both")))
+				{
+					if (!extra.body) continue;
+					CardBox card = MakeCard(ObjectName(QStringLiteral("both.card.") + extra.id), extra.title, extra.help, false);
+					card.Add(extra.body);
+					bothLayout->addWidget(card.frame);
+				}
+			bothLayout->addStretch();
+			tabs->addTab(both, QStringLiteral("Both pathways"));
+			tabs->setTabToolTip(tabs->count() - 1, QStringLiteral("VP-V settings that act on both pathways (usable on Original too)."));
 		}
 		{
 			auto* more = new QTabWidget;
@@ -3113,7 +3128,8 @@ namespace Vpv
 			// pages and none of them is on this page (organisation pass 2).
 			for (const QPointer<QWidget>& w : state->own)
 				if (w) w->setEnabled(vpvOn);
-			if (QWidget* content = state->root->findChild<QWidget*>(ObjectName(QStringLiteral("content")))) content->setEnabled(vpvOn);
+			for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
+				if (tab) tab->setEnabled(vpvOn);
 			if (QWidget* note = state->root->findChild<QWidget*>(ObjectName(QStringLiteral("original_note")))) note->setVisible(!vpvOn);
 			if (QWidget* openCal = state->root->findChild<QWidget*>(ObjectName(QStringLiteral("original.open_calibration")))) openCal->setVisible(!vpvOn);
 			// GEM-037: refresh [shortcuts] global_actions placeholder on pathway toggle without writing absent keys.

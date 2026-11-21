@@ -30,7 +30,7 @@ namespace Vpv
 {
 	namespace QueueGreyDetail
 	{
-		inline QString PointerText() { return QStringLiteral("Set on the VP-V page > Queue target and low latency"); }
+		inline QString PointerText() { return QStringLiteral("Set on the VP-V page > Input > Queue target and low latency"); }
 		inline QString OriginalOffText() { return QStringLiteral("Not used in the Original pathway (Bill's queue is in use)."); }
 		inline QString BillLookaheadName() { return QStringLiteral("config.queue.active_picture_lookahead_frames"); }
 		inline QString VpvLookaheadName() { return QStringLiteral("config.queue.active_picture_lookahead_frames.vpv"); }

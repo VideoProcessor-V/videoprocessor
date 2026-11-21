@@ -27,8 +27,19 @@ namespace Vpv
 			if (widget->objectName().startsWith(QStringLiteral("vpv."))) return;
 			for (QWidget* p = widget; p; p = p->parentWidget())
 				if (p->property("vpvKeyHome").toBool()) return;
-			static const std::set<std::string> kManaged = ManagedKeys(TierTable());
-			if (!kManaged.count(key.toStdString())) return;
+			// Tier keys move into vpv.<unit>.card.tier_keys (vpvKeyHome) where LockKind::Tier owns their
+			// enabled state; never grey them here (initial load runs before VpvSection moves them).
+			static const std::set<std::string> kManagedToggles = []()
+			{
+				const Table& table = TierTable();
+				std::set<std::string> keys = ManagedKeys(table);
+				for (const Unit& u : table.units)
+					for (const Preset& p : u.presets)
+						for (const KeyValue& kv : p.set)
+							keys.erase(kv.key);
+				return keys;
+			}();
+			if (!kManagedToggles.count(key.toStdString())) return;
 			const bool vpvOn = !ConfigOriginalPathwayOn(
 				[&api](const QString& s, const QString& k) { return api.value(s, k); });
 			if (!vpvOn) return;
