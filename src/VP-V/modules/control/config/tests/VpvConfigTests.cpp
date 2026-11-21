@@ -528,6 +528,34 @@ namespace
 				"the Original pathway greys the whole group");
 		}
 	}
+
+	// audit7 MUST 1 (7580ded26): the Camera model card's help names the UNLOCKED guidance (CAM-GUIDANCE-LOCKED) on both places the card
+	// shows it (the collapsible title's tooltip and the help line in the body), and no longer says the switches have no effect.
+	void testCameraCardSaysGuidanceIsUnlocked()
+	{
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir);
+		ConfigEditorWindow window(path, 0, true);
+		const QString unlocked = QStringLiteral("guide the matcher once the camera model is on");
+		const QString governor = QStringLiteral("the governor returns to the full search when guidance fails");
+		const QString followsEngine = QStringLiteral("with the motion engine off it is off");
+		auto* toggle = control<QToolButton>(window, Vpv::ObjectName("motion.card.camera.toggle"));
+		const QString tip = toggle->toolTip();
+		require(!tip.isEmpty(), "premise: the Camera model card carries its help on the title");
+		require(tip.contains(unlocked) && tip.contains(governor) && tip.contains(followsEngine), "the title's help names the unlocked guidance");
+		require(!tip.contains(QStringLiteral("no effect yet")) && !tip.contains(QStringLiteral("waits for the on-time rule")),
+			"the title's help no longer says the switches have no effect");
+		int cardHelp = 0, labels = 0;
+		for (QLabel* label : control<QWidget>(window, Vpv::ObjectName("motion.card.camera.body"))->findChildren<QLabel*>())
+		{
+			++labels;
+			require(!label->text().contains(QStringLiteral("no effect yet")), "no label in the card says the switches have no effect");
+			if (label->property("help").toBool() && label->text() == tip)
+				++cardHelp;
+		}
+		require(labels > 0, "premise: the card body has labels to check");
+		require(cardHelp == 1, "the body shows the card's help line once, the same text as the title's help");
+	}
 }
 
 namespace
@@ -1889,6 +1917,7 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: a drag from Custom onto the planned step writes nothing", testPlannedDragFromCustomWritesNothing);
 	failures += run("VP-V: retirement Approve and Keep are recorded without hiding", testRetirementDecisions);
 	failures += run("VP-V: Camera model group writes the keys VP reads", testCameraModelControlsReachVp);
+	failures += run("VP-V: Camera model card says guidance is unlocked", testCameraCardSaysGuidanceIsUnlocked);
 	failures += run("VP-V: both-pathway cards leave Bill's pages", testBothPathwayCardsLeaveBillsPages);
 	failures += run("VP-V: Bill's Chroma upscaler and VP-V's list", testChromaBillsControlAndVpvList);
 	failures += run("VP-V: Bill's Dithering stays his, VP-V's list shows the value", testBillsDitheringStaysHis);
