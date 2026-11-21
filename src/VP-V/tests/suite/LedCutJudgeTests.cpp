@@ -49,11 +49,6 @@ namespace
 		raw.histogram[static_cast<int>(code)] += blocks;
 		raw.blocks = blocks;
 		raw.sum = static_cast<uint32_t>(code * blocks * SUM_SCALE);
-		for (int i = 0; i < GRID_W * GRID_H; ++i)
-		{
-			raw.cellCount[i] = 4;
-			raw.cellSum[i] = static_cast<uint32_t>(4 * code * SUM_SCALE);
-		}
 		return raw;
 	}
 
@@ -308,30 +303,36 @@ namespace VideoProcessorTest
 			{
 				module.SubmitPrediction(sequence, builder.Build(CutFrame(40.0), sequence * CUT_FRAME_MS, 0.0, sequence));
 			};
-			auto aheadEntry = [&] { return EntryOf(module.FallbackEntries(), LedDriveModule::kCutJudgeAheadFallbackId); };
+			auto aheadEntry = [&](std::vector<FallbackStatus::Entry>& hold)
+			{
+				hold = module.FallbackEntries();
+				return EntryOf(hold, LedDriveModule::kCutJudgeAheadFallbackId);
+			};
+			std::vector<FallbackStatus::Entry> entries;
 
 			module.SetLookaheadDepth(6);   // walk 1
 			predict(1);
 			predict(2);
-			Assert::IsNull(aheadEntry(), L"every walked scene got: no entry");
+			Assert::IsNull(aheadEntry(entries), L"every walked scene got: no entry");
 			predict(3);
-			Assert::IsNotNull(aheadEntry(), L"the first failing frame of the walk engages it");
+			Assert::IsNotNull(aheadEntry(entries), L"the first failing frame of the walk engages it");
 			predict(4);
 			predict(5);
-			const FallbackStatus::Entry* engaged = aheadEntry();
+			const FallbackStatus::Entry* engaged = aheadEntry(entries);
 			Assert::IsNotNull(engaged, L"a known frame later in the walk does not release it");
 			Assert::IsTrue(engaged->reason.find("(first cause)") != std::string::npos, L"the first cause of the walk is kept");
-			Assert::IsNull(EntryOf(module.FallbackEntries(), LedDriveModule::kCutJudgeFallbackId), L"the measured entry is its own");
+			const auto measuredEntries = module.FallbackEntries();
+			Assert::IsNull(EntryOf(measuredEntries, LedDriveModule::kCutJudgeFallbackId), L"the measured entry is its own");
 
 			module.SetLookaheadDepth(6);   // walk 2: walk 1 failed, nothing released
-			Assert::IsNotNull(aheadEntry());
+			Assert::IsNotNull(aheadEntry(entries));
 			module.SetLookaheadDepth(6);   // walk 3: walk 2 had no predictions, nothing released
-			Assert::IsNotNull(aheadEntry(), L"a walk without predictions does not release");
+			Assert::IsNotNull(aheadEntry(entries), L"a walk without predictions does not release");
 			predict(6);
 			predict(7);
-			Assert::IsNotNull(aheadEntry(), L"never released mid-walk");
+			Assert::IsNotNull(aheadEntry(entries), L"never released mid-walk");
 			module.SetLookaheadDepth(6);   // walk 4: walk 3 was wholly known
-			Assert::IsNull(aheadEntry(), L"released after one whole walk with every scene known");
+			Assert::IsNull(aheadEntry(entries), L"released after one whole walk with every scene known");
 			Assert::IsTrue(module.FallbackEntries().empty());
 		}
 
