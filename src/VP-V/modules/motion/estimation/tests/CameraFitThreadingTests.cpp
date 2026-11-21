@@ -9,9 +9,12 @@
 // from the "render thread" during fits leave a deterministic, race-free sequence; the single thread drains the queue.
 #include "CameraLinkTestSupport.h"
 #include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraReaders.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 
 #include <atomic>
+#include <functional>
 #include <thread>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -345,6 +348,100 @@ namespace VideoProcessorTest
 			Assert::IsTrue(counters.fitted.load() >= 1 && counters.fitted.load() <= uint64_t(submitted), L"pairs were fitted, none invented");
 			Assert::IsTrue(counters.rebound.load() >= 1, L"the rebuilds were noticed");
 			Assert::IsTrue(counters.staleLane.load() + counters.late.load() + counters.published.load() <= uint64_t(submitted));
+		}
+
+		// GEM-128 MUST-5: the window between the worker's slot Publish and its pool Commit. The seal observer accepts frame 1 as sealed with
+		// a published P7 while the pool entry is not yet committed: it reads the uncommitted entry and hands the record to the store, so a
+		// sealed P7 is never dropped (counted sealedOk, not sealedLate).
+		TEST_METHOD(TheSealObserverBetweenPublishAndCommitNeverDropsASealedP7)
+		{
+			CameraLinkTest::Rig rig;
+			FrameAnalysis::Store store;
+			FrameAnalysis::Identity id;
+			id.seq = 1;
+			id.width = 64;
+			id.height = 36;
+			store.Begin(id, FrameAnalysis::kCamera);   // the frame the seal hands to the frame-analysis store
+			CameraLink::CameraLinkCore core(store);
+			CameraLink::CameraLinkSettings s;
+			s.p7Wanted = true;
+			s.deterministic = true;
+			core.OnSettings(s);
+			core.AttachGraph(rig.table.get(), rig.bytes.get(), rig.indicator.get());
+			CameraLink::TimingFacts tf;
+			tf.measuredSourceHz = 24;
+			core.SetTimingFacts(tf);
+			core.Producer()->NoteTiming();
+			rig.PublishInputs(1);
+			CameraLink::FramePhaseFacts f;
+			f.seq = 1;
+			Assert::IsTrue(core.SubmitField(CameraLinkTest::PanJob(1, 8).field, f));
+			Assert::AreEqual(size_t(1), core.ProcessPending());
+			Assert::AreEqual(uint64_t(1), core.Counters().published.load(), L"premise: the worker published P7(1)");
+			CameraLink::CameraRecordPool* pool = core.Pool();
+			CameraLink::PoolEntry e;
+			Assert::IsTrue(pool->Get(1, e), L"premise: committed after the publish");
+			// Re-enter the window: Put starts every entry uncommitted (the worker commits only after its slot Publish succeeded).
+			pool->Put(1, e.record, e.field, e.haveHonoured ? &e.honoured : nullptr, e.onTime);
+			CameraLink::PoolEntry probe;
+			Assert::IsFalse(pool->Get(1, probe), L"premise: the committed-only read misses the entry");
+			Assert::IsTrue(pool->Get(1, probe, true) && probe.record == e.record, L"premise: the entry is there, uncommitted");
+			Assert::IsTrue(rig.table->Find(VpSkeleton::kP7CameraFit)->StateOf(1) == VpSkeleton::SlotState::Published, L"premise: P7(1) Published");
+			const uint64_t okBefore = core.Counters().sealedOk.load(), lateBefore = core.Counters().sealedLate.load();
+			f.p7SealedPublished = true;   // the lag bridge's seal accepted the Published slot
+			core.OnFrameStart(f);
+			Assert::AreEqual(okBefore + 1, core.Counters().sealedOk.load(), L"the sealed P7 reached the store");
+			Assert::AreEqual(lateBefore, core.Counters().sealedLate.load(), L"not dropped as late");
+			FrameAnalysis::Record out;
+			Assert::IsTrue(store.Read(1, FrameAnalysis::Use::SingleFrame, FrameAnalysis::kCamera, out) == FrameAnalysis::ReadStatus::Ok, L"stored");
+			Assert::IsTrue(out.camera == e.record, L"the very record the worker published");
+		}
+
+		// GEM-128: reading the uncommitted entry never serves a record whose publish was LATE. The seal takes frame 1 while the worker is
+		// between its claim and its publish; the entry it had Put is erased (Drop), so even the uncommitted read (FitEntryOf's) misses it.
+		TEST_METHOD(ALatePublishErasesTheEntrySoTheUncommittedReadNeverServesIt)
+		{
+			CameraLinkTest::Rig rig(2);
+			CameraLink::CameraRecordPool pool(rig.Ring());
+			CameraLink::FitCounters counters;
+			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
+			CameraLink::CameraFitEnv env = rig.Env(&pool, &counters, 8);
+			const uint64_t seq = 1;
+			// Between the claim and the publish (the P7 bytes are asked for): the seal of `seq` runs, with no live fill of the camera products.
+			const std::function<uint8_t*(int)> bytesOf = env.slotBytes;
+			VpSkeleton::SlotTable* table = rig.table.get();
+			VpIndicator::Indicator* ind = rig.indicator.get();
+			bool sealedDuringClaim = false;
+			env.slotBytes = [&, bytesOf, table, ind](int slot) {
+				if (!sealedDuringClaim)
+				{
+					sealedDuringClaim = true;
+					table->Resolve(seq, ind->Seal(seq), [](const VpSkeleton::Node& n, uint64_t, int, VpAncestry::Header&, uint32_t) {
+						return n.id != VpSkeleton::kP7CameraFit && n.id != VpSkeleton::kCameraFitField && n.id != VpSkeleton::kP8CameraLabels
+							&& n.id != VpSkeleton::kP9CameraSmoothed; });
+				}
+				return bytesOf(slot);
+			};
+			// After the Put and before the publish (the fit field product is asked for): the entry exists, uncommitted.
+			bool sawUncommitted = false;
+			env.fieldLeaseSource = [&pool, &sawUncommitted, seq]() {
+				CameraLink::PoolEntry x;
+				sawUncommitted = pool.Get(seq, x, true) && !pool.Get(seq, x);
+				return VpSkeleton::LaneLease();   // no field storage: counted (fieldNoStorage), P7 is still published or found late
+			};
+			CameraLink::CameraFitWorker worker(producer, env);
+			rig.PublishInputs(seq);
+			Assert::IsTrue(worker.Submit(CameraLinkTest::PanJob(seq, 6.0)));
+			worker.ProcessQueued();
+			Assert::IsTrue(sealedDuringClaim, L"premise: the seal ran while the worker held the claim");
+			Assert::IsTrue(sawUncommitted, L"premise: the record was Put (uncommitted) before the publish");
+			Assert::AreEqual(uint64_t(0), counters.published.load(), L"the publish was late");
+			Assert::AreEqual(uint64_t(1), counters.late.load(), L"counted late");
+			const VpSkeleton::SlotState st = rig.table->Find(VpSkeleton::kP7CameraFit)->StateOf(seq);
+			Assert::IsFalse(st == VpSkeleton::SlotState::Published || st == VpSkeleton::SlotState::Sealed, L"P7 is neither Published nor Sealed");
+			CameraLink::PoolEntry e;
+			Assert::IsFalse(pool.Get(seq, e, true), L"the dropped record is gone, even for the uncommitted read");
+			Assert::IsFalse(pool.Get(seq, e));
 		}
 	};
 }

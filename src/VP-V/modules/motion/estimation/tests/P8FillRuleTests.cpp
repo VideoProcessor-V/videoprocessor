@@ -196,6 +196,75 @@ namespace VideoProcessorTest
 			Assert::IsTrue(t.fill.Counters().declined.load() >= 1);
 		}
 
+		// audit7 test 4 (7580ded26): the missing-field dedup (one count per frame) follows the graph's sequences. After a rebind to a new
+		// lease, a missing field at a seq <= the last counted one is counted again (the new graph's frames), and the rebind is counted.
+		TEST_METHOD(ARebindResetsTheMissingFieldDedup)
+		{
+			Setup t(false);   // P7 is published, its fit field is not
+			t.PublishP7(1);
+			Assert::IsTrue(t.rig.table->Find(VpSkeleton::kP7CameraFit)->StateOf(1) == VpSkeleton::SlotState::Published, L"premise: P7 published");
+			Assert::IsFalse(t.rig.table->Find(VpSkeleton::kCameraFitField)->StateOf(1) == VpSkeleton::SlotState::Published, L"premise: no field");
+			std::atomic<uint64_t> gen{ 1 };
+			VpSkeleton::SlotTable* table = t.rig.table.get();
+			VpSkeleton::CpuBuffers* bytes = t.rig.bytes.get();
+			VpSkeleton::CpuBuffers* fieldBytes = t.rig.fieldBytes.get();
+			VpIndicator::Indicator* ind = t.rig.indicator.get();
+			CameraLink::CameraLabelFill fill(
+				[&gen, table, bytes, ind]() {
+					VpSkeleton::LaneLease l = VpSkeleton::LaneLease::Borrow(table, bytes, ind);
+					l.generation = gen.load();
+					return l;
+				},
+				*t.core.Link(), t.device);
+			fill.SetFieldSource([&gen, table, fieldBytes, ind]() {
+				VpSkeleton::LaneLease l = VpSkeleton::LaneLease::Borrow(table, fieldBytes, ind);
+				l.generation = gen.load();
+				return l;
+			});
+			VpSkeleton::IGapWork* gap = fill.GapWork();
+			Assert::IsFalse(gap->HasWork(), L"no work without the field");
+			const uint64_t first = fill.Counters().fieldMissing.load();
+			Assert::AreEqual(uint64_t(1), first, L"frame 1's missing field counted once");
+			Assert::IsFalse(gap->HasWork());
+			Assert::AreEqual(first, fill.Counters().fieldMissing.load(), L"premise: the dedup holds without a rebind (not per poll)");
+			Assert::AreEqual(uint64_t(0), fill.Counters().rebound.load());
+			gen = 2;   // the lane rebuilt: a new lease over the same frame numbers
+			Assert::IsFalse(gap->HasWork());
+			Assert::AreEqual(uint64_t(1), fill.Counters().rebound.load(), L"the rebind is counted");
+			Assert::AreEqual(first + 1, fill.Counters().fieldMissing.load(), L"frame 1 (<= the last counted seq) is counted again after the rebind");
+			Assert::IsFalse(gap->HasWork());
+			Assert::AreEqual(first + 1, fill.Counters().fieldMissing.load(), L"and deduplicated again on the new lease");
+			Assert::AreEqual(0, t.device.produced, L"never labels without the field");
+		}
+
+		// GEM-128 MUST-5: the window between the worker's slot Publish and its pool Commit. P7(1) is Published and its pool entry exists
+		// but is not yet committed: the seal's live fill reads it (FitEntryOf reads the uncommitted entry), so P8 is NOT declined.
+		TEST_METHOD(ALiveFillBetweenPublishAndCommitIsNotDeclined)
+		{
+			Setup t;   // the worker publishes P7 and its fit field
+			t.PublishP7(1);
+			CameraLink::CameraRecordPool* pool = t.core.Pool();
+			Assert::IsNotNull(pool);
+			CameraLink::PoolEntry e;
+			Assert::IsTrue(pool->Get(1, e), L"premise: the worker committed the entry");
+			// Re-enter the window: the same record put again, not committed (Put always starts uncommitted; the worker commits after Publish).
+			pool->Put(1, e.record, e.field, e.haveHonoured ? &e.honoured : nullptr, e.onTime);
+			CameraLink::PoolEntry probe;
+			Assert::IsFalse(pool->Get(1, probe), L"premise: the committed-only read misses it");
+			Assert::IsTrue(pool->Get(1, probe, true) && probe.record == e.record, L"premise: the entry is there, uncommitted");
+			Assert::IsTrue(t.rig.table->Find(VpSkeleton::kP7CameraFit)->StateOf(1) == VpSkeleton::SlotState::Published, L"premise: P7 Published");
+			Assert::IsTrue(t.rig.table->Find(VpSkeleton::kCameraFitField)->StateOf(1) == VpSkeleton::SlotState::Published, L"premise: field Published");
+			std::shared_ptr<const CameraModel::CameraMotion> rec;
+			Assert::IsTrue(t.core.FitEntryOf(1, rec) && rec == e.record, L"FitEntryOf reads the Published-but-uncommitted entry");
+			const uint64_t declinedBefore = t.fill.Counters().declined.load();
+			const auto& res = t.Seal(1);   // no gap work ran: the seal's live fill is the producer
+			const auto* p8 = Setup::Of(res, VpSkeleton::kP8CameraLabels);
+			Assert::IsTrue(p8 && p8->liveFilled && p8->final == VpSkeleton::SealOutcome::Sealed, L"the live fill produced P8");
+			Assert::AreEqual(declinedBefore, t.fill.Counters().declined.load(), L"not declined");
+			Assert::AreEqual(uint64_t(1), t.fill.Counters().live.load());
+			Assert::AreEqual(1, t.device.produced);
+		}
+
 		TEST_METHOD(ADeviceFailureDeclinesTheLiveFillAndNeverClaimsLaneSuccess)
 		{
 			Setup t;
