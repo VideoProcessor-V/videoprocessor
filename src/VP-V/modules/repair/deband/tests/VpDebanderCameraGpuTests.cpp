@@ -256,6 +256,34 @@ namespace VideoProcessorTest
 				return r;
 			}
 
+			// One module: the main frame (slot 0) twice, then a slot-1 Apply on the same module. The camera counters and wanted state of
+			// the main frame must survive the secondary slot (VpDebander.cpp resets them only for mainFrame).
+			struct SlotState { unsigned long long framesAfterMain, framesAfterSlot, lateAfterSlot; bool wantedAfterMain, lateNowAfterSlot; int asksAfterMain; };
+			SlotState SlotOneAfterMain(pl_tex field, FakeDirectory* dir)
+			{
+				SlotState st{};
+				VpDebander::Module m;
+				VpDebander::Params p = params;
+				p.field = field;
+				p.hostId = &dummyHost;
+				HubGuard guard(dir);
+				pl_frame out{};
+				p.sequence = 10;
+				Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(halfTex), p, out, 0), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
+				p.sequence = 11;
+				Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(texTex), p, out, 0), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
+				st.framesAfterMain = m.CameraFrames();
+				st.asksAfterMain = dir->asks;
+				st.wantedAfterMain = !m.CameraLateNow();   // applied this frame: not late
+				p.sequence = 11;
+				Assert::IsTrue(m.Apply(gpu, dispatch, FrameOf(texTex), p, out, 1), ExtendedRangeGpuProbe::ToWide(m.LastError()).c_str());
+				st.framesAfterSlot = m.CameraFrames();
+				st.lateAfterSlot = m.CameraLateFrames();
+				st.lateNowAfterSlot = m.CameraLateNow();
+				m.Release(gpu);
+				return st;
+			}
+
 			VpRepair::CameraConsumerInput Input(pl_tex labels, int gridW = kGw, int gridH = kGh) const
 			{
 				VpRepair::CameraConsumerInput in;
@@ -422,6 +450,26 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0ull, slot1.late);
 			Assert::IsFalse(slot1.lateNow);
 			AssertIdentical(todaySlot.out, slot1.out, L"slot 1: the same output as without a directory");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ASecondarySlotApplyKeepsTheMainFramesCameraState)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ASecondarySlotApplyKeepsTheMainFramesCameraState)
+		{
+			Rig rig;
+			rig.Start();
+			FakeDirectory dir;
+			dir.consumer.answer = VpRepair::CameraConsumerOutcome::Applied;
+			dir.consumer.fill = rig.Input(rig.cameraLabels);
+			const Rig::SlotState st = rig.SlotOneAfterMain(rig.untrustedField, &dir);
+			Assert::IsTrue(st.framesAfterMain > 0, L"the main frame applied the camera");
+			Assert::IsTrue(st.wantedAfterMain, L"the main frame was not late");
+			Assert::AreEqual(st.framesAfterMain, st.framesAfterSlot, L"a slot-1 Apply leaves the camera frame count as the main frame had it");
+			Assert::AreEqual(0ull, st.lateAfterSlot);
+			Assert::IsFalse(st.lateNowAfterSlot, L"a slot-1 Apply does not clear or flip the main frame's wanted/applied state");
+			Assert::IsTrue(st.asksAfterMain > 0, L"the main frames asked");
+			Assert::AreEqual(st.asksAfterMain, dir.asks, L"the slot-1 Apply never asked");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(AHoldLabelGivesNoHoldOnAnUntrustedBlockAndTrustedBlocksKeepTheirVector)
