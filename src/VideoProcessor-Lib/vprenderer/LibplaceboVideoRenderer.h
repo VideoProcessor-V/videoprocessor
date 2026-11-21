@@ -334,19 +334,11 @@ private:
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
 	size_t LockedFilmQueueTarget(size_t desired) const;   // Hunt 2 (06-interp M3)
-	size_t QueueTargetVp() const;   // P10-6: defined in VP-V/modules/input/queue_timing/QueueTarget.inl   // VPV-HOOK
-	static void QueueTargetThunk(const void* self, RendererExtension::QueueTargetContext& qc);   // VPV-HOOK
-	static void IngressFaultThunk(void* self);   // VPV-HOOK
 	bool CanDequeueLocked() const;
 	void SetState(RendererState state);
 	void ApplyViewportTarget(bool configured, double aspect,
 		const char* reason);
 	void UpdateFrameRateAndPPM(timingclocktime_t frameTimestamp);
-	void IngressHardwareArrival(VideoFrame& videoFrame);   // P10-5: defined in VP-V/modules/input/queue_timing/IngressPolicy.inl   // VPV-HOOK
-	void IngressCountersBefore();   // VPV-HOOK
-	void IngressAfterRate(int64_t callbackQpc);   // VPV-HOOK
-	bool IngressPulldown(RendererExtension::IngressContext& ic);   // VPV-HOOK
-	static bool IngressDecideThunk(void* self, RendererExtension::IngressContext& ic);   // VPV-HOOK
 	// The queue admission shared by OnVideoFrame and OnTimedVideoFrame (the
 	// former's code, moved unchanged; the external timing only sets file frames: R20, RendererExtension::ExternalTiming).
 	void EnqueueFrame(VideoFrame& videoFrame, const VideoStateComPtr& frameState,
@@ -447,7 +439,6 @@ private:
 	mutable std::mutex m_queueHoldMutex;
 	QueueHold m_queueHold;
 	QueueHold CurrentQueueHold() const;
-	double CurrentQueueHoldFraction() const;   // VPV-HOOK M2 P5b-5: defined in VP-V/modules/motion/consumers/PhaseTimeline.inl
 	std::string m_queueHoldLogged;
 	// Queue/timing policy (either/or, owner 2026-10-24): VP's fixed total delay (default) or upstream's.
 	// Commit (a): the VP policy serves both pathways (its options mirror the Original pathway and
@@ -546,6 +537,7 @@ private:
 	// is stopped (full light) for the patches and restarted after them (m_dynamicDrive).
 	std::atomic_bool m_calibrationPatternActive{false};
 	Vpv::Ingress::HostBinding m_ingressBinding{ this, &LibplaceboVideoRenderer::IngressDecideThunk, this, &LibplaceboVideoRenderer::QueueTargetThunk, &LibplaceboVideoRenderer::IngressFaultThunk };   // P10-5/6: last member (R15, R19)   // VPV-HOOK
+	#include <VP-V/host/LvrClassMembers.h>   // S8 (refs/112 P2 interim, A20-CC L2): the VP-V private member-function declarations   // VPV-HOOK
 };
 
 // Tests only (planner Q4): see LibplaceboVideoRenderer.cpp.
