@@ -483,6 +483,45 @@ namespace CameraProductsTestsNs
 			}
 		}
 
+		TEST_METHOD(UseSwitchesDeclareTheirConsumersAndOffDeclaresNothingMore)
+		{
+			using CameraLink::CameraConsumer;
+			const CameraLink::CameraUseFlags none;
+			const CameraLink::CameraDemandInput base = CameraLink::LiveCameraDemand(false);
+			const CameraLink::CameraDemandInput off = CameraLink::LiveCameraDemand(false, none);
+			for (int i = 0; i < CameraLink::kCameraConsumerCount; ++i)
+				Assert::AreEqual(base.active[i], off.active[i], L"all switches off = the live demand, unchanged");
+			CameraLink::CameraUseFlags all;
+			all.grain = all.detail = all.dither = all.deband = all.filler = all.dejudder = true;
+			Assert::IsTrue(all.Any());
+			Assert::IsFalse(none.Any());
+			const CameraLink::CameraDemandInput on = CameraLink::LiveCameraDemand(false, all);
+			const CameraConsumer expect[] = { CameraConsumer::GrainMap, CameraConsumer::DetailPulse, CameraConsumer::TextureRestore,
+				CameraConsumer::DitherVectors, CameraConsumer::Debander, CameraConsumer::OcclusionFiller, CameraConsumer::DejudderWarp,
+				CameraConsumer::HiccupRepair, CameraConsumer::Measurement };
+			for (CameraConsumer c : expect)
+				Assert::IsTrue(on.active[static_cast<int>(c)]);
+			Assert::IsFalse(on.active[static_cast<int>(CameraConsumer::Diagnostics)]);
+			// One switch: only its own consumers, and P9 appears in the graph only for the switches that read it.
+			CameraLink::CameraUseFlags dej;
+			dej.dejudder = true;
+			std::vector<ConsumerDecl> cs;
+			CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(false, dej), cs);
+			Assert::AreEqual(size_t(3), cs.size());   // Measurement + DejudderWarp + HiccupRepair
+			const Graph g = BuildGraph(SkeletonProducts(), cs, Settings(2));
+			Assert::IsTrue(g.valid);
+			Assert::AreEqual(1, CountOf(g, kP9CameraSmoothed));
+			CameraLink::CameraUseFlags ded;
+			ded.dither = true;
+			std::vector<ConsumerDecl> cd;
+			CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(false, ded), cd);
+			const Graph gd = BuildGraph(SkeletonProducts(), cd, Settings(2));
+			Assert::IsTrue(gd.valid);
+			Assert::AreEqual(0, CountOf(gd, kP9CameraSmoothed), L"dither reads P8 only");
+			Assert::IsTrue(CameraLink::CameraUseFlags() == none);
+			Assert::IsTrue(ded != none);
+		}
+
 		TEST_METHOD(ReaderPoliciesOnARealIndicator)
 		{
 			using namespace VpIndicator;

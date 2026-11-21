@@ -83,6 +83,7 @@ namespace Vpv
 			bool fitWanted = false;                     // camera_link report + camera_model on (p7Wanted)
 			bool guideWanted = false;                   // ... and any camera_meas_* switch on
 			bool labelsWanted = false;                  // ... and labels are wanted (overlay, a use switch, camera_labels_gpu)
+			CameraLink::CameraUseFlags useDemand;       // the camera_use_* switches the skeleton demand was declared for (a change redeclares)
 			bool aheadWanted = false;                   // ... and camera_ahead_fit on (the fit reads the ahead NVOF pair, FlowOf)
 			bool guideLocked = false;                   // a camera_meas_* switch is set but the guidance lock holds it off (shown)
 			bool aheadDeterministic = false;            // camera_ahead_fit set, but the run is deterministic: the bridge path (shown)
@@ -123,6 +124,14 @@ namespace Vpv
 
 		namespace
 		{
+			// The camera_use_* switches (Use(): everything off unless the model is wanted) as the demand layer's plain flags.
+			CameraLink::CameraUseFlags UseFlagsOf(const UseSwitches& u)
+			{
+				CameraLink::CameraUseFlags f;
+				f.grain = u.grain; f.detail = u.detail; f.dither = u.dither; f.deband = u.deband; f.filler = u.filler; f.dejudder = u.dejudder;
+				return f;
+			}
+
 			// K3: starts, keeps or stops the dump writer. It exists only while VP_CAMERA_DUMP names a directory and a core can feed
 			// it (camera_link = report); with the variable unset no object and no thread exist.
 			void ReconcileDump(CameraHostState& st, const CameraSettings& cam)
@@ -520,7 +529,7 @@ namespace Vpv
 				if (demand)
 				{
 					std::vector<VpSkeleton::ConsumerDecl> consumers;
-					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(false), consumers);
+					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(false, UseFlagsOf(st.cam.Use())), consumers);
 					demand->SetExternalDemand(host, &st, consumers, { VpSkeleton::kP7CameraFit });
 					st.demand = demand;
 					st.core->AttachOnTime([demand, host]() { return demand->LeaseFor(host, VpSkeleton::kP7CameraFit); }, "skeleton lane");
@@ -747,12 +756,13 @@ namespace Vpv
 			const bool aheadWanted = fitWanted && cam.AheadFit() && !deterministic;
 			st->aheadDeterministic = fitWanted && cam.AheadFit() && deterministic;
 			if (st->liveBuilt && (st->fitWanted != fitWanted || st->guideWanted != guideWanted || st->labelsWanted != labelsWanted ||
-				st->aheadWanted != aheadWanted || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu()))
+				st->aheadWanted != aheadWanted || st->useDemand != UseFlagsOf(cam.Use()) || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu()))
 				ReleaseLive(*st);   // rebuilt at the next frame over the new wants
 			st->fitWanted = fitWanted;
 			st->guideWanted = guideWanted;
 			st->labelsWanted = labelsWanted;
 			st->aheadWanted = aheadWanted;
+			st->useDemand = UseFlagsOf(cam.Use());
 			st->gpu = gpu;
 			st->graphRefused = false;
 			if (!fitWanted)

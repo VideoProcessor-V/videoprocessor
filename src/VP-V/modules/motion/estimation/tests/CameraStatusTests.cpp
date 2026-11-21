@@ -264,6 +264,26 @@ namespace CameraStatusTestsNs
 			Assert::IsTrue(Has(BuildStatus(in).lines, "users grain+deband+dejudder;"));
 		}
 
+		TEST_METHOD(ALateConsumerShowsItsFallbackAndNotCountedShowsNone)
+		{
+			StatusInput in = Running();
+			in.cam.use.grain = true;
+			in.cam.use.detail = true;
+			ConsumerFact grain;
+			grain.name = "grain";
+			grain.on = true;
+			grain.weight = 0.5;
+			grain.late = 3;
+			in.consumers.push_back(grain);
+			StatusText t = BuildStatus(in);
+			Assert::IsTrue(Has(t.detail, "camera use grain: on, weight 0.50, camera late 3 frame(s): uncompensated path used"));
+			Assert::IsTrue(Has(t.fallbacks, "camera_use_grain: camera late for 3 frame(s): the uncompensated path was used"));
+			Assert::IsFalse(Has(t.fallbacks, "camera_use_detail"), L"a consumer with no count says nothing");
+			in.consumers[0].late = 0;
+			t = BuildStatus(in);
+			Assert::IsFalse(Has(t.fallbacks, "camera_use_grain"));
+		}
+
 		TEST_METHOD(InvalidAndUnknownKeysAreShownEvenWhenNothingElseIsSet)
 		{
 			StatusInput in;

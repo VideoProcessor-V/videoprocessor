@@ -146,4 +146,33 @@ namespace CameraLink
 		in.active[static_cast<int>(CameraConsumer::Diagnostics)] = labels;
 		return in;
 	}
+
+	// The six camera_use_* switches (link/CameraSettings.h UseSwitches) as plain flags, so this header stays free of the settings layer.
+	struct CameraUseFlags
+	{
+		bool grain = false, detail = false, dither = false, deband = false, filler = false, dejudder = false;
+		bool Any() const { return grain || detail || dither || deband || filler || dejudder; }
+		bool operator==(const CameraUseFlags& o) const
+		{
+			return grain == o.grain && detail == o.detail && dither == o.dither && deband == o.deband && filler == o.filler && dejudder == o.dejudder;
+		}
+		bool operator!=(const CameraUseFlags& o) const { return !(*this == o); }
+	};
+
+	// The demand of the live camera plus the consumers whose camera_use_* switch is on (K2/K3 demand commit): ONE function for every
+	// declaring site. grain = GrainMap (P8); detail = DetailPulse + TextureRestore (P7/P8/P9); dither = DitherVectors, deband = Debander,
+	// filler = OcclusionFiller (P8); dejudder = DejudderWarp + HiccupRepair (P9). All off = LiveCameraDemand(labels) exactly (an off switch
+	// declares nothing: no P8/P9 demand, the graph and the output are unchanged). Diagnostics (P7 + P8) follows `labels` only.
+	inline CameraDemandInput LiveCameraDemand(bool labels, const CameraUseFlags& use)
+	{
+		CameraDemandInput in = LiveCameraDemand(labels);
+		auto on = [&in](CameraConsumer c) { in.active[static_cast<int>(c)] = true; };
+		if (use.grain) on(CameraConsumer::GrainMap);
+		if (use.detail) { on(CameraConsumer::DetailPulse); on(CameraConsumer::TextureRestore); }
+		if (use.dither) on(CameraConsumer::DitherVectors);
+		if (use.deband) on(CameraConsumer::Debander);
+		if (use.filler) on(CameraConsumer::OcclusionFiller);
+		if (use.dejudder) { on(CameraConsumer::DejudderWarp); on(CameraConsumer::HiccupRepair); }
+		return in;
+	}
 }

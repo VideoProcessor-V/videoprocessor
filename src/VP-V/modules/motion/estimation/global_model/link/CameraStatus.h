@@ -55,6 +55,7 @@ namespace Vpv
 			std::string name;
 			bool on = false;
 			double weight = -1;
+			int64_t late = -1;          // frames this consumer fell back to the uncompensated path because its camera product was late (< 0 = not counted)
 		};
 
 		struct StatusInput
@@ -116,7 +117,10 @@ namespace Vpv
 					f.on = flags[i];
 					for (const ConsumerFact& given : in.consumers)
 						if (given.name == names[i])
+						{
 							f.weight = given.weight;
+							f.late = given.late;
+						}
 					rows.push_back(f);
 				}
 				return rows;
@@ -244,7 +248,17 @@ namespace Vpv
 					std::snprintf(b, sizeof(b), "camera use %s: %s, weight n/a (no fit)", f.name.c_str(), f.on ? "on" : "off");
 				else
 					std::snprintf(b, sizeof(b), "camera use %s: %s, weight %.2f", f.name.c_str(), f.on ? "on" : "off", f.weight);
-				t.detail.push_back(b);
+				std::string row = b;
+				if (f.on && f.late > 0)
+				{
+					// A consumer that fell back is SHOWN: the Ctrl+Alt+D row, and a fallback entry (never log-only).
+					char l[96];
+					std::snprintf(l, sizeof(l), ", camera late %lld frame(s): uncompensated path used", static_cast<long long>(f.late));
+					row += l;
+					t.fallbacks.push_back("camera_use_" + f.name + ": camera late for " + std::to_string(static_cast<long long>(f.late)) +
+						" frame(s): the uncompensated path was used");
+				}
+				t.detail.push_back(row);
 			}
 
 			addDump();
