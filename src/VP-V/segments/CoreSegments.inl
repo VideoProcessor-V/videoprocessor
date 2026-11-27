@@ -194,14 +194,10 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         state.videoFrameEncoding == VideoFrameEncoding::R12L ? "R12L" : "";
     const bool dvVpMapping = h.dvStage.SyncContainer(state.dolbyVisionTunnel, dvContainer, h.activeSettings.dvDisplayMapping);
     h.dvStage.SyncProjectionEpoch(h.pictureProcessingEpoch);
+    const DvFidelity::FrameExtension* dvFidelity = (!h.pipelineSlots.OriginalPathway() && dvVpMapping && convertedPayload) ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension) : nullptr;
+    h.dvStage.PrepareDvFidelityFrame(renderImage, (!h.pipelineSlots.OriginalPathway() && dvVpMapping && convertedPayload) ? &convertedPayload->dolby : nullptr, dvFidelity, dvNeedsView && !target.lut, !cadenceRepeat, sourceSequence, h.temporalRenderer.ProcessingRenderer(h.renderer));
     colourFrame.dv.swap(h.dvStage.TrimsParameterBuffer());   // GEM-016: last frame's list capacity (PrepareToneAndTrims clears it)
-    h.dvStage.PrepareToneAndTrims({ dvVpMapping ? h.activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && h.activeSettings.dvTrims, h.activeSettings.toneMapping,
-        h.activeSettings.dvCompareCaptureFolder, h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target,
-        convertedPayload ? &convertedPayload->dolby : nullptr, h.LedDisplayGamma(target.color.transfer), state,
-        convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(),
-        h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims),
-        dvNeedsView ? &dvQualityView : nullptr },   // VPV-HOOK
-        h.colorMapParams, hookTemplates, colourFrame.dvTrims, colourFrame.dv);
+    h.dvStage.PrepareToneAndTrims({ dvVpMapping ? h.activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && h.activeSettings.dvTrims, h.activeSettings.toneMapping, h.activeSettings.dvCompareCaptureFolder, dvVpMapping && h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target, convertedPayload ? &convertedPayload->dolby : nullptr, h.LedDisplayGamma(target.color.transfer), state, convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(), h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims), dvNeedsView ? &dvQualityView : nullptr, dvFidelity }, h.colorMapParams, hookTemplates, colourFrame.dvTrims, colourFrame.dv);   // VPV-HOOK
     // CF-1 CAM-3 (colour.appearance, refs/125): the CAM16 room and screen adaptation. Off by default; off on the Original pathway.
     // The decision, hook and status live in DvHostStage (VP-V); this is the one call site. The room is the room_light product
     // (the LED intent's one sensor filter); the picture's L11 reference-mode flag and the trim that ran come from the DV metadata.
@@ -248,7 +244,8 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
             }
         }
         const AppearanceStage::Decision& decision = h.dvStage.PrepareAppearance(appearance, hookTemplates,
-            h.vpv.motion.intent.intentInterpreter ? h.vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0, h.d3d11 ? h.d3d11->gpu : nullptr);
+            h.vpv.motion.intent.intentInterpreter ? h.vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0, h.d3d11 ? h.d3d11->gpu : nullptr,
+            !h.pipelineSlots.OriginalPathway() && dvVpMapping && h.dvStage.LastFrameSceneRefresh());
         colourFrame.appearance = decision.active;
         colourFrame.appearanceParams = decision.parameters;
         colourFrame.appearanceChain = &h.dvStage.AppearanceHook(); colourFrame.appearanceLut = &h.dvStage.AppearanceLut();
@@ -575,6 +572,8 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         h.outputEncodingRepairLogged = true;
     }
     frameParams = h.renderParams;
+    if (!h.pipelineSlots.OriginalPathway() && dvVpMapping && h.dvStage.HasAuthoritativeDvL1())
+        frameParams.peak_detect_params = nullptr;
     // CF1-FIN SHOULD B: saturation is replaced only while appearance is ACTIVE this frame. PostLoad forced the step off for a
     // configured appearance; a frame where the pass is not active (a calibration LUT before it) gets the user's saturation
     // back, and the Fallbacks row follows the frame. Never on the Original pathway (saturationReplaced is false there).

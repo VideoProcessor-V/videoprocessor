@@ -206,7 +206,7 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 				const VpvDvTunnelSession::FormatOutcome out =
 					dvUnpack.Tunnel().FormatFrame(formatterMutex, state, frame, converted->pixels);
 				converted->contract = out.contract;
-				converted->dolby = out.dolby;
+				converted->dolby = out.dolby; auto cap = std::make_shared<Vpv::Capture::PayloadExtension>(); cap->hasDvFidelity = true; cap->dvFidelity = out.dolbyFidelity; converted->extension = std::move(cap);
 			}
 			else   // ConvertRoute::DvAnalyse
 			{
@@ -217,7 +217,7 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 					std::shared_ptr<Vpv::Capture::PayloadExtension> capture;
 					auto raw = makeRaw(capture);
 					capture->dvTunnelRaw = true;
-					capture->dvTunnelHighAligned = out.highAligned;
+					capture->dvTunnelHighAligned = out.highAligned; capture->hasDvFidelity = true; capture->dvFidelity = out.dolbyFidelity;
 					capture->rawFullRange = out.contract.sampleRange == VideoFrameSampleRange::FULL;
 					capture->rawBt2020 = true;
 					raw->extension = std::move(capture);
