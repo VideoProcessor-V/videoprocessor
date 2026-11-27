@@ -319,16 +319,16 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(13, "matcher / motion warp", "VP-V/modules/motion/estimation/matcher/DejudderWarp", PathwayUnit::Motion,
                             20, { kP1HalfLuma, kP2VectorPair, kP4SourceStats }, own, "product.motion_warp"));
         r.push_back(MakeRow(9, "interpolator / hiccup repair", "VP-V/modules/motion/consumers", PathwayUnit::Motion, 40,
-                            { kP3AnalysisField, kP10GrainSplit, kBandMemo }, own, "product.interpolator"));
+                            { kP3AnalysisField, kBandMemo }, own, "product.interpolator"));
         // Repair
         r.push_back(MakeRow(10, "temporal detail", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 10,
                             { kP10GrainSplit, kP11RegionBlockStats, kP13SourceRing, kTdAnalysis, kTdRefstore, kTdAdmission, kBandMemo },
                             lower, "product.temporal_detail"));
-        r.push_back(MakeRow(0, "detail pulse", "VP-V/modules/repair/detail_pulse", PathwayUnit::Repair, 20,
-                            { kP10GrainSplit, kP11RegionBlockStats, kP4SourceStats, kBandMemo }, own, "product.detail_pulse", false,
+        r.push_back(MakeRow(0, "detail pulse", "VP-V/modules/repair/texture_restore/DetailPulse", PathwayUnit::Repair, 20,
+                            { kP11RegionBlockStats, kP4SourceStats, kBandMemo }, own, "product.detail_pulse", false,
                             { kSourceIdentity }));
         r.push_back(MakeRow(1, "texture restore", "VP-V/modules/repair/texture_restore", PathwayUnit::Repair, 30,
-                            { kP10GrainSplit, kP11RegionBlockStats, kP4SourceStats, kBandMemo }, own, "product.texture_restore", false,
+                            { kP11RegionBlockStats, kP4SourceStats, kBandMemo }, own, "product.texture_restore", false,
                             { kSourceIdentity }));
         // No P12 read today (the debander computes no light level); it is re-declared when the WP4b/5b luminance-adaptive threshold
         // reads P12 through the accessor (102b DEBAND-P12-WP4B, doc 115 item 24).
@@ -600,8 +600,7 @@ struct ConsumerFlag {
 inline const std::vector<ProductFlag>& ProductFlags()
 {
     static const std::vector<ProductFlag> flags = {
-        // D1: P2 / P2m / P3 keep their P1 declaration; they read their own half-luma copies until C9 makes it true (doc 93 section 2 D1).
-        { kP2VectorPair, kP1HalfLuma, FlagKind::NotYetConsumed, "C9", "reads its own half-luma copy (producer HalfLuma8); core/Products.h P2 declaration kept" },
+        // D1 (15b A6): P2 now reads P1 through the P1 owner (lane/P1EngineHalf); P2m / P3 keep their P1 declaration and flag.
         { kP2mMatcherPair, kP1HalfLuma, FlagKind::NotYetConsumed, "C9", "reads the matcher's own Downsample copies; core/Products.h P2m declaration kept" },
         { kP3AnalysisField, kP1HalfLuma, FlagKind::NotYetConsumed, "C9", "reads the P1 matcher pyramid variant (BBP-B L-B4) except the named exceptions (fade-corrected B, RGB structure luma, DV unpack output) and the visible product.motion_warp fallback; core/Products.h P3 declaration kept" },
         // D2: P10 declares P13 and reads the lane's extended TAP (the one GPU luma of the frame), not the ring planes.
@@ -630,31 +629,30 @@ inline const std::vector<ProductFlag>& ProductFlags()
 inline const std::vector<ConsumerFlag>& ConsumerFlags()
 {
     static const std::vector<ConsumerFlag> flags = {
-        // D4/O#7: DetailPulse / TextureRestore read P11 band energies (15c C3b) and P4 via shared U7 (D8); P10 bands stay flagged NotRead.
-        { uint16_t(kCatalogConsumerIdBase + 0), kP10GrainSplit, FlagKind::NotRead, "C10",
-          "private bands (DetailPulse.h)" },
+        // D4/O#7 + 15c C7 + 15d J4: DetailPulse / TextureRestore read P11 band energies (15c C3b), kBandMemo, and P4 via shared U7 (D8).
         { uint16_t(kCatalogConsumerIdBase + 0), kP4SourceStats, FlagKind::ViewIsActual, "D8", "P4 via the scene group (repair/texture_restore/SceneRestart.h SceneRestartOf; U7 over two P4 records, SkeletonModule.cpp ClassifyEvents)" },
-        { uint16_t(kCatalogConsumerIdBase + 1), kP10GrainSplit, FlagKind::NotRead, "C10",
-          "private bands (TextureRestore.h)" },
         { uint16_t(kCatalogConsumerIdBase + 1), kP4SourceStats, FlagKind::ViewIsActual, "D8",
           "P4 via the scene group (repair/texture_restore/SceneRestart.h SceneRestartOf; U7 over two P4 records, SkeletonModule.cpp ClassifyEvents)" },
-        // AUDIT-R2 F1 (B3-Z Z2): the optical-flow producer, the matcher and source identification print their declared reads as actual
-        // otherwise. The producer and the matcher keep private half-luma copies (the P2 / P2m -> P1 product flags above); the matcher's M3
-        // histogram is the shared unit U6 computed privately in its trust pass, not the P4 product; identification's chain reads the
-        // source-frame tap (the P14g view above), and no P4 read exists in the identity tree.
-        { uint16_t(kCatalogConsumerIdBase + 14), kP1HalfLuma, FlagKind::NotRead, "C9", "own HalfLuma8 copy (MotionAheadProducer.h HalfLuma8)" },
+        // AUDIT-R2 F1 (B3-Z Z2) + 15b A6 + O#5 M5: optical-flow producer now reads P1 via P1 owner (lane/P1EngineHalf); matcher keeps
+        // private Downsample / M3 histogram; identification reads P5 via SourceFrameTap and P4 APL/cut/fade via SourceResolutionMonitor.
         { uint16_t(kCatalogConsumerIdBase + 13), kP1HalfLuma, FlagKind::NotRead, "C9", "own Downsample copies" },
         { uint16_t(kCatalogConsumerIdBase + 13), kP4SourceStats, FlagKind::NotRead, "D8",
           "M3 histogram computed privately (matcher/DejudderWarp.cpp FrameTrustHeader / FrameTrustBody, SourceStats::CoarseHist*)" },
         { uint16_t(kCatalogConsumerIdBase + 8), kP5MonitorTiles, FlagKind::ViewIsActual, "C9b",
           "pixel evidence = the SourceFrameTap view (modules/input/source_analysis/identity/chain/ChainEstimator.cpp UpdateTap)" },
-        { uint16_t(kCatalogConsumerIdBase + 8), kP4SourceStats, FlagKind::NotRead, "D6-D8", "no P4 read in the identity tree" },
+        { uint16_t(kCatalogConsumerIdBase + 8), kP4SourceStats, FlagKind::ViewIsActual, "D8",
+          "APL / cut / fade fed from P4 via SourceResolutionMonitor (input/source_analysis/identity/SourceIdPipeline.h sample.apl / sample.cut)" },
         // Chroma from luma reads the source frame's planes as the render-time pl_frame of the same frame (a view of P13's data).
         { uint16_t(kCatalogConsumerIdBase + 11), kP13SourceRing, FlagKind::ViewIsActual, "C9b",
           "render-time source pl_frame (scaling/chroma_upscale/ChromaCflGpu.cpp CflModule::Apply)" },
         // The debander declares P3 and reads the live matcher field at render through its Params (a view of P3's data).
         { uint16_t(kCatalogConsumerIdBase + 2), kP3AnalysisField, FlagKind::ViewIsActual, "C9b",
           "live matcher field read at render (repair/deband/VpDebander.cpp Params.field / grainError, filled by segments/EntrancePlanner.inl LiveFieldInto)" },
+        // 15d J4: interpolator / hiccup repair (row 9) and sigma-delta (row 4) read their declared P3 through the live matcher field / VPVEC view.
+        { uint16_t(kCatalogConsumerIdBase + 9), kP3AnalysisField, FlagKind::ViewIsActual, "C9b",
+          "live matcher field read at render (motion/consumers/DejudderExtrasPresent.cpp motion.field = warpField)" },
+        { uint16_t(kCatalogConsumerIdBase + 4), kP3AnalysisField, FlagKind::ViewIsActual, "C9b",
+          "block vectors bound as VPVEC texture (output/dither/SigmaDeltaVectors.h Set / VpShaderInclude.h DitherVectorSource)" },
         // 15d J5: P16 now has a producer (the CPU per-tile owner fill), so without this flag the debander's temporal-detail read path (row 23)
         // would print its coding_evidence read as actual. modules/repair/deband has no Acquire / product read today; the TD read path makes it true.
         { uint16_t(kCatalogConsumerIdBase + 23), kCodingEvidence, FlagKind::NotRead, "TD",
