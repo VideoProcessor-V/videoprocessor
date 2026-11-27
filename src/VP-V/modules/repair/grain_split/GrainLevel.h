@@ -384,6 +384,7 @@ namespace GrainLevel
 		// per pixel; in single-frame mode exact copies of the unit-4 planes
 		Plane f, gate, s1, s2, clean, grain;
 		bool nlfTLowersN = false;                // true when at least one block's N was lowered by NLF_t
+		bool mirrorVetoedByDynamicTexture = false;  // L#6 (GS 209): true when mirrorGate was vetoed by pair-level dynamicTexture
 	};
 
 	// ---- the estimator ----------------------------------------------------------------------------------------------------------
@@ -396,6 +397,7 @@ namespace GrainLevel
 		bool engineOn = true;                    // the motion engine / vectors exist at all
 		bool pairTrusted = true;                 // same epoch, not a repeat, vectors for (t-1, t) present
 		bool lagged = false;                     // low latency: the pair is (t-2, t-1)
+		bool dynamicTexture = false;             // L#6 (GS 209): pair-level dynamic-texture verdict from camera model (vetoes mirrorGate)
 		const BlockField* field = nullptr;       // current -> previous frame
 		const std::vector<double>* levelS = nullptr;       // optional NLF_s table (ten-bit-equivalent codes^2 per bin)
 		const std::vector<uint8_t>* levelSValid = nullptr;
@@ -527,7 +529,9 @@ namespace GrainLevel
 					}
 				}
 
-			// L2 gate (and the optional mirror gate) per region, then per pixel.
+			// L2 gate (and the optional mirror gate, vetoed on dynamic-texture pairs per L#6 / GS 209) per region, then per pixel.
+			const bool mirrorActive = p_.mirrorGate && !ctx.dynamicTexture;
+			r.mirrorVetoedByDynamicTexture = p_.mirrorGate && ctx.dynamicTexture;
 			std::vector<double> gReg(reg.I.size(), 0.0), hReg(reg.I.size(), 0.0);
 			const int bwB = u4.bw;
 			for (int ry = 0; ry < reg.rh; ++ry)
@@ -540,7 +544,7 @@ namespace GrainLevel
 						: (reg.rho[i] >= p_.gateB ? 1.0 : 0.0);
 					gReg[i] = g;
 					if (g > 0.0) ++r.gatedRegions;
-					if (p_.mirrorGate)
+					if (mirrorActive)
 					{
 						const int cx = (std::min)(w - 1, rx * reg.R + reg.R / 2), cy = (std::min)(h - 1, ry * reg.R + reg.R / 2);
 						const double ref = r.Nb[static_cast<size_t>(cy / B) * bwB + static_cast<size_t>(cx / B)];
@@ -567,7 +571,7 @@ namespace GrainLevel
 					double g = 0.0, hh = 0.0;
 					RegionBilinear(reg, gReg, x, y, g);
 					double fp = f + g * (1.0 - f);
-					if (p_.mirrorGate && RegionBilinear(reg, hReg, x, y, hh) && hh > 0.0) fp = fp * (1.0 - hh);
+					if (mirrorActive && RegionBilinear(reg, hReg, x, y, hh) && hh > 0.0) fp = fp * (1.0 - hh);
 					r.gate.at(x, y) = g;
 					r.f.at(x, y) = fp;
 					r.s1.at(x, y) = fp * u4.d1.at(x, y);
