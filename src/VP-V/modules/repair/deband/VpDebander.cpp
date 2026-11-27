@@ -53,6 +53,32 @@ if (p.x < sz.x && p.y < sz.y) {
     vec2 po2 = clamp(pos - o, ar_lo, ar_hi);
     vec2 pq1 = clamp(pos + q, ar_lo, ar_hi);
     vec2 pq2 = clamp(pos - q, ar_lo, ar_hi);
+#ifdef P11_TENSOR
+    // P11 re_s1 stores (jxx, jyy, jxy, lap_e) per block in codes^2.
+    vec4 J_p11 = texture(p11_tensor, pos * p11_scale);
+#endif
+    // W4-6.1 (T1#1): P11/P12 perceptual JND local threshold bounded strictly to [0.5, 1.5] * thr.
+    float thr_local = thr;
+#if defined(P12_JND) || defined(P11_TENSOR)
+    {
+        float jnd_scale = 1.0;
+#ifdef P12_JND
+        // P12 channel layout (LightLevelBlocks.h): (J_surround, J_local, V, conf).
+        // Derived from Barten/Weber contrast visibility V (JNDs per 10-bit code): scale inversely
+        // with V, blended by conf so uncalibrated/low-confidence blocks remain light-neutral (1.0).
+        vec4 ll = texture(p12_light, pos * p12_scale);
+        jnd_scale = mix(1.0, clamp(1.0 / max(ll.z, 1e-3), 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
+#endif
+        float tex_damp = 1.0;
+#ifdef P11_TENSOR
+        // P11 re_s1.w = mean Laplacian^2 in 10-bit codes^2 (RegionEvidence.h).
+        // Suppress local threshold toward 0.5x when RMS Laplacian exceeds [1x, 2x] thr_codes10 (true texture).
+        float lap_rms = sqrt(max(J_p11.w, 0.0));
+        tex_damp = mix(1.0, 0.5, smoothstep(1.0, 2.0, lap_rms / max(thr_codes10, 1e-3)));
+#endif
+        thr_local = thr * clamp(jnd_scale * tex_damp, 0.5, 1.5);
+    }
+#endif
 #ifdef SPLIT
     // Shared grain guard (15b A3): reads P10/P10c via gs_fetch (when P10_GRAIN) and P11
     // structure tensor re_s1 = (jxx, jyy, jxy, lap_e) (when P11_TENSOR); visibly falls back
@@ -62,22 +88,27 @@ if (p.x < sz.x && p.y < sz.y) {
 #ifdef P10_GRAIN
 #ifdef P10_GRAIN_DUAL
     vec4 lowc = vec4(gs_fetch(p).w * p10_cu, gs_fetch_cr(p).w * p10_cu_cr, 0.0, 0.0);
-    vec4 avg = (p10_base_dual_at(po1, hi, p10_cu, p10_cu_cr) + p10_base_dual_at(po2, hi, p10_cu, p10_cu_cr) +
-                p10_base_dual_at(pq1, hi, p10_cu, p10_cu_cr) + p10_base_dual_at(pq2, hi, p10_cu, p10_cu_cr)) / 4.0;
+    vec4 s1 = p10_base_dual_at(po1, hi, p10_cu, p10_cu_cr);
+    vec4 s2 = p10_base_dual_at(po2, hi, p10_cu, p10_cu_cr);
+    vec4 s3 = p10_base_dual_at(pq1, hi, p10_cu, p10_cu_cr);
+    vec4 s4 = p10_base_dual_at(pq2, hi, p10_cu, p10_cu_cr);
 #else
     vec4 lowc = vec4(gs_fetch(p).w * p10_cu, 0.0, 0.0, 0.0);
-    vec4 avg = (p10_base_at(po1, hi, p10_cu) + p10_base_at(po2, hi, p10_cu) +
-                p10_base_at(pq1, hi, p10_cu) + p10_base_at(pq2, hi, p10_cu)) / 4.0;
+    vec4 s1 = p10_base_at(po1, hi, p10_cu);
+    vec4 s2 = p10_base_at(po2, hi, p10_cu);
+    vec4 s3 = p10_base_at(pq1, hi, p10_cu);
+    vec4 s4 = p10_base_at(pq2, hi, p10_cu);
 #endif
 #else
     vec2 linv = 0.5 / vec2(textureSize(split_low, 0));
     vec4 lowc = texture(split_low, pos * linv);
-    vec4 avg = 0.25 * (texture(split_low, po1 * linv) + texture(split_low, po2 * linv) +
-                       texture(split_low, pq1 * linv) + texture(split_low, pq2 * linv));
+    vec4 s1 = texture(split_low, po1 * linv);
+    vec4 s2 = texture(split_low, po2 * linv);
+    vec4 s3 = texture(split_low, pq1 * linv);
+    vec4 s4 = texture(split_low, pq2 * linv);
 #endif
 #ifdef P11_TENSOR
-    // P11 re_s1 stores (jxx, jyy, jxy, lap_e) per block in codes^2.
-    vec4 J = texture(p11_tensor, pos * p11_scale);
+    vec4 J = J_p11;
 #else
     // Coarse per-block fallback tensor prepass (SPLIT_TENSOR_BODY) storing (jxx, jyy, jxy, 1.0) in codes^2.
     vec4 J = texture(split_tensor, pos / tensor_px / vec2(textureSize(split_tensor, 0)));
@@ -104,25 +135,48 @@ if (p.x < sz.x && p.y < sz.y) {
     // The mean's significance: |mean| over its standard error (GrainPreserve::SplitConsistency).
     vec4 rho = abs(ra) / sqrt(max(ra2 - ra * ra, vec4(0.0)) * along_inv_neff + rho_eps);
     vec4 base = lowc + ra * (smoothstep(coh_lo, coh_hi, coh) * smoothstep(rho_lo, rho_hi, rho));
-    vec4 diff = abs(base - avg);
+    vec4 center = base;
 #else
-    vec4 avg = 0.25 * (texture(src, po1 * inv) + texture(src, po2 * inv) +
-                       texture(src, pq1 * inv) + texture(src, pq2 * inv));
-    vec4 diff = abs(c - avg);
+    vec4 s1 = texture(src, po1 * inv);
+    vec4 s2 = texture(src, po2 * inv);
+    vec4 s3 = texture(src, pq1 * inv);
+    vec4 s4 = texture(src, pq2 * inv);
+    vec4 center = c;
 #endif
-    float m = diff.x;
-#if NCOMP > 1
-    m = max(m, diff.y);
+    // W4-6.1 (T1#1): symmetric opposite-pair edge-stopped cross check (BBAND).
+    // Dropping an arm symmetrically keeps gradient means unbiased; if both arms drop, w = 0.
+    float span_o = v_max_comp(abs(s1 - s2));
+    float span_q = v_max_comp(abs(s3 - s4));
+    float tap_o = max(v_max_comp(abs(s1 - center)), v_max_comp(abs(s2 - center)));
+    float tap_q = max(v_max_comp(abs(s3 - center)), v_max_comp(abs(s4 - center)));
+    float mid_o = v_max_comp(abs(0.5 * (s1 + s2) - center));
+    float mid_q = v_max_comp(abs(0.5 * (s3 + s4) - center));
+    bool keep_o = (span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local);
+    bool keep_q = (span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local);
+#ifdef EDGE_MAP
+    // kEdgeMap (BusyEdgeGlsl.h) stores 3x3 Sobel |G| = 4 * step in 10-bit codes;
+    // normalized edge stop (0.25 * |G|) / (2 * thr_local_codes10) > 0.5 <=> |G| > 4 * thr_local_codes10.
+    float thr_local_codes10 = thr_codes10 * (thr_local / max(thr, 1e-12));
+    float em_thr = 4.0 * thr_local_codes10;
+    float em_o = max(max(texture(edge_map, po1 * to_edge).r, texture(edge_map, po2 * to_edge).r),
+                     max(texture(edge_map, 0.5 * (pos + po1) * to_edge).r, texture(edge_map, 0.5 * (pos + po2) * to_edge).r));
+    float em_q = max(max(texture(edge_map, pq1 * to_edge).r, texture(edge_map, pq2 * to_edge).r),
+                     max(texture(edge_map, 0.5 * (pos + pq1) * to_edge).r, texture(edge_map, 0.5 * (pos + pq2) * to_edge).r));
+    if (em_o > em_thr) keep_o = false;
+    if (em_q > em_thr) keep_q = false;
 #endif
-#if NCOMP > 2
-    m = max(m, diff.z);
-#endif
-    float w = 1.0 - smoothstep(0.6 * thr, thr, m);
+    float wo = keep_o ? 1.0 : 0.0;
+    float wq = keep_q ? 1.0 : 0.0;
+    float wsum = wo + wq;
+    vec4 avg = (wsum > 0.0) ? ((wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum) : center;
+    float m = (wsum > 0.0) ? v_max_comp(abs(center - avg)) : thr_local;
+    float w = (wsum > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m)) : 0.0;
 #if defined(HOLD) || defined(GRAIN)
     // The plane position in the de-judder field's source pixels.
     vec2 lp = pos * to_field;
     ivec2 fs = textureSize(field, 0);
-    vec4 f = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0);
+    ivec2 blk = clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1));
+    vec4 f = texelFetch(field, blk, 0);
 #endif
 #ifdef GRAIN
     if (f.z > 0.5) {
@@ -136,11 +190,25 @@ if (p.x < sz.x && p.y < sz.y) {
     // hold steadies the near-threshold decisions that flicker, and never
     // blurs a pixel this frame sees as texture (block vectors are not
     // pixel-exact in fine grain).
-    if (f.z > 0.5 && m < thr) {
+    if (f.z > 0.5 && m < thr_local && wsum > 0.0) {
+        // W4-6.1 (T1#1): 4-neighbor P3 velocity-shear guard prevents stale blur weights from
+        // leaking across moving-object boundaries / disocclusions.
+        ivec2 fhi = fs - ivec2(1);
+        vec4 f_l = texelFetch(field, clamp(blk + ivec2(-1, 0), ivec2(0), fhi), 0);
+        vec4 f_r = texelFetch(field, clamp(blk + ivec2(1, 0), ivec2(0), fhi), 0);
+        vec4 f_u = texelFetch(field, clamp(blk + ivec2(0, -1), ivec2(0), fhi), 0);
+        vec4 f_d = texelFetch(field, clamp(blk + ivec2(0, 1), ivec2(0), fhi), 0);
+        float shear = 0.0;
+        shear = max(shear, (f_l.z > 0.5) ? length(f.xy - f_l.xy) : 2.0);
+        shear = max(shear, (f_r.z > 0.5) ? length(f.xy - f_r.xy) : 2.0);
+        shear = max(shear, (f_u.z > 0.5) ? length(f.xy - f_u.xy) : 2.0);
+        shear = max(shear, (f_d.z > 0.5) ? length(f.xy - f_d.xy) : 2.0);
+        // 0.5..2.0 source px: sub-pixel motion stability vs object occlusion boundary.
+        float hold_alpha_eff = mix(hold_alpha, 1.0, smoothstep(0.5, 2.0, shear));
         // The previous frame's weight where this content was (constant motion).
         vec2 prev = (lp - f.xy) / to_field;
         float wp = texture(prev_w, prev / vec2(textureSize(prev_w, 0))).r;
-        w = mix(wp, w, hold_alpha);
+        w = mix(wp, w, hold_alpha_eff);
     }
 #endif
 #ifdef SPATIAL_GUARD
@@ -250,6 +318,20 @@ if (b.x < size.x && b.y < size.y) {
     imageStore(dst, b, vec4(acc / max(n, 1.0), 1.0));
 }
 )GLSL";
+		const char* const MAX_COMP_HELPER_GLSL = R"GLSL(
+float v_max_comp(vec4 v)
+{
+    float m = v.x;
+#if NCOMP > 1
+    m = max(m, v.y);
+#endif
+#if NCOMP > 2
+    m = max(m, v.z);
+#endif
+    return m;
+}
+)GLSL";
+
 		const char* const P10_BASE_HELPER_GLSL = R"GLSL(
 vec4 p10_base_at(vec2 sp, ivec2 hi, float cu)
 {
@@ -437,6 +519,12 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 	unsigned long long Module::GrainGuardHits() const { return grainGuardHits; }
 	unsigned long long Module::GrainGuardFallbacks() const { return grainGuardFallbacks; }
 	const std::string& Module::LastGrainGuardFallback() const { return lastGrainGuardFallback; }
+	unsigned long long Module::JndHits() const { return jndHits; }
+	unsigned long long Module::JndFallbacks() const { return jndFallbacks; }
+	const std::string& Module::LastJndFallback() const { return lastJndFallback; }
+	unsigned long long Module::EdgeMapHits() const { return edgeMapHits; }
+	unsigned long long Module::EdgeMapFallbacks() const { return edgeMapFallbacks; }
+	const std::string& Module::LastEdgeMapFallback() const { return lastEdgeMapFallback; }
 
 	void Module::Release(pl_gpu gpu)
 	{
@@ -472,6 +560,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		lastFailureError.clear();
 		lastGrainGuardFallback.clear();
 		lastBandMemoFallback.clear();
+		lastJndFallback.clear();
+		lastEdgeMapFallback.clear();
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
 			cachedBandScale[p] = -1.0;
@@ -587,7 +677,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
-		std::string frameGuardFallback, frameBandFallback;
+		std::string frameGuardFallback, frameBandFallback, frameJndFallback, frameEdgeMapFallback;
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
 			const pl_tex in = source.planes[plane].texture;
@@ -707,19 +797,167 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			const float cohLo = static_cast<float>(GrainPreserve::kSplitCoherenceLo), cohHi = static_cast<float>(GrainPreserve::kSplitCoherenceHi);
 			const float rhoLo = static_cast<float>(GrainPreserve::kSplitConsistencyLo), rhoHi = static_cast<float>(GrainPreserve::kSplitConsistencyHi);
 			const float alongInvNeff = static_cast<float>(GrainPreserve::SplitAlongInvNeff());
-			VpSkeleton::AcquireResult memoBand, memoGrain, memoGrainCr, memoP11;
+			VpSkeleton::AcquireResult memoBand, memoGrain, memoGrainCr, memoP11, memoP12, memoEdgeMap;
 			pl_tex splitLowTex = nullptr;
 			const GrainSplit::Gpu::Frame* p10Frame = nullptr;
 			const GrainSplit::Gpu::Frame* p10FrameCr = nullptr;
 			pl_tex p11TensorTex = nullptr;
+			pl_tex p12LightTex = nullptr;
+			pl_tex edgeMapTex = nullptr;
 			float p11Scale[2] = { 0.0f, 0.0f };
+			float p12Scale[2] = { 0.0f, 0.0f };
+			const float toEdge[2] = { 1.0f / static_cast<float>((std::max)(1, w)), 1.0f / static_cast<float>((std::max)(1, h)) };
+			const float thrCodes10 = static_cast<float>(params.thresholdCodes * std::ldexp(1.0, 10 - safeDepth));
 			float p10Cu = static_cast<float>(codeUnit);
 			float p10CuCr = static_cast<float>(codeUnit);
 			const float codeScale = static_cast<float>(1.0 / codeUnit);
+			const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys);
+			const int nativeH = (std::max)(1, static_cast<int>(std::lround(params.fieldScale * luma->params.h)));
+			const int regionBlock = RegionEvidence::BlockSizeFor(nativeH);
+			std::string p11Why;
+
+			// Acquire shared P11 (re_s1: structure tensor + lap_e), P12 (light-level visibility V/conf), and kEdgeMap
+			// (3x3 Sobel |G| in 10-bit codes) when memo/sequence are active and uncropped.
+			if (params.memo != nullptr && params.sequence != 0u && ycbcr)
+			{
+				if (hasActiveCrop)
+				{
+					// S5-H1: P11/P12/kEdgeMap are uncropped; skip when source.crop excludes bars so bars never bleed.
+					p11Why = "active crop excludes bars (uncropped P11 skipped to prevent bar bleed)";
+					++jndFallbacks;
+					if (frameJndFallback.empty())
+						frameJndFallback = "active crop excludes bars (uncropped P12 skipped to prevent bar bleed)";
+					++edgeMapFallbacks;
+					if (frameEdgeMapFallback.empty())
+						frameEdgeMapFallback = "active crop excludes bars (uncropped kEdgeMap skipped to prevent bar bleed)";
+				}
+				else
+				{
+					memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu);
+					if (memoP11.Ok() && memoP11.gpu.Valid())
+					{
+						pl_tex s1 = nullptr;
+						if (memoP11.gpu.textureSet != nullptr && memoP11.gpu.index >= 0)
+						{
+							const auto* set11 = static_cast<const VpLaneProducts::GpuProductTextures*>(memoP11.gpu.textureSet);
+							s1 = memoP11.gpu.ringSlot
+								? set11->Ring(static_cast<size_t>(memoP11.gpu.index), 1)
+								: set11->Live(static_cast<size_t>(memoP11.gpu.index), 1);
+						}
+						else if (memoP11.gpu.view != nullptr)
+							s1 = static_cast<pl_tex>(memoP11.gpu.view);
+						else if (memoP11.gpu.resource != nullptr)
+							s1 = static_cast<pl_tex>(memoP11.gpu.resource);
+
+						if (s1 != nullptr && s1->params.sampleable && s1->params.w > 0 && s1->params.h > 0
+							&& s1->params.format != nullptr && s1->params.format->num_components >= 3)
+						{
+							p11TensorTex = s1;
+							const double spanX = static_cast<double>(regionBlock) * static_cast<double>(s1->params.w);
+							const double spanY = static_cast<double>(regionBlock) * static_cast<double>(s1->params.h);
+							p11Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
+							p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
+						}
+						else
+						{
+							p11Why = "P11 re_s1 texture missing/unusable";
+							memoP11 = VpSkeleton::AcquireResult();
+						}
+					}
+					else
+					{
+						p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + ")";
+						memoP11 = VpSkeleton::AcquireResult();
+					}
+
+					memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu);
+					if (memoP12.Ok() && memoP12.gpu.Valid())
+					{
+						pl_tex s12 = nullptr;
+						if (memoP12.gpu.textureSet != nullptr && memoP12.gpu.index >= 0)
+						{
+							const auto* set12 = static_cast<const VpLaneProducts::GpuProductTextures*>(memoP12.gpu.textureSet);
+							s12 = memoP12.gpu.ringSlot
+								? set12->Ring(static_cast<size_t>(memoP12.gpu.index), 0)
+								: set12->Live(static_cast<size_t>(memoP12.gpu.index), 0);
+						}
+						else if (memoP12.gpu.view != nullptr)
+							s12 = static_cast<pl_tex>(memoP12.gpu.view);
+						else if (memoP12.gpu.resource != nullptr)
+							s12 = static_cast<pl_tex>(memoP12.gpu.resource);
+
+						if (s12 != nullptr && s12->params.sampleable && s12->params.w > 0 && s12->params.h > 0
+							&& s12->params.format != nullptr && s12->params.format->num_components >= 4)
+						{
+							p12LightTex = s12;
+							const double spanX = static_cast<double>(regionBlock) * static_cast<double>(s12->params.w);
+							const double spanY = static_cast<double>(regionBlock) * static_cast<double>(s12->params.h);
+							p12Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
+							p12Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
+							++jndHits;
+						}
+						else
+						{
+							++jndFallbacks;
+							if (frameJndFallback.empty())
+								frameJndFallback = "P12 light-level texture missing/unusable";
+							memoP12 = VpSkeleton::AcquireResult();
+						}
+					}
+					else
+					{
+						++jndFallbacks;
+						if (frameJndFallback.empty())
+							frameJndFallback = std::string("P12 unavailable (") + VpSkeleton::Token(memoP12.cause) + ")";
+						memoP12 = VpSkeleton::AcquireResult();
+					}
+
+					memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu);
+					if (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
+					{
+						pl_tex em = nullptr;
+						if (memoEdgeMap.gpu.resource != nullptr)
+							em = static_cast<pl_tex>(memoEdgeMap.gpu.resource);
+						else if (memoEdgeMap.gpu.view != nullptr)
+							em = static_cast<pl_tex>(memoEdgeMap.gpu.view);
+
+						if (em != nullptr && em->params.sampleable && em->params.w > 0 && em->params.h > 0)
+						{
+							edgeMapTex = em;
+							++edgeMapHits;
+						}
+						else
+						{
+							++edgeMapFallbacks;
+							if (frameEdgeMapFallback.empty())
+								frameEdgeMapFallback = "kEdgeMap texture missing/unusable";
+							memoEdgeMap = VpSkeleton::AcquireResult();
+						}
+					}
+					else
+					{
+						++edgeMapFallbacks;
+						if (frameEdgeMapFallback.empty())
+							frameEdgeMapFallback = std::string("kEdgeMap unavailable (") + VpSkeleton::Token(memoEdgeMap.cause) + ")";
+						memoEdgeMap = VpSkeleton::AcquireResult();
+					}
+				}
+			}
+			else
+			{
+				const char* reason = !ycbcr ? "RGB plane (P11/P12/kEdgeMap serve YCbCr planes)"
+					: (params.memo == nullptr ? "no skeleton memo bound" : "frame sequence 0 (unkeyed)");
+				++jndFallbacks;
+				if (frameJndFallback.empty())
+					frameJndFallback = reason;
+				++edgeMapFallbacks;
+				if (frameEdgeMapFallback.empty())
+					frameEdgeMapFallback = reason;
+			}
+
 			if (useSplit)
 			{
 				const int inComps = in->params.format->num_components;
-				const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys);
 				const bool semiPlanarCbCr = (plane == 1 && inComps == 2 && ncomp == 2 && source.num_planes == 2);
 				std::string guardFbReason;
 
@@ -792,55 +1030,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						guardFbReason = "multi-component/unsupported plane index (P10/P10c serves Y, planar Cb/Cr, and semi-planar CbCr)";
 					}
 
-					if (hasActiveCrop)
-					{
-						// S5-H1: P11 region block stats are uncropped; skip when source.crop excludes bars so bars never bleed into contour tensors.
-						const std::string p11Why = "active crop excludes bars (uncropped P11 skipped to prevent bar bleed)";
+					if (!p11Why.empty())
 						guardFbReason = guardFbReason.empty() ? p11Why : (guardFbReason + "; " + p11Why);
-					}
-					else
-					{
-						memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu);
-						if (memoP11.Ok() && memoP11.gpu.Valid())
-						{
-							pl_tex s1 = nullptr;
-							if (memoP11.gpu.textureSet != nullptr && memoP11.gpu.index >= 0)
-							{
-								const auto* set11 = static_cast<const VpLaneProducts::GpuProductTextures*>(memoP11.gpu.textureSet);
-								s1 = memoP11.gpu.ringSlot
-									? set11->Ring(static_cast<size_t>(memoP11.gpu.index), 1)
-									: set11->Live(static_cast<size_t>(memoP11.gpu.index), 1);
-							}
-							else if (memoP11.gpu.view != nullptr)
-								s1 = static_cast<pl_tex>(memoP11.gpu.view);
-							else if (memoP11.gpu.resource != nullptr)
-								s1 = static_cast<pl_tex>(memoP11.gpu.resource);
-
-							if (s1 != nullptr && s1->params.sampleable && s1->params.w > 0 && s1->params.h > 0
-								&& s1->params.format != nullptr && s1->params.format->num_components >= 3)
-							{
-								p11TensorTex = s1;
-								const int nativeH = (std::max)(1, static_cast<int>(std::lround(params.fieldScale * luma->params.h)));
-								const int p11Block = RegionEvidence::BlockSizeFor(nativeH);
-								const double spanX = static_cast<double>(p11Block) * static_cast<double>(s1->params.w);
-								const double spanY = static_cast<double>(p11Block) * static_cast<double>(s1->params.h);
-								p11Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
-								p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
-							}
-							else
-							{
-								const std::string p11Why = "P11 re_s1 texture missing/unusable";
-								guardFbReason = guardFbReason.empty() ? p11Why : (guardFbReason + "; " + p11Why);
-								memoP11 = VpSkeleton::AcquireResult();
-							}
-						}
-						else
-						{
-							const std::string p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + ")";
-							guardFbReason = guardFbReason.empty() ? p11Why : (guardFbReason + "; " + p11Why);
-							memoP11 = VpSkeleton::AcquireResult();
-						}
-					}
 				}
 				else
 				{
@@ -1015,7 +1206,9 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 
 			const bool useP10 = useSplit && p10Frame != nullptr;
 			const bool useP10Dual = useP10 && p10FrameCr != nullptr;
-			const bool useP11 = useSplit && p11TensorTex != nullptr;
+			const bool useP11 = p11TensorTex != nullptr;
+			const bool useP12 = p12LightTex != nullptr;
+			const bool useEdgeMap = edgeMapTex != nullptr;
 			// BLOCKER-1 fix: when P11 is absent (native RGB or P11 unavailable), compute a tiny coarse
 			// tw x th per-block contour tensor in O(N) instead of an O(N^2) per-pixel loop.
 			if (useSplit && !useP11)
@@ -1110,6 +1303,12 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			if (useHold) descScratch.push_back(Sampled("prev_w", weightIn, true));
 			if (useGrain) descScratch.push_back(Sampled("grain", params.grainError, false));
 			if (useGuard) descScratch.push_back(Sampled("grain_spatial", guard[slot][plane], true));
+			if (useP11)
+				descScratch.push_back(Sampled("p11_tensor", p11TensorTex, (p11TensorTex->params.format->caps & PL_FMT_CAP_LINEAR) != 0));
+			if (useP12)
+				descScratch.push_back(Sampled("p12_light", p12LightTex, (p12LightTex->params.format->caps & PL_FMT_CAP_LINEAR) != 0));
+			if (useEdgeMap)
+				descScratch.push_back(Sampled("edge_map", edgeMapTex, (edgeMapTex->params.format->caps & PL_FMT_CAP_LINEAR) != 0));
 			if (useSplit)
 			{
 				if (useP10)
@@ -1120,13 +1319,11 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				}
 				else
 					descScratch.push_back(Sampled("split_low", splitLowTex, true));
-				if (useP11)
-					descScratch.push_back(Sampled("p11_tensor", p11TensorTex, (p11TensorTex->params.format->caps & PL_FMT_CAP_LINEAR) != 0));
-				else
+				if (!useP11)
 					descScratch.push_back(Sampled("split_tensor", splitTensor[slot][plane], true));
 			}
 			const int writeW = weightOut ? 1 : 0;
-			pl_shader_var v[26];
+			pl_shader_var v[32];
 			int nv = 0;
 			v[nv++] = { pl_var_float("thr"), &thr, true };
 			v[nv++] = { pl_var_float("radius"), &radius, true };
@@ -1140,6 +1337,14 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				v[nv++] = { pl_var_float("veto_lo"), &vetoLo, true };
 				v[nv++] = { pl_var_float("veto_hi"), &vetoHi, true };
 			}
+			if (useP11)
+				v[nv++] = { pl_var_vec2("p11_scale"), p11Scale, true };
+			if (useP12)
+				v[nv++] = { pl_var_vec2("p12_scale"), p12Scale, true };
+			if (useEdgeMap)
+				v[nv++] = { pl_var_vec2("to_edge"), toEdge, true };
+			if (useP11 || useEdgeMap)
+				v[nv++] = { pl_var_float("thr_codes10"), &thrCodes10, true };
 			if (useSplit)
 			{
 				if (useP10)
@@ -1148,9 +1353,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					if (useP10Dual)
 						v[nv++] = { pl_var_float("p10_cu_cr"), &p10CuCr, true };
 				}
-				if (useP11)
-					v[nv++] = { pl_var_vec2("p11_scale"), p11Scale, true };
-				else
+				if (!useP11)
 					v[nv++] = { pl_var_float("tensor_px"), &tensorPx, true };
 				v[nv++] = { pl_var_float("along_step"), &alongStep, true };
 				v[nv++] = { pl_var_float("coh_eps"), &cohEps, true };
@@ -1163,9 +1366,13 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			}
 			headerScratch.clear();
 			headerScratch += NcompDefine(ncomp);
+			headerScratch += MAX_COMP_HELPER_GLSL;
 			if (useHold) headerScratch += "#define HOLD 1\n";
 			if (useGrain) headerScratch += "#define GRAIN 1\n";
 			if (useGuard) headerScratch += "#define SPATIAL_GUARD 1\n";
+			if (useP11) headerScratch += "#define P11_TENSOR 1\n";
+			if (useP12) headerScratch += "#define P12_JND 1\n";
+			if (useEdgeMap) headerScratch += "#define EDGE_MAP 1\n";
 			if (useSplit)
 			{
 				headerScratch += "#define SPLIT 1\n";
@@ -1189,8 +1396,6 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					else
 						headerScratch += P10_BASE_HELPER_GLSL;
 				}
-				if (useP11)
-					headerScratch += "#define P11_TENSOR 1\n";
 			}
 			pl_custom_shader custom{};
 			custom.description = useHold ? (useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
@@ -1239,6 +1444,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		// grainSplit clear any previously latched split fallback strings.
 		lastGrainGuardFallback = frameGuardFallback;
 		lastBandMemoFallback = frameBandFallback;
+		lastJndFallback = frameJndFallback;
+		lastEdgeMapFallback = frameEdgeMapFallback;
 		if (mainFrame)
 		{
 			if (!repeat)

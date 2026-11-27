@@ -99,6 +99,12 @@ namespace VpDebander
 		unsigned long long GrainGuardHits() const;
 		unsigned long long GrainGuardFallbacks() const;
 		const std::string& LastGrainGuardFallback() const;
+		unsigned long long JndHits() const;
+		unsigned long long JndFallbacks() const;
+		const std::string& LastJndFallback() const;
+		unsigned long long EdgeMapHits() const;
+		unsigned long long EdgeMapFallbacks() const;
+		const std::string& LastEdgeMapFallback() const;
 		static constexpr int kSlotLookAhead = 2;
 		static constexpr int kSlotCrossfade = 3;
 
@@ -116,11 +122,11 @@ namespace VpDebander
 		bool prevValid = false;                  // weight[1 - curIndex] = weightSequence - 1's
 		uint64_t weightSequence = 0;
 		int weightW[PL_MAX_PLANES] = {}, weightH[PL_MAX_PLANES] = {};
-		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, headerScratch;
+		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, lastJndFallback, lastEdgeMapFallback, headerScratch;
 		std::string cachedBandWeights[PL_MAX_PLANES];
 		std::vector<pl_shader_desc> descScratch;
 		double cachedBandScale[PL_MAX_PLANES] = { -1.0, -1.0, -1.0, -1.0 };
 		TdProducts::ReadResult tdRead;
-		unsigned long long failures = 0, held = 0, bandMemoHits = 0, bandMemoFallbacks = 0, grainGuardHits = 0, grainGuardFallbacks = 0;
+		unsigned long long failures = 0, held = 0, bandMemoHits = 0, bandMemoFallbacks = 0, grainGuardHits = 0, grainGuardFallbacks = 0, jndHits = 0, jndFallbacks = 0, edgeMapHits = 0, edgeMapFallbacks = 0;
 	};
 }
