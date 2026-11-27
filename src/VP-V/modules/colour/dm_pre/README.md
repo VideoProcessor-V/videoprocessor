@@ -17,7 +17,7 @@ Built in CF-DV P5 from the VP-V DV display-mapping proposal (`docs/refs/125-dv-d
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `dv_post_decode_deband` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off | off | none yet (profile key, not yet on a Config card) | Original pathway sets `off` (ADR-0019) | Post-decode I-only Dolby Vision debander (`shaders\vp_dm_pre_deband.glsl`); `DV deband: off (<reason>)` when D5 12-bit tap, P14 coding quality, or shader is absent | same on all (not tiered) |
+| `dv_post_decode_deband` | profile ([vprenderer.Default] and matching profiles) | enum | auto, off | off | VP-V > Colour > Main > Display mapping | Original pathway sets `off` (ADR-0019) | Post-decode I-only Dolby Vision debander (`shaders\vp_dm_pre_deband.glsl`); `DV deband: off (<reason>)` when D5 12-bit tap, P14 coding quality, or shader is absent | same on all (not tiered) |
 
 - Tiers: none (default off).
 - Fallback entry ("Fallbacks engaged"): `DV deband: off (<reason>)`.

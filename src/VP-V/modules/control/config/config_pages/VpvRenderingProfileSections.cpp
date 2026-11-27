@@ -1580,6 +1580,13 @@ namespace Vpv
             "scene metadata (L1) and your tone-mapping target, with the L2/L8 trims applied in ICtCp. An approximation of "
             "the published structure, not certified and not Dolby display management; to be judged against LLDV. "
             "When it cannot run (e.g. a calibration 3D LUT) VP uses bt2390 + trims and lists it under Fallbacks engaged."));
+        auto* dvDeband = addChoice(QStringLiteral("Dolby Vision post-decode deband"),
+            QStringLiteral("dv_post_decode_deband"), { QStringLiteral("auto"), QStringLiteral("off") });
+        dvDeband->setItemText(dvDeband->findData(QStringLiteral("auto")), QStringLiteral("Auto"));
+        dvDeband->setItemText(dvDeband->findData(QStringLiteral("off")), QStringLiteral("Off"));
+        dvDeband->setToolTip(QStringLiteral(
+            "Post-decode I-only Dolby Vision debander (colour.dm_pre): smooths luminance banding in the decoded ICtCp "
+            "picture before display mapping without touching chroma. Off by default; Original pathway forces off."));
         auto* dvCompare = addText(QStringLiteral("DV comparison capture folder (diagnostic; empty = off)"),
             QStringLiteral("dv_compare_capture_folder"));
         dvCompare->setToolTip(QStringLiteral(
@@ -2530,17 +2537,32 @@ namespace Vpv
             "above-white). Gamma: gamma light everywhere, like madVR."));
         auto* upscaleRoute = addChoice(QStringLiteral("4K route pre-render upscale"),
             QStringLiteral("upscale_route"), { QStringLiteral("off"), QStringLiteral("rebased_only"), QStringLiteral("always_4k") });
+        upscaleRoute->setItemText(upscaleRoute->findData(QStringLiteral("off")), QStringLiteral("Off"));
+        upscaleRoute->setItemText(upscaleRoute->findData(QStringLiteral("rebased_only")), QStringLiteral("Rebased frames only"));
+        upscaleRoute->setItemText(upscaleRoute->findData(QStringLiteral("always_4k")), QStringLiteral("Always (when target exceeds input)"));
         upscaleRoute->setToolTip(QStringLiteral(
             "Pre-render 4K route upscaling (scaling.route_4k): off = bypassed straight to output scaling, "
             "rebased_only = upscale only rebased frames, always_4k = upscale whenever target exceeds input."));
         auto* upscaleSharp = addChoice(QStringLiteral("Sharp upscaler branch"),
             QStringLiteral("upscale_sharp"), { QStringLiteral("lanczos3"), QStringLiteral("ewa_lanczossharp"),
             QStringLiteral("catmull_rom"), QStringLiteral("lanczos2"), QStringLiteral("lanczos4"), QStringLiteral("bicubic") });
+        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("lanczos3")), QStringLiteral("Lanczos 3"));
+        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("ewa_lanczossharp")), QStringLiteral("EWA Lanczos Sharp"));
+        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("catmull_rom")), QStringLiteral("Catmull-Rom"));
+        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("lanczos2")), QStringLiteral("Lanczos 2"));
+        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("lanczos4")), QStringLiteral("Lanczos 4"));
+        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("bicubic")), QStringLiteral("Bicubic"));
         upscaleSharp->setToolTip(QStringLiteral(
             "Resampling kernel for the sharp branch of the hybrid upscaler (default: lanczos3)."));
         auto* upscaleSafe = addChoice(QStringLiteral("Alias-safe upscaler branch"),
             QStringLiteral("upscale_safe"), { QStringLiteral("hermite"), QStringLiteral("lanczos3"),
             QStringLiteral("catmull_rom"), QStringLiteral("ewa_lanczossharp"), QStringLiteral("bicubic"), QStringLiteral("bilinear") });
+        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("hermite")), QStringLiteral("Hermite"));
+        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("lanczos3")), QStringLiteral("Lanczos 3"));
+        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("catmull_rom")), QStringLiteral("Catmull-Rom"));
+        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("ewa_lanczossharp")), QStringLiteral("EWA Lanczos Sharp"));
+        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("bicubic")), QStringLiteral("Bicubic"));
+        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("bilinear")), QStringLiteral("Bilinear"));
         upscaleSafe->setToolTip(QStringLiteral(
             "Resampling kernel for the alias-safe branch of the hybrid upscaler (default: hermite)."));
         auto* upscaleSharpAntiring = addText(QStringLiteral("Sharp branch anti-ringing (0 to 1)"),

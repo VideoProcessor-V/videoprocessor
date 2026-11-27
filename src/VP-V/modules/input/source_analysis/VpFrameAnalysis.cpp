@@ -478,6 +478,19 @@ namespace VpFrameAnalysis
 			NoteDvTapRefusal();   // no memory for the 12-bit plane: the caller's 10-bit view is the visible fallback
 			return false;
 		}
+		catch (const std::length_error&)
+		{
+			NoteDvTapRefusal();   // oversized 12-bit plane request: visible refusal, 10-bit fallback
+			return false;
+		}
+#ifdef _AFX
+		catch (CMemoryException* e)
+		{
+			if (e) e->Delete();
+			NoteDvTapRefusal();   // MFC AfxNewHandler throws CMemoryException* instead of std::bad_alloc
+			return false;
+		}
+#endif
 		plane->width = source.width;
 		plane->height = source.height;
 		for (int y = 0; y < source.height; ++y)

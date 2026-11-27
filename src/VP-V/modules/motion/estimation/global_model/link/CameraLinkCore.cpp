@@ -462,7 +462,15 @@ namespace CameraLink
 				if (m_worker)
 					m_worker->ResetRenderPosition(0);
 				if (renumber)
+				{
+					if (m_pool)
+						m_pool->Clear();
+					if (!m_sealedMark.empty())
+						m_sealedMark.assign(m_sealedMark.size(), ~uint64_t(0));
+					if (m_producer)
+						m_producer->NoteReset();
 					m_counters.epochResets.fetch_add(1, std::memory_order_relaxed);
+				}
 			}
 		}
 		const bool ahead = AheadActive();

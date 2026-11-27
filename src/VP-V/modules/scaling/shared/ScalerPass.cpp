@@ -33,9 +33,132 @@ namespace ScalerPass
 			}
 		}
 
-		bool Ortho(pl_dispatch dispatch, pl_tex from, pl_tex to, float x0, float y0, float x1, float y1, int newW, int newH,
-			const pl_filter_config& cfg, float antiring, pl_shader_obj* lut)
+		// Sub-LSB floating-point identity guard for bypassing an unscaled separable axis:
+		// 1e-5f < 1/65536 (16-bit LSB ~= 1.53e-5) and << 1/256 (libplacebo's 256-entry LUT phase step ~= 3.91e-3),
+		// so any coordinate within this tolerance of an integer texel grid has sub-LSB shift even on a full-scale
+		// step edge, while any real subpixel siting phase or non-unit ratio is rejected.
+		constexpr float kAxisIdentityEps = 1e-5f;
+
+		// W23-C14: upstream pl_shader_sample_ortho2 treats 1:1 spans (rect_w == new_w && rect_h == new_h) as unscaled
+		// and silently falls back to hardware bilinear even when one axis has a subpixel siting/crop shift. Dispatch an
+		// exact 1D separable FIR shader using ScalerKernels::Weight directly so 1:1 subpixel shifts preserve the kernel.
+		constexpr int kMaxUnitShiftTaps = 32;
+		const char* const kUnitShift1DBody = R"GLSL(
+ivec2 p = ivec2(gl_FragCoord.xy);
+ivec2 sz = textureSize(src, 0);
+vec4 acc = vec4(0.0);
+vec4 lo = vec4(1e30);
+vec4 hi = vec4(-1e30);
+for (int t = 0; t < u_taps; ++t) {
+    ivec2 q = u_along_x != 0
+        ? ivec2(clamp(p.x + u_first + t, 0, sz.x - 1), clamp(p.y + u_other0, 0, sz.y - 1))
+        : ivec2(clamp(p.x + u_other0, 0, sz.x - 1), clamp(p.y + u_first + t, 0, sz.y - 1));
+    vec4 v = texelFetch(src, q, 0);
+    acc += u_w[t] * v;
+    if (t == u_near0 || t == u_near1) {
+        lo = min(lo, v);
+        hi = max(hi, v);
+    }
+}
+if (u_antiring > 0.0 && u_near0 >= 0) {
+    acc = mix(acc, clamp(acc, lo, hi), u_antiring);
+}
+color = acc;
+)GLSL";
+
+		bool IsIntegerUnitAxis(float a0, float a1, int dim)
 		{
+			return std::isfinite(a0) && std::isfinite(a1) && dim >= 1 &&
+				std::fabs(a0 - std::round(a0)) <= kAxisIdentityEps &&
+				std::fabs((static_cast<double>(a1) - static_cast<double>(a0)) - static_cast<double>(dim)) <= static_cast<double>(kAxisIdentityEps);
+		}
+
+		bool OrthoUnitShift1D(pl_dispatch dispatch, pl_tex from, pl_tex to, bool alongX, float a0, int other0,
+			const ScalerKernels::Spec& spec, float antiring)
+		{
+			const double radius = ScalerKernels::Radius(spec);
+			const int first = static_cast<int>(std::ceil(static_cast<double>(a0) - radius));
+			const int last = static_cast<int>(std::floor(static_cast<double>(a0) + radius));
+			const int count = last - first + 1;
+			if (count < 1 || count > kMaxUnitShiftTaps)
+				return false;
+			float weights[kMaxUnitShiftTaps] = {};
+			double sum = 0.0;
+			for (int t = 0; t < count; ++t)
+			{
+				const double dist = static_cast<double>(first + t) - static_cast<double>(a0);
+				const double w = ScalerKernels::Weight(spec, dist);
+				weights[t] = static_cast<float>(w);
+				sum += w;
+			}
+			if (!(std::fabs(sum) > 1e-12))
+				return false;
+			for (int t = 0; t < count; ++t)
+				weights[t] = static_cast<float>(static_cast<double>(weights[t]) / sum);
+			const int k0 = static_cast<int>(std::floor(static_cast<double>(a0)));
+			const int near0 = (k0 >= first && k0 <= last) ? (k0 - first) : -1;
+			const int near1 = (k0 + 1 >= first && k0 + 1 <= last) ? (k0 + 1 - first) : near0;
+			const int alongFlag = alongX ? 1 : 0;
+
+			pl_shader_desc desc{};
+			desc.desc.name = "src";
+			desc.desc.type = PL_DESC_SAMPLED_TEX;
+			desc.binding.object = from;
+			desc.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+			desc.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+
+			pl_var weightVar = pl_var_float("u_w");
+			weightVar.dim_a = kMaxUnitShiftTaps;
+			const pl_shader_var vars[8] = {
+				{ weightVar, weights, true },
+				{ pl_var_int("u_taps"), &count, true },
+				{ pl_var_int("u_first"), &first, true },
+				{ pl_var_int("u_other0"), &other0, true },
+				{ pl_var_int("u_along_x"), &alongFlag, true },
+				{ pl_var_float("u_antiring"), &antiring, true },
+				{ pl_var_int("u_near0"), &near0, true },
+				{ pl_var_int("u_near1"), &near1, true },
+			};
+
+			pl_custom_shader cs{};
+			cs.description = alongX ? "ScalerPass: 1:1 subpixel shift X" : "ScalerPass: 1:1 subpixel shift Y";
+			cs.body = kUnitShift1DBody;
+			cs.input = PL_SHADER_SIG_NONE;
+			cs.output = PL_SHADER_SIG_COLOR;
+			cs.descriptors = &desc;
+			cs.num_descriptors = 1;
+			cs.variables = vars;
+			cs.num_variables = 8;
+
+			pl_shader sh = pl_dispatch_begin(dispatch);
+			pl_dispatch_params d{};
+			d.shader = &sh;
+			d.target = to;
+			if (!pl_shader_custom(sh, &cs) || !pl_dispatch_finish(dispatch, &d))
+			{
+				if (sh) pl_dispatch_abort(dispatch, &sh);
+				return false;
+			}
+			return true;
+		}
+
+		bool Ortho(pl_dispatch dispatch, pl_tex from, pl_tex to, float x0, float y0, float x1, float y1, int newW, int newH,
+			const ScalerKernels::Spec& spec, const pl_filter_config& cfg, float antiring, pl_shader_obj* lut)
+		{
+			const bool sameW = std::fabs((static_cast<double>(x1) - static_cast<double>(x0)) - static_cast<double>(newW)) <= 1e-4;
+			const bool sameH = std::fabs((static_cast<double>(y1) - static_cast<double>(y0)) - static_cast<double>(newH)) <= 1e-4;
+			if (sameW && sameH)
+			{
+				const bool intX = IsIntegerUnitAxis(x0, x1, newW);
+				const bool intY = IsIntegerUnitAxis(y0, y1, newH);
+				if (intX != intY)
+				{
+					const bool alongX = !intX;
+					const float a0 = alongX ? x0 : y0;
+					const int other0 = static_cast<int>(std::lround(alongX ? y0 : x0));
+					return OrthoUnitShift1D(dispatch, from, to, alongX, a0, other0, spec, antiring);
+				}
+			}
 			pl_shader sh = pl_dispatch_begin(dispatch);
 			pl_sample_src s{};
 			s.tex = from;
@@ -143,12 +266,6 @@ namespace ScalerPass
 			static const bool exact = ExactTapsTaken(cfg);
 			return exact;
 		}
-
-		// Sub-LSB floating-point identity guard for bypassing an unscaled separable axis:
-		// 1e-5f < 1/65536 (16-bit LSB ~= 1.53e-5) and << 1/256 (libplacebo's 256-entry LUT phase step ~= 3.91e-3),
-		// so any coordinate within this tolerance of an integer texel grid has sub-LSB shift even on a full-scale
-		// step edge, while any real subpixel siting phase or non-unit ratio is rejected.
-		constexpr float kAxisIdentityEps = 1e-5f;
 
 		// True when [a0, a1] is an exact integer-aligned 1:1 span completely inside [0, srcDim] (zero fractional
 		// offset, exact unit scale, and no out-of-bounds clamping), returning its integer start index in `originOut`.
@@ -331,19 +448,34 @@ namespace ScalerPass
 		}
 		if (!fmt || !(fmt->caps & PL_FMT_CAP_RENDERABLE)) return fail("no renderable output format");
 
-		auto ensure = [&](pl_tex& t, int w, int h) {
+		auto ensure = [&](pl_tex& t, int w, int h, pl_fmt texFmt) {
 			pl_tex_params p{};
 			p.w = w;
 			p.h = h;
-			p.format = fmt;
+			p.format = texFmt;
 			p.sampleable = true;
 			p.renderable = true;
-			p.storable = (fmt->caps & PL_FMT_CAP_STORABLE) != 0;
-			p.blit_src = (fmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
-			p.blit_dst = (fmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			p.storable = (texFmt->caps & PL_FMT_CAP_STORABLE) != 0;
+			p.blit_src = (texFmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			p.blit_dst = (texFmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
 			return pl_tex_recreate(gpu, &t, &p);
 		};
-		if (!ensure(textures[slot], outW, outH)) return fail("texture allocation failed");
+		if (!ensure(textures[slot], outW, outH, fmt)) return fail("texture allocation failed");
+
+		// W23-C13: for 2-pass separable scaling under Precision::Target with an integer/UNORM output format,
+		// keep the pass-1 intermediate in floating point (F32 -> F16 -> target) so negative Lanczos/bicubic
+		// lobes and >1 overshoots are not clamped between pass 1 and pass 2 (matching SourceRebase GEM-065/072).
+		auto selectTempFormat = [&]() -> pl_fmt {
+			if (st.precision == Precision::Target && fmt->type != PL_FMT_FLOAT)
+			{
+				bool tempFellBackTo16 = false;
+				if (pl_fmt f = SelectFloatFormat(gpu, fmt->num_components, Precision::F32, false, tempFellBackTo16))
+					return f;
+				if (newNote.empty())
+					newNote = "scaler intermediate: target format (no renderable float format)";
+			}
+			return fmt;
+		};
 
 		const pl_filter_config cfg = FilterConfig(st.filter);
 		if (st.filter.kind == ScalerKernels::Kind::Hermite && !HermiteTakesExactTaps(cfg))
@@ -370,13 +502,13 @@ namespace ScalerPass
 		{
 			dropTemp();
 			ok = Ortho(dispatch, src.tex, textures[slot], ax0, static_cast<float>(wy.origin), ax1, static_cast<float>(wy.origin + wy.size),
-				outW, wy.size, cfg, st.antiring, &luts[slot][0]);
+				outW, wy.size, st.filter, cfg, st.antiring, &luts[slot][0]);
 		}
 		else if (st.axis == Axis::Y)
 		{
 			dropTemp();
 			ok = Ortho(dispatch, src.tex, textures[slot], static_cast<float>(wx.origin), ay0, static_cast<float>(wx.origin + wx.size), ay1,
-				wx.size, outH, cfg, st.antiring, &luts[slot][0]);
+				wx.size, outH, st.filter, cfg, st.antiring, &luts[slot][0]);
 		}
 		else
 		{
@@ -403,7 +535,7 @@ namespace ScalerPass
 				else
 				{
 					ok = Ortho(dispatch, src.tex, textures[slot], static_cast<float>(ix0), static_cast<float>(iy0),
-						static_cast<float>(ix0 + outW), static_cast<float>(iy0 + outH), outW, outH, cfg, st.antiring, &luts[slot][0]);
+						static_cast<float>(ix0 + outW), static_cast<float>(iy0 + outH), outW, outH, st.filter, cfg, st.antiring, &luts[slot][0]);
 					pathTag = " [1:1 single-pass]";
 				}
 			}
@@ -411,35 +543,35 @@ namespace ScalerPass
 			{
 				dropTemp();
 				ok = Ortho(dispatch, src.tex, textures[slot], static_cast<float>(ix0), ay0, static_cast<float>(ix0 + outW), ay1,
-					outW, outH, cfg, st.antiring, &luts[slot][0]);
+					outW, outH, st.filter, cfg, st.antiring, &luts[slot][0]);
 				pathTag = " [y-only bypass]";
 			}
 			else if (idY)
 			{
 				dropTemp();
 				ok = Ortho(dispatch, src.tex, textures[slot], ax0, static_cast<float>(iy0), ax1, static_cast<float>(iy0 + outH),
-					outW, outH, cfg, st.antiring, &luts[slot][0]);
+					outW, outH, st.filter, cfg, st.antiring, &luts[slot][0]);
 				pathTag = " [x-only bypass]";
 			}
 			else if (st.order == Order::AcrossFirst)
 			{
 				// Across into a temporary (rows of the integer window), then down.
 				const ScalerGeometry::Window w = ScalerGeometry::IntegerWindow(ay0, ay1);
-				if (!ensure(temps[slot], outW, w.size)) return fail("texture allocation failed");
+				if (!ensure(temps[slot], outW, w.size, selectTempFormat())) return fail("texture allocation failed");
 				ok = Ortho(dispatch, src.tex, temps[slot], ax0, static_cast<float>(w.origin), ax1, static_cast<float>(w.origin + w.size),
-						outW, w.size, cfg, st.antiring, &luts[slot][0]) &&
+						outW, w.size, st.filter, cfg, st.antiring, &luts[slot][0]) &&
 					Ortho(dispatch, temps[slot], textures[slot], 0.0f, ay0 - w.origin, static_cast<float>(outW), ay1 - w.origin,
-						outW, outH, cfg, st.antiring, &luts[slot][1]);
+						outW, outH, st.filter, cfg, st.antiring, &luts[slot][1]);
 			}
 			else
 			{
 				// Down into a temporary (columns of the integer window), then across.
 				const ScalerGeometry::Window w = ScalerGeometry::IntegerWindow(ax0, ax1);
-				if (!ensure(temps[slot], w.size, outH)) return fail("texture allocation failed");
+				if (!ensure(temps[slot], w.size, outH, selectTempFormat())) return fail("texture allocation failed");
 				ok = Ortho(dispatch, src.tex, temps[slot], static_cast<float>(w.origin), ay0, static_cast<float>(w.origin + w.size), ay1,
-						w.size, outH, cfg, st.antiring, &luts[slot][0]) &&
+						w.size, outH, st.filter, cfg, st.antiring, &luts[slot][0]) &&
 					Ortho(dispatch, temps[slot], textures[slot], ax0 - w.origin, 0.0f, ax1 - w.origin, static_cast<float>(outH),
-						outW, outH, cfg, st.antiring, &luts[slot][1]);
+						outW, outH, st.filter, cfg, st.antiring, &luts[slot][1]);
 			}
 		}
 		if (!ok) return fail("sampling pass failed");

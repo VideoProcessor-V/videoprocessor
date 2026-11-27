@@ -812,6 +812,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			{
 				std::string geo, w1, wlow, yread;
 				int r1 = 1, rb = 1, r6 = 1;
+				bool cropped = false;
 			};
 			PassText MakePassText(int w, int h, int B, int bw, int bh, int component, double codeUnit, double scale, const Params& params, const Options& options)
 			{
@@ -829,15 +830,15 @@ if (p.x < GS_W && p.y < GS_H) {
 				int ahx0 = 0, ahy0 = 0, ahx1 = hw, ahy1 = hh;
 				if (ax0 > 0 || ax1 < w)
 				{
-					ahx0 = (ax1 - ax0 >= 2) ? (ax0 + 1) / 2 : ax0 / 2;
-					ahx1 = (ax1 - ax0 >= 2) ? ax1 / 2 : ahx0 + 1;
+					ahx0 = ax0 / 2;
+					ahx1 = (ax1 + 1) / 2;
 					ahx0 = (std::max)(0, (std::min)(hw - 1, ahx0));
 					ahx1 = (std::max)(ahx0 + 1, (std::min)(hw, ahx1));
 				}
 				if (ay0 > 0 || ay1 < h)
 				{
-					ahy0 = (ay1 - ay0 >= 2) ? (ay0 + 1) / 2 : ay0 / 2;
-					ahy1 = (ay1 - ay0 >= 2) ? ay1 / 2 : ahy0 + 1;
+					ahy0 = ay0 / 2;
+					ahy1 = (ay1 + 1) / 2;
 					ahy0 = (std::max)(0, (std::min)(hh - 1, ahy0));
 					ahy1 = (std::max)(ahy0 + 1, (std::min)(hh, ahy1));
 				}
@@ -846,6 +847,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				const int abx1 = (std::max)(abx0 + 1, (std::min)(bw, (ax1 + B - 1) / B));
 				const int aby1 = (std::max)(aby0 + 1, (std::min)(bh, (ay1 + B - 1) / B));
 				PassText t;
+				t.cropped = (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h);
 				t.geo = DefineInt("GS_W", w) + DefineInt("GS_H", h) + DefineInt("GS_HW", hw) + DefineInt("GS_HH", hh) +
 					DefineInt("GS_AX0", ax0) + DefineInt("GS_AY0", ay0) + DefineInt("GS_AX1", ax1) + DefineInt("GS_AY1", ay1) +
 					DefineInt("GS_AHX0", ahx0) + DefineInt("GS_AHY0", ahy0) + DefineInt("GS_AHX1", ahx1) + DefineInt("GS_AHY1", ahy1) +
@@ -933,8 +935,11 @@ if (p.x < GS_W && p.y < GS_H) {
 			{
 				const pl_shader_desc d[2] = { Sampled("src", plane), VpvGpu::Storage("tmp_out", r.tmp) };
 				const size_t shmem = sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl);
+				const std::string halfBox = txt.cropped
+					? VpUnit::HalfLuma::GlslComponentClamped("ivec2(GS_AX0, GS_AY0)", "ivec2(GS_AX1 - 1, GS_AY1 - 1)")
+					: VpUnit::HalfLuma::GlslComponent();
 				const std::string hdr = txt.geo + txt.wlow + Define("GS_INV_CU", 1.0 / codeUnit) + DefineInt("GS_COMP", component) +
-					VpUnit::HalfLuma::GlslComponent() + HALF_HEADER;
+					halfBox + HALF_HEADER;
 				if (!Pass(dispatch, "VideoProcessor grain split: half + across", hdr, HALF_BODY, d, 2, nullptr, 0,
 					(hw + kHalfTw - 1) / kHalfTw, (hh + kHalfTh - 1) / kHalfTh, shmem, kHalfTw, kHalfTh, options.timer))
 					return fail("grain split: half pass failed");

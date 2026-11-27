@@ -153,6 +153,7 @@ GPU unpack failed and VP fell back to the CPU path.
 |---|---|---|
 | `dv_tunnel_handoff` | A tunnel with no metadata for about 1 s (LLDV/HDR10 sent as RGB) goes to the normal path. | on |
 | `dv_tunnel_fixes` (under test) | Tunnel menu/letterbox probe, metadata-loss counting, L2 before L8. | on |
+| `dv_display_mapping` | Dolby Vision display mapping path (`colour.dm_curve`): `vp` (VP-V display mapping) or `original` (libplacebo's upstream mapping). Original pathway forces `original`. | vp |
 | `dv_trims` (under test) | VP applies the DV Level 2 trims for your display's peak after its tone mapping. | on |
 | `dv_tone_mapping` (under test) | Dolby Vision pictures: libplacebo's curve, or `dolby_style` (approx.): a Dolby-style curve from the scene metadata (L1) with the trims in ICtCp. Not certified; shown as "Dolby-style (approx.)". Colour unit, Dolby Vision card. | libplacebo |
 | `dv_post_decode_deband` (under test) | Post-decode I-only Dolby Vision debander (`colour.dm_pre`): `auto` or `off`. Smooths luminance banding in the decoded ICtCp picture before display mapping without touching chroma; the Original pathway forces `off`. | off |
@@ -288,6 +289,7 @@ projector with the hybrid SSIM scaler.*
 |---|---|---|---|
 | `source_resolution` | Many 4K streams are 1080p underneath, upscaled by the player. VP shrinks the picture back to its real size and then upscales it with its own path. *Auto* detects it; *native* = as captured; a size forces it. | Fewer halos and cleaner edges than scaling the player's upscale. | auto |
 | `rebase_kernel_match` | Identifies the player's upscale filter and undoes it exactly, rather than with a generic downscale. | +8 to +15 dB closer to the decoded picture on real Apple TV output. | off |
+| `source_geometry_detect` | Controls which source resolutions `source_resolution` recognises (`all`, `conventional`, or a list of `SourceGeometrySet` ids). | Lets you narrow or hold specific non-standard source geometries without disabling re-base. | all |
 | `source_resolution_auto_min_confidence`, `_evidence_seconds`, `_evidence_shots` | How sure Auto must be (score, seconds, separate shots) before it re-bases. | One soft shot of real 4K must never decide alone. | 0.8 / 10 s / 3 |
 | `source_resolution_engage_max_wait_s`, `_crossfade_s`, `_release_fade_s` | When Auto is sure, it switches at the next cut or dark moment, else crossfades; the return to native is quick. | The change must never be visible. | 20 s / 1.5 s / 0.25 s |
 | `source_resolution_frame_bound` | Decides source resolution at a fixed 8-frame source-time delay (`on` / `off`), with GPU work after frame submit. | Makes re-base decisions deterministic per clip and keeps analysis work off the in-flight frame. | on |
@@ -346,6 +348,7 @@ kept (owner rule). Stage 13 appearance is planned.*
 | `dynamic_target` | Trades some scene brightness for highlight headroom. | Upstream beta option. | on |
 | `fbo_float32` | 32-bit float intermediates (exact highlights, more bandwidth). | Half-float rounds values above white. | auto |
 | Ambient (`ambient_adapt` and 5 more) | Renders to the black that room light leaves visible. | For rooms that are not dark. | off (experimental) |
+| CAM16 Appearance (`appearance`, `appearance_room`, `appearance_strength`, `appearance_screen_white_nits`, `appearance_screen_white_measured`, `appearance_honour_l11`) | Adapts the picture to room surround (`cinema`, `living_low`, `living_lit`, `auto`) and measured screen white using CAM16 (`colour.appearance`), optionally honouring Dolby Vision L11 content hints. | Replaces gamma boost and room-light adaptation when enabled; stays off until screen white is measured. | off / cinema / 1.0 / 0 / off / off |
 | `intent_black`, `intent_display` | Shadow-loss measure, LED shadow protection, a mapping readout. | Experimental diagnostics. | off |
 
 **Planned:**

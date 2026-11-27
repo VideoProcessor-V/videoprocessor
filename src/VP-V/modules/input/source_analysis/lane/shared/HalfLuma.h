@@ -105,13 +105,13 @@ namespace HalfLuma
 			"float vpu_quarter_luma(sampler2D halfSrc, ivec2 q)\n{\n"
 			"    return vpu_half_luma(halfSrc, q);\n}\n";
 	}
-	// Additive (grain split v3, refs/116): the same taps, order and mean on channel `comp` (0..3) of the texture.
+	// Additive (grain split v3, refs/116; W23-C15 clamped variant): the same taps, order and mean on channel `comp` (0..3).
 	// The existing entries above are unchanged, so kUnitVersion stays.
-	inline std::string GlslComponent()
-	{
-		return Detail::GlslBox("float", "vpu_half_luma_comp(sampler2D src, ivec2 q, int comp)", "min(q * 2, hi)",
-			"min(q * 2 + ivec2(1), hi)", "[comp]");
-	}
+	inline std::string GlslComponent() {
+		return Detail::GlslBox("float", "vpu_half_luma_comp(sampler2D src, ivec2 q, int comp)", "min(q * 2, hi)", "min(q * 2 + ivec2(1), hi)", "[comp]"); }
+	inline std::string GlslComponentClamped(const char* lo, const char* hi) {
+		const std::string t0 = std::string("clamp(q * 2, ") + lo + ", " + hi + ")", t1 = std::string("clamp(q * 2 + ivec2(1), ") + lo + ", " + hi + ")";
+		return Detail::GlslBox("float", "vpu_half_luma_comp(sampler2D src, ivec2 q, int comp)", t0.c_str(), t1.c_str(), "[comp]"); }
 	// Additive (U3 one copy, owner 2026-11-15): the same taps, order and mean on all four channels, output sample q read
 	// at source offset `origin` (origin + q * 2), taps clamped to [0, size - 1]. Moved from the output downscaler's
 	// private doubler-halving pass (AdaptiveDownscale HALVE_BODY, which summed a, b, c, d in this order from 0 and scaled

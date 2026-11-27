@@ -351,7 +351,7 @@ namespace ProfileSchemaHooks
 	// the same key anywhere else (accepted unchecked in a host-only pass).
 	inline void AppendLegacyDisplayRules(std::vector<ConfigSchema::KeyRule>& rules)
 	{
-		for (const char* key : { "chroma_upscaler", "deband_grain", "downscale_light", "upscale_light" })
+		for (const char* key : { "chroma_upscaler", "deband_grain", "downscale_light", "upscale_light", "pipeline_original_pathway" })
 		{
 			const std::string name = key;
 			ConfigSchema::KeyRule rule;

@@ -343,9 +343,12 @@ namespace EntranceSegment
 	// its textures again does not change them).
 	uint64_t Segment::EpochFor(const pl_frame& source, bool withGeneration) const
 	{
-		const VpDebander::Params& vpDebandParams = *b.vpDebandParams;
-		const DetailPulse::Params& detailPulseParams = *b.detailPulseParams;
-		const TextureRestore::Params& textureRestoreParams = *b.textureRestoreParams;
+		static const VpDebander::Params kDefaultVpDebandParams{};
+		static const DetailPulse::Params kDefaultDetailPulseParams{};
+		static const TextureRestore::Params kDefaultTextureRestoreParams{};
+		const VpDebander::Params& vpDebandParams = b.vpDebandParams ? *b.vpDebandParams : kDefaultVpDebandParams;
+		const DetailPulse::Params& detailPulseParams = b.detailPulseParams ? *b.detailPulseParams : kDefaultDetailPulseParams;
+		const TextureRestore::Params& textureRestoreParams = b.textureRestoreParams ? *b.textureRestoreParams : kDefaultTextureRestoreParams;
 		EntranceEpoch::Key key;
 		key.Add(withGeneration ? entranceGeneration : 0);
 		// The ring (withGeneration false) keys by the unique source sequence and content, not by the
