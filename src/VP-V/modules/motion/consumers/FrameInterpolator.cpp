@@ -10,6 +10,7 @@
 
 #include <libplacebo/shaders/custom.h>
 
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -40,13 +41,71 @@ if (q.x < size.x && q.y < size.y) {
         outv = phase < 0.5 ? a0 : b0;
     } else {
         vec2 lp = (vec2(q) + vec2(0.5)) * plane_scale;   // source-luma pixels
-        vec2 v;
-        if (field_vector(lp, v)) {
+        vec2 v = vec2(0.0);
+        bool haveV = field_vector(lp, v);
+        bool uncovered = false;
+        vec2 v_bg = vec2(0.0);
+        bool haveBg = false;
+        if (haveV) {
             // The vector of the content that is here at the phase (one fixed-point
             // step: at a moving edge the output position's own block is the wrong one).
             vec2 v1;
             if (field_vector(lp - phase * v, v1))
                 v = v1;
+        } else {
+#ifdef OCCLUSION
+            // Disocclusion: no trusted A vector here, B's own block is content A did not have,
+            // and the uncover test passes - a trusted neighbouring block moves away from this
+            // position, by at least 2 source pixels at this phase (its content has left: the
+            // background behind it is showing). Checked before camera-homography fallback so
+            // newly revealed panning background warps B by v_bg instead of blending foreground A.
+            {
+                ivec2 osize = textureSize(occ_b, 0);
+                if (texelFetch(occ_b, clamp(ivec2(floor(lp / occ_pitch)), ivec2(0), osize - ivec2(1)), 0).r < 0.5) {
+                    ivec2 fsize = textureSize(field, 0);
+                    ivec2 own = clamp(ivec2(floor(lp / field_pitch)), ivec2(0), fsize - ivec2(1));
+                    float bestBgSpeed2 = 1e30;
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) {
+                            ivec2 c = own + ivec2(dx, dy);
+                            if ((dx == 0 && dy == 0) || c.x < 0 || c.y < 0 || c.x >= fsize.x || c.y >= fsize.y)
+                                continue;
+                            vec4 f = texelFetch(field, c, 0);
+                            vec2 centre = (vec2(c) + vec2(0.5)) * field_pitch;
+                            if (f.z > 0.5) {
+                                float proj = dot(f.xy, centre - lp);
+                                if (proj > 0.0 && phase * length(f.xy) >= 2.0)
+                                    uncovered = true;
+                                if (proj <= 0.0) {
+                                    float sp2 = dot(f.xy, f.xy);
+                                    if (!haveBg || sp2 < bestBgSpeed2) {
+                                        bestBgSpeed2 = sp2;
+                                        v_bg = f.xy;
+                                        haveBg = true;
+                                    }
+                                }
+                            }
+                        }
+                }
+            }
+#endif
+#ifdef HAS_HOMOGRAPHY
+            // W4-6.2 (T1#2): projective P7/P9 homography fallback on untrusted camera blocks.
+            if (!uncovered) {
+                bool camOk = true;
+#ifdef HAS_CAMERA_LABELS
+                camOk = is_camera_block(lp);
+#endif
+                if (camOk && cam_flow(lp, v)) {
+                    vec2 v1;
+                    if (cam_flow(lp - phase * v, v1))
+                        v = v1;
+                    haveV = true;
+                }
+            }
+#endif
+        }
+        if (haveV) {
             // Near-black investigation 2026-10-24: a still picture's estimate leaves sub-pixel noise
             // vectors; resampled at every refresh's phase they moved dark flat areas by a code. Below
             // 1/16 source pixel the motion is no motion, and a pixel A and B hold identically with
@@ -62,7 +121,19 @@ if (q.x < size.x && q.y < size.y) {
                 vec4 sa = bilerp_a(la / plane_scale);
                 vec4 sb = bilerp_b(lb / plane_scale);
                 float wb = phase;
+#ifdef SOFT_OCCLUSION
+                float occ_soft = 1.0;
 #ifdef OCCLUSION
+                occ_soft = bilerp_occ(lb);
+#endif
+                // Photometric confidence against 1/16 full-scale contrast floor (2^-4; BTB/WTW unclamped).
+                float d_photo = length(sa.rgb - sb.rgb);
+                float sigma_p = 0.0625;
+                float c_photo = exp(-(d_photo * d_photo) / (2.0 * sigma_p * sigma_p));
+                float wb_occ = phase * occ_soft;
+                float wb_fallback = (occ_soft < 0.5 || phase < 0.5) ? 0.0 : 1.0;
+                wb = mix(wb_fallback, wb_occ, c_photo);
+#elif defined(OCCLUSION)
                 // B's content where the B sample lands is new (not seen in A): not the
                 // same content as the A sample - the A sample alone.
                 ivec2 osize = textureSize(occ_b, 0);
@@ -77,38 +148,25 @@ if (q.x < size.x && q.y < size.y) {
                 if (all(equal(sa, sb))) outv = sa;
 #endif
             }
+        } else if (uncovered) {
+#ifdef HAS_HOMOGRAPHY
+            vec2 vh;
+            if (cam_flow(lp, vh)) {
+                v_bg = vh;
+                haveBg = true;
+            }
+#endif
+            if (!haveBg || dot(v_bg, v_bg) < 0.00390625) {
+                outv = b0;
+            } else {
+                vec2 pb = (lp + (1.0 - phase) * v_bg) / plane_scale;
+                outv = bilerp_b(pb);
+            }
         } else {
 #ifdef FALLBACK_BLEND
             outv = mix(a0, b0, phase);
 #else
             outv = phase < 0.5 ? a0 : b0;   // hold the nearest frame's own pixel
-#endif
-#ifdef OCCLUSION
-            // Disocclusion: no trusted A vector here, B's own block is content A did not have,
-            // and the uncover test passes - a trusted neighbouring block moves away from this
-            // position, by at least 2 source pixels at this phase (its content has left: the
-            // background behind it is showing). Only B has that content, at any phase. A bad
-            // match (new in B, but nothing moving away) keeps the fallback above.
-            {
-                ivec2 osize = textureSize(occ_b, 0);
-                if (texelFetch(occ_b, clamp(ivec2(floor(lp / occ_pitch)), ivec2(0), osize - ivec2(1)), 0).r < 0.5) {
-                    ivec2 fsize = textureSize(field, 0);
-                    ivec2 own = clamp(ivec2(floor(lp / field_pitch)), ivec2(0), fsize - ivec2(1));
-                    bool uncovered = false;
-                    for (int dy = -1; dy <= 1; dy++)
-                        for (int dx = -1; dx <= 1; dx++) {
-                            ivec2 c = own + ivec2(dx, dy);
-                            if ((dx == 0 && dy == 0) || c.x < 0 || c.y < 0 || c.x >= fsize.x || c.y >= fsize.y)
-                                continue;
-                            vec4 f = texelFetch(field, c, 0);
-                            vec2 centre = (vec2(c) + vec2(0.5)) * field_pitch;
-                            if (f.z > 0.5 && dot(f.xy, centre - lp) > 0.0 && phase * length(f.xy) >= 2.0)
-                                uncovered = true;
-                        }
-                    if (uncovered)
-                        outv = b0;
-                }
-            }
 #endif
         }
     }
@@ -136,6 +194,45 @@ vec4 NAME(vec2 p) \
 }
 DEFINE_BILERP(bilerp_a, src_a)
 DEFINE_BILERP(bilerp_b, src_b)
+#ifdef HAS_HOMOGRAPHY
+bool cam_flow(vec2 lp, out vec2 v)
+{
+    vec3 p = vec3(lp, 1.0);
+    float denom = dot(cam_h2, p);
+    if (!(abs(denom) > 1e-6))
+        return false;
+    vec2 dst_p = vec2(dot(cam_h0, p), dot(cam_h1, p)) / denom;
+    vec2 d = dst_p - lp;
+    if (any(isnan(d)) || any(isinf(d)))
+        return false;
+    v = d;
+    return true;
+}
+#endif
+#ifdef HAS_CAMERA_LABELS
+bool is_camera_block(vec2 lp)
+{
+    ivec2 lsize = textureSize(camera_labels, 0);
+    ivec2 lc = clamp(ivec2(floor(lp / label_pitch)), ivec2(0), lsize - ivec2(1));
+    float code = texelFetch(camera_labels, lc, 0).P8_LABEL_CHANNEL;
+    return (int(floor(code + 0.5)) & 3) == 1;
+}
+#endif
+#if defined(SOFT_OCCLUSION) && defined(OCCLUSION)
+float bilerp_occ(vec2 lp)
+{
+    ivec2 osize = textureSize(occ_b, 0);
+    ivec2 hi = osize - ivec2(1);
+    vec2 g = lp / occ_pitch - vec2(0.5);
+    ivec2 i0 = ivec2(floor(g));
+    vec2 f = clamp(g - vec2(i0), vec2(0.0), vec2(1.0));
+    float c00 = texelFetch(occ_b, clamp(i0, ivec2(0), hi), 0).r;
+    float c10 = texelFetch(occ_b, clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0).r;
+    float c01 = texelFetch(occ_b, clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0).r;
+    float c11 = texelFetch(occ_b, clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0).r;
+    return clamp(mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y), 0.0, 1.0);
+}
+#endif
 )GLSL";
 
 		// interpolation_grain preserve (owner 2026-10-17; docs/audit/grain-audit-2026-10-17.md).
@@ -213,11 +310,63 @@ if (inside) {
         outv = phase < 0.5 ? a0 : b0;
     } else {
         vec2 lp = (vec2(q) + vec2(0.5)) * plane_scale;
-        vec2 v;
-        if (field_vector(lp, v)) {
+        vec2 v = vec2(0.0);
+        bool haveV = field_vector(lp, v);
+        bool uncovered = false;
+        vec2 v_bg = vec2(0.0);
+        bool haveBg = false;
+        if (haveV) {
             vec2 v1;
             if (field_vector(lp - phase * v, v1))
                 v = v1;
+        } else {
+#ifdef OCCLUSION
+            {
+                ivec2 osize = textureSize(occ_b, 0);
+                if (texelFetch(occ_b, clamp(ivec2(floor(lp / occ_pitch)), ivec2(0), osize - ivec2(1)), 0).r < 0.5) {
+                    ivec2 fsize = textureSize(field, 0);
+                    ivec2 own = clamp(ivec2(floor(lp / field_pitch)), ivec2(0), fsize - ivec2(1));
+                    float bestBgSpeed2 = 1e30;
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) {
+                            ivec2 c = own + ivec2(dx, dy);
+                            if ((dx == 0 && dy == 0) || c.x < 0 || c.y < 0 || c.x >= fsize.x || c.y >= fsize.y)
+                                continue;
+                            vec4 f = texelFetch(field, c, 0);
+                            vec2 centre = (vec2(c) + vec2(0.5)) * field_pitch;
+                            if (f.z > 0.5) {
+                                float proj = dot(f.xy, centre - lp);
+                                if (proj > 0.0 && phase * length(f.xy) >= 2.0)
+                                    uncovered = true;
+                                if (proj <= 0.0) {
+                                    float sp2 = dot(f.xy, f.xy);
+                                    if (!haveBg || sp2 < bestBgSpeed2) {
+                                        bestBgSpeed2 = sp2;
+                                        v_bg = f.xy;
+                                        haveBg = true;
+                                    }
+                                }
+                            }
+                        }
+                }
+            }
+#endif
+#ifdef HAS_HOMOGRAPHY
+            if (!uncovered) {
+                bool camOk = true;
+#ifdef HAS_CAMERA_LABELS
+                camOk = is_camera_block(lp);
+#endif
+                if (camOk && cam_flow(lp, v)) {
+                    vec2 v1;
+                    if (cam_flow(lp - phase * v, v1))
+                        v = v1;
+                    haveV = true;
+                }
+            }
+#endif
+        }
+        if (haveV) {
             // Near-black investigation 2026-10-24: a still picture's estimate leaves sub-pixel noise
             // vectors; resampled at every refresh's phase they moved dark flat areas by a code. Below
             // 1/16 source pixel the motion is no motion, and a pixel A and B hold identically with
@@ -230,17 +379,30 @@ if (inside) {
                 outv = a0;
                 synth = false;
             } else {
-                vec2 pa = (lp - phase * v) / plane_scale;
-                vec2 pb = (lp + (1.0 - phase) * v) / plane_scale;
-                float wb = phase;
-#ifdef OCCLUSION
                 vec2 lb = lp + (1.0 - phase) * v;
+                vec2 pa = (lp - phase * v) / plane_scale;
+                vec2 pb = lb / plane_scale;
+                vec4 la = LOW_A(pa);
+                vec4 lbv = LOW_B(pb);
+                float wb = phase;
+#ifdef SOFT_OCCLUSION
+                float occ_soft = 1.0;
+#ifdef OCCLUSION
+                occ_soft = bilerp_occ(lb);
+#endif
+                // Grain-invariant photometric soft occlusion on low bands (la vs lbv), scaled by local HF energy.
+                float d_photo = length(la.rgb - lbv.rgb);
+                vec4 tg_ref = (phase >= 0.5) ? HF2_AT(src_b, LOW_B, pb) : HF2_AT(src_a, LOW_A, pa);
+                float sigma_p = max(0.0625, sqrt(max(dot(tg_ref.rgb, vec3(1.0)), 0.0)));
+                float c_photo = exp(-(d_photo * d_photo) / (2.0 * sigma_p * sigma_p));
+                float wb_occ = phase * occ_soft;
+                float wb_fallback = (occ_soft < 0.5 || phase < 0.5) ? 0.0 : 1.0;
+                wb = mix(wb_fallback, wb_occ, c_photo);
+#elif defined(OCCLUSION)
                 ivec2 osize = textureSize(occ_b, 0);
                 if (texelFetch(occ_b, clamp(ivec2(floor(lb / occ_pitch)), ivec2(0), osize - ivec2(1)), 0).r < 0.5)
                     wb = 0.0;
 #endif
-                vec4 la = LOW_A(pa);
-                vec4 lbv = LOW_B(pb);
                 lo = mix(la, lbv, wb);
 #ifdef EXACT_EQUAL
                 vec4 ca = cat_a(pa);
@@ -270,6 +432,24 @@ if (inside) {
                 tg += wb * (1.0 - wb) * min(dl * dl, 4.0 * tg);
                 synth = true;
             }
+        } else if (uncovered) {
+#ifdef HAS_HOMOGRAPHY
+            vec2 vh;
+            if (cam_flow(lp, vh)) {
+                v_bg = vh;
+                haveBg = true;
+            }
+#endif
+            if (!haveBg || dot(v_bg, v_bg) < 0.00390625) {
+                outv = b0;
+                synth = false;
+            } else {
+                vec2 pb = (lp + (1.0 - phase) * v_bg) / plane_scale;
+                lo = LOW_B(pb);
+                hf = cat_b(pb) - lo;
+                tg = HF2_AT(src_b, LOW_B, pb);
+                synth = true;
+            }
         } else {
 #ifdef FALLBACK_BLEND
             vec4 la = LOW_A(vec2(q) + vec2(0.5));
@@ -280,30 +460,6 @@ if (inside) {
             synth = true;
 #else
             outv = phase < 0.5 ? a0 : b0;
-#endif
-#ifdef OCCLUSION
-            {
-                ivec2 osize = textureSize(occ_b, 0);
-                if (texelFetch(occ_b, clamp(ivec2(floor(lp / occ_pitch)), ivec2(0), osize - ivec2(1)), 0).r < 0.5) {
-                    ivec2 fsize = textureSize(field, 0);
-                    ivec2 own = clamp(ivec2(floor(lp / field_pitch)), ivec2(0), fsize - ivec2(1));
-                    bool uncovered = false;
-                    for (int dy = -1; dy <= 1; dy++)
-                        for (int dx = -1; dx <= 1; dx++) {
-                            ivec2 c = own + ivec2(dx, dy);
-                            if ((dx == 0 && dy == 0) || c.x < 0 || c.y < 0 || c.x >= fsize.x || c.y >= fsize.y)
-                                continue;
-                            vec4 f = texelFetch(field, c, 0);
-                            vec2 centre = (vec2(c) + vec2(0.5)) * field_pitch;
-                            if (f.z > 0.5 && dot(f.xy, centre - lp) > 0.0 && phase * length(f.xy) >= 2.0)
-                                uncovered = true;
-                        }
-                    if (uncovered) {
-                        outv = b0;
-                        synth = false;
-                    }
-                }
-            }
 #endif
         }
     }
@@ -510,6 +666,13 @@ if (q.x < size.x && q.y < size.y)
 		}
 	}
 
+	Motion::Motion()
+	{
+		homography[0] = 1.0f; homography[1] = 0.0f; homography[2] = 0.0f;
+		homography[3] = 0.0f; homography[4] = 1.0f; homography[5] = 0.0f;
+		homography[6] = 0.0f; homography[7] = 0.0f; homography[8] = 1.0f;
+	}
+
 	FrameInterpolator::FrameInterpolator(pl_log logIn, pl_gpu gpuIn, bool hostReadableIn)
 		: log(logIn), gpu(gpuIn), hostReadable(hostReadableIn)
 	{
@@ -527,6 +690,10 @@ if (q.x < size.x && q.y < size.y)
 	unsigned long long FrameInterpolator::BandMemoHits() const { return bandMemoHits; }
 	unsigned long long FrameInterpolator::BandMemoFallbacks() const { return bandMemoFallbacks; }
 	const std::string& FrameInterpolator::LastBandMemoFallback() const { return lastBandMemoFallback; }
+	unsigned long long FrameInterpolator::HomographyHits() const { return homographyHits; }
+	unsigned long long FrameInterpolator::HomographyFallbacks() const { return homographyFallbacks; }
+	unsigned long long FrameInterpolator::CameraLabelHits() const { return cameraLabelHits; }
+	unsigned long long FrameInterpolator::CameraLabelFallbacks() const { return cameraLabelFallbacks; }
 
 	void FrameInterpolator::Release()
 	{
@@ -678,7 +845,8 @@ if (q.x < size.x && q.y < size.y)
 		const bool same = srcA == srcB;
 		const bool hasBands = lowA != nullptr;
 		const bool sameLow = hasBands && (same || lowA == lowB);
-		pl_shader_desc desc[9];
+		const bool hasLabels = motion.cameraLabels != nullptr && motion.cameraLabels->params.format != nullptr;
+		pl_shader_desc desc[10];
 		int numDesc = 0;
 		desc[numDesc++] = Sampled("src_a", srcA, false);
 		if (!same)
@@ -690,6 +858,8 @@ if (q.x < size.x && q.y < size.y)
 			desc[numDesc++] = Sampled("sub_field", motion.subField, false);
 		if (motion.occlusionB)
 			desc[numDesc++] = Sampled("occ_b", motion.occlusionB, false);
+		if (hasLabels)
+			desc[numDesc++] = Sampled("camera_labels", motion.cameraLabels, false);
 		// interpolation_grain preserve: the bands of A and B (aliased when identical).
 		if (hasBands)
 		{
@@ -705,6 +875,7 @@ if (q.x < size.x && q.y < size.y)
 		const int estH = static_cast<int>(std::lround(static_cast<double>(srcA->params.h) * planeScale[1]));
 		float fieldPitch[2] = { 1.0f, 1.0f };
 		float occPitch[2] = { 1.0f, 1.0f };
+		float labelPitch[2] = { 1.0f, 1.0f };
 		DeriveGridPitch(estW, estH, motion.field->params.w, motion.field->params.h, fieldPitch);
 		if (motion.occlusionB)
 			DeriveGridPitch(estW, estH, motion.occlusionB->params.w, motion.occlusionB->params.h, occPitch);
@@ -713,15 +884,39 @@ if (q.x < size.x && q.y < size.y)
 			occPitch[0] = fieldPitch[0];
 			occPitch[1] = fieldPitch[1];
 		}
-		const pl_shader_var vars[] = {
-			{ pl_var_float("phase"), &t, true },
-			{ pl_var_float("min_trusted_share"), &minShare, true },
-			{ pl_var_vec2("plane_scale"), planeScale, true },
-			{ pl_var_vec2("field_pitch"), fieldPitch, true },
-			{ pl_var_vec2("occ_pitch"), occPitch, true },
-			{ pl_var_float("gain_lo"), &gainLo, true },
-			{ pl_var_float("gain_hi"), &gainHi, true },
-			{ pl_var_float("gain_min_pixels"), &gainMinPixels, true } };
+		if (hasLabels)
+			DeriveGridPitch(estW, estH, motion.cameraLabels->params.w, motion.cameraLabels->params.h, labelPitch);
+		else
+		{
+			labelPitch[0] = fieldPitch[0];
+			labelPitch[1] = fieldPitch[1];
+		}
+		const float camH0[3] = { motion.homography[0], motion.homography[1], motion.homography[2] };
+		const float camH1[3] = { motion.homography[3], motion.homography[4], motion.homography[5] };
+		const float camH2[3] = { motion.homography[6], motion.homography[7], motion.homography[8] };
+		pl_shader_var vars[12];
+		int numVars = 0;
+		vars[numVars++] = { pl_var_float("phase"), &t, true };
+		vars[numVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
+		vars[numVars++] = { pl_var_vec2("plane_scale"), planeScale, true };
+		vars[numVars++] = { pl_var_vec2("field_pitch"), fieldPitch, true };
+		vars[numVars++] = { pl_var_vec2("occ_pitch"), occPitch, true };
+		if (hasBands)
+		{
+			vars[numVars++] = { pl_var_float("gain_lo"), &gainLo, true };
+			vars[numVars++] = { pl_var_float("gain_hi"), &gainHi, true };
+			vars[numVars++] = { pl_var_float("gain_min_pixels"), &gainMinPixels, true };
+		}
+		if (motion.hasHomography)
+		{
+			vars[numVars++] = { pl_var_vec3("cam_h0"), camH0, true };
+			vars[numVars++] = { pl_var_vec3("cam_h1"), camH1, true };
+			vars[numVars++] = { pl_var_vec3("cam_h2"), camH2, true };
+		}
+		if (hasLabels)
+		{
+			vars[numVars++] = { pl_var_vec2("label_pitch"), labelPitch, true };
+		}
 		pl_custom_shader custom{};
 		custom.description = description;
 		const char* fullHeader = nullptr;
@@ -748,7 +943,7 @@ if (q.x < size.x && q.y < size.y)
 		custom.descriptors = desc;
 		custom.num_descriptors = numDesc;
 		custom.variables = vars;
-		custom.num_variables = hasBands ? 8 : 5;
+		custom.num_variables = numVars;
 		custom.compute = true;
 		custom.compute_group_size[0] = 16;
 		custom.compute_group_size[1] = 16;
@@ -795,16 +990,37 @@ if (q.x < size.x && q.y < size.y)
 			return false;
 		}
 		Motion use = motion;
+		bool homographyFinite = use.hasHomography;
+		for (int i = 0; i < 9 && homographyFinite; ++i)
+			if (!std::isfinite(use.homography[i]))
+				homographyFinite = false;
+		use.hasHomography = homographyFinite;
 		if (!use.field || !use.frameTrust)
 		{
 			// No valid vectors: every position untrusted (the fallback), not a cut.
 			if (!EnsureNoVectors())
 				return false;
-			use = Motion();
-			use.field = noField;
-			use.frameTrust = noTrust;
-			use.minTrustedShare = motion.minTrustedShare;
+			Motion fallbackMotion;
+			fallbackMotion.field = noField;
+			fallbackMotion.frameTrust = noTrust;
+			fallbackMotion.minTrustedShare = motion.minTrustedShare;
+			fallbackMotion.hasHomography = use.hasHomography;
+			for (int i = 0; i < 9; ++i)
+				fallbackMotion.homography[i] = use.homography[i];
+			fallbackMotion.cameraLabels = use.cameraLabels;
+			fallbackMotion.softOcclusion = use.softOcclusion;
+			use = fallbackMotion;
 		}
+		if (use.hasHomography)
+			++homographyHits;
+		else
+			++homographyFallbacks;
+		const bool hasLabels = use.cameraLabels != nullptr && use.cameraLabels->params.format != nullptr;
+		if (hasLabels)
+			++cameraLabelHits;
+		else
+			++cameraLabelFallbacks;
+		const bool labelsRgba = hasLabels && use.cameraLabels->params.format->num_components >= 4;
 		if (!SameLayout(a.luma, b.luma) || ((a.chroma || b.chroma) && !SameLayout(a.chroma, b.chroma)))
 		{
 			error = "A and B differ in size or format";
@@ -818,7 +1034,11 @@ if (q.x < size.x && q.y < size.y)
 			(processed ? 1u : 0u) |
 			(blendFallback ? 2u : 0u) |
 			(use.occlusionB ? 4u : 0u) |
-			(use.subField ? 8u : 0u);
+			(use.subField ? 8u : 0u) |
+			(use.hasHomography ? 16u : 0u) |
+			(hasLabels ? 32u : 0u) |
+			(labelsRgba ? 64u : 0u) |
+			(use.softOcclusion ? 128u : 0u);
 		const std::string& header = [&]() -> const std::string& {
 			static std::mutex cacheMutex;
 			static std::map<uint32_t, std::string> cache;
@@ -829,6 +1049,10 @@ if (q.x < size.x && q.y < size.y)
 				std::string assembled = std::string(processed ? "#define EXACT_EQUAL 1\n" : "") +
 					std::string(blendFallback ? "#define FALLBACK_BLEND 1\n" : "") +
 					(use.occlusionB ? "#define OCCLUSION 1\n" : "") +
+					(use.softOcclusion ? "#define SOFT_OCCLUSION 1\n" : "") +
+					(use.hasHomography ? "#define HAS_HOMOGRAPHY 1\n" : "") +
+					(hasLabels ? (labelsRgba ? "#define HAS_CAMERA_LABELS 1\n#define P8_LABEL_CHANNEL a\n"
+						: "#define HAS_CAMERA_LABELS 1\n#define P8_LABEL_CHANNEL r\n") : "") +
 					"#define FIELD_PITCH field_pitch\n" +
 					(use.subField ? Dejudder::FieldVectorGlslSplit() : Dejudder::FieldVectorGlsl()) + BILERP_HEADER;
 				it = cache.emplace(runHeaderKey, std::move(assembled)).first;

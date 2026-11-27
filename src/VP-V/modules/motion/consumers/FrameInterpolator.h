@@ -30,6 +30,13 @@ namespace Interpolator
 		pl_tex subField = nullptr;     // optional: split sub-field
 		pl_tex occlusionB = nullptr;   // optional: B's occlusion mask, r = 1 seen in A
 		float minTrustedShare = 0.25f; // below it the frame is a cut
+		Motion();
+		// W4-6.2 (T1#2): optional P7/P9 row-major 3x3 source-pixel homography (A->B), P8 camera label grid,
+		// and soft occlusion mode (bilinear occ_b + grain-invariant photometric confidence; enabled on live path).
+		float homography[9];
+		bool hasHomography = false;
+		pl_tex cameraLabels = nullptr;
+		bool softOcclusion = false;
 	};
 
 	class FrameInterpolator
@@ -58,6 +65,10 @@ namespace Interpolator
 		unsigned long long BandMemoHits() const;
 		unsigned long long BandMemoFallbacks() const;
 		const std::string& LastBandMemoFallback() const;
+		unsigned long long HomographyHits() const;
+		unsigned long long HomographyFallbacks() const;
+		unsigned long long CameraLabelHits() const;
+		unsigned long long CameraLabelFallbacks() const;
 		void Release();
 
 	private:
@@ -71,6 +82,7 @@ namespace Interpolator
 		InterpolationPolicy::Grain grain = InterpolationPolicy::Grain::Preserve;
 		GrainBands grainBands[2];   // luma, chroma
 		unsigned long long grainPreservedRuns = 0, bandMemoHits = 0, bandMemoFallbacks = 0;
+		unsigned long long homographyHits = 0, homographyFallbacks = 0, cameraLabelHits = 0, cameraLabelFallbacks = 0;
 		pl_log log = nullptr;
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
