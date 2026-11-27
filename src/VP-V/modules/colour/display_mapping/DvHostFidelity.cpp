@@ -103,7 +103,13 @@ namespace DvHostFidelity
 		if (wantDolbyStyle)
 		{
 			params.dynamic_target = false;
-			params.film_strength = 0.0f;
+			// H1 (libplacebo-388 colorspace.c:2360-2409): contrast_recovery (use_cr) is evaluated only inside the
+			// per-cone tm_o branch blended by film_strength; zeroing film_strength while contrast_recovery > 0
+			// discards T1.5 ms_weight detail recovery while running 2 dead feature-map FBO passes. Zero
+			// film_strength only when contrast_recovery <= 0; otherwise preserve configured (or default) strength.
+			params.film_strength = params.contrast_recovery > 0.0f
+				? (st.configuredFilmStrength > 0.0f ? st.configuredFilmStrength : pl_color_map_default_params.film_strength)
+				: 0.0f;
 			st.appliedDynamicTarget = params.dynamic_target;
 			st.appliedFilmStrength = params.film_strength;
 			st.dolbyOverridden = true;

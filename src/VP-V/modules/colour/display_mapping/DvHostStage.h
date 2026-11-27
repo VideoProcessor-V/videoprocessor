@@ -306,9 +306,6 @@ public:
 		m_toneDolbyRunning = dvToneDolby && dvTonePicture && dvToneFallback.empty();
 		m_dmWantsLutAfter = dvTonePicture && ((f.trims && f.trimsStageRuns) || dvToneDolby);
 		m_toneSwitch.Apply(colorMapParams, m_toneDolbyRunning ? &DvDolbyStyle::Function() : !dvToneFallback.empty() ? &pl_tone_map_bt2390 : nullptr);
-		// T1.1: CIE_Y metadata on valid DV L1; under dolby_style also disable dynamic_target / film_strength (Original restores baseline).
-		const bool dvL1Valid = dvTonePicture && f.colourStageRuns && DvSignalLevels::ComputeEffectiveL1(*f.dm, f.dvFidelity).valid;
-		DvHostFidelity::ApplyColorMapSwitch(m_fidelitySwitch, colorMapParams, dvL1Valid, m_toneDolbyRunning);
 		pl_color_space display = target.color; pl_color_space_infer(&display);
 		const DvFidelity::GamutClass displayGamut = DvHostFidelity::GamutFromPlPrimaries(display.primaries);
 		DvTrimSelection::Selection preSelection;
@@ -342,6 +339,9 @@ public:
 			if (!m_recoveryStatus.empty()) m_engage("DV contrast recovery", m_recoveryStatus); else m_release("DV contrast recovery");
 			if (!m_lutStatus.empty()) m_engage("DV tone LUT", m_lutStatus); else m_release("DV tone LUT");
 		}
+		// T1.1: CIE_Y metadata on valid DV L1; under dolby_style also disable dynamic_target / film_strength (Original restores baseline).
+		const bool dvL1Valid = dvTonePicture && f.colourStageRuns && DvSignalLevels::ComputeEffectiveL1(*f.dm, f.dvFidelity).valid;
+		DvHostFidelity::ApplyColorMapSwitch(m_fidelitySwitch, colorMapParams, dvL1Valid, m_toneDolbyRunning);
 		if (!dvToneFallback.empty()) m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims)); else m_release("DV tone mapping");
 		const bool dvToneL1Missing = m_toneDolbyRunning && !(renderImage.color.hdr.max_pq_y > 0.0f && renderImage.color.hdr.avg_pq_y > 0.0f);
 		if (dvToneL1Missing) m_engage("DV tone mapping scene values", "L1 missing: the Dolby-style curve uses mid-range scene values"); else m_release("DV tone mapping scene values");
