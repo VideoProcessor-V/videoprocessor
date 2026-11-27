@@ -4169,9 +4169,10 @@ namespace TdV2
 								}
 							}
 						}
-						// HIGH-1 (s3.5): When Pass 3C DPB v2 is active, taper strictly carried/anchor/CfL chroma weights
-						// post-normalizer BEFORE blend & Layer-4 guard (preserving local prevPeak/nextPeak and Layer-4 grain add-back!).
-						if (cfg_.enableDpbDetailBankV2 && effFadeKeep < 1.0)
+						// HIGH-1 / HIGH-C (s3.5): When Pass 3C DPB v2 is active and chroma solves its OWN weights
+						// (!reuseLumaW), taper strictly carried/anchor/CfL chroma weights post-normalizer BEFORE
+						// blend & Layer-4 guard (reused Luma weights were ALREADY tapered by effFadeKeep in Luma!).
+						if (!reuseLumaW && cfg_.enableDpbDetailBankV2 && effFadeKeep < 1.0)
 						{
 							for (int b = 0; b < 3; ++b)
 							{

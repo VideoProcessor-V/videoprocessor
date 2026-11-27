@@ -3547,72 +3547,71 @@ float outU = candU;
 float outTau = candTau;
 bool outOk = candValid;
 
-if (!resetCut)
+// HIGH-B: The loop above already cleared ringEntries[0..31] and zeroed nCap/nSame/nAny/hasFrozen when resetCut is true,
+// so Frame 1 post-start/post-cut runs normally (nCap == 0 -> no stale cap) and records its valid outU into writeSlot!
+if (freezeHist)
 {
-    if (freezeHist)
+    if (!candValid && hasFrozen)
     {
-        if (!candValid && hasFrozen)
-        {
-            outU = lastFrozenU;
-            outTau = 0.0;
-            outOk = true;
-        }
-        else if (candValid && hasFrozen && lastFrozenU > TD_NUM_FLOOR && outU > u_cap_factor * lastFrozenU)
-        {
-            outU = u_cap_factor * lastFrozenU;
-        }
+        outU = lastFrozenU;
+        outTau = 0.0;
+        outOk = true;
     }
-    else if (!candValid)
+    else if (candValid && hasFrozen && lastFrozenU > TD_NUM_FLOOR && outU > u_cap_factor * lastFrozenU)
     {
-        int nHold = (nSame > 0) ? nSame : nAny;
-        if (nHold > 0)
+        outU = u_cap_factor * lastFrozenU;
+    }
+}
+else if (!candValid)
+{
+    int nHold = (nSame > 0) ? nSame : nAny;
+    if (nHold > 0)
+    {
+        float work[32];
+        for (int i = 0; i < nHold; ++i)
+            work[i] = (nSame > 0) ? sameVals[i] : anyVals[i];
+        for (int i = 1; i < nHold; ++i)
         {
-            float work[32];
-            for (int i = 0; i < nHold; ++i)
-                work[i] = (nSame > 0) ? sameVals[i] : anyVals[i];
-            for (int i = 1; i < nHold; ++i)
+            float key = work[i];
+            int j = i - 1;
+            while (j >= 0 && work[j] > key)
             {
-                float key = work[i];
-                int j = i - 1;
-                while (j >= 0 && work[j] > key)
-                {
-                    work[j + 1] = work[j];
-                    j -= 1;
-                }
-                work[j + 1] = key;
+                work[j + 1] = work[j];
+                j -= 1;
             }
-            int mid = nHold / 2;
-            outU = ((nHold & 1) != 0) ? work[mid] : (0.5 * (work[mid - 1] + work[mid]));
-            outTau = 0.0;
-            outOk = true;
+            work[j + 1] = key;
         }
+        int mid = nHold / 2;
+        outU = ((nHold & 1) != 0) ? work[mid] : (0.5 * (work[mid - 1] + work[mid]));
+        outTau = 0.0;
+        outOk = true;
     }
-    else
+}
+else
+{
+    if (nCap >= 2)
     {
-        if (nCap >= 2)
+        float work[32];
+        for (int i = 0; i < nCap; ++i)
+            work[i] = capVals[i];
+        for (int i = 1; i < nCap; ++i)
         {
-            float work[32];
-            for (int i = 0; i < nCap; ++i)
-                work[i] = capVals[i];
-            for (int i = 1; i < nCap; ++i)
+            float key = work[i];
+            int j = i - 1;
+            while (j >= 0 && work[j] > key)
             {
-                float key = work[i];
-                int j = i - 1;
-                while (j >= 0 && work[j] > key)
-                {
-                    work[j + 1] = work[j];
-                    j -= 1;
-                }
-                work[j + 1] = key;
+                work[j + 1] = work[j];
+                j -= 1;
             }
-            int mid = nCap / 2;
-            float medCap = ((nCap & 1) != 0) ? work[mid] : (0.5 * (work[mid - 1] + work[mid]));
-            if (medCap > TD_NUM_FLOOR && outU > u_cap_factor * medCap)
-                outU = u_cap_factor * medCap;
+            work[j + 1] = key;
         }
-        // Record POST-CAP outU (matches CPU A2ePriorHistory::ApplyCapAndRecord line 838!).
-        ringEntries[writeSlot] = vec4(max(0.0, outU), nowSec, float(curRole), 1.0);
+        int mid = nCap / 2;
+        float medCap = ((nCap & 1) != 0) ? work[mid] : (0.5 * (work[mid - 1] + work[mid]));
+        if (medCap > TD_NUM_FLOOR && outU > u_cap_factor * medCap)
+            outU = u_cap_factor * medCap;
     }
+    // Record POST-CAP outU (matches CPU A2ePriorHistory::ApplyCapAndRecord line 838!).
+    ringEntries[writeSlot] = vec4(max(0.0, outU), nowSec, float(curRole), 1.0);
 }
 
 for (int i = 0; i < 32; ++i)

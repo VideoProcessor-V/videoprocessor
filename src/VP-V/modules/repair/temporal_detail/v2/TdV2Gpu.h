@@ -3907,11 +3907,15 @@ namespace Gpu
 					if (dstMg != nullptr && dstMg->params.w == 3 * cw && dstMg->params.h == ch)
 					{
 						pl_shader_desc dmg[2] = {
-							VpvGpu::Sampled("src_w", sc.motionGate),
-							VpvGpu::Storage("dst_w", dstMg)
+							VpvGpu::Sampled("src_weights", sc.motionGate),
+							VpvGpu::Storage("dst_weights", dstMg)
 						};
-						runPass("td_v2_p1_copy_motion_gate", staticGeom, Shaders::kPass2CopyCellWeights, dmg, 2, nullptr, 0,
-						        Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8);
+						if (!runPass("td_v2_p1_copy_motion_gate", staticGeom, Shaders::kPass2CopyCellWeights, dmg, 2, nullptr, 0,
+						             Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+						{
+							resetCarryIfActive();
+							return failCore("td_v2_p1_copy_motion_gate dispatch failed", StandInKind::GpuDispatchFailed);
+						}
 					}
 				}
 			}
@@ -3959,19 +3963,26 @@ namespace Gpu
 
 			auto runBandDecomp = [&](pl_tex srcTex, pl_tex dstRefFull, pl_tex dstRtMH, pl_tex dstRtLD3) -> bool
 			{
+				// Always bind a distinct pl_tex to cur_fallback when srcTex == p.curCleanTex so libplacebo sh_desc
+				// never deduplicates src_tex & cur_fallback into one descriptor!
+				const bool sameSrcCur = (srcTex == p.curCleanTex);
+				float uSameSrcCur = sameSrcCur ? 1.0f : 0.0f;
+				pl_tex curFallbackBind = sameSrcCur ? sc.cellFocus : p.curCleanTex;
 				if (!compactBands)
 				{
-					pl_shader_var rectV[4] = {
+					pl_shader_var rectV[5] = {
 						VpvGpu::Var("u_ax0", &uAx0),
 						VpvGpu::Var("u_ay0", &uAy0),
 						VpvGpu::Var("u_ax1", &uAx1),
-						VpvGpu::Var("u_ay1", &uAy1)
+						VpvGpu::Var("u_ay1", &uAy1),
+						VpvGpu::Var("u_same_src_cur", &uSameSrcCur)
 					};
-					pl_shader_desc dh[2] = {
+					pl_shader_desc dh[3] = {
 						VpvGpu::Sampled("src_tex", srcTex),
+						VpvGpu::Sampled("cur_fallback", curFallbackBind),
 						VpvGpu::Storage("band_tmp_h", sc.bandTmpH)
 					};
-					if (!runPass("td_v2_p1_band_h", refBandHdrH, Shaders::kPass1BandH, dh, 2, rectV, 4, fullGx, fullGy, 16, 16, shmemBandH))
+					if (!runPass("td_v2_p1_band_h", refBandHdrH, Shaders::kPass1BandH, dh, 3, rectV, 5, fullGx, fullGy, 16, 16, shmemBandH))
 						return false;
 					pl_shader_desc dv[2] = {
 						VpvGpu::Sampled("band_tmp_h", sc.bandTmpH),
@@ -3982,7 +3993,7 @@ namespace Gpu
 
 				// Luma Fusion 2 (TD-GPU-OPT-2): 1-pass full-res G_fine + 2x2 area downsample -> 1-pass 2D half-res (L, D3).
 				// Stores (gFine, H) in FP32 RG32F dstRtMH; M = gFine - L computed in 1 ALU op at read time (eliminates p1_full_mh!).
-				pl_shader_var rectAllV[8] = {
+				pl_shader_var rectAllV[9] = {
 					VpvGpu::Var("u_ax0", &uAx0),
 					VpvGpu::Var("u_ay0", &uAy0),
 					VpvGpu::Var("u_ax1", &uAx1),
@@ -3990,14 +4001,16 @@ namespace Gpu
 					VpvGpu::Var("u_hax0", &uHAx0),
 					VpvGpu::Var("u_hay0", &uHAy0),
 					VpvGpu::Var("u_hax1", &uHAx1),
-					VpvGpu::Var("u_hay1", &uHAy1)
+					VpvGpu::Var("u_hay1", &uHAy1),
+					VpvGpu::Var("u_same_src_cur", &uSameSrcCur)
 				};
-				pl_shader_desc dcf[3] = {
+				pl_shader_desc dcf[4] = {
 					VpvGpu::Sampled("src_tex", srcTex),
+					VpvGpu::Sampled("cur_fallback", curFallbackBind),
 					VpvGpu::Storage("bands_mh_out", dstRtMH),
 					VpvGpu::Storage("half_area_out", sc.bandHalfTmp)
 				};
-				if (!runPass("td_v2_p1_cur_fine_down", rtCurFineHdr, Shaders::kPass1CurFineDown, dcf, 3, rectAllV, 8, fullGx, fullGy, 16, 16, shmemCurFineDown))
+				if (!runPass("td_v2_p1_cur_fine_down", rtCurFineHdr, Shaders::kPass1CurFineDown, dcf, 4, rectAllV, 9, fullGx, fullGy, 16, 16, shmemCurFineDown))
 					return false;
 				return runHalf2D(sc.bandHalfTmp, dstRtLD3);
 			};
@@ -4296,9 +4309,10 @@ namespace Gpu
 							VpvGpu::Var("u_h3", &uH[3]), VpvGpu::Var("u_h4", &uH[4]), VpvGpu::Var("u_h5", &uH[5]),
 							VpvGpu::Var("u_h6", &uH[6]), VpvGpu::Var("u_h7", &uH[7]), VpvGpu::Var("u_h8", &uH[8])
 						};
-						pl_shader_desc dwb[6] = {
+						pl_shader_desc dwb[7] = {
 							VpvGpu::Sampled(compactBands ? "src_bands_mh" : "src_bands_full",
 							                compactBands ? bandRing_[rSlot].mhTex : bandRing_[rSlot].fullTex),
+							VpvGpu::Sampled("ref_clean", refSrcTex),
 							VpvGpu::Sampled("motion_vec", motionVecTex),
 							VpvGpu::Sampled("motion_meta", motionMetaTex),
 							VpvGpu::Sampled("ref_flags_in", sc.refFlags[srcFlagsSlot]),
@@ -4307,7 +4321,7 @@ namespace Gpu
 							VpvGpu::Storage("ref_flags_out", sc.refFlags[dstFlagsSlot])
 						};
 						if (!runPass("td_v2_p1_warp_bands", warpBandHdr, Shaders::kPass1WarpBands,
-						             dwb, 6, wbv, 18, fullGx, fullGy, 16, 16))
+						             dwb, 7, wbv, 18, fullGx, fullGy, 16, 16))
 						{
 							resetCarryIfActive();
 							return failCore("td_v2_p1_warp_bands dispatch failed", StandInKind::GpuDispatchFailed);
@@ -5035,11 +5049,15 @@ namespace Gpu
 					if (dstLw != nullptr && dstLw->params.w == 3 * cw && dstLw->params.h == ch)
 					{
 						pl_shader_desc dlw[2] = {
-							VpvGpu::Sampled("src_w", sc.cellWeights),
-							VpvGpu::Storage("dst_w", dstLw)
+							VpvGpu::Sampled("src_weights", sc.cellWeights),
+							VpvGpu::Storage("dst_weights", dstLw)
 						};
-						runPass("td_v2_p2_copy_weights", staticGeom, Shaders::kPass2CopyCellWeights, dlw, 2, nullptr, 0,
-						        Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8);
+						if (!runPass("td_v2_p2_copy_weights", staticGeom, Shaders::kPass2CopyCellWeights, dlw, 2, nullptr, 0,
+						             Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+						{
+							resetCarryIfActive();
+							return failCore("td_v2_p2_copy_weights dispatch failed", StandInKind::GpuDispatchFailed);
+						}
 					}
 				}
 				if ((cfg_.chromaReuseLumaWeights && cfg_.enableLeanChromaLumaReuse) || p.outLumaCellDiagCTex != nullptr)
@@ -5050,11 +5068,15 @@ namespace Gpu
 					if (dstLd != nullptr && dstLd->params.w == 3 * cw && dstLd->params.h == ch)
 					{
 						pl_shader_desc dld[2] = {
-							VpvGpu::Sampled("src_w", sc.cellDiagC),
-							VpvGpu::Storage("dst_w", dstLd)
+							VpvGpu::Sampled("src_weights", sc.cellDiagC),
+							VpvGpu::Storage("dst_weights", dstLd)
 						};
-						runPass("td_v2_p2_copy_diagc", staticGeom, Shaders::kPass2CopyCellWeights, dld, 2, nullptr, 0,
-						        Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8);
+						if (!runPass("td_v2_p2_copy_diagc", staticGeom, Shaders::kPass2CopyCellWeights, dld, 2, nullptr, 0,
+						             Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+						{
+							resetCarryIfActive();
+							return failCore("td_v2_p2_copy_diagc dispatch failed", StandInKind::GpuDispatchFailed);
+						}
 					}
 				}
 
@@ -5419,7 +5441,11 @@ namespace Gpu
 									VpvGpu::Sampled("cell_diag_c", sc.cellDiagC),
 									VpvGpu::Storage("anchor_prec_out", anchorPrecTex_[0])
 								};
-								runPass("td_v2_p4_dpb_init_prec", pHdr, Shaders::kPassDpbInitPrecision, dp, 3, pv, 1, cellGx8, cellGy8, 8, 8);
+								if (!runPass("td_v2_p4_dpb_init_prec", pHdr, Shaders::kPassDpbInitPrecision, dp, 3, pv, 1, cellGx8, cellGy8, 8, 8))
+								{
+									resetCarryIfActive();
+									return failCore("td_v2_p4_dpb_init_prec dispatch failed", StandInKind::GpuDispatchFailed);
+								}
 							}
 						}
 					}
