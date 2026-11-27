@@ -14388,30 +14388,7 @@ struct LibplaceboVideoRenderer::Impl
 					configuredScreenActive ? "available" : "disabled");
 			}
 		}
-		SceneDetectorResult sceneResult;
-		// R3 (resync_event on, an either/or option; off/shadow = Bill's triggers only): a FULL resync
-		// starts the scene detector over on its first frame, as Bill's own generation does for a
-		// reset (also for the FULL causes Bill's generation does not see: seek, calibration, format).
-		if ((VpResync::TakeIfDriving(resync, resyncDrive, VpResync::Reader::SceneDetector) & VpIndicator::Bit(VpIndicator::kFull)) != 0)
-			sceneDetector.Reset(sceneDetectorGeneration);
-		if (!cadenceRepeat && analysisSource.IsValid())
-		{
-			sceneResult = sceneDetector.Analyze({
-				reinterpret_cast<const uint16_t*>(yPixels),
-				static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes,
-				sourceSequence, videoFrame.GetTimingTimestamp(),
-				sceneDetectorGeneration,
-				// The frame duration in the 100 ns units the detector's 2 s cooldown is
-				// written in, at the content rate (fix_scene_cooldown, retired 2026-10-17:
-				// always on). Rate unknown: TimeScale ticks -> 100 ns; no time scale: the
-				// display mode's frame duration as given.
-				SourceRateHz(state) > 0.0 ?
-					static_cast<uint64_t>(std::llround(1.0e7 / SourceRateHz(state))) :
-					(state.displayMode->TimeScale() > 0 ?
-						static_cast<uint64_t>(std::llround(1.0e7 * state.displayMode->FrameDuration() / state.displayMode->TimeScale())) :
-						static_cast<uint64_t>(state.displayMode->FrameDuration())),
-				sceneDetectionEnabled || automaticSourceCrop, &analysisSource });
-		}
+		SceneDetectorResult sceneResult = Vpv::HostAccess::AnalyzeScene(*this, cadenceRepeat, analysisSource, reinterpret_cast<const uint16_t*>(yPixels), static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), state, sceneDetectionEnabled || automaticSourceCrop);   // VPV-HOOK
 		if (!cadenceRepeat && analysisSource.IsValid() &&
 			sceneDetectionEnabled)
 			sceneDetectionStatus.store(

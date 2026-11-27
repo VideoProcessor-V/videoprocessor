@@ -26,22 +26,20 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 	FrameQuiet::Deferred& frameQuiet = FrameQuiet::Deferred::ForThisThread();
 	if (pipelineSlots.OriginalPathway())
 	{
-		// C1 gate MUST-1 (Bill's behaviour restored): the AfterPresent seam is skipped in Original, so a frame armed here would
-		// never be ended (a missed End and a "native readback" engage per frame). Nothing defers in Original (frame_bound off,
-		// OriginalPathway.h; LED and adaptive statistics off): no frame-quiet window opens, the monitor runs inline with this
-		// gpu as before C1, and the entry Bill does not have is released (silent when it is not engaged).
+		// Owner Ruling G2 (2026-11-24, supersedes 2026-11-12 revert): Original pathway MUST NOT
+		// create rebaseDispatch, dispatch SRM GPU tiles, perform 4.2 MB readbacks, or queue CPU FFTs.
 		frameQuiet.OriginalFrame(d3d11 ? d3d11->gpu : nullptr);
 		SyncFallback(FallbackCatalog::NativeReadback(0, 0));
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 		renderParams.output_fbo_float32 = false;   // CC W4 MUST-6 / SHOULD-W4-2: before this frame's subtitle / NLS preparation copies renderParams
 #endif
+		sourceAutoActive.store(false, std::memory_order_release);
+		if (sourceRebase.Kernel() != -1) sourceRebase.SetKernel(-1);
+		return;
 	}
-	else
-	{
-		frameQuiet.Arm(d3d11 ? d3d11->gpu : nullptr);
-		const FallbackCatalog::Decision quietDecision = frameQuiet.TakeDecision();
-		if (!quietDecision.id.empty()) SyncFallback(quietDecision);   // visible: native readback without fences / late copies
-	}
+	frameQuiet.Arm(d3d11 ? d3d11->gpu : nullptr);
+	const FallbackCatalog::Decision quietDecision = frameQuiet.TakeDecision();
+	if (!quietDecision.id.empty()) SyncFallback(quietDecision);   // visible: native readback without fences / late copies
 // Stage 12 step A: the re-base factor for this frame. Geometry above
 // stays in native pixels; the factor applies where libplacebo samples
 // the source (the render call, the de-judder's source-warp extras) and
@@ -129,11 +127,7 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 				(activeSettings.rebaseKernelMatch ? "none identified (the polar filter)" : "off (rebase_kernel_match off)"));
 		}
 	}
-	// Owner REVERT 2026-11-12 (exactly as before P4, 77fe0397e): in Original the monitor feed, its settings, the auto flag, the auto factors and
-	// the kernel identification above ran; they still do. Everything below (re-base, deband, detail pulse, texture restore) is VP-V work that
-	// does nothing in Original (owner E3); ResetEntrancePlan keeps the outputs native.
-	if (pipelineSlots.OriginalPathway())
-		return;
+	// Owner Ruling G2 (2026-11-24): OriginalPathway() returned above before SRM GPU/CPU work.
 	const bool temporal = temporalRenderer.Active();
 	// Audit 2026-10-16: a failed re-base renders the native frame while the blend, the SSIM gate
 	// and the debander were set up for the re-based one; after a failure the re-base pauses for
@@ -425,17 +419,18 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 }
 }
 
-// The Original pathway calls PlanEntrance again (owner REVERT 2026-11-12, exactly as before P4, 77fe0397e): there it feeds the
-// source-resolution monitor, sets its selection and the auto flag and stops before the VP-V stages, so the monitor's selection and
-// sourceAutoActive are NOT touched here (they persist as configured). A live switch to Original would still leave the last VP-V plan
-// in the members the renderer's other consumers read (the repeat-reuse extension, the adaptive frame, the crossfade branches).
-// The settings seam (UpdatePipelineSlots) calls this once when Original is selected: native factors, no crossfade, no debander or
-// detail-restore parameters. Idempotent; all values are the members' initial values.
-// P4 opus gate MUST-1 (kept): no stale VP-V state in Original (owner E3): the P0 status is cleared, an engaged re-base pause fallback
-// is released, and the detail pulse / texture restore histories are forgotten ("a stage that stopped running starts over" on the
-// return to VP-V).
+// Owner Ruling G2 (2026-11-24) & P-07: OriginalPathway() returns immediately in PlanEntrance before SRM.
+// ResetEntrancePlan() clears all VP-V entrance state including sourceAutoActive and sourceRebase.Kernel()
+// so a live VP-V -> Original switch stops RenderLoop RunAheadWalk immediately without a spurious frame.
 void LibplaceboVideoRenderer::Impl::ResetEntrancePlan()
 {
+	sourceAutoActive.store(false, std::memory_order_release);
+	if (sourceRebase.Kernel() != -1) sourceRebase.SetKernel(-1);
+	if (vpv.sourceAnalysis.sourceMonitorSequence != 0)
+	{
+		vpv.sourceAnalysis.sourceMonitor.Discontinuity("original pathway");
+		vpv.sourceAnalysis.sourceMonitorSequence = 0;
+	}
 	rebaseFactor = rebaseFactorX = 1.0;
 	rebaseFade = 1.0;
 	debandThreshold = 0.0;

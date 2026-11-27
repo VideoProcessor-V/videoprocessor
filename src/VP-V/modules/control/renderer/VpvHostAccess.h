@@ -12,6 +12,7 @@
 class LibplaceboVideoRenderer;
 class VideoFrame;
 class VideoState;
+struct SceneDetectorResult;
 struct pl_frame;
 struct pl_hook;
 struct pl_render_params;
@@ -109,5 +110,11 @@ namespace Vpv
 
 		template<class FrameVecT>
 		static void RunPreviewAheadWalks(LibplaceboVideoRenderer& r, FrameVecT& motionAheadFrames, FrameVecT& sourceAheadFrames);
+
+		// W5-2 (P-06): 1-line scene analysis seam (Original -> Bill's SceneDetector; VP-V -> SceneDetector12 hook).
+		template<class HostImpl, class AnalysisSourceT>
+		static SceneDetectorResult AnalyzeScene(HostImpl& i, bool cadenceRepeat, const AnalysisSourceT& analysisSource,
+			const uint16_t* yPixels, size_t width, size_t height, size_t p010RowBytes,
+			uint64_t sourceSequence, int64_t timingTimestamp, const VideoState& state, bool enabled);
 	};
 }
