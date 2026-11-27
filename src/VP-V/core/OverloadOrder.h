@@ -119,6 +119,7 @@ public:
             m_underSince = -1.0;
         }
         if (m_state.step == OverloadStep::ExtrasStepDown && !extrasActive) { Shallower(); }   // the extras stage holds only while extras exist
+        if (m_state.step == OverloadStep::TdStepDown && (m_tdFull == 0 || m_tdSteps == 0)) { Shallower(); }   // GEM-170: TD stopped/tier-0 exits TdStepDown -> FillOff
         m_state.tdTier = uint8_t(m_tdFull - m_tdSteps);
         UpdateLine();
         return m_state;

@@ -6,9 +6,11 @@
 
 #include <DebugLog.h>
 
+#include <VP-V/core/AdmissionTable.h>
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAllocator.h>
+#include <VP-V/core/OverloadOrder.h>
 #include <VP-V/core/PassTimerInbox.h>
 #include <VP-V/core/PostPresentSpare.h>
 #include <VP-V/core/QueueFrames.h>
@@ -523,6 +525,10 @@ namespace Vpv
 			Vpv::Skeleton::SlotBudgetFeed budgetFeed;   // S0: feeds spare.SetBudget once per source frame + Presenter::spareSlotMs (SlotBudgetFeed.h)
 			VpSkeleton::SpareHost spare;       // B3-Z Z2: the post-present spare slot, driven by R12 AfterPresent (OnAfterPresent)
 			std::atomic<bool> resetSparePending{ false };   // W23-SK-H4: deferred render-thread spare/budgetFeed reset on queue/resync discontinuities
+			VpSkeleton::OverloadArbiter overload;   // W4-1 / G3: THE ONE overload arbiter for this renderer (render thread)
+			uint8_t tdFullTier = 0;                 // W4-1 / G3: TD full tier (0 until post-core TD registers)
+			VpSkeleton::OverloadStep shownOverloadStep = VpSkeleton::OverloadStep::None;
+			std::string lastOverloadFillNotice;     // one-time FillOff notice captured from TakeFillNotice
 			uint64_t shownQueueKey = ~uint64_t(0);   // the queue-in-use / starve state the cached status text was built for
 
 			// S5 regulator feed (render thread): the module's own clock between its Begin and AfterRender of one frame.
@@ -1722,6 +1728,26 @@ namespace Vpv
 			const std::shared_ptr<HostState> st = hosts_.Find(host);
 			return st ? &st->spare : nullptr;
 		}
+		const VpSkeleton::OverloadState* SkeletonModule::OverloadStateOf(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			return st ? &st->overload.State() : nullptr;
+		}
+		VpSkeleton::OverloadArbiter* SkeletonModule::OverloadArbiterOf(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			return st ? &st->overload : nullptr;
+		}
+		void SkeletonModule::SetTdFullTier(const void* host, uint8_t fullTier)
+		{
+			if (const std::shared_ptr<HostState> st = hosts_.Find(host))
+				st->tdFullTier = fullTier;
+		}
+		std::string SkeletonModule::OverloadFillNoticeOf(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			return st ? st->lastOverloadFillNotice : std::string();
+		}
 		VpSkeleton::LaneLease SkeletonModule::LeaseFor(const void* host, VpSkeleton::ProductId product)
 		{
 			// The bundle is held for the call only; the lease holds the lane state itself (SK-W lease rules).
@@ -2125,6 +2151,11 @@ namespace Vpv
 			st->spare.SetBudget(0.0, 0.0);
 			st->budgetFeed.ResetSource();
 			st->resetSparePending.store(false, std::memory_order_release);
+			// W4-1 / G3: clear overload arbiter state on teardown / switch to Original.
+			st->overload.Reset();
+			st->tdFullTier = 0;
+			st->shownOverloadStep = VpSkeleton::OverloadStep::None;
+			st->lastOverloadFillNotice.clear();
 			StopBundle(*st);
 			ReleaseDispatcher(*st, gpuAlive);   // 70b G5: the GPU textures go with the lane (GpuReleased / switched off)
 			{
@@ -3790,9 +3821,13 @@ namespace Vpv
 				}
 			if (!st || !st->active.load(std::memory_order_acquire) || c.seq <= 0)
 			{
-				// W23-SK-H4: if lane is inactive (e.g. switched live to Original), ensure presenter->spareSlotMs is zeroed.
-				if (p.presenter != nullptr && p.presenter->originalPathway)
-					p.presenter->spareSlotMs.store(0.0, std::memory_order_release);
+				// W23-SK-H4 + W4-1: if lane is inactive (e.g. switched live to Original), zero spareSlotMs and disconnect arbiter.
+				if (p.presenter != nullptr)
+				{
+					if (p.presenter->originalPathway)
+						p.presenter->spareSlotMs.store(0.0, std::memory_order_release);
+					p.presenter->SyncOverloadState(false, true);
+				}
 				return;
 			}
 			if (st->resetSparePending.exchange(false, std::memory_order_acq_rel))
@@ -3800,10 +3835,41 @@ namespace Vpv
 				st->spare.Reset();
 				st->spare.SetBudget(0.0, 0.0);
 				st->budgetFeed.ResetSource(p.presenter);
+				st->overload.Reset();
+				st->lastOverloadFillNotice.clear();
+				if (p.presenter != nullptr)
+					p.presenter->SyncOverloadState(false, true);
 			}
 			const VpSkeleton::SpareTrigger trigger = p.kind == RE::AfterPresentKind::AfterLastExtra ? VpSkeleton::SpareTrigger::AfterLastExtra :
 				p.kind == RE::AfterPresentKind::NoExtras ? VpSkeleton::SpareTrigger::PostPresentNoExtras : VpSkeleton::SpareTrigger::BeforeDequeueWait;
-			st->budgetFeed.OnAfterPresent(st->spare, Vpv::Skeleton::FactsOf(c, p, trigger, st->timing.lastRenderOnlyMs, st->periodMs), p.presenter);   // S0
+			const VpSkeleton::SpareReport r = st->budgetFeed.OnAfterPresent(st->spare,
+				Vpv::Skeleton::FactsOf(c, p, trigger, st->timing.lastRenderOnlyMs, st->periodMs), p.presenter);   // S0
+			if (p.presenter != nullptr && p.presenter->originalPathway)
+			{
+				st->overload.Reset();
+				st->lastOverloadFillNotice.clear();
+				p.presenter->SyncOverloadState(false, true);
+				if (st->overload.State().step != st->shownOverloadStep)
+					Refresh(*st);
+				return;
+			}
+			if (r.coreDeferred > 0)
+				st->overload.NoteCoreDeferred(r.coreDeferred);
+			if (!p.cadenceRepeat && r.outcome != VpSkeleton::SpareOutcome::AlreadyRan && r.outcome != VpSkeleton::SpareOutcome::Off)
+			{
+				const double nowMs = (p.now > 0.0 && std::isfinite(p.now))
+					? (p.now * 1000.0)
+					: (static_cast<double>(nowUs_()) / 1000.0);
+				const bool extrasActive = p.presenter != nullptr && p.presenter->extrasConfiguredForArbiter;
+				const VpSkeleton::OverloadState ov = st->overload.Step(nowMs, st->budgetFeed.Budget(), extrasActive, st->tdFullTier);
+				std::string notice;
+				if (st->overload.TakeFillNotice(&notice))
+					st->lastOverloadFillNotice = notice;
+				if (p.presenter != nullptr)
+					p.presenter->SyncOverloadState(true, VpSkeleton::ExtrasAllowed(ov));
+			}
+			if (st->overload.State().step != st->shownOverloadStep)
+				Refresh(*st);
 		}
 
 		// The input-queue term of the lane lead. CALL CONTRACT: any thread, any rate (the host calls it once per frame; calls in bursts or several
@@ -4123,6 +4189,25 @@ namespace Vpv
 				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 					startWorkers_ ? (seq + 1u) : seq);
 				b->lane.SetExternalProducts(outside);
+				{
+					// W4-1 / AG-code (Lead 13 ruling): name the admitted optional-fill products in the current graph for FillOff
+					// (JobClass::Fill && jobbed only — never Core, Derived, or Slice/td.*).
+					std::vector<const char*> fillNames;
+					const VpSkeleton::Admission::AdmissionFacts fillFacts;
+					if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
+						if (ls->graph.valid)
+							for (const VpSkeleton::Node& n : ls->graph.nodes)
+							{
+								const VpSkeleton::StaticClass sc = VpSkeleton::Admission::ClassOf(n.id, fillFacts);
+								if (sc.classed && sc.jobbed && sc.cls == VpSkeleton::JobClass::Fill && b->registry.Has(n.id))
+								{
+									const char* nm = b->registry.Get(n.id).name;
+									if (nm != nullptr && nm[0] != '\0')
+										fillNames.push_back(nm);
+								}
+							}
+					st.overload.SetOptionalFills(fillNames.empty() ? nullptr : fillNames.data(), fillNames.size());
+				}
 				// GF-P2b (gate G6 C2): the lane fills take the configured consumers' declared ahead depths (rebound when they move: also after
 				// an extMoved Configure whose only change is a depth, which keeps the graph).
 				b->BindConsumers(consumers);
@@ -4353,10 +4438,12 @@ namespace Vpv
 			const uint64_t sceneRunMisses = st.sceneRunRebuilt.load(std::memory_order_relaxed) + st.sceneRunReduced.load(std::memory_order_relaxed);
 			const uint64_t provisionalCutWithdrawn = st.sceneProvisionalCutWithdrawn.load(std::memory_order_relaxed);
 			const bool liveDriven = st.entranceLiveDriven.load(std::memory_order_acquire);
+			const VpSkeleton::OverloadStep overloadStep = st.overload.State().step;
 			const bool due = st.frames <= kEarlyRefreshFrames || st.frames % kRefreshEvery == 1 || st.waiting != st.shownWaiting ||
 				hasBundle != st.shownBundle || queueWired != st.shownQueueWired || queueKey != st.shownQueueKey || vetoCode != st.shownVetoOff ||
 				noGrid != st.shownNoGrid || sceneRunMisses != st.shownSceneRunMisses ||
-				provisionalCutWithdrawn != st.shownProvisionalCutWithdrawn || liveDriven != st.shownEntranceLiveDriven;
+				provisionalCutWithdrawn != st.shownProvisionalCutWithdrawn || liveDriven != st.shownEntranceLiveDriven ||
+				overloadStep != st.shownOverloadStep;
 			if (!due)
 				return;
 			st.shownVetoOff = vetoCode;
@@ -4365,6 +4452,7 @@ namespace Vpv
 			st.shownSceneRunMisses = sceneRunMisses;
 			st.shownProvisionalCutWithdrawn = provisionalCutWithdrawn;
 			st.shownEntranceLiveDriven = liveDriven;
+			st.shownOverloadStep = overloadStep;
 			st.shownQueueKey = queueKey;
 			st.shownQueueWired = queueWired;
 			st.shownWaiting = st.waiting;
@@ -4377,6 +4465,9 @@ namespace Vpv
 					fb.push_back(d.id + ": " + d.reason);
 			};
 			addDecision(FallbackCatalog::SkeletonLane(st.waiting));
+			const VpSkeleton::OverloadState& ovState = st.overload.State();
+			const std::string overloadLine = ovState.line != nullptr ? std::string(ovState.line) : std::string("overload: none");
+			addDecision(FallbackCatalog::SkeletonOverload(ovState.step != VpSkeleton::OverloadStep::None, overloadLine));
 			std::string problems;
 			for (const std::string& p : st.settings.laneProblems)
 				problems += (problems.empty() ? "" : "; ") + p;
@@ -4547,6 +4638,9 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 				full.push_back("Frame-analysis store: on (demand: " + storeDemand + "; frame_analysis_store = off in the configuration, unchanged)");
 			}
 			full.push_back(st.budgetFeed.StatusLine());   // S0: the spare slot budget, never silent (rule 5)
+			full.push_back(overloadLine);   // W4-1 / G3: the ONE OverloadArbiter state (Ctrl+Alt+D / skeleton status)
+			if (!st.overload.FillLine().empty())
+				full.push_back("Skeleton overload fills: " + st.overload.FillLine());
 			{
 				// Ctrl+I / Ctrl+Alt+D: the queue the lane is built for and the regulator's input, in plain words.
 				const QueueShape& fq = st.queueFed;

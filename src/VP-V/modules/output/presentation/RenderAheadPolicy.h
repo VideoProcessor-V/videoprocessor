@@ -1047,6 +1047,21 @@ namespace RenderAhead
 			return change;
 		}
 
+		// AG-code / GEM-182 (IC-2 R7, OD 11-21 Q11): sync level from the ONE OverloadArbiter without running a second budget timer.
+		GateChange SyncFromArbiter(int targetLevel, int maxExtras, const char* why)
+		{
+			GateChange change;
+			const int clamped = std::max(0, std::min(targetLevel, HoldLevel(maxExtras)));
+			change.from = level;
+			level = clamped;
+			overSince = -1.0;
+			underSince = -1.0;
+			change.to = level;
+			change.changed = change.to != change.from;
+			change.why = change.changed && why ? why : "";
+			return change;
+		}
+
 	private:
 		int level = 0;
 		double overSince = -1.0;
@@ -1221,6 +1236,9 @@ namespace RenderAhead
 			{
 				Break(now);
 				ResetGate();
+				overloadArbiterConnected = false;
+				overloadExtrasAllowed = true;
+				extrasConfiguredForArbiter = false;
 			}
 			originalPathway = on;
 			return entering;
@@ -1242,6 +1260,16 @@ namespace RenderAhead
 		// The spare-slot GPU ms per source frame a look-ahead user declares (S1 amendment; any
 		// thread; 0 = none): GateCosts::spareSlotMs, added to the gate's average check.
 		std::atomic<double> spareSlotMs{ 0.0 };
+		// AG-code / GEM-182: when SkeletonModule owns the ONE OverloadArbiter, it is the sole overload controller.
+		// Render thread only (same contract as UpdateGate / gate / originalPathway).
+		bool overloadArbiterConnected = false;
+		bool overloadExtrasAllowed = true;          // VpSkeleton::ExtrasAllowed(arbiter.State())
+		bool extrasConfiguredForArbiter = false;    // source cadence wants extras (frame.maxExtras > 0); prevents ExtrasStepDown oscillation
+		void SyncOverloadState(bool connected, bool extrasAllowed)
+		{
+			overloadArbiterConnected = connected;
+			overloadExtrasAllowed = !connected || extrasAllowed;
+		}
 		// The vector mode each extra's GPU timer ran with (timer serial -> de-judder vectors).
 		std::deque<std::pair<unsigned long long, bool>> extraTimerModes;
 
@@ -1298,6 +1326,7 @@ namespace RenderAhead
 			credit.Reset();
 			creditFrames.store(0, std::memory_order_release);
 			l1 = false;
+			extrasConfiguredForArbiter = false;
 			++gateResets;
 			return level;
 		}
@@ -1307,6 +1336,7 @@ namespace RenderAhead
 		PresenterGateResult UpdateGate(double now, const PresenterGateFrame& frame)   // VPV-GATED
 		{
 			if (originalPathway) return PresenterGateResult();   // not evaluated, level 0
+			extrasConfiguredForArbiter = frame.maxExtras > 0;
 			newFrameCost.Trim(now);
 			extraCostOwn.Trim(now);
 			extraCostExternal.Trim(now);
@@ -1333,18 +1363,31 @@ namespace RenderAhead
 				g.l1Available);
 			g.costs.extraMs = extra.extraMs;
 			g.costs.extraCheaperMs = extra.extraCheaperMs;
-			const bool degraded = gate.Level() > 0;
-			const bool extraMeasured = extraCostOwn.Measured() || extraCostExternal.Measured();
-			const bool extraKnown = extraCostOwn.Known() || extraCostExternal.Known();
-			result.probing = degraded && !extraKnown;
-			const bool measured = newFrameCost.Count() >= 10 &&
-				(frame.maxExtras == 0 || extraMeasured || degraded);
-			if (measured || frame.late)
+			if (overloadArbiterConnected)
 			{
-				if (!measured)
-					g.costs = GateCosts();
-				result.change = gate.Update(now, g, frame.late);
+				// AG-code / GEM-182: SkeletonModule's OverloadArbiter is the sole overload controller (IC-2 R7).
+				// Do not run Gate::Update's second budget timer on the shared signal.
+				const int target = overloadExtrasAllowed ? 0 : HoldLevel(frame.maxExtras);
+				const char* why = overloadExtrasAllowed ? "overload arbiter: extras allowed" : "overload arbiter: extras stepped down";
+				result.change = gate.SyncFromArbiter(target, frame.maxExtras, why);
 				result.evaluated = true;
+				result.probing = false;
+			}
+			else
+			{
+				const bool degraded = gate.Level() > 0;
+				const bool extraMeasured = extraCostOwn.Measured() || extraCostExternal.Measured();
+				const bool extraKnown = extraCostOwn.Known() || extraCostExternal.Known();
+				result.probing = degraded && !extraKnown;
+				const bool measured = newFrameCost.Count() >= 10 &&
+					(frame.maxExtras == 0 || extraMeasured || degraded);
+				if (measured || frame.late)
+				{
+					if (!measured)
+						g.costs = GateCosts();
+					result.change = gate.Update(now, g, frame.late);
+					result.evaluated = true;
+				}
 			}
 			result.level = gate.Level();
 			l1 = g.l1Available && result.level >= 1 && result.level < HoldLevel(frame.maxExtras);

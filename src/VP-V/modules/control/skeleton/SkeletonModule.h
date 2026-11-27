@@ -20,6 +20,7 @@
 // form is deferred until the Entrance phase (M2 P4): declined and shown.
 
 #include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/OverloadOrder.h>
 #include <VP-V/modules/control/skeleton/P2LaneFeed.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
@@ -109,6 +110,11 @@ namespace Vpv
 			size_t OwnerFillsRegistered() const;
 			// The renderer's post-present spare slot (null without host state). Render thread / single-threaded tests only.
 			VpSkeleton::SpareHost* SpareOf(const void* host) const;
+			// W4-1 / G3: the renderer's ONE OverloadArbiter and its state (null without host state). Render thread / single-threaded tests only.
+			const VpSkeleton::OverloadState* OverloadStateOf(const void* host) const;
+			VpSkeleton::OverloadArbiter* OverloadArbiterOf(const void* host) const;
+			void SetTdFullTier(const void* host, uint8_t fullTier);
+			std::string OverloadFillNoticeOf(const void* host) const;
 			// Dimensions of the current lane graph (0 x 0 without one).
 			VpSkeleton::Dims DimsOf(const void* host) const;
 			bool WorkersRunning(const void* host) const;

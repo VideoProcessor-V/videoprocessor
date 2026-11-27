@@ -966,6 +966,12 @@ namespace FallbackCatalog
 	{
 		return note.empty() ? Released("skeleton_admission") : Engaged("skeleton_admission", note);
 	}
+	// W4-1 / AG-code (IC-2 R7, OD:612): the ONE OverloadArbiter stepped down optional fill, TD tier, or de-judder extras.
+	inline Decision SkeletonOverload(bool engaged, const std::string& line)
+	{
+		return !engaged || line.empty() ? Released("skeleton_overload")
+		                                : Engaged("skeleton_overload", line);
+	}
 	// The GPU products' private working memory (tap ring, grain-split working textures: not shed by the governor) does not
 	// fit in the free video memory: the GPU products are not made at all (the consumers keep their own computation).
 	inline Decision SkeletonGpuMemory(const std::string& why)
