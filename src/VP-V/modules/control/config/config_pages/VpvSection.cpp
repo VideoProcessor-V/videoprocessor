@@ -1232,6 +1232,25 @@ namespace Vpv
 						: sv == "living_lit" ? QStringLiteral("Living Room (Lit)")
 						: sv == "auto" ? QStringLiteral("Auto (Light Sensor)") : Q(v);
 				}
+				else if (std::string(toggle.key) == "upscale_route")
+				{
+					const std::string sv(v);
+					shown = sv == "off" ? QStringLiteral("Off")
+						: sv == "rebased_only" ? QStringLiteral("Rebased frames only")
+						: sv == "always_4k" ? QStringLiteral("Always (when target exceeds input)") : Q(v);
+				}
+				else if (std::string(toggle.key) == "upscale_sharp" || std::string(toggle.key) == "upscale_safe")
+				{
+					const std::string sv(v);
+					shown = sv == "lanczos3" ? QStringLiteral("Lanczos 3")
+						: sv == "ewa_lanczossharp" ? QStringLiteral("EWA Lanczos Sharp")
+						: sv == "catmull_rom" ? QStringLiteral("Catmull-Rom")
+						: sv == "lanczos2" ? QStringLiteral("Lanczos 2")
+						: sv == "lanczos4" ? QStringLiteral("Lanczos 4")
+						: sv == "bicubic" ? QStringLiteral("Bicubic")
+						: sv == "hermite" ? QStringLiteral("Hermite")
+						: sv == "bilinear" ? QStringLiteral("Bilinear") : Q(v);
+				}
 				combo->addItem(shown, Q(v));
 			}
 			const SlotInfo* slot = table.Slot(toggle.slot);
