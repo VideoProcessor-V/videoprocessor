@@ -155,27 +155,15 @@ void LibplaceboVideoRenderer::Impl::ConfigureIntentMotion()
 	Vpv::IntentMotion::Configure(vpv.motion.intent, activeSettings, contentIntent.get(), dvStage.AppearanceDecision().active);
 }
 
-double LibplaceboVideoRenderer::Impl::EaseBlackShare(double measured, bool haveMeasurement)
-{
-	return Vpv::IntentMotion::EaseBlackShare(vpv.motion.intent, activeSettings.intentEaseSeconds, measured, haveMeasurement);
-}
+double LibplaceboVideoRenderer::Impl::EaseBlackShare(double measured, bool haveMeasurement) { return Vpv::IntentMotion::EaseBlackShare(vpv.motion.intent, activeSettings.intentEaseSeconds, measured, haveMeasurement); }
+double LibplaceboVideoRenderer::Impl::IntentFrameBlackNits(uint64_t sourceSequence, bool inputIsSdr, const pl_frame& image) { const double renderBlackNits = IntentTargetBlackNits(sourceSequence); UpdateAmbientSdrLift(renderBlackNits, inputIsSdr, image); return renderBlackNits; }
+void LibplaceboVideoRenderer::Impl::UpdateAmbientSdrLift(double renderBlackNits, bool inputIsSdr, const pl_frame& image) { Vpv::LedSdrLift::UpdateAmbientSdrLift(vpv.led.sdrLift, sdrBlackNits, sdrTargetNits, renderBlackNits, inputIsSdr, image.color.transfer); }
+double LibplaceboVideoRenderer::Impl::LedDisplayGamma(enum pl_color_transfer transfer) { return Vpv::LedSdrLift::DisplayGamma(transfer); }
 
-double LibplaceboVideoRenderer::Impl::IntentFrameBlackNits(uint64_t sourceSequence, bool inputIsSdr, const pl_frame& image)
-{
-	const double renderBlackNits = IntentTargetBlackNits(sourceSequence);
-	UpdateAmbientSdrLift(renderBlackNits, inputIsSdr, image);
-	return renderBlackNits;
-}
-
-void LibplaceboVideoRenderer::Impl::UpdateAmbientSdrLift(double renderBlackNits, bool inputIsSdr, const pl_frame& image)
-{
-	Vpv::LedSdrLift::UpdateAmbientSdrLift(vpv.led.sdrLift, sdrBlackNits, sdrTargetNits, renderBlackNits, inputIsSdr, image.color.transfer);
-}
-
-double LibplaceboVideoRenderer::Impl::LedDisplayGamma(enum pl_color_transfer transfer)
-{
-	return Vpv::LedSdrLift::DisplayGamma(transfer);
-}
+void Vpv::HostAccess::BeforeReset(LibplaceboVideoRenderer& r) { if (r.m_impl) { RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, r.m_impl.get()); r.m_impl->motionLastStateReset.store(true, std::memory_order_release); r.m_impl->vpv.sourceAnalysis.sourceMonitor.Discontinuity("resync or source change"); } r.m_pulldownResetRequested.store(true, std::memory_order_release); }
+void Vpv::HostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r) { if (r.m_impl) { RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, r.m_impl.get()); r.m_impl->vpv.sourceAnalysis.sourceMonitor.Discontinuity("live queue reset (seek or skip)"); } r.m_pulldownResetRequested.store(true, std::memory_order_release); }
+void Vpv::HostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r) { if (r.m_impl) RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::DisplayChange, r.m_impl.get()); }
+bool Vpv::HostAccess::IsRebaseWarmupPending(const LibplaceboVideoRenderer& r) { return r.m_impl && r.m_impl->rebaseWarmup.Pending(); }
 
 template<class HostImpl>
 bool Vpv::HostAccess::PresentDejudderExtras(HostImpl& i, const Vpv::Dejudder::ExtrasFrame& f)

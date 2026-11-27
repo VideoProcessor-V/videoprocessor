@@ -153,7 +153,6 @@
 #include <QueuedFrameStatistics.h>
 #include <ContentIntentObserver.h>
 #include <IntentInterpreterObserver.h>
-#include <VP-V/abi/RendererAbiBridge.h> // VPV-HOOK
 #include <IntentInterpreterSupport.h>
 #include <AmbientAdaptation.h>
 #include <BlackIntent.h>
@@ -10598,7 +10597,6 @@ struct LibplaceboVideoRenderer::Impl
 	{
 		status.Empty();
 		if (nlsPreparationPending.load(std::memory_order_acquire) ||
-            rebaseWarmup.Pending() || // VPV-HOOK
             subtitlePipelinePreparationPending.load(std::memory_order_acquire)) {
 			status = TEXT("Preparing shaders...");
 			return true;
@@ -23010,7 +23008,6 @@ LibplaceboVideoRenderer::LibplaceboVideoRenderer(
 	m_frameQueueDesiredDepth(AlphaQueuePolicy::NormalizeDesiredDepth(frameQueueMaxSize)),
 	m_frameQueueMaxSize(AlphaQueuePolicy::HardCapacity(frameQueueMaxSize))
 {
-	m_abiBridge = Vpv::MakeRendererAbiBridge(*this); // VPV-HOOK
 	{
 		std::lock_guard<std::mutex> guard(g_runtimeDisplayRuleMutex);
 		m_manualDisplayRule = g_runtimeManualDisplayRule;
@@ -23031,7 +23028,6 @@ LibplaceboVideoRenderer::LibplaceboVideoRenderer(
 
 LibplaceboVideoRenderer::~LibplaceboVideoRenderer()
 {
-	m_abiBridge.reset(); // VPV-HOOK
 	if (m_stopWorker.joinable())
 		m_stopWorker.join();
 	{
@@ -23049,13 +23045,11 @@ LibplaceboVideoRenderer::~LibplaceboVideoRenderer()
 	// VP Renderer filter (2026-10-17): in the filter process the running LED drive is parked
 	// for the next graph (DynamicDriveHost::ParkForHoldover).
 	m_dynamicDrive.ParkForHoldover(DynamicDriveContext());
-	m_ingressGate.CloseAndDrain();   // P10-8   // VPV-HOOK
 	m_impl.reset();
 }
 
 bool LibplaceboVideoRenderer::OnVideoState(VideoStateComPtr& videoState)
 {
-	const Vpv::Ingress::CallbackGate::Use ingressUse(m_ingressGate); if (!ingressUse) return false;   // P10-8: capture thread too (slice 4 F1)   // VPV-HOOK
 	if (!videoState)
 		throw std::runtime_error("null video state is invalid");
 
@@ -23208,7 +23202,6 @@ using VpDiagnostics::RecordRendererFrame;
 void LibplaceboVideoRenderer::OnVideoFrame(VideoFrame& videoFrame)
 {
 	const int64_t callbackQpc = PerformanceCounterNow();
-	const Vpv::Ingress::CallbackGate::Use ingressUse(m_ingressGate); if (!ingressUse) return;   // P10-8: the Impl outlives this callback   // VPV-HOOK
 	if (m_state.load(std::memory_order_acquire) != RendererState::RENDERSTATE_RENDERING)
 		return;
 	// Automatic calibration: patches replace video; frames are not queued.
@@ -23640,10 +23633,7 @@ void LibplaceboVideoRenderer::Build()
 	// D3D11 device/swapchain creation and persistent cache loading can enter the
 	// driver for seconds. Build only captures an immutable construction request;
 	// RenderLoop performs the actual initialization on its own thread.
-	std::unique_ptr<Impl> builtImpl(new Impl());   // P10-8: built first, so a throw leaves the gate open   // VPV-HOOK
-	m_ingressGate.CloseAndDrain();   // P10-8: the old Impl (if any) has no callback inside   // VPV-HOOK
-	m_impl.swap(builtImpl); builtImpl.reset();   // VPV-HOOK
-	m_ingressGate.Open();   // VPV-HOOK
+	m_impl.reset(new Impl());
 	m_impl->diagRendererGeneration = m_callbackGeneration;   // report-a-problem rows
 	DiagnosticHistory::Global().RecordDecision("renderer-build", "renderer constructed",
 		static_cast<int64_t>(m_callbackGeneration));
@@ -24287,8 +24277,6 @@ void LibplaceboVideoRenderer::Retire() noexcept
 		m_retirementSucceeded.store(
 			externalStateRestored, std::memory_order_release);
 		if (externalStateRestored)
-			m_ingressGate.CloseAndDrain();   // P10-8: no capture / file callback still inside   // VPV-HOOK
-		if (externalStateRestored)
 			m_impl.reset();
 		m_hasPresentedLiveFrame.store(false, std::memory_order_release);
 		DebugLog::Log(
@@ -24326,7 +24314,6 @@ bool LibplaceboVideoRenderer::FinalizeRetirementForShutdown() noexcept
 		// renderer-local resources are gone and external retry ownership has been
 		// explicitly abandoned for process shutdown. Any transient shared_ptr
 		// released later has a nonblocking renderer destructor.
-		m_ingressGate.CloseAndDrain();   // P10-8   // VPV-HOOK
 		m_impl.reset();
 		return true;
 	}
@@ -24380,12 +24367,7 @@ void LibplaceboVideoRenderer::Reset()
 		// opening the new generation, so its first admitted frame cannot present
 		// with geometry from the discarded generation.
 		m_impl->RequestPresentationStateReset();
-		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, m_impl.get()); // VPV-HOOK: motion invalidation (resync)
-		m_impl->motionLastStateReset.store(true, std::memory_order_release);
-		// Stage 12: a resync or source change - the resolution evidence belongs to what came before.
-		m_impl->vpv.sourceAnalysis.sourceMonitor.Discontinuity("resync or source change");
 	}
-	m_pulldownResetRequested.store(true, std::memory_order_release);
 	BeginQueueGeneration("renderer reset");
 	if (m_impl)
 	{
@@ -24422,13 +24404,7 @@ void LibplaceboVideoRenderer::ResetLiveQueue()
 	if (m_impl)
 	{
 		m_impl->RequestPresentationStateReset(QueueNativeResetKind::QUEUE_ONLY);
-		// The discarded frames break the sequence: no pair or history across it.
-		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, m_impl.get()); // VPV-HOOK: motion invalidation
-		// The last frame's video state is kept: QueueReset does not release, so a format
-		// change across this reset still releases (SourceFormatChange).
-		m_impl->vpv.sourceAnalysis.sourceMonitor.Discontinuity("live queue reset (seek or skip)");
 	}
-	m_pulldownResetRequested.store(true, std::memory_order_release);
 	BeginQueueGeneration("live queue reset");
 	m_sceneDetectorGeneration.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -24650,7 +24626,6 @@ void LibplaceboVideoRenderer::OnDisplayChange()
 	if (m_impl)
     {
         m_impl->displayRefreshRate.InvalidateOutputRaster();
-		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::DisplayChange, m_impl.get()); // VPV-HOOK
 		m_impl->RenegotiateOutput();
         m_impl->Resize(m_videoHwnd);
     }
@@ -25249,8 +25224,6 @@ bool LibplaceboVideoRenderer::GetPresentationTargetTiming(
 	return m_presentationTargetTimingKnown.load(std::memory_order_acquire);
 }
 
-void* LibplaceboVideoRenderer::QueryExtension(const char* iid) // VPV-HOOK
-{ return m_abiBridge ? m_abiBridge->Query(iid) : nullptr; } // VPV-HOOK
 bool LibplaceboVideoRenderer::InvokeModuleCommand(const char* module, const char* command, CString& reply) // VPV-HOOK
 { std::string text; const bool handled = RendererExtension::CommandFor(m_impl.get(), module, command, text); reply = CString(text.c_str()); return handled; } // VPV-HOOK
 

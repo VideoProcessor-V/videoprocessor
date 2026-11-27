@@ -9,7 +9,7 @@
 #include <vprenderer/LibplaceboVideoRenderer.h>
 #include <VpBuildIdentity.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
-#include <VP-V/abi/RendererAbiBridge.h> // VPV-HOOK
+#include <VP-V/modules/control/renderer/VpvRenderer.h> // VPV-HOOK
 
 #include <type_traits>
 
@@ -79,25 +79,16 @@ VideoProcessorLibplaceboCreateRenderer(
 	try
 	{
 		DebugLog::SetExternalSink(logSink);
-		if (!Vpv::AttachedForCreate()) return nullptr; // VPV-HOOK
-		DebugLog::Log("VP build identity: module=renderer commit=%ls branch=%ls dirty=%d build=%ls build_id=%s",
-			VERSION_URL, VERSION_BRANCH, VERSION_DIRTY ? 1 : 0, VERSION_DESCRIBE, VpBuildIdentity::Id());
-		ConfigFile::SetRendererConfigurationPath(
-			rendererConfigPath ? rendererConfigPath : "");
-		if (!callback)
-		{
-			DebugLog::Log("libplacebo plugin factory rejected a null renderer callback");
-			return nullptr;
-		}
-
-		return new LibplaceboVideoRenderer(
-			*callback,
+		return Vpv::CreateRenderer( // VPV-HOOK
+			callback,
 			rendererGeneration,
 			videoHwnd,
 			timingClock,
 			useFrameQueue,
 			frameQueueMaxSize,
-			videoConversionOverride);
+			videoConversionOverride,
+			rendererConfigPath,
+			VERSION_URL, VERSION_BRANCH, VERSION_DIRTY ? 1 : 0, VERSION_DESCRIBE, VpBuildIdentity::Id());
 	}
 	catch (const std::exception& e)
 	{
