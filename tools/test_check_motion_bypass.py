@@ -111,9 +111,52 @@ class CheckMotionBypassTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("over the allowed ceiling", out)
 
+    def test_red_second_nvof_session_inside_motion_fails(self):
+        # S10J B-1: blanket motion/ exemption for NVOF session creation is lifted; a planted session fails.
+        cases = {
+            "src/VP-V/modules/motion/estimation/global_model/Rogue.cpp":
+                "auto s = std::make_unique<NvOpticalFlow::Engine>();\n",
+            "src/VP-V/modules/motion/estimation/RogueNew.cpp":
+                "auto* s = new NvOpticalFlow::HintedEngine();\n",
+            "src/VP-V/modules/motion/estimation/RogueVal.cpp":
+                "NvOpticalFlow::Engine localEngine;\n",
+            "src/VP-V/modules/motion/estimation/RogueApi.cpp":
+                "NvOFAPICreateInstanceD3D11(NV_OF_API_VERSION, &api);\n",
+        }
+        for rel, text in cases.items():
+            with self.subTest(rel=rel):
+                with tempfile.TemporaryDirectory() as td:
+                    _w(td, rel, text)
+                    rc, out = _run(td)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("NEW nvof_session", out)
+
+        # Ceiling enforcement on allowed in-motion session owners (MotionAheadProducer.cpp = 1, LongPairService.cpp = 1).
+        for entry in cmb.MOTION_NVOF_ALLOW[:2]:
+            with self.subTest(file=entry["file"]):
+                with tempfile.TemporaryDirectory() as td:
+                    ctor = "HintedEngine" if "LongPairService" in entry["file"] else "Engine"
+                    lines = "\n".join(
+                        "auto e%d = std::make_unique<NvOpticalFlow::%s>();" % (i, ctor)
+                        for i in range(entry["max_hits"] + 1)
+                    ) + "\n"
+                    _w(td, entry["file"], lines)
+                    rc, out = _run(td)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("over the allowed ceiling", out)
+
+        # Negative control: non-construction references inside motion/ (static constants, pointer decls, comments) still pass.
+        _w(self.root, "src/VP-V/modules/motion/estimation/Ref.h",
+           "std::unique_ptr<NvOpticalFlow::Engine> ptr;\n"
+           "constexpr int g = NvOpticalFlow::Engine::Grid;\n"
+           "// std::make_unique<NvOpticalFlow::Engine>()\n")
+        rc, out = _run(self.root)
+        self.assertEqual(rc, 0, out)
+
     def test_allow_list_entries_are_documented_and_the_not_motion_rows_never_hit(self):
-        self.assertEqual(len(cmb.ALLOW), 1)
-        for e in cmb.ALLOW:
+        self.assertEqual(len(cmb.ALLOW), 2)
+        self.assertEqual(len(cmb.MOTION_NVOF_ALLOW), 4)
+        for e in cmb.ALLOW + cmb.MOTION_NVOF_ALLOW:
             for key in ("file", "patterns", "max_hits", "row", "reason"):
                 self.assertTrue(e.get(key), (e, key))
             self.assertTrue(os.path.isfile(os.path.join(ROOT, *e["file"].split("/"))), e["file"])

@@ -30,6 +30,9 @@ import sys
 SCAN_ROOTS = ["src", "shaders"]
 SKIP_DIRS = {"tests", "VideoProcessor-Test", "3rdparty", "x64", "fixtures", ".git", "Debug", "Release"}
 EXTS = (".h", ".hpp", ".cpp", ".cc", ".cxx", ".inl", ".glsl", ".hlsl", ".comp", ".frag", ".fx")
+# SAD / phase remain exempt inside src/VP-V/modules/motion/ (matcher / fallback owner folder);
+# S10J B-1 (doc 91:21 / doc 91 G): NVOF session construction is NO LONGER blanket-exempt here
+# and is gated by the explicit per-file ceiling MOTION_NVOF_ALLOW below.
 EXEMPT_PREFIXES = ("src/VP-V/modules/motion/",)
 
 _F = re.IGNORECASE
@@ -43,6 +46,17 @@ PATTERNS = [
     ("phase", re.compile(r"PhaseCorrelat\w*|cross[ _-]?power\w*|cross[ _-]?spectrum\w*", _F)),
 ]
 
+# S10J B-1: NVOF session construction pattern enforced INSIDE src/VP-V/modules/motion/.
+NVOF_SESSION_PATTERN = (
+    "nvof_session",
+    re.compile(
+        r"NvOFAPICreateInstance|\bNvOFInit\b|"
+        r"new\s+(NvOpticalFlow::)?(Hinted)?Engine\b|"
+        r"make_(unique|shared)\s*<\s*(NvOpticalFlow::)?(Hinted)?Engine\b|"
+        r"\bNvOpticalFlow::(Hinted)?Engine\s+\w+\s*[;({]"
+    ),
+)
+
 # file -> entry. patterns: pattern ids the file may hit; max_hits: ceiling over those patterns.
 ALLOW = [
     {"file": "src/VideoProcessor-Lib/ContentClassifier.h", "patterns": ["sad"], "max_hits": 4, "row": 1,
@@ -52,6 +66,18 @@ ALLOW = [
     {"file": "src/VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.cpp", "patterns": ["sad"], "max_hits": 1, "row": 2,
      "reason": "U7 v5 coarse 24x24 grid affine fade residual EvalIntShiftEFade across +-2 cells on P4 source stats before "
                "motion estimation runs; evaluates affine-fitted fade error eFade, not pixel/block motion estimation."},
+]
+
+# S10J B-1: explicit per-file NVOF session construction ceiling inside src/VP-V/modules/motion/ (rule 21 / doc 91 G).
+MOTION_NVOF_ALLOW = [
+    {"file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-1",
+     "reason": "THE sole production NVOF session (MotionAhead::Producer, doc 91:21 one motion source); ceiling 1 prevents a second session."},
+    {"file": "src/VP-V/modules/motion/estimation/longpair/LongPairService.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-2",
+     "reason": "Unwired long-pair service HintedEngine construction; tracked against doc 91 G (one NVOF session) pending TD consolidation."},
+    {"file": "src/VP-V/modules/motion/estimation/NvOpticalFlow.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-3",
+     "reason": "NvOpticalFlow::Engine runtime DLL loader (NvOFAPICreateInstanceD3D11) implementing the one production NVOF wrapper."},
+    {"file": "src/VP-V/modules/motion/estimation/longpair/NvOpticalFlowHinted.cpp", "patterns": ["nvof_session"], "max_hits": 1, "row": "S10J-B1-4",
+     "reason": "NvOpticalFlow::HintedEngine runtime DLL loader (NvOFAPICreateInstanceD3D11); unwired, tracked against doc 91 G."},
 ]
 
 
@@ -85,7 +111,7 @@ def _strip_comments(text, glsl_like):
     return "".join(out)
 
 
-def iter_files(root):
+def iter_files(root, include_motion=False):
     for scan in SCAN_ROOTS:
         base = os.path.join(root, scan)
         for dp, dn, fn in os.walk(base):
@@ -95,29 +121,32 @@ def iter_files(root):
                     continue
                 full = os.path.join(dp, f)
                 rel = os.path.relpath(full, root).replace(os.sep, "/")
-                if rel.startswith(EXEMPT_PREFIXES):
+                if not include_motion and rel.startswith(EXEMPT_PREFIXES):
                     continue
                 yield rel, full
 
 
 def scan(root):
     hits = []
-    for rel, full in iter_files(root):
+    for rel, full in iter_files(root, include_motion=True):
         try:
             with open(full, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
         except OSError:
             continue
+        in_motion = rel.startswith(EXEMPT_PREFIXES)
+        active_patterns = [NVOF_SESSION_PATTERN] if in_motion else PATTERNS
         for lineno, line in enumerate(_strip_comments(text, True).splitlines(), 1):
-            for pid, rx in PATTERNS:
+            for pid, rx in active_patterns:
                 if rx.search(line):
                     hits.append({"file": rel, "line": lineno, "pattern": pid, "text": line.strip()[:140]})
     return hits
 
 
 def evaluate(hits):
-    by_file = {e["file"]: e for e in ALLOW}
-    used = {e["file"]: 0 for e in ALLOW}
+    all_allow = ALLOW + MOTION_NVOF_ALLOW
+    by_file = {e["file"]: e for e in all_allow}
+    used = {e["file"]: 0 for e in all_allow}
     new = []
     for h in hits:
         e = by_file.get(h["file"])
@@ -132,24 +161,25 @@ def evaluate(hits):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Fail on a new private motion estimation outside src/VP-V/modules/motion/.")
+    ap = argparse.ArgumentParser(description="Fail on a new private motion estimation (outside motion/) or extra NVOF session (inside motion/).")
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     hits = scan(args.root)
     new, used, stale = evaluate(hits)
+    total_allow = len(ALLOW) + len(MOTION_NVOF_ALLOW)
     if args.json:
-        print(json.dumps({"hits": len(hits), "allow_list_entries": len(ALLOW), "allowed": sum(used.values()) - sum(1 for h in new if h.get("over_ceiling")),
+        print(json.dumps({"hits": len(hits), "allow_list_entries": total_allow, "allowed": sum(used.values()) - sum(1 for h in new if h.get("over_ceiling")),
                           "new": new, "stale_entries": stale}, indent=2))
     else:
-        print("motion bypass: %d hit(s), %d allow-list entries, %d new" % (len(hits), len(ALLOW), len(new)))
+        print("motion bypass: %d hit(s), %d allow-list entries, %d new" % (len(hits), total_allow, len(new)))
         for f in stale:
             print("  stale allow-list entry (no hit any more, may be deleted): " + f)
         for h in new:
             print("  NEW %s %s:%d %s%s" % (h["pattern"], h["file"], h["line"], h["text"],
                                            "  (over the allowed ceiling)" if h.get("over_ceiling") else ""))
         if new:
-            print("FAIL: a private motion estimation outside src/VP-V/modules/motion/ (rule 21): consume the shared views "
+            print("FAIL: private motion estimation or extra NVOF session detected (rule 21 / S10J B-1): consume the shared views "
                   "(P2/P3, FrameAnalysisStore motion record), or ask the coordinator for an allow-list entry with a reason.")
     return 1 if new else 0
 
