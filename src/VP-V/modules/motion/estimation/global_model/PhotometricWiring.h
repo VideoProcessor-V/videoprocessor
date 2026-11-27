@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include "PhotometricRefine.h"
 
@@ -55,7 +56,15 @@ namespace CameraModel
 	// The planes must stay valid for the whole Fit() call (the caller owns them).
 	struct PhotometricInput
 	{
+		// Optional alternate refiner (CE-R3-GPU-FORM: PhotometricRefinerGpu driven on the single CameraFitWorker thread).
+		// Returns true when `out` holds a completed algorithm result; returns false on any GPU-side failure (after recording
+		// visible failure counters) so ApplyPhotometric runs the CPU reference fallback.
+		using RefineHook = std::function<bool(const Params&, const LumaPairView&, const Rect&, const InlierMask&, RefineResult&)>;
+
 		LumaPairView luma;
+		uint64_t fromSeq = 0;                        // pairFrom sequence id (GEM-142 1-plane GPU upload cache)
+		uint64_t toSeq = 0;                          // pairTo sequence id
+		RefineHook refineHook;                       // empty = CPU reference directly
 		PhotometricOutcome outcome = PhotometricOutcome::NotAttempted;
 		RefineResult result;                         // the refine's own answer (status, correctionPx, residuals) when attempted
 	};

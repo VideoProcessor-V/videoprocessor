@@ -149,6 +149,7 @@ namespace CameraLink
 		env.fieldOnTimeSource = ahead ? m_fieldOnTimeSource : VpSkeleton::LaneLeaseSource();
 		env.p2Epoch = ahead ? m_p2Epoch : std::function<uint64_t()>();
 		env.aheadGlobal = ahead ? m_aheadGlobal : std::function<void(AheadCopy&)>();
+		env.gpuPhotometric = !m_settings.deterministic;   // CE-R3-GPU-FORM: lazy GPU R3 on worker thread only when camera is active
 		env.onResult = [this](const CameraFitJob& j, const CameraFitResult& r, PublishOutcome o) { OnResult(j, r, o); };
 		m_worker.reset(new CameraFitWorker(*m_producer, env));
 		if (!m_settings.deterministic)

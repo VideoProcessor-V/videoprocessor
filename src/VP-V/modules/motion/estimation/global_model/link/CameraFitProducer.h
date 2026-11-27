@@ -80,7 +80,7 @@ namespace CameraLink
 		uint64_t TimingGen() const { return m_timingGen.load(std::memory_order_acquire); }
 
 		// ---- the ONE fitting thread ----
-		CameraFitResult Fit(const CameraFitJob& job);
+		CameraFitResult Fit(const CameraFitJob& job, const CameraModel::PhotometricInput::RefineHook* refineHook = nullptr);
 		const PairTiming& Timing() const { return m_timing; }
 		// A hash of the fit history (params + confidence + reason of every fitted record, in order): equal runs, equal hash.
 		uint64_t HistoryHash() const { return m_hash; }
