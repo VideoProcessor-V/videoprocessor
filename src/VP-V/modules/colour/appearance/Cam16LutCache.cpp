@@ -282,13 +282,16 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
                         bad = true;
         if (!bad) {
             float tol = (idx.x == idx.y && idx.y == idx.z) ? (0.20 / 1023.0) : (0.25 / 1023.0);
-            vec3 probes[4] = vec3[4](
+            vec3 probes[7] = vec3[7](
                 vec3(0.5, 0.5, 0.5),
                 vec3(0.75, 0.25, 0.25),
                 vec3(0.25, 0.75, 0.25),
-                vec3(0.25, 0.25, 0.75)
+                vec3(0.25, 0.25, 0.75),
+                vec3(0.5, 0.0, 0.0),
+                vec3(0.0, 0.5, 0.0),
+                vec3(0.0, 0.0, 0.5)
             );
-            for (int k = 0; k < 4; ++k) {
+            for (int k = 0; k < 7; ++k) {
                 vec3 f = probes[k];
                 bool pOor = false;
                 vec3 truth = ap_eval_core((vec3(idx) + f) / 32.0, pOor);
