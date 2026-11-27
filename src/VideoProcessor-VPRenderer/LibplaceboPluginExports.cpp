@@ -79,16 +79,7 @@ VideoProcessorLibplaceboCreateRenderer(
 	try
 	{
 		DebugLog::SetExternalSink(logSink);
-		return Vpv::CreateRenderer( // VPV-HOOK
-			callback,
-			rendererGeneration,
-			videoHwnd,
-			timingClock,
-			useFrameQueue,
-			frameQueueMaxSize,
-			videoConversionOverride,
-			rendererConfigPath,
-			VERSION_URL, VERSION_BRANCH, VERSION_DIRTY ? 1 : 0, VERSION_DESCRIBE, VpBuildIdentity::Id());
+		return Vpv::CreateRenderer(callback, rendererGeneration, videoHwnd, timingClock, useFrameQueue, frameQueueMaxSize, videoConversionOverride, rendererConfigPath, VERSION_URL, VERSION_BRANCH, VERSION_DIRTY ? 1 : 0, VERSION_DESCRIBE, VpBuildIdentity::Id()); // VPV-HOOK
 	}
 	catch (const std::exception& e)
 	{

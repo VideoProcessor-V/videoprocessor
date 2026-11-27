@@ -1158,11 +1158,11 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		if (++failures >= 5)
 			throw std::runtime_error(message);
 	};
-	RecoverableFaultTracker faults;
+	RecoverableFaultTracker recovery;
 	const auto unsupportedSignal = [&](const char* reason)
 	{
         flushRgb24(false);
-		if (haveState && !faults.validPending)
+		if (haveState && !recovery.validPending)
 			PublishInvalidVideoState(captureRunToken);
 		if (capturing)
 		{
@@ -1183,7 +1183,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 	{
 		if (!RecoverFaults())
 			throw std::runtime_error(std::string(reason) + "; capture stopped. Restart required");
-		if (haveState && !faults.validPending)
+		if (haveState && !recovery.validPending)
 			PublishInvalidVideoState(captureRunToken);
 		if (capturing)
 		{
@@ -1193,7 +1193,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		flushRgb24(false);
 		buffers.clear();
 		haveState = false;
-		faults.RecordFault(reason, m_recoverableBackoffOverrideMs);
+		recovery.RecordFault(reason, m_recoverableBackoffOverrideMs);
 		if (lastUnsupportedReason != reason)
 		{
 			lastUnsupportedReason = reason;
@@ -1214,8 +1214,8 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
         flushRgb24(false);
         const bool hadState = haveState;
         haveState = false;
-        if (hadState && !faults.validPending) PublishInvalidVideoState(captureRunToken);
-        faults.validPending = true;
+        if (hadState && !recovery.validPending) PublishInvalidVideoState(captureRunToken);
+        recovery.validPending = true;
         buffers.clear();
         healthySince = {};
         stallAttempts = (std::min)(stallAttempts + 1, 3u);
@@ -1340,7 +1340,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 			MWCAP_NOTIFY_HDMI_INFOFRAME_AVI)) != 0;
 
 		bool captureReconfigured = false;
-		if (faults.ShouldHoldOff(haveState, realSignalChange))
+		if (recovery.ShouldHoldOff(haveState, realSignalChange))
 			continue;
 		if (formatEvent || !haveState)
 		{
@@ -1359,7 +1359,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				continue;
 			}
 			signalFailures = 0;
-			faults.OnSignalLockRead(signal.locked);
+			recovery.OnSignalLockRead(signal.locked);
             // While the SDK override is active, its status range can describe
             // our interpretation rather than the wire. Never guess SDR levels.
             if (rgbTunnelRange.Active() && requestedRaw && !signal.wireRgbRangeKnown)
@@ -1390,7 +1390,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 
 			if (!signal.locked)
 			{
-				if (haveState && !faults.validPending)
+				if (haveState && !recovery.validPending)
 				{
 					VideoStateComPtr invalidState = new VideoState();
 					invalidState->valid = false;
@@ -1423,7 +1423,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 					m_sdkInstance->Api().MWStopVideoCapture(channel);
 					capturing = false;
 				}
-				if (haveState && !faults.validPending) PublishInvalidVideoState(captureRunToken);
+				if (haveState && !recovery.validPending) PublishInvalidVideoState(captureRunToken);
 				buffers.clear();
 				if (signal.rawRgbTunnel) rgbTunnelRange.Enable();
 				else if (!rgbTunnelRange.Restore())
@@ -1560,7 +1560,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
                 if (recoveringStall) DebugLog::Log("Magewell capture recovery: restarted; awaiting fresh frames");
                 recoveringStall = false;
 
-				if (!faults.validPending)
+				if (!recovery.validPending)
 				{
 					if (!PublishVideoState(current, encoding, captureRunToken))
 						continue;
@@ -1570,7 +1570,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				lastFrameNotification = std::chrono::steady_clock::now();
 			}
 
-			if (haveState && faults.ConsumeBudgetStarvation())
+			if (haveState && recovery.ConsumeBudgetStarvation())
 			{
 				recoverableFault("Magewell capture memory budget exhausted; renderer holds every buffer");
 				continue;
@@ -1628,14 +1628,14 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		}
 
 		if (buffer)
-			faults.budgetStarving = false;
+			recovery.budgetStarving = false;
 		else
 		{
 			std::shared_ptr<MagewellCaptureBuffer> grown;
 			try { grown = std::make_shared<MagewellCaptureBuffer>(frameSize, m_memoryBudget); }
 			catch (const std::exception& exception)
 			{
-				const auto action = faults.OnBudgetGrowException(exception.what(), buffers.size());
+				const auto action = recovery.OnBudgetGrowException(exception.what(), buffers.size());
 				if (action == RecoverableFaultTracker::BudgetGrowAction::Rethrow)
 					throw;
 				if (action == RecoverableFaultTracker::BudgetGrowAction::TriggerFault)
@@ -1646,7 +1646,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				++m_missedVideoFrameCount;
 				continue;
 			}
-			faults.budgetStarving = false;
+			recovery.budgetStarving = false;
 			buffers.push_back(std::move(grown));
 			buffer = buffers.back().get();
 			bufferIndex = 0;
@@ -1757,7 +1757,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
         }
         if(current.interlaced && frameInfo.bInterlaced && !frameInfo.bSegmentedFrame) {
             const auto order=frameInfo.bTopFieldFirst?DisplayMode::FieldOrder::TopFirst:DisplayMode::FieldOrder::BottomFirst;
-            if(current.fieldOrder!=order){current.fieldOrder=order;if(!faults.validPending&&!PublishVideoState(current,encoding,captureRunToken))continue;}
+            if(current.fieldOrder!=order){current.fieldOrder=order;if(!recovery.validPending&&!PublishVideoState(current,encoding,captureRunToken))continue;}
         }
 
 		// Convert the card's P210 into the v210 the renderer expects. Done
@@ -1801,11 +1801,11 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		}
 
 
-		if (faults.validPending)
+		if (recovery.validPending)
 		{
 			if (!PublishVideoState(current, encoding, captureRunToken))
 				continue;
-			faults.MarkRecovered();
+			recovery.MarkRecovered();
 			lastUnsupportedReason.clear();
 		}
         const uint64_t missed = CaptureMissedInputFrames(lastDeliveredTicks,
@@ -1814,7 +1814,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
         if (missed) m_missedVideoFrameCount.fetch_add(missed, std::memory_order_relaxed);
         lastDeliveredTicks = rawCaptureTicks;
 		const uint64_t counter = ++m_capturedVideoFrameCount;
-		faults.recoverableFaults = 0;
+		recovery.recoverableFaults = 0;
 
 		VideoFrame videoFrame(
 			buffer->Data(),

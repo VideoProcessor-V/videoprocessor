@@ -153,13 +153,7 @@ namespace ConfigPageHost
 
 	inline void OnBillField(const QString& sectionPrefix, const QString& key, QWidget* widget, ConfigFormApi& api) noexcept
 	{
-		try
-		{
-			for (IConfigPageProvider* p : Detail::Registry())
-			{
-				try { p->OnBillField(sectionPrefix, key, widget, api); } catch (...) {}
-			}
-		}
+		try { for (IConfigPageProvider* p : Detail::Registry()) { try { p->OnBillField(sectionPrefix, key, widget, api); } catch (...) {} } }
 		catch (...) {}
 	}
 
@@ -167,13 +161,7 @@ namespace ConfigPageHost
 	inline bool MigrateOnLoad(ConfigFormApi& api) noexcept
 	{
 		bool changed = false;
-		try
-		{
-			for (IConfigPageProvider* p : Detail::Registry())
-			{
-				try { changed = p->MigrateOnLoad(api) || changed; } catch (...) {}
-			}
-		}
+		try { for (IConfigPageProvider* p : Detail::Registry()) { try { changed = p->MigrateOnLoad(api) || changed; } catch (...) {} } }
 		catch (...) {}
 		return changed;
 	}

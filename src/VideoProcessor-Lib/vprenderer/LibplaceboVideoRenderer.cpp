@@ -4993,7 +4993,7 @@ struct LibplaceboVideoRenderer::Impl
 	void DrainEntranceBeforeRender();   // VPV-HOOK P4-5: defined in VP-V/segments/EntranceHostMembers.inl
 	void PlanEntrance(pl_frame& renderImage, pl_frame& target, const pl_frame& image, uint64_t sourceSequence, double captureRateHz, double nominalSourceRateHz, const VideoState& state);   // VPV-HOOK P4 e: defined in VP-V/segments/EntrancePlanner.inl
 	void ResetEntrancePlan();   // VPV-HOOK P4 e: defined in VP-V/segments/EntrancePlanner.inl (the Original switch hands the planner outputs back to native)
-	EntranceSegment::HostAdapter<Impl> entranceHost{ *this };
+	EntranceSegment::HostAdapter<Impl> entranceHost{ *this };   // VPV-HOOK
 	EntranceSegment::Segment entrance{ entranceHost, EntranceBindings() };
 	using OwnedEntrance = EntranceSegment::OwnedEntrance;
 
@@ -5669,7 +5669,7 @@ struct LibplaceboVideoRenderer::Impl
 	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
 	void OrderFrameSlotHooks();   // VPV-HOOK P4-2: defined in VP-V/segments/CoreSegments.inl
 	void ReportRenderErrors();   // VPV-HOOK P4-4: defined in VP-V/segments/CoreSegments.inl
-	struct { SigmaDeltaVectors::NextVectorGuard nextVectorGuard; TemporalHistoryPolicy::Decision temporalEntrance; pl_render_errors renderErrors{}; bool extendedRangeRelabelled = false; } s3Frame;
+	struct { SigmaDeltaVectors::NextVectorGuard nextVectorGuard; TemporalHistoryPolicy::Decision temporalEntrance; pl_render_errors renderErrors{}; bool extendedRangeRelabelled = false; } s3Frame;   // VPV-HOOK
 	// WP-12: VP's calibration glue (output.calibration_lut VP stage, patterns, calibration getters).
 	CalibrationLutHost::Adapter calibrationHost;
 	std::vector<const pl_hook*> userFrameHooks;   // the S2 edge: the user's shaders this frame
@@ -9452,7 +9452,7 @@ struct LibplaceboVideoRenderer::Impl
 		deviceParams.max_frame_latency = settings.presentationQueueDepth;   // Bill's setting (owner decision 2); the delay budget reads it (PresentationOwner)
 		deviceParams.no_compute = settings.diagnosticDisableCompute;
 		nlsPreparationNoCompute = deviceParams.no_compute;
-		const auto testAdapterGuard = VpDiagnostics::ApplyDeviceParamsFromEnvironment(deviceParams); // VPV-HOOK
+		const auto testAdapterGuard = Vpv::HostAccess::ApplyDeviceParamsFromEnvironment(deviceParams); // VPV-HOOK
 		d3d11 = pl_d3d11_create(log, &deviceParams);
 		if (!d3d11)
 			throw std::runtime_error("Failed to create libplacebo D3D11 device");
@@ -13914,7 +13914,7 @@ struct LibplaceboVideoRenderer::Impl
 		dejudderExtrasSpentTime = false;
 		passTimerHook.BeginFrame();   // efficiency timers: 1 refresh in N timed (no waits)
 		passTimerHook.CpuBegin();
-		const auto presentPlan = RendererExtension::PlanPresentFor(this, pipelineSlots.OriginalPathway(), renderAheadPresenter);   // VPV-HOOK
+		const auto presentPlan = Vpv::HostAccess::PlanPresentFor(this, pipelineSlots.OriginalPathway(), renderAheadPresenter);   // VPV-HOOK
 		dejudderAheadPayload = aheadConvertedPayload;   // C for this frame's extras (estimate ahead)
 		dejudderAheadPayloadSequence = aheadConvertedPayload ? aheadSourceSequence : 0;
 		const int64_t renderLockedStartQpc = PerformanceCounterNow();
@@ -21246,7 +21246,7 @@ releaseDriftBaseRetention =
                 dejudderExtras.dejudderNlsRetrySequence = sourceSequence;
                 occlusionMaskHook.SetFrame(nullptr, renderImage.crop, linearFallbackCrop);
                 assembleOverlays();
-            }, [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) { return Vpv::HostAccess::DrawFrame(*this, source, destination, parameters, image, sourceSequence, nextSourceSequence, cadenceRepeat); });
+            }, [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) { return Vpv::HostAccess::DrawFrame(*this, source, destination, parameters, image, sourceSequence, nextSourceSequence, cadenceRepeat); });   // VPV-HOOK
         bool rendered = hookRender.rendered;
         repeatReuse.NoteRendered(repeatReuse.Key(), rendered && !hookRender.retried);   // WP-24 call 3 of 3
         s3Guard.Release();
@@ -23152,7 +23152,7 @@ void LibplaceboVideoRenderer::OnVideoFrame(VideoFrame& videoFrame)
 		return;
 	}
 
-	RendererExtension::IngressContext ingress; if (RendererExtension::DecideIngressFor(this, &videoFrame, &frameState, m_ingressGapBefore, m_ingressGapCause, m_ingressGapFrames, m_ingressArrivalQpc, ingress)) return;   // VPV-HOOK
+	RendererExtension::IngressContext ingress; if (Vpv::HostAccess::DecideIngressFor(this, &videoFrame, &frameState, m_ingressGapBefore, m_ingressGapCause, m_ingressGapFrames, m_ingressArrivalQpc, ingress)) return;   // VPV-HOOK
 
 	EnqueueFrame(videoFrame, frameState, enqueueGeneration, callbackQpc, ingress.arrivalQpc,
 		ingress.gapBefore, ingress.gapCause, ingress.gapFrames, ingress.filmHz, ingress.filmUpdate, nullptr);
@@ -27011,7 +27011,7 @@ void LibplaceboVideoRenderer::ConversionLoop()
 			if (!state || !m_impl->formatter)
 				throw std::runtime_error("formatter or frame state unavailable");
 			const auto started = SteadyClock::now();
-			if (RendererExtension::OnConvertedFrameFor(m_impl.get(), &frame, &state, &converted, this, &error)) { if (!error.empty()) throw std::runtime_error(error); }   // VPV-HOOK
+			if (Vpv::HostAccess::OnConvertedFrameFor(m_impl.get(), &frame, &state, &converted, this, &error)) {}   // VPV-HOOK
 			else
 			{
 			converted = AcquireConversionPayload();
@@ -28309,7 +28309,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                 // Stage B: VP's per-vsync timeline (exclusive with smooth motion, never in low
                 // latency): this frame's refreshes, each at its true phase between A and B.
                 std::vector<double> vpPhases;
-                m_impl->NoteTimelinePlanned(RendererExtension::PlanOutputsFor(m_impl.get(), sourceSequence, nextSourceSequence, frameGeneration, sourcePts, nextPts, frameFilmHz, captureRateHz, arrivalQpc, frame.IsSourceDiscontinuity(), currentFileFrame, queueDepthAfterDequeue, desiredQueueDepth, CurrentQueueHoldFraction(), m_queueTimingFixes.load(std::memory_order_relaxed), motionOutputs, vpPhases));   // VPV-HOOK
+                m_impl->NoteTimelinePlanned(Vpv::HostAccess::PlanOutputsFor(m_impl.get(), sourceSequence, nextSourceSequence, frameGeneration, sourcePts, nextPts, frameFilmHz, captureRateHz, arrivalQpc, frame.IsSourceDiscontinuity(), currentFileFrame, queueDepthAfterDequeue, desiredQueueDepth, CurrentQueueHoldFraction(), m_queueTimingFixes.load(std::memory_order_relaxed), motionOutputs, vpPhases));   // VPV-HOOK
                 // Bill merge (c-item 11): Bill's display repeat cadence (present_every_vsync) and VP's
                 // per-vsync timeline or de-judder extras would both schedule refreshes: VP's own owns
                 // them while active (VP-V only: the Original pathway has neither), visibly.

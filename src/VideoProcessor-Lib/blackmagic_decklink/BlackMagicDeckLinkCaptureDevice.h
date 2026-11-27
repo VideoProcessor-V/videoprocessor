@@ -168,9 +168,9 @@ private:
 	static double DeliveryModeFps(BMDTimeValue frameDuration, BMDTimeScale timeScale, BMDDisplayMode mode);
 	static void LogClockReadFailure();
 	void TearDownPreviousInput();
-	bool ResolveModeFrameRate(IDeckLinkDisplayMode* newMode, CaptureRunToken token, BMDTimeValue& dur, BMDTimeScale& scale);
+	bool ResolveModeFrameRate(IDeckLinkDisplayMode* newMode, CaptureRunToken token, BMDTimeValue& frameDuration, BMDTimeScale& timeScale);
 	void RewriteYCbCr12Flags(IDeckLinkDisplayMode* newMode, BMDDetectedVideoInputFormatFlags& flags);
-	void UpdateActiveModeMetrics(IDeckLinkDisplayMode* newMode, BMDPixelFormat fmt, BMDTimeValue dur, BMDTimeScale scale);
+	void UpdateActiveModeMetrics(IDeckLinkDisplayMode* newMode, BMDPixelFormat pixelFormat, BMDTimeValue frameDuration, BMDTimeScale timeScale);
 	bool CheckFrameGeometry(IDeckLinkVideoInputFrame* videoFrame);
 	bool ClearLatchedEotfIfNoHdr(IDeckLinkVideoInputFrame* videoFrame);
 	void LogFrameArrivedException(const char* error);

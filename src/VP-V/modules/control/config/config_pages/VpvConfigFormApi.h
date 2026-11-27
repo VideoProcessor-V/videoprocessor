@@ -90,18 +90,13 @@ namespace Vpv
 		std::function<ConfigEditorCore::ConfigDocument*()> documentFn;
 		FunctionEditorKit kit;
 
-		QString value(const QString& section, const QString& key) const override
-		{ return valueFn ? valueFn(section, key) : QString(); }
-		void setValue(const QString& section, const QString& key, const QString& text) override
-		{ if (setValueFn) setValueFn(section, key, text); }
+		QString value(const QString& section, const QString& key) const override { return valueFn ? valueFn(section, key) : QString(); }
+		void setValue(const QString& section, const QString& key, const QString& text) override { if (setValueFn) setValueFn(section, key, text); }
 		void markDirty() override { if (markDirtyFn) markDirtyFn(); }
-		QStringList profileSections(const QString& root) const override
-		{ return profileSectionsFn ? profileSectionsFn(root) : QStringList(); }
+		QStringList profileSections(const QString& root) const override { return profileSectionsFn ? profileSectionsFn(root) : QStringList(); }
 		ConfigPageHost::EditorKit* editorKit() override { return &kit; }
-		ConfigEditorCore::ConfigDocument* document() override
-		{ return documentFn ? documentFn() : nullptr; }
-		const ConfigEditorCore::ConfigDocument* document() const override
-		{ return documentFn ? documentFn() : nullptr; }
+		ConfigEditorCore::ConfigDocument* document() override { return documentFn ? documentFn() : nullptr; }
+		const ConfigEditorCore::ConfigDocument* document() const override { return documentFn ? documentFn() : nullptr; }
 	};
 
 	// S4A A4 (refs/112 pattern P2): the editor's VP-V seams, defined in ConfigEditorAccess.inl (included once, at the end
