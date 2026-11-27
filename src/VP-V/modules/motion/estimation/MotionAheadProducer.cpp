@@ -975,8 +975,8 @@ namespace MotionAhead
 		if (!WaitForLumaSlotFree(texIndex))
 			return false;
 		context->UpdateSubresource(lumaTex[texIndex], 0, nullptr, lumaBuffer.data(), static_cast<UINT>(halfW), 0);
-		// R3: this frame's engine luma is kept (one shared copy) only while the camera fit consumes the pair stream; the next pair takes it as
-		// its `from`. No copy otherwise.
+		// R3 / S10J B-4: this frame's P1-derived 8-bit engine luma is kept (one shared plane per frame, declared on kP2VectorPair in
+		// core/Products.h AddTerm(p2, 1, 1)) only while the camera fit consumes the pair stream; the next pair reuses it as `lumaFrom`. No copy otherwise.
 		std::shared_ptr<const std::vector<uint8_t>> currentLuma; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 		if (CameraConsumes())
 			currentLuma = std::make_shared<const std::vector<uint8_t>>(lumaBuffer); // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
@@ -1227,6 +1227,7 @@ namespace MotionAhead
 				static_cast<uint64_t>(engineMs * 1e6 + 0.5));
 
 		BackItem item;
+		// S10J B-4: shared P1-derived engine-luma planes declared on kP2VectorPair (core/Products.h); null while camera is off.
 		flow->lumaFrom = std::move(s.lumaFrom);
 		flow->lumaTo = std::move(s.lumaTo);
 		item.flow = std::move(flow);

@@ -875,13 +875,15 @@ namespace ProductCatalogTestsNs
 			// WAIVER-W4-4-CATALOG-TESTS: NotRead 3 + external 7 + views 9 = 19.
 			Assert::IsNull(ConsumerFlagOf(idDp, kP11RegionBlockStats), L"DP P11 is read live (no NotRead flag)");
 			Assert::IsNull(ConsumerFlagOf(idTr, kP11RegionBlockStats), L"TR P11 is read live (no NotRead flag)");
+			const uint16_t idCamFit = uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::CameraFit));
 			Assert::AreEqual(size_t(7), cExt, L"synthesis x4 + DP + TR + adaptive downscale: P3 read at render");
-			Assert::AreEqual(size_t(9), cViews, L"camera fit P3 + identity P5/P4 + DP/TR P4 + CfL P13 + deband/interp/sigma-delta P3");
+			Assert::AreEqual(size_t(9), cViews, L"camera fit P2 + identity P5/P4 + DP/TR P4 + CfL P13 + deband/interp/sigma-delta P3");
 			Assert::AreEqual(size_t(19), ConsumerFlags().size());
 			for (const ConsumerFlag& f : ConsumerFlags())
 				if (f.kind != FlagKind::NotRead && !(f.consumerId == idIdentity && (f.input == kP5MonitorTiles || f.input == kP4SourceStats))
-					&& !((f.consumerId == idDp || f.consumerId == idTr) && f.input == kP4SourceStats) && !(f.consumerId == idCfl && f.input == kP13SourceRing))
-					Assert::IsTrue(f.input == kP3AnalysisField, L"the view / external-view consumer flags are the P3 render-time reads (and 776 P5/P4, DP/TR P4, CfL P13)");
+					&& !((f.consumerId == idDp || f.consumerId == idTr) && f.input == kP4SourceStats) && !(f.consumerId == idCfl && f.input == kP13SourceRing)
+					&& !(f.consumerId == idCamFit && f.input == kP2VectorPair))
+					Assert::IsTrue(f.input == kP3AnalysisField, L"the view / external-view consumer flags are the P3 render-time reads (and cam fit P2, 776 P5/P4, DP/TR P4, CfL P13)");
 
 			// 4b. AUDIT-R2 F1 rule: a read of a product without a producer is never actual, and an unwired row reads nothing.
 			const Registry regF1 = SkeletonProducts();
@@ -918,9 +920,12 @@ namespace ProductCatalogTestsNs
 							L"the unwired rows are the temporal-detail family");
 					}
 			Assert::AreEqual(UnwiredConsumers().size(), unwiredFound, L"every unwired id names a catalog row");
-			const ConsumerFlag* cam = ConsumerFlagOf(uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::CameraFit)), kP3AnalysisField);
+			Assert::IsNull(ConsumerFlagOf(idCamFit, kP3AnalysisField), L"S10J B-3: camera fit no longer flags kP3AnalysisField");
+			const ConsumerFlag* cam = ConsumerFlagOf(idCamFit, kP2VectorPair);
 			Assert::IsNotNull(cam);
-			Assert::IsTrue(cam->kind == FlagKind::ViewIsActual && std::string(cam->note).find("SeedFieldOf") != std::string::npos);
+			Assert::IsTrue(cam->kind == FlagKind::ViewIsActual && std::string(cam->item) == "C2-cam"
+				&& std::string(cam->note).find("FlowOf") != std::string::npos
+				&& std::string(cam->note).find("SeedFieldOf") != std::string::npos);
 
 			// 5. The flags carry teeth: the NotRead claim is checked against the sources. If DetailPulse / TextureRestore start to reference a
 			// skeleton product (any product alias, the product header, the analysis store or the lane producers), the flag is stale and must be
@@ -1026,6 +1031,35 @@ namespace ProductCatalogTestsNs
 			}
 			Assert::IsTrue(scanned > 50);
 			Assert::AreEqual(std::string(), offenders);
+		}
+
+		TEST_METHOD(S10jCameraFitDeclaresOnlyP2AndP2SizeAccountsForEngineLuma)
+		{
+			const Registry reg = SkeletonProducts();
+			const uint16_t idCamFit = uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::CameraFit));
+			const ConsumerRow* camRow = nullptr;
+			for (const ConsumerRow& r : ConsumerRows())
+				if (r.decl.id == idCamFit)
+					camRow = &r;
+			Assert::IsNotNull(camRow, L"CameraFit consumer row exists in catalog");
+			Assert::AreEqual(size_t(1), size_t(camRow->decl.count), L"S10J B-3: CameraFit declares exactly one input product");
+			Assert::AreEqual(int(kP2VectorPair), int(camRow->decl.consumes[0].product), L"S10J B-3: CameraFit declares kP2VectorPair (never kP3AnalysisField)");
+
+			// Negative control: another SourceField consumer (GrainMap) still declares both kP2VectorPair and kP3AnalysisField.
+			const ConsumerDecl grainDecl = VectorDemand::DeclarationOf(VectorDemand::Consumer::GrainMap);
+			Assert::AreEqual(size_t(2), size_t(grainDecl.count));
+			Assert::AreEqual(int(kP3AnalysisField), int(grainDecl.consumes[1].product));
+
+			// S10J B-4: kP2VectorPair declares the retained half-res 8-bit engine-luma plane (AddTerm(p2, 1, 1)), whereas
+			// kP2mMatcherPair (matcher fallback pair, no engine-luma retention) carries only the 8x8 flow+cost term.
+			for (const Dims& d : { Dims{ 1920, 1080 }, Dims{ 3840, 2160 } })
+			{
+				const uint64_t p2Bytes = BytesOf(reg.Get(kP2VectorPair).size, d);
+				const uint64_t p2mBytes = BytesOf(reg.Get(kP2mMatcherPair).size, d);
+				const uint64_t halfLuma8Bytes = CellsAt(d, 1) * 1u;
+				Assert::AreEqual(p2mBytes + halfLuma8Bytes, p2Bytes,
+					L"S10J B-4: kP2VectorPair size equals flow term plus one shared half-res 8-bit engine-luma plane");
+			}
 		}
 	};
 }

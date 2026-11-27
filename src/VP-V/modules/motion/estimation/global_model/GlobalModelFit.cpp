@@ -1064,7 +1064,9 @@ namespace CameraModel
 			mask.gridW = in.gridW;
 			mask.gridH = in.gridH;
 			mask.blockSize = in.blockSize;
-			const RefineResult raw = F.m_photometric.Refine(model, lv, in.picture, mask);
+			RefineResult raw;
+			if (!pi->refineHook || !pi->refineHook(model, lv, in.picture, mask, raw))
+				raw = F.m_photometric.Refine(model, lv, in.picture, mask);
 			// The one call site of the verdict unit (plan lead20 W3, CE-WATER-C3).
 			const RefineResult r = PhotometricVerdict(model, raw, f.prec, disagreedOut);
 			pi->result = r;

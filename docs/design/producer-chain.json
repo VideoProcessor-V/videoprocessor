@@ -382,12 +382,12 @@
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       477,
+       478,
        "if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       630,
+       633,
        "if (engine->SeedFieldOf(s, sf))"
       ]
      ],
@@ -497,17 +497,17 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       363,
+       364,
        "const bool have = m_pool->Get(seq, e, true);"
       ],
       [
        "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       495,
+       496,
        "if (m_pool->Get(f.seq, e, true))"
       ],
       [
        "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       805,
+       806,
        "if (!m_pool->Get(seq, e))"
       ]
      ],
@@ -1457,7 +1457,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2493,
+       2449,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1476,7 +1476,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2515,
+       2471,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1495,7 +1495,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       287,
+       291,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],

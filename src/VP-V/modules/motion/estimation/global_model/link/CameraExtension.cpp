@@ -424,6 +424,7 @@ namespace Vpv
 				st.adapter->Detach(engineValid);
 				st.adapter.reset();
 			}
+			st.lane.DetachSkeletonHooks();   // X2: clear seal observer & external live-fill BEFORE clearing demand or destroying labelFill
 			if (st.demand)
 			{
 				st.demand->ClearExternalDemand(st.host, &st);   // AHEAD FIT: the on-time P7 demand goes with the live parts
@@ -580,6 +581,8 @@ namespace Vpv
 				ReleaseLive(st);
 				return false;
 			}
+			if (st.demand)
+				st.lane.AttachSkeletonHooks(st.demand, host);   // X2: active camera only; inert (null / 0 callbacks) when camera_link == Off
 			st.engine = engine;
 			st.indicator = indicator;
 			st.lastFieldNoted = latest;

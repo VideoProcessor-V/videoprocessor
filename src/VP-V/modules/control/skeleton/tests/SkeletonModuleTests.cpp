@@ -5474,6 +5474,317 @@ namespace SkeletonModuleTestsNs
 			Assert::IsTrue(sk.OverloadFillNoticeOf(hostA).empty());
 			Assert::IsNotNull(sk.OverloadStateOf(hostB), L"hostB remains intact after hostA teardown");
 		}
+
+		// W5-3 SK-HOSTRECORD (P-02..P-04): when a dead renderer at `host` is replaced at the exact same address without GpuReleased,
+		// the new renderer's GpuCreated runs BEFORE SettingsApplied -> Reconcile notices st->ownerGen != Tap::Generation(host).
+		// Reconcile MUST tear down only the dead lane, erase dead external demand, and clear stale X2 hooks — NEVER calling
+		// records_.Remove(host, true), so the new renderer's plGpu, renderTid, queueBits, and MemoHost stay intact.
+		BEGIN_TEST_METHOD_ATTRIBUTE(RecycledRendererOwnerGenMismatchPreservesDeviceAndMemoAndClearsStaleHooks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RecycledRendererOwnerGenMismatchPreservesDeviceAndMemoAndClearsStaleHooks)
+		{
+			// In-test negative control: a full GpuReleased DOES drop MemoOf, Active, and per-host queue state.
+			{
+				Rig releasedRig(Lane("on"));
+				pl_gpu_t releasedGpu{};
+				releasedRig.ResyncApply("on");
+				Assert::IsTrue(releasedRig.sk.MemoFor(releasedRig.Host(), 1).Valid());
+				GpuCreatedWithDevice(releasedRig, &releasedGpu);
+				SkeletonModule::QueueShape customQ;
+				customQ.renderAhead = 3;
+				customQ.laneLead = 4;
+				customQ.lookAheadWalk = 2;
+				customQ.wired = SkeletonModule::QueueShape::kAll;
+				releasedRig.sk.PublishQueue(releasedRig.Host(), customQ);
+				releasedRig.Frame(1);
+				Assert::IsNotNull(releasedRig.sk.MemoOf(releasedRig.Host()));
+				releasedRig.Life(RE::Lifecycle::GpuReleased);
+				Assert::IsNull(releasedRig.sk.MemoOf(releasedRig.Host()),
+					L"negative control: GpuReleased removes HostRecord and drops MemoHost");
+				Assert::AreEqual(0, int(releasedRig.sk.CurrentQueue(releasedRig.Host()).wired),
+					L"negative control: GpuReleased resets per-host QueueShape");
+			}
+
+			// Recycled same-address renderer: dead renderer A -> new renderer B GpuCreated -> store bumps ownerGen -> SettingsApplied.
+			Rig rig(Lane("shadow"));   // shadow lane binds memo without creating a libplacebo SkeletonGpuDispatcher on stack pl_gpu_t
+			pl_gpu_t deadGpu{};
+			pl_gpu_t newGpu{};
+			rig.ResyncApply("on");
+			Assert::IsTrue(rig.sk.MemoFor(rig.Host(), 1).Valid());
+			GpuCreatedWithDevice(rig, &deadGpu);
+
+			int deadOwner = 0;
+			std::atomic<int> deadSealCalls{ 0 };
+			std::atomic<int> deadLiveFillCalls{ 0 };
+			Vpv::Skeleton::IExternalDemand* demand = &rig.sk;
+			rig.sk.SetExternalDemand(rig.Host(), &deadOwner, CameraConsumers(), { VpSkeleton::kP7CameraFit, VpSkeleton::kP8CameraLabels });
+			demand->SetSealObserver(rig.Host(), [&deadSealCalls](uint64_t, const std::vector<VpSkeleton::ProductFrameResult>&) {
+				deadSealCalls.fetch_add(1, std::memory_order_relaxed);
+			});
+			demand->SetExternalLiveFill(rig.Host(), [&deadLiveFillCalls](const VpSkeleton::Node&, uint64_t, int, VpAncestry::Header&, uint32_t) {
+				deadLiveFillCalls.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			});
+
+			rig.Frame(1);
+			Assert::IsTrue(deadSealCalls.load() >= 1, L"precondition: dead renderer's seal observer fired before recycling");
+			Assert::IsTrue(deadLiveFillCalls.load() >= 1, L"precondition: dead renderer's external live fill fired before recycling");
+			deadSealCalls.store(0);
+			deadLiveFillCalls.store(0);
+
+			// Dead renderer A dies without GpuReleased; new renderer B starts at the exact same `rig.Host()` address:
+			// Step 1: GpuCreated for B attaches `newGpu` onto the existing HostRecord and MemoHost.
+			GpuCreatedWithDevice(rig, &newGpu);
+			SkeletonModule::QueueShape newQueue;
+			newQueue.renderAhead = 2;
+			newQueue.laneLead = 5;
+			newQueue.lookAheadWalk = 3;
+			newQueue.wired = SkeletonModule::QueueShape::kAll;
+			rig.sk.PublishQueue(rig.Host(), newQueue);
+
+			const VpSkeleton::SkeletonMemo* memoBeforeReconcile = rig.sk.MemoOf(rig.Host());
+			Assert::IsNotNull(memoBeforeReconcile);
+			Assert::IsTrue(rig.sk.MemoDeviceGpuForTesting(rig.Host()) == static_cast<const void*>(&newGpu),
+				L"precondition: GpuCreated attached newGpu to MemoHost");
+
+			// Step 2: New renderer B registers its FrameAnalysis::Store, bumping Tap::Generation(rig.Host()) != st->ownerGen.
+			const uint64_t genBefore = Tap::Generation(rig.Host());
+			FrameAnalysis::Store newStore(FrameAnalysis::RingDepth(4, 4));
+			Tap::SetStore(rig.Host(), &newStore);
+			SceneStoreGuard storeGuard(rig.Host());
+			Assert::IsTrue(Tap::Generation(rig.Host()) != genBefore, L"store registration moved Tap::Generation");
+
+			// Step 3: SettingsApplied runs Reconcile across the ownerGen mismatch.
+			rig.Life(RE::Lifecycle::SettingsApplied);
+
+			// Dead renderer A's external demand and stale X2 hooks MUST be cleared and counted.
+			Assert::AreEqual(size_t(0), rig.sk.ExternalEntriesOf(rig.Host()), L"dead renderer external demand erased");
+			Assert::AreEqual(uint64_t(1), demand->ExternalErasures(rig.Host()), L"dead renderer external erasure counted");
+
+			// New renderer B's HostRecord state (MemoHost, newGpu, renderTid, queueBits) MUST remain intact!
+			VpSkeleton::SkeletonMemo* memoAfterReconcile = rig.sk.MemoOf(rig.Host());
+			Assert::IsNotNull(memoAfterReconcile, L"P-04: Reconcile must NOT drop HostRecord / MemoHost on ownerGen mismatch");
+			Assert::IsTrue(memoAfterReconcile == memoBeforeReconcile, L"P-04: new renderer keeps its MemoHost instance");
+			Assert::IsTrue(memoAfterReconcile->HasGpuDevice(), L"P-04: new renderer's MemoGpuDevice remains attached");
+			Assert::IsTrue(rig.sk.MemoDeviceGpuForTesting(rig.Host()) == static_cast<const void*>(&newGpu),
+				L"P-04: MemoGpuDevice still points to newGpu");
+			Assert::IsTrue(rig.sk.MemoFor(rig.Host(), 2).gpu == static_cast<const void*>(&newGpu),
+				L"P-04: HostRecord::plGpu preserved across ownerGen mismatch");
+			const SkeletonModule::QueueShape qAfter = rig.sk.CurrentQueue(rig.Host());
+			Assert::AreEqual(2, int(qAfter.renderAhead), L"P-04: HostRecord::queueBits preserved");
+			Assert::AreEqual(5, int(qAfter.laneLead));
+			Assert::AreEqual(3, int(qAfter.lookAheadWalk));
+
+			// Driving frames on new renderer B works cleanly and never invokes dead renderer A's stale X2 callbacks.
+			rig.Frame(2);
+			rig.Frame(3);
+			Assert::AreEqual(0, deadSealCalls.load(), L"stale sealObserver from dead renderer must never fire on recycled renderer");
+			Assert::AreEqual(0, deadLiveFillCalls.load(), L"stale externalLiveFill from dead renderer must never fire on recycled renderer");
+			Assert::IsTrue(rig.sk.Active(rig.Host()), L"recycled renderer lane runs cleanly");
+		}
+
+		// W5-3 SK-HOSTRECORD (P-04): externalErasures_ stays bounded at 64 entries (MRU-refreshed LRU, never erased on GpuReleased),
+		// and multi-host GpuReleased cleans up only the released host while isolating surviving hosts.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ExternalErasuresLruBoundsAtSixtyFourAndPreservesRecentCounts)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ExternalErasuresLruBoundsAtSixtyFourAndPreservesRecentCounts)
+		{
+			TempCfg cfg(Lane("off"));
+			SkeletonModule sk(cfg.Loader());
+			Vpv::Skeleton::IExternalDemand* demand = &sk;
+
+			VpSkeleton::ConsumerDecl c;
+			c.id = 0x0620;
+			c.name = "lru erase probe";
+			VpSkeleton::AddConsume(c, VpSkeleton::kP4SourceStats, 0);
+			const std::vector<VpSkeleton::ConsumerDecl> decls(1, c);
+
+			int fakeHosts[72] = {};
+			int owner = 0;
+			auto releaseHost = [&](const void* h) {
+				RE::LifecycleFacts f;
+				f.host = h;
+				f.kind = RE::Lifecycle::GpuReleased;
+				sk.OnLifecycle(f);
+			};
+
+			// Populate exactly 64 unique host erasures (indices 0..63), releasing each host slot cleanly.
+			for (size_t i = 0; i < 64; ++i)
+			{
+				sk.SetExternalDemand(&fakeHosts[i], &owner, decls, {});
+				releaseHost(&fakeHosts[i]);
+				Assert::AreEqual(uint64_t(1), demand->ExternalErasures(&fakeHosts[i]),
+					L"GpuReleased records external erasure and does not wipe externalErasures_");
+			}
+			Assert::AreEqual(size_t(0), sk.HostStates(), L"all 64 temporary hosts cleanly released");
+
+			// Refresh host 0 so its count becomes 2 and it moves to the MRU tail ahead of hosts 1..63.
+			sk.SetExternalDemand(&fakeHosts[0], &owner, decls, {});
+			releaseHost(&fakeHosts[0]);
+			Assert::AreEqual(uint64_t(2), demand->ExternalErasures(&fakeHosts[0]), L"host 0 erasure count incremented to 2");
+
+			// Add 6 more unique hosts (indices 64..69). An unbounded vector would keep hosts 1..6 at 1;
+			// the 64-entry LRU MUST evict oldest untouched hosts 1..6 while retaining MRU host 0 (== 2) and 7..69 (== 1).
+			for (size_t i = 64; i < 70; ++i)
+			{
+				sk.SetExternalDemand(&fakeHosts[i], &owner, decls, {});
+				releaseHost(&fakeHosts[i]);
+			}
+
+			for (size_t evicted = 1; evicted <= 6; ++evicted)
+				Assert::AreEqual(uint64_t(0), demand->ExternalErasures(&fakeHosts[evicted]),
+					L"64-entry LRU bound must evict oldest untouched entries once >64 unique hosts erase");
+			Assert::AreEqual(uint64_t(2), demand->ExternalErasures(&fakeHosts[0]),
+				L"MRU-refreshed host 0 survives eviction with count == 2");
+			for (size_t kept = 7; kept < 70; ++kept)
+				Assert::AreEqual(uint64_t(1), demand->ExternalErasures(&fakeHosts[kept]),
+					L"recent 63 hosts plus MRU host 0 (64 total) retain exact erasure counts");
+
+			// Multi-host isolation check: releasing host 70 leaves host 71's external demand, queue shape, and hooks untouched.
+			SkeletonModule::QueueShape q71;
+			q71.renderAhead = 3;
+			q71.laneLead = 4;
+			q71.wired = SkeletonModule::QueueShape::kRenderAhead | SkeletonModule::QueueShape::kLaneLead;
+			sk.PublishQueue(&fakeHosts[71], q71);
+			sk.SetExternalDemand(&fakeHosts[70], &owner, decls, {});
+			sk.SetExternalDemand(&fakeHosts[71], &owner, decls, {});
+			releaseHost(&fakeHosts[70]);
+			Assert::AreEqual(size_t(0), sk.ExternalEntriesOf(&fakeHosts[70]));
+			Assert::AreEqual(size_t(1), sk.ExternalEntriesOf(&fakeHosts[71]), L"surviving host 71 external demand isolated");
+			Assert::AreEqual(3, int(sk.CurrentQueue(&fakeHosts[71]).renderAhead), L"surviving host 71 queue shape isolated");
+			releaseHost(&fakeHosts[71]);
+			Assert::AreEqual(size_t(0), sk.ExternalEntriesOf(&fakeHosts[71]));
+		}
+
+		// W5-3 X2: null SetSealObserver / SetExternalLiveFill stay 100% inert; active hooks decline non-P8 external products when P7 is
+		// unsealed (negative control) and live-fill kP8CameraLabels once P7 + p7f_camera_fit_field seal ahead, invoking SealObserver AFTER
+		// OnRenderStart + memo->OnSeal with zero SkeletonModule locks held (proven by re-entrant SkeletonModule calls inside the callback).
+		BEGIN_TEST_METHOD_ATTRIBUTE(X2NullHooksAreInertAndActiveSealObserverAllowsReentrantSkeletonCalls)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(X2NullHooksAreInertAndActiveSealObserverAllowsReentrantSkeletonCalls)
+		{
+			Rig rig(Lane("on"));
+			VpSkeleton::CardProfile card;
+			card.vramBudgetBytes = 1ull << 30;
+			card.systemRamFreeBytes = 1ull << 30;
+			card.uploadGBps = 10.0;
+			rig.sk.SetCardForTesting(card);
+			rig.sk.SetWorkerThreadsForTesting(false);
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			Vpv::Skeleton::IExternalDemand* demand = &rig.sk;
+
+			int camOwner = 0;
+			rig.sk.SetExternalDemand(rig.Host(), &camOwner, CameraConsumers(),
+				{ VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField, VpSkeleton::kP8CameraLabels });
+
+			// 1. Null / camera-OFF hooks: 0 callbacks, external products visibly declined by the lane.
+			rig.Frame(1);
+			rig.Frame(2);
+			VpSkeleton::AnalysisLane* lane = rig.sk.LaneOf(rig.Host());
+			Assert::IsNotNull(lane);
+			const uint64_t declinedBeforeHooks = lane->ExternalDeclined();
+			Assert::IsTrue(declinedBeforeHooks >= 2u, L"null externalLiveFill declines external products visibly");
+
+			// 2. Active SetExternalLiveFill + SetSealObserver (installed dynamically AFTER bundle already exists!).
+			std::atomic<int> liveFillP8Calls{ 0 };
+			std::atomic<int> liveFillOtherCalls{ 0 };
+			demand->SetExternalLiveFill(rig.Host(), [&](const VpSkeleton::Node& n, uint64_t seq, int liveIdx, VpAncestry::Header& hdr, uint32_t) -> bool {
+				if (n.id == VpSkeleton::kP8CameraLabels)
+				{
+					Assert::IsTrue(seq >= 3u && liveIdx >= 0);
+					hdr.costUs = 42u;
+					liveFillP8Calls.fetch_add(1, std::memory_order_relaxed);
+					return true;
+				}
+				liveFillOtherCalls.fetch_add(1, std::memory_order_relaxed);
+				return false;   // D-K1 negative control: non-P8 external products (P7 / p7f) never run live on render thread
+			});
+
+			std::atomic<int> observerCalls{ 0 };
+			uint64_t observedSeq = 0;
+			bool observedP8LiveFilled = false;
+			bool observedP7SealedAhead = false;
+			bool observedP7Unavailable = false;
+			bool reentrantMemoSealed = false;
+			demand->SetSealObserver(rig.Host(), [&](uint64_t seq, const std::vector<VpSkeleton::ProductFrameResult>& results) {
+				observedSeq = seq;
+				observedP8LiveFilled = false;
+				observedP7SealedAhead = false;
+				observedP7Unavailable = false;
+				for (const VpSkeleton::ProductFrameResult& r : results)
+				{
+					if (r.id == VpSkeleton::kP8CameraLabels && r.final == VpSkeleton::SealOutcome::Sealed && r.liveFilled)
+						observedP8LiveFilled = true;
+					if (r.id == VpSkeleton::kP7CameraFit && r.final == VpSkeleton::SealOutcome::Sealed && !r.liveFilled)
+						observedP7SealedAhead = true;
+					if (r.id == VpSkeleton::kP7CameraFit && r.final == VpSkeleton::SealOutcome::Unavailable)
+						observedP7Unavailable = true;
+				}
+				// Re-entrant SkeletonModule calls inside SealObserver: proves 0 locks held (would self-deadlock if externalMutex_,
+				// ownerFillsMutex_, recordCreateMutex_, or memo->mutex_ were held across the callback).
+				Assert::IsTrue(rig.sk.Active(rig.Host()));
+				Assert::AreEqual(size_t(1), rig.sk.ExternalEntriesOf(rig.Host()));
+				(void)rig.sk.CurrentQueue(rig.Host());
+				VpSkeleton::SkeletonMemo* memo = rig.sk.MemoOf(rig.Host());
+				Assert::IsNotNull(memo);
+				reentrantMemoSealed = memo->Window().current == seq && memo->Seals() >= 3u;
+				observerCalls.fetch_add(1, std::memory_order_relaxed);
+			});
+
+			// Frame 3 (same-input negative control): P7(3) & p7f(3) are NOT published ahead -> ExternalLiveFill declines P7/p7f,
+			// P8(3) stays InputMissing (0 P8 live fills), and SealObserver sees P7 Unavailable.
+			rig.Frame(3);
+			Assert::AreEqual(0, liveFillP8Calls.load(), L"negative control: unsealed P7/p7f must not live-fill kP8CameraLabels");
+			Assert::IsTrue(liveFillOtherCalls.load() >= 1, L"negative control: P7/p7f offered and declined");
+			Assert::IsTrue(lane->ExternalDeclined() > declinedBeforeHooks, L"declined P7/p7f increments ExternalDeclined()");
+			Assert::AreEqual(1, observerCalls.load(), L"SealObserver fired at Begin(3)");
+			Assert::AreEqual(uint64_t(3), observedSeq);
+			Assert::IsTrue(observedP7Unavailable && !observedP8LiveFilled);
+			Assert::IsTrue(reentrantMemoSealed, L"SealObserver fired strictly AFTER memo->OnSeal(3) with 0 locks held");
+
+			// Frame 4 (positive X2 case): step lane CPU worker so P1(4) & P4(4) are published ahead, publish P7(4) + p7f(4) via LeaseFor,
+			// then render Frame 4 -> P7(4) seals ahead and ExternalLiveFill live-fills kP8CameraLabels(4)!
+			int steps = 0;
+			while (lane->StepWorker(VpSkeleton::Backend::Cpu, 0) && ++steps < 1000)
+			{
+			}
+			const VpSkeleton::LaneLease p7Lease = demand->LeaseFor(rig.Host(), VpSkeleton::kP7CameraFit);
+			Assert::IsNotNull(p7Lease.table);
+			Assert::IsNotNull(p7Lease.indicator);
+			for (VpSkeleton::ProductId pid : { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField })
+			{
+				VpSkeleton::SlotSet* set = p7Lease.table->Find(pid);
+				Assert::IsNotNull(set);
+				VpSkeleton::LaneTicket t;
+				Assert::IsTrue(set->Claim(4, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t) == VpSkeleton::ClaimResult::Claimed);
+				VpAncestry::Header& hdr = set->LaneHeader(t);
+				VpSkeleton::LaneInputs pins;
+				Assert::IsTrue(p7Lease.table->LaneAncestors(pid, 4, hdr, pins), L"P4(4) ready for ahead P7(4)/p7f(4) publish");
+				hdr.honoured = p7Lease.indicator->StampOf(4);
+				set->Publish(t);
+				pins.Unpin();
+			}
+
+			rig.Frame(4);
+			Assert::AreEqual(1, liveFillP8Calls.load(), L"kP8CameraLabels live-filled dynamically via HostRecord");
+			Assert::AreEqual(2, observerCalls.load(), L"SealObserver fired at Begin(4)");
+			Assert::AreEqual(uint64_t(4), observedSeq);
+			Assert::IsTrue(observedP7SealedAhead, L"SealObserver saw P7(4) sealed ahead");
+			Assert::IsTrue(observedP8LiveFilled, L"SealObserver saw kP8CameraLabels(4) sealed via live fill");
+			Assert::IsTrue(reentrantMemoSealed, L"SealObserver fired strictly AFTER memo->OnSeal(4) with 0 locks held");
+
+			// 3. Clearing hooks returns host to 0-callback inert state.
+			demand->SetSealObserver(rig.Host(), Vpv::Skeleton::IExternalDemand::SealObserver());
+			demand->SetExternalLiveFill(rig.Host(), Vpv::Skeleton::IExternalDemand::ExternalLiveFill());
+			rig.Frame(5);
+			Assert::AreEqual(2, observerCalls.load(), L"cleared SealObserver never fires again");
+			Assert::AreEqual(1, liveFillP8Calls.load(), L"cleared ExternalLiveFill never fires again");
+			rig.sk.ClearExternalDemand(rig.Host(), &camOwner);
+		}
 	};
 
 	TEST_CLASS(SkeletonGpuStatusTexts)

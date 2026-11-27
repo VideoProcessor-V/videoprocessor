@@ -135,7 +135,11 @@ namespace VectorDemand
 		// Copied from Input: the no-pairs cause is a setting, so FallbackCatalog::VectorEngine leaves `noPairs` consumers out.
 		bool pairsDeliberatelyOff = false;
 		bool Serves(Consumer c) const { return (served & (1u << static_cast<int>(c))) != 0; }
+		// C1-5-R: true when some wanted non-synthesis consumers are served while others go unserved (divergent demand, e.g. TD/camera vs stats).
+		bool EnginePartial() const { return served != 0 && unserved != 0; }
 	};
+	inline bool EnginePartial(const Decision& d)
+	{ return d.EnginePartial(); }
 
 	inline Consumer ConsumerAt(int i) { return static_cast<Consumer>(i); }
 
@@ -462,10 +466,7 @@ namespace VectorDemand
 		bool degraded = false;
 		if (!hardOff && wanted)
 		{
-			if (!f.opticalFlow)
-			{
-				r |= bit(MotionEngineReason::OpticalFlowOff); degraded = true;
-			}
+			if (!f.opticalFlow) { r |= bit(MotionEngineReason::OpticalFlowOff); degraded = true; }
 			if (f.nvofStartError)
 			{
 				r |= bit(MotionEngineReason::NvofUnavailable); degraded = true;

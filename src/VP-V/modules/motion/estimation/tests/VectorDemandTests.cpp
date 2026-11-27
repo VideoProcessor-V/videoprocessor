@@ -119,7 +119,7 @@ namespace VectorDemandTest
 
 		TEST_METHOD(TheCameraFitIsASourceFieldConsumerThatReadsThePairAndTheField)
 		{
-			// SK-W stage D: appended at index 14, so no earlier index moved; it reads P2 and P3 like any source-field consumer.
+			// SK-W stage D / S10J B-3: appended at index 14, so no earlier index moved; declares kP2VectorPair only (one motion source).
 			Assert::AreEqual(14, static_cast<int>(Consumer::CameraFit));
 			Assert::AreEqual(15, kConsumerCount);
 			Assert::IsTrue(DomainOf(Consumer::CameraFit) == Domain::SourceField);
@@ -129,9 +129,43 @@ namespace VectorDemandTest
 			Assert::IsTrue(d.Serves(Consumer::CameraFit));
 			Assert::IsTrue(d.estimate && d.producer);
 			const VpSkeleton::ConsumerDecl decl = VectorDemand::DeclarationOf(Consumer::CameraFit);
-			Assert::AreEqual(2, static_cast<int>(decl.count));
+			Assert::AreEqual(1, static_cast<int>(decl.count), L"S10J B-3: CameraFit declares kP2VectorPair only");
 			Assert::AreEqual(static_cast<int>(VpSkeleton::kP2VectorPair), static_cast<int>(decl.consumes[0].product));
-			Assert::AreEqual(static_cast<int>(VpSkeleton::kP3AnalysisField), static_cast<int>(decl.consumes[1].product));
+		}
+
+		TEST_METHOD(EnginePartialReportsDivergentDemandAccurately)
+		{
+			// C1-5-R: when optical-flow pairs are absent, source-field consumers fall back to the matcher (served != 0)
+			// while statistics consumers go unserved (unserved != 0) -> EnginePartial() is true.
+			Input divIn = Make({ Consumer::GrainMap, Consumer::SourceMonitorPan });
+			divIn.pairsExpected = false;
+			const Decision div = DecideForHost(divIn);
+			Assert::AreEqual(Bit(Consumer::GrainMap), div.served);
+			Assert::AreEqual(Bit(Consumer::SourceMonitorPan), div.unserved);
+			Assert::IsTrue(div.EnginePartial(), L"divergent served + unserved demand reports EnginePartial() == true");
+			Assert::IsTrue(VectorDemand::EnginePartial(div), L"free EnginePartial(d) agrees with member EnginePartial()");
+
+			// Same-input negative control 1: with pairsExpected == true on the exact same wants, both are served -> false.
+			Input allServedIn = divIn;
+			allServedIn.pairsExpected = true;
+			const Decision allServed = DecideForHost(allServedIn);
+			Assert::AreEqual(Bit(Consumer::GrainMap) | Bit(Consumer::SourceMonitorPan), allServed.served);
+			Assert::AreEqual(0u, allServed.unserved);
+			Assert::IsFalse(allServed.EnginePartial(), L"negative control: all wanted consumers served -> EnginePartial() == false");
+			Assert::IsFalse(VectorDemand::EnginePartial(allServed));
+
+			// Negative control 2: hard absence (interlaced) leaves served == 0 and unserved != 0 -> false (off, not partial).
+			Input allUnservedIn = divIn;
+			allUnservedIn.interlaced = true;
+			const Decision allUnserved = DecideForHost(allUnservedIn);
+			Assert::AreEqual(0u, allUnserved.served);
+			Assert::AreNotEqual(0u, allUnserved.unserved);
+			Assert::IsFalse(allUnserved.EnginePartial(), L"negative control: zero served consumers -> EnginePartial() == false");
+
+			// Negative control 3: idle (no consumers) -> false.
+			const Decision idle = DecideForHost(Make({}));
+			Assert::IsFalse(idle.EnginePartial());
+			Assert::IsFalse(VectorDemand::EnginePartial(idle));
 		}
 
 

@@ -7,13 +7,116 @@
 #include "CameraUsable.h"
 
 #include <atomic>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d11.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#endif
 
 namespace CameraLink
 {
 	namespace
 	{
 		std::atomic<int> g_threadsStarted{ 0 };
+		std::atomic<int> g_gpuRefinersCreated{ 0 };
+
+#ifdef _WIN32
+		bool CreateWorkerD3d11Device(Microsoft::WRL::ComPtr<ID3D11Device>& outDevice,
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext>& outContext, std::string& why)
+		{
+			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+			HRESULT hr = E_FAIL;
+			char* envVal = nullptr;
+			size_t envLen = 0;
+			std::string wantAdapter;
+			if (_dupenv_s(&envVal, &envLen, "VP_TEST_ADAPTER") == 0 && envVal)
+			{
+				wantAdapter = envVal;
+				free(envVal);
+			}
+			if (!wantAdapter.empty())
+			{
+				std::string lw = wantAdapter;
+				for (char& ch : lw)
+					ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+				Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+				if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))))
+				{
+					Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
+					for (UINT i = 0; factory->EnumAdapters1(i, ad.ReleaseAndGetAddressOf()) == S_OK; ++i)
+					{
+						DXGI_ADAPTER_DESC1 desc = {};
+						ad->GetDesc1(&desc);
+						std::string name;
+						for (const wchar_t* p = desc.Description; *p; ++p)
+							name += (*p < 128) ? static_cast<char>(*p) : '?';
+						std::string ln = name;
+						for (char& ch : ln)
+							ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+						if (ln.find(lw) == std::string::npos)
+							continue;
+						hr = D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+							outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
+						if (FAILED(hr))
+							hr = D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
+								outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
+						break;
+					}
+				}
+				if (FAILED(hr))
+				{
+					why = "test adapter '" + wantAdapter + "' unavailable for photometric GPU refine";
+					return false;
+				}
+				return true;
+			}
+			hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+				outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
+			if (FAILED(hr))
+				hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
+					outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
+			if (FAILED(hr))
+			{
+				why = "cannot create D3D11 compute device for photometric GPU refine";
+				return false;
+			}
+			return true;
+		}
+#endif
 	}
+
+	// CE-R3-GPU-FORM: worker-thread-only GPU photometric refinement state (PhotometricRefinerGpu is NOT thread-safe;
+	// created lazily on the single fitting thread only when camera is active and an eligible luma pair arrives, and
+	// destroyed on the same thread before Loop() exits).
+	struct CameraFitWorker::GpuPhotometricState
+	{
+#ifdef _WIN32
+		Microsoft::WRL::ComPtr<ID3D11Device> device;
+		Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+#endif
+		std::unique_ptr<CameraModel::PhotometricRefinerGpu> refiner;
+		std::unique_ptr<CameraModel::RefineUploadInput> upload;
+		bool attemptedInit = false;
+		bool ready = false;
+		std::string initError;
+		uint64_t lastResetSeen = 0;
+		uint64_t lastJobResetGen = 0;
+		uint64_t lastP2Epoch = 0;
+		int lastLumaW = 0;
+		int lastLumaH = 0;
+		double lastLumaStep = 0.0;
+		bool lastHadLuma = false;
+		CameraModel::RefineGpuFailureCounters failures;
+		uint64_t gpuRuns = 0;
+	};
 
 	CameraFitWorker::CameraFitWorker(CameraFitProducer& producer, const CameraFitEnv& env)
 		: m_producer(producer), m_env(env)
@@ -61,11 +164,186 @@ namespace CameraLink
 	CameraFitWorker::~CameraFitWorker()
 	{
 		Stop();
+		ReleaseGpuPhotometric();   // safety net for single-threaded deterministic/ProcessJob runs where Start() was never called
 	}
 
 	int CameraFitWorker::ThreadsEverStarted()
 	{
 		return g_threadsStarted.load();
+	}
+
+	int CameraFitWorker::GpuRefinersCreated()
+	{
+		return g_gpuRefinersCreated.load(std::memory_order_relaxed);
+	}
+
+	CameraModel::RefineGpuFailureCounters CameraFitWorker::PhotoGpuFailures() const
+	{
+		std::lock_guard<std::mutex> lock(m_gpuStatsMutex);
+		return m_gpuFailuresSnapshot;
+	}
+
+	void CameraFitWorker::EnsureGpuPhotometric()
+	{
+		if (!m_gpuPhoto)
+			m_gpuPhoto.reset(new GpuPhotometricState());
+		if (m_gpuPhoto->attemptedInit)
+			return;
+		m_gpuPhoto->attemptedInit = true;
+		std::string why;
+#ifdef _WIN32
+		bool haveDevice = false;
+		if (m_env.gpuDeviceFactory)
+		{
+			ID3D11Device* rawDev = nullptr;
+			ID3D11DeviceContext* rawCtx = nullptr;
+			if (m_env.gpuDeviceFactory(&rawDev, &rawCtx, &why) && rawDev != nullptr && rawCtx != nullptr)
+			{
+				m_gpuPhoto->device.Attach(rawDev);
+				m_gpuPhoto->context.Attach(rawCtx);
+				haveDevice = true;
+			}
+			else
+			{
+				if (rawDev)
+					rawDev->Release();
+				if (rawCtx)
+					rawCtx->Release();
+				m_gpuPhoto->initError = why.empty() ? "gpu device factory failed" : why;
+			}
+		}
+		else
+		{
+			haveDevice = CreateWorkerD3d11Device(m_gpuPhoto->device, m_gpuPhoto->context, why);
+			if (!haveDevice)
+				m_gpuPhoto->initError = why;
+		}
+		if (haveDevice)
+		{
+			std::unique_ptr<CameraModel::PhotometricRefinerGpu> refiner(new CameraModel::PhotometricRefinerGpu());
+			std::unique_ptr<CameraModel::RefineUploadInput> upload(new CameraModel::RefineUploadInput());
+			if (refiner->Init(m_gpuPhoto->device.Get(), &why) && upload->Init(m_gpuPhoto->device.Get(), &why))
+			{
+				m_gpuPhoto->refiner = std::move(refiner);
+				m_gpuPhoto->upload = std::move(upload);
+				m_gpuPhoto->ready = true;
+				g_gpuRefinersCreated.fetch_add(1, std::memory_order_relaxed);
+			}
+			else
+			{
+				m_gpuPhoto->initError = why.empty() ? "photometric GPU refiner init failed" : why;
+				m_gpuPhoto->context.Reset();
+				m_gpuPhoto->device.Reset();
+			}
+		}
+#else
+		m_gpuPhoto->initError = "D3D11 unavailable on this platform";
+#endif
+	}
+
+	void CameraFitWorker::ReleaseGpuPhotometric()
+	{
+		if (!m_gpuPhoto)
+			return;
+		m_gpuPhoto->refiner.reset();
+		m_gpuPhoto->upload.reset();
+#ifdef _WIN32
+		m_gpuPhoto->context.Reset();
+		m_gpuPhoto->device.Reset();
+#endif
+		m_gpuPhoto.reset();
+	}
+
+	void CameraFitWorker::InvalidateGpuPhotometricCacheIfNeeded(const CameraFitJob& job, bool hasLuma)
+	{
+		if (!m_gpuPhoto || !m_gpuPhoto->upload)
+			return;
+		const uint64_t curReset = m_resetGen.load(std::memory_order_acquire);
+		const bool resetMoved = curReset != m_gpuPhoto->lastResetSeen;
+		const bool jobResetMoved = job.gensStamped && job.resetGen != m_gpuPhoto->lastJobResetGen;
+		const bool epochMoved = job.field && job.field->haveP2 && job.field->p2Epoch != m_gpuPhoto->lastP2Epoch;
+		const bool formatMoved = hasLuma && (job.lumaW != m_gpuPhoto->lastLumaW || job.lumaH != m_gpuPhoto->lastLumaH
+			|| job.lumaStep != m_gpuPhoto->lastLumaStep);
+		if (!hasLuma || !m_gpuPhoto->lastHadLuma || resetMoved || jobResetMoved || epochMoved || formatMoved
+			|| job.facts.cut || job.facts.flash)
+		{
+			m_gpuPhoto->upload->InvalidateCache();
+		}
+	}
+
+	void CameraFitWorker::RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure kind)
+	{
+		if (m_gpuPhoto)
+		{
+			++m_gpuPhoto->failures.byKind[static_cast<int>(kind)];
+			std::lock_guard<std::mutex> lock(m_gpuStatsMutex);
+			m_gpuFailuresSnapshot = m_gpuPhoto->failures;
+		}
+		if (m_env.counters)
+		{
+			switch (kind)
+			{
+			case CameraModel::RefineGpuFailure::Unavailable:
+				m_env.counters->photoGpuUnavailable.fetch_add(1, std::memory_order_relaxed);
+				break;
+			case CameraModel::RefineGpuFailure::Limit:
+				m_env.counters->photoGpuLimit.fetch_add(1, std::memory_order_relaxed);
+				break;
+			case CameraModel::RefineGpuFailure::Ensure:
+				m_env.counters->photoGpuEnsure.fetch_add(1, std::memory_order_relaxed);
+				break;
+			case CameraModel::RefineGpuFailure::Readback:
+				m_env.counters->photoGpuReadback.fetch_add(1, std::memory_order_relaxed);
+				break;
+			default:
+				break;
+			}
+			m_env.counters->photoGpuCpuFallbacks.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+
+	bool CameraFitWorker::RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, const CameraModel::Params& model,
+		const CameraModel::LumaPairView& luma, const CameraModel::Rect& picture,
+		const CameraModel::InlierMask& mask, CameraModel::RefineResult& out)
+	{
+		EnsureGpuPhotometric();
+#ifdef _WIN32
+		if (!m_gpuPhoto || !m_gpuPhoto->ready || !m_gpuPhoto->refiner || !m_gpuPhoto->upload || !m_gpuPhoto->context)
+		{
+			m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
+			RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Unavailable);
+			return false;
+		}
+		m_gpuPhoto->upload->Set(luma, fromSeq, toSeq);
+		CameraModel::RefineGpuLuma gpuLuma;
+		std::string why;
+		if (!m_gpuPhoto->upload->Prepare(m_gpuPhoto->context.Get(), &gpuLuma, &why))
+		{
+			m_gpuPhoto->upload->InvalidateCache();
+			m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
+			RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Ensure);
+			return false;
+		}
+		m_lastPhotoUploadedPlanes.store(m_gpuPhoto->upload->LastUploadedPlanesForTest(), std::memory_order_release);
+		out = m_gpuPhoto->refiner->Refine(m_gpuPhoto->context.Get(), model, gpuLuma, picture, mask);
+		const CameraModel::RefineGpuFailure fail = m_gpuPhoto->refiner->LastFailure();
+		if (fail != CameraModel::RefineGpuFailure::None)
+		{
+			if (fail == CameraModel::RefineGpuFailure::Ensure || fail == CameraModel::RefineGpuFailure::Readback)
+				m_gpuPhoto->upload->InvalidateCache();
+			RecordGpuPhotometricFailure(fail);
+			return false;
+		}
+		++m_gpuPhoto->gpuRuns;
+		if (m_env.counters)
+			m_env.counters->photoGpuRuns.fetch_add(1, std::memory_order_relaxed);
+		return true;
+#else
+		(void)fromSeq; (void)toSeq; (void)model; (void)luma; (void)picture; (void)mask; (void)out;
+		m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
+		RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Unavailable);
+		return false;
+#endif
 	}
 
 	bool CameraFitWorker::Start()
@@ -177,7 +455,11 @@ namespace CameraLink
 				m_idleCv.notify_all();
 				m_cv.wait(lock, [this]() { return m_stop || !m_queue.empty() || m_tick; });
 				if (m_stop)
+				{
+					lock.unlock();
+					ReleaseGpuPhotometric();   // CE-R3-GPU-FORM: destroy GPU refiner strictly on the worker thread before exit
 					return;
+				}
 				if (m_queue.empty())
 				{
 					// AHEAD FIT: only a Tick (the render position moved): retry the parked results.
@@ -325,6 +607,12 @@ namespace CameraLink
 				// Not fitted: a hole in the pair chain (the next fit must not seed from the previous pair), counted and shown (layout).
 				if (m_env.counters)
 					m_env.counters->aheadLayout.fetch_add(1, std::memory_order_relaxed);
+				if (m_gpuPhoto)
+				{
+					if (m_gpuPhoto->upload)
+						m_gpuPhoto->upload->InvalidateCache();
+					m_gpuPhoto->lastHadLuma = false;
+				}
 				m_producer.NoteReset();
 				Finish(job, CameraFitResult(), PublishOutcome::NoProduct);
 				return PublishOutcome::NoProduct;
@@ -343,7 +631,48 @@ namespace CameraLink
 			}
 		}
 		// Always fit (deterministic history); only the publication can be late.
-		CameraFitResult fit = m_producer.Fit(job);
+		const size_t lumaCells = size_t(job.lumaW > 0 ? job.lumaW : 0) * size_t(job.lumaH > 0 ? job.lumaH : 0);
+		const bool hasLuma = job.lumaFrom && job.lumaTo && lumaCells > 0
+			&& job.lumaFrom->size() == lumaCells && job.lumaTo->size() == lumaCells && job.lumaStep > 0;
+		InvalidateGpuPhotometricCacheIfNeeded(job, hasLuma);
+		CameraFitResult fit;
+		if (m_env.gpuPhotometric && hasLuma)
+		{
+			const uint64_t fromSeq = job.field ? job.field->pairFrom : 0;
+			const uint64_t toSeq = job.field ? job.field->pairTo : 0;
+			CameraModel::PhotometricInput::RefineHook gpuHook = [this, fromSeq, toSeq](
+				const CameraModel::Params& model, const CameraModel::LumaPairView& luma,
+				const CameraModel::Rect& picture, const CameraModel::InlierMask& mask,
+				CameraModel::RefineResult& out) -> bool {
+				return RunGpuPhotometric(fromSeq, toSeq, model, luma, picture, mask, out);
+			};
+			fit = m_producer.Fit(job, &gpuHook);
+		}
+		else
+		{
+			fit = m_producer.Fit(job);
+		}
+		if (m_gpuPhoto)
+		{
+			if (fit.status != AssembleStatus::Ready || !hasLuma || job.facts.cut || job.facts.flash)
+			{
+				if (m_gpuPhoto->upload)
+					m_gpuPhoto->upload->InvalidateCache();
+				m_gpuPhoto->lastHadLuma = false;
+			}
+			else
+			{
+				m_gpuPhoto->lastResetSeen = m_resetGen.load(std::memory_order_acquire);
+				if (job.gensStamped)
+					m_gpuPhoto->lastJobResetGen = job.resetGen;
+				if (job.field && job.field->haveP2)
+					m_gpuPhoto->lastP2Epoch = job.field->p2Epoch;
+				m_gpuPhoto->lastLumaW = job.lumaW;
+				m_gpuPhoto->lastLumaH = job.lumaH;
+				m_gpuPhoto->lastLumaStep = job.lumaStep;
+				m_gpuPhoto->lastHadLuma = true;
+			}
+		}
 		if (job.ahead && job.outGridW > 0 && job.outGridH > 0)
 			fit.record = RegridToConsumerGrid(fit.record, job.outGridW, job.outGridH, static_cast<double>(FieldCopy::kSourceBlockPx));
 		if (m_env.aheadMode && job.ahead && fit.record)

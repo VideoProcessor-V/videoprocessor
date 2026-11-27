@@ -69,7 +69,7 @@ namespace CameraLink
 		}
 	}
 
-	CameraFitResult CameraFitProducer::Fit(const CameraFitJob& job)
+	CameraFitResult CameraFitProducer::Fit(const CameraFitJob& job, const CameraModel::PhotometricInput::RefineHook* refineHook)
 	{
 		Consume(job);
 		CameraFitResult res;
@@ -110,6 +110,10 @@ namespace CameraLink
 			photo.luma.from.stride = photo.luma.to.stride = job.lumaW;
 			photo.luma.sourcePxPerPixel = job.lumaStep;
 			photo.luma.codeScale = 1.0;
+			photo.fromSeq = job.field ? job.field->pairFrom : 0;
+			photo.toSeq = job.field ? job.field->pairTo : 0;
+			if (refineHook && *refineHook)
+				photo.refineHook = *refineHook;
 		}
 		in.photometric = &photo;
 		auto rec = std::make_shared<CameraModel::CameraMotion>(m_fitter.Fit(in));

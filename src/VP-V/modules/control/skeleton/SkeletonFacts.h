@@ -183,9 +183,7 @@ namespace Vpv
 			// Default (an implementer without lanes): the plain declaration.
 			virtual void SetRaisingExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
 				const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& /*reason*/)
-			{
-				SetExternalDemand(host, owner, consumers, publishedOutside);
-			}
+			{ SetExternalDemand(host, owner, consumers, publishedOutside); }
 			// The CURRENT lease of the host's lane for `product` (AnalysisLane::Lease: the product's bytes ring added), for a component that
 			// publishes a product it declared publishedOutside (the camera's on-time P7). Any thread. EMPTY (no table) when the host has no
 			// lane (analysis_lane off, no source yet) or the graph does not hold the product: the caller uses its own path, visibly.
@@ -230,6 +228,12 @@ namespace Vpv
 			virtual DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* /*host*/, uint64_t /*seq*/) const { return DitherNeedGpuInputs(); }
 			// W23-4p (G-T1): render-thread sync of resolved display facts to P11 (RegionStatsKernel) and P12 (LightLevelKernel). Change-only.
 			virtual void SyncDitherNeedDisplayFacts(const void* /*host*/, const DitherNeedDisplayFacts& /*facts*/) {}
+			// X2: per-host seal observer (called after OnRenderStart + memo->OnSeal with zero SkeletonModule locks held; observer must never
+			// re-enter SkeletonModule) and external live-fill hook (invoked by AnalysisLane::LiveFillOf for externalIds_). Null = inert.
+			using SealObserver = std::function<void(uint64_t seq, const std::vector<VpSkeleton::ProductFrameResult>& results)>;
+			using ExternalLiveFill = std::function<bool(const VpSkeleton::Node& n, uint64_t seq, int liveIndex, VpAncestry::Header& hdr, uint32_t missing)>;
+			virtual void SetSealObserver(const void* /*host*/, SealObserver /*observer*/) {}
+			virtual void SetExternalLiveFill(const void* /*host*/, ExternalLiveFill /*fill*/) {}
 		protected:
 			~IExternalDemand() {}
 		};

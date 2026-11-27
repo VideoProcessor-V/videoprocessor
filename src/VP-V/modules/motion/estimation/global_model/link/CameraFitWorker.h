@@ -16,12 +16,15 @@
 
 #include <VP-V/core/LaneLease.h>
 #include <VP-V/core/ProductSlots.h>
+#include <VP-V/modules/motion/estimation/global_model/PhotometricRefineGpu.h>
 
 #include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace CameraLink
@@ -82,6 +85,12 @@ namespace CameraLink
 		// thread, pure CPU. Empty = no engine-global prior for ahead jobs.
 		std::function<void(AheadCopy&)> aheadGlobal;
 		size_t parkCapacity = 64;
+		// CE-R3-GPU-FORM: enable lazy PhotometricRefinerGpu + RefineUploadInput strictly on the single fitting thread when a
+		// job carrying luma reaches photometric refinement. False = CPU reference only (0 GPU objects created).
+		bool gpuPhotometric = false;
+		// Optional D3D11 compute device factory (test / caller seam: returns an AddRef'd device + immediate context owned by the
+		// worker thread, or false with `why` to exercise visible Unavailable -> CPU fallback). Empty = default private D3D11 device.
+		std::function<bool(ID3D11Device**, ID3D11DeviceContext**, std::string*)> gpuDeviceFactory;
 	};
 
 	class CameraFitWorker
@@ -97,6 +106,9 @@ namespace CameraLink
 		void Stop();
 		bool Running() const { return m_running; }
 		static int ThreadsEverStarted();   // test hook: the CameraOff test asserts it stays at its starting value
+		static int GpuRefinersCreated();   // test hook (CE-R3-GPU-FORM): 0 when camera OFF or gpuPhotometric == false
+		CameraModel::RefineGpuFailureCounters PhotoGpuFailures() const;
+		int LastPhotoUploadedPlanesForTest() const { return m_lastPhotoUploadedPlanes.load(std::memory_order_acquire); }
 
 		// Render thread. True: queued (a thread, or ProcessQueued, runs it). False: the queue is full (counted, fitter reset requested),
 		// or the worker was stopped (Stop() after Start(), no Start() since: FitCounters::refusedAfterStop, fitter reset requested).
@@ -145,6 +157,14 @@ namespace CameraLink
 		// One attempt for a parked result: true = it ended (outcome set), false = keep it parked.
 		bool TryParked(ParkedResult& p, uint64_t renderSeq, PublishOutcome& outcome);
 		void Finish(const CameraFitJob& job, const CameraFitResult& fit, PublishOutcome o);
+		struct GpuPhotometricState;
+		void EnsureGpuPhotometric();
+		void ReleaseGpuPhotometric();
+		void InvalidateGpuPhotometricCacheIfNeeded(const CameraFitJob& job, bool hasLuma);
+		bool RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, const CameraModel::Params& model,
+			const CameraModel::LumaPairView& luma, const CameraModel::Rect& picture,
+			const CameraModel::InlierMask& mask, CameraModel::RefineResult& out);
+		void RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure kind);
 
 		CameraFitProducer& m_producer;
 		CameraFitEnv m_env;
@@ -165,6 +185,10 @@ namespace CameraLink
 		std::atomic<size_t> m_parkedCount{ 0 };
 		std::atomic<uint64_t> m_resetGen{ 0 };   // bumped by ResetRenderPosition (render thread)
 		uint64_t m_resetSeen = 0;                // the fitting thread's copy: a difference drops the parked results
+		std::unique_ptr<GpuPhotometricState> m_gpuPhoto;   // fitting thread ONLY (lazy-created, destroyed before Loop exits)
+		mutable std::mutex m_gpuStatsMutex;
+		CameraModel::RefineGpuFailureCounters m_gpuFailuresSnapshot;
+		std::atomic<int> m_lastPhotoUploadedPlanes{ 0 };
 		std::thread m_thread;
 	};
 }

@@ -674,10 +674,10 @@ inline const std::vector<ConsumerFlag>& ConsumerFlags()
           "read at render: live matcher field (TextureRestore::Params.field, one-period field only)" },
         { uint16_t(kCatalogConsumerIdBase + 3), kP3AnalysisField, FlagKind::ExternalView, "C9b",
           "read at render: live matcher field (AdaptiveDownscaleStage::MotionSource.field)" },
-        // The camera fit declares P3 and reads the matcher field through IVectorEngine::SeedFieldOf, not the lane slot; the real
-        // declaration lands with C2-cam.
-        { uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::CameraFit)), kP3AnalysisField, FlagKind::ViewIsActual, "C2-cam",
-          "actual input = IVectorEngine::SeedFieldOf (global_model/link/CameraExtension.cpp, CameraLinkCore.cpp), not the lane slot" },
+        // S10J B-3 (one motion source, doc 91:21): the camera fit declares P2 (kP2VectorPair) and reads FlowOf on the ahead path
+        // or the P2-derived optical-flow seed inside P3's producer via IVectorEngine::SeedFieldOf on the bridge path — never P3.
+        { uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::CameraFit)), kP2VectorPair, FlagKind::ViewIsActual, "C2-cam",
+          "actual input = P2 via IVectorEngine::FlowOf (ahead fit) or P2-derived optical-flow seed via IVectorEngine::SeedFieldOf inside P3's producer (global_model/link/CameraExtension.cpp, CameraLinkCore.cpp), not P3" },
     };
     return flags;
 }

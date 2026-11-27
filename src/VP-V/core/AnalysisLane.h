@@ -600,6 +600,7 @@ public:
     }
     void SetGpuDispatcher(IGpuDispatcher* d) { dispatcher_ = d; }
     void SetLiveFill(LiveFill fill) { liveFill_ = std::move(fill); }
+    void SetExternalLiveFill(LiveFill fill) { externalLiveFill_ = std::move(fill); }
     void RegisterCpuLiveCompute(ProductId id, CpuLiveCompute fn) { cpuLive_[id] = std::move(fn); }
 
     // ---- B1 GET-OR-COMPUTE-AND-PUBLISH (refs/126 s1.2; SkeletonAcquire.h / SkeletonAcquireLane.h) ----
@@ -2229,14 +2230,23 @@ private:
         const int idx = st.IndexOf(n.id);
         if (idx < 0)
             return false;
+        bool isExternal = false;
         for (ProductId e : externalIds_)
             if (e == n.id) {
-                ++externalDeclined_;   // published outside the lane or not at all: never a GPU / CPU fill of the lane's
-                return false;
+                isExternal = true;
+                break;
             }
         const uint64_t t0 = nowUs_ ? nowUs_() : 0u;
         bool ok = false;
-        if (n.backend == Backend::Cpu) {
+        if (isExternal) {
+            // X2: external products may provide a seal-time live fill (e.g. P8 from a sealed P7); null / declined stays visibly declined.
+            if (externalLiveFill_)
+                ok = externalLiveFill_(n, seq, live, hdr, missing);
+            if (!ok) {
+                ++externalDeclined_;   // published outside the lane or not at all: never a GPU / CPU fill of the lane's
+                return false;
+            }
+        } else if (n.backend == Backend::Cpu) {
             if (cpuLive_.find(n.id) == cpuLive_.end() || !st.bufs[size_t(idx)])
                 return false;
             uint8_t* dst = st.bufs[size_t(idx)]->Live(size_t(live));
@@ -2381,6 +2391,7 @@ private:
     std::vector<ILaneProducer*> producers_;
     IGpuDispatcher* dispatcher_ = nullptr;
     LiveFill liveFill_;
+    LiveFill externalLiveFill_;
     // 70b G0 (render thread)
     static constexpr size_t kFailedKept = 64;
     bool gpuLiveDeferred_ = false;

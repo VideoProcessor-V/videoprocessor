@@ -4,6 +4,7 @@
 #include "CameraLane.h"
 #include "CameraFitFieldPod.h"
 
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 
@@ -15,6 +16,11 @@ namespace CameraLink
 	{
 		constexpr uint64_t kMaxJump = 64;       // frames the sequence may advance between two calls before the lane is rebuilt
 		constexpr size_t kFieldMarks = 256;
+	}
+
+	CameraLane::~CameraLane()
+	{
+		DetachSkeletonHooks();
 	}
 
 	bool CameraLane::Build(uint32_t width, uint32_t height, bool labels, std::shared_ptr<VpIndicator::Indicator> indicator,
@@ -87,6 +93,7 @@ namespace CameraLink
 
 	void CameraLane::Clear()
 	{
+		DetachSkeletonHooks();
 		m_fill = nullptr;
 		if (m_state)
 		{
@@ -243,5 +250,79 @@ namespace CameraLink
 		out.hadField = !m_fieldMark.empty() && m_fieldMark[static_cast<size_t>(seq % m_fieldMark.size())] == seq + 1;
 		table.ReleaseAfter(seq);
 		++m_sealedFrames;
+	}
+
+	void CameraLane::AttachSkeletonHooks(Vpv::Skeleton::IExternalDemand* demand, const void* host)
+	{
+		DetachSkeletonHooks();
+		if (demand == nullptr || host == nullptr)
+			return;
+		std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+		m_hookAlive = alive;
+		m_hookDemand = demand;
+		m_hookHost = host;
+		CameraLane* self = this;
+		// Lock order: skeleton seal -> observer (observer touches only local atomics; NEVER re-enters SkeletonModule).
+		demand->SetSealObserver(host, [self, alive](uint64_t seq, const std::vector<VpSkeleton::ProductFrameResult>& results) {
+			if (!alive->load(std::memory_order_acquire))
+				return;
+			uint8_t flags = 0;
+			for (const VpSkeleton::ProductFrameResult& r : results)
+			{
+				if (r.pending || r.late)
+					continue;
+				if (r.id == VpSkeleton::kP7CameraFit && r.final == VpSkeleton::SealOutcome::Sealed && !r.liveFilled)
+					flags = static_cast<uint8_t>(flags | 1u);
+				else if (r.id == VpSkeleton::kP8CameraLabels && r.final == VpSkeleton::SealOutcome::Sealed)
+				{
+					flags = static_cast<uint8_t>(flags | 2u);
+					if (r.liveFilled)
+						flags = static_cast<uint8_t>(flags | 4u);
+				}
+			}
+			self->m_lastSkeletonSealFlags.store(flags, std::memory_order_release);
+			self->m_lastSkeletonSealSeq.store(seq, std::memory_order_release);
+			self->m_skeletonSealsObserved.fetch_add(1, std::memory_order_relaxed);
+		});
+		// External live fill serves ONLY kP8CameraLabels (from a sealed P7); P7/p7f/P2/P3 stay declined (D-K1).
+		demand->SetExternalLiveFill(host, [self, alive](const VpSkeleton::Node& n, uint64_t seq, int liveIndex, VpAncestry::Header& hdr, uint32_t) -> bool {
+			if (!alive->load(std::memory_order_acquire) || n.id != VpSkeleton::kP8CameraLabels)
+				return false;
+			CameraLabelFill* fill = self->m_fill;
+			if (fill != nullptr && fill->FillLive(seq, liveIndex, hdr))
+			{
+				self->m_externalP8LiveFills.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			}
+			self->m_externalP8LiveDeclines.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		});
+	}
+
+	void CameraLane::DetachSkeletonHooks()
+	{
+		if (m_hookAlive)
+		{
+			m_hookAlive->store(false, std::memory_order_release);
+			m_hookAlive.reset();
+		}
+		if (m_hookDemand != nullptr)
+		{
+			m_hookDemand->SetSealObserver(m_hookHost, Vpv::Skeleton::IExternalDemand::SealObserver());
+			m_hookDemand->SetExternalLiveFill(m_hookHost, Vpv::Skeleton::IExternalDemand::ExternalLiveFill());
+			m_hookDemand = nullptr;
+			m_hookHost = nullptr;
+		}
+	}
+
+	CameraLane::SkeletonSealObservation CameraLane::LastSkeletonSeal() const
+	{
+		SkeletonSealObservation out;
+		out.seq = m_lastSkeletonSealSeq.load(std::memory_order_acquire);
+		const uint8_t flags = m_lastSkeletonSealFlags.load(std::memory_order_acquire);
+		out.p7Sealed = (flags & 1u) != 0;
+		out.p8Sealed = (flags & 2u) != 0;
+		out.p8LiveFilled = (flags & 4u) != 0;
+		return out;
 	}
 }

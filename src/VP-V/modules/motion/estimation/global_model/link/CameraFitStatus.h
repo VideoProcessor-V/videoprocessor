@@ -89,10 +89,10 @@ namespace CameraLink
 		std::atomic<uint64_t> p2RefusedSeal{ 0 };    // ... rejected at the on-time seal
 		std::atomic<uint64_t> p2RefusedUse{ 0 };     // ... refused at a consumer read
 		std::atomic<uint64_t> aheadEpochRace{ 0 };   // G-A3: FlowOf answered while the vectors-valid epoch moved (refused at the copy)
-		// R3 (photometric refinement of the chosen model; CPU reference). One counter per outcome: nothing is skipped silently.
+		// R3 (photometric refinement of the chosen model). One counter per outcome: nothing is skipped silently.
 		std::atomic<uint64_t> photoRefined{ 0 }, photoFellBack{ 0 }, photoSkippedNoLuma{ 0 }, photoSkippedResolution{ 0 }, photoSkippedOther{ 0 };
-		// PhotometricRefineGpu failure counters (Unavailable / Limit / Ensure / Readback). The GPU form is not driven by the camera worker
-		// (it owns no device), so they read 0 and the status says "cpu reference"; a device-owning driver adds into them.
+		// CE-R3-GPU-FORM: PhotometricRefinerGpu execution, visible CPU fallback, and failure counters (Unavailable / Limit / Ensure / Readback).
+		std::atomic<uint64_t> photoGpuRuns{ 0 }, photoGpuCpuFallbacks{ 0 };
 		std::atomic<uint64_t> photoGpuUnavailable{ 0 }, photoGpuLimit{ 0 }, photoGpuEnsure{ 0 }, photoGpuReadback{ 0 };
 		void NotePhotometric(CameraModel::PhotometricOutcome o)
 		{
@@ -219,13 +219,20 @@ namespace CameraLink
 		d.push_back(graphHasP7 && PhotometricGpuFailures(c) > 0 ? Engaged(kIdPhotometricGpuFailed, b) : Released(kIdPhotometricGpuFailed));
 		return d;
 	}
-	// The R3 status line (always shown while the camera link is active): outcomes and the GPU failure counters; the path is the CPU reference.
+	// The R3 status line (always shown while the camera link is active): outcomes, active path (gpu / cpu fallback / cpu reference), and GPU failure counters.
 	inline std::string PhotometricStatusLine(const FitCounters& c)
 	{
-		char b[400];
-		std::snprintf(b, sizeof(b), "camera photometric refine (cpu reference): %llu refined, %llu fell back, %llu no luma, %llu resolution rule, %llu other; gpu failures %llu unavailable, %llu limit, %llu ensure, %llu readback",
+		const unsigned long long gpuRuns = c.photoGpuRuns.load();
+		const unsigned long long gpuFails = PhotometricGpuFailures(c);
+		const char* path = gpuRuns > 0
+			? (gpuFails > 0 ? "gpu; cpu fallback" : "gpu")
+			: (gpuFails > 0 ? "cpu fallback" : "cpu reference");
+		char b[460];
+		std::snprintf(b, sizeof(b), "camera photometric refine (%s): %llu refined, %llu fell back, %llu no luma, %llu resolution rule, %llu other; gpu runs %llu, cpu fallbacks %llu, gpu failures %llu unavailable, %llu limit, %llu ensure, %llu readback",
+			path,
 			(unsigned long long)c.photoRefined.load(), (unsigned long long)c.photoFellBack.load(), (unsigned long long)c.photoSkippedNoLuma.load(),
 			(unsigned long long)c.photoSkippedResolution.load(), (unsigned long long)c.photoSkippedOther.load(),
+			gpuRuns, (unsigned long long)c.photoGpuCpuFallbacks.load(),
 			(unsigned long long)c.photoGpuUnavailable.load(), (unsigned long long)c.photoGpuLimit.load(),
 			(unsigned long long)c.photoGpuEnsure.load(), (unsigned long long)c.photoGpuReadback.load());
 		return b;
