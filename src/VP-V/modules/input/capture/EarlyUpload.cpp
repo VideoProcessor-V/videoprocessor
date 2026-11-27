@@ -1,6 +1,7 @@
 #include <pch.h>
 #include <VP-V/modules/input/capture/EarlyUpload.h>
 #include <VP-V/modules/input/capture/EarlyUploadBudget.h>
+#include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
 
 #include <libplacebo/d3d11.h>
 #include <dxgi1_4.h>
@@ -548,4 +549,42 @@ std::string EarlyUpload::LastError() const
 {
 	std::lock_guard<std::mutex> guard(lock);
 	return error;
+}
+
+void EarlyUploadHandoff::SetOnWaitForTest(std::function<void()> callback)
+{
+	std::lock_guard<std::mutex> lock(m);
+	onWaitForTest = std::move(callback);
+}
+
+std::shared_ptr<void> EarlyUploadHandoff::Take(Outcome* outcome, bool* firstTake)
+{
+	std::unique_lock<std::mutex> lock(m);
+	if (firstTake)
+		*firstTake = !taken;
+	taken = true;
+	bool waited = false;
+	if (state == State::Pending)
+	{
+		state = State::Abandoned;
+		if (outcome)
+			*outcome = Outcome::Late;
+		return nullptr;
+	}
+	if (state == State::Uploading)
+	{
+		waited = true;
+		if (onWaitForTest)
+			onWaitForTest();   // invoked under m right before cv.wait: producer cannot Finish until Take is parked
+		cv.wait(lock, [this] { return state == State::Attached || state == State::None; });
+	}
+	if (state == State::Attached)
+	{
+		if (outcome)
+			*outcome = waited ? Outcome::WaitedThenEarly : Outcome::Early;
+		return slot;
+	}
+	if (outcome)
+		*outcome = waited ? Outcome::WaitedThenNone : (state == State::Abandoned ? Outcome::AbandonedAgain : Outcome::NoSlot);
+	return nullptr;
 }

@@ -99,6 +99,7 @@ if (tile < int(tiles) && g.y < ts) {
 		deterministicWait(false), deterministicWaitBoundUs(0),
 		deterministicSlackUs(0), deterministicGuardUs(0),
 		deterministicWaitCalls(0), deterministicWaitYields(0),
+		workerPausedForTest(false),
 		bandMemo(nullptr)
 	{
 		chainEst.reset(new SourceIdentity::Chain::ChainEstimator());   // inert until SetChainEnabled(true): no thread, no tap
@@ -1655,7 +1656,7 @@ if (tile < int(tiles) && g.y < ts) {
 			bool have = false;
 			{
 				std::unique_lock<std::mutex> lock(mutex);
-				wake.wait(lock, [this] { return stopping || haveJob || !jobQueue.empty() || discontinuityCause.load(std::memory_order_acquire); });
+				wake.wait(lock, [this] { return stopping || (!workerPausedForTest && (haveJob || !jobQueue.empty() || discontinuityCause.load(std::memory_order_acquire))); });
 				if (stopping) return;
 				cause = discontinuityCause.exchange(nullptr, std::memory_order_acq_rel);
 				if (!jobQueue.empty())
@@ -3141,6 +3142,24 @@ if (tile < int(tiles) && g.y < ts) {
 				jobsDropped.fetch_add(1, std::memory_order_relaxed);
 			}
 			jobQueue.push_back(std::move(j));
+		}
+		wake.notify_all();
+	}
+
+	void Monitor::SetWorkerPausedForTest(bool paused)
+	{
+		if (paused)
+		{
+			// Acquire evidenceMutex before mutex (same lock order as Worker/ResetEvidence) so any in-flight
+			// analysis finishes before returning.
+			std::lock_guard<std::mutex> evidenceGuard(evidenceMutex);
+			std::lock_guard<std::mutex> lock(mutex);
+			workerPausedForTest = true;
+			return;
+		}
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			workerPausedForTest = false;
 		}
 		wake.notify_all();
 	}

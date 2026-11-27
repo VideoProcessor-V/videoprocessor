@@ -263,6 +263,9 @@ namespace SourceResolutionMonitor
 		// the worker has analysed it.
 		void SubmitJobForTest(const std::vector<float>& tiles, int count, double seconds, int nativeWidth, int nativeHeight,
 			int baseTiles, int tileSize, double blackLevel, uint64_t sequence);
+		// Tests (TQ-IN-S14): deterministically hold the real worker thread in its wait loop (stopping still wakes it)
+		// so bounded-queue overflow drops (> kJobQueueCap) can be verified without timing races.
+		void SetWorkerPausedForTest(bool paused);
 		size_t HeldCount() const { std::lock_guard<std::mutex> lock(mutex); return heldCount; }
 		// Tests: register a frame as copied and in flight (what Frame() does), so ReadyFor sees it
 		// until AnalyseTilesForTest (given its sequence) completes it.
@@ -739,6 +742,7 @@ namespace SourceResolutionMonitor
 		std::condition_variable wake;
 		bool stopping = false;
 		bool haveJob = false;
+		bool workerPausedForTest;   // guarded by `mutex` (initialized false in Monitor::Monitor)
 		Job job;
 		std::atomic<const char*> discontinuityCause{ nullptr };
 		std::atomic<uint64_t> streamKey{ 0 };                       // R3 (SetStreamKey)

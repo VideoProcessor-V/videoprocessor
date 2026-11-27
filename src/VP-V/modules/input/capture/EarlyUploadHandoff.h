@@ -20,6 +20,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -123,35 +124,12 @@ public:
 	// Render thread: the slot (a copy; a payload may be drawn several times) or
 	// null. Never blocks unless an upload is running. firstTake: true on the
 	// payload's first Take only (count per payload, not per draw).
-	std::shared_ptr<void> Take(Outcome* outcome, bool* firstTake = nullptr)
-	{
-		std::unique_lock<std::mutex> lock(m);
-		if (firstTake)
-			*firstTake = !taken;
-		taken = true;
-		bool waited = false;
-		if (state == State::Pending)
-		{
-			state = State::Abandoned;
-			if (outcome)
-				*outcome = Outcome::Late;
-			return nullptr;
-		}
-		if (state == State::Uploading)
-		{
-			waited = true;
-			cv.wait(lock, [this] { return state == State::Attached || state == State::None; });
-		}
-		if (state == State::Attached)
-		{
-			if (outcome)
-				*outcome = waited ? Outcome::WaitedThenEarly : Outcome::Early;
-			return slot;
-		}
-		if (outcome)
-			*outcome = waited ? Outcome::WaitedThenNone : (state == State::Abandoned ? Outcome::AbandonedAgain : Outcome::NoSlot);
-		return nullptr;
-	}
+	// Body compiled in EarlyUpload.cpp so Bill TUs carry declarations only.
+	std::shared_ptr<void> Take(Outcome* outcome, bool* firstTake = nullptr);
+
+	// Tests (TQ-IN-S2): optional hook invoked under `m` right before cv.wait when Take() observes
+	// State::Uploading, letting a test deterministically park Take() before calling Finish(). Null in production.
+	void SetOnWaitForTest(std::function<void()> callback);
 
 	// P10 D5 (refs/118 s3): a NON-MUTATING read for a second reader of a queued frame's slot (the P13 source ring). Returns the
 	// slot (a copy) only in the Attached state; otherwise null, with the state in *observed (Pending / Uploading = not yet; None /
@@ -177,4 +155,5 @@ private:
 	State state = State::Pending;
 	std::shared_ptr<void> slot;
 	bool taken = false;   // render thread, under m
+	std::function<void()> onWaitForTest;   // under m; null in production
 };
