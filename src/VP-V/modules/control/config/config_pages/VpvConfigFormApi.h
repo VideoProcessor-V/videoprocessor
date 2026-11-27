@@ -87,6 +87,7 @@ namespace Vpv
 		std::function<void(const QString&, const QString&, const QString&)> setValueFn;
 		std::function<void()> markDirtyFn;
 		std::function<QStringList(const QString&)> profileSectionsFn;
+		std::function<ConfigEditorCore::ConfigDocument*()> documentFn;
 		FunctionEditorKit kit;
 
 		QString value(const QString& section, const QString& key) const override
@@ -97,6 +98,10 @@ namespace Vpv
 		QStringList profileSections(const QString& root) const override
 		{ return profileSectionsFn ? profileSectionsFn(root) : QStringList(); }
 		ConfigPageHost::EditorKit* editorKit() override { return &kit; }
+		ConfigEditorCore::ConfigDocument* document() override
+		{ return documentFn ? documentFn() : nullptr; }
+		const ConfigEditorCore::ConfigDocument* document() const override
+		{ return documentFn ? documentFn() : nullptr; }
 	};
 
 	// S4A A4 (refs/112 pattern P2): the editor's VP-V seams, defined in ConfigEditorAccess.inl (included once, at the end

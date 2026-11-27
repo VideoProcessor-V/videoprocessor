@@ -3,9 +3,7 @@
 //
 // S4A A4 (refs/112 pattern P2): the Config editor's VP-V seams as one friend struct. Bill's
 // ConfigEditorWindow.h carries one `friend struct Vpv::ConfigEditorAccess;` line and
-// ConfigEditorWindow.cpp includes this file once, at its end (the editor's anonymous-namespace helpers
-// ResponsiveCardGrid, helpLabel, controlName and sandboxPreview are visible there). The three seams it replaces
-// were 100 hook lines of lambdas in the editor; their bodies are unchanged and now live here:
+// ConfigEditorWindow.cpp includes this file once, at its end.
 //   BindFormApi            fills formApi_ and its EditorKit for the provider pages (constructor);
 //   BuildVpvPages          appends the provider sub-pages and the master VP-V page (shell build).
 // Included only by ConfigEditorWindow.cpp; nothing here runs unless the editor calls it.
@@ -38,6 +36,7 @@ namespace Vpv
 		};
 		formApi.markDirtyFn = [self] { if (self) self->markDirty(); };
 		formApi.profileSectionsFn = [self](const QString& root) { return self ? self->profileSections(root) : QStringList(); };
+		formApi.documentFn = [self]() -> ConfigEditorCore::ConfigDocument* { return (self && self->configurationLoaded_) ? self->document_.get() : nullptr; };
 		// The editor's own field helpers and services for provider pages (ConfigPageHost::EditorKit).
 		FunctionEditorKit& kit = formApi.kit;
 		kit.valueFn = readValue;
