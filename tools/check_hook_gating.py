@@ -160,50 +160,33 @@ ALLOW_CALLEES = [
                "logic moved out of the host (host = call sites only); VP options inside are either/or on settings the Original "
                "table forces off; UpdatePipelineSlots is what applies ApplyOriginalPathway. Proof: IngressPolicyTests, "
                "QueueTimingPolicy, PipelineSkeletonTests (Original pathway), OriginalPathwayByteIdenticalToBill."},
-    {"callee": r"Vpv::Ingress::(CallbackGate::Use|Take|ToRecord)|m_ingressGate\.(CloseAndDrain|Open)",
-     "reason": "P10-8 callback lifetime gate (queue_timing CallbackGate.h) and the C7b cadence facts hand-over: object lifetime "
-               "/ record plumbing with no picture or timing effect; the cadence record is only built while "
-               "frame_analysis_store is on (Original row: off). Proof: CallbackGateCoverageTests, FrameAnalysisStoreTests."},
-    {"callee": r"Vpv::(MakeRendererAbiBridge|PluginGuard::(Check|Attach)|AttachedForCreate|RegisterConfigProviders)|m_abiBridge\.(reset)|m_abiBridge->Query",
-     "reason": "the ABI attach / extension query (abi\\RendererAbiBridge.h, VpvPluginGuard.h): the plumbing through which the "
-               "VP-V settings module (and the Original overlay) reach the renderer at all; no pathway can run without it. "
+    {"callee": r"Vpv::(MakeRendererAbiBridge|PluginGuard::(Check|Attach)|AttachedForCreate|RegisterConfigProviders|CreateRenderer)|m_abiBridge\.(reset)|m_abiBridge->Query",
+     "reason": "the ABI attach / renderer factory / extension query (abi\\RendererAbiBridge.h, VpvPluginGuard.h, control\\renderer\\VpvRenderer.cpp): "
+               "the plumbing through which the VP-V settings module (and the Original overlay) reach the renderer at all; no pathway can run without it. "
                "Proof: LibplaceboPluginProxyTests, BillIdenticalSchemaTests."},
+    {"callee": r"Vpv::HostAccess::(ApplyDeviceParamsFromEnvironment|PlanPresentFor|AfterPresentFor|PlanOutputsFor|DecideIngressFor|IngressFor|"
+               r"OnConvertedFrameFor|AfterPublishFor|PlanMotionProducer|CollectFrameHooks|DrawFrame|NotifyBacklogDrop|OnFrameEnqueued|"
+               r"OnConvertedPublished|OnFrameDequeued|CollectPreviewAhead|RunPreviewAheadWalks|AnalyzeScene)",
+     "reason": "Stage B one-line host adapters (control\\renderer\\VpvHostAccess.h, host\\LvrHostAccess.inl, segments\\CoreSegments.inl, "
+               "segments\\EntranceHostMembers.inl): every adapter gates on OriginalPathway() or delegates strictly to Bill's untouched behaviour "
+               "in Original (test adapter env unset in production, AnalyzeScene calls Bill's SceneDetector::Analyze verbatim on Original, "
+               "PlanMotionProducer only stops leftover producers on Original). Proof: OriginalPathwayByteIdenticalToBill, EntranceHookTests, "
+               "VectorEngineHookTests, DiagnosticsAdapterTests."},
     {"callee": r"PassTimers::Inbox::Motion\(\)\.DrainInto",
      "reason": "pass-timer telemetry drain (control\\diagnostics PassTimers): a pure observer of timing records; writes nothing "
                "Bill reads. Proof: PassTimersTests."},
-    {"callee": r"vectorEngine\.PlanProducer",
-     "reason": "the optical-flow producer LIFECYCLE (motion\\estimation VectorEngine.cpp PlanProducer -> ProducerPlan::Lifecycle): "
-               "in Original (optical_flow off, vector_demand off, motion_ahead_frames 0, no matcher: OriginalPathway.h rows) the plan "
-               "can only STOP a producer left over from a live pathway switch, never start one; gating the call would leak that "
-               "producer. Proof: ProducerPlanTests (lifecycle table), VectorEngineHookTests."},
     {"callee": r"rebaseWarmup\.Stop",
      "reason": "teardown of the FX-RB warm-up worker (scaling\\rebase RebaseWarmupJob.h): the worker starts only on the VP-V "
                "pathway (its Frame() call carries !pipelineSlots.OriginalPathway()), but a live switch to Original must still "
                "stop a running worker at GPU release; no worker = no effect. Proof: RebaseWarmupGateTests."},
-    {"callee": r"VpDiagnostics::(TestAdapterFromEnvironment|D3D11DebugFromEnvironment)",
-     "reason": "TEST / DEBUG ENVIRONMENT switches (control\\diagnostics DiagnosticsAdapter.h): VP_TEST_ADAPTER / VP_D3D11_DEBUG are "
-               "unset in production, so the call does nothing; the capture harness decides the adapter for BOTH renders (refs/106, "
-               "the P5c lane). Gating them off in Original would put the Original render on a different GPU than the VP-V render "
-               "in every same-adapter comparison test. Proof: DiagnosticsAdapterTests."},
 ]
 
 # Allow-list by SITE: file + a text fragment unique to the statement + reason. Keep it short.
 ALLOW_SITES = [
-    {"file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp", "pattern": r"\bbuiltImpl\b",
-     "reason": "P10-8: Bill's own `m_impl` construction split in three statements so the callback lifetime gate closes between "
-               "the old and the new Impl (the same object, built and installed in the same order). Proof: CallbackGateCoverageTests."},
-    {"file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp", "pattern": r"\bingressUse\b",
-     "reason": "P10-8: the callback lifetime gate refuses a capture / file callback only while the Impl is being replaced "
-               "(Bill's code would touch a destroyed Impl: a crash fix, DIV register P10-8); never during steady rendering. "
-               "Proof: CallbackGateCoverageTests."},
-    {"file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp", "pattern": r"deviceParams\.adapter = testAdapter",
-     "reason": "the VP_TEST_ADAPTER result applied to Bill's device parameters: set only when the test environment names an "
-               "adapter (unset in production and by the capture harness for both renders); see the VpDiagnostics callee entry."},
     {"file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp", "pattern": r"\bPlanEntrance\(renderImage\b",
-     "reason": "owner REVERT 2026-11-12 (r2/p4-original-srcres-feed): the P4 e-i move stopped feeding the source-resolution monitor in "
-               "Original; pre-P4 (77fe0397e) that feed ran in Original. In Original the body feeds and configures the monitor and "
-               "returns before any VP-V stage (EntrancePlanner.inl). Proof: EntranceHookTests "
-               "TheEntranceSiteSitsBeforeTheEntranceDecisionsAndOutsideTheDrawCallback. CONFIRMED by the coordinator 2026-11-12 18:34 (rule 9; full pre-P4 Original behaviour: feed, sourceAutoActive, AutoFactors, kernel ID)."},
+     "reason": "Owner Ruling G2 (2026-11-24, superseding 2026-11-12 revert): in Original, EntrancePlanner.inl PlanEntrance clears "
+               "output_fbo_float32, sourceAutoActive, and sourceRebase.Kernel() and returns immediately BEFORE SRM GPU tiles, readback, "
+               "AutoFactors, and CPU FFTs. Proof: OriginalPathwayByteIdenticalToBill, EntranceHookTests."},
     {"file": "src/VideoProcessor-Config/ConfigEditorWindow.cpp", "pattern": r"\bdetailPulse\b", "symbol": "detailPulse",
      "reason": "name collision, not a VP-V reference: a ConfigEditorWindow.cpp LOCAL named detailPulse (lines 10230-10231) shares its "
                "spelling with the EntranceSegment.h:114 member (DPTR-OFF, r2/dptr-off). Granted by the coordinator, "
@@ -2099,12 +2082,30 @@ def hook_lines_metric(tree, per_file, h2, added_by_file, no_git, root):
             "baseline_error": base_error, "errors": errors, "over": over + tu_over, "tu_over": tu_over, "ratchet": ratchet}
 
 
+def resolve_default_base(root):
+    """s10m BILLID externalization: resolve Bill's baseline ref from VP_BILL_BASE_REF,
+    docs/audit/hook-lines-baseline.json base_ref, or DEFAULT_BASE (a591ad3b5).
+    Caller still validates with bill_tip_check() so any tree containing src/VP-V/ fails closed."""
+    env_ref = os.environ.get("VP_BILL_BASE_REF", "").strip()
+    if env_ref:
+        return env_ref
+    bl_path = os.path.join(root, *HOOK_LINES_PATH.split("/"))
+    try:
+        doc = vp_footprint.read_json(bl_path)
+        ref = str(doc.get("base_ref") or "").strip() if isinstance(doc, dict) else ""
+        if ref:
+            return ref
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_BASE
+
+
 def run(root, base_ref, only=None, no_git=False, fail_untagged=False, rev=None, since=None):
     tree = Tree(root, rev)
     if not no_git and bill_tip_check(root, base_ref):
-        raise SystemExit("--base-ref %s has src/VP-V/ in its tree: it is one of OUR tips, not Bill's baseline (a591ad3b5). "
+        raise SystemExit("--base-ref %s has src/VP-V/ in its tree: it is one of OUR tips, not Bill's baseline (%s). "
                          "To report only what a branch ADDED since a merge base, use --since <merge-base> (the Bill baseline stays "
-                         "--base-ref)." % base_ref)
+                         "--base-ref)." % (base_ref, DEFAULT_BASE))
     vp_slots = vp_slots_from(tree)
     gated = gated_markers(tree, tree.code_files())
     allow_used = {}
@@ -2745,7 +2746,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Fail on a VP-V hook in a Bill file that is not gated off in the Original pathway.")
     ap.add_argument("--selftest", action="store_true", help="run the H2 metric selftests (T1-T13) and exit")
     ap.add_argument("--root", default=os.path.dirname(HERE))
-    ap.add_argument("--base-ref", default=DEFAULT_BASE)
+    ap.add_argument("--base-ref", default=None)
     ap.add_argument("--files", nargs="*")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--fail-untagged", action="store_true")
@@ -2775,6 +2776,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
+    if not args.base_ref:
+        args.base_ref = resolve_default_base(args.root)
     if args.rebase_to:
         if not args.write_hook_lines_baseline or args.no_git or args.migrate or args.relocation:
             print("--rebase-to needs --write-hook-lines-baseline, git mode, and no --migrate / --relocation")
