@@ -60,6 +60,15 @@ namespace SdrToneShape
 		return settings.recovery < 0.0 ? std::max(0.0, profileRecovery) : settings.recovery;
 	}
 
+	// W4-6.7 (T2#4): P10g grain gate for highlight recovery, derived from quantization/grain SNR:
+	// grainLo = 0.5 10-bit code, grainHi = 2.5 10-bit codes, scaled by 2^(colorDepth - 10).
+	inline double GrainGate(double p10gGrainStdCodes, int colorDepth = 10)
+	{
+		if (!(p10gGrainStdCodes > 0.0) || !std::isfinite(p10gGrainStdCodes)) return 1.0;
+		const double scale = std::ldexp(1.0, (std::max)(1, (std::min)(16, colorDepth)) - 10);
+		return 1.0 - RampMath::Smoothstep(0.5 * scale, 2.5 * scale, p10gGrainStdCodes);
+	}
+
 	// GEM-004 (Gemini colour-dv-hdr MUST-4 part 1, applied as written): the fallback for the host's state
 	// (0 off, 1 active, 2 off for HDR, 3 shader did not load, 4 off with a calibration LUT). State 4 is
 	// requested but not applied, so it is engaged and listed, never silently released (ADR-0001).

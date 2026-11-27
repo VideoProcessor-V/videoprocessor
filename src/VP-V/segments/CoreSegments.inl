@@ -155,6 +155,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
             colourFrame.tone.strength = SdrToneShape::EffectiveStrength(activeSettings.sdrTone);
             colourFrame.tone.eotf = LedDisplayGamma(target.color.transfer);
             colourFrame.tone.recovery = SdrToneShape::EffectiveRecovery(activeSettings.sdrTone, colorMap->contrast_recovery);
+            colourFrame.tone.grainGate = OutputSegments::OutputColourSegment::ResolveToneShapeGrainGate(this, sourceSequence, renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10, colourFrame.tone.grainGateFallback);
         }
         sdrToneShapeState = state;
     }
@@ -165,10 +166,11 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         {
             sdrToneShapeLogged = state;
             static const char* const names[] = { "off", "active", "off for HDR", "NOT applied (shaders\\SDR tone shape.glsl did not load)", "off with a calibration LUT (it would act after the LUT)" };
-            DebugLog::Log("SDR tone shape: %s (shape %s, headroom %.2f, knee start %.2f, strength %.2f, recovery %s)",
+            DebugLog::Log("SDR tone shape: %s (shape %s, headroom %.2f, knee start %.2f, strength %.2f, recovery %s, grain_gate %.2f%s%s)",
                 names[state], activeSettings.sdrTone.knee ? "knee" : "off", activeSettings.sdrTone.headroom,
                 activeSettings.sdrTone.kneeStart, activeSettings.sdrTone.kneeStrength,
-                activeSettings.sdrTone.recovery < 0.0 ? "auto" : std::to_string(activeSettings.sdrTone.recovery).c_str());
+                activeSettings.sdrTone.recovery < 0.0 ? "auto" : std::to_string(activeSettings.sdrTone.recovery).c_str(),
+                colourFrame.tone.grainGate, colourFrame.tone.grainGateFallback.empty() ? "" : "; ", colourFrame.tone.grainGateFallback.c_str());
         }
     };
     // WP-14 (DvHostStage), phase 1: the Dolby-style curve hook (dv_tone_mapping), the L8 / L2 trims

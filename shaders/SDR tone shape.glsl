@@ -55,6 +55,13 @@
 //!MAXIMUM 2.0
 0.0
 
+//!PARAM grain_gate
+//!DESC P10g grain gate on contrast recovery (1 = clean, 0 = heavy grain)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+1.0
+
 //!HOOK PREOUTPUT
 //!BIND HOOKED
 //!DESC VideoProcessor SDR tone shape
@@ -93,18 +100,28 @@ vec4 hook()
         vec3 kneed = mix(yc, rolled, strength) + m * max(y - vec3(white), vec3(0.0));
         shaped = mix(y, kneed, above);
         slope = mix(vec3(1.0), m, above);
-        if (recovery > 0.0 && any(greaterThan(above, vec3(0.0))))
+        if (recovery > 0.0 && grain_gate > 0.0 && any(greaterThan(above, vec3(0.0))))
         {
-            // The local detail (the picture minus a 5x5-footprint blur, in
-            // linear light), returned where the knee flattened it.
-            vec3 blur = vec3(0.0);
-            for (int j = -1; j <= 1; ++j)
-                for (int i = -1; i <= 1; ++i)
-                    blur += (i == 0 && j == 0) ? L : to_linear(HOOKED_texOff(vec2(2 * i, 2 * j)).rgb);   // GEM-015 (AMEND): centre reused, sum order kept
-            vec3 detail = L - blur / 9.0;
-            shaped += recovery * (vec3(1.0) - slope) * (1.0 - headroom) * detail;
-            // POD2-M2: prevent positive inputs from inverting into negative BTB under large negative detail.
-            shaped = mix(shaped, max(shaped, vec3(0.0)), vec3(greaterThanEqual(color.rgb, vec3(0.0))));
+            // W4-6.7 (T2#4): stride-1 smooth 3x3 binomial Gaussian ([1,2,1]x[1,2,1]/16, reusing center L)
+            // + luminance-proportional hue-preserving recovery gated by P10g grain_gate.
+            vec3 s1 = to_linear(HOOKED_texOff(vec2(-1.0,  0.0)).rgb) +
+                      to_linear(HOOKED_texOff(vec2( 1.0,  0.0)).rgb) +
+                      to_linear(HOOKED_texOff(vec2( 0.0, -1.0)).rgb) +
+                      to_linear(HOOKED_texOff(vec2( 0.0,  1.0)).rgb);
+            vec3 s2 = to_linear(HOOKED_texOff(vec2(-1.0, -1.0)).rgb) +
+                      to_linear(HOOKED_texOff(vec2( 1.0, -1.0)).rgb) +
+                      to_linear(HOOKED_texOff(vec2(-1.0,  1.0)).rgb) +
+                      to_linear(HOOKED_texOff(vec2( 1.0,  1.0)).rgb);
+            vec3 blur = (4.0 * L + 2.0 * s1 + s2) * (1.0 / 16.0);
+            const vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
+            float Y = dot(L, lumaW);
+            float Y_blur = dot(blur, lumaW);
+            float Y_shaped = dot(shaped, lumaW);
+            float detail_Y = Y - Y_blur;
+            float slope_Y = dot(slope, lumaW);
+            float gain = (Y_shaped > 1e-6) ? max(0.0, (Y_shaped + recovery * grain_gate * (1.0 - slope_Y) * (1.0 - headroom) * detail_Y) / Y_shaped) : 1.0;
+            // Scale positive channels proportionally (preserving exact R:G:B chromaticity and keeping BTB untouched).
+            shaped = mix(shaped, shaped * gain, vec3(greaterThanEqual(color.rgb, vec3(0.0))));
         }
     }
     color.rgb = sign(shaped) * pow(abs(shaped), vec3(1.0 / eotf));
