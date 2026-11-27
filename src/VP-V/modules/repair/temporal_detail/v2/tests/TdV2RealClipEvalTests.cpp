@@ -1012,6 +1012,17 @@ public:
 			a41k3.bokehMatchDelta = kBokehMatchDeltaNormal;
 			a41k3.enableRegionDeband = true;
 			arms.push_back(AblationArmSpec{ "16_Blind_A4_1_k3", false, false, a41k3, false, false });
+
+			Config p4DpbK2 = k2;
+			p4DpbK2.enableAnchoredCarry = true;
+			p4DpbK2.enableDpbDetailBankV2 = true;
+			arms.push_back(AblationArmSpec{ "17_Blind_Pass4_DPB_k2", false, false, p4DpbK2, false, false });
+
+			Config p4RtLmK2 = MakePreset(Preset::RealTime, Mode::On);
+			p4RtLmK2.sourceBits = 10;
+			p4RtLmK2.pixelBoundKappa = 2.0;
+			p4RtLmK2.realTimeLmOnly = true;
+			arms.push_back(AblationArmSpec{ "18_RealTime_Pass4_LmOnly_k2", false, false, p4RtLmK2, false, false });
 		}
 
 		std::ostringstream report;
@@ -1227,6 +1238,36 @@ public:
 				evalRoleMode("AlignedSharpnessA2e", rolesAligned);
 				evalRoleMode("NonBlockPictureStep", rolesNonBlock);
 				evalRoleMode("LegacyBlockEdge8px", rolesLeg8);
+
+				ForensicPeakV2Config fCfgP4;
+				fCfgP4.enableForensicGopPeakV2 = true;
+				fCfgP4.enableCadenceLock = true;
+				TdV2FrameRoleDetector detForP4(2, fCfgP4);
+				AlignedSharpnessTracker sharpTrackerP4;
+				std::vector<QualityPattern::Record> rolesForensicP4(static_cast<size_t>(nFrames));
+				for (int t = 0; t < nFrames; ++t)
+				{
+					AlignedSharpnessSummary asP4;
+					asP4.exactCopyFracPrev1 = nonBlockSummaries[t].exactCopyFracPrev1;
+					asP4.exactCopyFracPrev2 = nonBlockSummaries[t].exactCopyFracPrev2;
+					const double* prevCl = (t >= 1) ? recCleanY[t - 1].v.data() : nullptr;
+					const double* nextCl = (t + 1 < nFrames) ? recCleanY[t + 1].v.data() : nullptr;
+					const double* prevRw = (t >= 1) ? recFrames[t - 1].y.v.data() : nullptr;
+					const ForensicFrameSignals fSig = ComputeForensicFrameSignals(
+						fCfgP4, recFrames[t].y.v.data(), prevRw, recCleanY[t].v.data(), prevCl, nextCl,
+						cropW, cropH, recRetainedGrainVar[t].data(), 0.0, cellPx, 10);
+					FrameRoleEvidence evP4 = sharpTrackerP4.PushPairAndBuildEvidence(
+						static_cast<uint64_t>(t), asP4, nullptr, false, false, 10);
+					evP4.qualityScore = static_cast<double>(rolesAligned[t].score) / 65535.0;
+					evP4.alignedSharpnessScore = evP4.qualityScore;
+					evP4.hasAlignedSharpness = (t >= 1);
+					evP4.ApplyForensicSignals(fSig);
+					recordDecision(rolesForensicP4, detForP4.PushAndClassify(evP4));
+				}
+				for (const auto& fd : detForP4.FlushEndOfStream())
+					if (fd.produced && fd.record.seq < rolesForensicP4.size())
+						rolesForensicP4[static_cast<size_t>(fd.record.seq)] = fd.record;
+				evalRoleMode("ForensicPeakV2_Pass4", rolesForensicP4);
 			}
 
 			// Select detected peak indices from AlignedSharpnessA2e (always seeding frame 0 as initial anchor peak).
@@ -1337,16 +1378,19 @@ public:
 						{
 							fIn.prevPeak.cleanPlane = &recCleanY[prevPeakIdx[t]];
 							fIn.prevPeak.motion = &prevPeakMv[t];
+							fIn.prevPeak.frameSpan = t - prevPeakIdx[t];
 							if (cfg.enableAnchoredCarry)
 							{
 								fIn.hasAnchorComposedMotion = true;
 								fIn.anchorComposedMotion = prevPeakMv[t];
+								fIn.anchorFrameSpan = t - prevPeakIdx[t];
 							}
 						}
 						else if (isPeakFrame[t] && t > 0 && prevPeakIdx[t] >= 0 && cfg.enableAnchoredCarry)
 						{
 							fIn.hasAnchorComposedMotion = true;
 							fIn.anchorComposedMotion = prevPeakMv[t];
+							fIn.anchorFrameSpan = t - prevPeakIdx[t];
 							fIn.hasDirectPeakToPeakMotion = true;
 							fIn.directPeakToPeakMotion = prevPeakMv[t];
 						}
@@ -1354,6 +1398,7 @@ public:
 						{
 							fIn.nextPeak.cleanPlane = &recCleanY[nextPeakIdx[t]];
 							fIn.nextPeak.motion = &nextPeakMv[t];
+							fIn.nextPeak.frameSpan = nextPeakIdx[t] - t;
 						}
 
 						if (arm.feedNonBlockStepPrior && nonBlockSummaries[t].stepMean > 0.0)
@@ -1390,12 +1435,14 @@ public:
 								cIn.prevPeak.cleanCb = &recFrames[prevPeakIdx[t]].cb;
 								cIn.prevPeak.cleanCr = &recFrames[prevPeakIdx[t]].cr;
 								cIn.prevPeak.lumaMotion = &prevPeakMv[t];
+								cIn.prevPeak.frameSpan = t - prevPeakIdx[t];
 							}
 							if (nextPeakIdx[t] >= 0)
 							{
 								cIn.nextPeak.cleanCb = &recFrames[nextPeakIdx[t]].cb;
 								cIn.nextPeak.cleanCr = &recFrames[nextPeakIdx[t]].cr;
 								cIn.nextPeak.lumaMotion = &nextPeakMv[t];
+								cIn.nextPeak.frameSpan = nextPeakIdx[t] - t;
 							}
 							std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> packedLw;
 							if (cfg.chromaReuseLumaWeights && lRes.lumaActiveRefCount > 0)
