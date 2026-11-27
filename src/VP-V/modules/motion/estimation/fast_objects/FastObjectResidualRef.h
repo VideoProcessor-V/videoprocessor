@@ -110,6 +110,7 @@ namespace FastObjects
 		bool clutterOverflow = false;
 		bool chromaUsed = false;
 		bool causalMode = false;
+		bool usedCameraFallback = false; // True when derived 2-DOF fast-pan translation fallback bridged missing P7 (Rule 4)
 		float noiseSigmaEst = 0.0f; // Estimated baseline diff noise floor (sqrt(2*sigma_g^2 + 2*sigma_q^2))
 
 		void Clear()
@@ -124,6 +125,7 @@ namespace FastObjects
 			clutterOverflow = false;
 			chromaUsed = false;
 			causalMode = false;
+			usedCameraFallback = false;
 			noiseSigmaEst = 0.0f;
 		}
 	};
@@ -177,8 +179,44 @@ namespace FastObjects
 		bool cachedGuardHasExcluded = false;
 		bool cachedGuardHasWater = false;
 
+		// Pre-allocated coarse-pyramid scratch buffers for M7-1 2-DOF fast-pan camera fallback (zero steady-state allocs).
+		std::vector<float> panCoarseA;
+		std::vector<float> panCoarseB;
+		std::vector<float> panMidA;
+		std::vector<float> panMidB;
+
 		void Reserve(int width, int height, int guardGridW = 0, int guardGridH = 0);
 	};
+
+	// Result of derived 2-DOF global translation fallback when upstream P7 camera lock drops during fast whip-pans (M7-1).
+	struct FastPanCameraFallbackResult
+	{
+		bool prevRecovered = false;
+		bool nextRecovered = false;
+		CameraModel::Params camPrevToCur;
+		CameraModel::Params camCurToNext;
+		double camSigmaPx = 0.0;
+		double prevMadRatio = 1.0; // madComp / madSpatial (accepted only when <= 0.25)
+		double nextMadRatio = 1.0;
+	};
+
+	// Estimates missing prev->cur and/or cur->next 2-DOF global camera translation on coarse-to-fine luma pyramids
+	// when upstream P7 dropped (!camPrevUsable || !camNextUsable). Strictly gated by residual-to-spatial-contrast
+	// coherence (<= 0.25), pan improvement (<= 0.5x zero-shift MAD), and peak uniqueness (<= 0.85x ring MAD) so
+	// waterfalls, film grain, and chaotic crowd pans cleanly return false (0.000 false locks/sec).
+	bool EstimateFastPanCameraFallback(
+		const Config& cfg,
+		const ResidualInput& in,
+		ResidualWorkspace& ws,
+		FastPanCameraFallbackResult& out);
+
+	// Convenience helper (for both CPU and GPU pipelines): if cfg.enableFastPanCameraFallback && !inOut.sceneDiscontinuity
+	// and either camera is unusable, fills the missing pair(s) in-place and sets *outUsedFallback = true when recovered.
+	bool ApplyFastPanCameraFallback(
+		const Config& cfg,
+		ResidualInput& inOut,
+		ResidualWorkspace& ws,
+		bool* outUsedFallback = nullptr);
 
 	// Runs Stage A on a 3-frame triplet. Deterministic, fixed scan order, zero static state.
 	// Returns true if Stage A executed (even when 0 blobs found); returns false on hard abstain

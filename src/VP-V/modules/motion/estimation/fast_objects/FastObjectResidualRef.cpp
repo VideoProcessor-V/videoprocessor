@@ -321,6 +321,511 @@ namespace FastObjects
 			guardBfsQueue.reserve(64);
 			guardCompIndices.reserve(64);
 		}
+		panCoarseA.reserve(160u * 96u);
+		panCoarseB.reserve(160u * 96u);
+		panMidA.reserve(320u * 192u);
+		panMidB.reserve(320u * 192u);
+	}
+
+	namespace
+	{
+		inline bool IsPanBlockExcluded(
+			const ResidualInput& in,
+			double srcX,
+			double srcY,
+			double invGuardBlock)
+		{
+			if (in.guardGridW <= 0 || in.guardGridH <= 0 || !(in.guardBlockSrcPx > 0.0))
+				return false;
+			if (!in.blockExcluded && !in.blockLabels && !in.waterProb)
+				return false;
+			const int gx = std::min(std::max(static_cast<int>(std::floor(srcX * invGuardBlock)), 0), in.guardGridW - 1);
+			const int gy = std::min(std::max(static_cast<int>(std::floor(srcY * invGuardBlock)), 0), in.guardGridH - 1);
+			const size_t gidx = static_cast<size_t>(gy) * static_cast<size_t>(in.guardGridW) + static_cast<size_t>(gx);
+			if (in.blockExcluded && in.blockExcluded[gidx] != 0)
+				return true;
+			if (in.blockLabels && in.blockLabels[gidx] == static_cast<uint8_t>(CameraModel::Label::Overlay))
+				return true;
+			if (in.waterProb && static_cast<double>(in.waterProb[gidx]) >= kWaterProbThreshold)
+				return true;
+			return false;
+		}
+
+		// Coarse-to-fine 2-DOF global translation estimator for a single pair (from -> to) with strict
+		// coherence, pan-gain, and peak-uniqueness gates (Rule 1: zero arbitrary clip-fitted thresholds).
+		bool EstimatePairTranslation2Dof(
+			const ResidualInput& in,
+			const float* fromPlane,
+			const float* toPlane,
+			bool fadeFrom,
+			double fadeGainFrom,
+			double fadeOffFrom,
+			bool fadeTo,
+			double fadeGainTo,
+			double fadeOffTo,
+			const CameraModel::Rect& pic,
+			double quantSigma,
+			ResidualWorkspace& ws,
+			double& outDxSrc,
+			double& outDySrc,
+			double& outCamSigmaPx,
+			double& outMadRatio)
+		{
+			outDxSrc = 0.0;
+			outDySrc = 0.0;
+			outCamSigmaPx = 0.0;
+			outMadRatio = 1.0;
+
+			const int w = in.width;
+			const int h = in.height;
+			const double scale = static_cast<double>(in.sourceScale);
+			if (!fromPlane || !toPlane || w < 32 || h < 24 || !(scale > 0.0))
+				return false;
+
+			const int xMin = std::max(0, static_cast<int>(std::floor(static_cast<double>(pic.left) / scale)));
+			const int yMin = std::max(0, static_cast<int>(std::floor(static_cast<double>(pic.top) / scale)));
+			const int xMax = std::min(w, static_cast<int>(std::ceil(static_cast<double>(pic.right) / scale)));
+			const int yMax = std::min(h, static_cast<int>(std::ceil(static_cast<double>(pic.bottom) / scale)));
+			const int activeW = xMax - xMin;
+			const int activeH = yMax - yMin;
+			if (activeW < 32 || activeH < 24)
+				return false;
+
+			// Choose power-of-2 coarse stride S in {2, 4, 8, 16} so coarse width sits near [64, 128].
+			int coarseStride = 2;
+			while (coarseStride < 16 && (activeW / (coarseStride * 2)) >= 64 && (activeH / (coarseStride * 2)) >= 36)
+				coarseStride *= 2;
+			const int midStride = std::max(1, coarseStride / 2);
+			const int mw = activeW / midStride;
+			const int mh = activeH / midStride;
+			const int cw = mw / 2;
+			const int ch = mh / 2;
+			if (cw < 16 || ch < 12)
+				return false;
+
+			auto normFrom = [&](float v) -> float
+			{
+				return (fadeFrom && std::fabs(fadeGainFrom) > 1e-6)
+					? static_cast<float>((static_cast<double>(v) - fadeOffFrom) / fadeGainFrom)
+					: v;
+			};
+			auto normTo = [&](float v) -> float
+			{
+				return (fadeTo && std::fabs(fadeGainTo) > 1e-6)
+					? static_cast<float>((static_cast<double>(v) - fadeOffTo) / fadeGainTo)
+					: v;
+			};
+
+			// Build mid (mw x mh) via 2x2 anti-aliased taps at midStride, then coarse (cw x ch) as 2x2 of mid.
+			const size_t midN = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+			const size_t coarseN = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+			ws.panMidA.resize(midN);
+			ws.panMidB.resize(midN);
+			ws.panCoarseA.resize(coarseN);
+			ws.panCoarseB.resize(coarseN);
+
+			const int tapOff = std::max(1, midStride / 2);
+			for (int my = 0; my < mh; ++my)
+			{
+				const int sy0 = yMin + my * midStride;
+				const int sy1 = std::min(yMax - 1, sy0 + tapOff);
+				const size_t r0 = static_cast<size_t>(sy0) * static_cast<size_t>(w);
+				const size_t r1 = static_cast<size_t>(sy1) * static_cast<size_t>(w);
+				const size_t mRow = static_cast<size_t>(my) * static_cast<size_t>(mw);
+				for (int mx = 0; mx < mw; ++mx)
+				{
+					const int sx0 = xMin + mx * midStride;
+					const int sx1 = std::min(xMax - 1, sx0 + tapOff);
+					const float a = 0.25f * (fromPlane[r0 + sx0] + fromPlane[r0 + sx1] + fromPlane[r1 + sx0] + fromPlane[r1 + sx1]);
+					const float b = 0.25f * (toPlane[r0 + sx0] + toPlane[r0 + sx1] + toPlane[r1 + sx0] + toPlane[r1 + sx1]);
+					ws.panMidA[mRow + mx] = normFrom(a);
+					ws.panMidB[mRow + mx] = normTo(b);
+				}
+			}
+			for (int cy = 0; cy < ch; ++cy)
+			{
+				const size_t mr0 = static_cast<size_t>(cy * 2) * static_cast<size_t>(mw);
+				const size_t mr1 = static_cast<size_t>(cy * 2 + 1) * static_cast<size_t>(mw);
+				const size_t cRow = static_cast<size_t>(cy) * static_cast<size_t>(cw);
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					const int mx0 = cx * 2;
+					ws.panCoarseA[cRow + cx] = 0.25f * (ws.panMidA[mr0 + mx0] + ws.panMidA[mr0 + mx0 + 1] + ws.panMidA[mr1 + mx0] + ws.panMidA[mr1 + mx0 + 1]);
+					ws.panCoarseB[cRow + cx] = 0.25f * (ws.panMidB[mr0 + mx0] + ws.panMidB[mr0 + mx0 + 1] + ws.panMidB[mr1 + mx0] + ws.panMidB[mr1 + mx0 + 1]);
+				}
+			}
+
+			// Search range: +/- 1/8 (12.5%) of active picture width/height.
+			const int maxShiftX = std::max(2, cw / 8);
+			const int maxShiftY = std::max(2, ch / 8);
+			const int cBorderX = maxShiftX + 1;
+			const int cBorderY = maxShiftY + 1;
+			if (cw <= 2 * cBorderX + 4 || ch <= 2 * cBorderY + 4)
+				return false;
+
+			auto evalPlaneMad = [&](const float* pa, const float* pb, int pw, int ph, int bx, int by, int step, int dx, int dy) -> double
+			{
+				double sum = 0.0;
+				int cnt = 0;
+				for (int y = by; y < ph - by; y += step)
+				{
+					const int ty = y + dy;
+					if (ty < 0 || ty >= ph) continue;
+					const float* ra = pa + static_cast<size_t>(y) * static_cast<size_t>(pw);
+					const float* rb = pb + static_cast<size_t>(ty) * static_cast<size_t>(pw);
+					for (int x = bx; x < pw - bx; x += step)
+					{
+						const int tx = x + dx;
+						if (tx < 0 || tx >= pw) continue;
+						sum += std::fabs(static_cast<double>(rb[tx]) - static_cast<double>(ra[x]));
+						++cnt;
+					}
+				}
+				return (cnt >= 32) ? (sum / static_cast<double>(cnt)) : 1e9;
+			};
+
+			// Step 1: Coarse search (step-2 sweep keeping top 3 candidates, then +/-1 polish).
+			struct ShiftCand { int dx = 0; int dy = 0; double mad = 1e9; };
+			ShiftCand top[3];
+			const int cStep = (cw >= 80) ? 2 : 1;
+			for (int dy = -maxShiftY; dy <= maxShiftY; dy += 2)
+			{
+				for (int dx = -maxShiftX; dx <= maxShiftX; dx += 2)
+				{
+					const double m = evalPlaneMad(ws.panCoarseA.data(), ws.panCoarseB.data(), cw, ch, cBorderX, cBorderY, cStep, dx, dy);
+					if (m < top[2].mad)
+					{
+						top[2] = { dx, dy, m };
+						if (top[2].mad < top[1].mad) std::swap(top[2], top[1]);
+						if (top[1].mad < top[0].mad) std::swap(top[1], top[0]);
+					}
+				}
+			}
+			// Always include (0, 0) as a candidate.
+			{
+				const double m0 = evalPlaneMad(ws.panCoarseA.data(), ws.panCoarseB.data(), cw, ch, cBorderX, cBorderY, cStep, 0, 0);
+				if (m0 < top[2].mad)
+				{
+					top[2] = { 0, 0, m0 };
+					if (top[2].mad < top[1].mad) std::swap(top[2], top[1]);
+					if (top[1].mad < top[0].mad) std::swap(top[1], top[0]);
+				}
+			}
+
+			int bestCx = top[0].dx;
+			int bestCy = top[0].dy;
+			double bestCMad = 1e9;
+			for (int t = 0; t < 3; ++t)
+			{
+				if (top[t].mad >= 1e8) continue;
+				for (int oy = -1; oy <= 1; ++oy)
+				{
+					for (int ox = -1; ox <= 1; ++ox)
+					{
+						const int dx = std::max(-maxShiftX, std::min(maxShiftX, top[t].dx + ox));
+						const int dy = std::max(-maxShiftY, std::min(maxShiftY, top[t].dy + oy));
+						const double m = evalPlaneMad(ws.panCoarseA.data(), ws.panCoarseB.data(), cw, ch, cBorderX, cBorderY, 1, dx, dy);
+						if (m < bestCMad)
+						{
+							bestCMad = m;
+							bestCx = dx;
+							bestCy = dy;
+						}
+					}
+				}
+			}
+
+			// Step 2: Refine at mid level (+/-2 around 2 * bestC).
+			const int mBorderX = (maxShiftX + 1) * 2;
+			const int mBorderY = (maxShiftY + 1) * 2;
+			int bestMx = bestCx * 2;
+			int bestMy = bestCy * 2;
+			double bestMMad = 1e9;
+			const int mStep = (mw >= 160) ? 2 : 1;
+			for (int oy = -2; oy <= 2; ++oy)
+			{
+				for (int ox = -2; ox <= 2; ++ox)
+				{
+					const int dx = bestCx * 2 + ox;
+					const int dy = bestCy * 2 + oy;
+					const double m = evalPlaneMad(ws.panMidA.data(), ws.panMidB.data(), mw, mh, mBorderX, mBorderY, mStep, dx, dy);
+					if (m < bestMMad)
+					{
+						bestMMad = m;
+						bestMx = dx;
+						bestMy = dy;
+					}
+				}
+			}
+
+			// Step 3: Refine on full input plane (Level 0) with P8 overlay/water exclusion and strided ~1,200-sample grid.
+			const double invGuardBlock = (in.guardBlockSrcPx > 0.0) ? (1.0 / in.guardBlockSrcPx) : 0.0;
+			const int fBorderX = (maxShiftX + 1) * coarseStride + 2;
+			const int fBorderY = (maxShiftY + 1) * coarseStride + 2;
+			const int fStepX = std::max(2, (activeW - 2 * fBorderX) / 44);
+			const int fStepY = std::max(2, (activeH - 2 * fBorderY) / 28);
+			if (activeW <= 2 * fBorderX + 4 || activeH <= 2 * fBorderY + 4)
+				return false;
+
+			auto evalFineMad = [&](double dxF, double dyF) -> double
+			{
+				double sum = 0.0;
+				int cnt = 0;
+				for (int y = yMin + fBorderY; y < yMax - fBorderY; y += fStepY)
+				{
+					const double ty = static_cast<double>(y) + dyF;
+					if (ty < static_cast<double>(yMin) || ty > static_cast<double>(yMax - 1)) continue;
+					const double sy = (static_cast<double>(y) + 0.5) * scale;
+					for (int x = xMin + fBorderX; x < xMax - fBorderX; x += fStepX)
+					{
+						const double tx = static_cast<double>(x) + dxF;
+						if (tx < static_cast<double>(xMin) || tx > static_cast<double>(xMax - 1)) continue;
+						const double sx = (static_cast<double>(x) + 0.5) * scale;
+						if (IsPanBlockExcluded(in, sx, sy, invGuardBlock))
+							continue;
+						const float va = normFrom(fromPlane[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)]);
+						const float vb = static_cast<float>(ApplyFadeNorm(BilinearSafe(toPlane, w, h, tx, ty), fadeTo, fadeGainTo, fadeOffTo));
+						sum += std::fabs(static_cast<double>(vb) - static_cast<double>(va));
+						++cnt;
+					}
+				}
+				return (cnt >= 64) ? (sum / static_cast<double>(cnt)) : 1e9;
+			};
+
+			int bestFx = bestMx * midStride;
+			int bestFy = bestMy * midStride;
+			double bestFMad = 1e9;
+			// Coarse-to-fine integer refinement across midStride down to 1 pixel.
+			for (int step = std::max(1, midStride / 2); step >= 1; step /= 2)
+			{
+				const int cx0 = bestFx;
+				const int cy0 = bestFy;
+				const int rad = (step == 1) ? 2 : 2;
+				for (int oy = -rad; oy <= rad; ++oy)
+				{
+					for (int ox = -rad; ox <= rad; ++ox)
+					{
+						const int dx = cx0 + ox * step;
+						const int dy = cy0 + oy * step;
+						const double m = evalFineMad(static_cast<double>(dx), static_cast<double>(dy));
+						if (m < bestFMad)
+						{
+							bestFMad = m;
+							bestFx = dx;
+							bestFy = dy;
+						}
+					}
+				}
+				if (step == 1) break;
+			}
+			if (bestFMad >= 1e8)
+				return false;
+
+			// Parabolic sub-pixel polish (+/-0.5 input sample).
+			double subX = 0.0, subY = 0.0;
+			const double mL = evalFineMad(static_cast<double>(bestFx - 1), static_cast<double>(bestFy));
+			const double mR = evalFineMad(static_cast<double>(bestFx + 1), static_cast<double>(bestFy));
+			const double denomX = 2.0 * (mL - 2.0 * bestFMad + mR);
+			if (mL < 1e8 && mR < 1e8 && denomX > 1e-7)
+				subX = std::max(-0.5, std::min(0.5, (mL - mR) / denomX));
+			const double mU = evalFineMad(static_cast<double>(bestFx), static_cast<double>(bestFy - 1));
+			const double mD = evalFineMad(static_cast<double>(bestFx), static_cast<double>(bestFy + 1));
+			const double denomY = 2.0 * (mU - 2.0 * bestFMad + mD);
+			if (mU < 1e8 && mD < 1e8 && denomY > 1e-7)
+				subY = std::max(-0.5, std::min(0.5, (mU - mD) / denomY));
+
+			const double dxFinal = static_cast<double>(bestFx) + subX;
+			const double dyFinal = static_cast<double>(bestFy) + subY;
+			const double madComp = std::fmin(bestFMad, evalFineMad(dxFinal, dyFinal));
+			const double madZero = evalFineMad(0.0, 0.0);
+
+			// Compute spatial contrast (madSpatial) and mean gradient magnitude (madGrad) on the exact same unmasked grid.
+			double sumA = 0.0, sumGrad = 0.0;
+			int cntA = 0;
+			for (int y = yMin + fBorderY; y < yMax - fBorderY; y += fStepY)
+			{
+				const double sy = (static_cast<double>(y) + 0.5) * scale;
+				const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+				for (int x = xMin + fBorderX; x < xMax - fBorderX; x += fStepX)
+				{
+					const double sx = (static_cast<double>(x) + 0.5) * scale;
+					if (IsPanBlockExcluded(in, sx, sy, invGuardBlock))
+						continue;
+					const float va = normFrom(fromPlane[row + x]);
+					sumA += static_cast<double>(va);
+					const float gx = 0.5f * std::fabs(normFrom(fromPlane[row + std::min(w - 1, x + 1)]) - normFrom(fromPlane[row + std::max(0, x - 1)]));
+					const float gy = 0.5f * std::fabs(normFrom(fromPlane[static_cast<size_t>(std::min(h - 1, y + 1)) * static_cast<size_t>(w) + x]) -
+						normFrom(fromPlane[static_cast<size_t>(std::max(0, y - 1)) * static_cast<size_t>(w) + x]));
+					sumGrad += std::hypot(static_cast<double>(gx), static_cast<double>(gy));
+					++cntA;
+				}
+			}
+			if (cntA < 64)
+				return false;
+			const double meanA = sumA / static_cast<double>(cntA);
+			const double madGrad = sumGrad / static_cast<double>(cntA);
+			double sumDev = 0.0;
+			for (int y = yMin + fBorderY; y < yMax - fBorderY; y += fStepY)
+			{
+				const double sy = (static_cast<double>(y) + 0.5) * scale;
+				const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+				for (int x = xMin + fBorderX; x < xMax - fBorderX; x += fStepX)
+				{
+					const double sx = (static_cast<double>(x) + 0.5) * scale;
+					if (IsPanBlockExcluded(in, sx, sy, invGuardBlock))
+						continue;
+					sumDev += std::fabs(static_cast<double>(normFrom(fromPlane[row + x])) - meanA);
+				}
+			}
+			const double madSpatial = sumDev / static_cast<double>(cntA);
+
+			// Strict 4-part derived physics/statistics gate (vetoes waterfalls, heavy film grain, flat frames & crowd chaos!):
+			//  1) Non-flat scene texture floor: madSpatial > 4 * sigma_q.
+			if (!(madSpatial > 4.0 * quantSigma))
+				return false;
+			//  2) Global background cancellation sharpness: madComp / madSpatial <= 1/4 (R^2 >= 15/16 = 0.9375).
+			outMadRatio = madComp / madSpatial;
+			if (!(outMadRatio <= 0.25))
+				return false;
+			//  3) Genuine pan gain: non-static shift (>= 1 sample) must cut error by >= 2x vs zero shift.
+			const double shiftMag = std::hypot(dxFinal, dyFinal);
+			if (shiftMag >= 1.0 && !(madComp <= 0.5 * madZero))
+				return false;
+			//  4) Peak uniqueness (aperture / flat-grain veto): minimum MAD on 8-direction ring at radius R >= 2 must exceed madComp / 0.85.
+			const double ringR = static_cast<double>(std::max(2, coarseStride / 2));
+			static const double kDirX[8] = { 1.0, -1.0, 0.0, 0.0, 0.70710678, -0.70710678, 0.70710678, -0.70710678 };
+			static const double kDirY[8] = { 0.0, 0.0, 1.0, -1.0, 0.70710678, 0.70710678, -0.70710678, -0.70710678 };
+			double minRingMad = 1e9;
+			for (int d = 0; d < 8; ++d)
+			{
+				const double mr = evalFineMad(dxFinal + kDirX[d] * ringR, dyFinal + kDirY[d] * ringR);
+				if (mr < minRingMad)
+					minRingMad = mr;
+			}
+			if (!(madComp <= 0.85 * minRingMad))
+				return false;
+
+			// Derived Lucas-Kanade registration uncertainty sigma_H = (madComp / madGrad) * scale, floored at 0.5 working px.
+			const double lkSigmaSamples = madComp / std::fmax(madGrad, 1e-4);
+			if (lkSigmaSamples > 2.5)
+				return false;
+
+			outDxSrc = dxFinal * scale;
+			outDySrc = dyFinal * scale;
+			outCamSigmaPx = std::fmax(0.5 * scale, lkSigmaSamples * scale);
+			return true;
+		}
+	} // anonymous namespace
+
+	bool EstimateFastPanCameraFallback(
+		const Config& cfg,
+		const ResidualInput& in,
+		ResidualWorkspace& ws,
+		FastPanCameraFallbackResult& out)
+	{
+		out = FastPanCameraFallbackResult{};
+		if (!cfg.enableFastPanCameraFallback || in.sceneDiscontinuity)
+			return false;
+		if (!in.lumaPrev || !in.lumaCur || !in.lumaNext || in.width < 32 || in.height < 24 || !(in.sourceScale > 0.0f))
+			return false;
+		if (in.camPrevUsable && in.camNextUsable)
+			return false;
+
+		const double scale = static_cast<double>(in.sourceScale);
+		CameraModel::Rect pic = in.picture;
+		if (pic.Empty())
+		{
+			pic.left = 0;
+			pic.top = 0;
+			pic.right = static_cast<int>(std::lround(static_cast<double>(in.width) * scale));
+			pic.bottom = static_cast<int>(std::lround(static_cast<double>(in.height) * scale));
+		}
+		const double quantSigma = cfg.QuantizationSigma();
+
+		double maxSigPx = in.camSigmaPx;
+		bool allUsable = true;
+
+		if (!in.camPrevUsable)
+		{
+			double dxSrc = 0.0, dySrc = 0.0, sigPx = 0.0, madRatio = 1.0;
+			if (EstimatePairTranslation2Dof(in, in.lumaPrev, in.lumaCur,
+				in.fadePrev, in.fadeGainPrev, in.fadeOffsetPrev,
+				false, 1.0, 0.0, pic, quantSigma, ws, dxSrc, dySrc, sigPx, madRatio))
+			{
+				out.camPrevToCur = IdentityHomography();
+				out.camPrevToCur.h[2] = dxSrc;
+				out.camPrevToCur.h[5] = dySrc;
+				out.prevRecovered = true;
+				out.prevMadRatio = madRatio;
+				if (sigPx > maxSigPx) maxSigPx = sigPx;
+			}
+			else
+			{
+				allUsable = false;
+			}
+		}
+
+		if (!in.camNextUsable)
+		{
+			// Bidirectional: cur -> next; Causal two-back: lumaNext (Y_{t-2}) -> lumaPrev (Y_{t-1}).
+			const float* fromP = in.causalTwoBack ? in.lumaNext : in.lumaCur;
+			const float* toP = in.causalTwoBack ? in.lumaPrev : in.lumaNext;
+			const bool fFrom = in.causalTwoBack ? in.fadeNext : false;
+			const double gFrom = in.causalTwoBack ? in.fadeGainNext : 1.0;
+			const double oFrom = in.causalTwoBack ? in.fadeOffsetNext : 0.0;
+			const bool fTo = in.causalTwoBack ? in.fadePrev : in.fadeNext;
+			const double gTo = in.causalTwoBack ? in.fadeGainPrev : in.fadeGainNext;
+			const double oTo = in.causalTwoBack ? in.fadeOffsetPrev : in.fadeOffsetNext;
+
+			double dxSrc = 0.0, dySrc = 0.0, sigPx = 0.0, madRatio = 1.0;
+			if (EstimatePairTranslation2Dof(in, fromP, toP,
+				fFrom, gFrom, oFrom, fTo, gTo, oTo, pic, quantSigma, ws, dxSrc, dySrc, sigPx, madRatio))
+			{
+				out.camCurToNext = IdentityHomography();
+				out.camCurToNext.h[2] = dxSrc;
+				out.camCurToNext.h[5] = dySrc;
+				out.nextRecovered = true;
+				out.nextMadRatio = madRatio;
+				if (sigPx > maxSigPx) maxSigPx = sigPx;
+			}
+			else
+			{
+				allUsable = false;
+			}
+		}
+
+		out.camSigmaPx = maxSigPx;
+		return allUsable && (out.prevRecovered || out.nextRecovered);
+	}
+
+	bool ApplyFastPanCameraFallback(
+		const Config& cfg,
+		ResidualInput& inOut,
+		ResidualWorkspace& ws,
+		bool* outUsedFallback)
+	{
+		if (outUsedFallback)
+			*outUsedFallback = false;
+		if (inOut.camPrevUsable && inOut.camNextUsable)
+			return true;
+		FastPanCameraFallbackResult fb;
+		if (!EstimateFastPanCameraFallback(cfg, inOut, ws, fb))
+			return false;
+		if (fb.prevRecovered)
+		{
+			inOut.camPrevToCur = fb.camPrevToCur;
+			inOut.camPrevUsable = true;
+		}
+		if (fb.nextRecovered)
+		{
+			inOut.camCurToNext = fb.camCurToNext;
+			inOut.camNextUsable = true;
+		}
+		if (fb.camSigmaPx > inOut.camSigmaPx)
+			inOut.camSigmaPx = fb.camSigmaPx;
+		if (outUsedFallback)
+			*outUsedFallback = true;
+		return true;
 	}
 
 	bool DetectFastObjectBlobs(
@@ -342,28 +847,37 @@ namespace FastObjects
 			out.abstainReason |= AbstainReason::NoUsableCamera;
 			return false;
 		}
-		if (!in.camPrevUsable || !in.camNextUsable)
+
+		// M7-1: Derived 2-DOF fast-pan camera translation fallback when P7 dropped on a coherent sports whip-pan.
+		ResidualInput effIn = in;
+		bool usedCamFallback = false;
+		if (!effIn.camPrevUsable || !effIn.camNextUsable)
 		{
-			out.abstainReason |= AbstainReason::NoUsableCamera;
-			return false;
+			if (!ApplyFastPanCameraFallback(cfg, effIn, ws, &usedCamFallback))
+			{
+				out.abstainReason |= AbstainReason::NoUsableCamera;
+				return false;
+			}
 		}
+		out.usedCameraFallback = usedCamFallback;
+		const ResidualInput& rIn = usedCamFallback ? effIn : in;
 
 		// Prepare warps into frame t's plane:
 		//  * mapToPrev = H_{t-1 -> t}^{-1}
 		//  * mapToNext = H_{t -> t+1} (bidirectional) OR (H_{t-1 -> t} o H_{t-2 -> t-1})^{-1} (causal two-back)
 		bool invPrevOk = false;
-		const CameraModel::Params mapToPrev = InvertHomography(in.camPrevToCur, &invPrevOk);
+		const CameraModel::Params mapToPrev = InvertHomography(rIn.camPrevToCur, &invPrevOk);
 		if (!invPrevOk)
 		{
 			out.abstainReason |= AbstainReason::NoUsableCamera;
 			return false;
 		}
 
-		CameraModel::Params mapToNext = in.camCurToNext;
-		if (in.causalTwoBack)
+		CameraModel::Params mapToNext = rIn.camCurToNext;
+		if (rIn.causalTwoBack)
 		{
 			bool compOk = false;
-			const CameraModel::Params hPrev2ToCur = ComposeHomography(in.camPrevToCur, in.camCurToNext, &compOk);
+			const CameraModel::Params hPrev2ToCur = ComposeHomography(rIn.camPrevToCur, rIn.camCurToNext, &compOk);
 			bool inv2Ok = false;
 			if (compOk)
 				mapToNext = InvertHomography(hPrev2ToCur, &inv2Ok);
@@ -622,9 +1136,9 @@ namespace FastObjects
 		const double streakChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(streakSampleSigma) : 0.0;
 
 		// Camera registration uncertainty converted to input-sample gradient units: sigma_H_src / sourceScale.
-		const double sigmaHInSamples = std::fmax(0.0, in.camSigmaPx) / scale;
+		const double sigmaHInSamples = std::fmax(0.0, rIn.camSigmaPx) / scale;
 		const double sigmaHInChromaSamples = subsampledChroma
-			? (std::fmax(0.0, in.camSigmaPx) / std::sqrt(cScaleX * cScaleY))
+			? (std::fmax(0.0, rIn.camSigmaPx) / std::sqrt(cScaleX * cScaleY))
 			: sigmaHInSamples;
 		const bool hasGrainGrid = (in.grainVarMap != nullptr && in.grainGridW > 0 && in.grainGridH > 0 && in.grainBlockSrcPx > 0.0);
 		const double invGrainBlock = hasGrainGrid ? (1.0 / in.grainBlockSrcPx) : 0.0;

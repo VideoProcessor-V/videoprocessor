@@ -61,6 +61,7 @@ namespace FastObjects
 	constexpr double kMaxSpeedWidthFracPerSec = 2.0;           // 2.0 * W_pic px/s (Plan 73 s2.3)
 	constexpr double kWaterProbThreshold = 0.5;                // CE-WATER exclusion threshold (DynamicTexture.h)
 	constexpr double kCoastMaxSec = 0.200;                     // 200 ms occlusion coasting ceiling
+	constexpr uint32_t kMaxOcclusionCoastFrames = 4u;          // Derived P8-occlusion coast floor (4f = 67 ms @ 60p / 133 ms @ 30p <= 200 ms)
 	constexpr double kHotspotDecaySec = 2.0;                   // 2.0 s exponential decay for clutter hotspots
 	constexpr double kManeuverAccelHeightFracPerSec2 = 1.0;    // 1.0 * H_pic px/s^2 broadcast gravity scale
 	constexpr float kDefaultMinConfidence = 0.25f;             // Elementary 1/4 floor (> g_NIS(chi2(2,0.99))=0.165)
@@ -256,6 +257,9 @@ namespace FastObjects
 		constexpr uint32_t kCrossingAmbiguity = 1u << 6; // Gate overlap < 2 sigma separation (forced Uncertain)
 		constexpr uint32_t kSessionPriorMatch = 1u << 7; // Softly prioritized by session ball appearance prior
 		constexpr uint32_t kIsoLumaChroma = 1u << 8;     // Isoluminant chroma-driven track (skips luma-only ZNCC)
+		constexpr uint32_t kCameraFallback2Dof = 1u << 9;// Tracked through derived 2-DOF fast-pan camera fallback (M7-1)
+		constexpr uint32_t kOcclusionRelock = 1u << 10;  // 1-frame ballistic/WLS re-acquisition after P8 occlusion coast (M7-2)
+		constexpr uint32_t kFastTwoFrameBirth = 1u << 11;// High-SNR streak-aligned / isolated 2-frame airborne birth (M7-3)
 	}
 
 	// -------------------------------------------------------------------------
@@ -523,6 +527,7 @@ namespace FastObjects
 		bool causalMode = false;
 		bool chromaUsed = false;
 		bool scanSkippedDormant = false;
+		bool usedCameraFallback = false;
 		float noiseSigmaEst = 0.0f;
 	};
 
@@ -571,11 +576,12 @@ namespace FastObjects
 				return std::string(buf);
 			}
 			const char* tier = (mode == SchedulerMode::ActiveT2) ? "T2" : "T1";
-			char buf[224];
+			char buf[256];
 			std::snprintf(buf, sizeof(buf),
-				"fast_objects: %u tracks (%u valid, %u ballistic / %u glide / %u impulse), tier %s%s",
+				"fast_objects: %u tracks (%u valid, %u ballistic / %u glide / %u impulse), tier %s%s%s",
 				count, diag.validTracks, diag.ballisticTracks, diag.linearGlideTracks, diag.impulseTracks,
-				tier, diag.causalMode ? ", causal mode (no look-ahead)" : "");
+				tier, diag.causalMode ? ", causal mode (no look-ahead)" : "",
+				diag.usedCameraFallback ? ", 2-DOF pan fallback" : "");
 			return std::string(buf);
 		}
 	};
@@ -595,6 +601,8 @@ namespace FastObjects
 		bool enableMaskedRefine = true;                            // Stage B.5 masked pyramid ZNCC
 		bool enableAreaScaledClutterCap = true;                    // Scale overflow cap to 2% active cells in [256, 2048]
 		bool enableSteadyMadReuse = false;                         // Reuse GPU MAD on steady non-cut frames (refreshed every kWindowAheadMax frames)
+		bool enableFastPanCameraFallback = true;                   // Derived 2-DOF global translation fallback when P7 drops on fast sports whip-pans (M7-1)
+		bool enableFastTwoFrameBirth = true;                       // High-SNR streak-aligned / isolated 2-frame airborne birth promotion (M7-3)
 
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling

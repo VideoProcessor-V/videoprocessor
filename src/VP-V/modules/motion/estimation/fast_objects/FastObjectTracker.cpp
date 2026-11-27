@@ -179,9 +179,28 @@ namespace FastObjects
 			}
 		}
 
+		// M7-1: Attempt derived 2-DOF fast-pan camera translation fallback before Stage A so recovered
+		// camera homography & registration sigma flow identically into both Stage A and Stage B.
+		ResidualInput effResidual = in.residual;
+		bool usedCamFallback = false;
+		bool camReady = (effResidual.camPrevUsable && effResidual.camNextUsable);
+		if (!camReady)
+		{
+			camReady = ApplyFastPanCameraFallback(cfg, effResidual, residualWs_, &usedCamFallback);
+		}
+
 		// Stage A: camera-compensated 3-frame residual + streak blob extraction.
 		ResidualOutput stageA;
-		const bool stageAOk = DetectFastObjectBlobs(cfg, in.residual, residualWs_, stageA);
+		bool stageAOk = false;
+		if (camReady)
+		{
+			stageAOk = DetectFastObjectBlobs(cfg, effResidual, residualWs_, stageA);
+		}
+		else
+		{
+			stageA.abstainReason |= AbstainReason::NoUsableCamera;
+		}
+		stageA.usedCameraFallback = stageA.usedCameraFallback || usedCamFallback;
 		if (outStageA)
 			*outStageA = stageA;
 
@@ -196,10 +215,38 @@ namespace FastObjects
 			rec.droppedBlobs = stageA.droppedBlobs;
 			rec.abstainReason = stageA.abstainReason;
 			rec.clutterOverflow = true;
+			rec.usedCameraFallback = stageA.usedCameraFallback;
 			rec.noiseSigmaEst = stageA.noiseSigmaEst;
 			rec.mode = currentMode_;
 			rec.valid = true;
 			RecordStageADiag(rec);
+
+			// M7-2: Push camera-only bridge entry into Stage B ring so confirmed tracks keep homography
+			// composition intact across a single-frame clutter overflow spike and re-lock on t+1.
+			if (effResidual.camPrevUsable)
+			{
+				FrameObservation bridgeObs;
+				bridgeObs.frameIndex = in.frameIndex;
+				bridgeObs.timestampSec = in.timestampSec;
+				bridgeObs.dtFromPrevSec = in.dtFromPrevSec;
+				bridgeObs.camPrevToCur = effResidual.camPrevToCur;
+				bridgeObs.camPrevUsable = true;
+				bridgeObs.camSigmaPx = effResidual.camSigmaPx;
+				bridgeObs.picture = effResidual.picture;
+				if (bridgeObs.picture.Empty() && effResidual.width > 0 && effResidual.height > 0 && effResidual.sourceScale > 0.0f)
+				{
+					bridgeObs.picture.left = 0;
+					bridgeObs.picture.top = 0;
+					bridgeObs.picture.right = static_cast<int>(std::lround(static_cast<double>(effResidual.width) * static_cast<double>(effResidual.sourceScale)));
+					bridgeObs.picture.bottom = static_cast<int>(std::lround(static_cast<double>(effResidual.height) * static_cast<double>(effResidual.sourceScale)));
+				}
+				bridgeObs.blobCount = 0;
+				bridgeObs.causalMode = stageA.causalMode;
+				bridgeObs.usedCameraFallback = stageA.usedCameraFallback;
+				bridgeObs.cameraBridgeOnly = true;
+				bridgeObs.valid = true;
+				trajectory_.PushFrame(cfg, bridgeObs);
+			}
 			return false;
 		}
 		if (!stageAOk)
@@ -208,6 +255,7 @@ namespace FastObjects
 			rec.frameIndex = in.frameIndex;
 			rec.activeCells = stageA.activeCells;
 			rec.abstainReason = stageA.abstainReason;
+			rec.usedCameraFallback = stageA.usedCameraFallback;
 			rec.noiseSigmaEst = stageA.noiseSigmaEst;
 			rec.mode = currentMode_;
 			rec.valid = true;
@@ -239,6 +287,7 @@ namespace FastObjects
 		rec.abstainReason = stageA.abstainReason;
 		rec.clutterOverflow = false;
 		rec.scanSkippedDormant = false;
+		rec.usedCameraFallback = stageA.usedCameraFallback;
 		rec.noiseSigmaEst = stageA.noiseSigmaEst;
 		rec.mode = currentMode_;
 		rec.valid = true;
@@ -249,22 +298,28 @@ namespace FastObjects
 		obs.frameIndex = in.frameIndex;
 		obs.timestampSec = in.timestampSec;
 		obs.dtFromPrevSec = in.dtFromPrevSec;
-		obs.camPrevToCur = in.residual.camPrevToCur;
-		obs.camPrevUsable = in.residual.camPrevUsable;
-		obs.camSigmaPx = in.residual.camSigmaPx;
-		obs.picture = in.residual.picture;
-		if (obs.picture.Empty() && in.residual.width > 0 && in.residual.height > 0 && in.residual.sourceScale > 0.0f)
+		obs.camPrevToCur = effResidual.camPrevToCur;
+		obs.camPrevUsable = effResidual.camPrevUsable;
+		obs.camSigmaPx = effResidual.camSigmaPx;
+		obs.picture = effResidual.picture;
+		if (obs.picture.Empty() && effResidual.width > 0 && effResidual.height > 0 && effResidual.sourceScale > 0.0f)
 		{
 			obs.picture.left = 0;
 			obs.picture.top = 0;
-			obs.picture.right = static_cast<int>(std::lround(static_cast<double>(in.residual.width) * static_cast<double>(in.residual.sourceScale)));
-			obs.picture.bottom = static_cast<int>(std::lround(static_cast<double>(in.residual.height) * static_cast<double>(in.residual.sourceScale)));
+			obs.picture.right = static_cast<int>(std::lround(static_cast<double>(effResidual.width) * static_cast<double>(effResidual.sourceScale)));
+			obs.picture.bottom = static_cast<int>(std::lround(static_cast<double>(effResidual.height) * static_cast<double>(effResidual.sourceScale)));
 		}
 		obs.blobCount = stageA.blobCount;
 		for (uint32_t i = 0; i < stageA.blobCount; ++i)
 			obs.blobs[i] = stageA.blobs[i];
 		obs.causalMode = stageA.causalMode;
 		obs.chromaUsed = stageA.chromaUsed;
+		obs.usedCameraFallback = stageA.usedCameraFallback;
+		obs.blockLabels = effResidual.blockLabels;
+		obs.blockExcluded = effResidual.blockExcluded;
+		obs.guardGridW = effResidual.guardGridW;
+		obs.guardGridH = effResidual.guardGridH;
+		obs.guardBlockSrcPx = effResidual.guardBlockSrcPx;
 		obs.valid = true;
 
 		trajectory_.PushFrame(cfg, obs);
@@ -293,6 +348,7 @@ namespace FastObjects
 			outTrackSet.diag.droppedBlobs = frameDiag->droppedBlobs;
 			outTrackSet.diag.clutterOverflow = frameDiag->clutterOverflow;
 			outTrackSet.diag.scanSkippedDormant = frameDiag->scanSkippedDormant;
+			outTrackSet.diag.usedCameraFallback = frameDiag->usedCameraFallback;
 			outTrackSet.diag.noiseSigmaEst = frameDiag->noiseSigmaEst;
 		}
 		outTrackSet.diag.clutterOverflowCount = totalClutterOverflows_;

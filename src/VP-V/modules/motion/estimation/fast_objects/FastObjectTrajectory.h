@@ -99,6 +99,14 @@ namespace FastObjects
 		uint32_t blobCount = 0;
 		bool causalMode = false;
 		bool chromaUsed = false;
+		bool usedCameraFallback = false;    // M7-1: camera model recovered by 2-DOF pan fallback
+		bool cameraBridgeOnly = false;      // M7-2: camera-only bridge entry on 1-frame clutterOverflow (no blobs/ResolveAt)
+		// Optional non-owning P8 guard-grid pointers (used ONLY synchronously during PushFrame to detect P8 occlusion).
+		const uint8_t* blockLabels = nullptr;
+		const uint8_t* blockExcluded = nullptr;
+		int guardGridW = 0;
+		int guardGridH = 0;
+		double guardBlockSrcPx = 16.0;
 		bool valid = false;
 	};
 
@@ -179,6 +187,24 @@ namespace FastObjects
 			double lastNis = 0.0;
 			double coastElapsedSec = 0.0;
 			uint32_t coastFrames = 0;
+			// M7-2: WLS fitted kinematic state cached at last confirmation for multi-frame occlusion coasting.
+			bool hasFittedState = false;
+			uint64_t fittedFrameIndex = 0;
+			double fittedTimestampSec = 0.0;
+			double fittedX = 0.0;
+			double fittedY = 0.0;
+			double fittedVxSec = 0.0;
+			double fittedVySec = 0.0;
+			double fittedAxSec2 = 0.0;
+			double fittedAySec2 = 0.0;
+			double fittedPosVarPx2 = 1.0;
+			double fittedVelVarPx2PerSec2 = 0.0;
+			double fittedAccVarPx2PerSec4 = 0.0;
+			double fittedSpanSec = 0.0;
+			bool occludedByP8 = false;
+			uint32_t occludedCoastFrames = 0;
+			uint64_t relockFrameIndex = 0;
+			bool hasRelockFrame = false;
 			int8_t polarity = 0;
 			double emaFlux = 0.0;
 			double emaChromaFlux = 0.0;

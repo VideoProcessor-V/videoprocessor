@@ -97,6 +97,7 @@ namespace FastObjects
 			uint32_t abstainReason = AbstainReason::None;
 			bool clutterOverflow = false;
 			bool scanSkippedDormant = false;
+			bool usedCameraFallback = false;
 			float noiseSigmaEst = 0.0f;
 			SchedulerMode mode = SchedulerMode::Off;
 			bool valid = false;
