@@ -12,9 +12,15 @@
 // ordinal)) as a VIEW (0 bytes), frame-scoped, render thread only; size and ordinal tell pictures apart; every decline says
 // why; the table is bounded and a refusal is counted. CPU only (textures are plain structs), single process, bounded.
 
+#include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/SourceRingFeed.h>
+#include <VP-V/modules/input/capture/CapturePayload.h>
+#include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/capture/SourceRing.h>
 
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -140,6 +146,153 @@ namespace SourcePlanesStageTestsNs
 			Assert::IsTrue(c.stageRefused == 1 && c.stageCurrent == SourcePlanes::kMaxStageOffers && c.stageOffered == SourcePlanes::kMaxStageOffers,
 				L"the refusal is counted");
 			Assert::IsTrue(c.current == 0 && c.refused == 0, L"the source-frame offers are untouched");
+			SourcePlanes::Forget(&host);
+		}
+
+		// W5-4a (G5 / G8 / SA10 / P-08):
+		//   1. SourcePlanes::SourceBitsOf reports canonical 8/10/12-bit source depth even on 16-bit containers (0 on stage / declined).
+		//   2. Case (i) render-frame views stay Scope::Frame, 0 bytes, and succeed when gpu == nullptr (no dispatcher / no grant, MEMO-T9).
+		//   3. Case (ii) queued-frame lookup uses non-mutating SourceRing::PeekAttached (leaving EarlyUploadHandoff::Take intact),
+		//      declines chroma ahead visibly ("p13: chroma ahead not built"), and retains zero raw-slot references (SA10).
+		TEST_METHOD(SourcePlanesServeZeroByteFrameViewsCarrySourceBitsAndPeekRingWithoutConsuming)
+		{
+			int host = 0;
+			pl_tex_t lumaTex{}, chromaTex{};
+			lumaTex.params.w = 1920;
+			lumaTex.params.h = 1080;
+			chromaTex.params.w = 960;
+			chromaTex.params.h = 540;
+
+			SkeletonMemo m;
+			m.SetHost(&host);
+			m.SetRenderThread(std::this_thread::get_id());
+			// MEMO-T9 negative control: no GPU dispatcher, no VRAM grant, and no GPU device attached (req.gpu == nullptr).
+			m.SetGpuDispatcherPresent(false);
+			m.SetGpuBudget(false, 0);
+			m.SetGpuDevice(nullptr);
+			Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
+				== SkeletonMemo::Registration::Registered);
+
+			pl_frame img{};
+			img.num_planes = 2;
+			img.planes[0].texture = &lumaTex;
+			img.planes[0].components = 1;
+			img.planes[1].texture = &chromaTex;
+			img.planes[1].components = 2;
+			img.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			img.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			img.repr.bits.sample_depth = 16;   // 16-bit container (e.g. P010 / R16): color_depth must win, never container/link bits
+
+			for (int depth : { 8, 10, 12 })
+			{
+				const uint64_t seq = uint64_t(10 + depth);
+				SourcePlanes::BeginFrame(&host);
+				m.OnSeal(seq);
+				img.repr.bits.color_depth = depth;
+				Assert::IsTrue(SourcePlanes::OfferFrame(&host, seq, 1, img));
+
+				const AcquireResult rLuma = m.Acquire(kP13SourceRing, seq, AcquireForm::Gpu);
+				Assert::IsTrue(rLuma.status == AcquireStatus::FilledAtRead && rLuma.gpu.resource == &lumaTex
+					&& rLuma.gpu.bytes == 0 && m.GpuBytes() == 0, L"Case (i) 0-byte view succeeds with req.gpu == nullptr");
+				Assert::AreEqual(depth, SourcePlanes::SourceBitsOf(rLuma), L"G8: canonical 8/10/12-bit source depth preserved");
+				const Vpv::Capture::SourcePlaneSet* facts = SourcePlanes::FactsOf(rLuma);
+				Assert::IsTrue(facts != nullptr && facts->sourceBits == depth && !facts->rgb && !facts->fullRange);
+
+				VariantKey p2;
+				p2.plane = 2;
+				const AcquireResult rChroma = m.Acquire(kP13SourceRing, seq, AcquireForm::Gpu, p2);
+				Assert::IsTrue(rChroma.Ok() && rChroma.gpu.resource == &chromaTex && rChroma.gpu.bytes == 0,
+					L"offered render-frame chroma view is served at 0 bytes");
+			}
+
+			// Negative controls for SourceBitsOf & Case (i): stage views, missing planes, RGB luma, and next-seal expiry.
+			Assert::IsTrue(SourcePlanes::OfferStage(&host, Picture(30, 0, &lumaTex)));
+			const AcquireResult rStage = m.Acquire(kP13SourceRing, 30, AcquireForm::Gpu, SourcePlanes::StageKey(kStage, 1920, 1080, 0));
+			Assert::IsTrue(rStage.Ok());
+			Assert::AreEqual(0, SourcePlanes::SourceBitsOf(rStage), L"negative control: stage picture has no source-plane bit depth");
+
+			VariantKey p3;
+			p3.plane = 3;
+			const AcquireResult rAbsent = m.Acquire(kP13SourceRing, 22, AcquireForm::Gpu, p3);
+			Assert::IsTrue(rAbsent.cause == AcquireCause::OwnerDeclined && Has(m.LastCause(kP13SourceRing), "plane absent"));
+			Assert::AreEqual(0, SourcePlanes::SourceBitsOf(rAbsent), L"negative control: unavailable AcquireResult returns 0 bits");
+
+			pl_frame rgbImg = img;
+			rgbImg.repr.sys = PL_COLOR_SYSTEM_RGB;
+			Assert::IsTrue(SourcePlanes::OfferFrame(&host, 31, 1, rgbImg));
+			const AcquireResult rRgb = m.Acquire(kP13SourceRing, 31, AcquireForm::Gpu);
+			Assert::IsTrue(rRgb.cause == AcquireCause::OwnerDeclined && Has(m.LastCause(kP13SourceRing), "RGB source has no luma plane"));
+
+			SourcePlanes::BeginFrame(&host);
+			m.OnSeal(40);
+			Assert::AreEqual(size_t(0), m.MemoCount(), L"Case (i) Scope::Frame views expire on next BeginFrame + OnSeal");
+
+			// Case (ii) queued-frame non-mutating PeekAttached, chroma ahead visible decline, and SA10 zero raw-slot retention.
+			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			ring->SetWanted(true);
+			QueueWindowTerms terms;
+			terms.renderAhead = 1;
+			terms.history = 1;
+			terms.laneLead = 3;
+			terms.wired = QueueWindowTerms::kRenderAhead | QueueWindowTerms::kHistory | QueueWindowTerms::kLaneLead;
+			const QueueWindow win = DeriveWindow(terms, 40, m.Epoch());
+			ring->Board().Publish(win);
+			m.SetWindow(win);
+			SourceRingFeeds::Register(&host, ring);
+
+			std::shared_ptr<EarlyUploadHandoff> handoff = std::make_shared<EarlyUploadHandoff>();
+			Assert::IsTrue(handoff->BeginUpload());
+			std::shared_ptr<int> fakeSlot = std::make_shared<int>(77);
+			handoff->Finish(fakeSlot);
+
+			std::shared_ptr<Vpv::Capture::PayloadExtension> payload = std::make_shared<Vpv::Capture::PayloadExtension>();
+			payload->earlyHandoff = handoff;
+			payload->rawEncoding = VideoFrameEncoding::P010;
+			payload->rawRowBytes = 3840 * 2;
+			payload->earlyHeight = 2160;
+			AheadFrame af;
+			af.seq = 42;
+			af.width = 3840;
+			af.height = 2160;
+			af.extension = std::static_pointer_cast<void>(payload);
+			ring->Update(&af, 1);
+			payload.reset();
+
+			Vpv::Capture::SourceRing::Entry peekEntry;
+			EarlyUploadHandoff::State obsState = EarlyUploadHandoff::State::Pending;
+			bool foundInRing = false;
+			std::shared_ptr<void> peeked = ring->PeekAttached(42, m.Epoch(), peekEntry, &obsState, &foundInRing);
+			Assert::IsTrue(foundInRing && obsState == EarlyUploadHandoff::State::Attached && peeked == fakeSlot);
+			peeked.reset();
+
+			VariantKey chromaAheadKey;
+			chromaAheadKey.plane = 2;
+			const AcquireResult rChromaAhead = m.Acquire(kP13SourceRing, 42, AcquireForm::Gpu, chromaAheadKey);
+			Assert::IsTrue(rChromaAhead.cause == AcquireCause::OwnerDeclined
+				&& Has(m.LastCause(kP13SourceRing), "p13: chroma ahead not built"),
+				L"queued chroma ahead declines visibly");
+
+			const AcquireResult rQueuedNoGrant = m.Acquire(kP13SourceRing, 42, AcquireForm::Gpu);
+			Assert::IsTrue(rQueuedNoGrant.cause == AcquireCause::OwnerDeclined);
+#if defined(_WIN64)
+			Assert::IsTrue(Has(m.LastCause(kP13SourceRing), "p13: no GPU context or VRAM grant for queued unpack"),
+				L"negative control: Case (ii) queued unpack without GPU grant declines visibly while Case (i) succeeded");
+#endif
+			Assert::AreEqual(long(2), fakeSlot.use_count(),
+				L"SA10: raw slot reference is held strictly by test local + EarlyUploadHandoff (0 retained by ring or memo)");
+
+			EarlyUploadHandoff::Outcome takeOutcome{};
+			bool firstTake = false;
+			Assert::IsTrue(handoff->Take(&takeOutcome, &firstTake) == fakeSlot
+				&& firstTake && takeOutcome == EarlyUploadHandoff::Outcome::Early,
+				L"PeekAttached left queued frame's first Take intact for render");
+			bool secondTake = true;
+			Assert::IsTrue(handoff->Take(&takeOutcome, &secondTake) == fakeSlot && !secondTake,
+				L"negative control: a mutating Take consumes firstTake");
+
+			SourceRingFeeds::Unregister(&host);
+			ring->SetWanted(false);
+			ring->ReleaseGraveyard();
 			SourcePlanes::Forget(&host);
 		}
 	};

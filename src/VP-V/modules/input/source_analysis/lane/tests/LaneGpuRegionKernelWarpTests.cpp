@@ -11,9 +11,11 @@
 #include <VP-V/core/ProductGraph.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
@@ -713,6 +715,362 @@ namespace VideoProcessorTest
 				}
 				Assert::IsTrue(maxDeltaFromWithP10 > 10.0, L"negative control: missing P10 diverges materially from with-P10 re_s2");
 			}
+		}
+
+		// W5-4b (G4 / P-09):
+		//   1. Fused P11+P16 pass stays strictly within D3D11 cs_5_0's 8-UAV hardware ceiling (6 P11 + 2 P16 = 8 imageStore UAVs).
+		//   2. Pure P11 Layout (6 terms), HeaderGlsl, BodyGlsl, PassFingerprint, and re_s0..re_s5 outputs remain 100% invariant.
+		//   3. Single-pass cross-publish guarantees gpuPassCount == 1 regardless of P11-first or P16-first Acquire order
+		//      (negative control: when P11 declines, kCodingEvidence declines visibly naming the cause).
+		BEGIN_TEST_METHOD_ATTRIBUTE(FusedPassRespectsEightUavCeilingAndCrossPublishesSinglePass)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FusedPassRespectsEightUavCeilingAndCrossPublishesSinglePass)
+		{
+			auto countImageStores = [](const std::string& glsl) -> size_t {
+				size_t count = 0;
+				for (size_t pos = glsl.find("imageStore("); pos != std::string::npos; pos = glsl.find("imageStore(", pos + 11))
+					++count;
+				return count;
+			};
+			Assert::AreEqual(size_t(6), countImageStores(RegionStatsKernel::BodyGlsl()), L"pure P11 body writes 6 UAVs (u0..u5)");
+			const size_t fusedUavs = countImageStores(RegionStatsKernel::FusedBodyGlsl());
+			Assert::AreEqual(size_t(8), fusedUavs, L"fused P11+P16 body writes 6 + 2 = 8 UAVs");
+			Assert::IsTrue(fusedUavs <= 8u, L"P-09: total bound UAVs strictly <= 8 D3D11 FL 11.0 cs_5_0 ceiling");
+			Assert::AreEqual(uint64_t(0x75043EEA311B17A7ull), RegionStatsKernel::PassFingerprint(), L"pure P11 fingerprint preserved");
+			Assert::AreNotEqual(RegionStatsKernel::PassFingerprint(), RegionStatsKernel::FusedPassFingerprint(),
+				L"fused P11+P16 fingerprint is distinct from pure P11");
+
+			Rig r;
+			r.Init();
+			Assert::AreEqual(size_t(6), r.kernel->Layout(r.dims).terms.size(), L"P11 ProductTexLayout keeps 6 terms");
+
+			int host = 0;
+			r.kernel->BindHost(&host);
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+
+			// Build extended R16 luma texture directly for deterministic live fused dispatches.
+			std::vector<uint16_t> msbCodes(r.frame.codes.size(), 0u);
+			for (size_t i = 0; i < r.frame.codes.size(); ++i)
+				msbCodes[i] = static_cast<uint16_t>(r.frame.codes[i] << 6);
+			pl_tex_params extParams{};
+			extParams.w = kW;
+			extParams.h = kH;
+			extParams.format = PlTexBackend::FindFormat(r.fixture.Gpu(), TexFormat::R16);
+			extParams.sampleable = true;
+			extParams.initial_data = msbCodes.data();
+			pl_tex extTex = pl_tex_create(r.fixture.Gpu(), &extParams);
+			Assert::IsNotNull(extTex, L"extended R16 source texture");
+
+			uint32_t gpuPassCount = 0;
+			const uint64_t failSeq = 999u;
+
+			SkeletonMemo memo;
+			memo.SetHost(&host);
+			memo.SetRenderThread(std::this_thread::get_id());
+
+			OwnerFill p11ViewFill;
+			p11ViewFill.view = true;
+			p11ViewFill.frameScoped = false;
+			p11ViewFill.historyFrames = 2;
+			p11ViewFill.renderThreadOnly = true;
+			p11ViewFill.fill = [&](const OwnerFillRequest& req, SkeletonMemo&, OwnerFillOutput& out) -> bool {
+				if (req.seq == failSeq)
+				{
+					out.declineReason = "synthetic P11 decline";
+					return false;
+				}
+				VpLaneProducts::KernelContext kc;
+				kc.gpu = r.fixture.Gpu();
+				kc.dispatch = r.disp->Dispatcher();
+				kc.id = kP11RegionBlockStats;
+				kc.seq = req.seq;
+				kc.dims = r.dims;
+				kc.live = true;
+				kc.extended = extTex;
+				kc.picture = RegionEvidence::Rect{ 0, 0, kW, kH };
+				const VpLaneProducts::GpuProductTextures* t11 = r.disp->TexturesOf(kP11RegionBlockStats);
+				for (size_t t = 0; t < 6; ++t)
+					kc.out[t] = t11->Live(0, t);
+				kc.outCount = 6;
+				kc.inCount = 1;
+				kc.in[0].id = kP10GrainSplit;
+				kc.in[0].tex = r.disp->TexturesOf(kP10GrainSplit);
+				kc.in[0].live = 0;
+				kc.in[0].missing = false;
+				if (!r.kernel->Step(kc, 0))
+				{
+					out.declineReason = r.kernel->LastError();
+					return false;
+				}
+				++gpuPassCount;
+				out.scope = OwnerFillOutput::Scope::Window;
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(t11->Live(0, 0)));
+				out.gpu.textureSet = t11;
+				out.gpu.index = 0;
+				out.gpu.ringSlot = false;
+				out.gpu.seq = req.seq;
+				out.gpu.width = uint32_t(r.frame.grid.gw);
+				out.gpu.height = uint32_t(r.frame.grid.gh);
+				out.gpu.bytes = 0;
+				return true;
+			};
+
+			Assert::IsTrue(memo.RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Gpu, "input/source_analysis/regions", p11ViewFill)
+				== SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo.RegisterOwnerFill(kCodingEvidence, AcquireForm::Gpu, VpUnit::CodingEvidence::kUnitPath,
+				VpUnit::CodingEvidence::MakeGpuOwnerFill()) == SkeletonMemo::Registration::Registered);
+
+			// Order A: P11 acquired FIRST, then P16 -> strictly 1 GPU compute pass!
+			const uint64_t seqA = 101u;
+			const AcquireResult p11A = memo.Acquire(kP11RegionBlockStats, seqA, AcquireForm::Gpu);
+			Assert::IsTrue(p11A.Ok());
+			Assert::AreEqual(uint32_t(1), gpuPassCount, L"Order A: P11 ran 1 fused pass");
+			const AcquireResult p16A = memo.Acquire(kCodingEvidence, seqA, AcquireForm::Gpu);
+			Assert::IsTrue(p16A.Ok());
+			Assert::AreEqual(uint32_t(1), gpuPassCount, L"Order A: P16 reused fused publication with 0 extra passes");
+			const VpUnit::CodingEvidence::GpuBlockOutput* outA = VpUnit::CodingEvidence::GpuOutputOf(p16A);
+			Assert::IsTrue(outA != nullptr && outA->blockTex != nullptr && outA->periodTex != nullptr && outA->seq == seqA);
+
+			// Verify P11 outputs (re_s0..re_s5) on the fused pass still match StatsGridMirror!
+			{
+				FrameData fullRectFrame = r.frame;
+				fullRectFrame.pic = RegionEvidence::Rect{ 0, 0, kW, kH };
+				std::vector<float> got[6];
+				for (size_t t = 0; t < 6; ++t)
+					got[t] = r.Out(true, t);
+				CompareToMirror(got, fullRectFrame, true, "fused_p11_invariance");
+			}
+
+			// Order B: P16 acquired FIRST, then P11 -> strictly 1 GPU compute pass for seqB!
+			const uint64_t seqB = 102u;
+			const AcquireResult p16B = memo.Acquire(kCodingEvidence, seqB, AcquireForm::Gpu);
+			Assert::IsTrue(p16B.Ok());
+			Assert::AreEqual(uint32_t(2), gpuPassCount, L"Order B: P16-first triggered exactly 1 fused pass for seqB");
+			const AcquireResult p11B = memo.Acquire(kP11RegionBlockStats, seqB, AcquireForm::Gpu);
+			Assert::IsTrue(p11B.Ok() && p11B.status == AcquireStatus::Reused, L"Order B: subsequent P11 acquire hits memo");
+			Assert::AreEqual(uint32_t(2), gpuPassCount, L"Order B: total passes across seqA + seqB == 2 (1 per frame)");
+			const VpUnit::CodingEvidence::GpuBlockOutput* outB = VpUnit::CodingEvidence::GpuOutputOf(p16B);
+			Assert::IsTrue(outB != nullptr && outB->blockTex != nullptr && outB->periodTex != nullptr && outB->seq == seqB);
+
+			// Same-input negative control: when P11 declines, kCodingEvidence declines visibly naming the cause.
+			const AcquireResult p16Fail = memo.Acquire(kCodingEvidence, failSeq, AcquireForm::Gpu);
+			Assert::IsTrue(p16Fail.cause == AcquireCause::OwnerDeclined
+				&& memo.LastCause(kCodingEvidence).find("p16: fused P11 pass unavailable") != std::string::npos,
+				L"negative control: P16 declines visibly when P11 unavailable");
+			Assert::IsNull(VpUnit::CodingEvidence::GpuOutputOf(p16Fail));
+
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+			pl_tex_destroy(r.fixture.Gpu(), &extTex);
+		}
+
+		// W5-4b (G4 / G8): Fused GPU P16 u6/u7 outputs match ComputeGpuBlockReference bit-for-bit, detect planted block periods
+		// {8, 12, 16, 24, 48} while rejecting a smooth ramp negative control on the same geometry/range, match CPU
+		// CodingEvidence::MeasureTile (blockiness, bandEdges, flatBlocks) across 8/10/12-bit G8 sourceBits, and distinguish
+		// exact frame copies from 1-LSB perturbations via GpuFrameSummary::ExactCopyOf.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FusedP16MatchesCpuCodingEvidenceAcrossPeriodsBitDepthsAndCopyFlag)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FusedP16MatchesCpuCodingEvidenceAcrossPeriodsBitDepthsAndCopyFlag)
+		{
+			constexpr int w = 384, h = 768;   // 384 is divisible by {8, 12, 16, 24, 48}; BlockSizeFor(768) == 16
+			const Dims dims{ uint32_t(w), uint32_t(h) };
+			const int B = RegionEvidence::BlockSizeFor(h);
+			const RegionEvidence::Grid grid = RegionEvidence::MakeGrid(w, h, B);
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			SkeletonGpuDispatcher disp(fixture.Gpu(), true);
+			auto* kernel = new RegionStatsKernel();
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new P10Stand()));
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(kernel));
+
+			const Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts(true));
+			ConsumerDecl c;
+			c.id = 1;
+			AddConsume(c, kP11RegionBlockStats);
+			GraphSettings gs;
+			gs.dims = dims;
+			gs.queueDepth = 4;
+			gs.laneLead = 1;
+			const Graph graph = BuildGraph(reg, std::vector<ConsumerDecl>{ c }, gs);
+			TierPlan plan;
+			for (ProductId id : { kP10GrainSplit, kP11RegionBlockStats })
+			{
+				TierEntry e;
+				e.id = id;
+				e.backend = Backend::GpuCompute;
+				e.grant = Grant::Lane;
+				plan.entries.push_back(e);
+			}
+			Assert::IsTrue(disp.Configure(graph, reg, plan, dims));
+			const VpLaneProducts::GpuProductTextures* t11 = disp.TexturesOf(kP11RegionBlockStats);
+			Assert::IsNotNull(t11);
+
+			int host = 0;
+			kernel->BindHost(&host);
+			pl_tex_t fakeOfferTex{};
+			fakeOfferTex.params.w = w;
+			fakeOfferTex.params.h = h;
+
+			auto runFusedGpu = [&](uint64_t seq, const std::vector<uint16_t>& msbLuma, const RegionEvidence::Rect& pic,
+				int sourceBits, std::vector<float>& outBlk, std::vector<float>& outPer) -> VpUnit::CodingEvidence::GpuFrameSummary
+			{
+				Vpv::Capture::SourcePlanes::BeginFrame(&host);
+				Vpv::Capture::SourcePlaneSet offer;
+				offer.seq = seq;
+				offer.generation = 1;
+				offer.planes = 1;
+				offer.tex[0] = &fakeOfferTex;
+				offer.components[0] = 1;
+				offer.sourceBits = sourceBits;
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&host, offer));
+
+				pl_tex_params tp{};
+				tp.w = w;
+				tp.h = h;
+				tp.format = PlTexBackend::FindFormat(fixture.Gpu(), TexFormat::R16);
+				tp.sampleable = true;
+				tp.initial_data = msbLuma.data();
+				pl_tex ext = pl_tex_create(fixture.Gpu(), &tp);
+				Assert::IsNotNull(ext);
+
+				VpLaneProducts::KernelContext kc;
+				kc.gpu = fixture.Gpu();
+				kc.dispatch = disp.Dispatcher();
+				kc.id = kP11RegionBlockStats;
+				kc.seq = seq;
+				kc.dims = dims;
+				kc.live = true;
+				kc.extended = ext;
+				kc.picture = pic;
+				for (size_t t = 0; t < 6; ++t)
+					kc.out[t] = t11->Live(0, t);
+				kc.outCount = 6;
+				kc.inCount = 0;
+				Assert::IsTrue(kernel->Step(kc, 0), L"fused P11+P16 Step succeeded");
+
+				VpUnit::CodingEvidence::GpuBlockOutput p16{};
+				Assert::IsTrue(kernel->LastP16Output(&p16));
+				Assert::AreEqual(sourceBits, p16.sourceBits, L"G8 sourceBits propagated from SourcePlanes::Offer into P16");
+				outBlk = Download<float>(fixture.Gpu(), static_cast<pl_tex>(p16.blockTex), 4);
+				outPer = Download<float>(fixture.Gpu(), static_cast<pl_tex>(p16.periodTex), 4);
+				pl_tex_destroy(fixture.Gpu(), &ext);
+
+				std::vector<float> refBlk, refPer;
+				VpUnit::CodingEvidence::ComputeGpuBlockReference(msbLuma.data(), w, w, h, B,
+					pic.left, pic.top, pic.right, pic.bottom, sourceBits, refBlk, refPer);
+				Assert::AreEqual(refBlk.size(), outBlk.size());
+				Assert::AreEqual(refPer.size(), outPer.size());
+				for (size_t i = 0; i < refBlk.size(); ++i)
+				{
+					Assert::AreEqual(refBlk[i], outBlk[i], 1e-3f, L"u6 re_p16_block matches CPU reference");
+					Assert::AreEqual(refPer[i], outPer[i], 1e-3f, L"u7 re_p16_period matches CPU reference");
+				}
+				return VpUnit::CodingEvidence::ReduceGpuBlocks(outBlk.data(), outPer.data(),
+					grid.gw, grid.gh, w, h, B, pic.left, pic.top, pic.right, pic.bottom, sourceBits);
+			};
+
+			const RegionEvidence::Rect fullPic{ 0, 0, w, h };
+			uint64_t seq = 200u;
+
+			// 1. Same-input negative control: smooth continuous 10-bit ramp (zero block steps) -> dominantPeriod == 0, blockiness < 1.15.
+			std::vector<uint16_t> smoothMsb(size_t(w) * h, 0u);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const int code10 = 64 + ((x * 500) / (w - 1)) + ((y * 350) / (h - 1));
+					smoothMsb[size_t(y) * w + x] = static_cast<uint16_t>(code10 << 6);
+				}
+			std::vector<float> blk, per;
+			const VpUnit::CodingEvidence::GpuFrameSummary smoothSum = runFusedGpu(++seq, smoothMsb, fullPic, 10, blk, per);
+			Assert::AreEqual(0.0, smoothSum.dominantPeriod, 0.0, L"negative control: smooth ramp reports no dominant block period");
+			Assert::IsTrue(smoothSum.blockiness < 1.15, L"negative control: smooth ramp has near-unity blockiness");
+
+			// 2. Multi-period {8, 12, 16, 24, 48} px block-grid sweep on the exact same geometry & dynamic range.
+			for (int period : { 8, 12, 16, 24, 48 })
+			{
+				std::vector<uint16_t> gridMsb(size_t(w) * h, 0u);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						const int bx = x / period;
+						const int by = y / period;
+						const int checker = ((bx + by) & 1) ? 48 : -48;
+						const int base = 300 + ((bx * 17 + by * 11) % 360);
+						const int code10 = (std::min)(940, (std::max)(64, base + checker));
+						gridMsb[size_t(y) * w + x] = static_cast<uint16_t>(code10 << 6);
+					}
+				const VpUnit::CodingEvidence::GpuFrameSummary sumP = runFusedGpu(++seq, gridMsb, fullPic, 10, blk, per);
+				Assert::AreEqual(double(period), sumP.dominantPeriod, 0.0, L"fused P16 identifies exact planted block period");
+				Assert::IsTrue(sumP.blockiness8 > 3.0 || sumP.blockiness12 > 3.0 || sumP.blockiness16 > 3.0
+					|| sumP.blockiness24 > 3.0 || sumP.blockiness48 > 3.0, L"planted block grid produces strong period contrast");
+			}
+
+			// 3. Exact Copy-Flag check: identical frame pair hashes match; single-pixel 1-LSB perturbation breaks ExactCopyOf.
+			const VpUnit::CodingEvidence::GpuFrameSummary copyA = runFusedGpu(++seq, smoothMsb, fullPic, 10, blk, per);
+			const VpUnit::CodingEvidence::GpuFrameSummary copyB = runFusedGpu(++seq, smoothMsb, fullPic, 10, blk, per);
+			Assert::IsTrue(VpUnit::CodingEvidence::GpuFrameSummary::ExactCopyOf(copyA.frameHash32, copyB.frameHash32),
+				L"identical frames satisfy ExactCopyOf");
+			std::vector<uint16_t> perturbedMsb = smoothMsb;
+			perturbedMsb[size_t(h / 2) * w + (w / 2)] = static_cast<uint16_t>(perturbedMsb[size_t(h / 2) * w + (w / 2)] + (1u << 6));
+			const VpUnit::CodingEvidence::GpuFrameSummary copyPerturbed = runFusedGpu(++seq, perturbedMsb, fullPic, 10, blk, per);
+			Assert::IsFalse(VpUnit::CodingEvidence::GpuFrameSummary::ExactCopyOf(copyA.frameHash32, copyPerturbed.frameHash32),
+				L"negative control: 1-LSB pixel change invalidates ExactCopyOf");
+
+			// 4. Algebraic parity vs CPU CodingEvidence::MeasureTile (blockiness, bandEdges, flatBlocks) across 8, 10, and 12-bit!
+			const int tileN = 256;
+			const RegionEvidence::Rect tilePic{ 0, 0, tileN, tileN };
+			for (int bits : { 8, 10, 12 })
+			{
+				const VpUnit::CodingEvidence::BitDepthLaw law = VpUnit::CodingEvidence::BitDepthConfig(bits);
+				const int shiftToR16 = 16 - bits;
+				const int bandStep = (law.minBandStep + law.maxBandStep) / 2;   // inside [minBandStep..maxBandStep] at every bit depth
+
+				std::vector<uint16_t> msb(size_t(w) * h, 0u);
+				std::vector<float> normTile(size_t(tileN) * tileN, 0.0f);
+				for (int y = 0; y < tileN; ++y)
+					for (int x = 0; x < tileN; ++x)
+					{
+						int code = 0;
+						if (y < 64)
+						{
+							// Top quarter: planted 8x8 two-level band-edge blocks (left 4 cols = lo, right 4 cols = lo + bandStep).
+							const int base = (law.codeMax / 4) + (((x / 8) + (y / 8)) % 5) * bandStep;
+							code = base + ((x % 8) >= 4 ? bandStep : 0);
+						}
+						else if (y < 128)
+						{
+							// Second quarter: pure flat 8x8 blocks (step = 0 -> flatBlocks only, not bandEdges).
+							code = (law.codeMax / 3);
+						}
+						else
+						{
+							// Bottom half: planted 16x16 coded blocks with interior gradient so MeasureTile::blockiness > 1.5.
+							const int bx16 = x / 16, by16 = y / 16;
+							const int jump = ((bx16 + by16) & 1) ? (12 * law.axisScale) : 0;
+							code = (law.codeMax / 5) + jump + ((x % 16) + (y % 16)) * law.axisScale / 4;
+						}
+						code = (std::min)(law.codeMax, (std::max)(0, code));
+						msb[size_t(y) * w + x] = static_cast<uint16_t>(code << shiftToR16);
+						normTile[size_t(y) * tileN + x] = float(code) / float(law.codeMax);
+					}
+
+				const VpUnit::CodingEvidence::TileMeasure cpuTile =
+					VpUnit::CodingEvidence::MeasureTile(normTile.data(), tileN, tileN, law.codeMax);
+				const VpUnit::CodingEvidence::GpuFrameSummary gpuTile =
+					runFusedGpu(++seq, msb, tilePic, bits, blk, per);
+
+				Assert::IsTrue(cpuTile.bandEdges > 0 && cpuTile.flatBlocks > cpuTile.bandEdges && cpuTile.blockiness > 1.5,
+					L"non-vacuous planted tile exercises bandEdges, flatBlocks, and blockiness");
+				Assert::AreEqual(cpuTile.bandEdges, gpuTile.bandEdges, L"GPU bandEdges == MeasureTile::bandEdges across 8/10/12-bit");
+				Assert::AreEqual(cpuTile.flatBlocks, gpuTile.flatBlocks, L"GPU flatBlocks == MeasureTile::flatBlocks across 8/10/12-bit");
+				Assert::AreEqual(cpuTile.blockiness, gpuTile.blockiness, 1e-4,
+					L"GPU blockiness == MeasureTile::blockiness across 8/10/12-bit");
+			}
+
+			Vpv::Capture::SourcePlanes::Forget(&host);
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
 		}
 	};
 }

@@ -886,7 +886,8 @@ namespace ProductCatalogTestsNs
 			// 4b. AUDIT-R2 F1 rule: a read of a product without a producer is never actual, and an unwired row reads nothing.
 			const Registry regF1 = SkeletonProducts();
 			Assert::IsNull(NoProducerReason(kP10cGrainSplitChroma), L"P10c has a live chroma owner fill (15b A1)");
-			Assert::IsNotNull(NoProducerReason(kP13SourceRing), L"P13: no producer");
+			// WAIVER-W5-G5-P13: W5-4a wired the live hybrid view/ring GPU owner fill for kP13SourceRing; kTdMemory stays producer-less below.
+			Assert::IsNull(NoProducerReason(kP13SourceRing), L"P13 has a live hybrid view/ring GPU owner fill (W5-4a G5)");
 			Assert::IsNotNull(NoProducerReason(kTdMemory), L"td.memory: no producer");
 			Assert::IsNull(NoProducerReason(kP1HalfLuma), L"P1 has a producer");
 			Assert::IsNull(NoProducerReason(kSourceIdentity), L"held state is produced");

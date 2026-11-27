@@ -157,5 +157,29 @@ namespace ReserveRowsTestsNs
 			Assert::AreEqual(int(before.Find(kP13SourceRing)->ring), int(after.Find(kP13SourceRing)->ring), L"slot count unchanged");
 			Assert::IsTrue(before.nodes.size() == after.nodes.size());
 		}
+
+		// W5-4a (D3): ReserveRingRow frame ceilings are derived strictly from RingWindowFrames + kAheadCeiling + kMaxRingPins.
+		TEST_METHOD(RingReserveCeilingsAreDerivedFromRingWindowFramesAndAheadCeiling)
+		{
+			const ReserveRow* full = ReserveRingRow(ReserveTier::FullBudget);
+			const ReserveRow* reduced = ReserveRingRow(ReserveTier::ReducedBudget);
+			Assert::IsNotNull(full);
+			Assert::IsNotNull(reduced);
+			const uint32_t expectedFull = RingWindowFrames(1u, kAheadCeiling);
+			const uint32_t expectedReduced = RingWindowFrames(0u, kAheadCeiling / 2u);
+			Assert::AreEqual(expectedFull, uint32_t(full->ringFrames), L"full-budget ceiling == RingWindowFrames(1, kAheadCeiling)");
+			Assert::AreEqual(expectedReduced, uint32_t(reduced->ringFrames), L"reduced-budget ceiling == RingWindowFrames(0, kAheadCeiling / 2)");
+			Assert::AreEqual(uint32_t(kMaxRingPins), uint32_t(full->pins));
+			Assert::AreEqual(uint32_t(kMaxRingPins), uint32_t(reduced->pins));
+			Assert::IsTrue(full->ringFrames > reduced->ringFrames);
+
+			bool capped = true;
+			Assert::AreEqual(expectedFull, ClampWindowToReserve(expectedFull, ReserveTier::FullBudget, &capped));
+			Assert::IsFalse(capped, L"exact full-budget ceiling fits without capping");
+			// Negative control: a derived window beyond RingWindowFrames(1, kAheadCeiling) caps visibly.
+			const uint32_t overWindow = RingWindowFrames(2u, kAheadCeiling + 1u);
+			Assert::AreEqual(expectedFull, ClampWindowToReserve(overWindow, ReserveTier::FullBudget, &capped));
+			Assert::IsTrue(capped, L"negative control: window exceeding derived ceiling is capped visibly");
+		}
 	};
 }
