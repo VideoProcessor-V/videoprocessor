@@ -34,6 +34,7 @@
 #include <QueuedFrameStatistics.h>
 #include <SubtitleBoxDetector.h>
 #include <SubtitleCutPaste.h>
+#include <video_frame_formatter/IVideoFrameFormatter.h>
 
 #include <libplacebo/renderer.h>
 
@@ -86,6 +87,8 @@ namespace LedDrive
 		// Which LED slots the registry runs this frame.
 		bool measureSlotRuns = false;
 		bool compensationSlotRuns = false;
+		// T2.3: DV L5 active-area metadata for frame-0 cold-start bar exclusion before automatic_crop settles.
+		const DolbyVisionTunnelFrameMetadata* dvMetadata = nullptr;
 	};
 
 	class DynamicDriveFrame : public DynamicDriveShared

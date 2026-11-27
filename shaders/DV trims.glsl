@@ -382,6 +382,76 @@
 //!MAXIMUM 8.0
 1.124873
 
+//!PARAM dv_tm_active
+//!DESC T2.1: 1 = invert rational tone curve to recover I_source for chroma_weight
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
+//!PARAM dv_tm_c1
+//!DESC T2.1: ST 2094-10 rational tone curve coefficient c1
+//!TYPE DYNAMIC float
+//!MINIMUM -10000.0
+//!MAXIMUM 10000.0
+0.0
+
+//!PARAM dv_tm_c2
+//!DESC T2.1: ST 2094-10 rational tone curve coefficient c2
+//!TYPE DYNAMIC float
+//!MINIMUM -10000.0
+//!MAXIMUM 10000.0
+1.0
+
+//!PARAM dv_tm_c3
+//!DESC T2.1: ST 2094-10 rational tone curve coefficient c3
+//!TYPE DYNAMIC float
+//!MINIMUM -10000.0
+//!MAXIMUM 10000.0
+0.0
+
+//!PARAM dv_tm_smin
+//!DESC T2.1: tone curve source min PQ anchor
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
+//!PARAM dv_tm_smax
+//!DESC T2.1: tone curve source max PQ anchor
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+1.0
+
+//!PARAM dv_tm_tmin
+//!DESC T2.1: tone curve target min PQ anchor
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
+//!PARAM dv_tm_tmax
+//!DESC T2.1: tone curve target max PQ anchor
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+1.0
+
+//!PARAM dv_tm_slope_min
+//!DESC T2.1: tone curve slope at sMin
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 10000.0
+1.0
+
+//!PARAM dv_tm_slope_max
+//!DESC T2.1: tone curve slope at sMax
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 10000.0
+1.0
+
 //!HOOK PREOUTPUT
 //!BIND HOOKED
 //!DESC VideoProcessor Dolby Vision L2/L8 trims (non-certified)
@@ -612,6 +682,51 @@ bool dv_out_of_gamut(vec3 o, float tolerance)
     return !(o.r >= tolerance) || !(o.g >= tolerance) || !(o.b >= tolerance);
 }
 
+// T2.1: exact analytic inverse of ST 2094-10 rational tone curve (mirrors DvFidelity::InverseToneMapIntensity).
+float dv_inv_tone_map(float y)
+{
+    if (dv_tm_active < 0.5)
+        return y;
+    if (y < dv_tm_tmin) {
+        if (dv_tm_smin > 0.0 && dv_tm_tmin > 0.0)
+            return dv_tm_smin * (y / dv_tm_tmin);
+        return dv_tm_slope_min > 1e-6 ? dv_tm_smin + (y - dv_tm_tmin) / dv_tm_slope_min : dv_tm_smin;
+    }
+    if (y > dv_tm_tmax)
+        return dv_tm_slope_max > 1e-6 ? dv_tm_smax + (y - dv_tm_tmax) / dv_tm_slope_max : dv_tm_smax;
+    float denom = dv_tm_c2 - dv_tm_c3 * y;
+    return abs(denom) > 1e-7 ? (y - dv_tm_c1) / denom : y;
+}
+
+// T2.2: Exact ITU-R BT.2100 ICtCp angles (deg) of BT.2020 R/Y/G/C/B/M at 100 nits
+// (derived from kRgb2020ToLms -> SMPTE ST 2084 PQ -> kLmsToIctcp -> atan2(Cp, Ct); mirrors DvFidelity::IctcpHueEval).
+const float DV_ICTCP_PHI[6] = float[6](106.822105, 171.416288, 195.670072, 259.476971, 319.335197, 36.153827);
+
+float dv_ictcp_angle_from_u(float u)
+{
+    float w = mod(u, 6.0);
+    if (w < 0.0)
+        w += 6.0;
+    int k = int(floor(w)) % 6;
+    int kn = (k + 1) % 6;
+    float f = w - floor(w);
+    float span = mod(DV_ICTCP_PHI[kn] - DV_ICTCP_PHI[k] + 360.0, 360.0);
+    return mod(DV_ICTCP_PHI[k] + f * span, 360.0);
+}
+
+float dv_ictcp_u_from_ctcp(float ct, float cp)
+{
+    float phi = mod(degrees(atan(cp, ct)) + 360.0, 360.0);
+    for (int k = 0; k < 6; k++) {
+        int kn = (k + 1) % 6;
+        float span = mod(DV_ICTCP_PHI[kn] - DV_ICTCP_PHI[k] + 360.0, 360.0);
+        float d = mod(phi - DV_ICTCP_PHI[k] + 360.0, 360.0);
+        if (d <= span || k == 5)
+            return float(k) + clamp(d / max(span, 1e-6), 0.0, 1.0);
+    }
+    return 0.0;
+}
+
 vec4 dv_hook_ictcp(vec4 color)
 {
     vec3 L = vec3(to_nits(color.r), to_nits(color.g), to_nits(color.b));
@@ -640,33 +755,28 @@ vec4 dv_hook_ictcp(vec4 color)
         v += t - 1.0;
     float I2 = v * peak_pq;
     float hue_sat = 1.0;
-    float turn = 0.0;
-    // GEM-012: Y / C / x / y feed only the L8 hue lookups (dv_ext); not computed otherwise.
+    float delta_rad = 0.0;
     if (dv_ext > 0.5) {
-        float kg = 1.0 - dv_kr - dv_kb;
-        float Y = dv_kr * pos.r + kg * pos.g + dv_kb * pos.b;
-        vec3 C = pos - vec3(Y);
         bool sat_neutral = dv_sat_neutral();
-        float x = C.r - 0.5 * (C.g + C.b);
-        float y = 0.86602540378443864676 * (C.g - C.b);
-        if ((dv_rotate > 0.5 || !sat_neutral) && !(x == 0.0 && y == 0.0)) {
-            float hdeg = degrees(atan(y, x));
-            if (hdeg < 0.0)
-                hdeg += 360.0;
+        if ((dv_rotate > 0.5 || !sat_neutral) && !(ictcp.y == 0.0 && ictcp.z == 0.0)) {
+            float u = dv_ictcp_u_from_ctcp(ictcp.y, ictcp.z);
+            float hdeg = u * 60.0;
             if (!sat_neutral)
                 hue_sat = dv_hue_interp(dv_sat_r, dv_sat_y, dv_sat_g, dv_sat_c, dv_sat_b, dv_sat_m, hdeg);
-            if (dv_rotate > 0.5)
-                turn = dv_hue_interp(dv_hue_r, dv_hue_y, dv_hue_g, dv_hue_c, dv_hue_b, dv_hue_m, hdeg);
+            if (dv_rotate > 0.5) {
+                float turn = dv_hue_interp(dv_hue_r, dv_hue_y, dv_hue_g, dv_hue_c, dv_hue_b, dv_hue_m, hdeg);
+                delta_rad = radians(turn);
+            }
         }
     }
-    float ratio = I2 / ictcp.x;
+    float i_src = dv_inv_tone_map(ictcp.x);
+    float ratio = i_src > 1e-6 ? (I2 / i_src) : 1.0;
     float gain = clamp(dv_sat_gain * hue_sat * (dv_chroma_weight == 0.0 ? 1.0 : pow(max(ratio, 1e-6), dv_chroma_weight)), 0.0, 2.0);
     float ct = ictcp.y;
     float cp = ictcp.z;
-    if (turn != 0.0) {   // GEM-012: no cos / sin for an unrotated pixel (cos 0 = 1, sin 0 = 0: the same values)
-        float a = radians(turn);
-        ct = ictcp.y * cos(a) - ictcp.z * sin(a);
-        cp = ictcp.y * sin(a) + ictcp.z * cos(a);
+    if (delta_rad != 0.0) {   // GEM-012: no cos / sin for an unrotated pixel
+        ct = ictcp.y * cos(delta_rad) - ictcp.z * sin(delta_rad);
+        cp = ictcp.y * sin(delta_rad) + ictcp.z * cos(delta_rad);
     }
     float k = gain;
     vec3 outn = dv_from_ictcp(vec3(I2, ct * k, cp * k));

@@ -73,6 +73,8 @@ public:
 	{ DvHostFidelity::PrepareDvFidelityFrame(m_fidelityFrame, renderImage, dm, ext, dolbyStyleWanted, isFreshFrame, sourceSequence, processingRenderer); }
 	bool HasAuthoritativeDvL1() const { return m_fidelityFrame.authoritativeDvL1; }
 	bool LastFrameSceneRefresh() const { return m_fidelityFrame.lastFrameSceneRefresh; }
+	void ApplyL5PeakDetectCrop(bool trustedAvail, int tL, int tT, int tR, int tB, const DolbyVisionTunnelFrameMetadata* dm, int w, int h, pl_render_params& fp) { DvHostFidelity::ApplyL5PeakDetectCrop(trustedAvail, tL, tT, tR, tB, dm, w, h, m_fidelityFrame.peakDetectScratch, fp); }
+	void OnDvResyncRelatch(pl_renderer processingRenderer = nullptr) { m_lutKeyValid = false; m_lastToneCurve = DvDolbyStyle::Curve(); m_toneSwitch.Reset(); m_mapSwitch.Reset(); DvHostFidelity::OnDvResyncRelatch(m_fidelityFrame, m_fidelitySwitch, processingRenderer); }
 
 	DvHostStage(CustomHookChain::Loader loader, Engage engage, Release release)
 		: m_trimsHook(loader), m_dmPreHook(loader), m_appearanceHook(std::move(loader)), m_engage(std::move(engage)), m_release(std::move(release)) {}
@@ -322,7 +324,7 @@ public:
 				const double sMin = src.min_luma <= PL_COLOR_HDR_BLACK ? 0.0 : DvMath::PqFromNits(src.min_luma);
 				const double sMax = src.max_pq_y > 0.0f ? src.max_pq_y : DvMath::PqFromNits(src.max_luma);
 				const double key[5] = { sMin, src.avg_pq_y, sMax, DvMath::PqFromNits(screen.hdr.min_luma), DvMath::PqFromNits(screen.hdr.max_luma) };
-				if (!m_lutKeyValid || !std::equal(key, key + 5, m_lutKey)) { std::copy(key, key + 5, m_lutKey); m_lutKeyValid = true; m_lutChoice = DmCurve::ChooseLutSize(DvDolbyStyle::Build(key[0], key[1], key[2], key[3], key[4])); }
+				if (!m_lutKeyValid || !std::equal(key, key + 5, m_lutKey)) { std::copy(key, key + 5, m_lutKey); m_lutKeyValid = true; m_lastToneCurve = DvDolbyStyle::Build(key[0], key[1], key[2], key[3], key[4]); m_lutChoice = DmCurve::ChooseLutSize(m_lastToneCurve); }
 				lutChoice = m_lutChoice;
 			}
 			DmCurve::Recovery recovery;
@@ -423,6 +425,7 @@ public:
 					trimsParams.push_back({ "dv_near_black_nits", DvMath::NitsFromPq(DolbyVisionTrims::kNearBlackPq) });
 					trimsParams.push_back({ "dv_kr", kr });
 					trimsParams.push_back({ "dv_kb", kb });
+					DvHostFidelity::AppendToneCurveParams(m_toneDolbyRunning ? m_lastToneCurve.ToToneCurveParams() : DvFidelity::ToneCurveParams(), trimsParams);
 					m_pending.collect = true;   // state and params once the segment has collected
 				}
 			}
@@ -561,6 +564,7 @@ private:
 	DvHostFidelity::FrameState m_fidelityFrame;
 	double m_lutKey[5] = {};
 	bool m_lutKeyValid = false;
+	DvDolbyStyle::Curve m_lastToneCurve;
 	DmCurve::LutChoice m_lutChoice;
 	std::string m_recoveryStatus, m_lutStatus;
 	bool m_toneDolbyRunning = false;

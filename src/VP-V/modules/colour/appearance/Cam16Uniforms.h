@@ -51,6 +51,7 @@ namespace Cam16
 		double adaptingFraction = 0.2;      // La = adaptingFraction x Lw (CIE usual: 20 % grey background)
 		double backgroundY = 20.0;
 		double whiteXyz[3] = { 95.047, 100.0, 108.883 };   // FIX1 SHOULD 3: the output white (Y = 100), from the target primaries
+		bool hasReferenceWhiteXyz = false; double referenceWhiteXyz[3] = { 95.047, 100.0, 108.883 };   // T2.4: L11 intended reference whitepoint
 	};
 
 	inline SideUniforms PackSide(const Prepared& p)
@@ -92,9 +93,8 @@ namespace Cam16
 
 	// The two viewing conditions of one frame: the reference side, and the screen side with the flare in its adapting field
 	// (FIX1 MUST 5). PackUniforms and the trim x Hunt cap (FIX1 SHOULD 2) use the same two.
-	inline Conditions ReferenceConditions(const UniformInputs& in)
-	{
-		return MakeConditions(in.referenceWhiteNits, in.referenceSurround, in.adaptingFraction, in.backgroundY, in.whiteXyz);
+	inline Conditions ReferenceConditions(const UniformInputs& in) {
+		return MakeConditions(in.referenceWhiteNits, in.referenceSurround, in.adaptingFraction, in.backgroundY, in.hasReferenceWhiteXyz ? in.referenceWhiteXyz : in.whiteXyz);
 	}
 
 	inline Conditions ScreenConditions(const UniformInputs& in)

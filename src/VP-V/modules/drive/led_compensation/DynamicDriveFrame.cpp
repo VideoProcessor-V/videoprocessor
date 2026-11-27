@@ -2,6 +2,7 @@
 #include "DynamicDriveFrame.h"
 
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_compensation/LedRawTransfer.h>
 #include <VP-V/modules/drive/led_measure/LedLookahead.h>
@@ -228,10 +229,15 @@ namespace LedDrive
 				}
 			}
 			const HdrPeakAnalysisCrop::TrustedPicture& trusted = *in.trustedPicture;
+			// T2.3: seed cold-start / aspect-cut active picture bounds from DV L5 before optical crop settles.
+			int actL = trusted.left, actT = trusted.top, actR = trusted.right, actB = trusted.bottom;
+			const bool actValid = DvFidelity::ResolveActivePictureBounds(trusted.available,
+				trusted.left, trusted.top, trusted.right, trusted.bottom,
+				in.dvMetadata, in.sourceWidth, in.sourceHeight, actL, actT, actR, actB);
 			// GEM-201 (PERF-4): POD measurement settings instead of deep-copying LedDriveConfig's vectors/strings every frame.
 			const LedDriveModule::MeasurementSettings config = led->MeasurementConfig();
-			measurement.SetFrame(ActivePictureRect(trusted.available, trusted.left, trusted.top, trusted.right,
-				trusted.bottom, image.crop.x0, image.crop.y0, image.crop.x1, image.crop.y1), config.aplWeights,
+			measurement.SetFrame(ActivePictureRect(actValid, actL, actT, actR, actB,
+				image.crop.x0, image.crop.y0, image.crop.x1, image.crop.y1), config.aplWeights,
 				boostExponent, in.sourceSequence);
 			// Bug hunt 2 (owner 2026-10-17, led_peak_full_coverage): the peak over every pixel, in
 			// boxes the share of the screen of the script's full-screen downscale. The screen is

@@ -161,6 +161,8 @@ namespace Vpv
 			static VpSeal::FrameSeal* SealFor(const void* host);
 			// True while the storm hold is in force for the frame last rendered by `host` (On only).
 			static bool StormHeld(const void* host);
+			// T2.4: consume pending VpDvResync relatch/hold action for `host` on the render thread.
+			static VpDvResync::Reader::Pending TakeDvPending(const void* host);
 			// Bound hosts (tests / diagnostics) and bindings that found the slot table full.
 			static size_t BoundHosts();
 			static unsigned long long BindOverflows();

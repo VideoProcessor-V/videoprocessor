@@ -346,7 +346,7 @@ namespace DvTrimSelection
 		const CandidateList l2 = Candidates(dm, Level::L2);
 		// Audit 2026-10-24: L8 only when its known targets cover the display target at least as
 		// well as L2's (bracketed beats one-sided; else the nearer target in PQ).
-		if (!l8.empty() && (l2.empty() || Coverage(l8, s.displayPq) <= Coverage(l2, s.displayPq)))
+		if (!l8.empty() && (l2.empty() || (!DvFidelity::PreferL2FromL254(ext) && Coverage(l8, s.displayPq) <= Coverage(l2, s.displayPq))))
 		{
 			s.level = Level::L8;
 			s.l8FromExtension = l8Ext;
@@ -356,10 +356,10 @@ namespace DvTrimSelection
 		if (!l2.empty())
 		{
 			s.level = Level::L2;
-			s.l8CoveredWorse = !l8.empty();
+			s.l8CoveredWorse = !l8.empty() && !DvFidelity::PreferL2FromL254(ext);
 			SelectAmong(dm, l2, s, displayGamut);
 			// W23-C2-S3-M2: fade L8-vs-L2 delta smoothly to 0 across (switchPq, hiL2] when unresolved L8 leaves L8 unbracketed.
-			if (s.l8Unresolved > 0 && !l8.empty()) {
+			if (s.l8Unresolved > 0 && !l8.empty() && !DvFidelity::PreferL2FromL254(ext)) {
 				double l8MaxPq = -1.0, l2Hi = -1.0; bool l2HasLow = false; for (const Candidate& c : l8) if (c.targetPq > l8MaxPq) l8MaxPq = c.targetPq;
 				for (const Candidate& c : l2) { if (c.targetPq <= l8MaxPq) l2HasLow = true; else if (l2Hi < 0.0 || c.targetPq < l2Hi) l2Hi = c.targetPq; }
 				const double switchPq = (l2HasLow || l2Hi < 0.0) ? l8MaxPq : 0.5 * (l8MaxPq + l2Hi); double hiL2 = l2Hi; if (dm.sourceMaxPq > dm.sourceMinPq && dm.sourceMaxPq <= 4095 && dm.sourceMaxPq > switchPq && (hiL2 < 0.0 || dm.sourceMaxPq < hiL2)) hiL2 = static_cast<double>(dm.sourceMaxPq);
