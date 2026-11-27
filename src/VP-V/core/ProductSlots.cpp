@@ -1,8 +1,9 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Out-of-line non-template bodies of VpSkeleton::SlotSet and OwnerGpuContext::Allocate.
+// Out-of-line non-template bodies of VpSkeleton::SlotSet, OwnerGpuContext::Allocate, and MakeMotionMatcherVramUser.
 #include <VP-V/core/ProductSlots.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/VramUsers.h>
 
 namespace VpSkeleton {
 
@@ -493,6 +494,32 @@ bool OwnerGpuContext::Allocate(const TexShape& shape, GpuMemoHandle& out, std::s
     ++refused_;
     lastRefusal_ = why;
     return false;
+}
+
+VramUser MakeMotionMatcherVramUser(Dims dims, int ringDepth)
+{
+    VramUser u;
+    u.id = kUserMotionMatcher;
+    u.name = VramUserName(kUserMotionMatcher);
+    u.tier = Tier::T1;
+    u.lossless = false;
+
+    const bool valid = dims.width > 0 && dims.height > 0 && ringDepth > 0;
+    const uint64_t depth = valid ? static_cast<uint64_t>(ringDepth) : 0u;
+    constexpr uint8_t kMatcherBlockShift = 4;   // 16x16 source blocks (Products.h P3, LaneAheadPolicy.h kExtraGridCellPx)
+    constexpr uint8_t kRefinedBlockShift = 3;   // 8x8 source blocks (Products.h kRefinedField AddTerm(rf, 3, 8))
+    constexpr uint64_t kBlockTexelBytes = 8u;   // 8 B/block (P3/P3b 4-ch motion+conf+flags; P3r vector+conf+flags)
+    const uint64_t p3SlotBytes = valid ? CellsAt(dims, kMatcherBlockShift) * kBlockTexelBytes : 0u;
+    const uint64_t p3bSlotBytes = valid ? CellsAt(dims, kMatcherBlockShift) * kBlockTexelBytes : 0u;
+    const uint64_t p3rSlotBytes = valid ? CellsAt(dims, kRefinedBlockShift) * kBlockTexelBytes : 0u;
+
+    u.levels.push_back(depth * (p3SlotBytes + p3bSlotBytes + p3rSlotBytes));
+    u.levels.push_back(p3SlotBytes);
+    u.levels.push_back(0u);
+    u.levelText.push_back(nullptr);
+    u.levelText.push_back("reduced to ring 1 (P3b/P3r and ahead ring shed)");
+    u.levelText.push_back("released (motion matcher GPU ring off)");
+    return u;
 }
 
 } // namespace VpSkeleton

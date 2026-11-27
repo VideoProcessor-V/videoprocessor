@@ -343,4 +343,12 @@ inline std::string UnpopulatedUserNames(const std::vector<uint16_t>& ids)
     return out;
 }
 
+// Row 31 (101-td-prereq-matrix.md / W5-4c): pure derived stepped VRAM reserve levels for kUserMotionMatcher:
+//   Level 0: ring D + P3b + P3r (full ahead ring of depth D: forward P3 16x16 + backward P3b 16x16 + refined P3r 8x8)
+//   Level 1: ring 1             (single live P3 slot only; P3b, P3r, and ahead ring shed)
+//   Level 2: released           (0 bytes; matcher GPU ring off)
+// Every byte term is derived strictly from `dims` via CellsAt(dims, shift) and the Products.h / LaneAheadPolicy.h
+// cell contracts. Body out-of-line in core/ProductSlots.cpp (TU +0).
+VramUser MakeMotionMatcherVramUser(Dims dims, int ringDepth);
+
 } // namespace VpSkeleton
