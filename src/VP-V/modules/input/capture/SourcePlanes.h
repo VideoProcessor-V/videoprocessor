@@ -364,12 +364,12 @@ namespace Vpv
 			}
 			static const void* FactsTag()
 			{
-				static const char tag = 0;
+				static const int tag = 1;   // S2 PROD-L9: distinct values prevent /OPT:ICF COMDAT merging
 				return &tag;
 			}
 			static const void* StageFactsTag()
 			{
-				static const char tag = 0;
+				static const int tag = 2;
 				return &tag;
 			}
 		};

@@ -47,7 +47,7 @@ namespace VpFrameAnalysis
 			if (const void* owner = m_owner.load(std::memory_order_acquire))
 			{
 				SourceFrameTap::SetStore(owner, nullptr);
-				SourceFrameTap::UnregisterAll(owner);   // the store is going away: no sink (of any name) may outlive it
+				SourceFrameTap::UnregisterAll(owner); ReleasePlanePool(owner);   // S2 PROD-H1: release sinks & 12-bit DV SharedViewsByHost entry
 			}
 		}
 		Host(const Host&) = delete;
@@ -63,7 +63,7 @@ namespace VpFrameAnalysis
 			if (previous && previous != key)
 			{
 				SourceFrameTap::SetStore(previous, nullptr);
-				SourceFrameTap::SetStoreDemandApplier(previous, SourceFrameTap::StoreDemandApplier(), nullptr);
+				SourceFrameTap::SetStoreDemandApplier(previous, SourceFrameTap::StoreDemandApplier(), nullptr); ReleasePlanePool(previous);   // S2 PROD-H1
 			}
 			SourceFrameTap::SetStore(key, &m_store);
 			// 15c-c8: the consumer demand on this store (SourceFrameTap::SetStoreDemand by the skeleton) reaches ApplyDemand; a demand
@@ -200,7 +200,7 @@ namespace VpFrameAnalysis
 				if (cadence)
 					m_store.PublishCadence(seq, *cadence);
 				if (measure && m_store.MarkRepeat(seq, original))
-					return;   // the original's record serves the repeat
+				{ if (!tapWants) return; measure = false; }   // S2 PROD-L1: keep SourceFrameTap delivery consistent on repeats
 			}
 			Job job;
 			job.identity = identity;

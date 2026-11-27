@@ -585,6 +585,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
+		const bool wantSplit = params.grainGuard && params.grainSplit;
+		std::string frameGuardFallback, frameBandFallback;
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
 			const pl_tex in = source.planes[plane].texture;
@@ -852,13 +854,12 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				if (p10Frame != nullptr && p11TensorTex != nullptr)
 				{
 					++grainGuardHits;
-					lastGrainGuardFallback.clear();
-					lastBandMemoFallback.clear();
 				}
 				else
 				{
 					++grainGuardFallbacks;
-					lastGrainGuardFallback = guardFbReason.empty() ? "shared P10/P11 grain guard unavailable" : guardFbReason;
+					if (frameGuardFallback.empty())
+						frameGuardFallback = guardFbReason.empty() ? "shared P10/P11 grain guard unavailable" : guardFbReason;
 				}
 
 				// When P10/P10c is unavailable, fall back to shared kBandMemo (or BandMemo::GlslOf low-band pass).
@@ -887,34 +888,40 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 							{
 								acquiredLow = t;
 								++bandMemoHits;
-								lastBandMemoFallback.clear();
 							}
 							else
 							{
 								++bandMemoFallbacks;
-								lastBandMemoFallback = "kBandMemo texture layout/linear-cap mismatch";
+								if (frameBandFallback.empty())
+									frameBandFallback = "kBandMemo texture layout/linear-cap mismatch";
 								memoBand = VpSkeleton::AcquireResult();
 							}
 						}
 						else
 						{
 							++bandMemoFallbacks;
-							const std::string detail = params.memo->LastCause(VpSkeleton::kBandMemo);
-							lastBandMemoFallback = std::string("kBandMemo unavailable (") + VpSkeleton::Token(memoBand.cause)
-								+ (detail.empty() ? ")" : ": " + detail + ")");
+							if (frameBandFallback.empty())
+							{
+								const std::string detail = params.memo->LastCause(VpSkeleton::kBandMemo);
+								frameBandFallback = std::string("kBandMemo unavailable (") + VpSkeleton::Token(memoBand.cause)
+									+ (detail.empty() ? ")" : ": " + detail + ")");
+							}
 						}
 					}
 					else
 					{
 						++bandMemoFallbacks;
-						if (hasActiveCrop)
-							lastBandMemoFallback = "active crop excludes bars (uncropped band_memo skipped to prevent bar bleed)";
-						else if (plane != 0 || inComps != 1 || !ycbcr)
-							lastBandMemoFallback = "chroma/RGB/multi-component plane (band_memo serves YCbCr luma only)";
-						else if (params.memo == nullptr)
-							lastBandMemoFallback = "no skeleton memo bound";
-						else
-							lastBandMemoFallback = "frame sequence 0 (unkeyed)";
+						if (frameBandFallback.empty())
+						{
+							if (hasActiveCrop)
+								frameBandFallback = "active crop excludes bars (uncropped band_memo skipped to prevent bar bleed)";
+							else if (plane != 0 || inComps != 1 || !ycbcr)
+								frameBandFallback = "chroma/RGB/multi-component plane (band_memo serves YCbCr luma only)";
+							else if (params.memo == nullptr)
+								frameBandFallback = "no skeleton memo bound";
+							else
+								frameBandFallback = "frame sequence 0 (unkeyed)";
+						}
 					}
 					if (!SplitLowBand(gpu, dispatch, in, slot, plane, splitScale, activeRect, acquiredLow, splitLowTex))
 						return false;
@@ -1225,6 +1232,13 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				weightW[plane] = w;
 				weightH[plane] = h;
 			}
+		}
+		if (wantSplit)
+		{
+			// W23-NX-S5-L2: commit per-Apply fallback status once after all planes finish so plane-0 crop reasons
+			// are never overwritten by plane 1 and P10-hit frames clear any stale band_memo fallback.
+			lastGrainGuardFallback = frameGuardFallback;
+			lastBandMemoFallback = frameBandFallback;
 		}
 		if (mainFrame)
 		{

@@ -42,16 +42,16 @@ inline HdrInferenceSignal BuildHdrInferenceSignalFromState(const VideoState* sta
 		case VideoFrameEncoding::UYVY:
 		case VideoFrameEncoding::HDYC:
 		case VideoFrameEncoding::ARGB_8BIT:
-		case VideoFrameEncoding::BGRA_8BIT:
+		case VideoFrameEncoding::BGRA_8BIT: case VideoFrameEncoding::NV12:
 			signal.bitDepth = 8; break;
 		case VideoFrameEncoding::V210:
 		case VideoFrameEncoding::R210:
-		case VideoFrameEncoding::R10b:
-		case VideoFrameEncoding::R10l:
+		case VideoFrameEncoding::R10b: case VideoFrameEncoding::R10l:
+		case VideoFrameEncoding::P010: case VideoFrameEncoding::P210:
 			signal.bitDepth = 10; break;
-		case VideoFrameEncoding::R12B:
-		case VideoFrameEncoding::R12L:
+		case VideoFrameEncoding::R12B: case VideoFrameEncoding::R12L:
 			signal.bitDepth = 12; break;
+		case VideoFrameEncoding::P016: signal.bitDepth = 16; break;
 		default:
 			signal.bitDepth = 0; break;
 		}

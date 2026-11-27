@@ -183,7 +183,7 @@ namespace ExtendedRange
 		int size[3] = { 0, 0, 0 };
 		const float* data = nullptr;
 	};
-	bool LutCarryable(const pl_custom_lut* lut);
+	bool LutCarryable(const pl_custom_lut* lut); size_t CountNonPositiveBoundarySlopes(const pl_custom_lut* lut);
 	// Trilinear, input clamped to 0..1 (as libplacebo clamps).
 	void LutSample(const LutView& lut, const float p[3], float out[3]);
 	// The slope along axis at the in-range point c from the edge cell:
@@ -310,6 +310,7 @@ namespace ExtendedRange
 		// feature has been idle: FeatureTextureIdle; each is rewritten before it is read).
 		void Release();
 		bool HoldsTextures() const { return clipped || remainder || restoreTex || lateTex || lutTex; }
+		size_t LutClampedBoundarySlopes() const;
 
 	private:
 		static pl_hook_res RunCarry(void* priv, const pl_hook_params* params);
@@ -347,7 +348,7 @@ namespace ExtendedRange
 		pl_tex lutTex = nullptr;      // the target LUT as an rgba32f 3D texture
 		uint64_t lutSignature = 0;
 		const float* lutData = nullptr;
-		int lutSize[3] = { 0, 0, 0 };
+		int lutSize[3] = { 0, 0, 0 }; size_t lutClampedBoundarySlopes = 0;
 	};
 
 	// For an active decision: the source colour space becomes the output's

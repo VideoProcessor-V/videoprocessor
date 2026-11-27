@@ -2018,7 +2018,10 @@ for (int q = 0; q < 4; q++) {
 		{
 			std::string why;
 			if (TryAcquireBandMemo(params, sequence, c, luma, false, false, memoBand, memoLowTex, why))
+			{
 				++bandMemoHits;
+				lastBandMemoFallback.clear();
+			}
 			else
 			{
 				++bandMemoFallbacks;

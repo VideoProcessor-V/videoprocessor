@@ -274,7 +274,11 @@ namespace SourceIdentity
 			PutU32(s, 3u);
 			PutU32(s, static_cast<uint32_t>(headerJson.size()));
 			s += headerJson;
-			PutU32(s, static_cast<uint32_t>(evals.size()));
+			// S2 PROD-L8: count only non-null records written to the body so header count always matches payload.
+			uint32_t validCount = 0;
+			for (const std::shared_ptr<const LineSnapshot>& ep : evals)
+				if (ep) ++validCount;
+			PutU32(s, validCount);
 			for (const std::shared_ptr<const LineSnapshot>& ep : evals)
 			{
 				if (!ep)

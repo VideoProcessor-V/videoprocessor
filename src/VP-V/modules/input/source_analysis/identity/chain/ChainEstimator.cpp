@@ -972,6 +972,11 @@ namespace SourceIdentity
 				lastEvalWallMs.store(-1.0, std::memory_order_release);
 				runStartMs.store(nowMs(), std::memory_order_release);
 				{
+					std::lock_guard<std::mutex> lc(ceilLogMutex);
+					ceilLog.clear();
+					ceilLogTrimmed = cLatchRelCeiling.load(std::memory_order_acquire);
+				}
+				{
 					std::lock_guard<std::mutex> lm(m);
 					haveResetClock = false;   // the discontinuity record of an earlier run is meaningless now
 				}

@@ -4,6 +4,7 @@
 // scaling.chroma_upscale: per-frame chroma-siting offset propagation for CfL_Prediction.glsl (GEM-066).
 #include <pch.h>
 
+#include <VP-V/core/ChromaSiting.h>
 #include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
 #include <VP-V/modules/output/dither/CustomHookParameters.h>
 
@@ -114,13 +115,18 @@ namespace ChromaUpscale
 	}
 
 	void ApplyCflHookOffsets(const pl_frame& frame, const std::vector<const pl_hook*>& hooks,
-		const std::vector<ConfiguredShaderRule>& rules, bool originalPathway)
+		const std::vector<ConfiguredShaderRule>& rules, bool originalPathway, double scaleX, double scaleY)
 	{
 		if (originalPathway || hooks.empty())
 			return;
-		const CflOffsets off = CflOffsetsFromFrame(frame);
+		CflOffsets off = CflOffsetsFromFrame(frame);
 		if (!off.valid)
 			return;
+		// S5 PROD-M1: propagate post-entrance chroma siting (SourceRebase / Route4k) via ShiftAfterResample.
+		if (scaleX > 0.0 && std::isfinite(scaleX) && scaleX != 1.0)
+			off.x = static_cast<double>(ChromaSiting::ShiftAfterResample(static_cast<float>(off.x), scaleX));
+		if (scaleY > 0.0 && std::isfinite(scaleY) && scaleY != 1.0)
+			off.y = static_cast<double>(ChromaSiting::ShiftAfterResample(static_cast<float>(off.y), scaleY));
 		const bool skipX = RuleSetsCflParam(rules, "chroma_offset_x");
 		const bool skipY = RuleSetsCflParam(rules, "chroma_offset_y");
 		if (skipX && skipY)

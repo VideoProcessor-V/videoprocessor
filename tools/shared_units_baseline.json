@@ -822,6 +822,12 @@
      "reason": "call of the shared siting law (ChromaSiting::ShiftAfterResample), matching SourceRebase.cpp"
     },
     {
+     "file": "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.cpp",
+     "pattern": "ChromaSiting",
+     "kind": "shared_function_use",
+     "reason": "call of the shared siting law (ChromaSiting::ShiftAfterResample), matching SourceRebase.cpp and Route4k.cpp"
+    },
+    {
      "file": "src/VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.cpp",
      "pattern": "PolyphaseProposer",
      "kind": "false_positive",

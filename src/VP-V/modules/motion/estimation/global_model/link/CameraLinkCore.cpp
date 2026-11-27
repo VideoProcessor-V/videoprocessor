@@ -645,6 +645,16 @@ namespace CameraLink
 		return m_worker ? m_worker->ProcessQueued() : 0;
 	}
 
+	uint64_t CameraLinkCore::ReadbackFlushCount() const
+	{
+		return m_ring ? m_ring->FlushCount() : 0;
+	}
+
+	bool CameraLinkCore::ReadbackHasPendingFlush() const
+	{
+		return m_ring && m_ring->HasPendingFlush();
+	}
+
 	void CameraLinkCore::OnResult(const CameraFitJob& job, const CameraFitResult& r, PublishOutcome o)
 	{
 		const CameraModel::CameraMotion* rec = r.record.get();

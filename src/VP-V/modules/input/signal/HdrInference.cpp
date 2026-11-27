@@ -481,6 +481,12 @@ bool HdrVetoCutDetector::Observe(const HdrVetoFrameStats& stats)
 					spanExceeded = true;
 				}
 			}
+			else if (sequence - m_previousSequence > 256u)
+			{
+				// S2 PROD-L9: bound custom m_sceneReader scan span on large sequence jumps.
+				why = "u7 scene reader span exceeded";
+				spanExceeded = true;
+			}
 			if (!spanExceeded)
 			{
 				bool anyCut = false;

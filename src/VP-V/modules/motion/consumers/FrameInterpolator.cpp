@@ -829,6 +829,7 @@ if (q.x < size.x && q.y < size.y)
 				std::string assembled = std::string(processed ? "#define EXACT_EQUAL 1\n" : "") +
 					std::string(blendFallback ? "#define FALLBACK_BLEND 1\n" : "") +
 					(use.occlusionB ? "#define OCCLUSION 1\n" : "") +
+					"#define FIELD_PITCH field_pitch\n" +
 					(use.subField ? Dejudder::FieldVectorGlslSplit() : Dejudder::FieldVectorGlsl()) + BILERP_HEADER;
 				it = cache.emplace(runHeaderKey, std::move(assembled)).first;
 			}

@@ -193,9 +193,11 @@ namespace Vpv
 			for (Slot& s : Slots())
 				if (s.key.load(std::memory_order_acquire) == host)
 				{
-					// The slot can be released and re-claimed between the two loads: only the host's own state counts.
+					// S2 PROD-M2: skip mid-teardown slots (state == nullptr) instead of returning early
+					// so a newly bound slot for a reused host address later in Slots() is not shadowed.
 					HostResync* st = s.state.load(std::memory_order_acquire);
-					return st && st->host == host ? st : nullptr;
+					if (st && st->host == host)
+						return st;
 				}
 			return nullptr;
 		}

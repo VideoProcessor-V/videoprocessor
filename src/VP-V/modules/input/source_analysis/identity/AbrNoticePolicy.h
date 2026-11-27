@@ -68,7 +68,7 @@ namespace SourceIdentity
 			titleKey_ = titleKey;
 		}
 
-		bool Fired() const { return fired_; }
+		bool Fired() const { return fired_; } void SetEnabled(bool on) { s_.enabled = on; }
 
 		bool Consider(const AbrEvent& event, const Result& after, std::string& text, const NoticeContext& context = NoticeContext())
 		{

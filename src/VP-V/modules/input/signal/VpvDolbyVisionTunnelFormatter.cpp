@@ -1137,8 +1137,13 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 				counter - m_lastHeaderCounter >= kMetadataIdModulus) &&
 			(m_hasActiveMetadataId || m_hasPendingMetadata))
 		{
-			DebugLog::Log("Dolby Vision RGB tunnel: %llu pictures since the last valid header; 4-bit metadata IDs may have wrapped, cached DM discarded until fresh DM",
-				static_cast<unsigned long long>(counter - m_lastHeaderCounter));
+			// S2 PROD-L2: guard unsigned underflow when counter wraps/resets below m_lastHeaderCounter.
+			if (counter < m_lastHeaderCounter)
+				DebugLog::Log("Dolby Vision RGB tunnel: picture counter reset (%llu < %llu); 4-bit metadata IDs may be ambiguous, cached DM discarded until fresh DM",
+					static_cast<unsigned long long>(counter), static_cast<unsigned long long>(m_lastHeaderCounter));
+			else
+				DebugLog::Log("Dolby Vision RGB tunnel: %llu pictures since the last valid header; 4-bit metadata IDs may have wrapped, cached DM discarded until fresh DM",
+					static_cast<unsigned long long>(counter - m_lastHeaderCounter));
 			m_metadata = {};
 			m_hasActiveMetadataId = false;
 			m_hasPendingMetadata = false;

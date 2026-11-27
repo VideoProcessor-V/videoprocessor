@@ -30,7 +30,7 @@ void LibplaceboVideoRenderer::Impl::UpdatePipelineSlots(const RendererSettings& 
 	renderAheadPresenter.SetOriginalPathway(settings.pipelineOriginalPathway, RenderAheadNow());
 	if (settings.pipelineOriginalPathway || settings.ditherNeed != "auto") { outputFinish.ReleaseGpu(d3d11 ? d3d11->gpu : nullptr); SyncFallback(FallbackCatalog::Released("dither need")); }
 	if (outputMerger && (settings.pipelineOriginalPathway || !settings.outputSegmentsMerged)) outputMerger->Configure(pipelineSlots, false, 30, fallbacks);
-	if (!settings.frameAnalysisStore || settings.pipelineOriginalPathway) ReleaseFallback(FrameAnalysis::kFallbackId); if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband)) ReleaseFallback("product.debander");
+	if (!settings.frameAnalysisStore || settings.pipelineOriginalPathway) ReleaseFallback(FrameAnalysis::kFallbackId); if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband)) ReleaseFallback("product.debander"); if (settings.pipelineOriginalPathway || settings.upscaleRoute == "off" || !pipelineSlots.Runs(PipelineSlots::Id::ScalingRoute4k)) entrance.ResetRoute4k();
 	if (settings.pipelineOriginalPathway)
 	{
 		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { LogVpTimeline(what); });
@@ -321,7 +321,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // A cadence repeat shows the previous picture again: the sigma-delta skips its motion search (zero motion; owner 2026-10-13 efficiency).
     for (const pl_hook* hook : frameHooks)
         CustomHookChain::SetHookParameter(hook, "static_refresh", cadenceRepeat ? 1.0 : 0.0);
-    ChromaUpscale::ApplyCflHookOffsets(renderImage, frameHooks, requestedShaderSelection, pipelineSlots.OriginalPathway());
+    ChromaUpscale::ApplyCflHookOffsets(renderImage, frameHooks, requestedShaderSelection, pipelineSlots.OriginalPathway(), entrance.PostScalingFactorX(), entrance.PostScalingFactorY());
     // Stage 8-2 / 8b (scaling.output): the adaptive blend's measure and blend hooks, its bitrate weighting,
     // residual motion and grain field (VP-V/modules/scaling/output/AdaptiveDownscaleStage.h; WP-13).
     {
@@ -678,7 +678,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // 8b: both branches in one light domain (AdaptiveDownscaleStage::ApplyLight; WP-13).
     adaptiveStage.ApplyLight(frameParams, { activeSettings.downscaleLight == "gamma",
         activeSettings.upscaleLight == "gamma", renderImage.crop, target.crop,
-        pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput), entrance.PostScalingFactorY(), entrance.PostScalingFactorX(), !pipelineSlots.OriginalPathway() && activeSettings.downscaler == "auto" && activeSettings.quality != "fast" });
+        pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput), entrance.PostScalingFactorY(), entrance.PostScalingFactorX(), AdaptiveDownscaleStage::UseVpvDefaultDownscaler(pipelineSlots.OriginalPathway(), activeSettings.downscaler, activeSettings.quality) });
     OrderFrameSlotHooks();   // the registry's order for slot hooks (unchanged for the designed order)
     frameParams.hooks = frameHooks.empty() ? nullptr : frameHooks.data();
     frameParams.num_hooks = static_cast<int>(frameHooks.size());

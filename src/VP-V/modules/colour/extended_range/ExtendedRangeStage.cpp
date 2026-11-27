@@ -54,6 +54,19 @@ namespace ExtendedRangeStage
 				DebugLog::Log("Extended range (BTB/WTW): libplacebo smooth motion (frame mixing) clips BTB on mixed refreshes "
 					"(libplacebo limitation; WTW kept); VP's own motion engine keeps both");
 		}
+		if (extended.lut != nullptr && (extended.lut != scannedLut || extended.lut->signature != scannedLutSignature))
+		{
+			scannedLut = extended.lut;
+			scannedLutSignature = extended.lut->signature;
+			if (const size_t clamped = ExtendedRange::CountNonPositiveBoundarySlopes(extended.lut); clamped > 0)
+				DebugLog::Log("Extended range (BTB/WTW): calibration LUT (%dx%dx%d) has %zu non-positive outer-cell boundary slopes; BTB/WTW extrapolation clamps those boundaries flat to prevent inversion",
+					extended.lut->size[0], extended.lut->size[1], extended.lut->size[2], clamped);
+		}
+		else if (extended.lut == nullptr)
+		{
+			scannedLut = nullptr;
+			scannedLutSignature = 0;
+		}
 		decision = extended;
 		return relabelled;
 	}

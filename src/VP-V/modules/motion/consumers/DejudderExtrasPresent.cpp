@@ -15,6 +15,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
 #include <VP-V/modules/input/signal/ResyncCallSites.h>
+#include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
@@ -920,14 +921,11 @@ namespace Vpv
 						}
 						else
 						{
-							// POD1-H1: pass live SkeletonMemo + (sourceSequence, nextSourceSequence) for shared kBandMemo acquisition.
+							// POD1-H1 / S4 T-M1: share RunFrameInterpolationWithMemo with RunVpPhaseInterpolationHost.
 							const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host.host, f.sourceSequence);
-							interpOk = frameInterpolator->Run(a, b, motion, shift, activeSettings.interpolationFallback, warped,
-								0, 0, fm.memo.get(), f.sourceSequence, f.nextSourceSequence);
-							const std::string& bmWhy = frameInterpolator->LastBandMemoFallback();
-							calls.SyncFallback(bmWhy.empty()
-								? FallbackCatalog::Released("product.interpolator")
-								: FallbackCatalog::ProductFallback("product.interpolator", bmWhy));
+							interpOk = Vpv::MotionHost::RunFrameInterpolationWithMemo(*frameInterpolator, a, b, motion, shift,
+								activeSettings.interpolationFallback, warped, fm.memo.get(), f.sourceSequence, f.nextSourceSequence,
+								[&calls](const FallbackCatalog::Decision& d) { calls.SyncFallback(d); });
 						}
 						if (!interpOk)
 						{

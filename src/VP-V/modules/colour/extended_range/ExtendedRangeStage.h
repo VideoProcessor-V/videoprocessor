@@ -80,6 +80,6 @@ namespace ExtendedRangeStage
 		bool hookFailed = false;    // libplacebo disabled a hook: off until restart
 		bool mixLogged = false;     // hunt 2 (08 #2): BTB lost in libplacebo's frame mix, logged
 		bool mixClipsBtb = false;
-		bool slotRuns = true;       // the last frame's slot switch
+		bool slotRuns = true; const pl_custom_lut* scannedLut = nullptr; uint64_t scannedLutSignature = 0;
 	};
 }

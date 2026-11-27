@@ -368,10 +368,9 @@ bool AnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* out) 
 		// Sample()'s luma arithmetic without the chroma.
 		const bool bt2020 = colorspace == ColorSpace::BT_2020;
 		const bool bt601 = limitedDomain && IsBt601(colorspace); // VP-V DIV-AN-01; Bill: BT.709
-		const bool tunnel = format == AnalysisLumaFormat::SdrTunnelRgb;
 		uint16_t red = 0, green = 0, blue = 0;
-		if (!tunnel && (encoding == VideoFrameEncoding::R210 || encoding == VideoFrameEncoding::R10b ||
-			encoding == VideoFrameEncoding::R10l))
+		if (encoding == VideoFrameEncoding::R210 || encoding == VideoFrameEncoding::R10b ||
+			encoding == VideoFrameEncoding::R10l)
 		{
 			const bool r210 = encoding == VideoFrameEncoding::R210;
 			const LimitedRgbCoefficients& c = bt2020 ? (r210 ? BT2020_R210 : BT2020_R10) :

@@ -123,7 +123,21 @@ namespace CalibrationLutHost
 
 	void Adapter::NoteSlopeFallbackLogged()
 	{
-		const bool active = stage.Lut() != nullptr && !stageFailed && stage.SlopeFallbackActive();
+		const pl_custom_lut* curLut = stage.Lut();
+		if (curLut && !stageFailed && stage.ClampedBoundarySlopes() > 0 &&
+			(curLut != boundaryLoggedLut || curLut->signature != boundaryLoggedSig))
+		{
+			boundaryLoggedLut = curLut;
+			boundaryLoggedSig = curLut->signature;
+			DebugLog::Log("display calibration LUT: %dx%dx%d LUT has %zu non-positive outer-cell boundary slopes; BTB/WTW extrapolation clamps those boundaries flat to prevent inversion",
+				curLut->size[0], curLut->size[1], curLut->size[2], stage.ClampedBoundarySlopes());
+		}
+		else if (!curLut)
+		{
+			boundaryLoggedLut = nullptr;
+			boundaryLoggedSig = 0;
+		}
+		const bool active = curLut != nullptr && !stageFailed && stage.SlopeFallbackActive();
 		if (!active)
 		{
 			slopeFallbackLogged = false;

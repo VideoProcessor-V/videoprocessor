@@ -328,11 +328,11 @@ private:
         bool engaged = false;
         {
             std::lock_guard<std::mutex> lock(m_stormMutex);
-            engaged = m_storm.Engaged(StormNow(nowSeconds));
-            storm = m_storm.FullCount(StormNow(nowSeconds));
+            const double sn = StormNow(nowSeconds); engaged = Driving() ? StormHeldAtLocked(sn) : m_storm.Engaged(sn);
+            storm = m_storm.FullCount(sn);
         }
         if (engaged)
-            text += "; storm: " + std::to_string(storm) + " FULL in 10 s (would hold safe settings)";
+            text += "; storm: " + std::to_string(storm) + " FULL in 10 s (" + (Driving() ? "holding safe settings)" : "would hold safe settings)");
         if (const std::shared_ptr<VpIndicator::Indicator> indicator = std::atomic_load(&m_indicator)) {
             const uint32_t early = indicator->PrematureFolds();
             // Folds before the first Seal also count as premature; shadow mode never seals (no

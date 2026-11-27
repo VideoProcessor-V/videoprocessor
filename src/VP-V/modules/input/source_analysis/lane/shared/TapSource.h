@@ -182,7 +182,7 @@ namespace Vpv
 				VpUnit::EngineLumaGpu::FormatCause(encoding, fullRange, &pick.packing);
 			if (format != VpUnit::EngineLumaGpu::Cause::None)
 				return FromFormat(format);
-			if (pick.entry.rawRowBytes < VpUnit::EngineLumaGpu::MinRowBytes(pick.packing, width) ||
+			if (pick.entry.rawRowBytes < VpUnit::EngineLumaGpu::MinRowBytes(pick.packing, width) || pick.entry.width < static_cast<int32_t>(width) ||
 				pick.entry.height < static_cast<int32_t>(height))
 				return Cause::SizeMismatch;
 			const auto handoff = std::static_pointer_cast<EarlyUploadHandoff>(pick.entry.earlyHandoff);

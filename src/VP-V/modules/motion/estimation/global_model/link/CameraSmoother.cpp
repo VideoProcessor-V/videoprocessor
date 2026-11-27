@@ -707,13 +707,21 @@ namespace CameraLink
 					return;
 				if (f.kind == RendererExtension::Lifecycle::Shutdown || f.kind == RendererExtension::Lifecycle::GpuReleased)
 				{
-					std::lock_guard<std::mutex> lock(m_mutex);
-					m_hostProblems.erase(f.host);
-					const auto it = m_hostMemo.find(f.host);
-					if (it != m_hostMemo.end())
+					const void* memoPtr = nullptr;
 					{
-						m_memoDeclines.erase(it->second);
-						m_hostMemo.erase(it);
+						std::lock_guard<std::mutex> lock(m_mutex);
+						m_hostProblems.erase(f.host);
+						const auto it = m_hostMemo.find(f.host);
+						if (it != m_hostMemo.end())
+						{
+							memoPtr = it->second;
+							m_hostMemo.erase(it);
+						}
+					}
+					if (memoPtr != nullptr && m_declineState)
+					{
+						std::lock_guard<std::mutex> dlock(m_declineState->mutex);
+						m_declineState->memoDeclines.erase(memoPtr);
 					}
 				}
 			}
@@ -746,13 +754,15 @@ namespace CameraLink
 				}
 				VpSkeleton::OwnerFill fill = MakeP9OwnerFill(int(VpSkeleton::kMaxCameraLead), nullptr);
 				auto baseFill = std::move(fill.fill);
-				fill.fill = [this, baseFill](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo,
+				// S4 P-M1: capture shared DeclineState by value so a SkeletonMemo outliving P9OwnerModule never UAFs `this`.
+				std::shared_ptr<DeclineState> declineState = m_declineState;
+				fill.fill = [declineState, baseFill](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo,
 					VpSkeleton::OwnerFillOutput& out) -> bool {
 					const bool ok = baseFill(req, memo, out);
-					if (!ok)
+					if (!ok && declineState)
 					{
-						std::lock_guard<std::mutex> lock(m_mutex);
-						++m_memoDeclines[&memo];
+						std::lock_guard<std::mutex> lock(declineState->mutex);
+						++declineState->memoDeclines[&memo];
 					}
 					return ok;
 				};
@@ -780,7 +790,7 @@ namespace CameraLink
 					|| Vpv::Hub::ExtensionHub::Instance().OriginalPathway(c.host))
 					return;
 				std::string problem;
-				uint64_t dec = 0;
+				const void* memoPtr = nullptr;
 				{
 					std::lock_guard<std::mutex> lock(m_mutex);
 					const auto pit = m_hostProblems.find(c.host);
@@ -788,11 +798,15 @@ namespace CameraLink
 						problem = pit->second;
 					const auto mit = m_hostMemo.find(c.host);
 					if (mit != m_hostMemo.end())
-					{
-						const auto dit = m_memoDeclines.find(mit->second);
-						if (dit != m_memoDeclines.end())
-							dec = dit->second;
-					}
+						memoPtr = mit->second;
+				}
+				uint64_t dec = 0;
+				if (memoPtr != nullptr && m_declineState)
+				{
+					std::lock_guard<std::mutex> dlock(m_declineState->mutex);
+					const auto dit = m_declineState->memoDeclines.find(memoPtr);
+					if (dit != m_declineState->memoDeclines.end())
+						dec = dit->second;
 				}
 				if (!problem.empty())
 					lines.push_back("p9_camera_smoothed_unregistered: " + problem);
@@ -800,10 +814,15 @@ namespace CameraLink
 					lines.push_back("p9_camera_smoothed_declined: " + std::to_string(dec) + " owner fill declines");
 			}
 		private:
+			struct DeclineState
+			{
+				mutable std::mutex mutex;
+				std::map<const void*, uint64_t> memoDeclines;
+			};
 			mutable std::mutex m_mutex;
 			std::map<const void*, std::string> m_hostProblems;
 			std::map<const void*, const void*> m_hostMemo;
-			std::map<const void*, uint64_t> m_memoDeclines;
+			std::shared_ptr<DeclineState> m_declineState = std::make_shared<DeclineState>();
 			std::atomic<bool> m_registered{ false };
 		};
 	}

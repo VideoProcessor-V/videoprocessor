@@ -1700,27 +1700,33 @@ if (i == 0u) {
 		// nearest block centres, trusted blocks only; the position's own
 		// block decides whether it is warped at all (untrusted: hold).
 		const char* const WARP_HEADER = R"GLSL(
+#ifndef FIELD_PITCH
+#define FIELD_PITCH vec2(16.0)
+#endif
+#ifndef SUB_PITCH
+#define SUB_PITCH (FIELD_PITCH * 0.5)
+#endif
 #ifdef OBJECT
 #define field_vector field_vector_raw
 #endif
 bool field_vector(vec2 lp, out vec2 v)
 {
     ivec2 fsize = textureSize(field, 0);
-    ivec2 own = clamp(ivec2(floor(lp / 16.0)), ivec2(0), fsize - ivec2(1));
+    ivec2 own = clamp(ivec2(floor(lp / FIELD_PITCH)), ivec2(0), fsize - ivec2(1));
     v = vec2(0.0);
     // Too few trusted blocks (a cut between A and B): hold the whole frame.
     if (texelFetch(frame_trust, ivec2(0), 0).r < min_trusted_share)
         return false;
 #ifdef SPLIT
     // 11a E2: inside a split block, the sub-block decides the hold and the
-    // vector is bilinear between the trusted sub-block centres (8 px).
+    // vector is bilinear between the trusted sub-block centres (SUB_PITCH).
     {
         ivec2 ssize = textureSize(sub_field, 0);
-        vec4 sown = texelFetch(sub_field, clamp(ivec2(floor(lp / 8.0)), ivec2(0), ssize - ivec2(1)), 0);
+        vec4 sown = texelFetch(sub_field, clamp(ivec2(floor(lp / SUB_PITCH)), ivec2(0), ssize - ivec2(1)), 0);
         if (sown.w > 0.5) {
             if (sown.z < 0.5)
                 return false;
-            vec2 sg = lp / 8.0 - vec2(0.5);
+            vec2 sg = lp / SUB_PITCH - vec2(0.5);
             ivec2 s0 = ivec2(floor(sg));
             vec2 st = sg - vec2(s0);
             float swsum = 0.0;
@@ -1739,7 +1745,7 @@ bool field_vector(vec2 lp, out vec2 v)
 #endif
     if (texelFetch(field, own, 0).z < 0.5)
         return false;
-    vec2 g = lp / 16.0 - vec2(0.5);
+    vec2 g = lp / FIELD_PITCH - vec2(0.5);
     ivec2 g0 = ivec2(floor(g));
     vec2 t = g - vec2(g0);
     float wsum = 0.0;
@@ -1791,11 +1797,11 @@ float block_strength(vec2 lp)
     // A split block's sub-vectors are its own trust decision: not tapered.
     {
         ivec2 ssize = textureSize(sub_field, 0);
-        if (texelFetch(sub_field, clamp(ivec2(floor(lp / 8.0)), ivec2(0), ssize - ivec2(1)), 0).w > 0.5)
+        if (texelFetch(sub_field, clamp(ivec2(floor(lp / SUB_PITCH)), ivec2(0), ssize - ivec2(1)), 0).w > 0.5)
             return 1.0;
     }
 #endif
-    float sad = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fsize - ivec2(1)), 0).w;
+    float sad = texelFetch(field, clamp(ivec2(floor(lp / FIELD_PITCH)), ivec2(0), fsize - ivec2(1)), 0).w;
     return sad <= taper_tol ? 1.0 : 1.0 - smoothstep(taper_tol, taper_sad, sad);
 }
 #else
@@ -1808,14 +1814,14 @@ float block_strength(vec2 lp) { return 1.0; }
 float hold_weight(vec2 lp, float feather)
 {
     ivec2 fsize = textureSize(field, 0);
-    ivec2 own = clamp(ivec2(floor(lp / 16.0)), ivec2(0), fsize - ivec2(1));
+    ivec2 own = clamp(ivec2(floor(lp / FIELD_PITCH)), ivec2(0), fsize - ivec2(1));
     float f = max(feather, 1e-3);
     // GEM-145: hold_weight only inspects the 8 neighbours of `own` (dx, dy != 0, 0).
-    // Any pixel at distance >= f from all 4 edges of `own`'s 16x16 block has
-    // distance >= f to every 3x3 neighbour block (and every 8x8 sub-block inside
+    // Any pixel at distance >= f from all 4 edges of `own`'s block has
+    // distance >= f to every 3x3 neighbour block (and every sub-block inside
     // one), so smoothstep(0.0, f, d) == 1.0 identically without fetching neighbours.
-    vec2 local = lp - vec2(own) * 16.0;
-    if (local.x >= f && 16.0 - local.x >= f && local.y >= f && 16.0 - local.y >= f)
+    vec2 local = lp - vec2(own) * FIELD_PITCH;
+    if (local.x >= f && FIELD_PITCH.x - local.x >= f && local.y >= f && FIELD_PITCH.y - local.y >= f)
         return 1.0;
     float d = 1e9;
     for (int dy = -1; dy <= 1; dy++)
@@ -1831,14 +1837,14 @@ float hold_weight(vec2 lp, float feather)
                 held = false;
                 for (int k = 0; k < 4; k++)
                     if (texelFetch(sub_field, c * 2 + ivec2(k % 2, k / 2), 0).z < 0.5) {
-                        vec2 slo = vec2(c * 2 + ivec2(k % 2, k / 2)) * 8.0;
-                        d = min(d, length(lp - clamp(lp, slo, slo + vec2(8.0))));
+                        vec2 slo = vec2(c * 2 + ivec2(k % 2, k / 2)) * SUB_PITCH;
+                        d = min(d, length(lp - clamp(lp, slo, slo + SUB_PITCH)));
                     }
             }
 #endif
             if (held) {
-                vec2 lo = vec2(c) * 16.0;
-                d = min(d, length(lp - clamp(lp, lo, lo + vec2(16.0))));
+                vec2 lo = vec2(c) * FIELD_PITCH;
+                d = min(d, length(lp - clamp(lp, lo, lo + FIELD_PITCH)));
             }
         }
     return smoothstep(0.0, f, d);
@@ -1847,10 +1853,10 @@ float hold_weight(vec2 lp, float feather)
 float hold_weight_xy(vec2 lp, vec2 feather)
 {
     ivec2 fsize = textureSize(field, 0);
-    ivec2 own = clamp(ivec2(floor(lp / 16.0)), ivec2(0), fsize - ivec2(1));
+    ivec2 own = clamp(ivec2(floor(lp / FIELD_PITCH)), ivec2(0), fsize - ivec2(1));
     vec2 f = max(feather, vec2(1e-3));
-    vec2 local = lp - vec2(own) * 16.0;
-    if (local.x >= f.x && 16.0 - local.x >= f.x && local.y >= f.y && 16.0 - local.y >= f.y)
+    vec2 local = lp - vec2(own) * FIELD_PITCH;
+    if (local.x >= f.x && FIELD_PITCH.x - local.x >= f.x && local.y >= f.y && FIELD_PITCH.y - local.y >= f.y)
         return 1.0;
     float d2 = 1e9;
     for (int dy = -1; dy <= 1; dy++)
@@ -1864,15 +1870,15 @@ float hold_weight_xy(vec2 lp, vec2 feather)
                 held = false;
                 for (int k = 0; k < 4; k++)
                     if (texelFetch(sub_field, c * 2 + ivec2(k % 2, k / 2), 0).z < 0.5) {
-                        vec2 slo = vec2(c * 2 + ivec2(k % 2, k / 2)) * 8.0;
-                        vec2 dv = (lp - clamp(lp, slo, slo + vec2(8.0))) / f;
+                        vec2 slo = vec2(c * 2 + ivec2(k % 2, k / 2)) * SUB_PITCH;
+                        vec2 dv = (lp - clamp(lp, slo, slo + SUB_PITCH)) / f;
                         d2 = min(d2, dot(dv, dv));
                     }
             }
 #endif
             if (held) {
-                vec2 lo = vec2(c) * 16.0;
-                vec2 dv = (lp - clamp(lp, lo, lo + vec2(16.0))) / f;
+                vec2 lo = vec2(c) * FIELD_PITCH;
+                vec2 dv = (lp - clamp(lp, lo, lo + FIELD_PITCH)) / f;
                 d2 = min(d2, dot(dv, dv));
             }
         }

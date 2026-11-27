@@ -25,5 +25,5 @@ namespace ChromaUpscale
 
 	CflOffsets CflOffsetsFromFrame(const pl_frame& frame);
 	bool RuleSetsCflParam(const std::vector<ConfiguredShaderRule>& rules, const char* paramName);
-	void ApplyCflHookOffsets(const pl_frame& frame, const std::vector<const pl_hook*>& hooks, const std::vector<ConfiguredShaderRule>& rules, bool originalPathway);
+	void ApplyCflHookOffsets(const pl_frame& frame, const std::vector<const pl_hook*>& hooks, const std::vector<ConfiguredShaderRule>& rules, bool originalPathway, double scaleX = 1.0, double scaleY = 1.0);
 }

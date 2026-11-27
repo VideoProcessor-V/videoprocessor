@@ -131,7 +131,7 @@ namespace LightLevel
 		const bool bt = s.transfer == Transfer::Bt1886 || (s.transfer == Transfer::Power && s.gammaPower == 2.4);
 		if (choice == "bt1886" || choice == "2.4") return bt;
 		if (choice == "srgb") return s.transfer == Transfer::Srgb;
-		return s.transfer == Transfer::Power && std::abs(std::atof(choice.c_str()) - s.gammaPower) < 1e-9;
+		std::istringstream in(choice); in.imbue(std::locale::classic()); double v = 0.0; return s.transfer == Transfer::Power && (in >> v) && std::isfinite(v) && std::abs(v - s.gammaPower) < 1e-9;
 	}
 
 	// Whether libplacebo peak detection (dynamic tone mapping) is active for these settings.

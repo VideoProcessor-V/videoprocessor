@@ -18,6 +18,11 @@
 // Statement order, the host reads and the log text are unchanged.
 namespace AdaptiveDownscaleStage
 {
+	bool UseVpvDefaultDownscaler(bool originalPathway, const std::string& downscaler, const std::string& quality)
+	{
+		return !originalPathway && downscaler == "auto" && quality != "fast";
+	}
+
 	namespace
 	{
 		float FramePeriod(const Frame& frame, const Host& host)

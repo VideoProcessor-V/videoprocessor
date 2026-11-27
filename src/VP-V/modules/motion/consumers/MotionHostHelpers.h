@@ -118,7 +118,7 @@ namespace Vpv
 
 		void BuildSigmaDeltaVectorsWithoutExtras(DitherVectorsHost& h, uint64_t sourceSequence, uint64_t nextSourceSequence);
 
-		void PrepareDejudderCamera(VpMotion::DejudderCameraState& bindings, const void* host, uint64_t sourceSequence, float phaseT);
+		void PrepareDejudderCamera(VpMotion::DejudderCameraState& bindings, const void* host, uint64_t sourceSequence, float phaseT); bool RunFrameInterpolationWithMemo(Interpolator::FrameInterpolator& frameInterpolator, const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion, float t, InterpolationPolicy::Fallback fallbackMode, ::Dejudder::Planes& out, VpSkeleton::SkeletonMemo* memo, uint64_t seqA, uint64_t seqB, const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
 
 		void AppendDejudderStatusExtras(std::string& text, bool pulldown, uint32_t pulldownCadence, double pulldownFilmHz,
 			unsigned long long pulldownSkipped, bool occlusionMask, uint64_t maskUsedTick, uint64_t now,

@@ -50,6 +50,7 @@ namespace CalibrationLutStage
 		unsigned long long SlopeApplied() const;
 		unsigned long long SlopeFallbacks() const;
 		bool SlopeFallbackActive() const;
+		size_t ClampedBoundarySlopes() const;
 		// Frees the LUT texture (with the renderer's other GPU resources, before the GPU goes).
 		void Release();
 
@@ -70,6 +71,6 @@ namespace CalibrationLutStage
 		uint64_t slopeSignature = 0;
 		unsigned long long slopeApplied = 0;
 		unsigned long long slopeFallbacks = 0;
-		bool slopeFallbackActive = false;
+		bool slopeFallbackActive = false; size_t clampedBoundarySlopes = 0;
 	};
 }

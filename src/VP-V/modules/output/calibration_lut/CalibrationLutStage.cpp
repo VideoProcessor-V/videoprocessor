@@ -30,7 +30,10 @@ namespace CalibrationLutStage
 	void Hook::SetLut(const pl_custom_lut* value)
 	{
 		if (!value || value != lut)
+		{
 			slopeFallbackActive = false;
+			clampedBoundarySlopes = 0;
+		}
 		lut = value;
 	}
 
@@ -59,6 +62,11 @@ namespace CalibrationLutStage
 		return slopeFallbackActive;
 	}
 
+	size_t Hook::ClampedBoundarySlopes() const
+	{
+		return clampedBoundarySlopes;
+	}
+
 	void Hook::Release()
 	{
 		pl_shader_obj_destroy(&state);
@@ -70,6 +78,7 @@ namespace CalibrationLutStage
 		slopeSignature = 0;
 		gpu = nullptr;
 		slopeFallbackActive = false;
+		clampedBoundarySlopes = 0;
 	}
 
 	bool Hook::EnsureSlopeTexture(pl_gpu g)
@@ -115,6 +124,7 @@ namespace CalibrationLutStage
 		slopeLut = lut;
 		slopeData = lut->data;
 		slopeSignature = lut->signature;
+		clampedBoundarySlopes = ExtendedRange::CountNonPositiveBoundarySlopes(lut);
 		return true;
 	}
 

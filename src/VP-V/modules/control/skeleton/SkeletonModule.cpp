@@ -1569,6 +1569,9 @@ namespace Vpv
 			// memo in the table (and installs into it) or ran before the copy below (and is in it): never neither. A second thread making the
 			// same host's memo finds the first one here.
 			std::lock_guard<std::mutex> lock(ownerFillsMutex_);
+			// S1 P-L1: re-check Original pathway under ownerFillsMutex_ to close TOCTOU vs Reconcile live Original switch.
+			if (Hub::ExtensionHub::Instance().OriginalPathway(host) || RecordedPathway(host) == 1)
+				return nullptr;
 			if (const std::shared_ptr<MemoHost> m = memoHosts_.Find(host))
 				return m->memo;
 			std::shared_ptr<MemoHost> made = std::make_shared<MemoHost>(host);
@@ -1920,14 +1923,15 @@ namespace Vpv
 			// (as MemoHostOf: the hub's record when this Reconcile carries none), never the file alone.
 			const bool originalNow = originalFlag >= 0 ? originalFlag != 0 : Hub::ExtensionHub::Instance().OriginalPathway(host);
 			if (originalNow)
+			{
+				// S1 P-L1: acquire ownerFillsMutex_ before Find/Remove so a concurrent MemoHostOf cannot attach after Reconcile checks.
+				std::lock_guard<std::mutex> memoLock(ownerFillsMutex_);
 				if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host))
 				{
-					{
-						std::lock_guard<std::mutex> memoLock(ownerFillsMutex_);   // the one lock context for the memo's device (GpuReleased / GpuCreated)
-						DetachMemoGpu(*mh, true);
-					}
+					DetachMemoGpu(*mh, true);
 					memoHosts_.Remove(host, true);
 				}
+			}
 			// 15c-c8 (coordinator ruling 2026-11-15; the TD fill rule's shape, core/AdmissionTable.h Admit: a product TD OFF still filled FOR the
 			// active consumer that depends on it): a registered consumer that needs the lane's results RAISES the effective lane mode to On (the
 			// least that serves it: Shadow's results are not used) and the frame-analysis store that feeds the lane, while it is registered.

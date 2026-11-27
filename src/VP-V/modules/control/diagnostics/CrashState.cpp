@@ -176,7 +176,16 @@ namespace CrashState
 		{
 			std::cmatch match;
 			if (std::regex_match(found.cFileName, match, pattern))
-				numbers.push_back(std::stoi(match[1].str()));
+			{
+				try
+				{
+					numbers.push_back(std::stoi(match[1].str()));
+				}
+				catch (...)
+				{
+					continue;
+				}
+			}
 		} while (FindNextFileA(search, &found));
 		FindClose(search);
 		std::sort(numbers.begin(), numbers.end());
@@ -251,7 +260,15 @@ namespace CrashState
 					std::cmatch match;
 					if (std::regex_match(found.cFileName, match, pattern))
 					{
-						const unsigned long id = std::stoul(match[1].str());
+						unsigned long id = 0;
+						try
+						{
+							id = std::stoul(match[1].str());
+						}
+						catch (...)
+						{
+							continue;
+						}
 						if (std::find(instances.begin(), instances.end(), id) == instances.end())
 							instances.push_back(id);
 					}

@@ -251,23 +251,27 @@ vec3 er_lut_extrapolate_delta(vec3 c, vec3 d)
     else
         base = er_lut_slice_z(d.b > 0.0 ? er_lut_max.z : 0.0, g.xy);
     vec3 delta = vec3(0.0);
-    // S4-H4: clamp non-positive diagonal outer-cell slopes to zero so clipped/overshooting external .cube
-    // boundaries never invert BTB brighter than reference black or WTW darker than reference white.
+    bool clampR = false, clampG = false, clampB = false;
+    // S4-H4 + W23-NX-S3-M1: clamp non-positive diagonal outer-cell slopes to zero and prevent
+    // unclipped axes' negative off-diagonal gamut terms from pulling a clipped axis backwards across 0..1.
     if (d.r != 0.0) {
         vec3 stepS = er_lut_slice_x(d.r > 0.0 ? er_lut_max.x - 1.0 : 1.0, g.yz);
         vec3 s = (d.r > 0.0 ? base - stepS : stepS - base) * er_lut_max.x;
-        if (s.r > 0.0) delta += d.r * s;
+        if (s.r > 0.0) delta += d.r * s; else clampR = true;
     }
     if (d.g != 0.0) {
         vec3 stepS = er_lut_slice_y(d.g > 0.0 ? er_lut_max.y - 1.0 : 1.0, g.xz);
         vec3 s = (d.g > 0.0 ? base - stepS : stepS - base) * er_lut_max.y;
-        if (s.g > 0.0) delta += d.g * s;
+        if (s.g > 0.0) delta += d.g * s; else clampG = true;
     }
     if (d.b != 0.0) {
         vec3 stepS = er_lut_slice_z(d.b > 0.0 ? er_lut_max.z - 1.0 : 1.0, g.xy);
         vec3 s = (d.b > 0.0 ? base - stepS : stepS - base) * er_lut_max.z;
-        if (s.b > 0.0) delta += d.b * s;
+        if (s.b > 0.0) delta += d.b * s; else clampB = true;
     }
+    if (clampR) delta.r = d.r > 0.0 ? max(delta.r, 0.0) : min(delta.r, 0.0);
+    if (clampG) delta.g = d.g > 0.0 ? max(delta.g, 0.0) : min(delta.g, 0.0);
+    if (clampB) delta.b = d.b > 0.0 ? max(delta.b, 0.0) : min(delta.b, 0.0);
     return delta;
 }
 )GLSL";
@@ -528,6 +532,51 @@ color.a = 1.0;
 		return ZeroMatrix(lut->shaper_in) && ZeroMatrix(lut->shaper_out);
 	}
 
+	size_t CountNonPositiveBoundarySlopes(const pl_custom_lut* lut)
+	{
+		if (!LutCarryable(lut))
+			return 0;
+		LutView view;
+		view.size[0] = lut->size[0];
+		view.size[1] = lut->size[1];
+		view.size[2] = lut->size[2];
+		view.data = lut->data;
+		const int nr = view.size[0], ng = view.size[1], nb = view.size[2];
+		size_t nonPositive = 0;
+		float a[3], b[3];
+		for (int ib = 0; ib < nb; ++ib)
+			for (int ig = 0; ig < ng; ++ig)
+			{
+				LutAt(view, 0, ig, ib, a);
+				LutAt(view, 1, ig, ib, b);
+				if (!(b[0] - a[0] > 0.0f)) ++nonPositive;
+				LutAt(view, nr - 1, ig, ib, a);
+				LutAt(view, nr - 2, ig, ib, b);
+				if (!(a[0] - b[0] > 0.0f)) ++nonPositive;
+			}
+		for (int ib = 0; ib < nb; ++ib)
+			for (int ir = 0; ir < nr; ++ir)
+			{
+				LutAt(view, ir, 0, ib, a);
+				LutAt(view, ir, 1, ib, b);
+				if (!(b[1] - a[1] > 0.0f)) ++nonPositive;
+				LutAt(view, ir, ng - 1, ib, a);
+				LutAt(view, ir, ng - 2, ib, b);
+				if (!(a[1] - b[1] > 0.0f)) ++nonPositive;
+			}
+		for (int ig = 0; ig < ng; ++ig)
+			for (int ir = 0; ir < nr; ++ir)
+			{
+				LutAt(view, ir, ig, 0, a);
+				LutAt(view, ir, ig, 1, b);
+				if (!(b[2] - a[2] > 0.0f)) ++nonPositive;
+				LutAt(view, ir, ig, nb - 1, a);
+				LutAt(view, ir, ig, nb - 2, b);
+				if (!(a[2] - b[2] > 0.0f)) ++nonPositive;
+			}
+		return nonPositive;
+	}
+
 	void LutSample(const LutView& lut, const float p[3], float out[3])
 	{
 		int i0[3];
@@ -536,7 +585,7 @@ color.a = 1.0;
 		{
 			const int last = lut.size[k] - 1;
 			const float g = (std::min)((std::max)(p[k], 0.0f), 1.0f) * static_cast<float>(last);
-			i0[k] = std::min(static_cast<int>(std::floor(g)), last - 1);
+			i0[k] = (std::min)(static_cast<int>(std::floor(g)), last - 1);
 			f[k] = g - static_cast<float>(i0[k]);
 		}
 		float corner[8][3];
@@ -575,6 +624,8 @@ color.a = 1.0;
 		for (int k = 0; k < 3; ++k)
 			c[k] = (std::min)((std::max)(v[k], 0.0f), 1.0f);
 		LutSample(lut, c, out);
+		float delta[3] = { 0.0f, 0.0f, 0.0f };
+		bool clamped[3] = { false, false, false };
 		for (int axis = 0; axis < 3; ++axis)
 		{
 			const float d = v[axis] - c[axis];
@@ -582,9 +633,24 @@ color.a = 1.0;
 				continue;
 			float slope[3];
 			LutEdgeSlope(lut, c, axis, d > 0.0f, slope);
+			if (!(slope[axis] > 0.0f))
+			{
+				clamped[axis] = true;
+				continue;
+			}
 			for (int k = 0; k < 3; ++k)
-				out[k] += d * slope[k];
+				delta[k] += d * slope[k];
 		}
+		// W23-NX-S3-M1: prevent unclipped axes' negative off-diagonal gamut terms from pulling a clipped axis backwards across 0..1.
+		for (int k = 0; k < 3; ++k)
+		{
+			if (!clamped[k])
+				continue;
+			const float d = v[k] - c[k];
+			delta[k] = d > 0.0f ? (std::max)(delta[k], 0.0f) : (std::min)(delta[k], 0.0f);
+		}
+		for (int k = 0; k < 3; ++k)
+			out[k] += delta[k];
 	}
 
 	const char* LutSlopeGlsl()
@@ -1031,6 +1097,12 @@ color.a = 1.0;
 		lutSignature = 0;
 		lutData = nullptr;
 		lutSize[0] = lutSize[1] = lutSize[2] = 0;
+		lutClampedBoundarySlopes = 0;
+	}
+
+	size_t Hooks::LutClampedBoundarySlopes() const
+	{
+		return lutClampedBoundarySlopes;
 	}
 
 	// After another hook's texture output at PRE_KERNEL / POST_KERNEL (the
@@ -1098,7 +1170,7 @@ color.a = 1.0;
 			return true;
 		if (lutTex)
 			pl_tex_destroy(gpu, &lutTex);
-		const int maxDim = std::max({ lut->size[0], lut->size[1], lut->size[2] });
+		const int maxDim = (std::max)({ lut->size[0], lut->size[1], lut->size[2] });
 		if (gpu->limits.max_tex_3d_dim < static_cast<uint32_t>(maxDim))
 			return false;
 		const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
@@ -1127,6 +1199,7 @@ color.a = 1.0;
 		lutData = lut->data;
 		for (int i = 0; i < 3; ++i)
 			lutSize[i] = lut->size[i];
+		lutClampedBoundarySlopes = CountNonPositiveBoundarySlopes(lut);
 		return true;
 	}
 

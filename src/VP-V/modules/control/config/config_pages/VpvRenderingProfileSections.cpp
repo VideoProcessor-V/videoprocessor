@@ -2182,6 +2182,10 @@ namespace Vpv
             for (QComboBox* combo : { rolloff, fadeMatch, estSplit, estCandidates, globalPrior, regional, pixelTrust,
                     verify, taper, warpStage })
                 QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [update](int) { update(); });
+            // W23-NX-S6-H1: refresh de-judder visibility & inherited warpStage occlusion-fill greying on profile load/switch.
+            auto* dejudderRefresh = new QAction(warpStage);
+            dejudderRefresh->setObjectName(controlName(sectionPrefix, QStringLiteral("dejudder_refresh")));
+            QObject::connect(dejudderRefresh, &QAction::triggered, receiver, [update]() { update(); });
             update();
             // Every switch says its default (audit 2026-10-14c).
             const std::pair<QComboBox*, const char*> switchDefaults[] = {
@@ -2825,7 +2829,8 @@ namespace Vpv
                 "adaptive_faithful_refresh", "adaptive_motion_refresh", "optical_flow_refresh", "interpolation_refresh",
                 "temporal_dither_refresh", "intent_content_refresh", "detail_restore_refresh",
                 "intent_adaptive_refresh", "greyed_state_refresh",
-                "adaptive_downscale_refresh", "adaptive_upscale_refresh", "sdr_tone_refresh" })
+                "adaptive_downscale_refresh", "adaptive_upscale_refresh", "sdr_tone_refresh",
+                "dejudder_refresh" })
             if (auto* refresh = findProfileAction(controlName(sectionPrefix, QString::fromLatin1(name))))
                 refresh->trigger();
         {

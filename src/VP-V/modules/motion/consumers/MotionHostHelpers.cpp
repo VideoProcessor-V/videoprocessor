@@ -270,6 +270,23 @@ namespace Vpv
 				text += cameraBindings.StatusSuffix();
 		}
 
+		bool RunFrameInterpolationWithMemo(Interpolator::FrameInterpolator& frameInterpolator,
+			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
+			float t, InterpolationPolicy::Fallback fallbackMode, ::Dejudder::Planes& out,
+			VpSkeleton::SkeletonMemo* memo, uint64_t seqA, uint64_t seqB,
+			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback)
+		{
+			const bool ran = frameInterpolator.Run(a, b, motion, t, fallbackMode, out, 0, 0, memo, seqA, seqB);
+			if (syncFallback)
+			{
+				const std::string& bmWhy = frameInterpolator.LastBandMemoFallback();
+				syncFallback(bmWhy.empty()
+					? FallbackCatalog::Released("product.interpolator")
+					: FallbackCatalog::ProductFallback("product.interpolator", bmWhy));
+			}
+			return ran;
+		}
+
 		bool RunVpPhaseInterpolationHost(std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
 			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
@@ -281,16 +298,11 @@ namespace Vpv
 				frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, gpu);
 			frameInterpolator->SetGrain(activeSettings.interpolationGrain);
 			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(dejudderExtras.vpPhaseSeqA);
-			const bool ran = frameInterpolator->Run(a, b, motion, t, activeSettings.interpolationFallback, out,
-				0, 0, memo.get(), dejudderExtras.vpPhaseSeqA, dejudderExtras.vpPhaseSeqB);
+			const bool ran = RunFrameInterpolationWithMemo(*frameInterpolator, a, b, motion, t,
+				activeSettings.interpolationFallback, out, memo.get(), dejudderExtras.vpPhaseSeqA, dejudderExtras.vpPhaseSeqB,
+				syncFallback);
 			if (syncFallback)
-			{
 				syncFallback(dejudderExtras.motionConsumerFailures.Note(nowTickMs, ran ? nullptr : "interpolation failed"));
-				const std::string& bmWhy = frameInterpolator->LastBandMemoFallback();
-				syncFallback(bmWhy.empty()
-					? FallbackCatalog::Released("product.interpolator")
-					: FallbackCatalog::ProductFallback("product.interpolator", bmWhy));
-			}
 			if (!ran)
 			{
 				if (++dejudderExtras.interpolationFailures == 1 || dejudderExtras.interpolationFailures % 2400 == 0)

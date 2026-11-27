@@ -503,19 +503,25 @@ shared float s_d[AW * AW];
 vec4 gain_at(ivec2 p)
 {
     ivec2 tm = textureSize(gains, 0) - ivec2(1);
+    ivec2 hi = textureSize(src, 0) - ivec2(1);
 #ifdef XGEO
     // Hunt 3: a picture of another geometry reads the decided tile grid at the same picture
     // position (decided plane px = this plane px x tile_ratio).
-    vec2 uv = (vec2(p) + vec2(0.5)) * tile_ratio / float(TPX) - vec2(0.5);
+    // W23-NX-S5-L4: clamp tile sampling to active-picture tiles so bar tiles (gains.w = 0) never bleed across borders.
+    ivec2 tlo = clamp(ivec2(floor((vec2(PIC_LO(hi)) + vec2(0.5)) * tile_ratio / float(TPX))), ivec2(0), tm);
+    ivec2 thi = clamp(ivec2(floor((vec2(PIC_HI(hi)) + vec2(0.5)) * tile_ratio / float(TPX))), tlo, tm);
+    vec2 uv = clamp((vec2(p) + vec2(0.5)) * tile_ratio / float(TPX) - vec2(0.5), vec2(tlo), vec2(thi));
 #else
-    vec2 uv = (vec2(p) + vec2(0.5)) / float(TPX) - vec2(0.5);
+    ivec2 tlo = clamp(PIC_LO(hi) / TPX, ivec2(0), tm);
+    ivec2 thi = clamp(PIC_HI(hi) / TPX, tlo, tm);
+    vec2 uv = clamp((vec2(p) + vec2(0.5)) / float(TPX) - vec2(0.5), vec2(tlo), vec2(thi));
 #endif
     ivec2 i0 = ivec2(floor(uv));
     vec2 f = uv - vec2(i0);
-    vec4 a = texelFetch(gains, clamp(i0, ivec2(0), tm), 0);
-    vec4 b = texelFetch(gains, clamp(i0 + ivec2(1, 0), ivec2(0), tm), 0);
-    vec4 c = texelFetch(gains, clamp(i0 + ivec2(0, 1), ivec2(0), tm), 0);
-    vec4 d = texelFetch(gains, clamp(i0 + ivec2(1, 1), ivec2(0), tm), 0);
+    vec4 a = texelFetch(gains, clamp(i0, tlo, thi), 0);
+    vec4 b = texelFetch(gains, clamp(i0 + ivec2(1, 0), tlo, thi), 0);
+    vec4 c = texelFetch(gains, clamp(i0 + ivec2(0, 1), tlo, thi), 0);
+    vec4 d = texelFetch(gains, clamp(i0 + ivec2(1, 1), tlo, thi), 0);
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 )GLSL";

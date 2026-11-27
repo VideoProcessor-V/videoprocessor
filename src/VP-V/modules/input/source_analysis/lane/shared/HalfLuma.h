@@ -211,7 +211,7 @@ namespace HalfLuma
 	{
 		if (!row0 || !row1 || !dst || w <= 0 || halfW <= 0)
 			return;
-		const int pairs = w / 2;
+		const int pairs = (w / 2 < halfW) ? (w / 2) : halfW;
 		for (int x = 0; x < pairs; ++x)
 		{
 			const int x0 = x * 2;

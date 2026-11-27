@@ -177,7 +177,7 @@ namespace CameraLink
 		LastFitSummary LastFit() const;
 
 		// Deterministic mode / tests: fit + publish every queued job on the calling thread (no thread involved).
-		size_t ProcessPending();
+		size_t ProcessPending(); uint64_t ReadbackFlushCount() const; bool ReadbackHasPendingFlush() const;
 		// Test hook for deterministic drivers that have no GPU: submit a ready field copy exactly as the ring path does.
 		bool SubmitField(std::shared_ptr<const FieldCopy> field, const FramePhaseFacts& f);
 		// AHEAD FIT: submit an ahead field (origin Ahead) as the ahead poll does (tests drive it directly). False: refused / queue full.

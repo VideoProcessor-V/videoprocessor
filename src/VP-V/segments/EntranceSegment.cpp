@@ -75,6 +75,10 @@ namespace EntranceSegment
 		bool temporal = false;
 		bool hasPlan = false;
 		bool fallbackEngaged = false;
+		bool gpuAllocated = false;
+		bool mainFailed = false;
+		uint64_t planKey = 0;
+		uint64_t failKey = 0;
 		std::string statusLogged;
 	};
 
@@ -83,9 +87,23 @@ namespace EntranceSegment
 
 	Segment::~Segment() = default;
 
+	void Segment::ReleaseRoute4kGpu()
+	{
+		if (!route4k || !route4k->gpuAllocated)
+			return;
+		entranceCache.Invalidate();
+		if (pl_gpu gpu = host.Gpu())
+		{
+			route4k->mod.Release(gpu);
+			route4k->gpuAllocated = false;
+		}
+		route4k->statusLogged.clear();
+		++entranceGeneration;
+	}
+
 	void Segment::PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe,
 		double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop,
-		int targetTexW, int targetTexH, bool temporal)
+		int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop)
 	{
 		if (!route4k)
 			route4k.reset(new Route4kState());
@@ -95,14 +113,22 @@ namespace EntranceSegment
 		(void)Route4k::ParseKernel(safe, cfg.safeFilter);
 		const double ar = std::isfinite(sharpAntiring) ? (std::max)(0.0, (std::min)(1.0, sharpAntiring)) : 0.5;
 		cfg.sharpAntiring = static_cast<float>(ar);
-		cfg.safeAntiring = static_cast<float>(ar);
+		// W23-NX-S1-H3 / S5-L1: keep cfg.safeAntiring at Route4k::Config's default (0.5f); sharpAntiring is sharp-branch only.
 		cfg.preferFloat32 = (fboFloat32 != 0);
-		// Processing target geometry uses the output raster dimensions (falling back to targetCrop if texture dims absent)
-		// so letterboxed aspect ratios preserve exact pixel scale without distorting active crop bounds.
-		const int cropW = targetCrop.x1 > targetCrop.x0 ? static_cast<int>(std::lround(std::fabs(targetCrop.x1 - targetCrop.x0))) : 0;
-		const int cropH = targetCrop.y1 > targetCrop.y0 ? static_cast<int>(std::lround(std::fabs(targetCrop.y1 - targetCrop.y0))) : 0;
-		const int outW = targetTexW > 0 ? targetTexW : cropW;
-		const int outH = targetTexH > 0 ? targetTexH : cropH;
+		// W23-NX-S5-H1 / S1-M2: derive the display-fit full raster target from active crop scale (targetCrop / sourceCrop)
+		// so pre-cropped scope/aspect-ratio bars and windowed outputs never distort or double-upscale Route4k.
+		const double srcCropW = std::fabs(sourceCrop.x1 - sourceCrop.x0);
+		const double srcCropH = std::fabs(sourceCrop.y1 - sourceCrop.y0);
+		const double tgtCropW = std::fabs(targetCrop.x1 - targetCrop.x0);
+		const double tgtCropH = std::fabs(targetCrop.y1 - targetCrop.y0);
+		const int cropW = targetCrop.x1 > targetCrop.x0 ? static_cast<int>(std::lround(tgtCropW)) : 0;
+		const int cropH = targetCrop.y1 > targetCrop.y0 ? static_cast<int>(std::lround(tgtCropH)) : 0;
+		const int outW = (srcCropW > 0.5 && tgtCropW > 0.5 && deliveredW > 0)
+			? (std::max)(1, static_cast<int>(std::lround(static_cast<double>(deliveredW) * (tgtCropW / srcCropW))))
+			: (targetTexW > 0 ? targetTexW : cropW);
+		const int outH = (srcCropH > 0.5 && tgtCropH > 0.5 && deliveredH > 0)
+			? (std::max)(1, static_cast<int>(std::lround(static_cast<double>(deliveredH) * (tgtCropH / srcCropH))))
+			: (targetTexH > 0 ? targetTexH : cropH);
 		route4k->cfg = cfg;
 		route4k->deliveredW = deliveredW;
 		route4k->deliveredH = deliveredH;
@@ -114,13 +140,36 @@ namespace EntranceSegment
 		route4k->postFactorY = fy;
 		route4k->planned = Route4k::PlanResult();
 		route4k->hasPlan = true;
+		EntranceEpoch::Key pk;
+		pk.Add(static_cast<int>(cfg.mode))
+			.Add(deliveredW).Add(deliveredH)
+			.Add(outW).Add(outH)
+			.Add(fx).Add(fy)
+			.Add(static_cast<int>(cfg.sharpFilter.kind)).Add(cfg.sharpFilter.radius)
+			.Add(static_cast<int>(cfg.safeFilter.kind)).Add(cfg.safeFilter.radius)
+			.Add(static_cast<double>(cfg.sharpAntiring))
+			.Add(cfg.preferFloat32 ? 1 : 0);
+		const uint64_t planKey = pk.Value();
+		if (planKey != route4k->failKey)
+			route4k->mainFailed = false;
+		route4k->planKey = planKey;
 		if (temporal || cfg.mode == Route4k::Mode::Off || deliveredW <= 0 || deliveredH <= 0)
 		{
+			ReleaseRoute4kGpu();
+			route4k->mainFailed = false;
+			route4k->failKey = 0;
 			if (route4k->fallbackEngaged)
 			{
 				host.ReleaseFallback("4K route");
 				route4k->fallbackEngaged = false;
 			}
+			return;
+		}
+		if (route4k->mainFailed && route4k->failKey == planKey)
+		{
+			// W23-NX-S1-M1: previous Main apply failed for this exact plan; keep PostScalingFactor at rebase
+			// and keep the "4K route" fallback visibly engaged until geometry or config changes.
+			ReleaseRoute4kGpu();
 			return;
 		}
 		const int inW = fx < 1.0 ? SourceRebase::Scaled(deliveredW, fx) : deliveredW;
@@ -134,10 +183,14 @@ namespace EntranceSegment
 			route4k->postFactorX = static_cast<double>(route4k->planned.geometry.dstW) / static_cast<double>(deliveredW);
 			route4k->postFactorY = static_cast<double>(route4k->planned.geometry.dstH) / static_cast<double>(deliveredH);
 		}
-		else if (route4k->fallbackEngaged)
+		else
 		{
-			host.ReleaseFallback("4K route");
-			route4k->fallbackEngaged = false;
+			ReleaseRoute4kGpu();
+			if (route4k->fallbackEngaged)
+			{
+				host.ReleaseFallback("4K route");
+				route4k->fallbackEngaged = false;
+			}
 		}
 	}
 
@@ -145,6 +198,7 @@ namespace EntranceSegment
 	{
 		if (!route4k)
 			return;
+		ReleaseRoute4kGpu();
 		route4k->cfg = Route4k::Config();
 		route4k->planned = Route4k::PlanResult();
 		route4k->deliveredW = route4k->deliveredH = 0;
@@ -153,6 +207,10 @@ namespace EntranceSegment
 		route4k->postFactorY = 1.0;
 		route4k->temporal = false;
 		route4k->hasPlan = false;
+		route4k->mainFailed = false;
+		route4k->planKey = 0;
+		route4k->failKey = 0;
+		route4k->statusLogged.clear();
 		if (route4k->fallbackEngaged)
 		{
 			host.ReleaseFallback("4K route");
@@ -313,7 +371,8 @@ namespace EntranceSegment
 				.Add(static_cast<int>(route4k->cfg.sharpFilter.kind)).Add(route4k->cfg.sharpFilter.radius)
 				.Add(static_cast<int>(route4k->cfg.safeFilter.kind)).Add(route4k->cfg.safeFilter.radius)
 				.Add(static_cast<double>(route4k->cfg.sharpAntiring))
-				.Add(route4k->cfg.preferFloat32 ? 1 : 0);
+				.Add(route4k->cfg.preferFloat32 ? 1 : 0)
+				.Add(route4k->mainFailed ? 1 : 0);
 		}
 		return key.Value();
 	}
@@ -396,6 +455,9 @@ namespace EntranceSegment
 		// B3 switched off live: the ring's textures go (render thread).
 		if (!Once() && entranceRingBytesLogged > 0 && host.Gpu())
 			ReleaseRing(host.Gpu());
+		// W23-NX-S1-H2: free Route4k VRAM immediately on the render thread when disabled or bypassed.
+		if (route4k && route4k->gpuAllocated && (!route4k->hasPlan || !route4k->planned.shouldRun || !slots().Runs(Id::ScalingRoute4k)) && host.Gpu())
+			ReleaseRoute4kGpu();
 		// B3: a picture drawn as itself is A's processed picture, kept (owned) in the ring.
 		const bool once = cacheable && Once();
 		const uint64_t ringKey = once ? RingKey(frame) : 0;
@@ -445,6 +507,11 @@ namespace EntranceSegment
 	{
 		entranceCache.Invalidate();
 		entranceRing.Invalidate();
+		if (route4k)
+		{
+			route4k->mainFailed = false;
+			route4k->failKey = 0;
+		}
 	}
 
 	void Segment::ReleaseDevice(pl_gpu gpu)
@@ -454,6 +521,9 @@ namespace EntranceSegment
 		if (route4k)
 		{
 			route4k->mod.Release(gpu);
+			route4k->gpuAllocated = false;
+			route4k->mainFailed = false;
+			route4k->failKey = 0;
 			route4k->statusLogged.clear();
 			if (route4k->fallbackEngaged)
 			{
@@ -533,7 +603,8 @@ namespace EntranceSegment
 				.Add(static_cast<int>(route4k->cfg.sharpFilter.kind)).Add(route4k->cfg.sharpFilter.radius)
 				.Add(static_cast<int>(route4k->cfg.safeFilter.kind)).Add(route4k->cfg.safeFilter.radius)
 				.Add(static_cast<double>(route4k->cfg.sharpAntiring))
-				.Add(route4k->cfg.preferFloat32 ? 1 : 0);
+				.Add(route4k->cfg.preferFloat32 ? 1 : 0)
+				.Add(route4k->mainFailed ? 1 : 0);
 		}
 		return key.Value();
 	}
@@ -1217,6 +1288,8 @@ namespace EntranceSegment
 			}
 			return;
 		}
+		if (route4k->mainFailed && route4k->failKey == route4k->planKey)
+			return;
 		const pl_tex lumaIn = frame.num_planes > 0 ? frame.planes[0].texture : nullptr;
 		if (!lumaIn || lumaIn->params.w <= 0 || lumaIn->params.h <= 0)
 			return;
@@ -1231,18 +1304,35 @@ namespace EntranceSegment
 			wasRebased, slots().Runs(Id::ScalingRoute4k), slots().OriginalPathway(), route4k->cfg);
 		if (!plan.shouldRun)
 		{
-			if (run.path == Path::Main && route4k->fallbackEngaged)
+			if (run.path == Path::Main)
 			{
-				host.ReleaseFallback("4K route");
-				route4k->fallbackEngaged = false;
+				ReleaseRoute4kGpu();
+				if (route4k->fallbackEngaged)
+				{
+					host.ReleaseFallback("4K route");
+					route4k->fallbackEngaged = false;
+				}
 			}
 			return;
 		}
 		const int slot = (run.path == Path::Main) ? 0 : (run.path == Path::Extra ? 1 : 2);
 		pl_frame routed{};
-		if (route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot))
-			frame = routed;
+		route4k->gpuAllocated = true;
+		const bool applied = route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot);
 		const FallbackCatalog::Decision fb = route4k->mod.Fallback();
+		if (applied)
+		{
+			frame = routed;
+		}
+		else if (run.path == Path::Main)
+		{
+			route4k->mainFailed = true;
+			route4k->failKey = route4k->planKey;
+			route4k->planned.shouldRun = false;
+			route4k->postFactorX = run.factorX;
+			route4k->postFactorY = run.factorY;
+			ReleaseRoute4kGpu();
+		}
 		if (fb.engaged)
 		{
 			host.EngageFallback(fb.id, fb.reason);

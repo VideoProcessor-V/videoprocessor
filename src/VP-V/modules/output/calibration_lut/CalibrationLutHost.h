@@ -213,7 +213,7 @@ namespace CalibrationLutHost
 		CalibrationLutStage::Hook stage;
 		bool stageLogged = false;
 		bool stageFailed = false;   // the VP stage failed once: libplacebo's target LUT for the instance
-		bool slopeFallbackLogged = false;   // GEM-197: logged once when stage.SlopeFallbacks() > 0
+		bool slopeFallbackLogged = false; const pl_custom_lut* boundaryLoggedLut = nullptr; uint64_t boundaryLoggedSig = 0;
 		bool autoConfigured = true;    // CF1-FIN SHOULD A (SetAutoNeed; CF1-G7a: NoteConfiguredStage when settings apply)
 		bool autoStepWants = false;
 		ReloadPolicy reload;

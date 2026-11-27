@@ -1550,8 +1550,15 @@ float rs_slope(float y)
 		// bound as rs_prev even when it is not read (a texture may be bound only
 		// once per pass - binding another in its place broke the write).
 		const bool oneAxisUpscale = upscale.on && upscale.oneAxis;
-		bool stabilise = stabiliseWanted && state != nullptr && Ensure(gpu, residual[writeIndex], w, h, 1, 16, false, true) &&
+		// W23-NX-S5-L5: one-axis upscale uses faithful-only output (r = 0); skip residual stabilisation and clear
+		// previous residual state so a 2-axis -> 1-axis transition never leaks 2/3 of the prior frame's residual.
+		bool stabilise = !oneAxisUpscale && stabiliseWanted && state != nullptr && Ensure(gpu, residual[writeIndex], w, h, 1, 16, false, true) &&
 			Ensure(gpu, residual[1 - writeIndex], w, h, 1, 16, false, true);
+		if (oneAxisUpscale)
+		{
+			readIndex = -1;
+			residualPrevValid = false;
+		}
 		if (readIndex >= 0 && readIndex != 1 - writeIndex)
 			readIndex = -1;   // (never: the previous residual is always the other texture)
 		// A new size recreated the textures, or the source crop shifted (GEM-070: rs_prev lives in the previous

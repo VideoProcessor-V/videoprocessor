@@ -223,7 +223,7 @@ namespace EntranceSegment
 		// ring when B3 is on). Extra: the per-picture stages of a de-judder extra. CrossfadeFrom:
 		// the path being left at the factors faded from; false = its re-base failed (no fade).
 		bool Run(const Request& request, pl_frame& frame);
-		void PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe, double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop, int targetTexW, int targetTexH, bool temporal);
+		void PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe, double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop, int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop = {});
 		void ResetRoute4k();
 		double PostScalingFactorX() const;
 		double PostScalingFactorY() const;
@@ -265,7 +265,7 @@ namespace EntranceSegment
 		void Rebase(StageRun& run, pl_frame& frame);
 		void Deband(StageRun& run, pl_frame& frame);
 		void Detail(StageRun& run, pl_frame& frame);
-		void Route4k(StageRun& run, pl_frame& frame);
+		void Route4k(StageRun& run, pl_frame& frame); void ReleaseRoute4kGpu();
 		void DetailLookAhead(const StageRun& run);
 
 		// Bound host state (commit 1).

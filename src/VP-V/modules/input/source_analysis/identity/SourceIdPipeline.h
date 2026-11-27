@@ -151,9 +151,7 @@ namespace SourceIdentity
 		void SetNoticeEnabled(bool on)
 		{
 			s_.notice.enabled = on;
-			notice_ = NoticePolicy(s_.notice);
-			if (haveTitle_)
-				notice_.NewTitle(titleKey_);
+			notice_.SetEnabled(on);
 		}
 		const PipelineSettings& Settings_() const { return s_; }
 

@@ -122,15 +122,23 @@ namespace VpFrameAnalysis
 
 	void ReleasePlanePool(const void* host)
 	{
+		bool clearGlobalPool = (host == nullptr);
 		{
 			std::lock_guard<std::mutex> lock(SharedViewMutex());
 			if (host)
+			{
 				SharedViewsByHost().erase(host);   // this host's kept 12-bit views hold pooled planes; another host's stay
+				clearGlobalPool = SharedViewsByHost().empty();
+			}
 			else
 				SharedViewsByHost().clear();
 		}
-		std::lock_guard<std::mutex> lock(PoolMutex());
-		Pool().clear();
+		// S2 PROD-H1: only clear global Pool() when releasing all hosts or when no live host remains.
+		if (clearGlobalPool)
+		{
+			std::lock_guard<std::mutex> lock(PoolMutex());
+			Pool().clear();
+		}
 	}
 
 	size_t PlanePoolSize()
@@ -215,6 +223,9 @@ namespace VpFrameAnalysis
 			const uint32_t v = m_studioQ6[q6[i]];
 			++m_q6Histogram[v];
 			m_sumQ6 += v;
+			// S2 PROD-M1: track exact Q6 min/max for 12-bit DecodedDolbyVision422 so minQ6 <= meanQ6 <= maxQ6 always holds.
+			if (v < m_minQ6) m_minQ6 = v;
+			if (v > m_maxQ6) m_maxQ6 = v;
 		}
 		m_samples += static_cast<uint64_t>(width);
 	}
@@ -277,8 +288,8 @@ namespace VpFrameAnalysis
 			}
 			else
 			{
-				luma.minQ6 = static_cast<uint32_t>(luma.minimum) << Vpv::AnalysisDomain::kAxisFractionBits;
-				luma.maxQ6 = static_cast<uint32_t>(luma.maximum) << Vpv::AnalysisDomain::kAxisFractionBits;
+				luma.minQ6 = m_minQ6;
+				luma.maxQ6 = m_maxQ6;
 				luma.p1Q6 = static_cast<uint32_t>(luma.p1) << Vpv::AnalysisDomain::kAxisFractionBits;
 				luma.p50Q6 = static_cast<uint32_t>(luma.p50) << Vpv::AnalysisDomain::kAxisFractionBits;
 				luma.p99Q6 = static_cast<uint32_t>(luma.p99) << Vpv::AnalysisDomain::kAxisFractionBits;

@@ -314,46 +314,24 @@ namespace Vpv
 		// per-frame working set of levels 1..6 as reserveBytes, the asked level's exact size as reserveFor). Registered on the first size and re-registered only when
 		// that largest size changes (like EdgeMapModule); a host is forgotten at GpuReleased / Shutdown. Nothing is registered
 		// before a size is known (an Acquire then is a visible NoOwnerFill). Cost per frame: one short lock and a lookup.
-		class P1GpuModule;
-		// The registered module (owned by the hub); null before registration and after the hub destroyed it (the destructor
-		// clears it: a test reset of the hub's modules leaves no dangling pointer for NoteP1GpuSourceLuma).
-		static std::atomic<P1GpuModule*>& RegisteredP1GpuModule()
-		{
-			static std::atomic<P1GpuModule*> module{ nullptr };
-			return module;
-		}
-
-		class P1GpuModule : public Hub::ISkeletonModule
+		// S2 PROD-H2: lifetime-safe shared state (matching P1CpuFill S1-M3) + atomic ReplaceOwnerFill (S1-H2)
+		// so NoteP1GpuSourceLuma can never UAF during teardown and resolution changes never open a NoOwnerFill window.
+		class P1GpuState
 		{
 		public:
-			~P1GpuModule() override
+			void Shutdown()
 			{
-				P1GpuModule* self = this;
-				RegisteredP1GpuModule().compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
+				shutdown_.store(true, std::memory_order_release);
+				std::lock_guard<std::mutex> g(mutex_);
+				hosts_.clear();
 			}
-			const char* Name() const override { return "input.source_analysis.p1_gpu"; }
-			void OnLifecycle(RE::LifecycleFacts& f) override
-			{
-				if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
-					Forget(f.host);
-			}
-			bool OnFrame(RE::FrameContext& c) override
-			{
-				if (c.phase != RE::FramePhase::Entrance || c.image == nullptr || c.image->num_planes < 1
-					|| c.image->planes[0].texture == nullptr || Hub::ExtensionHub::Instance().OriginalPathway(c.host))
-					return false;
-				VpSkeleton::Dims luma;
-				luma.width = uint32_t(c.image->planes[0].texture->params.w);
-				luma.height = uint32_t(c.image->planes[0].texture->params.h);
-				Observe(c.host, luma);
-				return false;
-			}
-			// matcherOffer: a matcher offer (NoteP1GpuSourceLuma). It only seeds a host's size before its first Entrance (the
-			// Entrance stays the one source of a host's size afterwards, so two notifiers can never alternate registrations), and it
-			// marks the matcher an ACTIVE consumer of that host (GF-P1 MUST-1: the declared ahead depth, UpdateLocked).
 			bool Observe(const void* host, VpSkeleton::Dims luma, Skeleton::IExternalDemand* demand = nullptr, bool matcherOffer = false)
 			{
+				if (shutdown_.load(std::memory_order_acquire))
+					return false;
 				std::lock_guard<std::mutex> g(mutex_);
+				if (shutdown_.load(std::memory_order_acquire))
+					return false;
 				HostSize* known = nullptr;
 				for (auto& h : hosts_)
 				{
@@ -402,7 +380,8 @@ namespace Vpv
 						break;
 					}
 				}
-				UpdateLocked(demand);
+				if (!shutdown_.load(std::memory_order_acquire))
+					UpdateLocked(demand);
 			}
 			bool Registered() const { return registered_.load(std::memory_order_acquire); }
 		private:
@@ -412,19 +391,14 @@ namespace Vpv
 				const void* host = nullptr;
 				VpSkeleton::Dims luma;
 				uint64_t bytes = 0;
-				// GF-P1 MUST-1: the matcher as an active consumer. `entrances` counts this host's Entrance frames, `lastOfferAt`
-				// is that count at its latest matcher offer (one per estimate).
 				uint64_t entrances = 0;
 				uint64_t lastOfferAt = 0;
 				bool offered = false;
-				// Active while its latest offer is no older than the deepest ahead result a consumer may still read (the one
-				// ceiling, kAheadCeiling): a de-judder that stops offering stops declaring within that many frames.
-				bool MatcherActive() const { return offered && entrances - lastOfferAt <= uint64_t(VpSkeleton::kAheadCeiling); }
+				bool MatcherActive() const { return offered && entrances >= lastOfferAt && entrances - lastOfferAt <= uint64_t(VpSkeleton::kAheadCeiling); }
 			};
 			static uint64_t ReserveFor(VpSkeleton::Dims luma) { return VpFrameAnalysis::P1Gpu::MatcherPyramidReserveBytes(luma); }
 			bool UpdateLocked(Skeleton::IExternalDemand* demand)
 			{
-				// The fill is sized from the per-axis maximum over the live hosts, so every host's level fits its exact reserve.
 				VpSkeleton::Dims maxLuma;
 				bool matcherActive = false;
 				for (const HostSize& h : hosts_)
@@ -438,9 +412,6 @@ namespace Vpv
 						maxLuma.height = h.luma.height;
 				}
 				const uint64_t want = ReserveFor(maxLuma);
-				// Owner OD 2026-11-14 (ahead cap 6, derived from active consumers): the matcher's structural need counts only
-				// while it is active; with no active matcher the fill declares 0. The registration is module-wide, so any active
-				// host's matcher declares it.
 				const uint16_t depth = matcherActive ? VpFrameAnalysis::P1Gpu::kMatcherStructuralAhead : uint16_t(0);
 				const bool ok = registered_.load(std::memory_order_acquire);
 				if (want == 0 || (ok && want == reserve_ && depth == depth_) || (want == tried_ && depth == triedDepth_))
@@ -451,16 +422,29 @@ namespace Vpv
 					return ok;   // no skeleton yet: retried at the next Entrance
 				tried_ = want;   // a refused registration is retried at the next size or activity change, not every frame
 				triedDepth_ = depth;
-				if (ok)
-					demand->UnregisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Gpu, kP1GpuUnit);
-				const VpSkeleton::SkeletonMemo::Registration r = demand->RegisterOwnerFill(VpSkeleton::kP1HalfLuma,
-					VpSkeleton::AcquireForm::Gpu, kP1GpuUnit, VpFrameAnalysis::P1Gpu::MakeP1GpuOwnerFill(maxLuma, depth));
-				const bool now = r == VpSkeleton::SkeletonMemo::Registration::Registered;
-				reserve_ = now ? want : uint64_t(0);
-				depth_ = now ? depth : uint16_t(0);
-				registered_.store(now, std::memory_order_release);
-				return now;
+				// S2 PROD-H2 (S1-H2): atomic in-place ReplaceOwnerFill when already registered (zero NoOwnerFill gap).
+				const VpSkeleton::SkeletonMemo::Registration r = ok
+					? demand->ReplaceOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Gpu, kP1GpuUnit,
+						VpFrameAnalysis::P1Gpu::MakeP1GpuOwnerFill(maxLuma, depth))
+					: demand->RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Gpu, kP1GpuUnit,
+						VpFrameAnalysis::P1Gpu::MakeP1GpuOwnerFill(maxLuma, depth));
+				const bool now = r == VpSkeleton::SkeletonMemo::Registration::Registered
+					|| r == VpSkeleton::SkeletonMemo::Registration::Replaced;
+				if (now)
+				{
+					reserve_ = want;
+					depth_ = depth;
+					registered_.store(true, std::memory_order_release);
+				}
+				else if (!ok)
+				{
+					reserve_ = uint64_t(0);
+					depth_ = uint16_t(0);
+					registered_.store(false, std::memory_order_release);
+				}
+				return registered_.load(std::memory_order_acquire);
 			}
+			std::atomic<bool> shutdown_{ false };
 			mutable std::mutex mutex_;
 			std::vector<HostSize> hosts_;
 			uint64_t reserve_ = 0;
@@ -470,28 +454,84 @@ namespace Vpv
 			std::atomic<bool> registered_{ false };
 		};
 
+		struct P1GpuSlot
+		{
+			std::mutex mutex;
+			std::shared_ptr<P1GpuState> active;
+		};
+
+		P1GpuSlot& GlobalP1GpuSlot()
+		{
+			static P1GpuSlot slot;
+			return slot;
+		}
+
+		std::shared_ptr<P1GpuState> SnapshotP1GpuState()
+		{
+			std::lock_guard<std::mutex> lock(GlobalP1GpuSlot().mutex);
+			return GlobalP1GpuSlot().active;
+		}
+
+		class P1GpuModule : public Hub::ISkeletonModule
+		{
+		public:
+			explicit P1GpuModule(std::shared_ptr<P1GpuState> state) : state_(std::move(state)) {}
+			~P1GpuModule() override
+			{
+				{
+					std::lock_guard<std::mutex> lock(GlobalP1GpuSlot().mutex);
+					if (GlobalP1GpuSlot().active == state_)
+						GlobalP1GpuSlot().active.reset();
+				}
+				if (state_)
+					state_->Shutdown();
+			}
+			const char* Name() const override { return "input.source_analysis.p1_gpu"; }
+			void OnLifecycle(RE::LifecycleFacts& f) override
+			{
+				if (f.host && state_ && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
+					state_->Forget(f.host);
+			}
+			bool OnFrame(RE::FrameContext& c) override
+			{
+				if (c.phase != RE::FramePhase::Entrance || c.image == nullptr || c.image->num_planes < 1
+					|| c.image->planes[0].texture == nullptr || !state_
+					|| Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+					return false;
+				VpSkeleton::Dims luma;
+				luma.width = uint32_t(c.image->planes[0].texture->params.w);
+				luma.height = uint32_t(c.image->planes[0].texture->params.h);
+				state_->Observe(c.host, luma);
+				return false;
+			}
+		private:
+			std::shared_ptr<P1GpuState> state_;
+		};
+
 		// Start-up only (HubBootstrap), after the skeleton module; idempotent while the hub holds the module. After a hub reset
-		// (ResetModulesForTesting destroys it and the destructor clears the pointer) it registers a fresh one, so a test can drive
-		// the production module (GF-P1: the matcher-active ahead declaration test). Start-up thread only, as before.
+		// (ResetModulesForTesting destroys it and the destructor clears the slot) it registers a fresh one.
 		void RegisterP1GpuModule()
 		{
-			if (RegisteredP1GpuModule().load(std::memory_order_acquire) != nullptr)
-				return;
-			P1GpuModule* const module = new P1GpuModule();
-			Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(module));
-			RegisteredP1GpuModule().store(module, std::memory_order_release);
+			std::shared_ptr<P1GpuState> state = std::make_shared<P1GpuState>();
+			{
+				std::lock_guard<std::mutex> lock(GlobalP1GpuSlot().mutex);
+				if (GlobalP1GpuSlot().active != nullptr)
+					return;
+				GlobalP1GpuSlot().active = state;
+			}
+			Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Hub::ISkeletonModule>(new P1GpuModule(std::move(state))));
 		}
 
 		void NoteP1GpuSourceLuma(const void* host, uint32_t width, uint32_t height)
 		{
-			P1GpuModule* const module = RegisteredP1GpuModule().load(std::memory_order_acquire);
-			if (module == nullptr || host == nullptr || width == 0 || height == 0
+			const std::shared_ptr<P1GpuState> state = SnapshotP1GpuState();
+			if (!state || host == nullptr || width == 0 || height == 0
 				|| Hub::ExtensionHub::Instance().OriginalPathway(host))
 				return;
 			VpSkeleton::Dims luma;
 			luma.width = width;
 			luma.height = height;
-			module->Observe(host, luma, nullptr, true);
+			state->Observe(host, luma, nullptr, true);
 		}
 	}
 }

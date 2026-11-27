@@ -148,11 +148,11 @@ namespace ComputeOnceReport
 				for (const char* p = line.FileName; *p; ++p)
 					if (*p == '\\' || *p == '/')
 						file = p + 1;
-				sprintf_s(text, "%s+0x%llx [%s:%lu]", info->Name, static_cast<unsigned long long>(displacement), file,
+				std::snprintf(text, sizeof(text), "%s+0x%llx [%s:%lu]", info->Name, static_cast<unsigned long long>(displacement), file,
 					static_cast<unsigned long>(line.LineNumber));
 			}
 			else
-				sprintf_s(text, "%s+0x%llx", info->Name, static_cast<unsigned long long>(displacement));
+				std::snprintf(text, sizeof(text), "%s+0x%llx", info->Name, static_cast<unsigned long long>(displacement));
 			return text;
 		}
 		HMODULE module = nullptr;
@@ -165,10 +165,10 @@ namespace ComputeOnceReport
 			for (const char* p = path; *p; ++p)
 				if (*p == '\\' || *p == '/')
 					name = p + 1;
-			sprintf_s(text, "%s+0x%llx", name, static_cast<unsigned long long>(a - reinterpret_cast<DWORD64>(module)));
+			std::snprintf(text, sizeof(text), "%s+0x%llx", name, static_cast<unsigned long long>(a - reinterpret_cast<DWORD64>(module)));
 			return text;
 		}
-		sprintf_s(text, "0x%llx", static_cast<unsigned long long>(a));
+		std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(a));
 		return text;
 	}
 

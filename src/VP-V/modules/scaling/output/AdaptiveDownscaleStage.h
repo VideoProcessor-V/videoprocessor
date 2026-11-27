@@ -135,6 +135,9 @@ namespace AdaptiveDownscaleStage
 		bool& noSsimLogged;
 	};
 
+	// G12: VP-V pathway default downscaler is Lanczos when downscaler == "auto" and quality != "fast".
+	bool UseVpvDefaultDownscaler(bool originalPathway, const std::string& downscaler, const std::string& quality);
+
 	struct Light
 	{
 		bool downscaleGamma = false;   // downscale_light == gamma
