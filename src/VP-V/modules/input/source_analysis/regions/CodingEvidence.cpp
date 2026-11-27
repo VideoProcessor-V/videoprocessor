@@ -735,8 +735,12 @@ namespace CodingEvidence
 		out.blockiness48 = contrast(sumB48, cntB48, sumAll - sumB48, cntAll > cntB48 ? cntAll - cntB48 : 0u);
 		out.blockiness = (std::max)(out.blockiness8, out.blockiness16);
 
+		// Symmetric complement contrast for period discrimination across {8, 12, 16, 24, 48}: every period P is
+		// scored against all non-P positions (sumAll - sumB_P) so harmonic sub-grids (e.g. 16 inside 8) cannot
+		// outscore the fundamental period by excluding odd-8 boundaries from their denominator.
+		const double periodScore16 = contrast(sumB16, cntB16, sumAll - sumB16, cntAll > cntB16 ? cntAll - cntB16 : 0u);
 		const double periods[5] = { 8.0, 12.0, 16.0, 24.0, 48.0 };
-		const double vals[5] = { out.blockiness8, out.blockiness12, out.blockiness16, out.blockiness24, out.blockiness48 };
+		const double vals[5] = { out.blockiness8, out.blockiness12, periodScore16, out.blockiness24, out.blockiness48 };
 		double bestVal = 1.0 + 1e-6;
 		double bestPeriod = 0.0;
 		for (int i = 0; i < 5; ++i)

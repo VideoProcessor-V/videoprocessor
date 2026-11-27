@@ -290,14 +290,15 @@ namespace SceneDetector12TestsNs
 		Assert::AreEqual<uint64_t>(bill.eventId, r12.eventId, context);
 		Assert::AreEqual<uint32_t>(static_cast<uint32_t>(bill.eventFramesBack), static_cast<uint32_t>(r12.eventFramesBack), context);
 		Assert::AreEqual<uint32_t>(static_cast<uint32_t>(bill.averageLuma), static_cast<uint32_t>(r12.averageLuma), context);
-		Assert::AreEqual<uint32_t>(static_cast<uint32_t>(bill.averageLuma) * 4u, static_cast<uint32_t>(vpv12.averageLuma12), context);
+		// Exact integer-division law: floor(4*S / N) / 4 == floor(S / N), preserving the 2 extra 12-bit fractional bits.
+		Assert::AreEqual<uint32_t>(static_cast<uint32_t>(bill.averageLuma), static_cast<uint32_t>(vpv12.averageLuma12 / 4u), context);
 		Assert::AreEqual<uint64_t>(bill.sourceSequence, r12.sourceSequence, context);
 		Assert::AreEqual<uint64_t>(bill.generation, r12.generation, context);
 		Assert::AreEqual(bill.nearBlackEntry, r12.nearBlackEntry, context);
 		Assert::AreEqual(bill.hardCutCandidate, r12.hardCutCandidate, context);
 		Assert::AreEqual(bill.hardCutConfirmed, r12.hardCutConfirmed, context);
 		Assert::AreEqual(bill.differenceEvaluated, r12.differenceEvaluated, context);
-		Assert::AreEqual<uint32_t>(bill.immediateAverageLumaDifference * 4u, vpv12.immediateAverageLumaDifference12, context);
+		Assert::AreEqual<uint32_t>(bill.immediateAverageLumaDifference, vpv12.immediateAverageLumaDifference12 / 4u, context);
 		Assert::AreEqual<uint32_t>(bill.changedSampleCount, r12.changedSampleCount, context);
 		Assert::AreEqual<uint32_t>(bill.sampleCount, r12.sampleCount, context);
 		Assert::AreEqual<uint32_t>(bill.histogramDistance, r12.histogramDistance, context);
@@ -579,6 +580,7 @@ namespace SceneDetector12TestsNs
 				const SceneDetectorResult b517 = bill.Analyze(MakeSourceInput(dark517.source, 2));
 				const Vpv::SceneDetector12Result v517 = vpv.Analyze12(MakeSourceInput(dark517.source, 2));
 				AssertTenBitParity(b517, v517, L"517 dark samples (< 518) veto near-black");
+				Assert::AreEqual<uint32_t>(46u, static_cast<uint32_t>(v517.averageLuma12), L"exact 12-bit mean floor(59*452/576) == 46");
 				Assert::IsFalse(v517.nearBlack);
 				Assert::IsFalse(v517.result.nearBlackEntry);
 

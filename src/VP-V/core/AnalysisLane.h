@@ -1982,6 +1982,7 @@ private:
         st->generation = stateGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1u;
         st->ring.reset(new LaneSourceRing(std::max<size_t>(st->graph.framesInFlight, 4u)));
         st->table.reset(new SlotTable(st->graph));
+        st->table->SeedFrom(fromSeq);
         assert(st->table->Valid());
         {
             const VpIndicator::Indicator* ind = ind_;   // the K1 seal of lead ancestors needs the stamp of frame N+k

@@ -7,6 +7,26 @@
 
 namespace VpSkeleton {
 
+void SlotSet::SeedFrom(uint64_t fromSeq)
+{
+    if (fromSeq == 0 || fromSeq > kSlotSeqMask - ring_)
+        return;
+    for (uint16_t k = 0; k < ring_; ++k) {
+        const uint64_t first = fromSeq + uint64_t(k);
+        SlotWord w;
+        w.seq = first;   // = biased(first - ring): frame `first` is this slot's first claimable frame
+        slots_[SlotOf(first)].word.store(Pack(w), std::memory_order_relaxed);
+    }
+}
+
+void SlotTable::SeedFrom(uint64_t fromSeq)
+{
+    if (fromSeq == 0)
+        return;
+    for (SlotSet* s : sets_)
+        s->SeedFrom(fromSeq);
+}
+
 ClaimResult SlotSet::Claim(uint64_t seq, Provenance prov, uint64_t completedRelease, LaneTicket* out)
 {
     if (seq > kSlotSeqMask - ring_)

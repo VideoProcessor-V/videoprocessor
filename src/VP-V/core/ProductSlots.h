@@ -308,6 +308,9 @@ public:
     uint16_t SlotOf(uint64_t seq) const { return uint16_t(seq % ring_); }
     const SlotCounters& Counters() const { return counters_; }
     SlotCounters& MutableCounters() { return counters_; }
+    // Seed empty slots so the first claimable window starts at `fromSeq` (`fromSeq..fromSeq+ring-1`) instead of 0.
+    // Must be called before any Claim/Seal (e.g. from AnalysisLane::BuildState when fromSeq > 0). Out-of-line in ProductSlots.cpp.
+    void SeedFrom(uint64_t fromSeq);
     // The tier plan's grant: without a lane, a missing result is expected, not counted.
     void SetLaneGranted(bool granted) { laneGranted_.store(granted, std::memory_order_relaxed); }
     bool LaneGranted() const { return laneGranted_.load(std::memory_order_relaxed); }
@@ -803,6 +806,8 @@ public:
     using StampSource = std::function<VpIndicator::Stamp(uint64_t)>;
     // The Indicator StampOf, for the seal of lead ancestors (render thread; set before the first Resolve).
     void SetStampSource(StampSource f) { stampOf_ = std::move(f); }
+    // Seed every SlotSet so frames starting at `fromSeq` (1 on initial live build, N on mid-stream rebuild) are claimable immediately.
+    void SeedFrom(uint64_t fromSeq);
     // B3 X1: a deterministic run seals lagged-seal products at the FINAL seal only (no on-time accept: whether the lane was early
     // never changes the class). No effect on products with sealLag 0.
     void SetDeterministicSeal(bool on) { deterministic_ = on; }

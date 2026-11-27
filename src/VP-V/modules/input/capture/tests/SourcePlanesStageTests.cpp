@@ -234,7 +234,9 @@ namespace SourcePlanesStageTestsNs
 			terms.renderAhead = 1;
 			terms.history = 1;
 			terms.laneLead = 3;
-			terms.wired = QueueWindowTerms::kRenderAhead | QueueWindowTerms::kHistory | QueueWindowTerms::kLaneLead;
+			terms.aheadNeed = 3;
+			terms.aheadNeedBy = "p13 test";
+			terms.wired = QueueWindowTerms::kRenderAhead | QueueWindowTerms::kHistory | QueueWindowTerms::kLaneLead | QueueWindowTerms::kAheadNeed;
 			const QueueWindow win = DeriveWindow(terms, 40, m.Epoch());
 			ring->Board().Publish(win);
 			m.SetWindow(win);

@@ -5555,8 +5555,9 @@ namespace SkeletonModuleTestsNs
 			SceneStoreGuard storeGuard(rig.Host());
 			Assert::IsTrue(Tap::Generation(rig.Host()) != genBefore, L"store registration moved Tap::Generation");
 
-			// Step 3: SettingsApplied runs Reconcile across the ownerGen mismatch.
-			rig.Life(RE::Lifecycle::SettingsApplied);
+			// Step 3: SettingsApplied runs Reconcile across the ownerGen mismatch (passing value = 3.0 since SettingsApplied
+			// explicitly delivers lookAheadWalk = f.value, while renderAhead = 2 and laneLead = 5 prove HostRecord::queueBits stayed intact).
+			rig.Life(RE::Lifecycle::SettingsApplied, 0, 3.0);
 
 			// Dead renderer A's external demand and stale X2 hooks MUST be cleared and counted.
 			Assert::AreEqual(size_t(0), rig.sk.ExternalEntriesOf(rig.Host()), L"dead renderer external demand erased");
