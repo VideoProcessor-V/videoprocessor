@@ -1,6 +1,7 @@
 #include <pch.h>
 #include "RenderedWarp.h"
 
+#include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/core/GpuAttributionPl.h>
@@ -114,30 +115,7 @@ vec2 rw_object_scale(vec2 sp, vec2 va)
 }
 #endif
 )GLSL";
-		const char* const WARP_FUNCTIONS = RW_SOURCE_GLSL R"GLSL(
-vec4 rw_cubic(vec2 pos)
-{
-    ivec2 size = textureSize(cached, 0);
-    vec2 f = pos - vec2(0.5);
-    vec2 i = floor(f);
-    vec2 t = f - i;
-    vec2 w0 = t * (-0.5 + t * (1.0 - 0.5 * t));
-    vec2 w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
-    vec2 w2 = t * (0.5 + t * (2.0 - 1.5 * t));
-    vec2 w3 = t * t * (-0.5 + 0.5 * t);
-    vec2 wx[4] = vec2[4](vec2(w0.x, 0.0), vec2(w1.x, 0.0), vec2(w2.x, 0.0), vec2(w3.x, 0.0));
-    float ky[4] = float[4](w0.y, w1.y, w2.y, w3.y);
-    vec4 sum = vec4(0.0);
-    for (int y = 0; y < 4; y++) {
-        int yy = clamp(int(i.y) + y - 1, 0, size.y - 1);
-        for (int x = 0; x < 4; x++) {
-            int xx = clamp(int(i.x) + x - 1, 0, size.x - 1);
-            sum += wx[x].x * ky[y] * texelFetch(cached, ivec2(xx, yy), 0);
-        }
-    }
-    return sum;
-}
-)GLSL";
+		// W4-3b-D2 (near-dup D2): rw_cubic GLSL body is shared from VpComposed::CubicGlslClamped() (WarpSampler.h).
 
 		const char* const WARP_BODY = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -818,7 +796,8 @@ if (b.x < size.x && b.y < size.y) {
 					Dejudder::WarpHeader(ms, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
 					(pixel ? Dejudder::FieldAllGlsl() : "") +
 					(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
-					WARP_FUNCTIONS;
+					WARP_FUNCTIONS_SOURCE_ONLY +
+					VpComposed::CubicGlslClamped();
 				it = cache.emplace(headerKey, std::move(assembled)).first;
 			}
 			header = it->second.c_str();
