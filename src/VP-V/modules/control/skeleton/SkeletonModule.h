@@ -220,6 +220,10 @@ namespace Vpv
 			// W23-4p (G-T1): render-thread GPU P10/P11 product reader and display-facts sync for live dither_need.
 			DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* host, uint64_t seq) const override;
 			void SyncDitherNeedDisplayFacts(const void* host, const DitherNeedDisplayFacts& facts) override;
+			// X2: per-host seal observer (called after OnRenderStart + memo->OnSeal, zero locks held) and external live-fill hook
+			// stored directly on HostRecord (P-04). Null = 0 callbacks, 0 allocations. Any thread.
+			void SetSealObserver(const void* host, SealObserver observer) override;
+			void SetExternalLiveFill(const void* host, ExternalLiveFill fill) override;
 
 			// The queue the lane graph is sized for: the terms the record histories are derived from (render-ahead R, lane lead L,
 			// look-ahead walk frames; VpSkeleton::QueueFramesFor). `wired` says which of the three a feed has delivered (kRenderAhead |

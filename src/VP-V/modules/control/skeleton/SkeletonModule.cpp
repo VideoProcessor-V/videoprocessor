@@ -227,7 +227,8 @@ namespace Vpv
 			Bundle(Dims d, uint64_t seq, const std::function<uint64_t()>& clock, const GpuWiring& gpuWiring,
 				std::shared_ptr<VpSkeleton::SkeletonMemo> hostMemo, VpSkeleton::LaneLeaseOf leaseOf,
 				VpSkeleton::ILaneProducer* qualityP15 = nullptr, VpSkeleton::ILaneProducer* qualityP15c = nullptr,
-				const std::atomic<bool>* entranceDriven = nullptr, const void* hostPtr = nullptr)
+				const std::atomic<bool>* entranceDriven = nullptr, const void* hostPtr = nullptr,
+				VpSkeleton::AnalysisLane::LiveFill externalLiveFill = nullptr)
 				: dims(d), createdSeq(seq), wiring(gpuWiring), memo(std::move(hostMemo)), host(hostPtr),
 				  // Without a GPU the registry is exactly the one the lane always used; with one, the tap form (P10 / P11 read
 				  // the tap plane, not the P13 ring that is RenderOnly and never filled: without this P10 is InputMissing).
@@ -235,6 +236,8 @@ namespace Vpv
 				  p1(clock), p4(d, clock), lane(std::shared_ptr<VpIndicator::Indicator>(), clock), threads(lane)
 			{
 				lane.SetExternalSeal(true);   // FrameSeal owns the one seal
+				if (externalLiveFill)
+					lane.SetExternalLiveFill(std::move(externalLiveFill));
 				lane.RegisterProducer(&p1);
 				lane.RegisterProducer(&p4);
 				// The P15 / P15c frame-role detector slot (P15-DECL): inert with null providers (nothing is registered); registered here, before the
@@ -1228,6 +1231,8 @@ namespace Vpv
 			std::atomic<uint64_t> queueBits{ uint64_t(1) << 8 }; // K#9: ONE per-host QueueShape (Pack of default 0 / 1 / 0)
 			std::shared_ptr<HostState> lane;                     // std::atomic_load / atomic_store
 			std::shared_ptr<MemoHost> memo;                      // std::atomic_load / atomic_store
+			std::shared_ptr<const IExternalDemand::SealObserver> sealObserver;          // X2 (P-04): null = 0 callbacks, 0 allocs
+			std::shared_ptr<const IExternalDemand::ExternalLiveFill> externalLiveFill;  // X2 (P-04): null = declined
 		};
 
 		namespace
@@ -1301,6 +1306,8 @@ namespace Vpv
 			for (const std::shared_ptr<HostRecord>& rec : all)
 			{
 				rec->plGpu.store(nullptr, std::memory_order_release);
+				std::atomic_store(&rec->sealObserver, std::shared_ptr<const IExternalDemand::SealObserver>());
+				std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
 				if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
 					Teardown(st, false, false);   // process end: the render device may already be gone
 				std::lock_guard<std::mutex> lock(ownerFillsMutex_);
@@ -1928,8 +1935,11 @@ namespace Vpv
 				if (rec)
 				{
 					// P-04 strict 4-step teardown order (FIX3-D7):
-					// Step 1: clear plGpu FIRST so no concurrent off-thread MemoHostOf can attach the dying pl_gpu.
+					// Step 1: clear plGpu and X2 hooks FIRST so no concurrent off-thread MemoHostOf can attach the dying pl_gpu
+					// and no seal observer / live fill can fire during teardown.
 					rec->plGpu.store(nullptr, std::memory_order_release);
+					std::atomic_store(&rec->sealObserver, std::shared_ptr<const IExternalDemand::SealObserver>());
+					std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
 					// Step 2: join worker bundle & release dispatcher while rec->d3d11Device is still readable.
 					if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
 						Teardown(st, false, true);
@@ -1983,6 +1993,8 @@ namespace Vpv
 					}
 				}
 				std::atomic_store(&rec->lane, std::shared_ptr<HostState>());
+				std::atomic_store(&rec->sealObserver, std::shared_ptr<const IExternalDemand::SealObserver>());
+				std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
 				EraseExternal(host);          // nor is its external demand (declared for the dead renderer)
 				st.reset();
 			}
@@ -1997,6 +2009,8 @@ namespace Vpv
 				std::lock_guard<std::mutex> memoLock(ownerFillsMutex_);
 				if (const std::shared_ptr<HostRecord> rOrig = records_.Find(host))
 				{
+					std::atomic_store(&rOrig->sealObserver, std::shared_ptr<const IExternalDemand::SealObserver>());
+					std::atomic_store(&rOrig->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
 					if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rOrig->memo))
 					{
 						DetachMemoGpu(*mh, true);
@@ -2540,6 +2554,34 @@ namespace Vpv
 				lc.dynamicPeakNits = facts.llDynamicPeakNits;
 				light->SetSettings(ls, lc);
 			}
+		}
+
+		void SkeletonModule::SetSealObserver(const void* host, SealObserver observer)
+		{
+			if (!host)
+				return;
+			if (!observer)
+			{
+				if (const std::shared_ptr<HostRecord> rec = records_.Find(host))
+					std::atomic_store(&rec->sealObserver, std::shared_ptr<const SealObserver>());
+				return;
+			}
+			if (const std::shared_ptr<HostRecord> rec = RecordOf(host, true))
+				std::atomic_store(&rec->sealObserver, std::make_shared<const SealObserver>(std::move(observer)));
+		}
+
+		void SkeletonModule::SetExternalLiveFill(const void* host, ExternalLiveFill fill)
+		{
+			if (!host)
+				return;
+			if (!fill)
+			{
+				if (const std::shared_ptr<HostRecord> rec = records_.Find(host))
+					std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const ExternalLiveFill>());
+				return;
+			}
+			if (const std::shared_ptr<HostRecord> rec = RecordOf(host, true))
+				std::atomic_store(&rec->externalLiveFill, std::make_shared<const ExternalLiveFill>(std::move(fill)));
 		}
 
 		size_t SkeletonModule::ExternalEntriesOf(const void* host) const
@@ -4066,9 +4108,17 @@ namespace Vpv
 					st.budgetFeed.ResetSource();
 					st.lastOverloadSeq = 0;
 				}
+				const std::weak_ptr<HostRecord> weakRec = records_.Find(st.host);
+				VpSkeleton::AnalysisLane::LiveFill externalLiveFill = [weakRec](
+					const VpSkeleton::Node& n, uint64_t s, int live, VpAncestry::Header& hdr, uint32_t missing) -> bool {
+					if (const std::shared_ptr<HostRecord> r = weakRec.lock())
+						if (const std::shared_ptr<const IExternalDemand::ExternalLiveFill> fn = std::atomic_load(&r->externalLiveFill))
+							return (*fn)(n, s, live, hdr, missing);
+					return false;
+				};
 				b = std::make_shared<Bundle>(dims, seq, nowUs_, wiring, hostMemo, std::move(leaseOf),
 					qualityP15_.load(std::memory_order_acquire), qualityP15c_.load(std::memory_order_acquire),
-					&st.entranceLiveDriven, st.host);
+					&st.entranceLiveDriven, st.host, std::move(externalLiveFill));
 				st.leadPeak = 0;   // a new lane: the best lead is measured again
 				st.leadPeakAtUs = now;
 				st.lastUsedLead = 0;
@@ -4371,6 +4421,10 @@ namespace Vpv
 			uint32_t wait = 0;
 			for (int guard = 0; guard < 64 && (wait = b->lane.DeterministicWaitUs(seq, 0)) > 0; ++guard)
 				std::this_thread::sleep_for(std::chrono::microseconds(wait));   // N1: only a deterministic run or an explicit test wait
+			std::vector<VpSkeleton::ProductFrameResult> sealResults;
+			const std::shared_ptr<HostRecord> sealRec = records_.Find(st.host);
+			const std::shared_ptr<const IExternalDemand::SealObserver> sealObs =
+				sealRec ? std::atomic_load(&sealRec->sealObserver) : nullptr;
 			{
 				// Y1b: per-product ahead counters from the seal's frame results (by node id; P2 / P3 only; nothing is added to the lane).
 				const std::vector<VpSkeleton::ProductFrameResult>& results = b->lane.OnRenderStart(seq, 0);
@@ -4384,9 +4438,13 @@ namespace Vpv
 					else if (r.id == VpSkeleton::kP3AnalysisField)
 						++(ahead ? st.feed.p3Ahead : st.feed.p3Absent);
 				}
+				if (sealObs)
+					sealResults = results;   // X2: copied ONLY when an observer is registered (0 allocs when null / camera OFF)
 			}
 			b->memo->SetRenderThread(std::this_thread::get_id());   // L-CORE s5: the render thread is declared at every Begin
 			b->memo->OnSeal(seq);   // B1: the previous frame's memo spots are released (lifetime = frame)
+			if (sealObs)
+				(*sealObs)(seq, sealResults);   // X2: lock order seal -> observer; zero SkeletonModule locks held
 			{
 				std::lock_guard<std::mutex> cacheLock(st.sceneMutex);
 				st.sceneCacheValid = false;   // one frame's classification only

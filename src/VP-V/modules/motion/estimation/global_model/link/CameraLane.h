@@ -36,6 +36,8 @@
 #include <string>
 #include <vector>
 
+namespace Vpv { namespace Skeleton { struct IExternalDemand; } }
+
 namespace CameraLink
 {
 	class CameraLane
@@ -53,7 +55,17 @@ namespace CameraLink
 			bool hadField = true;         // the engine had a verified field for that frame (false: a cadence repeat, nothing to fit)
 		};
 
+		// X2: snapshot of the latest skeleton seal observed via IExternalDemand::SetSealObserver (inert when detached / camera OFF).
+		struct SkeletonSealObservation
+		{
+			uint64_t seq = 0;
+			bool p7Sealed = false;
+			bool p8Sealed = false;
+			bool p8LiveFilled = false;
+		};
+
 		CameraLane() = default;
+		~CameraLane();
 		CameraLane(const CameraLane&) = delete;
 		CameraLane& operator=(const CameraLane&) = delete;
 
@@ -105,6 +117,17 @@ namespace CameraLink
 		uint64_t MarkerFailures() const { return m_markerFailures; }
 		uint64_t FramesSealed() const { return m_sealedFrames; }
 
+		// X2: attach/detach per-host seal observer and external P8 live-fill hook on SkeletonModule's IExternalDemand.
+		// Strictly inert (null / 0 callbacks / 0 allocs) when never attached (e.g. camera_link == Off) or after DetachSkeletonHooks().
+		// Lock order: skeleton seal -> observer (observer NEVER re-enters SkeletonModule locks).
+		void AttachSkeletonHooks(Vpv::Skeleton::IExternalDemand* demand, const void* host);
+		void DetachSkeletonHooks();
+		bool SkeletonHooksAttached() const { return m_hookDemand != nullptr; }
+		uint64_t SkeletonSealsObserved() const { return m_skeletonSealsObserved.load(std::memory_order_acquire); }
+		uint64_t ExternalP8LiveFills() const { return m_externalP8LiveFills.load(std::memory_order_acquire); }
+		uint64_t ExternalP8LiveDeclines() const { return m_externalP8LiveDeclines.load(std::memory_order_acquire); }
+		SkeletonSealObservation LastSkeletonSeal() const;
+
 	private:
 		// What a lease holds: the table and everything it needs, alive for as long as any holder keeps it (the bridge drops its own
 		// reference at Build / Clear while the fit thread may still be in a publish on the old one).
@@ -135,5 +158,14 @@ namespace CameraLink
 		uint64_t m_nextToSeal = 0;
 		uint64_t m_markers = 0, m_markerFailures = 0, m_sealedFrames = 0;
 		std::vector<uint64_t> m_fieldMark;   // seq + 1 at index seq % size: the engine had a field for seq
+		// X2 skeleton hook state (render thread attach/detach; observer & live-fill run on render thread during Begin seal).
+		Vpv::Skeleton::IExternalDemand* m_hookDemand = nullptr;
+		const void* m_hookHost = nullptr;
+		std::shared_ptr<std::atomic<bool>> m_hookAlive;
+		std::atomic<uint64_t> m_skeletonSealsObserved{ 0 };
+		std::atomic<uint64_t> m_externalP8LiveFills{ 0 };
+		std::atomic<uint64_t> m_externalP8LiveDeclines{ 0 };
+		std::atomic<uint64_t> m_lastSkeletonSealSeq{ 0 };
+		std::atomic<uint8_t> m_lastSkeletonSealFlags{ 0 };   // bit 0: p7Sealed, bit 1: p8Sealed, bit 2: p8LiveFilled
 	};
 }
