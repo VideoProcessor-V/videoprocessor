@@ -193,7 +193,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     const char* const dvContainer = state.videoFrameEncoding == VideoFrameEncoding::R12B ? "R12B" :
         state.videoFrameEncoding == VideoFrameEncoding::R12L ? "R12L" : "";
     const bool dvVpMapping = h.dvStage.SyncContainer(state.dolbyVisionTunnel, dvContainer, h.activeSettings.dvDisplayMapping);
-    h.dvStage.SyncProjectionEpoch(h.pictureProcessingEpoch);
+    h.dvStage.SyncProjectionEpoch(h.pictureProcessingEpoch); if (!h.pipelineSlots.OriginalPathway()) { const VpDvResync::Reader::Pending dvPending = Vpv::Resync::ResyncExtension::TakeDvPending(&h); if (dvPending.relatch) { const bool fullRelatch = (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0; if (fullRelatch) h.dvUnpack.Tunnel().Reset(h.formatterMutex); h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr); } }
     const DvFidelity::FrameExtension* dvFidelity = (!h.pipelineSlots.OriginalPathway() && dvVpMapping && convertedPayload) ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension) : nullptr;
     h.dvStage.PrepareDvFidelityFrame(renderImage, (!h.pipelineSlots.OriginalPathway() && dvVpMapping && convertedPayload) ? &convertedPayload->dolby : nullptr, dvFidelity, dvNeedsView && !target.lut, !cadenceRepeat, sourceSequence, h.temporalRenderer.ProcessingRenderer(h.renderer));
     colourFrame.dv.swap(h.dvStage.TrimsParameterBuffer());   // GEM-016: last frame's list capacity (PrepareToneAndTrims clears it)
@@ -229,7 +229,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
             appearance.honourL11 = h.activeSettings.appearanceHonourL11;
             appearance.calibrationLutBefore = target.lut != nullptr;   // FIX1 MUST 2 (null when VP's stage took the LUT)
             const DolbyVisionTunnelFrameMetadata* dolbyMetadata = convertedPayload ? &convertedPayload->dolby : nullptr;
-            appearance.l11ReferenceMode = dolbyMetadata && dolbyMetadata->valid && dolbyMetadata->hasL11 && dolbyMetadata->l11ReferenceMode;
+            appearance.l11ReferenceMode = dolbyMetadata && dolbyMetadata->valid && dolbyMetadata->hasL11 && dolbyMetadata->l11ReferenceMode; appearance.l11Whitepoint = (dolbyMetadata && dolbyMetadata->valid && dolbyMetadata->hasL11) ? dolbyMetadata->l11Whitepoint : 0;
             pl_color_space display = target.color;
             pl_color_space_infer(&display);
             // FIX1 SHOULD 1 (refs/125 s2): keyed by the SOURCE content: SDR content refers to 100 nits; HDR10, DV without a
@@ -279,7 +279,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         led.renderAheadActive = h.RenderAheadActive() && h.renderAheadSchedule.Active();
         led.renderAheadNextVsyncSeconds = led.renderAheadActive ? h.renderAheadSchedule.NextVsync() : 0.0;
         led.sourceSequence = sourceSequence;
-        led.trustedPicture = &hdrTrustedPicture;
+        led.trustedPicture = &hdrTrustedPicture; led.dvMetadata = (!h.pipelineSlots.OriginalPathway() && convertedPayload) ? &convertedPayload->dolby : nullptr;
         led.subtitle = &h.subtitleBoxResult;
         led.sourceWidth = width;
         led.sourceHeight = height;
@@ -572,8 +572,8 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         h.outputEncodingRepairLogged = true;
     }
     frameParams = h.renderParams;
-    if (!h.pipelineSlots.OriginalPathway() && dvVpMapping && h.dvStage.HasAuthoritativeDvL1())
-        frameParams.peak_detect_params = nullptr;
+    if (!h.pipelineSlots.OriginalPathway() && dvVpMapping && h.dvStage.HasAuthoritativeDvL1()) frameParams.peak_detect_params = nullptr;
+    else if (!h.pipelineSlots.OriginalPathway() && convertedPayload) h.dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, &convertedPayload->dolby, width, height, frameParams);
     // CF1-FIN SHOULD B: saturation is replaced only while appearance is ACTIVE this frame. PostLoad forced the step off for a
     // configured appearance; a frame where the pass is not active (a calibration LUT before it) gets the user's saturation
     // back, and the Fallbacks row follows the frame. Never on the Original pathway (saturationReplaced is false there).

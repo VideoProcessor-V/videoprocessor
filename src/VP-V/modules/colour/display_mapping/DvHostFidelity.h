@@ -10,6 +10,8 @@
 #include <libplacebo/shaders/colorspace.h>
 
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace DvHostFidelity
 {
@@ -19,6 +21,7 @@ namespace DvHostFidelity
 		bool lastFrameSceneRefresh = false;
 		bool hasSceneRefreshSequence = false;
 		uint64_t lastSceneRefreshSequence = 0;
+		pl_peak_detect_params peakDetectScratch = {};
 	};
 
 	struct ColorMapSwitchState
@@ -37,4 +40,7 @@ namespace DvHostFidelity
 	void PrepareDvFidelityFrame(FrameState& st, pl_frame& renderImage, const DolbyVisionTunnelFrameMetadata* dm, const DvFidelity::FrameExtension* ext, bool dolbyStyleWanted, bool isFreshFrame, uint64_t sourceSequence, pl_renderer processingRenderer);
 	void ApplyColorMapSwitch(ColorMapSwitchState& st, pl_color_map_params& params, bool wantCieY, bool wantDolbyStyle);
 	void ResetColorMapSwitch(ColorMapSwitchState& st);
+	void AppendToneCurveParams(const DvFidelity::ToneCurveParams& tc, std::vector<std::pair<const char*, double>>& out);
+	void ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight, int trustedBottom, const DolbyVisionTunnelFrameMetadata* dm, int width, int height, pl_peak_detect_params& scratch, pl_render_params& frameParams);
+	void OnDvResyncRelatch(FrameState& st, ColorMapSwitchState& sw, pl_renderer processingRenderer);
 }

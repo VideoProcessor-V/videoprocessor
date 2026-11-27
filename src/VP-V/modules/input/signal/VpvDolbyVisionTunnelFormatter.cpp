@@ -412,6 +412,8 @@ namespace
 				DvSignalLevels::ParseL3(dm + extension + 5, payloadLength, parsedFidelity);
 			else if (level == 9)
 				DvSignalLevels::ParseL9(dm + extension + 5, payloadLength, parsed, &parsedFidelity);
+			else if (level == 254)
+				DvFidelity::ParseL254Block(dm + extension + 5, payloadLength, parsedFidelity);
 			else if (metadataExtension)   // levels this parser does not handle (DolbyVisionMetadataExtension.h)
 				metadataExtension->ParseExtensionBlock(level, dm + extension + 5, payloadLength, parsed);
 			extension = end;
@@ -1286,8 +1288,9 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 				if (!rawTrims[slot].present || m_titleTrimLogged[slot])
 					continue;
 				m_titleTrimLogged[slot] = true;
-				const DolbyVisionTunnelFrameMetadata::Trim* trim = nullptr;
-				for (uint8_t t = 0; t < parsed.metadata.trimCount; ++t)
+				const DolbyVisionTunnelFrameMetadata::Trim* trim =
+					(level == 8 && parsed.fidelity.l8TrimCount > 0) ? &parsed.fidelity.l8Trims[0] : nullptr;
+				for (uint8_t t = 0; !trim && t < parsed.metadata.trimCount; ++t)
 				{
 					if (parsed.metadata.trims[t].level == level)
 					{

@@ -73,6 +73,8 @@ namespace DvDolbyStyle
 
 		double Core(double x) const { return (c1 + c2 * x) / (1.0 + c3 * x); }
 		double Slope(double x) const { const double d = 1.0 + c3 * x; return (c2 - c1 * c3) / (d * d); }
+		DvFidelity::ToneCurveParams ToToneCurveParams() const { return { !identity, sMin, sMax, tMin, tMax, c1, c2, c3, Slope(sMin), Slope(sMax) }; }
+		double InverseMap(double y) const { return DvFidelity::InverseToneMapIntensity(ToToneCurveParams(), y); }
 
 		double Map(double x) const
 		{
@@ -242,7 +244,7 @@ namespace DvDolbyStyle
 	// target peak, chroma (Ct, Cp) by saturation gain x per-hue gain x (I'/I)^chroma_weight,
 	// rotated by the per-hue vector. Below-black parts are carried around unchanged; a result
 	// that would push an in-range channel below black has its chroma reduced (bisection).
-	inline void ApplyPixelIctcp(double rgb[3], const DvTrimSelection::ExtParams& p, const IctcpSignal& is)
+	inline void ApplyPixelIctcp(double rgb[3], const DvTrimSelection::ExtParams& p, const IctcpSignal& is, const Curve* toneCurve = nullptr)
 	{
 		const DolbyVisionTrims::Signal& s = is.signal;
 		double L[3], pos[3], carry[3];
@@ -262,20 +264,15 @@ namespace DvDolbyStyle
 		const double t = ictcp[0] / peakPq;
 		const double t2 = DvTrimSelection::Curve(t, p, DolbyVisionTrims::kOffsetFadePq / peakPq);
 		const double I2 = t2 * peakPq;
-		// Hue (for the per-hue vectors): the RGB hexagon of the linear chroma, as the L2 path.
-		const double Y = s.kr * pos[0] + s.kg * pos[1] + s.kb * pos[2];
-		double C[3] = { pos[0] - Y, pos[1] - Y, pos[2] - Y }, hx = 0.0, hy = 0.0, degrees = 0.0;
-		double hueSat = 1.0, turn = 0.0;
-		const bool sat = !DvTrimSelection::SatVectorNeutral(p), rotate = !DvTrimSelection::HueVectorNeutral(p);
-		if ((sat || rotate) && DvTrimSelection::HueOf(C, hx, hy, degrees))
-		{
-			if (sat) hueSat = DvTrimSelection::HueInterp(p.saturation, degrees);
-			if (rotate) turn = DvTrimSelection::HueInterp(p.hueDegrees, degrees);
-		}
-		const double ratio = I2 / ictcp[0];
+		// T2.2: evaluate 6-primary saturation & hue rotation in exact ITU-R BT.2100 (Ct, Cp) sector coordinates.
+		double hueSat = 1.0, deltaRad = 0.0;
+		DvFidelity::IctcpHueEval(ictcp[1], ictcp[2], p.saturation, p.hueDegrees, !DvTrimSelection::SatVectorNeutral(p), !DvTrimSelection::HueVectorNeutral(p), hueSat, deltaRad);
+		// T2.1: in-loop combined tone+trim chroma_weight ratio I_out / I_source (defaults to I2 / I1 when toneCurve is null/identity).
+		const DvFidelity::ToneCurveParams tc = toneCurve ? toneCurve->ToToneCurveParams() : DvFidelity::ToneCurveParams();
+		const double ratio = DvFidelity::ChromaWeightRatio(ictcp[0], I2, &tc);
 		const double gain = DolbyVisionTrims::Clamp(p.base.saturationGain * hueSat *
 			(p.base.chromaWeight == 0.0 ? 1.0 : std::pow(ratio > 1e-6 ? ratio : 1e-6, p.base.chromaWeight)), 0.0, 2.0);
-		const double a = turn * DvTrimSelection::kPi / 180.0, ca = std::cos(a), sa = std::sin(a);
+		const double ca = std::cos(deltaRad), sa = std::sin(deltaRad);
 		const double ct = ictcp[1] * ca - ictcp[2] * sa, cp = ictcp[1] * sa + ictcp[2] * ca;
 		double k = gain, out[3];
 		{

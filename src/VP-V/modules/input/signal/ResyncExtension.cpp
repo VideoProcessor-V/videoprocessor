@@ -76,8 +76,7 @@ namespace Vpv
 			constexpr uint64_t kStatusEvery = 32;
 			void RefreshDriveStatus(HostResync& h)
 			{
-				std::string text = h.seal.Describe() + "; " + h.metrics.StatusText() + "; " + h.dv.StatusText() +
-					" (relatch not wired in this build)";
+				std::string text = h.seal.Describe() + "; " + h.metrics.StatusText() + "; " + h.dv.StatusText();
 				std::lock_guard<std::mutex> lock(h.statusMutex);
 				h.driveStatus.swap(text);
 			}
@@ -317,6 +316,12 @@ namespace Vpv
 		{
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			return h && h->stormHeld.load(std::memory_order_acquire);
+		}
+
+		VpDvResync::Reader::Pending ResyncExtension::TakeDvPending(const void* host)
+		{
+			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			return (h && h->shadow.Driving()) ? h->dv.Take() : VpDvResync::Reader::Pending();
 		}
 
 		size_t ResyncExtension::BoundHosts()

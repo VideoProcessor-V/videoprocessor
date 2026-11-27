@@ -184,8 +184,8 @@ namespace DvFidelity
 		case 16: // 48-nit P3-D60 cinema
 		case 18: // 48-nit P3-DCI cinema
 		case 21: // 48-nit P3-D65 cinema / dark-room projector
-			return Pq12FromNits(48.0);          // 1726
-		case 42: return Pq12FromNits(108.0);    // 2117: 108-nit P3-D65 Dolby Cinema HDR
+			return Pq12FromNits(48.0);          // 1787
+		case 42: return Pq12FromNits(108.0);    // 2112: 108-nit P3-D65 Dolby Cinema HDR
 		case 27: // 600-nit P3-D65
 		case 28: // 600-nit BT.2020
 			return Pq12FromNits(600.0);         // 2851
@@ -497,5 +497,224 @@ namespace DvFidelity
 	{
 		const Vpv::Capture::PayloadExtension* e = Vpv::Capture::ExtensionOf(slot);
 		return e && e->hasDvFidelity ? &e->dvFidelity : nullptr;
+	}
+
+	// ---- Tier 2 (T2.1): Exact analytic inverse of ST 2094-10 rational tone curve for in-loop chroma_weight ----
+	double InverseToneMapIntensity(const ToneCurveParams& c, double y)
+	{
+		if (!c.active)
+			return y;
+		if (y < c.tMin)
+		{
+			if (c.sMin > 0.0 && c.tMin > 0.0)
+				return c.sMin * (y / c.tMin);
+			return c.slopeMin > 1e-12 ? c.sMin + (y - c.tMin) / c.slopeMin : c.sMin;
+		}
+		if (y > c.tMax)
+			return c.slopeMax > 1e-12 ? c.sMax + (y - c.tMax) / c.slopeMax : c.sMax;
+		const double denom = c.c2 - c.c3 * y;
+		return std::fabs(denom) > 1e-15 ? (y - c.c1) / denom : y;
+	}
+
+	double ChromaWeightRatio(double i1, double i2, const ToneCurveParams* curve)
+	{
+		const double iSrc = (curve && curve->active) ? InverseToneMapIntensity(*curve, i1) : i1;
+		return iSrc > 1e-9 ? (i2 / iSrc) : 1.0;
+	}
+
+	// ---- Tier 2 (T2.2): Exact ITU-R BT.2100 (Ct, Cp) 6-primary hue angles & piece-wise uniform rotation ----
+	namespace
+	{
+		constexpr double kPi = 3.14159265358979323846;
+
+		inline double Wrap360(double deg)
+		{
+			double r = std::fmod(deg, 360.0);
+			return r < 0.0 ? r + 360.0 : r;
+		}
+
+		const double* CachedIctcpAngles()
+		{
+			// Derived strictly from ITU-R BT.2100 Table 7 (kRgb2020ToLms -> ST 2084 PQ -> kLmsToIctcp)
+			// for BT.2020 R/Y/G/C/B/M primaries at ITU-R BT.2035 100-nit reference white. Zero magic angles.
+			static double angles[6] = {};
+			static const bool init = []() {
+				constexpr double kRef = 100.0;
+				const double primaries[6][3] = {
+					{ kRef, 0.0, 0.0 },   // R
+					{ kRef, kRef, 0.0 },  // Y
+					{ 0.0, kRef, 0.0 },   // G
+					{ 0.0, kRef, kRef },  // C
+					{ 0.0, 0.0, kRef },   // B
+					{ kRef, 0.0, kRef },  // M
+				};
+				for (int k = 0; k < 6; ++k)
+				{
+					const double lin[3] = { primaries[k][0] / 10000.0, primaries[k][1] / 10000.0, primaries[k][2] / 10000.0 };
+					double lms[3], pq[3], ic[3];
+					DvMath::Mul(DvMath::kRgb2020ToLms, lin, lms);
+					for (int c = 0; c < 3; ++c)
+						pq[c] = DvMath::PqFromNits(lms[c] * 10000.0);
+					DvMath::Mul(DvMath::kLmsToIctcp, pq, ic);
+					angles[k] = Wrap360(std::atan2(ic[2], ic[1]) * 180.0 / kPi);
+				}
+				return true;
+			}();
+			(void)init;
+			return angles;
+		}
+	}
+
+	void IctcpPrimaryAnglesDeg(double outDeg[6])
+	{
+		const double* a = CachedIctcpAngles();
+		for (int k = 0; k < 6; ++k)
+			outDeg[k] = a[k];
+	}
+
+	double IctcpPrimaryCoordFromCtCp(double ct, double cp, bool& valid)
+	{
+		if (ct == 0.0 && cp == 0.0)
+		{
+			valid = false;
+			return 0.0;
+		}
+		valid = true;
+		const double* a = CachedIctcpAngles();
+		const double phi = Wrap360(std::atan2(cp, ct) * 180.0 / kPi);
+		for (int k = 0; k < 6; ++k)
+		{
+			const int kn = (k + 1) % 6;
+			const double span = Wrap360(a[kn] - a[k]);
+			const double d = Wrap360(phi - a[k]);
+			if (d <= span || k == 5)
+			{
+				const double f = span > 1e-9 ? (d < 0.0 ? 0.0 : (d > span ? 1.0 : d / span)) : 0.0;
+				return static_cast<double>(k) + f;
+			}
+		}
+		return 0.0;
+	}
+
+	double IctcpAngleFromPrimaryCoord(double u)
+	{
+		const double* a = CachedIctcpAngles();
+		double w = std::fmod(u, 6.0);
+		if (w < 0.0)
+			w += 6.0;
+		const double fl = std::floor(w);
+		const int k = static_cast<int>(fl) % 6;
+		const int kn = (k + 1) % 6;
+		const double f = w - fl;
+		const double span = Wrap360(a[kn] - a[k]);
+		return Wrap360(a[k] + f * span);
+	}
+
+	void IctcpHueEval(double ct, double cp, const double sat[6], const double hueDeg[6],
+		bool evalSat, bool evalHue, double& outSat, double& outDeltaRad)
+	{
+		outSat = 1.0;
+		outDeltaRad = 0.0;
+		if (!evalSat && !evalHue)
+			return;
+		bool valid = false;
+		const double u = IctcpPrimaryCoordFromCtCp(ct, cp, valid);
+		if (!valid)
+			return;
+		const double fl = std::floor(u);
+		const int i0 = static_cast<int>(fl) % 6;
+		const int i1 = (i0 + 1) % 6;
+		const double f = u - fl;
+		if (evalSat)
+			outSat = sat[i0] * (1.0 - f) + sat[i1] * f;
+		if (evalHue)
+		{
+			const double turn = hueDeg[i0] * (1.0 - f) + hueDeg[i1] * f;
+			outDeltaRad = turn * kPi / 180.0;
+		}
+	}
+
+	bool ParseL254Block(const uint8_t* payload, size_t length, FrameExtension& ext)
+	{
+		if (ext.hasL254 || !payload || length != 2)
+			return false;
+		ext.hasL254 = true;
+		ext.l254DmMode = payload[0];
+		ext.l254DmVersionIndex = payload[1];
+		return true;
+	}
+
+	bool PreferL2FromL254(const FrameExtension* ext)
+	{
+		return ext != nullptr && ext->hasL254 && ext->l254DmVersionIndex < 2;
+	}
+
+	// ---- Tier 2 (T2.3): L5 active-area cold-start bounds for LED APL & peak detection ----
+	bool ResolveActivePictureBounds(bool trustedAvailable, int trustedLeft, int trustedTop,
+		int trustedRight, int trustedBottom, const DolbyVisionTunnelFrameMetadata* dm,
+		int sourceWidth, int sourceHeight, int& outLeft, int& outTop, int& outRight, int& outBottom)
+	{
+		outLeft = trustedLeft;
+		outTop = trustedTop;
+		outRight = trustedRight;
+		outBottom = trustedBottom;
+		if (!dm || !dm->valid || !dm->hasActiveArea || sourceWidth <= 0 || sourceHeight <= 0)
+			return trustedAvailable;
+		const int l5L = static_cast<int>(dm->activeAreaLeft);
+		const int l5T = static_cast<int>(dm->activeAreaTop);
+		const int l5R = sourceWidth - static_cast<int>(dm->activeAreaRight);
+		const int l5B = sourceHeight - static_cast<int>(dm->activeAreaBottom);
+		if (l5L < 0 || l5T < 0 || l5R > sourceWidth || l5B > sourceHeight || l5R <= l5L || l5B <= l5T)
+			return trustedAvailable;
+		if (!trustedAvailable)
+		{
+			outLeft = l5L;
+			outTop = l5T;
+			outRight = l5R;
+			outBottom = l5B;
+			return true;
+		}
+		const int iL = trustedLeft > l5L ? trustedLeft : l5L;
+		const int iT = trustedTop > l5T ? trustedTop : l5T;
+		const int iR = trustedRight < l5R ? trustedRight : l5R;
+		const int iB = trustedBottom < l5B ? trustedBottom : l5B;
+		if (iR > iL && iB > iT)
+		{
+			outLeft = iL;
+			outTop = iT;
+			outRight = iR;
+			outBottom = iB;
+		}
+		return true;
+	}
+
+	// ---- Tier 2 (T2.4): CMv4.0 L11 intended whitepoint CCT & CIE 15:2004 daylight XYZ ----
+	int L11WhitepointCct(uint8_t wpCode)
+	{
+		if (wpCode == 0 || wpCode > 15)
+			return 0;
+		return 6504 + static_cast<int>(wpCode) * 375;
+	}
+
+	bool L11WhitepointXyz(uint8_t wpCode, double outXyz[3])
+	{
+		const int cct = L11WhitepointCct(wpCode);
+		if (cct <= 0 || !outXyz)
+			return false;
+		const double T = static_cast<double>(cct);
+		const double invT = 1.0 / T;
+		const double invT2 = invT * invT;
+		const double invT3 = invT2 * invT;
+		// CIE 15:2004 CIE D-series illuminant chromaticity (exact published daylight locus).
+		const double xD = T <= 7000.0
+			? (-4.6070e9 * invT3 + 2.9678e6 * invT2 + 0.09911e3 * invT + 0.244063)
+			: (-2.0064e9 * invT3 + 1.9018e6 * invT2 + 0.24748e3 * invT + 0.237040);
+		const double yD = -3.000 * xD * xD + 2.870 * xD - 0.275;
+		if (!(yD > 0.0) || !(xD > 0.0) || xD + yD >= 1.0)
+			return false;
+		outXyz[0] = 100.0 * xD / yD;
+		outXyz[1] = 100.0;
+		outXyz[2] = 100.0 * (1.0 - xD - yD) / yD;
+		return true;
 	}
 }

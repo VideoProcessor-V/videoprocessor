@@ -130,4 +130,57 @@ namespace DvHostFidelity
 		st.metaOverridden = false;
 		st.dolbyOverridden = false;
 	}
+
+	// T2.1: pass the active ST 2094-10 rational curve parameters to shaders/DV trims.glsl so
+	// dv_inv_tone_map(I1) recovers exact I_source for true combined I_out / I_source chroma_weight.
+	void AppendToneCurveParams(const DvFidelity::ToneCurveParams& tc,
+		std::vector<std::pair<const char*, double>>& out)
+	{
+		out.emplace_back("dv_tm_active", tc.active ? 1.0 : 0.0);
+		if (!tc.active)
+			return;
+		out.emplace_back("dv_tm_c1", tc.c1);
+		out.emplace_back("dv_tm_c2", tc.c2);
+		out.emplace_back("dv_tm_c3", tc.c3);
+		out.emplace_back("dv_tm_smin", tc.sMin);
+		out.emplace_back("dv_tm_smax", tc.sMax);
+		out.emplace_back("dv_tm_tmin", tc.tMin);
+		out.emplace_back("dv_tm_tmax", tc.tMax);
+		out.emplace_back("dv_tm_slope_min", tc.slopeMin);
+		out.emplace_back("dv_tm_slope_max", tc.slopeMax);
+	}
+
+	// T2.3: when peak_detect is active on a DV frame without authoritative L1, seed its analysis_crop
+	// immediately from L5 active-area bounds (intersected with trusted picture bounds if available).
+	void ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight,
+		int trustedBottom, const DolbyVisionTunnelFrameMetadata* dm, int width, int height,
+		pl_peak_detect_params& scratch, pl_render_params& frameParams)
+	{
+		if (!frameParams.peak_detect_params || !dm || !dm->valid || !dm->hasActiveArea || width <= 0 || height <= 0)
+			return;
+		int l = 0, t = 0, r = width, b = height;
+		if (!DvFidelity::ResolveActivePictureBounds(trustedAvailable, trustedLeft, trustedTop, trustedRight,
+			trustedBottom, dm, width, height, l, t, r, b))
+			return;
+		if (l == 0 && t == 0 && r == width && b == height)
+			return;
+		scratch = *frameParams.peak_detect_params;
+		scratch.analysis_crop.x0 = static_cast<float>(l) / static_cast<float>(width);
+		scratch.analysis_crop.y0 = static_cast<float>(t) / static_cast<float>(height);
+		scratch.analysis_crop.x1 = static_cast<float>(r) / static_cast<float>(width);
+		scratch.analysis_crop.y1 = static_cast<float>(b) / static_cast<float>(height);
+		frameParams.peak_detect_params = &scratch;
+	}
+
+	// T2.4: clean DV fidelity state relatch on mid-stream VpDvResync FULL / output-settings transitions.
+	void OnDvResyncRelatch(FrameState& st, ColorMapSwitchState& sw, pl_renderer processingRenderer)
+	{
+		st.authoritativeDvL1 = false;
+		st.lastFrameSceneRefresh = false;
+		st.hasSceneRefreshSequence = false;
+		st.lastSceneRefreshSequence = 0;
+		ResetColorMapSwitch(sw);
+		if (processingRenderer)
+			pl_renderer_flush_cache(processingRenderer);
+	}
 }
