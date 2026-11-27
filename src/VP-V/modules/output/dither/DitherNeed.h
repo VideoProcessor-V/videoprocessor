@@ -474,10 +474,10 @@ namespace DitherNeed
 		using namespace VpSkeleton;
 		using namespace VpIndicator;
 		const RegionEvidence::Cost c = RegionEvidence::CostAt(frame);
-		ProductDecl d = detail::Make(static_cast<ProductId>(decls.size()), kTokenDitherNeed, "dither need map",
+		ProductDecl d = VpSkeleton::detail::Make(static_cast<ProductId>(decls.size()), kTokenDitherNeed, "dither need map",
 			Backend::GpuCompute, 1, Tier::T1, Bit(kFull) | Bit(kContinuity), Bit(kSettingsOutput));
-		detail::AddInput(d, grainSplitId, 0);
-		detail::AddInput(d, blockStatsId, 0);
+		VpSkeleton::detail::AddInput(d, grainSplitId, 0);
+		VpSkeleton::detail::AddInput(d, blockStatsId, 0);
 		d.size.fixedBytes = static_cast<uint32_t>(c.blocks * 16 * 2);
 		d.missingInputForm = true;
 		d.refRenderMs = 0.05f;   // estimate: one tiny pass over the block grid
