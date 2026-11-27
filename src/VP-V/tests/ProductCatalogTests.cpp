@@ -739,8 +739,9 @@ namespace ProductCatalogTestsNs
 			}
 			Assert::AreEqual(size_t(0), reserved, L"P10c now has a live GPU owner fill (15b A1); no product carries FlagKind::Reserved");
 
-			// 2. The P2 / P2m / P3 declarations of P1 are KEPT (graph order unchanged), flagged rather than deleted.
-			for (ProductId p : { kP2VectorPair, kP2mMatcherPair, kP3AnalysisField }) {
+			// 2. The P2m / P3 declarations of P1 are KEPT (graph order unchanged), flagged rather than deleted;
+			// WAIVER-W4-4-CATALOG-TESTS (15b A6): P2 (kP2VectorPair) now consumes P1 through the P1 owner (lane/P1EngineHalf), so its NotYetConsumed flag is removed.
+			for (ProductId p : { kP2mMatcherPair, kP3AnalysisField }) {
 				bool flagged = false;
 				for (const ProductFlag& f : ProductFlags())
 					flagged = flagged || (f.product == p && f.input == kP1HalfLuma && f.kind == FlagKind::NotYetConsumed);
@@ -750,6 +751,12 @@ namespace ProductCatalogTestsNs
 					declaresP1 = declaresP1 || d.inputs[i].product == kP1HalfLuma;
 				Assert::IsTrue(declaresP1, L"the P1 declaration is kept");
 				Assert::IsTrue(flagged, L"and carries the not-yet-consumed (C9) flag");
+			}
+			{
+				bool p2Flagged = false;
+				for (const ProductFlag& f : ProductFlags())
+					p2Flagged = p2Flagged || (f.product == kP2VectorPair && f.input == kP1HalfLuma && f.kind == FlagKind::NotYetConsumed);
+				Assert::IsFalse(p2Flagged, L"15b A6: P2 reads P1 through the P1 owner (no NotYetConsumed flag)");
 			}
 			// BBP-B (L-B4): the matcher reads the P1 matcher pyramid variant; P3's flag names only what still builds its own.
 			for (const ProductFlag& f : ProductFlags())
@@ -816,25 +823,27 @@ namespace ProductCatalogTestsNs
 					++dpTr;
 			// WAIVER-15C-C3B-P11-TESTS: DP/TR P11 NotRead flags removed (5 -> 3: DP P10, DP P4, TR P10).
 			// WAIVER-W23-O7-DP-ROW0: DP Row 0 P4 migrated from NotRead (D10) to ViewIsActual (D8) (3 -> 2: DP P10, TR P10).
-			Assert::AreEqual(size_t(2), dpTr, L"DP: P10 not read today (P4 view via U7, P11 live); TR: P10 not read today (P4 view via U7, P11 live)");
+			// WAIVER-W4-4-CATALOG-TESTS (15c C7 / 15d J4): stale DP/TR P10 declarations and NotRead flags removed (2 -> 0).
+			Assert::AreEqual(size_t(0), dpTr, L"DP/TR have no NotRead flags left (read P11, kBandMemo, and P4 view via U7)");
 			// WAIVER-B3Z-02 (coordinator approved 2026-11-12): NotRead = DP / TR 6 + producer P1 + matcher P1, P4 + identification P4 = 10.
 			// WAIVER-15C-ROWS (gate-15c-X8-rows0-1-P4): TR P4 NotRead -> ViewIsActual, so DP / TR 5 + the four F1 rows = 9.
 			// WAIVER-15D-P16: + the debander TD read path's coding_evidence (row 23; P16 now has a producer) = 10.
 			// WAIVER-15C-C3B-P11-TESTS: DP/TR P11 live reads remove 2 NotRead flags (10 -> 8).
 			// WAIVER-W23-O7-DP-ROW0: DP Row 0 P4 NotRead -> ViewIsActual (8 -> 7).
-			Assert::AreEqual(size_t(7), cNotRead, L"DP / TR's two P10 + the F1 rows (782 P1, 781 P1 / P4, 776 P4) + debander P16");
+			// WAIVER-W4-4-CATALOG-TESTS: DP/TR P10 (-2), producer P1 15b A6 (-1), identity P4 O#5 M5 NotRead->ViewIsActual (-1) (7 -> 3).
+			Assert::AreEqual(size_t(3), cNotRead, L"matcher P1 / P4 + debander P16");
 			{
 				const ConsumerFlag* deb = ConsumerFlagOf(uint16_t(kCatalogConsumerIdBase + 23), kCodingEvidence);
 				Assert::IsTrue(deb && deb->kind == FlagKind::NotRead && std::string(deb->item) == "TD", L"row 23 P16: not read today, item TD");
 			}
 			const uint16_t idProducer = uint16_t(kCatalogConsumerIdBase + 14), idMatcher = uint16_t(kCatalogConsumerIdBase + 13),
 				idIdentity = uint16_t(kCatalogConsumerIdBase + 8);
-			for (const ProductId p : { kP1HalfLuma })
-				Assert::IsTrue(ConsumerFlagOf(idProducer, p) && ConsumerFlagOf(idProducer, p)->kind == FlagKind::NotRead, L"782 P1 not read");
+			Assert::IsNull(ConsumerFlagOf(idProducer, kP1HalfLuma), L"782 P1 now reads through P1 owner (15b A6)");
 			for (const ProductId p : { kP1HalfLuma, kP4SourceStats })
 				Assert::IsTrue(ConsumerFlagOf(idMatcher, p) && ConsumerFlagOf(idMatcher, p)->kind == FlagKind::NotRead, L"781 P1 / P4 not read");
-			Assert::IsTrue(ConsumerFlagOf(idIdentity, kP4SourceStats) && ConsumerFlagOf(idIdentity, kP4SourceStats)->kind == FlagKind::NotRead);
-			Assert::AreEqual(std::string("D6-D8"), std::string(ConsumerFlagOf(idIdentity, kP4SourceStats)->item), L"776 P4: register item D6-D8");
+			Assert::IsTrue(ConsumerFlagOf(idIdentity, kP4SourceStats) && ConsumerFlagOf(idIdentity, kP4SourceStats)->kind == FlagKind::ViewIsActual,
+				L"776 P4: view via SourceResolutionMonitor -> SourceIdPipeline.h (O#5 M5)");
+			Assert::AreEqual(std::string("D8"), std::string(ConsumerFlagOf(idIdentity, kP4SourceStats)->item), L"776 P4: register item D8");
 			Assert::AreEqual(std::string("D8"), std::string(ConsumerFlagOf(idMatcher, kP4SourceStats)->item), L"781 P4: register item D8");
 			Assert::IsTrue(ConsumerFlagOf(idIdentity, kP5MonitorTiles) && ConsumerFlagOf(idIdentity, kP5MonitorTiles)->kind == FlagKind::ViewIsActual);
 			// WAIVER-15C-ROWS / WAIVER-W23-O7-DP-ROW0: both DP P4 and TR P4 are scene-group views (D8, SceneRestart.h SceneRestartOf).
@@ -859,22 +868,20 @@ namespace ProductCatalogTestsNs
 			Assert::AreEqual(std::string("C9b"), std::string(ConsumerFlagOf(idDeband, kP3AnalysisField)->item), L"deband P3: register item C9b");
 			Assert::IsTrue(std::string(ConsumerFlagOf(idDeband, kP3AnalysisField)->note).find("repair/deband/VpDebander.cpp") != std::string::npos,
 				L"deband P3: the note names the file the N1 view rule checks");
-			// The exact P3 set: 4 synthesis consumers + DP, TR, adaptive downscale read the live matcher field at render (external view);
-			// the camera fit reads P3 through SeedFieldOf (view); identification reads P5 through the tap (view). 10 + 7 + 2 = 19.
-			// WAIVER-15C-ROWS: + TR P4 (view, scene group) + CfL P13 (view, source pl_frame): NotRead 9 + external 7 + views 4 = 20.
-			// WAIVER-15C-ROWS (row 2 P3 r2): + deband P3 (view, live matcher field): NotRead 9 + external 7 + views 5 = 21.
-			// WAIVER-15D-P16: + debander P16 NotRead: NotRead 10 + external 7 + views 5 = 22.
-			// WAIVER-15C-C3B-P11-TESTS: DP/TR P11 live reads remove 2 NotRead flags: NotRead 8 + external 7 + views 5 = 20.
-			// WAIVER-W23-O7-DP-ROW0: DP Row 0 P4 NotRead -> ViewIsActual: NotRead 7 + external 7 + views 6 = 20.
+			// WAIVER-W4-4-CATALOG-TESTS (15d J4): interpolator (row 9) and sigma-delta (row 4) P3 declared reads carry ViewIsActual naming their reader files.
+			const uint16_t idInterp = uint16_t(kCatalogConsumerIdBase + 9), idSigma = uint16_t(kCatalogConsumerIdBase + 4);
+			Assert::IsTrue(ConsumerFlagOf(idInterp, kP3AnalysisField) && ConsumerFlagOf(idInterp, kP3AnalysisField)->kind == FlagKind::ViewIsActual, L"interp P3: view");
+			Assert::IsTrue(ConsumerFlagOf(idSigma, kP3AnalysisField) && ConsumerFlagOf(idSigma, kP3AnalysisField)->kind == FlagKind::ViewIsActual, L"sigma-delta P3: view");
+			// WAIVER-W4-4-CATALOG-TESTS: NotRead 3 + external 7 + views 9 = 19.
 			Assert::IsNull(ConsumerFlagOf(idDp, kP11RegionBlockStats), L"DP P11 is read live (no NotRead flag)");
 			Assert::IsNull(ConsumerFlagOf(idTr, kP11RegionBlockStats), L"TR P11 is read live (no NotRead flag)");
 			Assert::AreEqual(size_t(7), cExt, L"synthesis x4 + DP + TR + adaptive downscale: P3 read at render");
-			Assert::AreEqual(size_t(6), cViews, L"camera fit: P3 via SeedFieldOf; identification: P5 via the tap; DP & TR: P4 via the scene group; CfL: P13 via the source pl_frame; deband: P3 via Params.field");   // WAIVER-B3Z-02 (coordinator approved 2026-11-12); WAIVER-15C-ROWS; WAIVER-W23-O7-DP-ROW0
-			Assert::AreEqual(size_t(20), ConsumerFlags().size());   // WAIVER-B3Z-02; WAIVER-15C-ROWS; WAIVER-15D-P16; WAIVER-15C-C3B-P11-TESTS: -2 (DP/TR P11 live)
+			Assert::AreEqual(size_t(9), cViews, L"camera fit P3 + identity P5/P4 + DP/TR P4 + CfL P13 + deband/interp/sigma-delta P3");
+			Assert::AreEqual(size_t(19), ConsumerFlags().size());
 			for (const ConsumerFlag& f : ConsumerFlags())
-				if (f.kind != FlagKind::NotRead && !(f.consumerId == idIdentity && f.input == kP5MonitorTiles)
+				if (f.kind != FlagKind::NotRead && !(f.consumerId == idIdentity && (f.input == kP5MonitorTiles || f.input == kP4SourceStats))
 					&& !((f.consumerId == idDp || f.consumerId == idTr) && f.input == kP4SourceStats) && !(f.consumerId == idCfl && f.input == kP13SourceRing))
-					Assert::IsTrue(f.input == kP3AnalysisField, L"the view / external-view consumer flags are the P3 render-time reads (and 776 P5, DP/TR P4, CfL P13)");
+					Assert::IsTrue(f.input == kP3AnalysisField, L"the view / external-view consumer flags are the P3 render-time reads (and 776 P5/P4, DP/TR P4, CfL P13)");
 
 			// 4b. AUDIT-R2 F1 rule: a read of a product without a producer is never actual, and an unwired row reads nothing.
 			const Registry regF1 = SkeletonProducts();
