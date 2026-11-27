@@ -435,12 +435,14 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			m_dispatch = pl_dispatch_create(gpu->log, gpu);
 			if (!m_dispatch)
 			{
+				m_hasKey = false;
 				RecordFallback("CAM16 3D LUT fallback: pl_dispatch_create failed");
 				return nullptr;
 			}
 		}
 		if (!EnsureLut3dTexture(gpu, m_bake) || !EnsureLut3dTexture(gpu, m_lut))
 		{
+			m_hasKey = false;
 			RecordFallback("CAM16 3D LUT fallback: rgba32f 3D storage texture unavailable");
 			return nullptr;
 		}
@@ -472,6 +474,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 
 		if (!DispatchBakePass(m_dispatch, "VideoProcessor CAM16 3D LUT bake", kPass1Header, kBakePass1Body, &d1, 1, vars, nvars))
 		{
+			m_hasKey = false;
 			RecordFallback("CAM16 3D LUT fallback: bake pass 1 failed");
 			return nullptr;
 		}
@@ -489,6 +492,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 
 		if (!DispatchBakePass(m_dispatch, "VideoProcessor CAM16 3D LUT certify", kPass2Header, kBakePass2Body, d2, 2, vars, nvars))
 		{
+			m_hasKey = false;
 			RecordFallback("CAM16 3D LUT fallback: certification pass 2 failed");
 			return nullptr;
 		}

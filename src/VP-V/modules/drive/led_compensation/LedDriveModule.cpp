@@ -6,6 +6,7 @@
 #include <DebugLog.h>
 
 #include <VP-V/core/Products.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>   // Demand(); not SkeletonAccess.h (hub header: no libplacebo in Lib)
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 
@@ -318,6 +319,32 @@ namespace LedDrive
 	{
 		std::lock_guard<std::mutex> guard(sceneReaderMutex);
 		return sceneReader_;
+	}
+
+	bool LedDriveModule::ReadP11Blocks(uint64_t sourceSequence, P11BlockStats& out,
+		std::vector<float>& scratchMean, std::vector<float>& scratchMax, std::vector<float>& scratchCov) const
+	{
+		if (sourceSequence == 0u || out.frameW <= 0 || out.frameH <= 0)
+			return false;
+		int gridW = 0, gridH = 0, blockSize = 16;
+		if (!VpSkeleton::SceneRecordReader::AcquireP11BlockMeans(
+			sourceSequence, out.frameW, out.frameH, scratchMean, scratchMax, scratchCov, gridW, gridH, blockSize))
+			return false;
+		out.blockMeanY = scratchMean.empty() ? nullptr : scratchMean.data();
+		out.blockMaxY = scratchMax.empty() ? nullptr : scratchMax.data();
+		out.blockCoverage = scratchCov.empty() ? nullptr : scratchCov.data();
+		out.gridW = gridW;
+		out.gridH = gridH;
+		out.blockSize = blockSize;
+		out.fullRange = false;   // RegionEvidence kMeanY is always 10-bit studio codes (64..940)
+		return out.blockMeanY != nullptr && out.gridW > 0 && out.gridH > 0;
+	}
+
+	bool LedDriveModule::ReadPanSpeed(uint64_t sourceSequence, float& panSpeedPxPerFrame, int& frameWidth) const
+	{
+		if (sourceSequence == 0u)
+			return false;
+		return VpSkeleton::SceneRecordReader::AcquireCameraPan(sourceSequence, panSpeedPxPerFrame, frameWidth);
 	}
 
 	void LedDriveModule::SetCompensationAvailable(bool available, const std::string& reason)
@@ -878,8 +905,19 @@ namespace LedDrive
 		if (started && !stopping)
 			DeclareSceneDemand();
 		statsBuilder.SetSceneReader(SceneReader());   // applied before every Build (Reconfigure re-creates the builder)
-		const FrameStats stats = statsBuilder.Build(raw, NowMs(), sourceFps > 0.0 ? 1000.0 / sourceFps : 0.0, sequence);   // unmeasured: the 24p values
+		FrameStats stats = statsBuilder.Build(raw, NowMs(), sourceFps > 0.0 ? 1000.0 / sourceFps : 0.0, sequence);   // unmeasured: the 24p values
 		if (stats.blocks == 0) return;
+		if (sequence != 0)
+		{
+			float panSpeed = 0.0f;
+			int panWidth = 0;
+			if (ReadPanSpeed(sequence, panSpeed, panWidth) && std::isfinite(panSpeed) && panSpeed >= 0.0f)
+			{
+				stats.panSpeedPxPerFrame = panSpeed;
+				stats.panFrameWidth = panWidth;
+				stats.panValid = true;
+			}
+		}
 		UpdateCutJudgeFallbackLocked(stats.sceneKnown, stats.sceneWhy);
 		latest = stats;
 		haveStats = true;

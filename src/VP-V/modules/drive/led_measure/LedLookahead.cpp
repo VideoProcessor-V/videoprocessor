@@ -412,6 +412,8 @@ namespace LedDrive
 		bool measuredFromP11 = false;
 		std::string p11Fallback;
 		P11BlockStats p11;
+		p11.frameW = luma.width;
+		p11.frameH = luma.height;
 		if (module.ReadP11Blocks(sourceSequence, p11, p11MeanScratch, p11MaxScratch, p11CovScratch))
 			measuredFromP11 = MeasureFromP11Blocks(p11, activePicture, boosted, raw, module.SourceRange(), &options, &p11Fallback);
 		else

@@ -62,8 +62,30 @@
 //!MAXIMUM 1.0
 1.0
 
+//!PARAM p10g_use_tex
+//!DESC 1 = sample per-block P10G_TEX grain level (N_b in .x); 0 = scalar grain_gate only
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
+//!PARAM p10g_scale
+//!DESC 2^(10 - sourceBits) mapping sqrt(N_b) from source codes to 10-bit codes
+//!TYPE DYNAMIC float
+//!MINIMUM 0.01
+//!MAXIMUM 16.0
+1.0
+
+//!TEXTURE P10G_TEX
+//!SIZE 1 1
+//!FORMAT rgba32f
+//!FILTER NEAREST
+//!BORDER CLAMP
+00000000000000000000000000000000
+
 //!HOOK PREOUTPUT
 //!BIND HOOKED
+//!BIND P10G_TEX
 //!DESC VideoProcessor SDR tone shape
 
 vec3 to_linear(vec3 v)
@@ -119,7 +141,25 @@ vec4 hook()
             float Y_shaped = dot(shaped, lumaW);
             float detail_Y = Y - Y_blur;
             float slope_Y = dot(slope, lumaW);
-            float gain = (Y_shaped > 1e-6) ? max(0.0, (Y_shaped + recovery * grain_gate * (1.0 - slope_Y) * (1.0 - headroom) * detail_Y) / Y_shaped) : 1.0;
+            float eff_grain_gate = grain_gate;
+            if (p10g_use_tex > 0.5)
+            {
+                vec2 p10g_sz = vec2(textureSize(P10G_TEX, 0));
+                vec2 p10g_u = HOOKED_pos * p10g_sz - vec2(0.5);
+                vec2 p10g_f0 = floor(p10g_u);
+                vec2 p10g_fr = p10g_u - p10g_f0;
+                ivec2 p10g_max = max(ivec2(p10g_sz) - ivec2(1), ivec2(0));
+                ivec2 i0 = clamp(ivec2(p10g_f0), ivec2(0), p10g_max);
+                ivec2 i1 = clamp(ivec2(p10g_f0) + ivec2(1), ivec2(0), p10g_max);
+                float n00 = max(texelFetch(P10G_TEX, ivec2(i0.x, i0.y), 0).x, 0.0);
+                float n10 = max(texelFetch(P10G_TEX, ivec2(i1.x, i0.y), 0).x, 0.0);
+                float n01 = max(texelFetch(P10G_TEX, ivec2(i0.x, i1.y), 0).x, 0.0);
+                float n11 = max(texelFetch(P10G_TEX, ivec2(i1.x, i1.y), 0).x, 0.0);
+                float nb = mix(mix(n00, n10, p10g_fr.x), mix(n01, n11, p10g_fr.x), p10g_fr.y);
+                float sigma10 = sqrt(nb) * p10g_scale;
+                eff_grain_gate *= 1.0 - smoothstep(0.5, 2.5, sigma10);
+            }
+            float gain = (Y_shaped > 1e-6) ? max(0.0, (Y_shaped + recovery * eff_grain_gate * (1.0 - slope_Y) * (1.0 - headroom) * detail_Y) / Y_shaped) : 1.0;
             // Scale positive channels proportionally (preserving exact R:G:B chromaticity and keeping BTB untouched).
             shaped = mix(shaped, shaped * gain, vec3(greaterThanEqual(color.rgb, vec3(0.0))));
         }

@@ -5,6 +5,7 @@
 #include <VP-V/modules/colour/appearance/Cam16LutCache.h>
 #include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
 #include <VP-V/modules/repair/grain_split/P10gCpu.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
@@ -41,50 +42,68 @@ namespace OutputSegments
 	{
 	}
 
-	double OutputColourSegment::ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, std::string& fallbackNote)
+	void OutputColourSegment::ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, ToneShapeParams& tone)
 	{
-		fallbackNote.clear();
+		tone.grainGate = 1.0;
+		tone.p10gScale = 1.0;
+		tone.p10gTex = nullptr;
+		tone.p10gKeepAlive.reset();
+		tone.grainGateFallback.clear();
 		if (host == nullptr || sourceSequence == 0u)
 		{
-			fallbackNote = "P10g absent (no host/seq; grain_gate = 1.0)";
-			return 1.0;
+			tone.grainGateFallback = "P10g absent (no host/seq; grain_gate = 1.0)";
+			return;
 		}
 		Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, sourceSequence);
 		if (!fm.memo)
 		{
-			fallbackNote = "P10g absent (no skeleton memo; grain_gate = 1.0)";
-			return 1.0;
+			tone.grainGateFallback = "P10g absent (no skeleton memo; grain_gate = 1.0)";
+			return;
 		}
-		const VpSkeleton::AcquireResult res = fm.memo->Acquire(
+		// W4-T3C-FIX (B-2): primary production owner fill of kP10gGrainLevel is AcquireForm::Gpu (GrainLevelGpu.h).
+		// Bind the rgba32f block texture directly on GPU (spatially adaptive per 16-px block, zero GPU readback).
+		const VpSkeleton::AcquireResult gpuRes = fm.memo->Acquire(
+			VpSkeleton::kP10gGrainLevel, sourceSequence, VpSkeleton::AcquireForm::Gpu);
+		if (gpuRes.Ok() && gpuRes.gpu.resource != nullptr)
+		{
+			const GrainSplit::LevelGpu::P10gFacts* facts = GrainSplit::LevelGpu::FactsOf(gpuRes);
+			const int bits = (facts != nullptr && facts->sourceBits > 0)
+				? facts->sourceBits : (colorDepth > 0 ? colorDepth : 10);
+			const int clampedBits = (std::min)((std::max)(bits, 1), 16);
+			tone.p10gTex = static_cast<pl_tex>(gpuRes.gpu.resource);
+			tone.p10gKeepAlive = gpuRes.gpu.keepAlive;
+			tone.p10gScale = std::ldexp(1.0, 10 - clampedBits);
+			return;
+		}
+		// Secondary fallback: CPU kP10gGrainLevel (if a test/caller registered a CPU fill).
+		const VpSkeleton::AcquireResult cpuRes = fm.memo->Acquire(
 			VpSkeleton::kP10gGrainLevel, sourceSequence, VpSkeleton::AcquireForm::Cpu);
 		const size_t kBlockBytes = sizeof(GrainSplit::LevelCpu::BlockLevel);
-		if (!res.Ok() || res.cpu == nullptr || res.cpuBytes < kBlockBytes || (res.cpuBytes % kBlockBytes) != 0)
+		if (cpuRes.Ok() && cpuRes.cpu != nullptr && cpuRes.cpuBytes >= kBlockBytes && (cpuRes.cpuBytes % kBlockBytes) == 0)
 		{
-			const std::string detail = fm.memo->LastCause(VpSkeleton::kP10gGrainLevel);
-			fallbackNote = std::string("P10g unavailable (") + VpSkeleton::Token(res.cause)
-				+ (detail.empty() ? "" : ": " + detail) + "; grain_gate = 1.0)";
-			return 1.0;
-		}
-		const size_t nBlocks = res.cpuBytes / kBlockBytes;
-		double sumNb = 0.0;
-		size_t valid = 0;
-		for (size_t i = 0; i < nBlocks; ++i)
-		{
-			float nb = 0.0f;
-			std::memcpy(&nb, res.cpu + i * kBlockBytes, sizeof(nb));
-			if (std::isfinite(nb) && nb >= 0.0f)
+			const size_t nBlocks = cpuRes.cpuBytes / kBlockBytes;
+			double sumNb = 0.0;
+			size_t valid = 0;
+			for (size_t i = 0; i < nBlocks; ++i)
 			{
-				sumNb += static_cast<double>(nb);
-				++valid;
+				float nb = 0.0f;
+				std::memcpy(&nb, cpuRes.cpu + i * kBlockBytes, sizeof(nb));
+				if (std::isfinite(nb) && nb >= 0.0f)
+				{
+					sumNb += static_cast<double>(nb);
+					++valid;
+				}
+			}
+			if (valid > 0)
+			{
+				const double sigmaCodes = std::sqrt(sumNb / static_cast<double>(valid));
+				tone.grainGate = SdrToneShape::GrainGate(sigmaCodes, colorDepth > 0 ? colorDepth : 10);
+				return;
 			}
 		}
-		if (valid == 0)
-		{
-			fallbackNote = "P10g empty/non-finite (grain_gate = 1.0)";
-			return 1.0;
-		}
-		const double sigmaCodes = std::sqrt(sumNb / static_cast<double>(valid));
-		return SdrToneShape::GrainGate(sigmaCodes, colorDepth > 0 ? colorDepth : 10);
+		const std::string detail = fm.memo->LastCause(VpSkeleton::kP10gGrainLevel);
+		tone.grainGateFallback = std::string("P10g unavailable (") + VpSkeleton::Token(gpuRes.cause)
+			+ (detail.empty() ? "" : ": " + detail) + "; grain_gate = 1.0)";
 	}
 
 	ColourCounts OutputColourSegment::Collect(const ColourFrame& f, const PipelineSlots::Registry& registry,
@@ -93,6 +112,7 @@ namespace OutputSegments
 		ColourCounts counts;
 		members.clear();
 		memberSlots.clear();
+		toneP10gKeepAlive.reset();
 		auto note = [this, &hooks](size_t start, Id slot)
 		{
 			for (size_t i = start; i < hooks.size(); ++i)
@@ -102,7 +122,7 @@ namespace OutputSegments
 			}
 		};
 
-		// colour.sdr_tone_shape (delta 13).
+		// colour.sdr_tone_shape (delta 13 + W4-6.7/B-2 live P10g GPU texture bind).
 		auto toneStage = [&]()
 		{
 			if (f.toneShape)
@@ -110,6 +130,8 @@ namespace OutputSegments
 				const size_t start = hooks.size();
 				toneShape.Collect(false, hooks);
 				tag(start, Id::ColourSdrToneShape);
+				std::string effectiveFallback = f.tone.grainGateFallback;
+				bool anyBound = false;
 				for (size_t i = start; i < hooks.size(); ++i)
 				{
 					SetHookParameter(hooks[i], "headroom", f.tone.headroom);
@@ -118,6 +140,29 @@ namespace OutputSegments
 					SetHookParameter(hooks[i], "eotf", f.tone.eotf);
 					SetHookParameter(hooks[i], "recovery", f.tone.recovery);
 					SetHookParameter(hooks[i], "grain_gate", f.tone.grainGate);
+					bool bound = false;
+					if (f.tone.p10gTex != nullptr)
+					{
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+						bound = pl_mpv_user_shader_set_texture(hooks[i], "P10G_TEX", f.tone.p10gTex);
+						if (!bound && effectiveFallback.empty())
+							effectiveFallback = "P10g GPU bind refused (grain_gate = 1.0)";
+#else
+						if (effectiveFallback.empty())
+							effectiveFallback = "P10g GPU bind unavailable (PL_VP_MPV_USER_SHADER_SET_TEXTURE missing; grain_gate = 1.0)";
+#endif
+					}
+					anyBound = anyBound || bound;
+					SetHookParameter(hooks[i], "p10g_use_tex", bound ? 1.0 : 0.0);
+					SetHookParameter(hooks[i], "p10g_scale", bound ? f.tone.p10gScale : 1.0);
+				}
+				if (anyBound)
+					toneP10gKeepAlive = f.tone.p10gKeepAlive;
+				if (f.tone.strength > 0.0 && f.tone.recovery > 0.0 && effectiveFallback != lastToneGrainFallback)
+				{
+					lastToneGrainFallback = effectiveFallback;
+					if (!effectiveFallback.empty())
+						DebugLog::Log("SDR tone shape: %s", effectiveFallback.c_str());
 				}
 				counts.toneShape = hooks.size() - start;
 				note(start, Id::ColourSdrToneShape);
@@ -156,7 +201,7 @@ namespace OutputSegments
 				{
 					if (lutTex != nullptr)
 						lutBound = f.appearanceLut->BindToHook(hooks[i], lutTex);
-					else
+					else if (f.appearanceLut->LastFallbackReason().empty())
 						f.appearanceLut->RecordFallback("CAM16 3D LUT texture unavailable; using analytic path");
 				}
 				SetHookParameter(hooks[i], "apx_use_lut", lutBound ? 1.0 : 0.0);

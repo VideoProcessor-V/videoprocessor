@@ -102,6 +102,9 @@ namespace LedDrive
 		// of the skeleton's scene product). Tests inject one here (per module, never a global). Any thread.
 		void SetSceneReaderForTesting(SceneCutFn reader);
 		SceneCutFn SceneReader() const override;
+		// W4-T3C-FIX (B-1): live skeleton P11 block-mean lookahead and P9/P7 camera pan-speed readers.
+		bool ReadP11Blocks(uint64_t sourceSequence, P11BlockStats& out, std::vector<float>& scratchMean, std::vector<float>& scratchMax, std::vector<float>& scratchCov) const override;
+		bool ReadPanSpeed(uint64_t sourceSequence, float& panSpeedPxPerFrame, int& frameWidth) const override;
 		// Hunt 3 (LED2): a new stream starts on this module (a hold-over drive
 		// adopted by the next file, whose source sequence restarts): the
 		// predictions by sequence are dropped and the look-ahead observer
