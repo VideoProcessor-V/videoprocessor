@@ -142,6 +142,29 @@ namespace VpDiagnostics
 		std::free(v);
 	}
 
+	// Stage B Y#2: holds the optional VP_TEST_ADAPTER COM reference across pl_d3d11_create.
+	struct DeviceParamsAdapterGuard
+	{
+		IDXGIAdapter1* adapter = nullptr;
+		DeviceParamsAdapterGuard() = default;
+		~DeviceParamsAdapterGuard() { if (adapter) adapter->Release(); }
+		DeviceParamsAdapterGuard(const DeviceParamsAdapterGuard&) = delete;
+		DeviceParamsAdapterGuard& operator=(const DeviceParamsAdapterGuard&) = delete;
+		DeviceParamsAdapterGuard(DeviceParamsAdapterGuard&& o) noexcept : adapter(o.adapter) { o.adapter = nullptr; }
+	};
+
+	template <class DeviceParams>
+	inline DeviceParamsAdapterGuard ApplyDeviceParamsFromEnvironment(DeviceParams& deviceParams)
+	{
+		DeviceParamsAdapterGuard guard;
+		TestAdapterFromEnvironment(&guard.adapter);
+		if (guard.adapter)
+			deviceParams.adapter = guard.adapter;
+		if (D3D11DebugFromEnvironment())
+			deviceParams.debug = true;
+		return guard;
+	}
+
 	// ---- 2. Capture requested -------------------------------------------------------------------
 
 	// VP's fields inside the rendered-output capture sidecar's "dolby_vision" object, after

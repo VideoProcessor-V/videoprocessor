@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// S0: the one adapter from the R12 AfterPresent payloads to the pure SlotBudgetFeed's SlotPresentFacts. Option B (lead 8, zero Bill lines): the
-// AfterPresent payload carries no render ms and no rates, so the module hands in its own render ms (module clock, biased high = conservative budget)
-// and the lane's period (the nominal rate); the measured source rate is cached from the Entrance fan-out (SlotBudgetFeed::NoteCaptureRate).
-// Option C (a host seam with the real renderMs) is the later registered upgrade: only the two arguments below change.
+// S0 / S0-HOST-RENDERMS: adapts R12 AfterPresent payloads to SlotBudgetFeed::SlotPresentFacts.
+// Uses host PresentContext::renderMs and FrameContext::captureRateHz when provided (> 0),
+// falling back to moduleRenderMs and the Entrance-cached / nominal rate when absent (unit tests).
 
 #include <vprenderer/RendererExtension.h>
 #include <VP-V/modules/control/skeleton/SlotBudgetFeed.h>
@@ -23,8 +22,8 @@ namespace Vpv
 			f.plain = p.kind == RE::AfterPresentKind::Plain;
 			f.rendered = p.rendered;
 			f.cadenceRepeat = p.cadenceRepeat;
-			f.renderMs = moduleRenderMs;
-			f.captureRateHz = 0.0;   // the feed uses the Entrance-cached measured rate
+			f.renderMs = p.renderMs > 0.0 ? p.renderMs : moduleRenderMs;
+			f.captureRateHz = c.captureRateHz > 0.0 ? c.captureRateHz : 0.0;
 			f.nominalRateHz = lanePeriodMs > 0.0 ? 1000.0 / lanePeriodMs : 0.0;
 			return f;
 		}

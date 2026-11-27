@@ -6,6 +6,8 @@
 // access to LibplaceboVideoRenderer and its Impl without adding per-feature declarations or
 // virtuals to Bill's header. Shared VP-V header (compiled by VpvRenderer.cpp -> 0 TU).
 
+#include <cstdint>
+
 class LibplaceboVideoRenderer;
 
 namespace Vpv
@@ -33,5 +35,13 @@ namespace Vpv
 
 		template<class HostImpl>
 		static bool PresentDejudderExtras(HostImpl& i, const Dejudder::ExtrasFrame& f);
+
+		template<class HostImpl>
+		static void PlanMotionProducer(HostImpl& i);
+
+		template<class HostImpl>
+		static double AfterPresentFor(HostImpl& i, uint64_t sourceSequence, uint64_t frameGeneration,
+			bool rendered, bool submitted, bool cadenceRepeat, bool extrasSpentTime, int64_t swapEndQpc,
+			bool targetTimingKnown, double hostTargetLeadMs, double renderMs, double captureRateHz);
 	};
 }
