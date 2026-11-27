@@ -11,7 +11,12 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/ScratchArena.h>
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
+#include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCfl.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h>
 
@@ -36,6 +41,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -257,14 +263,88 @@ namespace ChromaCflTestsNs
 		std::string status;
 	};
 
+	// W4-3a (15b A2 / G7): skeleton memo harness registering P13 SourcePlanes + GrainSplit::Gpu::VariantOwner
+	// (both kP10GrainSplit and kP10cGrainSplitChroma) so CflModule acquires shared variants without any private Splitter.
+	struct CflMemoRig
+	{
+		Vpv::Skeleton::OwnerGpuDevice device;
+		GrainSplit::Gpu::VariantOwner owner;
+		VpSkeleton::SkeletonMemo memo;
+		CflMemoRig(pl_gpu gpu, int w, int h, int cw, int ch) : device(gpu)
+		{
+			memo.SetHost(this);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuBudget(true, uint64_t(1) << 32);
+			memo.SetGpuDevice(&device);
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== VpSkeleton::SkeletonMemo::Registration::Registered, L"CflMemoRig: P13 registered");
+			Assert::IsTrue(owner.Register(memo, w, h) == VpSkeleton::SkeletonMemo::Registration::Registered,
+				L"CflMemoRig: kP10GrainSplit registered");
+			Assert::IsTrue(owner.RegisterChroma(memo, cw, ch) == VpSkeleton::SkeletonMemo::Registration::Registered,
+				L"CflMemoRig: kP10cGrainSplitChroma registered");
+		}
+		~CflMemoRig()
+		{
+			memo.ReleaseGpuSpots();
+			device.Release();
+			Vpv::Capture::SourcePlanes::Forget(this);
+		}
+		CflMemoRig(const CflMemoRig&) = delete;
+		CflMemoRig& operator=(const CflMemoRig&) = delete;
+
+		void Offer2Plane(uint64_t seq, pl_tex luma, pl_tex chroma, const pl_color_repr* customRepr = nullptr)
+		{
+			Vpv::Capture::SourcePlaneSet set;
+			set.seq = seq;
+			set.planes = 2;
+			set.tex[0] = luma; set.components[0] = 1;
+			set.tex[1] = chroma; set.components[1] = 2;
+			if (customRepr)
+			{
+				set.repr = *customRepr;
+				set.fullRange = customRepr->levels == PL_COLOR_LEVELS_FULL;
+			}
+			else
+			{
+				set.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				set.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				set.repr.bits.sample_depth = 16;
+				set.repr.bits.color_depth = 10;
+				set.repr.bits.bit_shift = 6;
+			}
+			set.origin = "ChromaCflTests 2-plane";
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(this, set), L"CflMemoRig: Offer2Plane");
+		}
+
+		void Offer3Plane(uint64_t seq, pl_tex luma, pl_tex cb, pl_tex cr)
+		{
+			Vpv::Capture::SourcePlaneSet set;
+			set.seq = seq;
+			set.planes = 3;
+			set.tex[0] = luma; set.components[0] = 1;
+			set.tex[1] = cb; set.components[1] = 1;
+			set.tex[2] = cr; set.components[2] = 1;
+			set.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			set.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			set.repr.bits.sample_depth = 16;
+			set.repr.bits.color_depth = 10;
+			set.repr.bits.bit_shift = 6;
+			set.origin = "ChromaCflTests 3-plane";
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(this, set), L"CflMemoRig: Offer3Plane");
+		}
+	};
+
 	// One Apply on a fresh module. threePlane: Cb and Cr as separate planes.
-	// shared: pass the grain.split products computed once outside the module (one producer, many readers).
+	// shared: pass the grain.split products computed once outside the module; when !shared and uncropped, wire CflMemoRig (G7).
 	GpuOut RunGpu(GpuDevice& dev, const Scene& s, double sx, double sy, const ActiveRect& rect, bool threePlane = false, bool guard = true, bool shared = false,
 		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr)
 	{
 		GpuOut o;
 		pl_gpu gpu = dev.Gpu();
 		pl_tex luma = UploadR16(gpu, s.y), chroma = nullptr, cbT = nullptr, crT = nullptr;
+		pl_tex cropL = nullptr, cropCb = nullptr, cropCr = nullptr;
 		pl_frame src;
 		if (threePlane)
 		{
@@ -283,16 +363,48 @@ namespace ChromaCflTestsNs
 		gp.cfl.grainGuard = guard;
 		gp.arena = arena;   // SA7: null = private textures
 		GrainSplit::Gpu::Splitter pL, pB, pR;
-		RegionEvidence::GrainProduct sharedProduct;   // the one grain.split node, GPU form per plane
-		if (shared && !threePlane)
+		RegionEvidence::GrainProduct sharedProduct;
+		std::unique_ptr<CflMemoRig> memoRig;
+		const ActiveRect r = rect.Resolve(s.y.w, s.y.h);
+		const double fx = static_cast<double>(s.y.w) / s.cb.w, fy = static_cast<double>(s.y.h) / s.cb.h;
+		const ChromaUpscale::Rect cRect = ChromaUpscale::ChromaRect(r, fx, fy, s.cb.w, s.cb.h);
+		const bool whole = r.left == 0 && r.top == 0 && r.right == s.y.w && r.bottom == s.y.h;
+		const bool chromaWhole = cRect.x0 == 0 && cRect.y0 == 0 && cRect.x1 == s.cb.w && cRect.y1 == s.cb.h;
+		if (guard)
 		{
-			const double cu = 64.0 / 65535.0, lines = s.y.h, linesC = lines / (static_cast<double>(s.y.h) / s.cb.h);
-			const bool made = pL.Compute(gpu, dev.dispatch, luma, 0, cu, ChromaUpscale::Scale(lines), ChromaUpscale::BlockPx(lines)) &&
-				pB.Compute(gpu, dev.dispatch, chroma, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC)) &&
-				pR.Compute(gpu, dev.dispatch, chroma, 1, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
-			Assert::IsTrue(made, L"the shared products are made");
-			sharedProduct.gpu[0] = &pL.Out(); sharedProduct.gpu[1] = &pB.Out(); sharedProduct.gpu[2] = &pR.Out();
-			gp.grain = RegionEvidence::GrainView(&sharedProduct);
+			const double cu = 64.0 / 65535.0, lines = s.y.h, linesC = lines / fy;
+			if (!whole || !chromaWhole)
+			{
+				// Cropped active picture: lane producer provides pre-cropped GrainProduct (VariantOwner does not serve crop axis).
+				const ChromaUpscale::Rect lr{ r.left, r.top, r.right, r.bottom };
+				cropL = UploadR16(gpu, ChromaUpscale::CropPlane(s.y, lr));
+				cropCb = UploadR16(gpu, ChromaUpscale::CropPlane(s.cb, cRect));
+				cropCr = UploadR16(gpu, ChromaUpscale::CropPlane(s.cr, cRect));
+				const bool made = cropL && cropCb && cropCr &&
+					pL.Compute(gpu, dev.dispatch, cropL, 0, cu, ChromaUpscale::Scale(lines), ChromaUpscale::BlockPx(lines)) &&
+					pB.Compute(gpu, dev.dispatch, cropCb, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC)) &&
+					pR.Compute(gpu, dev.dispatch, cropCr, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
+				Assert::IsTrue(made, L"cropped shared grain products made");
+				sharedProduct.gpu[0] = &pL.Out(); sharedProduct.gpu[1] = &pB.Out(); sharedProduct.gpu[2] = &pR.Out();
+				gp.grain = RegionEvidence::GrainView(&sharedProduct);
+			}
+			else if (shared && !threePlane)
+			{
+				const bool made = pL.Compute(gpu, dev.dispatch, luma, 0, cu, ChromaUpscale::Scale(lines), ChromaUpscale::BlockPx(lines)) &&
+					pB.Compute(gpu, dev.dispatch, chroma, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC)) &&
+					pR.Compute(gpu, dev.dispatch, chroma, 1, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
+				Assert::IsTrue(made, L"the shared products are made");
+				sharedProduct.gpu[0] = &pL.Out(); sharedProduct.gpu[1] = &pB.Out(); sharedProduct.gpu[2] = &pR.Out();
+				gp.grain = RegionEvidence::GrainView(&sharedProduct);
+			}
+			else
+			{
+				memoRig.reset(new CflMemoRig(gpu, s.y.w, s.y.h, s.cb.w, s.cb.h));
+				if (threePlane) memoRig->Offer3Plane(1u, luma, cbT, crT);
+				else memoRig->Offer2Plane(1u, luma, chroma);
+				gp.memo = &memoRig->memo;
+				gp.seq = 1u;
+			}
 		}
 		pl_frame out{};
 		if (arena) arena->BeginFrame();
@@ -327,7 +439,8 @@ namespace ChromaCflTestsNs
 		}
 		module.Release(gpu);
 		pL.Release(gpu); pB.Release(gpu); pR.Release(gpu);
-		for (pl_tex* t : { &luma, &chroma, &cbT, &crT })
+		memoRig.reset();
+		for (pl_tex* t : { &cropCr, &cropCb, &cropL, &luma, &chroma, &cbT, &crT })
 			if (*t) pl_tex_destroy(gpu, t);
 		return o;
 	}
@@ -357,6 +470,8 @@ namespace ChromaCflTestsNs
 		pl_tex luma = UploadR16(gpu, s.y), chroma = UploadRg16(gpu, s.cb, s.cr);
 		const pl_frame src = Frame2(luma, chroma, -0.5, 0.0);
 		ChromaUpscale::Gpu::CflModule module;
+		CflMemoRig memoRig(gpu, s.y.w, s.y.h, s.cb.w, s.cb.h);
+		memoRig.Offer2Plane(7u, luma, chroma);
 		GrainSplit::Gpu::Splitter fl, fb, fr, cl, cb, cr, wl, wb, wr;   // Full, Compact, wrong
 		const double cu = 64.0 / 65535.0, lines = s.y.h, linesC = lines / (static_cast<double>(s.y.h) / s.cb.h);
 		const double sL = ChromaUpscale::Scale(lines), sC = ChromaUpscale::Scale(linesC);
@@ -429,6 +544,8 @@ namespace ChromaCflTestsNs
 			Assert::IsTrue(made, L"the shared products are made");
 			ChromaUpscale::Gpu::Params gp;
 			gp.settings.mode = ChromaUpscale::Mode::Cfl;
+			gp.memo = &memoRig.memo;
+			gp.seq = 7u;
 			if (kind != CflShared::Absent) gp.grain = RegionEvidence::GrainView(&product);
 			if (kind == CflShared::StaleSeq || kind == CflShared::StaleVersion) gp.grainSeq = 7;
 			if (kind == CflShared::Shed) gp.grainShed = true;
@@ -744,24 +861,35 @@ namespace ChromaCflTestsNs
 		pl_gpu gpu = dev.Gpu();
 		pl_tex luma = UploadR32f(gpu, s.y);
 		pl_tex chroma = UploadRg32f(gpu, s.cb, s.cr);
+		pl_tex cropL = nullptr, cropCb = nullptr, cropCr = nullptr;
 		ChromaUpscale::Gpu::CflModule module;
+		GrainSplit::Gpu::Splitter pL, pB, pR;
 		struct FloatCleanup
 		{
 			pl_gpu gpu;
 			ChromaUpscale::Gpu::CflModule* mod;
+			GrainSplit::Gpu::Splitter* sL;
+			GrainSplit::Gpu::Splitter* sB;
+			GrainSplit::Gpu::Splitter* sR;
 			pl_tex* luma;
 			pl_tex* chroma;
-			FloatCleanup(pl_gpu g, ChromaUpscale::Gpu::CflModule* m, pl_tex* l, pl_tex* c)
-				: gpu(g), mod(m), luma(l), chroma(c) {}
+			pl_tex* cL;
+			pl_tex* cB;
+			pl_tex* cR;
+			FloatCleanup(pl_gpu g, ChromaUpscale::Gpu::CflModule* m, GrainSplit::Gpu::Splitter* sl, GrainSplit::Gpu::Splitter* sb,
+				GrainSplit::Gpu::Splitter* sr, pl_tex* l, pl_tex* c, pl_tex* cl, pl_tex* cb, pl_tex* cr)
+				: gpu(g), mod(m), sL(sl), sB(sb), sR(sr), luma(l), chroma(c), cL(cl), cB(cb), cR(cr) {}
 			~FloatCleanup()
 			{
 				if (mod) mod->Release(gpu);
-				if (chroma && *chroma) pl_tex_destroy(gpu, chroma);
-				if (luma && *luma) pl_tex_destroy(gpu, luma);
+				for (GrainSplit::Gpu::Splitter* sp : { sR, sB, sL })
+					if (sp) sp->Release(gpu);
+				for (pl_tex* t : { cR, cB, cL, chroma, luma })
+					if (t && *t) pl_tex_destroy(gpu, t);
 			}
 			FloatCleanup(const FloatCleanup&) = delete;
 			FloatCleanup& operator=(const FloatCleanup&) = delete;
-		} cleanup(gpu, &module, &luma, &chroma);
+		} cleanup(gpu, &module, &pL, &pB, &pR, &luma, &chroma, &cropL, &cropCb, &cropCr);
 
 		if (!luma || !chroma)
 		{
@@ -773,6 +901,28 @@ namespace ChromaCflTestsNs
 		gp.settings.mode = ChromaUpscale::Mode::Cfl;
 		gp.active = rect;
 		gp.cfl.grainGuard = guard;
+		RegionEvidence::GrainProduct sharedProduct;
+		if (guard)
+		{
+			const ActiveRect r = rect.Resolve(s.y.w, s.y.h);
+			const double fx = static_cast<double>(s.y.w) / s.cb.w, fy = static_cast<double>(s.y.h) / s.cb.h;
+			const ChromaUpscale::Rect lr{ r.left, r.top, r.right, r.bottom };
+			const ChromaUpscale::Rect cRect = ChromaUpscale::ChromaRect(r, fx, fy, s.cb.w, s.cb.h);
+			const double cu = 1.0 / kFloat32CodePeak;
+			const double lines = static_cast<double>(s.y.h), linesC = lines / fy;
+			cropL = UploadR32f(gpu, ChromaUpscale::CropPlane(s.y, lr));
+			cropCb = UploadR32f(gpu, ChromaUpscale::CropPlane(s.cb, cRect));
+			cropCr = UploadR32f(gpu, ChromaUpscale::CropPlane(s.cr, cRect));
+			const bool made = cropL && cropCb && cropCr &&
+				pL.Compute(gpu, dev.dispatch, cropL, 0, cu, ChromaUpscale::Scale(lines), ChromaUpscale::BlockPx(lines)) &&
+				pB.Compute(gpu, dev.dispatch, cropCb, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC)) &&
+				pR.Compute(gpu, dev.dispatch, cropCr, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
+			Assert::IsTrue(made, L"float32 shared grain products made");
+			sharedProduct.gpu[0] = &pL.Out();
+			sharedProduct.gpu[1] = &pB.Out();
+			sharedProduct.gpu[2] = &pR.Out();
+			gp.grain = RegionEvidence::GrainView(&sharedProduct);
+		}
 		pl_frame out{};
 		o.ok = module.Apply(gpu, dev.dispatch, src, gp, out);
 		o.error = module.LastError();
@@ -1627,6 +1777,134 @@ namespace VideoProcessorTest
 			Assert::AreEqual(-0.5f, cflHook.valY.f, 1e-6f,
 				L"negative control: originalPathway=false must update chroma_offset_y to -0.5");
 		}
+
+		// W4-3b (D1): CatmullRomWeights and CatmullRomClamped delegate to VpComposed::CubicWeights and
+		// VpComposed::SampleBicubicClamped (WarpSampler.h) with bit-exact parity across interior, border, and
+		// bar-clamped sub-rectangles, while unclamped VpComposed::SampleBicubic rejects border taps.
+		TEST_METHOD(CubicClampVariantMatchesChromaCfl)
+		{
+			const int W = 32, H = 24;
+			Plane p(W, H);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					const bool bar = (x < 4 || x > 27 || y < 3 || y > 19);
+					p.at(x, y) = bar ? 999.0 : (200.0 + 37.0 * std::sin(0.41 * x + 0.19 * y) + 13.0 * std::cos(0.67 * x - 0.53 * y));
+				}
+
+			auto refKeysWeights = [](double t, double w[4]) {
+				const double t2 = t * t, t3 = t2 * t;
+				w[0] = -0.5 * t3 + t2 - 0.5 * t;
+				w[1] = 1.5 * t3 - 2.5 * t2 + 1.0;
+				w[2] = -1.5 * t3 + 2.0 * t2 + 0.5 * t;
+				w[3] = 0.5 * t3 - 0.5 * t2;
+			};
+
+			// 1. Exact weight polynomial + partition-of-unity check across [0, 1].
+			for (int k = 0; k <= 64; ++k)
+			{
+				const double t = static_cast<double>(k) / 64.0;
+				double wCfl[4] = {}, wWarp[4] = {}, wRef[4] = {};
+				ChromaUpscale::CatmullRomWeights(t, wCfl);
+				VpComposed::CubicWeights(t, wWarp);
+				refKeysWeights(t, wRef);
+				for (int i = 0; i < 4; ++i)
+				{
+					Assert::AreEqual(wRef[i], wCfl[i], 0.0, L"D1: CatmullRomWeights must match Keys a=-0.5 polynomial bit-for-bit");
+					Assert::AreEqual(wRef[i], wWarp[i], 0.0, L"D1: VpComposed::CubicWeights must match CatmullRomWeights bit-for-bit");
+				}
+				Assert::AreEqual(1.0, wWarp[0] + wWarp[1] + wWarp[2] + wWarp[3], 1e-15, L"D1: Catmull-Rom partition of unity");
+			}
+
+			// 2. Interior, border, negative/overshoot, and bar-clamped sub-rectangle parity + unclamped negative controls.
+			const double uCoords[] = { -1.25, 0.0, 0.375, 1.0, 4.0, 4.25, 13.625, 26.875, 27.0, 30.5, 31.0, 32.75 };
+			const double vCoords[] = { -0.75, 0.0, 0.625, 1.0, 3.0, 3.5, 11.125, 18.75, 19.0, 22.25, 23.0, 24.5 };
+			int interiorChecked = 0, borderRejected = 0;
+			double worstSubRectVsUnclampedBarBleed = 0.0;
+
+			for (double v : vCoords)
+			{
+				for (double u : uCoords)
+				{
+					// Full-plane clamp [0, W-1] x [0, H-1].
+					const double cflFull = ChromaUpscale::CatmullRomAt(p, u, v);
+					const double warpClampFn = VpComposed::SampleBicubicClamped(p, u, v, 0, W - 1, 0, H - 1);
+					double warpEdgeClamp = 0.0;
+					Assert::IsTrue(VpComposed::SampleBicubic(p, u, v, VpComposed::Edge::Clamp, warpEdgeClamp),
+						L"D1: SampleBicubic(Edge::Clamp) must succeed on every finite coordinate");
+					Assert::AreEqual(cflFull, warpClampFn, 0.0, L"D1: SampleBicubicClamped must match CatmullRomAt bit-for-bit");
+					Assert::AreEqual(cflFull, warpEdgeClamp, 0.0, L"D1: SampleBicubic(Edge::Clamp) must match CatmullRomAt bit-for-bit");
+
+					// Same-input negative control 1: unclamped SampleBicubic (Edge::Reject) matches bit-for-bit on interior
+					// [1, W-2) x [1, H-2) and returns false whenever any 4x4 tap crosses the border.
+					double warpReject = -12345.0;
+					const bool okReject = VpComposed::SampleBicubic(p, u, v, warpReject);
+					const bool allTapsInside = (u >= 1.0 && v >= 1.0 && u < W - 2.0 && v < H - 2.0);
+					Assert::AreEqual(allTapsInside, okReject, L"D1 negative control: SampleBicubic(Edge::Reject) footprint check");
+					if (okReject)
+					{
+						Assert::AreEqual(cflFull, warpReject, 0.0, L"D1: interior SampleBicubic matches clamped bit-for-bit");
+						++interiorChecked;
+					}
+					else
+					{
+						++borderRejected;
+					}
+
+					// Bar-clamped active picture [4, 27] x [3, 19]: zero bleed from 999.0 bar outside the active sub-rect.
+					const double cflBar = ChromaUpscale::CatmullRomClamped(p, u, v, 4, 27, 3, 19);
+					const double warpBar = VpComposed::SampleBicubicClamped(p, u, v, 4, 27, 3, 19);
+					Assert::AreEqual(cflBar, warpBar, 0.0, L"D1: bar-clamped SampleBicubicClamped must match CatmullRomClamped bit-for-bit");
+					Assert::IsTrue(cflBar < 300.0, L"D1: bar-clamped sample must never read 999.0 bar texels");
+					if (u >= 4.0 && u <= 4.5 && v >= 3.0 && v <= 19.0)
+						worstSubRectVsUnclampedBarBleed = (std::max)(worstSubRectVsUnclampedBarBleed, std::fabs(cflFull - cflBar));
+				}
+			}
+			Assert::IsTrue(interiorChecked > 0 && borderRejected > 0, L"D1: both interior and border coordinates exercised");
+			Assert::IsTrue(worstSubRectVsUnclampedBarBleed > 100.0,
+				L"D1 negative control: omitting sub-rect clamp bleeds 999.0 bar by >100 codes near active border");
+			double nanOut = 0.0;
+			Assert::IsFalse(VpComposed::SampleBicubic(p, std::numeric_limits<double>::quiet_NaN(), 5.0, VpComposed::Edge::Clamp, nanOut),
+				L"D1: non-finite coordinates must be rejected even under Edge::Clamp");
+		}
+
+		// W4-3b (D1): direct string-constant pin of VpComposed::CubicGlslClamped() (RenderedWarp rw_cubic GLSL body; zero ifstream).
+		TEST_METHOD(RenderedWarpCubicTextPin)
+		{
+			const std::string pinnedRwCubic = R"GLSL(
+vec4 rw_cubic(vec2 pos)
+{
+    ivec2 size = textureSize(cached, 0);
+    vec2 f = pos - vec2(0.5);
+    vec2 i = floor(f);
+    vec2 t = f - i;
+    vec2 w0 = t * (-0.5 + t * (1.0 - 0.5 * t));
+    vec2 w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
+    vec2 w2 = t * (0.5 + t * (2.0 - 1.5 * t));
+    vec2 w3 = t * t * (-0.5 + 0.5 * t);
+    vec2 wx[4] = vec2[4](vec2(w0.x, 0.0), vec2(w1.x, 0.0), vec2(w2.x, 0.0), vec2(w3.x, 0.0));
+    float ky[4] = float[4](w0.y, w1.y, w2.y, w3.y);
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < 4; y++) {
+        int yy = clamp(int(i.y) + y - 1, 0, size.y - 1);
+        for (int x = 0; x < 4; x++) {
+            int xx = clamp(int(i.x) + x - 1, 0, size.x - 1);
+            sum += wx[x].x * ky[y] * texelFetch(cached, ivec2(xx, yy), 0);
+        }
+    }
+    return sum;
+}
+)GLSL";
+			const std::string actual = VpComposed::CubicGlslClamped();
+			Assert::AreEqual(pinnedRwCubic, actual, L"D1: VpComposed::CubicGlslClamped() must match pinned rw_cubic GLSL character-for-character");
+
+			// Same-input negative control: perturbing a single Keys polynomial coefficient (-2.5 -> -2.0) breaks the pin.
+			std::string mutated = actual;
+			const size_t coeffPos = mutated.find("-2.5");
+			Assert::IsTrue(coeffPos != std::string::npos, L"D1 pin contains -2.5 cubic coefficient");
+			mutated.replace(coeffPos, 4, "-2.0");
+			Assert::AreNotEqual(pinnedRwCubic, mutated, L"D1 negative control: mutated cubic coefficient must fail text pin");
+		}
 	};
 
 	TEST_CLASS(ChromaCflGpuTests)
@@ -1749,22 +2027,22 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(ChromaCflGpuReadsTheSharedGrainSplit)
 		{
-			// One producer, many readers: with the shared grain.split products (luma, Cb, Cr) the module computes no split of
-			// its own and its output is bit-identical to its own-split output.
+			// W4-3a (G7): whether reading pre-fitted shared grain.split products (gp.grain) or acquiring kP10/kP10c variants
+			// from SkeletonMemo (gp.memo), CflModule runs zero private Splitters, reports "ok", and produces bit-identical output.
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			const Scene sc = MakeScene(128, 96, 64, 48, -0.5, 0.0, 31u, 1.5, 2.0);
-			const GpuOut own = RunGpu(dev, sc, -0.5, 0.0, ActiveRect()), shared = RunGpu(dev, sc, -0.5, 0.0, ActiveRect(), false, true, true);
-			Assert::IsTrue(own.ok && shared.ok, Wide(own.error + shared.error).c_str());
-			Assert::AreEqual(std::string("ok; own grain split"), own.status);
+			const GpuOut memoOut = RunGpu(dev, sc, -0.5, 0.0, ActiveRect()), shared = RunGpu(dev, sc, -0.5, 0.0, ActiveRect(), false, true, true);
+			Assert::IsTrue(memoOut.ok && shared.ok, Wide(memoOut.error + shared.error).c_str());
+			Assert::AreEqual(std::string("ok"), memoOut.status);
 			Assert::AreEqual(std::string("ok"), shared.status);
-			Assert::IsTrue(own.cb.v == shared.cb.v && own.cr.v == shared.cr.v, L"bit-identical to the module's own split");
+			Assert::IsTrue(memoOut.cb.v == shared.cb.v && memoOut.cr.v == shared.cr.v, L"memo variant output is bit-identical to pre-fitted shared product");
 		}
 
 		TEST_METHOD(ChromaCflGpuGrainProductAbsentFallsBackVisibly)
 		{
-			// No shared product (no view, or a view of a product with neither form): all three planes use the module's own splits;
-			// status names it, LastGrainStatus is Missing and "grain split (chroma-from-luma)" is engaged.
+			// W4-3a (G7): no shared product -> acquires kP10/kP10c from SkeletonMemo; status is "ok", LastGrainStatus is Missing,
+			// and "grain split (chroma-from-luma)" fallback is visibly engaged.
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			const Scene sc = MakeScene(128, 96, 64, 48, -0.5, 0.0, 31u, 1.5, 2.0);
@@ -1773,15 +2051,14 @@ namespace VideoProcessorTest
 			{
 				Assert::IsTrue(o.grain == GrainSplit::GrainStatus::Missing, L"absent product: Missing");
 				Assert::IsTrue(o.engaged && o.id == "grain split (chroma-from-luma)", L"the fallback is engaged and named");
-				Assert::AreEqual(std::string("ok; own grain split"), o.status);
+				Assert::AreEqual(std::string("ok"), o.status);
 			}
-			Assert::IsTrue(CflWorstDiff(r[0], r[1]) == 0.0, L"the same own-split output");
+			Assert::IsTrue(CflWorstDiff(r[0], r[1]) == 0.0, L"the same memo-variant output");
 		}
 
 		TEST_METHOD(ChromaCflGpuGrainProductMisfitFallsBackAsWrongSize)
 		{
-			// Another block size, code unit or component (or one misfit plane of three) does not fit: WrongSize, engaged, status
-			// "does not fit"; the output equals the own-split output.
+			// W4-3a (G7): misfit shared product -> WrongSize, engaged, status "ok", output equals memo-variant output.
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			const Scene sc = MakeScene(128, 96, 64, 48, -0.5, 0.0, 31u, 1.5, 2.0);
@@ -1791,8 +2068,8 @@ namespace VideoProcessorTest
 			{
 				Assert::IsTrue(r[i].grain == GrainSplit::GrainStatus::WrongSize, L"misfit product: WrongSize");
 				Assert::IsTrue(r[i].engaged, L"the fallback is engaged");
-				Assert::AreEqual(std::string("ok; own grain split (the shared product does not fit)"), r[i].status);
-				Assert::IsTrue(CflWorstDiff(r[0], r[i]) == 0.0, L"a misfit product is not read: the own-split output");
+				Assert::AreEqual(std::string("ok"), r[i].status);
+				Assert::IsTrue(CflWorstDiff(r[0], r[i]) == 0.0, L"a misfit product is not read: memo-variant output");
 			}
 		}
 
@@ -1896,8 +2173,12 @@ namespace VideoProcessorTest
 				pl_tex luma = UploadRaw(gpu, w, h, "r16", yd), chroma = UploadRaw(gpu, cw, ch, "rg16", cd);
 				const pl_frame src = Frame2(luma, chroma, -0.5, 0.0);
 				ChromaUpscale::Gpu::CflModule module;
+				CflMemoRig memoRig(gpu, w, h, cw, ch);
+				memoRig.Offer2Plane(1u, luma, chroma);
 				ChromaUpscale::Gpu::Params gp;
 				gp.settings.mode = ChromaUpscale::Mode::Cfl;
+				gp.memo = &memoRig.memo;
+				gp.seq = 1u;
 				std::vector<double> ms;
 				pl_frame lastOut{};
 				for (int k = 0; k < 40; ++k)
@@ -2007,6 +2288,8 @@ namespace VideoProcessorTest
 			const Scene sc = MakeScene(128, 96, 64, 48, -0.5, 0.0, 42u, 1.5, 2.0);
 			pl_tex luma = UploadR16(gpu, sc.y), chroma = UploadRg16(gpu, sc.cb, sc.cr);
 			const pl_frame src = Frame2(luma, chroma, -0.5, 0.0);
+			CflMemoRig memoRig(gpu, 128, 96, 64, 48);
+			memoRig.Offer2Plane(1u, luma, chroma);
 			const auto requests = ChromaUpscale::Gpu::CflModule::ArenaRequests(gpu, 128, 96, 64, 48, 96.0, 48.0, true);
 			Assert::IsFalse(requests.empty(), L"the float formats map to arena formats");
 			const GpuOut want = RunGpu(dev, sc, -0.5, 0.0, ActiveRect());
@@ -2015,7 +2298,7 @@ namespace VideoProcessorTest
 			{
 				VpSkeleton::PlTexBackend backend(gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
-				// 0: an empty plan; 1: a plan whose tier (T0) is below the module's (T1): shed (the own splits' T0 requests are admitted).
+				// 0: an empty plan; 1: a plan whose tier (T0) is below the module's (T1): shed.
 				if (tierCase == 0)
 					arena.Reserve(VpSkeleton::PlanArena(std::vector<VpSkeleton::ArenaRequest>(), VpSkeleton::Tier::T2));
 				else
@@ -2023,6 +2306,8 @@ namespace VideoProcessorTest
 				ChromaUpscale::Gpu::CflModule module;
 				ChromaUpscale::Gpu::Params gp;
 				gp.settings.mode = ChromaUpscale::Mode::Cfl;
+				gp.memo = &memoRig.memo;
+				gp.seq = 1u;
 				gp.arena = &arena;
 				pl_frame out{};
 				arena.BeginFrame();
@@ -2072,12 +2357,13 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(ChromaCflGpuTextureBytesCountsTheArenaTemporaries)
 		{
-			// SA7 + GEM-074: with the temporaries in the arena the module's own bytes drop by 16 per luma pixel (the luma split's bands) and 104
-			// per chroma pixel (lo..avg 72 after m.gc removal + two chroma splits' bands 32); the default form is the private-texture form, unchanged.
+			// SA7 + GEM-074 + W4-3a (G7): private GrainSplit Splitters are deleted; with the five chroma-grid temporaries in the arena,
+			// the module's own bytes drop by exactly 72 per chroma pixel (4 rgba32f + 1 rg32f = 72 B/cpx), leaving only out (rg16 = 4 B/px).
 			const int W = 3840, H = 2160, cw = 1920, ch = 1080;
 			const uint64_t priv = ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch), inArena = ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch, true);
 			Assert::IsTrue(priv == ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch, false), L"the default is the private form");
-			Assert::IsTrue(priv - inArena == uint64_t(16) * W * H + uint64_t(104) * cw * ch, L"the temporaries move to the arena");
+			Assert::AreEqual(uint64_t(4) * W * H, inArena, L"with arena temporaries, module owns only rg16 output");
+			Assert::IsTrue(priv - inArena == uint64_t(72) * cw * ch, L"the five chroma-grid temporaries (72 B/cpx) move to the arena");
 		}
 
 		TEST_METHOD(ChromaCflGpu444EarlyOutResetsGrainStatus)
@@ -2117,9 +2403,14 @@ namespace VideoProcessorTest
 			const pl_frame src420 = Frame2(luma420, chroma420, -0.5, 0.0);
 			const pl_frame src444 = Frame2(luma444, chroma444, 0.0, 0.0);
 
+			CflMemoRig memoRig420(gpu, 64, 48, 32, 24);
+			memoRig420.Offer2Plane(1u, luma420, chroma420);
+
 			ChromaUpscale::Gpu::Params gp;
 			gp.settings.mode = ChromaUpscale::Mode::Cfl;
-			gp.cfl.grainGuard = true;   // params.grain intentionally empty (no shared grain product)
+			gp.cfl.grainGuard = true;   // params.grain intentionally empty (falls back to memoRig420)
+			gp.memo = &memoRig420.memo;
+			gp.seq = 1u;
 
 			// Negative control: 4:2:0 frame without a shared grain product must genuinely latch a non-Ring status.
 			pl_frame out420{};
@@ -2209,8 +2500,24 @@ namespace VideoProcessorTest
 			src4.planes[3] = makeAlphaPlPlane();
 			src4.repr.alpha = PL_ALPHA_INDEPENDENT;
 
+			GrainSplit::Gpu::Splitter pL, pB, pR;
+			struct SplitterCleanup
+			{
+				pl_gpu g; GrainSplit::Gpu::Splitter* l; GrainSplit::Gpu::Splitter* b; GrainSplit::Gpu::Splitter* r;
+				~SplitterCleanup() { if (r) r->Release(g); if (b) b->Release(g); if (l) l->Release(g); }
+			} splitGuard{ gpu, &pL, &pB, &pR };
+			const double cuAlpha = 64.0 / 65535.0;
+			Assert::IsTrue(
+				pL.Compute(gpu, dev.dispatch, luma, 0, cuAlpha, ChromaUpscale::Scale(H), ChromaUpscale::BlockPx(H)) &&
+				pB.Compute(gpu, dev.dispatch, cbTex, 0, cuAlpha, ChromaUpscale::Scale(ch), ChromaUpscale::BlockPx(ch)) &&
+				pR.Compute(gpu, dev.dispatch, crTex, 0, cuAlpha, ChromaUpscale::Scale(ch), ChromaUpscale::BlockPx(ch)),
+				L"shared grain products computed for alpha-plane test");
+			RegionEvidence::GrainProduct sharedAlpha;
+			sharedAlpha.gpu[0] = &pL.Out(); sharedAlpha.gpu[1] = &pB.Out(); sharedAlpha.gpu[2] = &pR.Out();
+
 			ChromaUpscale::Gpu::Params gp;
 			gp.settings.mode = ChromaUpscale::Mode::Cfl;
+			gp.grain = RegionEvidence::GrainView(&sharedAlpha);
 
 			const pl_frame sources[2] = { src3, src4 };
 			Plane outCb[2], outCr[2];
@@ -2869,11 +3176,9 @@ namespace VideoProcessorTest
 				const int vw = sz[0], vh = sz[1], vcw = sz[2], vch = sz[3];
 				const uint64_t px = static_cast<uint64_t>(vw) * static_cast<uint64_t>(vh);
 				const uint64_t cpx = static_cast<uint64_t>(vcw) * static_cast<uint64_t>(vch);
-				const uint64_t nbL = static_cast<uint64_t>((vw + 15) / 16) * static_cast<uint64_t>((vh + 15) / 16);
-				const uint64_t nbC = static_cast<uint64_t>((vcw + 15) / 16) * static_cast<uint64_t>((vch + 15) / 16);
-				// Pre-fix 2-s2-plane private budget (lo, gc, ab, rho, lohi, avg = 80 B/chroma px):
+				// Pre-m.gc 2-s2-plane CflModule grid budget under W4-3a G7 (out 4 B/px + lo, gc, ab, rho, lohi, avg = 80 B/chroma px):
 				const uint64_t twoS2PrivateBudget =
-					px * (2 + 32 + 4) + nbL * 32 + cpx * (4 + 2 * 32) + nbC * 2 * 32 + cpx * (16 + 8 + 16 + 8 + 16 + 16);
+					px * uint64_t(4) + cpx * uint64_t(16 + 8 + 16 + 8 + 16 + 16);
 				const uint64_t actualPriv = ChromaUpscale::Gpu::CflModule::TextureBytes(vw, vh, vcw, vch, false);
 				const uint64_t actualInArena = ChromaUpscale::Gpu::CflModule::TextureBytes(vw, vh, vcw, vch, true);
 
@@ -2892,8 +3197,8 @@ namespace VideoProcessorTest
 					L"post-fix TextureBytes() must be strictly lower than the 2-s2-plane budget");
 				Assert::AreEqual(uint64_t(8) * cpx, twoS2PrivateBudget - actualPriv,
 					L"m.gc removal must save exactly 8 bytes per chroma pixel (1 full-plane rg32f texture)");
-				Assert::AreEqual(uint64_t(16) * px + uint64_t(104) * cpx, actualPriv - actualInArena,
-					L"arena temporaries delta must be 16 B/luma px + 104 B/chroma px (72 B grid + 32 B chroma split bands)");
+				Assert::AreEqual(uint64_t(72) * cpx, actualPriv - actualInArena,
+					L"W4-3a G7: arena temporaries delta must be 72 B/chroma px (4 rgba32f + 1 rg32f grid textures)");
 
 				// In-test negative control 2: a 2-s2-plane count strictly exceeds TextureBytes() by 8 * cw * ch bytes.
 				const uint64_t twoS2Delta = twoS2PrivateBudget - actualInArena;
@@ -3132,6 +3437,348 @@ namespace VideoProcessorTest
 				L"negative control: changing compile-time radius (2 -> 3) must change pl_cache_signature");
 			Assert::IsTrue(f5Neg.snap.compileLogs > warm.compileLogs,
 				L"negative control: changing compile-time radius (2 -> 3) must emit new libplacebo compile log entries");
+		}
+
+		// W4-3a Red-Team (15b A2 / G7): GrainSplitVariantOwner computes kP10GrainSplit and kP10cGrainSplitChroma strictly ONCE
+		// across 2 consumers on the same frame, visibly refuses when memo is null / unregistered / cropped without shared product,
+		// and outperforms a same-input grainGuard=false negative control on grainy correlated edges.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaCflGpuMemoVariantComputesOnceAcrossTwoConsumersAndRefusesVisibly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaCflGpuMemoVariantComputesOnceAcrossTwoConsumersAndRefusesVisibly)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int W = 128, H = 96, cw = 64, ch = 48;
+			const Scene cleanTruth = MakeScene(W, H, cw, ch, -0.5, 0.0, 501u, 0.0, 0.0);
+			Scene grainy = cleanTruth;
+			Noise ng(777u);
+			for (double& v : grainy.y.v) v = (std::min)(1000.0, (std::max)(32.0, v + 5.0 * ng.Next()));
+			for (double& v : grainy.cb.v) v = (std::min)(1000.0, (std::max)(32.0, v + 2.5 * ng.Next()));
+			for (double& v : grainy.cr.v) v = (std::min)(1000.0, (std::max)(32.0, v + 2.5 * ng.Next()));
+			Quantise(grainy.y); Quantise(grainy.cb); Quantise(grainy.cr);
+
+			pl_tex luma = UploadR16(gpu, grainy.y);
+			pl_tex chroma = UploadRg16(gpu, grainy.cb, grainy.cr);
+			ChromaUpscale::Gpu::CflModule modA, modB, modRefuse, modNoGuard;
+			struct Guard
+			{
+				pl_gpu g;
+				ChromaUpscale::Gpu::CflModule* a; ChromaUpscale::Gpu::CflModule* b;
+				ChromaUpscale::Gpu::CflModule* r; ChromaUpscale::Gpu::CflModule* ng;
+				pl_tex* l; pl_tex* c;
+				~Guard()
+				{
+					for (ChromaUpscale::Gpu::CflModule* m : { ng, r, b, a })
+						if (m) m->Release(g);
+					if (c && *c) pl_tex_destroy(g, c);
+					if (l && *l) pl_tex_destroy(g, l);
+				}
+			} cleanup{ gpu, &modA, &modB, &modRefuse, &modNoGuard, &luma, &chroma };
+			Assert::IsTrue(luma && chroma, L"G7 test textures uploaded");
+
+			const pl_frame src = Frame2(luma, chroma, -0.5, 0.0);
+			CflMemoRig rig(gpu, W, H, cw, ch);
+			rig.Offer2Plane(17u, luma, chroma);
+
+			// 1. Two independent CflModule consumers on the same (seq=17, variant): P10 computed ONCE, P10c computed ONCE per chroma plane.
+			ChromaUpscale::Gpu::Params gp;
+			gp.settings.mode = ChromaUpscale::Mode::Cfl;
+			gp.cfl.grainGuard = true;
+			gp.memo = &rig.memo;
+			gp.seq = 17u;
+
+			pl_frame outA{}, outB{};
+			Assert::IsTrue(modA.Apply(gpu, dev.dispatch, src, gp, outA), Wide(modA.LastError()).c_str());
+			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"G7: Consumer 1 computes luma kP10GrainSplit once");
+			Assert::AreEqual(uint64_t(2), rig.owner.ChromaComputes(), L"G7: Consumer 1 computes Cb + Cr kP10cGrainSplitChroma once each");
+			Assert::IsTrue(modA.LastAcquireStatus() == VpSkeleton::AcquireStatus::FilledAtRead);
+			Assert::IsTrue(modA.LastGrainStatus() == GrainSplit::GrainStatus::Missing && modA.GrainFallbackDecision().engaged);
+			Assert::AreEqual(std::string("ok"), modA.Status());
+
+			Assert::IsTrue(modB.Apply(gpu, dev.dispatch, src, gp, outB), Wide(modB.LastError()).c_str());
+			Assert::AreEqual(uint64_t(1), rig.owner.Computes(), L"G7 compute-once: Consumer 2 reuses cached kP10GrainSplit (zero recompute)");
+			Assert::AreEqual(uint64_t(2), rig.owner.ChromaComputes(), L"G7 compute-once: Consumer 2 reuses cached kP10cGrainSplitChroma (zero recompute)");
+			Assert::IsTrue(modB.LastAcquireStatus() == VpSkeleton::AcquireStatus::Reused, L"G7: Consumer 2 reports AcquireStatus::Reused");
+			Assert::AreEqual(std::string("ok"), modB.Status());
+
+			Plane cbA, crA, cbB, crB;
+			Assert::IsTrue(DownloadChromaScaled(gpu, outA.planes[1].texture, 1.0 / 64.0, cbA, crA));
+			Assert::IsTrue(DownloadChromaScaled(gpu, outB.planes[1].texture, 1.0 / 64.0, cbB, crB));
+			Assert::IsTrue(cbA.v == cbB.v && crA.v == crB.v, L"G7: Consumer 1 and Consumer 2 outputs are bit-identical");
+
+			const ChromaUpscale::Result cpuGuarded = RunModel(grainy, -0.5, 0.0, ActiveRect());
+			Assert::IsTrue(MaxDiff(cbA, cpuGuarded.cb) < 0.05 && MaxDiff(crA, cpuGuarded.cr) < 0.05,
+				L"G7: memo-acquired CfL matches CPU reference within < 0.05 code @ 10-bit");
+
+			// 2. Visible refusals (zero silent private Splitter fallback):
+			// (a) Null memo:
+			{
+				ChromaUpscale::Gpu::Params nullGp;
+				nullGp.settings.mode = ChromaUpscale::Mode::Cfl;
+				nullGp.cfl.grainGuard = true;
+				nullGp.memo = nullptr;
+				pl_frame badOut{};
+				Assert::IsFalse(modRefuse.Apply(gpu, dev.dispatch, src, nullGp, badOut), L"G7: memo=nullptr must visibly refuse");
+				Assert::IsTrue(modRefuse.LastAcquireCause() == VpSkeleton::AcquireCause::NoOwnerFill);
+				Assert::IsTrue(modRefuse.LastAcquireStatus() == VpSkeleton::AcquireStatus::Unavailable);
+				Assert::IsTrue(modRefuse.LastGrainStatus() == GrainSplit::GrainStatus::Missing && modRefuse.GrainFallbackDecision().engaged);
+				Assert::AreEqual(1ull, modRefuse.Failures());
+			}
+			// (b) Unregistered SkeletonMemo (P10/P10c owner fills absent):
+			{
+				VpSkeleton::SkeletonMemo emptyMemo;
+				ChromaUpscale::Gpu::Params unregGp;
+				unregGp.settings.mode = ChromaUpscale::Mode::Cfl;
+				unregGp.cfl.grainGuard = true;
+				unregGp.memo = &emptyMemo;
+				unregGp.seq = 17u;
+				pl_frame badOut{};
+				Assert::IsFalse(modRefuse.Apply(gpu, dev.dispatch, src, unregGp, badOut), L"G7: unregistered memo must visibly refuse");
+				Assert::IsTrue(modRefuse.LastAcquireCause() == VpSkeleton::AcquireCause::NoOwnerFill);
+				Assert::IsTrue(modRefuse.LastAcquireStatus() == VpSkeleton::AcquireStatus::Unavailable);
+				Assert::AreEqual(2ull, modRefuse.Failures());
+			}
+			// (c) Cropped active picture without pre-cropped shared product (crop axis undeclared on VariantOwner):
+			{
+				ChromaUpscale::Gpu::Params cropGp = gp;
+				cropGp.active.left = 0; cropGp.active.top = 8; cropGp.active.right = W; cropGp.active.bottom = H - 8;
+				pl_frame badOut{};
+				Assert::IsFalse(modRefuse.Apply(gpu, dev.dispatch, src, cropGp, badOut), L"G7: cropped frame without fitting shared product must visibly refuse");
+				Assert::IsTrue(modRefuse.LastAcquireCause() == VpSkeleton::AcquireCause::VariantUndeclared);
+				Assert::IsTrue(modRefuse.LastAcquireStatus() == VpSkeleton::AcquireStatus::Unavailable);
+				Assert::AreEqual(3ull, modRefuse.Failures());
+			}
+
+			// 3. Same-input negative control: grainGuard=false contaminates (a, b, rho^2) regression with luma/chroma grain,
+			//    diverging measurably from the P10/P10c grain-guarded output on the exact same grainy frame.
+			{
+				ChromaUpscale::Gpu::Params ngGp;
+				ngGp.settings.mode = ChromaUpscale::Mode::Cfl;
+				ngGp.cfl.grainGuard = false;
+				pl_frame outNg{};
+				Assert::IsTrue(modNoGuard.Apply(gpu, dev.dispatch, src, ngGp, outNg), Wide(modNoGuard.LastError()).c_str());
+				Plane cbNg, crNg;
+				Assert::IsTrue(DownloadChromaScaled(gpu, outNg.planes[1].texture, 1.0 / 64.0, cbNg, crNg));
+				const double guardVsNoGuard = (std::max)(MaxDiff(cbA, cbNg), MaxDiff(crA, crNg));
+				Assert::IsTrue(guardVsNoGuard > 0.5,
+					L"G7 negative control: grainGuard=false diverges by >0.5 codes from P10/P10c grain-guarded CfL on grainy frame");
+			}
+		}
+
+		// W4-6.3 Red-Team (T1#3): WGIF edge-aware regularization + Cauchy edge-weighted (a, b) aggregation cuts chroma halo
+		// bleed >= 50% on a sharp black/grey <-> saturated red/blue step edge compared to a same-input naive unweighted 5x5
+		// box guided-filter negative control, maintains < 0.05 code CPU-vs-GPU parity @ 10-bit, and passes BTB/WTW unclamped.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaCflWgifAndEdgeWeightedAvgCutsStepEdgeHaloAndPreservesBtbWtw)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaCflWgifAndEdgeWeightedAvgCutsStepEdgeHaloAndPreservesBtbWtw)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int W = 128, H = 96, cw = 64, ch = 48;
+			const double sx = -0.5, sy = 0.0;
+
+			// Naive pre-T1#3 unweighted 5x5 box guided-filter negative control (constant eps, unweighted box AVG) on exact same inputs.
+			auto runNaiveUnweightedBox = [](const Plane& Y, const Plane& Cb, const Plane& Cr, double shiftX, double shiftY,
+				int colorDepth, const ChromaUpscale::CflParams& p) -> ChromaUpscale::Result
+			{
+				const int w = Y.w, h = Y.h, pcw = Cb.w, pch = Cb.h;
+				const double fx = static_cast<double>(w) / pcw, fy = static_cast<double>(h) / pch;
+				const Plane ylo = ChromaUpscale::TentAtSites(Y, 0, 0, pcw, pch, fx, fy, shiftX, shiftY, 0, 0);
+				double peak = 1.0;
+				for (int i = 0; i < colorDepth; ++i) peak *= 2.0;
+				const double eps = (p.epsFrac * (peak - 1.0)) * (p.epsFrac * (peak - 1.0));
+				const double n = static_cast<double>((2 * p.radius + 1) * (2 * p.radius + 1));
+
+				auto regressBox = [&](const Plane& cc) {
+					Plane a(pcw, pch), b(pcw, pch);
+					ChromaUpscale::Regression r;
+					r.rho2 = Plane(pcw, pch); r.lo = Plane(pcw, pch); r.hi = Plane(pcw, pch);
+					for (int y = 0; y < pch; ++y)
+						for (int x = 0; x < pcw; ++x)
+						{
+							double sySum = 0.0, scSum = 0.0;
+							for (int j = -p.radius; j <= p.radius; ++j)
+								for (int i = -p.radius; i <= p.radius; ++i)
+								{
+									sySum += ylo.get(x + i, y + j);
+									scSum += cc.get(x + i, y + j);
+								}
+							const double mY = sySum / n, mC = scSum / n;
+							double syy = 0.0, scc = 0.0, syc = 0.0;
+							for (int j = -p.radius; j <= p.radius; ++j)
+								for (int i = -p.radius; i <= p.radius; ++i)
+								{
+									const double dy = ylo.get(x + i, y + j) - mY;
+									const double dc = cc.get(x + i, y + j) - mC;
+									syy += dy * dy; scc += dc * dc; syc += dy * dc;
+								}
+							const double vY = (std::max)(syy / n, 0.0), vC = (std::max)(scc / n, 0.0), cov = syc / n;
+							const double aa = cov / (vY + eps);
+							a.at(x, y) = aa;
+							b.at(x, y) = mC - aa * mY;
+							r.rho2.at(x, y) = RampMath::Clamp01<double>(cov * cov / ((vY + eps) * (vC + eps)));
+							double lo = 1e300, hi = -1e300;
+							for (int j = -p.clampR; j <= p.clampR; ++j)
+								for (int i = -p.clampR; i <= p.clampR; ++i)
+								{
+									const double v = cc.get(x + i, y + j);
+									lo = (std::min)(lo, v); hi = (std::max)(hi, v);
+								}
+							r.lo.at(x, y) = lo; r.hi.at(x, y) = hi;
+						}
+					r.a = Plane(pcw, pch); r.b = Plane(pcw, pch);
+					for (int y = 0; y < pch; ++y)
+						for (int x = 0; x < pcw; ++x)
+						{
+							double sa = 0.0, sb = 0.0;
+							for (int j = -p.radius; j <= p.radius; ++j)
+								for (int i = -p.radius; i <= p.radius; ++i)
+								{
+									sa += a.get(x + i, y + j);
+									sb += b.get(x + i, y + j);
+								}
+							r.a.at(x, y) = sa / n;
+							r.b.at(x, y) = sb / n;
+						}
+					return r;
+				};
+
+				const ChromaUpscale::Regression rB = regressBox(Cb), rR = regressBox(Cr);
+				Plane plB(pcw, pch), plR(pcw, pch);
+				for (size_t i = 0; i < ylo.v.size(); ++i)
+				{
+					plB.v[i] = rB.a.v[i] * ylo.v[i] + rB.b.v[i];
+					plR.v[i] = rR.a.v[i] * ylo.v[i] + rR.b.v[i];
+				}
+				ChromaUpscale::Result out;
+				out.cb = Plane(w, h); out.cr = Plane(w, h);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						const double u = (x + 0.5 - shiftX) / fx - 0.5;
+						const double v = (y + 0.5 - shiftY) / fy - 0.5;
+						const double yv = Y.at(x, y);
+						for (int c = 0; c < 2; ++c)
+						{
+							const ChromaUpscale::Regression& g = c == 0 ? rB : rR;
+							const Plane& cc = c == 0 ? Cb : Cr;
+							const double A = ChromaUpscale::CatmullRomAt(g.a, u, v);
+							const double Bv = ChromaUpscale::CatmullRomAt(g.b, u, v);
+							const double M = RampMath::Clamp01<double>(ChromaUpscale::CatmullRomAt(g.rho2, u, v));
+							const double base = ChromaUpscale::CatmullRomAt(cc, u, v);
+							const double LO = ChromaUpscale::CatmullRomAt(g.lo, u, v);
+							const double HI = ChromaUpscale::CatmullRomAt(g.hi, u, v);
+							const double PL = ChromaUpscale::CatmullRomAt(c == 0 ? plB : plR, u, v);
+							const double lo = (std::min)(LO, HI), hi = (std::max)(LO, HI);
+							const double pred = (std::max)(lo, (std::min)(hi, A * yv + Bv));
+							(c == 0 ? out.cb : out.cr).at(x, y) = base + M * (pred - PL);
+						}
+					}
+				out.status = "ok";
+				return out;
+			};
+
+			// 1. Sharp dark-grey (Y ~ 120, achromatic Cb=512, Cr=512) <-> saturated blue/red (Y = 130, Cb = 780, Cr = 240) step edge:
+			//    At x = 60 (chroma site cx = 30, on the neutral grey side where truth == 512 and Catmull-Rom base == 512),
+			//    naive unweighted 5x5 box guided filter bleeds > 10 codes of false color across the step, whereas T1#3
+			//    WGIF + Cauchy edge-weighted AVG cuts the chroma halo bleed by >= 50%.
+			Scene stepSc;
+			stepSc.y = Plane(W, H, 120.0);
+			stepSc.cb = Plane(cw, ch, 512.0);
+			stepSc.cr = Plane(cw, ch, 512.0);
+			for (int y = 0; y < H; ++y)
+			{
+				stepSc.y.at(59, y) = 116.0;
+				stepSc.y.at(60, y) = 124.0;   // local achromatic grey detail on neutral side (Cb=512, Cr=512)
+				stepSc.y.at(62, y) = 121.0;
+				stepSc.y.at(63, y) = 121.0;
+				for (int x = 64; x < W; ++x)
+					stepSc.y.at(x, y) = 130.0;
+			}
+			for (int cy = 0; cy < ch; ++cy)
+			{
+				stepSc.cb.at(31, cy) = 560.0;
+				stepSc.cr.at(31, cy) = 464.0;
+				for (int cx = 32; cx < cw; ++cx)
+				{
+					stepSc.cb.at(cx, cy) = 780.0;
+					stepSc.cr.at(cx, cy) = 240.0;
+				}
+			}
+			Quantise(stepSc.y); Quantise(stepSc.cb); Quantise(stepSc.cr);
+
+			ChromaUpscale::CflParams noGuardParams;
+			noGuardParams.grainGuard = false;
+			const ChromaUpscale::Result cpuT13 = ChromaUpscale::Upsample(stepSc.y, stepSc.cb, stepSc.cr, sx, sy, ActiveRect(), 10, 0.0, noGuardParams);
+			const ChromaUpscale::Result cpuNaive = runNaiveUnweightedBox(stepSc.y, stepSc.cb, stepSc.cr, sx, sy, 10, noGuardParams);
+			const GpuOut gpuT13 = RunGpu(dev, stepSc, sx, sy, ActiveRect(), false, false, false);
+			Assert::IsTrue(gpuT13.ok, Wide(gpuT13.error).c_str());
+
+			const double naiveBleedCb = std::fabs(cpuNaive.cb.at(60, H / 2) - 512.0);
+			const double naiveBleedCr = std::fabs(cpuNaive.cr.at(60, H / 2) - 512.0);
+			const double t13CpuBleedCb = std::fabs(cpuT13.cb.at(60, H / 2) - 512.0);
+			const double t13CpuBleedCr = std::fabs(cpuT13.cr.at(60, H / 2) - 512.0);
+			const double t13GpuBleedCb = std::fabs(gpuT13.cb.at(60, H / 2) - 512.0);
+			const double t13GpuBleedCr = std::fabs(gpuT13.cr.at(60, H / 2) - 512.0);
+
+			LogF("T1#3 step-edge halo @ x=60: naive (%.3f, %.3f) vs T1#3 CPU (%.3f, %.3f) vs GPU (%.3f, %.3f)",
+				naiveBleedCb, naiveBleedCr, t13CpuBleedCb, t13CpuBleedCr);
+			Assert::IsTrue(naiveBleedCb > 2.0 && naiveBleedCr > 2.0,
+				L"T1#3 negative control: naive unweighted 5x5 box CfL bleeds >2 codes into the achromatic side");
+			Assert::IsTrue(t13CpuBleedCb <= 0.5 * naiveBleedCb && t13CpuBleedCr <= 0.5 * naiveBleedCr,
+				L"T1#3 CPU: WGIF + edge-weighted AVG must cut step-edge chroma halo bleed by >= 50%");
+			Assert::IsTrue(t13GpuBleedCb <= 0.5 * naiveBleedCb && t13GpuBleedCr <= 0.5 * naiveBleedCr,
+				L"T1#3 GPU: WGIF + edge-weighted AVG must cut step-edge chroma halo bleed by >= 50%");
+			Assert::IsTrue(MaxDiff(gpuT13.cb, cpuT13.cb) < 0.05 && MaxDiff(gpuT13.cr, cpuT13.cr) < 0.05,
+				L"T1#3 step-edge CPU vs GPU parity < 0.05 code @ 10-bit");
+
+			// 2. Smooth correlated gradient preservation + grainGuard=true CPU-vs-GPU parity (< 0.05 code @ 10-bit).
+			{
+				const Scene gradSc = MakeScene(W, H, cw, ch, sx, sy, 613u, 0.0, 0.0);
+				const ChromaUpscale::Result gradT13 = ChromaUpscale::Upsample(gradSc.y, gradSc.cb, gradSc.cr, sx, sy, ActiveRect(), 10, 0.0, noGuardParams);
+				const ChromaUpscale::Result gradNaive = runNaiveUnweightedBox(gradSc.y, gradSc.cb, gradSc.cr, sx, sy, 10, noGuardParams);
+				Assert::IsTrue(RmsDiff(gradT13.cb, gradNaive.cb) < 0.5 && RmsDiff(gradT13.cr, gradNaive.cr) < 0.5,
+					L"T1#3: smooth correlated scene stays unharmed");
+
+				const Scene grainySc = MakeScene(W, H, cw, ch, sx, sy, 614u, 1.5, 2.0);
+				const ChromaUpscale::Result cpuGuarded = RunModel(grainySc, sx, sy, ActiveRect());
+				const GpuOut gpuGuarded = RunGpu(dev, grainySc, sx, sy, ActiveRect(), false, true, false);
+				Assert::IsTrue(gpuGuarded.ok, Wide(gpuGuarded.error).c_str());
+				Assert::IsTrue(MaxDiff(gpuGuarded.cb, cpuGuarded.cb) < 0.05 && MaxDiff(gpuGuarded.cr, cpuGuarded.cr) < 0.05,
+					L"T1#3 grainGuard=true CPU vs GPU parity < 0.05 code @ 10-bit");
+			}
+
+			// 3. BTB (< 0 codes) and WTW (> 1023 codes) unclamped on float32 r32f/rg32f + CPU-vs-GPU parity (< 0.05 code @ 10-bit).
+			{
+				Scene extSc;
+				extSc.y = Plane(W, H);
+				extSc.cb = Plane(cw, ch);
+				extSc.cr = Plane(cw, ch);
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+						extSc.y.at(x, y) = (x < W / 2) ? -30.0 : 1060.0;
+				for (int cy = 0; cy < ch; ++cy)
+					for (int cx = 0; cx < cw; ++cx)
+					{
+						extSc.cb.at(cx, cy) = (cx < cw / 2) ? -48.0 : 512.0;    // BTB negative code
+						extSc.cr.at(cx, cy) = (cx < cw / 2) ? 512.0 : 1088.0;   // WTW > 1023 code
+					}
+				QuantiseFloat32(extSc.y); QuantiseFloat32(extSc.cb); QuantiseFloat32(extSc.cr);
+
+				const ChromaUpscale::Result cpuExt = ChromaUpscale::Upsample(extSc.y, extSc.cb, extSc.cr, sx, sy, ActiveRect(), 10, 0.0);
+				const GpuOut gpuExt = RunGpuFloat32(dev, extSc, sx, sy, ActiveRect(), true);
+				Assert::IsTrue(gpuExt.ok, Wide(gpuExt.error).c_str());
+				Assert::IsTrue(MaxDiff(gpuExt.cb, cpuExt.cb) < 0.05 && MaxDiff(gpuExt.cr, cpuExt.cr) < 0.05,
+					L"T1#3 BTB/WTW float32 CPU vs GPU parity < 0.05 code @ 10-bit");
+				Assert::IsTrue(gpuExt.cb.at(8, H / 2) < -45.0, L"T1#3: BTB negative chroma (< 0) passes unclamped on GPU");
+				Assert::IsTrue(gpuExt.cr.at(W - 8, H / 2) > 1085.0, L"T1#3: WTW super-white chroma (> 1023) passes unclamped on GPU");
+			}
 		}
 	};
 

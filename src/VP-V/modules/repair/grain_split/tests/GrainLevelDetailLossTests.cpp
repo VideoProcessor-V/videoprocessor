@@ -489,5 +489,90 @@ namespace GrainLevelDetailLossTestsNs
 			Require(std::isfinite(bHalf.texAmpLeak) && bHalf.texAmpLeak > 0.0 && bHalf.texAmpLeak < 0.24,
 				"Part(b): 0.5-px grainy Method B HF amplitude leak bounded by 4-neighbour MTF (< 24%)");
 		}
+
+		// W4-4 L#6 (GS 209 / verdict-V7): mirrorGate remains default OFF; when mirrorGate = true and the camera model flags
+		// ctx.dynamicTexture = true (water / foliage / snow), mirror routing is vetoed (mirrorRegions == 0,
+		// mirrorVetoedByDynamicTexture == true, bit-identical to mirrorGate = false, NLF_t untouched), whereas the exact same
+		// incoherent dynamic-texture sequence with ctx.dynamicTexture = false fires mirrorRegions > 0 and lowers f.
+		TEST_METHOD(MirrorGateDynamicTextureVetoBlocksMirrorRoutingWithSameInputNegativeControl)
+		{
+			Require(!GrainLevel::Params().mirrorGate, "L#6: Params::mirrorGate must remain default false");
+			Require(!GrainLevel::Context().dynamicTexture, "L#6: Context::dynamicTexture must default to false");
+
+			GrainLevel::BlockField field;
+			field.Init(kW, kH, kB, 0.5, 0.0);   // |v| = 0.5 >= skipSpeedPx (0.25), avoiding static skip-copy classification
+
+			GrainLevel::Params pOn;
+			pOn.mirrorGate = true;
+			GrainLevel::Params pOff;
+			pOff.mirrorGate = false;
+
+			GrainLevel::Estimator estVeto(pOn);
+			GrainLevel::Estimator estNeg(pOn);
+			GrainLevel::Estimator estOffDyn(pOff);
+
+			GrainLevel::Context ctxDyn;
+			ctxDyn.sourceHz = 24.0;
+			ctxDyn.field = &field;
+			ctxDyn.dynamicTexture = true;
+
+			GrainLevel::Context ctxNoDyn = ctxDyn;
+			ctxNoDyn.dynamicTexture = false;
+
+			GrainLevel::Result rVeto, rNeg, rOffDyn;
+			for (int t = 0; t <= 4; ++t)
+			{
+				Plane y(kW, kH);
+				std::mt19937 rng(810u + static_cast<uint32_t>(t));
+				std::normal_distribution<double> nd(0.0, 3.0);
+				const double phaseSign = (t & 1) ? -1.0 : 1.0;
+				for (int yy = 0; yy < kH; ++yy)
+				{
+					for (int xx = 0; xx < kW; ++xx)
+					{
+						// Temporally incoherent dynamic ripple (sign-alternating HF ripple -> C_r <= 0, rho == 0 < mirrorRho)
+						// superposed with sigma = 3.0 grain so I_r >> mirrorMinEnergy * N_b across interior regions.
+						const double dynTex = phaseSign * 6.0 * std::cos(1.2 * xx) * std::cos(1.2 * yy);
+						y.at(xx, yy) = 400.0 + dynTex + nd(rng);
+					}
+				}
+				const GrainSplit::Split u = GrainSplit::Compute(y, 1.0, kB);
+				rVeto = estVeto.Step(u, ctxDyn);
+				rNeg = estNeg.Step(u, ctxNoDyn);
+				rOffDyn = estOffDyn.Step(u, ctxDyn);
+			}
+
+			double vetoDiffVsOff = 0.0;
+			double negLoweredSum = 0.0;
+			double negRaisedMax = 0.0;
+			for (size_t i = 0; i < rVeto.f.v.size(); ++i)
+			{
+				vetoDiffVsOff = (std::max)(vetoDiffVsOff, std::fabs(rVeto.f.v[i] - rOffDyn.f.v[i]));
+				negLoweredSum += rVeto.f.v[i] - rNeg.f.v[i];
+				negRaisedMax = (std::max)(negRaisedMax, rNeg.f.v[i] - rVeto.f.v[i]);
+			}
+
+			Log("L#6 dynamicTexture veto: rVeto.mirrorRegions=" + std::to_string(rVeto.mirrorRegions)
+				+ " vetoed=" + std::to_string(rVeto.mirrorVetoedByDynamicTexture ? 1 : 0)
+				+ " | negCtrl(dynamicTexture=false).mirrorRegions=" + std::to_string(rNeg.mirrorRegions)
+				+ " loweredSum=" + std::to_string(negLoweredSum));
+
+			Require(rVeto.mode == GrainLevel::Mode::Temporal && rNeg.mode == GrainLevel::Mode::Temporal,
+				"L#6: both vetoed and negative-control estimators must execute RunTemporal");
+			Require(rVeto.mirrorRegions == 0 && rVeto.mirrorVetoedByDynamicTexture,
+				"L#6: mirrorGate=true + dynamicTexture=true must veto mirror routing (mirrorRegions == 0) and set mirrorVetoedByDynamicTexture");
+			Require(!rOffDyn.mirrorVetoedByDynamicTexture && rOffDyn.mirrorRegions == 0,
+				"L#6: mirrorGate=false + dynamicTexture=true must keep mirrorVetoedByDynamicTexture false");
+			Require(vetoDiffVsOff == 0.0,
+				"L#6: vetoed mirrorGate=true must produce pixel shares bit-identical to mirrorGate=false");
+			Require(rVeto.levelT == rNeg.levelT && rVeto.Nb == rNeg.Nb,
+				"L#6: dynamicTexture veto must leave L1 NLF_t and Nb completely untouched");
+
+			// Mandatory in-test negative control on the exact same input sequence with ctx.dynamicTexture = false:
+			Require(rNeg.mirrorRegions > 0 && !rNeg.mirrorVetoedByDynamicTexture,
+				"L#6 negative control: exact same input with dynamicTexture=false must fire mirrorRegions > 0");
+			Require(negLoweredSum > 1.0 && negRaisedMax <= 1e-12,
+				"L#6 negative control: unvetoed mirrorGate=true must measurably lower pixel share f into grain");
+		}
 	};
 }
