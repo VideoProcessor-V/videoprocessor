@@ -10,6 +10,7 @@
 // The layout reserve for the future P15/P15c members is already declared by QualityPatternRecord.h (r2/p15-decl-b).
 // C++14 only.
 
+#include <VP-V/modules/input/source_analysis/SceneDetector12.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 
 #include <cstdint>
@@ -22,5 +23,8 @@ namespace Vpv
 		uint64_t sourceMonitorSequence = 0;
 		bool sourceMonitorHistorySet = false;
 		bool sourceMonitorDvLogged = false;
+		SceneDetector12 sceneDetector12;
+		uint64_t sceneDetector12DomainKey = 0;
+		uint64_t sceneDetector12LastActiveGen = 0;
 	};
 }
