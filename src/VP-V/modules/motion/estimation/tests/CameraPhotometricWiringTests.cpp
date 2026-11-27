@@ -13,12 +13,20 @@
 // producer passing the luma pair only at its exact size. CPU only.
 #include "CameraLinkTestSupport.h"
 #include "PhotometricRefineScenes.h"
+#include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/motion/estimation/global_model/PhotometricVerdict.h>
 #include <VP-V/modules/motion/estimation/global_model/PhotometricWiring.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitProducer.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitStatus.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
+
+#ifdef _WIN32
+#include <d3d11.h>
+#include <wrl/client.h>
+#pragma comment(lib, "d3d11.lib")
+#endif
 
 #include <cmath>
 #include <cstring>
@@ -476,5 +484,318 @@ namespace VideoProcessorTest
 				&& std::fabs(prodRes.record->params.h[5] - trueTy) < 0.05,
 				L"producer fit recovers true luma pan 10.0 within 0.05 px");
 		}
+
+		// W5-3 CE-R3-GPU-FORM (CPU + Rule 4 negative control): camera defaults stay strictly OFF; camera-OFF and ineligible-luma
+		// runs create 0 PhotometricRefinerGpu instances; forced device Unavailable visibly increments failure/fallback counters,
+		// engages kIdPhotometricGpuFailed, switches status line to "cpu fallback", and refines accurately via CPU reference.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CameraOffAndInactiveLumaCreateZeroRefinersWhileUnavailableFallsBackVisibly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CameraOffAndInactiveLumaCreateZeroRefinersWhileUnavailableFallsBackVisibly)
+		{
+			// Hard Wave 5 invariant: camera defaults remain strictly OFF.
+			const Vpv::Skeleton::Settings skDefaults;
+			const Vpv::Camera::CameraSettings camDefaults;
+			Assert::IsTrue(skDefaults.camera == Vpv::Skeleton::CameraLinkMode::Off, L"camera_link default must remain Off");
+			Assert::IsFalse(skDefaults.CameraWanted());
+			Assert::IsFalse(camDefaults.model, L"camera_model default must remain false");
+			Assert::IsFalse(camDefaults.aheadFit, L"camera_ahead_fit default must remain false");
+
+			const int refinersBefore = CameraLink::CameraFitWorker::GpuRefinersCreated();
+			const int threadsBefore = CameraLink::CameraFitWorker::ThreadsEverStarted();
+
+			// 1. Camera OFF: 0 threads, 0 refiners created.
+			{
+				FrameAnalysis::Store store;
+				CameraLink::CameraLinkCore offCore(store);
+				offCore.OnSettings(CameraLink::CameraLinkSettings());
+				VpSkeleton::Graph g = VpSkeleton::BuildGraph(VpSkeleton::SkeletonProducts(), {}, CameraLinkTest::Settings());
+				VpSkeleton::SlotTable table(g);
+				offCore.AttachGraph(&table, nullptr, nullptr);
+				CameraLink::FramePhaseFacts f;
+				for (uint64_t s = 1; s <= 8; ++s)
+				{
+					f.seq = s;
+					offCore.OnFrameStart(f);
+					offCore.OnPostSubmitGap();
+				}
+				Assert::AreEqual(threadsBefore, CameraLink::CameraFitWorker::ThreadsEverStarted());
+				Assert::AreEqual(refinersBefore, CameraLink::CameraFitWorker::GpuRefinersCreated(),
+					L"camera OFF must create 0 PhotometricRefinerGpu objects");
+			}
+
+			// 2. Active worker with gpuPhotometric == true, but job carries NO luma (or fails resolution rule): lazy init stays uncalled!
+			const Frame hd{ 1920, 1080 }, uhd{ 3840, 2160 };
+			const double trueTx = 10.0, bias = 0.6;
+			CameraLinkTest::Rig rig;
+			CameraLink::CameraRecordPool pool(16);
+			int factoryCalls = 0;
+			{
+				CameraLink::FitCounters cNoInit;
+				CameraLink::CameraFitProducer prod(CameraModel::Config(), &cNoInit);
+				CameraLink::TimingFacts tf;
+				tf.measuredSourceHz = 24.0;
+				prod.SetTimingFacts(tf);
+				prod.NoteTiming();
+
+				CameraLink::CameraFitEnv env = rig.Env(&pool, &cNoInit);
+				env.gpuPhotometric = true;
+				env.gpuDeviceFactory = [&factoryCalls](ID3D11Device**, ID3D11DeviceContext**, std::string* why) -> bool {
+					++factoryCalls;
+					if (why) *why = "should not be called when luma is absent or skipped by resolution rule";
+					return false;
+				};
+				CameraLink::CameraFitWorker worker(prod, env);
+
+				// (a) No luma attached (same-input biased 4K pan negative control: stays at ~10.6 without calling factory).
+				rig.PublishInputs(1);
+				CameraLink::CameraFitJob noLumaJob = CameraLinkTest::PanJob(1, trueTx + bias);
+				Assert::IsTrue(worker.Submit(noLumaJob));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(0, factoryCalls, L"lazy init must not run when job carries no luma");
+				std::shared_ptr<const CameraModel::CameraMotion> vecOnlyRec;
+				Assert::IsTrue(pool.Get(1, vecOnlyRec, true) && vecOnlyRec && vecOnlyRec->valid);
+				Assert::IsTrue(std::fabs(vecOnlyRec->params.h[2] - trueTx) > 0.4,
+					L"same-input negative control: without R3 luma, worker fit stays stuck on biased ~10.6 pan");
+
+				// (b) 1080p quarter-res luma (skipped by PhotometricFormPasses BEFORE refineHook): factory still uncalled!
+				rig.PublishInputs(2);
+				const Field hdField = PanField(hd, 6.0 + bias, 0.0);
+				const LumaPair hdCoarse(hd, 4.0, 6.0, 0.0);
+				CameraLink::CameraFitJob coarseJob;
+				coarseJob.seq = 2;
+				coarseJob.field = CameraLinkTest::CopyOf(hdField, 2);
+				coarseJob.facts.pairSeconds = 1.0 / 24.0;
+				coarseJob.stamp = coarseJob.field->stamp;
+				coarseJob.lumaFrom = std::make_shared<const std::vector<uint8_t>>(hdCoarse.a);
+				coarseJob.lumaTo = std::make_shared<const std::vector<uint8_t>>(hdCoarse.b);
+				coarseJob.lumaW = hdCoarse.w;
+				coarseJob.lumaH = hdCoarse.h;
+				coarseJob.lumaStep = hdCoarse.s;
+				Assert::IsTrue(worker.Submit(coarseJob));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(0, factoryCalls, L"lazy init must not run when PhotometricFormPasses skips resolution");
+				Assert::AreEqual(refinersBefore, CameraLink::CameraFitWorker::GpuRefinersCreated());
+			}
+
+			// 3. Forced Unavailable failure on eligible 4K quarter-res luma pair: Rule 4 visible fallback + CPU accuracy recovery.
+			{
+				CameraLink::FitCounters cFail;
+				CameraLink::CameraFitProducer prod(CameraModel::Config(), &cFail);
+				CameraLink::TimingFacts tf;
+				tf.measuredSourceHz = 24.0;
+				prod.SetTimingFacts(tf);
+				prod.NoteTiming();
+
+				int unavailCalls = 0;
+				CameraLink::CameraFitEnv env = rig.Env(&pool, &cFail);
+				env.gpuPhotometric = true;
+				env.gpuDeviceFactory = [&unavailCalls](ID3D11Device**, ID3D11DeviceContext**, std::string* why) -> bool {
+					++unavailCalls;
+					if (why) *why = "simulated D3D11 compute device unavailable";
+					return false;
+				};
+				CameraLink::CameraFitWorker worker(prod, env);
+
+				const LumaPair lp(uhd, 4.0, trueTx, 0.0);
+				rig.PublishInputs(3);
+				CameraLink::CameraFitJob job = CameraLinkTest::PanJob(3, trueTx + bias);
+				job.lumaFrom = std::make_shared<const std::vector<uint8_t>>(lp.a);
+				job.lumaTo = std::make_shared<const std::vector<uint8_t>>(lp.b);
+				job.lumaW = lp.w;
+				job.lumaH = lp.h;
+				job.lumaStep = lp.s;
+				Assert::IsTrue(worker.Submit(job));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+
+				Assert::AreEqual(1, unavailCalls, L"device factory attempted once on eligible R3 pair");
+				Assert::AreEqual(refinersBefore, CameraLink::CameraFitWorker::GpuRefinersCreated(),
+					L"failed device creation increments GpuRefinersCreated by 0");
+				Assert::AreEqual(uint64_t(1), worker.PhotoGpuFailures().Of(RefineGpuFailure::Unavailable),
+					L"PhotoGpuFailures() records RefineGpuFailure::Unavailable");
+				Assert::AreEqual(uint64_t(1), cFail.photoGpuUnavailable.load());
+				Assert::AreEqual(uint64_t(1), cFail.photoGpuCpuFallbacks.load(), L"CPU fallback visibly counted");
+				Assert::AreEqual(uint64_t(0), cFail.photoGpuRuns.load());
+				Assert::AreEqual(uint64_t(1), cFail.photoRefined.load(), L"CPU fallback completed refinement");
+
+				const std::string status = CameraLink::PhotometricStatusLine(cFail);
+				Assert::IsTrue(status.find("(cpu fallback):") != std::string::npos,
+					(L"PhotometricStatusLine must show '(cpu fallback):', got: " + std::wstring(status.begin(), status.end())).c_str());
+				Assert::IsTrue(status.find("cpu fallbacks 1") != std::string::npos && status.find("1 unavailable") != std::string::npos);
+
+				bool gpuFailedEngaged = false;
+				for (const FallbackCatalog::Decision& d : CameraLink::PhotometricDecisions(cFail, true))
+					if (std::string(d.id) == CameraLink::kIdPhotometricGpuFailed)
+						gpuFailedEngaged = d.engaged;
+				Assert::IsTrue(gpuFailedEngaged, L"Rule 4: kIdPhotometricGpuFailed fallback decision must engage");
+
+				std::shared_ptr<const CameraModel::CameraMotion> rec;
+				Assert::IsTrue(pool.Get(3, rec, true) && rec && rec->valid);
+				Assert::IsTrue(std::fabs(rec->params.h[2] - trueTx) < 0.05,
+					L"CPU fallback recovers true 10.0 px luma pan despite GPU Unavailable");
+			}
+		}
+
+#ifdef _WIN32
+		// W5-3 CE-R3-GPU-FORM (WARP end-to-end): active CameraFitWorker lazily creates 1 PhotometricRefinerGpu on the fitting
+		// thread, matches CPU PhotometricRefine within 1e-4 px, reuses the 1-plane upload cache on consecutive (pairFrom, pairTo)
+		// pairs, and calls InvalidateCache() on cut and ResetRenderPosition() (backed by same-ID stale-cache negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuWorkerReusesOnePlaneUploadCacheAndInvalidatesOnCutAndReset)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuWorkerReusesOnePlaneUploadCacheAndInvalidatesOnCutAndReset)
+		{
+			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+			Microsoft::WRL::ComPtr<ID3D11Device> warpDev;
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext> warpCtx;
+			HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+				warpDev.GetAddressOf(), nullptr, warpCtx.GetAddressOf());
+			if (FAILED(hr))
+				hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
+					warpDev.GetAddressOf(), nullptr, warpCtx.GetAddressOf());
+			Assert::IsTrue(SUCCEEDED(hr) && warpDev != nullptr && warpCtx != nullptr, L"WARP D3D11 device required");
+
+			const Frame uhd{ 3840, 2160 };
+			const double s = 4.0;
+			const int w = static_cast<int>(uhd.frameW / s);
+			const int h = static_cast<int>(uhd.frameH / s);
+			const double trueTx = 10.0, bias = 0.6;
+			const std::vector<R3Scenes::Wave> waves = R3Scenes::MakeWaves(29, s, 90.0);
+			auto renderAt = [&](double shiftX, uint64_t ditherSeed) -> std::shared_ptr<const std::vector<uint8_t>> {
+				return std::make_shared<const std::vector<uint8_t>>(R3Scenes::To8(
+					R3Scenes::RenderD(w, h, s, std::vector<R3Scenes::Layer>(1, R3Scenes::Shifted(waves, shiftX, 0.0)), 1.0, 0.0, ditherSeed, 1.0)));
+			};
+
+			// Continuous 6-frame pan trajectory (frames 0..5 shifting by +10 px per frame).
+			std::shared_ptr<const std::vector<uint8_t>> luma[6];
+			for (int i = 0; i < 6; ++i)
+				luma[i] = renderAt(trueTx * i, static_cast<uint64_t>(10 + i));
+
+			const int refinersBefore = CameraLink::CameraFitWorker::GpuRefinersCreated();
+			{
+				CameraLinkTest::Rig rig;
+				CameraLink::CameraRecordPool pool(32);
+				CameraLink::FitCounters gpuCounters;
+				CameraLink::CameraFitProducer gpuProd(CameraModel::Config(), &gpuCounters);
+				CameraLink::TimingFacts tf;
+				tf.measuredSourceHz = 24.0;
+				gpuProd.SetTimingFacts(tf);
+				gpuProd.NoteTiming();
+
+				CameraLink::CameraFitEnv env = rig.Env(&pool, &gpuCounters);
+				env.gpuPhotometric = true;
+				env.gpuDeviceFactory = [&warpDev, &warpCtx](ID3D11Device** outDev, ID3D11DeviceContext** outCtx, std::string*) -> bool {
+					warpDev.CopyTo(outDev);
+					warpCtx.CopyTo(outCtx);
+					return *outDev != nullptr && *outCtx != nullptr;
+				};
+				CameraLink::CameraFitWorker worker(gpuProd, env);
+				Assert::AreEqual(refinersBefore, CameraLink::CameraFitWorker::GpuRefinersCreated(),
+					L"lazy init: constructing CameraFitWorker creates 0 GPU refiners");
+
+				auto makeJob = [&](uint64_t seq, uint64_t fromId, uint64_t toId, double vecTx,
+					const std::shared_ptr<const std::vector<uint8_t>>& lf,
+					const std::shared_ptr<const std::vector<uint8_t>>& lt, bool cut = false) {
+					CameraLink::CameraFitJob j = CameraLinkTest::PanJob(seq, vecTx);
+					j.field->pairFrom = fromId;
+					j.field->pairTo = toId;
+					j.field->haveP2 = true;
+					j.field->p2Epoch = 1;
+					j.facts.cut = cut;
+					j.lumaFrom = lf;
+					j.lumaTo = lt;
+					j.lumaW = w;
+					j.lumaH = h;
+					j.lumaStep = s;
+					return j;
+				};
+
+				// Pair 1 (1 -> 2): cold start uploads 2 planes, creates 1 GPU refiner, and matches CPU reference within 1e-4 px.
+				rig.PublishInputs(2);
+				const CameraLink::CameraFitJob j1 = makeJob(2, 1, 2, trueTx + bias, luma[1], luma[2]);
+				CameraLink::FitCounters cpuCounters;
+				CameraLink::CameraFitProducer cpuProd(CameraModel::Config(), &cpuCounters);
+				cpuProd.SetTimingFacts(tf);
+				cpuProd.NoteTiming();
+				const CameraLink::CameraFitResult cpuRes1 = cpuProd.Fit(j1);
+
+				Assert::IsTrue(worker.Submit(j1));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(refinersBefore + 1, CameraLink::CameraFitWorker::GpuRefinersCreated(),
+					L"first eligible R3 job lazily creates exactly 1 PhotometricRefinerGpu");
+				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(), L"cold pair (1->2) uploads both luma planes");
+				Assert::AreEqual(uint64_t(1), gpuCounters.photoGpuRuns.load());
+				Assert::AreEqual(uint64_t(0), gpuCounters.photoGpuCpuFallbacks.load());
+				std::shared_ptr<const CameraModel::CameraMotion> gpuRec1;
+				Assert::IsTrue(pool.Get(2, gpuRec1, true) && gpuRec1 && gpuRec1->valid && cpuRes1.record);
+				Assert::IsTrue(std::fabs(gpuRec1->params.h[2] - trueTx) < 0.05, L"GPU R3 recovers true 10.0 px pan");
+				Assert::IsTrue(std::fabs(gpuRec1->params.h[2] - cpuRes1.record->params.h[2]) < 1e-4,
+					L"GPU-wired worker matches CPU PhotometricRefine within 1e-4 px");
+				Assert::IsTrue(CameraLink::PhotometricStatusLine(gpuCounters).find("(gpu):") != std::string::npos);
+
+				// Pair 2 (2 -> 3): consecutive pair reuses frame 2's cached GPU texture -> uploads ONLY 1 plane!
+				rig.PublishInputs(3);
+				Assert::IsTrue(worker.Submit(makeJob(3, 2, 3, trueTx + bias, luma[2], luma[3])));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(1, worker.LastPhotoUploadedPlanesForTest(),
+					L"steady consecutive pair (2->3) must reuse cached plane 2 and upload only 1 plane");
+				Assert::AreEqual(uint64_t(2), gpuCounters.photoGpuRuns.load());
+
+				// Pair 3 (3 -> 4) with cut = true: InvalidateCache() forces full 2-plane upload before AND after cut!
+				rig.PublishInputs(4);
+				Assert::IsTrue(worker.Submit(makeJob(4, 3, 4, trueTx + bias, luma[3], luma[4], true)));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(),
+					L"cut = true must call InvalidateCache() and upload 2 planes");
+
+				// Pair 4 (4 -> 5, post-cut): post-cut cache clear forces 2 planes once, then Pair 5 (5 -> 6) resumes 1-plane reuse!
+				rig.PublishInputs(5);
+				Assert::IsTrue(worker.Submit(makeJob(5, 4, 5, trueTx + bias, luma[4], luma[5], false)));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(), L"first pair after cut uploads 2 fresh planes");
+
+				const auto luma6 = renderAt(trueTx * 6, 16);
+				rig.PublishInputs(6);
+				Assert::IsTrue(worker.Submit(makeJob(6, 5, 6, trueTx + bias, luma[5], luma6, false)));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(1, worker.LastPhotoUploadedPlanesForTest(), L"pair (5->6) resumes 1-plane steady cache reuse");
+
+				// Same-ID stale-cache negative control vs ResetRenderPosition() invalidation:
+				// Construct a brand-new opposite pan (-8.0 px) reusing sequence IDs (fromId = 5, toId = 6).
+				const double revTx = -8.0;
+				const auto revA = renderAt(0.0, 91);
+				const auto revB = renderAt(revTx, 92);
+
+				// Negative control (WITHOUT ResetRenderPosition): repeating (5, 6) hits cached textures (0 planes uploaded)
+				// and cannot refine to -8.0 because GPU textures still hold the +10.0 pair!
+				rig.PublishInputs(7);
+				Assert::IsTrue(worker.Submit(makeJob(7, 5, 6, revTx + 0.5, revA, revB, false)));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(0, worker.LastPhotoUploadedPlanesForTest(),
+					L"negative control: without ResetRenderPosition(), reused IDs (5,6) hit stale GPU cache (0 uploads)");
+				std::shared_ptr<const CameraModel::CameraMotion> staleRec;
+				Assert::IsTrue(pool.Get(7, staleRec, true) && staleRec);
+				Assert::IsTrue((staleRec->verdictFlags & kVerdictPhotometricDisagreement) != 0
+					|| std::fabs(staleRec->params.h[2] - revTx) > 0.25,
+					L"negative control: stale +10.0 cached textures fail/disagree on -8.0 pan");
+
+				// Now call ResetRenderPosition(): InvalidateCache() fires, uploading 2 fresh planes and refining to -8.0!
+				worker.ResetRenderPosition(0);
+				gpuProd.NoteReset();
+				rig.PublishInputs(8);
+				Assert::IsTrue(worker.Submit(makeJob(8, 5, 6, revTx + 0.5, revA, revB, false)));
+				Assert::AreEqual(size_t(1), worker.ProcessQueued());
+				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(),
+					L"ResetRenderPosition() must call InvalidateCache() and upload 2 fresh planes even on reused IDs (5,6)");
+				std::shared_ptr<const CameraModel::CameraMotion> freshRec;
+				Assert::IsTrue(pool.Get(8, freshRec, true) && freshRec && freshRec->valid);
+				Assert::AreEqual(uint8_t(0), uint8_t(freshRec->verdictFlags & kVerdictPhotometricDisagreement));
+				Assert::IsTrue(std::fabs(freshRec->params.h[2] - revTx) < 0.05,
+					L"after ResetRenderPosition(), fresh GPU upload refines to true -8.0 px pan within 0.05 px");
+			}
+			warpCtx->ClearState();
+			warpCtx->Flush();
+		}
+#endif
 	};
 }

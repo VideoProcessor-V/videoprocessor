@@ -15,7 +15,9 @@
 // deterministic mode, no GPU).
 #include "CameraLinkTestSupport.h"
 #include <VP-V/core/PassTimerInbox.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraLabelFill.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLane.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 
@@ -353,6 +355,136 @@ namespace VideoProcessorTest
 			Assert::IsTrue(field->StateOf(1) == VpSkeleton::SlotState::Published, L"the worker's claim of the field slot succeeded");
 			Assert::AreEqual(uint64_t(0), rig.core.Counters().fieldClaimRefused.load(), L"no claim refused");
 			Assert::AreEqual(uint64_t(0), rig.core.Counters().fieldNoStorage.load(), L"the field storage reached the worker");
+		}
+
+		// W5-3 X2: CameraLane skeleton hooks stay 100% inert when unattached (camera_link == Off) or detached, and when attached
+		// observe P7/P8 seal outcomes and live-fill ONLY kP8CameraLabels from a sealed P7 + p7f_camera_fit_field (declining unsealed P7).
+		TEST_METHOD(CameraLaneSkeletonHooksStayInertWhenDetachedAndObserveSealAndLiveFillP8WhenAttached)
+		{
+			struct FakeExternalDemand : Vpv::Skeleton::IExternalDemand
+			{
+				const void* observedHost = nullptr;
+				SealObserver sealObs;
+				ExternalLiveFill liveFill;
+				int setSealCalls = 0;
+				int setLiveFillCalls = 0;
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+					const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				VpSkeleton::LaneLease LeaseFor(const void*, VpSkeleton::ProductId) override { return VpSkeleton::LaneLease(); }
+				void SetSealObserver(const void* host, SealObserver observer) override
+				{
+					observedHost = host;
+					sealObs = std::move(observer);
+					++setSealCalls;
+				}
+				void SetExternalLiveFill(const void* host, ExternalLiveFill fill) override
+				{
+					observedHost = host;
+					liveFill = std::move(fill);
+					++setLiveFillCalls;
+				}
+			};
+			struct FakeLabelDevice : CameraLink::ILabelDevice
+			{
+				int produced = 0;
+				CameraLink::LabelTarget lastTarget;
+				bool Produce(const CameraModel::CameraMotion&, const CameraLink::FieldCopy*, CameraLink::LabelTarget t) override
+				{
+					++produced;
+					lastTarget = t;
+					return true;
+				}
+				pl_tex TextureOf(CameraLink::LabelTarget t) const override
+				{
+					return reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x2000 + (t.live ? 0x100 : 0) + t.index));
+				}
+			};
+
+			LaneRig rig(true);
+			rig.core.SetFieldSources(rig.lane.Source(VpSkeleton::kCameraFitField), VpSkeleton::LaneLeaseSource());
+			rig.core.AttachLane(rig.lane.Source(VpSkeleton::kP7CameraFit));
+
+			FakeLabelDevice labelDev;
+			CameraLink::CameraLabelFill fill(rig.lane.Source(VpSkeleton::kP8CameraLabels), *rig.core.Link(), labelDev);
+			fill.SetFieldSource(rig.lane.Source(VpSkeleton::kCameraFitField));
+			rig.lane.SetLabelFill(&fill);
+
+			// 1. Camera-OFF / unattached state: strictly inert (0 hooks attached, 0 observations, 0 fills).
+			Assert::IsFalse(rig.lane.SkeletonHooksAttached());
+			Assert::AreEqual(uint64_t(0), rig.lane.SkeletonSealsObserved());
+			Assert::AreEqual(uint64_t(0), rig.lane.ExternalP8LiveFills());
+			Assert::AreEqual(uint64_t(0), rig.lane.ExternalP8LiveDeclines());
+
+			FakeExternalDemand demand;
+			int fakeHost = 0;
+			rig.lane.AttachSkeletonHooks(&demand, &fakeHost);
+			Assert::IsTrue(rig.lane.SkeletonHooksAttached());
+			Assert::IsTrue(static_cast<bool>(demand.sealObs) && static_cast<bool>(demand.liveFill));
+
+			// 2. Negative controls on live-fill hook:
+			// (a) Non-P8 external node (kP7CameraFit) is refused immediately without touching CameraLabelFill.
+			const VpSkeleton::Node* p7Node = rig.lane.Table()->NodeOf(VpSkeleton::kP7CameraFit);
+			const VpSkeleton::Node* p8Node = rig.lane.Table()->NodeOf(VpSkeleton::kP8CameraLabels);
+			Assert::IsNotNull(p7Node);
+			Assert::IsNotNull(p8Node);
+			VpAncestry::Header hdr;
+			Assert::IsFalse(demand.liveFill(*p7Node, 1, 0, hdr, 0), L"D-K1: P7 never runs live on render thread");
+			Assert::AreEqual(uint64_t(0), rig.lane.ExternalP8LiveDeclines(), L"non-P8 node ignored before P8 decline counter");
+			Assert::AreEqual(0, labelDev.produced);
+
+			// (b) P8 live-fill before P7(1) is sealed -> visibly declined (ExternalP8LiveDeclines == 1, fill.Counters().declined == 1).
+			CameraLink::CameraLane::Sealed bridgeSealed;
+			Assert::IsTrue(rig.Frame(1, bridgeSealed));
+			Assert::IsFalse(demand.liveFill(*p8Node, 1, 0, hdr, 0), L"unsealed P7(1) must decline P8 live fill");
+			Assert::AreEqual(uint64_t(1), rig.lane.ExternalP8LiveDeclines());
+			Assert::AreEqual(uint64_t(0), rig.lane.ExternalP8LiveFills());
+			Assert::AreEqual(uint64_t(1), fill.Counters().declined.load());
+			CameraLink::CameraLabelsView view;
+			Assert::IsFalse(fill.LabelsFor(1, CameraLink::CameraConsumer::GrainMap, view) || view.available,
+				L"negative control: declined live fill never serves stale/invented labels");
+
+			// 3. Positive case: publish P7(2) + p7f(2), seal P7(2) & p7f(2) in the table, then invoke X2 P8 live-fill & seal observer.
+			Assert::IsTrue(rig.Frame(2, bridgeSealed));
+			rig.Fit(2);
+			const VpIndicator::Stamp s2 = rig.indicator->StampOf(2);
+			Assert::IsTrue(rig.lane.Table()->Find(VpSkeleton::kP7CameraFit)->Seal(2, [&](const VpAncestry::Header& h) {
+				return VpIndicator::SameFor(h.honoured, s2, ~VpIndicator::CounterMask(0))
+					? VpSkeleton::SealReason::Accepted : VpSkeleton::SealReason::StampMismatch;
+			}) == VpSkeleton::SealOutcome::Sealed);
+			Assert::IsTrue(rig.lane.Table()->Find(VpSkeleton::kCameraFitField)->Seal(2, [&](const VpAncestry::Header& h) {
+				return VpIndicator::SameFor(h.honoured, s2, ~VpIndicator::CounterMask(0))
+					? VpSkeleton::SealReason::Accepted : VpSkeleton::SealReason::StampMismatch;
+			}) == VpSkeleton::SealOutcome::Sealed);
+
+			Assert::IsTrue(demand.liveFill(*p8Node, 2, 0, hdr, 0), L"sealed P7(2) + p7f(2) live-fills kP8CameraLabels");
+			Assert::AreEqual(uint64_t(1), rig.lane.ExternalP8LiveFills());
+			Assert::AreEqual(1, labelDev.produced);
+			Assert::IsTrue(labelDev.lastTarget.live && labelDev.lastTarget.index == 0);
+
+			VpSkeleton::ProductFrameResult r7{}, r8{};
+			r7.id = VpSkeleton::kP7CameraFit;
+			r7.final = VpSkeleton::SealOutcome::Sealed;
+			r7.liveFilled = false;
+			r8.id = VpSkeleton::kP8CameraLabels;
+			r8.final = VpSkeleton::SealOutcome::Sealed;
+			r8.liveFilled = true;
+			demand.sealObs(2, { r7, r8 });
+			Assert::AreEqual(uint64_t(1), rig.lane.SkeletonSealsObserved());
+			const CameraLink::CameraLane::SkeletonSealObservation obs = rig.lane.LastSkeletonSeal();
+			Assert::AreEqual(uint64_t(2), obs.seq);
+			Assert::IsTrue(obs.p7Sealed && obs.p8Sealed && obs.p8LiveFilled);
+
+			// 4. DetachSkeletonHooks clears callbacks on IExternalDemand AND flips alive guard so any retained copy is a no-op.
+			const auto staleObsCopy = demand.sealObs;
+			const auto staleFillCopy = demand.liveFill;
+			rig.lane.DetachSkeletonHooks();
+			Assert::IsFalse(rig.lane.SkeletonHooksAttached());
+			Assert::IsFalse(static_cast<bool>(demand.sealObs) || static_cast<bool>(demand.liveFill));
+			staleObsCopy(99, { r7, r8 });
+			Assert::IsFalse(staleFillCopy(*p8Node, 2, 0, hdr, 0));
+			Assert::AreEqual(uint64_t(1), rig.lane.SkeletonSealsObserved(), L"alive guard blocks stale observer copy after detach");
+			Assert::AreEqual(uint64_t(1), rig.lane.ExternalP8LiveFills(), L"alive guard blocks stale live-fill copy after detach");
 		}
 	};
 }

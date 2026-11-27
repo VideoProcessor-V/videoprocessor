@@ -43,10 +43,12 @@ namespace VectorDemandProductsTestsNs
 			noEngine.ofaPresent = false;
 			std::vector<ConsumerDecl> cs;
 			size_t checked = 0;
-			unsigned readsField = 0;   // the consumers that read the analysis field (P3): source field and output (DeclarationOf)
+			unsigned readsField = 0;   // S10J B-3: source-field / output consumers excluding CameraFit (which declares P2 only)
 			for (int i = 0; i < kConsumerCount; ++i)
-				if (DomainOf(ConsumerAt(i)) == Domain::SourceField || DomainOf(ConsumerAt(i)) == Domain::Output)
+				if ((DomainOf(ConsumerAt(i)) == Domain::SourceField || DomainOf(ConsumerAt(i)) == Domain::Output)
+					&& ConsumerAt(i) != Consumer::CameraFit)
 					readsField |= 1u << i;
+			const unsigned camFitBit = 1u << int(Consumer::CameraFit);
 			// Batch B fold (WAIVER-B1-ENGINE-06): the third dimension was the retired analysis-under-smooth-motion flag
 			// (DecideWith(in, under)); it now sweeps Input::pairsExpected, so every input of the one decision is covered and the
 			// count is unchanged.
@@ -82,10 +84,15 @@ namespace VectorDemandProductsTestsNs
 							// analysis field (DeclarationOf), so that equivalence held only without pairs. The graph holds P3 exactly when a
 							// served consumer reads it; the estimate never runs without it; without pairs the two are the same, as before.
 							const bool fieldRead = (d.served & readsField) != 0;
+							const bool camServed = (d.served & camFitBit) != 0;
 							Assert::AreEqual(fieldRead, g.Has(VpSkeleton::kP3AnalysisField));
-							Assert::IsTrue(!d.estimate || fieldRead, L"the render-time estimate makes a field a served consumer reads");
-							if (!in.pairsExpected)
+							Assert::IsTrue(!d.estimate || fieldRead || camServed,
+								L"the render-time estimate runs only for a P3 reader or CameraFit's seed field");
+							if (!in.pairsExpected && !camServed)
 								Assert::AreEqual(d.estimate, g.Has(VpSkeleton::kP3AnalysisField), L"no pairs: the matcher fallback makes every field");
+							if (d.served == camFitBit)
+								Assert::IsTrue(d.estimate && g.Has(VpSkeleton::kP2VectorPair) && !g.Has(VpSkeleton::kP3AnalysisField),
+									L"S10J B-3: CameraFit alone pulls kP2VectorPair (never kP3AnalysisField) while keeping seed estimate");
 							Assert::IsFalse(g.Has(VpSkeleton::kP4SourceStats));
 							if (d.producer) {
 								const Graph m = BuildGraph(reg, cs, noEngine);
@@ -114,6 +121,10 @@ namespace VectorDemandProductsTestsNs
 			const ConsumerDecl dither = DeclarationOf(Consumer::SigmaDelta);
 			Assert::IsTrue(dither.holdsSpan);
 			Assert::AreEqual(int(kConsumerIdBase + int(Consumer::SigmaDelta)), int(dither.id));
+			const ConsumerDecl camFit = DeclarationOf(Consumer::CameraFit);
+			Assert::AreEqual(1, int(camFit.count), L"S10J B-3: CameraFit declares kP2VectorPair only");
+			Assert::AreEqual(VpSkeleton::ProductId(VpSkeleton::kP2VectorPair), camFit.consumes[0].product);
+			Assert::IsFalse(camFit.holdsSpan);
 		}
 
 		TEST_METHOD(OnlyServedConsumersAreDeclaredInConsumerOrder)
