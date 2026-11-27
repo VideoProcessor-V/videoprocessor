@@ -242,7 +242,8 @@
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h",
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectResidualTests.cpp",
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectTrajectoryTests.cpp",
-    "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectRefineTests.cpp"
+    "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectRefineTests.cpp",
+    "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp"
   ],
   "forwarding_headers": [
     "src/VideoProcessor-Lib/MotionAhead.h",
