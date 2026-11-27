@@ -10,12 +10,14 @@
 #include <DebugLog.h>
 #include <DisplayRefreshRatePolicy.h>
 #include <GeneralRateLog.h>
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
 #include <VP-V/modules/input/signal/ResyncCallSites.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
@@ -47,6 +49,63 @@ namespace Vpv
 			{
 				double sigmaNs = 0.0;
 			};
+
+			// W4-6.2 / W4-6.8: acquire optional P9/P7 camera homography (converted from picture-centred to direct
+			// source-pixel row-major 3x3) and P8 GPU camera labels from the frame's SkeletonMemo (pin kept alive by caller).
+			void AcquireCameraHomographyAndLabels(VpSkeleton::SkeletonMemo* memo, uint64_t pairFrom, uint64_t pairTo,
+				int estW, int estH, float homographyOut[9], bool& hasHomography,
+				VpSkeleton::AcquireResult& labelsPinOut, pl_tex& labelsOut)
+			{
+				hasHomography = false;
+				labelsOut = nullptr;
+				labelsPinOut = VpSkeleton::AcquireResult();
+				if (!memo || pairTo == 0 || estW <= 0 || estH <= 0)
+					return;
+				VpSkeleton::AcquireResult cam = memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
+				if (!cam.Ok() || !cam.cpu || cam.cpuBytes == 0)
+					cam = memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
+				if (cam.Ok() && cam.cpu && cam.cpuBytes > 0)
+				{
+					CameraModel::CameraMotion rec;
+					if (CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec) &&
+						rec.valid && CameraModel::ReasonUsable(rec.reason) &&
+						((rec.pairFrom == 0 && rec.pairTo == 0 && rec.seq == pairTo) ||
+							(rec.pairFrom == pairFrom && rec.pairTo == pairTo)))
+					{
+						const CameraModel::Params& p = (rec.smoothed && rec.smoothedParams.type != CameraModel::ModelType::None)
+							? rec.smoothedParams : rec.params;
+						if (p.type != CameraModel::ModelType::None)
+						{
+							const double cx = !rec.picture.Empty() ? rec.picture.CentreX() : 0.5 * static_cast<double>(estW);
+							const double cy = !rec.picture.Empty() ? rec.picture.CentreY() : 0.5 * static_cast<double>(estH);
+							// H_pix = T(cx, cy) * H_centred * T(-cx, -cy)
+							const double* h = p.h;
+							const double a0 = h[0], a1 = h[1], a2 = h[2] - h[0] * cx - h[1] * cy;
+							const double b0 = h[3], b1 = h[4], b2 = h[5] - h[3] * cx - h[4] * cy;
+							const double c0 = h[6], c1 = h[7], c2 = h[8] - h[6] * cx - h[7] * cy;
+							const double pix[9] = {
+								a0 + cx * c0, a1 + cx * c1, a2 + cx * c2,
+								b0 + cy * c0, b1 + cy * c1, b2 + cy * c2,
+								c0,           c1,           c2
+							};
+							bool finite = true;
+							for (int i = 0; i < 9; ++i)
+							{
+								homographyOut[i] = static_cast<float>(pix[i]);
+								if (!std::isfinite(homographyOut[i]))
+									finite = false;
+							}
+							hasHomography = finite;
+						}
+					}
+				}
+				VpSkeleton::AcquireResult lbl = memo->Acquire(VpSkeleton::kP8CameraLabels, pairTo, VpSkeleton::AcquireForm::Gpu);
+				if (lbl.Ok() && lbl.gpu.resource != nullptr)
+				{
+					labelsOut = static_cast<pl_tex>(lbl.gpu.resource);
+					labelsPinOut = std::move(lbl);
+				}
+			}
 
 			void DitherExtraPassCallback(void* privateData, const struct pl_render_info* info)
 			{
@@ -904,10 +963,16 @@ namespace Vpv
 						motion.frameTrust = warpTrust;
 						motion.subField = warpSub;
 						motion.minTrustedShare = dejudder->GetSettings().minTrustedShare;
+						motion.softOcclusion = true;
 						for (int slot = 0; slot < 2; ++slot)
 							if (dejudderExtras.dejudderMaskSequence[slot] == f.nextSourceSequence && f.nextSourceSequence != 0 &&
 								motionValidity.Current(dejudderExtras.dejudderMaskEpoch[slot]))
 								motion.occlusionB = calls.Occlusion(slot);
+						const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host.host, f.sourceSequence);
+						VpSkeleton::AcquireResult interpLabelsPin;
+						AcquireCameraHomographyAndLabels(fm.memo.get(), f.sourceSequence, f.nextSourceSequence,
+							a.luma->params.w, a.luma->params.h, motion.homography, motion.hasHomography,
+							interpLabelsPin, motion.cameraLabels);
 						if (!frameInterpolator)
 							frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, d3d11->gpu);
 						frameInterpolator->SetGrain(activeSettings.interpolationGrain);
@@ -922,7 +987,6 @@ namespace Vpv
 						else
 						{
 							// POD1-H1 / S4 T-M1: share RunFrameInterpolationWithMemo with RunVpPhaseInterpolationHost.
-							const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host.host, f.sourceSequence);
 							interpOk = Vpv::MotionHost::RunFrameInterpolationWithMemo(*frameInterpolator, a, b, motion, shift,
 								activeSettings.interpolationFallback, warped, fm.memo.get(), f.sourceSequence, f.nextSourceSequence,
 								[&calls](const FallbackCatalog::Decision& d) { calls.SyncFallback(d); });
