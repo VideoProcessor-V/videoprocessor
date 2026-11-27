@@ -825,6 +825,7 @@ namespace VideoProcessorTest
 
 			const std::string kVpvActiveBody =
 				"[vprenderer.Default]\n"
+				"switch_refresh_rate: never\n"
 				"deband_vp: on\n"
 				"temporal_dither: off\n"
 				"source_geometry_detect: all\n"
@@ -837,6 +838,7 @@ namespace VideoProcessorTest
 
 			const std::string kOrigBody =
 				"[vprenderer.Default]\n"
+				"switch_refresh_rate: never\n"
 				"deband_vp: on\n"
 				"temporal_dither: off\n"
 				"source_geometry_detect: all\n"
@@ -922,7 +924,7 @@ namespace VideoProcessorTest
 			wc.lpszClassName = "VpOrigGateLiveTestWnd";
 			RegisterClassA(&wc);
 			session.hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-				"VP Orig Gate Live Test", WS_POPUP, -4000, -4000, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+				"VP Orig Gate Live Test", WS_POPUP, -4000, -4000, 640, 360, nullptr, nullptr, wc.hInstance, nullptr);
 			Assert::IsNotNull(session.hwnd, L"CreateWindowExA failed");
 			ShowWindow(session.hwnd, SW_SHOWNOACTIVATE);
 
@@ -930,7 +932,7 @@ namespace VideoProcessorTest
 				VideoConversionOverride::VIDEOCONVERSION_NONE, cfgPath.c_str(), &OrigGateCaptureLog);
 			Assert::IsNotNull(session.renderer, L"VideoProcessorLibplaceboCreateRenderer returned null");
 
-			const int W = 1920, H = 1080;
+			const int W = 640, H = 360;
 			VideoStateComPtr state = new VideoState();
 			state->valid = true;
 			state->displayMode = std::make_shared<DisplayMode>(W, H, false, 24000, 1001);
@@ -976,7 +978,8 @@ namespace VideoProcessorTest
 				{
 					const size_t slot = static_cast<size_t>(seq) % ring.size();
 					++seq;
-					const timingclocktime_t stamp = t0 + static_cast<timingclocktime_t>(static_cast<double>(seq * 20u) * ticksPerMs);
+					const timingclocktime_t stamp = t0 + static_cast<timingclocktime_t>(
+						static_cast<double>(seq) * (1001.0 * 1000.0 / 24000.0) * ticksPerMs);
 					VideoFrame vf(ring[slot].data(), seq, stamp, &bufs[slot], stamp);
 					session.renderer->OnVideoFrame(vf);
 					++sent;
@@ -986,7 +989,7 @@ namespace VideoProcessorTest
 						TranslateMessage(&msg);
 						DispatchMessageA(&msg);
 					}
-					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					std::this_thread::sleep_for(std::chrono::milliseconds(42));
 					RendererRenderLoad cur{};
 					lastCurOk = session.renderer->GetRenderLoad(cur);
 					lastCur = cur;

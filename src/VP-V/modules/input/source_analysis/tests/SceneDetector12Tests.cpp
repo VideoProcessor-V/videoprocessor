@@ -185,6 +185,23 @@ namespace SceneDetector12TestsNs
 			FillUniform(uniformCode10, lowSixBits);
 		}
 
+		P010TestFrame(const P010TestFrame& other)
+			: bytes(other.bytes), source(other.source)
+		{
+			source.data = bytes.data();
+		}
+
+		P010TestFrame& operator=(const P010TestFrame& other)
+		{
+			if (this != &other)
+			{
+				bytes = other.bytes;
+				source = other.source;
+				source.data = bytes.data();
+			}
+			return *this;
+		}
+
 		void FillUniform(uint16_t code10, uint8_t lowSixBits = 0)
 		{
 			const uint16_t word = static_cast<uint16_t>(((code10 & 0x3FFu) << 6) | (lowSixBits & 0x3Fu));

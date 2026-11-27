@@ -734,6 +734,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(std::fabs(gpuEntry1.record->params.h[2] - cpuRes1.record->params.h[2]) < 1e-4,
 					L"GPU-wired worker matches CPU PhotometricRefine within 1e-4 px");
 				Assert::IsTrue(CameraLink::PhotometricStatusLine(gpuCounters).find("(gpu):") != std::string::npos);
+				rig.Retire(2);
 
 				// Pair 2 (2 -> 3): consecutive pair reuses frame 2's cached GPU texture -> uploads ONLY 1 plane!
 				rig.PublishInputs(3);
@@ -742,6 +743,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1, worker.LastPhotoUploadedPlanesForTest(),
 					L"steady consecutive pair (2->3) must reuse cached plane 2 and upload only 1 plane");
 				Assert::AreEqual(uint64_t(2), gpuCounters.photoGpuRuns.load());
+				rig.Retire(3);
 
 				// Pair 3 (3 -> 4) with cut = true: GlobalModelFit skips photometric refinement on a scene cut (0 uploads,
 				// photoGpuRuns unchanged) AND CameraFitWorker calls InvalidateCache(), evicting Pair 2's cached plane 3.
@@ -751,6 +753,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0, worker.LastPhotoUploadedPlanesForTest(),
 					L"cut = true skips photometric refinement and resets last uploaded plane count to 0");
 				Assert::AreEqual(uint64_t(2), gpuCounters.photoGpuRuns.load(), L"cut = true does not run GPU photometric refinement");
+				rig.Retire(4);
 
 				// Pair 4 (3 -> 5, post-cut, reusing fromId = 3 that was cached as id[1] in Pair 2): proves cut = true genuinely
 				// called InvalidateCache() (without invalidation, fromId = 3 would hit cache and upload only 1 plane instead of 2!).
@@ -759,6 +762,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(size_t(1), worker.ProcessQueued());
 				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(), L"first pair after cut uploads 2 fresh planes even when reusing prior id 3");
 				Assert::AreEqual(uint64_t(3), gpuCounters.photoGpuRuns.load());
+				rig.Retire(5);
 
 				// Pair 5 (5 -> 6): resumes 1-plane steady cache reuse (reusing cached plane 5 holding luma[4], uploading luma[5] as id 6).
 				rig.PublishInputs(6);
@@ -766,6 +770,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(size_t(1), worker.ProcessQueued());
 				Assert::AreEqual(1, worker.LastPhotoUploadedPlanesForTest(), L"pair (5->6) resumes 1-plane steady cache reuse");
 				Assert::AreEqual(uint64_t(4), gpuCounters.photoGpuRuns.load());
+				rig.Retire(6);
 
 				// Same-ID stale-cache negative control vs ResetRenderPosition() invalidation:
 				// Construct a brand-new opposite pan (-8.0 px) reusing sequence IDs (fromId = 5, toId = 6).
@@ -785,6 +790,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue((staleEntry.record->verdictFlags & kVerdictPhotometricDisagreement) != 0
 					|| std::fabs(staleEntry.record->params.h[2] - revTx) > 0.25,
 					L"negative control: stale +10.0 cached textures fail/disagree on -8.0 pan");
+				rig.Retire(7);
 
 				// Now call ResetRenderPosition(): InvalidateCache() fires, uploading 2 fresh planes and refining to -8.0!
 				worker.ResetRenderPosition(0);
