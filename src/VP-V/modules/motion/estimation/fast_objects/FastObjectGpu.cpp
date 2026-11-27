@@ -3342,6 +3342,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			bool dormantCoarse = false;
 			bool madReused = false;
 			bool madWasComputed = false;
+			uint64_t madEpoch = 0;
+			uint32_t madNonZeroUsed = 0u;
 			bool madHadChroma = false;
 			bool madFadePrev = false;
 			bool madHasGuard = false;
@@ -3409,11 +3411,13 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		bool madFadePrev = false;
 		bool madHasGuard = false;
 		uint64_t madLastFrameIndex = 0;
+		uint64_t madEpoch = 0;
 		uint32_t framesSinceMad = 0u;
 		uint32_t madReuseCount = 0u;
 
 		void ResetMadState()
 		{
+			++madEpoch;
 			madWarm = false;
 			madDiffVarY = madDiffVarCb = madDiffVarCr = 0.0f;
 			madNonZero = 0u;
@@ -4317,6 +4321,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		slot.dormantCoarse = in.dormantCoarseMode;
 		slot.madReused = reuseSteadyMad;
 		slot.madWasComputed = needMadLuma;
+		slot.madEpoch = impl_->madEpoch;
+		slot.madNonZeroUsed = reuseSteadyMad ? impl_->madNonZero : 0u;
 		slot.madHadChroma = needMadChroma;
 		slot.madFadePrev = in.fadePrev;
 		slot.madHasGuard = hasGuard;
@@ -4388,7 +4394,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		out.cellW = slot.cellW;
 		out.cellH = slot.cellH;
 		out.abstainReason = slot.abstainReason;
-		out.madNonZeroSamples = slot.madReused ? impl_->madNonZero : (nrec.flagsGrow & 0x7FFFFFFFu);
+		out.madNonZeroSamples = slot.madReused ? slot.madNonZeroUsed : (nrec.flagsGrow & 0x7FFFFFFFu);
 		out.madFellBackToQuant = slot.madReused ? false : ((nrec.flagsGrow & 0x80000000u) != 0u);
 		out.madReusedFromPrev = slot.madReused;
 		out.chromaUsed = slot.chromaUsed;
@@ -4398,8 +4404,9 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		out.noiseSigmaCbEst = (dvCb > 0.0f) ? std::sqrt(dvCb) : slot.noiseSigmaCbEst;
 		out.noiseSigmaCrEst = (dvCr > 0.0f) ? std::sqrt(dvCr) : slot.noiseSigmaCrEst;
 
-		// Update steady-frame MAD cache when a fresh GPU MAD readback completes (never cache quant fallback).
-		if (slot.madWasComputed)
+		// Update steady-frame MAD cache when a fresh same-epoch GPU MAD readback completes
+		// (never cache quant fallback, and never let pre-cut in-flight slots resurrect stale MAD; M5-AUD-H1).
+		if (slot.madWasComputed && slot.madEpoch == impl_->madEpoch)
 		{
 			if (!out.madFellBackToQuant && dvY > 0.0f)
 			{
@@ -4411,12 +4418,19 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 					impl_->madHasGuard == slot.madHasGuard &&
 					impl_->madBitDepth == slot.madBitDepth &&
 					impl_->madScale == slot.madScale;
+				auto blendStationaryVar = [](float oldVar, float newVar) -> float
+				{
+					// Gate 1/2 EMA smoothing to stationary variance ratios [0.25x, 4.0x] ([0.5x, 2.0x] sigma);
+					// snap immediately on large unflagged noise regime steps (M5-AUD-M2).
+					if (oldVar > 0.0f && newVar >= 0.25f * oldVar && newVar <= 4.0f * oldVar)
+						return 0.5f * oldVar + 0.5f * newVar;
+					return newVar;
+				};
 				if (sameStream)
 				{
-					// Elementary 1/2 EMA smoothing across steady refreshes prevents single-frame noise jitter.
-					impl_->madDiffVarY = 0.5f * impl_->madDiffVarY + 0.5f * dvY;
-					impl_->madDiffVarCb = 0.5f * impl_->madDiffVarCb + 0.5f * dvCb;
-					impl_->madDiffVarCr = 0.5f * impl_->madDiffVarCr + 0.5f * dvCr;
+					impl_->madDiffVarY = blendStationaryVar(impl_->madDiffVarY, dvY);
+					impl_->madDiffVarCb = blendStationaryVar(impl_->madDiffVarCb, dvCb);
+					impl_->madDiffVarCr = blendStationaryVar(impl_->madDiffVarCr, dvCr);
 				}
 				else
 				{
@@ -4442,7 +4456,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 				impl_->ResetMadState();
 			}
 		}
-		else if (slot.madReused)
+		else if (slot.madReused && slot.madEpoch == impl_->madEpoch)
 		{
 			impl_->madLastFrameIndex = slot.frameIndex;
 		}
@@ -4525,6 +4539,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		}
 		if (in.sceneDiscontinuity)
 		{
+			if (impl_)
+				impl_->ResetMadState();
 			lastFailure_ = GpuFailure::None;
 			lastError_.clear();
 			out.abstainReason = AbstainReason::SceneDiscontinuity;
@@ -4777,6 +4793,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			BuildGpuGuardGrid(cpuIn, cfg.maxMinorAxisFrac, impl_->guardScratch);
 			context->UpdateSubresource(impl_->texGuard.Get(), 0, nullptr, impl_->guardScratch.data(),
 				static_cast<UINT>(cpuIn.guardGridW) * sizeof(uint32_t), 0);
+		}
+		else
+		{
+			// Clear stale cached guard mask on wantGuard: true -> false transitions (M5-AUD-M1).
+			impl_->guardScratch.clear();
 		}
 
 		size_t vram = static_cast<size_t>(impl_->w) * static_cast<size_t>(impl_->h) * sizeof(float) * 3u;
