@@ -451,11 +451,11 @@ namespace VideoProcessorTest
 			Assert::IsTrue(rig.lane.Table()->Find(VpSkeleton::kP7CameraFit)->Seal(2, [&](const VpAncestry::Header& h) {
 				return VpIndicator::SameFor(h.honoured, s2, ~VpIndicator::CounterMask(0))
 					? VpSkeleton::SealReason::Accepted : VpSkeleton::SealReason::StampMismatch;
-			}) == VpSkeleton::SealOutcome::Sealed);
+			}).outcome == VpSkeleton::SealOutcome::Sealed);
 			Assert::IsTrue(rig.lane.Table()->Find(VpSkeleton::kCameraFitField)->Seal(2, [&](const VpAncestry::Header& h) {
 				return VpIndicator::SameFor(h.honoured, s2, ~VpIndicator::CounterMask(0))
 					? VpSkeleton::SealReason::Accepted : VpSkeleton::SealReason::StampMismatch;
-			}) == VpSkeleton::SealOutcome::Sealed);
+			}).outcome == VpSkeleton::SealOutcome::Sealed);
 
 			Assert::IsTrue(demand.liveFill(*p8Node, 2, 0, hdr, 0), L"sealed P7(2) + p7f(2) live-fills kP8CameraLabels");
 			Assert::AreEqual(uint64_t(1), rig.lane.ExternalP8LiveFills());

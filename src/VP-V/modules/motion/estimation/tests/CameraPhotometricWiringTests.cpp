@@ -553,9 +553,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(worker.Submit(noLumaJob));
 				Assert::AreEqual(size_t(1), worker.ProcessQueued());
 				Assert::AreEqual(0, factoryCalls, L"lazy init must not run when job carries no luma");
-				std::shared_ptr<const CameraModel::CameraMotion> vecOnlyRec;
-				Assert::IsTrue(pool.Get(1, vecOnlyRec, true) && vecOnlyRec && vecOnlyRec->valid);
-				Assert::IsTrue(std::fabs(vecOnlyRec->params.h[2] - trueTx) > 0.4,
+				CameraLink::PoolEntry vecOnlyEntry;
+				Assert::IsTrue(pool.Get(1, vecOnlyEntry, true) && vecOnlyEntry.record && vecOnlyEntry.record->valid);
+				Assert::IsTrue(std::fabs(vecOnlyEntry.record->params.h[2] - trueTx) > 0.4,
 					L"same-input negative control: without R3 luma, worker fit stays stuck on biased ~10.6 pan");
 
 				// (b) 1080p quarter-res luma (skipped by PhotometricFormPasses BEFORE refineHook): factory still uncalled!
@@ -629,9 +629,9 @@ namespace VideoProcessorTest
 						gpuFailedEngaged = d.engaged;
 				Assert::IsTrue(gpuFailedEngaged, L"Rule 4: kIdPhotometricGpuFailed fallback decision must engage");
 
-				std::shared_ptr<const CameraModel::CameraMotion> rec;
-				Assert::IsTrue(pool.Get(3, rec, true) && rec && rec->valid);
-				Assert::IsTrue(std::fabs(rec->params.h[2] - trueTx) < 0.05,
+				CameraLink::PoolEntry recEntry;
+				Assert::IsTrue(pool.Get(3, recEntry, true) && recEntry.record && recEntry.record->valid);
+				Assert::IsTrue(std::fabs(recEntry.record->params.h[2] - trueTx) < 0.05,
 					L"CPU fallback recovers true 10.0 px luma pan despite GPU Unavailable");
 			}
 		}
@@ -697,10 +697,12 @@ namespace VideoProcessorTest
 					const std::shared_ptr<const std::vector<uint8_t>>& lf,
 					const std::shared_ptr<const std::vector<uint8_t>>& lt, bool cut = false) {
 					CameraLink::CameraFitJob j = CameraLinkTest::PanJob(seq, vecTx);
-					j.field->pairFrom = fromId;
-					j.field->pairTo = toId;
-					j.field->haveP2 = true;
-					j.field->p2Epoch = 1;
+					auto mutableField = std::make_shared<CameraLink::FieldCopy>(*j.field);
+					mutableField->pairFrom = fromId;
+					mutableField->pairTo = toId;
+					mutableField->haveP2 = true;
+					mutableField->p2Epoch = 1;
+					j.field = std::move(mutableField);
 					j.facts.cut = cut;
 					j.lumaFrom = lf;
 					j.lumaTo = lt;
@@ -726,10 +728,10 @@ namespace VideoProcessorTest
 				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(), L"cold pair (1->2) uploads both luma planes");
 				Assert::AreEqual(uint64_t(1), gpuCounters.photoGpuRuns.load());
 				Assert::AreEqual(uint64_t(0), gpuCounters.photoGpuCpuFallbacks.load());
-				std::shared_ptr<const CameraModel::CameraMotion> gpuRec1;
-				Assert::IsTrue(pool.Get(2, gpuRec1, true) && gpuRec1 && gpuRec1->valid && cpuRes1.record);
-				Assert::IsTrue(std::fabs(gpuRec1->params.h[2] - trueTx) < 0.05, L"GPU R3 recovers true 10.0 px pan");
-				Assert::IsTrue(std::fabs(gpuRec1->params.h[2] - cpuRes1.record->params.h[2]) < 1e-4,
+				CameraLink::PoolEntry gpuEntry1;
+				Assert::IsTrue(pool.Get(2, gpuEntry1, true) && gpuEntry1.record && gpuEntry1.record->valid && cpuRes1.record);
+				Assert::IsTrue(std::fabs(gpuEntry1.record->params.h[2] - trueTx) < 0.05, L"GPU R3 recovers true 10.0 px pan");
+				Assert::IsTrue(std::fabs(gpuEntry1.record->params.h[2] - cpuRes1.record->params.h[2]) < 1e-4,
 					L"GPU-wired worker matches CPU PhotometricRefine within 1e-4 px");
 				Assert::IsTrue(CameraLink::PhotometricStatusLine(gpuCounters).find("(gpu):") != std::string::npos);
 
@@ -773,10 +775,10 @@ namespace VideoProcessorTest
 				Assert::AreEqual(size_t(1), worker.ProcessQueued());
 				Assert::AreEqual(0, worker.LastPhotoUploadedPlanesForTest(),
 					L"negative control: without ResetRenderPosition(), reused IDs (5,6) hit stale GPU cache (0 uploads)");
-				std::shared_ptr<const CameraModel::CameraMotion> staleRec;
-				Assert::IsTrue(pool.Get(7, staleRec, true) && staleRec);
-				Assert::IsTrue((staleRec->verdictFlags & kVerdictPhotometricDisagreement) != 0
-					|| std::fabs(staleRec->params.h[2] - revTx) > 0.25,
+				CameraLink::PoolEntry staleEntry;
+				Assert::IsTrue(pool.Get(7, staleEntry, true) && staleEntry.record);
+				Assert::IsTrue((staleEntry.record->verdictFlags & kVerdictPhotometricDisagreement) != 0
+					|| std::fabs(staleEntry.record->params.h[2] - revTx) > 0.25,
 					L"negative control: stale +10.0 cached textures fail/disagree on -8.0 pan");
 
 				// Now call ResetRenderPosition(): InvalidateCache() fires, uploading 2 fresh planes and refining to -8.0!
@@ -787,10 +789,10 @@ namespace VideoProcessorTest
 				Assert::AreEqual(size_t(1), worker.ProcessQueued());
 				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(),
 					L"ResetRenderPosition() must call InvalidateCache() and upload 2 fresh planes even on reused IDs (5,6)");
-				std::shared_ptr<const CameraModel::CameraMotion> freshRec;
-				Assert::IsTrue(pool.Get(8, freshRec, true) && freshRec && freshRec->valid);
-				Assert::AreEqual(uint8_t(0), uint8_t(freshRec->verdictFlags & kVerdictPhotometricDisagreement));
-				Assert::IsTrue(std::fabs(freshRec->params.h[2] - revTx) < 0.05,
+				CameraLink::PoolEntry freshEntry;
+				Assert::IsTrue(pool.Get(8, freshEntry, true) && freshEntry.record && freshEntry.record->valid);
+				Assert::AreEqual(uint8_t(0), uint8_t(freshEntry.record->verdictFlags & kVerdictPhotometricDisagreement));
+				Assert::IsTrue(std::fabs(freshEntry.record->params.h[2] - revTx) < 0.05,
 					L"after ResetRenderPosition(), fresh GPU upload refines to true -8.0 px pan within 0.05 px");
 			}
 			warpCtx->ClearState();

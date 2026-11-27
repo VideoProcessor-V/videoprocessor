@@ -5755,7 +5755,8 @@ namespace SkeletonModuleTestsNs
 			const VpSkeleton::LaneLease p7Lease = demand->LeaseFor(rig.Host(), VpSkeleton::kP7CameraFit);
 			Assert::IsNotNull(p7Lease.table);
 			Assert::IsNotNull(p7Lease.indicator);
-			for (VpSkeleton::ProductId pid : { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField })
+			const VpSkeleton::ProductId p7Pids[2] = { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField };
+			for (VpSkeleton::ProductId pid : p7Pids)
 			{
 				VpSkeleton::SlotSet* set = p7Lease.table->Find(pid);
 				Assert::IsNotNull(set);

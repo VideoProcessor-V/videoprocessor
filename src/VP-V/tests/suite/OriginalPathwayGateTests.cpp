@@ -1149,13 +1149,14 @@ namespace VideoProcessorTest
 				pc.cadenceRepeat = false;
 				pc.renderMs = 6.25;
 				int dummyNative = 7;
-				pc.native = &dummyNative;
+				IDXGISwapChain* const dummySwapChain = reinterpret_cast<IDXGISwapChain*>(&dummyNative);
+				pc.native = dummySwapChain;
 
 				const Vpv::Skeleton::SlotPresentFacts facts = Vpv::Skeleton::FactsOf(
 					fc, pc, VpSkeleton::SpareTrigger::AfterLastExtra, 14.0 /* moduleRenderMs fallback */, 1000.0 / 60.0);
 				Assert::AreEqual(6.25, facts.renderMs, 1e-12, L"FactsOf must prefer host PresentContext::renderMs over moduleRenderMs");
 				Assert::AreEqual(24000.0 / 1001.0, facts.captureRateHz, 1e-9, L"FactsOf must forward host captureRateHz");
-				Assert::IsTrue(pc.native == &dummyNative, L"PresentContext::native must remain untouched");
+				Assert::IsTrue(pc.native == dummySwapChain, L"PresentContext::native must remain untouched");
 
 				// Fallback when host renderMs == 0 (unit-test callers): uses moduleRenderMs.
 				RE::PresentContext pcZero = pc;
@@ -1168,7 +1169,7 @@ namespace VideoProcessorTest
 				presenter.originalPathway = false;
 				const VpSkeleton::SpareReport vpvRep = feed.OnAfterPresent(spareHost, facts, &presenter);
 				Assert::IsTrue(vpvRep.outcome != VpSkeleton::SpareOutcome::Off, L"VP-V pathway feeds measured budget to SpareHost");
-				Assert::IsTrue(feed.BudgetMs() > 30.0, L"23.976p period (~41.71 ms) minus 6.25 ms render minus 10% guard > 30 ms");
+				Assert::IsTrue(feed.Budget().budgetMs > 30.0, L"23.976p period (~41.71 ms) minus 6.25 ms render minus 10% guard > 30 ms");
 
 				// Same-input negative control on Original pathway: returns Off and clears spareSlotMs to 0.
 				presenter.spareSlotMs.store(3.5, std::memory_order_release);
@@ -1177,7 +1178,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(origRep.outcome == VpSkeleton::SpareOutcome::Off, L"Original pathway must return SpareOutcome::Off");
 				Assert::AreEqual(0.0, presenter.spareSlotMs.load(std::memory_order_acquire), 0.0,
 					L"Original pathway must clear presenter.spareSlotMs");
-				Assert::AreEqual(0.0, feed.BudgetMs(), 0.0);
+				Assert::AreEqual(0.0, feed.Budget().budgetMs, 0.0);
 			}
 
 			// ---- 3. G2 + P-07: Original SRM skip vs VP-V active control + live ResetEntrancePlan ----
