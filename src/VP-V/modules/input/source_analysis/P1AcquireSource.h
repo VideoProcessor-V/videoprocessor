@@ -68,6 +68,12 @@ namespace VpFrameAnalysis
 			if (m_offer)
 				m_offer(seq, source);
 			const VpSkeleton::AcquireResult r = m_acquire(seq);
+			if (!r.Ok() && r.cause == VpSkeleton::AcquireCause::FrameReleased)
+			{
+				how = VpSkeleton::P1ReadKind::Released;
+				m_released.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
 			// Exact size: the P1 product of THIS source's dims is half + quarter (HalfLumaBytes), as the lane's own published
 			// read requires (AnalysisLane.h ReadPublishedBytes); any other size is another frame geometry, never reinterpreted.
 			if (!r.Ok() || r.cpu == nullptr || r.cpuBytes != VpLaneProducts::HalfLumaBytes(dims))
@@ -104,11 +110,12 @@ namespace VpFrameAnalysis
 		uint64_t OwnDecode() const { return m_ownDecode.load(std::memory_order_relaxed); }   // refused: producer keeps its own codes
 		uint64_t FilledAtRead() const { return m_filledAtRead.load(std::memory_order_relaxed); }   // memo: this read ran the fill
 		uint64_t MemoReused() const { return m_memoReused.load(std::memory_order_relaxed); }       // memo: reused an earlier fill
+		uint64_t Released() const { return m_released.load(std::memory_order_relaxed); }           // R22: frame invalidated / flushed mid-fill or retired
 
 	private:
 		AcquireFn m_acquire;
 		uint8_t m_p1TapMsbShift = kExactP1TapMsbShift;
 		OfferFn m_offer;
-		std::atomic<uint64_t> m_acquired{ 0 }, m_unread{ 0 }, m_ownDecode{ 0 }, m_filledAtRead{ 0 }, m_memoReused{ 0 };
+		std::atomic<uint64_t> m_acquired{ 0 }, m_unread{ 0 }, m_ownDecode{ 0 }, m_filledAtRead{ 0 }, m_memoReused{ 0 }, m_released{ 0 };
 	};
 }

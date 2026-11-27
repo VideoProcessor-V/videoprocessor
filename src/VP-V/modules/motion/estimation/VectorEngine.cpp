@@ -2112,6 +2112,8 @@ namespace VpMotion
 				append("engine luma read directly (P1 not available) " + std::to_string(s.p1OwnReads) + " of " +
 					std::to_string(s.p1OwnReads + s.p1Reads) + " frames");
 			}
+			if (s.p1Released != 0)   // R22: frame invalidated/flushed before or mid-P1 fill; skipped without private decode (never silent)
+				append("P1 flushed/released skips " + std::to_string(s.p1Released));
 			const MotionAhead::Producer::Stats ps = motionProducer->GetStats();
 			if (ps.behind)
 			{

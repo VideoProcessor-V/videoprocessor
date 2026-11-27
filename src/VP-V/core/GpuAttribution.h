@@ -55,7 +55,7 @@ namespace GpuAttribution
 		// VP render-pass hooks inside pl_render_image (PassTimerHook has no per-hook defaultOwner)
 		// and stage-level VP passes sharing the entrance dispatch (W23-IR-M4).
 		static const char* const kOwned[][2] = {
-			{ "VP extended range:", "extended_range" },
+			{ "VP extended range:", "extended_range" }, { "VP crossfade:", "crossfade_mix" },
 			{ "VideoProcessor de-judder: cache A", "dejudder_cache" },
 			{ "VideoProcessor occlusion mask", "occlusion_mask" },
 			{ "VideoProcessor deband", "deband" },

@@ -16,7 +16,8 @@ namespace VpSkeleton {
 enum class P1ReadKind : uint8_t {
     None,            // neither: the caller keeps its own decode (and shows it)
     LanePublished,   // the lane's published (or sealed) P1, copied under the slot seqlock
-    LiveFill         // the lane had not made it: the same law through the frame's shared luma decode
+    LiveFill,        // the lane had not made it: the same law through the frame's shared luma decode
+    Released         // frame invalidated / flushed (AcquireCause::FrameReleased): caller skips stale frame without private decode
 };
 
 // The outcome of one seqlocked copy of a lane-published product (AnalysisLane.h ReadPublishedBytes).

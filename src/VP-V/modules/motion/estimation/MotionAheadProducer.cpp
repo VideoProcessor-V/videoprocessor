@@ -311,6 +311,7 @@ namespace MotionAhead
 	}
 
 	Producer::Producer()
+		: p1ReleasedCount(0), stoppingAtomic(false)
 	{
 		// Camfix R1: the temporal hints are OFF by default (owner 2026-11-12 04:52, doc 91 A/H, register 115 #40); the diagnostic
 		// opt-in VP_NVOF_TEMPORAL_HINTS=1 (exactly "1") turns them on, and Ctrl+I shows it while it is in force.
@@ -357,6 +358,7 @@ namespace MotionAhead
 		device.Release();
 		context.Release();
 		stopping = false;
+		stoppingAtomic.store(false, std::memory_order_release);
 		jobs.clear();
 		requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b (Stop answered them already; never a broken promise)
 		testEngine.reset();
@@ -832,6 +834,7 @@ namespace MotionAhead
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			stopping = true;
+			stoppingAtomic.store(true, std::memory_order_release);
 			jobs.clear();
 			requestStats.unavailable += requests.FailAll(OnDemand::Status::Unavailable);   // W2-C5b: every waiting request answered
 		}
@@ -1163,13 +1166,8 @@ namespace MotionAhead
 		const auto started = std::chrono::steady_clock::now();
 		const double queueWaitMs = job.submitTime.time_since_epoch().count() != 0 ?
 			(std::max)(0.0, std::chrono::duration<double, std::milli>(started - job.submitTime).count()) : 0.0;
-		int halfW = 0, halfH = 0;
-		if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, "motion_ahead"))
-			return true;   // not a readable frame, or a size this producer does not make: nothing published (the consumer takes the matcher path, shown as a fallback)
-		const double lumaMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-		if (!EnsureSize(halfW, halfH)) return false;
-		ReleaseStaleRequestTextures(halfW, halfH);   // W2-C5b
-		// A new continuity generation clears the P2 slot and the chain.
+		if (stoppingAtomic.load(std::memory_order_acquire))
+			return true;
 		// Re-check S1: never back below a generation a no-walk request already started (it would wipe the request's pair).
 		if (requestOwnsGeneration && job.generation < slot->Generation())
 		{
@@ -1177,6 +1175,13 @@ namespace MotionAhead
 			++requestStats.staleJobs;
 			return true;
 		}
+		int halfW = 0, halfH = 0;
+		if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, "motion_ahead"))
+			return true;   // not a readable frame, flushed/released, or a size this producer does not make: nothing published (the consumer takes the matcher path, shown as a fallback)
+		const double lumaMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+		if (!EnsureSize(halfW, halfH)) return false;
+		ReleaseStaleRequestTextures(halfW, halfH);   // W2-C5b
+		// A new continuity generation clears the P2 slot and the chain.
 		requestOwnsGeneration = false;
 		if (slot->Generation() != job.generation)
 		{
@@ -1296,6 +1301,8 @@ namespace MotionAhead
 		// The engine half: the skeleton's P1 (one decode per frame, Acquire from this thread) when it has the frame and the
 		// codes are the engine's (every format since MAP-RGB-LUMA-PROXY); on no source or a miss HalfLuma8 reads the same shared luma
 		// plane / sampler (no private luma law) and the miss is counted (requestStats.p1OwnReads) and shown (VectorEngine::ProducerStatusSegment).
+		if (stoppingAtomic.load(std::memory_order_acquire))
+			return false;
 		std::shared_ptr<VpSkeleton::IP1Source> p1;
 		{
 			std::lock_guard<std::mutex> lock(p1Mutex);
@@ -1304,6 +1311,15 @@ namespace MotionAhead
 		VpSkeleton::P1ReadKind how = VpSkeleton::P1ReadKind::None;
 		if (!(p1 && luma.IsValid() && p1->ReadEngine8(sequence, luma, buffer, halfW, halfH, how) && how != VpSkeleton::P1ReadKind::None))
 		{
+			// R22: a frame invalidated/flushed (BumpEpoch/FrameReleased) or a stopping producer must skip cleanly
+			// rather than falling back to a private HalfLuma8 U3 CPU decode on a dead frame; counted visibly.
+			if (how == VpSkeleton::P1ReadKind::Released)
+			{
+				p1ReleasedCount.fetch_add(1, std::memory_order_relaxed);
+				return false;
+			}
+			if (stoppingAtomic.load(std::memory_order_acquire))
+				return false;
 			if (!HalfLuma8(luma, buffer, halfW, halfH, &frontPool))
 				return false;   // not a readable frame: nothing to do, not a failure
 			// GF-P4 MUST-12: U3 is a private copy only when the producer decoded the half luma itself (a shared P1 read is not).
@@ -1695,6 +1711,7 @@ namespace MotionAhead
 		RequestStats s = requestStats;
 		s.p1Reads = p1ReadCount.load(std::memory_order_relaxed);
 		s.p1OwnReads = p1OwnReadCount.load(std::memory_order_relaxed);
+		s.p1Released = p1ReleasedCount.load(std::memory_order_relaxed);
 		return s;
 	}
 
@@ -2046,6 +2063,7 @@ namespace MotionAhead
 		std::lock_guard<std::mutex> lock(mutex);
 		error.clear();
 		stopping = false;
+		stoppingAtomic.store(false, std::memory_order_release);
 		jobs.clear();
 		requests.FailAll(OnDemand::Status::Unavailable);
 		testEngine = seam ? std::move(seam) : std::make_shared<TestEngine>();
