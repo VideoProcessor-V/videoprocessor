@@ -23332,7 +23332,6 @@ void LibplaceboVideoRenderer::EnqueueFrame(VideoFrame& videoFrame,
 			queuedFrame.gapFrames = gapFrames;
 			queuedFrame.filmHz = filmHz;
 			queuedFrame.filmUpdate = filmUpdate;
-			if (!file) queuedFrame.cadenceFacts = Vpv::Ingress::Take(m_pulldownFrameFacts);   // C7b: taken once per captured frame (IngressPolicy.inl sets it) // VPV-HOOK
 			if (file)
 			{
 				queuedFrame.fileFrame = true;
@@ -23345,7 +23344,7 @@ void LibplaceboVideoRenderer::EnqueueFrame(VideoFrame& videoFrame,
 			const int64_t diagEnqueueQpc = queuedFrame.enqueueQpc;
 			m_frameQueue.push_back(std::move(queuedFrame));
 			m_repeatPreservingDrops = 0;   // carried by this frame
-			RendererExtension::IngressFor(m_impl.get(), sourceSequence, enqueueGeneration, reinterpret_cast<uintptr_t>(frameState.p), activePictureIdentity.sourceFormatGeneration, videoFrame.GetCounter(), static_cast<int64_t>(videoFrame.GetTimingTimestamp()), m_timingClock ? static_cast<int64_t>(m_timingClock->TimingClockTicksPerSecond()) : 0, gapBefore, gapFrames, gapCause, videoFrame.IsSourceDiscontinuity() || (file && file->discontinuity), file != nullptr, file ? 0.0 : m_measuredFrameRate.load(std::memory_order_relaxed), resyncOverflowSeq);   // VPV-HOOK
+			Vpv::HostAccess::OnFrameEnqueued(*this, m_frameQueue.back(), file, resyncOverflowSeq);   // VPV-HOOK
 			// Report-a-problem: the frame queued for rendering (queue depth after it).
 			RecordRendererFrame(DiagnosticHistory::StageRendererIngest, videoFrame.GetCounter(),
 				videoFrame.GetTimingTimestamp(), m_frameQueue.size(), 0,
@@ -27125,37 +27124,7 @@ void LibplaceboVideoRenderer::ConversionLoop()
 			}
 			m_queueChanged.notify_all();
 		}
-		RendererExtension::AfterPublishFor(m_impl.get(), published && error.empty(), &frame, &state, publishedExtension);   // VPV-HOOK
-		if (analyse)
-		{
-			// WP-23: prepared once here (the cache every later walk reuses), measured off this thread.
-			try
-			{
-				const VideoState& analysedState = *analysed.state;
-				if (analysedState.displayMode)
-				{
-					const auto prepared = Impl::PrepareFrameAnalysis(analysed.frame, analysedState, analysed.converted,
-						analysed.analysis, AnalysisSourceProfile::QueuedCapture,
-						analysed.activePictureIdentity.sourceFormatGeneration, false, analysedState.dolbyVisionTunnel);
-					if (!m_impl->pipelineSlots.OriginalPathway())   // VPV-HOOK: the frame-analysis store (WP-23) never runs in Original
-					{   // VPV-HOOK
-						const FrameAnalysis::Cadence cadenceRecord = Vpv::Ingress::ToRecord(analysed.cadenceFacts);   // C7b: only built while the store is on (analyse) // VPV-HOOK
-						m_impl->frameAnalysis.OnArrival(analysed.sourceSequence, prepared.source, FrameAnalysis::Rect{},   // VPV-HOOK
-							analysed.arrivalQpc, analysed.cadenceRepeat, analysed.cadenceFacts.valid ? &cadenceRecord : nullptr); // VPV-HOOK
-					}   // VPV-HOOK
-				}
-			}
-			catch (const std::exception& e)
-			{
-				DebugLog::Log("Frame analysis: frame %llu skipped: %s", static_cast<unsigned long long>(sequence), e.what());
-			}
-			analysed.frame.SourceBufferRelease();
-			std::string behind;
-			if (m_impl->frameAnalysis.FallbackReason(behind))
-				m_impl->EngageFallback(FrameAnalysis::kFallbackId, behind);
-			else
-				m_impl->ReleaseFallback(FrameAnalysis::kFallbackId);
-		}
+		Vpv::HostAccess::OnConvertedPublished(*this, published && error.empty(), frame, state, publishedExtension, analyse, analysed, sequence);   // VPV-HOOK
 	}
 	DebugLog::Log("Alpha conversion worker stopped");
 }
@@ -27538,19 +27507,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                 activePicturePreviewFrames.push_back(m_frameQueue[index]);
                 activePicturePreviewFrames.back().frame.SourceBufferAddRef();
             }
-            // Look-ahead verification (owner 2026-10-16): with source_resolution auto,
-            // the queued frames after the current one (not cadence repeats), up to 4,
-            // whatever Bill's active-picture look-ahead is set to. Only frames already
-            // queued: no waiting; an empty or short queue simply gives fewer.
-            if (m_impl && !m_impl->pipelineSlots.OriginalPathway())   // VPV-HOOK: optical flow ahead (MotionAheadWalk.h), never in Original
-                MotionAhead::CollectQueueAhead(m_impl.get(), m_frameQueue, motionAheadFrames);   // VPV-HOOK
-            if (m_impl && m_impl->sourceAutoActive.load(std::memory_order_acquire))
-                for (size_t index = 1; index < m_frameQueue.size() && sourceAheadFrames.size() < 4; ++index)
-                {
-                    if (m_frameQueue[index].cadenceRepeat || !m_frameQueue[index].state) continue;
-                    sourceAheadFrames.push_back(m_frameQueue[index]);
-                    sourceAheadFrames.back().frame.SourceBufferAddRef();
-                }
+            Vpv::HostAccess::CollectPreviewAhead(*this, motionAheadFrames, sourceAheadFrames);   // VPV-HOOK
             // Prepare both independent owned windows. At configured depth2,
             // the next-source outward proof still needs its third future source.
             // The first selected source stays the admission/retirement minimum.
@@ -27722,33 +27679,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		// of the current policy and of analysis success.
 		for (QueuedFrame& preview : activePicturePreviewFrames)
 			preview.frame.SourceBufferRelease();
-		if (!motionAheadFrames.empty())
-		{
-			const auto handoffStarted = SteadyClock::now();
-			MotionAhead::AheadView<Impl, QueuedFrame, ITimingClock> aheadView{ *m_impl, motionAheadFrames, m_timingClock, m_measuredFrameRate };
-			MotionAhead::RunQueueWalk(aheadView);
-			for (QueuedFrame& ahead : motionAheadFrames)
-				ahead.frame.SourceBufferRelease();
-			motionAheadFrames.clear();
-			// The render loop's share (the critical path): measured, reported with the stats.
-			const double handoffMs = std::chrono::duration<double, std::milli>(SteadyClock::now() - handoffStarted).count();
-			m_impl->motionHandoffMaxMs = (std::max)(m_impl->motionHandoffMaxMs.load(std::memory_order_relaxed), handoffMs);
-			m_impl->motionHandoffTotalMs = m_impl->motionHandoffTotalMs.load(std::memory_order_relaxed) + handoffMs;
-			m_impl->motionHandoffCount.fetch_add(1, std::memory_order_relaxed);
-		}
-		if (!sourceAheadFrames.empty())
-		{
-			SourceResolution::SourceAheadView<Impl, QueuedFrame> sourceView{ *m_impl, sourceAheadFrames };
-			SourceResolution::RunAheadWalk(sourceView);
-			if (!m_impl->sourceAheadLogged)
-			{
-				m_impl->sourceAheadLogged = true;
-				DebugLog::Log("Source resolution look-ahead: watching %zu queued frame(s) ahead", sourceAheadFrames.size());
-			}
-			for (QueuedFrame& ahead : sourceAheadFrames)
-				ahead.frame.SourceBufferRelease();
-			sourceAheadFrames.clear();
-		}
+		Vpv::HostAccess::RunPreviewAheadWalks(*this, motionAheadFrames, sourceAheadFrames);   // VPV-HOOK
 
 		{
 			const auto waitStarted = SteadyClock::now();
@@ -27854,7 +27785,6 @@ void LibplaceboVideoRenderer::RenderLoop()
 				m_frameQueue.front().cadenceDeadlineSeconds;
 			currentFileFrame = m_frameQueue.front().fileFrame;
 			currentFileMotionOff = m_frameQueue.front().fileMotionOff;
-			RendererExtension::NotifyFrame(RendererExtension::FramePhase::Begin, m_impl.get(), static_cast<int64_t>(sourceSequence)); // VPV-HOOK: the one FrameSeal (resync), then the readers at their sites
 			const auto& dequeued = m_frameQueue.front();
 			if (dequeued.state && dequeued.state->dolbyVisionTunnel)
 			{
@@ -27879,25 +27809,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 			else
 				m_activePictureTimeline.MarkConsumed(
 					dequeued.activePictureIdentity);
-			if (dequeued.gapBefore && m_impl)
-				RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Gap, m_impl.get(), -1, 0, 0, 0, dequeued.gapCause); // VPV-HOOK: motion invalidation, the gap's cause for the log
-			// ABI 37: a file discontinuity (seek, frame step, rate change) is a source
-			// discontinuity at this frame: the one vectors-valid state and the resolution
-			// evidence start over, as on a capture resync.
-			if (dequeued.fileDiscontinuity && m_impl)
-			{
-				RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Discontinuity, m_impl.get()); // VPV-HOOK: motion invalidation (seek)
-				m_impl->vpv.sourceAnalysis.sourceMonitor.Discontinuity("file discontinuity (seek, step or rate change)");
-			}
-			// A format change without a reset (normally a Reset comes first: then this is
-			// a harmless second invalidation). Releases the de-judder's resources.
-			if (m_impl && m_impl->motionLastStateReset.exchange(false, std::memory_order_acq_rel))
-				motionLastState = nullptr;
-			if (m_impl && motionLastState && state && motionLastState->valid && state->valid &&
-				!SameDejudderVideoState(motionLastState, state))
-				RendererExtension::NotifyQueue(RendererExtension::QueueEvent::FormatChange, m_impl.get()); // VPV-HOOK: motion invalidation
-			if (state)
-				motionLastState = state;
+			Vpv::HostAccess::OnFrameDequeued(*this, dequeued, state, sourceSequence, motionLastState);   // VPV-HOOK
 			m_frameQueue.pop_front();
 			if (m_impl)   // WP-24: arm the repeat cache only for a frame the queue holds a repeat of
 				m_impl->repeatNextQueued = !m_frameQueue.empty() && m_frameQueue.front().cadenceRepeat &&
@@ -28702,15 +28614,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 								m_frameQueue.front().gapBefore = true;
 								m_frameQueue.front().gapCause = "backlog flush";
 								m_frameQueue.front().gapFrames = 0;   // a flush: never a gap-fill pair
-								RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Drop, m_impl.get(), static_cast<int64_t>(m_frameQueue.front().sourceSequence), 0, static_cast<uint32_t>(droppedFrames), 1); // VPV-HOOK: kept-run hole
-								// A held shed of the late frames keeps the steering and render-ahead's anchor
-								// (the queue is back at its hold, not restarted).
-								if (m_impl && backlogDecision.restartsTiming)
-								{
-									RendererExtension::NotifyQueue(RendererExtension::QueueEvent::BacklogFlush, m_impl.get());   // VPV-HOOK M2 P5b-5: the timeline's steering starts over (de-judder module)
-									if (m_impl->RenderAheadActive())
-										m_impl->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);
-								}
+								Vpv::HostAccess::NotifyBacklogDrop(*this, m_frameQueue.front().sourceSequence, droppedFrames, backlogDecision.restartsTiming);   // VPV-HOOK
 							}
 							queueAfter = m_frameQueue.size();
 							if (!m_frameQueue.empty())

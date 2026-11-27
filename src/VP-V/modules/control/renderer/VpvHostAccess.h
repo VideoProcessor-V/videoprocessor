@@ -6,6 +6,7 @@
 // access to LibplaceboVideoRenderer and its Impl without adding per-feature declarations or
 // virtuals to Bill's header. Shared VP-V header (compiled by VpvRenderer.cpp -> 0 TU).
 
+#include <cstddef>
 #include <cstdint>
 
 class LibplaceboVideoRenderer;
@@ -86,5 +87,27 @@ namespace Vpv
 		static bool DrawFrame(HostImpl& h, const struct pl_frame& source, const struct pl_frame& destination,
 			struct pl_render_params& parameters, const struct pl_frame& image, uint64_t sourceSequence,
 			uint64_t nextSourceSequence, bool cadenceRepeat);
+
+		// Stage B S1/S2 lock-safe dispatch consolidations (strictly P-01).
+		static void NotifyBacklogDrop(LibplaceboVideoRenderer& r, uint64_t nextSeq, size_t droppedFrames, bool restartsTiming);
+
+		template<class QueuedFrameT, class ExternalTimingT>
+		static void OnFrameEnqueued(LibplaceboVideoRenderer& r, QueuedFrameT& queued,
+			const ExternalTimingT* file, uint64_t resyncOverflowSeq);
+
+		template<class VideoStatePtrT, class SharedVoidPtrT, class QueuedFrameT>
+		static void OnConvertedPublished(LibplaceboVideoRenderer& r, bool ok, const VideoFrame& frame,
+			const VideoStatePtrT& state, SharedVoidPtrT& publishedExtension,
+			bool analyse, QueuedFrameT& analysed, uint64_t sequence);
+
+		template<class QueuedFrameT, class VideoStatePtrT>
+		static void OnFrameDequeued(LibplaceboVideoRenderer& r, const QueuedFrameT& dequeued,
+			const VideoStatePtrT& state, uint64_t sourceSequence, VideoStatePtrT& motionLastState);
+
+		template<class FrameVecT>
+		static void CollectPreviewAhead(LibplaceboVideoRenderer& r, FrameVecT& motionAheadFrames, FrameVecT& sourceAheadFrames);
+
+		template<class FrameVecT>
+		static void RunPreviewAheadWalks(LibplaceboVideoRenderer& r, FrameVecT& motionAheadFrames, FrameVecT& sourceAheadFrames);
 	};
 }
