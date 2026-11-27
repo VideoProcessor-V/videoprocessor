@@ -12,6 +12,7 @@
 #include <VP-V/modules/output/presentation/PresenterAfterPresent.h>
 #include <VP-V/modules/output/presentation/OpenLoopDisplayRate.h>
 #include <DisplayRefreshRatePolicy.h>
+#include <VP-V/core/OverloadOrder.h>
 
 #include <algorithm>
 #include <chrono>
@@ -3199,6 +3200,625 @@ namespace RenderAheadPolicyTest
 			Assert::IsTrue(r.ran);
 			Assert::AreEqual(0u, chain.queuedPresents, L"no present made");
 			Assert::AreEqual(1, chain.reads, L"one statistics read");
+		}
+	};
+
+	// W4-1 / GEM-182 (verdict-V6 R2, IC-2 R7): when SkeletonModule connects the ONE OverloadArbiter, Presenter::UpdateGate
+	// syncs from ExtrasAllowed without running a second budget timer, preserves extrasConfiguredForArbiter across held extras
+	// (preventing 1-frame oscillation), resets cleanly on ResetGate / SetOriginalPathway, and stays bit-exact when disconnected.
+	TEST_CLASS(RenderAheadOverloadArbiterSyncTests)
+	{
+	public:
+		static VpSkeleton::SlotBudget ArbiterLoad(double periodMs, double renderMs, double usedMs)
+		{
+			VpSkeleton::SlotBudget b = {};
+			b.periodMs = periodMs;
+			b.renderMs = renderMs;
+			b.usedMs = usedMs;
+			b.budgetMs = periodMs - renderMs - periodMs * 0.1;
+			b.measured = true;
+			return b;
+		}
+
+		TEST_METHOD(OverloadArbiterIsSingleControllerAndStepsTdBeforeExtras)
+		{
+			const double ps = 1.0 / 24.0, pd = 1.0 / 60.0;
+			const int maxExtras = MaxExtras(ps / pd);
+			Assert::AreEqual(2, maxExtras);
+
+			Presenter connected;
+			Presenter standalone;   // In-test negative control: exact same cost trace with !overloadArbiterConnected
+			VpSkeleton::OverloadArbiter arbiter;
+
+			for (int i = 0; i < 12; ++i)
+			{
+				const double t = -0.5 + i * 0.02;
+				connected.newFrameCost.Add(t, 27.0);
+				connected.extraCostOwn.Add(t, 7.0);
+				connected.estimateCost.Add(t, 2.0);
+				standalone.newFrameCost.Add(t, 27.0);
+				standalone.extraCostOwn.Add(t, 7.0);
+				standalone.estimateCost.Add(t, 2.0);
+			}
+			connected.SyncOverloadState(true, true);
+
+			const VpSkeleton::SlotBudget overBudget = ArbiterLoad(ps * 1000.0, 30.0, 10.0);   // u > 1.0
+			bool sawFillOff = false, sawTd1 = false, sawTd0 = false, sawHold = false;
+			bool standaloneDroppedWhileTdActive = false;
+
+			for (int frame = 0; frame <= 216; ++frame)   // 0 .. 9.0 s at 24 Hz
+			{
+				const double now = frame * ps;
+				connected.newFrameCost.Add(now, 27.0);
+				connected.extraCostOwn.Add(now, 7.0);
+				connected.estimateCost.Add(now, 2.0);
+				standalone.newFrameCost.Add(now, 27.0);
+				standalone.extraCostOwn.Add(now, 7.0);
+				standalone.estimateCost.Add(now, 2.0);
+
+				PresenterGateFrame gf;
+				gf.sourcePeriod = ps;
+				gf.displayPeriod = pd;
+				gf.maxExtras = maxExtras;
+				gf.l1Available = true;
+				gf.late = (frame == 120);   // single late slip at t = 5.0 s while TD is still stepping down
+
+				const PresenterGateResult rc = connected.UpdateGate(now, gf);
+				const PresenterGateResult rs = standalone.UpdateGate(now, gf);
+				Assert::IsTrue(connected.extrasConfiguredForArbiter);
+				Assert::IsTrue(rc.evaluated);
+				Assert::IsFalse(rc.probing);
+
+				const VpSkeleton::OverloadState ov = arbiter.Step(now * 1000.0, overBudget, connected.extrasConfiguredForArbiter, 2);
+				connected.SyncOverloadState(true, VpSkeleton::ExtrasAllowed(ov));
+
+				if (ov.step == VpSkeleton::OverloadStep::FillOff)
+				{
+					sawFillOff = true;
+					Assert::AreEqual(0, connected.gate.Level(), L"FillOff: extras must stay at full level 0");
+					if (rs.level > 0) standaloneDroppedWhileTdActive = true;
+				}
+				else if (ov.step == VpSkeleton::OverloadStep::TdStepDown)
+				{
+					if (ov.tdTier == 1) sawTd1 = true;
+					if (ov.tdTier == 0) sawTd0 = true;
+					Assert::AreEqual(0, connected.gate.Level(), L"TdStepDown: extras must NOT drop while TD steps down");
+					Assert::IsFalse(connected.l1);
+					if (rs.level > 0) standaloneDroppedWhileTdActive = true;
+				}
+				else if (ov.step == VpSkeleton::OverloadStep::ExtrasStepDown && rc.level == HoldLevel(maxExtras))
+				{
+					if (!sawHold)
+					{
+						sawHold = true;
+						Assert::IsTrue(rc.change.changed);
+						Assert::AreEqual(0, rc.change.from);
+						Assert::AreEqual(HoldLevel(maxExtras), rc.change.to);
+						Assert::AreEqual(std::string("overload arbiter: extras stepped down"), std::string(rc.change.why));
+						Assert::IsFalse(connected.l1, L"hold level disables L1 too");
+					}
+				}
+			}
+
+			Assert::IsTrue(sawFillOff && sawTd1 && sawTd0 && sawHold, L"reached FillOff -> TdStepDown(1) -> TdStepDown(0) -> ExtrasStepDown");
+			Assert::IsTrue(standaloneDroppedWhileTdActive,
+				L"Negative control: standalone Gate::Update dropped extras prematurely at 2 s while TD was still active");
+		}
+
+		TEST_METHOD(ExtrasConfiguredForArbiterPreventsOscillationAndResetsCleanly)
+		{
+			const double ps = 1.0 / 24.0, pd = 1.0 / 60.0;
+			const int maxExtras = MaxExtras(ps / pd);
+			const VpSkeleton::SlotBudget overBudget = ArbiterLoad(ps * 1000.0, 30.0, 10.0);
+			const VpSkeleton::SlotBudget underBudget = ArbiterLoad(ps * 1000.0, 12.0, 2.0);   // u < 0.85
+
+			Presenter p;
+			VpSkeleton::OverloadArbiter arbiter;
+			VpSkeleton::OverloadArbiter naiveSpentTimeArbiter;   // Negative control: feeds extrasSpentTime (false when held)
+			p.SyncOverloadState(true, true);
+
+			PresenterGateFrame gf;
+			gf.sourcePeriod = ps;
+			gf.displayPeriod = pd;
+			gf.maxExtras = maxExtras;
+
+			double now = 0.0;
+			int naiveGateLevel = 0;
+			// Drive to ExtrasStepDown (tdTier = 2 -> 8.5 s over).
+			for (int i = 0; i <= 205; ++i, now += ps)
+			{
+				p.newFrameCost.Add(now, 30.0);
+				if (p.gate.Level() < HoldLevel(maxExtras))
+					p.extraCostOwn.Add(now, 7.0);
+				p.UpdateGate(now, gf);
+				const VpSkeleton::OverloadState ov = arbiter.Step(now * 1000.0, overBudget, p.extrasConfiguredForArbiter, 2);
+				p.SyncOverloadState(true, VpSkeleton::ExtrasAllowed(ov));
+
+				const bool naiveExtrasSpent = naiveGateLevel < HoldLevel(maxExtras);
+				const VpSkeleton::OverloadState nov = naiveSpentTimeArbiter.Step(now * 1000.0, overBudget, naiveExtrasSpent, 2);
+				naiveGateLevel = VpSkeleton::ExtrasAllowed(nov) ? 0 : HoldLevel(maxExtras);
+			}
+			// Sync the held level on the next frame.
+			Assert::IsTrue(p.UpdateGate(now, gf).level == HoldLevel(maxExtras));
+			now += ps;
+
+			// Hold for 300 frames with ZERO extraCostOwn samples arriving (held extras spend 0 GPU ms), under hold-band load
+			// (u = 0.95) so neither Deeper nor Shallower fires by timer — only the !extrasActive rule could cause oscillation.
+			const VpSkeleton::SlotBudget holdBand = ArbiterLoad(ps * 1000.0, 0.60 * ps * 1000.0, 0.255 * ps * 1000.0);
+			const unsigned long long upBeforeHold = arbiter.StepsUp();
+			int gateChangesDuringHold = 0;
+			for (int i = 0; i < 300; ++i, now += ps)
+			{
+				p.newFrameCost.Add(now, 26.0);   // no extraCostOwn added while held
+				const PresenterGateResult r = p.UpdateGate(now, gf);
+				if (r.change.changed) ++gateChangesDuringHold;
+				Assert::IsTrue(p.extrasConfiguredForArbiter, L"cadence still wants extras while gate holds them");
+				Assert::AreEqual(HoldLevel(maxExtras), r.level);
+				const VpSkeleton::OverloadState ov = arbiter.Step(now * 1000.0, holdBand, p.extrasConfiguredForArbiter, 2);
+				p.SyncOverloadState(true, VpSkeleton::ExtrasAllowed(ov));
+				Assert::IsTrue(ov.step == VpSkeleton::OverloadStep::ExtrasStepDown);
+
+				const bool naiveExtrasSpent = naiveGateLevel < HoldLevel(maxExtras);
+				const VpSkeleton::OverloadState nov = naiveSpentTimeArbiter.Step(now * 1000.0, overBudget, naiveExtrasSpent, 2);
+				naiveGateLevel = VpSkeleton::ExtrasAllowed(nov) ? 0 : HoldLevel(maxExtras);
+			}
+			Assert::AreEqual(0, gateChangesDuringHold, L"zero gate oscillation across 300 held frames");
+			Assert::AreEqual(upBeforeHold, arbiter.StepsUp(), L"arbiter never bounced out of ExtrasStepDown");
+			Assert::IsTrue(naiveSpentTimeArbiter.StepsUp() >= 2ull,
+				L"Negative control: feeding extrasSpentTime instead of extrasConfiguredForArbiter oscillates out of ExtrasStepDown");
+
+			// Recover under budget (5 s under -> ExtrasStepDown -> TdStepDown) and verify clean release + zero oscillation.
+			bool released = false;
+			int postReleaseChanges = 0;
+			for (int i = 0; i < 450; ++i, now += ps)
+			{
+				p.newFrameCost.Add(now, 12.0);
+				p.extraCostOwn.Add(now, 3.0);
+				const PresenterGateResult r = p.UpdateGate(now, gf);
+				if (r.change.changed)
+				{
+					if (!released && r.change.to == 0)
+					{
+						released = true;
+						Assert::AreEqual(HoldLevel(maxExtras), r.change.from);
+						Assert::AreEqual(std::string("overload arbiter: extras allowed"), std::string(r.change.why));
+					}
+					else if (released)
+					{
+						++postReleaseChanges;
+					}
+				}
+				const VpSkeleton::OverloadState ov = arbiter.Step(now * 1000.0, underBudget, p.extrasConfiguredForArbiter, 2);
+				p.SyncOverloadState(true, VpSkeleton::ExtrasAllowed(ov));
+			}
+			Assert::IsTrue(released, L"under-budget recovery restores extras to level 0");
+			Assert::AreEqual(0, postReleaseChanges, L"zero oscillation after recovery");
+
+			// Cadence drop to 60p on 60 Hz (maxExtras == 0) clears extrasConfiguredForArbiter.
+			PresenterGateFrame matched = gf;
+			matched.sourcePeriod = pd;
+			matched.maxExtras = 0;
+			p.UpdateGate(now, matched);
+			Assert::IsFalse(p.extrasConfiguredForArbiter);
+
+			// ResetGate clears extrasConfiguredForArbiter while preserving overloadArbiterConnected.
+			p.SyncOverloadState(true, false);
+			p.UpdateGate(now + pd, gf);
+			Assert::IsTrue(p.extrasConfiguredForArbiter);
+			Assert::AreEqual(HoldLevel(maxExtras), p.gate.Level());
+			Assert::AreEqual(HoldLevel(maxExtras), p.ResetGate());
+			Assert::IsFalse(p.extrasConfiguredForArbiter);
+			Assert::IsTrue(p.overloadArbiterConnected, L"ResetGate must not disconnect the arbiter");
+			Assert::AreEqual(0, p.gate.Level());
+
+			// SetOriginalPathway(true, now) clears connection, allows extras, clears configured flag, and resets gate.
+			p.SyncOverloadState(true, false);
+			p.UpdateGate(now + 2.0 * pd, gf);
+			Assert::AreEqual(HoldLevel(maxExtras), p.gate.Level());
+			Assert::IsTrue(p.SetOriginalPathway(true, now + 3.0 * pd));
+			Assert::IsFalse(p.overloadArbiterConnected);
+			Assert::IsTrue(p.overloadExtrasAllowed);
+			Assert::IsFalse(p.extrasConfiguredForArbiter);
+			Assert::AreEqual(0, p.gate.Level());
+			const PresenterGateResult origRes = p.UpdateGate(now + 4.0 * pd, gf);
+			Assert::IsFalse(origRes.evaluated);
+			Assert::AreEqual(0, origRes.level);
+			Assert::IsFalse(p.SetOriginalPathway(false, now + 5.0 * pd));
+
+			// Disconnected Presenter matches fresh legacy Presenter bit-for-bit across 500 frames.
+			Presenter fresh;
+			p.ResetGate();
+			p.SyncOverloadState(false, true);
+			std::mt19937 rng(182u);
+			std::uniform_real_distribution<double> costDist(5.0, 35.0);
+			double t = 100.0;
+			for (int i = 0; i < 500; ++i, t += ps)
+			{
+				const double nf = costDist(rng), ex = costDist(rng) * 0.25, est = 1.5;
+				fresh.newFrameCost.Add(t, nf);
+				fresh.extraCostOwn.Add(t, ex);
+				fresh.estimateCost.Add(t, est);
+				p.newFrameCost.Add(t, nf);
+				p.extraCostOwn.Add(t, ex);
+				p.estimateCost.Add(t, est);
+				gf.late = (i % 97 == 50);
+				const PresenterGateResult rf = fresh.UpdateGate(t, gf);
+				const PresenterGateResult rp = p.UpdateGate(t, gf);
+				Assert::AreEqual(rf.level, rp.level);
+				Assert::AreEqual(rf.evaluated, rp.evaluated);
+				Assert::AreEqual(rf.probing, rp.probing);
+				Assert::AreEqual(rf.change.changed, rp.change.changed);
+				Assert::AreEqual(rf.change.from, rp.change.from);
+				Assert::AreEqual(rf.change.to, rp.change.to);
+				Assert::AreEqual(std::string(rf.change.why), std::string(rp.change.why));
+				Assert::AreEqual(rf.input.costs.newFrameMs, rp.input.costs.newFrameMs);
+				Assert::AreEqual(rf.input.costs.extraMs, rp.input.costs.extraMs);
+			}
+		}
+	};
+
+	// W4-2 / SK-PERF-RA / GEM-174 (verdict-V6 PERF-1, plan-CG-gemini-packages s4): cached nearest-rank P95 in CostWindow
+	// with zero-pop Trim preservation, rejected-sample preservation, and redundant-sort elimination in Presenter::UpdateGate.
+	TEST_CLASS(RenderAheadGateCostTests)
+	{
+	public:
+		static double OracleNearestRankP95(const std::deque<std::pair<double, double>>& samples)
+		{
+			if (samples.empty()) return 0.0;
+			std::vector<double> v;
+			v.reserve(samples.size());
+			for (const auto& s : samples) v.push_back(s.second);
+			std::sort(v.begin(), v.end());
+			const size_t c = static_cast<size_t>(std::ceil(0.95 * static_cast<double>(v.size())));
+			const size_t k = c > 0 ? c - 1 : 0;
+			return v[k < v.size() ? k : v.size() - 1];
+		}
+
+		// T1: deterministic fill 300 and kCapacity (2048) UpdateGate cost benchmark (non-timing assertions only).
+		TEST_METHOD(UpdateGateCostBench)
+		{
+			const size_t fills[] = { 300u, CostWindow::kCapacity };
+			for (size_t fill : fills)
+			{
+				// (fill - 0.5) intervals span 5.0 s strictly without landing on the exact s.first == now - 5.0 boundary.
+				const double stepSec = CostWindow::kWindowSeconds / (static_cast<double>(fill) - 0.5);
+				double runsNs[3] = {};
+				for (int rep = 0; rep < 3; ++rep)
+				{
+					Presenter p;
+					std::mt19937 rng(4200u + static_cast<unsigned>(fill) + static_cast<unsigned>(rep));
+					std::uniform_real_distribution<double> nf(8.0, 22.0), ex(2.0, 6.0), est(0.5, 2.0);
+					double now = 10.0;
+					for (size_t i = 0; i < fill; ++i)
+					{
+						now += stepSec;
+						p.newFrameCost.Add(now, nf(rng));
+						p.extraCostOwn.Add(now, ex(rng));
+						p.extraCostExternal.Add(now, ex(rng));
+						p.estimateCost.Add(now, est(rng));
+					}
+					Assert::AreEqual(fill, p.newFrameCost.Count());
+					Assert::AreEqual(fill, p.extraCostOwn.Count());
+					Assert::AreEqual(fill, p.extraCostExternal.Count());
+					Assert::AreEqual(fill, p.estimateCost.Count());
+
+					PresenterGateFrame f;
+					f.sourcePeriod = 1.0 / 24.0;
+					f.displayPeriod = 1.0 / 60.0;
+					f.l1Available = true;
+					f.maxExtras = 2;
+
+					size_t evaluatedCount = 0;
+					const auto t0 = std::chrono::steady_clock::now();
+					for (int call = 0; call < 20000; ++call)
+					{
+						now += stepSec;
+						p.newFrameCost.Add(now, nf(rng));
+						p.extraCostOwn.Add(now, ex(rng));
+						p.extraCostExternal.Add(now, ex(rng));
+						p.estimateCost.Add(now, est(rng));
+						const PresenterGateResult r = p.UpdateGate(now, f);
+						if (r.evaluated) ++evaluatedCount;
+					}
+					const auto t1 = std::chrono::steady_clock::now();
+					runsNs[rep] = std::chrono::duration<double, std::nano>(t1 - t0).count() / 20000.0;
+
+					Assert::AreEqual<size_t>(20000u, evaluatedCount);
+					Assert::AreEqual(fill, p.newFrameCost.Count());
+					Assert::AreEqual(fill, p.extraCostOwn.Count());
+					Assert::AreEqual(fill, p.extraCostExternal.Count());
+					Assert::AreEqual(fill, p.estimateCost.Count());
+				}
+				std::sort(runsNs, runsNs + 3);
+				char msg[160] = {};
+				std::snprintf(msg, sizeof(msg), "RA-GATE-BENCH fill=%zu ns_per_call=%.1f\n", fill, runsNs[1]);
+				Logger::WriteMessage(msg);
+			}
+		}
+
+		// T2a: bit-exact P95 parity vs fresh std::sort nearest-rank across 300 & 2048 fills + 20,000 seeded adversarial ops.
+		TEST_METHOD(CachedP95EqualsAFreshNearestRankSort)
+		{
+			// Explicit fill=300 and fill=2048 (+ overflow past 2048) check.
+			for (size_t targetFill : { size_t(300), CostWindow::kCapacity })
+			{
+				CostWindow w;
+				std::deque<std::pair<double, double>> oracle;
+				std::mt19937 fillRng(static_cast<unsigned>(targetFill));
+				std::uniform_real_distribution<double> val(0.0, 50.0);
+				const double dt = CostWindow::kWindowSeconds / static_cast<double>(targetFill + 64);
+				double now = 1.0;
+				for (size_t i = 0; i < targetFill + 32; ++i)
+				{
+					now += dt;
+					const double ms = val(fillRng);
+					w.Add(now, ms);
+					oracle.emplace_back(now, ms);
+					while (!oracle.empty() && oracle.front().first < now - CostWindow::kWindowSeconds)
+						oracle.pop_front();
+					while (oracle.size() > CostWindow::kCapacity)
+						oracle.pop_front();
+					Assert::AreEqual(oracle.size(), w.Count());
+					Assert::AreEqual(OracleNearestRankP95(oracle), w.P95());
+					Assert::AreEqual(OracleNearestRankP95(oracle), w.P95(), L"second P95() hits cache bit-exact");
+				}
+			}
+
+			// 20,000 random ops: finite/NaN/+Inf/-Inf/negative Add, zero-pop & multi-pop Trim, >2048 overflow, Reset.
+			CostWindow w;
+			std::deque<std::pair<double, double>> oracle;
+			std::mt19937 rng(20261127u);
+			std::uniform_int_distribution<int> opDist(0, 99);
+			std::uniform_real_distribution<double> msDist(0.0, 100.0);
+			std::uniform_real_distribution<double> stepDist(0.0, 0.004);
+			std::uniform_real_distribution<double> jumpDist(0.5, 6.0);
+
+			double now = 0.0;
+			double prevOracleP95 = 0.0;
+			size_t oracleP95Changes = 0;
+			size_t staleTrimCacheMismatches = 0;   // In-test negative control: cache that forgets to invalidate on Trim pop
+			double staleTrimCached = 0.0;
+			bool staleTrimValid = false;
+
+			for (int step = 0; step < 20000; ++step)
+			{
+				const int op = opDist(rng);
+				if (op < 65)
+				{
+					now += stepDist(rng);
+					const double ms = msDist(rng);
+					w.Add(now, ms);
+					oracle.emplace_back(now, ms);
+					while (!oracle.empty() && oracle.front().first < now - CostWindow::kWindowSeconds)
+						oracle.pop_front();
+					while (oracle.size() > CostWindow::kCapacity)
+						oracle.pop_front();
+					staleTrimValid = false;
+				}
+				else if (op < 77)
+				{
+					// Invalid samples: negative, NaN, +Inf, -Inf must be ignored without invalidating cache.
+					const int kind = step % 4;
+					const double bad = kind == 0 ? -1.25 :
+						kind == 1 ? std::numeric_limits<double>::quiet_NaN() :
+						kind == 2 ? std::numeric_limits<double>::infinity() :
+						-std::numeric_limits<double>::infinity();
+					w.Add(now, bad);
+				}
+				else if (op < 88)
+				{
+					// Zero-pop Trim (tiny advance or same timestamp).
+					w.Trim(now);
+				}
+				else if (op < 98)
+				{
+					// Time jump expiring 0..N samples via Trim.
+					now += jumpDist(rng);
+					w.Trim(now);
+					while (!oracle.empty() && oracle.front().first < now - CostWindow::kWindowSeconds)
+						oracle.pop_front();
+					// Note: staleTrimValid intentionally NOT cleared here to prove Trim-pop invalidation is non-vacuous!
+				}
+				else
+				{
+					w.Reset();
+					oracle.clear();
+					staleTrimValid = false;
+				}
+
+				const double expected = OracleNearestRankP95(oracle);
+				if (expected != prevOracleP95)
+				{
+					++oracleP95Changes;
+					prevOracleP95 = expected;
+				}
+				const double naiveGot = oracle.empty() ? 0.0 : (staleTrimValid ? staleTrimCached : (staleTrimValid = true, staleTrimCached = expected));
+				if (naiveGot != expected)
+					++staleTrimCacheMismatches;
+
+				Assert::AreEqual(oracle.size(), w.Count());
+				Assert::AreEqual(expected, w.P95());
+				Assert::AreEqual(expected, w.P95());   // cached repeat read
+			}
+			Assert::IsTrue(oracleP95Changes >= 1000u, L"oracle P95 changed >= 1000 times across the trace");
+			Assert::IsTrue(staleTrimCacheMismatches > 0u,
+				L"Negative control: omitting Trim-pop cache invalidation diverges on the exact same trace");
+		}
+
+		// T2b: KnownCost::Trim and Current match independent legacy formula across minSamples=1 and minSamples=4, and forward QuantileEvaluations.
+		TEST_METHOD(KnownCostTrimAndCurrentMatchTheLegacyFormula)
+		{
+			for (size_t minSamples : { size_t(1), size_t(4) })
+			{
+				KnownCost kc(minSamples);
+				std::deque<std::pair<double, double>> oracle;
+				double heldMs = 0.0, heldAt = 0.0;
+
+				auto stepCheck = [&](double now)
+				{
+					kc.Trim(now);
+					while (!oracle.empty() && oracle.front().first < now - CostWindow::kWindowSeconds)
+						oracle.pop_front();
+					const bool measured = oracle.size() >= minSamples && minSamples > 0;
+					const double p95 = OracleNearestRankP95(oracle);
+					if (measured)
+					{
+						heldMs = p95;
+						heldAt = now;
+					}
+					else if (heldMs > 0.0 && now - heldAt > KnownCost::kHoldSeconds)
+					{
+						heldMs = 0.0;
+					}
+					const double expectedCurrent = measured ? p95 : heldMs;
+					const bool expectedKnown = measured || heldMs > 0.0;
+					Assert::AreEqual(oracle.size(), kc.Count());
+					Assert::AreEqual(measured, kc.Measured());
+					Assert::AreEqual(expectedKnown, kc.Known());
+					Assert::AreEqual(expectedCurrent, kc.Current());
+					Assert::AreEqual(p95, kc.P95());
+				};
+
+				stepCheck(0.0);
+				const double vals[] = { 4.2, 9.5, 6.1, 12.8, 7.3, 15.0 };
+				for (size_t i = 0; i < 6; ++i)
+				{
+					const double t = 1.0 + i * 0.2;
+					kc.Add(t, vals[i]);
+					oracle.emplace_back(t, vals[i]);
+					const size_t before = kc.QuantileEvaluations();
+					stepCheck(t);
+					if (oracle.size() >= minSamples)
+						Assert::AreEqual(before + 1u, kc.QuantileEvaluations(), L"Trim + Current + P95 share ONE quantile evaluation");
+				}
+				stepCheck(6.5);    // partial expiry (1.0, 1.2, 1.4 popped; 1.6, 1.8, 2.0 remain: 3 samples)
+				stepCheck(8.0);    // empty window, held value active (< 30 s)
+				Assert::IsTrue(kc.Known() && !kc.Measured());
+				stepCheck(25.0);   // still within 30 s hold
+				Assert::IsTrue(kc.Known());
+				stepCheck(38.0);   // > 30 s past last measured (heldAt <= 6.5 s): hold expires to 0
+				Assert::IsFalse(kc.Known());
+				Assert::AreEqual(0.0, kc.Current());
+
+				kc.Add(40.0, 8.0);
+				oracle.emplace_back(40.0, 8.0);
+				stepCheck(40.0);
+				kc.Reset();
+				oracle.clear();
+				heldMs = heldAt = 0.0;
+				Assert::AreEqual<size_t>(0u, kc.Count());
+				Assert::IsFalse(kc.Known());
+				Assert::AreEqual(0.0, kc.Current());
+			}
+		}
+
+		// T2c: QuantileEvaluations proves zero-pop Trim & NaN/negative Add keep cache valid, pop invalidates, and UpdateGate runs 4 -> 0 -> 1 sorts (down from 7).
+		TEST_METHOD(UpdateGateEvaluatesEachQuantileOncePerChange)
+		{
+			CostWindow w;
+			Assert::AreEqual(0.0, w.P95());
+			Assert::AreEqual<size_t>(0u, w.QuantileEvaluations(), L"empty window evaluates 0 quantiles");
+
+			for (int i = 1; i <= 20; ++i)
+				w.Add(1.0 + i * 0.01, static_cast<double>(i));
+			Assert::AreEqual<size_t>(0u, w.QuantileEvaluations(), L"lazy until P95() is read");
+			Assert::AreEqual(19.0, w.P95());
+			Assert::AreEqual<size_t>(1u, w.QuantileEvaluations());
+			Assert::AreEqual(19.0, w.P95());
+			Assert::AreEqual<size_t>(1u, w.QuantileEvaluations(), L"cached read does not re-sort");
+
+			// Zero-pop Trim preserves cache.
+			w.Trim(2.0);
+			Assert::AreEqual(19.0, w.P95());
+			Assert::AreEqual<size_t>(1u, w.QuantileEvaluations(), L"zero-pop Trim must NOT invalidate cache");
+
+			// Rejected negative / NaN / +-Inf Add preserves cache.
+			w.Add(2.0, -0.001);
+			w.Add(2.0, std::numeric_limits<double>::quiet_NaN());
+			w.Add(2.0, std::numeric_limits<double>::infinity());
+			w.Add(2.0, -std::numeric_limits<double>::infinity());
+			Assert::AreEqual(19.0, w.P95());
+			Assert::AreEqual<size_t>(1u, w.QuantileEvaluations(), L"rejected negative/NaN/Inf Add must NOT invalidate cache");
+
+			// Negative control: advancing time so Trim pops >= 1 sample MUST invalidate and re-evaluate.
+			w.Trim(1.0 + 0.055 + CostWindow::kWindowSeconds);   // pops first 5 samples (1..5), leaving 6..20 (15 samples -> ceil(14.25)=15 -> 20.0)
+			Assert::AreEqual<size_t>(15u, w.Count());
+			Assert::AreEqual(20.0, w.P95());
+			Assert::AreEqual<size_t>(2u, w.QuantileEvaluations(), L"pop in Trim MUST invalidate cache and re-evaluate");
+
+			// Capacity pop at kCapacity (2048) invalidates cache.
+			CostWindow cap;
+			for (size_t i = 0; i < CostWindow::kCapacity; ++i)
+				cap.Add(10.0 + i * 0.001, static_cast<double>(i));
+			const double p95BeforeOverflow = cap.P95();
+			Assert::AreEqual<size_t>(1u, cap.QuantileEvaluations());
+			cap.Add(10.0 + CostWindow::kCapacity * 0.001, 99999.0);   // pops oldest at capacity 2048
+			Assert::AreEqual(CostWindow::kCapacity, cap.Count());
+			Assert::IsTrue(cap.P95() > p95BeforeOverflow);
+			Assert::AreEqual<size_t>(2u, cap.QuantileEvaluations(), L"capacity pop in Add MUST invalidate cache");
+
+			// Reset clears cache without corrupting empty behavior.
+			cap.Reset();
+			Assert::AreEqual(0.0, cap.P95());
+			Assert::AreEqual<size_t>(2u, cap.QuantileEvaluations());
+			cap.Add(50.0, 11.5);
+			Assert::AreEqual(11.5, cap.P95());
+			Assert::AreEqual<size_t>(3u, cap.QuantileEvaluations());
+
+			// Presenter::UpdateGate redundant-sort elimination (both legacy and arbiter-connected modes):
+			for (bool arbiterMode : { false, true })
+			{
+				Presenter p;
+				p.SyncOverloadState(arbiterMode, true);
+				auto totalEvals = [&p]()
+				{
+					return p.newFrameCost.QuantileEvaluations() +
+						p.extraCostOwn.QuantileEvaluations() +
+						p.extraCostExternal.QuantileEvaluations() +
+						p.estimateCost.QuantileEvaluations();
+				};
+
+				double now = 10.0;
+				for (int i = 0; i < 12; ++i)
+				{
+					now += 1.0 / 60.0;
+					p.newFrameCost.Add(now, 15.0 + i * 0.1);
+					p.extraCostOwn.Add(now, 4.0 + i * 0.1);
+					p.extraCostExternal.Add(now, 3.0 + i * 0.1);
+					p.estimateCost.Add(now, 1.2 + i * 0.05);
+				}
+
+				PresenterGateFrame f;
+				f.sourcePeriod = 1.0 / 24.0;
+				f.displayPeriod = 1.0 / 60.0;
+				f.l1Available = true;
+				f.maxExtras = 2;
+
+				// 1. All 4 windows dirty -> exactly 4 evaluations (pre-W4-2 ran 7: 3 in KnownCost::Trim + 4 in P95/Current!).
+				const size_t e0 = totalEvals();
+				p.UpdateGate(now, f);
+				const size_t e1 = totalEvals();
+				Assert::AreEqual<size_t>(4u, e1 - e0, L"1 fresh sample in each of 4 windows -> +4 evaluations (down from 7)");
+
+				// 2. Second UpdateGate at same now (and small zero-pop advance) with 0 new samples -> +0 evaluations!
+				p.UpdateGate(now, f);
+				p.UpdateGate(now + 1.0 / 60.0, f);
+				Assert::AreEqual(e1, totalEvals(), L"unchanged windows + zero-pop Trim -> +0 evaluations");
+
+				// 3. Invalid NaN / negative samples across all 4 windows -> +0 evaluations!
+				p.newFrameCost.Add(now, -2.0);
+				p.extraCostOwn.Add(now, std::numeric_limits<double>::quiet_NaN());
+				p.extraCostExternal.Add(now, -1.0);
+				p.estimateCost.Add(now, std::numeric_limits<double>::quiet_NaN());
+				p.UpdateGate(now + 2.0 / 60.0, f);
+				Assert::AreEqual(e1, totalEvals(), L"rejected invalid samples -> +0 evaluations");
+
+				// 4. Only newFrameCost receives 1 valid sample -> +1 evaluation!
+				now += 3.0 / 60.0;
+				p.newFrameCost.Add(now, 18.5);
+				p.UpdateGate(now, f);
+				Assert::AreEqual(e1 + 1u, totalEvals(), L"only newFrameCost changed -> +1 evaluation");
+			}
 		}
 	};
 }

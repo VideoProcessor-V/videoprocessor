@@ -1126,5 +1126,130 @@ namespace AdmissionOverloadTest
 			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::VectorProducerBehind(true, false, 10.0, 16.6, 0)));
 			Assert::AreEqual(std::string("Fallbacks engaged: none"), reg.Heading());
 		}
+
+		// W4-1 / GEM-170 (verdict-V6 SHOULD-4): when TD stops or drops to full tier 0 while OverloadArbiter is in TdStepDown,
+		// Step() must exit TdStepDown -> FillOff immediately instead of staying stuck reporting "temporal detail stepped down".
+		// Includes exact boundaries with 2s-over (advances deeper without pullback), 5s-under (steps once without double-step),
+		// ExtrasStepDown (!extrasActive && tdTier == 0 -> FillOff), and same-input negative controls.
+		TEST_METHOD(TdStepDownExitsImmediatelyWhenTdTierDropsToZero)
+		{
+			const double p = 40.0;
+			const SlotBudget over = Load(p, 0.75 * p, 0.30 * p);   // u = 1.05 / 0.90 > 1.0
+			const SlotBudget band = Load(p, 0.60 * p, 0.255 * p);  // u = 0.855 / 0.90 = 0.95 (hold band [0.90, 1.00])
+			const SlotBudget under = Load(p, 0.40 * p, 0.10 * p);  // u = 0.50 / 0.90 < 0.90
+
+			// 1. Core GEM-170 transition: tdTier 2 -> 0 in hold band exits TdStepDown -> FillOff immediately.
+			OverloadArbiter a;
+			const char* fills[] = { "grain split (shared)" };
+			a.SetOptionalFills(fills, 1);
+			Assert::IsTrue(a.Step(0.0, over, true, 2).step == OverloadStep::None);
+			Assert::IsTrue(a.Step(2000.0, over, true, 2).step == OverloadStep::FillOff);
+			OverloadState s = a.Step(4000.0, over, true, 2);
+			Assert::IsTrue(s.step == OverloadStep::TdStepDown);
+			Assert::AreEqual(uint8_t(1), s.tdTier);
+			const unsigned long long upBefore = a.StepsUp();
+
+			// Negative control A (pre-fix unguarded clamp model on the exact same trace): clamping m_tdSteps to m_tdFull=0
+			// without the GEM-170 exit guard leaves the state stuck at TdStepDown with tdTier=0.
+			struct PreFixClampModel
+			{
+				OverloadStep step = OverloadStep::TdStepDown;
+				uint8_t tdFull = 2, tdSteps = 1;
+				OverloadStep StepHoldBand(uint8_t newTdTier)
+				{
+					tdFull = newTdTier;
+					if (tdSteps > tdFull) tdSteps = tdFull;
+					return step;
+				}
+			} preFix;
+			Assert::IsTrue(preFix.StepHoldBand(0) == OverloadStep::TdStepDown,
+				L"Negative control: without GEM-170 guard, clamping m_tdSteps=0 leaves step stuck at TdStepDown");
+
+			s = a.Step(4040.0, band, true, 0);
+			Assert::IsTrue(s.step == OverloadStep::FillOff, L"GEM-170: tdTier 2 -> 0 must exit TdStepDown -> FillOff immediately");
+			Assert::AreEqual(uint8_t(0), s.tdTier);
+			Assert::IsTrue(ExtrasAllowed(s));
+			Assert::IsFalse(FillAllowed(s));
+			Assert::AreEqual(upBefore + 1ull, a.StepsUp());
+			Assert::IsTrue(std::string(s.line).find("optional fill off: grain split (shared)") != std::string::npos);
+
+			// Negative control B (same ramp, tdTier 2 -> 1 while m_tdSteps == 2): TD is reduced but still active (m_tdFull == 1),
+			// so TdStepDown MUST stay engaged across hold-band frames until 5s under or 2s over.
+			OverloadArbiter b;
+			b.Step(0.0, over, true, 2);
+			b.Step(2000.0, over, true, 2);
+			b.Step(4000.0, over, true, 2);
+			OverloadState sb = b.Step(6000.0, over, true, 2);   // m_tdSteps == 2, tdTier == 0
+			Assert::IsTrue(sb.step == OverloadStep::TdStepDown);
+			Assert::AreEqual(uint8_t(0), sb.tdTier);
+			for (int i = 1; i <= 100; ++i)
+			{
+				sb = b.Step(6000.0 + i * p, band, true, 1);
+				Assert::IsTrue(sb.step == OverloadStep::TdStepDown, L"Negative control: tdTier 2 -> 1 must remain in TdStepDown");
+				Assert::AreEqual(uint8_t(0), sb.tdTier);
+			}
+			Assert::AreEqual(0ull, b.StepsUp());
+
+			// 2. Exact boundary: tdTier 2 -> 0 coinciding with 2s-over advances deeper without pullback.
+			OverloadArbiter cExtras;
+			cExtras.Step(0.0, over, true, 2);
+			cExtras.Step(2000.0, over, true, 2);
+			Assert::IsTrue(cExtras.Step(4000.0, over, true, 2).step == OverloadStep::TdStepDown);
+			const OverloadState sc = cExtras.Step(6000.0, over, true, 0);   // exact 2000 ms over + tdTier -> 0
+			Assert::IsTrue(sc.step == OverloadStep::ExtrasStepDown, L"2s-over + tdTier 0 with extrasActive must advance to ExtrasStepDown");
+			Assert::IsFalse(ExtrasAllowed(sc));
+			Assert::AreEqual(0ull, cExtras.StepsUp(), L"must not pull back after advancing deeper");
+
+			OverloadArbiter cNoExtras;
+			cNoExtras.Step(0.0, over, false, 2);
+			cNoExtras.Step(2000.0, over, false, 2);
+			Assert::IsTrue(cNoExtras.Step(4000.0, over, false, 2).step == OverloadStep::TdStepDown);
+			const OverloadState scNo = cNoExtras.Step(6000.0, over, false, 0);
+			Assert::IsTrue(scNo.step == OverloadStep::CoreDeferred, L"2s-over + tdTier 0 without extras must advance to CoreDeferred");
+			Assert::AreEqual(0ull, cNoExtras.StepsUp());
+
+			// 3. Exact boundary: tdTier 2 -> 0 coinciding with 5s-under steps once to FillOff (no double-step to None).
+			OverloadArbiter d;
+			d.Step(0.0, over, true, 2);
+			d.Step(2000.0, over, true, 2);
+			Assert::IsTrue(d.Step(4000.0, over, true, 2).step == OverloadStep::TdStepDown);
+			Assert::IsTrue(d.Step(4100.0, under, true, 2).step == OverloadStep::TdStepDown);   // starts m_underSince = 4100
+			const OverloadState sd = d.Step(9100.0, under, true, 0);   // exact 5000 ms under + tdTier -> 0
+			Assert::IsTrue(sd.step == OverloadStep::FillOff, L"5s-under + tdTier 0 must step once to FillOff, never double-step to None");
+			Assert::AreEqual(1ull, d.StepsUp());
+			Assert::IsTrue(d.Step(14100.0, under, true, 0).step == OverloadStep::None);
+			Assert::AreEqual(2ull, d.StepsUp());
+
+			// 4. Simultaneous !extrasActive && tdTier == 0 from ExtrasStepDown jumps cleanly to FillOff without double-stepping.
+			OverloadArbiter e;
+			e.Step(0.0, over, true, 2);
+			e.Step(2000.0, over, true, 2);
+			e.Step(4000.0, over, true, 2);
+			e.Step(6000.0, over, true, 2);
+			Assert::IsTrue(e.Step(8000.0, over, true, 2).step == OverloadStep::ExtrasStepDown);
+			const OverloadState se = e.Step(8040.0, band, false, 0);
+			Assert::IsTrue(se.step == OverloadStep::FillOff);
+			Assert::AreEqual(1ull, e.StepsUp());
+		}
+
+		// W4-1 (Rule 4): skeleton_overload has a non-empty plain-text notice sentence and engages/releases cleanly in FallbackStatus.
+		TEST_METHOD(FallbackCatalogSkeletonOverloadHasPlainTextAndSyncs)
+		{
+			const std::string plain = FallbackPlainText::Sentence("skeleton_overload");
+			Assert::IsFalse(plain.empty(), L"skeleton_overload must have a non-empty FallbackPlainText sentence");
+
+			Assert::IsFalse(FallbackCatalog::SkeletonOverload(false, "overload: optional fill off").engaged);
+			Assert::IsFalse(FallbackCatalog::SkeletonOverload(true, "").engaged, L"empty line must not engage");
+
+			FallbackStatus::Registry reg;
+			const FallbackCatalog::Decision on = FallbackCatalog::SkeletonOverload(true, "overload: temporal detail stepped down");
+			Assert::IsTrue(on.engaged);
+			Assert::AreEqual(std::string("skeleton_overload"), on.id);
+			Assert::IsTrue(FallbackCatalog::Sync(reg, on));
+			Assert::AreEqual(std::string("Fallbacks engaged: skeleton_overload (overload: temporal detail stepped down)"), reg.Heading());
+
+			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::SkeletonOverload(false, "")));
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), reg.Heading());
+		}
 	};
 }

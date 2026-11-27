@@ -31,6 +31,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
+#include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/VpFrameAnalysisHost.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
@@ -5196,6 +5197,282 @@ namespace SkeletonModuleTestsNs
 				Assert::AreEqual(1, configuresOf(rig),
 					L"K#11 negative control: ample FreeVram configures once on frame 1");
 			}
+		}
+
+		// W4-1 / G3 / S3A-OVERLOAD-ARBITER-WIRING: SkeletonModule owns per-host OverloadArbiter in HostState (K#9 isolation),
+		// names only admitted JobClass::Fill products on FillOff, steps FillOff -> TdStepDown -> ExtrasStepDown via OnAfterPresent,
+		// drives Presenter::SyncOverloadState, surfaces skeleton_overload on Fallbacks and skeleton status, and releases cleanly on
+		// live Original switch and GpuReleased Teardown.
+		BEGIN_TEST_METHOD_ATTRIBUTE(OverloadArbiterWiredEndToEndWithMultiHostAndOriginalIsolation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OverloadArbiterWiredEndToEndWithMultiHostAndOriginalIsolation)
+		{
+			uint64_t clockUs = 1000000ull;
+			TempCfg cfg(Lane("on"));
+			SkeletonModule sk(cfg.Loader(), [&clockUs]() { return clockUs; });
+			sk.SetWorkerThreadsForTesting(false);
+			ResyncExtension resync;
+			FakeRenderer rendA, rendB;
+			const void* hostA = &rendA;
+			const void* hostB = &rendB;
+
+			struct HostLifecycleCleanup
+			{
+				SkeletonModule& sk;
+				const void* a;
+				const void* b;
+				~HostLifecycleCleanup()
+				{
+					RE::LifecycleFacts f;
+					f.kind = RE::Lifecycle::GpuReleased;
+					if (a) { f.host = a; sk.OnLifecycle(f); }
+					if (b) { f.host = b; sk.OnLifecycle(f); }
+				}
+			} cleanup{ sk, hostA, hostB };
+
+			std::vector<uint16_t> lumaBuf(kW * kH, 512u);
+			auto deliverFrame = [&](const void* h, uint64_t seq)
+			{
+				SourceFrameView v;
+				v.seq = seq;
+				v.luma = lumaBuf.data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				v.msbShift = 6;
+				Tap::Deliver(h, v);
+			};
+			auto initHost = [&](const void* h)
+			{
+				RE::LifecycleFacts rf;
+				rf.host = h; rf.kind = RE::Lifecycle::SettingsApplied; rf.subject = "on";
+				resync.OnLifecycle(rf);
+				RE::LifecycleFacts gf;
+				gf.host = h; gf.kind = RE::Lifecycle::GpuCreated;
+				sk.OnLifecycle(gf);
+				RE::LifecycleFacts sf;
+				sf.host = h; sf.kind = RE::Lifecycle::SettingsApplied; sf.code = 0;
+				sk.OnLifecycle(sf);
+				RE::QueueFacts q;
+				q.host = h; q.kind = RE::QueueEvent::Flush; q.generation = 1; q.frames = 8; q.text = "start";
+				resync.OnQueue(q);
+				sk.OnQueue(q);
+			};
+
+			Assert::IsNull(sk.OverloadStateOf(hostA), L"no HostState before lifecycle");
+			initHost(hostA);
+			initHost(hostB);
+			Assert::IsNotNull(sk.OverloadStateOf(hostA));
+			Assert::IsNotNull(sk.OverloadStateOf(hostB));
+			Assert::AreNotEqual<const void*>(sk.OverloadArbiterOf(hostA), sk.OverloadArbiterOf(hostB), L"distinct per-host arbiters (K#9)");
+			sk.SetTdFullTier(hostA, 1);
+			sk.SetTdFullTier(hostB, 1);
+
+			RenderAhead::Presenter presenterA, presenterB, presenterUnconnected;
+			for (int i = 0; i < 12; ++i)
+			{
+				const double t = 0.2 + i * 0.02;
+				presenterA.newFrameCost.Add(t, 38.0);
+				presenterA.extraCostOwn.Add(t, 7.0);
+				presenterA.estimateCost.Add(t, 2.0);
+				presenterUnconnected.newFrameCost.Add(t, 38.0);
+				presenterUnconnected.extraCostOwn.Add(t, 7.0);
+				presenterUnconnected.estimateCost.Add(t, 2.0);
+				presenterB.newFrameCost.Add(t, 8.0);
+				presenterB.extraCostOwn.Add(t, 3.0);
+				presenterB.estimateCost.Add(t, 1.0);
+			}
+
+			auto stepHost = [&](const void* h, int64_t seq, uint64_t beginUs, uint64_t renderUs, RenderAhead::Presenter& pres)
+			{
+				RE::IngressContext ic;
+				ic.host = h; ic.seq = seq; ic.queueGeneration = 1; ic.stateKey = 0x1000; ic.formatKey = 7;
+				ic.frameCounter = seq; ic.timestamp = seq * 1000; ic.ticksPerSecond = 25000; ic.measuredRateHz = 25.0;
+				resync.OnIngress(ic);
+				if (seq == 1) deliverFrame(h, 1);
+				deliverFrame(h, uint64_t(seq) + 1u);
+
+				clockUs = beginUs;
+				RE::FrameContext ec;
+				ec.host = h; ec.phase = RE::FramePhase::Entrance; ec.seq = seq; ec.captureRateHz = 25.0;
+				resync.OnFrame(ec);
+				sk.OnFrame(ec);
+
+				RE::FrameContext bc;
+				bc.host = h; bc.phase = RE::FramePhase::Begin; bc.seq = seq;
+				resync.OnFrame(bc);
+				sk.OnFrame(bc);
+
+				clockUs = beginUs + renderUs;
+				RE::FrameContext ac;
+				ac.host = h; ac.phase = RE::FramePhase::AfterRender; ac.seq = seq;
+				sk.OnFrame(ac);
+
+				const double nowSec = static_cast<double>(clockUs) / 1e6;
+				pres.newFrameCost.Add(nowSec, static_cast<double>(renderUs) / 1000.0);
+				pres.extraCostOwn.Add(nowSec, renderUs > 20000 ? 7.0 : 3.0);
+				pres.estimateCost.Add(nowSec, renderUs > 20000 ? 2.0 : 1.0);
+
+				RenderAhead::PresenterGateFrame gf;
+				gf.sourcePeriod = 1.0 / 25.0;
+				gf.displayPeriod = 1.0 / 60.0;
+				gf.maxExtras = 2;
+				pres.UpdateGate(nowSec, gf);
+
+				RE::FrameContext apc;
+				apc.host = h; apc.seq = seq; apc.phase = RE::FramePhase::AfterPresent;
+				RE::PresentContext pc;
+				pc.kind = RE::AfterPresentKind::AfterLastExtra;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.presenter = &pres;
+				pc.now = nowSec;
+				sk.OnAfterPresent(apc, pc);
+			};
+
+			auto fallbacksOf = [&](const void* h)
+			{
+				std::vector<std::string> fb;
+				RE::Context c; c.host = h;
+				sk.OnStatus(c, RE::StatusKind::Fallbacks, fb, nullptr, nullptr);
+				return fb;
+			};
+			auto statusCmdOf = [&](const void* h)
+			{
+				std::string reply;
+				RE::Context c; c.host = h;
+				Assert::IsTrue(sk.OnCommand(c, "skeleton", "status", reply));
+				return reply;
+			};
+
+			std::vector<VpSkeleton::OverloadStep> orderA;
+			bool unconnectedDroppedBeforeExtrasStage = false;
+
+			// 25 Hz (40,000 us period): hostA overloaded (38 ms / 36 ms usable > 1.0), hostB healthy (8 ms / 36 ms < 0.9).
+			// Crucially, SpareOf(host)->Slot().WorkCount() == 0 (exact W4-1 production state: 0 ISpareWork registered).
+			Assert::AreEqual<size_t>(0u, sk.SpareOf(hostA)->Slot().WorkCount());
+			Assert::AreEqual<size_t>(0u, sk.SpareOf(hostB)->Slot().WorkCount());
+			for (int64_t seq = 1; seq <= 185; ++seq)
+			{
+				const uint64_t beginUs = 1000000ull + uint64_t(seq) * 40000ull;
+				stepHost(hostA, seq, beginUs, 38000ull, presenterA);
+				stepHost(hostB, seq, beginUs, 8000ull, presenterB);
+
+				// Adversarial duplicate-seq / Plain / cadenceRepeat check while WorkCount() == 0:
+				// a second OnAfterPresent for the same seq, a Plain non-present, or a cadenceRepeat with a +10 s timestamp jump
+				// must NEVER step OverloadArbiter a second time for this source frame.
+				if (seq == 10)
+				{
+					const unsigned long long downBefore = sk.OverloadArbiterOf(hostA)->StepsDown();
+					RE::FrameContext dupFc; dupFc.host = hostA; dupFc.seq = seq; dupFc.phase = RE::FramePhase::AfterPresent;
+					RE::PresentContext dupPc; dupPc.kind = RE::AfterPresentKind::NoExtras; dupPc.rendered = true;
+					dupPc.presenter = &presenterA; dupPc.now = (static_cast<double>(beginUs + 38000ull) / 1e6) + 10.0;
+					sk.OnAfterPresent(dupFc, dupPc);
+					dupFc.seq = seq + 1000; dupPc.kind = RE::AfterPresentKind::Plain;
+					sk.OnAfterPresent(dupFc, dupPc);
+					dupPc.kind = RE::AfterPresentKind::AfterLastExtra; dupPc.cadenceRepeat = true;
+					sk.OnAfterPresent(dupFc, dupPc);
+					Assert::AreEqual(downBefore, sk.OverloadArbiterOf(hostA)->StepsDown(),
+						L"duplicate seq, Plain non-present, and cadenceRepeat must never step OverloadArbiter");
+				}
+
+				// In-test negative control: standalone Presenter on hostA's exact cost trace without arbiter handoff.
+				const double nowSec = static_cast<double>(beginUs + 38000ull) / 1e6;
+				presenterUnconnected.newFrameCost.Add(nowSec, 38.0);
+				presenterUnconnected.extraCostOwn.Add(nowSec, 7.0);
+				presenterUnconnected.estimateCost.Add(nowSec, 2.0);
+				RenderAhead::PresenterGateFrame gf;
+				gf.sourcePeriod = 1.0 / 25.0;
+				gf.displayPeriod = 1.0 / 60.0;
+				gf.maxExtras = 2;
+				presenterUnconnected.UpdateGate(nowSec, gf);
+
+				const VpSkeleton::OverloadState* stA = sk.OverloadStateOf(hostA);
+				const VpSkeleton::OverloadState* stB = sk.OverloadStateOf(hostB);
+				Assert::IsNotNull(stA);
+				Assert::IsNotNull(stB);
+				if (orderA.empty() || orderA.back() != stA->step)
+					orderA.push_back(stA->step);
+
+				// Multi-host negative control (K#9): healthy hostB never steps down while hostA overloads.
+				Assert::IsTrue(stB->step == VpSkeleton::OverloadStep::None, L"K#9 isolation: hostB must remain OverloadStep::None");
+				Assert::AreEqual(uint8_t(1), stB->tdTier);
+				Assert::IsTrue(presenterB.overloadArbiterConnected);
+				Assert::IsTrue(presenterB.overloadExtrasAllowed);
+				Assert::AreEqual(0, presenterB.gate.Level());
+
+				if (stA->step == VpSkeleton::OverloadStep::FillOff)
+				{
+					Assert::AreEqual(0, presenterA.gate.Level(), L"FillOff: presenterA extras stay at 0");
+					const std::string notice = sk.OverloadFillNoticeOf(hostA);
+					Assert::IsTrue(notice.find("grain split") != std::string::npos, L"FillOff names admitted JobClass::Fill product P10");
+					Assert::IsTrue(notice.find("half luma") == std::string::npos && notice.find("source stats") == std::string::npos &&
+						notice.find("region") == std::string::npos && notice.find("light level") == std::string::npos &&
+						notice.find("td.") == std::string::npos,
+						L"FillOff must NEVER name Core, Derived (P12), or Slice (td.*) products");
+					const std::vector<std::string> fbA = fallbacksOf(hostA);
+					Assert::IsTrue(HasId(fbA, "skeleton_overload"));
+					Assert::IsTrue(Has(fbA, "optional fill off"));
+					const std::string cmdA = statusCmdOf(hostA);
+					Assert::IsTrue(cmdA.find("overload: optional fill off:") != std::string::npos);
+					Assert::IsTrue(cmdA.find("Skeleton overload fills: optional fill off:") != std::string::npos);
+				}
+				else if (stA->step == VpSkeleton::OverloadStep::TdStepDown)
+				{
+					Assert::AreEqual(uint8_t(0), stA->tdTier, L"TdStepDown stepped hostA TD tier 1 -> 0");
+					Assert::AreEqual(0, presenterA.gate.Level(), L"TdStepDown: extras still allowed while TD stepped down");
+					if (presenterUnconnected.gate.Level() > 0)
+						unconnectedDroppedBeforeExtrasStage = true;
+					Assert::IsTrue(Has(fallbacksOf(hostA), "skeleton_overload: overload: temporal detail stepped down"));
+				}
+			}
+
+			// Verify strict progression None -> FillOff -> TdStepDown -> ExtrasStepDown and gate hold at ExtrasStepDown.
+			Assert::IsTrue(orderA.size() >= 4u);
+			Assert::IsTrue(orderA[0] == VpSkeleton::OverloadStep::None);
+			Assert::IsTrue(orderA[1] == VpSkeleton::OverloadStep::FillOff);
+			Assert::IsTrue(orderA[2] == VpSkeleton::OverloadStep::TdStepDown);
+			Assert::IsTrue(orderA[3] == VpSkeleton::OverloadStep::ExtrasStepDown);
+			Assert::AreEqual(RenderAhead::HoldLevel(2), presenterA.gate.Level(), L"ExtrasStepDown holds presenterA extras");
+			Assert::IsTrue(unconnectedDroppedBeforeExtrasStage,
+				L"Negative control: unconnected Presenter dropped extras before TD finished stepping down");
+			Assert::IsFalse(HasId(fallbacksOf(hostB), "skeleton_overload"));
+			Assert::IsTrue(statusCmdOf(hostB).find("overload: none") != std::string::npos);
+
+			// Live switch of hostA to Original pathway clears overload, notice, spareSlotMs, and arbiter connection.
+			const double switchNow = static_cast<double>(clockUs + 40000ull) / 1e6;
+			Assert::IsTrue(presenterA.SetOriginalPathway(true, switchNow));
+			{
+				RE::FrameContext apc;
+				apc.host = hostA; apc.seq = 186; apc.phase = RE::FramePhase::AfterPresent;
+				RE::PresentContext pc;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.presenter = &presenterA;
+				pc.now = switchNow;
+				sk.OnAfterPresent(apc, pc);
+			}
+			Assert::IsTrue(sk.OverloadStateOf(hostA)->step == VpSkeleton::OverloadStep::None);
+			Assert::IsTrue(sk.OverloadFillNoticeOf(hostA).empty());
+			Assert::IsFalse(presenterA.overloadArbiterConnected);
+			Assert::IsTrue(presenterA.overloadExtrasAllowed);
+			Assert::AreEqual(0.0, presenterA.spareSlotMs.load());
+			Assert::AreEqual(0, presenterA.gate.Level());
+			Assert::IsFalse(HasId(fallbacksOf(hostA), "skeleton_overload"), L"Original release clears skeleton_overload fallback");
+
+			// GpuReleased Teardown on hostA clears HostState cleanly while leaving hostB intact.
+			{
+				RE::LifecycleFacts gf;
+				gf.host = hostA; gf.kind = RE::Lifecycle::GpuReleased;
+				sk.OnLifecycle(gf);
+				cleanup.a = nullptr;
+			}
+			Assert::IsNull(sk.OverloadStateOf(hostA));
+			Assert::IsNull(sk.OverloadArbiterOf(hostA));
+			Assert::IsTrue(sk.OverloadFillNoticeOf(hostA).empty());
+			Assert::IsNotNull(sk.OverloadStateOf(hostB), L"hostB remains intact after hostA teardown");
 		}
 	};
 
