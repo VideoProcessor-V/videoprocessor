@@ -1433,40 +1433,42 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 		const int cellH = (h + kCellSizeHalfPx - 1) / kCellSizeHalfPx;
 		const size_t cellCountTotal = static_cast<size_t>(cellW) * static_cast<size_t>(cellH);
 
-		// Ensure workspace storage & one-time sanitization if workspace was dirtied by CPU DetectFastObjectBlobs (HIGH-3).
-		if (ws.sampleMask.size() < n)
-		{
+		// Ensure every workspace vector is independently sized (a prior CPU BuildLargeObjectMasks
+		// call can shrink ws.visited to gcount << n before an early return) and uphold the strict
+		// invariant: when ws.gpuSparseClean == true, the entire span [0, size()) of sampleMask,
+		// visited, and cellPopulated is zero across arbitrary resolution transitions.
+		if (ws.signedResY.size() < n)
 			ws.signedResY.resize(n, 0.0f);
+		if (ws.zMapY.size() < n)
 			ws.zMapY.resize(n, 0.0f);
+		if (ws.sigmaDiffY.size() < n)
 			ws.sigmaDiffY.resize(n, 0.0f);
+		if (ws.bgLuma.size() < n)
 			ws.bgLuma.resize(n, 0.0f);
-			ws.sampleMask.assign(n, 0);
-			ws.visited.assign(n, 0);
-			ws.gpuSparseClean = false;
-		}
-		if (hasChroma && ws.chi2Map.size() < n)
+		if (ws.sampleMask.size() < n)
+			ws.sampleMask.resize(n, static_cast<uint8_t>(0));
+		if (ws.visited.size() < n)
+			ws.visited.resize(n, static_cast<uint8_t>(0));
+		if (hasChroma)
 		{
-			ws.signedResCb.resize(n, 0.0f);
-			ws.signedResCr.resize(n, 0.0f);
-			ws.chi2Map.resize(n, 0.0f);
+			if (ws.signedResCb.size() < n)
+				ws.signedResCb.resize(n, 0.0f);
+			if (ws.signedResCr.size() < n)
+				ws.signedResCr.resize(n, 0.0f);
+			if (ws.chi2Map.size() < n)
+				ws.chi2Map.resize(n, 0.0f);
 		}
 		if (ws.cells.size() < cellCountTotal)
-		{
 			ws.cells.resize(cellCountTotal);
-			ws.gpuSparseClean = false;
-		}
 		if (ws.cellPopulated.size() < cellCountTotal)
-		{
-			ws.cellPopulated.assign(cellCountTotal, 0);
-			ws.gpuSparseClean = false;
-		}
+			ws.cellPopulated.resize(cellCountTotal, static_cast<uint8_t>(0));
 		if (!ws.gpuSparseClean)
 		{
-			std::fill(ws.sampleMask.begin(), ws.sampleMask.begin() + static_cast<ptrdiff_t>(n), static_cast<uint8_t>(0));
-			std::fill(ws.visited.begin(), ws.visited.begin() + static_cast<ptrdiff_t>(n), static_cast<uint8_t>(0));
-			std::fill(ws.cellPopulated.begin(), ws.cellPopulated.begin() + static_cast<ptrdiff_t>(cellCountTotal), static_cast<uint8_t>(0));
-			ws.gpuSparseClean = true;
+			std::fill(ws.sampleMask.begin(), ws.sampleMask.end(), static_cast<uint8_t>(0));
+			std::fill(ws.visited.begin(), ws.visited.end(), static_cast<uint8_t>(0));
+			std::fill(ws.cellPopulated.begin(), ws.cellPopulated.end(), static_cast<uint8_t>(0));
 		}
+		ws.gpuSparseClean = false;
 		ws.populatedCells.clear();
 
 		constexpr uint8_t kValid = 1u << 0;
@@ -1902,6 +1904,7 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 			}
 		}
 		ws.populatedCells.clear();
+		ws.gpuSparseClean = true;
 
 		std::sort(ws.candidateScratch.begin(), ws.candidateScratch.end(), CompareBlobBySnr);
 		const uint32_t keep = static_cast<uint32_t>(std::min<size_t>(ws.candidateScratch.size(), kMaxBlobs));
