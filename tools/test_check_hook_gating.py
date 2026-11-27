@@ -1762,5 +1762,89 @@ class BetaTestsHookGatingTest(unittest.TestCase):
         self.assertIn("OVER BUDGET %s 2 sites > budget 1" % self.BETA, out1)
 
 
+class ResolveDefaultBaseTest(unittest.TestCase):
+    """W5-1e (s10m): resolve_default_base honours VP_BILL_BASE_REF -> hook-lines-baseline.json base_ref -> DEFAULT_BASE,
+    and run()/main() still fail closed via bill_tip_check whenever the resolved base ref contains src/VP-V/."""
+
+    GIT_ENV = CheckHookGatingTest.GIT_ENV
+
+    def setUp(self):
+        _fixture_baseline_patch(self)
+        self.td = tempfile.TemporaryDirectory()
+        self.root = self.td.name
+        self.saved_env = os.environ.get("VP_BILL_BASE_REF")
+        os.environ.pop("VP_BILL_BASE_REF", None)
+
+    def tearDown(self):
+        if self.saved_env is None:
+            os.environ.pop("VP_BILL_BASE_REF", None)
+        else:
+            os.environ["VP_BILL_BASE_REF"] = self.saved_env
+        self.td.cleanup()
+
+    def _git(self, *args):
+        return subprocess.run(["git", "-C", self.root] + list(args), check=True, env=self.GIT_ENV,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode("utf-8", "replace").strip()
+
+    def test_precedence_env_over_baseline_json_over_default(self):
+        # 1. Neither env nor baseline file -> DEFAULT_BASE.
+        self.assertEqual(chg.resolve_default_base(self.root), chg.DEFAULT_BASE)
+
+        # 2. hook-lines-baseline.json with base_ref -> returns recorded base_ref when env is unset.
+        _w(self.root, chg.HOOK_LINES_PATH, json.dumps({"base_ref": "111122223", "files": {}}))
+        self.assertEqual(chg.resolve_default_base(self.root), "111122223")
+
+        # 3. Blank/whitespace base_ref in baseline json -> falls back to DEFAULT_BASE.
+        _w(self.root, chg.HOOK_LINES_PATH, json.dumps({"base_ref": "   ", "files": {}}))
+        self.assertEqual(chg.resolve_default_base(self.root), chg.DEFAULT_BASE)
+
+        # 4. VP_BILL_BASE_REF env var overrides non-empty baseline json base_ref.
+        _w(self.root, chg.HOOK_LINES_PATH, json.dumps({"base_ref": "111122223", "files": {}}))
+        os.environ["VP_BILL_BASE_REF"] = "  deadbeef9  "
+        self.assertEqual(chg.resolve_default_base(self.root), "deadbeef9")
+
+    def test_fail_closed_when_resolved_base_contains_src_vpv_and_clean_bill_base_passes(self):
+        # Commit 1: pure Bill tree (no src/VP-V/).
+        _w(self.root, BILL, _bill("\t\tdoBill();\n"))
+        self._git("init", "-q")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "bill base")
+        bill_sha = self._git("rev-parse", "HEAD")
+
+        # Commit 2: tree with src/VP-V/ present (an internal VP-V commit, NOT a valid Bill baseline).
+        _w(self.root, chg.SLOTS_HEADER, SLOTS)
+        _w(self.root, "src/VP-V/core/Dummy.h", "#pragma once\n")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "vp commit")
+        vp_sha = self._git("rev-parse", "HEAD")
+
+        # Fail-closed via VP_BILL_BASE_REF pointing at a commit containing src/VP-V/: MUST raise SystemExit!
+        os.environ["VP_BILL_BASE_REF"] = vp_sha
+        with self.assertRaises(SystemExit) as ctx_env:
+            chg.main(["--root", self.root, "--files", BILL])
+        self.assertIn("has src/VP-V/ in its tree", str(ctx_env.exception))
+
+        # Fail-closed via hook-lines-baseline.json base_ref pointing at a commit containing src/VP-V/: MUST raise SystemExit!
+        os.environ.pop("VP_BILL_BASE_REF", None)
+        _w(self.root, chg.HOOK_LINES_PATH, json.dumps({"base_ref": vp_sha, "files": {}}))
+        with self.assertRaises(SystemExit) as ctx_json:
+            chg.main(["--root", self.root, "--files", BILL])
+        self.assertIn("has src/VP-V/ in its tree", str(ctx_json.exception))
+
+        # Positive control on the exact same repo: VP_BILL_BASE_REF pointing at pure Bill commit succeeds (rc 0),
+        # and --write-hook-lines-baseline without --base-ref records that resolved Bill base_ref in hook-lines-baseline.json.
+        os.environ["VP_BILL_BASE_REF"] = bill_sha
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(chg.main(["--root", self.root, "--files", BILL, "--write-manifest", "--write-budget",
+                                       "--write-hook-lines-baseline", "--migrate", "WAIVER-T-S10M"]), 0)
+        os.environ.pop("VP_BILL_BASE_REF", None)
+        self.assertEqual(chg.resolve_default_base(self.root), bill_sha)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = chg.main(["--root", self.root, "--files", BILL])
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn("hook gating: base %s" % bill_sha, buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

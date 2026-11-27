@@ -4,14 +4,19 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
+#include <VP-V/modules/control/renderer/VpvHostAccess.h>
 #include <VP-V/modules/motion/consumers/DejudderCacheStage.h>
+#include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/output/dither/DitherSlot.h>
+#include <VP-V/modules/output/dither/OutputEncodingRepair.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
+#include <VP-V/segments/OutputSegments.h>
 
 #include <libplacebo/colorspace.h>
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -507,6 +512,125 @@ namespace VideoProcessorTest
 			Assert::IsFalse(SigmaDeltaVectors::Supported());   // libplacebo 7.360: the sigma-delta searches itself
 			Assert::IsFalse(SetSigmaDeltaVectors(&plain, nullptr));
 #endif
+		}
+
+		// W5-1b Y#4 / P-05: Impl-owned nextVectorGuard + Vpv::S3FrameGuard lifetime across NLS retry and release order
+		// strictly before PresentDejudderExtras (plus RAII release on early return / exception).
+		TEST_METHOD(S3FrameGuardSurvivesNlsRetryAndReleasesStrictlyBeforeExtras)
+		{
+			struct FakeHostImpl
+			{
+				struct S3FrameState
+				{
+					SigmaDeltaVectors::NextVectorGuard nextVectorGuard;
+				} s3Frame;
+				OutputEncodingRepair::Hook repairHook;
+				OcclusionMask::Hook maskHook;
+				OutputSegments::OutputFinishSegment outputFinish{ repairHook, maskHook };
+			};
+
+			auto beginCollectHooks = [](FakeHostImpl& h, bool& live, int& releases) -> Vpv::S3FrameGuard<FakeHostImpl>
+			{
+				h.s3Frame.nextVectorGuard.Release();
+				live = true;
+				h.s3Frame.nextVectorGuard.AttachRelease([&live, &releases] {
+					live = false;
+					++releases;
+				});
+				h.outputFinish.BeginFrameDraws([&h] { h.s3Frame.nextVectorGuard.Release(); });
+				return Vpv::S3FrameGuard<FakeHostImpl>(&h);
+			};
+
+			// 1. P-05 NLS retry lifetime: CollectFrameHooks returns S3FrameGuard by value; nextVectorGuard lives on FakeHostImpl
+			//    (NOT a stack local of beginCollectHooks!), survives Draw 1, fires cleanly on Draw 2 (NLS retry), and s3Guard.Release() is idempotent.
+			{
+				FakeHostImpl host;
+				bool vectorLive = false;
+				int vectorReleases = 0;
+				Vpv::S3FrameGuard<FakeHostImpl> s3Guard = beginCollectHooks(host, vectorLive, vectorReleases);
+				Assert::IsTrue(vectorLive, L"nextVectorGuard must remain armed after CollectFrameHooks returns");
+
+				pl_render_params params{};
+				bool maskParamSet = true;
+				Assert::IsFalse(host.outputFinish.OnDraw(params, maskParamSet), L"1st draw is normal render, not retry");
+				Assert::IsTrue(vectorLive && maskParamSet && vectorReleases == 0, L"1st draw keeps nextVectorGuard armed");
+
+				Assert::IsTrue(host.outputFinish.OnDraw(params, maskParamSet), L"2nd draw in same frame is NLS retry");
+				Assert::IsFalse(vectorLive, L"NLS retry 2nd draw must release Impl-owned nextVectorGuard without UAF");
+				Assert::IsFalse(maskParamSet, L"NLS retry clears maskParamSet");
+				Assert::AreEqual(1, vectorReleases);
+				Assert::AreEqual<unsigned long long>(1, host.outputFinish.NlsRetryReleases());
+
+				s3Guard.Release();
+				Assert::AreEqual(1, vectorReleases, L"Explicit s3Guard.Release() after NLS retry release is idempotent");
+				Assert::IsFalse(host.outputFinish.OnDraw(params, maskParamSet), L"EndFrameDraws cleared the draw callback");
+			}
+
+			// 2. Normal 1-draw ordering proof + same-input negative control:
+			//    Calling s3Guard.Release() at AfterRender releases nextVectorGuard strictly BEFORE PresentDejudderExtras runs,
+			//    whereas omitting s3Guard.Release() (negative control) leaves nextVectorGuard bound during PresentDejudderExtras!
+			{
+				FakeHostImpl hostReleased;
+				bool liveAtExtrasReleased = true, vectorLive = false;
+				int releases = 0;
+				std::vector<std::string> order;
+				{
+					Vpv::S3FrameGuard<FakeHostImpl> s3Guard = beginCollectHooks(hostReleased, vectorLive, releases);
+					hostReleased.s3Frame.nextVectorGuard.AttachRelease([&order] { order.push_back("release"); });
+					pl_render_params params{};
+					bool maskParamSet = false;
+					Assert::IsFalse(hostReleased.outputFinish.OnDraw(params, maskParamSet));
+					s3Guard.Release();   // AfterRender (strictly before PresentDejudderExtras)
+					liveAtExtrasReleased = vectorLive;
+					order.push_back("extras");
+				}
+				Assert::IsFalse(liveAtExtrasReleased, L"s3Guard.Release() must release nextVectorGuard before PresentDejudderExtras");
+				Assert::AreEqual<size_t>(2, order.size());
+				Assert::AreEqual(std::string("release"), order[0]);
+				Assert::AreEqual(std::string("extras"), order[1]);
+
+				// Negative control on identical 1-draw frame without explicit Release() before PresentDejudderExtras:
+				FakeHostImpl hostUnreleased;
+				bool liveAtExtrasUnreleased = false, negLive = false;
+				int negReleases = 0;
+				std::vector<std::string> negOrder;
+				{
+					Vpv::S3FrameGuard<FakeHostImpl> s3Guard = beginCollectHooks(hostUnreleased, negLive, negReleases);
+					hostUnreleased.s3Frame.nextVectorGuard.AttachRelease([&negOrder] { negOrder.push_back("release"); });
+					pl_render_params params{};
+					bool maskParamSet = false;
+					Assert::IsFalse(hostUnreleased.outputFinish.OnDraw(params, maskParamSet));
+					liveAtExtrasUnreleased = negLive;   // PresentDejudderExtras runs before scope exit!
+					negOrder.push_back("extras");
+				}
+				Assert::IsTrue(liveAtExtrasUnreleased, L"Negative control: without pre-extras Release(), guard stays live into extras");
+				Assert::AreEqual(std::string("extras"), negOrder[0]);
+				Assert::AreEqual(std::string("release"), negOrder[1]);
+			}
+
+			// 3. Early-exit / exception RAII guarantee: ~S3FrameGuard() noexcept releases guard and drops draw callback.
+			{
+				FakeHostImpl hostEarly;
+				bool vectorLive = false;
+				int vectorReleases = 0;
+				bool caught = false;
+				try
+				{
+					Vpv::S3FrameGuard<FakeHostImpl> s3Guard = beginCollectHooks(hostEarly, vectorLive, vectorReleases);
+					Assert::IsTrue(vectorLive);
+					throw std::runtime_error("simulated early exit");
+				}
+				catch (const std::runtime_error&)
+				{
+					caught = true;
+				}
+				Assert::IsTrue(caught);
+				Assert::IsFalse(vectorLive, L"~S3FrameGuard() must release nextVectorGuard on exception unwinding");
+				Assert::AreEqual(1, vectorReleases);
+				pl_render_params params{};
+				bool maskParamSet = true;
+				Assert::IsFalse(hostEarly.outputFinish.OnDraw(params, maskParamSet), L"~S3FrameGuard() must call EndFrameDraws()");
+			}
 		}
 	};
 }

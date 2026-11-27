@@ -150,9 +150,9 @@ namespace Tests
 			const std::string motion = ReadUp("src/VP-V/modules/motion/consumers/IntentMotionMethods.cpp");
 			Assert::IsTrue(Has(motion, "switches.ambient = AppearanceStage::AmbientAdaptOn(s.ambientAdapt, s.ambientAdaptReplaced, appearanceActive);"));
 			const std::string core = ReadUp("src/VP-V/segments/CoreSegments.inl");
-			Assert::IsTrue(Has(core, "AppearanceStage::AmbientAdaptGivenBack(activeSettings.ambientAdaptReplaced, dvStage.AppearanceDecision().active)"),
+			Assert::IsTrue(Has(core, "AppearanceStage::AmbientAdaptGivenBack(h.activeSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active)"),
 				L"the AmbientAdaptReplaced fallback is synced per frame");
-			Assert::IsTrue(Has(core, "SyncFallback(FallbackCatalog::AmbientAdaptReplaced(activeSettings.ambientAdaptReplaced &&"));
+			Assert::IsTrue(Has(core, "h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(h.activeSettings.ambientAdaptReplaced &&"));
 		}
 
 		// CF1-G7b: the per-frame decision sits where it runs every frame. The AmbientAdaptReplaced fallback row is synced INSIDE the
@@ -161,7 +161,7 @@ namespace Tests
 		// function body (a stray copy elsewhere does not satisfy it), and the sources are read line-ending-proof. A missing file FAILS.
 		TEST_METHOD(AmbientAdaptReturnsWhenAppearanceStopsActing)
 		{
-			auto body = [](const std::string& text, const char* signature, const char* closeToken = "\n}\n")
+			auto body = [](const std::string& text, const char* signature, const char* closeToken = "\n}")
 			{
 				const size_t begin = text.find(signature);
 				Assert::IsTrue(begin != std::string::npos, (std::wstring(L"function found: ") + std::wstring(signature, signature + std::strlen(signature))).c_str());
@@ -170,10 +170,10 @@ namespace Tests
 				return text.substr(begin, end - begin);
 			};
 			const std::string core = ReadUp("src/VP-V/segments/CoreSegments.inl");
-			const std::string frame = body(core, "LibplaceboVideoRenderer::Impl::CollectFrameHooks(");
-			Assert::IsTrue(Has(frame, "SyncFallback(FallbackCatalog::AmbientAdaptReplaced(activeSettings.ambientAdaptReplaced &&"),
+			const std::string frame = body(core, "Vpv::HostAccess::CollectFrameHooks(");
+			Assert::IsTrue(Has(frame, "h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(h.activeSettings.ambientAdaptReplaced &&"),
 				L"the AmbientAdaptReplaced row is synced per frame");
-			Assert::IsTrue(Has(frame, "AppearanceStage::AmbientAdaptGivenBack(activeSettings.ambientAdaptReplaced, dvStage.AppearanceDecision().active)"),
+			Assert::IsTrue(Has(frame, "AppearanceStage::AmbientAdaptGivenBack(h.activeSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active)"),
 				L"from this frame's appearance decision");
 			const std::string seam = body(core, "LibplaceboVideoRenderer::Impl::UpdatePipelineSlots(");
 			Assert::IsFalse(Has(seam, "AmbientAdaptGivenBack"), L"the settings seam only states the configured replacement");
@@ -235,14 +235,14 @@ namespace Tests
 			Assert::IsTrue(off.reason.empty());
 			// The per-frame sync: inside the CollectFrameHooks body, fed by the exact-case function and this frame's appearance decision.
 			const std::string core = ReadUp("src/VP-V/segments/CoreSegments.inl");
-			const size_t begin = core.find("LibplaceboVideoRenderer::Impl::CollectFrameHooks(");
+			const size_t begin = core.find("Vpv::HostAccess::CollectFrameHooks(");
 			Assert::IsTrue(begin != std::string::npos);
-			const size_t end = core.find("\n}\n", begin);
+			const size_t end = core.find("\n}", begin);
 			Assert::IsTrue(end != std::string::npos);
 			const std::string frame = core.substr(begin, end - begin);
-			Assert::IsTrue(Has(frame, "SyncFallback(FallbackCatalog::AmbientAdaptLedShadowCapSaved(AppearanceStage::LedShadowCapUsesSavedAmbient("),
+			Assert::IsTrue(Has(frame, "h.SyncFallback(FallbackCatalog::AmbientAdaptLedShadowCapSaved(AppearanceStage::LedShadowCapUsesSavedAmbient("),
 				L"the row is synced per frame from LedShadowCapUsesSavedAmbient");
-			Assert::IsTrue(Has(frame, "AppearanceStage::AmbientAdaptGivenBack(activeSettings.ambientAdaptReplaced, dvStage.AppearanceDecision().active),"));
+			Assert::IsTrue(Has(frame, "AppearanceStage::AmbientAdaptGivenBack(h.activeSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active),"));
 		}
 
 		TEST_METHOD(SettingsPlumbingIsInPlace)

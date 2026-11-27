@@ -20,10 +20,11 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
-		const char kUse[] = "const Vpv::Ingress::CallbackGate::Use ingressUse(m_ingressGate); if (!ingressUse) return";
+		const char kFileUse[] = "const Vpv::Ingress::CallbackGate::Use ingressUse(m_ingressGate); if (!ingressUse) return";
+		const char kRendererUse[] = "const Ingress::CallbackGate::Use ingressUse(HostAccess::IngressGate(*this));";
 
-		// True when `signature` opens a body whose first few lines take the Use.
-		bool TakesUseFirst(const std::string& text, const std::string& signature, size_t window)
+		// True when `signature` opens a body whose first few lines take `useToken` and immediately guard `!ingressUse`.
+		bool TakesUseFirst(const std::string& text, const std::string& signature, const std::string& useToken, size_t window)
 		{
 			const size_t at = text.find(signature);
 			if (at == std::string::npos)
@@ -31,8 +32,11 @@ namespace VideoProcessorTest
 			const size_t body = text.find('{', at);
 			if (body == std::string::npos)
 				return false;
-			const size_t use = text.find(kUse, body);
-			return use != std::string::npos && use - body < window;
+			const size_t use = text.find(useToken, body);
+			if (use == std::string::npos || use - body >= window)
+				return false;
+			const size_t check = text.find("if (!ingressUse)", use);
+			return check != std::string::npos && check - use < 120;
 		}
 	}
 
@@ -42,30 +46,52 @@ namespace VideoProcessorTest
 		TEST_METHOD(CaptureAndFileEntryPointsTakeTheGateFirst)
 		{
 			const std::string root = SettingsTestSupport::RepoRoot();
-			const std::string lvr = SettingsTestSupport::ReadFile(root + "src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
+			// Stage B Y#1 (refs/112 P3): Vpv::Renderer overrides OnVideoFrame and OnVideoState in VpvRenderer.cpp,
+			// acquiring CallbackGate::Use before forwarding to Bill's LibplaceboVideoRenderer base methods.
+			const std::string vpvRenderer = SettingsTestSupport::ReadFile(root + "src\\VP-V\\modules\\control\\renderer\\VpvRenderer.cpp");
 			const std::string file = SettingsTestSupport::ReadFile(root + "src\\VP-V\\modules\\input\\queue_timing\\TimedFileFrames.inl");
-			Assert::IsFalse(lvr.empty() || file.empty(), L"sources found");
-			// OnVideoFrame: after Bill's callback time (one line); OnVideoState: first; OnTimedVideoFrame: after the
-			// slot gate re-arm and the callback time.
-			Assert::IsTrue(TakesUseFirst(lvr, "void LibplaceboVideoRenderer::OnVideoFrame(VideoFrame& videoFrame)", 120), L"OnVideoFrame");
-			Assert::IsTrue(TakesUseFirst(lvr, "bool LibplaceboVideoRenderer::OnVideoState(VideoStateComPtr& videoState)", 40), L"OnVideoState");
-			Assert::IsTrue(TakesUseFirst(file, "void LibplaceboVideoRenderer::OnTimedVideoFrame(", 260), L"OnTimedVideoFrame");
+			Assert::IsFalse(vpvRenderer.empty() || file.empty(), L"sources found");
+			Assert::IsTrue(TakesUseFirst(vpvRenderer, "void Renderer::OnVideoFrame(VideoFrame& videoFrame)", kRendererUse, 100), L"OnVideoFrame");
+			Assert::IsTrue(TakesUseFirst(vpvRenderer, "bool Renderer::OnVideoState(VideoStateComPtr& videoState)", kRendererUse, 100), L"OnVideoState");
+			Assert::IsTrue(TakesUseFirst(file, "void LibplaceboVideoRenderer::OnTimedVideoFrame(", kFileUse, 260), L"OnTimedVideoFrame");
 		}
 
 		TEST_METHOD(EveryImplResetIsDrainedFirst)
 		{
-			const std::string lvr = SettingsTestSupport::ReadFile(SettingsTestSupport::RepoRoot() +
+			// Stage B Y#1: Vpv::Renderer drains m_ingressGate in ~Renderer (before base ~LibplaceboVideoRenderer resets m_impl),
+			// Build (with RAII GateReopen before LibplaceboVideoRenderer::Build swaps m_impl), Retire, and FinalizeRetirementForShutdown.
+			const std::string root = SettingsTestSupport::RepoRoot();
+			const std::string vpvRenderer = SettingsTestSupport::ReadFile(root +
+				"src\\VP-V\\modules\\control\\renderer\\VpvRenderer.cpp");
+			const std::string lvr = SettingsTestSupport::ReadFile(root +
 				"src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
+			Assert::IsFalse(vpvRenderer.empty() || lvr.empty(), L"sources found");
+
+			const char* const drainedOverrides[] = {
+				"Renderer::~Renderer() noexcept",
+				"void Renderer::Build()",
+				"void Renderer::Retire() noexcept",
+				"bool Renderer::FinalizeRetirementForShutdown() noexcept",
+			};
+			for (const char* sig : drainedOverrides)
+			{
+				const size_t at = vpvRenderer.find(sig);
+				Assert::IsTrue(at != std::string::npos, L"override present in VpvRenderer.cpp");
+				const size_t close = vpvRenderer.find(".CloseAndDrain();", at);
+				Assert::IsTrue(close != std::string::npos && close - at < 260, L"override drains CallbackGate before base m_impl mutation");
+			}
+			const size_t buildAt = vpvRenderer.find("void Renderer::Build()");
+			const size_t reopenAt = vpvRenderer.find("~GateReopen() { gate.Open(); }", buildAt);
+			const size_t baseBuildAt = vpvRenderer.find("LibplaceboVideoRenderer::Build();", buildAt);
+			Assert::IsTrue(reopenAt != std::string::npos && baseBuildAt != std::string::npos && reopenAt < baseBuildAt,
+				L"Build reopens CallbackGate via RAII after LibplaceboVideoRenderer::Build()");
+
+			// Verify Bill's base LibplaceboVideoRenderer.cpp still has only the 3 m_impl.reset() sites + 1 m_impl.swap() site covered by those 4 overrides.
 			size_t resets = 0;
 			for (size_t at = lvr.find("m_impl.reset("); at != std::string::npos; at = lvr.find("m_impl.reset(", at + 1))
-			{
 				++resets;
-				const size_t drain = lvr.rfind("m_ingressGate.CloseAndDrain();", at);
-				Assert::IsTrue(drain != std::string::npos && at - drain < 200, L"an m_impl reset without a drain just before it");
-			}
-			const size_t swap = lvr.find("m_impl.swap(");
-			Assert::IsTrue(swap != std::string::npos && swap - lvr.rfind("m_ingressGate.CloseAndDrain();", swap) < 200, L"Build's swap");
-			Assert::IsTrue(resets >= 3, L"plausibility: destructor, Retire, FinalizeRetirementForShutdown");
+			Assert::AreEqual(size_t(3), resets, L"exact m_impl.reset sites: ~LibplaceboVideoRenderer, Retire, FinalizeRetirementForShutdown");
+			Assert::IsTrue(lvr.find("m_impl.swap(") != std::string::npos, L"Build's m_impl.swap site");
 		}
 	};
 }

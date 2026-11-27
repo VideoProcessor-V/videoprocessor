@@ -115,19 +115,19 @@ namespace PicturePrecisionTest
 		{
 			const std::string body = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");
 			Assert::IsFalse(body.empty(), L"CoreSegments.inl");
-			const size_t collect = body.find("LibplaceboVideoRenderer::Impl::CollectFrameHooks(");
+			const size_t collect = body.find("Vpv::HostAccess::CollectFrameHooks(");
 			Assert::IsTrue(collect != std::string::npos);
 			const std::string tail = body.substr(collect);
-			const size_t assign = tail.find("frameParams.fbo_float32 = PicturePrecision::FboFloat32(activeSettings.fboFloat32);");
+			const size_t assign = tail.find("frameParams.fbo_float32 = PicturePrecision::FboFloat32(h.activeSettings.fboFloat32);");
 			Assert::IsTrue(assign != std::string::npos, L"fbo_float32 from the setting alone");
 			const size_t slot = tail.find("ScalingOutput", assign);
 			Assert::IsTrue(slot == std::string::npos || slot - assign > 200, L"no scaling.output slot in the assignment");
-			const size_t errors = tail.find("SyncFallback(LibplaceboErrors::Latched(static_cast<int>(renderErrors.errors), pipelineSlots.OriginalPathway()));");
-			const size_t precision = tail.find("SyncFallback(PicturePrecision::Precision(pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, activeSettings.fboFloat32));");
+			const size_t errors = tail.find("h.SyncFallback(LibplaceboErrors::Latched(static_cast<int>(h.s3Frame.renderErrors.errors), h.pipelineSlots.OriginalPathway()));");
+			const size_t precision = tail.find("h.SyncFallback(PicturePrecision::Precision(h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.activeSettings.fboFloat32));");
 			Assert::IsTrue(errors != std::string::npos, L"libplacebo errors synced");
 			Assert::IsTrue(precision != std::string::npos, L"picture precision synced");
 			Assert::IsTrue(errors < assign && precision < assign, L"both syncs precede the render parameters");
-			const size_t read = tail.find("renderErrors = pl_renderer_get_errors(renderer);");
+			const size_t read = tail.find("h.s3Frame.renderErrors = pl_renderer_get_errors(h.renderer);");
 			Assert::IsTrue(read != std::string::npos && read < errors, L"renderErrors is read before it is used");
 			// ReportRenderErrors stays a pure move: no pathway check, no precision sync.
 			const size_t report = body.find("LibplaceboVideoRenderer::Impl::ReportRenderErrors()");
