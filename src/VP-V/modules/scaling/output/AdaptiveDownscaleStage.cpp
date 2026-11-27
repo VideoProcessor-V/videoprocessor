@@ -31,10 +31,11 @@ namespace AdaptiveDownscaleStage
 				host.fallbackFramePeriod();
 		}
 
-		// Stage 12 §2c / S8-1: the motion for holding the CNN / SSIM residual and the motion-adapted blend
+		// Stage 12 §2c / S8-1 + T2#1: the motion for holding the CNN / SSIM residual and the motion-adapted blend
 		// (vectors of this source frame only; carries known NLS mapping when NLS is active so the motion-adapted
-		// blend warps through nls_coordinate while residual hold stays off; never starts the matcher).
-		void SetResidualMotion(AdaptiveDownscale::Module& module, const Frame& frame, const MotionSource& m,
+		// blend warps through nls_coordinate while residual hold stays off; optionally wires P8 camera labels from
+		// MotionSource or the live skeleton memo when host.acquire is not overridden).
+		void SetResidualMotion(AdaptiveDownscale::Module& module, const Frame& frame, const Host& host, const MotionSource& m,
 			const std::shared_ptr<const void>& pin, const NlsMaskMapping::Mapping& nlsMap, bool nlsUnknown)
 		{
 			module.ClearMotion();
@@ -44,6 +45,20 @@ namespace AdaptiveDownscaleStage
 				motion.field = m.field;
 				motion.frameTrust = m.frameTrust;
 				motion.pin = pin;
+				motion.cameraLabels = m.cameraLabels;
+				if (!motion.cameraLabels && !host.acquire)
+				{
+					const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
+					if (fm.Valid())
+					{
+						const VpSkeleton::AcquireResult p8 = fm.memo->Acquire(VpSkeleton::kP8CameraLabels, fm.seq, VpSkeleton::AcquireForm::Gpu);
+						if (p8.Ok() && p8.gpu.Valid() && p8.gpu.resource != nullptr)
+						{
+							motion.cameraLabels = static_cast<pl_tex>(p8.gpu.resource);
+							motion.labelsPin = p8.pin;
+						}
+					}
+				}
 				motion.minTrustedShare = m.minTrustedShare;
 				motion.fieldBlockPx = m.fieldBlockPx > 0 ? m.fieldBlockPx : 16;
 				motion.scaleToSourcePx = (m.fieldScaleToSourcePx > 0.0f && std::isfinite(m.fieldScaleToSourcePx)) ? m.fieldScaleToSourcePx : 1.0f;
@@ -97,6 +112,7 @@ namespace AdaptiveDownscaleStage
 			out.motion.live = true;
 			out.motion.field = p3Field;
 			out.motion.frameTrust = frameTrust;
+			out.motion.cameraLabels = aux.cameraLabels;
 			out.motion.minTrustedShare = minTrustedShare;
 			if (facts != nullptr)
 			{
@@ -332,7 +348,7 @@ namespace AdaptiveDownscaleStage
 			module.ClearGrainField();
 			// S4-H2: upscale uses kP10gGrainLevel via ReadGrain(), never the downscale scalar P10/P11 grainSource.
 			module.ClearGrainSource();
-			SetResidualMotion(module, frame, um.motion, um.pin, nlsMap, nlsUnknown);
+			SetResidualMotion(module, frame, host, um.motion, um.pin, nlsMap, nlsUnknown);
 			state.grainMapWanted = (AdaptiveDownscale::MotionSanitizeUnit(adaptive.motionStrength) > 0.0f) && module.Active() && frame.vectorsRun;
 			hooks.insert(hooks.begin(), module.Measure());
 			// The blend before SSimSuperRes (both POST_KERNEL): SuperRes refines the blended picture
@@ -373,7 +389,7 @@ namespace AdaptiveDownscaleStage
 				module.ClearGrainField();
 				grainTerm = ReadGrain(frame, host, module, nlsMap);
 				const MotionSource m = host.motion ? host.motion() : MotionSource();
-				SetResidualMotion(module, frame, m, std::shared_ptr<const void>(), nlsMap, nlsUnknown);
+				SetResidualMotion(module, frame, host, m, std::shared_ptr<const void>(), nlsMap, nlsUnknown);
 				if (adaptive.grainMap && m.live && m.grainError)
 				{
 					AdaptiveDownscale::GrainField field;

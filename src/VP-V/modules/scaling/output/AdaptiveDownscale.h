@@ -182,6 +182,8 @@ namespace AdaptiveDownscale
 		pl_tex field = nullptr;          // P3 analysis field: vx, vy (source px), trust, error per 16x16 block
 		pl_tex frameTrust = nullptr;     // frame trust texture: r = the trusted share
 		std::shared_ptr<const void> pin; // M1#1: keeps Acquire(kP3AnalysisField) alive until the next frame / ClearMotion()
+		pl_tex cameraLabels = nullptr;   // T2#1: optional P8 camera labels (RGBA32F .a = label + 4*tinyMover, or R32F .r = label)
+		std::shared_ptr<const void> labelsPin; // keeps Acquire(kP8CameraLabels) alive until next frame / ClearMotion()
 		float minTrustedShare = 0.25f; int fieldBlockPx = 16; float scaleToSourcePx = 1.0f;
 		pl_rect2df sourceCrop{};         // the source crop libplacebo scales, in the field's source pixels
 		NlsMaskMapping::Mapping nls{};   // NLS coordinate mapping when active (residual hold stays off under NLS)
