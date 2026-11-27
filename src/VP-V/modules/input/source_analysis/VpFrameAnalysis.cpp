@@ -4,6 +4,7 @@
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
+#include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/core/RobustStats.h>
 #include <VP-V/core/ComputeOnce.h>
@@ -572,18 +573,7 @@ namespace VpFrameAnalysis
 	bool LiveEngine8(const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& hw, int& hh)
 	{
 		DecodeSharedLuma(source);   // the frame's one shared decode when nobody has done it (no-op when published / claimed / none)
-		VpSkeleton::SourceFrameView view;
-		if (!SourceViewOf(source, view) || view.msbShift != 6)   // Engine8Half is exact for 10-bit views only
-			return false;
-		const uint32_t w = VpLaneProducts::HalfDim(view.width);
-		const uint32_t h = VpLaneProducts::HalfDim(view.height);
-		std::vector<uint16_t> half(static_cast<size_t>(w) * h);
-		VpLaneProducts::HalfLumaRows(view, half.data(), 0, h);
-		out.resize(half.size());
-		VpLaneProducts::Engine8Half(half.data(), w, h, out.data());
-		hw = static_cast<int>(w);
-		hh = static_cast<int>(h);
-		return true;
+		return VpLaneProducts::ComputeEngine8Half(source, out, hw, hh);
 	}
 
 	bool P1Reader::ReadEngine8(uint64_t seq, const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& hw, int& hh,
@@ -607,7 +597,8 @@ namespace VpFrameAnalysis
 			if (r == VpSkeleton::PublishedRead::Recycled)
 				m_seqlockRetries.fetch_add(1, std::memory_order_relaxed);
 		}
-		if (LiveEngine8(source, out, hw, hh))
+		DecodeSharedLuma(source);
+		if (VpLaneProducts::ComputeEngine8HalfForFrame(seq, source, out, hw, hh))
 		{
 			how = VpSkeleton::P1ReadKind::LiveFill;
 			m_filledByMotion.fetch_add(1, std::memory_order_relaxed);
