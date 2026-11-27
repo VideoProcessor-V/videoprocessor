@@ -470,6 +470,8 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		weightSequence = 0;
 		prevValid = false;
 		lastFailureError.clear();
+		lastGrainGuardFallback.clear();
+		lastBandMemoFallback.clear();
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
 			cachedBandScale[p] = -1.0;
@@ -585,7 +587,6 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
-		const bool wantSplit = params.grainGuard && params.grainSplit;
 		std::string frameGuardFallback, frameBandFallback;
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
@@ -1233,13 +1234,11 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				weightH[plane] = h;
 			}
 		}
-		if (wantSplit)
-		{
-			// W23-NX-S5-L2: commit per-Apply fallback status once after all planes finish so plane-0 crop reasons
-			// are never overwritten by plane 1 and P10-hit frames clear any stale band_memo fallback.
-			lastGrainGuardFallback = frameGuardFallback;
-			lastBandMemoFallback = frameBandFallback;
-		}
+		// W23-NX-S5-L2 / D-L2: always commit per-Apply fallback status after all planes finish so plane-0 crop reasons
+		// are never overwritten by plane 1, P10-hit frames clear stale band_memo fallbacks, and live switches away from
+		// grainSplit clear any previously latched split fallback strings.
+		lastGrainGuardFallback = frameGuardFallback;
+		lastBandMemoFallback = frameBandFallback;
 		if (mainFrame)
 		{
 			if (!repeat)

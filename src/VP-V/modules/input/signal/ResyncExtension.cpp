@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,18 +32,34 @@ namespace Vpv
 				return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 			}
 
-			// Fixed lock-free host table: a handful of renderers at most exist at once (one live, one
-			// retiring). Writers: HostBinding construction / destruction. Readers: every hook.
+			// Fixed host table protected by a short slot lock (D-M1 / S2 PROD-M2): readers snapshot a
+			// std::shared_ptr<HostResync> so off-render-thread callbacks pin HostResync lifetime safely
+			// across concurrent HostBinding::~HostBinding() teardown without raw-pointer UAF.
 			constexpr size_t kHostSlots = 16;
 			struct Slot
 			{
-				std::atomic<const void*> key{ nullptr };
-				std::atomic<HostResync*> state{ nullptr };
+				const void* key = nullptr;
+				std::shared_ptr<HostResync> state;
 			};
+			std::mutex& SlotMutex()
+			{
+				static std::mutex m;
+				return m;
+			}
 			std::array<Slot, kHostSlots>& Slots()
 			{
 				static std::array<Slot, kHostSlots> slots;
 				return slots;
+			}
+			std::shared_ptr<HostResync> SnapshotFor(const void* host)
+			{
+				if (!host)
+					return nullptr;
+				std::lock_guard<std::mutex> lock(SlotMutex());
+				for (const Slot& s : Slots())
+					if (s.key == host && s.state && s.state->host == host)
+						return s.state;
+				return nullptr;
 			}
 			std::atomic<unsigned long long>& Overflows()
 			{
@@ -151,18 +168,21 @@ namespace Vpv
 
 		// ---- HostBinding --------------------------------------------------------------------------
 		HostBinding::HostBinding(const void* host, VpResync::Shadow& shadow, VpResync::Drive& drive)
-			: state_(new HostResync(host, shadow, drive))
+			: state_(std::make_shared<HostResync>(host, shadow, drive))
 		{
 			if (!host)
 				return;
-			for (Slot& s : Slots())
 			{
-				const void* expected = nullptr;
-				if (s.key.compare_exchange_strong(expected, host, std::memory_order_acq_rel))
+				std::lock_guard<std::mutex> lock(SlotMutex());
+				for (Slot& s : Slots())
 				{
-					s.state.store(state_.get(), std::memory_order_release);
-					registered_ = true;
-					return;
+					if (!s.state && s.key == nullptr)
+					{
+						s.key = host;
+						s.state = state_;
+						registered_ = true;
+						return;
+					}
 				}
 			}
 			// Visible, never silent: the renderer's resync stays inert (as Off) and the log says why.
@@ -174,51 +194,48 @@ namespace Vpv
 		{
 			if (!registered_)
 				return;
-			for (Slot& s : Slots())
 			{
-				if (s.state.load(std::memory_order_acquire) == state_.get())
+				std::lock_guard<std::mutex> lock(SlotMutex());
+				for (Slot& s : Slots())
 				{
-					s.state.store(nullptr, std::memory_order_release);
-					s.key.store(nullptr, std::memory_order_release);
-					break;
+					if (s.state.get() == state_.get())
+					{
+						s.state.reset();
+						s.key = nullptr;
+						break;
+					}
 				}
 			}
+			// Drain any in-flight off-render-thread readers holding a shared_ptr snapshot so neither
+			// HostResync nor its host-owned Shadow/Drive references can be destroyed while in use.
+			while (state_.use_count() > 1)
+				std::this_thread::yield();
 		}
 
 		// ---- Lookup --------------------------------------------------------------------------------
 		HostResync* ResyncExtension::For(const void* host)
 		{
-			if (!host)
-				return nullptr;
-			for (Slot& s : Slots())
-				if (s.key.load(std::memory_order_acquire) == host)
-				{
-					// S2 PROD-M2: skip mid-teardown slots (state == nullptr) instead of returning early
-					// so a newly bound slot for a reused host address later in Slots() is not shadowed.
-					HostResync* st = s.state.load(std::memory_order_acquire);
-					if (st && st->host == host)
-						return st;
-				}
-			return nullptr;
+			return SnapshotFor(host).get();
 		}
 
 		VpSeal::FrameSeal* ResyncExtension::SealFor(const void* host)
 		{
-			HostResync* h = For(host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			return h ? &h->seal : nullptr;
 		}
 
 		bool ResyncExtension::StormHeld(const void* host)
 		{
-			HostResync* h = For(host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			return h && h->stormHeld.load(std::memory_order_acquire);
 		}
 
 		size_t ResyncExtension::BoundHosts()
 		{
+			std::lock_guard<std::mutex> lock(SlotMutex());
 			size_t n = 0;
-			for (Slot& s : Slots())
-				if (s.state.load(std::memory_order_acquire) != nullptr)
+			for (const Slot& s : Slots())
+				if (s.state != nullptr)
 					++n;
 			return n;
 		}
@@ -226,14 +243,14 @@ namespace Vpv
 		unsigned long long ResyncExtension::BindOverflows() { return Overflows().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::ContainedFaults(const void* host)
 		{
-			HostResync* h = For(host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			return h ? h->faults.load(std::memory_order_relaxed) : Faults().load(std::memory_order_relaxed);
 		}
 
 		// ---- Settings and state (lifecycle) --------------------------------------------------------
 		void ResyncExtension::OnLifecycle(RE::LifecycleFacts& f)
 		{
-			HostResync* h = For(f.host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(f.host);
 			if (!h)
 				return;
 			switch (f.kind)
@@ -284,7 +301,7 @@ namespace Vpv
 		// ---- Ingress (capture / file thread, renderer queue mutex held) ----------------------------
 		void ResyncExtension::OnIngress(RE::IngressContext& c)
 		{
-			HostResync* h = For(c.host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(c.host);
 			if (!h || !h->shadow.Active() || c.seq <= 0)
 				return;   // Off builds no facts
 			VpResync::EnqueueFacts facts;
@@ -315,7 +332,7 @@ namespace Vpv
 		// ---- Queue events --------------------------------------------------------------------------
 		void ResyncExtension::OnQueue(const RE::QueueFacts& f)
 		{
-			HostResync* h = For(f.host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(f.host);
 			if (!h)
 				return;
 			switch (f.kind)
@@ -346,7 +363,7 @@ namespace Vpv
 		{
 			if (c.phase != RE::FramePhase::Begin)
 				return false;
-			HostResync* h = For(c.host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(c.host);
 			if (!h || !h->shadow.Active())
 				return false;
 			const uint64_t seq = c.seq > 0 ? static_cast<uint64_t>(c.seq) : 0;
@@ -416,7 +433,7 @@ namespace Vpv
 		{
 			if (kind != RE::Resolve::SourceSignalRate)
 				return billValue;
-			HostResync* h = For(ctx.host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(ctx.host);
 			return h ? VpResync::PulldownSignalHz(h->shadow, billValue) : billValue;   // Off / Shadow: billValue
 		}
 
@@ -427,21 +444,21 @@ namespace Vpv
 			{
 				if (worker && std::strcmp(worker, Name()) == 0)
 				{
-					HostResync* fh = For(ctx.host);
+					const std::shared_ptr<HostResync> fh = SnapshotFor(ctx.host);
 					(fh ? fh->faults : Faults()).fetch_add(1, std::memory_order_relaxed);
 				}
 				return;
 			}
+			const std::shared_ptr<HostResync> h = SnapshotFor(ctx.host);
 			if (kind == RE::StatusKind::Fallbacks)
 			{
 				// Visible in every mode (no silent fallbacks): contained throws, and a renderer left without state.
-				const unsigned long long faults = ContainedFaults(ctx.host);
+				const unsigned long long faults = h ? h->faults.load(std::memory_order_relaxed) : Faults().load(std::memory_order_relaxed);
 				if (faults != 0)
 					lines.push_back("resync_fault (" + std::to_string(faults) + " resync callback exception(s) contained; resync may be incomplete)");   // W1-C2a A5: one FallbackStatus id
-				if (Overflows().load(std::memory_order_relaxed) != 0 && ctx.host && !For(ctx.host))
+				if (Overflows().load(std::memory_order_relaxed) != 0 && ctx.host && !h)
 					lines.push_back("resync_host_table: no resync state for this renderer (host table full); resync is off");
 			}
-			HostResync* h = For(ctx.host);
 			if (!h)
 				return;
 			if (kind == RE::StatusKind::Lines)
@@ -501,7 +518,7 @@ namespace Vpv
 				args = command[6] == ' ' ? std::string(command + 7) : std::string();
 			else
 				return false;
-			HostResync* h = For(ctx.host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(ctx.host);
 			if (!h)
 			{
 				reply = "error: no renderer";
@@ -538,7 +555,7 @@ namespace Vpv
 		PulldownStep PulldownResyncStep(const void* host, bool resetRequest)
 		{
 			PulldownStep step;
-			HostResync* h = ResyncExtension::For(host);
+			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			VpIndicator::CounterMask changed = 0;
 			if (h)
 			{

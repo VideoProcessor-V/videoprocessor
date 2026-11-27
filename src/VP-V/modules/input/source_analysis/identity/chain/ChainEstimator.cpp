@@ -1061,6 +1061,12 @@ namespace SourceIdentity
 						lastFiltered[a] = Geometry::AxisGeom();
 					}
 				}
+				{
+					// W23-DELTA D-L1 (S2 PROD-L7): clear stale high-seq ceiling release log across stream-key/discontinuity resets.
+					std::lock_guard<std::mutex> lc(ceilLogMutex);
+					ceilLog.clear();
+					ceilLogTrimmed = cLatchRelCeiling.load(std::memory_order_acquire);
+				}
 				haveArea = false;
 				latchedPower.store(false, std::memory_order_release);
 				if (out[0].measuredChanged || out[1].measuredChanged)

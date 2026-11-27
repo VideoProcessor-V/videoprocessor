@@ -126,7 +126,7 @@ namespace Vpv
 			bool Registered() const { return registered_; }
 
 		private:
-			std::unique_ptr<HostResync> state_;
+			std::shared_ptr<HostResync> state_;
 			bool registered_ = false;
 		};
 

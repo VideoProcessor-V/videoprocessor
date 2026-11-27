@@ -129,6 +129,7 @@ namespace CalibrationLutHost
 		{
 			boundaryLoggedLut = curLut;
 			boundaryLoggedSig = curLut->signature;
+			// VPV-FALLBACK lut_boundary_clamp: external .cube outer-cell white/black ceiling protection (input-table clamp, not a stage downgrade)
 			DebugLog::Log("display calibration LUT: %dx%dx%d LUT has %zu non-positive outer-cell boundary slopes; BTB/WTW extrapolation clamps those boundaries flat to prevent inversion",
 				curLut->size[0], curLut->size[1], curLut->size[2], stage.ClampedBoundarySlopes());
 		}

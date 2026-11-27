@@ -290,9 +290,14 @@ namespace VpFrameAnalysis
 			{
 				luma.minQ6 = m_minQ6;
 				luma.maxQ6 = m_maxQ6;
-				luma.p1Q6 = static_cast<uint32_t>(luma.p1) << Vpv::AnalysisDomain::kAxisFractionBits;
-				luma.p50Q6 = static_cast<uint32_t>(luma.p50) << Vpv::AnalysisDomain::kAxisFractionBits;
-				luma.p99Q6 = static_cast<uint32_t>(luma.p99) << Vpv::AnalysisDomain::kAxisFractionBits;
+				// W23-DELTA D-L3: clamp 10-bit bin percentiles into [minQ6, maxQ6] so flat sub-code 12-bit DV inputs never report p*Q6 < minQ6.
+				const auto clampQ6 = [&](uint16_t code) -> uint32_t {
+					const uint32_t q = static_cast<uint32_t>(code) << Vpv::AnalysisDomain::kAxisFractionBits;
+					return (std::max)(luma.minQ6, (std::min)(luma.maxQ6, q));
+				};
+				luma.p1Q6 = clampQ6(luma.p1);
+				luma.p50Q6 = clampQ6(luma.p50);
+				luma.p99Q6 = clampQ6(luma.p99);
 			}
 			// The shares compare the exact Q6 value with each threshold's 10-bit meaning (64.0, 940.0, 81.0, 1019.0).
 			const uint32_t blackQ6 = static_cast<uint32_t>(FrameAnalysis::kStudioBlack) * kQ6PerCode;
