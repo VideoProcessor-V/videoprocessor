@@ -515,6 +515,10 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\dither\DitherNeed.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\tests\suite\VPRendererFilterTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\VPRendererFilterGraphTests.cpp" />
     <ClCompile Include="..\VideoProcessor-VPRendererFilter\FilterTimingGlue.cpp">

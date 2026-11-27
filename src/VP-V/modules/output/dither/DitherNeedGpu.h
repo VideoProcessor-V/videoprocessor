@@ -57,6 +57,13 @@ namespace DitherNeed
 			double alpha = 1.0;                                                // DitherNeed::AlphaFor(dt, tau)
 			bool reset = true;                                                 // e = target for every block
 			bool off = false;                                                  // skipped frame: Run() invalidates and returns
+			// W4-6.5 (T2#2): optional P3 motion field and P7 projective homography for temporal state advection.
+			pl_tex motionField = nullptr;                                      // P3 verified analysis field (vx, vy, trust, _)
+			float fieldPitch[2] = { 16.0f, 16.0f };                            // source pixels per P3 field block
+			float motionScale = 1.0f;                                          // scale from P3 .xy to source pixels
+			float homography[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f }; // P7 row-major 3x3 (source px)
+			bool hasMotion = false;
+			bool hasHomography = false;
 		};
 
 		// Internal linkage, as SigmaDeltaVectors: the bodies depend on which libplacebo the translation unit sees.
@@ -195,30 +202,94 @@ namespace DitherNeed
 					static_cast<float>(a.params.aMax), static_cast<float>(a.params.deadband) };
 				const float p1[2] = { static_cast<float>(a.params.visLo), static_cast<float>(a.params.visHi) };
 				const float qout = static_cast<float>(a.qOut), alpha = static_cast<float>(a.alpha);
-				const pl_shader_var vars[11] = {
-					{ pl_var_ivec2("re_grid"), grid, true }, { pl_var_int("re_block"), &block, true },
-					{ pl_var_vec4("re_d0"), a.derive.d0, true }, { pl_var_vec4("re_d1"), a.derive.d1, true },
-					{ pl_var_vec4("re_d2"), a.derive.d2, true }, { pl_var_vec4("dn_p0"), p0, true },
-					{ pl_var_vec2("dn_p1"), p1, true }, { pl_var_float("dn_qout"), &qout, true },
-					{ pl_var_float("dn_alpha"), &alpha, true }, { pl_var_int("dn_reset"), &reset, true },
-					{ pl_var_int("dn_off"), &off, true } };
-				const pl_shader_desc desc[11] = { Sampled("dn_gs", a.gsBlocks), Sampled("re_s0", a.precursors[0]),
-					Sampled("re_s1", a.precursors[1]), Sampled("re_s2", a.precursors[2]), Sampled("re_s3", a.precursors[3]),
-					Sampled("re_s4", a.precursors[4]), Sampled("re_aux", a.precursors[5]), Sampled("light_level_lut", a.lut),
-					Sampled("light_level_out", a.lutOut), Sampled("dn_prev", m_tex[prev]), Storage("dn_state", m_tex[next]) };
-				const std::string header = BlockPassHeaderGlsl();
+				const bool useMotion = a.hasMotion && a.motionField != nullptr && a.motionField->params.sampleable &&
+					a.motionField->params.w > 0 && a.motionField->params.h > 0 &&
+					std::isfinite(a.fieldPitch[0]) && std::isfinite(a.fieldPitch[1]) &&
+					a.fieldPitch[0] > 0.0f && a.fieldPitch[1] > 0.0f && std::isfinite(a.motionScale);
+				bool useHomography = a.hasHomography;
+				if (useHomography)
+				{
+					for (int i = 0; i < 9; ++i)
+						if (!std::isfinite(a.homography[i])) { useHomography = false; break; }
+				}
+				const float h0[3] = { a.homography[0], a.homography[1], a.homography[2] };
+				const float h1[3] = { a.homography[3], a.homography[4], a.homography[5] };
+				const float h2[3] = { a.homography[6], a.homography[7], a.homography[8] };
+				pl_shader_var vars[16];
+				int nvars = 0;
+				vars[nvars++] = { pl_var_ivec2("re_grid"), grid, true };
+				vars[nvars++] = { pl_var_int("re_block"), &block, true };
+				vars[nvars++] = { pl_var_vec4("re_d0"), a.derive.d0, true };
+				vars[nvars++] = { pl_var_vec4("re_d1"), a.derive.d1, true };
+				vars[nvars++] = { pl_var_vec4("re_d2"), a.derive.d2, true };
+				vars[nvars++] = { pl_var_vec4("dn_p0"), p0, true };
+				vars[nvars++] = { pl_var_vec2("dn_p1"), p1, true };
+				vars[nvars++] = { pl_var_float("dn_qout"), &qout, true };
+				vars[nvars++] = { pl_var_float("dn_alpha"), &alpha, true };
+				vars[nvars++] = { pl_var_int("dn_reset"), &reset, true };
+				vars[nvars++] = { pl_var_int("dn_off"), &off, true };
+				if (useMotion)
+				{
+					vars[nvars++] = { pl_var_vec2("dn_field_pitch"), a.fieldPitch, true };
+					vars[nvars++] = { pl_var_float("dn_motion_scale"), &a.motionScale, true };
+				}
+				if (useHomography)
+				{
+					vars[nvars++] = { pl_var_vec3("dn_h0"), h0, true };
+					vars[nvars++] = { pl_var_vec3("dn_h1"), h1, true };
+					vars[nvars++] = { pl_var_vec3("dn_h2"), h2, true };
+				}
+				pl_shader_desc desc[12];
+				int ndesc = 0;
+				desc[ndesc++] = Sampled("dn_gs", a.gsBlocks);
+				desc[ndesc++] = Sampled("re_s0", a.precursors[0]);
+				desc[ndesc++] = Sampled("re_s1", a.precursors[1]);
+				desc[ndesc++] = Sampled("re_s2", a.precursors[2]);
+				desc[ndesc++] = Sampled("re_s3", a.precursors[3]);
+				desc[ndesc++] = Sampled("re_s4", a.precursors[4]);
+				desc[ndesc++] = Sampled("re_aux", a.precursors[5]);
+				desc[ndesc++] = Sampled("light_level_lut", a.lut);
+				desc[ndesc++] = Sampled("light_level_out", a.lutOut);
+				desc[ndesc++] = Sampled("dn_prev", m_tex[prev]);
+				desc[ndesc++] = Storage("dn_state", m_tex[next]);
+				if (useMotion)
+					desc[ndesc++] = Sampled("dn_motion", a.motionField);
+				std::string header;
+				if (useMotion) header += "#define DN_HAS_MOTION 1\n";
+				if (useHomography) header += "#define DN_HAS_HOMOGRAPHY 1\n";
+				header += BlockPassHeaderGlsl();
 				const int gx = (a.gridW + 15) / 16, gy = (a.gridH + 15) / 16;
-				if (!Pass(dispatch, "VideoProcessor dither need: block pass", header, BlockPassBodyGlsl(), desc, 11, vars, 11, gx, gy, 0))
+				if (!Pass(dispatch, "VideoProcessor dither need: block pass", header, BlockPassBodyGlsl(), desc, ndesc, vars, nvars, gx, gy, 0))
 				{
 					Invalidate();
 					m_error = "dither need: block pass failed";
 					return false;
+				}
+				if (useMotion)
+				{
+					++m_motionAdvectedFrames;
+					m_lastMotionMode = useHomography ? "p3+p7" : "p3";
+				}
+				else if (useHomography)
+				{
+					++m_homographyAdvectedFrames;
+					m_lastMotionMode = "p7";
+				}
+				else
+				{
+					++m_staticFallbackFrames;
+					m_lastMotionMode = "static (no P3/P7 motion bound)";
 				}
 				m_cur = next;
 				m_valid = true;
 				m_w = a.gridW; m_h = a.gridH;
 				return true;
 			}
+
+			unsigned long long MotionAdvectedFrames() const { return m_motionAdvectedFrames; }
+			unsigned long long HomographyAdvectedFrames() const { return m_homographyAdvectedFrames; }
+			unsigned long long StaticFallbackFrames() const { return m_staticFallbackFrames; }
+			const std::string& LastMotionMode() const { return m_lastMotionMode; }
 
 			// The newest state (e in .x), valid after a successful Run until the next Run or Release; null before the first.
 			pl_tex Current() const { return m_valid ? m_tex[m_cur] : nullptr; }
@@ -263,7 +334,8 @@ namespace DitherNeed
 			pl_tex m_tex[2] = { nullptr, nullptr };
 			int m_cur = 0, m_w = 0, m_h = 0;
 			bool m_valid = false, m_hostReadable = false;
-			std::string m_error;
+			std::string m_error, m_lastMotionMode;
+			unsigned long long m_motionAdvectedFrames = 0, m_homographyAdvectedFrames = 0, m_staticFallbackFrames = 0;
 			StateTracker m_tracker;
 		};
 

@@ -194,15 +194,7 @@ namespace DitherNeed
 	}
 
 	// engaged = the setting is on. raised/total only matter when on.
-	inline std::string StatusOf(bool enabled, unsigned missingMask, bool needed, size_t raised = 0, size_t total = 0)
-	{
-		if (!enabled) return "dither need: off";
-		if (missingMask)
-			return "dither need: unavailable (" + MissingText(missingMask) + "); sigma-delta at its base amplitude";
-		if (!needed) return "dither need: not needed (link step invisible)";
-		if (total == 0) return "dither need: on";   // the GPU form does not read the map back
-		return "dither need: on (" + std::to_string(raised) + " of " + std::to_string(total) + " blocks raised)";
-	}
+	std::string StatusOf(bool enabled, unsigned missingMask, bool needed, size_t raised = 0, size_t total = 0);
 
 	struct Inputs
 	{
@@ -340,12 +332,34 @@ namespace DitherNeed
 		bool valid_ = false;
 	};
 
+	// W4-6.5 (T2#2): optional P3 motion field and P7 projective homography for CPU MapT temporal state advection.
+	struct MotionAdvection
+	{
+		const float* fieldVx = nullptr;
+		const float* fieldVy = nullptr;
+		const float* fieldTrust = nullptr;
+		int fieldW = 0, fieldH = 0;
+		float fieldPitchX = 16.0f, fieldPitchY = 16.0f;
+		float motionScale = 1.0f;
+		float homography[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+		bool hasHomography = false;
+	};
+
+	namespace detail
+	{
+		void UpdateState(const FrameArgs& a, const std::vector<BlockInT<double>>& blocks,
+			const MotionAdvection* motion, bool reset, std::vector<double>& e);
+		void UpdateState(const FrameArgs& a, const std::vector<BlockInT<float>>& blocks,
+			const MotionAdvection* motion, bool reset, std::vector<float>& e);
+	}
+
 	template <class T>
 	class MapT
 	{
 	public:
 		// One frame. blocks = Gather's output (ignored unless on). Returns the result; Extra() is the per-block extra amplitude.
-		Result Update(const FrameArgs& a, const std::vector<BlockInT<T>>& blocks)
+		// Optional `motion` advects the previous temporal state along P3/P7 (default nullptr = bit-exact static behavior).
+		Result Update(const FrameArgs& a, const std::vector<BlockInT<T>>& blocks, const MotionAdvection* motion = nullptr)
 		{
 			const size_t n = a.grid.Count();
 			FrameArgs in = a;
@@ -355,19 +369,7 @@ namespace DitherNeed
 			if (dec.off) return Finish(dec.result, a, true);
 
 			const bool reset = dec.reset || e_.size() != n;
-			const T q = T(QOut(a.colorBits));
-			const T alpha = T(AlphaFor(a.dtSeconds, a.params.tauSeconds));
-			const T dead = T(a.params.deadband);
-			if (reset) e_.assign(n, T(0));
-			for (size_t i = 0; i < n; ++i)
-			{
-				const BlockInT<T>& b = blocks[i];
-				const T target = TargetBlock<T>(a.params, b.N, b.V, b.Sout, b.banding, b.inPicture, b.overlay, q);
-				if (reset) { e_[i] = target; continue; }
-				const T diff = target - e_[i];
-				if ((diff < T(0) ? -diff : diff) <= dead) continue;   // hysteresis: hold
-				e_[i] += alpha * diff;
-			}
+			detail::UpdateState(a, blocks, motion, reset, e_);
 			result_ = Result::On;
 			raised_ = 0;
 			for (size_t i = 0; i < n; ++i) if (e_[i] > T(1e-3)) ++raised_;

@@ -1641,6 +1641,7 @@
         "src/VP-V/modules/output/dither/tests/OutputDomainMapTests.cpp",
         "src/VP-V/modules/output/dither/DitherSlot.h",
         "src/VP-V/modules/output/dither/DitherNeed.h",
+        "src/VP-V/modules/output/dither/DitherNeed.cpp",
         "src/VP-V/modules/output/dither/DitherNeedGlsl.h",
         "src/VP-V/modules/output/dither/DitherNeedGpu.h",
         "src/VP-V/modules/output/dither/DitherNeedSeam.h",

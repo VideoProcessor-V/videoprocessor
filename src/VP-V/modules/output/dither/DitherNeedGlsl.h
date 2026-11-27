@@ -48,6 +48,29 @@ float dn_smoothstep(float e0, float e1, float x)
     t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
     return t * t * (3.0 - 2.0 * t);
 }
+
+#if defined(DN_HAS_MOTION) || defined(DN_HAS_HOMOGRAPHY)
+float dn_bilerp_prev(vec2 pb)
+{
+    float fx0 = floor(pb.x);
+    float fy0 = floor(pb.y);
+    float fx = pb.x - fx0;
+    float fy = pb.y - fy0;
+    int x0 = int(fx0);
+    int y0 = int(fy0);
+    int i0 = min(max(x0, 0), re_grid.x - 1);
+    int i1 = min(max(x0 + 1, 0), re_grid.x - 1);
+    int j0 = min(max(y0, 0), re_grid.y - 1);
+    int j1 = min(max(y0 + 1, 0), re_grid.y - 1);
+    float a = texelFetch(dn_prev, ivec2(i0, j0), 0).x;
+    float b = texelFetch(dn_prev, ivec2(i1, j0), 0).x;
+    float c = texelFetch(dn_prev, ivec2(i0, j1), 0).x;
+    float d = texelFetch(dn_prev, ivec2(i1, j1), 0).x;
+    float top = a + (b - a) * fx;
+    float bot = c + (d - c) * fx;
+    return top + (bot - top) * fy;
+}
+#endif
 )GLSL";
 	}
 
@@ -76,7 +99,47 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
         float g = (in_picture && !overlay) ? rs.banding * g_vis : 0.0;
         float tgt = g * (a_target - a_base);
         float prev = texelFetch(dn_prev, blk, 0).x;
-        if (dn_reset != 0) {
+        bool border_reveal = false;
+#if defined(DN_HAS_MOTION) || defined(DN_HAS_HOMOGRAPHY)
+        // W4-6.5 (T2#2): P3/P7 motion advection of temporal one-pole state dn_prev.
+        if (dn_reset == 0) {
+            vec2 cp = (vec2(blk) + vec2(0.5)) * float(re_block);
+            vec2 v = vec2(0.0);
+            bool have_v = false;
+#ifdef DN_HAS_MOTION
+            {
+                ivec2 msz = textureSize(dn_motion, 0);
+                ivec2 mblk = clamp(ivec2(floor(cp / dn_field_pitch)), ivec2(0), msz - ivec2(1));
+                vec4 mf = texelFetch(dn_motion, mblk, 0);
+                if (mf.z > 0.5) {
+                    v = mf.xy * dn_motion_scale;
+                    have_v = true;
+                }
+            }
+#endif
+#ifdef DN_HAS_HOMOGRAPHY
+            if (!have_v) {
+                float hx = dn_h0.x * cp.x + dn_h0.y * cp.y + dn_h0.z;
+                float hy = dn_h1.x * cp.x + dn_h1.y * cp.y + dn_h1.z;
+                float hw = dn_h2.x * cp.x + dn_h2.y * cp.y + dn_h2.z;
+                if (abs(hw) > 1e-6) {
+                    v = vec2(hx / hw, hy / hw) - cp;
+                    have_v = true;
+                }
+            }
+#endif
+            if (have_v) {
+                vec2 prev_blk = (cp - v) / float(re_block) - vec2(0.5);
+                if (prev_blk.x >= 0.0 && prev_blk.x <= float(re_grid.x - 1) &&
+                    prev_blk.y >= 0.0 && prev_blk.y <= float(re_grid.y - 1)) {
+                    prev = dn_bilerp_prev(prev_blk);
+                } else {
+                    border_reveal = true;
+                }
+            }
+        }
+#endif
+        if (dn_reset != 0 || border_reveal) {
             e = tgt;
         } else {
             float diff = tgt - prev;

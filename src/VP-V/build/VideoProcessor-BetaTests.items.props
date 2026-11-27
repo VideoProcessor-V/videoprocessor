@@ -11,6 +11,9 @@
     <ClCompile Include="..\VP-V\tests\beta_gpu\BetaGpuTests.cpp"/>
     <ClCompile Include="..\VP-V\tests\beta_gpu\BetaParametersVpvHooks.cpp"/>
     <ClCompile Include="..\VP-V\modules\output\dither\OutputEncodingRepair.cpp"/>
+    <ClCompile Include="..\VP-V\modules\output\dither\DitherNeed.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\motion\estimation\matcher\DejudderWarp.cpp"/>
     <ClCompile Include="..\VP-V\modules\motion\estimation\NvOpticalFlow.cpp"/>
     <ClCompile Include="..\VP-V\modules\motion\consumers\OcclusionMaskHook.cpp"/>
