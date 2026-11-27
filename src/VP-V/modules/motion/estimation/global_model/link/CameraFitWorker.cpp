@@ -594,6 +594,7 @@ namespace CameraLink
 
 	PublishOutcome CameraFitWorker::ProcessJob(const CameraFitJob& submitted)
 	{
+		m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
 		CameraFitJob job = submitted;
 		if (job.aheadCopy && !job.field)
 		{
