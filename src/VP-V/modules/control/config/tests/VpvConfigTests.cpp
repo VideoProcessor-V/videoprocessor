@@ -6888,7 +6888,7 @@ namespace
 			QCoreApplication::processEvents();
 			require(unloaded.awaitingTarget(), "W5-1a AA#3: noTarget window must await target");
 			require(probe.appendApi != nullptr, "W5-1a AA#3: AppendPages must still bind ConfigFormApi on noTarget shell");
-			require(!probe.migrateCalled && probe.appendDoc == nullptr && probe.appendApi->document() == nullptr,
+			require(probe.migrateCalled && probe.migrateDoc == nullptr && probe.appendDoc == nullptr && probe.appendApi->document() == nullptr,
 				"W5-1a AA#3 negative control: unloaded ConfigEditorWindow must return nullptr from document()");
 		}
 		require(probe.closingCalled, "W5-1a S-05: OnEditorClosing must run on unloaded ConfigEditorWindow teardown");

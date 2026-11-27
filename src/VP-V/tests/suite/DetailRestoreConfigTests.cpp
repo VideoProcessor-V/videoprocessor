@@ -5,8 +5,12 @@
 #include <ConfigFile.h>
 #include <MainConfigSchema.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/EstimateState.h>
+#include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 
@@ -24,6 +28,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #include <windows.h>
 
@@ -209,6 +214,98 @@ namespace DetailRestoreConfigTestsNs
 			root.resize(root.rfind("\\src\\VP-V\\tests\\"));
 			return root;
 		}
+
+		// W4-4: TextureRestore consumes shared P11 (kP11RegionBlockStats: re_s2 = (e1, e2, e3, 0), re_s4.w = N)
+		// from SkeletonMemo and holds neutral unit gain when P11 is absent. Mirrors TextureRestoreTests::P11MemoRig.
+		struct P11MemoRig
+		{
+			struct Slot
+			{
+				uint64_t seq = 0;
+				int gw = 0, gh = 0;
+				pl_tex s2 = nullptr;
+				pl_tex s4 = nullptr;
+			};
+			pl_gpu gpu = nullptr;
+			Vpv::Skeleton::OwnerGpuDevice ownerDev;
+			VpSkeleton::SkeletonMemo memo;
+			std::vector<Slot> slots;
+			int hostTag = 0;
+
+			explicit P11MemoRig(pl_gpu g) : gpu(g), ownerDev(g)
+			{
+				memo.SetHost(&hostTag);
+				memo.SetRenderThread(std::this_thread::get_id());
+				memo.SetGpuDispatcherPresent(true);
+				memo.SetGpuBudget(true, uint64_t(1) << 28);
+				memo.SetGpuDevice(&ownerDev);
+				VpSkeleton::OwnerFill fill;
+				fill.view = true;
+				fill.frameScoped = true;
+				fill.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					for (size_t i = slots.size(); i > 0; --i)
+					{
+						const Slot& sl = slots[i - 1];
+						if (sl.seq == req.seq)
+						{
+							out.gpu.resource = const_cast<void*>(static_cast<const void*>(sl.s2));
+							out.gpu.view = const_cast<void*>(static_cast<const void*>(sl.s4));
+							out.gpu.width = static_cast<uint32_t>(sl.gw);
+							out.gpu.height = static_cast<uint32_t>(sl.gh);
+							out.gpu.bytes = 0;
+							return true;
+						}
+					}
+					return false;
+				};
+				const auto reg = memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(fill));
+				Assert::IsTrue(reg == VpSkeleton::SkeletonMemo::Registration::Registered, L"P11MemoRig owner fill registration");
+			}
+
+			~P11MemoRig()
+			{
+				memo.ReleaseGpuSpots();
+				ownerDev.Release();
+				for (Slot& sl : slots)
+				{
+					if (gpu && sl.s2) pl_tex_destroy(gpu, &sl.s2);
+					if (gpu && sl.s4) pl_tex_destroy(gpu, &sl.s4);
+				}
+			}
+			P11MemoRig(const P11MemoRig&) = delete;
+			P11MemoRig& operator=(const P11MemoRig&) = delete;
+
+			void Offer(uint64_t seq, const TextureRestoreModel::Image& img)
+			{
+				const int p11B = RegionEvidence::BlockSizeFor(img.h);
+				const RegionEvidence::Grid g = RegionEvidence::MakeGrid(img.w, img.h, p11B);
+				const size_t nb = g.Count();
+				GrainSplit::Plane pl(img.w, img.h);
+				for (int y = 0; y < img.h; ++y)
+					for (int x = 0; x < img.w; ++x)
+						pl.at(x, y) = img.at(x, y);
+				const GrainSplit::Split sp = GrainSplit::Compute(pl, TextureRestore::Scale(img.h), p11B, GrainSplit::Params());
+				std::vector<float> s2Buf(nb * 4u, 0.0f), s4Buf(nb * 4u, 0.0f);
+				for (size_t i = 0; i < nb; ++i)
+				{
+					s2Buf[i * 4u + 0u] = static_cast<float>(sp.e1[i]);
+					s2Buf[i * 4u + 1u] = static_cast<float>(sp.e2[i]);
+					s2Buf[i * 4u + 2u] = static_cast<float>(sp.e3[i]);
+					s4Buf[i * 4u + 0u] = 1.0f;
+					s4Buf[i * 4u + 2u] = 1.0f;
+					s4Buf[i * 4u + 3u] = static_cast<float>(sp.N[i]);
+				}
+				pl_tex_params tp{};
+				tp.w = g.gw; tp.h = g.gh; tp.format = pl_find_named_fmt(gpu, "rgba32f"); tp.sampleable = true;
+				tp.initial_data = s2Buf.data();
+				pl_tex s2Tex = pl_tex_create(gpu, &tp);
+				tp.initial_data = s4Buf.data();
+				pl_tex s4Tex = pl_tex_create(gpu, &tp);
+				Assert::IsTrue(s2Tex != nullptr && s4Tex != nullptr, L"P11MemoRig texture upload");
+				slots.push_back(Slot{ seq, g.gw, g.gh, s2Tex, s4Tex });
+			}
+		};
 	}
 
 	TEST_CLASS(DetailRestoreConfigTests)
@@ -284,6 +381,7 @@ namespace DetailRestoreConfigTestsNs
 			for (unsigned seed = 1; seed <= 4; ++seed) original.push_back(UpscaledTile(seed));
 			const int W = 2 * kTile;
 			std::vector<uint16_t> sharp(static_cast<size_t>(W) * W), softened(static_cast<size_t>(W) * W);
+			TextureRestoreModel::Image sharpImg(W, W), softenedImg(W, W);
 			for (int q = 0; q < 4; ++q)
 			{
 				const int ox = (q % 2) * kTile, oy = (q / 2) * kTile;
@@ -295,8 +393,12 @@ namespace DetailRestoreConfigTestsNs
 						// upscaled picture so DetailPulse/TextureRestore keep the reference (no low-band or mid-loss restart) and lift frame 2.
 						const double fineDetail = 24.0 * std::sin(1.7 * (ox + x)) * std::cos(1.7 * (oy + y));
 						const double sharpCode = std::min(1023.0, std::max(0.0, code + fineDetail));
-						sharp[static_cast<size_t>(oy + y) * W + ox + x] = static_cast<uint16_t>(std::lround(sharpCode)) << 6;
-						softened[static_cast<size_t>(oy + y) * W + ox + x] = static_cast<uint16_t>(std::lround(code)) << 6;
+						const long sharpQ = std::lround(sharpCode);
+						const long softQ = std::lround(code);
+						sharp[static_cast<size_t>(oy + y) * W + ox + x] = static_cast<uint16_t>(sharpQ) << 6;
+						softened[static_cast<size_t>(oy + y) * W + ox + x] = static_cast<uint16_t>(softQ) << 6;
+						sharpImg.at(ox + x, oy + y) = static_cast<double>(sharpQ);
+						softenedImg.at(ox + x, oy + y) = static_cast<double>(softQ);
 					}
 			}
 			TargetLutGpuFixture fixture;
@@ -345,45 +447,58 @@ namespace DetailRestoreConfigTestsNs
 			pl_tex frame2Tex = makeTex(softened.data(), true);
 			const std::vector<uint16_t> beforeBytes = download(frame2Tex);
 
-			DetailPulse::Module pulse;
-			TextureRestore::Module restore;
-			const VpDetailRestore::SceneReaderFn noCut = [](uint64_t, FrameAnalysis::Scene& s) {
-				s = {};
-				s.confirmed = true;
-				return true;
-			};
-			DetailPulse::Params dp;
-			dp.cap = DetailPulse::kCapMax;
-			dp.sourceHz = 23.976;
-			dp.sceneReader = noCut;
-			TextureRestore::Params tp;
-			tp.cap = TextureRestore::kCapMax;
-			tp.sourceHz = 23.976;
-			tp.sceneReader = noCut;
+			std::vector<uint16_t> afterBytes;
+			{
+				P11MemoRig p11Rig(gpu);
+				p11Rig.Offer(1, sharpImg);
+				p11Rig.Offer(2, softenedImg);
 
-			// Frame 1 establishes reference detail; Frame 2 triggers real GPU DetailPulse + TextureRestore output.
-			dp.sequence = 1; tp.sequence = 1;
-			pl_frame p1{}, r1{};
-			Assert::IsTrue(pulse.Apply(gpu, dispatch, makeFrame(frame1Tex), dp, p1), Wide(pulse.LastError()).c_str());
-			Assert::IsTrue(restore.Apply(gpu, dispatch, p1, tp, r1), Wide(restore.LastError()).c_str());
+				DetailPulse::Module pulse;
+				TextureRestore::Module restore;
+				const VpDetailRestore::SceneReaderFn noCut = [](uint64_t, FrameAnalysis::Scene& s) {
+					s = {};
+					s.confirmed = true;
+					return true;
+				};
+				DetailPulse::Params dp;
+				dp.cap = DetailPulse::kCapMax;
+				dp.sourceHz = 23.976;
+				dp.sceneReader = noCut;
+				TextureRestore::Params tp;
+				tp.cap = TextureRestore::kCapMax;
+				tp.sourceHz = 23.976;
+				tp.sceneReader = noCut;
+				tp.memo = &p11Rig.memo;
 
-			dp.sequence = 2; tp.sequence = 2;
-			pl_frame in2 = makeFrame(frame2Tex);
-			pl_frame p2{}, r2{};
-			Assert::IsTrue(pulse.Apply(gpu, dispatch, in2, dp, p2), Wide(pulse.LastError()).c_str());
-			Assert::IsTrue(restore.Apply(gpu, dispatch, p2, tp, r2), Wide(restore.LastError()).c_str());
+				// Frame 1 establishes reference detail; Frame 2 triggers real GPU DetailPulse + TextureRestore output.
+				dp.sequence = 1; tp.sequence = 1;
+				pl_frame p1{}, r1{};
+				Assert::IsTrue(pulse.Apply(gpu, dispatch, makeFrame(frame1Tex), dp, p1), Wide(pulse.LastError()).c_str());
+				Assert::IsTrue(restore.Apply(gpu, dispatch, p1, tp, r1), Wide(restore.LastError()).c_str());
 
-			Assert::IsNotNull(p2.planes[0].texture, L"DetailPulse must return an output texture");
-			Assert::IsNotNull(r2.planes[0].texture, L"TextureRestore must return an output texture");
-			Assert::IsTrue(p2.planes[0].texture != frame2Tex, L"DetailPulse must write to a distinct output texture");
-			Assert::IsTrue(r2.planes[0].texture != frame2Tex, L"TextureRestore must write to a distinct output texture");
+				dp.sequence = 2; tp.sequence = 2;
+				pl_frame in2 = makeFrame(frame2Tex);
+				pl_frame p2{}, r2{};
+				Assert::IsTrue(pulse.Apply(gpu, dispatch, in2, dp, p2), Wide(pulse.LastError()).c_str());
+				Assert::IsTrue(restore.Apply(gpu, dispatch, p2, tp, r2), Wide(restore.LastError()).c_str());
 
-			const std::vector<uint16_t> afterBytes = download(frame2Tex);
-			const std::vector<uint16_t> outputBytes = download(r2.planes[0].texture);
-			Assert::IsTrue(afterBytes == beforeBytes, L"input pl_tex contents must remain bit-identical after both GPU stages");
-			Assert::AreEqual(0ull, pulse.SceneMissing(), L"DetailPulse must receive scene verdict without missing fallback");
-			Assert::AreEqual(0ull, restore.SceneMissing(), L"TextureRestore must receive scene verdict without missing fallback");
-			Assert::IsTrue(outputBytes != beforeBytes, L"real GPU stages must produce a modified output frame");
+				Assert::IsNotNull(p2.planes[0].texture, L"DetailPulse must return an output texture");
+				Assert::IsNotNull(r2.planes[0].texture, L"TextureRestore must return an output texture");
+				Assert::IsTrue(p2.planes[0].texture != frame2Tex, L"DetailPulse must write to a distinct output texture");
+				Assert::IsTrue(r2.planes[0].texture != frame2Tex, L"TextureRestore must write to a distinct output texture");
+
+				afterBytes = download(frame2Tex);
+				const std::vector<uint16_t> outputBytes = download(r2.planes[0].texture);
+				Assert::IsTrue(afterBytes == beforeBytes, L"input pl_tex contents must remain bit-identical after both GPU stages");
+				Assert::AreEqual(0ull, pulse.SceneMissing(), L"DetailPulse must receive scene verdict without missing fallback");
+				Assert::AreEqual(0ull, restore.SceneMissing(), L"TextureRestore must receive scene verdict without missing fallback");
+				Assert::AreEqual(2ull, restore.P11EnergyHits(), L"TextureRestore must consume shared P11 band energies for both frames");
+				Assert::AreEqual(0ull, restore.P11EnergyFallbacks(), L"TextureRestore must not fall back off shared P11");
+				Assert::IsTrue(outputBytes != beforeBytes, L"real GPU stages must produce a modified output frame");
+
+				restore.Release(gpu);
+				pulse.Release(gpu);
+			}
 
 			auto toTiles = [&](const std::vector<uint16_t>& buf) {
 				std::vector<std::vector<float>> tiles(4, std::vector<float>(static_cast<size_t>(kTile) * kTile));
@@ -400,8 +515,6 @@ namespace DetailRestoreConfigTestsNs
 			const SourceResolution::FrameReading after = Read(toTiles(afterBytes));
 			Assert::AreEqual(before.ratio, after.ratio, 1e-12, L"source-resolution reading on input pl_tex must be unchanged");
 
-			restore.Release(gpu);
-			pulse.Release(gpu);
 			pl_tex_destroy(gpu, &frame2Tex);
 			pl_tex_destroy(gpu, &frame1Tex);
 			pl_dispatch_destroy(&dispatch);
