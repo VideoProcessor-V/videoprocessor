@@ -3,6 +3,8 @@
 
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
 #include <VP-V/modules/colour/appearance/Cam16LutCache.h>
+#include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
+#include <VP-V/modules/repair/grain_split/P10gCpu.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
@@ -39,6 +41,52 @@ namespace OutputSegments
 	{
 	}
 
+	double OutputColourSegment::ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, std::string& fallbackNote)
+	{
+		fallbackNote.clear();
+		if (host == nullptr || sourceSequence == 0u)
+		{
+			fallbackNote = "P10g absent (no host/seq; grain_gate = 1.0)";
+			return 1.0;
+		}
+		Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, sourceSequence);
+		if (!fm.memo)
+		{
+			fallbackNote = "P10g absent (no skeleton memo; grain_gate = 1.0)";
+			return 1.0;
+		}
+		const VpSkeleton::AcquireResult res = fm.memo->Acquire(
+			VpSkeleton::kP10gGrainLevel, sourceSequence, VpSkeleton::AcquireForm::Cpu);
+		const size_t kBlockBytes = sizeof(GrainSplit::LevelCpu::BlockLevel);
+		if (!res.Ok() || res.cpu == nullptr || res.cpuBytes < kBlockBytes || (res.cpuBytes % kBlockBytes) != 0)
+		{
+			const std::string detail = fm.memo->LastCause(VpSkeleton::kP10gGrainLevel);
+			fallbackNote = std::string("P10g unavailable (") + VpSkeleton::Token(res.cause)
+				+ (detail.empty() ? "" : ": " + detail) + "; grain_gate = 1.0)";
+			return 1.0;
+		}
+		const size_t nBlocks = res.cpuBytes / kBlockBytes;
+		double sumNb = 0.0;
+		size_t valid = 0;
+		for (size_t i = 0; i < nBlocks; ++i)
+		{
+			float nb = 0.0f;
+			std::memcpy(&nb, res.cpu + i * kBlockBytes, sizeof(nb));
+			if (std::isfinite(nb) && nb >= 0.0f)
+			{
+				sumNb += static_cast<double>(nb);
+				++valid;
+			}
+		}
+		if (valid == 0)
+		{
+			fallbackNote = "P10g empty/non-finite (grain_gate = 1.0)";
+			return 1.0;
+		}
+		const double sigmaCodes = std::sqrt(sumNb / static_cast<double>(valid));
+		return SdrToneShape::GrainGate(sigmaCodes, colorDepth > 0 ? colorDepth : 10);
+	}
+
 	ColourCounts OutputColourSegment::Collect(const ColourFrame& f, const PipelineSlots::Registry& registry,
 		std::vector<const pl_hook*>& hooks, const TagFn& tag)
 	{
@@ -69,6 +117,7 @@ namespace OutputSegments
 					SetHookParameter(hooks[i], "strength", f.tone.strength);
 					SetHookParameter(hooks[i], "eotf", f.tone.eotf);
 					SetHookParameter(hooks[i], "recovery", f.tone.recovery);
+					SetHookParameter(hooks[i], "grain_gate", f.tone.grainGate);
 				}
 				counts.toneShape = hooks.size() - start;
 				note(start, Id::ColourSdrToneShape);
