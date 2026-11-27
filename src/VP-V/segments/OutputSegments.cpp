@@ -10,6 +10,8 @@
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/motion/estimation/P3FieldFill.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/output/dither/DitherNeedGpu.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/core/OutputHookOrder.h>
@@ -753,6 +755,62 @@ namespace OutputSegments
 		args.gridW = grid.gw;
 		args.gridH = grid.gh;
 		args.blockPx = grid.B > 0 ? grid.B : 16;
+
+		// W4-6.5 (T2#2): acquire optional P3 motion field and P7 camera homography from SkeletonMemo
+		// for motion-advected temporal dither-need state (p3Pin kept alive through BlockPass::Step).
+		VpSkeleton::AcquireResult p3Pin;
+		if (req.host != nullptr && req.sourceSequence > 0)
+		{
+			Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(req.host, req.sourceSequence);
+			if (fm.memo)
+			{
+				VpMotion::VerifiedField vf;
+				if (VpMotion::AcquireP3Field(*fm.memo, req.sourceSequence, vf, &p3Pin) &&
+					vf.fwd != nullptr && vf.gridW > 0 && vf.gridH > 0)
+				{
+					args.motionField = vf.fwd;
+					args.hasMotion = true;
+					args.motionScale = (vf.scaleToSourcePx > 0.0f && std::isfinite(vf.scaleToSourcePx)) ? vf.scaleToSourcePx : 1.0f;
+					const float pitch = vf.blockSize > 0 ? static_cast<float>(vf.blockSize) : 16.0f;
+					args.fieldPitch[0] = pitch;
+					args.fieldPitch[1] = pitch;
+				}
+				const VpSkeleton::AcquireResult p7Res = fm.memo->Acquire(
+					VpSkeleton::kP7CameraFit, req.sourceSequence, VpSkeleton::AcquireForm::Cpu);
+				if (p7Res.Ok() && p7Res.cpu != nullptr && p7Res.cpuBytes > 0)
+				{
+					CameraModel::CameraMotion cam;
+					if (CameraLink::DecodeRecordPod(p7Res.cpu, p7Res.cpuBytes, cam) &&
+						cam.valid && CameraModel::ReasonUsable(cam.reason) &&
+						cam.params.type != CameraModel::ModelType::None)
+					{
+						// Convert picture-centred H (CameraMotion.h) into frame-pixel coordinates: T(+c) * H * T(-c).
+						const double cx = !cam.picture.Empty()
+							? cam.picture.CentreX()
+							: 0.5 * static_cast<double>(grid.w > 0 ? grid.w : grid.gw * args.blockPx);
+						const double cy = !cam.picture.Empty()
+							? cam.picture.CentreY()
+							: 0.5 * static_cast<double>(grid.h > 0 ? grid.h : grid.gh * args.blockPx);
+						const double* h = cam.params.h;
+						const double m0 = h[0], m1 = h[1], m2 = h[2] - h[0] * cx - h[1] * cy;
+						const double m3 = h[3], m4 = h[4], m5 = h[5] - h[3] * cx - h[4] * cy;
+						const double m6 = h[6], m7 = h[7], m8 = h[8] - h[6] * cx - h[7] * cy;
+						const double hf[9] = {
+							m0 + cx * m6, m1 + cx * m7, m2 + cx * m8,
+							m3 + cy * m6, m4 + cy * m7, m5 + cy * m8,
+							m6,           m7,           m8
+						};
+						bool allFinite = true;
+						for (int k = 0; k < 9; ++k)
+						{
+							args.homography[k] = static_cast<float>(hf[k]);
+							if (!std::isfinite(args.homography[k])) allFinite = false;
+						}
+						args.hasHomography = allFinite;
+					}
+				}
+			}
+		}
 
 		bool allPrecursors = true;
 		for (pl_tex t : args.precursors)
