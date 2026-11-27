@@ -11,7 +11,9 @@
 #include <cmath>
 #include <cstring>
 #include <utility>
+#include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/RingContract.h>
 #include <VP-V/core/RobustStats.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 
@@ -611,6 +613,366 @@ namespace CodingEvidence
 				return false;   // nothing staged for this frame: declined (visible)
 			out.bytes = Serialise(tiles, pack->tileSize, pack->codeMaximum);
 			VPV_COMPUTE_ONCE_AT("U13", req.seq, ::ComputeOnce::Variant(0));   // compute-once detector 2 (15d J2): P16 default variant, counted only when computed
+			return true;
+		};
+		return f;
+	}
+
+	namespace
+	{
+		const void* GpuOutputTag()
+		{
+			static const int tag = 16;   // distinct value prevents /OPT:ICF COMDAT merging
+			return &tag;
+		}
+
+		inline int NativeCodeFromQ6(float cQ6, float scaleFromQ6, int codeMax)
+		{
+			const int v = static_cast<int>(std::floor(cQ6 * scaleFromQ6 + 0.5f));
+			return (std::min)(codeMax, (std::max)(0, v));
+		}
+
+		inline uint64_t BoundarySteps1D(int span, int period)
+		{
+			if (span <= 1 || period <= 0)
+				return 0u;
+			return static_cast<uint64_t>((span - 1) / period);
+		}
+	}
+
+	bool GpuFrameSummary::ExactCopyOf(uint32_t a, uint32_t b)
+	{
+		return a != 0u && a == b;
+	}
+
+	BitDepthLaw BitDepthConfig(int sourceBits)
+	{
+		BitDepthLaw law;
+		const int bits = (sourceBits >= 8 && sourceBits <= 12) ? sourceBits : 10;
+		law.sourceBits = bits;
+		law.codeMax = (1 << bits) - 1;
+		law.axisScale = bits >= static_cast<int>(Vpv::AnalysisDomain::kAxisBits)
+			? (1 << (bits - static_cast<int>(Vpv::AnalysisDomain::kAxisBits)))
+			: 1;
+		law.minBandStep = bits >= static_cast<int>(Vpv::AnalysisDomain::kAxisBits) ? 2 * law.axisScale : 1;
+		law.maxBandStep = 8 * law.axisScale;
+		law.scaleFromQ6 = std::ldexp(1.0f, bits - static_cast<int>(Vpv::AnalysisDomain::kAxisBits));
+		return law;
+	}
+
+	GpuFrameSummary ReduceGpuBlocks(const float* blockRgba32f, const float* periodRgba32f,
+		int gridW, int gridH, int width, int height, int blockSize,
+		int rectLeft, int rectTop, int rectRight, int rectBottom, int sourceBits)
+	{
+		GpuFrameSummary out;
+		if (!blockRgba32f || !periodRgba32f || gridW <= 0 || gridH <= 0 || width <= 0 || height <= 0 || blockSize <= 0)
+			return out;
+		const BitDepthLaw law = BitDepthConfig(sourceBits);
+		const int loX = (std::max)(0, (std::min)(width, rectLeft));
+		const int loY = (std::max)(0, (std::min)(height, rectTop));
+		const int hiX = rectRight > loX ? (std::min)(width, rectRight) : width;
+		const int hiY = rectBottom > loY ? (std::min)(height, rectBottom) : height;
+		const int picW = hiX - loX;
+		const int picH = hiY - loY;
+		if (picW <= 0 || picH <= 0)
+			return out;
+
+		double sumAll = 0.0, sumB8 = 0.0, sumB12 = 0.0, sumB16 = 0.0, sumB24 = 0.0, sumB48 = 0.0;
+		uint32_t frameHash = 2166136261u;
+		for (int by = 0; by < gridH; ++by)
+		{
+			const int f0y = by * blockSize;
+			const int f1y = (std::min)(f0y + blockSize, height);
+			const int a0y = (std::max)(f0y, loY);
+			const int a1y = (std::min)(f1y, hiY);
+			for (int bx = 0; bx < gridW; ++bx)
+			{
+				const int f0x = bx * blockSize;
+				const int f1x = (std::min)(f0x + blockSize, width);
+				const int a0x = (std::max)(f0x, loX);
+				const int a1x = (std::min)(f1x, hiX);
+				if (a1x <= a0x || a1y <= a0y)
+					continue;
+				const size_t idx = (static_cast<size_t>(by) * static_cast<size_t>(gridW) + static_cast<size_t>(bx)) * 4u;
+				sumAll += static_cast<double>(blockRgba32f[idx + 0]);
+				sumB16 += static_cast<double>(blockRgba32f[idx + 1]);
+				const int packed = static_cast<int>(std::lround(blockRgba32f[idx + 2]));
+				out.bandEdges += packed / 256;
+				out.flatBlocks += packed % 256;
+				out.totalSubBlocks += ((a1x - a0x) / 8) * ((a1y - a0y) / 8);
+				const uint32_t blkHash = static_cast<uint32_t>(std::lround(blockRgba32f[idx + 3])) & 0x00FFFFFFu;
+				frameHash = (frameHash ^ blkHash) * 16777619u;
+
+				sumB8 += static_cast<double>(periodRgba32f[idx + 0]);
+				sumB12 += static_cast<double>(periodRgba32f[idx + 1]);
+				sumB24 += static_cast<double>(periodRgba32f[idx + 2]);
+				sumB48 += static_cast<double>(periodRgba32f[idx + 3]);
+			}
+		}
+		out.frameHash32 = frameHash == 0u ? 1u : frameHash;
+
+		const uint64_t cntAll = static_cast<uint64_t>(picW > 1 ? picW - 1 : 0) * static_cast<uint64_t>(picH)
+			+ static_cast<uint64_t>(picH > 1 ? picH - 1 : 0) * static_cast<uint64_t>(picW);
+		const uint64_t cntB8 = BoundarySteps1D(picW, 8) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 8) * static_cast<uint64_t>(picW);
+		const uint64_t cntB12 = BoundarySteps1D(picW, 12) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 12) * static_cast<uint64_t>(picW);
+		const uint64_t cntB16 = BoundarySteps1D(picW, 16) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 16) * static_cast<uint64_t>(picW);
+		const uint64_t cntB24 = BoundarySteps1D(picW, 24) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 24) * static_cast<uint64_t>(picW);
+		const uint64_t cntB48 = BoundarySteps1D(picW, 48) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 48) * static_cast<uint64_t>(picW);
+		const double floorCodes = 0.25 * static_cast<double>(law.axisScale);
+
+		auto contrast = [floorCodes](double bSum, uint64_t bCnt, double inSum, uint64_t inCnt) -> double {
+			if (bCnt == 0u || inCnt == 0u)
+				return 1.0;
+			const double edge = bSum / static_cast<double>(bCnt);
+			const double inner = (std::max)(0.0, inSum) / static_cast<double>(inCnt);
+			return (edge + floorCodes) / (inner + floorCodes);
+		};
+		out.blockiness8 = contrast(sumB8, cntB8, sumAll - sumB8, cntAll > cntB8 ? cntAll - cntB8 : 0u);
+		out.blockiness12 = contrast(sumB12, cntB12, sumAll - sumB12, cntAll > cntB12 ? cntAll - cntB12 : 0u);
+		// MeasureTile::blockiness excludes both 8px and 16px boundary positions (which are exactly sumB8) from inner16.
+		out.blockiness16 = contrast(sumB16, cntB16, sumAll - sumB8, cntAll > cntB8 ? cntAll - cntB8 : 0u);
+		out.blockiness24 = contrast(sumB24, cntB24, sumAll - sumB24, cntAll > cntB24 ? cntAll - cntB24 : 0u);
+		out.blockiness48 = contrast(sumB48, cntB48, sumAll - sumB48, cntAll > cntB48 ? cntAll - cntB48 : 0u);
+		out.blockiness = (std::max)(out.blockiness8, out.blockiness16);
+
+		const double periods[5] = { 8.0, 12.0, 16.0, 24.0, 48.0 };
+		const double vals[5] = { out.blockiness8, out.blockiness12, out.blockiness16, out.blockiness24, out.blockiness48 };
+		double bestVal = 1.0 + 1e-6;
+		double bestPeriod = 0.0;
+		for (int i = 0; i < 5; ++i)
+			if (vals[i] > bestVal)
+			{
+				bestVal = vals[i];
+				bestPeriod = periods[i];
+			}
+		out.dominantPeriod = bestPeriod;
+		return out;
+	}
+
+	void ComputeGpuBlockReference(const uint16_t* lumaMsbAligned, int stride, int width, int height, int blockSize,
+		int rectLeft, int rectTop, int rectRight, int rectBottom, int sourceBits,
+		std::vector<float>& outBlockRgba32f, std::vector<float>& outPeriodRgba32f)
+	{
+		outBlockRgba32f.clear();
+		outPeriodRgba32f.clear();
+		if (!lumaMsbAligned || stride < width || width <= 0 || height <= 0 || blockSize <= 0)
+			return;
+		const BitDepthLaw law = BitDepthConfig(sourceBits);
+		const int loX = (std::max)(0, (std::min)(width, rectLeft));
+		const int loY = (std::max)(0, (std::min)(height, rectTop));
+		const int hiX = rectRight > loX ? (std::min)(width, rectRight) : width;
+		const int hiY = rectBottom > loY ? (std::min)(height, rectBottom) : height;
+		const int gw = (width + blockSize - 1) / blockSize;
+		const int gh = (height + blockSize - 1) / blockSize;
+		outBlockRgba32f.assign(static_cast<size_t>(gw) * static_cast<size_t>(gh) * 4u, 0.0f);
+		outPeriodRgba32f.assign(static_cast<size_t>(gw) * static_cast<size_t>(gh) * 4u, 0.0f);
+
+		auto sampleQ6 = [&](int x, int y) -> float {
+			const int cx = (std::min)(hiX - 1, (std::max)(loX, x));
+			const int cy = (std::min)(hiY - 1, (std::max)(loY, y));
+			return static_cast<float>(lumaMsbAligned[static_cast<size_t>(cy) * static_cast<size_t>(stride) + static_cast<size_t>(cx)]) / 64.0f;
+		};
+
+		for (int by = 0; by < gh; ++by)
+		{
+			const int f0y = by * blockSize;
+			const int f1y = (std::min)(f0y + blockSize, height);
+			const int a0y = (std::max)(f0y, loY);
+			const int a1y = (std::min)(f1y, hiY);
+			for (int bx = 0; bx < gw; ++bx)
+			{
+				const int f0x = bx * blockSize;
+				const int f1x = (std::min)(f0x + blockSize, width);
+				const int a0x = (std::max)(f0x, loX);
+				const int a1x = (std::min)(f1x, hiX);
+				if (a1x <= a0x || a1y <= a0y)
+					continue;
+				float sumAll = 0.0f, sumB8 = 0.0f, sumB12 = 0.0f, sumB16 = 0.0f, sumB24 = 0.0f, sumB48 = 0.0f;
+				uint32_t hash = 2166136261u;
+				for (int y = a0y; y < a1y; ++y)
+				{
+					const uint32_t upy = static_cast<uint32_t>(y - loY);
+					for (int x = a0x; x < a1x; ++x)
+					{
+						const uint32_t upx = static_cast<uint32_t>(x - loX);
+						const int cc = NativeCodeFromQ6(sampleQ6(x, y), law.scaleFromQ6, law.codeMax);
+						hash = (hash ^ static_cast<uint32_t>(cc)) * 16777619u;
+						if (x + 1 < hiX)
+						{
+							const int cr = NativeCodeFromQ6(sampleQ6(x + 1, y), law.scaleFromQ6, law.codeMax);
+							const float dh = std::fabs(static_cast<float>(cr - cc));
+							sumAll += dh;
+							if ((upx & 7u) == 7u) sumB8 += dh;
+							if ((upx % 12u) == 11u) sumB12 += dh;
+							if ((upx & 15u) == 15u) sumB16 += dh;
+							if ((upx % 24u) == 23u) sumB24 += dh;
+							if ((upx % 48u) == 47u) sumB48 += dh;
+						}
+						if (y + 1 < hiY)
+						{
+							const int cd = NativeCodeFromQ6(sampleQ6(x, y + 1), law.scaleFromQ6, law.codeMax);
+							const float dv = std::fabs(static_cast<float>(cd - cc));
+							sumAll += dv;
+							if ((upy & 7u) == 7u) sumB8 += dv;
+							if ((upy % 12u) == 11u) sumB12 += dv;
+							if ((upy & 15u) == 15u) sumB16 += dv;
+							if ((upy % 24u) == 23u) sumB24 += dv;
+							if ((upy % 48u) == 47u) sumB48 += dv;
+						}
+					}
+				}
+				int bandEdges = 0, flatBlocks = 0;
+				for (int sby = a0y; sby + 8 <= a1y; sby += 8)
+				{
+					for (int sbx = a0x; sbx + 8 <= a1x; sbx += 8)
+					{
+						int bLo = law.codeMax, bHi = 0;
+						for (int yy = 0; yy < 8; ++yy)
+							for (int xx = 0; xx < 8; ++xx)
+							{
+								const int bv = NativeCodeFromQ6(sampleQ6(sbx + xx, sby + yy), law.scaleFromQ6, law.codeMax);
+								bLo = (std::min)(bLo, bv);
+								bHi = (std::max)(bHi, bv);
+							}
+						if (bHi == bLo)
+							++flatBlocks;
+						else if (bHi - bLo <= law.maxBandStep)
+						{
+							bool twoLevels = true;
+							for (int yy = 0; yy < 8 && twoLevels; ++yy)
+								for (int xx = 0; xx < 8; ++xx)
+								{
+									const int bv = NativeCodeFromQ6(sampleQ6(sbx + xx, sby + yy), law.scaleFromQ6, law.codeMax);
+									if (bv != bLo && bv != bHi) { twoLevels = false; break; }
+								}
+							if (twoLevels)
+							{
+								++flatBlocks;
+								if (bHi - bLo >= law.minBandStep)
+									++bandEdges;
+							}
+						}
+					}
+				}
+				const size_t idx = (static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx)) * 4u;
+				outBlockRgba32f[idx + 0] = sumAll;
+				outBlockRgba32f[idx + 1] = sumB16;
+				outBlockRgba32f[idx + 2] = static_cast<float>(bandEdges * 256 + flatBlocks);
+				outBlockRgba32f[idx + 3] = static_cast<float>(hash & 0x00FFFFFFu);
+				outPeriodRgba32f[idx + 0] = sumB8;
+				outPeriodRgba32f[idx + 1] = sumB12;
+				outPeriodRgba32f[idx + 2] = sumB24;
+				outPeriodRgba32f[idx + 3] = sumB48;
+			}
+		}
+	}
+
+	GpuRegistry& GpuRegistry::Instance()
+	{
+		static GpuRegistry* const instance = new GpuRegistry();
+		return *instance;
+	}
+
+	void GpuRegistry::Publish(const void* host, const GpuBlockOutput& output)
+	{
+		if (output.blockTex == nullptr || output.periodTex == nullptr)
+			return;
+		// Derived per-host cap matching RegionStatsKernel's P16 ring: history 2 + current 1 + kAheadCeiling (zero magic literal).
+		constexpr size_t kMaxPerHost = static_cast<size_t>(VpSkeleton::RingWindowFrames(2u, VpSkeleton::kAheadCeiling));
+		std::lock_guard<std::mutex> g(mutex_);
+		std::vector<GpuBlockOutput>& vec = hosts_[host];
+		for (GpuBlockOutput& e : vec)
+			if (e.seq == output.seq)
+			{
+				e = output;
+				return;
+			}
+		if (vec.size() >= kMaxPerHost)
+			vec.erase(vec.begin());
+		vec.push_back(output);
+	}
+
+	bool GpuRegistry::Find(const void* host, uint64_t seq, GpuBlockOutput* out) const
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = hosts_.find(host);
+		if (it == hosts_.end())
+			return false;
+		for (auto r = it->second.rbegin(); r != it->second.rend(); ++r)
+			if (r->seq == seq)
+			{
+				if (out)
+					*out = *r;
+				return true;
+			}
+		return false;
+	}
+
+	void GpuRegistry::ClearHost(const void* host)
+	{
+		std::vector<GpuBlockOutput> dropped;
+		{
+			std::lock_guard<std::mutex> g(mutex_);
+			const auto it = hosts_.find(host);
+			if (it != hosts_.end())
+			{
+				dropped.swap(it->second);
+				hosts_.erase(it);
+			}
+		}
+	}
+
+	const GpuBlockOutput* GpuOutputOf(const VpSkeleton::AcquireResult& r)
+	{
+		return r.Ok() && r.gpu.textureSet == GpuOutputTag()
+			? static_cast<const GpuBlockOutput*>(r.gpu.keepAlive.get())
+			: nullptr;
+	}
+
+	VpSkeleton::OwnerFill MakeGpuOwnerFill()
+	{
+		VpSkeleton::OwnerFill f;
+		f.view = true;            // textures are owned & VRAM-accounted by RegionStatsKernel::PrivateBytes (zero double-count)
+		f.frameScoped = false;
+		f.historyFrames = 2;      // Products.h:1321 history 2 (N-1 / N-2 copy-flag window)
+		f.renderThreadOnly = true;
+		f.jobClass = VpSkeleton::JobClass::Core;
+		f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) -> bool {
+			GpuBlockOutput found;
+			std::shared_ptr<const void> p11Pin;
+			if (!GpuRegistry::Instance().Find(req.host, req.seq, &found))
+			{
+				// P-09 single-pass cross-publish: trigger P11's fused pass ONCE so GPU pass count == 1 in either Acquire order.
+				const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::AcquireForm::Gpu);
+				if (!p11.Ok())
+				{
+					out.declineReason = std::string("p16: fused P11 pass unavailable (") + VpSkeleton::Token(p11.cause) + ")";
+					return false;
+				}
+				p11Pin = p11.pin;
+				if (!GpuRegistry::Instance().Find(req.host, req.seq, &found))
+				{
+					out.declineReason = "p16: fused P11 pass did not publish coding evidence for this seq";
+					return false;
+				}
+			}
+			struct Hold
+			{
+				GpuBlockOutput output;
+				std::shared_ptr<const void> p11Pin;
+			};
+			std::shared_ptr<Hold> hold = std::make_shared<Hold>();
+			hold->output = found;
+			hold->p11Pin = std::move(p11Pin);
+			out.scope = VpSkeleton::OwnerFillOutput::Scope::Window;
+			out.gpu.resource = found.blockTex;
+			out.gpu.view = found.periodTex;
+			out.gpu.textureSet = GpuOutputTag();
+			out.gpu.seq = req.seq;
+			out.gpu.width = found.gridW;
+			out.gpu.height = found.gridH;
+			out.gpu.bytes = 0;   // accounted in RegionStatsKernel::PrivateBytes
+			out.gpu.keepAlive = std::shared_ptr<void>(hold, static_cast<void*>(&hold->output));
 			return true;
 		};
 		return f;

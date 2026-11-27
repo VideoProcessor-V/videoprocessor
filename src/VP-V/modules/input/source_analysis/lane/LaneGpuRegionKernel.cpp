@@ -6,12 +6,16 @@
 #endif
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 
+#include <VP-V/core/AheadCeiling.h>
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/RingContract.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
-#include <VP-V/core/ComputeOnce.h>
-#include <VP-V/core/SkeletonAcquire.h>
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <unordered_map>
 
@@ -19,9 +23,23 @@ namespace VpLaneProducts
 {
 	namespace
 	{
-		constexpr size_t kTerms = 6;             // S0..S4 and aux
+		constexpr size_t kTerms = 6;             // S0..S4 and aux (u0..u5)
+		constexpr size_t kP16Uavs = 2;           // P-09: strictly 2 new UAVs (u6 re_p16_block, u7 re_p16_period) -> 8 UAVs total (cs_5_0 limit)
+		// Derived ring depth: P16 history (2: N-1, N-2) + current (1) + kAheadCeiling (6) = 9 slots (zero magic literals).
+		constexpr size_t kP16RingSlots = static_cast<size_t>(VpSkeleton::RingWindowFrames(2u, VpSkeleton::kAheadCeiling));
 		constexpr size_t kBandsTermCompact = 2;  // P10 Compact: split A, split B, blocks (N, e3, e1, e2)
 		constexpr size_t kBandsTermFull = 1;     // P10 Full: split, blocks (N, e3, e1, e2)
+
+		uint64_t Fnv1a64(const std::string& s)
+		{
+			uint64_t h = 0xCBF29CE484222325ull;
+			for (const char ch : s)
+			{
+				h ^= uint8_t(ch);
+				h *= 0x100000001B3ull;
+			}
+			return h;
+		}
 
 		// Per-slot bands-validity registry keyed by P11's re_s2 pl_tex handle so ExtractP11BandTextures
 		// knows whether RegionStatsKernel::Step ran with P10 bands bound (re_have_split == 1) or without
@@ -85,9 +103,103 @@ namespace VpLaneProducts
 		return out;
 	}
 
+	struct RegionStatsKernel::P16Pool
+	{
+		struct Slot
+		{
+			pl_tex block = nullptr;    // u6: re_p16_block (rgba32f, gw x gh)
+			pl_tex period = nullptr;   // u7: re_p16_period (rgba32f, gw x gh)
+			int gw = 0;
+			int gh = 0;
+			bool hostReadable = false;
+			uint64_t bytes = 0;
+		};
+		std::array<Slot, kP16RingSlots> slots{};
+		bool alive = true;
+	};
+
 	RegionStatsKernel::~RegionStatsKernel()
 	{
 		ClearRecordedSlots();
+		if (m_host != nullptr)
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);
+		if (m_p16Pool)
+			m_p16Pool->alive = false;
+	}
+
+	bool RegionStatsKernel::LastP16Output(VpUnit::CodingEvidence::GpuBlockOutput* out) const
+	{
+		if (m_lastP16.blockTex == nullptr || m_lastP16.periodTex == nullptr)
+			return false;
+		if (out)
+			*out = m_lastP16;
+		return true;
+	}
+
+	uint64_t RegionStatsKernel::PrivateBytes(VpSkeleton::Dims dims, bool) const
+	{
+		if (dims.width == 0 || dims.height == 0)
+			return 0u;
+		const int B = RegionEvidence::BlockSizeFor(int(dims.height));
+		const RegionEvidence::Grid g = RegionEvidence::MakeGrid(int(dims.width), int(dims.height), B);
+		const uint64_t oneTex = uint64_t(g.gw) * uint64_t(g.gh) * uint64_t(VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RGBA32F));
+		return static_cast<uint64_t>(kP16RingSlots) * static_cast<uint64_t>(kP16Uavs) * oneTex;
+	}
+
+	uint64_t RegionStatsKernel::ActualPrivateBytes(VpSkeleton::Dims dims) const
+	{
+		if (m_p16AllocBytes == 0 || m_p16AllocDims.width != dims.width || m_p16AllocDims.height != dims.height)
+			return 0u;
+		return m_p16AllocBytes;
+	}
+
+	bool RegionStatsKernel::AcquireP16Slot(pl_gpu gpu, uint64_t seq, int gw, int gh, bool hostReadable,
+		pl_tex& outBlock, pl_tex& outPeriod, std::shared_ptr<void>& outKeepAlive)
+	{
+		outBlock = nullptr;
+		outPeriod = nullptr;
+		outKeepAlive.reset();
+		if (!gpu || gw <= 0 || gh <= 0)
+			return false;
+		if (!m_p16Pool || !m_p16Pool->alive)
+			m_p16Pool = std::make_shared<P16Pool>();
+		P16Pool::Slot& s = m_p16Pool->slots[static_cast<size_t>(seq % kP16RingSlots)];
+		if (s.block == nullptr || s.period == nullptr || s.gw != gw || s.gh != gh || s.hostReadable != hostReadable)
+		{
+			if (s.block != nullptr)
+				pl_tex_destroy(gpu, &s.block);
+			if (s.period != nullptr)
+				pl_tex_destroy(gpu, &s.period);
+			if (m_p16AllocBytes >= s.bytes)
+				m_p16AllocBytes -= s.bytes;
+			s = P16Pool::Slot();
+			GpuTexBackend backend(gpu, hostReadable);
+			const VpSkeleton::TexShape shape{ uint32_t(gw), uint32_t(gh), VpSkeleton::TexFormat::RGBA32F };
+			pl_tex blk = backend.Create(shape);
+			if (!blk)
+			{
+				m_error = "P16 u6 block texture: " + backend.lastError;
+				return false;
+			}
+			pl_tex per = backend.Create(shape);
+			if (!per)
+			{
+				pl_tex_destroy(gpu, &blk);
+				m_error = "P16 u7 period texture: " + backend.lastError;
+				return false;
+			}
+			s.block = blk;
+			s.period = per;
+			s.gw = gw;
+			s.gh = gh;
+			s.hostReadable = hostReadable;
+			s.bytes = static_cast<uint64_t>(kP16Uavs) * VpSkeleton::ShapeBytes(shape);
+			m_p16AllocBytes += s.bytes;
+		}
+		outBlock = s.block;
+		outPeriod = s.period;
+		outKeepAlive = std::static_pointer_cast<void>(m_p16Pool);
+		return true;
 	}
 
 	void RegionStatsKernel::ClearRecordedSlots()
@@ -127,14 +239,114 @@ namespace VpLaneProducts
 
 	uint64_t RegionStatsKernel::PassFingerprint()
 	{
-		uint64_t h = 0xCBF29CE484222325ull;
-		const std::string s = HeaderGlsl() + "\n" + BodyGlsl();
-		for (const char ch : s)
-		{
-			h ^= uint8_t(ch);
-			h *= 0x100000001B3ull;
-		}
-		return h;
+		return Fnv1a64(HeaderGlsl() + "\n" + BodyGlsl());
+	}
+
+	std::string RegionStatsKernel::FusedHeaderGlsl()
+	{
+		return RegionEvidence::StatsPassTapHeaderGlsl() + R"GLSL(
+int p16_code(float c_q6, float scale_q6, int code_max)
+{
+    int v = int(floor(c_q6 * scale_q6 + 0.5));
+    return clamp(v, 0, code_max);
+}
+)GLSL";
+	}
+
+	std::string RegionStatsKernel::FusedBodyGlsl()
+	{
+		std::string s = RegionEvidence::StatsPassTapGlsl();
+		s = RegionEvidence::GlslReplaceOnce(s,
+			"vec4 o4 = vec4(0.0, 0.0, 0.0, re_have_split != 0 ? bands.w : -1.0);",
+			"vec4 o4 = vec4(0.0, 0.0, 0.0, re_have_split != 0 ? bands.w : -1.0);\n"
+			"    vec4 p16_o0 = vec4(0.0);\n"
+			"    vec4 p16_o1 = vec4(0.0);");
+		s = RegionEvidence::GlslReplaceOnce(s,
+			"float sx_y = 0.0, sy_y = 0.0, sum_nits = 0.0, sum_pq = 0.0;",
+			"float sx_y = 0.0, sy_y = 0.0, sum_nits = 0.0, sum_pq = 0.0;\n"
+			"        int p16_codes = re_p16_cfg.x;\n"
+			"        int p16_min_step = re_p16_cfg.z;\n"
+			"        int p16_max_step = re_p16_cfg.w;\n"
+			"        float p16_sum_all = 0.0, p16_sum_b8 = 0.0, p16_sum_b12 = 0.0;\n"
+			"        float p16_sum_b16 = 0.0, p16_sum_b24 = 0.0, p16_sum_b48 = 0.0;\n"
+			"        uint p16_hash = 2166136261u;");
+		s = RegionEvidence::GlslReplaceOnce(s,
+			"re_accumulate(c, sum_nits, sum_pq);",
+			"re_accumulate(c, sum_nits, sum_pq);\n"
+			"                uint upx = uint(x - re_rect_lo.x);\n"
+			"                uint upy = uint(y - re_rect_lo.y);\n"
+			"                int cc = p16_code(c, re_p16_scale, p16_codes);\n"
+			"                p16_hash = (p16_hash ^ uint(cc)) * 16777619u;\n"
+			"                if (x + 1 < re_rect_hi.x) {\n"
+			"                    int cr = p16_code(r, re_p16_scale, p16_codes);\n"
+			"                    float dh = abs(float(cr - cc));\n"
+			"                    p16_sum_all += dh;\n"
+			"                    if ((upx & 7u) == 7u) p16_sum_b8 += dh;\n"
+			"                    if ((upx % 12u) == 11u) p16_sum_b12 += dh;\n"
+			"                    if ((upx & 15u) == 15u) p16_sum_b16 += dh;\n"
+			"                    if ((upx % 24u) == 23u) p16_sum_b24 += dh;\n"
+			"                    if ((upx % 48u) == 47u) p16_sum_b48 += dh;\n"
+			"                }\n"
+			"                if (y + 1 < re_rect_hi.y) {\n"
+			"                    int cd = p16_code(d, re_p16_scale, p16_codes);\n"
+			"                    float dv = abs(float(cd - cc));\n"
+			"                    p16_sum_all += dv;\n"
+			"                    if ((upy & 7u) == 7u) p16_sum_b8 += dv;\n"
+			"                    if ((upy % 12u) == 11u) p16_sum_b12 += dv;\n"
+			"                    if ((upy & 15u) == 15u) p16_sum_b16 += dv;\n"
+			"                    if ((upy % 24u) == 23u) p16_sum_b24 += dv;\n"
+			"                    if ((upy % 48u) == 47u) p16_sum_b48 += dv;\n"
+			"                }");
+		s = RegionEvidence::GlslReplaceOnce(s,
+			"o4.z = re_visibility_mean(o0.x);",
+			"o4.z = re_visibility_mean(o0.x);\n"
+			"        int p16_band_edges = 0;\n"
+			"        int p16_flat_blocks = 0;\n"
+			"        for (int sby = a0.y; sby + 8 <= a1.y; sby += 8) {\n"
+			"            for (int sbx = a0.x; sbx + 8 <= a1.x; sbx += 8) {\n"
+			"                int b_lo = p16_codes;\n"
+			"                int b_hi = 0;\n"
+			"                for (int yy = 0; yy < 8; ++yy) {\n"
+			"                    for (int xx = 0; xx < 8; ++xx) {\n"
+			"                        int bv = p16_code(re_y(ivec2(sbx + xx, sby + yy)), re_p16_scale, p16_codes);\n"
+			"                        b_lo = min(b_lo, bv);\n"
+			"                        b_hi = max(b_hi, bv);\n"
+			"                    }\n"
+			"                }\n"
+			"                if (b_hi == b_lo) {\n"
+			"                    p16_flat_blocks += 1;\n"
+			"                } else if (b_hi - b_lo <= p16_max_step) {\n"
+			"                    bool two_levels = true;\n"
+			"                    for (int yy = 0; yy < 8 && two_levels; ++yy) {\n"
+			"                        for (int xx = 0; xx < 8; ++xx) {\n"
+			"                            int bv = p16_code(re_y(ivec2(sbx + xx, sby + yy)), re_p16_scale, p16_codes);\n"
+			"                            if (bv != b_lo && bv != b_hi) {\n"
+			"                                two_levels = false;\n"
+			"                                break;\n"
+			"                            }\n"
+			"                        }\n"
+			"                    }\n"
+			"                    if (two_levels) {\n"
+			"                        p16_flat_blocks += 1;\n"
+			"                        if (b_hi - b_lo >= p16_min_step)\n"
+			"                            p16_band_edges += 1;\n"
+			"                    }\n"
+			"                }\n"
+			"            }\n"
+			"        }\n"
+			"        p16_o0 = vec4(p16_sum_all, p16_sum_b16, float(p16_band_edges * 256 + p16_flat_blocks), float(p16_hash & 0x00FFFFFFu));\n"
+			"        p16_o1 = vec4(p16_sum_b8, p16_sum_b12, p16_sum_b24, p16_sum_b48);");
+		s = RegionEvidence::GlslReplaceOnce(s,
+			"imageStore(re_s5, blk, vec4(0.0));",
+			"imageStore(re_s5, blk, vec4(0.0));\n"
+			"    imageStore(re_p16_block, blk, p16_o0);\n"
+			"    imageStore(re_p16_period, blk, p16_o1);");
+		return s;
+	}
+
+	uint64_t RegionStatsKernel::FusedPassFingerprint()
+	{
+		return Fnv1a64(FusedHeaderGlsl() + "\n" + FusedBodyGlsl());
 	}
 
 	void RegionStatsKernel::SetDisplayFacts(int transfer, double sdrWhiteNits, const RegionEvidence::VisibilityParams& vis)
@@ -163,8 +375,8 @@ namespace VpLaneProducts
 
 	bool RegionStatsKernel::Prepare(pl_gpu gpu, pl_dispatch, VpSkeleton::Dims)
 	{
-		m_header = HeaderGlsl();
-		m_body = BodyGlsl();
+		m_header = FusedHeaderGlsl();
+		m_body = FusedBodyGlsl();
 		if (!EnsureDummy(gpu))
 			return false;   // m_error says why
 		m_error.clear();
@@ -185,8 +397,8 @@ namespace VpLaneProducts
 		VPV_COMPUTE_ONCE_AT("U4", c.seq, ::ComputeOnce::Variant(c.dims.width, c.dims.height));
 		if (m_header.empty())
 		{
-			m_header = HeaderGlsl();
-			m_body = BodyGlsl();
+			m_header = FusedHeaderGlsl();
+			m_body = FusedBodyGlsl();
 		}
 		const int w = int(c.dims.width), h = int(c.dims.height);
 		if (w <= 0 || h <= 0)
@@ -229,32 +441,100 @@ namespace VpLaneProducts
 			bands = m_dummy;
 		}
 
+		// G8: read canonical sourceBits from kP13SourceRing when offered for this host/seq, falling back to m_sourceBits.
+		int sourceBits = m_sourceBits;
+		if (m_host != nullptr)
+		{
+			const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> p13 = Vpv::Capture::SourcePlanes::Find(m_host, c.seq);
+			if (p13)
+			{
+				const int bits = p13->sourceBits > 0 ? p13->sourceBits
+					: (p13->repr.bits.color_depth > 0 ? p13->repr.bits.color_depth : p13->repr.bits.sample_depth);
+				if (bits >= 8 && bits <= 12)
+					sourceBits = bits;
+			}
+		}
+		const VpUnit::CodingEvidence::BitDepthLaw p16Law = VpUnit::CodingEvidence::BitDepthConfig(sourceBits);
+
+		// G4 / P-09: allocate/reuse the 2 fused P16 UAVs (u6 re_p16_block, u7 re_p16_period) on the same grid (total 8 UAVs).
+		const bool hostReadable = c.out[0] != nullptr && c.out[0]->params.host_readable;
+		pl_tex p16BlockTex = nullptr;
+		pl_tex p16PeriodTex = nullptr;
+		std::shared_ptr<void> p16KeepAlive;
+		if (!AcquireP16Slot(c.gpu, c.seq, g.gw, g.gh, hostReadable, p16BlockTex, p16PeriodTex, p16KeepAlive))
+			return Fail(c, m_error.empty() ? "P11+P16: failed to allocate fused P16 textures" : m_error);
+		m_p16AllocDims = c.dims;
+
 		const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);
 		const int frame[2] = { w, h }, lo[2] = { pic.left, pic.top }, hi[2] = { pic.right, pic.bottom };
 		const int block = B, transfer = m_transfer, haveSplit = m_noBands ? 0 : 1;
 		const float vis[4] = { float(m_sdrWhite), float(m_vis.displayPeakNits), float(m_vis.kneeShare), float(m_vis.weber) };
 		const float dark = float(m_vis.darkNits);
-		const pl_shader_var vars[8] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
+		const int p16Cfg[4] = { p16Law.codeMax, p16Law.axisScale, p16Law.minBandStep, p16Law.maxBandStep };
+		const float p16Scale = p16Law.scaleFromQ6;
+		const pl_shader_var vars[10] = { { pl_var_ivec2("re_frame"), frame, true }, { pl_var_ivec2("re_rect_lo"), lo, true },
 			{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
 			{ pl_var_int("re_transfer"), &transfer, true }, { pl_var_int("re_have_split"), &haveSplit, true },
-			{ pl_var_vec4("re_vis"), vis, true }, { pl_var_float("re_dark"), &dark, true } };
-		const pl_shader_desc desc[8] = { VpvGpu::Sampled("re_src", c.extended), VpvGpu::Sampled("re_bands", bands),
+			{ pl_var_vec4("re_vis"), vis, true }, { pl_var_float("re_dark"), &dark, true },
+			{ pl_var_ivec4("re_p16_cfg"), p16Cfg, true }, { pl_var_float("re_p16_scale"), &p16Scale, true } };
+		// Strictly 2 SRVs + 8 UAVs (u0..u5 P11 bit-identical + u6..u7 P16) = exact D3D11 cs_5_0 8-UAV ceiling (P-09).
+		const pl_shader_desc desc[10] = { VpvGpu::Sampled("re_src", c.extended), VpvGpu::Sampled("re_bands", bands),
 			VpvGpu::Storage("re_s0", c.out[0]), VpvGpu::Storage("re_s1", c.out[1]), VpvGpu::Storage("re_s2", c.out[2]),
-			VpvGpu::Storage("re_s3", c.out[3]), VpvGpu::Storage("re_s4", c.out[4]), VpvGpu::Storage("re_s5", c.out[5]) };
-		if (!VpvGpu::Pass(c.dispatch, "VideoProcessor P11 region block statistics", m_header, m_body.c_str(), desc, 8, vars, 8,
-				(g.gw + 7) / 8, (g.gh + 7) / 8, 0, 8, 8, c.timer))
+			VpvGpu::Storage("re_s3", c.out[3]), VpvGpu::Storage("re_s4", c.out[4]), VpvGpu::Storage("re_s5", c.out[5]),
+			VpvGpu::Storage("re_p16_block", p16BlockTex), VpvGpu::Storage("re_p16_period", p16PeriodTex) };
+		if (!VpvGpu::Pass(c.dispatch, "VideoProcessor P11+P16 region block statistics and coding evidence", m_header, m_body.c_str(),
+				desc, 10, vars, 10, (g.gw + 7) / 8, (g.gh + 7) / 8, 0, 8, 8, c.timer))
 		{
 			RecordSlotBands(c.out[kP11BandEnergyTerm], false, m_recordedS2);
-			return Fail(c, "P11: the stats pass failed to build or dispatch");
+			return Fail(c, "P11: the fused P11+P16 stats pass failed to build or dispatch");
 		}
 		RecordSlotBands(c.out[kP11BandEnergyTerm], !m_noBands, m_recordedS2);
+
+		VpUnit::CodingEvidence::GpuBlockOutput p16Out;
+		p16Out.blockTex = const_cast<void*>(static_cast<const void*>(p16BlockTex));
+		p16Out.periodTex = const_cast<void*>(static_cast<const void*>(p16PeriodTex));
+		p16Out.seq = c.seq;
+		p16Out.width = c.dims.width;
+		p16Out.height = c.dims.height;
+		p16Out.gridW = static_cast<uint32_t>(g.gw);
+		p16Out.gridH = static_cast<uint32_t>(g.gh);
+		p16Out.blockSize = B;
+		p16Out.sourceBits = p16Law.sourceBits;
+		p16Out.rectLeft = pic.left;
+		p16Out.rectTop = pic.top;
+		p16Out.rectRight = pic.right;
+		p16Out.rectBottom = pic.bottom;
+		p16Out.keepAlive = std::move(p16KeepAlive);
+		m_lastP16 = p16Out;
+		if (m_host != nullptr)
+			VpUnit::CodingEvidence::GpuRegistry::Instance().Publish(m_host, p16Out);
 		return true;
 	}
 
 	void RegionStatsKernel::Release(pl_gpu gpu)
 	{
-		(void)gpu;
 		ClearRecordedSlots();
+		if (m_host != nullptr)
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);
+		m_lastP16 = VpUnit::CodingEvidence::GpuBlockOutput();
+		if (m_p16Pool)
+		{
+			m_p16Pool->alive = false;
+			if (gpu != nullptr)
+			{
+				for (P16Pool::Slot& s : m_p16Pool->slots)
+				{
+					if (s.block != nullptr)
+						pl_tex_destroy(gpu, &s.block);
+					if (s.period != nullptr)
+						pl_tex_destroy(gpu, &s.period);
+					s = P16Pool::Slot();
+				}
+			}
+			m_p16Pool.reset();
+		}
+		m_p16AllocDims = VpSkeleton::Dims{ 0, 0 };
+		m_p16AllocBytes = 0;
 		if (m_store != nullptr)
 			m_store->Forget(this);   // the store destroys the stand-in
 		m_dummy = nullptr;
