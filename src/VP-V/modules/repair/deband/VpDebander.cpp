@@ -138,7 +138,7 @@ if (p.x < sz.x && p.y < sz.y) {
     // In SPLIT mode, `base` is contour-reconstructed while s1..s4 sample blurred `low`; keep the symmetric 4-tap mean
     // (where `base` + `m = |base - avg|` already protects P11/split contours) and restrict BBAND strictly to !SPLIT.
     float wsum = 1.0;
-    vec4 avg = (s1 + s2 + s3 + s4) * 0.25;
+    vec4 avg = 0.5 * (0.5 * (s1 + s2) + 0.5 * (s3 + s4));
     float m = v_max_comp(abs(base - avg));
     float w = 1.0 - smoothstep(0.6 * thr_local, thr_local, m);
 #else
@@ -171,8 +171,8 @@ if (p.x < sz.x && p.y < sz.y) {
     float tap_q = max(v_max_comp(abs(s3 - center)), v_max_comp(abs(s4 - center)));
     float mid_o = v_max_comp(abs(0.5 * (s1 + s2) - center));
     float mid_q = v_max_comp(abs(0.5 * (s3 + s4) - center));
-    bool keep_o = (span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local) && (foot_o <= thr_local);
-    bool keep_q = (span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local) && (foot_q <= thr_local);
+    bool keep_o = (span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local) && (foot_o <= 1.5 * thr_local);
+    bool keep_q = (span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local) && (foot_q <= 1.5 * thr_local);
 #ifdef EDGE_MAP
     // kEdgeMap (BusyEdgeGlsl.h) stores 3x3 Sobel |G| = 4 * step in 10-bit codes;
     // normalized edge stop (0.25 * |G|) / (2 * thr_local_codes10) > 0.5 <=> |G| > 4 * thr_local_codes10.

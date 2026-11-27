@@ -267,7 +267,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 )GLSL";
 
 		// Pass 2 certifies every 32^3 cell: flags .a = 1.0 if any corner was out-of-gamut (bisection cliff)
-		// or any interior probe exceeds derived 10-bit code tolerance (0.20 code neutral spine, 0.35 code interior),
+		// or any interior probe exceeds derived 10-bit code tolerance (0.20 code neutral spine, 0.25 code interior),
 		// guaranteeing neutral max <= 0.25 code and full [0,1]^3 + PQ max <= 0.75 code at lookup time.
 		const char* const kBakePass2Body = R"GLSL(
 ivec3 idx = ivec3(gl_GlobalInvocationID.xyz);
@@ -281,7 +281,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
                     if (texelFetch(ap_bake, idx + ivec3(dx, dy, dz), 0).a > 0.5)
                         bad = true;
         if (!bad) {
-            float tol = (idx.x == idx.y && idx.y == idx.z) ? (0.20 / 1023.0) : (0.35 / 1023.0);
+            float tol = (idx.x == idx.y && idx.y == idx.z) ? (0.20 / 1023.0) : (0.25 / 1023.0);
             vec3 probes[4] = vec3[4](
                 vec3(0.5, 0.5, 0.5),
                 vec3(0.75, 0.25, 0.25),
