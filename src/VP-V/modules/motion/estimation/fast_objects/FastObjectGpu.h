@@ -49,9 +49,11 @@ namespace FastObjects
 		}
 	}
 
-	// Exact 16-byte active cell record emitted by Pass 2 (CSCompactActiveCells) into RWStructuredBuffer.
-	// Slot 0 of the buffer is the header: cellXY = exact uncapped totalActiveCells, flagsGrow = (cellW & 0xFFFF) | (cellH << 16).
-	// Slots [1..kMaxActiveCells] hold the compacted active cells (total buffer <= 257 * 16 B = 4,112 B).
+	// Exact 16-byte active cell record emitted by Pass 1/2 into RWStructuredBuffer.
+	// Slot 0: header (cellXY = exact uncapped totalActiveCells, flagsGrow = (cellW & 0xFFFF) | (cellH << 16)).
+	// Slot 1: MAD noise record (maxAbsZ = diffVarY, zCell = diffVarCb, cellXY = asuint(diffVarCr),
+	//         flagsGrow = (nonZeroCnt & 0x7FFFFFFF) | (fellBackToQuant ? 0x80000000 : 0)).
+	// Slots [2..compactCapacity+1]: compacted active cells (4,128 B base tier / 32,800 B expanded ceiling).
 	struct GpuActiveCell
 	{
 		uint32_t cellXY = 0;     // Low 16 bits: cellX; High 16 bits: cellY
@@ -80,7 +82,8 @@ namespace FastObjects
 	// GPU Stage A inputs (D3D11 SRVs on the caller's device; zero private copies required).
 	struct GpuResidualInput
 	{
-		// Half-res luma triplet SRVs (R16_UNORM or R32_FLOAT, width x height).
+		// Half-res luma triplet SRVs (zero-copy Skeleton binding: accepts DXGI_FORMAT_R8_UNORM,
+		// R16_UNORM, R16_FLOAT, or R32_FLOAT directly at width x height).
 		// Bidirectional: prev = Y_{t-1}, cur = Y_t, next = Y_{t+1}.
 		// Causal fallback (causalTwoBack = true): prev = Y_{t-1}, cur = Y_t, next = Y_{t-2}.
 		ID3D11ShaderResourceView* lumaPrevSrv = nullptr;
@@ -90,7 +93,7 @@ namespace FastObjects
 		int height = 0;
 		float sourceScale = 2.0f;
 
-		// Optional native half-res chroma triplet SRVs (R32_FLOAT / R16_UNORM, same width x height).
+		// Optional native half-res chroma triplet SRVs (zero-copy: R8_UNORM / R16_UNORM / R16_FLOAT / R32_FLOAT, same width x height).
 		ID3D11ShaderResourceView* cbPrevSrv = nullptr;
 		ID3D11ShaderResourceView* cbCurSrv = nullptr;
 		ID3D11ShaderResourceView* cbNextSrv = nullptr;
@@ -142,33 +145,41 @@ namespace FastObjects
 		double gpuMs = 0.0; // Total Pass 0 + Pass 1 + Pass 2 GPU dispatch time (ms) via D3D11 timestamp queries
 	};
 
-	// Compact GPU->CPU readback result (<= 4,112 B total transfer).
+	// Compact GPU->CPU readback result (4,128 B base tier; lazily expands to <= 32,800 B ceiling on busy 1080p/4K frames).
 	struct GpuReadbackResult
 	{
 		uint64_t frameIndex = 0;
-		uint32_t totalActiveCells = 0; // Exact uncapped count from Pass 2 InterlockedAdd header
-		uint32_t cellCount = 0;        // min(totalActiveCells, kMaxActiveCells)
+		uint32_t totalActiveCells = 0;       // Exact uncapped count from header slot 0
+		uint32_t cellCount = 0;              // min(totalActiveCells, effectiveMaxActiveCells) when !clutterOverflow
+		uint32_t effectiveMaxActiveCells = kMaxActiveCells; // Area-scaled cap applied for this frame
 		uint32_t cellW = 0;
 		uint32_t cellH = 0;
 		uint32_t abstainReason = AbstainReason::None;
-		bool clutterOverflow = false;  // True when totalActiveCells > cfg.maxActiveCells (Rule 4)
+		uint32_t madNonZeroSamples = 0;      // Non-P_SKIP Camera-block samples used by GPU MAD fallback
+		bool madFellBackToQuant = false;     // True when < kMinMadNonZeroSamples forced quantization floor (Rule 4)
+		bool capacityUpgraded = false;       // True on transition frame that triggered 256 -> 2048 compact tier upgrade (Rule 4)
+		bool clutterOverflow = false;        // True when totalActiveCells > effectiveMaxActiveCells (Rule 4)
 		bool chromaUsed = false;
 		bool causalMode = false;
 		bool dormantCoarse = false;
-		float noiseSigmaEst = 0.0f;    // Estimated baseline diff noise floor sqrt(baseDiffVarLuma) (incl. GPU MAD)
-		float noiseSigmaCbEst = 0.0f;  // Estimated baseline Cb diff noise floor sqrt(baseDiffVarCb)
-		float noiseSigmaCrEst = 0.0f;  // Estimated baseline Cr diff noise floor sqrt(baseDiffVarCr)
+		float noiseSigmaEst = 0.0f;          // Estimated baseline diff noise floor sqrt(baseDiffVarLuma) (incl. GPU MAD)
+		float noiseSigmaCbEst = 0.0f;        // Estimated baseline Cb diff noise floor sqrt(baseDiffVarCb)
+		float noiseSigmaCrEst = 0.0f;        // Estimated baseline Cr diff noise floor sqrt(baseDiffVarCr)
 		GpuTiming timing;
-		GpuActiveCell cells[kMaxActiveCells];
+		GpuActiveCell cells[kMaxActiveCellsCeiling];
 
 		void Clear()
 		{
 			frameIndex = 0;
 			totalActiveCells = 0;
 			cellCount = 0;
+			effectiveMaxActiveCells = kMaxActiveCells;
 			cellW = 0;
 			cellH = 0;
 			abstainReason = AbstainReason::None;
+			madNonZeroSamples = 0;
+			madFellBackToQuant = false;
+			capacityUpgraded = false;
 			clutterOverflow = false;
 			chromaUsed = false;
 			causalMode = false;
@@ -222,13 +233,15 @@ namespace FastObjects
 
 		// Explicit VRAM accounting helper (bytes) for VpSkeleton::VramUsers.
 		// Returns 0 when enabled == false or dimensions <= 0.
-		// With default writeZMap=false & writeCellGrid=false, allocates only ~16.8 KB total even at 4K!
+		// With default writeZMap=false, writeCellGrid=false, compactCapacity=256: allocates 16,784 B (16.39 KiB) even at 4K!
+		// With expanded compactCapacity=2048 (multi-player 1080p/4K ceiling): allocates 131,472 B (128.39 KiB).
 		static size_t EstimatedVramBytes(
 			int width,
 			int height,
 			bool writeZMap = false,
 			bool enabled = true,
-			bool writeCellGrid = false);
+			bool writeCellGrid = false,
+			uint32_t compactCapacity = kMaxActiveCells);
 
 		void EnableTiming(bool on) { timingEnabled_ = on; }
 		bool TimingEnabled() const { return timingEnabled_; }
@@ -257,6 +270,8 @@ namespace FastObjects
 
 		int PendingCount() const;
 		size_t AllocatedVramBytes() const { return allocatedVramBytes_; }
+		uint32_t CompactCapacity() const;
+		uint32_t CapacityUpgradeCount() const;
 		GpuFailure LastFailure() const { return lastFailure_; }
 		const std::string& LastError() const { return lastError_; }
 

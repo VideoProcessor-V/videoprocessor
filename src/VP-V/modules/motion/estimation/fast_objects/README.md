@@ -22,14 +22,14 @@ Physics-derived, zero-neural-network detector, multi-hypothesis trajectory class
 |---|---|---|
 | `kSeedSigma` | `4.0` | Standard `4 sigma` Bonferroni bound for `~10^6` half-res pixels; bivariate normal (`rho = 1/2`) same-sign tail `P_FA = 1.32e-5`. |
 | `kGrowSigma` | `3.0` | VP-V universal `3 sigma` contract (`CameraModel::Config::absThresholdSigmas = 3.0`), `P_FA(3.0; rho=0.5) = 4.61e-4`. |
-| `kQuantizationSigmaScale` | `1 / sqrt(12)` | Uniform quantization variance law `sigma_q = delta_code / sqrt(12)`. |
-| `kMadToSigma` | `1.4826022` | Normal distribution MAD scale `1 / Phi^-1(0.75)` (matches `RobustStats::kMadToSigma`). |
+| `kQuantizationSigmaScale` | `1 / sqrt(12)` | Uniform quantization variance law `sigma_q = delta_code / sqrt(12)` (also used as exact `P_SKIP`-immune MAD floor `|d| > sigma_q`). |
+| `kMadToSigma` | `1.4826022` | Normal distribution MAD scale `1 / Phi^-1(0.75)` over non-`P_SKIP` Camera-block diffs (`kMinMadNonZeroSamples = 16`, visible quantization fallback below 16). |
 | `Chi2Dof3ThresholdForSigma(k)` | Exact Newton solve of `S_3(x) = erfc(k / sqrt(2))` | Exact 3-DOF `chi^2(3)` threshold for `z_Y^2 + z_Cb^2 + z_Cr^2` matching the 1-DOF `k sigma` false-alarm tail. |
 | `kCellSizeHalfPx` | `4` | `4x4` half-luma tile = `8x8` source px, aligned with `P2` NVOF and `FieldRefine` block grid. |
 | `kStreakPixelSigma` | `kSeedSigma / kCellSizeHalfPx = 1.0` | Exact uniform per-pixel floor of a streak triggering the `4x4` Neyman-Pearson matched filter `z_cell >= kSeedSigma`. |
-| `kMaxActiveCells` | `256` | Bounded `(256 + 2) x 16 B = 4,128 B` GPU->CPU staging cap (header + active cells + MAD noise slot); overflow triggers explicit `AbstainReason::ClutterOverflow`. |
+| `kMaxActiveCells` / `kMaxActiveCellsCeiling` | `256` / `2048` (`kClutterOverflowAreaFrac = 0.02`) | Area-scaled cap `clamp(ceil(activePicCells * 0.02), 256, 2048)` (`256` at `<=720p`, `~648` at `1080p`, `2048` at `4K`). Two-tier GPU staging buffer: base `(256 + 2) x 16 B = 4,128 B/slot` (`16,784 B` total VRAM) lazily expands to `(2048 + 2) x 16 B = 32,800 B/slot` (`131,472 B` total) only when `256 < activeCells <= effectiveCap`; overflow triggers explicit `AbstainReason::ClutterOverflow`. |
 | `kMinBlobAreaHalfPx` | `4` | `2x2` Nyquist sampling minimum at half resolution. |
-| `kMaxMinorAxisFrac` | `0.03` | `3%` of active picture height (32 px @ 1080p, 64 px @ 2160p); applied to deconvolved minor axis `2 * r_est` so long motion streaks are never rejected. |
+| `kMaxMinorAxisFrac` | `0.03` | `3%` of active picture height (32 px @ 1080p, 64 px @ 2160p); P8 `Label::Object` exclusion uses exact circular cross-section `(pi/4) * d_max^2` while preserving 1-block strike clearance and deconvolved motion streaks. |
 | `kMaxSpeedWidthFracPerSec` | `2.0` | `2.0 * W_pic px/s` (covers a 160 mph serve crossing a broadcast court in 0.5 s). |
 | `r_est, L_est` | `2 * sqrt(lambda_2)`, `sqrt(12 * max(0, lambda_1 - lambda_2))` | Exact inversion of uniform disc (`r^2/4`) convolved with 1D boxcar motion-blur PSF (`L^2/12`), with Sheppard's `s^2/12` pixel-cell variance correction. |
 | `kElongationRatioMin` | `sqrt(4 / 3)` | Exact threshold where `L_est > r_est` (`lambda_1 / lambda_2 > 4/3`). |
@@ -49,4 +49,4 @@ Physics-derived, zero-neural-network detector, multi-hypothesis trajectory class
 - `FastObjectRefineRef.h/.cpp`: Stage B.5 ROI-only coarse-to-fine masked ZNCC refinement (quarter -> half +/-2 -> full +/-2 -> parabolic sub-pel fit, background subtraction for disjoint movers, 1D differential motion-blur PSF synthesis, transparent `kCentroidVector` fallback).
 - `FastObjectOverlay.h`: Pure header-only consumer accessors (`SampleObjectVector`, `SampleObjectWarp`, `IsProtectedForTemporalDetail`, `BuildTinyMoverRois`, `MicroRoiDeblurHint`).
 - `FastObjectTracker.h/.cpp`: Stateful top-level orchestrator with Dormant/Active scheduler, `OverloadArbiter` budget shedding hook, cut/flash/resync reset, and `enabled`/`originalPathway` fast-off gates.
-- `FastObjectGpu.h/.cpp`: Native Direct3D 11 (`cs_5_0`) Stage A compute mirror (3-frame same-polarity residual + optional `Cb/Cr` 3-DOF `chi^2` + `4x4` Neyman-Pearson matched-filter reduction + `InterlockedAdd` bounded `<= 256` active-cell compaction + 3-slot async staging readback ring + sparse GPU-cell blob extraction, `0` VRAM when OFF).
+- `FastObjectGpu.h/.cpp`: Native Direct3D 11 (`cs_5_0`) Stage A compute mirror (3-frame same-polarity residual + shared-tile 3-DOF `Cb/Cr` `chi^2` fast path `csResidualChromaTile` in `14.3 KiB` TGSM + zero-copy `R8_UNORM`/`R16_UNORM`/`R16_FLOAT`/`R32_FLOAT` SRV binding + `P_SKIP`-immune stratified Camera-block MAD + `4x4` Neyman-Pearson matched-filter reduction + two-tier `256 -> 2048` `InterlockedAdd` compaction + 3-slot async staging readback ring + sparse GPU-cell blob extraction, `0` VRAM when OFF, `16,784 B` base VRAM at 4K).

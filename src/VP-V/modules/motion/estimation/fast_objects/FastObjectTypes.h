@@ -29,7 +29,10 @@ namespace FastObjects
 	// Structural & Capacity Constants (aligned with VP-V shared products)
 	// -------------------------------------------------------------------------
 	constexpr int kCellSizeHalfPx = 4;                         // 4x4 half-luma tile = 8x8 source px
-	constexpr uint32_t kMaxActiveCells = 256;                  // 256 x 8 B = 2048 B GPU->CPU staging cap
+	constexpr uint32_t kMaxActiveCells = 256;                  // Base GPU->CPU compact tier (258 x 16 B = 4,128 B/slot -> 16,784 B total)
+	constexpr uint32_t kMaxActiveCellsCeiling = 2048;          // Area-scaled ceiling (2050 x 16 B = 32,800 B/slot -> 131,472 B expanded)
+	constexpr double kClutterOverflowAreaFrac = 0.02;          // 2% active picture area cap (1/50 elementary ratio: 256@<=720p, ~648@1080p, 2048@4K)
+	constexpr uint32_t kMinMadNonZeroSamples = 16;             // Minimum non-P_SKIP Camera-block samples for MAD noise floor
 	constexpr uint32_t kMaxBlobs = 32;                         // 32 x 64 B = 2048 B blob cap
 	constexpr uint32_t kMaxTracksDefault = 8;                  // Default active track cap
 	constexpr uint32_t kMaxTracksHardCap = 32;                 // Fixed array capacity (zero heap alloc)
@@ -590,9 +593,10 @@ namespace FastObjects
 		bool enableSessionPrior = true;                            // Soft session ball appearance prior
 		bool enablePerspectiveDepth = true;                        // 2.5D apparent-radius perspective check
 		bool enableMaskedRefine = true;                            // Stage B.5 masked pyramid ZNCC
+		bool enableAreaScaledClutterCap = true;                    // Scale overflow cap to 2% active cells in [256, 2048]
 
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
-		uint32_t maxActiveCells = kMaxActiveCells;                 // Clutter overflow cap (256)
+		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
 		uint32_t dormantIdleFrames = kDormantIdleFrames;           // 6 quiet frames
 
 		double seedSigma = kSeedSigma;                             // 4.0 sigma
@@ -620,4 +624,29 @@ namespace FastObjects
 			return delta * kInvSqrt12;
 		}
 	};
+
+	// Exact count of 4x4 half-res cells spanning the active picture rectangle (shared CPU/GPU derivation).
+	inline int ActivePictureCellCount(const CameraModel::Rect& pic, double scale)
+	{
+		if (pic.Empty() || !(scale > 0.0))
+			return 0;
+		const int picHalfW = std::max(1, static_cast<int>(std::ceil(static_cast<double>(pic.Width()) / scale)));
+		const int picHalfH = std::max(1, static_cast<int>(std::ceil(static_cast<double>(pic.Height()) / scale)));
+		const int picCellW = (picHalfW + kCellSizeHalfPx - 1) / kCellSizeHalfPx;
+		const int picCellH = (picHalfH + kCellSizeHalfPx - 1) / kCellSizeHalfPx;
+		return picCellW * picCellH;
+	}
+
+	// Active-picture area-derived clutter overflow cap (Rule 1 & Rule 2):
+	//  * Default (cfg.maxActiveCells == kMaxActiveCells && enableAreaScaledClutterCap):
+	//    clamp(ceil(activePicCells * 0.02), 256, 2048) -> 256 at <=720p, ~648 at 1080p, 2048 at 4K.
+	//  * Explicit caller override (cfg.maxActiveCells != kMaxActiveCells): honored clamped to [1, kMaxActiveCellsCeiling].
+	inline uint32_t EffectiveMaxActiveCells(const Config& cfg, int activePicCells)
+	{
+		const uint32_t baseCap = std::max<uint32_t>(1u, std::min<uint32_t>(cfg.maxActiveCells, kMaxActiveCellsCeiling));
+		if (!cfg.enableAreaScaledClutterCap || cfg.maxActiveCells != kMaxActiveCells || activePicCells <= 0)
+			return baseCap;
+		const uint32_t areaCap = static_cast<uint32_t>(std::ceil(static_cast<double>(activePicCells) * kClutterOverflowAreaFrac));
+		return std::min<uint32_t>(kMaxActiveCellsCeiling, std::max<uint32_t>(baseCap, areaCap));
+	}
 }

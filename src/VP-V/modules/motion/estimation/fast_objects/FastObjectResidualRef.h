@@ -97,7 +97,10 @@ namespace FastObjects
 		uint32_t blobCount = 0;
 		uint32_t droppedBlobs = 0;
 		uint32_t activeCells = 0;
+		uint32_t effectiveMaxActiveCells = kMaxActiveCells;
 		uint32_t abstainReason = AbstainReason::None;
+		uint32_t madNonZeroSamples = 0; // Non-P_SKIP Camera-block samples used by MAD fallback
+		bool madFellBackToQuant = false; // True when < kMinMadNonZeroSamples forced quantization floor (Rule 4)
 		bool clutterOverflow = false;
 		bool chromaUsed = false;
 		bool causalMode = false;
@@ -108,7 +111,10 @@ namespace FastObjects
 			blobCount = 0;
 			droppedBlobs = 0;
 			activeCells = 0;
+			effectiveMaxActiveCells = kMaxActiveCells;
 			abstainReason = AbstainReason::None;
+			madNonZeroSamples = 0;
+			madFellBackToQuant = false;
 			clutterOverflow = false;
 			chromaUsed = false;
 			causalMode = false;

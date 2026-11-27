@@ -145,21 +145,40 @@ namespace FastObjects
 			return std::sqrt(gx * gx + gy * gy);
 		}
 
-		// Robust MAD sigma estimator in-place on scratch vector (returns 0 if empty).
-		double EstimateDiffSigmaFromMad(std::vector<float>& scratch)
+		// P_SKIP-immune MAD sigma estimator in-place on scratch vector (1:1 parity with GPU CSComputeMadAndClear).
+		// Filters strictly non-P_SKIP temporal diffs (|d| > quantFloor, where quantFloor = delta_code / sqrt(12))
+		// so codec skip-blocks (|d| == 0 on >50% of background pixels) cannot collapse sigma_diff to 0.
+		// If fewer than kMinMadNonZeroSamples (16) non-zero samples exist (truly flat noise-free synthetic frame),
+		// returns 0 and flags *outFellBack = true so caller falls back visibly to the quantization floor (Rule 4).
+		double EstimateDiffSigmaFromMad(
+			std::vector<float>& scratch,
+			double quantFloor,
+			uint32_t* outNonZeroCnt = nullptr,
+			bool* outFellBack = nullptr)
 		{
-			if (scratch.empty())
-				return 0.0;
+			size_t nz = 0;
 			const size_t n = scratch.size();
-			std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(n / 2), scratch.end());
-			const float med = scratch[n / 2];
 			for (size_t i = 0; i < n; ++i)
-				scratch[i] = std::fabs(scratch[i] - med);
-			std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(n / 2), scratch.end());
-			return kMadToSigma * static_cast<double>(scratch[n / 2]);
+			{
+				const float a = std::fabs(scratch[i]);
+				if (static_cast<double>(a) > quantFloor)
+					scratch[nz++] = a;
+			}
+			if (outNonZeroCnt)
+				*outNonZeroCnt = static_cast<uint32_t>(nz);
+			if (nz < static_cast<size_t>(kMinMadNonZeroSamples))
+			{
+				if (outFellBack)
+					*outFellBack = true;
+				return 0.0;
+			}
+			if (outFellBack)
+				*outFellBack = false;
+			std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(nz / 2), scratch.begin() + static_cast<std::ptrdiff_t>(nz));
+			return kMadToSigma * static_cast<double>(scratch[nz / 2]);
 		}
 
-		// Marks connected P8 Label::Object components whose area exceeds (maxMinorAxisFrac * picH)^2.
+		// Marks connected P8 Label::Object components whose area exceeds (pi/4) * (maxMinorAxisFrac * picH)^2.
 		void BuildLargeObjectMasks(
 			const ResidualInput& in,
 			double maxLargeObjAreaSrcPx2,
@@ -362,7 +381,10 @@ namespace FastObjects
 		const double picCy = pic.CentreY();
 		const double picH = static_cast<double>(pic.Height());
 		const double maxMinorDiamSrcPx = cfg.maxMinorAxisFrac * picH;
-		const double maxLargeObjAreaSrcPx2 = maxMinorDiamSrcPx * maxMinorDiamSrcPx;
+		// Exact circular cross-section area bound (pi/4) * d_max^2 (Rule 1: tight player masking, preserves balls & streaks).
+		const double maxLargeObjAreaSrcPx2 = (0.25 * kPi) * maxMinorDiamSrcPx * maxMinorDiamSrcPx;
+		const uint32_t effectiveCap = EffectiveMaxActiveCells(cfg, ActivePictureCellCount(pic, scale));
+		out.effectiveMaxActiveCells = effectiveCap;
 
 		const bool hasChroma = cfg.enableChromaResidual &&
 			in.cbPrev != nullptr && in.cbCur != nullptr && in.cbNext != nullptr &&
@@ -515,7 +537,11 @@ namespace FastObjects
 			baseDiffVarLuma = 2.0 * in.uniformGrainSigma * in.uniformGrainSigma + twoSigmaQ2;
 		else if (needMadLuma)
 		{
-			const double madDiffSigma = EstimateDiffSigmaFromMad(ws.madScratch);
+			uint32_t nzCnt = 0;
+			bool fellBack = false;
+			const double madDiffSigma = EstimateDiffSigmaFromMad(ws.madScratch, sigmaQ, &nzCnt, &fellBack);
+			out.madNonZeroSamples = nzCnt;
+			out.madFellBackToQuant = fellBack;
 			baseDiffVarLuma = std::fmax(madDiffSigma * madDiffSigma, twoSigmaQ2);
 		}
 		out.noiseSigmaEst = static_cast<float>(std::sqrt(baseDiffVarLuma));
@@ -531,8 +557,8 @@ namespace FastObjects
 			}
 			else if (needMadChroma)
 			{
-				const double madCb = EstimateDiffSigmaFromMad(ws.madScratchCb);
-				const double madCr = EstimateDiffSigmaFromMad(ws.madScratchCr);
+				const double madCb = EstimateDiffSigmaFromMad(ws.madScratchCb, sigmaQ);
+				const double madCr = EstimateDiffSigmaFromMad(ws.madScratchCr, sigmaQ);
 				baseDiffVarCb = std::fmax(madCb * madCb, twoSigmaQ2);
 				baseDiffVarCr = std::fmax(madCr * madCr, twoSigmaQ2);
 			}
@@ -679,7 +705,7 @@ namespace FastObjects
 						if (streakTrig)
 							desc.flags |= kCellStreakTrigger;
 						++totalActiveCells;
-						if (ws.activeCellIndices.size() <= cfg.maxActiveCells)
+						if (ws.activeCellIndices.size() <= effectiveCap)
 							ws.activeCellIndices.push_back(static_cast<uint32_t>(cidx));
 					}
 				}
@@ -689,7 +715,7 @@ namespace FastObjects
 		out.activeCells = totalActiveCells;
 
 		// Rule 4: explicit clutter overflow abstention (never silently truncate).
-		if (totalActiveCells > cfg.maxActiveCells)
+		if (totalActiveCells > effectiveCap)
 		{
 			out.clutterOverflow = true;
 			out.abstainReason |= AbstainReason::ClutterOverflow;
