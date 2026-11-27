@@ -15,10 +15,12 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/FrameAnalysisStore.h>
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/drive/led_compensation/LedController.h>
+#include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
@@ -814,6 +816,133 @@ namespace VideoProcessorTest
 			// Negative control: masking out the 760-code window drops APL by > 8 codes compared to unmasked frame 10!
 			Assert::IsTrue(sink.submitted[10].apl - sink.submitted[11].apl > 8.0,
 				L"masked fallback to MeasureRawFrame must genuinely exclude the masked bright region");
+		}
+
+		// W4-SEAL-FIX (H-2 + M-2 + M-3):
+		//  - H-2: SkeletonMemo::PublishedCpuBytes returns 0 when absent and exact byte size when published,
+		//    and LedDriveModule visibly surfaces P11LookaheadFallbacks / LastP11LookaheadFallback.
+		//  - M-2: MeasureFromP11Blocks honors p11.fullRange (studio [64..940]) even when source range == 1 (full-range),
+		//    keeping studio black at code 16.0 instead of lifting it to 6.25%.
+		//  - M-3: CompensateController declines pan damping when panFrameWidth <= 0 (no hardcoded 1920.0) and uses
+		//    exact resolution-independent quadratic energy attenuation (kPanThreshold / panNorm)^2.
+		TEST_METHOD(W4SealH2M2M3DynamicDriveP11ZeroAllocRangeAndPanPhysics)
+		{
+			// 1. H-2: PublishedCpuBytes non-allocating size query on SkeletonMemo + LedDriveModule fallback visibility.
+			{
+				VpSkeleton::SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());
+				Assert::AreEqual(size_t{ 0 }, memo.PublishedCpuBytes(VpSkeleton::kP11RegionBlockStats, 500),
+					L"PublishedCpuBytes must return 0 when no CPU P11 entry is published");
+				Assert::IsFalse(memo.HasReadyCpu(VpSkeleton::kP11RegionBlockStats, 500));
+
+				const size_t kExactBytes = 192u;
+				VpSkeleton::OwnerFill fill;
+				fill.fill = [kExactBytes](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					out.bytes.assign(kExactBytes, 0u);
+					return true;
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Cpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(fill))
+					== VpSkeleton::SkeletonMemo::Registration::Registered);
+				const VpSkeleton::AcquireResult ar = memo.Acquire(VpSkeleton::kP11RegionBlockStats, 501, VpSkeleton::AcquireForm::Cpu);
+				Assert::IsTrue(ar.Ok());
+				Assert::AreEqual(kExactBytes, memo.PublishedCpuBytes(VpSkeleton::kP11RegionBlockStats, 501),
+					L"PublishedCpuBytes must return exact byte count of Ready CPU P11 entry");
+
+				// LedDriveModule visibly surfaces P11 lookahead fallbacks & SetSourceFrameWidth.
+				ProjectorConfig proj;
+				proj.port.clear();
+				LedDriveConfig cfg = FadeTestConfig();
+				cfg.mode = Mode::Compensate;
+				cfg.lookahead = true;
+				cfg.peakFullCoverage = false;
+				LedDriveModule module(proj, cfg);
+				module.SetSourceFrameWidth(3840);
+				Assert::AreEqual(3840, module.SourceFrameWidth());
+				module.SetRawTransfer(std::make_shared<const RawTransfer>(IdentityRawTransfer()));
+				const int W = 64, H = 64;
+				std::vector<uint16_t> p010(static_cast<size_t>(W) * H, static_cast<uint16_t>(200u << 6));
+				AnalysisLumaSource luma{};
+				luma.data = reinterpret_cast<const uint8_t*>(p010.data());
+				luma.dataBytes = p010.size() * sizeof(uint16_t);
+				luma.width = W;
+				luma.height = H;
+				luma.rowBytes = static_cast<size_t>(W) * sizeof(uint16_t);
+				luma.chromaRowBytes = static_cast<size_t>(W) * sizeof(uint16_t);
+				luma.format = AnalysisLumaFormat::P010;
+				luma.colorspace = ColorSpace::REC_709;
+				QueuedFrameStatistics::PictureRect rect{ 0, 0, W, H };
+				module.Lookahead().BeginWalk(1);
+				module.Lookahead().ObserveFrame(10, 1, luma, rect);
+				Assert::AreEqual(1ull, module.P11LookaheadFallbacks(),
+					L"H-2: LedDriveModule must visibly expose P11LookaheadFallbacks()");
+				Assert::IsFalse(module.LastP11LookaheadFallback().empty(),
+					L"H-2: LedDriveModule must visibly expose LastP11LookaheadFallback()");
+			}
+
+			// 2. M-2: studio P11 codes (p11.fullRange = false) under full-range capture source (range == 1)
+			// must NOT lift studio black (64) to 6.25%! Negative control: p11.fullRange = true DOES map 64/1023.
+			{
+				const RawTransfer transfer = IdentityRawTransfer();
+				std::vector<float> studioBlack(16u, 64.0f);
+				std::vector<float> fullCov(16u, 1.0f);
+				P11BlockStats p11{};
+				p11.blockMeanY = studioBlack.data();
+				p11.blockCoverage = fullCov.data();
+				p11.gridW = 4; p11.gridH = 4; p11.blockSize = 16; p11.frameW = 64; p11.frameH = 64;
+				p11.fullRange = false;
+				QueuedFrameStatistics::PictureRect rect{ 0, 0, 64, 64 };
+				RawMeasureOptions opts{};
+				opts.peakFullCoverage = false;
+
+				RawMeasurement studioUnderFullSource{};
+				std::string why;
+				Assert::IsTrue(MeasureFromP11Blocks(p11, rect, transfer, studioUnderFullSource, /*range=*/1, &opts, &why));
+				const double studioApl = static_cast<double>(studioUnderFullSource.sum) / (static_cast<double>(studioUnderFullSource.blocks) * SUM_SCALE);
+				Assert::AreEqual(16.0, studioApl, 0.05,
+					L"M-2: studio P11 black (64) under full-range source (range=1) must stay at exact video black 16.0 (no 6.25% lift)");
+
+				// Same-input negative control: p11.fullRange = true genuinely decodes 64 / 1023 (~29.7 code).
+				p11.fullRange = true;
+				RawMeasurement fullRangeP11{};
+				Assert::IsTrue(MeasureFromP11Blocks(p11, rect, transfer, fullRangeP11, /*range=*/1, &opts, &why));
+				const double fullApl = static_cast<double>(fullRangeP11.sum) / (static_cast<double>(fullRangeP11.blocks) * SUM_SCALE);
+				Assert::IsTrue(fullApl > 25.0,
+					L"M-2 negative control: fullRange=true P11 with code 64 must decode above 25.0");
+			}
+
+			// 3. M-3: unknown panFrameWidth <= 0 declines pan damping (NO hardcoded 1920.0);
+			// known width uses exact quadratic energy attenuation (kPanThreshold / panNorm)^2 across resolutions.
+			{
+				LedDriveConfig cfg = FadeTestConfig();
+				CompensateController ctrl(cfg);
+				ctrl.Reset(60);
+
+				auto makePanStats = [](float panPx, int width) {
+					FrameStats s{};
+					s.apl = 75.0; s.sustainedApl = 75.0;
+					s.highlight = 120.0; s.sustainedHighlight = 120.0;
+					s.blocks = 1000;
+					s.histogram[75] = 800; s.histogram[120] = 200;
+					s.panValid = true;
+					s.panSpeedPxPerFrame = panPx;
+					s.panFrameWidth = width;
+					return s;
+				};
+
+				ctrl.Tick(makePanStats(80.0f, 0), 40.0, nullptr, true, true);
+				Assert::AreEqual(1.0, ctrl.LastPanDamping(), 1e-12,
+					L"M-3: panFrameWidth == 0 must decline pan damping (never assume 1920.0)");
+
+				ctrl.Tick(makePanStats(40.0f, 4000), 40.0, nullptr, true, true);
+				const double damp4k = ctrl.LastPanDamping();
+				Assert::AreEqual(0.25, damp4k, 1e-12,
+					L"M-3: 40 px/frame @ 4000 (2x threshold) must equal exact quadratic energy ratio (0.005/0.01)^2 = 0.25");
+
+				ctrl.Tick(makePanStats(20.0f, 2000), 40.0, nullptr, true, true);
+				Assert::AreEqual(damp4k, ctrl.LastPanDamping(), 1e-12,
+					L"M-3: identical normalized pan speed across resolutions must yield identical pan damping");
+			}
 		}
 	};
 }

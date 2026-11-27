@@ -4,6 +4,9 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
+#include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
+#include <VP-V/segments/OutputSegments.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 
@@ -1226,6 +1229,157 @@ if (g.x < sz.x && g.y < sz.y) {
 			}
 
 			pl_dispatch_destroy(&dispatch);
+		}
+
+		// W4-SEAL-FIX (B-1): OutputColourSegment::Collect must explicitly unbind P10G_TEX on persistent
+		// SDR tone shape hooks BEFORE dropping toneP10gKeepAlive (both when p10gTex == nullptr on the
+		// next frame and when toneShape toggles off then back on without P10g), preventing GPU UAF!
+		BEGIN_TEST_METHOD_ATTRIBUTE(W4SealB1P10gTextureUnbindsCleanlyBeforeDestroyOnNextFrame)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(W4SealB1P10gTextureUnbindsCleanlyBeforeDestroyOnNextFrame)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string cleanLog;
+			fixture.CaptureLog(&cleanLog);
+
+			CustomHookChain::Loader loader;
+			loader.read = [](const std::string& file, std::string& src, std::string&) {
+				src = LoadBundledShader(file.c_str());
+				return !src.empty();
+			};
+			loader.parse = [gpu](const std::string& src) {
+				return pl_mpv_user_shader_parse(gpu, src.data(), src.size());
+			};
+			loader.destroy = [](const pl_hook*& h) {
+				if (h) pl_mpv_user_shader_destroy(&h);
+			};
+
+			CustomHookChain::Chain toneChain(loader), dvChain(loader), compChain(loader);
+			ConfiguredShaderRule rule;
+			rule.name = "sdr_tone_shape";
+			rule.filename = "SDR tone shape.glsl";
+			toneChain.Configure({ rule });
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 32; tv.outputHeight = 32; tv.sourceWidth = 32; tv.sourceHeight = 32;
+			toneChain.Ensure(tv);
+			LedDrive::MeasurementHook measureHook;
+			CalibrationLutStage::Hook lutHook;
+			OutputSegments::OutputColourSegment s2(toneChain, dvChain, measureHook, compChain, lutHook);
+			PipelineSlots::Registry registry;
+
+			const pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(r32f, L"WARP must provide r32f sampleable format for P10G_TEX");
+
+			int destroyedCount = 0;
+			auto makeGrainTex = [&](float sigmaVal) -> std::pair<pl_tex, std::shared_ptr<void>> {
+				pl_tex_params tp{};
+				tp.w = 8; tp.h = 8; tp.format = r32f; tp.sampleable = true; tp.host_writable = true;
+				pl_tex tex = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(tex);
+				std::vector<float> vals(64u, sigmaVal);
+				pl_tex_transfer_params up{}; up.tex = tex; up.ptr = vals.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &up));
+				std::shared_ptr<void> keep(const_cast<void*>(static_cast<const void*>(tex)), [gpu, &destroyedCount](void* p) {
+					pl_tex t = static_cast<pl_tex>(p);
+					pl_tex_destroy(gpu, &t);
+					++destroyedCount;
+				});
+				return { tex, keep };
+			};
+
+			const int W = 32, H = 32;
+			const std::vector<float> grainySky = TexturedField(W, H, 13579u, 0.80f, 0.92f);
+
+			// Frame 1: bind live P10G_TEX and render through OutputColourSegment::Collect.
+			{
+				auto texKeep = makeGrainTex(3.0f);
+				OutputSegments::ColourFrame f;
+				f.toneShape = true;
+				f.tone.headroom = 0.0; f.tone.kneeStart = 0.5; f.tone.strength = 1.0;
+				f.tone.eotf = 2.2; f.tone.recovery = 2.0; f.tone.grainGate = 1.0;
+				f.tone.p10gTex = texKeep.first;
+				f.tone.p10gKeepAlive = texKeep.second;
+				f.tone.p10gScale = 1.0;
+				std::vector<const pl_hook*> hooks;
+				const OutputSegments::ColourCounts counts = s2.Collect(f, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				Assert::AreEqual(size_t{ 1 }, counts.toneShape);
+				Assert::AreEqual(size_t{ 1 }, hooks.size());
+				// Drop test's local refs so OutputColourSegment::toneP10gKeepAlive is the sole owner when bound:
+				f.tone.p10gKeepAlive.reset();
+				texKeep.second.reset();
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+				Assert::IsTrue(counts.toneGrainFallback.empty(), L"Live P10G_TEX bind must succeed without fallback");
+				Assert::AreEqual(0, destroyedCount, L"Frame 1 P10G_TEX must stay alive in OutputColourSegment until next Collect()");
+#else
+				Assert::IsFalse(counts.toneGrainFallback.empty(), L"Unsupported set_texture must visibly report toneGrainFallback");
+				Assert::AreEqual(1, destroyedCount, L"Unbound P10G_TEX must not be retained when set_texture is unavailable");
+#endif
+				const std::vector<float> out1 = RenderFloatField(fixture, hooks[0], W, H, grainySky);
+				Assert::AreEqual(grainySky.size(), out1.size());
+			}
+
+			// Frame 2: toneShape still ON (headroom=0.10, recovery=0.0) with p10gTex == nullptr.
+			// Collect() MUST unbind P10G_TEX BEFORE destroying Frame 1's texture; render MUST succeed cleanly!
+			{
+				OutputSegments::ColourFrame f;
+				f.toneShape = true;
+				f.tone.headroom = 0.10; f.tone.kneeStart = 0.5; f.tone.strength = 0.8;
+				f.tone.eotf = 2.2; f.tone.recovery = 0.0; f.tone.grainGate = 1.0;
+				f.tone.p10gTex = nullptr;
+				std::vector<const pl_hook*> hooks;
+				s2.Collect(f, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				Assert::AreEqual(1, destroyedCount, L"Frame 1 P10G_TEX must be destroyed on Frame 2 Collect()");
+				Assert::AreEqual(size_t{ 1 }, hooks.size());
+				const std::vector<float> out2 = RenderFloatField(fixture, hooks[0], W, H, grainySky);
+				Assert::AreEqual(grainySky.size(), out2.size());
+				const double expected = SdrToneShape::Map(static_cast<double>(grainySky[0]), 2.2, 0.10, 0.5, 0.8);
+				Assert::AreEqual(expected, static_cast<double>(out2[0]), 3e-3, L"Frame 2 post-unbind render must match SdrToneShape::Map");
+			}
+
+			// Frame 3 -> Frame 4 (toneShape OFF releases & unbinds) -> Frame 5 (toneShape ON without P10g):
+			{
+				auto texKeep2 = makeGrainTex(2.8f);
+				OutputSegments::ColourFrame f3;
+				f3.toneShape = true;
+				f3.tone.headroom = 0.0; f3.tone.kneeStart = 0.5; f3.tone.strength = 1.0;
+				f3.tone.eotf = 2.2; f3.tone.recovery = 1.5; f3.tone.grainGate = 1.0;
+				f3.tone.p10gTex = texKeep2.first;
+				f3.tone.p10gKeepAlive = texKeep2.second;
+				std::vector<const pl_hook*> hooks;
+				s2.Collect(f3, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				f3.tone.p10gKeepAlive.reset();
+				texKeep2.second.reset();
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+				Assert::AreEqual(1, destroyedCount, L"Frame 3 P10G_TEX must stay alive until Frame 4 Collect()");
+#else
+				Assert::AreEqual(2, destroyedCount);
+#endif
+				(void)RenderFloatField(fixture, hooks[0], W, H, grainySky);
+
+				// Frame 4: toneShape OFF -> must unbind P10G_TEX before destroying texKeep2.
+				OutputSegments::ColourFrame f4;
+				f4.toneShape = false;
+				hooks.clear();
+				s2.Collect(f4, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				Assert::AreEqual(2, destroyedCount, L"toneShape=false must release Frame 3 P10G_TEX after unbinding");
+
+				// Frame 5: toneShape ON again with p10gTex == nullptr -> renders cleanly with zero UAF.
+				OutputSegments::ColourFrame f5;
+				f5.toneShape = true;
+				f5.tone.headroom = 0.05; f5.tone.kneeStart = 0.6; f5.tone.strength = 0.7;
+				f5.tone.eotf = 2.2; f5.tone.recovery = 0.0; f5.tone.grainGate = 1.0;
+				hooks.clear();
+				s2.Collect(f5, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				Assert::AreEqual(size_t{ 1 }, hooks.size());
+				const std::vector<float> out5 = RenderFloatField(fixture, hooks[0], W, H, grainySky);
+				Assert::AreEqual(grainySky.size(), out5.size());
+			}
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 		}
 
 	};

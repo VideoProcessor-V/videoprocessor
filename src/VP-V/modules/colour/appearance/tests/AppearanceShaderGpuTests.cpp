@@ -14,6 +14,10 @@
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
+#include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
+#include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
+#include <VP-V/core/FallbackPlainText.h>
+#include <VP-V/segments/OutputSegments.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 
@@ -1892,6 +1896,154 @@ if (g.y == 0 && g.x < ap_px_count) {
 			cache.Release();
 			pl_tex_destroy(gpu, &dummy3d);
 			pl_dispatch_destroy(&dispatch);
+		}
+
+		// W4-SEAL-FIX (B-1 + H-1): OutputColourSegment::Collect must unbind AP_LUT3D when Cam16LutCache
+		// releases its 3D LUT while the appearance hook remains alive (zero GPU UAF), AND DvHostStage::FinishAppearance
+		// must visibly engage/release FallbackCatalog::AppearanceLut ("appearance: 3D LUT") and update AppearanceStatus!
+		BEGIN_TEST_METHOD_ATTRIBUTE(W4SealB1H1Cam16LutUnbindsOnReleaseAndSurfacesAnalyticFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(W4SealB1H1Cam16LutUnbindsOnReleaseAndSurfacesAnalyticFallback)
+		{
+			// Catalog + plain-text coverage for "appearance: 3D LUT":
+			const FallbackCatalog::Decision engagedDec = FallbackCatalog::AppearanceLut(true, "test fallback");
+			Assert::IsTrue(engagedDec.engaged);
+			Assert::AreEqual(std::string("appearance: 3D LUT"), engagedDec.id);
+			Assert::IsTrue(std::string(FallbackPlainText::Sentence(engagedDec.id)).size() > 0);
+			Assert::IsFalse(FallbackCatalog::AppearanceLut(false).engaged);
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string cleanLog;
+			fixture.CaptureLog(&cleanLog);
+
+			CustomHookChain::Loader loader;
+			loader.read = [](const std::string& file, std::string& src, std::string&) {
+				src = LoadBundledShader(file.c_str());
+				return !src.empty();
+			};
+			loader.parse = [gpu](const std::string& src) {
+				return pl_mpv_user_shader_parse(gpu, src.data(), src.size());
+			};
+			loader.destroy = [](const pl_hook*& h) {
+				if (h) pl_mpv_user_shader_destroy(&h);
+			};
+
+			std::map<std::string, std::string> activeFallbacks;
+			DvHostStage hostStage(
+				loader,
+				[&](const char* id, const std::string& reason) { activeFallbacks[id] = reason; },
+				[&](const char* id) { activeFallbacks.erase(id); });
+
+			CustomHookChain::Chain toneChain(loader), compChain(loader);
+			LedDrive::MeasurementHook measureHook;
+			CalibrationLutStage::Hook lutHook;
+			OutputSegments::OutputColourSegment s2(toneChain, hostStage.TrimsHook(), measureHook, compChain, lutHook);
+			PipelineSlots::Registry registry;
+
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.sourceSdr = true;
+			in.screenWhiteNits = 48.0;
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 16; tv.outputHeight = 16; tv.sourceWidth = 16; tv.sourceHeight = 16;
+
+			const int W = 16, H = 16;
+			std::vector<float> patch(static_cast<size_t>(W) * H * 4u, 1.0f);
+			for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i)
+			{
+				patch[i * 4 + 0] = 0.60f;
+				patch[i * 4 + 1] = 0.45f;
+				patch[i * 4 + 2] = 0.25f;
+			}
+			auto renderHook = [&](const pl_hook* h) -> std::vector<float> {
+				const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+					static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE));
+				Assert::IsNotNull(fmt);
+				pl_tex_params tp{};
+				tp.w = W; tp.h = H; tp.format = fmt; tp.sampleable = true; tp.renderable = true;
+				tp.host_writable = true; tp.host_readable = true;
+				pl_tex src = pl_tex_create(gpu, &tp);
+				pl_tex dst = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(src); Assert::IsNotNull(dst);
+				pl_tex_transfer_params up{}; up.tex = src; up.ptr = patch.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &up));
+				pl_frame image = FloatRgbFrame(src, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22);
+				pl_frame target = FloatRgbFrame(dst, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22);
+				pl_render_params rp = pl_render_default_params;
+				rp.hooks = &h;
+				rp.num_hooks = 1;
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &target, &rp));
+				std::vector<float> out(patch.size(), 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = dst; dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				pl_tex_destroy(gpu, &dst);
+				pl_tex_destroy(gpu, &src);
+				return out;
+			};
+
+			// Frame 1: LUT baked and bound -> renders cleanly, no LUT fallback engaged.
+			const AppearanceStage::Decision d1 = hostStage.PrepareAppearance(in, tv, 1, gpu);
+			Assert::IsTrue(d1.active);
+			Assert::IsNotNull(hostStage.AppearanceLut().Texture());
+			OutputSegments::ColourFrame f1;
+			f1.appearance = true;
+			f1.appearanceParams = d1.parameters;
+			f1.appearanceChain = &hostStage.AppearanceHook();
+			f1.appearanceLut = &hostStage.AppearanceLut();
+			std::vector<const pl_hook*> hooks;
+			const OutputSegments::ColourCounts c1 = s2.Collect(f1, registry, hooks, [](size_t, PipelineSlots::Id) {});
+			Assert::AreEqual(size_t{ 1 }, c1.appearance);
+			const std::vector<float> outLut = renderHook(hooks[0]);
+			hostStage.FinishAppearance(c1.appearance);
+			if (Cam16LutCache::SetTextureSupported())
+			{
+				Assert::AreEqual(size_t{ 0 }, activeFallbacks.count("appearance: 3D LUT"),
+					L"Bound LUT must NOT engage appearance: 3D LUT fallback");
+				Assert::IsTrue(hostStage.AppearanceStatus().find("analytic fallback") == std::string::npos);
+			}
+
+			// Frame 2: Release() destroys m_lut while m_appearanceHook stays alive!
+			// Collect() MUST unbind AP_LUT3D -> render succeeds with zero GPU UAF -> FinishAppearance engages fallback!
+			hostStage.AppearanceLut().Release();
+			Assert::IsNull(hostStage.AppearanceLut().Texture());
+			hooks.clear();
+			const OutputSegments::ColourCounts c2 = s2.Collect(f1, registry, hooks, [](size_t, PipelineSlots::Id) {});
+			Assert::AreEqual(size_t{ 1 }, c2.appearance);
+			const std::vector<float> outAnalytic = renderHook(hooks[0]);
+			hostStage.FinishAppearance(c2.appearance);
+			Assert::AreEqual(size_t{ 1 }, activeFallbacks.count("appearance: 3D LUT"),
+				L"H-1: missing LUT must visibly engage FallbackCatalog::AppearanceLut");
+			Assert::IsTrue(hostStage.AppearanceStatus().find("analytic fallback") != std::string::npos,
+				L"H-1: AppearanceStatus must show analytic fallback");
+			Assert::IsTrue(hostStage.AppearanceStatusShown().find("analytic fallback") != std::string::npos,
+				L"H-1: AppearanceStatusShown (Ctrl+I) must show analytic fallback");
+			for (int c = 0; c < 3; ++c)
+				Assert::AreEqual(static_cast<double>(outAnalytic[c]), static_cast<double>(outLut[c]), 2e-3,
+					L"Post-release analytic fallback must agree with Frame 1 LUT output");
+
+			// Frame 3: PrepareAppearance rebuilds LUT -> Collect re-binds -> FinishAppearance RELEASES fallback!
+			if (Cam16LutCache::SetTextureSupported())
+			{
+				const AppearanceStage::Decision d3 = hostStage.PrepareAppearance(in, tv, 2, gpu);
+				Assert::IsTrue(d3.active);
+				Assert::IsNotNull(hostStage.AppearanceLut().Texture());
+				f1.appearanceParams = d3.parameters;
+				hooks.clear();
+				const OutputSegments::ColourCounts c3 = s2.Collect(f1, registry, hooks, [](size_t, PipelineSlots::Id) {});
+				(void)renderHook(hooks[0]);
+				hostStage.FinishAppearance(c3.appearance);
+				Assert::AreEqual(size_t{ 0 }, activeFallbacks.count("appearance: 3D LUT"),
+					L"H-1: recovered LUT bind must release FallbackCatalog::AppearanceLut");
+				Assert::IsTrue(hostStage.AppearanceStatus().find("analytic fallback") == std::string::npos);
+			}
+
+			hostStage.ReleaseHooks();
+			fixture.CaptureLog(nullptr);
+			Assert::IsTrue(cleanLog.find("error") == std::string::npos && cleanLog.find("ERROR") == std::string::npos,
+				L"libplacebo log must remain error-free across AP_LUT3D release/unbind/rebind");
 		}
 	};
 }

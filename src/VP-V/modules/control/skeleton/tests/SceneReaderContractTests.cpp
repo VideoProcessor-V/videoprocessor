@@ -14,6 +14,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/FrameAnalysisStore.h>
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
@@ -21,12 +22,16 @@
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -575,6 +580,167 @@ namespace SceneReaderContractTestsNs
 				const SceneAnswer a3 = demand->SceneOf(rig.Host(), 3);
 				Assert::IsTrue(a3.known);
 			}
+		}
+
+		// W4-SEAL-FIX (M-1 + H-2): SceneRecordReader::AcquireCameraPan enforces confidence >= 0.50 (rejecting
+		// low-confidence / NaN even on PostCutSeeded) and seq/pairTo match on both P7 (CRD2) and P9 (CSM1),
+		// while AcquireP11BlockMeans returns false with zero PublishedCpuBytes when absent and unpacks when present.
+		TEST_METHOD(W4SealM1H2CameraPanConfidenceSeqGateAndP11ZeroAlloc)
+		{
+			struct MemoDemand : IExternalDemand
+			{
+				const void* host = nullptr;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+					const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (h == host && memo) { fm.memo = memo; fm.host = h; fm.seq = seq; }
+					return fm;
+				}
+			};
+			struct LocalHubModule : Vpv::Hub::ISkeletonModule
+			{
+				MemoDemand* dem = nullptr;
+				explicit LocalHubModule(MemoDemand* d) : dem(d) {}
+				const char* Name() const override { return "w4_seal_m1_h2_test"; }
+				void* Query(const char* iid) override
+				{
+					return (iid && std::string(iid) == Vpv::Skeleton::kExternalDemandQueryId) ? static_cast<IExternalDemand*>(dem) : nullptr;
+				}
+			};
+
+			int hostToken = 0;
+			FrameAnalysis::Store dummyStore;
+			StoreTapGuard tapGuard(&hostToken, &dummyStore);
+			auto memoPtr = std::make_shared<VpSkeleton::SkeletonMemo>();
+			VpSkeleton::SkeletonMemo& memo = *memoPtr;
+			memo.SetRenderThread(std::this_thread::get_id());
+			MemoDemand dem;
+			dem.host = &hostToken;
+			dem.memo = memoPtr;
+
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			struct HubCleanup { ~HubCleanup() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubCleanup;
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(new LocalHubModule(&dem)));
+
+			// Register P7 and P9 CPU fills keyed by seq to test each M-1 gate deterministically:
+			//  seq 10: valid P7 (conf 0.85, pairTo 10, tx 40, width 1920) -> ACCEPT
+			//  seq 11: low confidence P7 (conf 0.49, Reason::PostCutSeeded, pairTo 11) -> REJECT
+			//  seq 12: NaN confidence P7 (conf NaN, pairTo 12) -> REJECT
+			//  seq 13: mismatched pairTo P7 (conf 0.90, pairTo 99 != 13) -> REJECT
+			//  seq 20: valid P9 CSM1 (conf 0.80, seq 20, tx 30, width 3840) -> ACCEPT
+			//  seq 21: low confidence P9 CSM1 (conf 0.45, seq 21) -> REJECT
+			//  seq 22: mismatched seq P9 CSM1 (conf 0.90, rec.seq 99 != 22) -> REJECT
+			auto makeCam = [](uint64_t seq, uint64_t pairTo, double conf, CameraModel::Reason reason, double tx, int w) {
+				CameraModel::CameraMotion c{};
+				c.seq = seq;
+				c.pairFrom = pairTo > 0 ? pairTo - 1 : 0;
+				c.pairTo = pairTo;
+				c.valid = true;
+				c.confidence = conf;
+				c.reason = reason;
+				c.params.type = CameraModel::ModelType::Translation;
+				c.params.h[2] = tx;
+				c.picture = { 0, 0, w, 1080 };
+				return c;
+			};
+
+			VpSkeleton::OwnerFill p7Fill;
+			p7Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				CameraModel::CameraMotion c{};
+				if (req.seq == 10) c = makeCam(10, 10, 0.85, CameraModel::Reason::Ok, 40.0, 1920);
+				else if (req.seq == 11) c = makeCam(11, 11, 0.49, CameraModel::Reason::PostCutSeeded, 40.0, 1920);
+				else if (req.seq == 12) c = makeCam(12, 12, std::numeric_limits<double>::quiet_NaN(), CameraModel::Reason::Ok, 40.0, 1920);
+				else if (req.seq == 13) c = makeCam(13, 99, 0.90, CameraModel::Reason::Ok, 40.0, 1920);
+				else return false;
+				uint8_t buf[CameraLink::kRecordPodMaxBytes]{};
+				const size_t n = CameraLink::EncodeRecordPod(c, buf, sizeof(buf));
+				out.bytes.assign(buf, buf + n);
+				return n > 0;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP7CameraFit), std::move(p7Fill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			VpSkeleton::OwnerFill p9Fill;
+			p9Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				CameraModel::CameraMotion c{};
+				if (req.seq == 20) c = makeCam(20, 20, 0.80, CameraModel::Reason::Ok, 30.0, 3840);
+				else if (req.seq == 21) c = makeCam(21, 21, 0.45, CameraModel::Reason::PostCutSeeded, 30.0, 3840);
+				else if (req.seq == 22) c = makeCam(99, 99, 0.90, CameraModel::Reason::Ok, 30.0, 3840);
+				else return false;
+				uint8_t buf[CameraLink::kSmoothedPodMaxBytes]{};
+				const size_t n = CameraLink::EncodeSmoothedPod(c, 1, buf, sizeof(buf));
+				out.bytes.assign(buf, buf + n);
+				return n > 0;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP9CameraSmoothed, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP9CameraSmoothed), std::move(p9Fill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			// Prime ready entries in memo so AcquireCameraPan exercises CopyPublished + DecodeCameraPanPod.
+			for (uint64_t s : { 10ull, 11ull, 12ull, 13ull })
+				Assert::IsTrue(memo.Acquire(VpSkeleton::kP7CameraFit, s, VpSkeleton::AcquireForm::Cpu).Ok());
+			for (uint64_t s : { 20ull, 21ull, 22ull })
+				Assert::IsTrue(memo.Acquire(VpSkeleton::kP9CameraSmoothed, s, VpSkeleton::AcquireForm::Cpu).Ok());
+
+			float speed = 0.0f;
+			int width = 0;
+			Assert::IsTrue(VpSkeleton::SceneRecordReader::AcquireCameraPan(10, speed, width));
+			Assert::AreEqual(40.0f, speed, 1e-4f);
+			Assert::AreEqual(1920, width);
+			Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireCameraPan(11, speed, width),
+				L"M-1: P7 confidence 0.49 < 0.50 (even with PostCutSeeded) must be rejected");
+			Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireCameraPan(12, speed, width),
+				L"M-1: P7 NaN confidence must be rejected");
+			Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireCameraPan(13, speed, width),
+				L"M-1: P7 mismatched pairTo must be rejected");
+
+			Assert::IsTrue(VpSkeleton::SceneRecordReader::AcquireCameraPan(20, speed, width));
+			Assert::AreEqual(30.0f, speed, 1e-4f);
+			Assert::AreEqual(3840, width);
+			Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireCameraPan(21, speed, width),
+				L"M-1: P9 CSM1 confidence 0.45 < 0.50 must be rejected");
+			Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireCameraPan(22, speed, width),
+				L"M-1: P9 CSM1 mismatched seq must be rejected");
+
+			// H-2: 4K AcquireP11BlockMeans returns false cleanly when CPU P11 is absent (PublishedCpuBytes == 0),
+			// and unpacks exact payload when a Ready CPU P11 entry is published.
+			std::vector<float> meanY, maxY, cov;
+			int gw = 0, gh = 0, bsz = 0;
+			Assert::AreEqual(size_t{ 0 }, memo.PublishedCpuBytes(VpSkeleton::kP11RegionBlockStats, 30));
+			Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireP11BlockMeans(30, 3840, 2160, meanY, maxY, cov, gw, gh, bsz));
+
+			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(64, 64, 16);
+			const size_t strideF = static_cast<size_t>(RegionEvidence::kPrecursorChannels);
+			VpSkeleton::OwnerFill p11Fill;
+			p11Fill.fill = [g, strideF](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				std::vector<float> payload(g.Count() * strideF, 0.0f);
+				for (size_t i = 0; i < g.Count(); ++i)
+				{
+					payload[i * strideF + RegionEvidence::kMeanY] = 320.0f;
+					payload[i * strideF + RegionEvidence::kMaxY] = 480.0f;
+					payload[i * strideF + RegionEvidence::kCoverage] = 1.0f;
+				}
+				const size_t bytes = payload.size() * sizeof(float);
+				out.bytes.resize(bytes);
+				std::memcpy(out.bytes.data(), payload.data(), bytes);
+				return true;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(p11Fill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo.Acquire(VpSkeleton::kP11RegionBlockStats, 31, VpSkeleton::AcquireForm::Cpu).Ok());
+			Assert::AreEqual(g.Count() * strideF * sizeof(float), memo.PublishedCpuBytes(VpSkeleton::kP11RegionBlockStats, 31));
+			Assert::IsTrue(VpSkeleton::SceneRecordReader::AcquireP11BlockMeans(31, 64, 64, meanY, maxY, cov, gw, gh, bsz));
+			Assert::AreEqual(g.gw, gw);
+			Assert::AreEqual(g.gh, gh);
+			Assert::AreEqual(16, bsz);
+			Assert::AreEqual(320.0f, meanY[0], 1e-4f);
+			Assert::AreEqual(480.0f, maxY[0], 1e-4f);
 		}
 	};
 }
