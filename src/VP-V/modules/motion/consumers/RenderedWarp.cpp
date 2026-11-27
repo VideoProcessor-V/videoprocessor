@@ -238,29 +238,40 @@ if (q.x < size.x && q.y < size.y) {
     bool has_vec = false;
     if (shift != 0.0) {
         vec2 sp = rw_source(p);
-#if defined(CAMERA_HOMOGRAPHY) && defined(OBJECT)
-        bool has_field = field_vector_raw(sp, v);
-#else
-        bool has_field = field_vector(sp, v);
-#endif
-        if (has_field) {
-            has_vec = true;
-            float sc = shift * strength_scale() * block_strength(sp);
+        vec2 d = vec2(0.0);
 #ifdef CAMERA_HOMOGRAPHY
+        // M1: mirror PIXEL_TRUST & FIELD_BODY identically on P8==Camera blocks (independent of block field.z/block_strength).
+        if (texelFetch(frame_trust, ivec2(0), 0).r >= min_trusted_share) {
             vec2 vc;
             if (rw_is_camera(sp) && rw_cam_flow(sp, vc)) {
+                float sc = shift * strength_scale();
                 vec2 vc1;
                 if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
                 if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
-                v = vc;
-            }
+                d = sc * vc;
+                has_vec = true;
+            } else {
 #ifdef OBJECT
-            else {
-                v = rw_object_scale(sp, v);
+                bool has_field = field_vector_raw(sp, v);
+#else
+                bool has_field = field_vector(sp, v);
+#endif
+                if (has_field) {
+#ifdef OBJECT
+                    v = rw_object_scale(sp, v);
+#endif
+                    d = shift * strength_scale() * block_strength(sp) * v;
+                    has_vec = true;
+                }
             }
+        }
+#else
+        if (field_vector(sp, v)) {
+            has_vec = true;
+            d = shift * strength_scale() * block_strength(sp) * v;
+        }
 #endif
-#endif
-            vec2 d = sc * v;
+        if (has_vec) {
 #ifdef HOLDS
             // A moved subtitle (and its fill) stays still, and nothing around it
             // samples from it.
@@ -320,56 +331,79 @@ if (b.x < size.x && b.y < size.y) {
         // B's first present: B is at the full vector, the last picture of A
         // was at shift x the strength scale.
         if (!held) {
-#if defined(CAMERA_HOMOGRAPHY) && defined(OBJECT)
-            bool has_field = field_vector_raw(sp, v);
-#else
-            bool has_field = field_vector(sp, v);
-#endif
-            if (has_field) {
-                float sc = 1.0 - shift * strength_scale() * block_strength(sp);
+            vec2 d = vec2(0.0);
+            bool has_field = false;
 #ifdef CAMERA_HOMOGRAPHY
+            if (texelFetch(frame_trust, ivec2(0), 0).r >= min_trusted_share) {
                 vec2 vc;
                 if (rw_is_camera(sp) && rw_cam_flow(sp, vc)) {
                     vec2 vc1;
                     if (rw_cam_flow(sp - vc, vc1)) vc = vc1;
                     if (rw_cam_flow(sp - vc, vc1)) vc = vc1;
-                    v = vc;
-                }
+                    d = (1.0 - shift * strength_scale()) * vc;
+                    has_field = true;
+                } else {
 #ifdef OBJECT
-                else {
-                    v = rw_object_scale(sp, v);
+                    has_field = field_vector_raw(sp, v);
+#else
+                    has_field = field_vector(sp, v);
+#endif
+                    if (has_field) {
+#ifdef OBJECT
+                        v = rw_object_scale(sp, v);
+#endif
+                        d = (1.0 - shift * strength_scale() * block_strength(sp)) * v;
+                    }
                 }
+            }
+#else
+            if (field_vector(sp, v)) {
+                has_field = true;
+                d = (1.0 - shift * strength_scale() * block_strength(sp)) * v;
+            }
 #endif
-#endif
+            if (has_field) {
                 vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
-                o.xy = rw_moved(p, sp, slope, sc * v);
+                o.xy = rw_moved(p, sp, slope, d);
             }
         }
 #else
         if (!held && shift != 0.0) {
-#if defined(CAMERA_HOMOGRAPHY) && defined(OBJECT)
-            bool has_field = field_vector_raw(sp, v);
-#else
-            bool has_field = field_vector(sp, v);
-#endif
-            if (has_field) {
-                float sc = shift * strength_scale() * block_strength(sp);
+            vec2 d = vec2(0.0);
+            bool has_field = false;
 #ifdef CAMERA_HOMOGRAPHY
+            if (texelFetch(frame_trust, ivec2(0), 0).r >= min_trusted_share) {
                 vec2 vc;
                 if (rw_is_camera(sp) && rw_cam_flow(sp, vc)) {
+                    float sc = shift * strength_scale();
                     vec2 vc1;
                     if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
                     if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
-                    v = vc;
-                }
+                    d = sc * vc;
+                    has_field = true;
+                } else {
 #ifdef OBJECT
-                else {
-                    v = rw_object_scale(sp, v);
+                    has_field = field_vector_raw(sp, v);
+#else
+                    has_field = field_vector(sp, v);
+#endif
+                    if (has_field) {
+#ifdef OBJECT
+                        v = rw_object_scale(sp, v);
+#endif
+                        d = shift * strength_scale() * block_strength(sp) * v;
+                    }
                 }
+            }
+#else
+            if (field_vector(sp, v)) {
+                has_field = true;
+                d = shift * strength_scale() * block_strength(sp) * v;
+            }
 #endif
-#endif
+            if (has_field) {
                 vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
-                o.xy = rw_moved(p, sp, slope, sc * v);
+                o.xy = rw_moved(p, sp, slope, d);
             }
         }
 #endif

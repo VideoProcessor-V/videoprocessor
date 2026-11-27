@@ -619,6 +619,8 @@ namespace Vpv
 			P13TapSource p13;
 			if (!m_p13Lookup(seq, &p13) || !p13.tex)
 				return false;
+			if (!p13.dvRaw && (p13.sourceBits < 8u || p13.sourceBits > 12u || p13.msbShift + p13.sourceBits > 16u))
+				return false;
 			if (uint32_t(p13.tex->params.w) != m_dims.width || uint32_t(p13.tex->params.h) != m_dims.height)
 				return false;
 			const uint32_t bands = VpLaneProducts::TapBands(m_dims);

@@ -24,6 +24,7 @@
 #include <VP-V/modules/input/capture/CaptureHost.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/TapSource.h>
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
@@ -223,8 +224,8 @@ namespace Vpv
 			Bundle(Dims d, uint64_t seq, const std::function<uint64_t()>& clock, const GpuWiring& gpuWiring,
 				std::shared_ptr<VpSkeleton::SkeletonMemo> hostMemo, VpSkeleton::LaneLeaseOf leaseOf,
 				VpSkeleton::ILaneProducer* qualityP15 = nullptr, VpSkeleton::ILaneProducer* qualityP15c = nullptr,
-				const std::atomic<bool>* entranceDriven = nullptr)
-				: dims(d), createdSeq(seq), wiring(gpuWiring), memo(std::move(hostMemo)),
+				const std::atomic<bool>* entranceDriven = nullptr, const void* hostPtr = nullptr)
+				: dims(d), createdSeq(seq), wiring(gpuWiring), memo(std::move(hostMemo)), host(hostPtr),
 				  // Without a GPU the registry is exactly the one the lane always used; with one, the tap form (P10 / P11 read
 				  // the tap plane, not the P13 ring that is RenderOnly and never filled: without this P10 is InputMissing).
 				  registry(MakeRegistry(gpuWiring, 0.0, 0, d)),
@@ -320,10 +321,11 @@ namespace Vpv
 				if (SkeletonGpuDispatcher* disp = wiring.dispatcher)
 				{
 					const VpSkeleton::Dims laneDims = dims;
+					const void* const laneHost = host;
 					// W23-SK-B1 + G1: pin the shared GpuProductTextures set in keepAlive so a concurrent Configure()
 					// cannot destroy the pl_tex backing while a reader still holds the AcquireResult; wrap kP10GrainSplit
 					// as a GrainSplit::Gpu::Frame (Full & Compact) so variant readers reuse the lane slot directly.
-					gpuHandleOf = [disp, laneDims](VpSkeleton::ProductId id, bool ring, int index, uint64_t fence, VpSkeleton::GpuMemoHandle* out) {
+					gpuHandleOf = [disp, laneDims, laneHost](VpSkeleton::ProductId id, bool ring, int index, uint64_t fence, VpSkeleton::GpuMemoHandle* out) {
 						const std::shared_ptr<const VpLaneProducts::GpuProductTextures> set = disp->SharedTexturesOf(id);
 						if (!set || index < 0)
 							return false;
@@ -332,6 +334,23 @@ namespace Vpv
 							if (const VpLaneProducts::GrainSplitKernel* gk =
 								dynamic_cast<const VpLaneProducts::GrainSplitKernel*>(disp->KernelOf(id)))
 							{
+								// H1 (G1): when P13 facts are offered for this frame, require exact CodeUnit parity with
+								// the lane tap law (64/65535) so LSB-aligned 10-bit or float P13 falls through cleanly to
+								// GrainSplitVariantOwner::Fill instead of failing CheckFit downstream.
+								if (laneHost != nullptr && out->seq != 0)
+								{
+									const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> facts =
+										Vpv::Capture::SourcePlanes::Find(laneHost, out->seq);
+									if (facts)
+									{
+										if (facts->rgb || facts->planes <= 0 || facts->tex[0] == nullptr ||
+											facts->tex[0]->params.format == nullptr)
+											return false;
+										const int depth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : gk->SourceBits();
+										if (VpvGpu::CodeUnit(facts->tex[0], facts->repr.bits, depth) != gk->CodeUnit())
+											return false;
+									}
+								}
 								struct LaneGrainFrameHold
 								{
 									std::shared_ptr<const VpLaneProducts::GpuProductTextures> set;
@@ -500,6 +519,7 @@ namespace Vpv
 			VpLaneProducts::SourceStatsProducer p4;
 			std::unique_ptr<VpLaneProducts::GpuComputeLaneJob> job10, job11, job12;   // null unless the GPU gap is on
 			std::shared_ptr<VpSkeleton::SkeletonMemo> memo;   // B1 / L-CORE: the renderer's memo, declared before the lane (bound to it)
+			const void* host = nullptr;                       // H1 (G1): renderer host pointer for lock-free SourcePlanes::Find CodeUnit check
 			AnalysisLane lane;
 			VpSkeleton::LaneWorkerThreads threads;
 			std::atomic<uint64_t> liveDeclined{ 0 };
@@ -4024,7 +4044,7 @@ namespace Vpv
 				}
 				b = std::make_shared<Bundle>(dims, seq, nowUs_, wiring, hostMemo, std::move(leaseOf),
 					qualityP15_.load(std::memory_order_acquire), qualityP15c_.load(std::memory_order_acquire),
-					&st.entranceLiveDriven);
+					&st.entranceLiveDriven, st.host);
 				st.leadPeak = 0;   // a new lane: the best lead is measured again
 				st.leadPeakAtUs = now;
 				st.lastUsedLead = 0;
