@@ -58,7 +58,8 @@ namespace ExtendedRangeStage
 		{
 			scannedLut = extended.lut;
 			scannedLutSignature = extended.lut->signature;
-			if (const size_t clamped = ExtendedRange::CountNonPositiveBoundarySlopes(extended.lut); clamped > 0)
+			const size_t clamped = ExtendedRange::CountNonPositiveBoundarySlopes(extended.lut);
+			if (clamped > 0)
 				// VPV-FALLBACK lut_boundary_clamp: external .cube outer-cell white/black ceiling protection (input-table clamp, not a stage downgrade)
 				DebugLog::Log("Extended range (BTB/WTW): calibration LUT (%dx%dx%d) has %zu non-positive outer-cell boundary slopes; BTB/WTW extrapolation clamps those boundaries flat to prevent inversion",
 					extended.lut->size[0], extended.lut->size[1], extended.lut->size[2], clamped);
