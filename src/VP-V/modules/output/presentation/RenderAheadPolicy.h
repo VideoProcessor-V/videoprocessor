@@ -780,7 +780,7 @@ namespace RenderAhead
 	public:
 		static constexpr double kWindowSeconds = 5.0;
 		static constexpr size_t kCapacity = 2048;
-		void Reset() { samples.clear(); }
+		void Reset() { samples.clear(); p95Valid = false; p95Cached = 0.0; }
 		void Add(double now, double ms)
 		{
 			if (!(ms >= 0.0) || !std::isfinite(ms))
@@ -789,27 +789,43 @@ namespace RenderAhead
 			Trim(now);
 			while (samples.size() > kCapacity)
 				samples.pop_front();
+			p95Valid = false;
 		}
 		void Trim(double now)
 		{
+			bool popped = false;
 			while (!samples.empty() && samples.front().first < now - kWindowSeconds)
+			{
 				samples.pop_front();
+				popped = true;
+			}
+			if (popped)
+				p95Valid = false;
 		}
 		size_t Count() const { return samples.size(); }
+		size_t QuantileEvaluations() const { return quantileEvaluations; }
 		double P95() const
 		{
 			if (samples.empty())
 				return 0.0;
+			if (p95Valid)
+				return p95Cached;
 			std::vector<double> values;
 			values.reserve(samples.size());
 			for (const auto& s : samples)
 				values.push_back(s.second);
 			// core/RobustStats.h (ND06): the nearest-rank percentile, sorted[ceil(0.95 n) - 1].
-			return RobustStats::Quantile(std::move(values), 0.95, RobustStats::RankRule::NearestRank);
+			p95Cached = RobustStats::Quantile(std::move(values), 0.95, RobustStats::RankRule::NearestRank);
+			p95Valid = true;
+			++quantileEvaluations;
+			return p95Cached;
 		}
 
 	private:
 		std::deque<std::pair<double, double>> samples;
+		mutable bool p95Valid = false;
+		mutable double p95Cached = 0.0;
+		mutable size_t quantileEvaluations = 0;
 	};
 
 	// A cost window that holds its last good p95 when it empties (a degraded level
@@ -842,6 +858,7 @@ namespace RenderAhead
 		}
 		bool Measured() const { return window.Count() >= minSamples && minSamples > 0; }
 		size_t Count() const { return window.Count(); }
+		size_t QuantileEvaluations() const { return window.QuantileEvaluations(); }
 		double P95() const { return window.P95(); }
 		// The window's p95 when measured, else the held value (0 = unknown).
 		double Current() const { return Measured() ? window.P95() : knownMs; }
