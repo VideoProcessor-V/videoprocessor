@@ -29,7 +29,8 @@ namespace VectorDemand
 		d.name = Name(c);
 		const Domain dom = DomainOf(c);
 		VpSkeleton::AddConsume(d, VpSkeleton::kP2VectorPair, 0);
-		if (dom == Domain::SourceField || dom == Domain::Output)
+		// S10J B-3 (doc 91:21, one motion source): CameraFit consumes P2 (via FlowOf ahead or the P2-derived optical-flow seed via SeedFieldOf), never P3.
+		if ((dom == Domain::SourceField || dom == Domain::Output) && c != Consumer::CameraFit)
 			VpSkeleton::AddConsume(d, VpSkeleton::kP3AnalysisField, 0);
 		// The output dither carries a frame's field into the next frame's first present.
 		d.holdsSpan = c == Consumer::SigmaDelta;

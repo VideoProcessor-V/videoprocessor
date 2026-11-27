@@ -692,7 +692,9 @@ inline Registry FirstProducts()
     d.push_back(p1);
 
     // P2: vector-engine pair (forward + backward + cost + global) on the 4x4 grid of half luma.
-    // Its CPU form (AcquireForm::Cpu) = the pair identity + the global (motion/estimation/P2PairRecord.h), served by the owner fill in P2CpuForm.h.
+    // Its CPU form (AcquireForm::Cpu) = the pair identity + the global (motion/estimation/P2PairRecord.h), served by the owner fill in P2CpuForm.h;
+    // S10J B-4: while the camera fit consumes the pair stream, MotionAheadProducer also retains one shared P1-derived 8-bit engine-luma
+    // plane per frame on MotionAhead::Flow (lumaFrom / lumaTo, shared across consecutive pairs) for R3 photometric refinement, declared below.
     ProductDecl p2 = Make(kP2VectorPair, "p2_vector_pair", "vector-engine pair", Backend::Ofa, 1, Tier::T0, content,
                           Bit(kSettingsMotion));
     AddInput(p2, kP1HalfLuma, 0);
@@ -700,7 +702,8 @@ inline Registry FirstProducts()
     // Per 8x8 source cell: two directions x (2 x int16 flow + cost byte). Declaration truth E3 (doc 97): the 8 px cell holds only without
     // search halvings; at 4K with dejudder_low_res the engine input is quarter size and a cell covers 16 source px
     // (MotionAheadProducer.cpp, DejudderPolicy.h), so this term over-states that case 4x (sizing unchanged, B3-Z Z-DECL note).
-    AddTerm(p2, 3, 10);
+    // S10J B-4: per-frame 8-bit engine-luma plane (1 B/px at half-res upper bound; 1/4-res at 4K lowRes) retained on Flow for camera R3.
+    AddTerm(p2, 3, 10); AddTerm(p2, 1, 1);
     p2.size.fixedBytes = 64;
     p2.spanMask = content;
     p2.variants = Variants::NonIdentical;   // render-time fallback is the medium preset
