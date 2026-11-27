@@ -984,7 +984,8 @@ namespace FastObjects
 					blob.radiusPx = static_cast<float>(rEst);
 					blob.streakLenPx = static_cast<float>(lEst);
 					blob.streakAngleRad = static_cast<float>(angle);
-					blob.flux = static_cast<float>(sumFluxY);
+					// Scale integrated flux by (scale/2)^2 to match areaHalfPx so flux & avgContrast stay pyramid-scale-invariant (M5-AUD-L3).
+					blob.flux = static_cast<float>(sumFluxY * areaToHalfScale);
 					if (lumaIntSnr >= growSigma)
 						blob.polarity = (sumFluxY >= 0.0) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
 					else
@@ -997,7 +998,7 @@ namespace FastObjects
 					{
 						blob.cbContrast = static_cast<float>(sumCb / static_cast<double>(area));
 						blob.crContrast = static_cast<float>(sumCr / static_cast<double>(area));
-						blob.chromaFlux = static_cast<float>(std::hypot(sumCb, sumCr));
+						blob.chromaFlux = static_cast<float>(std::hypot(sumCb, sumCr) * areaToHalfScale);
 						blob.chromaSigma = static_cast<float>(std::sqrt(0.5 * (baseDiffVarCb + baseDiffVarCr)));
 					}
 					blob.meanBgLuma = static_cast<float>(sumBg / static_cast<double>(area));

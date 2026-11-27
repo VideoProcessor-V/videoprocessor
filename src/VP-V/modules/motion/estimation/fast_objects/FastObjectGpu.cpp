@@ -3211,7 +3211,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 					blob.radiusPx = static_cast<float>(rEst);
 					blob.streakLenPx = static_cast<float>(lEst);
 					blob.streakAngleRad = static_cast<float>(0.5 * std::atan2(2.0 * mxy, diff));
-					blob.flux = static_cast<float>(sumFluxY);
+					// Scale integrated flux by (scale/2)^2 to match areaHalfPx (1:1 CPU parity, M5-AUD-L3).
+					blob.flux = static_cast<float>(sumFluxY * areaToHalfScale);
 					blob.polarity = (lumaIntSnr >= growSigma) ? ((sumFluxY >= 0.0) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1)) : static_cast<int8_t>(0);
 					blob.peakSnr = static_cast<float>(peakSnr);
 					blob.intSnr = static_cast<float>(intSnr);
@@ -3221,7 +3222,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 					{
 						blob.cbContrast = static_cast<float>(sumCb / static_cast<double>(area));
 						blob.crContrast = static_cast<float>(sumCr / static_cast<double>(area));
-						blob.chromaFlux = static_cast<float>(std::hypot(sumCb, sumCr));
+						blob.chromaFlux = static_cast<float>(std::hypot(sumCb, sumCr) * areaToHalfScale);
 						blob.chromaSigma = static_cast<float>(std::sqrt(0.5 * (baseDiffVarCb + baseDiffVarCr)));
 					}
 					blob.meanBgLuma = static_cast<float>(sumBg / static_cast<double>(area));
@@ -3346,6 +3347,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			uint32_t madNonZeroUsed = 0u;
 			bool madHadChroma = false;
 			bool madFadePrev = false;
+			double madFadeGainPrev = 1.0;
+			double madFadeOffPrev = 0.0;
+			double madSigmaQ = 0.0;
+			CameraModel::Rect madPic{};
 			bool madHasGuard = false;
 			int madW = 0;
 			int madH = 0;
@@ -3365,7 +3370,6 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		ComPtr<ID3D11ComputeShader> csResidualLumaTile;
 		ComPtr<ID3D11ComputeShader> csResidualChroma;
 		ComPtr<ID3D11ComputeShader> csResidualChromaTile;
-		ComPtr<ID3D11ComputeShader> csResidualLumaTile16;
 		ComPtr<ID3D11ComputeShader> csResidualChromaTile16;
 		ComPtr<ID3D11ComputeShader> csResidualChroma420Tile16;
 		ComPtr<ID3D11ComputeShader> csResidualDormant;
@@ -3409,8 +3413,15 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		float madScale = 2.0f;
 		bool madHasChroma = false;
 		bool madFadePrev = false;
+		double madFadeGainPrev = 1.0;
+		double madFadeOffPrev = 0.0;
+		double madSigmaQ = 0.0;
+		CameraModel::Rect madPic{};
 		bool madHasGuard = false;
 		uint64_t madLastFrameIndex = 0;
+		uint64_t madLastSubmittedFrameIndex = 0;
+		bool madHasSubmittedFrame = false;
+		uint32_t madLastActiveCells = 0u;
 		uint64_t madEpoch = 0;
 		uint32_t framesSinceMad = 0u;
 		uint32_t madReuseCount = 0u;
@@ -3422,6 +3433,12 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			madDiffVarY = madDiffVarCb = madDiffVarCr = 0.0f;
 			madNonZero = 0u;
 			madW = madH = madCw = madCh = 0;
+			madFadeGainPrev = 1.0;
+			madFadeOffPrev = 0.0;
+			madSigmaQ = 0.0;
+			madPic = CameraModel::Rect{};
+			madHasSubmittedFrame = false;
+			madLastActiveCells = 0u;
 			framesSinceMad = 0u;
 		}
 
@@ -3575,7 +3592,6 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			csResidualDormant.Reset();
 			csResidualChroma420Tile16.Reset();
 			csResidualChromaTile16.Reset();
-			csResidualLumaTile16.Reset();
 			csResidualChromaTile.Reset();
 			csResidualChroma.Reset();
 			csResidualLumaTile.Reset();
@@ -3707,12 +3723,6 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			{ "FAST_OBJ_TILE_FAST", "0" },
 			{ nullptr, nullptr }
 		};
-		const D3D_SHADER_MACRO macrosLumaTile16[] = {
-			{ "FAST_OBJ_HAS_CHROMA", "0" },
-			{ "FAST_OBJ_TILE16", "1" },
-			{ "FAST_OBJ_CHROMA_420", "0" },
-			{ nullptr, nullptr }
-		};
 		const D3D_SHADER_MACRO macrosChromaTile16[] = {
 			{ "FAST_OBJ_HAS_CHROMA", "1" },
 			{ "FAST_OBJ_TILE16", "1" },
@@ -3732,7 +3742,6 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			!compileKernel("CSResidualAndReduce", macrosLumaTile, impl_->csResidualLumaTile) ||
 			!compileKernel("CSResidualAndReduce", macrosChroma, impl_->csResidualChroma) ||
 			!compileKernel("CSResidualAndReduce", macrosChromaTile, impl_->csResidualChromaTile) ||
-			!compileKernel("CSResidualTile16", macrosLumaTile16, impl_->csResidualLumaTile16) ||
 			!compileKernel("CSResidualTile16", macrosChromaTile16, impl_->csResidualChromaTile16) ||
 			!compileKernel("CSResidualTile16", macrosChroma420Tile16, impl_->csResidualChroma420Tile16) ||
 			!compileKernel("CSResidualAndReduce", macrosDormant, impl_->csResidualDormant) ||
@@ -4030,17 +4039,26 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		const bool wantMadChroma = (hasChroma && !hasGrain && in.uniformChromaGrainSigma < 0.0 && in.uniformGrainSigma < 0.0);
 
 		// M5-A steady-frame MAD elision (Rule 4 visible): elides CSComputeMadAndClear on steady non-cut frames
-		// when opted in via cfg.enableSteadyMadReuse || in.allowSteadyMadReuse, refreshing every kWindowAheadMax frames.
+		// when opted in via cfg.enableSteadyMadReuse || in.allowSteadyMadReuse, refreshing every kWindowAheadMax frames
+		// (or immediately on any dim/fade/quant/pic/monotonicity change [M5-AUD-L1] or active-cell spike [M6-1]).
 		const bool allowSteadyReuse = (cfg.enableSteadyMadReuse || in.allowSteadyMadReuse);
+		const bool sameFadeRamp = (!in.fadePrev) ||
+			(impl_->madFadeGainPrev == in.fadeGainPrev && impl_->madFadeOffPrev == in.fadeOffsetPrev);
+		const bool samePic = (impl_->madPic.left == pic.left && impl_->madPic.top == pic.top &&
+			impl_->madPic.right == pic.right && impl_->madPic.bottom == pic.bottom);
+		const bool monotonicSubmit = !impl_->madHasSubmittedFrame || (frameIndex > impl_->madLastSubmittedFrameIndex);
 		const bool reuseSteadyMad = wantMadLuma && allowSteadyReuse && impl_->madWarm &&
 			impl_->madW == in.width && impl_->madH == in.height &&
 			impl_->madCw == chromaW && impl_->madCh == chromaH &&
 			impl_->madHasChroma == wantMadChroma &&
-			impl_->madFadePrev == in.fadePrev &&
+			impl_->madFadePrev == in.fadePrev && sameFadeRamp &&
 			impl_->madHasGuard == hasGuard &&
 			impl_->madBitDepth == cfg.lumaBitDepth &&
+			impl_->madSigmaQ == sigmaQ &&
 			impl_->madScale == in.sourceScale &&
+			samePic &&
 			frameIndex > impl_->madLastFrameIndex &&
+			monotonicSubmit &&
 			impl_->framesSinceMad < static_cast<uint32_t>(kWindowAheadMax);
 		const bool needMadLuma = wantMadLuma && !reuseSteadyMad;
 		const bool needMadChroma = wantMadChroma && !reuseSteadyMad;
@@ -4271,9 +4289,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		UINT groupsY1 = (effH + 7u) / 8u;
 		if (useTile16)
 		{
-			pass1Cs = hasChroma
-				? (exactHalfChroma420 ? impl_->csResidualChroma420Tile16.Get() : impl_->csResidualChromaTile16.Get())
-				: impl_->csResidualLumaTile16.Get();
+			pass1Cs = exactHalfChroma420 ? impl_->csResidualChroma420Tile16.Get() : impl_->csResidualChromaTile16.Get();
 			groupsY1 = (effH + 15u) / 16u;
 		}
 		else if (in.dormantCoarseMode)
@@ -4325,6 +4341,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		slot.madNonZeroUsed = reuseSteadyMad ? impl_->madNonZero : 0u;
 		slot.madHadChroma = needMadChroma;
 		slot.madFadePrev = in.fadePrev;
+		slot.madFadeGainPrev = in.fadeGainPrev;
+		slot.madFadeOffPrev = in.fadeOffsetPrev;
+		slot.madSigmaQ = sigmaQ;
+		slot.madPic = pic;
 		slot.madHasGuard = hasGuard;
 		slot.madW = in.width;
 		slot.madH = in.height;
@@ -4335,6 +4355,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		slot.noiseSigmaEst = static_cast<float>(std::sqrt(baseDiffVarLuma));
 		slot.noiseSigmaCbEst = static_cast<float>(std::sqrt(baseDiffVarCb));
 		slot.noiseSigmaCrEst = static_cast<float>(std::sqrt(baseDiffVarCr));
+		if (wantMadLuma)
+		{
+			impl_->madLastSubmittedFrameIndex = frameIndex;
+			impl_->madHasSubmittedFrame = true;
+		}
 
 		impl_->writeHead = (impl_->writeHead + 1) % kStagingRingSlots;
 		++impl_->pending;
@@ -4406,18 +4431,25 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 
 		// Update steady-frame MAD cache when a fresh same-epoch GPU MAD readback completes
 		// (never cache quant fallback, and never let pre-cut in-flight slots resurrect stale MAD; M5-AUD-H1).
+		const bool willOverflow = (totalActive > slot.maxActiveCells) || (totalActive > slot.submittedCompactCap);
 		if (slot.madWasComputed && slot.madEpoch == impl_->madEpoch)
 		{
 			if (!out.madFellBackToQuant && dvY > 0.0f)
 			{
+				const bool sameFadeRamp = (!slot.madFadePrev) ||
+					(impl_->madFadeGainPrev == slot.madFadeGainPrev && impl_->madFadeOffPrev == slot.madFadeOffPrev);
+				const bool samePic = (impl_->madPic.left == slot.madPic.left && impl_->madPic.top == slot.madPic.top &&
+					impl_->madPic.right == slot.madPic.right && impl_->madPic.bottom == slot.madPic.bottom);
 				const bool sameStream = impl_->madWarm &&
 					impl_->madW == slot.madW && impl_->madH == slot.madH &&
 					impl_->madCw == slot.madCw && impl_->madCh == slot.madCh &&
 					impl_->madHasChroma == slot.madHadChroma &&
-					impl_->madFadePrev == slot.madFadePrev &&
+					impl_->madFadePrev == slot.madFadePrev && sameFadeRamp &&
 					impl_->madHasGuard == slot.madHasGuard &&
 					impl_->madBitDepth == slot.madBitDepth &&
-					impl_->madScale == slot.madScale;
+					impl_->madSigmaQ == slot.madSigmaQ &&
+					impl_->madScale == slot.madScale &&
+					samePic;
 				auto blendStationaryVar = [](float oldVar, float newVar) -> float
 				{
 					// Gate 1/2 EMA smoothing to stationary variance ratios [0.25x, 4.0x] ([0.5x, 2.0x] sigma);
@@ -4445,10 +4477,15 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 				impl_->madCh = slot.madCh;
 				impl_->madHasChroma = slot.madHadChroma;
 				impl_->madFadePrev = slot.madFadePrev;
+				impl_->madFadeGainPrev = slot.madFadeGainPrev;
+				impl_->madFadeOffPrev = slot.madFadeOffPrev;
+				impl_->madSigmaQ = slot.madSigmaQ;
+				impl_->madPic = slot.madPic;
 				impl_->madHasGuard = slot.madHasGuard;
 				impl_->madBitDepth = slot.madBitDepth;
 				impl_->madScale = slot.madScale;
 				impl_->madLastFrameIndex = slot.frameIndex;
+				impl_->madLastActiveCells = totalActive;
 				impl_->madWarm = true;
 			}
 			else
@@ -4458,7 +4495,21 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		}
 		else if (slot.madReused && slot.madEpoch == impl_->madEpoch)
 		{
-			impl_->madLastFrameIndex = slot.frameIndex;
+			// M6-1: Auto-invalidate cached MAD immediately on overflow OR >2x active-cell spike above
+			// the derived 2 * kCellSizeHalfPx (8-cell) quiet-noise floor so exposure/AGC shifts recover
+			// on the very next frame (and rising ramps refresh before overflowing!).
+			constexpr uint32_t kMinSpikeCells = 2u * static_cast<uint32_t>(kCellSizeHalfPx);
+			const bool activeSpike = willOverflow ||
+				(totalActive > kMinSpikeCells && totalActive > 2u * impl_->madLastActiveCells);
+			if (activeSpike)
+			{
+				impl_->ResetMadState();
+			}
+			else
+			{
+				impl_->madLastActiveCells = totalActive;
+				impl_->madLastFrameIndex = slot.frameIndex;
+			}
 		}
 
 		if (totalActive > slot.maxActiveCells)

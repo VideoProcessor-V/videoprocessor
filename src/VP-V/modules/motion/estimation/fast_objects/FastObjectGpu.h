@@ -94,8 +94,11 @@ namespace FastObjects
 		float sourceScale = 2.0f;
 
 		// Optional native chroma triplet SRVs (zero-copy: R8_UNORM / R16_UNORM / R16_FLOAT / R32_FLOAT).
-		// Leave chromaWidth/chromaHeight == 0 when chroma matches luma width x height, OR set width/2 x height/2
-		// for native 4:2:0 half-of-luma subsampled chroma (4x less chroma bandwidth & ALU).
+		// Leave chromaWidth/chromaHeight == 0 when chroma matches the working luma plane (width x height) — e.g.
+		// decoded 4:2:0 (NV12/P010/yuv420p) chroma is natively W/2 x H/2, which is already 1:1 with P1 half-res luma
+		// and must NOT be double-downsampled. Set chromaWidth = width/2, chromaHeight = height/2 strictly when
+		// the supplied chroma plane is truly half of the working luma plane (e.g. full-res scale=1 luma with
+		// native 4:2:0 chroma, or quarter-res Q4 luma with matching 1/8-res chroma).
 		ID3D11ShaderResourceView* cbPrevSrv = nullptr;
 		ID3D11ShaderResourceView* cbCurSrv = nullptr;
 		ID3D11ShaderResourceView* cbNextSrv = nullptr;

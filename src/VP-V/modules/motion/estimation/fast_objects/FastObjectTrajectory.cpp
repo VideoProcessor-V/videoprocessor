@@ -1733,14 +1733,18 @@ namespace FastObjects
 						continue;
 				}
 
-				// Unconfirmed birth 2.5D geometric size consistency (Rule 1: elementary 2x perspective factor bound;
-				// prevents speck-to-limb birth pairings while preserving fast approaching 2.5D balls).
+				// Unconfirmed birth 2.5D geometric size consistency (Rule 1: elementary 2x perspective factor bound
+				// plus exact Nyquist 0.5-half-res-pixel (+1.0 source px = 1 half-res pixel diameter) contour
+				// quantization slack so sub-3px balls with 1-sample motion-blur/threshold jitter pair cleanly
+				// while speck-to-limb clutter jumps (e.g. 2.4 -> 6.1 px, 6.4x area) remain rejected; M6-2).
 				if (!trk.confirmed && trk.historyCount < 3)
 				{
+					constexpr double kRadiusQuantSlackPx = 1.0; // Half of one half-res working pixel pitch (sourceScale / 2)
 					const double rPrevEff = std::fmax(1.0, trk.emaRadiusPx);
 					const double rObsEff = std::fmax(1.0, static_cast<double>(b.radiusPx));
-					const double rRatio = (rPrevEff >= rObsEff) ? (rPrevEff / rObsEff) : (rObsEff / rPrevEff);
-					if (rRatio > 2.0)
+					const double rMin = std::fmin(rPrevEff, rObsEff);
+					const double rMax = std::fmax(rPrevEff, rObsEff);
+					if (rMax > 2.0 * rMin + kRadiusQuantSlackPx)
 						continue;
 				}
 
