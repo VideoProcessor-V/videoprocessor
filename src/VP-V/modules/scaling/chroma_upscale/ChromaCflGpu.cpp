@@ -3,12 +3,14 @@
 //
 // scaling.chroma_upscale GPU passes (ChromaCflGpu.h). Mirrors ChromaUpscale::Upsample (ChromaCfl.h) pass by pass; the model's
 // steps are named in the comments (A grain guard, B luma at the sites, C regression, D upsample, E bars).
-// SA7: with Params::arena the chroma-grid temporaries (lo, ab, rho, lohi, avg) and the own splits' intermediates are
-// arena temporaries (one scope per Apply, opened after the own splits, whose scope is their own).
+// SA7: with Params::arena the chroma-grid temporaries (lo, ab, rho, lohi, avg) are arena temporaries (one scope per Apply,
+// opened strictly after kP10GrainSplit / kP10cGrainSplitChroma memo acquires so arena scopes never nest).
 #include <pch.h>
 
+#include <VP-V/core/Products.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 
 #include <algorithm>
@@ -27,12 +29,6 @@ namespace ChromaUpscale
 			// Compute workgroup edge (16 x 16 invocations) and Catmull-Rom 4-tap footprint (taps floor(u)-1 .. floor(u)+2).
 			constexpr int kWg = 16;
 			constexpr int kCrTaps = 4;
-
-			// A bit-exact copy of a rectangle of a plane (so every pass treats the picture's border as the plane edge).
-			const char* const CROP_BODY = R"GLSL(
-ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-if (p.x < cfl_crop_size.x && p.y < cfl_crop_size.y) imageStore(crop_out, p, texelFetch(src, p + cfl_crop_org, 0));
-)GLSL";
 
 			// B: luma at the chroma sites (separable tent, rows inner then columns); A: the clean chroma.
 			// GEM-074: chroma grain (raw - cc) is computed inline in UP_BODY instead of writing/storing an intermediate gc texture.
@@ -360,8 +356,6 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 
 		struct CflModule::Impl
 		{
-			GrainSplit::Gpu::Splitter splitL, splitB, splitR;
-			pl_tex cropL = nullptr, cropB = nullptr, cropR = nullptr;
 			pl_tex lo = nullptr, ab = nullptr, rho = nullptr, lohi = nullptr, avg = nullptr, out = nullptr;
 		};
 
@@ -372,10 +366,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			if (m_impl && gpu)
 			{
 				Impl& m = *m_impl;
-				m.splitL.Release(gpu);
-				m.splitB.Release(gpu);
-				m.splitR.Release(gpu);
-				for (pl_tex* t : { &m.cropL, &m.cropB, &m.cropR, &m.lo, &m.ab, &m.rho, &m.lohi, &m.avg, &m.out })
+				for (pl_tex* t : { &m.lo, &m.ab, &m.rho, &m.lohi, &m.avg, &m.out })
 					if (*t) pl_tex_destroy(gpu, t);
 			}
 			delete m_impl;
@@ -386,16 +377,11 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 		{
 			const uint64_t px = static_cast<uint64_t>(W) * static_cast<uint64_t>(H);
 			const uint64_t cpx = static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch);
-			const uint64_t nbL = static_cast<uint64_t>((W + 15) / 16) * static_cast<uint64_t>((H + 15) / 16);
-			const uint64_t nbC = static_cast<uint64_t>((cw + 15) / 16) * static_cast<uint64_t>((ch + 15) / 16);
-			uint64_t b = 0;
-			b += px * (2 + 32 + 4);                       // luma crop (16-bit), luma split (rows/split + bands, rgba32f), output (rg16)
-			b += nbL * 32;                                // luma split block grids (2 x rgba32f)
-			b += cpx * (4 + 2 * 32);                      // chroma crop (rg16), two chroma splits
-			b += nbC * 2 * 32;                            // chroma split block grids
-			b += cpx * (16 + 16 + 8 + 16 + 16);           // lo, ab, rho, lohi, avg (GEM-074: gc removed -> -8 B/cpx)
-			// SA7 + GEM-074: lo..avg (72 B per chroma pixel) and the splits' bands (16 per luma pixel, 2 x 16 per chroma pixel) are the arena's.
-			if (tempsInArena) b -= 16 * px + 104 * cpx;
+			uint64_t b = px * 4;                          // output (rg16)
+			// SA7 + GEM-074 + G7: lo..avg (72 B per chroma pixel) move into the scratch arena when tempsInArena;
+			// grain splits are owned by the shared P10/P10c product / memo owner.
+			if (!tempsInArena)
+				b += cpx * (16 + 16 + 8 + 16 + 16);       // lo, ab, rho, lohi, avg
 			return b;
 		}
 
@@ -427,30 +413,15 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 		std::vector<VpSkeleton::ArenaRequest> CflModule::ArenaRequests(pl_gpu gpu, int rw, int rh, int pcw, int pch, double lumaLines,
 			double chromaLines, bool ownSplit)
 		{
+			(void)lumaLines;
+			(void)chromaLines;
+			(void)ownSplit;
 			std::vector<VpSkeleton::ArenaRequest> r;
 			VpSkeleton::TexFormat t4{}, t2{};
 			if (!gpu || rw < 1 || rh < 1 || pcw < 1 || pch < 1 ||
 				!VpSkeleton::PlTexBackend::FormatOf(VpvGpu::FloatFormat(gpu, 4), &t4) || !VpSkeleton::PlTexBackend::FormatOf(VpvGpu::FloatFormat(gpu, 2), &t2))
 				return r;
 			r = GridRequests(t4, t2, pcw, pch);
-			if (ownSplit)
-			{
-				// The three splits run one after the other, each in its own scope: one request per distinct shape is enough.
-				std::vector<VpSkeleton::ArenaRequest> splits = GrainSplit::Gpu::Splitter::ArenaRequests(gpu, rw, rh, BlockPx(lumaLines), GrainSplit::Storage::Full);
-				const std::vector<VpSkeleton::ArenaRequest> chroma = GrainSplit::Gpu::Splitter::ArenaRequests(gpu, pcw, pch, BlockPx(chromaLines), GrainSplit::Storage::Full);
-				splits.insert(splits.end(), chroma.begin(), chroma.end());
-				for (const VpSkeleton::ArenaRequest& s : splits)
-				{
-					bool merged = false;
-					for (VpSkeleton::ArenaRequest& have : r)
-						if (have.scope == s.scope && have.shape == s.shape && std::string(have.owner) == std::string(s.owner))
-						{
-							have.count = (std::max)(have.count, s.count);
-							merged = true;
-						}
-					if (!merged) r.push_back(s);
-				}
-			}
 			return r;
 		}
 
@@ -459,6 +430,8 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			using namespace VpvGpu;
 			m_error.clear();
 			m_scratchShort = false;
+			m_acquireCause = VpSkeleton::AcquireCause::None;
+			m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
 			if (params.settings.mode == Mode::Off)
 			{
 				m_status = "off";
@@ -527,7 +500,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			const pl_fmt f4 = FloatFormat(gpu, 4), f2 = FloatFormat(gpu, 2), outFmt = StorableLike(gpu, cbTex->params.format, 2);
 			if (!f4 || !f2) return fail("no float storage texture");
 			if (!outFmt) return fail("no 16-bit two-component output format");
-			const bool useArena = params.arena != nullptr;   // SA7 + GEM-074: lo, ab, rho, lohi, avg and the own splits' intermediates
+			const bool useArena = params.arena != nullptr;   // SA7 + GEM-074: lo, ab, rho, lohi, avg
 			if (!(useArena || (Ensure(gpu, m.lo, pcw, pch, f4) && Ensure(gpu, m.ab, pcw, pch, f4) &&
 				Ensure(gpu, m.rho, pcw, pch, f2) && Ensure(gpu, m.lohi, pcw, pch, f4) && Ensure(gpu, m.avg, pcw, pch, f4))) ||
 				!Ensure(gpu, m.out, W, H, outFmt, true))
@@ -536,7 +509,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				for (pl_tex* t : { &m.lo, &m.ab, &m.rho, &m.lohi, &m.avg })   // the private temporaries of the non-arena path: free them
 					if (*t) pl_tex_destroy(gpu, t);
 
-			// --- A: the grain guard (the shared grain split, three planes) ---
+			// --- A: the grain guard (shared P10 / P10c product or memo variant; strictly BEFORE ArenaScopeGuard) ---
 			const double cuL = CodeUnit(luma, source.repr.bits, params.colorDepth);
 			const double cuC = CodeUnit(cbTex, source.repr.bits, params.colorDepth);
 			// The output carries the frame's one repr: write chroma in the input chroma's units (as the input would decode).
@@ -545,88 +518,79 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			const double cuOut = cuC;
 			const double lines = params.lumaLines > 0.0 ? params.lumaLines : static_cast<double>(H);
 			const double linesC = lines / fy;
-			// The shared grain.split products when they fit (one producer, many readers), else this module's own (visible).
+			// Shared grain.split products when they fit (one producer, many readers), else the skeleton memo's variant
+			// (kP10GrainSplit / kP10cGrainSplitChroma). Pins remain alive across Apply; zero private Splitter fallback.
 			const GrainSplit::Gpu::Frame* gL = nullptr;
 			const GrainSplit::Gpu::Frame* gB = nullptr;
 			const GrainSplit::Gpu::Frame* gR = nullptr;
-			bool ownSplit = false, misfit = false;
-			bool usedCropL = false, usedCropB = false, usedCropR = false;
+			VpSkeleton::AcquireResult pinL, pinB, pinR;
 			m_grainStatus = GrainSplit::GrainStatus::Ring;   // recomputed every frame: a fitting product is read again at once
 			if (guard)
 			{
-				// Active-picture crop into a plane's own format, lazily dispatched ONLY when an own-split fallback runs on a cropped plane.
-				auto crop = [&](pl_tex src, pl_tex& dst, int x0, int y0, int w, int h, const char* what) -> bool {
-					if (!(src->params.format->caps & PL_FMT_CAP_STORABLE))
-					{
-						fail(std::string("the ") + what + " format is not storable (active-picture crop)");
-						return false;
-					}
-					if (!Ensure(gpu, dst, w, h, src->params.format))
-					{
-						fail(std::string("no texture for the ") + what + " crop");
-						return false;
-					}
-					const int cropSize[2] = { w, h };
-					const int cropOrg[2] = { x0, y0 };
-					const pl_shader_desc cd[2] = { Sampled("src", src), Storage("crop_out", dst) };
-					const pl_shader_var cv[2] = {
-						{ pl_var_ivec2("cfl_crop_size"), cropSize, true },
-						{ pl_var_ivec2("cfl_crop_org"), cropOrg, true } };
-					if (!Pass(dispatch, "VideoProcessor chroma upscale: crop", "", CROP_BODY, cd, 2, cv, 2, Groups(w), Groups(h), 0))
-					{
-						fail(std::string(what) + " crop pass failed");
-						return false;
-					}
-					return true;
+				auto mergeGrainStatus = [&](GrainSplit::GrainStatus s) {
+					if (m_grainStatus == GrainSplit::GrainStatus::Ring || s == GrainSplit::GrainStatus::Shed ||
+						(s == GrainSplit::GrainStatus::Stale && m_grainStatus != GrainSplit::GrainStatus::Shed) ||
+						(s == GrainSplit::GrainStatus::WrongSize && m_grainStatus == GrainSplit::GrainStatus::Missing))
+						m_grainStatus = s;
 				};
-				bool stale = false, shedNow = false;
-				auto pick = [&](const GrainSplit::Gpu::Frame* shared, GrainSplit::Gpu::Splitter& own, pl_tex srcTex, pl_tex& cropDst,
-					bool& usedCrop, bool isWhole, int x0, int y0, int tw, int th, const char* what, int comp, double cu, double ln,
-					bool isChroma, const GrainSplit::Gpu::Frame*& outF) -> bool {
-					const GrainSplit::Gpu::FitResult fit = GrainSplit::Gpu::CheckFit(shared, tw, th, BlockPx(ln), Scale(ln), cu, comp,
-						params.grainSeq);
+				auto pick = [&](const GrainSplit::Gpu::Frame* shared, bool isWhole, int tw, int th,
+					int comp, double cu, double ln, VpSkeleton::ProductId productId, int chromaPlane,
+					VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& outF) -> bool {
+					const double sc = Scale(ln);
+					const int B = BlockPx(ln);
+					const GrainSplit::Gpu::FitResult fit = GrainSplit::Gpu::CheckFit(shared, tw, th, B, sc, cu, comp, params.grainSeq);
 					if (fit == GrainSplit::Gpu::FitResult::Fits && !params.grainShed) { outF = shared; return true; }
-					ownSplit = true;
-					if (params.grainShed) shedNow = true;
-					if (shared && !params.grainShed) misfit = true;
-					if (fit == GrainSplit::Gpu::FitResult::Stale) stale = true;
-					m_grainStatus = shedNow ? GrainSplit::GrainStatus::Shed : stale ? GrainSplit::GrainStatus::Stale : (misfit ? GrainSplit::GrainStatus::WrongSize : GrainSplit::GrainStatus::Missing);
-					pl_tex tex = srcTex;
+					const GrainSplit::GrainStatus planeStatus = params.grainShed ? GrainSplit::GrainStatus::Shed :
+						(fit == GrainSplit::Gpu::FitResult::Stale ? GrainSplit::GrainStatus::Stale :
+						(fit == GrainSplit::Gpu::FitResult::WrongSize ? GrainSplit::GrainStatus::WrongSize : GrainSplit::GrainStatus::Missing));
+					mergeGrainStatus(planeStatus);
+					if (!params.memo)
+					{
+						m_acquireCause = VpSkeleton::AcquireCause::NoOwnerFill;
+						m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
+						return fail("grain split unavailable: no skeleton memo");
+					}
 					if (!isWhole)
 					{
-						if (!usedCrop)
-						{
-							if (!crop(srcTex, cropDst, x0, y0, tw, th, what)) return false;
-							usedCrop = true;
-						}
-						tex = cropDst;
+						// The variant key has no crop axis on this base: refuse visibly (never run a private split).
+						m_acquireCause = VpSkeleton::AcquireCause::VariantUndeclared;
+						m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
+						return fail("grain split unavailable: variant not served by the owner (active-picture crop; no fitting shared product)");
 					}
-					// W23-NEON-H5: pass actual colorDepth into GrainSplit::Params and isChroma for Cb/Cr fallback splits.
-					GrainSplit::Params gp;
-					gp.sourceBits = (params.colorDepth >= 8 && params.colorDepth <= 16) ? params.colorDepth : 10;
-					GrainSplit::Gpu::Options splitOptions;
-					splitOptions.arena = params.arena;
-					splitOptions.isChroma = isChroma;
-					const bool splitOk = own.Compute(gpu, dispatch, tex, comp, cu, Scale(ln), BlockPx(ln), gp, splitOptions);
-					if (!splitOk)
+					if (!GrainSplit::Gpu::ScaleRepresentable(sc))
 					{
-						if (own.ScratchShort()) m_scratchShort = true;
-						return fail(own.LastError());
+						m_acquireCause = VpSkeleton::AcquireCause::VariantUndeclared;
+						m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
+						return fail("grain split unavailable: variant not served by the owner (Scale not a whole number of eighths)");
 					}
-					outF = &own.Out();
+					const VpSkeleton::VariantKey vk = (chromaPlane == 0)
+						? GrainSplit::Gpu::VariantFor(tw, th, sc, params.colorDepth)
+						: GrainSplit::Gpu::ChromaVariantFor(chromaPlane, tw, th, sc, params.colorDepth);
+					pin = params.memo->Acquire(productId, params.seq, VpSkeleton::AcquireForm::Gpu, vk);
+					m_acquireCause = pin.cause;
+					m_acquireStatus = pin.status;
+					if (!pin.Ok())
+						return fail(std::string("grain split unavailable: ") + VpSkeleton::Token(pin.cause));
+					const GrainSplit::Gpu::Frame* split = GrainSplit::Gpu::FrameOf(pin);
+					const GrainSplit::Gpu::FitResult postFit = GrainSplit::Gpu::CheckFit(split, tw, th, B, sc, cu, comp, params.seq);
+					if (postFit != GrainSplit::Gpu::FitResult::Fits)
+					{
+						m_acquireCause = VpSkeleton::AcquireCause::OwnerDeclined;
+						m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
+						mergeGrainStatus(postFit == GrainSplit::Gpu::FitResult::Stale ? GrainSplit::GrainStatus::Stale : GrainSplit::GrainStatus::WrongSize);
+						return fail("grain split unavailable: the memo variant does not fit this plane");
+					}
+					outF = split;
 					return true;
 				};
 				using RegionEvidence::GrainPlane;
-				if (!pick(params.grain.Gpu(GrainPlane::Luma), m.splitL, luma, m.cropL, usedCropL, whole, r.left, r.top, rw, rh, "luma", 0, cuL, lines, false, gL)) return false;
-				if (!pick(params.grain.Gpu(GrainPlane::Cb), m.splitB, cbTex, m.cropB, usedCropB, chromaWhole, cRect.x0, cRect.y0, pcw, pch, "chroma", cbComp, cuC, linesC, true, gB)) return false;
-				if (!pick(params.grain.Gpu(GrainPlane::Cr), m.splitR, crTex, sameTex ? m.cropB : m.cropR, sameTex ? usedCropB : usedCropR, chromaWhole, cRect.x0, cRect.y0, pcw, pch, "chroma", crComp, cuC, linesC, true, gR)) return false;
+				if (!pick(params.grain.Gpu(GrainPlane::Luma), whole, rw, rh, 0, cuL, lines, VpSkeleton::kP10GrainSplit, 0, pinL, gL)) return false;
+				if (!pick(params.grain.Gpu(GrainPlane::Cb), chromaWhole, pcw, pch, cbComp, cuC, linesC, VpSkeleton::kP10cGrainSplitChroma, 1, pinB, gB)) return false;
+				if (!pick(params.grain.Gpu(GrainPlane::Cr), chromaWhole, pcw, pch, crComp, cuC, linesC, VpSkeleton::kP10cGrainSplitChroma, 2, pinR, gR)) return false;
 			}
-			if (!usedCropL && m.cropL) pl_tex_destroy(gpu, &m.cropL);
-			if (!usedCropB && m.cropB) pl_tex_destroy(gpu, &m.cropB);
-			if (!usedCropR && m.cropR) pl_tex_destroy(gpu, &m.cropR);
 
 			// --- The per-frame temporaries: the arena's (SA7) or this module's own ---
-			// One scope for the rest of the Apply, opened only now: the own splits' scope above is closed, so they never nest.
+			// One scope for the rest of the Apply, opened strictly AFTER the memo acquires above (H-SCOPE: never nest scopes).
 			ArenaScopeGuard arenaScope(params.arena, kArenaScope);
 			pl_tex loTex = m.lo, abTex = m.ab, rhoTex = m.rho, lohiTex = m.lohi, avgTex = m.avg;
 			if (useArena)
@@ -826,7 +790,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			}
 			frame.num_planes = outIdx;
 			result = frame;
-			m_status = !ownSplit ? "ok" : (misfit ? "ok; own grain split (the shared product does not fit)" : "ok; own grain split");
+			m_status = "ok";
 			return true;
 		}
 	}

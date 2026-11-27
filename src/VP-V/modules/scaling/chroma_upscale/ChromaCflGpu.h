@@ -11,24 +11,25 @@
 // shifts, so libplacebo must not (and will not) upsample again.
 //
 // Passes (all compute, nothing read back, no atomics, no barriers):
-//   CROP    luma rect, chroma rect(s) into own textures, bit-exact (only when the active picture is not the whole plane)
-//   SPLIT   repair.grain_split x3 (luma, Cb, Cr)           (GrainSplitGpu)
+//   GRAIN   shared repair.grain_split (kP10GrainSplit luma, kP10cGrainSplitChroma Cb/Cr) via Params::grain or Params::memo
 //   LO      chroma grid: tent luma at the sites; clean chroma                        -> rgba32f (Ylo, CcB, CcR)
 //   STATS   chroma grid: regression, rho2, neighbour range                            -> rgba32f (aB, bB, aR, bR), rg32f, rgba32f
-//   AVG     chroma grid: box average of a and b                                      -> rgba32f
+//   AVG     chroma grid: guided-filter average of a and b                             -> rgba32f
 //   UP      every luma pixel: Catmull-Rom + CfL (picture) / bar-side Catmull-Rom (bars) -> the output texture
 //
 // Off: the output is the source frame itself and no pass runs. On any failure Apply returns false with LastError and the
 // output untouched: the caller renders the original frame and shows "Chroma upscale: libplacebo (<reason>)".
 //
 // Memory (SA7): every texture between the passes is a per-frame temporary (the module keeps no state from frame to frame
-// but its output). With Params::arena the five chroma-grid temporaries (lo, ab, rho, lohi, avg) and the own grain
-// splits' intermediates come from the shared scratch arena (null = private textures, byte-identical to before). An arena
-// shortage is never silent: Apply fails for that frame (ScratchShort(), "scratch memory short (...)"), the caller shows the
-// libplacebo fallback line, and the arena's FrameDecision() is the catalog entry "scratch_arena"; the next frame retries.
+// but its output). With Params::arena the five chroma-grid temporaries (lo, ab, rho, lohi, avg) come from the shared
+// scratch arena (null = private textures, byte-identical to before). Grain splits are acquired from the shared product or
+// skeleton memo BEFORE opening kArenaScope (H-SCOPE invariant: arena scopes never nest). An arena shortage is never silent:
+// Apply fails for that frame (ScratchShort(), "scratch memory short (...)"), the caller shows the libplacebo fallback line,
+// and the arena's FrameDecision() is the catalog entry "scratch_arena"; the next frame retries.
 #pragma once
 
 #include <VP-V/core/ScratchArena.h>
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCfl.h>
@@ -47,7 +48,7 @@ namespace ChromaUpscale
 	namespace Gpu
 	{
 		// Scratch-arena scope of one Apply (one render stage = one scope; GpuAllocator.h) and the owner name its temporaries
-		// are requested under. The own grain splits open their own scope (GrainSplit::Gpu::kArenaScope) BEFORE this one.
+		// are requested under. Memo acquires for kP10GrainSplit / kP10cGrainSplitChroma run strictly BEFORE opening this scope.
 		constexpr uint16_t kArenaScope = 0x0501;
 		constexpr const char* kArenaOwner = "chroma_cfl";
 
@@ -59,17 +60,21 @@ namespace ChromaUpscale
 			ActiveRect active;             // the active picture in luma pixels (empty = whole plane); bars get the plain upsample
 			CflParams cfl;
 			// The shared grain.split products (one producer, many readers): luma and the two chroma planes, each on its own
-			// active-picture crop with the module's scale and block. Null or not fitting: the module computes its own (status).
+			// active-picture crop with the module's scale and block. Absent or not fitting: the module acquires its variant from
+			// Params::memo (kP10GrainSplit / kP10cGrainSplitChroma); it never computes a private split.
 			// Read through the product's one API (RegionEvidence::GrainView: GPU form per plane, Luma / Cb / Cr).
 			RegionEvidence::GrainView grain;
 			// The source frame the shared product must be for (GrainSplit::Gpu::Frame::seq); kAnySeq = not checked. A
-			// product of another frame or of another unit version is STALE: visible fallback, recovery on the next fit.
+			// product of another frame or of another unit version is STALE: visible fallback to the memo variant, recovery on the next fit.
 			uint64_t grainSeq = GrainSplit::Gpu::kAnySeq;
-			// The governor dropped the shared product (GrainNode::Shed()): the module uses its own split and says so (Shed).
+			// The governor dropped the shared product (GrainNode::Shed()): the module asks the memo (whose regulator decides) and says so (Shed).
 			bool grainShed = false;
+			// The skeleton memo (render thread) and frame sequence for kP10GrainSplit / kP10cGrainSplitChroma variant acquisition
+			// when Params::grain does not fit. Null memo with a non-fitting shared product refuses the frame visibly (zero private fallback).
+			VpSkeleton::SkeletonMemo* memo = nullptr;
+			uint64_t seq = 0;
 			// SA7: the render thread's scratch arena (the owner thread; BeginFrame per frame is the host's). Non-null: the chroma-grid
-			// temporaries and the own splits' intermediates come from it (the module destroys its private copies). Null: private
-			// textures, exactly as before.
+			// temporaries come from it (the module destroys its private copies). Null: private textures, byte-identical.
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr;
 		};
 
@@ -92,33 +97,34 @@ namespace ChromaUpscale
 			const std::string& Status() const { return m_status; }
 			// Where the grain splits of the last frame came from (recomputed every frame, so the module returns to the shared
 			// products the first frame they fit again): Ring = all three planes read the shared products; Missing = at least one
-			// plane had no product (absent / invalid view) and none was misfit; WrongSize = a product exists but does not fit
-			// its plane (size, block, scale, code unit, component). A plane that does not fit uses its own split. Shed is the
-			// node's (never set here). Off / grain guard off: Ring (nothing read, nothing to show).
+			// plane had no shared product (absent / invalid view) and none was misfit; WrongSize = a shared product exists but
+			// does not fit its plane (size, block, scale, code unit, component); Stale = another frame/unit version; Shed = the
+			// governor dropped it. Any non-Ring plane is acquired from Params::memo (or refused visibly). Off / grain guard off: Ring.
 			GrainSplit::GrainStatus LastGrainStatus() const { return m_grainStatus; }
-			// The visible fallback ("grain split (chroma-from-luma)"): engaged while any plane runs its own grain split.
+			// The memo's answer for the last frame that needed a variant (None = shared products fit or nothing was asked).
+			VpSkeleton::AcquireCause LastAcquireCause() const { return m_acquireCause; }
+			VpSkeleton::AcquireStatus LastAcquireStatus() const { return m_acquireStatus; }
+			// The visible fallback ("grain split (chroma-from-luma)"): engaged while any plane falls back from the shared view.
 			FallbackCatalog::Decision GrainFallbackDecision() const { return GrainSplit::ReaderFallback("chroma-from-luma", m_grainStatus); }
 			unsigned long long Failures() const { return m_failures; }
 			// True when the LAST Apply failed because the scratch arena had no texture (Params::arena set).
 			bool ScratchShort() const { return m_scratchShort; }
 
-			// The scratch-arena requests of one Apply for an active picture of rw x rh luma pixels whose chroma crop is pcw x pch
-			// (the module's working sizes; lumaLines / chromaLines = the picture's lines in each plane, as Params::lumaLines and
-			// lumaLines / the vertical subsampling): scope kArenaScope, owner kArenaOwner, tier T1 (an optional upsampler: shed
-			// before the T0 temporaries): four rgba32f and one rg32f pcw x pch textures; plus, when ownSplit, the three own
-			// splits' intermediates (GrainSplit::Gpu::Splitter::ArenaRequests, T0; one request per distinct shape because the
-			// splits run one after the other). Empty when the formats do not map to arena formats.
+			// The scratch-arena requests of one Apply for an active picture of rw x rh luma pixels whose chroma crop is pcw x pch:
+			// scope kArenaScope, owner kArenaOwner, tier T1 (an optional upsampler: shed before the T0 temporaries): four rgba32f
+			// and one rg32f pcw x pch textures. (Grain split variants are owned by repair/grain_split on the memo's VRAM ledger;
+			// the trailing bool parameter is retained for caller compatibility and ignored.)
 			static std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int rw, int rh, int pcw, int pch, double lumaLines,
-				double chromaLines, bool ownSplit = true);
+				double chromaLines, bool ownSplit = false);
 
 			// The chroma-grid temporaries' requests alone for the given formats of the 4- and 2-component textures: equal
 			// (scope, owner, shape) requests are merged by SUMMING their counts (they are held at the same time), so a backend where the
 			// 2-component float format falls back to the 4-component one still reserves all five textures.
 			static std::vector<VpSkeleton::ArenaRequest> GridRequests(VpSkeleton::TexFormat t4, VpSkeleton::TexFormat t2, int pcw, int pch);
 
-			// VRAM of the module's textures for a W x H luma plane and a cw x ch chroma plane (bytes; with the three splits').
-			// tempsInArena: the chroma-grid temporaries and the splits' bands are the arena's (counted in its plan, not here):
-			// 16 bytes per luma pixel and 104 per chroma pixel less. The default is the private-texture form, unchanged.
+			// VRAM of the module's own textures for a W x H luma plane and a cw x ch chroma plane (bytes): output (rg16) plus
+			// the five chroma-grid temporaries (lo, ab, rho, lohi, avg = 72 B/chroma px) when !tempsInArena. Grain splits belong
+			// to the shared product / memo owner and are not duplicated here.
 			static uint64_t TextureBytes(int W, int H, int cw, int ch, bool tempsInArena = false);
 
 		private:
@@ -126,6 +132,8 @@ namespace ChromaUpscale
 			Impl* m_impl = nullptr;
 			std::string m_error, m_status = "off";
 			GrainSplit::GrainStatus m_grainStatus = GrainSplit::GrainStatus::Ring;
+			VpSkeleton::AcquireCause m_acquireCause = VpSkeleton::AcquireCause::None;
+			VpSkeleton::AcquireStatus m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
 			unsigned long long m_failures = 0;
 			bool m_scratchShort = false;
 		};
