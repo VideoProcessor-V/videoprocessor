@@ -631,24 +631,101 @@ namespace VideoProcessorTest
 					L"HIGH-3: short-queue P9 must leave SkeletonMemo::LastCause(kP7CameraFit) completely empty");
 			}
 
-			// 3. P9OwnerModule::OnStatus Original pathway guard.
+			// 3. P9OwnerModule::OnStatus Original pathway guard + ResetModulesForTesting re-registration + RAII teardown.
 			{
-				CameraLink::RegisterP9OwnerModule();
+				struct HubAndHostsGuard
+				{
+					const void* hostA = nullptr;
+					const void* hostB = nullptr;
+					HubAndHostsGuard(const void* a, const void* b) : hostA(a), hostB(b)
+					{
+						Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+					}
+					~HubAndHostsGuard()
+					{
+						for (const void* h : { hostA, hostB })
+						{
+							if (!h)
+								continue;
+							RendererExtension::LifecycleFacts lf;
+							lf.host = h;
+							lf.kind = RendererExtension::Lifecycle::Shutdown;
+							Vpv::Hub::ExtensionHub::Instance().OnLifecycle(lf);
+						}
+						Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+					}
+					HubAndHostsGuard(const HubAndHostsGuard&) = delete;
+					HubAndHostsGuard& operator=(const HubAndHostsGuard&) = delete;
+				};
+
+				int vpvHost = 0;
 				int origHost = 0;
-				RendererExtension::LifecycleFacts lf;
-				lf.host = &origHost;
-				lf.kind = RendererExtension::Lifecycle::SettingsApplied;
-				lf.code = 1;   // Original pathway
-				Vpv::Hub::ExtensionHub::Instance().OnLifecycle(lf);
-				RendererExtension::Context ctx;
-				ctx.host = &origHost;
-				std::vector<std::string> fbLines;
-				Vpv::Hub::ExtensionHub::Instance().OnStatus(ctx, RendererExtension::StatusKind::Fallbacks, fbLines, nullptr, nullptr);
-				for (const std::string& line : fbLines)
-					Assert::IsTrue(line.find("p9_camera_smoothed") == std::string::npos,
-						L"HIGH-3: P9OwnerModule::OnStatus must emit zero lines on OriginalPathway(host)");
-				lf.kind = RendererExtension::Lifecycle::Shutdown;
-				Vpv::Hub::ExtensionHub::Instance().OnLifecycle(lf);
+				HubAndHostsGuard guard(&vpvHost, &origHost);
+
+				// Verify RegisterP9OwnerModule() survives ResetModulesForTesting() (no latch-once static bool bricking).
+				CameraLink::RegisterP9OwnerModule();
+				Assert::AreEqual<size_t>(1u, Vpv::Hub::ExtensionHub::Instance().ModuleCount(), L"P9OwnerModule added");
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				Assert::AreEqual<size_t>(0u, Vpv::Hub::ExtensionHub::Instance().ModuleCount(), L"hub cleared");
+				CameraLink::RegisterP9OwnerModule();
+				Assert::AreEqual<size_t>(1u, Vpv::Hub::ExtensionHub::Instance().ModuleCount(),
+					L"RegisterP9OwnerModule must re-register cleanly after ResetModulesForTesting()");
+
+				auto applyPathway = [](const void* h, int code) {
+					RendererExtension::LifecycleFacts lf;
+					lf.host = h;
+					lf.kind = RendererExtension::Lifecycle::SettingsApplied;
+					lf.code = code;
+					Vpv::Hub::ExtensionHub::Instance().OnLifecycle(lf);
+				};
+				auto driveEntranceFrame = [](const void* h, int64_t seq) {
+					RendererExtension::FrameContext fc;
+					fc.host = h;
+					fc.phase = RendererExtension::FramePhase::Entrance;
+					fc.seq = seq;
+					(void)Vpv::Hub::ExtensionHub::Instance().OnFrame(fc);
+				};
+				auto hasP9Line = [](const std::vector<std::string>& lines) {
+					for (const std::string& line : lines)
+						if (line.find("p9_camera_smoothed") != std::string::npos)
+							return true;
+					return false;
+				};
+
+				// (a) Positive contrast (lf.code = 0, VP-V active): Entrance frame with no skeleton module records
+				// unregistered problem and emits "p9_camera_smoothed_unregistered" in Fallbacks status.
+				applyPathway(&vpvHost, 0);
+				driveEntranceFrame(&vpvHost, 1);
+				RendererExtension::Context vpvCtx;
+				vpvCtx.host = &vpvHost;
+				std::vector<std::string> vpvLines;
+				Vpv::Hub::ExtensionHub::Instance().OnStatus(vpvCtx, RendererExtension::StatusKind::Fallbacks, vpvLines, nullptr, nullptr);
+				Assert::IsTrue(hasP9Line(vpvLines),
+					L"positive contrast (lf.code=0): P9OwnerModule::OnStatus MUST emit p9_camera_smoothed fallback line");
+
+				// (b) Same-host switch to Original (lf.code = 1) while m_hostProblems[&vpvHost] is populated:
+				// OnStatus must emit zero p9_camera_smoothed lines.
+				applyPathway(&vpvHost, 1);
+				std::vector<std::string> switchedOrigLines;
+				Vpv::Hub::ExtensionHub::Instance().OnStatus(vpvCtx, RendererExtension::StatusKind::Fallbacks, switchedOrigLines, nullptr, nullptr);
+				Assert::IsFalse(hasP9Line(switchedOrigLines),
+					L"HIGH-3: switching host to Original (lf.code=1) suppresses P9OwnerModule::OnStatus even with recorded state");
+
+				// (c) Dedicated Original host (lf.code = 1 from start): OnFrame + OnStatus both stay completely inert.
+				applyPathway(&origHost, 1);
+				driveEntranceFrame(&origHost, 1);
+				RendererExtension::Context origCtx;
+				origCtx.host = &origHost;
+				std::vector<std::string> origLines;
+				Vpv::Hub::ExtensionHub::Instance().OnStatus(origCtx, RendererExtension::StatusKind::Fallbacks, origLines, nullptr, nullptr);
+				Assert::IsFalse(hasP9Line(origLines),
+					L"HIGH-3: P9OwnerModule::OnStatus must emit zero lines on OriginalPathway(host)");
+				// Switching origHost to lf.code = 0 without another OnFrame confirms OnFrame also skipped Original.
+				applyPathway(&origHost, 0);
+				std::vector<std::string> afterOrigLines;
+				Vpv::Hub::ExtensionHub::Instance().OnStatus(origCtx, RendererExtension::StatusKind::Fallbacks, afterOrigLines, nullptr, nullptr);
+				Assert::IsFalse(hasP9Line(afterOrigLines),
+					L"P9OwnerModule::OnFrame must record zero state while host is on OriginalPathway");
 			}
 		}
 	};

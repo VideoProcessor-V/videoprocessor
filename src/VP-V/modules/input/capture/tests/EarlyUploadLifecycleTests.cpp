@@ -215,7 +215,21 @@ namespace VideoProcessorTest
 			std::atomic<int> badErrorObserved{ 0 };
 			std::atomic<int> unexpectedNonNull{ 0 };
 
-			std::thread reader([&]()
+			struct ReaderJoinGuard
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread th;
+				explicit ReaderJoinGuard(std::atomic<bool>& s) : stopFlag(s) {}
+				void Join()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					if (th.joinable())
+						th.join();
+				}
+				~ReaderJoinGuard() { Join(); }
+			} readerGuard(stop);
+
+			readerGuard.th = std::thread([&]()
 			{
 				readerReady.store(true, std::memory_order_release);
 				while (!stop.load(std::memory_order_acquire))
@@ -243,8 +257,7 @@ namespace VideoProcessorTest
 				early.Close();
 			}
 
-			stop.store(true, std::memory_order_release);
-			reader.join();
+			readerGuard.Join();
 
 			Assert::IsTrue(readerIters.load() > 0u,
 				L"reader thread must execute concurrently with Open/AttachReader/Close stress loop");

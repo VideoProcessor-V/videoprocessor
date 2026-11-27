@@ -418,12 +418,23 @@ namespace GrainLevelDetailLossTestsNs
 			Require(std::fabs(aInt.texI) / aInt.texE < 0.01, "Part(a): integer pan live CrossRegions I_r/E_r < 1%");
 			Require(aInt.texRho > 10.0, "Part(a): integer pan clean HF texture reads high coherence rho > 10");
 			Require(aInt.leak5 < 0.05 && aInt.meanRetained < 0.1, "Part(a): integer pan clean HF texture keeps structure and near-zero retained grain");
-			Require(std::isfinite(aHalf.texI) && std::isfinite(aHalf.texRho) && aHalf.texRho > 0.0, "Part(a): 0.5-px L1/L2 outputs finite and positive");
-			Require(aHalf.leak5 < 0.25 && aHalf.meanRetained >= 0.0, "Part(a): 0.5-px clean HF leak and retained share bounded");
+			// S5-M2: tight analytical 0.5-px bounds derived from Catmull-Rom MTF H(2.0)=0.732, H(1.7)=0.846 (~21.4% HF attenuation ->
+			// I_r/E_r == rawCrossBias in [0.14, 0.30], rho = (1 - bias)/bias in [2.0, 7.0], gateA=1..gateB=4 -> gate > 0.60).
+			const double aHalfIeRatio = aHalf.texI / aHalf.texE;
+			Require(aHalfIeRatio > 0.14 && aHalfIeRatio < 0.30 && std::fabs(aHalfIeRatio - aHalf.rawCrossBias) < 0.03,
+				"Part(a): 0.5-px CrossRegions I_r/E_r matches analytical Catmull-Rom MTF attenuation [0.14, 0.30]");
+			Require(aHalf.texRho > 2.0 && aHalf.texRho < 7.0 && aHalf.texMeanGate > 0.60,
+				"Part(a): 0.5-px coherence rho stays in analytical [2.0, 7.0] and drives L2 gate > 0.60");
+			Require(aHalf.leak5 < 0.12 && aHalf.meanRetained > 1.0 && aHalf.meanRetained < 0.45 * aHalf.texE,
+				"Part(a): 0.5-px clean HF FrozenLeak < 12% and retained energy stays in non-vacuous (1.0, 0.45*E)");
 			Require(aInt.usedNeighbours == 4 && aHalf.usedNeighbours == 4, "Part(a): Method B uses all 4 neighbours");
 			Require(aInt.texGrainDLeakE < 0.01 && std::fabs(aInt.texAmpLeak) < 0.02, "Part(a): integer pan Method B has near-zero HF texture leak");
-			Require(std::isfinite(aHalf.texGrainDLeakE) && aHalf.texGrainDLeakE >= 0.0 && aHalf.texGrainDLeakE < 0.5, "Part(a): 0.5-px Method B clean HF leak energy finite and bounded");
-			Require(std::isfinite(aHalf.texAmpLeak) && aHalf.texAmpLeak > -0.1 && aHalf.texAmpLeak < 0.5, "Part(a): 0.5-px Method B clean HF amplitude leak finite and bounded");
+			// Method B K=4 offsets {-2,-1,+1,+2} at 0.5 px combine two integer-aligned (+/-1.0 px, H=1.0) and two half-pel (+/-0.5 px, H~0.786)
+			// warps -> mean pre-Wiener HF retention ~0.893 (10.7% amplitude delta -> <12% energy leak, <22% amplitude leak).
+			Require(std::isfinite(aHalf.texGrainDLeakE) && aHalf.texGrainDLeakE > 0.001 && aHalf.texGrainDLeakE < 0.12,
+				"Part(a): 0.5-px Method B clean HF leak energy bounded by 4-neighbour MTF (< 12%)");
+			Require(std::isfinite(aHalf.texAmpLeak) && aHalf.texAmpLeak > 0.01 && aHalf.texAmpLeak < 0.22,
+				"Part(a): 0.5-px Method B clean HF amplitude leak bounded by 4-neighbour MTF (< 22%)");
 
 			// Part (b): Grainy flat + HF textured plane (sigma = 2.0, 10-bit) under 0.5-px pan vs exact integer 1.0-px pan.
 			const ProbeMetrics bInt = runPan(1.0, 2.0, 701u, true, false, "grainy-1.0px");
@@ -458,9 +469,13 @@ namespace GrainLevelDetailLossTestsNs
 			Require(bInt.texI > 1.0 && bInt.texI < 8.0, "Part(b): integer pan textured I_r stays unbiased near sigma=2 grain variance");
 			Require(bInt.texRho > 10.0 && bInt.texMeanGate > 0.95, "Part(b): integer pan textured plane reads high coherence and full L2 gate");
 			Require(bInt.leak5 < 0.15, "Part(b): integer pan grainy textured plane keeps structure (leak < 15%)");
-			Require(bInt.validTBin3 && bHalf.validTBin3 && std::isfinite(bHalf.levelTBin3) && bHalf.levelTBin3 > 0.0, "Part(b): luma bin 3 NLF_t valid and finite on both pans");
-			Require(std::isfinite(bHalf.texI) && bHalf.texI >= 0.0 && std::isfinite(bHalf.texRho) && bHalf.texRho > 0.0, "Part(b): 0.5-px grainy textured I_r and rho finite and positive");
-			Require(bHalf.leak5 < 0.25 && bHalf.meanRetained >= 0.0, "Part(b): 0.5-px grainy textured detail loss and retained share bounded");
+			Require(bInt.validTBin3 && bHalf.validTBin3 && bHalf.levelTBin3 > 1.0 && bHalf.levelTBin3 < 12.0,
+				"Part(b): luma bin 3 NLF_t valid and anchored near sigma=2 grain variance [1.0, 12.0] on both pans");
+			const double bHalfIeRatio = bHalf.texI / bHalf.texE;
+			Require(bHalfIeRatio > 0.12 && bHalfIeRatio < 0.36 && bHalf.texRho > 1.8 && bHalf.texRho < 7.5,
+				"Part(b): 0.5-px grainy textured I_r/E_r [0.12, 0.36] and rho [1.8, 7.5] match analytical Catmull-Rom MTF + sigma=2 grain");
+			Require(bHalf.leak5 < 0.18 && bHalf.meanRetained > 0.2 && bHalf.meanRetained <= bHalf.meanNb + 1e-9,
+				"Part(b): 0.5-px grainy textured FrozenLeak < 18% and retained share strictly in (0.2, meanNb]");
 
 			Require(bInt.usedNeighbours == 4 && bHalf.usedNeighbours == 4, "Part(b): Method B uses all 4 grainy neighbours");
 			Require(bInt.droppedRepeat == 0 && bHalf.droppedRepeat == 0, "Part(b): real sigma=2 grain does not false-fire C8 repeat gate");
@@ -469,8 +484,10 @@ namespace GrainLevelDetailLossTestsNs
 			Require(bInt.flatCleanE < 0.5 * bInt.flatRawE && bHalf.flatCleanE < 0.5 * bHalf.flatRawE, "Part(b): Method B denoises flat grain on both pans");
 			Require(bInt.texCleanMse < 0.7 * bInt.texRawMse, "Part(b): integer pan Method B denoises grainy HF texture against independent truth");
 			Require(std::fabs(bInt.texAmpLeak) < 0.08, "Part(b): integer pan Method B keeps grainy HF texture amplitude leak < 8%");
-			Require(std::isfinite(bHalf.texCleanMse) && bHalf.texCleanMse >= 0.0 && bHalf.texCleanMse < bHalf.texTruthE, "Part(b): 0.5-px grainy Method B MSE against truth finite and bounded");
-			Require(std::isfinite(bHalf.texAmpLeak) && bHalf.texAmpLeak > -0.1 && bHalf.texAmpLeak < 0.5, "Part(b): 0.5-px grainy Method B HF amplitude leak finite and bounded");
+			Require(std::isfinite(bHalf.texCleanMse) && bHalf.texCleanMse > 0.0 && bHalf.texCleanMse < 0.20 * bHalf.texTruthE,
+				"Part(b): 0.5-px grainy Method B MSE against truth stays < 20% of truth energy");
+			Require(std::isfinite(bHalf.texAmpLeak) && bHalf.texAmpLeak > 0.0 && bHalf.texAmpLeak < 0.24,
+				"Part(b): 0.5-px grainy Method B HF amplitude leak bounded by 4-neighbour MTF (< 24%)");
 		}
 	};
 }

@@ -15,6 +15,7 @@
 #include <QAbstractSpinBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QEvent>
 #include <QFile>
 #include <QFontDatabase>
 #include <QLabel>
@@ -286,9 +287,17 @@ namespace
 			return false;
 		};
 
+		auto settleLayout = [&]()
+		{
+			if (window.layout()) window.layout()->activate();
+			if (scroll->widget() && scroll->widget()->layout()) scroll->widget()->layout()->activate();
+			QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+			for (int n = 0; n < 8; ++n) QCoreApplication::processEvents();
+		};
+
 		auto verifyTabFits = [&](const QString& label, QWidget* scope)
 		{
-			for (int n = 0; n < 3; ++n) QCoreApplication::processEvents();
+			settleLayout();
 			const int hMax = scroll->horizontalScrollBar()->maximum();
 			const int contentW = scroll->widget()->width();
 			const int viewW = scroll->viewport()->width();
@@ -327,9 +336,10 @@ namespace
 		transcriptsToggle->setChecked(true);
 		verifyTabFits(QStringLiteral("Advanced (transcripts expanded)"), calTabs->widget(1));
 
-		// In-test negative control: injecting an oversized child widget MUST trigger horizontal overflow on 760x540.
+		// In-test negative control: injecting an oversized child widget MUST trigger horizontal overflow on 760x540
+		// using the exact same settleLayout() helper (M3: symmetric 8-tick drain across positive & negative checks).
 		calTabs->setCurrentIndex(0);
-		for (int n = 0; n < 3; ++n) QCoreApplication::processEvents();
+		settleLayout();
 		QLayout* setupLayout = calTabs->widget(0)->layout();
 		require(setupLayout != nullptr, "CUI fit negative control: Setup & Wizard tab has no layout");
 		{
@@ -337,13 +347,13 @@ namespace
 			oversized->setMinimumSize(scroll->viewport()->width() + 200, 8);
 			setupLayout->addWidget(oversized.get());
 			oversized->show();
-			for (int n = 0; n < 8; ++n) QCoreApplication::processEvents();
+			settleLayout();
 			require(scroll->horizontalScrollBar()->maximum() > 0 &&
 				scroll->widget()->width() > scroll->viewport()->width(),
 				"CUI fit negative control failed: oversized child did not trigger horizontal overflow at 760x540");
 			setupLayout->removeWidget(oversized.get());
 		}
-		for (int n = 0; n < 8; ++n) QCoreApplication::processEvents();
+		settleLayout();
 		require(scroll->horizontalScrollBar()->maximum() == 0,
 			"CUI fit negative control cleanup: horizontal overflow remained after removing oversized probe");
 	}

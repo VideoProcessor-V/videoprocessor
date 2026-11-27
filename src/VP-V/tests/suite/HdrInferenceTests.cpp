@@ -1193,34 +1193,54 @@ namespace Tests
 					L"armed pre-ingress fallback names exact cause");
 			}
 
-			// 4. Cross-thread synchronization on HdrVetoCaptureGate (capture vs UI diagnostics/arming).
+			// 4. Cross-thread synchronization on HdrVetoCaptureGate (capture vs UI diagnostics/arming, S6-M1).
 			{
 				HdrVetoCaptureGate gate;
 				VideoStateComPtr sdr(new VideoState());
 				sdr->valid = true;
 				sdr->eotf = EOTF::SDR;
 				std::atomic<bool> stop{ false };
+				std::atomic<bool> uiReady{ false };
+				std::atomic<uint64_t> uiIters{ 0 };
+				struct UiJoinGuard
+				{
+					std::atomic<bool>& stopFlag;
+					std::thread& t;
+					~UiJoinGuard()
+					{
+						stopFlag.store(true, std::memory_order_release);
+						if (t.joinable())
+							t.join();
+					}
+				};
 				std::thread uiThread([&]() {
-					uint64_t iters = 0;
+					uiReady.store(true, std::memory_order_release);
+					uint64_t localIters = 0;
 					while (!stop.load(std::memory_order_acquire))
 					{
-						if ((iters & 1u) == 0u) gate.Arm(1, sdr); else gate.Disarm();
+						if ((localIters & 1u) == 0u) gate.Arm(1, sdr); else gate.Disarm();
 						(void)gate.SharedCutHits();
 						(void)gate.FallbackCutCount();
 						(void)gate.LastFallbackReason();
 						(void)gate.UsedFallbackOnLastObserve();
 						(void)gate.LastGridDifference();
 						(void)gate.LastHistogramDistance();
-						++iters;
+						++localIters;
+						uiIters.store(localIters, std::memory_order_release);
 					}
 				});
-				for (uint64_t i = 1; i <= 200; ++i)
+				UiJoinGuard joinGuard{ stop, uiThread };
+				while (!uiReady.load(std::memory_order_acquire) || uiIters.load(std::memory_order_acquire) == 0u)
+					std::this_thread::yield();
+				for (uint64_t i = 1; i <= 2000; ++i)
 				{
 					if (gate.WantsSample(1, 1000 + i * 50))
 						(void)gate.Observe(1, (i & 1u) ? s1 : sDiff, 0);
 				}
 				stop.store(true, std::memory_order_release);
 				uiThread.join();
+				Assert::IsTrue(uiIters.load(std::memory_order_acquire) > 0u,
+					L"uiThread must execute concurrently with main-thread Observe loop");
 				Assert::IsTrue(gate.FallbackCutCount() > 0, L"synchronized concurrent observes completed cleanly");
 			}
 		}

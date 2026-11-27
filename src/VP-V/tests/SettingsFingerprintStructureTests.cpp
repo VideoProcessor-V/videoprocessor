@@ -23,9 +23,11 @@
 
 #include <MainConfigSchema.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
 #include <VP-V/core/OriginalPathway.h>
 
+#include <cstring>
 #include <map>
 #include <regex>
 #include <set>
@@ -510,12 +512,19 @@ namespace SlotOverrideLayoutTest
 			Assert::IsTrue(RendererProfileConfig::ValidateBaseSetting("pipeline_slots_off", "Repair.Deband"),
 				L"mixed-case pipeline_slots_off accepted");
 
-			// GEM-046: legacy [display] section accepts upscale_light.
+			// GEM-046 (S6-H5): legacy [display] section accepts upscale_light using a unique temp file + RAII cleanup.
 			{
 				ConfigFile cfg;
-				char base[MAX_PATH] = {};
-				GetTempPathA(MAX_PATH, base);
-				const std::string path = std::string(base) + "vp_w4_4_legacy_display.cfg";
+				char baseDir[MAX_PATH] = {};
+				char uniqueFile[MAX_PATH] = {};
+				Assert::IsTrue(GetTempPathA(MAX_PATH, baseDir) != 0);
+				Assert::IsTrue(GetTempFileNameA(baseDir, "vpd", 0, uniqueFile) != 0);
+				const std::string path = uniqueFile;
+				struct TempDeleteGuard
+				{
+					std::string p;
+					~TempDeleteGuard() { DeleteFileA(p.c_str()); }
+				} cleanup{ path };
 				{
 					std::ofstream f(path, std::ios::binary | std::ios::trunc);
 					f << "[display]\nupscale_light: gamma\ndownscale_light: linear\n";
@@ -526,19 +535,83 @@ namespace SlotOverrideLayoutTest
 					std::wstring(err.begin(), err.end()).c_str());
 			}
 
-			// GEM-035: AppendDelta covers frame_analysis_store and resync_event; VpvSettingsDump covers engineOffForced.
-			const std::string settingsCpp = ReadFile(RepoRoot() + "src\\VP-V\\modules\\control\\config\\VpvRendererSettings.cpp");
-			const size_t deltaPos = settingsCpp.find("void AppendDelta(");
-			Assert::IsTrue(deltaPos != std::string::npos, L"AppendDelta found");
-			const size_t describePos = settingsCpp.find("std::string Describe(", deltaPos);
-			const std::string deltaBody = settingsCpp.substr(deltaPos, describePos - deltaPos);
-			Assert::IsTrue(deltaBody.find("\"frame_analysis_store\"") != std::string::npos,
-				L"AppendDelta reports frame_analysis_store");
-			Assert::IsTrue(deltaBody.find("\"resync_event\"") != std::string::npos,
-				L"AppendDelta reports resync_event");
-			const std::string dumpH = ReadFile(RepoRoot() + "src\\VP-V\\modules\\control\\config\\VpvSettingsDump.h");
-			Assert::IsTrue(dumpH.find("\"engineOffForced\"") != std::string::npos,
-				L"VpvSettingsDump.h dumps engineOffForced");
+			// GEM-035 (S6-H5): behavioral verification of VpvRendererSettings::AppendDelta and
+			// VideoProcessorLibplaceboSettingsDumpForTest (replacing raw C++ source-file substring greps).
+			{
+				const VpvRenderer::Fields base{};
+				std::vector<const char*> delta;
+
+				// Negative control: identical settings produce an empty delta.
+				VpvRendererSettings::AppendDelta(base, base, delta);
+				Assert::IsTrue(delta.empty(), L"negative control: AppendDelta(base, base) must be empty");
+
+				// Mutating frameAnalysisStore appends "frame_analysis_store" (and not "resync_event").
+				VpvRenderer::Fields mutStore = base;
+				mutStore.frameAnalysisStore = !base.frameAnalysisStore;
+				delta.clear();
+				VpvRendererSettings::AppendDelta(base, mutStore, delta);
+				Assert::IsTrue(std::find_if(delta.begin(), delta.end(),
+					[](const char* s) { return std::strcmp(s, "frame_analysis_store") == 0; }) != delta.end(),
+					L"AppendDelta must report frame_analysis_store when mutated");
+				Assert::IsTrue(std::find_if(delta.begin(), delta.end(),
+					[](const char* s) { return std::strcmp(s, "resync_event") == 0; }) == delta.end(),
+					L"AppendDelta must not report resync_event when only frameAnalysisStore changed");
+
+				// Mutating resyncEvent appends "resync_event" (and not "frame_analysis_store").
+				VpvRenderer::Fields mutResync = base;
+				mutResync.resyncEvent = (base.resyncEvent == "on") ? "off" : "on";
+				delta.clear();
+				VpvRendererSettings::AppendDelta(base, mutResync, delta);
+				Assert::IsTrue(std::find_if(delta.begin(), delta.end(),
+					[](const char* s) { return std::strcmp(s, "resync_event") == 0; }) != delta.end(),
+					L"AppendDelta must report resync_event when mutated");
+				Assert::IsTrue(std::find_if(delta.begin(), delta.end(),
+					[](const char* s) { return std::strcmp(s, "frame_analysis_store") == 0; }) == delta.end(),
+					L"AppendDelta must not report frame_analysis_store when only resyncEvent changed");
+			}
+
+			// Behavioral settings-dump check for engineOffForced via VideoProcessorLibplaceboSettingsDumpForTest:
+			{
+				using DumpExport = int(__cdecl*)(const char*, char*, int);
+				const std::string dllPath = Here() + "vprenderer\\VideoProcessorVPRenderer.dll";
+				HMODULE mod = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+				struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ mod };
+				Assert::IsNotNull(mod, L"VideoProcessorVPRenderer.dll must load");
+				DumpExport dumpFn = reinterpret_cast<DumpExport>(GetProcAddress(mod, "VideoProcessorLibplaceboSettingsDumpForTest"));
+				Assert::IsNotNull(dumpFn, L"VideoProcessorLibplaceboSettingsDumpForTest export must exist");
+
+				auto evalDump = [&](const std::string& cfgText) -> std::string {
+					char baseDir[MAX_PATH] = {};
+					char uniqueFile[MAX_PATH] = {};
+					Assert::IsTrue(GetTempPathA(MAX_PATH, baseDir) != 0);
+					Assert::IsTrue(GetTempFileNameA(baseDir, "vdu", 0, uniqueFile) != 0);
+					const std::string path = uniqueFile;
+					struct TempDeleteGuard { std::string p; ~TempDeleteGuard() { DeleteFileA(p.c_str()); } } guard{ path };
+					{
+						std::ofstream out(path, std::ios::binary | std::ios::trunc);
+						out << cfgText;
+					}
+					std::vector<char> buf(1 << 20, '\0');
+					const int n = dumpFn(path.c_str(), buf.data(), static_cast<int>(buf.size()));
+					Assert::IsTrue(n > 0, L"SettingsDump export must succeed on valid config");
+					std::string text = buf.data();
+					text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+					return text;
+				};
+
+				const std::string dumpDefault = evalDump(Base());
+				bool foundDefault = false;
+				const std::string defaultVal = DescribeValue(dumpDefault, "engineOffForced", &foundDefault);
+				Assert::IsTrue(foundDefault, L"VpvDumpRendererSettings must emit engineOffForced=<value>");
+				Assert::IsTrue(defaultVal.empty(), L"negative control: default Base() leaves engineOffForced empty");
+
+				const std::string dumpForced = evalDump(
+					Base() + "vector_demand: off\ndejudder_strength: 0.5\ninterpolation: always\n");
+				bool foundForced = false;
+				const std::string forcedVal = DescribeValue(dumpForced, "engineOffForced", &foundForced);
+				Assert::IsTrue(foundForced && !forcedVal.empty(),
+					L"vector_demand=off with active de-judder/interpolation must populate engineOffForced in dump");
+			}
 		}
 	};
 }

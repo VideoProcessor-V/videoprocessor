@@ -144,23 +144,40 @@ namespace VideoProcessorTest
 				}
 			Assert::AreEqual(0, siblingsWrong, L"identical sub-blocks of a changed block read exactly (0, 0) as their own vector");
 
-			// dejudder_est_still_zero off: the pass does not run (the searches' vectors as before).
-			Dejudder::Settings off = settings;
+			// dejudder_est_still_zero off (same-input negative control on planesA -> planesMoved with estSplit = true):
+			// without STILL_ZERO, the 3 unchanged sibling sub-blocks of changed block (4, 2) do NOT get stamped own == true
+			// with (0, 0) when the parent block's search is quiet/unsplit (contrasting siblingsWrong == 0 above).
+			Dejudder::Settings off = split;
 			off.estStillZero = false;
 			Dejudder::MotionWarp offWarp(fixture.Log(), gpu, off);
-			Assert::IsTrue(offWarp.Estimate(planesA.planes, planesB.planes), L"the estimate with the switch off");
+			Assert::IsTrue(offWarp.Estimate(planesA.planes, planesMoved.planes), L"the estimate with est_still_zero off");
+			pl_tex offSub = offWarp.SubField();
+			Assert::IsNotNull(offSub, L"sub-field present when estSplit=true, estStillZero=false");
+			std::vector<uint16_t> offSubHalf(static_cast<size_t>(offSub->params.w) * offSub->params.h * 4);
+			pl_tex_transfer_params offSubDownload{};
+			offSubDownload.tex = offSub;
+			offSubDownload.ptr = offSubHalf.data();
+			Assert::IsTrue(pl_tex_download(gpu, &offSubDownload), L"offWarp sub-field readable");
 			const DejudderField offField = DownloadField(gpu, offWarp);
 			Assert::IsTrue(offField.blocksX == parent.blocksX && offField.blocksY == parent.blocksY && offField.blocksX > 0,
 				L"offWarp produces a downloadable motion field of matching grid dimensions");
-			int offFinite = 0;
-			for (int by = 0; by < offField.blocksY; ++by)
-				for (int bx = 0; bx < offField.blocksX; ++bx)
+
+			// Also check interior completely unchanged blocks (e.g. rows by = 0..1) do not get stamped own == true in SubField
+			// when estStillZero = false (unlike estStillZero = true which stamps every identical sub-block w = 1).
+			int splitStampedStill = 0, offStampedStill = 0;
+			for (int sby = 0; sby < 4; ++sby)
+				for (int sbx = 0; sbx < sub->params.w - 1; ++sbx)
 				{
-					Assert::IsTrue(std::isfinite(offField.vx(bx, by)) && std::isfinite(offField.vy(bx, by)),
-						L"offWarp vectors must be finite");
-					++offFinite;
+					const size_t at = (static_cast<size_t>(sby) * sub->params.w + sbx) * 4;
+					if (halfToFloat(subHalf[at + 3]) > 0.5f && halfToFloat(subHalf[at]) == 0.0f && halfToFloat(subHalf[at + 1]) == 0.0f)
+						++splitStampedStill;
+					if (halfToFloat(offSubHalf[at + 3]) > 0.5f)
+						++offStampedStill;
 				}
-			Assert::IsTrue(offFinite > 0);
+			Assert::AreEqual(4 * (sub->params.w - 1), splitStampedStill,
+				L"estStillZero=true stamps all identical top sub-blocks with own=true and exact (0, 0)");
+			Assert::AreEqual(0, offStampedStill,
+				L"negative control: estStillZero=false leaves unsplit identical sub-blocks at own=false (w=0)");
 		}
 
 		TEST_METHOD(DejudderFollowsAMovingPictureAndWarpsBySDelta)

@@ -423,5 +423,104 @@ namespace ComputeOnceTestsNs
 					summaryMatches = true;
 			Assert::IsTrue(summaryMatches, L"summary line carries exact not-instrumented count");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CrossfadeSignalDomainMixStepAttributesToCrossfadeMix)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CrossfadeSignalDomainMixStepAttributesToCrossfadeMix)
+		{
+			EnabledScope on;
+			GpuAttribution::Registry& g = GpuAttribution::Global();
+
+			// Positive path (Pod B H2 / W23-IR-M4): "VP crossfade: signal-domain mix" inside pl_render_image
+			// (where PassTimerHook has no defaultOwner) attributes to "crossfade_mix" with 0 unattributed passes.
+			const char* xfadeStep[] = { "VP crossfade: signal-domain mix" };
+			g.Note(xfadeStep, 1, "VP crossfade: signal-domain mix", 420000, nullptr);
+			Assert::AreEqual<uint64_t>(1, g.Passes());
+			Assert::AreEqual<uint64_t>(0, g.UnattributedPasses(),
+				L"VP crossfade: signal-domain mix must be attributed by SeedRules() without defaultOwner");
+			Assert::AreEqual<size_t>(0, g.Unattributed().size());
+
+			bool foundCrossfade = false;
+			for (const auto& o : g.Owners())
+			{
+				if (o.owner == "crossfade_mix")
+				{
+					foundCrossfade = true;
+					Assert::AreEqual<uint64_t>(1, o.passes);
+					Assert::AreEqual<uint64_t>(420000, o.ns);
+				}
+			}
+			Assert::IsTrue(foundCrossfade, L"VP crossfade: signal-domain mix must attribute to owner 'crossfade_mix'");
+			const std::vector<std::string> lines = ComputeOnceReport::Lines();
+			Assert::IsTrue(AnyLineStarts(lines, "Compute-once gpu owner crossfade_mix passes 1 ms 0.420"));
+
+			// In-test negative control: an unrecognised step with nullptr defaultOwner on the same registry
+			// lands in Unattributed() rather than crossfade_mix.
+			const char* unownedStep[] = { "VP unseeded custom stage: signal-domain mix" };
+			g.Note(unownedStep, 1, "VP unseeded custom stage: signal-domain mix", 180000, nullptr);
+			Assert::AreEqual<uint64_t>(1, g.UnattributedPasses(),
+				L"negative control: unseeded step without defaultOwner must be flagged unattributed");
+			Assert::AreEqual<size_t>(1, g.Unattributed().size());
+		}
+
+		TEST_METHOD(RefreshFromEnvironmentTracksLiveProcessEnvAndPreservesExplicitEnable)
+		{
+			struct EnvRestoreGuard
+			{
+				bool hadPrev = false;
+				std::string prev;
+				EnvRestoreGuard()
+				{
+					char buf[256] = {};
+					const DWORD n = ::GetEnvironmentVariableA(ComputeOnce::kEnvName, buf, static_cast<DWORD>(sizeof(buf)));
+					if (n > 0 && n < sizeof(buf))
+					{
+						hadPrev = true;
+						prev.assign(buf, n);
+					}
+				}
+				~EnvRestoreGuard()
+				{
+					::SetEnvironmentVariableA(ComputeOnce::kEnvName, hadPrev ? prev.c_str() : nullptr);
+					ComputeOnce::SetEnabled(false);
+					ComputeOnce::Global().Reset();
+					GpuAttribution::Global().Reset();
+					ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+				}
+			} guard;
+
+			ComputeOnce::Global().Reset();
+			GpuAttribution::Global().Reset();
+
+			// 1. Baseline off (Flag == 0 via SetEnabled(false)) + env unset -> RefreshFromEnvironment() returns false.
+			ComputeOnce::SetEnabled(false);
+			Assert::IsTrue(::SetEnvironmentVariableA(ComputeOnce::kEnvName, nullptr) != 0 || ::GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+			Assert::IsFalse(ComputeOnce::RefreshFromEnvironment(), L"unset VP_DEBUG_COMPUTE_ONCE refreshes to false");
+			Assert::IsFalse(ComputeOnce::Enabled());
+
+			// 2. Negative control: stale cached Flag stays false when env changes to "1" BEFORE RefreshFromEnvironment(),
+			//    then RefreshFromEnvironment() flips Enabled() to true and records live calls.
+			Assert::IsTrue(::SetEnvironmentVariableA(ComputeOnce::kEnvName, "1") != 0);
+			Assert::IsFalse(ComputeOnce::Enabled(),
+				L"negative control: cached Flag does not re-query OS env until RefreshFromEnvironment()");
+			Assert::IsTrue(ComputeOnce::RefreshFromEnvironment(),
+				L"VP_DEBUG_COMPUTE_ONCE=1 must enable ComputeOnce upon RefreshFromEnvironment()");
+			Assert::IsTrue(ComputeOnce::Enabled());
+			CallerA(77);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(),
+				L"env-enabled ComputeOnce must record unit invocations");
+
+			// 3. Non-'1' values ("0") disable again upon RefreshFromEnvironment().
+			Assert::IsTrue(::SetEnvironmentVariableA(ComputeOnce::kEnvName, "0") != 0);
+			Assert::IsFalse(ComputeOnce::RefreshFromEnvironment(), L"VP_DEBUG_COMPUTE_ONCE=0 disables ComputeOnce");
+			Assert::IsFalse(ComputeOnce::Enabled());
+
+			// 4. Explicit SetEnabled(true) (Flag == 2) is preserved across RefreshFromEnvironment() even when env == "0".
+			ComputeOnce::SetEnabled(true);
+			Assert::IsTrue(ComputeOnce::RefreshFromEnvironment(),
+				L"explicit SetEnabled(true) override must survive RefreshFromEnvironment() when env is 0");
+			Assert::IsTrue(ComputeOnce::Enabled());
+		}
 	};
 }

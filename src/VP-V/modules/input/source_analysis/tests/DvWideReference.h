@@ -42,8 +42,16 @@ namespace DvWideReference
 		return static_cast<uint16_t>(FrameAnalysis::kHistogramBins - 1);
 	}
 
+	// Independent ITU-R BT.2100 12-bit narrow-range integer law (studio black 256, excursion 3504, full-range white 4095;
+	// zero self-reference to DvTunnelTapLaw::FullLumaToLimited12).
+	inline uint16_t IndependentBt2100Limited12(uint16_t fullCode12)
+	{
+		const int64_t mapped = 256 + (static_cast<int64_t>(fullCode12) * 3504 + 2047) / 4095;
+		return static_cast<uint16_t>(mapped < 0 ? 0 : (mapped > 4095 ? 4095 : mapped));
+	}
+
 	// `mapFull`: the frame's studio map is not the identity (the Original pathway's full -> limited map): applied to the tap at 12-bit
-	// precision (DvTunnelTapLaw::FullLumaToLimited12), as the law's range table. False when a pixel of `picture` cannot be tapped.
+	// precision via the independent BT.2100 narrow-range integer law. False when a pixel of `picture` cannot be tapped.
 	inline bool Reduce12(const AnalysisLumaSource& source, const FrameAnalysis::Rect& picture, bool mapFull, FrameAnalysis::LumaStats& luma,
 		FrameAnalysis::RangeOccupancy& range)
 	{
@@ -58,7 +66,7 @@ namespace DvWideReference
 				// One assert per pixel (as the ten-bit reference asserted source.Sample() per pixel): the first unreadable pixel is named.
 				Microsoft::VisualStudio::CppUnitTestFramework::Assert::IsTrue(DvTunnelTapLaw::SourceTap12(source, x, y, tap12),
 					(L"packed DV 12-bit tap unreadable at " + std::to_wstring(x) + L"," + std::to_wstring(y)).c_str());
-				const uint32_t code12 = mapFull ? DvTunnelTapLaw::FullLumaToLimited12(tap12) : tap12;
+				const uint32_t code12 = mapFull ? IndependentBt2100Limited12(tap12) : tap12;
 				const uint32_t q6 = code12 << 4;
 				const uint32_t bin = (std::min)(q6 >> 6, static_cast<uint32_t>(FrameAnalysis::kHistogramBins - 1));
 				++luma.histogram[bin];

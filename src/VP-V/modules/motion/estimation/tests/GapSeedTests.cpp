@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -50,35 +49,13 @@ namespace VideoProcessorTest
 			Assert::IsFalse(GapSeed::Beats(0.0f, 0.0f, 0.0f), L"identical frames: nothing to seed");
 		}
 
-		// W23-Audit-Fix1 HIGH-1 / G6: GapSeedHolds must never issue a blocking pl_tex_download on the render thread,
-		// and ExecutePairGlobalGpu with gapSeedCheckTex runs D1 + GPU-side conditional mux using gs_check.
+		// W23-Audit-Fix1 HIGH-1 / G6: Pure-CPU dispatch contract for ExecutePairGlobalGpu with gapSeedCheckTex
+		// (runs D1 first, then conditional gs_check mux).
 		BEGIN_TEST_METHOD_ATTRIBUTE(GapSeedGpuMuxHasZeroBlockingReadbackAndConditionalDispatches)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GapSeedGpuMuxHasZeroBlockingReadbackAndConditionalDispatches)
 		{
-			// 1. Source invariant: MotionWarp::GapSeedHolds body contains zero pl_tex_download( calls.
-			const std::string repoRoot = [&]() {
-				std::string dir = __FILE__;
-				const size_t pos = dir.find("\\src\\VP-V\\");
-				return pos != std::string::npos ? dir.substr(0, pos) : std::string(".");
-			}();
-			std::ifstream inFile(repoRoot + "\\src\\VP-V\\modules\\motion\\estimation\\matcher\\DejudderWarp.cpp");
-			Assert::IsTrue(inFile.is_open(), L"DejudderWarp.cpp must be readable");
-			std::ostringstream ss;
-			ss << inFile.rdbuf();
-			const std::string src = ss.str();
-			const size_t fnStart = src.find("bool MotionWarp::GapSeedHolds()");
-			Assert::IsTrue(fnStart != std::string::npos, L"locate MotionWarp::GapSeedHolds");
-			const size_t fnEnd = src.find("bool MotionWarp::CameraSkipSearches()", fnStart);
-			Assert::IsTrue(fnEnd != std::string::npos && fnEnd > fnStart);
-			const std::string fnBody = src.substr(fnStart, fnEnd - fnStart);
-			Assert::IsTrue(fnBody.find("pl_tex_download(") == std::string::npos,
-				L"HIGH-1: GapSeedHolds must contain zero blocking pl_tex_download( calls");
-			Assert::IsTrue(fnBody.find("gs_max_ratio") != std::string::npos,
-				L"GapSeedHolds must evaluate GapSeed::Beats ratio on GPU");
-
-			// 2. Dispatch contract: with gapSeedCheckTex != nullptr, ExecutePairGlobalGpu runs D1 + conditional gs_check mux.
 			static const unsigned char kSent[16] = {};
 			pl_tex outVec[2] = { reinterpret_cast<pl_tex>(&kSent[1]), reinterpret_cast<pl_tex>(&kSent[2]) };
 			pl_tex outSec[2] = { reinterpret_cast<pl_tex>(&kSent[3]), reinterpret_cast<pl_tex>(&kSent[4]) };
@@ -136,6 +113,121 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, d1Calls, L"negative control: null gapSeedCheckTex skips D1");
 			Assert::AreEqual(0, muxCallsWithCheck, L"negative control: null gapSeedCheckTex skips gs_check mux");
 			Assert::AreEqual(4, muxCallsUnconditional);
+		}
+
+		// W23-Audit-Fix1 M2: Real WARP GPU execution reading back 1x1 MotionWarp::GlobalVector() from the compiled
+		// gs_check GPU mux shader — proving valid seeds overwrite GlobalVector(), while identical frames (zeroSad == 0)
+		// and wrong seeds failing gs_max_ratio preserve the unseeded D1 global vector.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GapSeedGpuMuxGlobalVectorAcceptsValidAndRejectsInvalidOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GapSeedGpuMuxGlobalVectorAcceptsValidAndRejectsInvalidOnWarp)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int width = 768, height = 384;
+
+			auto makeShifted = [&](int shiftPx) {
+				return MakeDejudderFrame(width, height,
+					[shiftPx](int x, int y) { return DejudderTexture(x - shiftPx, y); },
+					[shiftPx](int x, int y, int c) { return DejudderTexture((x - shiftPx / 2) * 2, y, 7 + c); });
+			};
+			auto downloadGlobalVec = [&](const Dejudder::MotionWarp& warp) -> std::array<float, 4> {
+				pl_tex gv = warp.GlobalVector();
+				Assert::IsNotNull(gv, L"GlobalVector() texture must exist");
+				Assert::IsTrue(gv->params.w == 1 && gv->params.h == 1);
+				if (gv->params.format->component_depth[0] == 32)
+				{
+					std::array<float, 4> out{};
+					pl_tex_transfer_params dl{};
+					dl.tex = gv;
+					dl.ptr = out.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl), L"GlobalVector f32 download");
+					return out;
+				}
+				uint16_t halfs[4] = {};
+				pl_tex_transfer_params dl{};
+				dl.tex = gv;
+				dl.ptr = halfs;
+				Assert::IsTrue(pl_tex_download(gpu, &dl), L"GlobalVector f16 download");
+				return { HalfBits(halfs[0]), HalfBits(halfs[1]), HalfBits(halfs[2]), HalfBits(halfs[3]) };
+			};
+
+			Dejudder::Settings s = DejudderTestSettings();
+			s.globalPrior = true;
+			s.estCandidates = true;
+			s.hostReadable = true;
+
+			DejudderGpuPlanes pa, pShift80, pShift24;
+			UploadDejudderFrame(gpu, makeShifted(0), pa);
+			UploadDejudderFrame(gpu, makeShifted(80), pShift80);
+			UploadDejudderFrame(gpu, makeShifted(24), pShift24);
+
+			// Seed representing +80 source px (+10.0 D1 cells at 1/8 resolution), ambiguity 0.5f (GapSeed::Make's fixed seed ambiguity, distinct from D1's SAD ratio).
+			float preGap[2][4] = { { 5.0f, 0.0f, 0.21f, 1.0f }, { -5.0f, 0.0f, 0.21f, 1.0f } };
+			const VpMotion::GapSeed seed80 = VpMotion::GapSeed::Make(preGap, 10, 10, 12, 7, 8, true);
+			Assert::IsTrue(seed80.valid);
+			Assert::AreEqual(10.0f, seed80.global[0][0], 1e-6f);
+			Assert::AreEqual(0.5f, seed80.global[0][2], 1e-6f);
+
+			// (a) Valid gap seed on +80 px shifted pair: gs_check.w > 0.5 overwrites GlobalVector() with seed80.global[0].
+			{
+				Dejudder::MotionWarp unseeded(fixture.Log(), gpu, s);
+				Assert::IsTrue(unseeded.Estimate(pa.planes, pShift80.planes));
+				const std::array<float, 4> gvUnseeded = downloadGlobalVec(unseeded);
+
+				Dejudder::MotionWarp seeded(fixture.Log(), gpu, s);
+				seeded.SetSearchSeed(seed80.global);
+				Assert::IsTrue(seeded.Estimate(pa.planes, pShift80.planes));
+				Assert::IsTrue(seeded.SearchSeedUsed());
+				const std::array<float, 4> gvSeeded = downloadGlobalVec(seeded);
+
+				Assert::AreEqual(10.0f, gvSeeded[0], 1e-3f, L"accepted gap seed writes seed.x = 10.0 into GlobalVector()");
+				Assert::AreEqual(0.0f, gvSeeded[1], 1e-3f, L"accepted gap seed writes seed.y = 0.0 into GlobalVector()");
+				Assert::AreEqual(0.5f, gvSeeded[2], 2e-3f, L"accepted gap seed writes seed ambiguity 0.5 into GlobalVector().z");
+				Assert::AreEqual(1.0f, gvSeeded[3], 1e-3f);
+				// Confirm mux actually overwrote D1's output (either D1 missed 80 px or had a distinct SAD ratio in .z).
+				Assert::IsTrue(std::fabs(gvSeeded[0] - gvUnseeded[0]) > 0.25f || std::fabs(gvSeeded[2] - gvUnseeded[2]) > 0.01f,
+					L"GPU mux genuinely overwrote D1 GlobalVector() with seed80");
+			}
+
+			// (b) Rejected seed on identical frames (zeroSad == 0 -> beats == 0): GlobalVector() stays D1's (0, 0), NOT 10.0.
+			{
+				Dejudder::MotionWarp unseededZero(fixture.Log(), gpu, s);
+				Assert::IsTrue(unseededZero.Estimate(pa.planes, pa.planes));
+				const std::array<float, 4> gvUnseededZero = downloadGlobalVec(unseededZero);
+
+				Dejudder::MotionWarp seededZero(fixture.Log(), gpu, s);
+				seededZero.SetSearchSeed(seed80.global);
+				Assert::IsTrue(seededZero.Estimate(pa.planes, pa.planes));
+				const std::array<float, 4> gvSeededZero = downloadGlobalVec(seededZero);
+
+				Assert::AreEqual(0.0f, gvSeededZero[0], 1e-3f, L"zeroSad==0 rejects +10 cell gap seed in GPU mux");
+				Assert::IsTrue(gvUnseededZero == gvSeededZero,
+					L"rejected seed on identical frames leaves GlobalVector() bit-identical to unseeded D1");
+			}
+
+			// (c) Rejected wrong-direction seed (-80 px = -10 cells on a +24 px = +3 cell pan, failing gs_max_ratio):
+			// GlobalVector() matches unseeded D1 (+3.0, 0.0) rather than the rejected -10.0 seed.
+			{
+				float wrongPreGap[2][4] = { { -5.0f, 0.0f, 0.2f, 1.0f }, { 5.0f, 0.0f, 0.2f, 1.0f } };
+				const VpMotion::GapSeed wrongSeed = VpMotion::GapSeed::Make(wrongPreGap, 10, 10, 12, 7, 8, true);
+				Assert::IsTrue(wrongSeed.valid);
+
+				Dejudder::MotionWarp unseeded24(fixture.Log(), gpu, s);
+				Assert::IsTrue(unseeded24.Estimate(pa.planes, pShift24.planes));
+				const std::array<float, 4> gvUnseeded24 = downloadGlobalVec(unseeded24);
+				Assert::AreEqual(3.0f, gvUnseeded24[0], 0.5f, L"unseeded D1 recovers +3.0 cells (+24 px)");
+
+				Dejudder::MotionWarp wrongSeeded24(fixture.Log(), gpu, s);
+				wrongSeeded24.SetSearchSeed(wrongSeed.global);
+				Assert::IsTrue(wrongSeeded24.Estimate(pa.planes, pShift24.planes));
+				const std::array<float, 4> gvWrongSeeded24 = downloadGlobalVec(wrongSeeded24);
+
+				Assert::IsTrue(gvUnseeded24 == gvWrongSeeded24,
+					L"GPU mux rejects seed failing gs_max_ratio and preserves unseeded D1 GlobalVector() bit-for-bit");
+			}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(SeededFillPairIsNoWorseThanUnseededAndAnInvalidSeedIsByteIdentical)

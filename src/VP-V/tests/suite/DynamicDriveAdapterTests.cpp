@@ -6,6 +6,7 @@
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
+#include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
@@ -1761,26 +1762,152 @@ namespace VideoProcessorTest
 		// and FallbackStatus::Registry::EntriesInto preserves vector capacity across repeated merges.
 		TEST_METHOD(Group9AuditDriveHostSyncLookaheadCacheAndFallbackScratch)
 		{
-			// 1. POD1-M4: concurrent ParkForHoldover / ResumeAfterCalibration / SuspendForCalibration under stateMutex.
+			// 1. POD1-M4 (S6-H2): configured DynamicDriveHost (module != nullptr, holdoverMs == 500) under real
+			//    barrier-synchronized concurrent ParkForHoldover, SuspendForCalibration / ResumeAfterCalibration,
+			//    and ApplySnapshot adoption across 200 iterations, with RAII holdover drain.
 			{
+				struct PathwayAndHoldoverGuard
+				{
+					int prevPathway;
+					PathwayAndHoldoverGuard() : prevPathway(Vpv::RunningPathway::Value().load())
+					{
+						Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+						(void)LedDrive::EndHeldLedDrive("S6-H2 pre-clean");
+					}
+					~PathwayAndHoldoverGuard()
+					{
+						(void)LedDrive::EndHeldLedDrive("S6-H2 cleanup");
+						Vpv::RunningPathway::SetForTesting(prevPathway);
+					}
+				} guard;
+
+				auto projector = std::make_shared<FakeProjector>();
+				std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+				LedDrive::DynamicDriveShared shared(walkObserver);
 				std::mutex state;
 				LedDrive::DynamicDriveHost host(state);
+				host.SetPortFactoryForTest([projector] { return std::make_unique<FakePort>(projector); });
+
 				LedDrive::HostContext ctx;
-				std::atomic<bool> stop{ false };
-				std::thread t1([&]() {
-					for (int i = 0; i < 64 && !stop.load(std::memory_order_relaxed); ++i)
-						host.ParkForHoldover(ctx);
-				});
-				std::thread t2([&]() {
-					for (int i = 0; i < 64 && !stop.load(std::memory_order_relaxed); ++i)
+				ctx.frame = &shared;
+				AdapterConfig activeCfg(
+					"[general]\nfile_led_holdover_ms: 500\n"
+					"[projector.default]\nprotocol: none\n"
+					"[led_drive.default]\nenabled: on\nmode: log_only\n");
+
+				{
+					std::lock_guard<std::mutex> lock(state);
+					host.ApplySnapshot(activeCfg.config, "file", ctx);
+				}
+				Assert::IsTrue(host.Rejection().empty(), L"configured S6-H2 DynamicDriveHost snapshot must be valid");
+				Assert::AreEqual(500u, host.HoldoverMs(), L"file source snapshot must configure HoldoverMs == 500");
+				Assert::IsTrue(static_cast<bool>(host.Module()), L"DynamicDriveHost must hold a live LedDriveModule before race");
+
+				// Prove both non-vacuous paths deterministically on the configured host before launching the 3-thread race:
+				Assert::IsTrue(host.SuspendForCalibration(ctx), L"SuspendForCalibration must stop active module");
+				Assert::IsTrue(host.Suspended(), L"host must report Suspended() == true during calibration");
+				host.ResumeAfterCalibration(ctx);
+				Assert::IsFalse(host.Suspended(), L"ResumeAfterCalibration must clear Suspended()");
+				Assert::IsTrue(static_cast<bool>(host.Module()), L"ResumeAfterCalibration must restore active module");
+
+				host.ParkForHoldover(ctx);
+				Assert::IsTrue(LedDrive::ProcessLedDriveHoldover().Parked(),
+					L"ParkForHoldover with holdoverMs=500 must park module in ProcessLedDriveHoldover");
+				{
+					std::lock_guard<std::mutex> lock(state);
+					host.ApplySnapshot(activeCfg.config, "file", ctx);
+				}
+				Assert::IsFalse(LedDrive::ProcessLedDriveHoldover().Parked(),
+					L"ApplySnapshot with matching signature must adopt parked module");
+				Assert::IsTrue(static_cast<bool>(host.Module()));
+
+				constexpr int kIters = 200;
+				constexpr int kMaxT3Iters = 10000;
+				std::atomic<int> ready{ 0 };
+				std::atomic<bool> go{ false };
+				std::atomic<bool> t2Done{ false };
+				std::atomic<int> suspendHits{ 0 };
+
+				struct RaceJoinGuard
+				{
+					std::atomic<bool>& goFlag;
+					std::atomic<bool>& doneFlag;
+					std::thread t1, t2, t3;
+					RaceJoinGuard(std::atomic<bool>& g, std::atomic<bool>& d) : goFlag(g), doneFlag(d) {}
+					~RaceJoinGuard()
 					{
-						host.SuspendForCalibration(ctx);
-						host.ResumeAfterCalibration(ctx);
+						doneFlag.store(true, std::memory_order_release);
+						goFlag.store(true, std::memory_order_release);
+						if (t1.joinable()) t1.join();
+						if (t2.joinable()) t2.join();
+						if (t3.joinable()) t3.join();
+					}
+				} threads(go, t2Done);
+
+				threads.t1 = std::thread([&]() {
+					ready.fetch_add(1, std::memory_order_acq_rel);
+					while (!go.load(std::memory_order_acquire))
+						std::this_thread::yield();
+					for (int i = 0; i < kIters; ++i)
+					{
+						host.ParkForHoldover(ctx);
+						if ((i & 3) == 0)
+							std::this_thread::yield();
 					}
 				});
-				t1.join();
-				t2.join();
-				Assert::IsFalse(host.Suspended(), L"concurrent park/calibration cycle leaves host unsuspended");
+				threads.t2 = std::thread([&]() {
+					ready.fetch_add(1, std::memory_order_acq_rel);
+					while (!go.load(std::memory_order_acquire))
+						std::this_thread::yield();
+					for (int i = 0; i < kIters; ++i)
+					{
+						if (host.SuspendForCalibration(ctx))
+							suspendHits.fetch_add(1, std::memory_order_relaxed);
+						host.ResumeAfterCalibration(ctx);
+						if ((i & 3) == 1)
+							std::this_thread::yield();
+					}
+					t2Done.store(true, std::memory_order_release);
+				});
+				threads.t3 = std::thread([&]() {
+					ready.fetch_add(1, std::memory_order_acq_rel);
+					while (!go.load(std::memory_order_acquire))
+						std::this_thread::yield();
+					// Keep re-adopting parked modules under stateMutex until t2 completes its calibration loop
+					// so OS thread scheduling skew can never starve t2 of live modules during the concurrent race.
+					for (int i = 0; i < kIters || (!t2Done.load(std::memory_order_acquire) && i < kMaxT3Iters); ++i)
+					{
+						{
+							std::lock_guard<std::mutex> lock(state);
+							host.ApplySnapshot(activeCfg.config, "file", ctx);
+						}
+						if ((i & 3) == 2 || i >= kIters)
+							std::this_thread::yield();
+					}
+				});
+
+				while (ready.load(std::memory_order_acquire) < 3)
+					std::this_thread::yield();
+				go.store(true, std::memory_order_release);
+
+				threads.t1.join();
+				threads.t2.join();
+				threads.t3.join();
+
+				// Genuine concurrent-overlap assertion (zero post-join fallback): t2 MUST have suspended a live module during the race.
+				Assert::IsTrue(suspendHits.load(std::memory_order_relaxed) > 0,
+					L"calibration suspend/resume path must execute on a live module during concurrent race");
+				// If t1 parked on the final iteration after t3 finished, adopt/drain cleanly under stateMutex and verify final invariants.
+				{
+					std::lock_guard<std::mutex> lock(state);
+					host.ApplySnapshot(activeCfg.config, "file", ctx);
+				}
+				Assert::IsFalse(host.Suspended(), L"concurrent park/calibration/adopt cycle must leave host unsuspended");
+				Assert::IsTrue(static_cast<bool>(host.Module()), L"host must hold clean live module after recovery");
+				(void)host.StopForShutdown(ctx);
+				(void)LedDrive::EndHeldLedDrive("S6-H2 post-race drain");
+				Assert::IsFalse(LedDrive::ProcessLedDriveHoldover().Parked(),
+					L"holdover slot must be completely drained on exit");
 			}
 
 			// 2. POD1-M7: LookaheadObserver calls IPredictionSink::Config() once per ConfigGeneration (not 2x per frame).

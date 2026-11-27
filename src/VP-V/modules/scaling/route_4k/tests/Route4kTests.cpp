@@ -19,6 +19,7 @@
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
+#include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <libplacebo/d3d11.h>
@@ -154,6 +155,9 @@ namespace Route4kTestsNs
 				L"scaling.route_4k must run strictly before scaling.refine (110)");
 			Assert::IsTrue(route.order < output.order && output.order == 160,
 				L"scaling.route_4k must run strictly before scaling.output (160)");
+			Assert::IsTrue(EntranceSegment::StageFor(PipelineSlots::Id::ScalingRoute4k) == EntranceSegment::Stage::Route4k);
+			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::Stage::Route4k),
+				L"S3-B2: graduated Status::Built scaling.route_4k slot must be wired in EntranceSegment (not a no-op Placeholder)");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(OffSlotOffOriginalByteIdenticalAndZeroGpuCost)
@@ -894,6 +898,403 @@ namespace Route4kTestsNs
 				(L"POD2-M8: GPU weighted Route4k blend must match HybridBlend::Weight(wBase,e,g,m), maxErr=" + std::to_wstring(maxErr)).c_str());
 			Assert::IsTrue(maxVsSharp > 0.02f,
 				L"POD2-M8 negative control: edge/grain/motion terms must move output strictly away from sharp-only branch");
+		}
+
+		// S3-H2 (1): Active crop clamping (CROP_CLAMP_BODY) on BOTH 2-plane (NV12/P010) and 3-plane (YUV420P)
+		// letterbox frames scales out.crop accurately and eliminates Lanczos-3 bar-border ringing; paired with
+		// a same-input full-crop negative control proving Lanczos-3 rings across the bar step when unclamped.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ActiveCropClampingPreventsBarRingingOnTwoAndThreePlaneYuv)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ActiveCropClampingPreventsBarRingingOnTwoAndThreePlaneYuv)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int sw = 64, sh = 48, dw = 128, dh = 96;
+			const int cw = sw / 2, ch = sh / 2, dcw = dw / 2, dch = dh / 2;
+
+			std::vector<uint16_t> lumaRaw(static_cast<size_t>(sw) * sh, 0u);
+			for (int y = 0; y < sh; ++y)
+			{
+				const uint16_t code = (y >= 8 && y < 40) ? static_cast<uint16_t>(std::lround(0.90 * 65535.0)) : 0u;
+				for (int x = 0; x < sw; ++x)
+					lumaRaw[static_cast<size_t>(y) * sw + x] = code;
+			}
+			std::vector<uint16_t> uvRaw(static_cast<size_t>(cw) * ch * 2u, 0u);
+			std::vector<uint16_t> cbRaw(static_cast<size_t>(cw) * ch, 0u);
+			std::vector<uint16_t> crRaw(static_cast<size_t>(cw) * ch, 0u);
+			for (int y = 0; y < ch; ++y)
+			{
+				const bool active = (y >= 4 && y < 20);
+				const uint16_t cb = static_cast<uint16_t>(std::lround((active ? 0.80 : 0.50) * 65535.0));
+				const uint16_t cr = static_cast<uint16_t>(std::lround((active ? 0.25 : 0.50) * 65535.0));
+				for (int x = 0; x < cw; ++x)
+				{
+					const size_t idx = static_cast<size_t>(y) * cw + x;
+					uvRaw[idx * 2u + 0] = cb;
+					uvRaw[idx * 2u + 1] = cr;
+					cbRaw[idx] = cb;
+					crRaw[idx] = cr;
+				}
+			}
+
+			pl_tex_params lp{};
+			lp.w = sw; lp.h = sh; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = lumaRaw.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &lp));
+			pl_tex_params uvp{};
+			uvp.w = cw; uvp.h = ch; uvp.format = pl_find_named_fmt(gpu, "rg16"); uvp.sampleable = true; uvp.initial_data = uvRaw.data();
+			TexGuard uvTex(gpu, pl_tex_create(gpu, &uvp));
+			pl_tex_params cbp = lp;
+			cbp.w = cw; cbp.h = ch; cbp.initial_data = cbRaw.data();
+			TexGuard cbTex(gpu, pl_tex_create(gpu, &cbp));
+			pl_tex_params crp = cbp;
+			crp.initial_data = crRaw.data();
+			TexGuard crTex(gpu, pl_tex_create(gpu, &crp));
+			Assert::IsTrue(yTex.tex && uvTex.tex && cbTex.tex && crTex.tex);
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 1.0f;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+			cfg.sharpAntiring = 0.0f;   // zero antiringing so unclamped Lanczos-3 rings strongly across the bar step
+			cfg.preferFloat32 = true;
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
+			Assert::IsTrue(plan.shouldRun);
+
+			for (const int numPlanes : { 2, 3 })
+			{
+				pl_frame src{};
+				src.num_planes = numPlanes;
+				src.planes[0].texture = yTex.tex;
+				src.planes[0].components = 1;
+				src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				if (numPlanes == 2)
+				{
+					src.planes[1].texture = uvTex.tex;
+					src.planes[1].components = 2;
+					src.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+					src.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+					src.planes[1].shift_x = -0.5f;
+				}
+				else
+				{
+					src.planes[1].texture = cbTex.tex;
+					src.planes[1].components = 1;
+					src.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+					src.planes[1].shift_x = -0.5f;
+					src.planes[2].texture = crTex.tex;
+					src.planes[2].components = 1;
+					src.planes[2].component_mapping[0] = PL_CHANNEL_CR;
+					src.planes[2].shift_x = -0.5f;
+				}
+				src.crop = { 0.0f, 8.0f, static_cast<float>(sw), 40.0f };
+
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0),
+					Wide("Route4k crop-clamp Apply failed: " + mod.LastError()).c_str());
+				Assert::AreEqual(0.0f, out.crop.x0, 1e-5f);
+				Assert::AreEqual(16.0f, out.crop.y0, 1e-5f);
+				Assert::AreEqual(static_cast<float>(dw), out.crop.x1, 1e-5f);
+				Assert::AreEqual(80.0f, out.crop.y1, 1e-5f);
+
+				std::vector<float> gotY;
+				Assert::IsTrue(DownloadFloats(gpu, out.planes[0].texture, gotY));
+				float maxActiveYErr = 0.0f;
+				for (int y = 16; y < 80; ++y)
+					for (int x = 0; x < dw; ++x)
+						maxActiveYErr = (std::max)(maxActiveYErr, std::fabs(gotY[static_cast<size_t>(y) * dw + x] - 0.90f));
+				Assert::IsTrue(maxActiveYErr <= 2e-4f,
+					(L"CROP_CLAMP_BODY must prevent bar ringing into active luma (maxErr=" + std::to_wstring(maxActiveYErr) + L")").c_str());
+
+				if (numPlanes == 2)
+				{
+					std::vector<float> gotUv;
+					Assert::IsTrue(DownloadFloatComponents(gpu, out.planes[1].texture, 2, gotUv));
+					for (int cy = 8; cy < 40; ++cy)
+						for (int cx = 0; cx < dcw; ++cx)
+						{
+							const size_t idx = (static_cast<size_t>(cy) * dcw + cx) * 2u;
+							Assert::IsTrue(std::fabs(gotUv[idx + 0] - 0.80f) <= 2e-4f && std::fabs(gotUv[idx + 1] - 0.25f) <= 2e-4f);
+						}
+				}
+				else
+				{
+					Assert::AreEqual(dcw, out.planes[1].texture->params.w);
+					Assert::AreEqual(dch, out.planes[1].texture->params.h);
+					Assert::AreEqual(dcw, out.planes[2].texture->params.w);
+					Assert::AreEqual(dch, out.planes[2].texture->params.h);
+					std::vector<float> gotCb, gotCr;
+					Assert::IsTrue(DownloadFloats(gpu, out.planes[1].texture, gotCb));
+					Assert::IsTrue(DownloadFloats(gpu, out.planes[2].texture, gotCr));
+					for (int cy = 8; cy < 40; ++cy)
+						for (int cx = 0; cx < dcw; ++cx)
+						{
+							const size_t idx = static_cast<size_t>(cy) * dcw + cx;
+							Assert::IsTrue(std::fabs(gotCb[idx] - 0.80f) <= 2e-4f && std::fabs(gotCr[idx] - 0.25f) <= 2e-4f);
+						}
+				}
+
+				// Mandatory same-input negative control: full-frame crop {0, 0, sw, sh} leaves bars unclamped -> Lanczos-3 rings!
+				pl_frame unclampedSrc = src;
+				unclampedSrc.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				pl_frame unclampedOut{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, unclampedSrc, plan, cfg, unclampedOut, 1));
+				std::vector<float> unclampedY;
+				Assert::IsTrue(DownloadFloats(gpu, unclampedOut.planes[0].texture, unclampedY));
+				float maxUnclampedRing = 0.0f;
+				for (int y = 16; y < 24; ++y)
+					for (int x = 8; x < dw - 8; ++x)
+						maxUnclampedRing = (std::max)(maxUnclampedRing, std::fabs(unclampedY[static_cast<size_t>(y) * dw + x] - 0.90f));
+				Assert::IsTrue(maxUnclampedRing > 0.03f,
+					(L"negative control: unclamped Lanczos-3 must ring across the black letterbox bar border, maxRing=" +
+						std::to_wstring(maxUnclampedRing)).c_str());
+			}
+		}
+
+		// S3-H2 (2): One-axis GPU upscale (H-only 64x96 -> 128x96 and V-only 128x48 -> 128x96) routes through safeFilter,
+		// does NOT engage the static-hybrid-weights Fallback(), and preserves 1-px Nyquist stripes on the 1:1 axis untouched.
+		BEGIN_TEST_METHOD_ATTRIBUTE(OneAxisGpuUpscaleUsesSafeFilterReleasesFallbackAndPreservesNyquist)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OneAxisGpuUpscaleUsesSafeFilterReleasesFallbackAndPreservesNyquist)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+			pl_fmt r32f = pl_find_named_fmt(gpu, "r32f");
+			Assert::IsNotNull(r32f);
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 0.75f;   // non-zero wBase, yet oneAxis forces safeOnly (staticWeightsActive == false)!
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+			cfg.preferFloat32 = true;
+
+			// Case A: H-only upscale (64x96 -> 128x96) with vertical 1-px Nyquist stripes (vary in Y only).
+			{
+				const int sw = 64, sh = 96, dw = 128, dh = 96;
+				std::vector<float> srcPx(static_cast<size_t>(sw) * sh);
+				for (int y = 0; y < sh; ++y)
+					for (int x = 0; x < sw; ++x)
+						srcPx[static_cast<size_t>(y) * sw + x] = (y & 1) ? 0.85f : 0.15f;
+
+				pl_tex_params sp{};
+				sp.w = sw; sp.h = sh; sp.format = r32f; sp.sampleable = true; sp.initial_data = srcPx.data();
+				TexGuard srcTex(gpu, pl_tex_create(gpu, &sp));
+				Assert::IsNotNull(srcTex.tex);
+
+				pl_frame src{};
+				src.num_planes = 1;
+				src.planes[0].texture = srcTex.tex;
+				src.planes[0].components = 1;
+				src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+				const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
+				Assert::IsTrue(plan.shouldRun && plan.oneAxis);
+
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0));
+				Assert::IsTrue(mod.Status().find("(safe,") != std::string::npos,
+					Wide("one-axis Status() must report safe branch: " + mod.Status()).c_str());
+				Assert::IsFalse(mod.Fallback().engaged,
+					L"one-axis safeOnly GPU upscale must NOT engage static hybrid weights Fallback()");
+
+				std::vector<float> got;
+				Assert::IsTrue(DownloadFloats(gpu, out.planes[0].texture, got));
+				for (int y = 0; y < dh; ++y)
+				{
+					const float want = (y & 1) ? 0.85f : 0.15f;
+					for (int x = 0; x < dw; ++x)
+						Assert::IsTrue(std::fabs(got[static_cast<size_t>(y) * dw + x] - want) <= 1e-4f,
+							L"H-only upscale must preserve 1:1 vertical Nyquist stripes untouched");
+				}
+			}
+
+			// Case B: V-only upscale (128x48 -> 128x96) with horizontal 1-px Nyquist stripes (vary in X only).
+			{
+				const int sw = 128, sh = 48, dw = 128, dh = 96;
+				std::vector<float> srcPx(static_cast<size_t>(sw) * sh);
+				for (int y = 0; y < sh; ++y)
+					for (int x = 0; x < sw; ++x)
+						srcPx[static_cast<size_t>(y) * sw + x] = (x & 1) ? 0.82f : 0.18f;
+
+				pl_tex_params sp{};
+				sp.w = sw; sp.h = sh; sp.format = r32f; sp.sampleable = true; sp.initial_data = srcPx.data();
+				TexGuard srcTex(gpu, pl_tex_create(gpu, &sp));
+				Assert::IsNotNull(srcTex.tex);
+
+				pl_frame src{};
+				src.num_planes = 1;
+				src.planes[0].texture = srcTex.tex;
+				src.planes[0].components = 1;
+				src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+				const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
+				Assert::IsTrue(plan.shouldRun && plan.oneAxis);
+
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0));
+				Assert::IsTrue(mod.Status().find("(safe,") != std::string::npos);
+				Assert::IsFalse(mod.Fallback().engaged);
+
+				std::vector<float> got;
+				Assert::IsTrue(DownloadFloats(gpu, out.planes[0].texture, got));
+				for (int y = 0; y < dh; ++y)
+					for (int x = 0; x < dw; ++x)
+					{
+						const float want = (x & 1) ? 0.82f : 0.18f;
+						Assert::IsTrue(std::fabs(got[static_cast<size_t>(y) * dw + x] - want) <= 1e-4f,
+							L"V-only upscale must preserve 1:1 horizontal Nyquist stripes untouched");
+					}
+			}
+		}
+
+		// S3-H2 (3): Independent analytical subsampled chroma-siting linear ramp (shift_x = -0.5 vs 0.0, zero ScalerPass
+		// self-reference!), F16 FormatNote() when preferFloat32 = false, and 2-axis Fallback() engagement vs wBase = 0 release.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AnalyticalChromaSitingRampHalfFloatFormatNoteAndFallbackContract)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AnalyticalChromaSitingRampHalfFloatFormatNoteAndFallbackContract)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int sw = 64, sh = 48, dw = 128, dh = 96;
+			const int cw = sw / 2, ch = sh / 2, dcw = dw / 2, dch = dh / 2;
+
+			std::vector<float> lumaSrc(static_cast<size_t>(sw) * sh, 0.5f);
+			pl_fmt r32f = pl_find_named_fmt(gpu, "r32f");
+			pl_fmt rg32f = pl_find_named_fmt(gpu, "rg32f");
+			Assert::IsTrue(r32f != nullptr && rg32f != nullptr);
+
+			pl_tex_params lp{};
+			lp.w = sw; lp.h = sh; lp.format = r32f; lp.sampleable = true; lp.initial_data = lumaSrc.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &lp));
+			Assert::IsNotNull(yTex.tex);
+
+			// Physical continuous chroma field C(X_norm, Y_norm) = 0.15 + 0.60 * (X / sw) + 0.20 * (Y / sh).
+			// In libplacebo's siting model, input chroma texel (cx, cy) sits at luma position (2*(cx + 0.5) + shift_x, 2*(cy + 0.5) + shift_y);
+			// after 2x edge-aligned resample, output chroma texel (ox, oy) sits at output luma position (2*(ox + 0.5) + out_shift_x, 2*(oy + 0.5) + out_shift_y).
+			for (const float shiftX : { -0.5f, 0.0f })
+			{
+				const float shiftY = (shiftX < 0.0f) ? -0.5f : 0.0f;
+				std::vector<float> chromaIn(static_cast<size_t>(cw) * ch * 2u, 0.0f);
+				for (int cy = 0; cy < ch; ++cy)
+					for (int cx = 0; cx < cw; ++cx)
+					{
+						const double lumaX = 2.0 * (static_cast<double>(cx) + 0.5) + shiftX;
+						const double lumaY = 2.0 * (static_cast<double>(cy) + 0.5) + shiftY;
+						const size_t idx = (static_cast<size_t>(cy) * cw + cx) * 2u;
+						chromaIn[idx + 0] = static_cast<float>(0.15 + 0.60 * (lumaX / sw));
+						chromaIn[idx + 1] = static_cast<float>(0.20 + 0.50 * (lumaY / sh));
+					}
+				pl_tex_params cp{};
+				cp.w = cw; cp.h = ch; cp.format = rg32f; cp.sampleable = true; cp.initial_data = chromaIn.data();
+				TexGuard cTex(gpu, pl_tex_create(gpu, &cp));
+				Assert::IsNotNull(cTex.tex);
+
+				pl_frame src{};
+				src.num_planes = 2;
+				src.planes[0].texture = yTex.tex;
+				src.planes[0].components = 1;
+				src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				src.planes[1].texture = cTex.tex;
+				src.planes[1].components = 2;
+				src.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+				src.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+				src.planes[1].shift_x = shiftX;
+				src.planes[1].shift_y = shiftY;
+				src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+				Route4k::Config cfg;
+				cfg.mode = Route4k::Mode::Always4k;
+				cfg.wBase = 0.5f;
+				Assert::IsTrue(Route4k::ParseKernel("catmull_rom", cfg.sharpFilter));   // exact on linear ramps
+				Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+				cfg.sharpAntiring = 0.0f;
+				cfg.preferFloat32 = true;
+				const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
+
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0));
+				Assert::IsTrue(mod.Fallback().engaged && mod.Fallback().reason.find("static hybrid weights") != std::string::npos);
+
+				std::vector<float> gotUv;
+				Assert::IsTrue(DownloadFloatComponents(gpu, out.planes[1].texture, 2, gotUv));
+				float maxAnalyticalErr = 0.0f;
+				float maxWrongShiftErr = 0.0f;
+				// 1.0 output-luma-px wrong siting control for both inputs:
+				//   shiftX == -0.5f -> out.shift_x == -1.0f vs wrongShift == 0.0  (|delta| == 1.0 px)
+				//   shiftX ==  0.0f -> out.shift_x ==  0.0f vs wrongShift == -1.0 (|delta| == 1.0 px)
+				const double wrongShift = (shiftX < 0.0f) ? 0.0 : -1.0;
+				const float expectedShiftDelta = static_cast<float>(
+					0.60 * std::fabs(static_cast<double>(out.planes[1].shift_x) - wrongShift) / static_cast<double>(dw));
+				for (int oy = 6; oy < dch - 6; ++oy)
+					for (int ox = 6; ox < dcw - 6; ++ox)
+					{
+						const double outLumaX = 2.0 * (static_cast<double>(ox) + 0.5) + out.planes[1].shift_x;
+						const double outLumaY = 2.0 * (static_cast<double>(oy) + 0.5) + out.planes[1].shift_y;
+						const float wantCb = static_cast<float>(0.15 + 0.60 * (outLumaX / dw));
+						const float wantCr = static_cast<float>(0.20 + 0.50 * (outLumaY / dh));
+						const double wrongLumaX = 2.0 * (static_cast<double>(ox) + 0.5) + wrongShift;
+						const float wrongCb = static_cast<float>(0.15 + 0.60 * (wrongLumaX / dw));
+						const size_t idx = (static_cast<size_t>(oy) * dcw + ox) * 2u;
+						maxAnalyticalErr = (std::max)(maxAnalyticalErr, std::fabs(gotUv[idx + 0] - wantCb));
+						maxAnalyticalErr = (std::max)(maxAnalyticalErr, std::fabs(gotUv[idx + 1] - wantCr));
+						maxWrongShiftErr = (std::max)(maxWrongShiftErr, std::fabs(gotUv[idx + 0] - wrongCb));
+					}
+				Assert::IsTrue(maxAnalyticalErr <= 2e-4f,
+					(L"analytical chroma siting ramp error too high: " + std::to_wstring(maxAnalyticalErr)).c_str());
+				Assert::IsTrue(maxWrongShiftErr >= 0.9f * expectedShiftDelta && maxWrongShiftErr > 3e-3f,
+					L"negative control: 1-px mismatched chroma siting shift diverges from analytical ramp");
+			}
+
+			// F16 FormatNote() when preferFloat32 = false, and Fallback() release when wBase = 0.0f (safeOnly).
+			{
+				pl_frame src{};
+				src.num_planes = 1;
+				src.planes[0].texture = yTex.tex;
+				src.planes[0].components = 1;
+				src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+				Route4k::Config f16Cfg;
+				f16Cfg.mode = Route4k::Mode::Always4k;
+				f16Cfg.wBase = 0.5f;
+				f16Cfg.preferFloat32 = false;
+				const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, f16Cfg);
+
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				pl_frame outF16{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, f16Cfg, outF16, 0),
+					Wide("F16 Route4k::Apply failed: " + mod.LastError()).c_str());
+				Assert::AreEqual(16, outF16.planes[0].texture->params.format->component_depth[0]);
+				Assert::IsTrue(mod.FormatNote().find("route_4k blend: half float (f16 requested)") != std::string::npos,
+					Wide("expected F16 FormatNote(), got: " + mod.FormatNote()).c_str());
+				Assert::IsTrue(mod.Fallback().engaged);
+
+				Route4k::Config safeOnlyCfg = f16Cfg;
+				safeOnlyCfg.wBase = 0.0f;
+				pl_frame outSafe{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, safeOnlyCfg, outSafe, 1));
+				Assert::IsFalse(mod.Fallback().engaged, L"wBase=0.0f safeOnly must release static-weight Fallback()");
+			}
 		}
 	};
 }

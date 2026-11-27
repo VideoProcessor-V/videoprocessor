@@ -1795,17 +1795,14 @@ namespace VideoProcessorTest
 			};
 
 			// Part 1 & 2: Re-based 320x180 luma frame with fieldScale = 12.0 -> native 3840x2160 (nativeH = 2160 -> p11Block = 32,
-			// s1 grid 120x68, span = 3840x2188; whereas pre-fix BlockSizeFor(180) = 16 gave spanX = 1920 and p11Scale[0] = 320/(1920*320)
-			// vs toField[0]/spanX = 3840/3840 = 1.0 — off by 2x!).
+			// s1 grid 120x68, span = 3840x2176; whereas pre-fix BlockSizeFor(180) = 8 gave 33x23 / spanX = 960, 4x wrong!).
 			// Put 0 grain energy in left half of P11 s1 (bands smoothed) and strong grain energy in right half of P11 s1 (grain preserved).
-			// Wait: with pre-fix formula `luma->params.w / (spanX_wrong * w) = 1 / 1920` (where shader multiplies pixel coord `x` in `0..320`
-			// or UV? Let's check both via real GPU output: right-half grain zone x in [200, 300] maps to native x in [2400, 3600], s1.x in [75, 112]!).
-			// Under pre-fix formula, pixel x=240 sampled s1 at 240 / (16 * 120 * 320) * 320 = 240 / 1920 = 0.125 (LEFT half of s1 = 0 grain!),
-			// crushing right-half film grain! Under S3-H2 fix, pixel x=240 samples s1 at 240 * 12 / 3840 = 0.75 (RIGHT half of s1 = strong grain!),
-			// preserving right-half film grain!
+			// Under pre-fix formula, pixel x=255 sampled s1 at 255 / (8 * 120) = 0.266 -> bx = 31 < 60 (LEFT half of s1 = 0 grain!),
+			// crushing right-half contour protection! Under S3-H2 fix, pixel x=255 samples s1 at 255 * 12 / 3840 = 0.797 (RIGHT half!),
+			// preserving the right-half vertical contour!
 			{
 				const int W = 320, H = 180;
-				const double kFieldScale = 12.0; // native 3840x2160 -> BlockSizeFor(2160) == 32, BlockSizeFor(180) == 16!
+				const double kFieldScale = 12.0; // native 3840x2160 -> BlockSizeFor(2160) == 32, BlockSizeFor(180) == 8 (33x23)!
 				const int nativeW = 3840, nativeH = 2160;
 				const int p11Block = RegionEvidence::BlockSizeFor(nativeH);
 				Assert::AreEqual(32, p11Block, L"native 2160p uses 32-px P11 blocks");
@@ -1977,13 +1974,29 @@ namespace VideoProcessorTest
 				ownerDev.Release();
 			}
 
-			// Part 3 (S3-M1): Float32 plane with BTB (-0.05) and WTW (+1.08) preserves extended range without UNORM [0,1] clipping.
+			// Part 3 (S3-M1 + S5-H1 + S5-L1): Float32 plane with a wide monotonic quantized 16-row staircase inside BTB
+			// (-0.095..-0.067) and WTW (+1.105..+1.133) smooths banding while preserving extended range without UNORM [0,1]
+			// clipping, paired with:
+			//  (a) S5-L1 UNORM16 (r16) negative control proving UNORM16 clips BTB -> 0.0f and WTW -> 1.0f;
+			//  (b) S5-H1 Compact-storage kP10GrainSplit rejection on PL_FMT_FLOAT surfacing visible fallback
+			//      "Compact storage cannot represent float BTB/WTW".
 			{
-				const int W = 64, H = 32;
+				const int W = 256, H = 128;
 				std::vector<float> f32In(static_cast<size_t>(W) * H, 0.0f);
+				std::vector<uint16_t> u16ClippedIn(static_cast<size_t>(W) * H, 0u);
 				for (int y = 0; y < H; ++y)
+				{
+					const float bandStep = 0.004f * static_cast<float>(y / 16);
 					for (int x = 0; x < W; ++x)
-						f32In[static_cast<size_t>(y) * W + x] = (x < W / 2) ? -0.05f : 1.08f;
+					{
+						// Monotonic 16-row quantized staircase (~4.1 ten-bit codes per step) in BTB (left half) and WTW (right half);
+						// probed at x=32 and x=224 (96 px clear of the x=128 midpoint, well outside split_low + 32-px radius):
+						const float v = ((x < W / 2) ? -0.095f : 1.105f) + bandStep;
+						f32In[static_cast<size_t>(y) * W + x] = v;
+						const float clamped01 = (std::min)(1.0f, (std::max)(0.0f, v));
+						u16ClippedIn[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(clamped01 * 65535.0f));
+					}
+				}
 				pl_tex_params fp{};
 				fp.w = W; fp.h = H; fp.format = pl_find_named_fmt(gpu, "r32f"); fp.sampleable = true; fp.initial_data = f32In.data();
 				TexGuard fTex(gpu, pl_tex_create(gpu, &fp));
@@ -1996,13 +2009,69 @@ namespace VideoProcessorTest
 				fFrame.repr.levels = PL_COLOR_LEVELS_LIMITED;
 				fFrame.color = pl_color_space_bt709;
 
+				// S5-H1: Register a Compact-storage kP10GrainSplit frame on memo and verify VpDebander rejects Compact
+				// storage on PL_FMT_FLOAT with "Compact storage cannot represent float BTB/WTW" and falls back cleanly:
+				VpSkeleton::SkeletonMemo compactMemo;
+				compactMemo.SetHost(&compactMemo);
+				compactMemo.SetRenderThread(std::this_thread::get_id());
+				compactMemo.SetGpuDispatcherPresent(true);
+				compactMemo.SetGpuBudget(true, uint64_t(1) << 28);
+
+				pl_tex_params dummyTp{};
+				dummyTp.w = W; dummyTp.h = H; dummyTp.format = pl_find_named_fmt(gpu, "rg16f"); dummyTp.sampleable = true;
+				TexGuard dummySplitA(gpu, pl_tex_create(gpu, &dummyTp));
+				dummyTp.w = W; dummyTp.h = H; dummyTp.format = pl_find_named_fmt(gpu, "rg16"); dummyTp.sampleable = true;
+				TexGuard dummySplitB(gpu, pl_tex_create(gpu, &dummyTp));
+				dummyTp.w = (W + 15) / 16; dummyTp.h = (H + 15) / 16; dummyTp.format = pl_find_named_fmt(gpu, "rgba16f");
+				TexGuard dummyBlocks(gpu, pl_tex_create(gpu, &dummyTp));
+				Assert::IsTrue(dummySplitA.tex && dummySplitB.tex && dummyBlocks.tex);
+
+				G::Frame compactFrame{};
+				compactFrame.w = W;
+				compactFrame.h = H;
+				compactFrame.bw = (W + 15) / 16;
+				compactFrame.bh = (H + 15) / 16;
+				compactFrame.B = 16;
+				compactFrame.component = 0;
+				compactFrame.scale = 1.0;
+				compactFrame.codeUnit = 1.0 / 1023.0;
+				compactFrame.seq = 501u;
+				compactFrame.version = GrainSplit::kUnitVersion;
+				compactFrame.storage = GrainSplit::Storage::Compact;
+				compactFrame.split = dummySplitA.tex;
+				compactFrame.splitB = dummySplitB.tex;
+				compactFrame.blocks = dummyBlocks.tex;
+
+				VpSkeleton::OwnerFill compactP10Fill;
+				compactP10Fill.view = true;
+				compactP10Fill.frameScoped = true;
+				compactP10Fill.variantAxes = VpSkeleton::VariantKey::kAxisSize
+					| VpSkeleton::VariantKey::kAxisScale
+					| VpSkeleton::VariantKey::kAxisCodeUnit;
+				compactP10Fill.fill = [&compactFrame](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					out.gpu.resource = &compactFrame;
+					out.gpu.width = static_cast<uint32_t>(compactFrame.w);
+					out.gpu.height = static_cast<uint32_t>(compactFrame.h);
+					return true;
+				};
+				Assert::IsTrue(compactMemo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(compactP10Fill)) == Reg::Registered);
+
 				VpDebander::Params p;
-				p.thresholdCodes = 6.0;
+				p.thresholdCodes = 10.0;
+				p.radiusScale = 2.0;   // 32-px deband radius (grainScale 1.0, matching compactFrame.B=16) across 16-row steps
 				p.colorDepth = 10;
-				p.grainGuard = false;
+				p.grainGuard = true;
+				p.grainSplit = true;
+				p.sequence = 501u;
+				p.memo = &compactMemo;
+
 				DebandGuard debF32(gpu);
 				pl_frame outF32{};
 				Assert::IsTrue(debF32.mod.Apply(gpu, dispatch, fFrame, p, outF32));
+				Assert::AreEqual(1ull, debF32.mod.GrainGuardFallbacks());
+				Assert::IsTrue(debF32.mod.LastGrainGuardFallback().find("Compact storage cannot represent float BTB/WTW") != std::string::npos,
+					L"S5-H1: PL_FMT_FLOAT plane must reject Compact P10 storage visibly");
 				Assert::IsTrue(outF32.planes[0].texture->params.format->type == PL_FMT_FLOAT,
 					L"S3-M1: float32 source plane stays PL_FMT_FLOAT (never demoted to UNORM16)");
 
@@ -2015,8 +2084,323 @@ namespace VideoProcessorTest
 				std::vector<float> got(static_cast<size_t>(W) * H, 0.0f);
 				pl_tex_transfer_params dl{}; dl.tex = rd.tex; dl.ptr = got.data();
 				Assert::IsTrue(pl_tex_download(gpu, &dl));
-				Assert::AreEqual(-0.05f, got[8 * W + 8], 1e-4f, L"S3-M1: float32 BTB -0.05 preserved");
-				Assert::AreEqual(1.08f, got[8 * W + W - 8], 1e-4f, L"S3-M1: float32 WTW +1.08 preserved");
+
+				// Probe interior rows y in [32..96) at x=32 (BTB) and x=224 (WTW), 96 px clear of x=128:
+				// both stay unclamped outside [0, 1] AND staircase RMS residual off the straight ramp drops < 0.65 * inRms.
+				const int xBtb = 32, xWtw = 224;
+				double btbInSq = 0.0, btbOutSq = 0.0, wtwInSq = 0.0, wtwOutSq = 0.0;
+				int probeCount = 0;
+				for (int y = 32; y < 96; ++y)
+				{
+					const float rampOff = 0.004f * ((static_cast<float>(y) - 7.5f) / 16.0f);
+					const float btbRamp = -0.095f + rampOff;
+					const float wtwRamp = 1.105f + rampOff;
+					const float btbGot = got[static_cast<size_t>(y) * W + xBtb];
+					const float wtwGot = got[static_cast<size_t>(y) * W + xWtw];
+					Assert::IsTrue(btbGot < -0.07f, L"float32 BTB stays < -0.07f (unclamped)");
+					Assert::IsTrue(wtwGot > 1.10f, L"float32 WTW stays > 1.10f (unclamped)");
+					const double btbEi = static_cast<double>(f32In[static_cast<size_t>(y) * W + xBtb] - btbRamp);
+					const double btbEo = static_cast<double>(btbGot - btbRamp);
+					const double wtwEi = static_cast<double>(f32In[static_cast<size_t>(y) * W + xWtw] - wtwRamp);
+					const double wtwEo = static_cast<double>(wtwGot - wtwRamp);
+					btbInSq += btbEi * btbEi;
+					btbOutSq += btbEo * btbEo;
+					wtwInSq += wtwEi * wtwEi;
+					wtwOutSq += wtwEo * wtwEo;
+					++probeCount;
+				}
+				const double btbRmsIn = std::sqrt(btbInSq / probeCount), btbRmsOut = std::sqrt(btbOutSq / probeCount);
+				const double wtwRmsIn = std::sqrt(wtwInSq / probeCount), wtwRmsOut = std::sqrt(wtwOutSq / probeCount);
+				Assert::IsTrue(btbRmsOut < btbRmsIn * 0.65,
+					L"S5-H1: non-flat BTB staircase banding must be actively smoothed by VpDebander");
+				Assert::IsTrue(wtwRmsOut < wtwRmsIn * 0.65,
+					L"S5-H1: non-flat WTW staircase banding must be actively smoothed by VpDebander");
+				compactMemo.OnSeal(501u);
+
+				// S5-L1 negative control: UNORM16 (r16) representation of the exact same BTB/WTW input clips to [0.0, 1.0]:
+				pl_tex_params u16p{};
+				u16p.w = W; u16p.h = H; u16p.format = pl_find_named_fmt(gpu, "r16"); u16p.sampleable = true; u16p.initial_data = u16ClippedIn.data();
+				TexGuard u16Tex(gpu, pl_tex_create(gpu, &u16p));
+				Assert::IsNotNull(u16Tex.tex);
+				pl_frame u16Frame = fFrame;
+				u16Frame.planes[0].texture = u16Tex.tex;
+				u16Frame.repr.bits.sample_depth = 16; u16Frame.repr.bits.color_depth = 16; u16Frame.repr.bits.bit_shift = 0;
+				VpDebander::Params pU16;
+				pU16.thresholdCodes = 10.0;
+				pU16.radiusScale = 2.0;
+				pU16.colorDepth = 10;
+				pU16.grainGuard = false;
+				DebandGuard debU16(gpu);
+				pl_frame outU16{};
+				Assert::IsTrue(debU16.mod.Apply(gpu, dispatch, u16Frame, pU16, outU16));
+				pl_tex_params r16p{};
+				r16p.w = W; r16p.h = H; r16p.format = outU16.planes[0].texture->params.format; r16p.host_readable = true; r16p.blit_dst = true;
+				TexGuard rd16(gpu, pl_tex_create(gpu, &r16p));
+				pl_tex_blit_params bp16{}; bp16.src = outU16.planes[0].texture; bp16.dst = rd16.tex;
+				pl_tex_blit(gpu, &bp16);
+				pl_gpu_finish(gpu);
+				std::vector<uint16_t> got16(static_cast<size_t>(W) * H, 0u);
+				pl_tex_transfer_params dl16{}; dl16.tex = rd16.tex; dl16.ptr = got16.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl16));
+				Assert::AreEqual(0.0, static_cast<double>(got16[48 * W + xBtb]) / 65535.0, 1e-4,
+					L"S5-L1 negative control: UNORM16 clips BTB staircase to 0.0");
+				Assert::AreEqual(1.0, static_cast<double>(got16[48 * W + xWtw]) / 65535.0, 1e-4,
+					L"S5-L1 negative control: UNORM16 clips WTW staircase to 1.0");
+			}
+		}
+
+		// S5-H1: Active-picture letterbox crop protection (source.crop = {0, 24, 320, 156}) on a 320x180 frame
+		// with code-64 black bars (y < 24, y >= 156) adjacent to bright near-white active content (code 880 with
+		// subtle 2-code banding), tested across BOTH the P10 grain-split path and the kBandMemo fallback path
+		// (p10Frame == nullptr with uncropped kBandMemo + kP11RegionBlockStats registered in SkeletonMemo), paired
+		// with an uncropped (source.crop = {0,0,0,0}) same-input negative control proving black-bar pull-down bleed.
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderLetterboxCropPreventsBarBleedAcrossP10AndBandMemoPaths)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VpDebanderLetterboxCropPreventsBarBleedAcrossP10AndBandMemoPaths)
+		{
+			using Reg = VpSkeleton::SkeletonMemo::Registration;
+			namespace G = GrainSplit::Gpu;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+			struct DispCleanup { pl_dispatch d; ~DispCleanup() { if (d) pl_dispatch_destroy(&d); } } dispCleanup{ dispatch };
+
+			const int W = 320, H = 180, barH = 24;
+			std::vector<uint16_t> rawIn(static_cast<size_t>(W) * H, 0u);
+			for (int y = 0; y < H; ++y)
+			{
+				const bool inBar = (y < barH || y >= H - barH);
+				const int code10 = inBar ? 64 : (((y / 3) % 2 == 0) ? 879 : 881);
+				for (int x = 0; x < W; ++x)
+					rawIn[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(code10 << 6);
+			}
+
+			pl_tex_params yp{};
+			yp.w = W; yp.h = H; yp.format = pl_find_named_fmt(gpu, "r16"); yp.sampleable = true; yp.initial_data = rawIn.data();
+			pl_tex yTex = pl_tex_create(gpu, &yp);
+			Assert::IsNotNull(yTex);
+
+			// Uncropped half-res kBandMemo texture (160x90) simulating an uncropped Gaussian blur across y=24 (hy=12):
+			// half-rows near hy=12..14 carry heavy black-bar pull-down (~472 codes instead of ~880)!
+			const int hw = W / 2, hh = H / 2;
+			std::vector<float> uncroppedBandHalf(static_cast<size_t>(hw) * hh, 0.0f);
+			for (int hy = 0; hy < hh; ++hy)
+			{
+				double c10 = 880.0;
+				if (hy < barH / 2) c10 = 64.0;
+				else if (hy >= (H - barH) / 2) c10 = 64.0;
+				else if (hy <= barH / 2 + 2 || hy >= (H - barH) / 2 - 3) c10 = 472.0;   // uncropped bar blur bleed!
+				const float norm16 = static_cast<float>((c10 * 64.0) / 65535.0);
+				for (int hx = 0; hx < hw; ++hx)
+					uncroppedBandHalf[static_cast<size_t>(hy) * hw + hx] = norm16;
+			}
+			pl_tex_params bp{};
+			bp.w = hw; bp.h = hh; bp.format = pl_find_named_fmt(gpu, "r16f");
+			if (!bp.format) bp.format = pl_find_named_fmt(gpu, "r32f");
+			bp.sampleable = true; bp.initial_data = uncroppedBandHalf.data();
+			pl_tex uncroppedBandTex = pl_tex_create(gpu, &bp);
+			Assert::IsNotNull(uncroppedBandTex);
+
+			// Uncropped P11 s1 texture (40x23) with strong horizontal-bar gradient artifact on the bar boundary:
+			const int p11B = RegionEvidence::BlockSizeFor(H);
+			const int s1W = (W + p11B - 1) / p11B, s1H = (H + p11B - 1) / p11B;
+			std::vector<float> uncroppedS1(static_cast<size_t>(s1W) * s1H * 4u, 0.0f);
+			for (size_t i = 0; i < static_cast<size_t>(s1W) * s1H; ++i)
+			{
+				uncroppedS1[i * 4u + 1] = 2000.0f;   // strong vertical gradient from black-bar edge
+				uncroppedS1[i * 4u + 3] = 1.0f;
+			}
+			pl_tex_params s1p{};
+			s1p.w = s1W; s1p.h = s1H; s1p.format = pl_find_named_fmt(gpu, "rgba32f"); s1p.sampleable = true; s1p.initial_data = uncroppedS1.data();
+			pl_tex s1Tex = pl_tex_create(gpu, &s1p);
+			Assert::IsNotNull(s1Tex);
+
+			struct TexCleanup
+			{
+				pl_gpu g; pl_tex a; pl_tex b; pl_tex c;
+				~TexCleanup() { pl_tex_destroy(g, &a); pl_tex_destroy(g, &b); pl_tex_destroy(g, &c); }
+			} texCleanup{ gpu, yTex, uncroppedBandTex, s1Tex };
+
+			auto downloadCodes = [&](pl_tex tex) -> std::vector<double>
+			{
+				pl_tex_params rp{};
+				rp.w = W; rp.h = H; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+				pl_tex rd = pl_tex_create(gpu, &rp);
+				Assert::IsNotNull(rd);
+				pl_tex_blit_params bl{}; bl.src = tex; bl.dst = rd;
+				pl_tex_blit(gpu, &bl);
+				pl_gpu_finish(gpu);
+				std::vector<uint16_t> raw(static_cast<size_t>(W) * H, 0u);
+				pl_tex_transfer_params dl{}; dl.tex = rd; dl.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				pl_tex_destroy(gpu, &rd);
+				std::vector<double> codes(raw.size(), 0.0);
+				for (size_t i = 0; i < raw.size(); ++i)
+					codes[i] = static_cast<double>(raw[i]) / 64.0;
+				return codes;
+			};
+
+			pl_frame baseFrame{};
+			baseFrame.num_planes = 1;
+			baseFrame.planes[0].texture = yTex; baseFrame.planes[0].components = 1; baseFrame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			baseFrame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			baseFrame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			baseFrame.repr.bits.sample_depth = 16; baseFrame.repr.bits.color_depth = 10; baseFrame.repr.bits.bit_shift = 6;
+			baseFrame.color = pl_color_space_bt709;
+
+			// 1. kBandMemo + kP11 fallback path (P10 unregistered -> p10Frame == nullptr):
+			{
+				VpSkeleton::SkeletonMemo memo;
+				memo.SetHost(&memo);
+				memo.SetRenderThread(std::this_thread::get_id());
+				memo.SetGpuDispatcherPresent(true);
+				memo.SetGpuBudget(true, uint64_t(1) << 29);
+
+				VpSkeleton::OwnerFill bandFill;
+				bandFill.view = true;
+				bandFill.frameScoped = true;
+				bandFill.variantAxes = VpSkeleton::VariantKey::kAxisPlane
+					| VpSkeleton::VariantKey::kAxisSize
+					| VpSkeleton::VariantKey::kAxisScale
+					| VpSkeleton::VariantKey::kAxisSigma
+					| VpSkeleton::VariantKey::kAxisStage
+					| VpSkeleton::VariantKey::kAxisParam0
+					| VpSkeleton::VariantKey::kAxisParam1;
+				bandFill.fill = [uncroppedBandTex, hw, hh](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					out.gpu.resource = const_cast<void*>(static_cast<const void*>(uncroppedBandTex));
+					out.gpu.view = const_cast<void*>(static_cast<const void*>(uncroppedBandTex));
+					out.gpu.width = static_cast<uint32_t>(hw);
+					out.gpu.height = static_cast<uint32_t>(hh);
+					return true;
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kBandMemo), std::move(bandFill)) == Reg::Registered);
+
+				VpSkeleton::OwnerFill p11Fill;
+				p11Fill.view = true;
+				p11Fill.frameScoped = true;
+				p11Fill.fill = [s1Tex, s1W, s1H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					out.gpu.resource = const_cast<void*>(static_cast<const void*>(s1Tex));
+					out.gpu.view = const_cast<void*>(static_cast<const void*>(s1Tex));
+					out.gpu.width = static_cast<uint32_t>(s1W);
+					out.gpu.height = static_cast<uint32_t>(s1H);
+					return true;
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(p11Fill)) == Reg::Registered);
+
+				VpDebander::Module mod;
+				VpDebander::Params p;
+				p.thresholdCodes = 24.0;
+				p.colorDepth = 10;
+				p.radiusScale = 1.0;
+				p.grainGuard = true;
+				p.grainSplit = true;
+				p.memo = &memo;
+
+				// (a) Cropped active picture {0, 24, 320, 156}: skips uncropped P11 and uncropped kBandMemo visibly,
+				//     preserves bar rows == 64, and keeps active border row y = 24 free of black-bar pull-down!
+				pl_frame croppedFrame = baseFrame;
+				croppedFrame.crop = { 0.0f, static_cast<float>(barH), static_cast<float>(W), static_cast<float>(H - barH) };
+				p.sequence = 601u;
+				pl_frame outCropped{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, p, outCropped));
+				Assert::AreEqual(0ull, mod.BandMemoHits(), L"S5-H1: cropped frame must NOT acquire uncropped kBandMemo");
+				Assert::AreEqual(1ull, mod.BandMemoFallbacks());
+				Assert::AreEqual(std::string("active crop excludes bars (uncropped band_memo skipped to prevent bar bleed)"),
+					mod.LastBandMemoFallback());
+				Assert::IsTrue(mod.LastGrainGuardFallback().find("active crop excludes bars (uncropped P11 skipped to prevent bar bleed)") != std::string::npos);
+
+				const std::vector<double> croppedCodes = downloadCodes(outCropped.planes[0].texture);
+				memo.OnSeal(601u);
+
+				// Bar pixels remain exact 64.0 and active-border row y = 24..26 stays >= 878.0 (zero pull-down):
+				Assert::AreEqual(64.0, croppedCodes[10 * W + W / 2], 1e-3, L"top black bar must stay exact code 64");
+				Assert::AreEqual(64.0, croppedCodes[(H - 10) * W + W / 2], 1e-3, L"bottom black bar must stay exact code 64");
+				Assert::IsTrue(croppedCodes[barH * W + W / 2] >= 878.0 && croppedCodes[(barH + 1) * W + W / 2] >= 878.0,
+					L"S5-H1: active border rows y=24..25 must suffer zero black-bar pull-down");
+
+				// (b) Mandatory same-input negative control: exact same frame with source.crop = {0,0,0,0} (uncropped)
+				//     acquires uncropped kBandMemo (BandMemoHits() == 1) and bleeds black-bar pull-down (> 15 codes darker) onto y = 24!
+				pl_frame uncroppedFrame = baseFrame;
+				uncroppedFrame.crop = { 0.0f, 0.0f, 0.0f, 0.0f };
+				VpDebander::Params pUncropped = p;
+				pUncropped.thresholdCodes = 900.0;   // wide threshold exposes uncropped bar-edge blur pull-down
+				pUncropped.sequence = 602u;
+				pl_frame outUncropped{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, uncroppedFrame, pUncropped, outUncropped));
+				Assert::AreEqual(1ull, mod.BandMemoHits(),
+					L"S5-H1 negative control: uncropped frame must genuinely acquire and sample registered kBandMemo");
+				const std::vector<double> uncroppedCodes = downloadCodes(outUncropped.planes[0].texture);
+				memo.OnSeal(602u);
+				Assert::IsTrue(croppedCodes[barH * W + W / 2] - uncroppedCodes[barH * W + W / 2] > 15.0,
+					L"S5-H1 negative control: uncropped frame must exhibit >15-code black-bar pull-down at y=24");
+
+				// Re-verify cropped frame under the exact same wide threshold 900.0 STILL has zero bar pull-down!
+				VpDebander::Params pCroppedWide = pUncropped;
+				pCroppedWide.sequence = 603u;
+				pl_frame outCroppedWide{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, pCroppedWide, outCroppedWide));
+				const std::vector<double> croppedWideCodes = downloadCodes(outCroppedWide.planes[0].texture);
+				memo.OnSeal(603u);
+				Assert::IsTrue(croppedWideCodes[barH * W + W / 2] >= 878.0,
+					L"S5-H1: cropped frame even at threshold=900 must keep y=24 >= 878 (zero bar bleed)");
+				Assert::AreEqual(64.0, croppedWideCodes[(barH - 1) * W + W / 2], 1e-3,
+					L"S5-H1: bar row y=23 immediately outside crop must remain untouched at code 64");
+
+				mod.Release(gpu);
+			}
+
+			// 2. Shared kP10GrainSplit path with active crop offered in SourcePlanes:
+			{
+				Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
+				VpSkeleton::SkeletonMemo memo;
+				G::VariantOwner grainOwner;
+				memo.SetHost(&memo);
+				memo.SetRenderThread(std::this_thread::get_id());
+				memo.SetGpuDispatcherPresent(true);
+				memo.SetGpuBudget(true, uint64_t(1) << 29);
+				memo.SetGpuDevice(&ownerDev);
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill()) == Reg::Registered);
+				Assert::IsTrue(grainOwner.Register(memo, W, H) == Reg::Registered);
+
+				Vpv::Capture::SourcePlaneSet set;
+				set.seq = 610u;
+				set.planes = 1;
+				set.tex[0] = yTex; set.components[0] = 1;
+				set.rgb = false;
+				set.repr = baseFrame.repr;
+				set.crop = { 0.0f, static_cast<float>(barH), static_cast<float>(W), static_cast<float>(H - barH) };
+				set.origin = "debander p10 letterbox crop test";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&memo, set));
+
+				VpDebander::Module mod;
+				VpDebander::Params p;
+				p.thresholdCodes = 24.0;
+				p.colorDepth = 10;
+				p.grainGuard = true;
+				p.grainSplit = true;
+				p.sequence = 610u;
+				p.memo = &memo;
+
+				pl_frame croppedFrame = baseFrame;
+				croppedFrame.crop = { 0.0f, static_cast<float>(barH), static_cast<float>(W), static_cast<float>(H - barH) };
+				pl_frame outP10{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, p, outP10));
+				const std::vector<double> p10Codes = downloadCodes(outP10.planes[0].texture);
+				Assert::AreEqual(64.0, p10Codes[(barH - 1) * W + W / 2], 1e-3, L"P10 path preserves bar row y=23 == 64");
+				Assert::IsTrue(p10Codes[barH * W + W / 2] >= 878.0, L"P10 path preserves active border row y=24 >= 878");
+
+				memo.OnSeal(610u);
+				mod.Release(gpu);
+				memo.ReleaseGpuSpots();
+				Vpv::Capture::SourcePlanes::Forget(&memo);
+				ownerDev.Release();
 			}
 		}
 	};

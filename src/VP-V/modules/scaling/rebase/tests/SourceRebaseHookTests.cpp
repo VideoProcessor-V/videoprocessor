@@ -426,8 +426,26 @@ namespace VideoProcessorTest
 			Assert::IsTrue(textPixels > 0, L"subtitle text mask must cover pixels");
 			Assert::IsTrue(std::isfinite(ri.textRms) && std::isfinite(rp.textRms) && ri.textRms > 0.0 && rp.textRms > 0.0, L"text RMS measured");
 			Assert::IsTrue(std::isfinite(ri.worstOvershoot) && std::isfinite(rp.worstOvershoot), L"overshoot finite");
-			Assert::IsTrue(ri.textRms < 300.0 && rp.textRms < 300.0 && ri.worstOvershoot < 512.0 && rp.worstOvershoot < 512.0,
-				L"subtitle text RMS and overshoot within sanity bounds");
+			// S3-M1: Physical comparative invariants (polar fallback avoids deconvolving-inverse ringing on native-4K
+			// player OSD text while the kernel-matched inverse stays closer on the 1080->4K background picture) plus an
+			// analytical overshoot ceiling derived directly from the 2D Lanczos-3 display-upscale positive-tap sum over
+			// the studio luma excursion (kWhite - kBlack) * 1023.
+			double maxPosTapSum1D = 1.0;
+			for (int p = 0; p < 2; ++p)
+			{
+				double posSum = 0.0;
+				for (float wTap : c.phase[p])
+					if (wTap > 0.0f) posSum += static_cast<double>(wTap);
+				maxPosTapSum1D = (std::max)(maxPosTapSum1D, posSum);
+			}
+			const double studioSpanCodes = (SubtitleTextTestPattern::kWhite - SubtitleTextTestPattern::kBlack) * 1023.0;
+			const double derivedMax2dGibbsOvershoot = (maxPosTapSum1D * maxPosTapSum1D - 1.0) * studioSpanCodes;
+			Assert::IsTrue(rp.worstOvershoot < ri.worstOvershoot,
+				L"polar fallback must have strictly lower worst overshoot than deconvolving inverse on native-4K subtitle text");
+			Assert::IsTrue(rp.halo < ri.halo,
+				L"polar fallback must produce strictly fewer >8-code halo pixels than deconvolving inverse on native-4K subtitle text");
+			Assert::IsTrue(rp.worstOvershoot <= derivedMax2dGibbsOvershoot,
+				L"polar fallback overshoot must stay within the derived 2D Lanczos-3 positive-tap Gibbs bound");
 			Assert::IsTrue(ri.pictureRms < rp.pictureRms, L"the picture: the inverse still the closer");
 			pl_tex_destroy(gpu, &lumaTex);
 			pl_dispatch_destroy(&dispatch);

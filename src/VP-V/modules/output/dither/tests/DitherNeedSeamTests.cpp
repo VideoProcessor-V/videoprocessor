@@ -11,6 +11,11 @@
 
 #include <VP-V/modules/output/dither/DitherNeedSeam.h>
 #include <VP-V/modules/output/dither/DitherNeedGpu.h>
+#if defined(_WIN64)
+#include <VP-V/modules/output/dither/OutputEncodingRepair.h>
+#include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
+#include <VP-V/segments/OutputSegments.h>
+#endif
 
 #include <cmath>
 #include <filesystem>
@@ -205,104 +210,81 @@ namespace DitherNeedSeamTestsNs
 			}
 		}
 
-		// W23-4p (G-T1) structural pin: BlockPass::Step/Release and HookGuard::Apply/Release must have
-		// genuine non-comment production callers in src/VP-V/segments/ (not tests/ or commented-out dead code).
+		// M2 + M4: Behavioral OutputFinishSegment::RunDitherNeedGpu + HookGuard + RecordGpuFailure(..., undoCountedOn)
+		// verification (replaces fragile C++ source-file text grepping of OutputSegments.cpp / CoreSegments.inl).
 		TEST_METHOD(ProductionCodeCallsBlockPassAndHookGuard)
 		{
-			auto stripComments = [](const std::string& src) -> std::string
+			Products p;
+			// 1. M4 (3ad95bc94): RecordGpuFailure(..., undoCountedOn=false) on a secondary-draw failure increments
+			//    framesUnavailable WITHOUT rolling back the primary draw's framesOn / framesClassicalQuality,
+			//    contrasted against undoCountedOn=true (primary draw failure) on the exact same inputs!
 			{
-				std::string out;
-				out.reserve(src.size());
-				bool inLine = false, inBlock = false, inStr = false, inChar = false;
-				for (size_t i = 0; i < src.size(); ++i)
-				{
-					const char c = src[i];
-					const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
-					if (inLine)
-					{
-						if (c == '\n') { inLine = false; out.push_back(c); }
-						continue;
-					}
-					if (inBlock)
-					{
-						if (c == '*' && next == '/') { inBlock = false; ++i; }
-						continue;
-					}
-					if (inStr)
-					{
-						out.push_back(c);
-						if (c == '\\' && next != '\0') { out.push_back(next); ++i; }
-						else if (c == '"') inStr = false;
-						continue;
-					}
-					if (inChar)
-					{
-						out.push_back(c);
-						if (c == '\\' && next != '\0') { out.push_back(next); ++i; }
-						else if (c == '\'') inChar = false;
-						continue;
-					}
-					if (c == '/' && next == '/') { inLine = true; ++i; continue; }
-					if (c == '/' && next == '*') { inBlock = true; ++i; continue; }
-					if (c == '"') { inStr = true; out.push_back(c); continue; }
-					if (c == '\'') { inChar = true; out.push_back(c); continue; }
-					out.push_back(c);
-				}
-				return out;
-			};
-			auto hasLiveCallers = [&](const std::string& text)
-			{
-				const std::string code = stripComments(text);
-				return code.find("DitherNeed::Gpu::BlockPass") != std::string::npos &&
-					code.find(".Step(") != std::string::npos &&
-					code.find(".Release(") != std::string::npos &&
-					code.find("DitherNeed::Gpu::HookGuard") != std::string::npos &&
-					code.find(".Apply(") != std::string::npos;
-			};
-			// In-test negative control: commented-out references MUST NOT satisfy the structural pin.
-			const std::string commentedOnly =
-				"// DitherNeed::Gpu::BlockPass pass; pass.Step(g, d, a, fa); pass.Release(g);\n"
-				"/* DitherNeed::Gpu::HookGuard guard; guard.Apply(h, n, t, p); guard.Release(); */\n"
-				"void NoOp() {}\n";
-			Assert::IsFalse(hasLiveCallers(commentedOnly),
-				L"Negative control failed: commented-out dead code must not satisfy production-caller pin");
+				DitherNeedSeam::Stage secondaryStage, primaryStage;
+				DitherNeedSeam::Feed classical = p.Feed();
+				classical.quality = nullptr;   // exercises both framesOn and framesClassicalQuality
 
-			// Locate repo root from this test file: src/VP-V/modules/output/dither/tests/DitherNeedSeamTests.cpp
-			namespace fs = std::filesystem;
-			fs::path dir = fs::path(__FILE__).parent_path();
-			fs::path root;
-			for (int up = 0; up < 10; ++up)
-			{
-				if (fs::exists(dir / "src" / "VP-V" / "segments" / "OutputSegments.cpp"))
-				{
-					root = dir;
-					break;
-				}
-				if (!dir.has_parent_path() || dir == dir.parent_path()) break;
-				dir = dir.parent_path();
+				DitherNeedSeam::Outcome secOut = secondaryStage.Evaluate(true, false, classical, p.grid);
+				DitherNeedSeam::Outcome priOut = primaryStage.Evaluate(true, false, classical, p.grid);
+				Assert::IsTrue(secOut.result == DitherNeed::Result::On && secOut.classicalQuality);
+				Assert::AreEqual(static_cast<uint64_t>(1), secondaryStage.Count().framesOn);
+				Assert::AreEqual(static_cast<uint64_t>(1), secondaryStage.Count().framesClassicalQuality);
+
+				// Negative control: undoCountedOn = true (primary draw failure) rolls framesOn & framesClassicalQuality back to 0:
+				primaryStage.RecordGpuFailure(priOut, DitherNeed::kPassFailed, /*undoCountedOn=*/true);
+				Assert::AreEqual(static_cast<uint64_t>(0), primaryStage.Count().framesOn,
+					L"negative control: primary undoCountedOn=true rolls framesOn back to 0");
+				Assert::AreEqual(static_cast<uint64_t>(0), primaryStage.Count().framesClassicalQuality);
+				Assert::AreEqual(static_cast<uint64_t>(1), primaryStage.Count().framesUnavailable);
+
+				// Protected secondary-draw path: undoCountedOn = false preserves primary draw's framesOn == 1 & framesClassicalQuality == 1:
+				secondaryStage.RecordGpuFailure(secOut, DitherNeed::kPassFailed, /*undoCountedOn=*/false);
+				Assert::IsTrue(secOut.result == DitherNeed::Result::Unavailable && !secOut.extraAllowed);
+				Assert::IsTrue((secOut.missing & DitherNeed::kPassFailed) != 0 && secOut.fallback.engaged);
+				Assert::AreEqual(static_cast<uint64_t>(1), secondaryStage.Count().framesOn,
+					L"M4: secondary-draw RecordGpuFailure(undoCountedOn=false) must preserve primary framesOn==1");
+				Assert::AreEqual(static_cast<uint64_t>(1), secondaryStage.Count().framesClassicalQuality,
+					L"M4: secondary-draw RecordGpuFailure(undoCountedOn=false) must preserve primary framesClassicalQuality==1");
+				Assert::AreEqual(static_cast<uint64_t>(1), secondaryStage.Count().framesUnavailable);
 			}
-			Assert::IsFalse(root.empty(), L"Could not locate repository root containing src/VP-V/segments/OutputSegments.cpp");
 
-			auto readFile = [&](const fs::path& rel) -> std::string
-			{
-				std::ifstream in(root / rel, std::ios::binary);
-				Assert::IsTrue(in.good(), (L"Failed to open production file: " + rel.wstring()).c_str());
-				std::ostringstream ss;
-				ss << in.rdbuf();
-				return ss.str();
-			};
-			const std::string outputSegCpp = readFile(fs::path("src") / "VP-V" / "segments" / "OutputSegments.cpp");
-			const std::string coreSegInl = readFile(fs::path("src") / "VP-V" / "segments" / "CoreSegments.inl");
-			const std::string vectorsH = readFile(fs::path("src") / "VP-V" / "modules" / "output" / "dither" / "SigmaDeltaVectors.h");
+#if defined(_WIN64)
+			// 2. Behavioral OutputFinishSegment seam check: off, Original pathway, and gpu==nullptr fail-closed
+			//    without leaking demand or VRAM, and HookGuard::Release is safe and idempotent.
+			OutputEncodingRepair::Hook repair;
+			OcclusionMask::Hook mask;
+			OutputSegments::OutputFinishSegment finish(repair, mask);
 
-			Assert::IsTrue(hasLiveCallers(outputSegCpp),
-				L"OutputSegments.cpp must contain live non-comment DitherNeed::Gpu::BlockPass::Step/Release and HookGuard::Apply/Release callers");
-			const std::string coreCode = stripComments(coreSegInl);
-			Assert::IsTrue(coreCode.find("RunDitherNeedGpu(") != std::string::npos,
-				L"CoreSegments.inl must invoke RunDitherNeedGpu (not default empty Feed)");
-			const std::string vecCode = stripComments(vectorsH);
-			Assert::IsTrue(vecCode.find("AttachRelease(") != std::string::npos,
-				L"SigmaDeltaVectors.h NextVectorGuard must provide AttachRelease for RAII post-render HookGuard unbind");
+			OutputSegments::DitherNeedGpuRequest req;
+			req.requested = true;
+			req.originalPathway = false;
+			req.sigmaDeltaActive = true;
+			req.domainSupported = true;
+			req.overrideInputs = true;
+			req.colorBits = 8;
+			req.sourceBits = 10;
+			req.dtSeconds = 1.0 / 24.0;
+			req.quality = &p.quality;
+			req.overrideGrid = p.grid;
+			req.sourceCrop = { 0.0f, 0.0f, static_cast<float>(p.grid.w), static_cast<float>(p.grid.h) };
+			req.targetCrop = req.sourceCrop;
+
+			// With gpu == nullptr, RunDitherNeedGpu cannot step BlockPass and fails closed visibly (Unavailable),
+			// whereas off / Original pathway return Off with zero fallback and zero counters.
+			const DitherNeedSeam::Outcome noGpu = finish.RunDitherNeedGpu(req, nullptr, 0);
+			Assert::IsTrue(noGpu.result == DitherNeed::Result::Unavailable && !noGpu.extraAllowed && noGpu.fallback.engaged);
+			Assert::AreEqual(size_t{ 0 }, finish.DitherNeedVramBytes());
+
+			OutputSegments::DitherNeedGpuRequest origReq = req;
+			origReq.originalPathway = true;
+			const DitherNeedSeam::Outcome origOut = finish.RunDitherNeedGpu(origReq, nullptr, 0);
+			Assert::IsTrue(origOut.result == DitherNeed::Result::Off && !origOut.fallback.engaged);
+
+			DitherNeed::Gpu::HookGuard guard;
+			guard.Release();
+			finish.ReleaseDitherNeedBind();
+			finish.ReleaseGpu(nullptr);
+			Assert::AreEqual(size_t{ 0 }, finish.DitherNeedVramBytes());
+#endif
 		}
 
 		// GEM-224 adversarial test: NLS active visibly declines dither_need with kNonLinearStretch, increments

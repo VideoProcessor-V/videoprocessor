@@ -1013,8 +1013,14 @@ namespace SkeletonAcquireTestsNs
 			});
 			while (!t2Ready.load(std::memory_order_acquire))
 				std::this_thread::yield();
-			// Give Thread 2 a brief window to park inside cv_.wait on fill #1's Filling entry before BumpEpoch.
-			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			// S6-H4: deterministically wait until Thread 2 is parked inside cv_.wait (ActiveWaiterCount() == 1).
+			{
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+				while (m.ActiveWaiterCount() < 1u && std::chrono::steady_clock::now() < deadline)
+					std::this_thread::yield();
+			}
+			Assert::AreEqual<size_t>(1u, m.ActiveWaiterCount(),
+				L"Thread 2 must be parked in cv_.wait on fill #1 before BumpEpoch");
 
 			m.BumpEpoch(SkeletonMemo::InvalidateCause::Reset);
 			releaseFill1.store(true, std::memory_order_release);
@@ -1357,7 +1363,13 @@ namespace SkeletonAcquireTestsNs
 				WaitFlag(st->aStarted);
 				std::thread t1([st]() { st->r1 = st->m.Acquire(kP10GrainSplit, 4, AcquireForm::Cpu); });
 				std::thread t2([st]() { st->r2 = st->m.Acquire(kP10GrainSplit, 4, AcquireForm::Cpu); });
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));   // let both waiters block on the in-flight fill
+				{
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+					while (st->m.ActiveWaiterCount() < 2u && std::chrono::steady_clock::now() < deadline)
+						std::this_thread::yield();
+				}
+				Assert::AreEqual<size_t>(2u, st->m.ActiveWaiterCount(),
+					L"both waiter threads must be parked in cv_.wait before release");
 				st->release = true;
 				t0.join();
 				t1.join();
@@ -1761,7 +1773,13 @@ namespace SkeletonAcquireTestsNs
 					st->t2Res = st->memo.Acquire(kP10GrainSplit, 20u, AcquireForm::Cpu);
 				});
 				WaitFlag(st->t2Started);
-				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				{
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+					while (st->memo.ActiveWaiterCount() < 1u && std::chrono::steady_clock::now() < deadline)
+						std::this_thread::yield();
+				}
+				Assert::AreEqual<size_t>(1u, st->memo.ActiveWaiterCount(),
+					L"Thread 2 must be parked in cv_.wait before t1 returns ReadbackPending");
 				st->releaseFill.store(true);
 				t1.join();
 				t2.join();

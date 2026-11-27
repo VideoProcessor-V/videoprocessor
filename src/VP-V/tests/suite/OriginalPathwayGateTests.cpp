@@ -23,24 +23,44 @@
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/modules/motion/estimation/VectorEngineExtension.h>
+#include <VP-V/modules/output/presentation/PresentationOwner.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/PipelineSlots.h>
+#include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
+#include <VP-V/segments/OutputSegments.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <ConfigFile.h>
+#include <DisplayMode.h>
+#include <IRenderer.h>
+#include <ITimingClock.h>
+#include <P210FrameLayout.h>
 #include <ShortcutDefaults.h>
+#include <UnifiedProfileRuntime.h>
+#include <VideoFrame.h>
+#include <VideoState.h>
+#include <vprenderer/LibplaceboRendererPluginApi.h>
 #include <vprenderer/QueueTimingPolicy.h>
 
+#include <atlbase.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <windows.h>
+#pragma comment(lib, "user32.lib")
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -49,6 +69,14 @@ namespace VideoProcessorTest
 	namespace
 	{
 		namespace RE = RendererExtension;
+
+		std::mutex g_origGateLogMutex;
+		std::vector<std::string> g_origGateLogLines;
+		void __cdecl OrigGateCaptureLog(const char* msg)
+		{
+			std::lock_guard<std::mutex> lk(g_origGateLogMutex);
+			g_origGateLogLines.emplace_back(msg ? msg : "");
+		}
 
 		Vpv::Hub::ExtensionHub& Hub() { return Vpv::Hub::ExtensionHub::Instance(); }
 
@@ -587,70 +615,456 @@ namespace VideoProcessorTest
 					L"negative control: [vpv] off must override legacy [vpvr.display]/[display] on");
 			}
 
-			// 2. S1-H2 QueueDelayHold live VP-V -> Original cleanup vs pre-fix early-return negative control.
+			// 2. S1-H2 / S6-H1 QueueDelayHold policy routing via real VpQueueTiming::Select + BillQueuePolicy vs VpFixedBudgetPolicy
+			//    (keeping HoldContext.budgetMs UNMODIFIED across pathways — zero self-satisfied test-body budgetMs=0!).
 			{
 				VpQueueTiming::VpFixedBudgetPolicy vpPolicy;
+				QueueTimingPolicy::BillQueuePolicy upstreamPolicy;
+
 				QueueTimingPolicy::HoldContext vpHoldCtx{};
 				vpHoldCtx.budgetMs = 267;
 				vpHoldCtx.sourceRateHz = 23.976;
 				vpHoldCtx.signalRateHz = 60.0;
 				vpHoldCtx.displayHz = 60.0;
 				vpHoldCtx.queueCapacity = 16;
-				const QueueTimingPolicy::HoldPlan activeHold = vpPolicy.PlanHold(vpHoldCtx);
-				Assert::IsTrue(activeHold.active && activeHold.targetFrames >= 4,
-					L"precondition: VP-V 267 ms budget activates QueueDelayHold");
 
-				// Too-short VP-V budget (80 ms at 23.976 fps) produces a non-empty "delay budget" fallback note.
 				QueueTimingPolicy::HoldContext tightCtx = vpHoldCtx;
-				tightCtx.budgetMs = 80;
-				const QueueTimingPolicy::HoldPlan tightHold = vpPolicy.PlanHold(tightCtx);
-				Assert::IsFalse(tightHold.note.empty(),
-					L"precondition: 80 ms budget at 23.976 fps populates non-empty delay budget fallback note");
+				tightCtx.budgetMs = 80; // tight 80 ms budget at 23.976 fps -> non-empty "delay budget" fallback note on VP-V
 
-				// Pre-fix negative control: returning early on Original left activeHold.active == true and tightHold.note non-empty!
-				Assert::IsTrue(activeHold.active && !tightHold.note.empty(),
-					L"negative control: early return on Original leaked active QueueDelayHold and delay budget fallback");
-
-				// S1-H2 fix: on Original (`context.budgetMs = (m_impl && !original) ? budgetMs : 0`), PlanHold deactivates hold & clears note!
-				QueueTimingPolicy::HoldContext origHoldCtx = vpHoldCtx;
-				origHoldCtx.budgetMs = 0;
-				const QueueTimingPolicy::HoldPlan clearedHold = vpPolicy.PlanHold(origHoldCtx);
-				Assert::IsFalse(clearedHold.active, L"S1-H2: Original pathway budgetMs=0 clears m_queueHold.active");
-				Assert::IsTrue(clearedHold.note.empty(), L"S1-H2: Original pathway budgetMs=0 clears delay budget fallback note");
-			}
-
-			// 3. S1-H3 + 24d188643 LOW-2: PipelineSlots + FallbackStatus release of gated VP-V fallbacks on Original / slot-off.
-			{
-				FallbackStatus::Registry fallbacks;
-				const char* const gatedIds[] = {
-					"timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead",
-					"motion look-ahead worker", "occlusion mask", "calibration LUT stage",
-					"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision",
-					"product.debander", "product.detail_pulse", "product.texture_restore",
-					"queue analysis floor", "dither need"
+				auto selectQueuePolicy = [&](bool slotOff, bool original) -> const QueueTimingPolicy::IQueueTimingPolicy& {
+					if (VpQueueTiming::Select(slotOff, original, /*originalUsesUpstream=*/true) == VpQueueTiming::Selection::Upstream)
+						return upstreamPolicy;
+					vpPolicy.SetOptions({ original, true, false, 0.0 });
+					return vpPolicy;
 				};
-				for (const char* id : gatedIds)
-					fallbacks.Engage(id, "synthetic VP-V fallback before switch");
-				Assert::IsTrue(fallbacks.Heading().find("Fallbacks engaged: none") == std::string::npos,
-					L"negative control: VP-V fallbacks engaged before Original switch");
 
-				// Disabling RepairDeband via pipeline_slots_off releases product.debander (24d188643 LOW-2).
-				PipelineSlots::Registry slots;
-				slots.SetEnabled(PipelineSlots::Id::RepairDeband, false);
-				if (!slots.Runs(PipelineSlots::Id::RepairDeband))
-					fallbacks.Release("product.debander");
-				Assert::IsFalse(fallbacks.Engaged("product.debander"),
-					L"24d188643 LOW-2: disabling repair.deband releases product.debander fallback");
-				Assert::IsTrue(fallbacks.Engaged("delay budget"), L"other VP-V fallbacks remain while still on VP-V");
+				// VP-V active negative control (slotOff=false, original=false): activates hold on 267 ms and emits fallback note on 80 ms!
+				const QueueTimingPolicy::IQueueTimingPolicy& activePol = selectQueuePolicy(false, false);
+				Assert::AreEqual(std::string("vp fixed delay"), std::string(activePol.Name()));
+				const QueueTimingPolicy::HoldPlan activeHold = activePol.PlanHold(vpHoldCtx);
+				const QueueTimingPolicy::HoldPlan tightHold = activePol.PlanHold(tightCtx);
+				Assert::IsTrue(activeHold.active && activeHold.targetFrames >= 4,
+					L"negative control: VP-V active policy activates QueueDelayHold on 267 ms budget");
+				Assert::IsFalse(tightHold.note.empty(),
+					L"negative control: VP-V active policy populates non-empty delay budget fallback note on 80 ms budget");
 
-				// Entering Original releases all gated VP-V fallbacks cleanly (S1-H3).
-				slots.ApplyOriginalPathway();
-				Assert::IsTrue(slots.OriginalPathway());
-				for (const char* id : gatedIds)
-					fallbacks.Release(id);
-				Assert::AreEqual(std::string("Fallbacks engaged: none"), fallbacks.Heading(),
-					L"S1-H3: Original pathway releases all gated VP-V fallbacks cleanly");
+				// Switching to Original (original=true) OR input.queue_timing slot-off (slotOff=true) with the EXACT SAME
+				// non-zero HoldContext (budgetMs=267 and budgetMs=80) routes through BillQueuePolicy and clears active & note!
+				const QueueTimingPolicy::IQueueTimingPolicy& origPol = selectQueuePolicy(false, true);
+				Assert::AreEqual(std::string("upstream"), std::string(origPol.Name()));
+				const QueueTimingPolicy::HoldPlan origHold267 = origPol.PlanHold(vpHoldCtx);
+				const QueueTimingPolicy::HoldPlan origHold80 = origPol.PlanHold(tightCtx);
+				Assert::IsFalse(origHold267.active || origHold80.active,
+					L"S1-H2: Original pathway policy deactivates QueueDelayHold even when user budgetMs remains 267/80 ms");
+				Assert::IsTrue(origHold267.note.empty() && origHold80.note.empty(),
+					L"S1-H2: Original pathway policy clears delay budget fallback note on identical HoldContext");
+
+				// Also verify VpFixedBudgetPolicy::Options::originalPathway itself suppresses hold & note on non-zero budgetMs:
+				VpQueueTiming::VpFixedBudgetPolicy vpOrigOpt({ /*originalPathway=*/true, true, false, 0.0 });
+				const QueueTimingPolicy::HoldPlan vpOrigPlan = vpOrigOpt.PlanHold(tightCtx);
+				Assert::IsFalse(vpOrigPlan.active, L"VpFixedBudgetPolicy(originalPathway=true) deactivates hold on budgetMs=80");
+				Assert::IsTrue(vpOrigPlan.note.empty(), L"VpFixedBudgetPolicy(originalPathway=true) clears fallback note on budgetMs=80");
 			}
+
+			// 3. S1-H3 / S6-H1: Real VpvRendererSettings + OutputSegments::BuildPipelineSlotsPlan transition (VP-V -> Original)
+			//    synced into FallbackStatus::Registry (no manual test-body fallbacks.Release loop!).
+			{
+				auto syncPlan = [](const OutputSegments::PipelineSlotsPlan& plan, FallbackStatus::Registry& reg) {
+					for (const FallbackCatalog::Decision& fb : plan.fallbacks)
+					{
+						if (fb.engaged)
+							reg.Engage(fb.id.c_str(), fb.reason);
+						else
+							reg.Release(fb.id.c_str());
+					}
+				};
+
+				ConfigFile vpCfg;
+				loadCfg(
+					"[vprenderer.Default]\n"
+					"deband_vp: on\n"
+					"[vpv]\n"
+					"pipeline_original_pathway: off\n"
+					"pipeline_order: invalid.slot\n"
+					"pipeline_entrance_once: on\n"
+					"entrance_gpu_drain: finish\n", vpCfg);
+				VpvRenderer::Fields vpFields;
+				VpvRendererSettings::ReadBase(vpCfg, vpFields);
+				VpvRendererSettings::ReadProfile(vpCfg, "vprenderer.Default", "Default", false, vpFields);
+				VpvRendererSettings::ReadGlobal(vpCfg, vpFields);
+				(void)VpvRendererSettings::PostLoad(vpFields, /*presentEveryVsyncRequested=*/true);
+				vpFields.presentEveryVsyncWithheld = true; // RenderAhead withholding present_every_vsync on VP-V
+
+				FallbackStatus::Registry fallbacks;
+				const OutputSegments::PipelineSlotsPlan vpPlan = OutputSegments::BuildPipelineSlotsPlan(vpFields);
+				syncPlan(vpPlan, fallbacks);
+				Assert::IsFalse(vpPlan.next.OriginalPathway(), L"negative control: VP-V plan is not OriginalPathway");
+				Assert::IsTrue(vpPlan.next.EntranceOnce(), L"negative control: VP-V plan enables EntranceOnce");
+				Assert::IsTrue(vpPlan.next.Runs(PipelineSlots::Id::RepairDeband), L"negative control: RepairDeband runs on VP-V");
+				Assert::IsTrue(fallbacks.Engaged("pipeline order"), L"negative control: invalid pipeline_order engages fallback on VP-V");
+				Assert::IsTrue(fallbacks.Engaged(PresentationOwner::FallbackId()), L"negative control: withheld present_every_vsync engages fallback on VP-V");
+				Assert::IsTrue(fallbacks.Engaged("entrance GPU drain"), L"negative control: entrance_gpu_drain=finish engages fallback on VP-V");
+
+				// Now parse Original pathway on top of the SAME invalid pipeline_order and entrance_gpu_drain=finish config!
+				ConfigFile origCfg;
+				loadCfg(
+					"[vprenderer.Default]\n"
+					"deband_vp: on\n"
+					"[vpv]\n"
+					"pipeline_original_pathway: on\n"
+					"pipeline_order: invalid.slot\n"
+					"pipeline_entrance_once: on\n"
+					"entrance_gpu_drain: finish\n", origCfg);
+				VpvRenderer::Fields origFields;
+				VpvRendererSettings::ReadBase(origCfg, origFields);
+				VpvRendererSettings::ReadProfile(origCfg, "vprenderer.Default", "Default", false, origFields);
+				VpvRendererSettings::ReadGlobal(origCfg, origFields);
+				const VpvRendererSettings::Overrides origOverrides =
+					VpvRendererSettings::PostLoad(origFields, /*presentEveryVsyncRequested=*/true);
+				Assert::IsTrue(origOverrides.presentEveryVsync, L"PostLoad restores host present_every_vsync on Original");
+				Assert::IsFalse(origFields.presentEveryVsyncWithheld, L"PostLoad clears presentEveryVsyncWithheld on Original");
+
+				const OutputSegments::PipelineSlotsPlan origPlan = OutputSegments::BuildPipelineSlotsPlan(origFields);
+				syncPlan(origPlan, fallbacks);
+				Assert::IsTrue(origPlan.next.OriginalPathway(), L"Original plan activates OriginalPathway");
+				Assert::IsFalse(origPlan.next.EntranceOnce(), L"Original plan disables EntranceOnce");
+				Assert::IsFalse(origPlan.next.Runs(PipelineSlots::Id::RepairDeband), L"Original plan disables RepairDeband");
+				Assert::IsTrue(origPlan.logState.find("Original pathway (every VP addition off)") != std::string::npos,
+					L"Original plan logs 'Original pathway (every VP addition off)'");
+				Assert::AreEqual(std::string("Fallbacks engaged: none"), fallbacks.Heading(),
+					L"S1-H3 / S6-H1: real BuildPipelineSlotsPlan + PostLoad releases all plan fallbacks on Original");
+			}
+		}
+
+		// S6-H1 / Pod A H1 End-to-End Live Renderer Seam Proof:
+		// Drives the REAL VideoProcessorVPRenderer.dll (UpdatePipelineSlots + UpdateQueueDelayHold) through
+		// ApplyApplicationState pathway toggles (VP-V -> Original -> VP-V) while SetQueueDelayBudget(60) stays active on
+		// 23.976p input, honouring ApplyPolicy::RestartRenderer (restart == true) by reopening on the same HWND and proving
+		// real production host code engages VP-V fallbacks on VP-V and clears 100% of gated fallbacks + QueueDelayHold on Original.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveRendererApplyApplicationStateToOriginalClearsQueueHoldAndGatedFallbacks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LiveRendererApplyApplicationStateToOriginalClearsQueueHoldAndGatedFallbacks)
+		{
+			std::string hwReason;
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"LiveRendererApplyApplicationStateToOriginalClearsQueueHoldAndGatedFallbacks",
+				HardwarePrerequisites::HardwareD3D11Renderer(hwReason), hwReason))
+				return;
+
+			{
+				std::lock_guard<std::mutex> lk(g_origGateLogMutex);
+				g_origGateLogLines.clear();
+			}
+
+			struct Callback : IRendererCallback
+			{
+				std::atomic<int> restarts{ 0 };
+				void OnRendererState(RendererState, uint32_t) override {}
+				void OnRendererDetailString(const CString&, uint32_t) override {}
+				void OnRendererRestartRequired(uint32_t) override { ++restarts; }
+			} callback;
+
+			struct Clock : ITimingClock
+			{
+				timingclocktime_t TimingClockNow() override
+				{
+					LARGE_INTEGER now{};
+					QueryPerformanceCounter(&now);
+					return now.QuadPart;
+				}
+				timingclocktime_t TimingClockTicksPerSecond() const override
+				{
+					LARGE_INTEGER freq{};
+					QueryPerformanceFrequency(&freq);
+					return freq.QuadPart;
+				}
+				const TCHAR* TimingClockDescription() override { return TEXT("orig-gate QPC"); }
+			} clock;
+
+			struct SourceBuf : IUnknown
+			{
+				std::atomic<long> refs{ 1 };
+				HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
+				{
+					if (riid == __uuidof(IUnknown)) { *out = this; AddRef(); return S_OK; }
+					*out = nullptr;
+					return E_NOINTERFACE;
+				}
+				ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++refs); }
+				ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(--refs); }
+			};
+
+			char tempDirBuf[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, tempDirBuf);
+			const std::string cfgPath = std::string(tempDirBuf) + "vp-orig-gate-live-" + std::to_string(GetCurrentProcessId()) + ".cfg";
+
+			auto writeAndApplyCfg = [&](IVideoRenderer* r, const std::string& body, bool* outRestart = nullptr) {
+				{
+					std::ofstream f(cfgPath, std::ios::trunc);
+					f << "[general]\npersist_profile_selection: false\n" << body;
+				}
+				if (!r) return;
+				ConfigFile cf;
+				Assert::IsTrue(cf.Load(cfgPath), L"ConfigFile::Load failed");
+				std::string err;
+				UnifiedProfileRuntime::Runtime rt;
+				Assert::IsTrue(rt.Initialize(cf, {}, err), std::wstring(err.begin(), err.end()).c_str());
+				const auto snap = rt.GetSnapshot();
+				Assert::IsTrue(snap != nullptr, L"UnifiedProfileRuntime::GetSnapshot null");
+				CString active;
+				bool restart = false, live = false;
+				Assert::IsTrue(r->ApplyApplicationState(*snap, active, restart, live), L"ApplyApplicationState returned false");
+				if (outRestart)
+					*outRestart = restart;
+			};
+
+			const std::string kVpvActiveBody =
+				"[vprenderer.Default]\n"
+				"deband_vp: on\n"
+				"temporal_dither: off\n"
+				"source_geometry_detect: all\n"
+				"[vpv]\n"
+				"pipeline_original_pathway: off\n"
+				"dither_need: auto\n"
+				"resync_event: on\n"
+				"frame_analysis_store: on\n"
+				"entrance_gpu_drain: finish\n";
+
+			const std::string kOrigBody =
+				"[vprenderer.Default]\n"
+				"deband_vp: on\n"
+				"temporal_dither: off\n"
+				"source_geometry_detect: all\n"
+				"[vpv]\n"
+				"pipeline_original_pathway: on\n"
+				"dither_need: auto\n"
+				"resync_event: on\n"
+				"frame_analysis_store: on\n"
+				"entrance_gpu_drain: finish\n";
+
+			writeAndApplyCfg(nullptr, kVpvActiveBody);
+
+			char selfBuf[MAX_PATH] = {};
+			HMODULE selfMod = nullptr;
+			GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCSTR>(&Hub), &selfMod);
+			GetModuleFileNameA(selfMod, selfBuf, MAX_PATH);
+			const std::string binStr(selfBuf);
+			const std::string selfDir = binStr.substr(0, binStr.find_last_of("\\/") + 1);
+			const bool isDebug = selfDir.find("\\Debug\\") != std::string::npos || selfDir.find("/Debug/") != std::string::npos;
+			const std::string cfgSub = isDebug ? "Debug" : "Release";
+			const std::vector<std::string> dllCandidates = {
+				selfDir + "..\\vprenderer\\VideoProcessorVPRenderer.dll",
+				selfDir + "..\\..\\..\\VideoProcessor-VPRenderer\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+				selfDir + "..\\..\\..\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+				selfDir + "..\\..\\..\\..\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+				selfDir + "vprenderer\\VideoProcessorVPRenderer.dll"
+			};
+			std::string dllPath = dllCandidates.back();
+			FILETIME bestTime{};
+			bool haveBest = false;
+			for (const std::string& cand : dllCandidates)
+			{
+				WIN32_FILE_ATTRIBUTE_DATA fad{};
+				if (GetFileAttributesExA(cand.c_str(), GetFileExInfoStandard, &fad) &&
+					(!haveBest || CompareFileTime(&fad.ftLastWriteTime, &bestTime) > 0))
+				{
+					bestTime = fad.ftLastWriteTime;
+					dllPath = cand;
+					haveBest = true;
+				}
+			}
+
+			HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			Assert::IsNotNull(dll, L"Failed to load VideoProcessorVPRenderer.dll");
+			using CreateFn = IVideoRenderer* (__cdecl*)(IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
+				VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
+			using DestroyFn = void(__cdecl*)(IVideoRenderer*);
+			const CreateFn createFn = reinterpret_cast<CreateFn>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
+			const DestroyFn destroyFn = reinterpret_cast<DestroyFn>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
+			Assert::IsTrue(createFn != nullptr && destroyFn != nullptr, L"Missing renderer DLL exports");
+
+			std::string attachReason;
+			Assert::IsTrue(Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason),
+				std::wstring(attachReason.begin(), attachReason.end()).c_str());
+
+			struct SessionCleanup
+			{
+				HWND hwnd = nullptr;
+				IVideoRenderer* renderer = nullptr;
+				DestroyFn destroyFn = nullptr;
+				bool started = false;
+				std::string cfgPath;
+				SessionCleanup() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				~SessionCleanup()
+				{
+					if (renderer)
+					{
+						if (started) renderer->Stop();
+						if (destroyFn) destroyFn(renderer);
+					}
+					if (hwnd) DestroyWindow(hwnd);
+					if (!cfgPath.empty()) DeleteFileA(cfgPath.c_str());
+					Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				}
+			} session;
+			session.destroyFn = destroyFn;
+			session.cfgPath = cfgPath;
+
+			WNDCLASSA wc{};
+			wc.lpfnWndProc = DefWindowProcA;
+			wc.hInstance = GetModuleHandleA(nullptr);
+			wc.lpszClassName = "VpOrigGateLiveTestWnd";
+			RegisterClassA(&wc);
+			session.hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
+				"VP Orig Gate Live Test", WS_POPUP, -4000, -4000, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+			Assert::IsNotNull(session.hwnd, L"CreateWindowExA failed");
+			ShowWindow(session.hwnd, SW_SHOWNOACTIVATE);
+
+			session.renderer = createFn(&callback, 1, session.hwnd, &clock, true, 8,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, cfgPath.c_str(), &OrigGateCaptureLog);
+			Assert::IsNotNull(session.renderer, L"VideoProcessorLibplaceboCreateRenderer returned null");
+
+			const int W = 1920, H = 1080;
+			VideoStateComPtr state = new VideoState();
+			state->valid = true;
+			state->displayMode = std::make_shared<DisplayMode>(W, H, false, 24000, 1001);
+			state->videoFrameEncoding = VideoFrameEncoding::P210;
+			state->colorspace = ColorSpace::REC_709;
+			Assert::IsTrue(session.renderer->OnVideoState(state), L"OnVideoState rejected");
+
+			writeAndApplyCfg(session.renderer, kVpvActiveBody);
+			session.renderer->Build();
+			session.renderer->SetRenderLoadDisplayRefreshRate(60.0);
+			session.renderer->SetQueueFramePolicy(2, 3, true);
+			// Tight 60 ms budget at 23.976p (< 1.5 frames) -> engages "delay budget" & "look-ahead" fallbacks on VP-V!
+			VpvCalls::SetQueueDelayBudget(session.renderer, 60);
+			session.renderer->Start();
+			session.started = true;
+
+			P210FrameLayout layout{};
+			Assert::IsTrue(GetP210FrameLayout(W, H, layout));
+			std::vector<std::vector<BYTE>> ring(12, std::vector<BYTE>(layout.frameBytes, 0));
+			for (size_t s = 0; s < ring.size(); ++s)
+			{
+				uint16_t* yPlane = reinterpret_cast<uint16_t*>(ring[s].data());
+				uint16_t* uvPlane = reinterpret_cast<uint16_t*>(ring[s].data() + layout.planeBytes);
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+						yPlane[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((128 + ((x + y + static_cast<int>(s * 7)) % 512)) << 6);
+				std::fill(uvPlane, uvPlane + (layout.planeBytes / 2), static_cast<uint16_t>(512u << 6));
+			}
+			std::vector<SourceBuf> bufs(ring.size());
+
+			uint64_t seq = 0;
+			const double ticksPerMs = static_cast<double>(clock.TimingClockTicksPerSecond()) / 1000.0;
+			timingclocktime_t t0 = clock.TimingClockNow();
+			auto pumpFrames = [&](int count, uint64_t minAdvance) {
+				RendererRenderLoad before{};
+				session.renderer->GetRenderLoad(before);
+				const uint64_t baseGpuSeq = before.gpuValid ? before.latestGpuSourceSequence : 0;
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+				int sent = 0;
+				while (std::chrono::steady_clock::now() < deadline)
+				{
+					const size_t slot = static_cast<size_t>(seq) % ring.size();
+					++seq;
+					const timingclocktime_t stamp = t0 + static_cast<timingclocktime_t>(static_cast<double>(seq * 20u) * ticksPerMs);
+					VideoFrame vf(ring[slot].data(), seq, stamp, &bufs[slot], stamp);
+					session.renderer->OnVideoFrame(vf);
+					++sent;
+					MSG msg{};
+					while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE))
+					{
+						TranslateMessage(&msg);
+						DispatchMessageA(&msg);
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					RendererRenderLoad cur{};
+					if (sent >= count && session.renderer->GetRenderLoad(cur) && cur.gpuValid &&
+						cur.latestGpuSourceSequence >= baseGpuSeq + minAdvance)
+						return;
+				}
+				Assert::Fail(L"Timed out waiting for live renderer GPU sequence to advance");
+			};
+
+			// Reopen helper honouring ApplyPolicy::RestartRenderer on pipeline_original_pathway toggle:
+			// asserts synchronous ApplyApplicationState flags its restart == true out-parameter, then
+			// cleanly recreates IVideoRenderer on the EXACT SAME session.hwnd with SetQueueDelayBudget(60) intact.
+			auto togglePathwayAndReopenOnSameWindow = [&](const std::string& nextBody, const wchar_t* stepLabel) {
+				bool restart = false;
+				writeAndApplyCfg(session.renderer, nextBody, &restart);
+				Assert::IsTrue(restart,
+					(std::wstring(stepLabel) + L": toggling pipeline_original_pathway must honour ApplyPolicy::RestartRenderer (restart == true)").c_str());
+
+				session.renderer->Stop();
+				session.started = false;
+				destroyFn(session.renderer);
+				session.renderer = nullptr;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+
+				session.renderer = createFn(&callback, 1, session.hwnd, &clock, true, 8,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, cfgPath.c_str(), &OrigGateCaptureLog);
+				Assert::IsNotNull(session.renderer, L"Reopened VideoProcessorLibplaceboCreateRenderer on same HWND returned null");
+				Assert::IsTrue(session.renderer->OnVideoState(state), L"OnVideoState rejected after pathway reopen");
+				bool preBuildRestart = false;
+				writeAndApplyCfg(session.renderer, nextBody, &preBuildRestart);
+				Assert::IsFalse(preBuildRestart, L"Matching pre-Build snapshot must not request another restart");
+				session.renderer->Build();
+				session.renderer->SetRenderLoadDisplayRefreshRate(60.0);
+				session.renderer->SetQueueFramePolicy(2, 3, true);
+				VpvCalls::SetQueueDelayBudget(session.renderer, 60);
+				session.renderer->Start();
+				session.started = true;
+				seq = 0;
+				t0 = clock.TimingClockNow();
+			};
+
+			// Leg 1 (VP-V active negative control): verify real UpdatePipelineSlots + UpdateQueueDelayHold engaged VP-V fallbacks!
+			pumpFrames(16, 6);
+			CString fbVpv;
+			Assert::IsTrue(VpvCalls::GetFallbacksStatus(session.renderer, fbVpv), L"GetFallbacksStatus failed on VP-V");
+			const std::string fbVpvStr = CStringA(fbVpv).GetString();
+			Assert::IsTrue(fbVpvStr.find("Fallbacks engaged: none") == std::string::npos,
+				(L"negative control: VP-V active leg must engage fallbacks, got: " + std::wstring(fbVpvStr.begin(), fbVpvStr.end())).c_str());
+			Assert::IsTrue(fbVpvStr.find("delay budget") != std::string::npos,
+				(L"negative control: 60 ms budget at 23.976p must engage 'delay budget' fallback on VP-V, got: " +
+					std::wstring(fbVpvStr.begin(), fbVpvStr.end())).c_str());
+			Assert::IsTrue(fbVpvStr.find("entrance GPU drain") != std::string::npos,
+				(L"negative control: entrance_gpu_drain=finish must engage fallback on VP-V, got: " +
+					std::wstring(fbVpvStr.begin(), fbVpvStr.end())).c_str());
+
+			// Leg 2 (Switch VP-V -> Original: assert restart == true, reopen cleanly on SAME HWND keeping SetQueueDelayBudget(60)):
+			togglePathwayAndReopenOnSameWindow(kOrigBody, L"VP-V -> Original");
+			pumpFrames(14, 6);
+			CString fbOrig;
+			Assert::IsTrue(VpvCalls::GetFallbacksStatus(session.renderer, fbOrig), L"GetFallbacksStatus failed on Original");
+			const std::string fbOrigStr = CStringA(fbOrig).GetString();
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), fbOrigStr,
+				(L"S6-H1: Original pathway reopen on same HWND must keep all gated fallbacks & QueueDelayHold clear, got: " +
+					std::wstring(fbOrigStr.begin(), fbOrigStr.end())).c_str());
+
+			bool sawOrigPipelineLog = false;
+			{
+				std::lock_guard<std::mutex> lk(g_origGateLogMutex);
+				for (const std::string& line : g_origGateLogLines)
+					if (line.find("Pipeline: Original pathway (every VP addition off)") != std::string::npos)
+						sawOrigPipelineLog = true;
+			}
+			Assert::IsTrue(sawOrigPipelineLog, L"Original pathway reopen did not log 'Pipeline: Original pathway (every VP addition off)'");
+
+			// Leg 3 (Switch Original -> VP-V: assert restart == true, reopen cleanly on SAME HWND): prove bidirectional recovery!
+			togglePathwayAndReopenOnSameWindow(kVpvActiveBody, L"Original -> VP-V");
+			pumpFrames(14, 6);
+			CString fbBack;
+			Assert::IsTrue(VpvCalls::GetFallbacksStatus(session.renderer, fbBack), L"GetFallbacksStatus failed after returning to VP-V");
+			const std::string fbBackStr = CStringA(fbBack).GetString();
+			Assert::IsTrue(fbBackStr.find("delay budget") != std::string::npos &&
+				fbBackStr.find("entrance GPU drain") != std::string::npos,
+				(L"Switch Original -> VP-V on same HWND re-engages VP-V budget & drain fallbacks, got: " +
+					std::wstring(fbBackStr.begin(), fbBackStr.end())).c_str());
 		}
 	};
 }

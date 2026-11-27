@@ -10,13 +10,19 @@
 
 #include <ConfigFile.h>
 #include <MainConfigSchema.h>
+#include <RendererConfigView.h>
 #include <RendererProfileConfig.h>
 #include <VP-V/core/OriginalPathway.h>
+#include <VP-V/core/PipelineSlots.h>
+#include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/config/editor/SharpResidualMigration.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
+#include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
+#include <VP-V/segments/EntranceSegment.h>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
 
 #include <libplacebo/filters.h>
 
@@ -339,56 +345,222 @@ namespace VideoProcessorTest
 			AdaptiveDownscaleStage::Stage stage{ module };
 
 			// Premise: upstream libplacebo default downscaler is Hermite.
-			pl_render_params paramsVpv = pl_render_default_params;
-			pl_render_params paramsOrig = pl_render_default_params;
-			Assert::IsTrue(paramsVpv.downscaler == &pl_filter_hermite,
+			Assert::IsTrue(pl_render_default_params.downscaler == &pl_filter_hermite,
 				L"premise: pl_render_default_params.downscaler must start as &pl_filter_hermite");
 
-			AdaptiveDownscaleStage::Light light;
-			light.sourceCrop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
-			light.targetCrop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
-			light.slotRuns = true;
+			// Drive all 4 G12 eligibility axes through real ConfigFile + RendererConfigView + VpvRendererSettings
+			// + PipelineSlots::Registry + AdaptiveDownscaleStage::UseVpvDefaultDownscaler (mirrors CoreSegments.inl).
+			// Note: legacy "[vprenderer] quality: high + downscaler: auto" is migrated by QualityProfileMigration
+			// into explicit "[vprenderer.scaling.default] downscaler: hermite" (freezing Bill's retired preset).
+			// A clean/modern VP-V config leaves downscaler="auto" and quality="high" unless explicitly overridden.
+			auto applyForHostConfig = [&](bool originalPathway, const char* extraConfigText,
+				const char* expectedDownscaler, const char* expectedQuality, bool slotEnabled) -> const pl_filter_config*
+			{
+				HybridUpscalerChainDetail::TempCfgScope cfgScope;
+				{
+					std::ofstream ofs(cfgScope.path, std::ios::binary | std::ios::trunc);
+					ofs << "[vpv]\n"
+						<< "pipeline_original_pathway: " << (originalPathway ? "on" : "off") << "\n"
+						<< extraConfigText;
+				}
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(cfgScope.path, ConfigFile::ReadPolicy::Fresh), L"temp config load failed");
 
-			// VP-V pathway (downscaler == auto && quality != fast): switches to Lanczos.
-			light.vpvDefaultDownscaler = true;
-			stage.ApplyLight(paramsVpv, light);
-			Assert::IsTrue(paramsVpv.downscaler == &pl_filter_lanczos,
-				L"G12: VP-V default downscaler must select &pl_filter_lanczos");
+				RendererConfigView rView(cfg);
+				std::string downscalerVal = "auto";
+				std::string qualityVal = "high";
+				(void)rView.TryGetDisplayString("downscaler", downscalerVal);
+				(void)cfg.TryGetString("vprenderer.scaling.default", "downscaler", downscalerVal);
+				(void)rView.TryGetDisplayString("quality", qualityVal);
+				Assert::AreEqual(std::string(expectedDownscaler), downscalerVal, L"resolved downscaler setting mismatch");
+				Assert::AreEqual(std::string(expectedQuality), qualityVal, L"resolved quality setting mismatch");
 
-			// Mandatory same-input negative control (Original pathway, vpvDefaultDownscaler == false):
-			// keeps upstream &pl_filter_hermite untouched (never switched to Lanczos)!
-			light.vpvDefaultDownscaler = false;
-			stage.ApplyLight(paramsOrig, light);
-			Assert::IsTrue(paramsOrig.downscaler == &pl_filter_hermite,
-				L"negative control (Original pathway): vpvDefaultDownscaler=false must keep &pl_filter_hermite");
-			Assert::IsFalse(paramsOrig.downscaler == &pl_filter_lanczos,
-				L"negative control: Original pathway must never switch downscaler to Lanczos");
+				VpvRenderer::Fields fields{};
+				VpvRendererSettings::ReadGlobal(cfg, fields);
+				VpvRendererSettings::PostLoad(fields, false, nullptr);
+				Assert::AreEqual(originalPathway, fields.pipelineOriginalPathway);
 
-			// Explicit non-auto user choice (e.g. Mitchell with vpvDefaultDownscaler == false): preserved untouched.
-			pl_render_params paramsCustom = pl_render_default_params;
-			paramsCustom.downscaler = &pl_filter_mitchell;
-			stage.ApplyLight(paramsCustom, light);
-			Assert::IsTrue(paramsCustom.downscaler == &pl_filter_mitchell,
-				L"explicit user downscaler choice must remain &pl_filter_mitchell");
+				PipelineSlots::Registry slots;
+				if (fields.pipelineOriginalPathway)
+					slots.ApplyOriginalPathway();
+				if (!slotEnabled)
+					slots.SetEnabled(PipelineSlots::Id::ScalingOutput, false);
 
-			// Slot switch off (pipeline_slots_off: scaling.output): even with vpvDefaultDownscaler == true,
-			// ApplyLight must respect slotRuns == false and keep upstream &pl_filter_hermite.
+				AdaptiveDownscaleStage::Light light;
+				light.sourceCrop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
+				light.targetCrop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+				light.slotRuns = slots.Runs(PipelineSlots::Id::ScalingOutput);
+				light.vpvDefaultDownscaler = AdaptiveDownscaleStage::UseVpvDefaultDownscaler(
+					slots.OriginalPathway(), downscalerVal, qualityVal);
+
+				pl_render_params params = pl_render_default_params;
+				if (downscalerVal == "mitchell")
+					params.downscaler = &pl_filter_mitchell;
+				else if (downscalerVal == "hermite")
+					params.downscaler = &pl_filter_hermite;
+				stage.ApplyLight(params, light);
+				return params.downscaler;
+			};
+
+			// 1. VP-V pathway (clean modern config: originalPathway == false, downscaler == "auto", quality == "high", slotRuns == true): Lanczos.
+			Assert::IsTrue(applyForHostConfig(false, "", "auto", "high", true) == &pl_filter_lanczos,
+				L"G12: VP-V default downscaler (auto, quality=high) must select &pl_filter_lanczos");
+			Assert::IsTrue(applyForHostConfig(false, "[vpvr.display]\ndownscaler: auto\nquality: high\n", "auto", "high", true) == &pl_filter_lanczos,
+				L"G12: explicit downscaler=auto, quality=high on VP-V must select &pl_filter_lanczos");
+
+			// 2. Axis 1 negative control — Original pathway on the exact same auto/high configs: keeps upstream &pl_filter_hermite.
+			Assert::IsTrue(applyForHostConfig(true, "", "auto", "high", true) == &pl_filter_hermite,
+				L"negative control (Original pathway, clean config): must keep &pl_filter_hermite");
+			Assert::IsTrue(applyForHostConfig(true, "[vpvr.display]\ndownscaler: auto\nquality: high\n", "auto", "high", true) == &pl_filter_hermite,
+				L"negative control (Original pathway, explicit auto): must keep &pl_filter_hermite");
+
+			// 3. Axis 2 negative control — explicit user downscaler != "auto" (both canonical [vprenderer.scaling.default]
+			//    and legacy [vprenderer] migrated by QualityProfileMigration): preserves &pl_filter_mitchell.
+			Assert::IsTrue(applyForHostConfig(false, "[vprenderer.scaling.default]\ndownscaler: mitchell\n", "mitchell", "high", true) == &pl_filter_mitchell,
+				L"negative control (canonical downscaler=mitchell): explicit user downscaler choice must remain &pl_filter_mitchell");
+			Assert::IsTrue(applyForHostConfig(false, "[vprenderer]\ndownscaler: mitchell\nquality: high\n", "mitchell", "high", true) == &pl_filter_mitchell,
+				L"negative control (migrated downscaler=mitchell): explicit user downscaler choice must remain &pl_filter_mitchell");
+
+			// 4. Axis 3 negative control — quality == "fast" with downscaler == "auto": keeps upstream &pl_filter_hermite.
+			Assert::IsTrue(applyForHostConfig(false, "[vpvr.display]\ndownscaler: auto\nquality: fast\n", "auto", "fast", true) == &pl_filter_hermite,
+				L"negative control (quality=fast): fast profile must keep &pl_filter_hermite");
+
+			// 5. Axis 4 negative control — slotRuns == false (pipeline_slots_off: scaling.output): keeps &pl_filter_hermite,
+			//    including when vpvDefaultDownscaler is passed true directly.
+			Assert::IsTrue(applyForHostConfig(false, "", "auto", "high", false) == &pl_filter_hermite,
+				L"negative control (slot off): disabling scaling.output must keep &pl_filter_hermite");
 			pl_render_params paramsSlotOff = pl_render_default_params;
-			light.slotRuns = false;
-			light.vpvDefaultDownscaler = true;
-			stage.ApplyLight(paramsSlotOff, light);
+			AdaptiveDownscaleStage::Light slotOffLight;
+			slotOffLight.sourceCrop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
+			slotOffLight.targetCrop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+			slotOffLight.slotRuns = false;
+			slotOffLight.vpvDefaultDownscaler = true;
+			stage.ApplyLight(paramsSlotOff, slotOffLight);
 			Assert::IsTrue(paramsSlotOff.downscaler == &pl_filter_hermite,
 				L"G12: slotRuns == false must leave downscaler as &pl_filter_hermite even when vpvDefaultDownscaler == true");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(B4EndToEndScalingChainRebaseRoute4kOutputNoDoubleUpscale)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(B4EndToEndScalingChainRebaseRoute4kOutputNoDoubleUpscale)
 		{
-			// Simulate a 4K-delivered (3840x2160) stream re-based to 1920x1080, output target 3840x2160.
+			using namespace HybridUpscalerChainDetail;
+
+			// S3-B2: Real WARP GPU execution of SourceRebase::Module::Apply -> Route4k::Module::Apply ->
+			// AdaptiveDownscaleStage::Stage::Register + pl_render_image using actual stage outputs (zero hand-stuffed
+			// crop literals!), plus honest verification of the EntranceSegment Stage::Route4k wiring invariant.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const int delivW = 128, delivH = 72;   // 2:1 re-based to 64x36, routed back to 128x72 on WARP
+			const int cw = delivW / 2, ch = delivH / 2;
+			std::vector<uint16_t> lumaData(static_cast<size_t>(delivW) * delivH, 0u);
+			std::vector<uint16_t> chromaData(static_cast<size_t>(cw) * ch * 2u, 32768u);
+			for (int y = 0; y < delivH; ++y)
+				for (int x = 0; x < delivW; ++x)
+				{
+					const double v = (((x / 8) + (y / 8)) & 1) ? 0.78 : 0.22;
+					lumaData[static_cast<size_t>(y) * delivW + x] = static_cast<uint16_t>(std::lround(v * 65535.0));
+				}
+			for (int y = 0; y < ch; ++y)
+				for (int x = 0; x < cw; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * cw + x) * 2u;
+					chromaData[idx + 0] = static_cast<uint16_t>(std::lround((0.40 + 0.15 * ((x / 4) & 1)) * 65535.0));
+					chromaData[idx + 1] = static_cast<uint16_t>(std::lround((0.60 - 0.15 * ((y / 4) & 1)) * 65535.0));
+				}
+
+			pl_tex_params lp{};
+			lp.w = delivW; lp.h = delivH; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = lumaData.data();
+			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			pl_tex_params cp{};
+			cp.w = cw; cp.h = ch; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
+			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			pl_fmt outFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			pl_tex_params tp{};
+			tp.w = delivW; tp.h = delivH; tp.format = outFmt; tp.renderable = true; tp.host_readable = true;
+			pl_tex targetTex = pl_tex_create(gpu, &tp);
+
+			SourceRebase::Module rebaseMod;
+			Route4k::Module routeMod;
+			AdaptiveDownscale::Module outModRouted, outModUnrouted;
+
+			struct ChainCleanup
+			{
+				pl_gpu g;
+				pl_dispatch* disp;
+				SourceRebase::Module& reb;
+				Route4k::Module& rte;
+				AdaptiveDownscale::Module& m1;
+				AdaptiveDownscale::Module& m2;
+				pl_tex* y;
+				pl_tex* uv;
+				pl_tex* tgt;
+				~ChainCleanup()
+				{
+					m1.Release();
+					m2.Release();
+					rte.Release(g);
+					reb.Release(g);
+					if (tgt && *tgt) pl_tex_destroy(g, tgt);
+					if (uv && *uv) pl_tex_destroy(g, uv);
+					if (y && *y) pl_tex_destroy(g, y);
+					if (disp && *disp) pl_dispatch_destroy(disp);
+				}
+			} cleanup{ gpu, &dispatch, rebaseMod, routeMod, outModRouted, outModUnrouted, &rawLuma, &rawChroma, &targetTex };
+
+			Assert::IsTrue(rawLuma != nullptr && rawChroma != nullptr && targetTex != nullptr);
+
+			pl_frame delivered{};
+			delivered.num_planes = 2;
+			delivered.planes[0].texture = rawLuma;
+			delivered.planes[0].components = 1;
+			delivered.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			delivered.planes[1].texture = rawChroma;
+			delivered.planes[1].components = 2;
+			delivered.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+			delivered.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			delivered.planes[1].shift_x = -0.5f;
+			delivered.planes[1].shift_y = 0.0f;
+			delivered.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			delivered.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			delivered.repr.bits.sample_depth = 16;
+			delivered.repr.bits.color_depth = 16;
+			delivered.color = pl_color_space_bt709;
+			delivered.crop = { 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
+
+			// Step 1: Real SourceRebase::Module::Apply (2:1 downscale 128x72 -> 64x36).
+			const double rebaseFactor = 0.5;
+			pl_frame rebased{};
+			Assert::IsTrue(rebaseMod.Apply(gpu, dispatch, delivered, rebaseFactor, rebaseFactor, rebased),
+				Wide("SourceRebase::Apply failed: " + rebaseMod.LastError()).c_str());
+			Assert::AreEqual(delivW / 2, rebased.planes[0].texture->params.w);
+			Assert::AreEqual(delivH / 2, rebased.planes[0].texture->params.h);
+			Assert::AreEqual(static_cast<float>(delivW / 2), rebased.crop.x1, 1e-5f);
+			Assert::AreEqual(static_cast<float>(delivH / 2), rebased.crop.y1, 1e-5f);
+
+			// Step 2: Real Route4k::Plan + Route4k::Module::Apply on the actual rebased pl_frame (64x36 -> 128x72).
 			Route4k::Config rCfg;
 			rCfg.mode = Route4k::Mode::RebasedOnly;
-			const Route4k::PlanResult plan = Route4k::Plan(1920, 1080, 3840, 2160, 3840, 2160, true, true, false, rCfg);
-			Assert::IsTrue(plan.shouldRun && plan.geometry.dstW == 3840 && plan.geometry.dstH == 2160,
-				L"Route4k(rebased_only) must plan 1920x1080 -> 3840x2160");
+			const int rebW = rebased.planes[0].texture->params.w;
+			const int rebH = rebased.planes[0].texture->params.h;
+			const Route4k::PlanResult plan = Route4k::Plan(rebW, rebH, delivW, delivH, delivW, delivH, true, true, false, rCfg);
+			Assert::IsTrue(plan.shouldRun && plan.geometry.dstW == delivW && plan.geometry.dstH == delivH);
+
+			pl_frame routed{};
+			Assert::IsTrue(routeMod.Apply(gpu, dispatch, rebased, plan, rCfg, routed, 0),
+				Wide("Route4k::Apply failed: " + routeMod.LastError()).c_str());
+			Assert::AreEqual(delivW, routed.planes[0].texture->params.w);
+			Assert::AreEqual(delivH, routed.planes[0].texture->params.h);
+			Assert::AreEqual(cw, routed.planes[1].texture->params.w);
+			Assert::AreEqual(ch, routed.planes[1].texture->params.h);
+			Assert::AreEqual(static_cast<float>(delivW), routed.crop.x1, 1e-5f);
+			Assert::AreEqual(static_cast<float>(delivH), routed.crop.y1, 1e-5f);
 
 			AdaptiveDownscale::Settings settings;
 			AdaptiveDownscaleStage::Host host;
@@ -399,19 +571,21 @@ namespace VideoProcessorTest
 			host.motion = []() { return AdaptiveDownscaleStage::MotionSource{}; };
 			host.publishStatus = []() {};
 
-			// 1. Routed chain (Rebase -> Route4k -> AdaptiveDownscaleStage): source crop is now 3840x2160,
-			//    matching target 3840x2160 -> AdaptiveDownscaleStage MUST abstain (zero double-upscale!).
+			pl_frame targetFrame = TargetLutGpuFixture::MakeRgbFrame(targetTex);
+			targetFrame.crop = { 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
+
+			// Step 3a: Routed GPU chain output fed into AdaptiveDownscaleStage::Register + pl_render_image -> ZERO double-upscale!
 			{
-				AdaptiveDownscale::Module module;
-				AdaptiveDownscaleStage::Stage stage{ module };
+				AdaptiveDownscaleStage::Stage stage{ outModRouted };
 				AdaptiveDownscaleStage::Frame f;
 				f.adaptive = &settings;
 				f.adaptiveUpscale = true;
 				f.lowBitrateOff = true;
 				f.sourceSequence = 1;
 				f.nominalSourceRateHz = 24.0;
-				f.sourceCrop = { 0.0f, 0.0f, static_cast<float>(plan.geometry.dstW), static_cast<float>(plan.geometry.dstH) };
-				f.targetCrop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
+				f.sourceCrop = routed.crop;   // actual Route4k GPU output crop
+				f.targetCrop = targetFrame.crop;
+				// Effective post-Entrance factor: rebaseFactor (0.5) * plan.geometry.factorY (2.0) == 1.0 on raw crop, or 1.0 on routed.crop.
 				f.rebaseFactor = 1.0;
 				f.rebaseFactorX = 1.0;
 
@@ -420,24 +594,38 @@ namespace VideoProcessorTest
 				std::vector<const pl_hook*> hooks;
 				stage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
 				Assert::IsFalse(stage.UpscaleThisFrame(),
-					L"B4 chain: after Route4k brings 1080p to 4K, AdaptiveDownscaleStage must NOT upscale a second time");
-				Assert::AreEqual(size_t(0), hooks.size(),
-					L"B4 chain: zero upscale hooks registered downstream after Route4k");
+					L"B4 WARP chain: after SourceRebase -> Route4k restores target size, AdaptiveDownscaleStage must NOT upscale a second time");
+				Assert::AreEqual(size_t(0), hooks.size());
+
+				pl_render_params rparams = pl_render_default_params;
+				rparams.dither_params = nullptr;
+				rparams.error_diffusion = nullptr;
+				rparams.hooks = hooks.empty() ? nullptr : hooks.data();
+				rparams.num_hooks = static_cast<int>(hooks.size());
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &routed, &targetFrame, &rparams),
+					L"pl_render_image on SourceRebase -> Route4k output frame must succeed cleanly");
+				pl_gpu_finish(gpu);
 			}
 
-			// 2. Mandatory same-input negative control (unrouted 1920x1080 passed straight to AdaptiveDownscaleStage):
-			//    UpscaleThisFrame() IS true and Measure+Blend hooks ARE registered!
+			// Step 3b: Mandatory same-input negative control (upscale_route = off on the exact same rebased GPU frame):
+			//          Route4k::Apply passes rebased 64x36 through -> AdaptiveDownscaleStage DOES register Measure + Blend upscale hooks!
 			{
-				AdaptiveDownscale::Module module;
-				AdaptiveDownscaleStage::Stage unroutedStage{ module };
+				Route4k::Config offCfg = rCfg;
+				offCfg.mode = Route4k::Mode::Off;
+				const Route4k::PlanResult offPlan = Route4k::Plan(rebW, rebH, delivW, delivH, delivW, delivH, true, true, false, offCfg);
+				pl_frame unrouted{};
+				Assert::IsTrue(routeMod.Apply(gpu, dispatch, rebased, offPlan, offCfg, unrouted, 1));
+				Assert::IsTrue(unrouted.planes[0].texture == rebased.planes[0].texture);
+
+				AdaptiveDownscaleStage::Stage unroutedStage{ outModUnrouted };
 				AdaptiveDownscaleStage::Frame f;
 				f.adaptive = &settings;
 				f.adaptiveUpscale = true;
 				f.lowBitrateOff = true;
 				f.sourceSequence = 1;
 				f.nominalSourceRateHz = 24.0;
-				f.sourceCrop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
-				f.targetCrop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
+				f.sourceCrop = unrouted.crop;   // actual unrouted 64x36 rebased crop
+				f.targetCrop = targetFrame.crop;
 				f.rebaseFactor = 1.0;
 				f.rebaseFactorX = 1.0;
 
@@ -446,9 +634,245 @@ namespace VideoProcessorTest
 				std::vector<const pl_hook*> hooks;
 				unroutedStage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
 				Assert::IsTrue(unroutedStage.UpscaleThisFrame(),
-					L"negative control: without Route4k, AdaptiveDownscaleStage DOES trigger upscale on 1920x1080 -> 3840x2160");
-				Assert::AreEqual(size_t(2), hooks.size(),
-					L"negative control: unrouted 1920x1080 registers Measure + Blend hooks");
+					L"negative control: with upscale_route=off on rebased frame, AdaptiveDownscaleStage DOES trigger upscale");
+				Assert::AreEqual(size_t(2), hooks.size());
+
+				pl_render_params rparams = pl_render_default_params;
+				rparams.dither_params = nullptr;
+				rparams.error_diffusion = nullptr;
+				rparams.hooks = hooks.data();
+				rparams.num_hooks = static_cast<int>(hooks.size());
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &unrouted, &targetFrame, &rparams),
+					L"negative control pl_render_image with AdaptiveDownscaleStage upscale hooks must execute cleanly");
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(outModUnrouted.Active() && outModUnrouted.Failures() == 0);
+			}
+
+			// Step 4 (S3-B2 host-seam invariant): if PipelineSlots marks Id::ScalingRoute4k as Status::Built,
+			// EntranceSegment::Wired(Stage::Route4k) MUST be true (never a Built slot backed by a no-op Placeholder!).
+			const PipelineSlots::Info& routeSlot = PipelineSlots::Get(PipelineSlots::Id::ScalingRoute4k);
+			Assert::IsTrue(EntranceSegment::StageFor(PipelineSlots::Id::ScalingRoute4k) == EntranceSegment::Stage::Route4k);
+			if (routeSlot.status == PipelineSlots::Status::Built)
+			{
+				Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::Stage::Route4k),
+					L"S3-B2: PipelineSlots::Id::ScalingRoute4k is Status::Built, so EntranceSegment::Wired(Stage::Route4k) must be true (not a no-op Placeholder)");
+			}
+
+			// Step 5 (S5-H1 / PROD-H1 / S1-M2 + S5-M2): Drive real EntranceSegment::Segment::PlanRoute4k -> PostScalingFactorX/Y ->
+			// AdaptiveDownscaleStage::Stage::Register(raw delivered.crop, PostScalingFactorX/Y) -> EntranceSegment::Segment::Run
+			// -> pl_render_image across:
+			//   [0] 16:9 full-frame 128x72 -> 128x72 swapchain,
+			//   [1] baked-bar 2.40:1 (128x54 inside 128x72) -> 256x108 active on 256x160 (16:10) swapchain (display-fit raster 256x144 != 256x160 != 256x108),
+			//   [2] unbarred 16:9 (128x72 full active) -> 256x144 active letterboxed on 256x160 (16:10) swapchain (display-fit raster 256x144 != 256x160),
+			//   [3] unbarred 2.29:1 scope (128x56 full active) -> 256x112 active letterboxed on 256x144 (16:9) swapchain (display-fit raster 256x112 != 256x144),
+			// mirrored 1:1 against CoreSegments.inl where CollectFrameHooks runs before DrawFrame calls entrance.Run.
+			{
+				class TestEntranceHost final : public EntranceSegment::Host
+				{
+				public:
+					pl_gpu gpu_ = nullptr;
+					pl_dispatch dispatch_ = nullptr;
+					std::string engagedFallback;
+					TestEntranceHost(pl_gpu g, pl_dispatch d) : gpu_(g), dispatch_(d) {}
+					pl_gpu Gpu() const override { return gpu_; }
+					pl_dispatch Dispatch() override { return dispatch_; }
+					void EngageFallback(const std::string& id, const std::string& text) override { engagedFallback = id + ": " + text; }
+					void ReleaseFallback(const std::string&) override { engagedFallback.clear(); }
+					bool FieldAhead(uint64_t, uint64_t, std::string& why) override { why = "unused"; return false; }
+					Field FieldOf(uint64_t) const override { return Field{}; }
+					NextUpload Next() const override { return NextUpload{}; }
+				} entHost(gpu, dispatch);
+
+				pl_tex_params tp16x10 = tp;
+				tp16x10.w = 256;
+				tp16x10.h = 160;
+				pl_tex targetTex16x10 = pl_tex_create(gpu, &tp16x10);
+				pl_tex_params tp16x9Up = tp;
+				tp16x9Up.w = 256;
+				tp16x9Up.h = 144;
+				pl_tex targetTex16x9Up = pl_tex_create(gpu, &tp16x9Up);
+				const int unbarredScopeH = 56;
+				pl_tex_params yScopeParams{};
+				yScopeParams.w = delivW;
+				yScopeParams.h = unbarredScopeH;
+				yScopeParams.format = rawLuma->params.format;
+				yScopeParams.sampleable = true;
+				yScopeParams.initial_data = lumaData.data();
+				pl_tex scopeLuma = pl_tex_create(gpu, &yScopeParams);
+				pl_tex_params uvScopeParams{};
+				uvScopeParams.w = cw;
+				uvScopeParams.h = unbarredScopeH / 2;
+				uvScopeParams.format = rawChroma->params.format;
+				uvScopeParams.sampleable = true;
+				uvScopeParams.initial_data = chromaData.data();
+				pl_tex scopeChroma = pl_tex_create(gpu, &uvScopeParams);
+
+				PipelineSlots::Registry entSlots;
+				const bool entranceOnceOff = false;
+				const double zeroDeband = 0.0;
+				const bool detailOff = false;
+				EntranceSegment::Bindings entBindings{};
+				entBindings.sourceRebase = &rebaseMod;
+				entBindings.slots = &entSlots;
+				entBindings.entranceOnceSetting = &entranceOnceOff;
+				entBindings.rebaseFactor = &rebaseFactor;
+				entBindings.rebaseFactorX = &rebaseFactor;
+				entBindings.debandThreshold = &zeroDeband;
+				entBindings.detailPulseRuns = &detailOff;
+				entBindings.textureRestoreRuns = &detailOff;
+
+				EntranceSegment::Segment entrance(entHost, entBindings);
+				struct EntranceGuard
+				{
+					EntranceSegment::Segment& seg;
+					pl_gpu g;
+					pl_tex* t1610;
+					pl_tex* t169;
+					pl_tex* sY;
+					pl_tex* sUv;
+					~EntranceGuard()
+					{
+						seg.ReleaseDevice(g);
+						if (sUv && *sUv) pl_tex_destroy(g, sUv);
+						if (sY && *sY) pl_tex_destroy(g, sY);
+						if (t169 && *t169) pl_tex_destroy(g, t169);
+						if (t1610 && *t1610) pl_tex_destroy(g, t1610);
+					}
+				} entGuard{ entrance, gpu, &targetTex16x10, &targetTex16x9Up, &scopeLuma, &scopeChroma };
+				Assert::IsTrue(targetTex16x10 != nullptr && targetTex16x9Up != nullptr && scopeLuma != nullptr && scopeChroma != nullptr);
+
+				pl_frame unbarredScopeDelivered = delivered;
+				unbarredScopeDelivered.planes[0].texture = scopeLuma;
+				unbarredScopeDelivered.planes[1].texture = scopeChroma;
+
+				struct DisplayFitCase
+				{
+					const pl_frame* srcBase;
+					int srcW, srcH;
+					pl_rect2df srcCrop;
+					pl_tex tgtTex;
+					int tgtTexW, tgtTexH;
+					pl_rect2df tgtCrop;
+					int expectedDstW, expectedDstH;
+					double expectedPostScale;
+				};
+				const DisplayFitCase cases[4] = {
+					// [0] 16:9 128x72 -> 128x72
+					{ &delivered, delivW, delivH, { 0.0f, 0.0f, 128.0f, 72.0f }, targetTex, delivW, delivH, { 0.0f, 0.0f, 128.0f, 72.0f }, 128, 72, 1.0 },
+					// [1] Baked-bar 2.40:1 (128x54 inside 128x72) -> 256x108 on 256x160 (16:10) swapchain: display-fit raster = 256x144 (!= 256x160 and != 256x108)
+					{ &delivered, delivW, delivH, { 0.0f, 9.0f, 128.0f, 63.0f }, targetTex16x10, 256, 160, { 0.0f, 26.0f, 256.0f, 134.0f }, 256, 144, 2.0 },
+					// [2] Unbarred 16:9 (128x72) -> 256x144 letterboxed on 256x160 (16:10) swapchain: display-fit raster = 256x144 (!= 256x160)
+					{ &delivered, delivW, delivH, { 0.0f, 0.0f, 128.0f, 72.0f }, targetTex16x10, 256, 160, { 0.0f, 8.0f, 256.0f, 152.0f }, 256, 144, 2.0 },
+					// [3] Unbarred 2.29:1 scope (128x56) -> 256x112 letterboxed on 256x144 (16:9) swapchain: display-fit raster = 256x112 (!= 256x144)
+					{ &unbarredScopeDelivered, delivW, unbarredScopeH, { 0.0f, 0.0f, 128.0f, 56.0f }, targetTex16x9Up, 256, 144, { 0.0f, 16.0f, 256.0f, 128.0f }, 256, 112, 2.0 }
+				};
+
+				uint64_t seq = 10u;
+				for (int caseIdx = 0; caseIdx < 4; ++caseIdx)
+				{
+					const DisplayFitCase& tc = cases[caseIdx];
+					pl_frame scopeDelivered = *tc.srcBase;
+					scopeDelivered.crop = tc.srcCrop;
+					pl_frame scopeTarget = TargetLutGpuFixture::MakeRgbFrame(tc.tgtTex);
+					scopeTarget.crop = tc.tgtCrop;
+
+					// Pre-fix negative control on non-matching display rasters ([1..3]): omitting sourceCrop reverts to targetTexW x targetTexH,
+					// distorting PostScalingFactorY != expectedPostScale (e.g. 160/72 = 2.222 or 144/56 = 2.571 instead of 2.0)!
+					if (tc.tgtTexH != tc.expectedDstH)
+					{
+						entrance.PlanRoute4k("rebased_only", "catmull_rom", "hermite", 0.5, 1,
+							tc.srcW, tc.srcH, scopeTarget.crop, tc.tgtTexW, tc.tgtTexH, false, pl_rect2df{});
+						Assert::AreEqual(static_cast<double>(tc.tgtTexH) / static_cast<double>(tc.srcH), entrance.PostScalingFactorY(), 1e-6,
+							L"negative control: pre-PROD-H1 targetTexH sizing distorts PostScalingFactorY on non-matching display aspect");
+						Assert::IsTrue(std::fabs(entrance.PostScalingFactorY() - tc.expectedPostScale) > 0.2,
+							L"negative control: pre-PROD-H1 PostScalingFactorY must diverge > 0.2 from isotropic display-fit scale");
+					}
+
+					// (a) upscale_route = rebased_only: PlanRoute4k derives display-fit full-raster dst from delivered * (targetCrop / sourceCrop),
+					//     matching targetCrop active scale 1:1 -> zero double-upscale and zero vertical stretch!
+					entrance.PlanRoute4k("rebased_only", "catmull_rom", "hermite", 0.5, 1,
+						tc.srcW, tc.srcH, scopeTarget.crop, tc.tgtTexW, tc.tgtTexH, false, scopeDelivered.crop);
+					Assert::AreEqual(tc.expectedPostScale, entrance.PostScalingFactorX(), 1e-6,
+						L"EntranceSegment::PostScalingFactorX must match isotropic display-fit active scale");
+					Assert::AreEqual(tc.expectedPostScale, entrance.PostScalingFactorY(), 1e-6,
+						L"EntranceSegment::PostScalingFactorY must match isotropic display-fit active scale across 16:10 & unbarred scope");
+
+					AdaptiveDownscale::Module segOutRouted;
+					AdaptiveDownscaleStage::Stage segStageRouted{ segOutRouted };
+					AdaptiveDownscaleStage::Frame fRouted{};
+					fRouted.adaptive = &settings;
+					fRouted.adaptiveUpscale = true;
+					fRouted.lowBitrateOff = true;
+					fRouted.sourceSequence = seq;
+					fRouted.nominalSourceRateHz = 24.0;
+					fRouted.sourceCrop = scopeDelivered.crop;   // raw pre-entrance renderImage.crop (CoreSegments.inl order)
+					fRouted.targetCrop = scopeTarget.crop;
+					fRouted.rebaseFactor = entrance.PostScalingFactorY();
+					fRouted.rebaseFactorX = entrance.PostScalingFactorX();
+
+					double weight = 1.0;
+					bool grainWanted = false, noSsim = false;
+					std::vector<const pl_hook*> hooks;
+					segStageRouted.Register(fRouted, host, { weight, grainWanted, noSsim }, hooks);
+					Assert::IsFalse(segStageRouted.UpscaleThisFrame(),
+						L"EntranceSegment -> AdaptiveDownscaleStage: routed 16:9, 16:10, and unbarred scope frames must NOT double-upscale");
+					Assert::AreEqual(size_t(0), hooks.size());
+
+					EntranceSegment::Request req{};
+					req.path = EntranceSegment::Path::Main;
+					req.sequence = seq++;
+					req.source = &scopeDelivered;
+					pl_frame entOut = scopeDelivered;
+					Assert::IsTrue(entrance.Run(req, entOut));
+					Assert::IsTrue(entHost.engagedFallback.find("4K route: off") == std::string::npos, Wide(entHost.engagedFallback).c_str());
+					Assert::AreEqual(tc.expectedDstW, entOut.planes[0].texture->params.w);
+					Assert::AreEqual(tc.expectedDstH, entOut.planes[0].texture->params.h);
+					Assert::AreEqual(static_cast<float>(scopeDelivered.crop.y0 * tc.expectedPostScale), entOut.crop.y0, 1e-4f);
+					Assert::AreEqual(static_cast<float>(scopeDelivered.crop.y1 * tc.expectedPostScale), entOut.crop.y1, 1e-4f);
+
+					pl_render_params rparams = pl_render_default_params;
+					rparams.dither_params = nullptr;
+					rparams.error_diffusion = nullptr;
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &entOut, &scopeTarget, &rparams));
+					pl_gpu_finish(gpu);
+					segOutRouted.Release();
+
+					// (b) Same-input negative control on EntranceSegment: upscale_route = off keeps PostScalingFactorX/Y == 0.5
+					//     and immediately releases the "4K route" fallback (S1 P-H2), so AdaptiveDownscaleStage registers its upscale hooks!
+					entrance.PlanRoute4k("off", "catmull_rom", "hermite", 0.5, 1,
+						tc.srcW, tc.srcH, scopeTarget.crop, tc.tgtTexW, tc.tgtTexH, false, scopeDelivered.crop);
+					Assert::IsTrue(entHost.engagedFallback.empty(), Wide(entHost.engagedFallback).c_str());
+					Assert::AreEqual(0.5, entrance.PostScalingFactorX(), 1e-6);
+					Assert::AreEqual(0.5, entrance.PostScalingFactorY(), 1e-6);
+
+					AdaptiveDownscale::Module segOutOff;
+					AdaptiveDownscaleStage::Stage segStageOff{ segOutOff };
+					AdaptiveDownscaleStage::Frame fOff = fRouted;
+					fOff.sourceSequence = seq;
+					fOff.rebaseFactor = entrance.PostScalingFactorY();
+					fOff.rebaseFactorX = entrance.PostScalingFactorX();
+					hooks.clear();
+					segStageOff.Register(fOff, host, { weight, grainWanted, noSsim }, hooks);
+					Assert::IsTrue(segStageOff.UpscaleThisFrame(),
+						L"negative control: EntranceSegment with upscale_route=off keeps PostScalingFactor=0.5 so output scaler runs");
+					Assert::AreEqual(size_t(2), hooks.size());
+
+					EntranceSegment::Request reqOff{};
+					reqOff.path = EntranceSegment::Path::Main;
+					reqOff.sequence = seq++;
+					reqOff.source = &scopeDelivered;
+					pl_frame entOffOut = scopeDelivered;
+					Assert::IsTrue(entrance.Run(reqOff, entOffOut));
+					Assert::AreEqual(tc.srcW / 2, entOffOut.planes[0].texture->params.w);
+					Assert::AreEqual(tc.srcH / 2, entOffOut.planes[0].texture->params.h);
+
+					rparams.hooks = hooks.data();
+					rparams.num_hooks = static_cast<int>(hooks.size());
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &entOffOut, &scopeTarget, &rparams));
+					pl_gpu_finish(gpu);
+					Assert::IsTrue(segOutOff.Active() && segOutOff.Failures() == 0);
+					segOutOff.Release();
+				}
 			}
 		}
 	};

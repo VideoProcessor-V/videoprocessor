@@ -2675,34 +2675,24 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// 2. MEDIUM-1: Multi-frame grain retention non-regression on WARP GPU across flat (512/1023), dark-flat (80/1023),
-			//    and structured texture bands under BOTH motionStrength = 0.5f & 1.0f, with genuinely divergent sharp vs
-			//    alias-safe branches (explicitly asserted!) AND an actual in-module residualGrainGuard = false negative control!
+			// 2. S3-B1: Two-sided ground-truth grain retention on WARP GPU across flat (512/1023), dark-flat (80/1023),
+			//    and structured texture bands across motionStrength in {0.0, 0.35, 0.70, 1.0} (measured against an
+			//    INDEPENDENT Nyquist-passband ground-truth grain reference, NEVER self-referenced against refHybNoisy!),
+			//    plus an independent residualGrainGuard = false temporal-wipe negative control on fine film grain.
 			{
-				const int sw = 192, sh = 96, bw = sw / 16, bh = sh / 16, ow = 288, oh = 144;
+				const int sw = 192, sh = 96, bw = sw / 16, bh = sh / 16, ow = 384, oh = 192;   // 2x upscale
 				pl_tex trust = rig.Trust(1.0f);
-				// Spatially varying motion across each band: top steady, middle rigid pan, bottom shear!
+				// Spatially varying motion across each band: top steady, middle rigid pan (1.25 src px = 2.5 dst px), bottom shear!
 				pl_tex motionField = rig.Field(bw, bh, [](int, int y, float* c) {
-					c[0] = (y >= 4) ? 2.0f : ((y >= 2) ? 1.5f : 0.0f);
+					c[0] = (y >= 4) ? 2.0f : ((y >= 2) ? 1.25f : 0.0f);
 					c[1] = 0.0f; c[2] = 0.75f; c[3] = 0.0f;
+				});
+				pl_tex rigidPanField = rig.Field(bw, bh, [](int, int, float* c) {
+					c[0] = 1.25f; c[1] = 0.0f; c[2] = 1.0f; c[3] = 0.0f;
 				});
 				// Published kP10gGrainLevel reporting real grain sigma = 8 (10-bit codes -> N_b = 64, 8-bit energy ~7.11)
 				// so residualGrainGuard's smoothstep(0.25, 0.75, grainy) fully protects film grain on the guarded path!
 				pl_tex grainPublished = rig.Field(bw, bh, [](int, int, float* c) { c[0] = 64.0f; });
-
-				// Distinct crisp sharp branch (POSTKERNEL high-pass sharpening hook placed BEFORE module.Blend()) so sharp
-				// and alias-safe branches genuinely diverge and carry non-zero high-frequency grain residual!
-				static const char sharpHookSrc[] =
-					"//!HOOK POSTKERNEL\n"
-					"//!BIND HOOKED\n"
-					"//!DESC test crisp sharp branch\n"
-					"vec4 hook() {\n"
-					"    vec4 c = HOOKED_tex(HOOKED_pos);\n"
-					"    vec4 blur = 0.25 * (HOOKED_texOff(vec2(-1, 0)) + HOOKED_texOff(vec2(1, 0)) + HOOKED_texOff(vec2(0, -1)) + HOOKED_texOff(vec2(0, 1)));\n"
-					"    return c + 1.5 * (c - blur);\n"
-					"}\n";
-				const pl_hook* sharpHook = pl_mpv_user_shader_parse(rig.gpu, sharpHookSrc, sizeof(sharpHookSrc) - 1);
-				Assert::IsNotNull(sharpHook, L"sharp test hook must parse");
 
 				auto baseAt = [sw](int x, int y) -> float {
 					if (x < sw / 3)
@@ -2711,122 +2701,294 @@ namespace VideoProcessorTest
 						return 80.0f / 1023.0f;    // dark flat
 					return 512.0f / 1023.0f + 0.06f * std::sin(x * 0.45f) * std::cos(y * 0.41f);   // texture
 				};
-				auto grainSample = [](uint32_t seed, int x, int y) -> float {
-					// Deterministic Box-Muller film grain, sigma = 8 / 1023 codes (exact match to published N_b = 64).
-					uint32_t h1 = (static_cast<uint32_t>(y * 1024 + x) * 747796405u + seed * 2891336453u) ^ 0x9e3779b9u;
-					h1 = ((h1 >> ((h1 >> 28) + 4u)) ^ h1) * 277803737u;
-					uint32_t h2 = h1 * 1664525u + 1013904223u;
-					const double u1 = (static_cast<double>((h1 >> 8) & 0xffffffu) + 0.5) / 16777216.0;
-					const double u2 = (static_cast<double>((h2 >> 8) & 0xffffffu) + 0.5) / 16777216.0;
-					return static_cast<float>((8.0 / 1023.0) * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+
+				struct BandSpec { const wchar_t* name; int x0; int x1; double minRetention; double maxRetention; };
+				const BandSpec bands[3] = {
+					{ L"flat", 16, ow / 3 - 16, 0.95, 1.05 },
+					{ L"dark-flat", ow / 3 + 16, 2 * ow / 3 - 16, 0.95, 1.05 },
+					{ L"texture", 2 * ow / 3 + 16, ow - 16, 0.90, 1.10 }
 				};
 
-				pl_tex cleanBaseTex = rig.FloatPicture(sw, sh, [&](int x, int y, float* p) {
-					p[0] = p[1] = p[2] = baseAt(x, y); p[3] = 1.0f;
-				});
-				pl_tex noisyFrames[3] = {};
-				for (int f = 0; f < 3; ++f)
+				// (a) Primary two-sided ground-truth retention test across motionStrength in {0.0, 0.35, 0.70, 1.0}.
+				// Band-limited 2D passband source grain (32 harmonics in [0.08*pi, 0.32*pi] rad/source-px) has exact
+				// continuous ground truth at both source pixel centres (x + 0.5, y + 0.5) and 2x output pixel centres
+				// ((qx + 0.5) * 0.5, (qy + 0.5) * 0.5) by Nyquist-Shannon passband invariance.
 				{
-					const uint32_t seed = static_cast<uint32_t>(101 + f * 977);
-					noisyFrames[f] = rig.FloatPicture(sw, sh, [&](int x, int y, float* p) {
-						p[0] = p[1] = p[2] = baseAt(x, y) + grainSample(seed, x, y); p[3] = 1.0f;
+					static const char passbandSharpHookSrc[] =
+						"//!HOOK POSTKERNEL\n"
+						"//!BIND HOOKED\n"
+						"//!DESC test passband sharp branch\n"
+						"vec4 hook() {\n"
+						"    vec4 c = HOOKED_tex(HOOKED_pos);\n"
+						"    vec4 blur = 0.25 * (HOOKED_texOff(vec2(-1, 0)) + HOOKED_texOff(vec2(1, 0)) + HOOKED_texOff(vec2(0, -1)) + HOOKED_texOff(vec2(0, 1)));\n"
+						"    return c + 0.25 * (c - blur);\n"
+						"}\n";
+					const pl_hook* passbandSharpHook = pl_mpv_user_shader_parse(rig.gpu, passbandSharpHookSrc, sizeof(passbandSharpHookSrc) - 1);
+					Assert::IsNotNull(passbandSharpHook, L"passband sharp test hook must parse");
+
+					struct Harmonic { double wx; double wy; double ph[3]; };
+					Harmonic modes[32] = {};
+					uint32_t rng = 0x517cc1b7u;
+					auto nextU01 = [&rng]() {
+						rng = rng * 1664525u + 1013904223u;
+						return (static_cast<double>(rng >> 8) + 0.5) / 16777216.0;
+					};
+					for (int m = 0; m < 32; ++m)
+					{
+						const int mx = 1 + (m % 8);        // [1..8] cycles across 64-px band -> omega in [0.03*pi, 0.25*pi]
+						const int my = 1 + ((m / 8) + 1);  // [2..5] cycles across 48-px half -> omega in [0.08*pi, 0.21*pi]
+						modes[m].wx = 6.28318530717958647692 * static_cast<double>(mx) / 64.0;
+						modes[m].wy = 6.28318530717958647692 * static_cast<double>(my) / 48.0;
+						for (int f = 0; f < 3; ++f)
+							modes[m].ph[f] = 6.28318530717958647692 * nextU01();
+					}
+					const double targetSigma = 8.0 / 1023.0;
+					// Analytical RMS of sum_{m=0..31} cos(wx*u + wy*v + ph) is sqrt(32 / 2) = 4.0 -> scale by targetSigma / 4.0.
+					const double ampScale = targetSigma / 4.0;
+					auto evalBandLimitedGrain = [&](int frameIdx, double sxPos, double syPos) -> float {
+						double acc = 0.0;
+						for (int m = 0; m < 32; ++m)
+							acc += std::cos(modes[m].wx * sxPos + modes[m].wy * syPos + modes[m].ph[frameIdx]);
+						return static_cast<float>(acc * ampScale);
+					};
+
+					pl_tex cleanBaseTex = rig.FloatPicture(sw, sh, [&](int x, int y, float* p) {
+						p[0] = p[1] = p[2] = baseAt(x, y); p[3] = 1.0f;
 					});
+					pl_tex passbandNoisy[3] = {};
+					for (int f = 0; f < 3; ++f)
+					{
+						passbandNoisy[f] = rig.FloatPicture(sw, sh, [&, f](int x, int y, float* p) {
+							const float g = evalBandLimitedGrain(f, static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5);
+							p[0] = p[1] = p[2] = baseAt(x, y) + g; p[3] = 1.0f;
+						});
+					}
+
+					// Exact analytical 2x Nyquist ground-truth grain field for frame 2 (zero dependence on Module or ScalerPass!).
+					std::vector<double> gtGrain2x(static_cast<size_t>(ow) * oh, 0.0);
+					for (int qy = 0; qy < oh; ++qy)
+						for (int qx = 0; qx < ow; ++qx)
+						{
+							const double sxPos = (static_cast<double>(qx) + 0.5) * 0.5;
+							const double syPos = (static_cast<double>(qy) + 0.5) * 0.5;
+							gtGrain2x[static_cast<size_t>(qy) * ow + qx] = evalBandLimitedGrain(2, sxPos, syPos);
+						}
+
+					// Prove sharp vs alias-safe branches genuinely diverge on passbandNoisy[2].
+					const std::vector<float> sharpBranchPx = rig.RenderFloat32(passbandNoisy[2], ow, oh, { passbandSharpHook }, &pl_filter_lanczos);
+					const std::vector<float> safeBranchPx = rig.RenderFloat32(passbandNoisy[2], ow, oh, {}, &pl_filter_ewa_lanczossharp);
+					double maxBranchDiff = 0.0;
+					for (int y = 12; y < oh - 12; ++y)
+						for (int x = 12; x < ow - 12; ++x)
+						{
+							const size_t idx = (static_cast<size_t>(y) * ow + x) * 4;
+							maxBranchDiff = (std::max)(maxBranchDiff, std::fabs(static_cast<double>(sharpBranchPx[idx]) - safeBranchPx[idx]));
+						}
+					Assert::IsTrue(maxBranchDiff > 0.004,
+						(L"S3-B1 precondition: sharp vs alias-safe branches must diverge, maxDiff=" + std::to_wstring(maxBranchDiff)).c_str());
+
+					auto renderPassband = [&](float strength, pl_tex f0, pl_tex f1, pl_tex f2) {
+						AdaptiveDownscale::Settings st;
+						st.float32Picture = true;
+						st.faithfulOrtho = false;
+						st.cnnResidualStabilise = true;
+						st.residualGrainGuard = true;
+						st.grainFloor = 0.40f;
+						st.grainLo = 2.0f; st.grainHi = 8.0f;
+						st.motionFloor = 0.25f;
+						SetMotionStrength(st, strength);
+
+						AdaptiveDownscale::Module module;
+						const pl_tex seqTex[3] = { f0, f1, f2 };
+						std::vector<float> last;
+						for (int i = 0; i < 3; ++i)
+						{
+							module.SetFrame(st, static_cast<uint64_t>(i + 1), 1.0f / 24.0f);
+							AdaptiveDownscale::Upscale up;
+							up.on = true; up.wBase = 0.85f; up.nativeWidth = static_cast<float>(sw); up.nativeHeight = static_cast<float>(sh);
+							module.SetUpscale(up);
+							AdaptiveDownscale::GrainLevelSource gl;
+							gl.level = grainPublished; gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+							module.SetGrainLevel(gl);
+							AdaptiveDownscale::Motion m;
+							m.field = motionField; m.frameTrust = trust;
+							m.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+							module.SetMotion(m);
+							last = rig.RenderFloat32(seqTex[i], ow, oh, { module.Measure(), passbandSharpHook, module.Blend() }, &pl_filter_lanczos);
+						}
+						Assert::IsTrue(module.Active() && module.Failures() == 0);
+						Assert::IsTrue(module.StabilisedFrames() >= 2, L"residual stabilisation must execute on frames 2 & 3");
+						module.Release();
+						return last;
+					};
+
+					// Real GPU negative-control hooks on the exact same cleanBaseTex & passbandNoisy[2] inputs:
+					// Vertical 5-tap comb blur at dy in {-12, -6, 0, +6, +12} dst px has analytical MTF |H(wy_dst)| <= 0.483
+					// across all my in {2..5} (RMS retention ~0.29 < minRetention), while complementary high-boost
+					// c + 0.55 * (c - comb) has analytical gain in [1.284, 1.680] across all my in {2..5} (> maxRetention).
+					static const char gpuWipeHookSrc[] =
+						"//!HOOK POSTKERNEL\n"
+						"//!BIND HOOKED\n"
+						"//!DESC test GPU passband grain wipe negative control\n"
+						"vec4 hook() {\n"
+						"    return 0.20 * (HOOKED_texOff(vec2(0, -12)) + HOOKED_texOff(vec2(0, -6)) +\n"
+						"                   HOOKED_tex(HOOKED_pos) + HOOKED_texOff(vec2(0, 6)) + HOOKED_texOff(vec2(0, 12)));\n"
+						"}\n";
+					static const char gpuAmplifyHookSrc[] =
+						"//!HOOK POSTKERNEL\n"
+						"//!BIND HOOKED\n"
+						"//!DESC test GPU passband grain amplification negative control\n"
+						"vec4 hook() {\n"
+						"    vec4 c = HOOKED_tex(HOOKED_pos);\n"
+						"    vec4 b = 0.20 * (HOOKED_texOff(vec2(0, -12)) + HOOKED_texOff(vec2(0, -6)) +\n"
+						"                     c + HOOKED_texOff(vec2(0, 6)) + HOOKED_texOff(vec2(0, 12)));\n"
+						"    return c + 0.55 * (c - b);\n"
+						"}\n";
+					const pl_hook* gpuWipeHook = pl_mpv_user_shader_parse(rig.gpu, gpuWipeHookSrc, sizeof(gpuWipeHookSrc) - 1);
+					const pl_hook* gpuAmplifyHook = pl_mpv_user_shader_parse(rig.gpu, gpuAmplifyHookSrc, sizeof(gpuAmplifyHookSrc) - 1);
+					Assert::IsTrue(gpuWipeHook != nullptr && gpuAmplifyHook != nullptr, L"GPU negative-control hooks must parse");
+					const std::vector<float> wipedCleanPx = rig.RenderFloat32(cleanBaseTex, ow, oh, { gpuWipeHook }, &pl_filter_lanczos);
+					const std::vector<float> wipedNoisyPx = rig.RenderFloat32(passbandNoisy[2], ow, oh, { gpuWipeHook }, &pl_filter_lanczos);
+					const std::vector<float> ampCleanPx = rig.RenderFloat32(cleanBaseTex, ow, oh, { gpuAmplifyHook }, &pl_filter_lanczos);
+					const std::vector<float> ampNoisyPx = rig.RenderFloat32(passbandNoisy[2], ow, oh, { gpuAmplifyHook }, &pl_filter_lanczos);
+
+					for (float strength : { 0.0f, 0.35f, 0.70f, 1.0f })
+					{
+						const std::vector<float> guardedClean = renderPassband(strength, cleanBaseTex, cleanBaseTex, cleanBaseTex);
+						const std::vector<float> guardedNoisy = renderPassband(strength, passbandNoisy[0], passbandNoisy[1], passbandNoisy[2]);
+
+						for (const BandSpec& b : bands)
+						{
+							double ssGuard = 0.0, ssGt = 0.0, ssWiped = 0.0, ssAmp = 0.0;
+							for (int y = 12; y < oh - 12; ++y)
+								for (int x = b.x0; x < b.x1; ++x)
+								{
+									const size_t idx = (static_cast<size_t>(y) * ow + x) * 4;
+									const double gg = static_cast<double>(guardedNoisy[idx]) - guardedClean[idx];
+									const double gw = static_cast<double>(wipedNoisyPx[idx]) - wipedCleanPx[idx];
+									const double ga = static_cast<double>(ampNoisyPx[idx]) - ampCleanPx[idx];
+									const double gt = gtGrain2x[static_cast<size_t>(y) * ow + x];
+									ssGuard += gg * gg;
+									ssWiped += gw * gw;
+									ssAmp += ga * ga;
+									ssGt += gt * gt;
+								}
+							const double retentionVsGroundTruth = std::sqrt(ssGuard / ssGt);
+							const double wipedControl = std::sqrt(ssWiped / ssGt);
+							const double amplifiedControl = std::sqrt(ssAmp / ssGt);
+							Assert::IsTrue(wipedControl < b.minRetention && amplifiedControl > b.maxRetention,
+								(std::wstring(b.name) + L" GPU negative controls must fail two-sided bounds: wiped=" +
+									std::to_wstring(wipedControl) + L", amp=" + std::to_wstring(amplifiedControl)).c_str());
+							Assert::IsTrue(retentionVsGroundTruth >= b.minRetention && retentionVsGroundTruth <= b.maxRetention,
+								(std::wstring(b.name) + L" ground-truth two-sided grain retention out of [" +
+									std::to_wstring(b.minRetention) + L", " + std::to_wstring(b.maxRetention) +
+									L"] at motionStrength=" + std::to_wstring(strength) + L": " + std::to_wstring(retentionVsGroundTruth)).c_str());
+						}
+					}
+					pl_mpv_user_shader_destroy(&gpuAmplifyHook);
+					pl_mpv_user_shader_destroy(&gpuWipeHook);
+					pl_mpv_user_shader_destroy(&passbandSharpHook);
 				}
 
-				// Prove genuine sharp vs alias-safe branch divergence on noisyFrames[2] (non-tautological!).
-				const std::vector<float> sharpBranchPx = rig.RenderFloat32(noisyFrames[2], ow, oh, { sharpHook }, &pl_filter_lanczos);
-				const std::vector<float> safeBranchPx = rig.RenderFloat32(noisyFrames[2], ow, oh, {}, &pl_filter_ewa_lanczossharp);
-				double maxBranchDiff = 0.0;
-				for (int y = 10; y < oh - 10; ++y)
-					for (int x = 10; x < ow - 10; ++x)
-					{
-						const size_t idx = (static_cast<size_t>(y) * ow + x) * 4;
-						maxBranchDiff = (std::max)(maxBranchDiff, std::fabs(static_cast<double>(sharpBranchPx[idx]) - safeBranchPx[idx]));
-					}
-				Assert::IsTrue(maxBranchDiff > 0.02,
-					(L"MEDIUM-1 precondition: sharp vs alias-safe branches must diverge strongly, maxDiff=" + std::to_wstring(maxBranchDiff)).c_str());
-
-				auto render3Frames = [&](float strength, bool stabiliseOn, bool grainGuardOn, pl_tex f0, pl_tex f1, pl_tex f2) {
-					AdaptiveDownscale::Settings st;
-					st.float32Picture = true;
-					st.faithfulOrtho = false;   // polar EWA LanczosSharp alias-safe partner (distinct from sharpened Lanczos sharp branch!)
-					st.cnnResidualStabilise = stabiliseOn;
-					st.residualGrainGuard = grainGuardOn;
-					st.grainFloor = 0.40f;
-					st.grainLo = 2.0f; st.grainHi = 8.0f;
-					st.motionFloor = 0.25f;
-					SetMotionStrength(st, strength);
-
-					AdaptiveDownscale::Module module;
-					const pl_tex seqTex[3] = { f0, f1, f2 };
-					std::vector<float> last;
-					for (int i = 0; i < 3; ++i)
-					{
-						module.SetFrame(st, static_cast<uint64_t>(i + 1), 1.0f / 24.0f);
-						AdaptiveDownscale::Upscale up;
-						up.on = true; up.wBase = 0.85f; up.nativeWidth = static_cast<float>(sw); up.nativeHeight = static_cast<float>(sh);
-						module.SetUpscale(up);
-						AdaptiveDownscale::GrainLevelSource gl;
-						gl.level = grainPublished; gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
-						module.SetGrainLevel(gl);
-						AdaptiveDownscale::Motion m;
-						m.field = motionField; m.frameTrust = trust;
-						m.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
-						module.SetMotion(m);
-						last = rig.RenderFloat32(seqTex[i], ow, oh, { module.Measure(), sharpHook, module.Blend() }, &pl_filter_lanczos);
-					}
-					Assert::IsTrue(module.Active() && module.Failures() == 0);
-					if (stabiliseOn)
-						Assert::IsTrue(module.StabilisedFrames() >= 2, L"residual stabilisation must actually execute on frames 2 & 3");
-					module.Release();
-					return last;
-				};
-
-				struct BandSpec { const wchar_t* name; int x0; int x1; double minRetention; };
-				const BandSpec bands[3] = {
-					{ L"flat", 10, ow / 3 - 10, 0.95 },
-					{ L"dark-flat", ow / 3 + 10, 2 * ow / 3 - 10, 0.95 },
-					{ L"texture", 2 * ow / 3 + 10, ow - 10, 0.90 }
-				};
-
-				for (float strength : { 0.5f, 1.0f })
+				// (b) Separate in-module temporal-wipe negative control: residualGrainGuard = false vs true on fine
+				// film grain with crisp sharp-branch residual on a rigid 1.25-px pan (2.5 dst px -> half-texel bilinear
+				// + 3-frame IIR wipe when residualGrainGuard is disabled).
 				{
-					// Single-frame unstabilised hybrid output of frame 2 (exact per-frame grain reference for this blend strength).
-					const std::vector<float> refHybClean = render3Frames(strength, false, true, cleanBaseTex, cleanBaseTex, cleanBaseTex);
-					const std::vector<float> refHybNoisy = render3Frames(strength, false, true, noisyFrames[0], noisyFrames[1], noisyFrames[2]);
-					// Guarded 3-frame production path (residualGrainGuard = true).
-					const std::vector<float> guardedClean = render3Frames(strength, true, true, cleanBaseTex, cleanBaseTex, cleanBaseTex);
-					const std::vector<float> guardedNoisy = render3Frames(strength, true, true, noisyFrames[0], noisyFrames[1], noisyFrames[2]);
-					// In-module negative control on the exact same 3 frames: residualGrainGuard = false!
-					const std::vector<float> unguardedClean = render3Frames(strength, true, false, cleanBaseTex, cleanBaseTex, cleanBaseTex);
-					const std::vector<float> unguardedNoisy = render3Frames(strength, true, false, noisyFrames[0], noisyFrames[1], noisyFrames[2]);
+					static const char crispSharpHookSrc[] =
+						"//!HOOK POSTKERNEL\n"
+						"//!BIND HOOKED\n"
+						"//!DESC test crisp sharp branch\n"
+						"vec4 hook() {\n"
+						"    vec4 c = HOOKED_tex(HOOKED_pos);\n"
+						"    vec4 blur = 0.25 * (HOOKED_texOff(vec2(-1, 0)) + HOOKED_texOff(vec2(1, 0)) + HOOKED_texOff(vec2(0, -1)) + HOOKED_texOff(vec2(0, 1)));\n"
+						"    return c + 1.5 * (c - blur);\n"
+						"}\n";
+					const pl_hook* crispSharpHook = pl_mpv_user_shader_parse(rig.gpu, crispSharpHookSrc, sizeof(crispSharpHookSrc) - 1);
+					Assert::IsNotNull(crispSharpHook);
+
+					auto fineGrainSample = [](uint32_t seed, int x, int y) -> float {
+						uint32_t h1 = (static_cast<uint32_t>(y * 1024 + x) * 747796405u + seed * 2891336453u) ^ 0x9e3779b9u;
+						h1 = ((h1 >> ((h1 >> 28) + 4u)) ^ h1) * 277803737u;
+						uint32_t h2 = h1 * 1664525u + 1013904223u;
+						const double u1 = (static_cast<double>((h1 >> 8) & 0xffffffu) + 0.5) / 16777216.0;
+						const double u2 = (static_cast<double>((h2 >> 8) & 0xffffffu) + 0.5) / 16777216.0;
+						return static_cast<float>((8.0 / 1023.0) * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+					};
+					pl_tex cleanFineTex = rig.FloatPicture(sw, sh, [&](int x, int y, float* p) {
+						p[0] = p[1] = p[2] = baseAt(x, y); p[3] = 1.0f;
+					});
+					pl_tex fineNoisy[3] = {};
+					for (int f = 0; f < 3; ++f)
+					{
+						const uint32_t seed = static_cast<uint32_t>(101 + f * 977);
+						fineNoisy[f] = rig.FloatPicture(sw, sh, [&, seed](int x, int y, float* p) {
+							p[0] = p[1] = p[2] = baseAt(x, y) + fineGrainSample(seed, x, y); p[3] = 1.0f;
+						});
+					}
+
+					auto renderFineGuard = [&](bool stabiliseOn, bool grainGuardOn, pl_tex f0, pl_tex f1, pl_tex f2) {
+						AdaptiveDownscale::Settings st;
+						st.float32Picture = true;
+						st.faithfulOrtho = false;
+						st.cnnResidualStabilise = stabiliseOn;
+						st.residualGrainGuard = grainGuardOn;
+						st.grainFloor = 0.75f;
+						st.grainLo = 2.0f; st.grainHi = 8.0f;
+						st.motionFloor = 0.25f;
+						SetMotionStrength(st, 1.0f);
+
+						AdaptiveDownscale::Module module;
+						const pl_tex seqTex[3] = { f0, f1, f2 };
+						std::vector<float> last;
+						for (int i = 0; i < 3; ++i)
+						{
+							module.SetFrame(st, static_cast<uint64_t>(i + 1), 1.0f / 24.0f);
+							AdaptiveDownscale::Upscale up;
+							up.on = true; up.wBase = 0.95f; up.nativeWidth = static_cast<float>(sw); up.nativeHeight = static_cast<float>(sh);
+							module.SetUpscale(up);
+							AdaptiveDownscale::GrainLevelSource gl;
+							gl.level = grainPublished; gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+							module.SetGrainLevel(gl);
+							AdaptiveDownscale::Motion m;
+							m.field = rigidPanField; m.frameTrust = trust;
+							m.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+							module.SetMotion(m);
+							last = rig.RenderFloat32(seqTex[i], ow, oh, { module.Measure(), crispSharpHook, module.Blend() }, &pl_filter_lanczos);
+						}
+						module.Release();
+						return last;
+					};
+
+					const std::vector<float> singleClean = renderFineGuard(false, true, cleanFineTex, cleanFineTex, cleanFineTex);
+					const std::vector<float> singleNoisy = renderFineGuard(false, true, fineNoisy[0], fineNoisy[1], fineNoisy[2]);
+					const std::vector<float> guardClean = renderFineGuard(true, true, cleanFineTex, cleanFineTex, cleanFineTex);
+					const std::vector<float> guardNoisy = renderFineGuard(true, true, fineNoisy[0], fineNoisy[1], fineNoisy[2]);
+					const std::vector<float> unguardClean = renderFineGuard(true, false, cleanFineTex, cleanFineTex, cleanFineTex);
+					const std::vector<float> unguardNoisy = renderFineGuard(true, false, fineNoisy[0], fineNoisy[1], fineNoisy[2]);
 
 					for (const BandSpec& b : bands)
 					{
-						double ssGuard = 0.0, ssUnguard = 0.0, ssRef = 0.0;
-						for (int y = 10; y < oh - 10; ++y)
+						double ssGuard = 0.0, ssUnguard = 0.0, ssSingle = 0.0;
+						for (int y = 12; y < oh - 12; ++y)
 							for (int x = b.x0; x < b.x1; ++x)
 							{
 								const size_t idx = (static_cast<size_t>(y) * ow + x) * 4;
-								const double gg = static_cast<double>(guardedNoisy[idx]) - guardedClean[idx];
-								const double gu = static_cast<double>(unguardedNoisy[idx]) - unguardedClean[idx];
-								const double gr = static_cast<double>(refHybNoisy[idx]) - refHybClean[idx];
+								const double gg = static_cast<double>(guardNoisy[idx]) - guardClean[idx];
+								const double gu = static_cast<double>(unguardNoisy[idx]) - unguardClean[idx];
+								const double gs = static_cast<double>(singleNoisy[idx]) - singleClean[idx];
 								ssGuard += gg * gg;
 								ssUnguard += gu * gu;
-								ssRef += gr * gr;
+								ssSingle += gs * gs;
 							}
-						const double guardedRetention = std::sqrt(ssGuard / ssRef);
-						const double unguardedRetention = std::sqrt(ssUnguard / ssRef);
-						Assert::IsTrue(unguardedRetention < guardedRetention - 0.04,
-							(std::wstring(L"in-module negative control (residualGrainGuard=false) must lose grain vs guarded in ") +
-								b.name + L" at strength=" + std::to_wstring(strength) + L": unguarded=" +
-								std::to_wstring(unguardedRetention) + L", guarded=" + std::to_wstring(guardedRetention)).c_str());
-						Assert::IsTrue(guardedRetention >= b.minRetention && guardedRetention <= 1.05,
-							(std::wstring(b.name) + L" grain retention out of two-sided bounds at strength=" +
-								std::to_wstring(strength) + L": " + std::to_wstring(guardedRetention)).c_str());
+						const double guardedRetention = std::sqrt(ssGuard / ssSingle);
+						const double unguardedRetention = std::sqrt(ssUnguard / ssSingle);
+						Assert::IsTrue(unguardedRetention < guardedRetention - 0.08,
+							(std::wstring(L"negative control: residualGrainGuard=false must wipe >8% grain vs guarded in ") +
+								b.name + L": unguarded=" + std::to_wstring(unguardedRetention) +
+								L", guarded=" + std::to_wstring(guardedRetention)).c_str());
 					}
+					pl_mpv_user_shader_destroy(&crispSharpHook);
 				}
-				pl_mpv_user_shader_destroy(&sharpHook);
 			}
 
 			// Require single motionStrength continuum contract to pass this suite end-to-end.

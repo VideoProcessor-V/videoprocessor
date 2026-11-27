@@ -347,11 +347,11 @@ namespace ProducerPipelineIdentity
 	}
 }
 
-TEST_CLASS(ProducerPipelineIdentityGpuTests)
+TEST_CLASS(ProducerPipelineIdentityCpuTests)
 {
 public:
 	BEGIN_TEST_METHOD_ATTRIBUTE(EngineInputHashPerFrameMatchesBetweenSerialAndHalfLumaPool)
-		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 	END_TEST_METHOD_ATTRIBUTE()
 	TEST_METHOD(EngineInputHashPerFrameMatchesBetweenSerialAndHalfLumaPool)
 	{
@@ -419,7 +419,7 @@ public:
 	}
 
 	BEGIN_TEST_METHOD_ATTRIBUTE(TwoWideParallelFlowGlobalsAndExtrasMatchesSerialBitIdentically)
-		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 	END_TEST_METHOD_ATTRIBUTE()
 	TEST_METHOD(TwoWideParallelFlowGlobalsAndExtrasMatchesSerialBitIdentically)
 	{
@@ -601,7 +601,11 @@ public:
 		}
 		producer.Stop();
 	}
+};
 
+TEST_CLASS(ProducerPipelineIdentityGpuTests)
+{
+public:
 	BEGIN_TEST_METHOD_ATTRIBUTE(P2HashesSerialEqualsPipelined600FramesTwoRunsHintsOnAndOff)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 	END_TEST_METHOD_ATTRIBUTE()
@@ -616,6 +620,7 @@ public:
 			return;
 		const Canvas canvas = MakeCanvas(640, 360);
 		constexpr int kFrames = 600;
+		std::vector<uint64_t> hashesByHints[2];
 		for (int hintsInt = 0; hintsInt <= 1; ++hintsInt)
 		{
 			const bool hints = hintsInt != 0;
@@ -646,20 +651,27 @@ public:
 			Assert::AreEqual<size_t>(kFrames - 1, pipeA.size());
 			Assert::AreEqual<size_t>(kFrames - 1, pipeB.size());
 
-			size_t aaMatch = 0, abMatchA = 0, abMatchB = 0;
+			size_t aaMatch = 0, abMatchA = 0, abMatchB = 0, distinctAdjacent = 0;
 			for (size_t i = 0; i < serialA.size(); ++i)
 			{
 				if (serialA[i] == serialB[i]) ++aaMatch;
 				if (serialA[i] == pipeA[i]) ++abMatchA;
 				if (serialA[i] == pipeB[i]) ++abMatchB;
+				if (i + 1 < serialA.size() && serialA[i] != serialA[i + 1]) ++distinctAdjacent;
 			}
 			Logger::WriteMessage((std::string("ProducerPipelineIdentity (hints=") + (hints ? "ON" : "OFF") +
 				"): serial A/A " + std::to_string(aaMatch) + "/" + std::to_string(serialA.size()) +
 				", serial==pipelined run1 " + std::to_string(abMatchA) + "/" + std::to_string(serialA.size()) +
-				", run2 " + std::to_string(abMatchB) + "/" + std::to_string(serialA.size()) + "\n").c_str());
+				", run2 " + std::to_string(abMatchB) + "/" + std::to_string(serialA.size()) +
+				", distinctAdjacent " + std::to_string(distinctAdjacent) + "/" + std::to_string(serialA.size() - 1) + "\n").c_str());
 			Assert::AreEqual(serialA.size(), aaMatch, L"serial A/A must be deterministic");
 			Assert::AreEqual(serialA.size(), abMatchA, L"pipelined run 1 must be byte-identical to serial");
 			Assert::AreEqual(serialA.size(), abMatchB, L"pipelined run 2 must be byte-identical to serial");
+			Assert::IsTrue(distinctAdjacent >= (serialA.size() - 1) * 9u / 10u,
+				L"non-vacuity negative control: >= 90% adjacent pan frame pairs must produce distinct flow hashes");
+			hashesByHints[hintsInt] = std::move(serialA);
 		}
+		Assert::IsTrue(hashesByHints[0] != hashesByHints[1],
+			L"same-input negative control: SetTemporalHintsForTest(false) vs (true) must alter NVOF flow hashes");
 	}
 };

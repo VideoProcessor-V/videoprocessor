@@ -8,11 +8,20 @@
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <wincodec.h>
 #include <atlbase.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #include <dwmapi.h>
 #include "CppUnitTest.h"
+
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
+#include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <DisplayMode.h>
 #include <IRenderer.h>
@@ -196,20 +205,12 @@ namespace
 	}
 
 	// The hardware tests' guard: true when the test can run (VP_TEST_GPU=hardware). Otherwise,
-	// under VP_TEST_REQUIRE_GPU=1 the test fails; without it the test logs the fixed marker
-	// "SKIP-NO-GPU <name>" (searchable in the TRX) and returns false, so the caller returns.
+	// under VP_TEST_REQUIRE_GPU=1 or VP_TEST_REQUIRE_ALL=1 the test fails; without it the test
+	// logs the fixed marker "SKIP-NO-GPU <name>: ..." (searchable in the TRX) and returns false.
 	bool RequireHardwareOrSkip(const char* name)
 	{
-		if (OnHardware())
-			return true;
-		const std::string marker = std::string("SKIP-NO-GPU ") + name;
-		if (RequireGpu())
-		{
-			const std::string message = marker + ": VP_TEST_REQUIRE_GPU=1 but VP_TEST_GPU is not hardware";
-			Assert::Fail(std::wstring(message.begin(), message.end()).c_str());
-		}
-		Logger::WriteMessage((marker + "\n").c_str());
-		return false;
+		return HardwarePrerequisites::RequireOrSkip(
+			HardwarePrerequisites::Kind::Gpu, name, OnHardware(), "VP_TEST_GPU is not hardware");
 	}
 
 	std::wstring HarnessWide(const std::string& text)
@@ -586,7 +587,9 @@ namespace
 	}
 
 	const wchar_t* const kHarnessEnvironment[] = { L"VP_TEST_SCREENSHOT_DIR", L"VP_TEST_CAPTURE_UNPACK_FAIL", L"VP_TEST_HARNESS_BETA",
-		L"VP_TEST_DV_UNPACK_FAIL", L"VP_TEST_SHADER_DIR", L"VP_HOOK_LIST_TRACE" };
+		L"VP_TEST_DV_UNPACK_FAIL", L"VP_TEST_SHADER_DIR", L"VP_HOOK_LIST_TRACE",
+		L"VP_DEBUG_COMPUTE_ONCE", L"VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY",
+		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR" };
 
 	// Both copies of the environment: the tests set these through the Win32 block
 	// (SetEnvironmentVariable) and through the CRT (_putenv_s).
@@ -630,6 +633,7 @@ namespace
 			RestoreHarnessGlobals(globals);
 			for (size_t i = 0; i < environment.size(); ++i)
 				SetHarnessEnvironment(kHarnessEnvironment[i], environment[i].first ? &environment[i].second : nullptr);
+			ComputeOnce::RefreshFromEnvironment();
 		}
 
 	private:
@@ -642,6 +646,7 @@ namespace
 		RestoreHarnessGlobals(HarnessGlobals());
 		for (const wchar_t* name : kHarnessEnvironment)
 			SetHarnessEnvironment(name, nullptr);
+		ComputeOnce::RefreshFromEnvironment();
 	}
 
 	// Releases what Run() created even when an Assert fails part-way (Asserts throw): the
@@ -1558,8 +1563,9 @@ namespace Tests
 					if (line.find("De-judder motion:") != std::string::npos) last = line;
 				return last;
 			};
-			const RunResult on = Run(VideoFrameEncoding::V210, "gpu", 4.0, true, "dejudder_strength: 0.25\n");
-			const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 4.0, true, "dejudder_strength: 0.25\noptical_flow: off\n");
+			const FramePlan plan = RatePlan(HarnessMonitorHz() * 0.4);
+			const RunResult on = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "dejudder_strength: 0.25\n", false, &plan);
+			const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "dejudder_strength: 0.25\noptical_flow: off\n", false, &plan);
 			Logger::WriteMessage(("default: " + source(on) + "\n").c_str());
 			Logger::WriteMessage(("off: " + source(off) + "\n").c_str());
 			// The producer ahead (docs/VP-nvof-ahead.md): its decisions and statistics.
@@ -1682,11 +1688,11 @@ namespace Tests
 			size_t length = 0;
 			const std::string baseline = _dupenv_s(&value, &length, "VP_TEST_BASELINE_RENDERER_DLL") == 0 && value ? value : "";
 			std::free(value);
-			if (baseline.empty() || GetFileAttributesA(baseline.c_str()) == INVALID_FILE_ATTRIBUTES)
-			{
-				Logger::WriteMessage("SKIP-NO-BASELINE ByteIdenticalToTheR6BaselineWithThePlaceholdersOff (set VP_TEST_BASELINE_RENDERER_DLL)\n");
+			const bool haveBaseline = !baseline.empty() && GetFileAttributesA(baseline.c_str()) != INVALID_FILE_ATTRIBUTES;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+				"ByteIdenticalToTheR6BaselineWithThePlaceholdersOff", haveBaseline,
+				"set VP_TEST_BASELINE_RENDERER_DLL to the r6 baseline VideoProcessorVPRenderer.dll"))
 				return;
-			}
 			wchar_t tempPath[MAX_PATH] = {};
 			GetTempPathW(MAX_PATH, tempPath);
 			const std::wstring shots = std::wstring(tempPath) + L"vp-byte-identity";
@@ -1785,11 +1791,11 @@ namespace Tests
 			// with the SAME API version can be driven (the forks number their versions independently).
 			if (!RequireHardwareOrSkip("OriginalPathwayByteIdenticalToBill")) return;
 			const std::string bill = HarnessEnvText("VP_TEST_BILL_RENDERER_DLL");
-			if (bill.empty() || GetFileAttributesA(bill.c_str()) == INVALID_FILE_ATTRIBUTES)
-			{
-				Logger::WriteMessage("SKIP-NO-BASELINE OriginalPathwayByteIdenticalToBill (set VP_TEST_BILL_RENDERER_DLL)\n");
+			const bool haveBill = !bill.empty() && GetFileAttributesA(bill.c_str()) != INVALID_FILE_ATTRIBUTES;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+				"OriginalPathwayByteIdenticalToBill", haveBill,
+				"set VP_TEST_BILL_RENDERER_DLL to Bill's VideoProcessorVPRenderer.dll"))
 				return;
-			}
 			{
 				uint32_t billApi = 0;
 				HMODULE probe = LoadLibraryExA(bill.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -1800,13 +1806,11 @@ namespace Tests
 					if (getApi) billApi = getApi();
 					FreeLibrary(probe);
 				}
-				if (billApi != VP_LIBPLACEBO_PLUGIN_API_VERSION)
-				{
-					Logger::WriteMessage(("SKIP-INCOMPATIBLE-BASELINE OriginalPathwayByteIdenticalToBill (renderer API " +
-						std::to_string(billApi) + ", harness " + std::to_string(VP_LIBPLACEBO_PLUGIN_API_VERSION) +
-						"): Original = Bill needs a Bill-ABI harness or an app-level capture; see src\\VP-V\\tests\\README.md\n").c_str());
+				if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+					"OriginalPathwayByteIdenticalToBill", billApi == VP_LIBPLACEBO_PLUGIN_API_VERSION,
+					"incompatible baseline DLL (renderer API " + std::to_string(billApi) + ", harness " +
+					std::to_string(VP_LIBPLACEBO_PLUGIN_API_VERSION) + ")"))
 					return;
-				}
 			}
 			// A mismatch is allowed ONLY for a registered fix. Every entry needs a divergence-register id
 			// registered by the owner (testCase is "<case name> vs bill"); the list is empty on purpose.
@@ -3642,11 +3646,9 @@ namespace Tests
 			// when no shared frame is reached or one folder is not repeatable at a fixed frame).
 			if (!RequireHardwareOrSkip("C8OwnSearchSplitShaderMatchesTheOriginalFile")) return;
 			const std::string original = HarnessEnvText("VP_C8_ORIG_SHADER_DIR");
-			if (original.empty())
-			{
-				Logger::WriteMessage("SKIP-NO-ORIGINAL C8OwnSearchSplitShaderMatchesTheOriginalFile (set VP_C8_ORIG_SHADER_DIR)\n");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+				"C8OwnSearchSplitShaderMatchesTheOriginalFile", !original.empty(), "set VP_C8_ORIG_SHADER_DIR"))
 				return;
-			}
 			const std::string here = Here();
 			const std::vector<std::string> saved = g_harnessShaderProfiles;
 			g_harnessShaderProfiles = { "standard.sigma_delta" };
@@ -3984,46 +3986,43 @@ namespace Tests
 		TEST_METHOD(MotionAheadEngagesAtFourQueuedAheadAndFollowsTheQueue)
 		{
 			const HarnessScope harnessScope;
-			// Owner 2026-10-16: the look-ahead engages once 4 frames are queued ahead; the queue
-			// target that guarantees it (5 or 6) is measured here, then a reset disengages it and
-			// it re-engages at 4. NVIDIA (VP_TEST_ADAPTER=NVIDIA).
+			// Owner 2026-10-16 + r6 time-based depth: the look-ahead engages once MotionAhead::DepthAt(4, srcHz)
+			// frames are queued ahead; a non-integer 2.5:1 display/source ratio (HarnessMonitorHz() * 0.4)
+			// guarantees active de-judder estimation on 60/120/240 Hz displays without skipping on integer multiples.
 			if (!RequireHardwareOrSkip("MotionAheadEngagesAtFourQueuedAheadAndFollowsTheQueue")) return;
+			if (VectorTestSkip("MotionAheadEngagesAtFourQueuedAheadAndFollowsTheQueue")) return;
 			auto lines = [](const RunResult& r, const char* text) {
 				std::string out;
 				for (const std::string& line : r.log)
 					if (line.find(text) != std::string::npos) out += "  " + line + "\n";
 				return out;
 			};
-			bool engine = true;
-			for (const size_t target : { size_t{ 5 }, size_t{ 6 } })
+			const double srcHz = HarnessMonitorHz() * 0.4;
+			const int expectedDepth = MotionAhead::DepthAt(MotionAhead::kDefaultDepth, srcHz);
+			const FramePlan basePlan = RatePlan(srcHz);
+			for (const size_t target : { static_cast<size_t>(expectedDepth + 3), static_cast<size_t>(expectedDepth + 4) })
 			{
 				g_harnessQueueTarget = target;
-				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.0, true, "dejudder_strength: 0.25\n");
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "dejudder_strength: 0.25\n", false, &basePlan);
 				g_harnessQueueTarget = 0;
 				const std::string source = lines(r, "De-judder motion:");
-				if (source.find("optical-flow engine") == std::string::npos) { engine = false; Logger::WriteMessage(("no engine: " + source).c_str()); break; }
+				Assert::IsTrue(source.find("optical-flow engine") != std::string::npos,
+					(L"target " + std::to_wstring(target) + L": expected optical-flow engine active at non-integer ratio\n" + r.Tail()).c_str());
 				Logger::WriteMessage(("queue target " + std::to_string(target) + ":\n" + lines(r, "Motion ahead:")).c_str());
 				Assert::IsTrue(r.Logged("Motion ahead: engaged"), (L"target " + std::to_wstring(target) + L": the look-ahead engaged\n" + r.Tail()).c_str());
 			}
-			if (!engine)
-			{
-				// A GPU gate run (VP_TEST_REQUIRE_GPU=1, NVIDIA) must exercise the look-ahead.
-				Assert::IsFalse(RequireGpu(), L"VP_TEST_REQUIRE_GPU=1: no optical-flow engine, the look-ahead was not tested");
-				Logger::WriteMessage("SKIP-NO-ENGINE MotionAheadEngagesAtFourQueuedAheadAndFollowsTheQueue\n");
-				return;
-			}
-			// A reset (resync) mid-run: disengaged, then engaged again at 4.
-			FramePlan plan;
-			plan.rateNumerator = 24000;
+			// A reset (resync) mid-run: disengaged, then engaged again at expectedDepth.
+			FramePlan plan = RatePlan(srcHz);
 			plan.resetAtSeconds = 3.0;
-			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
-			g_harnessQueueTarget = 5;
-			const RunResult reset = Run(VideoFrameEncoding::V210, "gpu", 7.0, true, "dejudder_strength: 0.25\n", false, &plan);
+			g_harnessQueueTarget = static_cast<size_t>(expectedDepth + 3);
+			const RunResult reset = Run(VideoFrameEncoding::V210, "gpu", 7.0, false, "dejudder_strength: 0.25\n", false, &plan);
 			g_harnessQueueTarget = 0;
 			Logger::WriteMessage(("reset at 3 s:\n" + lines(reset, "Motion ahead: engaged") + lines(reset, "Motion ahead: waiting for")).c_str());
 			int engaged = 0;
 			for (const std::string& line : reset.log) engaged += line.find("Motion ahead: engaged") != std::string::npos ? 1 : 0;
-			Assert::IsTrue(engaged >= 2 && reset.Logged("Motion ahead: waiting for 2"), (L"a reset disengages and it re-engages at the 24p time-based depth (r6)\n" + reset.Tail()).c_str());
+			const std::string waitingToken = "Motion ahead: waiting for " + std::to_string(expectedDepth);
+			Assert::IsTrue(engaged >= 2 && reset.Logged(waitingToken),
+				(L"a reset disengages and it re-engages at the time-based depth\n" + reset.Tail()).c_str());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(LowLatencyQueueFromTheFirstFrame)
@@ -4862,11 +4861,10 @@ namespace Tests
 				std::free(v);
 				return out; };
 			const std::string corpus = env("VP_TEST_DV_RENDER_CORPUS"), out = env("VP_TEST_DV_RENDER_OUT");
-			if (corpus.empty() || out.empty())
-			{
-				Logger::WriteMessage("SKIP-NO-CORPUS DvAutotestGpuRendersTunnelCorpusForLldvCompare\n");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+				"DvAutotestGpuRendersTunnelCorpusForLldvCompare", !corpus.empty() && !out.empty(),
+				"set VP_TEST_DV_RENDER_CORPUS and VP_TEST_DV_RENDER_OUT"))
 				return;
-			}
 			if (!RequireHardwareOrSkip("DvAutotestGpuRendersTunnelCorpusForLldvCompare")) return;
 			std::string extra = env("VP_TEST_DV_RENDER_EXTRA");
 			for (size_t at = extra.find("\\n"); at != std::string::npos; at = extra.find("\\n", at))
@@ -5142,11 +5140,11 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			const std::string jobsPath = DvSynthEnv("VP_TEST_DV_SYNTH_JOBS"), out = DvSynthEnv("VP_TEST_DV_SYNTH_OUT");
-			if (jobsPath.empty() || out.empty())
-			{
-				Logger::WriteMessage("SKIP-NO-CORPUS DvSynthGpuRendersJobs (VP_TEST_DV_SYNTH_JOBS, VP_TEST_DV_SYNTH_OUT)\n");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Corpus, "DvSynthGpuRendersJobs",
+				!jobsPath.empty() && !out.empty(),
+				"VP_TEST_DV_SYNTH_JOBS / VP_TEST_DV_SYNTH_OUT not set"))
 				return;
-			}
 			if (!RequireHardwareOrSkip("DvSynthGpuRendersJobs")) return;
 			CreateDirectoryA(out.c_str(), nullptr);
 			const std::wstring shots = HarnessTempFolder(L"vp-dv-synth");
@@ -5314,11 +5312,10 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			const std::string root = DvSynthEnv("VP_TEST_DV_SYNTH_CORPUS");
-			if (root.empty())
-			{
-				Logger::WriteMessage((std::string("SKIP-NO-CORPUS ") + testName + " (VP_TEST_DV_SYNTH_CORPUS)\n").c_str());
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Corpus, testName,
+				!root.empty(), "VP_TEST_DV_SYNTH_CORPUS not set"))
 				return;
-			}
 			if (!RequireHardwareOrSkip(testName)) return;
 			const std::wstring shots = HarnessTempFolder(L"vp-dv-synth-cuts");
 			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
@@ -5467,11 +5464,10 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			const std::string root = DvSynthEnv("VP_TEST_DV_SYNTH_CORPUS");
-			if (root.empty())
-			{
-				Logger::WriteMessage("SKIP-NO-CORPUS DvSynthGpuRobustnessThroughTheRenderer (VP_TEST_DV_SYNTH_CORPUS)\n");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Corpus, "DvSynthGpuRobustnessThroughTheRenderer",
+				!root.empty(), "VP_TEST_DV_SYNTH_CORPUS not set"))
 				return;
-			}
 			if (!RequireHardwareOrSkip("DvSynthGpuRobustnessThroughTheRenderer")) return;
 			RawCorpusSegment seg;
 			std::vector<size_t> contentOfFrame;
@@ -5553,11 +5549,10 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			const std::string root = DvSynthEnv("VP_TEST_DV_SYNTH_CORPUS");
-			if (root.empty())
-			{
-				Logger::WriteMessage("SKIP-NO-CORPUS DvSynthGpuUnpackPerformance4K (VP_TEST_DV_SYNTH_CORPUS)\n");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Corpus, "DvSynthGpuUnpackPerformance4K",
+				!root.empty(), "VP_TEST_DV_SYNTH_CORPUS not set"))
 				return;
-			}
 			if (!RequireHardwareOrSkip("DvSynthGpuUnpackPerformance4K")) return;
 			const std::string extra = DvSynthEnv("VP_TEST_DV_SYNTH_EXTRA");
 			for (const char* name : { "acc-2160p60-p5-r210-high8", "acc-2160p24-p5-r210-low8" })
@@ -6006,11 +6001,9 @@ namespace Tests
 			if (!RequireHardwareOrSkip("NearBlackTimelineVsPlainProbe")) return;
 			std::vector<std::vector<BYTE>> clip;
 			std::string error;
-			if (!LoadClipV210("tos_1920x800_24p", 48, clip, error))
-			{
-				Logger::WriteMessage(("SKIP-NO-FOOTAGE NearBlackTimelineVsPlainProbe: " + error + "\n").c_str());
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"NearBlackTimelineVsPlainProbe", LoadClipV210("tos_1920x800_24p", 48, clip, error), error))
 				return;
-			}
 			wchar_t tempPath[MAX_PATH] = {};
 			GetTempPathW(MAX_PATH, tempPath);
 			const std::wstring shots = std::wstring(tempPath) + L"vp-near-black";
@@ -6122,22 +6115,24 @@ namespace Tests
 			if (!RequireHardwareOrSkip("ComputeOnceRealClipAcceptance")) return;
 			std::vector<std::vector<BYTE>> clip;
 			std::string error;
-			if (!LoadClipV210("tos_1920x800_24p", 72, clip, error))
-			{
-				const bool require = RealClip::Env("VP_TEST_REQUIRE_FOOTAGE") == "1";
-				Logger::WriteMessage(("SKIP-NO-FOOTAGE ComputeOnceRealClipAcceptance: " + error + "\n").c_str());
-				Assert::IsFalse(require, std::wstring(error.begin(), error.end()).c_str());
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"ComputeOnceRealClipAcceptance", LoadClipV210("tos_1920x800_24p", 72, clip, error), error))
 				return;
-			}
 			struct ComputeOnceEnvGuard
 			{
 				bool active = true;
-				ComputeOnceEnvGuard() { SetEnvironmentVariableA("VP_DEBUG_COMPUTE_ONCE", "1"); }
+				ComputeOnceEnvGuard()
+				{
+					const std::wstring one = L"1";
+					SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", &one);
+					ComputeOnce::RefreshFromEnvironment();
+				}
 				void Clear()
 				{
 					if (active)
 					{
-						SetEnvironmentVariableA("VP_DEBUG_COMPUTE_ONCE", nullptr);
+						SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", nullptr);
+						ComputeOnce::RefreshFromEnvironment();
 						active = false;
 					}
 				}
@@ -6291,13 +6286,9 @@ namespace Tests
 			if (!RequireHardwareOrSkip("EntranceOnceRealClipAcceptance")) return;
 			std::vector<std::vector<BYTE>> clip;
 			std::string error;
-			if (!LoadClipV210("tos_1920x800_24p", 72, clip, error))
-			{
-				const bool require = RealClip::Env("VP_TEST_REQUIRE_FOOTAGE") == "1";
-				Logger::WriteMessage(("SKIP-NO-FOOTAGE EntranceOnceRealClipAcceptance: " + error + "\n").c_str());
-				Assert::IsFalse(require, std::wstring(error.begin(), error.end()).c_str());
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"EntranceOnceRealClipAcceptance", LoadClipV210("tos_1920x800_24p", 72, clip, error), error))
 				return;
-			}
 			wchar_t tempPath[MAX_PATH] = {};
 			GetTempPathW(MAX_PATH, tempPath);
 			const std::wstring shots = std::wstring(tempPath) + L"vp-b3-acceptance";
@@ -7581,11 +7572,18 @@ namespace Tests
 				Assert::IsTrue(s.shown, (shot + std::wstring(s.error.begin(), s.error.end())).c_str());
 				Assert::AreEqual(static_cast<uint64_t>(i + 1), s.after.presentedGeneration, (shot + L"the patch was presented\n" + r.Tail()).c_str());
 				Assert::IsTrue(s.after.presentsOfGeneration >= 2, (shot + L"presented every refresh").c_str());
-				if (format.containerBits != 10)
-				{
-					Logger::WriteMessage("SKIP-READBACK 8-bit swapchain: presentation checked, codes not read back\n");
-					continue;
-				}
+			}
+			Assert::IsTrue(ended, L"patterns ended");
+			Assert::IsTrue(r.Logged("Calibration patterns: started"), r.Tail().c_str());
+			Assert::IsTrue(r.Logged("Calibration patterns: ended"), r.Tail().c_str());
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Hardware,
+				"CalibrationPatternsShowAndReadBackThroughTheRenderer", format.containerBits == 10,
+				"8-bit swapchain: 10-bit swapchain required for exact patch code readback"))
+				return;
+			for (int i = 0; i < 3; ++i)
+			{
+				const Shot& s = shots[i];
+				const std::wstring shot = L"shot " + std::to_wstring(i) + L": ";
 				Assert::AreEqual(static_cast<uint64_t>(i + 1), s.after.readbackGeneration, (shot + L"read back").c_str());
 				for (int c = 0; c < 3; ++c)
 				{
@@ -7596,9 +7594,6 @@ namespace Tests
 						(shot + (i == 1 ? L"the corner holds the surround" : L"full field reaches the corner")).c_str());
 				}
 			}
-			Assert::IsTrue(ended, L"patterns ended");
-			Assert::IsTrue(r.Logged("Calibration patterns: started"), r.Tail().c_str());
-			Assert::IsTrue(r.Logged("Calibration patterns: ended"), r.Tail().c_str());
 		}
 
 		// The whole session (Quick plan) through the running renderer with a
@@ -7750,7 +7745,9 @@ namespace Tests
 			if (info.transfer != Calibration::SignalTransfer::Pq)
 			{
 				Assert::AreEqual(0u, info.toneCurveCount, L"no tone curve on an SDR output");
-				Logger::WriteMessage("SKIP-PQ-OUTPUT the harness output is SDR: run with an HDR output for the curve checks\n");
+				(void)HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Hardware,
+					"CalibrationToneCurveReportedWithTheOutput", false,
+					"the harness output is SDR: run with an HDR PQ output for the curve checks");
 				return;
 			}
 			Assert::IsTrue(info.toneCurveCount >= 2);
@@ -7766,22 +7763,89 @@ namespace Tests
 		// ---- Vector engine on demand (vector_demand). The renderer logs "Vector engine: <status>"
 		// on change, "Vector engine: vectors delivered (...)" once per mode and a 5 s statistics line.
 
-		// The optical-flow engine is there when a de-judder run reports it as its motion source (the
-		// neighbouring motion tests' probe); without it the vector tests log SKIP-NO-ENGINE.
-		static bool VectorTestEngineHere()
+		// Probe NVIDIA Optical Flow hardware capability directly via DXGI + NvOpticalFlow::Engine (as in
+		// ProducerThroughputBench / NvOpticalFlowTests) rather than self-probing the renderer at 23.976p
+		// (which masked broken NVOF as SKIP-NO-ENGINE and failed on 120 Hz / integer-multiple displays).
+		static bool VectorTestEngineHere(std::string& outReason)
 		{
-			// As the neighbouring look-ahead test: queue target 5 and 8 s (a cold shader cache can need more than 3 s
-			// to reach the first estimate); the answer is kept for the other vector tests.
 			static int engineHere = -1;
-			if (engineHere >= 0) return engineHere != 0;
-			g_harnessQueueTarget = 5;
-			const RunResult probe = Run(VideoFrameEncoding::V210, "gpu", 8.0, true, "dejudder_strength: 0.25\n");
-			g_harnessQueueTarget = 0;
-			engineHere = 0;
-			for (const std::string& line : probe.log)
-				if (line.find("De-judder motion:") != std::string::npos && line.find("optical-flow engine") != std::string::npos)
-					engineHere = 1;
-			return engineHere != 0;
+			static std::string cachedReason;
+			const std::string adapterFilter = HarnessEnvText("VP_TEST_ADAPTER");
+			if (adapterFilter.empty() && engineHere >= 0)
+			{
+				outReason = cachedReason;
+				return engineHere != 0;
+			}
+
+			CComPtr<IDXGIFactory1> factory;
+			if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+			{
+				outReason = "CreateDXGIFactory1 failed";
+				return false;
+			}
+
+			std::string filterUpper = adapterFilter;
+			for (size_t i = 0; i < filterUpper.size(); ++i)
+				filterUpper[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(filterUpper[i])));
+
+			CComPtr<IDXGIAdapter1> chosen;
+			DXGI_ADAPTER_DESC1 chosenDesc{};
+			for (UINT i = 0; !chosen; ++i)
+			{
+				CComPtr<IDXGIAdapter1> adapter;
+				if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND)
+					break;
+				DXGI_ADAPTER_DESC1 desc{};
+				if (FAILED(adapter->GetDesc1(&desc)))
+					continue;
+				if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+					continue;
+				char nameBuf[256] = {};
+				WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nameBuf, sizeof(nameBuf) - 1, nullptr, nullptr);
+				std::string nameUpper(nameBuf);
+				for (size_t k = 0; k < nameUpper.size(); ++k)
+					nameUpper[k] = static_cast<char>(std::toupper(static_cast<unsigned char>(nameUpper[k])));
+				if (!filterUpper.empty() && nameUpper.find(filterUpper) == std::string::npos)
+					continue;
+				if (desc.VendorId == 0x10DE || !filterUpper.empty())
+				{
+					chosen = adapter;
+					chosenDesc = desc;
+				}
+			}
+
+			if (!chosen || chosenDesc.VendorId != 0x10DE)
+			{
+				outReason = filterUpper.empty()
+					? "no hardware NVIDIA DXGI adapter found for NvOpticalFlow"
+					: ("selected VP_TEST_ADAPTER='" + adapterFilter + "' is not a hardware NVIDIA adapter");
+				if (adapterFilter.empty())
+				{
+					engineHere = 0;
+					cachedReason = outReason;
+				}
+				return false;
+			}
+
+			const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+			CComPtr<ID3D11Device> device;
+			CComPtr<ID3D11DeviceContext> context;
+			if (FAILED(D3D11CreateDevice(chosen, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2,
+				D3D11_SDK_VERSION, &device, nullptr, &context)))
+			{
+				outReason = "D3D11CreateDevice failed on NVIDIA adapter";
+				return false;
+			}
+
+			NvOpticalFlow::Engine engine;
+			const bool opened = engine.Open(device, context, 960, 540, NvOpticalFlow::Preset::Fast);
+			outReason = opened ? std::string() : ("NvOpticalFlow::Engine::Open failed on NVIDIA adapter: " + engine.LastError());
+			if (adapterFilter.empty())
+			{
+				engineHere = opened ? 1 : 0;
+				cachedReason = outReason;
+			}
+			return opened;
 		}
 
 		// Vectors were delivered: the on-demand engine says so, or the look-ahead worker reports pair hits (periodic line, H > 0) or,
@@ -7814,10 +7878,11 @@ namespace Tests
 
 		static bool VectorTestSkip(const char* name)
 		{
-			if (VectorTestEngineHere()) return false;
-			Assert::IsFalse(RequireGpu(), L"VP_TEST_REQUIRE_GPU=1: no optical-flow engine, the vector engine was not tested");
-			Logger::WriteMessage((std::string("SKIP-NO-ENGINE ") + name + "\n").c_str());
-			return true;
+			std::string reason;
+			const bool ok = VectorTestEngineHere(reason);
+			return !HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu, name, ok,
+				reason.empty() ? "no NVIDIA optical-flow engine available" : reason);
 		}
 
 		// WAIVER-B1-ENGINE-04 (lead18 plan-motion-engine-switch.md (b)): the W2-C1 starter rule (WAIVER-C1-10) is retired: the motion

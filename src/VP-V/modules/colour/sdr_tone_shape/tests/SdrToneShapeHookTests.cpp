@@ -887,5 +887,112 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 		}
 
+		// H6 (POD2-M2, commit 432818710): negative high-pass detail on non-BTB pixels (color.rgb >= 0.0) adjacent
+		// to bright/WTW highlights must NEVER invert sign into BTB (< 0.0), while genuine BTB pixels (< 0.0) still
+		// pass through untouched. Contrasts current SDR tone shape.glsl against pre-GEM-015 SDR tone shape.glsl
+		// (which lacks the POD2-M2 clamp) on the exact same spatial highlight-halo image.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SdrToneShapeNegativeDetailNearBrightHighlightNeverInvertsNonBtbIntoBtb)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SdrToneShapeNegativeDetailNearBrightHighlightNeverInvertsNonBtbIntoBtb)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string cleanLog;
+			fixture.CaptureLog(&cleanLog);
+
+			ShaderHook current(fixture, "SDR tone shape.glsl", "sdr_tone_shape");
+			ShaderHook preFix(fixture, "pre-GEM-015 SDR tone shape.glsl", "sdr_tone_shape");
+
+			// 32x32 RGBA32F test field:
+			// - Left half (x in [0..15]): bright WTW highlight field (3.5f) surrounding isolated non-BTB pixels:
+			//     (4, 8): (0.75f, 0.75f, 0.75f) — above knee_start=0.5 so (1 - slope) > 0 while 8 surrounding taps at +-2 px
+			//             are 3.5f (L = 3.5^2.2 = 15.75 >> 0.75^2.2 = 0.531), creating strong negative detail d < 0!
+			//     (8, 8): (0.002f, 0.80f, 0.002f) — mixed dark R/B=0.002f with above-knee G=0.80f surrounded by 3.5f!
+			//     (12, 8): (0.0f, 0.0f, 0.0f) — exact reference black adjacent to 3.5f WTW highlight!
+			// - Right half (x in [16..31]): uniform genuine BTB footroom patch (-0.04f, ~10-bit code 29) that MUST stay < 0.0f.
+			const int width = 32, height = 32;
+			std::vector<float> source(static_cast<size_t>(width) * height * 4u, 1.0f);
+			for (int y = 0; y < height; ++y)
+			{
+				for (int x = 0; x < width; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * width + x) * 4u;
+					if (x < 16)
+					{
+						source[idx + 0] = 3.5f;
+						source[idx + 1] = 3.5f;
+						source[idx + 2] = 3.5f;
+					}
+					else
+					{
+						source[idx + 0] = -0.04f;
+						source[idx + 1] = -0.04f;
+						source[idx + 2] = -0.04f;
+					}
+					source[idx + 3] = 1.0f;
+				}
+			}
+			auto setPixel = [&](int x, int y, float r, float g, float b)
+			{
+				const size_t idx = (static_cast<size_t>(y) * width + x) * 4u;
+				source[idx + 0] = r;
+				source[idx + 1] = g;
+				source[idx + 2] = b;
+			};
+			setPixel(4, 8, 0.75f, 0.75f, 0.75f);
+			setPixel(8, 8, 0.002f, 0.80f, 0.002f);
+			setPixel(12, 8, 0.0f, 0.0f, 0.0f);
+
+			SetToneShape(current.hook, /*headroom=*/0.0, /*kneeStart=*/0.5, /*strength=*/1.0, /*eotf=*/2.2, /*recovery=*/2.0);
+			SetToneShape(preFix.hook, /*headroom=*/0.0, /*kneeStart=*/0.5, /*strength=*/1.0, /*eotf=*/2.2, /*recovery=*/2.0);
+
+			const std::vector<float> outCur = RenderFloatField(fixture, current.hook, width, height, source);
+			const std::vector<float> outPre = RenderFloatField(fixture, preFix.hook, width, height, source);
+
+			auto chAt = [&](const std::vector<float>& buf, int x, int y, int c) -> float
+			{
+				return buf[(static_cast<size_t>(y) * width + x) * 4u + static_cast<size_t>(c)];
+			};
+
+			// 1. Mandatory in-test negative control: pre-fix shader without POD2-M2 clamp pushes non-BTB pixels
+			//    (4, 8) and (8, 8).g into negative BTB (< -0.5f) due to negative high-pass detail halo!
+			Assert::IsTrue(chAt(outPre, 4, 8, 0) < -0.5f && chAt(outPre, 4, 8, 1) < -0.5f && chAt(outPre, 4, 8, 2) < -0.5f,
+				(L"POD2-M2 negative control: unguarded shader must invert (4,8) into negative BTB, got " +
+					std::to_wstring(chAt(outPre, 4, 8, 0))).c_str());
+			Assert::IsTrue(chAt(outPre, 8, 8, 1) < -0.5f,
+				(L"POD2-M2 negative control: unguarded shader must invert (8,8).g into negative BTB, got " +
+					std::to_wstring(chAt(outPre, 8, 8, 1))).c_str());
+
+			// 2. Protected current shader: EVERY non-BTB pixel across the entire left half (x in [0..15]) stays >= 0.0f!
+			for (int y = 0; y < height; ++y)
+			{
+				for (int x = 0; x < 16; ++x)
+				{
+					for (int c = 0; c < 3; ++c)
+					{
+						const float v = chAt(outCur, x, y, c);
+						Assert::IsTrue(std::isfinite(v) && v >= 0.0f,
+							(L"POD2-M2: non-BTB pixel (" + std::to_wstring(x) + L"," + std::to_wstring(y) +
+								L") ch " + std::to_wstring(c) + L" inverted into BTB: " + std::to_wstring(v)).c_str());
+					}
+				}
+			}
+			Assert::AreEqual(0.0f, chAt(outCur, 4, 8, 0), 1e-4f, L"(4,8) clamped cleanly at 0.0 reference black");
+			Assert::AreEqual(0.0f, chAt(outCur, 8, 8, 1), 1e-4f, L"(8,8).g clamped cleanly at 0.0 reference black");
+			Assert::IsTrue(chAt(outCur, 8, 8, 0) > 0.0f && chAt(outCur, 8, 8, 0) < 0.01f, L"(8,8).r below-knee dark channel preserved");
+			Assert::AreEqual(0.0f, chAt(outCur, 12, 8, 0), 1e-5f, L"(12,8) exact black preserved");
+
+			// 3. Genuine BTB footroom patch (-0.04f at centre of right half (24, 16)) still passes through negative untouched!
+			for (int c = 0; c < 3; ++c)
+			{
+				Assert::AreEqual(-0.04f, chAt(outCur, 24, 16, c), 2e-3f,
+					L"POD2-M2: genuine BTB (< 0.0) must still pass through without clamping to 0.0");
+			}
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
+
 	};
 }

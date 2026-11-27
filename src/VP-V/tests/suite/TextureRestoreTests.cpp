@@ -1779,17 +1779,37 @@ namespace TextureRestoreTestsNs
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = dev.Gpu();
 
-			const int W = 128, H = 96;
-			Image srcImg(W, H);
-			for (int y = 0; y < H; ++y)
-				for (int x = 0; x < W; ++x)
-					srcImg.at(x, y) = 420.0 + 24.0 * std::sin(0.25 * x) * std::cos(0.25 * y);
-			TexGuard srcTex(gpu, UploadLuma(gpu, srcImg));
+			const int W = kW, H = kH;
+			// S6-M2 / Pod A L3 / S1 T-B2: run a realistic 2-frame coded I -> B sequence (seq 701 Dctq(4.0) -> seq 702 Dctq(24.0))
+			// with NoCutReader attached so Frame 2 retains mid-band structure without tripping kMidLossLo / allow2 tile restart
+			// and genuinely restores detail (g > 1.0), while memo holds poisoned stage-0 P11 (p11S2 = 50000 code^2) that
+			// suppresses restoration if consumed without declining!
+			std::mt19937 rng(709u);
+			const Image scene = Scene(W, H, rng, 18.0);
+			const Image sharpImg = Quantised(Dctq(Sum(scene, Grain(W, H, 1.5 * kCode8, false, rng)), 4.0));
+			const Image coarseImg = Quantised(Dctq(Sum(scene, Grain(W, H, 1.5 * kCode8, false, rng)), 24.0));
+			TexGuard sharpTex(gpu, UploadLuma(gpu, sharpImg));
+			TexGuard srcTex(gpu, UploadLuma(gpu, coarseImg));
+			Assert::IsTrue(sharpTex.tex != nullptr && srcTex.tex != nullptr);
+
+			auto frameNoCut = [](uint64_t seq) {
+				TextureRestore::Params p = Frame(seq);
+				p.sceneReader = &NoCutReader;
+				return p;
+			};
 
 			const int p11B = RegionEvidence::BlockSizeFor(H);
 			const int p11W = (W + p11B - 1) / p11B, p11H = (H + p11B - 1) / p11B;
-			std::vector<float> p11S2(static_cast<size_t>(p11W) * p11H * 4u, 12.0f);
-			std::vector<float> p11S4(static_cast<size_t>(p11W) * p11H * 4u, 1.0f);
+			const size_t nb = static_cast<size_t>(p11W) * static_cast<size_t>(p11H);
+			// Poisoned stage-0 P11: inflated band energy (50000 code^2 >> sharpImg reference, N=0, valid coverage=1) suppresses restoration gain to 1.0!
+			std::vector<float> p11S2(nb * 4u, 50000.0f);
+			std::vector<float> p11S4(nb * 4u, 0.0f);
+			for (size_t i = 0; i < nb; ++i)
+			{
+				p11S4[i * 4u + 0] = 1.0f;
+				p11S4[i * 4u + 2] = 1.0f;
+				p11S4[i * 4u + 3] = 0.0f;
+			}
 			pl_tex_params tp{};
 			tp.w = p11W; tp.h = p11H; tp.format = pl_find_named_fmt(gpu, "rgba32f"); tp.sampleable = true;
 			tp.initial_data = p11S2.data();
@@ -1798,13 +1818,21 @@ namespace TextureRestoreTestsNs
 			TexGuard s4Tex(gpu, pl_tex_create(gpu, &tp));
 			Assert::IsTrue(s2Tex.tex && s4Tex.tex, L"P11 s2/s4 textures created");
 
-			Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
-			VpSkeleton::SkeletonMemo memo;
+			struct MemoGpuGuard
+			{
+				Vpv::Skeleton::OwnerGpuDevice ownerDev;
+				VpSkeleton::SkeletonMemo memo;
+				explicit MemoGpuGuard(pl_gpu g) : ownerDev(g) {}
+				~MemoGpuGuard() { memo.ReleaseGpuSpots(); ownerDev.Release(); }
+				MemoGpuGuard(const MemoGpuGuard&) = delete;
+				MemoGpuGuard& operator=(const MemoGpuGuard&) = delete;
+			} mg(gpu);
+			VpSkeleton::SkeletonMemo& memo = mg.memo;
 			memo.SetHost(&memo);
 			memo.SetRenderThread(std::this_thread::get_id());
 			memo.SetGpuDispatcherPresent(true);
 			memo.SetGpuBudget(true, uint64_t(1) << 28);
-			memo.SetGpuDevice(&ownerDev);
+			memo.SetGpuDevice(&mg.ownerDev);
 
 			pl_tex s2Ptr = s2Tex.tex;
 			pl_tex s4Ptr = s4Tex.tex;
@@ -1821,52 +1849,114 @@ namespace TextureRestoreTestsNs
 			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
 				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(p11Fill)) == Reg::Registered);
 
-			// 1. Same-input negative control (uncropped, upstreamModified == false): hits shared P11 cleanly!
+			const pl_rect2df cropRect{ 0.0f, 16.0f / static_cast<float>(H), 1.0f, static_cast<float>(H - 16) / static_cast<float>(H) };
+
+			// 0. Unpoisoned 2-frame ground-truth references (memo == nullptr): Frame 1 sharp -> Frame 2 coarse genuinely restores detail (> 1.0 code).
+			Image imgCleanRef(W, H), imgCleanCropRef(W, H);
+			{
+				ModGuard modRef(gpu);
+				pl_frame out1{}, out2{};
+				Assert::IsTrue(modRef.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), frameNoCut(701u), out1, false),
+					Wide(modRef.mod.LastError()).c_str());
+				Assert::IsTrue(modRef.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), frameNoCut(702u), out2, false),
+					Wide(modRef.mod.LastError()).c_str());
+				imgCleanRef = Download(gpu, out2.planes[0].texture);
+				Assert::IsTrue(MaxAbsDiff(imgCleanRef, coarseImg) > 1.0,
+					L"precondition: 2-frame sharp->coarse TR must restore >1.0 code of detail on Frame 2");
+			}
+			{
+				ModGuard modCropRef(gpu);
+				TextureRestore::Params p1 = frameNoCut(701u), p2 = frameNoCut(702u);
+				p1.picture = cropRect;
+				p2.picture = cropRect;
+				pl_frame out1{}, out2{};
+				Assert::IsTrue(modCropRef.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), p1, out1, false),
+					Wide(modCropRef.mod.LastError()).c_str());
+				Assert::IsTrue(modCropRef.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, false),
+					Wide(modCropRef.mod.LastError()).c_str());
+				imgCleanCropRef = Download(gpu, out2.planes[0].texture);
+				Assert::IsTrue(MaxAbsDiff(imgCleanCropRef, coarseImg) > 1.0,
+					L"precondition: 2-frame cropped sharp->coarse TR must restore >1.0 code inside active picture");
+			}
+
+			// 1. Same-input negative control (uncropped, upstreamModified == false): consumes poisoned stage-0 P11 on Frame 2,
+			//    visibly corrupting/suppressing restoration (> 1.0 code error vs imgCleanRef)!
+			Image imgHit(W, H);
 			{
 				ModGuard modHit(gpu);
-				TextureRestore::Params p = Frame(701u);
-				p.memo = &memo;
-				pl_frame out{};
-				Assert::IsTrue(modHit.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p, out, /*upstreamModified=*/false),
+				pl_frame out1{}, out2{};
+				Assert::IsTrue(modHit.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), frameNoCut(701u), out1, /*upstreamModified=*/false),
+					Wide(modHit.mod.LastError()).c_str());
+				const uint64_t hitFbAfter1 = modHit.mod.P11EnergyFallbacks();
+				Assert::AreEqual(1ull, hitFbAfter1, L"un-memoed Frame 1 counts 1 P11 fallback");
+				TextureRestore::Params p2 = frameNoCut(702u);
+				p2.memo = &memo;
+				Assert::IsTrue(modHit.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, /*upstreamModified=*/false),
 					Wide(modHit.mod.LastError()).c_str());
 				Assert::AreEqual(1ull, modHit.mod.P11EnergyHits(), L"negative control: uncropped stage-0 TR hits shared P11");
-				Assert::AreEqual(0ull, modHit.mod.P11EnergyFallbacks(), L"negative control: zero P11 fallbacks on uncropped stage-0");
-				memo.OnSeal(p.sequence);
+				Assert::AreEqual(0ull, modHit.mod.P11EnergyFallbacks() - hitFbAfter1,
+					L"negative control: zero Frame-2 P11 fallbacks on uncropped stage-0");
+				imgHit = Download(gpu, out2.planes[0].texture);
+				Assert::IsTrue(MaxAbsDiff(imgHit, imgCleanRef) > 1.0,
+					L"negative control: consuming poisoned stage-0 P11 on Frame 2 visibly corrupts output (>1.0 code diff vs clean reference)");
+				memo.OnSeal(p2.sequence);
 			}
 
-			// 2. upstreamModified == true (post-deband / post-pulse stage > 0): declines stage-0 P11 visibly!
+			// 2. upstreamModified == true (post-deband / post-pulse stage > 0): declines poisoned stage-0 P11 visibly and matches clean reference!
 			{
 				ModGuard modUp(gpu);
-				TextureRestore::Params p = Frame(702u);
-				p.memo = &memo;
-				pl_frame out{};
-				Assert::IsTrue(modUp.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p, out, /*upstreamModified=*/true),
+				pl_frame out1{}, out2{};
+				Assert::IsTrue(modUp.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), frameNoCut(701u), out1, /*upstreamModified=*/true),
+					Wide(modUp.mod.LastError()).c_str());
+				const uint64_t upFbAfter1 = modUp.mod.P11EnergyFallbacks();
+				Assert::AreEqual(1ull, upFbAfter1, L"Frame 1 counts 1 P11 fallback");
+				TextureRestore::Params p2 = frameNoCut(702u);
+				p2.memo = &memo;
+				Assert::IsTrue(modUp.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, /*upstreamModified=*/true),
 					Wide(modUp.mod.LastError()).c_str());
 				Assert::AreEqual(0ull, modUp.mod.P11EnergyHits(), L"S4-H1: upstreamModified=true must NOT hit stage-0 P11");
-				Assert::AreEqual(1ull, modUp.mod.P11EnergyFallbacks(), L"S4-H1: upstreamModified=true increments P11EnergyFallbacks");
+				Assert::AreEqual(1ull, modUp.mod.P11EnergyFallbacks() - upFbAfter1,
+					L"S4-H1: Frame 2 upstreamModified=true increments P11EnergyFallbacks by +1");
+				Assert::AreEqual(2ull, modUp.mod.P11EnergyFallbacks(),
+					L"S4-H1: 2-frame upstreamModified=true cumulative P11EnergyFallbacks == 2");
 				Assert::AreEqual(std::string("input plane modified by upstream entrance stage (pipelineStage > 0)"),
 					modUp.mod.LastP11EnergyFallback(), L"S4-H1: exact upstreamModified P11 decline reason");
-				memo.OnSeal(p.sequence);
+				const Image imgUp = Download(gpu, out2.planes[0].texture);
+				Assert::AreEqual(0.0, MaxAbsDiff(imgUp, imgCleanRef), 1e-3,
+					L"S6-M2: upstreamModified=true output must match clean unpoisoned restoration (<= 1e-3)");
+				Assert::IsTrue(MaxAbsDiff(imgUp, imgHit) > 1.0,
+					L"S6-M2: upstreamModified=true separates by >1.0 code from poisoned P11 negative control");
+				memo.OnSeal(p2.sequence);
 			}
 
-			// 3. Cropped active-picture border (letterbox top=12, bottom=H-12 normalised): declines full-frame P11 visibly!
+			// 3. Cropped active-picture border (letterbox top=16, bottom=H-16 normalised): declines full-frame P11 visibly and matches clean cropped reference!
 			{
 				ModGuard modCrop(gpu);
-				TextureRestore::Params p = Frame(703u);
-				p.memo = &memo;
-				p.picture = pl_rect2df{ 0.0f, 12.0f / static_cast<float>(H), 1.0f, static_cast<float>(H - 12) / static_cast<float>(H) };
-				pl_frame out{};
-				Assert::IsTrue(modCrop.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p, out, /*upstreamModified=*/false),
+				TextureRestore::Params p1 = frameNoCut(701u), p2 = frameNoCut(702u);
+				p1.picture = cropRect;
+				p2.picture = cropRect;
+				p2.memo = &memo;
+				pl_frame out1{}, out2{};
+				Assert::IsTrue(modCrop.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), p1, out1, /*upstreamModified=*/false),
+					Wide(modCrop.mod.LastError()).c_str());
+				const uint64_t cropFbAfter1 = modCrop.mod.P11EnergyFallbacks();
+				Assert::AreEqual(1ull, cropFbAfter1, L"un-memoed Frame 1 counts 1 P11 fallback");
+				Assert::IsTrue(modCrop.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, /*upstreamModified=*/false),
 					Wide(modCrop.mod.LastError()).c_str());
 				Assert::AreEqual(0ull, modCrop.mod.P11EnergyHits(), L"S4-H1: cropped active picture must NOT use uncropped P11");
-				Assert::AreEqual(1ull, modCrop.mod.P11EnergyFallbacks(), L"S4-H1: cropped active picture increments P11EnergyFallbacks");
+				Assert::AreEqual(1ull, modCrop.mod.P11EnergyFallbacks() - cropFbAfter1,
+					L"S4-H1: Frame 2 cropped active picture increments P11EnergyFallbacks by +1");
+				Assert::AreEqual(2ull, modCrop.mod.P11EnergyFallbacks(),
+					L"S4-H1: 2-frame cropped active picture cumulative P11EnergyFallbacks == 2");
 				Assert::AreEqual(std::string("cropped active-picture border (P11 spans frame rect)"),
 					modCrop.mod.LastP11EnergyFallback(), L"S4-H1: exact cropped-border P11 decline reason");
-				memo.OnSeal(p.sequence);
+				const Image imgCrop = Download(gpu, out2.planes[0].texture);
+				Assert::AreEqual(0.0, MaxAbsDiff(imgCrop, imgCleanCropRef), 1e-3,
+					L"S6-M2: cropped active-picture output must match clean cropped restoration (<= 1e-3)");
+				Assert::IsTrue(MaxAbsDiff(imgCrop, coarseImg) > 1.0,
+					L"S6-M2: cropped active-picture output restores >1.0 code vs un-restored coarse input");
+				memo.OnSeal(p2.sequence);
 			}
-
-			memo.ReleaseGpuSpots();
-			ownerDev.Release();
 		}
 	};
 }

@@ -9,6 +9,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/modules/output/presentation/PresenterExtension.h>
 #include <VP-V/modules/output/presentation/PresenterAfterPresent.h>
@@ -996,6 +997,104 @@ namespace VpvTests
 				Assert::IsFalse(p.committed);
 				Assert::IsFalse(p.schedule.Active());
 				Assert::AreEqual(0.0, p.estimatedLeadMs.load(), 1e-12);
+			}
+		}
+
+		// H5 (W23-C2-S4-H2, commit bff541a87): Presenter::activeQueueTarget, analysisFloor, floorPolicy,
+		// FitBudget / FloorReport, and "queue analysis floor" fallback engagement & release (including
+		// FloorWins veto, CreditWins / RaiseQueue reporting, non-competing floor negative control, and
+		// Original-pathway release).
+		TEST_METHOD(PresenterActiveQueueTargetAndAnalysisFloorFallbackLifecycle)
+		{
+			const double ps = 1.0 / 24.0;   // 24 fps -> 41.67 ms
+			const double pd = 1.0 / 60.0;   // 60 Hz  -> 16.67 ms (MaxExtras = 2, lead = 33.33 ms, wanted credit = 1 frame)
+
+			// 1. CreditWins when analysisFloor (6 frames) competes with activeQueueTarget (6) - credit (1) = 5:
+			//    fits == true, floorCompetes == true, FloorReport non-empty -> engages "queue analysis floor".
+			{
+				Presenter p;
+				p.activeQueueTarget.store(6, std::memory_order_release);
+				p.analysisFloor.store(6, std::memory_order_release);
+				p.floorPolicy = RenderAhead::FloorPolicy::CreditWins;
+
+				const size_t activeTarget = p.activeQueueTarget.load(std::memory_order_acquire);
+				Assert::AreEqual<size_t>(6, activeTarget);
+				const RenderAhead::BudgetDecision d = p.FitBudget(ps, pd, activeTarget, /*creditOn=*/true);
+				Assert::IsTrue(d.fits, L"CreditWins must still fit delay budget");
+				Assert::AreEqual<size_t>(1, d.creditFrames);
+				Assert::IsTrue(d.floorCompetes, L"floor=6 > queue(6)-credit(1)=5 must mark floorCompetes");
+				Assert::IsTrue(d.realTotalMs > d.totalMs + 20.0, L"held floor adds one 41.7 ms source period to realTotalMs");
+
+				const std::string floorWhy = Presenter::FloorReport(d, p.floorPolicy);
+				Assert::IsFalse(floorWhy.empty(), L"competing floor must produce non-empty FloorReport");
+				Assert::IsTrue(floorWhy.find("the credit wins over the analysis floor (6 frames)") != std::string::npos);
+
+				FallbackStatus::Registry reg;
+				if (!floorWhy.empty())
+					(void)reg.Engage("queue analysis floor", floorWhy);
+				Assert::IsTrue(reg.Engaged("queue analysis floor"), L"competing floor must engage 'queue analysis floor'");
+
+				// Mandatory same-input negative control: when activeQueueTarget >= floor + credit (e.g. target=8, floor=6),
+				// floor does NOT compete -> FloorReport is empty and "queue analysis floor" releases!
+				p.activeQueueTarget.store(8, std::memory_order_release);
+				const RenderAhead::BudgetDecision dPlenty = p.FitBudget(ps, pd, p.activeQueueTarget.load(), /*creditOn=*/true);
+				Assert::IsTrue(dPlenty.fits && !dPlenty.floorCompetes,
+					L"negative control: queue(8)-credit(1)=7 >= floor(6) must not compete");
+				const std::string plentyWhy = Presenter::FloorReport(dPlenty, p.floorPolicy);
+				Assert::IsTrue(plentyWhy.empty(), L"negative control: non-competing floor must have empty FloorReport");
+				if (plentyWhy.empty())
+					(void)reg.Release("queue analysis floor");
+				Assert::IsFalse(reg.Engaged("queue analysis floor"), L"non-competing floor must release 'queue analysis floor'");
+			}
+
+			// 2. FloorWins policy: when analysisFloor (6) keeps the frame needed by the 1-frame credit on target=6,
+			//    FitBudget vetoes render-ahead (!d.fits), UpdateBudget + ApplyBudgetVeto latches budgetVeto, and
+			//    FloorReport explains why "queue analysis floor" vetoed the credit.
+			{
+				Presenter p;
+				p.activeQueueTarget.store(6, std::memory_order_release);
+				p.analysisFloor.store(6, std::memory_order_release);
+				p.floorPolicy = RenderAhead::FloorPolicy::FloorWins;
+
+				const RenderAhead::BudgetDecision d = p.FitBudget(ps, pd, p.activeQueueTarget.load(), /*creditOn=*/true);
+				Assert::IsFalse(d.fits, L"FloorWins must veto render-ahead when floor leaves 0 credit frames");
+				Assert::IsTrue(d.floorCompetes);
+				Assert::AreEqual<size_t>(0, d.creditFrames);
+				const std::string floorWhy = Presenter::FloorReport(d, p.floorPolicy);
+				Assert::IsTrue(floorWhy.find("the analysis floor (6 frames) wins: render-ahead's credit is vetoed") != std::string::npos);
+
+				const RenderAhead::PresenterBudgetChange chg = p.UpdateBudget(d);
+				Assert::IsTrue(chg.veto && chg.changed);
+				p.ApplyBudgetVeto(chg.veto, 1.0);
+				Assert::IsFalse(p.Active(/*renderAheadOn=*/true), L"budgetVeto must deactivate Presenter");
+
+				FallbackStatus::Registry reg;
+				(void)reg.Engage("queue analysis floor", floorWhy);
+				Assert::IsTrue(reg.Engaged("queue analysis floor"));
+
+				// Original pathway transition clears activeQueueTarget/budget and releases "queue analysis floor":
+				p.SetOriginalPathway(true, 2.0);
+				p.ClearBudget();
+				p.activeQueueTarget.store(0, std::memory_order_release);
+				(void)reg.Release("queue analysis floor");
+				Assert::AreEqual<size_t>(0, p.activeQueueTarget.load());
+				Assert::IsFalse(reg.Engaged("queue analysis floor"));
+			}
+
+			// 3. RaiseQueue policy: analysisFloor (8) above activeQueueTarget (6) capped by queueCapacity (7)
+			//    raises raisedQueueFrames to 7 and reports the raised queue in FloorReport.
+			{
+				Presenter p;
+				p.activeQueueTarget.store(6, std::memory_order_release);
+				p.analysisFloor.store(8, std::memory_order_release);
+				p.queueCapacity.store(7, std::memory_order_release);
+				p.floorPolicy = RenderAhead::FloorPolicy::RaiseQueue;
+
+				const RenderAhead::BudgetDecision d = p.FitBudget(ps, pd, p.activeQueueTarget.load(), /*creditOn=*/true);
+				Assert::IsTrue(d.fits && d.floorCompetes);
+				Assert::AreEqual<size_t>(7, d.raisedQueueFrames, L"RaiseQueue must cap raisedQueueFrames at queueCapacity=7");
+				const std::string floorWhy = Presenter::FloorReport(d, p.floorPolicy);
+				Assert::IsTrue(floorWhy.find("raises the queue above the desired 6 frames") != std::string::npos);
 			}
 		}
 	};

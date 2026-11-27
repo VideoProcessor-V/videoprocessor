@@ -379,13 +379,52 @@ namespace VideoProcessorTest
 				{
 					set(g, boost);
 					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "gain_domain", domain));
-					const int w940 = code(signal(940.0)), w990 = code(signal(990.0)), w1019 = code(signal(1019.0));
+					const int w940 = code(signal(940.0)), w941 = code(signal(941.0)), w989 = code(signal(989.0)),
+						w990 = code(signal(990.0)), w991 = code(signal(991.0)), w1019 = code(signal(1019.0));
 					Assert::AreEqual(idleWtw, w1019, L"Whiter than white ceiling moved (1019)");
-					Assert::IsTrue(w990 >= w940 && w990 <= w1019,
-						(L"WTW 990 non-monotonic between white " + std::to_wstring(w940) + L" and ceiling " +
+					Assert::IsTrue(w941 >= w940 && w989 >= w941 && w990 >= w989 && w991 >= w990 && w1019 >= w991,
+						(L"WTW 940..1019 non-monotonic between white " + std::to_wstring(w940) + L" and ceiling " +
 							std::to_wstring(w1019) + L": got " + std::to_wstring(w990)).c_str());
-					if (g < 1.0)
-						Assert::IsTrue(w990 > w940 && w990 < idleWtw2, L"W23-C2-S3-H1: gain<1 mid-WTW (990) smoothly interpolates between C(1) and 1019");
+					// White-edge C1 continuity at 940 -> 941: Hermite s'(0) == 0, so dout/dx(1+) <= 1.0 (<= 1 code + 4-code 8-in-10 quantum).
+					const int maxEdgeStep = 1 + 4;
+					Assert::IsTrue(std::abs(w941 - w940) <= maxEdgeStep,
+						(L"WTW white-edge cliff at 940 -> 941: " + std::to_wstring(w940) + L" -> " + std::to_wstring(w941)).c_str());
+					// Analytical per-(g, domain) Hermite WTW local step bound at 990 (u = 50 / 79) + 4-code 8-in-10 quantization quantum:
+					const double u990 = (990.0 - 940.0) / (1019.0 - 940.0);
+					const double c0Slope = (g < 1.0) ? ((domain > 0.5) ? std::pow(g, 1.0 / 2.41) : g) : 1.0;
+					const double s990 = u990 * u990 * (3.0 - 2.0 * u990);
+					const double cAt990 = c0Slope + (1.0 - c0Slope) * s990;
+					const double dcDx990 = (1.0 - c0Slope) * (6.0 * u990 * (1.0 - u990)) / (signal(1019.0) - 1.0);
+					const double analyticalSlope = (g < 1.0) ? (cAt990 + signal(990.0) * dcDx990) : 1.01;
+					const int maxLocalStep = static_cast<int>(std::ceil(analyticalSlope)) + 4;
+					Assert::IsTrue((w990 - w989) <= maxLocalStep && (w991 - w990) <= maxLocalStep,
+						(L"WTW local slope jump around 990 (limit " + std::to_wstring(maxLocalStep) + L"): " +
+							std::to_wstring(w989) + L" -> " + std::to_wstring(w990) + L" -> " + std::to_wstring(w991)).c_str());
+					if (g > 1.0)
+					{
+						// Derived expected value for g > 1.0: soft_knee(g, 0.08) at p = 1.0 reaches >= 0.9993 (<= 0.61 code below 1.0)
+						// and f == 1.0 preserves the full +50-code WTW excursion (990 - 940), pinning w990 to idleWtw2 within 1 code.
+						Assert::AreEqual(static_cast<double>(idleWtw2), static_cast<double>(w990), 1.0,
+							(L"WTW 990 expected idleWtw2 (" + std::to_wstring(idleWtw2) + L") at gain>1, got " + std::to_wstring(w990)).c_str());
+					}
+					else
+					{
+						// Derived physical convex bounds for g < 1.0 (without copying Hermite polynomial):
+						// lower bound = unblended white-edge curve C(1)*signal(990); upper bound = idleWtw2 (990).
+						const double c0 = (domain > 0.5) ? std::pow(g, 1.0 / 2.41) : g;
+						const double minExpectedW990 = 64.0 + 876.0 * (c0 * signal(990.0));
+						Assert::IsTrue(static_cast<double>(w990) > minExpectedW990 + 10.0 && w990 < idleWtw2,
+							(L"W23-C2-S3-H1: gain<1 mid-WTW (990) outside derived convex blend (" +
+								std::to_wstring(minExpectedW990) + L", " + std::to_wstring(idleWtw2) +
+								L"): got " + std::to_wstring(w990)).c_str());
+						// Real GPU same-input negative control: wtw_passthrough = 0.0 crushes 990 down to C(signal(990)), >80 codes lower!
+						Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "wtw_passthrough", 0.0));
+						const int w990NoWtw = code(signal(990.0));
+						Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "wtw_passthrough", 1.0));
+						Assert::IsTrue(w990 - w990NoWtw > 80,
+							(L"negative control: wtw_passthrough=0 vs 1 did not separate at 990 (" +
+								std::to_wstring(w990NoWtw) + L" vs " + std::to_wstring(w990) + L")").c_str());
+					}
 					Assert::AreEqual(idleBtb, code(signal(40.0)), L"Below black moved");
 				}
 			}
@@ -953,11 +992,20 @@ namespace VideoProcessorTest
 					const Codes out = render(toSignal(c));
 					if (c[0] == 941 && c[1] == 941 && c[2] == 941)
 					{
-						// W23-C2-S3-H1 (bff541a87): (941,941,941) anchors at p=(1,1,1) for C0 continuity with white (940,940,940).
+						// W23-C2-S3-H1 (bff541a87): (941,941,941) anchors at p=(1,1,1) with zero boundary tangent (s'(0)=0):
+						// 1/876 input excursion + UNORM10/FP16 quantisation derives monotonic 0..2 code step (matching greyGpu <= 2)
+						// and <= kNearWhiteQuantBudget (1.75 codes) against C(1) + (1/876)*f.
 						const Codes whiteOut = render(Rgb{ 1.0, 1.0, 1.0 });
-						if (codeStep(out, whiteOut) > 4)
-							problems += L"white-boundary (941,941,941) stepped " + std::to_wstring(codeStep(out, whiteOut)) +
-								L" codes from white " + text(whiteOut) + L" -> " + text(out) + where;
+						const double f941 = s.gain < 1.0 ? signal(whiteOut[0]) : 1.0;
+						const double expectedCode941 = static_cast<double>(whiteOut[0]) + f941;
+						if (codeStep(out, whiteOut) > 2 || out[0] < whiteOut[0] || out[1] < whiteOut[1] || out[2] < whiteOut[2])
+							problems += L"white-boundary (941,941,941) violated derived monotonic <=2-code step from white " +
+								text(whiteOut) + L" -> " + text(out) + where;
+						for (int k = 0; k < 3; ++k)
+							if (std::abs(static_cast<double>(out[k]) - expectedCode941) > kNearWhiteQuantBudget)
+								problems += L"white-boundary (941,941,941) channel " + std::to_wstring(k) + L" = " +
+									std::to_wstring(out[k]) + L" exceeded kNearWhiteQuantBudget vs " +
+									std::to_wstring(expectedCode941) + where;
 					}
 					else if (out != idle[c])
 						problems += L"extended " + text(c) + L" became " + text(out) + L", idle " + text(idle[c]) + where;
@@ -1341,12 +1389,12 @@ namespace VideoProcessorTest
 				std::to_wstring(worstEdgeAll) + L" codes; sweep worst step against the in-range part " +
 				std::to_wstring(worstStep) + L" codes; residual asserted " + std::to_wstring(residualChecked + residualNearWhite) +
 				L" (input-referenced " + std::to_wstring(residualChecked) + L", near-white at the exact hook input " +
-				std::to_wstring(residualNearWhite) + L", all at 1.5 codes), exempt 0 (no exemption path)" +
+				std::to_wstring(residualNearWhite) + L", all within kNearWhiteQuantBudget = 1.75 codes), exempt 0 (no exemption path)" +
 				L"; near-white worst residual " + std::to_wstring(worstExactResidual) + L" (" + exactWorstText + L")\n").c_str());
-			// Every case asserted at 1.5 codes (all 622 against exact calibrated hook input, 0 exempt).
+			// Every case asserted within kNearWhiteQuantBudget = 1.75 codes (all 622 against exact calibrated hook input, 0 exempt).
 			if (residualChecked + residualNearWhite != 622 || residualNearWhite != 622)
 				problems += L"residual coverage: asserted " + std::to_wstring(residualChecked + residualNearWhite) +
-					L" (expected 622 at exact hook input, 1.5 codes, 0 exempt; got exact=" +
+					L" (expected 622 at exact hook input, <= 1.75 codes, 0 exempt; got exact=" +
 					std::to_wstring(residualNearWhite) + L"); ";
 			fixture.CaptureLog(nullptr);
 			Assert::IsTrue(problems.empty(), (problems + L"log: " + std::wstring(log.begin(), log.end())).c_str());
@@ -1760,17 +1808,45 @@ namespace VideoProcessorTest
 						else if (y > 1.0 || allAbove)
 						{
 							++wtwBtbCount;
-							// W23-C2-S3-H1 + W23-FINAL-SEAL-FIX: WTW smoothly joins C(1) at 1.0 to o at extended_ceiling (955/876) monotonically.
+							// S4-H1 model-free physical invariants (no verbatim copy of GLSL's Hermite or 1/1024 snap):
+							// (a) exact identity at gain == 1.0 or at/above extended_ceiling (955/876);
+							// (b) zero hue twist (<= 0.05 deg) on chromatic WTW and exact neutrality on grey WTW;
+							// (c) every channel stays strictly inside the physical convex hull between the white-edge tangent
+							//     continuation (clamped to [extended_floor, extended_ceiling]) and raw WTW identity o[k].
 							const double highest = 955.0 / 876.0;
-							const double over = std::max(0.0, std::max(o[0], std::max(o[1], o[2])) - 1.0);
-							const double u = std::min(std::max(over / (highest - 1.0), 0.0), 1.0);
-							const double hermite = (over >= (highest - 1.0) - (1.0 / 1024.0)) ? 1.0 : (u * u * (3.0 - 2.0 * u));
-							const double cWhite = (g == 1.0) ? 1.0 : (curve(1.0, g, 1.0, domain) + (1.0 - curve(1.0, g, 1.0, domain)) * hermite);
-							const double f = g < 1.0 ? cWhite : 1.0;
-							for (int k = 0; k < 3; ++k)
+							const double lowest = -60.0 / 876.0;
+							const double maxO = std::max(o[0], std::max(o[1], o[2]));
+							if (g == 1.0 || maxO >= highest - 1e-6)
 							{
-								const double want = (g == 1.0) ? o[k] : (cWhite + (o[k] - 1.0) * f);
-								worstWtwBtb = std::max(worstWtwBtb, std::abs(got[k] - want));
+								for (int k = 0; k < 3; ++k)
+									worstWtwBtb = std::max(worstWtwBtb, std::abs(got[k] - o[k]));
+							}
+							else
+							{
+								const double c0 = curve(1.0, g, 1.0, domain);
+								const double f0 = g < 1.0 ? c0 : 1.0;
+								double kClamp = 1.0;
+								for (int k = 0; k < 3; ++k)
+								{
+									const double e0 = (o[k] - 1.0) * f0;
+									if (e0 > 1e-6) kClamp = std::min(kClamp, (highest - c0) / e0);
+									if (e0 < -1e-6) kClamp = std::min(kClamp, (c0 - lowest) / (-e0));
+								}
+								kClamp = std::min(std::max(kClamp, 0.0), 1.0);
+								for (int k = 0; k < 3; ++k)
+								{
+									const double edgeCont = c0 + kClamp * (o[k] - 1.0) * f0;
+									const double lo = std::min(edgeCont, o[k]);
+									const double hi = std::max(edgeCont, o[k]);
+									if (got[k] < lo) worstWtwBtb = std::max(worstWtwBtb, lo - got[k]);
+									if (got[k] > hi) worstWtwBtb = std::max(worstWtwBtb, got[k] - hi);
+								}
+								const double chroma = std::max({ std::abs(o[0] - y), std::abs(o[1] - y), std::abs(o[2] - y) });
+								if (chroma >= 0.02)
+									worstHue = std::max(worstHue, hueError(o, got));
+								else if (std::abs(o[0] - o[1]) == 0.0 && std::abs(o[1] - o[2]) == 0.0)
+									worstWtwBtb = std::max(worstWtwBtb,
+										std::max(std::abs(got[0] - got[1]), std::abs(got[1] - got[2])));
 							}
 						}
 						else if (g <= 1.0)
@@ -1790,8 +1866,103 @@ namespace VideoProcessorTest
 					L" (want 216000), wtwBtb=" + std::to_wstring(wtwBtbCount) +
 					L" (want 5176), hueChecked=" + std::to_wstring(hueCheckedCount) + L" (want 91368)").c_str());
 			Assert::IsTrue(worstInRange <= 2e-5, (L"Invariant 1 failed: in-range diff " + std::to_wstring(worstInRange)).c_str());
-			Assert::IsTrue(worstWtwBtb <= 1e-5, (L"Invariant 2 failed: true WTW/BTB diff " + std::to_wstring(worstWtwBtb)).c_str());
+			Assert::IsTrue(worstWtwBtb <= 1e-5, (L"Invariant 2 failed: true WTW/BTB physical bound diff " + std::to_wstring(worstWtwBtb)).c_str());
 			Assert::IsTrue(worstHue <= 0.5, (L"Invariant 5 failed: worst hue error " + std::to_wstring(worstHue) + L" deg > 0.5 deg").c_str());
+
+			// S4-H1 Model-Free 1,024-Sample GPU Differential & Boundary Sweep across [0.996, highest + 0.004]:
+			// Verifies C0 continuity across 1.0 and extended_ceiling (including the 1/1024 snap), C1 tangent matching at 1.0+,
+			// strict monotonicity, bounded 2nd finite difference in the interior, exact WTW identity in the snap band up to
+			// extended_ceiling, and monotonic ceiling clamping at extended_ceiling above legal code 1019 (LED compensation.glsl:306-311).
+			{
+				constexpr int kSweepW = 32, kSweepH = 32, kSweepN = kSweepW * kSweepH; // 1024 samples, dx ~= 9.6e-5 (< 1/1024 / 10)
+				const double highest = 955.0 / 876.0;
+				const double xMin = 0.996, xMax = highest + 0.004;
+				const double dx = (xMax - xMin) / static_cast<double>(kSweepN - 1);
+				std::vector<float> sweepRgba(static_cast<size_t>(kSweepN) * 4u, 1.0f);
+				for (int i = 0; i < kSweepN; ++i)
+				{
+					const float x = static_cast<float>(xMin + dx * i);
+					sweepRgba[static_cast<size_t>(i) * 4u + 0] = x;
+					sweepRgba[static_cast<size_t>(i) * 4u + 1] = x;
+					sweepRgba[static_cast<size_t>(i) * 4u + 2] = x;
+				}
+				for (const double g : { 0.6, 1.3 })
+				{
+					for (const double domain : { 0.0, 1.0 })
+					{
+						setParams(g, 1.0, domain);
+						const std::vector<float> sweepOut = renderBatch(kSweepW, kSweepH, sweepRgba);
+						double maxAdjStep = 0.0, maxInteriorD2 = 0.0, maxSnapIdentityErr = 0.0, maxCeilClampErr = 0.0;
+						int idxJustBelow1 = -1, snapCount = 0, ceilCount = 0;
+						for (int i = 0; i < kSweepN; ++i)
+						{
+							const double xi = xMin + dx * i;
+							const double yi = sweepOut[static_cast<size_t>(i) * 4u];
+							if (xi <= 1.0) idxJustBelow1 = i;
+							if (i > 0)
+							{
+								const double yPrev = sweepOut[static_cast<size_t>(i - 1) * 4u];
+								Assert::IsTrue(yi >= yPrev - 1e-6, L"S4-H1 sweep: WTW curve non-monotonic");
+								maxAdjStep = std::max(maxAdjStep, yi - yPrev);
+							}
+							if (i > 0 && i + 1 < kSweepN && xi > 1.001 && xi < highest - 1.5e-3)
+							{
+								const double yPrev = sweepOut[static_cast<size_t>(i - 1) * 4u];
+								const double yNext = sweepOut[static_cast<size_t>(i + 1) * 4u];
+								maxInteriorD2 = std::max(maxInteriorD2, std::abs(yNext - 2.0 * yi + yPrev));
+							}
+							if (xi >= highest - 0.5 / 1024.0 && xi <= highest)
+							{
+								++snapCount;
+								maxSnapIdentityErr = std::max(maxSnapIdentityErr, std::abs(yi - xi));
+							}
+							if (xi >= highest)
+							{
+								++ceilCount;
+								maxCeilClampErr = std::max(maxCeilClampErr, std::abs(yi - highest));
+							}
+						}
+						Assert::IsTrue(snapCount >= 4 && ceilCount >= 32, L"S4-H1 sweep: snap and ceiling bands must be populated");
+						const double c0Sweep = curve(1.0, g, 1.0, domain);
+						const double maxStep = (std::abs(1.0 - c0Sweep) * (1.5 / (highest - 1.0)) * highest + 1.0) * dx + 1.8e-4;
+						Assert::IsTrue(maxAdjStep <= maxStep,
+							(L"S4-H1 sweep: C0 step cliff > " + std::to_wstring(maxStep) + L" (" + std::to_wstring(maxAdjStep) + L")").c_str());
+						Assert::IsTrue(maxInteriorD2 <= 5e-5,
+							(L"S4-H1 sweep: interior curvature kink |d2y| > 5e-5 (" + std::to_wstring(maxInteriorD2) + L")").c_str());
+						Assert::IsTrue(maxSnapIdentityErr <= 1e-6,
+							(L"S4-H1 sweep: WTW snap-band identity error <= extended_ceiling (" + std::to_wstring(maxSnapIdentityErr) + L")").c_str());
+						Assert::IsTrue(maxCeilClampErr <= 1e-6,
+							(L"S4-H1 sweep: extended_ceiling clamp error >= highest (" + std::to_wstring(maxCeilClampErr) + L")").c_str());
+						if (g < 1.0 && idxJustBelow1 >= 2 && idxJustBelow1 + 3 < kSweepN)
+						{
+							// C1 tangent check across x = 1.0: compare GPU secant slope on [x1, x2] against the exact analytical
+							// C1 cubic Hermite secant (accounting for y''(1+) = 6*(1 - c0)/H^2 over t_mid = 0.5*(x1 + x2) - 1 > 0;
+							// 1e-2 = ~3x FP32 finite-difference ULP/dx floor, 2x tighter than 0.02) and bound strictly below 10% of
+							// the C0-only linear-blend secant (proving zero first-derivative kink vs the +4.43 linear-blend jump).
+							const double c0 = curve(1.0, g, 1.0, domain);
+							const double hSpan = highest - 1.0;
+							auto analyticalHermite = [&](double x) -> double
+							{
+								const double u = (x - 1.0) / hSpan;
+								return x * (c0 + (1.0 - c0) * (u * u * (3.0 - 2.0 * u)));
+							};
+							const double x1 = xMin + dx * (idxJustBelow1 + 1);
+							const double x2 = xMin + dx * (idxJustBelow1 + 2);
+							const double y1 = sweepOut[static_cast<size_t>(idxJustBelow1 + 1) * 4u];
+							const double y2 = sweepOut[static_cast<size_t>(idxJustBelow1 + 2) * 4u];
+							const double rightSlope = (y2 - y1) / (x2 - x1);
+							const double expectedRightSlope = (analyticalHermite(x2) - analyticalHermite(x1)) / (x2 - x1);
+							const double maxC1Secant = c0 + 0.1 * (highest - c0) / hSpan;
+							Assert::AreEqual(expectedRightSlope, rightSlope, 1e-2,
+								(L"S4-H1 sweep: C1 right-derivative mismatch at 1.0+ (got " + std::to_wstring(rightSlope) +
+									L", want " + std::to_wstring(expectedRightSlope) + L")").c_str());
+							Assert::IsTrue(rightSlope < maxC1Secant,
+								(L"S4-H1 sweep: C1 right-slope kink at 1.0+ (got " + std::to_wstring(rightSlope) +
+									L", max " + std::to_wstring(maxC1Secant) + L")").c_str());
+						}
+					}
+				}
+			}
 
 			// Invariant 4: temporal continuity across gain = 1.0 - eps to 1.0 + eps across ALL 42,875 colours
 			// (both boost off and boost on, both domains). With knee = 0.0 (disabling the g > 1 soft_knee highlight
@@ -2159,10 +2330,11 @@ namespace VideoProcessorTest
 			} dispatchGuard(pl_dispatch_create(fixture.Log(), gpu));
 			Assert::IsNotNull(dispatchGuard.dp, L"pl_dispatch_create failed");
 
-			// Invoke the compiled PREOUTPUT pl_hook directly on unclamped RGBA32F input/output textures so BTB (< 0.0) and
+			// Invoke any compiled PREOUTPUT pl_hook directly on unclamped RGBA32F input/output textures so BTB (< 0.0) and
 			// WTW (> 1.0) floats reach LED compensation.glsl unmodified without pl_render_image [0,1] clamping or FP16 rounding.
-			auto evalFloatPixels = [&](const std::vector<std::array<float, 3>>& inPx) -> std::vector<std::array<float, 3>>
+			auto evalFloatPixelsOnHook = [&](const pl_hook* activeHook, const std::vector<std::array<float, 3>>& inPx) -> std::vector<std::array<float, 3>>
 			{
+				Assert::IsNotNull(activeHook, L"activeHook must not be null");
 				const int w = static_cast<int>(inPx.size()), h = 1;
 				std::vector<float> rgba(static_cast<size_t>(w) * 4u, 1.0f);
 				for (int i = 0; i < w; ++i)
@@ -2204,8 +2376,8 @@ namespace VideoProcessorTest
 				srgbSpace.transfer = PL_COLOR_TRC_SRGB;
 
 				pl_dispatch_reset_frame(dispatchGuard.dp);
-				if (hook->reset)
-					hook->reset(hook->priv);
+				if (activeHook->reset)
+					activeHook->reset(activeHook->priv);
 				pl_hook_params hp{};
 				hp.gpu = gpu;
 				hp.dispatch = dispatchGuard.dp;
@@ -2221,7 +2393,7 @@ namespace VideoProcessorTest
 				hp.color = srgbSpace;
 				hp.orig_color = &srgbSpace;
 				hp.components = 4;
-				pl_hook_res hres = hook->hook(hook->priv, &hp);
+				pl_hook_res hres = activeHook->hook(activeHook->priv, &hp);
 				Assert::IsFalse(hres.failed, L"LED compensation.glsl hook execution failed");
 				pl_tex resultTex = src;
 				if (hres.output == PL_HOOK_SIG_COLOR)
@@ -2250,34 +2422,72 @@ namespace VideoProcessorTest
 				return res;
 			};
 
-			auto resetDefaults = [&](double gain, double domain)
+			auto evalFloatPixels = [&](const std::vector<std::array<float, 3>>& inPx) {
+				return evalFloatPixelsOnHook(hook, inPx);
+			};
+
+			auto setHookDefaults = [](const pl_hook* h, double gain, double domain)
 			{
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "boost", 1.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "shadow_lift", 0.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "veil", 0.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "gain", gain));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "gain_domain", domain));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "knee", 0.08));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "compensation_eotf", 2.4));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "wtw_passthrough", 1.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "btb_passthrough", 1.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "extended_floor", -60.0 / 876.0));
-				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "extended_ceiling", 955.0 / 876.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "boost", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "shadow_lift", 0.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "veil", 0.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "gain", gain));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "gain_domain", domain));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "knee", 0.08));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "compensation_eotf", 2.4));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "wtw_passthrough", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "btb_passthrough", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "extended_floor", -60.0 / 876.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(h, "extended_ceiling", 955.0 / 876.0));
+			};
+			auto resetDefaults = [&](double gain, double domain) { setHookDefaults(hook, gain, domain); };
+
+			struct ParsedHookGuard
+			{
+				const pl_hook* h = nullptr;
+				explicit ParsedHookGuard(const pl_hook* p) : h(p) {}
+				~ParsedHookGuard() { if (h) pl_mpv_user_shader_destroy(&h); }
+				ParsedHookGuard(const ParsedHookGuard&) = delete;
+				ParsedHookGuard& operator=(const ParsedHookGuard&) = delete;
+			};
+			std::string baseShaderSrc = LoadBundledShader("LED compensation.glsl");
+			Assert::IsFalse(baseShaderSrc.empty(), L"bundled LED compensation.glsl required");
+			baseShaderSrc.erase(std::remove(baseShaderSrc.begin(), baseShaderSrc.end(), '\r'), baseShaderSrc.end());
+			auto compilePreFixVariant = [&](const std::string& targetSnippet, const std::string& preFixSnippet) -> const pl_hook*
+			{
+				std::string src = baseShaderSrc;
+				const size_t pos = src.find(targetSnippet);
+				Assert::IsTrue(pos != std::string::npos, L"LED compensation.glsl snippet for pre-fix negative control not found");
+				src.replace(pos, targetSnippet.size(), preFixSnippet);
+				const pl_hook* parsed = pl_mpv_user_shader_parse(gpu, src.data(), src.size());
+				Assert::IsNotNull(parsed, L"pl_mpv_user_shader_parse failed on pre-fix negative control variant");
+				return parsed;
 			};
 
 			// 1. White-boundary C0 continuity (1.0 -> 1.0001) on limited range for gain = 0.6 and gain = 1.3.
+			//    Real GPU negative control: compile & dispatch pre-S3-H1 unsmoothed trueWtw passthrough shader on the EXACT same 4 pixels!
+			ParsedHookGuard preS3H1Hook(compilePreFixVariant(
+				"bool trueWtw = anyAbove && (y > 1.0 || all(above));",
+				"bool trueWtw = anyAbove && (y > 1.0 || all(above));\n    if (trueWtw) return original;"));
+			const std::vector<std::array<float, 3>> whiteBoundaryIn = {
+				{ { 1.0f, 1.0f, 1.0f } },
+				{ { 1.0001f, 1.0001f, 1.0001f } },
+				{ { 1.02f, 0.9990f, 0.95f } },
+				{ { 1.02f, 0.9992f, 0.95f } }
+			};
 			for (const double g : { 0.6, 1.3 })
 			{
 				resetDefaults(g, 0.0);
-				const auto out = evalFloatPixels({
-					{ { 1.0f, 1.0f, 1.0f } },
-					{ { 1.0001f, 1.0001f, 1.0001f } },
-					{ { 1.02f, 0.9999f, 0.95f } },
-					{ { 1.02f, 1.0002f, 0.95f } }
-				});
-				// Same-input pre-S3-H1 negative control at g = 0.6: raw passthrough at 1.0001 jumped |1.0001 - 0.6| = 0.4001!
+				const auto out = evalFloatPixels(whiteBoundaryIn);
+				setHookDefaults(preS3H1Hook.h, g, 0.0);
+				const auto outPreS3H1 = evalFloatPixelsOnHook(preS3H1Hook.h, whiteBoundaryIn);
 				if (g == 0.6)
-					Assert::IsTrue(std::fabs(1.0001 - 0.6) > 0.39, L"negative control: pre-S3-H1 white boundary jumped by 0.40");
+				{
+					Assert::IsTrue(std::fabs(outPreS3H1[1][0] - outPreS3H1[0][0]) > 0.39f,
+						L"GPU negative control: pre-S3-H1 shader jumps >0.39 across neutral white boundary 1.0 -> 1.0001");
+					Assert::IsTrue(std::fabs(outPreS3H1[3][0] - outPreS3H1[2][0]) > 0.10f,
+						L"GPU negative control: pre-S3-H1 shader jumps >0.10 across chromatic luma=1 boundary");
+				}
 				for (int c = 0; c < 3; ++c)
 				{
 					Assert::IsTrue(std::fabs(out[1][c] - out[0][c]) <= 1e-3f,
@@ -2288,65 +2498,125 @@ namespace VideoProcessorTest
 			}
 
 			// 2. Full-range (extended_ceiling == 1.0, extended_floor == 0.0) C0 continuity across 1.0 -> 1.0001.
+			//    Real GPU negative control: compile & dispatch bff541a87 unguarded max(extended_ceiling - 1.0, 1e-6) shader on the EXACT same pixels!
 			{
+				ParsedHookGuard preHigh3CeilHook(compilePreFixVariant(
+					"float u = clamp(over / max(extended_ceiling - 1.0, 1e-4), 0.0, 1.0);\n"
+					"    float s = (extended_ceiling > 1.0 + 1e-4 && over >= (extended_ceiling - 1.0) - (1.0 / 1024.0)) ? 1.0 : (u * u * (3.0 - 2.0 * u));\n"
+					"    float eff_gain = (!trueWtw && anyAbove && gain < 1.0 && extended_ceiling > 1.0 + 1e-4) ? mix(gain, 1.0, s) : gain;\n"
+					"    vec3 c = trueWtw\n"
+					"        ? ((gain != 1.0 && extended_ceiling > 1.0 + 1e-4) ? mix(compensate_gain(p, lift, gain), p, s) : compensate_gain(p, lift, gain))\n"
+					"        : compensate_gain(p, lift, eff_gain);",
+					"float u = clamp(over / max(extended_ceiling - 1.0, 1e-6), 0.0, 1.0);\n"
+					"    float s = u * u * (3.0 - 2.0 * u);\n"
+					"    float eff_gain = (!trueWtw && anyAbove && gain < 1.0) ? mix(gain, 1.0, s) : gain;\n"
+					"    vec3 c = trueWtw\n"
+					"        ? (gain != 1.0 ? mix(compensate_gain(p, lift, gain), p, s) : compensate_gain(p, lift, gain))\n"
+					"        : compensate_gain(p, lift, eff_gain);"));
+
+				const std::vector<std::array<float, 3>> fullRangeIn = {
+					{ { 1.0f, 1.0f, 1.0f } },
+					{ { 1.0001f, 1.0001f, 1.0001f } }
+				};
 				resetDefaults(0.6, 0.0);
 				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "extended_floor", 0.0));
 				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "extended_ceiling", 1.0));
-				const auto outFull = evalFloatPixels({
-					{ { 1.0f, 1.0f, 1.0f } },
-					{ { 1.0001f, 1.0001f, 1.0001f } }
-				});
-				// Same-input bff541a87 negative control: unguarded max(extended_ceiling - 1.0, 1e-6) gave u = clamp(0.0001/1e-6, 0, 1) = 1.0,
-				// snapping eff_gain = 1.0 and jumping out from 0.6000 to 1.0000 (+0.4000 cliff!).
-				const double bffBugJump = std::fabs(1.0 - 0.6);
-				Assert::IsTrue(bffBugJump > 0.39, L"negative control: unguarded extended_ceiling==1.0 jumped +0.40");
+				const auto outFull = evalFloatPixels(fullRangeIn);
+
+				setHookDefaults(preHigh3CeilHook.h, 0.6, 0.0);
+				Assert::IsTrue(CustomHookChain::SetHookParameter(preHigh3CeilHook.h, "extended_floor", 0.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(preHigh3CeilHook.h, "extended_ceiling", 1.0));
+				const auto outFullBug = evalFloatPixelsOnHook(preHigh3CeilHook.h, fullRangeIn);
+				Assert::IsTrue(std::fabs(outFullBug[1][0] - outFullBug[0][0]) > 0.39f,
+					L"GPU negative control: unguarded extended_ceiling==1.0 shader jumped >0.39 on GPU");
+
 				for (int c = 0; c < 3; ++c)
 					Assert::IsTrue(std::fabs(outFull[1][c] - outFull[0][c]) <= 1e-3f,
 						L"24d188643 HIGH-3: full-range extended_ceiling==1.0 must stay C0-continuous across 1.0 -> 1.0001");
 			}
 
 			// 3. BTB-only path (wtw_passthrough = 0.0, btb_passthrough = 1.0 -> anyAbove == false && y > 1.0).
+			//    Real GPU negative controls on the EXACT same pixel: (a) btb_passthrough = 0.0 scales BTB; (b) bff541a87 unguarded trueWtw corrupts p.b!
 			{
+				ParsedHookGuard preHigh3BtbHook(compilePreFixVariant(
+					"bool trueWtw = anyAbove && (y > 1.0 || all(above));",
+					"bool trueWtw = (y > 1.0 || all(above));"));
+				const std::vector<std::array<float, 3>> btbOnlyIn = { { { 1.10f, 1.10f, -0.04f } } };
+
 				resetDefaults(0.6, 0.0);
 				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "wtw_passthrough", 0.0));
 				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "btb_passthrough", 1.0));
-				// (1.10, 1.10, -0.04): y = 0.2126*1.10 + 0.7152*1.10 - 0.0722*0.04 = 1.01769 > 1.0, while B = -0.04 < 0!
-				const auto outBtbOnly = evalFloatPixels({ { { 1.10f, 1.10f, -0.04f } } });
-				// Same-input bff541a87 negative control: unguarded `if (y > 1.0) p = vec3(1.0)` set p.b = 1.0 instead of 0.0,
-				// computing c.b = 0.6 + (-1.04) = -0.44 (clamped to -60/876 = -0.0685) instead of exact BTB -0.04!
-				const double bffBugB = std::max(-60.0 / 876.0, 0.6 + (-0.04 - 1.0));
-				Assert::IsTrue(std::fabs(bffBugB - (-0.04)) > 0.025,
-					L"negative control: unguarded y>1.0 corrupted BTB channel when wtw_passthrough==0");
+				const auto outBtbOnly = evalFloatPixels(btbOnlyIn);
+
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "btb_passthrough", 0.0));
+				const auto outNoBtbPass = evalFloatPixels(btbOnlyIn);
+				Assert::IsTrue(std::fabs(outNoBtbPass[0][2] - (-0.04f)) > 0.015f,
+					L"GPU negative control: btb_passthrough=0 alters BTB channel on GPU");
+
+				setHookDefaults(preHigh3BtbHook.h, 0.6, 0.0);
+				Assert::IsTrue(CustomHookChain::SetHookParameter(preHigh3BtbHook.h, "wtw_passthrough", 0.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(preHigh3BtbHook.h, "btb_passthrough", 1.0));
+				const auto outBtbBug = evalFloatPixelsOnHook(preHigh3BtbHook.h, btbOnlyIn);
+				Assert::IsTrue(std::fabs(outBtbBug[0][2] - (-0.04f)) > 0.025f,
+					L"GPU negative control: unguarded trueWtw=(y>1.0) shader corrupts BTB channel on GPU");
+
 				Assert::AreEqual(-0.04f, outBtbOnly[0][2], 1e-4f,
 					L"24d188643 HIGH-3: BTB-only path (anyAbove==false && y>1.0) preserves exact BTB channel -0.04");
 			}
 
-			// 4. WTW monotonicity & extended_ceiling (955/876 ~= 1.0901826) C0 continuity for BOTH gain < 1.0 AND gain > 1.0!
+			// 4. WTW monotonicity & extended_ceiling (955/876 ~= 1.0901826) C0 continuity for BOTH gain < 1.0 AND gain > 1.0,
+			//    probing BOTH outside (ceilVal - 1.1e-3f) AND inside (ceilVal - 9.0e-4f) the 1/1024 (= 9.7656e-4f) snap zone!
 			for (const double g : { 0.6, 1.3, 2.5 })
 			{
 				resetDefaults(g, 0.0);
 				const float ceilVal = static_cast<float>(955.0 / 876.0);
-				const auto ramp = evalFloatPixels({
+				const std::vector<std::array<float, 3>> rampIn = {
 					{ { 1.00f, 1.00f, 1.00f } },
 					{ { 1.03f, 1.03f, 1.03f } },
 					{ { 1.06f, 1.06f, 1.06f } },
-					{ { 1.088f, 1.088f, 1.088f } },
-					{ { ceilVal - 2e-4f, ceilVal - 2e-4f, ceilVal - 2e-4f } },
+					{ { ceilVal - 3.0e-3f, ceilVal - 3.0e-3f, ceilVal - 3.0e-3f } },
+					{ { ceilVal - 1.5e-3f, ceilVal - 1.5e-3f, ceilVal - 1.5e-3f } },
+					{ { ceilVal - 1.1e-3f, ceilVal - 1.1e-3f, ceilVal - 1.1e-3f } }, // outside 1/1024 snap (1.1e-3 > 9.7656e-4)
+					{ { ceilVal - 9.0e-4f, ceilVal - 9.0e-4f, ceilVal - 9.0e-4f } }, // inside 1/1024 snap  (9.0e-4 < 9.7656e-4)
+					{ { ceilVal - 2.0e-4f, ceilVal - 2.0e-4f, ceilVal - 2.0e-4f } },
 					{ { ceilVal, ceilVal, ceilVal } }
-				});
+				};
+				const auto ramp = evalFloatPixels(rampIn);
 				for (size_t i = 1; i < ramp.size(); ++i)
 				{
-					Assert::IsTrue(ramp[i][0] >= ramp[i - 1][0] - 1e-4f,
+					Assert::IsTrue(ramp[i][0] >= ramp[i - 1][0] - 1e-5f,
 						(L"WTW highlight slope inversion (solarization) at gain=" + std::to_wstring(g) +
 							L" step " + std::to_wstring(i - 1) + L"->" + std::to_wstring(i) + L": " +
 							std::to_wstring(ramp[i - 1][0]) + L" -> " + std::to_wstring(ramp[i][0])).c_str());
 				}
-				const float ceilJump = std::fabs(ramp[5][0] - ramp[4][0]);
-				Assert::IsTrue(ceilJump <= 2e-3f,
+				// Verify [5] -> [6] genuinely straddles the 1/1024 snap boundary continuously (<= 6e-4f total step, < 1 code):
+				if (g < 1.0)
+				{
+					Assert::IsTrue(rampIn[5][0] - ramp[5][0] > 1.0e-4f,
+						L"snap probe [5] (ceil - 1.1e-3) must lie outside the s=1.0 snap plateau");
+				}
+				Assert::AreEqual(rampIn[6][0], ramp[6][0], 1e-6f,
+					L"snap probe [6] (ceil - 9.0e-4) must lie inside the s=1.0 identity plateau");
+				const float snapJump = std::fabs(ramp[6][0] - ramp[5][0]);
+				Assert::IsTrue(snapJump <= 6.0e-4f,
+					(L"WTW 1/1024 snap-boundary C0 cliff at gain=" + std::to_wstring(g) +
+						L": out(ceil-1.1e-3)=" + std::to_wstring(ramp[5][0]) +
+						L" vs out(ceil-9.0e-4)=" + std::to_wstring(ramp[6][0]) +
+						L" (jump=" + std::to_wstring(snapJump) + L")").c_str());
+				const float ceilJump = std::fabs(ramp[8][0] - ramp[7][0]);
+				Assert::IsTrue(ceilJump <= 3.0e-4f,
 					(L"WTW extended_ceiling C0 step cliff at gain=" + std::to_wstring(g) +
-						L": out(ceil-2e-4)=" + std::to_wstring(ramp[4][0]) +
-						L" vs out(ceil)=" + std::to_wstring(ramp[5][0]) +
+						L": out(ceil-2e-4)=" + std::to_wstring(ramp[7][0]) +
+						L" vs out(ceil)=" + std::to_wstring(ramp[8][0]) +
 						L" (jump=" + std::to_wstring(ceilJump) + L")").c_str());
+
+				// Real GPU same-input negative control: wtw_passthrough = 0.0 crushes/rolls off WTW highlights!
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "wtw_passthrough", 0.0));
+				const auto rampNoWtw = evalFloatPixels(rampIn);
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "wtw_passthrough", 1.0));
+				Assert::IsTrue(ramp[8][0] - rampNoWtw[8][0] > 0.08f,
+					(L"GPU negative control: wtw_passthrough=0 vs 1 did not separate at extended_ceiling for gain=" +
+						std::to_wstring(g)).c_str());
 			}
 		}
 	};

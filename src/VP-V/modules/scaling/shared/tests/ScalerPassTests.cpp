@@ -21,6 +21,7 @@
 
 #include <libplacebo/d3d11.h>
 #include <libplacebo/dispatch.h>
+#include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
 #include <chrono>
@@ -222,16 +223,55 @@ namespace ScalerPassTestsNs
 		// GPU rows the W4 build must prove: BasicChromaGpuTests' CPU == GPU byte comparison (unchanged) now runs the GLSL this
 		// mode generates ("BC" prefix); the text equality to the pre-step-2 GLSL was checked by emulation at authoring time.
 
+		// Independent analytical Q14 phase-table builder (written directly from textbook sinc / cubic / linear definitions;
+		// zero calls to FixedQ14::BuildPhaseTable or KernelTable::Weight).
+		static void BuildIndependentAnalyticalQ14(Kind kind, int radius, int factor, int outPhases, int outTaps,
+			int outW[ScalerPass::FixedQ14::kMaxPhases][ScalerPass::FixedQ14::kMaxTaps])
+		{
+			const double pi = 3.14159265358979323846;
+			auto sinc = [pi](double x) { return std::fabs(x) < 1e-12 ? 1.0 : std::sin(pi * x) / (pi * x); };
+			auto eval = [&](double d) -> double {
+				const double ad = std::fabs(d);
+				if (kind == Kind::Bilinear)
+					return ad < 1.0 ? (1.0 - ad) : 0.0;
+				if (kind == Kind::CatmullRom)
+				{
+					if (ad < 1.0) return 1.5 * ad * ad * ad - 2.5 * ad * ad + 1.0;
+					if (ad < 2.0) return -0.5 * ad * ad * ad + 2.5 * ad * ad - 4.0 * ad + 2.0;
+					return 0.0;
+				}
+				return ad < radius ? sinc(d) * sinc(d / radius) : 0.0;
+			};
+			const int off = outTaps / 2 - 1;
+			for (int p = 0; p < outPhases; ++p)
+			{
+				const double frac = static_cast<double>(p) / outPhases;
+				double raw[ScalerPass::FixedQ14::kMaxTaps] = {}, dsum = 0.0;
+				for (int k = 0; k < outTaps; ++k)
+				{
+					raw[k] = eval((k - off) - frac);
+					dsum += raw[k];
+				}
+				int sum = 0, best = 0;
+				for (int k = 0; k < outTaps; ++k)
+				{
+					outW[p][k] = static_cast<int>(std::floor(raw[k] / dsum * 16384.0 + 0.5));
+					sum += outW[p][k];
+					if (std::abs(outW[p][k]) > std::abs(outW[p][best])) best = k;
+				}
+				outW[p][best] += 16384 - sum;
+			}
+		}
+
 		// The pre-step-2 BasicChroma loops, written out independently (6 taps a = 3, int32 horizontal intermediate unclamped, the
-		// container clamp at the end), as the reference the shared mode must reproduce exactly.
-		// Gate CF2 S3: the phase tables here come from F::BuildPhaseTable, so this reference is independent for the integer
-		// loops only. The tables' independence rests on BasicChromaTests PhaseTablesFromTheSharedKernelTableEqualTheLegacyQ14Tables
-		// (the kept private Lanczos(d) against the shared KernelTable).
+		// container clamp at the end), using independent analytical Lanczos-3 Q14 tables (zero self-reference to BuildPhaseTable).
 		static std::vector<uint16_t> LegacyQ14(const std::vector<uint16_t>& c, const ScalerPass::FixedQ14::Axis& ax,
 			const ScalerPass::FixedQ14::Axis& ay)
 		{
-			namespace F = ScalerPass::FixedQ14;
-			const F::PhaseTable tx = F::BuildPhaseTable(Lanczos(3), ax.factor), ty = F::BuildPhaseTable(Lanczos(3), ay.factor);
+			int wx[ScalerPass::FixedQ14::kMaxPhases][ScalerPass::FixedQ14::kMaxTaps] = {};
+			int wy[ScalerPass::FixedQ14::kMaxPhases][ScalerPass::FixedQ14::kMaxTaps] = {};
+			BuildIndependentAnalyticalQ14(Kind::Lanczos, 3, ax.factor, 4 * ax.factor, 6, wx);
+			BuildIndependentAnalyticalQ14(Kind::Lanczos, 3, ay.factor, 4 * ay.factor, 6, wy);
 			const int W = ax.out, H = ay.out, cw = ax.in, ch = ay.in;
 			std::vector<int> hrow(static_cast<size_t>(W) * ch);
 			for (int x = 0; x < W; ++x)
@@ -246,7 +286,7 @@ namespace ScalerPassTestsNs
 				{
 					int acc = 0;
 					for (int k = 0; k < 6; ++k)
-						acc += static_cast<int>(c[static_cast<size_t>(y) * cw + (std::min)((std::max)(i0 - 2 + k, lo), hi)]) * tx.w[ph][k];
+						acc += static_cast<int>(c[static_cast<size_t>(y) * cw + (std::min)((std::max)(i0 - 2 + k, lo), hi)]) * wx[ph][k];
 					hrow[static_cast<size_t>(y) * W + x] = (acc + 8192) >> 14;
 				}
 			}
@@ -263,7 +303,7 @@ namespace ScalerPassTestsNs
 				{
 					int acc = 0;
 					for (int k = 0; k < 6; ++k)
-						acc += hrow[static_cast<size_t>((std::min)((std::max)(j0 - 2 + k, lo), hi)) * W + x] * ty.w[ph][k];
+						acc += hrow[static_cast<size_t>((std::min)((std::max)(j0 - 2 + k, lo), hi)) * W + x] * wy[ph][k];
 					out[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((std::min)((std::max)((acc + 8192) >> 14, 0), 65535));
 				}
 			}
@@ -391,6 +431,70 @@ namespace ScalerPassTestsNs
 			Assert::IsTrue(b2.find("VPX_W[phx * 4 + tx]") != std::string::npos && b2.find("iy0 - 1 + ty") != std::string::npos);
 			Assert::IsTrue(b3.find(">> 14") != std::string::npos && b3.find("floor(t * 65535.0 + 0.5)") != std::string::npos &&
 				b3.find("texelFetch(vp_src") != std::string::npos && b3.find("imageStore(vp_dst") != std::string::npos);
+		}
+
+		// S3-H3 (CPU): Verify FixedQ14::BuildPhaseTable tap-by-tap against independent analytical weights across all 4
+		// supported kernels (Bilinear 2-tap, CatmullRom 4-tap, Lanczos2 4-tap, Lanczos3 6-tap) and factors {1, 2, 4},
+		// and verify subpixel linear-ramp phase reconstruction across non-zero s4 shifts (with reversed-tap negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(FixedQ14PhaseTablesMatchAnalyticalWeightsAndSubpixelLinearRamp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FixedQ14PhaseTablesMatchAnalyticalWeightsAndSubpixelLinearRamp)
+		{
+			namespace F = ScalerPass::FixedQ14;
+			struct KCase { Spec spec; int expectedTaps; bool exactLinear; };
+			const KCase kernels[4] = {
+				{ Plain(Kind::Bilinear), 2, true },
+				{ Plain(Kind::CatmullRom), 4, true },
+				{ Lanczos(2), 4, false },
+				{ Lanczos(3), 6, false }
+			};
+			for (const KCase& kc : kernels)
+			{
+				for (int factor : { 1, 2, 4 })
+				{
+					const F::PhaseTable got = F::BuildPhaseTable(kc.spec, factor);
+					Assert::AreEqual(kc.expectedTaps, got.taps);
+					Assert::AreEqual(4 * factor, got.phases);
+					int want[F::kMaxPhases][F::kMaxTaps] = {};
+					BuildIndependentAnalyticalQ14(kc.spec.kind, kc.spec.radius, factor, got.phases, got.taps, want);
+					int reversedMismatches = 0;
+					for (int p = 0; p < got.phases; ++p)
+						for (int k = 0; k < got.taps; ++k)
+						{
+							Assert::AreEqual(want[p][k], got.w[p][k], L"BuildPhaseTable tap weight differs from analytical formula");
+							if (got.w[p][k] != got.w[p][got.taps - 1 - k])
+								++reversedMismatches;
+						}
+					Assert::IsTrue(reversedMismatches > 0, L"non-symmetric fractional phases must detect tap-order reversal");
+
+					if (kc.exactLinear)
+					{
+						for (int s4x : { -6, -2, 0, 2 })
+						{
+							const F::Axis ax = FixedAxis(48, factor, s4x, 0, 48);
+							const F::Axis ay = FixedAxis(32, 2, -2, 0, 32);
+							std::vector<uint16_t> ramp(static_cast<size_t>(ax.in) * ay.in, 0u);
+							for (int cy = 0; cy < ay.in; ++cy)
+								for (int cx = 0; cx < ax.in; ++cx)
+									ramp[static_cast<size_t>(cy) * ax.in + cx] = static_cast<uint16_t>(8000 + 512 * cx + 384 * cy);
+							std::vector<uint16_t> out;
+							Assert::IsTrue(F::Upsample(ramp.data(), ramp.size(), ax, ay, kc.spec, out));
+							const int marginX = 3 * factor, marginY = 6;
+							for (int y = marginY; y < ay.out - marginY; ++y)
+								for (int x = marginX; x < ax.out - marginX; ++x)
+								{
+									const double ux = static_cast<double>(4 * x + 2 - ax.s4 - 2 * ax.factor) / (4.0 * ax.factor);
+									const double uy = static_cast<double>(4 * y + 2 - ay.s4 - 2 * ay.factor) / (4.0 * ay.factor);
+									const double exact = 8000.0 + 512.0 * ux + 384.0 * uy;
+									const int diff = std::abs(static_cast<int>(out[static_cast<size_t>(y) * ax.out + x]) -
+										static_cast<int>(std::lround(exact)));
+									Assert::IsTrue(diff <= 1, L"subpixel linear ramp phase reconstruction off by > 1 code");
+								}
+						}
+					}
+				}
+			}
 		}
 	};
 
@@ -912,7 +1016,7 @@ namespace ScalerPassTestsNs
 		TEST_METHOD(ScalerGpuTiming)
 		{
 			// Hardware only (VP_TEST_GPU=hardware): 1920x1080 -> 3840x2160 luma, one ScalerPass call, median over 40
-			// frames with pl_gpu_finish per frame. Logged, not asserted (the brief expects ~1.5 ms on the laptop).
+			// frames with pl_gpu_finish per frame, plus final-frame pixel parity verification outside the timed loop.
 			// Not on hardware: the SKIP-NO-GPU marker, or a failure under VP_TEST_REQUIRE_GPU=1 (rule 11(d): a skip is never a pass).
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ScalerGpuTiming",
 				ExtendedRangeGpuProbe::OnHardwareGpu(), "VP_TEST_GPU=hardware only; not run"))
@@ -935,6 +1039,7 @@ namespace ScalerPassTestsNs
 				ScalerPass::Source s;
 				s.tex = tex;
 				std::vector<double> ms;
+				pl_tex lastOut = nullptr;
 				for (int k = 0; k < 40; ++k)
 				{
 					pl_tex out = nullptr;
@@ -944,10 +1049,36 @@ namespace ScalerPassTestsNs
 					Assert::IsNotNull(out, L"scaler output texture must be non-null");
 					pl_gpu_finish(gpu);
 					ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+					lastOut = out;
 				}
 				std::sort(ms.begin(), ms.end());
 				const double medianMs = ms[ms.size() / 2];
 				Assert::IsTrue(std::isfinite(medianMs) && medianMs > 0.0, L"median GPU timing must be finite and positive");
+
+				// S3-L2: Verify output pixel accuracy on the untimed final frame.
+				Assert::AreEqual(3840, lastOut->params.w);
+				Assert::AreEqual(2160, lastOut->params.h);
+				std::vector<uint8_t> outBytes;
+				Assert::IsTrue(DownloadBytes(gpu, lastOut, outBytes), L"ScalerGpuTiming output must be downloadable");
+				const pl_fmt outFmt = lastOut->params.format;
+				auto readNorm = [&](int ox, int oy) -> double {
+					const size_t idx = static_cast<size_t>(oy) * 3840u + static_cast<size_t>(ox);
+					if (outFmt->type == PL_FMT_FLOAT && outFmt->component_depth[0] == 32)
+					{
+						float f = 0.0f;
+						std::memcpy(&f, outBytes.data() + idx * sizeof(float), sizeof(float));
+						return f;
+					}
+					uint16_t u = 0;
+					std::memcpy(&u, outBytes.data() + idx * sizeof(uint16_t), sizeof(uint16_t));
+					return u / 65535.0;
+				};
+				// Checker block (0,0) -> source [0..31]x[0..31] (~20031/65535) vs block (1,0) -> source [32..63]x[0..31] (~40031/65535).
+				const double gotLo = readNorm(32, 32);
+				const double gotHi = readNorm(96, 32);
+				Assert::IsTrue(std::fabs(gotLo - (20031.0 / 65535.0)) < 2e-3 && std::fabs(gotHi - (40031.0 / 65535.0)) < 2e-3,
+					L"ScalerGpuTiming output pixels must match source checker levels");
+
 				char line[200];
 				std::snprintf(line, sizeof line, "ScalerPass 1080->2160 luma (%s): median %.3f ms over %zu frames (first %.3f ms)",
 					pass.Status().c_str(), medianMs, ms.size(), ms.front());
@@ -955,6 +1086,134 @@ namespace ScalerPassTestsNs
 				pass.Release(gpu);
 			}
 			pl_tex_destroy(gpu, &tex);
+		}
+
+		// S3-H3 (GPU): Compile and execute FixedQ14::GlslHeader + FixedQ14::GlslBody on WARP across 2-tap (Bilinear),
+		// 4-tap (CatmullRom & Lanczos2), and 6-tap (Lanczos3) kernels x factors {1, 2, 4} with non-zero s4 shifts and
+		// letterbox active intervals, asserting 0-code byte-exact equality with FixedQ14::Upsample on both RG16 channels.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FixedQ14GeneratedGlslMatchesCpuZeroCodesForAllTapCounts)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FixedQ14GeneratedGlslMatchesCpuZeroCodesForAllTapCounts)
+		{
+			namespace F = ScalerPass::FixedQ14;
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			pl_fmt rg16SrcFmt = pl_find_named_fmt(gpu, "rg16");
+			const auto dstCaps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_BLITTABLE);
+			pl_fmt rg16DstFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, dstCaps);
+			Assert::IsTrue(rg16SrcFmt != nullptr && rg16DstFmt != nullptr, L"rg16 sampleable/storable format required");
+
+			const Spec kernels[4] = {
+				Plain(Kind::Bilinear),     // 2 taps (@T=2, @O=0)
+				Plain(Kind::CatmullRom),   // 4 taps (@T=4, @O=1)
+				Lanczos(2),                // 4 taps (@T=4, @O=1)
+				Lanczos(3)                 // 6 taps (@T=6, @O=2)
+			};
+			struct Geom { int W, H, fx, fy, s4x, s4y, ax0, ax1, ay0, ay1; };
+			const Geom geoms[3] = {
+				{ 36, 24, 1, 2, 0, -2, 0, 36, 0, 24 },
+				{ 38, 26, 2, 2, -2, 0, 4, 34, 4, 22 },
+				{ 40, 24, 4, 2, -6, 2, 8, 32, 2, 22 }
+			};
+
+			const uint16_t palette[6] = { 0u, 1000u, 4096u, 32768u, 62000u, 65535u };
+			for (const Spec& sp : kernels)
+			{
+				for (const Geom& gm : geoms)
+				{
+					const F::Axis ax = ScalerModelTests::FixedAxis(gm.W, gm.fx, gm.s4x, gm.ax0, gm.ax1);
+					const F::Axis ay = ScalerModelTests::FixedAxis(gm.H, gm.fy, gm.s4y, gm.ay0, gm.ay1);
+
+					std::vector<uint16_t> ch0(static_cast<size_t>(ax.in) * ay.in);
+					std::vector<uint16_t> ch1(static_cast<size_t>(ax.in) * ay.in);
+					std::vector<uint16_t> packedIn(ch0.size() * 2u);
+					for (int y = 0; y < ay.in; ++y)
+						for (int x = 0; x < ax.in; ++x)
+						{
+							const size_t idx = static_cast<size_t>(y) * ax.in + x;
+							const bool inBar = (x < ax.cL || x >= ax.cR || y < ay.cL || y >= ay.cR);
+							ch0[idx] = inBar ? 32768u : palette[(x * 5 + y * 3 + x * y) % 6];
+							ch1[idx] = inBar ? 4096u : static_cast<uint16_t>(1200 + ((x * 911 + y * 353) & 0x7FFFu));
+							packedIn[idx * 2u + 0] = ch0[idx];
+							packedIn[idx * 2u + 1] = ch1[idx];
+						}
+
+					std::vector<uint16_t> want0, want1;
+					Assert::IsTrue(F::Upsample(ch0.data(), ch0.size(), ax, ay, sp, want0));
+					Assert::IsTrue(F::Upsample(ch1.data(), ch1.size(), ax, ay, sp, want1));
+
+					pl_tex_params spTex{};
+					spTex.w = ax.in; spTex.h = ay.in; spTex.format = rg16SrcFmt; spTex.sampleable = true; spTex.initial_data = packedIn.data();
+					pl_tex srcTex = pl_tex_create(gpu, &spTex);
+					pl_tex_params dpTex{};
+					dpTex.w = ax.out; dpTex.h = ay.out; dpTex.format = rg16DstFmt; dpTex.sampleable = true; dpTex.storable = true; dpTex.blit_src = true;
+					pl_tex dstTex = pl_tex_create(gpu, &dpTex);
+					Assert::IsTrue(srcTex != nullptr && dstTex != nullptr);
+
+					const std::string header = F::GlslHeader("FX", "fx", ax, ay, sp);
+					const std::string body = F::GlslBody("FX", "fx", sp);
+					Assert::IsFalse(header.empty() || body.empty());
+
+					pl_shader_desc descs[2] = {};
+					descs[0].desc.name = "fx_src";
+					descs[0].desc.type = PL_DESC_SAMPLED_TEX;
+					descs[0].binding.object = srcTex;
+					descs[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+					descs[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+					descs[1].desc.name = "fx_dst";
+					descs[1].desc.type = PL_DESC_STORAGE_IMG;
+					descs[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
+					descs[1].binding.object = dstTex;
+
+					pl_custom_shader cs{};
+					cs.description = "FixedQ14 multi-tap GPU parity test";
+					cs.header = header.c_str();
+					cs.body = body.c_str();
+					cs.input = PL_SHADER_SIG_NONE;
+					cs.output = PL_SHADER_SIG_NONE;
+					cs.descriptors = descs;
+					cs.num_descriptors = 2;
+					cs.compute = true;
+					cs.compute_group_size[0] = 16;
+					cs.compute_group_size[1] = 16;
+
+					pl_shader sh = pl_dispatch_begin(dev.dispatch);
+					const bool compiled = pl_shader_custom(sh, &cs);
+					if (!compiled)
+					{
+						if (sh) pl_dispatch_abort(dev.dispatch, &sh);
+						pl_tex_destroy(gpu, &dstTex);
+						pl_tex_destroy(gpu, &srcTex);
+						Assert::Fail(L"FixedQ14 generated GLSL failed to compile on WARP");
+					}
+					pl_dispatch_compute_params cp{};
+					cp.shader = &sh;
+					cp.dispatch_size[0] = (ax.out + 15) / 16;
+					cp.dispatch_size[1] = (ay.out + 15) / 16;
+					cp.dispatch_size[2] = 1;
+					const bool ran = pl_dispatch_compute(dev.dispatch, &cp);
+					Assert::IsTrue(ran, L"FixedQ14 generated GLSL compute dispatch failed");
+
+					std::vector<uint8_t> rawOut;
+					Assert::IsTrue(DownloadBytes(gpu, dstTex, rawOut));
+					pl_tex_destroy(gpu, &dstTex);
+					pl_tex_destroy(gpu, &srcTex);
+
+					Assert::AreEqual(want0.size() * 4u, rawOut.size());
+					for (size_t i = 0; i < want0.size(); ++i)
+					{
+						uint16_t gotPair[2] = {};
+						std::memcpy(gotPair, rawOut.data() + i * 4u, 4u);
+						Assert::AreEqual(static_cast<int>(want0[i]), static_cast<int>(gotPair[0]),
+							L"FixedQ14 GPU channel 0 diverged from CPU FixedQ14::Upsample (must be 0-code exact)");
+						Assert::AreEqual(static_cast<int>(want1[i]), static_cast<int>(gotPair[1]),
+							L"FixedQ14 GPU channel 1 diverged from CPU FixedQ14::Upsample (must be 0-code exact)");
+					}
+				}
+			}
 		}
 
 		// Q#11 (GEM-080): Axis::Both must bypass 2-pass ortho on exact 1:1 identity, collapse to a single

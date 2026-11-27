@@ -6,10 +6,17 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/repair/grain_split/ResidualCameraAlign.h>
+#if defined(_WIN64)
+#include <libplacebo/d3d11.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/shaders/custom.h>
+#endif
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -259,6 +266,208 @@ namespace VideoProcessorTest
 			const auto r = ResidualCameraAlign::AlignResidualFrame(pol, st, &singular, true, prev, cur, bf, s, out);
 			Assert::IsTrue(r.cameraLate, L"singular model triggers visible fallback");
 			Assert::AreEqual(int(ResidualCameraAlign::Variant::Uncompensated), int(r.variant));
+		}
+
+		// S5-M1 part 2: Default grainGuardNearest = true preserves fine film grain variance under fractional half-pel
+		// camera warps (dx = 0.5, dy = 0.5), whereas grainGuardNearest = false (same-input negative control) suffers
+		// severe bilinear variance attenuation (~0.25x on 2D half-pel i.i.d. noise!).
+		TEST_METHOD(DefaultGrainGuardNearestPreservesGrainVarianceOnHalfPelWarp)
+		{
+			const int w = 96, h = 96, bs = 16;
+			CameraModel::CameraMotion rec = MakeZoomRecord(w, h, bs, 1.0, 0.5, 0.5, 0.98);
+
+			ResidualCameraAlign::Plane prev, cur, outNearest, outBilinear;
+			prev.Resize(w, h);
+			cur.Resize(w, h, 0.0f);
+			std::mt19937 rng(20261126u);
+			std::normal_distribution<float> dist(0.0f, 3.0f);
+			for (size_t i = 0; i < prev.data.size(); ++i)
+				prev.data[i] = dist(rng);
+
+			ResidualCameraAlign::BlockField bf;
+			bf.gridW = w / bs; bf.gridH = h / bs; bf.blockSize = bs;
+			bf.vx.assign(size_t(bf.gridW) * bf.gridH, 0.5f);
+			bf.vy.assign(size_t(bf.gridW) * bf.gridH, 0.5f);
+			bf.trusted.assign(size_t(bf.gridW) * bf.gridH, 1);
+
+			CameraModel::Policy pol = CameraModel::PolicyFor(CameraModel::Consumer::ResidualStabilise);
+			pol.enabled = true;
+			CameraModel::BlendState st;
+			for (int i = 0; i < 6; ++i)
+				st.Update(pol, &rec);
+			Assert::AreEqual(1.0, st.Weight(), 1e-9);
+
+			// Default Settings{} has grainGuardNearest == true:
+			ResidualCameraAlign::Settings sDefault;
+			Assert::IsTrue(sDefault.grainGuardNearest, L"Settings::grainGuardNearest must default to true");
+			sDefault.alpha = 0.0f;   // isolate pure warped previous residual energy
+			ResidualCameraAlign::Settings sBilinear = sDefault;
+			sBilinear.grainGuardNearest = false;
+
+			const auto rNear = ResidualCameraAlign::AlignResidualFrame(pol, st, &rec, true, prev, cur, bf, sDefault, outNearest);
+			const auto rBilin = ResidualCameraAlign::AlignResidualFrame(pol, st, &rec, true, prev, cur, bf, sBilinear, outBilinear);
+			Assert::AreEqual(int(ResidualCameraAlign::Variant::Camera), int(rNear.variant));
+			Assert::AreEqual(int(ResidualCameraAlign::Variant::Camera), int(rBilin.variant));
+
+			auto interiorVariance = [&](const ResidualCameraAlign::Plane& p) -> double
+			{
+				double sum = 0.0, sum2 = 0.0;
+				int n = 0;
+				for (int y = 8; y < h - 8; ++y)
+					for (int x = 8; x < w - 8; ++x)
+					{
+						const double v = p.At(x, y);
+						sum += v;
+						sum2 += v * v;
+						++n;
+					}
+				const double mean = sum / n;
+				return sum2 / n - mean * mean;
+			};
+
+			const double varIn = interiorVariance(prev);
+			const double varNear = interiorVariance(outNearest);
+			const double varBilin = interiorVariance(outBilinear);
+			const double ratioNear = varNear / varIn;
+			const double ratioBilin = varBilin / varIn;
+
+			Assert::IsTrue(ratioNear >= 0.98 && ratioNear <= 1.02,
+				(L"S5-M1: default grainGuardNearest=true must preserve grain variance on half-pel warp, got ratio=" +
+					std::to_wstring(ratioNear)).c_str());
+			Assert::IsTrue(ratioBilin < 0.65,
+				(L"S5-M1 negative control: grainGuardNearest=false bilinear half-pel warp must attenuate grain variance < 0.65, got ratio=" +
+					std::to_wstring(ratioBilin)).c_str());
+		}
+
+		// S5-M1 part 1: Compile and execute ResidualCameraAlign::GlslText(true) via pl_shader_custom on D3D11 WARP
+		// against ResidualCameraAlign::PrevPixelExact on a non-symmetric translation + zoom + shear homography
+		// (verifying both GLSL compilation and InvHomography::h[9] -> pl_var_mat3("rca_inv_h") convention parity).
+		BEGIN_TEST_METHOD_ATTRIBUTE(GlslTextCompilesOnWarpAndMatchesPrevPixelExactOnNonSymmetricHomography)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GlslTextCompilesOnWarpAndMatchesPrevPixelExactOnNonSymmetricHomography)
+		{
+#if defined(_WIN64)
+			pl_log_params lp{};
+			lp.log_level = PL_LOG_NONE;
+			pl_log log = pl_log_create(PL_API_VER, &lp);
+			pl_d3d11_params d3dParams = pl_d3d11_default_params;
+			d3dParams.allow_software = true;
+			d3dParams.force_software = true;
+			pl_d3d11 d3d = pl_d3d11_create(log, &d3dParams);
+			Assert::IsNotNull(d3d, L"Could not create D3D11 WARP device");
+			pl_gpu gpu = d3d->gpu;
+			pl_dispatch dispatch = pl_dispatch_create(log, gpu);
+			Assert::IsNotNull(dispatch);
+
+			const int w = 64, h = 48;
+			CameraModel::CameraMotion rec;
+			rec.seq = 21;
+			rec.valid = true;
+			rec.reason = CameraModel::Reason::Ok;
+			rec.confidence = 0.98;
+			rec.picture = { 0, 0, w, h };
+			rec.params.type = CameraModel::ModelType::Affine;
+			// Non-symmetric affine/homography: zoom 1.12, shear +0.08/-0.05, translation (+3.5, -2.25) px!
+			rec.params.h[0] = 1.12;  rec.params.h[1] = 0.08;  rec.params.h[2] = 3.50;
+			rec.params.h[3] = -0.05; rec.params.h[4] = 1.07;  rec.params.h[5] = -2.25;
+			rec.params.h[6] = 0.001; rec.params.h[7] = -0.0005; rec.params.h[8] = 1.0;
+
+			const ResidualCameraAlign::InvHomography inv = ResidualCameraAlign::InvertModel(rec.params);
+			Assert::IsTrue(inv.valid, L"non-symmetric homography must invert cleanly");
+
+			float invMat3[9]{};
+			for (int i = 0; i < 9; ++i)
+				invMat3[i] = static_cast<float>(inv.h[i]);
+			const float picCentre[2] = { static_cast<float>(rec.picture.CentreX()), static_cast<float>(rec.picture.CentreY()) };
+			const float camWeight = 0.75f;
+
+			const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmt32);
+			pl_tex_params tp{};
+			tp.w = w; tp.h = h; tp.format = fmt32; tp.renderable = true; tp.host_readable = true;
+			pl_tex target = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(target);
+
+			const std::string header = ResidualCameraAlign::GlslText(true);
+			const pl_shader_var vars[3] = {
+				{ pl_var_vec2("u_pic_centre"), picCentre, true },
+				{ pl_var_float("u_cam_weight"), &camWeight, true },
+				{ pl_var_mat3("u_inv_h"), invMat3, true },
+			};
+			pl_custom_shader cs{};
+			cs.description = "ResidualCameraAlign::GlslText(true) WARP parity";
+			cs.header = header.c_str();
+			cs.variables = vars;
+			cs.num_variables = 3;
+			cs.input = PL_SHADER_SIG_NONE;
+			cs.output = PL_SHADER_SIG_COLOR;
+			cs.body = R"GLSL(
+				vec2 p = gl_FragCoord.xy;
+				vec2 meas = p - vec2(1.0, -0.5);
+				bool is_cam = !(p.x < 16.0 && p.y < 16.0);
+				bool used_cam = false;
+				vec2 out_prev = rca_prev_pixel(p, u_pic_centre, meas, is_cam, u_cam_weight, u_inv_h, used_cam);
+				color = vec4(out_prev.x, out_prev.y, used_cam ? 1.0 : 0.0, 1.0);
+			)GLSL";
+
+			pl_shader sh = pl_dispatch_begin(dispatch);
+			const bool compiled = pl_shader_custom(sh, &cs);
+			pl_dispatch_params dpOut{};
+			dpOut.shader = &sh;
+			dpOut.target = target;
+			const bool dispatched = compiled && pl_dispatch_finish(dispatch, &dpOut);
+			pl_gpu_finish(gpu);
+
+			std::vector<float> rgba(static_cast<size_t>(w) * h * 4u, 0.0f);
+			if (dispatched)
+			{
+				pl_tex_transfer_params dl{};
+				dl.tex = target;
+				dl.ptr = rgba.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+			}
+
+			pl_tex_destroy(gpu, &target);
+			pl_dispatch_destroy(&dispatch);
+			pl_d3d11_destroy(&d3d);
+			pl_log_destroy(&log);
+
+			Assert::IsTrue(compiled && dispatched, L"ResidualCameraAlign::GlslText(true) failed to compile or dispatch on WARP");
+
+			// 1. Non-camera block negative control (top-left 16x16 where is_cam == false): returns measured_prev untouched:
+			{
+				const int x = 4, y = 4;
+				const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+				Assert::AreEqual(0.0f, rgba[idx + 2], 1e-6f, L"is_camera_block=false must set used_camera=false");
+				Assert::AreEqual(static_cast<float>(x + 0.5 - 1.0), rgba[idx + 0], 1e-4f);
+				Assert::AreEqual(static_cast<float>(y + 0.5 + 0.5), rgba[idx + 1], 1e-4f);
+			}
+
+			// 2. Camera blocks: GPU rca_prev_pixel MUST match CPU PrevPixelExact + mix(measured, camPrev, camWeight) within 1e-3 px!
+			double maxCoordErr = 0.0;
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					if (x < 16 && y < 16) continue;
+					const double fx = x + 0.5, fy = y + 0.5;
+					const double measX = fx - 1.0, measY = fy + 0.5;
+					double camX = measX, camY = measY;
+					Assert::IsTrue(ResidualCameraAlign::PrevPixelExact(inv, rec.picture, fx, fy, camX, camY));
+					const double expX = (1.0 - camWeight) * measX + camWeight * camX;
+					const double expY = (1.0 - camWeight) * measY + camWeight * camY;
+					const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+					Assert::AreEqual(1.0f, rgba[idx + 2], 1e-5f, L"camera block must set used_camera=true");
+					maxCoordErr = (std::max)(maxCoordErr, std::fabs(static_cast<double>(rgba[idx + 0]) - expX));
+					maxCoordErr = (std::max)(maxCoordErr, std::fabs(static_cast<double>(rgba[idx + 1]) - expY));
+				}
+			}
+			Assert::IsTrue(maxCoordErr < 1e-3,
+				(L"S5-M1: GlslText(true) rca_prev_pixel diverged from CPU PrevPixelExact on non-symmetric homography (row-vs-column-major mat3 bug!): maxCoordErr=" +
+					std::to_wstring(maxCoordErr)).c_str());
+#endif
 		}
 	};
 }

@@ -16,6 +16,7 @@
 
 #include <ConfigFile.h>
 #include <DisplayMode.h>
+#include <DolbyVisionTunnelSourceState.h>
 #include <HDRData.h>
 #include <IRenderer.h>
 #include <ITimingClock.h>
@@ -24,10 +25,13 @@
 #include <UnifiedProfileRuntime.h>
 #include <VideoFrame.h>
 #include <VideoState.h>
+#include <dv_loopback/DvCaptureContainer.h>
+#include <dv_loopback/DvTunnelPacker.h>
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
@@ -150,10 +154,14 @@ namespace
 				}
 			}
 			SetBothEnv(m_name.c_str(), &nextValue);
+			if (m_name == "VP_DEBUG_COMPUTE_ONCE")
+				ComputeOnce::RefreshFromEnvironment();
 		}
 		~ScopedEnvVar()
 		{
 			SetBothEnv(m_name.c_str(), m_hadPrev ? &m_prev : nullptr);
+			if (m_name == "VP_DEBUG_COMPUTE_ONCE")
+				ComputeOnce::RefreshFromEnvironment();
 		}
 		ScopedEnvVar(const ScopedEnvVar&) = delete;
 		ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
@@ -294,28 +302,25 @@ namespace
 
 		double QueryLocalVramMiB() const
 		{
-			if (!m_adapter3)
-				return 0.0;
+			Assert::IsNotNull(m_adapter3.p, L"NvidiaAdapterMonitor::QueryLocalVramMiB called before Initialize");
 			DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-			if (FAILED(m_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
-				return 0.0;
-			return static_cast<double>(info.CurrentUsage) / (1024.0 * 1024.0);
+			const HRESULT hr = m_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+			Assert::IsTrue(SUCCEEDED(hr), L"IDXGIAdapter3::QueryVideoMemoryInfo failed");
+			const double mib = static_cast<double>(info.CurrentUsage) / (1024.0 * 1024.0);
+			Assert::IsTrue(mib > 0.0, L"IDXGIAdapter3::QueryVideoMemoryInfo reported 0.0 MiB local VRAM usage");
+			return mib;
 		}
 
 		static void QueryProcessRamMiB(double& workingSetMiB, double& privateMiB)
 		{
 			PROCESS_MEMORY_COUNTERS_EX pmc{};
 			pmc.cb = sizeof(pmc);
-			if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
-			{
-				workingSetMiB = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
-				privateMiB = static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
-			}
-			else
-			{
-				workingSetMiB = 0.0;
-				privateMiB = 0.0;
-			}
+			const BOOL ok = GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+			Assert::IsTrue(ok != FALSE, L"GetProcessMemoryInfo failed");
+			workingSetMiB = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+			privateMiB = static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
+			Assert::IsTrue(workingSetMiB > 0.0 && privateMiB > 0.0,
+				L"GetProcessMemoryInfo reported 0.0 MiB process memory");
 		}
 
 		const std::string& Name() const { return m_name; }
@@ -360,7 +365,7 @@ namespace
 		return s;
 	}
 
-	// ---- Captured Output Verification (Exact 10-bit Codes + Hash + NaN/Inf Check) ----
+	// ---- Captured Output Verification (Exact 10-bit Codes + Dynamic Range + Hash Check) ----
 	struct CaptureVerification
 	{
 		bool valid = false;
@@ -370,7 +375,7 @@ namespace
 		int minCode = 1023;
 		int maxCode = 0;
 		double meanCode = 0.0;
-		size_t outOfRangePixels = 0;
+		double stdDevCode = 0.0;
 	};
 
 	std::string ReadSidecarSha256(const std::string& jsonPath)
@@ -419,22 +424,100 @@ namespace
 		v.width = static_cast<int>(uw);
 		v.height = static_cast<int>(uh);
 		double sum = 0.0;
+		double sumSq = 0.0;
 		const size_t pixelCount = static_cast<size_t>(uw) * uh;
+		const double sampleCount = static_cast<double>(pixelCount * 3);
 		for (size_t i = 0; i < pixelCount; ++i)
 		{
 			for (size_t c = 0; c < 3; ++c)
 			{
 				const int code = static_cast<int>(samples[i * channels + c] >> 6);
-				if (code < 0 || code > 1023)
-					++v.outOfRangePixels;
 				if (code < v.minCode) v.minCode = code;
 				if (code > v.maxCode) v.maxCode = code;
-				sum += static_cast<double>(code);
+				const double cd = static_cast<double>(code);
+				sum += cd;
+				sumSq += cd * cd;
 			}
 		}
-		v.meanCode = sum / static_cast<double>(pixelCount * 3);
-		v.valid = !v.sha256.empty() && v.outOfRangePixels == 0 && std::isfinite(v.meanCode) && v.maxCode > 0;
+		v.meanCode = sum / sampleCount;
+		const double variance = (std::max)(0.0, (sumSq / sampleCount) - (v.meanCode * v.meanCode));
+		v.stdDevCode = std::sqrt(variance);
+		// Require genuine spatial dynamic range (rejects flat black=64, uniform flat grey, or single-pixel spikes).
+		v.valid = (v.sha256.size() == 64) && (v.maxCode > v.minCode) &&
+			((v.maxCode - v.minCode) >= 16) && (v.stdDevCode > 1.0);
 		return v;
+	}
+
+	// Builds valid HDMI RGB8-in-R210 Dolby Vision tunnel frames with varying IPT picture content and
+	// dynamic RPU L1 + L2 trim metadata (authored 100-nit target PQ=2081) so both DV trims and CAM16
+	// appearance genuinely compile and execute on real tunnel metadata.
+	void BuildDvTunnelR210Frames(int width, int height, int frameCount, std::vector<std::vector<BYTE>>& out)
+	{
+		out.clear();
+		out.reserve(static_cast<size_t>(frameCount));
+		DvLoopback::ContainerOptions container{};
+		container.rowBytes = static_cast<uint32_t>(((width + 63) / 64) * 256);
+		for (int f = 0; f < frameCount; ++f)
+		{
+			DvLoopback::IptPicture pic;
+			pic.Resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+			const uint32_t shiftX = static_cast<uint32_t>(f * 24);
+			for (int y = 0; y < height; ++y)
+			{
+				for (int x = 0; x < width; ++x)
+				{
+					const size_t p = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+					const uint32_t sx = (static_cast<uint32_t>(x) + shiftX) % static_cast<uint32_t>(width);
+					pic.i[p] = static_cast<uint16_t>(256u + (sx * 2800u) / static_cast<uint32_t>(width) +
+						static_cast<uint32_t>((y * 5 + f * 17) & 255));
+				}
+				for (int hx = 0; hx < width / 2; ++hx)
+				{
+					const size_t cpIdx = static_cast<size_t>(y) * static_cast<size_t>(width / 2) + static_cast<size_t>(hx);
+					pic.ct[cpIdx] = static_cast<uint16_t>(2048 + (((hx + f * 3) & 63) - 32) * 3);
+					pic.cp[cpIdx] = static_cast<uint16_t>(2048 + (((y / 4 + f * 5) & 63) - 32) * 3);
+				}
+			}
+			DvLoopback::DmFields dm = DvLoopback::DmFields::Ipt();
+			dm.sourceMinPq = 62;
+			dm.sourceMaxPq = 3696;
+			const uint16_t maxPq = static_cast<uint16_t>(2800 + (f % 6) * 120);
+			const uint16_t avgPq = static_cast<uint16_t>(900 + (f % 6) * 60);
+			const uint16_t slope = static_cast<uint16_t>(2160 + (f % 5) * 32);
+			const uint16_t offset = static_cast<uint16_t>(2000 + (f % 4) * 16);
+			const uint16_t satGain = static_cast<uint16_t>(2120 + (f % 4) * 24);
+			dm.ext.push_back(DvLoopback::Ext::L1(62, maxPq, avgPq));
+			dm.ext.push_back(DvLoopback::Ext::L2(2081, slope, offset, 2048, 2048, satGain, 0));
+			dm.ext.push_back(DvLoopback::Ext::L6(1000, 1, 1000, 250));
+			DvLoopback::PacketHeader header{};
+			header.currentId = header.affectedId = static_cast<uint8_t>(1 + (f % 4));
+			std::vector<uint8_t> rgb8;
+			Assert::IsTrue(DvLoopback::BuildTunnelRgb8(pic, dm, header, rgb8),
+				L"BuildDvTunnelR210Frames: BuildTunnelRgb8 failed");
+			std::vector<BYTE> r210;
+			DvLoopback::WrapRgb8(rgb8, static_cast<uint32_t>(width), static_cast<uint32_t>(height), container, r210);
+			out.push_back(std::move(r210));
+		}
+	}
+
+	void ApplyConfigLiveOrAssert(IVideoRenderer& renderer, const std::string& cfgFilePath,
+		bool& outRestart, bool& outLive, const std::string& context)
+	{
+		ConfigFile nextCfg;
+		Assert::IsTrue(nextCfg.Load(cfgFilePath),
+			WideOf(context + ": ConfigFile::Load failed on " + cfgFilePath).c_str());
+		std::string err;
+		UnifiedProfileRuntime::Runtime rt;
+		Assert::IsTrue(rt.Initialize(nextCfg, {}, err),
+			WideOf(context + ": UnifiedProfileRuntime::Initialize failed: " + err).c_str());
+		const auto snap = rt.GetSnapshot();
+		Assert::IsTrue(snap != nullptr, WideOf(context + ": GetSnapshot returned null").c_str());
+		CString active;
+		outRestart = false;
+		outLive = false;
+		Assert::IsTrue(renderer.ApplyApplicationState(*snap, active, outRestart, outLive),
+			WideOf(context + ": ApplyApplicationState returned false (" +
+				std::string(CStringA(active).GetString()) + ")").c_str());
 	}
 
 	// ---- Real-Clip Format Packing Helpers ----
@@ -649,6 +732,7 @@ namespace
 		IVideoRenderer* renderer = nullptr;
 		IVideoRenderer* extension = nullptr;
 		HWND hwnd = nullptr;
+		bool ownsHwnd = true;
 		bool started = false;
 		SoakCallback callback;
 		SoakClock clock;
@@ -667,16 +751,17 @@ namespace
 				extension = nullptr;
 				started = false;
 			}
-			if (hwnd)
+			if (hwnd && ownsHwnd)
 			{
 				DestroyWindow(hwnd);
-				hwnd = nullptr;
 			}
+			hwnd = nullptr;
+			ownsHwnd = true;
 			// Keep DLL loaded by OS (same pattern as RendererCaptureHarnessTests)
 		}
 
 		bool Open(const std::string& configPath, int windowWidth, int windowHeight, size_t queueCapacity,
-			const std::string& customDllPath = std::string())
+			const std::string& customDllPath = std::string(), HWND externalHwnd = nullptr, bool keepExternalHwnd = false)
 		{
 			{
 				std::lock_guard<std::mutex> guard(g_soakLogMutex);
@@ -694,17 +779,26 @@ namespace
 			std::string attachReason;
 			const bool attached = Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason);
 
-			WNDCLASSA wc{};
-			wc.lpfnWndProc = DefWindowProcA;
-			wc.hInstance = GetModuleHandleA(nullptr);
-			wc.lpszClassName = "VpVirtualHdmiSoakWindow";
-			RegisterClassA(&wc);
-			hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-				"VP Virtual HDMI Soak", WS_POPUP, -4000, -4000, windowWidth, windowHeight,
-				nullptr, nullptr, wc.hInstance, nullptr);
-			if (!hwnd)
-				return false;
-			ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+			if (externalHwnd != nullptr)
+			{
+				hwnd = externalHwnd;
+				ownsHwnd = !keepExternalHwnd;
+			}
+			else
+			{
+				WNDCLASSA wc{};
+				wc.lpfnWndProc = DefWindowProcA;
+				wc.hInstance = GetModuleHandleA(nullptr);
+				wc.lpszClassName = "VpVirtualHdmiSoakWindow";
+				RegisterClassA(&wc);
+				hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
+					"VP Virtual HDMI Soak", WS_POPUP, -4000, -4000, windowWidth, windowHeight,
+					nullptr, nullptr, wc.hInstance, nullptr);
+				if (!hwnd)
+					return false;
+				ownsHwnd = true;
+				ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+			}
 
 			renderer = createFn(&callback, 1, hwnd, &clock, true, queueCapacity,
 				VideoConversionOverride::VIDEOCONVERSION_NONE, configPath.c_str(), &SoakCaptureLog);
@@ -716,14 +810,19 @@ namespace
 	};
 
 	VideoStateComPtr MakeVideoState(int width, int height, VideoFrameEncoding encoding,
-		int rateNum, int rateDen, bool pqHdr = false, double maxCll = 1000.0, double maxFall = 250.0)
+		int rateNum, int rateDen, bool pqHdr = false, double maxCll = 1000.0, double maxFall = 250.0,
+		bool dolbyVisionTunnel = false)
 	{
 		VideoStateComPtr state = new VideoState();
 		state->valid = true;
 		state->displayMode = std::make_shared<DisplayMode>(width, height, false, rateNum, rateDen);
 		state->videoFrameEncoding = encoding;
-		state->dolbyVisionTunnel = false;
-		if (pqHdr)
+		state->dolbyVisionTunnel = dolbyVisionTunnel;
+		if (dolbyVisionTunnel)
+		{
+			ApplyDolbyVisionTunnelSourceState(*state);
+		}
+		else if (pqHdr)
 		{
 			state->eotf = EOTF::PQ;
 			state->colorspace = ColorSpace::BT_2020;
@@ -893,6 +992,7 @@ namespace
 	{
 		std::string name;
 		std::string configText;
+		std::string capturePath = "gpu";
 		int width = 1920;
 		int height = 1080;
 		int windowWidth = 1280;
@@ -904,15 +1004,18 @@ namespace
 		int totalFrames = 20;
 		int warmupFrames = 5;
 		bool pqHdr = false;
+		bool dolbyVisionTunnel = false;
 		bool subtitleRelocation = false;
 		bool applySnapshotBeforeBuild = false;
 		bool plainConfig = false;
 		bool allowOccludedOffscreen = false; // opt-in for isolated desktop where DXGI Present returns OCCLUDED while GPU renders & captures normally
 		std::string customDllPath;
+		HWND reuseHwnd = nullptr;
+		bool keepHwndOnClose = false;
 		std::vector<int> captureAtFrames;
 		int memorySampleStride = 0; // >0: record VRAM + RAM every N frames after warmup
 		std::function<FrameAction(int frameIdx, IVideoRenderer& renderer, IVideoRenderer* ext, std::vector<BYTE>& slotBuf)> onFrame;
-		std::function<void(IVideoRenderer& renderer, VideoStateComPtr& state)> afterLastFrame;
+		std::function<void(IVideoRenderer& renderer, IVideoRenderer* ext, VideoStateComPtr& state)> afterLastFrame;
 	};
 
 	std::string LogTail(const std::vector<std::string>& log, size_t maxLines = 25)
@@ -934,19 +1037,20 @@ namespace
 				cfg << "[general]\npersist_profile_selection: false\n" << opt.configText;
 			else
 				cfg << "[general]\npersist_profile_selection: false\n"
-					<< "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
+					<< "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: " << opt.capturePath << "\n"
 					<< opt.configText;
 		}
 
 		SoakRendererHandle handle;
-		if (!handle.Open(configPath, opt.windowWidth, opt.windowHeight, 8, opt.customDllPath))
+		if (!handle.Open(configPath, opt.windowWidth, opt.windowHeight, 8, opt.customDllPath, opt.reuseHwnd, opt.keepHwndOnClose))
 		{
 			res.errorDetail = "failed to open renderer DLL/window for " + opt.name;
 			return res;
 		}
 		res.created = true;
 
-		VideoStateComPtr state = MakeVideoState(opt.width, opt.height, opt.encoding, opt.rateNum, opt.rateDen, opt.pqHdr);
+		VideoStateComPtr state = MakeVideoState(opt.width, opt.height, opt.encoding, opt.rateNum, opt.rateDen,
+			opt.pqHdr, 1000.0, 250.0, opt.dolbyVisionTunnel);
 		Assert::IsTrue(handle.renderer->OnVideoState(state),
 			WideOf(opt.name + ": initial OnVideoState rejected").c_str());
 
@@ -957,17 +1061,8 @@ namespace
 				LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
 				~LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
 			} latchReset;
-			ConfigFile profileCfg;
-			std::string err;
-			UnifiedProfileRuntime::Runtime rt;
-			if (profileCfg.Load(configPath) && rt.Initialize(profileCfg, {}, err))
-			{
-				const auto snap = rt.GetSnapshot();
-				CString activeState;
-				bool restart = false, live = false;
-				if (snap)
-					handle.renderer->ApplyApplicationState(*snap, activeState, restart, live);
-			}
+			bool restart = false, live = false;
+			ApplyConfigLiveOrAssert(*handle.renderer, configPath, restart, live, opt.name + " pre-Build snapshot");
 		}
 
 		handle.renderer->Build();
@@ -1139,19 +1234,22 @@ namespace
 			std::this_thread::sleep_until(loopStart + period * (f + 1));
 		}
 
-		// Ensure at least one capture completes if requested (wait up to 10 s while nudging if still picture)
-		if (capturesRequested > 0)
+		// Ensure every requested capture completes (wait up to 10 s while nudging if still picture)
+		if (!opt.captureAtFrames.empty())
 		{
+			const size_t wantedCaptures = opt.captureAtFrames.size();
+			Assert::AreEqual(wantedCaptures, capturesRequested,
+				WideOf(opt.name + ": failed to accept all requested rendered-output captures").c_str());
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 			int extraNudge = 0;
-			while (CountCompletedCapturesInLog() < capturesRequested && std::chrono::steady_clock::now() < deadline)
+			while (CountCompletedCapturesInLog() < wantedCaptures && std::chrono::steady_clock::now() < deadline)
 			{
 				PumpWindowMessages();
-				if (!framePool.empty() && extraNudge < 20)
+				if (!framePool.empty() && extraNudge < 30)
 				{
 					++seq;
 					const size_t slot = static_cast<size_t>(opt.totalFrames + extraNudge) % ringCount;
-					const std::vector<BYTE>& src = framePool[0];
+					const std::vector<BYTE>& src = framePool[static_cast<size_t>(extraNudge) % framePool.size()];
 					std::memcpy(ring[slot].data(), src.data(), (std::min)(src.size(), ring[slot].size()));
 					const timingclocktime_t stamp = handle.clock.TimingClockNow();
 					VideoFrame vf(ring[slot].data(), seq, stamp, &buffers[slot], stamp);
@@ -1170,7 +1268,7 @@ namespace
 		}
 
 		if (opt.afterLastFrame)
-			opt.afterLastFrame(*handle.renderer, state);
+			opt.afterLastFrame(*handle.renderer, handle.extension, state);
 
 		res.presented = handle.renderer->HasPresentedLiveFrame();
 		res.restarts = handle.callback.restarts.load();
@@ -1228,16 +1326,20 @@ namespace VideoProcessorTest
 				manifest.error.empty() ? "real clip library manifest unavailable" : manifest.error))
 				return;
 
-			// Pick a real clip from the manifest (prefer long 24p cinema clip so 200+ unique frames decode cleanly)
+			// Pick a real clip from the manifest (require >= 260 unique frames so Phase 5 decodes 20+ warmup + >= 200 measured unique frames without EOF repeat)
 			const RealClip::Clip* clip = nullptr;
-			const char* const preferredIds[] = { "tos_24p_3min", "tos_23976p_3min", "tos_1920x800_24p" };
+			const char* const preferredIds[] = { "tos_24p_3min", "tos_23976p_3min", "cosmos_23976p_3min", "tos_1920x800_24p" };
 			for (size_t i = 0; i < sizeof(preferredIds) / sizeof(preferredIds[0]) && !clip; ++i)
-				clip = manifest.Find(preferredIds[i]);
+			{
+				const RealClip::Clip* cand = manifest.Find(preferredIds[i]);
+				if (cand && cand->frames >= 260)
+					clip = cand;
+			}
 			if (!clip)
 			{
 				for (size_t i = 0; i < manifest.clips.size(); ++i)
 				{
-					if (manifest.clips[i].frames >= 120 && manifest.clips[i].width >= 1280)
+					if (manifest.clips[i].frames >= 260 && manifest.clips[i].width >= 1280)
 					{
 						clip = &manifest.clips[i];
 						break;
@@ -1290,7 +1392,9 @@ namespace VideoProcessorTest
 				Logger::WriteMessage(("  [FAIL] " + msg + "\n").c_str());
 			};
 
-			auto verifyAdapterAndWatchdogs = [&](const std::string& phaseLabel, const SoakLegResult& leg, bool checkGpuAttribution) {
+			auto verifyAdapterAndWatchdogs = [&](const std::string& phaseLabel, const SoakLegResult& leg,
+				size_t expectedCaptures, bool expectMovingDistinctHashes, bool checkGpuAttribution,
+				bool checkWarmShaderCache = false) {
 				Assert::IsTrue(leg.created, WideOf(phaseLabel + ": renderer creation failed: " + leg.errorDetail).c_str());
 				Assert::IsTrue(leg.presented, WideOf(phaseLabel + ": renderer never presented a live frame\n" + LogTail(leg.log)).c_str());
 				Assert::IsFalse(leg.adapterName.empty(), WideOf(phaseLabel + ": bound DXGI adapter was not logged\n" + LogTail(leg.log)).c_str());
@@ -1307,17 +1411,39 @@ namespace VideoProcessorTest
 				if (leg.logErrorsOrNans != 0)
 					recordFailure(phaseLabel + ": fatal GPU/NaN error logged: " + leg.errorDetail);
 
-				if (checkGpuAttribution && leg.gpuPasses >= 0)
+				if (checkGpuAttribution)
 				{
-					totalGpuPasses += leg.gpuPasses;
-					totalGpuUnattributed += (std::max)(0LL, leg.gpuUnattributed);
-					if (leg.gpuPasses <= 0)
-						recordFailure(phaseLabel + ": GpuAttribution saw 0 passes");
-					if (leg.gpuUnattributed != 0)
-						recordFailure(phaseLabel + ": GpuAttribution unattributed=" + std::to_string(leg.gpuUnattributed) +
-							" (" + leg.gpuUnattributedDetail + ")");
+					if (leg.gpuPasses < 0)
+					{
+						recordFailure(phaseLabel + ": missing 'Compute-once summary ' in renderer log (VP_DEBUG_COMPUTE_ONCE inactive)");
+					}
+					else
+					{
+						totalGpuPasses += leg.gpuPasses;
+						totalGpuUnattributed += (std::max)(0LL, leg.gpuUnattributed);
+						if (leg.gpuPasses <= 0)
+							recordFailure(phaseLabel + ": GpuAttribution saw 0 passes");
+						if (leg.gpuUnattributed != 0)
+							recordFailure(phaseLabel + ": GpuAttribution unattributed=" + std::to_string(leg.gpuUnattributed) +
+								" (" + leg.gpuUnattributedDetail + ")");
+					}
 				}
 
+				if (checkWarmShaderCache)
+				{
+					if (leg.postWarmupShaderCompiles != 0)
+						recordFailure(phaseLabel + ": post-warmup shader compiles=" + std::to_string(leg.postWarmupShaderCompiles));
+					if (leg.shaderCacheLoadedObjects <= 0 || leg.shaderCacheSavedObjects != leg.shaderCacheLoadedObjects)
+						recordFailure(phaseLabel + ": warm shader cache object count changed (loaded=" +
+							std::to_string(leg.shaderCacheLoadedObjects) + ", saved=" +
+							std::to_string(leg.shaderCacheSavedObjects) + ")");
+				}
+
+				Assert::AreEqual(expectedCaptures, leg.captureJsons.size(),
+					WideOf(phaseLabel + ": expected " + std::to_string(expectedCaptures) +
+						" captures, got " + std::to_string(leg.captureJsons.size())).c_str());
+
+				std::string prevHash;
 				for (size_t i = 0; i < leg.captureJsons.size(); ++i)
 				{
 					const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[i]);
@@ -1325,8 +1451,16 @@ namespace VideoProcessorTest
 					if (!cv.valid)
 					{
 						++totalNanOrCorruptFrames;
-						recordFailure(phaseLabel + ": captured frame invalid/NaN/dead-black (" + leg.captureJsons[i] + ")");
+						recordFailure(phaseLabel + ": captured frame invalid/flat/dead-black (" + leg.captureJsons[i] +
+							" min=" + std::to_string(cv.minCode) + " max=" + std::to_string(cv.maxCode) +
+							" std=" + std::to_string(cv.stdDevCode) + ")");
 					}
+					if (expectMovingDistinctHashes && i > 0 && !prevHash.empty() && cv.sha256 == prevHash)
+					{
+						recordFailure(phaseLabel + ": frozen output detected across moving frames (duplicate sha256=" +
+							cv.sha256.substr(0, 16) + ")");
+					}
+					prevHash = cv.sha256;
 				}
 			};
 
@@ -1381,15 +1515,14 @@ namespace VideoProcessorTest
 					opt.captureAtFrames = { fl.frames - 3 };
 					if (fl.testRefuse)
 					{
-						opt.afterLastFrame = [&](IVideoRenderer& r, VideoStateComPtr&) {
+						opt.afterLastFrame = [&](IVideoRenderer& r, IVideoRenderer*, VideoStateComPtr&) {
 							VideoStateComPtr nextFmt = MakeVideoState(1920, 1080, VideoFrameEncoding::P210, 24000, 1001, false);
 							liveFormatSwitchRejected = !r.OnVideoState(nextFmt);
 						};
 					}
 
 					const SoakLegResult leg = RunSoakLeg(opt, pool, nvMon, cfgPath);
-					verifyAdapterAndWatchdogs(fl.tag, leg, true);
-					Assert::IsFalse(leg.captureJsons.empty(), WideOf(std::string(fl.tag) + ": capture missing").c_str());
+					verifyAdapterAndWatchdogs(fl.tag, leg, 1u, false, true, false);
 					phase1GpuMs.insert(phase1GpuMs.end(), leg.gpuMs.begin(), leg.gpuMs.end());
 					phase1CpuMs.insert(phase1CpuMs.end(), leg.cpuRenderMs.begin(), leg.cpuRenderMs.end());
 				}
@@ -1424,7 +1557,7 @@ namespace VideoProcessorTest
 				opt.framePeriodMs = 17;
 				opt.totalFrames = 80;
 				opt.warmupFrames = 6;
-				opt.captureAtFrames = { 74 };
+				opt.captureAtFrames = { 20, 74 };
 
 				const size_t poolN = clipP210.size();
 				opt.onFrame = [&, poolN](int f, IVideoRenderer&, IVideoRenderer*, std::vector<BYTE>& slotBuf) -> FrameAction {
@@ -1476,8 +1609,8 @@ namespace VideoProcessorTest
 				};
 
 				const SoakLegResult leg = RunSoakLeg(opt, clipP210, nvMon, cfgPath);
-				verifyAdapterAndWatchdogs("Phase2 Disruptions", leg, true);
-				Assert::IsFalse(leg.captureJsons.empty(), L"Phase 2: capture missing");
+				// Phase 2 runs the identical 1080p P210 kFullVpvStages already warmed by Phase 1b -> assert 0 warm shader compiles!
+				verifyAdapterAndWatchdogs("Phase2 Disruptions", leg, 2u, true, true, true);
 				phase2Gpu = ComputeStats(leg.gpuMs);
 				phase2Cpu = ComputeStats(leg.cpuRenderMs);
 			}
@@ -1486,8 +1619,9 @@ namespace VideoProcessorTest
 			// PHASE 3 — Bill Geometry & Dynamic Metadata (0 Post-Warmup Shader Recompiles)
 			//   3a (30 frames): Edge blanking ON->OFF, moving subtitle box, anamorphic 1.33x,
 			//                   CinemaScope 2.35:1 active-rect auto crop
-			//   3b (15 warmup + 60 measured dynamic ticks): ticking room-light lux + dynamic
-			//       HDR metadata across appearance/DV/deband shaders -> ASSERT 0 recompiles!
+			//   3b (15 warmup + 60 measured dynamic ticks): real Dolby Vision RGB-tunnel frames
+			//       (R210 + valid RPU L1/L2 trims) + CAM16 Appearance ON in [vprenderer.*] +
+			//       ticking room-light lux & dynamic RPU/HDR metadata -> ASSERT 0 recompiles!
 			// =========================================================================
 			TimingStats phase3Gpu, phase3Cpu;
 			int phase3CacheDelta = 0;
@@ -1496,7 +1630,6 @@ namespace VideoProcessorTest
 			{
 				// --- 3a: Geometry & Subtitle Chaos ---
 				const std::string geomBlankOn =
-					kFullVpvStages +
 					"[vprenderer.viewport]\n"
 					"screen_aspect: 2.35:1\n"
 					"anamorphic_scale: 1.33\n"
@@ -1504,13 +1637,15 @@ namespace VideoProcessorTest
 					"blank_left: 48\n"
 					"blank_top: 24\n"
 					"blank_right: 16\n"
-					"blank_bottom: 16\n";
+					"blank_bottom: 16\n"
+					"[vprenderer.input.soak]\n"
+					"when: $source_rate > 0\n"
+					"capture_path: gpu\n" +
+					kFullVpvStages;
 				const std::string geomBlankOffCfg = shotsFolder.Path() + "\\soak-blank-off.cfg";
 				{
 					std::ofstream offCfg(geomBlankOffCfg, std::ios::trunc);
 					offCfg << "[general]\npersist_profile_selection: false\n"
-						   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
-						   << kFullVpvStages
 						   << "[vprenderer.viewport]\n"
 						   << "screen_aspect: 2.35:1\n"
 						   << "anamorphic_scale: 1.33\n"
@@ -1518,7 +1653,9 @@ namespace VideoProcessorTest
 						   << "blank_left: 0\n"
 						   << "blank_top: 0\n"
 						   << "blank_right: 0\n"
-						   << "blank_bottom: 0\n";
+						   << "blank_bottom: 0\n"
+						   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
+						   << kFullVpvStages;
 				}
 
 				SoakLegOptions opt3a;
@@ -1536,6 +1673,7 @@ namespace VideoProcessorTest
 				opt3a.warmupFrames = 5;
 				opt3a.subtitleRelocation = true;
 				opt3a.applySnapshotBeforeBuild = true;
+				opt3a.plainConfig = true;
 				opt3a.captureAtFrames = { 12, 26 };
 
 				opt3a.onFrame = [&](int f, IVideoRenderer& r, IVideoRenderer*, std::vector<BYTE>& slotBuf) -> FrameAction {
@@ -1547,116 +1685,135 @@ namespace VideoProcessorTest
 					const int boxX = 460 + phase * 80;
 					BurnSubtitleBoxP210(slotBuf, 1920, 1080, boxY, 44, boxX, 760);
 
-					// Live toggle edge blanking OFF mid-phase via ApplyApplicationState
+					// Live toggle edge blanking OFF mid-phase via ApplyApplicationState (checked!)
 					if (f == 15)
 					{
-						ConfigFile nextCfg;
-						std::string err;
-						UnifiedProfileRuntime::Runtime rt;
-						if (nextCfg.Load(geomBlankOffCfg) && rt.Initialize(nextCfg, {}, err))
-						{
-							const auto snap = rt.GetSnapshot();
-							CString active;
-							bool restart = false, live = false;
-							if (snap)
-								r.ApplyApplicationState(*snap, active, restart, live);
-						}
+						bool restart = false, live = false;
+						ApplyConfigLiveOrAssert(r, geomBlankOffCfg, restart, live, "Phase3a blanking OFF");
+						Assert::IsFalse(restart, L"Phase 3a: live edge-blanking toggle must not request renderer restart");
 					}
 					return FrameAction{};
 				};
 
 				const SoakLegResult leg3a = RunSoakLeg(opt3a, clipP210, nvMon, cfgPath);
-				verifyAdapterAndWatchdogs("Phase3a Geometry & Subtitles", leg3a, true);
-				Assert::IsFalse(leg3a.captureJsons.empty(), L"Phase 3a: capture missing");
+				verifyAdapterAndWatchdogs("Phase3a Geometry & Subtitles", leg3a, 2u, true, true, false);
 
-				// --- 3b: Dynamic Metadata Ticks (0 Post-Warmup Shader Recompiles) ---
+				// --- 3b: Dynamic Metadata Ticks on Real DV Tunnel + CAM16 Appearance (0 Post-Warmup Shader Recompiles) ---
+				std::vector<std::vector<BYTE>> dvTunnelFrames;
+				BuildDvTunnelR210Frames(1920, 1080, 12, dvTunnelFrames);
+
+				// Place CAM16 appearance & dv_trims strictly inside [vprenderer.*] BEFORE [vpv]/[vpv.skeleton]!
 				const std::string dynCfg =
-					kFullVpvStages +
+					"dv_tunnel_gpu_unpack: on\n"
+					"dv_trims: on\n"
+					"appearance: on\n"
 					"appearance_room: auto\n"
-					"appearance_strength: 0.7\n"
-					"ambient_adapt_strength: 0.5\n"
-					"dv_trims: on\n";
+					"appearance_strength: 0.70\n"
+					"ambient_adapt_strength: 0.50\n"
+					"appearance_screen_white_nits: 48\n"
+					"[vprenderer.Default]\n"
+					"dv_tunnel_gpu_unpack: on\n"
+					"dv_trims: on\n"
+					"appearance: on\n"
+					"appearance_room: auto\n"
+					"appearance_strength: 0.70\n"
+					"ambient_adapt_strength: 0.50\n"
+					"appearance_screen_white_nits: 48\n" +
+					kFullVpvStages;
 
-				// Pre-warm shader cache once with this exact PQ/BT.2020 + appearance configuration
+				auto logContains = [](const std::vector<std::string>& lines, const char* needle) -> bool {
+					for (size_t i = 0; i < lines.size(); ++i)
+						if (lines[i].find(needle) != std::string::npos)
+							return true;
+					return false;
+				};
+
+				// Pre-warm shader cache once with this exact DV tunnel + DV trims + CAM16 appearance configuration
 				{
 					SoakLegOptions warmOpt;
 					warmOpt.name = "Phase3b Dynamic Warmup";
 					warmOpt.configText = dynCfg;
+					warmOpt.capturePath = "standard";
 					warmOpt.width = 1920;
 					warmOpt.height = 1080;
 					warmOpt.windowWidth = 1920;
 					warmOpt.windowHeight = 1080;
-					warmOpt.encoding = VideoFrameEncoding::P210;
+					warmOpt.encoding = VideoFrameEncoding::R210;
 					warmOpt.rateNum = 24000;
 					warmOpt.rateDen = 1001;
 					warmOpt.framePeriodMs = 18;
 					warmOpt.totalFrames = 15;
 					warmOpt.warmupFrames = 15;
-					warmOpt.pqHdr = true;
+					warmOpt.dolbyVisionTunnel = true;
 					warmOpt.onFrame = [&](int f, IVideoRenderer&, IVideoRenderer* ext, std::vector<BYTE>& slotBuf) -> FrameAction {
-						const std::vector<BYTE>& src = clipP210[static_cast<size_t>(f) % clipP210.size()];
+						const std::vector<BYTE>& src = dvTunnelFrames[static_cast<size_t>(f) % dvTunnelFrames.size()];
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 						VpvCalls::SetAmbientLux(ext, 15.0, true, static_cast<double>(f) * 0.04);
 						return FrameAction{};
 					};
-					const SoakLegResult warmLeg = RunSoakLeg(warmOpt, clipP210, nvMon, cfgPath);
-					verifyAdapterAndWatchdogs("Phase3b Warmup", warmLeg, true);
+					const SoakLegResult warmLeg = RunSoakLeg(warmOpt, dvTunnelFrames, nvMon, cfgPath);
+					verifyAdapterAndWatchdogs("Phase3b Warmup", warmLeg, 0u, false, true, false);
 				}
 
 				// Steady-state 60-frame dynamic metadata tick leg on warm cache:
-				// sweep room light (2..120 lux) + dynamic HDR maxCLL/maxFALL every 3 frames
+				// sweep room light (2..120 lux) + dynamic RPU L1/L2 trim frames every frame/tick
 				SoakLegOptions opt3b;
 				opt3b.name = "Phase3b Dynamic Metadata Ticks";
 				opt3b.configText = dynCfg;
+				opt3b.capturePath = "standard";
 				opt3b.width = 1920;
 				opt3b.height = 1080;
 				opt3b.windowWidth = 1920;
 				opt3b.windowHeight = 1080;
-				opt3b.encoding = VideoFrameEncoding::P210;
+				opt3b.encoding = VideoFrameEncoding::R210;
 				opt3b.rateNum = 24000;
 				opt3b.rateDen = 1001;
 				opt3b.framePeriodMs = 18;
 				opt3b.totalFrames = 60;
 				opt3b.warmupFrames = 4;
-				opt3b.pqHdr = true;
-				opt3b.captureAtFrames = { 54 };
+				opt3b.dolbyVisionTunnel = true;
+				opt3b.captureAtFrames = { 18, 54 };
 
 				static const double kLuxSchedule[] = {
 					2.0, 5.0, 12.0, 22.0, 38.0, 55.0, 80.0, 110.0, 120.0, 95.0,
 					70.0, 48.0, 30.0, 18.0, 9.0, 4.0, 15.0, 42.0, 88.0, 25.0
 				};
-				static const double kCllSchedule[] = {
-					1000.0, 1200.0, 1500.0, 2000.0, 4000.0, 800.0, 600.0, 1000.0, 1800.0, 2500.0
-				};
 
-				opt3b.onFrame = [&](int f, IVideoRenderer& r, IVideoRenderer* ext, std::vector<BYTE>& slotBuf) -> FrameAction {
-					const std::vector<BYTE>& src = clipP210[static_cast<size_t>(f) % clipP210.size()];
+				opt3b.onFrame = [&](int f, IVideoRenderer&, IVideoRenderer* ext, std::vector<BYTE>& slotBuf) -> FrameAction {
+					const std::vector<BYTE>& src = dvTunnelFrames[static_cast<size_t>(f) % dvTunnelFrames.size()];
 					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 					if (f >= 4 && (f % 3 == 0))
 					{
 						const size_t tickIdx = static_cast<size_t>((f - 4) / 3);
 						const double lux = kLuxSchedule[tickIdx % (sizeof(kLuxSchedule) / sizeof(kLuxSchedule[0]))];
 						VpvCalls::SetAmbientLux(ext, lux, true, static_cast<double>(f) * 0.042);
-
-						const double maxCll = kCllSchedule[tickIdx % (sizeof(kCllSchedule) / sizeof(kCllSchedule[0]))];
-						VideoStateComPtr dynState = MakeVideoState(1920, 1080, VideoFrameEncoding::P210, 24000, 1001,
-							true, maxCll, maxCll * 0.25);
-						Assert::IsTrue(r.OnVideoState(dynState),
-							L"Phase 3b: dynamic HDR metadata update must be accepted without restart");
 					}
 					return FrameAction{};
 				};
 
-				const SoakLegResult leg3b = RunSoakLeg(opt3b, clipP210, nvMon, cfgPath);
-				verifyAdapterAndWatchdogs("Phase3b Dynamic Metadata", leg3b, true);
-				Assert::IsFalse(leg3b.captureJsons.empty(), L"Phase 3b: capture missing");
+				const SoakLegResult leg3b = RunSoakLeg(opt3b, dvTunnelFrames, nvMon, cfgPath);
+				verifyAdapterAndWatchdogs("Phase3b Dynamic Metadata", leg3b, 2u, true, true, true);
 				Assert::AreEqual(0, leg3b.restarts, L"Phase 3b: dynamic metadata ticks triggered unexpected restart");
+
+				// Verify B1: both DV tunnel unpack + L2 trims AND CAM16 Appearance genuinely ran without shader-missing fallbacks!
+				Assert::IsTrue(logContains(leg3b.log, "Dolby Vision RGB tunnel: picture unpacked on the GPU") ||
+					logContains(leg3b.log, "CRC-validated r210 RGB8 alignment"),
+					WideOf("Phase 3b: DV tunnel did not lock/unpack\n" + LogTail(leg3b.log)).c_str());
+				Assert::IsTrue(logContains(leg3b.log, "Dolby Vision trims") &&
+					!logContains(leg3b.log, "Dolby Vision trims (non-certified): neutral: no L2/L8 trim"),
+					WideOf("Phase 3b: DV L2 trims did not execute actively\n" + LogTail(leg3b.log)).c_str());
+				Assert::IsTrue(logContains(leg3b.log, "appearance on:"),
+					WideOf("Phase 3b: CAM16 Appearance did not execute actively (fallbacks=" +
+						leg3b.fallbacksStatus + ")\n" + LogTail(leg3b.log)).c_str());
+				Assert::IsTrue(leg3b.fallbacksStatus.find("Colour appearance") == std::string::npos &&
+					leg3b.fallbacksStatus.find("appearance") == std::string::npos &&
+					leg3b.fallbacksStatus.find("DV trims") == std::string::npos,
+					WideOf("Phase 3b: Appearance or DV trims shader fell back: " + leg3b.fallbacksStatus).c_str());
 
 				phase3LoadedObj = leg3b.shaderCacheLoadedObjects;
 				phase3SavedObj = leg3b.shaderCacheSavedObjects;
 				phase3PostWarmupCompiles = leg3b.postWarmupShaderCompiles;
-				if (phase3LoadedObj >= 0 && phase3SavedObj >= 0)
-					phase3CacheDelta = phase3SavedObj - phase3LoadedObj;
+				phase3CacheDelta = phase3SavedObj - phase3LoadedObj;
 
 				Assert::AreEqual(0, phase3PostWarmupCompiles,
 					L"Phase 3b: post-warmup shader compile detected during dynamic metadata ticks");
@@ -1673,111 +1830,223 @@ namespace VideoProcessorTest
 			}
 
 			// =========================================================================
-			// PHASE 4 — Live Pathway Flip-Flop: VP-V -> Original -> VP-V (50 frames)
-			//   ASSERT bit-exact Original == Bill + zero leaked VP-V status lines or VRAM
+			// PHASE 4 — Pathway Flip-Flop on Same Window (Original -> VP-V -> Original)
+			//   Honours ApplyPolicy::RestartRenderer (asserts restart == true on pathway toggle),
+			//   then cleanly reopens IVideoRenderer on the EXACT SAME HWND:
+			//   - Measures VRAM before VP-V, during VP-V, and after returning to Original
+			//   - Verifies VP-V genuinely alters pixels (negative control: vpvActiveHash != origBeforeHash)
+			//   - Verifies Original-pathway idempotence (origAfterHash == origBeforeHash)
+			//     and zero leaked VP-V status lines or fallbacks.
+			//   (Note: external Bill-reference DLL byte-identity is delegated to
+			//    RendererCaptureHarnessTests::OriginalPathwayByteIdenticalToBill.)
 			// =========================================================================
 			TimingStats phase4Gpu, phase4Cpu;
-			std::string refOriginalHash, flippedOriginalHash;
-			bool originalBitExact = false;
-			double vramDuringVpv = 0.0, vramAfterOriginal = 0.0;
+			std::string origBeforeHash, vpvActiveHash, origAfterHash;
+			bool originalIdempotentRecovery = false;
+			double vramBeforeOriginal = 0.0, vramDuringVpv = 0.0, vramAfterOriginal = 0.0;
 			{
 				const std::vector<std::vector<BYTE>> stillFrame = { clipP210[0] };
-				const std::string kOriginalCfg =
+				const std::string p4OrigCfgPath = shotsFolder.Path() + "\\soak-p4-orig.cfg";
+				const std::string p4VpvCfgPath = shotsFolder.Path() + "\\soak-p4-vpv.cfg";
+				const std::string kP4OrigBody =
+					"dithering: off\n"
+					"deband: off\n"
+					"temporal_dither: off\n"
 					"[vprenderer.Default]\n"
 					"dithering: off\n"
 					"deband: off\n"
+					"temporal_dither: off\n"
 					"[vpv]\n"
 					"entrance_gpu_drain: finish\n"
 					"pipeline_original_pathway: on\n";
+				const std::string kP4VpvBody =
+					"deband_vp: on\n"
+					"detail_pulse_stabilise: on\n"
+					"detail_pulse_cap: 1.4\n"
+					"texture_restore: statistical\n"
+					"dithering: off\n"
+					"deband: off\n"
+					"temporal_dither: off\n"
+					"source_geometry_detect: all\n"
+					"[vprenderer.Default]\n"
+					"dithering: off\n"
+					"deband: off\n"
+					"temporal_dither: off\n"
+					"[vpv]\n"
+					"entrance_gpu_drain: finish\n"
+					"resync_event: on\n"
+					"frame_analysis_store: on\n"
+					"pipeline_original_pathway: off\n"
+					"[vpv.skeleton]\n"
+					"analysis_lane: on\n"
+					"skeleton_gpu_gap: after_render\n"
+					"analysis_lane_chunk_us: 4000\n";
+				{
+					std::ofstream fOrig(p4OrigCfgPath, std::ios::trunc);
+					fOrig << "[general]\npersist_profile_selection: false\n"
+						  << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n" << kP4OrigBody;
+					std::ofstream fVpv(p4VpvCfgPath, std::ios::trunc);
+					fVpv << "[general]\npersist_profile_selection: false\n"
+						 << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n" << kP4VpvBody;
+				}
 
-				// Clean reference Original render on frame #0
-				SoakLegOptions refOpt;
-				refOpt.name = "Phase4 Reference Original";
-				refOpt.configText = kOriginalCfg;
-				refOpt.plainConfig = true;
-				refOpt.width = 1920;
-				refOpt.height = 1080;
-				refOpt.windowWidth = 1920;
-				refOpt.windowHeight = 1080;
-				refOpt.encoding = VideoFrameEncoding::P210;
-				refOpt.rateNum = 24000;
-				refOpt.rateDen = 1001;
-				refOpt.framePeriodMs = 18;
-				refOpt.totalFrames = 15;
-				refOpt.warmupFrames = 4;
-				refOpt.captureAtFrames = { 12 };
-				const SoakLegResult refLeg = RunSoakLeg(refOpt, stillFrame, nvMon, cfgPath);
-				verifyAdapterAndWatchdogs("Phase4 Reference Original", refLeg, false);
-				Assert::IsFalse(refLeg.captureJsons.empty(), L"Phase 4 ref Original: capture missing");
-				refOriginalHash = ReadSidecarSha256(refLeg.captureJsons.back());
-				Assert::IsFalse(refOriginalHash.empty(), L"Phase 4 ref Original: SHA256 missing");
+				struct Phase4WindowGuard
+				{
+					HWND hwnd = nullptr;
+					Phase4WindowGuard()
+					{
+						WNDCLASSA wc{};
+						wc.lpfnWndProc = DefWindowProcA;
+						wc.hInstance = GetModuleHandleA(nullptr);
+						wc.lpszClassName = "VpVirtualHdmiPhase4SharedWindow";
+						RegisterClassA(&wc);
+						hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
+							"VP Virtual HDMI Phase 4", WS_POPUP, -4000, -4000, 1920, 1080,
+							nullptr, nullptr, wc.hInstance, nullptr);
+						if (hwnd)
+							ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+					}
+					~Phase4WindowGuard()
+					{
+						if (hwnd)
+							DestroyWindow(hwnd);
+					}
+				} p4Wnd;
+				Assert::IsNotNull(p4Wnd.hwnd, L"Phase 4: failed to create shared offscreen HWND");
 
-				// Step 4a: VP-V Active (20 frames)
-				SoakLegOptions vpvOpt1;
-				vpvOpt1.name = "Phase4a VP-V Active";
-				vpvOpt1.configText = kFullVpvStages;
-				vpvOpt1.width = 1920;
-				vpvOpt1.height = 1080;
-				vpvOpt1.windowWidth = 1920;
-				vpvOpt1.windowHeight = 1080;
-				vpvOpt1.encoding = VideoFrameEncoding::P210;
-				vpvOpt1.rateNum = 24000;
-				vpvOpt1.rateDen = 1001;
-				vpvOpt1.framePeriodMs = 18;
-				vpvOpt1.totalFrames = 20;
-				vpvOpt1.warmupFrames = 4;
-				vpvOpt1.afterLastFrame = [&](IVideoRenderer&, VideoStateComPtr&) {
-					vramDuringVpv = nvMon.QueryLocalVramMiB();
+				// Leg 4a: Original pathway baseline -> ApplyApplicationState(VP-V) asserts restart == true (ApplyPolicy::RestartRenderer)
+				bool p4FlipToVpvRestart = false;
+				SoakLegOptions opt4a;
+				opt4a.name = "Phase4a Original Baseline";
+				opt4a.configText = kP4OrigBody;
+				opt4a.width = 1920;
+				opt4a.height = 1080;
+				opt4a.windowWidth = 1920;
+				opt4a.windowHeight = 1080;
+				opt4a.reuseHwnd = p4Wnd.hwnd;
+				opt4a.keepHwndOnClose = true;
+				opt4a.encoding = VideoFrameEncoding::P210;
+				opt4a.rateNum = 24000;
+				opt4a.rateDen = 1001;
+				opt4a.framePeriodMs = 18;
+				opt4a.totalFrames = 20;
+				opt4a.warmupFrames = 6;
+				opt4a.applySnapshotBeforeBuild = true;
+				opt4a.captureAtFrames = { 14 };
+				opt4a.onFrame = [&](int f, IVideoRenderer&, IVideoRenderer*, std::vector<BYTE>& slotBuf) -> FrameAction {
+					std::memcpy(slotBuf.data(), stillFrame[0].data(), (std::min)(stillFrame[0].size(), slotBuf.size()));
+					if (f == 16)
+						vramBeforeOriginal = nvMon.QueryLocalVramMiB();
+					return FrameAction{};
 				};
-				const SoakLegResult vpvLeg1 = RunSoakLeg(vpvOpt1, clipP210, nvMon, cfgPath);
-				verifyAdapterAndWatchdogs("Phase4a VP-V Active", vpvLeg1, true);
-
-				// Step 4b: Flip VP-V -> Original (15 frames on still frame #0)
-				SoakLegOptions origOpt = refOpt;
-				origOpt.name = "Phase4b Flipped Original";
-				origOpt.afterLastFrame = [&](IVideoRenderer&, VideoStateComPtr&) {
-					vramAfterOriginal = nvMon.QueryLocalVramMiB();
+				opt4a.afterLastFrame = [&](IVideoRenderer& r, IVideoRenderer*, VideoStateComPtr&) {
+					bool live = false;
+					ApplyConfigLiveOrAssert(r, p4VpvCfgPath, p4FlipToVpvRestart, live, "Phase4 flip Original -> VP-V");
+					Assert::IsTrue(p4FlipToVpvRestart,
+						L"Phase 4: toggling pipeline_original_pathway on -> off must honour ApplyPolicy::RestartRenderer (restart == true)");
 				};
-				const SoakLegResult origLeg = RunSoakLeg(origOpt, stillFrame, nvMon, cfgPath);
-				verifyAdapterAndWatchdogs("Phase4b Flipped Original", origLeg, false);
-				Assert::IsFalse(origLeg.captureJsons.empty(), L"Phase 4b Flipped Original: capture missing");
-				flippedOriginalHash = ReadSidecarSha256(origLeg.captureJsons.back());
-				originalBitExact = (!refOriginalHash.empty() && flippedOriginalHash == refOriginalHash);
-				Assert::IsTrue(originalBitExact,
-					WideOf("Phase 4b: Original pathway output after VP-V flip differs (" +
-						flippedOriginalHash + " vs " + refOriginalHash + ")").c_str());
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				const SoakLegResult leg4a = RunSoakLeg(opt4a, stillFrame, nvMon, cfgPath);
+				verifyAdapterAndWatchdogs("Phase4a Original Baseline", leg4a, 1u, false, true, false);
+				Assert::IsTrue(leg4a.restarts >= 1, L"Phase 4a: OnRendererRestartRequired must fire on Original -> VP-V toggle");
 
-				// Assert ZERO leaked VP-V active status lines on Original pathway
-				Assert::IsTrue(origLeg.dejudderStatus.find("active") == std::string::npos &&
-					origLeg.dejudderStatus.find("motion estimated") == std::string::npos,
-					WideOf("Phase 4b: leaked VP-V dejudder status on Original pathway: " + origLeg.dejudderStatus).c_str());
-				Assert::IsTrue(origLeg.sourceStatus.find("re-base") == std::string::npos &&
-					origLeg.sourceStatus.find("active") == std::string::npos,
-					WideOf("Phase 4b: leaked VP-V source-resolution status on Original pathway: " + origLeg.sourceStatus).c_str());
-				Assert::IsTrue(origLeg.ledStatus.find("active") == std::string::npos,
-					WideOf("Phase 4b: leaked VP-V LED status on Original pathway: " + origLeg.ledStatus).c_str());
+				// Leg 4b: Reopen cleanly on the EXACT SAME HWND under VP-V -> ApplyApplicationState(Original) asserts restart == true
+				std::string vpvMidFallbacks;
+				bool p4FlipToOrigRestart = false;
+				SoakLegOptions opt4b = opt4a;
+				opt4b.name = "Phase4b VP-V Active";
+				opt4b.configText = kP4VpvBody;
+				opt4b.totalFrames = 24;
+				opt4b.captureAtFrames = { 18 };
+				opt4b.onFrame = [&](int f, IVideoRenderer&, IVideoRenderer* ext, std::vector<BYTE>& slotBuf) -> FrameAction {
+					const size_t srcIdx = (f < 13) ? (static_cast<size_t>(f) % clipP210.size()) : 0u;
+					const std::vector<BYTE>& src = clipP210[srcIdx];
+					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+					if (f == 0)
+						VpvCalls::SetQueueDelayBudget(ext, 60); // tight VP-V delay budget so 'delay budget' fallback engages during VP-V!
+					else if (f == 20)
+					{
+						vramDuringVpv = nvMon.QueryLocalVramMiB();
+						CString fb;
+						if (VpvCalls::GetFallbacksStatus(ext, fb))
+							vpvMidFallbacks = CStringA(fb).GetString();
+					}
+					return FrameAction{};
+				};
+				opt4b.afterLastFrame = [&](IVideoRenderer& r, IVideoRenderer*, VideoStateComPtr&) {
+					bool live = false;
+					ApplyConfigLiveOrAssert(r, p4OrigCfgPath, p4FlipToOrigRestart, live, "Phase4 flip VP-V -> Original");
+					Assert::IsTrue(p4FlipToOrigRestart,
+						L"Phase 4: toggling pipeline_original_pathway off -> on must honour ApplyPolicy::RestartRenderer (restart == true)");
+				};
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				const SoakLegResult leg4b = RunSoakLeg(opt4b, stillFrame, nvMon, cfgPath);
+				verifyAdapterAndWatchdogs("Phase4b VP-V Active", leg4b, 1u, false, true, false);
+				Assert::IsTrue(leg4b.restarts >= 1, L"Phase 4b: OnRendererRestartRequired must fire on VP-V -> Original toggle");
 
-				// Verify VRAM did not bloat / retain VP-V textures into Original pathway
-				Assert::IsTrue(vramAfterOriginal <= vramDuringVpv + 16.0,
-					WideOf("Phase 4b: VRAM grew after flipping VP-V -> Original (" +
-						std::to_string(vramDuringVpv) + " -> " + std::to_string(vramAfterOriginal) + " MiB)").c_str());
+				// Leg 4c: Reopen cleanly on the EXACT SAME HWND back on Original -> prove clean state, zero fallbacks, and pixel idempotence!
+				SoakLegOptions opt4c = opt4a;
+				opt4c.name = "Phase4c Original Recovery";
+				opt4c.configText = kP4OrigBody;
+				opt4c.keepHwndOnClose = true;
+				opt4c.totalFrames = 20;
+				opt4c.captureAtFrames = { 14 };
+				opt4c.onFrame = [&](int f, IVideoRenderer&, IVideoRenderer*, std::vector<BYTE>& slotBuf) -> FrameAction {
+					std::memcpy(slotBuf.data(), stillFrame[0].data(), (std::min)(stillFrame[0].size(), slotBuf.size()));
+					if (f == 16)
+						vramAfterOriginal = nvMon.QueryLocalVramMiB();
+					return FrameAction{};
+				};
+				opt4c.afterLastFrame = nullptr;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				const SoakLegResult leg4 = RunSoakLeg(opt4c, stillFrame, nvMon, cfgPath);
+				verifyAdapterAndWatchdogs("Phase4c Original Recovery", leg4, 1u, false, true, false);
+				Assert::AreEqual(0, leg4.restarts, L"Phase 4c: steady-state Original recovery leg triggered unexpected restart");
 
-				// Step 4c: Flip Original -> VP-V (15 frames)
-				SoakLegOptions vpvOpt2 = vpvOpt1;
-				vpvOpt2.name = "Phase4c Restored VP-V";
-				vpvOpt2.totalFrames = 15;
-				vpvOpt2.captureAtFrames = { 12 };
-				vpvOpt2.afterLastFrame = nullptr;
-				const SoakLegResult vpvLeg2 = RunSoakLeg(vpvOpt2, clipP210, nvMon, cfgPath);
-				verifyAdapterAndWatchdogs("Phase4c Restored VP-V", vpvLeg2, true);
-				Assert::IsFalse(vpvLeg2.captureJsons.empty(), L"Phase 4c Restored VP-V: capture missing");
+				origBeforeHash = ReadSidecarSha256(leg4a.captureJsons[0]);
+				vpvActiveHash = ReadSidecarSha256(leg4b.captureJsons[0]);
+				origAfterHash = ReadSidecarSha256(leg4.captureJsons[0]);
+				Assert::IsFalse(origBeforeHash.empty() || vpvActiveHash.empty() || origAfterHash.empty(),
+					L"Phase 4: missing capture SHA-256 across Original -> VP-V -> Original");
 
-				std::vector<double> p4Gpu = vpvLeg1.gpuMs;
-				p4Gpu.insert(p4Gpu.end(), origLeg.gpuMs.begin(), origLeg.gpuMs.end());
-				p4Gpu.insert(p4Gpu.end(), vpvLeg2.gpuMs.begin(), vpvLeg2.gpuMs.end());
-				std::vector<double> p4Cpu = vpvLeg1.cpuRenderMs;
-				p4Cpu.insert(p4Cpu.end(), origLeg.cpuRenderMs.begin(), origLeg.cpuRenderMs.end());
-				p4Cpu.insert(p4Cpu.end(), vpvLeg2.cpuRenderMs.begin(), vpvLeg2.cpuRenderMs.end());
+				// In-test negative control: VP-V active leg MUST alter pixels & engage VP-V fallbacks on the exact same HWND!
+				Assert::AreNotEqual(origBeforeHash, vpvActiveHash,
+					L"Phase 4 negative control: switch Original -> VP-V produced identical pixels (VP-V did not activate)");
+				Assert::IsTrue(vpvMidFallbacks.find("Fallbacks engaged: none") == std::string::npos,
+					WideOf("Phase 4 negative control: expected VP-V fallbacks engaged mid-leg, got: " + vpvMidFallbacks).c_str());
+
+				// Honest Original-pathway idempotence (same-window flip-flop recovery) check:
+				originalIdempotentRecovery = (origAfterHash == origBeforeHash);
+				Assert::IsTrue(originalIdempotentRecovery,
+					WideOf("Phase 4: Original-pathway idempotence failed after Original -> VP-V -> Original flip-flop (" +
+						origAfterHash + " vs " + origBeforeHash + ")").c_str());
+
+				// Assert ZERO leaked VP-V active status lines or fallbacks after returning to Original
+				Assert::IsTrue(leg4.dejudderStatus.find("active") == std::string::npos &&
+					leg4.dejudderStatus.find("motion estimated") == std::string::npos,
+					WideOf("Phase 4: leaked VP-V dejudder status on Original pathway: " + leg4.dejudderStatus).c_str());
+				Assert::IsTrue(leg4.sourceStatus.find("re-base") == std::string::npos &&
+					leg4.sourceStatus.find("active") == std::string::npos,
+					WideOf("Phase 4: leaked VP-V source-resolution status on Original pathway: " + leg4.sourceStatus).c_str());
+				Assert::IsTrue(leg4.ledStatus.find("active") == std::string::npos,
+					WideOf("Phase 4: leaked VP-V LED status on Original pathway: " + leg4.ledStatus).c_str());
+				Assert::AreEqual(std::string("Fallbacks engaged: none"), leg4.fallbacksStatus,
+					WideOf("Phase 4: leaked VP-V fallbacks after returning to Original: " + leg4.fallbacksStatus).c_str());
+
+				// Verify same-window VRAM recovery
+				Assert::IsTrue(vramBeforeOriginal > 0.0 && vramDuringVpv > 0.0 && vramAfterOriginal > 0.0,
+					L"Phase 4: invalid 0.0 MiB VRAM sample during pathway flip-flop");
+				Assert::IsTrue(vramAfterOriginal <= vramBeforeOriginal + 12.0 && vramAfterOriginal <= vramDuringVpv + 4.0,
+					WideOf("Phase 4: VRAM leaked across same-window Original -> VP-V -> Original (" +
+						std::to_string(vramBeforeOriginal) + " -> " + std::to_string(vramDuringVpv) + " -> " +
+						std::to_string(vramAfterOriginal) + " MiB)").c_str());
+
+				std::vector<double> p4Gpu = leg4a.gpuMs;
+				p4Gpu.insert(p4Gpu.end(), leg4b.gpuMs.begin(), leg4b.gpuMs.end());
+				p4Gpu.insert(p4Gpu.end(), leg4.gpuMs.begin(), leg4.gpuMs.end());
+				std::vector<double> p4Cpu = leg4a.cpuRenderMs;
+				p4Cpu.insert(p4Cpu.end(), leg4b.cpuRenderMs.begin(), leg4b.cpuRenderMs.end());
+				p4Cpu.insert(p4Cpu.end(), leg4.cpuRenderMs.begin(), leg4.cpuRenderMs.end());
 				phase4Gpu = ComputeStats(p4Gpu);
 				phase4Cpu = ComputeStats(p4Cpu);
 			}
@@ -1805,8 +2074,9 @@ namespace VideoProcessorTest
 				P210FrameLayout p210Layout{};
 				GetP210FrameLayout(1920, 1080, p210Layout);
 				std::vector<uint8_t> decodeScratch(p210Layout.frameBytes, 0);
-				std::vector<uint8_t> lastGoodFrame(p210Layout.frameBytes, 0);
-				bool haveGoodFrame = false;
+				int totalUniqueDecoded = 0;
+				int measuredUniqueDecoded = 0;
+				bool decoderEofDuringLoop = false;
 
 				SoakLegOptions opt5;
 				opt5.name = "Phase5 Steady-State 200-Frame Tail";
@@ -1824,17 +2094,18 @@ namespace VideoProcessorTest
 				opt5.memorySampleStride = 10;
 				opt5.captureAtFrames = { 70, 145, 212 };
 
-				opt5.onFrame = [&](int, IVideoRenderer&, IVideoRenderer*, std::vector<BYTE>& slotBuf) -> FrameAction {
-					// Stream directly into pre-allocated scratch buffer (zero heap reallocations!)
+				opt5.onFrame = [&](int f, IVideoRenderer&, IVideoRenderer*, std::vector<BYTE>& slotBuf) -> FrameAction {
+					// Stream unique decoded frames directly into pre-allocated scratch buffer (zero heap reallocations, zero silent EOF repeat!)
 					if (streamDecoder.NextRaw(decodeScratch, p210Layout.frameBytes))
 					{
 						std::memcpy(slotBuf.data(), decodeScratch.data(), p210Layout.frameBytes);
-						std::memcpy(lastGoodFrame.data(), decodeScratch.data(), p210Layout.frameBytes);
-						haveGoodFrame = true;
+						++totalUniqueDecoded;
+						if (f >= opt5.warmupFrames)
+							++measuredUniqueDecoded;
 					}
-					else if (haveGoodFrame)
+					else
 					{
-						std::memcpy(slotBuf.data(), lastGoodFrame.data(), p210Layout.frameBytes);
+						decoderEofDuringLoop = true;
 					}
 					return FrameAction{};
 				};
@@ -1843,8 +2114,12 @@ namespace VideoProcessorTest
 				const SoakLegResult leg5 = RunSoakLeg(opt5, emptyPool, nvMon, cfgPath);
 				streamDecoder.Close();
 
-				verifyAdapterAndWatchdogs("Phase5 Steady-State Tail", leg5, true);
-				Assert::IsTrue(leg5.captureJsons.size() >= 3, L"Phase 5: expected 3 verified steady-state captures");
+				Assert::IsFalse(decoderEofDuringLoop, L"Phase 5: decoder hit premature EOF during 220-frame soak");
+				Assert::IsTrue(measuredUniqueDecoded >= 200,
+					WideOf("Phase 5: expected >= 200 unique decoded measured frames, got " +
+						std::to_string(measuredUniqueDecoded)).c_str());
+
+				verifyAdapterAndWatchdogs("Phase5 Steady-State Tail", leg5, 3u, true, true, true);
 				phase5Gpu = ComputeStats(leg5.gpuMs);
 				phase5Cpu = ComputeStats(leg5.cpuRenderMs);
 
@@ -1862,6 +2137,9 @@ namespace VideoProcessorTest
 				ramPrivStartMiB = leg5.memorySamples.front().privateBytesMiB;
 				ramPrivEndMiB = leg5.memorySamples.back().privateBytesMiB;
 				ramPrivDeltaMiB = ramPrivEndMiB - ramPrivStartMiB;
+
+				Assert::IsTrue(vramStartMiB > 0.0 && ramPrivStartMiB > 0.0 && ramWsStartMiB > 0.0,
+					L"Phase 5: initial VRAM or RAM sample reported 0.0 MiB");
 
 				totalMemSteps = static_cast<int>(nMem - 1);
 				for (size_t i = 1; i < nMem; ++i)
@@ -1913,9 +2191,10 @@ namespace VideoProcessorTest
 				   << "GpuAttribution       : " << totalGpuPasses << " passes, " << totalGpuUnattributed << " unattributed\n"
 				   << "Phase 3 Shader Cache : loaded=" << phase3LoadedObj << " saved=" << phase3SavedObj
 				   << " delta=" << phase3CacheDelta << " postWarmupCompiles=" << phase3PostWarmupCompiles << "\n"
-				   << "Phase 4 Original=Bill: " << (originalBitExact ? "BIT-EXACT PASS" : "FAIL")
-				   << " (sha256=" << flippedOriginalHash.substr(0, 16) << "...; VRAM VP-V="
-				   << std::fixed << std::setprecision(1) << vramDuringVpv << " MiB -> Original=" << vramAfterOriginal << " MiB)\n"
+				   << "Phase 4 Orig Idemp.  : " << (originalIdempotentRecovery ? "IDEMPOTENT PASS (live flip-flop recovery)" : "FAIL")
+				   << " (sha256=" << origAfterHash.substr(0, 16) << "...; live VRAM Orig="
+				   << std::fixed << std::setprecision(1) << vramBeforeOriginal << " -> VP-V=" << vramDuringVpv
+				   << " -> Orig=" << vramAfterOriginal << " MiB; Bill DLL parity in OriginalPathwayByteIdenticalToBill)\n"
 				   << "Phase 5 VRAM (200f)  : start=" << vramStartMiB << " MiB mid=" << vramMidMiB
 				   << " MiB end=" << vramEndMiB << " MiB delta=" << std::showpos << vramDeltaMiB << std::noshowpos
 				   << " MiB (rising " << vramRisingSteps << "/" << totalMemSteps << ")\n"
@@ -1977,6 +2256,7 @@ namespace VideoProcessorTest
 				WideOf("Expected NVIDIA adapter, got: " + nvName).c_str());
 
 			const ScopedEnvVar envAdapter("VP_TEST_ADAPTER", "NVIDIA");
+			const ScopedEnvVar envComputeOnce("VP_DEBUG_COMPUTE_ONCE", "1");
 			const std::string binDir = BinaryFolder();
 			const ScopedEnvVar envShaderDir("VP_TEST_SHADER_DIR",
 				(!binDir.empty() && (binDir.back() == '\\' || binDir.back() == '/')) ? binDir.substr(0, binDir.size() - 1) : binDir);
@@ -2001,11 +2281,14 @@ namespace VideoProcessorTest
 
 			int totalFrames = 0;
 			int totalCaptures = 0;
+			long long totalGpuPassesP6 = 0;
 			std::string observedAdapter;
 			const bool allowOffscreenOccluded = (SoakEnv("VP_TEST_ALLOW_OCCLUDED_DESKTOP") == "1");
 			bool anyOccludedOffscreen = false;
 
-			auto verifyLeg = [&](const std::string& tag, const SoakLegResult& leg) -> CaptureVerification {
+			auto verifyLeg = [&](const std::string& tag, const SoakLegResult& leg,
+				size_t expectedCaptures = 1u, bool expectMovingDistinctHashes = false,
+				bool checkWarmShaderCache = false) -> CaptureVerification {
 				Assert::IsTrue(leg.created, WideOf(tag + ": renderer creation failed: " + leg.errorDetail).c_str());
 				if (!leg.presented)
 				{
@@ -2017,16 +2300,46 @@ namespace VideoProcessorTest
 					WideOf(tag + ": non-NVIDIA adapter bound: " + leg.adapterName).c_str());
 				Assert::AreEqual(0, leg.logErrorsOrNans,
 					WideOf(tag + ": fatal GPU/NaN error logged: " + leg.errorDetail).c_str());
+				Assert::IsTrue(leg.gpuPasses > 0,
+					WideOf(tag + ": missing Compute-once summary or 0 GPU passes (gpuPasses=" +
+						std::to_string(leg.gpuPasses) + ")\n" + LogTail(leg.log)).c_str());
+				Assert::AreEqual(0LL, leg.gpuUnattributed,
+					WideOf(tag + ": GpuAttribution unattributed=" + std::to_string(leg.gpuUnattributed) +
+						" (" + leg.gpuUnattributedDetail + ")").c_str());
+				totalGpuPassesP6 += leg.gpuPasses;
+
+				if (checkWarmShaderCache)
+				{
+					Assert::AreEqual(0, leg.postWarmupShaderCompiles,
+						WideOf(tag + ": unexpected post-warmup shader compile=" +
+							std::to_string(leg.postWarmupShaderCompiles)).c_str());
+					Assert::IsTrue(leg.shaderCacheLoadedObjects > 0 &&
+						leg.shaderCacheSavedObjects == leg.shaderCacheLoadedObjects,
+						WideOf(tag + ": warm shader cache object count changed (loaded=" +
+							std::to_string(leg.shaderCacheLoadedObjects) + ", saved=" +
+							std::to_string(leg.shaderCacheSavedObjects) + ")").c_str());
+				}
+
 				if (observedAdapter.empty())
 					observedAdapter = leg.adapterName;
 				totalFrames += leg.framesSent;
-				Assert::IsFalse(leg.captureJsons.empty(), WideOf(tag + ": missing rendered output capture").c_str());
+				Assert::AreEqual(expectedCaptures, leg.captureJsons.size(),
+					WideOf(tag + ": expected " + std::to_string(expectedCaptures) +
+						" captures, got " + std::to_string(leg.captureJsons.size())).c_str());
 				CaptureVerification lastCv;
+				std::string prevHash;
 				for (size_t i = 0; i < leg.captureJsons.size(); ++i)
 				{
 					lastCv = VerifyCaptureJson(leg.captureJsons[i]);
 					++totalCaptures;
-					Assert::IsTrue(lastCv.valid, WideOf(tag + ": invalid/NaN/dead-black capture").c_str());
+					Assert::IsTrue(lastCv.valid,
+						WideOf(tag + ": invalid/flat/dead-black capture (" + leg.captureJsons[i] + ")").c_str());
+					if (expectMovingDistinctHashes && i > 0 && !prevHash.empty())
+					{
+						Assert::AreNotEqual(prevHash, lastCv.sha256,
+							WideOf(tag + ": frozen output across distinct moving frames").c_str());
+					}
+					prevHash = lastCv.sha256;
 				}
 				return lastCv;
 			};
@@ -2065,7 +2378,8 @@ namespace VideoProcessorTest
 
 			auto runStillSweep = [&](const std::string& tag, const std::string& extraCfg, bool pqHdr,
 				double ambientLux, int srcW, int srcH, int winW, int winH, VideoFrameEncoding enc,
-				const std::vector<std::vector<BYTE>>& pool, SoakLegResult* outLeg = nullptr) -> CaptureVerification {
+				const std::vector<std::vector<BYTE>>& pool, SoakLegResult* outLeg = nullptr,
+				bool checkWarmCache = false) -> CaptureVerification {
 				SoakLegOptions opt;
 				opt.name = tag;
 				opt.configText = extraCfg;
@@ -2094,7 +2408,7 @@ namespace VideoProcessorTest
 				const SoakLegResult leg = RunSoakLeg(opt, pool, nvMon, cfgPath);
 				if (outLeg)
 					*outLeg = leg;
-				return verifyLeg(tag, leg);
+				return verifyLeg(tag, leg, 1u, false, checkWarmCache);
 			};
 
 			// =========================================================================
@@ -2116,7 +2430,7 @@ namespace VideoProcessorTest
 				"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n",
 				false, 0.0, 1920, 1080, 1920, 1080, VideoFrameEncoding::P210, still1080);
 			const CaptureVerification cvDebandOff = runStillSweep(
-				"Phase6a-Deband-RevertOff", kDetOffBase, false, 0.0, 1920, 1080, 1920, 1080, VideoFrameEncoding::P210, still1080);
+				"Phase6a-Deband-RevertOff", kDetOffBase, false, 0.0, 1920, 1080, 1920, 1080, VideoFrameEncoding::P210, still1080, nullptr, true);
 			Assert::AreNotEqual(cvBase.sha256, cvDebandOn.sha256,
 				L"Phase 6a: deband_vp=on produced identical output to off (dead switch)");
 			Assert::AreEqual(cvBase.sha256, cvDebandOff.sha256,
@@ -2150,7 +2464,7 @@ namespace VideoProcessorTest
 				"[vpv]\nresync_event: on\nframe_analysis_store: on\n",
 				true, 85.0, 1920, 1080, 1920, 1080, VideoFrameEncoding::P210, still1080);
 			const CaptureVerification cvAppBackOff = runStillSweep(
-				"Phase6a-App-RevertOff", kAppHdrBase, true, 85.0, 1920, 1080, 1920, 1080, VideoFrameEncoding::P210, still1080);
+				"Phase6a-App-RevertOff", kAppHdrBase, true, 85.0, 1920, 1080, 1920, 1080, VideoFrameEncoding::P210, still1080, nullptr, true);
 			std::string appDiag;
 			for (size_t li = 0; li < legApp03.log.size(); ++li)
 			{
@@ -2184,15 +2498,77 @@ namespace VideoProcessorTest
 			Assert::AreNotEqual(cvBase.sha256, cvDitherSd.sha256,
 				L"Phase 6a: temporal_dither=sigma_delta produced identical output to off");
 
-			const CaptureVerification cvDetailPulse = runStillSweep(
-				"Phase6a-DetailPulse-On",
-				"deband_vp: on\ndetail_pulse_stabilise: on\ndetail_pulse_cap: 1.5\n"
-				"temporal_dither: off\nappearance: off\n" +
-				kDetDefaultOff +
-				"[vpv]\nresync_event: on\nframe_analysis_store: on\n"
-				"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n",
-				false, 0.0, 1920, 1080, 1920, 1080, VideoFrameEncoding::P210, clip1080);
-			Assert::IsTrue(cvDetailPulse.valid, L"Phase 6a: detail_pulse_stabilise capture invalid");
+			// Detail Pulse Stabilise: run deterministic 2-frame sharp->attenuated sequence with detail_pulse_stabilise OFF vs ON
+			// so frame 2 actively boosts attenuated detail and proves real pixel delta vs off!
+			std::vector<std::vector<BYTE>> pulsePair(2, still1080[0]);
+			{
+				P210FrameLayout p210L{};
+				GetP210FrameLayout(1920, 1080, p210L);
+				// Frame 0: crisp fine/coarse texture; Frame 1: smoothed/attenuated version of the same scene
+				uint16_t* ySharp = reinterpret_cast<uint16_t*>(pulsePair[0].data());
+				uint16_t* ySoft = reinterpret_cast<uint16_t*>(pulsePair[1].data());
+				for (int y = 2; y < 1078; ++y)
+				{
+					for (int x = 2; x < 1918; ++x)
+					{
+						const size_t p = static_cast<size_t>(y) * 1920u + static_cast<size_t>(x);
+						const int base = static_cast<int>(ySharp[p] >> 6);
+						const int tex = ((x ^ y) & 1) ? 18 : -18;
+						const int sharpCode = (std::max)(64, (std::min)(940, base + tex));
+						ySharp[p] = static_cast<uint16_t>(sharpCode << 6);
+					}
+				}
+				// Second pass after ySharp is fully populated: symmetric 5-tap cross blur for Frame 1
+				for (int y = 2; y < 1078; ++y)
+				{
+					for (int x = 2; x < 1918; ++x)
+					{
+						const size_t p = static_cast<size_t>(y) * 1920u + static_cast<size_t>(x);
+						const int avg = (
+							static_cast<int>(ySharp[p - 1] >> 6) + static_cast<int>(ySharp[p] >> 6) + static_cast<int>(ySharp[p + 1] >> 6) +
+							static_cast<int>(ySharp[p - 1920] >> 6) + static_cast<int>(ySharp[p + 1920] >> 6)) / 5;
+						ySoft[p] = static_cast<uint16_t>((std::max)(64, (std::min)(940, avg)) << 6);
+					}
+				}
+			}
+			auto makePulseSeq = [&](const std::string& tag, bool pulseOn, SoakLegResult& outLeg) -> CaptureVerification {
+				SoakLegOptions optDp;
+				optDp.name = tag;
+				optDp.configText =
+					"source_resolution: native\nsource_resolution_crossfade_s: 0\ndeband_vp: off\n"
+					"detail_pulse_stabilise: " + std::string(pulseOn ? "on" : "off") + "\ndetail_pulse_cap: 1.5\n"
+					"texture_restore: off\ntemporal_dither: off\nappearance: off\ndejudder_strength: 0\n"
+					"optical_flow: off\ninterpolation: off\n" +
+					kDetDefaultOff +
+					"[vpv]\nresync_event: on\nframe_analysis_store: on\nentrance_gpu_drain: finish\n"
+					"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n";
+				optDp.width = 1920;
+				optDp.height = 1080;
+				optDp.windowWidth = 1920;
+				optDp.windowHeight = 1080;
+				optDp.encoding = VideoFrameEncoding::P210;
+				optDp.rateNum = 24000;
+				optDp.rateDen = 1001;
+				optDp.framePeriodMs = 24;
+				optDp.totalFrames = 14;
+				optDp.warmupFrames = 4;
+				optDp.allowOccludedOffscreen = allowOffscreenOccluded;
+				optDp.captureAtFrames = { 11 };
+				optDp.onFrame = [&](int f, IVideoRenderer&, IVideoRenderer*, std::vector<BYTE>& slotBuf) -> FrameAction {
+					// First 8 frames establish high-detail history on pulsePair[0]; frames 8..13 hold attenuated pulsePair[1]
+					const std::vector<BYTE>& src = (f < 8) ? pulsePair[0] : pulsePair[1];
+					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+					return FrameAction{};
+				};
+				outLeg = RunSoakLeg(optDp, { pulsePair[1] }, nvMon, cfgPath);
+				return verifyLeg(tag, outLeg, 1u, false, false);
+			};
+			SoakLegResult legDetailPulseOff, legDetailPulseOn;
+			const CaptureVerification cvDetailPulseOff = makePulseSeq("Phase6a-DetailPulse-Off", false, legDetailPulseOff);
+			const CaptureVerification cvDetailPulse = makePulseSeq("Phase6a-DetailPulse-On", true, legDetailPulseOn);
+			Assert::IsTrue(cvDetailPulseOff.valid && cvDetailPulse.valid, L"Phase 6a: detail_pulse_stabilise capture invalid");
+			Assert::AreNotEqual(cvDetailPulseOff.sha256, cvDetailPulse.sha256,
+				L"Phase 6a: detail_pulse_stabilise=on produced identical pixels to off (dead stage)");
 
 			// 5. Re-Base Scaler (source_resolution: native -> 720 -> native on 1080p -> 4K upscale) + Adaptive Downscale
 			SoakLegResult legRebaseOff, legRebaseOn;
@@ -2209,7 +2585,7 @@ namespace VideoProcessorTest
 				"[vpv]\nresync_event: on\nframe_analysis_store: on\n",
 				false, 0.0, 1920, 1080, 3840, 2160, VideoFrameEncoding::P210, still1080, &legRebaseOn);
 			const CaptureVerification cvDownRevert = runStillSweep(
-				"Phase6a-Scaler-RevertNative", kDetOffBase, false, 0.0, 1920, 1080, 3840, 2160, VideoFrameEncoding::P210, still1080);
+				"Phase6a-Scaler-RevertNative", kDetOffBase, false, 0.0, 1920, 1080, 3840, 2160, VideoFrameEncoding::P210, still1080, nullptr, true);
 			if (cvDownOff.sha256 == cvDownOn.sha256)
 				p6Fail("Phase 6a: source_resolution=720 (1080p->4K) produced identical output to native (status=" + legRebaseOn.sourceStatus + ")");
 			if (cvDownOff.sha256 != cvDownRevert.sha256)
@@ -2262,9 +2638,10 @@ namespace VideoProcessorTest
 				optHot.name = "Phase6a-LiveHotReload";
 				optHot.configText =
 					"source_resolution: native\nsource_resolution_crossfade_s: 0\ndeband_vp: off\ntemporal_dither: off\n"
-					"appearance: on\nappearance_room: living_lit\nappearance_strength: 0.25\nappearance_screen_white_nits: 48\n"
+					"appearance: off\nsaturation: 0\npreserve_extended_range: off\n"
 					"[vprenderer.Default]\ndithering: off\ndeband: off\ntemporal_dither: off\n"
-					"appearance: on\nappearance_room: living_lit\nappearance_strength: 0.25\nappearance_screen_white_nits: 48\n"
+					"appearance: off\nsaturation: 0\npreserve_extended_range: off\n"
+					"[vprenderer.viewport]\nblank_left: 0\nblank_right: 0\n"
 					"[vpv]\nresync_event: on\nframe_analysis_store: on\n";
 				optHot.width = 1920;
 				optHot.height = 1080;
@@ -2290,34 +2667,29 @@ namespace VideoProcessorTest
 							outCfg << "[general]\npersist_profile_selection: false\n"
 								   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
 								   << "source_resolution: native\nsource_resolution_crossfade_s: 0\ndeband_vp: off\ntemporal_dither: off\n"
-								   << "appearance: on\nappearance_room: living_lit\nappearance_strength: 0.90\nappearance_screen_white_nits: 48\n"
+								   << "appearance: off\nsaturation: 45\npreserve_extended_range: on\n"
 								   << "[vprenderer.Default]\ndithering: off\ndeband: off\ntemporal_dither: off\n"
-								   << "appearance: on\nappearance_room: living_lit\nappearance_strength: 0.90\nappearance_screen_white_nits: 48\n"
+								   << "appearance: off\nsaturation: 45\npreserve_extended_range: on\n"
+								   << "[vprenderer.viewport]\nblank_left: 64\nblank_right: 64\n"
 								   << "[vpv]\nresync_event: on\nframe_analysis_store: on\n";
 						}
-						ConfigFile nextCfg;
-						std::string err;
-						UnifiedProfileRuntime::Runtime rt;
-						if (nextCfg.Load(cfgPath) && rt.Initialize(nextCfg, {}, err))
-						{
-							const auto snap = rt.GetSnapshot();
-							CString active;
-							bool restart = false, live = false;
-							if (snap)
-							{
-								hotReloadApplied = r.ApplyApplicationState(*snap, active, restart, live);
-								hotReloadLiveNoRestart = !restart;
-							}
-						}
+						bool restart = false, live = false;
+						ApplyConfigLiveOrAssert(r, cfgPath, restart, live, "Phase6a live hot-reload");
+						hotReloadApplied = true;
+						hotReloadLiveNoRestart = (live && !restart);
 					}
 					return FrameAction{};
 				};
 				const SoakLegResult legHot = RunSoakLeg(optHot, still1080, nvMon, cfgPath);
-				verifyLeg(optHot.name, legHot);
-				Assert::IsTrue(hotReloadApplied, L"Phase 6a: live ApplyApplicationState hot-reload returned false");
-				Assert::IsTrue(legHot.captureJsons.size() >= 2, L"Phase 6a: expected 2 captures around hot-reload");
+				verifyLeg(optHot.name, legHot, 2u, false, false);
+				Assert::IsTrue(hotReloadApplied, L"Phase 6a: live ApplyApplicationState hot-reload did not execute");
+				Assert::IsTrue(hotReloadLiveNoRestart, L"Phase 6a: live ApplyApplicationState CopyLive hot-reload unexpectedly flagged restart");
+				Assert::AreEqual(0, legHot.restarts, L"Phase 6a: live hot-reload triggered unexpected renderer restart");
 				hotHashBefore = ReadSidecarSha256(legHot.captureJsons[0]);
 				hotHashAfter = ReadSidecarSha256(legHot.captureJsons[1]);
+				Assert::IsFalse(hotHashBefore.empty() || hotHashAfter.empty(), L"Phase 6a: hot-reload capture SHA-256 missing");
+				Assert::AreNotEqual(hotHashBefore, hotHashAfter,
+					L"Phase 6a: live CopyLive hot-reload (saturation 0->45, viewport blanking 0->64) failed to alter rendered output");
 			}
 
 			// =========================================================================
@@ -2362,60 +2734,167 @@ namespace VideoProcessorTest
 					return act;
 				};
 				legStarve = RunSoakLeg(optStarve, clip1080, nvMon, cfgPath);
-				verifyLeg(optStarve.name, legStarve);
+				verifyLeg(optStarve.name, legStarve, 2u, true, false);
 				Assert::IsTrue(legStarve.finalGpuSourceSeq > seqBeforeStall,
 					WideOf("Phase 6b: GPU frame sequence did not advance after 200ms/500ms starvation stalls (" +
 						std::to_string(seqBeforeStall) + " -> " + std::to_string(legStarve.finalGpuSourceSeq) + ")").c_str());
 			}
 
 			// =========================================================================
-			// PHASE 6c — Forced Analysis-Lane Overload Step-Down & Clean Recovery
-			//   analysis_lane_chunk_us: 4000 us -> 200 us (squeezed) -> 4000 us (recovered)
+			// PHASE 6c — Live In-Session Overload Step-Down & Clean Recovery
+			//   Single live renderer via ApplyApplicationState:
+			//     4000 us + gpu_gap=after_render + 280 ms delay budget (healthy)
+			//     -> 200 us + gpu_gap=off + 80 ms delay budget (squeezed step-down)
+			//     -> 4000 us + gpu_gap=after_render + 280 ms delay budget (recovered)
+			//   Asserts real fallback engagement at 200 us and clean release at 4000 us!
 			// =========================================================================
-			SoakLegResult legHealthy, legSqueezed, legRecovered;
+			std::string healthyFallbacks, squeezedFallbacks, recoveredFallbacks;
 			{
-				auto runBudgetLeg = [&](const std::string& tag, int chunkUs) -> SoakLegResult {
-					SoakLegOptions opt;
-					opt.name = tag;
-					opt.configText =
-						"deband_vp: on\noptical_flow: on\ndejudder_strength: 0.25\n"
-						"[vpv]\nresync_event: on\nframe_analysis_store: on\n"
-						"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\n"
-						"analysis_lane_chunk_us: " + std::to_string(chunkUs) + "\n";
-					opt.width = 1920;
-					opt.height = 1080;
-					opt.windowWidth = 1920;
-					opt.windowHeight = 1080;
-					opt.encoding = VideoFrameEncoding::P210;
-					opt.rateNum = 60000;
-					opt.rateDen = 1001;
-					opt.framePeriodMs = 17;
-					opt.totalFrames = 24;
-					opt.warmupFrames = 5;
-					opt.allowOccludedOffscreen = allowOffscreenOccluded;
-					opt.captureAtFrames = { 20 };
-					const SoakLegResult leg = RunSoakLeg(opt, clip1080, nvMon, cfgPath);
-					verifyLeg(tag, leg);
-					return leg;
+				const std::string kP6cHealthyBody =
+					"deband_vp: on\ndetail_pulse_stabilise: on\noptical_flow: on\ndejudder_strength: 0.25\n"
+					"[vpv]\nresync_event: on\nframe_analysis_store: on\n"
+					"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n";
+				const std::string kP6cSqueezedBody =
+					"deband_vp: on\ndetail_pulse_stabilise: on\noptical_flow: on\ndejudder_strength: 0.25\n"
+					"[vpv]\nresync_event: on\nframe_analysis_store: on\n"
+					"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: off\nanalysis_lane_chunk_us: 200\n";
+
+				SoakLegOptions opt6c;
+				opt6c.name = "Phase6c-LiveOverloadStepDownAndRecovery";
+				opt6c.configText = kP6cHealthyBody;
+				opt6c.width = 1920;
+				opt6c.height = 1080;
+				opt6c.windowWidth = 1920;
+				opt6c.windowHeight = 1080;
+				opt6c.encoding = VideoFrameEncoding::P210;
+				opt6c.rateNum = 24000;
+				opt6c.rateDen = 1001;
+				opt6c.framePeriodMs = 20;
+				opt6c.totalFrames = 68;
+				opt6c.warmupFrames = 6;
+				opt6c.applySnapshotBeforeBuild = true;
+				opt6c.allowOccludedOffscreen = allowOffscreenOccluded;
+				opt6c.captureAtFrames = { 16, 62 };
+
+				opt6c.onFrame = [&](int f, IVideoRenderer& r, IVideoRenderer* ext, std::vector<BYTE>& slotBuf) -> FrameAction {
+					const std::vector<BYTE>& src = clip1080[static_cast<size_t>(f) % clip1080.size()];
+					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+					if (f == 0)
+					{
+						VpvCalls::SetQueueDelayBudget(ext, 320); // generous 320 ms budget @ 23.976p
+					}
+					else if (f == 18)
+					{
+						CString fb;
+						if (VpvCalls::GetFallbacksStatus(ext, fb))
+							healthyFallbacks = CStringA(fb).GetString();
+					}
+					else if (f == 20)
+					{
+						{
+							std::ofstream fs(cfgPath, std::ios::trunc);
+							fs << "[general]\npersist_profile_selection: false\n"
+							   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n" << kP6cSqueezedBody;
+						}
+						bool restart = false, live = false;
+						ApplyConfigLiveOrAssert(r, cfgPath, restart, live, "Phase6c squeeze 200us");
+						Assert::IsTrue(live && !restart, L"Phase 6c: live squeeze 4000us -> 200us must apply live without restart");
+						VpvCalls::SetQueueDelayBudget(ext, 60); // squeezed 60 ms budget @ 23.976p (< 1.5 frames -> degrades look-ahead/delay budget)
+					}
+					else if (f == 42)
+					{
+						CString fb;
+						if (VpvCalls::GetFallbacksStatus(ext, fb))
+							squeezedFallbacks = CStringA(fb).GetString();
+					}
+					else if (f == 44)
+					{
+						{
+							std::ofstream fh(cfgPath, std::ios::trunc);
+							fh << "[general]\npersist_profile_selection: false\n"
+							   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n" << kP6cHealthyBody;
+						}
+						bool restart = false, live = false;
+						ApplyConfigLiveOrAssert(r, cfgPath, restart, live, "Phase6c recover 4000us");
+						Assert::IsTrue(live && !restart, L"Phase 6c: live recovery 200us -> 4000us must apply live without restart");
+						VpvCalls::SetQueueDelayBudget(ext, 320);
+					}
+					else if (f == 66)
+					{
+						CString fb;
+						if (VpvCalls::GetFallbacksStatus(ext, fb))
+							recoveredFallbacks = CStringA(fb).GetString();
+					}
+					return FrameAction{};
 				};
-				legHealthy = runBudgetLeg("Phase6c-Budget-4000us", 4000);
-				legSqueezed = runBudgetLeg("Phase6c-Budget-200us-Overload", 200);
-				legRecovered = runBudgetLeg("Phase6c-Budget-4000us-Recovery", 4000);
+
+				const SoakLegResult leg6c = RunSoakLeg(opt6c, clip1080, nvMon, cfgPath);
+				verifyLeg(opt6c.name, leg6c, 2u, true, false);
+				Assert::AreEqual(0, leg6c.restarts, L"Phase 6c: live overload step-down/recovery triggered restart");
+
+				// Assert real step-down engaged at 200us and cleanly recovered at 4000us!
+				auto hasOverloadFallback = [](const std::string& s) {
+					return s.find("GPU lane work off") != std::string::npos ||
+						s.find("skeleton_gpu_gap_off") != std::string::npos ||
+						s.find("delay budget") != std::string::npos ||
+						s.find("look-ahead") != std::string::npos;
+				};
+				Assert::IsFalse(hasOverloadFallback(healthyFallbacks),
+					WideOf("Phase 6c: healthy 4000us baseline unexpectedly engaged overload fallback: " + healthyFallbacks).c_str());
+				Assert::IsTrue(hasOverloadFallback(squeezedFallbacks),
+					WideOf("Phase 6c: squeezed 200us leg failed to engage step-down fallback: " + squeezedFallbacks).c_str());
+				Assert::IsTrue((squeezedFallbacks.find("GPU lane work off") != std::string::npos ||
+					squeezedFallbacks.find("skeleton_gpu_gap_off") != std::string::npos) &&
+					(squeezedFallbacks.find("delay budget") != std::string::npos ||
+					 squeezedFallbacks.find("look-ahead") != std::string::npos),
+					WideOf("Phase 6c: squeezed 200us leg did not engage both lane-gap and delay-budget fallbacks: " + squeezedFallbacks).c_str());
+				Assert::IsFalse(hasOverloadFallback(recoveredFallbacks),
+					WideOf("Phase 6c: recovered 4000us leg failed to clear step-down fallbacks: " + recoveredFallbacks).c_str());
 			}
 
 			// =========================================================================
 			// PHASE 6d — Kitchen-Sink All-Modules-ON Stack + 24x Rapid-Fire Live Toggle Torture
-			//   1) Every major Wave 2-3 feature enabled simultaneously on PQ HDR 24p footage
+			//   1) Every major Wave 2-3 feature enabled simultaneously on real DV Tunnel HDR 24p footage
+			//      (compared against all-OFF negative control on the exact same DV tunnel input!)
 			//   2) Single running renderer hammered with 24 back-to-back live ApplyApplicationState
-			//      toggles & parameter sweeps across 168 real frames, checking flat VRAM & 0 NaN/errors
+			//      toggles across 3 full 8-profile cycles, sampling VRAM & RAM on matching heavy
+			//      profiles AFTER cycle-1 warm-up (f >= 64) with 0 restarts & 0 NaN/errors!
 			// =========================================================================
 			SoakLegResult legKitchenSink, legTorture;
 			int tortureAppliedCount = 0;
 			int tortureLiveCount = 0;
 			int tortureRestartFlagCount = 0;
 			double tortureVramStart = 0.0, tortureVramEnd = 0.0, tortureVramDelta = 0.0;
+			double tortureRamPrivStart = 0.0, tortureRamPrivEnd = 0.0, tortureRamPrivDelta = 0.0;
 			{
+				std::vector<std::vector<BYTE>> dvKitchenFrames;
+				BuildDvTunnelR210Frames(1920, 1080, 12, dvKitchenFrames);
+				const std::vector<std::vector<BYTE>> dvStill0 = { dvKitchenFrames[0] };
+
+				const std::string kKitchenOffCfg =
+					"dv_tunnel_gpu_unpack: on\n"
+					"dv_trims: off\n"
+					"deband_vp: off\n"
+					"low_bitrate_handling: off\n"
+					"detail_pulse_stabilise: off\n"
+					"texture_restore: off\n"
+					"appearance: off\n"
+					"optical_flow: off\n"
+					"dejudder_strength: 0\n"
+					"temporal_dither: off\n"
+					"source_resolution: native\n"
+					"[vprenderer.Default]\n"
+					"dithering: off\n"
+					"deband: off\n"
+					"temporal_dither: off\n"
+					"dv_trims: off\n"
+					"appearance: off\n"
+					"[vpv]\n"
+					"resync_event: on\n"
+					"frame_analysis_store: off\n";
+
 				const std::string kKitchenSinkCfg =
+					"dv_tunnel_gpu_unpack: on\n"
 					"deband_vp: on\n"
 					"low_bitrate_handling: auto\n"
 					"detail_pulse_stabilise: on\n"
@@ -2426,12 +2905,24 @@ namespace VideoProcessorTest
 					"appearance_room: auto\n"
 					"appearance_strength: 0.70\n"
 					"ambient_adapt_strength: 0.50\n"
+					"appearance_screen_white_nits: 48\n"
 					"dv_trims: on\n"
 					"optical_flow: on\n"
 					"optical_flow_global: on\n"
 					"dejudder_strength: 0.35\n"
 					"temporal_dither: sigma_delta\n"
 					"source_resolution: auto\n"
+					"[vprenderer.Default]\n"
+					"dithering: off\n"
+					"deband: off\n"
+					"dv_tunnel_gpu_unpack: on\n"
+					"dv_trims: on\n"
+					"appearance: on\n"
+					"appearance_room: auto\n"
+					"appearance_strength: 0.70\n"
+					"ambient_adapt_strength: 0.50\n"
+					"appearance_screen_white_nits: 48\n"
+					"temporal_dither: sigma_delta\n"
 					"[vpv]\n"
 					"resync_event: on\n"
 					"frame_analysis_store: on\n"
@@ -2440,41 +2931,150 @@ namespace VideoProcessorTest
 					"skeleton_gpu_gap: after_render\n"
 					"analysis_lane_chunk_us: 4000\n";
 
+				// All-OFF baseline on DV frame #0 (in-test negative control for Kitchen-Sink)
+				SoakLegOptions optKitchenOff;
+				optKitchenOff.name = "Phase6d-KitchenSink-BaseOff";
+				optKitchenOff.configText = kKitchenOffCfg;
+				optKitchenOff.capturePath = "standard";
+				optKitchenOff.width = 1920;
+				optKitchenOff.height = 1080;
+				optKitchenOff.windowWidth = 1920;
+				optKitchenOff.windowHeight = 1080;
+				optKitchenOff.encoding = VideoFrameEncoding::R210;
+				optKitchenOff.rateNum = 24000;
+				optKitchenOff.rateDen = 1001;
+				optKitchenOff.framePeriodMs = 25;
+				optKitchenOff.totalFrames = 14;
+				optKitchenOff.warmupFrames = 4;
+				optKitchenOff.dolbyVisionTunnel = true;
+				optKitchenOff.allowOccludedOffscreen = allowOffscreenOccluded;
+				optKitchenOff.captureAtFrames = { 11 };
+				const SoakLegResult legKitchenOff = RunSoakLeg(optKitchenOff, dvStill0, nvMon, cfgPath);
+				const CaptureVerification cvKitchenOff = verifyLeg(optKitchenOff.name, legKitchenOff, 1u, false, false);
+
 				SoakLegOptions optKitchen;
 				optKitchen.name = "Phase6d-KitchenSink-AllOn";
 				optKitchen.configText = kKitchenSinkCfg;
+				optKitchen.capturePath = "standard";
 				optKitchen.width = 1920;
 				optKitchen.height = 1080;
 				optKitchen.windowWidth = 1920;
 				optKitchen.windowHeight = 1080;
-				optKitchen.encoding = VideoFrameEncoding::P210;
+				optKitchen.encoding = VideoFrameEncoding::R210;
 				optKitchen.rateNum = 24000;
 				optKitchen.rateDen = 1001;
 				optKitchen.framePeriodMs = 42;
 				optKitchen.totalFrames = 36;
 				optKitchen.warmupFrames = 6;
-				optKitchen.pqHdr = true;
+				optKitchen.dolbyVisionTunnel = true;
 				optKitchen.allowOccludedOffscreen = allowOffscreenOccluded;
 				optKitchen.captureAtFrames = { 16, 32 };
 				optKitchen.onFrame = [&](int f, IVideoRenderer&, IVideoRenderer* ext, std::vector<BYTE>& slotBuf) -> FrameAction {
-					const std::vector<BYTE>& src = clip1080[static_cast<size_t>(f) % clip1080.size()];
+					// Feed frame #0 at f == 16 so Kitchen-Sink capture[0] compares directly against cvKitchenOff on frame #0,
+					// and moving DV frames elsewhere so capture[1] proves non-frozen moving output!
+					const size_t idx = (f >= 13 && f <= 17) ? 0u : (1u + (static_cast<size_t>(f) % (dvKitchenFrames.size() - 1u)));
+					const std::vector<BYTE>& src = dvKitchenFrames[idx];
 					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
-					VpvCalls::SetAmbientLux(ext, 10.0 + static_cast<double>((f * 5) % 90), true, static_cast<double>(f) * 0.042);
+					VpvCalls::SetAmbientLux(ext, 25.0 + static_cast<double>((f * 5) % 80), true, static_cast<double>(f) * 0.042);
 					return FrameAction{};
 				};
-				legKitchenSink = RunSoakLeg(optKitchen, clip1080, nvMon, cfgPath);
-				verifyLeg(optKitchen.name, legKitchenSink);
+				legKitchenSink = RunSoakLeg(optKitchen, dvKitchenFrames, nvMon, cfgPath);
+				verifyLeg(optKitchen.name, legKitchenSink, 2u, true, false);
+				const std::string kitchenHash0 = ReadSidecarSha256(legKitchenSink.captureJsons[0]);
+				Assert::AreNotEqual(cvKitchenOff.sha256, kitchenHash0,
+					L"Phase 6d: Kitchen-Sink all-ON produced identical pixels to all-OFF on frame #0");
 
-				// 24 distinct live config transitions fired every 7 frames on ONE running renderer (168 frames)
-				static const char* const kTortureConfigs[] = {
-					"deband_vp: on\nappearance: on\nappearance_room: auto\nappearance_strength: 0.20\ndejudder_strength: 0\noptical_flow: on\ntemporal_dither: off\n[vpv.skeleton]\nanalysis_lane: on\nanalysis_lane_chunk_us: 4000\n",
-					"deband_vp: off\nappearance: on\nappearance_room: auto\nappearance_strength: 0.55\ndejudder_strength: 0.25\noptical_flow: on\ntemporal_dither: sigma_delta\n[vpv.skeleton]\nanalysis_lane: on\nanalysis_lane_chunk_us: 4000\n",
-					"deband_vp: auto\nlow_bitrate_handling: on\nappearance: on\nappearance_room: cinema\nappearance_strength: 0.85\ndejudder_strength: 0.50\noptical_flow: on\ntemporal_dither: auto\n[vpv.skeleton]\nanalysis_lane: on\nanalysis_lane_chunk_us: 4000\n",
-					"deband_vp: on\ndetail_pulse_stabilise: on\ndetail_pulse_cap: 1.20\ntexture_restore: off\nappearance: off\ndejudder_strength: 0\noptical_flow: off\ntemporal_dither: off\n[vpv.skeleton]\nanalysis_lane: on\nanalysis_lane_chunk_us: 4000\n",
-					"deband_vp: on\ndetail_pulse_stabilise: on\ndetail_pulse_cap: 1.50\ntexture_restore: statistical\ntexture_restore_cap: 1.6\nappearance: on\nappearance_room: auto\nappearance_strength: 0.95\ndv_trims: on\ndejudder_strength: 0.40\noptical_flow: on\ntemporal_dither: sigma_delta\n[vpv.skeleton]\nanalysis_lane: on\nanalysis_lane_chunk_us: 250\n",
-					"deband_vp: off\ndetail_pulse_stabilise: off\ntexture_restore: off\nappearance: on\nappearance_room: auto\nappearance_strength: 0.30\ndv_trims: off\ndejudder_strength: 0\noptical_flow: on\ntemporal_dither: off\n[vpv.skeleton]\nanalysis_lane: on\nanalysis_lane_chunk_us: 4000\n[vprenderer.viewport]\nblank_left: 32\nblank_right: 32\n",
-					"deband_vp: on\ndetail_pulse_stabilise: on\ndetail_pulse_cap: 1.35\ntexture_restore: statistical\nappearance: on\nappearance_room: auto\nappearance_strength: 0.70\ndv_trims: on\ndejudder_strength: 0.60\noptical_flow: on\ntemporal_dither: sigma_delta\n[vpv.skeleton]\nanalysis_lane: on\nanalysis_lane_chunk_us: 4000\n[vprenderer.viewport]\nblank_left: 0\nblank_right: 0\n",
-					"deband_vp: off\ndetail_pulse_stabilise: off\ntexture_restore: off\nappearance: off\ndv_trims: on\ndejudder_strength: 0\noptical_flow: on\ntemporal_dither: auto\n[vpv.skeleton]\nanalysis_lane: on\nanalysis_lane_chunk_us: 4000\n"
+				auto hasLog = [](const std::vector<std::string>& log, const char* text) {
+					for (size_t i = 0; i < log.size(); ++i)
+						if (log[i].find(text) != std::string::npos)
+							return true;
+					return false;
+				};
+				Assert::IsTrue(hasLog(legKitchenSink.log, "Detail pulse stabilise: on"),
+					WideOf("Phase 6d Kitchen-Sink: DetailPulse did not activate\n" + LogTail(legKitchenSink.log)).c_str());
+				Assert::IsTrue(hasLog(legKitchenSink.log, "Texture restore: statistical"),
+					WideOf("Phase 6d Kitchen-Sink: TextureRestore did not activate\n" + LogTail(legKitchenSink.log)).c_str());
+				Assert::IsTrue(hasLog(legKitchenSink.log, "Temporal dither: sigma_delta"),
+					WideOf("Phase 6d Kitchen-Sink: SigmaDelta dither did not activate\n" + LogTail(legKitchenSink.log)).c_str());
+				Assert::IsTrue(hasLog(legKitchenSink.log, "Dolby Vision trims"),
+					WideOf("Phase 6d Kitchen-Sink: DV trims did not activate\n" + LogTail(legKitchenSink.log)).c_str());
+				Assert::IsTrue(hasLog(legKitchenSink.log, "appearance on:"),
+					WideOf("Phase 6d Kitchen-Sink: CAM16 Appearance did not activate\n" + LogTail(legKitchenSink.log)).c_str());
+				Assert::IsTrue(legKitchenSink.fallbacksStatus.find("Colour appearance") == std::string::npos &&
+					legKitchenSink.fallbacksStatus.find("appearance") == std::string::npos,
+					WideOf("Phase 6d Kitchen-Sink: CAM16 Appearance unexpectedly fell back: " + legKitchenSink.fallbacksStatus).c_str());
+				Assert::IsFalse(legKitchenSink.dejudderStatus.empty() || legKitchenSink.sourceStatus.empty(),
+					L"Phase 6d Kitchen-Sink: vector/dejudder or source-resolution status empty");
+
+				// 24 distinct live CopyLive config transitions fired every 8 frames across 3 full 8-profile cycles on ONE running renderer.
+				// Non-CopyLive (ApplyPolicy::RestartRenderer) keys stay constant on the heavy stack throughout, while all genuine CopyLive
+				// axes vary across [0..7]. Transitions fire at f = 9 + 8*step so step=7 -> [0] at f=65 and step=23 -> [0] at f=193,
+				// ensuring memorySamples[8] (f=72) and memorySamples[24] (f=200) both sample heavy profile [0] after 7 frames of dwell!
+				static const char* const kTortureFixedBase =
+					"deband_vp: on\nlow_bitrate_handling: auto\ndetail_pulse_stabilise: on\ndetail_pulse_cap: 1.45\n"
+					"texture_restore: statistical\ntexture_restore_cap: 1.5\nappearance: on\nappearance_room: auto\n"
+					"appearance_strength: 0.85\ndv_trims: on\noptical_flow: on\ntemporal_dither: sigma_delta\n";
+				static const char* const kTortureFixedDefaultAndGlobal =
+					"[vprenderer.Default]\nappearance: on\nappearance_room: auto\nappearance_strength: 0.85\n"
+					"dv_trims: on\ntemporal_dither: sigma_delta\n"
+					"[vpv]\nresync_event: on\nframe_analysis_store: on\n";
+				const std::string kTortureConfigs[8] = {
+					// [0] Heavy CopyLive anchor (sampled at f=72 post-cycle-1 and f=200 post-cycle-3)
+					std::string(kTortureFixedBase) +
+						"dejudder_strength: 0.45\ndejudder_est_split: on\nadaptive_downscale: on\nadaptive_upscale: on\nupscale_route: rebased_only\npreserve_extended_range: on\ndither_grain_tolerance_scale: 1.0\n" +
+						kTortureFixedDefaultAndGlobal +
+						"[vprenderer.viewport]\nblank_left: 0\nblank_right: 0\n"
+						"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\ncamera_link: report\n"
+						"[vpv.camera]\ncamera_model: on\ncamera_ahead_fit: on\ncamera_model_overlay: off\n",
+					// [1] Scaler & camera off, light dejudder
+					std::string(kTortureFixedBase) +
+						"dejudder_strength: 0.20\ndejudder_est_split: off\nadaptive_downscale: off\nadaptive_upscale: off\nupscale_route: off\npreserve_extended_range: off\ndither_grain_tolerance_scale: 1.50\n" +
+						kTortureFixedDefaultAndGlobal +
+						"[vprenderer.viewport]\nblank_left: 0\nblank_right: 0\n"
+						"[vpv.skeleton]\nanalysis_lane: shadow\nskeleton_gpu_gap: off\nanalysis_lane_chunk_us: 2000\ncamera_link: off\n"
+						"[vpv.camera]\ncamera_model: off\ncamera_ahead_fit: off\ncamera_model_overlay: off\n",
+					// [2] Stronger dejudder + sdr_tone_shape + upscale_route=always_4k
+					std::string(kTortureFixedBase) +
+						"dejudder_strength: 0.55\ndejudder_est_split: on\nadaptive_downscale: on\nadaptive_upscale: on\nupscale_route: always_4k\nsdr_tone_shape: knee\nsdr_knee_start: 0.80\nsdr_white_headroom: 0.15\npreserve_extended_range: on\ndither_grain_tolerance_scale: 1.25\n" +
+						kTortureFixedDefaultAndGlobal +
+						"[vprenderer.viewport]\nblank_left: 0\nblank_right: 0\n"
+						"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 3000\ncamera_link: report\n"
+						"[vpv.camera]\ncamera_model: on\ncamera_ahead_fit: off\ncamera_model_overlay: off\n",
+					// [3] Dejudder 0 + lane off
+					std::string(kTortureFixedBase) +
+						"dejudder_strength: 0\ndejudder_est_split: off\nadaptive_downscale: off\nadaptive_upscale: on\nupscale_route: rebased_only\npreserve_extended_range: on\ndither_grain_tolerance_scale: 1.0\n" +
+						kTortureFixedDefaultAndGlobal +
+						"[vprenderer.viewport]\nblank_left: 0\nblank_right: 0\n"
+						"[vpv.skeleton]\nanalysis_lane: off\nskeleton_gpu_gap: off\nanalysis_lane_chunk_us: 0\ncamera_link: off\n"
+						"[vpv.camera]\ncamera_model: off\ncamera_ahead_fit: off\ncamera_model_overlay: off\n",
+					// [4] Tight 250us lane chunk + camera residual overlay
+					std::string(kTortureFixedBase) +
+						"dejudder_strength: 0.40\ndejudder_est_split: on\nadaptive_downscale: on\nadaptive_upscale: on\nupscale_route: rebased_only\npreserve_extended_range: on\ndither_grain_tolerance_scale: 2.00\n" +
+						kTortureFixedDefaultAndGlobal +
+						"[vprenderer.viewport]\nblank_left: 0\nblank_right: 0\n"
+						"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 250\ncamera_link: report\n"
+						"[vpv.camera]\ncamera_model: on\ncamera_ahead_fit: on\ncamera_model_overlay: residual\n",
+					// [5] Viewport blanking ON + adaptive scalers off
+					std::string(kTortureFixedBase) +
+						"dejudder_strength: 0.15\ndejudder_est_split: off\nadaptive_downscale: off\nadaptive_upscale: off\nupscale_route: off\npreserve_extended_range: off\ndither_grain_tolerance_scale: 1.10\n" +
+						kTortureFixedDefaultAndGlobal +
+						"[vprenderer.viewport]\nblank_left: 32\nblank_right: 32\n"
+						"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\ncamera_link: off\n"
+						"[vpv.camera]\ncamera_model: on\ncamera_ahead_fit: off\ncamera_model_overlay: off\n",
+					// [6] Viewport blanking OFF + high dejudder & adaptive upscale
+					std::string(kTortureFixedBase) +
+						"dejudder_strength: 0.65\ndejudder_est_split: on\nadaptive_downscale: on\nadaptive_upscale: on\nupscale_route: rebased_only\npreserve_extended_range: on\ndither_grain_tolerance_scale: 1.35\n" +
+						kTortureFixedDefaultAndGlobal +
+						"[vprenderer.viewport]\nblank_left: 0\nblank_right: 0\n"
+						"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\ncamera_link: report\n"
+						"[vpv.camera]\ncamera_model: on\ncamera_ahead_fit: on\ncamera_model_overlay: off\n",
+					// [7] Shadow lane + asymmetric viewport blanking
+					std::string(kTortureFixedBase) +
+						"dejudder_strength: 0.30\ndejudder_est_split: off\nadaptive_downscale: on\nadaptive_upscale: off\nupscale_route: off\npreserve_extended_range: on\ndither_grain_tolerance_scale: 1.75\n" +
+						kTortureFixedDefaultAndGlobal +
+						"[vprenderer.viewport]\nblank_left: 16\nblank_right: 24\n"
+						"[vpv.skeleton]\nanalysis_lane: shadow\nskeleton_gpu_gap: off\nanalysis_lane_chunk_us: 1500\ncamera_link: off\n"
+						"[vpv.camera]\ncamera_model: off\ncamera_ahead_fit: off\ncamera_model_overlay: off\n"
 				};
 				const size_t numTortureProfiles = sizeof(kTortureConfigs) / sizeof(kTortureConfigs[0]);
 
@@ -2489,71 +3089,103 @@ namespace VideoProcessorTest
 				optTorture.rateNum = 60000;
 				optTorture.rateDen = 1001;
 				optTorture.framePeriodMs = 17;
-				optTorture.totalFrames = 176; // 8 warmup + 24 * 7 frames = 24 live transitions
+				optTorture.totalFrames = 204; // 8 warmup + 24 * 8 frames + 4 tail frames (step=7 at f=65 -> [0], step=23 at f=193 -> [0])
 				optTorture.warmupFrames = 8;
 				optTorture.pqHdr = true;
 				optTorture.applySnapshotBeforeBuild = true;
 				optTorture.allowOccludedOffscreen = allowOffscreenOccluded;
-				optTorture.memorySampleStride = 14;
-				optTorture.captureAtFrames = { 12, 88, 170 };
+				optTorture.memorySampleStride = 8; // samples at f = 8, 16, ..., 72 (post-cycle-1 [0]), ..., 200 (post-cycle-3 [0])
+				optTorture.captureAtFrames = { 12, 96, 198 };
 				optTorture.onFrame = [&, numTortureProfiles](int f, IVideoRenderer& r, IVideoRenderer* ext, std::vector<BYTE>& slotBuf) -> FrameAction {
 					const std::vector<BYTE>& src = clip1080[static_cast<size_t>(f) % clip1080.size()];
 					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 					VpvCalls::SetAmbientLux(ext, 5.0 + static_cast<double>((f * 7) % 110), true, static_cast<double>(f) * 0.017);
-					if (f >= 8 && ((f - 8) % 7 == 0))
+					if (f >= 9 && ((f - 9) % 8 == 0))
 					{
-						const size_t step = static_cast<size_t>((f - 8) / 7);
-						const char* body = kTortureConfigs[(step + 1) % numTortureProfiles];
+						const size_t step = static_cast<size_t>((f - 9) / 8);
+						if (step < 24)
 						{
-							std::ofstream outCfg(cfgPath, std::ios::trunc);
-							outCfg << "[general]\npersist_profile_selection: false\n"
-								   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
-								   << body
-								   << "[vpv]\nresync_event: on\nframe_analysis_store: on\n";
-						}
-						ConfigFile nextCfg;
-						std::string err;
-						UnifiedProfileRuntime::Runtime rt;
-						if (nextCfg.Load(cfgPath) && rt.Initialize(nextCfg, {}, err))
-						{
-							const auto snap = rt.GetSnapshot();
-							CString active;
-							bool restart = false, live = false;
-							if (snap && r.ApplyApplicationState(*snap, active, restart, live))
+							const std::string& body = kTortureConfigs[(step + 1) % numTortureProfiles];
 							{
-								++tortureAppliedCount;
-								if (restart)
-									++tortureRestartFlagCount;
-								else
-									++tortureLiveCount;
+								std::ofstream outCfg(cfgPath, std::ios::trunc);
+								outCfg << "[general]\npersist_profile_selection: false\n"
+									   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
+									   << body;
 							}
+							bool restart = false, live = false;
+							ApplyConfigLiveOrAssert(r, cfgPath, restart, live,
+								"Phase6d torture step " + std::to_string(step));
+							++tortureAppliedCount;
+							if (restart)
+								++tortureRestartFlagCount;
+							if (live && !restart)
+								++tortureLiveCount;
 						}
 					}
 					return FrameAction{};
 				};
 				legTorture = RunSoakLeg(optTorture, clip1080, nvMon, cfgPath);
-				verifyLeg(optTorture.name, legTorture);
-				Assert::IsTrue(tortureAppliedCount >= 24,
-					WideOf("Phase 6d: expected >= 24 rapid-fire live ApplyApplicationState calls, got " +
+				verifyLeg(optTorture.name, legTorture, 3u, true, false);
+				Assert::AreEqual(24, tortureAppliedCount,
+					WideOf("Phase 6d: expected 24 rapid-fire live ApplyApplicationState calls, got " +
 						std::to_string(tortureAppliedCount)).c_str());
-				Assert::IsTrue(legTorture.captureJsons.size() >= 3,
-					L"Phase 6d: expected 3 verified captures across rapid-fire torture loop");
-				if (legTorture.memorySamples.size() >= 2)
+				Assert::AreEqual(24, tortureLiveCount,
+					WideOf("Phase 6d: expected all 24 CopyLive torture steps to apply live without restart, got " +
+						std::to_string(tortureLiveCount)).c_str());
+				Assert::AreEqual(0, tortureRestartFlagCount,
+					WideOf("Phase 6d: live ApplyApplicationState torture flagged restart " +
+						std::to_string(tortureRestartFlagCount) + " time(s)").c_str());
+				Assert::AreEqual(0, legTorture.restarts,
+					L"Phase 6d: live ApplyApplicationState torture triggered renderer restart callback");
+
+				// Sample index 8 corresponds to f = 8 + 8*8 = 72 (f >= 64, after full cycle-1 warm-up, active on heavy kTortureConfigs[0]);
+				// final sample index 24 corresponds to f = 8 + 24*8 = 200 (after cycle-3, active on the exact same heavy kTortureConfigs[0]).
+				Assert::IsTrue(legTorture.memorySamples.size() >= 25,
+					WideOf("Phase 6d: insufficient torture memory samples (" +
+						std::to_string(legTorture.memorySamples.size()) + ")").c_str());
+				const MemorySample& postCycle1Heavy = legTorture.memorySamples[8];
+				const MemorySample& postCycle3Heavy = legTorture.memorySamples[24];
+				Assert::IsTrue(postCycle1Heavy.frameIndex >= 64,
+					L"Phase 6d: post-cycle-1 memory anchor must be sampled after cycle-1 warm-up (f >= 64)");
+				tortureVramStart = postCycle1Heavy.vramMiB;
+				tortureVramEnd = postCycle3Heavy.vramMiB;
+				tortureVramDelta = tortureVramEnd - tortureVramStart;
+				tortureRamPrivStart = postCycle1Heavy.privateBytesMiB;
+				tortureRamPrivEnd = postCycle3Heavy.privateBytesMiB;
+				tortureRamPrivDelta = tortureRamPrivEnd - tortureRamPrivStart;
+				const double tortureWsDelta = postCycle3Heavy.workingSetMiB - postCycle1Heavy.workingSetMiB;
+
+				Assert::IsTrue(tortureVramStart > 0.0 && tortureRamPrivStart > 0.0 && postCycle1Heavy.workingSetMiB > 0.0,
+					L"Phase 6d: post-warmup VRAM/RAM sample reported 0.0 MiB");
+				Assert::IsTrue(tortureVramDelta <= 16.0,
+					WideOf("Phase 6d: VRAM leaked across cycles 2..3 on matching heavy profile (" +
+						std::to_string(tortureVramStart) + " -> " + std::to_string(tortureVramEnd) + " MiB)").c_str());
+				Assert::IsTrue(tortureRamPrivDelta <= 32.0 && tortureWsDelta <= 32.0,
+					WideOf("Phase 6d: Process RAM leaked across cycles 2..3 on matching heavy profile (priv " +
+						std::to_string(tortureRamPrivStart) + " -> " + std::to_string(tortureRamPrivEnd) + " MiB)").c_str());
+
+				int tortureVramRising = 0, tortureRamRising = 0;
+				const int postWarmSteps = 24 - 8;
+				for (size_t si = 9; si <= 24; ++si)
 				{
-					tortureVramStart = legTorture.memorySamples.front().vramMiB;
-					tortureVramEnd = legTorture.memorySamples.back().vramMiB;
-					tortureVramDelta = tortureVramEnd - tortureVramStart;
-					Assert::IsTrue(tortureVramDelta <= 48.0,
-						WideOf("Phase 6d: VRAM leaked across 24 rapid-fire config toggles (" +
-							std::to_string(tortureVramStart) + " -> " + std::to_string(tortureVramEnd) + " MiB)").c_str());
+					if (legTorture.memorySamples[si].vramMiB > legTorture.memorySamples[si - 1].vramMiB + 0.5)
+						++tortureVramRising;
+					if (legTorture.memorySamples[si].privateBytesMiB > legTorture.memorySamples[si - 1].privateBytesMiB + 0.5)
+						++tortureRamRising;
 				}
+				Assert::IsTrue(tortureVramRising < (postWarmSteps * 3) / 4,
+					WideOf("Phase 6d: monotonic VRAM climb detected across post-warmup torture cycles (" +
+						std::to_string(tortureVramRising) + "/" + std::to_string(postWarmSteps) + ")").c_str());
+				Assert::IsTrue(tortureRamRising < (postWarmSteps * 3) / 4,
+					WideOf("Phase 6d: monotonic RAM climb detected across post-warmup torture cycles (" +
+						std::to_string(tortureRamRising) + "/" + std::to_string(postWarmSteps) + ")").c_str());
 			}
 
 			std::ostringstream report;
 			report << "\n=========== VIRTUAL HDMI PHASE 6 SOAK SCORECARD ===========\n"
 				   << "Adapter Bound        : " << observedAdapter << "\n"
 				   << "Presentation Mode    : " << (anyOccludedOffscreen ? "OFFSCREEN GPU (DXGI_STATUS_OCCLUDED on isolated desktop; full RTX 3050 Ti render + pixel captures verified)" : "LIVE SWAPCHAIN PRESENT") << "\n"
-				   << "Total Real Frames    : " << totalFrames << " (Captures Verified=" << totalCaptures << ", 0 NaN/Corrupt)\n"
+				   << "Total Real Frames    : " << totalFrames << " (Captures Verified=" << totalCaptures << ", GpuPasses=" << totalGpuPassesP6 << ", 0 Unattributed, 0 NaN/Corrupt)\n"
 				   << "6a Deband Toggle     : OFF(" << cvBase.sha256.substr(0, 12) << ") != ON(" << cvDebandOn.sha256.substr(0, 12)
 				   << ") -> Revert(" << cvDebandOff.sha256.substr(0, 12) << ") BIT-EXACT PASS\n"
 				   << "6a CAM16 Sweep       : OFF(" << cvAppOff.sha256.substr(0, 12) << ") != 0.30(" << cvApp03.sha256.substr(0, 12)
@@ -2561,19 +3193,20 @@ namespace VideoProcessorTest
 				   << "6a Temporal Dither   : OFF(" << cvBase.sha256.substr(0, 12) << ") != SigmaDelta(" << cvDitherSd.sha256.substr(0, 12) << ") PASS\n"
 				   << "6a Re-Base Scaler    : 1080p->4K Native(" << cvDownOff.sha256.substr(0, 12) << ") != 720p(" << cvDownOn.sha256.substr(0, 12)
 				   << ") -> Revert(" << cvDownRevert.sha256.substr(0, 12) << ") [" << legRebaseOn.sourceStatus << "]\n"
-				   << "6a Detail Pulse      : ON(cap=1.5) valid=" << (cvDetailPulse.valid ? "PASS" : "FAIL") << "\n"
+				   << "6a Detail Pulse      : OFF(" << cvDetailPulseOff.sha256.substr(0, 12) << ") != ON(" << cvDetailPulse.sha256.substr(0, 12) << ") PASS\n"
 				   << "6a Vector/Dejudder   : ON=[" << legDejOn.dejudderStatus << "] vs OFF=[" << legDejOff.dejudderStatus << "] PASS\n"
 				   << "6a Live Hot-Reload   : applied=" << (hotReloadApplied ? "true" : "false")
 				   << " noRestart=" << (hotReloadLiveNoRestart ? "true" : "false")
-				   << " hash=" << hotHashBefore.substr(0, 12) << " -> " << hotHashAfter.substr(0, 12) << "\n"
+				   << " hash=" << hotHashBefore.substr(0, 12) << " != " << hotHashAfter.substr(0, 12) << " PASS\n"
 				   << "6b Frame Starvation  : 200ms + 500ms stalls -> GPU seq " << seqBeforeStall << " -> " << legStarve.finalGpuSourceSeq << " RESUMED PASS\n"
-				   << "6c Overload Recovery : 4000us=[" << legHealthy.fallbacksStatus << "] -> 200us=[" << legSqueezed.fallbacksStatus
-				   << "] -> 4000us=[" << legRecovered.fallbacksStatus << "] PASS\n"
-				   << "6d Kitchen-Sink AllOn: 36f PQ HDR all modules ON -> " << legKitchenSink.captureJsons.size() << " verified captures PASS\n"
+				   << "6c Overload Recovery : 4000us=[" << healthyFallbacks << "] -> 200us=[" << squeezedFallbacks
+				   << "] -> 4000us=[" << recoveredFallbacks << "] LIVE PASS\n"
+				   << "6d Kitchen-Sink AllOn: 36f DV Tunnel HDR all modules ON (hash != BaseOff) -> " << legKitchenSink.captureJsons.size() << " verified captures PASS\n"
 				   << "6d 24x Live Torture  : applied=" << tortureAppliedCount << " (live=" << tortureLiveCount
-				   << ", restartFlag=" << tortureRestartFlagCount << ") VRAM=" << std::fixed << std::setprecision(1)
+				   << ", restartFlag=" << tortureRestartFlagCount << ") post-warmup heavy VRAM=" << std::fixed << std::setprecision(1)
 				   << tortureVramStart << " -> " << tortureVramEnd << " MiB (delta=" << std::showpos << tortureVramDelta
-				   << std::noshowpos << " MiB) PASS\n"
+				   << std::noshowpos << " MiB); RAM priv=" << tortureRamPrivStart << " -> " << tortureRamPrivEnd
+				   << " MiB (delta=" << std::showpos << tortureRamPrivDelta << std::noshowpos << " MiB) PASS\n"
 				   << "===========================================================\n";
 			Logger::WriteMessage(report.str().c_str());
 			Assert::IsTrue(p6Failures.empty(), WideOf("Phase 6 failures: " + p6Failures).c_str());

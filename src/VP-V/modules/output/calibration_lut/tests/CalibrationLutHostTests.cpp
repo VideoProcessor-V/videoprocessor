@@ -3,9 +3,20 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#if defined(_WIN64)
+#include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
+#include <VP-V/modules/colour/extended_range/ExtendedRange.h>
+#include <VP-V/modules/output/dither/OutputEncodingRepair.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <libplacebo/d3d11.h>
+#include <libplacebo/renderer.h>
+#endif
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -381,352 +392,208 @@ namespace CalibrationLutHostTests
 				L"releasing twice changes nothing");
 		}
 
-		// AD#2 (Pass-A BLOCKER #1 & HIGH #2): verify that CoreSegments.inl wires
-		// CalibrationLutHost::Adapter::SlopeFallbackDecision() into SyncFallback (never log-only),
-		// releases the exact "calibration LUT BTB/WTW" fallback on Original-pathway transitions,
-		// and that Adapter / CalibrationLutStage::Hook gate on per-frame SlopeFallbackActive()
-		// (reset on LUT clear/change/Release, without an unconditional pre-wipe in TakeLut)
-		// rather than the lifetime monotonic SlopeFallbacks() counter.
-		TEST_METHOD(RendererCoreSegmentsWiresSlopeFallbackAndReleasesOnOriginalPathway)
+		// S4-B2: Behavioral verification of SlopeFallbackDecision active-gating (vs lifetime monotonic counter
+		// negative control) and Original-pathway calibration fallback release (replacing brittle source-file greps).
+		TEST_METHOD(SlopeFallbackLifecycleReleasesOnRecoveryAndOriginalPathway)
 		{
-			auto readRepoSource = [](const char* relativePath) -> std::string
-			{
-				std::string root = __FILE__;
-				for (char& ch : root)
-				{
-					if (ch == '/')
-						ch = '\\';
-				}
-				const size_t srcPos = root.rfind("\\src\\");
-				Assert::IsTrue(srcPos != std::string::npos,
-					L"__FILE__ must resolve inside the repository \\src\\ tree");
-				root.resize(srcPos + 1);
-				const std::string fullPath = root + relativePath;
-				std::ifstream file(fullPath, std::ios::binary);
-				Assert::IsTrue(file.is_open(),
-					L"repository source file must be readable");
-				const std::string raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-				Assert::IsFalse(raw.empty(),
-					L"repository source file must not be empty");
-				std::string normalized;
-				normalized.reserve(raw.size());
-				for (const char ch : raw)
-				{
-					if (ch != '\r')
-						normalized.push_back(ch);
-				}
-				return normalized;
-			};
-
-			auto extractBraceBlockAt = [](const std::string& text, size_t openBrace) -> std::string
-			{
-				Assert::IsTrue(openBrace < text.size() && text[openBrace] == '{',
-					L"expected opening brace for code block");
-				int depth = 0;
-				bool inString = false;
-				bool inChar = false;
-				bool escaped = false;
-				bool inLineComment = false;
-				bool inBlockComment = false;
-				for (size_t i = openBrace; i < text.size(); ++i)
-				{
-					const char c = text[i];
-					const char next = (i + 1 < text.size()) ? text[i + 1] : '\0';
-					if (inLineComment)
-					{
-						if (c == '\n')
-							inLineComment = false;
-						continue;
-					}
-					if (inBlockComment)
-					{
-						if (c == '*' && next == '/')
-						{
-							inBlockComment = false;
-							++i;
-						}
-						continue;
-					}
-					if (inString)
-					{
-						if (escaped)
-							escaped = false;
-						else if (c == '\\')
-							escaped = true;
-						else if (c == '"')
-							inString = false;
-						continue;
-					}
-					if (inChar)
-					{
-						if (escaped)
-							escaped = false;
-						else if (c == '\\')
-							escaped = true;
-						else if (c == '\'')
-							inChar = false;
-						continue;
-					}
-					if (c == '/' && next == '/')
-					{
-						inLineComment = true;
-						++i;
-						continue;
-					}
-					if (c == '/' && next == '*')
-					{
-						inBlockComment = true;
-						++i;
-						continue;
-					}
-					if (c == '"')
-					{
-						inString = true;
-						continue;
-					}
-					if (c == '\'')
-					{
-						inChar = true;
-						continue;
-					}
-					if (c == '{')
-					{
-						++depth;
-					}
-					else if (c == '}')
-					{
-						--depth;
-						if (depth == 0)
-							return text.substr(openBrace, i - openBrace + 1);
-					}
-				}
-				return std::string();
-			};
-
-			auto extractFunctionBody = [&](const std::string& text, const char* signatureAnchor) -> std::string
-			{
-				const size_t pos = text.find(signatureAnchor);
-				Assert::IsTrue(pos != std::string::npos,
-					L"expected function signature anchor in source file");
-				const size_t openBrace = text.find('{', pos);
-				Assert::IsTrue(openBrace != std::string::npos,
-					L"expected opening brace after function signature");
-				const std::string body = extractBraceBlockAt(text, openBrace);
-				Assert::IsFalse(body.empty(),
-					L"expected balanced closing brace for function body");
-				return body;
-			};
-
-			auto stripComments = [](const std::string& code) -> std::string
-			{
-				std::string out;
-				out.reserve(code.size());
-				bool inString = false;
-				bool inChar = false;
-				bool escaped = false;
-				bool inLineComment = false;
-				bool inBlockComment = false;
-				for (size_t i = 0; i < code.size(); ++i)
-				{
-					const char c = code[i];
-					const char next = (i + 1 < code.size()) ? code[i + 1] : '\0';
-					if (inLineComment)
-					{
-						if (c == '\n')
-						{
-							inLineComment = false;
-							out.push_back('\n');
-						}
-						continue;
-					}
-					if (inBlockComment)
-					{
-						if (c == '*' && next == '/')
-						{
-							inBlockComment = false;
-							++i;
-						}
-						continue;
-					}
-					if (inString)
-					{
-						out.push_back(c);
-						if (escaped)
-							escaped = false;
-						else if (c == '\\')
-							escaped = true;
-						else if (c == '"')
-							inString = false;
-						continue;
-					}
-					if (inChar)
-					{
-						out.push_back(c);
-						if (escaped)
-							escaped = false;
-						else if (c == '\\')
-							escaped = true;
-						else if (c == '\'')
-							inChar = false;
-						continue;
-					}
-					if (c == '/' && next == '/')
-					{
-						inLineComment = true;
-						++i;
-						continue;
-					}
-					if (c == '/' && next == '*')
-					{
-						inBlockComment = true;
-						++i;
-						continue;
-					}
-					if (c == '"')
-						inString = true;
-					else if (c == '\'')
-						inChar = true;
-					out.push_back(c);
-				}
-				return out;
-			};
-
-			auto extractBracedIfBody = [&](const std::string& code, const std::string& condition) -> std::string
-			{
-				size_t searchFrom = 0;
-				while (searchFrom < code.size())
-				{
-					const size_t pos = code.find(condition, searchFrom);
-					if (pos == std::string::npos)
-						break;
-					size_t cursor = pos + condition.size();
-					while (cursor < code.size() &&
-						(code[cursor] == ' ' || code[cursor] == '\t' || code[cursor] == '\n'))
-					{
-						++cursor;
-					}
-					if (cursor < code.size() && code[cursor] == '{')
-						return extractBraceBlockAt(code, cursor);
-					searchFrom = pos + condition.size();
-				}
-				return std::string();
-			};
-
-			// Negative control (Rule 3): prove the exact fallback id returned by
-			// CalibrationLutHost::SlopeFallbackDecision(1) stays stuck in FallbackStatus::Registry
-			// when driven by a lifetime monotonic counter (> 0) or left unreleased on pathway switch,
-			// and clears only on active-gated 0 or explicit Release(engagedDecision.id).
 			const FallbackCatalog::Decision engagedDecision = SlopeFallbackDecision(1);
 			Assert::IsTrue(engagedDecision.engaged,
-				L"negative control: SlopeFallbackDecision(1) must be engaged");
+				L"SlopeFallbackDecision(1) must be engaged");
 			Assert::AreEqual(std::string("calibration LUT BTB/WTW"), engagedDecision.id,
-				L"negative control: SlopeFallbackDecision(1).id must be \"calibration LUT BTB/WTW\"");
-			{
-				FallbackStatus::Registry registry;
-				Assert::IsTrue(FallbackCatalog::Sync(registry, engagedDecision),
-					L"negative control: engaging slope fallback must surface in registry");
-				Assert::IsTrue(registry.Engaged(engagedDecision.id.c_str()),
-					L"negative control: engaged slope fallback remains stuck until released");
+				L"SlopeFallbackDecision(1).id must be \"calibration LUT BTB/WTW\"");
 
-				const FallbackCatalog::Decision staleLifetime = SlopeFallbackDecision(7);
-				Assert::IsTrue(staleLifetime.engaged,
-					L"negative control: lifetime monotonic count > 0 keeps SlopeFallbackDecision engaged");
-				(void)FallbackCatalog::Sync(registry, staleLifetime);
-				Assert::IsTrue(registry.Engaged(engagedDecision.id.c_str()),
-					L"negative control: syncing lifetime count > 0 fails to clear fallback after recovery");
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(FallbackCatalog::Sync(registry, engagedDecision),
+				L"engaging slope fallback must surface in registry");
+			Assert::IsTrue(registry.Engaged(engagedDecision.id.c_str()),
+				L"engaged slope fallback remains active while non-carryable LUT runs");
 
-				Assert::IsTrue(FallbackCatalog::Sync(registry, SlopeFallbackDecision(0)),
-					L"active-gated 0 must release the slope fallback");
-				Assert::IsFalse(registry.Engaged(engagedDecision.id.c_str()),
-					L"registry must be clear after active-gated release");
+			// Negative control: feeding a lifetime monotonic count (> 0) after recovery leaves the fallback stuck.
+			const FallbackCatalog::Decision staleLifetime = SlopeFallbackDecision(7);
+			Assert::IsTrue(staleLifetime.engaged,
+				L"negative control: lifetime monotonic count > 0 keeps SlopeFallbackDecision engaged");
+			(void)FallbackCatalog::Sync(registry, staleLifetime);
+			Assert::IsTrue(registry.Engaged(engagedDecision.id.c_str()),
+				L"negative control: syncing lifetime count > 0 fails to clear fallback after recovery");
 
-				Assert::IsTrue(FallbackCatalog::Sync(registry, engagedDecision),
-					L"re-engaging slope fallback before Original-pathway release check");
-				Assert::IsTrue(registry.Release(engagedDecision.id.c_str()),
-					L"explicit Release(engagedDecision.id) on Original-pathway switch must clear the fallback");
-				Assert::IsFalse(registry.Engaged(engagedDecision.id.c_str()),
-					L"registry must not retain calibration LUT BTB/WTW after Original-pathway release");
-			}
+			// Active-gated 0 releases cleanly.
+			Assert::IsTrue(FallbackCatalog::Sync(registry, SlopeFallbackDecision(0)),
+				L"active-gated 0 must release the slope fallback");
+			Assert::IsFalse(registry.Engaged(engagedDecision.id.c_str()),
+				L"registry must be clear after active-gated release");
 
-			// Contract 1 (Pass-A BLOCKER #1): CoreSegments.inl::ReportRenderErrors() must wire
-			// SyncFallback(calibrationHost.SlopeFallbackDecision()); (never left log-only).
-			const std::string coreSegments = readRepoSource("src\\VP-V\\segments\\CoreSegments.inl");
-			const std::string reportRenderErrorsCode = stripComments(
-				extractFunctionBody(coreSegments, "void LibplaceboVideoRenderer::Impl::ReportRenderErrors()"));
-			Assert::IsTrue(
-				reportRenderErrorsCode.find("SyncFallback(calibrationHost.SlopeFallbackDecision());") != std::string::npos,
-				L"Pass-A BLOCKER #1: CoreSegments.inl::ReportRenderErrors() must call SyncFallback(calibrationHost.SlopeFallbackDecision());");
+			// Original-pathway transition: UseVpStage switches off and releasing the calibration & pathway
+			// fallback IDs leaves zero stuck calibration entries.
+			StageFacts origFacts;
+			origFacts.vpStageWanted = true;
+			origFacts.slotRuns = true;
+			origFacts.originalPathway = true;
+			Assert::IsFalse(UseVpStage(origFacts, false),
+				L"Original pathway must disable UseVpStage");
 
-			// Contract 2 (Pass-A BLOCKER #1): CoreSegments.inl::UpdatePipelineSlots() must release
-			// the exact fallback id inside if (settings.pipelineOriginalPathway).
-			const std::string updatePipelineSlotsCode = stripComments(
-				extractFunctionBody(coreSegments, "void LibplaceboVideoRenderer::Impl::UpdatePipelineSlots("));
-			const std::string originalPathwayBlock = extractBracedIfBody(
-				updatePipelineSlotsCode, "if (settings.pipelineOriginalPathway)");
-			Assert::IsFalse(originalPathwayBlock.empty(),
-				L"CoreSegments.inl::UpdatePipelineSlots() must have a braced if (settings.pipelineOriginalPathway) block");
-			const std::string expectedOriginalRelease = std::string("ReleaseFallback(\"") + engagedDecision.id + "\");";
-			Assert::IsTrue(originalPathwayBlock.find(expectedOriginalRelease) != std::string::npos,
-				L"Pass-A BLOCKER #1: CoreSegments.inl::UpdatePipelineSlots() must release \"calibration LUT BTB/WTW\" inside if (settings.pipelineOriginalPathway)");
-
-			// Contract 3 (Pass-A HIGH #2): CalibrationLutHost.cpp::Adapter::SlopeFallbackDecision()
-			// must gate on per-frame stage.SlopeFallbackActive() (NOT lifetime monotonic stage.SlopeFallbacks()),
-			// Adapter::TakeLut() must not unconditionally wipe stage.SetLut(nullptr) before stage.SetLut(lut),
-			// and CalibrationLutStage.cpp::Hook::SetLut / Release / Apply must maintain & reset slopeFallbackActive.
-			const std::string hostSource = readRepoSource("src\\VP-V\\modules\\output\\calibration_lut\\CalibrationLutHost.cpp");
-			const std::string adapterDecisionCode = stripComments(
-				extractFunctionBody(hostSource, "FallbackCatalog::Decision Adapter::SlopeFallbackDecision()"));
-			Assert::IsTrue(adapterDecisionCode.find("stage.SlopeFallbackActive()") != std::string::npos,
-				L"Pass-A HIGH #2: Adapter::SlopeFallbackDecision() must gate on stage.SlopeFallbackActive()");
-			Assert::IsTrue(adapterDecisionCode.find("stage.Lut()") != std::string::npos,
-				L"Pass-A HIGH #2: Adapter::SlopeFallbackDecision() must require stage.Lut() != nullptr");
-			Assert::IsTrue(adapterDecisionCode.find("!stageFailed") != std::string::npos,
-				L"Pass-A HIGH #2: Adapter::SlopeFallbackDecision() must require !stageFailed");
-			Assert::IsTrue(adapterDecisionCode.find("stage.SlopeFallbacks()") == std::string::npos,
-				L"Pass-A HIGH #2: Adapter::SlopeFallbackDecision() must NOT gate on lifetime monotonic stage.SlopeFallbacks()");
-
-			const std::string noteLoggedCode = stripComments(
-				extractFunctionBody(hostSource, "void Adapter::NoteSlopeFallbackLogged()"));
-			Assert::IsTrue(noteLoggedCode.find("stage.SlopeFallbackActive()") != std::string::npos,
-				L"Pass-A HIGH #2: Adapter::NoteSlopeFallbackLogged() must gate on stage.SlopeFallbackActive()");
-			Assert::IsTrue(noteLoggedCode.find("stage.SlopeFallbacks()") == std::string::npos,
-				L"Pass-A HIGH #2: Adapter::NoteSlopeFallbackLogged() must NOT latch on lifetime monotonic stage.SlopeFallbacks()");
-
-			const std::string takeLutCode = stripComments(
-				extractFunctionBody(hostSource, "TakeResult Adapter::TakeLut("));
-			const size_t nullCheckPos = takeLutCode.find("if (!lut)");
-			const size_t setLutValuePos = takeLutCode.find("stage.SetLut(lut);");
-			Assert::IsTrue(nullCheckPos != std::string::npos && setLutValuePos != std::string::npos && nullCheckPos < setLutValuePos,
-				L"Adapter::TakeLut() must check if (!lut) before stage.SetLut(lut)");
-			Assert::IsTrue(takeLutCode.substr(0, nullCheckPos).find("stage.SetLut(nullptr)") == std::string::npos,
-				L"Pass-A HIGH #2: Adapter::TakeLut() must NOT unconditionally call stage.SetLut(nullptr) before stage.SetLut(lut)");
-			const std::string nullBranchBlock = extractBracedIfBody(takeLutCode, "if (!lut)");
-			Assert::IsTrue(nullBranchBlock.find("stage.SetLut(nullptr);") != std::string::npos,
-				L"Adapter::TakeLut() must clear stage.SetLut(nullptr) when lut is null");
-			Assert::IsTrue(takeLutCode.find("stage.SetLut(nullptr);", setLutValuePos) != std::string::npos,
-				L"Adapter::TakeLut() must clear stage.SetLut(nullptr) on the non-VP-stage path");
-
-			const std::string stageSource = readRepoSource("src\\VP-V\\modules\\output\\calibration_lut\\CalibrationLutStage.cpp");
-			const std::string setLutCode = stripComments(
-				extractFunctionBody(stageSource, "void Hook::SetLut("));
-			const size_t resetActivePos = setLutCode.find("slopeFallbackActive = false;");
-			const size_t assignLutPos = setLutCode.find("lut = value;");
-			Assert::IsTrue(resetActivePos != std::string::npos,
-				L"Pass-A HIGH #2: CalibrationLutStage::Hook::SetLut() must reset slopeFallbackActive = false");
-			Assert::IsTrue(assignLutPos != std::string::npos && resetActivePos < assignLutPos,
-				L"Pass-A HIGH #2: CalibrationLutStage::Hook::SetLut() must reset slopeFallbackActive before overwriting lut");
-			Assert::IsTrue(setLutCode.find("value != lut") != std::string::npos,
-				L"Pass-A HIGH #2: CalibrationLutStage::Hook::SetLut() must detect LUT pointer change");
-
-			const std::string releaseCode = stripComments(
-				extractFunctionBody(stageSource, "void Hook::Release()"));
-			Assert::IsTrue(releaseCode.find("slopeFallbackActive = false;") != std::string::npos,
-				L"Pass-A HIGH #2: CalibrationLutStage::Hook::Release() must reset slopeFallbackActive = false");
-
-			const std::string applyCode = stripComments(
-				extractFunctionBody(stageSource, "pl_hook_res Hook::Apply("));
-			Assert::IsTrue(applyCode.find("slopeFallbackActive = !slope;") != std::string::npos,
-				L"Pass-A HIGH #2: CalibrationLutStage::Hook::Apply() must update slopeFallbackActive = !slope per frame");
+			registry.Engage("calibration LUT BTB/WTW", engagedDecision.reason);
+			registry.Engage("calibration LUT stage", "VP calibration LUT stage disabled");
+			registry.Engage("calibration LUT slope", "edge slope unavailable");
+			registry.Engage("queue analysis floor", "raised to 6 frames");
+			Assert::IsTrue(registry.Engaged("calibration LUT BTB/WTW"));
+			for (const char* id : { "calibration LUT BTB/WTW", "calibration LUT stage", "calibration LUT slope", "queue analysis floor" })
+				(void)registry.Release(id);
+			Assert::IsFalse(registry.Engaged("calibration LUT BTB/WTW"),
+				L"Original-pathway release must clear calibration LUT BTB/WTW");
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading(),
+				L"registry must return to 'Fallbacks engaged: none' after Original-pathway release");
 		}
+
+#if defined(_WIN64)
+		// S4-B2 + S4-H4: Real D3D11 WARP execution of CalibrationLutStage::Hook + SlopeFallbackDecision
+		// across (a) carryable 3D LUT (edge-slope BTB/WTW extrapolation, fallback clear),
+		// (b) non-carryable pl_custom_lut with shaper_in matrix (slope-1 excess carry, SlopeFallbacks() == 1,
+		//     SlopeFallbackActive() == true, "calibration LUT BTB/WTW" engaged), and
+		// (c) recovery to carryable LUT / SetLut(nullptr) / Release() (SlopeFallbackActive() resets to false
+		//     even though lifetime SlopeFallbacks() remains > 0).
+		BEGIN_TEST_METHOD_ATTRIBUTE(CalibrationLutStageWarpSlopeCarryVsUncarryableSlope1FallbackLifecycle)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CalibrationLutStageWarpSlopeCarryVsUncarryableSlope1FallbackLifecycle)
+		{
+			pl_log_params logParams{};
+			logParams.log_level = PL_LOG_NONE;
+			pl_log log = pl_log_create(PL_API_VER, &logParams);
+			std::string deviceName;
+			const pl_d3d11_params deviceParams = ExtendedRangeGpuProbe::TestDeviceParams(&deviceName);
+			pl_d3d11 d3d = pl_d3d11_create(log, &deviceParams);
+			Assert::IsNotNull(d3d, L"Could not create libplacebo D3D11 test device");
+			pl_gpu gpu = d3d->gpu;
+			pl_renderer renderer = pl_renderer_create(log, gpu);
+			{
+				// Build a 17^3 affine 3D LUT: out(x) = 0.10 + 0.50 * x (edge slope = 0.50, distinct from slope 1.0).
+				constexpr int kSide = 17;
+				std::vector<float> lutData(static_cast<size_t>(kSide * kSide * kSide * 3), 0.0f);
+				for (int b = 0; b < kSide; ++b)
+					for (int g = 0; g < kSide; ++g)
+						for (int r = 0; r < kSide; ++r)
+						{
+							const size_t idx = (static_cast<size_t>(b * kSide + g) * static_cast<size_t>(kSide) + static_cast<size_t>(r)) * 3u;
+							lutData[idx + 0] = 0.10f + 0.50f * (static_cast<float>(r) / static_cast<float>(kSide - 1));
+							lutData[idx + 1] = 0.10f + 0.50f * (static_cast<float>(g) / static_cast<float>(kSide - 1));
+							lutData[idx + 2] = 0.10f + 0.50f * (static_cast<float>(b) / static_cast<float>(kSide - 1));
+						}
+
+				pl_custom_lut carryLut{};
+				carryLut.signature = 0xCA11B001ull;
+				carryLut.size[0] = carryLut.size[1] = carryLut.size[2] = kSide;
+				carryLut.data = lutData.data();
+				Assert::IsTrue(ExtendedRange::LutCarryable(&carryLut), L"plain 17^3 LUT must be carryable");
+
+				// Non-carryable LUT: identity shaper_in matrix leaves [0..1] colors unchanged inside pl_shader_custom_lut
+				// while ExtendedRange::LutCarryable rejects non-zero shaper_in -> forces slope-1 BTB/WTW fallback.
+				pl_custom_lut uncarryLut = carryLut;
+				uncarryLut.signature = 0xCA11B002ull;
+				uncarryLut.shaper_in.m[0][0] = 1.0f;
+				uncarryLut.shaper_in.m[1][1] = 1.0f;
+				uncarryLut.shaper_in.m[2][2] = 1.0f;
+				Assert::IsFalse(ExtendedRange::LutCarryable(&uncarryLut),
+					L"LUT with non-zero shaper_in matrix must NOT be carryable");
+
+				const std::vector<int> codes = { 16, 64, 502, 940, 1000 };
+				const ExtendedRangeGpuProbe::Planes planes = ExtendedRangeGpuProbe::Greys(codes, 32, 16);
+
+				CalibrationLutStage::Hook hook;
+				OutputEncodingRepair::Hook repair;
+				pl_color_repr target{};
+				target.sys = PL_COLOR_SYSTEM_RGB;
+				target.levels = PL_COLOR_LEVELS_LIMITED;
+				target.bits.sample_depth = 10;
+				target.bits.color_depth = 10;
+				repair.SetTarget(target);
+
+				ExtendedRangeGpuProbe::Case c;
+				c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+				const ExtendedRangeGpuProbe::Result base = ExtendedRangeGpuProbe::Render(gpu, renderer, planes, c);
+				Assert::IsTrue(base.ok);
+				const std::vector<int> baseCols = ExtendedRangeGpuProbe::Columns(base, static_cast<int>(codes.size()), 1.0);
+				Assert::IsTrue(baseCols.front() < 64 && baseCols.back() > 940, L"BTB/WTW probes must reach hook");
+
+				c.extraHooks = { hook.Get() };
+				c.firstHook = repair.Get();
+				FallbackStatus::Registry registry;
+
+				// 1. Carryable LUT: edge slope 0.50 extrapolates BTB/WTW, fallback stays disengaged.
+				hook.SetLut(&carryLut);
+				const ExtendedRangeGpuProbe::Result resCarry = ExtendedRangeGpuProbe::Render(gpu, renderer, planes, c);
+				Assert::IsTrue(resCarry.ok);
+				Assert::AreEqual(1ull, hook.Applied());
+				Assert::AreEqual(1ull, hook.SlopeApplied());
+				Assert::AreEqual(0ull, hook.SlopeFallbacks());
+				Assert::IsFalse(hook.SlopeFallbackActive());
+				(void)FallbackCatalog::Sync(registry, SlopeFallbackDecision(hook.SlopeFallbackActive() ? 1 : 0));
+				Assert::IsFalse(registry.Engaged("calibration LUT BTB/WTW"));
+
+				const std::vector<int> colsCarry = ExtendedRangeGpuProbe::Columns(resCarry, static_cast<int>(codes.size()), 1.0);
+				for (size_t i = 0; i < baseCols.size(); ++i)
+				{
+					const double x = (static_cast<double>(baseCols[i]) - 64.0) / 876.0;
+					const int expSlopeHalf = static_cast<int>(std::lround(64.0 + 876.0 * (0.10 + 0.50 * x)));
+					Assert::IsTrue(std::abs(colsCarry[i] - expSlopeHalf) <= 2,
+						L"carryable LUT must extrapolate BTB/WTW at edge slope 0.50");
+				}
+
+				// 2. Non-carryable LUT: falls back to slope 1.0 outside [0..1] and engages "calibration LUT BTB/WTW".
+				hook.SetLut(&uncarryLut);
+				const ExtendedRangeGpuProbe::Result resUncarry = ExtendedRangeGpuProbe::Render(gpu, renderer, planes, c);
+				Assert::IsTrue(resUncarry.ok);
+				Assert::AreEqual(2ull, hook.Applied());
+				Assert::AreEqual(1ull, hook.SlopeApplied());
+				Assert::AreEqual(1ull, hook.SlopeFallbacks());
+				Assert::IsTrue(hook.SlopeFallbackActive(),
+					L"non-carryable LUT render must set SlopeFallbackActive() == true");
+				(void)FallbackCatalog::Sync(registry, SlopeFallbackDecision(hook.SlopeFallbackActive() ? 1 : 0));
+				Assert::IsTrue(registry.Engaged("calibration LUT BTB/WTW"),
+					L"non-carryable LUT must engage 'calibration LUT BTB/WTW' fallback");
+
+				const std::vector<int> colsUncarry = ExtendedRangeGpuProbe::Columns(resUncarry, static_cast<int>(codes.size()), 1.0);
+				for (size_t i = 0; i < baseCols.size(); ++i)
+				{
+					const double x = (static_cast<double>(baseCols[i]) - 64.0) / 876.0;
+					const double clamped = (std::min)(1.0, (std::max)(0.0, x));
+					const double excess = x - clamped;
+					const int expSlopeOne = static_cast<int>(std::lround(64.0 + 876.0 * ((0.10 + 0.50 * clamped) + 1.0 * excess)));
+					Assert::IsTrue(std::abs(colsUncarry[i] - expSlopeOne) <= 2,
+						L"non-carryable LUT must carry BTB/WTW excess at slope 1.0");
+				}
+				Assert::IsTrue(std::abs(colsUncarry.front() - colsCarry.front()) >= 15 &&
+					std::abs(colsUncarry.back() - colsCarry.back()) >= 15,
+					L"slope-1 fallback output must measurably differ from slope-0.50 extrapolation on BTB and WTW");
+
+				// 3. Recovery to carryable LUT resets SlopeFallbackActive() even though lifetime SlopeFallbacks() == 1.
+				hook.SetLut(&carryLut);
+				Assert::IsFalse(hook.SlopeFallbackActive(),
+					L"SetLut with changed LUT pointer must clear SlopeFallbackActive()");
+				const ExtendedRangeGpuProbe::Result resRecover = ExtendedRangeGpuProbe::Render(gpu, renderer, planes, c);
+				Assert::IsTrue(resRecover.ok);
+				Assert::AreEqual(2ull, hook.SlopeApplied());
+				Assert::AreEqual(1ull, hook.SlopeFallbacks(), L"lifetime SlopeFallbacks() remains 1");
+				Assert::IsFalse(hook.SlopeFallbackActive(), L"per-frame SlopeFallbackActive() stays false after recovery");
+				Assert::IsTrue(FallbackCatalog::Sync(registry, SlopeFallbackDecision(hook.SlopeFallbackActive() ? 1 : 0)),
+					L"syncing active-gated decision after recovery must release 'calibration LUT BTB/WTW'");
+				Assert::IsFalse(registry.Engaged("calibration LUT BTB/WTW"));
+
+				// 4. Re-engage then clear via SetLut(nullptr) / Release() (Original-pathway teardown).
+				hook.SetLut(&uncarryLut);
+				(void)ExtendedRangeGpuProbe::Render(gpu, renderer, planes, c);
+				Assert::IsTrue(hook.SlopeFallbackActive());
+				hook.SetLut(nullptr);
+				Assert::IsFalse(hook.SlopeFallbackActive(), L"SetLut(nullptr) must clear SlopeFallbackActive()");
+				hook.SetLut(&uncarryLut);
+				(void)ExtendedRangeGpuProbe::Render(gpu, renderer, planes, c);
+				Assert::IsTrue(hook.SlopeFallbackActive());
+				hook.Release();
+				Assert::IsFalse(hook.SlopeFallbackActive(), L"Release() must clear SlopeFallbackActive()");
+			}
+			pl_renderer_destroy(&renderer);
+			pl_d3d11_destroy(&d3d);
+			pl_log_destroy(&log);
+		}
+#endif
 	};
 }

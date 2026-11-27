@@ -63,6 +63,87 @@ namespace DvTwelveBitTapTestsNs
 		}
 	};
 
+	// Independent ITU-R BT.2100 12-bit narrow-range integer law (studio black 256, excursion 3504, full-range white 4095).
+	inline uint16_t Bt2100Limited12FromFull(uint32_t fullCode12)
+	{
+		return static_cast<uint16_t>(256u + (static_cast<uint64_t>(fullCode12) * 3504u + 2047u) / 4095u);
+	}
+
+	// RAII cleanup guards so throwing assertions never leave dangling stack-capturing lambdas or dirty global state.
+	struct ComputeOnceScope
+	{
+		bool prevEnabled = false;
+		ComputeOnce::ThreadFrame prevFrame;
+		ComputeOnceScope()
+			: prevEnabled(ComputeOnce::Enabled())
+			, prevFrame(ComputeOnce::Current())
+		{
+			ComputeOnce::SetEnabled(true);
+			ComputeOnce::Global().Reset();
+			ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+		}
+		~ComputeOnceScope()
+		{
+			ComputeOnce::Global().Reset();
+			ComputeOnce::Current() = prevFrame;
+			ComputeOnce::SetEnabled(prevEnabled);
+		}
+		ComputeOnceScope(const ComputeOnceScope&) = delete;
+		ComputeOnceScope& operator=(const ComputeOnceScope&) = delete;
+	};
+
+	struct DvRefusalScope
+	{
+		DvRefusalScope() { VpFrameAnalysis::ResetDvTapRefusals(); }
+		~DvRefusalScope() { VpFrameAnalysis::ResetDvTapRefusals(); }
+		DvRefusalScope(const DvRefusalScope&) = delete;
+		DvRefusalScope& operator=(const DvRefusalScope&) = delete;
+	};
+
+	struct PlanePoolScope
+	{
+		bool clearOnEnter = false;
+		explicit PlanePoolScope(bool clearEnter = false) : clearOnEnter(clearEnter)
+		{
+			if (clearOnEnter)
+				VpFrameAnalysis::ReleasePlanePool();
+		}
+		~PlanePoolScope() { VpFrameAnalysis::ReleasePlanePool(); }
+		PlanePoolScope(const PlanePoolScope&) = delete;
+		PlanePoolScope& operator=(const PlanePoolScope&) = delete;
+	};
+
+	struct HostConfigScope
+	{
+		VpFrameAnalysis::Host& host;
+		explicit HostConfigScope(VpFrameAnalysis::Host& h) : host(h) {}
+		~HostConfigScope() { host.Configure(false); }
+		HostConfigScope(const HostConfigScope&) = delete;
+		HostConfigScope& operator=(const HostConfigScope&) = delete;
+	};
+
+	struct TapScope
+	{
+		const void* owner = nullptr;
+		bool registered = false;
+		template <class Fn>
+		TapScope(const void* ow, Fn&& fn) : owner(ow), registered(true)
+		{
+			Tap::Register(owner, std::forward<Fn>(fn));
+		}
+		void Release()
+		{
+			if (registered)
+			{
+				Tap::Unregister(owner);
+				registered = false;
+			}
+		}
+		~TapScope() { Release(); }
+		TapScope(const TapScope&) = delete;
+		TapScope& operator=(const TapScope&) = delete;
+	};
+
 	// The production path: Host::OnArrival begins the record, the worker drains it, and the registered sink gets the frame's tap view.
 	struct Delivery
 	{
@@ -72,17 +153,16 @@ namespace DvTwelveBitTapTestsNs
 
 	Delivery ThroughHost(const AnalysisLumaSource& in, uint64_t seq)
 	{
-		VpFrameAnalysis::Host host;
 		Delivery d;
-		Tap::Register(&host, [&d](const SourceFrameView& v) { d.got = true; d.view = v; });
+		VpFrameAnalysis::Host host;
+		HostConfigScope hostScope(host);
+		TapScope tapScope(&host, [&d](const SourceFrameView& v) { d.got = true; d.view = v; });
 		host.Owner(&host).Configure(true, false, false);
 		host.Worker().Stop();
 		AnalysisLumaSource source = in;
 		VpFrameAnalysis::Host::AttachIfEnabled(source);
 		host.OnArrival(seq, source, FrameAnalysis::Rect{}, 0, false);
 		host.Worker().Drain();
-		Tap::Unregister(&host);
-		host.Configure(false);
 		return d;
 	}
 
@@ -109,8 +189,8 @@ namespace DvTwelveBitTapTestsNs
 					const uint16_t tap = view.luma[code];
 					distinct.insert(tap);
 					uint16_t expect = static_cast<uint16_t>(code);
-					if (full) expect = DvTunnelTapLaw::FullLumaToLimited12(static_cast<int>(code));
-					Assert::AreEqual<int>(expect, tap, L"the tap is the DvTunnelTapLaw code");
+					if (full) expect = Bt2100Limited12FromFull(code);
+					Assert::AreEqual<int>(expect, tap, L"the tap matches the independent BT.2100 12-bit law");
 					// The axis value of the sample is Q6 = MsbAlign(raw); q6 / 64 is the legacy ten-bit floor (4d removed Floor10FromQ6).
 					const uint32_t q6 = view.MsbAlign(tap);
 					Assert::AreEqual<uint32_t>(AxisQ6(tap, CodeMaximum(12)), q6);
@@ -165,9 +245,8 @@ namespace DvTwelveBitTapTestsNs
 		// would go on to run the (unguarded) 10-bit decode of the same size.
 		TEST_METHOD(AllocationFailureIsTheVisibleRefusal)
 		{
-			ComputeOnce::SetEnabled(true);
-			ComputeOnce::Global().Reset();
-			VpFrameAnalysis::ResetDvTapRefusals();
+			ComputeOnceScope coScope;
+			DvRefusalScope refusalScope;
 			static const uint8_t neverRead = 0;
 			AnalysisLumaSource source;
 			source.format = AnalysisLumaFormat::PackedDolbyVision422;
@@ -180,15 +259,15 @@ namespace DvTwelveBitTapTestsNs
 			source.data = &neverRead;
 			const bool valid = source.IsValid();
 			SourceFrameView view;
-			::ComputeOnce::FrameScope scope(1, "test", 0);   // unscoped notes go to Gaps(), not Rows(): the row check needs a frame
-			const bool served = valid && VpFrameAnalysis::SourceViewOf12(source, view);
+			bool served = false;
+			{
+				::ComputeOnce::FrameScope scope(1, "test", 0);   // unscoped notes go to Gaps(), not Rows(): the row check needs a frame
+				served = valid && VpFrameAnalysis::SourceViewOf12(source, view);
+			}
 			const uint64_t refusals = VpFrameAnalysis::DvTapRefusals();
 			bool anyTap12 = false;
 			for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
 				if (r.unit == "analysis.tap12") anyTap12 = true;
-			ComputeOnce::Global().Reset();
-			ComputeOnce::SetEnabled(false);
-			VpFrameAnalysis::ResetDvTapRefusals();
 			Assert::IsTrue(valid, L"a valid DV source: only the allocation can refuse it");
 			Assert::IsFalse(served, L"no 12-bit plane: no view");
 			Assert::AreEqual<uint64_t>(1, refusals, L"the refusal is counted (the Ctrl+I line reads it)");
@@ -199,6 +278,7 @@ namespace DvTwelveBitTapTestsNs
 		// Sample().luma (an independent decode path from the plane the tap reads).
 		TEST_METHOD(NonDvTapThroughHostIsTheTenBitSample)
 		{
+			PlanePoolScope poolScope;
 			uint64_t seq = 0;
 			int kinds = 0;
 			for (int k = 0; k < static_cast<int>(Kind::Count); ++k)
@@ -224,15 +304,15 @@ namespace DvTwelveBitTapTestsNs
 				++kinds;
 			}
 			Assert::AreEqual(static_cast<int>(Kind::Count) - 1, kinds, L"every non-DV kind was checked");
-			VpFrameAnalysis::ReleasePlanePool();
 		}
 
 		// W5: a DV source through the Host delivers the 12-bit law: limited codes are the ramp (4096 distinct values), full-range codes
-		// are FullLumaToLimited12, the ten-bit floor of the Q6 value is the legacy Sample() (within one code for full range); and a
+		// match independent BT.2100 12-bit narrow range, the ten-bit floor of the Q6 value is the legacy Sample() (within one code for full range); and a
 		// synthetic DV frame at the scene size delivers a 12-bit view whose ten-bit floor is its Sample().
 		TEST_METHOD(DvTapThroughHostIsTheTwelveBitLaw)
 		{
 			using namespace Vpv::AnalysisDomain;
+			PlanePoolScope poolScope;
 			uint64_t seq = 100;
 			for (int pass = 0; pass < 2; ++pass)
 			{
@@ -250,8 +330,8 @@ namespace DvTwelveBitTapTestsNs
 				{
 					const uint16_t tap = d.view.luma[code];
 					distinct.insert(tap);
-					const uint16_t expect = full ? DvTunnelTapLaw::FullLumaToLimited12(static_cast<int>(code)) : static_cast<uint16_t>(code);
-					Assert::AreEqual<int>(expect, tap, L"the delivered tap is the DvTunnelTapLaw code");
+					const uint16_t expect = full ? Bt2100Limited12FromFull(code) : static_cast<uint16_t>(code);
+					Assert::AreEqual<int>(expect, tap, L"the delivered tap matches the independent BT.2100 12-bit law");
 					AnalysisLumaSample sample;
 					Assert::IsTrue(ramp.source.Sample(static_cast<int>(code % 64), static_cast<int>(code / 64), sample));
 					const int diff = std::abs(static_cast<int>(d.view.MsbAlign(tap) / 64u) - static_cast<int>(sample.luma));
@@ -281,16 +361,15 @@ namespace DvTwelveBitTapTestsNs
 						++mismatches;
 				}
 			Assert::AreEqual(0, mismatches, L"the ten-bit floor of every 12-bit tap is the legacy Sample()");
-			VpFrameAnalysis::ReleasePlanePool();
 		}
 
 		TEST_METHOD(TwelveBitTapDecodedOncePerFrame)
 		{
-			ComputeOnce::SetEnabled(true);
-			ComputeOnce::Global().Reset();
-			VpFrameAnalysis::Host host;
+			ComputeOnceScope coScope;
 			std::vector<SourceFrameView> got;
-			Tap::Register(&host, [&got](const SourceFrameView& v) { got.push_back(v); });
+			VpFrameAnalysis::Host host;
+			HostConfigScope hostScope(host);
+			TapScope tapScope(&host, [&got](const SourceFrameView& v) { got.push_back(v); });
 			host.Owner(&host).Configure(true, false, false);
 			host.Worker().Stop();
 			for (uint64_t seq = 1; seq <= 4; ++seq)
@@ -309,10 +388,7 @@ namespace DvTwelveBitTapTestsNs
 					++tap12Rows;
 					if (r.variant == "000000000000000c") row = &r;
 				}
-			Tap::Unregister(&host);
-			host.Configure(false);
-			ComputeOnce::Global().Reset();
-			ComputeOnce::SetEnabled(false);
+			tapScope.Release();
 			Assert::AreEqual<size_t>(4, got.size());
 			for (size_t i = 0; i < got.size(); ++i)
 			{
@@ -332,12 +408,12 @@ namespace DvTwelveBitTapTestsNs
 		// sub-code part; the retained 10-bit decode is its own counted unit.
 		TEST_METHOD(MeasureAndTapShareOneTwelveBitDecode)
 		{
-			ComputeOnce::SetEnabled(true);
-			ComputeOnce::Global().Reset();
-			VpFrameAnalysis::ResetDvTapRefusals();
-			VpFrameAnalysis::Host host;
+			ComputeOnceScope coScope;
+			DvRefusalScope refusalScope;
 			std::vector<SourceFrameView> got;
-			Tap::Register(&host, [&got](const SourceFrameView& v) { got.push_back(v); });
+			VpFrameAnalysis::Host host;
+			HostConfigScope hostScope(host);
+			TapScope tapScope(&host, [&got](const SourceFrameView& v) { got.push_back(v); });
 			host.Owner(&host).Configure(true, false, true);   // third argument = record readers = "measure"
 			host.Worker().Stop();
 			Ramp ramp(false);
@@ -366,10 +442,7 @@ namespace DvTwelveBitTapTestsNs
 			for (uint64_t seq = 1; seq <= 4; ++seq)
 				status[seq - 1] = host.Store().Read(seq, FrameAnalysis::Use::Temporal, FrameAnalysis::kMeasuredGroups, records[seq - 1]);
 			const uint64_t refusals = VpFrameAnalysis::DvTapRefusals();
-			Tap::Unregister(&host);
-			host.Configure(false);
-			ComputeOnce::Global().Reset();
-			ComputeOnce::SetEnabled(false);
+			tapScope.Release();
 			Assert::AreEqual<size_t>(1, tap12Rows, L"one tap12 row (the decode); no private look-ahead row");
 			Assert::IsNotNull(decode);
 			Assert::AreEqual<uint64_t>(4, decode->frames);
@@ -399,13 +472,12 @@ namespace DvTwelveBitTapTestsNs
 		// stays late, the sink gets nothing and one skip, no 12-bit decode is counted.
 		TEST_METHOD(InvalidDvFrameIsNeitherMeasuredNorTapped)
 		{
-			ComputeOnce::SetEnabled(true);
-			ComputeOnce::Global().Reset();
-			VpFrameAnalysis::ResetDvTapRefusals();
+			ComputeOnceScope coScope;
+			DvRefusalScope refusalScope;
 			FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
 			static int ownerKey = 0;
 			std::vector<SourceFrameView> got;
-			Tap::Register(&ownerKey, [&got](const SourceFrameView& v) { got.push_back(v); });
+			TapScope tapScope(&ownerKey, [&got](const SourceFrameView& v) { got.push_back(v); });
 			const uint64_t skippedBefore = Tap::Skipped(&ownerKey);
 			Ramp ramp(false);
 			VpFrameAnalysis::Job job;
@@ -426,9 +498,7 @@ namespace DvTwelveBitTapTestsNs
 			bool anyTap12 = false;
 			for (const ComputeOnce::UnitRow& r : ComputeOnce::Global().Rows())
 				if (r.unit == "analysis.tap12") anyTap12 = true;
-			Tap::Unregister(&ownerKey);
-			ComputeOnce::Global().Reset();
-			ComputeOnce::SetEnabled(false);
+			tapScope.Release();
 			Assert::IsFalse(valid, L"the source is invalid");
 			Assert::IsTrue(begun, L"the record was opened");
 			Assert::IsTrue(status == FrameAnalysis::ReadStatus::Late, L"nothing was measured: the record stays late");
@@ -441,7 +511,7 @@ namespace DvTwelveBitTapTestsNs
 		// An INVALID DV source is not a 12-bit tap refusal (nothing to tap); only a valid source the law refuses is counted.
 		TEST_METHOD(InvalidDvSourceIsNotCountedAsRefusal)
 		{
-			VpFrameAnalysis::ResetDvTapRefusals();
+			DvRefusalScope refusalScope;
 			AnalysisLumaSource empty;
 			empty.format = AnalysisLumaFormat::PackedDolbyVision422;
 			SourceFrameView view;
@@ -456,8 +526,8 @@ namespace DvTwelveBitTapTestsNs
 		// still reads ITS ramp (a recycled plane would show another frame's codes), and nothing is refused.
 		TEST_METHOD(HeldViewsNeverForceTenBitFallback)
 		{
-			VpFrameAnalysis::ReleasePlanePool();
-			VpFrameAnalysis::ResetDvTapRefusals();
+			PlanePoolScope poolScope(true);
+			DvRefusalScope refusalScope;
 			std::vector<std::unique_ptr<Ramp>> ramps;
 			std::vector<SourceFrameView> held;
 			std::set<const uint16_t*> planes;
@@ -480,15 +550,14 @@ namespace DvTwelveBitTapTestsNs
 			Assert::IsTrue(VpFrameAnalysis::PlanePoolSize() <= 12u, L"the pool stays bounded");
 			Assert::AreEqual<uint64_t>(0, VpFrameAnalysis::DvTapRefusals(), L"no refusal, so no hidden ten-bit fallback");
 			held.clear();
-			VpFrameAnalysis::ReleasePlanePool();
 		}
 
 		// W3: the kept 12-bit views (the source-resolution look-ahead reads a queued frame some frames later) are bounded to half the pool
 		// (six), oldest dropped first, keyed by sequence AND the frame's bytes, and dropped by ReleasePlanePool.
 		TEST_METHOD(SharedViewsAreBoundedAndKeyed)
 		{
-			VpFrameAnalysis::ReleasePlanePool();
-			VpFrameAnalysis::ResetDvTapRefusals();
+			PlanePoolScope poolScope(true);
+			DvRefusalScope refusalScope;
 			Ramp ramp(false);
 			Ramp other(false, 1);
 			std::vector<SourceFrameView> shared(9);

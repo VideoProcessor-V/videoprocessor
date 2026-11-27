@@ -188,7 +188,7 @@ namespace VideoProcessorTest
 		// Owner Option A live pathway switch (44fc33fcd, 2026-11-24_owner-rulings-w23-w46.md #1, WAIVER-W23-POSTSEAL-REDTEAM):
 		// BillQueueOnOriginal updates RunningPathway::Store atomically on every committed configuration snapshot so live
 		// Original -> VP-V switches restore VP queue keys, Auto look-ahead, general-rate fixes, and RunningPathway::kVpv.
-		TEST_METHOD(LatchedOriginalKeepsBillsQueueForALaterVpConfiguration)
+		TEST_METHOD(LiveOriginalToVpSwitchRestoresVpQueueAndRunningPathway)
 		{
 			LatchReset unlatched;
 			const auto firstOrig = SnapshotOf(std::string(kQueueText) + "[vpv]\npipeline_original_pathway: on\n");
@@ -206,28 +206,98 @@ namespace VideoProcessorTest
 
 		// Owner Option A live pathway switch, the other way (44fc33fcd, WAIVER-W23-POSTSEAL-REDTEAM): a live VP-V -> Original
 		// configuration switch neutralises the queue to Bill's 3-frame/0-lookahead contract and flips RunningPathway::Original()
-		// atomically (and also honours legacy [vpvr.display] / [display] pathway precedence from S5-M2).
-		TEST_METHOD(LatchedVpKeepsTheVpQueueKeysForALaterOriginalConfiguration)
+		// atomically across UnifiedProfileRuntime snapshots ([vpv] on VP-0079 [queue], plus legacy [display] on pre-VP-0079
+		// [profile_groups.queue] where ReadTarget's VP-0079 legacy-section ban does not apply) and across all four
+		// OriginalPathwayForConfig sections ([vpv], [vprenderer], [vpvr.display], [display]) in BillQueueOnOriginal,
+		// while explicit [vpv] off overrides legacy [vpvr.display] / [display] on (S5-M4 + S5-L2).
+		TEST_METHOD(LiveVpToOriginalSwitchNeutralisesQueueToBillAndUpdatesRunningPathway)
 		{
 			LatchReset unlatched;
 			const auto firstVp = SnapshotOf(std::string(kQueueText));
 			Assert::IsFalse(Vpv::RunningPathway::Original(), L"the first (VP-V) snapshot sets VP-V");
 			Assert::AreEqual(int(Vpv::RunningPathway::kVpv), Vpv::RunningPathway::Value().load(), L"the first snapshot sets kVpv");
 			Assert::IsTrue(firstVp->queue.hasTargetLatencyMs && firstVp->queue.targetLatencyMs == 267, L"negative control: VP-V keeps target_latency_ms");
-			for (const char* origSection : { "[vpv]\npipeline_original_pathway: on\n" })
+
+			// 1. Full UnifiedProfileRuntime::Initialize snapshot switching on VP-0079 [queue] + [vpv] and on pre-VP-0079
+			//    unified [profile_groups.queue] + legacy [display] (RendererProfileConfig::ReadTarget forbids mixing VP-0079
+			//    [queue] with legacy [vpvr.display]/[display]).
+			const char* const kPreVp0079QueueText =
+				"[general]\npersist_profile_selection: false\n"
+				"[profile_groups.queue]\nprofiles: standard\ndefault: standard\n"
+				"[profiles.queue.standard]\ntarget_frames: 3\ntarget_latency_ms: 267\nlow_latency_path: on\n";
+			for (const std::string& origSnapshotCfg : {
+				std::string(kQueueText) + "[vpv]\npipeline_original_pathway: on\n",
+				std::string(kPreVp0079QueueText) + "[display]\npipeline_original_pathway: on\n" })
 			{
-				const auto later = SnapshotOf(std::string(kQueueText) + origSection);
+				const auto later = SnapshotOf(origSnapshotCfg);
 				const auto& q = later->queue;
 				Assert::IsTrue(q.hasTargetLatencyMs && q.targetLatencyMs == 0, L"Owner Option A: live VP-V -> Original switch neutralises target_latency_ms");
 				Assert::IsFalse(q.lowLatencyPath, L"Owner Option A: live VP-V -> Original switch disables low_latency_path");
 				Assert::IsTrue(q.hasActivePictureLookaheadFrames && q.activePictureLookaheadFrames == 0, L"Owner Option A: live VP-V -> Original switch sets Bill's 0 look-ahead");
 				Assert::IsFalse(later->generalRateFixes, L"Owner Option A: live VP-V -> Original switch disables general-rate fixes");
 				Assert::IsTrue(Vpv::RunningPathway::Original(), L"Owner Option A: live VP-V -> Original switch sets RunningPathway::Original()");
-				// Switch back to VP-V before the next section variant.
+				// Switch back to VP-V before the next variant.
 				const auto backToVp = SnapshotOf(std::string(kQueueText) + "[vpv]\npipeline_original_pathway: off\n");
 				Assert::IsFalse(Vpv::RunningPathway::Original(), L"Owner Option A: live switch back to VP-V clears Original");
 				Assert::IsTrue(backToVp->queue.targetLatencyMs == 267 && backToVp->generalRateFixes);
 			}
+
+			// Snapshot precedence negative control: explicit [vpv] off overrides legacy [display] on through UnifiedProfileRuntime.
+			const auto precedenceSnapshotVp = SnapshotOf(
+				std::string(kPreVp0079QueueText) +
+				"[vpv]\npipeline_original_pathway: off\n"
+				"[display]\npipeline_original_pathway: on\n");
+			Assert::IsFalse(Vpv::RunningPathway::Original(),
+				L"precedence negative control: [vpv] off must override legacy [display] on");
+			Assert::IsTrue(precedenceSnapshotVp->queue.hasTargetLatencyMs && precedenceSnapshotVp->queue.targetLatencyMs == 267,
+				L"precedence negative control: VP-V queue latency stays active when [vpv] overrides [display]");
+			Assert::IsTrue(precedenceSnapshotVp->generalRateFixes);
+
+			// 2. Direct BillQueueOnOriginal live switching across all four OriginalPathwayForConfig sections
+			//    ([vpv], [vprenderer], [vpvr.display], [display]) + [vpv] off precedence over [vpvr.display] on.
+			auto evalBillQueue = [](const char* cfgText, RendererProfileConfig::ResolvedQueue& outQueue) -> bool
+			{
+				TempConfig file(cfgText);
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(file.path), L"BillQueueOnOriginal fixture loads");
+				outQueue = {};
+				outQueue.profile = "default";
+				outQueue.hasTargetFrames = true;
+				outQueue.targetFrames = 3;
+				outQueue.hasTargetLatencyMs = true;
+				outQueue.targetLatencyMs = 267;
+				outQueue.hasLowLatencyPath = true;
+				outQueue.lowLatencyPath = true;
+				return Vpv::ProfileQueueAdvice::BillQueueOnOriginal(&cfg, outQueue);
+			};
+
+			for (const char* origSection : {
+				"[vpv]\npipeline_original_pathway: on\n",
+				"[vprenderer]\npipeline_original_pathway: On\n",
+				"[vpvr.display]\npipeline_original_pathway: on\n",
+				"[display]\npipeline_original_pathway: on\n" })
+			{
+				RendererProfileConfig::ResolvedQueue q{};
+				Assert::IsTrue(evalBillQueue(origSection, q), L"BillQueueOnOriginal must activate across all 4 pathway sections");
+				Assert::IsTrue(q.hasTargetLatencyMs && q.targetLatencyMs == 0);
+				Assert::IsFalse(q.lowLatencyPath);
+				Assert::IsTrue(q.hasActivePictureLookaheadFrames && q.activePictureLookaheadFrames == 0);
+				Assert::IsTrue(Vpv::RunningPathway::Original());
+
+				RendererProfileConfig::ResolvedQueue qBack{};
+				Assert::IsFalse(evalBillQueue("[vpv]\npipeline_original_pathway: off\n", qBack));
+				Assert::IsFalse(Vpv::RunningPathway::Original());
+				Assert::IsTrue(qBack.hasTargetLatencyMs && qBack.targetLatencyMs == 267 && qBack.lowLatencyPath);
+			}
+
+			RendererProfileConfig::ResolvedQueue qPrecedence{};
+			Assert::IsFalse(evalBillQueue(
+				"[vpv]\npipeline_original_pathway: off\n"
+				"[vpvr.display]\npipeline_original_pathway: on\n"
+				"[display]\npipeline_original_pathway: on\n", qPrecedence),
+				L"precedence negative control: [vpv] off must override legacy [vpvr.display]/[display] on");
+			Assert::IsFalse(Vpv::RunningPathway::Original());
+			Assert::IsTrue(qPrecedence.hasTargetLatencyMs && qPrecedence.targetLatencyMs == 267 && qPrecedence.lowLatencyPath);
 		}
 	};
 }

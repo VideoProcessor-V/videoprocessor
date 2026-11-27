@@ -1474,12 +1474,42 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0, mpeg1Center.x, 1e-6, L"4:2:0 MPEG-1 center x offset");
 			Assert::AreEqual(0.0, mpeg1Center.y, 1e-6, L"4:2:0 MPEG-1 center y offset");
 
-			// 4:2:2 left-sited (w/2, h, -0.5, 0.0).
+			// 4:2:2 left-sited (w/2, h, -0.5, 0.0) — both 2-plane (P210) and 3-plane planar layouts + center (0.0, 0.0).
 			f.Init2Plane(1920, 1080, 960, 1080, -0.5f, 0.0f);
 			const ChromaUpscale::CflOffsets left422 = ChromaUpscale::CflOffsetsFromFrame(f.frame);
-			Assert::IsTrue(left422.valid, L"4:2:2 left must be valid");
+			Assert::IsTrue(left422.valid, L"4:2:2 left (2-plane) must be valid");
 			Assert::AreEqual(-0.5, left422.x, 1e-6, L"4:2:2 left x offset");
 			Assert::AreEqual(0.0, left422.y, 1e-6, L"4:2:2 left y offset");
+
+			f.Init3Plane(1920, 1080, 960, 1080, -0.5f, 0.0f);
+			const ChromaUpscale::CflOffsets left422Planar = ChromaUpscale::CflOffsetsFromFrame(f.frame);
+			Assert::IsTrue(left422Planar.valid, L"4:2:2 left (3-plane) must be valid");
+			Assert::AreEqual(-0.5, left422Planar.x, 1e-6);
+			Assert::AreEqual(0.0, left422Planar.y, 1e-6);
+
+			// S3-M3: ApplyCflHookOffsets on 4:2:2 (960x1080) and post-SourceRebase / resampled fractional siting (-0.75, -0.25).
+			{
+				DummyCflHook hook422(0.25f, 0.25f);
+				std::vector<const pl_hook*> hooks = { &hook422.hook };
+				ConfiguredShaderRule rule;
+				rule.name = "cfl";
+				rule.label = "CfL_Prediction";
+				rule.filename = "CfL_Prediction.glsl";
+				const std::vector<ConfiguredShaderRule> rules = { rule };
+
+				ChromaUpscale::ApplyCflHookOffsets(f.frame, hooks, rules, false);
+				Assert::AreEqual(-0.5f, hook422.valX.f, 1e-6f, L"4:2:2 ApplyCflHookOffsets must set chroma_offset_x = -0.5");
+				Assert::AreEqual(0.0f, hook422.valY.f, 1e-6f, L"4:2:2 ApplyCflHookOffsets must set chroma_offset_y = 0.0");
+
+				f.Init2Plane(1920, 1080, 960, 540, -0.75f, -0.25f);
+				const ChromaUpscale::CflOffsets rebasedOff = ChromaUpscale::CflOffsetsFromFrame(f.frame);
+				Assert::IsTrue(rebasedOff.valid, L"post-rebase fractional 4:2:0 (-0.75, -0.25) must be valid");
+				Assert::AreEqual(-0.75, rebasedOff.x, 1e-6);
+				Assert::AreEqual(-0.25, rebasedOff.y, 1e-6);
+				ChromaUpscale::ApplyCflHookOffsets(f.frame, hooks, rules, false);
+				Assert::AreEqual(-0.75f, hook422.valX.f, 1e-6f, L"post-rebase ApplyCflHookOffsets must set chroma_offset_x = -0.75");
+				Assert::AreEqual(-0.25f, hook422.valY.f, 1e-6f, L"post-rebase ApplyCflHookOffsets must set chroma_offset_y = -0.25");
+			}
 
 			// Negative controls: non-subsampled 4:4:4 (both zero and non-zero shifts), 1-plane RGB,
 			// and empty frame must all return valid == false.
@@ -1869,6 +1899,7 @@ namespace VideoProcessorTest
 				ChromaUpscale::Gpu::Params gp;
 				gp.settings.mode = ChromaUpscale::Mode::Cfl;
 				std::vector<double> ms;
+				pl_frame lastOut{};
 				for (int k = 0; k < 40; ++k)
 				{
 					pl_frame out{};
@@ -1878,10 +1909,23 @@ namespace VideoProcessorTest
 					pl_gpu_finish(gpu);
 					const auto t1 = std::chrono::steady_clock::now();
 					ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+					lastOut = out;
 				}
 				std::sort(ms.begin(), ms.end());
 				const double medianMs = ms[ms.size() / 2];
 				Assert::IsTrue(std::isfinite(medianMs) && medianMs > 0.0, L"median CfL GPU timing must be finite and positive");
+
+				// S3-L2: Verify output chroma size and interior pixel parity on the untimed final frame.
+				Assert::IsNotNull(lastOut.planes[1].texture);
+				Assert::AreEqual(w, lastOut.planes[1].texture->params.w);
+				Assert::AreEqual(h, lastOut.planes[1].texture->params.h);
+				Plane gotCb, gotCr;
+				Assert::IsTrue(DownloadChromaScaled(gpu, lastOut.planes[1].texture, 1.0 / 64.0, gotCb, gotCr), L"ChromaCflGpuTiming output download failed");
+				// Interior of checker block (0,0) (source chroma [0..31]x[0..31], Cb ~ 500..503, Cr ~ 520..523) vs block (1,0) (Cb ~ 560..563, Cr ~ 480..483).
+				Assert::IsTrue(std::fabs(gotCb.at(16, 16) - 501.5) < 4.0 && std::fabs(gotCr.at(16, 16) - 521.5) < 4.0,
+					L"ChromaCflGpuTiming block (0,0) chroma must match expected input code");
+				Assert::IsTrue(std::fabs(gotCb.at(80, 16) - 561.5) < 4.0 && std::fabs(gotCr.at(80, 16) - 481.5) < 4.0,
+					L"ChromaCflGpuTiming block (1,0) chroma must match expected input code");
 				char text[200];
 				std::snprintf(text, sizeof text, "chroma upscale CfL %dx%d 4:2:0: median %.3f ms over %zu frames (first %.3f ms); textures %.0f MB", w, h,
 					medianMs, ms.size(), ms.front(), ChromaUpscale::Gpu::CflModule::TextureBytes(w, h, cw, ch) / 1048576.0);
@@ -2432,6 +2476,56 @@ namespace VideoProcessorTest
 				L"negative control: dynamic chroma_offset_y alone must shift horizontal-edge chroma by > 0.01 without re-parsing");
 			Assert::IsTrue(maxDiffFlat < 1e-3,
 				L"flat interior must remain unaffected (< 1e-3) across dynamic siting updates");
+
+			// S3-M3: Verify 4:2:2 (32x64 CbCr, shift -0.5, 0.0) and post-SourceRebase 4:2:0 (shift -0.75, -0.25)
+			// through ApplyCflHookOffsets + CfL_Prediction.glsl on WARP without re-parsing the hook, paired with
+			// mismatched (0.0, 0.0) negative controls on the exact same textures.
+			{
+				Plane cb422(cw, H), cr422(cw, H);
+				for (int y = 0; y < H; ++y)
+					for (int cx = 0; cx < cw; ++cx)
+					{
+						const bool fg = (cx >= cw / 2 && y >= H / 2);
+						cb422.at(cx, y) = fg ? 288.0 : 736.0;
+						cr422.at(cx, y) = fg ? 624.0 : 464.0;
+					}
+				pl_tex chroma422Tex = UploadRg16(gpu, cb422, cr422);
+				struct Tex422Cleanup
+				{
+					pl_gpu g; pl_tex* t;
+					~Tex422Cleanup() { if (t && *t) pl_tex_destroy(g, t); }
+				} cleanup422{ gpu, &chroma422Tex };
+				Assert::IsNotNull(chroma422Tex, L"4:2:2 chroma texture uploaded");
+
+				const pl_frame frame422Left = Frame2(lumaTex, chroma422Tex, -0.5, 0.0);
+				ChromaUpscale::ApplyCflHookOffsets(frame422Left, hooks, rules, false);
+				Assert::AreEqual(-0.5f, parX->data->f, 1e-6f, L"4:2:2 ApplyCflHookOffsets must set chroma_offset_x = -0.5");
+				Assert::AreEqual(0.0f, parY->data->f, 1e-6f, L"4:2:2 ApplyCflHookOffsets must set chroma_offset_y = 0.0");
+				const std::vector<float> out422Aligned = renderFrame(frame422Left);
+
+				// Same-frame negative control: force mismatched (0.0, 0.0) on the same parsed hook and re-render frame422Left.
+				parX->data->f = 0.0f;
+				parY->data->f = 0.0f;
+				const std::vector<float> out422Mismatched = renderFrame(frame422Left);
+				const double diff422VertEdge = maxRgbDiffInBox(out422Aligned, out422Mismatched, 28, 44, 36, 56);
+				Assert::IsTrue(diff422VertEdge > 0.01,
+					L"4:2:2 negative control: (-0.5, 0.0) vs mismatched (0.0, 0.0) must shift vertical-edge chroma by > 0.01");
+
+				// Post-SourceRebase fractional 4:2:0 siting (-0.75, -0.25) vs mismatched (0.0, 0.0) negative control.
+				const pl_frame framePostRebase = Frame2(lumaTex, chromaTex, -0.75, -0.25);
+				ChromaUpscale::ApplyCflHookOffsets(framePostRebase, hooks, rules, false);
+				Assert::AreEqual(-0.75f, parX->data->f, 1e-6f, L"post-rebase ApplyCflHookOffsets must set chroma_offset_x = -0.75");
+				Assert::AreEqual(-0.25f, parY->data->f, 1e-6f, L"post-rebase ApplyCflHookOffsets must set chroma_offset_y = -0.25");
+				const std::vector<float> outPostRebaseAligned = renderFrame(framePostRebase);
+
+				parX->data->f = 0.0f;
+				parY->data->f = 0.0f;
+				const std::vector<float> outPostRebaseMismatched = renderFrame(framePostRebase);
+				const double diffRebaseX = maxRgbDiffInBox(outPostRebaseAligned, outPostRebaseMismatched, 28, 44, 36, 52);
+				const double diffRebaseY = maxRgbDiffInBox(outPostRebaseAligned, outPostRebaseMismatched, 44, 28, 52, 36);
+				Assert::IsTrue(diffRebaseX > 0.01 && diffRebaseY > 0.005,
+					L"post-rebase (-0.75, -0.25) negative control: mismatched (0.0, 0.0) must shift both edge axes measurably");
+			}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaCflGpuTiledPassesMatchCpuModelInFloat32)

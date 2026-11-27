@@ -2504,6 +2504,97 @@ namespace VideoProcessorTest
 				Assert::IsTrue(dNeg.p10gFallbackWhy.find("negative") != std::string::npos,
 					L"negative fallback reason names negative values");
 			}
+
+			// 4. S5-H3 multi-frame functional proof + same-input negative controls:
+			//    Run a 6-frame coded sequence (I-B-B-B-P-B) where temporal detail transfers structure from sharp
+			//    frames (q=1.0) into coded frames (q=0.35), proving acquired kP10gGrainLevel N_b genuinely steers
+			//    Detail::Analyse's Wiener split and changes output Plane pixels (not merely diagnostic fields).
+			{
+				const Stream multi = BuildPan({ 1.0, 0.35, 0.35, 0.35, 1.0, 0.35 }, 0.37, 0.0, 4205u, 1.2);
+				FieldMotionSource panMotion;
+				for (uint64_t seq = 1u; seq <= 6u; ++seq)
+				{
+					panMotion.SetBackward(seq, MotionPair::Uniform(kW, kH, 16.0, -0.37, 0.0));
+					panMotion.SetForward(seq, MotionPair::Uniform(kW, kH, 16.0, 0.37, 0.0));
+				}
+
+				auto registerAllSeqs = [&](float nbVal, VpSkeleton::SkeletonMemo& memo) {
+					std::vector<P10gBlockLevel> blks(kBlocks);
+					for (size_t i = 0; i < kBlocks; ++i)
+					{
+						blks[i].nb = nbVal;
+						blks[i].gate = 0.0f;
+						blks[i].retained = 0.25f * nbVal;
+						blks[i].rho1 = -1.0f;
+					}
+					const std::vector<uint8_t> bytes = PackCpuP10g(blks);
+					VpSkeleton::OwnerFill fill;
+					fill.fill = [bytes](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+						if (req.seq < 1u || req.seq > 6u)
+							return false;
+						out.bytes = bytes;
+						return true;
+					};
+					Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Cpu,
+						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10gGrainLevel), std::move(fill)) == Reg::Registered);
+				};
+
+				auto runStream = [&](VpSkeleton::SkeletonMemo* memo, Model& mod) -> std::vector<Plane> {
+					mod.SetMemo(memo);
+					std::vector<Plane> outs;
+					outs.reserve(multi.frames.size());
+					for (size_t t = 0; t < multi.frames.size(); ++t)
+					{
+						Model::FrameIn in;
+						in.luma = multi.frames[t];
+						in.seq = static_cast<uint64_t>(t + 1u);
+						in.contentHz = kHz;
+						in.planeLines = 1080.0;
+						in.motion = &panMotion;
+						outs.push_back(mod.Process(in));
+					}
+					return outs;
+				};
+
+				VpSkeleton::SkeletonMemo memoLow, memoHigh;
+				registerAllSeqs(0.25f, memoLow);
+				registerAllSeqs(96.0f, memoHigh);
+
+				Model modLow(Steady()), modHigh(Steady()), modAbsent(Steady());
+				const std::vector<Plane> outLow = runStream(&memoLow, modLow);
+				const std::vector<Plane> outHigh = runStream(&memoHigh, modHigh);
+				const std::vector<Plane> outAbsent = runStream(nullptr, modAbsent);
+
+				Assert::AreEqual(uint64_t(6), modLow.P10gHits());
+				Assert::AreEqual(uint64_t(6), modHigh.P10gHits());
+				Assert::AreEqual(uint64_t(0), modAbsent.P10gHits());
+				Assert::AreEqual(uint64_t(6), modAbsent.P10gFallbacks());
+
+				double maxTransferLow = 0.0;
+				double maxLowVsHigh = 0.0, sumLowVsHigh = 0.0;
+				double maxAbsentVsHigh = 0.0;
+				size_t countPx = 0;
+				for (size_t t = 2; t < outLow.size(); ++t)
+				{
+					for (size_t i = 0; i < outLow[t].v.size(); ++i)
+					{
+						maxTransferLow = (std::max)(maxTransferLow, std::fabs(outLow[t].v[i] - multi.frames[t].v[i]));
+						const double dLH = std::fabs(outLow[t].v[i] - outHigh[t].v[i]);
+						const double dAH = std::fabs(outAbsent[t].v[i] - outHigh[t].v[i]);
+						maxLowVsHigh = (std::max)(maxLowVsHigh, dLH);
+						sumLowVsHigh += dLH;
+						maxAbsentVsHigh = (std::max)(maxAbsentVsHigh, dAH);
+						++countPx;
+					}
+				}
+				const double meanLowVsHigh = sumLowVsHigh / static_cast<double>(countPx);
+				Assert::IsTrue(maxTransferLow > 0.5,
+					L"multi-frame coded pan must perform real temporal detail transfer on frames 3..6");
+				Assert::IsTrue(maxLowVsHigh > 0.25 && meanLowVsHigh > 0.01,
+					L"S5-H3: elevated kP10gGrainLevel N_b must measurably alter output Plane pixels vs low P10g N_b");
+				Assert::IsTrue(maxAbsentVsHigh > 0.25,
+					L"S5-H3 negative control: absent kP10gGrainLevel (local unit-4 N_b) produces distinct output Plane pixels from elevated P10g N_b");
+			}
 		}
 	};
 }

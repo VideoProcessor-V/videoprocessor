@@ -6,6 +6,12 @@
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/modules/colour/appearance/AppearanceStage.h>
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
+#include <VP-V/modules/control/config/VpvRendererFields.h>
+#include <VP-V/modules/control/config/config_pages/VpvOrganisation.h>
+#if defined(_WIN64)
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/segments/OutputSegments.h>
+#endif
 #include "../../../../tests/SettingsTestSupport.h"
 
 #include <cstring>
@@ -241,26 +247,95 @@ namespace Tests
 
 		TEST_METHOD(SettingsPlumbingIsInPlace)
 		{
-			// CF1-FIN MUST 3: every separator escaped (the single-backslash literals never named a file).
-			const std::string cfg = "src\\VP-V\\modules\\control\\config\\";
-			const std::string settings = ReadUp(cfg + "VpvRendererSettings.cpp");
-			// Off by default; the slot gate, the Original pathway and the one-owner exclusion live in PostLoad.
-			Assert::IsTrue(Has(settings, "settings.ambientAdaptReplaced = appearanceRuns && settings.ambientAdapt;"));
-			Assert::IsTrue(Has(settings, "settings.ambientAdapt = false;"));
-			Assert::IsTrue(Has(settings, "// key=appearance"));
-			Assert::IsTrue(Has(settings, "// key=appearance_room"));
-			const std::string fields = ReadUp(cfg + "VpvRendererFields.h");
-			Assert::IsTrue(Has(fields, "bool appearance = false;"));
-			Assert::IsTrue(Has(fields, "bool appearanceHonourL11 = true;"));
-			Assert::IsTrue(Has(fields, "std::string appearanceRoom = \"cinema\";"));
-			const std::string org = ReadUp(cfg + "config_pages\\VpvOrganisation.h");
-			Assert::IsTrue(Has(org, "{ K::Toggle, \"appearance\" }"));
-			Assert::IsTrue(Has(org, "{ K::Text, \"appearance_room\" }"));
-			Assert::IsTrue(Has(org, "@appearance_status"));
-			const std::string intent = ReadUp("src\\VP-V\\modules\\drive\\led_compensation\\LedIntentMethods.cpp");
-			Assert::IsTrue(Has(intent, "roomLightFeed = s.appearance && !s.pipelineOriginalPathway"));
-			const std::string core = ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
-			Assert::IsTrue(Has(core, "FallbackCatalog::AmbientAdaptReplaced(settings.ambientAdaptReplaced)"));
+			// 1. Default VpvRenderer::Fields contract: appearance is default-OFF, honour_l11 on, room cinema.
+			const VpvRenderer::Fields defaults;
+			Assert::IsFalse(defaults.appearance, L"appearance must default to false");
+			Assert::IsTrue(defaults.appearanceHonourL11, L"appearanceHonourL11 must default to true");
+			Assert::AreEqual(std::string("cinema"), defaults.appearanceRoom);
+			Assert::IsFalse(defaults.ambientAdaptReplaced, L"ambientAdaptReplaced must default to false");
+
+			// 2. Vpv::Organisation() card & lock contract (behavioral data inspection, not source-text grep):
+			//    appearance_room is a Toggle/Combo control (b1402348a), never a free-form Text box.
+			const Vpv::Card* appCard = nullptr;
+			const Vpv::Card* roomCard = nullptr;
+			for (const Vpv::Card& card : Vpv::Organisation())
+			{
+				if (std::strcmp(card.unit, "colour") == 0 && std::strcmp(card.id, "appearance") == 0)
+					appCard = &card;
+				if (std::strcmp(card.unit, "colour") == 0 && std::strcmp(card.id, "room") == 0)
+					roomCard = &card;
+			}
+			Assert::IsNotNull(appCard, L"colour.appearance card must exist in Vpv::Organisation()");
+			Assert::IsNotNull(roomCard, L"colour.room card must exist in Vpv::Organisation()");
+
+			auto findItemKind = [](const Vpv::Card& card, const char* id, Vpv::ItemKind& outKind) -> bool
+			{
+				for (const Vpv::CardItem& item : card.items)
+				{
+					if (std::strcmp(item.id, id) == 0)
+					{
+						outKind = item.kind;
+						return true;
+					}
+				}
+				return false;
+			};
+			Vpv::ItemKind kind = Vpv::ItemKind::Hide;
+			Assert::IsTrue(findItemKind(*appCard, "appearance", kind) && kind == Vpv::ItemKind::Toggle);
+			Assert::IsTrue(findItemKind(*appCard, "appearance_room", kind) && kind == Vpv::ItemKind::Toggle,
+				L"appearance_room must be ItemKind::Toggle (combo)");
+			Assert::IsFalse(kind == Vpv::ItemKind::Text,
+				L"negative control: appearance_room must not regress to ItemKind::Text");
+			Assert::IsTrue(findItemKind(*appCard, "appearance_strength", kind) && kind == Vpv::ItemKind::Number);
+			Assert::IsTrue(findItemKind(*appCard, "appearance_screen_white_nits", kind) && kind == Vpv::ItemKind::Number);
+			Assert::IsTrue(findItemKind(*appCard, "@appearance_status", kind) && kind == Vpv::ItemKind::Note);
+			Assert::IsTrue(roomCard->lock.kind == Vpv::LockKind::ReplacedBy &&
+				std::strcmp(roomCard->lock.masterKey, "appearance") == 0,
+				L"ambient_adapt card must carry ReplacedBy lock keyed by appearance");
+
+#if defined(_WIN64)
+			// 3. Behavioral PostLoad + BuildPipelineSlotsPlan + per-frame AmbientAdaptGivenBack checks:
+			{
+				VpvRenderer::Fields active;
+				active.appearance = true;
+				active.appearanceStrength = 0.6;
+				active.ambientAdapt = true;
+				active.pipelineOriginalPathway = false;
+				(void)VpvRendererSettings::PostLoad(active, false);
+				Assert::IsTrue(active.ambientAdaptReplaced, L"active appearance must mark ambientAdaptReplaced");
+				Assert::IsFalse(active.ambientAdapt, L"PostLoad forces stored ambientAdapt off while replaced");
+
+				const OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(active);
+				bool sawAmbientReplaced = false;
+				for (const FallbackCatalog::Decision& fb : plan.fallbacks)
+				{
+					if (fb.id == "ambient_adapt: replaced by appearance")
+						sawAmbientReplaced = fb.engaged;
+				}
+				Assert::IsTrue(sawAmbientReplaced, L"BuildPipelineSlotsPlan must emit engaged ambient_adapt replacement");
+
+				// Per-frame give-back when appearance does not act on a frame (e.g. LUT before):
+				const bool givenBack = AppearanceStage::AmbientAdaptGivenBack(active.ambientAdaptReplaced, false);
+				Assert::IsTrue(givenBack);
+				Assert::IsFalse(FallbackCatalog::AmbientAdaptReplaced(active.ambientAdaptReplaced && !givenBack).engaged,
+					L"per-frame sync releases ambient_adapt replacement when appearance is idle");
+			}
+
+			// Mandatory in-test negative controls: strength == 0.0 or Original pathway must NOT replace ambient_adapt.
+			for (const bool origPathway : { false, true })
+			{
+				VpvRenderer::Fields inactive;
+				inactive.appearance = true;
+				inactive.appearanceStrength = origPathway ? 0.6 : 0.0;
+				inactive.ambientAdapt = true;
+				inactive.pipelineOriginalPathway = origPathway;
+				(void)VpvRendererSettings::PostLoad(inactive, false);
+				Assert::IsFalse(inactive.ambientAdaptReplaced,
+					L"negative control: strength=0 or Original pathway must not mark ambientAdaptReplaced");
+				if (!origPathway)
+					Assert::IsTrue(inactive.ambientAdapt, L"negative control: strength=0 preserves user ambientAdapt=true");
+			}
+#endif
 		}
 	};
 }

@@ -8,7 +8,10 @@
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
-#include "../../../../tests/SettingsTestSupport.h"
+#if defined(_WIN64)
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/segments/OutputSegments.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -25,20 +28,6 @@ namespace Tests
 	{
 		using PipelineSlots::Id;
 		inline std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
-		// The source tree from this file's own path (SettingsTestSupport::RepoRoot); an unreadable file FAILS the test.
-		inline std::string ReadUp(const std::string& rel)
-		{
-			const std::string text = SettingsTestSupport::ReadFile(SettingsTestSupport::RepoRoot() + rel);
-			Assert::IsFalse(text.empty(), Wide(rel + " is readable from the repository root").c_str());
-			// Line-ending-proof: the working copy may be CRLF (autocrlf) and the read is binary.
-			std::string normal;
-			normal.reserve(text.size());
-			for (const char c : text)
-				if (c != '\r')
-					normal.push_back(c);
-			return normal;
-		}
-		inline bool Has(const std::string& text, const char* needle) { return text.find(needle) != std::string::npos; }
 		inline std::vector<Id> Moved(const std::vector<Id>& base, Id id, Id before)
 		{
 			std::vector<Id> order = base;
@@ -161,54 +150,80 @@ namespace Tests
 			Assert::IsTrue(UseVpStage(effective, false), L"first frame: the VP stage takes the LUT");
 			Assert::IsFalse(AutoKeepsVpStage(true, false), L"the stale initial value (auto, no step) is the libplacebo frame the fix removes");
 
-			// The wiring: the Adapter takes the configured stage from the settings, without touching the per-frame step need.
-			const std::string host = ReadUp("src/VP-V/modules/output/calibration_lut/CalibrationLutHost.h");
-			Assert::IsTrue(Has(host, "void NoteConfiguredStage(bool configuredAuto) { autoConfigured = configuredAuto; }"),
-				L"NoteConfiguredStage stores the configured stage and nothing else");
-			// The settings seam calls it from the settings' resolved-or-configured value, inside UpdatePipelineSlots.
-			const std::string core = ReadUp("src/VP-V/segments/CoreSegments.inl");
-			const size_t begin = core.find("LibplaceboVideoRenderer::Impl::UpdatePipelineSlots(const RendererSettings& settings)");
-			Assert::IsTrue(begin != std::string::npos, L"UpdatePipelineSlots is the settings seam");
-			const size_t end = core.find("\n}\n", begin);
-			Assert::IsTrue(end != std::string::npos);
-			const std::string seam = core.substr(begin, end - begin);
-			Assert::IsTrue(Has(seam, "calibrationHost.NoteConfiguredStage(settings.calibrationLutStageConfigured == \"auto\");"),
-				L"the seam initialises the stage from the user's configured value");
-			// SetAutoNeed stays per frame (the step need), after the frame's decisions.
-			Assert::IsTrue(Has(core, "calibrationHost.SetAutoNeed(activeSettings.calibrationLutStageConfigured == \"auto\","));
+#if defined(_WIN64)
+			// M2 behavioral settings seam check (replacing ReadUp substring greps):
+			// PostLoad resolves calibrationLutStageConfigured="vp" to calibrationLutStage="vp" on frame 1 even with no
+			// appearance/DV steps active, whereas "auto" with no steps resolves to "libplacebo" (negative control) and
+			// "auto" with appearance active resolves to "vp".
+			{
+				VpvRenderer::Fields explicitVp;
+				explicitVp.calibrationLutStage = "vp";
+				(void)VpvRendererSettings::PostLoad(explicitVp, false);
+				Assert::AreEqual(std::string("vp"), explicitVp.calibrationLutStageConfigured);
+				Assert::AreEqual(std::string("vp"), explicitVp.calibrationLutStage);
+				const OutputSegments::PipelineSlotsPlan planVp = OutputSegments::BuildPipelineSlotsPlan(explicitVp);
+				Assert::IsTrue(planVp.next.Runs(PipelineSlots::Id::OutputCalibrationLut));
+
+				VpvRenderer::Fields autoIdle;
+				autoIdle.calibrationLutStage = "auto";
+				(void)VpvRendererSettings::PostLoad(autoIdle, false);
+				Assert::AreEqual(std::string("auto"), autoIdle.calibrationLutStageConfigured);
+				Assert::AreEqual(std::string("libplacebo"), autoIdle.calibrationLutStage,
+					L"negative control: auto without active steps resolves to libplacebo");
+
+				VpvRenderer::Fields autoAppearance;
+				autoAppearance.calibrationLutStage = "auto";
+				autoAppearance.appearance = true;
+				autoAppearance.appearanceStrength = 0.6;
+				(void)VpvRendererSettings::PostLoad(autoAppearance, false);
+				Assert::AreEqual(std::string("auto"), autoAppearance.calibrationLutStageConfigured);
+				Assert::AreEqual(std::string("vp"), autoAppearance.calibrationLutStage,
+					L"auto with active appearance resolves immediately to vp");
+			}
+#endif
 		}
 
 
-		// CF1-G7a: a Config change from auto to vp takes the VP stage at once (not one libplacebo frame later). The Config
-		// apply path is ApplyProfileSettingsLiveLocked, which must reach the same seam as Initialize.
+		// CF1-G7a: a Config change from auto to vp takes the VP stage at once (not one libplacebo frame later).
 		TEST_METHOD(AutoToVpChangeTakesTheVpStageAtOnce)
 		{
 			using namespace CalibrationLutHost;
-			// The per-frame state the colour segment leaves under auto: configured auto, no step wanting the LUT after it.
 			Assert::IsFalse(AutoKeepsVpStage(true, false), L"auto, no step: libplacebo's target LUT");
-			// The change to an explicit vp: the seam stores configuredAuto = false before the next TakeLut, so the very next
-			// frame keeps the VP stage even though stepWants is still the last frame's false.
 			StageFacts facts;
 			facts.vpStageWanted = true;
 			facts.slotRuns = true;
 			facts.vpStageWanted = facts.vpStageWanted && AutoKeepsVpStage(false, false);
 			Assert::IsTrue(UseVpStage(facts, false), L"the next frame takes the VP stage");
-			// The reverse change (vp to auto) hands the LUT back to libplacebo while no step wants it: the same seam.
 			Assert::IsFalse(AutoKeepsVpStage(true, false));
 			Assert::AreEqual(std::string("libplacebo"), ResolveStage("auto", false));
 			Assert::AreEqual(std::string("vp"), ResolveStage("vp", false));
 
-			// The live-apply path reaches the seam: both Initialize and ApplyProfileSettingsLiveLocked call UpdatePipelineSlots.
-			const std::string renderer = ReadUp("src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp");
-			const size_t live = renderer.find("bool ApplyProfileSettingsLiveLocked(const RendererSettings& settings)");
-			Assert::IsTrue(live != std::string::npos);
-			const size_t liveCall = renderer.find("UpdatePipelineSlots(settings);", live);
-			Assert::IsTrue(liveCall != std::string::npos && liveCall - live < 6000, L"the live apply calls the seam");
-			Assert::IsTrue(Has(renderer.substr(live, liveCall - live), "activeSettings = settings;"), L"after the new settings are active");
-			size_t calls = 0;
-			for (size_t at = renderer.find("\t\tUpdatePipelineSlots(settings);"); at != std::string::npos; at = renderer.find("\t\tUpdatePipelineSlots(settings);", at + 1))
-				++calls;
-			Assert::AreEqual<size_t>(2, calls, L"Initialize and the live apply each call the seam once");
+#if defined(_WIN64)
+			// M2 behavioral live-apply delta + CopyLive check (replacing LibplaceboVideoRenderer.cpp text grep):
+			VpvRenderer::Fields before;
+			before.calibrationLutStage = "auto";
+			(void)VpvRendererSettings::PostLoad(before, false);
+
+			VpvRenderer::Fields after = before;
+			after.calibrationLutStage = "vp";
+			(void)VpvRendererSettings::PostLoad(after, false);
+
+			std::vector<const char*> delta;
+			VpvRendererSettings::AppendDelta(before, after, delta);
+			Assert::IsFalse(delta.empty(), L"changing calibration_lut_stage auto -> vp must register in live delta");
+			Assert::AreNotEqual(VpvRendererSettings::Fingerprint(before, true), VpvRendererSettings::Fingerprint(after, true));
+
+			VpvRendererSettings::CopyLive(before, after);
+			Assert::AreEqual(std::string("vp"), before.calibrationLutStageConfigured);
+			Assert::AreEqual(std::string("vp"), before.calibrationLutStage);
+
+			// Original pathway forces calibrationLutStage back to libplacebo and disables OutputCalibrationLut slot:
+			VpvRenderer::Fields orig = after;
+			orig.pipelineOriginalPathway = true;
+			(void)VpvRendererSettings::PostLoad(orig, false);
+			const OutputSegments::PipelineSlotsPlan origPlan = OutputSegments::BuildPipelineSlotsPlan(orig);
+			Assert::IsFalse(origPlan.next.Runs(PipelineSlots::Id::OutputCalibrationLut));
+#endif
 		}
 	};
 

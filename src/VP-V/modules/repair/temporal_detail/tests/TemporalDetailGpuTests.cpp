@@ -1998,5 +1998,72 @@ namespace VideoProcessorTest
 				pl_tex_destroy(gpu, &gtex);
 			}
 		}
+
+		// S5-H3 GPU parity & visible refusal check: verifies TemporalDetail::Gpu::Module acquires shared
+		// kP10GrainSplit via SkeletonMemo and matches TemporalDetail::Model when kP10gGrainLevel publishes
+		// the single-frame unit-4 grain level law, while visibly failing with non-empty LastError() when
+		// neither shared grain nor memo is provided (negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(TemporalDetailGpuMemoVariantMatchesSingleFrameP10gModelAndRefusesMissingMemo)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TemporalDetailGpuMemoVariantMatchesSingleFrameP10gModelAndRefusesMissingMemo)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+			const std::vector<Plane> frames = Stream(6, "IBBBPB", 0.37, 0.0, 29u, 1.2);
+			const int bw = (kW + 15) / 16, bh = (kH + 15) / 16;
+			const size_t kBlocks = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+
+			// Register single-frame kP10gGrainLevel CPU owner publishing exact unit-4 N_b per frame for Model.
+			VpSkeleton::SkeletonMemo cpuP10gMemo;
+			VpSkeleton::OwnerFill cpuFill;
+			cpuFill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				if (req.seq >= frames.size())
+					return false;
+				const GrainSplit::Split sp = GrainSplit::Compute(frames[static_cast<size_t>(req.seq)], 1.0, 16);
+				if (sp.N.size() != kBlocks)
+					return false;
+				out.bytes.resize(kBlocks * 4u * sizeof(float));
+				for (size_t i = 0; i < kBlocks; ++i)
+				{
+					const float row[4] = { static_cast<float>(sp.N[i]), 0.0f, 0.0f, -1.0f };
+					std::memcpy(&out.bytes[i * 4u * sizeof(float)], row, sizeof(row));
+				}
+				return true;
+			};
+			Assert::IsTrue(cpuP10gMemo.RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10gGrainLevel), std::move(cpuFill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			Gpu::Params p;
+			p.settings = Steady();
+			const MatchResult r = RunMatch(dev, frames, 0.37, 0.0, p, Model::Tuning(), [&](int, Gpu::Params&, Model::FrameIn& in) {
+				in.memo = &cpuP10gMemo;
+			});
+			Assert::IsTrue(r.changedShare > 0.001, L"multi-frame coded pan must transfer temporal detail");
+			Assert::IsTrue(r.worst <= 0.125 && r.worstMean <= 0.005 && r.maxOverShare <= 0.0,
+				L"GPU module (via memo P10 variant) must match Model (via single-frame P10g) within quantization budget");
+
+			// Same-input negative control: without shared grain or SkeletonMemo, Gpu::Module visibly refuses
+			// rather than silently substituting an unguarded/private split.
+			{
+				Gpu::Module noMemoMod;
+				pl_tex tex0 = UploadLuma(gpu, frames[0]);
+				Gpu::Params bad = p;
+				bad.seq = 0;
+				bad.contentHz = kHz;
+				bad.planeLines = 1080.0;
+				bad.memo = nullptr;
+				pl_frame out{};
+				const bool ok = noMemoMod.Apply(gpu, dev.dispatch, LumaFrame(tex0), bad, out);
+				Assert::IsFalse(ok, L"negative control: missing memo and shared grain must fail visibly");
+				Assert::AreEqual(uint64_t(1), noMemoMod.Failures());
+				Assert::IsTrue(noMemoMod.LastError().find("no skeleton memo") != std::string::npos,
+					L"negative control: LastError() must explain missing skeleton memo");
+				noMemoMod.Release(gpu);
+				pl_tex_destroy(gpu, &tex0);
+			}
+		}
 	};
 }

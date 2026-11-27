@@ -608,11 +608,14 @@ namespace Tests
 				Assert::IsTrue(belowMid.level == DvTrimSelection::Level::L8, L"!l2HasLow: below midpoint uses L8");
 				Assert::IsTrue(aboveMid.level == DvTrimSelection::Level::L2, L"!l2HasLow: above midpoint switches to L2");
 
-				// Same-input negative control (24d188643 LOW-1): using l8MaxPq instead of midpoint leaves a big jump at midPq!
+				// Same-input negative control (24d188643 LOW-1): calling real SelectAmong on L2 candidates and anchoring the fade
+				// at l8MaxPq instead of midpoint leaves a >0.08 slope cliff at midPq!
+				DvTrimSelection::Selection rawL2Mid;
+				rawL2Mid.displayPq = midPq + eps;
+				DvTrimSelection::SelectAmong(dm, DvTrimSelection::Candidates(dm, DvTrimSelection::Level::L2), rawL2Mid);
 				const double wrongF = (static_cast<double>(pq600) - (midPq + eps)) / (static_cast<double>(pq600) - static_cast<double>(pq100));
-				const double rawL2Slope = 1.0 - 300.0 / 4096.0;
 				const double l8SlopeAtMid = belowMid.params.base.slope;
-				const double buggySlope = rawL2Slope + wrongF * (l8SlopeAtMid - rawL2Slope);
+				const double buggySlope = rawL2Mid.params.base.slope + wrongF * (l8SlopeAtMid - rawL2Mid.params.base.slope);
 				Assert::IsTrue(std::fabs(buggySlope - l8SlopeAtMid) > 0.08,
 					L"negative control: anchoring fade at l8MaxPq instead of midpoint leaves >0.08 slope cliff at midPq");
 
@@ -633,8 +636,18 @@ namespace Tests
 				const auto selBelow = DvTrimSelection::Select(dm, justBelowNits);
 				const auto selAtPeak = DvTrimSelection::Select(dm, atPeakNits);
 				Assert::IsFalse(selAtPeak.apply, L"at/above sourceMaxPq returns identity");
-				// Pre-fix negative control: raw trim at srcPeakPq+150 had slope = 1 - 400/4096 = 0.9023 (0.0977 cliff to 1.0!).
-				Assert::IsTrue(std::fabs((1.0 - 400.0 / 4096.0) - 1.0) > 0.09, L"negative control: un-anchored >sourceMaxPq trim has >0.09 cliff");
+
+				// Same-input negative control (S4-L1): real Select() without sourceMaxPq anchoring (sourceMaxPq = 0 -> sourcePeak = false)
+				// leaves a >0.09 slope cliff right below srcPeakPq instead of fading smoothly to neutral 1.0!
+				DolbyVisionTunnelFrameMetadata dmUnanchored = dm;
+				dmUnanchored.sourceMaxPq = 0;
+				const auto unanchoredSel = DvTrimSelection::Select(dmUnanchored, justBelowNits);
+				const auto unanchoredL2 = DolbyVisionTrims::Select(dmUnanchored, justBelowNits);
+				Assert::IsTrue(unanchoredSel.apply && std::fabs(unanchoredSel.params.base.slope - 1.0) > 0.09,
+					L"negative control: un-anchored Select() on >sourceMaxPq trim leaves >0.09 slope cliff at sourceMaxPq-");
+				Assert::IsTrue(unanchoredL2.apply && std::fabs(unanchoredL2.params.slope - 1.0) > 0.09,
+					L"negative control: un-anchored DolbyVisionTrims::Select() leaves >0.09 slope cliff at sourceMaxPq-");
+
 				Assert::AreEqual(1.0, selBelow.params.base.slope, 1e-3, L"DvTrimSelection: C0 fade to neutral slope 1.0 at sourceMaxPq-");
 				Assert::AreEqual(0.0, selBelow.params.base.offset, 1e-3, L"DvTrimSelection: C0 fade to neutral offset 0.0 at sourceMaxPq-");
 
@@ -643,6 +656,60 @@ namespace Tests
 				Assert::IsFalse(l2AtPeak.apply, L"DolbyVisionTrims: at/above sourceMaxPq returns identity");
 				Assert::AreEqual(1.0, l2Below.params.slope, 1e-3, L"DolbyVisionTrims: C0 fade to neutral slope 1.0 at sourceMaxPq-");
 				Assert::AreEqual(0.0, l2Below.params.offset, 1e-3, L"DolbyVisionTrims: C0 fade to neutral offset 0.0 at sourceMaxPq-");
+			}
+
+			// Case 3 (W23-REG-L2 / S4-L1): targetMaxNits fades strictly monotonically and smoothly in PQ toward sourceMaxPq
+			// across the above-highest-trim fade-to-neutral zone for both L2 and L8 trims, with zero cliff at sourceMaxPq-.
+			{
+				const DolbyVisionTunnelFrameMetadata dmL2Fade = Dm({
+					L2(pq100, 2048 - 480, 2048 + 160),
+					L2(pq600, 2048 - 320, 2048 + 120)
+				}, pq4000);
+				const DolbyVisionTunnelFrameMetadata dmL8Fade = Dm({
+					L8(1, 2048 + 420, 2048 - 180)
+				}, pq4000);
+
+				auto verifyFadeTargetNits = [&](const DolbyVisionTunnelFrameMetadata& fadeDm, uint16_t loPq, const wchar_t* label)
+				{
+					const double probeNits[] = {
+						nitsAtPqCode(loPq),
+						900.0,
+						1400.0,
+						2200.0,
+						3200.0,
+						nitsAtPqCode(pq4000 - 0.05)
+					};
+					double prevTargetNits = 0.0;
+					for (size_t i = 0; i < sizeof(probeNits) / sizeof(probeNits[0]); ++i)
+					{
+						const auto s = DvTrimSelection::Select(fadeDm, probeNits[i]);
+						Assert::IsTrue(s.apply, label);
+						if (i > 0)
+						{
+							Assert::IsTrue(s.targetMaxNits > prevTargetNits,
+								(std::wstring(label) + L": targetMaxNits must increase strictly monotonically across fade-to-neutral").c_str());
+							const double expectedPqNorm = (static_cast<double>(loPq) +
+								(static_cast<double>(pq4000) - static_cast<double>(loPq)) * s.weight) / 4095.0;
+							Assert::AreEqual(DolbyVisionTrims::NitsFromPq(expectedPqNorm), s.targetMaxNits, 1e-6,
+								(std::wstring(label) + L": targetMaxNits must follow smooth PQ fade toward sourceMaxPq").c_str());
+						}
+						prevTargetNits = s.targetMaxNits;
+					}
+					// C0 continuity at sourceMaxPq-: targetMaxNits converges smoothly to 4000 nits!
+					Assert::AreEqual(nitsAtPqCode(pq4000), prevTargetNits, 5.0,
+						(std::wstring(label) + L": targetMaxNits must converge smoothly to mastering peak at sourceMaxPq-").c_str());
+
+					// Same-input negative control: without sourceMaxPq fade (sourceMaxPq = 0 -> pre-W23-REG-L2 NitsFromPq(lo/4095)),
+					// targetMaxNits stays frozen at the highest trim target, leaving a >3300-nit cliff at 4000 nits!
+					DolbyVisionTunnelFrameMetadata unanchoredDm = fadeDm;
+					unanchoredDm.sourceMaxPq = 0;
+					const auto unanchored = DvTrimSelection::Select(unanchoredDm, nitsAtPqCode(pq4000 - 0.05));
+					Assert::IsTrue(nitsAtPqCode(pq4000) - unanchored.targetMaxNits > 3300.0,
+						(std::wstring(label) + L" negative control: un-interpolated targetMaxNits stays frozen far below sourceMaxPq").c_str());
+				};
+
+				verifyFadeTargetNits(dmL2Fade, pq600, L"L2 fade-to-neutral");
+				verifyFadeTargetNits(dmL8Fade, pq100, L"L8 fade-to-neutral");
 			}
 		}
 

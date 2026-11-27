@@ -4,6 +4,14 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackStatus.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
+#include <ConfigFile.h>
+
+#include <fstream>
+#include <mutex>
 
 namespace VideoProcessorTest
 {
@@ -318,6 +326,143 @@ namespace VideoProcessorTest
 			Assert::AreEqual<uint64_t>(0x6fe339a231a79bc2ull, digest, L"GEM-199: bit-exact golden digest across boost/grain/fullPeak");
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(log);
+		}
+
+		// M4 (W23-NEON-H4, commit 3ad95bc94): when NativeTexReadback::Create fails on D3D11 (e.g. a D3D11
+		// Feature Level 10_0 device where Texture2D D3D11_BIND_UNORDERED_ACCESS is unsupported -> E_INVALIDARG),
+		// MeasurementHook::EnsureNativeReadback() MUST latch NativeReadbackFailed() == true (never silent) so
+		// DynamicDriveFrame::CollectMeasurements() surfaces "LED measurement", and Release() + a full FL 11_0+ device
+		// (same-hook negative/recovery control) clears NativeReadbackFailed() and enables NativeReadback().
+		BEGIN_TEST_METHOD_ATTRIBUTE(NativeReadbackCreateFailureLatchesVisibleFallbackAndRecoversAfterRelease)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NativeReadbackCreateFailureLatchesVisibleFallbackAndRecoversAfterRelease)
+		{
+			char tempDir[MAX_PATH]{}, tempFile[MAX_PATH]{};
+			Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
+			Assert::IsTrue(GetTempFileNameA(tempDir, "lmh", 0, tempFile) != 0);
+			const std::string cfgPath = tempFile;
+			{
+				std::ofstream out(cfgPath, std::ios::trunc);
+				out << "[projector.default]\nprotocol: none\n[led_drive.default]\nenabled: on\nmode: log_only\n";
+			}
+			auto cfg = std::make_shared<ConfigFile>();
+			Assert::IsTrue(cfg->Load(cfgPath));
+
+			std::mutex stateMutex;
+			std::shared_ptr<QueuedFrameStatistics::IObserver> walkObserver;
+			FallbackStatus::Registry reg;
+			LedDrive::DynamicDriveFrame frame(walkObserver, reg, CustomHookChain::Loader{});
+			LedDrive::DynamicDriveHost host(stateMutex);
+			struct CleanupGuard
+			{
+				LedDrive::DynamicDriveHost& h;
+				LedDrive::DynamicDriveFrame& f;
+				std::string path;
+				~CleanupGuard()
+				{
+					LedDrive::HostContext ctx;
+					ctx.frame = &f;
+					h.StopForShutdown(ctx);
+					f.Clear();
+					DeleteFileA(path.c_str());
+				}
+			} cleanup{ host, frame, cfgPath };
+
+			LedDrive::HostContext hostCtx;
+			hostCtx.frame = &frame;
+			hostCtx.projectorAllowed = true;
+			{
+				std::lock_guard<std::mutex> lock(stateMutex);
+				host.ApplySnapshot(cfg, std::string(), hostCtx);
+			}
+			Assert::IsNotNull(frame.Module().get(), L"log_only LED drive module must attach to DynamicDriveFrame");
+
+			struct Fl10GpuScope
+			{
+				LedDrive::DynamicDriveFrame& frameRef;
+				pl_log log = nullptr;
+				pl_d3d11 d3d = nullptr;
+				pl_tex tex = nullptr;
+				void ReleaseNow()
+				{
+					if (tex && d3d)
+						pl_tex_destroy(d3d->gpu, &tex);
+					tex = nullptr;
+					if (d3d)
+					{
+						frameRef.Release();
+						pl_d3d11_destroy(&d3d);
+					}
+					if (log)
+						pl_log_destroy(&log);
+				}
+				~Fl10GpuScope() { ReleaseNow(); }
+			} fl10{ frame };
+
+			pl_log_params logParams{};
+			logParams.log_level = PL_LOG_NONE;
+			fl10.log = pl_log_create(PL_API_VER, &logParams);
+			pl_d3d11_params fl10Params = pl_d3d11_default_params;
+			fl10Params.allow_software = true;
+			fl10Params.force_software = true;
+			fl10Params.max_feature_level = D3D_FEATURE_LEVEL_10_0;   // Texture2D UAV unsupported -> NativeTexReadback::Create returns false
+			fl10.d3d = pl_d3d11_create(fl10.log, &fl10Params);
+			Assert::IsNotNull(fl10.d3d, L"Could not create D3D11 Feature Level 10_0 WARP device");
+			pl_gpu fl10Gpu = fl10.d3d->gpu;
+
+			const pl_fmt fmt8 = pl_find_fmt(fl10Gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(fmt8);
+			pl_tex_params tp{};
+			tp.w = 8;
+			tp.h = 8;
+			tp.format = fmt8;
+			tp.sampleable = true;
+			fl10.tex = pl_tex_create(fl10Gpu, &tp);
+			Assert::IsNotNull(fl10.tex);
+
+			LedDrive::MeasurementHook& hook = frame.Measurement();
+			const double weights[3] = { 0.299, 0.587, 0.114 };
+			hook.SetFrame({}, weights);
+			Assert::IsFalse(hook.NativeReadback());
+			Assert::IsFalse(hook.NativeReadbackFailed());
+
+			// Invoke the hook at PL_HOOK_PRE_OUTPUT with a 1x1 rect so Measure() runs EnsureNativeReadback()
+			// on fl10Gpu and returns cleanly before compute dispatch:
+			pl_hook_params hp{};
+			hp.gpu = fl10Gpu;
+			hp.tex = fl10.tex;
+			hp.stage = PL_HOOK_PRE_OUTPUT;
+			hp.rect = { 0.0f, 0.0f, 1.0f, 1.0f };
+			(void)hook.Hook()->hook(hook.Hook()->priv, &hp);
+
+			Assert::IsFalse(hook.NativeReadback(), L"FL 10_0 device cannot create UAV staging texture");
+			Assert::IsTrue(hook.NativeReadbackFailed(),
+				L"W23-NEON-H4 (3ad95bc94): NativeTexReadback::Create failure must set NativeReadbackFailed() == true");
+
+			frame.CollectMeasurements();
+			Assert::IsTrue(reg.Engaged(LedDrive::DynamicDriveFrame::kMeasurementFallbackId),
+				L"DynamicDriveFrame::CollectMeasurements must engage 'LED measurement' when NativeReadbackFailed() is true");
+
+			fl10.ReleaseNow();
+
+			Assert::IsFalse(hook.NativeReadbackFailed(), L"Release() resets NativeReadbackFailed() for a new GPU");
+			Assert::IsFalse(reg.Engaged(LedDrive::DynamicDriveFrame::kMeasurementFallbackId),
+				L"DynamicDriveFrame::Release() must release 'LED measurement'");
+
+			// Mandatory in-test negative/recovery control: exact same MeasurementHook on full FL 11_0+ WARP
+			// succeeds EnsureNativeReadback(), sets NativeReadback() == true, keeps NativeReadbackFailed() == false,
+			// and keeps "LED measurement" released after CollectMeasurements().
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create full FL 11_0+ WARP device");
+			hook.SetFrame({}, weights);
+			fixture.RenderCoordinateField(hook.Hook());
+			frame.CollectMeasurements();
+			Assert::IsTrue(hook.NativeReadback(), L"negative control: FL 11_0+ WARP must enable NativeReadback()");
+			Assert::IsFalse(hook.NativeReadbackFailed(), L"negative control: FL 11_0+ WARP must keep NativeReadbackFailed() false");
+			Assert::IsFalse(reg.Engaged(LedDrive::DynamicDriveFrame::kMeasurementFallbackId),
+				L"negative control: FL 11_0+ WARP must keep 'LED measurement' released");
+			frame.Release();
 		}
 	};
 }

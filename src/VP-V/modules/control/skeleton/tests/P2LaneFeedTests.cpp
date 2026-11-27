@@ -455,11 +455,12 @@ namespace P2LaneFeedTestsNs
 		TEST_METHOD(ConcurrentBackThreadOfferAndRenderThreadDrainWithSinkTeardown)
 		{
 			// Repeated concurrent BACK-thread Offer (via VectorEngine::SetP2PublishSink) + render-thread
-			// Drain / TryLockClaim + mid-stream SetP2PublishSink({}) teardown.
+			// Drain / TryLockClaim + mid-stream SetP2PublishSink({}) teardown (S6-H3: rendezvous barrier + mid-flight teardown).
 			constexpr int kCycles = 4;
-			constexpr uint64_t kPairsPerCycle = 24;
+			constexpr uint64_t kPairsPerCycle = 256;
 			uint64_t totalOffered = 0;
 			uint64_t totalPublished = 0;
+			uint64_t evenCycleOffered = 0;
 
 			for (int cycle = 0; cycle < kCycles; ++cycle)
 			{
@@ -472,24 +473,45 @@ namespace P2LaneFeedTestsNs
 						(void)f->Offer(p);
 				});
 
+				std::atomic<bool> backReady{ false };
 				std::atomic<bool> start{ false };
+				std::atomic<bool> backDone{ false };
 				std::atomic<uint64_t> backPublished{ 0 };
 				const uint64_t gen = engine.P2SlotGeneration();
 				const MotionAhead::FlowPtr flow = MakeUsableFlow();
 
+				struct BackJoinGuard
+				{
+					std::atomic<bool>& startFlag;
+					std::thread& t;
+					~BackJoinGuard()
+					{
+						startFlag.store(true, std::memory_order_release);
+						if (t.joinable())
+							t.join();
+					}
+				};
+
 				std::thread backThread([&]() {
+					backReady.store(true, std::memory_order_release);
 					while (!start.load(std::memory_order_acquire))
 						std::this_thread::yield();
 					for (uint64_t to = 1; to <= kPairsPerCycle; ++to)
 					{
 						if (engine.p2Slot->Publish(to - 1, to, gen, flow))
 							backPublished.fetch_add(1, std::memory_order_release);
-						if ((to & 3u) == 0u)
+						if ((to & 7u) == 0u)
 							std::this_thread::yield();
 					}
+					backDone.store(true, std::memory_order_release);
 				});
+				BackJoinGuard joinGuard{ start, backThread };
 
+				while (!backReady.load(std::memory_order_acquire))
+					std::this_thread::yield();
 				start.store(true, std::memory_order_release);
+
+				bool toreDownMidFlight = false;
 				// Render thread concurrently publishes P1, drains parked pairs, exercises TryLockClaim, and retires old frames.
 				for (uint64_t s = 1; s <= kPairsPerCycle; ++s)
 				{
@@ -509,12 +531,29 @@ namespace P2LaneFeedTestsNs
 						for (size_t i = 0; i < rig.table->Count(); ++i)
 							rig.table->At(i).Release(sealSeq);
 					}
+					// On even cycles, tear down the sink mid-stream once BACK has genuinely offered >= kPairsPerCycle / 8 pairs.
+					if ((cycle & 1) == 0 && !toreDownMidFlight && feed->Read().offered >= (kPairsPerCycle / 8u))
+					{
+						engine.SetP2PublishSink({});
+						toreDownMidFlight = true;
+					}
 				}
 
-				// Teardown sink while worker may still be finishing (must drain in-flight observer without deadlock/UAF).
 				if ((cycle & 1) == 0)
 				{
-					engine.SetP2PublishSink({});
+					while (!toreDownMidFlight && !backDone.load(std::memory_order_acquire))
+					{
+						if (feed->Read().offered >= (kPairsPerCycle / 8u))
+						{
+							engine.SetP2PublishSink({});
+							toreDownMidFlight = true;
+							break;
+						}
+						std::this_thread::yield();
+					}
+					if (!toreDownMidFlight)
+						engine.SetP2PublishSink({});
+					evenCycleOffered += feed->Read().offered;
 					backThread.join();
 				}
 				else
@@ -536,6 +575,8 @@ namespace P2LaneFeedTestsNs
 				totalPublished += c.published;
 			}
 
+			Assert::IsTrue(evenCycleOffered > 0,
+				L"even-cycle sink teardown must occur after real concurrent BACK-thread Offer calls");
 			Assert::IsTrue(totalOffered > 0, L"concurrent stress must exercise real BACK-thread Offer calls");
 			Assert::IsTrue(totalPublished > 0, L"concurrent stress must publish pairs through Offer/Drain");
 		}

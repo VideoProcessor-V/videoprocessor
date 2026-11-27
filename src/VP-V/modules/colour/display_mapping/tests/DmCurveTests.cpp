@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "pch.h"
 #include "CppUnitTest.h"
+#pragma warning(push)
+#pragma warning(disable: 4244)
+#include <libplacebo/colorspace.h>
+#include <libplacebo/tone_mapping.h>
+#include <libplacebo/shaders/colorspace.h>
+#pragma warning(pop)
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/colour/display_mapping/DmCurve.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
@@ -128,6 +134,93 @@ namespace Tests
 				const SourceIdentity::QualityView v = View(q, false);
 				Assert::AreEqual(SourceIdentity::ContrastRecoveryActive(v), DmCurve::RecoveryFromNeed(v, 1.0).needed);
 			}
+		}
+	};
+
+	// H2 / W23-NEON-M2: behavioral coverage of DmCurve::MapSwitch across active LUT/recovery overrides,
+	// active identity/unmeasured transitions (lutSize == 0, !setRecovery), inactive restore, and Reset().
+	TEST_CLASS(DmCurveMapSwitchTests)
+	{
+	public:
+		TEST_METHOD(ActiveIdentitySceneRestoresConfiguredLutAndRecoveryWithoutStaleLeak)
+		{
+			pl_color_map_params params = pl_color_map_default_params;
+			params.lut_size = 256;
+			params.contrast_recovery = 0.35f;
+
+			DmCurve::MapSwitch sw;
+			Assert::AreEqual(0.35f, sw.ConfiguredRecovery(params), 1e-6f);
+
+			// 1. Non-identity Dolby-style scene overrides both lut_size (1024) and contrast_recovery (0.0f).
+			sw.Apply(params, /*active=*/true, /*lutSize=*/1024, /*setRecovery=*/true, /*recovery=*/0.0);
+			Assert::AreEqual(1024, params.lut_size);
+			Assert::AreEqual(0.0f, params.contrast_recovery, 1e-6f);
+			Assert::AreEqual(0.35f, sw.ConfiguredRecovery(params), 1e-6f,
+				L"ConfiguredRecovery must still report the user's configured 0.35f while overridden");
+
+			// 2. W23-NEON-M2: next scene stays active == true, but curve is identity (lutSize == 0) and
+			//    P14 quality is absent (!setRecovery). Both fields MUST immediately restore to configured baseline
+			//    (256 and 0.35f) instead of leaking 1024 / 0.0f from frame 1.
+			sw.Apply(params, /*active=*/true, /*lutSize=*/0, /*setRecovery=*/false, /*recovery=*/0.9);
+			Assert::AreEqual(256, params.lut_size,
+				L"W23-NEON-M2: active lutSize==0 must restore m_configuredLut instead of leaking 1024");
+			Assert::AreEqual(0.35f, params.contrast_recovery, 1e-6f,
+				L"W23-NEON-M2: active !setRecovery must restore m_configuredRecovery instead of leaking 0.0f");
+
+			// 3. Partial override cases: (lutSize > 0, !setRecovery) and (lutSize == 0, setRecovery).
+			sw.Apply(params, /*active=*/true, /*lutSize=*/512, /*setRecovery=*/true, /*recovery=*/0.15);
+			Assert::AreEqual(512, params.lut_size);
+			Assert::AreEqual(0.15f, params.contrast_recovery, 1e-6f);
+
+			sw.Apply(params, /*active=*/true, /*lutSize=*/512, /*setRecovery=*/false, /*recovery=*/0.9);
+			Assert::AreEqual(512, params.lut_size);
+			Assert::AreEqual(0.35f, params.contrast_recovery, 1e-6f, L"!setRecovery restores 0.35f while keeping lut=512");
+
+			sw.Apply(params, /*active=*/true, /*lutSize=*/0, /*setRecovery=*/true, /*recovery=*/0.20);
+			Assert::AreEqual(256, params.lut_size, L"lutSize==0 restores 256 while setting recovery=0.20f");
+			Assert::AreEqual(0.20f, params.contrast_recovery, 1e-6f);
+
+			// 4. Transition to inactive (Original / libplacebo / non-DV) restores both configured values.
+			sw.Apply(params, /*active=*/false, /*lutSize=*/1024, /*setRecovery=*/true, /*recovery=*/0.80);
+			Assert::AreEqual(256, params.lut_size);
+			Assert::AreEqual(0.35f, params.contrast_recovery, 1e-6f);
+		}
+
+		TEST_METHOD(ResetClearsOverrideLatchWhenLiveReapplyMatchesPreviousAppliedValue)
+		{
+			pl_color_map_params base = pl_color_map_default_params;
+			base.lut_size = 256;
+			base.contrast_recovery = 0.45f;
+
+			DmCurve::MapSwitch resetSw;
+			resetSw.Apply(base, /*active=*/true, /*lutSize=*/1024, /*setRecovery=*/true, /*recovery=*/0.0);
+			Assert::AreEqual(1024, base.lut_size);
+			Assert::AreEqual(0.0f, base.contrast_recovery, 1e-6f);
+
+			// Copy state BEFORE Reset() as the mandatory same-input negative control:
+			DmCurve::MapSwitch staleSw = resetSw;
+
+			// Simulate ConfigureRenderParams replacing params with a new user profile whose lut_size == 1024
+			// and contrast_recovery == 0.0f (matching m_appliedLut / m_appliedRecovery!).
+			pl_color_map_params userUpdated = pl_color_map_default_params;
+			userUpdated.lut_size = 1024;
+			userUpdated.contrast_recovery = 0.0f;
+			pl_color_map_params staleParams = userUpdated;
+
+			// Negative control: without Reset(), MapSwitch mistakes 1024 / 0.0f for its own override and clobbers
+			// them back to the old 256 / 0.45f when DV mode turns off!
+			staleSw.Apply(staleParams, /*active=*/false, 0, false, 0.0);
+			Assert::AreEqual(256, staleParams.lut_size,
+				L"negative control: un-reset MapSwitch clobbers user's new 1024 back to stale 256");
+			Assert::AreEqual(0.45f, staleParams.contrast_recovery, 1e-6f,
+				L"negative control: un-reset MapSwitch clobbers user's new 0.0f back to stale 0.45f");
+
+			// Protected path: Reset() clears m_overridden so the new user baseline is preserved intact.
+			resetSw.Reset();
+			Assert::AreEqual(0.0f, resetSw.ConfiguredRecovery(userUpdated), 1e-6f);
+			resetSw.Apply(userUpdated, /*active=*/false, 0, false, 0.0);
+			Assert::AreEqual(1024, userUpdated.lut_size, L"Reset() must preserve user's new lut_size=1024");
+			Assert::AreEqual(0.0f, userUpdated.contrast_recovery, 1e-6f, L"Reset() must preserve user's new contrast_recovery=0.0f");
 		}
 	};
 }

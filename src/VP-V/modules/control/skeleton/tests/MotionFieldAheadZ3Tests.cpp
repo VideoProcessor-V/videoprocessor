@@ -359,19 +359,22 @@ namespace MotionFieldAheadZ3TestsNs
 				Vpv::Resync::ResyncExtension::For(rig.Host())->seal.Current();
 			Assert::IsTrue(ind != nullptr);
 
-			// Expose 3 ahead fields (5, 6, 7) simultaneously via AheadFieldSeqs.
+			// Expose 3 ahead fields (7, 5, 6 — intentionally unsorted per S6-L2) simultaneously via AheadFieldSeqs.
+			// FeedEngine must publish all 3 in strictly ascending order (5 -> 6 -> 7 -> lastSeq == 7) without
+			// dropping 5 or 6 behind feedLastEngineSeq == 7.
 			eng.AddField(4, 5, ind->StampOf(5), 1.0, 0.25);
 			eng.AddField(5, 6, ind->StampOf(6), 2.0, 0.50);
 			eng.AddField(6, 7, ind->StampOf(7), 3.0, 0.75);
-			eng.aheadSeqs = { 5, 6, 7 };
+			eng.aheadSeqs = { 7, 5, 6 };
 			eng.latest = 7;
 
 			// ONE FeedEngine pass must publish ALL 3 multi-entry ahead pairs in ascending order!
 			rig.sk.RetryEngineFeedForTesting(rig.Host());
 			const FeedCounters afterMulti = rig.sk.FeedCountersOf(rig.Host());
 			Assert::AreEqual(uint64_t(3), afterMulti.published,
-				L"FeedEngine must publish all 3 AheadFieldSeqs entries in a single pass");
-			Assert::AreEqual(uint64_t(7), afterMulti.lastSeq);
+				L"FeedEngine must publish all 3 AheadFieldSeqs entries in a single pass even when unsorted");
+			Assert::AreEqual(uint64_t(7), afterMulti.lastSeq,
+				L"ascending drain must finish on seq 7 (not unsorted tail seq 6)");
 			Assert::AreEqual(uint64_t(0), afterMulti.overwritten);
 			Assert::AreEqual(uint64_t(0), afterMulti.abandoned);
 

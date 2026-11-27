@@ -2405,18 +2405,31 @@ namespace DetailPulseTestsNs
 			const int W = 128, H = 96;
 			const int HW = W / 2, HH = H / 2;
 
-			// Smooth post-deband luma input (constant 400 codes), while stage-0 kBandMemo holds a +120-code step
-			// from the raw pre-deband stage-0 plane: if stage>0 mistakenly reused stage-0 kBandMemo, fine/coarse
-			// band subtraction `code - low` would inject a false -120-code phantom detail edge!
-			Image cleanInput(W, H);
-			for (size_t i = 0; i < cleanInput.v.size(); ++i)
-				cleanInput.v[i] = 400.0;
+			// S6-M2 / Pod A M1 / S1 T-B3: run a 2-frame sharp -> mildly attenuated post-deband sequence (seq 10 -> 11)
+			// within kTileEnergyJump (3.0x) so Frame 2 genuinely applies pulse boost (g1 = g2 = kDefaultCap = 1.35, gm = 0.35)!
+			// Frame 1 (seq 10, memo = nullptr): sharp multi-band texture (E1_ref ~ 330, E2_ref ~ 77, ep ~ 407).
+			// Frame 2 (seq 11): attenuated non-flat post-deband texture (E1 ~ 123, E2 ~ 30, en ~ 153 -> ep/en ~ 2.66 < 3.0),
+			// while stage-0 kBandMemo holds +-5-code alternating stripes around mean 400 (spread = 5 < VetoCodes(1.0,10) = 8.0
+			// so tile weight w == 1.0) and stage-0 P11 (re_s2 + valid re_s4 view) holds mismatched pre-deband energies
+			// (e1 = 270, e2 = 35, en = 305 < 3*ep -> measurable == 1.0, suppressing g1 to ~1.10 while boosting poisoned d2 by 1.35x).
+			Image sharpInput(W, H), cleanInput(W, H);
+			for (int y = 0; y < H; ++y)
+			{
+				for (int x = 0; x < W; ++x)
+				{
+					const double checker = ((x ^ y) & 1) ? 1.0 : -1.0;
+					const double wave = std::sin(0.55 * x) * std::cos(0.55 * y);
+					sharpInput.at(x, y) = 400.0 + 18.0 * checker + 24.0 * wave;
+					cleanInput.at(x, y) = 400.0 + 11.0 * checker + 15.0 * wave;
+				}
+			}
+			pl_tex sharpTex = g.Upload(sharpInput);
 			pl_tex cleanTex = g.Upload(cleanInput);
 
 			std::vector<float> poisonedHalfLow(static_cast<size_t>(HW) * HH, 0.0f);
 			for (int y = 0; y < HH; ++y)
 				for (int x = 0; x < HW; ++x)
-					poisonedHalfLow[static_cast<size_t>(y) * HW + x] = static_cast<float>(((x < HW / 2 ? 280 : 520) << 6) / 65535.0);
+					poisonedHalfLow[static_cast<size_t>(y) * HW + x] = static_cast<float>((((x / 4) % 2 == 0 ? 395 : 405) << 6) / 65535.0);
 			pl_tex_params hp{};
 			hp.w = HW; hp.h = HH; hp.format = pl_find_named_fmt(g.gpu, "r32f"); hp.sampleable = true; hp.initial_data = poisonedHalfLow.data();
 			pl_tex poisonedBandTex = pl_tex_create(g.gpu, &hp);
@@ -2424,11 +2437,25 @@ namespace DetailPulseTestsNs
 
 			const int p11B = RegionEvidence::BlockSizeFor(H);
 			const int p11W = (W + p11B - 1) / p11B, p11H = (H + p11B - 1) / p11B;
-			std::vector<float> p11Data(static_cast<size_t>(p11W) * p11H * 4u, 25.0f);
+			const size_t p11Blocks = static_cast<size_t>(p11W) * static_cast<size_t>(p11H);
+			std::vector<float> p11S2Data(p11Blocks * 4u, 0.0f);
+			std::vector<float> p11S4Data(p11Blocks * 4u, 0.0f);
+			for (size_t i = 0; i < p11Blocks; ++i)
+			{
+				p11S2Data[i * 4u + 0] = 270.0f; // mismatched stage-0 e1 (< E1_ref ~ 330, within energy_jump 3.0)
+				p11S2Data[i * 4u + 1] = 35.0f;  // e2 < E2_ref (~ 77) -> g2 = cap (1.35), within energy_jump 3.0
+				p11S2Data[i * 4u + 2] = 10.0f;
+				p11S4Data[i * 4u + 0] = 1.0f;   // coverage = 1.0
+				p11S4Data[i * 4u + 2] = 1.0f;
+				p11S4Data[i * 4u + 3] = 2.0f;   // valid grain floor N >= 0 (DetailPulse.cpp:870 HAVE_P11_S4)
+			}
 			pl_tex_params p11p{};
-			p11p.w = p11W; p11p.h = p11H; p11p.format = pl_find_named_fmt(g.gpu, "rgba32f"); p11p.sampleable = true; p11p.initial_data = p11Data.data();
-			pl_tex p11Tex = pl_tex_create(g.gpu, &p11p);
-			Assert::IsNotNull(p11Tex, L"stage-0 P11 texture created");
+			p11p.w = p11W; p11p.h = p11H; p11p.format = pl_find_named_fmt(g.gpu, "rgba32f"); p11p.sampleable = true;
+			p11p.initial_data = p11S2Data.data();
+			pl_tex p11S2Tex = pl_tex_create(g.gpu, &p11p);
+			p11p.initial_data = p11S4Data.data();
+			pl_tex p11S4Tex = pl_tex_create(g.gpu, &p11p);
+			Assert::IsTrue(p11S2Tex != nullptr && p11S4Tex != nullptr, L"stage-0 P11 re_s2 + re_s4 textures created");
 
 			Vpv::Skeleton::OwnerGpuDevice ownerDev(g.gpu);
 			VpSkeleton::SkeletonMemo memo;
@@ -2454,8 +2481,9 @@ namespace DetailPulseTestsNs
 			VpSkeleton::OwnerFill p11Fill;
 			p11Fill.view = true;
 			p11Fill.frameScoped = true;
-			p11Fill.fill = [p11Tex, p11W, p11H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
-				out.gpu.resource = const_cast<void*>(static_cast<const void*>(p11Tex));
+			p11Fill.fill = [p11S2Tex, p11S4Tex, p11W, p11H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(p11S2Tex));
+				out.gpu.view = const_cast<void*>(static_cast<const void*>(p11S4Tex));
 				out.gpu.width = static_cast<uint32_t>(p11W);
 				out.gpu.height = static_cast<uint32_t>(p11H);
 				return true;
@@ -2463,44 +2491,86 @@ namespace DetailPulseTestsNs
 			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
 				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(p11Fill)) == Reg::Registered);
 
-			DetailPulse::Params p;
-			p.sequence = 10u;
-			p.memo = &memo;
-			p.sceneReader = &NoCutReader;
+			DetailPulse::Params p0;
+			p0.sequence = 10u;
+			p0.memo = nullptr;
+			p0.sceneReader = &NoCutReader;
 
-			// Protected stage>0 path (upstreamModified == true): declines BOTH kBandMemo and P11 with exact reason,
-			// keeping flat 400-code input completely free of the stage-0 step edge!
+			DetailPulse::Params p1;
+			p1.sequence = 11u;
+			p1.memo = &memo;
+			p1.sceneReader = &NoCutReader;
+
+			// 0. Unpoisoned ground-truth reference (memo == nullptr): Frame 1 sharp -> Frame 2 attenuated genuinely boosts > 1.0 code!
+			DetailPulse::Module modCleanRef;
+			pl_frame outRefInit{}, outRef{};
+			DetailPulse::Params p1Ref = p1;
+			p1Ref.memo = nullptr;
+			Assert::IsTrue(modCleanRef.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(sharpTex), p0, outRefInit, /*upstreamModified=*/false),
+				ExtendedRangeGpuProbe::ToWide(modCleanRef.LastError()).c_str());
+			Assert::IsTrue(modCleanRef.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(cleanTex), p1Ref, outRef, /*upstreamModified=*/false),
+				ExtendedRangeGpuProbe::ToWide(modCleanRef.LastError()).c_str());
+			const Image imgCleanRef = g.Readback(outRef.planes[0].texture);
+			Assert::IsTrue(MaxAbsDiff(imgCleanRef, cleanInput) > 1.0,
+				L"precondition: 2-frame sharp->attenuated DetailPulse actively boosts Frame 2 by > 1.0 code");
+
+			// 1. Protected stage>0 path (upstreamModified == true): establishes reference on seq 10, then on seq 11 declines BOTH
+			//    stage-0 kBandMemo and P11 with exact reason, matching unpoisoned clean pulse output (<= 1e-3)!
 			DetailPulse::Module modStage1;
-			pl_frame outStage1{};
-			Assert::IsTrue(modStage1.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(cleanTex), p, outStage1, /*upstreamModified=*/true),
+			pl_frame outStage1Init{}, outStage1{};
+			Assert::IsTrue(modStage1.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(sharpTex), p0, outStage1Init, /*upstreamModified=*/true),
+				ExtendedRangeGpuProbe::ToWide(modStage1.LastError()).c_str());
+			const uint64_t baseBandFb = modStage1.BandMemoFallbacks();
+			const uint64_t baseP11Fb = modStage1.P11EnergyFallbacks();
+			Assert::AreEqual(1ull, baseBandFb, L"S4-H1: Frame 1 upstreamModified=true increments BandMemoFallbacks");
+			Assert::AreEqual(1ull, baseP11Fb, L"S4-H1: Frame 1 upstreamModified=true increments P11EnergyFallbacks");
+			Assert::IsTrue(modStage1.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(cleanTex), p1, outStage1, /*upstreamModified=*/true),
 				ExtendedRangeGpuProbe::ToWide(modStage1.LastError()).c_str());
 			Assert::AreEqual(0ull, modStage1.BandMemoHits(), L"S4-H1: upstreamModified=true must NOT hit stage-0 kBandMemo");
-			Assert::AreEqual(1ull, modStage1.BandMemoFallbacks(), L"S4-H1: upstreamModified=true increments BandMemoFallbacks");
+			Assert::AreEqual(1ull, modStage1.BandMemoFallbacks() - baseBandFb, L"S4-H1: Frame 2 upstreamModified=true increments BandMemoFallbacks by +1");
+			Assert::AreEqual(2ull, modStage1.BandMemoFallbacks(), L"S4-H1: 2-frame upstreamModified=true cumulative BandMemoFallbacks == 2");
 			Assert::AreEqual(std::string("input plane modified by upstream entrance stage (pipelineStage > 0)"),
 				modStage1.LastBandMemoFallback(), L"S4-H1: exact BandMemo decline reason");
 			Assert::AreEqual(0ull, modStage1.P11EnergyHits(), L"S4-H1: upstreamModified=true must NOT hit stage-0 P11");
-			Assert::AreEqual(1ull, modStage1.P11EnergyFallbacks(), L"S4-H1: upstreamModified=true increments P11EnergyFallbacks");
+			Assert::AreEqual(1ull, modStage1.P11EnergyFallbacks() - baseP11Fb, L"S4-H1: Frame 2 upstreamModified=true increments P11EnergyFallbacks by +1");
+			Assert::AreEqual(2ull, modStage1.P11EnergyFallbacks(), L"S4-H1: 2-frame upstreamModified=true cumulative P11EnergyFallbacks == 2");
 			Assert::AreEqual(std::string("input plane modified by upstream entrance stage (pipelineStage > 0)"),
 				modStage1.LastP11EnergyFallback(), L"S4-H1: exact P11 decline reason");
 			const Image imgStage1 = g.Readback(outStage1.planes[0].texture);
-			Assert::AreEqual(0.0, MaxAbsDiff(imgStage1, cleanInput), 1e-3, L"S4-H1: flat post-deband plane stays flat");
+			Assert::AreEqual(0.0, MaxAbsDiff(imgStage1, imgCleanRef), 1e-3,
+				L"S4-H1: upstreamModified=true matches clean unpoisoned pulse output (<= 1e-3)");
+			Assert::IsTrue(MaxAbsDiff(imgStage1, cleanInput) > 1.0,
+				L"S4-H1: upstreamModified=true still actively pulses real Frame-2 detail (> 1.0 code)");
 
-			// Same-input negative control (upstreamModified == false, i.e. pre-fix stage>0 blindness): consumes stage-0 kBandMemo!
+			// 2. Same-input negative control (upstreamModified == false, i.e. pre-fix stage>0 blindness): establishes identical
+			//    reference on seq 10, then on seq 11 consumes poisoned stage-0 kBandMemo + P11 and visibly corrupts output (> 1.0 code)!
 			DetailPulse::Module modNaive;
-			pl_frame outNaive{};
-			Assert::IsTrue(modNaive.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(cleanTex), p, outNaive, /*upstreamModified=*/false),
+			pl_frame outNaiveInit{}, outNaive{};
+			Assert::IsTrue(modNaive.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(sharpTex), p0, outNaiveInit, /*upstreamModified=*/false),
+				ExtendedRangeGpuProbe::ToWide(modNaive.LastError()).c_str());
+			Assert::IsTrue(modNaive.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(cleanTex), p1, outNaive, /*upstreamModified=*/false),
 				ExtendedRangeGpuProbe::ToWide(modNaive.LastError()).c_str());
 			Assert::AreEqual(1ull, modNaive.BandMemoHits(),
 				L"negative control: without upstreamModified guard, Apply consumes mismatched stage-0 kBandMemo");
+			Assert::AreEqual(1ull, modNaive.P11EnergyHits(),
+				L"negative control: without upstreamModified guard, Apply consumes mismatched stage-0 P11");
+			const Image imgNaive = g.Readback(outNaive.planes[0].texture);
+			Assert::IsTrue(MaxAbsDiff(imgNaive, cleanInput) > 1.0,
+				L"S6-M2 negative control: consuming poisoned stage-0 kBandMemo & P11 on Frame 2 visibly alters input (> 1.0 code)");
+			Assert::IsTrue(MaxAbsDiff(imgNaive, imgStage1) > 1.0,
+				L"S6-M2: protected upstreamModified=true separates from poisoned negative control by > 1.0 code");
 
+			modCleanRef.Release(g.gpu);
 			modStage1.Release(g.gpu);
 			modNaive.Release(g.gpu);
-			memo.OnSeal(p.sequence);
+			memo.OnSeal(p1.sequence);
 			memo.ReleaseGpuSpots();
 			ownerDev.Release();
-			pl_tex_destroy(g.gpu, &p11Tex);
+			pl_tex_destroy(g.gpu, &p11S4Tex);
+			pl_tex_destroy(g.gpu, &p11S2Tex);
 			pl_tex_destroy(g.gpu, &poisonedBandTex);
 			pl_tex_destroy(g.gpu, &cleanTex);
+			pl_tex_destroy(g.gpu, &sharpTex);
 		}
 	};
 }

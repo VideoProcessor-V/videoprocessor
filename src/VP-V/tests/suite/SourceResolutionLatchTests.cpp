@@ -1198,7 +1198,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::NativeFourKNeverEngages", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::NativeFourKNeverEngages", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete(), L"the corpus clips");
@@ -1245,7 +1245,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::UvgFourKUniformNeverEngages", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::UvgFourKUniformNeverEngages", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1277,7 +1277,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::UpscalesEngageAtACutWithTheirClassAndKernel", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::UpscalesEngageAtACutWithTheirClassAndKernel", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1339,7 +1339,7 @@ namespace VideoProcessorTest
 		{
 			using namespace SrcLatch;
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::KernelFitDoesNotHoldTheReadLock", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::KernelFitDoesNotHoldTheReadLock", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1372,7 +1372,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::CutFromNativeToUpscaleAndBack", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::CutFromNativeToUpscaleAndBack", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1414,7 +1414,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::FadeThroughBlackAndLongDarkScene", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::FadeThroughBlackAndLongDarkScene", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1468,7 +1468,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::SoftNativeShotAfterAnEngagedUpscale", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::SoftNativeShotAfterAnEngagedUpscale", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1502,7 +1502,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::MixedScreenGuardOverAnEngagedUpscale", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::MixedScreenGuardOverAnEngagedUpscale", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1592,7 +1592,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::MixedScreenResumeTime", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::MixedScreenResumeTime", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1633,7 +1633,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LetterboxAndPillarbox", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LetterboxAndPillarbox", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1703,7 +1703,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LadderSwitchMidShotAt24_50_60", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LadderSwitchMidShotAt24_50_60", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1762,7 +1762,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::ClassChangeAtACut", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::ClassChangeAtACut", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1800,7 +1800,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::StaticStill", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::StaticStill", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1837,7 +1837,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::NoiseAndJitterInTheReadings", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::NoiseAndJitterInTheReadings", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1888,7 +1888,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LookAheadEngagesOnTheCutFrame", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LookAheadEngagesOnTheCutFrame", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -1929,7 +1929,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::RealCodecStreams", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::RealCodecStreams", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			struct F { const char* file; double truth; };
 			const char* scenes[] = { "Bosphorus", "ShakeNDry", "YachtRide", "park", "Bosphorus", "crowd", "YachtRide", "park", "Jockey" };
@@ -1973,7 +1973,7 @@ namespace VideoProcessorTest
 		{
 			using namespace SrcLatch;
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LatchDiagnostics", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LatchDiagnostics", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -2082,7 +2082,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LongTakeCrossfadesAfterTheWait", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LongTakeCrossfadesAfterTheWait", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -2119,7 +2119,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::FastPanSwitchesInALongTake", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::FastPanSwitchesInALongTake", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -2148,7 +2148,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::FadesAndFlashesAreNotCuts", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::FadesAndFlashesAreNotCuts", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -2184,7 +2184,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::DarkAndSoftNativeUnlatchQuickly", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::DarkAndSoftNativeUnlatchQuickly", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());
@@ -2231,7 +2231,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::Source1080UsesHeightRelativeTiles", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::Source1080UsesHeightRelativeTiles", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			OutputFrame frame1080(1920, 1080);
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
@@ -2295,7 +2295,7 @@ namespace VideoProcessorTest
 			using namespace SrcLatch;
 			const auto started = std::chrono::steady_clock::now();
 			const std::string root = Root();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LatchFixesCalibration", !root.empty(), "no real footage (VP_TEST_REAL_FOOTAGE or D:\hfr)")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "SourceResolutionLatchTests::LatchFixesCalibration", !root.empty(), "no real footage (set VP_TEST_REAL_FOOTAGE)")) return;
 			Studio st(root);
 			const Clips c = AddClips(st.corpus);
 			Assert::IsTrue(c.Complete());

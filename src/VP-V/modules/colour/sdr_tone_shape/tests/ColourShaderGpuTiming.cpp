@@ -270,12 +270,13 @@ namespace VideoProcessorTest
 		// Dolby-style mode): the per-pixel constants now come from the host (dv_peak_pq, dv_near_black_nits) and unrotated pixels
 		// skip cos / sin. Both pass costs are checked against the BEFORE numbers recorded from the c32d00b2e scratch build (see the header).
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvTrimsIctcpAndL8GpuTiming)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvTrimsIctcpAndL8GpuTiming)
 		{
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "DvTrimsIctcpAndL8GpuTiming",
-				ExtendedRangeGpuProbe::OnHardwareGpu(), "VP_TEST_GPU=hardware is not set: the timing test runs only on a gpu=yes line"))
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "DvTrimsIctcpAndL8GpuTiming",
+				HardwarePrerequisites::BenchOptedIn() && ExtendedRangeGpuProbe::OnHardwareGpu(),
+				"VP_TEST_BENCH=1 and VP_TEST_GPU=hardware are required for 4K shader timing benchmarks"))
 				return;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
@@ -347,12 +348,13 @@ namespace VideoProcessorTest
 		// forms for context (those two paths change only by the centre-tap reuse). The headroom-only pass cost is checked against the
 		// BEFORE number recorded from the e41eab639^ scratch build (see the header).
 		BEGIN_TEST_METHOD_ATTRIBUTE(SdrToneShapeHeadroomOnlyGpuTiming)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SdrToneShapeHeadroomOnlyGpuTiming)
 		{
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "SdrToneShapeHeadroomOnlyGpuTiming",
-				ExtendedRangeGpuProbe::OnHardwareGpu(), "VP_TEST_GPU=hardware is not set: the timing test runs only on a gpu=yes line"))
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "SdrToneShapeHeadroomOnlyGpuTiming",
+				HardwarePrerequisites::BenchOptedIn() && ExtendedRangeGpuProbe::OnHardwareGpu(),
+				"VP_TEST_BENCH=1 and VP_TEST_GPU=hardware are required for 4K shader timing benchmarks"))
 				return;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");

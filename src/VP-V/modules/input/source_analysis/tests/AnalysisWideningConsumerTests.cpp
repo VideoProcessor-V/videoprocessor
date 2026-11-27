@@ -34,8 +34,14 @@ namespace AnalysisWideningConsumerTestsNs
 	using namespace SyntheticAnalysisFrames;
 	namespace Axis = Vpv::AnalysisDomain;
 
+	// Independent ITU-R BT.2100 12-bit narrow-range integer law (studio black 256, excursion 3504, full-range white 4095).
+	inline uint16_t Bt2100Limited12FromFull(uint32_t fullCode12)
+	{
+		return static_cast<uint16_t>(256u + (static_cast<uint64_t>(fullCode12) * 3504u + 2047u) / 4095u);
+	}
+
 	// 4096 r210 words (alignment 2, big endian): pixel `code` carries intensity code, I = hi8 << 4 | lo4. Limited range, so the tap is the code.
-	// `mappedCodes`: pixel `code` carries FullLumaToLimited12(code) instead (what a full-range tap of the same ramp is converted to).
+	// `mappedCodes`: pixel `code` carries independent BT.2100 narrow-range code instead (what a full-range tap of the same ramp is converted to).
 	struct Ramp
 	{
 		std::vector<uint8_t> bytes;
@@ -46,7 +52,7 @@ namespace AnalysisWideningConsumerTestsNs
 			bytes.assign(static_cast<size_t>(width) * height * 4, 0);
 			for (uint32_t code = 0; code < 4096u; ++code)
 			{
-				const uint32_t intensity = mappedCodes ? DvTunnelTapLaw::FullLumaToLimited12(static_cast<int>(code)) : code;
+				const uint32_t intensity = mappedCodes ? Bt2100Limited12FromFull(code) : code;
 				const uint32_t word = ((intensity >> 4) << 10) | (intensity & 15u);
 				for (unsigned k = 0; k < 4; ++k) bytes[code * 4 + k] = static_cast<uint8_t>(word >> (24 - 8 * k));
 			}
@@ -211,27 +217,71 @@ namespace AnalysisWideningConsumerTestsNs
 		// codes (12 effective bits); the 1024-bin axis histogram Reduce publishes reads 10.
 		TEST_METHOD(EffectiveBitsThroughReduceOnDvRamp)
 		{
-			Ramp ramp;
-			const FrameAnalysis::Rect picture = { 0, 0, 64, 64 };
+			auto makeDvPlane256 = [](bool quantize8Bit, std::vector<uint8_t>& outBytes) -> AnalysisLumaSource
+			{
+				constexpr int width = 256, height = 256;
+				outBytes.assign(static_cast<size_t>(width) * height * 4u, 0);
+				for (uint32_t i = 0; i < static_cast<uint32_t>(width * height); ++i)
+				{
+					const uint32_t rawCode12 = i & 4095u;   // 16 pixels per 12-bit code => 256 pixels per 16-code window
+					const uint32_t intensity = quantize8Bit ? (rawCode12 & ~15u) : rawCode12;
+					const uint32_t word = ((intensity >> 4) << 10) | (intensity & 15u);
+					for (unsigned k = 0; k < 4; ++k)
+						outBytes[static_cast<size_t>(i) * 4u + k] = static_cast<uint8_t>(word >> (24 - 8 * k));
+				}
+				AnalysisLumaSource s;
+				s.format = AnalysisLumaFormat::PackedDolbyVision422;
+				s.encoding = VideoFrameEncoding::R210;
+				s.width = width;
+				s.height = height;
+				s.rgbBitAlignment = 2;
+				s.fullRangeYuv = false;
+				s.data = outBytes.data();
+				s.dataBytes = outBytes.size();
+				s.rowBytes = static_cast<size_t>(width) * 4u;
+				return s;
+			};
+
+			std::vector<uint8_t> dvBytes;
+			const AnalysisLumaSource dvSrc = makeDvPlane256(false, dvBytes);
+			const FrameAnalysis::Rect picture = { 0, 0, 256, 256 };
 			VpSkeleton::SourceFrameView view;
-			Assert::IsTrue(VpFrameAnalysis::SourceViewOf12(ramp.source, view));
+			Assert::IsTrue(VpFrameAnalysis::SourceViewOf12(dvSrc, view));
 			VpFrameAnalysis::Measured own, shared;
-			Assert::IsTrue(VpFrameAnalysis::Reduce(ramp.source, picture, own));
-			Assert::IsTrue(VpFrameAnalysis::Reduce(ramp.source, picture, shared, &view));
+			Assert::IsTrue(VpFrameAnalysis::Reduce(dvSrc, picture, own));
+			Assert::IsTrue(VpFrameAnalysis::Reduce(dvSrc, picture, shared, &view));
 			const VpFrameAnalysis::Measured* both[2] = { &own, &shared };
 			for (const VpFrameAnalysis::Measured* m : both)
 			{
 				Assert::AreEqual<uint32_t>(65520, m->luma.maxQ6, L"4095 << 4");
 				Assert::AreEqual<uint32_t>(0, m->luma.minQ6);
 				Assert::AreEqual(32760.0, m->luma.meanQ6, 1e-9);
-				Assert::AreEqual<uint64_t>(4096, m->luma.samples);
+				Assert::AreEqual<uint64_t>(65536, m->luma.samples);
 			}
 			Assert::IsTrue(SameMeasured(own, shared), L"Reduce's own decode and the shared view read identically");
 			std::vector<unsigned long long> h12(4096, 0), axis(shared.luma.histogram.begin(), shared.luma.histogram.end());
-			for (uint32_t i = 0; i < 4096u; ++i)
-				++h12[view.luma[i]];
+			for (uint32_t y = 0; y < view.height; ++y)
+				for (uint32_t x = 0; x < view.width; ++x)
+					++h12[view.luma[static_cast<size_t>(y) * view.strideSamples + x]];
 			Assert::AreEqual(12.0, VpUnit::CodingEvidence::EffectiveBitsOf(h12), 1e-9);
 			Assert::AreEqual(10.0, VpUnit::CodingEvidence::EffectiveBitsOf(axis), 1e-9);
+
+			// In-test 8-bit-quantized DV negative control on the exact same 256x256 geometry: collapses to 8.0 effective bits.
+			std::vector<uint8_t> quant8Bytes;
+			const AnalysisLumaSource quant8Src = makeDvPlane256(true, quant8Bytes);
+			VpSkeleton::SourceFrameView quant8View;
+			VpFrameAnalysis::Measured quant8Measured;
+			Assert::IsTrue(VpFrameAnalysis::SourceViewOf12(quant8Src, quant8View));
+			Assert::IsTrue(VpFrameAnalysis::Reduce(quant8Src, picture, quant8Measured, &quant8View));
+			std::vector<unsigned long long> h12Quant8(4096, 0),
+				axisQuant8(quant8Measured.luma.histogram.begin(), quant8Measured.luma.histogram.end());
+			for (uint32_t y = 0; y < quant8View.height; ++y)
+				for (uint32_t x = 0; x < quant8View.width; ++x)
+					++h12Quant8[quant8View.luma[static_cast<size_t>(y) * quant8View.strideSamples + x]];
+			Assert::AreEqual(8.0, VpUnit::CodingEvidence::EffectiveBitsOf(h12Quant8), 1e-9,
+				L"negative control: 8-bit quantized 256x256 DV ramp must read 8.0 effective bits on h12");
+			Assert::AreEqual(8.0, VpUnit::CodingEvidence::EffectiveBitsOf(axisQuant8), 1e-9,
+				L"negative control: 8-bit quantized 256x256 DV ramp must read 8.0 effective bits on axis");
 		}
 
 		// W6: a DV frame that is full range by its range tag alone (fullRangeYuv false: the tap itself is not converted) gets the same full ->
@@ -255,7 +305,7 @@ namespace AnalysisWideningConsumerTestsNs
 			int worstBin = 0;
 			for (uint32_t code = 0; code < 4096u; ++code)
 			{
-				const int bin12 = DvTunnelTapLaw::FullLumaToLimited12(static_cast<int>(code)) >> 2;
+				const int bin12 = static_cast<int>(Bt2100Limited12FromFull(code)) >> 2;
 				++bins[static_cast<size_t>(bin12)];
 				AnalysisLumaSample sample;
 				Assert::IsTrue(raw.source.Sample(static_cast<int>(code % 64), static_cast<int>(code / 64), sample));
@@ -282,7 +332,7 @@ namespace AnalysisWideningConsumerTestsNs
 			for (int k = 0; k < static_cast<int>(Kind::Count); ++k)
 			{
 				const Kind kind = static_cast<Kind>(k);
-				if (kind == Kind::PackedDvR210) continue;
+				if (kind == Kind::PackedDvR210 || kind == Kind::DecodedDv422Full) continue;
 				Frame frame = Make(kind, 3);
 				const FrameAnalysis::Rect picture = { 0, 0, kWidth, kHeight };
 				TenBitOracle want;
@@ -308,6 +358,22 @@ namespace AnalysisWideningConsumerTestsNs
 				Assert::AreEqual<uint32_t>(static_cast<uint32_t>(want.p50) << 6, got.luma.p50Q6, KindName(kind));
 				Assert::AreEqual<uint32_t>(static_cast<uint32_t>(want.p99) << 6, got.luma.p99Q6, KindName(kind));
 				Assert::IsTrue(std::fabs(got.luma.meanQ6 - want.mean * 64.0) < 1e-9, KindName(kind));
+			}
+			// 12-bit DecodedDolbyVision422 carries non-zero sub-10-bit Q6 fractional codes (low 6 bits != 0),
+			// so its Q6 statistics preserve fractional precision beyond the truncated 10-bit Sample() oracle.
+			{
+				Frame dv12 = Make(Kind::DecodedDv422Full, 3);
+				const FrameAnalysis::Rect picture = { 0, 0, kWidth, kHeight };
+				TenBitOracle want10;
+				Assert::IsTrue(want10.Build(dv12.source), L"DecodedDv422Full TenBitOracle");
+				VpFrameAnalysis::Measured gotDv12;
+				Assert::IsTrue(VpFrameAnalysis::Reduce(dv12.source, picture, gotDv12), L"DecodedDv422Full Reduce");
+				Assert::AreEqual<uint64_t>(want10.samples, gotDv12.luma.samples);
+				Assert::IsTrue(std::abs(static_cast<int>(gotDv12.luma.minimum) - want10.minimum) <= 1);
+				Assert::IsTrue(std::abs(static_cast<int>(gotDv12.luma.maximum) - want10.maximum) <= 1);
+				Assert::IsTrue(std::fabs(gotDv12.luma.mean - want10.mean) <= 1.0);
+				Assert::IsTrue((gotDv12.luma.maxQ6 & 63u) != 0u || std::fabs(gotDv12.luma.meanQ6 - want10.mean * 64.0) > 1e-3,
+					L"DecodedDv422Full must preserve sub-10-bit Q6 fractional precision");
 			}
 			// The look-ahead's normalisation at 1023 is exactly the former `code / 1023.0`.
 			for (int code = 0; code <= 1023; ++code)
@@ -407,7 +473,7 @@ namespace AnalysisWideningConsumerTestsNs
 			{
 				const float v = tap12[static_cast<size_t>(code12)];
 				const int whole = code12 >> 2;
-				if ((code12 & 3) == 0)
+				if ((code12 & 3) == 0 || whole == LedDrive::LUMA_CODES - 1)
 					Assert::IsTrue(v == table[static_cast<size_t>(whole)]);
 				else
 					Assert::IsTrue(v >= table[static_cast<size_t>(whole)] && v <= table[static_cast<size_t>(whole + 1)]);

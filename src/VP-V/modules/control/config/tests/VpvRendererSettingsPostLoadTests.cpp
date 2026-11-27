@@ -8,13 +8,19 @@
 #include "CppUnitTest.h"
 
 #include <ConfigFile.h>
+#include <MainConfigSchema.h>
+#include <RendererProfileConfig.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/modules/control/skeleton/SkeletonSettings.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -138,6 +144,275 @@ namespace VideoProcessorTest
 				L"S4-L1: ReadGlobal must normalize pipeline_slots_off to lowercase");
 			Assert::AreEqual(std::string("repair.encoding"), fields.pipelineOrder,
 				L"S4-L1: ReadGlobal must normalize pipeline_order to lowercase");
+		}
+
+		// S5-H2 (W23-CFG-H2): MainConfigSchema::Validate and RendererProfileConfig reject typo [vpv.*] sections
+		// ([vpv.camra], [vpv.skelton], [vpv.extra]) and unknown/invalid keys in [vpv], [vpv.camera], [vpv.skeleton],
+		// SkeletonSettings::Parse surfaces unknown [vpv.skeleton] keys in laneProblems, and HostOnlyScope passes
+		// VP-V sections through unchecked.
+		TEST_METHOD(W23CfgH2SchemaRejectsTyposAndSkeletonParseSurfacesUnknownKeys)
+		{
+			auto loadCfg = [](const char* text, ConfigFile& cfg) {
+				static std::atomic<unsigned> seq{ 0 };
+				const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+				char tempDir[MAX_PATH] = {};
+				Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
+				const std::string path = std::string(tempDir) + "vpv_w23_cfg_h2_" +
+					std::to_string(stamp) + "_" + std::to_string(seq.fetch_add(1)) + ".cfg";
+				struct RemoveGuard { std::string p; ~RemoveGuard() { DeleteFileA(p.c_str()); } } guard{ path };
+				{
+					std::ofstream out(path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open());
+					out << text;
+				}
+				Assert::IsTrue(cfg.Load(path, ConfigFile::ReadPolicy::Fresh));
+			};
+
+			// 1. Positive control: valid [vpv], [vpv.camera], and [vpv.skeleton] pass schema + section parsers cleanly.
+			{
+				ConfigFile validCfg;
+				loadCfg(
+					"[vpv]\n"
+					"pipeline_original_pathway: off\n"
+					"[vpv.camera]\n"
+					"camera_model: on\n"
+					"camera_ahead_fit: on\n"
+					"camera_model_overlay: residual\n"
+					"[vpv.skeleton]\n"
+					"analysis_lane: shadow\n"
+					"analysis_lane_chunk_us: 500\n"
+					"camera_link: report\n",
+					validCfg);
+				std::string err;
+				Assert::IsTrue(MainConfigSchema::Validate(validCfg, err), std::wstring(err.begin(), err.end()).c_str());
+				Assert::IsTrue(RendererProfileConfig::ValidateOwnedSections(validCfg, err), std::wstring(err.begin(), err.end()).c_str());
+				Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::ValidateSections(validCfg, err));
+				const Vpv::Skeleton::Settings skel = Vpv::Skeleton::Parse(validCfg);
+				Assert::IsTrue(skel.laneProblems.empty(), L"valid [vpv.skeleton] must produce zero laneProblems");
+				const Vpv::Camera::CameraSettings cam = Vpv::Camera::Parse(validCfg);
+				Assert::IsTrue(cam.model && cam.aheadFit && cam.problems.empty() && cam.unknownKeys.empty());
+			}
+
+			// 2a. Negative controls (section ownership): typo [vpv.*] sections are owned by RendererProfileConfig
+			//     and rejected by RendererProfileConfig::ValidateOwnedSections.
+			const char* const badSections[] = {
+				"[vpv.camra]\ncamera_model: on\n",
+				"[vpv.skelton]\nanalysis_lane: on\n",
+				"[vpv.extra]\nfoo: bar\n"
+			};
+			for (const char* badSecText : badSections)
+			{
+				ConfigFile badCfg;
+				loadCfg(badSecText, badCfg);
+				std::string err;
+				Assert::IsFalse(RendererProfileConfig::ValidateOwnedSections(badCfg, err),
+					L"W23-CFG-H2: typo [vpv.*] section must be rejected by RendererProfileConfig::ValidateOwnedSections");
+				Assert::IsFalse(err.empty(), L"rejected typo section must report a non-empty error");
+			}
+
+			// 2b. Negative controls (key/value schema): unknown/invalid keys inside [vpv], [vpv.camera], and [vpv.skeleton]
+			//     must fail MainConfigSchema::Validate, while HostOnlyScope lets the host-only validation pass ignore VP-V faults.
+			const char* const badConfigs[] = {
+				"[vpv]\nunknown_key: 1\n",
+				"[vpv.camera]\ncamera_modle: on\n",
+				"[vpv.camera]\ncamera_model: maybe\n",
+				"[vpv.camera]\ncamera_model_overlay: neon\n",
+				"[vpv.skeleton]\nanalysis_lnae: on\n",
+				"[vpv.skeleton]\nanalysis_lane: turbo\n",
+				"[vpv.skeleton]\nanalysis_lane_chunk_us: 9999999\n",
+				"[vpv.skeleton]\ncamera_link: invalid_mode\n"
+			};
+			for (const char* badText : badConfigs)
+			{
+				ConfigFile badCfg;
+				loadCfg(badText, badCfg);
+				std::string err;
+				Assert::IsFalse(MainConfigSchema::Validate(badCfg, err),
+					L"W23-CFG-H2: unknown/invalid [vpv.*] key must be rejected by MainConfigSchema::Validate");
+				Assert::IsFalse(err.empty(), L"rejected config must report a non-empty schema error");
+			}
+
+			// HostOnlyScope pass-through for unknown/invalid keys inside owned [vpv.*] sections:
+			{
+				ConfigFile vpOnlyFaultCfg;
+				loadCfg("[vpv.camera]\ncamera_modle: on\n[vpv.skeleton]\nanalysis_lnae: on\n", vpOnlyFaultCfg);
+				std::string hostErr;
+				MainConfigSchema::SchemaHooks::HostOnlyScope hostOnly;
+				Assert::IsTrue(MainConfigSchema::SchemaHooks::Validate(vpOnlyFaultCfg, hostErr),
+					L"HostOnlyScope must suppress VP-V extra-section validation");
+			}
+
+			// 3. SkeletonSettings::Parse surfaces unknown [vpv.skeleton] keys visibly in laneProblems.
+			{
+				ConfigFile skelTypoCfg;
+				loadCfg("[vpv.skeleton]\nanalysis_lnae: on\n", skelTypoCfg);
+				const Vpv::Skeleton::Settings skel = Vpv::Skeleton::Parse(skelTypoCfg);
+				Assert::IsFalse(skel.laneProblems.empty(),
+					L"W23-CFG-H2: SkeletonSettings::Parse must surface unknown [vpv.skeleton] key in laneProblems");
+				Assert::IsTrue(skel.laneProblems[0].find("analysis_lnae") != std::string::npos,
+					L"laneProblems must name the unknown key");
+			}
+		}
+
+		// S5-H2 (W23-CFG-H1): [vpv.camera] and [vpv.skeleton] snapshots participate in Fingerprint, AppendDelta,
+		// CopyLive, and VpvDumpRendererSettings (VideoProcessorLibplaceboSettingsDumpForTest), while case/whitespace/order-only edits canonicalize to the exact same snapshot.
+		TEST_METHOD(W23CfgH1LiveCameraAndSkeletonSnapshotsUpdateFingerprintDeltaAndCopyLive)
+		{
+			auto loadFields = [](const char* text) -> VpvRenderer::Fields {
+				static std::atomic<unsigned> seq{ 0 };
+				const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+				char tempDir[MAX_PATH] = {};
+				Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
+				const std::string path = std::string(tempDir) + "vpv_w23_cfg_h1_" +
+					std::to_string(stamp) + "_" + std::to_string(seq.fetch_add(1)) + ".cfg";
+				struct RemoveGuard { std::string p; ~RemoveGuard() { DeleteFileA(p.c_str()); } } guard{ path };
+				{
+					std::ofstream out(path, std::ios::binary | std::ios::trunc);
+					Assert::IsTrue(out.is_open());
+					out << text;
+				}
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(path, ConfigFile::ReadPolicy::Fresh));
+				VpvRenderer::Fields f;
+				VpvRendererSettings::ReadBase(cfg, f);
+				VpvRendererSettings::ReadGlobal(cfg, f);
+				VpvRendererSettings::PostLoad(f, false, nullptr);
+				return f;
+			};
+
+			const VpvRenderer::Fields base = loadFields(
+				"[vpv.camera]\n"
+				"camera_model: on\n"
+				"camera_ahead_fit: off\n"
+				"[vpv.skeleton]\n"
+				"analysis_lane: shadow\n"
+				"camera_link: off\n");
+
+			// Negative control: reordered keys + mixed case + extra whitespace canonicalize to identical snapshots,
+			// identical Fingerprint, and empty AppendDelta (zero spurious live reload).
+			const VpvRenderer::Fields canonicalSame = loadFields(
+				"[vpv.skeleton]\n"
+				"  CAMERA_LINK :  Off  \n"
+				"  analysis_lane : SHADOW \n"
+				"[vpv.camera]\n"
+				"  camera_ahead_fit : OFF \n"
+				"  Camera_Model : On \n");
+			Assert::AreEqual(base.vpvCameraSnapshot, canonicalSame.vpvCameraSnapshot,
+				L"negative control: case/whitespace/order-only [vpv.camera] edits must canonicalize identically");
+			Assert::AreEqual(base.vpvSkeletonSnapshot, canonicalSame.vpvSkeletonSnapshot,
+				L"negative control: case/whitespace/order-only [vpv.skeleton] edits must canonicalize identically");
+			Assert::AreEqual(VpvRendererSettings::Fingerprint(base, true), VpvRendererSettings::Fingerprint(canonicalSame, true),
+				L"negative control: canonicalized snapshots must not alter Fingerprint");
+			{
+				std::vector<const char*> noDelta;
+				VpvRendererSettings::AppendDelta(base, canonicalSame, noDelta);
+				Assert::IsTrue(noDelta.empty(), L"negative control: canonicalized snapshots must emit zero delta");
+			}
+
+			// Live mutation of [vpv.camera] and [vpv.skeleton] alters snapshots, Fingerprint, AppendDelta, CopyLive, and VpvDumpRendererSettings.
+			const VpvRenderer::Fields edited = loadFields(
+				"[vpv.camera]\n"
+				"camera_model: on\n"
+				"camera_ahead_fit: on\n"
+				"[vpv.skeleton]\n"
+				"analysis_lane: on\n"
+				"camera_link: report\n");
+			Assert::AreNotEqual(base.vpvCameraSnapshot, edited.vpvCameraSnapshot);
+			Assert::AreNotEqual(base.vpvSkeletonSnapshot, edited.vpvSkeletonSnapshot);
+			Assert::AreNotEqual(VpvRendererSettings::Fingerprint(base, true), VpvRendererSettings::Fingerprint(edited, true),
+				L"W23-CFG-H1: live [vpv.camera]/[vpv.skeleton] change must alter live Fingerprint");
+
+			std::vector<const char*> delta;
+			VpvRendererSettings::AppendDelta(base, edited, delta);
+			Assert::IsTrue(std::find_if(delta.begin(), delta.end(), [](const char* s) { return std::strcmp(s, "vpv.camera") == 0; }) != delta.end(),
+				L"AppendDelta must report 'vpv.camera'");
+			Assert::IsTrue(std::find_if(delta.begin(), delta.end(), [](const char* s) { return std::strcmp(s, "vpv.skeleton") == 0; }) != delta.end(),
+				L"AppendDelta must report 'vpv.skeleton'");
+
+			VpvRenderer::Fields liveCopy = base;
+			VpvRendererSettings::CopyLive(liveCopy, edited);
+			Assert::AreEqual(edited.vpvCameraSnapshot, liveCopy.vpvCameraSnapshot, L"CopyLive must copy vpvCameraSnapshot");
+			Assert::AreEqual(edited.vpvSkeletonSnapshot, liveCopy.vpvSkeletonSnapshot, L"CopyLive must copy vpvSkeletonSnapshot");
+
+			// Direct VpvDumpRendererSettings verification via VideoProcessorLibplaceboSettingsDumpForTest:
+			{
+				char selfPath[MAX_PATH] = {};
+				HMODULE selfMod = nullptr;
+				GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					reinterpret_cast<LPCSTR>(&OverrideFor), &selfMod);
+				GetModuleFileNameA(selfMod, selfPath, MAX_PATH);
+				const std::string selfStr(selfPath);
+				const std::string selfDir = selfStr.substr(0, selfStr.find_last_of("\\/") + 1);
+				const bool isDebug = selfDir.find("\\Debug\\") != std::string::npos || selfDir.find("/Debug/") != std::string::npos;
+				const std::string cfgSub = isDebug ? "Debug" : "Release";
+				const std::vector<std::string> candidates = {
+					selfDir + "..\\vprenderer\\VideoProcessorVPRenderer.dll",
+					selfDir + "..\\..\\..\\VideoProcessor-VPRenderer\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+					selfDir + "..\\..\\..\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+					selfDir + "..\\..\\..\\..\\x64\\" + cfgSub + "\\vprenderer\\VideoProcessorVPRenderer.dll",
+					selfDir + "vprenderer\\VideoProcessorVPRenderer.dll"
+				};
+				std::string dllPath = candidates.back();
+				FILETIME bestTime{};
+				bool haveBest = false;
+				for (const std::string& cand : candidates)
+				{
+					WIN32_FILE_ATTRIBUTE_DATA fad{};
+					if (GetFileAttributesExA(cand.c_str(), GetFileExInfoStandard, &fad) &&
+						(!haveBest || CompareFileTime(&fad.ftLastWriteTime, &bestTime) > 0))
+					{
+						bestTime = fad.ftLastWriteTime;
+						dllPath = cand;
+						haveBest = true;
+					}
+				}
+				HMODULE mod = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+				struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ mod };
+				Assert::IsNotNull(mod, L"VideoProcessorVPRenderer.dll must load for VpvDumpRendererSettings check");
+
+				using DumpExport = int(__cdecl*)(const char*, char*, int);
+				DumpExport dumpFn = reinterpret_cast<DumpExport>(GetProcAddress(mod, "VideoProcessorLibplaceboSettingsDumpForTest"));
+				Assert::IsNotNull(dumpFn, L"VideoProcessorLibplaceboSettingsDumpForTest export must exist");
+
+				auto dumpFor = [&](const char* cfgBody) -> std::string {
+					static std::atomic<unsigned> dumpSeq{ 0 };
+					const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+					char tempDir[MAX_PATH] = {};
+					Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
+					const std::string p = std::string(tempDir) + "vpv_dump_snap_" +
+						std::to_string(stamp) + "_" + std::to_string(dumpSeq.fetch_add(1)) + ".cfg";
+					struct RmGuard { std::string path; ~RmGuard() { DeleteFileA(path.c_str()); } } rm{ p };
+					{
+						std::ofstream out(p, std::ios::binary | std::ios::trunc);
+						out << "[vprenderer]\n" << cfgBody;
+					}
+					std::vector<char> buf(1 << 20, '\0');
+					const int n = dumpFn(p.c_str(), buf.data(), static_cast<int>(buf.size()));
+					Assert::IsTrue(n > 0, L"VpvDumpRendererSettings export must succeed");
+					return std::string(buf.data());
+				};
+
+				const std::string baseDump = dumpFor("");
+				const std::string editedDump = dumpFor(
+					"[vpv.camera]\n"
+					"camera_model: on\n"
+					"camera_ahead_fit: on\n"
+					"[vpv.skeleton]\n"
+					"analysis_lane: on\n"
+					"camera_link: report\n");
+				Assert::IsTrue(baseDump.find("vpvCameraSnapshot=") != std::string::npos &&
+					baseDump.find("vpvSkeletonSnapshot=") != std::string::npos,
+					L"VpvDumpRendererSettings must emit vpvCameraSnapshot= and vpvSkeletonSnapshot=");
+				Assert::IsTrue(baseDump.find("camera_ahead_fit=on") == std::string::npos &&
+					baseDump.find("camera_link=report") == std::string::npos,
+					L"negative control: default VpvDumpRendererSettings must not report camera_ahead_fit=on or camera_link=report");
+				Assert::IsTrue(editedDump.find("vpvCameraSnapshot=" + edited.vpvCameraSnapshot) != std::string::npos &&
+					editedDump.find("camera_ahead_fit=on") != std::string::npos,
+					L"VpvDumpRendererSettings must emit exact edited vpvCameraSnapshot");
+				Assert::IsTrue(editedDump.find("vpvSkeletonSnapshot=" + edited.vpvSkeletonSnapshot) != std::string::npos &&
+					editedDump.find("camera_link=report") != std::string::npos,
+					L"VpvDumpRendererSettings must emit exact edited vpvSkeletonSnapshot");
+			}
 		}
 	};
 }

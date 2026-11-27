@@ -1192,12 +1192,12 @@ namespace VideoProcessorTest
 				busy.join();
 				Assert::Fail(L"SetContrast did not reach the port");
 			}
-			driver->SetLight(200);   // the worker takes it and waits for the port
-			std::this_thread::sleep_for(std::chrono::milliseconds(80));
-			projector->Release();    // SetContrast's reply: the 800 ms gap starts now
+			driver->SetLight(200);   // the worker takes it and enters the 800 ms gap wait once SetContrast finishes
+			Assert::IsTrue(driver->Status().busy, L"SetLight(200) must mark the driver busy");
+			projector->Release();    // SetContrast's reply: stamps nextSendAllowed (+800 ms) before releasing portMutex
 			busy.join();
-			// The worker is parked in the gap wait; the clock stays put until the interruption.
-			Assert::IsTrue(clock.Settle(0));
+			// Deterministically wait until the worker thread is parked inside the 800 ms gap wait on ManualClock (waiters = 1).
+			Assert::IsTrue(clock.clock->Settled(1));
 			Assert::IsTrue(interrupt(*driver, clock));
 			Assert::IsTrue(clock.Run(1200, 10.0, 0));
 			projectorOut = projector;
@@ -1388,10 +1388,10 @@ namespace VideoProcessorTest
 			driver->SetLight(140);
 			Assert::IsFalse(driver->Status().busy, L"Shutdown restore must refuse queued async SetLight");
 			Assert::IsFalse(driver->SendScript("CNTR", 54), L"Shutdown restore must refuse SendScript");
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			// Deterministically join the driver worker via Close() (no fixed sleep_for) and verify zero post-shutdown writes.
+			driver->Close();
 			Assert::AreEqual(255, projector->light, L"Async SetLight must not execute after shutdown restore");
 			Assert::AreEqual(50, projector->contrast);
-			driver->Close();
 
 			// 3) DriverProjectorControl::RestoreForRun end-to-end check: restores ceiling/neutral
 			// contrast at start-of-run and allows subsequent SetLight/SetContrast and final Restore.

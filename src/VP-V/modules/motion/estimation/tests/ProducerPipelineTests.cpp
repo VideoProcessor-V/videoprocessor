@@ -92,6 +92,22 @@ namespace VideoProcessorTest
 					q.MarkBusy(false);
 				}
 			});
+			struct BackJoinGuard
+			{
+				BackQueue<PairItem>& q;
+				std::thread& t;
+				BackJoinGuard(BackQueue<PairItem>& queue, std::thread& thr) : q(queue), t(thr) {}
+				~BackJoinGuard()
+				{
+					if (t.joinable())
+					{
+						q.Close();
+						t.join();
+					}
+				}
+				BackJoinGuard(const BackJoinGuard&) = delete;
+				BackJoinGuard& operator=(const BackJoinGuard&) = delete;
+			} backGuard(q, back);
 
 			for (uint64_t s = 1; s <= 120; ++s)
 				Assert::IsTrue(q.Push(PairItem{ s - 1, s }, 1, epoch));
@@ -138,6 +154,31 @@ namespace VideoProcessorTest
 					q.MarkBusy(false);
 				}
 			});
+			struct BackGateJoinGuard
+			{
+				BackQueue<uint64_t>& q;
+				std::mutex& m;
+				std::condition_variable& cv;
+				bool& rel;
+				std::thread& t;
+				BackGateJoinGuard(BackQueue<uint64_t>& queue, std::mutex& mtx, std::condition_variable& cond, bool& release, std::thread& thr)
+					: q(queue), m(mtx), cv(cond), rel(release), t(thr) {}
+				~BackGateJoinGuard()
+				{
+					if (t.joinable())
+					{
+						q.Close();
+						{
+							std::lock_guard<std::mutex> lock(m);
+							rel = true;
+						}
+						cv.notify_all();
+						t.join();
+					}
+				}
+				BackGateJoinGuard(const BackGateJoinGuard&) = delete;
+				BackGateJoinGuard& operator=(const BackGateJoinGuard&) = delete;
+			} backGuard(q, gateMutex, gateCv, releaseFirst, back);
 
 			for (uint64_t s = 1; s <= 5; ++s)
 				Assert::IsTrue(q.Push(s, 1, epoch));

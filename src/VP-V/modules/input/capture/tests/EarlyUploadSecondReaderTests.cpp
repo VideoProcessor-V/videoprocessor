@@ -13,9 +13,11 @@
 #include <d3d11_4.h>
 #include <dxgi.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -196,6 +198,127 @@ namespace VideoProcessorTest
 			e.reset();
 			Logger::WriteMessage(("EarlyUpload second reader: " + std::to_string(stats.uploads) + " uploads, " +
 				std::to_string(stats.noFreeSlot) + " with no free slot (" + std::to_string(stats.noFreeReader) + " held by the reader)\n").c_str());
+		}
+
+		// S2-M3 / S1-H3: Concurrent Open -> AttachReader -> Upload -> DetachReader/Close reopen cycles on real D3D11.4
+		// render + reader devices while a reader thread hammers AcquireReader / UsedReader / LastError(), genuinely
+		// transitioning ready (true <-> false) and advancing poolId across the post-lock EarlyUpload.cpp:501-502 re-check.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConcurrentOpenCloseReopenAgainstAcquireAndUsedReaderIsRaceFree)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConcurrentOpenCloseReopenAgainstAcquireAndUsedReaderIsRaceFree)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			CComPtr<ID3D11Device> reader = ReaderDeviceOn(fixture.Device());
+			Assert::IsNotNull(reader.p, L"no reader device on the fixture adapter");
+
+			EarlyUpload early;
+			const size_t rowBytes = 256;
+			const int height = 16;
+			std::vector<uint8_t> frame(rowBytes * height, 0x5Au);
+
+			std::mutex slotMutex;
+			EarlyUpload::Slot sharedSlot{ &early, 1, 0, 1 };
+			std::atomic<bool> readerReady{ false };
+			std::atomic<bool> stop{ false };
+			std::atomic<uint64_t> readerIters{ 0 };
+			std::atomic<uint64_t> liveReads{ 0 };
+			std::atomic<int> badErrors{ 0 };
+
+			struct ReaderJoinGuard
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread th;
+				explicit ReaderJoinGuard(std::atomic<bool>& s) : stopFlag(s) {}
+				void Join()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					if (th.joinable())
+						th.join();
+				}
+				~ReaderJoinGuard() { Join(); }
+			} readerGuard(stop);
+
+			// Seed an initial live pool + uploaded slot so the reader thread immediately exercises the live lock path too.
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 2));
+			Assert::IsTrue(early.AttachReader(reader));
+			EarlyUpload::SlotHandle liveHandle = early.Upload(frame.data(), rowBytes, height);
+			Assert::IsTrue(liveHandle != nullptr);
+			{
+				std::lock_guard<std::mutex> g(slotMutex);
+				sharedSlot = *liveHandle;
+			}
+
+			readerGuard.th = std::thread([&]()
+			{
+				readerReady.store(true, std::memory_order_release);
+				while (!stop.load(std::memory_order_acquire))
+				{
+					EarlyUpload::Slot s{};
+					{
+						std::lock_guard<std::mutex> g(slotMutex);
+						s = sharedSlot;
+					}
+					if (early.AcquireReader(s) != nullptr)
+					{
+						liveReads.fetch_add(1, std::memory_order_relaxed);
+						early.UsedReader(s);
+					}
+					else
+					{
+						early.UsedReader(s);
+					}
+					const std::string err = early.LastError();
+					for (char ch : err)
+					{
+						if (static_cast<unsigned char>(ch) < 0x20u)
+						{
+							badErrors.fetch_add(1, std::memory_order_relaxed);
+							break;
+						}
+					}
+					readerIters.fetch_add(1, std::memory_order_relaxed);
+				}
+			});
+			const auto startupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (!readerReady.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startupDeadline)
+				std::this_thread::yield();
+			Assert::IsTrue(readerReady.load(std::memory_order_acquire),
+				L"reader thread failed to start within bounded timeout");
+			while (liveReads.load(std::memory_order_relaxed) == 0u && std::chrono::steady_clock::now() < startupDeadline)
+				std::this_thread::yield();
+			Assert::IsTrue(liveReads.load(std::memory_order_relaxed) > 0u,
+				L"initial live AcquireReader must succeed within bounded timeout before churn begins");
+
+			liveHandle.reset();
+			early.Close();
+
+			// Churn real Open -> AttachReader -> Upload -> DetachReader -> Close cycles while reader thread contends.
+			for (int iter = 0; iter < 40; ++iter)
+			{
+				Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 2));
+				Assert::IsTrue(early.AttachReader(reader));
+				EarlyUpload::SlotHandle h = early.Upload(frame.data(), rowBytes, height);
+				Assert::IsTrue(h != nullptr);
+				{
+					std::lock_guard<std::mutex> g(slotMutex);
+					sharedSlot = *h;
+				}
+				if (early.Acquire(*h) != nullptr)
+					early.Used(*h);
+				h.reset();
+				if ((iter & 1) == 0)
+					early.DetachReader();
+				Assert::IsFalse(early.AttachReader(nullptr));   // mutates error under lock concurrently with LastError()
+				early.Close();
+			}
+
+			readerGuard.Join();
+			Assert::IsTrue(readerIters.load() > 0u);
+			Assert::IsTrue(liveReads.load() > 0u, L"reader thread exercised live AcquireReader+UsedReader under lock");
+			Assert::AreEqual(0, badErrors.load(), L"concurrent LastError() snapshots stayed valid");
+			Assert::IsFalse(early.IsOpen());
 		}
 	};
 }

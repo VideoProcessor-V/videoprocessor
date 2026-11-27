@@ -597,6 +597,230 @@ namespace VideoProcessorTest
 				}
 			}
 
+			// S2-H2: synthetic defocused 24 px ramp corrupted by zero-mean Gaussian grain of known variance N = sigma^2:
+			// FocusMap v2 subtracts kSobelPeakNoiseGain * N (48 * N) from peak = sum|G|^4 / sum|G|^2 so grain does not
+			// make a blurred region read sharp. Paired with same-input negative controls: (a) forceNoSplit = true (s[kStatN] = -1)
+			// and (b) unsubtracted grain floor (s[kStatN] = 0 with fine held fixed) on the EXACT same noisy Sobel field.
+			TEST_METHOD(SobelGrainFloorSubtractionKeepsNoisyDefocusedRampSoft)
+			{
+				const Params p;
+				constexpr double kSigma = 6.0;
+				constexpr double kRampW = 24.0;
+				constexpr double kStepCodes = 40.0;
+				constexpr double kTwoPi = 6.28318530717958647692;
+				constexpr float kGrainVar = static_cast<float>(kSigma * kSigma);   // N = 36 codes^2 -> 48 * N = 1728
+				constexpr double kFine = 6.0, kBandE2 = 12.0, kBandE3 = 9.0;
+				constexpr double kTotal = kFine + kBandE2 + kBandE3;              // 27 codes^2 -> 48 * total = 1296
+
+				// Exact Wick/Isserlis spatial covariance factor kappa(B) of Z = |G|^4 - 48*N*|G|^2 over a B x B block
+				// for the 3x3 Sobel operator Kx = [[-1,0,1],[-2,0,2],[-1,0,1]], Ky = Kx^T on unit white Gaussian noise:
+				// Cov(Z(0), Z(d)) / Var(Z(0)) = (32*tr + 24*(tr^2 - 2*det^2) + 16*det^2) / 128, where M is the 2x2
+				// cross-covariance of (Gx, Gy) at lag d, tr = ||M||_F^2 / 144, det^2 = (det M)^2 / 20736.
+				auto sobelPeakKappa = [](int blockSide) -> double {
+					static const int kKx[3][3] = { { -1, 0, 1 }, { -2, 0, 2 }, { -1, 0, 1 } };
+					static const int kKy[3][3] = { { -1, -2, -1 }, { 0, 0, 0 }, { 1, 2, 1 } };
+					double sum = 0.0;
+					const double area = static_cast<double>(blockSide) * static_cast<double>(blockSide);
+					for (int dy = -2; dy <= 2; ++dy)
+						for (int dx = -2; dx <= 2; ++dx)
+						{
+							if (std::abs(dx) >= blockSide || std::abs(dy) >= blockSide) continue;
+							const double overlap = static_cast<double>(blockSide - std::abs(dx)) * static_cast<double>(blockSide - std::abs(dy));
+							double a = 0.0, b = 0.0, c = 0.0, d = 0.0;
+							for (int y = 0; y < 3; ++y)
+								for (int x = 0; x < 3; ++x)
+								{
+									const int x2 = x - dx, y2 = y - dy;
+									if (x2 >= 0 && x2 < 3 && y2 >= 0 && y2 < 3)
+									{
+										a += kKx[y][x] * kKx[y2][x2];
+										b += kKx[y][x] * kKy[y2][x2];
+										c += kKy[y][x] * kKx[y2][x2];
+										d += kKy[y][x] * kKy[y2][x2];
+									}
+								}
+							const double tr = (a * a + b * b + c * c + d * d) / 144.0;
+							const double det2 = (a * d - b * c) * (a * d - b * c) / 20736.0;
+							const double relCov = (32.0 * tr + 24.0 * (tr * tr - 2.0 * det2) + 16.0 * det2) / 128.0;
+							sum += overlap * relCov / area;
+						}
+					return sum;
+				};
+
+				// Analytical 2D noncentral Gaussian Sobel expectation: on ramp columns (mean Gx = 8 * step / rampW,
+				// per-axis noise variance vn = 12 * sigma^2), E[|G|^4] = 8*vn^2 + 8*vn*mu^2 + mu^4 (including the
+				// 8*vn*mu^2 signal-noise cross-term) and E[|G|^2] = 2*vn + mu^2.
+				const double mu = 8.0 * (kStepCodes / kRampW);
+				const double vn = 12.0 * kSigma * kSigma;
+				const double normDenom = kSobelPeakNoiseGain * kTotal + p.eps;
+				const double rampSlopeDef = normDenom * (p.edgeHi - p.edgeLo);
+
+				// Deterministic Box-Muller zero-mean Gaussian grain normalized to exact sample mean 0 and variance kSigma^2.
+				auto makeNoisyDefocusedRamp = [&](int w, int h, uint32_t seed) {
+					std::vector<double> noise(static_cast<size_t>(w) * h, 0.0);
+					auto nextU01 = [&seed]() {
+						seed = seed * 1664525u + 1013904223u;
+						return (static_cast<double>(seed >> 8) + 0.5) / 16777216.0;
+					};
+					double mean = 0.0;
+					for (size_t i = 0; i < noise.size(); i += 2)
+					{
+						const double u1 = nextU01();
+						const double u2 = nextU01();
+						const double r = std::sqrt(-2.0 * std::log(u1));
+						const double theta = kTwoPi * u2;
+						noise[i] = r * std::cos(theta);
+						if (i + 1 < noise.size())
+							noise[i + 1] = r * std::sin(theta);
+					}
+					for (double v : noise) mean += v;
+					mean /= static_cast<double>(noise.size());
+					double var = 0.0;
+					for (double& v : noise) { v -= mean; var += v * v; }
+					const double scale = kSigma / std::sqrt(var / static_cast<double>(noise.size()));
+
+					std::vector<float> luma(noise.size(), 0.0f);
+					const double center = 0.5 * static_cast<double>(w);
+					for (int y = 0; y < h; ++y)
+						for (int x = 0; x < w; ++x)
+						{
+							double t = (static_cast<double>(x) + 0.5 - (center - 0.5 * kRampW)) / kRampW;
+							t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+							const size_t idx = static_cast<size_t>(y) * w + x;
+							luma[idx] = static_cast<float>(400.0 + kStepCodes * t + noise[idx] * scale);
+						}
+					return luma;
+				};
+
+				// 1. Direct DefocusBlockEdge proof over interior 64x64 Sobel window of a 72x72 noisy 24 px ramp.
+				{
+					const int tw = 72, th = 72, winSide = tw - 8;
+					const std::vector<float> noisyLuma = makeNoisyDefocusedRamp(tw, th, 0x2468ACE1u);
+					const std::vector<float> gmag = RegionEvidence::BusyEdge::SobelMagnitude(noisyLuma.data(), tw, th);
+					double s2 = 0.0, s4 = 0.0;
+					for (int y = 4; y < th - 4; ++y)
+						for (int x = 4; x < tw - 4; ++x)
+						{
+							const double v = gmag[static_cast<size_t>(y) * tw + x];
+							const double v2 = v * v;
+							s2 += v2;
+							s4 += v2 * v2;
+						}
+
+					const double alpha1 = kRampW / static_cast<double>(winSide);
+					const double anaSharp1 = alpha1 * (4.0 * vn * mu * mu + mu * mu * mu * mu) / (2.0 * vn + alpha1 * mu * mu);
+					const double anaDef1 = 1.0 - RampMath::Ramp<double>(anaSharp1 / normDenom, p.edgeLo, p.edgeHi);
+					const double stdPeak64 = kSobelPeakNoiseGain * kGrainVar
+						* std::sqrt(2.0 * sobelPeakKappa(winSide) / static_cast<double>(winSide * winSide));
+					const double stdDef64 = stdPeak64 / rampSlopeDef;
+					const float minDef1 = static_cast<float>(anaDef1 - 2.0 * stdDef64);
+
+					float sSplit[kPrecursorChannels] = {};
+					sSplit[kCoverage] = 1.0f;
+					sSplit[kStatN] = kGrainVar;
+					sSplit[kE1] = kGrainVar + static_cast<float>(kFine);
+					sSplit[kE2] = static_cast<float>(kBandE2);
+					sSplit[kE3] = static_cast<float>(kBandE3);
+
+					float defSplit = 0.0f, confSplit = 0.0f;
+					uint32_t flagsSplit = 0;
+					DefocusBlockEdge<float>(p, sSplit, static_cast<float>(s2), static_cast<float>(s4), defSplit, confSplit, flagsSplit);
+					Check((flagsSplit & kValid) != 0 && (flagsSplit & kNoSplit) == 0 && confSplit > 0.85f,
+						"split block valid and confident");
+					Check(defSplit >= minDef1 && std::fabs(static_cast<double>(defSplit) - anaDef1) <= 2.0 * stdDef64,
+						"48*N grain subtraction matches analytical signal+noise cross-term defocus (" + std::to_string(anaDef1) +
+						" +- " + std::to_string(2.0 * stdDef64) + "): defocus=" + std::to_string(defSplit));
+
+					// Same-input negative control A: P10 unavailable (s[kStatN] = -1 -> kNoSplit) on the EXACT same (s2, s4).
+					float sNoSplit[kPrecursorChannels] = {};
+					std::memcpy(sNoSplit, sSplit, sizeof(sSplit));
+					sNoSplit[kStatN] = -1.0f;
+					float defNoSplit = 1.0f, confNoSplit = 0.0f;
+					uint32_t flagsNoSplit = 0;
+					DefocusBlockEdge<float>(p, sNoSplit, static_cast<float>(s2), static_cast<float>(s4), defNoSplit, confNoSplit, flagsNoSplit);
+					Check((flagsNoSplit & kNoSplit) != 0 && defNoSplit < 0.35f && defSplit - defNoSplit > 0.5f,
+						"negative control (no split): unsubtracted grain inflates sum4/sum2 ~ 48*sigma^2 and falsely reads sharp: defocus=" + std::to_string(defNoSplit));
+
+					// Same-input negative control B: hold fine + E2 + E3 == 27 identical while zeroing N so ONLY `- 48 * N` disappears.
+					float sZeroFloor[kPrecursorChannels] = {};
+					sZeroFloor[kCoverage] = 1.0f;
+					sZeroFloor[kStatN] = 0.0f;
+					sZeroFloor[kE1] = static_cast<float>(kFine);
+					sZeroFloor[kE2] = static_cast<float>(kBandE2);
+					sZeroFloor[kE3] = static_cast<float>(kBandE3);
+					float defZeroFloor = 1.0f, confZeroFloor = 0.0f;
+					uint32_t flagsZeroFloor = 0;
+					DefocusBlockEdge<float>(p, sZeroFloor, static_cast<float>(s2), static_cast<float>(s4), defZeroFloor, confZeroFloor, flagsZeroFloor);
+					Check(std::fabs(confZeroFloor - confSplit) < 1e-6f && defZeroFloor < 0.05f,
+						"negative control (missing 48*N subtraction with identical normaliser): falsely clamps sharp: defocus=" + std::to_string(defZeroFloor));
+				}
+
+				// 2. Full ComputeGrid + EdgeSums proof on both B=8 (128x96, 16x12 blocks) and B=16 (256x192, 16x12 blocks),
+				// verifying the exact half-normal finite-sample rectification bias E[max(peak - 48*N, 0)] = stdPeak(B)/sqrt(2*pi)
+				// and huge clean separation against same-input forceNoSplit negative controls (< 0.35).
+				const int kBlockCases[2] = { 8, 16 };
+				for (int blockPx : kBlockCases)
+				{
+					const int gw = 16, gh = 12;
+					const int w = gw * blockPx, h = gh * blockPx;
+					Geometry g = Geometry::Make(w, h);
+					g.block = blockPx;
+					g.gw = gw;
+					g.gh = gh;
+					const std::vector<float> noisyLuma = makeNoisyDefocusedRamp(w, h, 0x13579BDFu + static_cast<uint32_t>(blockPx));
+					const std::vector<float> gmag = RegionEvidence::BusyEdge::SobelMagnitude(noisyLuma.data(), w, h);
+					const std::vector<uint8_t> edgeBytes = FloatBytes(gmag);
+					const EdgeSumsHolder sums = MakeEdgeSums(g, edgeBytes);
+
+					std::vector<float> p11Noisy(g.Blocks() * kPrecursorChannels, 0.0f);
+					for (size_t i = 0; i < g.Blocks(); ++i)
+					{
+						float* b = &p11Noisy[i * kPrecursorChannels];
+						b[kCoverage] = 1.0f;
+						b[kStatN] = kGrainVar;
+						b[kE1] = kGrainVar + static_cast<float>(kFine);
+						b[kE2] = static_cast<float>(kBandE2);
+						b[kE3] = static_cast<float>(kBandE3);
+					}
+
+					std::vector<Block> outSplit, outNoSplit;
+					ComputeGrid(p, g, p11Noisy.data(), nullptr, nullptr, nullptr, false, outSplit, sums.View());
+					ComputeGrid(p, g, p11Noisy.data(), nullptr, nullptr, nullptr, true, outNoSplit, sums.View());
+					Check(Count(outSplit, kNoSplit) == 0 && Count(outNoSplit, kNoSplit) == static_cast<int>(g.Blocks()),
+						"ComputeGrid kNoSplit flag contrast");
+
+					double meanSplit = 0.0, meanNoSplit = 0.0;
+					int interiorCount = 0;
+					for (int by = 1; by < g.gh - 1; ++by)
+						for (int bx = 1; bx < g.gw - 1; ++bx)
+						{
+							const size_t idx = static_cast<size_t>(by) * g.gw + bx;
+							meanSplit += outSplit[idx].defocus;
+							meanNoSplit += outNoSplit[idx].defocus;
+							++interiorCount;
+						}
+					meanSplit /= interiorCount;
+					meanNoSplit /= interiorCount;
+
+					// Analytical finite-block expectation: pure-noise blocks rectify upward fluctuations with mean
+					// stdPeak(B) / sqrt(2*pi); ramp columns add the noncentral Sobel cross-term (4*vn*mu^2 + mu^4)/(2*vn + mu^2).
+					const double stdPeakB = kSobelPeakNoiseGain * kGrainVar
+						* std::sqrt(2.0 * sobelPeakKappa(blockPx) / static_cast<double>(blockPx * blockPx));
+					const double rectBiasB = stdPeakB / std::sqrt(kTwoPi);
+					const double rampSharp = (4.0 * vn * mu * mu + mu * mu * mu * mu) / (2.0 * vn + mu * mu);
+					const double alphaGrid = kRampW / static_cast<double>((g.gw - 2) * blockPx);
+					const double anaSharpGrid = (1.0 - alphaGrid) * rectBiasB + alphaGrid * std::hypot(rampSharp, rectBiasB);
+					const double anaMeanDef = 1.0 - RampMath::Ramp<double>(anaSharpGrid / normDenom, p.edgeLo, p.edgeHi);
+					const double stdRectDef = (stdPeakB * std::sqrt(0.5 - 1.0 / kTwoPi)) / rampSlopeDef;
+					const double seMeanDef = stdRectDef / std::sqrt(static_cast<double>(interiorCount));
+
+					Check(std::fabs(meanSplit - anaMeanDef) <= 3.0 * seMeanDef && meanNoSplit < 0.35 && meanSplit - meanNoSplit > 0.5,
+						"ComputeGrid B=" + std::to_string(blockPx) + " interior mean defocus: split=" + std::to_string(meanSplit) +
+						" (analytical=" + std::to_string(anaMeanDef) + " +- " + std::to_string(3.0 * seMeanDef) +
+						") vs noSplit=" + std::to_string(meanNoSplit));
+				}
+			}
+
 			// WAIVER-FOCUS-EDGEMAP-ONLY: lag >= 1 rack focus driven by the EDGE MAP (P11 constant across frames):
 			// kEdgeMap loses gradient in the left half at frame 4 (lag-1 of focus frame 5); focus frame 5 flags that half,
 			// with ZERO lag-0 edge-map calls. Negative control without kEdgeMap declines visibly (zero interim fallback).
@@ -1058,6 +1282,54 @@ namespace VideoProcessorTest
 					Assert::AreEqual(gActive.Blocks() * kBytesPerBlock, rOk.cpuBytes, L"output grid matches sampleSeq=4 (128x96) block count");
 					Assert::IsTrue(Unpack(rOk.cpu + straddleIdx * kBytesPerBlock).defocus > 0.9f,
 						L"FocusMapFill activeRect callback prevents bar bleed on straddling block");
+				}
+
+				// 4. W23-NEON-L2 (FocusMapFill.h:216): when sampleSeq (seq 4) is letterboxed (activeRect -> true, y=12..84)
+				// and prevSeq (seq 3) is full-frame (activeRect -> false) with a genuine sharp edge in y=8..11, gPrev resets
+				// to full-frame 0..kH instead of inheriting sampleSeq's crop, flagging kChanged on straddleIdx!
+				{
+					const std::vector<uint8_t> fullFrameTopSharp = EdgeField([](int, int y) {
+						return (y >= 8 && y < 12) ? 200.0f : 5.0f;
+					});
+
+					auto runTransition = [&](bool inheritBugOnPrev) {
+						SkeletonMemo m;
+						OwnerFill fe;
+						fe.keepFrames = 2;
+						fe.fill = [&](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput& o) {
+							o.bytes = (r.seq == 3u) ? fullFrameTopSharp : barEdge;
+							return true;
+						};
+						OwnerFill f11;
+						f11.keepFrames = 2;
+						f11.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+							o.bytes = FloatBytes(p11);
+							return true;
+						};
+						Assert::IsTrue(m.RegisterOwnerFill(kEdgeMap, AcquireForm::Cpu, "input/source_analysis/regions", fe) == SkeletonMemo::Registration::Registered);
+						Assert::IsTrue(m.RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu, "input/source_analysis/regions", f11) == SkeletonMemo::Registration::Registered);
+						FillConfig cfg;
+						cfg.geometry = [](uint64_t, int& w, int& h) { w = kW; h = kH; return true; };
+						cfg.activeRect = [inheritBugOnPrev](uint64_t seq, int& x0, int& y0, int& x1, int& y1) {
+							if (seq == 4u || inheritBugOnPrev)
+							{
+								x0 = 0; y0 = 12; x1 = kW; y1 = kH - 12;
+								return true;
+							}
+							return false;   // prevSeq == 3 is full-frame!
+						};
+						Assert::IsTrue(m.RegisterOwnerFill(kFocusMap, AcquireForm::Cpu, kUnitPath, MakeOwnerFill(cfg)) == SkeletonMemo::Registration::Registered);
+						const AcquireResult r = m.Acquire(kFocusMap, 5u, AcquireForm::Cpu);
+						Assert::IsTrue(r.Ok());
+						return Unpack(r.cpu + straddleIdx * kBytesPerBlock);
+					};
+
+					const Block prodBlock = runTransition(false);
+					const Block inheritedCropControl = runTransition(true);
+					Assert::IsTrue(prodBlock.defocus > 0.9f && prodBlock.delta > 0.8f && (prodBlock.flags & kChanged) != 0,
+						L"W23-NEON-L2: full-frame prevSeq (activeRect==false) resets gPrev to 0..kH so y=8..11 sharp->soft transition flags kChanged");
+					Assert::IsTrue((inheritedCropControl.flags & kChanged) == 0 && std::fabs(inheritedCropControl.delta) < 1e-4f,
+						L"negative control: inheriting sampleSeq's crop onto prevSeq masks y=8..11 on prevSeq and misses kChanged");
 				}
 			}
 	};

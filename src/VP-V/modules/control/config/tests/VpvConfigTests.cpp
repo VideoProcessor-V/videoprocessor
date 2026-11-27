@@ -19,6 +19,7 @@
 #include <VP-V/core/DelayBudgetLadder.h>
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <RendererProfileConfig.h>
 // CameraMotion.h has a member named `signals`, which Qt's keyword macro would rewrite: parse the header without it.
 #pragma push_macro("signals")
@@ -2257,8 +2258,15 @@ namespace
 			require(Vpv::IsVpvChoiceKey(QString::fromLatin1(k)),
 				(std::string("missing from IsVpvChoiceKey: ") + k).c_str());
 
-		// 2. Choice defaults match VpvRenderer::Fields{} and pass VpvSchemaKeys validation.
+		// 2. Choice defaults match VpvRenderer::Fields{} and pass VpvSchemaKeys validation (S5-M4: covers all default-OFF VP-V switches too).
 		const VpvRenderer::Fields fields{};
+		const Vpv::Skeleton::Settings skelDefaults{};
+		const Vpv::Camera::CameraSettings camDefaults{};
+		require(skelDefaults.lane.mode == VpSkeleton::LaneSettings::Mode::Off &&
+			skelDefaults.camera == Vpv::Skeleton::CameraLinkMode::Off && !skelDefaults.CameraWanted(),
+			"Vpv::Skeleton::Settings defaults must keep analysis_lane and camera_link OFF");
+		require(!camDefaults.model && !camDefaults.aheadFit && !camDefaults.AnySet(),
+			"Vpv::Camera::CameraSettings defaults must keep camera_model and camera_ahead_fit OFF");
 		const std::vector<std::pair<const char*, std::string>> expected = {
 			{ "adaptive_motion", fields.adaptive.motionStrength > 0.0f ? "on" : "off" },
 			{ "chroma_upscale_vp", "off" },
@@ -2273,7 +2281,20 @@ namespace
 			{ "preserve_extended_range", fields.preserveExtendedRange ? "on" : "off" },
 			{ "downscale_light", fields.downscaleLight },
 			{ "upscale_light", fields.upscaleLight },
+			{ "detail_pulse_stabilise", fields.detailPulseStabilise ? "on" : "off" },
+			{ "texture_restore", fields.textureRestore ? "statistical" : "off" },
+			{ "adaptive_downscale", fields.adaptiveDownscale ? "on" : "off" },
+			{ "adaptive_upscale", fields.adaptiveUpscale ? "on" : "off" },
+			{ "appearance", fields.appearance ? "on" : "off" },
+			{ "interpolation", InterpolationPolicy::Name(fields.interpolation) },
+			{ "render_ahead", fields.renderAhead ? "on" : "off" },
+			{ "upscale_route", fields.upscaleRoute },
+			{ "dv_post_decode_deband", fields.dvPostDecodeDeband },
+			{ "rebase_kernel_match", fields.rebaseKernelMatch ? "on" : "off" },
 		};
+		require(!fields.frameAnalysisStore && fields.resyncEvent == "off" &&
+			fields.ditherNeed == "off" && !fields.pipelineOriginalPathway,
+			"VpvRenderer::Fields global [vpv] switches default to frame_analysis_store=off, resync_event=off, dither_need=off, original=off");
 		for (const auto& pair : expected)
 		{
 			QString def;
@@ -4885,19 +4906,17 @@ namespace
 			require(billDeband->isEnabled() && !billDeband->property("vpvOrigDisabled").toBool(),
 				(std::string("GEM-040 negative control (") + phase + "): Bill's scaling.deband_strength must remain enabled").c_str());
 
-			// W23-C2-S5-M1: duplicate upstream upscale_sharp_antiring row stays hidden via ApplyManagedRows and toggles
-			// vpvManaged <-> vpvOrigDisabled reversibly across VP-V <-> Original without corrupting base tooltip!
-			if (auto* sharpAr = window.findChild<QWidget*>(QStringLiteral("config.vprenderer.upscale_sharp_antiring")))
-			{
-				require(!RowShown(sharpAr),
-					(std::string("S5-M1 (") + phase + "): duplicate config.vprenderer.upscale_sharp_antiring row must stay hidden").c_str());
-				if (expectManaged)
-					require(sharpAr->property("vpvManaged").toBool() && !sharpAr->property("vpvOrigDisabled").toBool(),
-						(std::string("S5-M1 (") + phase + "): upscale_sharp_antiring marked vpvManaged on VP-V").c_str());
-				else
-					require(!sharpAr->property("vpvManaged").toBool() && sharpAr->property("vpvOrigDisabled").toBool(),
-						(std::string("S5-M1 (") + phase + "): upscale_sharp_antiring marked vpvOrigDisabled on Original").c_str());
-			}
+			// W23-C2-S5-M1 + S5-M3: mandatory lookup (never silently skipped via if-findChild!) so a missing or renamed
+			// duplicate upstream upscale_sharp_antiring row fails unconditionally.
+			auto* sharpAr = control<QWidget>(window, QStringLiteral("config.vprenderer.upscale_sharp_antiring"));
+			require(!RowShown(sharpAr),
+				(std::string("S5-M1 (") + phase + "): duplicate config.vprenderer.upscale_sharp_antiring row must stay hidden").c_str());
+			if (expectManaged)
+				require(sharpAr->property("vpvManaged").toBool() && !sharpAr->property("vpvOrigDisabled").toBool(),
+					(std::string("S5-M1 (") + phase + "): upscale_sharp_antiring marked vpvManaged on VP-V").c_str());
+			else
+				require(!sharpAr->property("vpvManaged").toBool() && sharpAr->property("vpvOrigDisabled").toBool(),
+					(std::string("S5-M1 (") + phase + "): upscale_sharp_antiring marked vpvOrigDisabled on Original").c_str());
 
 			require(!adaptiveUpscale->property("derivedSetting").toBool(),
 				(std::string("GEM-040 (") + phase + "): config.vprenderer.adaptive_upscale" +
@@ -5967,9 +5986,26 @@ namespace
 			return false;
 		};
 
+		// S5-M3: shared symmetric layout-settle helper used identically by positive tab checks and negative control.
+		auto settleViewportLayout = [&](QWidget* scope)
+		{
+			if (scope && scope->layout())
+				scope->layout()->activate();
+			if (vpvScroll->widget() && vpvScroll->widget()->layout())
+				vpvScroll->widget()->layout()->activate();
+			QEvent req(QEvent::LayoutRequest);
+			if (scope)
+				QCoreApplication::sendEvent(scope, &req);
+			if (vpvScroll->widget())
+				QCoreApplication::sendEvent(vpvScroll->widget(), &req);
+			QCoreApplication::sendEvent(vpvScroll, &req);
+			for (int n = 0; n < 8; ++n)
+				QCoreApplication::processEvents();
+		};
+
 		auto verifyCurrentTabFits = [&](const QString& label, QWidget* scope)
 		{
-			for (int n = 0; n < 3; ++n) QCoreApplication::processEvents();
+			settleViewportLayout(scope);
 			const int hMax = vpvScroll->horizontalScrollBar()->maximum();
 			const int contentW = vpvScroll->widget()->width();
 			const int viewW = vpvScroll->viewport()->width();
@@ -6024,7 +6060,7 @@ namespace
 		// 2. Reveal Developer tab and check every Developer sub-tab at 760x540.
 		auto* devToggle = control<QCheckBox>(window, Vpv::ObjectName("developer.toggle"));
 		devToggle->setChecked(true);
-		for (int n = 0; n < 3; ++n) QCoreApplication::processEvents();
+		settleViewportLayout(units);
 		auto* devTab = control<QWidget>(window, Vpv::ObjectName("developer"));
 		const int devIdx = units->indexOf(devTab);
 		require(devIdx >= 0 && units->isTabVisible(devIdx),
@@ -6042,7 +6078,7 @@ namespace
 		// 3. In-test negative control: injecting an oversized child widget MUST trigger horizontal overflow on 760x540,
 		// proving the scroll/viewport check is non-vacuous; RAII removal restores zero overflow cleanly.
 		units->setCurrentIndex(0);
-		for (int n = 0; n < 3; ++n) QCoreApplication::processEvents();
+		settleViewportLayout(units->widget(0));
 		QLayout* overviewLayout = units->widget(0)->layout();
 		require(overviewLayout != nullptr, "CUI fit negative control: Overview tab has no layout");
 		{
@@ -6050,13 +6086,13 @@ namespace
 			oversized->setMinimumSize(vpvScroll->viewport()->width() + 200, 8);
 			overviewLayout->addWidget(oversized.get());
 			oversized->show();
-			for (int n = 0; n < 8; ++n) QCoreApplication::processEvents();
+			settleViewportLayout(units->widget(0));
 			require(vpvScroll->horizontalScrollBar()->maximum() > 0 &&
 				vpvScroll->widget()->width() > vpvScroll->viewport()->width(),
 				"CUI fit negative control failed: oversized child widget did not trigger horizontal overflow at 760x540");
 			overviewLayout->removeWidget(oversized.get());
 		}
-		for (int n = 0; n < 8; ++n) QCoreApplication::processEvents();
+		settleViewportLayout(units->widget(0));
 		require(vpvScroll->horizontalScrollBar()->maximum() == 0,
 			"CUI fit negative control cleanup: horizontal overflow remained after removing oversized probe");
 	}
@@ -6637,6 +6673,147 @@ namespace
 			requireVpReads(path);
 		}
 	}
+	// S5-H2 (W23-CFG-H3, W23-CFG-L2, W23-CFG-M1): Developer controls expert.analysis_lane, expert.camera_link,
+	// expert.camera_ahead_fit (default OFF, write nothing when untouched, round-trip save/reload), live
+	// camera.camera_link_warning visibility rule, legacy [vprenderer] pipeline_original_pathway greying, and
+	// inherited dejudder_warp greying on config.vprenderer.dejudder_occlusion_fill across named profiles.
+	void testW23CfgDeveloperCameraSkeletonAndInheritedWarp()
+	{
+		Vpv::RegisterConfigProviders();
+
+		// 1. Default OFF + untouched save writes nothing + camera_link_warning live toggle + round-trip save/reopen.
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir, "[general]\nfullscreen: false\n[vprenderer]\nvector_demand: on\n");
+			{
+				ConfigEditorWindow window(path, 0, true);
+				QCoreApplication::processEvents();
+
+				auto* analysisLane = control<QComboBox>(window, Vpv::ObjectName("expert.analysis_lane"));
+				auto* cameraLink = control<QComboBox>(window, Vpv::ObjectName("expert.camera_link"));
+				auto* cameraAheadFit = control<QCheckBox>(window, Vpv::ObjectName("expert.camera_ahead_fit"));
+				auto* camModel = control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"));
+				auto* linkWarn = control<QWidget>(window, Vpv::ObjectName("camera.camera_link_warning"));
+
+				require(analysisLane->currentIndex() == 0 && analysisLane->currentData().toString().isEmpty(),
+					"W23-CFG-H3: expert.analysis_lane must default to Off");
+				require(cameraLink->currentIndex() == 0 && cameraLink->currentData().toString().isEmpty(),
+					"W23-CFG-H3: expert.camera_link must default to Off");
+				require(!cameraAheadFit->isChecked(),
+					"W23-CFG-H3: expert.camera_ahead_fit must default to Off");
+				require(linkWarn->isHidden(),
+					"W23-CFG-H3 negative control: camera_link_warning stays hidden while camera_model is off");
+
+				// Untouched save writes none of the three keys.
+				save(window);
+				{
+					ConfigFile untouched;
+					std::string v;
+					require(untouched.Load(path.toStdString()), "reload untouched");
+					require(!untouched.TryGetString("vpv.skeleton", "analysis_lane", v), "untouched analysis_lane writes nothing");
+					require(!untouched.TryGetString("vpv.skeleton", "camera_link", v), "untouched camera_link writes nothing");
+					require(!untouched.TryGetString("vpv.camera", "camera_ahead_fit", v), "untouched camera_ahead_fit writes nothing");
+				}
+
+				// Enabling camera_model while camera_link == off reveals camera_link_warning; setting camera_link = report hides it.
+				camModel->setChecked(true);
+				QCoreApplication::processEvents();
+				require(!linkWarn->isHidden(),
+					"W23-CFG-H3: camera_link_warning must become visible when camera_model=on and camera_link!=report");
+
+				const int reportIdx = cameraLink->findData(QStringLiteral("report"));
+				const int shadowIdx = analysisLane->findData(QStringLiteral("shadow"));
+				require(reportIdx > 0 && shadowIdx > 0, "W23-CFG-H3: report and shadow choices must exist");
+				cameraLink->setCurrentIndex(reportIdx);
+				QCoreApplication::processEvents();
+				require(linkWarn->isHidden(),
+					"W23-CFG-H3: camera_link_warning must hide once expert.camera_link is set to report");
+
+				analysisLane->setCurrentIndex(shadowIdx);
+				cameraAheadFit->setChecked(true);
+				QCoreApplication::processEvents();
+				save(window);
+			}
+
+			ConfigFile saved;
+			std::string v;
+			require(saved.Load(path.toStdString()), "reload saved camera/skeleton controls");
+			require(saved.TryGetString("vpv.skeleton", "analysis_lane", v) && v == "shadow",
+				"W23-CFG-H3: expert.analysis_lane saves to [vpv.skeleton] analysis_lane");
+			require(saved.TryGetString("vpv.skeleton", "camera_link", v) && v == "report",
+				"W23-CFG-H3: expert.camera_link saves to [vpv.skeleton] camera_link");
+			require(saved.TryGetString("vpv.camera", "camera_ahead_fit", v) && v == "on",
+				"W23-CFG-H3: expert.camera_ahead_fit saves to [vpv.camera] camera_ahead_fit");
+			requireVpReads(path);
+
+			ConfigEditorWindow reopened(path, 0, true);
+			QCoreApplication::processEvents();
+			require(control<QComboBox>(reopened, Vpv::ObjectName("expert.analysis_lane"))->currentData().toString() == QStringLiteral("shadow"),
+				"W23-CFG-H3: expert.analysis_lane reads back on reopen");
+			require(control<QComboBox>(reopened, Vpv::ObjectName("expert.camera_link"))->currentData().toString() == QStringLiteral("report"),
+				"W23-CFG-H3: expert.camera_link reads back on reopen");
+			require(control<QCheckBox>(reopened, Vpv::ObjectName("expert.camera_ahead_fit"))->isChecked(),
+				"W23-CFG-H3: expert.camera_ahead_fit reads back on reopen");
+			require(control<QWidget>(reopened, Vpv::ObjectName("camera.camera_link_warning"))->isHidden(),
+				"W23-CFG-H3: camera_link_warning stays hidden on reopen when camera_link=report");
+		}
+
+		// 2. W23-CFG-L2: legacy [vprenderer] pipeline_original_pathway: on greys expert & camera controls and suppresses link warning.
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\npipeline_original_pathway: on\nvector_demand: on\n"
+				"[vpv.camera]\ncamera_model: on\n");
+			ConfigEditorWindow window(path, 0, true);
+			QCoreApplication::processEvents();
+
+			for (QWidget* w : {
+				static_cast<QWidget*>(control<QComboBox>(window, Vpv::ObjectName("expert.analysis_lane"))),
+				static_cast<QWidget*>(control<QComboBox>(window, Vpv::ObjectName("expert.camera_link"))),
+				static_cast<QWidget*>(control<QCheckBox>(window, Vpv::ObjectName("expert.camera_ahead_fit"))),
+				static_cast<QWidget*>(control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"))) })
+			{
+				require(!w->isEnabled() && w->toolTip().startsWith(QStringLiteral("Greyed: the Original pathway is on")),
+					(std::string("W23-CFG-L2: legacy [vprenderer] pipeline_original_pathway=on must grey ") +
+						w->objectName().toStdString()).c_str());
+			}
+			require(control<QWidget>(window, Vpv::ObjectName("camera.camera_link_warning"))->isHidden(),
+				"W23-CFG-L2: camera_link_warning must remain hidden on legacy Original pathway");
+		}
+
+		// 3. W23-CFG-M1: named profile [vprenderer.Cinema] honours inherited dejudder_warp_stage from base [vprenderer]
+		//    when enabling/greying config.vprenderer.dejudder_occlusion_fill (source -> enabled; rendered -> greyed).
+		{
+			QTemporaryDir dirRendered;
+			const QString pathRendered = WriteFixture(dirRendered,
+				"[vprenderer]\ndejudder_strength: 0.5\ndejudder_warp_stage: rendered\n"
+				"[vprenderer.Cinema]\nquality: high\n");
+			ConfigEditorWindow winRendered(pathRendered, 0, true);
+			QCoreApplication::processEvents();
+			auto* profilesR = control<QListWidget>(winRendered, QStringLiteral("config.vprenderer.profiles"));
+			require(profilesR->count() >= 2, "W23-CFG-M1: expected Cinema profile row");
+			profilesR->setCurrentRow(1);
+			QCoreApplication::processEvents();
+			auto* occFillR = control<QWidget>(winRendered, QStringLiteral("config.vprenderer.dejudder_occlusion_fill"));
+			require(!occFillR->isEnabled() && occFillR->property("greyedOff").toBool(),
+				"W23-CFG-M1: Cinema inheriting dejudder_warp_stage=rendered must grey dejudder_occlusion_fill");
+
+			// Opposing same-structure control: base [vprenderer] sets dejudder_warp_stage: source -> Cinema inherits source -> enabled!
+			QTemporaryDir dirSource;
+			const QString pathSource = WriteFixture(dirSource,
+				"[vprenderer]\ndejudder_strength: 0.5\ndejudder_warp_stage: source\n"
+				"[vprenderer.Cinema]\nquality: high\n");
+			ConfigEditorWindow winSource(pathSource, 0, true);
+			QCoreApplication::processEvents();
+			auto* profilesS = control<QListWidget>(winSource, QStringLiteral("config.vprenderer.profiles"));
+			profilesS->setCurrentRow(1);
+			QCoreApplication::processEvents();
+			auto* occFillS = control<QWidget>(winSource, QStringLiteral("config.vprenderer.dejudder_occlusion_fill"));
+			require(occFillS->isEnabled() && !occFillS->property("greyedOff").toBool(),
+				"W23-CFG-M1 control: Cinema inheriting dejudder_warp_stage=source must enable dejudder_occlusion_fill");
+		}
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -6707,5 +6884,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: CUI-L1 PageOf nested sub-tab path for Developer > Proposed retirement", testPageOfNestedSubTabPath);
 	failures += run("VP-V: CUI-L2 adaptive_motion profile switch updates focused spinbox without clobbering typing", testAdaptiveMotionProfileSwitchUpdatesFocusedSpinbox);
 	failures += run("VP-V: Q2-B3 sharp_residual_stabilise load-time migration, precedence, and backup", testSharpResidualStabiliseLoadMigration);
+	failures += run("VP-V: W23-CFG developer camera/skeleton controls, link warning, legacy Original greying, and inherited warp", testW23CfgDeveloperCameraSkeletonAndInheritedWarp);
 	return failures;
 }

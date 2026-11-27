@@ -1255,5 +1255,165 @@ namespace VideoProcessorTest
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 		}
+
+		// H3 (W23-C2-S3-L2, commit bff541a87): on PQ outputs (ap_pq == 1), apx_knee (sourced from boostKnee, an SDR
+		// code fraction in [0..0.5]) must be converted to screen-relative linear light via pow(apx_knee, apx_gamma)
+		// rather than ap_to_rel(apx_knee) (which previously treated apx_knee as a PQ code: at knee=0.45,
+		// pow(0.45, 2.4)*100 = 14.73 nits whereas NitsFromPq(0.45) = 55.28 nits, a 3.75x mismatch!).
+		// Executes shaders/vp_cam16_appearance.glsl on WARP under Room::Auto sensor veil (100 lux -> 1.0-nit veil,
+		// Average surround) and contrasts against BOTH toeKnee=0.0 (unprotected full-veil GPU run) AND the compiled
+		// pre-fix ap_to_rel(apx_knee) GPU shader variant on the exact same dark/shadow PQ pixels.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PqShadowToeConvertsKneeViaOutputGammaAndMatchesCpuReference)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PqShadowToeConvertsKneeViaOutputGammaAndMatchesCpuReference)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP GPU fixture");
+			std::string cleanLog;
+			fixture.CaptureLog(&cleanLog);
+
+			AppearanceHook apHook(fixture);
+
+			// Compile pre-W23-C2-S3-L2 shader variant (ap_to_rel(apx_knee) on PQ) for same-input GPU negative control:
+			std::string preFixSrc = LoadBundledShader("vp_cam16_appearance.glsl");
+			Assert::IsFalse(preFixSrc.empty(), L"bundled vp_cam16_appearance.glsl required");
+			preFixSrc.erase(std::remove(preFixSrc.begin(), preFixSrc.end(), '\r'), preFixSrc.end());
+			const std::string postFixKneeLine = "float knee_rel = apx_pq > 0.5 ? pow(max(apx_knee, 0.0), apx_gamma) : ap_to_rel(apx_knee);";
+			const size_t kneePos = preFixSrc.find(postFixKneeLine);
+			Assert::IsTrue(kneePos != std::string::npos, L"W23-C2-S3-L2 knee_rel line not found in vp_cam16_appearance.glsl");
+			preFixSrc.replace(kneePos, postFixKneeLine.size(), "float knee_rel = ap_to_rel(apx_knee);");
+			const pl_hook* preFixHook = pl_mpv_user_shader_parse(fixture.Gpu(), preFixSrc.data(), preFixSrc.size());
+			Assert::IsNotNull(preFixHook, L"libplacebo failed to parse pre-W23-C2-S3-L2 appearance shader variant");
+			struct HookCleanup { const pl_hook* h; ~HookCleanup() { if (h) pl_mpv_user_shader_destroy(&h); } } preFixGuard{ preFixHook };
+
+			// Set screenWhiteNits == sdrTargetNits == 100.0 with Room::Auto at 100 lux (veilNits == 1.0, Average surround):
+			// at toeKnee = 0.45, post-fix gamma knee is pow(0.45, 2.4)*100 = 14.7267 nits, whereas pre-fix NitsFromPq(0.45) = 55.283 nits!
+			AppearanceStage::Inputs inToe;
+			inToe.on = true;
+			inToe.signalPq = true;
+			inToe.sourceSdr = false;
+			inToe.screenWhiteNits = 100.0;
+			inToe.sdrTargetNits = 100.0;
+			inToe.outputGamma = 2.4;
+			inToe.toeKnee = 0.45;
+			inToe.strength = 1.0;
+			inToe.room.room = RoomLight::Room::Auto;
+			inToe.room.reflectNitsPerLux = 0.01;
+			inToe.room.maxBlackNits = 1.0;
+			inToe.record.valid = true;
+			inToe.record.smoothedLux = 100.0;
+			inToe.recordAvailable = true;
+			inToe.atCut = true;
+			Assert::IsTrue(AppearanceStage::RgbToXyz(kBt2020Red, kBt2020Green, kBt2020Blue, DvMath::kD65, inToe.rgbToXyz));
+
+			RoomLight::Smoother smootherToe;
+			const AppearanceStage::Decision dToe = AppearanceStage::Decide(inToe, smootherToe);
+			Assert::IsTrue(dToe.active);
+			Assert::AreEqual(1.0, dToe.room.veilNits, 1e-6, L"Room::Auto at 100 lux must resolve 1.0-nit screen veil");
+			ApplyParameters(apHook.hook, dToe.parameters);
+			ApplyParameters(preFixHook, dToe.parameters);
+
+			const std::vector<std::array<float, 3>> pqPixels = {
+				PqPixelFromNits(0.20, 0.20, 0.20),    // [0] deep shadow well inside both knees (toe ~ 0.0005, deltaVsNoToe ~ 0.0130)
+				PqPixelFromNits(2.50, 2.50, 2.50),    // [1] peak shadow suppression inside 14.73-nit gamma knee (toe ~ 0.077, deltaVsNoToe ~ 0.0205)
+				PqPixelFromNits(9.00, 9.00, 9.00),    // [2] mid-knee (post-fix toe ~ 0.665 vs pre-fix 0.071; deltaVsNoToe ~ 0.0066, deltaVsPreFix ~ 0.0131)
+				PqPixelFromNits(12.0, 12.0, 12.0),    // [3] peak knee separation (post-fix toe ~ 0.911 vs pre-fix 0.121; deltaVsPreFix ~ 0.0157)
+				PqPixelFromNits(20.0, 18.0, 15.0),    // [4] warm tone above 14.73-nit gamma knee (toe == 1.0) inside 55.28-nit PQ knee (deltaVsPreFix ~ 0.0122)
+				PqPixelFromNits(25.0, 25.0, 25.0),    // [5] neutral above 14.73-nit gamma knee (toe == 1.0 vs pre-fix toe ~ 0.428; deltaVsPreFix ~ 0.0081)
+				PqPixelFromNits(65.0, 65.0, 65.0),    // [6] above both 14.73-nit and 55.28-nit knees (all three agree)
+			};
+
+			const auto gpuToe = RenderFloatPixels(fixture, apHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ, pqPixels);
+			AssertAllFinite(gpuToe, L"PQ shadow-toe GPU pass (toeKnee=0.45)");
+			const auto gpuPreFix = RenderFloatPixels(fixture, preFixHook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ, pqPixels);
+			AssertAllFinite(gpuPreFix, L"PQ shadow-toe pre-fix negative-control GPU pass");
+
+			// Same-input GPU negative control 1: toeKnee = 0.0 (no shadow-toe protection -> full veil + surround crush in deep black).
+			AppearanceStage::Inputs inNoToe = inToe;
+			inNoToe.toeKnee = 0.0;
+			RoomLight::Smoother smootherNoToe;
+			const AppearanceStage::Decision dNoToe = AppearanceStage::Decide(inNoToe, smootherNoToe);
+			Assert::IsTrue(dNoToe.active);
+			ApplyParameters(apHook.hook, dNoToe.parameters);
+			const auto gpuNoToe = RenderFloatPixels(fixture, apHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ, pqPixels);
+			AssertAllFinite(gpuNoToe, L"PQ shadow-toe negative-control GPU pass (toeKnee=0.0)");
+
+			const double expectedKneeRel = std::pow(0.45, 2.4);
+			const double brokenPreFixKneeRel = DvMath::NitsFromPq(0.45) / 100.0;
+			std::vector<double> analyticalDeltaVsNoToe(pqPixels.size(), 0.0);
+			std::vector<double> analyticalDeltaVsPreFix(pqPixels.size(), 0.0);
+			for (size_t i = 0; i < pqPixels.size(); ++i)
+			{
+				const std::array<double, 3> refPostFix = CpuReferenceAppearancePixel(
+					inToe, dToe, { { pqPixels[i][0], pqPixels[i][1], pqPixels[i][2] } }, /*veilOverride=*/-1.0, /*simulatePreFixSdrCeiling=*/false);
+				for (int c = 0; c < 3; ++c)
+				{
+					Assert::AreEqual(refPostFix[c], static_cast<double>(gpuToe[i][c]), 2e-3,
+						(L"W23-C2-S3-L2 GPU vs CPU reference mismatch at pixel " + std::to_wstring(i) +
+							L" ch " + std::to_wstring(c)).c_str());
+				}
+
+				// Independent analytical Smoothstep check in linear screen-relative light between input and gpuNoToe:
+				const double lumaRel = PqLinearLumaNits(inToe.rgbToXyz, pqPixels[i]) / 100.0;
+				const double analyticalToe = Smoothstep(0.0, expectedKneeRel, lumaRel);
+				const double preFixToe = Smoothstep(0.0, brokenPreFixKneeRel, lumaRel);
+				for (int c = 0; c < 3; ++c)
+				{
+					const double inLin = DvMath::NitsFromPq(pqPixels[i][c]) / 100.0;
+					const double fullLin = DvMath::NitsFromPq(gpuNoToe[i][c]) / 100.0;
+					const double expectedPq = DvMath::PqFromNits((inLin + (fullLin - inLin) * analyticalToe) * 100.0);
+					const double expectedPrePq = DvMath::PqFromNits((inLin + (fullLin - inLin) * preFixToe) * 100.0);
+					Assert::AreEqual(expectedPq, static_cast<double>(gpuToe[i][c]), 2e-3,
+						(L"Independent analytical Smoothstep(0, 0.45^2.4, Y) mismatch at pixel " + std::to_wstring(i)).c_str());
+					Assert::AreEqual(expectedPrePq, static_cast<double>(gpuPreFix[i][c]), 2e-3,
+						(L"Pre-fix GPU Smoothstep(0, NitsFromPq(0.45)/100, Y) mismatch at pixel " + std::to_wstring(i)).c_str());
+					if (c == 0)
+					{
+						analyticalDeltaVsNoToe[i] = std::fabs(expectedPq - static_cast<double>(gpuNoToe[i][0]));
+						analyticalDeltaVsPreFix[i] = std::fabs(expectedPq - expectedPrePq);
+					}
+				}
+			}
+
+			// Pixels [0], [1], [2] sit inside pow(0.45, 2.4)*100 = 14.73 nits -> toeKnee=0.45 suppresses veil/surround crush vs toeKnee=0.0
+			// matching exact 3D BT.2020 CAM16 + ST.2084 analytical delta (~0.0130, ~0.0205, ~0.0066 PQ codes at 1.0-nit veil):
+			for (const size_t idx : { size_t{ 0 }, size_t{ 1 }, size_t{ 2 } })
+			{
+				const double errVsNoToe = std::fabs(static_cast<double>(gpuToe[idx][0]) - static_cast<double>(gpuNoToe[idx][0]));
+				Assert::IsTrue(errVsNoToe > 0.8 * analyticalDeltaVsNoToe[idx] && errVsNoToe > 0.005,
+					(L"Negative control: toeKnee=0.45 must suppress veil/surround relative to toeKnee=0.0 at pixel " +
+						std::to_wstring(idx) + L" (delta=" + std::to_wstring(errVsNoToe) + L")").c_str());
+			}
+			Assert::IsTrue(std::fabs(static_cast<double>(gpuToe[0][0]) - static_cast<double>(gpuNoToe[0][0])) > 0.011,
+				L"Deep shadow [0] (0.20 nits) must separate > 0.011 PQ codes from unprotected toeKnee=0.0");
+			Assert::IsTrue(std::fabs(static_cast<double>(gpuToe[1][0]) - static_cast<double>(gpuNoToe[1][0])) > 0.018,
+				L"Peak shadow-toe [1] (2.50 nits) must separate > 0.018 PQ codes from unprotected toeKnee=0.0");
+
+			// Pixels [2], [3], [4], [5] separate pow(0.45, 2.4)*100 = 14.73 nits from pre-fix NitsFromPq(0.45) = 55.28 nits
+			// matching exact 3D BT.2020 CAM16 + ST.2084 analytical delta (~0.0131, ~0.0157, ~0.0122, ~0.0081 PQ codes):
+			for (const size_t idx : { size_t{ 2 }, size_t{ 3 }, size_t{ 4 }, size_t{ 5 } })
+			{
+				const double errVsPreFix = std::fabs(static_cast<double>(gpuToe[idx][0]) - static_cast<double>(gpuPreFix[idx][0]));
+				Assert::IsTrue(errVsPreFix > 0.8 * analyticalDeltaVsPreFix[idx] && errVsPreFix > 0.006,
+					(L"Negative control: W23-C2-S3-L2 GPU output must diverge from pre-fix ap_to_rel(apx_knee) at pixel " +
+						std::to_wstring(idx) + L" (delta=" + std::to_wstring(errVsPreFix) + L")").c_str());
+			}
+			Assert::IsTrue(std::fabs(static_cast<double>(gpuToe[2][0]) - static_cast<double>(gpuPreFix[2][0])) > 0.011,
+				L"Mid-knee [2] (9.0 nits) must separate > 0.011 PQ codes from pre-fix ap_to_rel(apx_knee)");
+			Assert::IsTrue(std::fabs(static_cast<double>(gpuToe[3][0]) - static_cast<double>(gpuPreFix[3][0])) > 0.014,
+				L"Near-gamma-knee [3] (12.0 nits) must separate > 0.014 PQ codes from pre-fix ap_to_rel(apx_knee)");
+			Assert::IsTrue(std::fabs(static_cast<double>(gpuToe[4][0]) - static_cast<double>(gpuPreFix[4][0])) > 0.011,
+				L"Warm post-knee [4] (20/18/15 nits) must separate > 0.011 PQ codes from pre-fix ap_to_rel(apx_knee)");
+
+			// Above the 14.73-nit gamma knee ([4], [5], [6]), toe_post == 1.0 so gpuToe matches gpuNoToe; at [6] (65 nits > 55.28 nits) gpuPreFix also agrees:
+			Assert::AreEqual(static_cast<double>(gpuNoToe[4][0]), static_cast<double>(gpuToe[4][0]), 1e-3);
+			Assert::AreEqual(static_cast<double>(gpuNoToe[5][0]), static_cast<double>(gpuToe[5][0]), 1e-3);
+			Assert::AreEqual(static_cast<double>(gpuNoToe[6][0]), static_cast<double>(gpuToe[6][0]), 1e-3);
+			Assert::AreEqual(static_cast<double>(gpuPreFix[6][0]), static_cast<double>(gpuToe[6][0]), 1e-3);
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
 	};
 }

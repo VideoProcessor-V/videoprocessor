@@ -234,13 +234,15 @@ namespace VideoProcessorTest
 					L"GrainLevelModule registers both P10 and P10g owner fills for the frame size");
 			}
 
-			void OfferLuma(uint64_t seq, pl_tex tex, int sampleDepth, int colorDepth, int bitShift)
+			void OfferLuma(uint64_t seq, pl_tex tex, int sampleDepth, int colorDepth, int bitShift,
+				pl_rect2df crop = {})
 			{
 				Vpv::Capture::SourcePlaneSet set;
 				set.seq = seq;
 				set.planes = 1;
 				set.tex[0] = tex;
 				set.components[0] = 1;
+				set.crop = crop;
 				set.repr.sys = PL_COLOR_SYSTEM_BT_709;
 				set.repr.levels = PL_COLOR_LEVELS_LIMITED;
 				set.repr.bits.sample_depth = sampleDepth;
@@ -1178,38 +1180,96 @@ namespace VideoProcessorTest
 
 			GrainLevelGpuRig rig(gpu);
 
-			// 1. Protected path: letterbox-cropped active picture (257x115, 10-bit).
+			// 1. Protected path (S5-B1): upload the FULL uncropped 257x179 letterboxed frame (with 32-px code-64 bars)
+			//    and pass SourcePlaneSet::crop = {0, 32, 257, 147} so GrainSplitVariantOwner::ActiveRectForPlane,
+			//    GrainSplitGpu (GS_AX0..GS_AY1, GS_ABX0..GS_ABY1), and GrainLevelGpu (GV_AX0..GV_AY1 + W23-NEON-M2
+			//    bar-block N_b extension) execute on the GPU.
 			int cropBw = 0, cropBh = 0;
 			const GrainLevel::Result cpuCrop = ComputeCpuGrainLevelRef(cropCodes, cropW, cropH, 10, cropBw, cropBh);
-			std::vector<float> gpuCrop;
+			int fullBw = 0, fullBh = 0;
+			const GrainLevel::Result cpuFull = ComputeCpuGrainLevelRef(fullCodes, fullW, fullH, 10, fullBw, fullBh);
+			const int borderRowFull = barTop / 16;   // 2: by_full = 2..9 aligns 1:1 with by_crop = 0..7
+			const int borderCols = cropBw - 2;       // full 16x16 columns along active border (bx = 0..14)
+			Assert::IsTrue(borderCols > 0, L"non-empty border columns");
+			const double grainFloor = 0.25 * sigma10Sq;
+			const double collapseCeil = 0.05 * sigma10Sq;
+
+			PlTexGuard fullPlane(gpu, UploadLumaPlane(gpu, fullCodes, fullW, fullH, 10));
+			rig.Observe(fullW, fullH);
+
+			std::vector<float> gpuCroppedFull;
 			{
-				rig.Observe(cropW, cropH);
-				PlTexGuard plane(gpu, UploadLumaPlane(gpu, cropCodes, cropW, cropH, 10));
-				rig.OfferLuma(10, plane.tex, 16, 10, 6);
+				const pl_rect2df activeCrop{
+					0.0f, static_cast<float>(barTop), static_cast<float>(fullW), static_cast<float>(fullH - barBot) };
+				rig.OfferLuma(10, fullPlane.tex, 16, 10, 6, activeCrop);
 				{
 					const AcquireResult res = rig.memo.Acquire(kP10gGrainLevel, 10, AcquireForm::Gpu);
 					const std::string causeMsg = "cropped 10-bit Acquire failed: " + rig.memo.LastCause(kP10gGrainLevel);
 					Assert::IsTrue(res.Ok(), std::wstring(causeMsg.begin(), causeMsg.end()).c_str());
 					const pl_tex outTex = static_cast<pl_tex>(res.gpu.resource);
-					Assert::AreEqual(cropBw, outTex->params.w, L"cropped block grid width");
-					Assert::AreEqual(cropBh, outTex->params.h, L"cropped block grid height");
-					gpuCrop = DownloadGrainLevel(gpu, outTex);
+					Assert::AreEqual(fullBw, outTex->params.w, L"full-frame P10g grid width");
+					Assert::AreEqual(fullBh, outTex->params.h, L"full-frame P10g grid height");
+					gpuCroppedFull = DownloadGrainLevel(gpu, outTex);
 				}
 				rig.EndFrame(10);
 			}
-			AssertGrainLevelParity(gpuCrop, cpuCrop, cropBw, cropBh, 10, "10-bit letterbox-cropped 257x115");
 
-			// 2. Mandatory in-test negative control (Rule 3): naive UNCROPPED full-frame evaluation (257x179) on the
-			//    EXACT same letterbox frame (also exercises live reserve re-registration on size growth).
-			int fullBw = 0, fullBh = 0;
-			const GrainLevel::Result cpuFull = ComputeCpuGrainLevelRef(fullCodes, fullW, fullH, 10, fullBw, fullBh);
+			// Extract the 17x8 active-picture sub-grid (by_full = 2..9) and verify parity with CPU cropped reference.
+			std::vector<float> gpuCropSubgrid(static_cast<size_t>(cropBw) * static_cast<size_t>(cropBh) * 4u, 0.0f);
+			for (int by = 0; by < cropBh; ++by)
+				for (int bx = 0; bx < cropBw; ++bx)
+				{
+					const size_t srcIdx = (static_cast<size_t>(borderRowFull + by) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u;
+					const size_t dstIdx = (static_cast<size_t>(by) * static_cast<size_t>(cropBw) + static_cast<size_t>(bx)) * 4u;
+					for (size_t c = 0; c < 4u; ++c)
+						gpuCropSubgrid[dstIdx + c] = gpuCroppedFull[srcIdx + c];
+				}
+			AssertGrainLevelParity(gpuCropSubgrid, cpuCrop, cropBw, cropBh, 10, "10-bit GPU SourceCrop {0,32,257,147} active sub-grid");
+
+			// Verify W23-NEON-M2 pure bar blocks (by_full = 0, 1, 10, 11 where t.y == 0.0 in GrainLevelGpu.h):
+			// bar blocks carry extended active-border N_b (>= 0.25 * sigma^2) and exact zero retained share (ch2 == 0).
+			for (int barBy : { 0, 1, fullBh - 2, fullBh - 1 })
+			{
+				for (int bx = 0; bx < fullBw; ++bx)
+				{
+					const size_t idx = (static_cast<size_t>(barBy) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u;
+					if (bx < borderCols)
+						Assert::IsTrue(gpuCroppedFull[idx + 0] >= grainFloor,
+							L"W23-NEON-M2: pure letterbox bar block must extend active border N_b (never 0)");
+					Assert::AreEqual(0.0f, gpuCroppedFull[idx + 1], 0.0f, L"bar block temporal gate == 0");
+					Assert::AreEqual(0.0f, gpuCroppedFull[idx + 2], 0.0f, L"bar block retained share == 0 when t.y == 0");
+					Assert::AreEqual(-1.0f, gpuCroppedFull[idx + 3], 0.0f, L"bar block rho1 == -1");
+				}
+			}
+
+			// 1b. Odd-offset active crop {0, 33, 257, 146} on the exact same 257x179 texture: exercises odd half-res
+			//     and block rounding in GrainSplitGpu (GS_AHY0/GS_AHY1, LOW_S_GLSL LDS clamp) and GrainLevelGpu.
+			{
+				const pl_rect2df oddCrop{ 0.0f, 33.0f, static_cast<float>(fullW), 146.0f };
+				rig.OfferLuma(12, fullPlane.tex, 16, 10, 6, oddCrop);
+				{
+					const AcquireResult res = rig.memo.Acquire(kP10gGrainLevel, 12, AcquireForm::Gpu);
+					Assert::IsTrue(res.Ok(), L"odd-offset cropped 10-bit Acquire succeeded");
+					const std::vector<float> gpuOdd = DownloadGrainLevel(gpu, static_cast<pl_tex>(res.gpu.resource));
+					for (int bx = 0; bx < borderCols; ++bx)
+					{
+						const double nActiveTop = gpuOdd[(static_cast<size_t>(borderRowFull) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u];
+						const double nBarTop = gpuOdd[static_cast<size_t>(bx) * 4u];
+						const float retBarTop = gpuOdd[static_cast<size_t>(bx) * 4u + 2u];
+						Assert::IsTrue(nActiveTop >= grainFloor, L"odd-offset crop preserves active top-border N_b");
+						Assert::IsTrue(nBarTop >= grainFloor && retBarTop == 0.0f, L"odd-offset crop extends N_b into bar row 0 with zero retained");
+					}
+				}
+				rig.EndFrame(12);
+			}
+
+			// 2. Mandatory in-test negative control (Rule 3): naive UNCROPPED full-frame evaluation (crop = {0,0,0,0})
+			//    on the EXACT SAME 257x179 fullPlane texture.
 			std::vector<float> gpuFull;
 			{
-				rig.Observe(fullW, fullH);
-				PlTexGuard plane(gpu, UploadLumaPlane(gpu, fullCodes, fullW, fullH, 10));
-				rig.OfferLuma(11, plane.tex, 16, 10, 6);
+				rig.OfferLuma(13, fullPlane.tex, 16, 10, 6);
 				{
-					const AcquireResult res = rig.memo.Acquire(kP10gGrainLevel, 11, AcquireForm::Gpu);
+					const AcquireResult res = rig.memo.Acquire(kP10gGrainLevel, 13, AcquireForm::Gpu);
 					const std::string causeMsg = "uncropped 10-bit Acquire failed: " + rig.memo.LastCause(kP10gGrainLevel);
 					Assert::IsTrue(res.Ok(), std::wstring(causeMsg.begin(), causeMsg.end()).c_str());
 					const pl_tex outTex = static_cast<pl_tex>(res.gpu.resource);
@@ -1217,24 +1277,20 @@ namespace VideoProcessorTest
 					Assert::AreEqual(fullBh, outTex->params.h, L"uncropped block grid height");
 					gpuFull = DownloadGrainLevel(gpu, outTex);
 				}
-				rig.EndFrame(11);
+				rig.EndFrame(13);
 			}
 			AssertGrainLevelParity(gpuFull, cpuFull, fullBw, fullBh, 10, "10-bit naive uncropped 257x179");
 
-			// Prove the hazard is real on the exact same top active-picture border blocks (by_crop=0 vs by_full=2):
-			// the cropped pass preserves N_b >= 0.25 * sigma^2 on every full-width block, while the naive uncropped
-			// pass collapses every one of those same blocks below 0.05 * sigma^2 due to bar bleed into the 5x5 min.
-			const int borderRowFull = barTop / 16;   // 2
-			const double grainFloor = 0.25 * sigma10Sq;
-			const double collapseCeil = 0.05 * sigma10Sq;
+			// Prove the hazard is real on the exact same top active-picture border blocks (by_full = 2):
+			// the GPU-cropped pass preserves N_b >= 0.25 * sigma^2 on every full-width block, while the naive uncropped
+			// pass on the exact same texture collapses every one of those blocks below 0.05 * sigma^2.
 			double minCroppedBorder = 1e30, maxUncroppedBorder = 0.0;
 			double sumCroppedBorder = 0.0, sumUncroppedBorder = 0.0;
-			const int borderCols = cropBw - 2;       // all full 16x16 columns along the top active border (bx = 0..14)
-			Assert::IsTrue(borderCols > 0, L"non-empty border columns");
 			for (int bx = 0; bx < borderCols; ++bx)
 			{
-				const double nCrop = gpuCrop[static_cast<size_t>(bx) * 4u];
-				const double nFull = gpuFull[(static_cast<size_t>(borderRowFull) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u];
+				const size_t blkIdx = (static_cast<size_t>(borderRowFull) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u;
+				const double nCrop = gpuCroppedFull[blkIdx];
+				const double nFull = gpuFull[blkIdx];
 				minCroppedBorder = (std::min)(minCroppedBorder, nCrop);
 				maxUncroppedBorder = (std::max)(maxUncroppedBorder, nFull);
 				sumCroppedBorder += nCrop;
@@ -1265,9 +1321,9 @@ namespace VideoProcessorTest
 				{
 					rig.Observe(cw12, ch12);
 					PlTexGuard plane(gpu, UploadLumaPlane(gpu, crop12, cw12, ch12, 12));
-					rig.OfferLuma(12, plane.tex, 16, 12, 4);
+					rig.OfferLuma(14, plane.tex, 16, 12, 4);
 					{
-						const AcquireResult res = rig.memo.Acquire(kP10gGrainLevel, 12, AcquireForm::Gpu);
+						const AcquireResult res = rig.memo.Acquire(kP10gGrainLevel, 14, AcquireForm::Gpu);
 						const std::string causeMsg = "cropped 12-bit Acquire failed: " + rig.memo.LastCause(kP10gGrainLevel);
 						Assert::IsTrue(res.Ok(), std::wstring(causeMsg.begin(), causeMsg.end()).c_str());
 						const pl_tex outTex = static_cast<pl_tex>(res.gpu.resource);
@@ -1275,7 +1331,7 @@ namespace VideoProcessorTest
 						Assert::AreEqual(bh12, outTex->params.h, L"12-bit cropped block height");
 						gpu12 = DownloadGrainLevel(gpu, outTex);
 					}
-					rig.EndFrame(12);
+					rig.EndFrame(14);
 				}
 				AssertGrainLevelParity(gpu12, cpu12, bw12, bh12, 12, "12-bit letterbox-cropped 192x96");
 				double sumN = 0.0;
@@ -1673,6 +1729,68 @@ namespace VideoProcessorTest
 
 				rig.memo.OnSeal(seqRgb);
 				Vpv::Capture::SourcePlanes::BeginFrame(&rig);
+			}
+
+			// 5. S5-B1 chroma 4:2:0 letterbox crop + neutral-chroma (code 512) bar exclusion vs uncropped negative control:
+			//    Luma 128x96 with top 32-px bar (crop = {0, 32, 128, 96}) maps via ActiveRectForPlane to chroma 64x48
+			//    active rect {0, 16, 64, 48} (excluding pure neutral-512 chroma bar row by = 0), preserving planted
+			//    sigma=4.5 chroma grain N_b on active row by = 1 while extending border N_b into bar row by = 0;
+			//    offering the exact same textures with crop = {0,0,0,0} collapses active row by = 1 N_b toward 0.
+			{
+				const double chromaSigma = 4.5;
+				const double chromaFloor = 0.25 * (chromaSigma * chromaSigma);
+				const double chromaCollapse = 0.05 * (chromaSigma * chromaSigma);
+				std::vector<uint16_t> cbLb = MakeSyntheticCodes(cw, ch, 10, chromaSigma, 5111u);
+				for (int y = 0; y < 16; ++y)
+					for (int x = 0; x < cw; ++x)
+						cbLb[static_cast<size_t>(y) * static_cast<size_t>(cw) + static_cast<size_t>(x)] = 512u;   // neutral 10-bit chroma bar
+				PlTexGuard cbLbTex(gpu, UploadLumaPlane(gpu, cbLb, cw, ch, 10));
+
+				auto evalChromaCrop = [&](uint64_t seq, pl_rect2df crop, std::vector<float>& outBlk) {
+					Vpv::Capture::SourcePlaneSet lbSet;
+					lbSet.seq = seq;
+					lbSet.planes = 3;
+					lbSet.tex[0] = yTex.tex;
+					lbSet.tex[1] = cbLbTex.tex;
+					lbSet.tex[2] = crTex.tex;
+					lbSet.components[0] = 1;
+					lbSet.components[1] = 1;
+					lbSet.components[2] = 1;
+					lbSet.rgb = false;
+					lbSet.crop = crop;
+					lbSet.repr.sys = PL_COLOR_SYSTEM_BT_709;
+					lbSet.repr.levels = PL_COLOR_LEVELS_LIMITED;
+					lbSet.repr.bits.sample_depth = 16;
+					lbSet.repr.bits.color_depth = 10;
+					lbSet.repr.bits.bit_shift = 6;
+					lbSet.origin = "p10c 4:2:0 letterbox crop test";
+					Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&rig, lbSet), L"4:2:0 letterbox P13 offered");
+					const AcquireResult r = rig.memo.Acquire(kP10cGrainSplitChroma, seq, AcquireForm::Gpu, keyCb);
+					Assert::IsTrue(r.Ok(), L"4:2:0 letterbox Cb acquire succeeded");
+					const G::Frame* f = G::FrameOf(r);
+					Assert::IsNotNull(f);
+					outBlk = DownloadGrainLevel(gpu, f->blocks);
+					rig.memo.OnSeal(seq);
+					Vpv::Capture::SourcePlanes::BeginFrame(&rig);
+				};
+
+				std::vector<float> blkCropped, blkUncropped;
+				evalChromaCrop(43u, pl_rect2df{ 0.0f, 32.0f, static_cast<float>(lw), static_cast<float>(lh) }, blkCropped);
+				evalChromaCrop(44u, pl_rect2df{}, blkUncropped);
+
+				const int cbw = cw / 16;   // 4 blocks wide
+				for (int bx = 0; bx < cbw; ++bx)
+				{
+					const double nCropActive = blkCropped[(static_cast<size_t>(1) * static_cast<size_t>(cbw) + static_cast<size_t>(bx)) * 4u];
+					const double nCropBar = blkCropped[static_cast<size_t>(bx) * 4u];
+					const double nUncropActive = blkUncropped[(static_cast<size_t>(1) * static_cast<size_t>(cbw) + static_cast<size_t>(bx)) * 4u];
+					Assert::IsTrue(nCropActive >= chromaFloor,
+						L"4:2:0 chroma ActiveRectForPlane must preserve planted grain floor on active border row by=1");
+					Assert::IsTrue(nCropBar >= chromaFloor,
+						L"4:2:0 chroma bar row by=0 must extend active border N_b instead of collapsing to 0");
+					Assert::IsTrue(nUncropActive < chromaCollapse,
+						L"negative control: uncropped 4:2:0 neutral-512 bar collapses active chroma border N_b below 0.05 * sigma^2");
+				}
 			}
 		}
 

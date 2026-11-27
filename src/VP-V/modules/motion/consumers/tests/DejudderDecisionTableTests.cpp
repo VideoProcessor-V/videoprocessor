@@ -14,6 +14,7 @@
 
 #include <VP-V/modules/motion/consumers/DejudderAhead.h>
 #include <VP-V/modules/motion/consumers/DejudderHistory.h>
+#include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionSequences.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
@@ -547,27 +548,47 @@ namespace DejudderDecisionTableTest
 				return steps;
 			};
 
-			// Mirror of renderer host state touched by DejudderPolicyRunner.inl:128-137 & ApplyMotionInvalidate().
+			// Drives real production Vpv::MotionHost::ApplyMotionInvalidate + ShouldPreserveLiveAheadAfterInvalidate.
 			struct HostState {
-				std::shared_ptr<VpIndicator::Indicator> ind = std::make_shared<VpIndicator::Indicator>(3, 64);
-				MotionValidity::State mv;
-				VpMotionResync::Readers readers;
+				VpResync::Shadow resync;
+				std::shared_ptr<VpIndicator::Indicator> ind;
+				VpMotion::VectorEngine vectorEngine;
+				std::unique_ptr<::Dejudder::MotionWarp> dejudder;
 				Dejudder::AheadSchedule dejudderAhead;
+				Vpv::Dejudder::ExtrasState dejudderExtras;
+				uint64_t dejudderEstimatedSequence = 18;
+				uint64_t dejudderEstimatedEpoch = 1;
+				uint64_t dejudderLiveFieldFrom = 18;
+				bool motionEngineWarmPending = false;
+				AdaptiveDownscale::Module adaptiveDownscale;
+				VpDebander::Module debander;
+				DetailPulse::Module detailPulse;
+				TextureRestore::Module textureRestore;
 				std::shared_ptr<FakePayload> dejudderAheadPayload;
 				uint64_t dejudderAheadPayloadSequence = 0;
-				uint64_t seenEpoch = 0;
+				bool snapshotLeaseEnded = false;
+				bool dejudderReleased = false;
 				bool resyncOn = true;
 
-				HostState(bool resync) : resyncOn(resync)
+				explicit HostState(bool useResync) : resyncOn(useResync)
 				{
+					resync.Configure(resyncOn ? VpResync::Shadow::Mode::On : VpResync::Shadow::Mode::Off, 16);
 					if (resyncOn)
 					{
-						VpMotionResync::RegisterOn(ind, mv, readers);
+						ind = resync.GetIndicator();
+						Assert::IsNotNull(ind.get(), L"Shadow::Mode::On creates Indicator");
+						VpMotionResync::RegisterOn(ind, vectorEngine.motionValidity, vectorEngine.motionResyncReaders);
 						ind->SealAndObserve(18);
+						MotionValidity::Pending initPending;
+						(void)vectorEngine.TakeInvalidation(initPending);
+						(void)VpMotion::TakeDejudderHistoryAction(
+							resync.Driving(), initPending.changed, initPending, vectorEngine.motionResyncReaders);
 					}
-					seenEpoch = mv.Epoch();
+					dejudderExtras.dejudderMaskSequence[0] = 18;
+					dejudderExtras.dejudderMaskEpoch[0] = vectorEngine.motionValidity.Epoch();
+					debander.SetHoldSequenceForTest(18);
 					// Seed stale prior-epoch ahead estimate (19, 20) to verify ApplyMotionInvalidate resets it.
-					dejudderAhead.NoteEpoch(seenEpoch);
+					dejudderAhead.NoteEpoch(vectorEngine.motionValidity.Epoch());
 					int seedCalls = 0;
 					uint64_t sa = 0, sb = 0;
 					Dejudder::AheadSchedule::Conditions c;
@@ -593,25 +614,45 @@ namespace DejudderDecisionTableTest
 					dejudderAheadPayloadSequence = kC;
 				}
 
-				// Mirrors LibplaceboVideoRenderer::Impl::ApplyMotionInvalidate + DejudderPolicyRunner.inl:128-137.
+				// Invokes production Vpv::MotionHost::ApplyMotionInvalidate + ShouldPreserveLiveAheadAfterInvalidate.
 				void RunInvalidateStep(bool unprotectedNaiveClear)
 				{
 					const std::shared_ptr<FakePayload> liveAhead = dejudderAheadPayload;
 					const uint64_t liveSeq = dejudderAheadPayloadSequence;
 
-					// ApplyMotionInvalidate():
-					MotionValidity::Pending p = mv.Consume(seenEpoch);
-					if (VpMotion::TakeDejudderHistoryAction(resyncOn, p.changed, p, readers))
-					{
-						dejudderAhead.Reset();
-						dejudderAheadPayload.reset();
-						dejudderAheadPayloadSequence = 0;
-					}
+					Vpv::MotionHost::MotionInvalidateHost hostArgs{
+						/*originalPathway=*/false,
+						resync,
+						vectorEngine,
+						dejudder,
+						dejudderAhead,
+						dejudderExtras,
+						dejudderEstimatedSequence,
+						dejudderEstimatedEpoch,
+						dejudderLiveFieldFrom,
+						motionEngineWarmPending,
+						adaptiveDownscale,
+						debander,
+						detailPulse,
+						textureRestore,
+						/*endSnapshotLease=*/[this]() { snapshotLeaseEnded = true; },
+						/*releaseDejudder=*/[this]() {
+							dejudderReleased = true;
+							dejudderAhead.Reset();
+							dejudderAheadPayload.reset();
+							dejudderAheadPayloadSequence = 0;
+						},
+						/*clearAheadPayload=*/[this]() {
+							dejudderAheadPayload.reset();
+							dejudderAheadPayloadSequence = 0;
+						}
+					};
+					Vpv::MotionHost::ApplyMotionInvalidate(hostArgs);
 
 					if (unprotectedNaiveClear)
 						return;   // unprotected baseline: never checks LastHistoryActionReleased / ShouldPreserveLiveAheadAfterInvalidate
 
-					const bool released = readers.LastHistoryActionReleased();
+					const bool released = vectorEngine.motionResyncReaders.LastHistoryActionReleased();
 					if (!dejudderAheadPayload && VpMotion::ShouldPreserveLiveAheadAfterInvalidate(
 							released, liveAhead != nullptr, liveSeq, /*hasNext=*/true, kB))
 					{
@@ -629,7 +670,7 @@ namespace DejudderDecisionTableTest
 				neg.ind->SealAndObserve(kA);
 				neg.RunInvalidateStep(/*unprotectedNaiveClear=*/true);
 
-				Assert::IsFalse(neg.readers.LastHistoryActionReleased(),
+				Assert::IsFalse(neg.vectorEngine.motionResyncReaders.LastHistoryActionReleased(),
 					L"negative control premise: Gap is non-release");
 				Assert::IsNull(neg.dejudderAheadPayload.get(),
 					L"negative control: unprotected unconditional clear drops live C on Gap");
@@ -655,18 +696,24 @@ namespace DejudderDecisionTableTest
 				}
 				else
 				{
-					h.mv.Invalidate(MotionValidity::Cause::Gap);
+					h.vectorEngine.motionValidity.Invalidate(MotionValidity::Cause::Gap);
 				}
 				h.RunInvalidateStep(/*unprotectedNaiveClear=*/false);
 
-				Assert::IsFalse(h.readers.LastHistoryActionReleased(),
+				Assert::IsFalse(h.vectorEngine.motionResyncReaders.LastHistoryActionReleased(),
 					L"Gap invalidation records LastHistoryActionReleased() == false");
+				Assert::IsTrue(h.snapshotLeaseEnded, L"ApplyMotionInvalidate invokes endSnapshotLease");
+				Assert::IsFalse(h.dejudderReleased, L"Gap does not invoke releaseDejudder");
+				Assert::IsFalse(h.motionEngineWarmPending, L"Gap leaves motionEngineWarmPending false");
+				Assert::AreEqual<uint64_t>(0, h.dejudderEstimatedSequence, L"ApplyMotionInvalidate resets estimated seq");
+				Assert::AreEqual<uint64_t>(0, h.dejudderExtras.dejudderMaskSequence[0], L"ApplyMotionInvalidate clears mask seq");
+				Assert::AreEqual<uint64_t>(0, h.debander.HoldSequence(), L"ApplyMotionInvalidate calls debander.ForgetHold()");
 				Assert::IsTrue(h.dejudderAheadPayload.get() == livePtr && h.dejudderAheadPayloadSequence == kC,
 					L"live C payload preserved intact in dejudderAheadPayload after Gap");
-				Assert::IsFalse(h.dejudderAhead.Consume(19, 20, h.mv.Epoch()),
+				Assert::IsFalse(h.dejudderAhead.Consume(19, 20, h.vectorEngine.motionValidity.Epoch()),
 					L"stale prior-epoch dejudderAhead entry WAS reset");
 
-				h.dejudderAhead.NoteEpoch(h.mv.Epoch());
+				h.dejudderAhead.NoteEpoch(h.vectorEngine.motionValidity.Epoch());
 				int calls = 0;
 				uint64_t ea = 0, eb = 0;
 				Assert::IsTrue(h.dejudderAhead.TryAhead(makeConditions(kA, kB, h.dejudderAheadPayloadSequence), makeSteps(calls, ea, eb)),
@@ -687,12 +734,14 @@ namespace DejudderDecisionTableTest
 				}
 				else
 				{
-					h.mv.Invalidate(MotionValidity::Cause::SourceFormatChange);
+					h.vectorEngine.motionValidity.Invalidate(MotionValidity::Cause::SourceFormatChange);
 				}
 				h.RunInvalidateStep(/*unprotectedNaiveClear=*/false);
 
-				Assert::IsTrue(h.readers.LastHistoryActionReleased(),
+				Assert::IsTrue(h.vectorEngine.motionResyncReaders.LastHistoryActionReleased(),
 					L"FormatChange / reader FULL release records LastHistoryActionReleased() == true");
+				Assert::IsTrue(h.dejudderReleased, L"release invalidation invokes releaseDejudder");
+				Assert::IsTrue(h.motionEngineWarmPending, L"release invalidation arms motionEngineWarmPending");
 				Assert::IsNull(h.dejudderAheadPayload.get(),
 					L"live C payload MUST be dropped on resource-releasing invalidation");
 				Assert::AreEqual<uint64_t>(0, h.dejudderAheadPayloadSequence);
@@ -706,7 +755,7 @@ namespace DejudderDecisionTableTest
 				// Next quiet frame with no invalidation resets LastHistoryActionReleased() back to false (never sticky).
 				h.LoadLiveC();
 				h.RunInvalidateStep(/*unprotectedNaiveClear=*/false);
-				Assert::IsFalse(h.readers.LastHistoryActionReleased(),
+				Assert::IsFalse(h.vectorEngine.motionResyncReaders.LastHistoryActionReleased(),
 					L"subsequent quiet frame clears LastHistoryActionReleased() back to false");
 				Assert::IsNotNull(h.dejudderAheadPayload.get());
 			}

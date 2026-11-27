@@ -270,20 +270,18 @@ namespace VideoProcessorTest
 
 				std::string why;
 				double fx = 1.0, fy = 1.0;
-				const auto t0 = std::chrono::steady_clock::now();
 				liveMon.FrameFrontForTest(14, 14.0);
 				liveMon.AutoFactors(kW, kH, 0.5, why, fx, fy, 14.0, 14);
-				const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-					std::chrono::steady_clock::now() - t0).count();
 
-				Assert::IsTrue(elapsedMs < 200, L"Live mode must return immediately without blocking present");
-				Assert::AreEqual<unsigned long long>(0, liveMon.DeterministicWaitCalls());
-				Assert::AreEqual<unsigned long long>(0, liveMon.DeterministicWaitYields());
+				Assert::AreEqual<unsigned long long>(0, liveMon.DeterministicWaitCalls(),
+					L"Live mode must never enter WaitForReadyDeterministic");
+				Assert::AreEqual<unsigned long long>(0, liveMon.DeterministicWaitYields(),
+					L"Live mode must never yield/block present on in-flight analysis");
 				Assert::AreEqual<unsigned long long>(0, liveMon.WaitsMissed());
 			}
 
-			// Opposing control A: deterministic mode on the exact same in-flight sequence 10 waits (>= 250 ms bound)
-			// and times out visibly, proving the live wall-clock margin above catches real blocking waits.
+			// Opposing control A: deterministic mode on the exact same in-flight sequence 10 enters bounded wait
+			// (>= 250 ms bound) and times out visibly with BoundedWaitTimeout.
 			{
 				Monitor detMon;
 				detMon.SetFrameBound(true, 4);

@@ -1411,8 +1411,8 @@ void hook()
 			};
 			const double significant = 0.02;
 			std::string report = "sigma-delta flat-field bias (shaders: " + (dir.empty() ? std::string("bundled") : dir) + ")\n";
-			double worstLoop = 0.0, worstStore = 0.0;
-			size_t checkedLoop = 0;
+			double worstLoop = 0.0, worstStore = 0.0, worstChainRatio = 0.0;
+			size_t checkedLoop = 0, checkedChain = 0;
 			for (const SigmaDeltaBiasProbe::Mode& mode : SigmaDeltaBiasProbe::Modes())
 				for (const bool chain : { false, true })
 				{
@@ -1423,7 +1423,35 @@ void hook()
 					report += SigmaDeltaBiasProbe::Summarise(std::string(mode.name) + (chain ? ", LED hook + repair + sigma-delta" :
 						", sigma-delta alone"), rep, significant);
 					Assert::IsTrue(rep.ok, ExtendedRangeGpuProbe::ToWide(report).c_str());
-					if (chain) continue;
+					Assert::AreEqual(rep.levels.size(), rep.results.size());
+					Assert::AreEqual(0, rep.nonGrid, L"8-in-10 output readback must land on exact 4k grid");
+					if (chain)
+					{
+						// S4-L2 (Rule 1 analytical 2-store D3D11 rgba16f truncation + exact-snap triangle inequality): when chain == true on 7.360,
+						// (1) PRE_OUTPUT stores full-range source v into an rgba16f RTV, truncating by <= HalfStep(v) * dOutDv output codes
+						//     (at L=503..511 where v >= 0.5 while out < 0.5, HalfStep(v) == 2 * HalfStep(out));
+						// (2) OutputEncodingRepair writes a second rgba16f OUTPUT RTV, truncating by <= 1.00 * storeStep;
+						// (3) Temporal sigma-delta's exact-code window [-1.04, +0.52] * step16 can snap down by <= 0.52 * storeStep
+						//     while xHook = HalfNearest(out) * scale rounds up by <= 0.50 * storeStep (sum = 2.02 * storeStep);
+						// (4) plus the deterministic 192-frame static loop bound rep.bound + float slack significant.
+						const double dOutDv = (mode.full ? 1.0 : (mode.colorDepth > 9 ? 876.0 / 1023.0 : 219.0 / 255.0)) *
+							SigmaDeltaBiasProbe::InScale(mode);
+						for (size_t i = 0; i < rep.levels.size(); ++i)
+						{
+							if (rep.levels[i].xExact >= rep.codeMin && rep.levels[i].xExact <= rep.codeMax)
+							{
+								++checkedChain;
+								Assert::IsTrue(rep.results[i].hi - rep.results[i].lo <= 2 * static_cast<int>(rep.unit10),
+									ExtendedRangeGpuProbe::ToWide("chain static quantization span exceeded 2 output codes\n" + report).c_str());
+								const double levelChainLimit = SigmaDeltaBiasProbe::HalfStep(rep.levels[i].v) * dOutDv +
+									(1.0 + 0.52 + 0.50) * rep.results[i].storeStep + rep.bound + significant;
+								Assert::IsTrue(std::fabs(rep.results[i].errHook) <= levelChainLimit,
+									ExtendedRangeGpuProbe::ToWide("chain level mean exceeded 2-pass rgba16f truncation + loop bound\n" + report).c_str());
+								worstChainRatio = (std::max)(worstChainRatio, std::fabs(rep.results[i].errHook) / levelChainLimit);
+							}
+						}
+						continue;
+					}
 					worstStore = (std::max)(worstStore, SigmaDeltaBiasProbe::WorstAgainstStore(rep, significant));
 					for (size_t i = 0; i < rep.levels.size(); ++i)
 						if (rep.levels[i].family == 1 && std::fabs(rep.levels[i].offset) >= 0.25 &&
@@ -1435,6 +1463,9 @@ void hook()
 						}
 				}
 			Assert::IsTrue(checkedLoop > 0, L"expected at least one non-exact-code family-1 level to be checked");
+			Assert::IsTrue(checkedChain > 0, L"expected chain==true levels to be checked");
+			Assert::IsTrue(worstChainRatio <= 1.0, ExtendedRangeGpuProbe::ToWide(
+				std::string("LED hook + repair + sigma-delta chain mean drifted beyond analytical 2-pass rgba16f truncation budget\n") + report).c_str());
 			{
 				char* value = nullptr;
 				size_t length = 0;
@@ -3362,28 +3393,49 @@ if (g.y == 0 && g.x < DN_N) {
 					L"off and Original must increment zero counters");
 			}
 
-			// 3. Healthy -> NLS decline (GEM-224) -> automatic recovery -> degenerate crop fail-closed.
+			// 3. Healthy -> NLS decline (W23-NEON-H3 VRAM release) -> recovery -> unsupported domain VRAM release -> recovery -> degenerate crop Invalidate().
 			{
 				const DitherNeedSeam::Outcome on = finish.RunDitherNeedGpu(makeOverrideReq(true, false, false), nullptr, 0);
 				Assert::IsTrue(on.result == DitherNeed::Result::On && on.extraAllowed && !on.fallback.engaged);
 				Assert::IsNotNull(finish.DitherNeedCurrent());
 				const size_t vramWhileOn = finish.DitherNeedVramBytes();
 				Assert::IsTrue(vramWhileOn > 0);
+				Assert::IsTrue(finish.DitherNeedDemandActive());
 
 				const DitherNeedSeam::Outcome nls = finish.RunDitherNeedGpu(makeOverrideReq(true, false, true), nullptr, 0);
 				Assert::IsTrue(nls.result == DitherNeed::Result::Unavailable && !nls.extraAllowed);
 				Assert::AreEqual(static_cast<unsigned>(DitherNeed::kNonLinearStretch), nls.missing);
 				Assert::IsTrue(nls.fallback.engaged && nls.fallback.reason.find("non-linear stretch active") != std::string::npos);
-				Assert::IsNull(finish.DitherNeedCurrent(), L"NLS decline must invalidate BlockPass");
+				Assert::IsNull(finish.DitherNeedCurrent(), L"NLS decline must release BlockPass");
 				Assert::AreEqual(uint64_t{ 1 }, finish.DitherNeedCounters().framesNlsDeclined);
-				Assert::AreEqual(vramWhileOn, finish.DitherNeedVramBytes(),
-					L"GEM-030: allocated VRAM remains reported during NLS invalidate until ReleaseGpu");
+				Assert::AreEqual(size_t{ 0 }, finish.DitherNeedVramBytes(),
+					L"W23-NEON-H3 (3ad95bc94): NLS decline must release GPU VRAM and SyncVram(0)");
+				Assert::IsFalse(finish.DitherNeedDemandActive(), L"W23-NEON-H3: NLS decline must clear demand");
 
 				const DitherNeedSeam::Outcome rec = finish.RunDitherNeedGpu(makeOverrideReq(true, false, false), nullptr, 0);
 				Assert::IsTrue(rec.result == DitherNeed::Result::On && rec.extraAllowed && rec.decision.reset && !rec.fallback.engaged);
 				Assert::IsNotNull(finish.DitherNeedCurrent());
+				Assert::AreEqual(vramWhileOn, finish.DitherNeedVramBytes(),
+					L"recovery after NLS must re-allocate exact DitherNeed GPU VRAM");
+				Assert::IsTrue(finish.DitherNeedDemandActive());
 
-				// Degenerate target crop -> fail closed visibly (kPassFailed).
+				// W23-NEON-H3 sibling branch: !req.domainSupported must also release GPU VRAM & clear demand, then recover.
+				OutputSegments::DitherNeedGpuRequest badDomain = makeOverrideReq(true, false, false);
+				badDomain.domainSupported = false;
+				const DitherNeedSeam::Outcome domOut = finish.RunDitherNeedGpu(badDomain, nullptr, 0);
+				Assert::IsTrue(domOut.result == DitherNeed::Result::Unavailable && !domOut.extraAllowed);
+				Assert::AreEqual(static_cast<unsigned>(DitherNeed::kUnsupportedDomain), domOut.missing);
+				Assert::IsTrue(domOut.fallback.engaged);
+				Assert::IsNull(finish.DitherNeedCurrent());
+				Assert::AreEqual(size_t{ 0 }, finish.DitherNeedVramBytes(),
+					L"W23-NEON-H3: !domainSupported must release GPU VRAM and SyncVram(0)");
+				Assert::IsFalse(finish.DitherNeedDemandActive(), L"W23-NEON-H3: !domainSupported must clear demand");
+
+				const DitherNeedSeam::Outcome recAfterDom = finish.RunDitherNeedGpu(makeOverrideReq(true, false, false), nullptr, 0);
+				Assert::IsTrue(recAfterDom.result == DitherNeed::Result::On && recAfterDom.extraAllowed && recAfterDom.decision.reset && !recAfterDom.fallback.engaged);
+				Assert::AreEqual(vramWhileOn, finish.DitherNeedVramBytes());
+
+				// Degenerate target crop -> fail closed visibly (kPassFailed -> BlockPass::Invalidate() retains allocated VRAM until ReleaseGpu).
 				OutputSegments::DitherNeedGpuRequest badCrop = makeOverrideReq(true, false, false);
 				badCrop.targetCrop = { 10.0f, 10.0f, 10.0f, 100.0f };   // dstW == 0
 				const DitherNeedSeam::Outcome badOut = finish.RunDitherNeedGpu(badCrop, nullptr, 0);
@@ -3391,6 +3443,8 @@ if (g.y == 0 && g.x < DN_N) {
 				Assert::IsTrue((badOut.missing & DitherNeed::kPassFailed) != 0);
 				Assert::IsTrue(badOut.fallback.engaged);
 				Assert::IsNull(finish.DitherNeedCurrent());
+				Assert::AreEqual(vramWhileOn, finish.DitherNeedVramBytes(),
+					L"GEM-030: kPassFailed Invalidate() retains allocated ping-pong VRAM until ReleaseGpu");
 			}
 
 			finish.ReleaseGpu(gpu);
@@ -3576,6 +3630,78 @@ if (g.y == 0 && g.x < DN_N) {
 				L"POD2-H2: 12->8 bit-depth floor must equal 15/16 = 0.9375");
 			Assert::IsTrue(out12.params.aNeed > out10.params.aNeed,
 				L"POD2-H2: 12->8 amplitude must exceed 10->8 amplitude");
+
+			// M4 (3ad95bc94): Secondary-draw reuse on the same sourceSequence:
+			// (a) healthy secondary draw reuses cached outcome without incrementing framesOn a second time;
+			// (b) secondary draw failing PlacementFromCrops calls RecordGpuFailure(..., undoCountedOn=false) so
+			//     framesUnavailable increments WITHOUT decrementing the primary draw's framesOn;
+			// (c) changing req.sourceBits (8 -> 10 -> 12) on the SAME sourceSequence invalidates secondary-draw reuse
+			//     and re-evaluates DitherNeed immediately instead of returning a stale cached outcome.
+			{
+				auto makeSeqReq = [&](uint64_t seq, int sourceBits, pl_rect2df dstCrop)
+				{
+					OutputSegments::DitherNeedGpuRequest req;
+					req.requested = true;
+					req.originalPathway = false;
+					req.sigmaDeltaActive = true;
+					req.domainSupported = true;
+					req.nlsActive = false;
+					req.overrideInputs = true;
+					req.requireBind = false;
+					req.colorBits = 8;
+					req.sourceBits = sourceBits;
+					req.sourceSequence = seq;
+					req.gpu = gpu;
+					req.dtSeconds = 1.0 / 24.0;
+					req.aBase = 0.15;
+					req.quality = &cleanQuality;
+					req.sourceCrop = { 0.0f, 0.0f, static_cast<float>(fx.grid.w), static_cast<float>(fx.grid.h) };
+					req.targetCrop = dstCrop;
+					req.lightSettings = LightLevel::Read([](const std::string&, std::string&) { return false; });
+					req.lightContext.kind = LightLevel::Context::HdrToSdr;
+					req.lightContext.sourcePeakNits = 1000.0;
+					req.overrideGsBlocks = ft.gs;
+					for (size_t i = 0; i < RegionEvidence::kPrecursorTextures; ++i)
+						req.overridePrecursors[i] = ft.pre[i];
+					req.overrideGrid = fx.grid;
+					return req;
+				};
+				const pl_rect2df fullCrop{ 0.0f, 0.0f, static_cast<float>(fx.grid.w), static_cast<float>(fx.grid.h) };
+				const pl_rect2df zeroW{ 5.0f, 0.0f, 5.0f, static_cast<float>(fx.grid.h) };
+
+				const uint64_t onBefore = finish.DitherNeedCounters().framesOn;
+				const uint64_t unavailBefore = finish.DitherNeedCounters().framesUnavailable;
+
+				// Primary draw on sequence 77 with sourceBits=10 -> increments framesOn by 1.
+				const DitherNeedSeam::Outcome p1 = finish.RunDitherNeedGpu(makeSeqReq(77, 10, fullCrop), nullptr, 0);
+				Assert::IsTrue(p1.result == DitherNeed::Result::On && p1.extraAllowed);
+				Assert::AreEqual(onBefore + 1, finish.DitherNeedCounters().framesOn);
+
+				// Secondary draw on sequence 77 with identical sourceBits=10 & valid crop -> reuses without ++framesOn.
+				const DitherNeedSeam::Outcome s1 = finish.RunDitherNeedGpu(makeSeqReq(77, 10, fullCrop), nullptr, 0);
+				Assert::IsTrue(s1.result == DitherNeed::Result::On && s1.extraAllowed);
+				Assert::AreEqual(onBefore + 1, finish.DitherNeedCounters().framesOn,
+					L"secondary draw reuse must not double-count framesOn");
+
+				// Secondary draw on sequence 77 with degenerate targetCrop -> fails closed WITHOUT rolling back primary framesOn!
+				const DitherNeedSeam::Outcome sBad = finish.RunDitherNeedGpu(makeSeqReq(77, 10, zeroW), nullptr, 0);
+				Assert::IsTrue(sBad.result == DitherNeed::Result::Unavailable && !sBad.extraAllowed);
+				Assert::IsTrue((sBad.missing & DitherNeed::kPassFailed) != 0);
+				Assert::AreEqual(onBefore + 1, finish.DitherNeedCounters().framesOn,
+					L"M4 (3ad95bc94): secondary-draw failure must NOT decrement primary draw's framesOn");
+				Assert::AreEqual(unavailBefore + 1, finish.DitherNeedCounters().framesUnavailable);
+
+				// Changing sourceBits on the SAME sequence (88: 10 -> 12 -> 8) must bypass reuse and re-evaluate immediately:
+				const DitherNeedSeam::Outcome seq88_10 = finish.RunDitherNeedGpu(makeSeqReq(88, 10, fullCrop), nullptr, 0);
+				Assert::IsTrue(seq88_10.result == DitherNeed::Result::On && std::fabs(seq88_10.qualityNeed - 0.75) < 1e-6);
+				const DitherNeedSeam::Outcome seq88_12 = finish.RunDitherNeedGpu(makeSeqReq(88, 12, fullCrop), nullptr, 0);
+				Assert::IsTrue(seq88_12.result == DitherNeed::Result::On && std::fabs(seq88_12.qualityNeed - 0.9375) < 1e-6,
+					L"M4 (3ad95bc94): changing sourceBits 10->12 on same sourceSequence must invalidate secondary-draw reuse");
+				Assert::IsTrue(seq88_12.params.aNeed > seq88_10.params.aNeed);
+				const DitherNeedSeam::Outcome seq88_8 = finish.RunDitherNeedGpu(makeSeqReq(88, 8, fullCrop), nullptr, 0);
+				Assert::IsTrue(seq88_8.result == DitherNeed::Result::NotNeeded && !seq88_8.extraAllowed,
+					L"M4 (3ad95bc94): changing sourceBits 12->8 on same sourceSequence must re-evaluate to NotNeeded");
+			}
 
 			finish.ReleaseGpu(gpu);
 			ft.Destroy(gpu);

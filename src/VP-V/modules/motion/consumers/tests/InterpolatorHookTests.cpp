@@ -5,10 +5,14 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackStatus.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
+#include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
-#include <fstream>
 #include <sstream>
 
 namespace VideoProcessorTest
@@ -1138,59 +1142,440 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLog(log);
 		}
 
-		// W23-Audit-Fix1 POD1-H1 / POD1-M6 / MED-3: verify live unprocessed-plane FrameInterpolator call sites pass
-		// SkeletonMemo + (seqA, seqB) and surface LastBandMemoFallback() into FallbackCatalog, FrameInterpolator
-		// derives grid pitch without hardcoded 16.0, and MotionHostHelpers derives holdFeatherPx from referenceHeight.
+		// W23-Audit-Fix1 POD1-H1 / POD1-M6 / MED-3: runtime WARP & host integration test verifying
+		// Vpv::MotionHost::RunVpPhaseInterpolationHost wires SkeletonMemo + (seqA, seqB) + FallbackStatus::Registry,
+		// FrameInterpolator::Run derives non-16px field_pitch (32x32) and occ_pitch (8x8) on WARP with disocclusion,
+		// and Vpv::MotionHost::RenderedWarpSettings scales holdFeatherPx from referenceHeight.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveCallSitesWireBandMemoStatusAndDerivedGridPitch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LiveCallSitesWireBandMemoStatusAndDerivedGridPitch)
 		{
-			const std::string repoRoot = [&]() {
-				std::string dir = __FILE__;
-				const size_t pos = dir.find("\\src\\VP-V\\");
-				return pos != std::string::npos ? dir.substr(0, pos) : std::string(".");
-			}();
-			auto readSrc = [&](const std::string& rel) -> std::string {
-				std::ifstream f(repoRoot + "\\" + rel);
-				Assert::IsTrue(f.is_open(), std::wstring(rel.begin(), rel.end()).c_str());
-				std::ostringstream ss;
-				ss << f.rdbuf();
-				return ss.str();
+			namespace GB = Vpv::GrainBand;
+			using Reg = VpSkeleton::SkeletonMemo::Registration;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+
+			struct LogCaptureGuard
+			{
+				TargetLutGpuFixture* f = nullptr;
+				LogCaptureGuard(TargetLutGpuFixture* fix, std::string* dst) : f(fix) { f->CaptureLog(dst); }
+				~LogCaptureGuard() { if (f) f->CaptureLog(nullptr); }
+				LogCaptureGuard(const LogCaptureGuard&) = delete;
+				LogCaptureGuard& operator=(const LogCaptureGuard&) = delete;
+			} logCap(&fixture, &log);
+
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
 			};
 
-			// 1. POD1-H1: DejudderExtrasPresent.cpp & MotionHostHelpers.cpp (PhaseTimeline.inl) wire memo + seqA/seqB + FallbackCatalog.
-			const std::string extras = readSrc("src\\VP-V\\modules\\motion\\consumers\\DejudderExtrasPresent.cpp");
-			Assert::IsTrue(extras.find("Vpv::Skeleton::MemoForHost(host.host, f.sourceSequence)") != std::string::npos,
-				L"POD1-H1: DejudderExtrasPresent must acquire host SkeletonMemo");
-			Assert::IsTrue(extras.find("fm.memo.get(), f.sourceSequence, f.nextSourceSequence") != std::string::npos,
-				L"POD1-H1: DejudderExtrasPresent must pass memo, seqA, seqB to FrameInterpolator::Run");
-			Assert::IsTrue(extras.find("frameInterpolator->LastBandMemoFallback()") != std::string::npos,
-				L"POD1-H1: DejudderExtrasPresent must surface LastBandMemoFallback() into FallbackCatalog");
+			struct MemoGpuGuard
+			{
+				Vpv::Skeleton::OwnerGpuDevice ownerDev;
+				VpSkeleton::SkeletonMemo memo;
+				explicit MemoGpuGuard(pl_gpu g) : ownerDev(g) {}
+				~MemoGpuGuard()
+				{
+					memo.ReleaseGpuSpots();
+					ownerDev.Release();
+				}
+				MemoGpuGuard(const MemoGpuGuard&) = delete;
+				MemoGpuGuard& operator=(const MemoGpuGuard&) = delete;
+			};
 
-			const std::string helpers = readSrc("src\\VP-V\\modules\\motion\\consumers\\MotionHostHelpers.cpp");
-			Assert::IsTrue(helpers.find("vectorEngine.SkeletonMemoFor(dejudderExtras.vpPhaseSeqA)") != std::string::npos,
-				L"POD1-H1: RunVpPhaseInterpolationHost must acquire SkeletonMemo");
-			Assert::IsTrue(helpers.find("memo.get(), dejudderExtras.vpPhaseSeqA, dejudderExtras.vpPhaseSeqB") != std::string::npos,
-				L"POD1-H1: RunVpPhaseInterpolationHost must pass memo, seqA, seqB to FrameInterpolator::Run");
-			Assert::IsTrue(helpers.find("frameInterpolator->LastBandMemoFallback()") != std::string::npos,
-				L"POD1-H1: RunVpPhaseInterpolationHost must surface LastBandMemoFallback() into FallbackCatalog");
+			// 1. POD1-H1: Live Vpv::MotionHost::RunVpPhaseInterpolationHost runtime test with VectorEngine,
+			// SkeletonMemo via ExtensionHub IExternalDemand, and FallbackStatus::Registry (happy path + negative controls).
+			{
+				struct HubScope
+				{
+					const void* host = nullptr;
+					explicit HubScope(const void* h) : host(h)
+					{
+						Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+					}
+					~HubScope()
+					{
+						if (host)
+						{
+							RendererExtension::LifecycleFacts lf;
+							lf.host = host;
+							lf.kind = RendererExtension::Lifecycle::Shutdown;
+							Vpv::Hub::ExtensionHub::Instance().OnLifecycle(lf);
+						}
+						Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+					}
+					HubScope(const HubScope&) = delete;
+					HubScope& operator=(const HubScope&) = delete;
+				};
 
-			// 2. POD1-M6: zero hardcoded 16.0 grid division/multiplication in FrameInterpolator.cpp shaders.
-			const std::string interp = readSrc("src\\VP-V\\modules\\motion\\consumers\\FrameInterpolator.cpp");
-			Assert::IsTrue(interp.find("/ 16.0") == std::string::npos && interp.find("* 16.0") == std::string::npos,
-				L"POD1-M6: FrameInterpolator.cpp must derive field_pitch/occ_pitch instead of hardcoding 16.0");
-			Assert::IsTrue(interp.find("field_pitch") != std::string::npos && interp.find("occ_pitch") != std::string::npos,
-				L"POD1-M6: FrameInterpolator.cpp must pass derived field_pitch and occ_pitch uniforms");
+				struct FakeDemandModule : Vpv::Hub::ISkeletonModule, Vpv::Skeleton::IExternalDemand
+				{
+					const void* expectedHost = nullptr;
+					std::shared_ptr<VpSkeleton::SkeletonMemo> sharedMemo;
+					bool serveMemo = false;
 
-			// 3. MED-3: MotionHostHelpers::RenderedWarpSettings derives from referenceHeight (no hardcoded 2160.0f).
-			Assert::IsTrue(helpers.find("2160.0f") == std::string::npos,
-				L"MED-3: MotionHostHelpers.cpp must not hardcode 2160.0f");
-			Assert::IsTrue(helpers.find("referenceHeight") != std::string::npos,
-				L"MED-3: MotionHostHelpers.cpp must derive holdFeatherPx scaling from referenceHeight");
+					const char* Name() const override { return "test.interpolator.external_demand"; }
+					void* Query(const char* id) override
+					{
+						return (id && std::strcmp(id, Vpv::Skeleton::kExternalDemandQueryId) == 0)
+							? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+					}
+					void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+						const std::vector<VpSkeleton::ProductId>&) override {}
+					void ClearExternalDemand(const void*, const void*) override {}
+					Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+					{
+						if (!serveMemo || h != expectedHost || !sharedMemo)
+							return Vpv::Skeleton::FrameMemo();
+						Vpv::Skeleton::FrameMemo fm;
+						fm.memo = sharedMemo;
+						fm.host = h;
+						fm.seq = seq;
+						return fm;
+					}
+				};
 
-			// 4. FallbackCatalog decision contract + negative control.
-			const FallbackCatalog::Decision engaged = FallbackCatalog::ProductFallback("product.interpolator", "kBandMemo unavailable");
-			const FallbackCatalog::Decision released = FallbackCatalog::Released("product.interpolator");
-			Assert::IsTrue(engaged.engaged && engaged.id == "product.interpolator" && engaged.reason.find("kBandMemo unavailable") != std::string::npos);
-			Assert::IsFalse(released.engaged, L"negative control: empty LastBandMemoFallback releases product.interpolator cleanly");
+				int fakeHost = 0;
+				HubScope hubScope(&fakeHost);
+
+				const int width = 256, height = 128;
+				const int hw = (width + 1) / 2, hh = (height + 1) / 2;
+				const double vx = 3.5, vy = 1.5;
+				const GrainFrames gf = MakeGrainFrames(width, height, 2, vx, vy, 2.0, false, 137u);
+				DejudderGpuPlanes planesA, planesB;
+				UploadDejudderFrame(gpu, gf.frames[0], planesA);
+				UploadDejudderFrame(gpu, gf.frames[1], planesB);
+
+				auto uploadHalfR32F = [&](const std::vector<uint16_t>& fullLuma) {
+					std::vector<float> half(static_cast<size_t>(hw) * hh, 0.0f);
+					for (int qy = 0; qy < hh; ++qy)
+						for (int qx = 0; qx < hw; ++qx)
+						{
+							const int x0 = (std::min)(2 * qx, width - 1), x1 = (std::min)(2 * qx + 1, width - 1);
+							const int y0 = (std::min)(2 * qy, height - 1), y1 = (std::min)(2 * qy + 1, height - 1);
+							const float a = static_cast<float>(fullLuma[static_cast<size_t>(y0) * width + x0]) / 65535.0f;
+							const float b = static_cast<float>(fullLuma[static_cast<size_t>(y0) * width + x1]) / 65535.0f;
+							const float c = static_cast<float>(fullLuma[static_cast<size_t>(y1) * width + x0]) / 65535.0f;
+							const float d = static_cast<float>(fullLuma[static_cast<size_t>(y1) * width + x1]) / 65535.0f;
+							half[static_cast<size_t>(qy) * hw + qx] = 0.25f * (a + b + c + d);
+						}
+					pl_tex_params p{};
+					p.w = hw; p.h = hh; p.format = pl_find_named_fmt(gpu, "r32f"); p.sampleable = true; p.initial_data = half.data();
+					return pl_tex_create(gpu, &p);
+				};
+				TexGuard halfA(gpu, uploadHalfR32F(gf.frames[0].luma));
+				TexGuard halfB(gpu, uploadHalfR32F(gf.frames[1].luma));
+				Assert::IsTrue(halfA.tex && halfB.tex, L"half-res P1 textures created");
+
+				InterpolatorField field;
+				MakeInterpolatorField(gpu, width, height, 1.0f,
+					[vx, vy](int, int) { return std::array<float, 4>{ static_cast<float>(vx), static_cast<float>(vy), 1.0f, 0.0f }; }, field);
+
+				MemoGpuGuard gpuMemo(gpu);
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memoAlias(&gpuMemo.memo, [](VpSkeleton::SkeletonMemo*) {});
+				gpuMemo.memo.SetHost(&fakeHost);
+				gpuMemo.memo.SetRenderThread(std::this_thread::get_id());
+				gpuMemo.memo.SetGpuDispatcherPresent(true);
+				gpuMemo.memo.SetGpuBudget(true, uint64_t(1) << 28);
+				gpuMemo.memo.SetGpuDevice(&gpuMemo.ownerDev);
+
+				const uint64_t seqA = 300u, seqB = 301u, seqPartialA = 302u, seqDeclinedB = 303u;
+				pl_tex halfAPtr = halfA.tex, halfBPtr = halfB.tex;
+				VpSkeleton::OwnerFill p1Fill;
+				p1Fill.view = true;
+				p1Fill.frameScoped = true;
+				p1Fill.fill = [halfAPtr, halfBPtr, hw, hh, seqA, seqB, seqPartialA](
+					const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					pl_tex chosen = (req.seq == seqA || req.seq == seqPartialA)
+						? halfAPtr
+						: (req.seq == seqB ? halfBPtr : nullptr);
+					if (!chosen)
+						return false;
+					out.gpu.resource = const_cast<void*>(static_cast<const void*>(chosen));
+					out.gpu.width = static_cast<uint32_t>(hw);
+					out.gpu.height = static_cast<uint32_t>(hh);
+					out.gpu.bytes = 0;
+					return true;
+				};
+				Assert::IsTrue(gpuMemo.memo.RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP1HalfLuma), std::move(p1Fill)) == Reg::Registered);
+
+				const std::shared_ptr<GB::Counters> counters = std::make_shared<GB::Counters>();
+				const uint64_t reserve = GB::BandMemoReserveBytes(VpSkeleton::Dims{ static_cast<uint32_t>(width), static_cast<uint32_t>(height) });
+				Assert::IsTrue(gpuMemo.memo.RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Gpu,
+					GB::kBandMemoUnit, GB::MakeBandMemoOwnerFill(reserve, counters)) == Reg::Registered);
+
+				auto demandPtr = std::unique_ptr<FakeDemandModule>(new FakeDemandModule());
+				FakeDemandModule* demand = demandPtr.get();
+				demand->expectedHost = &fakeHost;
+				demand->sharedMemo = memoAlias;
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(demandPtr));
+
+				VpMotion::VectorEngine vectorEngine(&fakeHost);
+				VpvRenderer::Fields activeSettings;
+				activeSettings.interpolationGrain = InterpolationPolicy::Grain::Preserve;
+				activeSettings.interpolationFallback = InterpolationPolicy::Fallback::Hold;
+
+				Vpv::Dejudder::ExtrasState extras;
+				extras.vpPhaseSeqA = seqA;
+				extras.vpPhaseSeqB = seqB;
+
+				FallbackStatus::Registry fbRegistry;
+				auto syncFb = [&](const FallbackCatalog::Decision& d) {
+					if (d.engaged)
+						fbRegistry.Engage(d.id, d.reason);
+					else
+						fbRegistry.Release(d.id);
+				};
+
+				// (a) Same-input negative control: SkeletonMemo absent (serveMemo = false) -> LastBandMemoFallback()
+				// surfaces product.interpolator engaged in FallbackStatus::Registry.
+				demand->serveMemo = false;
+				std::unique_ptr<Interpolator::FrameInterpolator> hostInterp(
+					new Interpolator::FrameInterpolator(fixture.Log(), gpu, true));
+				Dejudder::Planes outFallback{};
+				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(hostInterp, fixture.Log(), gpu, activeSettings,
+					planesA.planes, planesB.planes, InterpolatorMotion(field), 0.5f, outFallback, vectorEngine, extras, 1000u, syncFb),
+					InterpolatorError(*hostInterp, log).c_str());
+				const std::vector<uint16_t> fbLuma = DownloadPlane(gpu, outFallback.luma);
+				Assert::AreEqual(0ull, hostInterp->BandMemoHits(), L"negative control: absent memo has 0 kBandMemo hits");
+				Assert::AreEqual(2ull, hostInterp->BandMemoFallbacks(), L"negative control: absent memo falls back on seqA + seqB luma");
+				Assert::IsTrue(fbRegistry.Engaged("product.interpolator"),
+					L"negative control: absent memo engages product.interpolator in FallbackStatus::Registry");
+
+				// (b) Happy path on exact same frame pair + full YCbCr planes: SkeletonMemo active -> kBandMemo acquired
+				// for seqA & seqB, chroma uses PrepareFallbackLow without clobbering luma status, and product.interpolator releases.
+				demand->serveMemo = true;
+				Dejudder::Planes outMemo{};
+				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(hostInterp, fixture.Log(), gpu, activeSettings,
+					planesA.planes, planesB.planes, InterpolatorMotion(field), 0.5f, outMemo, vectorEngine, extras, 1016u, syncFb),
+					InterpolatorError(*hostInterp, log).c_str());
+				const std::vector<uint16_t> memoLuma = DownloadPlane(gpu, outMemo.luma);
+				Assert::AreEqual(2ull, hostInterp->BandMemoHits(), L"live RunVpPhaseInterpolationHost hits kBandMemo for seqA & seqB");
+				Assert::AreEqual(uint64_t(2), counters->fills.load(), L"kBandMemo owner fill executed twice (seqA + seqB)");
+				Assert::IsTrue(hostInterp->LastBandMemoFallback().empty(), L"chroma plane must not clobber luma BandMemo status");
+				Assert::IsFalse(fbRegistry.Engaged("product.interpolator"),
+					L"happy path: live kBandMemo releases product.interpolator in FallbackStatus::Registry");
+				Assert::IsFalse(fbRegistry.Engaged("motion.consumers"), L"no consumer failure engaged on successful interpolation");
+				Assert::IsTrue(memoLuma == fbLuma, L"kBandMemo output is bit-exact with private fallback output");
+
+				// (c) Partial-pair declined kBandMemo owner fill on next pair (seq 302 hits kBandMemo, seq 303 declines P1 -> kBandMemo)
+				// re-engages product.interpolator visibly with exact cause without seqA clobbering seqB's decline.
+				extras.vpPhaseSeqA = seqPartialA;
+				extras.vpPhaseSeqB = seqDeclinedB;
+				Dejudder::Planes outDeclined{};
+				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(hostInterp, fixture.Log(), gpu, activeSettings,
+					planesA.planes, planesB.planes, InterpolatorMotion(field), 0.5f, outDeclined, vectorEngine, extras, 1032u, syncFb));
+				Assert::AreEqual(3ull, hostInterp->BandMemoHits(), L"partial-pair decline still hits kBandMemo on seq 302");
+				Assert::AreEqual(3ull, hostInterp->BandMemoFallbacks(), L"partial-pair decline increments BandMemoFallbacks on seq 303");
+				Assert::IsTrue(fbRegistry.Engaged("product.interpolator"),
+					L"declined kBandMemo re-engages product.interpolator visibly");
+				Assert::IsTrue(fbRegistry.Heading().find("kBandMemo unavailable") != std::string::npos,
+					L"FallbackStatus heading carries exact kBandMemo decline reason");
+
+				// (d) S4 T-M1: Exercise the shared DejudderExtrasPresent raw-plane helper path
+				// (MemoForHost + RunFrameInterpolationWithMemo) on both live memo recovery and absent-memo fallback.
+				{
+					const Vpv::Skeleton::FrameMemo fmLive = Vpv::Skeleton::MemoForHost(&fakeHost, seqA);
+					Assert::IsTrue(fmLive.memo != nullptr, L"MemoForHost resolves registered FakeDemandModule memo");
+					Dejudder::Planes outExtrasLive{};
+					Assert::IsTrue(Vpv::MotionHost::RunFrameInterpolationWithMemo(*hostInterp, planesA.planes, planesB.planes,
+						InterpolatorMotion(field), 0.5f, activeSettings.interpolationFallback, outExtrasLive,
+						fmLive.memo.get(), seqA, seqB, syncFb), InterpolatorError(*hostInterp, log).c_str());
+					Assert::AreEqual(5ull, hostInterp->BandMemoHits(), L"DejudderExtrasPresent shared helper hits kBandMemo for seqA & seqB");
+					Assert::IsFalse(fbRegistry.Engaged("product.interpolator"),
+						L"DejudderExtrasPresent shared helper releases product.interpolator when kBandMemo succeeds");
+
+					demand->serveMemo = false;
+					const Vpv::Skeleton::FrameMemo fmAbsent = Vpv::Skeleton::MemoForHost(&fakeHost, seqA);
+					Assert::IsTrue(fmAbsent.memo == nullptr, L"absent memo control returns null FrameMemo");
+					Dejudder::Planes outExtrasFallback{};
+					Assert::IsTrue(Vpv::MotionHost::RunFrameInterpolationWithMemo(*hostInterp, planesA.planes, planesB.planes,
+						InterpolatorMotion(field), 0.5f, activeSettings.interpolationFallback, outExtrasFallback,
+						fmAbsent.memo.get(), seqA, seqB, syncFb), InterpolatorError(*hostInterp, log).c_str());
+					Assert::IsTrue(fbRegistry.Engaged("product.interpolator"),
+						L"DejudderExtrasPresent shared helper engages product.interpolator when MemoForHost is empty");
+				}
+			}
+
+			// 2. POD1-M6: Real WARP GPU FrameInterpolator::Run with non-16px block & occlusion pitches
+			// (32x32 field pitch = 8x4 texels, 8x8 occlusion pitch = 32x16 texels) on a sharp moving edge + disocclusion.
+			{
+				const int width = 256, height = 128;
+				const int movePx = 16;
+				// Frame A: background 10000 everywhere, foreground bright slab 50000 in x = [128, 192).
+				// Frame B: foreground slab shifted +16 px to x = [144, 208); newly uncovered background 35000 in x = [96, 128).
+				const DejudderFrame a = MakeDejudderFrame(width, height,
+					[](int x, int) -> uint16_t { return (x >= 128 && x < 192) ? 50000u : 10000u; },
+					[](int, int, int) -> uint16_t { return 32768u; });
+				const DejudderFrame b = MakeDejudderFrame(width, height,
+					[movePx](int x, int) -> uint16_t {
+						if (x >= 128 + movePx && x < 192 + movePx) return 50000u;
+						if (x >= 96 && x < 128) return 35000u;
+						return 10000u;
+					},
+					[](int, int, int) -> uint16_t { return 32768u; });
+				DejudderGpuPlanes planesA, planesB;
+				UploadDejudderFrame(gpu, a, planesA);
+				UploadDejudderFrame(gpu, b, planesB);
+
+				// Field on 32x32 px pitch (8x4 texels):
+				//   bx = 0..2 (x = 0..95): trusted still (0, 0)
+				//   bx = 3    (x = 96..127): untrusted disoccluded strip; neighbour bx = 4 (x = 128..159) moves +16 px right (away)
+				//   bx = 4..7 (x = 128..255): trusted (+16, 0)
+				const int fieldW = width / 32, fieldH = height / 32;   // 8 x 4 -> derived field_pitch = (32, 32)
+				std::vector<float> fieldData(static_cast<size_t>(fieldW) * fieldH * 4, 0.0f);
+				for (int fy = 0; fy < fieldH; ++fy)
+					for (int fx = 0; fx < fieldW; ++fx)
+					{
+						float* cell = &fieldData[(static_cast<size_t>(fy) * fieldW + fx) * 4];
+						cell[0] = (fx >= 4) ? static_cast<float>(movePx) : 0.0f;
+						cell[1] = 0.0f;
+						cell[2] = (fx == 3) ? 0.0f : 1.0f;
+						cell[3] = 0.0f;
+					}
+
+				// Occlusion B mask on 8x8 px pitch (32x16 texels):
+				//   ox = 12..15 (x = 96..127): 0.0 (new disoccluded content in B)
+				//   elsewhere: 1.0
+				const int occW = width / 8, occH = height / 8;   // 32 x 16 -> derived occ_pitch = (8, 8)
+				std::vector<float> occData(static_cast<size_t>(occW) * occH * 4, 1.0f);
+				for (int oy = 0; oy < occH; ++oy)
+					for (int ox = 12; ox <= 15; ++ox)
+						occData[(static_cast<size_t>(oy) * occW + ox) * 4] = 0.0f;
+
+				TexGuard field32(gpu, MakeFloatTexture(gpu, fieldW, fieldH, fieldData));
+				TexGuard trustTex(gpu, MakeFloatTexture(gpu, 1, 1, { 1.0f, 1.0f, 0.0f, 1.0f }));
+				TexGuard occ8(gpu, MakeFloatTexture(gpu, occW, occH, occData));
+
+				// Same-input negative control simulating hardcoded-16px indexing on the exact same 8x4 field & 32x16 occ_b:
+				// build 16x8 textures (pitch = 16 px) holding `texelFetch(field32, clamp(bx16, 0, 7))` and
+				// `texelFetch(occ8, clamp(bx16, 0, 31))` — the exact texels a hardcoded `/ 16.0` shader reads!
+				const int grid16W = width / 16, grid16H = height / 16;
+				std::vector<float> misField16(static_cast<size_t>(grid16W) * grid16H * 4, 0.0f);
+				std::vector<float> misOcc16(static_cast<size_t>(grid16W) * grid16H * 4, 1.0f);
+				for (int gy = 0; gy < grid16H; ++gy)
+					for (int gx = 0; gx < grid16W; ++gx)
+					{
+						const int clampedFx = (std::min)(gx, fieldW - 1);
+						const int clampedFy = (std::min)(gy, fieldH - 1);
+						std::copy_n(&fieldData[(static_cast<size_t>(clampedFy) * fieldW + clampedFx) * 4], 4,
+							&misField16[(static_cast<size_t>(gy) * grid16W + gx) * 4]);
+						misOcc16[(static_cast<size_t>(gy) * grid16W + gx) * 4] =
+							occData[(static_cast<size_t>(gy) * occW + gx) * 4];
+					}
+				TexGuard badField(gpu, MakeFloatTexture(gpu, grid16W, grid16H, misField16));
+				TexGuard badOcc(gpu, MakeFloatTexture(gpu, grid16W, grid16H, misOcc16));
+
+				Interpolator::Motion goodMotion{};
+				goodMotion.field = field32.tex;
+				goodMotion.frameTrust = trustTex.tex;
+				goodMotion.occlusionB = occ8.tex;
+				goodMotion.minTrustedShare = 0.25f;
+
+				Interpolator::Motion hardcoded16Motion{};
+				hardcoded16Motion.field = badField.tex;
+				hardcoded16Motion.frameTrust = trustTex.tex;
+				hardcoded16Motion.occlusionB = badOcc.tex;
+				hardcoded16Motion.minTrustedShare = 0.25f;
+
+				const float t = 0.25f;   // t * 16 = +4 px shift; Hold fallback without uncover would pick A (10000), uncover picks B (35000)
+				for (auto grainMode : { InterpolationPolicy::Grain::Blend, InterpolationPolicy::Grain::Preserve })
+				{
+					Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+					interp.SetGrain(grainMode);
+					Dejudder::Planes outGood{}, outBad{};
+					Assert::IsTrue(interp.Run(planesA.planes, planesB.planes, goodMotion, t,
+						InterpolationPolicy::Fallback::Hold, outGood), InterpolatorError(interp, log).c_str());
+					const std::vector<uint16_t> lumaGood = DownloadPlane(gpu, outGood.luma);
+
+					Assert::IsTrue(interp.Run(planesA.planes, planesB.planes, hardcoded16Motion, t,
+						InterpolationPolicy::Fallback::Hold, outBad), InterpolatorError(interp, log).c_str());
+					const std::vector<uint16_t> lumaBad = DownloadPlane(gpu, outBad.luma);
+
+					// Disoccluded zone x in [100, 124) (interior of bx=3 at 32px pitch, ox=12..15 at 8px pitch):
+					// derived pitch uncovers B (35000); hardcoded-16px reads bx=6..7 (+16 trusted) & ox=7..8 (1.0),
+					// warping with wb=0.25 from A[x-4]=10000 and B[x+12] (35000 on x in [100,115] -> 16250; 10000 on x in [116,124) -> 10000,
+					// plus half-res 18-px low-band tail in Grain::Preserve), failing to uncover B=35000 by > 18000 codes!
+					for (int y = 16; y < height - 16; ++y)
+					{
+						for (int x = 100; x < 124; ++x)
+						{
+							const size_t idx = static_cast<size_t>(y) * width + x;
+							Assert::IsTrue(std::abs(static_cast<int>(lumaGood[idx]) - 35000) <= 2,
+								L"non-16px derived pitch (32px field + 8px occ) must uncover B=35000 in disoccluded strip");
+							Assert::IsTrue(static_cast<int>(lumaBad[idx]) < 17000,
+								L"negative control: hardcoded-16px coordinate mapping fails to uncover B=35000 in disoccluded strip");
+							if (grainMode == InterpolationPolicy::Grain::Blend)
+							{
+								const int expectedBadBlend = (x <= 115) ? 16250 : 10000;
+								Assert::IsTrue(std::abs(static_cast<int>(lumaBad[idx]) - expectedBadBlend) <= 2,
+									L"negative control (Grain::Blend): hardcoded-16px yields mix(10000, B[x+12], 0.25)");
+							}
+						}
+						// Shifted foreground slab interior at t = 0.25 (+4 px):
+						// - Grain::Blend (Catmull-Rom radius 2 px): clean across x in [136, 192);
+						// - Grain::Preserve (half-res LowRadius(3.0) = 18 full-px Gaussian + 16x16 workgroup gain):
+						//   clean interior workgroup x in [160, 176) stays >= 20 px inside both A [128,192) and B [144,208) slabs.
+						const int slabX0 = (grainMode == InterpolationPolicy::Grain::Preserve) ? 160 : 136;
+						const int slabX1 = (grainMode == InterpolationPolicy::Grain::Preserve) ? 176 : 192;
+						for (int x = slabX0; x < slabX1; ++x)
+						{
+							const size_t idx = static_cast<size_t>(y) * width + x;
+							Assert::IsTrue(std::abs(static_cast<int>(lumaGood[idx]) - 50000) <= 2,
+								L"non-16px 32x32 field warps foreground slab to x + 4 cleanly");
+						}
+					}
+					// Across x in [116, 128), lb = x + 12 in [128, 140) lands in B=10000 so lumaBad stays ~10000 vs lumaGood=35000 (> 20000 diff).
+					int misWarpedStill = 0;
+					for (int x = 116; x < 128; ++x)
+					{
+						const size_t idx = static_cast<size_t>(height / 2) * width + x;
+						if (std::abs(static_cast<int>(lumaBad[idx]) - static_cast<int>(lumaGood[idx])) > 20000)
+							++misWarpedStill;
+					}
+					Assert::IsTrue(misWarpedStill == 12,
+						L"negative control: hardcoded-16px mapping diverges across every pixel of the disoccluded strip");
+				}
+			}
+
+			// 3. MED-3: Direct runtime verification of Vpv::MotionHost::RenderedWarpSettings holdFeatherPx scaling.
+			{
+				Dejudder::Settings ds1080 = DejudderTestSettings();
+				ds1080.holdFeatherPx = 6.0f;
+				ds1080.referenceHeight = 1080.0f;
+				Dejudder::MotionWarp warp1080(fixture.Log(), gpu, ds1080);
+				const Dejudder::Settings out2160From1080 = Vpv::MotionHost::RenderedWarpSettings(warp1080, 2160);
+				Assert::AreEqual(12.0f, out2160From1080.holdFeatherPx, 1e-5f,
+					L"MED-3: referenceHeight=1080 at outputHeight=2160 scales holdFeatherPx by 2160/1080 = 2.0x");
+				const Dejudder::Settings out1440From1080 = Vpv::MotionHost::RenderedWarpSettings(warp1080, 1440);
+				Assert::AreEqual(8.0f, out1440From1080.holdFeatherPx, 1e-5f,
+					L"MED-3: referenceHeight=1080 at outputHeight=1440 scales holdFeatherPx by 1440/1080 = 4/3");
+
+				Dejudder::Settings ds2160 = ds1080;
+				ds2160.referenceHeight = 2160.0f;
+				Dejudder::MotionWarp warp2160(fixture.Log(), gpu, ds2160);
+				const Dejudder::Settings out2160From2160 = Vpv::MotionHost::RenderedWarpSettings(warp2160, 2160);
+				Assert::AreEqual(6.0f, out2160From2160.holdFeatherPx, 1e-5f,
+					L"MED-3: referenceHeight=2160 at outputHeight=2160 keeps holdFeatherPx 1.0x");
+				Assert::AreNotEqual(out2160From1080.holdFeatherPx, out2160From2160.holdFeatherPx,
+					L"negative control: hardcoded 2160.0f would collapse referenceHeight=1080 onto 1.0x");
+
+				const Dejudder::Settings outZeroH = Vpv::MotionHost::RenderedWarpSettings(warp1080, 0);
+				Assert::AreEqual(6.0f, outZeroH.holdFeatherPx, 1e-5f,
+					L"outputHeight=0 guard preserves unscaled holdFeatherPx");
+			}
+
+			AssertCleanLibplaceboLog(log);
 		}
 	};
 }

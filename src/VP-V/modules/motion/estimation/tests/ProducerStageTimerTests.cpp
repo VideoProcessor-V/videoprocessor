@@ -23,13 +23,23 @@ namespace VideoProcessorTest
 	public:
 		TEST_METHOD(StageTimersRecordPerPairThroughTestEngineSeam)
 		{
-			MotionAhead::Producer producer;
+			struct ProducerStopGuard
+			{
+				MotionAhead::Producer& p;
+				explicit ProducerStopGuard(MotionAhead::Producer& prod) : p(prod) {}
+				~ProducerStopGuard() { p.Stop(); }
+				ProducerStopGuard(const ProducerStopGuard&) = delete;
+				ProducerStopGuard& operator=(const ProducerStopGuard&) = delete;
+			};
+
 			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
 			seam->job = [](uint64_t seq, uint64_t) {
 				if (seq == 2)
 					std::this_thread::sleep_for(std::chrono::milliseconds(15));
 				return true;
 			};
+			MotionAhead::Producer producer;
+			ProducerStopGuard stopGuard(producer);
 			Assert::IsTrue(producer.StartForTest(seam));
 			AnalysisLumaSource empty;
 			producer.Submit(1, 1, empty);
@@ -59,7 +69,27 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(QueueWaitReflectsWaitingBehindBusyJob)
 		{
-			MotionAhead::Producer producer;
+			struct ProducerAndGateGuard
+			{
+				MotionAhead::Producer& p;
+				std::mutex& m;
+				std::condition_variable& cv;
+				bool& release;
+				ProducerAndGateGuard(MotionAhead::Producer& prod, std::mutex& mtx, std::condition_variable& cond, bool& rel)
+					: p(prod), m(mtx), cv(cond), release(rel) {}
+				~ProducerAndGateGuard()
+				{
+					{
+						std::lock_guard<std::mutex> lock(m);
+						release = true;
+					}
+					cv.notify_all();
+					p.Stop();
+				}
+				ProducerAndGateGuard(const ProducerAndGateGuard&) = delete;
+				ProducerAndGateGuard& operator=(const ProducerAndGateGuard&) = delete;
+			};
+
 			std::mutex m;
 			std::condition_variable cv;
 			bool inSecond = false;
@@ -75,6 +105,8 @@ namespace VideoProcessorTest
 				}
 				return true;
 			};
+			MotionAhead::Producer producer;
+			ProducerAndGateGuard guard(producer, m, cv, releaseSecond);
 			Assert::IsTrue(producer.StartForTest(seam));
 			AnalysisLumaSource empty;
 			producer.Submit(1, 1, empty);

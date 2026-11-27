@@ -856,5 +856,339 @@ namespace Tests
 			session.Reset();
 			Assert::IsTrue(session.Unpacker(nullptr, nullptr).Error().empty(), L"a new unpack object after the reset");
 		}
+
+		// H2 (W23-DV-H1): TrimAuthoredTargetNits() returns the trim's authored target peak (~100 nits for L2 pq=2081)
+		// rather than the 48-nit cinema display peak (TrimsTargetNits() == 48.0), so AppearanceStage::ReferenceWhite
+		// uses the authored 100-nit mastering reference instead of mis-treating the trim as 48-nit reference white.
+		TEST_METHOD(TrimAuthoredTargetNitsPreservesMasteringTrimTargetOnCinemaDisplay)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+			const DolbyVisionTunnelFrameMetadata dm = TrimmedDm();   // L2 targetMaxPq = 2081 (~100 nits)
+			const DvTrimSelection::Selection sel48 = DvTrimSelection::Select(dm, 48.0);
+			Assert::IsTrue(sel48.apply);
+			Assert::AreEqual(DvMath::NitsFromPq(2081.0 / 4095.0), sel48.targetMaxNits, 1e-9);
+			Assert::IsTrue(sel48.targetMaxNits > 99.0 && sel48.targetMaxNits < 101.0);
+
+			Run run;
+			pl_color_map_params params = pl_color_map_default_params;
+			std::vector<const pl_hook*> hooks;
+			run.Frame(stage, Picture(true), Target(PL_COLOR_TRC_PQ, 48.0f), &dm, params, hooks);
+
+			Assert::IsTrue(stage.TrimsWillRun());
+			Assert::AreEqual(48.0, stage.TrimsTargetNits(), 1e-6, L"TrimsTargetNits reports the 48-nit cinema display peak");
+			Assert::AreEqual(sel48.targetMaxNits, stage.TrimAuthoredTargetNits(), 1e-9,
+				L"W23-DV-H1: TrimAuthoredTargetNits must report the trim's ~100-nit authored target, not 48 nits");
+
+			// Feed AppearanceStage::ReferenceWhite with TrimAuthoredTargetNits vs the wrong TrimsTargetNits negative control:
+			AppearanceStage::Inputs apIn;
+			apIn.sourceSdr = false;
+			apIn.sdrTargetNits = 203.0;
+			apIn.trimApplied = stage.TrimsWillRun();
+			apIn.trimTargetNits = stage.TrimAuthoredTargetNits();
+			Assert::AreEqual(sel48.targetMaxNits, AppearanceStage::ReferenceWhite(apIn), 1e-9,
+				L"CAM16 ReferenceWhite must follow the ~100-nit authored trim target");
+
+			AppearanceStage::Inputs wrongIn = apIn;
+			wrongIn.trimTargetNits = stage.TrimsTargetNits();
+			Assert::AreEqual(48.0, AppearanceStage::ReferenceWhite(wrongIn), 1e-9,
+				L"negative control: feeding TrimsTargetNits() wrongly collapses CAM16 ReferenceWhite to 48 nits");
+
+			// Missing trims shader or non-DV frame resets TrimAuthoredTargetNits to 0.0.
+			DvHostStage noShaderStage(NoShaders(), reg.Engage(), reg.Release());
+			run.Frame(noShaderStage, Picture(true), Target(PL_COLOR_TRC_PQ, 48.0f), &dm, params, hooks);
+			Assert::AreEqual(0.0, noShaderStage.TrimAuthoredTargetNits(), 0.0,
+				L"missing trims shader must report TrimAuthoredTargetNits == 0.0");
+			run.Frame(stage, Picture(false), Target(PL_COLOR_TRC_PQ, 48.0f), &dm, params, hooks);
+			Assert::AreEqual(0.0, stage.TrimAuthoredTargetNits(), 0.0,
+				L"non-DV picture must reset TrimAuthoredTargetNits to 0.0");
+		}
+
+		// H2 (W23-REG-H2): SyncProjectionEpoch(epoch) clears m_toneSwitch and m_mapSwitch override latches
+		// when ConfigureRenderParams re-applies live user settings (even if the new user value equals the
+		// previous DV override), whereas leaving epoch unchanged (negative control) clobbers the user change.
+		TEST_METHOD(SyncProjectionEpochAdoptsLiveUserToneMappingReapplyWithoutStaleClobber)
+		{
+			using namespace DvHost;
+			DolbyVisionTunnelFrameMetadata dm = TrimmedDm();
+			pl_frame dvImage = Picture(true);
+			dvImage.color.hdr.min_luma = 0.005f;
+			dvImage.color.hdr.max_luma = 4000.0f;
+			dvImage.color.hdr.max_pq_y = static_cast<float>(DvMath::PqFromNits(4000.0));
+			dvImage.color.hdr.avg_pq_y = static_cast<float>(DvMath::PqFromNits(150.0));
+			const pl_frame target = Target(PL_COLOR_TRC_PQ, 300.0f);
+
+			SourceIdentity::ClassicalQuality cleanCq;
+			cleanCq.reading = true;
+			cleanCq.bitrateQuality = 0.99;   // clean source -> DmCurve sets contrast_recovery = 0.0f
+			const SourceIdentity::QualityView cleanView = SourceIdentity::View(nullptr, cleanCq, false, 0);
+
+			auto runWithEpoch = [&](bool bumpEpochOnLiveReapply, pl_color_map_params& outParams, int& outAppliedDvLut)
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				pl_color_map_params params = pl_color_map_default_params;
+				params.tone_mapping_function = &pl_tone_map_spline;
+				params.lut_size = 128;   // below DmCurve::Candidates() ladder (256..4096) so appliedDvLut != 128 always
+				params.contrast_recovery = 0.45f;
+
+				stage.SyncProjectionEpoch(1);
+				CustomHookChain::TemplateValues templates;
+				bool trimsWanted = false;
+				DvHostStage::ParameterList trimsParams;
+				VideoState state;
+				const std::string dolbyMode = "dolby_style", libplaceboMode = "libplacebo", curve = "mobius", folder;
+				stage.PrepareToneAndTrims({ dolbyMode, true, curve, folder, true, dvImage, target, &dm, 2.4, state, nullptr, 1, true, &cleanView },
+					params, templates, trimsWanted, trimsParams);
+				stage.FinishTrims(1);
+				Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function());
+				Assert::AreEqual(0.0f, params.contrast_recovery, 1e-6f, L"Dolby-style clean source overrides recovery to 0.0f");
+				const int appliedDvLut = params.lut_size;
+				Assert::IsTrue(appliedDvLut >= 256, L"DmCurve::ChooseLutSize must select a candidate >= 256 (!= initial 128)");
+				outAppliedDvLut = appliedDvLut;
+
+				// Live user settings re-apply: user chooses mobius, lut_size == appliedDvLut, contrast_recovery == 0.0f
+				// (deliberately matching m_appliedLut / m_appliedRecovery to expose stale-latch clobbering) and switches
+				// dv_tone_mapping to "libplacebo".
+				params = pl_color_map_default_params;
+				params.tone_mapping_function = &pl_tone_map_mobius;
+				params.lut_size = appliedDvLut;
+				params.contrast_recovery = 0.0f;
+				stage.SyncProjectionEpoch(bumpEpochOnLiveReapply ? 2 : 1);
+
+				stage.PrepareToneAndTrims({ libplaceboMode, true, curve, folder, true, dvImage, target, &dm, 2.4, state, nullptr, 2, true, &cleanView },
+					params, templates, trimsWanted, trimsParams);
+				stage.FinishTrims(1);
+				outParams = params;
+			};
+
+			// Mandatory in-test negative control: un-bumped epoch (1 -> 1) clobbers user's new 0.0f / appliedDvLut back to old 0.45f / 128!
+			pl_color_map_params unbumpedParams = pl_color_map_default_params;
+			int unbumpedAppliedLut = 0;
+			runWithEpoch(false, unbumpedParams, unbumpedAppliedLut);
+			Assert::AreEqual(0.45f, unbumpedParams.contrast_recovery, 1e-6f,
+				L"negative control: un-bumped epoch clobbers new user contrast_recovery=0.0f back to stale 0.45f");
+			Assert::AreEqual(128, unbumpedParams.lut_size,
+				L"negative control: un-bumped epoch clobbers new user lut_size back to stale 128");
+
+			// Protected path: bumped epoch (1 -> 2) preserves user's new mobius curve, appliedDvLut, and contrast_recovery=0.0f.
+			pl_color_map_params bumpedParams = pl_color_map_default_params;
+			int bumpedAppliedLut = 0;
+			runWithEpoch(true, bumpedParams, bumpedAppliedLut);
+			Assert::AreNotEqual(128, bumpedAppliedLut);
+			Assert::IsTrue(bumpedParams.tone_mapping_function == &pl_tone_map_mobius);
+			Assert::AreEqual(0.0f, bumpedParams.contrast_recovery, 1e-6f,
+				L"W23-REG-H2: SyncProjectionEpoch bump must preserve user's new contrast_recovery=0.0f");
+			Assert::AreEqual(bumpedAppliedLut, bumpedParams.lut_size,
+				L"W23-REG-H2: SyncProjectionEpoch bump must preserve user's new lut_size == appliedDvLut");
+		}
+
+		// H2: DvHostStage::PrepareDmPreDeband and FinishDmPreDeband surface missing-shader and missing-input
+		// fallbacks under "DV deband" (Rule 4) and release cleanly when active, off, or on Original pathway.
+		TEST_METHOD(DmPreDebandHostWrapperEngagesAndReleasesFallbackCatalogEntry)
+		{
+			using namespace DvHost;
+			CustomHookChain::TemplateValues templates;
+			templates.outputWidth = 1920;
+			templates.outputHeight = 1080;
+
+			DmPreDeband::Inputs activeIn;
+			activeIn.mode = "auto";
+			activeIn.dolbyVisionPicture = true;
+			activeIn.slotRuns = true;
+			activeIn.originalPathway = false;
+			activeIn.tapAvailable = true;
+			activeIn.qualityAvailable = true;
+			activeIn.effectiveBits = 8.0;
+			activeIn.bitrateQuality = 0.35;
+
+			// 1. Missing shader (NoShaders -> collected == 0 while decision.active == true): engages "DV deband".
+			{
+				Registry reg;
+				DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+				const DmPreDeband::Decision& d = stage.PrepareDmPreDeband(activeIn, templates);
+				Assert::IsTrue(d.active);
+				std::vector<const pl_hook*> hooks;
+				stage.DmPreDebandHook().Collect(false, hooks);
+				Assert::AreEqual<size_t>(0, hooks.size());
+				stage.FinishDmPreDeband(hooks.size());
+				Assert::IsTrue(reg.Has("DV deband"), L"missing vp_dm_pre_deband.glsl must engage 'DV deband'");
+				Assert::AreEqual(std::string("shaders\\vp_dm_pre_deband.glsl did not load"), reg.engaged["DV deband"]);
+				Assert::AreEqual(std::string("DV deband: off (shaders\\vp_dm_pre_deband.glsl did not load)"), stage.DmPreDebandStatus());
+			}
+
+			// 2. Loaded shader (DummyShaders -> collected == 1): releases "DV deband", then missing tap engages it,
+			//    and Original pathway / mode="off" releases it without engaging any fallback.
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+
+				DmPreDeband::Inputs noTap = activeIn;
+				noTap.tapAvailable = false;
+				stage.PrepareDmPreDeband(noTap, templates);
+				stage.FinishDmPreDeband(0);
+				Assert::IsTrue(reg.Has("DV deband"), L"absent tap must engage 'DV deband'");
+
+				const DmPreDeband::Decision& dOk = stage.PrepareDmPreDeband(activeIn, templates);
+				Assert::IsTrue(dOk.active);
+				std::vector<const pl_hook*> hooks;
+				stage.DmPreDebandHook().Collect(false, hooks);
+				Assert::AreEqual<size_t>(1, hooks.size(), L"DummyShaders must collect 1 dm_pre hook");
+				stage.FinishDmPreDeband(hooks.size());
+				Assert::IsFalse(reg.Has("DV deband"), L"healthy collected dm_pre hook must release 'DV deband'");
+				Assert::AreEqual(dOk.status, stage.DmPreDebandStatus());
+
+				// Re-engage via absent P14 quality, then prove Original pathway releases cleanly:
+				DmPreDeband::Inputs noP14 = activeIn;
+				noP14.qualityAvailable = false;
+				stage.PrepareDmPreDeband(noP14, templates);
+				stage.FinishDmPreDeband(0);
+				Assert::IsTrue(reg.Has("DV deband"));
+
+				DmPreDeband::Inputs origIn = noP14;
+				origIn.originalPathway = true;
+				const DmPreDeband::Decision& dOrig = stage.PrepareDmPreDeband(origIn, templates);
+				Assert::IsFalse(dOrig.active);
+				Assert::IsFalse(dOrig.fallbackEngaged);
+				stage.FinishDmPreDeband(0);
+				Assert::IsFalse(reg.Has("DV deband"), L"Original pathway must release 'DV deband'");
+			}
+		}
+
+		// M5: Full DvHostStage frame lifecycle transition from active VP DV + appearance (with engaged fallbacks
+		// and overridden pl_color_map_params) into Original pathway (Original == Bill): zero hooks emitted,
+		// colorMapParams byte-restored to Bill's configured baseline, and all DV/appearance fallbacks released.
+		TEST_METHOD(OriginalPathwayRestoresExactBillParamsAndReleasesAllDvAndAppearanceFallbacks)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+			CustomHookChain::TemplateValues templates;
+			templates.outputWidth = 1920;
+			templates.outputHeight = 1080;
+
+			pl_color_map_params billBaseline = pl_color_map_default_params;
+			billBaseline.tone_mapping_function = &pl_tone_map_spline;
+			billBaseline.lut_size = 256;
+			billBaseline.contrast_recovery = 0.40f;
+			pl_color_map_params params = billBaseline;
+
+			DolbyVisionTunnelFrameMetadata dm = TrimmedDm();
+			dm.reusedPreviousDm = true;
+			dm.dmHoldPhase = static_cast<uint8_t>(DvMetadataHold::Phase::Held);
+			pl_frame dvImage = Picture(true);
+			dvImage.color.hdr.min_luma = 0.005f;
+			dvImage.color.hdr.max_luma = 4000.0f;
+			dvImage.color.hdr.max_pq_y = 0.0f;   // missing L1 -> engages "DV tone mapping scene values"
+			dvImage.color.hdr.avg_pq_y = 0.0f;
+			const pl_frame target = Target(PL_COLOR_TRC_PQ, 300.0f);
+
+			SourceIdentity::ClassicalQuality cq;
+			cq.reading = true;
+			cq.bitrateQuality = 0.25;
+			const SourceIdentity::QualityView classicalFallbackView = SourceIdentity::View(nullptr, cq, /*consensusOn=*/true, 0);
+
+			// Frame 1 (active VP pathway with fallbacks across tunnel, container, cal-LUT, dm_pre, dm_curve, trims, appearance):
+			stage.OnTunnelState(true, &dm);
+			(void)stage.SyncContainer(true, "R12B", "auto");
+			stage.SyncCalibrationLut("auto", "vp", true);
+
+			DmPreDeband::Inputs preIn;
+			preIn.mode = "auto";
+			preIn.dolbyVisionPicture = true;
+			preIn.slotRuns = true;
+			preIn.originalPathway = false;
+			preIn.tapAvailable = false;   // engages "DV deband"
+			preIn.qualityAvailable = true;
+			stage.PrepareDmPreDeband(preIn, templates);
+			stage.FinishDmPreDeband(0);
+
+			OutputSegments::ColourFrame vpFrame;
+			std::vector<const pl_hook*> userHooks;
+			vpFrame.userPreOutput = &userHooks;
+			VideoState state;
+			const std::string dolbyMode = "dolby_style", origMode = "original", curve = "spline", folder;
+			stage.PrepareToneAndTrims({ dolbyMode, true, curve, folder, true, dvImage, target, &dm, 2.4, state, nullptr, 1, true, &classicalFallbackView },
+				params, templates, vpFrame.dvTrims, vpFrame.dv);
+
+			AppearanceStage::Inputs apIn;
+			apIn.on = true;
+			apIn.screenWhiteNits = 48.0;
+			apIn.l11ReferenceMode = true;   // engages "appearance: L11 reference mode"
+			const AppearanceStage::Decision& apDec = stage.PrepareAppearance(apIn, templates, 1);
+			vpFrame.appearance = apDec.active;
+			vpFrame.appearanceParams = apDec.parameters;
+			vpFrame.appearanceChain = &stage.AppearanceHook();
+
+			CustomHookChain::Chain tone(NoShaders()), comp(NoShaders());
+			LedDrive::MeasurementHook measure;
+			CalibrationLutStage::Hook lut;
+			OutputSegments::OutputColourSegment s2(tone, stage.TrimsHook(), measure, comp, lut);
+			PipelineSlots::Registry slots;
+			std::vector<const pl_hook*> vpHooks;
+			const OutputSegments::ColourCounts vpCounts = s2.Collect(vpFrame, slots, vpHooks, [](size_t, PipelineSlots::Id) {});
+			stage.FinishTrims(vpCounts.dvTrims);
+			stage.FinishAppearance(vpCounts.appearance);
+
+			// Precondition (in-test contrast): VP frame emitted trims + appearance hooks, overrode colorMapParams,
+			// and engaged fallbacks across DV and appearance.
+			Assert::AreEqual<size_t>(2, vpHooks.size(), L"active VP frame must emit trims + appearance hooks");
+			Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function());
+			Assert::IsTrue(reg.Has("DV metadata"));
+			Assert::IsTrue(reg.Has("DV display mapping: container"));
+			Assert::IsTrue(reg.Has("calibration LUT: display mapping"));
+			Assert::IsTrue(reg.Has("DV deband"));
+			Assert::IsTrue(reg.Has("DV tone mapping scene values"));
+			Assert::IsTrue(reg.Has("DV contrast recovery"));
+			Assert::IsTrue(reg.Has("appearance: L11 reference mode"));
+
+			// Frame 2: Switch to Original pathway (pipelineSlots.ApplyOriginalPathway() + Original settings).
+			slots.ApplyOriginalPathway();
+			Assert::IsFalse(slots.Runs(PipelineSlots::Id::ColourDmPre));
+			Assert::IsFalse(slots.Runs(PipelineSlots::Id::ColourDmCurve));
+			Assert::IsFalse(slots.Runs(PipelineSlots::Id::ColourDmTrims));
+			Assert::IsFalse(slots.Runs(PipelineSlots::Id::ColourAppearance));
+
+			// Original pathway clears tunnel/container/LUT/dm_pre/tone/trims/appearance overrides & fallbacks:
+			stage.OnTunnelState(false, nullptr);
+			Assert::IsFalse(stage.SyncContainer(true, "R12B", origMode), L"Original dv_display_mapping must return false");
+			stage.SyncCalibrationLut("auto", "libplacebo", true);
+
+			DmPreDeband::Inputs origPre = preIn;
+			origPre.originalPathway = true;
+			origPre.slotRuns = slots.Runs(PipelineSlots::Id::ColourDmPre);
+			stage.PrepareDmPreDeband(origPre, templates);
+			stage.FinishDmPreDeband(0);
+
+			OutputSegments::ColourFrame origFrame;
+			origFrame.userPreOutput = &userHooks;
+			stage.PrepareToneAndTrims({ origMode, false, curve, folder,
+				slots.Runs(PipelineSlots::Id::ColourDmCurve), dvImage, target, &dm, 2.4, state, nullptr, 2,
+				slots.Runs(PipelineSlots::Id::ColourDmTrims), &classicalFallbackView },
+				params, templates, origFrame.dvTrims, origFrame.dv);
+
+			AppearanceStage::Inputs origAp = apIn;
+			origAp.on = false;
+			const AppearanceStage::Decision& origApDec = stage.PrepareAppearance(origAp, templates, 1);
+			Assert::IsFalse(origApDec.active);
+			origFrame.appearance = origApDec.active;
+			origFrame.appearanceChain = &stage.AppearanceHook();
+
+			std::vector<const pl_hook*> origHooks;
+			const OutputSegments::ColourCounts origCounts = s2.Collect(origFrame, slots, origHooks, [](size_t, PipelineSlots::Id) {});
+			stage.FinishTrims(origCounts.dvTrims);
+			stage.FinishAppearance(origCounts.appearance);
+
+			Assert::IsTrue(origHooks.empty(), L"Original pathway must emit zero VP colour/DV/appearance hooks");
+			Assert::IsTrue(params.tone_mapping_function == billBaseline.tone_mapping_function,
+				L"Original pathway must restore Bill's configured tone_mapping_function");
+			Assert::AreEqual(billBaseline.lut_size, params.lut_size,
+				L"Original pathway must restore Bill's configured lut_size");
+			Assert::AreEqual(billBaseline.contrast_recovery, params.contrast_recovery, 1e-6f,
+				L"Original pathway must restore Bill's configured contrast_recovery");
+			Assert::IsTrue(reg.engaged.empty(),
+				L"Original pathway must release every DV and appearance fallback");
+		}
 	};
 }

@@ -332,6 +332,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(defaults.objectLayer.blocks, legacy.objectLayer.blocks);
 			Assert::AreEqual(defaults.objectLayer.cx, legacy.objectLayer.cx);
 			Assert::AreEqual(defaults.objectLayer.cy, legacy.objectLayer.cy);
+			Assert::AreEqual(defaults.absThresholdPx, legacy.absThresholdPx);
 
 			// Same-input negative control (Rule 3): prove legacy CRD1 loses v2 state that CRD2 preserves.
 			Assert::AreNotEqual(a.verdictFlags, legacy.verdictFlags, L"CRD1 drops verdictFlags");
@@ -339,6 +340,7 @@ namespace VideoProcessorTest
 			Assert::AreNotEqual(a.signals.dynCurvature, legacy.signals.dynCurvature, L"CRD1 drops dynCurvature");
 			Assert::AreNotEqual(a.signals.shearEnergy, legacy.signals.shearEnergy, L"CRD1 drops shearEnergy");
 			Assert::AreNotEqual(a.haveObjectLayer, legacy.haveObjectLayer, L"CRD1 drops objectLayer");
+			Assert::AreNotEqual(a.absThresholdPx, legacy.absThresholdPx, L"CRD1 drops absThresholdPx");
 
 			// (c) Negative controls: corrupt magic, truncated CRD2/CRD1 payloads, and out-of-range objectLayer.type
 			// must all return false and leave the target CameraMotion completely untouched.

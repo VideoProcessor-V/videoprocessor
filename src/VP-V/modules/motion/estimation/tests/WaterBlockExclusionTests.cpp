@@ -101,28 +101,60 @@ namespace VideoProcessorTest
 			Assert::IsFalse(def.dynTexture, L"dynTexture stays default OFF");
 			Assert::IsFalse(def.staticCamera, L"staticCamera stays default OFF");
 
-			CameraModel::Fitter a(def), b(def);
-			SyntheticGrid g;
+			CameraModel::Config cfgOn = def;
+			cfgOn.waterBlockExclude = true;
+			CameraModel::Fitter fDefault(def), fWaterOn(cfgOn), fMaskedShore(def);
+
+			// 60% coherent-drift rippling water (-32 +- 0.58, 0) + 40% rigid shoreline pan (7, -2).
+			// Proves def (waterBlockExclude == false) genuinely leaves water blocks in the single-layer RANSAC pool
+			// (locking onto the 60% water drift at ~ -32 px) and diverges sharply from cfgOn (which excludes water
+			// and matches the shoreline-only single-layer fit at +7 px).
+			SyntheticGrid g(32, 20);
+			SyntheticGrid gShoreOnly(32, 20);
+			const int waterStartRow = 8;
+			CameraModel::CameraMotion lastDef, lastOn, lastShore;
 			for (uint64_t s = 1; s <= 4; ++s)
 			{
 				for (int by = 0; by < g.gh; ++by)
 					for (int bx = 0; bx < g.gw; ++bx)
 					{
 						const size_t i = size_t(by) * g.gw + bx;
-						if (by >= g.gh / 2)
-							WaterRipple(s, bx, by, g.fx[i], g.fy[i]);
+						if (by >= waterStartRow)
+						{
+							const float ripple = (((bx + by + static_cast<int>(s)) & 1) != 0) ? 0.58f : -0.58f;
+							g.fx[i] = -32.0f + ripple;
+							g.fy[i] = 0.0f;
+							gShoreOnly.fx[i] = 0.0f;
+							gShoreOnly.fy[i] = 0.0f;
+							gShoreOnly.ft[i] = 0.0f;   // explicit ground-truth mask removing water rows
+						}
 						else
 						{
 							g.fx[i] = 7.0f;
 							g.fy[i] = -2.0f;
+							gShoreOnly.fx[i] = 7.0f;
+							gShoreOnly.fy[i] = -2.0f;
+							gShoreOnly.ft[i] = 1.0f;
 						}
 					}
-				const auto ra = a.Fit(g.Input(s));
-				const auto rb = b.Fit(g.Input(s));
-				Assert::AreEqual(0.0, ra.signals.waterExcludedShare, 1e-12);
-				Assert::AreEqual(ra.confidence, rb.confidence, 1e-12);
-				Assert::AreEqual(0, std::memcmp(ra.params.h, rb.params.h, sizeof(ra.params.h)));
+				const CameraModel::PairInput in = g.Input(s);
+				lastDef = fDefault.Fit(in);
+				lastOn = fWaterOn.Fit(in);
+				lastShore = fMaskedShore.Fit(gShoreOnly.Input(s));
+				Assert::AreEqual(0.0, lastDef.signals.waterExcludedShare, 1e-12,
+					L"default OFF must record zero waterExcludedShare on every frame");
 			}
+
+			Assert::IsTrue(lastOn.signals.waterExcludedShare > 0.35,
+				L"positive contrast: waterBlockExclude=true excludes rippling water on the same sequence");
+			Assert::AreEqual(lastShore.params.h[2], lastOn.params.h[2], 0.25,
+				L"waterBlockExclude=true matches explicit shoreline-only single-layer fit");
+			Assert::AreEqual(-32.0, lastDef.params.h[2], 1.0,
+				L"default OFF keeps water blocks in the single-layer RANSAC pool (locks onto 60% water drift)");
+			Assert::IsTrue(std::fabs(lastDef.params.h[2] - lastOn.params.h[2]) > 35.0,
+				L"default OFF and waterBlockExclude=true genuinely diverge on water-dominated scenes");
+			Assert::IsFalse(CameraLink::Usable(lastDef), L"default OFF single-layer fit is unusable on 60% drifting water");
+			Assert::IsTrue(CameraLink::Usable(lastOn), L"waterBlockExclude=true recovers usable shoreline pan");
 		}
 
 		TEST_METHOD(CleanPanAndZoomExcludeZeroBlocksAndKeepFullAccuracy)
@@ -378,59 +410,120 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(BoatOnWaterWithForegroundExcludesWaterWithoutFalseWaterLock)
 		{
-			// 55% chaotic water (lower rows), 35% rigid sky/shore panning (6, 1), 10% rigid boat moving (-10, 0).
-			CameraModel::Config cfg;
-			cfg.waterBlockExclude = true;
-			CameraModel::Fitter fitter(cfg);
-
-			SyntheticGrid g(32, 20);
-			CameraModel::CameraMotion last;
-			for (uint64_t s = 1; s <= 4; ++s)
+			// (a) 55% chaotic water (lower rows), 35% rigid sky/shore panning (6, 1), 10% rigid boat moving (-10, 0).
 			{
-				for (int by = 0; by < g.gh; ++by)
+				CameraModel::Config cfg, cfgOff;
+				cfg.waterBlockExclude = true;
+				cfgOff.waterBlockExclude = false;
+				CameraModel::Fitter fitter(cfg), fitterOff(cfgOff);
+
+				SyntheticGrid g(32, 20);
+				CameraModel::CameraMotion last, lastOff;
+				for (uint64_t s = 1; s <= 4; ++s)
+				{
+					for (int by = 0; by < g.gh; ++by)
+						for (int bx = 0; bx < g.gw; ++bx)
+						{
+							const size_t i = size_t(by) * g.gw + bx;
+							const bool boat = (by >= 7 && by < 11 && bx >= 10 && bx < 22);
+							if (boat)
+							{
+								g.fx[i] = -10.0f;
+								g.fy[i] = 0.0f;
+							}
+							else if (by >= 7)
+								WaterRipple(s, bx, by, g.fx[i], g.fy[i]);
+							else
+							{
+								g.fx[i] = 6.0f;
+								g.fy[i] = 1.0f;
+							}
+						}
+					const CameraModel::PairInput in = g.Input(s);
+					last = fitter.Fit(in);
+					lastOff = fitterOff.Fit(in);
+				}
+
+				Assert::IsTrue(last.signals.waterExcludedShare >= 0.35, L"water region excluded");
+				Assert::AreEqual(0.0, lastOff.signals.waterExcludedShare, 1e-12);
+				Assert::IsTrue(last.signals.rawShare > lastOff.signals.rawShare + 0.25,
+					L"excluding 55% water raises effective shore rawShare substantially over unexcluded pool");
+				Assert::IsTrue(last.valid && last.confidence >= 0.5, L"sky/shore pan survives water exclusion");
+				Assert::IsTrue(CameraLink::Usable(last), L"shoreline camera model is usable");
+				Assert::AreEqual(6.0, last.params.h[2], 0.3, L"camera pan X recovered instead of boat or water");
+				Assert::AreEqual(1.0, last.params.h[5], 0.3, L"camera pan Y recovered");
+				Assert::IsNotNull(last.blocks.get());
+
+				const CameraModel::HintConfig hintCfg;
+				const CameraModel::SearchHints hints = CameraModel::BuildHints(
+					hintCfg, &last, g.fx.data(), g.fy.data(), nullptr, nullptr, false, false, false, 1.0, 0.0, 0.25);
+				for (int by = 7; by < g.gh; ++by)
 					for (int bx = 0; bx < g.gw; ++bx)
 					{
-						const size_t i = size_t(by) * g.gw + bx;
 						const bool boat = (by >= 7 && by < 11 && bx >= 10 && bx < 22);
 						if (boat)
-						{
-							g.fx[i] = -10.0f;
-							g.fy[i] = 0.0f;
-						}
-						else if (by >= 7)
-							WaterRipple(s, bx, by, g.fx[i], g.fy[i]);
-						else
-						{
-							g.fx[i] = 6.0f;
-							g.fy[i] = 1.0f;
-						}
+							continue;
+						const size_t i = size_t(by) * g.gw + bx;
+						Assert::AreEqual<uint8_t>(0u, last.blocks->excluded[i], L"boat-scene water not stamped excluded");
+						Assert::IsTrue(last.blocks->label[i] != static_cast<uint8_t>(CameraModel::Label::Overlay),
+							L"boat-scene water not stamped Label::Overlay");
+						Assert::IsTrue(hints.hint[i] != static_cast<uint8_t>(CameraModel::BlockHint::Excluded),
+							L"boat-scene water not marked BlockHint::Excluded");
 					}
-				last = fitter.Fit(g.Input(s));
 			}
 
-			Assert::IsTrue(last.signals.waterExcludedShare >= 0.35, L"water region excluded");
-			Assert::IsTrue(last.valid && last.confidence >= 0.5, L"sky/shore pan survives water exclusion");
-			Assert::IsTrue(CameraLink::Usable(last), L"shoreline camera model is usable");
-			Assert::AreEqual(6.0, last.params.h[2], 0.3, L"camera pan X recovered instead of boat or water");
-			Assert::AreEqual(1.0, last.params.h[5], 0.3, L"camera pan Y recovered");
-			Assert::IsNotNull(last.blocks.get());
+			// (b) Rule 3 Same-Input Negative Control on the exact same 55% water / 35% (6, 1) shore / 10% (-10, 0) boat layout
+			// with coherent-drift rippling water (-32 +- 0.58, 0): unprotected fitter (waterBlockExclude = false) locks onto
+			// the 55% water drift and fails Usable, whereas waterBlockExclude = true excludes water and recovers (6, 1).
+			{
+				CameraModel::Config cfgOn, cfgOff;
+				cfgOn.waterBlockExclude = true;
+				cfgOff.waterBlockExclude = false;
+				CameraModel::Fitter fOn(cfgOn), fOff(cfgOff);
 
-			const CameraModel::HintConfig hintCfg;
-			const CameraModel::SearchHints hints = CameraModel::BuildHints(
-				hintCfg, &last, g.fx.data(), g.fy.data(), nullptr, nullptr, false, false, false, 1.0, 0.0, 0.25);
-			for (int by = 7; by < g.gh; ++by)
-				for (int bx = 0; bx < g.gw; ++bx)
+				SyntheticGrid g(32, 20);
+				CameraModel::CameraMotion lastOn, lastOff;
+				for (uint64_t s = 1; s <= 4; ++s)
 				{
-					const bool boat = (by >= 7 && by < 11 && bx >= 10 && bx < 22);
-					if (boat)
-						continue;
-					const size_t i = size_t(by) * g.gw + bx;
-					Assert::AreEqual<uint8_t>(0u, last.blocks->excluded[i], L"boat-scene water not stamped excluded");
-					Assert::IsTrue(last.blocks->label[i] != static_cast<uint8_t>(CameraModel::Label::Overlay),
-						L"boat-scene water not stamped Label::Overlay");
-					Assert::IsTrue(hints.hint[i] != static_cast<uint8_t>(CameraModel::BlockHint::Excluded),
-						L"boat-scene water not marked BlockHint::Excluded");
+					for (int by = 0; by < g.gh; ++by)
+						for (int bx = 0; bx < g.gw; ++bx)
+						{
+							const size_t i = size_t(by) * g.gw + bx;
+							const bool boat = (by >= 7 && by < 11 && bx >= 10 && bx < 22);
+							if (boat)
+							{
+								g.fx[i] = -10.0f;
+								g.fy[i] = 0.0f;
+							}
+							else if (by >= 7)
+							{
+								const float ripple = (((bx + by + static_cast<int>(s)) & 1) != 0) ? 0.58f : -0.58f;
+								g.fx[i] = -32.0f + ripple;
+								g.fy[i] = 0.0f;
+							}
+							else
+							{
+								g.fx[i] = 6.0f;
+								g.fy[i] = 1.0f;
+							}
+						}
+					const CameraModel::PairInput in = g.Input(s);
+					lastOff = fOff.Fit(in);
+					lastOn = fOn.Fit(in);
 				}
+
+				double offDx = 0.0, offDy = 0.0;
+				CameraModel::Displacement(lastOff.params, 0.0, 0.0, &offDx, &offDy);
+				Assert::IsFalse(CameraLink::Usable(lastOff),
+					L"negative control: unprotected fitter fails Usable on 55% coherent-drift water + 10% boat + 35% shore");
+				Assert::IsTrue(std::hypot(offDx - 6.0, offDy - 1.0) > 20.0,
+					L"negative control: unprotected fitter misses (6, 1) shore pan and locks onto -32 px water drift");
+
+				Assert::IsTrue(CameraLink::Usable(lastOn), L"protected fitter recovers usable shore pan despite 55% water + 10% boat");
+				Assert::IsTrue(lastOn.signals.waterExcludedShare >= 0.35, L"rippling water excluded on boat+shore scene");
+				Assert::AreEqual(6.0, lastOn.params.h[2], 0.3, L"protected fitter recovers shore pan X = 6.0");
+				Assert::AreEqual(1.0, lastOn.params.h[5], 0.3, L"protected fitter recovers shore pan Y = 1.0");
+			}
 		}
 
 		TEST_METHOD(ChoppyWaterWithSmallMovingBoatTriggersRemainingRigidSupportGuard)

@@ -226,6 +226,93 @@ namespace P1AcquireSourceTestsNs
 			Assert::AreEqual<uint64_t>(11u, reader.MemoReused(), L"the other eleven reused it");
 			Assert::AreEqual<uint64_t>(12u, reader.Acquired());
 		}
+
+		// S2-H3 (8f3023de0 W23-R22-FLUSH-AND-ATTRIB-FIX): AcquireCause::FrameReleased (both post-OnSeal retired frame
+		// and mid-fill BumpEpoch flush invalidation) reports P1ReadKind::Released and increments Released() without
+		// polluting Unread() or Acquired(); opposing unavailable causes (NoOwnerFill / OwnerDeclined) report P1ReadKind::None
+		// and increment Unread() with Released() == 0.
+		TEST_METHOD(FlushedOrReleasedFrameReportsReleasedKindWithoutUnreadOrPrivateFallback)
+		{
+			const Frame f = Make(Kind::P010, 8);
+			const Dims dims{ static_cast<uint32_t>(f.source.width), static_cast<uint32_t>(f.source.height) };
+
+			// (a1) Post-seal retired frame: OnSeal(10) retires seq 5 (keepFrames == 0) -> FrameReleased.
+			{
+				SkeletonMemo memo;
+				P1Owner owner;
+				owner.source = f.source;
+				Assert::IsTrue(owner.Register(memo));
+				memo.OnSeal(10u);
+
+				VpFrameAnalysis::P1AcquireSource reader(
+					[&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+				std::vector<uint8_t> out;
+				int w = 0, h = 0;
+				P1ReadKind how = P1ReadKind::LiveFill;
+				Assert::IsFalse(reader.ReadEngine8(5u, f.source, out, w, h, how),
+					L"retired frame after OnSeal must return false");
+				Assert::IsTrue(how == P1ReadKind::Released,
+					L"AcquireCause::FrameReleased must map to P1ReadKind::Released so producer skips private U3 decode");
+				Assert::AreEqual<uint64_t>(1u, reader.Released());
+				Assert::AreEqual<uint64_t>(0u, reader.Unread(), L"FrameReleased must NOT increment Unread()");
+				Assert::AreEqual<uint64_t>(0u, reader.Acquired());
+				Assert::AreEqual<uint64_t>(0u, reader.OwnDecode());
+				Assert::AreEqual(0, owner.fills.load(), L"retired frame is never recomputed");
+			}
+
+			// (a2) Mid-fill flush epoch bump (W23-SK-M1): BumpEpoch(Flush) while OwnerFill runs unlocked -> FrameReleased.
+			{
+				SkeletonMemo memo;
+				int fillRuns = 0;
+				OwnerFill flushingFill;
+				flushingFill.fill = [&](const OwnerFillRequest&, SkeletonMemo& m, OwnerFillOutput& o) {
+					++fillRuns;
+					o.bytes.assign(VpLaneProducts::HalfLumaBytes(dims), 0x40);
+					m.BumpEpoch(SkeletonMemo::InvalidateCause::Flush);
+					return true;
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Cpu,
+					SkeletonMemo::OwnerUnitOf(kP1HalfLuma), std::move(flushingFill)) == SkeletonMemo::Registration::Registered);
+
+				VpFrameAnalysis::P1AcquireSource reader(
+					[&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+				std::vector<uint8_t> out;
+				int w = 0, h = 0;
+				P1ReadKind how = P1ReadKind::LiveFill;
+				Assert::IsFalse(reader.ReadEngine8(12u, f.source, out, w, h, how),
+					L"mid-fill BumpEpoch(Flush) must refuse stale result with FrameReleased");
+				Assert::AreEqual(1, fillRuns);
+				Assert::IsTrue(how == P1ReadKind::Released);
+				Assert::AreEqual<uint64_t>(1u, reader.Released());
+				Assert::AreEqual<uint64_t>(0u, reader.Unread());
+				Assert::AreEqual<uint64_t>(0u, reader.Acquired());
+				Assert::IsTrue(out.empty());
+			}
+
+			// (b) Opposing negative control: NoOwnerFill and OwnerDeclined report P1ReadKind::None and increment Unread() only.
+			{
+				SkeletonMemo memo;
+				VpFrameAnalysis::P1AcquireSource reader(
+					[&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
+				std::vector<uint8_t> out;
+				int w = 0, h = 0;
+				P1ReadKind how = P1ReadKind::Released;
+				Assert::IsFalse(reader.ReadEngine8(1u, f.source, out, w, h, how));
+				Assert::IsTrue(how == P1ReadKind::None, L"negative control: NoOwnerFill reports P1ReadKind::None, not Released");
+				Assert::AreEqual<uint64_t>(1u, reader.Unread());
+				Assert::AreEqual<uint64_t>(0u, reader.Released());
+
+				OwnerFill declining;
+				declining.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput&) { return false; };
+				Assert::IsTrue(memo.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Cpu,
+					SkeletonMemo::OwnerUnitOf(kP1HalfLuma), std::move(declining)) == SkeletonMemo::Registration::Registered);
+				how = P1ReadKind::Released;
+				Assert::IsFalse(reader.ReadEngine8(2u, f.source, out, w, h, how));
+				Assert::IsTrue(how == P1ReadKind::None, L"negative control: OwnerDeclined reports P1ReadKind::None, not Released");
+				Assert::AreEqual<uint64_t>(2u, reader.Unread());
+				Assert::AreEqual<uint64_t>(0u, reader.Released());
+			}
+		}
 	};
 
 	// D3 / FIX3-D6: zero-wait no-lane P1CpuFill module (RegisterP1CpuModule + NoteP1CpuDemand + OfferP1CpuSource)

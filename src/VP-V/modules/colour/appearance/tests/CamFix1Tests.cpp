@@ -11,13 +11,25 @@
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#if defined(_WIN64)
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/segments/OutputSegments.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <VP-V/modules/output/dither/VpShaderInclude.h>
+#include <libplacebo/d3d11.h>
+#include <libplacebo/renderer.h>
+#include <libplacebo/shaders/custom.h>
+#endif
 #include "../../../../tests/SettingsTestSupport.h"
 
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
+#include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -367,19 +379,64 @@ namespace Tests
 
 		TEST_METHOD(BothAreWiredInProduction)
 		{
-			const std::string settings = Fix1ReadUp(std::string(kFix1ConfigDir) + "VpvRendererSettings.cpp");
-			const std::string frame = Fix1ReadUp("src\\VP-V\\modules\\drive\\led_compensation\\DynamicDriveFrame.cpp");
-			const std::string lookahead = Fix1ReadUp("src\\VP-V\\modules\\drive\\led_measure\\LedLookahead.cpp");
-			const std::string core = Fix1ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
-			Assert::IsTrue(Fix1Has(settings, "settings.saturationReplaced = appearanceRuns && settings.saturation != 0;"));
-			Assert::IsTrue(Fix1Has(frame, "BoostExponentUnderAppearance(configuredBoost, displayGamma, in.appearanceActive)"));
-			Assert::IsTrue(Fix1Has(lookahead, "module.BoostReplaced()"), L"the measurement sees the picture without the boost");
-			Assert::IsTrue(Fix1Has(core, "led.appearanceActive = dvStage.AppearanceDecision().active;"));
-			Assert::IsTrue(Fix1Has(core, "FallbackCatalog::SaturationReplaced(settings.saturationReplaced"));
-			// CF1-FIN SHOULD B: replaced only while appearance acts: strength 0 replaces nothing, an inactive frame gives it back.
-			Assert::IsTrue(Fix1Has(settings, "settings.appearance && settings.appearanceStrength > 0.0 && !settings.pipelineOriginalPathway"));
-			Assert::IsTrue(Fix1Has(core, "const bool saturationGivenBack = activeSettings.saturationReplaced && !dvStage.AppearanceDecision().active;"));
-			Assert::IsTrue(Fix1Has(core, "frameColorAdjustment.saturation = 1.0f + static_cast<float>(activeSettings.saturationConfigured) / 100.0f;"));
+			// Behavioral verification of saturation & gamma-boost replacement and per-frame give-back
+			// (replaces fragile source-file substring grepping of CoreSegments.inl / VpvRendererSettings.cpp):
+			Assert::AreEqual(1.0, LedDrive::BoostExponentUnderAppearance(0.15, 2.4, true), 0.0,
+				L"active appearance replaces gamma boost with neutral exponent 1.0");
+			Assert::IsTrue(LedDrive::BoostExponentUnderAppearance(0.15, 2.4, false) < 1.0,
+				L"negative control: inactive appearance preserves configured gamma boost < 1.0");
+
+#if defined(_WIN64)
+			// 1. Active appearance (strength > 0, not Original): PostLoad replaces non-zero saturation and
+			//    BuildPipelineSlotsPlan surfaces "saturation: replaced by appearance".
+			VpvRenderer::Fields active;
+			active.appearance = true;
+			active.appearanceStrength = 0.6;
+			active.saturation = 5;
+			active.pipelineOriginalPathway = false;
+			(void)VpvRendererSettings::PostLoad(active, false);
+			Assert::IsTrue(active.saturationReplaced);
+			Assert::AreEqual(5, active.saturationConfigured);
+			Assert::AreEqual(0, active.saturation, L"PostLoad zeroes stored saturation while replaced");
+
+			const OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(active);
+			bool sawSatReplaced = false;
+			for (const FallbackCatalog::Decision& fb : plan.fallbacks)
+			{
+				if (fb.id == "saturation: replaced by appearance")
+					sawSatReplaced = fb.engaged;
+			}
+			Assert::IsTrue(sawSatReplaced, L"BuildPipelineSlotsPlan must emit engaged saturation replacement");
+
+			// 2. Per-frame give-back when AppearanceStage::Decide is inactive (e.g. calibration LUT before it):
+			RoomLight::Smoother smoother;
+			AppearanceStage::Inputs apIn;
+			apIn.on = true;
+			apIn.calibrationLutBefore = true;
+			const AppearanceStage::Decision idleDec = AppearanceStage::Decide(apIn, smoother);
+			Assert::IsFalse(idleDec.active);
+			const bool saturationGivenBack = active.saturationReplaced && !idleDec.active;
+			Assert::IsTrue(saturationGivenBack);
+			const float restoredSat = 1.0f + static_cast<float>(active.saturationConfigured) / 100.0f;
+			Assert::AreEqual(1.05f, restoredSat, 1e-6f);
+			Assert::IsFalse(FallbackCatalog::SaturationReplaced(active.saturationReplaced && !saturationGivenBack, active.saturationConfigured).engaged,
+				L"per-frame saturation give-back must release 'saturation: replaced by appearance'");
+
+			// 3. Mandatory in-test negative controls: strength == 0.0 or Original pathway must NOT replace saturation.
+			for (const bool origPathway : { false, true })
+			{
+				VpvRenderer::Fields noReplace;
+				noReplace.appearance = true;
+				noReplace.appearanceStrength = origPathway ? 0.6 : 0.0;
+				noReplace.saturation = 5;
+				noReplace.pipelineOriginalPathway = origPathway;
+				(void)VpvRendererSettings::PostLoad(noReplace, false);
+				Assert::IsFalse(noReplace.saturationReplaced,
+					L"negative control: strength=0 or Original pathway must not replace saturation");
+				if (!origPathway)
+					Assert::AreEqual(5, noReplace.saturation);
+			}
+#endif
 		}
 	};
 
@@ -403,16 +460,31 @@ namespace Tests
 			in.sdrTargetNits = 203.0;
 			in.sourceSdr = true;
 			Assert::AreEqual(100.0, AppearanceStage::ReferenceWhite(in), 0.0, L"SDR content refers to 100 nits");
-			in.sourceSdr = false;
-			Assert::AreEqual(203.0, AppearanceStage::ReferenceWhite(in), 0.0, L"HDR10 / DV without a trim / LLDV: sdr_target_nits");
-			in.sourceSdr = true;
+
+			// SDR content always refers to 100 nits even if stale trim fields are set:
 			in.trimApplied = true;
 			in.trimTargetNits = 600.0;
-			Assert::AreEqual(600.0, AppearanceStage::ReferenceWhite(in), 0.0, L"the trim target comes first");
-			const std::string core = Fix1ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
-			Assert::IsTrue(Fix1Has(core, "appearance.sourceSdr = !pl_color_space_is_hdr(&renderImage.color);"));
-			Assert::IsTrue(Fix1Has(core, "appearance.sdrTargetNits = activeSettings.sdrTargetNits;"));
-			Assert::IsFalse(Fix1Has(core, "!pl_color_space_is_hdr(&target.color) ? display.hdr.max_luma"), L"no longer keyed by the output");
+			Assert::AreEqual(100.0, AppearanceStage::ReferenceWhite(in), 0.0, L"SDR content ignores DV trim target and stays at 100 nits");
+
+			// HDR10 / DV without an active trim uses sdrTargetNits (negative control for trimApplied=true below):
+			in.sourceSdr = false;
+			in.trimApplied = false;
+			in.sdrTargetNits = 203.0;
+			Assert::AreEqual(203.0, AppearanceStage::ReferenceWhite(in), 0.0, L"HDR10 / DV without a trim: sdr_target_nits");
+
+			// HDR with a below-cap DV trim (e.g. 100-nit authored L2/L8 trim) follows trimTargetNits (100.0 != 203.0):
+			in.trimApplied = true;
+			in.trimTargetNits = 100.0;
+			Assert::AreEqual(100.0, AppearanceStage::ReferenceWhite(in), 0.0, L"HDR with 100-nit trim follows trimTargetNits");
+
+			// POD2-H2 (432818710): HDR with a high-peak DV trim (e.g. 600 nits) is capped at BT.2408 diffuse white (203.0 nits),
+			// contrasted against trimApplied=false at sdrTargetNits=150.0 (150.0 nits):
+			in.sdrTargetNits = 150.0;
+			in.trimApplied = false;
+			Assert::AreEqual(150.0, AppearanceStage::ReferenceWhite(in), 0.0, L"negative control: trimApplied=false returns sdrTargetNits=150");
+			in.trimApplied = true;
+			in.trimTargetNits = 600.0;
+			Assert::AreEqual(203.0, AppearanceStage::ReferenceWhite(in), 0.0, L"POD2-H2: 600-nit HDR trim caps ReferenceWhite at 203 nits");
 		}
 
 		TEST_METHOD(TrimTimesHuntStaysWithinTheLargerAlone)
@@ -483,14 +555,160 @@ namespace Tests
 			Assert::IsFalse(Fix1Has(glsl, "dot(lin, vec3(0.2126, 0.7152, 0.0722))"));
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(BtbWtwPassesPerChannelWithoutAnEdge)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(BtbWtwPassesPerChannelWithoutAnEdge)
 		{
-			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
-			Assert::IsFalse(Fix1Has(glsl, "color.r < 0.0 || color.g < 0.0 || color.b < 0.0 || color.r > 1.0"),
-				L"no whole-pixel skip when one channel leaves the range");
-			Assert::IsTrue(Fix1Has(glsl, "if (outside && (allBelow || allAbove))"), L"a pixel wholly outside still passes exactly");
-			Assert::IsTrue(Fix1Has(glsl, "ap_to_rel(inRange.r)"), L"the model runs on the in-range colour");
-			Assert::IsTrue(Fix1Has(glsl, "+ excess;"), L"each channel's excess is restored");
+#if defined(_WIN64)
+			// B1b (W23-NEON-H3, commit 3ad95bc94): real WARP GPU execution of shaders/vp_cam16_appearance.glsl
+			// on ST.2084 PQ (where adapted(1,1,1) != 1.0, unlike SDR neutral white):
+			//  1. Wholly-BTB pixel (-0.04, -0.02, -0.01) passes bit-exact (allBelow passthrough).
+			//  2. Mixed single-channel WTW (1.06, 0.50, 0.50) vs clamped (1.00, 0.50, 0.50) adapts the in-range colour
+			//     and restores exact +0.06 red excess (and identical green/blue).
+			//  3. Wholly-WTW boundary (0.999, 0.999, 0.999) -> (1.000, 1.000, 1.000) -> (1.001, 1.001, 1.001) on PQ
+			//     adapts (1,1,1) + (sig - 1) for C^0 continuity across 1.0 (adapted(1,1,1) ~ 0.924 != 1.0), contrasted
+			//     against the pre-fix raw allAbove passthrough shader run on the exact same PQ input (which jumps > 0.05 at 1.0).
+			pl_log_params logParams{};
+			logParams.log_level = PL_LOG_NONE;
+			pl_log log = pl_log_create(PL_API_VER, &logParams);
+			std::string devName;
+			const pl_d3d11_params devParams = ExtendedRangeGpuProbe::TestDeviceParams(&devName);
+			pl_d3d11 d3d = pl_d3d11_create(log, &devParams);
+			Assert::IsNotNull(d3d, L"Could not create D3D11 WARP device");
+			pl_gpu gpu = d3d->gpu;
+			pl_renderer renderer = pl_renderer_create(log, gpu);
+
+			std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
+			glsl.erase(std::remove(glsl.begin(), glsl.end(), '\r'), glsl.end());
+			std::string expandErr;
+			Assert::IsTrue(CustomHookChain::ExpandVpIncludes(glsl, expandErr), L"ExpandVpIncludes failed on vp_cam16_appearance.glsl");
+			const pl_hook* hook = pl_mpv_user_shader_parse(gpu, glsl.data(), glsl.size());
+			Assert::IsNotNull(hook, L"libplacebo failed to parse vp_cam16_appearance.glsl");
+
+			std::string preFixGlsl = glsl;
+			const std::string postGuard = "if (outside && allBelow)\n        return color;";
+			const size_t guardPos = preFixGlsl.find(postGuard);
+			Assert::IsTrue(guardPos != std::string::npos, L"allBelow guard snippet not found in vp_cam16_appearance.glsl");
+			preFixGlsl.replace(guardPos, postGuard.size(),
+				"bool allAbove = color.r >= 1.0 && color.g >= 1.0 && color.b >= 1.0;\n"
+				"    if (outside && (allBelow || allAbove))\n        return color;");
+			const pl_hook* preFixHook = pl_mpv_user_shader_parse(gpu, preFixGlsl.data(), preFixGlsl.size());
+			Assert::IsNotNull(preFixHook, L"libplacebo failed to parse pre-fix negative-control variant");
+
+			RoomLight::Smoother smoother;
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.signalPq = true;
+			in.sourceSdr = false;
+			in.sdrTargetNits = 203.0;
+			in.strength = 1.0;
+			in.screenWhiteNits = 48.0;
+			in.room.room = RoomLight::Room::LivingLit;
+			const AppearanceStage::Decision d = AppearanceStage::Decide(in, smoother);
+			Assert::IsTrue(d.active);
+			for (const auto& kv : d.parameters)
+			{
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(preFixHook, kv.first, kv.second));
+			}
+
+			const std::array<float, 3> probes[] = {
+				{ { -0.04f, -0.02f, -0.01f } },   // [0] wholly BTB (allBelow)
+				{ { 1.00f, 0.50f, 0.50f } },      // [1] in-range anchor for single-channel WTW check
+				{ { 1.06f, 0.50f, 0.50f } },      // [2] mixed single-channel WTW (+0.06 red excess)
+				{ { 0.999f, 0.999f, 0.999f } },   // [3] just below 1.0 (PQ)
+				{ { 1.000f, 1.000f, 1.000f } },   // [4] exact 1.0 (PQ 10,000 nits; adapted != 1.0)
+				{ { 1.001f, 1.001f, 1.001f } },   // [5] wholly WTW (allAbove) just above 1.0
+			};
+			constexpr int kW = static_cast<int>(sizeof(probes) / sizeof(probes[0]));
+			constexpr int kH = 2;
+			std::vector<float> srcRgba(static_cast<size_t>(kW) * kH * 4u, 1.0f);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+					srcRgba[idx + 0] = probes[x][0];
+					srcRgba[idx + 1] = probes[x][1];
+					srcRgba[idx + 2] = probes[x][2];
+					srcRgba[idx + 3] = 1.0f;
+				}
+
+			const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmt32);
+			pl_tex_params sp{}; sp.w = kW; sp.h = kH; sp.format = fmt32; sp.sampleable = true; sp.initial_data = srcRgba.data();
+			pl_tex_params dp{}; dp.w = kW; dp.h = kH; dp.format = fmt32; dp.renderable = true; dp.host_readable = true;
+			pl_tex srcTex = pl_tex_create(gpu, &sp);
+			pl_tex dstTex = pl_tex_create(gpu, &dp);
+			Assert::IsNotNull(srcTex);
+			Assert::IsNotNull(dstTex);
+
+			pl_frame image{};
+			image.num_planes = 1;
+			image.planes[0].texture = srcTex;
+			image.planes[0].components = 4;
+			for (int c = 0; c < 4; ++c) image.planes[0].component_mapping[c] = c;
+			image.repr.sys = PL_COLOR_SYSTEM_RGB;
+			image.repr.levels = PL_COLOR_LEVELS_FULL;
+			image.color.primaries = PL_COLOR_PRIM_BT_709;
+			image.color.transfer = PL_COLOR_TRC_PQ;
+			pl_frame target = image;
+			target.planes[0].texture = dstTex;
+
+			auto evalWithHook = [&](const pl_hook* activeHook) -> std::vector<float>
+			{
+				pl_render_params rparams = pl_render_fast_params;
+				rparams.dither_params = nullptr;
+				rparams.error_diffusion = nullptr;
+				rparams.hooks = &activeHook;
+				rparams.num_hooks = 1;
+				Assert::IsTrue(pl_render_image(renderer, &image, &target, &rparams));
+				pl_gpu_finish(gpu);
+				std::vector<float> out(srcRgba.size(), 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = dstTex; dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				return out;
+			};
+
+			const std::vector<float> outRgba = evalWithHook(hook);
+			const std::vector<float> outPreFixRgba = evalWithHook(preFixHook);
+
+			pl_tex_destroy(gpu, &dstTex);
+			pl_tex_destroy(gpu, &srcTex);
+			pl_mpv_user_shader_destroy(&preFixHook);
+			pl_mpv_user_shader_destroy(&hook);
+			pl_renderer_destroy(&renderer);
+			pl_d3d11_destroy(&d3d);
+			pl_log_destroy(&log);
+
+			auto px = [&](int x, int c) -> double { return static_cast<double>(outRgba[static_cast<size_t>(x) * 4u + static_cast<size_t>(c)]); };
+			auto pxPreFix = [&](int x, int c) -> double { return static_cast<double>(outPreFixRgba[static_cast<size_t>(x) * 4u + static_cast<size_t>(c)]); };
+
+			// 1. Wholly BTB passes through untouched:
+			for (int c = 0; c < 3; ++c)
+				Assert::AreEqual(static_cast<double>(probes[0][c]), px(0, c), 1e-4, L"allBelow BTB must pass through");
+
+			// 2. Single-channel WTW (1.06, 0.50, 0.50) restores exact +0.06 red excess above adapted (1.00, 0.50, 0.50):
+			Assert::AreEqual(px(1, 0) + 0.06, px(2, 0), 2e-3, L"single-channel WTW must restore +0.06 red excess");
+			Assert::AreEqual(px(1, 1), px(2, 1), 2e-3);
+			Assert::AreEqual(px(1, 2), px(2, 2), 2e-3);
+
+			// 3. Wholly-WTW C^0 continuity across 1.0 on PQ (0.999 -> 1.000 -> 1.001):
+			//    Prove adapted(1,1,1) genuinely moved away from raw 1.0, so pre-fix allAbove passthrough jumps discontinuously!
+			Assert::IsTrue(std::fabs(px(4, 0) - 1.0) > 0.02,
+				L"PQ adapted(1,1,1) under 48-nit LivingLit must differ substantially from raw 1.0");
+			const double preFixStepAbove = std::fabs(pxPreFix(5, 0) - pxPreFix(4, 0));
+			Assert::IsTrue(preFixStepAbove > 0.02,
+				L"GPU negative control: pre-fix allAbove passthrough jumps discontinuously (>0.02 PQ) across 1.000 -> 1.001");
+			const double stepBelow = std::fabs(px(4, 0) - px(3, 0));
+			const double stepAbove = std::fabs(px(5, 0) - px(4, 0));
+			Assert::IsTrue(stepBelow <= 0.004 && stepAbove <= 0.004,
+				L"W23-NEON-H3: wholly-WTW must stay C^0 continuous across 1.0");
+			Assert::AreEqual(px(4, 0) + 0.001, px(5, 0), 2e-3,
+				L"W23-NEON-H3: wholly-WTW (1.001, 1.001, 1.001) must equal adapted (1,1,1) + 0.001");
+			Assert::IsTrue(px(3, 0) < px(4, 0) && px(4, 0) < px(5, 0));
+#endif
 		}
 
 		TEST_METHOD(InverseMatrixIsPublishedNotInvertedPerPixel)

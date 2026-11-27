@@ -4,9 +4,12 @@
 // Camera link K1-4: the field readback ring on the libplacebo WARP device (VP_TEST_GPU=hardware for a real GPU):
 // exact round trip, never waits when full, teardown with copies in flight; plus a pure CPU UnpackRgba test.
 #include "pch.h"
+#include "CameraLinkTestSupport.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLabelProducer.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/FieldReadbackRing.h>
 
 #include <algorithm>
@@ -14,7 +17,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <sstream>
 #include <thread>
@@ -878,37 +880,251 @@ namespace VideoProcessorTest
 				L"GEM-135: destructors must clear active marks cleanly");
 		}
 
-		// W23-Audit-Fix1 POD1-H5: CameraLinkCore::OnFrameStart() must call m_ring->OnFrameStart(), m_ring->Clear()
-		// on renumber/reset, and m_ring->FlushPending() after m_ring->Request(vf) so native D3D11 readbacks submit
-		// immediately instead of stalling until the next frame's Poll().
+		// W23-Audit-Fix1 POD1-H5: Runtime WARP verification of CameraLinkCore::OnFrameStart() readback flushing,
+		// draining, and FieldEra() renumber isolation (contrasted against an unflushed FieldReadbackRing negative control).
 		BEGIN_TEST_METHOD_ATTRIBUTE(CameraLinkCoreFlushesPendingReadbacksOnFrameStart)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CameraLinkCoreFlushesPendingReadbacksOnFrameStart)
 		{
-			const std::string repoRoot = [&]() {
-				std::string dir = __FILE__;
-				const size_t pos = dir.find("\\src\\VP-V\\");
-				return pos != std::string::npos ? dir.substr(0, pos) : std::string(".");
-			}();
-			std::ifstream f(repoRoot + "\\src\\VP-V\\modules\\motion\\estimation\\global_model\\link\\CameraLinkCore.cpp");
-			Assert::IsTrue(f.is_open(), L"CameraLinkCore.cpp must be readable");
-			std::ostringstream ss;
-			ss << f.rdbuf();
-			const std::string src = ss.str();
-			const size_t start = src.find("void CameraLinkCore::OnFrameStart(");
-			Assert::IsTrue(start != std::string::npos, L"locate CameraLinkCore::OnFrameStart");
-			const size_t end = src.find("void CameraLinkCore::OnPostSubmitGap(", start);
-			Assert::IsTrue(end != std::string::npos && end > start);
-			const std::string body = src.substr(start, end - start);
-			const size_t clearPos = body.find("m_ring->Clear();");
-			const size_t onStartPos = body.find("m_ring->OnFrameStart();");
-			const size_t reqPos = body.find("m_ring->Request(vf)");
-			const size_t flushPos = body.find("m_ring->FlushPending();");
-			Assert::IsTrue(clearPos != std::string::npos, L"POD1-H5: OnFrameStart must Clear() ring on renumber/reset");
-			Assert::IsTrue(onStartPos != std::string::npos, L"POD1-H5: OnFrameStart must call m_ring->OnFrameStart()");
-			Assert::IsTrue(reqPos != std::string::npos && flushPos != std::string::npos && flushPos > reqPos,
-				L"POD1-H5: OnFrameStart must call m_ring->FlushPending() after Request(vf)");
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const uint64_t baselineBytes = CameraModelVramBytes();
+
+			const int gridW = 16, gridH = 10;
+			auto makeUniformSeedPlane = [&](float vx, float vy) {
+				std::vector<float> t(static_cast<size_t>(gridW) * gridH * 4, 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(gridW) * gridH; ++i)
+				{
+					t[i * 4 + 0] = vx;
+					t[i * 4 + 1] = vy;
+					t[i * 4 + 2] = 1.0f;   // low SAD <= sadTrustMax
+					t[i * 4 + 3] = 1.0f;   // full trust weight
+				}
+				return MakeField(gpu, gridW, gridH, t);
+			};
+
+			// Seed vectors are scaled by scaleToSourcePx = 2.0f -> (+6.0, -2.0) px in era 1, (-8.0, +4.0) px in era 2.
+			TexGuard era1Fwd(gpu, makeUniformSeedPlane(3.0f, -1.0f));
+			TexGuard era1Bwd(gpu, makeUniformSeedPlane(-3.0f, 1.0f));
+			TexGuard era2Fwd(gpu, makeUniformSeedPlane(-4.0f, 2.0f));
+			TexGuard era2Bwd(gpu, makeUniformSeedPlane(4.0f, -2.0f));
+
+			// 1. In-test negative control on FieldReadbackRing: Request() alone leaves HasPendingFlush() == true and
+			// FlushCount() == 0 until FlushPending() / OnFrameStart() runs; Clear() transitions in-flight slots to Draining.
+			{
+				CameraLink::FieldReadbackRing negRing(gpu, 3, fixture.Log());
+				VpMotion::SeedField sf{};
+				sf.seq = 1;
+				sf.pairFrom = 0;
+				sf.pairTo = 1;
+				sf.fwd = era1Fwd.tex;
+				sf.bwd = era1Bwd.tex;
+				sf.gridW = gridW;
+				sf.gridH = gridH;
+				sf.blockSize = 16;
+				sf.scaleToSourcePx = 2.0f;
+				sf.sourceGridW = gridW;
+				sf.sourceGridH = gridH;
+				sf.sadTrustMax = 3.0f;
+				sf.consistencyPx = 1.5f;
+
+				Assert::IsTrue(negRing.Request(sf), L"negative control SeedField Request must succeed");
+				Assert::IsTrue(negRing.HasPendingFlush(),
+					L"negative control: unflushed FieldReadbackRing::Request leaves HasPendingFlush() == true");
+				Assert::AreEqual<uint64_t>(0, negRing.FlushCount(),
+					L"negative control: unflushed Request has FlushCount() == 0");
+
+				Assert::IsTrue(negRing.FlushPending(), L"FlushPending submits queued native readback");
+				Assert::IsFalse(negRing.HasPendingFlush(), L"HasPendingFlush() clears immediately after FlushPending()");
+				Assert::AreEqual<uint64_t>(1, negRing.FlushCount(), L"FlushCount() increments on FlushPending()");
+
+				// Clear while slot is in flight enters Draining until OnFrameStart drains completed copies.
+				negRing.Clear();
+				Assert::AreEqual<size_t>(1, negRing.DrainingSlots(), L"Clear() moves in-flight native slot to Draining");
+				pl_gpu_finish(gpu);
+				negRing.OnFrameStart();
+				Assert::AreEqual<size_t>(0, negRing.DrainingSlots(), L"OnFrameStart() drains completed Draining slots");
+				Assert::AreEqual<uint64_t>(1, negRing.DrainedCount(), L"DrainedCount() records drained slot");
+			}
+			Assert::AreEqual(baselineBytes, CameraModelVramBytes(), L"negative control ring cleaned up VRAM");
+
+			// 2. Runtime CameraLinkCore::OnFrameStart + OnPostSubmitGap + FieldEra() renumber verification on WARP.
+			struct FakeGpuSeedEngine : VpMotion::IVectorEngine
+			{
+				uint64_t era = 1;
+				uint64_t latest = 0;
+				pl_tex fwd = nullptr, bwd = nullptr;
+				int w = 0, h = 0;
+
+				uint64_t LatestVerifiedFieldSeq() const override { return latest; }
+				uint64_t FieldEra() const override { return era; }
+				bool FieldOf(uint64_t, VpMotion::VerifiedField&) const override { return false; }
+				float FieldScale() const override { return 1.0f; }
+				bool SeedFieldOf(uint64_t seq, VpMotion::SeedField& out) const override
+				{
+					out = VpMotion::SeedField();
+					if (seq == 0 || seq > latest || !fwd || !bwd)
+						return false;
+					out.seq = seq;
+					out.pairFrom = seq - 1;
+					out.pairTo = seq;
+					out.fwd = fwd;
+					out.bwd = bwd;
+					out.gridW = w;
+					out.gridH = h;
+					out.blockSize = 16;
+					out.scaleToSourcePx = 2.0f;
+					out.sourceGridW = w;
+					out.sourceGridH = h;
+					out.sadTrustMax = 3.0f;
+					out.consistencyPx = 1.5f;
+					return true;
+				}
+				bool GlobalFromEngine() const override { return false; }
+				bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+				bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+				bool FlowIsCpuResident() const override { return false; }
+				bool FlowOf(uint64_t, VpMotion::FlowView&) const override { return false; }
+				void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+			};
+
+			FrameAnalysis::Store store(FrameAnalysis::RingDepth(8, 8));
+			CameraLinkTest::Rig rig(2), era2Rig(2);
+			CameraLinkTest::Rig* activeRig = &rig;
+			uint64_t activeGen = 1;
+			CameraLink::CameraLinkCore core(store);
+			struct CoreCleanup
+			{
+				CameraLink::CameraLinkCore& c;
+				explicit CoreCleanup(CameraLink::CameraLinkCore& ref) : c(ref) {}
+				~CoreCleanup() { c.OnGpuReleased(); c.DetachGraph(); }
+				CoreCleanup(const CoreCleanup&) = delete;
+				CoreCleanup& operator=(const CoreCleanup&) = delete;
+			} coreCleanup(core);
+
+			CameraLink::CameraLinkSettings cs;
+			cs.p7Wanted = true;
+			cs.deterministic = true;
+			cs.readbackEntries = 3;
+			core.OnSettings(cs);
+			core.SetFieldSources(
+				[&activeRig, &activeGen]() {
+					VpSkeleton::LaneLease l = VpSkeleton::LaneLease::Borrow(
+						activeRig->table.get(), activeRig->fieldBytes.get(), activeRig->indicator.get());
+					l.generation = activeGen;
+					return l;
+				},
+				VpSkeleton::LaneLeaseSource());
+			core.AttachLane([&activeRig, &activeGen]() {
+				VpSkeleton::LaneLease l = VpSkeleton::LaneLease::Borrow(
+					activeRig->table.get(), activeRig->bytes.get(), activeRig->indicator.get());
+				l.generation = activeGen;
+				return l;
+			});
+			core.OnGpuCreated(gpu, fixture.Log());
+			core.SetFactsProvider([gridW, gridH](const CameraLink::FieldCopy&, CameraLink::PairDescription& out) {
+				out = CameraLink::PairDescription();
+				out.facts.pairSeconds = 1.0 / 24.0;
+				out.facts.picture = { 0, 0, gridW * 16, gridH * 16 };
+				return true;
+			});
+
+			FakeGpuSeedEngine engine;
+			engine.w = gridW;
+			engine.h = gridH;
+			engine.era = 1;
+			engine.fwd = era1Fwd.tex;
+			engine.bwd = era1Bwd.tex;
+			engine.latest = 1;
+			core.SetEngine(&engine);
+
+			constexpr uint64_t kRgba32fTexelBytes = 4ull * sizeof(float);
+			const uint64_t expectedCoreRingBytes = 3ull * static_cast<uint64_t>(gridW) * static_cast<uint64_t>(gridH)
+				* 2ull * kRgba32fTexelBytes * 2ull;
+
+			// Frame 1 in era 1: OnFrameStart requests seq 1, allocates the native readback ring, and flushes immediately.
+			rig.PublishInputs(1);
+			CameraLink::FramePhaseFacts f1;
+			f1.seq = 1;
+			f1.displayPeriodSeconds = 1.0 / 60.0;
+			core.OnFrameStart(f1);
+			Assert::AreEqual<uint64_t>(1, core.ReadbackFlushCount(),
+				L"T-H1: CameraLinkCore::OnFrameStart must call m_ring->FlushPending() before external pl_gpu_finish");
+			Assert::IsFalse(core.ReadbackHasPendingFlush(),
+				L"T-H1: CameraLinkCore::OnFrameStart must leave zero unflushed pending readback copies");
+			Assert::AreEqual<uint64_t>(1, core.LastRequestedField(), L"OnFrameStart must request latest SeedField seq=1");
+			Assert::AreEqual<uint64_t>(0, core.Counters().readbackDropped.load(), L"era 1 seq=1 request must not drop");
+			Assert::AreEqual(baselineBytes + expectedCoreRingBytes, CameraModelVramBytes(),
+				L"OnFrameStart Request(vf) must allocate native 3-slot staging ring");
+
+			pl_gpu_finish(gpu);
+			core.OnPostSubmitGap();
+			Assert::IsTrue(core.ProcessPending() >= 1u, L"era 1 seq=1 readback polled and fitted without another Request");
+			std::shared_ptr<const CameraModel::CameraMotion> rec1;
+			Assert::IsTrue(core.FitEntryOf(1, rec1) && rec1 && rec1->valid, L"era 1 seq=1 fit published to pool");
+			Assert::AreEqual(6.0, rec1->params.h[2], 0.25, L"era 1 SeedField (+6, -2) pan X recovered");
+			Assert::AreEqual(-2.0, rec1->params.h[5], 0.25, L"era 1 SeedField (+6, -2) pan Y recovered");
+			rig.Retire(1);
+
+			// Fill all 3 readback ring slots in era 1 (seqs 2, 3, 4 with pan (+6, -2)), then trigger a FieldEra()
+			// renumber BEFORE OnPostSubmitGap polls them: OnFrameStart must Clear() the 3 stale slots into Draining,
+			// drain them via m_ring->OnFrameStart() once GPU work completes, never emit stale seqs 2..4, and accept
+			// era 2 seq=1 (-8, +4) with zero readbackDropped!
+			engine.latest = 4;
+			CameraLink::FramePhaseFacts f2;
+			f2.seq = 2;
+			f2.displayPeriodSeconds = 1.0 / 60.0;
+			core.OnFrameStart(f2);
+			Assert::AreEqual<uint64_t>(2, core.ReadbackFlushCount(),
+				L"T-H1: batching 3 SeedField requests in one OnFrameStart issues exactly 1 batched FlushPending()");
+			Assert::IsFalse(core.ReadbackHasPendingFlush(),
+				L"T-H1: all 3 queued era-1 slots flushed before external pl_gpu_finish");
+			Assert::AreEqual<uint64_t>(4, core.LastRequestedField(), L"queued seqs 2, 3, 4 filling all 3 ring slots");
+			Assert::AreEqual<uint64_t>(0, core.Counters().readbackDropped.load(), L"all 3 slots accepted without drop");
+			pl_gpu_finish(gpu);   // complete GPU copies for seqs 2..4 before the renumber frame starts
+
+			// Renumber to era 2 with opposite pan (-8, +4) at seq=1 on a fresh lane lease (generation 2).
+			engine.era = 2;
+			engine.fwd = era2Fwd.tex;
+			engine.bwd = era2Bwd.tex;
+			engine.latest = 1;
+			activeRig = &era2Rig;
+			activeGen = 2;
+			era2Rig.PublishInputs(1);
+			CameraLink::FramePhaseFacts fEra2;
+			fEra2.seq = 1;
+			fEra2.displayPeriodSeconds = 1.0 / 60.0;
+			core.OnFrameStart(fEra2);
+			Assert::AreEqual<uint64_t>(3, core.ReadbackFlushCount(),
+				L"T-H1: post-renumber OnFrameStart flushes era-2 seq=1 readback before external pl_gpu_finish");
+			Assert::IsFalse(core.ReadbackHasPendingFlush(),
+				L"T-H1: post-renumber OnFrameStart leaves zero pending flush");
+
+			Assert::AreEqual<uint64_t>(1, core.Counters().epochResets.load(), L"FieldEra change counted as epochReset");
+			Assert::AreEqual<uint64_t>(1, core.LastRequestedField(), L"m_lastRequestedField reset and era 2 seq=1 requested");
+			Assert::AreEqual<uint64_t>(0, core.Counters().readbackDropped.load(),
+				L"POD1-H5: Clear() + m_ring->OnFrameStart() must drain all 3 pre-renumber slots so era 2 seq=1 is not dropped");
+
+			for (uint64_t staleSeq : { 2ull, 3ull, 4ull })
+			{
+				std::shared_ptr<const CameraModel::CameraMotion> staleRec;
+				Assert::IsFalse(core.FitEntryOf(staleSeq, staleRec),
+					L"POD1-H5: Clear() on FieldEra renumber must discard in-flight pre-renumber copies without fitting them");
+			}
+
+			pl_gpu_finish(gpu);
+			core.OnPostSubmitGap();
+			Assert::IsTrue(core.ProcessPending() >= 1u, L"era 2 seq=1 readback polled and fitted");
+			std::shared_ptr<const CameraModel::CameraMotion> recEra2;
+			Assert::IsTrue(core.FitEntryOf(1, recEra2) && recEra2 && recEra2->valid, L"era 2 seq=1 fit published");
+			Assert::AreEqual(-8.0, recEra2->params.h[2], 0.25, L"post-renumber pan X (-8.0) recovered cleanly");
+			Assert::AreEqual(4.0, recEra2->params.h[5], 0.25, L"post-renumber pan Y (+4.0) recovered cleanly");
+
+			core.OnGpuReleased();
+			core.DetachGraph();
+			Assert::AreEqual(baselineBytes, CameraModelVramBytes(), L"OnGpuReleased withdraws ring VRAM back to baseline");
 		}
 	};
 }

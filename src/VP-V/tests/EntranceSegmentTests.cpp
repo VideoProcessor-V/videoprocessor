@@ -183,9 +183,9 @@ namespace EntranceSegmentTestsNs
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingRebase)));
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairDeband)));
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairTextureRestore)));
-			// Placeholders: the held repair (A) slot until the net runner is wired, 4K route, refine, chroma.
+			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingRoute4k)));
+			// Placeholders: the held repair (A) slot until the net runner is wired, refine, chroma.
 			Assert::IsFalse(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairEncoding)));
-			Assert::IsFalse(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingRoute4k)));
 			Assert::IsFalse(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingRefine)));
 			Assert::IsFalse(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingChromaUpscale)));
 			Assert::IsFalse(EntranceSegment::Wired(Stage::None));
@@ -306,10 +306,10 @@ namespace EntranceSegmentTestsNs
 
 		TEST_METHOD(SegmentWithItsMovedSlotsOffLeavesTheFrameAndCallsNoModule)
 		{
-			// pipeline_slots_off = scaling.rebase, repair.deband, repair.texture_restore (every stage
-			// would run on this frame otherwise: factors 0.5, threshold 3, both detail stages on).
+			// pipeline_slots_off = scaling.rebase, repair.deband, repair.texture_restore, scaling.route_4k
+			// (every wired stage off so the segment never dispatches or touches null module pointers).
 			FakeState state;
-			for (Id id : { Id::ScalingRebase, Id::RepairDeband, Id::RepairTextureRestore })
+			for (Id id : { Id::ScalingRebase, Id::RepairDeband, Id::RepairTextureRestore, Id::ScalingRoute4k })
 				state.slots.SetEnabled(id, false);
 			FakeHost host;
 			EntranceSegment::Segment segment(host, state.Bind());
@@ -329,14 +329,15 @@ namespace EntranceSegmentTestsNs
 
 		TEST_METHOD(SegmentSeesExactlyTheSlotSwitchedOff)
 		{
-			// One of the three moved slots off at a time: the segment's walk lacks exactly that stage.
-			for (Id off : { Id::ScalingRebase, Id::RepairDeband, Id::RepairTextureRestore })
+			// One of the four wired slots off at a time: the segment's walk lacks exactly that stage.
+			const Id kWiredSlots[] = { Id::ScalingRebase, Id::RepairDeband, Id::RepairTextureRestore, Id::ScalingRoute4k };
+			for (Id off : kWiredSlots)
 			{
 				FakeState state;
 				state.slots.SetEnabled(off, false);
 				const std::vector<Stage> plan = EntranceSegment::Plan(state.slots);
 				Assert::IsFalse(Contains(plan, EntranceSegment::StageFor(off)));
-				for (Id on : { Id::ScalingRebase, Id::RepairDeband, Id::RepairTextureRestore })
+				for (Id on : kWiredSlots)
 					if (on != off)
 						Assert::IsTrue(Contains(plan, EntranceSegment::StageFor(on)));
 			}

@@ -441,12 +441,16 @@ namespace VideoProcessorTest
 				tp.initial_data = px.data();
 				return pl_tex_create(gpu, &tp);
 			};
-			// Hard stripes on the left, low-contrast fine texture on the right.
+			// Hard stripes on the left, low-contrast diagonal corner-passband 2D texture on the right:
+			// omega = (1.90, 1.90) rad/src-px -> radial 1.90*sqrt(2)*1.5 = 1.28*pi on 1.5x downscale (past polar
+			// ewa_lanczossharp's first Jinc zero at 1.22*pi while 1D 1.90*1.5 = 0.91*pi stays inside separable Mitchell +
+			// SSimDownscaler's passband, giving >= 4 codes separation), with 3x3 Sobel grad =
+			// 0.25 * (2 + 2*cos(1.90)) * 2*sin(1.90) * 11.5 = 7.36 < edgeLo (8.0) everywhere (ed == 0, w == 1).
 			pl_tex scene = makeSource([](int x, int y)
 			{
 				if (x < sw / 2)
 					return ((x / 12) % 2) ? 220.0 : 30.0;
-				return 128.0 + 5.0 * std::sin(x * 1.7) * std::cos(y * 1.3);
+				return 128.0 + 11.5 * std::sin(x * 1.90) * std::cos(y * 1.90);
 			});
 			uint32_t noiseState = 12345u;
 			auto noise = [&noiseState]()
@@ -567,9 +571,9 @@ namespace VideoProcessorTest
 			report += line;
 			// Edges: the edge map is interpolated between source pixels at a
 			// transition, so up to 2 codes of SSIM remain there.
-			// Texture half: blended must stay within 1 code of SSIM and closer to SSIM than faithful.
+			// Texture half: unconditional separation (SSIM vs faithful >= 3 codes) and blended follows SSIM (<= 1 code).
 			Assert::IsTrue(ssimMax <= 1 && edgeMax <= 2 && edgeSsimVsFaithful >= 4 &&
-				texMax <= 1 && (texSsimVsFaithful <= 1 || texMax < texBlendedVsFaithful),
+				texSsimVsFaithful >= 3 && texMax <= 1 && texMax < texBlendedVsFaithful,
 				ExtendedRangeGpuProbe::ToWide(report).c_str());
 
 			// 2. Grain: after a cut (dark -> grey noise) it snaps to the floor;

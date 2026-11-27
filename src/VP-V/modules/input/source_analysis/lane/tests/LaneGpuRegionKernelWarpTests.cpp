@@ -458,6 +458,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(PassFingerprintIsPinned)
 		{
 			constexpr uint64_t kPinned = 0x75043EEA311B17A7ull;
+			static_assert(kPinned != 0ull, "kPinned must be pinned");
 			const uint64_t fp = RegionStatsKernel::PassFingerprint();
 			char msg[120];
 			snprintf(msg, sizeof(msg), "P11_KERNEL_FINGERPRINT 0x%016llXull\n", static_cast<unsigned long long>(fp));
@@ -466,7 +467,7 @@ namespace VideoProcessorTest
 				L"the tap header decodes exact codes");
 			Assert::IsTrue(RegionStatsKernel::BodyGlsl().find("re_bands, blk, 0).zwyx") != std::string::npos &&
 				RegionStatsKernel::BodyGlsl().find("re_s5") != std::string::npos, L"the tap body swizzles the bands and writes aux");
-			Assert::IsTrue(kPinned == 0ull || fp == kPinned, L"the P11 pass GLSL changed: re-pin deliberately");
+			Assert::AreEqual(kPinned, fp, L"the P11 pass GLSL changed: re-pin deliberately");
 		}
 
 		// W23-B3 M2#9 (15c C3): RegionStatsKernel populates re_s2.xyz = (e1, e2, e3) and re_s4.w = N matching independent

@@ -2846,7 +2846,7 @@ void testQueueFrameRateRuleIsAPlainControl()
     require(select(QStringLiteral("queue.hdr")), "Hdr missing");
     require(!rateRule->isChecked() && !rateRule->isEnabled(),
         "A custom formula is not left alone by the frame-rate switch");
-    window.selectPage(QStringLiteral("VP-V")); QCoreApplication::processEvents();   // WAIVER-P8-04: the note is on VP-V's Profile use card
+    window.selectPage(QStringLiteral("VP-V")); requireControl<QTabWidget>(window, QStringLiteral("vpv.units"))->setCurrentWidget(requireControl<QWidget>(window, QStringLiteral("vpv.both"))); QCoreApplication::processEvents();   // WAIVER-P8-04: the note is on VP-V System > Profile use card
     require(requireControl<QLabel>(window, QStringLiteral("config.queue.rate_rule_note"))->isVisibleTo(&window),
         "A custom formula does not explain why the switch is off");
 
@@ -11264,7 +11264,7 @@ static const std::map<std::string, const char*>& CoverageAllowList()
         { "renderer:subtitle_padding_pixels", "legacy subtitle key" },
         { "renderer:subtitle_fit", "retired Screen setting (ignored)" },
         { "renderer:temporal_fill", "alias: legacy Subtitles switch for cleanup_fill temporal (cleanup_fill has the control)" },
-        { "renderer:pipeline_original_pathway", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.pathway); also read from [vprenderer]" },
+        { "renderer:cnn_residual_stabilise", "alias: legacy VP-V spelling for sharp_residual_stabilise (vpv.scaling.sharp_residual_stabilise has the control)" }, { "renderer:pipeline_original_pathway", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.pathway); also read from [vprenderer]" },
         { "renderer:retirement_a", "VP-V section (ADR-0023): the owner's Approve / Keep decision for retirement group A, stored in [vpv] by the VP-V page (vpv.retirement.decision_A); a UI-only record the renderer never reads" },
         { "renderer:retirement_b", "VP-V section (ADR-0023): the owner's Approve / Keep decision for retirement group B, stored in [vpv] by the VP-V page (vpv.retirement.decision_B); a UI-only record the renderer never reads" },
         { "renderer:retirement_c", "VP-V section (ADR-0023): the owner's Approve / Keep decision for retirement group C, stored in [vpv] by the VP-V page (vpv.retirement.decision_C); a UI-only record the renderer never reads" },

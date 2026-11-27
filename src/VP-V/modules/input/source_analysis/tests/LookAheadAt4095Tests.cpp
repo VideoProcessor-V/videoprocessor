@@ -34,6 +34,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -135,21 +136,57 @@ namespace LookAheadAt4095TestsNs
 	// One walk visit of the frame `sequence` of `source`.
 	void Walk(FakeImpl& impl, AnalysisLumaSource& source, uint64_t sequence)
 	{
-		gPrepared = &source;
+		struct PreparedScope
+		{
+			explicit PreparedScope(AnalysisLumaSource* s) { gPrepared = s; }
+			~PreparedScope() { gPrepared = nullptr; }
+			PreparedScope(const PreparedScope&) = delete;
+			PreparedScope& operator=(const PreparedScope&) = delete;
+		} preparedScope(&source);
 		std::vector<FakeQueued> frames(1);
 		frames[0].state = std::make_shared<FakeState>();
 		frames[0].state->displayMode = std::make_shared<FakeMode>();
 		frames[0].sourceSequence = sequence;
 		SourceResolution::SourceAheadView<FakeImpl, FakeQueued> view{ impl, frames };
 		SourceResolution::RunAheadWalk(view);
-		gPrepared = nullptr;
 	}
 
 	struct ComputeOnceGuard
 	{
-		ComputeOnceGuard() { ComputeOnce::SetEnabled(true); ComputeOnce::Global().Reset(); }
-		~ComputeOnceGuard() { ComputeOnce::Global().Reset(); ComputeOnce::SetEnabled(false); }
+		bool prevEnabled = false;
+		ComputeOnce::ThreadFrame prevFrame;
+		ComputeOnceGuard()
+			: prevEnabled(ComputeOnce::Enabled())
+			, prevFrame(ComputeOnce::Current())
+		{
+			ComputeOnce::SetEnabled(true);
+			ComputeOnce::Global().Reset();
+			ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+		}
+		~ComputeOnceGuard()
+		{
+			ComputeOnce::Global().Reset();
+			ComputeOnce::Current() = prevFrame;
+			ComputeOnce::SetEnabled(prevEnabled);
+		}
+		ComputeOnceGuard(const ComputeOnceGuard&) = delete;
+		ComputeOnceGuard& operator=(const ComputeOnceGuard&) = delete;
 	};
+
+	namespace
+	{
+		struct TapScope
+		{
+			const void* owner = nullptr;
+			bool active = false;
+			template <class Fn>
+			TapScope(const void* ow, Fn&& fn) : owner(ow), active(true) { Tap::Register(owner, std::forward<Fn>(fn)); }
+			void Release() { if (active) { Tap::Unregister(owner); active = false; } }
+			~TapScope() { Release(); }
+			TapScope(const TapScope&) = delete;
+			TapScope& operator=(const TapScope&) = delete;
+		};
+	}
 
 	int PrivateAheadRows(uint32_t& frames, uint64_t& calls)
 	{
@@ -364,46 +401,59 @@ namespace LookAheadAt4095TestsNs
 		// tap delivered; the walk reads that decode (the ramp's known pixel codes) and notes no private row of its own.
 		TEST_METHOD(WalkReadsTheSharedDecodeAfterProcess)
 		{
+			struct PlanePoolScope
+			{
+				~PlanePoolScope() { VpFrameAnalysis::ReleasePlanePool(); }
+			} poolScope;
+			struct HostConfigScope
+			{
+				VpFrameAnalysis::Host& host;
+				explicit HostConfigScope(VpFrameAnalysis::Host& h) : host(h) {}
+				~HostConfigScope() { host.Configure(false); }
+			};
+
 			ComputeOnceGuard guard;
 			const uint64_t S = 3000000000ull;
 			Ramp ramp;
-			VpFrameAnalysis::Host host;
 			SourceFrameView delivered;
 			bool got = false;
 			std::vector<uint16_t> deliveredLuma;
-			Tap::Register(&host, [&](const SourceFrameView& v) {
+			FakeImpl impl;
+			VpFrameAnalysis::Host host;
+			HostConfigScope hostScope(host);
+			TapScope tapScope(&impl, [&](const SourceFrameView& v) {
 				got = true;
 				delivered = v;
 				for (uint32_t y = 0; y < v.height; ++y)
 					for (uint32_t x = 0; x < v.width; ++x)
 						deliveredLuma.push_back(v.luma[static_cast<size_t>(y) * v.strideSamples + x]);
 			});
-			host.Owner(&host).Configure(true, false, false);
+			host.Owner(&impl).Configure(true, false, false);
 			host.Worker().Stop();
 			AnalysisLumaSource source = ramp.source;
 			VpFrameAnalysis::Host::AttachIfEnabled(source);
 			host.OnArrival(S, source, FrameAnalysis::Rect{}, 0, false);
 			host.Worker().Drain();
+			tapScope.Release();
 			Assert::IsTrue(got, L"the tap delivered the frame");
 			Assert::AreEqual<int>(4, delivered.msbShift);
 
 			SourceFrameView shared;
-			const bool found = VpFrameAnalysis::FindSharedViewOf12(S, source, shared);
+			Assert::IsFalse(VpFrameAnalysis::FindSharedViewOf12(S, source, shared, nullptr),
+				L"negative control: host-owned shared decode is isolated from unowned (nullptr) lookup");
+			const bool found = VpFrameAnalysis::FindSharedViewOf12(S, source, shared, &impl);
 			bool sameLuma = found && shared.width == delivered.width && shared.height == delivered.height;
 			for (uint32_t y = 0; sameLuma && y < shared.height; ++y)
 				for (uint32_t x = 0; sameLuma && x < shared.width; ++x)
 					sameLuma = shared.luma[static_cast<size_t>(y) * shared.strideSamples + x] == deliveredLuma[static_cast<size_t>(y) * shared.width + x];
-			Assert::IsFalse(VpFrameAnalysis::FindSharedViewOf12(S + 1, source, delivered), L"another frame is not the kept one");
+			Assert::IsFalse(VpFrameAnalysis::FindSharedViewOf12(S + 1, source, delivered, &impl), L"another frame is not the kept one");
 
-			FakeImpl impl;
 			Seen seen;
 			impl.vpv.sourceAnalysis.sourceMonitor.seen = &seen;
 			Walk(impl, source, S);
 			uint32_t frames = 0;
 			uint64_t calls = 0;
 			const int privateRows = PrivateAheadRows(frames, calls);
-			Tap::Unregister(&host);
-			host.Configure(false);
 
 			Assert::IsTrue(found, L"FindSharedViewOf12 finds the frame Process kept");
 			Assert::IsTrue(sameLuma, L"the kept decode is the delivered view");

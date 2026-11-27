@@ -1180,7 +1180,37 @@ namespace VideoProcessorTest
 								" got " + std::to_string(gotCode) + " exp " + std::to_string(expCode)).c_str());
 					}
 				}
-				report += "LUT " + std::to_string(lutN) + "^3 BTB/WTW face+edge+corner maxDelta=" + std::to_string(worstLut) + "\n";
+				// Mandatory in-test negative control (M1): exact same 6-probe BTB/WTW frame + 3D LUT with c.on = false
+				// proves libplacebo's unextended 3D LUT clips BTB probes up to LUT(0) and WTW probes down to LUT(1).
+				ErMoreCase mcOff = mc;
+				mcOff.c.on = false;
+				const ErMoreResult resOff = ErRender(gpu, fixture.Renderer(), pFrame, mcOff);
+				Assert::IsTrue(resOff.r.ok && !resOff.r.decision.Active(), L"unextended LUT negative control render failed");
+				int worstOff = 0;
+				for (size_t i = 0; i < patches.size(); ++i)
+				{
+					const double yv = (patches[i].y - 64) / 876.0;
+					const double cb = (patches[i].cb - 512) / 896.0;
+					const double cr = (patches[i].cr - 512) / 896.0;
+					const float inRgb[3] = {
+						static_cast<float>(yv + 2.0 * (1.0 - kr) * cr),
+						static_cast<float>(yv - 2.0 * kb * (1.0 - kb) / (1.0 - kr - kb) * cb - 2.0 * kr * (1.0 - kr) / (1.0 - kr - kb) * cr),
+						static_cast<float>(yv + 2.0 * (1.0 - kb) * cb)
+					};
+					float expectedRgb[3]{};
+					ExtendedRange::LutExtrapolate(view, inRgb, expectedRgb);
+					const int x = static_cast<int>(i * 32 + 16);
+					for (int ch = 0; ch < 3; ++ch)
+					{
+						const int expCode = static_cast<int>(std::lround(64.0 + 876.0 * expectedRgb[ch]));
+						worstOff = (std::max)(worstOff, std::abs(resOff.r.Channel(x, y, ch) - expCode));
+					}
+				}
+				Assert::IsTrue(worstOff > 25,
+					ToWide("M1 negative control: unextended 3D LUT (c.on=false) must clip BTB/WTW probes by > 25 codes, got " +
+						std::to_string(worstOff)).c_str());
+				report += "LUT " + std::to_string(lutN) + "^3 BTB/WTW face+edge+corner maxDelta=" + std::to_string(worstLut) +
+					" (off clipped maxDelta=" + std::to_string(worstOff) + ")\n";
 			}
 
 			// 3. GPU Timing Harness: 960x540 (half-4K) carry+restore (1:1 BT1886->2.4, 1.5x upscale) and 100% BTB/WTW LUT late restore.
@@ -1195,7 +1225,10 @@ namespace VideoProcessorTest
 			auto timeCase = [&](const char* label, const ErMoreCase& mc)
 			{
 				// Warm-up (shader compile & texture allocation).
-				Assert::IsTrue(ErRender(gpu, fixture.Renderer(), benchPlanes, mc).r.ok);
+				const ErMoreResult warm = ErRender(gpu, fixture.Renderer(), benchPlanes, mc);
+				Assert::IsTrue(warm.r.ok && warm.r.decision.Active() && warm.r.restores > 0);
+				Assert::IsTrue(warm.r.Channel(warm.r.width / 2, warm.r.height / 2, 0) > 940,
+					L"M1: WTW timing frame centre pixel must preserve super-white > 940");
 				pl_gpu_finish(gpu);
 				const int kRuns = 7;
 				std::vector<double> ms(kRuns);
@@ -1205,7 +1238,7 @@ namespace VideoProcessorTest
 					const ErMoreResult rr = ErRender(gpu, fixture.Renderer(), benchPlanes, mc);
 					pl_gpu_finish(gpu);
 					ms[i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-					Assert::IsTrue(rr.r.ok);
+					Assert::IsTrue(rr.r.ok && rr.r.Channel(rr.r.width / 2, rr.r.height / 2, 0) > 940);
 				}
 				std::sort(ms.begin(), ms.end());
 				char buf[160];
@@ -1240,6 +1273,105 @@ namespace VideoProcessorTest
 			fixture.CaptureLog(nullptr);
 			Logger::WriteMessage(report.c_str());
 			AssertCleanLibplaceboLogExceptPreOutputBug(log);
+		}
+
+		// H4 part 2: External .cube 3D LUTs with flat (0.0) or slightly negative (-0.05) top/bottom outer-cell
+		// slopes (e.g. clipped peak or spline overshoot in third-party .cube files) must never fold BTB upward
+		// above reference black (64) or fold WTW downward below reference white (940).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ExternalCubeNonPositiveBoundarySlopeDoesNotInvertBtbOrWtw)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ExternalCubeNonPositiveBoundarySlopeDoesNotInvertBtbOrWtw)
+		{
+			using namespace ExtendedRangeGpuProbe;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const int lutN = 17;
+			const std::vector<int> codes = { 4, 32, 64, 502, 940, 980, 1019 };
+			const Planes greys = Greys(codes, 32, 16);
+
+			auto buildBoundaryLut = [&](float outerStepDelta, uint64_t sig, std::vector<float>& outData) -> pl_custom_lut
+			{
+				// Interior [1..lutN-2] maps [1/16..15/16] monotonically across [0.08..0.92];
+				// outer cells [0..1] and [lutN-2..lutN-1] have cell delta = outerStepDelta (0.0 flat or -0.05 inverted).
+				auto axisVal = [&](int idx) -> float
+				{
+					if (idx == 0) return 0.08f - outerStepDelta;
+					if (idx == lutN - 1) return 0.92f + outerStepDelta;
+					const float t = static_cast<float>(idx - 1) / static_cast<float>(lutN - 3);
+					return 0.08f + 0.84f * t;
+				};
+				outData.assign(static_cast<size_t>(lutN) * lutN * lutN * 3u, 0.0f);
+				for (int b = 0; b < lutN; ++b)
+					for (int g = 0; g < lutN; ++g)
+						for (int r = 0; r < lutN; ++r)
+						{
+							const size_t idx = (static_cast<size_t>(b) * lutN + g) * lutN + r;
+							outData[idx * 3 + 0] = axisVal(r);
+							outData[idx * 3 + 1] = axisVal(g);
+							outData[idx * 3 + 2] = axisVal(b);
+						}
+				pl_custom_lut lut{};
+				lut.signature = sig;
+				lut.size[0] = lut.size[1] = lut.size[2] = lutN;
+				lut.data = outData.data();
+				return lut;
+			};
+
+			// Positive control: positive outerStepDelta (+0.05) extrapolates BTB strictly below mapped(64) and WTW strictly above mapped(940).
+			{
+				std::vector<float> posData;
+				const pl_custom_lut posLut = buildBoundaryLut(+0.05f, 0x45524834504F5301ull, posData);
+				ErMoreCase mc;
+				mc.c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+				mc.c.scale = 1.0;
+				mc.lut = &posLut;
+				const ErMoreResult res = ErRender(gpu, fixture.Renderer(), greys, mc);
+				Assert::IsTrue(res.r.ok && res.r.restores >= 2);
+				const auto got = Columns(res.r, static_cast<int>(codes.size()), 1.0);
+				Assert::IsTrue(got[0] < got[2] && got[6] > got[4], L"positive boundary slope must extrapolate BTB < black and WTW > white");
+			}
+
+			// Case A: Flat (0.0) outer boundary cell -> BTB must stay <= mapped(64) and WTW must stay >= mapped(940).
+			{
+				std::vector<float> flatData;
+				const pl_custom_lut flatLut = buildBoundaryLut(0.0f, 0x45524834464C5401ull, flatData);
+				ErMoreCase mc;
+				mc.c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+				mc.c.scale = 1.0;
+				mc.lut = &flatLut;
+				const ErMoreResult res = ErRender(gpu, fixture.Renderer(), greys, mc);
+				Assert::IsTrue(res.r.ok && res.r.restores >= 2);
+				const auto got = Columns(res.r, static_cast<int>(codes.size()), 1.0);
+				Assert::IsTrue(got[0] <= got[1] && got[1] <= got[2],
+					ToWide("flat boundary cell inverted BTB above black: " + Join(got)).c_str());
+				Assert::IsTrue(got[6] >= got[5] && got[5] >= got[4],
+					ToWide("flat boundary cell inverted WTW below white: " + Join(got)).c_str());
+			}
+
+			// Case B: Negative (-0.05) outer boundary cell -> BTB must never fold brighter than mapped(64)
+			// and WTW must never fold darker than mapped(940) (monotonicity / non-inversion invariant).
+			{
+				std::vector<float> negData;
+				const pl_custom_lut negLut = buildBoundaryLut(-0.05f, 0x455248344E454701ull, negData);
+				ErMoreCase mc;
+				mc.c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+				mc.c.scale = 1.0;
+				mc.lut = &negLut;
+				const ErMoreResult res = ErRender(gpu, fixture.Renderer(), greys, mc);
+				Assert::IsTrue(res.r.ok && res.r.restores >= 2);
+				const auto got = Columns(res.r, static_cast<int>(codes.size()), 1.0);
+				fixture.CaptureLog(nullptr);
+				AssertCleanLibplaceboLogExceptPreOutputBug(log);
+				Assert::IsTrue(got[0] <= got[2] && got[1] <= got[2],
+					ToWide("H4: negative outer-cell slope folded BTB brighter than reference black (got " + Join(got) + ")").c_str());
+				Assert::IsTrue(got[6] >= got[4] && got[5] >= got[4],
+					ToWide("H4: negative outer-cell slope folded WTW darker than reference white (got " + Join(got) + ")").c_str());
+			}
 		}
 	};
 }

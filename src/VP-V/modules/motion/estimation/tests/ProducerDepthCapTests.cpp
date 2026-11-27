@@ -47,13 +47,23 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(NoSkipWhenSlackIsPositiveOrPeriodUnknown)
 		{
-			MotionAhead::Producer producer;
-			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
+			struct ProducerStopGuard
+			{
+				MotionAhead::Producer& p;
+				explicit ProducerStopGuard(MotionAhead::Producer& prod) : p(prod) {}
+				~ProducerStopGuard() { p.Stop(); }
+				ProducerStopGuard(const ProducerStopGuard&) = delete;
+				ProducerStopGuard& operator=(const ProducerStopGuard&) = delete;
+			};
+
 			std::atomic<int> calls{ 0 };
+			auto seam = std::make_shared<MotionAhead::Producer::TestEngine>();
 			seam->job = [&](uint64_t, uint64_t) {
 				++calls;
 				return true;
 			};
+			MotionAhead::Producer producer;
+			ProducerStopGuard stopGuard(producer);
 			Assert::IsTrue(producer.StartForTest(seam));
 			producer.SetDepth(4);
 			producer.SetLead(4);
@@ -85,7 +95,28 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LateCoreJobSkipsRunKeepsLumaMarksNextPairNonContinuousAndSignalsBehind)
 		{
-			MotionAhead::Producer producer;
+			struct ProducerAndGateGuard
+			{
+				MotionAhead::Producer& p;
+				std::mutex& m;
+				std::condition_variable& cv;
+				bool& release;
+				ProducerAndGateGuard(MotionAhead::Producer& prod, std::mutex& mtx, std::condition_variable& cond, bool& rel)
+					: p(prod), m(mtx), cv(cond), release(rel) {}
+				~ProducerAndGateGuard()
+				{
+					{
+						std::lock_guard<std::mutex> lock(m);
+						release = true;
+					}
+					cv.notify_all();
+					p.Stop();
+				}
+				ProducerAndGateGuard(const ProducerAndGateGuard&) = delete;
+				ProducerAndGateGuard& operator=(const ProducerAndGateGuard&) = delete;
+			};
+
+			// Declared strictly before Producer so worker joins before captured stack state unwinds on throw.
 			std::mutex m;
 			std::condition_variable cv;
 			bool inJob2 = false;
@@ -112,6 +143,8 @@ namespace VideoProcessorTest
 				}
 				return true;
 			};
+			MotionAhead::Producer producer;
+			ProducerAndGateGuard guard(producer, m, cv, releaseJob2);
 			Assert::IsTrue(producer.StartForTest(seam));
 			producer.SetDepth(1);
 			producer.SetLead(1);
@@ -169,7 +202,27 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(HistoryBehindRenderGuardPreventsLateSkipping)
 		{
-			MotionAhead::Producer producer;
+			struct ProducerAndGateGuard
+			{
+				MotionAhead::Producer& p;
+				std::mutex& m;
+				std::condition_variable& cv;
+				bool& release;
+				ProducerAndGateGuard(MotionAhead::Producer& prod, std::mutex& mtx, std::condition_variable& cond, bool& rel)
+					: p(prod), m(mtx), cv(cond), release(rel) {}
+				~ProducerAndGateGuard()
+				{
+					{
+						std::lock_guard<std::mutex> lock(m);
+						release = true;
+					}
+					cv.notify_all();
+					p.Stop();
+				}
+				ProducerAndGateGuard(const ProducerAndGateGuard&) = delete;
+				ProducerAndGateGuard& operator=(const ProducerAndGateGuard&) = delete;
+			};
+
 			std::mutex m;
 			std::condition_variable cv;
 			bool inJob2 = false;
@@ -185,6 +238,8 @@ namespace VideoProcessorTest
 				}
 				return true;
 			};
+			MotionAhead::Producer producer;
+			ProducerAndGateGuard guard(producer, m, cv, releaseJob2);
 			Assert::IsTrue(producer.StartForTest(seam));
 			producer.SetDepth(1);
 			producer.SetLead(1);

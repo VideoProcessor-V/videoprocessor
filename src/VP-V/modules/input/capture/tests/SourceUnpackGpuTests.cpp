@@ -139,6 +139,62 @@ namespace VideoProcessorTest
 			Assert::IsTrue(ran > 40);
 		}
 
+		// Independent ITU-R BT.2100 12-bit narrow-range integer law (studio black 256, excursion 3504, full-range white 4095).
+		static uint16_t IndependentBt2100Limited12(uint32_t code12)
+		{
+			return static_cast<uint16_t>(256u + (static_cast<uint64_t>(code12) * 3504u + 2047u) / 4095u);
+		}
+
+		// Independent wire-bit packer written directly from HDMI 1.4a section 6.5.4 and R210 / R10b / R10l container specs
+		// (zero calls to DolbyVisionTunnelUnpackReference::ContainerBigEndian / ContainerShift).
+		static void PackWireDvTunnelWord(uint8_t out[4], VideoFrameEncoding container, int alignment,
+			uint16_t intensity12, uint16_t chroma12, uint32_t junkBits)
+		{
+			const uint32_t r8 = (static_cast<uint32_t>(chroma12) >> 4) & 0xFFu;
+			const uint32_t g8 = (static_cast<uint32_t>(intensity12) >> 4) & 0xFFu;
+			const uint32_t b8 = ((static_cast<uint32_t>(chroma12) & 0xFu) << 4) | (static_cast<uint32_t>(intensity12) & 0xFu);
+			const uint32_t jR = junkBits & 3u;
+			const uint32_t jG = (junkBits >> 2) & 3u;
+			const uint32_t jB = (junkBits >> 4) & 3u;
+			const uint32_t jPad = (junkBits >> 6) & 3u;
+			const bool highAligned = (alignment == 1);
+			const uint32_t r10 = highAligned ? ((r8 << 2) | jR) : ((jR << 8) | r8);
+			const uint32_t g10 = highAligned ? ((g8 << 2) | jG) : ((jG << 8) | g8);
+			const uint32_t b10 = highAligned ? ((b8 << 2) | jB) : ((jB << 8) | b8);
+			const uint32_t word = (container == VideoFrameEncoding::R210)
+				? ((jPad << 30) | (r10 << 20) | (g10 << 10) | b10)
+				: ((r10 << 22) | (g10 << 12) | (b10 << 2) | jPad);
+			if (container != VideoFrameEncoding::R10l)
+			{
+				out[0] = static_cast<uint8_t>((word >> 24) & 0xFFu);
+				out[1] = static_cast<uint8_t>((word >> 16) & 0xFFu);
+				out[2] = static_cast<uint8_t>((word >> 8) & 0xFFu);
+				out[3] = static_cast<uint8_t>(word & 0xFFu);
+			}
+			else
+			{
+				out[0] = static_cast<uint8_t>(word & 0xFFu);
+				out[1] = static_cast<uint8_t>((word >> 8) & 0xFFu);
+				out[2] = static_cast<uint8_t>((word >> 16) & 0xFFu);
+				out[3] = static_cast<uint8_t>((word >> 24) & 0xFFu);
+			}
+		}
+
+		// Independent wire-bit unpacker (for arbitrary random padded DV words in 4K test).
+		static uint16_t UnpackWireDvTap16(const uint8_t p[4], VideoFrameEncoding container, int alignment, bool fullRange)
+		{
+			const uint32_t word = (container != VideoFrameEncoding::R10l)
+				? ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]))
+				: ((uint32_t(p[3]) << 24) | (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[0]));
+			const uint32_t g10 = (container == VideoFrameEncoding::R210) ? ((word >> 10) & 0x3FFu) : ((word >> 12) & 0x3FFu);
+			const uint32_t b10 = (container == VideoFrameEncoding::R210) ? (word & 0x3FFu) : ((word >> 2) & 0x3FFu);
+			const uint32_t g8 = (alignment == 1) ? ((g10 >> 2) & 0xFFu) : (g10 & 0xFFu);
+			const uint32_t b8 = (alignment == 1) ? ((b10 >> 2) & 0xFFu) : (b10 & 0xFFu);
+			const uint32_t code12 = (g8 << 4) | (b8 & 0xFu);
+			const uint16_t tap12 = fullRange ? IndependentBt2100Limited12(code12) : static_cast<uint16_t>(code12);
+			return static_cast<uint16_t>(tap12 << 4);
+		}
+
 		TEST_METHOD(DvTunnelMatchesTheTapLawForEveryIntensity)
 		{
 			Harness h;
@@ -160,27 +216,14 @@ namespace VideoProcessorTest
 						std::vector<uint8_t> raw(req.rowBytes * hgt);
 						for (auto& b : raw)
 							b = static_cast<uint8_t>(h.Next() >> 9);
-						// Pixel n carries intensity code n (mod 4096) by building the word from the tap law's own shift.
-						const bool big = DolbyVisionTunnelUnpackReference::ContainerBigEndian(container);
-						const uint32_t shift = DolbyVisionTunnelUnpackReference::ContainerShift(container, alignment == 1);
+						// Pixel n carries intensity code n (mod 4096) via the independent wire-bit packer.
 						for (int y = 0; y < hgt; ++y)
 							for (int x = 0; x < w; ++x)
 							{
 								const uint32_t code = static_cast<uint32_t>(y * w + x) % 4096u;
 								uint8_t* p = raw.data() + req.rowBytes * y + static_cast<size_t>(x) * 4;
-								uint32_t word = big ? (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3] :
-									(uint32_t(p[3]) << 24) | (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | p[0];
-								// Place the 12-bit code in the intensity fields (HDMI 1.4a 6.5.4: high byte at bit 10+s, low nibble at bit s).
-								word &= ~((0xFFu << (10u + shift)) | (0xFu << shift));
-								word |= ((code >> 4) << (10u + shift)) | ((code & 0xFu) << shift);
-								if (big)
-								{
-									p[0] = uint8_t(word >> 24); p[1] = uint8_t(word >> 16); p[2] = uint8_t(word >> 8); p[3] = uint8_t(word);
-								}
-								else
-								{
-									p[3] = uint8_t(word >> 24); p[2] = uint8_t(word >> 16); p[1] = uint8_t(word >> 8); p[0] = uint8_t(word);
-								}
+								const uint16_t chroma12 = static_cast<uint16_t>(h.Next() & 0xFFFu);
+								PackWireDvTunnelWord(p, container, alignment, static_cast<uint16_t>(code), chroma12, h.Next());
 								Assert::AreEqual(code, uint32_t(DvTunnelTapLaw::Code12(p, container, alignment)), L"the test word does not carry its code");
 							}
 						h.RunBoth(req, raw, [&](const std::vector<uint16_t>& got, const wchar_t* route)
@@ -188,8 +231,9 @@ namespace VideoProcessorTest
 							for (int y = 0; y < hgt; ++y)
 								for (int x = 0; x < w; ++x)
 								{
-									const uint8_t* p = raw.data() + req.rowBytes * y + static_cast<size_t>(x) * 4;
-									const uint16_t want = DvTunnelTapLaw::Tap16(p, container, alignment, full);
+									const uint32_t code = static_cast<uint32_t>(y * w + x) % 4096u;
+									const uint16_t want12 = full ? IndependentBt2100Limited12(code) : static_cast<uint16_t>(code);
+									const uint16_t want = static_cast<uint16_t>(want12 << 4);
 									if (got[static_cast<size_t>(y) * w + x] != want)
 										Assert::Fail((std::wstring(route) + L": DV tap differs at (" + std::to_wstring(x) + L", " +
 											std::to_wstring(y) + L")").c_str());
@@ -207,6 +251,7 @@ namespace VideoProcessorTest
 			req.packing = packing;
 			req.width = w;
 			req.height = hgt;
+			req.chromaSubsampleY = fmt == AnalysisLumaFormat::P010 ? 2 : 1;
 			req.rowBytes = SourceUnpack::MinRowBytes(packing, w) + pad;
 			const bool twoPlane = fmt == AnalysisLumaFormat::P010 || fmt == AnalysisLumaFormat::P210;
 			const size_t chromaRows = fmt == AnalysisLumaFormat::P010 ? (hgt + 1) / 2 : hgt;
@@ -287,7 +332,7 @@ namespace VideoProcessorTest
 						for (int x = 0; x < w; ++x)
 						{
 							const uint8_t* p = raw.data() + req.rowBytes * y + static_cast<size_t>(x) * 4;
-							const uint16_t want = DvTunnelTapLaw::Tap16(p, c.container, c.alignment, c.full);
+							const uint16_t want = UnpackWireDvTap16(p, c.container, c.alignment, c.full);
 							if (got[static_cast<size_t>(y) * w + x] != want)
 								Assert::Fail((std::wstring(route) + L": 4K DV tap differs at (" + std::to_wstring(x) + L", " +
 									std::to_wstring(y) + L")").c_str());
@@ -356,6 +401,72 @@ namespace VideoProcessorTest
 			p210.rowBytes = 128;
 			p210.chromaSubsampleY = 1;
 			Assert::IsTrue(Validate(p210) == Cause::None, L"odd P210 height is accepted");
+
+			// W23-NEON-L2 (S2-M3): full-range YUV packings must refuse visibly with Cause::FullRangeYuv ("full-range yuv"),
+			// while DvTunnel with fullRange == true stays accepted.
+			Assert::AreEqual(std::string("full-range yuv"), std::string(CauseName(Cause::FullRangeYuv)));
+			for (const Packing yuvPacking : { Packing::Planar16, Packing::V210, Packing::Uyvy8 })
+			{
+				Request fullYuv;
+				fullYuv.packing = yuvPacking;
+				fullYuv.width = 64;
+				fullYuv.height = 8;
+				fullYuv.rowBytes = 256;
+				fullYuv.fullRange = true;
+				Assert::IsTrue(Validate(fullYuv) == Cause::FullRangeYuv, L"full-range YUV must refuse on GPU unpack");
+			}
+			Request dvFull;
+			dvFull.packing = Packing::DvTunnel;
+			dvFull.container = VideoFrameEncoding::R210;
+			dvFull.rgbBitAlignment = 1;
+			dvFull.width = 64;
+			dvFull.height = 8;
+			dvFull.rowBytes = 256;
+			dvFull.fullRange = true;
+			Assert::IsTrue(Validate(dvFull) == Cause::None, L"positive control: full-range DvTunnel is accepted");
+
+			// Cause::UploadedSizeDiffers & Cause::FullRangeYuv through Unpack() on WARP: LastCause() and LastError() are populated.
+			Harness h;
+			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
+			{
+				Request fullReq;
+				fullReq.packing = Packing::Planar16;
+				fullReq.width = 64;
+				fullReq.height = 8;
+				fullReq.rowBytes = 128;
+				fullReq.fullRange = true;
+				std::vector<uint8_t> raw(128 * 8, 0);
+				Assert::IsFalse(h.unpack->Unpack(fullReq, raw.data(), nullptr, &h.plane));
+				Assert::IsTrue(h.unpack->LastCause() == Cause::FullRangeYuv);
+				Assert::AreEqual(std::string("full-range yuv"), h.unpack->LastError());
+			}
+			{
+				Assert::AreEqual(std::string("uploaded size"), std::string(CauseName(Cause::UploadedSizeDiffers)));
+				pl_fmt rgba8 = pl_find_fmt(h.gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+				Assert::IsNotNull(rgba8);
+				Request validReq;
+				validReq.packing = Packing::Planar16;
+				validReq.width = 64;
+				validReq.height = 8;
+				validReq.rowBytes = 128;   // expects uploaded width == 32 texels and height >= 8
+
+				const int badDims[2][2] = { { 30, 8 }, { 32, 6 } };
+				for (const auto& dim : badDims)
+				{
+					pl_tex_params tp{};
+					tp.w = dim[0];
+					tp.h = dim[1];
+					tp.format = rgba8;
+					tp.sampleable = true;
+					pl_tex badUploaded = pl_tex_create(h.gpu, &tp);
+					Assert::IsNotNull(badUploaded);
+					const bool ok = h.unpack->Unpack(validReq, nullptr, badUploaded, &h.plane);
+					pl_tex_destroy(h.gpu, &badUploaded);
+					Assert::IsFalse(ok, L"mismatched uploaded texture dimensions must fail Unpack");
+					Assert::IsTrue(h.unpack->LastCause() == Cause::UploadedSizeDiffers);
+					Assert::IsFalse(h.unpack->LastError().empty());
+				}
+			}
 		}
 	};
 }

@@ -784,18 +784,36 @@ namespace PipelineSkeletonTestsNs
 			Assert::AreEqual(-0.375f, ChromaSiting::ShiftAfterResample(-0.5f, 0.75));   // 1440 -> 1080 class
 		}
 
-		// DVDM / CF-DV P5: all three DV display mapping slots are now Built (dm_pre landed in CF-DV P5 as a fixed modifying stage in its zone;
-		// dm_curve and dm_trims landed in CF-1 P3). Verify dm_pre's Built/modifying/non-movable contract and valid pipeline ordering.
-		TEST_METHOD(DvDisplayMappingPlaceholderIsMovableAndNonModifying)
+		// S6-M3 (DVDM / CF-DV P5 + CF-1 P3): all three DV display mapping slots (ColourDmPre, ColourDmCurve,
+		// ColourDmTrims) are Built; verify Status::Built, ZoneOf(id), and exact ContractOf(id) across all three.
+		TEST_METHOD(DvDisplayMappingSlotsAreBuiltWithExpectedContracts)
 		{
-			for (PipelineSlots::Id id : { PipelineSlots::Id::ColourDmPre })
+			for (PipelineSlots::Id id : { PipelineSlots::Id::ColourDmPre, PipelineSlots::Id::ColourDmCurve, PipelineSlots::Id::ColourDmTrims })
 			{
 				const PipelineSlots::Contract c = PipelineSlots::ContractOf(id);
-				Assert::IsFalse(c.movable);
-				Assert::IsTrue(c.modifies);
-				Assert::IsFalse(c.needsVectors);
-				Assert::IsFalse(c.needsOriginal);
-				Assert::IsTrue(PipelineSlots::Get(id).status == PipelineSlots::Status::Built);
+				Assert::IsTrue(PipelineSlots::Get(id).status == PipelineSlots::Status::Built,
+					L"every DV display-mapping slot must have Status::Built");
+				Assert::IsTrue(c.modifies, L"every DV display-mapping slot modifies the picture");
+				Assert::IsFalse(c.needsVectors, L"DV display-mapping slots do not require motion vectors");
+				Assert::IsFalse(c.needsOriginal, L"DV display-mapping slots do not require untouched original frame");
+				if (id == PipelineSlots::Id::ColourDmPre)
+				{
+					Assert::IsTrue(PipelineSlots::ZoneOf(id) == PipelineSlots::Zone::Host);
+					Assert::AreEqual(PipelineSlots::Light::Any, c.needLight);
+					Assert::IsFalse(c.movable, L"ColourDmPre is a fixed Host-zone slot");
+				}
+				else if (id == PipelineSlots::Id::ColourDmCurve)
+				{
+					Assert::IsTrue(PipelineSlots::ZoneOf(id) == PipelineSlots::Zone::Libplacebo);
+					Assert::AreEqual(PipelineSlots::Light::Target, c.needLight);
+					Assert::IsFalse(c.movable, L"ColourDmCurve is a fixed Libplacebo-zone slot (SlotContracts.h:26,81)");
+				}
+				else
+				{
+					Assert::IsTrue(PipelineSlots::ZoneOf(id) == PipelineSlots::Zone::OutputHooks);
+					Assert::AreEqual(PipelineSlots::Light::Target, c.needLight);
+					Assert::IsTrue(c.movable, L"ColourDmTrims is movable within OutputHooks");
+				}
 			}
 			std::string reason;
 			Assert::IsTrue(PipelineSlots::Validate(PipelineSlots::DefaultOrder(), &reason), W(reason).c_str());

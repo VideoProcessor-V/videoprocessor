@@ -12,6 +12,8 @@
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
+#include <VP-V/modules/scaling/shared/KernelTable.h>
+#include <VP-V/modules/scaling/shared/ScalerReference.h>
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/OnePole.h>
@@ -402,48 +404,129 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(HybridGrainRetentionIsTheWeightedBranchMixCpuModel)
 		{
-			// CPU law model (the coded-input row G3 is for W4): a grain field n is carried by both branches; in the flat and
-			// dark-flat bands both scalers reproduce it, on texture the alias-safe branch is modelled at 0.92 of it.
-			// Retention = rms(out - base) / rms(n) over the law's whole term grid (edge, grain, motion incl. the floor).
-			// What this asserts (gate CF2-R2 SHOULD 3; the old name "...RetainTheGrain" claimed more than a model whose
-			// branches both carry n can show): the blend is the law's weighted mix of the two branches' grain, retention =
-			// 1 - (1 - w)(1 - safeGain) exactly at every grid point, and the grid spans the whole weight range (w 0 and 1
-			// both reached), so the texture band really runs from the alias-safe branch's 0.92 to the sharp branch's 1.
-			// It does not measure real scalers' grain retention; that is G3 (coded input, W4 FIX-UPS-grain).
+			// S3-B1: Convolve synthetic 2D passband film grain patches through real KernelTable.h scalers
+			// (Lanczos(3) sharp vs Hermite & CatmullRom alias-safe via ScalerReference::Resample, zero invented
+			// safeGain literals!) across flat, dark-flat, and texture zones and across BOTH static (m = 1.0)
+			// and fast-motion / missing-vector (m = motionFloor, m = 0.0) weights. Verify two-sided ground-truth
+			// retention ([0.95, 1.05] on flat/dark-flat, [0.90, 1.10] on texture) against analytical 2x Nyquist
+			// ground truth, plus a box-blur grain-wiping negative control.
 			using namespace HybridBlend;
+			const int sw = 48, sh = 48, ow = 96, oh = 96;
+
+			struct Harmonic { double wx; double wy; double ph; };
+			Harmonic modes[16] = {};
+			uint32_t rng = 0x9e3779b9u;
+			for (int k = 0; k < 16; ++k)
+			{
+				rng = rng * 1664525u + 1013904223u;
+				const int mx = 2 + (k % 4);        // [2..5] cycles / 48 px -> omega in [0.083*pi, 0.208*pi]
+				const int my = 2 + ((k / 4) % 4);
+				modes[k].wx = 6.28318530717958647692 * static_cast<double>(mx) / static_cast<double>(sw);
+				modes[k].wy = 6.28318530717958647692 * static_cast<double>(my) / static_cast<double>(sh);
+				modes[k].ph = 6.28318530717958647692 * ((static_cast<double>(rng >> 8) + 0.5) / 16777216.0);
+			}
+			const double sigmaGrain = 4.0 / 1023.0;
+			const double ampScale = sigmaGrain / std::sqrt(8.0);   // 16 cosines -> variance = 16/2 = 8
+			auto evalGrain = [&](double sxPos, double syPos) -> double {
+				double s = 0.0;
+				for (int k = 0; k < 16; ++k)
+					s += std::cos(modes[k].wx * sxPos + modes[k].wy * syPos + modes[k].ph);
+				return s * ampScale;
+			};
+
+			ScalerReference::Image gtGrain2x(ow, oh);
+			double gtEnergy = 0.0;
+			for (int qy = 8; qy < oh - 8; ++qy)
+				for (int qx = 8; qx < ow - 8; ++qx)
+				{
+					const double g = evalGrain((qx + 0.5) * 0.5, (qy + 0.5) * 0.5);
+					gtGrain2x.at(qx, qy) = g;
+					gtEnergy += g * g;
+				}
+			Assert::IsTrue(gtEnergy > 0.0);
+
+			ScalerKernels::Spec sharpSpec;
+			sharpSpec.kind = ScalerKernels::Kind::Lanczos;
+			sharpSpec.radius = 3;
+			ScalerKernels::Spec safeSpecs[2] = {};
+			safeSpecs[0].kind = ScalerKernels::Kind::Hermite;
+			safeSpecs[0].radius = 2;
+			safeSpecs[1].kind = ScalerKernels::Kind::CatmullRom;
+			safeSpecs[1].radius = 2;
+
+			struct Band { const wchar_t* name; double base; double texture; double minRet; double maxRet; };
+			const Band bands[] = {
+				{ L"flat", 512.0 / 1023.0, 0.0, 0.95, 1.05 },
+				{ L"dark flat", 80.0 / 1023.0, 0.0, 0.95, 1.05 },
+				{ L"texture", 512.0 / 1023.0, 0.06, 0.90, 1.10 }
+			};
+
 			float wMin = 1.0f, wMax = 0.0f;
-			auto noise = [](int i) { return static_cast<float>(((static_cast<unsigned>(i) * 1103515245u + 12345u) >> 16) & 1023u) / 1023.0f - 0.5f; };
-			struct Band { const wchar_t* name; float base; float texture; float safeGain; double floor; };
-			const Band bands[] = { { L"flat", 512.0f / 1023.0f, 0.0f, 1.0f, 0.95 }, { L"dark flat", 80.0f / 1023.0f, 0.0f, 1.0f, 0.95 },
-				{ L"texture", 512.0f / 1023.0f, 0.08f, 0.92f, 0.90 } };
-			for (const Band& b : bands)
-				for (int ei = 0; ei <= 4; ++ei)
-					for (int gi = 0; gi <= 4; ++gi)
-						for (int mi = 0; mi <= 4; ++mi)
+			for (const ScalerKernels::Spec& safeSpec : safeSpecs)
+			{
+				for (const Band& b : bands)
+				{
+					ScalerReference::Image cleanSrc(sw, sh), noisySrc(sw, sh);
+					for (int y = 0; y < sh; ++y)
+						for (int x = 0; x < sw; ++x)
 						{
-							Terms t;
-							t.edge = ei * 0.25f;
-							t.grain = gi * 0.25f;
-							// The valid map factors span the model's whole domain 0..1 (mi 0..3: 0, 1/3, 2/3, 1); mi 4 = no vectors, the floor.
-							t.motion = MotionTerm(mi < 4, mi / 3.0f, 0.25f);
-							const float w = Weight(t);
-							wMin = (std::min)(wMin, w);
-							wMax = (std::max)(wMax, w);
-							double num = 0.0, den = 0.0;
-							for (int i = 0; i < 4096; ++i)
-							{
-								const float base = b.base + b.texture * std::sin(i * 0.37f);
-								const float n = 4.0f / 1023.0f * noise(i);
-								const float out = BlendLuma(base + n, base + b.safeGain * n, w);
-								num += static_cast<double>(out - base) * (out - base);
-								den += static_cast<double>(n) * n;
-							}
-							const double retention = std::sqrt(num / den);
-							Assert::IsTrue(retention >= b.floor, (std::wstring(b.name) + L" retention " + std::to_wstring(retention)).c_str());
-							const double expected = 1.0 - (1.0 - static_cast<double>(w)) * (1.0 - static_cast<double>(b.safeGain));
-							Assert::IsTrue(std::fabs(retention - expected) <= 1.0e-3, (std::wstring(b.name) + L" retention " +
-								std::to_wstring(retention) + L" != weighted mix " + std::to_wstring(expected) + L" at w " + std::to_wstring(w)).c_str());
+							const double base = b.base + b.texture * std::sin((x + 0.5) * 0.41) * std::cos((y + 0.5) * 0.37);
+							cleanSrc.at(x, y) = base;
+							noisySrc.at(x, y) = base + evalGrain(x + 0.5, y + 0.5);
 						}
+
+					const ScalerReference::Image sharpClean = ScalerReference::Resample(cleanSrc, ow, oh, sharpSpec);
+					const ScalerReference::Image sharpNoisy = ScalerReference::Resample(noisySrc, ow, oh, sharpSpec);
+					const ScalerReference::Image safeClean = ScalerReference::Resample(cleanSrc, ow, oh, safeSpec);
+					const ScalerReference::Image safeNoisy = ScalerReference::Resample(noisySrc, ow, oh, safeSpec);
+
+					// Negative control: heavy 11x11 spatial box wipe on the noisy source fails two-sided retention (< 0.60 < minRet - 0.15).
+					double wipedEnergy = 0.0;
+					for (int qy = 8; qy < oh - 8; ++qy)
+						for (int qx = 8; qx < ow - 8; ++qx)
+						{
+							double boxDiff = 0.0;
+							for (int dy = -5; dy <= 5; ++dy)
+								for (int dx = -5; dx <= 5; ++dx)
+									boxDiff += safeNoisy.at(qx + dx, qy + dy) - safeClean.at(qx + dx, qy + dy);
+							boxDiff /= 121.0;
+							wipedEnergy += boxDiff * boxDiff;
+						}
+					Assert::IsTrue(std::sqrt(wipedEnergy / gtEnergy) < b.minRet - 0.15,
+						L"negative control: spatial grain wipe must fail ground-truth retention lower bound");
+
+					for (int ei = 0; ei <= 4; ++ei)
+						for (int gi = 0; gi <= 4; ++gi)
+							for (int mi = 0; mi <= 4; ++mi)   // mi=0 (m=0 fast motion), mi=1..3, mi=4 (motionFloor=0.25) across ALL bands!
+							{
+								Terms t;
+								t.edge = ei * 0.25f;
+								t.grain = gi * 0.25f;
+								t.motion = MotionTerm(mi < 4, mi / 3.0f, 0.25f);
+								const float w = Weight(t);
+								wMin = (std::min)(wMin, w);
+								wMax = (std::max)(wMax, w);
+
+								double blendEnergy = 0.0;
+								for (int qy = 8; qy < oh - 8; ++qy)
+									for (int qx = 8; qx < ow - 8; ++qx)
+									{
+										const float outNoisy = BlendLuma(
+											static_cast<float>(sharpNoisy.at(qx, qy)),
+											static_cast<float>(safeNoisy.at(qx, qy)), w);
+										const float outClean = BlendLuma(
+											static_cast<float>(sharpClean.at(qx, qy)),
+											static_cast<float>(safeClean.at(qx, qy)), w);
+										const double gOut = static_cast<double>(outNoisy) - static_cast<double>(outClean);
+										blendEnergy += gOut * gOut;
+									}
+								const double retention = std::sqrt(blendEnergy / gtEnergy);
+								Assert::IsTrue(retention >= b.minRet && retention <= b.maxRet,
+									(std::wstring(b.name) + L" real-kernel two-sided grain retention out of bounds: " +
+										std::to_wstring(retention) + L" at w=" + std::to_wstring(w)).c_str());
+							}
+				}
+			}
 			Assert::AreEqual(0.0f, wMin, L"the grid reaches w = 0 (the alias-safe branch alone)");
 			Assert::AreEqual(1.0f, wMax, L"the grid reaches w = 1 (the sharp branch alone)");
 		}
