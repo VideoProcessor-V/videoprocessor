@@ -4993,36 +4993,7 @@ struct LibplaceboVideoRenderer::Impl
 	void DrainEntranceBeforeRender();   // VPV-HOOK P4-5: defined in VP-V/segments/EntranceHostMembers.inl
 	void PlanEntrance(pl_frame& renderImage, pl_frame& target, const pl_frame& image, uint64_t sourceSequence, double captureRateHz, double nominalSourceRateHz, const VideoState& state);   // VPV-HOOK P4 e: defined in VP-V/segments/EntrancePlanner.inl
 	void ResetEntrancePlan();   // VPV-HOOK P4 e: defined in VP-V/segments/EntrancePlanner.inl (the Original switch hands the planner outputs back to native)
-	bool DrawFrame(const pl_frame& source, const pl_frame& destination, pl_render_params& parameters, const pl_frame& image, uint64_t sourceSequence, uint64_t nextSourceSequence, bool cadenceRepeat, const pl_render_errors& renderErrors, const TemporalHistoryPolicy::Decision& temporalEntrance, bool extendedRangeRelabelled);   // VPV-HOOK P4 g: defined in VP-V/segments/EntranceHostMembers.inl
-
-	// S1, the entrance segment (VP-V/segments/EntranceSegment.h; WP-8, M2 steps 10-13): the input
-	// side at source size - re-base, [repair A], deband, texture restore / detail pulse, [4K route] -
-	// with its per-path rules, per-source-frame cache and B3 ring, behind ONE call per picture.
-	// The modules and their per-frame parameters stay here (Bindings); the host hands back the
-	// motion estimate ahead, B's field and the next frame's upload (S0) through this adapter.
-	struct EntranceHost final : EntranceSegment::Host
-	{
-		Impl& r;
-		explicit EntranceHost(Impl& impl) : r(impl) {}
-		pl_gpu Gpu() const override { return r.d3d11 ? r.d3d11->gpu : nullptr; }
-		pl_dispatch Dispatch() override { r.EnsureRebaseDispatch(); return r.rebaseDispatch; }
-		void EngageFallback(const std::string& id, const std::string& text) override { r.EngageFallback(id.c_str(), text); }
-		void ReleaseFallback(const std::string& id) override { r.ReleaseFallback(id.c_str()); }
-		bool FieldAhead(uint64_t a, uint64_t b, std::string& why) override { return r.EntranceOnceFieldAhead(a, b, why); }
-		Field FieldOf(uint64_t sequence) const override;   // VPV-HOOK P4 g (HA-P4g-S3): defined in VP-V/segments/EntranceHostMembers.inl
-		NextUpload Next() const override
-		{
-			return { r.dejudderNextUploadedSequence, r.dejudderNextTextures[0], r.dejudderNextTextures[1], r.dejudderRgbLuma != nullptr };
-		}
-		// Group D x A/E: the drain sees every entrance run; WP-5's T2 spans per stage.
-		void OnStagesRun() override { r.entranceDrain.NoteEntranceRun(); }
-		int BeginStageSpan(const char* name) override
-		{
-			return r.passTimerHook.Sampling() && r.d3d11 ? r.entranceSpans.Begin(r.d3d11->device, name) : -1;
-		}
-		void EndStageSpan(int span) override { r.entranceSpans.End(span); }
-	};
-	EntranceHost entranceHost{ *this };
+	EntranceSegment::HostAdapter<Impl> entranceHost{ *this };
 	EntranceSegment::Segment entrance{ entranceHost, EntranceBindings() };
 	using OwnedEntrance = EntranceSegment::OwnedEntrance;
 
@@ -5698,7 +5669,7 @@ struct LibplaceboVideoRenderer::Impl
 	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
 	void OrderFrameSlotHooks();   // VPV-HOOK P4-2: defined in VP-V/segments/CoreSegments.inl
 	void ReportRenderErrors();   // VPV-HOOK P4-4: defined in VP-V/segments/CoreSegments.inl
-	void CollectFrameHooks(pl_frame& baseTarget, pl_frame& renderImage, pl_frame& target, const int width, const int height, bool cadenceRepeat, uint64_t frameGeneration, uint64_t sourceSequence, double captureRateHz, const double nominalSourceRateHz, const VideoState& state, const VideoFrame& videoFrame, const std::shared_ptr<const QueuedFrame::ConvertedPayload>& convertedPayload, HdrPeakAnalysisCrop::TrustedPicture& hdrTrustedPicture, SubtitleCutPasteGeometry& relocatedSubtitle, SubtitleBoxPadding& safeSubtitlePadding, bool subtitleCompositionSucceeded, const pl_hook* submittedNls, const bool lowLatencyQueue, CustomHookChain::TemplateValues& hookTemplates, SigmaDeltaVectors::NextVectorGuard& nextVectorGuard, pl_render_params& frameParams, pl_render_errors& renderErrors, bool& extendedRangeRelabelled, TemporalHistoryPolicy::Decision& temporalEntrance);   // VPV-HOOK P4 f: defined in VP-V/segments/CoreSegments.inl
+	struct { SigmaDeltaVectors::NextVectorGuard nextVectorGuard; TemporalHistoryPolicy::Decision temporalEntrance; pl_render_errors renderErrors{}; bool extendedRangeRelabelled = false; } s3Frame;
 	// WP-12: VP's calibration glue (output.calibration_lut VP stage, patterns, calibration getters).
 	CalibrationLutHost::Adapter calibrationHost;
 	std::vector<const pl_hook*> userFrameHooks;   // the S2 edge: the user's shaders this frame
@@ -21272,13 +21243,8 @@ releaseDriftBaseRetention =
             customHooksPublishedLowLatency = lowLatencyQueue;
             PublishCustomShaderStatus();
         }
-        bool extendedRangeRelabelled = false;
-        pl_render_errors renderErrors{};
         pl_render_params frameParams{};
-        SigmaDeltaVectors::NextVectorGuard nextVectorGuard;   // VPV-HOOK P4 f (HA-P4f-S3): restores the sigma-delta's own vectors after this render
-        TemporalHistoryPolicy::Decision temporalEntrance;   // VPV-HOOK P4 f (HA-P4f-S3)
-        CollectFrameHooks(baseTarget, renderImage, target, width, height, cadenceRepeat, frameGeneration, sourceSequence, captureRateHz, nominalSourceRateHz, state, videoFrame, convertedPayload, hdrTrustedPicture, relocatedSubtitle, safeSubtitlePadding, subtitleCompositionSucceeded, submittedNls, lowLatencyQueue, hookTemplates, nextVectorGuard, frameParams, renderErrors, extendedRangeRelabelled, temporalEntrance);   // VPV-HOOK P4 f (HA-P4f-S3): the frame's hook list, render parameters and errors (CoreSegments.inl)
-        const auto drawFrame = [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) { return DrawFrame(source, destination, parameters, image, sourceSequence, nextSourceSequence, cadenceRepeat, renderErrors, temporalEntrance, extendedRangeRelabelled); };   // VPV-HOOK P4 g (HA-P4g-S3): the draw (EntranceHostMembers.inl); runs twice on an NLS retry
+        auto s3Guard = Vpv::HostAccess::CollectFrameHooks(*this, baseTarget, renderImage, target, width, height, cadenceRepeat, frameGeneration, sourceSequence, captureRateHz, nominalSourceRateHz, state, videoFrame, convertedPayload, hdrTrustedPicture, relocatedSubtitle, safeSubtitlePadding, subtitleCompositionSucceeded, submittedNls, lowLatencyQueue, hookTemplates, frameParams);   // VPV-HOOK
         const auto hookRender = NlsHookRecovery::RenderOwned(temporalRenderer.ProcessingRenderer(renderer), d3d11->gpu,   // Bill: the processing renderer keeps source peak-detection history
             renderImage, target, baseTarget, frameParams, frameHooks, submittedNls, [&]()
             {
@@ -21303,12 +21269,10 @@ releaseDriftBaseRetention =
                 dejudderExtras.dejudderNlsRetrySequence = sourceSequence;
                 occlusionMaskHook.SetFrame(nullptr, renderImage.crop, linearFallbackCrop);
                 assembleOverlays();
-            }, drawFrame);
+            }, [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) { return Vpv::HostAccess::DrawFrame(*this, source, destination, parameters, image, sourceSequence, nextSourceSequence, cadenceRepeat); });
         bool rendered = hookRender.rendered;
         repeatReuse.NoteRendered(repeatReuse.Key(), rendered && !hookRender.retried);   // WP-24 call 3 of 3
-        // Bug hunt 2026-10-17: B's carried vectors are for this present only;
-        // released here so the de-judder extras below never see them bound.
-        nextVectorGuard.Release();
+        s3Guard.Release();
         if (hookRender.retried)
         {
             renderParams.hooks = nullptr;
