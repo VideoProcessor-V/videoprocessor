@@ -24,7 +24,6 @@ namespace Vpv
 		bool sourceMonitorHistorySet = false;
 		bool sourceMonitorDvLogged = false;
 		SceneDetector12 sceneDetector12;
-		uint64_t sceneDetector12DomainKey = 0;
-		uint64_t sceneDetector12LastActiveGen = 0;
+		bool sceneDetectorSentinelArmed = false;
 	};
 }

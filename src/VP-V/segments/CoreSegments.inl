@@ -377,7 +377,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     }
     // output.dither switched off (pipeline_slots_off): no quantiser hook, libplacebo's dither.
     if (!h.pipelineSlots.Runs(PipelineSlots::Id::OutputDither))
-        DitherSlot::RemoveQuantisers(h.frameHooks, [&](const pl_hook* h) { return h.customHooks.IsQuantizerHook(h); });
+        DitherSlot::RemoveQuantisers(h.frameHooks, [&](const pl_hook* hook) { return h.customHooks.IsQuantizerHook(hook); });
     // Delta 5 (D5-1): the sigma-delta's code domain comes from this
     // frame's target, never from the shader rule: range, swapchain sample
     // depth and the colour depth it quantises to. A float or 16-bit
@@ -751,7 +751,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     // Only a quantiser submitted with this frame replaces libplacebo's dither (audit 2026-10-16:
     // a sigma-delta left out of the frame for its domain still cleared the dither).
     const bool quantiserInFrame = std::any_of(h.frameHooks.begin(), h.frameHooks.end(),
-        [&](const pl_hook* h) { return h.customHooks.IsQuantizerHook(h); });
+        [&](const pl_hook* hook) { return h.customHooks.IsQuantizerHook(hook); });
     if (DitherSlot::ClearsLibplaceboDither(quantiserInFrame, h.activeSettings.temporalDither == "off",
         h.pipelineSlots.Runs(PipelineSlots::Id::OutputDither)))
     {

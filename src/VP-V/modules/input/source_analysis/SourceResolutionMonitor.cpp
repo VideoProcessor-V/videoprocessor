@@ -1,5 +1,6 @@
 #include <pch.h>
 #include "SourceResolutionMonitor.h"
+#include "SourceAnalysisState.h"
 #include <VP-V/core/AnalysisLane.h>
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/RobustStats.h>

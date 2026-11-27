@@ -38,6 +38,7 @@ namespace VpLaneProducts
 		bool Prepare(pl_gpu gpu, pl_dispatch dispatch, VpSkeleton::Dims dims) override;
 		bool Step(KernelContext& c, uint32_t step) override;
 		void Release(pl_gpu gpu) override;
+		void Abandon() override;
 		std::string LastError() const override { return m_error; }
 		uint64_t PrivateBytes(VpSkeleton::Dims dims, bool laneForm) const override;
 		uint64_t ActualPrivateBytes(VpSkeleton::Dims dims) const override;
@@ -76,12 +77,14 @@ namespace VpLaneProducts
 		bool EnsureDummy(pl_gpu gpu);
 		bool AcquireP16Slot(pl_gpu gpu, uint64_t seq, int gw, int gh, bool hostReadable, pl_tex& outBlock, pl_tex& outPeriod,
 			std::shared_ptr<void>& outKeepAlive);
+		void DrainRetiredPools(pl_gpu gpu);
 		void ClearRecordedSlots();
 
 		pl_tex m_dummy = nullptr;           // the bands stand-in when P10 has none (1 x 1, never read); owned by the texture store
 		IStaticTextures* m_store = nullptr;
 		const void* m_host = nullptr;       // renderer host key for P16 publication and G8 sourceBits lookup
 		std::shared_ptr<P16Pool> m_p16Pool; // ring of fused P16 u6/u7 rgba32f texture pairs (owned via GpuTexBackend)
+		std::vector<std::shared_ptr<P16Pool>> m_retiredPools;   // H-02: live retiring pools kept until external keepAlive pins drop
 		VpUnit::CodingEvidence::GpuBlockOutput m_lastP16;
 		VpSkeleton::Dims m_p16AllocDims;
 		uint64_t m_p16AllocBytes = 0;

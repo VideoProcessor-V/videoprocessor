@@ -14388,7 +14388,7 @@ struct LibplaceboVideoRenderer::Impl
 					configuredScreenActive ? "available" : "disabled");
 			}
 		}
-		SceneDetectorResult sceneResult = Vpv::HostAccess::AnalyzeScene(*this, cadenceRepeat, analysisSource, reinterpret_cast<const uint16_t*>(yPixels), static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), state, sceneDetectionEnabled || automaticSourceCrop);   // VPV-HOOK
+		SceneDetectorResult sceneResult = Vpv::HostAccess::AnalyzeScene(*this, cadenceRepeat, analysisSource, reinterpret_cast<const uint16_t*>(yPixels), static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), sceneDetectorGeneration, state, sceneDetectionEnabled || automaticSourceCrop);   // VPV-HOOK
 		if (!cadenceRepeat && analysisSource.IsValid() &&
 			sceneDetectionEnabled)
 			sceneDetectionStatus.store(

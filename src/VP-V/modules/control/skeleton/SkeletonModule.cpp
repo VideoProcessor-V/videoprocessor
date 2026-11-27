@@ -1266,7 +1266,10 @@ namespace Vpv
 			void DetachMemoGpu(MemoHost& mh, bool gpuAlive, bool laneGpuDispatcher)
 			{
 				if (!mh.gpuDevice)
+				{
+					mh.memo->ReleaseGpuSpots();
 					return;
+				}
 				mh.memo->SetGpuDevice(nullptr);
 				// GF-P2b MUST-3 (detach side): while a lane is bound the presence is the lane's dispatcher only once the device is gone (the
 				// binder's rule, lane dispatcher || device); a memo without a lane is re-planned by PlanNoLaneGpu (pl_gpu known).
@@ -1946,15 +1949,16 @@ namespace Vpv
 					rec->plGpu.store(nullptr, std::memory_order_release);
 					std::atomic_store(&rec->sealObserver, std::shared_ptr<const IExternalDemand::SealObserver>());
 					std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
-					// Step 2: join worker bundle & release dispatcher while rec->d3d11Device is still readable.
-					if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
-						Teardown(st, false, true);
-					// Step 3: detach memo GPU device under ownerFillsMutex_ (never invert ownerFillsMutex_ -> memo->mutex_).
+					// Step 2: detach memo GPU spots BEFORE Teardown so memo-retained GPU pins (e.g. kCodingEvidence P16
+					// historyFrames = 2) drop while RegionStatsKernel::Release(gpu) can still destroy them cleanly on live pl_gpu.
 					{
 						std::lock_guard<std::mutex> lock(ownerFillsMutex_);
 						if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo))
-							DetachMemoGpu(*mh, true);     // R2: the memo's GPU spots and the owner textures go while the device lives
+							DetachMemoGpu(*mh, true);     // R2 + H-02: memo GPU spots & owner textures go while the device lives
 					}
+					// Step 3: join worker bundle & release dispatcher while rec->d3d11Device is still readable.
+					if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
+						Teardown(st, false, true);
 				}
 				// Step 4: drop unified HostRecord slot, external demand, and raiseSeen_ LAST (externalErasures_ kept bounded, never erased here).
 				records_.Remove(f.host, true);

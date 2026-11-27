@@ -11,7 +11,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 
 | Count | Value |
 |---|---|
-| Modules | 48 |
+| Modules | 49 |
 | Documented rows | 412 |
 | VP-V keys in code (outside Bill's schema lists) | 407 |
 | of which documented | 407 |
@@ -70,6 +70,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Control | `control.diagnostics` | partial | [README](../../src/VP-V/modules/control/diagnostics/README.md) | 5 | 5 | 1/5 |
 | Control | `control.config` | partial | [README](../../src/VP-V/modules/control/config/README.md) | 10 | 0 | 0/0 |
 | Control | `control.skeleton` | draft | [README](../../src/VP-V/modules/control/skeleton/README.md) | 15 | 8 | 8/8 |
+| Control | `control.renderer` | draft | [README](../../src/VP-V/modules/control/renderer/README.md) | 0 | 0 | 0/0 |
 
 ## Input
 
@@ -82,6 +83,7 @@ Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_an
 | `capture_display_fixes` | `input.capture` | general (startup) | bool | true, false | true |  | Config > VP-V page > Input > Main > Capture fixes (under test) > Capture / display fixes in Bill's code | off = Bill's earlier behaviour | fix under test (proposed retirement, group A); on = target-only full-screen takes the largest mode first and never an interlaced one, and a DeckLink Rec.601 source is recognised by its active lines (486/480 NTSC, 576 PAL); off = Bill's earlier behaviour. | not tiered |
 | `capture_path` | `input.capture` | profile ([vprenderer.Default] and matching profiles) | enum | standard, gpu | gpu | gpu | VP-V > Input > Main > Capture; also VP Renderer > Rendering > Fixes under test (upstream copy greyed while VP-V is on) | Original pathway sets `standard` (ADR-0019) | gpu = V210 / UYVY / HDYC unpacked on the GPU from the raw frame (byte for byte the same planes, about half the time at 4K, no CPU conversion); standard = the CPU formatters. status line: capture GPU unpack: CPU formatters for the session: <error> | same on all (not tiered) |
 | `capture_upload` | `input.capture` | profile ([vprenderer.Default] and matching profiles) | enum | auto, render, early | auto | auto | VP-V > Input > Advanced > Capture plumbing (expert); also VP Renderer > Rendering > Fixes under test (upstream copy greyed while VP-V is on) | Original pathway sets `render` (ADR-0019) | early = each raw frame uploaded on the conversion thread as it arrives (a second device and shared textures); render = the render thread uploads it; auto = early in every mode (VRAM-guarded; low-latency path only with efficiency_fixes off). status line: capture GPU unpack: CPU formatters for the session: <error> | same on all (not tiered) |
+| `decklink.ycbcr_12bit_capture` | `input.capture` | decklink (startup) | enum | v210, rgb12, off (auto is accepted and means v210) | v210 |  | Config > VP-V page > Input (both pathways) > 12-bit YCbCr signals (DeckLink) | n/a (VP-only) | DeckLink only, for a source sending 12-bit YCbCr 4:2:2: v210 = 10-bit 4:2:2 keeping below-black/above-white; rgb12 = the card's 12-bit RGB (clips BTB/WTW); off = refuse the signal. | not tiered |
 | `dejudder_pulldown` | `input.queue_timing` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | 0 | VP-V > Motion > Advanced > De-judder shaping (yours; the slider does not set these) | n/a (VP-only): unchanged by the Original pathway | Pulldown detection (experimental): film carried in a faster signal by repeated frames (24p as 2:3 in 60 Hz) is found and shown at its film rate | same on all (not tiered) |
 | `dv_compare_capture_folder` | `input.signal` | profile ([vprenderer.Default] and matching profiles) | string | a folder path without a double quote; empty = off | empty (off) |  | VP-V > Developer > Readouts (diagnostics) | Original pathway clears it (ADR-0019) | Diagnostic: folder for the Dolby Vision comparison capture shortcut (or a RECORD file) recording a short labelled clip of raw frames plus decoded metadata; empty falls back to the VP_DV_COMPARE_PATH environment variable, else off | same on all (not tiered) |
 | `dv_tunnel_fixes` | `input.signal` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Proposed retirement > Proven fixes (all on by default) | Original pathway sets `off` (ADR-0019) | Tunnel fixes: whole-raster SDR alignment probe, grey SDR exit, loss limit in source pictures and L2 trims before L8; off = before them. proposed for retirement (group A) | same on all (not tiered) |
@@ -125,7 +127,6 @@ Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_an
 | `target_latency_ms` | `input.queue_timing` | queue profile (queue.<name>) | int | 0 - 1000 (0 = off) | 0 (off) |  | VP-V page > Input > Queue target and low latency (DIV-D-10; off on the Original pathway) | n/a (VP-only): unchanged by the Original pathway | The queue target as a time (ms): VP turns it into target frames for each source rate so the delay (and the audio offset) stays about the same at 24p, 30p and 60p; one total delay, the recommended value being about 250 ms (4 frames at 24p) | same on all (not tiered) |
 | `timing_continuity_fixes` | `input.queue_timing` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Proposed retirement > Proven fixes (all on by default) | Original pathway sets `off` (ADR-0019) | A capture timestamp break is a gap, the dequeue checks a pair's times, the film clock re-bases on a signal-rate change and the timeline holds the last measured display rate; off = the earlier behaviour. proposed for retirement (group A) | same on all (not tiered) |
 | `use_frame_queue` | `input.queue_timing` | general (startup) | bool | true, false | true |  | Config > General page > General behavior > Use the frame queue | Bill has the main-window use-queue check only; the key saves its start state | The renderer's frame queue at start (the main window's use-queue check); on is the normal setting. | not tiered |
-| `ycbcr_12bit_capture` | `input.capture` | decklink (startup) | enum | v210, rgb12, off (auto is accepted and means v210) | v210 |  | Config > VP-V page > Input (both pathways) > 12-bit YCbCr signals (DeckLink) | n/a (VP-only) | DeckLink only, for a source sending 12-bit YCbCr 4:2:2: v210 = 10-bit 4:2:2 keeping below-black/above-white; rgb12 = the card's 12-bit RGB (clips BTB/WTW); off = refuse the signal. | not tiered |
 
 ## Motion
 
@@ -504,7 +505,7 @@ Modules: `output.calibration_lut`, `output.dither`, `output.presentation`.
 
 ## Control
 
-Modules: `control.net_runtime`, `control.diagnostics`, `control.config`, `control.skeleton`.
+Modules: `control.net_runtime`, `control.diagnostics`, `control.config`, `control.skeleton`, `control.renderer`.
 
 | Key | Module | Section | Type | Range / values | Default | Golden default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|---|---|

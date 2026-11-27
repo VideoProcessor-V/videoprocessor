@@ -223,6 +223,6 @@ namespace Vpv
 		template<class HostImpl, class AnalysisSourceT>
 		static SceneDetectorResult AnalyzeScene(HostImpl& i, bool cadenceRepeat, const AnalysisSourceT& analysisSource,
 			const uint16_t* yPixels, size_t width, size_t height, size_t p010RowBytes,
-			uint64_t sourceSequence, int64_t timingTimestamp, const VideoState& state, bool enabled);
+			uint64_t sourceSequence, int64_t timingTimestamp, uint64_t sceneDetectorGeneration, const VideoState& state, bool enabled);
 	};
 }

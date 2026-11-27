@@ -496,6 +496,9 @@ namespace Vpv
 			m_dispatch = nullptr;
 			m_attributionWatched = false;
 			m_lane = nullptr;
+			for (std::unique_ptr<VpLaneProducts::IProductKernel>& k : m_kernels)
+				if (k)
+					k->Abandon();
 			m_statics.Abandon();
 			for (Tap& t : m_taps)
 			{

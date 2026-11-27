@@ -185,6 +185,32 @@ namespace VpLaneProducts
 			m_p16Pool->Abandon();
 			m_p16Pool.reset();
 		}
+		for (std::shared_ptr<P16Pool>& p : m_retiredPools)
+			if (p)
+				p->Abandon();
+		m_retiredPools.clear();
+	}
+
+	void RegionStatsKernel::DrainRetiredPools(pl_gpu gpu)
+	{
+		if (m_retiredPools.empty())
+			return;
+		std::vector<std::shared_ptr<P16Pool>> remaining;
+		for (std::shared_ptr<P16Pool>& pool : m_retiredPools)
+		{
+			if (!pool)
+				continue;
+			if (gpu != nullptr && pool->gpu == gpu && !pool->abandoned)
+				pool->DrainRetired(gpu);
+			bool hasRetired = false;
+			{
+				std::lock_guard<std::mutex> lk(pool->mutex);
+				hasRetired = !pool->retired.empty();
+			}
+			if (!pool->graveyard.empty() || hasRetired)
+				remaining.push_back(std::move(pool));
+		}
+		m_retiredPools.swap(remaining);
 	}
 
 	bool RegionStatsKernel::LastP16Output(VpUnit::CodingEvidence::GpuBlockOutput* out) const
@@ -232,8 +258,20 @@ namespace VpLaneProducts
 					else
 						s.reset();
 				}
-				m_p16Pool->DrainRetired(m_p16Pool->gpu);
-				m_p16Pool->Abandon();
+				if (!m_p16Pool->abandoned && m_p16Pool->gpu == gpu)
+				{
+					m_p16Pool->DrainRetired(gpu);
+					if (!m_p16Pool->graveyard.empty())
+						m_retiredPools.push_back(std::move(m_p16Pool));
+					else
+						m_p16Pool.reset();
+				}
+				else
+				{
+					// Different/dead GPU device: abandon without touching the foreign device.
+					m_p16Pool->Abandon();
+					m_p16Pool.reset();
+				}
 				m_p16AllocBytes = 0;
 			}
 			m_p16Pool = std::make_shared<P16Pool>();
@@ -243,6 +281,7 @@ namespace VpLaneProducts
 		{
 			m_p16Pool->DrainRetired(gpu);
 		}
+		DrainRetiredPools(gpu);
 		std::shared_ptr<P16Pool::TexPair>& s = m_p16Pool->slots[static_cast<size_t>(seq % kP16RingSlots)];
 		if (!s || s->block == nullptr || s->period == nullptr || s->gw != gw || s->gh != gh || s->hostReadable != hostReadable)
 		{
@@ -624,8 +663,9 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		m_lastP16 = VpUnit::CodingEvidence::GpuBlockOutput();
 		if (m_p16Pool)
 		{
-			// M-03: move externally-pinned slots (use_count > 1) to graveyard instead of calling pl_tex_destroy while
-			// an external keepAlive still references them; drain all unpinned pairs cleanly on this GPU-legal thread.
+			// H-02 / M-03: move externally-pinned slots (use_count > 1) to graveyard instead of calling pl_tex_destroy
+			// while an external keepAlive still references them; retain the retiring pool WITHOUT calling Abandon() while
+			// pl_gpu is alive so DrainRetired(gpu) / later Release(gpu) destroys every pl_tex once external pins drop.
 			for (std::shared_ptr<P16Pool::TexPair>& s : m_p16Pool->slots)
 			{
 				if (s && s.use_count() > 1)
@@ -633,14 +673,47 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 				else
 					s.reset();
 			}
-			m_p16Pool->DrainRetired(gpu);
-			m_p16Pool->Abandon();
-			m_p16Pool.reset();
+			if (gpu != nullptr && m_p16Pool->gpu == gpu && !m_p16Pool->abandoned)
+			{
+				m_p16Pool->DrainRetired(gpu);
+				if (!m_p16Pool->graveyard.empty())
+					m_retiredPools.push_back(std::move(m_p16Pool));
+				else
+					m_p16Pool.reset();
+			}
+			else
+			{
+				m_p16Pool->Abandon();
+				m_p16Pool.reset();
+			}
 		}
+		DrainRetiredPools(gpu);
 		m_p16AllocDims = VpSkeleton::Dims{ 0, 0 };
 		m_p16AllocBytes = 0;
 		if (m_store != nullptr)
 			m_store->Forget(this);   // the store destroys the stand-in
+		m_dummy = nullptr;
+	}
+
+	void RegionStatsKernel::Abandon()
+	{
+		// M-01: dead-device teardown — abandon all P16 pools and clear static pointers without calling libplacebo.
+		ClearRecordedSlots();
+		if (m_host != nullptr)
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);
+		m_lastP16 = VpUnit::CodingEvidence::GpuBlockOutput();
+		if (m_p16Pool)
+		{
+			m_p16Pool->Abandon();
+			m_p16Pool.reset();
+		}
+		for (std::shared_ptr<P16Pool>& p : m_retiredPools)
+			if (p)
+				p->Abandon();
+		m_retiredPools.clear();
+		m_p16AllocDims = VpSkeleton::Dims{ 0, 0 };
+		m_p16AllocBytes = 0;
+		m_store = nullptr;
 		m_dummy = nullptr;
 	}
 

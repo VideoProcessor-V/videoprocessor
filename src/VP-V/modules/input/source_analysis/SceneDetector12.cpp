@@ -220,7 +220,7 @@ namespace Vpv
 
 				const size_t index = row * kColumns + column;
 				current.luma[index] = luma12;
-				current.histogram[(std::min)<size_t>(luma12 / kHistogramBinWidth12, kHistogramBins - 1)]++;
+				current.histogram[(std::min)(static_cast<size_t>(luma12 / kHistogramBinWidth12), kHistogramBins - 1)]++;
 				totalLuma += luma12;
 				if (luma12 <= kDarkSampleMax12)
 					++darkSampleCount;
@@ -231,7 +231,7 @@ namespace Vpv
 		result.sampleCount = static_cast<uint32_t>(sampleCount);
 		current.averageLuma = static_cast<uint32_t>(totalLuma / sampleCount);
 		current.valid = true;
-		out.averageLuma12 = static_cast<uint16_t>((std::min)<uint32_t>(kLumaMax, current.averageLuma));
+		out.averageLuma12 = static_cast<uint16_t>((std::min)(kLumaMax, current.averageLuma));
 		// Keep SceneDetectorResult::averageLuma in 10-bit [0..1023] (exact >> 2) for Bill's UpdateNlsForFrame.
 		result.averageLuma = static_cast<uint16_t>(out.averageLuma12 / kScale10To12);
 		result.status = m_previous.valid ? SceneDetectorStatus::Active : SceneDetectorStatus::Warming;
@@ -308,9 +308,9 @@ namespace Vpv
 
 		if (sceneEvent)
 		{
-			const uint64_t duration = (std::max)<uint64_t>(1, input.frameDuration);
+			const uint64_t duration = (std::max)(uint64_t{ 1 }, input.frameDuration);
 			const uint64_t cooldown = (20000000ULL + duration - 1) / duration;
-			m_framesUntilNextEvent = static_cast<uint32_t>((std::min)<uint64_t>(cooldown, 300));
+			m_framesUntilNextEvent = static_cast<uint32_t>((std::min)(cooldown, uint64_t{ 300 }));
 			result.safeBoundary = true;
 			result.eventId = ++m_nextEventId;
 		}

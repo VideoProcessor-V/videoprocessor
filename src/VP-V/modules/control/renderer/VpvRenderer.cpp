@@ -10,9 +10,9 @@
 
 #include <type_traits>
 
-static_assert(std::is_base_of_v<LibplaceboVideoRenderer, Vpv::Renderer>,
+static_assert(std::is_base_of<LibplaceboVideoRenderer, Vpv::Renderer>::value,
 	"Vpv::Renderer must inherit publicly from LibplaceboVideoRenderer");
-static_assert(std::is_nothrow_destructible_v<Vpv::Renderer>,
+static_assert(std::is_nothrow_destructible<Vpv::Renderer>::value,
 	"Vpv::Renderer must not throw from its destructor");
 
 namespace Vpv

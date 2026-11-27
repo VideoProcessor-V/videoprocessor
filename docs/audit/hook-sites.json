@@ -4932,29 +4932,6 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0172",
-   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 14391,
-   "end": 14391,
-   "anchor": {
-    "symbol": "RenderLocked",
-    "before": [
-     "}",
-     "}"
-    ],
-    "after": [
-     "if (!cadenceRepeat && analysisSource.IsValid() &&"
-    ]
-   },
-   "lines": [
-    "\t\tSceneDetectorResult sceneResult = Vpv::HostAccess::AnalyzeScene(*this, cadenceRepeat, analysisSource, reinterpret_cast<const uint16_t*>(yPixels), static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), state, sceneDetectionEnabled || automaticSourceCrop);   // VPV-HOOK"
-   ],
-   "text": "SceneDetectorResult sceneResult = Vpv::HostAccess::AnalyzeScene(*this, cadenceRepeat, analysisSource, reinterpret_cast<const uint16_t*>(yPixels), static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), state, sceneDetectionEnabled || automaticSourceCrop);",
-   "gate": "allowed",
-   "seam": null,
-   "expiry": null
-  },
-  {
    "id": "LVR.cpp-0173",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
    "start": 20712,
@@ -5411,6 +5388,29 @@
     "                return Vpv::HostAccess::DrawFrame(*this, source, destination, parameters, image, sourceSequence, nextSourceSequence, cadenceRepeat);   // VPV-HOOK"
    ],
    "text": "return Vpv::HostAccess::DrawFrame(*this, source, destination, parameters, image, sourceSequence, nextSourceSequence, cadenceRepeat);",
+   "gate": "allowed",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0186",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 14391,
+   "end": 14391,
+   "anchor": {
+    "symbol": "RenderLocked",
+    "before": [
+     "}",
+     "}"
+    ],
+    "after": [
+     "if (!cadenceRepeat && analysisSource.IsValid() &&"
+    ]
+   },
+   "lines": [
+    "\t\tSceneDetectorResult sceneResult = Vpv::HostAccess::AnalyzeScene(*this, cadenceRepeat, analysisSource, reinterpret_cast<const uint16_t*>(yPixels), static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), sceneDetectorGeneration, state, sceneDetectionEnabled || automaticSourceCrop);   // VPV-HOOK"
+   ],
+   "text": "SceneDetectorResult sceneResult = Vpv::HostAccess::AnalyzeScene(*this, cadenceRepeat, analysisSource, reinterpret_cast<const uint16_t*>(yPixels), static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes, sourceSequence, videoFrame.GetTimingTimestamp(), sceneDetectorGeneration, state, sceneDetectionEnabled || automaticSourceCrop);",
    "gate": "allowed",
    "seam": null,
    "expiry": null

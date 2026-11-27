@@ -152,6 +152,8 @@ namespace VpLaneProducts
 		// Record pass `step` (0..Steps()-1) of frame c.seq. Deterministic; false (c.error set) on failure.
 		virtual bool Step(KernelContext& c, uint32_t step) = 0;
 		virtual void Release(pl_gpu gpu) = 0;
+		// M-01: dead-device teardown (device died without GpuReleased): abandon private GPU pools without calling libplacebo.
+		virtual void Abandon() {}
 		virtual std::string LastError() const { return std::string(); }
 		// Private video memory the kernel holds outside the product textures (working textures the VRAM governor does not
 		// see) at `dims`; `laneForm`: the lane form (a second working set) is wanted too. The live form's set is always counted.
