@@ -2557,6 +2557,17 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
 
     if (u_reuse_luma_weights < 0.5)
     {
+        // HIGH-1 (s3.5): When Pass 3C DPB v2 is active, taper strictly carried/anchor chroma weights (refRole >= 2)
+        // post-normalizer BEFORE blend & Layer-4 guard (leaving local prevPeak/nextPeak and Layer-4 grain add-back untouched!).
+        if (u_enable_dpb_bank_v2 > 0.5 && u_fade_keep < 1.0)
+        {
+            for (int b = 0; b < 3; ++b)
+            {
+                if (K > 0 && td_ref_role(0) >= 2) bandW[b].x *= u_fade_keep;
+                if (K > 1 && td_ref_role(1) >= 2) bandW[b].y *= u_fade_keep;
+                if (K > 2 && td_ref_role(2) >= 2) bandW[b].z *= u_fade_keep;
+            }
+        }
         for (int b = 0; b < 3; ++b)
         {
             bool bandVeto = isFace || focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
@@ -3461,9 +3472,10 @@ imageStore(cell_diag_flags, cell, vec4(0.0));
 imageStore(warp_diag, cell, vec4(0.0));
 )GLSL";
 
-		// ---- Pillar-2 Speedup #2: 100% GPU-Resident 32-Slot Chroma Rolling-Median A2ePriorHistory ----
+		// ---- Pillar-2 Speedup #2 + BLOCKER-2: 100% GPU-Resident 32-Slot Chroma Rolling-Median A2ePriorHistory ----
 		// Dispatch: 1x1x1 WG of 12 threads (tid 0..11 -> chIdx = tid / 6, sub = tid % 6, b = sub / 2, ac = sub & 1).
-		// Preserves savedUnsplitG in (0, chIdx).w and eliminates mid-frame pl_tex_download/upload sync stalls!
+		// Mirrors CPU A2ePriorHistory::ApplyCapAndRecord 1:1 (role-isolated >=2 cap, post-cap write, monotonic time pruning,
+		// frozen-history retention across long fades) while preserving savedUnsplitG in (0, chIdx).w!
 		constexpr const char* kPassChromaEbHistoryUpdate = R"GLSL(
 int tid = int(gl_LocalInvocationID.x);
 if (tid >= 12)
@@ -3490,69 +3502,122 @@ float candTau = (rawSelf.z >= 1.5 && !td_is_bad(rawSelf.y) && rawSelf.y > 0.0)
     ? rawSelf.y : ((rawOther.z >= 1.5 && !td_is_bad(rawOther.y) && rawOther.y > 0.0) ? rawOther.y : 0.0);
 bool candValid = rawSelfValid || rawOtherValid;
 
+vec4 ringEntries[32];
+float capVals[32];
+int nCap = 0;
 float sameVals[32];
 int nSame = 0;
 float anyVals[32];
 int nAny = 0;
+bool hasFrozen = false;
+float bestFrozenT = -1e30;
+float lastFrozenU = 0.0;
+
 for (int i = 0; i < 32; ++i)
 {
     vec4 e = resetCut ? vec4(0.0) : texelFetch(eb_hist_in, ivec2(i, row), 0);
-    bool ok = !resetCut && (e.w > 0.5) && !td_is_bad(e.x) && ((nowSec - e.y) <= horizonSec);
+    bool timeOk = freezeHist || ((nowSec >= e.y) && ((nowSec - e.y) <= horizonSec));
+    bool ok = !resetCut && (e.w > 0.5) && !td_is_bad(e.x) && !td_is_bad(e.y) && timeOk;
+    ringEntries[i] = ok ? e : vec4(0.0);
     if (ok)
     {
+        int eRole = int(round(e.z));
         anyVals[nAny] = e.x;
         nAny += 1;
-        if (curRole > 0 && int(round(e.z)) == curRole)
+        if (curRole > 0 && eRole == curRole)
         {
             sameVals[nSame] = e.x;
             nSame += 1;
         }
+        if (curRole == 0 || eRole == 0 || eRole == curRole)
+        {
+            capVals[nCap] = e.x;
+            nCap += 1;
+        }
+        if (!hasFrozen || e.y >= bestFrozenT)
+        {
+            hasFrozen = true;
+            bestFrozenT = e.y;
+            lastFrozenU = e.x;
+        }
     }
-    vec4 storeE = ok ? e : vec4(0.0);
-    if (!resetCut && !freezeHist && candValid && i == writeSlot)
-        storeE = vec4(candU, nowSec, float(curRole), 1.0);
-    imageStore(eb_hist_out, ivec2(i, row), storeE);
-}
-
-int nUse = (nSame > 0) ? nSame : nAny;
-float work[32];
-for (int i = 0; i < nUse; ++i)
-    work[i] = (nSame > 0) ? sameVals[i] : anyVals[i];
-for (int i = 1; i < nUse; ++i)
-{
-    float key = work[i];
-    int j = i - 1;
-    while (j >= 0 && work[j] > key)
-    {
-        work[j + 1] = work[j];
-        j -= 1;
-    }
-    work[j + 1] = key;
-}
-float medU = 0.0;
-bool hasMed = (nUse > 0);
-if (hasMed)
-{
-    int mid = nUse / 2;
-    medU = ((nUse & 1) != 0) ? work[mid] : (0.5 * (work[mid - 1] + work[mid]));
 }
 
 float outU = candU;
 float outTau = candTau;
 bool outOk = candValid;
+
 if (!resetCut)
 {
-    if (!candValid && hasMed)
+    if (freezeHist)
     {
-        outU = medU;
-        outTau = 0.0;
-        outOk = true;
+        if (!candValid && hasFrozen)
+        {
+            outU = lastFrozenU;
+            outTau = 0.0;
+            outOk = true;
+        }
+        else if (candValid && hasFrozen && lastFrozenU > TD_NUM_FLOOR && outU > u_cap_factor * lastFrozenU)
+        {
+            outU = u_cap_factor * lastFrozenU;
+        }
     }
-    else if (candValid && hasMed && medU > TD_NUM_FLOOR && outU > u_cap_factor * medU)
+    else if (!candValid)
     {
-        outU = u_cap_factor * medU;
+        int nHold = (nSame > 0) ? nSame : nAny;
+        if (nHold > 0)
+        {
+            float work[32];
+            for (int i = 0; i < nHold; ++i)
+                work[i] = (nSame > 0) ? sameVals[i] : anyVals[i];
+            for (int i = 1; i < nHold; ++i)
+            {
+                float key = work[i];
+                int j = i - 1;
+                while (j >= 0 && work[j] > key)
+                {
+                    work[j + 1] = work[j];
+                    j -= 1;
+                }
+                work[j + 1] = key;
+            }
+            int mid = nHold / 2;
+            outU = ((nHold & 1) != 0) ? work[mid] : (0.5 * (work[mid - 1] + work[mid]));
+            outTau = 0.0;
+            outOk = true;
+        }
+    }
+    else
+    {
+        if (nCap >= 2)
+        {
+            float work[32];
+            for (int i = 0; i < nCap; ++i)
+                work[i] = capVals[i];
+            for (int i = 1; i < nCap; ++i)
+            {
+                float key = work[i];
+                int j = i - 1;
+                while (j >= 0 && work[j] > key)
+                {
+                    work[j + 1] = work[j];
+                    j -= 1;
+                }
+                work[j + 1] = key;
+            }
+            int mid = nCap / 2;
+            float medCap = ((nCap & 1) != 0) ? work[mid] : (0.5 * (work[mid - 1] + work[mid]));
+            if (medCap > TD_NUM_FLOOR && outU > u_cap_factor * medCap)
+                outU = u_cap_factor * medCap;
+        }
+        // Record POST-CAP outU (matches CPU A2ePriorHistory::ApplyCapAndRecord line 838!).
+        ringEntries[writeSlot] = vec4(max(0.0, outU), nowSec, float(curRole), 1.0);
     }
 }
+
+for (int i = 0; i < 32; ++i)
+    imageStore(eb_hist_out, ivec2(i, row), ringEntries[i]);
+
 float outCnt = outOk ? max(1.0, rawSelf.z) : 0.0;
 imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) : 0.0, outOk ? max(0.0, outTau) : 0.0, outCnt, savedUnsplitG));
 )GLSL";
@@ -3666,6 +3731,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		bool coarseBandOnly = false;
 		bool usedHalfResChromaL = false;         // Pass 3A SC-07: true when half-res Chroma L band was active (M & H full coded res)
 		bool usedNorm16ChromaL = false;          // Pass 3A SC-06: true when RG16 normalized integer Chroma L bands were used
+		bool usedNorm16ChromaMH = false;         // HIGH-4: true when native RGBA16 UNORM Chroma MH bands were used (private scratch; ScratchArena stays RGBA32F until VpSkeleton::TexFormat::RGBA16 is added post-union merge)
 		bool usedLeanLumaReuse = false;          // Pass 3A: true when lean chromaReuseLumaWeights skipped C2A/C2EB/C2B
 		bool reusedLumaMotionGate = false;       // Pass 3A: true when Luma's motionGate skipped c1_motion_gate
 		bool anchorReset = false;                // s3.5: hard cut / resync flushed GPU chroma anchor bank
@@ -3708,6 +3774,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		bool coarseBandOnly = false;
 		bool usedHalfResChromaL = false;         // Pass 3A SC-07: true when half-res Chroma L band was active (M & H full coded res)
 		bool usedNorm16ChromaL = false;          // Pass 3A SC-06: true when RG16 normalized integer Chroma L bands were used
+		bool usedNorm16ChromaMH = false;         // HIGH-4: true when native RGBA16 UNORM Chroma MH bands were used (private scratch; ScratchArena stays RGBA32F until VpSkeleton::TexFormat::RGBA16 is added post-union merge)
 		bool usedLeanLumaReuse = false;          // Pass 3A: true when lean chromaReuseLumaWeights skipped C2A/C2EB/C2B
 		bool reusedLumaMotionGate = false;       // Pass 3A: true when Luma's motionGate skipped c1_motion_gate
 		bool anchorReset = false;                // s3.5: hard cut / resync flushed GPU chroma anchor bank
@@ -3987,6 +4054,67 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			return total;
 		}
 
+		// HIGH-4: Exact persistent VRAM budget for TdV2ChromaGpuEngine matching AllocatedPersistentVramBytes() 1:1
+		// (chromaAnchorUvTex_, ebPriorTex_/ebPriorRawTex_/chEbHistTex_[2], ebScratchTex_, chProjIrTex_, optional readback & CPU staging).
+		static uint64_t EstimatedPersistentVramBytes(
+			int lumaW, int lumaH, ChromaSubsampling codedSubsampling, DeliveredChromaFormat deliveredFormat,
+			const Config& cfg,
+			bool includeCpuStaging = false,
+			bool includeDiagnosticReadback = false,
+			ChromaGridStatus gridStatus = ChromaGridStatus::Identified)
+		{
+			if (lumaW <= 0 || lumaH <= 0)
+				return 0;
+			const int effCellPx = cfg.cellPx > 0 ? cfg.cellPx : kCanonicalBlockPx;
+			const ChromaSubsampling delivSub = DeliveredSubsampling(deliveredFormat);
+			const bool coarseOnly = (gridStatus == ChromaGridStatus::Unidentified);
+			const ChromaSubsampling effCodedSub = coarseOnly ? delivSub : codedSubsampling;
+			const uint64_t cW = static_cast<uint64_t>(ChromaDetail::SubsampledDim(lumaW, SubsampleX(effCodedSub)));
+			const uint64_t cH = static_cast<uint64_t>(ChromaDetail::SubsampledDim(lumaH, SubsampleY(effCodedSub)));
+			const uint64_t dW = static_cast<uint64_t>(ChromaDetail::SubsampledDim(lumaW, SubsampleX(delivSub)));
+			const uint64_t dH = static_cast<uint64_t>(ChromaDetail::SubsampledDim(lumaH, SubsampleY(delivSub)));
+			const uint64_t cw = static_cast<uint64_t>((lumaW + effCellPx - 1) / effCellPx);
+			const uint64_t ch = static_cast<uint64_t>((lumaH + effCellPx - 1) / effCellPx);
+			const uint64_t cPx = cW * cH;
+			const uint64_t dPx = dW * dH;
+			const uint64_t cells = cw * ch;
+
+			const uint64_t bR32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::R32F);
+			const uint64_t bRG32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RG32F);
+			const uint64_t bRGBA32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RGBA32F);
+
+			uint64_t total = 0;
+			const bool leanSkipC2 = (!coarseOnly && cfg.chromaReuseLumaWeights && cfg.enableLeanChromaLumaReuse);
+			if (!leanSkipC2)
+			{
+				total += (6u * 2u) * bRGBA32;                // ebPriorTex_
+				total += (3u * cw * 2u * ch) * bRGBA32;      // ebScratchTex_
+				total += (2u * cw * 2u * ch) * bRGBA32;      // chProjIrTex_
+				if (!includeDiagnosticReadback && cfg.preset == Preset::RealTime)
+				{
+					total += (6u * 2u) * bRGBA32;            // ebPriorRawTex_
+					total += (2u * 32u * 12u) * bRGBA32;     // chEbHistTex_[0..1]
+				}
+			}
+			if (cfg.enableDpbDetailBankV2 && cfg.enableAnchoredCarry)
+				total += cPx * bRG32;                        // chromaAnchorUvTex_
+			if (includeDiagnosticReadback)
+				total += cells * (bRG32 + 2u * bRGBA32);     // outWarpDiagTex_, outDiagFlagsTex_, outGuardCellTex_
+			if (includeCpuStaging)
+			{
+				const bool isRgb = (deliveredFormat == DeliveredChromaFormat::Rgb444);
+				total += (3u * cells) * (2u * bRGBA32);      // inMotionVecTex_, inMotionMetaTex_
+				total += cells * (bRGBA32 + bR32);           // inCellPriorTex_, inFaceMaskTex_
+				total += dPx * (isRgb ? bRGBA32 : bRG32);    // inRecRgbTex_ or inRecUvTex_
+				total += dPx * bRG32;                        // inCleanUvTex_
+				total += cPx * bRG32;                        // outCodedDeltaTex_
+				total += dPx * (bRGBA32 + bRG32);            // outDelivUvTex_/outDelivRgbTex_, outDelivDeltaTex_
+				if (cfg.chromaReuseLumaWeights)
+					total += (3u * cells) * bRGBA32;         // inLumaCellWeightsTex_
+			}
+			return total;
+		}
+
 		const std::string& LastError() const { return lastError_; }
 		uint64_t Failures() const { return failures_; }
 		int LastDispatchCount() const { return lastDispatchCount_; }
@@ -4127,6 +4255,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			out.coarseBandOnly = false;
 			out.usedHalfResChromaL = false;
 			out.usedNorm16ChromaL = false;
+			out.usedNorm16ChromaMH = false;
 			out.usedLeanLumaReuse = false;
 			out.reusedLumaMotionGate = false;
 			out.anchorReset = false;
@@ -4393,49 +4522,6 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					}
 				}
 			}
-			// H2: Persistent GPU chroma anchor snapshot helper — runs AFTER ref consumption (or on zero-ref seed), checks Pass return & increments dispCount!
-			auto updateChromaAnchor = [&](int& dispCount) -> bool
-			{
-				if (!cfg_.enableDpbDetailBankV2 || !cfg_.enableAnchoredCarry || in.isResync || in.isFlash)
-					return true;
-				if (in.isAnchorFrame && isFadeActive)
-				{
-					out.fadeFrozenAnchor = true;
-					if (standIns != nullptr)
-						standIns->Engage(StandInKind::CadenceSuspendedFade, "TdV2ChromaGpuEngine U7 fade froze chroma anchor bank");
-					return true;
-				}
-				if (in.isAnchorFrame && !in.isPulldownRepeat && !effectiveCut && in.hasCleanSplit && in.cleanUvTex != nullptr &&
-				    in.cleanUvTex->params.w == cW && in.cleanUvTex->params.h == cH)
-				{
-					if (!Detail::EnsureTex(gpu, chromaAnchorUvTex_, cW, cH, fmtRG32, true, true, false, false))
-						return failVisible("TdV2ChromaGpuEngine chromaAnchorUvTex alloc failed", StandInKind::GpuDispatchFailed);
-					const std::string cpyHdr = VpvGpu::DefineInt("TD_CH_W", cW) + VpvGpu::DefineInt("TD_CH_H", cH);
-					constexpr const char* kCopyRgBody = R"GLSL(
-ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-if (p.x >= TD_CH_W || p.y >= TD_CH_H) return;
-imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
-)GLSL";
-					pl_shader_desc dc[2] = {
-						VpvGpu::Sampled("src_uv", in.cleanUvTex),
-						VpvGpu::Storage("dst_uv", chromaAnchorUvTex_)
-					};
-					if (!VpvGpu::Pass(dispatch, "td_v2_chroma_anchor_snapshot", cpyHdr, kCopyRgBody, dc, 2, nullptr, 0,
-					                  Detail::GroupsFor(cW, 16), Detail::GroupsFor(cH, 16), 0, 16, 16))
-						return failVisible("td_v2_chroma_anchor_snapshot dispatch failed", StandInKind::GpuDispatchFailed);
-					++dispCount;
-					hasChromaAnchor_ = true;
-					chromaAnchorW_ = cW;
-					chromaAnchorH_ = cH;
-					chromaAnchorAge_ = 1;
-					return true;
-				}
-				if (hasChromaAnchor_ && !in.isPulldownRepeat)
-					++chromaAnchorAge_;
-				return true;
-			};
-			out.activeRefCount = refSpecs.size();
-
 			const ActiveRect lumaActive = in.activeRect.Empty()
 				? ActiveRect::Full(in.lumaW, in.lumaH)
 				: in.activeRect.ClampedTo(in.lumaW, in.lumaH);
@@ -4452,6 +4538,84 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 			const float uKr = static_cast<float>(in.matrix.kr);
 			const float uKg = static_cast<float>(in.matrix.kg);
 			const float uKb = static_cast<float>(in.matrix.kb);
+			const float uMidCodeAnchor = static_cast<float>(std::ldexp(1.0, cfg_.sourceBits - 1));
+
+			// H2 + HIGH-2: Persistent GPU chroma anchor snapshot helper — allows post-cut frame 0 I-frame seeding
+			// (effFadeKeep > 0.0 && !isFadeActive) and supports BOTH cW x cH AND dW x dH cleanUvTex (reducing on-the-fly if needed)!
+			auto updateChromaAnchor = [&](int& dispCount, pl_tex snapshotSrcTex) -> bool
+			{
+				if (!cfg_.enableDpbDetailBankV2 || !cfg_.enableAnchoredCarry || in.isResync || in.isFlash)
+					return true;
+				if (in.isAnchorFrame && isFadeActive)
+				{
+					out.fadeFrozenAnchor = true;
+					if (standIns != nullptr)
+						standIns->Engage(StandInKind::CadenceSuspendedFade, "TdV2ChromaGpuEngine U7 fade froze chroma anchor bank");
+					return true;
+				}
+				if (in.isAnchorFrame && !in.isPulldownRepeat && effFadeKeep > 0.0 && !isFadeActive &&
+				    in.hasCleanSplit && snapshotSrcTex != nullptr)
+				{
+					const bool srcIsCoded = (snapshotSrcTex->params.w == cW && snapshotSrcTex->params.h == cH);
+					const bool srcIsDeliv = (!srcIsCoded && snapshotSrcTex->params.w == dW && snapshotSrcTex->params.h == dH);
+					if (srcIsCoded || srcIsDeliv)
+					{
+						if (!Detail::EnsureTex(gpu, chromaAnchorUvTex_, cW, cH, fmtRG32, true, true, false, false))
+							return failVisible("TdV2ChromaGpuEngine chromaAnchorUvTex alloc failed", StandInKind::GpuDispatchFailed);
+						if (srcIsCoded)
+						{
+							const std::string cpyHdr = VpvGpu::DefineInt("TD_CH_W", cW) + VpvGpu::DefineInt("TD_CH_H", cH);
+							constexpr const char* kCopyRgBody = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x >= TD_CH_W || p.y >= TD_CH_H) return;
+imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
+)GLSL";
+							pl_shader_desc dc[2] = {
+								VpvGpu::Sampled("src_uv", snapshotSrcTex),
+								VpvGpu::Storage("dst_uv", chromaAnchorUvTex_)
+							};
+							if (!VpvGpu::Pass(dispatch, "td_v2_chroma_anchor_snapshot", cpyHdr, kCopyRgBody, dc, 2, nullptr, 0,
+							                  Detail::GroupsFor(cW, 16), Detail::GroupsFor(cH, 16), 0, 16, 16))
+								return failVisible("td_v2_chroma_anchor_snapshot dispatch failed", StandInKind::GpuDispatchFailed);
+						}
+						else
+						{
+							std::string rHdr = Detail::StaticGeomDefines(in.lumaW, in.lumaH, cw, ch, cellPx);
+							rHdr += VpvGpu::DefineInt("TD_CH_W", cW) + VpvGpu::DefineInt("TD_CH_H", cH);
+							rHdr += VpvGpu::DefineInt("TD_CSUB_X", cSubX) + VpvGpu::DefineInt("TD_CSUB_Y", cSubY);
+							rHdr += VpvGpu::DefineInt("TD_DSUB_X", dSubX) + VpvGpu::DefineInt("TD_DSUB_Y", dSubY);
+							rHdr += VpvGpu::DefineInt("TD_REDUCE_FROM_RGB", 0);
+							rHdr += Shaders::kCoreHelpers;
+							rHdr += ChromaShaders::kPassChromaReduceHeader;
+							pl_shader_desc dr[2] = {
+								VpvGpu::Sampled("src_deliv", snapshotSrcTex),
+								VpvGpu::Storage("dst_coded", chromaAnchorUvTex_)
+							};
+							pl_shader_var vr[12] = {
+								VpvGpu::Var("u_dax0", &uDAx0), VpvGpu::Var("u_day0", &uDAy0),
+								VpvGpu::Var("u_dax1", &uDAx1), VpvGpu::Var("u_day1", &uDAy1),
+								VpvGpu::Var("u_cshift_x", &uCShiftX), VpvGpu::Var("u_cshift_y", &uCShiftY),
+								VpvGpu::Var("u_dshift_x", &uDShiftX), VpvGpu::Var("u_dshift_y", &uDShiftY),
+								VpvGpu::Var("u_kr", &uKr), VpvGpu::Var("u_kg", &uKg), VpvGpu::Var("u_kb", &uKb),
+								VpvGpu::Var("u_mid_code", &uMidCodeAnchor)
+							};
+							if (!VpvGpu::Pass(dispatch, "td_v2_chroma_anchor_reduce_snapshot", rHdr, ChromaShaders::kPassChromaReduce,
+							                  dr, 2, vr, 12, Detail::GroupsFor(cW, 16), Detail::GroupsFor(cH, 16), 0, 16, 16))
+								return failVisible("td_v2_chroma_anchor_reduce_snapshot dispatch failed", StandInKind::GpuDispatchFailed);
+						}
+						++dispCount;
+						hasChromaAnchor_ = true;
+						chromaAnchorW_ = cW;
+						chromaAnchorH_ = cH;
+						chromaAnchorAge_ = 1;
+						return true;
+					}
+				}
+				if (hasChromaAnchor_ && !in.isPulldownRepeat)
+					++chromaAnchorAge_;
+				return true;
+			};
+			out.activeRefCount = refSpecs.size();
 
 			const bool wantZeroCopyApply = cfg_.ModifiesPixels() &&
 				((!isRgb && out.outDeliveredUvTex != nullptr) || (isRgb && out.outDeliveredRgbTex != nullptr));
@@ -4590,7 +4754,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				int zDispatches = 1;
 				if (!runZeroCopyApply(true, nullptr, nullptr, 0.0f, 0.0f, zDispatches))
 					return false;
-				if (!updateChromaAnchor(zDispatches))
+				if (!updateChromaAnchor(zDispatches, in.cleanUvTex))
 					return false;
 				out.dispatchCount = zDispatches;
 				lastDispatchCount_ = zDispatches;
@@ -4909,6 +5073,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const bool norm16ChromaMH = (sc.curMH != nullptr && sc.curMH->params.format != nullptr &&
 			                             sc.curMH->params.format->type == PL_FMT_UNORM &&
 			                             sc.curMH->params.format->component_depth[0] == 16);
+			out.usedNorm16ChromaMH = norm16ChromaMH;
 			std::string chOpt3Defines;
 			if (norm16ChromaL)
 			{
@@ -5594,7 +5759,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Storage("cell_diag_cr", sc.diagCr),
 					VpvGpu::Storage("cell_diag_flags", dstDiagFlags)
 				};
-				pl_shader_var v2b[33] = {
+				const float uEnableDpbBankV2 = cfg_.enableDpbDetailBankV2 ? 1.0f : 0.0f;
+				pl_shader_var v2b[35] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_pool_r_l", &uPoolRL), VpvGpu::Var("u_pool_r_m", &uPoolRM), VpvGpu::Var("u_pool_r_h", &uPoolRH),
 					VpvGpu::Var("u_estimator", &uEstimator),
@@ -5616,10 +5782,12 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_use_a2e_prior", &uUseA2ePrior),
 					VpvGpu::Var("u_use_empirical_u", &uUseEmpiricalU),
 					VpvGpu::Var("u_activity_tex_floor", &uActivityTexFloor),
-					VpvGpu::Var("u_reuse_luma_weights", &uReuseLumaWeights)
+					VpvGpu::Var("u_reuse_luma_weights", &uReuseLumaWeights),
+					VpvGpu::Var("u_fade_keep", &uFadeKeep),
+					VpvGpu::Var("u_enable_dpb_bank_v2", &uEnableDpbBankV2)
 				};
 				const std::string c2bBody = ChromaShaders::BuildPassChromaMergeSolveBody();
-				if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, 14, v2b, 33,
+				if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, 14, v2b, 35,
 				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(2 * ch, 8), 8, 8))
 				{
 					return failVisible("td_v2_c2b_merge_solve dispatch failed", StandInKind::GpuDispatchFailed);
@@ -5742,8 +5910,8 @@ float td_huber_taper(float diffSq, float diagC)
 					VpvGpu::Storage("out_coded_delta", smoothGuard ? sc.warpedUv : out.outCodedDeltaTex),
 					VpvGpu::Storage("guard_cell", dstGuardCell)
 				};
-				// H1: Avoid double-applying fadeKeep^2 when chroma reuses Luma weights that already carry post-normalizer fadeKeep!
-				const float uFadeKeepChroma = reuseLumaWeightsGpu ? 1.0f : uFadeKeep;
+				// H1 / HIGH-1: When Pass 3C DPB v2 is active (or chroma reuses post-fade Luma weights), NEVER scale post-guard delta!
+				const float uFadeKeepChroma = (reuseLumaWeightsGpu || cfg_.enableDpbDetailBankV2) ? 1.0f : uFadeKeep;
 				pl_shader_var v4[14] = {
 					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -5789,7 +5957,7 @@ float td_huber_taper(float diffSq, float diagC)
 			// ---- Optional Zero-Copy GPU Chroma Delta Apply (ZERO CPU roundtrip; post-upsample face/focus/bokeh veto parity!) ----
 			if (!runZeroCopyApply(false, cellPriorTex, faceMaskBind, 1.0f, uHasFaceMask, dispatches))
 				return false;
-			if (!updateChromaAnchor(dispatches))
+			if (!updateChromaAnchor(dispatches, codedCleanTex))
 				return false;
 
 			out.dispatchCount = dispatches;
@@ -6112,6 +6280,7 @@ float td_huber_taper(float diffSq, float diagC)
 			res.coarseBandOnly = gOut.coarseBandOnly;
 			res.usedHalfResChromaL = gOut.usedHalfResChromaL;
 			res.usedNorm16ChromaL = gOut.usedNorm16ChromaL;
+			res.usedNorm16ChromaMH = gOut.usedNorm16ChromaMH;
 			res.usedLeanLumaReuse = gOut.usedLeanLumaReuse;
 			res.reusedLumaMotionGate = gOut.reusedLumaMotionGate;
 			res.anchorReset = gOut.anchorReset;

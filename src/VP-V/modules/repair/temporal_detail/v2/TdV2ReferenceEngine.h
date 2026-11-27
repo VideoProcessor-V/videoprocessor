@@ -1583,8 +1583,12 @@ namespace TdV2
 			if (refSpecs.empty())
 			{
 				// First frame / cut frame / all refs skipped: seed carry (and anchor if confirmed peak); output stays receivedY.
-				carryClean_ = curClean;
-				hasCarry_ = true;
+				// MEDIUM-1: Never overwrite carryClean_ on a 3:2 pulldown repeat!
+				if (!in.isPulldownRepeat)
+				{
+					carryClean_ = curClean;
+					hasCarry_ = true;
+				}
 				if (in.isConfirmedPeak && !isFadeActive && !in.isPulldownRepeat)
 				{
 					anchorClean_ = curClean;

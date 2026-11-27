@@ -108,6 +108,9 @@ namespace Gpu
 		std::string lastError;
 	};
 
+	// BLOCKER-1(d): Explicit invalid sentinel for GpuReferenceInput::cleanSeq so default-uninitialized refs NEVER alias valid seq == 0!
+	constexpr uint64_t kInvalidBandRingSeq = UINT64_MAX;
+
 	// ---- Zero-Copy GPU-Resident Frame Input / Output (Speedup 7: ProcessFrameGpu) ----
 	struct GpuReferenceInput
 	{
@@ -116,7 +119,7 @@ namespace Gpu
 		bool isExactCopyOfCurrent = false;
 		Homography3x3 cameraHomography;          // Optional P7 3x3 camera homography (used strictly on RegionMotionClass::Camera cells when valid)
 		const std::vector<double>* focusConfidence = nullptr; // Optional Stage A4-1 per-cell P11 focus confidence in [0, 1]
-		uint64_t cleanSeq = 0;                   // B2: monotonic frame seq keying the 3-frame band ring cache safely across recycled pl_tex slots
+		uint64_t cleanSeq = kInvalidBandRingSeq; // B2/BLOCKER-1(d): monotonic frame seq keying the 3-frame band ring cache safely across recycled pl_tex slots
 	};
 
 	struct GpuFrameInput
@@ -662,6 +665,7 @@ namespace Gpu
 			gpuEbHistoryWarm_ = false;
 			ebHistSlot_ = 0;
 			ebHistWriteIdx_ = 0;
+			ebHistResetPending_ = true;
 			csumSlot_ = 0;
 			csumPrevReady_ = false;
 			lastActiveCellFraction_ = -1.0;
@@ -889,7 +893,7 @@ namespace Gpu
 			total += 4u * bRGBA32;                  // dummySampledTex_[0..3] (4 x 1x1 RGBA32F = 64 B, RED-BUG-3 + A4-1)
 			if (compact)
 			{
-				total += 4u * bRGBA32;              // counterSummaryTex_[0..1] (2 x 2x1 RGBA32F = 64 B)
+				total += 6u * bRGBA32;              // counterSummaryTex_[0..1] (2 x 3x1 RGBA32F = 96 B)
 				total += 6u * bRGBA32;              // ebPriorRawTex_ (3x2 RGBA32F = 96 B GPU EB history staging)
 				total += 2u * 32u * 6u * bRGBA32;   // ebHistTex_[0..1] (2 x 32x6 RGBA32F = 6 KiB GPU rolling-median ring)
 			}
@@ -920,11 +924,17 @@ namespace Gpu
 			return total;
 		}
 
-		// Format-aware VRAM governor user declaration budgeting the active chroma delivery/coded format exactly.
+		// Format-aware VRAM governor user declaration budgeting the active chroma delivery/coded format + optional DPB/ring/pool features honestly (HIGH-4).
 		static VpSkeleton::VramUser MakeVramUserFor(
 			int lumaW, int lumaH, DeliveredChromaFormat deliv, ChromaSubsampling coded,
 			int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
-			bool includeRealTimeInternalOutputs = false, bool includeCpuStagingInputs = false)
+			bool includeRealTimeInternalOutputs = false, bool includeCpuStagingInputs = false,
+			bool includeTwoFrameStatsPool = false,
+			bool includeAnchoredCarry = false,
+			bool includeLumaWeightsExport = false,
+			bool includeRegionStagingInputs = false,
+			bool includeBandRing = false,
+			bool useNorm16Bands = false)
 		{
 			VpSkeleton::VramUser u;
 			u.id = VpSkeleton::kUserTemporalDetail;
@@ -933,7 +943,9 @@ namespace Gpu
 			u.shedOrder = 0;
 			u.lossless = false;
 			const uint64_t lumaBytes = EstimatedPersistentVramBytes(
-				lumaW, lumaH, cellPx, preset, false, includeRealTimeInternalOutputs, includeCpuStagingInputs);
+				lumaW, lumaH, cellPx, preset, false, includeRealTimeInternalOutputs, includeCpuStagingInputs,
+				includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
+				includeRegionStagingInputs, includeBandRing, useNorm16Bands);
 			const uint64_t chromaBytes = EstimatedChromaVramBytesFor(lumaW, lumaH, deliv, coded);
 			if (chromaBytes > 0)
 			{
@@ -960,13 +972,40 @@ namespace Gpu
 			return u;
 		}
 
+		// Config-aware VRAM governor helper forwarding ALL active persistent features (DPB, band ring, luma export, stats pool, region staging, norm16).
+		static VpSkeleton::VramUser MakeVramUserForConfig(
+			int lumaW, int lumaH, DeliveredChromaFormat deliv, ChromaSubsampling coded,
+			const Config& cfg,
+			bool includeRealTimeInternalOutputs = false, bool includeCpuStagingInputs = false)
+		{
+			return MakeVramUserFor(
+				lumaW, lumaH, deliv, coded, cfg.cellPx, cfg.preset,
+				includeRealTimeInternalOutputs, includeCpuStagingInputs,
+				cfg.enableTwoFrameSameRoleStatsPool,
+				cfg.enableAnchoredCarry,
+				cfg.chromaReuseLumaWeights,
+				cfg.enableRegionTailoring || cfg.enableRegionDeband,
+				cfg.enableBandRingCache,
+				ShouldUseNorm16Bands(cfg));
+		}
+
 		// Exact total VRAM working-set estimate in bytes at w x h (persistent TD textures + arena scratch textures).
 		static uint64_t EstimatedVramBytes(
 			int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
-			bool includeChroma = false, bool includeRealTimeInternalOutputs = false)
+			bool includeChroma = false, bool includeRealTimeInternalOutputs = false,
+			bool includeCpuStagingInputs = false,
+			bool includeTwoFrameStatsPool = false,
+			bool includeAnchoredCarry = false,
+			bool includeLumaWeightsExport = false,
+			bool includeRegionStagingInputs = false,
+			bool includeBandRing = false,
+			bool useNorm16Bands = false)
 		{
-			return EstimatedPersistentVramBytes(w, h, cellPx, preset, includeChroma, includeRealTimeInternalOutputs) +
-			       EstimatedScratchVramBytes(w, h, cellPx, preset);
+			return EstimatedPersistentVramBytes(
+				w, h, cellPx, preset, includeChroma, includeRealTimeInternalOutputs, includeCpuStagingInputs,
+				includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
+				includeRegionStagingInputs, includeBandRing, useNorm16Bands) +
+			       EstimatedScratchVramBytes(w, h, cellPx, preset, useNorm16Bands);
 		}
 
 		// VRAM governor user declaration under VpSkeleton::kUserTemporalDetail (sheddable Tier T1).
@@ -976,7 +1015,14 @@ namespace Gpu
 		// output textures pass includeRealTimeInternalOutputs = true so fallback engine-owned outputs are budgeted honestly.
 		static VpSkeleton::VramUser MakeVramUser(
 			int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
-			bool includeChroma = false, bool includeRealTimeInternalOutputs = false)
+			bool includeChroma = false, bool includeRealTimeInternalOutputs = false,
+			bool includeCpuStagingInputs = false,
+			bool includeTwoFrameStatsPool = false,
+			bool includeAnchoredCarry = false,
+			bool includeLumaWeightsExport = false,
+			bool includeRegionStagingInputs = false,
+			bool includeBandRing = false,
+			bool useNorm16Bands = false)
 		{
 			VpSkeleton::VramUser u;
 			u.id = VpSkeleton::kUserTemporalDetail;
@@ -985,7 +1031,9 @@ namespace Gpu
 			u.shedOrder = 0;
 			u.lossless = false;
 			const uint64_t lumaBytes = EstimatedPersistentVramBytes(
-				w, h, cellPx, preset, false, includeRealTimeInternalOutputs);
+				w, h, cellPx, preset, false, includeRealTimeInternalOutputs, includeCpuStagingInputs,
+				includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
+				includeRegionStagingInputs, includeBandRing, useNorm16Bands);
 			const uint64_t chromaBytes = includeChroma ? EstimatedChromaVramBytes(w, h) : 0;
 			if (includeChroma && chromaBytes > 0)
 			{
@@ -1467,7 +1515,7 @@ namespace Gpu
 			auto tryAddGpuRef = [&](pl_tex refTex, bool useCarry, int motionSlot, int refRole, const CellMotionField* mf, bool exactCopy,
 			                        const Homography3x3& camH = Homography3x3{},
 			                        const std::vector<double>* focusConf = nullptr,
-			                        uint64_t cleanSeq = 0) -> bool
+			                        uint64_t cleanSeq = kInvalidBandRingSeq) -> bool
 			{
 				if (!useCarry)
 				{
@@ -1567,7 +1615,7 @@ namespace Gpu
 				}
 			}
 
-			// Pass 3A adaptive-K & budget-protection controller (M2: post-motion/post-face active tile fraction + cold-start A2e guard).
+			// Pass 3A adaptive-K & budget-protection controller (HIGH-3: 1:1 CPU parity on covMf, camera-relative speed & enableHardFbOcclusionGate!).
 			double activeTileFracGpu = 1.0;
 			if (in.activeTileFractionOverride >= 0.0 && std::isfinite(in.activeTileFractionOverride))
 			{
@@ -1575,21 +1623,11 @@ namespace Gpu
 			}
 			else if (numCells > 0)
 			{
-				const CellMotionField* mfPrev = (in.prevPeak.motion != nullptr && in.prevPeak.motion->IsWellFormed(out.cellsW, out.cellsH)) ? in.prevPeak.motion : nullptr;
-				const CellMotionField* mfNext = (in.nextPeak.motion != nullptr && in.nextPeak.motion->IsWellFormed(out.cellsW, out.cellsH)) ? in.nextPeak.motion : nullptr;
-				const bool hasCpuMf = (mfPrev != nullptr || mfNext != nullptr);
-				auto cellActiveForMf = [&](const CellMotionField* mf, size_t ci) -> bool
-				{
-					if (mf == nullptr || !mf->valid[ci]) return false;
-					if (mf->cls[ci] == RegionMotionClass::Overlay) return false;
-					if (ci < mf->fbErrorPx.size() && (!std::isfinite(mf->fbErrorPx[ci]) || mf->fbErrorPx[ci] > kHardFbOcclusionPx)) return false;
-					if (mf->cls[ci] == RegionMotionClass::Object)
-					{
-						const double spd = std::hypot(mf->vx[ci], mf->vy[ci]);
-						if (!std::isfinite(spd) || spd >= kFastObjectCutoffPx) return false;
-					}
-					return true;
-				};
+				const CellMotionField* covMf = (in.prevPeak.motion != nullptr && in.prevPeak.motion->IsWellFormed(out.cellsW, out.cellsH))
+					? in.prevPeak.motion
+					: ((in.nextPeak.motion != nullptr && in.nextPeak.motion->IsWellFormed(out.cellsW, out.cellsH))
+						? in.nextPeak.motion
+						: nullptr);
 				size_t actC = 0;
 				for (int cy = 0; cy < out.cellsH; ++cy)
 				{
@@ -1603,12 +1641,23 @@ namespace Gpu
 						if (px1 <= effActCovGpu.x0 || px0 >= effActCovGpu.x1) continue;
 						const size_t ci = static_cast<size_t>(cy) * out.cellsW + cx;
 						if (in.faceMask != nullptr && ci < in.faceMask->size() && (*in.faceMask)[ci] != 0u) continue;
-						if (hasCpuMf && !(cellActiveForMf(mfPrev, ci) || cellActiveForMf(mfNext, ci))) continue;
+						if (covMf != nullptr)
+						{
+							if (covMf->valid[ci] == 0u || covMf->cls[ci] == RegionMotionClass::Overlay) continue;
+							if (cfg_.enableHardFbOcclusionGate && ci < covMf->fbErrorPx.size() &&
+							    std::isfinite(covMf->fbErrorPx[ci]) && covMf->fbErrorPx[ci] > kHardFbOcclusionPx)
+								continue;
+							if (covMf->cls[ci] == RegionMotionClass::Object)
+							{
+								const double relSpd = std::hypot(covMf->vx[ci] - covMf->camVx[ci], covMf->vy[ci] - covMf->camVy[ci]);
+								if (!std::isfinite(relSpd) || relSpd >= kFastObjectCutoffPx) continue;
+							}
+						}
 						++actC;
 					}
 				}
 				activeTileFracGpu = static_cast<double>(actC) / static_cast<double>(numCells);
-				if (!hasCpuMf && lastActiveCellFraction_ >= 0.0)
+				if (covMf == nullptr && lastActiveCellFraction_ >= 0.0)
 					activeTileFracGpu = (std::min)(activeTileFracGpu, lastActiveCellFraction_);
 			}
 			const bool a2eWarmGpu = a2eHistory_.HasValidHistory() || gpuEbHistoryWarm_ || in.hasStepPrior;
@@ -2290,7 +2339,7 @@ namespace Gpu
 				}
 			}
 
-			// Pass 3A adaptive-K & budget-protection controller (M2: 1:1 CPU post-motion/post-face active fraction + cold-start A2e guard!).
+			// Pass 3A adaptive-K & budget-protection controller (HIGH-3: 1:1 CPU parity on covMf, camera-relative speed & enableHardFbOcclusionGate!).
 			double activeTileFracCpu = 1.0;
 			if (in.activeTileFractionOverride >= 0.0 && std::isfinite(in.activeTileFractionOverride))
 			{
@@ -2298,21 +2347,11 @@ namespace Gpu
 			}
 			else if (numCells > 0)
 			{
-				const CellMotionField* mfPrev = (in.prevPeak.motion != nullptr && in.prevPeak.motion->IsWellFormed(res.cellsW, res.cellsH)) ? in.prevPeak.motion : nullptr;
-				const CellMotionField* mfNext = (in.nextPeak.motion != nullptr && in.nextPeak.motion->IsWellFormed(res.cellsW, res.cellsH)) ? in.nextPeak.motion : nullptr;
-				const bool hasCpuMf = (mfPrev != nullptr || mfNext != nullptr);
-				auto cellActiveForMf = [&](const CellMotionField* mf, size_t ci) -> bool
-				{
-					if (mf == nullptr || !mf->valid[ci]) return false;
-					if (mf->cls[ci] == RegionMotionClass::Overlay) return false;
-					if (ci < mf->fbErrorPx.size() && (!std::isfinite(mf->fbErrorPx[ci]) || mf->fbErrorPx[ci] > kHardFbOcclusionPx)) return false;
-					if (mf->cls[ci] == RegionMotionClass::Object)
-					{
-						const double spd = std::hypot(mf->vx[ci], mf->vy[ci]);
-						if (!std::isfinite(spd) || spd >= kFastObjectCutoffPx) return false;
-					}
-					return true;
-				};
+				const CellMotionField* covMf = (in.prevPeak.motion != nullptr && in.prevPeak.motion->IsWellFormed(res.cellsW, res.cellsH))
+					? in.prevPeak.motion
+					: ((in.nextPeak.motion != nullptr && in.nextPeak.motion->IsWellFormed(res.cellsW, res.cellsH))
+						? in.nextPeak.motion
+						: nullptr);
 				size_t actC = 0;
 				for (int cy = 0; cy < res.cellsH; ++cy)
 				{
@@ -2326,7 +2365,18 @@ namespace Gpu
 						if (px1 <= active.x0 || px0 >= active.x1) continue;
 						const size_t ci = static_cast<size_t>(cy) * res.cellsW + cx;
 						if (in.faceMask != nullptr && ci < in.faceMask->size() && (*in.faceMask)[ci] != 0u) continue;
-						if (hasCpuMf && !(cellActiveForMf(mfPrev, ci) || cellActiveForMf(mfNext, ci))) continue;
+						if (covMf != nullptr)
+						{
+							if (covMf->valid[ci] == 0u || covMf->cls[ci] == RegionMotionClass::Overlay) continue;
+							if (cfg_.enableHardFbOcclusionGate && ci < covMf->fbErrorPx.size() &&
+							    std::isfinite(covMf->fbErrorPx[ci]) && covMf->fbErrorPx[ci] > kHardFbOcclusionPx)
+								continue;
+							if (covMf->cls[ci] == RegionMotionClass::Object)
+							{
+								const double relSpd = std::hypot(covMf->vx[ci] - covMf->camVx[ci], covMf->vy[ci] - covMf->camVy[ci]);
+								if (!std::isfinite(relSpd) || relSpd >= kFastObjectCutoffPx) continue;
+							}
+						}
 						++actC;
 					}
 				}
@@ -2398,15 +2448,22 @@ namespace Gpu
 			res.activeRefCount = refSpecs.size();
 
 			// First frame / cut frame with no references: seed ONLY carryCleanTex_ directly (0 dispatches, 0 scratch).
+			// MEDIUM-1: Never overwrite carryCleanTex_ on a 3:2 pulldown repeat!
 			if (refSpecs.empty())
 			{
-				if (!Detail::EnsureTex(gpu, carryCleanTex_, w, h, fmtR32, true, true, true, false) ||
-				    !Detail::UploadPlaneR32F(gpu, carryCleanTex_, curCleanPlane))
+				if (!in.isPulldownRepeat)
 				{
-					const bool hadCarry = hasCarry_;
-					ResetCarry(gpu);
-					res.carryReset = res.carryReset || hadCarry;
-					return failVisible("TdV2GpuEngine carry seed upload failed", StandInKind::GpuDispatchFailed);
+					if (!Detail::EnsureTex(gpu, carryCleanTex_, w, h, fmtR32, true, true, true, false) ||
+					    !Detail::UploadPlaneR32F(gpu, carryCleanTex_, curCleanPlane))
+					{
+						const bool hadCarry = hasCarry_;
+						ResetCarry(gpu);
+						res.carryReset = res.carryReset || hadCarry;
+						return failVisible("TdV2GpuEngine carry seed upload failed", StandInKind::GpuDispatchFailed);
+					}
+					hasCarry_ = true;
+					carryW_ = w;
+					carryH_ = h;
 				}
 				if (effFaceMask != nullptr && !effFaceMask->empty())
 				{
@@ -2423,9 +2480,6 @@ namespace Gpu
 					if (res.faceMaskedCells > 0 && standIns != nullptr)
 						standIns->Engage(StandInKind::FaceNonRigidMask);
 				}
-				hasCarry_ = true;
-				carryW_ = w;
-				carryH_ = h;
 				if (in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive && !in.isPulldownRepeat)
 				{
 					if (Detail::EnsureTex(gpu, anchorCleanTex_, w, h, fmtR32, true, true, true, false) &&
@@ -3070,7 +3124,7 @@ namespace Gpu
 		{
 			const TdV2Plane* cpuClean = nullptr; // Non-null only in ProcessFrame CPU upload path
 			pl_tex gpuCleanTex = nullptr;        // Non-null in ProcessFrameGpu or carryCleanTex_
-			uint64_t cleanSeq = 0;               // B2: monotonic frame sequence for safe bandRing_ keying
+			uint64_t cleanSeq = kInvalidBandRingSeq; // B2/BLOCKER-1(d): monotonic frame sequence for safe bandRing_ keying
 			bool useGpuCarry = false;
 			int motionSlot = 0;                  // Motion texture slot in [0..2]
 			int refRole = 0;                     // Independent A1 role: 0=PrevPeak, 1=NextPeak, 2=PrevPeak2, 3=Carry
@@ -3976,7 +4030,7 @@ namespace Gpu
 			};
 			auto findBandRingSlot = [&](pl_tex srcTex, uint64_t seqKey) -> int
 			{
-				if (!bandRingActive || srcTex == nullptr)
+				if (!bandRingActive || srcTex == nullptr || seqKey == kInvalidBandRingSeq)
 					return -1;
 				for (int i = 0; i < 3; ++i)
 				{
@@ -3990,7 +4044,7 @@ namespace Gpu
 			};
 			auto allocBandRingSlot = [&](pl_tex srcTex, uint64_t seqKey) -> int
 			{
-				if (!bandRingActive || srcTex == nullptr)
+				if (!bandRingActive || srcTex == nullptr || seqKey == kInvalidBandRingSeq)
 					return -1;
 				int pick = -1;
 				uint64_t bestTick = UINT64_MAX;
@@ -4156,6 +4210,7 @@ namespace Gpu
 				Shaders::kCoreHelpers + Shaders::kPass1WarpHeader;
 			const std::string warpBandHdr = bandRingActive
 				? (staticGeom + norm16Defines + phaseADefine +
+				   (bilinearWarp ? VpvGpu::DefineInt("TD_BILINEAR_WARP", 1) : std::string()) +
 				   VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0) +
 				   VpvGpu::DefineInt("TD_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
 				   Shaders::kCoreHelpers)
@@ -4199,8 +4254,9 @@ namespace Gpu
 					static_cast<float>(rSpec.cameraHomography.h[8])
 				};
 
-				// B2 + Speedup #3: Pre-warp 3-frame decoded-frame band ring cache (works for ALL motion vectors, not just zero-motion!).
-				if (bandRingActive && !rSpec.useGpuCarry && refSrcTex != nullptr && refSrcTex != inRefCleanTex_)
+				// B2 + BLOCKER-1 + Speedup #3: Pre-warp 3-frame decoded-frame band ring cache (skipped when cleanSeq == kInvalidBandRingSeq!).
+				if (bandRingActive && !rSpec.useGpuCarry && rSpec.cleanSeq != kInvalidBandRingSeq &&
+				    refSrcTex != nullptr && refSrcTex != inRefCleanTex_)
 				{
 					int rSlot = findBandRingSlot(refSrcTex, rSpec.cleanSeq);
 					if (rSlot >= 0)
@@ -4258,11 +4314,12 @@ namespace Gpu
 						}
 						if (compactBands)
 						{
-							pl_shader_var whv[15] = {
+							pl_shader_var whv[16] = {
 								VpvGpu::Var("u_hax0", &uHAx0), VpvGpu::Var("u_hay0", &uHAy0),
 								VpvGpu::Var("u_hax1", &uHAx1), VpvGpu::Var("u_hay1", &uHAy1),
 								VpvGpu::Var("u_motion_slot", &uMotionSlot),
 								VpvGpu::Var("u_use_homography", &uUseH),
+								VpvGpu::Var("u_enable_smooth_warp", &uEnableSmoothWarp),
 								VpvGpu::Var("u_h0", &uH[0]), VpvGpu::Var("u_h1", &uH[1]), VpvGpu::Var("u_h2", &uH[2]),
 								VpvGpu::Var("u_h3", &uH[3]), VpvGpu::Var("u_h4", &uH[4]), VpvGpu::Var("u_h5", &uH[5]),
 								VpvGpu::Var("u_h6", &uH[6]), VpvGpu::Var("u_h7", &uH[7]), VpvGpu::Var("u_h8", &uH[8])
@@ -4274,7 +4331,7 @@ namespace Gpu
 								VpvGpu::Storage("dst_bands_ld3", sc.refBandsLD3[k])
 							};
 							if (!runPass("td_v2_p1_warp_half_ld3", warpBandHdr, Shaders::kPass1WarpHalfLD3,
-							             dwh, 4, whv, 15, halfGx, halfGy, 16, 16))
+							             dwh, 4, whv, 16, halfGx, halfGy, 16, 16))
 							{
 								resetCarryIfActive();
 								return failCore("td_v2_p1_warp_half_ld3 dispatch failed", StandInKind::GpuDispatchFailed);
@@ -4789,7 +4846,7 @@ namespace Gpu
 						const int srcHist = ebHistSlot_;
 						const int dstHist = 1 - srcHist;
 						const bool freezeHist = (p.fadeKeep < 1.0) || p.isPulldownRepeat;
-						const float uResetCut = 0.0f;
+						const float uResetCut = ebHistResetPending_ ? 1.0f : 0.0f;
 						const float uFreezeHist = freezeHist ? 1.0f : 0.0f;
 						const float uElapsedSec = static_cast<float>(elapsedSec_);
 						const float uHorizonSec = static_cast<float>(kA2eHistoryHorizonSec);
@@ -4818,6 +4875,7 @@ namespace Gpu
 							return failCore("td_v2_p2_eb_hist dispatch failed", StandInKind::GpuDispatchFailed);
 						}
 						ebHistSlot_ = dstHist;
+						ebHistResetPending_ = false;
 						if (!freezeHist)
 						{
 							ebHistWriteIdx_ = (ebHistWriteIdx_ + 1) & 31;
@@ -5391,28 +5449,28 @@ namespace Gpu
 
 			if (!p.readbackCellDiag)
 			{
-				// Fable M-9 + Speedup #2: Compact 2-texel (8-float = 32-byte) live GPU counter summary readback!
-				// When enablePhaseATileEarlyOut && RealTime, use 2-slot ping-pong counterSummaryTex_[2] (1-frame delayed readback ->
-				// ZERO same-frame GPU flush stall!). Otherwise synchronous readback preserves single-frame diagnostics 100%.
+				// Fable M-9 + Speedup #2 + HIGH-3: Compact 3-texel (12-float = 48-byte) live GPU counter summary readback!
+				// Texel (2,0).x counts exact post-motion/post-face/post-focus valid cells (td_maps kValidity > 0.5) for zero-copy coverage-adaptive K!
 				bool summaryRead = false;
 				const bool useAsyncCsum = phaseAEarlyOut && compactBands;
 				const int writeCsumSlot = useAsyncCsum ? csumSlot_ : 0;
 				const bool csumAllocOk = cfg_.enableGpuCounterSummary &&
-					Detail::EnsureTex(gpu, counterSummaryTex_[writeCsumSlot], 2, 1, fmtRGBA32, true, true, false, true) &&
-					(!useAsyncCsum || Detail::EnsureTex(gpu, counterSummaryTex_[1 - writeCsumSlot], 2, 1, fmtRGBA32, true, true, false, true));
+					Detail::EnsureTex(gpu, counterSummaryTex_[writeCsumSlot], 3, 1, fmtRGBA32, true, true, false, true) &&
+					(!useAsyncCsum || Detail::EnsureTex(gpu, counterSummaryTex_[1 - writeCsumSlot], 3, 1, fmtRGBA32, true, true, false, true));
 				if (csumAllocOk)
 				{
 					const std::string csumHdr = staticGeom + Shaders::kPassCounterSummaryReduceHeader;
-					pl_shader_desc dcs[5] = {
+					pl_shader_desc dcs[6] = {
 						VpvGpu::Sampled("cell_diag_flags", dstDiagFlags),
 						VpvGpu::Sampled("guard_cell", dstGuardCell),
 						VpvGpu::Sampled("warp_diag", dstWarpDiag),
 						VpvGpu::Sampled("cell_focus", sc.cellFocus),
+						VpvGpu::Sampled("td_maps", dstTdMaps),
 						VpvGpu::Storage("counter_summary", counterSummaryTex_[writeCsumSlot])
 					};
-					const size_t shmemCs = (256u * 8u) * sizeof(float);
+					const size_t shmemCs = (256u * 9u) * sizeof(float);
 					if (runPass("td_v2_p5_counter_summary", csumHdr, Shaders::kPassCounterSummaryReduce,
-					            dcs, 5, nullptr, 0, 1, 1, 16, 16, shmemCs))
+					            dcs, 6, nullptr, 0, 1, 1, 16, 16, shmemCs))
 					{
 						oc.dispatches = dispatches;
 						lastDispatchCount_ = dispatches;
@@ -5424,7 +5482,7 @@ namespace Gpu
 							csumSlot_ = 1 - writeCsumSlot;
 							csumPrevReady_ = true;
 						}
-						float sBuf[8] = {};
+						float sBuf[12] = {};
 						if (readCsumTex != nullptr && Detail::DownloadFloats(gpu, readCsumTex, sBuf))
 						{
 							oc.focusVetoCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[0])));
@@ -5435,12 +5493,12 @@ namespace Gpu
 							oc.singleRefA2Cells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[5])));
 							oc.faceMaskedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[6])));
 							oc.borderBilinearPixels = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[7])));
+							const size_t activeValidCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[8])));
 							summaryRead = true;
 							if (numCells > 0)
 							{
-								const size_t blocked = oc.focusVetoCells + oc.faceMaskedCells;
 								lastActiveCellFraction_ = RampMath::Clamp01(
-									static_cast<double>(numCells > blocked ? (numCells - blocked) : 0u) / static_cast<double>(numCells));
+									static_cast<double>(activeValidCells) / static_cast<double>(numCells));
 							}
 							if (standIns != nullptr)
 							{
@@ -6048,6 +6106,7 @@ float td_fine_hp_warp_gain(vec2 mv)
 		pl_tex ebHistTex_[2] = {};
 		int ebHistSlot_ = 0;
 		int ebHistWriteIdx_ = 0;
+		bool ebHistResetPending_ = true;
 		bool gpuEbHistoryWarm_ = false;
 		pl_tex counterSummaryTex_[2] = {};
 		int csumSlot_ = 0;

@@ -4169,6 +4169,22 @@ namespace TdV2
 								}
 							}
 						}
+						// HIGH-1 (s3.5): When Pass 3C DPB v2 is active, taper strictly carried/anchor/CfL chroma weights
+						// post-normalizer BEFORE blend & Layer-4 guard (preserving local prevPeak/nextPeak and Layer-4 grain add-back!).
+						if (cfg_.enableDpbDetailBankV2 && effFadeKeep < 1.0)
+						{
+							for (int b = 0; b < 3; ++b)
+							{
+								for (int k = 0; k < K; ++k)
+								{
+									if (refs[k].isAnchorDerived || refs[k].isCfl ||
+									    refs[k].role == RefRole::Carry || refs[k].role == RefRole::PrevPeak2)
+									{
+										cellW[b][k][cIdx] *= effFadeKeep;
+									}
+								}
+							}
+						}
 					}
 				}
 
@@ -4543,9 +4559,11 @@ namespace TdV2
 			               in.retainedGrainVarCb, cflRejectCb, a2eHistoryCb_, res.codedDeltaCb, codedDeltaLowCb);
 			fuseCodedPlane(false, codedRecCr, codedCleanCr, ownGrainCr, curBandsCr,
 			               in.retainedGrainVarCr, cflRejectCr, a2eHistoryCr_, res.codedDeltaCr, codedDeltaLowCr);
-			// H1: Avoid double-applying fadeKeep^2 when chromaReuseLumaWeights already imported post-fade Luma weights!
+			// H1 / HIGH-1: When Pass 3C DPB v2 is active, s3.5 fade tapering was already applied strictly to carried/anchor/CfL
+			// weights post-normalizer BEFORE blend & Layer-4 guard (never scaling local peaks or Layer-4 grain add-back!).
+			// Legacy default-OFF SOTA #7 mode retains post-guard scaling when !chromaReusedLumaFade.
 			const bool chromaReusedLumaFade = cfg_.chromaReuseLumaWeights && (in.lumaCellWeights != nullptr);
-			if (effFadeKeep < 1.0 && !chromaReusedLumaFade)
+			if (effFadeKeep < 1.0 && !chromaReusedLumaFade && !cfg_.enableDpbDetailBankV2)
 			{
 				for (double& v : res.codedDeltaCb.v) v *= effFadeKeep;
 				for (double& v : res.codedDeltaCr.v) v *= effFadeKeep;
