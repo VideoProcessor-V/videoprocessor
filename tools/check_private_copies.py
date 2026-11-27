@@ -38,7 +38,8 @@ _M = "src/VP-V/modules/"
 SITES = [
     {"id": "D1", "product": "kP10GrainSplit", "refs": "122 s9 D1",
      "what": "TD private grain guard / EMA of the grain",
-     "re": r"\bm_prevGin\b|\bdouble\s+guard\b|\bema\[7\]",
+     # 15b A5: m_prevGin / ema[7] deleted by 15b A4 (GrainSplit::Guard); scalar `double guard` readout is not a private EMA.
+     "re": r"\bm_prevGin\b|\bema\[7\]",
      "wide": r"\bm_prevGin\b",
      "only": [_M + "repair/temporal_detail/TemporalDetailModel.h"]},
     {"id": "D2", "product": "kP2VectorPair", "refs": "122 s9 D2",
@@ -115,8 +116,9 @@ SITES = [
      "re": r"\bhi\s*-\s*lo\s*<=\s*flat\b|\bflat\s*=",
      "only": [_M + "input/source_analysis/SourceResolutionDetector.cpp"]},
     {"id": "X7", "product": "kP10GrainSplit", "refs": "126 s4 X7",
-     "what": "TD own grain split when the shared one does not fit (CheckFit fallback)",
-     "re": r"\bGrainSplit::Gpu::CheckFit\b|\bown grain split\b", "raw": True,
+     "what": "TD own grain split when the shared one does not fit",
+     # 15b A5 (coreplan-C10-15b:31): TD's private Splitter is deleted; GrainSplit::Gpu::CheckFit is only a reader fit check.
+     "re": r"\bown grain split\b", "raw": True,
      "wide": r"\bown grain split\b",
      "only": [_M + "repair/temporal_detail/TemporalDetailGpu.cpp"]},
 ]
@@ -132,6 +134,26 @@ OWNER_COMPUTE = [
      "owner": _M + "input/source_analysis/lane/"},
     {"id": "C-trust", "product": "kP2VectorPair", "sym": r"\bOpticalFlowTrust::CellTrust\s*\(",
      "owner": _M + "motion/estimation/"},
+]
+# 15b A5: CPU reference oracles and the P10 CPU twin. Exempted from rule c ONLY inside the named function of
+# their own file, AND guarded by an automated scan proving zero non-test callers outside that file.
+ORACLE = [
+    {"site": "C-grain", "file": _M + "input/source_analysis/regions/RegionEvidence.h",
+     "def": r"\binline\s+GrainProduct\s+ComputeGrain\s*\(",
+     "sym": r"\bComputeGrain\s*\(|\bComputeFrame\s*\(", "product": "kP10GrainSplit",
+     "what": "CPU reference oracle (RegionEvidence::ComputeGrain / ComputeFrame)"},
+    {"site": "C-grain", "file": _M + "repair/temporal_detail/TemporalDetailModel.h",
+     "def": r"\binline\s+Analysis\s+Analyse\s*\(",
+     "sym": r"\bDetail::Analyse\s*\(", "product": "kP10GrainSplit",
+     "what": "CPU reference oracle (TemporalDetail::Detail::Analyse)"},
+    {"site": "C-grain", "file": _M + "scaling/chroma_upscale/ChromaCfl.h",
+     "def": r"\binline\s+Result\s+Upsample\s*\(",
+     "sym": r"\bChromaUpscale::Upsample\s*\(", "product": "kP10GrainSplit",
+     "what": "CPU reference oracle (ChromaUpscale::Upsample)"},
+    {"site": "C-halfluma", "file": _M + "repair/grain_split/GrainSplit.h",
+     "def": r"\binline\s+Plane\s+V3Half\s*\(",
+     "sym": r"\bV3Half\s*\(", "product": "kP1HalfLuma",
+     "what": "P10 CPU twin (GrainSplit::V3Half calling U3 HalfLuma::MeanF)"},
 ]
 PUBLISH = re.compile(r"\b(Publish\w*|Acquire\s*\(|RegisterOwnerFill|SealProduct|Seal\s*\(|SetProduct\w*|StoreProduct\w*)")
 # Rule d: the live-fill registration is made only from the owning folders (skeleton wiring and the producers).
@@ -190,11 +212,14 @@ OWNER_EDGES = {
 # NotYetConsumed never excuse), matched in that row's folder; with note_file, only in a member file whose path ends with a file
 # path the flag note names.
 VIEW_ACCESSOR = {
-    "kP4SourceStats": {"re": r"\bSceneRestartOf\s*\(\s*params\.sequence\b"},
+    # gate-15c-X8-rows0-1-P4 + O#5 M5 (row 8 SourceIdPipeline.h sample.apl = in.apl fed from P4 via SourceResolutionMonitor).
+    "kP4SourceStats": {"re": r"\bSceneRestartOf\s*\(\s*params\.sequence\b|\bsample\.apl\s*=\s*in\.apl\b"},
     # gate-15c-X8-row11-P13: narrowed to the Apply signature taking the source pl_frame, and only in the file the flag note names.
     "kP13SourceRing": {"re": r"\bApply\s*\([^)]*const pl_frame&\s*source\b", "note_file": True},
-    # gate-15c-X8-row2-P3-r2: params.field has 7 hits tree-wide, so only in the file the flag note names (VpDebander.cpp).
-    "kP3AnalysisField": {"re": r"\bparams\.field\b", "note_file": True},
+    # gate-15c-X8-row2-P3-r2 + 15d J4 (rows 4, 9): narrowed to exact view bindings, only in the file the flag note names
+    # (VpDebander.cpp, DejudderExtrasPresent.cpp, SigmaDeltaVectors.h).
+    "kP3AnalysisField": {"re": r"\bparams\.field\b|\bmotion\.field\s*=\s*warpField\b|\bpl_mpv_user_shader_set_texture\s*\([^,]+,\s*\"VPVEC\"",
+                         "note_file": True},
 }
 VIEW_KINDS = ("ViewIsActual", "ExternalView")
 _FLAG_RE = re.compile(r'\{\s*uint16_t\(\s*kCatalogConsumerIdBase\s*\+\s*(\d+)\s*\)\s*,\s*(k\w+)\s*,\s*FlagKind::(\w+)\s*,'
@@ -319,19 +344,36 @@ def scan(root):
                 if rx.search(line):
                     hits.append({"rule": "a", "site": st["id"] + "~moved", "file": rel, "line": ln,
                                  "text": "copy found outside the seeded file: " + line.strip()[:80], "product": st["product"]})
+    oracle_by_key = {}
+    for oc in ORACLE:
+        oracle_by_key.setdefault((oc["site"], oc["file"]), []).append(re.compile(oc["def"]))
     for o in OWNER_COMPUTE:
         rx = re.compile(o["sym"])
         for rel in files:
             if rel.startswith(o["owner"]):
                 continue
             lines = code(rel).split(chr(10))
+            odefs = oracle_by_key.get((o["id"], rel), [])
             for ln, line in enumerate(lines, 1):
                 if rx.search(line):
                     if PUBLISH.search(chr(10).join(lines[max(0, ln - 7):ln + 6])):
                         continue   # the result goes to a publish / Acquire path within the statement window
+                    if odefs and any(d.search(chr(10).join(lines[max(0, ln - 35):ln])) for d in odefs):
+                        continue   # 15b A5: inside a listed CPU reference oracle / CPU twin (guarded below for 0 prod callers)
                     hits.append({"rule": "c", "site": o["id"], "file": rel, "line": ln,
                                  "text": "owner compute outside its folder, no publish path: " + line.strip()[:80],
                                  "product": o["product"]})
+    # 15b A5: prove every listed CPU reference oracle / CPU twin has zero non-test production callers outside its own file.
+    for oc in ORACLE:
+        rx = re.compile(oc["sym"])
+        for rel in files:
+            if rel == oc["file"]:
+                continue
+            for ln, line in enumerate(code(rel).split(chr(10)), 1):
+                if rx.search(line):
+                    hits.append({"rule": "c", "site": "C-oracle", "file": rel, "line": ln,
+                                 "text": "non-test caller of CPU reference oracle (" + oc["what"] + "): " + line.strip()[:80],
+                                 "product": oc["product"]})
     reg_owners = registration_owner_folders(root)
     for rel in files:
         if REGISTER_SYM.search(code(rel)) and not rel.startswith(reg_owners):
@@ -396,6 +438,10 @@ def compare(hits, base):
     cur = counts(hits)
     allowed = {e["key"]: e["max_hits"] for e in base.get("entries", [])}
     viol, stale = [], []
+    # 15d J4: rule b (declared-unread) has NO ratchet — any b| entry remaining in private_copies_baseline.json fails --strict unconditionally.
+    for e in base.get("entries", []):
+        if e.get("rule") == "b" or str(e.get("key", "")).startswith("b|"):
+            viol.append("RULE-B-BASELINE %s (rule b has no ratchet: delete every b| baseline entry)" % e.get("key", "?"))
     for k, n in sorted(cur.items()):
         if k not in allowed:
             viol.append("NEW %s (%d hits)" % (k, n))

@@ -36,13 +36,9 @@ class RepoSeeds(unittest.TestCase):
         cls.sites = {h["site"] for h in cls.hits}
 
     def test_every_d_and_x_site_detected(self):
-        # X2 left this list at C6-1 U25 C10: the copy was REMOVED by D8 (d51e276c3, L-B6), see test_x2_removed_* below.
-        # D4 detects 0 at the tip after its retarget (gate-15a-D4: K2 FitEntryOf); proven by Synthetic.test_d4_* instead.
-        # D6 detects 0 at the tip after 15c C6 (the decode moved to the one decode owner); proven by Synthetic.test_d6_* instead.
-        # D2 and D3 detect 0 at the tip after their retargets (gate-15a-D2, gate-15a-D3-*); they are proven by the planted
-        # fixtures in Synthetic.test_d2_* / test_d3_* instead (WAIVER-PC-FIXTURES-01).
-        for sid in ["D1", "D5", "X1", "X3", "X4", "X5", "X6", "X7", "X8"]:
-            self.assertIn(sid, self.sites, sid + " not detected at the tip")
+        # W4-4 (WAIVER-15B-A5 / WAIVER-JPROD-N1B): all core N1 copies (D1-D6, X1-X3, X5-X8) are now 0 at tip and proven by
+        # planted fixtures in Synthetic below. Only the single documented waived X4 RGB P11-absent fallback remains at tip.
+        self.assertEqual(self.sites, {"X4"}, "unexpected findings at tip: %r" % (self.sites,))
 
     def test_x2_removed_at_the_tip(self):
         # D8 (d51e276c3) deleted kCutShare / kFadeStepShare / FadeCodes and the GLSL tile-share cut and two-step fade
@@ -63,21 +59,31 @@ class RepoSeeds(unittest.TestCase):
             self.assertEqual(len([h for h in N1.scan(root) if h["site"] == "X2"]), 2, f)
 
     def test_x1_is_file_level_inside_the_owner_folder(self):
-        x1 = [h for h in self.hits if h["site"] == "X1"]
-        self.assertTrue(all("matcher/DejudderWarp" in h["file"] for h in x1))
-        self.assertTrue(x1)
+        # W4-4: X1 is closed at tip; prove file-level scoping inside the motion owner folder on a planted fixture.
+        root = make_tree({
+            M + "motion/estimation/matcher/DejudderWarp.cpp": "float g = FlowGlobal(a, b);",
+            M + "motion/estimation/VectorEngine.cpp": "float g = FlowGlobal(a, b);",
+        })
+        x1 = [h for h in N1.scan(root) if h["site"] == "X1"]
+        self.assertEqual([h["file"] for h in x1], [M + "motion/estimation/matcher/DejudderWarp.cpp"])
 
-    def test_x8_names_texture_restore_p10(self):
-        self.assertTrue(any(h["rule"] == "b" and h["product"] == "kP10GrainSplit" and "texture_restore" in h["file"]
-                            for h in self.hits))
+    def test_x8_names_unread_declared_product(self):
+        # W4-4 (15d J4): X8 is 0 at tip (all 6 b| entries deleted); prove unread kP10GrainSplit still triggers X8.
+        self.assertFalse([h for h in self.hits if h["rule"] == "b"])
+        cat = ('inline const std::vector<ConsumerRow>& ConsumerRows(){ r.push_back(MakeRow(1, "texture restore", '
+               '"VP-V/modules/repair/texture_restore", PathwayUnit::Repair, 30, { kP10GrainSplit }, own, "k")); }')
+        root = make_tree({"src/VP-V/core/ProductCatalog.h": cat,
+                          M + "repair/texture_restore/TextureRestore.cpp": "int unrelated = 0;"})
+        x8 = [h for h in N1.scan(root) if h["rule"] == "b" and h["product"] == "kP10GrainSplit"]
+        self.assertEqual(len(x8), 1, x8)
 
-    def test_rule_c_flags_td_grain_split_compute(self):
-        # Anchored by the site's text, not its line number (C6-1 U25 C9: the site moved 141 -> 142 with an include).
-        site = [h for h in self.hits if h["rule"] == "c" and h["file"].endswith("temporal_detail/TemporalDetailModel.h")
-                and "GrainSplit::Compute(y, scale, B, SplitParams())" in h["text"]]
-        self.assertEqual(len(site), 1, site)
-        with open(os.path.join(REPO, site[0]["file"]), encoding="utf-8") as fh:
-            self.assertIn("GrainSplit::Compute(y, scale, B, SplitParams())", fh.read().splitlines()[site[0]["line"] - 1])
+    def test_rule_c_flags_td_grain_split_compute_outside_oracle(self):
+        # W4-4 (15b A5): TemporalDetailModel.h::Detail::Analyse is a listed CPU reference oracle with 0 non-test callers;
+        # a bare GrainSplit::Compute call outside Detail::Analyse (and without Publish) MUST still fire rule c.
+        td = M + "repair/temporal_detail/TemporalDetailModel.h"
+        root = make_tree({td: "void Helper() { auto s = GrainSplit::Compute(y, scale, B, SplitParams()); }\n"})
+        cs = [h for h in N1.scan(root) if h["rule"] == "c" and h["file"] == td]
+        self.assertEqual(len(cs), 1, cs)
 
     def test_strict_passes_with_the_baseline(self):
         self.assertEqual(N1.main(["--strict", "--root", REPO]), 0)
@@ -351,6 +357,81 @@ class Synthetic(unittest.TestCase):
             self.assertEqual([h["site"] for h in N1.scan(root) if h["site"] == "D5"], ["D5"], line)
         root = make_tree({vfa: "v = plane[x] >> kAxisFractionBitsMax; w = plane[x] << kAxisFractionBits;"})
         self.assertFalse([h for h in N1.scan(root) if h["site"] == "D5"])
+
+    def test_d1_and_x7_narrowed_planted_fixtures(self):
+        # 15b A5: D1 catches m_prevGin / ema[7] (not scalar `double guard`); X7 catches `own grain split` (not CheckFit).
+        tdm = M + "repair/temporal_detail/TemporalDetailModel.h"
+        tdg = M + "repair/temporal_detail/TemporalDetailGpu.cpp"
+        cfl = M + "scaling/chroma_upscale/ChromaCflGpu.cpp"
+        root = make_tree({
+            tdm: "double guard = 1.0;\n",
+            tdg: "auto fit = GrainSplit::Gpu::CheckFit(s, w, h, b, sc, cu, 0, seq);\n",
+        })
+        self.assertFalse([h for h in N1.scan(root) if h["site"] in ("D1", "X7")])
+        root2 = make_tree({
+            tdm: "m_prevGin = 0.5;\nema[7] = 1.0;\n",
+            tdg: 'const char* s = "own grain split";\n',
+            cfl: 'const char* s = "own grain split";\n',
+        })
+        hs = sorted((h["site"], h["file"]) for h in N1.scan(root2) if h["site"].startswith(("D1", "X7")))
+        self.assertEqual(hs, [("D1", tdm), ("D1", tdm), ("X7", tdg), ("X7~moved", cfl)])
+
+    def test_x3_x5_x6_planted_fixtures(self):
+        # W4-4: planted fixtures prove X3 (TR/DP STATS_BODY), X5 (AdaptiveDownscale MEASURE_BODY), X6 (flat-block test) stay active.
+        root = make_tree({
+            M + "repair/texture_restore/TextureRestore.cpp": "const char* STATS_BODY = \"x\";\n",
+            M + "scaling/output/AdaptiveDownscale.cpp": "const char* MEASURE_BODY = \"x\";\n",
+            M + "input/source_analysis/SourceResolutionDetector.cpp": "if (hi - lo <= flat) {}\n",
+        })
+        self.assertEqual({h["site"] for h in N1.scan(root)}, {"X3", "X5", "X6"})
+
+    def test_oracle_non_test_caller_is_violation(self):
+        # 15b A5 (WAIVER-15B-A5): calling any listed CPU reference oracle from a non-test prod file MUST fail with C-oracle;
+        # the oracle's own definition inside its own file does not trigger rule c.
+        re_h = M + "input/source_analysis/regions/RegionEvidence.h"
+        td_h = M + "repair/temporal_detail/TemporalDetailModel.h"
+        cfl_h = M + "scaling/chroma_upscale/ChromaCfl.h"
+        gs_h = M + "repair/grain_split/GrainSplit.h"
+        clean = make_tree({
+            re_h: "inline GrainProduct ComputeGrain(const Plane& luma) { g.split = GrainSplit::Compute(luma, 1.0, 16); return g; }\n",
+            td_h: "inline Analysis Analyse(const Plane& y) { auto sp = GrainSplit::Compute(y, 1.0, 16); return {}; }\n",
+            cfl_h: "inline Result Upsample(const Plane& y) { auto yc = GrainSplit::Compute(y, 1.0, 16); return {}; }\n",
+            gs_h: "inline Plane V3Half(const Plane& y) { o = HalfLuma::MeanF(a, b, c, d); return o; }\n",
+        })
+        self.assertFalse([h for h in N1.scan(clean) if h["rule"] == "c"])
+        caller = M + "repair/deband/StrayCaller.cpp"
+        for call in ("auto g = RegionEvidence::ComputeGrain(y, rc, 16);",
+                     "auto a = TemporalDetail::Detail::Analyse(y, 1.0, 16);",
+                     "auto r = ChromaUpscale::Upsample(y, cb, cr);",
+                     "auto h = GrainSplit::V3Half(y);"):
+            bad = make_tree({caller: call + "\n"})
+            cs = [h for h in N1.scan(bad) if h["rule"] == "c" and h["site"] == "C-oracle"]
+            self.assertEqual([h["file"] for h in cs], [caller], call)
+
+    def test_rule_b_entry_in_baseline_fails_strict(self):
+        # 15d J4 (WAIVER-JPROD-N1B): --strict MUST fail unconditionally if ANY b| entry exists in private_copies_baseline.json.
+        base = {"entries": [{"key": "b|X8|src/VP-V/modules/repair/x#kP10GrainSplit", "rule": "b",
+                             "site": "X8", "max_hits": 1, "reason": "r", "refs": "x"}]}
+        viol, _ = N1.compare([], base)
+        self.assertTrue(any(v.startswith("RULE-B-BASELINE") for v in viol), viol)
+        root = make_tree({M + "repair/x/A.cpp": "int ok = 1;\n"})
+        os.makedirs(os.path.join(root, "tools"), exist_ok=True)
+        with open(os.path.join(root, N1.BASELINE), "w", encoding="utf-8") as fh:
+            json.dump(base, fh)
+        self.assertEqual(N1.main(["--strict", "--root", root]), 1)
+
+    def test_rule_d_capture_passes_and_output_fails(self):
+        # 15d J1 (WAIVER-JPROD-CHK): RegisterOwnerFill in modules/input/capture/ passes rule d, while in modules/output/ it fails.
+        cat = ('inline const std::vector<ProductRow>& ProductRows(){ static const std::vector<ProductRow> rows = {'
+               ' { kP13SourceRing, "input/capture (queue + early upload)", 0, "" } }; }')
+        reg = "dispatcher->RegisterOwnerFill(kP13SourceRing, fill);\n"
+        root = make_tree({
+            "src/VP-V/core/ProductCatalog.h": cat,
+            M + "input/capture/EarlyUpload.cpp": reg,
+            M + "output/dither/BadRegister.cpp": reg,
+        })
+        ds = [h["file"] for h in N1.scan(root) if h["rule"] == "d"]
+        self.assertEqual(ds, [M + "output/dither/BadRegister.cpp"])
 
     def test_bad_root_is_exit_2(self):
         self.assertEqual(N1.main(["--root", tempfile.mkdtemp()]), 2)
