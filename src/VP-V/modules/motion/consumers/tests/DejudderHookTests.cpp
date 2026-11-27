@@ -3608,5 +3608,434 @@ namespace VideoProcessorTest
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
 		}
+
+		// W4-4a (GEM-120):
+		// 1. Live non-fade path (u7Known && !u7Fade) dispatches 0 FadeMatch / fade-apply passes and matches fadeMatch=false bit-for-bit.
+		// 2. Standalone (!u7Known) non-fade GPU early-out (FADE_SKIP_IF_INACTIVE) leaves halfB/l1B/l2B and chained reuseA halfA
+		//    bit-identical to plain Downsample without any blocking GPU readback.
+		// 3. Same-pipeline genuine fade negative control proves FadeMatch + RebuildBWithFade still fire and rescue block trust
+		//    where fadeMatch=false collapses, and chained steady post-fade reuseA restores plain halfA from halfK cleanly.
+		TEST_METHOD(Gem120FadeMatchSkipsNonFadeWithoutReadbackAndRescuesRealFade)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const int width = 512, height = 256;
+			auto makePanFadeFrame = [&](int shift, double level, uint64_t seq) -> std::unique_ptr<DejudderGpuPlanes> {
+				const DejudderFrame f = MakeDejudderFrame(width, height,
+					[=](int x, int y) {
+						return static_cast<uint16_t>(4096 + (DejudderTexture(x - shift, y, 13) - 4096) * level);
+					},
+					[](int, int, int c) { return static_cast<uint16_t>(32768 + c); });
+				std::unique_ptr<DejudderGpuPlanes> up(new DejudderGpuPlanes());
+				UploadDejudderFrame(gpu, f, *up);
+				up->planes.sequence = seq;
+				return up;
+			};
+
+			auto downloadScalarLevel = [&](pl_tex tex) -> std::vector<uint16_t> {
+				Assert::IsNotNull(tex);
+				const size_t n = size_t(tex->params.w) * size_t(tex->params.h) * size_t(tex->params.format->texel_size / 2);
+				std::vector<uint16_t> raw(n);
+				pl_tex_transfer_params d{};
+				d.tex = tex;
+				d.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &d), L"pyramid level must be host-readable");
+				return raw;
+			};
+
+			// 1 & 2. Non-fade 3-frame pan (seq 10, 11, 12; level = 1.0 constant): compare fadeMatch=false baseline vs
+			//        u7Known && !u7Fade (0 fade passes) and standalone !u7Known GPU early-out (FADE_SKIP_IF_INACTIVE + reuseA).
+			{
+				std::vector<std::unique_ptr<DejudderGpuPlanes>> steady;
+				for (int i = 0; i < 3; ++i)
+					steady.push_back(makePanFadeFrame(6 * i, 1.0, uint64_t(10 + i)));
+
+				Dejudder::Settings base = DejudderTestSettings();
+				base.globalPrior = true;
+				base.fadeFloor = 0.25f;
+
+				Dejudder::Settings sPlain = base;
+				sPlain.fadeMatch = false;
+				Dejudder::MotionWarp warpPlain(fixture.Log(), gpu, sPlain);
+				warpPlain.SetPassTiming(true, true);
+
+				Dejudder::Settings sU7 = base;
+				sU7.fadeMatch = true;
+				Dejudder::MotionWarp warpU7(fixture.Log(), gpu, sU7);
+				warpU7.SetPassTiming(true, true);
+				warpU7.SetSceneVerdictReader([](uint64_t, bool& cut, bool& fade, const char**) -> bool {
+					cut = false;
+					fade = false;
+					return true;
+				});
+
+				Dejudder::Settings sStandalone = base;
+				sStandalone.fadeMatch = true;
+				Dejudder::MotionWarp warpStandalone(fixture.Log(), gpu, sStandalone);
+				warpStandalone.SetPassTiming(true, true);
+
+				for (size_t k = 0; k + 1 < steady.size(); ++k)
+				{
+					warpU7.SetSkeletonMemo(nullptr, steady[k + 1]->planes.sequence);
+					Assert::IsTrue(warpPlain.Estimate(steady[k]->planes, steady[k + 1]->planes));
+					Assert::IsTrue(warpU7.Estimate(steady[k]->planes, steady[k + 1]->planes));
+					Assert::IsTrue(warpStandalone.Estimate(steady[k]->planes, steady[k + 1]->planes));
+				}
+
+				// U7 non-fade path dispatches ZERO FadeMatch / fade-apply passes.
+				Assert::AreEqual(uint64_t(2), warpU7.U7SceneHits(), L"GEM-120: u7Known hit on both non-fade pairs");
+				Assert::AreEqual(size_t(0), warpU7.PassMs().count("VideoProcessor de-judder: fade test (M4)"),
+					L"GEM-120: u7Known && !u7Fade dispatches 0 fade test passes");
+				Assert::AreEqual(size_t(0), warpU7.PassMs().count("VideoProcessor de-judder: half-resolution luma after the fade (M4)"),
+					L"GEM-120: u7Known && !u7Fade dispatches 0 RebuildBWithFade passes");
+				Assert::AreEqual(size_t(1), warpStandalone.PassMs().count("VideoProcessor de-judder: fade test (M4)"),
+					L"standalone !u7Known runs GPU fade test without CPU readback");
+
+				// Both U7 skip and standalone GPU early-out leave halfA (via reuseA), halfB, l1B, l2B, and Field() bit-identical!
+				Assert::AreEqual(uint64_t(1), warpPlain.ReusedPlanesForTest());
+				Assert::AreEqual(uint64_t(1), warpStandalone.ReusedPlanesForTest());
+				for (int lvl = 0; lvl <= 2; ++lvl)
+				{
+					Assert::IsTrue(downloadScalarLevel(warpU7.Level(lvl, true)) == downloadScalarLevel(warpPlain.Level(lvl, true)),
+						L"GEM-120: u7Known non-fade B pyramid level bit-identical to plain");
+					Assert::IsTrue(downloadScalarLevel(warpStandalone.Level(lvl, true)) == downloadScalarLevel(warpPlain.Level(lvl, true)),
+						L"GEM-120: standalone GPU early-out B pyramid level bit-identical to plain");
+					Assert::IsTrue(downloadScalarLevel(warpStandalone.Level(lvl, false)) == downloadScalarLevel(warpPlain.Level(lvl, false)),
+						L"GEM-120: standalone GPU early-out reuseA pyramid level bit-identical to plain");
+				}
+				Assert::IsTrue(DownloadField(gpu, warpU7).texels == DownloadField(gpu, warpPlain).texels,
+					L"GEM-120: u7Known non-fade field bit-identical to plain");
+				Assert::IsTrue(DownloadField(gpu, warpStandalone).texels == DownloadField(gpu, warpPlain).texels,
+					L"GEM-120: standalone GPU early-out field bit-identical to plain");
+			}
+
+			// 3. Same-pipeline genuine fade negative control (4 fade frames darkening 6%/frame + 1 steady post-fade frame):
+			//    proves FadeMatch + RebuildBWithFade fire on real fades (rescuing trust vs fadeMatch=false collapse) AND
+			//    RESTORE_PLAIN_IF_FADE_BODY restores plain halfA on the post-fade pair!
+			{
+				std::vector<std::unique_ptr<DejudderGpuPlanes>> fadeSeq;
+				for (int f = 0; f < 4; ++f)
+					fadeSeq.push_back(makePanFadeFrame(6 * f, 1.0 - 0.06 * f, uint64_t(30 + f)));
+				// Frame 4 (seq 34): steady post-fade frame at the same brightness as frame 3 (1.0 - 0.18 = 0.82), panned +6 px.
+				fadeSeq.push_back(makePanFadeFrame(6 * 4, 1.0 - 0.06 * 3, 34u));
+
+				auto countRight = [&](const Dejudder::MotionWarp& w, int& totalOut) -> int {
+					const DejudderField fld = DownloadField(gpu, w);
+					int right = 0;
+					totalOut = 0;
+					for (int by = 1; by < fld.blocksY - 1; ++by)
+						for (int bx = 1; bx < fld.blocksX - 2; ++bx)
+						{
+							++totalOut;
+							if (fld.trusted(bx, by) && std::fabs(fld.vx(bx, by) - 6.0f) <= 0.5f)
+								++right;
+						}
+					return right;
+				};
+
+				Dejudder::Settings sOff = DejudderTestSettings();
+				sOff.globalPrior = true;
+				sOff.fadeMatch = false;
+				sOff.fadeFloor = 0.25f;
+				Dejudder::MotionWarp warpOff(fixture.Log(), gpu, sOff);
+
+				Dejudder::Settings sOn = sOff;
+				sOn.fadeMatch = true;
+				Dejudder::MotionWarp warpOn(fixture.Log(), gpu, sOn);
+
+				for (size_t k = 0; k < 3; ++k)
+				{
+					Assert::IsTrue(warpOff.Estimate(fadeSeq[k]->planes, fadeSeq[k + 1]->planes));
+					Assert::IsTrue(warpOn.Estimate(fadeSeq[k]->planes, fadeSeq[k + 1]->planes));
+				}
+				int totalFade = 0;
+				const int offRight = countRight(warpOff, totalFade);
+				const int onRight = countRight(warpOn, totalFade);
+				Assert::IsTrue(offRight * 100 < totalFade * 30,
+					L"GEM-120 negative control: without FadeMatch, genuine 6%/frame fade collapses block trust below 30%");
+				Assert::IsTrue(onRight * 100 >= totalFade * 80,
+					L"GEM-120: FadeMatch + RebuildBWithFade fire on genuine fade and rescue >= 80% block trust");
+				Assert::IsTrue(downloadScalarLevel(warpOn.Level(0, true)) != downloadScalarLevel(warpOff.Level(0, true)),
+					L"GEM-120: active fade rewrites halfB with gain/offset (not skipped)");
+
+				// Chained steady pair 3 -> 4 (seq 33 -> 34): reuseA restores plain frame 3 from halfK so steady match succeeds!
+				Assert::IsTrue(warpOn.Estimate(fadeSeq[3]->planes, fadeSeq[4]->planes));
+				Assert::AreEqual(uint64_t(3), warpOn.ReusedPlanesForTest(), L"GEM-120: all chained pairs reused B->A");
+				int totalPost = 0;
+				const int postRight = countRight(warpOn, totalPost);
+				Assert::IsTrue(postRight * 100 >= totalPost * 85,
+					L"GEM-120: post-fade reuseA restores plain halfA from halfK so steady post-fade pair stays >= 85% trusted");
+			}
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		// W4-6.8 (T2#5): DejudderRendered::Warp & VectorField per-pixel 3x3 P7/P9 projective homography on P8 == Camera:
+		// 1. 1.5% camera zoom + 1 deg rotation smooth checkerboard reduces corner warp RMSE by >= 80% vs 16x16 block-quantized
+		//    translation negative control, and keeps FIELD_BODY (VPVEC) displacement consistent with WARP_BODY (VPPIX).
+		// 2. P8 == MovingObject keeps local P3 vector (and rw_object_scale subtracts exact per-pixel v_cam when objectStrength < 1).
+		// 3. rw_held subtitle rectangle stays 100% bit-exact to cached with zero displacement, and BTB/WTW stay unclamped.
+		TEST_METHOD(T25RenderedWarpHomographyZoomRotationCornerErrorObjectKeepAndSubtitleHold)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const int width = 640, height = 384;
+			const int blocksX = width / 16, blocksY = height / 16;   // 40 x 24
+			const double cx = 0.5 * width, cy = 0.5 * height;
+			const double zoom = 1.015;
+			const double theta = 1.0 * 3.14159265358979323846 / 180.0;
+			const double zc = zoom * std::cos(theta), zs = zoom * std::sin(theta);
+
+			// Direct source-pixel row-major 3x3 homography H_pix = T(cx, cy) * R_zoom * T(-cx, -cy) (A -> B).
+			const float homography[9] = {
+				static_cast<float>(zc),  static_cast<float>(-zs), static_cast<float>(cx - zc * cx + zs * cy),
+				static_cast<float>(zs),  static_cast<float>(zc),  static_cast<float>(cy - zs * cx - zc * cy),
+				0.0f,                    0.0f,                    1.0f
+			};
+			auto camVecAt = [&](double x, double y) -> std::pair<double, double> {
+				const double nx = homography[0] * x + homography[1] * y + homography[2];
+				const double ny = homography[3] * x + homography[4] * y + homography[5];
+				return std::make_pair(nx - x, ny - y);
+			};
+
+			// Bandlimited smooth checkerboard in A with extended-range BTB (-0.12) and WTW (+1.18) sentinel patches,
+			// plus crisp subtitle pattern inside held rect [240, 320, 400, 360).
+			auto patternA = [](double x, double y) -> float {
+				const double k = 2.0 * 3.14159265358979323846 / 16.0;
+				return static_cast<float>(0.5 + 0.35 * std::sin(k * x) * std::sin(k * y));
+			};
+			std::vector<float> cachedRgba(size_t(width) * size_t(height) * 4u, 0.0f);
+			for (int y = 0; y < height; ++y)
+				for (int x = 0; x < width; ++x)
+				{
+					float v = patternA(x + 0.5, y + 0.5);
+					// Subtitle hold rectangle [240, 400) x [320, 360) with crisp alternating 1-px strokes.
+					if (x >= 240 && x < 400 && y >= 320 && y < 360)
+						v = ((x + y) & 1) ? 0.95f : 0.05f;
+					// Extended-range stationary sentinel block (bx=20, by=12 -> x in [320,336), y in [192,208)): BTB & WTW.
+					if (x >= 320 && x < 328 && y >= 192 && y < 208)
+						v = -0.12f;
+					else if (x >= 328 && x < 336 && y >= 192 && y < 208)
+						v = 1.18f;
+					const size_t idx = (size_t(y) * size_t(width) + size_t(x)) * 4u;
+					cachedRgba[idx] = v;
+					cachedRgba[idx + 1] = v * 0.8f;
+					cachedRgba[idx + 2] = 1.0f - v * 0.5f;
+					cachedRgba[idx + 3] = 1.0f;
+				}
+
+			pl_tex cachedTex = MakeFloatTexture(gpu, width, height, cachedRgba);
+
+			// Build 16x16 P3 field (integer-pel quantized camera vectors on Camera blocks; local (+10, -4) on MovingObject
+			// blocks [10..13] x [6..8]; exact (0, 0) on BTB/WTW block (20, 12)) and P8 camera labels (1 = Camera, 2 = Object).
+			auto isMovingObjBlock = [](int bx, int by) { return bx >= 10 && bx <= 13 && by >= 6 && by <= 8; };
+			auto isBtbWtwBlock = [](int bx, int by) { return bx == 20 && by == 12; };
+			std::vector<float> fieldData(size_t(blocksX) * size_t(blocksY) * 4u, 0.0f);
+			std::vector<float> labelData(size_t(blocksX) * size_t(blocksY) * 4u, 0.0f);
+			for (int by = 0; by < blocksY; ++by)
+				for (int bx = 0; bx < blocksX; ++bx)
+				{
+					const size_t base = (size_t(by) * size_t(blocksX) + size_t(bx)) * 4u;
+					if (isMovingObjBlock(bx, by))
+					{
+						fieldData[base + 0] = 10.0f;
+						fieldData[base + 1] = -4.0f;
+						fieldData[base + 2] = 1.0f;
+						labelData[base + 3] = 2.0f;   // CameraModel::Label::Object == 2 in RGBA .a
+					}
+					else if (isBtbWtwBlock(bx, by))
+					{
+						fieldData[base + 0] = 0.0f;
+						fieldData[base + 1] = 0.0f;
+						fieldData[base + 2] = 1.0f;
+						labelData[base + 3] = 2.0f;   // Object label with (0, 0) -> tests exact zero-copy & unclamped BTB/WTW
+					}
+					else
+					{
+						const std::pair<double, double> vc = camVecAt(bx * 16.0 + 8.0, by * 16.0 + 8.0);
+						fieldData[base + 0] = static_cast<float>(std::lround(vc.first));
+						fieldData[base + 1] = static_cast<float>(std::lround(vc.second));
+						fieldData[base + 2] = 1.0f;
+						labelData[base + 3] = 1.0f;   // CameraModel::Label::Camera == 1 in RGBA .a
+					}
+				}
+
+			pl_tex fieldTex = UploadVectors(gpu, fieldData, blocksX, blocksY);
+			pl_tex trustTex = UploadVectors(gpu, { 1.0f, 1.0f, 0.0f, 1.0f }, 1, 1);
+			pl_tex labelsTex = MakeFloatTexture(gpu, blocksX, blocksY, labelData);
+			Assert::IsTrue(fieldTex != nullptr && trustTex != nullptr && labelsTex != nullptr);
+
+			DejudderRendered::Geometry geom;
+			geom.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+			geom.targetCrop = geom.sourceCrop;
+			geom.holds[0] = { 240.0f, 320.0f, 400.0f, 360.0f };
+			geom.numHolds = 1;
+
+			Dejudder::Settings ws = DejudderTestSettings();
+			ws.pixelTrust = false;
+			ws.holdFeatherPx = 0.0f;
+			ws.blockTaper = false;
+			const float shift = 0.8f;
+
+			auto downloadRgbaTex = [&](pl_tex t) -> std::vector<float> {
+				Assert::IsNotNull(t);
+				const size_t pixels = size_t(t->params.w) * size_t(t->params.h);
+				const bool f32 = t->params.format->component_depth[0] == 32;
+				std::vector<float> out(pixels * 4u, 0.0f);
+				if (f32)
+				{
+					pl_tex_transfer_params d{};
+					d.tex = t;
+					d.ptr = out.data();
+					Assert::IsTrue(pl_tex_download(gpu, &d));
+				}
+				else
+				{
+					std::vector<uint16_t> halfs(pixels * 4u);
+					pl_tex_transfer_params d{};
+					d.tex = t;
+					d.ptr = halfs.data();
+					Assert::IsTrue(pl_tex_download(gpu, &d));
+					for (size_t i = 0; i < halfs.size(); ++i)
+						out[i] = HalfBits(halfs[i]);
+				}
+				return out;
+			};
+
+			DejudderRendered::Warp warpHomog(fixture.Log(), gpu, true);
+			DejudderRendered::Warp warpBlock(fixture.Log(), gpu, true);
+			DejudderRendered::VectorField vecField(fixture.Log(), gpu, true);
+
+			pl_tex outHomog = nullptr, dispHomog = nullptr, outBlock = nullptr, vpvecTex = nullptr;
+			Assert::IsTrue(warpHomog.Run(cachedTex, fieldTex, trustTex, ws.minTrustedShare, shift, geom, outHomog,
+				nullptr, &ws, nullptr, nullptr, nullptr, &dispHomog, 1.0f, homography, labelsTex),
+				ExtendedRangeGpuProbe::ToWide(warpHomog.Error()).c_str());
+			Assert::IsTrue(warpBlock.Run(cachedTex, fieldTex, trustTex, ws.minTrustedShare, shift, geom, outBlock,
+				nullptr, &ws, nullptr, nullptr, nullptr, nullptr, 1.0f, nullptr, nullptr),
+				ExtendedRangeGpuProbe::ToWide(warpBlock.Error()).c_str());
+			Assert::IsTrue(vecField.Run(fieldTex, trustTex, ws.minTrustedShare, shift, geom, width, height, vpvecTex,
+				nullptr, &ws, nullptr, false, homography, labelsTex),
+				ExtendedRangeGpuProbe::ToWide(vecField.Error()).c_str());
+			pl_gpu_finish(gpu);
+
+			const std::vector<float> imgHomog = downloadRgbaTex(outHomog);
+			const std::vector<float> imgBlock = downloadRgbaTex(outBlock);
+			const std::vector<float> vppix = downloadRgbaTex(dispHomog);
+			const std::vector<float> vpvec = downloadRgbaTex(vpvecTex);
+
+			// Exact inverse of x_extra = x_A + shift * (H * x_A - x_A) = ((1 - shift) * I + shift * H) * x_A.
+			const double m00 = (1.0 - shift) + shift * zc, m01 = -shift * zs;
+			const double m10 = shift * zs,                 m11 = (1.0 - shift) + shift * zc;
+			const double det = m00 * m11 - m01 * m10;
+
+			// 1. Evaluate corner RMSE across all 4 corner regions ([16, 128) and [width-128, width-16) x [16, 96) and [height-96, height-16)).
+			double sqHomog = 0.0, sqBlock = 0.0;
+			int cornerCount = 0;
+			float maxDispMismatch = 0.0f;
+			for (int cyBand = 0; cyBand < 2; ++cyBand)
+			{
+				const int y0 = cyBand == 0 ? 16 : (height - 96);
+				const int y1 = cyBand == 0 ? 96 : (height - 16);
+				for (int cxBand = 0; cxBand < 2; ++cxBand)
+				{
+					const int x0 = cxBand == 0 ? 16 : (width - 128);
+					const int x1 = cxBand == 0 ? 128 : (width - 16);
+					for (int y = y0; y < y1; ++y)
+						for (int x = x0; x < x1; ++x)
+						{
+							const double px = x + 0.5 - cx, py = y + 0.5 - cy;
+							const double srcX = cx + (m11 * px - m01 * py) / det;
+							const double srcY = cy + (-m10 * px + m00 * py) / det;
+							const float truth = patternA(srcX, srcY);
+							const size_t idx = (size_t(y) * size_t(width) + size_t(x)) * 4u;
+							const double eh = double(imgHomog[idx]) - double(truth);
+							const double eb = double(imgBlock[idx]) - double(truth);
+							sqHomog += eh * eh;
+							sqBlock += eb * eb;
+							++cornerCount;
+
+							const float dxDiff = std::fabs(vppix[idx] - vpvec[idx]);
+							const float dyDiff = std::fabs(vppix[idx + 1] - vpvec[idx + 1]);
+							maxDispMismatch = (std::max)(maxDispMismatch, (std::max)(dxDiff, dyDiff));
+						}
+				}
+			}
+			const double rmseHomog = std::sqrt(sqHomog / double(cornerCount));
+			const double rmseBlock = std::sqrt(sqBlock / double(cornerCount));
+			Assert::IsTrue(rmseBlock > 0.025,
+				(L"T2#5 negative control: 16x16 block-quantized translation leaves high corner RMSE=" + std::to_wstring(rmseBlock)).c_str());
+			Assert::IsTrue(rmseHomog <= 0.20 * rmseBlock,
+				(L"T2#5: 3x3 P7 homography must cut corner RMSE by >= 80% (homog=" + std::to_wstring(rmseHomog) +
+					L" vs block=" + std::to_wstring(rmseBlock) + L")").c_str());
+			Assert::IsTrue(maxDispMismatch < 0.02f,
+				(L"T2#5: FIELD_BODY (VPVEC) and WARP_BODY (VPPIX) displacements match on camera corners; maxDiff=" +
+					std::to_wstring(maxDispMismatch)).c_str());
+
+			// 2. P8 == MovingObject interior (blocks 11..12 x 7 -> x in [176, 208), y in [112, 128)) keeps local P3 (+10, -4),
+			//    matching block-warp output and carrying (8.0, -3.2) in both VPPIX and VPVEC!
+			for (int y = 114; y < 126; ++y)
+				for (int x = 178; x < 206; ++x)
+				{
+					const size_t idx = (size_t(y) * size_t(width) + size_t(x)) * 4u;
+					Assert::AreEqual(imgBlock[idx], imgHomog[idx], 1e-6f,
+						L"T2#5: P8==MovingObject keeps local P3 warp instead of camera homography");
+					Assert::AreEqual(8.0f, vppix[idx], 0.02f, L"T2#5: MovingObject VPPIX.x == shift * 10");
+					Assert::AreEqual(-3.2f, vppix[idx + 1], 0.02f, L"T2#5: MovingObject VPPIX.y == shift * -4");
+					Assert::AreEqual(vppix[idx], vpvec[idx], 0.02f, L"T2#5: MovingObject VPVEC.x == VPPIX.x");
+					Assert::AreEqual(vppix[idx + 1], vpvec[idx + 1], 0.02f, L"T2#5: MovingObject VPVEC.y == VPPIX.y");
+				}
+
+			// Also verify rw_object_scale (objectStrength = 0.5): MovingObject gets vc + 0.5 * (va - vc) in VPVEC!
+			{
+				Dejudder::Settings objSettings = ws;
+				objSettings.objectStrength = 0.5f;
+				pl_tex objVecTex = nullptr;
+				Assert::IsTrue(vecField.Run(fieldTex, trustTex, objSettings.minTrustedShare, shift, geom, width, height, objVecTex,
+					nullptr, &objSettings, nullptr, false, homography, labelsTex));
+				pl_gpu_finish(gpu);
+				const std::vector<float> objVec = downloadRgbaTex(objVecTex);
+				const int tx = 192, ty = 120;
+				const std::pair<double, double> vc = camVecAt(tx + 0.5, ty + 0.5);
+				const float expectDx = static_cast<float>(shift * (vc.first + 0.5 * (10.0 - vc.first)));
+				const float expectDy = static_cast<float>(shift * (vc.second + 0.5 * (-4.0 - vc.second)));
+				const size_t idx = (size_t(ty) * size_t(width) + size_t(tx)) * 4u;
+				Assert::AreEqual(expectDx, objVec[idx], 0.03f, L"T2#5: rw_object_scale uses exact v_cam X");
+				Assert::AreEqual(expectDy, objVec[idx + 1], 0.03f, L"T2#5: rw_object_scale uses exact v_cam Y");
+			}
+
+			// 3. rw_held subtitle rect [240, 400) x [320, 360) stays 100% bit-exact to cached with (0, 0) displacement,
+			//    and BTB (-0.12) / WTW (+1.18) pass through unclamped!
+			for (int y = 320; y < 360; ++y)
+				for (int x = 240; x < 400; ++x)
+				{
+					const size_t idx = (size_t(y) * size_t(width) + size_t(x)) * 4u;
+					Assert::AreEqual(0, std::memcmp(&cachedRgba[idx], &imgHomog[idx], 4u * sizeof(float)),
+						L"T2#5: rw_held subtitle texel is bit-exact to cached");
+					Assert::AreEqual(0.0f, vppix[idx], 0.0f, L"T2#5: held subtitle VPPIX.x == 0");
+					Assert::AreEqual(0.0f, vppix[idx + 1], 0.0f, L"T2#5: held subtitle VPPIX.y == 0");
+					Assert::AreEqual(0.0f, vpvec[idx], 0.0f, L"T2#5: held subtitle VPVEC.x == 0");
+					Assert::AreEqual(0.0f, vpvec[idx + 1], 0.0f, L"T2#5: held subtitle VPVEC.y == 0");
+				}
+			const size_t btbIdx = (size_t(200) * size_t(width) + size_t(324)) * 4u;
+			const size_t wtwIdx = (size_t(200) * size_t(width) + size_t(332)) * 4u;
+			Assert::AreEqual(-0.12f, imgHomog[btbIdx], 1e-6f, L"T2#5: BTB < 0 preserved unclamped");
+			Assert::AreEqual(1.18f, imgHomog[wtwIdx], 1e-6f, L"T2#5: WTW > 1 preserved unclamped");
+
+			pl_tex_destroy(gpu, &labelsTex);
+			pl_tex_destroy(gpu, &trustTex);
+			pl_tex_destroy(gpu, &fieldTex);
+			pl_tex_destroy(gpu, &cachedTex);
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
 	};
 }
