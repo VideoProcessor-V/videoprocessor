@@ -9,6 +9,7 @@
 
 #include <vprenderer/LibplaceboVideoRenderer.h>
 #include <VP-V/modules/control/renderer/VpvHostAccess.h>
+#include <VP-V/modules/control/renderer/VpvRendererFactory.h>
 
 #include <memory>
 
@@ -43,21 +44,4 @@ namespace Vpv
 	private:
 		std::unique_ptr<RendererAbiBridge> m_abiBridge;
 	};
-
-	// Collapses AttachedForCreate() + build-identity log + config-path setup + null-callback
-	// guard + new Vpv::Renderer(...) into one call in LibplaceboPluginExports.cpp.
-	IVideoRenderer* CreateRenderer(
-		IRendererCallback* callback,
-		uint32_t rendererGeneration,
-		HWND videoHwnd,
-		ITimingClock* timingClock,
-		bool useFrameQueue,
-		size_t frameQueueMaxSize,
-		VideoConversionOverride videoConversionOverride,
-		const char* rendererConfigPath,
-		const wchar_t* versionUrl,
-		const wchar_t* versionBranch,
-		int versionDirty,
-		const wchar_t* versionDescribe,
-		const char* buildId);
 }

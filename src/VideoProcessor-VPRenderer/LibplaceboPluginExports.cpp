@@ -9,7 +9,7 @@
 #include <vprenderer/LibplaceboVideoRenderer.h>
 #include <VpBuildIdentity.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
-#include <VP-V/modules/control/renderer/VpvRenderer.h> // VPV-HOOK
+#include <VP-V/modules/control/renderer/VpvRendererFactory.h> // VPV-HOOK
 
 #include <type_traits>
 

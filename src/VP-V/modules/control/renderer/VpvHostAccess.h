@@ -13,8 +13,8 @@
 #include <string>
 #include <vector>
 
+#include <dxgi.h>
 #include <vprenderer/RendererExtension.h>
-#include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 
 class LibplaceboVideoRenderer;
 class VideoFrame;
@@ -130,16 +130,7 @@ namespace Vpv
 		};
 
 		template<class DeviceParams>
-		static DeviceParamsAdapterGuard ApplyDeviceParamsFromEnvironment(DeviceParams& deviceParams)
-		{
-			DeviceParamsAdapterGuard guard;
-			VpDiagnostics::TestAdapterFromEnvironment(&guard.adapter);
-			if (guard.adapter)
-				deviceParams.adapter = guard.adapter;
-			if (VpDiagnostics::D3D11DebugFromEnvironment())
-				deviceParams.debug = true;
-			return guard;
-		}
+		static DeviceParamsAdapterGuard ApplyDeviceParamsFromEnvironment(DeviceParams& deviceParams);
 
 		// Stage B Y#2: one-line RendererExtension context-fill helpers (0 TU — shared VP-V header).
 		static RendererExtension::PresentPlan PlanPresentFor(const void* host, bool originalPathway, RenderAhead::Presenter& presenter) noexcept
