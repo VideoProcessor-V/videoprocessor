@@ -40,7 +40,7 @@ namespace Vpv
 
 			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
 			{
-				if (f.kind == RendererExtension::Lifecycle::GpuCreated && ComputeOnce::Enabled())
+				if (f.kind == RendererExtension::Lifecycle::GpuCreated && ComputeOnce::RefreshFromEnvironment())
 				{
 					ComputeOnce::Global().Reset();
 					GpuAttribution::Global().Reset();

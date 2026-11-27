@@ -685,9 +685,21 @@ namespace CameraLink
 			return "refused";
 		}
 
+		class P9OwnerModule;
+		std::atomic<P9OwnerModule*>& RegisteredP9OwnerModule()
+		{
+			static std::atomic<P9OwnerModule*> instance{ nullptr };
+			return instance;
+		}
+
 		class P9OwnerModule : public Vpv::Hub::ISkeletonModule
 		{
 		public:
+			~P9OwnerModule() override
+			{
+				P9OwnerModule* expected = this;
+				RegisteredP9OwnerModule().compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+			}
 			const char* Name() const override { return "motion.estimation.p9_camera_smoothed"; }
 			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
 			{
@@ -798,11 +810,16 @@ namespace CameraLink
 
 	void RegisterP9OwnerModule()
 	{
-		static bool registered = false;
-		if (registered)
+		if (RegisteredP9OwnerModule().load(std::memory_order_acquire) != nullptr)
 			return;
-		registered = true;
+		P9OwnerModule* const module = new P9OwnerModule();
+		P9OwnerModule* expected = nullptr;
+		if (!RegisteredP9OwnerModule().compare_exchange_strong(expected, module, std::memory_order_acq_rel))
+		{
+			delete module;
+			return;
+		}
 		Vpv::Hub::ExtensionHub::Instance().AddModule(
-			std::unique_ptr<Vpv::Hub::ISkeletonModule>(new P9OwnerModule()));
+			std::unique_ptr<Vpv::Hub::ISkeletonModule>(module));
 	}
 }

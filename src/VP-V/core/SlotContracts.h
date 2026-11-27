@@ -78,7 +78,7 @@ namespace PipelineSlots
 		// DV display mapping: dm_pre is built (CF-DV P5: post-decode I-only DV debander, fixed in its zone).
 		// dm_curve and dm_trims are built (CF-1 P3): they work on target light and change the picture.
 		case Id::ColourDmPre: c.modifies = true; c.movable = false; break;
-		case Id::ColourDmCurve: case Id::ColourDmTrims: c.needLight = Light::Target; c.modifies = true; break;
+		case Id::ColourDmCurve: case Id::ColourDmTrims: c.needLight = Light::Target; c.modifies = true; c.movable = (id != Id::ColourDmCurve); break;
 		case Id::OutputCalibrationLut: c.needLight = Light::Target; c.giveLight = Light::Codes; c.modifies = true; break;
 		default:
 			// Host, libplacebo-internal, quantiser and presentation slots stay where they are.

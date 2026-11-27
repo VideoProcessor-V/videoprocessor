@@ -1420,12 +1420,13 @@ public:
         return out;
     }
     // The current Unavailable cause text of a product ("" = served / never asked).
-    std::string LastCause(ProductId id) const
-    {
+    std::string LastCause(ProductId id) const {
         std::lock_guard<std::mutex> g(mutex_);
         const auto it = lastCause_.find(id);
         return it == lastCause_.end() ? std::string() : it->second;
     }
+    // Number of threads currently blocked waiting on an in-flight fill (deterministic sync helper for contention tests).
+    size_t ActiveWaiterCount() const { std::lock_guard<std::mutex> g(mutex_); return waitingOn_.size(); }
 
 private:
     struct Key {

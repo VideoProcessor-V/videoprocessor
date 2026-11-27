@@ -152,14 +152,18 @@ namespace Vpv
 
 		void ExtensionHub::OnLifecycle(RE::LifecycleFacts& f)
 		{
-			if (f.kind == RE::Lifecycle::GpuCreated && f.host)
+			if (f.kind == RE::Lifecycle::GpuCreated)
 			{
-				Vpv::Segments::CoreSegmentCaches::Instance().OnGpuCreated(f.host, f.gpu);
-				std::lock_guard<std::mutex> lock(hostsMutex_);
-				HostState& state = hosts_[f.host];
-				state.host = f.host;
-				state.hostView = f.hostView;
-				state.gpuLive = true;
+				ComputeOnce::RefreshFromEnvironment();
+				if (f.host)
+				{
+					Vpv::Segments::CoreSegmentCaches::Instance().OnGpuCreated(f.host, f.gpu);
+					std::lock_guard<std::mutex> lock(hostsMutex_);
+					HostState& state = hosts_[f.host];
+					state.host = f.host;
+					state.hostView = f.hostView;
+					state.gpuLive = true;
+				}
 			}
 			for (auto& m : modules_) { try { m->OnLifecycle(f); } catch (...) { Contain(f, m->Name()); } }
 			// PHASE 1: the pathway fact, after the fan-out (a module's SettingsApplied handler compares the old fact

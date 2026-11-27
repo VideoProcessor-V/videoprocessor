@@ -35,6 +35,10 @@
 
 #pragma intrinsic(_ReturnAddress)
 
+#if defined(_WIN32) && !defined(_WINBASE_) && !defined(_PROCESSENV_)
+extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*, char*, unsigned long);
+#endif
+
 namespace ComputeOnce
 {
 	constexpr const char* kEnvName = "VP_DEBUG_COMPUTE_ONCE";
@@ -44,30 +48,33 @@ namespace ComputeOnce
 
 	namespace detail
 	{
-		// A header-defined global (C++14: a template's static member), constant-initialised: -1 = not read yet.
+		// A header-defined global (C++14: a template's static member), constant-initialised:
+		// -1 = not read yet, 0 = off, 1 = on (env), 2 = on (explicit SetEnabled(true) override).
 		template<class T> struct Flag { static std::atomic<int> value; };
 		template<class T> std::atomic<int> Flag<T>::value{ -1 };
 
+		// Read the live Win32 process environment so SetEnvironmentVariable* and _putenv_s take effect across DLLs.
+		__declspec(noinline) inline bool QueryEnvironment()
+		{
+			char b[8] = {}; const unsigned long n = ::GetEnvironmentVariableA(kEnvName, b, 8);
+			if (n > 0 && n < 8) return b[0] == '1';
+			if (n >= 8) { std::string s(n, '\0'); return ::GetEnvironmentVariableA(kEnvName, &s[0], n) > 0 && s[0] == '1'; }
+			return false;
+		}
 		__declspec(noinline) inline int ReadEnvironment()
 		{
-			char* v = nullptr;
-			size_t n = 0;
-			const bool on = _dupenv_s(&v, &n, kEnvName) == 0 && v && v[0] == '1';
-			std::free(v);
-			int expected = -1;
-			Flag<void>::value.compare_exchange_strong(expected, on ? 1 : 0, std::memory_order_relaxed);
+			int expected = -1; Flag<void>::value.compare_exchange_strong(expected, QueryEnvironment() ? 1 : 0, std::memory_order_relaxed);
 			return Flag<void>::value.load(std::memory_order_relaxed);
 		}
 	}
 
-	inline bool Enabled()
-	{
-		const int v = detail::Flag<void>::value.load(std::memory_order_relaxed);
-		if (v >= 0)
-			return v != 0;
-		return detail::ReadEnvironment() != 0;
-	}
-	inline void SetEnabled(bool on) { detail::Flag<void>::value.store(on ? 1 : 0, std::memory_order_relaxed); }
+	inline bool Enabled() { const int v = detail::Flag<void>::value.load(std::memory_order_relaxed); return v >= 0 ? (v != 0) : (detail::ReadEnvironment() != 0); }
+	inline void SetEnabled(bool on) { detail::Flag<void>::value.store(on ? 2 : 0, std::memory_order_relaxed); }
+	// Re-reads VP_DEBUG_COMPUTE_ONCE from the live process environment (e.g. at GpuCreated); preserves explicit SetEnabled(true).
+	inline bool RefreshFromEnvironment() {
+		if (detail::Flag<void>::value.load(std::memory_order_relaxed) == 2) return true;
+		const bool on = detail::QueryEnvironment(); detail::Flag<void>::value.store(on ? 1 : 0, std::memory_order_relaxed);
+		return on; }
 
 	// A variant key from up to four integers (FNV-1a over their bytes); 0 only for "no variant".
 	inline uint64_t Variant(int64_t a, int64_t b = 0, int64_t c = 0, int64_t d = 0)

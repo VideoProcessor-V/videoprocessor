@@ -618,6 +618,14 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				activeRect[2] = ax1;
 				activeRect[3] = ay1;
 			}
+			const int activePxLo[2] = {
+				(std::max)(0, (std::min)(w - 1, static_cast<int>(std::floor(activeRect[0])))),
+				(std::max)(0, (std::min)(h - 1, static_cast<int>(std::floor(activeRect[1])))) };
+			const int activePxHi[2] = {
+				(std::max)(activePxLo[0], (std::min)(w - 1, static_cast<int>(std::ceil(activeRect[2])) - 1)),
+				(std::max)(activePxLo[1], (std::min)(h - 1, static_cast<int>(std::ceil(activeRect[3])) - 1)) };
+			const bool hasActiveCrop = hasSourceCrop
+				&& (activePxLo[0] > 0 || activePxLo[1] > 0 || activePxHi[0] < w - 1 || activePxHi[1] < h - 1);
 			pl_tex_params tp{};
 			tp.w = w;
 			tp.h = h;
@@ -781,45 +789,54 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						guardFbReason = "multi-component/unsupported plane index (P10/P10c serves Y, planar Cb/Cr, and semi-planar CbCr)";
 					}
 
-					memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu);
-					if (memoP11.Ok() && memoP11.gpu.Valid())
+					if (hasActiveCrop)
 					{
-						pl_tex s1 = nullptr;
-						if (memoP11.gpu.textureSet != nullptr && memoP11.gpu.index >= 0)
-						{
-							const auto* set11 = static_cast<const VpLaneProducts::GpuProductTextures*>(memoP11.gpu.textureSet);
-							s1 = memoP11.gpu.ringSlot
-								? set11->Ring(static_cast<size_t>(memoP11.gpu.index), 1)
-								: set11->Live(static_cast<size_t>(memoP11.gpu.index), 1);
-						}
-						else if (memoP11.gpu.view != nullptr)
-							s1 = static_cast<pl_tex>(memoP11.gpu.view);
-						else if (memoP11.gpu.resource != nullptr)
-							s1 = static_cast<pl_tex>(memoP11.gpu.resource);
-
-						if (s1 != nullptr && s1->params.sampleable && s1->params.w > 0 && s1->params.h > 0
-							&& s1->params.format != nullptr && s1->params.format->num_components >= 3)
-						{
-							p11TensorTex = s1;
-							const int nativeH = (std::max)(1, static_cast<int>(std::lround(params.fieldScale * luma->params.h)));
-							const int p11Block = RegionEvidence::BlockSizeFor(nativeH);
-							const double spanX = static_cast<double>(p11Block) * static_cast<double>(s1->params.w);
-							const double spanY = static_cast<double>(p11Block) * static_cast<double>(s1->params.h);
-							p11Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
-							p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
-						}
-						else
-						{
-							const std::string p11Why = "P11 re_s1 texture missing/unusable";
-							guardFbReason = guardFbReason.empty() ? p11Why : (guardFbReason + "; " + p11Why);
-							memoP11 = VpSkeleton::AcquireResult();
-						}
+						// S5-H1: P11 region block stats are uncropped; skip when source.crop excludes bars so bars never bleed into contour tensors.
+						const std::string p11Why = "active crop excludes bars (uncropped P11 skipped to prevent bar bleed)";
+						guardFbReason = guardFbReason.empty() ? p11Why : (guardFbReason + "; " + p11Why);
 					}
 					else
 					{
-						const std::string p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + ")";
-						guardFbReason = guardFbReason.empty() ? p11Why : (guardFbReason + "; " + p11Why);
-						memoP11 = VpSkeleton::AcquireResult();
+						memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu);
+						if (memoP11.Ok() && memoP11.gpu.Valid())
+						{
+							pl_tex s1 = nullptr;
+							if (memoP11.gpu.textureSet != nullptr && memoP11.gpu.index >= 0)
+							{
+								const auto* set11 = static_cast<const VpLaneProducts::GpuProductTextures*>(memoP11.gpu.textureSet);
+								s1 = memoP11.gpu.ringSlot
+									? set11->Ring(static_cast<size_t>(memoP11.gpu.index), 1)
+									: set11->Live(static_cast<size_t>(memoP11.gpu.index), 1);
+							}
+							else if (memoP11.gpu.view != nullptr)
+								s1 = static_cast<pl_tex>(memoP11.gpu.view);
+							else if (memoP11.gpu.resource != nullptr)
+								s1 = static_cast<pl_tex>(memoP11.gpu.resource);
+
+							if (s1 != nullptr && s1->params.sampleable && s1->params.w > 0 && s1->params.h > 0
+								&& s1->params.format != nullptr && s1->params.format->num_components >= 3)
+							{
+								p11TensorTex = s1;
+								const int nativeH = (std::max)(1, static_cast<int>(std::lround(params.fieldScale * luma->params.h)));
+								const int p11Block = RegionEvidence::BlockSizeFor(nativeH);
+								const double spanX = static_cast<double>(p11Block) * static_cast<double>(s1->params.w);
+								const double spanY = static_cast<double>(p11Block) * static_cast<double>(s1->params.h);
+								p11Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / spanX);
+								p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / spanY);
+							}
+							else
+							{
+								const std::string p11Why = "P11 re_s1 texture missing/unusable";
+								guardFbReason = guardFbReason.empty() ? p11Why : (guardFbReason + "; " + p11Why);
+								memoP11 = VpSkeleton::AcquireResult();
+							}
+						}
+						else
+						{
+							const std::string p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + ")";
+							guardFbReason = guardFbReason.empty() ? p11Why : (guardFbReason + "; " + p11Why);
+							memoP11 = VpSkeleton::AcquireResult();
+						}
 					}
 				}
 				else
@@ -849,7 +866,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				{
 					pl_tex acquiredLow = nullptr;
 					const int hw = (in->params.w + 1) / 2, hh = (in->params.h + 1) / 2;
-					if (plane == 0 && inComps == 1 && params.memo != nullptr && params.sequence != 0u && ycbcr)
+					if (!hasActiveCrop && plane == 0 && inComps == 1 && params.memo != nullptr && params.sequence != 0u && ycbcr)
 					{
 						VpUnit::BandMemo::BandKey key;
 						key.resolution = VpUnit::BandMemo::Stage::Half;
@@ -890,7 +907,9 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					else
 					{
 						++bandMemoFallbacks;
-						if (plane != 0 || inComps != 1 || !ycbcr)
+						if (hasActiveCrop)
+							lastBandMemoFallback = "active crop excludes bars (uncropped band_memo skipped to prevent bar bleed)";
+						else if (plane != 0 || inComps != 1 || !ycbcr)
 							lastBandMemoFallback = "chroma/RGB/multi-component plane (band_memo serves YCbCr luma only)";
 						else if (params.memo == nullptr)
 							lastBandMemoFallback = "no skeleton memo bound";
@@ -905,12 +924,6 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			const float extMin = static_cast<float>(GrainPreserve::GuardExtremumCodes(params.thresholdCodes, safeDepth) * codeUnit);
 			const float vetoLo = static_cast<float>(GrainPreserve::kVetoLo);
 			const float vetoHi = static_cast<float>(GrainPreserve::kVetoHi);
-			const int activePxLo[2] = {
-				(std::max)(0, (std::min)(w - 1, static_cast<int>(std::floor(activeRect[0])))),
-				(std::max)(0, (std::min)(h - 1, static_cast<int>(std::floor(activeRect[1])))) };
-			const int activePxHi[2] = {
-				(std::max)(activePxLo[0], (std::min)(w - 1, static_cast<int>(std::ceil(activeRect[2])) - 1)),
-				(std::max)(activePxLo[1], (std::min)(h - 1, static_cast<int>(std::ceil(activeRect[3])) - 1)) };
 			if (useGuard)
 			{
 				pl_tex_params gp{};
@@ -930,7 +943,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				pl_tex guardSrc = in;
 				// W23-NEON-M1: when source.crop excludes bars, clamp in -> out[slot][plane] (already allocated,
 				// zero extra VRAM, overwritten by BODY below) so BusyShare never computes Laplacians across bars.
-				if (hasSourceCrop && (activePxLo[0] > 0 || activePxLo[1] > 0 || activePxHi[0] < w - 1 || activePxHi[1] < h - 1))
+				if (hasActiveCrop)
 				{
 					static const std::string kEmptyHdr;
 					const pl_shader_desc cd[2] = { Sampled("src", in, false), Storage("dst", out[slot][plane]) };
