@@ -1158,7 +1158,7 @@ imageStore(bands_mh, p, vec4(0.0));
 		// Dispatch: TD_CW x TD_CH workgroups of 8x8 (1 WG per luma cell; 100% active on 4:2:0, 4-8 barriers vs ~180!).
 		// Carbon LOW-2: Stride-65 padding (30 * 65 = 1950 floats, +120 B LDS) eliminates 24-32-way bank conflicts!
 		constexpr const char* kPassChromaCellStatsHeader = R"GLSL(
-shared float td_c2a_sh[1950];
+shared float td_c2a_sh[2340];
 shared float td_c2a_row[480];
 shared uint td_c2a_m[64];
 shared float td_c2a_acc[60];
@@ -1236,6 +1236,7 @@ float ogCb2 = 0.0, ogCr2 = 0.0, activeCnt = 0.0, borderCnt = 0.0;
 uint badMask = 0u;
 vec2 curMidE = vec2(0.0), curFineE = vec2(0.0), curLSum = vec2(0.0), curL2Sum = vec2(0.0);
 vec2 refMidE0 = vec2(0.0), refMidE1 = vec2(0.0), refMidE2 = vec2(0.0);
+vec2 refFineE0 = vec2(0.0), refFineE1 = vec2(0.0), refFineE2 = vec2(0.0);
 vec2 refLSum0 = vec2(0.0), refLSum1 = vec2(0.0), refLSum2 = vec2(0.0);
 vec2 refL2Sum0 = vec2(0.0), refL2Sum1 = vec2(0.0), refL2Sum2 = vec2(0.0);
 float pHCnt = 0.0;
@@ -1308,24 +1309,23 @@ for (int sy = 0; sy < subY; ++sy)
                     if ((fl & 1) != 0)
                     {
                         refValidMask |= 1;
-                        bool needL0 = needAutoFocus || (cellGateMaskL & 1) != 0
+                        bool needMH0 = needAutoFocus || (((cellGateMaskMH | cellGateMaskH) & 1) != 0);
+                        bool needL0 = needAutoFocus || ((cellGateMaskL & 1) != 0)
 #if defined(TD_CH_HALF_L) && TD_CH_HALF_L
-                            || ((cellGateMaskMH & 1) != 0)
+                            || needMH0
 #endif
                             ;
                         if (needL0) rL0 = td_ch_fetch_l(ref_l_0, p, cHalfActive);
-                        if (needAutoFocus || (cellGateMaskMH & 1) != 0)
+                        if (needMH0)
                         {
                             rMH0 = td_ch_unpack_mh(texelFetch(ref_mh_0, p, 0));
 #if defined(TD_CH_HALF_L) && TD_CH_HALF_L
                             rMH0.xy = rMH0.xy - rL0;
 #endif
-                        }
-                        if (needAutoFocus)
-                        {
-                            if (!td_is_bad(rL0.x) && !td_is_bad(rL0.y)) { refLSum0 += rL0; refL2Sum0 += rL0 * rL0; }
                             if (!td_is_bad(rMH0.x) && !td_is_bad(rMH0.y)) refMidE0 += rMH0.xy * rMH0.xy;
+                            if (!td_is_bad(rMH0.z) && !td_is_bad(rMH0.w)) refFineE0 += rMH0.zw * rMH0.zw;
                         }
+                        if (needAutoFocus && !td_is_bad(rL0.x) && !td_is_bad(rL0.y)) { refLSum0 += rL0; refL2Sum0 += rL0 * rL0; }
                     }
                     if ((fl & 2) != 0) borderCnt += 1.0;
                     if ((fl & 4) != 0) badMask |= 1u;
@@ -1336,24 +1336,23 @@ for (int sy = 0; sy < subY; ++sy)
                     if ((fl & 1) != 0)
                     {
                         refValidMask |= 2;
-                        bool needL1 = needAutoFocus || (cellGateMaskL & 2) != 0
+                        bool needMH1 = needAutoFocus || (((cellGateMaskMH | cellGateMaskH) & 2) != 0);
+                        bool needL1 = needAutoFocus || ((cellGateMaskL & 2) != 0)
 #if defined(TD_CH_HALF_L) && TD_CH_HALF_L
-                            || ((cellGateMaskMH & 2) != 0)
+                            || needMH1
 #endif
                             ;
                         if (needL1) rL1 = td_ch_fetch_l(ref_l_1, p, cHalfActive);
-                        if (needAutoFocus || (cellGateMaskMH & 2) != 0)
+                        if (needMH1)
                         {
                             rMH1 = td_ch_unpack_mh(texelFetch(ref_mh_1, p, 0));
 #if defined(TD_CH_HALF_L) && TD_CH_HALF_L
                             rMH1.xy = rMH1.xy - rL1;
 #endif
-                        }
-                        if (needAutoFocus)
-                        {
-                            if (!td_is_bad(rL1.x) && !td_is_bad(rL1.y)) { refLSum1 += rL1; refL2Sum1 += rL1 * rL1; }
                             if (!td_is_bad(rMH1.x) && !td_is_bad(rMH1.y)) refMidE1 += rMH1.xy * rMH1.xy;
+                            if (!td_is_bad(rMH1.z) && !td_is_bad(rMH1.w)) refFineE1 += rMH1.zw * rMH1.zw;
                         }
+                        if (needAutoFocus && !td_is_bad(rL1.x) && !td_is_bad(rL1.y)) { refLSum1 += rL1; refL2Sum1 += rL1 * rL1; }
                     }
                     if ((fl & 2) != 0) borderCnt += 1.0;
                     if ((fl & 4) != 0) badMask |= 2u;
@@ -1364,24 +1363,23 @@ for (int sy = 0; sy < subY; ++sy)
                     if ((fl & 1) != 0)
                     {
                         refValidMask |= 4;
-                        bool needL2 = needAutoFocus || (cellGateMaskL & 4) != 0
+                        bool needMH2 = needAutoFocus || (((cellGateMaskMH | cellGateMaskH) & 4) != 0);
+                        bool needL2 = needAutoFocus || ((cellGateMaskL & 4) != 0)
 #if defined(TD_CH_HALF_L) && TD_CH_HALF_L
-                            || ((cellGateMaskMH & 4) != 0)
+                            || needMH2
 #endif
                             ;
                         if (needL2) rL2 = td_ch_fetch_l(ref_l_2, p, cHalfActive);
-                        if (needAutoFocus || (cellGateMaskMH & 4) != 0)
+                        if (needMH2)
                         {
                             rMH2 = td_ch_unpack_mh(texelFetch(ref_mh_2, p, 0));
 #if defined(TD_CH_HALF_L) && TD_CH_HALF_L
                             rMH2.xy = rMH2.xy - rL2;
 #endif
-                        }
-                        if (needAutoFocus)
-                        {
-                            if (!td_is_bad(rL2.x) && !td_is_bad(rL2.y)) { refLSum2 += rL2; refL2Sum2 += rL2 * rL2; }
                             if (!td_is_bad(rMH2.x) && !td_is_bad(rMH2.y)) refMidE2 += rMH2.xy * rMH2.xy;
+                            if (!td_is_bad(rMH2.z) && !td_is_bad(rMH2.w)) refFineE2 += rMH2.zw * rMH2.zw;
                         }
+                        if (needAutoFocus && !td_is_bad(rL2.x) && !td_is_bad(rL2.y)) { refLSum2 += rL2; refL2Sum2 += rL2 * rL2; }
                     }
                     if ((fl & 2) != 0) borderCnt += 1.0;
                     if ((fl & 4) != 0) badMask |= 4u;
@@ -1503,36 +1501,39 @@ td_c2a_sh[8 * 65 + tid] = curLSum.x;
 td_c2a_sh[9 * 65 + tid] = curLSum.y;
 td_c2a_sh[10 * 65 + tid] = curL2Sum.x;
 td_c2a_sh[11 * 65 + tid] = curL2Sum.y;
+td_c2a_sh[12 * 65 + tid] = refMidE0.x;  td_c2a_sh[13 * 65 + tid] = refMidE0.y;
+td_c2a_sh[14 * 65 + tid] = refMidE1.x;  td_c2a_sh[15 * 65 + tid] = refMidE1.y;
+td_c2a_sh[16 * 65 + tid] = refMidE2.x;  td_c2a_sh[17 * 65 + tid] = refMidE2.y;
+td_c2a_sh[18 * 65 + tid] = refFineE0.x; td_c2a_sh[19 * 65 + tid] = refFineE0.y;
+td_c2a_sh[20 * 65 + tid] = refFineE1.x; td_c2a_sh[21 * 65 + tid] = refFineE1.y;
+td_c2a_sh[22 * 65 + tid] = refFineE2.x; td_c2a_sh[23 * 65 + tid] = refFineE2.y;
 if (needAutoFocus)
 {
-    td_c2a_sh[12 * 65 + tid] = refLSum0.x;  td_c2a_sh[13 * 65 + tid] = refLSum0.y;
-    td_c2a_sh[14 * 65 + tid] = refL2Sum0.x; td_c2a_sh[15 * 65 + tid] = refL2Sum0.y;
-    td_c2a_sh[16 * 65 + tid] = refMidE0.x;  td_c2a_sh[17 * 65 + tid] = refMidE0.y;
-    td_c2a_sh[18 * 65 + tid] = refLSum1.x;  td_c2a_sh[19 * 65 + tid] = refLSum1.y;
-    td_c2a_sh[20 * 65 + tid] = refL2Sum1.x; td_c2a_sh[21 * 65 + tid] = refL2Sum1.y;
-    td_c2a_sh[22 * 65 + tid] = refMidE1.x;  td_c2a_sh[23 * 65 + tid] = refMidE1.y;
-    td_c2a_sh[24 * 65 + tid] = refLSum2.x;  td_c2a_sh[25 * 65 + tid] = refLSum2.y;
-    td_c2a_sh[26 * 65 + tid] = refL2Sum2.x; td_c2a_sh[27 * 65 + tid] = refL2Sum2.y;
-    td_c2a_sh[28 * 65 + tid] = refMidE2.x;  td_c2a_sh[29 * 65 + tid] = refMidE2.y;
+    td_c2a_sh[24 * 65 + tid] = refLSum0.x;  td_c2a_sh[25 * 65 + tid] = refLSum0.y;
+    td_c2a_sh[26 * 65 + tid] = refL2Sum0.x; td_c2a_sh[27 * 65 + tid] = refL2Sum0.y;
+    td_c2a_sh[28 * 65 + tid] = refLSum1.x;  td_c2a_sh[29 * 65 + tid] = refLSum1.y;
+    td_c2a_sh[30 * 65 + tid] = refL2Sum1.x; td_c2a_sh[31 * 65 + tid] = refL2Sum1.y;
+    td_c2a_sh[32 * 65 + tid] = refLSum2.x;  td_c2a_sh[33 * 65 + tid] = refLSum2.y;
+    td_c2a_sh[34 * 65 + tid] = refL2Sum2.x; td_c2a_sh[35 * 65 + tid] = refL2Sum2.y;
 }
 td_c2a_m[tid] = badMask;
 memoryBarrierShared();
 barrier();
 
-int nCols = needAutoFocus ? 30 : 12;
-if (tid < nCols * 2)
+int nCols = needAutoFocus ? 36 : 24;
+for (int idx = tid; idx < nCols * 2; idx += 64)
 {
-    int s = tid % nCols;
-    int halfIdx = tid / nCols;
+    int s = idx % nCols;
+    int halfIdx = idx / nCols;
     int bo = s * 65 + halfIdx * 32;
     float acc = 0.0;
     for (int i = 0; i < 32; ++i)
         acc += td_c2a_sh[bo + i];
     td_c2a_row[s * 2 + halfIdx] = acc;
 }
-if (tid >= 60 && tid < 62)
+if (tid < 2)
 {
-    int bo = (tid - 60) * 32;
+    int bo = tid * 32;
     uint ma = 0u;
     for (int i = 0; i < 32; ++i) ma |= td_c2a_m[bo + i];
     td_c2a_m[bo] = ma;
@@ -1563,10 +1564,21 @@ if (tid == 0)
     vec2 totCurL2 = vec2(td_c2a_row[20] + td_c2a_row[21], td_c2a_row[22] + td_c2a_row[23]);
     uint totBadMask = td_c2a_m[0] | td_c2a_m[32];
 
+    float invN = (nAct > 0.5) ? (1.0 / nAct) : 0.0;
+    vec2 rM2_0 = vec2(td_c2a_row[24] + td_c2a_row[25], td_c2a_row[26] + td_c2a_row[27]) * invN;
+    vec2 rM2_1 = vec2(td_c2a_row[28] + td_c2a_row[29], td_c2a_row[30] + td_c2a_row[31]) * invN;
+    vec2 rM2_2 = vec2(td_c2a_row[32] + td_c2a_row[33], td_c2a_row[34] + td_c2a_row[35]) * invN;
+    vec2 rH2_0 = vec2(td_c2a_row[36] + td_c2a_row[37], td_c2a_row[38] + td_c2a_row[39]) * invN;
+    vec2 rH2_1 = vec2(td_c2a_row[40] + td_c2a_row[41], td_c2a_row[42] + td_c2a_row[43]) * invN;
+    vec2 rH2_2 = vec2(td_c2a_row[44] + td_c2a_row[45], td_c2a_row[46] + td_c2a_row[47]) * invN;
+    imageStore(ch_ref_energy, ivec2(cell.x, cell.y), vec4(rM2_0.x, rM2_1.x, rM2_2.x, totCurM.x * invN));
+    imageStore(ch_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(rH2_0.x, rH2_1.x, rH2_2.x, totCurH.x * invN));
+    imageStore(ch_ref_energy, ivec2(cell.x, TD_CH + cell.y), vec4(rM2_0.y, rM2_1.y, rM2_2.y, totCurM.y * invN));
+    imageStore(ch_ref_energy, ivec2(TD_CW + cell.x, TD_CH + cell.y), vec4(rH2_0.y, rH2_1.y, rH2_2.y, totCurH.y * invN));
+
     bool autoFocusDet = false;
     if (needAutoFocus && !cellFocusChange && nAct > 0.5)
     {
-        float invN = 1.0 / nAct;
         vec4 priorT = texelFetch(cell_prior, cell, 0);
         float rawSc = (u_cell_prior_has_step_scale > 0.5) ? priorT.z : 1.0;
         float cellScale = (!td_is_bad(rawSc) && rawSc > 0.0) ? clamp(rawSc, TD_STEP_SCALE_MIN, TD_STEP_SCALE_MAX) : 1.0;
@@ -1580,11 +1592,10 @@ if (tid == 0)
 
         for (int k = 0; k < K && !autoFocusDet; ++k)
         {
-            int kb = (12 + k * 6) * 2;
+            int kb = (24 + k * 4) * 2;
             vec2 rLs = vec2(td_c2a_row[kb + 0] + td_c2a_row[kb + 1], td_c2a_row[kb + 2] + td_c2a_row[kb + 3]);
             vec2 rL2 = vec2(td_c2a_row[kb + 4] + td_c2a_row[kb + 5], td_c2a_row[kb + 6] + td_c2a_row[kb + 7]);
-            vec2 rMs = vec2(td_c2a_row[kb + 8] + td_c2a_row[kb + 9], td_c2a_row[kb + 10] + td_c2a_row[kb + 11]);
-            vec2 rM2v = rMs * invN;
+            vec2 rM2v = (k == 0) ? rM2_0 : ((k == 1) ? rM2_1 : rM2_2);
             vec2 rLmu = rLs * invN;
             vec2 rE3v = max(vec2(0.0), rL2 * invN - rLmu * rLmu);
             for (int c = 0; c < 2; ++c)
@@ -1612,7 +1623,6 @@ if (tid == 0)
         }
     }
 
-    float invN = (nAct > 0.5) ? (1.0 / nAct) : 0.0;
     td_c2a_meta[0] = totCurM.x * invN;
     td_c2a_meta[1] = totCurM.y * invN;
     td_c2a_meta[2] = totCurH.x * invN;
@@ -1886,7 +1896,10 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
 {
     // PROD-GPU-BUG-18: Classify activity (flat vs textured) BEFORE unsplit Projection-IR grain estimation (TdV2Chroma.h:3637).
     float rawG = (chIdx == 0) ? rawGvCb : rawGvCr;
-    float retG = (td_is_bad(rawG) || rawG < 0.0) ? 0.0 : rawG;
+    float baseRetG = (td_is_bad(rawG) || rawG < 0.0) ? 0.0 : rawG;
+    vec3 ogCell = texelFetch(cell_own_grain, cell, 0).xyz;
+    float ownGC = (ogCell.z > 0.5) ? max(0.0, ((chIdx == 0) ? ogCell.x : ogCell.y) / ogCell.z) : 0.0;
+    float retG = baseRetG * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, ownGC + baseRetG);
     float mVar = (chIdx == 0) ? max(0.0, texelFetch(cell_stats_cb, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z)
                               : max(0.0, texelFetch(cell_stats_cr, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z);
     float hVar = (chIdx == 0) ? max(0.0, texelFetch(cell_stats_cb, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z)
@@ -1897,8 +1910,14 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
     if (!cellNonFin && u_has_clean_split < 0.5 && retG <= TD_NUM_FLOOR && !coarseOnly && !isFace && !focusChange && !isDefoc)
         retG = td_chroma_unsplit_proj_ir(cell, chIdx, K, hPoolR);
 
-    for (int b = 0; b < 3; ++b)
+    bool refBlurrierMEb[3];
+    refBlurrierMEb[0] = false; refBlurrierMEb[1] = false; refBlurrierMEb[2] = false;
+    float ownCMEb[3][3];
+    for (int oi = 0; oi < 3; ++oi) for (int oj = 0; oj < 3; ++oj) ownCMEb[oi][oj] = 0.0;
+    bool hasOwnCMEb = false;
+    for (int bOrd = 0; bOrd < 3; ++bOrd)
     {
+        int b = (bOrd == 0) ? 1 : ((bOrd == 1) ? 2 : 0);
         vec4 outRec = vec4(0.0);
         if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= 1 || !bokehAllowL)) && !(coarseOnly && b >= 1) && !(u_realtime_lm_only > 0.5 && b == 2))
         {
@@ -1915,6 +1934,9 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                 float nPool = 0.0;
                 vec3 muPool = vec3(0.0);
                 float s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
+                bool hasOwnEb = false;
+                vec3 ownDiagEb = vec3(0.0);
+                float ownNEb = 0.0;
                 for (int dy = -2; dy <= 2; ++dy)
                 {
                     if (abs(dy) > bandPoolR) continue;
@@ -1937,6 +1959,24 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         vec4 t1 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(b * TD_CW + ncx, TD_CH + ncy), 0)
                                                : texelFetch(cell_stats_cr, ivec2(b * TD_CW + ncx, TD_CH + ncy), 0);
                         vec2 t2 = t2full.xy;
+                        if (dx == 0 && dy == 0)
+                        {
+                            float invOwn = 1.0 / nc;
+                            ownDiagEb = vec3(
+                                max(0.0, t1.x * invOwn + muc.x * muc.x),
+                                max(0.0, t1.w * invOwn + muc.y * muc.y),
+                                max(0.0, t2.y * invOwn + muc.z * muc.z));
+                            ownNEb = nc;
+                            hasOwnEb = true;
+                            if (b == 1)
+                            {
+                                ownCMEb[0][0] = ownDiagEb.x; ownCMEb[1][1] = ownDiagEb.y; ownCMEb[2][2] = ownDiagEb.z;
+                                ownCMEb[0][1] = t1.y * invOwn + muc.x * muc.y; ownCMEb[1][0] = ownCMEb[0][1];
+                                ownCMEb[0][2] = t1.z * invOwn + muc.x * muc.z; ownCMEb[2][0] = ownCMEb[0][2];
+                                ownCMEb[1][2] = t2.x * invOwn + muc.y * muc.z; ownCMEb[2][1] = ownCMEb[1][2];
+                                hasOwnCMEb = true;
+                            }
+                        }
                         if (nPool <= 0.5)
                         {
                             nPool = nc; muPool = muc;
@@ -1973,15 +2013,91 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                     C[2][2] = max(0.0, s22 * invN + muPool.z * muPool.z);
                     float bGain = td_band_gain(b);
                     float psdScale = td_psd_scale(b);
+                    float ebChStepSc = (u_cell_prior_has_step_scale > 0.5 && !td_is_bad(pT.z) && pT.z > 0.0)
+                        ? clamp(pT.z, TD_STEP_SCALE_MIN, TD_STEP_SCALE_MAX) : 1.0;
+                    float effBlurNoiseChEb = max(2.0 * TD_BASE_QUANT_VAR, (u_a2_valid > 0.5) ? max(0.0, u_a2_total_var) : 0.0);
+                    float qMarginChEb = effBlurNoiseChEb * bGain * ebChStepSc * ebChStepSc;
+                    vec4 chRefEM = texelFetch(ch_ref_energy, ivec2(cell.x, chIdx * TD_CH + cell.y), 0);
+                    vec4 chRefEH = texelFetch(ch_ref_energy, ivec2(TD_CW + cell.x, chIdx * TD_CH + cell.y), 0);
                     for (int k = 0; k < K; ++k)
                     {
                         if (td_is_exact_copy(k) || (centerMask & (1 << k)) == 0) continue;
                         int partner = td_find_independent_a1_partner_masked(K, k, centerMask);
                         if (partner < 0) continue;
                         if (td_refs_collinear(C[k][k], C[partner][partner], C[k][partner], bGain)) continue;
-                        float rawC = C[k][partner] - retG * bGain * psdScale;
-                        float clipC = clamp(rawC, 0.0, max(0.0, min(C[k][k], C[partner][partner])));
+                        float gTerm = max(0.0, retG) * max(0.0, bGain) * max(0.0, psdScale);
+                        float rawCBase = C[k][partner] - gTerm;
+                        float rawC = rawCBase;
+                        float upperCap = max(0.0, min(C[k][k], C[partner][partner]));
                         float nEff = td_effective_samples_for_band(b, nPool);
+                        float betaBiPred = td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
+                        if (betaBiPred > 0.0 && hasOwnCMEb)
+                        {
+                            float rEmK = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
+                            float rEmP = (partner == 0) ? chRefEM.x : ((partner == 1) ? chRefEM.y : chRefEM.z);
+                            betaBiPred *= td_bipred_ref_align_gate(rEmK, rEmP, ownCMEb[k][k], ownCMEb[partner][partner], ownCMEb[k][partner], 2.0 * TD_BASE_QUANT_VAR * TD_GAIN_MID);
+                        }
+                        float cleanCurE = 0.0;
+                        float cleanRefE = 0.0;
+                        bool blurrierEb = refBlurrierMEb[k];
+                        if (b == 1)
+                        {
+                            float refBandE = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
+                            float refBandHEb = (k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z);
+                            float gTermHEb = max(0.0, retG) * TD_GAIN_FINE * max(0.0, u_psd_fine);
+                            bool hAlsoAttenEb = (max(0.0, refBandHEb - gTermHEb) < max(0.0, chRefEH.w - gTermHEb));
+                            cleanCurE = max(0.0, chRefEM.w - gTerm);
+                            cleanRefE = max(0.0, refBandE - gTerm);
+                            float ownCkkEb = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
+                            float nEffOwnEb = td_effective_samples_for_band(1, hasOwnEb ? ownNEb : nPool);
+                            blurrierEb = hAlsoAttenEb && td_ref_spatially_blurrier(chRefEM.w, refBandE, ownCkkEb, gTerm, qMarginChEb, nEffOwnEb);
+                            if (blurrierEb)
+                                refBlurrierMEb[k] = true;
+                        }
+                        else if (b == 2)
+                        {
+                            float refBandE = (k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z);
+                            cleanCurE = max(0.0, chRefEH.w - gTerm);
+                            cleanRefE = max(0.0, refBandE - gTerm);
+                            if (!blurrierEb && betaBiPred > 0.0)
+                            {
+                                float ownCkkEb = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
+                                float nEffOwnEb = td_effective_samples_for_band(2, hasOwnEb ? ownNEb : nPool);
+                                blurrierEb = td_ref_spatially_blurrier(chRefEH.w, refBandE, ownCkkEb, gTerm, qMarginChEb, nEffOwnEb);
+                            }
+                        }
+                        if (betaBiPred > 0.0)
+                        {
+                            float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], retG, bGain, psdScale, 0.0);
+                            float cBiPred = uPerpClean;
+                            float cSelfCap = max(0.0, C[k][k]);
+                            if (b >= 1)
+                            {
+                                float curBandE = (b == 1) ? chRefEM.w : chRefEH.w;
+                                float refBandE = (b == 1)
+                                    ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
+                                    : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
+                                if (cleanRefE >= cleanCurE)
+                                {
+                                    float deltaE = td_est_energy_deficit(refBandE, curBandE, retG, bGain, psdScale);
+                                    cBiPred = max(uPerpClean, deltaE);
+                                }
+                                else if (blurrierEb)
+                                {
+                                    cBiPred = 0.0;
+                                    cSelfCap = 0.0;
+                                }
+                            }
+                            cBiPred = min(cBiPred, cSelfCap);
+                            rawC = mix(rawCBase, cBiPred, betaBiPred);
+                            upperCap = mix(upperCap, cSelfCap, betaBiPred);
+                        }
+                        if (blurrierEb)
+                        {
+                            rawC = 0.0;
+                            upperCap = 0.0;
+                        }
+                        float clipC = clamp(rawC, 0.0, upperCap);
                         float vSample = td_sampling_var_cross_moment(C[k][k], C[partner][partner], C[k][partner], nEff);
                         if (!td_is_bad(rawC) && !td_is_bad(vSample))
                             outRec = vec4(clipC, rawC, vSample, float(cellAc + 1));
@@ -2051,7 +2167,7 @@ for (int tile = 0; tile < TD_EB_TILES; ++tile)
             locSumSe += ev.z;
             locCnt += 1.0;
             float xv = max(0.0, ev.x);
-            if (xv > TD_NUM_FLOOR) { locPosSum += xv; locPosCnt += 1.0; }
+            if (xv > 0.0) { locPosSum += xv; locPosCnt += 1.0; }
             uint bits = floatBitsToUint(xv) & 0x7FFFFFFFu;
             atomicAdd(td_ceb_hist[bits >> 24u], 1u);
         }
@@ -2099,9 +2215,13 @@ if (tid == 0)
     }
     else
     {
-        // Pass 4 Q3 (75th-percentile) active-cell prior matching ComputeActiveA2ePriorQ3 1:1.
-        uint kLo = (3u * (nU - 1u)) / 4u;
-        uint kHi = (3u * (nU - 1u) + 3u) / 4u;
+        // Pass 4 Fix 1: Exact median FIRST (unbiased on textured frames), Q3 fallback ONLY when median == 0 (1:1 CPU).
+        uint posCntU = uint(max(0, int(round(totPosCnt))));
+        uint zeroCnt = (posCntU <= nU) ? (nU - posCntU) : 0u;
+        uint medLo = (nU - 1u) / 2u;
+        uint medHi = nU / 2u;
+        uint kLo = (zeroCnt <= medHi) ? medLo : ((3u * (nU - 1u)) / 4u);
+        uint kHi = (zeroCnt <= medHi) ? medHi : ((3u * (nU - 1u) + 3u) / 4u);
         uint acc = 0u;
         uint bLo = 0u, bHi = 0u, rLo = 0u, rHi = 0u;
         bool fLo = false, fHi = false;
@@ -2316,7 +2436,7 @@ for (int dy = -hPoolR; dy <= hPoolR; ++dy)
 vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : vec2(0.0);
 )GLSL";
 
-		constexpr const char* kPassChromaMergeSolvePart2 = R"GLSL(
+		constexpr const char* kPassChromaMergeSolvePart2a = R"GLSL(
 {
     vec4 bandW[3];
     bandW[0] = vec4(0.0); bandW[1] = vec4(0.0); bandW[2] = vec4(0.0);
@@ -2333,6 +2453,56 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
     if (u_has_clean_split < 0.5 && chRetGVar <= TD_NUM_FLOOR && !coarseOnly && !isFace && !focusChange && !isDefocused)
         chRetGVar = td_chroma_unsplit_proj_ir(cell, chIdx, K, hPoolR);
 
+    bool refBlurrierM[3];
+    refBlurrierM[0] = false; refBlurrierM[1] = false; refBlurrierM[2] = false;
+    float ownCM[3][3];
+    for (int oi = 0; oi < 3; ++oi) for (int oj = 0; oj < 3; ++oj) ownCM[oi][oj] = 0.0;
+    bool hasOwnCM = false;
+    if (!coarseOnly)
+    {
+        vec4 mT0 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(TD_CW + cell.x, cell.y), 0)
+                                : texelFetch(cell_stats_cr, ivec2(TD_CW + cell.x, cell.y), 0);
+        if (mT0.x > 0.5)
+        {
+            vec4 mT1 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(TD_CW + cell.x, TD_CH + cell.y), 0)
+                                    : texelFetch(cell_stats_cr, ivec2(TD_CW + cell.x, TD_CH + cell.y), 0);
+            vec4 mT2 = (chIdx == 0) ? texelFetch(cell_stats_cb, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0)
+                                    : texelFetch(cell_stats_cr, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
+            float invNm = 1.0 / mT0.x;
+            vec3 ownDm = vec3(
+                max(0.0, mT1.x * invNm + mT0.y * mT0.y),
+                max(0.0, mT1.w * invNm + mT0.z * mT0.z),
+                max(0.0, mT2.y * invNm + mT0.w * mT0.w));
+            ownCM[0][0] = ownDm.x; ownCM[1][1] = ownDm.y; ownCM[2][2] = ownDm.z;
+            ownCM[0][1] = mT1.y * invNm + mT0.y * mT0.z; ownCM[1][0] = ownCM[0][1];
+            ownCM[0][2] = mT1.z * invNm + mT0.y * mT0.w; ownCM[2][0] = ownCM[0][2];
+            ownCM[1][2] = mT2.x * invNm + mT0.z * mT0.w; ownCM[2][1] = ownCM[1][2];
+            hasOwnCM = true;
+            if (estMode != 1)
+            {
+                vec4 chRefEM0 = texelFetch(ch_ref_energy, ivec2(cell.x, chIdx * TD_CH + cell.y), 0);
+                vec4 chRefEH0 = texelFetch(ch_ref_energy, ivec2(TD_CW + cell.x, chIdx * TD_CH + cell.y), 0);
+                float effChRetGM = chRetGVar * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, chOwnGVar + chRetGVar);
+                float gTermM = effChRetGM * TD_GAIN_MID * u_psd_mid;
+                float gTermHM = effChRetGM * TD_GAIN_FINE * u_psd_fine;
+                float effBlurNoiseChM = max(2.0 * TD_BASE_QUANT_VAR, (u_a2_valid > 0.5) ? max(0.0, u_a2_total_var) : 0.0);
+                float qMarginM = effBlurNoiseChM * TD_GAIN_MID * cellStepScaleSq;
+                float nEffOwnM = td_effective_samples_for_band(1, mT0.x);
+                float curCleanHChM = max(0.0, chRefEH0.w - gTermHM);
+                for (int kk = 0; kk < K; ++kk)
+                {
+                    if (!td_is_exact_copy(kk) && texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0).y > 0.0)
+                    {
+                        float rEm = (kk == 0) ? chRefEM0.x : ((kk == 1) ? chRefEM0.y : chRefEM0.z);
+                        float rEh = (kk == 0) ? chRefEH0.x : ((kk == 1) ? chRefEH0.y : chRefEH0.z);
+                        float oDm = (kk == 0) ? ownDm.x : ((kk == 1) ? ownDm.y : ownDm.z);
+                        bool hAlsoAttenChM = (max(0.0, rEh - gTermHM) < curCleanHChM);
+                        refBlurrierM[kk] = hAlsoAttenChM && td_ref_spatially_blurrier(chRefEM0.w, rEm, oDm, gTermM, qMarginM, nEffOwnM);
+                    }
+                }
+            }
+        }
+    }
     for (int b = 0; b < 3; ++b)
     {
         if (realTimeLmOnly && b == 2)
@@ -2356,6 +2526,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         float s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
         bool hasOwnStats = false;
         vec3 ownDiag = vec3(0.0);
+        float ownN = 0.0;
 
         if (centerMask != 0)
         {
@@ -2391,6 +2562,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                             max(0.0, t1.x * invOwn + muc.x * muc.x),
                             max(0.0, t1.w * invOwn + muc.y * muc.y),
                             max(0.0, t2.y * invOwn + muc.z * muc.z));
+                        ownN = nc;
                         hasOwnStats = true;
                     }
                     if (nPool <= 0.5)
@@ -2427,7 +2599,9 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         float blockOwnU = (useA2ePrior && !coarseOnly && ebHasA2e)
             ? (ebPriorU * cellStepScaleSq)
             : ((u_a2_valid > 0.5) ? (u_a2_total_var * cellStepScaleSq * a2BandTransfer) : 0.0);
+)GLSL";
 
+		constexpr const char* kPassChromaMergeSolvePart2b = R"GLSL(
         vec4 wOut = vec4(0.0);
         vec4 diagOut = vec4(0.0, 0.0, 0.0, blockOwnU);
         if (!isFace && nPool > 0.5)
@@ -2451,6 +2625,11 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             // PROD-GPU-BUG-6A & 6B: Always compute cVec for per-cell blockOwnU = sumC / nC even when
             // u_a2_valid > 0.5 or u_reuse_luma_weights > 0.5, matching CPU TdV2Chroma.h:2652 & 3990 1:1!
             float nEff = td_effective_samples_for_band(b, nPool);
+            vec4 chRefEM = texelFetch(ch_ref_energy, ivec2(cell.x, chIdx * TD_CH + cell.y), 0);
+            vec4 chRefEH = texelFetch(ch_ref_energy, ivec2(TD_CW + cell.x, chIdx * TD_CH + cell.y), 0);
+            float effBlurNoiseCh = max(2.0 * TD_BASE_QUANT_VAR, (u_a2_valid > 0.5) ? max(0.0, u_a2_total_var) : 0.0);
+            float qMarginCh = effBlurNoiseCh * bGain * cellStepScaleSq;
+            float effChRetGVar = chRetGVar * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, chOwnGVar + chRetGVar);
             float cVec[3];
             cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
             for (int k = 0; k < K; ++k)
@@ -2462,24 +2641,109 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 int partner = td_find_independent_a1_partner_masked(K, k, centerMask);
                 if (partner >= 0 && td_refs_collinear(C[k][k], C[partner][partner], C[k][partner], bGain))
                     partner = -1;
-                float cA2 = (useA2ePrior && !coarseOnly && ebHasA2e)
-                    ? (exactCopy ? 0.0 : (((partner >= 0) ? (ebPriorU + 3.0 * sqrt(ebTauSq)) : ebPriorU) * cellStepScaleSq))
-                    : cA2Step;
+                float gTerm = max(0.0, effChRetGVar) * max(0.0, bGain) * max(0.0, psdScale);
+                float cleanCurE = 0.0;
+                float cleanRefE = 0.0;
+                bool blurrierK = refBlurrierM[k];
+                if (b >= 1)
+                {
+                    float curBandE = (b == 1) ? chRefEM.w : chRefEH.w;
+                    float refBandE = (b == 1)
+                        ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
+                        : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
+                    cleanCurE = max(0.0, curBandE - gTerm);
+                    cleanRefE = max(0.0, refBandE - gTerm);
+                }
+                float cA2 = cA2Step;
+                if (useA2ePrior && !coarseOnly && ebHasA2e)
+                {
+                    if (exactCopy)
+                        cA2 = 0.0;
+                    else
+                        cA2 = ((partner >= 0) ? (ebPriorU + 3.0 * sqrt(ebTauSq)) : ebPriorU) * cellStepScaleSq;
+                }
+                else if (!exactCopy && u_use_empirical_u > 0.5 && estMode != 1 &&
+                         ((realTimeLmOnly && b == 1) || (b == 2 && partner >= 0)))
+                {
+                    if (realTimeLmOnly && b == 1)
+                    {
+                        float refBandEA2 = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
+                        float deltaEA2 = td_est_energy_deficit(refBandEA2, chRefEM.w, effChRetGVar, bGain, psdScale);
+                        cA2 = max(cA2, deltaEA2);
+                    }
+                    else
+                    {
+                        float diffCleanA2 = cleanRefE - cleanCurE;
+                        if (diffCleanA2 > qMarginCh && cleanRefE > TD_NUM_FLOOR)
+                        {
+                            float dropGate = td_smoothstep_c1(0.25, 0.50, diffCleanA2 / cleanRefE);
+                            float snrGate = td_smoothstep_c1(qMarginCh, 2.0 * qMarginCh, diffCleanA2);
+                            float refBandEA2 = (k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z);
+                            float deltaEA2 = td_est_energy_deficit(refBandEA2, chRefEH.w, effChRetGVar, bGain, psdScale) * dropGate * snrGate;
+                            cA2 = max(cA2, deltaEA2);
+                        }
+                    }
+                }
                 cA2 = min(cA2, C[k][k]);
                 float cA1 = cA2;
                 if (partner >= 0)
                 {
-                    float rawA1 = td_est_c_a1(C[k][partner], C[k][k], C[partner][partner], chRetGVar, bGain, psdScale, 0.0);
+                    float cRawBase = C[k][partner] - gTerm;
+                    float cRaw = cRawBase;
+                    float upperCap = max(0.0, min(C[k][k], C[partner][partner]));
+                    float betaBiPred = td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
+                    if (betaBiPred > 0.0 && hasOwnCM)
+                    {
+                        float rEmK = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
+                        float rEmP = (partner == 0) ? chRefEM.x : ((partner == 1) ? chRefEM.y : chRefEM.z);
+                        betaBiPred *= td_bipred_ref_align_gate(rEmK, rEmP, ownCM[k][k], ownCM[partner][partner], ownCM[k][partner], 2.0 * TD_BASE_QUANT_VAR * TD_GAIN_MID);
+                    }
+                    if (b == 2 && !blurrierK && betaBiPred > 0.0 && !exactCopy && estMode != 1)
+                    {
+                        float refBandE = (k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z);
+                        float ownCkkK = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                        float nEffOwnK = td_effective_samples_for_band(2, hasOwnStats ? ownN : nPool);
+                        blurrierK = td_ref_spatially_blurrier(chRefEH.w, refBandE, ownCkkK, gTerm, qMarginCh, nEffOwnK);
+                    }
+                    if (betaBiPred > 0.0)
+                    {
+                        float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], effChRetGVar, bGain, psdScale, 0.0);
+                        float cBiPred = uPerpClean;
+                        float cSelfCap = max(0.0, C[k][k]);
+                        if (b >= 1)
+                        {
+                            float curBandE = (b == 1) ? chRefEM.w : chRefEH.w;
+                            float refBandE = (b == 1)
+                                ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
+                                : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
+                            if (cleanRefE >= cleanCurE)
+                            {
+                                float deltaE = td_est_energy_deficit(refBandE, curBandE, effChRetGVar, bGain, psdScale);
+                                cBiPred = max(uPerpClean, deltaE);
+                            }
+                            else if (blurrierK)
+                            {
+                                cBiPred = 0.0;
+                                cSelfCap = 0.0;
+                            }
+                        }
+                        cBiPred = min(cBiPred, cSelfCap);
+                        cRaw = mix(cRawBase, cBiPred, betaBiPred);
+                        upperCap = mix(upperCap, cSelfCap, betaBiPred);
+                    }
+                    if (blurrierK)
+                    {
+                        cRaw = 0.0;
+                        upperCap = 0.0;
+                    }
                     if (ebValid && !exactCopy)
                     {
-                        float gTerm = max(0.0, chRetGVar) * max(0.0, bGain) * max(0.0, psdScale);
-                        float cRaw = C[k][partner] - gTerm;
                         float seSq = td_sampling_var_cross_moment(C[k][k], C[partner][partner], C[k][partner], nEff);
-                        cA1 = td_eb_shrink_c(cRaw, seSq, ebPriorU, ebTauSq, min(C[k][k], C[partner][partner]));
+                        cA1 = td_eb_shrink_c(cRaw, seSq, ebPriorU, ebTauSq, upperCap);
                     }
                     else
                     {
-                        cA1 = rawA1;
+                        cA1 = clamp(cRaw, 0.0, upperCap);
                     }
                 }
                 else
@@ -2490,15 +2754,17 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     {
                         if (j == k || td_is_exact_copy(j)) continue;
                         if (td_refs_collinear(C[k][k], C[j][j], C[k][j], bGain)) continue;
-                        float cCap = td_est_c_a1(C[k][j], C[k][k], C[j][j], chRetGVar, bGain, psdScale, 0.0);
+                        float cCap = td_est_c_a1(C[k][j], C[k][k], C[j][j], effChRetGVar, bGain, psdScale, 0.0);
                         cA1 = min(cA1, cCap);
                     }
-                    if (u_has_clean_split < 0.5 && chRetGVar > TD_NUM_FLOOR)
+                    if (u_has_clean_split < 0.5 && effChRetGVar > TD_NUM_FLOOR)
                     {
-                        float excess = max(0.0, C[k][k] - 2.0 * chRetGVar * bGain * psdScale);
+                        float excess = max(0.0, C[k][k] - 2.0 * effChRetGVar * bGain * psdScale);
                         cA1 = min(cA1, excess);
                     }
                 }
+                if (!exactCopy && estMode != 1 && blurrierK)
+                    cA1 = 0.0;
                 cVec[k] = exactCopy ? 0.0 : td_select_blind_c(estMode, cA1, cA2);
             }
 
@@ -2550,7 +2816,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
 )GLSL";
 
 		constexpr const char* kPassChromaMergeSolvePart3 = R"GLSL(
-    if (u_reuse_luma_weights < 0.5 && !isFace && estMode != 1 && chRetGVar > TD_NUM_FLOOR)
+    if (!realTimeLmOnly && u_reuse_luma_weights < 0.5 && !isFace && estMode != 1 && chRetGVar > TD_NUM_FLOOR)
     {
         float alphaLeak = 0.0;
         if (u_has_clean_split < 0.5) alphaLeak = 1.0;
@@ -2643,7 +2909,7 @@ if (chIdx == 0)
 
 		inline std::string BuildPassChromaMergeSolveBody()
 		{
-			return std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2 + kPassChromaMergeSolvePart3;
+			return std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart3;
 		}
 
 		// ---- PASS C3: Coded-Grid Chroma Blend + 3-Sigma Per-Corner Huber + Parseval Pixel Bound ----
@@ -2657,7 +2923,7 @@ shared vec4 td_c3_prior[16];
 shared float td_c3_face[16];
 
 float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActiveMask, float mGateOwn,
-                      float curV, float refV, vec4 ownW, vec4 w00, vec4 w10, vec4 w01, vec4 w11,
+                      float curV, float refV, vec4 w00, vec4 w10, vec4 w01, vec4 w11,
                       vec4 d00, vec4 d10, vec4 d01, vec4 d11, float tx, float ty, bool enableHuber)
 {
     if (!refOk || wSlot < 0)
@@ -2679,41 +2945,18 @@ float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActi
     float t11 = td_vec_comp(w11, wSlot);
     if (td_is_bad(t00) || td_is_bad(t10) || td_is_bad(t01) || td_is_bad(t11))
         return 0.0;
-    float wEff = 0.0;
     if (enableHuber)
     {
-        // Pass 4 hard-veto barrier + surviving-Huber-corner renormalization (1:1 CPU SpatialBilinearHuberWeight).
-        float wOwn = td_vec_comp(ownW, wSlot);
-        if (td_is_bad(wOwn) || !(wOwn > 0.0))
-            return 0.0;
-        float diffSq = diff * diff;
         int dSlot = (u_lean_luma_reuse > 0.5) ? wSlot : k;
-        float p00 = td_huber_taper(diffSq, td_vec_comp(d00, dSlot));
-        float p10 = td_huber_taper(diffSq, td_vec_comp(d10, dSlot));
-        float p01 = td_huber_taper(diffSq, td_vec_comp(d01, dSlot));
-        float p11 = td_huber_taper(diffSq, td_vec_comp(d11, dSlot));
-        float s00 = (1.0 - tx) * (1.0 - ty);
-        float s10 = tx * (1.0 - ty);
-        float s01 = (1.0 - tx) * ty;
-        float s11 = tx * ty;
-        float maxPsi = 0.0;
-        if (t00 > 0.0 && p00 > maxPsi) maxPsi = p00;
-        if (t10 > 0.0 && p10 > maxPsi) maxPsi = p10;
-        if (t01 > 0.0 && p01 > maxPsi) maxPsi = p01;
-        if (t11 > 0.0 && p11 > maxPsi) maxPsi = p11;
-        float den = s00 * (t00 > 0.0 ? p00 : 1.0) +
-                    s10 * (t10 > 0.0 ? p10 : 1.0) +
-                    s01 * (t01 > 0.0 ? p01 : 1.0) +
-                    s11 * (t11 > 0.0 ? p11 : 1.0);
-        float num = s00 * (t00 * p00) + s10 * (t10 * p10) + s01 * (t01 * p01) + s11 * (t11 * p11);
-        wEff = (den > TD_NUM_FLOOR) ? (maxPsi * num / den) : num;
+        float diffSq = diff * diff;
+        t00 *= td_huber_taper(diffSq, td_vec_comp(d00, dSlot));
+        t10 *= td_huber_taper(diffSq, td_vec_comp(d10, dSlot));
+        t01 *= td_huber_taper(diffSq, td_vec_comp(d01, dSlot));
+        t11 *= td_huber_taper(diffSq, td_vec_comp(d11, dSlot));
     }
-    else
-    {
-        float top = t00 + (t10 - t00) * tx;
-        float bot = t01 + (t11 - t01) * tx;
-        wEff = top + (bot - top) * ty;
-    }
+    float top = t00 + (t10 - t00) * tx;
+    float bot = t01 + (t11 - t01) * tx;
+    float wEff = top + (bot - top) * ty;
     return (wEff > 0.0) ? (-wEff * diff) : 0.0;
 }
 )GLSL";
@@ -2947,11 +3190,11 @@ for (int b = 0; b < 3; ++b)
         if (allowBlend)
         {
             bandDelta += td_c3_accum_ref(refOk0, 0, wSlot0, reuseLumaW, ownActiveMask, mg0, curV, (chIdx == 0) ? r0B.x : r0B.y,
-                                         ownW, w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
             bandDelta += td_c3_accum_ref(refOk1, 1, wSlot1, reuseLumaW, ownActiveMask, mg1, curV, (chIdx == 0) ? r1B.x : r1B.y,
-                                         ownW, w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
             bandDelta += td_c3_accum_ref(refOk2, 2, wSlot2, reuseLumaW, ownActiveMask, mg2, curV, (chIdx == 0) ? r2B.x : r2B.y,
-                                         ownW, w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
         }
         if (abs(bandDelta) > 0.0)
             bandDelta = clamp(bandDelta, -bound, bound);
@@ -3771,10 +4014,20 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			if (hasCameraHomography) out.valid = true;
 			return out;
 		}
-		void SetCameraHomography(const std::array<double, 9>& h)
+		void SetCameraHomography(const double h[9], bool valid = true)
 		{
-			cameraHomography = Homography3x3::FromRowMajor9(h);
-			hasCameraHomography = true;
+			cameraHomography = Homography3x3::FromRowMajor9(h, valid);
+			hasCameraHomography = cameraHomography.valid;
+		}
+		void SetCameraHomography(const float h[9], bool valid = true)
+		{
+			cameraHomography = Homography3x3::FromRowMajor9(h, valid);
+			hasCameraHomography = cameraHomography.valid;
+		}
+		void SetCameraHomography(const std::array<double, 9>& h, bool valid = true)
+		{
+			cameraHomography = Homography3x3::FromRowMajor9(h, valid);
+			hasCameraHomography = cameraHomography.valid;
 		}
 	};
 	using ChromaGpuReferenceInput = ChromaGpuRefInput;
@@ -4166,7 +4419,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 					&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &ebPriorTex_, &ebPriorRawTex_,
-					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &inLumaCellWeightsTex_ })
+					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
 				{
 					if (*t != nullptr)
 						pl_tex_destroy(gpu, t);
@@ -4185,7 +4438,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 					&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &ebPriorTex_, &ebPriorRawTex_,
-					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &inLumaCellWeightsTex_ })
+					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
 				{
 					*t = nullptr;
 				}
@@ -4200,7 +4453,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 				outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
 				outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, ebPriorTex_, ebPriorRawTex_,
-				chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, inLumaCellWeightsTex_ })
+				chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_ })
 			{
 				total += VpSkeleton::TexBytesOf(t);
 			}
@@ -4214,7 +4467,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			const Config& cfg,
 			bool includeCpuStaging = false,
 			bool includeDiagnosticReadback = false,
-			ChromaGridStatus gridStatus = ChromaGridStatus::Identified)
+			ChromaGridStatus gridStatus = ChromaGridStatus::Identified,
+			bool includeFastObjectMask = false)
 		{
 			if (lumaW <= 0 || lumaH <= 0)
 				return 0;
@@ -4243,6 +4497,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				total += (6u * 2u) * bRGBA32;                // ebPriorTex_
 				total += (3u * cw * 2u * ch) * bRGBA32;      // ebScratchTex_
 				total += (2u * cw * 2u * ch) * bRGBA32;      // chProjIrTex_
+				total += (2u * cw * 2u * ch) * bRGBA32;      // chRefEnergyTex_ (Pass 4 H4 Parseval deficit)
 				if (!includeDiagnosticReadback && cfg.preset == Preset::RealTime)
 				{
 					total += (6u * 2u) * bRGBA32;            // ebPriorRawTex_
@@ -4257,7 +4512,9 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			{
 				const bool isRgb = (deliveredFormat == DeliveredChromaFormat::Rgb444);
 				total += (3u * cells) * (2u * bRGBA32);      // inMotionVecTex_, inMotionMetaTex_
-				total += cells * (bRGBA32 + 2u * bR32);      // inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_
+				total += cells * (bRGBA32 + bR32);           // inCellPriorTex_, inFaceMaskTex_
+				if (includeFastObjectMask)
+					total += cells * bR32;                   // inFastObjectMaskTex_ (B3: lazily allocated)
 				total += dPx * (isRgb ? bRGBA32 : bRG32);    // inRecRgbTex_ or inRecUvTex_
 				total += dPx * bRG32;                        // inCleanUvTex_
 				total += cPx * bRG32;                        // outCodedDeltaTex_
@@ -4602,7 +4859,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				sp.refRole = role;
 				sp.isExactCopy = rIn.isExactCopyOfCurrent;
 				sp.cameraHomography = rIn.ResolvedCameraHomography();
-				sp.frameSpan = rIn.frameSpan > 0 ? rIn.frameSpan : 1;
+				sp.frameSpan = NormalizeFrameSpan(rIn.frameSpan);
 				if (!hasPrepackedMotion)
 				{
 					if (rIn.lumaMotion == nullptr)
@@ -4677,7 +4934,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 						ancRef.cleanUvTex = chromaAnchorUvTex_;
 						ancRef.lumaMotion = in.hasAnchorMotion ? in.anchorLumaMotion : nullptr;
 						ancRef.cameraHomography = in.anchorCameraHomography;
-						ancRef.frameSpan = in.anchorFrameSpan > 0 ? in.anchorFrameSpan : 1;
+						ancRef.frameSpan = NormalizeFrameSpan(in.anchorFrameSpan);
 						tryAddRef(ancRef, 2, static_cast<int>(RefRole::PrevPeak2));
 					}
 				}
@@ -5375,9 +5632,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			out.reusedLumaMotionGate = canReuseLumaMg;
 			if (!canReuseLumaMg)
 			{
-				const float uFrameSpan0 = static_cast<float>((K > 0 && refSpecs[0].frameSpan > 0) ? refSpecs[0].frameSpan : 1);
-				const float uFrameSpan1 = static_cast<float>((K > 1 && refSpecs[1].frameSpan > 0) ? refSpecs[1].frameSpan : 1);
-				const float uFrameSpan2 = static_cast<float>((K > 2 && refSpecs[2].frameSpan > 0) ? refSpecs[2].frameSpan : 1);
+				const float uFrameSpan0 = static_cast<float>((K > 0) ? NormalizeFrameSpan(refSpecs[0].frameSpan) : 1);
+				const float uFrameSpan1 = static_cast<float>((K > 1) ? NormalizeFrameSpan(refSpecs[1].frameSpan) : 1);
+				const float uFrameSpan2 = static_cast<float>((K > 2) ? NormalizeFrameSpan(refSpecs[2].frameSpan) : 1);
 				pl_tex fastObjBind = hasFastObjMask ? fastObjMaskTex : sc.ownGrain;
 				std::string mgHdr = Detail::StaticGeomDefines(in.lumaW, in.lumaH, cw, ch, cellPx);
 				mgHdr += VpvGpu::DefineInt("TD_CLS_OBJECT", static_cast<int>(RegionMotionClass::Object));
@@ -5680,11 +5937,12 @@ imageStore(out_coded_delta, p, vec4(0.0));
 
 			if (!leanLumaReuseGpu)
 			{
-			// Always ensure 6x2 RGBA32F ebPriorTex_, 3*cw x 2*ch RGBA32F ebScratchTex_, & 2*cw x 2*ch RGBA32F chProjIrTex_ are allocated!
+			// Always ensure 6x2 RGBA32F ebPriorTex_, 3*cw x 2*ch RGBA32F ebScratchTex_, 2*cw x 2*ch RGBA32F chProjIrTex_ & chRefEnergyTex_ are allocated!
 			if (!Detail::EnsureTex(gpu, ebPriorTex_, 6, 2, fmtRGBA32, true, true, true, true) ||
 			    !Detail::EnsureTex(gpu, ebScratchTex_, 3 * cw, 2 * ch, fmtRGBA32, true, true, false, false) ||
-			    !Detail::EnsureTex(gpu, chProjIrTex_, 2 * cw, 2 * ch, fmtRGBA32, true, true, false, false))
-				return failVisible("TdV2ChromaGpuEngine ebPrior/ebScratch/chProjIr alloc failed", StandInKind::GpuDispatchFailed);
+			    !Detail::EnsureTex(gpu, chProjIrTex_, 2 * cw, 2 * ch, fmtRGBA32, true, true, false, false) ||
+			    !Detail::EnsureTex(gpu, chRefEnergyTex_, 2 * cw, 2 * ch, fmtRGBA32, true, true, false, false))
+				return failVisible("TdV2ChromaGpuEngine ebPrior/ebScratch/chProjIr/chRefEnergy alloc failed", StandInKind::GpuDispatchFailed);
 
 			// ---- PASS C2A: LDS Cell-Moment Reduction + Standalone Focus Fallback for Cb & Cr ----
 			{
@@ -5704,7 +5962,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2aHdr += ChromaShaders::kChromaLFetchHelper;
 				c2aHdr += ChromaShaders::kSitedCoordHelpers;
 				c2aHdr += ChromaShaders::kPassChromaCellStatsHeader;
-				pl_shader_desc d2a[19] = {
+				pl_shader_desc d2a[20] = {
 					VpvGpu::Sampled("cur_l", sc.curL), VpvGpu::Sampled("cur_mh", sc.curMH),
 					VpvGpu::Sampled("ref_l_0", sc.refL[0]), VpvGpu::Sampled("ref_l_1", sc.refL[1]), VpvGpu::Sampled("ref_l_2", sc.refL[2]),
 					VpvGpu::Sampled("ref_mh_0", sc.refMH[0]), VpvGpu::Sampled("ref_mh_1", sc.refMH[1]), VpvGpu::Sampled("ref_mh_2", sc.refMH[2]),
@@ -5718,7 +5976,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Storage("cell_stats_cr", sc.statsCr),
 					VpvGpu::Storage("cell_own_grain", sc.ownGrain),
 					VpvGpu::Storage("warp_diag", dstWarpDiag),
-					VpvGpu::Storage("proj_ir", chProjIrTex_)
+					VpvGpu::Storage("proj_ir", chProjIrTex_),
+					VpvGpu::Storage("ch_ref_energy", chRefEnergyTex_)
 				};
 				pl_shader_var v2a[21] = {
 					VpvGpu::Var("u_k", &uK),
@@ -5738,12 +5997,12 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_structure_floor", &uStructureFloorCh),
 					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
-				const size_t sh2a = (1950u + 480u + 64u + 60u + 8u) * sizeof(float);
+				const size_t sh2a = (2340u + 480u + 64u + 60u + 8u) * sizeof(float);
 				const std::string c2aBody = ChromaShaders::BuildPassChromaCellStatsBody();
-				if (!runPass("td_v2_c2a_cell_stats", c2aHdr, c2aBody.c_str(), d2a, 19, v2a, 21, cw, ch, 8, 8, sh2a))
+				if (!runPass("td_v2_c2a_cell_stats", c2aHdr, c2aBody.c_str(), d2a, 20, v2a, 21, cw, ch, 8, 8, sh2a))
 					return failVisible("td_v2_c2a_cell_stats dispatch failed", StandInKind::GpuDispatchFailed);
 
-				// ---- PASS C2EB (PROD-GPU-BUG-1 / PROD-GPU-BUG-4 / PROD-GPU-BUG-18): Parallel Prep + Torben 24-Step Median ----
+				// ---- PASS C2EB (PROD-GPU-BUG-1 / PROD-GPU-BUG-4 / PROD-GPU-BUG-18): Parallel Prep + Radix Q3 + tau^2 ----
 				std::string c2ebPrepHdr = chromaGeom;
 				c2ebPrepHdr += VpvGpu::Define("TD_GAIN_LOW", effLowGain);
 				c2ebPrepHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
@@ -5756,13 +6015,15 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2ebPrepHdr += VpvGpu::Define("TD_TRACE_REG", kDefaultTraceRegScale);
 				c2ebPrepHdr += VpvGpu::Define("TD_SOLVE_FLOOR", kSolveNumericalFloor);
 				c2ebPrepHdr += VpvGpu::Define("TD_PIVOT_FLOOR", kSolvePivotFloor);
+				c2ebPrepHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
+				c2ebPrepHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
 				c2ebPrepHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
 				c2ebPrepHdr += Shaders::BuildFineTapHeader();
 				c2ebPrepHdr += Shaders::kCoreHelpers;
 				c2ebPrepHdr += Shaders::kPass2MergeSolveHeader;
 				c2ebPrepHdr += ChromaShaders::kChromaProjIrHelpers;
 
-				pl_shader_desc d2ebPrep[9] = {
+				pl_shader_desc d2ebPrep[10] = {
 					VpvGpu::Sampled("cell_stats_cb", sc.statsCb),
 					VpvGpu::Sampled("cell_stats_cr", sc.statsCr),
 					VpvGpu::Sampled("motion_gate", activeMotionGateTex),
@@ -5771,9 +6032,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Sampled("face_mask", faceMaskBind),
 					VpvGpu::Sampled("cell_own_grain", sc.ownGrain),
 					VpvGpu::Sampled("proj_ir", chProjIrTex_),
+					VpvGpu::Sampled("ch_ref_energy", chRefEnergyTex_),
 					VpvGpu::Storage("eb_scratch", ebScratchTex_)
 				};
-				pl_shader_var v2ebPrep[24] = {
+				pl_shader_var v2ebPrep[26] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_pool_r_l", &uPoolRL), VpvGpu::Var("u_pool_r_m", &uPoolRM), VpvGpu::Var("u_pool_r_h", &uPoolRH),
 					VpvGpu::Var("u_ref_role_0", &uRefRole0), VpvGpu::Var("u_ref_role_1", &uRefRole1), VpvGpu::Var("u_ref_role_2", &uRefRole2),
@@ -5786,9 +6048,11 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_psd_low", &uPsdLow), VpvGpu::Var("u_psd_mid", &uPsdMid), VpvGpu::Var("u_psd_fine", &uPsdFine),
 					VpvGpu::Var("u_coarse_only", &uCoarseOnly),
 					VpvGpu::Var("u_activity_tex_floor", &uActivityTexFloor),
-					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
+					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
+					VpvGpu::Var("u_a2_valid", &uA2Valid),
+					VpvGpu::Var("u_a2_total_var", &uA2Total)
 				};
-				if (!runPass("td_v2_c2eb_prep", c2ebPrepHdr, ChromaShaders::kPassChromaEbPriorPrep, d2ebPrep, 9, v2ebPrep, 24,
+				if (!runPass("td_v2_c2eb_prep", c2ebPrepHdr, ChromaShaders::kPassChromaEbPriorPrep, d2ebPrep, 10, v2ebPrep, 26,
 				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
 					return failVisible("td_v2_c2eb_prep dispatch failed", StandInKind::GpuDispatchFailed);
 
@@ -5951,7 +6215,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 
 				float uSolverMode = (cfg_.solverMode == SolverMode::LegacyClipRescale) ? 1.0f : 0.0f;
 
-				pl_shader_desc d2b[14] = {
+				pl_shader_desc d2b[15] = {
 					VpvGpu::Sampled("cell_stats_cb", sc.statsCb),
 					VpvGpu::Sampled("cell_stats_cr", sc.statsCr),
 					VpvGpu::Sampled("motion_gate", activeMotionGateTex),
@@ -5961,6 +6225,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Sampled("cell_own_grain", sc.ownGrain),
 					VpvGpu::Sampled("eb_prior", ebPriorTex_),
 					VpvGpu::Sampled("proj_ir", chProjIrTex_),
+					VpvGpu::Sampled("ch_ref_energy", chRefEnergyTex_),
 					VpvGpu::Storage("cell_weights_cb", sc.weightsCb),
 					VpvGpu::Storage("cell_weights_cr", sc.weightsCr),
 					VpvGpu::Storage("cell_diag_cb", sc.diagCb),
@@ -5996,7 +6261,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
 				const std::string c2bBody = ChromaShaders::BuildPassChromaMergeSolveBody();
-				if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, 14, v2b, 36,
+				if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, 15, v2b, 36,
 				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(2 * ch, 8), 8, 8))
 				{
 					return failVisible("td_v2_c2b_merge_solve dispatch failed", StandInKind::GpuDispatchFailed);
@@ -6779,6 +7044,7 @@ float td_huber_taper(float diffSq, float diagC)
 		double chElapsedSec_ = 0.0;
 		pl_tex ebScratchTex_ = nullptr;
 		pl_tex chProjIrTex_ = nullptr;
+		pl_tex chRefEnergyTex_ = nullptr;
 		pl_tex inLumaCellWeightsTex_ = nullptr;
 
 		A2ePriorHistory a2eHistoryCb_;

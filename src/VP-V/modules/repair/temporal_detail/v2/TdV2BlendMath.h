@@ -986,9 +986,9 @@ namespace TdV2
 
 	// Smooth C^1 bi-prediction indicator beta in [0, 1] derived from the null sampling standard error
 	// se_0 = sqrt(C_11 * C_22 / N_eff) of C_12 under independent errors (where E[C_12] = E[e_0^2] >= 0):
-	//   - Exactly 0.0 whenever C_12 >= 0 (100% preserves unbiased Three-Cornered Hat on independent-error frames).
-	//   - Smoothly ramps to 1.0 as C_12 goes negative below -1*se_0 (provable bi-prediction anti-correlation).
-	inline double ComputeBiPredIndicator(double c11, double c22, double c12, double nEff)
+	//   - Exactly 0.0 whenever (-C_12) <= 1*se_0 (100% rejects random sampling dips & warp seams on independent-error frames).
+	//   - Smoothly ramps to 1.0 at (-C_12) >= 2*se_0 (2-sigma statistical proof of genuine bi-prediction anti-correlation).
+	inline double ComputeBiPredIndicator(double c11, double c22, double c12, double nEff, double seFloor = 0.0)
 	{
 		if (!std::isfinite(c11) || !std::isfinite(c22) || !std::isfinite(c12) || !std::isfinite(nEff) ||
 		    !(c12 < 0.0))
@@ -998,10 +998,39 @@ namespace TdV2
 		const double effN = nEff > 1.0 ? nEff : 1.0;
 		const double pp = c11 > 0.0 ? c11 : 0.0;
 		const double nn = c22 > 0.0 ? c22 : 0.0;
-		const double se0 = std::sqrt((pp * nn) / effN);
+		const double floorTerm = (std::isfinite(seFloor) && seFloor > 0.0) ? seFloor : 0.0;
+		const double se0 = (std::max)(std::sqrt((pp * nn) / effN), floorTerm);
 		if (!(se0 > kSolveNumericalFloor))
 			return 1.0;
-		return RampMath::Smoothstep(0.0, 1.0, (-c12) / se0);
+		return RampMath::Smoothstep(1.0, 2.0, (-c12) / se0);
+	}
+
+	// Derived C^1 M-band phase-alignment gate for bi-prediction recovery (Rule 1):
+	// Distinguishes genuine aligned bi-prediction (rho_12,M ~ 0.7..0.99) from opposite-sign warp /
+	// disocclusion misalignment (which also produces C_12 < 0, but has phase-inverted refs rho_12,M <= 0.25!).
+	// Uses the exact own-cell cosine identity 2*<R_k, R_p> = E[R_k^2] + E[R_p^2] - E[(R_k - R_p)^2]
+	// and ramps smoothly over [0.25, 0.5] (matching anchor held-out nccMin cap 0.5).
+	inline double ComputeBiPredRefAlignGate(
+		double refMidEk,
+		double refMidEp,
+		double ownCkkM,
+		double ownCppM,
+		double ownCkpM,
+		double midNoiseFloor)
+	{
+		if (!std::isfinite(refMidEk) || !std::isfinite(refMidEp) ||
+		    !std::isfinite(ownCkkM) || !std::isfinite(ownCppM) || !std::isfinite(ownCkpM))
+		{
+			return 0.0;
+		}
+		const double ek = refMidEk > 0.0 ? refMidEk : 0.0;
+		const double ep = refMidEp > 0.0 ? refMidEp : 0.0;
+		if (ek <= midNoiseFloor || ep <= midNoiseFloor)
+			return 1.0;
+		const double diffSq = (std::max)(0.0, ownCkkM + ownCppM - 2.0 * ownCkpM);
+		const double dotKP = 0.5 * (ek + ep - diffSq);
+		const double rho = dotKP / std::sqrt(ek * ep);
+		return RampMath::Smoothstep(0.25, 0.5, rho);
 	}
 
 	// Asymmetric Parseval clean-energy deficit Delta E_{k,b}^+ = max(0, E_tilde_b(y_k) - E_tilde_b(X))
@@ -1026,10 +1055,47 @@ namespace TdV2
 		return (std::isfinite(deficit) && deficit > 0.0) ? deficit : 0.0;
 	}
 
-	// Decoupled A2e frame prior (Pass 4 Fix 1): exact 75th percentile (Q3) using integer ranks
-	// kLo = (3*(n-1))/4, kHi = (3*(n-1)+3)/4 (1:1 bit-exact with GPU 4-pass IEEE-754 radix select in kPass2EbPriorReduce),
-	// falling back cleanly to the positive active-cell mean when Q3 == 0 on sparsely damaged (<25% active) frames
-	// while remaining strictly 0.0 when all observations are zero.
+	// Exact Pythagorean / Hilbert-space blur detector (Rule 1, zero invented constants):
+	//   2 * <X_b - Y_{k,b}, Y_{k,b}> = (E[X_b^2] - E[Y_{k,b}^2]) - E[(X_b - Y_{k,b})^2].
+	// - Under ANY additive uncorrelated coding/quantization/grain noise e_0 on X (any Delta, flat or textured):
+	//     E[blurExcess] = -2 * U_k <= 0  (never exceeds the 2-sigma null sampling margin).
+	// - Under ANY spatially blurred reference Y_k = G * s + e_k (0 < G < 1):
+	//     blurExcess = 2 * G * (1 - G) * E[s^2] - 2 * U_k,
+	//     tested against the 2-sigma null sampling SE = 4.0 * sqrt(ownCkk * refE / nEffOwn)
+	//     (97.7% one-sided confidence, matching kMinLockSeparationZ = 2.0 in TdV2FrameRole.h).
+	inline bool IsRefSpatiallyBlurrier(
+		double curBandE,
+		double refBandE,
+		double ownCkk,
+		double gTerm,
+		double qMargin,
+		double nEffOwn)
+	{
+		if (!std::isfinite(curBandE) || !std::isfinite(refBandE) || !std::isfinite(ownCkk) ||
+		    !std::isfinite(gTerm) || !std::isfinite(qMargin) || !std::isfinite(nEffOwn))
+		{
+			return false;
+		}
+		const double curE = curBandE > 0.0 ? curBandE : 0.0;
+		const double refE = refBandE > 0.0 ? refBandE : 0.0;
+		const double ckk = ownCkk > 0.0 ? ownCkk : 0.0;
+		const double gT = gTerm > 0.0 ? gTerm : 0.0;
+		const double curCleanE = (curE > gT) ? (curE - gT) : 0.0;
+		const double refCleanE = (refE > gT) ? (refE - gT) : 0.0;
+		const double effN = nEffOwn > 1.0 ? nEffOwn : 1.0;
+		// Require genuine spatial attenuation (> 1/4 clean band energy drop, strictly above worst-case 2D
+		// half-pel bilinear warp attenuation ~14% and mild 1-tap smoothing ~16.7%) at 2-sigma (kMinLockSeparationZ = 2.0).
+		if (!(curCleanE > refCleanE + qMargin) || !(4.0 * refCleanE < 3.0 * curCleanE))
+			return false;
+		const double blurExcess = (curE - refE) - ckk;
+		const double seMargin = 4.0 * std::sqrt((ckk * refE) / effN);
+		const double threshold = (qMargin > seMargin) ? qMargin : seMargin;
+		return blurExcess > threshold;
+	}
+
+	// Decoupled A2e frame prior (Pass 4 Fix 1): exact 50th-percentile median FIRST (unbiased on textured
+	// streams, zero upward flicker bias), falling back cleanly to exact 75th-percentile Q3 and then the
+	// positive active-cell mean ONLY when median == 0 on sparsely damaged (>50% flat-sky) frames (1:1 GPU parity).
 	inline double ComputeActiveA2ePriorQ3(std::vector<double>& samples)
 	{
 		if (samples.empty())
@@ -1046,7 +1112,16 @@ namespace TdV2
 				++posCnt;
 			}
 		}
+		if (posCnt == 0u)
+			return 0.0;
 		const size_t n = samples.size();
+		const size_t mLo = (n - 1u) / 2u;
+		const size_t mHi = n / 2u;
+		const double mvLo = RobustStats::NthSmallest(samples, mLo);
+		const double mvHi = (mHi != mLo) ? RobustStats::NthSmallest(samples, mHi) : mvLo;
+		const double med = 0.5 * (mvLo + mvHi);
+		if (med > 0.0)
+			return med;
 		const size_t kLo = (3u * (n - 1u)) / 4u;
 		const size_t kHi = (3u * (n - 1u) + 3u) / 4u;
 		const double vLo = RobustStats::NthSmallest(samples, kLo);
@@ -1054,7 +1129,7 @@ namespace TdV2
 		const double q3 = 0.5 * (vLo + vHi);
 		if (q3 > 0.0)
 			return q3;
-		return (posCnt > 0u) ? (posSum / static_cast<double>(posCnt)) : 0.0;
+		return posSum / static_cast<double>(posCnt);
 	}
 
 	// ---- Blind Estimator A2: Codec Rounding Prior (Two-Sided Exponential / Laplacian Quantization Cells, refs/111 s3.3) ----
@@ -1392,6 +1467,17 @@ namespace TdV2
 	//   w  = h[6]*x + h[7]*y + h[8]
 	//   sx = (h[0]*x + h[1]*y + h[2]) / w
 	//   sy = (h[3]*x + h[4]*y + h[5]) / w
+	// Pass 4 (M1): Canonical signed/unsigned frame-span magnitude normalizer (1:1 CPU & GPU).
+	// Accepts positive or negative delta-t (e.g. -4 for nextPeak), mapping 0 -> 1 and INT_MIN safely -> INT_MAX.
+	inline int NormalizeFrameSpan(int span)
+	{
+		if (span == 0)
+			return 1;
+		const int64_t mag = (span < 0) ? -static_cast<int64_t>(span) : static_cast<int64_t>(span);
+		const int64_t kMaxInt = static_cast<int64_t>(0x7FFFFFFF);
+		return static_cast<int>((mag > kMaxInt) ? kMaxInt : mag);
+	}
+
 	// Applied strictly on RegionMotionClass::Camera (rigid background) cells when valid == true;
 	// NEVER overrides moving foreground Object vectors. Default valid == false -> 100% bit-identical baseline.
 	struct Homography3x3
@@ -1407,6 +1493,7 @@ namespace TdV2
 		}
 
 		// Construct from a row-major 3x3 projective matrix (P7/P9 camera homography).
+		// Preserves out.valid = isValid even if m[] contains NaN/Inf so Project()/GPU hBad visibly fire NonFiniteClosure (M2).
 		static Homography3x3 FromRowMajor9(const double m[9], bool isValid = true)
 		{
 			Homography3x3 out;
@@ -1414,7 +1501,7 @@ namespace TdV2
 				return out;
 			for (int i = 0; i < 9; ++i)
 				out.h[i] = m[i];
-			out.valid = isValid && out.AllFinite();
+			out.valid = isValid;
 			return out;
 		}
 
@@ -1425,8 +1512,13 @@ namespace TdV2
 				return out;
 			for (int i = 0; i < 9; ++i)
 				out.h[i] = static_cast<double>(m[i]);
-			out.valid = isValid && out.AllFinite();
+			out.valid = isValid;
 			return out;
+		}
+
+		static Homography3x3 FromRowMajor9(const std::array<double, 9>& m, bool isValid = true)
+		{
+			return FromRowMajor9(m.data(), isValid);
 		}
 
 		// Single-resample composition H_cur_to_key = H_prev_to_key * H_cur_to_prev (normalized by h[8]).

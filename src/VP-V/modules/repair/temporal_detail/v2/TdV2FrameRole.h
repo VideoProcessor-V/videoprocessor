@@ -1795,82 +1795,92 @@ namespace TdV2
 				const double varPeak = (cntPhase[peakPh] > 1) ? (ssPeak / static_cast<double>(cntPhase[peakPh] - 1)) : 0.0;
 				const double varOther = (otherCnt > 1) ? (ssOther / static_cast<double>(otherCnt - 1)) : 0.0;
 				const double se = std::sqrt(varPeak / static_cast<double>(cntPhase[peakPh]) + varOther / static_cast<double>(otherCnt));
-				const double z = (peakMean - otherMean) / (std::max)(se, quantFloor);
+				double z = (peakMean - otherMean) / (std::max)(se, quantFloor);
 
-				if (z >= kMinLockSeparationZ)
+				// Optional 2-tier peak support for asymmetric/nested long Mini-GOPs (P >= 6, e.g. 3+5 period-8 or 8+8 period-16):
+				// detect a statistically separated secondary peak phase strictly above remaining valley phases (>= halfway
+				// from valley mean to primary peak mean, so mild RefB elevation on standard P=4 pyramids is never promoted),
+				// and evaluate primary separation against the true valley set (L1: prevents secondary peak from penalizing P=8).
+				int secPh = -1;
+				if (P >= 6 && (bestPeriod == 0 || (P % bestPeriod) != 0))
 				{
-					// Optional 2-tier peak support for asymmetric/nested Mini-GOPs (e.g. 3+5 period-8 or 8+8 period-16):
-					// detect a statistically separated secondary peak phase strictly above remaining valley phases.
-					int secPh = -1;
-					if (P >= 4)
+					int candSec = -1;
+					double candSecMean = -1.0;
+					for (int ph = 0; ph < P; ++ph)
 					{
-						int candSec = -1;
-						double candSecMean = -1.0;
-						for (int ph = 0; ph < P; ++ph)
+						if (ph != peakPh && cntPhase[ph] >= 2)
 						{
-							if (ph != peakPh && cntPhase[ph] >= 2)
+							const double m = sumPhase[ph] / static_cast<double>(cntPhase[ph]);
+							if (m > candSecMean)
 							{
-								const double m = sumPhase[ph] / static_cast<double>(cntPhase[ph]);
-								if (m > candSecMean)
-								{
-									candSecMean = m;
-									candSec = ph;
-								}
+								candSecMean = m;
+								candSec = ph;
 							}
 						}
-						if (candSec >= 0)
+					}
+					if (candSec >= 0)
+					{
+						double valSum = 0.0;
+						int valCnt = 0;
+						double alignedValSum = 0.0;
+						int alignedValCnt = 0;
+						for (int ph = 0; ph < P; ++ph)
 						{
-							double valSum = 0.0;
-							int valCnt = 0;
-							double alignedValSum = 0.0;
-							int alignedValCnt = 0;
-							for (int ph = 0; ph < P; ++ph)
+							if (ph != peakPh && ph != candSec)
 							{
-								if (ph != peakPh && ph != candSec)
-								{
-									valSum += sumPhase[ph];
-									valCnt += cntPhase[ph];
-									alignedValSum += sumAligned[ph];
-									alignedValCnt += cntAligned[ph];
-								}
+								valSum += sumPhase[ph];
+								valCnt += cntPhase[ph];
+								alignedValSum += sumAligned[ph];
+								alignedValCnt += cntAligned[ph];
 							}
-							if (valCnt >= 2)
+						}
+						if (valCnt >= 2)
+						{
+							const double valMean = valSum / static_cast<double>(valCnt);
+							bool secAlignedOk = true;
+							if (enforceAlignedGate && cntAligned[candSec] >= 2 && alignedValCnt >= 2)
 							{
-								const double valMean = valSum / static_cast<double>(valCnt);
-								bool secAlignedOk = true;
-								if (enforceAlignedGate && cntAligned[candSec] >= 2 && alignedValCnt >= 2)
+								const double aSec = sumAligned[candSec] / static_cast<double>(cntAligned[candSec]);
+								const double aVal = alignedValSum / static_cast<double>(alignedValCnt);
+								secAlignedOk = (aSec > aVal + quantFloor);
+							}
+							if (secAlignedOk && candSecMean > valMean + quantFloor &&
+							    (candSecMean - valMean) >= 0.5 * (peakMean - valMean))
+							{
+								double ssSec = 0.0, ssVal = 0.0;
+								for (const auto& s : samples_)
 								{
-									const double aSec = sumAligned[candSec] / static_cast<double>(cntAligned[candSec]);
-									const double aVal = alignedValSum / static_cast<double>(alignedValCnt);
-									secAlignedOk = (aSec > aVal + quantFloor);
-								}
-								if (secAlignedOk && candSecMean > valMean + quantFloor)
-								{
-									double ssSec = 0.0, ssVal = 0.0;
-									for (const auto& s : samples_)
+									const int ph = static_cast<int>(s.uniqueIdx % static_cast<uint64_t>(P));
+									if (ph == candSec)
 									{
-										const int ph = static_cast<int>(s.uniqueIdx % static_cast<uint64_t>(P));
-										if (ph == candSec)
-										{
-											const double d = s.score - candSecMean;
-											ssSec += d * d;
-										}
-										else if (ph != peakPh)
-										{
-											const double d = s.score - valMean;
-											ssVal += d * d;
-										}
+										const double d = s.score - candSecMean;
+										ssSec += d * d;
 									}
-									const double varSec = (cntPhase[candSec] > 1) ? (ssSec / static_cast<double>(cntPhase[candSec] - 1)) : 0.0;
-									const double varVal = (valCnt > 1) ? (ssVal / static_cast<double>(valCnt - 1)) : 0.0;
-									const double seSec = std::sqrt(varSec / static_cast<double>(cntPhase[candSec]) + varVal / static_cast<double>(valCnt));
-									const double zSec = (candSecMean - valMean) / (std::max)(seSec, quantFloor);
-									if (zSec >= kMinLockSeparationZ)
-										secPh = candSec;
+									else if (ph != peakPh)
+									{
+										const double d = s.score - valMean;
+										ssVal += d * d;
+									}
+								}
+								const double varSec = (cntPhase[candSec] > 1) ? (ssSec / static_cast<double>(cntPhase[candSec] - 1)) : 0.0;
+								const double varVal = (valCnt > 1) ? (ssVal / static_cast<double>(valCnt - 1)) : 0.0;
+								const double seSec = std::sqrt(varSec / static_cast<double>(cntPhase[candSec]) + varVal / static_cast<double>(valCnt));
+								const double zSec = (candSecMean - valMean) / (std::max)(seSec, quantFloor);
+								if (zSec >= kMinLockSeparationZ)
+								{
+									secPh = candSec;
+									const double seVal = std::sqrt(varPeak / static_cast<double>(cntPhase[peakPh]) + varVal / static_cast<double>(valCnt));
+									const double zVsVal = (peakMean - valMean) / (std::max)(seVal, quantFloor);
+									if (zVsVal > z)
+										z = zVsVal;
 								}
 							}
 						}
 					}
+				}
+
+				if (z >= kMinLockSeparationZ)
+				{
 
 					// Prefer smallest fundamental period unless a longer period beats it by > 1 sigma.
 					if (bestPeriod == 0 || z > bestZ + 1.0)

@@ -1793,9 +1793,9 @@ namespace TdV2
 		const TdV2Plane* cleanCb = nullptr;           // Grain-free Cb (coded grid or delivered grid)
 		const TdV2Plane* cleanCr = nullptr;           // Grain-free Cr (coded grid or delivered grid)
 		const CellMotionField* lumaMotion = nullptr;  // Luma-grid Current -> Reference motion field
-		int frameSpan = 1;                            // Pass 4: positive frame distance |t_cur - t_ref| for per-frame speed normalization (>= 1)
 		bool isExactCopyOfCurrent = false;
 		Homography3x3 cameraHomography;               // Optional P7 3x3 camera homography (sited coded->luma->H->coded on Camera cells)
+		int frameSpan = 1;                            // Pass 4: signed/unsigned frame distance |t_cur - t_ref| for per-frame speed normalization (default 1)
 		bool hasCameraHomography = false;             // Pass 4: convenience enable mirror alongside cameraHomography.valid
 
 		bool HasCameraHomography() const
@@ -1818,6 +1818,12 @@ namespace TdV2
 		}
 
 		void SetCameraHomography(const float rowMajor[9], bool valid = true)
+		{
+			cameraHomography = Homography3x3::FromRowMajor9(rowMajor, valid);
+			hasCameraHomography = cameraHomography.valid;
+		}
+
+		void SetCameraHomography(const std::array<double, 9>& rowMajor, bool valid = true)
 		{
 			cameraHomography = Homography3x3::FromRowMajor9(rowMajor, valid);
 			hasCameraHomography = cameraHomography.valid;
@@ -3257,7 +3263,7 @@ namespace TdV2
 									if (!std::isfinite(ncc) || ncc < nccMin)
 										ok = false;
 								}
-								const double cLim = effKH * std::sqrt((std::max)(a2Stats.totalVar * cellStepScales[ci] * cellStepScales[ci], bQuantH));
+								const double cLim = effKH * std::sqrt((std::max)(a2Stats.totalVar * cellStepScales[ci] * cellStepScales[ci], bQuantH) * hGains.low);
 								if (std::fabs((sAL - sCL) * invN) > cLim)
 									ok = false;
 							}
@@ -3559,6 +3565,15 @@ namespace TdV2
 				std::vector<uint8_t> cellHasGrainPrior(numCells, 0u);
 				std::vector<double> cellOwnGrainVarArr(numCells, 0.0);
 				std::vector<uint8_t> cellActivityClass(numCells, 0u);
+				std::vector<double> cellCurMidE(numCells, 0.0);
+				std::vector<double> cellCurFineE(numCells, 0.0);
+				std::array<std::vector<double>, kMaxBlendRefs> cellRefMidE;
+				std::array<std::vector<double>, kMaxBlendRefs> cellRefFineE;
+				for (int k = 0; k < K; ++k)
+				{
+					cellRefMidE[k].assign(numCells, 0.0);
+					cellRefFineE[k].assign(numCells, 0.0);
+				}
 
 				// CHR-HIGH-3: ALWAYS populate cellRetainedGrain[cIdx] upfront (even when chromaReuseLumaWeights == true!)
 				// so Layer-4 TdGuardPort stays 100% active when reusing luma weights!
@@ -3673,10 +3688,12 @@ namespace TdV2
 					double cIvSeSq[kMaxBlendRefs] = {};
 					double cIvUpperCap[kMaxBlendRefs] = {};
 					double cIvClipped[kMaxBlendRefs] = {};
+					double ownCkk[kMaxBlendRefs] = {};
 					int activeIdx[kMaxBlendRefs] = {};
 					int activeK = 0;
 					int partner[kMaxBlendRefs] = { -1, -1, -1, -1 };
 					size_t sampleCount = 0;
+					size_t ownSampleCount = 0;
 				};
 				std::array<std::vector<ChromaCellBandMom>, 3> cellMom;
 				std::vector<double> a2eSamples[3][kA2eActivityClasses];
@@ -3711,13 +3728,15 @@ namespace TdV2
 							double cellGrainVar = cellRetainedGrain[cIdx];
 							const bool hasCellGrainPrior = (cellHasGrainPrior[cIdx] != 0u);
 
-							// Measure own-cell M+H energy for A2e activity classification (flat vs textured).
+							// Measure own-cell M+H energy (cur & valid refs) for A2e activity classification + Pass 4 H4 Parseval deficit.
 							{
 								const int cy0 = (std::max)(codedActive.y0, (cy * cellPx) / cSubY);
 								const int cy1 = (std::min)(codedActive.y1, ((cy + 1) * cellPx + cSubY - 1) / cSubY);
 								const int cx0 = (std::max)(codedActive.x0, (cx * cellPx) / cSubX);
 								const int cx1 = (std::min)(codedActive.x1, ((cx + 1) * cellPx + cSubX - 1) / cSubX);
 								double sM2 = 0.0, sH2 = 0.0;
+								double rM2Arr[kMaxBlendRefs] = {};
+								double rH2Arr[kMaxBlendRefs] = {};
 								size_t scnt = 0;
 								for (int y = cy0; y < cy1; ++y)
 								{
@@ -3725,14 +3744,34 @@ namespace TdV2
 									{
 										const double mv = curBands.M.at(x, y);
 										const double hv = curBands.H.at(x, y);
-										sM2 += mv * mv;
-										sH2 += hv * hv;
+										if (std::isfinite(mv)) sM2 += mv * mv;
+										if (std::isfinite(hv)) sH2 += hv * hv;
+										const size_t pIdxE = static_cast<size_t>(y) * cW + x;
+										for (int k = 0; k < K; ++k)
+										{
+											const WarpedChromaRef& wrE = refs[static_cast<size_t>(k)];
+											if (wrE.validPx[pIdxE] != 0u)
+											{
+												const ThreeBandPlanes& rB = isCb ? wrE.bandsCb : wrE.bandsCr;
+												const double rmv = rB.M.at(x, y);
+												const double rhv = rB.H.at(x, y);
+												if (std::isfinite(rmv)) rM2Arr[k] += rmv * rmv;
+												if (std::isfinite(rhv)) rH2Arr[k] += rhv * rhv;
+											}
+										}
 										++scnt;
 									}
 								}
 								const double invS = scnt > 0 ? (1.0 / static_cast<double>(scnt)) : 0.0;
-								const double cleanMH = (std::max)(0.0, sM2 * invS - cellGrainVar * gains.mid * in.psdShape.ForBand(1)) +
-								                       (std::max)(0.0, sH2 * invS - cellGrainVar * gains.fine * in.psdShape.ForBand(2));
+								cellCurMidE[cIdx] = sM2 * invS;
+								cellCurFineE[cIdx] = sH2 * invS;
+								for (int k = 0; k < K; ++k)
+								{
+									cellRefMidE[k][cIdx] = rM2Arr[k] * invS;
+									cellRefFineE[k][cIdx] = rH2Arr[k] * invS;
+								}
+								const double cleanMH = (std::max)(0.0, cellCurMidE[cIdx] - cellGrainVar * gains.mid * in.psdShape.ForBand(1)) +
+								                       (std::max)(0.0, cellCurFineE[cIdx] - cellGrainVar * gains.fine * in.psdShape.ForBand(2));
 								cellActivityClass[cIdx] = (cleanMH > activityTexFloorC) ? 1u : 0u;
 							}
 
@@ -3841,9 +3880,16 @@ namespace TdV2
 								if (ogCnt > 0)
 									cellOwnGrainVarArr[cIdx] = ogSumSq / static_cast<double>(ogCnt);
 							}
+							const double effGrainVar2a = cellGrainVar *
+								SmoothstepC1(2.0 * baseQuantVarC, 4.0 * baseQuantVarC, cellOwnGrainVarArr[cIdx] + cellGrainVar);
 
-							for (int b = 0; b < 3; ++b)
+							bool refBlurrierM2a[kMaxBlendRefs] = {};
+							double ownCM2a[kMaxBlendRefs][kMaxBlendRefs] = {};
+							bool hasOwnCM2a = false;
+							constexpr int kBandOrderCh2a[3] = { 1, 2, 0 };
+							for (int bOrd = 0; bOrd < 3; ++bOrd)
 							{
+								const int b = kBandOrderCh2a[bOrd];
 								if (cfg_.realTimeLmOnly && b == 2)
 									continue;
 								// CHR-HIGH-1: Band-dependent spatial pooling matching GPU chroma & luma (5x5 L, 3x3 M, 3x3/1x1 H)!
@@ -3868,7 +3914,7 @@ namespace TdV2
 									continue;
 
 								MomentAccumulatorFp32 acc(activeK);
-								double ownSumSq[kMaxBlendRefs] = {};
+								double ownSumProd[kMaxBlendRefs][kMaxBlendRefs] = {};
 								size_t ownSampleCount = 0;
 
 								for (int y = py0; y < py1; ++y)
@@ -3933,7 +3979,8 @@ namespace TdV2
 											{
 												++ownSampleCount;
 												for (int ai = 0; ai < activeK; ++ai)
-													ownSumSq[ai] += static_cast<double>(diffs[ai]) * static_cast<double>(diffs[ai]);
+													for (int aj = ai; aj < activeK; ++aj)
+														ownSumProd[ai][aj] += static_cast<double>(diffs[ai]) * static_cast<double>(diffs[aj]);
 											}
 										}
 									}
@@ -3944,6 +3991,7 @@ namespace TdV2
 
 								ChromaCellBandMom& cm = cellMom[b][cIdx];
 								cm.sampleCount = acc.sampleCount;
+								cm.ownSampleCount = ownSampleCount;
 								cm.activeK = activeK;
 								for (int ai = 0; ai < activeK; ++ai)
 									cm.activeIdx[ai] = activeIdx[ai];
@@ -3952,9 +4000,26 @@ namespace TdV2
 								for (int ai = 0; ai < activeK; ++ai)
 								{
 									const double ownDiag = (ownSampleCount > 0)
-										? (ownSumSq[ai] / static_cast<double>(ownSampleCount))
+										? (ownSumProd[ai][ai] / static_cast<double>(ownSampleCount))
 										: cm.C[ai][ai];
+									cm.ownCkk[ai] = ownDiag;
 									cellDiagC[b][activeIdx[ai]][cIdx] = (std::min)(ownDiag, cm.C[ai][ai]);
+								}
+								if (b == 1 && ownSampleCount > 0)
+								{
+									const double invOwnM = 1.0 / static_cast<double>(ownSampleCount);
+									for (int ai = 0; ai < activeK; ++ai)
+									{
+										for (int aj = ai; aj < activeK; ++aj)
+										{
+											const double ov = ownSumProd[ai][aj] * invOwnM;
+											const int ki = activeIdx[ai];
+											const int kj = activeIdx[aj];
+											ownCM2a[ki][kj] = (ai == aj && ov < 0.0) ? 0.0 : ov;
+											ownCM2a[kj][ki] = ownCM2a[ki][kj];
+										}
+									}
+									hasOwnCM2a = true;
 								}
 
 								const double collinearFloorC = 0.01 * baseQuantVarC * bandTransfer[b];
@@ -3983,13 +4048,88 @@ namespace TdV2
 									cm.partner[ai] = partner;
 									if (partner >= 0)
 									{
-										const double gTerm = (std::max)(0.0, cellGrainVar) * bandTransfer[b] * (std::max)(0.0, psdScale);
+										const double gTerm = (std::max)(0.0, effGrainVar2a) * bandTransfer[b] * (std::max)(0.0, psdScale);
 										const double rawIv = cm.C[ai][partner] - gTerm;
-										cm.cIvRaw[ai] = std::isfinite(rawIv) ? rawIv : 0.0;
-										cm.cIvUpperCap[ai] = (std::max)(0.0, (std::min)(cm.C[ai][ai], cm.C[partner][partner]));
+										double betaBiPred = ComputeBiPredIndicator(
+											cm.C[ai][ai], cm.C[partner][partner], cm.C[ai][partner], nEff,
+											baseQuantVarC * bandTransfer[b]);
+										if (betaBiPred > 0.0 && hasOwnCM2a)
+										{
+											const int kp = activeIdx[partner];
+											const double midAlignFloorC = 2.0 * baseQuantVarC * bandTransfer[1];
+											betaBiPred *= ComputeBiPredRefAlignGate(
+												cellRefMidE[k][cIdx], cellRefMidE[kp][cIdx],
+												ownCM2a[k][k], ownCM2a[kp][kp], ownCM2a[k][kp], midAlignFloorC);
+										}
+										double effRawC = rawIv;
+										double effUpperCap = (std::max)(0.0, (std::min)(cm.C[ai][ai], cm.C[partner][partner]));
+										const double csValC = cellStepScales[cIdx];
+										const double effBlurNoiseC = (std::max)(2.0 * baseQuantVarC, a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0);
+										const double qMarginC = effBlurNoiseC * bandTransfer[b] * csValC * csValC;
+										double cleanCurEC = 0.0;
+										double cleanRefEC = 0.0;
+										bool blurrierC = refBlurrierM2a[k];
+										if (b == 1)
+										{
+											cleanCurEC = (std::max)(0.0, cellCurMidE[cIdx] - gTerm);
+											cleanRefEC = (std::max)(0.0, cellRefMidE[k][cIdx] - gTerm);
+											const double gTermHC = (std::max)(0.0, effGrainVar2a) * bandTransfer[2] * (std::max)(0.0, in.psdShape.ForBand(2));
+											const bool hAlsoAttenC = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermHC) < (std::max)(0.0, cellCurFineE[cIdx] - gTermHC));
+											const double nEffOwnC = EffectiveSamplesForBand(
+												1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+											blurrierC = hAlsoAttenC && IsRefSpatiallyBlurrier(
+												cellCurMidE[cIdx], cellRefMidE[k][cIdx], cm.ownCkk[ai], gTerm, qMarginC, nEffOwnC);
+											if (blurrierC)
+												refBlurrierM2a[k] = true;
+										}
+										else if (b == 2)
+										{
+											cleanCurEC = (std::max)(0.0, cellCurFineE[cIdx] - gTerm);
+											cleanRefEC = (std::max)(0.0, cellRefFineE[k][cIdx] - gTerm);
+											if (!blurrierC && betaBiPred > 0.0)
+											{
+												const double nEffOwnC = EffectiveSamplesForBand(
+													2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+												blurrierC = IsRefSpatiallyBlurrier(
+													cellCurFineE[cIdx], cellRefFineE[k][cIdx], cm.ownCkk[ai], gTerm, qMarginC, nEffOwnC);
+											}
+										}
+										if (betaBiPred > 0.0)
+										{
+											const double uPerpClean = EstimateOrthogonalBiPredResidual(
+												cm.C[ai][ai], cm.C[partner][partner], cm.C[ai][partner],
+												effGrainVar2a, bandTransfer[b], psdScale, 0.0);
+											double cBiPred = uPerpClean;
+											double cSelfCap = (std::max)(0.0, cm.C[ai][ai]);
+											if (b >= 1)
+											{
+												const double curBandE = (b == 1) ? cellCurMidE[cIdx] : cellCurFineE[cIdx];
+												const double refBandE = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
+												if (cleanRefEC >= cleanCurEC)
+												{
+													const double deltaE = EstimateEnergyDeficitC(refBandE, curBandE, effGrainVar2a, bandTransfer[b], psdScale);
+													cBiPred = (uPerpClean > deltaE) ? uPerpClean : deltaE;
+												}
+												else if (blurrierC)
+												{
+													cBiPred = 0.0;
+													cSelfCap = 0.0;
+												}
+											}
+											if (cBiPred > cSelfCap)
+												cBiPred = cSelfCap;
+											effRawC = (1.0 - betaBiPred) * rawIv + betaBiPred * cBiPred;
+											effUpperCap = (1.0 - betaBiPred) * effUpperCap + betaBiPred * cSelfCap;
+										}
+										if (blurrierC)
+										{
+											effRawC = 0.0;
+											effUpperCap = 0.0;
+										}
+										cm.cIvRaw[ai] = std::isfinite(effRawC) ? effRawC : 0.0;
+										cm.cIvUpperCap[ai] = effUpperCap;
 										cm.cIvSeSq[ai] = SamplingVarianceOfCrossMoment(cm.C[ai][ai], cm.C[partner][partner], cm.C[ai][partner], nEff);
-										cm.cIvClipped[ai] = EstimateC_A1(cm.C[ai][partner], cm.C[ai][ai], cm.C[partner][partner],
-										                                 cellGrainVar, bandTransfer[b], 1.0, psdScale);
+										cm.cIvClipped[ai] = (cm.cIvRaw[ai] <= 0.0) ? 0.0 : (cm.cIvRaw[ai] < effUpperCap ? cm.cIvRaw[ai] : effUpperCap);
 										if (!contributed && !refs[static_cast<size_t>(k)].isExactCopy && !isFocusVetoedBand(cIdx, b))
 										{
 											const double mGate = (b == 0)
@@ -4083,6 +4223,32 @@ namespace TdV2
 						const double cellStepScaleVal = cellStepScales[cIdx];
 						const double cellStepScaleSq = cellStepScaleVal * cellStepScaleVal;
 						const int actClass = static_cast<int>(cellActivityClass[cIdx]);
+						const double effGrainVar2b = cellGrainVar *
+							SmoothstepC1(2.0 * baseQuantVarC, 4.0 * baseQuantVarC, cellOwnGrainVar + cellGrainVar);
+						bool refBlurrierM[kMaxBlendRefs] = {};
+						const double effBlurNoiseC2b = (std::max)(2.0 * baseQuantVarC, a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0);
+						{
+							const ChromaCellBandMom& cmM = cellMom[1][cIdx];
+							if (cmM.sampleCount > 0 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
+							{
+								const double gTermM = effGrainVar2b * bandTransfer[1] * in.psdShape.ForBand(1);
+								const double gTermH = effGrainVar2b * bandTransfer[2] * in.psdShape.ForBand(2);
+								const double qMarginM = effBlurNoiseC2b * bandTransfer[1] * cellStepScaleSq;
+								const double nEffOwnM = EffectiveSamplesForBand(
+									1, static_cast<double>(cmM.ownSampleCount > 0 ? cmM.ownSampleCount : cmM.sampleCount));
+								const double curCleanHC2b = (std::max)(0.0, cellCurFineE[cIdx] - gTermH);
+								for (int ai = 0; ai < cmM.activeK; ++ai)
+								{
+									const int k = cmM.activeIdx[ai];
+									if (!refs[static_cast<size_t>(k)].isExactCopy && refs[static_cast<size_t>(k)].motionGate.gateMH[cIdx] > 0.0)
+									{
+										const bool hAlsoAtten = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermH) < curCleanHC2b);
+										refBlurrierM[k] = hAlsoAtten && IsRefSpatiallyBlurrier(
+											cellCurMidE[cIdx], cellRefMidE[k][cIdx], cmM.ownCkk[ai], gTermM, qMarginM, nEffOwnM);
+									}
+								}
+							}
+						}
 
 						for (int b = 0; b < 3; ++b)
 						{
@@ -4092,18 +4258,23 @@ namespace TdV2
 							if (cm.sampleCount == 0 || cm.activeK == 0)
 								continue;
 
+							const double psdScale = in.psdShape.ForBand(b);
 							const bool useA2ePrior = cfg_.enableA2eEmpiricalPrior && !in.transformIdentified8x8 &&
 							                         !in.hasStepPrior && effA2e.valid;
-							const double psdScale = in.psdShape.ForBand(b);
 							double cVec[kMaxBlendRefs] = {};
 							for (int ai = 0; ai < cm.activeK; ++ai)
 							{
 								const int k = cm.activeIdx[ai];
 								const int partner = cm.partner[ai];
-								double rawA2 = 0.0;
+								const double a2Step = EstimateC_A2(a2Stats, refs[static_cast<size_t>(k)].isExactCopy) * cellStepScaleSq * bandTransfer[b];
+								double rawA2 = a2Step;
 								if (useA2ePrior)
 								{
-									if (!refs[static_cast<size_t>(k)].isExactCopy)
+									if (refs[static_cast<size_t>(k)].isExactCopy)
+									{
+										rawA2 = 0.0;
+									}
+									else
 									{
 										const double priorU = effA2e.ForBandClass(b, actClass);
 										const double upperEnv = (partner >= 0)
@@ -4112,9 +4283,32 @@ namespace TdV2
 										rawA2 = upperEnv * cellStepScaleSq;
 									}
 								}
-								else
+								else if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.enableA2eEmpiricalPrior &&
+								         !in.transformIdentified8x8 && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
+								         ((cfg_.realTimeLmOnly && b == 1) || (b == 2 && partner >= 0)))
 								{
-									rawA2 = EstimateC_A2(a2Stats, refs[static_cast<size_t>(k)].isExactCopy) * cellStepScaleSq * bandTransfer[b];
+									if (cfg_.realTimeLmOnly && b == 1)
+									{
+										const double deltaE = EstimateEnergyDeficitC(cellRefMidE[k][cIdx], cellCurMidE[cIdx], effGrainVar2b, bandTransfer[1], psdScale);
+										if (deltaE > rawA2)
+											rawA2 = deltaE;
+									}
+									else
+									{
+										const double gTermH = (std::max)(0.0, effGrainVar2b) * bandTransfer[2] * (std::max)(0.0, psdScale);
+										const double cleanCurH = (std::max)(0.0, cellCurFineE[cIdx] - gTermH);
+										const double cleanRefH = (std::max)(0.0, cellRefFineE[k][cIdx] - gTermH);
+										const double qMarginH = effBlurNoiseC2b * bandTransfer[2] * cellStepScaleSq;
+										const double diffCleanH = cleanRefH - cleanCurH;
+										if (diffCleanH > qMarginH && cleanRefH > kEngineNumFloor)
+										{
+											const double dropGate = SmoothstepC1(0.25, 0.50, diffCleanH / cleanRefH);
+											const double snrGate = SmoothstepC1(qMarginH, 2.0 * qMarginH, diffCleanH);
+											const double deltaE = EstimateEnergyDeficitC(cellRefFineE[k][cIdx], cellCurFineE[cIdx], effGrainVar2b, bandTransfer[2], psdScale) * dropGate * snrGate;
+											if (deltaE > rawA2)
+												rawA2 = deltaE;
+										}
+									}
 								}
 								const double cA2 = (std::min)(rawA2, cm.C[ai][ai]);
 								double cA1 = cA2;
@@ -4147,17 +4341,19 @@ namespace TdV2
 											if (mxKJ > kEngineNumFloor && (cm.C[ai][ai] + cm.C[j][j] - 2.0 * cm.C[ai][j]) <= (collinearFloorB + 1e-6 * mxKJ))
 												continue;
 											const double cap = EstimateC_A1(cm.C[ai][j], cm.C[ai][ai], cm.C[j][j],
-											                                cellGrainVar, bandTransfer[b], 1.0, psdScale);
+											                                effGrainVar2b, bandTransfer[b], 1.0, psdScale);
 											if (cap < cA1)
 												cA1 = cap;
 										}
 									}
-									if (!splitActive && cellGrainVar > kEngineNumFloor)
+									if (!splitActive && effGrainVar2b > kEngineNumFloor)
 									{
-										const double excess = cm.C[ai][ai] - 2.0 * cellGrainVar * bandTransfer[b] * psdScale;
+										const double excess = cm.C[ai][ai] - 2.0 * effGrainVar2b * bandTransfer[b] * psdScale;
 										cA1 = (std::min)(cA1, excess > 0.0 ? excess : 0.0);
 									}
 								}
+								if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierM[k])
+									cA1 = 0.0;
 								cVec[ai] = SelectBlindC(cfg_.estimator, cA1, cA2);
 								if (refs[static_cast<size_t>(k)].isExactCopy)
 									cVec[ai] = 0.0;
@@ -4201,9 +4397,10 @@ namespace TdV2
 						}
 
 						// Layer 2/3 coarse-to-fine leaked-grain transfer budget (1:1 parity with TdV2ReferenceEngine.h):
+						// Skipped when realTimeLmOnly == true because W_H == 0 preserves 100% of fine-band grain algebraically.
 						const bool minorSplitLeak = splitActive && (cellOwnGrainVar > cellGrainVar);
 						const bool rawUnsplitGrain = !splitActive;
-						if (!reuseLumaW && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
+						if (!cfg_.realTimeLmOnly && !reuseLumaW && cfg_.estimator != VarianceEstimator::A2_RoundingCells &&
 						    cellGrainVar > kEngineNumFloor && (minorSplitLeak || rawUnsplitGrain))
 						{
 							double alphaLeak = 1.0;
