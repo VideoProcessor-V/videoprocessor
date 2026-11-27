@@ -607,6 +607,7 @@ public:
         }
         windowSet_ = true;
         window_ = w;
+        stalledAcrossBump_ = false;
     }
     QueueWindow Window() const
     {
@@ -621,6 +622,7 @@ public:
             presented_ = seq;
         presentKnown_ = true;
         presentNoted_ = true;
+        stalledAcrossBump_ = false;
     }
     // POD1-H3: clear monotonic presented tracking across sequence restarts / discontinuities / Clear().
     void ResetPresented()
@@ -629,6 +631,7 @@ public:
         presented_ = 0;
         presentKnown_ = false;
         presentNoted_ = false;
+        stalledAcrossBump_ = false;
     }
     // A DROPPED frame (never rendered): its spots are released, every other frame is untouched (design s2.5).
     void Discard(uint64_t seq)
@@ -686,6 +689,7 @@ public:
         haveReleased_ = false;          // the numbering may restart after a discontinuity: nothing older is refused
         releasedThrough_ = 0;
         numberingMayRestart_ = true;    // the next seal may go back without releasing this epoch's fills
+        stalledAcrossBump_ = stalledAcrossBump_ || (windowSet_ && haveSealed_ && IsPresentsStalledLocked());   // audit MUST 4: keep PresentsStalled until next seal/window/present
         presented_ = 0;                 // POD1-H3: sequence numbering may restart; drop stale monotonic presented_
         presentKnown_ = false;
         presentNoted_ = false;
@@ -1274,6 +1278,7 @@ public:
                 presentNoted_ = false;
             }
             numberingMayRestart_ = false;   // after a BumpEpoch the older epoch's spots go below; this epoch's fills stay
+            stalledAcrossBump_ = false;
             haveSealed_ = true;
             lastSeal_ = seq;
             ++seals_;
@@ -1325,6 +1330,7 @@ public:
             presented_ = 0;   // POD1-H3: reset presented tracking on Clear()
             presentKnown_ = false;
             presentNoted_ = false;
+            stalledAcrossBump_ = false;
         }
         drop.clear();
     }
@@ -1617,6 +1623,12 @@ private:
     }
     void Served(ProductId id) { lastCause_.erase(id); }
 
+    bool IsPresentsStalledLocked() const
+    {
+        return presentKnown_ && lastSeal_ > presented_
+            && lastSeal_ - presented_ > uint64_t(window_.history) + uint64_t(window_.renderAhead) + 1u + uint64_t(ahead_);
+    }
+
     bool CheckAheadAdmittedLocked(ProductId id, uint64_t seq, const VariantKey& v, AcquireCause& causeOut) const
     {
         causeOut = AcquireCause::None;
@@ -1635,8 +1647,7 @@ private:
                 return false;
             }
         }
-        if (windowSet_ && presentKnown_ && haveSealed_ && seq > lastSeal_ && lastSeal_ > presented_
-            && lastSeal_ - presented_ > uint64_t(window_.history) + uint64_t(window_.renderAhead) + 1u + uint64_t(ahead_)) {
+        if (windowSet_ && haveSealed_ && seq > lastSeal_ && (stalledAcrossBump_ || IsPresentsStalledLocked())) {
             causeOut = AcquireCause::PresentsStalled;
             return false;
         }
@@ -1748,6 +1759,7 @@ private:
     bool haveSealed_ = false;
     uint64_t lastSeal_ = 0;
     bool numberingMayRestart_ = false;   // a BumpEpoch since the last seal (the released numbering was reset)
+    bool stalledAcrossBump_ = false;     // audit MUST 4: PresentsStalled latched across BumpEpoch until next seal/window/present
 };
 
 }  // namespace VpSkeleton
