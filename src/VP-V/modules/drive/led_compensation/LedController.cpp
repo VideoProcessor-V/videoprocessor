@@ -534,9 +534,15 @@ namespace LedDrive
 		protection = 0.0;
 		area = 0.0;
 		previousApl = -1.0;
+		lastPanDamping = 1.0;
 		fadeDirection = 0;
 		ramping = false;
 		cutLeadSent = false;
+	}
+
+	double CompensateController::LastPanDamping() const
+	{
+		return lastPanDamping;
 	}
 
 	ControllerOutput CompensateController::Tick(const FrameStats& stats, double elapsedMs, const Lookahead* ahead,
@@ -666,6 +672,25 @@ namespace LedDrive
 			}
 		}
 
+		// W4-6.9 (T2#6): P7 camera pan-energy damping during sustained fast pans (panNorm > 0.005 = 0.5% width/frame).
+		// Strictly bypassed for bright cuts, pre-lifts, and upward highlight-ceiling safety (exceeds || highlightFloor > level).
+		double panDamp = 1.0;
+		if (stats.panValid && std::isfinite(stats.panSpeedPxPerFrame) && stats.panSpeedPxPerFrame > 0.0f)
+		{
+			const double width = stats.panFrameWidth > 0 ? static_cast<double>(stats.panFrameWidth) : 1920.0;
+			const double panNorm = static_cast<double>(stats.panSpeedPxPerFrame) / std::max(width, 1.0);
+			constexpr double kPanThreshold = 0.005;   // 0.5% picture width per frame (10 px @ 1080p, 20 px @ 4K)
+			if (panNorm > kPanThreshold)
+			{
+				const double excess = (panNorm - kPanThreshold) / kPanThreshold;
+				panDamp = 1.0 / (1.0 + 4.0 * excess);
+			}
+		}
+		const bool highlightSafetyNeedsRise = exceeds || (highlightFloor > level);
+		const double panDampUp = highlightSafetyNeedsRise ? 1.0 : panDamp;
+		const double panDampDown = panDamp;
+		lastPanDamping = panDamp;
+
 		// Rate law (7c-1): proportional to the distance, between rate_min and
 		// rate_max (rate_gain 0 = the fixed rate_up / rate_down).
 		const double distance = std::abs(target - level);
@@ -752,7 +777,16 @@ namespace LedDrive
 			// ratio is 0 so level still ramps down at maxDown instead of stalling forever.
 			const double ratio = previousApl > 16.0 ?
 				std::max(0.0, std::min((stats.apl - 16.0) / (previousApl - 16.0), 1.0)) : 0.0;
-			level = std::max(static_cast<double>(target), level - std::min(maxDown, level * (1.0 - ratio)));
+			double step = std::min(maxDown, level * (1.0 - ratio));
+			if (stats.fadeKeep >= 0.0f && std::isfinite(stats.fadeKeep))
+			{
+				// W4-6.9 (T2#6): continuous U7 fadeKeep in [0, 1] modulates fade-follow smoothly
+				// (0.0 = steep fade -> 1.0x follow; 1.0 = gentle fade -> 0.5x damped follow, never stalling).
+				// Legacy behavior preserved identically when stats.fadeKeep < 0.
+				const double keep = std::max(0.0, std::min(static_cast<double>(stats.fadeKeep), 1.0));
+				step *= (1.0 - 0.5 * keep);
+			}
+			level = std::max(static_cast<double>(target), level - step);
 		}
 		else
 		{
@@ -761,8 +795,8 @@ namespace LedDrive
 			if (std::abs(target - level) > config.deadband) ramping = true;
 			if (ramping)
 			{
-				if (target > level) level = std::min(static_cast<double>(target), level + maxUp);
-				else level = std::max(static_cast<double>(target), level - maxDown);
+				if (target > level) level = std::min(static_cast<double>(target), level + maxUp * panDampUp);
+				else level = std::max(static_cast<double>(target), level - maxDown * panDampDown);
 				ramping = level != target;
 			}
 		}

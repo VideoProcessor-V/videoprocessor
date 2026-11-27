@@ -5,9 +5,11 @@
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 // Lookahead statistics for mode: compensate (docs/VP-led-drive-answers-2.md
@@ -29,6 +31,18 @@ namespace LedDrive
 	// The identity transfer (output = input), used until the renderer has
 	// built a real one.
 	RawTransfer IdentityRawTransfer();
+
+	// W4-6.9 (T2#6): lightweight P11 block-mean view for fast CPU lookahead without raw pixel walks.
+	struct P11BlockStats
+	{
+		const float* blockMeanY = nullptr;     // required: gridW * gridH mean luma in 10-bit codes (RegionEvidence S0.x)
+		const float* blockMaxY = nullptr;      // optional: gridW * gridH max luma in 10-bit codes (S0.z)
+		const float* blockCoverage = nullptr;  // optional: gridW * gridH picture coverage [0, 1] (S4.x; null = 1.0)
+		int gridW = 0, gridH = 0;
+		int blockSize = 16;
+		int frameW = 0, frameH = 0;
+		bool fullRange = false;
+	};
 
 	// What the look-ahead needs from the drive (LED module re-cut, migration-m2-plan.md "LED module
 	// boundaries"): LedDriveModule (drive.led_compensation) implements it, so drive.led_measure no
@@ -52,6 +66,9 @@ namespace LedDrive
 		// FIX-LED-CUT-U7: the scene-cut reader the walk's StatsBuilder uses (empty = the builder's default get-or-compute reader). Tests
 		// inject one per module; the walk applies it before every Build.
 		virtual SceneCutFn SceneReader() const { return SceneCutFn(); }
+		// W4-6.9 (T2#6): optional P11 block-stats and P7 pan-speed readers (default false in LedLookahead.cpp).
+		virtual bool ReadP11Blocks(uint64_t sourceSequence, P11BlockStats& out, std::vector<float>& scratchMean, std::vector<float>& scratchMax, std::vector<float>& scratchCov) const;
+		virtual bool ReadPanSpeed(uint64_t sourceSequence, float& panSpeedPxPerFrame, int& frameWidth) const;
 	};
 
 	// Whether the luma reader returns full-range codes for this source (8-bit
@@ -125,6 +142,10 @@ namespace LedDrive
 		const std::vector<float>& transfer, RawMeasurement& out, int range = -1,
 		const RawMeasureOptions* options = nullptr);
 
+	// W4-6.9 (T2#6): fast P11/P12 lookahead measurement directly from P11 block means + boosted transfer LUT.
+	// Returns false (setting optional fallbackReason visibly) when P11 is absent/invalid, masks are active, or full-coverage peak is required.
+	bool MeasureFromP11Blocks(const P11BlockStats& p11, const QueuedFrameStatistics::PictureRect& rect, const std::vector<float>& transfer, RawMeasurement& out, int range = -1, const RawMeasureOptions* options = nullptr, std::string* fallbackReason = nullptr);
+
 	// Subscribes the module to the renderer's queued-frame walk. Each frame is
 	// measured once, the first time the walk sees it, in source order, so the
 	// raw cut and fade detection see every frame exactly once.
@@ -147,6 +168,9 @@ namespace LedDrive
 		// usually stays in place, and the exact measurement of each frame
 		// corrects the prediction once it is rendered.
 		void SetPictureGeometry(double screenWidth, double screenHeight, const PixelRect* masks, int count);
+		unsigned long long P11LookaheadHits() const;
+		unsigned long long P11LookaheadFallbacks() const;
+		std::string LastP11LookaheadFallback() const;
 
 	private:
 		IPredictionSink& module;
@@ -168,7 +192,11 @@ namespace LedDrive
 		std::shared_ptr<const RawTransfer> transfer;
 		std::vector<float> boosted;
 		double boostedExponent = 0.0;   // the boost the table was built with
-		std::mutex geometryMutex;
+		mutable std::mutex geometryMutex;
 		RawMeasureOptions geometry;     // under geometryMutex
+		std::string lastP11LookaheadFallback;   // under geometryMutex
+		std::atomic<unsigned long long> p11LookaheadHits;
+		std::atomic<unsigned long long> p11LookaheadFallbacks;
+		std::vector<float> p11MeanScratch, p11MaxScratch, p11CovScratch;
 	};
 }
