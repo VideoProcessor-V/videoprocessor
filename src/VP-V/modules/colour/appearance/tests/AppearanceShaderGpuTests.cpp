@@ -1794,16 +1794,16 @@ if (g.y == 0 && g.x < ap_px_count) {
 								(std::wstring(L"Rebuilt LUT mismatch after mutating ") + axisName).c_str());
 				};
 
-				checkAxisMutation(L"screenWhiteNits", [](AppearanceStage::Inputs& x) { x.screenWhiteNits = 180.0; }, true);
+				checkAxisMutation(L"huntScale", [](AppearanceStage::Inputs& x) {
+					x.trimApplied = true; x.trimTargetNits = 100.0; x.trimSaturationGain = 1.60;
+				}, true);
+				checkAxisMutation(L"screenWhiteNits", [](AppearanceStage::Inputs& x) { x.trimApplied = false; x.screenWhiteNits = 180.0; }, true);
 				checkAxisMutation(L"referenceWhiteNits", [](AppearanceStage::Inputs& x) { x.sdrTargetNits = 203.0; }, true);
 				checkAxisMutation(L"room surround/veil", [](AppearanceStage::Inputs& x) {
 					x.room.room = RoomLight::Room::Auto; x.room.reflectNitsPerLux = 0.01; x.room.maxBlackNits = 0.8;
 					x.recordAvailable = true; x.record.valid = true; x.record.smoothedLux = 80.0; x.atCut = true;
 				}, false);
 				checkAxisMutation(L"strength", [](AppearanceStage::Inputs& x) { x.strength = 0.65; }, false);
-				checkAxisMutation(L"huntScale", [](AppearanceStage::Inputs& x) {
-					x.trimApplied = true; x.trimTargetNits = 203.0; x.trimSaturationGain = 1.60;
-				}, true);
 				checkAxisMutation(L"toeKnee", [](AppearanceStage::Inputs& x) { x.toeKnee = 0.30; }, false);
 				checkAxisMutation(L"outputGamma", [](AppearanceStage::Inputs& x) { x.outputGamma = 2.2; }, true);
 				checkAxisMutation(L"transferKind+Param (BT.1886)", [](AppearanceStage::Inputs& x) { x.transferKind = 1; x.transferParam = 0.04; }, true);

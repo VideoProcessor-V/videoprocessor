@@ -2394,8 +2394,8 @@ namespace TextureRestoreTestsNs
 			p11Fill.frameScoped = true;
 			p11Fill.fill = [sharpS2Ptr, sharpS4Ptr, s2Ptr, s4Ptr, p11W, p11H](
 				const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
-				pl_tex r2 = (req.seq == 701u) ? sharpS2Ptr : s2Ptr;
-				pl_tex r4 = (req.seq == 701u) ? sharpS4Ptr : s4Ptr;
+				pl_tex r2 = (req.seq % 2u == 1u) ? sharpS2Ptr : s2Ptr;
+				pl_tex r4 = (req.seq % 2u == 1u) ? sharpS4Ptr : s4Ptr;
 				out.gpu.resource = const_cast<void*>(static_cast<const void*>(r2));
 				out.gpu.view = const_cast<void*>(static_cast<const void*>(r4));
 				out.gpu.width = static_cast<uint32_t>(p11W);
@@ -2474,7 +2474,7 @@ namespace TextureRestoreTestsNs
 			{
 				ModGuard modUp(gpu);
 				pl_frame out1{}, out2{};
-				TextureRestore::Params p1 = frameNoCut(701u), p2 = frameNoCut(702u);
+				TextureRestore::Params p1 = frameNoCut(711u), p2 = frameNoCut(712u);
 				p1.memo = p2.memo = &memo;
 				Assert::IsTrue(modUp.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), p1, out1, /*upstreamModified=*/false),
 					Wide(modUp.mod.LastError()).c_str());
@@ -2499,7 +2499,7 @@ namespace TextureRestoreTestsNs
 			// 3. Cropped active-picture border (letterbox top=16, bottom=H-16 normalised): declines full-frame P11 visibly and holds neutral unit gain!
 			{
 				ModGuard modCrop(gpu);
-				TextureRestore::Params p1 = frameNoCut(701u), p2 = frameNoCut(702u);
+				TextureRestore::Params p1 = frameNoCut(721u), p2 = frameNoCut(722u);
 				p1.picture = cropRect;
 				p2.picture = cropRect;
 				p1.memo = p2.memo = &memo;
