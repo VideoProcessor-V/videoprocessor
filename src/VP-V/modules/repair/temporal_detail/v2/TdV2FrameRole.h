@@ -1456,6 +1456,18 @@ namespace TdV2
 		return std::isfinite(outInnovationRatio);
 	}
 
+	// Pass 4 Fix 3: Normalize clean innovation ratio by its sliding-window median to eliminate tanh saturation
+	// on moving/grainy real footage (centered bijection: ratio == median -> 0.5, 2x median -> 0.88, 0.5x -> 0.27).
+	// When no sliding-window median is supplied (windowMedian <= 0), falls back to single-frame 3-sigma scale.
+	inline double NormalizeInnovationCue(double innovationRatio, double windowMedian = 0.0)
+	{
+		if (!std::isfinite(innovationRatio) || innovationRatio <= 0.0)
+			return 0.0;
+		if (std::isfinite(windowMedian) && windowMedian > kRoleNumFloor)
+			return RampMath::Clamp01(0.5 + 0.5 * std::tanh((innovationRatio / windowMedian) - 1.0));
+		return RampMath::Clamp01(std::tanh(innovationRatio / kBlockingRatioSigma));
+	}
+
 	// Combines whichever Pass 3B forensic cues are enabled and valid via exact equal-weight (1/N) average into [0, 1].
 	inline ForensicFrameSignals ComputeForensicFrameSignals(
 		const ForensicPeakV2Config& cfg,
@@ -1474,7 +1486,8 @@ namespace TdV2
 		const uint8_t* trustedCellMask = nullptr,
 		int grainCellPx = 0,
 		size_t cellGrainVarCount = 0,
-		StandInRegistry* standIns = nullptr)
+		StandInRegistry* standIns = nullptr,
+		double innovationWindowMedian = 0.0)
 	{
 		ForensicFrameSignals sig;
 		double scoreSum = 0.0;
@@ -1512,8 +1525,7 @@ namespace TdV2
 				sig.innovationCells, activeRect, trustedCellMask);
 			if (sig.hasInnovation)
 			{
-				// Map innovation SNR into [0, 1] using derived 3-sigma scale (kBlockingRatioSigma = 3.0).
-				scoreSum += RampMath::Clamp01(std::tanh((std::max)(0.0, sig.innovationResetRatio) / kBlockingRatioSigma));
+				scoreSum += NormalizeInnovationCue(sig.innovationResetRatio, innovationWindowMedian);
 				++cueCount;
 			}
 			if (sig.hasBidirAsymmetry)
@@ -1532,13 +1544,14 @@ namespace TdV2
 		return sig;
 	}
 
-	// Nested Mini-GOP (4 / 8 / 16 unique frames) phase-folded rhythm lock + U7 post-cut I-frame seeding,
-	// fully wired to the mandatory s3.5 cut / fade / flash / resync / pulldown-repeat contract.
+	// Pass 3B + Pass 4 Fix 3: General Mini-GOP ({2, 3, 4, 5, 6, 8, 12, 16} unique frames) phase-folded rhythm lock
+	// with 2-tier peak support (primary + secondary peak phase for asymmetric e.g. 3+5 GOPs),
+	// AlignedSharpness precision gating, U7 post-cut I-frame seeding, and full s3.5 cut/fade/flash/resync/repeat contract.
 	class ForensicGopCadenceLock
 	{
 	public:
-		static constexpr int kNumCandidatePeriods = 3;
-		static constexpr int kCandidatePeriods[kNumCandidatePeriods] = { 4, 8, 16 };
+		static constexpr int kNumCandidatePeriods = 8;
+		static constexpr int kCandidatePeriods[kNumCandidatePeriods] = { 2, 3, 4, 5, 6, 8, 12, 16 };
 		static constexpr size_t kMaxHistorySamples = 32; // >= 2 full cycles of longest period (16)
 		// 2-sigma statistical separation between peak phase mean and non-peak phase mean (95% confidence).
 		static constexpr double kMinLockSeparationZ = 2.0;
@@ -1549,6 +1562,7 @@ namespace TdV2
 			uniqueFrameIndex_ = 0;
 			lockedPeriod_ = 0;
 			lockedPhase_ = -1;
+			secondaryPhase_ = -1;
 			lockSeparationZ_ = 0.0;
 			postCutIFramePending_ = false;
 			fadeSuspended_ = false;
@@ -1567,6 +1581,7 @@ namespace TdV2
 			uniqueFrameIndex_ = 0;
 			lockedPeriod_ = 0;
 			lockedPhase_ = -1;
+			secondaryPhase_ = -1;
 			lockSeparationZ_ = 0.0;
 			postCutIFramePending_ = true;
 			fadeSuspended_ = false;
@@ -1580,6 +1595,7 @@ namespace TdV2
 			uniqueFrameIndex_ = 0;
 			lockedPeriod_ = 0;
 			lockedPhase_ = -1;
+			secondaryPhase_ = -1;
 			lockSeparationZ_ = 0.0;
 			postCutIFramePending_ = false;
 			fadeSuspended_ = false;
@@ -1594,7 +1610,7 @@ namespace TdV2
 		}
 
 		// s3.5 Flash / Strobe (P4): skip flash frame in accumulator, advancing uniqueFrameIndex_ ONLY
-		// so a locked Mini-GOP 4/8/16 phase stays 100% intact across a 1-frame flash!
+		// so a locked Mini-GOP phase stays 100% intact across a 1-frame flash!
 		void OnFlash()
 		{
 			++uniqueFrameIndex_;
@@ -1607,8 +1623,9 @@ namespace TdV2
 			++pulldownRepeatSkipCount_;
 		}
 
-		// Push a unique non-fade, non-flash, non-repeat frame score and return its assigned unique source-frame index.
-		uint64_t PushUniqueFrame(double score, int sourceBits, bool& outWasPostCutSeed)
+		// Push a unique non-fade, non-flash, non-repeat frame score (and optional AlignedSharpness score in [0, 1]
+		// for precision-gated cadence lock) and return its assigned unique source-frame index.
+		uint64_t PushUniqueFrame(double score, int sourceBits, bool& outWasPostCutSeed, double alignedSharpness = -1.0)
 		{
 			fadeSuspended_ = false;
 			const uint64_t assignedIdx = uniqueFrameIndex_;
@@ -1618,7 +1635,13 @@ namespace TdV2
 
 			if (std::isfinite(score))
 			{
-				samples_.push_back(CadenceSample{ assignedIdx, RampMath::Clamp01(score) });
+				const bool hasAligned = std::isfinite(alignedSharpness) && alignedSharpness >= 0.0;
+				samples_.push_back(CadenceSample{
+					assignedIdx,
+					RampMath::Clamp01(score),
+					hasAligned ? RampMath::Clamp01(alignedSharpness) : 0.0,
+					hasAligned
+				});
 				if (samples_.size() > kMaxHistorySamples)
 					samples_.pop_front();
 				RecomputeLock(sourceBits);
@@ -1629,15 +1652,24 @@ namespace TdV2
 		bool IsLocked() const { return lockedPeriod_ > 0 && lockedPhase_ >= 0; }
 		int LockedPeriod() const { return lockedPeriod_; }
 		int LockedPhase() const { return lockedPhase_; }
+		int SecondaryPhase() const { return secondaryPhase_; }
 		double LockSeparationZ() const { return lockSeparationZ_; }
 		bool IsFadeSuspended() const { return fadeSuspended_; }
 		uint64_t UniqueFrameIndex() const { return uniqueFrameIndex_; }
+
+		bool IsSecondaryPeakPhase(uint64_t uniqueIdx) const
+		{
+			if (!IsLocked() || secondaryPhase_ < 0)
+				return false;
+			return static_cast<int>(uniqueIdx % static_cast<uint64_t>(lockedPeriod_)) == secondaryPhase_;
+		}
 
 		bool IsPeakPhase(uint64_t uniqueIdx) const
 		{
 			if (!IsLocked())
 				return false;
-			return static_cast<int>(uniqueIdx % static_cast<uint64_t>(lockedPeriod_)) == lockedPhase_;
+			const int ph = static_cast<int>(uniqueIdx % static_cast<uint64_t>(lockedPeriod_));
+			return ph == lockedPhase_ || (secondaryPhase_ >= 0 && ph == secondaryPhase_);
 		}
 
 		uint64_t CutResetCount() const { return cutResetCount_; }
@@ -1651,6 +1683,8 @@ namespace TdV2
 		{
 			uint64_t uniqueIdx = 0;
 			double score = 0.0;
+			double alignedScore = 0.0;
+			bool hasAligned = false;
 		};
 
 		void RecomputeLock(int /*sourceBits*/)
@@ -1663,6 +1697,7 @@ namespace TdV2
 
 			int bestPeriod = 0;
 			int bestPhase = -1;
+			int bestSecondaryPhase = -1;
 			double bestZ = 0.0;
 
 			for (int pi = 0; pi < kNumCandidatePeriods; ++pi)
@@ -1673,11 +1708,20 @@ namespace TdV2
 
 				double sumPhase[16] = {};
 				int cntPhase[16] = {};
+				double sumAligned[16] = {};
+				int cntAligned[16] = {};
+				int totalAligned = 0;
 				for (const auto& s : samples_)
 				{
 					const int ph = static_cast<int>(s.uniqueIdx % static_cast<uint64_t>(P));
 					sumPhase[ph] += s.score;
 					++cntPhase[ph];
+					if (s.hasAligned)
+					{
+						sumAligned[ph] += s.alignedScore;
+						++cntAligned[ph];
+						++totalAligned;
+					}
 				}
 
 				int populatedBins = 0;
@@ -1702,12 +1746,16 @@ namespace TdV2
 
 				double otherSum = 0.0;
 				int otherCnt = 0;
+				double alignedOtherSum = 0.0;
+				int alignedOtherCnt = 0;
 				for (int ph = 0; ph < P; ++ph)
 				{
 					if (ph != peakPh)
 					{
 						otherSum += sumPhase[ph];
 						otherCnt += cntPhase[ph];
+						alignedOtherSum += sumAligned[ph];
+						alignedOtherCnt += cntAligned[ph];
 					}
 				}
 				if (otherCnt < 2)
@@ -1715,6 +1763,18 @@ namespace TdV2
 				const double otherMean = otherSum / static_cast<double>(otherCnt);
 				if (peakMean <= otherMean + quantFloor)
 					continue;
+
+				// Pass 4 Fix 3 Precision Gate: When AlignedSharpness observations are present,
+				// require AlignedSharpness agreement (peak phase strictly sharper than non-peak phases)
+				// before locking onto (P, peakPh) so spurious motion rhythms never falsely lock!
+				const bool enforceAlignedGate = (totalAligned >= 2 * P) && (cntAligned[peakPh] >= 2) && (alignedOtherCnt >= 2);
+				if (enforceAlignedGate)
+				{
+					const double alignedPeakMean = sumAligned[peakPh] / static_cast<double>(cntAligned[peakPh]);
+					const double alignedOtherMean = alignedOtherSum / static_cast<double>(alignedOtherCnt);
+					if (alignedPeakMean <= alignedOtherMean + quantFloor)
+						continue;
+				}
 
 				double ssPeak = 0.0;
 				double ssOther = 0.0;
@@ -1739,11 +1799,85 @@ namespace TdV2
 
 				if (z >= kMinLockSeparationZ)
 				{
-					// Prefer smallest fundamental period (4 < 8 < 16) unless a longer period beats it by > 1 sigma.
+					// Optional 2-tier peak support for asymmetric/nested Mini-GOPs (e.g. 3+5 period-8 or 8+8 period-16):
+					// detect a statistically separated secondary peak phase strictly above remaining valley phases.
+					int secPh = -1;
+					if (P >= 4)
+					{
+						int candSec = -1;
+						double candSecMean = -1.0;
+						for (int ph = 0; ph < P; ++ph)
+						{
+							if (ph != peakPh && cntPhase[ph] >= 2)
+							{
+								const double m = sumPhase[ph] / static_cast<double>(cntPhase[ph]);
+								if (m > candSecMean)
+								{
+									candSecMean = m;
+									candSec = ph;
+								}
+							}
+						}
+						if (candSec >= 0)
+						{
+							double valSum = 0.0;
+							int valCnt = 0;
+							double alignedValSum = 0.0;
+							int alignedValCnt = 0;
+							for (int ph = 0; ph < P; ++ph)
+							{
+								if (ph != peakPh && ph != candSec)
+								{
+									valSum += sumPhase[ph];
+									valCnt += cntPhase[ph];
+									alignedValSum += sumAligned[ph];
+									alignedValCnt += cntAligned[ph];
+								}
+							}
+							if (valCnt >= 2)
+							{
+								const double valMean = valSum / static_cast<double>(valCnt);
+								bool secAlignedOk = true;
+								if (enforceAlignedGate && cntAligned[candSec] >= 2 && alignedValCnt >= 2)
+								{
+									const double aSec = sumAligned[candSec] / static_cast<double>(cntAligned[candSec]);
+									const double aVal = alignedValSum / static_cast<double>(alignedValCnt);
+									secAlignedOk = (aSec > aVal + quantFloor);
+								}
+								if (secAlignedOk && candSecMean > valMean + quantFloor)
+								{
+									double ssSec = 0.0, ssVal = 0.0;
+									for (const auto& s : samples_)
+									{
+										const int ph = static_cast<int>(s.uniqueIdx % static_cast<uint64_t>(P));
+										if (ph == candSec)
+										{
+											const double d = s.score - candSecMean;
+											ssSec += d * d;
+										}
+										else if (ph != peakPh)
+										{
+											const double d = s.score - valMean;
+											ssVal += d * d;
+										}
+									}
+									const double varSec = (cntPhase[candSec] > 1) ? (ssSec / static_cast<double>(cntPhase[candSec] - 1)) : 0.0;
+									const double varVal = (valCnt > 1) ? (ssVal / static_cast<double>(valCnt - 1)) : 0.0;
+									const double seSec = std::sqrt(varSec / static_cast<double>(cntPhase[candSec]) + varVal / static_cast<double>(valCnt));
+									const double zSec = (candSecMean - valMean) / (std::max)(seSec, quantFloor);
+									if (zSec >= kMinLockSeparationZ)
+										secPh = candSec;
+								}
+							}
+						}
+					}
+
+					// Prefer smallest fundamental period unless a longer period beats it by > 1 sigma.
 					if (bestPeriod == 0 || z > bestZ + 1.0)
 					{
 						bestPeriod = P;
 						bestPhase = peakPh;
+						bestSecondaryPhase = secPh;
 						bestZ = z;
 					}
 				}
@@ -1751,6 +1885,7 @@ namespace TdV2
 
 			lockedPeriod_ = bestPeriod;
 			lockedPhase_ = bestPhase;
+			secondaryPhase_ = bestSecondaryPhase;
 			lockSeparationZ_ = bestZ;
 		}
 
@@ -1758,6 +1893,7 @@ namespace TdV2
 		uint64_t uniqueFrameIndex_ = 0;
 		int lockedPeriod_ = 0;
 		int lockedPhase_ = -1;
+		int secondaryPhase_ = -1;
 		double lockSeparationZ_ = 0.0;
 		bool postCutIFramePending_ = false;
 		bool fadeSuspended_ = false;
@@ -1779,7 +1915,7 @@ namespace TdV2
 		int grainCellPx = 0;                 // Upstream P10-D6 grain block edge (e.g. 16 or 32 at 4K)
 		bool valid = false;
 
-		ForensicFrameSignals ToSignals(const ForensicPeakV2Config& cfg) const
+		ForensicFrameSignals ToSignals(const ForensicPeakV2Config& cfg, double innovationWindowMedian = 0.0) const
 		{
 			ForensicFrameSignals sig;
 			if (!valid)
@@ -1804,7 +1940,7 @@ namespace TdV2
 			{
 				sig.innovationResetRatio = innovationResetRatio;
 				sig.hasInnovation = true;
-				scoreSum += RampMath::Clamp01(std::tanh(innovationResetRatio / kBlockingRatioSigma));
+				scoreSum += NormalizeInnovationCue(innovationResetRatio, innovationWindowMedian);
 				++cueCount;
 			}
 			if (cfg.enableInnovationBidir && std::isfinite(bidirAsymmetryRatio) && bidirAsymmetryRatio >= 0.0)
@@ -1843,17 +1979,31 @@ namespace TdV2
 		bool isPulldownRepeat = false;    // External 3:2 pulldown repeat / dt == 0 flag (s3.5)
 		double forensicPeakScore = -1.0;  // Optional Pass 3B compositePeakScore in [0, 1]
 		bool hasForensicScore = false;    // True when forensicPeakScore was populated by ComputeForensicFrameSignals
+		// Pass 4 Fix 3: Raw innovation ratio + cue count for sliding-window median normalization inside TdV2FrameRoleDetector,
+		// and AlignedSharpness agreement score for precision-gated cadence locking.
+		double rawInnovationRatio = -1.0;
+		int forensicActiveCueCount = 0;
+		double alignedSharpnessScore = -1.0;
+		bool hasAlignedSharpness = false;
 		GpuForensicSummaryHook gpuForensicSummary{}; // L1: optional zero-copy GPU forensic summary + P10g grid hook
 		int sourceBits = 10;
 
-		void ApplyGpuForensicSummary(const ForensicPeakV2Config& cfg)
+		void ApplyForensicSignals(const ForensicFrameSignals& sig)
 		{
-			const ForensicFrameSignals sig = gpuForensicSummary.ToSignals(cfg);
+			if (!sig.valid)
+				return;
+			forensicPeakScore = sig.compositePeakScore;
+			hasForensicScore = true;
+			forensicActiveCueCount = sig.activeCueCount;
+			if (sig.hasInnovation && std::isfinite(sig.innovationResetRatio) && sig.innovationResetRatio >= 0.0)
+				rawInnovationRatio = sig.innovationResetRatio;
+		}
+
+		void ApplyGpuForensicSummary(const ForensicPeakV2Config& cfg, double innovationWindowMedian = 0.0)
+		{
+			const ForensicFrameSignals sig = gpuForensicSummary.ToSignals(cfg, innovationWindowMedian);
 			if (sig.valid)
-			{
-				forensicPeakScore = sig.compositePeakScore;
-				hasForensicScore = true;
-			}
+				ApplyForensicSignals(sig);
 		}
 
 		static FrameRoleEvidence FromCodingGrid(
@@ -1960,6 +2110,8 @@ namespace TdV2
 			// Monotonic smooth bijection R -> (0, 1): 0.5 + 0.5 * tanh(sTilde) preserves exact ordering,
 			// local maxima (Peaks), local minima (Valleys), and window rank!
 			ev.qualityScore = RampMath::Clamp01(0.5 + 0.5 * std::tanh(sTilde));
+			ev.alignedSharpnessScore = ev.qualityScore;
+			ev.hasAlignedSharpness = summary.valid && !isCopy;
 			return ev;
 		}
 
@@ -2011,6 +2163,7 @@ namespace TdV2
 		bool cadenceLocked = false;
 		int lockedGopPeriod = 0;
 		int lockedGopPhase = -1;
+		int lockedSecondaryPhase = -1;
 		bool postCutIFrameSeeded = false;
 		bool cadencePromotedPeak = false;
 	};
@@ -2067,6 +2220,7 @@ namespace TdV2
 			}
 			window_.clear();
 			cadenceLock_.ResetAll();
+			innovationHistory_.clear();
 			hasEmittedSeq_ = false;
 			lastEmittedSeq_ = 0;
 		}
@@ -2140,6 +2294,7 @@ namespace TdV2
 				}
 				window_.clear();
 				cadenceLock_.OnResync();
+				innovationHistory_.clear();
 				const bool emitNow = (leadFrames_ == 0);
 				WindowEntry entry{};
 				entry.ev = ev;
@@ -2153,8 +2308,10 @@ namespace TdV2
 					}
 					else
 					{
+						RecordInnovationSample(ev);
 						bool wasSeed = false;
-						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed);
+						const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
+						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc);
 						entry.hasUniqueIdx = true;
 						entry.isPostCutIFrameSeed = false; // NEVER seed on resync/seek
 					}
@@ -2192,6 +2349,7 @@ namespace TdV2
 				}
 				window_.clear();
 				cadenceLock_.OnHardCut();
+				innovationHistory_.clear();
 
 				const bool emitNow = (leadFrames_ == 0);
 				WindowEntry entry{};
@@ -2206,8 +2364,10 @@ namespace TdV2
 					}
 					else
 					{
+						RecordInnovationSample(ev);
 						bool wasSeed = false;
-						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed);
+						const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
+						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc);
 						entry.hasUniqueIdx = true;
 						entry.isPostCutIFrameSeed = wasSeed;
 					}
@@ -2257,8 +2417,10 @@ namespace TdV2
 				}
 				else if (forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock)
 				{
+					RecordInnovationSample(ev);
 					bool wasSeed = false;
-					newEntry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed);
+					const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
+					newEntry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc);
 					newEntry.hasUniqueIdx = true;
 					newEntry.isPostCutIFrameSeed = wasSeed;
 				}
@@ -2376,15 +2538,53 @@ namespace TdV2
 			bool isPostCutIFrameSeed = false;
 		};
 
+		void RecordInnovationSample(const FrameRoleEvidence& e)
+		{
+			double rawInnov = -1.0;
+			if (std::isfinite(e.rawInnovationRatio) && e.rawInnovationRatio > 0.0)
+				rawInnov = e.rawInnovationRatio;
+			else if (e.gpuForensicSummary.valid && std::isfinite(e.gpuForensicSummary.innovationResetRatio) &&
+			         e.gpuForensicSummary.innovationResetRatio > 0.0)
+				rawInnov = e.gpuForensicSummary.innovationResetRatio;
+			if (rawInnov > 0.0)
+			{
+				innovationHistory_.push_back(rawInnov);
+				if (innovationHistory_.size() > ForensicGopCadenceLock::kMaxHistorySamples)
+					innovationHistory_.pop_front();
+			}
+		}
+
+		double CurrentInnovationMedian() const
+		{
+			if (innovationHistory_.empty())
+				return 0.0;
+			std::vector<double> tmp(innovationHistory_.begin(), innovationHistory_.end());
+			const double med = RobustStats::Median(tmp, RobustStats::MedianRule::MeanOfMiddle);
+			return (std::isfinite(med) && med > kRoleNumFloor) ? med : 0.0;
+		}
+
 		double EffectiveScore(const FrameRoleEvidence& e) const
 		{
 			if (forensicCfg_.enableForensicGopPeakV2)
 			{
+				const double innovMed = CurrentInnovationMedian();
 				if (e.hasForensicScore && std::isfinite(e.forensicPeakScore))
-					return RampMath::Clamp01(e.forensicPeakScore);
+				{
+					double sc = RampMath::Clamp01(e.forensicPeakScore);
+					// Pass 4 Fix 3: Replace saturated single-frame tanh(r/3) innovation cue with
+					// sliding-window-median-normalized innovation cue whenever raw innovation & cue count were supplied.
+					if (innovMed > kRoleNumFloor && std::isfinite(e.rawInnovationRatio) && e.rawInnovationRatio > 0.0 &&
+					    e.forensicActiveCueCount > 0)
+					{
+						const double oldCue = NormalizeInnovationCue(e.rawInnovationRatio, 0.0);
+						const double newCue = NormalizeInnovationCue(e.rawInnovationRatio, innovMed);
+						sc = RampMath::Clamp01(sc + (newCue - oldCue) / static_cast<double>(e.forensicActiveCueCount));
+					}
+					return sc;
+				}
 				if (e.gpuForensicSummary.valid)
 				{
-					const ForensicFrameSignals gSig = e.gpuForensicSummary.ToSignals(forensicCfg_);
+					const ForensicFrameSignals gSig = e.gpuForensicSummary.ToSignals(forensicCfg_, innovMed);
 					if (gSig.valid)
 						return RampMath::Clamp01(gSig.compositePeakScore);
 				}
@@ -2399,6 +2599,7 @@ namespace TdV2
 				dec.cadenceLocked = cadenceLock_.IsLocked();
 				dec.lockedGopPeriod = cadenceLock_.LockedPeriod();
 				dec.lockedGopPhase = cadenceLock_.LockedPhase();
+				dec.lockedSecondaryPhase = cadenceLock_.SecondaryPhase();
 			}
 		}
 
@@ -2684,6 +2885,7 @@ namespace TdV2
 		uint8_t leadFrames_ = kMaxLeadFrames;
 		ForensicPeakV2Config forensicCfg_{};
 		ForensicGopCadenceLock cadenceLock_{};
+		std::deque<double> innovationHistory_;
 		std::deque<WindowEntry> window_;
 		std::array<uint64_t, static_cast<size_t>(AbstainReason::Count)> abstainCounts_{};
 		bool hasEmittedSeq_ = false;

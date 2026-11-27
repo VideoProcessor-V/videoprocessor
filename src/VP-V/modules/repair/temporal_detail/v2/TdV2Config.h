@@ -58,13 +58,19 @@ namespace TdV2
 
 	// Pass 3A derived RealTime budget-protection constants (Rule 1: derived from UHD geometry, 50/60p frame budget, and dyadic fractions):
 	// - UHD 4K pixel count (3840 x 2160) & high-frame-rate cutoff (50.0 Hz => <= 20 ms frame budget vs 24/30p 33-41.7 ms).
-	constexpr int kAuto4k60MinPixels = 3840 * 2160;
-	constexpr double kAuto4k60MinHz = 50.0;
+	constexpr int kAuto4k60MinPixels = 3840 * 2160; // GENERAL-REF: UHD 4K pixel threshold for Pass 3A SC-10 RealTime frame-budget cap
+	constexpr double kAuto4k60MinHz = 50.0;         // GENERAL-REF: 50 Hz high-frame-rate threshold (<=20 ms budget) for Pass 3A SC-10 cap
 	// - Coverage-adaptive K=2->1 hysteresis bounds in [0, 1] active-tile coverage (elementary dyadic 3/4 enter, 5/8 exit => 1/8 deadband).
 	constexpr double kCoverageAdaptiveEnterFraction = 0.75;
 	constexpr double kCoverageAdaptiveExitFraction = 0.625;
 	// - Maximum source bit depth eligible for 16-bit normalized integer RealTime band storage (SC-06: 16 bits preserves >= 3.4 sub-LSB bits at 12-bit!).
 	constexpr int kNorm16BandsMaxSourceBits = 12;
+
+	// Pass 4 derived motion-trajectory & homography conditioning constants (Rule 1):
+	// - Maximum trajectory-aligned silhouette dilation radius in canonical cells (3 cells = 48 px at cellPx = 16).
+	constexpr int kMaxTrajectoryDilationCells = 3;
+	// - FP32 projective homography denominator floor (single-precision reciprocal stability margin).
+	constexpr double kHomographyDenominatorFloor = 1e-6;
 
 	// Top-level operating mode. Default is strictly Off.
 	enum class Mode : uint8_t
@@ -206,7 +212,8 @@ namespace TdV2
 			{ "SC-07", "Optional half-res Chroma L band in RealTime (Chroma M and H remain 100% full coded resolution)", false, true },
 			{ "SC-08", "Optional 50% checkerboard pixel subsampling in cell-moment stats (p2a_cell_stats / c2a_cell_stats)", false, true },
 			{ "SC-09", "Optional bilinear reference warp in RealTime (vs 4x4 Catmull-Rom bicubic)", false, true },
-			{ "SC-10", "Optional adaptive K budget protection in RealTime (4K60 auto K=1, Role-Adaptive K=0/1/2, Coverage-Adaptive K=2->1 with hysteresis)", false, true }
+			{ "SC-10", "Optional adaptive K budget protection in RealTime (4K60 auto K=1, Role-Adaptive K=0/1/2, Coverage-Adaptive K=2->1 with hysteresis)", false, true },
+			{ "SC-11", "Optional L+M only mode (realTimeLmOnly: leaves H bit-exact untouched and bypasses Layer-4 TdGuardPort)", false, true }
 		};
 		count = sizeof(kLedger) / sizeof(kLedger[0]);
 		return kLedger;
@@ -362,6 +369,17 @@ namespace TdV2
 		bool enableDpbAgreementVoter = true;
 		bool enableDpbNeighborhoodEnvelopeClamp = true;
 		int maxDpbBankAgeFrames = 4 * kContractBackRefs;
+
+		// Pass 4 — Blind-Gain Unlock & Perceptual Tailoring Controls (Owner-approved 2026-11-27):
+		//   - skipFineBandInBokeh (default true): forces W_H = 0 (and skips Layer-4 fine add-back) on optically
+		//     defocused/bokeh cells while allowing L and M to repair banding/blocking in smooth bokeh backgrounds.
+		//   - realTimeLmOnly (default false): optional L + M only tier (leaves H bit-exact untouched and skips
+		//     Layer-4 TdGuardPort on both CPU and GPU — 100% own-grain preservation by algebra).
+		//   - enableTrajectoryMotionDilation (default true): speed-scaled, trajectory-aligned (+/- v_rel) silhouette
+		//     dilation replacing blunt isotropic 3x3 dilation (eliminates talking-head moats & side halos).
+		bool skipFineBandInBokeh = true;
+		bool realTimeLmOnly = false;
+		bool enableTrajectoryMotionDilation = true;
 
 		// Measured source rate in Hz (used to express any temporal horizon in seconds, never hardcoded frame counts).
 		double sourceHz = kDefaultSourceHz;

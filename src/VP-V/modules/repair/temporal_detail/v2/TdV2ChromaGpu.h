@@ -613,12 +613,12 @@ if (useH && mvCls == TD_CLS_CAMERA)
     float lx = td_coded_to_luma_x(float(p.x));
     float ly = td_coded_to_luma_y(float(p.y));
     float hw = u_h6 * lx + u_h7 * ly + u_h8;
-    float refLx = (abs(hw) > TD_NUM_FLOOR) ? ((u_h0 * lx + u_h1 * ly + u_h2) / hw) : 0.0;
-    float refLy = (abs(hw) > TD_NUM_FLOOR) ? ((u_h3 * lx + u_h4 * ly + u_h5) / hw) : 0.0;
+    float refLx = (abs(hw) > TD_HOMOGRAPHY_W_FLOOR) ? ((u_h0 * lx + u_h1 * ly + u_h2) / hw) : 0.0;
+    float refLy = (abs(hw) > TD_HOMOGRAPHY_W_FLOOR) ? ((u_h3 * lx + u_h4 * ly + u_h5) / hw) : 0.0;
     bool hBad = td_is_bad(u_h0) || td_is_bad(u_h1) || td_is_bad(u_h2) ||
                 td_is_bad(u_h3) || td_is_bad(u_h4) || td_is_bad(u_h5) ||
                 td_is_bad(u_h6) || td_is_bad(u_h7) || td_is_bad(u_h8) ||
-                td_is_bad(hw) || !(abs(hw) > TD_NUM_FLOOR) || td_is_bad(refLx) || td_is_bad(refLy);
+                td_is_bad(hw) || !(abs(hw) > TD_HOMOGRAPHY_W_FLOOR) || td_is_bad(refLx) || td_is_bad(refLy);
     if (hBad)
     {
         vec2 fb = td_ch_cur_fallback(p);
@@ -1196,8 +1196,9 @@ int cay1 = int(round(u_cay1));
 bool hasCleanSplit = (u_has_clean_split > 0.5);
 bool sameCleanRec = (u_same_clean_rec > 0.5);
 bool bokehAllowL = (u_bokeh_mode > 0.5);
+bool realTimeLmOnly = (u_realtime_lm_only > 0.5);
 bool needAutoFocus = (u_has_explicit_focus < 0.5) && (u_coarse_only < 0.5) && (K > 0);
-bool needProjIr = (u_has_clean_split < 0.5) && (u_coarse_only < 0.5);
+bool needProjIr = (u_has_clean_split < 0.5) && (u_coarse_only < 0.5) && !realTimeLmOnly;
 
 int expFocusBits = int(round(texelFetch(cell_prior, cell, 0).y));
 bool cellFocusChange = ((expFocusBits & 1) != 0);
@@ -1206,9 +1207,10 @@ bool cellIsFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x >
 
 int cellGateMaskL = 0;
 int cellGateMaskMH = 0;
-if (K > 0) { vec2 mg = texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).xy; if (mg.x > 0.0) cellGateMaskL |= 1; if (mg.y > 0.0) cellGateMaskMH |= 1; }
-if (K > 1) { vec2 mg = texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).xy; if (mg.x > 0.0) cellGateMaskL |= 2; if (mg.y > 0.0) cellGateMaskMH |= 2; }
-if (K > 2) { vec2 mg = texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).xy; if (mg.x > 0.0) cellGateMaskL |= 4; if (mg.y > 0.0) cellGateMaskMH |= 4; }
+int cellGateMaskH = 0;
+if (K > 0) { vec4 mg = texelFetch(motion_gate, ivec2(cell.x, cell.y), 0); if (mg.x > 0.0) cellGateMaskL |= 1; if (mg.y > 0.0) cellGateMaskMH |= 1; if (!realTimeLmOnly && mg.w > 0.0) cellGateMaskH |= 1; }
+if (K > 1) { vec4 mg = texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0); if (mg.x > 0.0) cellGateMaskL |= 2; if (mg.y > 0.0) cellGateMaskMH |= 2; if (!realTimeLmOnly && mg.w > 0.0) cellGateMaskH |= 2; }
+if (K > 2) { vec4 mg = texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0); if (mg.x > 0.0) cellGateMaskL |= 4; if (mg.y > 0.0) cellGateMaskMH |= 4; if (!realTimeLmOnly && mg.w > 0.0) cellGateMaskH |= 4; }
 
 // Exact siting cell bounding box (8x8 on 4:2:0, 8x16 on 4:2:2, 16x16 on 4:4:4; exact for arbitrary siting & borders).
 int cellStartX = (cell.x == 0) ? 0 : max(0, int(floor(td_luma_to_coded_x(float(cell.x * TD_CELL_PX)))));
@@ -1402,15 +1404,17 @@ for (int sy = 0; sy < subY; ++sy)
                     if (okM && (cellGateMaskMH & 2) != 0) { vec2 d = cMHp.xy - rMH1.xy; if (td_is_bad(d.x) || td_is_bad(d.y)) okM = false; else { dbM.y = d.x; drM.y = d.y; } }
                     if (okM && (cellGateMaskMH & 4) != 0) { vec2 d = cMHp.xy - rMH2.xy; if (td_is_bad(d.x) || td_is_bad(d.y)) okM = false; else { dbM.z = d.x; drM.z = d.y; } }
                     if (okM) { cb1 = vec4(dbM, 1.0); cr1 = vec4(drM, 1.0); }
-
+                }
+                if (cellGateMaskH != 0 && (refValidMask & cellGateMaskH) == cellGateMaskH)
+                {
                     vec3 dbH = vec3(0.0), drH = vec3(0.0); bool okH = true;
-                    if ((cellGateMaskMH & 1) != 0) { vec2 d = cMHp.zw - rMH0.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; else { dbH.x = d.x; drH.x = d.y; } }
-                    if (okH && (cellGateMaskMH & 2) != 0) { vec2 d = cMHp.zw - rMH1.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; else { dbH.y = d.x; drH.y = d.y; } }
-                    if (okH && (cellGateMaskMH & 4) != 0) { vec2 d = cMHp.zw - rMH2.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; else { dbH.z = d.x; drH.z = d.y; } }
+                    if ((cellGateMaskH & 1) != 0) { vec2 d = cMHp.zw - rMH0.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; else { dbH.x = d.x; drH.x = d.y; } }
+                    if (okH && (cellGateMaskH & 2) != 0) { vec2 d = cMHp.zw - rMH1.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; else { dbH.y = d.x; drH.y = d.y; } }
+                    if (okH && (cellGateMaskH & 4) != 0) { vec2 d = cMHp.zw - rMH2.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; else { dbH.z = d.x; drH.z = d.y; } }
                     if (okH) { cb2 = vec4(dbH, 1.0); cr2 = vec4(drH, 1.0); }
                 }
 
-                if (needProjIr && fullMaskH != 0 && cellGateMaskMH == fullMaskH && (refValidMask & fullMaskH) == fullMaskH &&
+                if (needProjIr && fullMaskH != 0 && cellGateMaskH == fullMaskH && (refValidMask & fullMaskH) == fullMaskH &&
                     !td_is_bad(cMHp.z) && !td_is_bad(cMHp.w))
                 {
                     vec2 rh0 = rMH0.zw;
@@ -1630,7 +1634,7 @@ if (canCacheSingle)
     {
         int s = lx;
         int b = s % 3;
-        bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL));
+        bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL)) || (realTimeLmOnly && b == 2);
         float rN = 0.0; vec3 rMu = vec3(0.0); vec4 rSA = vec4(0.0); vec2 rSB = vec2(0.0);
         if (!skipMoments)
         {
@@ -1661,7 +1665,7 @@ if (ly == 0 && lx < 6)
     int s = lx;
     int chIdx = s / 3;
     int b = s - chIdx * 3;
-    bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL));
+    bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL)) || (realTimeLmOnly && b == 2);
     float tN = 0.0; vec3 tMu = vec3(0.0); vec4 tSA = vec4(0.0); vec2 tSB = vec2(0.0);
     if (!skipMoments)
     {
@@ -1686,7 +1690,7 @@ if (ly == 0 && lx < 6)
         }
     }
     float bandVarZ = (b == 1) ? td_c2a_meta[chIdx] : ((b == 2) ? td_c2a_meta[2 + chIdx] : 0.0);
-    float fMaskW = float((b == 0) ? cellGateMaskL : cellGateMaskMH);
+    float fMaskW = float((b == 0) ? cellGateMaskL : ((b == 1) ? cellGateMaskMH : cellGateMaskH));
     vec4 r0 = (skipMoments || tN <= 0.5) ? vec4(0.0) : vec4(tN, tMu.x, tMu.y, tMu.z);
     vec4 r1 = (skipMoments || tN <= 0.5) ? vec4(0.0) : tSA;
     vec4 r2 = (skipMoments || tN <= 0.5) ? vec4(0.0, 0.0, bandVarZ, fMaskW) : vec4(tSB.xy, bandVarZ, fMaskW);
@@ -1896,13 +1900,13 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
     for (int b = 0; b < 3; ++b)
     {
         vec4 outRec = vec4(0.0);
-        if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= 1 || !bokehAllowL)) && !(coarseOnly && b >= 1))
+        if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= 1 || !bokehAllowL)) && !(coarseOnly && b >= 1) && !(u_realtime_lm_only > 0.5 && b == 2))
         {
             int centerMask = 0;
             for (int kk = 0; kk < K; ++kk)
             {
-                vec2 mgK = texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0).xy;
-                float mGK = (b == 0) ? mgK.x : mgK.y;
+                vec4 mgK = texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0);
+                float mGK = (b == 0) ? mgK.x : ((b == 1) ? mgK.y : mgK.w);
                 if (mGK > 0.0) centerMask |= (1 << kk);
             }
             if (centerMask != 0)
@@ -2000,6 +2004,8 @@ shared uint td_ceb_hist[256];
 shared float td_ceb_r0[256];
 shared float td_ceb_r1[256];
 shared float td_ceb_r2[256];
+shared float td_ceb_r3[256];
+shared float td_ceb_r4[256];
 shared uint td_ceb_u0[256];
 shared uint td_ceb_u1[256];
 shared uint td_ceb_cfg[8];
@@ -2007,6 +2013,8 @@ shared float td_ceb_mean_raw;
 shared float td_ceb_tau_out;
 shared float td_ceb_p1cnt;
 shared float td_ceb_sum_se;
+shared float td_ceb_pos_sum;
+shared float td_ceb_pos_cnt;
 )GLSL";
 
 		constexpr const char* kPassChromaEbPriorReduce = R"GLSL(
@@ -2027,6 +2035,8 @@ barrier();
 float locSumRaw = 0.0;
 float locSumSe = 0.0;
 float locCnt = 0.0;
+float locPosSum = 0.0;
+float locPosCnt = 0.0;
 for (int tile = 0; tile < TD_EB_TILES; ++tile)
 {
     int idx = tile * 256 + tid;
@@ -2040,7 +2050,9 @@ for (int tile = 0; tile < TD_EB_TILES; ++tile)
             locSumRaw += ev.y;
             locSumSe += ev.z;
             locCnt += 1.0;
-            uint bits = floatBitsToUint(max(0.0, ev.x)) & 0x7FFFFFFFu;
+            float xv = max(0.0, ev.x);
+            if (xv > TD_NUM_FLOOR) { locPosSum += xv; locPosCnt += 1.0; }
+            uint bits = floatBitsToUint(xv) & 0x7FFFFFFFu;
             atomicAdd(td_ceb_hist[bits >> 24u], 1u);
         }
     }
@@ -2048,26 +2060,34 @@ for (int tile = 0; tile < TD_EB_TILES; ++tile)
 td_ceb_r0[tid] = locSumRaw;
 td_ceb_r1[tid] = locSumSe;
 td_ceb_r2[tid] = locCnt;
+td_ceb_r3[tid] = locPosSum;
+td_ceb_r4[tid] = locPosCnt;
 memoryBarrierShared();
 barrier();
 
 if (lx == 0)
 {
     int ro = ly * 16;
-    float s0 = 0.0, s1 = 0.0, s2 = 0.0;
-    for (int i = 0; i < 16; ++i) { s0 += td_ceb_r0[ro + i]; s1 += td_ceb_r1[ro + i]; s2 += td_ceb_r2[ro + i]; }
-    td_ceb_r0[ro] = s0; td_ceb_r1[ro] = s1; td_ceb_r2[ro] = s2;
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+    for (int i = 0; i < 16; ++i) { s0 += td_ceb_r0[ro + i]; s1 += td_ceb_r1[ro + i]; s2 += td_ceb_r2[ro + i]; s3 += td_ceb_r3[ro + i]; s4 += td_ceb_r4[ro + i]; }
+    td_ceb_r0[ro] = s0; td_ceb_r1[ro] = s1; td_ceb_r2[ro] = s2; td_ceb_r3[ro] = s3; td_ceb_r4[ro] = s4;
 }
 memoryBarrierShared();
 barrier();
 
 if (tid == 0)
 {
-    float totRaw = 0.0, totSe = 0.0, p1Cnt = 0.0;
-    for (int r = 0; r < 16; ++r) { totRaw += td_ceb_r0[r * 16]; totSe += td_ceb_r1[r * 16]; p1Cnt += td_ceb_r2[r * 16]; }
+    float totRaw = 0.0, totSe = 0.0, p1Cnt = 0.0, totPosSum = 0.0, totPosCnt = 0.0;
+    for (int r = 0; r < 16; ++r)
+    {
+        totRaw += td_ceb_r0[r * 16]; totSe += td_ceb_r1[r * 16]; p1Cnt += td_ceb_r2[r * 16];
+        totPosSum += td_ceb_r3[r * 16]; totPosCnt += td_ceb_r4[r * 16];
+    }
     uint nU = uint(max(0, int(round(p1Cnt))));
     td_ceb_p1cnt = p1Cnt;
     td_ceb_sum_se = totSe;
+    td_ceb_pos_sum = totPosSum;
+    td_ceb_pos_cnt = totPosCnt;
     td_ceb_mean_raw = (p1Cnt > 0.5) ? (totRaw / p1Cnt) : 0.0;
     td_ceb_tau_out = 0.0;
     td_ceb_cfg[5] = nU;
@@ -2079,8 +2099,9 @@ if (tid == 0)
     }
     else
     {
-        uint kLo = (nU - 1u) / 2u;
-        uint kHi = nU / 2u;
+        // Pass 4 Q3 (75th-percentile) active-cell prior matching ComputeActiveA2ePriorQ3 1:1.
+        uint kLo = (3u * (nU - 1u)) / 4u;
+        uint kHi = (3u * (nU - 1u) + 3u) / 4u;
         uint acc = 0u;
         uint bLo = 0u, bHi = 0u, rLo = 0u, rHi = 0u;
         bool fLo = false, fHi = false;
@@ -2220,6 +2241,8 @@ if (tid == 0)
     float outU = (td_ceb_cfg[5] >= 1u)
         ? (0.5 * (uintBitsToFloat(td_ceb_cfg[6]) + uintBitsToFloat(td_ceb_cfg[7])))
         : 0.0;
+    if (outU <= TD_NUM_FLOOR && td_ceb_pos_cnt > 0.5)
+        outU = td_ceb_pos_sum / td_ceb_pos_cnt;
     imageStore(eb_prior, ivec2(slot, chIdx), vec4(max(0.0, outU), td_ceb_tau_out, td_ceb_p1cnt, 0.0));
 }
 )GLSL";
@@ -2240,6 +2263,7 @@ bool bokehAllowL = (u_bokeh_mode > 0.5);
 bool enableEb = (u_enable_eb > 0.5);
 bool useA2ePrior = (u_use_a2e_prior > 0.5);
 bool coarseOnly = (u_coarse_only > 0.5);
+bool realTimeLmOnly = (u_realtime_lm_only > 0.5);
 
 vec4 priorTexel = texelFetch(cell_prior, cell, 0);
 int expFocusBits = int(round(priorTexel.y));
@@ -2311,11 +2335,19 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
 
     for (int b = 0; b < 3; ++b)
     {
+        if (realTimeLmOnly && b == 2)
+        {
+            bandW[2] = vec4(0.0);
+            vec4 diagZero = vec4(0.0, 0.0, 0.0, focusChange ? -1.0 : 0.0);
+            if (chIdx == 0) imageStore(cell_diag_cb, ivec2(2 * TD_CW + cell.x, cell.y), diagZero);
+            else            imageStore(cell_diag_cr, ivec2(2 * TD_CW + cell.x, cell.y), diagZero);
+            continue;
+        }
         int centerMask = 0;
         for (int kk = 0; kk < K; ++kk)
         {
-            vec2 mgK = texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0).xy;
-            float mGK = (b == 0) ? mgK.x : mgK.y;
+            vec4 mgK = texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0);
+            float mGK = (b == 0) ? mgK.x : ((b == 1) ? mgK.y : mgK.w);
             if (mGK > 0.0) centerMask |= (1 << kk);
         }
         int bandPoolR = (b == 0) ? int(round(u_pool_r_l)) : ((b == 1) ? int(round(u_pool_r_m)) : int(round(u_pool_r_h)));
@@ -2500,8 +2532,8 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     wFinal[0] = 0.0; wFinal[1] = 0.0; wFinal[2] = 0.0;
                     for (int k = 0; k < K; ++k)
                     {
-                        vec2 mg = texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0).xy;
-                        float mGate = (b == 0) ? mg.x : mg.y;
+                        vec4 mg = texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0);
+                        float mGate = (b == 0) ? mg.x : ((b == 1) ? mg.y : mg.w);
                         wFinal[k] = solvedW[k] * mGate * focusGate;
                     }
                     wOut = vec4(wFinal[0], wFinal[1], wFinal[2], 0.0);
@@ -2531,9 +2563,17 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         }
         if (alphaLeak > TD_NUM_FLOOR)
         {
+            // Pass 4 exact 0-dB SNR quantization floor + C1 grain presence ramp (mirrors CPU TdV2Chroma.h).
+            float totalGrainVar = (u_has_clean_split > 0.5) ? (chOwnGVar + chRetGVar) : chRetGVar;
+            float grainPresence = td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, totalGrainVar);
+            alphaLeak *= grainPresence;
+        }
+        if (alphaLeak > TD_NUM_FLOOR)
+        {
             float remBudget = (1.0 - sqrt(TD_MIN_VAR_RETENTION)) / sqrt(2.0);
             for (int b = 0; b < 3; ++b)
             {
+                if (realTimeLmOnly && b == 2) continue;
                 float bSum = bandW[b].x + bandW[b].y + bandW[b].z;
                 float lossPerW = alphaLeak * td_band_origin(b);
                 if (lossPerW > TD_NUM_FLOOR && bSum > TD_NUM_FLOOR)
@@ -2571,15 +2611,15 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         for (int b = 0; b < 3; ++b)
         {
             bool bandVeto = isFace || focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
-                            (coarseOnly && b >= 1);
+                            (coarseOnly && b >= 1) || (realTimeLmOnly && b == 2);
             float bSum = bandW[b].x + bandW[b].y + bandW[b].z;
             int activeMask = 0;
             if (!bandVeto && bSum > 0.0)
             {
                 for (int k = 0; k < K; ++k)
                 {
-                    vec2 mg = texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0).xy;
-                    float mGate = (b == 0) ? mg.x : mg.y;
+                    vec4 mg = texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0);
+                    float mGate = (b == 0) ? mg.x : ((b == 1) ? mg.y : mg.w);
                     if (!td_is_exact_copy(k) && mGate > 0.0)
                         activeMask |= (1 << k);
                 }
@@ -2612,12 +2652,12 @@ shared vec4 td_c3_cw_cb[48];
 shared vec4 td_c3_cw_cr[48];
 shared vec4 td_c3_cd_cb[48];
 shared vec4 td_c3_cd_cr[48];
-shared vec2 td_c3_mg[48];
+shared vec3 td_c3_mg[48];
 shared vec4 td_c3_prior[16];
 shared float td_c3_face[16];
 
 float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActiveMask, float mGateOwn,
-                      float curV, float refV, vec4 w00, vec4 w10, vec4 w01, vec4 w11,
+                      float curV, float refV, vec4 ownW, vec4 w00, vec4 w10, vec4 w01, vec4 w11,
                       vec4 d00, vec4 d10, vec4 d01, vec4 d11, float tx, float ty, bool enableHuber)
 {
     if (!refOk || wSlot < 0)
@@ -2639,18 +2679,41 @@ float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActi
     float t11 = td_vec_comp(w11, wSlot);
     if (td_is_bad(t00) || td_is_bad(t10) || td_is_bad(t01) || td_is_bad(t11))
         return 0.0;
+    float wEff = 0.0;
     if (enableHuber)
     {
+        // Pass 4 hard-veto barrier + surviving-Huber-corner renormalization (1:1 CPU SpatialBilinearHuberWeight).
+        float wOwn = td_vec_comp(ownW, wSlot);
+        if (td_is_bad(wOwn) || !(wOwn > 0.0))
+            return 0.0;
         float diffSq = diff * diff;
         int dSlot = (u_lean_luma_reuse > 0.5) ? wSlot : k;
-        t00 *= td_huber_taper(diffSq, td_vec_comp(d00, dSlot));
-        t10 *= td_huber_taper(diffSq, td_vec_comp(d10, dSlot));
-        t01 *= td_huber_taper(diffSq, td_vec_comp(d01, dSlot));
-        t11 *= td_huber_taper(diffSq, td_vec_comp(d11, dSlot));
+        float p00 = td_huber_taper(diffSq, td_vec_comp(d00, dSlot));
+        float p10 = td_huber_taper(diffSq, td_vec_comp(d10, dSlot));
+        float p01 = td_huber_taper(diffSq, td_vec_comp(d01, dSlot));
+        float p11 = td_huber_taper(diffSq, td_vec_comp(d11, dSlot));
+        float s00 = (1.0 - tx) * (1.0 - ty);
+        float s10 = tx * (1.0 - ty);
+        float s01 = (1.0 - tx) * ty;
+        float s11 = tx * ty;
+        float maxPsi = 0.0;
+        if (t00 > 0.0 && p00 > maxPsi) maxPsi = p00;
+        if (t10 > 0.0 && p10 > maxPsi) maxPsi = p10;
+        if (t01 > 0.0 && p01 > maxPsi) maxPsi = p01;
+        if (t11 > 0.0 && p11 > maxPsi) maxPsi = p11;
+        float den = s00 * (t00 > 0.0 ? p00 : 1.0) +
+                    s10 * (t10 > 0.0 ? p10 : 1.0) +
+                    s01 * (t01 > 0.0 ? p01 : 1.0) +
+                    s11 * (t11 > 0.0 ? p11 : 1.0);
+        float num = s00 * (t00 * p00) + s10 * (t10 * p10) + s01 * (t01 * p01) + s11 * (t11 * p11);
+        wEff = (den > TD_NUM_FLOOR) ? (maxPsi * num / den) : num;
     }
-    float top = t00 + (t10 - t00) * tx;
-    float bot = t01 + (t11 - t01) * tx;
-    float wEff = top + (bot - top) * ty;
+    else
+    {
+        float top = t00 + (t10 - t00) * tx;
+        float bot = t01 + (t11 - t01) * tx;
+        wEff = top + (bot - top) * ty;
+    }
     return (wEff > 0.0) ? (-wEff * diff) : 0.0;
 }
 )GLSL";
@@ -2711,7 +2774,10 @@ if (cellCacheOk)
         if (!leanLumaReuse)
             td_c3_cd_cr[slot] = texelFetch(cell_diag_cr, ivec2(bIdx * TD_CW + ncx, ncy), 0);
         if (reuseLumaW && bIdx < K)
-            td_c3_mg[slot] = texelFetch(motion_gate, ivec2(bIdx * TD_CW + ncx, ncy), 0).xy;
+        {
+            vec4 mgC = texelFetch(motion_gate, ivec2(bIdx * TD_CW + ncx, ncy), 0);
+            td_c3_mg[slot] = vec3(mgC.x, mgC.y, mgC.w);
+        }
     }
     if (tid < cellCount)
     {
@@ -2802,26 +2868,29 @@ if (refOk1) refMH1.xy = refMH1.xy - refL1;
 if (refOk2) refMH2.xy = refMH2.xy - refL2;
 #endif
 
-vec2 mgOwn0 = reuseLumaW ? (useCache ? td_c3_mg[0 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(0 * TD_CW + cx, cy), 0).xy) : vec2(1.0);
-vec2 mgOwn1 = (reuseLumaW && K > 1) ? (useCache ? td_c3_mg[1 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(1 * TD_CW + cx, cy), 0).xy) : vec2(1.0);
-vec2 mgOwn2 = (reuseLumaW && K > 2) ? (useCache ? td_c3_mg[2 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(2 * TD_CW + cx, cy), 0).xy) : vec2(1.0);
+vec3 mgOwn0 = reuseLumaW ? (useCache ? td_c3_mg[0 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(0 * TD_CW + cx, cy), 0).xyw) : vec3(1.0);
+vec3 mgOwn1 = (reuseLumaW && K > 1) ? (useCache ? td_c3_mg[1 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(1 * TD_CW + cx, cy), 0).xyw) : vec3(1.0);
+vec3 mgOwn2 = (reuseLumaW && K > 2) ? (useCache ? td_c3_mg[2 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(2 * TD_CW + cx, cy), 0).xyw) : vec3(1.0);
 int wSlot0 = reuseLumaW ? td_luma_slot(0) : 0;
 int wSlot1 = reuseLumaW ? td_luma_slot(1) : 1;
 int wSlot2 = reuseLumaW ? td_luma_slot(2) : 2;
 
+bool realTimeLmOnly = (u_realtime_lm_only > 0.5);
 vec2 totalDelta = vec2(0.0);
 vec2 sumBandVar = vec2(0.0);
 for (int b = 0; b < 3; ++b)
 {
+    if (realTimeLmOnly && b == 2)
+        continue;
     if (reuseLumaW && (cellFocusVeto || (cellDefoc && (b >= 1 || !bokehAllowL))))
         continue;
     vec2 curB = (b == 0) ? curL : ((b == 1) ? curMH.xy : curMH.zw);
     vec2 r0B  = (b == 0) ? refL0 : ((b == 1) ? refMH0.xy : refMH0.zw);
     vec2 r1B  = (b == 0) ? refL1 : ((b == 1) ? refMH1.xy : refMH1.zw);
     vec2 r2B  = (b == 0) ? refL2 : ((b == 1) ? refMH2.xy : refMH2.zw);
-    float mg0 = (b == 0) ? mgOwn0.x : mgOwn0.y;
-    float mg1 = (b == 0) ? mgOwn1.x : mgOwn1.y;
-    float mg2 = (b == 0) ? mgOwn2.x : mgOwn2.y;
+    float mg0 = (b == 0) ? mgOwn0.x : ((b == 1) ? mgOwn0.y : mgOwn0.z);
+    float mg1 = (b == 0) ? mgOwn1.x : ((b == 1) ? mgOwn1.y : mgOwn1.z);
+    float mg2 = (b == 0) ? mgOwn2.x : ((b == 1) ? mgOwn2.y : mgOwn2.z);
     float fallbackBandVar = (u_a2_valid > 0.5) ? (u_a2_total_var * cellStepScaleSq * td_band_gain(b)) : 0.0;
     int bOff = b * 16;
 
@@ -2878,11 +2947,11 @@ for (int b = 0; b < 3; ++b)
         if (allowBlend)
         {
             bandDelta += td_c3_accum_ref(refOk0, 0, wSlot0, reuseLumaW, ownActiveMask, mg0, curV, (chIdx == 0) ? r0B.x : r0B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         ownW, w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
             bandDelta += td_c3_accum_ref(refOk1, 1, wSlot1, reuseLumaW, ownActiveMask, mg1, curV, (chIdx == 0) ? r1B.x : r1B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         ownW, w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
             bandDelta += td_c3_accum_ref(refOk2, 2, wSlot2, reuseLumaW, ownActiveMask, mg2, curV, (chIdx == 0) ? r2B.x : r2B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         ownW, w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
         }
         if (abs(bandDelta) > 0.0)
             bandDelta = clamp(bandDelta, -bound, bound);
@@ -3463,6 +3532,69 @@ if (u_fade_keep < 1.0) outD *= u_fade_keep;
 imageStore(out_coded_delta, p, vec4(outD, 0.0, 0.0));
 )GLSL";
 
+		// ---- PASS C4-LM-ONLY (Pass 4 SC-11 realTimeLmOnly): Ultra-light 0-LDS L+M apply skipping Layer-4 blur & smooth guard ----
+		// Dispatch: TD_CW x TD_CH workgroups of 8x8 (0 LDS, 0 barriers; writes out_coded_delta and zeroes guard_cell).
+		constexpr const char* kPassChromaApplyLmOnly = R"GLSL(
+ivec2 cell = ivec2(gl_WorkGroupID.xy);
+if (cell.x >= TD_CW || cell.y >= TD_CH)
+    return;
+int lx = int(gl_LocalInvocationID.x);
+int ly = int(gl_LocalInvocationID.y);
+if (lx == 0 && ly == 0)
+    imageStore(guard_cell, cell, vec4(0.0));
+
+int cax0 = int(round(u_cax0));
+int cay0 = int(round(u_cay0));
+int cax1 = int(round(u_cax1));
+int cay1 = int(round(u_cay1));
+bool validRect = (cax1 > cax0) && (cay1 > cay0);
+bool bokehAllowL = (u_bokeh_mode > 0.5);
+bool leanLumaReuse = (u_lean_luma_reuse > 0.5);
+
+vec4 priorTexel = texelFetch(cell_prior, cell, 0);
+int expFocusBits = int(round(priorTexel.y));
+bool cellVetoed = ((u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5)) ||
+                  ((expFocusBits & 1) != 0) ||
+                  (!leanLumaReuse && (texelFetch(cell_own_grain, cell, 0).w > 0.5)) ||
+                  (((expFocusBits & 2) != 0) && !bokehAllowL);
+
+int cellStartX = (cell.x == 0) ? 0 : max(0, int(floor(td_luma_to_coded_x(float(cell.x * TD_CELL_PX)))));
+while (cellStartX < TD_CH_W && td_coded_to_luma_cell(ivec2(cellStartX, 0)).x < cell.x) ++cellStartX;
+int cellEndX = (cell.x == TD_CW - 1) ? TD_CH_W : min(TD_CH_W, int(ceil(td_luma_to_coded_x(float((cell.x + 1) * TD_CELL_PX)))) + 1);
+while (cellEndX > cellStartX && td_coded_to_luma_cell(ivec2(cellEndX - 1, 0)).x > cell.x) --cellEndX;
+int cellStartY = (cell.y == 0) ? 0 : max(0, int(floor(td_luma_to_coded_y(float(cell.y * TD_CELL_PX)))));
+while (cellStartY < TD_CH_H && td_coded_to_luma_cell(ivec2(0, cellStartY)).y < cell.y) ++cellStartY;
+int cellEndY = (cell.y == TD_CH - 1) ? TD_CH_H : min(TD_CH_H, int(ceil(td_luma_to_coded_y(float((cell.y + 1) * TD_CELL_PX)))) + 1);
+while (cellEndY > cellStartY && td_coded_to_luma_cell(ivec2(0, cellEndY - 1)).y > cell.y) --cellEndY;
+
+int cellW = max(0, cellEndX - cellStartX);
+int cellH = max(0, cellEndY - cellStartY);
+int subX = max(1, (cellW + 7) / 8);
+int subY = max(1, (cellH + 7) / 8);
+for (int sy = 0; sy < subY; ++sy)
+{
+    for (int sx = 0; sx < subX; ++sx)
+    {
+        int ox = sx * 8 + lx;
+        int oy = sy * 8 + ly;
+        ivec2 p = ivec2(cellStartX + ox, cellStartY + oy);
+        if (ox < cellW && oy < cellH && p.x < TD_CH_W && p.y < TD_CH_H && td_coded_to_luma_cell(p) == cell)
+        {
+            bool inAct = validRect && (p.x >= cax0) && (p.x < cax1) && (p.y >= cay0) && (p.y < cay1);
+            vec2 outD = vec2(0.0);
+            if (inAct && !cellVetoed)
+            {
+                outD = texelFetch(coded_delta_raw, p, 0).xy;
+                if (td_is_bad(outD.x)) outD.x = 0.0;
+                if (td_is_bad(outD.y)) outD.y = 0.0;
+                if (u_fade_keep < 1.0) outD *= u_fade_keep;
+            }
+            imageStore(out_coded_delta, p, vec4(outD, 0.0, 0.0));
+        }
+    }
+}
+)GLSL";
+
 		// ---- CHR-HIGH-3: Zero cell diagnostics cleanly when reuseLumaWeightsGpu skips Pass C2A/C2B ----
 		constexpr const char* kPassChromaZeroDiag = R"GLSL(
 ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
@@ -3629,6 +3761,21 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		const CellMotionField* lumaMotion = nullptr;
 		bool isExactCopyOfCurrent = false;
 		Homography3x3 cameraHomography;          // Optional P7 3x3 camera homography (sited coded->luma->H->coded on Camera cells)
+		bool hasCameraHomography = false;        // Pass 4 convenience mirror of cameraHomography.valid
+		int frameSpan = 1;                       // Pass 4 frame separation |t_cur - t_ref| for per-frame speed normalization
+
+		bool HasCameraHomography() const { return hasCameraHomography || cameraHomography.valid; }
+		Homography3x3 ResolvedCameraHomography() const
+		{
+			Homography3x3 out = cameraHomography;
+			if (hasCameraHomography) out.valid = true;
+			return out;
+		}
+		void SetCameraHomography(const std::array<double, 9>& h)
+		{
+			cameraHomography = Homography3x3::FromRowMajor9(h);
+			hasCameraHomography = true;
+		}
 	};
 	using ChromaGpuReferenceInput = ChromaGpuRefInput;
 
@@ -3660,6 +3807,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		pl_tex motionMetaTex = nullptr;
 		pl_tex cellPriorTex = nullptr;
 		pl_tex faceMaskTex = nullptr;
+		pl_tex fastObjectMaskTex = nullptr;      // Pass 4 optional per-cell hard-0 fast-object mask (cw x ch R32F)
 
 		// Optional CPU fallback vectors when corresponding GPU textures above are null.
 		std::vector<double> retainedGrainVarCb;
@@ -3668,6 +3816,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		const std::vector<uint8_t>* explicitFocusChangeCells = nullptr;
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr;
 		const std::vector<uint8_t>* faceMask = nullptr;
+		const std::vector<uint8_t>* fastObjectMask = nullptr; // Pass 4 optional per-cell (cw * ch) hard-0 fast-object veto hook
 
 		// Coding step prior (1:1 parity with TdV2ChromaEngine).
 		bool hasStepPrior = false;
@@ -3684,6 +3833,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		bool hasAnchorMotion = false;            // H2: Optional composed motion from current frame -> persistent GPU chroma anchor bank
 		const CellMotionField* anchorLumaMotion = nullptr;
 		Homography3x3 anchorCameraHomography;
+		int anchorFrameSpan = 1;                 // Pass 4 frame separation for anchor motion normalization
 		PsdShape psdShape;                       // Optional P10g grain PSD shape multipliers (default 1.0 white-noise identity)
 
 		// Optional precomputed luma cell weights, diagonal variance, and motion-gate textures (3*cw x ch RGBA32F) for Plan 6.6 + Pass 3A:
@@ -3738,6 +3888,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		bool resyncReset = false;                // s3.5: cold-start resync flush (no frame-0 seed)
 		bool fadeFrozenAnchor = false;           // s3.5: U7 fade froze GPU chroma anchor updates
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped anchor update
+		bool realTimeLmOnlyActive = false;       // Pass 4 SC-11: true when realTimeLmOnly L+M tier skipped H & Layer-4
+		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;
@@ -3781,6 +3933,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		bool resyncReset = false;                // s3.5: cold-start resync flush (no frame-0 seed)
 		bool fadeFrozenAnchor = false;           // s3.5: U7 fade froze GPU chroma anchor updates
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped anchor update
+		bool realTimeLmOnlyActive = false;       // Pass 4 SC-11: true when realTimeLmOnly L+M tier skipped H & Layer-4
+		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;
@@ -4009,7 +4163,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				DestroyPrivateScratch(gpu);
 				for (pl_tex* t : {
 					&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
-					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_,
+					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 					&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &ebPriorTex_, &ebPriorRawTex_,
 					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &inLumaCellWeightsTex_ })
@@ -4028,7 +4182,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					&privMotionGate_, &privWeightsCb_, &privWeightsCr_, &privDiagCb_, &privDiagCr_,
 					&privStatsCb_, &privStatsCr_, &privOwnGrain_, &privWarpDiag_, &privDiagFlags_, &privGuardCell_,
 					&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
-					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_,
+					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 					&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &ebPriorTex_, &ebPriorRawTex_,
 					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &inLumaCellWeightsTex_ })
@@ -4043,7 +4197,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			uint64_t total = 0;
 			for (pl_tex t : {
 				inRecUvTex_, inRecRgbTex_, inCleanUvTex_, inRefUvTex_, chromaAnchorUvTex_,
-				inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_,
+				inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 				outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
 				outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, ebPriorTex_, ebPriorRawTex_,
 				chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, inLumaCellWeightsTex_ })
@@ -4103,7 +4257,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			{
 				const bool isRgb = (deliveredFormat == DeliveredChromaFormat::Rgb444);
 				total += (3u * cells) * (2u * bRGBA32);      // inMotionVecTex_, inMotionMetaTex_
-				total += cells * (bRGBA32 + bR32);           // inCellPriorTex_, inFaceMaskTex_
+				total += cells * (bRGBA32 + 2u * bR32);      // inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_
 				total += dPx * (isRgb ? bRGBA32 : bRG32);    // inRecRgbTex_ or inRecUvTex_
 				total += dPx * bRG32;                        // inCleanUvTex_
 				total += cPx * bRG32;                        // outCodedDeltaTex_
@@ -4262,6 +4416,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			out.resyncReset = false;
 			out.fadeFrozenAnchor = false;
 			out.pulldownRepeatSkipped = false;
+			out.realTimeLmOnlyActive = false;
+			out.fastObjectMaskedCells = 0;
 			out.scratchShort = false;
 			out.succeeded = false;
 			out.lastError.clear();
@@ -4346,7 +4502,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			{
 				const pl_tex inputs[] = {
 					in.receivedTex, in.cleanUvTex, in.prevPeak.cleanUvTex, in.nextPeak.cleanUvTex,
-					in.motionVecTex, in.motionMetaTex, in.cellPriorTex, in.faceMaskTex
+					in.motionVecTex, in.motionMetaTex, in.cellPriorTex, in.faceMaskTex, in.fastObjectMaskTex
 				};
 				const pl_tex outputs[] = {
 					out.outCodedDeltaTex, out.outDeliveredUvTex, out.outDeliveredRgbTex, out.outDeliveredDeltaTex
@@ -4391,6 +4547,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					standIns->Engage(StandInKind::FaceMaskSizeMismatch, "TdV2ChromaGpuEngine faceMaskTex dimension mismatch");
 				return failVisible("TdV2ChromaGpuEngine faceMaskTex dimension mismatch", StandInKind::GpuDispatchFailed);
 			}
+			if (!checkDim(in.fastObjectMaskTex, cw, ch))
+				return failVisible("TdV2ChromaGpuEngine fastObjectMaskTex dimension mismatch", StandInKind::GpuDispatchFailed);
 			if (!checkDim(out.outDeliveredUvTex, dW, dH) || !checkDim(out.outDeliveredRgbTex, dW, dH) || !checkDim(out.outDeliveredDeltaTex, dW, dH))
 				return failVisible("TdV2ChromaGpuEngine delivered output texture dimension mismatch", StandInKind::GpuDispatchFailed);
 
@@ -4421,6 +4579,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				CellMotionField motion;
 				bool isExactCopy = false;
 				Homography3x3 cameraHomography;
+				int frameSpan = 1;
 			};
 			const bool hasPrepackedMotion = (in.motionVecTex != nullptr && in.motionMetaTex != nullptr);
 			std::vector<ChromaRefSpec> refSpecs;
@@ -4442,7 +4601,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				sp.motionSlot = slot;
 				sp.refRole = role;
 				sp.isExactCopy = rIn.isExactCopyOfCurrent;
-				sp.cameraHomography = rIn.cameraHomography;
+				sp.cameraHomography = rIn.ResolvedCameraHomography();
+				sp.frameSpan = rIn.frameSpan > 0 ? rIn.frameSpan : 1;
 				if (!hasPrepackedMotion)
 				{
 					if (rIn.lumaMotion == nullptr)
@@ -4517,6 +4677,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 						ancRef.cleanUvTex = chromaAnchorUvTex_;
 						ancRef.lumaMotion = in.hasAnchorMotion ? in.anchorLumaMotion : nullptr;
 						ancRef.cameraHomography = in.anchorCameraHomography;
+						ancRef.frameSpan = in.anchorFrameSpan > 0 ? in.anchorFrameSpan : 1;
 						tryAddRef(ancRef, 2, static_cast<int>(RefRole::PrevPeak2));
 					}
 				}
@@ -5017,6 +5178,40 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uHasFaceMask = hasFaceMask ? 1.0f : 0.0f;
 			pl_tex faceMaskBind = hasFaceMask ? faceMaskTex : sc.warpedUv;
 
+			pl_tex fastObjMaskTex = in.fastObjectMaskTex;
+			bool hasFastObjMask = (fastObjMaskTex != nullptr);
+			size_t cpuFastObjMasked = 0;
+			if (!hasFastObjMask && in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
+			{
+				std::vector<float> foBuf(numCells, 0.0f);
+				for (size_t i = 0; i < numCells; ++i)
+				{
+					if (i < in.fastObjectMask->size() && (*in.fastObjectMask)[i] != 0u)
+					{
+						foBuf[i] = 1.0f;
+						++cpuFastObjMasked;
+					}
+				}
+				if (cpuFastObjMasked > 0)
+				{
+					if (!Detail::EnsureTex(gpu, inFastObjectMaskTex_, cw, ch, fmtR32, true, false, true, false) ||
+					    !Detail::UploadFloats(gpu, inFastObjectMaskTex_, foBuf.data()))
+						return failVisible("TdV2ChromaGpuEngine fastObjectMask upload failed", StandInKind::GpuDispatchFailed);
+					fastObjMaskTex = inFastObjectMaskTex_;
+					hasFastObjMask = true;
+				}
+			}
+			const float uHasFastObjMask = hasFastObjMask ? 1.0f : 0.0f;
+			const float uEnableTrajDilation = cfg_.enableTrajectoryMotionDilation ? 1.0f : 0.0f;
+			out.fastObjectMaskedCells = cpuFastObjMasked;
+			if (hasFastObjMask && standIns != nullptr)
+				standIns->Engage(StandInKind::FastObjectMaskActive, "TdV2ChromaGpuEngine fastObjectMask hard-0 veto active");
+			const bool realTimeLmOnly = cfg_.realTimeLmOnly;
+			const float uRealTimeLmOnly = realTimeLmOnly ? 1.0f : 0.0f;
+			out.realTimeLmOnlyActive = realTimeLmOnly;
+			if (realTimeLmOnly && standIns != nullptr)
+				standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2ChromaGpuEngine realTimeLmOnly L+M tier active (H untouched, Layer-4 skipped)");
+
 			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
 			const double s1Sq = VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine;
 			const double s2Sq = VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase;
@@ -5180,30 +5375,42 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			out.reusedLumaMotionGate = canReuseLumaMg;
 			if (!canReuseLumaMg)
 			{
+				const float uFrameSpan0 = static_cast<float>((K > 0 && refSpecs[0].frameSpan > 0) ? refSpecs[0].frameSpan : 1);
+				const float uFrameSpan1 = static_cast<float>((K > 1 && refSpecs[1].frameSpan > 0) ? refSpecs[1].frameSpan : 1);
+				const float uFrameSpan2 = static_cast<float>((K > 2 && refSpecs[2].frameSpan > 0) ? refSpecs[2].frameSpan : 1);
+				pl_tex fastObjBind = hasFastObjMask ? fastObjMaskTex : sc.ownGrain;
 				std::string mgHdr = Detail::StaticGeomDefines(in.lumaW, in.lumaH, cw, ch, cellPx);
 				mgHdr += VpvGpu::DefineInt("TD_CLS_OBJECT", static_cast<int>(RegionMotionClass::Object));
 				mgHdr += VpvGpu::DefineInt("TD_CLS_OVERLAY", static_cast<int>(RegionMotionClass::Overlay));
 				mgHdr += VpvGpu::DefineInt("TD_CLS_DYN_TEX", static_cast<int>(RegionMotionClass::DynamicTexture));
+				mgHdr += VpvGpu::DefineInt("TD_MAX_TRAJ_CELLS", kMaxTrajectoryDilationCells);
 				mgHdr += VpvGpu::Define("TD_STILL_SPEED", kStillObjectSpeedPx);
 				mgHdr += VpvGpu::Define("TD_FAST_CUTOFF", kFastObjectCutoffPx);
+				mgHdr += VpvGpu::Define("TD_FAST_FINE_CUTOFF", kFastFineCutoffPx);
 				mgHdr += VpvGpu::Define("TD_HARD_FB_OCCLUSION_PX", kHardFbOcclusionPx);
 				mgHdr += Shaders::kCoreHelpers;
 				mgHdr += Shaders::kPass1MotionGateHeader;
-				pl_shader_desc dmg[3] = {
+				pl_shader_desc dmg[4] = {
 					VpvGpu::Sampled("motion_vec", motionVecTex),
 					VpvGpu::Sampled("motion_meta", motionMetaTex),
+					VpvGpu::Sampled("fast_object_mask", fastObjBind),
 					VpvGpu::Storage("motion_gate", sc.motionGate)
 				};
-				pl_shader_var vmg[7] = {
+				pl_shader_var vmg[12] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_ref_motion_slot_0", &uRefSlot0),
 					VpvGpu::Var("u_ref_motion_slot_1", &uRefSlot1),
 					VpvGpu::Var("u_ref_motion_slot_2", &uRefSlot2),
+					VpvGpu::Var("u_frame_span_0", &uFrameSpan0),
+					VpvGpu::Var("u_frame_span_1", &uFrameSpan1),
+					VpvGpu::Var("u_frame_span_2", &uFrameSpan2),
 					VpvGpu::Var("u_motion_meta_has_conf", &uMotionMetaHasConf),
 					VpvGpu::Var("u_motion_meta_has_fb", &uMotionMetaHasFb),
-					VpvGpu::Var("u_enable_hard_fb_gate", &uEnableHardFbGate)
+					VpvGpu::Var("u_enable_hard_fb_gate", &uEnableHardFbGate),
+					VpvGpu::Var("u_enable_traj_dilation", &uEnableTrajDilation),
+					VpvGpu::Var("u_has_fast_obj_mask", &uHasFastObjMask)
 				};
-				if (!runPass("td_v2_c1_motion_gate", mgHdr, Shaders::kPass1MotionGate, dmg, 3, vmg, 7,
+				if (!runPass("td_v2_c1_motion_gate", mgHdr, Shaders::kPass1MotionGate, dmg, 4, vmg, 12,
 				             Detail::GroupsFor(K * cw, 16), Detail::GroupsFor(ch, 16), 16, 16))
 				{
 					return failVisible("td_v2_c1_motion_gate dispatch failed", StandInKind::GpuDispatchFailed);
@@ -5513,7 +5720,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Storage("warp_diag", dstWarpDiag),
 					VpvGpu::Storage("proj_ir", chProjIrTex_)
 				};
-				pl_shader_var v2a[20] = {
+				pl_shader_var v2a[21] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -5528,11 +5735,12 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_coarse_only", &uCoarseOnly),
 					VpvGpu::Var("u_cell_prior_has_step_scale", &uPriorHasStep),
 					VpvGpu::Var("u_step_noise_var", &uStepNoiseVarCh),
-					VpvGpu::Var("u_structure_floor", &uStructureFloorCh)
+					VpvGpu::Var("u_structure_floor", &uStructureFloorCh),
+					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
 				const size_t sh2a = (1950u + 480u + 64u + 60u + 8u) * sizeof(float);
 				const std::string c2aBody = ChromaShaders::BuildPassChromaCellStatsBody();
-				if (!runPass("td_v2_c2a_cell_stats", c2aHdr, c2aBody.c_str(), d2a, 19, v2a, 20, cw, ch, 8, 8, sh2a))
+				if (!runPass("td_v2_c2a_cell_stats", c2aHdr, c2aBody.c_str(), d2a, 19, v2a, 21, cw, ch, 8, 8, sh2a))
 					return failVisible("td_v2_c2a_cell_stats dispatch failed", StandInKind::GpuDispatchFailed);
 
 				// ---- PASS C2EB (PROD-GPU-BUG-1 / PROD-GPU-BUG-4 / PROD-GPU-BUG-18): Parallel Prep + Torben 24-Step Median ----
@@ -5565,7 +5773,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Sampled("proj_ir", chProjIrTex_),
 					VpvGpu::Storage("eb_scratch", ebScratchTex_)
 				};
-				pl_shader_var v2ebPrep[23] = {
+				pl_shader_var v2ebPrep[24] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_pool_r_l", &uPoolRL), VpvGpu::Var("u_pool_r_m", &uPoolRM), VpvGpu::Var("u_pool_r_h", &uPoolRH),
 					VpvGpu::Var("u_ref_role_0", &uRefRole0), VpvGpu::Var("u_ref_role_1", &uRefRole1), VpvGpu::Var("u_ref_role_2", &uRefRole2),
@@ -5577,9 +5785,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_cell_prior_has_step_scale", &uPriorHasStep),
 					VpvGpu::Var("u_psd_low", &uPsdLow), VpvGpu::Var("u_psd_mid", &uPsdMid), VpvGpu::Var("u_psd_fine", &uPsdFine),
 					VpvGpu::Var("u_coarse_only", &uCoarseOnly),
-					VpvGpu::Var("u_activity_tex_floor", &uActivityTexFloor)
+					VpvGpu::Var("u_activity_tex_floor", &uActivityTexFloor),
+					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
-				if (!runPass("td_v2_c2eb_prep", c2ebPrepHdr, ChromaShaders::kPassChromaEbPriorPrep, d2ebPrep, 9, v2ebPrep, 23,
+				if (!runPass("td_v2_c2eb_prep", c2ebPrepHdr, ChromaShaders::kPassChromaEbPriorPrep, d2ebPrep, 9, v2ebPrep, 24,
 				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
 					return failVisible("td_v2_c2eb_prep dispatch failed", StandInKind::GpuDispatchFailed);
 
@@ -5617,7 +5826,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Sampled("eb_scratch", ebScratchTex_),
 					VpvGpu::Storage("eb_prior", gpuChHistReady ? ebPriorRawTex_ : ebPriorTex_)
 				};
-				const size_t sh2eb = (256u * 6u + 12u) * sizeof(float);
+				const size_t sh2eb = (256u * 8u + 14u) * sizeof(float);
 				if (!runPass("td_v2_c2eb_prior_reduce", c2ebRedHdr, ChromaShaders::kPassChromaEbPriorReduce, d2eb, 2, nullptr, 0, 6, 2, 16, 16, sh2eb))
 					return failVisible("td_v2_c2eb_prior_reduce dispatch failed", StandInKind::GpuDispatchFailed);
 
@@ -5759,7 +5968,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Storage("cell_diag_flags", dstDiagFlags)
 				};
 				const float uEnableDpbBankV2 = cfg_.enableDpbDetailBankV2 ? 1.0f : 0.0f;
-				pl_shader_var v2b[35] = {
+				pl_shader_var v2b[36] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_pool_r_l", &uPoolRL), VpvGpu::Var("u_pool_r_m", &uPoolRM), VpvGpu::Var("u_pool_r_h", &uPoolRH),
 					VpvGpu::Var("u_estimator", &uEstimator),
@@ -5783,10 +5992,11 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_activity_tex_floor", &uActivityTexFloor),
 					VpvGpu::Var("u_reuse_luma_weights", &uReuseLumaWeights),
 					VpvGpu::Var("u_fade_keep", &uFadeKeep),
-					VpvGpu::Var("u_enable_dpb_bank_v2", &uEnableDpbBankV2)
+					VpvGpu::Var("u_enable_dpb_bank_v2", &uEnableDpbBankV2),
+					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
 				const std::string c2bBody = ChromaShaders::BuildPassChromaMergeSolveBody();
-				if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, 14, v2b, 35,
+				if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, 14, v2b, 36,
 				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(2 * ch, 8), 8, 8))
 				{
 					return failVisible("td_v2_c2b_merge_solve dispatch failed", StandInKind::GpuDispatchFailed);
@@ -5853,7 +6063,7 @@ float td_huber_taper(float diffSq, float diagC)
 					VpvGpu::Sampled("cell_prior", cellPriorTex), VpvGpu::Sampled("face_mask", faceMaskBind),
 					VpvGpu::Storage("coded_delta_raw", sc.codedDeltaRaw)
 				};
-				pl_shader_var v3[24] = {
+				pl_shader_var v3[25] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -5871,16 +6081,42 @@ float td_huber_taper(float diffSq, float diagC)
 					VpvGpu::Var("u_bokeh_mode", &uBokehMode),
 					VpvGpu::Var("u_luma_slot_0", &uLumaSlot0),
 					VpvGpu::Var("u_luma_slot_1", &uLumaSlot1),
-					VpvGpu::Var("u_luma_slot_2", &uLumaSlot2)
+					VpvGpu::Var("u_luma_slot_2", &uLumaSlot2),
+					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
-				const size_t shC3 = (48u * 16u + 48u * 2u + 16u * 5u) * sizeof(float);
-				if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::kPassChromaBlendBound, d3, 17, v3, 24, cGx, cGy, 16, 16, shC3))
+				const size_t shC3 = (48u * 16u + 48u * 3u + 16u * 5u) * sizeof(float);
+				if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::kPassChromaBlendBound, d3, 17, v3, 25, cGx, cGy, 16, 16, shC3))
 					return failVisible("td_v2_c3_blend_bound dispatch failed", StandInKind::GpuDispatchFailed);
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::TransformUnknownBound);
 			}
 
-			// ---- PASS C4 (+ optional C4B L-3 Smooth Layer-4 Guard): Fused LDS Layer-4 TdGuardPort ----
+			// ---- PASS C4 (+ optional C4B L-3 Smooth Layer-4 Guard): Fused LDS Layer-4 TdGuardPort (skipped on SC-11 realTimeLmOnly) ----
+			if (realTimeLmOnly)
+			{
+				pl_tex c4FaceBind = hasFaceMask ? faceMaskTex : sc.bandTmpCb;
+				const float uFadeKeepChroma = (reuseLumaWeightsGpu || cfg_.enableDpbDetailBankV2) ? 1.0f : uFadeKeep;
+				const std::string c4LmHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers;
+				pl_shader_desc d4lm[6] = {
+					VpvGpu::Sampled("coded_delta_raw", sc.codedDeltaRaw),
+					VpvGpu::Sampled("cell_prior", cellPriorTex),
+					VpvGpu::Sampled("face_mask", c4FaceBind),
+					VpvGpu::Sampled("cell_own_grain", sc.ownGrain),
+					VpvGpu::Storage("out_coded_delta", out.outCodedDeltaTex),
+					VpvGpu::Storage("guard_cell", dstGuardCell)
+				};
+				pl_shader_var v4lm[10] = {
+					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
+					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
+					VpvGpu::Var("u_cshift_x", &uCShiftX), VpvGpu::Var("u_cshift_y", &uCShiftY),
+					VpvGpu::Var("u_bokeh_mode", &uBokehMode), VpvGpu::Var("u_has_face_mask", &uHasFaceMask),
+					VpvGpu::Var("u_fade_keep", &uFadeKeepChroma),
+					VpvGpu::Var("u_lean_luma_reuse", &uLeanLumaReuse)
+				};
+				if (!runPass("td_v2_c4_apply_lm_only", c4LmHdr, ChromaShaders::kPassChromaApplyLmOnly, d4lm, 6, v4lm, 10, cw, ch, 8, 8))
+					return failVisible("td_v2_c4_apply_lm_only dispatch failed", StandInKind::GpuDispatchFailed);
+			}
+			else
 			{
 				const bool smoothGuard = cfg_.enableSmoothLayer4Guard;
 				const float uStoreFineDiff = smoothGuard ? 1.0f : 0.0f;
@@ -6116,6 +6352,8 @@ float td_huber_taper(float diffSq, float diagC)
 			gIn.explicitFocusChangeCells = in.explicitFocusChangeCells;
 			gIn.explicitDefocusedCells = in.explicitDefocusedCells;
 			gIn.faceMask = in.faceMask;
+			gIn.fastObjectMask = in.fastObjectMask;
+			gIn.anchorFrameSpan = in.anchorFrameSpan;
 			gIn.hasStepPrior = in.hasStepPrior;
 			gIn.transformIdentified8x8 = in.transformIdentified8x8;
 			gIn.estimatedStepDelta = in.estimatedStepDelta;
@@ -6219,7 +6457,9 @@ float td_huber_taper(float diffSq, float diagC)
 				gIn.prevPeak.cleanUvTex = tmpPrevTex;
 				gIn.prevPeak.lumaMotion = in.prevPeak.lumaMotion;
 				gIn.prevPeak.isExactCopyOfCurrent = in.prevPeak.isExactCopyOfCurrent;
-				gIn.prevPeak.cameraHomography = in.prevPeak.cameraHomography;
+				gIn.prevPeak.cameraHomography = in.prevPeak.ResolvedCameraHomography();
+				gIn.prevPeak.hasCameraHomography = in.prevPeak.HasCameraHomography();
+				gIn.prevPeak.frameSpan = in.prevPeak.frameSpan;
 			}
 			if (in.nextPeak.cleanCb != nullptr && in.nextPeak.cleanCr != nullptr)
 			{
@@ -6231,7 +6471,9 @@ float td_huber_taper(float diffSq, float diagC)
 				gIn.nextPeak.cleanUvTex = tmpNextTex;
 				gIn.nextPeak.lumaMotion = in.nextPeak.lumaMotion;
 				gIn.nextPeak.isExactCopyOfCurrent = in.nextPeak.isExactCopyOfCurrent;
-				gIn.nextPeak.cameraHomography = in.nextPeak.cameraHomography;
+				gIn.nextPeak.cameraHomography = in.nextPeak.ResolvedCameraHomography();
+				gIn.nextPeak.hasCameraHomography = in.nextPeak.HasCameraHomography();
+				gIn.nextPeak.frameSpan = in.nextPeak.frameSpan;
 			}
 
 			if (!Detail::EnsureTex(gpu, outCodedDeltaTex_, cW, cH, fmtRG32, true, true, false, true) ||
@@ -6287,6 +6529,8 @@ float td_huber_taper(float diffSq, float diagC)
 			res.resyncReset = gOut.resyncReset;
 			res.fadeFrozenAnchor = gOut.fadeFrozenAnchor;
 			res.pulldownRepeatSkipped = gOut.pulldownRepeatSkipped;
+			res.realTimeLmOnlyActive = gOut.realTimeLmOnlyActive;
+			res.fastObjectMaskedCells = gOut.fastObjectMaskedCells;
 			res.scratchShort = gOut.scratchShort;
 			res.lastError = gOut.lastError;
 			if (!ok)
@@ -6518,6 +6762,7 @@ float td_huber_taper(float diffSq, float diagC)
 		pl_tex inMotionMetaTex_ = nullptr;
 		pl_tex inCellPriorTex_ = nullptr;
 		pl_tex inFaceMaskTex_ = nullptr;
+		pl_tex inFastObjectMaskTex_ = nullptr;
 		pl_tex outCodedDeltaTex_ = nullptr;
 		pl_tex outDelivUvTex_ = nullptr;
 		pl_tex outDelivRgbTex_ = nullptr;

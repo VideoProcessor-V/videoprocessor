@@ -16,6 +16,7 @@
 #pragma once
 
 #include <VP-V/core/Ramp.h>
+#include <VP-V/core/RobustStats.h>
 #include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
@@ -943,6 +944,119 @@ namespace TdV2
 		return shrunk < cap ? shrunk : cap;
 	}
 
+	// ---- Pass 4 Fix 1: Orthogonal Bi-Prediction Residual U_perp^clean & Asymmetric Parseval Energy Deficit ----
+	// On bi-predicted B-frames (X = alpha*y_1 + (1-alpha)*y_2 + e_own), the Three-Cornered Hat cross-moment
+	// C_12 = E[d_1 d_2] = E[e_own^2] - alpha*(1-alpha)*E[(e_1 - e_2)^2] turns algebraically negative, collapsing
+	// c_IV, A2e, EB, and A3 to ~0. The optimal convex projection weight alpha_hat minimizes E[(alpha*d_1 + (1-alpha)*d_2)^2]:
+	//   alpha_hat = clamp((C_22 - C_12) / (C_11 + C_22 - 2*C_12), 0, 1)
+	//   U_perp    = max(0, alpha_hat^2 * C_11 + (1 - alpha_hat)^2 * C_22 + 2 * alpha_hat * (1 - alpha_hat) * C_12) >= 0.
+	// For i.i.d. own-grain g_0, g_1, g_2 with band variance N_{g,b}, Var(alpha*d_1 + (1-alpha)*d_2) =
+	//   (1 + alpha_hat^2 + (1 - alpha_hat)^2) * N_{g,b},
+	// so subtracting that exact factor keeps U_perp^clean == 0.0 on pure film grain for every alpha_hat in [0, 1] (Rule 1).
+	inline double EstimateOrthogonalBiPredResidual(
+		double c11,
+		double c22,
+		double c12,
+		double retainedGrainVar,
+		double bandShare,
+		double psdScale = 1.0,
+		double subpixelAttenBias = 0.0)
+	{
+		if (!std::isfinite(c11) || !std::isfinite(c22) || !std::isfinite(c12) ||
+		    !std::isfinite(retainedGrainVar) || !std::isfinite(bandShare) ||
+		    !std::isfinite(psdScale) || !std::isfinite(subpixelAttenBias))
+		{
+			return 0.0;
+		}
+		const double d11 = c11 > 0.0 ? c11 : 0.0;
+		const double d22 = c22 > 0.0 ? c22 : 0.0;
+		const double denom = d11 + d22 - 2.0 * c12;
+		const double alpha = (denom > kSolveNumericalFloor)
+			? RampMath::Clamp01((d22 - c12) / denom)
+			: 0.5;
+		const double oneMinusA = 1.0 - alpha;
+		const double uPerp = alpha * alpha * d11 + oneMinusA * oneMinusA * d22 + 2.0 * alpha * oneMinusA * c12;
+		const double grainFactor = 1.0 + alpha * alpha + oneMinusA * oneMinusA;
+		const double grainTerm = grainFactor * (std::max)(0.0, retainedGrainVar) *
+		                         (std::max)(0.0, bandShare) * (std::max)(0.0, psdScale);
+		const double biasTerm = (std::max)(0.0, subpixelAttenBias);
+		const double clean = uPerp - grainTerm - biasTerm;
+		return (std::isfinite(clean) && clean > 0.0) ? clean : 0.0;
+	}
+
+	// Smooth C^1 bi-prediction indicator beta in [0, 1] derived from the null sampling standard error
+	// se_0 = sqrt(C_11 * C_22 / N_eff) of C_12 under independent errors (where E[C_12] = E[e_0^2] >= 0):
+	//   - Exactly 0.0 whenever C_12 >= 0 (100% preserves unbiased Three-Cornered Hat on independent-error frames).
+	//   - Smoothly ramps to 1.0 as C_12 goes negative below -1*se_0 (provable bi-prediction anti-correlation).
+	inline double ComputeBiPredIndicator(double c11, double c22, double c12, double nEff)
+	{
+		if (!std::isfinite(c11) || !std::isfinite(c22) || !std::isfinite(c12) || !std::isfinite(nEff) ||
+		    !(c12 < 0.0))
+		{
+			return 0.0;
+		}
+		const double effN = nEff > 1.0 ? nEff : 1.0;
+		const double pp = c11 > 0.0 ? c11 : 0.0;
+		const double nn = c22 > 0.0 ? c22 : 0.0;
+		const double se0 = std::sqrt((pp * nn) / effN);
+		if (!(se0 > kSolveNumericalFloor))
+			return 1.0;
+		return RampMath::Smoothstep(0.0, 1.0, (-c12) / se0);
+	}
+
+	// Asymmetric Parseval clean-energy deficit Delta E_{k,b}^+ = max(0, E_tilde_b(y_k) - E_tilde_b(X))
+	// for zero-mean detail bands (M, H). Breaks c_1 == c_2 symmetry in favor of sharper peaks and
+	// automatically abstains (returns 0.0) whenever reference k is not sharper than current frame X.
+	inline double EstimateEnergyDeficitC(
+		double refBandEnergy,
+		double curBandEnergy,
+		double retainedGrainVar,
+		double bandShare,
+		double psdScale = 1.0)
+	{
+		if (!std::isfinite(refBandEnergy) || !std::isfinite(curBandEnergy) ||
+		    !std::isfinite(retainedGrainVar) || !std::isfinite(bandShare) || !std::isfinite(psdScale))
+		{
+			return 0.0;
+		}
+		const double gTerm = (std::max)(0.0, retainedGrainVar) * (std::max)(0.0, bandShare) * (std::max)(0.0, psdScale);
+		const double cleanRef = (std::max)(0.0, refBandEnergy - gTerm);
+		const double cleanCur = (std::max)(0.0, curBandEnergy - gTerm);
+		const double deficit = cleanRef - cleanCur;
+		return (std::isfinite(deficit) && deficit > 0.0) ? deficit : 0.0;
+	}
+
+	// Decoupled A2e frame prior (Pass 4 Fix 1): exact 75th percentile (Q3) using integer ranks
+	// kLo = (3*(n-1))/4, kHi = (3*(n-1)+3)/4 (1:1 bit-exact with GPU 4-pass IEEE-754 radix select in kPass2EbPriorReduce),
+	// falling back cleanly to the positive active-cell mean when Q3 == 0 on sparsely damaged (<25% active) frames
+	// while remaining strictly 0.0 when all observations are zero.
+	inline double ComputeActiveA2ePriorQ3(std::vector<double>& samples)
+	{
+		if (samples.empty())
+			return 0.0;
+		double posSum = 0.0;
+		size_t posCnt = 0;
+		for (double& v : samples)
+		{
+			if (!std::isfinite(v) || v < 0.0)
+				v = 0.0;
+			if (v > 0.0)
+			{
+				posSum += v;
+				++posCnt;
+			}
+		}
+		const size_t n = samples.size();
+		const size_t kLo = (3u * (n - 1u)) / 4u;
+		const size_t kHi = (3u * (n - 1u) + 3u) / 4u;
+		const double vLo = RobustStats::NthSmallest(samples, kLo);
+		const double vHi = (kHi != kLo) ? RobustStats::NthSmallest(samples, kHi) : vLo;
+		const double q3 = 0.5 * (vLo + vHi);
+		if (q3 > 0.0)
+			return q3;
+		return (posCnt > 0u) ? (posSum / static_cast<double>(posCnt)) : 0.0;
+	}
+
 	// ---- Blind Estimator A2: Codec Rounding Prior (Two-Sided Exponential / Laplacian Quantization Cells, refs/111 s3.3) ----
 	// For step Delta, dead-zone offset phi (1/6 inter, 1/3 intra), dead-zone half-width theta = (1 - phi) * Delta,
 	// and zero-coefficient fraction pi0 in (0, 1):
@@ -1292,6 +1406,29 @@ namespace TdV2
 			return out;
 		}
 
+		// Construct from a row-major 3x3 projective matrix (P7/P9 camera homography).
+		static Homography3x3 FromRowMajor9(const double m[9], bool isValid = true)
+		{
+			Homography3x3 out;
+			if (m == nullptr)
+				return out;
+			for (int i = 0; i < 9; ++i)
+				out.h[i] = m[i];
+			out.valid = isValid && out.AllFinite();
+			return out;
+		}
+
+		static Homography3x3 FromRowMajor9(const float m[9], bool isValid = true)
+		{
+			Homography3x3 out;
+			if (m == nullptr)
+				return out;
+			for (int i = 0; i < 9; ++i)
+				out.h[i] = static_cast<double>(m[i]);
+			out.valid = isValid && out.AllFinite();
+			return out;
+		}
+
 		// Single-resample composition H_cur_to_key = H_prev_to_key * H_cur_to_prev (normalized by h[8]).
 		// Maps current-frame coordinates directly into keyframe-bank coordinates in ONE resample over 8-32+ frames.
 		// Fails closed (valid = false) on any non-finite entry or vanishing projective scale h[8].
@@ -1339,7 +1476,7 @@ namespace TdV2
 			if (!valid || !AllFinite())
 				return false;
 			const double w = h[6] * x + h[7] * y + h[8];
-			if (!std::isfinite(w) || std::fabs(w) <= kSolveNumericalFloor)
+			if (!std::isfinite(w) || std::fabs(w) <= kHomographyDenominatorFloor)
 				return false;
 			const double sx = (h[0] * x + h[1] * y + h[2]) / w;
 			const double sy = (h[3] * x + h[4] * y + h[5]) / w;
@@ -1434,6 +1571,11 @@ namespace TdV2
 		double psdFine = 1.0;
 		bool isExplicitBokeh = false;
 		bool opticalIsDefocused = false;
+		// Pass 4: Optional M-band energy & 3-sigma Parseval quantization RMS bound so lawful B-frame
+		// quantization blur (sqrt(refM2) - sqrt(curM2) <= quantMidRmsBound) is never mistaken for optical focus change.
+		double curM2 = 0.0;
+		std::array<double, kMaxBlendRefs> refM2 = {};
+		double quantMidRmsBound = 0.0;
 		// Optional external shared maps (< 0.0 means absent => derive internally from clean bands).
 		double extCurFocus = -1.0;
 		std::array<double, kMaxBlendRefs> extRefFocus = { -1.0, -1.0, -1.0, -1.0 };
@@ -1454,6 +1596,8 @@ namespace TdV2
 		// 1) P11 focus confidence in [0, 1]: 0 = defocused bokeh, 1 = sharp or flat neutral.
 		const double rawCurF = SmoothstepC1(in.fDefocus, in.fSharp, in.curFDebiased);
 		const bool hasExtCurF = std::isfinite(in.extCurFocus) && in.extCurFocus >= 0.0;
+		const double qMidBound = (std::isfinite(in.quantMidRmsBound) && in.quantMidRmsBound > 0.0) ? in.quantMidRmsBound : 0.0;
+		const double curMidRms = std::sqrt((std::max)(0.0, in.curM2));
 		if (hasExtCurF)
 		{
 			out.focusConf = RampMath::Clamp01(in.extCurFocus);
@@ -1471,7 +1615,11 @@ namespace TdV2
 		out.curIsOutOfFocus = in.isExplicitBokeh || (!hasExtCurF && in.opticalIsDefocused) || (out.focusConf < 0.5);
 
 		// 2) Per-reference |focus_ref_k - focus_cur| in [0, 1] focus space (for matched-focus bokeh tailoring).
+		// Pass 4: When external P11 is absent and a sharper peak's M-band RMS advantage lies within lawful B-frame
+		// quantization (sqrt(refM2) - sqrt(curM2) <= quantMidRmsBound), treat focus difference as quantization blur
+		// (focusDelta = 0) and avoid over-attenuating focusConf on quantized in-focus B-frames.
 		const int K = in.refCount < 0 ? 0 : (in.refCount > kMaxBlendRefs ? kMaxBlendRefs : in.refCount);
+		double quantProtectedFocusConf = out.focusConf;
 		for (int k = 0; k < K; ++k)
 		{
 			const bool hasExtRefF = std::isfinite(in.extRefFocus[k]) && in.extRefFocus[k] >= 0.0;
@@ -1486,9 +1634,24 @@ namespace TdV2
 				const double fCur = hasExtCurF ? RampMath::Clamp01(in.extCurFocus) : rawCurF;
 				const double fRef = hasExtRefF ? RampMath::Clamp01(in.extRefFocus[k])
 				                               : SmoothstepC1(in.fDefocus, in.fSharp, in.refFDebiased[k]);
-				out.focusDelta[k] = pairConf * std::fabs(fRef - fCur);
+				const double refMidRms = std::sqrt((std::max)(0.0, in.refM2[k]));
+				const bool withinQuantBlur = (!hasExtCurF && !hasExtRefF && qMidBound > 0.0 &&
+				                              !in.isExplicitBokeh && !in.opticalIsDefocused &&
+				                              fRef > fCur && (refMidRms - curMidRms) <= qMidBound);
+				if (withinQuantBlur)
+				{
+					out.focusDelta[k] = 0.0;
+					if (fRef > quantProtectedFocusConf)
+						quantProtectedFocusConf = fRef;
+				}
+				else
+				{
+					out.focusDelta[k] = pairConf * std::fabs(fRef - fCur);
+				}
 			}
 		}
+		if (!hasExtCurF && !in.isExplicitBokeh && !in.opticalIsDefocused)
+			out.focusConf = quantProtectedFocusConf;
 
 		// 3) P12 texture/detail density in [0, 1] (+/- 3 dB around 0-dB (M+H) quantization floor).
 		if (std::isfinite(in.extTextureDensity) && in.extTextureDensity >= 0.0)

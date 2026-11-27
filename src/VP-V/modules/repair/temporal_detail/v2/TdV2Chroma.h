@@ -1793,8 +1793,35 @@ namespace TdV2
 		const TdV2Plane* cleanCb = nullptr;           // Grain-free Cb (coded grid or delivered grid)
 		const TdV2Plane* cleanCr = nullptr;           // Grain-free Cr (coded grid or delivered grid)
 		const CellMotionField* lumaMotion = nullptr;  // Luma-grid Current -> Reference motion field
+		int frameSpan = 1;                            // Pass 4: positive frame distance |t_cur - t_ref| for per-frame speed normalization (>= 1)
 		bool isExactCopyOfCurrent = false;
 		Homography3x3 cameraHomography;               // Optional P7 3x3 camera homography (sited coded->luma->H->coded on Camera cells)
+		bool hasCameraHomography = false;             // Pass 4: convenience enable mirror alongside cameraHomography.valid
+
+		bool HasCameraHomography() const
+		{
+			return cameraHomography.valid || hasCameraHomography;
+		}
+
+		Homography3x3 ResolvedCameraHomography() const
+		{
+			Homography3x3 out = cameraHomography;
+			if (hasCameraHomography && !out.valid)
+				out.valid = true;
+			return out;
+		}
+
+		void SetCameraHomography(const double rowMajor[9], bool valid = true)
+		{
+			cameraHomography = Homography3x3::FromRowMajor9(rowMajor, valid);
+			hasCameraHomography = cameraHomography.valid;
+		}
+
+		void SetCameraHomography(const float rowMajor[9], bool valid = true)
+		{
+			cameraHomography = Homography3x3::FromRowMajor9(rowMajor, valid);
+			hasCameraHomography = cameraHomography.valid;
+		}
 	};
 
 	struct ChromaProcessInput
@@ -1839,6 +1866,7 @@ namespace TdV2
 		ChromaReferenceInput nextPeak;
 		CellMotionField anchorReadMotion;             // Luma-grid Current -> Anchor canvas motion field
 		bool hasAnchorReadMotion = false;
+		int anchorFrameSpan = 1;                      // Pass 4: positive frame span |t_cur - t_anchor| for per-frame speed normalization (>= 1)
 		bool enableAnchorCanvasRef = false;           // Owner D2 / CHR-HIGH-4: default OFF (also gated on cfg_.enableAnchoredCarry)
 		bool enableCarriedCfl = true;
 
@@ -1865,6 +1893,9 @@ namespace TdV2
 		// Optional Pass-1 face / non-rigid cell mask (cellsW * cellsH luma-cell layout matching FrameProcessInput::faceMask;
 		// non-zero forces delta == 0 on all masked pixels and excludes masked cells from 3x3 covariance pooling; H13).
 		const std::vector<uint8_t>* faceMask = nullptr;
+
+		// Pass 4 (Fix 2): Optional explicit per-cell fast-object veto mask (cellsW * cellsH, non-zero => hard 0 weight).
+		const std::vector<uint8_t>* fastObjectMask = nullptr;
 
 		// Optional luma-parity rack-focus & matched-focus optical bokeh cell masks (cellsW * cellsH, LOW-3):
 		// - explicitFocusChangeCells != 0: hard-vetoes ALL coded chroma bands (L, M, H -> delta == 0).
@@ -1928,6 +1959,8 @@ namespace TdV2
 		bool resyncReset = false;
 		bool fadeFrozenAnchor = false;
 		bool pulldownRepeatSkipped = false;
+		bool realTimeLmOnlyActive = false;
+		size_t fastObjectMaskedCells = 0;
 	};
 
 	// ---- Stage TD-S4 Coded-Grid Chroma Recovery Engine ----
@@ -2430,14 +2463,15 @@ namespace TdV2
 					cr.motionVx = useMf->vx;
 					cr.motionVy = useMf->vy;
 					std::vector<uint8_t> validCb, validCr;
+					const Homography3x3 resolvedH = rIn.ResolvedCameraHomography();
 					const WarpDiagnostics dCb = ChromaDetail::WarpChromaPlaneWithLumaMotion(
 						*rIn.cleanCb, curCleanCb, delivActive, dSubX, dSubY, in.siting,
 						useMf->vx, useMf->vy, res.cellsW, res.cellsH, cellPx, cr.warpedCb, validCb, standIns, useMf,
-						&rIn.cameraHomography, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
+						&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
 					const WarpDiagnostics dCr = ChromaDetail::WarpChromaPlaneWithLumaMotion(
 						*rIn.cleanCr, curCleanCr, delivActive, dSubX, dSubY, in.siting,
 						useMf->vx, useMf->vy, res.cellsW, res.cellsH, cellPx, cr.warpedCr, validCr, standIns, useMf,
-						&rIn.cameraHomography, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
+						&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
 					res.borderBilinearPixels += dCb.borderBilinearPixels + dCr.borderBilinearPixels;
 					if (dCb.nonFinitePixels > 0)
 						markNonFiniteRefCells(*rIn.cleanCb);
@@ -2449,7 +2483,9 @@ namespace TdV2
 					double dummyGain = 1.0;
 					cr.coarseCb = ChromaDetail::BlurActiveAnisotropic(cr.warpedCb, delivActive, sigmaX, sigmaY, dummyGain);
 					cr.coarseCr = ChromaDetail::BlurActiveAnisotropic(cr.warpedCr, delivActive, sigmaX, sigmaY, dummyGain);
-					cr.motionGate = EvaluateCameraRelativeMotionGate(*useMf, standIns, cfg_.enableHardFbOcclusionGate);
+					cr.motionGate = EvaluateCameraRelativeMotionGate(
+						*useMf, standIns, cfg_.enableHardFbOcclusionGate,
+						rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
 					if (cr.motionGate.nonFiniteCells > 0)
 					{
 						for (size_t ci = 0; ci < numCells && ci < cr.motionGate.nonFiniteCellMask.size(); ++ci)
@@ -3084,14 +3120,15 @@ namespace TdV2
 				wr.motionVx = useMf->vx;
 				wr.motionVy = useMf->vy;
 				std::vector<uint8_t> validCb, validCr;
+				const Homography3x3 resolvedH = rIn.ResolvedCameraHomography();
 				const WarpDiagnostics dCb = ChromaDetail::WarpChromaPlaneWithLumaMotion(
 					*refCb, codedCleanCb, codedActive, cSubX, cSubY, in.siting,
 					useMf->vx, useMf->vy, res.cellsW, res.cellsH, cellPx, wr.cleanCb, validCb, standIns, useMf,
-					&rIn.cameraHomography, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
+					&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
 				const WarpDiagnostics dCr = ChromaDetail::WarpChromaPlaneWithLumaMotion(
 					*refCr, codedCleanCr, codedActive, cSubX, cSubY, in.siting,
 					useMf->vx, useMf->vy, res.cellsW, res.cellsH, cellPx, wr.cleanCr, validCr, standIns, useMf,
-					&rIn.cameraHomography, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
+					&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
 				res.borderBilinearPixels += dCb.borderBilinearPixels + dCr.borderBilinearPixels;
 				if (dCb.nonFinitePixels > 0)
 					markNonFiniteCodedRefCells(*refCb);
@@ -3102,7 +3139,9 @@ namespace TdV2
 					wr.validPx[i] = (validCb[i] != 0u && validCr[i] != 0u) ? 1u : 0u;
 				wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
 				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
-				wr.motionGate = EvaluateCameraRelativeMotionGate(*useMf, standIns, cfg_.enableHardFbOcclusionGate);
+				wr.motionGate = EvaluateCameraRelativeMotionGate(
+					*useMf, standIns, cfg_.enableHardFbOcclusionGate,
+					rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
 				mergeMotionNonFinite(wr.motionGate);
 				refs.push_back(std::move(wr));
 			};
@@ -3156,7 +3195,9 @@ namespace TdV2
 					res.canvasGapFilledPixels += gapFilled;
 					wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
 					wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
-					wr.motionGate = EvaluateCameraRelativeMotionGate(*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate);
+					wr.motionGate = EvaluateCameraRelativeMotionGate(
+						*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
+						in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
 					mergeMotionNonFinite(wr.motionGate);
 
 					// CHR-HIGH-4: Per-cell held-out structure check on anchor canvas (mid-band NCC + coarse-band mean diff).
@@ -3216,7 +3257,7 @@ namespace TdV2
 									if (!std::isfinite(ncc) || ncc < nccMin)
 										ok = false;
 								}
-								const double cLim = effKH * std::sqrt((std::max)(a2Stats.totalVar * cellStepScales[ci] * cellStepScales[ci], bQuantH) * hGains.low);
+								const double cLim = effKH * std::sqrt((std::max)(a2Stats.totalVar * cellStepScales[ci] * cellStepScales[ci], bQuantH));
 								if (std::fabs((sAL - sCL) * invN) > cLim)
 									ok = false;
 							}
@@ -3224,6 +3265,7 @@ namespace TdV2
 							{
 								wr.motionGate.gateL[ci] = 0.0;
 								wr.motionGate.gateMH[ci] = 0.0;
+								wr.motionGate.gateH[ci] = 0.0;
 							}
 						}
 					}
@@ -3251,7 +3293,9 @@ namespace TdV2
 				{
 					wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
 					wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
-					wr.motionGate = EvaluateCameraRelativeMotionGate(*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate);
+					wr.motionGate = EvaluateCameraRelativeMotionGate(
+						*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
+						in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
 					mergeMotionNonFinite(wr.motionGate);
 					cflRefIdx = static_cast<int>(refs.size());
 					refs.push_back(std::move(wr));
@@ -3294,6 +3338,22 @@ namespace TdV2
 			}
 
 			res.activeRefCount = refs.size();
+			if (cfg_.realTimeLmOnly)
+			{
+				res.realTimeLmOnlyActive = true;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::RealTimeLmOnlyActive, "chroma RealTime L+M-only tier active (H-band untouched)");
+			}
+			if (in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
+			{
+				size_t fmCount = 0;
+				const size_t fmN = (std::min)(numCells, in.fastObjectMask->size());
+				for (size_t ci = 0; ci < fmN; ++ci)
+					if ((*in.fastObjectMask)[ci] != 0u) ++fmCount;
+				res.fastObjectMaskedCells = fmCount;
+				if (fmCount > 0 && standIns != nullptr)
+					standIns->Engage(StandInKind::FastObjectMaskActive, "chroma fast-object mask hard-zeroed moving subject cells");
+			}
 			if (refs.empty())
 			{
 				// Still ingest grain-free anchor frame into 4:4:4 canvas if isAnchorFrame && splitActive!
@@ -3784,6 +3844,8 @@ namespace TdV2
 
 							for (int b = 0; b < 3; ++b)
 							{
+								if (cfg_.realTimeLmOnly && b == 2)
+									continue;
 								// CHR-HIGH-1: Band-dependent spatial pooling matching GPU chroma & luma (5x5 L, 3x3 M, 3x3/1x1 H)!
 								const int bandPoolR = cfg_.PoolRadiusForBand(b);
 								const int py0 = (std::max)(codedActive.y0, ((cy - bandPoolR) * cellPx) / cSubY);
@@ -3796,7 +3858,9 @@ namespace TdV2
 								for (int ai = 0; ai < activeK; ++ai)
 								{
 									const WarpedChromaRef& wr = refs[static_cast<size_t>(activeIdx[ai])];
-									const double cGate = (b == 0) ? wr.motionGate.gateL[cIdx] : wr.motionGate.gateMH[cIdx];
+									const double cGate = (b == 0)
+										? wr.motionGate.gateL[cIdx]
+										: ((b == 1) ? wr.motionGate.gateMH[cIdx] : wr.motionGate.gateH[cIdx]);
 									if (cGate > 0.0)
 										centerMask |= (1 << ai);
 								}
@@ -3826,7 +3890,9 @@ namespace TdV2
 										for (int ai = 0; ai < activeK; ++ai)
 										{
 											const WarpedChromaRef& wr = refs[static_cast<size_t>(activeIdx[ai])];
-											const double pGate = (b == 0) ? wr.motionGate.gateL[pCell] : wr.motionGate.gateMH[pCell];
+											const double pGate = (b == 0)
+												? wr.motionGate.gateL[pCell]
+												: ((b == 1) ? wr.motionGate.gateMH[pCell] : wr.motionGate.gateH[pCell]);
 											if (pGate > 0.0)
 												nbrMask |= (1 << ai);
 										}
@@ -3926,8 +3992,10 @@ namespace TdV2
 										                                 cellGrainVar, bandTransfer[b], 1.0, psdScale);
 										if (!contributed && !refs[static_cast<size_t>(k)].isExactCopy && !isFocusVetoedBand(cIdx, b))
 										{
-											const double mGate = (b == 0) ? refs[static_cast<size_t>(k)].motionGate.gateL[cIdx]
-											                              : refs[static_cast<size_t>(k)].motionGate.gateMH[cIdx];
+											const double mGate = (b == 0)
+												? refs[static_cast<size_t>(k)].motionGate.gateL[cIdx]
+												: ((b == 1) ? refs[static_cast<size_t>(k)].motionGate.gateMH[cIdx]
+												            : refs[static_cast<size_t>(k)].motionGate.gateH[cIdx]);
 											if (mGate > 0.0 && std::isfinite(cm.cIvClipped[ai]))
 											{
 												a2eSamples[b][cellActivityClass[cIdx]].push_back(cm.cIvClipped[ai]);
@@ -3940,7 +4008,7 @@ namespace TdV2
 						}
 					}
 
-					// ---- Frame-Level Chroma A2e Empirical Prior & EB Cross-Cell Spread tau^2 (CHR-HIGH-1 / CHR-HIGH-2) ----
+					// ---- Frame-Level Chroma A2e Empirical Prior & EB Cross-Cell Spread tau^2 (CHR-HIGH-1 / CHR-HIGH-2 / Pass 4 Q3) ----
 					EmpiricalOwnErrorPrior rawA2e;
 					bool anyA2e = false;
 					for (int b = 0; b < 3; ++b)
@@ -3949,7 +4017,7 @@ namespace TdV2
 						{
 							if (!a2eSamples[b][ac].empty())
 							{
-								rawA2e.U[b][ac] = (std::max)(0.0, RobustStats::Median(a2eSamples[b][ac], RobustStats::MedianRule::MeanOfMiddle));
+								rawA2e.U[b][ac] = (std::max)(0.0, ComputeActiveA2ePriorQ3(a2eSamples[b][ac]));
 								rawA2e.cellCount[b][ac] = static_cast<uint32_t>(a2eSamples[b][ac].size());
 								anyA2e = true;
 							}
@@ -3978,8 +4046,10 @@ namespace TdV2
 								{
 									const int k = cm.activeIdx[ai];
 									if (cm.partner[ai] < 0 || refs[static_cast<size_t>(k)].isExactCopy) continue;
-									const double mGate = (b == 0) ? refs[static_cast<size_t>(k)].motionGate.gateL[ci]
-									                              : refs[static_cast<size_t>(k)].motionGate.gateMH[ci];
+									const double mGate = (b == 0)
+										? refs[static_cast<size_t>(k)].motionGate.gateL[ci]
+										: ((b == 1) ? refs[static_cast<size_t>(k)].motionGate.gateMH[ci]
+										            : refs[static_cast<size_t>(k)].motionGate.gateH[ci]);
 									if (!(mGate > 0.0) || !std::isfinite(cm.cIvRaw[ai]) || !std::isfinite(cm.cIvSeSq[ai])) continue;
 									++cnt[ac];
 									const double d = cm.cIvRaw[ai] - meanR[ac];
@@ -4016,6 +4086,8 @@ namespace TdV2
 
 						for (int b = 0; b < 3; ++b)
 						{
+							if (cfg_.realTimeLmOnly && b == 2)
+								continue;
 							const ChromaCellBandMom& cm = cellMom[b][cIdx];
 							if (cm.sampleCount == 0 || cm.activeK == 0)
 								continue;
@@ -4120,7 +4192,9 @@ namespace TdV2
 								{
 									const int k = cm.activeIdx[ai];
 									const WarpedChromaRef& wr = refs[static_cast<size_t>(k)];
-									const double mGate = (b == 0) ? wr.motionGate.gateL[cIdx] : wr.motionGate.gateMH[cIdx];
+									const double mGate = (b == 0)
+										? wr.motionGate.gateL[cIdx]
+										: ((b == 1) ? wr.motionGate.gateMH[cIdx] : wr.motionGate.gateH[cIdx]);
 									cellW[b][k][cIdx] = solved.weights[ai] * mGate * focusGate;
 								}
 							}
@@ -4140,6 +4214,12 @@ namespace TdV2
 								const double sigmaTotal = sigmaOwn + sigmaLeak;
 								alphaLeak = (sigmaTotal > kEngineNumFloor) ? (sigmaLeak / sigmaTotal) : 0.0;
 							}
+							// Pass 4 (Fix 2 / Owner P10g quantization-floor + C^1 continuity):
+							const double totalGrainVar = splitActive
+								? (cellOwnGrainVar + cellGrainVar)
+								: cellGrainVar;
+							const double grainPresence = SmoothstepC1(2.0 * baseQuantVarC, 4.0 * baseQuantVarC, totalGrainVar);
+							alphaLeak *= grainPresence;
 							if (alphaLeak > kEngineNumFloor)
 							{
 								const double bandOrigin[3] = { gains.originLow, gains.originMid, gains.originFine };
@@ -4295,6 +4375,8 @@ namespace TdV2
 						double sumBandVar = 0.0;
 						for (int b = 0; b < 3; ++b)
 						{
+							if (cfg_.realTimeLmOnly && b == 2)
+								continue;
 							const double curV = bandPlaneOf(curBands, b).at(x, y);
 							double ownBandSum = 0.0;
 							for (int k = 0; k < K; ++k)
@@ -4307,7 +4389,9 @@ namespace TdV2
 									// Hard veto boundary guard: zero bleed across face/focus/exact-copy/CfL/motion/singular vetoes,
 									// without creating a step discontinuity at non-vetoed convex simplex corners (w_k == 0 while sum_j w_j > 0).
 									const WarpedChromaRef& wr = refs[static_cast<size_t>(k)];
-									const double ownMGate = (b == 0) ? wr.motionGate.gateL[cIdx] : wr.motionGate.gateMH[cIdx];
+									const double ownMGate = (b == 0)
+										? wr.motionGate.gateL[cIdx]
+										: ((b == 1) ? wr.motionGate.gateMH[cIdx] : wr.motionGate.gateH[cIdx]);
 									if (wr.validPx[pIdx] == 0u || wr.isExactCopy || (wr.isCfl && cflReject[cIdx] != 0u) || ownMGate <= 0.0)
 										continue;
 									const ThreeBandPlanes& rBands = isCb ? wr.bandsCb : wr.bandsCr;
@@ -4435,8 +4519,11 @@ namespace TdV2
 				}
 
 				// Layer 4: Shared Output Grain Guard (TdGuardPort) on output ONLY (never touching anchorCanvas_!).
+				// Pass 4: When realTimeLmOnly == true, H-band is untouched so Layer 4 is skipped.
 				// H2: Use `splitActive` consistently; when !splitActive, ALWAYS evaluate TdGuardPort on every cell
 				// using target = inFineE (NEVER skip past the guard when ownGrain == 0 && retainedGrainVar == 0!).
+				if (!cfg_.realTimeLmOnly)
+				{
 				TdV2Plane candOut = codedRec;
 				for (int y = codedActive.y0; y < codedActive.y1; ++y)
 					for (int x = codedActive.x0; x < codedActive.x1; ++x)
@@ -4552,6 +4639,7 @@ namespace TdV2
 						}
 					}
 				}
+				} // end if (!cfg_.realTimeLmOnly)
 			};
 
 			TdV2Plane codedDeltaLowCb(cW, cH, 0.0);

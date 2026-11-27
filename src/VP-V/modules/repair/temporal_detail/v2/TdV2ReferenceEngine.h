@@ -43,6 +43,10 @@ namespace TdV2
 	// Quarter-pel sub-pixel tracking ceiling (P3r / CellTrust): object speed <= 0.25 px/frame receives full weight 1.0.
 	constexpr double kStillObjectSpeedPx = 0.25;
 
+	// Fine-band (H) fast-object cutoff: 1 * kSigmaFine (= 1.0 px/frame, half of kFastObjectCutoffPx) — shutter motion blur
+	// & human perception shut fine detail H off earlier across [0.25, 1.0] px/frame while M/L ramp [0.25, 2.0] px/frame.
+	constexpr double kFastFineCutoffPx = VpUnit::BandFromBase::kSigmaFine;
+
 	// Fast-object motion cutoff: 2 * kSigmaFine (= 2.0 px/frame), where 1-frame object displacement spans the fine filter support.
 	constexpr double kFastObjectCutoffPx = 2.0 * VpUnit::BandFromBase::kSigmaFine;
 
@@ -444,18 +448,25 @@ namespace TdV2
 
 	struct MotionGateResult
 	{
-		std::vector<double> gateL;    // 0 on Overlay/invalid; speed-gated on fast Object cells; 1 on Camera/Still
-		std::vector<double> gateMH;   // Camera-relative smooth speed fade + 3x3 silhouette dilation, 0 on Overlay/DynamicTexture
+		std::vector<double> gateL;    // 0 on Overlay/fastObjectMask/invalid; speed-gated [0.25, 2.0] px/f on Object; 1 on Camera/Still
+		std::vector<double> gateMH;   // M-band: C1 speed fade [0.25, 2.0] px/f + trajectory dilation, 0 on Overlay/DynamicTexture
+		std::vector<double> gateH;    // H-band: tighter C1 speed fade [0.25, 1.0] px/f (kFastFineCutoffPx), 0 on Overlay/DynamicTexture
 		std::vector<uint8_t> nonFiniteCellMask;
 		size_t nonFiniteCells = 0;
+		size_t fastObjectMaskedCells = 0;
 	};
 
-	// Compute camera-relative object speed gate with Karis 3x3 max-velocity silhouette dilation
-	// and Plan 6.2 / Fable M-3 hard > 1.0 px forward/backward occlusion gate (continuous confidence tapers below 1.0 px).
+	// Compute camera-relative object speed gate (Pass 4: per-frame span speed normalization, C1 continuous
+	// forward/backward occlusion ramp [0.25, 1.0] px, optional upstream fastObjectMask hard-0 veto, and
+	// continuous C1 speed-scaled trajectory-aligned (+/- v_rel) dilation with tighter H-band cutoff [0.25, 1.0] px/f).
 	inline MotionGateResult EvaluateCameraRelativeMotionGate(
 		const CellMotionField& mf,
 		StandInRegistry* standIns = nullptr,
-		bool enableHardFbOcclusionGate = true)
+		bool enableHardFbOcclusionGate = true,
+		int frameSpan = 1,
+		const std::vector<uint8_t>* fastObjectMask = nullptr,
+		bool enableTrajectoryDilation = true,
+		int cellPx = kCanonicalBlockPx)
 	{
 		MotionGateResult out;
 		if (!mf.IsWellFormed(mf.cellsW, mf.cellsH))
@@ -467,16 +478,33 @@ namespace TdV2
 		const size_t n = static_cast<size_t>(mf.cellsW) * static_cast<size_t>(mf.cellsH);
 		out.gateL.assign(n, 0.0);
 		out.gateMH.assign(n, 0.0);
+		out.gateH.assign(n, 0.0);
 		out.nonFiniteCellMask.assign(n, 0u);
 
+		const int absSpan = frameSpan == 0 ? 1 : (frameSpan < 0 ? -frameSpan : frameSpan);
+		const double invSpan = 1.0 / static_cast<double>(absSpan);
+		const double effCellPx = static_cast<double>(cellPx > 0 ? cellPx : kCanonicalBlockPx);
+		const double invCellPx = 1.0 / effCellPx;
+
+		std::vector<double> relVx(n, 0.0);
+		std::vector<double> relVy(n, 0.0);
+		std::vector<double> spanDistPx(n, 0.0);
 		std::vector<double> relSpeed(n, 0.0);
 		std::vector<double> cellConf(n, 1.0);
-		std::vector<uint8_t> fbOccluded(n, 0u);
+		std::vector<double> cellFbGate(n, 1.0);
+		std::vector<double> cellFbErr(n, 0.0);
+		std::vector<uint8_t> fastObjHit(n, 0u);
 		std::vector<uint8_t> finiteCell(n, 0u);
 		const bool hasConf = !mf.confidence.empty();
 		const bool hasFbErr = !mf.fbErrorPx.empty();
+		const bool hasFastObjMask = (fastObjectMask != nullptr && !fastObjectMask->empty());
 		for (size_t i = 0; i < n; ++i)
 		{
+			if (hasFastObjMask && i < fastObjectMask->size() && (*fastObjectMask)[i] != 0u)
+			{
+				fastObjHit[i] = 1u;
+				++out.fastObjectMaskedCells;
+			}
 			if (!mf.valid[i])
 				continue;
 			if (!std::isfinite(mf.vx[i]) || !std::isfinite(mf.vy[i]) ||
@@ -506,19 +534,28 @@ namespace TdV2
 					++out.nonFiniteCells;
 					continue;
 				}
-				if (enableHardFbOcclusionGate && rawFb > kHardFbOcclusionPx)
+				cellFbErr[i] = rawFb;
+				if (enableHardFbOcclusionGate)
 				{
-					fbOccluded[i] = 1u;
+					// Pass 4 C1 continuous forward/backward occlusion ramp: 1.0 at <= 0.25 px, exact 0.0 at >= 1.0 px.
+					cellFbGate[i] = 1.0 - RampMath::Smoothstep(kStillObjectSpeedPx, kHardFbOcclusionPx, rawFb);
 				}
 			}
 			finiteCell[i] = 1u;
 			const double dvx = mf.vx[i] - mf.camVx[i];
 			const double dvy = mf.vy[i] - mf.camVy[i];
-			relSpeed[i] = std::sqrt(dvx * dvx + dvy * dvy);
+			const double spanLen = std::sqrt(dvx * dvx + dvy * dvy);
+			relVx[i] = dvx;
+			relVy[i] = dvy;
+			spanDistPx[i] = spanLen;
+			relSpeed[i] = spanLen * invSpan;
 		}
 		if (out.nonFiniteCells > 0 && standIns != nullptr)
 			standIns->Engage(StandInKind::NonFiniteClosure, "EvaluateCameraRelativeMotionGate non-finite vector, confidence, or fbErrorPx");
+		if (out.fastObjectMaskedCells > 0 && standIns != nullptr)
+			standIns->Engage(StandInKind::FastObjectMaskActive, "EvaluateCameraRelativeMotionGate fastObjectMask hard-0 veto");
 
+		const int maxRad = enableTrajectoryDilation ? kMaxTrajectoryDilationCells : 1;
 		for (int cy = 0; cy < mf.cellsH; ++cy)
 		{
 			for (int cx = 0; cx < mf.cellsW; ++cx)
@@ -527,51 +564,97 @@ namespace TdV2
 				if (!finiteCell[idx])
 					continue;
 				const RegionMotionClass c = mf.cls[idx];
-				if (c == RegionMotionClass::Overlay || fbOccluded[idx] != 0u)
+				const double fbGate = cellFbGate[idx];
+				if (c == RegionMotionClass::Overlay || fastObjHit[idx] != 0u || fbGate <= 0.0)
 				{
-					// Hard drop on overlays/subtitles and > 1.0 px forward/backward occlusion cells across ALL bands.
+					// Hard drop on overlays/subtitles, upstream fastObjectMask hits, and >= 1.0 px FB occlusion across ALL bands.
 					out.gateL[idx] = 0.0;
 					out.gateMH[idx] = 0.0;
+					out.gateH[idx] = 0.0;
 					continue;
 				}
 
-				// 3x3 max-velocity silhouette dilation (Karis SIGGRAPH 2014):
-				// Only dilate non-Overlay fast object speeds so moving foreground edges claim disocclusion boundaries tightly.
+				// Continuous C1 speed-scaled trajectory-aligned (+/- v_rel) silhouette dilation (default ON)
+				// vs legacy isotropic 3x3 selective dilation (when enableTrajectoryDilation == false).
 				double dilatedSpeed = relSpeed[idx];
-				for (int dy = -1; dy <= 1; ++dy)
+				for (int dy = -maxRad; dy <= maxRad; ++dy)
 				{
 					const int ny = cy + dy;
 					if (ny < 0 || ny >= mf.cellsH) continue;
-					for (int dx = -1; dx <= 1; ++dx)
+					for (int dx = -maxRad; dx <= maxRad; ++dx)
 					{
+						if (dx == 0 && dy == 0) continue;
 						const int nx = cx + dx;
 						if (nx < 0 || nx >= mf.cellsW) continue;
 						const size_t nIdx = static_cast<size_t>(ny) * mf.cellsW + nx;
-						if (finiteCell[nIdx] && mf.cls[nIdx] != RegionMotionClass::Overlay)
+						if (!finiteCell[nIdx] || mf.cls[nIdx] == RegionMotionClass::Overlay)
+							continue;
+
+						const double nSpd = relSpeed[nIdx];
+						const double nFbStr = (fastObjHit[nIdx] != 0u)
+							? 1.0
+							: (enableHardFbOcclusionGate
+								? RampMath::Smoothstep(kStillObjectSpeedPx, kHardFbOcclusionPx, cellFbErr[nIdx])
+								: 0.0);
+						const double nSpdStr = RampMath::Smoothstep(kStillObjectSpeedPx, kFastObjectCutoffPx, nSpd);
+						const double emitStr = nSpdStr > nFbStr ? nSpdStr : nFbStr;
+						if (emitStr <= 0.0)
+							continue;
+
+						const double emitSpd = nSpd > (nFbStr * kFastObjectCutoffPx) ? nSpd : (nFbStr * kFastObjectCutoffPx);
+						if (!enableTrajectoryDilation)
 						{
-							if (relSpeed[nIdx] > dilatedSpeed)
-								dilatedSpeed = relSpeed[nIdx];
+							const double cand = emitSpd * emitStr;
+							if (cand > dilatedSpeed)
+								dilatedSpeed = cand;
+							continue;
 						}
+
+						const double lenPx = spanDistPx[nIdx];
+						const double reachCells = (std::min)(static_cast<double>(kMaxTrajectoryDilationCells), lenPx * invCellPx);
+						const double pCx = static_cast<double>(cx - nx);
+						const double pCy = static_cast<double>(cy - ny);
+						double geomWeight = 0.0;
+						if (lenPx > kStillObjectSpeedPx)
+						{
+							const double ux = relVx[nIdx] / lenPx;
+							const double uy = relVy[nIdx] / lenPx;
+							const double dPar = std::fabs(pCx * ux + pCy * uy);
+							const double dSq = pCx * pCx + pCy * pCy;
+							const double dPerp = std::sqrt((std::max)(0.0, dSq - dPar * dPar));
+							// Continuous C1 along-track fade (0.5 -> reachCells + 1.0, ZERO ceil() jump)
+							// and half-cell perpendicular taper (0.25 -> 0.75 cell, ZERO 16-px side halo!).
+							const double alongW = 1.0 - RampMath::Smoothstep(0.5, reachCells + 1.0, dPar);
+							const double perpW = 1.0 - RampMath::Smoothstep(0.25, 0.75, dPerp);
+							geomWeight = alongW * perpW;
+						}
+						else if (nFbStr > 0.0 && std::abs(dx) <= 1 && std::abs(dy) <= 1)
+						{
+							// Directionless untrusted/masked cell: smooth 1-cell guard only.
+							geomWeight = nFbStr;
+						}
+						const double cand = emitSpd * emitStr * geomWeight;
+						if (cand > dilatedSpeed)
+							dilatedSpeed = cand;
 					}
 				}
 
-				// Smooth fade via U25 RampMath::Smoothstep: 1.0 at <= 0.25 px, 0.0 at >= 2.0 px.
-				const double speedGate = 1.0 - RampMath::Smoothstep(kStillObjectSpeedPx, kFastObjectCutoffPx, dilatedSpeed);
+				// Continuous C1 speed fades: L/M ramp [0.25, 2.0] px/f (hard 0 at >= 2.0 px/f);
+				// fine band H ramps tighter [0.25, 1.0] px/f (hard 0 at >= 1.0 px/f).
+				const double speedGateLM = 1.0 - RampMath::Smoothstep(kStillObjectSpeedPx, kFastObjectCutoffPx, dilatedSpeed);
+				const double speedGateH = 1.0 - RampMath::Smoothstep(kStillObjectSpeedPx, kFastFineCutoffPx, dilatedSpeed);
+				const double reliability = cellConf[idx] * fbGate;
 
-				// Gate L-band by speed on fast moving Object cells too (prevents coarse-band ghosting on fast movers),
-				// while Still / Camera / DynamicTexture keep L-band at 1.0 (camera pans are never gated off).
-				// P3r continuous per-cell confidence feathers both L and M/H reliability smoothly in [0, 1] (default 1.0).
-				const double conf = cellConf[idx];
-				out.gateL[idx] = ((c == RegionMotionClass::Object) ? speedGate : 1.0) * conf;
-
+				out.gateL[idx] = ((c == RegionMotionClass::Object) ? speedGateLM : 1.0) * reliability;
 				if (c == RegionMotionClass::DynamicTexture)
 				{
-					// Hard drop on chaotic textures (water/rain/foliage/fire) for M/H.
 					out.gateMH[idx] = 0.0;
+					out.gateH[idx] = 0.0;
 				}
 				else
 				{
-					out.gateMH[idx] = speedGate * conf;
+					out.gateMH[idx] = speedGateLM * reliability;
+					out.gateH[idx] = speedGateH * reliability;
 				}
 			}
 		}
@@ -584,8 +667,11 @@ namespace TdV2
 		double focusRatio = 1.0;        // E2 / (E2 + E3)
 		double curFDebiased = 1.0;      // Noise-debiased optical focus ratio of current cell
 		double curEnergy = 0.0;         // Current cell (M + D3) energy
+		double curM2 = 0.0;             // Current cell M-band mean-square energy
+		double quantMidRmsBound = 0.0;  // 3-sigma M-band Parseval quantization RMS bound
 		std::array<double, kMaxBlendRefs> refFDebiased = { 1.0, 1.0, 1.0, 1.0 }; // Per-ref noise-debiased focus ratio
 		std::array<double, kMaxBlendRefs> refEnergy = {};                        // Per-ref (M + D3) energy
+		std::array<double, kMaxBlendRefs> refM2 = {};                            // Per-ref M-band mean-square energy
 		bool isDefocused = false;       // Diagnostic static low-focus indicator (does NOT self-veto curved gradients or ramps)
 		bool isExplicitBokeh = false;   // Upstream kFocusMap (id 32) matched-focus optical bokeh -> gated by cfg_.bokehMode
 		bool explicitFocusChange = false; // Upstream explicit rack-focus change flag -> hard veto ALL bands & refs
@@ -708,6 +794,8 @@ namespace TdV2
 					: curF;
 				info[idx].curFDebiased = curFDebiased;
 				info[idx].curEnergy = curEnergy;
+				info[idx].curM2 = curM2;
+				info[idx].quantMidRmsBound = quantMidRmsBound;
 
 				if (curEnergy > cellStructureFloor && curFDebiased <= fDefocus)
 					info[idx].isDefocused = true;
@@ -736,6 +824,7 @@ namespace TdV2
 						: refF;
 					info[idx].refFDebiased[rk] = refFDebiased;
 					info[idx].refEnergy[rk] = refEnergy;
+					info[idx].refM2[rk] = refM2;
 					if (!info[idx].focusChange &&
 					    refEnergy > cellStructureFloor && curM2 < refM2 && curFDebiased < fSharp &&
 					    (refFDebiased - curFDebiased) > fShiftDelta &&
@@ -755,8 +844,24 @@ namespace TdV2
 		const TdV2Plane* cleanPlane = nullptr;     // Grain-free reference plane
 		const CellMotionField* motion = nullptr;   // Current -> Reference motion field
 		bool isExactCopyOfCurrent = false;
-		Homography3x3 cameraHomography;            // Optional P7 3x3 camera homography (used strictly on RegionMotionClass::Camera cells when valid)
+		Homography3x3 cameraHomography;            // Optional P7/P9 3x3 camera homography (used strictly on RegionMotionClass::Camera cells when valid)
 		const std::vector<double>* focusConfidence = nullptr; // Optional Stage A4-1 per-cell P11 focus confidence in [0, 1]
+		int frameSpan = 1;                         // Pass 4: signed/unsigned frame separation |Delta t| for per-frame speed normalization (default 1)
+		bool hasCameraHomography = false;          // Pass 4: explicit flag alias (active whenever hasCameraHomography || cameraHomography.valid)
+
+		bool HasCameraHomography() const { return cameraHomography.valid || hasCameraHomography; }
+		Homography3x3 ResolvedCameraHomography() const
+		{
+			Homography3x3 h = cameraHomography;
+			if (hasCameraHomography)
+				h.valid = h.AllFinite();
+			return h;
+		}
+		void SetCameraHomography(const double h9[9], bool enable = true)
+		{
+			cameraHomography = Homography3x3::FromRowMajor9(h9, enable);
+			hasCameraHomography = cameraHomography.valid;
+		}
 	};
 
 	// ---- Per-Frame Input & Output Structures ----
@@ -814,6 +919,11 @@ namespace TdV2
 		bool isResync = false;                 // VpIndicator kFull|kContinuity / seek: cold-start flush WITHOUT seeding frame 0
 		bool isPulldownRepeat = false;         // 3:2 pulldown repeat (dt == 0): do NOT advance age, drift, homography, or bank
 		Homography3x3 stepCameraHomography;    // Per-step cur->prev P7 homography for single-resample composed H_{key->t}
+
+		// Pass 4 optional upstream hooks (all default-inert):
+		int carryFrameSpan = 1;                // Frame separation for recurrent carry motion normalization
+		int anchorFrameSpan = 1;               // Frame separation for anchored carry / DPB motion normalization
+		const std::vector<uint8_t>* fastObjectMask = nullptr; // Optional per-cell (cellsW * cellsH) hard-0 veto hook for exp-fast-objects
 	};
 
 	struct FrameProcessResult
@@ -864,6 +974,9 @@ namespace TdV2
 		bool resyncReset = false;
 		bool fadeFrozenBank = false;
 		bool pulldownRepeatSkipped = false;
+		// Pass 4 telemetry (Rule 4 visible off-state / mask observability):
+		bool realTimeLmOnlyActive = false;
+		size_t fastObjectMaskedCells = 0;
 	};
 
 	// ---- Corner-Tapered Spatial-Only Bilinear Weight Interpolation (Zero New Constants) ----
@@ -902,6 +1015,13 @@ namespace TdV2
 		const size_t i01 = static_cast<size_t>(y1) * cellsW + x0;
 		const size_t i11 = static_cast<size_t>(y1) * cellsW + x1;
 
+		// Pass 4 hard-veto barrier: if the pixel's own cell has weight <= 0, NEVER bleed from neighbors.
+		const int ownCx = (std::max)(0, (std::min)(cellsW - 1, static_cast<int>(std::floor(pxX)) / cellPx));
+		const int ownCy = (std::max)(0, (std::min)(cellsH - 1, static_cast<int>(std::floor(pxY)) / cellPx));
+		const double ownW = cellWeights[static_cast<size_t>(ownCy) * cellsW + ownCx];
+		if (!std::isfinite(ownW) || !(ownW > 0.0))
+			return 0.0;
+
 		const double w00 = cellWeights[i00];
 		const double w10 = cellWeights[i10];
 		const double w01 = cellWeights[i01];
@@ -916,13 +1036,29 @@ namespace TdV2
 			return 0.0;
 		}
 
-		const double t00 = w00 * HuberPixelTaper(diff, d00);
-		const double t10 = w10 * HuberPixelTaper(diff, d10);
-		const double t01 = w01 * HuberPixelTaper(diff, d01);
-		const double t11 = w11 * HuberPixelTaper(diff, d11);
-		const double top = t00 + (t10 - t00) * tx;
-		const double bot = t01 + (t11 - t01) * tx;
-		return top + (bot - top) * ty;
+		const double p00 = HuberPixelTaper(diff, d00);
+		const double p10 = HuberPixelTaper(diff, d10);
+		const double p01 = HuberPixelTaper(diff, d01);
+		const double p11 = HuberPixelTaper(diff, d11);
+		const double s00 = (1.0 - tx) * (1.0 - ty);
+		const double s10 = tx * (1.0 - ty);
+		const double s01 = (1.0 - tx) * ty;
+		const double s11 = tx * ty;
+
+		// Pass 4 surviving-Huber-corner renormalization: recovers weight dropped by a tiny-variance flat neighbor's
+		// Huber taper (psi_flat << 1) while preserving true all-corner outlier rejection (* maxPsi) AND keeping
+		// hard-vetoed zero-weight silhouette neighbors in the denominator so non-guided upsampling never amplifies halos.
+		double maxPsi = 0.0;
+		if (w00 > 0.0 && p00 > maxPsi) maxPsi = p00;
+		if (w10 > 0.0 && p10 > maxPsi) maxPsi = p10;
+		if (w01 > 0.0 && p01 > maxPsi) maxPsi = p01;
+		if (w11 > 0.0 && p11 > maxPsi) maxPsi = p11;
+		const double den = s00 * (w00 > 0.0 ? p00 : 1.0) +
+		                   s10 * (w10 > 0.0 ? p10 : 1.0) +
+		                   s01 * (w01 > 0.0 ? p01 : 1.0) +
+		                   s11 * (w11 > 0.0 ? p11 : 1.0);
+		const double num = s00 * (w00 * p00) + s10 * (w10 * p10) + s01 * (w01 * p01) + s11 * (w11 * p11);
+		return (den > kEngineNumFloor) ? (maxPsi * (num / den)) : 0.0;
 	}
 
 	// ---- Clean-Luma-Guided Edge-Aware Weight Upsampling (SOTA #4 / SC-04, Rule 1) ----
@@ -1376,13 +1512,15 @@ namespace TdV2
 				RefRole role = RefRole::PrevPeak;
 				Homography3x3 cameraHomography;
 				const std::vector<double>* focusConfidence = nullptr;
+				int frameSpan = 1;
 			};
 			std::vector<RefSpec> refSpecs;
 			refSpecs.reserve(kMaxBlendRefs);
 
 			auto tryAddRefSpec = [&](const TdV2Plane* refClean, const CellMotionField* mf, bool exactCopy, RefRole role,
 			                         const Homography3x3& camH = Homography3x3{},
-			                         const std::vector<double>* focusConf = nullptr) -> bool
+			                         const std::vector<double>* focusConf = nullptr,
+			                         int frameSpan = 1) -> bool
 			{
 				if (refClean == nullptr || refClean->Empty() || refClean->w != w || refClean->h != h)
 					return false;
@@ -1409,7 +1547,7 @@ namespace TdV2
 						standIns->Engage(StandInKind::MotionFieldStandIn, "dimension-mismatched motion field; ref rejected");
 					return false;
 				}
-				refSpecs.push_back(RefSpec{ refClean, mf, exactCopy, role, camH, focusConf });
+				refSpecs.push_back(RefSpec{ refClean, mf, exactCopy, role, camH, focusConf, frameSpan });
 				return true;
 			};
 
@@ -1517,14 +1655,21 @@ namespace TdV2
 					standIns->Engage(StandInKind::CoverageAdaptiveKCapped, "active-tile coverage hysteresis K=2->1 cap");
 			}
 
+			if (cfg_.realTimeLmOnly)
+			{
+				res.realTimeLmOnlyActive = true;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2ReferenceEngine realTimeLmOnly active (L+M only, H bit-exact, Layer-4 skipped)");
+			}
+
 			if (!effectiveCut && adaptiveK.maxExternalRefs > 0)
 			{
 				if (in.prevPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs)
-					tryAddRefSpec(in.prevPeak.cleanPlane, in.prevPeak.motion, in.prevPeak.isExactCopyOfCurrent, RefRole::PrevPeak, in.prevPeak.cameraHomography, in.prevPeak.focusConfidence);
+					tryAddRefSpec(in.prevPeak.cleanPlane, in.prevPeak.motion, in.prevPeak.isExactCopyOfCurrent, RefRole::PrevPeak, in.prevPeak.ResolvedCameraHomography(), in.prevPeak.focusConfidence, in.prevPeak.frameSpan);
 				if (in.nextPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs)
-					tryAddRefSpec(in.nextPeak.cleanPlane, in.nextPeak.motion, in.nextPeak.isExactCopyOfCurrent, RefRole::NextPeak, in.nextPeak.cameraHomography, in.nextPeak.focusConfidence);
+					tryAddRefSpec(in.nextPeak.cleanPlane, in.nextPeak.motion, in.nextPeak.isExactCopyOfCurrent, RefRole::NextPeak, in.nextPeak.ResolvedCameraHomography(), in.nextPeak.focusConfidence, in.nextPeak.frameSpan);
 				if (in.prevPeak2.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs)
-					tryAddRefSpec(in.prevPeak2.cleanPlane, in.prevPeak2.motion, in.prevPeak2.isExactCopyOfCurrent, RefRole::PrevPeak2, in.prevPeak2.cameraHomography, in.prevPeak2.focusConfidence);
+					tryAddRefSpec(in.prevPeak2.cleanPlane, in.prevPeak2.motion, in.prevPeak2.isExactCopyOfCurrent, RefRole::PrevPeak2, in.prevPeak2.ResolvedCameraHomography(), in.prevPeak2.focusConfidence, in.prevPeak2.frameSpan);
 				// TD-U5 (H-4 / Owner D2 / UPG-HIGH-1 / RED-BUG-7a): Single-resample anchored carry from last confirmed peak
 				// along composed vector, treated as a second past peak (PrevPeak2) for A1 (NEVER chained resample).
 				// RED-BUG-7a: Detect same-GOP duplicate peak across the ENTIRE GOP span (age >= 1, not just age <= 1!)
@@ -1563,7 +1708,8 @@ namespace TdV2
 					const Homography3x3 ancCamH = (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && anchorHomography_.valid)
 						? anchorHomography_
 						: Homography3x3{};
-					if (tryAddRefSpec(&anchorClean_, ancMf, false, RefRole::PrevPeak2, ancCamH))
+					const int ancSpan = (in.anchorFrameSpan > 1) ? in.anchorFrameSpan : (anchorAgeFrames_ > 1 ? anchorAgeFrames_ : 1);
+					if (tryAddRefSpec(&anchorClean_, ancMf, false, RefRole::PrevPeak2, ancCamH, nullptr, ancSpan))
 					{
 						anchoredCarryRefIdx = static_cast<int>(refSpecs.size()) - 1;
 						res.anchoredCarryUsed = true;
@@ -1574,7 +1720,7 @@ namespace TdV2
 				}
 				else if (cfg_.enableCarryForward && hasCarry_ && carryClean_.w == w && carryClean_.h == h)
 				{
-					if (tryAddRefSpec(&carryClean_, in.hasCarryMotion ? &in.carryMotion : nullptr, false, RefRole::Carry, Homography3x3{}, in.carryFocusConfidence))
+					if (tryAddRefSpec(&carryClean_, in.hasCarryMotion ? &in.carryMotion : nullptr, false, RefRole::Carry, Homography3x3{}, in.carryFocusConfidence, in.carryFrameSpan))
 						res.carryUsed = true;
 				}
 			}
@@ -1721,7 +1867,11 @@ namespace TdV2
 					}
 				}
 				wr.bands = DecomposeActiveBands(wr.clean, active, standIns);
-				wr.motionGate = EvaluateCameraRelativeMotionGate(*spec.motion, standIns, cfg_.enableHardFbOcclusionGate);
+				wr.motionGate = EvaluateCameraRelativeMotionGate(
+					*spec.motion, standIns, cfg_.enableHardFbOcclusionGate, spec.frameSpan,
+					in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
+				if (wr.motionGate.fastObjectMaskedCells > res.fastObjectMaskedCells)
+					res.fastObjectMaskedCells = wr.motionGate.fastObjectMaskedCells;
 				if (wr.motionGate.nonFiniteCells > 0)
 				{
 					for (size_t ci = 0; ci < numCells && ci < wr.motionGate.nonFiniteCellMask.size(); ++ci)
@@ -1731,6 +1881,20 @@ namespace TdV2
 					}
 				}
 				refs.push_back(std::move(wr));
+			}
+
+			if (in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
+			{
+				size_t fmCount = 0;
+				const size_t fmN = (std::min)(numCells, in.fastObjectMask->size());
+				for (size_t ci = 0; ci < fmN; ++ci)
+				{
+					if ((*in.fastObjectMask)[ci] != 0u)
+						++fmCount;
+				}
+				res.fastObjectMaskedCells = fmCount;
+				if (fmCount > 0 && standIns != nullptr)
+					standIns->Engage(StandInKind::FastObjectMaskActive, "fast-object mask hard-zeroed moving subject cells");
 			}
 
 			// Exact derived 2D separable white-noise transfer gains from U2 BandFromBase kernel taps (HIGH-1 + TD-U3/H-1:
@@ -1795,11 +1959,12 @@ namespace TdV2
 						{
 							ancRef.motionGate.gateL[cIdx] = 0.0;
 							ancRef.motionGate.gateMH[cIdx] = 0.0;
+							ancRef.motionGate.gateH[cIdx] = 0.0;
 							if (cIdx < anchorReseedCells_.size() && anchorReseedCells_[cIdx] != 0u)
 								++res.anchoredCarryHeldOutRejectCells;
 							continue;
 						}
-						if (ancRef.motionGate.gateL[cIdx] <= 0.0 && ancRef.motionGate.gateMH[cIdx] <= 0.0)
+						if (ancRef.motionGate.gateL[cIdx] <= 0.0 && ancRef.motionGate.gateMH[cIdx] <= 0.0 && ancRef.motionGate.gateH[cIdx] <= 0.0)
 							continue;
 
 						double sumCurM = 0.0, sumAncM = 0.0, sumCurL = 0.0, sumAncL = 0.0;
@@ -1822,6 +1987,7 @@ namespace TdV2
 						{
 							ancRef.motionGate.gateL[cIdx] = 0.0;
 							ancRef.motionGate.gateMH[cIdx] = 0.0;
+							ancRef.motionGate.gateH[cIdx] = 0.0;
 							anchorReseedCells_[cIdx] = 1u;
 							++res.anchoredCarryHeldOutRejectCells;
 							continue;
@@ -1861,8 +2027,10 @@ namespace TdV2
 							if (!std::isfinite(ncc) || ncc < nccMin)
 								structOk = false;
 						}
+						// Pass 4 Fix 1: DC mean difference |mu_L(anc) - mu_L(cur)| has L-band response H_L(0) == 1.0
+						// (NEVER multiply by white-noise gains.low = 0.01273!).
 						const double cScale = cellStepScales[cIdx];
-						const double coarseVar = (std::max)(a2Stats.totalVar * cScale * cScale, baseQuantVarDrift) * gains.low;
+						const double coarseVar = (std::max)(a2Stats.totalVar * cScale * cScale, baseQuantVarDrift);
 						const double coarseLimit = effKappaHeldOut * std::sqrt(coarseVar);
 						if (std::fabs(muAncL - muCurL) > coarseLimit)
 							structOk = false;
@@ -1871,6 +2039,7 @@ namespace TdV2
 						{
 							ancRef.motionGate.gateL[cIdx] = 0.0;
 							ancRef.motionGate.gateMH[cIdx] = 0.0;
+							ancRef.motionGate.gateH[cIdx] = 0.0;
 							anchorReseedCells_[cIdx] = 1u;
 							++res.anchoredCarryHeldOutRejectCells;
 						}
@@ -2123,15 +2292,19 @@ namespace TdV2
 			const double regionFSharp = AnalyticalEdgeFocusRatio(0.0);
 			const double regionFDefocus = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
 
-			// H1/H3: Pre-evaluate focus descriptors & per-band active/EB masks ONCE before Stage 2A pooling!
+			// H1/H3 + Pass 4: Pre-evaluate focus descriptors, continuous bokeh H-gate focusConf, and per-band active/EB masks ONCE!
+			const double regionGainMD3 = gains.mid + gains.d3;
 			std::vector<double> cellRegFocusConf(numCells, 1.0);
+			std::vector<double> cellBokehFocusConf(numCells, 1.0);
 			std::vector<uint8_t> cellRegCurOutOfFocus(numCells, 0u);
 			std::vector<uint8_t> cellRegNonFinite(numCells, 0u);
 			std::vector<std::array<double, kMaxBlendRefs>> cellRegFocusDelta(numCells, { 0.0, 0.0, 0.0 });
 			std::vector<int> cellEffMaskL(numCells, 0);
 			std::vector<int> cellEffMaskMH(numCells, 0);
+			std::vector<int> cellEffMaskH(numCells, 0);
 			std::vector<int> cellEbMaskL(numCells, 0);
 			std::vector<int> cellEbMaskMH(numCells, 0);
+			std::vector<int> cellEbMaskH(numCells, 0);
 			for (size_t cIdx = 0; cIdx < numCells; ++cIdx)
 			{
 				const FocusCellInfo& fi = focusCells[cIdx];
@@ -2139,16 +2312,21 @@ namespace TdV2
 				double fConf = 1.0;
 				bool curOOF = fi.isExplicitBokeh || fi.isDefocused;
 				double fDelta[kMaxBlendRefs] = {};
+				const double cs = cellStepScales[cIdx];
+				const double csSq = cs * cs;
 				if (anyRegionFeature)
 				{
 					CellRegionInputs ri;
 					ri.curFDebiased = fi.curFDebiased;
 					ri.curEnergy = fi.curEnergy;
+					ri.curM2 = fi.curM2;
+					ri.quantMidRmsBound = fi.quantMidRmsBound;
 					ri.refCount = K;
 					for (int k = 0; k < K; ++k)
 					{
 						ri.refFDebiased[k] = fi.refFDebiased[k];
 						ri.refEnergy[k] = fi.refEnergy[k];
+						ri.refM2[k] = fi.refM2[k];
 						if (refSpecs[k].focusConfidence != nullptr && cIdx < refSpecs[k].focusConfidence->size())
 						{
 							const double rv = (*refSpecs[k].focusConfidence)[cIdx];
@@ -2176,8 +2354,7 @@ namespace TdV2
 								standIns->Engage(StandInKind::NonFiniteClosure, "non-finite cur P11 focusConfidence");
 						}
 					}
-					const double cs = cellStepScales[cIdx];
-					ri.cellStepScaleSq = cs * cs;
+					ri.cellStepScaleSq = csSq;
 					ri.effNoiseVar = regionEffNoiseVar;
 					ri.baseQuantVar = baseQuantVar;
 					ri.fDefocus = regionFDefocus;
@@ -2193,7 +2370,23 @@ namespace TdV2
 					for (int k = 0; k < K; ++k)
 						fDelta[k] = rd.focusDelta[k];
 				}
+				else
+				{
+					// Continuous C1 optical focus confidence for skipFineBandInBokeh (0 = full bokeh, 1 = sharp or flat neutral).
+					const double cellStructFloor = 2.0 * regionGainMD3 * regionEffNoiseVar * csSq;
+					const double rawCurF = SmoothstepC1(regionFDefocus, regionFSharp, fi.curFDebiased);
+					if (fi.isExplicitBokeh)
+					{
+						fConf = 0.0;
+					}
+					else
+					{
+						const double eConf = SmoothstepC1(0.5 * cellStructFloor, 2.0 * cellStructFloor, fi.curEnergy);
+						fConf = 1.0 - eConf * (1.0 - rawCurF);
+					}
+				}
 				cellRegFocusConf[cIdx] = fConf;
+				cellBokehFocusConf[cIdx] = fConf;
 				cellRegCurOutOfFocus[cIdx] = curOOF ? 1u : 0u;
 				if (regFocusBad)
 					cellRegNonFinite[cIdx] = 1u;
@@ -2206,15 +2399,17 @@ namespace TdV2
 				const bool vetoL = (effBokehMatchDelta > 0.0)
 					? fi.explicitFocusChange
 					: (fi.focusChange || (fi.isExplicitBokeh && cfg_.bokehMode != BokehMode::LowBandCellOnly));
-				const bool vetoMH = (effBokehMatchDelta > 0.0)
+				const bool vetoM = (effBokehMatchDelta > 0.0)
 					? (fi.explicitFocusChange || curOOF)
 					: (fi.focusChange || fi.isExplicitBokeh);
+				const bool vetoH = vetoM || cfg_.realTimeLmOnly || (cfg_.skipFineBandInBokeh && fConf <= kEngineNumFloor);
 
-				int mL = 0, mMH = 0, eL = 0, eMH = 0;
+				int mL = 0, mM = 0, mH = 0, eL = 0, eM = 0, eH = 0;
 				for (int k = 0; k < K; ++k)
 				{
 					const double gL = refs[k].motionGate.gateL[cIdx];
-					const double gMH = refs[k].motionGate.gateMH[cIdx];
+					const double gM = refs[k].motionGate.gateMH[cIdx];
+					const double gH = refs[k].motionGate.gateH[cIdx];
 					const bool matchActive = (effBokehMatchDelta <= 0.0) || (fDelta[k] < effBokehMatchDelta);
 					const bool matchEbClean = (effBokehMatchDelta <= 0.0) || (fDelta[k] < 0.5 * effBokehMatchDelta);
 					if (!vetoL && gL > 0.0 && matchActive)
@@ -2223,21 +2418,31 @@ namespace TdV2
 						if (matchEbClean)
 							eL |= (1 << k);
 					}
-					if (!vetoMH && gMH > 0.0 && matchActive)
+					if (!vetoM && gM > 0.0 && matchActive)
 					{
-						mMH |= (1 << k);
+						mM |= (1 << k);
 						if (matchEbClean)
-							eMH |= (1 << k);
+							eM |= (1 << k);
+					}
+					if (!vetoH && gH > 0.0 && matchActive)
+					{
+						mH |= (1 << k);
+						if (matchEbClean)
+							eH |= (1 << k);
 					}
 				}
 				cellEffMaskL[cIdx] = mL;
-				cellEffMaskMH[cIdx] = mMH;
+				cellEffMaskMH[cIdx] = mM;
+				cellEffMaskH[cIdx] = mH;
 				cellEbMaskL[cIdx] = eL;
-				cellEbMaskMH[cIdx] = eMH;
+				cellEbMaskMH[cIdx] = eM;
+				cellEbMaskH[cIdx] = eH;
 			}
 
 			auto isFocusVetoedBand = [&](size_t cellIndex, int bandIdx) -> bool
 			{
+				if (cfg_.realTimeLmOnly && bandIdx == 2)
+					return true;
 				const FocusCellInfo& fi = focusCells[cellIndex];
 				if (effBokehMatchDelta > 0.0)
 				{
@@ -2255,6 +2460,8 @@ namespace TdV2
 						return true;
 					return cfg_.bokehMode != BokehMode::LowBandCellOnly;
 				}
+				if (bandIdx == 2 && cfg_.skipFineBandInBokeh && cellBokehFocusConf[cellIndex] <= kEngineNumFloor)
+					return true;
 				return false;
 			};
 
@@ -2278,6 +2485,13 @@ namespace TdV2
 			std::vector<double> cellCurFineE(numCells, 0.0);
 			std::vector<double> cellPrevMidE(numCells, 0.0);
 			std::vector<double> cellPrevFineE(numCells, 0.0);
+			std::array<std::vector<double>, kMaxBlendRefs> cellRefMidE;
+			std::array<std::vector<double>, kMaxBlendRefs> cellRefFineE;
+			for (int k = 0; k < K; ++k)
+			{
+				cellRefMidE[k].assign(numCells, 0.0);
+				cellRefFineE[k].assign(numCells, 0.0);
+			}
 			std::vector<uint8_t> cellFocusFlagged(numCells, 0u);
 			std::array<std::vector<CellBandMoments>, 3> cellMoments;
 			for (int b = 0; b < 3; ++b)
@@ -2338,8 +2552,8 @@ namespace TdV2
 					// Compute spatial mid+fine detail energy, own-grain variance, and clean-luma mean/std.
 					double spatialMidEnergy = 0.0;
 					double spatialFineEnergy = 0.0;
-					double prevMidEnergy = 0.0;
-					double prevFineEnergy = 0.0;
+					double refMidEnergyArr[kMaxBlendRefs] = {};
+					double refFineEnergyArr[kMaxBlendRefs] = {};
 					double cellOwnGrainEnergy = 0.0;
 					double cleanYMean = 0.0;
 					double cleanYM2 = 0.0;
@@ -2357,12 +2571,12 @@ namespace TdV2
 								const double hv = curBands.H.at(x, y);
 								spatialMidEnergy += mv * mv;
 								spatialFineEnergy += hv * hv;
-								if (prevRefIdx >= 0)
+								for (int rk = 0; rk < K; ++rk)
 								{
-									const double pmv = refs[prevRefIdx].bands.M.at(x, y);
-									const double phv = refs[prevRefIdx].bands.H.at(x, y);
-									prevMidEnergy += pmv * pmv;
-									prevFineEnergy += phv * phv;
+									const double rmv = refs[rk].bands.M.at(x, y);
+									const double rhv = refs[rk].bands.H.at(x, y);
+									refMidEnergyArr[rk] += rmv * rmv;
+									refFineEnergyArr[rk] += rhv * rhv;
 								}
 								if (splitActive)
 								{
@@ -2388,8 +2602,13 @@ namespace TdV2
 					cellSpatialDetailRms[cIdx] = spatialDetailRms;
 					cellCurMidE[cIdx] = curMVar;
 					cellCurFineE[cIdx] = curHVar;
-					cellPrevMidE[cIdx] = prevMidEnergy * invSpatialCnt;
-					cellPrevFineE[cIdx] = prevFineEnergy * invSpatialCnt;
+					for (int rk = 0; rk < K; ++rk)
+					{
+						cellRefMidE[rk][cIdx] = refMidEnergyArr[rk] * invSpatialCnt;
+						cellRefFineE[rk][cIdx] = refFineEnergyArr[rk] * invSpatialCnt;
+					}
+					cellPrevMidE[cIdx] = (prevRefIdx >= 0) ? cellRefMidE[prevRefIdx][cIdx] : 0.0;
+					cellPrevFineE[cIdx] = (prevRefIdx >= 0) ? cellRefFineE[prevRefIdx][cIdx] : 0.0;
 					cellOwnGrainVarArr[cIdx] = (splitActive && spatialPxCnt > 0)
 						? (cellOwnGrainEnergy * invSpatialCnt)
 						: 0.0;
@@ -2435,10 +2654,10 @@ namespace TdV2
 						const int px0 = (std::max)(active.x0, (cx - bandPoolR) * cellPx);
 						const int px1 = (std::min)(active.x1, (cx + bandPoolR + 1) * cellPx);
 
-						// RED-BUG-7b + Stage A4-1 (H1): Use focus-gated active bitmask (motion + anchor bar + matched-focus bokeh)
-						// so occluded, barred, defocused, or rack-focus-mismatched refs NEVER pollute C or A2e/EB!
-						const int centerMask = (b == 0) ? cellEffMaskL[cIdx] : cellEffMaskMH[cIdx];
-						const int centerEbMask = (b == 0) ? cellEbMaskL[cIdx] : cellEbMaskMH[cIdx];
+						// RED-BUG-7b + Stage A4-1 (H1) + Pass 4: Use per-band focus- and motion-gated active bitmask
+						// (separate H-band mask for tighter 1.0 px/f fine cutoff, skipFineBandInBokeh, and realTimeLmOnly).
+						const int centerMask = (b == 0) ? cellEffMaskL[cIdx] : ((b == 1) ? cellEffMaskMH[cIdx] : cellEffMaskH[cIdx]);
+						const int centerEbMask = (b == 0) ? cellEbMaskL[cIdx] : ((b == 1) ? cellEbMaskMH[cIdx] : cellEbMaskH[cIdx]);
 						bool cellRefActive[kMaxBlendRefs] = {};
 						for (int k = 0; k < K; ++k)
 							cellRefActive[k] = ((centerMask & (1 << k)) != 0);
@@ -2455,7 +2674,7 @@ namespace TdV2
 								if (isFaceMaskedCell(pCell) || isFocusVetoedBand(pCell, b))
 									continue;
 
-								const int nbrMask = (b == 0) ? cellEffMaskL[pCell] : cellEffMaskMH[pCell];
+								const int nbrMask = (b == 0) ? cellEffMaskL[pCell] : ((b == 1) ? cellEffMaskMH[pCell] : cellEffMaskH[pCell]);
 								if ((nbrMask & centerMask) != centerMask)
 									continue;
 
@@ -2564,11 +2783,46 @@ namespace TdV2
 								const double grainTerm = (std::max)(0.0, cellRetainedGrainVar) * bandTransfer[b] * (std::max)(0.0, psdScale);
 								const double rawIv = cm.C[k][partner] - grainTerm - (std::max)(0.0, subpixelBias);
 								const double nEff = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount));
-								cm.cIvRaw[k] = std::isfinite(rawIv) ? rawIv : 0.0;
-								cm.cIvUpperCap[k] = (std::max)(0.0, (std::min)(cm.C[k][k], cm.C[partner][partner]));
+								// Pass 4 Fix 1: Orthogonal Bi-Prediction Residual U_perp^clean + Asymmetric Parseval Clean-Energy Deficit.
+								// When C_{k,p} >= 0 (independent errors), betaBiPred == 0.0 -> bit-exact Three-Cornered Hat c_IV!
+								// When C_{k,p} < 0 (bi-predicted B-frame), smoothly engages U_perp^clean (L) and asymmetric
+								// Delta E_{k,b}^+ (M/H, abstaining automatically whenever ref k is softer than X).
+								const double betaBiPred = ComputeBiPredIndicator(cm.C[k][k], cm.C[partner][partner], cm.C[k][partner], nEff);
+								double effRawC = rawIv;
+								double effUpperCap = (std::max)(0.0, (std::min)(cm.C[k][k], cm.C[partner][partner]));
+								if (betaBiPred > 0.0)
+								{
+									const double uPerpClean = EstimateOrthogonalBiPredResidual(
+										cm.C[k][k], cm.C[partner][partner], cm.C[k][partner],
+										cellRetainedGrainVar, bandTransfer[b], psdScale, subpixelBias);
+									double cBiPred = uPerpClean;
+									if (b >= 1)
+									{
+										const double curBandE = (b == 1) ? curMVar : curHVar;
+										const double refBandE = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
+										const double cleanCurE = (std::max)(0.0, curBandE - grainTerm);
+										const double cleanRefE = (std::max)(0.0, refBandE - grainTerm);
+										if (cleanRefE >= cleanCurE)
+										{
+											const double deltaE = EstimateEnergyDeficitC(refBandE, curBandE, cellRetainedGrainVar, bandTransfer[b], psdScale);
+											cBiPred = (uPerpClean > deltaE) ? uPerpClean : deltaE;
+										}
+										else
+										{
+											cBiPred = 0.0; // Automatic abstention when ref k is not sharper than X!
+										}
+									}
+									const double cSelfCap = (std::max)(0.0, cm.C[k][k]);
+									if (cBiPred > cSelfCap)
+										cBiPred = cSelfCap;
+									effRawC = (1.0 - betaBiPred) * rawIv + betaBiPred * cBiPred;
+									effUpperCap = (1.0 - betaBiPred) * effUpperCap + betaBiPred * cSelfCap;
+								}
+								cm.cIvRaw[k] = std::isfinite(effRawC) ? effRawC : 0.0;
+								cm.cIvUpperCap[k] = effUpperCap;
 								cm.cIvSeSq[k] = SamplingVarianceOfCrossMoment(cm.C[k][k], cm.C[partner][partner], cm.C[k][partner], nEff);
-								cm.cIvClipped[k] = EstimateC_A1(cm.C[k][partner], cm.C[k][k], cm.C[partner][partner],
-								                                cellRetainedGrainVar, bandTransfer[b], 1.0, psdScale, subpixelBias);
+								const double clippedC = (cm.cIvRaw[k] <= 0.0) ? 0.0 : (cm.cIvRaw[k] < effUpperCap ? cm.cIvRaw[k] : effUpperCap);
+								cm.cIvClipped[k] = clippedC;
 								// H1: Exclude partial focus transitions (focusDelta >= 0.5*bokehMatchDelta) from frame-wide A2e/EB!
 								const bool pairEbClean = ((centerEbMask & (1 << k)) != 0) && ((centerEbMask & (1 << partner)) != 0);
 								cm.ebEligible[k] = pairEbClean;
@@ -2715,7 +2969,7 @@ namespace TdV2
 								cellDiagC[b][k][ci] = (std::min)(cellDiagC[b][k][ci], cm.C[k][k]);
 							cm.sampleCount = cm.sampleCount + pm.sampleCount;
 							const double nEffMerged = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount));
-							const int ciMask = (b == 0) ? cellEffMaskL[ci] : cellEffMaskMH[ci];
+							const int ciMask = (b == 0) ? cellEffMaskL[ci] : ((b == 1) ? cellEffMaskMH[ci] : cellEffMaskH[ci]);
 							bool cellContributed = false;
 							for (int k = 0; k < K; ++k)
 							{
@@ -2764,7 +3018,7 @@ namespace TdV2
 					{
 						if (!a2eSamples[b][ac].empty())
 						{
-							rawA2e.U[b][ac] = (std::max)(0.0, RobustStats::Median(a2eSamples[b][ac], RobustStats::MedianRule::MeanOfMiddle));
+							rawA2e.U[b][ac] = (std::max)(0.0, ComputeActiveA2ePriorQ3(a2eSamples[b][ac]));
 							rawA2e.cellCount[b][ac] = static_cast<uint32_t>(a2eSamples[b][ac].size());
 							anyClassValid = true;
 						}
@@ -2859,11 +3113,14 @@ namespace TdV2
 						CellRegionInputs ri;
 						ri.curFDebiased = focusCells[cIdx].curFDebiased;
 						ri.curEnergy = focusCells[cIdx].curEnergy;
+						ri.curM2 = focusCells[cIdx].curM2;
+						ri.quantMidRmsBound = focusCells[cIdx].quantMidRmsBound;
 						ri.refCount = K;
 						for (int k = 0; k < K; ++k)
 						{
 							ri.refFDebiased[k] = focusCells[cIdx].refFDebiased[k];
 							ri.refEnergy[k] = focusCells[cIdx].refEnergy[k];
+							ri.refM2[k] = focusCells[cIdx].refM2[k];
 						}
 						if (in.p12TextureDensity != nullptr && cIdx < in.p12TextureDensity->size())
 						{
@@ -2931,6 +3188,9 @@ namespace TdV2
 					// H3: Fail closed (w = 0, kValidity = 0) on any cell with non-finite P11/P12/kEdgeMap/stepScale/grain prior!
 					for (int b = 0; !cellRegionNonFinite && b < 3; ++b)
 					{
+						// Pass 4 (Workstream 4 / Owner Option 4): RealTime L+M-only tier leaves H-band untouched.
+						if (cfg_.realTimeLmOnly && b == 2)
+							continue;
 						const CellBandMoments& cm = cellMoments[b][cIdx];
 						if (cm.sampleCount == 0)
 							continue;
@@ -2995,7 +3255,9 @@ namespace TdV2
 						int subK = 0;
 						for (int k = 0; k < K; ++k)
 						{
-							double gVal = (b == 0) ? refs[k].motionGate.gateL[cIdx] : refs[k].motionGate.gateMH[cIdx];
+							double gVal = (b == 0)
+								? refs[k].motionGate.gateL[cIdx]
+								: ((b == 1) ? refs[k].motionGate.gateMH[cIdx] : refs[k].motionGate.gateH[cIdx]);
 							if (cfg_.enableDpbDetailBankV2 && k == anchoredCarryRefIdx)
 							{
 								gVal *= cellDpbVoterGate;
@@ -3153,13 +3415,17 @@ namespace TdV2
 							continue;
 						}
 
-						// Apply Owner Focus Rule & BokehMode (Plan s1.4 L135-L143 & H8) + Stage A4-1 continuous region modulation.
+						// Apply Owner Focus Rule & BokehMode (Plan s1.4 L135-L143 & H8) + Stage A4-1 continuous region modulation
+						// + Pass 4 continuous C^1 bokeh H-band gate (skipFineBandInBokeh).
 						const double focusGate = isFocusVetoedBand(cIdx, b) ? 0.0 : 1.0;
+						const double bokehFineGain = (b == 2 && cfg_.skipFineBandInBokeh && !cfg_.enableRegionTailoring)
+							? cellBokehFocusConf[cIdx]
+							: 1.0;
 
 						double bandWSum = 0.0;
 						for (int k = 0; k < K; ++k)
 						{
-							const double wFinal = solved.weights[k] * effRefGate[k] * focusGate * regionBandGain[b];
+							const double wFinal = solved.weights[k] * effRefGate[k] * focusGate * regionBandGain[b] * bokehFineGain;
 							cellW[b][k][cIdx] = wFinal;
 							bandWSum += wFinal;
 						}
@@ -3264,6 +3530,14 @@ namespace TdV2
 							const double sigmaTotal = sigmaOwn + sigmaLeak;
 							alphaLeak = (sigmaTotal > kEngineNumFloor) ? (sigmaLeak / sigmaTotal) : 0.0;
 						}
+						// Pass 4 (Fix 2 / Owner P10g quantization-floor + C^1 continuity):
+						// Ignore sub-quantization noise floor (<= 2 * baseQuantVar, 0-dB SNR vs quantization noise)
+						// and ramp grain-leak budget smoothly from 0 at 2*baseQuantVar to 1 at 4*baseQuantVar (+3 dB SNR).
+						const double totalGrainVar = splitActive
+							? (cellOwnGrainVar + cellRetainedGrainVar)
+							: cellRetainedGrainVar;
+						const double grainPresence = SmoothstepC1(2.0 * baseQuantVar, 4.0 * baseQuantVar, totalGrainVar);
+						alphaLeak *= grainPresence;
 						if (alphaLeak > kEngineNumFloor)
 						{
 							const double bandOrigin[3] = { gains.originLow, gains.originMid, gains.originFine };
@@ -3479,6 +3753,8 @@ namespace TdV2
 					double sumBandVar = 0.0;
 					for (int b = 0; b < 3; ++b)
 					{
+						if (cfg_.realTimeLmOnly && b == 2)
+							continue;
 						const TdV2Plane& curBandPlane = bandPlaneOf(curBands, b);
 						const double curV = curBandPlane.at(x, y);
 
@@ -3736,12 +4012,16 @@ namespace TdV2
 			}
 
 			// Layer 4: Shared Output Grain Guard (TdGuardPort stand-in for W4c GrainSplit::Guard).
+			// - Pass 4 (Workstream 4 / Owner Option 4): When realTimeLmOnly == true, H-band is untouched so Layer 4 is skipped.
+			// - When skipFineBandInBokeh == true, full-bokeh cells (bokehFocusConf <= floor) have W_H == 0 and skip Layer 4 add-back.
 			// - When splitActive == true: guards any cell where ownGrain or retainedGrainVar is present.
 			// - When !splitActive (H2-luma fix): ALWAYS evaluates TdGuardPort with target = inFineE (never skips when
 			//   ownGrain == 0 && retainedGrainVar == 0).
 			// - Face-masked cells stay bit-exact untouched (`candOut == in.receivedY`, `delta == 0`).
 			// Adds missing fine variance strictly to `candOut` ONLY — NEVER touching `candClean` / `carryClean_`
 			// so own grain NEVER enters frame t+1's recurrent carry as foreign grain (BLOCKER-2)!
+			if (!cfg_.realTimeLmOnly)
+			{
 			const ThreeBandPlanes inFullBands = DecomposeActiveBands(in.receivedY, active, nullptr);
 			const ThreeBandPlanes outFullBands = DecomposeActiveBands(candOut, active, nullptr);
 			const ThreeBandPlanes ownGrainBands = splitActive
@@ -3762,6 +4042,8 @@ namespace TdV2
 
 					const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 					if (isFaceMaskedCell(cIdx))
+						continue;
+					if (cfg_.skipFineBandInBokeh && cellBokehFocusConf[cIdx] <= kEngineNumFloor)
 						continue;
 
 					double ownGrainEnergy = 0.0;
@@ -3859,6 +4141,7 @@ namespace TdV2
 					}
 				}
 			}
+			} // end if (!cfg_.realTimeLmOnly)
 
 			// Tally harmonized unique-cell non-finite counter.
 			for (uint8_t nf : nonFiniteCellFlag)
