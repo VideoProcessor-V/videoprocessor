@@ -672,11 +672,11 @@ namespace Dejudder
 			const struct pl_shader_var* variables, int numVariables,
 			int width, int height, int group);
 		// levels: 0 the half-resolution luma only, 1 also the 1/8 level, 2 also the 1/32 level.
-		// plain (with fade): B's uncorrected half-size luma, copied where no fade is active.
+		// plain (with fade): B's uncorrected half-size luma (sampled on FADE_PLAIN, or written as plain_dst on skipIfInactive).
 		bool Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade = nullptr, int levels = 2,
-			pl_tex plain = nullptr);
-		// The pyramid levels above `from` up to `levels` of an existing half-size luma.
-		bool Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels);
+			pl_tex plain = nullptr, bool skipIfInactive = false);
+		// The pyramid levels above `from` up to `levels` of an existing half-size luma (fadeGuard != nullptr: GPU early-out when fade_state.z <= 0.5).
+		bool Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard = nullptr);
 		// B's uncorrected planes kept for the next pair's A (2026-10-15): in the B
 		// set, or in the K set when the fade correction rewrote the B set.
 		void KeepPlainBInK();
@@ -704,6 +704,8 @@ namespace Dejudder
 		uint64_t keptSequence = 0;
 		uint64_t historyRestarts = 0;   // Hunt 2 04 M1: pairs not chained to the last estimate
 		bool keptInK = false;
+		bool keptInPlaceFade = false;
+		bool keptInPlaceFadeFromInner = false;
 		int keptLevels = 0;
 		bool keptFullRange = false;
 		bool Search(pl_tex fromHalf, pl_tex toHalf, pl_tex fromL1, pl_tex toL1,
