@@ -3216,11 +3216,18 @@ namespace Vpv
 			{
 				uint64_t seqs[kFeedPendingRing] = {};
 				size_t seqCount = e->AheadFieldSeqs(seqs, kFeedPendingRing);
+				if (seqCount > kFeedPendingRing)
+					seqCount = kFeedPendingRing;
 				if (seqCount == 0)
 				{
 					const uint64_t latest = e->LatestVerifiedFieldSeq();
 					if (latest != 0)
 						seqs[seqCount++] = latest;
+				}
+				else if (seqCount > 1)
+				{
+					// S6-L2: sort ascending so out-of-order AheadFieldSeqs never advances feedLastEngineSeq past lower unseen seqs.
+					std::sort(seqs, seqs + seqCount);
 				}
 				for (size_t idx = 0; idx < seqCount; ++idx)
 				{

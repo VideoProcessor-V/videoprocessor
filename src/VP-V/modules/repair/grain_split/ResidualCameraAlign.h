@@ -271,7 +271,9 @@ vec2 rca_prev_pixel(vec2 p, vec2 pic_centre, vec2 measured_prev, bool is_camera_
     if (!is_camera_block || !(cam_weight > 0.0))
         return measured_prev;
     vec2 rel = p - pic_centre;
-    vec3 q = rca_inv_h * vec3(rel, 1.0);
+    // S5-M1: InvHomography::h[9] is row-major; pl_var_mat3 loads float[9] column-major (M = H^-T),
+    // so vec3(rel, 1.0) * rca_inv_h evaluates H^-1 * [rel, 1]^T identically to PrevPixelExact.
+    vec3 q = vec3(rel, 1.0) * rca_inv_h;
     if (!(q.z > 1e-9))
         return measured_prev;
     vec2 cam_prev = (q.xy / q.z) + pic_centre;

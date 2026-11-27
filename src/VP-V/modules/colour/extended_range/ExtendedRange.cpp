@@ -233,9 +233,10 @@ vec3 er_lut_slope(vec3 c, vec3 axis, float d)
 {
     float n = dot(axis, er_lut_max);
     vec3 e = axis / n;
-    vec3 s = d > 0.0 ? er_lut_sample(c) - er_lut_sample(c - e)
-                     : er_lut_sample(c + e) - er_lut_sample(c);
-    return s * n;
+    vec3 s = (d > 0.0 ? er_lut_sample(c) - er_lut_sample(c - e)
+                      : er_lut_sample(c + e) - er_lut_sample(c)) * n;
+    // S4-H4: never extrapolate with a non-positive diagonal outer-cell slope (clipped/overshooting external .cube).
+    return dot(s, axis) > 0.0 ? s : vec3(0.0);
 }
 vec3 er_lut_extrapolate_delta(vec3 c, vec3 d)
 {
@@ -250,17 +251,22 @@ vec3 er_lut_extrapolate_delta(vec3 c, vec3 d)
     else
         base = er_lut_slice_z(d.b > 0.0 ? er_lut_max.z : 0.0, g.xy);
     vec3 delta = vec3(0.0);
+    // S4-H4: clamp non-positive diagonal outer-cell slopes to zero so clipped/overshooting external .cube
+    // boundaries never invert BTB brighter than reference black or WTW darker than reference white.
     if (d.r != 0.0) {
         vec3 stepS = er_lut_slice_x(d.r > 0.0 ? er_lut_max.x - 1.0 : 1.0, g.yz);
-        delta += d.r * ((d.r > 0.0 ? base - stepS : stepS - base) * er_lut_max.x);
+        vec3 s = (d.r > 0.0 ? base - stepS : stepS - base) * er_lut_max.x;
+        if (s.r > 0.0) delta += d.r * s;
     }
     if (d.g != 0.0) {
         vec3 stepS = er_lut_slice_y(d.g > 0.0 ? er_lut_max.y - 1.0 : 1.0, g.xz);
-        delta += d.g * ((d.g > 0.0 ? base - stepS : stepS - base) * er_lut_max.y);
+        vec3 s = (d.g > 0.0 ? base - stepS : stepS - base) * er_lut_max.y;
+        if (s.g > 0.0) delta += d.g * s;
     }
     if (d.b != 0.0) {
         vec3 stepS = er_lut_slice_z(d.b > 0.0 ? er_lut_max.z - 1.0 : 1.0, g.xy);
-        delta += d.b * ((d.b > 0.0 ? base - stepS : stepS - base) * er_lut_max.z);
+        vec3 s = (d.b > 0.0 ? base - stepS : stepS - base) * er_lut_max.z;
+        if (s.b > 0.0) delta += d.b * s;
     }
     return delta;
 }
@@ -558,6 +564,9 @@ color.a = 1.0;
 		LutSample(lut, q, b);
 		for (int k = 0; k < 3; ++k)
 			out[k] = (upper ? a[k] - b[k] : b[k] - a[k]) * n;
+		// S4-H4: never extrapolate with a non-positive diagonal outer-cell slope (matches er_lut_extrapolate_delta).
+		if (!(out[axis] > 0.0f))
+			out[0] = out[1] = out[2] = 0.0f;
 	}
 
 	void LutExtrapolate(const LutView& lut, const float v[3], float out[3])

@@ -418,6 +418,10 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 			DebugLog::Log("%s", restoreState.c_str());
 		}
 	}
+	// S3-B2: plan scaling.route_4k (pre-render 4K route) so CoreSegments sees effective post-entrance scaling factors.
+	entrance.PlanRoute4k(activeSettings.upscaleRoute, activeSettings.upscaleSharp, activeSettings.upscaleSafe, activeSettings.upscaleSharpAntiring,
+		activeSettings.fboFloat32, luma ? luma->params.w : 0, nativeHeight, target.crop,
+		(target.num_planes > 0 && target.planes[0].texture) ? target.planes[0].texture->params.w : 0, (target.num_planes > 0 && target.planes[0].texture) ? target.planes[0].texture->params.h : 0, temporal);
 }
 }
 
@@ -446,6 +450,7 @@ void LibplaceboVideoRenderer::Impl::ResetEntrancePlan()
 	detailPulseAheadSequence = 0;
 	detailPulseInactive.clear();
 	textureRestoreInactive.clear();
-	for (const char* id : { "detail pulse", "detail pulse scene judge", "product.detail_pulse", "texture restore", "texture restore scene judge", "product.texture_restore" })
+	entrance.ResetRoute4k();
+	for (const char* id : { "detail pulse", "detail pulse scene judge", "product.detail_pulse", "texture restore", "texture restore scene judge", "product.texture_restore", "4K route" })
 		ReleaseFallback(id);
 }

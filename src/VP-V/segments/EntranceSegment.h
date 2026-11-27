@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -214,13 +215,18 @@ namespace EntranceSegment
 	class Segment
 	{
 	public:
-		Segment(Host& host, const Bindings& bindings) : host(host), b(bindings) {}
+		Segment(Host& host, const Bindings& bindings);
+		~Segment();
 
 		// ---- the one call ----
 		// Main: the cached entrance result for a picture drawn as itself, else the stages (A in the
 		// ring when B3 is on). Extra: the per-picture stages of a de-judder extra. CrossfadeFrom:
 		// the path being left at the factors faded from; false = its re-base failed (no fade).
 		bool Run(const Request& request, pl_frame& frame);
+		void PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe, double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop, int targetTexW, int targetTexH, bool temporal);
+		void ResetRoute4k();
+		double PostScalingFactorX() const;
+		double PostScalingFactorY() const;
 
 		// ---- B3 (the motion consumers, still in the host, read the ring) ----
 		bool Once() const { return *b.entranceOnceSetting && !b.slots->OriginalPathway(); }
@@ -259,18 +265,16 @@ namespace EntranceSegment
 		void Rebase(StageRun& run, pl_frame& frame);
 		void Deband(StageRun& run, pl_frame& frame);
 		void Detail(StageRun& run, pl_frame& frame);
+		void Route4k(StageRun& run, pl_frame& frame);
 		void DetailLookAhead(const StageRun& run);
 
 		// Bound host state (commit 1).
-		double rebaseFactor() const { return *b.rebaseFactor; }
-		double rebaseFactorX() const { return *b.rebaseFactorX; }
-		double debandThreshold() const { return *b.debandThreshold; }
-		bool detailPulseRuns() const { return *b.detailPulseRuns; }
-		bool textureRestoreRuns() const { return *b.textureRestoreRuns; }
-		const PipelineSlots::Registry& slots() const { return *b.slots; }
+		double rebaseFactor() const { return b.rebaseFactor ? *b.rebaseFactor : 1.0; } double rebaseFactorX() const { return b.rebaseFactorX ? *b.rebaseFactorX : 1.0; } double debandThreshold() const { return b.debandThreshold ? *b.debandThreshold : 0.0; }
+		bool detailPulseRuns() const { return b.detailPulseRuns && *b.detailPulseRuns; } bool textureRestoreRuns() const { return b.textureRestoreRuns && *b.textureRestoreRuns; } const PipelineSlots::Registry& slots() const { return *b.slots; }
 
 		Host& host;
 		Bindings b;
+		struct Route4kState; std::unique_ptr<Route4kState> route4k;
 
 		EntranceStages::Cache<pl_frame> entranceCache;
 		uint64_t entranceGeneration = 1;

@@ -340,8 +340,8 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         adaptiveFrame.nominalSourceRateHz = nominalSourceRateHz;
         adaptiveFrame.sourceCrop = renderImage.crop;
         adaptiveFrame.targetCrop = target.crop;
-        adaptiveFrame.rebaseFactor = rebaseFactor;
-        adaptiveFrame.rebaseFactorX = rebaseFactorX;
+        adaptiveFrame.rebaseFactor = entrance.PostScalingFactorY();
+        adaptiveFrame.rebaseFactorX = entrance.PostScalingFactorX();
         adaptiveFrame.nlsSubmitted = submittedNls != nullptr;
         adaptiveFrame.nlsFile = nlsRule.filename.c_str();
         adaptiveFrame.slotRuns = pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput);
@@ -678,7 +678,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // 8b: both branches in one light domain (AdaptiveDownscaleStage::ApplyLight; WP-13).
     adaptiveStage.ApplyLight(frameParams, { activeSettings.downscaleLight == "gamma",
         activeSettings.upscaleLight == "gamma", renderImage.crop, target.crop,
-        pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput), rebaseFactor, rebaseFactorX, !pipelineSlots.OriginalPathway() && activeSettings.downscaler == "auto" && activeSettings.quality != "fast" });
+        pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput), entrance.PostScalingFactorY(), entrance.PostScalingFactorX(), !pipelineSlots.OriginalPathway() && activeSettings.downscaler == "auto" && activeSettings.quality != "fast" });
     OrderFrameSlotHooks();   // the registry's order for slot hooks (unchanged for the designed order)
     frameParams.hooks = frameHooks.empty() ? nullptr : frameHooks.data();
     frameParams.num_hooks = static_cast<int>(frameHooks.size());
