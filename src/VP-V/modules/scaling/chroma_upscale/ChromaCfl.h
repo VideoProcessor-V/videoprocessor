@@ -31,7 +31,7 @@
 #pragma once
 
 #include <VP-V/core/Ramp.h>
-#include <VP-V/modules/scaling/shared/KernelTable.h>
+#include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetail.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
@@ -121,30 +121,16 @@ namespace ChromaUpscale
 		return o;
 	}
 
-	// Catmull-Rom weights for the taps floor(u) - 1 .. floor(u) + 2 at fraction t.
-	// B5a (102b ECV-BICUBIC-CHROMA): the weights are the shared kernel table's (ScalerKernels::CatmullRomTapWeights), the
-	// same polynomial that was copied here before, so every CfL sum is unchanged.
+	// Catmull-Rom weights for the taps floor(u) - 1 .. floor(u) + 2 at fraction t (Rule 20: shared WarpSampler owner).
 	inline void CatmullRomWeights(double t, double w[4])
 	{
-		ScalerKernels::CatmullRomTapWeights(t, w);
+		VpComposed::CubicWeights(t, w);
 	}
 
-	// 4 x 4 Catmull-Rom at (u, v) of `p`, tap indices clamped to [xlo, xhi] x [ylo, yhi]; row-inner sum.
+	// 4 x 4 Catmull-Rom at (u, v) of `p`, tap indices clamped to [xlo, xhi] x [ylo, yhi]; row-inner sum (Rule 20: shared WarpSampler owner).
 	inline double CatmullRomClamped(const Plane& p, double u, double v, int xlo, int xhi, int ylo, int yhi)
 	{
-		const int iu = static_cast<int>(std::floor(u)), iv = static_cast<int>(std::floor(v));
-		double wu[4], wv[4];
-		CatmullRomWeights(u - iu, wu);
-		CatmullRomWeights(v - iv, wv);
-		double s = 0.0;
-		for (int m = 0; m < 4; ++m)
-		{
-			const int yy = (std::max)(ylo, (std::min)(yhi, iv - 1 + m));
-			double rs = 0.0;
-			for (int n = 0; n < 4; ++n) rs += wu[n] * p.at((std::max)(xlo, (std::min)(xhi, iu - 1 + n)), yy);
-			s += wv[m] * rs;
-		}
-		return s;
+		return VpComposed::SampleBicubicClamped(p, u, v, xlo, xhi, ylo, yhi);
 	}
 
 	inline double CatmullRomAt(const Plane& p, double u, double v) { return CatmullRomClamped(p, u, v, 0, p.w - 1, 0, p.h - 1); }
