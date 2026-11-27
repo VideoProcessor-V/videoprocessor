@@ -148,6 +148,37 @@ namespace EntranceSegment
 		virtual void EndStageSpan(int span) { (void)span; }
 	};
 
+	// Stage B Y#4: generic host adapter moved out of LibplaceboVideoRenderer::Impl (retires HA-P4g-S3).
+	template <class Impl>
+	struct HostAdapter final : Host
+	{
+		Impl& r;
+		explicit HostAdapter(Impl& impl) : r(impl) {}
+		pl_gpu Gpu() const override { return r.d3d11 ? r.d3d11->gpu : nullptr; }
+		pl_dispatch Dispatch() override { r.EnsureRebaseDispatch(); return r.rebaseDispatch; }
+		void EngageFallback(const std::string& id, const std::string& text) override { r.EngageFallback(id.c_str(), text); }
+		void ReleaseFallback(const std::string& id) override { r.ReleaseFallback(id.c_str()); }
+		bool FieldAhead(uint64_t a, uint64_t b, std::string& why) override { return r.EntranceOnceFieldAhead(a, b, why); }
+		Field FieldOf(uint64_t sequence) const override
+		{
+			Field f;
+			const auto live = r.vectorEstimate.LiveFrom(sequence);
+			f.field = live.field;
+			f.grainError = live.grainError;
+			return f;
+		}
+		NextUpload Next() const override
+		{
+			return { r.dejudderNextUploadedSequence, r.dejudderNextTextures[0], r.dejudderNextTextures[1], r.dejudderRgbLuma != nullptr };
+		}
+		void OnStagesRun() override { r.entranceDrain.NoteEntranceRun(); }
+		int BeginStageSpan(const char* name) override
+		{
+			return r.passTimerHook.Sampling() && r.d3d11 ? r.entranceSpans.Begin(r.d3d11->device, name) : -1;
+		}
+		void EndStageSpan(int span) override { r.entranceSpans.End(span); }
+	};
+
 	// The host-owned modules and per-frame parameters the stages read (commit 1: not moved).
 	struct Bindings
 	{

@@ -53,15 +53,8 @@ bool ReadDeckLinkCaptureFormatPreferences(const ConfigFile& config,
 {
 	preferences = {};
 	error.clear();
-	std::string ycc12;
-	if (config.TryGetString("decklink", "ycbcr_12bit_capture", ycc12))
-	{
-		if (!ParseDeckLinkYCbCr12Capture(ycc12, preferences.ycbcr12))
-		{
-			error = "Invalid [decklink] ycbcr_12bit_capture='" + ycc12 + "'";
-			return false;
-		}
-	}
+	if (!ReadDeckLinkYCbCr12Preference(config, preferences.ycbcr12, error))
+		return false;
 	return ReadPacking(config, "rgb_8bit_packing", preferences.rgb8,
 		{ { "ARGB", bmdFormat8BitARGB }, { "BGRA", bmdFormat8BitBGRA } }, error) &&
 		ReadPacking(config, "rgb_10bit_packing", preferences.rgb10,
@@ -361,102 +354,6 @@ VideoFrameEncoding Translate(BMDPixelFormat bmdPixelFormat, ColorSpace colorSpac
 	}
 
 	throw std::runtime_error("Failed to translate BMDPixelFormat");
-}
-
-
-EOTF TranslateEOTF(LONGLONG electroOpticalTransferFuncValue, bool* reserved)
-{
-	if (reserved)
-		*reserved = false;
-
-	// Comments in the SDK 12 docs: "EOTF in range 0-7 as per CEA 861.3",
-	// which is "A2016 HDR STATIC METADATA EXTENSIONS".
-	switch (electroOpticalTransferFuncValue)
-	{
-	case 0:
-		return EOTF::SDR;
-
-	case 1:
-		return EOTF::HDR;
-
-	case 2:
-		return EOTF::PQ;
-
-	case 3:
-		return EOTF::HLG;
-	}
-
-	// Bug hunt 2 (2026-10-17, L10): 4-7 are reserved (CTA-861.3) and used
-	// to throw, which rejected the whole video state (black picture). A sink
-	// that does not understand the EOTF treats the signal as traditional SDR;
-	// the caller logs it. (UNKNOWN is not used: the DirectShow path cannot
-	// translate it.)
-	if (reserved)
-		*reserved = true;
-	return EOTF::SDR;
-}
-
-
-ColorSpace Translate(BMDColorspace colorSpace, uint32_t verticalLines, bool captureDisplayFixes,
-	double frameRateHz, bool* rec601OnOtherRaster)
-{
-	if (rec601OnOtherRaster)
-		*rec601OnOtherRaster = false;
-
-	switch (colorSpace)
-	{
-	case bmdColorspaceRec601:
-
-		// capture_display_fixes off (post-merge audit 2026-10-17): the earlier mapping.
-		// 486: "The card will once in a while throw an odd (invalid?) mode with 486
-		// vertical lines for a very brief period, we simply ignore it" (Dennis
-		// Fleurbaaij) - UNKNOWN instead of the exception that raised an error box.
-		// With the fixes on that protection is kept: 486 maps to REC_601_525, so the
-		// transient mode never throws either (no error box).
-		if (!captureDisplayFixes)
-		{
-			if (verticalLines == 486)
-				return ColorSpace::UNKNOWN;
-			if (verticalLines == 525)
-				return ColorSpace::REC_601_525;
-			if (verticalLines == 576)
-				return ColorSpace::REC_601_576;
-			if (verticalLines == 625)
-				return ColorSpace::REC_601_625;
-		}
-		else
-		{
-			// Bug hunt 2026-10-17: the caller passes the active picture height,
-			// so NTSC arrives as 486 (or 480) lines and PAL as 576. 486 used to
-			// map to UNKNOWN (real NTSC lost its matrix) and 576 to the analog
-			// PAL entry. Total-line counts (525/625) are kept for other callers.
-			if (verticalLines == 486 || verticalLines == 480 || verticalLines == 525)
-				return ColorSpace::REC_601_525;
-			if (verticalLines == 576 || verticalLines == 625)
-				return ColorSpace::REC_601_625;
-		}
-
-		// Bug hunt 2 (2026-10-17, M1): a source may legally signal BT.601 on
-		// any other raster (PCs, GPUs and consoles in YCbCr mode do it at
-		// 720p/1080p/2160p). This used to throw, the state was rejected and
-		// no frame reached the renderer. Carry Rec.601 through: the matrix
-		// is the same for both entries, only the primaries differ, and they
-		// are chosen from the measured frame-rate family (25 Hz family ->
-		// 625, everything else -> 525), never from a fixed height. Pure
-		// correctness, so both capture_display_fixes settings take it.
-		if (rec601OnOtherRaster)
-			*rec601OnOtherRaster = true;
-		return DeckLinkRateIs625Family(frameRateHz) ?
-			ColorSpace::REC_601_625 : ColorSpace::REC_601_525;
-
-	case bmdColorspaceRec709:
-		return ColorSpace::REC_709;
-
-	case bmdColorspaceRec2020:
-		return ColorSpace::BT_2020;
-	}
-
-	throw std::runtime_error("Failed to translate ColorSpace");
 }
 
 

@@ -148,8 +148,8 @@ namespace Tests
 			Assert::IsTrue(Fix1Has(host, "AutoKeepsVpStage(autoConfigured, autoStepWants)"));
 			Assert::IsTrue(Fix1Has(host, "if (UseVpStage(effective, stageFailed))"));
 			const std::string core = Fix1ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
-			Assert::IsTrue(Fix1Has(core, "calibrationHost.SetAutoNeed(activeSettings.calibrationLutStageConfigured == \"auto\","));
-			Assert::IsTrue(Fix1Has(core, "dvStage.DisplayMappingWantsLutAfter()"));
+			Assert::IsTrue(Fix1Has(core, "h.calibrationHost.SetAutoNeed(h.activeSettings.calibrationLutStageConfigured == \"auto\","));
+			Assert::IsTrue(Fix1Has(core, "h.dvStage.DisplayMappingWantsLutAfter()"));
 			const std::string stage = Fix1ReadUp("src\\VP-V\\modules\\colour\\display_mapping\\DvHostStage.h");
 			Assert::IsTrue(Fix1Has(stage, "m_dmWantsLutAfter = dvTonePicture && ((f.trims && f.trimsStageRuns) || dvToneDolby);"));
 		}
@@ -517,7 +517,7 @@ namespace Tests
 
 			const std::string core = Fix1ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
 			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
-			Assert::IsTrue(Fix1Has(core, "appearance.trimSaturationGain = dvStage.TrimsSaturationGain();"));
+			Assert::IsTrue(Fix1Has(core, "appearance.trimSaturationGain = h.dvStage.TrimsSaturationGain();"));
 			Assert::IsTrue(Fix1Has(glsl, "jmh.y *= apx_hunt_scale;"));
 		}
 
@@ -548,9 +548,9 @@ namespace Tests
 			const std::string settings = Fix1ReadUp(std::string(kFix1ConfigDir) + "VpvRendererSettings.cpp");
 			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
 			Assert::IsTrue(Fix1Has(settings, "Ambient::Read(config, ambientRoom, ambientError)"), L"[ambient] lux anchors read by their owner");
-			Assert::IsTrue(Fix1Has(core, "appearance.room.anchors.luxDark = activeSettings.ambientLuxDark;"));
-			Assert::IsTrue(Fix1Has(core, "appearance.room.anchors.luxLit = activeSettings.ambientLuxLit;"));
-			Assert::IsTrue(Fix1Has(core, "appearance.toeKnee = dynamicDrive.PublishedParams().boostKnee;"));
+			Assert::IsTrue(Fix1Has(core, "appearance.room.anchors.luxDark = h.activeSettings.ambientLuxDark;"));
+			Assert::IsTrue(Fix1Has(core, "appearance.room.anchors.luxLit = h.activeSettings.ambientLuxLit;"));
+			Assert::IsTrue(Fix1Has(core, "appearance.toeKnee = h.dynamicDrive.PublishedParams().boostKnee;"));
 			Assert::IsTrue(Fix1Has(glsl, "dot(lin, vec3(apm_10, apm_11, apm_12))"), L"luma from the output primaries");
 			Assert::IsFalse(Fix1Has(glsl, "dot(lin, vec3(0.2126, 0.7152, 0.0722))"));
 		}

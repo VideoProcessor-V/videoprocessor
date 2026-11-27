@@ -22,6 +22,8 @@ class QLabel;
 class QLineEdit;
 class QObject;
 
+namespace ConfigEditorCore { struct ConfigDocument; }
+
 // Config editor extension point: an extension adds pages and sees each bound field, migrates settings at
 // load, and is told before a save and after a successful save, without the editor knowing it.
 // With nothing registered every call below does nothing.
@@ -93,6 +95,9 @@ namespace ConfigPageHost
 		virtual QStringList profileSections(const QString& root) const = 0;
 		// The editor's field helpers and services; null when the editor offers none.
 		virtual EditorKit* editorKit() { return nullptr; }
+		// Live configuration document (UI thread only); null when unloaded, destroyed, or on a fake.
+		virtual ConfigEditorCore::ConfigDocument* document() { return nullptr; }
+		virtual const ConfigEditorCore::ConfigDocument* document() const { return nullptr; }
 	};
 
 	struct ConfigPage
@@ -148,13 +153,7 @@ namespace ConfigPageHost
 
 	inline void OnBillField(const QString& sectionPrefix, const QString& key, QWidget* widget, ConfigFormApi& api) noexcept
 	{
-		try
-		{
-			for (IConfigPageProvider* p : Detail::Registry())
-			{
-				try { p->OnBillField(sectionPrefix, key, widget, api); } catch (...) {}
-			}
-		}
+		try { for (IConfigPageProvider* p : Detail::Registry()) { try { p->OnBillField(sectionPrefix, key, widget, api); } catch (...) {} } }
 		catch (...) {}
 	}
 
@@ -162,13 +161,7 @@ namespace ConfigPageHost
 	inline bool MigrateOnLoad(ConfigFormApi& api) noexcept
 	{
 		bool changed = false;
-		try
-		{
-			for (IConfigPageProvider* p : Detail::Registry())
-			{
-				try { changed = p->MigrateOnLoad(api) || changed; } catch (...) {}
-			}
-		}
+		try { for (IConfigPageProvider* p : Detail::Registry()) { try { changed = p->MigrateOnLoad(api) || changed; } catch (...) {} } }
 		catch (...) {}
 		return changed;
 	}

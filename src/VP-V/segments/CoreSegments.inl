@@ -71,7 +71,7 @@ void LibplaceboVideoRenderer::Impl::OrderFrameSlotHooks()
 // every name is an Impl member). Render thread, renderMutex held, immediately after the render call, as before.
 void LibplaceboVideoRenderer::Impl::ReportRenderErrors()
 {
-    outputFinish.EndFrameDraws();   // GEM-025(b): the frame's draws are over; drops the callback that references the frame's guard
+    s3Frame.nextVectorGuard.Release(); outputFinish.EndFrameDraws();   // P-05 / GEM-025(b): release Impl-owned guard & drop draw callback
     pl_render_errors hookErrors = pl_renderer_get_errors(renderer);
     // output_segments_merged (audit M4): a stage that failed inside a merged hook takes the
     // same path as a hook libplacebo disabled; a disabled merged hook falls back visibly.
@@ -115,14 +115,16 @@ static void TraceFrameHookList(const void* renderer, const pl_render_params& fra
 // (dedent only). The four results the render call needs (frameParams, renderErrors, extendedRangeRelabelled, temporalEntrance) are
 // out-parameters: their declarations became assignments. nextVectorGuard stays declared in RenderLocked (its restore runs after the
 // render) and comes in by reference. Render thread, renderMutex held, immediately before the render call, as before.
-void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_frame& renderImage, pl_frame& target, const int width, const int height, bool cadenceRepeat, uint64_t frameGeneration, uint64_t sourceSequence, double captureRateHz, const double nominalSourceRateHz, const VideoState& state, const VideoFrame& videoFrame, const std::shared_ptr<const QueuedFrame::ConvertedPayload>& convertedPayload, HdrPeakAnalysisCrop::TrustedPicture& hdrTrustedPicture, SubtitleCutPasteGeometry& relocatedSubtitle, SubtitleBoxPadding& safeSubtitlePadding, bool subtitleCompositionSucceeded, const pl_hook* submittedNls, const bool lowLatencyQueue, CustomHookChain::TemplateValues& hookTemplates, SigmaDeltaVectors::NextVectorGuard& nextVectorGuard, pl_render_params& frameParams, pl_render_errors& renderErrors, bool& extendedRangeRelabelled, TemporalHistoryPolicy::Decision& temporalEntrance)
+template<class HostImpl, class ConvertedPayloadPtr, class TrustedPicture, class RelocatedSub, class SubPadding, class HookTemplates>
+Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_frame& baseTarget, pl_frame& renderImage, pl_frame& target, int width, int height, bool cadenceRepeat, uint64_t frameGeneration, uint64_t sourceSequence, double captureRateHz, double nominalSourceRateHz, const VideoState& state, const VideoFrame& videoFrame, const ConvertedPayloadPtr& convertedPayload, TrustedPicture& hdrTrustedPicture, RelocatedSub& relocatedSubtitle, SubPadding& safeSubtitlePadding, bool subtitleCompositionSucceeded, const pl_hook* submittedNls, bool lowLatencyQueue, HookTemplates& hookTemplates, pl_render_params& frameParams)
 {
+    h.s3Frame.nextVectorGuard.Release();
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-    if (pipelineSlots.OriginalPathway()) renderParams.output_fbo_float32 = false;   // CC W4 MUST-6: Original = Bill's output pass (libplacebo's default FBO), not rgba32f
+    if (h.pipelineSlots.OriginalPathway()) h.renderParams.output_fbo_float32 = false;   // CC W4 MUST-6: Original = Bill's output pass (libplacebo's default FBO), not rgba32f
 #endif
-    outputFinish.BeginFrameDraws(pipelineSlots.OriginalPathway() ? std::function<void()>() : std::function<void()>([&nextVectorGuard] { nextVectorGuard.Release(); }));   // GEM-025(b)
-    frameHooks.clear();
-    frameSlotHooks.clear();
+    h.outputFinish.BeginFrameDraws(h.pipelineSlots.OriginalPathway() ? std::function<void()>() : std::function<void()>([&h] { h.s3Frame.nextVectorGuard.Release(); }));   // GEM-025(b)
+    h.frameHooks.clear();
+    h.frameSlotHooks.clear();
     // S2 (output colour + drive): the blocks below decide; outputColour.Collect adds the hooks.
     OutputSegments::ColourFrame colourFrame;
     int sdrToneShapeState = 0;
@@ -131,45 +133,45 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // output only; off installs nothing.
     {
         const bool sdr = !pl_color_space_is_hdr(&renderImage.color) && !pl_color_space_is_hdr(&target.color);
-        const bool wanted = SdrToneShape::Active(activeSettings.sdrTone) &&
-            pipelineSlots.Runs(PipelineSlots::Id::ColourSdrToneShape);
+        const bool wanted = SdrToneShape::Active(h.activeSettings.sdrTone) &&
+            h.pipelineSlots.Runs(PipelineSlots::Id::ColourSdrToneShape);
         // audit 2026-10-16: not after a calibration 3D LUT (PRE_OUTPUT runs after the LUT; the shape
         // would bend the calibrated response with the LUT's input gamma).
         int state = !wanted ? 0 : !sdr ? 2 : target.lut ? 4 : 1;
         if (state == 1)
         {
-            if (!sdrToneShapeConfigured)
+            if (!h.sdrToneShapeConfigured)
             {
                 ConfiguredShaderRule rule;
                 rule.name = "sdr_tone_shape";
                 rule.filename = "SDR tone shape.glsl";
-                sdrToneShape.Configure({ rule });
-                sdrToneShapeConfigured = true;
+                h.sdrToneShape.Configure({ rule });
+                h.sdrToneShapeConfigured = true;
             }
-            sdrToneShape.Ensure(hookTemplates);
-            const pl_color_map_params* colorMap = renderParams.color_map_params ?
-                renderParams.color_map_params : &pl_color_map_default_params;
+            h.sdrToneShape.Ensure(hookTemplates);
+            const pl_color_map_params* colorMap = h.renderParams.color_map_params ?
+                h.renderParams.color_map_params : &pl_color_map_default_params;
             colourFrame.toneShape = true;
-            colourFrame.tone.headroom = activeSettings.sdrTone.headroom;
-            colourFrame.tone.kneeStart = activeSettings.sdrTone.kneeStart;
-            colourFrame.tone.strength = SdrToneShape::EffectiveStrength(activeSettings.sdrTone);
-            colourFrame.tone.eotf = LedDisplayGamma(target.color.transfer);
-            colourFrame.tone.recovery = SdrToneShape::EffectiveRecovery(activeSettings.sdrTone, colorMap->contrast_recovery);
-            if (colourFrame.tone.strength > 0.0 && colourFrame.tone.recovery > 0.0) OutputSegments::OutputColourSegment::ResolveToneShapeGrainGate(this, sourceSequence, renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10, colourFrame.tone);
+            colourFrame.tone.headroom = h.activeSettings.sdrTone.headroom;
+            colourFrame.tone.kneeStart = h.activeSettings.sdrTone.kneeStart;
+            colourFrame.tone.strength = SdrToneShape::EffectiveStrength(h.activeSettings.sdrTone);
+            colourFrame.tone.eotf = h.LedDisplayGamma(target.color.transfer);
+            colourFrame.tone.recovery = SdrToneShape::EffectiveRecovery(h.activeSettings.sdrTone, colorMap->contrast_recovery);
+            if (colourFrame.tone.strength > 0.0 && colourFrame.tone.recovery > 0.0) OutputSegments::OutputColourSegment::ResolveToneShapeGrainGate(&h, sourceSequence, renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10, colourFrame.tone);
         }
         sdrToneShapeState = state;
     }
     auto logSdrToneShape = [&](int state, const std::string& grainFb = std::string())
     {
-        SyncFallback(SdrToneShape::StateFallback(state, grainFb));   // GEM-004 + W4-6.7: state 4 (cal LUT) & P10g bind fallback listed
-        if (state != sdrToneShapeLogged)
+        h.SyncFallback(SdrToneShape::StateFallback(state, grainFb));   // GEM-004 + W4-6.7: state 4 (cal LUT) & P10g bind fallback listed
+        if (state != h.sdrToneShapeLogged)
         {
-            sdrToneShapeLogged = state;
+            h.sdrToneShapeLogged = state;
             static const char* const names[] = { "off", "active", "off for HDR", "NOT applied (shaders\\SDR tone shape.glsl did not load)", "off with a calibration LUT (it would act after the LUT)" };
             DebugLog::Log("SDR tone shape: %s (shape %s, headroom %.2f, knee start %.2f, strength %.2f, recovery %s, grain_gate %.2f%s%s)",
-                names[state], activeSettings.sdrTone.knee ? "knee" : "off", activeSettings.sdrTone.headroom,
-                activeSettings.sdrTone.kneeStart, activeSettings.sdrTone.kneeStrength,
-                activeSettings.sdrTone.recovery < 0.0 ? "auto" : std::to_string(activeSettings.sdrTone.recovery).c_str(),
+                names[state], h.activeSettings.sdrTone.knee ? "knee" : "off", h.activeSettings.sdrTone.headroom,
+                h.activeSettings.sdrTone.kneeStart, h.activeSettings.sdrTone.kneeStrength,
+                h.activeSettings.sdrTone.recovery < 0.0 ? "auto" : std::to_string(h.activeSettings.sdrTone.recovery).c_str(),
                 colourFrame.tone.grainGate, colourFrame.tone.grainGateFallback.empty() ? "" : "; ", colourFrame.tone.grainGateFallback.c_str());
         }
     };
@@ -179,53 +181,53 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // CF-1 P3 (either/or): dv_display_mapping=original is Bill's libplacebo DV mapping, byte-identical to
     // dv_tone_mapping=libplacebo with dv_trims off; the stored dv_* values are kept, only the effective ones change.
     // CF-1 P4: the contrast-recovery need for Dolby-style DV pictures is the P14 view (never a private estimate).
-    const bool dvNeedsView = activeSettings.dvDisplayMapping != "original" && activeSettings.dvToneMapping == "dolby_style" &&
-        pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve);
+    const bool dvNeedsView = h.activeSettings.dvDisplayMapping != "original" && h.activeSettings.dvToneMapping == "dolby_style" &&
+        h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve);
     SourceIdentity::QualityView dvQualityView;
-    if (dvNeedsView) dvQualityView = vpv.sourceAnalysis.sourceMonitor.QualityView();
+    if (dvNeedsView) dvQualityView = h.vpv.sourceAnalysis.sourceMonitor.QualityView();
     static const std::string dvOriginalTone = "libplacebo";
     // CF-1 FIX1 MUST 3: an R12B / R12L tunnel picture cannot carry VP's mapping: libplacebo's runs, listed (DmContainer.h).
     const char* const dvContainer = state.videoFrameEncoding == VideoFrameEncoding::R12B ? "R12B" :
         state.videoFrameEncoding == VideoFrameEncoding::R12L ? "R12L" : "";
-    const bool dvVpMapping = dvStage.SyncContainer(state.dolbyVisionTunnel, dvContainer, activeSettings.dvDisplayMapping);
-    dvStage.SyncProjectionEpoch(pictureProcessingEpoch);
-    colourFrame.dv.swap(dvStage.TrimsParameterBuffer());   // GEM-016: last frame's list capacity (PrepareToneAndTrims clears it)
-    dvStage.PrepareToneAndTrims({ dvVpMapping ? activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && activeSettings.dvTrims, activeSettings.toneMapping,
-        activeSettings.dvCompareCaptureFolder, pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target,
-        convertedPayload ? &convertedPayload->dolby : nullptr, LedDisplayGamma(target.color.transfer), state,
+    const bool dvVpMapping = h.dvStage.SyncContainer(state.dolbyVisionTunnel, dvContainer, h.activeSettings.dvDisplayMapping);
+    h.dvStage.SyncProjectionEpoch(h.pictureProcessingEpoch);
+    colourFrame.dv.swap(h.dvStage.TrimsParameterBuffer());   // GEM-016: last frame's list capacity (PrepareToneAndTrims clears it)
+    h.dvStage.PrepareToneAndTrims({ dvVpMapping ? h.activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && h.activeSettings.dvTrims, h.activeSettings.toneMapping,
+        h.activeSettings.dvCompareCaptureFolder, h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target,
+        convertedPayload ? &convertedPayload->dolby : nullptr, h.LedDisplayGamma(target.color.transfer), state,
         convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(),
-        pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims),
+        h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims),
         dvNeedsView ? &dvQualityView : nullptr },   // VPV-HOOK
-        colorMapParams, hookTemplates, colourFrame.dvTrims, colourFrame.dv);
+        h.colorMapParams, hookTemplates, colourFrame.dvTrims, colourFrame.dv);
     // CF-1 CAM-3 (colour.appearance, refs/125): the CAM16 room and screen adaptation. Off by default; off on the Original pathway.
     // The decision, hook and status live in DvHostStage (VP-V); this is the one call site. The room is the room_light product
     // (the LED intent's one sensor filter); the picture's L11 reference-mode flag and the trim that ran come from the DV metadata.
     {
         AppearanceStage::Inputs appearance;
-        appearance.on = activeSettings.appearance && pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) && !pipelineSlots.OriginalPathway();
+        appearance.on = h.activeSettings.appearance && h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) && !h.pipelineSlots.OriginalPathway();
         if (appearance.on)
         {
-            appearance.strength = activeSettings.appearanceStrength;
-            appearance.room.room = activeSettings.appearanceRoom == "living_low" ? RoomLight::Room::LivingLow :
-                activeSettings.appearanceRoom == "living_lit" ? RoomLight::Room::LivingLit :
-                activeSettings.appearanceRoom == "auto" ? RoomLight::Room::Auto : RoomLight::Room::Cinema;
-            appearance.room.reflectNitsPerLux = activeSettings.ambientScreenReflect;
-            appearance.room.maxBlackNits = activeSettings.ambientMaxBlackNits;
-            appearance.room.anchors.luxDark = activeSettings.ambientLuxDark;   // FIX1 SHOULD 3: [ambient] lux_dark / lux_lit
-            appearance.room.anchors.luxLit = activeSettings.ambientLuxLit;
-            appearance.recordAvailable = vpv.led.intent.roomLight.ReadLatest(appearance.record);
+            appearance.strength = h.activeSettings.appearanceStrength;
+            appearance.room.room = h.activeSettings.appearanceRoom == "living_low" ? RoomLight::Room::LivingLow :
+                h.activeSettings.appearanceRoom == "living_lit" ? RoomLight::Room::LivingLit :
+                h.activeSettings.appearanceRoom == "auto" ? RoomLight::Room::Auto : RoomLight::Room::Cinema;
+            appearance.room.reflectNitsPerLux = h.activeSettings.ambientScreenReflect;
+            appearance.room.maxBlackNits = h.activeSettings.ambientMaxBlackNits;
+            appearance.room.anchors.luxDark = h.activeSettings.ambientLuxDark;   // FIX1 SHOULD 3: [ambient] lux_dark / lux_lit
+            appearance.room.anchors.luxLit = h.activeSettings.ambientLuxLit;
+            appearance.recordAvailable = h.vpv.led.intent.roomLight.ReadLatest(appearance.record);
             appearance.now = static_cast<double>(GetTickCount64()) / 1000.0;
-            appearance.screenWhiteNits = activeSettings.appearanceScreenWhiteNits;
-            appearance.screenWhiteMeasured = activeSettings.appearanceScreenWhiteMeasured;
-            appearance.trimApplied = dvStage.TrimsWillRun();
-            appearance.trimTargetNits = dvStage.TrimAuthoredTargetNits();
-            appearance.trimSaturationGain = dvStage.TrimsSaturationGain();   // FIX1 SHOULD 2: the trim x Hunt cap
-            appearance.toeKnee = dynamicDrive.PublishedParams().boostKnee;   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
+            appearance.screenWhiteNits = h.activeSettings.appearanceScreenWhiteNits;
+            appearance.screenWhiteMeasured = h.activeSettings.appearanceScreenWhiteMeasured;
+            appearance.trimApplied = h.dvStage.TrimsWillRun();
+            appearance.trimTargetNits = h.dvStage.TrimAuthoredTargetNits();
+            appearance.trimSaturationGain = h.dvStage.TrimsSaturationGain();   // FIX1 SHOULD 2: the trim x Hunt cap
+            appearance.toeKnee = h.dynamicDrive.PublishedParams().boostKnee;   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
             const ExtendedRange::OutputTransfer appTrc = ExtendedRange::DescribeOutputTransfer(target.color);
             appearance.transferSupported = appTrc.supported; appearance.signalPq = appTrc.pq;
             appearance.transferKind = appTrc.kind; appearance.transferParam = appTrc.param;
-            appearance.outputGamma = LedDisplayGamma(target.color.transfer);
-            appearance.honourL11 = activeSettings.appearanceHonourL11;
+            appearance.outputGamma = h.LedDisplayGamma(target.color.transfer);
+            appearance.honourL11 = h.activeSettings.appearanceHonourL11;
             appearance.calibrationLutBefore = target.lut != nullptr;   // FIX1 MUST 2 (null when VP's stage took the LUT)
             const DolbyVisionTunnelFrameMetadata* dolbyMetadata = convertedPayload ? &convertedPayload->dolby : nullptr;
             appearance.l11ReferenceMode = dolbyMetadata && dolbyMetadata->valid && dolbyMetadata->hasL11 && dolbyMetadata->l11ReferenceMode;
@@ -234,7 +236,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
             // FIX1 SHOULD 1 (refs/125 s2): keyed by the SOURCE content: SDR content refers to 100 nits; HDR10, DV without a
             // trim and LLDV refer to the configured sdr_target_nits (the trim target comes first when a trim ran).
             appearance.sourceSdr = !pl_color_space_is_hdr(&renderImage.color);
-            appearance.sdrTargetNits = activeSettings.sdrTargetNits;
+            appearance.sdrTargetNits = h.activeSettings.sdrTargetNits;
             if (const pl_raw_primaries* prim = pl_raw_primaries_get(display.primaries))
             {
                 const double red[2] = { prim->red.x, prim->red.y }, green[2] = { prim->green.x, prim->green.y };
@@ -242,24 +244,24 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
                 DvMath::RgbToXyz(red, green, blue, white, appearance.rgbToXyz);   // false: the BT.709 default stays
             }
         }
-        const AppearanceStage::Decision& decision = dvStage.PrepareAppearance(appearance, hookTemplates,
-            vpv.motion.intent.intentInterpreter ? vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0, d3d11 ? d3d11->gpu : nullptr);
+        const AppearanceStage::Decision& decision = h.dvStage.PrepareAppearance(appearance, hookTemplates,
+            h.vpv.motion.intent.intentInterpreter ? h.vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0, h.d3d11 ? h.d3d11->gpu : nullptr);
         colourFrame.appearance = decision.active;
         colourFrame.appearanceParams = decision.parameters;
-        colourFrame.appearanceChain = &dvStage.AppearanceHook(); colourFrame.appearanceLut = &dvStage.AppearanceLut();
+        colourFrame.appearanceChain = &h.dvStage.AppearanceHook(); colourFrame.appearanceLut = &h.dvStage.AppearanceLut();
     }
     // Rendered-frame captures (DV comparison capture; the WP-17 diagnostics adapter is the one
     // caller). The context is built only while one is on (it consumes the trim selection).
-    captures.Configure(DvCompareCapture::kCommand, activeSettings.dvCompareCaptureFolder);
-    if (captures.AnyEnabled())
+    h.captures.Configure(DvCompareCapture::kCommand, h.activeSettings.dvCompareCaptureFolder);
+    if (h.captures.AnyEnabled())
     {
-        const DvTrimSelection::Selection* trimsSelection = dvStage.TakeTrimsSelection();
-        captures.OnFrameRendered({ &state, convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(),   // VPV-HOOK
-            convertedPayload && state.dolbyVisionTunnel ? &convertedPayload->dolby : nullptr, activeSettings.dvTrims,
-            trimsSelection, dvStage.TrimsTargetNits() });
+        const DvTrimSelection::Selection* trimsSelection = h.dvStage.TakeTrimsSelection();
+        h.captures.OnFrameRendered({ &state, convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(),   // VPV-HOOK
+            convertedPayload && state.dolbyVisionTunnel ? &convertedPayload->dolby : nullptr, h.activeSettings.dvTrims,
+            trimsSelection, h.dvStage.TrimsTargetNits() });
     }
     // Automatic calibration phase 2 (HDR verify): VP's own tone curve (PQ targets).
-    calibrationHost.NoteToneCurve(renderImage.color, target.color, renderParams.color_map_params);
+    h.calibrationHost.NoteToneCurve(renderImage.color, target.color, h.renderParams.color_map_params);
     // S2 Dynamic Drive (WP-15 host adapter): gain in and this frame's LED decisions for the S2
     // segment, the only emitter of the LED hooks (DynamicDriveFrame::DecideFrame; merge audit C1).
     LedDrive::DynamicDriveFrameInputs led;
@@ -267,115 +269,115 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         led.image = &renderImage;
         led.target = &target;
         led.screen = &baseTarget;
-        led.params = &renderParams;
+        led.params = &h.renderParams;
         led.hookTemplates = &hookTemplates;
-        led.sourceRange = &activeSettings.sourceRange;
-        led.displayGamma = LedDisplayGamma(target.color.transfer);
-        led.appearanceActive = dvStage.AppearanceDecision().active;   // FIX1 MUST 6: appearance replaces the gamma boost
+        led.sourceRange = &h.activeSettings.sourceRange;
+        led.displayGamma = h.LedDisplayGamma(target.color.transfer);
+        led.appearanceActive = h.dvStage.AppearanceDecision().active;   // FIX1 MUST 6: appearance replaces the gamma boost
         led.captureRateHz = captureRateHz;
         led.nominalSourceRateHz = nominalSourceRateHz;
-        led.renderAheadActive = RenderAheadActive() && renderAheadSchedule.Active();
-        led.renderAheadNextVsyncSeconds = led.renderAheadActive ? renderAheadSchedule.NextVsync() : 0.0;
+        led.renderAheadActive = h.RenderAheadActive() && h.renderAheadSchedule.Active();
+        led.renderAheadNextVsyncSeconds = led.renderAheadActive ? h.renderAheadSchedule.NextVsync() : 0.0;
         led.sourceSequence = sourceSequence;
         led.trustedPicture = &hdrTrustedPicture;
-        led.subtitle = &subtitleBoxResult;
+        led.subtitle = &h.subtitleBoxResult;
         led.sourceWidth = width;
         led.sourceHeight = height;
         led.subtitlePadding = safeSubtitlePadding;
         led.subtitleComposed = subtitleCompositionSucceeded;
         led.relocatedSubtitle = &relocatedSubtitle;
         led.nlsSubmitted = submittedNls != nullptr;
-        led.nlsMapping = [this] { return KnownNlsMapping(); };
-        led.grainMap = adaptiveDownscale.Active() && adaptiveDownscale.LastMapState() ==
-            AdaptiveDownscale::MapState::Used ? adaptiveDownscale.GrainMap() : nullptr;
-        led.grainFloor = static_cast<float>(activeSettings.adaptive.grainFloor);
-        led.measureSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::DriveLedMeasure);
-        led.compensationSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::DriveLedCompensation);
+        led.nlsMapping = [&h] { return h.KnownNlsMapping(); };
+        led.grainMap = h.adaptiveDownscale.Active() && h.adaptiveDownscale.LastMapState() ==
+            AdaptiveDownscale::MapState::Used ? h.adaptiveDownscale.GrainMap() : nullptr;
+        led.grainFloor = static_cast<float>(h.activeSettings.adaptive.grainFloor);
+        led.measureSlotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::DriveLedMeasure);
+        led.compensationSlotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::DriveLedCompensation);
         {   // R3 (resync_event on): FULL = look-ahead restart, gain held, CNTR to baseline; timing = period smoothing
-            const VpIndicator::CounterMask ledResync = VpResync::TakeIfDriving(resync, resyncDrive, VpResync::Reader::LedDrive);
-            dynamicDrive.OnResync((ledResync & VpIndicator::Bit(VpIndicator::kFull)) != 0,
+            const VpIndicator::CounterMask ledResync = VpResync::TakeIfDriving(h.resync, h.resyncDrive, VpResync::Reader::LedDrive);
+            h.dynamicDrive.OnResync((ledResync & VpIndicator::Bit(VpIndicator::kFull)) != 0,
                 (ledResync & VpIndicator::Bit(VpIndicator::kTiming)) != 0, sourceSequence, captureRateHz);
         }
-        dynamicDrive.DecideFrame(led, colourFrame);
+        h.dynamicDrive.DecideFrame(led, colourFrame);
     }
     // The user's shaders (the S2 edge) and VP's calibration LUT stage; then S2 adds this
     // frame's hooks in the segment's order, exactly as the separate blocks did.
-    userFrameHooks.clear();
-    customHooks.Collect(lowLatencyQueue, userFrameHooks);
-    colourFrame.userPreOutput = &userFrameHooks;
-    colourFrame.calibrationLut = calibrationHost.HookForFrame() != nullptr;   // S2 pushes it (WP-12: the adapter never does)
-    dvStage.SyncCalibrationLut(activeSettings.calibrationLutStageConfigured, activeSettings.calibrationLutStage, colourFrame.calibrationLut);   // FIX1 MUST 3
+    h.userFrameHooks.clear();
+    h.customHooks.Collect(lowLatencyQueue, h.userFrameHooks);
+    colourFrame.userPreOutput = &h.userFrameHooks;
+    colourFrame.calibrationLut = h.calibrationHost.HookForFrame() != nullptr;   // S2 pushes it (WP-12: the adapter never does)
+    h.dvStage.SyncCalibrationLut(h.activeSettings.calibrationLutStageConfigured, h.activeSettings.calibrationLutStage, colourFrame.calibrationLut);   // FIX1 MUST 3
     // CF1-FIN SHOULD A: auto keeps the VP stage only while a step that must follow the LUT wants to act (appearance on with a
     // strength, or a DV picture for VP's display mapping); the next frame's TakeLut reads it (AutoKeepsVpStage).
-    calibrationHost.SetAutoNeed(activeSettings.calibrationLutStageConfigured == "auto",
-        (activeSettings.appearance && activeSettings.appearanceStrength > 0.0 && pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) &&
-            !pipelineSlots.OriginalPathway()) || dvStage.DisplayMappingWantsLutAfter());
-    const OutputSegments::ColourCounts colourCounts = outputColour.Collect(colourFrame, pipelineSlots, frameHooks,
-        [this](size_t start, PipelineSlots::Id slot) { TagSlotHooks(start, slot); });
+    h.calibrationHost.SetAutoNeed(h.activeSettings.calibrationLutStageConfigured == "auto",
+        (h.activeSettings.appearance && h.activeSettings.appearanceStrength > 0.0 && h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) &&
+            !h.pipelineSlots.OriginalPathway()) || h.dvStage.DisplayMappingWantsLutAfter());
+    const OutputSegments::ColourCounts colourCounts = h.outputColour.Collect(colourFrame, h.pipelineSlots, h.frameHooks,
+        [&h](size_t start, PipelineSlots::Id slot) { h.TagSlotHooks(start, slot); });
     logSdrToneShape(sdrToneShapeState == 1 && colourCounts.toneShape == 0 ? 3 : sdrToneShapeState, colourCounts.toneGrainFallback);
-    dvStage.FinishTrims(colourCounts.dvTrims);   // WP-14 phase 2: state, status, fallback, logs
-    colourFrame.dv.swap(dvStage.TrimsParameterBuffer());   // GEM-016: the list back to its owner for the next frame
-    dvStage.FinishAppearance(colourCounts.appearance);   // CF-1 CAM-3: shader-missing fallback and the status line
-    SyncFallback(colourCounts.unhandled ? FallbackCatalog::Engaged("S2 placeholder stage",
+    h.dvStage.FinishTrims(colourCounts.dvTrims);   // WP-14 phase 2: state, status, fallback, logs
+    colourFrame.dv.swap(h.dvStage.TrimsParameterBuffer());   // GEM-016: the list back to its owner for the next frame
+    h.dvStage.FinishAppearance(colourCounts.appearance);   // CF-1 CAM-3: shader-missing fallback and the status line
+    h.SyncFallback(colourCounts.unhandled ? FallbackCatalog::Engaged("S2 placeholder stage",
         "a placeholder slot has a component but no output-segment stage yet (not run)") :
         FallbackCatalog::Released("S2 placeholder stage"));
-    dynamicDrive.AfterCollect(led, colourCounts.ledCompensation, colourCounts.ledCompensationLoaded);
+    h.dynamicDrive.AfterCollect(led, colourCounts.ledCompensation, colourCounts.ledCompensationLoaded);
     // A cadence repeat shows the previous picture again: the sigma-delta skips its motion search (zero motion; owner 2026-10-13 efficiency).
-    for (const pl_hook* hook : frameHooks)
+    for (const pl_hook* hook : h.frameHooks)
         CustomHookChain::SetHookParameter(hook, "static_refresh", cadenceRepeat ? 1.0 : 0.0);
-    ChromaUpscale::ApplyCflHookOffsets(renderImage, frameHooks, requestedShaderSelection, pipelineSlots.OriginalPathway(), entrance.PostScalingFactorX(), entrance.PostScalingFactorY());
+    ChromaUpscale::ApplyCflHookOffsets(renderImage, h.frameHooks, h.requestedShaderSelection, h.pipelineSlots.OriginalPathway(), h.entrance.PostScalingFactorX(), h.entrance.PostScalingFactorY());
     // Stage 8-2 / 8b (scaling.output): the adaptive blend's measure and blend hooks, its bitrate weighting,
     // residual motion and grain field (VP-V/modules/scaling/output/AdaptiveDownscaleStage.h; WP-13).
     {
         AdaptiveDownscaleStage::Frame adaptiveFrame;
-        adaptiveFrame.adaptiveDownscale = activeSettings.adaptiveDownscale;
-        adaptiveFrame.adaptiveUpscale = activeSettings.adaptiveUpscale;
-        adaptiveFrame.upscaleWBase = activeSettings.adaptiveUpscaleWBase;
-        adaptiveFrame.upscaleSuperresScale = activeSettings.adaptiveUpscaleSuperresScale;
-        adaptiveFrame.adaptive = &activeSettings.adaptive;
-        adaptiveFrame.lowBitrateOff = activeSettings.lowBitrateHandling == "off";
-        adaptiveFrame.lowBitrateOn = activeSettings.lowBitrateHandling == "on";
-        adaptiveFrame.ssimBitrateAware = activeSettings.ssimBitrateAware;
-        adaptiveFrame.ssimBitrateFloor = activeSettings.ssimBitrateFloor;
-        adaptiveFrame.fboFloat32 = activeSettings.fboFloat32;
+        adaptiveFrame.adaptiveDownscale = h.activeSettings.adaptiveDownscale;
+        adaptiveFrame.adaptiveUpscale = h.activeSettings.adaptiveUpscale;
+        adaptiveFrame.upscaleWBase = h.activeSettings.adaptiveUpscaleWBase;
+        adaptiveFrame.upscaleSuperresScale = h.activeSettings.adaptiveUpscaleSuperresScale;
+        adaptiveFrame.adaptive = &h.activeSettings.adaptive;
+        adaptiveFrame.lowBitrateOff = h.activeSettings.lowBitrateHandling == "off";
+        adaptiveFrame.lowBitrateOn = h.activeSettings.lowBitrateHandling == "on";
+        adaptiveFrame.ssimBitrateAware = h.activeSettings.ssimBitrateAware;
+        adaptiveFrame.ssimBitrateFloor = h.activeSettings.ssimBitrateFloor;
+        adaptiveFrame.fboFloat32 = h.activeSettings.fboFloat32;
         adaptiveFrame.sourceSequence = sourceSequence;
         adaptiveFrame.nominalSourceRateHz = nominalSourceRateHz;
         adaptiveFrame.sourceCrop = renderImage.crop;
         adaptiveFrame.targetCrop = target.crop;
-        adaptiveFrame.rebaseFactor = entrance.PostScalingFactorY();
-        adaptiveFrame.rebaseFactorX = entrance.PostScalingFactorX();
+        adaptiveFrame.rebaseFactor = h.entrance.PostScalingFactorY();
+        adaptiveFrame.rebaseFactorX = h.entrance.PostScalingFactorX();
         adaptiveFrame.nlsSubmitted = submittedNls != nullptr;
-        adaptiveFrame.nlsFile = nlsRule.filename.c_str();
-        adaptiveFrame.slotRuns = pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput);
-        adaptiveFrame.vectorsRun = MotionVectorsRun();   // motion.estimation / vector_delivery off: no grain-map estimate
+        adaptiveFrame.nlsFile = h.nlsRule.filename.c_str();
+        adaptiveFrame.slotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput);
+        adaptiveFrame.vectorsRun = h.MotionVectorsRun();   // motion.estimation / vector_delivery off: no grain-map estimate
         AdaptiveDownscaleStage::Host adaptiveHost;
-        adaptiveHost.fallbackFramePeriod = [this]() { return AdaptiveFallbackFramePeriod(); };
-        adaptiveHost.bitrate = [this](double& quality) {
-            const SourceResolutionMonitor::Snapshot snap = vpv.sourceAnalysis.sourceMonitor.Read();
-            quality = vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::AdaptiveScaling);   // U12: the shared view (consensus off: the classical value)
+        adaptiveHost.fallbackFramePeriod = [&h]() { return h.AdaptiveFallbackFramePeriod(); };
+        adaptiveHost.bitrate = [&h](double& quality) {
+            const SourceResolutionMonitor::Snapshot snap = h.vpv.sourceAnalysis.sourceMonitor.Read();
+            quality = h.vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::AdaptiveScaling);   // U12: the shared view (consensus off: the classical value)
             return snap.reading;
         };
-        adaptiveHost.nlsMapping = [this]() { return KnownNlsMapping(); };
-        adaptiveHost.ssimInChain = [&]() { return customHooks.SubmitsFile("SSimDownscaler.glsl", lowLatencyQueue); };
+        adaptiveHost.nlsMapping = [&h]() { return h.KnownNlsMapping(); };
+        adaptiveHost.ssimInChain = [&]() { return h.customHooks.SubmitsFile("SSimDownscaler.glsl", lowLatencyQueue); };
         adaptiveHost.motion = [&]() {
             AdaptiveDownscaleStage::MotionSource m;
-            const VpMotion::P3FieldSet live = vectorEstimate.LiveFor(sourceSequence, activeSettings.motionHistoryFixes);   // P5c: R1   // VPV-HOOK
-            m.live = live.valid && !VpPhaseDrawn(renderImage);   // VPV-HOOK
-            if (m.live) { m.field = live.field; m.frameTrust = live.frameTrust; m.grainError = live.grainError; m.minTrustedShare = vectorEstimate.MinTrustedShare(); }   // VPV-HOOK
+            const VpMotion::P3FieldSet live = h.vectorEstimate.LiveFor(sourceSequence, h.activeSettings.motionHistoryFixes);   // P5c: R1   // VPV-HOOK
+            m.live = live.valid && !h.VpPhaseDrawn(renderImage);   // VPV-HOOK
+            if (m.live) { m.field = live.field; m.frameTrust = live.frameTrust; m.grainError = live.grainError; m.minTrustedShare = h.vectorEstimate.MinTrustedShare(); }   // VPV-HOOK
             return m;
         };
-        adaptiveHost.publishStatus = [this]() { PublishCustomShaderStatus(); };
-        adaptiveHost.isPrescaler = [this](const pl_hook* hook) { return customHooks.IsPrescalerHook(hook); };
-        adaptiveStage.Register(adaptiveFrame, adaptiveHost,
-            { bitrateWeightScale, adaptiveGrainMapWanted, adaptiveNoSsimLogged }, frameHooks);
+        adaptiveHost.publishStatus = [&h]() { h.PublishCustomShaderStatus(); };
+        adaptiveHost.isPrescaler = [&h](const pl_hook* hook) { return h.customHooks.IsPrescalerHook(hook); };
+        h.adaptiveStage.Register(adaptiveFrame, adaptiveHost,
+            { h.bitrateWeightScale, h.adaptiveGrainMapWanted, h.adaptiveNoSsimLogged }, h.frameHooks);
         // ADR-0001 (findings 2026-10-25 #1): SSimDownscaler missing or a GPU failure is visible.
-        const FallbackCatalog::Decision scalingFallback = adaptiveStage.Fallback();
-        if (scalingFallback.engaged) EngageFallback(scalingFallback.id.c_str(), scalingFallback.reason);
-        else ReleaseFallback(scalingFallback.id.c_str());
+        const FallbackCatalog::Decision scalingFallback = h.adaptiveStage.Fallback();
+        if (scalingFallback.engaged) h.EngageFallback(scalingFallback.id.c_str(), scalingFallback.reason);
+        else h.ReleaseFallback(scalingFallback.id.c_str());
     }
     // output.dither switched off (pipeline_slots_off): no quantiser hook, libplacebo's dither.
-    if (!pipelineSlots.Runs(PipelineSlots::Id::OutputDither))
-        DitherSlot::RemoveQuantisers(frameHooks, [&](const pl_hook* h) { return customHooks.IsQuantizerHook(h); });
+    if (!h.pipelineSlots.Runs(PipelineSlots::Id::OutputDither))
+        DitherSlot::RemoveQuantisers(h.frameHooks, [&](const pl_hook* h) { return h.customHooks.IsQuantizerHook(h); });
     // Delta 5 (D5-1): the sigma-delta's code domain comes from this
     // frame's target, never from the shader rule: range, swapchain sample
     // depth and the colour depth it quantises to. A float or 16-bit
@@ -384,20 +386,20 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // Audit 2026-10-16 (bit depth): rgba32f output FBO support cached per (host, gpu, gpuEpoch) in CoreSegmentCaches.
     bool outputFloat32 = false;
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-    outputFloat32 = renderParams.output_fbo_float32 && d3d11 && Vpv::Segments::CoreSegmentCaches::Instance().GpuSupportsFloat32Fbo(this, d3d11->gpu, [](const void* g) { const pl_fmt f = pl_find_fmt(static_cast<pl_gpu>(g), PL_FMT_FLOAT, 4, 32, 0, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE)); return f != nullptr && f->component_depth[0] >= 32; });
+    outputFloat32 = h.renderParams.output_fbo_float32 && h.d3d11 && Vpv::Segments::CoreSegmentCaches::Instance().GpuSupportsFloat32Fbo(&h, h.d3d11->gpu, [](const void* g) { const pl_fmt f = pl_find_fmt(static_cast<pl_gpu>(g), PL_FMT_FLOAT, 4, 32, 0, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE)); return f != nullptr && f->component_depth[0] >= 32; });
 #endif
     SigmaDeltaDomain::Domain ditherDomain; OutputSegments::DitherPrep ditherPrep; bool ditherAny = false;
     {
         ditherDomain = SigmaDeltaDomain::FromTarget(target.repr);
-        outputFinish.BeginFrame();   // S3 (output finish), step 1: the dither's code domain
-        ditherPrep = outputFinish.PrepareDither(frameHooks, ditherDomain, outputFloat32, pipelineSlots);
+        h.outputFinish.BeginFrame();   // S3 (output finish), step 1: the dither's code domain
+        ditherPrep = h.outputFinish.PrepareDither(h.frameHooks, ditherDomain, outputFloat32, h.pipelineSlots);
         ditherAny = ditherPrep.found && !ditherPrep.slotOff;
-        sigmaDeltaRanLast = ditherAny && ditherDomain.supported && !ditherPrep.domainDropped;   // vector engine: the output consumer's want
-        const std::string domainLog = OutputSegments::OutputFinishSegment::DescribeDitherDomainChange(ditherDomain, ditherAny, sigmaDeltaDomainLogged);
+        h.sigmaDeltaRanLast = ditherAny && ditherDomain.supported && !ditherPrep.domainDropped;   // vector engine: the output consumer's want
+        const std::string domainLog = OutputSegments::OutputFinishSegment::DescribeDitherDomainChange(ditherDomain, ditherAny, h.sigmaDeltaDomainLogged);
         if (!domainLog.empty())
             DebugLog::Log("%s", domainLog.c_str());
         // Silent-fallbacks batch: the sigma-delta asked for but not running is visible (ADR-0001).
-        SyncFallback(OutputSegments::OutputFinishSegment::DitherFallback(ditherPrep, ditherDomain, customHooks.QuantizerProblem()));
+        h.SyncFallback(OutputSegments::OutputFinishSegment::DitherFallback(ditherPrep, ditherDomain, h.customHooks.QuantizerProblem()));
     }
     // The dither is the last processing of every picture: if a configured
     // shader would run after the sigma-delta at the OUTPUT stage, the
@@ -405,15 +407,15 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // and the encoding repair are placed relative to it below.
     {
         // S3 step 2.
-        if (outputFinish.KeepDitherLast(frameHooks, pl_color_levels_guess(&target.repr) == PL_COLOR_LEVELS_FULL))
+        if (h.outputFinish.KeepDitherLast(h.frameHooks, pl_color_levels_guess(&target.repr) == PL_COLOR_LEVELS_FULL))
         {
-            if (!sigmaDeltaReorderLogged)
+            if (!h.sigmaDeltaReorderLogged)
                 DebugLog::Log("Sigma-delta: another OUTPUT-stage shader was configured after it; the sigma-delta now runs last");
-            sigmaDeltaReorderLogged = true;
+            h.sigmaDeltaReorderLogged = true;
         }
     }
     if (submittedNls)
-        frameHooks.push_back(submittedNls);
+        h.frameHooks.push_back(submittedNls);
     // Stage 6c: the occlusion mask for this source frame's first refresh,
     // into alpha just before the sigma-delta (which must take it: its
     // `occlusion_mask` parameter). Not on cadence repeats (the same
@@ -421,20 +423,20 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // S1: the grain map (Stage 8, the previous source frame's: this
     // render's map pass writes the other buffer) for the sigma-delta's
     // tolerance, on every present while the map is in use.
-    pl_tex grainMap = activeSettings.ditherGrainToleranceScale > 1.0 && adaptiveDownscale.Active() &&
-        adaptiveDownscale.LastMapState() == AdaptiveDownscale::MapState::Used ? adaptiveDownscale.GrainMap() : nullptr;
-    if (activeSettings.occlusionMask || dejudderMaskParamSet || grainMap || grainToleranceParamSet)
+    pl_tex grainMap = h.activeSettings.ditherGrainToleranceScale > 1.0 && h.adaptiveDownscale.Active() &&
+        h.adaptiveDownscale.LastMapState() == AdaptiveDownscale::MapState::Used ? h.adaptiveDownscale.GrainMap() : nullptr;
+    if (h.activeSettings.occlusionMask || h.dejudderMaskParamSet || grainMap || h.grainToleranceParamSet)
     {
         int maskSlot = -1;
         for (int slot = 0; slot < 2; ++slot)
-            if (dejudderExtras.dejudderMaskSequence[slot] == sourceSequence && sourceSequence != 0 && motionValidity.Current(dejudderExtras.dejudderMaskEpoch[slot]))
+            if (h.dejudderExtras.dejudderMaskSequence[slot] == sourceSequence && sourceSequence != 0 && h.motionValidity.Current(h.dejudderExtras.dejudderMaskEpoch[slot]))
                 maskSlot = slot;
         // Stage 12: both map through the native source crop by relative
         // position, so they hold at any re-base size (the vectors are the
         // native frame's; a factor change does not touch them).
         // (A picture between frames is not A: A's mask would sit t * v off.)
-        bool install = activeSettings.occlusionMask && maskSlot >= 0 && dejudder && !cadenceRepeat && !VpPhaseDrawn(renderImage) &&
-            vectorEstimate.OcclusionOnVp(pipelineSlots.OriginalPathway(), maskSlot);   // VPV-HOOK (VPV-GATED)
+        bool install = h.activeSettings.occlusionMask && maskSlot >= 0 && h.dejudder && !cadenceRepeat && !h.VpPhaseDrawn(renderImage) &&
+            h.vectorEstimate.OcclusionOnVp(h.pipelineSlots.OriginalPathway(), maskSlot);   // VPV-HOOK (VPV-GATED)
         bool grainInstall = grainMap != nullptr;
         // 6c-2: with NLS the mask follows the NLS shader's own map. Only
         // the bundled NLS / NLS+ maps are known; any other NLS shader, or
@@ -442,72 +444,72 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         NlsMaskMapping::Mapping nlsMapping;
         if ((install || grainInstall) && submittedNls)
         {
-            nlsMapping = KnownNlsMapping();
+            nlsMapping = h.KnownNlsMapping();
             if (!nlsMapping.valid)
             {
-                if (install && !dejudderMaskNlsLogged)
+                if (install && !h.dejudderMaskNlsLogged)
                     DebugLog::Log("De-judder occlusion mask: not used with NLS shader '%s' (its map is not known)",
-                        nlsRule.filename.c_str());
+                        h.nlsRule.filename.c_str());
                 if (install)
-                    dejudderMaskNlsLogged = true;
+                    h.dejudderMaskNlsLogged = true;
                 install = false;
                 grainInstall = false;
             }
         }
-        if (outputFinish.OcclusionMaskDisabled()) { install = false; grainInstall = false; }   // GEM-025(a): libplacebo disabled the mask hook
+        if (h.outputFinish.OcclusionMaskDisabled()) { install = false; grainInstall = false; }   // GEM-025(a): libplacebo disabled the mask hook
         // S3 step 3: the mask's parameters and its place just before the dither.
-        const size_t sigmaIndex = outputFinish.MarkMask(frameHooks, install, grainInstall,
-            activeSettings.ditherGrainToleranceScale);
-        if (sigmaIndex == frameHooks.size())
+        const size_t sigmaIndex = h.outputFinish.MarkMask(h.frameHooks, install, grainInstall,
+            h.activeSettings.ditherGrainToleranceScale);
+        if (sigmaIndex == h.frameHooks.size())
             grainInstall = false;
-        grainToleranceParamSet = grainInstall;
-        if (install && sigmaIndex == frameHooks.size())
+        h.grainToleranceParamSet = grainInstall;
+        if (install && sigmaIndex == h.frameHooks.size())
         {
             install = false;
-            if (!dejudderMaskNoSigmaLogged)
+            if (!h.dejudderMaskNoSigmaLogged)
                 DebugLog::Log("De-judder occlusion mask: on, but no sigma-delta in the shader chain takes it");
-            dejudderMaskNoSigmaLogged = true;
-            dejudderMaskState = "mask off (no sigma-delta)";
+            h.dejudderMaskNoSigmaLogged = true;
+            h.dejudderMaskState = "mask off (no sigma-delta)";
         }
-        else if (activeSettings.occlusionMask && maskSlot >= 0 && submittedNls && !nlsMapping.valid)
-            dejudderMaskState = "mask off (NLS shader not known)";
-        else if (!submittedNls && dejudderMaskState == "mask off (NLS shader not known)")
-            dejudderMaskState.clear();   // NLS is off again (audit 6c-2)
+        else if (h.activeSettings.occlusionMask && maskSlot >= 0 && submittedNls && !nlsMapping.valid)
+            h.dejudderMaskState = "mask off (NLS shader not known)";
+        else if (!submittedNls && h.dejudderMaskState == "mask off (NLS shader not known)")
+            h.dejudderMaskState.clear();   // NLS is off again (audit 6c-2)
         // Set only when the parameter was really written as 1 (audit 6b-2b).
-        dejudderMaskParamSet = install;
+        h.dejudderMaskParamSet = install;
         if (install || grainInstall)
         {
-            occlusionMaskHook.SetFrame(install ? vectorEstimate.OcclusionOnVp(pipelineSlots.OriginalPathway(), maskSlot) : nullptr, renderImage.crop, target.crop);   // VPV-HOOK (VPV-GATED)
-            occlusionMaskHook.SetGrain(grainInstall ? grainMap : nullptr,
-                static_cast<float>(activeSettings.adaptive.grainFloor));
+            h.occlusionMaskHook.SetFrame(install ? h.vectorEstimate.OcclusionOnVp(h.pipelineSlots.OriginalPathway(), maskSlot) : nullptr, renderImage.crop, target.crop);   // VPV-HOOK (VPV-GATED)
+            h.occlusionMaskHook.SetGrain(grainInstall ? grainMap : nullptr,
+                static_cast<float>(h.activeSettings.adaptive.grainFloor));
             // NLS's coordinates span the source crop (measured: the
             // MAIN-stage texture libplacebo hooks is the cropped picture).
             if (submittedNls)
-                occlusionMaskHook.SetNls(nlsMapping, renderImage.crop);
-            outputFinish.InsertMask(frameHooks, sigmaIndex);
+                h.occlusionMaskHook.SetNls(nlsMapping, renderImage.crop);
+            h.outputFinish.InsertMask(h.frameHooks, sigmaIndex);
         }
         if (install)
         {
-            dejudderExtras.dejudderMaskSequence[maskSlot] = 0;   // used: not again for a repeat
-            dejudderMaskUsedTick = GetTickCount64();
-            dejudderMaskState.clear();
+            h.dejudderExtras.dejudderMaskSequence[maskSlot] = 0;   // used: not again for a repeat
+            h.dejudderMaskUsedTick = GetTickCount64();
+            h.dejudderMaskState.clear();
             static GeneralRate::LogInterval maskLog = GeneralRate::LogInterval::ForFrames(2400);   // fixed-constant batch B7 2026-10-18: seconds, not frames
-            if (maskLog.DueOr(++dejudderMaskFrames == 1))
+            if (maskLog.DueOr(++h.dejudderMaskFrames == 1))
                 DebugLog::Log("De-judder occlusion mask: used on %llu source frames (hook applied %llu, failed %llu)",
-                    dejudderMaskFrames, occlusionMaskHook.Applied(), occlusionMaskHook.Failed());
+                    h.dejudderMaskFrames, h.occlusionMaskHook.Applied(), h.occlusionMaskHook.Failed());
         }
         // W23-IR-M1 / W23-REG-M2: surface occlusionMaskHook GPU failures visibly via the registered
         // "motion consumers" windowed tracker, firing only when Failed() increments so healthy frames expire cleanly.
-        const uint64_t occFailed = occlusionMaskHook.Failed();
-        if (occFailed < dejudderExtras.lastOcclusionMaskFailed)
-            dejudderExtras.lastOcclusionMaskFailed = 0;
-        if (occFailed > dejudderExtras.lastOcclusionMaskFailed)
+        const uint64_t occFailed = h.occlusionMaskHook.Failed();
+        if (occFailed < h.dejudderExtras.lastOcclusionMaskFailed)
+            h.dejudderExtras.lastOcclusionMaskFailed = 0;
+        if (occFailed > h.dejudderExtras.lastOcclusionMaskFailed)
         {
-            dejudderExtras.lastOcclusionMaskFailed = occFailed;
-            SyncFallback(dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), "occlusion / grain map hook failed"));
+            h.dejudderExtras.lastOcclusionMaskFailed = occFailed;
+            h.SyncFallback(h.dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), "occlusion / grain map hook failed"));
         }
         else if (install || grainInstall)
-            SyncFallback(dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), nullptr));
+            h.SyncFallback(h.dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), nullptr));
     }
     // Stage 10: BTB/WTW through libplacebo for SDR. Decided on this
     // frame's source and target; libplacebo is then told the source is in
@@ -515,141 +517,141 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // Hunt 2 (08 #1): true when Prepare relabelled renderImage.color; the
     // temporal renderer's retained frames then get the same label, so no
     // frame is converted twice (TemporalRenderer::Render historyColor).
-    extendedRangeRelabelled = false;
+    h.s3Frame.extendedRangeRelabelled = false;
     {
         ExtendedRangeStage::Frame extendedFrame;
-        extendedFrame.preserve = activeSettings.preserveExtendedRange;
-        extendedFrame.moreCases = activeSettings.extendedRangeMoreCases;
-        extendedFrame.hdrDynamicToneMapping = renderParams.peak_detect_params != nullptr;   // audit 2026-10-16
-        extendedFrame.temporalActive = temporalRenderer.Active();
-        extendedFrame.temporalMixing = temporalRenderer.Mixing();
+        extendedFrame.preserve = h.activeSettings.preserveExtendedRange;
+        extendedFrame.moreCases = h.activeSettings.extendedRangeMoreCases;
+        extendedFrame.hdrDynamicToneMapping = h.renderParams.peak_detect_params != nullptr;   // audit 2026-10-16
+        extendedFrame.temporalActive = h.temporalRenderer.Active();
+        extendedFrame.temporalMixing = h.temporalRenderer.Mixing();
         extendedFrame.singlePlaneRgb = renderImage.num_planes == 1;
         extendedFrame.targetLut = target.lut;
         extendedFrame.targetLutType = target.lut ? target.lut_type : PL_LUT_UNKNOWN;
-        extendedFrame.slotRuns = pipelineSlots.Runs(PipelineSlots::Id::ColourExtendedRange);
-        extendedRangeRelabelled = extendedRange.Prepare(extendedFrame, renderImage.color, target.color, frameHooks);
+        extendedFrame.slotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::ColourExtendedRange);
+        h.s3Frame.extendedRangeRelabelled = h.extendedRange.Prepare(extendedFrame, renderImage.color, target.color, h.frameHooks);
         // Efficiency audit 2026-10-24 #7 / #8b (WP-5), only with efficiency_fixes (off: the original two passes,
         // textures kept): one-pass carry; ER's textures freed after it has been idle. Through the stage's hooks
         // (CarryHooks); group D integration: to fold into ExtendedRangeStage::Prepare (m2-output doc).
-        extendedRangeHooks.SetOnePassAllowed(activeSettings.efficiencyFixes);
-        if (activeSettings.efficiencyFixes && extendedRangeIdle.Note(extendedRange.LastDecision().Active(),
-            extendedRangeHooks.HoldsTextures(), std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count()))
-            extendedRangeHooks.Release();
+        h.extendedRangeHooks.SetOnePassAllowed(h.activeSettings.efficiencyFixes);
+        if (h.activeSettings.efficiencyFixes && h.extendedRangeIdle.Note(h.extendedRange.LastDecision().Active(),
+            h.extendedRangeHooks.HoldsTextures(), std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count()))
+            h.extendedRangeHooks.Release();
         // #7: one pass wanted but two passes run (same output, one extra pass): listed with its reason.
-        if (extendedRangeHooks.CarryFallbackEngaged())
-            EngageFallback("extended range one-pass carry", ExtendedRange::CarryPassReasonText(extendedRangeHooks.CarryPasses()));
+        if (h.extendedRangeHooks.CarryFallbackEngaged())
+            h.EngageFallback("extended range one-pass carry", ExtendedRange::CarryPassReasonText(h.extendedRangeHooks.CarryPasses()));
         else
-            ReleaseFallback("extended range one-pass carry");
+            h.ReleaseFallback("extended range one-pass carry");
         // Silent-fallbacks batch (WP-4): BTB/WTW clipping is visible; the stage's Fallback is the same mapping.
-        SyncFallback(extendedRange.Fallback(activeSettings.preserveExtendedRange));
+        h.SyncFallback(h.extendedRange.Fallback(h.activeSettings.preserveExtendedRange));
     }
     // Stage 6d (motion.consumers): the de-judder rendered-picture cache and the extras' geometry, at today's position
     // (DejudderCacheStage.h; WP-13). In place until P4 moves the hook block (module README open item).
-    RegisterDejudderCacheFrame(target, renderImage, relocatedSubtitle, subtitleCompositionSucceeded, submittedNls != nullptr,   // VPV-HOOK M2 P5b-6
+    h.RegisterDejudderCacheFrame(target, renderImage, relocatedSubtitle, subtitleCompositionSucceeded, submittedNls != nullptr,   // VPV-HOOK M2 P5b-6
         cadenceRepeat, sourceSequence);
     // WP-24 repeat reuse, call 1 of 3: decide this refresh; arm the cache for a first present the
     // queue holds a repeat of (before the encoding-repair check, which looks at PRE_OUTPUT hooks).
-    repeatReuse.SetOptions({ activeSettings.repeatRenderReuse, pipelineSlots.OriginalPathway(),
-        pipelineSlots.Runs(PipelineSlots::Id::OutputPresentation) });
-    if (repeatReuse.Active())
+    h.repeatReuse.SetOptions({ h.activeSettings.repeatRenderReuse, h.pipelineSlots.OriginalPathway(),
+        h.pipelineSlots.Runs(PipelineSlots::Id::OutputPresentation) });
+    if (h.repeatReuse.Active())
     {
-        repeatReuse.SetContext(RepeatReuseContext(renderImage, target));
-        repeatReuse.PrepareFirstPresent(RepeatRenderReuse::KeyFrom(sourceSequence, cadenceRepeat, repeatNextQueued,
-            frameGeneration, activeSettingsGeneration, renderImage, target, renderParams, DisplayLutSignature()), frameHooks);
+        h.repeatReuse.SetContext(h.RepeatReuseContext(renderImage, target));
+        h.repeatReuse.PrepareFirstPresent(RepeatRenderReuse::KeyFrom(sourceSequence, cadenceRepeat, h.repeatNextQueued,
+            frameGeneration, h.activeSettingsGeneration, renderImage, target, h.renderParams, h.DisplayLutSignature()), h.frameHooks);
     }
     // libplacebo 7.360.1 drops the output encoding (limited range) after
     // a texture-input PRE_OUTPUT hook; the repair runs first at OUTPUT,
     // before any OUTPUT-stage shader such as the sigma-delta.
-    renderErrors = pl_renderer_get_errors(renderer);
+    h.s3Frame.renderErrors = pl_renderer_get_errors(h.renderer);
     // S3 step 4.
-    if (outputFinish.Repair(frameHooks, &renderErrors, target.lut ? target.lut_type : PL_LUT_UNKNOWN, target.repr))
+    if (h.outputFinish.Repair(h.frameHooks, &h.s3Frame.renderErrors, target.lut ? target.lut_type : PL_LUT_UNKNOWN, target.repr))
     {
-        if (!outputEncodingRepairLogged)
+        if (!h.outputEncodingRepairLogged)
             DebugLog::Log("libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=%d)",
                 static_cast<int>(target.repr.levels));
-        outputEncodingRepairLogged = true;
+        h.outputEncodingRepairLogged = true;
     }
-    frameParams = renderParams;
+    frameParams = h.renderParams;
     // CF1-FIN SHOULD B: saturation is replaced only while appearance is ACTIVE this frame. PostLoad forced the step off for a
     // configured appearance; a frame where the pass is not active (a calibration LUT before it) gets the user's saturation
     // back, and the Fallbacks row follows the frame. Never on the Original pathway (saturationReplaced is false there).
-    const bool saturationGivenBack = activeSettings.saturationReplaced && !dvStage.AppearanceDecision().active;
-    SyncFallback(FallbackCatalog::SaturationReplaced(activeSettings.saturationReplaced && !saturationGivenBack,
-        activeSettings.saturationConfigured));   // VPV-FALLBACK saturation: replaced by appearance
+    const bool saturationGivenBack = h.activeSettings.saturationReplaced && !h.dvStage.AppearanceDecision().active;
+    h.SyncFallback(FallbackCatalog::SaturationReplaced(h.activeSettings.saturationReplaced && !saturationGivenBack,
+        h.activeSettings.saturationConfigured));   // VPV-FALLBACK saturation: replaced by appearance
     // CF1-G7b: ambient_adapt likewise, per frame: replaced only while appearance acts (the intent interpreter's
     // ConfigureIntentAmbient gives it back on the other frames, AppearanceStage::AmbientAdaptOn).
-    SyncFallback(FallbackCatalog::AmbientAdaptReplaced(activeSettings.ambientAdaptReplaced &&
-        !AppearanceStage::AmbientAdaptGivenBack(activeSettings.ambientAdaptReplaced, dvStage.AppearanceDecision().active)));   // VPV-FALLBACK ambient_adapt: replaced by appearance
+    h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(h.activeSettings.ambientAdaptReplaced &&
+        !AppearanceStage::AmbientAdaptGivenBack(h.activeSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active)));   // VPV-FALLBACK ambient_adapt: replaced by appearance
     // Gate G1 MUST-5: ambient_adapt given back, but the LED intent evaluation follows the saved setting: listed (Ctrl+I,
     // Config status, problem report), never silent.
-    SyncFallback(FallbackCatalog::AmbientAdaptLedShadowCapSaved(AppearanceStage::LedShadowCapUsesSavedAmbient(
-        AppearanceStage::AmbientAdaptGivenBack(activeSettings.ambientAdaptReplaced, dvStage.AppearanceDecision().active),
-        activeSettings.ambientAdapt, activeSettings.intentBlack != BlackIntentMode::Off, activeSettings.intentDisplay,
-        vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare, vpv.led.intent.ledIntentLimitsSent.ambientBlackNits)));   // VPV-FALLBACK room-light: LED shadow cap
-    if (saturationGivenBack || vpv.led.sdrLift.ambientSdrLift)
+    h.SyncFallback(FallbackCatalog::AmbientAdaptLedShadowCapSaved(AppearanceStage::LedShadowCapUsesSavedAmbient(
+        AppearanceStage::AmbientAdaptGivenBack(h.activeSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active),
+        h.activeSettings.ambientAdapt, h.activeSettings.intentBlack != BlackIntentMode::Off, h.activeSettings.intentDisplay,
+        h.vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare, h.vpv.led.intent.ledIntentLimitsSent.ambientBlackNits)));   // VPV-FALLBACK room-light: LED shadow cap
+    if (saturationGivenBack || h.vpv.led.sdrLift.ambientSdrLift)
     {
-        frameColorAdjustment = renderParams.color_adjustment ? *renderParams.color_adjustment : pl_color_adjustment_neutral;
+        h.frameColorAdjustment = h.renderParams.color_adjustment ? *h.renderParams.color_adjustment : pl_color_adjustment_neutral;
         if (saturationGivenBack)
-            frameColorAdjustment.saturation = 1.0f + static_cast<float>(activeSettings.saturationConfigured) / 100.0f;
-        frameParams.color_adjustment = &frameColorAdjustment;
+            h.frameColorAdjustment.saturation = 1.0f + static_cast<float>(h.activeSettings.saturationConfigured) / 100.0f;
+        frameParams.color_adjustment = &h.frameColorAdjustment;
     }
     // Hunt 3 F2: ambient adaptation's SDR black lift, on top of the configured adjustment
     // (saturation): libplacebo's colour decode, before anything else sees the picture.
-    if (vpv.led.sdrLift.ambientSdrLift)
+    if (h.vpv.led.sdrLift.ambientSdrLift)
     {
-        LibplaceboRenderParameters::ApplySdrAmbientLift(vpv.led.sdrLift.ambientSdrContrast, vpv.led.sdrLift.ambientSdrBrightness, frameColorAdjustment);
-        frameParams.color_adjustment = &frameColorAdjustment;
+        LibplaceboRenderParameters::ApplySdrAmbientLift(h.vpv.led.sdrLift.ambientSdrContrast, h.vpv.led.sdrLift.ambientSdrBrightness, h.frameColorAdjustment);
+        frameParams.color_adjustment = &h.frameColorAdjustment;
     }
     // Hunt 2 picture sweep: deband_vp_exclusive yields libplacebo's automatic deband to VP's
     // debander, which is idle while smooth motion or deinterlacing runs; those frames keep
     // libplacebo's deband as configured (otherwise nothing would deband them).
     // Silent-fallbacks batch: a FAILED VP debander is replaced by libplacebo's deband, visibly. The
     // slot switched off is a choice (no substitute); DV tunnel pictures are never substituted.
-    const FallbackCatalog::DebandPlan debandPlan = FallbackCatalog::PlanDeband(debandYieldedToVp,
-        pipelineSlots.Runs(PipelineSlots::Id::RepairDeband), debander.Failures() > 0,
-        renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION, debander.LastFailureError());
-    SyncFallback(debandPlan.fallback);
-    SyncFallback(FallbackCatalog::VpDeband(activeSettings.debandVp != "off", debandYieldedToVp,
-        pipelineSlots.Runs(PipelineSlots::Id::RepairDeband), debander.Failures() > 0,
-        renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION, debander.LastFailureError()));
-    if (debandYieldedToVp && yieldedDebandOn && (temporalRenderer.Active() || !debandPlan.libplaceboYields))
+    const FallbackCatalog::DebandPlan debandPlan = FallbackCatalog::PlanDeband(h.debandYieldedToVp,
+        h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband), h.debander.Failures() > 0,
+        renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION, h.debander.LastFailureError());
+    h.SyncFallback(debandPlan.fallback);
+    h.SyncFallback(FallbackCatalog::VpDeband(h.activeSettings.debandVp != "off", h.debandYieldedToVp,
+        h.pipelineSlots.Runs(PipelineSlots::Id::RepairDeband), h.debander.Failures() > 0,
+        renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION, h.debander.LastFailureError()));
+    if (h.debandYieldedToVp && h.yieldedDebandOn && (h.temporalRenderer.Active() || !debandPlan.libplaceboYields))
     {
-        frameParams.deband_params = &yieldedDebandParams;
-        if (!yieldedDebandLogged)
+        frameParams.deband_params = &h.yieldedDebandParams;
+        if (!h.yieldedDebandLogged)
             DebugLog::Log("libplacebo deband: on for temporal frames (VP's debander does not run with smooth motion or deinterlacing)");
-        yieldedDebandLogged = true;
+        h.yieldedDebandLogged = true;
     }
     else
-        yieldedDebandLogged = false;
+        h.yieldedDebandLogged = false;
     // No libplacebo plane deband on the raw DV tunnel planes with dv_tunnel_fixes (DvHostStage, WP-14).
-    if (dvStage.SkipPlaneDeband(activeSettings.dvTunnelFixes, renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
+    if (h.dvStage.SkipPlaneDeband(h.activeSettings.dvTunnelFixes, renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION,
         frameParams.deband_params != nullptr))
         frameParams.deband_params = nullptr;
     {   // CF-DV P5 (colour.dm_pre): post-decode I-only DV debander (shaders/vp_dm_pre_deband.glsl at MAIN; zero hooks when off).
         DmPreDeband::Inputs dmIn;
         dmIn.dolbyVisionPicture = renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
-        dmIn.slotRuns = pipelineSlots.Runs(PipelineSlots::Id::ColourDmPre);
-        dmIn.originalPathway = pipelineSlots.OriginalPathway();
-        dmIn.mode = activeSettings.dvPostDecodeDeband;
+        dmIn.slotRuns = h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmPre);
+        dmIn.originalPathway = h.pipelineSlots.OriginalPathway();
+        dmIn.mode = h.activeSettings.dvPostDecodeDeband;
         if (dmIn.dolbyVisionPicture && dmIn.slotRuns && !dmIn.originalPathway && DmPreDeband::ParseMode(dmIn.mode) == DmPreDeband::Mode::Auto)
         {
-            const SourceResolutionMonitor::Snapshot dmSnap = vpv.sourceAnalysis.sourceMonitor.Read();
+            const SourceResolutionMonitor::Snapshot dmSnap = h.vpv.sourceAnalysis.sourceMonitor.Read();
             dmIn.tapAvailable = renderImage.num_planes > 0 && renderImage.planes[0].texture != nullptr && renderImage.repr.bits.color_depth >= 12;
             dmIn.qualityAvailable = dmSnap.reading && !dmSnap.codingUnavailable;
             dmIn.effectiveBits = dmSnap.reading ? dmSnap.effectiveBits : 12.0;
-            dmIn.bitrateQuality = dmSnap.reading ? vpv.sourceAnalysis.sourceMonitor.SharedQuality(dmSnap, SourceIdentity::QualityConsumer::Deband) : 1.0;   // U12
-            dmIn.snapLevels = activeSettings.sourceCodingFixes;
-            dmIn.grainGuard = activeSettings.debandVpGrainGuard;
+            dmIn.bitrateQuality = dmSnap.reading ? h.vpv.sourceAnalysis.sourceMonitor.SharedQuality(dmSnap, SourceIdentity::QualityConsumer::Deband) : 1.0;   // U12
+            dmIn.snapLevels = h.activeSettings.sourceCodingFixes;
+            dmIn.grainGuard = h.activeSettings.debandVpGrainGuard;
         }
-        const DmPreDeband::Decision& dmDec = dvStage.PrepareDmPreDeband(dmIn, hookTemplates);
+        const DmPreDeband::Decision& dmDec = h.dvStage.PrepareDmPreDeband(dmIn, hookTemplates);
         size_t dmCollected = 0;
         if (dmDec.active)
         {
-            const size_t start = frameHooks.size();
-            dvStage.DmPreDebandHook().Collect(false, frameHooks);
-            dmCollected = frameHooks.size() - start;
+            const size_t start = h.frameHooks.size();
+            h.dvStage.DmPreDebandHook().Collect(false, h.frameHooks);
+            dmCollected = h.frameHooks.size() - start;
             if (dmCollected > 0) {
-                TagSlotHooks(start, PipelineSlots::Id::ColourDmPre);
+                h.TagSlotHooks(start, PipelineSlots::Id::ColourDmPre);
                 double dmCropX0 = renderImage.crop.x0, dmCropY0 = renderImage.crop.y0;
                 double dmCropX1 = renderImage.crop.x1, dmCropY1 = renderImage.crop.y1;
                 // W23-DV-L1: intersect authoritative per-frame DV L5 active area when present so letterbox/pillarbox
@@ -669,63 +671,63 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
                     }
                 }
                 const auto dmParams = DmPreDeband::ShaderParameters(dmDec, height, false, DmPreDeband::IntersectNormalizedActiveRect(dmCropX0, dmCropY0, dmCropX1, dmCropY1, hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, hdrTrustedPicture.rasterWidth, hdrTrustedPicture.rasterHeight, width, height));
-                for (size_t i = start; i < frameHooks.size(); ++i)
-                    for (const auto& kv : dmParams) CustomHookChain::SetHookParameter(frameHooks[i], kv.first, kv.second);
+                for (size_t i = start; i < h.frameHooks.size(); ++i)
+                    for (const auto& kv : dmParams) CustomHookChain::SetHookParameter(h.frameHooks[i], kv.first, kv.second);
             }
         }
-        dvStage.FinishDmPreDeband(dmCollected);
+        h.dvStage.FinishDmPreDeband(dmCollected);
     }
     // Stage 8-1: a downscaling frame in gamma light when chosen (the de-
     // judder extras reuse these parameters).
     // 8b: both branches in one light domain (AdaptiveDownscaleStage::ApplyLight; WP-13).
-    adaptiveStage.ApplyLight(frameParams, { activeSettings.downscaleLight == "gamma",
-        activeSettings.upscaleLight == "gamma", renderImage.crop, target.crop,
-        pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput), entrance.PostScalingFactorY(), entrance.PostScalingFactorX(), AdaptiveDownscaleStage::UseVpvDefaultDownscaler(pipelineSlots.OriginalPathway(), activeSettings.downscaler, activeSettings.quality) });
-    OrderFrameSlotHooks();   // the registry's order for slot hooks (unchanged for the designed order)
-    frameParams.hooks = frameHooks.empty() ? nullptr : frameHooks.data();
-    frameParams.num_hooks = static_cast<int>(frameHooks.size());
+    h.adaptiveStage.ApplyLight(frameParams, { h.activeSettings.downscaleLight == "gamma",
+        h.activeSettings.upscaleLight == "gamma", renderImage.crop, target.crop,
+        h.pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput), h.entrance.PostScalingFactorY(), h.entrance.PostScalingFactorX(), AdaptiveDownscaleStage::UseVpvDefaultDownscaler(h.pipelineSlots.OriginalPathway(), h.activeSettings.downscaler, h.activeSettings.quality) });
+    h.OrderFrameSlotHooks();   // the registry's order for slot hooks (unchanged for the designed order)
+    frameParams.hooks = h.frameHooks.empty() ? nullptr : h.frameHooks.data();
+    frameParams.num_hooks = static_cast<int>(h.frameHooks.size());
     // Efficiency (owner 2026-10-14): B's own first present takes the
     // sigma-delta's vectors made from A's field at the end of A's extras
     // (same sequence and geometry only); restored after this render
     // (SigmaDeltaVectors::NextVectorGuard, output.dither; WP-13).
-    if (dejudderExtras.dejudderNextVectorsSequence != 0 && dejudderExtras.dejudderNextVectorsSequence == sourceSequence && !cadenceRepeat &&
-        dejudderExtras.dejudderNextVectors && dejudderExtras.dejudderGeometryValid && SameGeometry(dejudderExtras.dejudderGeometry, dejudderExtras.dejudderNextVectorsGeometry) &&
-        dejudderExtras.ditherNextGate.CheckAt(motionValidity, sourceSequence) &&
-        VpResync::CarryValid(resync, dejudderExtras.dejudderNextVectorsFrom, sourceSequence))   // R3: no carry across a FULL, slip or re-base change
+    if (h.dejudderExtras.dejudderNextVectorsSequence != 0 && h.dejudderExtras.dejudderNextVectorsSequence == sourceSequence && !cadenceRepeat &&
+        h.dejudderExtras.dejudderNextVectors && h.dejudderExtras.dejudderGeometryValid && h.SameGeometry(h.dejudderExtras.dejudderGeometry, h.dejudderExtras.dejudderNextVectorsGeometry) &&
+        h.dejudderExtras.ditherNextGate.CheckAt(h.motionValidity, sourceSequence) &&
+        VpResync::CarryValid(h.resync, h.dejudderExtras.dejudderNextVectorsFrom, sourceSequence))   // R3: no carry across a FULL, slip or re-base change
     {
-        if (nextVectorGuard.Apply(frameParams.hooks, frameParams.num_hooks, dejudderExtras.dejudderNextVectors))
+        if (h.s3Frame.nextVectorGuard.Apply(frameParams.hooks, frameParams.num_hooks, h.dejudderExtras.dejudderNextVectors))
         {
-            ++dejudderExtras.ditherVectorsNextUsed;
-            if (!dejudderExtras.ditherVectorsNextLogged)
+            ++h.dejudderExtras.ditherVectorsNextUsed;
+            if (!h.dejudderExtras.ditherVectorsNextLogged)
             {
-                dejudderExtras.ditherVectorsNextLogged = true;
+                h.dejudderExtras.ditherVectorsNextLogged = true;
                 DebugLog::Log("Sigma-delta vectors on the new frame's present: the de-judder's (own search skipped)");
             }
         }
     }
-    dejudderExtras.dejudderNextVectorsSequence = 0;   // used (or not) once
-    dejudderExtras.dejudderNextVectorsFrom = 0;
-    VpResync::TakeIfDriving(resync, resyncDrive, VpResync::Reader::SigmaDelta);   // R3: checked by stamps above
-    dejudderExtras.ditherNextGate.Clear();
+    h.dejudderExtras.dejudderNextVectorsSequence = 0;   // used (or not) once
+    h.dejudderExtras.dejudderNextVectorsFrom = 0;
+    VpResync::TakeIfDriving(h.resync, h.resyncDrive, VpResync::Reader::SigmaDelta);   // R3: checked by stamps above
+    h.dejudderExtras.ditherNextGate.Clear();
     // W23-4p (G-T1): live dither_need GPU block pass + HookGuard bind (default off; never Original; NLS guarded).
     {
         OutputSegments::DitherNeedGpuRequest dnReq;
-        dnReq.gpu = d3d11 ? d3d11->gpu : nullptr;   // W23-NEON-B1: always pass live gpu so off/Original teardown never sees null on live device
+        dnReq.gpu = h.d3d11 ? h.d3d11->gpu : nullptr;   // W23-NEON-B1: always pass live gpu so off/Original teardown never sees null on live device
         SourceIdentity::QualityView dnQuality;
-        if (activeSettings.ditherNeed == "auto" && !pipelineSlots.OriginalPathway()) {
-            dnQuality = vpv.sourceAnalysis.sourceMonitor.QualityView();
-            OutputSegments::OutputFinishSegment::PopulateDitherNeedRequest(d3d11 ? d3d11->gpu : nullptr, this, sourceSequence,
+        if (h.activeSettings.ditherNeed == "auto" && !h.pipelineSlots.OriginalPathway()) {
+            dnQuality = h.vpv.sourceAnalysis.sourceMonitor.QualityView();
+            OutputSegments::OutputFinishSegment::PopulateDitherNeedRequest(h.d3d11 ? h.d3d11->gpu : nullptr, &h, sourceSequence,
                 ditherAny, ditherPrep.slotOff, ditherDomain.supported, ditherDomain.color, submittedNls != nullptr, &dnQuality,
-                activeSettings.sdrTargetNits, activeSettings.sdrBlackNits, activeSettings.hdrToneMapTargetGamma.c_str(),
-                activeSettings.toneMapping.c_str(), activeSettings.quality.c_str(), activeSettings.toneTuning, activeSettings.sdrTone,
-                activeSettings.sdrInputTransfer.c_str(), activeSettings.outputGamma.c_str(), activeSettings.hasContrastRecovery,
-                static_cast<double>(activeSettings.contrastRecovery), renderImage, target, captureRateHz, nominalSourceRateHz, customHooks, dnReq);
-        } else dnReq.originalPathway = pipelineSlots.OriginalPathway();
-        const DitherNeedSeam::Outcome need = outputFinish.RunDitherNeedGpu(dnReq, frameParams.hooks, frameParams.num_hooks,
-            [&nextVectorGuard](std::function<void()> fn) { nextVectorGuard.AttachRelease(std::move(fn)); });
-        SyncFallback(need.fallback);
-        if (outputFinish.DitherNeedStatusChanged(need.status) && !need.status.empty())
-            DebugLog::Log("%s", outputFinish.FormatDitherNeedLog(need.status).c_str());
+                h.activeSettings.sdrTargetNits, h.activeSettings.sdrBlackNits, h.activeSettings.hdrToneMapTargetGamma.c_str(),
+                h.activeSettings.toneMapping.c_str(), h.activeSettings.quality.c_str(), h.activeSettings.toneTuning, h.activeSettings.sdrTone,
+                h.activeSettings.sdrInputTransfer.c_str(), h.activeSettings.outputGamma.c_str(), h.activeSettings.hasContrastRecovery,
+                static_cast<double>(h.activeSettings.contrastRecovery), renderImage, target, captureRateHz, nominalSourceRateHz, h.customHooks, dnReq);
+        } else dnReq.originalPathway = h.pipelineSlots.OriginalPathway();
+        const DitherNeedSeam::Outcome need = h.outputFinish.RunDitherNeedGpu(dnReq, frameParams.hooks, frameParams.num_hooks,
+            [&h](std::function<void()> fn) { h.s3Frame.nextVectorGuard.AttachRelease(std::move(fn)); });
+        h.SyncFallback(need.fallback);
+        if (h.outputFinish.DitherNeedStatusChanged(need.status) && !need.status.empty())
+            DebugLog::Log("%s", h.outputFinish.FormatDitherNeedLog(need.status).c_str());
     }
     // S-12BIT (refs/119 #51, #30): libplacebo's latched error flags (FBO, sampling, debanding, ...) and the float16 picture precision
     // are visible, and released in the Original pathway (a stale entry is a silent state in reverse). Here, not in ReportRenderErrors:
@@ -733,25 +735,25 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     static_assert(LibplaceboErrors::kFbo == PL_RENDER_ERR_FBO && LibplaceboErrors::kHooks == PL_RENDER_ERR_HOOKS &&
         LibplaceboErrors::kBlur == PL_RENDER_ERR_BLUR && LibplaceboErrors::kContrastRecovery == PL_RENDER_ERR_CONTRAST_RECOVERY,
         "LibplaceboErrors bit values must mirror enum pl_render_error");
-    SyncFallback(LibplaceboErrors::Latched(static_cast<int>(renderErrors.errors), pipelineSlots.OriginalPathway()));
+    h.SyncFallback(LibplaceboErrors::Latched(static_cast<int>(h.s3Frame.renderErrors.errors), h.pipelineSlots.OriginalPathway()));
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
     constexpr bool laneHasFloat32Fbo = true;   // Beta lane (API 388)
 #else
     constexpr bool laneHasFloat32Fbo = false;  // Stable 7.360: no float32 intermediate switch
 #endif
-    SyncFallback(PicturePrecision::Precision(pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, activeSettings.fboFloat32));
+    h.SyncFallback(PicturePrecision::Precision(h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.activeSettings.fboFloat32));
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
     // S2: every FBO in rgba32f (exact highlights; +bandwidth). Auto: on everywhere, the
     // low-latency path too (owner 2026-10-16: higher precision is the default; half-float
     // there was never agreed). Off by hand only.
-    frameParams.fbo_float32 = PicturePrecision::FboFloat32(activeSettings.fboFloat32);   // S-12BIT: the setting alone, not the scaling.output slot
+    frameParams.fbo_float32 = PicturePrecision::FboFloat32(h.activeSettings.fboFloat32);   // S-12BIT: the setting alone, not the scaling.output slot
 #endif
     // Only a quantiser submitted with this frame replaces libplacebo's dither (audit 2026-10-16:
     // a sigma-delta left out of the frame for its domain still cleared the dither).
-    const bool quantiserInFrame = std::any_of(frameHooks.begin(), frameHooks.end(),
-        [&](const pl_hook* h) { return customHooks.IsQuantizerHook(h); });
-    if (DitherSlot::ClearsLibplaceboDither(quantiserInFrame, activeSettings.temporalDither == "off",
-        pipelineSlots.Runs(PipelineSlots::Id::OutputDither)))
+    const bool quantiserInFrame = std::any_of(h.frameHooks.begin(), h.frameHooks.end(),
+        [&](const pl_hook* h) { return h.customHooks.IsQuantizerHook(h); });
+    if (DitherSlot::ClearsLibplaceboDither(quantiserInFrame, h.activeSettings.temporalDither == "off",
+        h.pipelineSlots.Runs(PipelineSlots::Id::OutputDither)))
     {
         frameParams.dither_params = nullptr;
         frameParams.error_diffusion = nullptr;
@@ -761,17 +763,18 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     // de-judder extras - never points at a list local to the recovery.
     // output_segments_merged: the segments' checks rerun only when the module order or switches
     // change (a cheap signature, no string building per frame).
-    if (!outputMerger)
-        outputMerger = std::make_unique<OutputSegments::Merger>(d3d11->gpu, outputColour, outputFinish);
-    outputMerger->Configure(pipelineSlots, activeSettings.outputSegmentsMerged, 30, fallbacks);
-    if (outputMerger->FallbacksChanged())
-        DebugLog::Log("%s", fallbacks.Heading().c_str());
-    temporalEntrance = TemporalHistoryPolicy::Decide(
-        temporalRenderer.Active(), !pipelineSlots.ActiveEntrance().empty());
-    if (temporalEntrance.showPause)
-        EngageFallback(TemporalHistoryPolicy::FallbackId(), TemporalHistoryPolicy::PauseText());
+    if (!h.outputMerger)
+        h.outputMerger = std::make_unique<OutputSegments::Merger>(h.d3d11->gpu, h.outputColour, h.outputFinish);
+    h.outputMerger->Configure(h.pipelineSlots, h.activeSettings.outputSegmentsMerged, 30, h.fallbacks);
+    if (h.outputMerger->FallbacksChanged())
+        DebugLog::Log("%s", h.fallbacks.Heading().c_str());
+    h.s3Frame.temporalEntrance = TemporalHistoryPolicy::Decide(
+        h.temporalRenderer.Active(), !h.pipelineSlots.ActiveEntrance().empty());
+    if (h.s3Frame.temporalEntrance.showPause)
+        h.EngageFallback(TemporalHistoryPolicy::FallbackId(), TemporalHistoryPolicy::PauseText());
     else
-        ReleaseFallback(TemporalHistoryPolicy::FallbackId());
-    if (!pipelineSlots.OriginalPathway())   // Original: no recorder, not even its environment read
-        TraceFrameHookList(this, frameParams, frameSlotHooks, customHooks, submittedNls);   // P4 f test recorder (VP_HOOK_LIST_TRACE), after the moved body
+        h.ReleaseFallback(TemporalHistoryPolicy::FallbackId());
+    if (!h.pipelineSlots.OriginalPathway())   // Original: no recorder, not even its environment read
+        TraceFrameHookList(&h, frameParams, h.frameSlotHooks, h.customHooks, submittedNls);   // P4 f test recorder (VP_HOOK_LIST_TRACE), after the moved body
+    return Vpv::S3FrameGuard<HostImpl>(&h);
 }

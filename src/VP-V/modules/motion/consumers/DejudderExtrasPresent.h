@@ -14,6 +14,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
+#include <VP-V/modules/control/renderer/VpvHostAccess.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/motion/consumers/DejudderAhead.h>
 #include <VP-V/modules/motion/consumers/DejudderState.h>
@@ -335,11 +336,5 @@ namespace Vpv
 			std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_tex (&nextTextures)[2], pl_tex& rgbScratch, pl_tex (&aheadTextures)[2],
 			::Dejudder::AheadSchedule& ahead);
-	}
-
-	namespace HostAccess
-	{
-		template<class HostImpl>
-		bool PresentDejudderExtras(HostImpl& i, const Dejudder::ExtrasFrame& f);
 	}
 }

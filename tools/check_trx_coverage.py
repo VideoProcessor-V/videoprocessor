@@ -97,6 +97,8 @@ PROPS = {"fullyqualifiedname": "FullyQualifiedName", "name": "Name", "classname"
 # CLOSED allow-list: a new tag is a reviewed change to this line (WAIVER commit), never a pattern.
 FORK_ONLY_TAGS = frozenset(["PL0004"])
 FORK_ONLY_PREFIX = "SKIP-FORK-ONLY-"
+# s10m (PM:948): distinct build-queue runner exit code when TRX coverage fails (--runner-rc).
+RUNNER_COVERAGE_FAIL_RC = 88
 BETA_SUITE_FQN = "betasuite::runbetasuite"
 BETA_HOST_DLL = re.compile(r"^videoprocessor-?betatestshost\.dll$", re.I)   # VideoProcessor-BetaTestsHost.vcxproj TargetName
 BETA_STAGE_PREFIX = "betastage::"   # Beta-only stage ids (GEM-PKG s10g): the only ids that may become pseudo-tests
@@ -950,6 +952,8 @@ def main(argv=None):
     ap.add_argument("--queue-file", help="queue.txt; use with --lane (the last line for that lane)")
     ap.add_argument("--lane", help="lane name to look up in --queue-file")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--runner-rc", action="store_true",
+                    help="exit with RUNNER_COVERAGE_FAIL_RC (%d) instead of 1 on coverage failure (s10m runner contract)" % RUNNER_COVERAGE_FAIL_RC)
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
@@ -972,7 +976,8 @@ def main(argv=None):
         print("usage error: %s" % e, file=sys.stderr)
         return 2
     print(json.dumps(rep, indent=1, sort_keys=True) if a.json else render(rep))
-    return 1 if rep["problems"] else 0
+    fail_rc = RUNNER_COVERAGE_FAIL_RC if a.runner_rc else 1
+    return fail_rc if rep["problems"] else 0
 
 
 if __name__ == "__main__":

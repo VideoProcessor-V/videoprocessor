@@ -556,9 +556,9 @@ namespace RendererExtension
 		if (!Any()) return false;
 		return detail::Phase(FramePhase::PlanPresent, host, -1, 0, plan);
 	}
-	inline PresentOutcome AfterPresent(const void* host, int64_t seq, int64_t generation, PresentContext& pc) noexcept // R12
+	inline PresentOutcome AfterPresent(const void* host, int64_t seq, int64_t generation, PresentContext& pc, double captureRateHz = 0.0) noexcept // R12
 	{
-		if (Any()) detail::Phase(FramePhase::AfterPresent, host, seq, generation, pc);
+		if (Any()) { FrameContext c; c.host = host; c.phase = FramePhase::AfterPresent; c.seq = seq; c.generation = generation; c.captureRateHz = captureRateHz; c.phaseData = &pc; Frame(c); }
 		return pc.outcome;
 	}
 	inline void AdjustPresentationSample(const void* host, AlphaDxgiPresentationSample& sample, IDXGISwapChain* native) noexcept // R13

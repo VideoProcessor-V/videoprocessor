@@ -24,6 +24,7 @@
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\output\calibration_lut\CalibrationLutStage.cpp" />
     <ClCompile Include="..\VP-V\abi\RendererAbiBridge.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\renderer\VpvRenderer.cpp" />
     <ClCompile Include="..\VP-V\segments\OutputSegmentsMerge.cpp" />
     <ClCompile Include="..\VP-V\segments\OutputSegments.cpp" />
     <ClCompile Include="..\VP-V\segments\EntranceSegment.cpp" />

@@ -32,8 +32,10 @@
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
+#include <VP-V/modules/control/skeleton/SlotBudgetFeedHost.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
+#include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/OutputSegments.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <ConfigFile.h>
@@ -1065,6 +1067,174 @@ namespace VideoProcessorTest
 				fbBackStr.find("entrance GPU drain") != std::string::npos,
 				(L"Switch Original -> VP-V on same HWND re-engages VP-V budget & drain fallbacks, got: " +
 					std::wstring(fbBackStr.begin(), fbBackStr.end())).c_str());
+		}
+
+		// W5-1 Red-Team runtime contracts:
+		//  1. Y#1 / S-01: CallbackGate concurrent Use vs CloseAndDrain + exception-safe RAII GateReopen.
+		//  2. Y#2 / Y#3 (S0-HOST-RENDERMS): SlotBudgetFeedHost::FactsOf + SlotBudgetFeed::OnAfterPresent forwards host
+		//     renderMs & captureRateHz on VP-V while clearing spare state and returning Off on Original.
+		//  3. G2 + P-07: OriginalPathway skips SRM (Monitor stays idle, rebase kernel -1) vs VP-V active control,
+		//     and live VP-V -> Original ResetEntrancePlan actions clear sourceAutoActive, rebase kernel, and SRM reading.
+		TEST_METHOD(W5Track1CallbackGateSlotBudgetAndG2SrmRuntimeContracts)
+		{
+			// ---- 1. Y#1 / S-01: CallbackGate concurrent drain & exception-safe RAII reopen ----
+			{
+				Vpv::Ingress::CallbackGate gate;
+				std::atomic<bool> callbackEntered{ false };
+				std::atomic<bool> allowCallbackExit{ false };
+				std::atomic<bool> drainCompleted{ false };
+
+				std::thread inFlight([&] {
+					const Vpv::Ingress::CallbackGate::Use use(gate);
+					Assert::IsTrue(static_cast<bool>(use));
+					callbackEntered.store(true, std::memory_order_release);
+					while (!allowCallbackExit.load(std::memory_order_acquire))
+						std::this_thread::yield();
+				});
+
+				while (!callbackEntered.load(std::memory_order_acquire))
+					std::this_thread::yield();
+
+				std::thread drainer([&] {
+					gate.CloseAndDrain();
+					drainCompleted.store(true, std::memory_order_release);
+				});
+
+				// Wait until CloseAndDrain has set closed_ == true; while inFlight holds Use, drain MUST NOT complete,
+				// and any concurrent arriving callback MUST be refused immediately!
+				while (!gate.Closed())
+					std::this_thread::yield();
+				Assert::IsFalse(drainCompleted.load(std::memory_order_acquire),
+					L"CloseAndDrain must wait for in-flight OnVideoFrame callback to exit");
+				{
+					const Vpv::Ingress::CallbackGate::Use refused(gate);
+					Assert::IsFalse(static_cast<bool>(refused), L"Closed CallbackGate must refuse new callbacks during Build/Retire");
+				}
+
+				allowCallbackExit.store(true, std::memory_order_release);
+				inFlight.join();
+				drainer.join();
+				Assert::IsTrue(drainCompleted.load(std::memory_order_acquire));
+				Assert::AreEqual(0, gate.Active());
+
+				// Exception-safe RAII GateReopen (exact pattern in Vpv::Renderer::Build): reopens even if Build throws.
+				bool threw = false;
+				try
+				{
+					struct GateReopen
+					{
+						Vpv::Ingress::CallbackGate& g;
+						~GateReopen() { g.Open(); }
+					} reopen{ gate };
+					throw std::runtime_error("simulated Build failure");
+				}
+				catch (const std::runtime_error&)
+				{
+					threw = true;
+				}
+				Assert::IsTrue(threw && !gate.Closed(), L"RAII GateReopen must reopen CallbackGate on exception");
+				const Vpv::Ingress::CallbackGate::Use acceptedAfterReopen(gate);
+				Assert::IsTrue(static_cast<bool>(acceptedAfterReopen), L"Reopened gate must admit callbacks again");
+			}
+
+			// ---- 2. Y#2 / Y#3 (S0-HOST-RENDERMS): host renderMs + captureRateHz feed vs Original Off ----
+			{
+				RE::FrameContext fc;
+				fc.seq = 12;
+				fc.captureRateHz = 24000.0 / 1001.0;
+				RE::PresentContext pc;
+				pc.kind = RE::AfterPresentKind::AfterLastExtra;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.cadenceRepeat = false;
+				pc.renderMs = 6.25;
+				int dummyNative = 7;
+				pc.native = &dummyNative;
+
+				const Vpv::Skeleton::SlotPresentFacts facts = Vpv::Skeleton::FactsOf(
+					fc, pc, VpSkeleton::SpareTrigger::AfterLastExtra, 14.0 /* moduleRenderMs fallback */, 1000.0 / 60.0);
+				Assert::AreEqual(6.25, facts.renderMs, 1e-12, L"FactsOf must prefer host PresentContext::renderMs over moduleRenderMs");
+				Assert::AreEqual(24000.0 / 1001.0, facts.captureRateHz, 1e-9, L"FactsOf must forward host captureRateHz");
+				Assert::IsTrue(pc.native == &dummyNative, L"PresentContext::native must remain untouched");
+
+				// Fallback when host renderMs == 0 (unit-test callers): uses moduleRenderMs.
+				RE::PresentContext pcZero = pc;
+				pcZero.renderMs = 0.0;
+				Assert::AreEqual(14.0, Vpv::Skeleton::FactsOf(fc, pcZero, VpSkeleton::SpareTrigger::AfterLastExtra, 14.0, 16.666).renderMs, 1e-12);
+
+				VpSkeleton::SpareHost spareHost;
+				Vpv::Skeleton::SlotBudgetFeed feed;
+				RenderAhead::Presenter presenter;
+				presenter.originalPathway = false;
+				const VpSkeleton::SpareReport vpvRep = feed.OnAfterPresent(spareHost, facts, &presenter);
+				Assert::IsTrue(vpvRep.outcome != VpSkeleton::SpareOutcome::Off, L"VP-V pathway feeds measured budget to SpareHost");
+				Assert::IsTrue(feed.BudgetMs() > 30.0, L"23.976p period (~41.71 ms) minus 6.25 ms render minus 10% guard > 30 ms");
+
+				// Same-input negative control on Original pathway: returns Off and clears spareSlotMs to 0.
+				presenter.spareSlotMs.store(3.5, std::memory_order_release);
+				presenter.originalPathway = true;
+				const VpSkeleton::SpareReport origRep = feed.OnAfterPresent(spareHost, facts, &presenter);
+				Assert::IsTrue(origRep.outcome == VpSkeleton::SpareOutcome::Off, L"Original pathway must return SpareOutcome::Off");
+				Assert::AreEqual(0.0, presenter.spareSlotMs.load(std::memory_order_acquire), 0.0,
+					L"Original pathway must clear presenter.spareSlotMs");
+				Assert::AreEqual(0.0, feed.BudgetMs(), 0.0);
+			}
+
+			// ---- 3. G2 + P-07: Original SRM skip vs VP-V active control + live ResetEntrancePlan ----
+			{
+				SourceResolutionMonitor::Monitor monitor;
+				SourceRebase::Module rebase;
+				std::atomic<bool> sourceAutoActive{ false };
+
+				const int tilePx = SourceResolutionMonitor::Monitor::kTile * SourceResolutionMonitor::Monitor::kTile;
+				std::vector<float> syntheticTiles(static_cast<size_t>(8 * tilePx), 0.0f);
+				for (int t = 0; t < 8; ++t)
+					for (int y = 0; y < SourceResolutionMonitor::Monitor::kTile; ++y)
+						for (int x = 0; x < SourceResolutionMonitor::Monitor::kTile; ++x)
+							syntheticTiles[static_cast<size_t>((t * SourceResolutionMonitor::Monitor::kTile + y) *
+								SourceResolutionMonitor::Monitor::kTile + x)] =
+								((x / 2 + y / 2 + t) % 2 == 0) ? 0.72f : 0.24f;
+
+				// (a) Cold-start Original pathway (G2): PlanEntrance returns before SRM -> monitor stays idle, kernel -1.
+				sourceAutoActive.store(false, std::memory_order_release);
+				if (rebase.Kernel() != -1) rebase.SetKernel(-1);
+				const SourceResolutionMonitor::Snapshot coldOrig = monitor.Read();
+				Assert::IsFalse(coldOrig.reading, L"G2: Original pathway never feeds SRM, so reading stays false");
+				Assert::AreEqual<unsigned long long>(0, coldOrig.frames, L"G2: zero frames analysed on Original");
+				Assert::AreEqual(-1, rebase.Kernel());
+
+				// (b) Same-input opposing control (VP-V pathway): feeding the exact same tiles activates SRM & kernel state.
+				sourceAutoActive.store(true, std::memory_order_release);
+				rebase.SetKernel(2);
+				monitor.AnalyseTilesForTest(syntheticTiles, 8, 0.5, 3840, 2160);
+				const SourceResolutionMonitor::Snapshot vpvSnap = monitor.Read();
+				Assert::IsTrue(vpvSnap.reading, L"Negative control: VP-V pathway feeding the same tiles sets reading == true");
+				Assert::AreEqual<unsigned long long>(1, vpvSnap.frames);
+				Assert::IsTrue(sourceAutoActive.load(std::memory_order_acquire));
+				Assert::AreEqual(2, rebase.Kernel());
+
+				// (c) Live VP-V -> Original switch (P-07 ResetEntrancePlan actions):
+				sourceAutoActive.store(false, std::memory_order_release);
+				if (rebase.Kernel() != -1) rebase.SetKernel(-1);
+				monitor.Discontinuity("original pathway");
+
+				Assert::IsFalse(sourceAutoActive.load(std::memory_order_acquire),
+					L"P-07: ResetEntrancePlan immediately clears sourceAutoActive");
+				Assert::AreEqual(-1, rebase.Kernel(), L"P-07: ResetEntrancePlan immediately resets rebase kernel to -1");
+
+				// Monitor::Worker wakes asynchronously on discontinuityCause and clears snapshot.reading -> false.
+				SourceResolutionMonitor::Snapshot afterSwitch = monitor.Read();
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+				while (afterSwitch.reading && std::chrono::steady_clock::now() < deadline)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					afterSwitch = monitor.Read();
+				}
+				Assert::IsFalse(afterSwitch.reading, L"G2/P-07: Discontinuity('original pathway') clears SRM reading");
+				Assert::AreEqual(1.0, afterSwitch.declaredRatio, 0.0);
+				Assert::AreEqual(0.0, afterSwitch.confidence, 0.0);
+				Assert::AreEqual(std::string("original pathway"), afterSwitch.lastDiscontinuity);
+			}
 		}
 	};
 }

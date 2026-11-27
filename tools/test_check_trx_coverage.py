@@ -167,6 +167,29 @@ class MainEntry(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(T.main(["x.trx"]), 2)
 
+    def test_runner_rc_returns_88_on_coverage_failure_and_0_on_pass(self):
+        self.assertEqual(T.RUNNER_COVERAGE_FAIL_RC, 88)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "r.trx")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(T._fixture([("N.KTests", "M", "Passed", "")]))
+            # Coverage failure with --runner-rc -> exact exit code 88 (s10m runner contract).
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_fail_runner = T.main(["--runner-rc", "--filter", "FullyQualifiedName~KTests|FullyQualifiedName~Missing", "--trx", p])
+            self.assertEqual(rc_fail_runner, 88)
+            # Negative control on exact same TRX + filter without --runner-rc -> standard exit code 1.
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_fail_default = T.main(["--filter", "FullyQualifiedName~KTests|FullyQualifiedName~Missing", "--trx", p])
+            self.assertEqual(rc_fail_default, 1)
+            # Coverage pass with --runner-rc -> exit code 0 (even if an executed test failed, coverage itself passed).
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_pass_runner = T.main(["--runner-rc", "--filter", "FullyQualifiedName~KTests", "--trx", p])
+            self.assertEqual(rc_pass_runner, 0)
+            # Usage error with --runner-rc -> still exit code 2, never masked as 88.
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_usage = T.main(["--runner-rc", p])
+            self.assertEqual(rc_usage, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

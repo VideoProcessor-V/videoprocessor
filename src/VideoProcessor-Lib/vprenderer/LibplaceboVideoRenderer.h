@@ -46,11 +46,11 @@ class ConfigFile;
 struct SceneDescriptor;
 struct DisplayProfile;
 class EarlyUploadHandoff;
-namespace Vpv { class RendererAbiBridge; } // VPV-HOOK
+namespace Vpv { struct HostAccess; } // VPV-HOOK
 
 // In-process D3D11 renderer. HDR input is color-managed and tone-mapped to
 // an SDR Rec.709 swapchain; this backend deliberately does not emit HDR.
-class LibplaceboVideoRenderer final : public IVideoRenderer, private Vpv::Ingress::IngressState // VPV-HOOK
+class LibplaceboVideoRenderer : public IVideoRenderer, private Vpv::Ingress::IngressState // VPV-HOOK
 {
 public:
 	LibplaceboVideoRenderer(
@@ -173,7 +173,6 @@ public:
 	void SetQueueDelayBudget(int totalMs);
 	// VP-V (WP-11): VP's status lines through the generic entry (module "vp").
 	bool GetModuleStatus(const char* module, CString& status) const;
-	void* QueryExtension(const char* iid) override; // VPV-HOOK
 	bool InvokeModuleCommand(const char* module, const char* command, CString& reply); // VPV-HOOK
 	bool GetLedDriveStatus(CString& status) const;
 	bool GetSourceResolutionStatus(CString& status) const;
@@ -197,6 +196,7 @@ public:
 	bool SetCalibrationPattern(const Calibration::PatternRequest& request, CString& reason);
 
 private:
+	friend struct Vpv::HostAccess; // VPV-HOOK
 	struct Impl;
 	struct QueuedFrame
 	{
@@ -424,7 +424,6 @@ private:
 	std::atomic_bool m_stopWorkerStarted{false};
 
 	std::unique_ptr<Impl> m_impl;
-	std::unique_ptr<Vpv::RendererAbiBridge> m_abiBridge; // VPV-HOOK
 	std::shared_ptr<const ConfigFile> m_rendererConfiguration;
 	std::shared_ptr<const ConfigFile> m_applicationConfiguration;
 	std::shared_ptr<const ConfigFile> m_buildConfiguration;

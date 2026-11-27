@@ -23,21 +23,9 @@
 #include <WallClock.h>
 
 #include "BlackMagicDeckLinkCaptureDevice.h"
-#include <CaptureDisplayFixes.h>
 
 
 static const timingclocktime_t DECKLINK_CLOCK_MAX_TICKS_SECOND = 1000000LL;  // us
-
-// audit 2026-10-16 (DIV-CAP-01): FPS() throws for modes missing from the table; the
-// card's own frame period (GetFrameRate) is preferred, the table only as the fallback.
-static double DeliveryModeFps(BMDTimeValue frameDuration, BMDTimeScale timeScale, BMDDisplayMode mode)
-{
-	if (frameDuration > 0 && timeScale > 0)
-		return (double)timeScale / (double)frameDuration;
-	// The table fallback can throw too, and this runs in a driver callback: 0 = unknown.
-	try { return FPS(mode); }
-	catch (...) { return 0.0; }
-}
 
 static double DeliveryNowSeconds()
 {
@@ -204,21 +192,7 @@ void BlackMagicDeckLinkCaptureDevice::StartCapture(
 	if (!CanCapture())
 		throw std::runtime_error("Card cannot capture");
 
-	// Bug hunt 2 (L1): after a forced profile stop the GUI sees READY and
-	// never calls StopCapture(), so the input from the previous run is still
-	// enabled with this device as its callback. Tear it down before enabling
-	// it again (StopStreams may fail because the driver already stopped them).
-	if (m_deckLinkInput)
-	{
-		const bool forcedStop = m_streamsForcedToStop.exchange(false, std::memory_order_acq_rel);
-		const HRESULT stopResult = m_deckLinkInput->StopStreams();
-		const HRESULT callbackResult = m_deckLinkInput->SetCallback(nullptr);
-		const HRESULT disableResult = m_deckLinkInput->DisableVideoInput();
-		DebugLog::Log("BlackMagic: StartCapture tore down the previous run's input (forced_stop=%d StopStreams=0x%08lx SetCallback=0x%08lx DisableVideoInput=0x%08lx)",
-			forcedStop ? 1 : 0, stopResult, callbackResult, disableResult);
-		m_deckLinkInput.Release();
-		m_deckLinkInput = nullptr;
-	}
+	TearDownPreviousInput();
 
 	//
 	// Set up input
@@ -433,9 +407,6 @@ void BlackMagicDeckLinkCaptureDevice::SetFrameOffsetMs(int frameOffsetMs)
 
 timingclocktime_t BlackMagicDeckLinkCaptureDevice::TimingClockNow()
 {
-	// audit 2026-10-16: the renderer may still read the clock after capture
-	// stopped (profile change, error, stale state). Return the last good value
-	// instead of dereferencing a released input or throwing on its thread.
 	if (!m_deckLinkInput)
 		return m_lastClockTicks.load(std::memory_order_acquire);
 
@@ -451,10 +422,7 @@ timingclocktime_t BlackMagicDeckLinkCaptureDevice::TimingClockNow()
 		&ticksPerFrame,  // Now capturing frame timing info
 		&timeScale))     // Now capturing time scale info
 	{
-		// audit 2026-10-16: was a throw on the caller's (renderer) thread.
-		static std::atomic<int> clockFailureLogs{ 0 };
-		if (clockFailureLogs.fetch_add(1) < 5)
-			DebugLog::Log("BlackMagic: hardware clock read failed; returning the last good clock value");
+		LogClockReadFailure();
 		return m_lastClockTicks.load(std::memory_order_acquire);
 	}
 
@@ -525,68 +493,17 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFormatChang
 		!m_outputCaptureData.load(std::memory_order_acquire))
 		return S_OK;
 
-	// audit 2026-10-16: the frame period comes from the card's own
-	// description (GetFrameRate), with the mode table only as a fallback, so a
-	// mode missing from the table no longer throws here (FPS() did) and stalls
-	// capture. A mode with no usable rate is reported as an invalid state; the
-	// streams keep running so the next format change can recover.
 	BMDTimeValue modeFrameDuration = 0;
 	BMDTimeScale modeTimeScale = 0;
-	if (newMode->GetFrameRate(&modeFrameDuration, &modeTimeScale) != S_OK ||
-		modeFrameDuration <= 0 || modeTimeScale <= 0)
-	{
-		modeFrameDuration = modeTimeScale = 0;
-		DeckLinkModeTableFrameRate(newMode->GetDisplayMode(), modeFrameDuration, modeTimeScale);
-	}
-	if (modeFrameDuration <= 0 || modeTimeScale <= 0)
-	{
-		DebugLog::Log("BlackMagic: display mode 0x%08x %ldx%ld reports no usable frame rate; video state invalid until the next format change",
-			(unsigned int)newMode->GetDisplayMode(), newMode->GetWidth(), newMode->GetHeight());
-		ResetVideoState();
-		m_previousTimingClockFrameTime = TIMING_CLOCK_TIME_INVALID;
-		SendVideoStateCallback(captureRunToken);
-		Error(TEXT("DeckLink reported a display mode with no usable frame rate; waiting for the next format change"));
+	if (!ResolveModeFrameRate(newMode, captureRunToken, modeFrameDuration, modeTimeScale))
 		return S_OK;
-	}
-
-#ifdef _DEBUG
-	{
-		BMDTimeValue tableDuration = 0;
-		BMDTimeScale tableScale = 0;
-		if (DeckLinkModeTableFrameRate(newMode->GetDisplayMode(), tableDuration, tableScale))
-			assert(fabs((double)tableScale / tableDuration -
-				(double)modeTimeScale / modeFrameDuration) < 0.01);
-	}
-#endif // _DEBUG
 
 	bool changed = false;
 
 	//
 	// Determine pixel format
 	//
-	// Fix under test (ycbcr_12bit_capture): a 12-bit YCbCr 4:2:2 signal as
-	// 10-bit 4:2:2 (v210, default since bug hunt 2: BTB/WTW kept) or, with
-	// rgb12, as 12-bit full-range RGB when the card offers it for this mode
-	// (the card's conversion clips BTB/WTW), else 10-bit 4:2:2.
-	if (DeckLinkIsYCbCr12(detectedSignalFlags) &&
-		m_formatPreferences.ycbcr12 != DeckLinkCaptureFormatPreferences::YCbCr12Capture::Off)
-	{
-		auto supported = [this, newMode](BMDPixelFormat candidate)
-		{
-			BOOL ok = FALSE;
-			BMDDisplayMode actualMode = newMode->GetDisplayMode();
-			const HRESULT result = m_deckLinkInput->DoesSupportVideoMode(
-				m_captureInputId, newMode->GetDisplayMode(), candidate,
-				bmdNoVideoInputConversion, bmdSupportedVideoModeDefault, &actualMode, &ok);
-			return SUCCEEDED(result) && ok;
-		};
-		const bool rgb12 = m_formatPreferences.ycbcr12 == DeckLinkCaptureFormatPreferences::YCbCr12Capture::Rgb12 &&
-			(supported(m_formatPreferences.rgb12) || supported(bmdFormat12BitRGB) || supported(bmdFormat12BitRGBLE));
-		detectedSignalFlags = rgb12 ? DeckLinkYCbCr12AsRgb12(detectedSignalFlags) : DeckLinkYCbCr12AsV210(detectedSignalFlags);
-		DebugLog::Log("BlackMagic: the signal is 12-bit YCbCr 4:2:2; capturing it as %s ([decklink] ycbcr_12bit_capture)",
-			rgb12 ? "12-bit RGB (all 12 bits; the card converts the colour to full-range R12B, so BTB/WTW are clipped)" :
-				"10-bit 4:2:2 (v210; BTB/WTW kept)");
-	}
+	RewriteYCbCr12Flags(newMode, detectedSignalFlags);
 	const BMDPixelFormat canonicalPixelFormat =
 		CanonicalDeckLinkCapturePixelFormat(detectedSignalFlags);
 	if (canonicalPixelFormat == BMD_PIXEL_FORMAT_INVALID)
@@ -687,34 +604,11 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFormatChang
 		//
 
 		ResetVideoState();
-		// audit 2026-10-16: the restarted stream's timestamps do not continue
-		// the old ones - start the frame-interval count afresh.
 		m_previousTimingClockFrameTime = TIMING_CLOCK_TIME_INVALID;
 		m_bmdPixelFormat = bmdPixelFormat;
 		m_bmdDisplayMode = newMode->GetDisplayMode();
         m_bmdFieldDominance=newMode->GetFieldDominance();
-		// audit 2026-10-16: frame period from GetFrameRate (FPS() threw for
-		// modes missing from the table, inside this callback).
-		m_modeWidth = newMode->GetWidth();
-		m_modeHeight = newMode->GetHeight();
-		m_modeFrameDuration = modeFrameDuration;
-		m_modeTimeScale = modeTimeScale;
-		m_ticksPerFrame = (timingclocktime_t)round(
-			(double)modeFrameDuration * (double)TimingClockTicksPerSecond() / (double)modeTimeScale);
-		// audit 2026-10-16: the row size VP will assume for this mode/packing
-		// (VideoFrame has no stride; every consumer uses BytesPerRow()).
-		m_expectedRowBytes = 0;
-		try
-		{
-			VideoState rowState;
-			rowState.displayMode = TranslateDeckLinkDisplayMode(newMode);
-			rowState.videoFrameEncoding = Translate(bmdPixelFormat, ColorSpace::UNKNOWN);
-			m_expectedRowBytes = (long)rowState.BytesPerRow();
-		}
-		catch (const std::exception& e)
-		{
-			DebugLog::Log("BlackMagic: no row-size check for this mode/packing: %s", e.what());
-		}
+		UpdateActiveModeMetrics(newMode, bmdPixelFormat, modeFrameDuration, modeTimeScale);
 		{ std::lock_guard<std::mutex> lock(m_deliveryMutex); m_delivery.Reset(DeliveryModeFps(m_modeFrameDuration, m_modeTimeScale, m_bmdDisplayMode)); }
 
 		// Inform callback handlers that stream will be invalid before re-starting
@@ -879,23 +773,8 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 		// TODO: What to do with this?
 		//assert(videoFrame->GetFlags() & bmdFrameCapturedAsPsF == 0);
 
-		// audit 2026-10-16: checked in Release too (was Debug-only). VP reads
-		// rows at BytesPerRow(); a padded/mismatched frame would shear
-		// silently, so it is dropped (and counted missed) with a rate-limited log.
-		if ((m_modeWidth > 0 && videoFrame->GetWidth() != m_modeWidth) ||
-			(m_modeHeight > 0 && videoFrame->GetHeight() != m_modeHeight) ||
-			videoFrame->GetPixelFormat() != m_bmdPixelFormat ||
-			(m_expectedRowBytes > 0 && videoFrame->GetRowBytes() != m_expectedRowBytes))
-		{
-			++m_missedVideoFrameCount;
-			if (++m_frameGeometryDrops == 1 || m_frameGeometryDrops % 300 == 0)
-				DebugLog::Log("BlackMagic: dropped frame with unexpected geometry (%llu so far): %ldx%ld rowBytes=%ld format=0x%08x, expected %ldx%ld rowBytes=%ld format=0x%08x",
-					(unsigned long long)m_frameGeometryDrops,
-					videoFrame->GetWidth(), videoFrame->GetHeight(), videoFrame->GetRowBytes(),
-					(unsigned int)videoFrame->GetPixelFormat(),
-					m_modeWidth, m_modeHeight, m_expectedRowBytes, (unsigned int)m_bmdPixelFormat);
+		if (!CheckFrameGeometry(videoFrame))
 			return S_OK;
-		}
 
 		double doubleValue = 0.0;
 		LONGLONG intValue = 0;
@@ -930,19 +809,8 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 					videoStateChanged = true;
 				}
 			}
-			else if ((videoFrame->GetFlags() & bmdFrameContainsHDRMetadata) == 0 &&
-				m_videoEotf != BMD_EOTF_INVALID && m_videoEotf != 0)
-			{
-				// newlldv: the EOTF only updated when GetInt succeeded, so a PQ
-				// value latched after the source (or an HDFury with its HDR
-				// toggle off) stopped sending the DRM InfoFrame. A frame with no
-				// HDR metadata and no readable EOTF is SDR (CTA-861.3 EOTF 0).
-				DebugLog::Log(
-					"BlackMagic: EOTF unreadable on a frame without HDR metadata; clearing latched EOTF %lld to SDR",
-					static_cast<long long>(m_videoEotf));
-				m_videoEotf = 0;
+			else if (ClearLatchedEotfIfNoHdr(videoFrame))
 				videoStateChanged = true;
-			}
 
 			// Color space
 			IF_S_OK(metadataExtensions->GetInt(bmdDeckLinkFrameMetadataColorspace, &intValue))
@@ -1099,23 +967,7 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 	}  // videoFrame
 
 	return S_OK;
-	}, [this](const char* error)
-	{
-		// Bug hunt 2026-10-17: a persistent fault repeats this per frame (up to
-		// 60 lines/s). Log at most once per 10 s with the count in between.
-		// Only the DeckLink frame callback thread reaches this.
-		const ULONGLONG now = GetTickCount64();
-		++m_frameArrivedExceptionCount;
-		if (m_frameArrivedExceptionLastLogTick != 0 &&
-			now - m_frameArrivedExceptionLastLogTick < 10000)
-			return;
-		DebugLog::Log(
-			"BlackMagic: VideoInputFrameArrived exception contained: %s "
-			"(%llu occurrence(s) since last report)",
-			error, static_cast<unsigned long long>(m_frameArrivedExceptionCount));
-		m_frameArrivedExceptionLastLogTick = now;
-		m_frameArrivedExceptionCount = 0;
-	});
+	}, [this](const char* error) { LogFrameArrivedException(error); });
 }
 
 //
@@ -1131,28 +983,7 @@ HRESULT	STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::ProfileChanging(
 	// WARNING: Called from some internal capture card thread!
 
 	if (streamsWillBeForcedToStop)
-	{
-		// audit 2026-10-16: was a throw (capture stopped silently). Stop egress
-		// cleanly, tell the client the video state is gone and report the
-		// error. The GUI's restart goes through READY without StopCapture(),
-		// so the next StartCapture() tears the old input down (bug hunt 2, L1). The busy-status notification
-		// reports CAPTURING -> READY as usual.
-		DebugLog::Log("BlackMagic: profile change forces the streams to stop; stopping capture");
-		const CaptureRunToken captureRunToken =
-			m_captureRunToken.load(std::memory_order_acquire);
-		const bool wasCapturing =
-			m_outputCaptureData.exchange(false, std::memory_order_acq_rel);
-		m_captureRunToken.store(0, std::memory_order_release);
-		if (wasCapturing)
-		{
-			m_streamsForcedToStop.store(true, std::memory_order_release);
-			ResetVideoState();
-			m_previousTimingClockFrameTime = TIMING_CLOCK_TIME_INVALID;
-			if (m_callback && captureRunToken != 0)
-				SendVideoStateCallback(captureRunToken);
-			Error(TEXT("DeckLink profile change stopped capture; restart capture to resume"));
-		}
-	}
+		HandleProfileForcedStop();
 
 	return S_OK;
 	}, [](const char* error)
@@ -1333,32 +1164,7 @@ bool BlackMagicDeckLinkCaptureDevice::SendVideoStateCallback(
 			assert(m_videoColorSpace != BMD_COLOR_SPACE_INVALID);
 
 			videoState->valid = true;
-			// audit 2026-10-16: modes missing from the table are built from the
-			// card's own description instead of throwing.
-			videoState->displayMode = TranslateDeckLinkDisplayMode(m_bmdDisplayMode,
-				m_modeWidth, m_modeHeight, m_modeFrameDuration, m_modeTimeScale,
-				m_bmdFieldDominance);
-			// Bug hunt 2 (L10): reserved EOTF values map to SDR with a log
-			// instead of rejecting the state.
-			bool reservedEotf = false;
-			videoState->eotf = TranslateEOTF(m_videoEotf, &reservedEotf);
-			if (reservedEotf)
-				DebugLog::Log("BlackMagic: reserved HDR EOTF value %lld treated as SDR",
-					static_cast<long long>(m_videoEotf));
-			// Bug hunt 2 (M1): Rec.601 on a non-SD raster is carried through
-			// (primaries from the measured rate family) instead of throwing.
-			bool rec601OnOtherRaster = false;
-			videoState->colorspace = Translate(
-				(BMDColorspace)m_videoColorSpace,
-				videoState->displayMode->FrameHeight(),
-				CaptureDisplayFixes::Enabled(),   // capture_display_fixes
-				videoState->displayMode->RefreshRateHz(),
-				&rec601OnOtherRaster);
-			if (rec601OnOtherRaster)
-				DebugLog::Log("BlackMagic: source signals Rec.601 on a %ux%u raster at %.3f Hz; carried through as %s",
-					videoState->displayMode->FrameWidth(), videoState->displayMode->FrameHeight(),
-					videoState->displayMode->RefreshRateHz(),
-					videoState->colorspace == ColorSpace::REC_601_625 ? "REC_601_625" : "REC_601_525");
+			PopulateValidatedVideoState(*videoState);
 			videoState->invertedVertical = m_videoInvertedVertical;
 			videoState->videoFrameEncoding = Translate(m_bmdPixelFormat, videoState->colorspace);
 
@@ -1376,27 +1182,7 @@ bool BlackMagicDeckLinkCaptureDevice::SendVideoStateCallback(
 	}
 	catch (const std::exception& e)
 	{
-		// audit 2026-10-16: the state could not be built (unknown colour space,
-		// EOTF, mode...). Tell the client the state is invalid so it does not
-		// keep rendering frames under the previous state, hold frames back
-		// until the next state change, and report the error once.
-		DebugLog::Log("BlackMagic: video state rejected: %s", e.what());
-		m_videoStateRejected = true;
-		try
-		{
-			VideoStateComPtr invalidState = new VideoState();
-			invalidState->valid = false;
-			m_callback->OnCaptureDeviceVideoStateChange(
-				this, captureRunToken, invalidState);
-		}
-		catch (...)
-		{
-			DebugLog::Log("BlackMagic: invalid video state callback threw");
-		}
-		wchar_t* ew = ToString(e.what());
-		Error(ew);
-		delete[] ew;
-
+		HandleRejectedVideoState(captureRunToken, e.what());
 		return false;
 	}
 
@@ -1427,41 +1213,7 @@ void BlackMagicDeckLinkCaptureDevice::SendCardStateCallback()
 	IF_S_OK(m_deckLinkStatus->GetFlag(bmdDeckLinkStatusVideoInputSignalLocked, &boolValue))
 		cardState->inputLocked = boolValue ? InputLocked::YES : InputLocked::NO;
 
-	// audit 2026-10-16: unknown modes / missing signal used to throw here
-	// (from StartCapture and the driver's notification thread). Each field is
-	// optional; an unknown mode is described by the card itself.
-	IF_S_OK(m_deckLinkStatus->GetInt(bmdDeckLinkStatusDetectedVideoInputMode, &intValue))
-	{
-		try
-		{
-			CComPtr<IDeckLinkDisplayMode> detectedMode;
-			if (m_deckLinkInput &&
-				m_deckLinkInput->GetDisplayMode((BMDDisplayMode)intValue, &detectedMode) == S_OK &&
-				detectedMode)
-				cardState->inputDisplayMode = TranslateDeckLinkDisplayMode(detectedMode);
-			else
-				cardState->inputDisplayMode = Translate((BMDDisplayMode)intValue);
-		}
-		catch (const std::exception& e)
-		{
-			DebugLog::Log("BlackMagic: card state mode 0x%08x not translated: %s",
-				(unsigned int)intValue, e.what());
-		}
-	}
-
-	IF_S_OK(m_deckLinkStatus->GetInt(bmdDeckLinkStatusDetectedVideoInputFormatFlags, &intValue))
-	{
-		try
-		{
-			cardState->inputEncoding = TranslateColorFormat((BMDDetectedVideoInputFormatFlags)intValue);
-			cardState->inputBitDepth = TranslateBithDepth((BMDDetectedVideoInputFormatFlags)intValue);
-		}
-		catch (const std::exception& e)
-		{
-			DebugLog::Log("BlackMagic: card state format flags 0x%llx not translated: %s",
-				(unsigned long long)intValue, e.what());
-		}
-	}
+	PopulateCardStateSignalDetails(*cardState);
 
 	//
 	// Other
@@ -1484,24 +1236,6 @@ void BlackMagicDeckLinkCaptureDevice::SendCardStateCallback()
 	// Send
 	//
 	m_callback->OnCaptureDeviceCardStateChange(cardState);
-}
-
-
-void BlackMagicDeckLinkCaptureDevice::SendCardStateCallbackNoThrow()
-{
-	// audit 2026-10-16
-	try
-	{
-		SendCardStateCallback();
-	}
-	catch (const std::exception& e)
-	{
-		DebugLog::Log("BlackMagic: card state not sent: %s", e.what());
-	}
-	catch (...)
-	{
-		DebugLog::Log("BlackMagic: card state not sent: unknown exception");
-	}
 }
 
 

@@ -569,17 +569,16 @@ namespace DetailRestoreConfigTestsNs
 			// M2 P4 g: the draw (the second RenderOwned lambda, where the entrance hook runs) is Impl::DrawFrame in
 			// segments/EntranceHostMembers.inl; the lambda inside the RenderOwned call returns it, so the entrance still runs
 			// after the planner call (and the monitor read in it).
-			// HF item 5 (refs/r2-composite-reds-locate2.md part 1 red 3; 3f84ffdb7 turned the inline draw lambda into the named lambda
-			// drawFrame defined BEFORE the render call, which receives it as its last argument): same ordering claim - the named lambda
-			// calls DrawFrame and is the render call's draw callback, so the entrance still runs after the planner call.
-			const size_t drawLambda = renderOwned == std::string::npos ? std::string::npos : text.rfind("return DrawFrame(source, destination, parameters, image, sourceSequence,", renderOwned);
-			const size_t drawArgument = text.find("}, drawFrame);", renderOwned);
-			Assert::IsTrue(drawLambda != std::string::npos && renderOwned - drawLambda < 4000 && drawLambda > planSite &&
-				drawArgument != std::string::npos && drawArgument - renderOwned < 4000, L"the render call's draw callback (the drawFrame lambda) calls DrawFrame");
+			// Stage B Y#4 (retires HA-P4g-S3): the second RenderOwned callback lambda calls Vpv::HostAccess::DrawFrame(*this, ...),
+			// defined in segments/EntranceHostMembers.inl, so the entrance still runs strictly after PlanEntrance (and its monitor read).
+			const size_t drawCall = renderOwned == std::string::npos ? std::string::npos :
+				text.find("return Vpv::HostAccess::DrawFrame(*this, source, destination, parameters, image, sourceSequence,", renderOwned);
+			Assert::IsTrue(drawCall != std::string::npos && drawCall > renderOwned && drawCall - renderOwned < 2500,
+				L"the render call's draw callback invokes Vpv::HostAccess::DrawFrame");
 			const std::string hostMembers = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\EntranceHostMembers.inl");
 			Assert::IsFalse(hostMembers.empty(), L"the entrance host members source");
-			const size_t drawFrame = hostMembers.find("bool LibplaceboVideoRenderer::Impl::DrawFrame(");
-			const size_t hookEntrance = monitor == std::string::npos || drawFrame == std::string::npos ? std::string::npos : hostMembers.find("entrance.Run(rq, frame);", drawFrame);
+			const size_t drawFrame = hostMembers.find("bool Vpv::HostAccess::DrawFrame(HostImpl& h,");
+			const size_t hookEntrance = monitor == std::string::npos || drawFrame == std::string::npos ? std::string::npos : hostMembers.find("h.entrance.Run(rq, frame);", drawFrame);
 			const size_t debandStage = segment.find("void Segment::Deband(StageRun& run, pl_frame& frame)");
 			const size_t debander = debandStage == std::string::npos ? std::string::npos : segment.find("debander.Apply(", debandStage);
 			const size_t detailStage = segment.find("void Segment::Detail(StageRun& run, pl_frame& frame)");
@@ -719,13 +718,20 @@ namespace DetailRestoreConfigTestsNs
 			};
 			for (const char* r : required)
 				Assert::IsTrue(body.find(r) != std::string::npos, Wide(std::string("the Original reset does: ") + r).c_str());
-			// HF item 1 MUST 2 (coordinator 2026-11-12 18:35, owner 'exactly as before' P4): the planner runs in Original again and sets the
-			// monitor's selection and the auto flag itself, so the reset must NOT overwrite them (the selection persists as configured).
-			Assert::IsTrue(body.find("SetSelection(") == std::string::npos && body.find("sourceAutoActive.store(") == std::string::npos,
-				L"the reset leaves the monitor's selection and the auto flag to the planner");
-			// The look-ahead consumers read the flag the planner sets (also in Original).
+			// Owner Ruling G2 (2026-11-24, superseding 2026-11-12 revert) & P-07: PlanEntrance returns immediately on OriginalPathway()
+			// BEFORE SRM/re-base, so ResetEntrancePlan() MUST clear sourceAutoActive, reset sourceRebase.SetKernel(-1), and notify
+			// sourceMonitor.Discontinuity("original pathway") so RenderLoop's CollectPreviewAhead stops immediately without a spurious walk.
+			Assert::IsTrue(body.find("sourceAutoActive.store(false") != std::string::npos &&
+				body.find("sourceRebase.SetKernel(-1)") != std::string::npos &&
+				body.find("sourceMonitor.Discontinuity(\"original pathway\")") != std::string::npos &&
+				body.find("SetSelection(") == std::string::npos,
+				L"G2/P-07: ResetEntrancePlan clears sourceAutoActive, rebase kernel, and SRM era on Original switch");
+			// Stage B S1/S2: RenderLoop calls Vpv::HostAccess::CollectPreviewAhead, which reads sourceAutoActive.load( in LvrHostAccess.inl.
 			const std::string lvr = ReadText(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
-			Assert::IsTrue(lvr.find("sourceAutoActive.load(") != std::string::npos, L"the render loop's look-ahead reads sourceAutoActive");
+			const std::string hostAccess = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostAccess.inl");
+			Assert::IsTrue(lvr.find("Vpv::HostAccess::CollectPreviewAhead(*this,") != std::string::npos &&
+				hostAccess.find("sourceAutoActive.load(") != std::string::npos,
+				L"the render loop's CollectPreviewAhead adapter reads sourceAutoActive");
 			// Called on the Original branch of the settings seam, after the pathway fact is set.
 			const std::string core = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");
 			const size_t call = core.find("ResetEntrancePlan();");

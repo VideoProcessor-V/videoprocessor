@@ -246,19 +246,25 @@ namespace EntranceHookTest
 			const size_t stepA = text.find("PlanEntrance(renderImage, target, image, sourceSequence,", site);
 			Assert::IsTrue(stepA != std::string::npos && stepA - site < 700, L"right before the entrance-decision block");
 			Assert::IsTrue(text.find("PlanEntrance(renderImage, target, image, sourceSequence,", stepA + 1) == std::string::npos, L"exactly one planner call");
-			// Owner REVERT 2026-11-12 (the P4 e-i move had stopped the source-resolution monitor feed in Original): the call is NOT guarded;
-			// the body feeds and configures the monitor in Original as before P4 (77fe0397e) and returns before any VP-V stage (owner E3).
+			// Owner Ruling G2 (2026-11-24, superseding 2026-11-12 revert): PlanEntrance remains unguarded at the call site so Original
+			// still runs frameQuiet.OriginalFrame, clears output_fbo_float32, resets sourceAutoActive / sourceRebase.SetKernel(-1),
+			// and returns IMMEDIATELY before any SRM GPU tile pass, 4.2 MB readback, AutoFactors, or repair stages.
 			Assert::IsTrue(text.find("\t\tPlanEntrance(renderImage, target, image, sourceSequence,") == stepA - 2,
-				L"the planner call is unguarded: the Original pathway still feeds the source-resolution monitor (owner REVERT)");
+				L"the planner call stays unguarded so PlanEntrance executes its OriginalPathway prologue");
+			const size_t originalStop = planner.find("if (pipelineSlots.OriginalPathway())");
+			const size_t originalReturn = originalStop == std::string::npos ? std::string::npos : planner.find("return;", originalStop);
+			const size_t armAt = planner.find("frameQuiet.Arm(");
 			const size_t evidence = planner.find("sourceMonitor.SetEvidence(");
 			const size_t autoActive = planner.find("sourceAutoActive.store(", evidence == std::string::npos ? 0 : evidence);
 			const size_t autoFactors = planner.find("sourceMonitor.AutoFactors(", evidence == std::string::npos ? 0 : evidence);
 			const size_t kernelId = planner.find("sourceRebase.SetKernel(identified)", evidence == std::string::npos ? 0 : evidence);
-			const size_t originalStop = planner.find("if (pipelineSlots.OriginalPathway())", evidence == std::string::npos ? 0 : evidence);
 			const size_t firstStage = planner.find("const bool temporal = temporalRenderer.Active();", evidence == std::string::npos ? 0 : evidence);
-			Assert::IsTrue(planner.find("frameQuiet.Begin(vpv.sourceAnalysis.sourceMonitor,") < evidence && evidence < autoActive && autoActive < autoFactors &&
-				autoFactors < kernelId && kernelId < originalStop && originalStop < firstStage,
-				L"in Original the planner feeds and configures the monitor, sets the auto flag, reads the auto factors and identifies the kernel (exactly as before P4, 77fe0397e), then returns before the re-base / repair stages");
+			Assert::IsTrue(originalStop != std::string::npos && originalReturn != std::string::npos && armAt != std::string::npos &&
+				originalStop < originalReturn && originalReturn < armAt && armAt < feedAt &&
+				feedAt < evidence && evidence < autoActive && autoActive < autoFactors &&
+				autoFactors < kernelId && kernelId < firstStage &&
+				planner.find("if (pipelineSlots.OriginalPathway())", originalReturn) == std::string::npos,
+				L"G2: OriginalPathway returns immediately in prologue before frameQuiet.Arm, SRM Begin, AutoFactors, kernel fit, and stages");
 			const size_t monitor = stepA;
 			const size_t hooks = text.find("customHooks.Ensure(hookTemplates)", site);
 			const size_t render = text.find("NlsHookRecovery::RenderOwned(", site);

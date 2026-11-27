@@ -418,16 +418,19 @@ namespace VideoProcessorTest
 			Assert::IsTrue(from != std::string::npos && to != std::string::npos && from < to, L"the frame-quiet prologue");
 			const std::string prologue = planner.substr(from, to - from);
 			const size_t original = prologue.find("if (pipelineSlots.OriginalPathway())");
-			const size_t vpBranch = original == std::string::npos ? std::string::npos : prologue.find("\n\telse", original);
+			const size_t earlyReturn = original == std::string::npos ? std::string::npos : prologue.find("return;", original);
 			const size_t arm = prologue.find("frameQuiet.Arm(");
 			const size_t take = prologue.find("frameQuiet.TakeDecision()");
-			Assert::IsTrue(original != std::string::npos && vpBranch != std::string::npos && arm != std::string::npos &&
-				take != std::string::npos && vpBranch < arm && vpBranch < take,
-				L"Arm and TakeDecision run only outside the Original pathway (the seam that ends an armed frame is skipped there)");
-			const std::string originalBranch = prologue.substr(original, vpBranch - original);
-			Assert::IsTrue(originalBranch.find("SyncFallback(FallbackCatalog::NativeReadback(0, 0))") != std::string::npos,
-				L"Original releases the native readback entry (Bill has none)");
+			Assert::IsTrue(original != std::string::npos && earlyReturn != std::string::npos && arm != std::string::npos &&
+				take != std::string::npos && original < earlyReturn && earlyReturn < arm && earlyReturn < take,
+				L"G2: OriginalPathway returns early before Arm, TakeDecision, and SRM GPU/CPU work");
+			const std::string originalBranch = prologue.substr(original, earlyReturn - original);
+			Assert::IsTrue(originalBranch.find("frameQuiet.OriginalFrame(") != std::string::npos &&
+				originalBranch.find("SyncFallback(FallbackCatalog::NativeReadback(0, 0))") != std::string::npos &&
+				originalBranch.find("sourceAutoActive.store(false") != std::string::npos,
+				L"Original releases native readback, clears sourceAutoActive, and leaves frameQuiet unarmed");
 			Assert::AreEqual<size_t>(0, CountOf(originalBranch, "TakeDecision"), L"no frame-quiet decision is taken in Original");
+			Assert::AreEqual<size_t>(0, CountOf(originalBranch, "frameQuiet.Arm("), L"Original never arms frameQuiet");
 
 			FallbackStatus::Registry fallbacks;
 			Assert::IsTrue(FallbackCatalog::Sync(fallbacks, FallbackCatalog::NativeReadback(0, 1)), L"a VP frame before the switch left it engaged");

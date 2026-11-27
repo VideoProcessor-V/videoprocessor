@@ -7,6 +7,7 @@
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 
 #include "ConfigEditorWindow.h"
+#include "ConfigEditorCore.h"
 #include <VP-V/modules/control/config/config_pages/VpvConfigProviders.h>
 #include <VP-V/modules/control/config/config_pages/VpvSection.h>
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
@@ -6814,6 +6815,119 @@ namespace
 				"W23-CFG-M1 control: Cinema inheriting dejudder_warp_stage=source must enable dejudder_occlusion_fill");
 		}
 	}
+
+	void testW5Aa3ConfigFormApiDocumentNullBeforeLoadLiveAfterAndSafeOnClose()
+	{
+		// 1. Minimal ConfigFormApi fake without overriding document(): defaults to nullptr (mutable + const).
+		struct MinimalFakeApi final : ConfigPageHost::ConfigFormApi
+		{
+			QString value(const QString&, const QString&) const override { return QString(); }
+			void setValue(const QString&, const QString&, const QString&) override {}
+			void markDirty() override {}
+			QStringList profileSections(const QString&) const override { return {}; }
+		} fakeApi;
+		const ConfigPageHost::ConfigFormApi& constFakeApi = fakeApi;
+		require(fakeApi.document() == nullptr && constFakeApi.document() == nullptr,
+			"W5-1a AA#3: base ConfigFormApi::document() must default to nullptr on fakes");
+
+		struct DocumentProbeProvider final : ConfigPageHost::IConfigPageProvider
+		{
+			ConfigPageHost::ConfigFormApi* appendApi = nullptr;
+			ConfigEditorCore::ConfigDocument* appendDoc = nullptr;
+			ConfigEditorCore::ConfigDocument* migrateDoc = nullptr;
+			std::function<ConfigEditorCore::ConfigDocument*()> capturedDocFn;
+			bool migrateCalled = false;
+			bool closingCalled = false;
+
+			void Reset()
+			{
+				appendApi = nullptr;
+				appendDoc = nullptr;
+				migrateDoc = nullptr;
+				capturedDocFn = nullptr;
+				migrateCalled = false;
+				closingCalled = false;
+			}
+			void AppendPages(ConfigPageHost::ConfigFormApi& api, std::vector<ConfigPageHost::ConfigPage>&) override
+			{
+				appendApi = &api;
+				appendDoc = api.document();
+				if (auto* fnApi = dynamic_cast<Vpv::FunctionFormApi*>(&api))
+					capturedDocFn = fnApi->documentFn;
+			}
+			bool MigrateOnLoad(ConfigPageHost::ConfigFormApi& api) override
+			{
+				migrateCalled = true;
+				migrateDoc = api.document();
+				return false;
+			}
+			void OnEditorClosing(ConfigPageHost::ConfigFormApi&) override
+			{
+				closingCalled = true;
+			}
+		} probe;
+
+		struct ScopedProbeRegistration
+		{
+			ConfigPageHost::IConfigPageProvider* p;
+			explicit ScopedProbeRegistration(ConfigPageHost::IConfigPageProvider* prov) : p(prov)
+			{
+				ConfigPageHost::Detail::Registry().push_back(p);
+			}
+			~ScopedProbeRegistration()
+			{
+				auto& reg = ConfigPageHost::Detail::Registry();
+				reg.erase(std::remove(reg.begin(), reg.end(), p), reg.end());
+			}
+		} scopedReg(&probe);
+
+		// 2. Negative control: unloaded ConfigEditorWindow (noTarget = true, configurationLoaded_ == false) -> document() is nullptr.
+		probe.Reset();
+		{
+			ConfigEditorWindow unloaded(QString(), 0, true, {}, {}, {}, 41686, {}, true, false);
+			QCoreApplication::processEvents();
+			require(unloaded.awaitingTarget(), "W5-1a AA#3: noTarget window must await target");
+			require(probe.appendApi != nullptr, "W5-1a AA#3: AppendPages must still bind ConfigFormApi on noTarget shell");
+			require(!probe.migrateCalled && probe.appendDoc == nullptr && probe.appendApi->document() == nullptr,
+				"W5-1a AA#3 negative control: unloaded ConfigEditorWindow must return nullptr from document()");
+		}
+		require(probe.closingCalled, "W5-1a S-05: OnEditorClosing must run on unloaded ConfigEditorWindow teardown");
+		require(probe.capturedDocFn && probe.capturedDocFn() == nullptr,
+			"W5-1a S-05: QPointer-guarded documentFn must return nullptr after unloaded window destruction");
+
+		// 3. Loaded ConfigEditorWindow: document() returns live ConfigDocument* during MigrateOnLoad & shell,
+		//    reflects live mutations in value(), and returns nullptr via QPointer after destruction.
+		probe.Reset();
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vpv]\nquality: high\n");
+			ConfigEditorWindow loaded(path, 0, true);
+			QCoreApplication::processEvents();
+
+			require(probe.migrateCalled && probe.migrateDoc != nullptr,
+				"W5-1a AA#3: MigrateOnLoad must receive non-null live ConfigDocument*");
+			require(probe.appendApi != nullptr && probe.appendDoc == probe.migrateDoc,
+				"W5-1a AA#3: AppendPages must see the same live ConfigDocument*");
+
+			ConfigEditorCore::ConfigDocument* doc = probe.appendApi->document();
+			const ConfigPageHost::ConfigFormApi* constApi = probe.appendApi;
+			require(doc != nullptr && constApi->document() == doc,
+				"W5-1a AA#3: mutable and const document() must return live ConfigDocument*");
+			require(doc->Get("vpv", "quality") == "high" &&
+				probe.appendApi->value(QStringLiteral("vpv"), QStringLiteral("quality")) == QStringLiteral("high"),
+				"W5-1a AA#3: live ConfigDocument::Get must match ConfigFormApi::value");
+
+			require(doc->SetKnown("vpv", "quality", "low"),
+				"W5-1a AA#3: mutating live ConfigDocument via document()->SetKnown must succeed");
+			require(probe.appendApi->value(QStringLiteral("vpv"), QStringLiteral("quality")) == QStringLiteral("low"),
+				"W5-1a AA#3: ConfigFormApi::value must immediately observe live document() mutation");
+		}
+		require(probe.closingCalled, "W5-1a S-05: OnEditorClosing(formApi_) must run cleanly in ~ConfigEditorWindow()");
+		require(probe.capturedDocFn && probe.capturedDocFn() == nullptr,
+			"W5-1a S-05: QPointer<ConfigEditorWindow> must null documentFn() after ~ConfigEditorWindow() completes");
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -6885,5 +6999,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: CUI-L2 adaptive_motion profile switch updates focused spinbox without clobbering typing", testAdaptiveMotionProfileSwitchUpdatesFocusedSpinbox);
 	failures += run("VP-V: Q2-B3 sharp_residual_stabilise load-time migration, precedence, and backup", testSharpResidualStabiliseLoadMigration);
 	failures += run("VP-V: W23-CFG developer camera/skeleton controls, link warning, legacy Original greying, and inherited warp", testW23CfgDeveloperCameraSkeletonAndInheritedWarp);
+	failures += run("VP-V: W5-1a AA#3 ConfigFormApi::document() null before load, live after load, and safe after close", testW5Aa3ConfigFormApiDocumentNullBeforeLoadLiveAfterAndSafeOnClose);
 	return failures;
 }

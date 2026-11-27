@@ -2,14 +2,19 @@
 #include "CppUnitTest.h"
 
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
+#include <magewell/MagewellBackend.h>
 #ifndef VP_NO_MAGEWELL
 #include <magewell/MagewellCaptureDevice.h>
 #endif
+#include <DebugLog.h>
 #include <DisplayMode.h>
 #include <VideoFrameEncoding.h>
 
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -234,5 +239,76 @@ namespace VideoProcessorTest
 			Assert::AreEqual<uint64_t>(0, MagewellCaptureDevice::MissedFramesBetween(0, 2000LL * period, period));
 		}
 #endif
+
+		// W5-1c / P-07 (Owner Ruling #2, 2026-11-24): g_magewellRecoverFaults static-initializes to false so Original pathway
+		// never recovers internally before settings apply, while VP-V enables it via SetRecoverFaults(true).
+		TEST_METHOD(MagewellRecoverFaultsDefaultsFalseOnOriginalAndTogglesCleanlyOnVpv)
+		{
+			static std::mutex s_logMutex;
+			static std::vector<std::string> s_logs;
+			auto sink = [](const char* msg) {
+				std::lock_guard<std::mutex> lk(s_logMutex);
+				s_logs.emplace_back(msg ? msg : "");
+			};
+			struct RestoreGuard
+			{
+				bool initial;
+				RestoreGuard() : initial(MagewellBackend::RecoverFaults()) {}
+				~RestoreGuard()
+				{
+					DebugLog::SetExternalSink(nullptr);
+					MagewellBackend::SetRecoverFaults(initial);
+				}
+			} restore;
+
+			// 1. P-07 static initialization contract: process-startup default MUST be false (Original == Bill).
+			Assert::IsFalse(restore.initial, L"P-07: g_magewellRecoverFaults must static-initialize to false");
+			Assert::IsFalse(MagewellBackend::RecoverFaults());
+#ifndef VP_NO_MAGEWELL
+			Assert::IsFalse(MagewellCaptureDevice::RecoverFaults(), L"MagewellCaptureDevice::RecoverFaults shares g_magewellRecoverFaults");
+#endif
+
+			{
+				std::lock_guard<std::mutex> lk(s_logMutex);
+				s_logs.clear();
+			}
+			DebugLog::SetExternalSink(sink);
+
+			// 2. Idempotent false -> false on Original emits zero log churn.
+			MagewellBackend::SetRecoverFaults(false);
+			{
+				std::lock_guard<std::mutex> lk(s_logMutex);
+				Assert::IsTrue(s_logs.empty(), L"Idempotent SetRecoverFaults(false) must not emit duplicate log lines");
+			}
+
+			// 3. Same-API opposing control (VP-V pathway applies magewell_recover_faults = true): flips true & logs once.
+			MagewellBackend::SetRecoverFaults(true);
+			Assert::IsTrue(MagewellBackend::RecoverFaults());
+#ifndef VP_NO_MAGEWELL
+			Assert::IsTrue(MagewellCaptureDevice::RecoverFaults());
+#endif
+			MagewellBackend::SetRecoverFaults(true);
+			{
+				std::lock_guard<std::mutex> lk(s_logMutex);
+				Assert::AreEqual<size_t>(1, s_logs.size(), L"Transition false -> true logs once and suppresses repeat true");
+				Assert::IsTrue(s_logs[0].find("restart the device internally") != std::string::npos);
+			}
+
+			// 4. Switch back VP-V -> Original: flips false & logs manual-restart policy once.
+#ifndef VP_NO_MAGEWELL
+			MagewellCaptureDevice::SetRecoverFaults(false);
+#else
+			MagewellBackend::SetRecoverFaults(false);
+#endif
+			Assert::IsFalse(MagewellBackend::RecoverFaults());
+#ifndef VP_NO_MAGEWELL
+			Assert::IsFalse(MagewellCaptureDevice::RecoverFaults());
+#endif
+			{
+				std::lock_guard<std::mutex> lk(s_logMutex);
+				Assert::AreEqual<size_t>(2, s_logs.size());
+				Assert::IsTrue(s_logs[1].find("end capture (restart required)") != std::string::npos);
+			}
+		}
 	};
 }

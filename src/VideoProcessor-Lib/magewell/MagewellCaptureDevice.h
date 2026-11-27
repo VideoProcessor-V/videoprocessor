@@ -167,33 +167,14 @@ public:
 	ULONG AddRef() override;
 	ULONG Release() override;
 
-	// audit 2026-10-16: frames the card produced but VP never captured between
-	// two delivered frames, from their start timestamps (100ns) and the frame
-	// period. MWCAP_VIDEO_FRAME_ID_NEWEST_BUFFERED silently skips frames when
-	// the thread falls behind, so this is the only place drops are visible.
-	// A repeated/older timestamp counts 0; a gap above maxGapFrames periods is
-	// treated as a stream discontinuity (0), not as missed frames.
 	static uint64_t MissedFramesBetween(int64_t previousStart100ns,
 		int64_t currentStart100ns, uint32_t framePeriod100ns,
 		uint64_t maxGapFrames = 1000);
-
-	// Bug hunt 2026-10-17: restart delay after recoverable capture fault
-	// number consecutiveFaults (1-based): 250 ms doubling, capped at 30 s.
 	static uint32_t RecoverableFaultBackoffMs(uint32_t consecutiveFaults);
-	// Post-merge audit 2026-10-17: whether the capture loop waits out the
-	// recoverable-fault back-off now. A real signal-change notification (not the
-	// synthetic 250 ms poll) is never held off: the source changed, so the
-	// restart is tried at once.
 	static bool RecoverableHoldOff(bool haveState, uint32_t consecutiveFaults, bool realSignalChange,
 		std::chrono::steady_clock::time_point now, std::chrono::steady_clock::time_point retryAfter);
-	// magewell_recover_faults (restore switch, default on); see MagewellBackend.h.
 	static void SetRecoverFaults(bool on);
 	static bool RecoverFaults();
-
-	// audit 2026-10-16: CTA-861.3 numbers display primaries 0..2 without
-	// naming them (ST 2086 commonly sends G,B,R). Assign by chromaticity:
-	// largest x is red, largest y of the remaining two is green, the last is
-	// blue. Outputs the source index of each primary.
 	static void OrderPrimariesByChromaticity(const double x[3], const double y[3],
 		int& redIndex, int& greenIndex, int& blueIndex);
 
@@ -238,9 +219,25 @@ private:
 
 	// Parses the HDMI HDR InfoFrame into VP's HDR metadata.
 	bool ReadHdrInfoFrame(HCHANNEL channel, SignalDescription& signal) const;
-	// newlldv: the AVI InfoFrame's BT.2020 flag for RGB input, which the SDK
-	// status reports without colorimetry.
+	void ClearInfoFrameLogCache() const;
+	void LogHdrInfoFrameIfChanged(int eotf, int redIndex, int greenIndex, int blueIndex, const HDRData& hdrData) const;
 	bool ReadAviBt2020(HCHANNEL channel, const SignalDescription& signal) const;
+	ColorSpace ResolveYuv601ColorSpace(HCHANNEL channel, const SignalDescription& signal) const;
+	static bool TryChooseLimitedRgb8AsRgb10(const SignalDescription& signal,
+		const std::vector<DWORD>& supportedFormats, DWORD& fourcc, VideoFrameEncoding& encoding);
+	struct RecoverableFaultTracker {
+		enum class BudgetGrowAction { Rethrow, DropFrame, TriggerFault };
+		bool validPending = false, budgetDropLogged = false, budgetStarving = false;
+		unsigned int droppedForBudget = 0, recoverableFaults = 0;
+		int lastSignalLock = -1;
+		std::chrono::steady_clock::time_point lastBudgetDropLog{}, budgetStarvingSince{}, recoverableRetryAfter{};
+		bool ShouldHoldOff(bool haveState, bool realSignalChange) const;
+		void OnSignalLockRead(bool locked);
+		void RecordFault(const char* reason, uint32_t backoffOverrideMs);
+		bool ConsumeBudgetStarvation();
+		BudgetGrowAction OnBudgetGrowException(const char* what, size_t poolSize);
+		void MarkRecovered();
+	};
 
 	// Chooses only formats the card reports as supported. RGB8 uses ARGB or BGRA,
 	// RGB10 is repacked into R10l. P210 is delivered natively to compatible
@@ -315,18 +312,14 @@ private:
 	std::atomic<double> m_hardwareLatencyMs{ 0 };
 	std::atomic<uint64_t> m_capturedVideoFrameCount{ 0 };
 	std::atomic<uint64_t> m_missedVideoFrameCount{ 0 };
-	// Bug hunt 2026-10-17: last HDR InfoFrame logged; logged again only on change.
 	mutable std::mutex m_hdrInfoFrameLogMutex;
-	mutable std::string m_lastHdrInfoFrameLog;
-	mutable std::string m_lastAviInfoFrameLog;
+	mutable std::string m_lastHdrInfoFrameLog, m_lastAviInfoFrameLog;
     mutable std::mutex m_deliveryStatsMutex;
     CaptureDeliveryStats m_deliveryStats;
 	// Shared with every buffer so renderer-held frames remain charged after a
 	// format change or Stop. This cap applies only to Magewell capture memory.
 	std::shared_ptr<MagewellCaptureMemoryBudget> m_memoryBudget =
 		std::make_shared<MagewellCaptureMemoryBudget>(1024ULL * 1024 * 1024);
-	// Tests only (MagewellCaptureTestAccess): a fixed recoverable-fault back-off
-	// in place of RecoverableFaultBackoffMs; 0 = the real one.
 	uint32_t m_recoverableBackoffOverrideMs = 0;
 
 	std::atomic<CaptureDeviceState> m_state{

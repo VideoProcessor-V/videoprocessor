@@ -138,31 +138,44 @@ namespace QueryNoCacheTestsNs
 			Assert::IsTrue(sawQuery, L"no file uses Vpv::Query: the scan covers the wrong folders");
 		}
 
-		// F2 (source level; the CPU bridge test covers the behaviour): LibplaceboVideoRenderer::QueryExtension serves the
-		// bridge only, with no fallback to the extension registry, whose module iids must not reach the executable.
+		// F2 (source level; the CPU bridge test covers the behaviour): Vpv::Renderer::QueryExtension (relocated out of
+		// LibplaceboVideoRenderer.cpp in Stage B Y#1) serves the bridge only, with no fallback to the extension registry,
+		// whose module iids must not reach the executable.
 		TEST_METHOD(RendererQueryExtensionServesOnlyTheBridge)
 		{
-			const std::string text = SettingsTestSupport::ReadFile(Native("src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"));
-			const size_t at = text.find("LibplaceboVideoRenderer::QueryExtension(const char* iid)");
-			Assert::IsTrue(at != std::string::npos, L"QueryExtension definition not found");
-			const size_t end = text.find("InvokeModuleCommand", at);   // the next definition
-			Assert::IsTrue(end != std::string::npos && end - at < 600);
+			const std::string text = SettingsTestSupport::ReadFile(Native("src/VP-V/modules/control/renderer/VpvRenderer.cpp"));
+			const size_t at = text.find("void* Renderer::QueryExtension(const char* iid)");
+			Assert::IsTrue(at != std::string::npos, L"Renderer::QueryExtension definition not found in VpvRenderer.cpp");
+			const size_t end = text.find("IVideoRenderer* CreateRenderer(", at);   // the next definition
+			Assert::IsTrue(end != std::string::npos && end - at < 400);
 			const std::string body = text.substr(at, end - at);
 			Assert::IsTrue(body.find("m_abiBridge") != std::string::npos);
 			Assert::IsTrue(body.find("RendererExtension::") == std::string::npos,
 				L"QueryExtension must not fall back to RendererExtension::Query (module iids would reach the host)");
+			const std::string lvr = SettingsTestSupport::ReadFile(Native("src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"));
+			Assert::IsTrue(lvr.find("::QueryExtension(") == std::string::npos,
+				L"Bill's LibplaceboVideoRenderer.cpp must no longer carry a QueryExtension definition");
 		}
 
-		// F1 (source level): the factory checks the attach gate before it builds or touches anything.
+		// F1 (source level): LibplaceboPluginExports.cpp delegates to Vpv::CreateRenderer (Stage B Y#1), which checks the
+		// attach gate before it logs, sets config path, checks callback, or constructs Vpv::Renderer.
 		TEST_METHOD(FactoryChecksTheAttachGateBeforeBuildingARenderer)
 		{
-			const std::string text = SettingsTestSupport::ReadFile(Native("src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp"));
-			const size_t gate = text.find("Vpv::AttachedForCreate()");
-			const size_t build = text.find("new LibplaceboVideoRenderer");
-			Assert::IsTrue(gate != std::string::npos && build != std::string::npos);
-			Assert::IsTrue(gate < build, L"the attach gate must come before the renderer is constructed");
-			const size_t callbackCheck = text.find("if (!callback)");
-			Assert::IsTrue(callbackCheck != std::string::npos && gate < callbackCheck);
+			const std::string exports = SettingsTestSupport::ReadFile(Native("src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp"));
+			Assert::IsTrue(exports.find("return Vpv::CreateRenderer(") != std::string::npos, L"exports delegates to Vpv::CreateRenderer");
+			Assert::IsTrue(exports.find("new LibplaceboVideoRenderer") == std::string::npos &&
+				exports.find("new Vpv::Renderer") == std::string::npos && exports.find("new Renderer(") == std::string::npos,
+				L"LibplaceboPluginExports.cpp must not bypass Vpv::CreateRenderer");
+
+			const std::string factory = SettingsTestSupport::ReadFile(Native("src/VP-V/modules/control/renderer/VpvRenderer.cpp"));
+			const size_t fn = factory.find("IVideoRenderer* CreateRenderer(");
+			Assert::IsTrue(fn != std::string::npos, L"CreateRenderer definition found");
+			const size_t gate = factory.find("AttachedForCreate()", fn);
+			const size_t callbackCheck = factory.find("if (!callback)", fn);
+			const size_t build = factory.find("new Renderer(", fn);
+			Assert::IsTrue(gate != std::string::npos && callbackCheck != std::string::npos && build != std::string::npos);
+			Assert::IsTrue(gate < callbackCheck && callbackCheck < build,
+				L"the attach gate must come before callback validation and before Vpv::Renderer construction");
 		}
 
 		TEST_METHOD(ScannerFlagsEveryWayToKeepAResult)
