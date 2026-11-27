@@ -26,7 +26,7 @@
 #include <VP-V/modules/colour/display_mapping/DmCurve.h>
 #include <VP-V/modules/colour/display_mapping/DmContainer.h>
 #include <VP-V/modules/colour/display_mapping/DmPreDeband.h>
-#include <VP-V/modules/colour/appearance/AppearanceStage.h>
+#include <VP-V/modules/colour/appearance/Cam16LutCache.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/colour/display_mapping/DvTrimSelection.h>
 #include <VP-V/modules/input/signal/DvCompareCapture.h>
@@ -153,7 +153,7 @@ public:
 	}
 
 	// The hooks go with the device.
-	void ReleaseHooks() { m_trimsHook.Clear(); m_trimsConfigured = false; m_dmPreHook.Clear(); m_dmPreConfigured = false; m_appearanceHook.Clear(); m_appearanceConfigured = false; m_trimsShaderMissing = false; }
+	void ReleaseHooks() { m_trimsHook.Clear(); m_trimsConfigured = false; m_dmPreHook.Clear(); m_dmPreConfigured = false; m_appearanceHook.Clear(); m_appearanceConfigured = false; m_appearanceLut.Release(); m_trimsShaderMissing = false; }
 
 	// Called right after ConfigureRenderParams replaces colorMapParams with a fresh configured projection.
 	void ResetParameterSwitches() { m_toneSwitch.Reset(); m_mapSwitch.Reset(); }
@@ -217,11 +217,13 @@ public:
 		return m_appearanceShown;
 	}
 	const AppearanceStage::Decision& AppearanceDecision() const { return m_appearanceDecision; }
+	Cam16LutCache::Cache& AppearanceLut() { return m_appearanceLut; }
+	const Cam16LutCache::Cache& AppearanceLut() const { return m_appearanceLut; }
 	// CF1-FIN SHOULD A: this frame's DV picture wants VP's display mapping (trims or the Dolby-style curve) after the LUT.
 	bool DisplayMappingWantsLutAfter() const { return m_dmWantsLutAfter; }
 	// displayedCuts: the intent interpreter's running count of displayed cuts (a change = the room change may land now).
 	const AppearanceStage::Decision& PrepareAppearance(AppearanceStage::Inputs in, const CustomHookChain::TemplateValues& hookTemplates,
-		uint64_t displayedCuts)
+		uint64_t displayedCuts, pl_gpu gpu = nullptr)
 	{
 		in.atCut = displayedCuts != m_cutsSeen;
 		m_cutsSeen = displayedCuts;
@@ -230,6 +232,7 @@ public:
 		{
 			if (!m_appearanceConfigured) { ConfiguredShaderRule rule; rule.name = "vp_cam16_appearance"; rule.filename = "vp_cam16_appearance.glsl"; m_appearanceHook.Configure({ rule }); m_appearanceConfigured = true; }
 			m_appearanceHook.Ensure(hookTemplates);
+			if (gpu) m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters);
 		}
 		m_appearanceWanted = in.on;
 		return m_appearanceDecision;
@@ -529,6 +532,7 @@ private:
 	DmPreDeband::Decision m_dmPreDecision;
 	std::string m_dmPreStatus = "DV deband: off (setting off)", m_dmPreLogged;
 	bool m_dmPreConfigured = false;
+	Cam16LutCache::Cache m_appearanceLut;    // W4-6.6: declared before m_appearanceHook so hooks release before LUT textures
 	CustomHookChain::Chain m_appearanceHook; // CAM-3: the CAM16 appearance pass
 	RoomLight::Smoother m_roomSmoother;      // CAM-3: the appearance path's own minutes-scale room adaptation
 	AppearanceStage::Decision m_appearanceDecision;

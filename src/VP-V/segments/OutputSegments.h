@@ -16,6 +16,7 @@
 #include <vector>
 
 namespace CustomHookChain { class Chain; }
+namespace Cam16LutCache { class Cache; }
 namespace LedDrive { class MeasurementHook; }
 namespace CalibrationLutStage { class Hook; }
 namespace OutputEncodingRepair { class Hook; }
@@ -75,6 +76,7 @@ namespace OutputSegments
 		bool appearance = false;
 		ParameterList appearanceParams;
 		CustomHookChain::Chain* appearanceChain = nullptr;
+		Cam16LutCache::Cache* appearanceLut = nullptr;
 		bool ledMeasure = false;        // led && pipelineSlots.Runs(DriveLedMeasure)
 		bool ledBlock = false;          // led || boost != 1 || shadow lift > 0 (the compensation block)
 		bool ledCompensation = false;   // pipelineSlots.Runs(DriveLedCompensation)
