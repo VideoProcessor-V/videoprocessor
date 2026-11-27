@@ -129,5 +129,93 @@ namespace CodingEvidence
 	// SourceResolutionMonitor::kLatencyFrames (derived from the monitor's job-queue depth, not a fixed number). A frame older than
 	// the window is released and read as visible unavailability (FrameReleased).
 	VpSkeleton::OwnerFill MakeOwnerFill(Hub& hub, uint8_t keepFrames);
+
+	// ---- G4 / P-09 fused GPU P11+P16 coding evidence (zero libplacebo headers here; opaque handles) ----
+	// Grid reconciliation (Products.h:1329 shift 3 / 8 B vs QualityPatternRecord.h:85-89 cellEdge 16 / 2x4ch):
+	//   - AddTerm(kCodingEvidence, 3, 8) = 8 B / 64 px = 0.125 B/px.
+	//   - Fused inside RegionStatsKernel::Step using strictly 2 extra UAVs (u6 = re_p16_block, u7 = re_p16_period, rgba32f = 32 B/cell,
+	//     hitting D3D11 FL 11.0 cs_5_0's 8-UAV hardware ceiling alongside P11's u0..u5).
+	//   - One texel per RegionStatsKernel block B = RegionEvidence::BlockSizeFor(height) in {8, 16, 32, 64} (zero write race at any size):
+	//     at 1080p (B = 16 = QualityPattern::kBlockGridCellEdge) 32 B / 256 px == 0.125 B/px exact match; at 4K (B = 32) 0.03125 B/px.
+	struct BitDepthLaw
+	{
+		int sourceBits = 10;
+		int codeMax = 1023;
+		int axisScale = 1;
+		int minBandStep = 2;
+		int maxBandStep = 8;
+		float scaleFromQ6 = 1.0f;
+	};
+	// Single shared bit-depth law (G8 canonical sourceBits: 8 / 10 / 12; never assumes 10-bit).
+	BitDepthLaw BitDepthConfig(int sourceBits);
+
+	// Opaque handle pair published by RegionStatsKernel::Step for (host, seq) on its single fused P11+P16 compute pass.
+	// u6 (`blockTex`):  rgba32f (sum_all, sum_b16, bandEdges*256 + flatBlocks, hash24)
+	// u7 (`periodTex`): rgba32f (sum_b8, sum_b12, sum_b24, sum_b48)
+	struct GpuBlockOutput
+	{
+		void* blockTex = nullptr;
+		void* periodTex = nullptr;
+		uint64_t seq = 0;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		uint32_t gridW = 0;
+		uint32_t gridH = 0;
+		int blockSize = 16;
+		int sourceBits = 10;
+		int rectLeft = 0;
+		int rectTop = 0;
+		int rectRight = 0;
+		int rectBottom = 0;
+		std::shared_ptr<void> keepAlive;
+	};
+
+	// Deterministic frame summary reduced from the fused GPU P16 block grids (u6, u7).
+	struct GpuFrameSummary
+	{
+		double blockiness8 = 1.0;
+		double blockiness12 = 1.0;
+		double blockiness16 = 1.0;
+		double blockiness24 = 1.0;
+		double blockiness48 = 1.0;
+		double blockiness = 1.0;        // max(blockiness8, blockiness16), matching MeasureTile::blockiness
+		double dominantPeriod = 0.0;    // argmax period in {8, 12, 16, 24, 48}, 0 when unblocked
+		int bandEdges = 0;              // 8x8 two-level band-edge blocks matching MeasureTile::bandEdges
+		int flatBlocks = 0;             // 8x8 flat blocks matching MeasureTile::flatBlocks
+		int totalSubBlocks = 0;
+		uint32_t frameHash32 = 0;       // deterministic FNV-1a 32-bit reduction of block hash24 values (O(1) copy-flag check)
+
+		static bool ExactCopyOf(uint32_t a, uint32_t b);
+	};
+
+	// Deterministic row-major CPU reduction of the fused P16 u6/u7 rgba32f textures.
+	GpuFrameSummary ReduceGpuBlocks(const float* blockRgba32f, const float* periodRgba32f,
+		int gridW, int gridH, int width, int height, int blockSize,
+		int rectLeft, int rectTop, int rectRight, int rectBottom, int sourceBits);
+
+	// Deterministic CPU reference mirror of the fused GPU P16 block outputs (MSB-aligned R16 luma values, Q6 lane scale).
+	void ComputeGpuBlockReference(const uint16_t* lumaMsbAligned, int stride, int width, int height, int blockSize,
+		int rectLeft, int rectTop, int rectRight, int rectBottom, int sourceBits,
+		std::vector<float>& outBlockRgba32f, std::vector<float>& outPeriodRgba32f);
+
+	// Process-wide registry linking RegionStatsKernel::Step's fused P16 publication to (kCodingEvidence, AcquireForm::Gpu).
+	class GpuRegistry
+	{
+	public:
+		static GpuRegistry& Instance();
+		void Publish(const void* host, const GpuBlockOutput& output);
+		bool Find(const void* host, uint64_t seq, GpuBlockOutput* out) const;
+		void ClearHost(const void* host);
+	private:
+		mutable std::mutex mutex_;
+		std::map<const void*, std::vector<GpuBlockOutput>> hosts_;
+	};
+
+	// Extracts the published GpuBlockOutput from a (kCodingEvidence, AcquireForm::Gpu) AcquireResult (null otherwise).
+	const GpuBlockOutput* GpuOutputOf(const VpSkeleton::AcquireResult& r);
+
+	// The owner fill of (kCodingEvidence, Gpu): cross-publishes with kP11RegionBlockStats so GPU pass count == 1
+	// regardless of whether P11 or P16 is acquired first (P-09). Zero extra VRAM (textures owned by RegionStatsKernel).
+	VpSkeleton::OwnerFill MakeGpuOwnerFill();
 }
 }

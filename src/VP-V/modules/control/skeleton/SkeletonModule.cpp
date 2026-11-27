@@ -1050,7 +1050,9 @@ namespace Vpv
 				VpLaneProducts::GrainSplitKernel* grain = new VpLaneProducts::GrainSplitKernel(storage);
 				st.dispatcherCompact = grain->Granted() == GrainSplit::Storage::Compact;
 				d->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(grain));
-				d->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new VpLaneProducts::RegionStatsKernel()));
+				VpLaneProducts::RegionStatsKernel* region = new VpLaneProducts::RegionStatsKernel();
+				region->BindHost(st.host);
+				d->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(region));
 				d->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new VpLaneProducts::LightLevelKernel()));
 				st.dispatcher = std::move(d);
 				st.dispatcherGpu = st.gpu;
@@ -1157,6 +1159,9 @@ namespace Vpv
 			RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, VpUnit::CodingEvidence::kUnitPath,
 				VpUnit::CodingEvidence::MakeOwnerFill(VpUnit::CodingEvidence::Hub::Instance(),
 					static_cast<uint8_t>(SourceResolutionMonitor::Monitor::kLatencyFrames)));
+			// G4 / P-09: fused GPU P11+P16 coding-evidence owner fill (cross-publishes with P11, 1 GPU pass in either Acquire order).
+			RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Gpu, VpUnit::CodingEvidence::kUnitPath,
+				VpUnit::CodingEvidence::MakeGpuOwnerFill());
 			SceneSeamUsers().fetch_add(1, std::memory_order_acq_rel);
 			MotionValidity::State::ConfirmedCutReader().store(&ConfirmedCutAt, std::memory_order_release);
 			MotionValidity::State::ConfirmedCutHostReader().store(&ConfirmedCutAtHost, std::memory_order_release);
@@ -1294,6 +1299,7 @@ namespace Vpv
 			// First, before any member goes: returns only when no provider call into this module is running; a newer module's provider stays.
 			VpUnit::CodingEvidence::Hub::Instance().ClearMemoProvider(codingProviderToken_);
 			UnregisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, VpUnit::CodingEvidence::kUnitPath);
+			UnregisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Gpu, VpUnit::CodingEvidence::kUnitPath);
 			if (SceneSeamUsers().fetch_sub(1, std::memory_order_acq_rel) == 1)
 			{
 				MotionValidity::State::ConfirmedCutFn ours = &ConfirmedCutAt;

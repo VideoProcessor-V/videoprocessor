@@ -178,7 +178,6 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 			{
 				std::shared_ptr<Vpv::Capture::PayloadExtension> capture;
 				auto raw = makeRaw(capture);
-				raw->extension = std::move(capture);
 				if (rgbRaw)
 				{
 					raw->contract.sampleRange = GpuRgbUnpack::FullRange(state->videoFrameEncoding) ?
@@ -188,6 +187,8 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 				}
 				else
 					raw->contract = GpuCaptureUnpack::Contract(state->videoFrameEncoding);
+				capture->rawFullRange = raw->contract.sampleRange == VideoFrameSampleRange::FULL;
+				raw->extension = std::move(capture);
 				converted = raw;
 			}
 			else if (vpDvCpu)   // OQ1(a): VP-V DV reader CPU unpack (Original took Bill's formatter above)
@@ -208,6 +209,7 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 					auto raw = makeRaw(capture);
 					capture->dvTunnelRaw = true;
 					capture->dvTunnelHighAligned = out.highAligned;
+					capture->rawFullRange = out.contract.sampleRange == VideoFrameSampleRange::FULL;
 					raw->extension = std::move(capture);
 					converted = raw;
 				}

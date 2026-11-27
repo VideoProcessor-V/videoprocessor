@@ -50,7 +50,8 @@ namespace Vpv
 	{
 		namespace RE = RendererExtension;
 
-		// One frame's planes on the render device. `tex[i]` are the host's / uploader's textures (not owned).
+		// One frame's planes on the render device. `tex[i]` are the host's / uploader's textures (not owned) in Case (i),
+		// or the memo-owned R16 unorm16 unpacked plane in Case (ii). `sourceBits` carries canonical source bit depth (G8).
 		struct SourcePlaneSet
 		{
 			uint64_t seq = 0;
@@ -60,10 +61,17 @@ namespace Vpv
 			std::array<int, 4> components{ { 0, 0, 0, 0 } };
 			pl_color_repr repr{};
 			pl_rect2df crop{ 0.0f, 0.0f, 0.0f, 0.0f };   // active picture rect in luma-plane pixels (empty = full plane)
+			int sourceBits = 0;       // G8: canonical source bit depth (repr.bits / SourceUnpack::SourceBits; never output link bits)
 			bool rgb = false;         // repr.sys == RGB: no luma plane
 			bool fullRange = false;   // repr.levels == FULL
 			const char* origin = "";  // "render frame" (Entrance image) or the offering unit
 		};
+
+		// Out-of-line P13 owner-fill body (implemented in CaptureExtension.cpp so SourcePlanes.h never pulls D3D11 /
+		// EarlyUpload / SourceUnpackGpu headers and keeps Bill TU <= baseline).
+		bool FillSourcePlane(const void* host, uint64_t seq, uint64_t epoch, const VpSkeleton::VariantKey& variant,
+			VpSkeleton::OwnerGpuContext* gpuCtx, const void* factsTag, const void* stageFactsTag,
+			VpSkeleton::OwnerFillOutput& out);
 
 		// One stage picture on the render device (S1). `tex` is the offering stage's texture (not owned): one RGB(A) picture, so a
 		// single plane. The colour facts are the ones the offering stage measures in (X5: the hooked colour space and the source's
@@ -160,14 +168,19 @@ namespace Vpv
 			{
 				if (!host || set.planes <= 0 || set.tex[0] == nullptr)
 					return false;
+				SourcePlaneSet normalized = set;
+				if (normalized.sourceBits <= 0)
+					normalized.sourceBits = normalized.repr.bits.color_depth > 0
+						? normalized.repr.bits.color_depth
+						: normalized.repr.bits.sample_depth;
 				const std::shared_ptr<HostOffers> h = HostOf(host);
 				if (!h)
 					return false;
 				std::lock_guard<std::mutex> lock(h->m);
 				for (std::shared_ptr<const SourcePlaneSet>& e : h->offers)
-					if (e && e->seq == set.seq && e->generation == set.generation)
+					if (e && e->seq == normalized.seq && e->generation == normalized.generation)
 					{
-						e = std::make_shared<const SourcePlaneSet>(set);
+						e = std::make_shared<const SourcePlaneSet>(normalized);
 						++h->offered;
 						return true;
 					}
@@ -176,7 +189,7 @@ namespace Vpv
 					++h->refused;
 					return false;
 				}
-				h->offers.push_back(std::make_shared<const SourcePlaneSet>(set));
+				h->offers.push_back(std::make_shared<const SourcePlaneSet>(normalized));
 				++h->offered;
 				return true;
 			}
@@ -194,6 +207,7 @@ namespace Vpv
 				}
 				s.repr = image.repr;
 				s.crop = image.crop;
+				s.sourceBits = image.repr.bits.color_depth > 0 ? image.repr.bits.color_depth : image.repr.bits.sample_depth;
 				s.rgb = image.repr.sys == PL_COLOR_SYSTEM_RGB;
 				s.fullRange = image.repr.levels == PL_COLOR_LEVELS_FULL;
 				s.origin = "render frame";
@@ -229,54 +243,23 @@ namespace Vpv
 			{
 				return r.Ok() && r.gpu.textureSet == FactsTag() ? static_cast<const SourcePlaneSet*>(r.gpu.keepAlive.get()) : nullptr;
 			}
+			// G8: canonical source bit depth carried by a P13 Acquire result (0 when unavailable or unspecified).
+			static int SourceBitsOf(const VpSkeleton::AcquireResult& r);
 
-			// THE P13 owner fill (GPU form, view, frame-scoped, render thread; the plane of a source frame, or a stage picture).
+			// THE P13 owner fill (GPU form, hybrid view-or-owned, render thread):
+			//   Case (i):  offered render-frame planes or stage picture -> Scope::Frame, 0 bytes (MEMO-T9 intact).
+			//   Case (ii): queued frame in SourceRing (PeekAttached + SourceUnpackGpu) -> Scope::Window, memo-owned R16 (SA10).
 			static VpSkeleton::OwnerFill MakeOwnerFill()
 			{
 				VpSkeleton::OwnerFill f;
 				f.variantAxes = kAxes;
-				f.view = true;
+				f.view = false;
+				f.hybridViewOrOwned = true;
 				f.frameScoped = true;
 				f.renderThreadOnly = true;
-				f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
-					if (req.variant.stage != 0)
-						return FillStage(req, out);
-					if (req.variant.width != 0 || req.variant.height != 0 || req.variant.param1 != 0)
-					{
-						out.declineReason = "p13: size / ordinal only with a stage";
-						return false;
-					}
-					const std::shared_ptr<const SourcePlaneSet> set = Find(req.host, req.seq);
-					if (!set)
-					{
-						out.declineReason = "p13: seq not offered this frame";
-						return false;
-					}
-					const int plane = req.variant.plane == 0 ? 0 : int(req.variant.plane) - 1;
-					if (plane == 0 && set->rgb)
-					{
-						out.declineReason = "p13: RGB source has no luma plane";
-						return false;
-					}
-					if (plane < 0 || plane >= set->planes)
-					{
-						out.declineReason = "p13: plane absent";
-						return false;
-					}
-					const pl_tex tex = set->tex[size_t(plane)];
-					if (tex == nullptr)
-					{
-						out.declineReason = "p13: no texture";
-						return false;
-					}
-					out.gpu.resource = const_cast<void*>(static_cast<const void*>(tex));
-					out.gpu.textureSet = FactsTag();
-					out.gpu.index = plane;
-					out.gpu.width = uint32_t(tex->params.w);
-					out.gpu.height = uint32_t(tex->params.h);
-					out.gpu.bytes = 0;   // a view: nothing allocated
-					out.gpu.keepAlive = std::const_pointer_cast<void>(std::static_pointer_cast<const void>(set));
-					return true;
+				f.jobClass = VpSkeleton::JobClass::Unpack;
+				f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
+					return FillSourcePlane(req.host, req.seq, memo.Epoch(), req.variant, req.gpu, FactsTag(), StageFactsTag(), out);
 				};
 				return f;
 			}
@@ -336,31 +319,6 @@ namespace Vpv
 			{
 				return e.seq == seq && e.stage == stage && e.ordinal == ordinal && e.tex != nullptr
 					&& uint32_t(e.tex->params.w) == width && uint32_t(e.tex->params.h) == height;
-			}
-			// The stage-picture branch of the owner fill: the key's size must be the offered texture's (a half-size picture is a
-			// different offer); one plane only.
-			static bool FillStage(const VpSkeleton::OwnerFillRequest& req, VpSkeleton::OwnerFillOutput& out)
-			{
-				if (req.variant.plane > 1)
-				{
-					out.declineReason = "p13: stage picture has one plane";
-					return false;
-				}
-				const std::shared_ptr<const StagePicture> pic =
-					FindStage(req.host, req.seq, req.variant.stage, req.variant.width, req.variant.height, req.variant.param1);
-				if (!pic)
-				{
-					out.declineReason = "p13: stage not offered this frame";
-					return false;
-				}
-				out.gpu.resource = const_cast<void*>(static_cast<const void*>(pic->tex));
-				out.gpu.textureSet = StageFactsTag();
-				out.gpu.index = 0;
-				out.gpu.width = uint32_t(pic->tex->params.w);
-				out.gpu.height = uint32_t(pic->tex->params.h);
-				out.gpu.bytes = 0;   // a view: nothing allocated
-				out.gpu.keepAlive = std::const_pointer_cast<void>(std::static_pointer_cast<const void>(pic));
-				return true;
 			}
 			static const void* FactsTag()
 			{

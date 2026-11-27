@@ -1,7 +1,9 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Out-of-line non-template bodies of VpSkeleton::SlotSet (see ProductSlots.h).
+// Out-of-line non-template bodies of VpSkeleton::SlotSet, OwnerGpuContext::Allocate, and MakeMotionMatcherVramUser.
 #include <VP-V/core/ProductSlots.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/VramUsers.h>
 
 namespace VpSkeleton {
 
@@ -466,6 +468,58 @@ void SlotSet::Ack(LaneTicket& t)
             break;
     }
     t.valid = false;
+}
+
+bool OwnerGpuContext::Allocate(const TexShape& shape, GpuMemoHandle& out, std::string& why)
+{
+    out = GpuMemoHandle();
+    const uint64_t bytes = ShapeBytes(shape);
+    if (!open_) {
+        why = "the GPU context is used after its fill returned";
+    } else if (device_ == nullptr) {
+        why = "no skeleton GPU device";
+    } else if (bytes == 0) {
+        why = "an empty texture shape";
+    } else if (used_ + bytes > grant_) {
+        overGrant_ = true;
+        why = "a texture of " + std::to_string(bytes) + " bytes would pass the fill's reserve (" + std::to_string(used_) + " of "
+              + std::to_string(grant_) + " used; OwnerFill::reserveBytes)";
+    } else if (device_->CreateOwnerTexture(shape, out, why)) {
+        out.bytes = bytes;
+        used_ += bytes;
+        ++made_;
+        return true;
+    }
+    out = GpuMemoHandle();
+    ++refused_;
+    lastRefusal_ = why;
+    return false;
+}
+
+VramUser MakeMotionMatcherVramUser(Dims dims, int ringDepth)
+{
+    VramUser u;
+    u.id = kUserMotionMatcher;
+    u.name = VramUserName(kUserMotionMatcher);
+    u.tier = Tier::T1;
+    u.lossless = false;
+
+    const bool valid = dims.width > 0 && dims.height > 0 && ringDepth > 0;
+    const uint64_t depth = valid ? static_cast<uint64_t>(ringDepth) : 0u;
+    constexpr uint8_t kMatcherBlockShift = 4;   // 16x16 source blocks (Products.h P3, LaneAheadPolicy.h kExtraGridCellPx)
+    constexpr uint8_t kRefinedBlockShift = 3;   // 8x8 source blocks (Products.h kRefinedField AddTerm(rf, 3, 8))
+    constexpr uint64_t kBlockTexelBytes = 8u;   // 8 B/block (P3/P3b 4-ch motion+conf+flags; P3r vector+conf+flags)
+    const uint64_t p3SlotBytes = valid ? CellsAt(dims, kMatcherBlockShift) * kBlockTexelBytes : 0u;
+    const uint64_t p3bSlotBytes = valid ? CellsAt(dims, kMatcherBlockShift) * kBlockTexelBytes : 0u;
+    const uint64_t p3rSlotBytes = valid ? CellsAt(dims, kRefinedBlockShift) * kBlockTexelBytes : 0u;
+
+    u.levels.push_back(depth * (p3SlotBytes + p3bSlotBytes + p3rSlotBytes));
+    u.levels.push_back(p3SlotBytes);
+    u.levels.push_back(0u);
+    u.levelText.push_back(nullptr);
+    u.levelText.push_back("reduced to ring 1 (P3b/P3r and ahead ring shed)");
+    u.levelText.push_back("released (motion matcher GPU ring off)");
+    return u;
 }
 
 } // namespace VpSkeleton

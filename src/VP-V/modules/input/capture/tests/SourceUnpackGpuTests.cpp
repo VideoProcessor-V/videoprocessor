@@ -468,5 +468,143 @@ namespace VideoProcessorTest
 				}
 			}
 		}
+
+		// W5-4a (G5 / G8 / SA10): SourceUnpack::UnpackToTarget unpacks directly into a caller-owned R16 unorm storable
+		// texture across 8-bit Uyvy8, 10-bit Planar16 / V210, and 12-bit DvTunnel (limited + full-range) with bit-for-bit
+		// parity against SourceUnpackGpu::Unpack and zero target reallocation; negative controls verify non-storable,
+		// wrong-dimension, and full-range YUV targets fail closed with named Causes.
+		TEST_METHOD(UnpackToTargetWritesCallerOwnedR16AcrossBitDepthsAndRefusesInvalidTargets)
+		{
+			Harness h;
+			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
+			pl_dispatch dispatch = pl_dispatch_create(h.fixture.Log(), h.gpu);
+			Assert::IsNotNull(dispatch, L"caller pl_dispatch");
+			pl_fmt r16 = pl_find_fmt(h.gpu, PL_FMT_UNORM, 1, 16, 16,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+			pl_fmt rgba8 = pl_find_fmt(h.gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(r16);
+			Assert::IsNotNull(rgba8);
+
+			const int w = 96, hgt = 16;
+			pl_tex_params dstParams{};
+			dstParams.w = w;
+			dstParams.h = hgt;
+			dstParams.format = r16;
+			dstParams.sampleable = true;
+			dstParams.storable = true;
+			dstParams.host_readable = true;
+			pl_tex callerDst = pl_tex_create(h.gpu, &dstParams);
+			Assert::IsNotNull(callerDst);
+			const pl_tex originalDstPtr = callerDst;
+
+			struct DepthCase
+			{
+				SourceUnpack::Packing packing;
+				VideoFrameEncoding container;
+				int chromaSubY;
+				bool fullRange;
+				int expectedBits;
+			};
+			const DepthCase cases[] = {
+				{ SourceUnpack::Packing::Uyvy8, VideoFrameEncoding::UYVY, 1, false, 8 },
+				{ SourceUnpack::Packing::Planar16, VideoFrameEncoding::P010, 2, false, 10 },
+				{ SourceUnpack::Packing::V210, VideoFrameEncoding::V210, 1, false, 10 },
+				{ SourceUnpack::Packing::DvTunnel, VideoFrameEncoding::R210, 1, false, 12 },
+				{ SourceUnpack::Packing::DvTunnel, VideoFrameEncoding::R10l, 1, true, 12 }
+			};
+
+			for (const DepthCase& dc : cases)
+			{
+				Assert::AreEqual(dc.expectedBits, SourceUnpack::SourceBits(dc.packing), L"G8 canonical SourceBits per packing");
+				SourceUnpack::Request req;
+				req.packing = dc.packing;
+				req.width = w;
+				req.height = hgt;
+				req.rowBytes = SourceUnpack::MinRowBytes(dc.packing, w) + 8;
+				req.container = dc.container;
+				req.rgbBitAlignment = 1;
+				req.fullRange = dc.fullRange;
+				req.chromaSubsampleY = dc.chromaSubY;
+
+				std::vector<uint8_t> raw(req.rowBytes * hgt);
+				for (uint8_t& b : raw)
+					b = static_cast<uint8_t>(h.Next() >> 10);
+
+				pl_tex_params rp{};
+				rp.w = static_cast<int>(req.rowBytes / 4);
+				rp.h = hgt;
+				rp.format = rgba8;
+				rp.sampleable = true;
+				rp.host_writable = true;
+				pl_tex early = pl_tex_create(h.gpu, &rp);
+				Assert::IsNotNull(early);
+				pl_tex_transfer_params up{};
+				up.tex = early;
+				up.ptr = raw.data();
+				up.row_pitch = req.rowBytes;
+				Assert::IsTrue(pl_tex_upload(h.gpu, &up));
+
+				Assert::IsTrue(h.unpack->Unpack(req, nullptr, early, &h.plane));
+				const std::vector<uint16_t> refSamples = h.Download();
+
+				SourceUnpack::Cause cause = SourceUnpack::Cause::Count;
+				std::string err = "stale";
+				Assert::IsTrue(SourceUnpack::UnpackToTarget(h.gpu, dispatch, req, nullptr, early, callerDst, &cause, &err));
+				Assert::IsTrue(cause == SourceUnpack::Cause::None);
+				Assert::IsTrue(err.empty());
+				Assert::IsTrue(callerDst == originalDstPtr, L"caller-owned target texture handle untouched");
+
+				std::vector<uint16_t> gotSamples(static_cast<size_t>(w) * hgt, 0u);
+				pl_tex_transfer_params dl{};
+				dl.tex = callerDst;
+				dl.ptr = gotSamples.data();
+				Assert::IsTrue(pl_tex_download(h.gpu, &dl));
+				Assert::AreEqual(refSamples.size(), gotSamples.size());
+				Assert::AreEqual(0, std::memcmp(refSamples.data(), gotSamples.data(), gotSamples.size() * sizeof(uint16_t)),
+					L"UnpackToTarget matches SourceUnpackGpu::Unpack bit-for-bit");
+
+				pl_tex_destroy(h.gpu, &early);
+			}
+
+			// Negative controls on the exact same UnpackToTarget entry point:
+			SourceUnpack::Request validReq;
+			validReq.packing = SourceUnpack::Packing::Planar16;
+			validReq.width = w;
+			validReq.height = hgt;
+			validReq.rowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Planar16, w);
+			std::vector<uint8_t> rawBytes(validReq.rowBytes * hgt, 0x40u);
+
+			// (1) Non-storable target texture -> Cause::OutputCreateFailed.
+			pl_tex_params nonStorableParams = dstParams;
+			nonStorableParams.storable = false;
+			pl_tex nonStorableDst = pl_tex_create(h.gpu, &nonStorableParams);
+			Assert::IsNotNull(nonStorableDst);
+			SourceUnpack::Cause badCause = SourceUnpack::Cause::None;
+			std::string badErr;
+			Assert::IsFalse(SourceUnpack::UnpackToTarget(h.gpu, dispatch, validReq, rawBytes.data(), nullptr, nonStorableDst, &badCause, &badErr));
+			Assert::IsTrue(badCause == SourceUnpack::Cause::OutputCreateFailed, L"negative control: non-storable target refused");
+			Assert::IsFalse(badErr.empty());
+			pl_tex_destroy(h.gpu, &nonStorableDst);
+
+			// (2) Wrong-size target texture -> Cause::OutputCreateFailed.
+			pl_tex_params wrongSizeParams = dstParams;
+			wrongSizeParams.w = w - 2;
+			pl_tex wrongSizeDst = pl_tex_create(h.gpu, &wrongSizeParams);
+			Assert::IsNotNull(wrongSizeDst);
+			badCause = SourceUnpack::Cause::None;
+			Assert::IsFalse(SourceUnpack::UnpackToTarget(h.gpu, dispatch, validReq, rawBytes.data(), nullptr, wrongSizeDst, &badCause, &badErr));
+			Assert::IsTrue(badCause == SourceUnpack::Cause::OutputCreateFailed, L"negative control: mismatched target dimensions refused");
+			pl_tex_destroy(h.gpu, &wrongSizeDst);
+
+			// (3) Full-range YUV -> Cause::FullRangeYuv.
+			SourceUnpack::Request fullYuvReq = validReq;
+			fullYuvReq.fullRange = true;
+			badCause = SourceUnpack::Cause::None;
+			Assert::IsFalse(SourceUnpack::UnpackToTarget(h.gpu, dispatch, fullYuvReq, rawBytes.data(), nullptr, callerDst, &badCause, &badErr));
+			Assert::IsTrue(badCause == SourceUnpack::Cause::FullRangeYuv, L"negative control: full-range YUV refused");
+
+			pl_tex_destroy(h.gpu, &callerDst);
+			pl_dispatch_destroy(&dispatch);
+		}
 	};
 }

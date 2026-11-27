@@ -621,5 +621,99 @@ namespace VramGovernorTestsNs
 			// The ledger row exists for it (VramLedgerLines lists every grant).
 			Assert::IsNotNull(plan.Find(kUserBasicChroma));
 		}
+
+		// W5-4c (Row 31): MakeMotionMatcherVramUser derives 3 strictly monotonic stepped VRAM levels from Dims + block shifts
+		// {D*(P3 + P3b + P3r) > 1*P3 > 0}, scales strictly with resolution (1080p vs 4K), and steps down visibly in PlanVram.
+		TEST_METHOD(MotionMatcherVramUserDerivesMonotonicSteppedLevelsAndScalesWithDims)
+		{
+			const Dims hd{ 1920u, 1080u };
+			const Dims uhd{ 3840u, 2160u };
+			const int ringDepth = 6;
+			const VramUser uHd = MakeMotionMatcherVramUser(hd, ringDepth);
+			const VramUser uUhd = MakeMotionMatcherVramUser(uhd, ringDepth);
+
+			Assert::AreEqual(int(kUserMotionMatcher), int(uHd.id));
+			Assert::AreEqual(std::string("motion engine matcher"), std::string(uHd.name));
+			Assert::IsTrue(uHd.tier == Tier::T1);
+			Assert::IsFalse(uHd.lossless);
+			Assert::AreEqual(size_t(3), uHd.levels.size());
+			Assert::AreEqual(size_t(3), uHd.levelText.size());
+			Assert::IsNull(uHd.levelText[0]);
+			Assert::IsNotNull(uHd.levelText[1]);
+			Assert::IsNotNull(uHd.levelText[2]);
+
+			// Strict monotonicity: D*(P3 + P3b + P3r) > 1*P3 > 0 at both 1080p and 4K.
+			Assert::IsTrue(uHd.levels[0] > uHd.levels[1] && uHd.levels[1] > uHd.levels[2] && uHd.levels[2] == 0u,
+				L"1080p levels strictly decrease to 0");
+			Assert::IsTrue(uUhd.levels[0] > uUhd.levels[1] && uUhd.levels[1] > uUhd.levels[2] && uUhd.levels[2] == 0u,
+				L"4K levels strictly decrease to 0");
+			Assert::IsTrue(uUhd.levels[0] > uHd.levels[0] && uUhd.levels[1] > uHd.levels[1],
+				L"4K non-zero reserve levels strictly exceed 1080p");
+
+			// Exact derived byte accounting from CellsAt(dims, shift=4/3) * 8 B/block (zero magic constants).
+			const uint64_t hdP3 = CellsAt(hd, 4) * 8ull;     // ceil(1920/16)*ceil(1080/16)*8 = 120*68*8 = 65,280 B
+			const uint64_t hdP3r = CellsAt(hd, 3) * 8ull;    // ceil(1920/8)*ceil(1080/8)*8   = 240*135*8 = 259,200 B
+			Assert::AreEqual(uint64_t(ringDepth) * (hdP3 + hdP3 + hdP3r), uHd.levels[0]);
+			Assert::AreEqual(hdP3, uHd.levels[1]);
+			Assert::AreEqual(uint64_t(0), uHd.levels[2]);
+
+			const uint64_t uhdP3 = CellsAt(uhd, 4) * 8ull;   // 240*135*8 = 259,200 B
+			const uint64_t uhdP3r = CellsAt(uhd, 3) * 8ull;  // 480*270*8 = 1,036,800 B
+			Assert::AreEqual(uint64_t(ringDepth) * (uhdP3 + uhdP3 + uhdP3r), uUhd.levels[0]);
+			Assert::AreEqual(uhdP3, uUhd.levels[1]);
+			Assert::AreEqual(uint64_t(0), uUhd.levels[2]);
+
+			// Negative control: empty dims or non-positive ringDepth produces 0-byte levels.
+			const VramUser uEmpty = MakeMotionMatcherVramUser(Dims{ 0u, 1080u }, ringDepth);
+			Assert::AreEqual(uint64_t(0), uEmpty.levels[0]);
+			Assert::AreEqual(uint64_t(0), uEmpty.levels[1]);
+			Assert::AreEqual(uint64_t(0), uEmpty.levels[2]);
+
+			// PlanVram stepped shedding: level 0 (roomy) -> level 1 (ring 1) -> level 2 (released).
+			CardProfile card;
+			card.key.luid = 17;
+			card.vramUsageBytes = 0;
+
+			// (a) Roomy negative control: stays at level 0 with no notice lines.
+			card.vramBudgetBytes = 64 * kMB;
+			GovernorInput inRoomy;
+			inRoomy.card = card;
+			inRoomy.users.push_back(uUhd);
+			const GovernorPlan pRoomy = PlanVram(inRoomy);
+			Assert::AreEqual(size_t(0), pRoomy.Find(kUserMotionMatcher)->level);
+			Assert::AreEqual(uUhd.levels[0], pRoomy.Find(kUserMotionMatcher)->bytes);
+			Assert::IsFalse(pRoomy.Find(kUserMotionMatcher)->reduced);
+			Assert::IsTrue(pRoomy.lines.empty(), L"negative control: roomy budget sheds nothing");
+
+			// (b) Mid budget (headroom 0.80 -> 1 MiB * 0.80 = 838,860 B: < level 0 (9.33 MB), > level 1 (259.2 KB)): steps to level 1.
+			card.vramBudgetBytes = 1 * kMB;
+			GovernorInput inMid;
+			inMid.card = card;
+			inMid.users.push_back(uUhd);
+			const GovernorPlan pMid = PlanVram(inMid);
+			const UserGrant* gMid = pMid.Find(kUserMotionMatcher);
+			Assert::IsNotNull(gMid);
+			Assert::AreEqual(size_t(1), gMid->level);
+			Assert::AreEqual(uUhd.levels[1], gMid->bytes);
+			Assert::IsTrue(gMid->reduced && !gMid->shed);
+			Assert::AreEqual(size_t(1), pMid.lines.size());
+			Assert::IsTrue(pMid.lines[0].find("motion engine matcher") != std::string::npos
+				&& pMid.lines[0].find("reduced to ring 1") != std::string::npos, L"level 1 notice names reduced ring 1 mode");
+
+			// (c) Tight budget (128 KiB * 0.80 = 104,857 B < level 1 (259,200 B)): steps to level 2 (0 bytes, shed).
+			card.vramBudgetBytes = 128ull * 1024ull;
+			GovernorInput inTight;
+			inTight.card = card;
+			inTight.users.push_back(uUhd);
+			const GovernorPlan pTight = PlanVram(inTight);
+			const UserGrant* gTight = pTight.Find(kUserMotionMatcher);
+			Assert::IsNotNull(gTight);
+			Assert::AreEqual(size_t(2), gTight->level);
+			Assert::AreEqual(uint64_t(0), gTight->bytes);
+			Assert::IsTrue(gTight->shed);
+			Assert::AreEqual(size_t(1), pTight.lines.size());
+			Assert::IsTrue(pTight.lines[0].find("motion engine matcher") != std::string::npos
+				&& pTight.lines[0].find("released") != std::string::npos, L"level 2 notice names released mode");
+		}
 	};
 }
