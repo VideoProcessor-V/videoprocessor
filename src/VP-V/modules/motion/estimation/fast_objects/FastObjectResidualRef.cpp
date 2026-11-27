@@ -148,7 +148,7 @@ namespace FastObjects
 		// P_SKIP-immune MAD sigma estimator in-place on scratch vector (1:1 parity with GPU CSComputeMadAndClear).
 		// Filters strictly non-P_SKIP temporal diffs (|d| > quantFloor, where quantFloor = delta_code / sqrt(12))
 		// so codec skip-blocks (|d| == 0 on >50% of background pixels) cannot collapse sigma_diff to 0.
-		// If fewer than kMinMadNonZeroSamples (16) non-zero samples exist (truly flat noise-free synthetic frame),
+		// If fewer than max(kMinMadNonZeroSamples, n / 64) non-zero samples exist (truly flat noise-free frame),
 		// returns 0 and flags *outFellBack = true so caller falls back visibly to the quantization floor (Rule 4).
 		double EstimateDiffSigmaFromMad(
 			std::vector<float>& scratch,
@@ -312,6 +312,14 @@ namespace FastObjects
 			const size_t gn = static_cast<size_t>(guardGridW) * static_cast<size_t>(guardGridH);
 			largeObjectBlocks.reserve(gn);
 			nearLargeObjectBlocks.reserve(gn);
+			cachedGuardGrid.reserve(gn);
+			cachedGuardLabels.reserve(gn);
+			cachedGuardExcluded.reserve(gn);
+			cachedGuardWater.reserve(gn);
+			guardVisited.reserve(gn);
+			guardLargeObj.reserve(gn);
+			guardBfsQueue.reserve(64);
+			guardCompIndices.reserve(64);
 		}
 	}
 
@@ -392,6 +400,15 @@ namespace FastObjects
 		const bool hasChroma = cfg.enableChromaResidual &&
 			in.cbPrev != nullptr && in.cbCur != nullptr && in.cbNext != nullptr &&
 			in.crPrev != nullptr && in.crCur != nullptr && in.crNext != nullptr;
+		const int chromaW = (hasChroma && in.chromaWidth > 0) ? in.chromaWidth : w;
+		const int chromaH = (hasChroma && in.chromaHeight > 0) ? in.chromaHeight : h;
+		const bool subsampledChroma = hasChroma && (chromaW != w || chromaH != h);
+		const double cScaleX = subsampledChroma ? (scale * static_cast<double>(w) / static_cast<double>(chromaW)) : scale;
+		const double cScaleY = subsampledChroma ? (scale * static_cast<double>(h) / static_cast<double>(chromaH)) : scale;
+		const double invCScaleX = 1.0 / cScaleX;
+		const double invCScaleY = 1.0 / cScaleY;
+		const double maxValidCX = static_cast<double>(chromaW - 1);
+		const double maxValidCY = static_cast<double>(chromaH - 1);
 		out.chromaUsed = hasChroma;
 
 		BuildLargeObjectMasks(in, maxLargeObjAreaSrcPx2, ws);
@@ -502,30 +519,59 @@ namespace FastObjects
 
 				if (hasChroma)
 				{
-					const double curCb = static_cast<double>(in.cbCur[idx]);
-					const double prevCb = ApplyFadeNorm(BilinearSafe(in.cbPrev, w, h, hPrevX, hPrevY), in.fadePrev, in.fadeGainPrev, in.fadeOffsetPrev);
-					const double nextCb = ApplyFadeNorm(BilinearSafe(in.cbNext, w, h, hNextX, hNextY), in.fadeNext, in.fadeGainNext, in.fadeOffsetNext);
-					const double dmCb = curCb - prevCb;
-					const double dpCb = curCb - nextCb;
-					ws.signedResCb[idx] = static_cast<float>(SamePolarityResidual(dmCb, dpCb));
-					const double bPrevCb = BilinearCurvatureBound(in.cbPrev, w, h, hPrevX, hPrevY, in.fadePrev, in.fadeGainPrev);
-					const double bNextCb = BilinearCurvatureBound(in.cbNext, w, h, hNextX, hNextY, in.fadeNext, in.fadeGainNext);
-					ws.bilinErrCb[idx] = static_cast<float>(std::fmin(bPrevCb, bNextCb));
-
-					const double curCr = static_cast<double>(in.crCur[idx]);
-					const double prevCr = ApplyFadeNorm(BilinearSafe(in.crPrev, w, h, hPrevX, hPrevY), in.fadePrev, in.fadeGainPrev, in.fadeOffsetPrev);
-					const double nextCr = ApplyFadeNorm(BilinearSafe(in.crNext, w, h, hNextX, hNextY), in.fadeNext, in.fadeGainNext, in.fadeOffsetNext);
-					const double dmCr = curCr - prevCr;
-					const double dpCr = curCr - nextCr;
-					ws.signedResCr[idx] = static_cast<float>(SamePolarityResidual(dmCr, dpCr));
-					const double bPrevCr = BilinearCurvatureBound(in.crPrev, w, h, hPrevX, hPrevY, in.fadePrev, in.fadeGainPrev);
-					const double bNextCr = BilinearCurvatureBound(in.crNext, w, h, hNextX, hNextY, in.fadeNext, in.fadeGainNext);
-					ws.bilinErrCr[idx] = static_cast<float>(std::fmin(bPrevCr, bNextCr));
-
-					if (needMadChroma && isCameraBlock && ((hx & 1) == 0) && ((hy & 1) == 0))
+					int chx = hx;
+					int chy = hy;
+					double cPrevX = hPrevX;
+					double cPrevY = hPrevY;
+					double cNextX = hNextX;
+					double cNextY = hNextY;
+					bool chromaBoundsOk = true;
+					if (subsampledChroma)
 					{
-						ws.madScratchCb.push_back(static_cast<float>(dmCb));
-						ws.madScratchCr.push_back(static_cast<float>(dmCr));
+						chx = std::min(std::max(static_cast<int>(std::floor(sx * invCScaleX)), 0), chromaW - 1);
+						chy = std::min(std::max(static_cast<int>(std::floor(sy * invCScaleY)), 0), chromaH - 1);
+						const double csx = (static_cast<double>(chx) + 0.5) * cScaleX;
+						const double csy = (static_cast<double>(chy) + 0.5) * cScaleY;
+						double cpxC = 0.0, cpyC = 0.0, cnxC = 0.0, cnyC = 0.0;
+						CameraModel::Apply(mapToPrev, csx - picCx, csy - picCy, &cpxC, &cpyC);
+						CameraModel::Apply(mapToNext, csx - picCx, csy - picCy, &cnxC, &cnyC);
+						cPrevX = (cpxC + picCx) * invCScaleX - 0.5;
+						cPrevY = (cpyC + picCy) * invCScaleY - 0.5;
+						cNextX = (cnxC + picCx) * invCScaleX - 0.5;
+						cNextY = (cnyC + picCy) * invCScaleY - 0.5;
+						chromaBoundsOk = CameraModel::IsFiniteBits(cPrevX) && CameraModel::IsFiniteBits(cPrevY) &&
+							CameraModel::IsFiniteBits(cNextX) && CameraModel::IsFiniteBits(cNextY) &&
+							cPrevX >= 0.0 && cPrevX <= maxValidCX && cPrevY >= 0.0 && cPrevY <= maxValidCY &&
+							cNextX >= 0.0 && cNextX <= maxValidCX && cNextY >= 0.0 && cNextY <= maxValidCY;
+					}
+					if (chromaBoundsOk)
+					{
+						const size_t cidx = static_cast<size_t>(chy) * static_cast<size_t>(chromaW) + static_cast<size_t>(chx);
+						const double curCb = static_cast<double>(in.cbCur[cidx]);
+						const double prevCb = ApplyFadeNorm(BilinearSafe(in.cbPrev, chromaW, chromaH, cPrevX, cPrevY), in.fadePrev, in.fadeGainPrev, in.fadeOffsetPrev);
+						const double nextCb = ApplyFadeNorm(BilinearSafe(in.cbNext, chromaW, chromaH, cNextX, cNextY), in.fadeNext, in.fadeGainNext, in.fadeOffsetNext);
+						const double dmCb = curCb - prevCb;
+						const double dpCb = curCb - nextCb;
+						ws.signedResCb[idx] = static_cast<float>(SamePolarityResidual(dmCb, dpCb));
+						const double bPrevCb = BilinearCurvatureBound(in.cbPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
+						const double bNextCb = BilinearCurvatureBound(in.cbNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext);
+						ws.bilinErrCb[idx] = static_cast<float>(std::fmin(bPrevCb, bNextCb));
+
+						const double curCr = static_cast<double>(in.crCur[cidx]);
+						const double prevCr = ApplyFadeNorm(BilinearSafe(in.crPrev, chromaW, chromaH, cPrevX, cPrevY), in.fadePrev, in.fadeGainPrev, in.fadeOffsetPrev);
+						const double nextCr = ApplyFadeNorm(BilinearSafe(in.crNext, chromaW, chromaH, cNextX, cNextY), in.fadeNext, in.fadeGainNext, in.fadeOffsetNext);
+						const double dmCr = curCr - prevCr;
+						const double dpCr = curCr - nextCr;
+						ws.signedResCr[idx] = static_cast<float>(SamePolarityResidual(dmCr, dpCr));
+						const double bPrevCr = BilinearCurvatureBound(in.crPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
+						const double bNextCr = BilinearCurvatureBound(in.crNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext);
+						ws.bilinErrCr[idx] = static_cast<float>(std::fmin(bPrevCr, bNextCr));
+
+						if (needMadChroma && isCameraBlock && ((hx & 1) == 0) && ((hy & 1) == 0))
+						{
+							ws.madScratchCb.push_back(static_cast<float>(dmCb));
+							ws.madScratchCr.push_back(static_cast<float>(dmCr));
+						}
 					}
 				}
 			}
@@ -577,6 +623,9 @@ namespace FastObjects
 
 		// Camera registration uncertainty converted to input-sample gradient units: sigma_H_src / sourceScale.
 		const double sigmaHInSamples = std::fmax(0.0, in.camSigmaPx) / scale;
+		const double sigmaHInChromaSamples = subsampledChroma
+			? (std::fmax(0.0, in.camSigmaPx) / std::sqrt(cScaleX * cScaleY))
+			: sigmaHInSamples;
 		const bool hasGrainGrid = (in.grainVarMap != nullptr && in.grainGridW > 0 && in.grainGridH > 0 && in.grainBlockSrcPx > 0.0);
 		const double invGrainBlock = hasGrainGrid ? (1.0 / in.grainBlockSrcPx) : 0.0;
 
@@ -645,12 +694,18 @@ namespace FastObjects
 
 						if (hasChroma)
 						{
-							const double gradCb = SobelGradMag(in.cbCur, w, h, hx, hy);
-							const double gradCr = SobelGradMag(in.crCur, w, h, hx, hy);
+							const int chx = subsampledChroma
+								? std::min(std::max(static_cast<int>(std::floor(((static_cast<double>(hx) + 0.5) * scale) * invCScaleX)), 0), chromaW - 1)
+								: hx;
+							const int chy = subsampledChroma
+								? std::min(std::max(static_cast<int>(std::floor(sy * invCScaleY)), 0), chromaH - 1)
+								: hy;
+							const double gradCb = (sigmaHInChromaSamples > 0.0) ? SobelGradMag(in.cbCur, chromaW, chromaH, chx, chy) : 0.0;
+							const double gradCr = (sigmaHInChromaSamples > 0.0) ? SobelGradMag(in.crCur, chromaW, chromaH, chx, chy) : 0.0;
 							const double cVarCb = hasGrainGrid ? diffVar : baseDiffVarCb;
 							const double cVarCr = hasGrainGrid ? diffVar : baseDiffVarCr;
-							const double regCb = sigmaHInSamples * gradCb;
-							const double regCr = sigmaHInSamples * gradCr;
+							const double regCb = sigmaHInChromaSamples * gradCb;
+							const double regCr = sigmaHInChromaSamples * gradCr;
 							const double bilinCb = static_cast<double>(ws.bilinErrCb[idx]);
 							const double bilinCr = static_cast<double>(ws.bilinErrCr[idx]);
 							const double sigmaCb = std::sqrt(std::fmax(cVarCb + regCb * regCb + bilinCb * bilinCb, 1e-24));
@@ -812,7 +867,8 @@ namespace FastObjects
 					}
 
 					const size_t area = ws.componentIndices.size();
-					if (static_cast<double>(area) < cfg.minBlobAreaHalfPx)
+					const double minBlobSamples = EffectiveMinBlobAreaSamples(cfg, scale);
+					if (static_cast<double>(area) < minBlobSamples)
 						continue;
 
 					// Weighted spatial moments & conserved photometric invariants.
@@ -923,7 +979,8 @@ namespace FastObjects
 					BlobCandidate blob;
 					blob.cx = static_cast<float>(centX);
 					blob.cy = static_cast<float>(centY);
-					blob.areaHalfPx = static_cast<float>(area);
+					const double areaToHalfScale = (scale != 2.0) ? ((scale * 0.5) * (scale * 0.5)) : 1.0;
+					blob.areaHalfPx = static_cast<float>(static_cast<double>(area) * areaToHalfScale);
 					blob.radiusPx = static_cast<float>(rEst);
 					blob.streakLenPx = static_cast<float>(lEst);
 					blob.streakAngleRad = static_cast<float>(angle);

@@ -27,13 +27,16 @@ namespace FastObjects
 		int height = 0;
 		float sourceScale = 2.0f; // Source pixels per input sample (2.0 for half-res, 1.0 for full-res)
 
-		// Optional native half-res chroma triplets (same width * height).
+		// Optional native chroma triplets (same width x height when chromaWidth/chromaHeight == 0,
+		// OR native 4:2:0 half-of-luma subsampled chroma when chromaWidth == width/2, chromaHeight == height/2).
 		const float* cbPrev = nullptr;
 		const float* cbCur = nullptr;
 		const float* cbNext = nullptr;
 		const float* crPrev = nullptr;
 		const float* crCur = nullptr;
 		const float* crNext = nullptr;
+		int chromaWidth = 0;  // 0 -> same as luma width
+		int chromaHeight = 0; // 0 -> same as luma height
 
 		// Camera homographies in picture-centred source px (CameraMotion.h convention).
 		// Bidirectional: camPrevToCur = H_{t-1 -> t}, camCurToNext = H_{t -> t+1}.
@@ -75,6 +78,9 @@ namespace FastObjects
 		const uint8_t* blockLabels = nullptr;   // CameraModel::Label values
 		const uint8_t* blockExcluded = nullptr; // Nonzero = bar / text-guard excluded
 		const float* waterProb = nullptr;       // CE-WATER water probability in [0, 1]
+		// Optional prebuilt packed GpuGuardBits grid (guardGridW * guardGridH, e.g. from FastObjectGpuUploader / Skeleton).
+		// When non-null, ExtractBlobsFromGpuCells reuses it directly with zero per-frame guard BFS!
+		const uint32_t* prebuiltGuardGrid = nullptr;
 		int guardGridW = 0;
 		int guardGridH = 0;
 		double guardBlockSrcPx = 16.0;
@@ -151,6 +157,25 @@ namespace FastObjects
 		std::vector<uint8_t> cellPopulated;    // Sparse GPU extraction: 1 if 4x4 cell was populated on-demand this frame
 		std::vector<uint32_t> populatedCells;  // Sparse GPU extraction: list of populated cells to clean at frame end
 		bool gpuSparseClean = false;           // True only when sampleMask/visited/cellPopulated are all-zero outside active cells
+
+		// Cached packed GpuGuardBits grid + reusable BFS scratch (M5-B: eliminates per-frame allocs & redundant BFS).
+		std::vector<uint32_t> cachedGuardGrid;
+		std::vector<uint8_t> cachedGuardLabels;
+		std::vector<uint8_t> cachedGuardExcluded;
+		std::vector<float> cachedGuardWater;
+		std::vector<uint8_t> guardVisited;
+		std::vector<uint8_t> guardLargeObj;
+		std::vector<int> guardBfsQueue;
+		std::vector<int> guardCompIndices;
+		int cachedGuardW = 0;
+		int cachedGuardH = 0;
+		double cachedGuardBlockSrcPx = 0.0;
+		double cachedGuardPicH = 0.0;
+		double cachedGuardMaxMinorFrac = 0.0;
+		bool cachedGuardValid = false;
+		bool cachedGuardHasLabels = false;
+		bool cachedGuardHasExcluded = false;
+		bool cachedGuardHasWater = false;
 
 		void Reserve(int width, int height, int guardGridW = 0, int guardGridH = 0);
 	};

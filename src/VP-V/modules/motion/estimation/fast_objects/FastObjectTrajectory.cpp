@@ -1723,11 +1723,24 @@ namespace FastObjects
 				const BlobCandidate& b = curObs.blobs[k];
 
 				// Polarity veto (unless isoluminant or background luma crossed object luma).
+				// Unconfirmed luma-only births require a full 1.0x background contrast crossing to flip polarity.
 				if (trk.polarity != 0 && b.polarity != 0 && trk.polarity != b.polarity)
 				{
 					const double bgShift = std::fabs(static_cast<double>(b.meanBgLuma) - trk.lastBgLuma);
 					const double avgContrast = std::fabs(trk.emaFlux) / std::fmax(1.0, static_cast<double>(b.areaHalfPx));
-					if (!(bgShift > 0.5 * avgContrast))
+					const double bgCrossMult = (!trk.confirmed && !(trk.hasChroma && b.hasChroma)) ? 1.0 : 0.5;
+					if (!(bgShift > bgCrossMult * avgContrast))
+						continue;
+				}
+
+				// Unconfirmed birth 2.5D geometric size consistency (Rule 1: elementary 2x perspective factor bound;
+				// prevents speck-to-limb birth pairings while preserving fast approaching 2.5D balls).
+				if (!trk.confirmed && trk.historyCount < 3)
+				{
+					const double rPrevEff = std::fmax(1.0, trk.emaRadiusPx);
+					const double rObsEff = std::fmax(1.0, static_cast<double>(b.radiusPx));
+					const double rRatio = (rPrevEff >= rObsEff) ? (rPrevEff / rObsEff) : (rObsEff / rPrevEff);
+					if (rRatio > 2.0)
 						continue;
 				}
 
@@ -1746,10 +1759,22 @@ namespace FastObjects
 					if (dist2 > maxJump * maxJump)
 						continue;
 
+					// First-principles Bonferroni spatial-trial plausibility for long-jump unconfirmed seed births:
+					// searching distance d around radius r tests M = (d / r)^2 resolution cells -> require
+					// min(SNR_1, SNR_2) >= sqrt(growSigma^2 + 2 * ln(1 + d / max(r, 2))) when d > 4 * r.
+					const double dist = std::sqrt(dist2);
+					const double rRef = std::fmax(2.0, 0.5 * (static_cast<double>(lastPt.blob.radiusPx) + static_cast<double>(b.radiusPx)));
+					if (dist > 4.0 * rRef)
+					{
+						const double reqSnr = std::sqrt(cfg.growSigma * cfg.growSigma + 2.0 * std::log(1.0 + dist / rRef));
+						const double pairMinSnr = std::fmin(static_cast<double>(lastPt.blob.intSnr), static_cast<double>(b.intSnr));
+						if (pairMinSnr < reqSnr)
+							continue;
+					}
+
 					// If either blob is motion-blur elongated, require displacement direction to align with streak axis!
 					if (dist2 > 4.0)
 					{
-						const double dist = std::sqrt(dist2);
 						const double ux = dx / dist;
 						const double uy = dy / dist;
 						auto checkStreakSeed = [&](const BlobCandidate& sb) -> bool
@@ -2322,7 +2347,18 @@ namespace FastObjects
 			const double gAge = std::fmin(1.0, static_cast<double>(winCount) / 3.0);
 			const double gBlur = cls.blurAlignFactor;
 			const double obsIntSnr = (targetPtIdx >= 0) ? static_cast<double>(trk.history[targetPtIdx].blob.intSnr) : 6.0;
-			const double snrMargin = std::fmin(1.0, std::fmax(0.0, 1.0 - cfg.growSigma / std::fmax(cfg.growSigma, obsIntSnr)));
+			// On newly promoted 3-frame births with large per-frame jump (d > 4*r), apply the exact Gaussian
+			// Bonferroni spatial-trial SNR floor sqrt(growSigma^2 + 2*ln(1 + d/max(r,2))) so marginal low-SNR
+			// cross-frame clutter pairs demote to Uncertain while genuine high-SNR fast serves/slapshots lock Valid.
+			double effGrowSigma = cfg.growSigma;
+			if (winCount == 3)
+			{
+				const double stepDisp = std::hypot(cls.nextDispX, cls.nextDispY);
+				const double rRef = std::fmax(2.0, cls.usedPerspectiveDepth ? cls.radiusAtZero : trk.emaRadiusPx);
+				if (stepDisp > 4.0 * rRef)
+					effGrowSigma = std::sqrt(cfg.growSigma * cfg.growSigma + 2.0 * std::log(1.0 + stepDisp / rRef));
+			}
+			const double snrMargin = std::fmin(1.0, std::fmax(0.0, 1.0 - effGrowSigma / std::fmax(effGrowSigma, obsIntSnr)));
 			const float baseConfidence = static_cast<float>(std::fmin(1.0, std::fmax(0.0, snrMargin * gNis * gBlur * gAge)));
 
 			if (outSet.count >= maxOutTracks)

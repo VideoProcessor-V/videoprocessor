@@ -93,13 +93,17 @@ namespace FastObjects
 		int height = 0;
 		float sourceScale = 2.0f;
 
-		// Optional native half-res chroma triplet SRVs (zero-copy: R8_UNORM / R16_UNORM / R16_FLOAT / R32_FLOAT, same width x height).
+		// Optional native chroma triplet SRVs (zero-copy: R8_UNORM / R16_UNORM / R16_FLOAT / R32_FLOAT).
+		// Leave chromaWidth/chromaHeight == 0 when chroma matches luma width x height, OR set width/2 x height/2
+		// for native 4:2:0 half-of-luma subsampled chroma (4x less chroma bandwidth & ALU).
 		ID3D11ShaderResourceView* cbPrevSrv = nullptr;
 		ID3D11ShaderResourceView* cbCurSrv = nullptr;
 		ID3D11ShaderResourceView* cbNextSrv = nullptr;
 		ID3D11ShaderResourceView* crPrevSrv = nullptr;
 		ID3D11ShaderResourceView* crCurSrv = nullptr;
 		ID3D11ShaderResourceView* crNextSrv = nullptr;
+		int chromaWidth = 0;
+		int chromaHeight = 0;
 
 		// Camera homographies in picture-centred source px (same convention as ResidualInput).
 		CameraModel::Params camPrevToCur;
@@ -112,6 +116,7 @@ namespace FastObjects
 		bool sceneDiscontinuity = false;
 		bool causalTwoBack = false;
 		bool dormantCoarseMode = false; // True -> 2x2 decimated coarse wake-up pass (~1/4 threads, <= 0.06 ms @ 4K)
+		bool allowSteadyMadReuse = false; // True -> elide CSComputeMadAndClear on steady non-cut frames (refreshed every kWindowAheadMax frames)
 		bool writeZMap = false;         // Optional R32_FLOAT half-res z-map UAV (default false: saves 8.3 MB VRAM & writes @ 4K)
 		bool writeCellGrid = false;     // Optional R32G32B32A32_FLOAT cell-grid UAV (default false: saves 2.07 MB VRAM & writes @ 4K)
 
@@ -157,6 +162,7 @@ namespace FastObjects
 		uint32_t abstainReason = AbstainReason::None;
 		uint32_t madNonZeroSamples = 0;      // Non-P_SKIP Camera-block samples used by GPU MAD fallback
 		bool madFellBackToQuant = false;     // True when < kMinMadNonZeroSamples forced quantization floor (Rule 4)
+		bool madReusedFromPrev = false;      // True when steady-frame MAD elision reused prior-frame GPU MAD (Rule 4)
 		bool capacityUpgraded = false;       // True on transition frame that triggered 256 -> 2048 compact tier upgrade (Rule 4)
 		bool clutterOverflow = false;        // True when totalActiveCells > effectiveMaxActiveCells (Rule 4)
 		bool chromaUsed = false;
@@ -179,6 +185,7 @@ namespace FastObjects
 			abstainReason = AbstainReason::None;
 			madNonZeroSamples = 0;
 			madFellBackToQuant = false;
+			madReusedFromPrev = false;
 			capacityUpgraded = false;
 			clutterOverflow = false;
 			chromaUsed = false;
@@ -272,6 +279,8 @@ namespace FastObjects
 		size_t AllocatedVramBytes() const { return allocatedVramBytes_; }
 		uint32_t CompactCapacity() const;
 		uint32_t CapacityUpgradeCount() const;
+		uint32_t MadReuseCount() const;
+		void ResetMadState();
 		GpuFailure LastFailure() const { return lastFailure_; }
 		const std::string& LastError() const { return lastError_; }
 
@@ -314,6 +323,9 @@ namespace FastObjects
 			std::string* why = nullptr);
 
 		size_t AllocatedVramBytes() const { return allocatedVramBytes_; }
+		// Read-only access to the packed GpuGuardBits grid built during Upload (for zero-copy reuse in ExtractBlobsFromGpuCells).
+		const uint32_t* LastGuardGrid() const;
+		size_t LastGuardGridSize() const;
 
 	private:
 		FastObjectGpuUploader(const FastObjectGpuUploader&) = delete;

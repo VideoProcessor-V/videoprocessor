@@ -594,6 +594,7 @@ namespace FastObjects
 		bool enablePerspectiveDepth = true;                        // 2.5D apparent-radius perspective check
 		bool enableMaskedRefine = true;                            // Stage B.5 masked pyramid ZNCC
 		bool enableAreaScaledClutterCap = true;                    // Scale overflow cap to 2% active cells in [256, 2048]
+		bool enableSteadyMadReuse = false;                         // Reuse GPU MAD on steady non-cut frames (refreshed every kWindowAheadMax frames)
 
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
@@ -648,5 +649,17 @@ namespace FastObjects
 			return baseCap;
 		const uint32_t areaCap = static_cast<uint32_t>(std::ceil(static_cast<double>(activePicCells) * kClutterOverflowAreaFrac));
 		return std::min<uint32_t>(kMaxActiveCellsCeiling, std::max<uint32_t>(baseCap, areaCap));
+	}
+
+	// Pyramid-scale-invariant minimum connected sample area (Rule 1: derived from 2x2 half-res Nyquist area = 16 src px^2).
+	// At full-res (1x) or half-res P1 (2x), preserves cfg.minBlobAreaHalfPx (4.0 samples) identically.
+	// At coarser pyramid levels (e.g. quarter-res Q4, 4x), scales by (2.0 / scale)^2 floored at 2 connected samples
+	// so single-pixel impulse noise is always rejected while genuine r >= 3.2 src px sports balls stay detectable.
+	inline double EffectiveMinBlobAreaSamples(const Config& cfg, double scale)
+	{
+		if (!(scale > 2.0))
+			return cfg.minBlobAreaHalfPx;
+		const double ratio = 2.0 / scale;
+		return std::fmax(2.0, cfg.minBlobAreaHalfPx * ratio * ratio);
 	}
 }
