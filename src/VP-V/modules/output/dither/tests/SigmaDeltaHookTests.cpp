@@ -2129,6 +2129,114 @@ void hook()
 			Assert::IsTrue(worstBanding <= 1e-7, L"banding (float in Sample)");
 		}
 
+		// W4-6.5 (T2#2) CPU Red-Team verification: P3 block-field and P7 homography motion advection track a panning
+		// banded sky (< 5% lag) without spilling onto textured trees, initialize newly revealed border blocks directly
+		// to `tgt` (zero edge-clamp ghosting), keep null motion bit-exact to static Update, and beat the same-input
+		// static naive negative control (> 40% lag after 3 frames).
+		TEST_METHOD(MotionAdvectionTracksPanningSkyResetsRevealedBordersAndKeepsStaticNullExact)
+		{
+			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(192, 96, 16);   // 12 x 6 blocks of 16 px
+			Assert::AreEqual(12, g.gw);
+			Assert::AreEqual(6, g.gh);
+			const size_t n = g.Count();
+
+			DitherNeed::FrameArgs fa = DnArgs(g, 1.0 / 60.0, false, "w4-advect");
+			fa.colorBits = 8;
+			fa.needed = true;
+			const double q = DitherNeed::QOut(fa.colorBits);
+
+			auto makeFrameBlocks = [&](int step, bool treeRevealedAtLeft)
+			{
+				std::vector<DitherNeed::BlockIn> bd(n);
+				const int skyRightExcl = 4 + step;   // pans +1 block/frame right: 4 -> 5 -> 6 -> 7
+				for (int by = 0; by < g.gh; ++by)
+				{
+					for (int bx = 0; bx < g.gw; ++bx)
+					{
+						DitherNeed::BlockIn& b = bd[static_cast<size_t>(by) * g.gw + bx];
+						const bool isTree = (bx >= skyRightExcl) || (treeRevealedAtLeft && bx == 0);
+						b.inPicture = true;
+						b.overlay = false;
+						b.meanY = 300.0;
+						b.V = 5.0;
+						b.Sout = 1.0;
+						b.N = isTree ? 64.0 : 0.0;
+						b.banding = isTree ? 0.0 : 1.0;
+					}
+				}
+				return bd;
+			};
+
+			const std::vector<DitherNeed::BlockIn> f0 = makeFrameBlocks(0, false);
+			const double tgtSky = DitherNeed::TargetBlock<double>(fa.params, 0.0, 5.0, 1.0, 1.0, true, false, q);
+			Assert::IsTrue(tgtSky > 0.30, L"sky block target amplitude must be substantial");
+
+			// P3 motion field (+16 px/frame = +1 block/frame rightward pan, trusted everywhere)
+			std::vector<float> vx(n, 16.0f), vy(n, 0.0f), trust(n, 1.0f);
+			DitherNeed::MotionAdvection p3Motion;
+			p3Motion.fieldVx = vx.data();
+			p3Motion.fieldVy = vy.data();
+			p3Motion.fieldTrust = trust.data();
+			p3Motion.fieldW = g.gw;
+			p3Motion.fieldH = g.gh;
+			p3Motion.fieldPitchX = 16.0f;
+			p3Motion.fieldPitchY = 16.0f;
+
+			// P7 camera homography (pure +16 px rightward translation in frame-pixel coords)
+			DitherNeed::MotionAdvection p7Motion;
+			p7Motion.hasHomography = true;
+			p7Motion.homography[0] = 1.0f; p7Motion.homography[1] = 0.0f; p7Motion.homography[2] = 16.0f;
+			p7Motion.homography[3] = 0.0f; p7Motion.homography[4] = 1.0f; p7Motion.homography[5] = 0.0f;
+			p7Motion.homography[6] = 0.0f; p7Motion.homography[7] = 0.0f; p7Motion.homography[8] = 1.0f;
+
+			DitherNeed::Map mapStaticRef, mapNullMotion, mapP3, mapP7;
+			Assert::IsTrue(mapStaticRef.Update(fa, f0) == DitherNeed::Result::On);
+			Assert::IsTrue(mapNullMotion.Update(fa, f0, nullptr) == DitherNeed::Result::On);
+			Assert::IsTrue(mapP3.Update(fa, f0, &p3Motion) == DitherNeed::Result::On);
+			Assert::IsTrue(mapP7.Update(fa, f0, &p7Motion) == DitherNeed::Result::On);
+
+			for (int step = 1; step <= 3; ++step)
+			{
+				const auto fb = makeFrameBlocks(step, step == 3);
+				Assert::IsTrue(mapStaticRef.Update(fa, fb) == DitherNeed::Result::On);
+				Assert::IsTrue(mapNullMotion.Update(fa, fb, nullptr) == DitherNeed::Result::On);
+				Assert::IsTrue(mapP3.Update(fa, fb, &p3Motion) == DitherNeed::Result::On);
+				Assert::IsTrue(mapP7.Update(fa, fb, &p7Motion) == DitherNeed::Result::On);
+			}
+
+			// 1. Null motion pointer is 100% bit-exact to legacy 2-arg Update:
+			for (size_t i = 0; i < n; ++i)
+				Assert::AreEqual(mapStaticRef.Extra()[i], mapNullMotion.Extra()[i], 0.0, L"nullptr motion must be bit-exact to static Update");
+
+			// 2. Same-input negative control: static state lags behind panning sky at bx = 4..6 by > 40% of tgtSky:
+			const size_t rowMid = 3u * static_cast<size_t>(g.gw);
+			for (int bx = 4; bx <= 6; ++bx)
+			{
+				const double staticLag = (tgtSky - mapStaticRef.Extra()[rowMid + bx]) / tgtSky;
+				Assert::IsTrue(staticLag > 0.40,
+					(L"Negative control: static dn_prev must lag > 40% at panning sky block " + std::to_wstring(bx)).c_str());
+
+				const double p3Lag = std::fabs(tgtSky - mapP3.Extra()[rowMid + bx]) / tgtSky;
+				const double p7Lag = std::fabs(tgtSky - mapP7.Extra()[rowMid + bx]) / tgtSky;
+				Assert::IsTrue(p3Lag < 0.05, L"W4-6.5 P3 advection must track panning sky within < 5% of target");
+				Assert::IsTrue(p7Lag < 0.05, L"W4-6.5 P7 homography advection must track panning sky within < 5% of target");
+			}
+
+			// 3. Zero spill onto textured trees (bx >= 7):
+			for (int bx = 7; bx < g.gw; ++bx)
+			{
+				Assert::AreEqual(0.0, mapP3.Extra()[rowMid + bx], 1e-9, L"P3 advection must not spill dither onto textured trees");
+				Assert::AreEqual(0.0, mapP7.Extra()[rowMid + bx], 1e-9, L"P7 advection must not spill dither onto textured trees");
+			}
+
+			// 4. Out-of-frame left border reveal (bx = 0 on step 3, prev_blk.x = -1 < 0): initializes directly to tgt = 0.0,
+			//    whereas static / edge-clamped state stays stuck > 0.30!
+			Assert::IsTrue(mapStaticRef.Extra()[rowMid + 0] > 0.85 * tgtSky,
+				L"Negative control: without border-reveal reset, newly revealed tree block retains stale sky extra");
+			Assert::AreEqual(0.0, mapP3.Extra()[rowMid + 0], 1e-9, L"P3 border reveal must initialize directly to new block tgt");
+			Assert::AreEqual(0.0, mapP7.Extra()[rowMid + 0], 1e-9, L"P7 border reveal must initialize directly to new block tgt");
+		}
+
 		// The shared reset / off / missing decision needs no grain or evidence planes (the GPU callers use it alone).
 		TEST_METHOD(StateTrackerDecidesResetOffAndMissingWithoutPlanes)
 		{
@@ -3705,6 +3813,161 @@ if (g.y == 0 && g.x < DN_N) {
 
 			finish.ReleaseGpu(gpu);
 			ft.Destroy(gpu);
+		}
+
+		// W4-6.5 (T2#2) WARP GPU Red-Team verification: DitherNeed::Gpu::BlockPass P3/P7 motion advection on real
+		// RegionEvidence precursors tracks a panning sky (< 5% lag vs > 40% lag on static GPU negative control),
+		// resets newly revealed border blocks directly to `tgt`, keeps static fallback bit-exact to pre-W4 CPU MapF,
+		// and exposes visible MotionAdvectedFrames / HomographyAdvectedFrames / StaticFallbackFrames counters.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DitherNeedWarpMotionAdvectionMatchesCpuMirrorAndBeatsStaticLag)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DitherNeedWarpMotionAdvectionMatchesCpuMirrorAndBeatsStaticLag)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const int W = 192, H = 96, B = 16;   // 12 x 6 blocks
+			const RegionEvidence::Grid grid = RegionEvidence::MakeGrid(W, H, B);
+			const size_t n = grid.Count();
+
+			LightLevel::Lut lut;
+			for (int i = 0; i < LightLevel::kLutSize; ++i)
+			{
+				lut.e[static_cast<size_t>(i)].V = 5.0;
+				lut.e[static_cast<size_t>(i)].Sout = 1.0;
+			}
+			lut.fingerprint = "w4-gpu-advect";
+			const std::vector<float> lt = LightLevel::PackTexels(lut), ot = LightLevel::PackOutputTexels(lut);
+			pl_tex lutTex = DwRgba32f(gpu, LightLevel::kLutSize, 1, lt.data());
+			pl_tex lutOutTex = DwRgba32f(gpu, LightLevel::kLutSize, 1, ot.data());
+
+			// Build 4 real RegionEvidence frames: sky (flat 300 codes) panning +1 block/frame right into textured trees (300 +- 28 codes),
+			// with a newly revealed textured tree entering at the left border bx = 0 on step 3.
+			DnFixture frames[4];
+			DwFrameTex frameTex[4];
+			for (int step = 0; step < 4; ++step)
+			{
+				GrainSplit::Plane luma(W, H);
+				const int skyRightPx = (4 + step) * B;
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; ++x)
+					{
+						const bool tree = (x >= skyRightPx) || (step == 3 && x < B);
+						const float parity = ((x + y) & 1) != 0 ? 28.0f : -28.0f;
+						luma.at(x, y) = tree ? (300.0f + parity) : 300.0f;
+					}
+				}
+				RegionEvidence::Externals ex;
+				frames[step].luma = luma;
+				frames[step].grain = RegionEvidence::ComputeGrain(luma, ex.picture, B);
+				RegionEvidence::FrameParams fp;
+				fp.blockOverride = B;
+				frames[step].pre = RegionEvidence::Compute(luma, &frames[step].grain.split, ex, fp);
+				frames[step].grainView = RegionEvidence::GrainView(&frames[step].grain);
+				frames[step].view = RegionEvidence::View(&frames[step].pre);
+				frames[step].lut = lut;
+				frames[step].grid = grid;
+				frameTex[step].Make(gpu, frames[step]);
+			}
+
+			std::vector<float> p3Texels(n * 4, 0.0f), vx(n, 16.0f), vy(n, 0.0f), trust(n, 1.0f);
+			for (size_t i = 0; i < n; ++i)
+			{
+				p3Texels[i * 4 + 0] = 16.0f;
+				p3Texels[i * 4 + 2] = 1.0f;
+			}
+			pl_tex motionTex = DwRgba32f(gpu, grid.gw, grid.gh, p3Texels.data());
+
+			DitherNeed::MotionAdvection cpuP3, cpuP7;
+			cpuP3.fieldVx = vx.data(); cpuP3.fieldVy = vy.data(); cpuP3.fieldTrust = trust.data();
+			cpuP3.fieldW = grid.gw; cpuP3.fieldH = grid.gh;
+			cpuP7.hasHomography = true;
+			cpuP7.homography[0] = 1.0f; cpuP7.homography[2] = 16.0f;
+			cpuP7.homography[4] = 1.0f; cpuP7.homography[8] = 1.0f;
+
+			DitherNeed::Gpu::BlockPass passStatic, passP3, passP7;
+			passStatic.SetHostReadable(true);
+			passP3.SetHostReadable(true);
+			passP7.SetHostReadable(true);
+			DitherNeed::MapF mirrorStatic, mirrorP3, mirrorP7;
+
+			double worstStaticParity = 0.0, worstP3Parity = 0.0, worstP7Parity = 0.0;
+			for (int step = 0; step < 4; ++step)
+			{
+				DitherNeed::FrameArgs fa = DnArgs(grid, 1.0 / 60.0, false, lut.fingerprint.c_str());
+				fa.colorBits = 8;
+				fa.needed = true;
+				const std::vector<DitherNeed::BlockInT<float>> bf = DwBlocksF(frames[step]);
+				Assert::IsTrue(mirrorStatic.Update(fa, bf, nullptr) == DitherNeed::Result::On);
+				Assert::IsTrue(mirrorP3.Update(fa, bf, &cpuP3) == DitherNeed::Result::On);
+				Assert::IsTrue(mirrorP7.Update(fa, bf, &cpuP7) == DitherNeed::Result::On);
+
+				DitherNeed::Gpu::Args aStatic = DwArgs(frameTex[step], frames[step], lutTex, lutOutTex, fa);
+				DitherNeed::Gpu::Args aP3 = aStatic;
+				aP3.hasMotion = true;
+				aP3.motionField = motionTex;
+				DitherNeed::Gpu::Args aP7 = aStatic;
+				aP7.hasHomography = true;
+				for (int k = 0; k < 9; ++k) aP7.homography[k] = cpuP7.homography[k];
+
+				DwCheck(passStatic.Step(gpu, dispatch, aStatic, fa, false).ran, passStatic.LastError());
+				DwCheck(passP3.Step(gpu, dispatch, aP3, fa, false).ran, passP3.LastError());
+				DwCheck(passP7.Step(gpu, dispatch, aP7, fa, false).ran, passP7.LastError());
+
+				worstStaticParity = (std::max)(worstStaticParity, DwWorstDiff(gpu, passStatic.Current(), mirrorStatic.Extra()));
+				worstP3Parity = (std::max)(worstP3Parity, DwWorstDiff(gpu, passP3.Current(), mirrorP3.Extra()));
+				worstP7Parity = (std::max)(worstP7Parity, DwWorstDiff(gpu, passP7.Current(), mirrorP7.Extra()));
+			}
+
+			Assert::AreEqual(4ull, passStatic.StaticFallbackFrames());
+			Assert::AreEqual(4ull, passP3.MotionAdvectedFrames());
+			Assert::AreEqual(4ull, passP7.HomographyAdvectedFrames());
+			Assert::IsTrue(passStatic.LastMotionMode().find("static") != std::string::npos);
+			Assert::AreEqual(std::string("p3"), passP3.LastMotionMode());
+			Assert::AreEqual(std::string("p7"), passP7.LastMotionMode());
+
+			DwCheck(worstStaticParity <= 1e-6, "static BlockPass must stay float-identical to pre-W4 CPU MapF");
+			DwCheck(worstP3Parity <= 1e-5, "P3 BlockPass must match CPU MapF within 1e-5");
+			DwCheck(worstP7Parity <= 1e-5, "P7 BlockPass must match CPU MapF within 1e-5");
+
+			const std::vector<float> gpuStatic = DwDownload(gpu, passStatic.Current());
+			const std::vector<float> gpuP3 = DwDownload(gpu, passP3.Current());
+			const std::vector<float> gpuP7 = DwDownload(gpu, passP7.Current());
+			const size_t rowMid = 3u * static_cast<size_t>(grid.gw);
+			const double steadySky = gpuP3[(rowMid + 2) * 4u];
+			Assert::IsTrue(steadySky > 0.25, L"steady sky block must carry raised dither amplitude");
+
+			// Leading sky edge bx = 5..6: static GPU lags > 40% (negative control), while P3 & P7 GPU track within < 5%:
+			for (int bx = 5; bx <= 6; ++bx)
+			{
+				const double staticLag = (steadySky - gpuStatic[(rowMid + bx) * 4u]) / steadySky;
+				const double p3Lag = std::fabs(steadySky - gpuP3[(rowMid + bx) * 4u]) / steadySky;
+				const double p7Lag = std::fabs(steadySky - gpuP7[(rowMid + bx) * 4u]) / steadySky;
+				Assert::IsTrue(staticLag > 0.40, L"GPU negative control: static BlockPass lags > 40% on panning sky");
+				Assert::IsTrue(p3Lag < 0.05, L"GPU P3 BlockPass tracks panning sky within < 5%");
+				Assert::IsTrue(p7Lag < 0.05, L"GPU P7 BlockPass tracks panning sky within < 5%");
+			}
+			// Revealed border tree at bx = 0 resets immediately to 0 on P3/P7, whereas static retains stale sky extra:
+			Assert::IsTrue(gpuStatic[(rowMid + 0) * 4u] > 0.80 * steadySky, L"static negative control retains stale sky at bx=0");
+			Assert::AreEqual(0.0, static_cast<double>(gpuP3[(rowMid + 0) * 4u]), 1e-5, L"GPU P3 border reveal resets to tgt");
+			Assert::AreEqual(0.0, static_cast<double>(gpuP7[(rowMid + 0) * 4u]), 1e-5, L"GPU P7 border reveal resets to tgt");
+			// Interior tree block bx = 9 stays 0 (zero spill):
+			Assert::AreEqual(0.0, static_cast<double>(gpuP3[(rowMid + 9) * 4u]), 1e-5, L"zero spill onto textured trees");
+
+			passStatic.Release(gpu);
+			passP3.Release(gpu);
+			passP7.Release(gpu);
+			for (int step = 0; step < 4; ++step)
+				frameTex[step].Destroy(gpu);
+			pl_tex_destroy(gpu, &motionTex);
+			pl_tex_destroy(gpu, &lutTex);
+			pl_tex_destroy(gpu, &lutOutTex);
+			pl_dispatch_destroy(&dispatch);
 		}
 	};
 

@@ -19,12 +19,14 @@
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/drive/led_compensation/LedController.h>
+#include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -532,6 +534,286 @@ namespace VideoProcessorTest
 				Assert::AreEqual(config.ledFloorBlack, resetOut.lightTarget,
 					L"First fade=true tick after Reset() must target ledFloorBlack");
 			}
+		}
+
+		// W4-6.9 (T2#6): P7 camera-pan damping cuts LED window-pan excursion by >= 50% (vs panValid=false negative control)
+		// while NEVER delaying bright scene cuts or upward highlight-ceiling safety!
+		TEST_METHOD(W4T2PanDampingCutsWindowPumpWithoutDelayingBrightCutsOrHighlightSafety)
+		{
+			LedDriveConfig config = FadeTestConfig();
+			config.rateUp = 60.0;
+			config.rateDown = 60.0;
+			config.deadband = 0.0;
+			config.cutJump = true;
+			config.brightCutDump = true;
+
+			auto makeStats = [](double apl, double highlight, bool panValid, float panSpeedPx, int width = 1920)
+			{
+				FrameStats s{};
+				s.apl = apl;
+				s.sustainedApl = apl;
+				s.highlight = highlight;
+				s.sustainedHighlight = highlight;
+				s.blocks = 1000;
+				const int bin = (std::max)(0, (std::min)(255, static_cast<int>(highlight)));
+				s.histogram[bin] = 200;
+				s.histogram[static_cast<int>((std::max)(0.0, (std::min)(255.0, apl)))] += 800;
+				s.panValid = panValid;
+				s.panSpeedPxPerFrame = panSpeedPx;
+				s.panFrameWidth = width;
+				return s;
+			};
+
+			// 1. Bright window panning across dark room (highlights = 130 well within headroom -> exceeds == false):
+			CompensateController naiveCtrl(config), dampedCtrl(config);
+			naiveCtrl.Reset(60);
+			dampedCtrl.Reset(60);
+			for (int i = 0; i < 4; ++i)
+			{
+				naiveCtrl.Tick(makeStats(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
+				dampedCtrl.Tick(makeStats(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
+			}
+			const double startLevel = dampedCtrl.Level();
+			for (int i = 0; i < 8; ++i)
+			{
+				naiveCtrl.Tick(makeStats(75.0, 130.0, false, 80.0f), 40.0, nullptr, true, true);
+				dampedCtrl.Tick(makeStats(75.0, 130.0, true, 80.0f), 40.0, nullptr, true, true);
+			}
+			const double naiveExcursion = naiveCtrl.Level() - startLevel;
+			const double dampedExcursion = dampedCtrl.Level() - startLevel;
+			Assert::IsTrue(naiveExcursion > 15.0,
+				(L"Negative control: panValid=false must pump LED > 15 levels across panning window (got " +
+					std::to_wstring(naiveExcursion) + L")").c_str());
+			Assert::IsTrue(dampedCtrl.LastPanDamping() < 0.10, L"80 px/frame pan @ 1920 must engage strong P7 pan damping");
+			Assert::IsTrue(dampedExcursion <= 0.50 * naiveExcursion,
+				(L"W4-6.9 P7 pan damping must cut LED excursion by >= 50% (damped=" +
+					std::to_wstring(dampedExcursion) + L" vs naive=" + std::to_wstring(naiveExcursion) + L")").c_str());
+
+			// Sub-threshold slow camera drift (5 px/frame @ 1920 -> panNorm = 0.0026 <= 0.005) leaves damping at 1.0:
+			dampedCtrl.Tick(makeStats(75.0, 130.0, true, 5.0f), 40.0, nullptr, true, true);
+			Assert::AreEqual(1.0, dampedCtrl.LastPanDamping(), 1e-12, L"panNorm <= 0.005 must not damp normal slow camera drift");
+
+			// 2. Safety Negative Control A: bright scene cut (stats.cut = true) jumps IMMEDIATELY with zero pan delay!
+			for (bool pred : { true, false })
+			{
+				CompensateController cutCtrl(config);
+				cutCtrl.Reset(60);
+				FrameStats cutStats = makeStats(95.0, 220.0, true, 120.0f);
+				cutStats.cut = true;
+				const ControllerOutput cutOut = cutCtrl.Tick(cutStats, 40.0, nullptr, pred, pred);
+				Assert::IsTrue(cutOut.jump, L"Bright scene cut during fast pan must still jump immediately");
+				Assert::AreEqual(cutOut.lightTarget, cutOut.light, L"Bright scene cut must reach full target on tick 1 (zero delay)");
+			}
+
+			// 3. Safety Negative Control B: sustained highlight breach (exceeds == true) rises at 100% full maxUp rate!
+			CompensateController breachPan(config), breachNoPan(config);
+			breachPan.Reset(60);
+			breachNoPan.Reset(60);
+			for (int i = 0; i < 6; ++i)
+			{
+				breachPan.Tick(makeStats(45.0, 235.0, true, 100.0f), 40.0, nullptr, true, true);
+				breachNoPan.Tick(makeStats(45.0, 235.0, false, 100.0f), 40.0, nullptr, true, true);
+			}
+			Assert::AreEqual(breachNoPan.Level(), breachPan.Level(), 1e-9,
+				L"Highlight ceiling breach must completely override panDampUp (zero highlight-safety delay)");
+		}
+
+		// W4-6.9 (T2#6): continuous U7 fadeKeep in [0, 1] modulates fade-out follow smoothly, while fadeKeep < 0 is bit-identical to legacy.
+		TEST_METHOD(W4T2ContinuousFadeKeepModulatesFadeOutAndNegativePreservesLegacyExact)
+		{
+			LedDriveConfig config = FadeTestConfig();
+			config.rateDown = 80.0;
+			CompensateController legacy(config), keep0(config), keepHalf(config), keepOne(config);
+			for (CompensateController* c : { &legacy, &keep0, &keepHalf, &keepOne })
+			{
+				c->Reset(255);
+				FrameStats warm = StatsBuilder(config).Build(UniformRaw(120.0), 0.0, 0.0, 1);
+				warm.fade = false;
+				c->Tick(warm, 40.0);
+			}
+
+			const double falling[4] = { 105.0, 92.0, 80.0, 68.0 };
+			double prevOne = keepOne.Level();
+			for (int i = 0; i < 4; ++i)
+			{
+				auto stepWithKeep = [&](CompensateController& c, float fk)
+				{
+					FrameStats s{};
+					s.apl = falling[i];
+					s.sustainedApl = falling[i];
+					s.highlight = falling[i];
+					s.sustainedHighlight = falling[i];
+					s.blocks = 1000;
+					s.fade = true;
+					s.fadeKeep = fk;
+					return c.Tick(s, 40.0);
+				};
+				stepWithKeep(legacy, -1.0f);
+				stepWithKeep(keep0, 0.0f);
+				stepWithKeep(keepHalf, 0.5f);
+				stepWithKeep(keepOne, 1.0f);
+
+				Assert::AreEqual(legacy.Level(), keep0.Level(), 0.0,
+					L"fadeKeep == 0.0 must equal legacy fadeKeep < 0 bit-for-bit");
+				Assert::IsTrue(keepOne.Level() > keepHalf.Level() && keepHalf.Level() > keep0.Level(),
+					L"continuous fadeKeep in [0, 1] must smoothly damp fade-out step");
+				Assert::IsTrue(keepOne.Level() < prevOne, L"fadeKeep == 1.0 must never stall fade-out");
+				prevOne = keepOne.Level();
+			}
+		}
+
+		// W4-6.9 (T2#6): P11 fast lookahead matches MeasureRawFrame within <= 1.0 code on unmasked 4K P010 frames
+		// and visibly falls back (incrementing P11LookaheadFallbacks + setting LastP11LookaheadFallback) when masked.
+		TEST_METHOD(W4T2P11FastLookaheadMatchesMeasureRawFrameAndCountsMaskedFallbacks)
+		{
+			const int W = 3840, H = 2160, B = 32;
+			const int gw = W / B, gh = H / B;   // 120 x 68 P11 blocks
+			std::vector<uint16_t> p010(static_cast<size_t>(W) * (H + H / 2), static_cast<uint16_t>(512u << 6));
+			std::vector<float> blockMeanY(static_cast<size_t>(gw) * gh, 64.0f);
+			std::vector<float> blockCov(static_cast<size_t>(gw) * gh, 1.0f);
+
+			const int activeTop = 256, activeBottom = H - 256;
+			for (int by = 0; by < gh; ++by)
+			{
+				const int y0 = by * B;
+				const bool inBar = (y0 + B <= activeTop) || (y0 >= activeBottom);
+				for (int bx = 0; bx < gw; ++bx)
+				{
+					// Multi-zone 4K scene: dark room + horizontal ramp + bright window patch in center-right
+					double code10 = 140.0 + 3.0 * static_cast<double>(bx);
+					if (bx >= 70 && bx < 95 && by >= 20 && by < 45)
+						code10 = 760.0;
+					if (inBar)
+						code10 = 64.0;
+					const uint16_t lane = static_cast<uint16_t>(static_cast<int>(code10) << 6);
+					for (int dy = 0; dy < B; ++dy)
+						for (int dx = 0; dx < B; ++dx)
+							p010[static_cast<size_t>(y0 + dy) * W + (bx * B + dx)] = lane;
+					const size_t bi = static_cast<size_t>(by) * gw + bx;
+					blockMeanY[bi] = static_cast<float>(code10);
+					blockCov[bi] = inBar ? 0.0f : 1.0f;
+				}
+			}
+
+			AnalysisLumaSource luma;
+			luma.data = reinterpret_cast<const uint8_t*>(p010.data());
+			luma.dataBytes = p010.size() * sizeof(uint16_t);
+			luma.width = W;
+			luma.height = H;
+			luma.rowBytes = static_cast<size_t>(W) * sizeof(uint16_t);
+			luma.chromaRowBytes = static_cast<size_t>(W) * sizeof(uint16_t);
+			luma.format = AnalysisLumaFormat::P010;
+			luma.colorspace = ColorSpace::REC_709;
+			Assert::IsTrue(luma.IsValid());
+
+			QueuedFrameStatistics::PictureRect rect;
+			rect.left = 0; rect.top = activeTop; rect.right = W; rect.bottom = activeBottom;
+
+			RawTransfer transfer(RAW_TRANSFER_SIZE);
+			for (int i = 0; i < RAW_TRANSFER_SIZE; ++i)
+				transfer[static_cast<size_t>(i)] = static_cast<float>(std::pow(static_cast<double>(i) / (RAW_TRANSFER_SIZE - 1), 1.1));
+
+			P11BlockStats p11;
+			p11.blockMeanY = blockMeanY.data();
+			p11.blockCoverage = blockCov.data();
+			p11.gridW = gw; p11.gridH = gh; p11.blockSize = B;
+			p11.frameW = W; p11.frameH = H; p11.fullRange = false;
+
+			RawMeasureOptions opts{};
+			opts.peakFullCoverage = false;
+			RawMeasurement rawCpu{}, rawP11{};
+			std::string fbWhy = "stale";
+			Assert::IsTrue(MeasureRawFrame(luma, rect, transfer, rawCpu, 0, &opts));
+			Assert::IsTrue(MeasureFromP11Blocks(p11, rect, transfer, rawP11, 0, &opts, &fbWhy));
+			Assert::IsTrue(fbWhy.empty(), L"successful P11 lookahead must clear fallbackReason");
+
+			const double aplCpu = static_cast<double>(rawCpu.sum) / (static_cast<double>(rawCpu.blocks) * SUM_SCALE);
+			const double aplP11 = static_cast<double>(rawP11.sum) / (static_cast<double>(rawP11.blocks) * SUM_SCALE);
+			Assert::IsTrue(std::fabs(aplCpu - aplP11) <= 1.0,
+				(L"W4-6.9 P11 lookahead APL must match MeasureRawFrame within <= 1.0 code (cpu=" +
+					std::to_wstring(aplCpu) + L", p11=" + std::to_wstring(aplP11) + L")").c_str());
+
+			// Explicit fallback checks on peakFullCoverage and null P11:
+			RawMeasureOptions fullPeakOpts = opts;
+			fullPeakOpts.peakFullCoverage = true;
+			Assert::IsFalse(MeasureFromP11Blocks(p11, rect, transfer, rawP11, 0, &fullPeakOpts, &fbWhy));
+			Assert::IsTrue(fbWhy.find("full-coverage") != std::string::npos);
+
+			// LookaheadObserver end-to-end hit vs masked fallback + P7 pan propagation:
+			struct P11TestSink : IPredictionSink
+			{
+				LedDriveConfig cfg;
+				std::shared_ptr<const RawTransfer> tr;
+				std::vector<float> mean, cov;
+				int gw = 0, gh = 0, B = 32, W = 0, H = 0;
+				float panSpeed = 52.0f;
+				SceneVerdicts verdicts;
+				std::map<uint64_t, FrameStats> submitted;
+
+				bool WantsPredictions() const override { return true; }
+				uint64_t ConfigGeneration() const override { return 1; }
+				LedDriveConfig Config() const override { return cfg; }
+				uint64_t LookaheadEpoch() const override { return 1; }
+				std::shared_ptr<const RawTransfer> CurrentRawTransfer() const override { return tr; }
+				void SetLookaheadDepth(size_t) override {}
+				double DisplayGamma() const override { return 2.2; }
+				int SourceRange() const override { return 0; }
+				double SourceFramePeriodMs() const override { return 1000.0 / 24.0; }
+				SceneCutFn SceneReader() const override { return verdicts.Reader(); }
+				void SubmitPrediction(uint64_t sequence, const FrameStats& predicted) override { submitted[sequence] = predicted; }
+				bool ReadP11Blocks(uint64_t, P11BlockStats& out, std::vector<float>& sMean, std::vector<float>&, std::vector<float>& sCov) const override
+				{
+					sMean = mean;
+					sCov = cov;
+					out.blockMeanY = sMean.data();
+					out.blockCoverage = sCov.data();
+					out.gridW = gw; out.gridH = gh; out.blockSize = B;
+					out.frameW = W; out.frameH = H; out.fullRange = false;
+					return true;
+				}
+				bool ReadPanSpeed(uint64_t, float& speedOut, int& widthOut) const override
+				{
+					speedOut = panSpeed;
+					widthOut = W;
+					return true;
+				}
+			};
+
+			P11TestSink sink;
+			sink.cfg = FadeTestConfig();
+			sink.cfg.gammaBoost = false;
+			sink.cfg.peakFullCoverage = false;
+			sink.cfg.pictureOnly = true;
+			sink.tr = std::make_shared<const RawTransfer>(transfer);
+			sink.mean = blockMeanY; sink.cov = blockCov;
+			sink.gw = gw; sink.gh = gh; sink.B = B; sink.W = W; sink.H = H;
+
+			LookaheadObserver observer(sink);
+			observer.BeginWalk(2);
+			Assert::IsTrue(observer.WantsFrame(10));
+			observer.ObserveFrame(10, 1, luma, rect);
+			Assert::AreEqual(1ull, observer.P11LookaheadHits(), L"unmasked frame must hit P11 fast lookahead");
+			Assert::AreEqual(0ull, observer.P11LookaheadFallbacks());
+			Assert::IsTrue(observer.LastP11LookaheadFallback().empty());
+			Assert::AreEqual(size_t{ 1 }, sink.submitted.count(10));
+			Assert::IsTrue(sink.submitted[10].panValid);
+			Assert::AreEqual(52.0f, sink.submitted[10].panSpeedPxPerFrame, 1e-5f);
+			Assert::AreEqual(W, sink.submitted[10].panFrameWidth);
+			Assert::IsTrue(std::fabs(sink.submitted[10].apl - aplCpu) <= 1.0);
+
+			// Paint a bright white subtitle box over the bright window [70*B..95*B, 20*B..45*B] and mask it:
+			// P11 fast path must visibly decline ("masks") and fall back to MeasureRawFrame (excluding the masked window!).
+			const PixelRect subMask{ 70.0 * B, 20.0 * B, 95.0 * B, 45.0 * B };
+			observer.SetPictureGeometry(W, H, &subMask, 1);
+			Assert::IsTrue(observer.WantsFrame(11));
+			observer.ObserveFrame(11, 2, luma, rect);
+			Assert::AreEqual(1ull, observer.P11LookaheadHits(), L"masked frame must NOT increment P11LookaheadHits");
+			Assert::AreEqual(1ull, observer.P11LookaheadFallbacks(), L"masked frame must increment P11LookaheadFallbacks");
+			Assert::IsTrue(observer.LastP11LookaheadFallback().find("masks") != std::string::npos);
+			Assert::AreEqual(size_t{ 1 }, sink.submitted.count(11));
+			// Negative control: masking out the 760-code window drops APL by > 8 codes compared to unmasked frame 10!
+			Assert::IsTrue(sink.submitted[10].apl - sink.submitted[11].apl > 8.0,
+				L"masked fallback to MeasureRawFrame must genuinely exclude the masked bright region");
 		}
 	};
 }

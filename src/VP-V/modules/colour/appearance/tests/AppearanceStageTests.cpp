@@ -3,9 +3,11 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <VP-V/modules/colour/appearance/AppearanceStage.h>
+#include <VP-V/modules/colour/appearance/Cam16LutCache.h>
 #include "../../../../tests/SettingsTestSupport.h"
 
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -204,6 +206,51 @@ namespace Tests
 			Assert::IsFalse(text.empty(), L"shaders\\vp_cam16_appearance.glsl is readable from the repository root");
 			for (const std::string& n : names)
 				Assert::IsTrue(text.find(n) != std::string::npos, std::wstring(n.begin(), n.end()).c_str());
+		}
+
+		// W4-6.6 (T2#3): exact bit-pattern LutCacheKey covers all 48 uniform parameters + deviceEpoch with zero float epsilon slop.
+		TEST_METHOD(LutCacheKeyCoversAll48UniformsBitExactAndDeviceEpoch)
+		{
+			RoomLight::Smoother s;
+			AppearanceStage::Inputs in;
+			in.on = true;
+			in.strength = 0.85;
+			in.toeKnee = 0.20;
+			in.trimApplied = true;
+			in.trimTargetNits = 150.0;
+			in.trimSaturationGain = 1.25;
+			in.transferKind = 1;
+			in.transferParam = 0.05;
+			const AppearanceStage::Decision d = AppearanceStage::Decide(in, s);
+			Assert::AreEqual(AppearanceStage::LutCacheKey::kParamCount, d.parameters.size());
+
+			const Cam16LutCache::Key baseKey = Cam16LutCache::KeyFromParameters(d.parameters, 7u);
+			Assert::IsTrue(baseKey.valid, L"complete 48-parameter list must produce a valid key");
+			Assert::IsTrue(Cam16LutCache::KeyEqual(baseKey, Cam16LutCache::KeyFromParameters(d.parameters, 7u)));
+			Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, Cam16LutCache::KeyFromParameters(d.parameters, 8u)),
+				L"deviceEpoch change must invalidate LutCacheKey");
+
+			// Incomplete parameter list (< 48) is rejected cleanly:
+			AppearanceStage::ParameterList truncated = d.parameters;
+			truncated.pop_back();
+			const Cam16LutCache::Key badKey = Cam16LutCache::KeyFromParameters(truncated, 7u);
+			Assert::IsFalse(badKey.valid, L"missing any parameter must mark LutCacheKey invalid");
+			Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, badKey));
+
+			// Flipping 1 float32 ULP on EVERY SINGLE ONE of the 48 uniforms must invalidate KeyEqual (zero epsilon slop, zero missed field):
+			for (size_t idx = 0; idx < d.parameters.size(); ++idx)
+			{
+				AppearanceStage::ParameterList mutated = d.parameters;
+				const float origF = static_cast<float>(mutated[idx].second);
+				const float nextF = std::nextafterf(origF, origF >= 0.0f ? origF + 1.0f : origF - 1.0f);
+				mutated[idx].second = static_cast<double>(nextF);
+				const Cam16LutCache::Key mutKey = Cam16LutCache::KeyFromParameters(mutated, 7u);
+				Assert::IsTrue(mutKey.valid);
+				Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, mutKey),
+					(L"1-ULP mutation on uniform index " + std::to_wstring(idx) + L" (" +
+						std::wstring(d.parameters[idx].first, d.parameters[idx].first + std::strlen(d.parameters[idx].first)) +
+						L") failed to invalidate LutCacheKey").c_str());
+			}
 		}
 	};
 }
