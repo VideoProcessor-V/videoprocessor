@@ -353,6 +353,7 @@ namespace LedDrive
 		// led_ceiling. <= 0 = none (the controller exactly as before).
 		void SetIntentFloor(int levelIn) { intentFloor = levelIn; }
 		int IntentFloor() const { return intentFloor; }
+		double LastPanDamping() const;
 
 	private:
 		LedDriveConfig config;
@@ -364,6 +365,7 @@ namespace LedDrive
 		double protection = 0.0;
 		double area = 0.0;
 		double previousApl = -1.0;
+		double lastPanDamping = 1.0;
 		// O#2 L1: latched U7 fade direction (+1 brightening fade-in, -1 darkening fade-out, 0 unknown/none),
 		// preserved across repeated 24p@60Hz output frames where stats.apl == previousApl.
 		int fadeDirection;

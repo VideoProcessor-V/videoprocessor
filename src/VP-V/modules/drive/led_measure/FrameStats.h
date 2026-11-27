@@ -37,6 +37,10 @@ namespace LedDrive
 		// Shared U7 fade verdict from the skeleton scene product (O#2 L1); fadeKeep < 0 = not given.
 		bool fade = false;
 		float fadeKeep = -1.0f;
+		// W4-6.9 (T2#6): optional P7 camera pan translation magnitude (source px/frame) and picture width for pan-energy damping.
+		float panSpeedPxPerFrame = 0.0f;
+		int panFrameWidth = 0;
+		bool panValid = false;
 		// Block-mean histogram in code units and the number of blocks measured.
 		std::array<uint32_t, 256> histogram{};
 		uint32_t blocks = 0;
