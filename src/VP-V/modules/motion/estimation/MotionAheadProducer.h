@@ -23,6 +23,7 @@
 #include <AnalysisLumaSource.h>
 #include <VP-V/core/P1SourceInterface.h>
 #include <VP-V/core/RobustStats.h>
+#include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/ProducerJobs.h>
 #include <VP-V/modules/motion/estimation/ProducerStages.h>
@@ -212,40 +213,9 @@ namespace MotionAhead
 			flow.fbError.clear();
 	}
 
-	// Persistent small row-parallel helper (slice 16 P2: avoids per-frame std::thread spawns in HalfLuma8).
-	class HalfLumaPool
-	{
-	public:
-		HalfLumaPool() = default;
-		~HalfLumaPool() { Stop(); }
-		HalfLumaPool(const HalfLumaPool&) = delete;
-		HalfLumaPool& operator=(const HalfLumaPool&) = delete;
-
-		void Start(int workers = 2);
-		void Stop();
-		void Run(int totalRows, const std::function<void(int, int)>& fn);
-		bool Active() const { return !threads_.empty(); }
-
-	private:
-		std::mutex mutex_;
-		std::condition_variable workCv_;
-		std::condition_variable doneCv_;
-		std::vector<std::thread> threads_;
-		const std::function<void(int, int)>* fn_ = nullptr;
-		int totalRows_ = 0;
-		int totalWorkers_ = 1;
-		int workerCount_ = 0;
-		int activeCallbacks_ = 0;
-		uint64_t generation_ = 0;
-		int remaining_ = 0;
-		uint64_t claimedMask_ = 0;
-		bool stop_ = false;
-	};
-
-	// The half-size 8-bit luma of a frame ((w + 1) / 2 x (h + 1) / 2, 2 x 2
-	// averaged; 10-bit codes / 4): P010 / P210 planes read directly, other
-	// formats through the source's sampler. False when the source is not valid.
-	bool HalfLuma8(const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH, HalfLumaPool* pool = nullptr); // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+	// 15b A6: persistent row pool and 8-bit engine half-luma live in the P1 lane owner (lane/P1EngineHalf.h).
+	using HalfLumaPool = VpLaneProducts::HalfLumaPool;
+	bool HalfLuma8(const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH, HalfLumaPool* pool = nullptr); // PRECISION-OK NVOF-8BIT: thin forwarder to P1 lane owner ComputeEngine8Half
 
 	class Producer
 	{
