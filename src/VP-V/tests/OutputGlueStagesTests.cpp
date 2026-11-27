@@ -168,6 +168,7 @@ namespace VideoProcessorTest
 			int published = 0, motionAsks = 0, nlsAsks = 0, bitrateAsks = 0;
 			bool ssim = false;
 			bool reading = false;
+			bool supplyGrainLevel = true;
 			double quality = 1.0;
 			AdaptiveDownscaleStage::Host host;
 			AdaptiveFixture()
@@ -178,6 +179,16 @@ namespace VideoProcessorTest
 				host.ssimInChain = [this]() { return ssim; };
 				host.motion = [this]() { ++motionAsks; return AdaptiveDownscaleStage::MotionSource(); };
 				host.publishStatus = [this]() { ++published; };
+				host.acquire = [this](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&) {
+					VpSkeleton::AcquireResult r;
+					if (supplyGrainLevel && id == VpSkeleton::kP10gGrainLevel)
+					{
+						static int dummyGrainTex = 0;
+						r.status = VpSkeleton::AcquireStatus::Reused;
+						r.gpu.resource = &dummyGrainTex;
+					}
+					return r;
+				};
 			}
 			AdaptiveDownscaleStage::Frame Frame(float sourceH, float targetH)
 			{
@@ -248,6 +259,13 @@ namespace VideoProcessorTest
 			x.ssim = true;
 			x.Run(f, hooks);
 			Assert::IsFalse(x.stage.Fallback().engaged);
+			// G9 same-input negative control: absent shared kP10gGrainLevel must visibly engage "output scaling".
+			x.supplyGrainLevel = false;
+			x.Run(f, hooks);
+			const FallbackCatalog::Decision dNoGrain = x.stage.Fallback();
+			Assert::IsTrue(dNoGrain.engaged);
+			Assert::AreEqual(std::string("output scaling"), dNoGrain.id);
+			Assert::IsTrue(dNoGrain.reason.find("no grain level") != std::string::npos);
 		}
 
 		TEST_METHOD(AdaptiveGpuFailureIsHeldThenReleased)

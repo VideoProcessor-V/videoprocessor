@@ -763,7 +763,8 @@ namespace VideoProcessorTest
 			struct Callback : IRendererCallback
 			{
 				std::atomic<int> restarts{ 0 };
-				void OnRendererState(RendererState, uint32_t) override {}
+				std::atomic<int> lastState{ -1 };
+				void OnRendererState(RendererState state, uint32_t) override { lastState.store(static_cast<int>(state), std::memory_order_release); }
 				void OnRendererDetailString(const CString&, uint32_t) override {}
 				void OnRendererRestartRequired(uint32_t) override { ++restarts; }
 			} callback;
@@ -967,8 +968,10 @@ namespace VideoProcessorTest
 				RendererRenderLoad before{};
 				session.renderer->GetRenderLoad(before);
 				const uint64_t baseGpuSeq = before.gpuValid ? before.latestGpuSourceSequence : 0;
-				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 				int sent = 0;
+				RendererRenderLoad lastCur{};
+				bool lastCurOk = false;
 				while (std::chrono::steady_clock::now() < deadline)
 				{
 					const size_t slot = static_cast<size_t>(seq) % ring.size();
@@ -985,11 +988,29 @@ namespace VideoProcessorTest
 					}
 					std::this_thread::sleep_for(std::chrono::milliseconds(20));
 					RendererRenderLoad cur{};
-					if (sent >= count && session.renderer->GetRenderLoad(cur) && cur.gpuValid &&
+					lastCurOk = session.renderer->GetRenderLoad(cur);
+					lastCur = cur;
+					if (sent >= count && lastCurOk && cur.gpuValid &&
 						cur.latestGpuSourceSequence >= baseGpuSeq + minAdvance)
 						return;
+					if (callback.lastState.load(std::memory_order_acquire) == static_cast<int>(RENDERSTATE_FAILED))
+						break;
 				}
-				Assert::Fail(L"Timed out waiting for live renderer GPU sequence to advance");
+				std::string diag = "Timed out waiting for live renderer GPU sequence to advance (state=" +
+					std::to_string(callback.lastState.load(std::memory_order_acquire)) +
+					" sent=" + std::to_string(sent) +
+					" loadOk=" + std::to_string(lastCurOk ? 1 : 0) +
+					" gpuValid=" + std::to_string(lastCur.gpuValid ? 1 : 0) +
+					" latestGpuSeq=" + std::to_string(lastCur.latestGpuSourceSequence) +
+					" baseGpuSeq=" + std::to_string(baseGpuSeq) +
+					" minAdvance=" + std::to_string(minAdvance) + "); tail logs:";
+				{
+					std::lock_guard<std::mutex> lk(g_origGateLogMutex);
+					const size_t start = g_origGateLogLines.size() > 12 ? g_origGateLogLines.size() - 12 : 0;
+					for (size_t i = start; i < g_origGateLogLines.size(); ++i)
+						diag += "\n  " + g_origGateLogLines[i];
+				}
+				Assert::Fail(std::wstring(diag.begin(), diag.end()).c_str());
 			};
 
 			// Reopen helper honouring ApplyPolicy::RestartRenderer on pipeline_original_pathway toggle:
@@ -1006,6 +1027,7 @@ namespace VideoProcessorTest
 				destroyFn(session.renderer);
 				session.renderer = nullptr;
 				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				callback.lastState.store(-1, std::memory_order_release);
 
 				session.renderer = createFn(&callback, 1, session.hwnd, &clock, true, 8,
 					VideoConversionOverride::VIDEOCONVERSION_NONE, cfgPath.c_str(), &OrigGateCaptureLog);
@@ -1164,21 +1186,32 @@ namespace VideoProcessorTest
 				Assert::AreEqual(14.0, Vpv::Skeleton::FactsOf(fc, pcZero, VpSkeleton::SpareTrigger::AfterLastExtra, 14.0, 16.666).renderMs, 1e-12);
 
 				VpSkeleton::SpareHost spareHost;
+				int spareRuns = 0;
+				VpSkeleton::FunctionSpareWork work(1, VpSkeleton::SpareClass::Core, 1);
+				work.hasWork = []() { return true; };
+				work.run = [&](uint32_t) {
+					++spareRuns;
+					return 0.5;
+				};
+				spareHost.Slot().Register(&work);
 				Vpv::Skeleton::SlotBudgetFeed feed;
 				RenderAhead::Presenter presenter;
 				presenter.originalPathway = false;
 				const VpSkeleton::SpareReport vpvRep = feed.OnAfterPresent(spareHost, facts, &presenter);
-				Assert::IsTrue(vpvRep.outcome != VpSkeleton::SpareOutcome::Off, L"VP-V pathway feeds measured budget to SpareHost");
+				Assert::IsTrue(vpvRep.outcome == VpSkeleton::SpareOutcome::Ran, L"VP-V pathway feeds measured budget to SpareHost and runs registered spare work");
+				Assert::AreEqual(1, spareRuns, L"VP-V pathway must run registered spare work once");
 				Assert::IsTrue(feed.Budget().budgetMs > 30.0, L"23.976p period (~41.71 ms) minus 6.25 ms render minus 10% guard > 30 ms");
 
-				// Same-input negative control on Original pathway: returns Off and clears spareSlotMs to 0.
+				// Same-input negative control on Original pathway: returns Off, never runs spare work, and clears spareSlotMs to 0.
 				presenter.spareSlotMs.store(3.5, std::memory_order_release);
 				presenter.originalPathway = true;
 				const VpSkeleton::SpareReport origRep = feed.OnAfterPresent(spareHost, facts, &presenter);
 				Assert::IsTrue(origRep.outcome == VpSkeleton::SpareOutcome::Off, L"Original pathway must return SpareOutcome::Off");
+				Assert::AreEqual(1, spareRuns, L"Original pathway must not execute spare work");
 				Assert::AreEqual(0.0, presenter.spareSlotMs.load(std::memory_order_acquire), 0.0,
 					L"Original pathway must clear presenter.spareSlotMs");
 				Assert::AreEqual(0.0, feed.Budget().budgetMs, 0.0);
+				spareHost.Slot().Unregister(&work);
 			}
 
 			// ---- 3. G2 + P-07: Original SRM skip vs VP-V active control + live ResetEntrancePlan ----

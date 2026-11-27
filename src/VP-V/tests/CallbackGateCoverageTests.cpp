@@ -86,12 +86,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(reopenAt != std::string::npos && baseBuildAt != std::string::npos && reopenAt < baseBuildAt,
 				L"Build reopens CallbackGate via RAII after LibplaceboVideoRenderer::Build()");
 
-			// Verify Bill's base LibplaceboVideoRenderer.cpp still has only the 3 m_impl.reset() sites + 1 m_impl.swap() site covered by those 4 overrides.
+			// Verify Bill's base LibplaceboVideoRenderer.cpp still has only the 4 m_impl.reset() sites (and 0 m_impl.swap() sites) covered by those 4 overrides.
 			size_t resets = 0;
 			for (size_t at = lvr.find("m_impl.reset("); at != std::string::npos; at = lvr.find("m_impl.reset(", at + 1))
 				++resets;
-			Assert::AreEqual(size_t(3), resets, L"exact m_impl.reset sites: ~LibplaceboVideoRenderer, Retire, FinalizeRetirementForShutdown");
-			Assert::IsTrue(lvr.find("m_impl.swap(") != std::string::npos, L"Build's m_impl.swap site");
+			Assert::AreEqual(size_t(4), resets, L"exact m_impl.reset sites: ~LibplaceboVideoRenderer, Build, Retire, FinalizeRetirementForShutdown");
+			Assert::IsTrue(lvr.find("m_impl.swap(") == std::string::npos, L"no untracked m_impl.swap site");
 		}
 	};
 }
