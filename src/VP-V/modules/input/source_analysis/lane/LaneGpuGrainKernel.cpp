@@ -62,7 +62,9 @@ namespace VpLaneProducts
 			opt.targets.blocks = c.out[1];
 		const int h = int(c.dims.height);
 		const int B = RegionEvidence::BlockSizeFor(h);
-		if (!sp.Step(c.gpu, c.dispatch, c.extended, 0, CodeUnit(), double(B) / 16.0, B, GrainSplit::Params(), opt, step))
+		GrainSplit::Params law = GrainSplit::DefaultParams();
+		law.sourceBits = SourceBits();
+		if (!sp.Step(c.gpu, c.dispatch, c.extended, 0, CodeUnit(), double(B) / 16.0, B, law, opt, step))
 		{
 			m_error = c.error = sp.LastError();
 			return false;
@@ -110,6 +112,41 @@ namespace VpLaneProducts
 		m_liveAllocDims = VpSkeleton::Dims{ 0, 0 };
 		m_laneAllocBytes = 0;
 		m_liveAllocBytes = 0;
+	}
+
+	bool GrainSplitKernel::BuildFrame(const GpuProductTextures& set, bool ring, int index, uint64_t seq,
+		VpSkeleton::Dims dims, GrainSplit::Gpu::Frame* out) const
+	{
+		if (!out || index < 0 || dims.width == 0 || dims.height == 0)
+			return false;
+		const GrainSplit::Storage storage = Granted();
+		const bool compact = storage == GrainSplit::Storage::Compact;
+		const size_t idx = static_cast<size_t>(index);
+		const pl_tex split = ring ? set.Ring(idx, 0) : set.Live(idx, 0);
+		const pl_tex splitB = compact ? (ring ? set.Ring(idx, 1) : set.Live(idx, 1)) : nullptr;
+		const pl_tex blocks = ring ? set.Ring(idx, compact ? 2u : 1u) : set.Live(idx, compact ? 2u : 1u);
+		if (!split || !blocks || (compact && !splitB))
+			return false;
+		const int w = static_cast<int>(dims.width);
+		const int h = static_cast<int>(dims.height);
+		const int B = RegionEvidence::BlockSizeFor(h);
+		GrainSplit::Gpu::Frame f;
+		f.split = split;
+		f.splitB = splitB;
+		f.blocks = blocks;
+		f.w = w;
+		f.h = h;
+		f.bw = blocks->params.w;
+		f.bh = blocks->params.h;
+		f.B = B;
+		f.scale = static_cast<double>(B) / 16.0;
+		f.codeUnit = CodeUnit();
+		f.component = 0;
+		f.storage = storage;
+		f.seq = seq;
+		f.version = GrainSplit::kUnitVersion;
+		*out = f;
+		return true;
 	}
 
 	std::vector<FallbackCatalog::Decision> GrainSplitKernel::Fallbacks() const

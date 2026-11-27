@@ -83,6 +83,7 @@ struct GpuMemoHandle {
     int32_t index = -1;                 // lane products: ring slot or live buffer
     bool ringSlot = false;
     uint64_t fence = 0;                 // readable after this producer fence value
+    uint64_t seq = 0;                   // source frame sequence of a lane GPU slot
     uint32_t format = 0;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -315,7 +316,9 @@ struct LaneSlotSource {
         GpuMemoHandle gpu;
         std::shared_ptr<const void> pin;
     };
+    using VariantMatchFn = std::function<bool(ProductId, VariantKey)>;
     std::function<State(ProductId, uint64_t, AcquireForm, Read*)> read;   // render thread
+    VariantMatchFn matchesVariant;                                        // G1: non-default variants served by the lane slot
     std::function<bool(ProductId)> dropped;   // regulator-dropped products (render thread)
     // Off the render thread (L-CORE s5): the CPU form's PUBLISHED bytes copied out through the lane's lease (never a slot
     // pointer: a ring slot is recycled by the render thread). Present = `copy` holds them; NotLaneProduct / Absent otherwise.
@@ -910,8 +913,8 @@ public:
         }
         AcquireCounters& c = counters_[id];
 
-        // G2 (a): the lane's slot (default variant), render thread.
-        if (v.IsDefault() && renderThread && lane_.read) {
+        // G2 (a): the lane's slot (default variant, or a variant matching the lane's layout), render thread.
+        if ((v.IsDefault() || (lane_.matchesVariant && lane_.matchesVariant(id, v))) && renderThread && lane_.read) {
             LaneSlotSource::Read rd;
             const LaneSlotSource::State s = lane_.read(id, seq, form, &rd);
             if (s == LaneSlotSource::State::Present) {
@@ -926,11 +929,11 @@ public:
                 Served(id);
                 return r;
             }
-            if (s == LaneSlotSource::State::Pending)
+            if (v.IsDefault() && s == LaneSlotSource::State::Pending)
                 return Fail(c, id, seq, AcquireCause::LanePending);
-            if (s == LaneSlotSource::State::Failed)
+            if (v.IsDefault() && s == LaneSlotSource::State::Failed)
                 return Fail(c, id, seq, AcquireCause::LaneFailed);
-            if (s == LaneSlotSource::State::NoHandle)
+            if (v.IsDefault() && s == LaneSlotSource::State::NoHandle)
                 return Fail(c, id, seq, AcquireCause::NoGpuHandle);
         }
 

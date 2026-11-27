@@ -605,30 +605,76 @@ namespace Vpv
 			victim->bands = 0;
 			victim->tapLuma = nullptr;
 			victim->tapShift = 0;
+			victim->p13Built = false;
+			victim->p13Tex = nullptr;
+			victim->p13Shift = 0;
 			victim->extendedDone = false;
 			return victim;
 		}
 
-		bool SkeletonGpuDispatcher::EnsureTap(Tap& t, const VpSkeleton::SourceFrameView& view, const RegionEvidence::Rect& picture, pl_timer timer)
+		bool SkeletonGpuDispatcher::TryBuildTapFromP13(Tap& t, uint64_t seq, pl_timer timer)
 		{
-			if (t.tapLuma != view.luma || t.tapShift != view.msbShift)
-			{
-				t.bands = 0;
-				t.extendedDone = false;
-				t.tapLuma = view.luma;
-				t.tapShift = view.msbShift;
-			}
+			if (!m_p13Lookup)
+				return false;
+			P13TapSource p13;
+			if (!m_p13Lookup(seq, &p13) || !p13.tex)
+				return false;
+			if (uint32_t(p13.tex->params.w) != m_dims.width || uint32_t(p13.tex->params.h) != m_dims.height)
+				return false;
+			const uint32_t bands = VpLaneProducts::TapBands(m_dims);
+			const uint32_t shift = p13.dvRaw ? p13.dvBitShift : p13.msbShift;
+			if (t.p13Built && t.bands == bands && t.p13Tex == p13.tex && t.p13Shift == shift)
+				return true;
+			const bool ok = p13.dvRaw
+				? VpLaneProducts::BuildDvTapFromP13Raw(m_dispatch, p13.tex, t.tap, p13.dvBigEndian, p13.dvBitShift, timer)
+				: VpLaneProducts::BuildTapFromP13Luma(m_dispatch, p13.tex, t.tap, p13.msbShift, timer);
+			if (!ok)
+				return false;
+			t.p13Built = true;
+			t.p13Tex = p13.tex;
+			t.p13Shift = shift;
+			t.tapLuma = nullptr;
+			t.tapShift = 0;
+			t.bands = bands;
+			t.extendedDone = false;
+			++m_counters.p13TapHits;
+			return true;
+		}
+
+		bool SkeletonGpuDispatcher::EnsureTap(Tap& t, const VpSkeleton::SourceFrameView* view, const RegionEvidence::Rect& picture,
+			const char* missingSourceWhy, pl_timer timer)
+		{
 			const Dims d = m_dims;
-			const uint32_t rpb = VpLaneProducts::TapRowsPerBand(d);
 			const uint32_t bands = VpLaneProducts::TapBands(d);
-			while (t.bands < bands)
+			const bool haveGpuTap = TryBuildTapFromP13(t, t.seq, timer) || (t.p13Built && t.bands == bands);
+			if (!haveGpuTap)
 			{
-				const uint32_t y0 = t.bands * rpb;
-				const uint32_t y1 = (std::min)(d.height, y0 + rpb);
-				if (!VpLaneProducts::UploadTapRows(m_gpu, t.tap, view, y0, y1, m_scratch))
-					return Fail("the tap plane could not be uploaded");
-				++t.bands;
-				++m_counters.tapBands;
+				if (view == nullptr || !view->Valid())
+					return Fail(missingSourceWhy ? missingSourceWhy : "the tap plane has no source frame");
+				if (t.p13Built || t.tapLuma != view->luma || t.tapShift != view->msbShift)
+				{
+					t.p13Built = false;
+					t.p13Tex = nullptr;
+					t.p13Shift = 0;
+					t.bands = 0;
+					t.extendedDone = false;
+					t.tapLuma = view->luma;
+					t.tapShift = view->msbShift;
+				}
+				const uint32_t rpb = VpLaneProducts::TapRowsPerBand(d);
+				bool didCpuUpload = false;
+				while (t.bands < bands)
+				{
+					const uint32_t y0 = t.bands * rpb;
+					const uint32_t y1 = (std::min)(d.height, y0 + rpb);
+					if (!VpLaneProducts::UploadTapRows(m_gpu, t.tap, *view, y0, y1, m_scratch))
+						return Fail("the tap plane could not be uploaded");
+					++t.bands;
+					++m_counters.tapBands;
+					didCpuUpload = true;
+				}
+				if (didCpuUpload)
+					++m_counters.cpuTapFallbacks;
 			}
 			const bool pictureChanged = t.picture.left != picture.left || t.picture.top != picture.top ||
 				t.picture.right != picture.right || t.picture.bottom != picture.bottom;
@@ -755,8 +801,6 @@ namespace Vpv
 				p4 ? p4->cpuBytes : 0u, int(m_dims.width), int(m_dims.height));
 			if (ownsTap && chunk < prefix)
 			{
-				if (job.source == nullptr || !job.source->Valid())
-					return Fail("the lane job has no source frame");
 				Tap* t = TapFor(job.seq, chunk == 0);
 				if (!t)
 					return Fail("the tap plane is missing: " + m_tapError);
@@ -765,13 +809,31 @@ namespace Vpv
 					// A new job for this seq (a graph swap hands an unfinished job to the next runner, possibly for the same
 					// frame): the tap's upload progress restarts with it, and stays pinned until P10 finishes.
 					t->bands = 0;
-					t->tapLuma = job.source->luma;
-					t->tapShift = job.source->msbShift;
+					t->tapLuma = nullptr;
+					t->tapShift = 0;
+					t->p13Built = false;
+					t->p13Tex = nullptr;
+					t->p13Shift = 0;
 					t->extendedDone = false;
 					t->pinned = true;
+					// G1: build the R16 tap directly on GPU from P13 when present (zero CPU UploadTapRows).
+					if (TryBuildTapFromP13(*t, job.seq, ps.timer))
+						return true;
 				}
 				if (chunk < bands)
 				{
+					if (t->p13Built && t->bands == bands)
+						return true;
+					if (job.source == nullptr || !job.source->Valid())
+					{
+						t->pinned = false;
+						return Fail("the lane job has no source frame");
+					}
+					if (chunk == 0)
+					{
+						t->tapLuma = job.source->luma;
+						t->tapShift = job.source->msbShift;
+					}
 					if (t->bands != chunk)
 					{
 						t->pinned = false;
@@ -786,10 +848,13 @@ namespace Vpv
 					}
 					++t->bands;
 					++m_counters.tapBands;
+					if (chunk == 0)
+						++m_counters.cpuTapFallbacks;
 					return true;
 				}
 				t->extendedDone = false;
-				if (!EnsureTap(*t, *job.source, picture, ps.timer))
+				const VpSkeleton::SourceFrameView* srcView = (job.source && job.source->Valid()) ? job.source : nullptr;
+				if (!EnsureTap(*t, srcView, picture, "the lane job has no source frame", ps.timer))
 				{
 					t->pinned = false;
 					return false;
@@ -804,9 +869,8 @@ namespace Vpv
 					return Fail("the tap plane is missing: " + m_tapError);
 				if (!ownsTap)
 				{
-					if (job.source == nullptr || !job.source->Valid())
-						return Fail("the lane job has no source frame");
-					if (!EnsureTap(*t, *job.source, picture, ps.timer))
+					const VpSkeleton::SourceFrameView* srcView = (job.source && job.source->Valid()) ? job.source : nullptr;
+					if (!EnsureTap(*t, srcView, picture, "the lane job has no source frame", ps.timer))
 						return false;
 				}
 				usedTap = t;
@@ -859,12 +923,10 @@ namespace Vpv
 			{
 				VpSkeleton::SourceFrameView view;
 				const bool have = m_lane != nullptr ? m_lane->SourceOf(seq, &view) : (m_liveSource && m_liveSource(seq, &view));
-				if (!have)
-					return Fail("the live fill has no source frame");
 				Tap* t = TapFor(seq, true);
 				if (!t)
 					return Fail("the tap plane could not be made: " + m_tapError);
-				if (!EnsureTap(*t, view, c.picture, ps.timer))
+				if (!EnsureTap(*t, have ? &view : nullptr, c.picture, "the live fill has no source frame", ps.timer))
 				{
 					if (node.id == VpSkeleton::kP10GrainSplit)
 						t->pinned = false;

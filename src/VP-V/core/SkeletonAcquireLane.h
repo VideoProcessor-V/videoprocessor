@@ -36,6 +36,8 @@ namespace VpSkeleton {
 using LaneGpuHandleOf = std::function<bool(ProductId, bool, int, uint64_t, GpuMemoHandle*)>;
 // The lane's CURRENT lease of a product's bytes ring, from any thread (empty = no lane / not in the graph).
 using LaneLeaseOf = std::function<LaneLease(ProductId)>;
+// G1: non-default variant predicate matching a lane product slot (e.g., kP10GrainSplit VariantFor(w,h,scale,depth)).
+using LaneVariantMatches = std::function<bool(ProductId, VariantKey)>;
 
 // GF-P1 (lead ruling; owner OD 2026-11-14: ahead cap 6, derived from active consumers): the ahead depth of the fill of `id` =
 // the larger of the fill's own structural need and the largest ConsumerDecl::aheadDepth of the consumers that read `id`, capped at
@@ -70,11 +72,13 @@ inline LaneAheadDepth LaneAheadDepthOf(ProductId id, uint16_t structural, const 
 // `consumers` (GF-P1): the lane's configured consumers, external demand included (SkeletonModule's Configure list); their
 // declared ahead depths set each lane fill's aheadDepth (LaneAheadDepthOf). Rebind after a Configure whose consumers changed.
 inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandleOf gpuHandleOf = LaneGpuHandleOf(),
-                           LaneLeaseOf leaseOf = LaneLeaseOf(), const std::vector<ConsumerDecl>& consumers = std::vector<ConsumerDecl>())
+                           LaneLeaseOf leaseOf = LaneLeaseOf(), const std::vector<ConsumerDecl>& consumers = std::vector<ConsumerDecl>(),
+                           LaneVariantMatches matchesVariant = LaneVariantMatches())
 {
     AnalysisLane* l = &lane;
     LaneSlotSource src;
     src.token = l;
+    src.matchesVariant = std::move(matchesVariant);
     src.read = [l, gpuHandleOf](ProductId id, uint64_t seq, AcquireForm form, LaneSlotSource::Read* out) {
         Backend b = Backend::Cpu;
         if (!l->IsNode(id, &b))
@@ -94,6 +98,7 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
             } else {
                 if (b == Backend::Cpu)
                     return LaneSlotSource::State::Absent;   // a CPU product asked in GPU form: the owner publishes that form
+                out->gpu.seq = seq;
                 if (!gpuHandleOf || !gpuHandleOf(id, r.state == AnalysisLane::ProductRead::Ring, r.info.index, r.info.waitValue, &out->gpu)
                     || !out->gpu.Valid())
                     return LaneSlotSource::State::NoHandle;

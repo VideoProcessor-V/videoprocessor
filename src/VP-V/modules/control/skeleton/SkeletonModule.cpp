@@ -24,7 +24,9 @@
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/capture/CaptureHost.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/TapSource.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
@@ -275,6 +277,33 @@ namespace Vpv
 					lane.SetGpuDispatcher(wiring.dispatcher);
 					lane.SetGpuLiveDeferred(true);
 					wiring.dispatcher->SetLane(&lane);
+					// G1: resolve P13 GPU source planes so SkeletonGpuDispatcher builds the R16 tap directly on GPU.
+					std::weak_ptr<VpSkeleton::SkeletonMemo> weakMemo = memo;
+					wiring.dispatcher->SetP13Lookup([weakMemo](uint64_t seq, SkeletonGpuDispatcher::P13TapSource* out) -> bool {
+						const std::shared_ptr<VpSkeleton::SkeletonMemo> m = weakMemo.lock();
+						if (!m || !out)
+							return false;
+						const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);
+						const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
+						if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr || facts->rgb || facts->fullRange)
+							return false;
+						const pl_tex luma = static_cast<pl_tex>(src.gpu.resource);
+						if (!luma || !luma->params.format || luma->params.format->type != PL_FMT_UNORM ||
+							luma->params.format->num_components != 1 || luma->params.format->component_depth[0] != 16)
+							return false;
+						const int sampleDepth = facts->repr.bits.sample_depth;
+						if (sampleDepth != 0 && sampleDepth != 16)
+							return false;
+						const int colorDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
+						const int bitShift = facts->repr.bits.bit_shift;
+						if (colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16)
+							return false;
+						out->tex = luma;
+						out->msbShift = static_cast<uint32_t>(16 - colorDepth - bitShift);
+						out->dvRaw = false;
+						out->sourceBits = static_cast<uint32_t>(colorDepth);
+						return true;
+					});
 				}
 				else
 				{
@@ -289,14 +318,42 @@ namespace Vpv
 				// dispatcher a GPU form is Unavailable(no GPU dispatcher), counted and on the status lines (never a consumer's private path).
 				memo->SetNames(&registry);
 				VpSkeleton::LaneGpuHandleOf gpuHandleOf;
+				VpSkeleton::LaneVariantMatches matchesVariant;
 				if (SkeletonGpuDispatcher* disp = wiring.dispatcher)
 				{
-					// W23-SK-B1: pin the shared GpuProductTextures set in keepAlive so a concurrent Configure()
-					// cannot destroy the pl_tex backing while a reader still holds the AcquireResult.
-					gpuHandleOf = [disp](VpSkeleton::ProductId id, bool ring, int index, uint64_t fence, VpSkeleton::GpuMemoHandle* out) {
+					const VpSkeleton::Dims laneDims = dims;
+					// W23-SK-B1 + G1: pin the shared GpuProductTextures set in keepAlive so a concurrent Configure()
+					// cannot destroy the pl_tex backing while a reader still holds the AcquireResult; wrap kP10GrainSplit
+					// as a GrainSplit::Gpu::Frame (Full & Compact) so variant readers reuse the lane slot directly.
+					gpuHandleOf = [disp, laneDims](VpSkeleton::ProductId id, bool ring, int index, uint64_t fence, VpSkeleton::GpuMemoHandle* out) {
 						const std::shared_ptr<const VpLaneProducts::GpuProductTextures> set = disp->SharedTexturesOf(id);
 						if (!set || index < 0)
 							return false;
+						if (id == VpSkeleton::kP10GrainSplit)
+						{
+							if (const VpLaneProducts::GrainSplitKernel* gk =
+								dynamic_cast<const VpLaneProducts::GrainSplitKernel*>(disp->KernelOf(id)))
+							{
+								struct LaneGrainFrameHold
+								{
+									std::shared_ptr<const VpLaneProducts::GpuProductTextures> set;
+									GrainSplit::Gpu::Frame frame;
+								};
+								std::shared_ptr<LaneGrainFrameHold> hold = std::make_shared<LaneGrainFrameHold>();
+								hold->set = set;
+								if (!gk->BuildFrame(*set, ring, index, out->seq, laneDims, &hold->frame))
+									return false;
+								out->resource = &hold->frame;
+								out->textureSet = set.get();
+								out->index = index;
+								out->ringSlot = ring;
+								out->fence = fence;
+								out->width = uint32_t(hold->frame.w);
+								out->height = uint32_t(hold->frame.h);
+								out->keepAlive = hold;
+								return true;
+							}
+						}
 						const pl_tex tex = ring ? set->Ring(size_t(index), 0) : set->Live(size_t(index), 0);
 						if (tex == nullptr)
 							return false;
@@ -310,6 +367,19 @@ namespace Vpv
 						out->keepAlive = std::const_pointer_cast<void>(std::static_pointer_cast<const void>(set));
 						return true;
 					};
+					matchesVariant = [disp, laneDims](VpSkeleton::ProductId id, VpSkeleton::VariantKey v) -> bool {
+						if (id != VpSkeleton::kP10GrainSplit || laneDims.width == 0 || laneDims.height == 0)
+							return false;
+						const VpLaneProducts::GrainSplitKernel* gk =
+							dynamic_cast<const VpLaneProducts::GrainSplitKernel*>(disp->KernelOf(id));
+						if (!gk)
+							return false;
+						const int B = RegionEvidence::BlockSizeFor(int(laneDims.height));
+						const double scale = double(B) / 16.0;
+						const VpSkeleton::VariantKey laneKey = GrainSplit::Gpu::VariantFor(
+							int(laneDims.width), int(laneDims.height), scale, gk->SourceBits());
+						return v == laneKey;
+					};
 				}
 				// L-CORE: the memo is the renderer's (it outlives this lane); off the render thread the lane's CPU products are read through
 				// `leaseOf` (the host's CURRENT bundle, held for the call: never this object after it ended).
@@ -317,7 +387,8 @@ namespace Vpv
 				// BindConsumers (after every Configure) rebinds with the configured list whenever the lane fills' ahead depths it gives move.
 				boundGpuHandleOf = gpuHandleOf;
 				boundLeaseOf = leaseOf;
-				VpSkeleton::BindLaneToMemo(lane, *memo, gpuHandleOf, std::move(leaseOf));
+				boundMatchesVariant = matchesVariant;
+				VpSkeleton::BindLaneToMemo(lane, *memo, gpuHandleOf, std::move(leaseOf), std::vector<VpSkeleton::ConsumerDecl>(), matchesVariant);
 				// L-FOCUS: the owner fill of kFocusMap (input/source_analysis/focus_map); the frame size is the lane graph's. The memo is the
 				// renderer's and outlives this bundle, so a rebuilt bundle REPLACES the previous bundle's fill (explicit replacement on a graph
 				// rebuild; a plain register would be refused as AlreadyRegistered and keep the old frame size). The result is kept and shown
@@ -363,7 +434,7 @@ namespace Vpv
 					return false;
 				if (threads.Running())
 					threads.Stop();
-				VpSkeleton::BindLaneToMemo(lane, *memo, boundGpuHandleOf, boundLeaseOf, consumers);
+				VpSkeleton::BindLaneToMemo(lane, *memo, boundGpuHandleOf, boundLeaseOf, consumers, boundMatchesVariant);
 				boundAheadKey = key;
 				boundWithConsumers = true;
 				return true;
@@ -444,6 +515,7 @@ namespace Vpv
 			// GF-P2b (AHEAD-DECL call sites): what the memo binding was made with, for BindConsumers' rebinds.
 			VpSkeleton::LaneGpuHandleOf boundGpuHandleOf;
 			VpSkeleton::LaneLeaseOf boundLeaseOf;
+			VpSkeleton::LaneVariantMatches boundMatchesVariant;
 			std::vector<AheadKey> boundAheadKey;
 			bool boundWithConsumers = false;
 			uint64_t framesSinceConfigure = 0;
@@ -3987,7 +4059,10 @@ namespace Vpv
 			}
 			wiring.dispatcher = st.gpuMemoryNote.empty() ? st.dispatcher.get() : nullptr;
 			if (st.dispatcher && wiring.dispatcher == nullptr)
+			{
 				st.dispatcher->SetLane(nullptr);   // the old lane is about to be replaced: no dangling pointer
+				st.dispatcher->SetP13Lookup(nullptr);
+			}
 			wiring.gapAhead = wiring.dispatcher != nullptr && wantGapAhead;
 			wiring.compactGrain = wiring.dispatcher != nullptr && st.dispatcherCompact;
 			const bool rebuild = !current || !SameDims(current->dims, dims) || !current->wiring.Same(wiring);
