@@ -1297,5 +1297,182 @@ namespace GrainUnitGpuTestsNs
 			Assert::IsTrue(cleanMidN / unguardedCollapse > 50.0f && nanMidN / unguardedCollapse > 50.0f,
 				L"negative control: unguarded NaN->0.015625 collapse would understate midtone NLF by >50x");
 		}
+
+		// W4-4 L#7: GrainSplitVariantOwner::FillChroma (kP10cGrainSplitChroma) retains strictly 2 keep-alives (split + blocks)
+		// and exact output bytes (ShapeBytes(split) + ShapeBytes(blocks)), freeing all 5 scratch textures after the fill across
+		// both semi-planar (2-plane RG16 UV) and planar (3-plane R16 Cb + Cr) P13 source frames.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GrainChromaVariantSpotHoldsOnlyTheOutputs)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GrainChromaVariantSpotHoldsOnlyTheOutputs)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int w = 256, h = 144, cw = 128, ch = 72;
+			const std::vector<double> yCodes = MakeCodes(w, h, 301u);
+			const std::vector<double> cbCodes = MakeCodes(cw, ch, 302u);
+			const std::vector<double> crCodes = MakeCodes(cw, ch, 303u);
+
+			pl_tex lumaTex = UploadR16(gpu, yCodes, w, h, 64.0);
+			pl_tex cbTex = UploadR16(gpu, cbCodes, cw, ch, 64.0);
+			pl_tex crTex = UploadR16(gpu, crCodes, cw, ch, 64.0);
+			std::vector<uint16_t> uvRaw(cbCodes.size() * 2u);
+			for (size_t i = 0; i < cbCodes.size(); ++i)
+			{
+				uvRaw[i * 2u] = static_cast<uint16_t>((std::min)(65535L, (std::max)(0L, std::lround(cbCodes[i] * 64.0))));
+				uvRaw[i * 2u + 1u] = static_cast<uint16_t>((std::min)(65535L, (std::max)(0L, std::lround(crCodes[i] * 64.0))));
+			}
+			pl_tex_params uvp{};
+			uvp.w = cw; uvp.h = ch; uvp.format = pl_find_named_fmt(gpu, "rg16"); uvp.sampleable = true; uvp.initial_data = uvRaw.data();
+			pl_tex uvTex = pl_tex_create(gpu, &uvp);
+
+			struct RawCleanup
+			{
+				pl_gpu g;
+				pl_tex* y; pl_tex* cb; pl_tex* cr; pl_tex* uv;
+				~RawCleanup()
+				{
+					for (pl_tex* t : { uv, cr, cb, y })
+						if (g && t && *t) pl_tex_destroy(g, t);
+				}
+			} rawGuard{ gpu, &lumaTex, &cbTex, &crTex, &uvTex };
+			Assert::IsTrue(lumaTex && cbTex && crTex && uvTex, L"L#7 test source textures uploaded");
+
+			const GrainSplit::Gpu::ContextShapes shapes = GrainSplit::Gpu::ContextShapesOf(cw, ch, kB, GrainSplit::DefaultParams());
+			Assert::IsTrue(shapes.Valid() && shapes.Bytes() > 0u, L"L#7 chroma context shapes must be valid");
+			const uint64_t wantOutputsBytes = VpSkeleton::ShapeBytes(shapes.split) + VpSkeleton::ShapeBytes(shapes.blocks);
+			// Negative control baseline: 7-texture peak (split + blocks + 5 scratch textures) strictly exceeds 2-output retention.
+			Assert::IsTrue(wantOutputsBytes > 0u && wantOutputsBytes < shapes.Bytes(),
+				L"L#7 negative control: 2-output bytes must be strictly smaller than 7-texture ContextShapesOf peak");
+
+			Vpv::Skeleton::OwnerGpuDevice device(gpu);
+			GrainSplit::Gpu::VariantOwner owner;
+			VpSkeleton::SkeletonMemo memo;
+			struct MemoCleanup
+			{
+				VpSkeleton::SkeletonMemo* m;
+				Vpv::Skeleton::OwnerGpuDevice* d;
+				const void* host;
+				~MemoCleanup()
+				{
+					if (m) m->ReleaseGpuSpots();
+					if (d) d->Release();
+					if (host) Vpv::Capture::SourcePlanes::Forget(host);
+				}
+			} memoGuard{ &memo, &device, &memo };
+
+			memo.SetHost(&memo);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuBudget(true, uint64_t(1) << 32);
+			memo.SetGpuDevice(&device);
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== VpSkeleton::SkeletonMemo::Registration::Registered, L"P13 registered");
+			Assert::IsTrue(owner.RegisterChroma(memo, cw, ch) == VpSkeleton::SkeletonMemo::Registration::Registered,
+				L"kP10cGrainSplitChroma owner registered");
+
+			auto makeBaseSet = [&](uint64_t seq) {
+				Vpv::Capture::SourcePlaneSet set;
+				set.seq = seq;
+				set.tex[0] = lumaTex;
+				set.components[0] = 1;
+				set.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				set.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				set.repr.bits.sample_depth = 16;
+				set.repr.bits.color_depth = 10;
+				set.repr.bits.bit_shift = 6;
+				set.origin = "L#7 chroma variant test";
+				return set;
+			};
+
+			// 1. Single chroma variant spot (seq 51, semi-planar 2-plane Y + UV, plane 1 = Cb):
+			//    strictly 2 live keep-alives (split + blocks) and exact output bytes after scratch retirement.
+			{
+				Vpv::Capture::SourcePlaneSet set = makeBaseSet(51u);
+				set.planes = 2;
+				set.tex[1] = uvTex;
+				set.components[1] = 2;
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&memo, set), L"offer semi-planar seq 51");
+
+				const VpSkeleton::VariantKey vkCb = GrainSplit::Gpu::ChromaVariantFor(1, cw, ch, 1.0, 10);
+				Assert::AreEqual(shapes.Bytes(), GrainSplit::Gpu::VariantOwner::ChromaReserveFor(vkCb),
+					L"ChromaReserveFor grants the 7-texture peak during fill");
+				{
+					const VpSkeleton::AcquireResult r1 = memo.Acquire(VpSkeleton::kP10cGrainSplitChroma, 51u, VpSkeleton::AcquireForm::Gpu, vkCb);
+					Assert::IsTrue(r1.Ok() && r1.status == VpSkeleton::AcquireStatus::FilledAtRead, Wide(owner.LastChromaError()).c_str());
+					const GrainSplit::Gpu::Frame* f1 = GrainSplit::Gpu::FrameOf(r1);
+					Assert::IsTrue(f1 != nullptr && f1->split != nullptr && f1->blocks != nullptr && f1->splitB == nullptr && f1->component == 0,
+						L"FillChroma plane 1 (semi-planar UV.r) publishes valid split + blocks on component 0");
+					Assert::AreEqual(wantOutputsBytes, r1.gpu.bytes, L"AcquireResult.gpu.bytes equals exact split + blocks bytes");
+
+					// Second reader on the same (seq, variant) reuses the memo spot without recomputing.
+					const VpSkeleton::AcquireResult r2 = memo.Acquire(VpSkeleton::kP10cGrainSplitChroma, 51u, VpSkeleton::AcquireForm::Gpu, vkCb);
+					Assert::IsTrue(r2.Ok() && r2.status == VpSkeleton::AcquireStatus::Reused && r2.gpu.resource == r1.gpu.resource,
+						L"second consumer reuses the cached kP10cGrainSplitChroma variant");
+					Assert::AreEqual(uint64_t(1), owner.ChromaComputes(), L"compute-once: FillChroma ran strictly once");
+				}
+				device.FlushReleases();
+				const Vpv::Skeleton::OwnerGpuDevice::Stats heldStats = device.GetStats();
+				Assert::AreEqual(uint64_t(2), heldStats.live,
+					L"L#7: one kP10cGrainSplitChroma memo spot retains strictly 2 live GPU textures (split + blocks; 5 scratch textures freed)");
+				Assert::AreEqual(wantOutputsBytes, memo.GpuBytes(),
+					L"L#7: memo.GpuBytes() equals exact split + blocks bytes");
+
+				// Negative controls: invalid chroma plane indices (0 = luma, 3 = out of range) visibly decline and allocate 0 live textures.
+				const VpSkeleton::VariantKey vkBad0 = GrainSplit::Gpu::ChromaVariantFor(0, cw, ch, 1.0, 10);
+				const VpSkeleton::VariantKey vkBad3 = GrainSplit::Gpu::ChromaVariantFor(3, cw, ch, 1.0, 10);
+				Assert::AreEqual(uint64_t(0), GrainSplit::Gpu::VariantOwner::ChromaReserveFor(vkBad0));
+				Assert::AreEqual(uint64_t(0), GrainSplit::Gpu::VariantOwner::ChromaReserveFor(vkBad3));
+				Assert::IsFalse(memo.Acquire(VpSkeleton::kP10cGrainSplitChroma, 51u, VpSkeleton::AcquireForm::Gpu, vkBad0).Ok(),
+					L"negative control: plane 0 must visibly decline on kP10cGrainSplitChroma");
+				Assert::IsFalse(memo.Acquire(VpSkeleton::kP10cGrainSplitChroma, 51u, VpSkeleton::AcquireForm::Gpu, vkBad3).Ok(),
+					L"negative control: plane 3 must visibly decline on kP10cGrainSplitChroma");
+				Assert::AreEqual(uint64_t(2), device.GetStats().live, L"declined chroma variants add zero live textures");
+
+				// Acquire plane 2 (semi-planar UV.g, component 1) and verify bit-exact parity against planar 3-plane Cr below.
+				std::vector<float> semiCrSplit;
+				{
+					const VpSkeleton::AcquireResult rCr = memo.Acquire(VpSkeleton::kP10cGrainSplitChroma, 51u, VpSkeleton::AcquireForm::Gpu,
+						GrainSplit::Gpu::ChromaVariantFor(2, cw, ch, 1.0, 10));
+					Assert::IsTrue(rCr.Ok(), Wide(owner.LastChromaError()).c_str());
+					const GrainSplit::Gpu::Frame* fCr = GrainSplit::Gpu::FrameOf(rCr);
+					Assert::IsTrue(fCr != nullptr && fCr->component == 1, L"semi-planar plane 2 reads component 1");
+					semiCrSplit = DownloadRGBA(gpu, dev.dispatch, fCr->split);
+				}
+				device.FlushReleases();
+				Assert::AreEqual(uint64_t(4), device.GetStats().live,
+					L"two chroma variant spots (Cb + Cr) retain strictly 4 live textures (2 per plane)");
+				Assert::AreEqual(uint64_t(2) * wantOutputsBytes, memo.GpuBytes(),
+					L"two chroma variant spots report exact 2 * (split + blocks) bytes");
+
+				memo.OnSeal(51u);
+				memo.ReleaseGpuSpots();
+				Vpv::Capture::SourcePlanes::BeginFrame(&memo);
+				device.FlushReleases();
+				Assert::AreEqual(uint64_t(0), device.GetStats().live, L"releasing spots frees all kept chroma textures");
+
+				// 2. Planar 3-plane (seq 52, Y + Cb + Cr): plane 2 reads tex[2] component 0 and matches semi-planar UV.g bit-for-bit.
+				Vpv::Capture::SourcePlaneSet setPlanar = makeBaseSet(52u);
+				setPlanar.planes = 3;
+				setPlanar.tex[1] = cbTex; setPlanar.components[1] = 1;
+				setPlanar.tex[2] = crTex; setPlanar.components[2] = 1;
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&memo, setPlanar), L"offer planar seq 52");
+				{
+					const VpSkeleton::AcquireResult rPlanarCr = memo.Acquire(VpSkeleton::kP10cGrainSplitChroma, 52u, VpSkeleton::AcquireForm::Gpu,
+						GrainSplit::Gpu::ChromaVariantFor(2, cw, ch, 1.0, 10));
+					Assert::IsTrue(rPlanarCr.Ok(), Wide(owner.LastChromaError()).c_str());
+					const GrainSplit::Gpu::Frame* fPlanarCr = GrainSplit::Gpu::FrameOf(rPlanarCr);
+					Assert::IsTrue(fPlanarCr != nullptr && fPlanarCr->component == 0 && rPlanarCr.gpu.bytes == wantOutputsBytes,
+						L"planar plane 2 reads tex[2] component 0 with exact output bytes");
+					Assert::IsTrue(SameBits(DownloadRGBA(gpu, dev.dispatch, fPlanarCr->split), semiCrSplit),
+						L"planar Cr and semi-planar UV.g chroma variant splits are bit-identical");
+				}
+				device.FlushReleases();
+				Assert::AreEqual(uint64_t(2), device.GetStats().live, L"planar Cr spot retains strictly 2 live textures");
+			}
+		}
 	};
 }

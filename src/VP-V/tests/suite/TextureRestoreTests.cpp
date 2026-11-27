@@ -1000,6 +1000,367 @@ namespace TextureRestoreTestsNs
 		return f;
 	}
 
+	// W4-4 (U1 cleanup): TextureRestore retired its private GRAIN_BODY estimator and consumes shared P11
+	// (kP11RegionBlockStats: re_s2 = (e1, e2, e3, 0), re_s4.w = N), holding neutral unit gain when P11 is absent.
+	// P11MemoRig computes exact GrainSplit::Compute band energies + noise floor for offered frames on SkeletonMemo,
+	// and P11CpuModel mirrors the P11_INGEST_BODY + REF_BODY + APPLY_BODY pipeline in double precision.
+	struct P11MemoRig
+	{
+		struct Slot
+		{
+			uint64_t seq = 0;
+			int gw = 0, gh = 0;
+			pl_tex s2 = nullptr;
+			pl_tex s4 = nullptr;
+		};
+		pl_gpu gpu = nullptr;
+		Vpv::Skeleton::OwnerGpuDevice ownerDev;
+		VpSkeleton::SkeletonMemo memo;
+		std::vector<Slot> slots;
+		int hostTag = 0;
+
+		explicit P11MemoRig(pl_gpu g) : gpu(g), ownerDev(g)
+		{
+			memo.SetHost(&hostTag);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuBudget(true, uint64_t(1) << 28);
+			memo.SetGpuDevice(&ownerDev);
+			VpSkeleton::OwnerFill fill;
+			fill.view = true;
+			fill.frameScoped = true;
+			fill.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				for (size_t i = slots.size(); i > 0; --i)
+				{
+					const Slot& sl = slots[i - 1];
+					if (sl.seq == req.seq)
+					{
+						out.gpu.resource = const_cast<void*>(static_cast<const void*>(sl.s2));
+						out.gpu.view = const_cast<void*>(static_cast<const void*>(sl.s4));
+						out.gpu.width = static_cast<uint32_t>(sl.gw);
+						out.gpu.height = static_cast<uint32_t>(sl.gh);
+						out.gpu.bytes = 0;
+						return true;
+					}
+				}
+				return false;
+			};
+			const auto reg = memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(fill));
+			Assert::IsTrue(reg == VpSkeleton::SkeletonMemo::Registration::Registered, L"P11MemoRig owner fill registration");
+		}
+
+		~P11MemoRig()
+		{
+			memo.ReleaseGpuSpots();
+			ownerDev.Release();
+			for (Slot& sl : slots)
+			{
+				if (gpu && sl.s2) pl_tex_destroy(gpu, &sl.s2);
+				if (gpu && sl.s4) pl_tex_destroy(gpu, &sl.s4);
+			}
+		}
+		P11MemoRig(const P11MemoRig&) = delete;
+		P11MemoRig& operator=(const P11MemoRig&) = delete;
+
+		void Offer(uint64_t seq, const Image& img, bool withS4 = true)
+		{
+			memo.OnSeal(seq);
+			const int p11B = RegionEvidence::BlockSizeFor(img.h);
+			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(img.w, img.h, p11B);
+			const size_t nb = g.Count();
+			GrainSplit::Plane pl(img.w, img.h);
+			for (int y = 0; y < img.h; ++y)
+				for (int x = 0; x < img.w; ++x)
+					pl.at(x, y) = img.at(x, y);
+			const GrainSplit::Split sp = GrainSplit::Compute(pl, TextureRestore::Scale(img.h), p11B, GrainSplit::Params());
+			std::vector<float> s2Buf(nb * 4u, 0.0f), s4Buf(nb * 4u, 0.0f);
+			for (size_t i = 0; i < nb; ++i)
+			{
+				s2Buf[i * 4u + 0u] = static_cast<float>(sp.e1[i]);
+				s2Buf[i * 4u + 1u] = static_cast<float>(sp.e2[i]);
+				s2Buf[i * 4u + 2u] = static_cast<float>(sp.e3[i]);
+				s4Buf[i * 4u + 0u] = 1.0f;
+				s4Buf[i * 4u + 2u] = 1.0f;
+				s4Buf[i * 4u + 3u] = static_cast<float>(sp.N[i]);
+			}
+			pl_tex_params tp{};
+			tp.w = g.gw; tp.h = g.gh; tp.format = pl_find_named_fmt(gpu, "rgba32f"); tp.sampleable = true;
+			tp.initial_data = s2Buf.data();
+			pl_tex s2Tex = pl_tex_create(gpu, &tp);
+			pl_tex s4Tex = nullptr;
+			if (withS4)
+			{
+				tp.initial_data = s4Buf.data();
+				s4Tex = pl_tex_create(gpu, &tp);
+			}
+			Assert::IsTrue(s2Tex != nullptr && (!withS4 || s4Tex != nullptr), L"P11MemoRig texture upload");
+			slots.push_back(Slot{ seq, g.gw, g.gh, s2Tex, s4Tex });
+		}
+	};
+
+	class P11CpuModel
+	{
+	public:
+		Image Frame(const Image& y, const TextureRestore::Params& p, const Field* field = nullptr)
+		{
+			using namespace TextureRestore;
+			using namespace TextureRestoreModel;
+			const double cap = EffectiveCap(p.cap);
+			if (!(cap > 1.0)) { forget = true; return y; }
+			const double lines = p.planeLines > 0.0 ? p.planeLines : y.h;
+			const double scale = Scale(lines);
+			const int T = TilePx(scale);
+			const int ntw = (y.w + T - 1) / T, nth = (y.h + T - 1) / T;
+			const bool sameSize = have && ntw == tw && nth == th && T == tilePx && y.w == width && y.h == height;
+			const bool repeat = have && sameSize && !forget && p.sequence != 0 && p.sequence == sequence;
+			const bool restartAll = !repeat && (!have || !sameSize || forget || p.sequence == 0 || p.sequence != sequence + 1);
+			tw = ntw; th = nth; tilePx = T; width = y.w; height = y.h;
+			const Bands b = MakeBands(y, scale);
+			if (!repeat)
+			{
+				AdvanceP11(y, b, p, field, cap, scale, restartAll);
+				prevLow2 = b.low2;
+			}
+			return ApplyGains(y, b);
+		}
+
+		Image ForeignFrame(const Image& y, const TextureRestore::Params& p) const
+		{
+			using namespace TextureRestore;
+			using namespace TextureRestoreModel;
+			if (!(EffectiveCap(p.cap) > 1.0) || !have) return y;
+			const double scale = Scale(p.planeLines > 0.0 ? p.planeLines : y.h);
+			return ApplyGains(y, MakeBands(y, scale), static_cast<double>(width) / y.w, static_cast<double>(height) / y.h);
+		}
+
+	private:
+		bool have = false, forget = false;
+		uint64_t sequence = 0;
+		int tw = 0, th = 0, tilePx = 16, width = 0, height = 0;
+		TextureRestoreModel::TileGrid ref, gains;
+		Image prevLow2;
+
+		static void BandWhiteSharesCpu(double scale, double& n1Share, double& n2Share)
+		{
+			const double s1 = VpUnit::BandFromBase::kSigmaFine * scale;
+			const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
+			const int r1 = VpUnit::BandFromBase::BandRadius(s1);
+			const double w10 = VpUnit::BandFromBase::BandWeight(0, s1);
+			double sum1Sq = 0.0;
+			for (int k = -r1; k <= r1; ++k)
+			{
+				const double wk = VpUnit::BandFromBase::BandWeight(k, s1);
+				sum1Sq += wk * wk;
+			}
+			const double kTwoPi = 2.0 * std::acos(-1.0);
+			const double s11 = sum1Sq * sum1Sq;
+			const double g20 = 1.0 / (kTwoPi * s2 * s2);
+			const double s22 = 1.0 / (2.0 * kTwoPi * s2 * s2);
+			const double s12 = 1.0 / (kTwoPi * (s1 * s1 + s2 * s2));
+			const double a1 = (std::max)(1e-6, 1.0 - 2.0 * w10 * w10 + s11);
+			const double a2 = (std::max)(1e-6, s11 - 2.0 * s12 + s22);
+			const double a12 = (std::max)(1e-6, 1.0 - 2.0 * g20 + s22);
+			n1Share = static_cast<double>(static_cast<float>(a1 / a12));
+			n2Share = static_cast<double>(static_cast<float>(a2 / a12));
+		}
+
+		static bool VectorAt(const Field* field, const TextureRestore::Params& p, double px, double py, double& vx, double& vy)
+		{
+			vx = vy = 0.0;
+			if (!field) return false;
+			const double toX = p.fieldScaleX > 0.0 ? p.fieldScaleX : p.fieldScale, toY = p.fieldScale;
+			const int fx = (std::max)(0, (std::min)(field->w - 1, static_cast<int>(std::floor(px * toX / 16.0))));
+			const int fy = (std::max)(0, (std::min)(field->h - 1, static_cast<int>(std::floor(py * toY / 16.0))));
+			const float* f = field->at(fx, fy);
+			if (!(f[2] > 0.5f)) return false;
+			vx = f[0] / toX; vy = f[1] / toY;
+			return true;
+		}
+
+		static double LowAtPos(const Image& half, double px, double py)
+		{
+			const double hx = px * 0.5 - 0.5, hy = py * 0.5 - 0.5;
+			const int x0 = static_cast<int>(std::floor(hx)), y0 = static_cast<int>(std::floor(hy));
+			const double fx = hx - x0, fy = hy - y0;
+			return (half.get(x0, y0) * (1.0 - fx) + half.get(x0 + 1, y0) * fx) * (1.0 - fy) +
+				(half.get(x0, y0 + 1) * (1.0 - fx) + half.get(x0 + 1, y0 + 1) * fx) * fy;
+		}
+
+		void AdvanceP11(const Image& y, const TextureRestoreModel::Bands& b, const TextureRestore::Params& p,
+			const Field* field, double cap, double scale, bool restartAll)
+		{
+			using namespace TextureRestore;
+			using namespace TextureRestoreModel;
+			const int p11B = RegionEvidence::BlockSizeFor(y.h);
+			const RegionEvidence::Grid pg = RegionEvidence::MakeGrid(y.w, y.h, p11B);
+			GrainSplit::Plane pl(y.w, y.h);
+			for (int yy = 0; yy < y.h; ++yy)
+				for (int xx = 0; xx < y.w; ++xx)
+					pl.at(xx, yy) = y.at(xx, yy);
+			const GrainSplit::Split sp = GrainSplit::Compute(pl, Scale(y.h), p11B, GrainSplit::Params());
+			double n1Share = 0.0, n2Share = 0.0;
+			BandWhiteSharesCpu(scale, n1Share, n2Share);
+
+			TileGrid a(tw, th), grain(tw, th);
+			const int T = tilePx;
+			for (int ty = 0; ty < th; ++ty)
+				for (int tx = 0; tx < tw; ++tx)
+				{
+					const int t0x = tx * T, t0y = ty * T;
+					const int t1x = (std::min)(t0x + T, y.w), t1y = (std::min)(t0y + T, y.h);
+					const int b0x = t0x / p11B, b0y = t0y / p11B;
+					const int b1x = (std::max)(b0x + 1, (t1x + p11B - 1) / p11B);
+					const int b1y = (std::max)(b0y + 1, (t1y + p11B - 1) / p11B);
+					double e1Acc = 0.0, e2Acc = 0.0, e3Acc = 0.0, nAcc = 0.0, aAcc = 0.0;
+					for (int by = b0y; by < b1y; ++by)
+					{
+						const int oy = (std::min)(t1y, (by + 1) * p11B) - (std::max)(t0y, by * p11B);
+						for (int bx = b0x; bx < b1x; ++bx)
+						{
+							const int ox = (std::min)(t1x, (bx + 1) * p11B) - (std::max)(t0x, bx * p11B);
+							const double area = static_cast<double>((std::max)(0, ox) * (std::max)(0, oy));
+							if (!(area > 0.0)) continue;
+							const int qx = (std::max)(0, (std::min)(pg.gw - 1, bx));
+							const int qy = (std::max)(0, (std::min)(pg.gh - 1, by));
+							const size_t idx = static_cast<size_t>(qy) * static_cast<size_t>(pg.gw) + static_cast<size_t>(qx);
+							e1Acc += area * (std::max)(0.0, sp.e1[idx]);
+							e2Acc += area * (std::max)(0.0, sp.e2[idx]);
+							e3Acc += area * (std::max)(0.0, sp.e3[idx]);
+							nAcc += area * sp.N[idx];
+							aAcc += area;
+						}
+					}
+					const int h0x = t0x / 2, h0y = t0y / 2;
+					const int h1x = (std::min)(b.low2.w, (std::max)(h0x + 1, (t1x + 1) / 2));
+					const int h1y = (std::min)(b.low2.h, (std::max)(h0y + 1, (t1y + 1) / 2));
+					double muAcc = 0.0, chgAcc = 0.0, lCnt = 0.0;
+					for (int hy = h0y; hy < h1y; ++hy)
+						for (int hx = h0x; hx < h1x; ++hx)
+						{
+							const double l2 = b.low2.at(hx, hy);
+							muAcc += l2;
+							if (!restartAll)
+							{
+								const double ppx = hx * 2.0 + 1.0, ppy = hy * 2.0 + 1.0;
+								double vx = 0.0, vy = 0.0;
+								VectorAt(field, p, ppx, ppy, vx, vy);
+								const double dc = l2 - LowAtPos(prevLow2, ppx - vx, ppy - vy);
+								chgAcc += dc * dc;
+							}
+							lCnt += 1.0;
+						}
+					const double invA = aAcc > 0.0 ? 1.0 / aAcc : 0.0;
+					const double invL = 1.0 / (std::max)(lCnt, 1.0);
+					a.at(tx, ty) = Vec4{ e1Acc * invA, e2Acc * invA, e3Acc * invA, muAcc * invL };
+					const double nv = nAcc * invA;
+					grain.at(tx, ty) = Vec4{ nv * n1Share, nv * n2Share, chgAcc * invL, 1.0 };
+				}
+
+			const double allow = MeanAllowanceCodes(p.bitrateQuality, p.colorDepth);
+			auto changed = [&](int tx, int ty) {
+				const Vec4& g = grain.at(tx, ty);
+				return g.z > allow * allow + kLowChangeNoise * g.y;
+			};
+			bool flag = restartAll;
+			double keep2 = 1.0;
+			if (!restartAll && p.sceneReader)
+			{
+				const VpDetailRestore::SceneRestartAnswer sa = VpDetailRestore::SceneRestartOf(p.sequence, p.sceneReader, p.softReset);
+				flag = sa.restart;
+				if (sa.fadePartial || sa.softPartial)
+					keep2 = static_cast<double>(sa.historyKeep) * sa.historyKeep;
+			}
+			const double eight = EightBitStep(p.colorDepth);
+			const double fg = std::pow(kGrainFloorCodes8 * eight, 2.0), ft = std::pow(kTextureFloorCodes8 * eight, 2.0);
+			const double dec = Decay(p.sourceHz);
+			const double sf = std::pow(CodingNoiseCodes8(p.bitrateQuality) * eight, 2.0);
+			TileGrid newRef(tw, th), newGains(tw, th);
+			static const double k3[3] = { 0.25, 0.5, 0.25 };
+			for (int ty = 0; ty < th; ++ty)
+				for (int tx = 0; tx < tw; ++tx)
+				{
+					double sE1 = 0.0, sE2 = 0.0, sE3 = 0.0, sN1 = 0.0, sN2 = 0.0;
+					for (int dy = -1; dy <= 1; ++dy)
+						for (int dx = -1; dx <= 1; ++dx)
+						{
+							const double wgt = k3[dx + 1] * k3[dy + 1];
+							const Vec4& s = a.get(tx + dx, ty + dy);
+							const Vec4& g = grain.get(tx + dx, ty + dy);
+							sE1 += wgt * s.x; sE2 += wgt * s.y; sE3 += wgt * s.z;
+							sN1 += wgt * g.x; sN2 += wgt * g.y;
+						}
+					const double T1 = (std::max)(0.0, sE1 - kGrainExcess * sN1);
+					const double T2 = (std::max)(0.0, sE2 - kGrainExcess * sN2);
+					const double F = T2 / (T2 + sE3 + ft);
+					bool restart = flag;
+					Vec4 old;
+					if (!restart)
+					{
+						const double cx = (std::min)((tx + 0.5) * T, width - 0.5), cy = (std::min)((ty + 0.5) * T, height - 0.5);
+						double vx = 0.0, vy = 0.0;
+						if (field && !VectorAt(field, p, cx, cy, vx, vy)) restart = true;
+						else
+						{
+							old = field ? ref.bilinear((cx - vx) / T - 0.5, (cy - vy) / T - 0.5) : ref.at(tx, ty);
+							old.x *= dec * keep2; old.y *= dec * keep2; old.z *= dec * keep2; old.w *= dec;
+							if (changed(tx, ty) || F < kPullLo * old.w || T2 + ft < kMidLossLo * (old.z + ft)) restart = true;
+						}
+					}
+					Vec4 r = restart ? Vec4{ sN1, T1, T2, F } :
+						Vec4{ (std::max)(sN1, old.x), (std::max)(T1, old.y), (std::max)(T2, old.z), (std::max)(F, old.w) };
+					newRef.at(tx, ty) = r;
+					const double gG = Clamp(std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0 + kGrainMargin))), 1.0, cap);
+					double gT1 = Clamp(std::sqrt((r.y + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, cap);
+					double gT2 = Clamp(std::sqrt((r.z + ft) / (T2 + kTextureMargin * sN2 + ft)), 1.0, cap);
+					const double w = RampMath::Smoothstep<double>(kFocusLo, kFocusHi, F, RampMath::SmoothRule::Unguarded) *
+						RampMath::Smoothstep<double>(kFocusLo, kFocusHi, r.w, RampMath::SmoothRule::Unguarded) *
+						RampMath::Smoothstep<double>(kPullLo, kPullHi, F / (std::max)(r.w, 1e-30), RampMath::SmoothRule::Unguarded) *
+						RampMath::Smoothstep<double>(kMidLossLo, kMidLossHi, (T2 + ft) / (r.z + ft), RampMath::SmoothRule::Unguarded) *
+						RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, r.z / (sN2 + sf), RampMath::SmoothRule::Unguarded) *
+						RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, T2 / (sN2 + sf), RampMath::SmoothRule::Unguarded);
+					newGains.at(tx, ty) = Vec4{ gG, 1.0 + (gT1 - 1.0) * w, 1.0 + (gT2 - 1.0) * w, sN1 };
+				}
+			ref = newRef;
+			gains = newGains;
+			sequence = p.sequence;
+			have = true;
+			forget = false;
+		}
+
+		Image ApplyGains(const Image& y, const TextureRestoreModel::Bands& b, double rx = 1.0, double ry = 1.0) const
+		{
+			using namespace TextureRestore;
+			using namespace TextureRestoreModel;
+			Image out(y.w, y.h);
+			Image ext(y.w + 2, y.h + 2);
+			for (int yy = 0; yy < ext.h; ++yy)
+				for (int xx = 0; xx < ext.w; ++xx) ext.at(xx, yy) = y.get(xx - 1, yy - 1);
+			const Image extG1 = G1(ext, b.scale);
+			Image d1(ext.w, ext.h);
+			for (size_t i = 0; i < ext.v.size(); ++i) d1.v[i] = ext.v[i] - extG1.v[i];
+			const double T = tilePx;
+			for (int yy = 0; yy < y.h; ++yy)
+				for (int xx = 0; xx < y.w; ++xx)
+				{
+					double e1 = 0.0;
+					for (int dy = -1; dy <= 1; ++dy)
+						for (int dx = -1; dx <= 1; ++dx)
+						{
+							const double v = d1.at(xx + 1 + dx, yy + 1 + dy);
+							e1 += v * v;
+						}
+					e1 /= 9.0;
+					const double dd1 = d1.at(xx + 1, yy + 1);
+					const double dd2 = b.g1.at(xx, yy) - LowAt(b.low2, xx, yy);
+					const Vec4 g = gains.bilinear((xx + 0.5) * rx / T - 0.5, (yy + 0.5) * ry / T - 0.5);
+					const double f = Clamp(1.0 - kWienerKappa * g.w / (e1 + kEnergyEps), 0.0, 1.0);
+					out.at(xx, yy) = y.at(xx, yy) + (g.x - 1.0) * (1.0 - f) * dd1 + (g.y - 1.0) * f * dd1 + (g.z - 1.0) * f * dd2;
+				}
+			return out;
+		}
+	};
+
 	TEST_CLASS(TextureRestoreGpuTests)
 	{
 	public:
@@ -1022,7 +1383,8 @@ namespace TextureRestoreTestsNs
 			for (int withField = 0; withField < 2; ++withField)
 			{
 				TextureRestore::Module module;
-				Model model;
+				P11CpuModel model;
+				P11MemoRig p11Rig(gpu);
 				for (int t = 0; t < 10; ++t)
 				{
 					Image f(kW, kH);
@@ -1031,8 +1393,10 @@ namespace TextureRestoreTestsNs
 							f.at(x, y) = x < kW / 2 ? big.at(x, y) : big.at((std::min)(kW + 63, x + 60 - 3 * t), y);
 					const Image in = Quantised(Dctq(Sum(f, Grain(kW, kH, 1.5 * kCode8, true, rng)), IsI(t, 8) ? 4.0 : 24.0));
 					pl_tex tex = UploadLuma(gpu, in);
+					p11Rig.Offer(static_cast<uint64_t>(900 + t), in);
 					TextureRestore::Params p = Frame(900 + t);
 					p.sceneReader = &NoCutReader;   // D8: module and model follow the same shared verdict (no cut)
+					p.memo = &p11Rig.memo;
 					if (withField) { p.field = fieldTex; p.fieldScale = 1.0; }
 					pl_frame out{};
 					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
@@ -1081,8 +1445,12 @@ namespace TextureRestoreTestsNs
 			pl_tex fineTex = UploadLuma(gpu, fine), coarseTex = UploadLuma(gpu, coarse);
 			auto run = [&](VpDetailRestore::SceneReaderFn reader, double& change, unsigned long long& missing) {
 				TextureRestore::Module module;
+				P11MemoRig p11Rig(gpu);
+				p11Rig.Offer(1u, fine);
+				p11Rig.Offer(2u, coarse);
 				TextureRestore::Params p1 = Frame(1), p2 = Frame(2);
 				p1.sceneReader = p2.sceneReader = reader;
+				p1.memo = p2.memo = &p11Rig.memo;
 				pl_frame o1{}, o2{};
 				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(fineTex), p1, o1), Wide(module.LastError()).c_str());
 				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(coarseTex), p2, o2), Wide(module.LastError()).c_str());
@@ -1171,7 +1539,8 @@ namespace TextureRestoreTestsNs
 			std::mt19937 rng(171u);
 			const Image a = Scene(kW + 8, kH, rng);
 			TextureRestore::Module module;
-			Model model;
+			P11CpuModel model;
+			P11MemoRig p11Rig(gpu);
 			auto check = [&](const Image& in, const TextureRestore::Params& p, const char* what) {
 				pl_tex tex = UploadLuma(gpu, in);
 				pl_frame out{};
@@ -1198,8 +1567,10 @@ namespace TextureRestoreTestsNs
 				for (int y = 0; y < kH; ++y)
 					for (int x = 0; x < kW; ++x) f.at(x, y) = a.at(x + 4, y);
 				const Image in = Quantised(Dctq(Sum(f, Grain(kW, kH, 1.5 * kCode8, true, rng)), IsI(t, 8) ? 4.0 : 24.0));
+				p11Rig.Offer(static_cast<uint64_t>(1100 + t), in);
 				TextureRestore::Params p = Frame(1100 + t);
 				p.sceneReader = &NoCutReader;   // D8: the model follows the same shared verdict as the module
+				p.memo = &p11Rig.memo;
 				char what[64];
 				snprintf(what, sizeof(what), "frame %d", t);
 				check(in, p, what);
@@ -1224,13 +1595,16 @@ namespace TextureRestoreTestsNs
 			std::mt19937 rng(181u);
 			const Image a = Scene(kW, kH, rng);
 			TextureRestore::Module module;
-			Model model;
+			P11CpuModel model;
+			P11MemoRig p11Rig(gpu);
 			double worstMain = 0.0, worstForeign = 0.0;
 			for (int t = 0; t < 6; ++t)
 			{
 				const Image in = Quantised(Dctq(Sum(a, Grain(kW, kH, 1.5 * kCode8, true, rng)), IsI(t, 8) ? 4.0 : 24.0));
+				p11Rig.Offer(static_cast<uint64_t>(1200 + t), in);
 				TextureRestore::Params p = Frame(1200 + t);
 				p.sceneReader = &NoCutReader;   // D8: the model follows the same shared verdict as the module
+				p.memo = &p11Rig.memo;
 				pl_tex tex = UploadLuma(gpu, in);
 				pl_frame out{};
 				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
@@ -1283,6 +1657,7 @@ namespace TextureRestoreTestsNs
 				Assert::IsFalse(requests.empty(), L"the float formats map to arena formats");
 				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(requests, VpSkeleton::Tier::T2)), L"arena reserve");
 				TextureRestore::Module a, b;
+				P11MemoRig p11Rig(gpu);
 				int frames = 0;
 				for (int t = 0; t < 8; ++t)
 				{
@@ -1293,7 +1668,10 @@ namespace TextureRestoreTestsNs
 							f.at(x, y) = x < kW / 2 ? big.at(x, y) : big.at((std::min)(kW + 63, x + 60 - 3 * src), y);
 					std::mt19937 grainRng(5000u + static_cast<unsigned>(src));
 					const Image in = Quantised(Dctq(Sum(f, Grain(kW, kH, 1.5 * kCode8, true, grainRng)), IsI(src, 8) ? 4.0 : 24.0));
+					if (t != 4) p11Rig.Offer(static_cast<uint64_t>(1300 + src), in);
 					TextureRestore::Params pa = Frame(1300 + src);
+					pa.sceneReader = &NoCutReader;
+					pa.memo = &p11Rig.memo;
 					if (withField) { pa.field = fieldTex; pa.fieldScale = 1.0; }
 					TextureRestore::Params pb = pa;
 					pb.arena = &arena;
@@ -1620,28 +1998,20 @@ namespace TextureRestoreTestsNs
 			Assert::AreEqual(2ull, modPoison.mod.P11EnergyHits(), L"poisoned memo still hit P11");
 			const Image imgP11 = Download(gpu, outP11.planes[0].texture);
 			const Image imgNull = Download(gpu, outNull.planes[0].texture);
+			const Image imgUnreg = Download(gpu, outUnreg.planes[0].texture);
 			const Image imgPoison = Download(gpu, outPoison.planes[0].texture);
 			const double boostVsIn = MaxAbsDiff(imgP11, in1);
 			const double nullBoostVsIn = MaxAbsDiff(imgNull, in1);
+			const double unregBoostVsIn = MaxAbsDiff(imgUnreg, in1);
 			const double nullDelta = MaxAbsDiff(imgP11, imgNull);
 			const double poisonDelta = MaxAbsDiff(imgP11, imgPoison);
-			double sqNull = 0.0, sqPoison = 0.0;
-			for (size_t i = 0; i < imgP11.v.size(); ++i)
-			{
-				const double dn = imgP11.v[i] - imgNull.v[i];
-				const double dp = imgP11.v[i] - imgPoison.v[i];
-				sqNull += dn * dn;
-				sqPoison += dp * dp;
-			}
-			const double rmsNullDelta = std::sqrt(sqNull / static_cast<double>(imgP11.v.size()));
-			const double rmsPoisonDelta = std::sqrt(sqPoison / static_cast<double>(imgP11.v.size()));
 			Assert::IsTrue(boostVsIn > 0.5, L"non-vacuous: TR with real P11 actively restores the coarse B-frame");
-			Assert::IsTrue(nullBoostVsIn > 0.5, L"non-vacuous: TR fallback (memo=nullptr) actively restores the coarse B-frame");
+			// W4-4 (U1 cleanup): retired private GRAIN_BODY estimator; memo=nullptr and unregistered memo hold neutral unit gain (1, 1, 1, 0) visibly.
+			Assert::IsTrue(nullBoostVsIn <= 0.05 && unregBoostVsIn <= 0.05 && imgNull.v == imgUnreg.v,
+				L"W4-4 U1: memo=nullptr and unregistered memo emit neutral unit-gain fallback without private GRAIN_BODY boost");
+			Assert::IsTrue(nullDelta > 0.5,
+				L"non-vacuous: real P11 restoration separates by > 0.5 codes from neutral unit-gain fallback on the exact same input");
 			Assert::IsTrue(poisonDelta > 0.5, L"negative control: poisoned P11 re_s2/re_s4 shifts TR output on the exact same frame");
-			Assert::IsTrue(rmsNullDelta < 1.0,
-				L"TR P11 output matches memo=nullptr fallback quantitatively in RMS (accurate P11 re_s2/re_s4 ingest & scaling)");
-			Assert::IsTrue(rmsNullDelta < 0.5 * rmsPoisonDelta && nullDelta < 0.75 * poisonDelta,
-				L"TR P11 parity vs memo=nullptr is strictly tighter than poisoned P11 divergence");
 		}
 
 		// W23-B3 M2#12 / HIGH #3: end-to-end TextureRestore::Module::Apply exercises vector-veto with trusted P7
@@ -1684,7 +2054,10 @@ namespace TextureRestoreTestsNs
 			TexGuard tex1(gpu, UploadLuma(gpu, in1));
 			Assert::IsTrue(tex0.tex != nullptr && tex1.tex != nullptr);
 
-			VpSkeleton::SkeletonMemo memoP7;
+			P11MemoRig memoP7Rig(gpu);
+			memoP7Rig.Offer(601u, in0);
+			memoP7Rig.Offer(602u, in1);
+			VpSkeleton::SkeletonMemo& memoP7 = memoP7Rig.memo;
 			CameraModel::CameraMotion cam;
 			cam.seq = 602u; cam.pairFrom = 601u; cam.pairTo = 602u;
 			cam.pairSeconds = 1.0 / 24.0;
@@ -1801,22 +2174,43 @@ namespace TextureRestoreTestsNs
 			const int p11B = RegionEvidence::BlockSizeFor(H);
 			const int p11W = (W + p11B - 1) / p11B, p11H = (H + p11B - 1) / p11B;
 			const size_t nb = static_cast<size_t>(p11W) * static_cast<size_t>(p11H);
-			// Poisoned stage-0 P11: inflated band energy (50000 code^2 >> sharpImg reference, N=0, valid coverage=1) suppresses restoration gain to 1.0!
-			std::vector<float> p11S2(nb * 4u, 50000.0f);
+			// Frame 1 (701) carries real sharp I-frame P11 so live restoration references exist; Frame 2 (702) carries
+			// poisoned stage-0 P11 with suppressed current band energy (0.01 code^2 << sharp reference) that falsely
+			// over-boosts Frame 2 toward cap=1.5 if consumed without declining!
+			GrainSplit::Plane sharpPl(W, H);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					sharpPl.at(x, y) = sharpImg.at(x, y);
+			const GrainSplit::Split sharpSp = GrainSplit::Compute(sharpPl, TextureRestore::Scale(H), p11B, GrainSplit::Params());
+			std::vector<float> sharpS2(nb * 4u, 0.0f), sharpS4(nb * 4u, 0.0f);
+			for (size_t i = 0; i < nb; ++i)
+			{
+				sharpS2[i * 4u + 0u] = static_cast<float>(sharpSp.e1[i]);
+				sharpS2[i * 4u + 1u] = static_cast<float>(sharpSp.e2[i]);
+				sharpS2[i * 4u + 2u] = static_cast<float>(sharpSp.e3[i]);
+				sharpS4[i * 4u + 0u] = 1.0f;
+				sharpS4[i * 4u + 2u] = 1.0f;
+				sharpS4[i * 4u + 3u] = static_cast<float>(sharpSp.N[i]);
+			}
+			std::vector<float> p11S2(nb * 4u, 0.01f);
 			std::vector<float> p11S4(nb * 4u, 0.0f);
 			for (size_t i = 0; i < nb; ++i)
 			{
-				p11S4[i * 4u + 0] = 1.0f;
-				p11S4[i * 4u + 2] = 1.0f;
-				p11S4[i * 4u + 3] = 0.0f;
+				p11S4[i * 4u + 0u] = 1.0f;
+				p11S4[i * 4u + 2u] = 1.0f;
+				p11S4[i * 4u + 3u] = 0.01f;
 			}
 			pl_tex_params tp{};
 			tp.w = p11W; tp.h = p11H; tp.format = pl_find_named_fmt(gpu, "rgba32f"); tp.sampleable = true;
+			tp.initial_data = sharpS2.data();
+			TexGuard sharpS2Tex(gpu, pl_tex_create(gpu, &tp));
+			tp.initial_data = sharpS4.data();
+			TexGuard sharpS4Tex(gpu, pl_tex_create(gpu, &tp));
 			tp.initial_data = p11S2.data();
 			TexGuard s2Tex(gpu, pl_tex_create(gpu, &tp));
 			tp.initial_data = p11S4.data();
 			TexGuard s4Tex(gpu, pl_tex_create(gpu, &tp));
-			Assert::IsTrue(s2Tex.tex && s4Tex.tex, L"P11 s2/s4 textures created");
+			Assert::IsTrue(sharpS2Tex.tex && sharpS4Tex.tex && s2Tex.tex && s4Tex.tex, L"P11 s2/s4 textures created");
 
 			struct MemoGpuGuard
 			{
@@ -1834,14 +2228,19 @@ namespace TextureRestoreTestsNs
 			memo.SetGpuBudget(true, uint64_t(1) << 28);
 			memo.SetGpuDevice(&mg.ownerDev);
 
+			pl_tex sharpS2Ptr = sharpS2Tex.tex;
+			pl_tex sharpS4Ptr = sharpS4Tex.tex;
 			pl_tex s2Ptr = s2Tex.tex;
 			pl_tex s4Ptr = s4Tex.tex;
 			VpSkeleton::OwnerFill p11Fill;
 			p11Fill.view = true;
 			p11Fill.frameScoped = true;
-			p11Fill.fill = [s2Ptr, s4Ptr, p11W, p11H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
-				out.gpu.resource = const_cast<void*>(static_cast<const void*>(s2Ptr));
-				out.gpu.view = const_cast<void*>(static_cast<const void*>(s4Ptr));
+			p11Fill.fill = [sharpS2Ptr, sharpS4Ptr, s2Ptr, s4Ptr, p11W, p11H](
+				const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				pl_tex r2 = (req.seq == 701u) ? sharpS2Ptr : s2Ptr;
+				pl_tex r4 = (req.seq == 701u) ? sharpS4Ptr : s4Ptr;
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(r2));
+				out.gpu.view = const_cast<void*>(static_cast<const void*>(r4));
 				out.gpu.width = static_cast<uint32_t>(p11W);
 				out.gpu.height = static_cast<uint32_t>(p11H);
 				return true;
@@ -1851,8 +2250,21 @@ namespace TextureRestoreTestsNs
 
 			const pl_rect2df cropRect{ 0.0f, 16.0f / static_cast<float>(H), 1.0f, static_cast<float>(H - 16) / static_cast<float>(H) };
 
-			// 0. Unpoisoned 2-frame ground-truth references (memo == nullptr): Frame 1 sharp -> Frame 2 coarse genuinely restores detail (> 1.0 code).
-			Image imgCleanRef(W, H), imgCleanCropRef(W, H);
+			// 0. Neutral unit-gain fallback references (memo == nullptr under W4-4 U1) + real uncropped P11 non-vacuity check.
+			Image imgNeutralRef(W, H), imgNeutralCropRef(W, H);
+			{
+				P11MemoRig realRig(gpu);
+				realRig.Offer(701u, sharpImg);
+				realRig.Offer(702u, coarseImg);
+				ModGuard modReal(gpu);
+				TextureRestore::Params r1 = frameNoCut(701u), r2 = frameNoCut(702u);
+				r1.memo = r2.memo = &realRig.memo;
+				pl_frame o1{}, o2{};
+				Assert::IsTrue(modReal.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), r1, o1, false), Wide(modReal.mod.LastError()).c_str());
+				Assert::IsTrue(modReal.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), r2, o2, false), Wide(modReal.mod.LastError()).c_str());
+				Assert::IsTrue(MaxAbsDiff(Download(gpu, o2.planes[0].texture), coarseImg) > 1.0,
+					L"precondition: 2-frame sharp->coarse TR with real P11 restores >1.0 code on Frame 2");
+			}
 			{
 				ModGuard modRef(gpu);
 				pl_frame out1{}, out2{};
@@ -1860,9 +2272,9 @@ namespace TextureRestoreTestsNs
 					Wide(modRef.mod.LastError()).c_str());
 				Assert::IsTrue(modRef.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), frameNoCut(702u), out2, false),
 					Wide(modRef.mod.LastError()).c_str());
-				imgCleanRef = Download(gpu, out2.planes[0].texture);
-				Assert::IsTrue(MaxAbsDiff(imgCleanRef, coarseImg) > 1.0,
-					L"precondition: 2-frame sharp->coarse TR must restore >1.0 code of detail on Frame 2");
+				imgNeutralRef = Download(gpu, out2.planes[0].texture);
+				Assert::IsTrue(MaxAbsDiff(imgNeutralRef, coarseImg) <= 0.05,
+					L"W4-4 U1 precondition: memo=nullptr holds neutral unit gain");
 			}
 			{
 				ModGuard modCropRef(gpu);
@@ -1874,89 +2286,180 @@ namespace TextureRestoreTestsNs
 					Wide(modCropRef.mod.LastError()).c_str());
 				Assert::IsTrue(modCropRef.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, false),
 					Wide(modCropRef.mod.LastError()).c_str());
-				imgCleanCropRef = Download(gpu, out2.planes[0].texture);
-				Assert::IsTrue(MaxAbsDiff(imgCleanCropRef, coarseImg) > 1.0,
-					L"precondition: 2-frame cropped sharp->coarse TR must restore >1.0 code inside active picture");
+				imgNeutralCropRef = Download(gpu, out2.planes[0].texture);
+				Assert::IsTrue(MaxAbsDiff(imgNeutralCropRef, coarseImg) <= 0.05,
+					L"W4-4 U1 precondition: cropped memo=nullptr holds neutral unit gain");
 			}
 
-			// 1. Same-input negative control (uncropped, upstreamModified == false): consumes poisoned stage-0 P11 on Frame 2,
-			//    visibly corrupting/suppressing restoration (> 1.0 code error vs imgCleanRef)!
+			// 1. Same-input negative control (uncropped, upstreamModified == false): builds live Frame-1 reference from memo (701)
+			//    and consumes poisoned stage-0 P11 on Frame 2 (702), falsely over-boosting output (> 1.5 codes vs neutral)!
 			Image imgHit(W, H);
 			{
 				ModGuard modHit(gpu);
 				pl_frame out1{}, out2{};
-				Assert::IsTrue(modHit.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), frameNoCut(701u), out1, /*upstreamModified=*/false),
+				TextureRestore::Params p1 = frameNoCut(701u), p2 = frameNoCut(702u);
+				p1.memo = p2.memo = &memo;
+				Assert::IsTrue(modHit.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), p1, out1, /*upstreamModified=*/false),
 					Wide(modHit.mod.LastError()).c_str());
-				const uint64_t hitFbAfter1 = modHit.mod.P11EnergyFallbacks();
-				Assert::AreEqual(1ull, hitFbAfter1, L"un-memoed Frame 1 counts 1 P11 fallback");
-				TextureRestore::Params p2 = frameNoCut(702u);
-				p2.memo = &memo;
 				Assert::IsTrue(modHit.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, /*upstreamModified=*/false),
 					Wide(modHit.mod.LastError()).c_str());
-				Assert::AreEqual(1ull, modHit.mod.P11EnergyHits(), L"negative control: uncropped stage-0 TR hits shared P11");
-				Assert::AreEqual(0ull, modHit.mod.P11EnergyFallbacks() - hitFbAfter1,
-					L"negative control: zero Frame-2 P11 fallbacks on uncropped stage-0");
+				Assert::AreEqual(2ull, modHit.mod.P11EnergyHits(), L"negative control: uncropped stage-0 TR hits shared P11 on both frames");
+				Assert::AreEqual(0ull, modHit.mod.P11EnergyFallbacks(), L"negative control: zero P11 fallbacks on uncropped stage-0");
 				imgHit = Download(gpu, out2.planes[0].texture);
-				Assert::IsTrue(MaxAbsDiff(imgHit, imgCleanRef) > 1.0,
-					L"negative control: consuming poisoned stage-0 P11 on Frame 2 visibly corrupts output (>1.0 code diff vs clean reference)");
+				Assert::IsTrue(MaxAbsDiff(imgHit, imgNeutralRef) > 1.5,
+					L"negative control: consuming poisoned stage-0 P11 on Frame 2 visibly corrupts output (>1.5 codes vs neutral)");
+				memo.OnSeal(p1.sequence);
 				memo.OnSeal(p2.sequence);
 			}
 
-			// 2. upstreamModified == true (post-deband / post-pulse stage > 0): declines poisoned stage-0 P11 visibly and matches clean reference!
+			// 2. upstreamModified == true (post-deband / post-pulse stage > 0): even after Frame 1 built live references on stage 0,
+			//    Frame 2 with upstreamModified=true declines poisoned stage-0 P11 visibly and holds safe neutral unit gain!
 			{
 				ModGuard modUp(gpu);
 				pl_frame out1{}, out2{};
-				Assert::IsTrue(modUp.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), frameNoCut(701u), out1, /*upstreamModified=*/true),
+				TextureRestore::Params p1 = frameNoCut(701u), p2 = frameNoCut(702u);
+				p1.memo = p2.memo = &memo;
+				Assert::IsTrue(modUp.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), p1, out1, /*upstreamModified=*/false),
 					Wide(modUp.mod.LastError()).c_str());
-				const uint64_t upFbAfter1 = modUp.mod.P11EnergyFallbacks();
-				Assert::AreEqual(1ull, upFbAfter1, L"Frame 1 counts 1 P11 fallback");
-				TextureRestore::Params p2 = frameNoCut(702u);
-				p2.memo = &memo;
+				Assert::AreEqual(1ull, modUp.mod.P11EnergyHits(), L"Frame 1 stage-0 builds live reference");
+				Assert::AreEqual(0ull, modUp.mod.P11EnergyFallbacks(), L"Frame 1 stage-0 has zero fallbacks");
 				Assert::IsTrue(modUp.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, /*upstreamModified=*/true),
 					Wide(modUp.mod.LastError()).c_str());
-				Assert::AreEqual(0ull, modUp.mod.P11EnergyHits(), L"S4-H1: upstreamModified=true must NOT hit stage-0 P11");
-				Assert::AreEqual(1ull, modUp.mod.P11EnergyFallbacks() - upFbAfter1,
+				Assert::AreEqual(1ull, modUp.mod.P11EnergyHits(), L"S4-H1: upstreamModified=true must NOT hit stage-0 P11 on Frame 2");
+				Assert::AreEqual(1ull, modUp.mod.P11EnergyFallbacks(),
 					L"S4-H1: Frame 2 upstreamModified=true increments P11EnergyFallbacks by +1");
-				Assert::AreEqual(2ull, modUp.mod.P11EnergyFallbacks(),
-					L"S4-H1: 2-frame upstreamModified=true cumulative P11EnergyFallbacks == 2");
 				Assert::AreEqual(std::string("input plane modified by upstream entrance stage (pipelineStage > 0)"),
 					modUp.mod.LastP11EnergyFallback(), L"S4-H1: exact upstreamModified P11 decline reason");
 				const Image imgUp = Download(gpu, out2.planes[0].texture);
-				Assert::AreEqual(0.0, MaxAbsDiff(imgUp, imgCleanRef), 1e-3,
-					L"S6-M2: upstreamModified=true output must match clean unpoisoned restoration (<= 1e-3)");
-				Assert::IsTrue(MaxAbsDiff(imgUp, imgHit) > 1.0,
-					L"S6-M2: upstreamModified=true separates by >1.0 code from poisoned P11 negative control");
+				Assert::AreEqual(0.0, MaxAbsDiff(imgUp, imgNeutralRef), 1e-3,
+					L"W4-4 U1 + S4-H1: upstreamModified=true declines stage-0 P11 and holds exact neutral unit gain");
+				Assert::IsTrue(MaxAbsDiff(imgUp, imgHit) > 1.5,
+					L"S6-M2: upstreamModified=true separates by >1.5 codes from poisoned P11 negative control");
+				memo.OnSeal(p1.sequence);
 				memo.OnSeal(p2.sequence);
 			}
 
-			// 3. Cropped active-picture border (letterbox top=16, bottom=H-16 normalised): declines full-frame P11 visibly and matches clean cropped reference!
+			// 3. Cropped active-picture border (letterbox top=16, bottom=H-16 normalised): declines full-frame P11 visibly and holds neutral unit gain!
 			{
 				ModGuard modCrop(gpu);
 				TextureRestore::Params p1 = frameNoCut(701u), p2 = frameNoCut(702u);
 				p1.picture = cropRect;
 				p2.picture = cropRect;
-				p2.memo = &memo;
+				p1.memo = p2.memo = &memo;
 				pl_frame out1{}, out2{};
 				Assert::IsTrue(modCrop.mod.Apply(gpu, dev.dispatch, LumaFrame(sharpTex.tex), p1, out1, /*upstreamModified=*/false),
 					Wide(modCrop.mod.LastError()).c_str());
-				const uint64_t cropFbAfter1 = modCrop.mod.P11EnergyFallbacks();
-				Assert::AreEqual(1ull, cropFbAfter1, L"un-memoed Frame 1 counts 1 P11 fallback");
+				Assert::AreEqual(1ull, modCrop.mod.P11EnergyFallbacks(), L"cropped Frame 1 counts 1 P11 fallback");
 				Assert::IsTrue(modCrop.mod.Apply(gpu, dev.dispatch, LumaFrame(srcTex.tex), p2, out2, /*upstreamModified=*/false),
 					Wide(modCrop.mod.LastError()).c_str());
 				Assert::AreEqual(0ull, modCrop.mod.P11EnergyHits(), L"S4-H1: cropped active picture must NOT use uncropped P11");
-				Assert::AreEqual(1ull, modCrop.mod.P11EnergyFallbacks() - cropFbAfter1,
-					L"S4-H1: Frame 2 cropped active picture increments P11EnergyFallbacks by +1");
 				Assert::AreEqual(2ull, modCrop.mod.P11EnergyFallbacks(),
 					L"S4-H1: 2-frame cropped active picture cumulative P11EnergyFallbacks == 2");
 				Assert::AreEqual(std::string("cropped active-picture border (P11 spans frame rect)"),
 					modCrop.mod.LastP11EnergyFallback(), L"S4-H1: exact cropped-border P11 decline reason");
 				const Image imgCrop = Download(gpu, out2.planes[0].texture);
-				Assert::AreEqual(0.0, MaxAbsDiff(imgCrop, imgCleanCropRef), 1e-3,
-					L"S6-M2: cropped active-picture output must match clean cropped restoration (<= 1e-3)");
-				Assert::IsTrue(MaxAbsDiff(imgCrop, coarseImg) > 1.0,
-					L"S6-M2: cropped active-picture output restores >1.0 code vs un-restored coarse input");
+				Assert::AreEqual(0.0, MaxAbsDiff(imgCrop, imgNeutralCropRef), 1e-3,
+					L"W4-4 U1 + S4-H1: cropped active-picture declines full-frame P11 and holds exact neutral unit gain");
+				Assert::IsTrue(MaxAbsDiff(imgCrop, imgHit) > 1.5,
+					L"S6-M2: cropped active-picture separates by >1.5 codes from poisoned P11 negative control");
+				memo.OnSeal(p1.sequence);
 				memo.OnSeal(p2.sequence);
 			}
+		}
+
+		// W4-4 Red-Team (U1 retirement): bit-exact output when P11 re_s4 is present vs visible neutral unit-gain fallback
+		// (p11EnergyFallbacks > 0) when P11 is absent (memo == nullptr, unregistered memo, or re_s4 missing), paired with
+		// same-input active P11 restoration as the non-vacuous control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreP11ReS4BitExactAndAbsentNeutralFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreP11ReS4BitExactAndAbsentNeutralFallback)
+		{
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
+			};
+			struct ModGuard
+			{
+				pl_gpu gpu = nullptr;
+				TextureRestore::Module mod;
+				explicit ModGuard(pl_gpu g) : gpu(g) {}
+				~ModGuard() { mod.Release(gpu); }
+				ModGuard(const ModGuard&) = delete;
+				ModGuard& operator=(const ModGuard&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			std::mt19937 rng(881u);
+			const Image scene = Scene(kW, kH, rng, 18.0);
+			const Image in0 = Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, false, rng)), 4.0));
+			const Image in1 = Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, false, rng)), 26.0));
+			TexGuard tex0(gpu, UploadLuma(gpu, in0));
+			TexGuard tex1(gpu, UploadLuma(gpu, in1));
+			Assert::IsTrue(tex0.tex && tex1.tex, L"source textures uploaded");
+
+			P11MemoRig fullRig1(gpu), fullRig2(gpu), s2OnlyRig(gpu);
+			fullRig1.Offer(801u, in0, true);
+			fullRig1.Offer(802u, in1, true);
+			fullRig2.Offer(801u, in0, true);
+			fullRig2.Offer(802u, in1, true);
+			s2OnlyRig.Offer(801u, in0, false);   // re_s4 == nullptr
+			s2OnlyRig.Offer(802u, in1, false);
+
+			P11CpuModel cpuRef;
+			TextureRestore::Params cp0 = Frame(801u), cp1 = Frame(802u);
+			cp0.sceneReader = cp1.sceneReader = &NoCutReader;
+			(void)cpuRef.Frame(in0, cp0);
+			const Image wantCpu = cpuRef.Frame(in1, cp1);
+
+			auto runTwoFrames = [&](TextureRestore::Module& m, VpSkeleton::SkeletonMemo* memoPtr) -> Image {
+				pl_frame o0{}, o1{};
+				TextureRestore::Params p0 = cp0, p1 = cp1;
+				p0.memo = p1.memo = memoPtr;
+				Assert::IsTrue(m.Apply(gpu, dev.dispatch, LumaFrame(tex0.tex), p0, o0), Wide(m.LastError()).c_str());
+				Assert::IsTrue(m.Apply(gpu, dev.dispatch, LumaFrame(tex1.tex), p1, o1), Wide(m.LastError()).c_str());
+				return Download(gpu, o1.planes[0].texture);
+			};
+
+			ModGuard modFullA(gpu), modFullB(gpu), modNull(gpu), modS2Only(gpu);
+			const Image outFullA = runTwoFrames(modFullA.mod, &fullRig1.memo);
+			const Image outFullB = runTwoFrames(modFullB.mod, &fullRig2.memo);
+			const Image outNull = runTwoFrames(modNull.mod, nullptr);
+			const Image outS2Only = runTwoFrames(modS2Only.mod, &s2OnlyRig.memo);
+
+			// 1. P11 re_s4 present: deterministic bit-exact GPU output, zero fallbacks, tight CPU parity, active >1.0 code restoration.
+			Assert::IsTrue(outFullA.v == outFullB.v, L"W4-4: P11 re_s4 present output must be deterministic and bit-exact");
+			Assert::AreEqual(2ull, modFullA.mod.P11EnergyHits(), L"P11 re_s4 present hits P11 on both frames");
+			Assert::AreEqual(0ull, modFullA.mod.P11EnergyFallbacks(), L"P11 re_s4 present records zero fallbacks");
+			Assert::IsTrue(modFullA.mod.LastP11EnergyFallback().empty(), L"P11 re_s4 present clears LastP11EnergyFallback");
+			Assert::IsTrue(MaxAbsDiff(outFullA, wantCpu) <= 1.0, L"P11 re_s4 present matches P11CpuModel within 1.0 code");
+			Assert::IsTrue(MaxAbsDiff(outFullA, in1) > 1.0,
+				L"same-input non-vacuity control: P11 re_s4 present actively restores >1.0 code on coarse B-frame");
+
+			// 2. P11 absent (memo=nullptr) and re_s4 absent (s2-only P11): visible p11EnergyFallbacks > 0 and neutral unit gain.
+			Assert::AreEqual(0ull, modNull.mod.P11EnergyHits());
+			Assert::AreEqual(2ull, modNull.mod.P11EnergyFallbacks(), L"absent P11 increments P11EnergyFallbacks");
+			Assert::AreEqual(std::string("no skeleton memo bound"), modNull.mod.LastP11EnergyFallback());
+
+			Assert::AreEqual(0ull, modS2Only.mod.P11EnergyHits(), L"missing re_s4 must be declined by TryAcquireP11Bands");
+			Assert::AreEqual(2ull, modS2Only.mod.P11EnergyFallbacks(), L"missing re_s4 increments P11EnergyFallbacks");
+			Assert::AreEqual(std::string("P11 re_s4 missing or grid mismatch (required for grain level N)"),
+				modS2Only.mod.LastP11EnergyFallback());
+
+			Assert::IsTrue(outNull.v == outS2Only.v,
+				L"both absent-memo and missing-re_s4 fallbacks produce bit-identical neutral unit-gain output");
+			Assert::IsTrue(MaxAbsDiff(outNull, in1) <= 0.05,
+				L"neutral unit-gain fallback leaves input un-boosted (<= 0.05 code rounding)");
+			Assert::IsTrue(MaxAbsDiff(outFullA, outNull) > 1.0,
+				L"negative control: P11 re_s4 restoration diverges by >1.0 code from absent-P11 neutral fallback on the exact same input");
 		}
 	};
 }

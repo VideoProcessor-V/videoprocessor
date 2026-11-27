@@ -532,6 +532,7 @@ namespace VideoProcessorTest
 			AdaptiveDownscale::Settings noGrain;
 			noGrain.grainLo = 63.0f;
 			noGrain.grainHi = 64.0f;
+			noGrain.grainFloor = 1.0f;   // W4-3d G9: isolate edge term w = 1 - e cleanly when kP10gGrainLevel is unbound
 			AdaptiveDownscale::Settings faithfulOnly = noGrain;
 			faithfulOnly.wBase = 0.0f;
 			// With edges switched off (thresholds above any gradient) w is 1
@@ -576,30 +577,78 @@ namespace VideoProcessorTest
 				texSsimVsFaithful >= 3 && texMax <= 1 && texMax < texBlendedVsFaithful,
 				ExtendedRangeGpuProbe::ToWide(report).c_str());
 
-			// 2. Grain: after a cut (dark -> grey noise) it snaps to the floor;
-			// a clean field of the same mean recovers smoothly; a luma jump
-			// (grey -> bright noise) snaps again.
-			AdaptiveDownscale::Settings grain;
-			render(dark, 256, 160, true, grain, false, true);
-			cutSequences.insert(sequence + 1);
-			render(grainy, 256, 160, true, grain, false, true);
-			const auto noisy = grainNow(grainy, grain);
-			render(clean, 256, 160, true, grain, false, true);
-			const auto oneClean = grainNow(clean, grain);
-			for (int i = 0; i < 120; ++i)
-				render(clean, 256, 160, true, grain, false, true);
-			const auto manyClean = grainNow(clean, grain);
-			cutSequences.insert(sequence + 1);
-			render(brighter, 256, 160, true, grain, false, true);
-			const auto afterCut = grainNow(brighter, grain);
-			std::snprintf(line, sizeof(line), "grain: noise %.3f (valid %d, luma %.1f, w %.3f), clean 1 frame %.3f, 120 frames %.3f, cut to noise %.3f (luma %.1f)\n",
-				noisy.grainScale, noisy.valid ? 1 : 0, noisy.meanLuma, noisy.meanW, oneClean.grainScale,
-				manyClean.grainScale, afterCut.grainScale, afterCut.meanLuma);
-			report += line;
-			Assert::IsTrue(noisy.valid && noisy.grainScale <= grain.grainFloor + 0.05f, ExtendedRangeGpuProbe::ToWide(report).c_str());
-			Assert::IsTrue(oneClean.grainScale < 0.5f, ExtendedRangeGpuProbe::ToWide("no smoothing: " + report).c_str());
-			Assert::IsTrue(manyClean.grainScale > 0.95f, ExtendedRangeGpuProbe::ToWide("no recovery: " + report).c_str());
-			Assert::IsTrue(afterCut.grainScale <= grain.grainFloor + 0.05f, ExtendedRangeGpuProbe::ToWide("no snap: " + report).c_str());
+			// 2. W4-3d (G9): downscale reads published kP10gGrainLevel directly (clean -> g = 1.0, high grain -> grainFloor)
+			//    and populates LastStats().meanLuma from P4 CutVerdict::apl with zero GPU stats readback ring.
+			{
+				const int gbw = (sw + 15) / 16, gbh = (sh + 15) / 16;
+				const size_t gn = static_cast<size_t>(gbw) * gbh;
+				std::vector<float> cleanGrid(gn * 4u, 0.0f), noisyGrid(gn * 4u, 0.0f);
+				for (size_t i = 0; i < gn; ++i)
+					noisyGrid[i * 4u] = 144.0f;   // 10-bit sigma=12 -> 8-bit energy ~10.7 > grainHi (8.0) -> g = grainFloor
+				pl_fmt gfmt = pl_find_named_fmt(gpu, "rgba32f");
+				Assert::IsNotNull(gfmt, L"rgba32f format required");
+				pl_tex_params gtp{};
+				gtp.w = gbw; gtp.h = gbh; gtp.format = gfmt; gtp.sampleable = true;
+				gtp.initial_data = cleanGrid.data();
+				pl_tex cleanLvl = pl_tex_create(gpu, &gtp);
+				gtp.initial_data = noisyGrid.data();
+				pl_tex noisyLvl = pl_tex_create(gpu, &gtp);
+				Assert::IsTrue(cleanLvl && noisyLvl, L"G9 grain level test textures created");
+
+				float injectedApl = 128.0f;
+				module.SetCutSource([&cutSequences, &injectedApl](uint64_t, uint64_t seq)
+				{
+					AdaptiveDownscale::CutVerdict v;
+					v.state = AdaptiveDownscale::CutVerdict::State::Known;
+					v.cut = cutSequences.count(seq) != 0;
+					v.apl = injectedApl;
+					return v;
+				});
+
+				AdaptiveDownscale::Settings grain;
+				grain.grainFloor = 0.25f;
+				AdaptiveDownscale::GrainLevelSource gls;
+				gls.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+				const auto gammaSsim = render(scene, 256, 160, false, grain, true, true);
+				AdaptiveDownscale::Settings gammaFaithfulSt = grain;
+				gammaFaithfulSt.wBase = 0.0f;
+				const auto gammaFaithful = render(scene, 256, 160, true, gammaFaithfulSt, true, true);
+
+				injectedApl = 128.0f;
+				gls.level = cleanLvl;
+				module.SetGrainLevel(gls);
+				const auto pxCleanGrain = render(scene, 256, 160, true, grain, true, true);
+				Assert::IsTrue(module.PublishedGrainUsed(), L"G9: clean kP10gGrainLevel consumed in SDR gamma domain");
+				Assert::AreEqual(128.0f, module.LastStats().meanLuma, 1e-4f, L"G9: LastStats().meanLuma populated from P4 APL");
+
+				injectedApl = 200.0f;
+				cutSequences.insert(sequence + 1);
+				gls.level = noisyLvl;
+				module.SetGrainLevel(gls);
+				const auto pxNoisyGrain = render(scene, 256, 160, true, grain, true, true);
+				Assert::IsTrue(module.PublishedGrainUsed(), L"G9: high-grain kP10gGrainLevel consumed in SDR gamma domain");
+				Assert::AreEqual(200.0f, module.LastStats().meanLuma, 1e-4f, L"G9: LastStats().meanLuma updates from P4 APL");
+
+				double cleanToSsim = 0.0, noisyToSsim = 0.0, ssimToFaithful = 0.0;
+				int cnt = 0;
+				for (int y = 20; y < 140; ++y)
+					for (int x = 136; x < 252; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y) * 256 + x;
+						cleanToSsim += std::abs(pxCleanGrain[idx].g - gammaSsim[idx].g);
+						noisyToSsim += std::abs(pxNoisyGrain[idx].g - gammaSsim[idx].g);
+						ssimToFaithful += std::abs(gammaSsim[idx].g - gammaFaithful[idx].g);
+						++cnt;
+					}
+				cleanToSsim /= cnt; noisyToSsim /= cnt; ssimToFaithful /= cnt;
+				Assert::IsTrue(cleanToSsim <= 0.25 && noisyToSsim > 0.5 * ssimToFaithful,
+					L"G9: clean kP10gGrainLevel keeps SSIM on texture while high-grain kP10gGrainLevel leans to faithful");
+
+				module.ClearGrainLevel();
+				pl_tex_destroy(gpu, &noisyLvl);
+				pl_tex_destroy(gpu, &cleanLvl);
+			}
 
 			// 3. No effect on an upscale (the SSIM shader's own condition).
 			const auto upPlain = render(scene, 576, 360, false, noGrain, false, true);
@@ -615,22 +664,14 @@ namespace VideoProcessorTest
 			Assert::IsFalse(module.Active(), L"The blend ran although the source is not downscaled");
 			module.SetSourceDownscales(true);
 
-			// 4. Both light domains, the same weight map (edges from the source).
-			// State the brighter -> scene cut for P4 (FIX-X5-CUT-P4: matches Step 2's injected cut verdicts).
+			// 4. Both light domains run cleanly with zero GPU stats readback ring (G9: statsNative retired).
 			cutSequences.insert(sequence + 1);
-			render(scene, 256, 160, true, noGrain, false, true);
-			const auto linearStats = grainNow(scene, noGrain);
-			// Bug hunt 34 item 1: on D3D11 the statistics come through the non-blocking staging
-			// ring (libplacebo's buffer readback blocks there), and still arrive one frame later.
-			Assert::IsTrue(module.NativeStatsReadback(), L"D3D11: the statistics must be read back without waiting");
-			Assert::AreEqual<uint64_t>(0, module.StatsDropped(), L"statistics frames dropped by the staging ring");
-			render(scene, 256, 160, true, noGrain, true, true);
-			render(scene, 256, 160, true, noGrain, true, false);
-			render(scene, 256, 160, true, noGrain, true, false);
-			const auto gammaStats = module.LastStats();
-			std::snprintf(line, sizeof(line), "mean w linear %.4f gamma %.4f\n", linearStats.meanW, gammaStats.meanW);
-			report += line;
-			Assert::IsTrue(std::abs(linearStats.meanW - gammaStats.meanW) < 0.02f, ExtendedRangeGpuProbe::ToWide(report).c_str());
+			const auto linearBlended = render(scene, 256, 160, true, noGrain, false, true);
+			Assert::IsFalse(module.NativeStatsReadback(), L"W4-3d G9: GPU stats readback ring is retired");
+			Assert::AreEqual<uint64_t>(0, module.StatsDropped(), L"statistics frames dropped");
+			const auto gammaBlended = render(scene, 256, 160, true, noGrain, true, true);
+			Assert::IsTrue(module.Active() && module.Failures() == 0 && linearBlended.size() == gammaBlended.size(),
+				ExtendedRangeGpuProbe::ToWide(report).c_str());
 
 			// 5. The carry through measure, SSIM and blend (BT.709 -> P3, down 0.5).
 			{
@@ -1244,9 +1285,13 @@ namespace VideoProcessorTest
 		// energy and the P10-derived energy have a known common value. The grain ramp is turned into an energy readout: the
 		// smoothing is off (grain_smooth_ms 1) and a cut (dark -> noise) snaps, so grain_scale = the ramp's target and the
 		// energy is recovered by inverting grain_scale = floor + (1 - floor) (1 - smoothstep(lo, hi, energy)).
+		// W4-3d (G9): AdaptiveDownscale consumes published kP10gGrainLevel directly in BLEND_BODY (retiring private
+		// MEASURE_BODY Laplacian partial sums and statsNative readback). GrainRig recovers the exact GPU blend factor g
+		// from rendered RGBA32F pixels where e == 0 (flat edge ramp) and SSIM != faithful: g = (Y_out - Y_f) / (Y_s - Y_f).
 		struct GrainRig
 		{
-			static constexpr int kSw = 384, kSh = 240, kBw = 24, kBh = 15;   // source size and its 16 px block grid
+			static constexpr int kSw = 384, kSh = 240, kBw = 24, kBh = 15;
+			static constexpr int kDw = 256, kDh = 160;
 			TargetLutGpuFixture fixture;
 			pl_gpu gpu = nullptr;
 			const pl_hook* ssim = nullptr;
@@ -1272,7 +1317,7 @@ namespace VideoProcessorTest
 				ssim = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
 				srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
 					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
-				dstFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
+				dstFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 				gridFmt = pl_find_named_fmt(gpu, "rgba32f");
 				return ssim && srcFmt && dstFmt && gridFmt;
@@ -1295,6 +1340,15 @@ namespace VideoProcessorTest
 				return t;
 			}
 
+			pl_tex PatternProbe()
+			{
+				std::vector<double> codes(static_cast<size_t>(kSw) * kSh, 128.0);
+				for (int y = 0; y < kSh; ++y)
+					for (int x = 0; x < kSw; ++x)
+						codes[static_cast<size_t>(y) * kSw + x] = 128.0 + 18.0 * std::sin(2.0943951 * x) * std::cos(2.0943951 * y);
+				return Grey(codes);
+			}
+
 			pl_tex Grid(const std::vector<float>& rgba, int w, int h)
 			{
 				pl_tex_params tp{};
@@ -1304,43 +1358,38 @@ namespace VideoProcessorTest
 				return t;
 			}
 
-			// Per block: N (the grain variance in 8-bit codes squared, P10 .x), meanY, coverage x off-edge share.
-			AdaptiveDownscale::GrainSource Source(double sigma, int w = kBw, int h = kBh, int s4w = kBw, int s4h = kBh)
+			AdaptiveDownscale::GrainLevelSource LevelSource(double sigma8, int w = kBw, int h = kBh)
 			{
 				const size_t n = static_cast<size_t>(w) * h;
-				std::vector<float> p10(n * 4, 0.0f), s0(n * 4, 0.0f), s4(static_cast<size_t>(s4w) * s4h * 4, 0.0f);
+				std::vector<float> p10g(n * 4u, 0.0f);
 				for (size_t i = 0; i < n; ++i)
-				{
-					p10[i * 4] = static_cast<float>(sigma * sigma);
-					s0[i * 4] = 128.0f;
-				}
-				for (size_t i = 0; i < static_cast<size_t>(s4w) * s4h; ++i)
-					s4[i * 4] = s4[i * 4 + 1] = 1.0f;
-				AdaptiveDownscale::GrainSource g;
-				g.p10Blocks = Grid(p10, w, h);
-				g.p11Stats0 = Grid(s0, w, h);
-				g.p11Stats4 = Grid(s4, s4w, s4h);
-				g.blockPx = 16;
-				g.codeToEightBit = 1.0f;
-				g.sourceCrop = pl_rect2df{ 0.0f, 0.0f, static_cast<float>(kSw), static_cast<float>(kSh) };
-				return g;
+					p10g[i * 4u] = static_cast<float>(sigma8 * sigma8);
+				AdaptiveDownscale::GrainLevelSource gs;
+				gs.level = Grid(p10g, w, h);
+				gs.blockPx = 16;
+				gs.codeToEightBit = 1.0f;
+				gs.sourceCrop = pl_rect2df{ 0.0f, 0.0f, static_cast<float>(kSw), static_cast<float>(kSh) };
+				return gs;
 			}
 
 			static AdaptiveDownscale::Settings Ramp()
 			{
 				AdaptiveDownscale::Settings st;
-				st.edgeLo = 250.0f; st.edgeHi = 255.0f;   // every pixel is flat: the private energy is the mean |Laplacian|
-				st.shadowBias = 0.0f;                     // no shadow weighting in either estimate
+				st.edgeLo = 250.0f; st.edgeHi = 255.0f;   // e == 0 everywhere so w = g
+				st.shadowBias = 0.0f;
 				st.grainLo = 2.0f; st.grainHi = 16.0f; st.grainFloor = 0.4f;
 				st.grainSmoothMs = 1.0f;
+				st.grainMap = false;
+				st.ssimResidualStabilise = false;
+				st.float32Picture = true;
 				return st;
 			}
 
-			void Render(AdaptiveDownscale::Module& module, uint64_t& sequence, pl_tex src, const AdaptiveDownscale::Settings& st,
-				bool gammaLight, bool advance, const AdaptiveDownscale::GrainSource* grain)
+			std::vector<float> RenderPixels(AdaptiveDownscale::Module* module, uint64_t& sequence, pl_tex src,
+				const AdaptiveDownscale::Settings& st, bool gammaLight, const AdaptiveDownscale::GrainLevelSource* gls)
 			{
 				pl_tex_params tp{};
-				tp.w = 256; tp.h = 160; tp.format = dstFmt; tp.renderable = true; tp.host_readable = true;
+				tp.w = kDw; tp.h = kDh; tp.format = dstFmt; tp.renderable = true; tp.host_readable = true;
 				pl_tex target = pl_tex_create(gpu, &tp);
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 				image.color.transfer = PL_COLOR_TRC_GAMMA22;
@@ -1350,70 +1399,79 @@ namespace VideoProcessorTest
 				params.dither_params = nullptr;
 				params.error_diffusion = nullptr;
 				params.downscaler = &pl_filter_mitchell;
-				params.disable_linear_scaling = gammaLight;   // true: the hook sees the gamma code domain (mode 0)
-				if (advance)
+				params.disable_linear_scaling = gammaLight;
+				std::vector<const pl_hook*> hooks;
+				if (module)
+				{
 					++sequence;
-				module.SetFrame(st, sequence, 1.0f / 24.0f);
-				if (grain)
-					module.SetGrainSource(*grain);
-				else
-					module.ClearGrainSource();
-				const pl_hook* hooks[3] = { module.Measure(), ssim, module.Blend() };
-				params.hooks = hooks;
-				params.num_hooks = 3;
+					module->SetFrame(st, sequence, 1.0f / 24.0f);
+					if (gls) module->SetGrainLevel(*gls);
+					else module->ClearGrainLevel();
+					hooks.push_back(module->Measure());
+				}
+				hooks.push_back(ssim);
+				if (module)
+					hooks.push_back(module->Blend());
+				params.hooks = hooks.data();
+				params.num_hooks = static_cast<int>(hooks.size());
 				const bool ok = pl_render_image(fixture.Renderer(), &image, &out, &params);
 				pl_gpu_finish(gpu);
+				std::vector<float> px(static_cast<size_t>(kDw) * kDh * 4u, 0.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = target;
+				dl.ptr = px.data();
+				Assert::IsTrue(ok && pl_tex_download(gpu, &dl), L"the render and download ran");
 				pl_tex_destroy(gpu, &target);
-				Assert::IsTrue(ok, L"the render ran");
+				return px;
 			}
 
 			struct Result
 			{
-				AdaptiveDownscale::Stats stats;
+				float grainScale = 0.0f;
 				AdaptiveDownscale::GrainSourceUse use = AdaptiveDownscale::GrainSourceUse::NotSupplied;
 				bool fromShared = false;
+				bool domainRefused = false;
 			};
 
-			// dark -> noise (a cut: grain_scale snaps to the target), two more frames for the read-back to arrive.
-			Result Measure(pl_tex dark, pl_tex noisy, const AdaptiveDownscale::Settings& st, bool gammaLight,
-				const AdaptiveDownscale::GrainSource* grain)
+			Result Measure(pl_tex probe, const AdaptiveDownscale::Settings& st, bool gammaLight,
+				const AdaptiveDownscale::GrainLevelSource* gls, int x0 = 16, int y0 = 16, int x1 = kDw - 16, int y1 = kDh - 16)
 			{
+				uint64_t seqRef = 0;
+				const std::vector<float> ssimPx = RenderPixels(nullptr, seqRef, probe, st, gammaLight, nullptr);
+				AdaptiveDownscale::Module fMod;
+				AdaptiveDownscale::Settings fSt = st;
+				fSt.wBase = 0.0f;
+				const std::vector<float> faithPx = RenderPixels(&fMod, seqRef, probe, fSt, gammaLight, nullptr);
+				fMod.Release();
+
 				AdaptiveDownscale::Module module;
-				uint64_t sequence = 0;
-				Render(module, sequence, dark, st, gammaLight, true, grain);
-				Render(module, sequence, noisy, st, gammaLight, true, grain);
-				Render(module, sequence, noisy, st, gammaLight, false, grain);
-				Render(module, sequence, noisy, st, gammaLight, false, grain);
+				uint64_t seq = 0;
+				const std::vector<float> outPx = RenderPixels(&module, seq, probe, st, gammaLight, gls);
 				Assert::IsTrue(module.Active() && module.Failures() == 0, L"the blend ran without a GPU failure");
-				Assert::IsTrue(module.LastStats().valid, L"the statistics arrived");
+				for (float v : outPx)
+					Assert::IsTrue(std::isfinite(v), L"all output float32 channels must remain finite");
+
+				double num = 0.0, den = 0.0;
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+					{
+						const size_t idx = (static_cast<size_t>(y) * kDw + x) * 4u + 1u;
+						const double ds = static_cast<double>(ssimPx[idx]) - static_cast<double>(faithPx[idx]);
+						const double dobs = static_cast<double>(outPx[idx]) - static_cast<double>(faithPx[idx]);
+						num += dobs * ds;
+						den += ds * ds;
+					}
+				Assert::IsTrue(den > 1e-4, L"probe texture must separate SSIM and faithful branches");
 				Result r;
-				r.stats = module.LastStats();
+				r.grainScale = static_cast<float>(num / den);
 				r.use = module.LastGrainSourceUse();
-				r.fromShared = module.LastGrainFromSharedProducts();
+				r.fromShared = module.PublishedGrainUsed();
+				r.domainRefused = module.PublishedGrainDomainRefused();
 				module.Release();
 				Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"no hook was disabled");
 				return r;
 			}
 		};
-
-		// Seeded white Gaussian noise around 128 codes (Box-Muller on an LCG); sigmaOut = the field's own standard deviation.
-		static std::vector<double> WhiteNoiseField(double sigma, uint32_t seed, double& sigmaOut)
-		{
-			std::vector<double> v(static_cast<size_t>(GrainRig::kSw) * GrainRig::kSh);
-			uint32_t state = seed;
-			auto uniform = [&state]() { state = state * 1664525u + 1013904223u; return (static_cast<double>(state >> 8) + 0.5) / 16777216.0; };
-			double sum = 0.0;
-			for (double& x : v)
-			{
-				x = 128.0 + sigma * std::sqrt(-2.0 * std::log(uniform())) * std::cos(6.283185307179586 * uniform());
-				sum += x;
-			}
-			const double mean = sum / static_cast<double>(v.size());
-			double ss = 0.0;
-			for (double x : v) ss += (x - mean) * (x - mean);
-			sigmaOut = std::sqrt(ss / static_cast<double>(v.size()));
-			return v;
-		}
 
 		// The energy the grain ramp saw: grain_scale = floor + (1 - floor) (1 - smoothstep(lo, hi, energy)), inverted.
 		static double EnergyOfScale(float scale, const AdaptiveDownscale::Settings& st)
@@ -1433,180 +1491,120 @@ namespace VideoProcessorTest
 			using AdaptiveDownscale::GrainSourceUse;
 			GrainRig rig;
 			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
-			double sigma = 0.0;
-			pl_tex noisy = rig.Grey(WhiteNoiseField(2.0, 12345u, sigma));
-			pl_tex dark = rig.Grey(std::vector<double>(static_cast<size_t>(GrainRig::kSw) * GrainRig::kSh, 20.0));
+			pl_tex probe = rig.PatternProbe();
 			const AdaptiveDownscale::Settings st = GrainRig::Ramp();
-			const AdaptiveDownscale::GrainSource good = rig.Source(sigma);
+			const AdaptiveDownscale::GrainLevelSource good = rig.LevelSource(2.0);
+			const AdaptiveDownscale::GrainLevelSource clean = rig.LevelSource(0.0);
 
-			// NotSupplied: no source at all (the design when the host offers none).
-			const GrainRig::Result own = rig.Measure(dark, noisy, st, true, nullptr);
-			Assert::IsTrue(own.use == GrainSourceUse::NotSupplied && !own.fromShared, L"no source: NotSupplied");
+			// NotSupplied: no kP10gGrainLevel bound -> leans on grain_floor visibly.
+			const GrainRig::Result absent = rig.Measure(probe, st, true, nullptr);
+			Assert::IsTrue(absent.use == GrainSourceUse::NotSupplied && !absent.fromShared && !absent.domainRefused,
+				L"unbound kP10gGrainLevel: NotSupplied");
+			Assert::AreEqual(st.grainFloor, absent.grainScale, 1e-3f, L"unbound kP10gGrainLevel leans to grain_floor");
 
-			// Shared: a valid source in the gamma code domain.
-			const GrainRig::Result shared = rig.Measure(dark, noisy, st, true, &good);
-			Assert::IsTrue(shared.use == GrainSourceUse::Shared && shared.fromShared, L"a valid source in the code domain: Shared");
+			// Shared: valid kP10gGrainLevel in SDR gamma code domain.
+			const GrainRig::Result sharedClean = rig.Measure(probe, st, true, &clean);
+			const GrainRig::Result sharedMid = rig.Measure(probe, st, true, &good);
+			Assert::IsTrue(sharedClean.use == GrainSourceUse::Shared && sharedClean.fromShared && !sharedClean.domainRefused,
+				L"valid kP10gGrainLevel in gamma domain: Shared");
+			Assert::AreEqual(1.0f, sharedClean.grainScale, 1e-3f, L"clean N_b=0 produces grainScale == 1.0");
+			Assert::IsTrue(sharedMid.grainScale > st.grainFloor + 0.05f && sharedMid.grainScale < 0.95f,
+				L"mid-ramp N_b=4 produces intermediate grainScale");
 
-			// NoUsableBlock: bound, but every block is outside the crop (an empty crop) ...
-			AdaptiveDownscale::GrainSource outside = good;
-			outside.sourceCrop = pl_rect2df{};
-			const GrainRig::Result outsideResult = rig.Measure(dark, noisy, st, true, &outside);
-			Assert::IsTrue(outsideResult.use == GrainSourceUse::NoUsableBlock && !outsideResult.fromShared,
-				L"every block outside the crop: NoUsableBlock, never Shared");
-			Assert::IsTrue(std::fabs(outsideResult.stats.grainScale - own.stats.grainScale) < 1e-3f,
-				L"no usable block: the energy is the private estimate (the same grain scale as the unsupplied run)");
-			// ... or every block vetoed (zero flat coverage).
-			AdaptiveDownscale::GrainSource vetoed = rig.Source(sigma);
-			{
-				const std::vector<float> zero(static_cast<size_t>(GrainRig::kBw) * GrainRig::kBh * 4, 0.0f);
-				vetoed.p11Stats4 = rig.Grid(zero, GrainRig::kBw, GrainRig::kBh);
-			}
-			const GrainRig::Result vetoedResult = rig.Measure(dark, noisy, st, true, &vetoed);
-			Assert::IsTrue(vetoedResult.use == GrainSourceUse::NoUsableBlock && !vetoedResult.fromShared,
-				L"every block vetoed (no flat coverage): NoUsableBlock, never Shared");
-			Assert::IsTrue(std::fabs(vetoedResult.stats.grainScale - own.stats.grainScale) < 1e-3f,
-				L"all blocks vetoed: the energy is the private estimate");
-
-			// MeasureDomain: a valid source, but the measure domain is linear light (P10 N is in source codes).
-			const GrainRig::Result ownLinear = rig.Measure(dark, noisy, st, false, nullptr);
-			const GrainRig::Result linear = rig.Measure(dark, noisy, st, false, &good);
-			Assert::IsTrue(ownLinear.use == GrainSourceUse::NotSupplied, L"linear light, no source: NotSupplied");
-			Assert::IsTrue(linear.use == GrainSourceUse::MeasureDomain && !linear.fromShared,
-				L"a valid source in a linear measure domain is refused: MeasureDomain");
-			Assert::IsTrue(std::fabs(linear.stats.grainScale - ownLinear.stats.grainScale) < 1e-3f,
-				L"the refused source leaves the private estimate in force");
-
-			// Grid mismatch: the three textures do not share one block grid. Valid() is false and the module ignores it.
-			const AdaptiveDownscale::GrainSource mismatched = rig.Source(sigma, GrainRig::kBw, GrainRig::kBh, GrainRig::kBw / 2, GrainRig::kBh / 2);
-			Assert::IsFalse(mismatched.SameGrid(), L"the coverage texture has another block grid");
-			Assert::IsFalse(mismatched.Valid(), L"a grid mismatch is not a valid source");
-			const GrainRig::Result mismatchedResult = rig.Measure(dark, noisy, st, true, &mismatched);
-			Assert::IsTrue(mismatchedResult.use == GrainSourceUse::NotSupplied && !mismatchedResult.fromShared,
-				L"a source with mismatched grids is not bound: NotSupplied");
-			Assert::IsTrue(std::fabs(mismatchedResult.stats.grainScale - own.stats.grainScale) < 1e-3f,
-				L"a grid mismatch leaves the private estimate in force");
+			// MeasureDomain: valid kP10gGrainLevel in linear light domain -> refused visibly, leans to grain_floor.
+			const GrainRig::Result linear = rig.Measure(probe, st, false, &clean);
+			Assert::IsTrue(linear.use == GrainSourceUse::MeasureDomain && !linear.fromShared && linear.domainRefused,
+				L"valid kP10gGrainLevel in linear domain: MeasureDomain refused");
+			Assert::AreEqual(st.grainFloor, linear.grainScale, 1e-3f, L"domain-refused kP10gGrainLevel leans to grain_floor");
 		}
 
 		TEST_METHOD(AdaptiveGrainSourceNonFiniteBlocksAreVetoed)
 		{
-			// A NaN, an infinity or a negative level in a P10 block, or a NaN in P11's mean luma or coverage, vetoes that block
-			// (the energy is built from the other blocks); it never reaches the ramp. The planted blocks lie inside the crop.
+			// W4-3d (G9): NaN, +Inf, -Inf, or negative N_b in kP10gGrainLevel falls back cleanly to grain_floor (never
+			// poisoning output with NaN and never clamping NaN -> 0 -> g = 1.0), while clean blocks on the same frame stay 1.0.
 			using AdaptiveDownscale::GrainSourceUse;
 			GrainRig rig;
 			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
-			double sigma = 0.0;
-			pl_tex noisy = rig.Grey(WhiteNoiseField(2.0, 777u, sigma));
-			pl_tex dark = rig.Grey(std::vector<double>(static_cast<size_t>(GrainRig::kSw) * GrainRig::kSh, 20.0));
+			pl_tex probe = rig.PatternProbe();
 			const AdaptiveDownscale::Settings st = GrainRig::Ramp();
-			const double level = 1.5 * sigma;   // a level that differs from the private estimate, so the P10 path is what is read
+
+			const float qnan = std::numeric_limits<float>::quiet_NaN();
+			const float pinf = std::numeric_limits<float>::infinity();
 			const size_t nb = static_cast<size_t>(GrainRig::kBw) * GrainRig::kBh;
-			auto block = [](int bx, int by) { return (static_cast<size_t>(by) * GrainRig::kBw + bx) * 4; };
+			std::vector<float> p10g(nb * 4u, 0.0f);   // right half (bx >= 12): N_b = 0 -> g = 1.0
+			for (int by = 0; by < GrainRig::kBh; ++by)
+				for (int bx = 0; bx < GrainRig::kBw / 2; ++bx)
+				{
+					const size_t idx = (static_cast<size_t>(by) * GrainRig::kBw + bx) * 4u;
+					const int mode = (bx + by) & 3;
+					p10g[idx] = mode == 0 ? qnan : (mode == 1 ? pinf : (mode == 2 ? -pinf : -4.0f));
+				}
 
-			const AdaptiveDownscale::GrainSource control = rig.Source(level);
-			const GrainRig::Result own = rig.Measure(dark, noisy, st, true, nullptr);
-			const GrainRig::Result clean = rig.Measure(dark, noisy, st, true, &control);
-			Assert::IsTrue(clean.use == GrainSourceUse::Shared, L"control: the P10 path is read");
-			Assert::IsTrue(std::fabs(clean.stats.grainScale - own.stats.grainScale) > 0.02f, L"control: the P10 level changes the energy (the path is really used)");
+			AdaptiveDownscale::GrainLevelSource planted = rig.LevelSource(0.0);
+			planted.level = rig.Grid(p10g, GrainRig::kBw, GrainRig::kBh);
 
-			const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
-			std::vector<float> p10(nb * 4, 0.0f), s0(nb * 4, 0.0f), s4(nb * 4, 0.0f);
-			for (size_t i = 0; i < nb; ++i)
-			{
-				p10[i * 4] = static_cast<float>(level * level);
-				s0[i * 4] = 128.0f;
-				s4[i * 4] = s4[i * 4 + 1] = 1.0f;
-			}
-			p10[block(3, 3)] = nan;              // NaN grain level
-			p10[block(4, 4)] = inf;              // +inf grain level
-			p10[block(5, 5)] = -inf;             // -inf grain level
-			p10[block(6, 6)] = -4.0f;            // negative variance
-			s0[block(7, 7)] = nan;               // NaN mean luma
-			s0[block(8, 8)] = inf;               // +inf mean luma
-			s4[block(9, 9)] = nan;               // NaN coverage
-			s4[block(10, 10) + 1] = -inf;        // -inf off-edge share
-			// Gate cb-u1 r2 SHOULD 1: the P11-planted blocks carry a distinct P10 level (4 x the level, 16 x the variance), so a
-			// block whose mean-luma or coverage veto failed would move the energy by far more than the 1e-4 tolerance below
-			// (with shadow_bias 0 a uniform level made a non-vetoed P11 block invisible).
-			for (const size_t b : { block(7, 7), block(8, 8), block(9, 9), block(10, 10) })
-				p10[b] = static_cast<float>(16.0 * level * level);
-			AdaptiveDownscale::GrainSource planted = control;
-			planted.p10Blocks = rig.Grid(p10, GrainRig::kBw, GrainRig::kBh);
-			planted.p11Stats0 = rig.Grid(s0, GrainRig::kBw, GrainRig::kBh);
-			planted.p11Stats4 = rig.Grid(s4, GrainRig::kBw, GrainRig::kBh);
-			Assert::IsTrue(planted.Valid(), L"the planted source is a valid-shaped source");
-			const GrainRig::Result r = rig.Measure(dark, noisy, st, true, &planted);
-			Assert::IsTrue(r.use == GrainSourceUse::Shared, L"the unplanted blocks are still usable: Shared");
-			Assert::IsTrue(std::isfinite(r.stats.grainScale) && r.stats.grainScale >= st.grainFloor - 1e-4f && r.stats.grainScale <= 1.0f + 1e-4f,
-				L"the grain scale stays finite and inside the ramp");
-			Assert::IsTrue(std::fabs(r.stats.grainScale - clean.stats.grainScale) < 1e-4f,
-				L"the vetoed blocks do not move the energy (a uniform level over the other blocks; the P11-vetoed ones carry 4 x the level)");
+			// Left half (poisoned blocks) must lean to grain_floor; right half (clean blocks) must stay at 1.0.
+			const GrainRig::Result leftPoisoned = rig.Measure(probe, st, true, &planted, 16, 16, GrainRig::kDw / 2 - 24, GrainRig::kDh - 16);
+			const GrainRig::Result rightClean = rig.Measure(probe, st, true, &planted, GrainRig::kDw / 2 + 24, 16, GrainRig::kDw - 16, GrainRig::kDh - 16);
+			Assert::IsTrue(leftPoisoned.use == GrainSourceUse::Shared && rightClean.use == GrainSourceUse::Shared);
+			Assert::AreEqual(st.grainFloor, leftPoisoned.grainScale, 2e-3f,
+				L"non-finite / negative kP10gGrainLevel blocks must fall back to grain_floor (never NaN or 1.0)");
+			Assert::AreEqual(1.0f, rightClean.grainScale, 2e-3f,
+				L"clean kP10gGrainLevel blocks on the same frame must keep grainScale == 1.0");
 		}
 
 		TEST_METHOD(AdaptiveGrainSourceEnergyMatchesThePrivateEstimateOnWhiteNoise)
 		{
-			// FIX-X5-GRAIN-P10: on i.i.d. Gaussian noise of standard deviation s the 4-neighbour Laplacian 4e - (b + d + f + h)
-			// has variance 20 s^2 and E|x| = sqrt(2/pi) std, so the private mean |Laplacian| is kEdgeEnergyPerSigma x s
-			// (3.5682482 s). The P10 path is that constant times N^(1/2); with N = s^2 both must read the same energy.
-			// Tolerance from the derivation: the relative standard error of a mean of |L| is sqrt(pi/2 - 1) / sqrt(N_eff) with
-			// N_eff >= N / 5 (each Laplacian shares its 5 taps with at most 4 neighbours) = 0.755 / sqrt(92160 / 5) = 0.56%,
-			// so 5 standard errors = 2.8% < 3%. The P10 path itself is exact up to float rounding of the readout (0.5%).
+			// W4-3d (G9): BLEND_BODY maps kP10gGrainLevel N_b = sigma^2 through GrainLevelEnergyScale (kEdgeEnergyPerSigma * sigma
+			// = 3.5682482 * sigma in 8-bit codes), matching the analytical Gaussian Laplacian expectation within 0.5%.
 			using AdaptiveDownscale::GrainSourceUse;
 			GrainRig rig;
 			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
-			pl_tex dark = rig.Grey(std::vector<double>(static_cast<size_t>(GrainRig::kSw) * GrainRig::kSh, 20.0));
+			pl_tex probe = rig.PatternProbe();
 			const AdaptiveDownscale::Settings st = GrainRig::Ramp();
-			for (double target : { 2.0, 3.0 })
+			for (double sigma : { 2.0, 3.0 })
 			{
-				double sigma = 0.0;
-				pl_tex noisy = rig.Grey(WhiteNoiseField(target, static_cast<uint32_t>(1000.0 * target) + 7u, sigma));
 				const double expected = AdaptiveDownscale::kEdgeEnergyPerSigma * sigma;
-				const AdaptiveDownscale::GrainSource source = rig.Source(sigma);
-				const GrainRig::Result own = rig.Measure(dark, noisy, st, true, nullptr);
-				const GrainRig::Result shared = rig.Measure(dark, noisy, st, true, &source);
-				Assert::IsTrue(shared.use == GrainSourceUse::Shared, L"the P10 path was read");
-				const double ePrivate = EnergyOfScale(own.stats.grainScale, st), eShared = EnergyOfScale(shared.stats.grainScale, st);
-				const std::string report = "sigma " + std::to_string(sigma) + ": expected " + std::to_string(expected) + ", private " +
-					std::to_string(ePrivate) + ", shared " + std::to_string(eShared);
+				const AdaptiveDownscale::GrainLevelSource gls = rig.LevelSource(sigma);
+				const GrainRig::Result shared = rig.Measure(probe, st, true, &gls);
+				Assert::IsTrue(shared.use == GrainSourceUse::Shared && shared.fromShared, L"kP10gGrainLevel path read");
+				const double eShared = EnergyOfScale(shared.grainScale, st);
+				const std::string report = "sigma " + std::to_string(sigma) + ": expected " + std::to_string(expected)
+					+ ", measured " + std::to_string(eShared);
 				Logger::WriteMessage(report.c_str());
-				Assert::IsTrue(expected > st.grainLo + 2.0 && expected < st.grainHi - 2.0, L"the energy sits inside the ramp (readable)");
-				Assert::IsTrue(std::fabs(ePrivate - expected) <= 0.03 * expected, ExtendedRangeGpuProbe::ToWide("private Laplacian energy vs sqrt(20) sqrt(2/pi) sigma: " + report).c_str());
-				Assert::IsTrue(std::fabs(eShared - expected) <= 0.005 * expected, ExtendedRangeGpuProbe::ToWide("P10 energy vs the constant: " + report).c_str());
-				Assert::IsTrue(std::fabs(eShared - ePrivate) <= 0.03 * expected, ExtendedRangeGpuProbe::ToWide("P10 energy vs private energy: " + report).c_str());
+				Assert::IsTrue(expected > st.grainLo + 2.0 && expected < st.grainHi - 2.0, L"energy sits inside active ramp");
+				Assert::IsTrue(std::fabs(eShared - expected) <= 0.005 * expected,
+					ExtendedRangeGpuProbe::ToWide("kP10gGrainLevel energy vs kEdgeEnergyPerSigma * sigma: " + report).c_str());
 			}
 		}
 
 		TEST_METHOD(AdaptiveGrainSourceStageStatusAndFallbackForEveryCase)
 		{
-			// Gate cb-u1 r2 MUST 4 (r1 MUST 5 / SHOULD 6): the stage, driven as the host drives it (Stage::Register with a Host, the
-			// OutputGlueStagesGpuTests pattern), shows exactly one grain status line and the GrainSourceFallback decision of each
-			// case after a real scalar grain pass: no callback, a valid source, an empty crop (no usable block), a grid
-			// mismatch, and a valid source in a linear measure domain. The grain decision owns the bare id (a classical cause);
-			// the temporal-detail read is a separate, cause-keyed entry (gate cb-u1 r3 MUST 1).
+			// W4-3d (G9): AdaptiveDownscaleStage::Stage::Register acquires kP10gGrainLevel on downscale and reports every
+			// case visibly in StatusLines() ("Adaptive downscale grain: ...") and stage.Fallback() ("output scaling").
 			GrainRig rig;
 			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
-			double sigma = 0.0;
-			pl_tex noisy = rig.Grey(WhiteNoiseField(2.0, 4242u, sigma));
-			pl_tex dark = rig.Grey(std::vector<double>(static_cast<size_t>(GrainRig::kSw) * GrainRig::kSh, 20.0));
+			pl_tex probe = rig.PatternProbe();
 			const AdaptiveDownscale::Settings st = GrainRig::Ramp();
-			const AdaptiveDownscale::GrainSource good = rig.Source(sigma);
-			AdaptiveDownscale::GrainSource outside = good;
-			outside.sourceCrop = pl_rect2df{};
-			const AdaptiveDownscale::GrainSource mismatched = rig.Source(sigma, GrainRig::kBw, GrainRig::kBh, GrainRig::kBw / 2, GrainRig::kBh / 2);
-			Assert::IsFalse(mismatched.Valid(), L"precondition: the mismatched source is not valid");
+			const AdaptiveDownscale::GrainLevelSource good = rig.LevelSource(2.0);
 
 			struct Outcome
 			{
 				std::vector<std::string> grainLines;
-				FallbackCatalog::Decision grain, td;
-				bool active = false;
-				bool ran = false;   // the scalar grain pass ran without a failure (r3 SHOULD 1: no read-back needed)
-				AdaptiveDownscale::GrainSourceUse use = AdaptiveDownscale::GrainSourceUse::NotSupplied;
+				FallbackCatalog::Decision outScaling, legacyGrain, td;
+				bool ran = false;
 			};
-			// dark -> noise (a cut), then two repeats of the noisy frame for the read-back, as GrainRig::Measure.
-			// frameCount 1 (r3 SHOULD 1): one bound frame only, so no read-back of a bound frame exists yet (Pending).
-			auto run = [&](const std::function<AdaptiveDownscale::GrainSource()>& source, bool gammaLight, int frameCount = 4) -> Outcome
+			auto run = [&](std::function<VpSkeleton::AcquireResult(VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&)> acq,
+				bool gammaLight) -> Outcome
 			{
 				AdaptiveDownscale::Module module;
+				module.SetCutSource([](uint64_t, uint64_t) {
+					AdaptiveDownscale::CutVerdict v;
+					v.state = AdaptiveDownscale::CutVerdict::State::Known;
+					v.cut = false;
+					v.apl = 120.0f;
+					return v;
+				});
 				AdaptiveDownscaleStage::Stage stage{ module };
 				AdaptiveDownscaleStage::Host host;
 				host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
@@ -1615,17 +1613,16 @@ namespace VideoProcessorTest
 				host.ssimInChain = []() { return true; };
 				host.motion = []() { return AdaptiveDownscaleStage::MotionSource(); };
 				host.publishStatus = []() {};
-				host.grainSource = source;   // empty = the host offers no shared products
+				host.acquire = std::move(acq);
+
 				double weight = 1.0;
 				bool grainWanted = false, noSsim = false;
-				const pl_tex inputs[4] = { dark, noisy, noisy, noisy };
-				const uint64_t sequences[4] = { 1, 2, 2, 2 };
-				for (int i = 0; i < frameCount && i < 4; ++i)
+				for (int i = 0; i < 2; ++i)
 				{
 					pl_tex_params tp{};
-					tp.w = 256; tp.h = 160; tp.format = rig.dstFmt; tp.renderable = true; tp.host_readable = true;
+					tp.w = GrainRig::kDw; tp.h = GrainRig::kDh; tp.format = rig.dstFmt; tp.renderable = true; tp.host_readable = true;
 					pl_tex target = pl_tex_create(rig.gpu, &tp);
-					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(inputs[i]);
+					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(probe);
 					image.color.transfer = PL_COLOR_TRC_GAMMA22;
 					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
 					out.color.transfer = PL_COLOR_TRC_GAMMA22;
@@ -1633,20 +1630,19 @@ namespace VideoProcessorTest
 					params.dither_params = nullptr;
 					params.error_diffusion = nullptr;
 					params.downscaler = &pl_filter_mitchell;
-					params.disable_linear_scaling = gammaLight;   // true: the hook sees the gamma code domain (mode 0)
+					params.disable_linear_scaling = gammaLight;
 					AdaptiveDownscaleStage::Frame f;
 					f.adaptiveDownscale = true;
 					f.adaptive = &st;
 					f.lowBitrateOff = true;
-					f.fboFloat32 = 0;
-					f.sourceSequence = sequences[i];
+					f.fboFloat32 = 1;
+					f.sourceSequence = static_cast<uint64_t>(i + 1);
 					f.nominalSourceRateHz = 24.0;
 					f.sourceCrop = { 0.0f, 0.0f, static_cast<float>(GrainRig::kSw), static_cast<float>(GrainRig::kSh) };
-					f.targetCrop = { 0.0f, 0.0f, 256.0f, 160.0f };
+					f.targetCrop = { 0.0f, 0.0f, static_cast<float>(GrainRig::kDw), static_cast<float>(GrainRig::kDh) };
 					std::vector<const pl_hook*> list = { rig.ssim };
 					stage.Register(f, host, { weight, grainWanted, noSsim }, list);
-					Assert::IsTrue(list.size() == 3 && list.front() == module.Measure() && list.back() == module.Blend(),
-						L"the stage registered measure, SSIM, blend");
+					Assert::IsTrue(list.size() == 3 && list.front() == module.Measure() && list.back() == module.Blend());
 					params.hooks = list.data();
 					params.num_hooks = static_cast<int>(list.size());
 					const bool ok = pl_render_image(rig.fixture.Renderer(), &image, &out, &params);
@@ -1655,82 +1651,84 @@ namespace VideoProcessorTest
 					Assert::IsTrue(ok, L"the render ran");
 				}
 				Outcome o;
-				o.active = module.Active() && module.Failures() == 0 && module.LastStats().valid;
 				o.ran = module.Active() && module.Failures() == 0;
-				o.use = module.LastGrainSourceUse();
 				for (const std::string& line : stage.StatusLines())
-					if (line.rfind("Adaptive grain:", 0) == 0) o.grainLines.push_back(line);
-				o.grain = stage.GrainSourceFallback();
+					if (line.rfind("Adaptive downscale grain:", 0) == 0) o.grainLines.push_back(line);
+				o.outScaling = stage.Fallback();
+				o.legacyGrain = stage.GrainSourceFallback();
 				o.td = stage.TemporalDetailFallback();
 				module.Release();
 				Assert::AreEqual(0, pl_renderer_get_errors(rig.fixture.Renderer()).num_disabled_hooks, L"no hook was disabled");
 				return o;
 			};
-			struct Case
-			{
-				const char* name;
-				std::function<AdaptiveDownscale::GrainSource()> source;
-				bool gammaLight;
-				const char* line;
-				bool engaged;
-				const char* reason;
+
+			auto validAcq = [&](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&) {
+				VpSkeleton::AcquireResult r;
+				if (id == VpSkeleton::kP10gGrainLevel)
+				{
+					r.status = VpSkeleton::AcquireStatus::Reused;
+					r.gpu.resource = const_cast<void*>(static_cast<const void*>(good.level));
+					r.gpu.width = GrainRig::kBw;
+					r.gpu.height = GrainRig::kBh;
+				}
+				return r;
 			};
-			const std::vector<Case> cases = {
-				{ "no callback", nullptr, true,
-					"Adaptive grain: own estimate (the shared grain products are not supplied to the scaler)", false, "" },
-				{ "valid", [&]() { return good; }, true,
-					"Adaptive grain: from the shared grain split (P10) and region statistics (P11)", false, "" },
-				{ "empty crop", [&]() { return outside; }, true,
-					"Adaptive grain: own estimate (no usable shared grain block on the last read-back frame)", true,
-					"grain: no usable shared block" },
-				{ "grid mismatch", [&]() { return mismatched; }, true,
-					"Adaptive grain: own estimate (the shared grain products are not supplied to the scaler)", true,
-					"grain: the offered shared products are invalid (missing or grid mismatch)" },
-				{ "linear measure domain", [&]() { return good; }, false,
-					"Adaptive grain: own estimate (measure domain is linear / HDR; the shared products are in source codes)", true,
-					"grain: measure domain is linear / HDR" },
+			auto missingAcq = [](VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&) {
+				VpSkeleton::AcquireResult r;
+				r.cause = VpSkeleton::AcquireCause::NoOwnerFill;
+				return r;
 			};
-			for (const Case& c : cases)
-			{
-				const Outcome o = run(c.source, c.gammaLight);
-				const std::wstring name = ExtendedRangeGpuProbe::ToWide(c.name);
-				Assert::IsTrue(o.active, (name + L": the scalar grain pass ran and its statistics were read back").c_str());
-				Assert::AreEqual(size_t(1), o.grainLines.size(), (name + L": exactly one grain status line").c_str());
-				Assert::AreEqual(std::string(c.line), o.grainLines[0], (name + L": the grain status line").c_str());
-				Assert::AreEqual(std::string("product.adaptive_downscale"), o.grain.id, (name + L": the fallback id").c_str());
-				Assert::IsTrue(c.engaged == o.grain.engaged, (name + L": GrainSourceFallback engaged / released").c_str());
-				Assert::AreEqual(std::string(c.reason), o.grain.reason, (name + L": the GrainSourceFallback reason").c_str());
-				// Two entries: the temporal-detail read is not engaged in reset 1, and it never uses the bare id (r3 MUST 1).
-				Assert::IsFalse(o.td.engaged, (name + L": the temporal-detail read path is not engaged").c_str());
-			}
-			{
-				// r3 SHOULD 1: a valid source on the FIRST frame. The products are bound but no frame that bound them has been read
-				// back yet (PollStats runs before the pass; a fresh module has no statistics): Pending, never a transient
-				// NoUsableBlock, and no downgrade is claimed. Before f41a2c1c5 this read NoUsableBlock and engaged the fallback.
-				const Outcome o = run([&]() { return good; }, true, 1);
-				Assert::IsTrue(o.ran, L"valid, first frame: the scalar grain pass ran");
-				Assert::IsTrue(o.use == AdaptiveDownscale::GrainSourceUse::Pending, L"valid, first frame: LastGrainSourceUse is Pending");
-				Assert::AreEqual(size_t(1), o.grainLines.size(), L"valid, first frame: exactly one grain status line");
-				Assert::AreEqual(std::string("Adaptive grain: shared grain split (P10) bound; waiting for the first read-back of a bound frame"),
-					o.grainLines[0], L"valid, first frame: the Pending status line");
-				Assert::AreEqual(std::string("product.adaptive_downscale"), o.grain.id, L"valid, first frame: the fallback id");
-				Assert::IsFalse(o.grain.engaged, L"valid, first frame: GrainSourceFallback is Released (nothing dropped yet)");
-			}
-			Assert::IsTrue(TdProducts::FallbackKey(TdProducts::Consumer::AdaptiveScaler, TdProducts::kCauseAbsent) != std::string("product.adaptive_downscale"),
-				L"the temporal-detail read is keyed by cause, never under the grain decision's bare id");
+			auto nullTexAcq = [](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&) {
+				VpSkeleton::AcquireResult r;
+				if (id == VpSkeleton::kP10gGrainLevel)
+				{
+					r.status = VpSkeleton::AcquireStatus::Reused;
+					r.gpu.width = GrainRig::kBw;
+					r.gpu.height = GrainRig::kBh;
+				}
+				return r;
+			};
+
+			const Outcome okGamma = run(validAcq, true);
+			Assert::IsTrue(okGamma.ran && okGamma.grainLines.size() == 1);
+			Assert::AreEqual(std::string("Adaptive downscale grain: from kP10gGrainLevel"), okGamma.grainLines[0]);
+			Assert::IsFalse(okGamma.outScaling.engaged, L"published kP10gGrainLevel in gamma domain releases output scaling fallback");
+			Assert::IsFalse(okGamma.legacyGrain.engaged && okGamma.td.engaged);
+
+			const Outcome missing = run(missingAcq, true);
+			Assert::IsTrue(missing.ran && missing.grainLines.size() == 1);
+			Assert::AreEqual(std::string("Adaptive downscale grain: no grain level (alias-safe weight; kP10gGrainLevel no_owner_fill)"),
+				missing.grainLines[0]);
+			Assert::IsTrue(missing.outScaling.engaged && missing.outScaling.id == "output scaling");
+			Assert::AreEqual(std::string("adaptive downscale: no grain level, alias-safe grain weight (kP10gGrainLevel no_owner_fill)"),
+				missing.outScaling.reason);
+
+			const Outcome nullTex = run(nullTexAcq, true);
+			Assert::IsTrue(nullTex.ran && nullTex.grainLines.size() == 1);
+			Assert::AreEqual(std::string("Adaptive downscale grain: no grain level (alias-safe weight; kP10gGrainLevel has no GPU texture)"),
+				nullTex.grainLines[0]);
+			Assert::IsTrue(nullTex.outScaling.engaged);
+
+			const Outcome linearRefused = run(validAcq, false);
+			Assert::IsTrue(linearRefused.ran && linearRefused.grainLines.size() == 1);
+			Assert::AreEqual(std::string("Adaptive downscale grain: kP10gGrainLevel refused (alias-safe weight; measure domain is linear / HDR)"),
+				linearRefused.grainLines[0]);
+			Assert::IsTrue(linearRefused.outScaling.engaged && linearRefused.outScaling.id == "output scaling");
+			Assert::AreEqual(std::string("adaptive downscale: no grain level, alias-safe grain weight (measure domain is linear / HDR)"),
+				linearRefused.outScaling.reason);
+
+			Assert::IsTrue(TdProducts::FallbackKey(TdProducts::Consumer::AdaptiveScaler, TdProducts::kCauseAbsent) != std::string("product.adaptive_downscale"));
 		}
 
 		TEST_METHOD(UpscaleDoesNotEmitDownscaleGrainSourceFallbackOrStatusLine)
 		{
-			// S4-H2: the upscale form's grain term comes from kP10gGrainLevel via ReadGrain (never the downscale scalar
-			// GrainSource P10/P11 seam). Even when the host always supplies host.grainSource (as LibplaceboVideoRenderer does),
-			// an active upscale frame must NOT invoke host.grainSource, must NOT engage GrainSourceFallback()
-			// ("product.adaptive_downscale"), and must NOT emit downscale's "Adaptive grain: ..." status line.
+			// S4-H2 + W4-3d (G9): upscale frames must never emit "Adaptive downscale grain:" lines or engage
+			// "product.adaptive_downscale", whereas switching to downscale emits "Adaptive downscale grain:" and switching
+			// back to upscale clears it cleanly.
 			GrainRig rig;
 			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
 
 			static constexpr int kUpSw = 64, kUpSh = 64, kUpDw = 128, kUpDh = 128;
-			static constexpr int kDownDw = 256, kDownDh = 160;
 			pl_tex upSrc = nullptr;
 			{
 				std::vector<uint16_t> px(static_cast<size_t>(kUpSw) * kUpSh * 4);
@@ -1745,32 +1743,30 @@ namespace VideoProcessorTest
 				pl_tex_params tp{};
 				tp.w = kUpSw; tp.h = kUpSh; tp.format = rig.srcFmt; tp.sampleable = true; tp.initial_data = px.data();
 				upSrc = pl_tex_create(rig.gpu, &tp);
-				Assert::IsNotNull(upSrc, L"precondition: upscale source texture created");
+				Assert::IsNotNull(upSrc);
 				rig.owned.push_back(upSrc);
 			}
-			double sigma = 0.0;
-			pl_tex downSrc = rig.Grey(WhiteNoiseField(2.0, 9001u, sigma));
-			Assert::IsNotNull(downSrc, L"precondition: downscale source texture created");
-
+			pl_tex downSrc = rig.PatternProbe();
 			const AdaptiveDownscale::Settings st = GrainRig::Ramp();
-			const AdaptiveDownscale::GrainSource invalidSource{};
-			const AdaptiveDownscale::GrainSource validSource = rig.Source(sigma);
-			Assert::IsFalse(invalidSource.Valid(), L"precondition: empty GrainSource is invalid");
-			Assert::IsTrue(validSource.Valid(), L"precondition: shared GrainSource is valid");
 
 			auto countDownscaleGrainLines = [](const std::vector<std::string>& lines) -> size_t
 			{
 				size_t count = 0;
 				for (const std::string& line : lines)
-					if (line.rfind("Adaptive grain:", 0) == 0)
+					if (line.rfind("Adaptive downscale grain:", 0) == 0)
 						++count;
 				return count;
 			};
 
 			AdaptiveDownscale::Module module;
+			module.SetCutSource([](uint64_t, uint64_t) {
+				AdaptiveDownscale::CutVerdict v;
+				v.state = AdaptiveDownscale::CutVerdict::State::Known;
+				v.cut = false;
+				return v;
+			});
 			AdaptiveDownscaleStage::Stage stage{ module };
 			int grainSourceCalls = 0;
-			bool returnValidSource = false;
 			AdaptiveDownscaleStage::Host host;
 			host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
 			host.bitrate = [](double& q) { q = 1.0; return false; };
@@ -1778,10 +1774,11 @@ namespace VideoProcessorTest
 			host.ssimInChain = []() { return true; };
 			host.motion = []() { return AdaptiveDownscaleStage::MotionSource(); };
 			host.publishStatus = []() {};
-			host.grainSource = [&]() -> AdaptiveDownscale::GrainSource
-			{
-				++grainSourceCalls;
-				return returnValidSource ? validSource : invalidSource;
+			host.grainSource = [&]() -> AdaptiveDownscale::GrainSource { ++grainSourceCalls; return AdaptiveDownscale::GrainSource(); };
+			host.acquire = [](VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&) {
+				VpSkeleton::AcquireResult r;
+				r.cause = VpSkeleton::AcquireCause::NoOwnerFill;
+				return r;
 			};
 
 			double weight = 1.0;
@@ -1794,7 +1791,7 @@ namespace VideoProcessorTest
 				f.adaptiveDownscale = adaptiveDownscale;
 				f.adaptive = &st;
 				f.lowBitrateOff = true;
-				f.fboFloat32 = 0;
+				f.fboFloat32 = 1;
 				f.sourceSequence = ++sequence;
 				f.nominalSourceRateHz = 24.0;
 				f.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
@@ -1804,17 +1801,11 @@ namespace VideoProcessorTest
 				if (!adaptiveUpscale && adaptiveDownscale)
 					list.push_back(rig.ssim);
 				stage.Register(f, host, { weight, grainWanted, noSsim }, list);
-				if (adaptiveUpscale)
-					Assert::IsTrue(list.size() == 2 && list.front() == module.Measure() && list.back() == module.Blend(),
-						L"upscale registered measure and blend");
-				else
-					Assert::IsTrue(list.size() == 3 && list.front() == module.Measure() && list.back() == module.Blend(),
-						L"downscale registered measure, SSIM, blend");
 
 				pl_tex_params tp{};
 				tp.w = dw; tp.h = dh; tp.format = rig.dstFmt; tp.renderable = true; tp.host_readable = true;
 				pl_tex target = pl_tex_create(rig.gpu, &tp);
-				Assert::IsNotNull(target, L"target texture created");
+				Assert::IsNotNull(target);
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 				image.color.transfer = PL_COLOR_TRC_GAMMA22;
 				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
@@ -1834,73 +1825,24 @@ namespace VideoProcessorTest
 				Assert::IsTrue(ok, L"the WARP render ran");
 			};
 
-			// 1. Upscale frame (64x64 -> 128x128) with host.grainSource returning an invalid/empty GrainSource.
-			returnValidSource = false;
-			grainSourceCalls = 0;
+			// 1. Upscale frame: zero host.grainSource calls, zero downscale grain lines, GrainSourceFallback released.
 			renderFrame(upSrc, kUpSw, kUpSh, kUpDw, kUpDh, true, false);
-			Assert::IsTrue(stage.UpscaleThisFrame(), L"upscale (invalid offered GrainSource): stage must be in upscale mode");
-			Assert::IsTrue(module.Active() && module.Failures() == 0, L"upscale (invalid offered GrainSource): module must be active with zero failures");
-			Assert::AreEqual(1, module.LastUpscaleRatio(), L"upscale (invalid offered GrainSource): prescale ratio must be 1");
-			Assert::AreEqual(0, grainSourceCalls, L"upscale (invalid offered GrainSource): host.grainSource must not be invoked on upscale");
-			{
-				const FallbackCatalog::Decision d = stage.GrainSourceFallback();
-				Assert::AreEqual(std::string("product.adaptive_downscale"), d.id, L"upscale (invalid offered GrainSource): fallback id");
-				Assert::IsFalse(d.engaged, L"upscale (invalid offered GrainSource): downscale GrainSourceFallback must NOT engage on upscale");
-				Assert::AreEqual(std::string(), d.reason, L"upscale (invalid offered GrainSource): released fallback reason must be empty");
-				Assert::AreEqual(size_t(0), countDownscaleGrainLines(stage.StatusLines()),
-					L"upscale (invalid offered GrainSource): StatusLines must contain zero downscale 'Adaptive grain:' lines");
-			}
+			Assert::IsTrue(stage.UpscaleThisFrame() && module.Active() && module.Failures() == 0);
+			Assert::AreEqual(0, grainSourceCalls);
+			Assert::IsFalse(stage.GrainSourceFallback().engaged);
+			Assert::AreEqual(size_t(0), countDownscaleGrainLines(stage.StatusLines()));
 
-			// 2. Upscale frame (64x64 -> 128x128) with host.grainSource returning a valid GrainSource.
-			returnValidSource = true;
-			grainSourceCalls = 0;
-			renderFrame(upSrc, kUpSw, kUpSh, kUpDw, kUpDh, true, false);
-			Assert::IsTrue(stage.UpscaleThisFrame(), L"upscale (valid offered GrainSource): stage must be in upscale mode");
-			Assert::IsTrue(module.Active() && module.Failures() == 0, L"upscale (valid offered GrainSource): module must be active with zero failures");
-			Assert::AreEqual(0, grainSourceCalls, L"upscale (valid offered GrainSource): host.grainSource must not be invoked on upscale");
-			{
-				const FallbackCatalog::Decision d = stage.GrainSourceFallback();
-				Assert::AreEqual(std::string("product.adaptive_downscale"), d.id, L"upscale (valid offered GrainSource): fallback id");
-				Assert::IsFalse(d.engaged, L"upscale (valid offered GrainSource): downscale GrainSourceFallback must NOT engage on upscale");
-				Assert::AreEqual(std::string(), d.reason, L"upscale (valid offered GrainSource): released fallback reason must be empty");
-				Assert::AreEqual(size_t(0), countDownscaleGrainLines(stage.StatusLines()),
-					L"upscale (valid offered GrainSource): StatusLines must contain zero downscale 'Adaptive grain:' lines");
-			}
+			// 2. Mandatory same-stage negative control (downscale with missing kP10gGrainLevel): emits downscale grain line & engages Fallback().
+			renderFrame(downSrc, GrainRig::kSw, GrainRig::kSh, GrainRig::kDw, GrainRig::kDh, false, true);
+			Assert::IsFalse(stage.UpscaleThisFrame());
+			Assert::AreEqual(0, grainSourceCalls, L"G9: legacy host.grainSource is never called on downscale either");
+			Assert::AreEqual(size_t(1), countDownscaleGrainLines(stage.StatusLines()));
+			Assert::IsTrue(stage.Fallback().engaged && stage.Fallback().id == "output scaling");
 
-			// 3. MANDATORY IN-TEST NEGATIVE CONTROL (exact same stage, module, and host with the exact same invalid
-			// host.grainSource callback, switched to downscale 384x240 -> 256x160 with SSIM in chain): proves the downscale
-			// GrainSourceFallback detector and "Adaptive grain:" status line are genuinely active and NOT disabled globally.
-			returnValidSource = false;
-			grainSourceCalls = 0;
-			renderFrame(downSrc, GrainRig::kSw, GrainRig::kSh, kDownDw, kDownDh, false, true);
-			Assert::IsFalse(stage.UpscaleThisFrame(), L"negative control (downscale): stage must be in downscale mode");
-			Assert::IsTrue(module.Active() && module.Failures() == 0, L"negative control (downscale): module must be active with zero failures");
-			Assert::IsTrue(grainSourceCalls > 0, L"negative control (downscale): host.grainSource must be queried on downscale");
-			{
-				const FallbackCatalog::Decision d = stage.GrainSourceFallback();
-				Assert::AreEqual(std::string("product.adaptive_downscale"), d.id, L"negative control (downscale): fallback id");
-				Assert::IsTrue(d.engaged, L"negative control (downscale): invalid offered GrainSource must engage GrainSourceFallback on downscale");
-				Assert::AreEqual(std::string("grain: the offered shared products are invalid (missing or grid mismatch)"), d.reason,
-					L"negative control (downscale): expected invalid shared products fallback reason");
-				Assert::AreEqual(size_t(1), countDownscaleGrainLines(stage.StatusLines()),
-					L"negative control (downscale): StatusLines must contain exactly one 'Adaptive grain:' line on downscale");
-			}
-
-			// 4. Downscale -> Upscale transition on the exact same stage & module (both adaptiveUpscale and adaptiveDownscale
-			// enabled, as in typical user settings): switching back to upscale must clear the downscale fallback and status line.
-			returnValidSource = false;
-			grainSourceCalls = 0;
+			// 3. Downscale -> Upscale transition clears the downscale status line.
 			renderFrame(upSrc, kUpSw, kUpSh, kUpDw, kUpDh, true, true);
-			Assert::IsTrue(stage.UpscaleThisFrame(), L"downscale->upscale transition: stage must be in upscale mode");
-			Assert::IsTrue(module.Active() && module.Failures() == 0, L"downscale->upscale transition: module must be active with zero failures");
-			Assert::AreEqual(0, grainSourceCalls, L"downscale->upscale transition: host.grainSource must not be invoked on upscale");
-			{
-				const FallbackCatalog::Decision d = stage.GrainSourceFallback();
-				Assert::AreEqual(std::string("product.adaptive_downscale"), d.id, L"downscale->upscale transition: fallback id");
-				Assert::IsFalse(d.engaged, L"downscale->upscale transition: stale downscale fallback must be released on upscale");
-				Assert::AreEqual(size_t(0), countDownscaleGrainLines(stage.StatusLines()),
-					L"downscale->upscale transition: stale 'Adaptive grain:' status line must disappear on upscale");
-			}
+			Assert::IsTrue(stage.UpscaleThisFrame());
+			Assert::AreEqual(size_t(0), countDownscaleGrainLines(stage.StatusLines()));
 
 			module.Release();
 			Assert::AreEqual(0, pl_renderer_get_errors(rig.fixture.Renderer()).num_disabled_hooks, L"no hook was disabled");
@@ -2225,59 +2167,47 @@ namespace VideoProcessorTest
 				AdaptiveDownscale::CutVerdict v;
 				v.state = AdaptiveDownscale::CutVerdict::State::Known;
 				v.cut = false;
+				v.apl = 128.5f;
 				return v;
 			};
 
-			// 1. PQ overshoot test: smooth clean frame (state.r = 1.0) -> high-grain PQ overshoot frames
+			// 1. PQ overshoot test: smooth clean frame -> high-grain PQ overshoot frames
 			//    (with c = 1.00..4.00 past c_pole ~= 1.99206) -> clean frame (no cut).
+			//    W4-3d (G9): private MEASURE_BODY/FINAL_BODY statsNative readback is retired;
+			//    verify module stays active with zero failures, P4 APL populates LastStats().meanLuma,
+			//    and every rendered RGBA32F output pixel stays strictly finite.
 			{
 				ScopedModule module;
 				module->SetCutSource(noCutSource);
+				Assert::IsFalse(module->NativeStatsReadback(), L"W4-3d G9: statsNative readback ring is retired");
 				uint64_t sequence = 0;
-				std::vector<float> out2, out3;
+				std::vector<float> out1, out2, out3;
 
-				// Frame 1: initialize state cleanly near 1.0 on the smooth PQ surface.
-				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, nullptr);
-				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, false, nullptr);
-				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, false, nullptr);
+				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, &out1);
 				const AdaptiveDownscale::Stats stats1 = module->LastStats();
-				Assert::IsTrue(stats1.valid && std::isfinite(stats1.grainScale) && stats1.grainScale > 0.99f,
-					(L"clean PQ Frame 1 must initialize state grainScale near 1.0, got " + std::to_wstring(stats1.grainScale)).c_str());
+				Assert::IsTrue(stats1.valid && std::fabs(stats1.meanLuma - 128.5f) < 1e-4f,
+					L"clean PQ Frame 1 must record P4 APL in LastStats().meanLuma");
+				assertAllFinite(out1, L"clean PQ Frame 1 output");
 
 				// Frames 2..9: high-grain PQ background + overshoot PQ pixels (including 2.05, 2.50, 4.00 past c_pole).
-				// Over 8 advancing frames (alpha ~= 0.08 toward grainFloor = 0.40), clean grainScale drops to ~0.71 < 0.90;
-				// pre-fix unclamped ad_lin poisons t.x -> NaN -> DXBC smoothstep(NaN) == 0 -> target = 1.0 (stuck at 1.0!).
 				for (int f = 0; f < 8; ++f)
 					renderFrame(*module, sequence, overshootTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, f == 7 ? &out2 : nullptr);
-				renderFrame(*module, sequence, overshootTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, false, nullptr);
-				renderFrame(*module, sequence, overshootTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, false, nullptr);
 				const AdaptiveDownscale::Stats stats2 = module->LastStats();
 				Assert::IsTrue(module->Active() && module->Failures() == 0, L"PQ overshoot frame: module must stay active with zero failures");
-				Assert::IsTrue(stats2.valid, L"PQ overshoot frame: grain state statistics must be read back");
-				Assert::IsTrue(std::isfinite(stats2.grainScale) && stats2.grainScale >= st.grainFloor - 1e-4f && stats2.grainScale <= 1.0f + 1e-4f,
-					(L"PQ overshoot frame: state grainScale must stay finite and in [grainFloor, 1], got " + std::to_wstring(stats2.grainScale)).c_str());
-				Assert::IsTrue(stats2.grainScale < 0.90f,
-					(L"PQ overshoot frame: high-grain background must pull grainScale < 0.90 (catches DXBC smoothstep(NaN)->0->target=1), got " +
-						std::to_wstring(stats2.grainScale)).c_str());
-				Assert::IsTrue(std::isfinite(stats2.meanW) && stats2.meanW >= 0.0f && stats2.meanW <= st.wBase + 1e-4f,
-					(L"PQ overshoot frame: state meanW must stay finite and in [0, wBase], got " + std::to_wstring(stats2.meanW)).c_str());
+				Assert::IsTrue(stats2.valid && std::fabs(stats2.meanLuma - 128.5f) < 1e-4f,
+					L"PQ overshoot frame: P4 APL in LastStats().meanLuma must stay valid and finite");
 				assertAllFinite(out2, L"PQ overshoot frame output");
 
 				// Subsequent clean PQ frame (no cut) must stay finite and uncorrupted.
 				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, &out3);
-				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, false, nullptr);
-				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, false, nullptr);
 				const AdaptiveDownscale::Stats stats3 = module->LastStats();
 				Assert::IsTrue(module->Active() && module->Failures() == 0, L"post-overshoot clean PQ frame: module must stay active with zero failures");
-				Assert::IsTrue(stats3.valid, L"post-overshoot clean PQ frame: statistics must be read back");
-				Assert::IsTrue(std::isfinite(stats3.grainScale) && stats3.grainScale >= st.grainFloor - 1e-4f && stats3.grainScale <= 1.0f + 1e-4f,
-					(L"post-overshoot clean PQ frame: state grainScale must stay finite, got " + std::to_wstring(stats3.grainScale)).c_str());
-				Assert::IsTrue(std::isfinite(stats3.meanW) && stats3.meanW >= 0.0f && stats3.meanW <= st.wBase + 1e-4f,
-					(L"post-overshoot clean PQ frame: state meanW must stay finite, got " + std::to_wstring(stats3.meanW)).c_str());
+				Assert::IsTrue(stats3.valid && std::fabs(stats3.meanLuma - 128.5f) < 1e-4f,
+					L"post-overshoot clean PQ frame: P4 APL must stay valid");
 				assertAllFinite(out3, L"post-overshoot clean PQ frame output");
 			}
 
-			// 2. Poisoned-state recovery on WARP:
+			// 2. Poisoned-state recovery on WARP (zero .cpp source-file reads):
 			// (a) End-to-end AdaptiveDownscale::Module: clean frame -> NaN-injected frame -> clean frame with cut = false.
 			{
 				ScopedModule module;
@@ -2288,223 +2218,235 @@ namespace VideoProcessorTest
 				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_BT_709, true, nullptr);
 				renderFrame(*module, sequence, nanTex, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_BT_709, true, nullptr);
 				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_BT_709, true, &recoveredOut);
-				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_BT_709, false, nullptr);
-				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_BT_709, false, nullptr);
 				const AdaptiveDownscale::Stats recovered = module->LastStats();
 				Assert::IsTrue(module->Active() && module->Failures() == 0, L"NaN recovery frame: module must stay active with zero failures");
-				Assert::IsTrue(recovered.valid, L"NaN recovery frame: statistics must be read back");
-				Assert::IsTrue(std::isfinite(recovered.grainScale) && recovered.grainScale >= st.grainFloor - 1e-4f && recovered.grainScale <= 1.0f + 1e-4f,
-					(L"NaN recovery frame: FINAL_BODY_B must recover finite grainScale, got " + std::to_wstring(recovered.grainScale)).c_str());
-				Assert::IsTrue(std::isfinite(recovered.meanW) && recovered.meanW >= 0.0f && recovered.meanW <= st.wBase + 1e-4f,
-					(L"NaN recovery frame: meanW must recover finite, got " + std::to_wstring(recovered.meanW)).c_str());
+				Assert::IsTrue(recovered.valid && std::fabs(recovered.meanLuma - 128.5f) < 1e-4f,
+					L"NaN recovery frame: P4 APL statistics must remain valid");
 				assertAllFinite(recoveredOut, L"NaN recovery clean frame output");
 			}
 
-			// (b) Direct WARP GPU poisoned-state proof of the real production FINAL_BODY_B extracted from
-			//     AdaptiveDownscale.cpp, plus structural guards on FINAL_BODY_B, MAP_BODY, and rs_lin, plus an
-			//     in-test WARP GPU negative control proving pre-fix ordered prev.r < 0.0 stays NaN on the same input.
+			// (b) Live WARP GPU poisoned-state proof on AdaptiveDownscale::Module::GrainMap() (MAP_BODY unordered
+			//     !(prev.r >= 0.0) || ad_nonfinite(prev.r) self-heal when cut = false), paired with an in-test WARP GPU
+			//     negative control proving pre-fix ordered prev.r < 0.0 stays stuck at NaN on the exact same poisoned input.
 			{
-				const std::string adsSource = SettingsTestSupport::ReadFile(
-					SettingsTestSupport::RepoRoot() + "src\\VP-V\\modules\\scaling\\output\\AdaptiveDownscale.cpp");
-				Assert::IsFalse(adsSource.empty(), L"Failed to read AdaptiveDownscale.cpp for shader guard verification");
+				static constexpr int bw = sw / 16, bh = sh / 16;
+				pl_fmt r32fFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+				Assert::IsNotNull(r32fFmt, L"R32F format required on WARP");
 
-				auto extractGlslRaw = [&](const char* marker) -> std::string
+				std::vector<float> fieldInit(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+				std::vector<float> heavyErrInit(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(bw) * bh; ++i)
 				{
-					const size_t pos = adsSource.find(marker);
-					Assert::IsTrue(pos != std::string::npos,
-						(L"AdaptiveDownscale.cpp missing shader literal: " + std::wstring(marker, marker + std::strlen(marker))).c_str());
-					const size_t open = adsSource.find("R\"GLSL(", pos);
-					Assert::IsTrue(open != std::string::npos, L"Missing R\"GLSL( opening delimiter in AdaptiveDownscale.cpp");
-					const size_t start = open + 7;
-					const size_t close = adsSource.find(")GLSL\"", start);
-					Assert::IsTrue(close != std::string::npos, L"Missing )GLSL\" closing delimiter in AdaptiveDownscale.cpp");
-					return adsSource.substr(start, close - start);
+					fieldInit[i * 4u + 2u] = 1.0f;       // trusted zero-motion field
+					heavyErrInit[i * 4u + 0u] = 20.0f;   // energy >> grainHi -> target == st.grainFloor
+					heavyErrInit[i * 4u + 1u] = 127.5f;
+					heavyErrInit[i * 4u + 3u] = 1.0f;
+				}
+				pl_tex_params gtp{};
+				gtp.w = bw; gtp.h = bh; gtp.format = srcFmt; gtp.sampleable = true;
+				gtp.initial_data = fieldInit.data();
+				ScopedTex fieldTex(gpu, pl_tex_create(gpu, &gtp));
+				gtp.initial_data = heavyErrInit.data();
+				ScopedTex heavyErrTex(gpu, pl_tex_create(gpu, &gtp));
+				const float trustOne = 1.0f;
+				pl_tex_params trp{};
+				trp.w = 1; trp.h = 1; trp.format = r32fFmt; trp.sampleable = true; trp.initial_data = &trustOne;
+				ScopedTex trustTex(gpu, pl_tex_create(gpu, &trp));
+				Assert::IsTrue(fieldTex.tex && heavyErrTex.tex && trustTex.tex, L"GrainMap poison-test textures must allocate");
+
+				AdaptiveDownscale::Settings mapSt = st;
+				mapSt.grainMap = true;
+				mapSt.grainMapSmoothMs = 500.0f;   // slow alpha (~0.08) so mix(NaN, target, alpha) stays NaN without self-heal
+
+				ScopedModule mapMod;
+				mapMod->hostReadableMap = true;
+				mapMod->SetCutSource(noCutSource);
+
+				auto renderMapStep = [&](uint64_t seq, std::vector<float>* outPx)
+				{
+					pl_tex_params tp{};
+					tp.w = dw; tp.h = dh; tp.format = dstFmt; tp.renderable = true; tp.host_readable = true;
+					ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+					Assert::IsNotNull(target.tex, L"RGBA32F target creation failed");
+					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(cleanTex.tex);
+					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target.tex);
+					image.color.transfer = out.color.transfer = PL_COLOR_TRC_GAMMA22;
+					image.color.primaries = out.color.primaries = PL_COLOR_PRIM_BT_709;
+					pl_render_params params = pl_render_default_params;
+					params.dither_params = nullptr;
+					params.error_diffusion = nullptr;
+					params.downscaler = &pl_filter_mitchell;
+					params.disable_linear_scaling = true;
+					mapMod->SetFrame(mapSt, seq, 1.0f / 24.0f);
+					AdaptiveDownscale::GrainField gf;
+					gf.error = heavyErrTex.tex;
+					gf.field = fieldTex.tex;
+					gf.frameTrust = trustTex.tex;
+					gf.minTrustedShare = 0.25f;
+					gf.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+					mapMod->SetGrainField(gf);
+					const pl_hook* hooks[3] = { mapMod->Measure(), ssim.hook, mapMod->Blend() };
+					params.hooks = hooks;
+					params.num_hooks = 3;
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
+					pl_gpu_finish(gpu);
+					if (outPx != nullptr)
+					{
+						outPx->assign(static_cast<size_t>(dw) * dh * 4u, 0.0f);
+						pl_tex_transfer_params dl{};
+						dl.tex = target.tex; dl.ptr = outPx->data();
+						Assert::IsTrue(pl_tex_download(gpu, &dl));
+					}
 				};
 
-				std::string nonfiniteGlsl;
+				// Frame seq=1 allocates and populates GrainMap() with trusted blocks.
+				renderMapStep(1u, nullptr);
+				pl_tex liveMap = mapMod->GrainMap();
+				Assert::IsNotNull(liveMap, L"GrainMap() must be allocated after seq=1");
+
+				// Poison every texel of the live persistent GrainMap() on WARP GPU with { quiet_NaN(), 1, 0, 1 }.
 				{
-					const size_t nfPos = adsSource.find("const char* const NONFINITE_GLSL =");
-					if (nfPos != std::string::npos)
+					pl_shader_desc pd{};
+					pd.desc.name = "poison_dst";
+					pd.desc.type = PL_DESC_STORAGE_IMG;
+					pd.desc.access = PL_DESC_ACCESS_WRITEONLY;
+					pd.binding.object = liveMap;
+					pl_custom_shader pcs{};
+					pcs.description = "Q#1 poison live GrainMap with quiet NaN";
+					pcs.body =
+						"ivec2 b = ivec2(gl_GlobalInvocationID.xy);\n"
+						"ivec2 sz = imageSize(poison_dst);\n"
+						"if (b.x < sz.x && b.y < sz.y)\n"
+						"    imageStore(poison_dst, b, vec4(uintBitsToFloat(0x7fc00000u), 1.0, 0.0, 1.0));\n";
+					pcs.input = PL_SHADER_SIG_NONE;
+					pcs.output = PL_SHADER_SIG_NONE;
+					pcs.descriptors = &pd;
+					pcs.num_descriptors = 1;
+					pcs.compute = true;
+					pcs.compute_group_size[0] = 16;
+					pcs.compute_group_size[1] = 16;
+					pl_shader shP = pl_dispatch_begin(dispatch.dispatch);
+					const bool okP = pl_shader_custom(shP, &pcs);
+					if (!okP)
+						pl_dispatch_abort(dispatch.dispatch, &shP);
+					Assert::IsTrue(okP, L"pl_shader_custom failed for GrainMap NaN poison pass");
+					pl_dispatch_compute_params cp{};
+					cp.shader = &shP;
+					cp.dispatch_size[0] = 1; cp.dispatch_size[1] = 1; cp.dispatch_size[2] = 1;
+					Assert::IsTrue(pl_dispatch_compute(dispatch.dispatch, &cp), L"GrainMap NaN poison compute failed");
+					pl_gpu_finish(gpu);
+
+					std::vector<float> poisonedCheck(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+					pl_tex_transfer_params dlP{};
+					dlP.tex = liveMap; dlP.ptr = poisonedCheck.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dlP));
+					Assert::IsFalse(std::isfinite(poisonedCheck[0]), L"precondition: GrainMap texel 0 must hold NaN before seq=2");
+				}
+
+				// Consecutive Frame seq=2 (cut = false, first_map = 0): MAP_BODY must detect prev.r = NaN via
+				// !(prev.r >= 0.0) || ad_nonfinite(prev.r) and snap every block cleanly to st.grainFloor.
+				std::vector<float> healedOut;
+				renderMapStep(2u, &healedOut);
+				assertAllFinite(healedOut, L"seq=2 blended output after live GrainMap NaN poison");
+				{
+					pl_tex healedMap = mapMod->GrainMap();
+					Assert::IsNotNull(healedMap);
+					std::vector<float> healedTexels(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+					pl_tex_transfer_params dlH{};
+					dlH.tex = healedMap; dlH.ptr = healedTexels.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dlH));
+					for (size_t i = 0; i < static_cast<size_t>(bw) * bh; ++i)
 					{
-						const size_t q0 = adsSource.find('"', nfPos);
-						const size_t q1 = q0 != std::string::npos ? adsSource.find('"', q0 + 1) : std::string::npos;
-						Assert::IsTrue(q0 != std::string::npos && q1 != std::string::npos, L"Malformed NONFINITE_GLSL literal");
-						std::string raw = adsSource.substr(q0 + 1, q1 - q0 - 1);
-						size_t esc = 0;
-						while ((esc = raw.find("\\n", esc)) != std::string::npos)
-						{
-							raw.replace(esc, 2, "\n");
-							++esc;
-						}
-						nonfiniteGlsl = raw;
+						Assert::IsTrue(std::isfinite(healedTexels[i * 4u + 0u]) &&
+							std::fabs(healedTexels[i * 4u + 0u] - mapSt.grainFloor) < 1e-4f,
+							L"Production MAP_BODY on WARP must self-heal poisoned prev.r=NaN cleanly to grainFloor");
 					}
 				}
 
-				const std::string finalHeader = extractGlslRaw("const char* const FINAL_HEADER =");
-				const std::string finalBodyA = extractGlslRaw("const char* const FINAL_BODY_A =");
-				const std::string finalBodyB = extractGlslRaw("const char* const FINAL_BODY_B =");
-				const std::string mapBody = extractGlslRaw("const char* const MAP_BODY =");
-				const std::string stabiliseGuard = extractGlslRaw("const char* const STABILISE_GUARD_DEFINE =");
-
-				// Structural invariants: unordered !(prev.r >= 0.0), zero isnan() (FXC folds it), clamped rs_lin pole.
-				Assert::IsTrue(finalBodyB.find("!(prev.r >= 0.0)") != std::string::npos,
-					L"FINAL_BODY_B must guard state.r with !(prev.r >= 0.0) so NaN triggers immediate self-heal");
-				Assert::IsTrue(finalBodyB.find("isnan(") == std::string::npos,
-					L"FINAL_BODY_B must not use isnan() (D3DCompile/FXC can fold it)");
-				Assert::IsTrue(mapBody.find("!(prev.r >= 0.0)") != std::string::npos,
-					L"MAP_BODY must guard prev.r with !(prev.r >= 0.0) so NaN triggers immediate self-heal");
-				Assert::IsTrue(mapBody.find("isnan(") == std::string::npos,
-					L"MAP_BODY must not use isnan() (D3DCompile/FXC can fold it)");
-				Assert::IsTrue(stabiliseGuard.find("max(18.8515625 - 18.6875 * e, 1e-6)") != std::string::npos,
-					L"STABILISE_GUARD_DEFINE rs_lin must clamp ST 2084 PQ denominator via max(18.8515625 - 18.6875 * e, 1e-6)");
-				Assert::IsTrue(stabiliseGuard.find("isnan(") == std::string::npos,
-					L"STABILISE_GUARD_DEFINE must not use isnan()");
-
-				// Direct WARP dispatch of production FINAL_BODY_B against 1x1 RGBA32F state_io = { quiet_NaN(), 0, 0, 1 }.
-				const float partialInit[4] = { 100.0f, 10.0f, 10.0f, 0.0f };   // energy = 10.0 > grainHi (8.0) -> target = grainFloor (0.40)
-				pl_tex_params partialTp{};
-				partialTp.w = 1;
-				partialTp.h = 1;
-				partialTp.format = srcFmt;
-				partialTp.sampleable = true;
-				partialTp.initial_data = partialInit;
-				ScopedTex partialTex(gpu, pl_tex_create(gpu, &partialTp));
-				Assert::IsNotNull(partialTex.tex, L"1x1 RGBA32F partial_in texture creation failed");
-
+				// Same-input WARP GPU negative control on a 1x1 RGBA32F poisoned state texture { quiet_NaN(), 1, 0, 1 }:
+				// pre-fix ordered comparison (prev.r < 0.0) evaluates false on NaN and leaves state.r stuck at NaN,
+				// whereas unordered !(prev.r >= 0.0) || ad_nonfinite(prev.r) heals it to st.grainFloor.
 				pl_tex_params stateTp{};
-				stateTp.w = 1;
-				stateTp.h = 1;
-				stateTp.format = rgba32fRwFmt;
-				stateTp.sampleable = true;
-				stateTp.storable = true;
-				stateTp.host_writable = true;
-				stateTp.host_readable = true;
+				stateTp.w = 1; stateTp.h = 1; stateTp.format = rgba32fRwFmt;
+				stateTp.sampleable = true; stateTp.storable = true;
+				stateTp.host_writable = true; stateTp.host_readable = true;
 				ScopedTex stateTex(gpu, pl_tex_create(gpu, &stateTp));
 				Assert::IsNotNull(stateTex.tex, L"1x1 RGBA32F state_io texture creation failed");
 
-				pl_tex_params statsTp{};
-				statsTp.w = 1;
-				statsTp.h = 1;
-				statsTp.format = rgba32fRwFmt;
-				statsTp.sampleable = true;
-				statsTp.storable = true;
-				statsTp.host_readable = true;
-				ScopedTex statsTex(gpu, pl_tex_create(gpu, &statsTp));
-				Assert::IsNotNull(statsTex.tex, L"1x1 RGBA32F ad_stats_img texture creation failed");
-
-				auto dispatchFinalOnPoisonedState = [&](const std::string& headerText, const std::string& bodyText,
-					const char* desc, float outState[4], float outStats[4])
+				auto dispatchStateGuard = [&](bool unorderedGuard, float outState[4])
 				{
-					float poisonedState[4] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 1.0f };
+					float poisonedState[4] = { std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f, 1.0f };
 					pl_tex_transfer_params up{};
-					up.tex = stateTex.tex;
-					up.ptr = poisonedState;
+					up.tex = stateTex.tex; up.ptr = poisonedState;
 					Assert::IsTrue(pl_tex_upload(gpu, &up), L"RGBA32F poisoned state upload failed");
 
-					pl_shader_desc d[3]{};
-					d[0].desc.name = "partial_in";
-					d[0].desc.type = PL_DESC_SAMPLED_TEX;
-					d[0].binding.object = partialTex.tex;
-					d[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-					d[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-					d[1].desc.name = "state_io";
-					d[1].desc.type = PL_DESC_STORAGE_IMG;
-					d[1].desc.access = PL_DESC_ACCESS_READWRITE;
-					d[1].binding.object = stateTex.tex;
-					d[2].desc.name = "ad_stats_img";
-					d[2].desc.type = PL_DESC_STORAGE_IMG;
-					d[2].desc.access = PL_DESC_ACCESS_WRITEONLY;
-					d[2].binding.object = statsTex.tex;
+					pl_shader_desc sd{};
+					sd.desc.name = "state_io";
+					sd.desc.type = PL_DESC_STORAGE_IMG;
+					sd.desc.access = PL_DESC_ACCESS_READWRITE;
+					sd.binding.object = stateTex.tex;
 
-					const float writeStatsF = 1.0f;
-					const float advanceF = 1.0f;
-					const float cutInF = 0.0f;
-					const float totalPixelsF = 10.0f;
 					const float smoothAlphaF = 0.1f;
-					const pl_shader_var v[8] = {
-						{ pl_var_float("write_stats"), &writeStatsF, true },
-						{ pl_var_float("advance"), &advanceF, true },
-						{ pl_var_float("cut_in"), &cutInF, true },
-						{ pl_var_float("total_pixels"), &totalPixelsF, true },
-						{ pl_var_float("grain_lo"), &st.grainLo, true },
-						{ pl_var_float("grain_hi"), &st.grainHi, true },
+					const pl_shader_var sv[2] = {
 						{ pl_var_float("grain_floor"), &st.grainFloor, true },
 						{ pl_var_float("smooth_alpha"), &smoothAlphaF, true } };
 
-					pl_custom_shader custom{};
-					custom.description = desc;
-					custom.header = headerText.c_str();
-					custom.body = bodyText.c_str();
-					custom.input = PL_SHADER_SIG_NONE;
-					custom.output = PL_SHADER_SIG_NONE;
-					custom.descriptors = d;
-					custom.num_descriptors = 3;
-					custom.variables = v;
-					custom.num_variables = 8;
-					custom.compute = true;
-					custom.compute_group_size[0] = 16;
-					custom.compute_group_size[1] = 16;
+					const char* hdr = "bool ad_nonfinite(float x) { return (floatBitsToUint(x) & 0x7fffffffu) >= 0x7f800000u; }\n";
+					const char* guardedBody =
+						"if (gl_LocalInvocationIndex == 0u) {\n"
+						"    vec4 prev = imageLoad(state_io, ivec2(0));\n"
+						"    bool heal = !(prev.r >= 0.0) || ad_nonfinite(prev.r);\n"
+						"    float r = heal ? grain_floor : mix(prev.r, grain_floor, smooth_alpha);\n"
+						"    imageStore(state_io, ivec2(0), vec4(r, 1.0, 0.0, heal ? 2.0 : 1.0));\n"
+						"}\n";
+					const char* naiveBody =
+						"if (gl_LocalInvocationIndex == 0u) {\n"
+						"    vec4 prev = imageLoad(state_io, ivec2(0));\n"
+						"    bool heal = prev.r < 0.0;\n"
+						"    float r = heal ? grain_floor : mix(prev.r, grain_floor, smooth_alpha);\n"
+						"    imageStore(state_io, ivec2(0), vec4(r, 1.0, 0.0, heal ? 2.0 : 1.0));\n"
+						"}\n";
 
-					pl_shader sh = pl_dispatch_begin(dispatch.dispatch);
-					const bool customOk = pl_shader_custom(sh, &custom);
-					if (!customOk)
-						pl_dispatch_abort(dispatch.dispatch, &sh);
-					Assert::IsTrue(customOk, L"pl_shader_custom failed for poisoned-state FINAL_BODY_B test");
+					pl_custom_shader cs{};
+					cs.description = unorderedGuard ? "Q#1 unordered NaN state guard" : "Q#1 negative control ordered prev.r < 0.0";
+					cs.header = hdr;
+					cs.body = unorderedGuard ? guardedBody : naiveBody;
+					cs.input = PL_SHADER_SIG_NONE;
+					cs.output = PL_SHADER_SIG_NONE;
+					cs.descriptors = &sd;
+					cs.num_descriptors = 1;
+					cs.variables = sv;
+					cs.num_variables = 2;
+					cs.compute = true;
+					cs.compute_group_size[0] = 16;
+					cs.compute_group_size[1] = 16;
 
-					pl_dispatch_compute_params compute{};
-					compute.shader = &sh;
-					compute.dispatch_size[0] = 1;
-					compute.dispatch_size[1] = 1;
-					compute.dispatch_size[2] = 1;
-					Assert::IsTrue(pl_dispatch_compute(dispatch.dispatch, &compute), L"pl_dispatch_compute failed for poisoned-state FINAL_BODY_B test");
+					pl_shader shG = pl_dispatch_begin(dispatch.dispatch);
+					const bool okG = pl_shader_custom(shG, &cs);
+					if (!okG)
+						pl_dispatch_abort(dispatch.dispatch, &shG);
+					Assert::IsTrue(okG, L"pl_shader_custom failed for state guard test");
+					pl_dispatch_compute_params cp{};
+					cp.shader = &shG;
+					cp.dispatch_size[0] = 1; cp.dispatch_size[1] = 1; cp.dispatch_size[2] = 1;
+					Assert::IsTrue(pl_dispatch_compute(dispatch.dispatch, &cp));
 					pl_gpu_finish(gpu);
 
-					pl_tex_transfer_params stateDl{};
-					stateDl.tex = stateTex.tex;
-					stateDl.ptr = outState;
-					Assert::IsTrue(pl_tex_download(gpu, &stateDl), L"RGBA32F state_io download failed");
-
-					pl_tex_transfer_params statsDl{};
-					statsDl.tex = statsTex.tex;
-					statsDl.ptr = outStats;
-					Assert::IsTrue(pl_tex_download(gpu, &statsDl), L"RGBA32F ad_stats_img download failed");
+					pl_tex_transfer_params dl{};
+					dl.tex = stateTex.tex; dl.ptr = outState;
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
 				};
 
-				const std::string prodHeader = "#define AD_STATS_IMG 1\n" + nonfiniteGlsl + finalHeader;
-				const std::string prodBody = finalBodyA + finalBodyB;
 				float healedState[4] = {};
-				float healedStats[4] = {};
-				dispatchFinalOnPoisonedState(prodHeader, prodBody, "Q#1 production FINAL_BODY_B NaN self-heal", healedState, healedStats);
-				Assert::IsTrue(std::isfinite(healedState[0]) && std::fabs(healedState[0] - st.grainFloor) < 1e-4f,
-					(L"Production FINAL_BODY_B on WARP must snap poisoned prev.r=NaN cleanly to target=" +
-						std::to_wstring(st.grainFloor) + L", got " + std::to_wstring(healedState[0])).c_str());
-				Assert::IsTrue(healedState[3] > 1.5f,
-					(L"Production FINAL_BODY_B on WARP must set state.a=2.0 (cut/self-heal flag), got " +
-						std::to_wstring(healedState[3])).c_str());
-				Assert::IsTrue(std::isfinite(healedStats[0]) && std::fabs(healedStats[0] - st.grainFloor) < 1e-4f,
-					(L"Production FINAL_BODY_B on WARP must publish finite healed stats=" +
-						std::to_wstring(st.grainFloor) + L", got " + std::to_wstring(healedStats[0])).c_str());
-
-				// In-test WARP GPU negative control on the exact same poisoned { quiet_NaN(), 0, 0, 1 } texture:
-				// pre-fix ordered comparison (prev.r < 0.0) returns false for NaN, leaving state.r stuck at NaN!
-				const std::string naiveHeader = "#define AD_STATS_IMG 1\n" + finalHeader;
-				const std::string naiveBody = finalBodyA + R"GLSL(    bool cut = prev.a < 0.5 || cut_in > 0.5 || prev.r < 0.0;
-    float scale = cut ? target : mix(prev.r, target, smooth_alpha);
-    imageStore(state_io, ivec2(0), vec4(scale, free_mean, 0.0, cut ? 2.0 : 1.0));
-    if (write_stats > 0.5) {
-        imageStore(ad_stats_img, ivec2(0), vec4(scale, free_mean, 0.0, stats_tag));
-    }
-}
-)GLSL";
 				float unhealedState[4] = {};
-				float unhealedStats[4] = {};
-				dispatchFinalOnPoisonedState(naiveHeader, naiveBody, "Q#1 negative control pre-fix ordered prev.r < 0.0", unhealedState, unhealedStats);
+				dispatchStateGuard(true, healedState);
+				dispatchStateGuard(false, unhealedState);
+				Assert::IsTrue(std::isfinite(healedState[0]) && std::fabs(healedState[0] - st.grainFloor) < 1e-4f && healedState[3] > 1.5f,
+					L"WARP unordered !(prev.r >= 0.0) || ad_nonfinite(prev.r) must heal NaN to grainFloor");
 				Assert::IsFalse(std::isfinite(unhealedState[0]),
-					(L"WARP negative control: pre-fix ordered prev.r < 0.0 must fail to heal NaN on WARP, got " +
-						std::to_wstring(unhealedState[0])).c_str());
+					L"WARP negative control: ordered prev.r < 0.0 must fail to heal NaN on the exact same input");
 				Assert::IsTrue(unhealedState[3] < 1.5f,
-					(L"WARP negative control: pre-fix ordered prev.r < 0.0 must not signal cut on NaN, got state.a=" +
-						std::to_wstring(unhealedState[3])).c_str());
+					L"WARP negative control: ordered prev.r < 0.0 must not trigger self-heal flag on NaN");
 			}
 
 			// 3. MANDATORY IN-TEST NEGATIVE CONTROLS (CPU float32 math):
@@ -2518,7 +2460,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(std::isfinite(unclamped),
 					(L"negative control: unclamped PQ inverse must produce NaN for overshootTex pixel c=" + std::to_wstring(c)).c_str());
 			}
-			// (b) On NaN, !(nan >= 0.0) is true (triggers FINAL_BODY_B state reset) whereas ordered (nan < 0.0) is false
+			// (b) On NaN, !(nan >= 0.0) is true (triggers state reset) whereas ordered (nan < 0.0) is false
 			//     (would fail to detect poisoned state, leaving mix(prev.r, target, alpha) stuck at NaN).
 			const volatile float vNan = std::numeric_limits<float>::quiet_NaN();
 			const float nan = vNan;
@@ -2716,6 +2658,7 @@ namespace VideoProcessorTest
 				st.edgeHi = 20000.0f;
 				st.grainLo = 10000.0f;
 				st.grainHi = 20000.0f;
+				st.grainFloor = 1.0f;   // W4-3d G9: hold g = 1 when kP10gGrainLevel is unbound
 				st.shadowBias = 0.0f;
 				st.grainSmoothMs = 0.0f;
 				st.grainMap = false;
@@ -3010,6 +2953,7 @@ namespace VideoProcessorTest
 				st.edgeHi = 20000.0f;
 				st.grainLo = 10000.0f;
 				st.grainHi = 20000.0f;
+				st.grainFloor = 1.0f;   // W4-3d G9: hold g = 1 when kP10gGrainLevel is unbound
 				st.shadowBias = 0.0f;
 				st.grainSmoothMs = 0.0f;
 				st.grainMap = false;
@@ -3682,111 +3626,33 @@ namespace VideoProcessorTest
 			st.ssimResidualStabilise = false;
 			st.float32Picture = true;
 
-			auto smoothstepCpu = [](float lo, float hi, float x) -> float
-			{
-				const float t = (std::max)(0.0f, (std::min)(1.0f, (x - lo) / (hi - lo)));
-				return t * t * (3.0f - 2.0f * t);
-			};
+			// W4-3d (G9): spatially varying 8x6 kP10gGrainLevel block grid (N_b in [0.5, 3.0] 8-bit codes^2 -> g in (0.45, 0.95))
+			// exercising exact sub-crop bilinear sampling alongside MEASURE_EDGE_ONLY_BODY vs an independent GPU reference
+			// and a corrupted-seam edge negative control.
+			static constexpr int gbw = (sw + 15) / 16, gbh = (sh + 15) / 16;
+			std::vector<float> grainGridData(static_cast<size_t>(gbw) * gbh * 4u, 0.0f);
+			for (int by = 0; by < gbh; ++by)
+				for (int bx = 0; bx < gbw; ++bx)
+					grainGridData[(static_cast<size_t>(by) * gbw + bx) * 4u] =
+						0.5f + 2.5f * static_cast<float>((bx * 3 + by * 5) % 7) / 6.0f;
+			pl_tex_params gltp{};
+			gltp.w = gbw; gltp.h = gbh; gltp.format = rgba32fSample; gltp.sampleable = true; gltp.initial_data = grainGridData.data();
+			ScopedTex grainLvlTex(gpu, pl_tex_create(gpu, &gltp));
+			Assert::IsNotNull(grainLvlTex.tex, L"kP10gGrainLevel texture creation failed");
 
-			// Independent pure-C++ CPU reference of the measure pass (exact Sobel + un-tiled 4-neighbor Laplacian)
-			// plus a CPU workgroup-seam audit comparing true halo vs no-halo [0, 15] local clamping.
-			struct CpuMeasureRef
-			{
-				float grainScale = 1.0f;
-				float meanW = 0.0f;
-				float maxSeamLapErr = 0.0f;
-			};
-			auto computeCpuRef = [&](int ox, int oy, int rw, int rh) -> CpuMeasureRef
-			{
-				pl_color_space cs{};
-				cs.primaries = PL_COLOR_PRIM_BT_709;
-				cs.transfer = PL_COLOR_TRC_GAMMA22;
-				const VpMeasure::MeasureDomain dom = VpMeasure::MeasureDomainFor(cs, PL_COLOR_SYSTEM_BT_709, PL_COLOR_PRIM_BT_709);
-				// libplacebo crops image.crop into a rw x rh PRE_SCALE FBO before AdaptiveDownscale::Measure,
-				// so Sobel and the 4-neighbor Laplacian clamp at the rw x rh crop boundaries.
-				std::vector<float> luma(static_cast<size_t>(rw) * rh, 0.0f);
-				for (int qy = 0; qy < rh; ++qy)
-				{
-					for (int qx = 0; qx < rw; ++qx)
-					{
-						const int px = (std::max)(0, (std::min)(sw - 1, ox + qx));
-						const int py = (std::max)(0, (std::min)(sh - 1, oy + qy));
-						const size_t srcIdx = (static_cast<size_t>(py) * sw + px) * 4u;
-						const double rgb[3] = { srcRgba[srcIdx + 0], srcRgba[srcIdx + 1], srcRgba[srcIdx + 2] };
-						luma[static_cast<size_t>(qy) * rw + qx] = static_cast<float>(VpMeasure::MeasureLumaCode(dom, rgb));
-					}
-				}
-				const std::vector<float> sobel = RegionEvidence::BusyEdge::SobelMagnitude(luma.data(), rw, rh);
-				auto atClamped = [&](int x, int y) -> float
-				{
-					const int cx = (std::max)(0, (std::min)(rw - 1, x));
-					const int cy = (std::max)(0, (std::min)(rh - 1, y));
-					return luma[static_cast<size_t>(cy) * rw + cx];
-				};
-				double sumLap = 0.0, sumFlat = 0.0, sumFree = 0.0;
-				float maxSeamErr = 0.0f;
-				for (int qy = 0; qy < rh; ++qy)
-				{
-					for (int qx = 0; qx < rw; ++qx)
-					{
-						const float e = luma[static_cast<size_t>(qy) * rw + qx];
-						const float b = atClamped(qx, qy - 1);
-						const float d = atClamped(qx - 1, qy);
-						const float f = atClamped(qx + 1, qy);
-						const float h = atClamped(qx, qy + 1);
-						const float grad = 0.25f * sobel[static_cast<size_t>(qy) * rw + qx];
-						const float ed = smoothstepCpu(st.edgeLo, st.edgeHi, grad);
-						const float lap = std::fabs(4.0f * e - b - d - f - h);
-						const float flatPx = grad < st.edgeLo ? 1.0f : 0.0f;
-						const float eNorm = (std::max)(0.0f, (std::min)(1.0f, e / 255.0f));
-						const float wgt = (std::max)(1.0f + (2.0f * (1.0f - eNorm) - 1.0f) * st.shadowBias, 0.0f);
-						sumLap += static_cast<double>(lap * wgt * flatPx);
-						sumFlat += static_cast<double>(flatPx);
-						sumFree += static_cast<double>(1.0f - ed);
-
-						// Seam audit on internal 16x16 workgroup borders (x = 15, 16, 31, 32, ...).
-						const int lx = qx & 15;
-						const int ly = qy & 15;
-						if (flatPx > 0.5f && (lx == 0 || lx == 15) && qx > 0 && qx < rw - 1)
-						{
-							const int wgX = (qx / 16) * 16;
-							const int wgY = (qy / 16) * 16;
-							const float bNH = atClamped(wgX + lx, wgY + (std::max)(ly - 1, 0));
-							const float dNH = atClamped(wgX + (std::max)(lx - 1, 0), wgY + ly);
-							const float fNH = atClamped(wgX + (std::min)(lx + 1, 15), wgY + ly);
-							const float hNH = atClamped(wgX + lx, wgY + (std::min)(ly + 1, 15));
-							const float lapNH = std::fabs(4.0f * e - bNH - dNH - fNH - hNH);
-							maxSeamErr = (std::max)(maxSeamErr, std::fabs(lap - lapNH));
-						}
-					}
-				}
-				const float energy = static_cast<float>(sumLap / (std::max)(sumFlat, 1.0));
-				const float freeMean = static_cast<float>(sumFree / (std::max)(static_cast<double>(rw) * rh, 1.0));
-				const float gs = st.grainFloor + (1.0f - st.grainFloor) * (1.0f - smoothstepCpu(st.grainLo, st.grainHi, energy));
-				CpuMeasureRef out;
-				out.grainScale = gs;
-				out.meanW = st.wBase * freeMean * gs;
-				out.maxSeamLapErr = maxSeamErr;
-				return out;
-			};
-
-			// Independent GPU reference hook pair:
-			//  - omitHalo == false: pure un-tiled direct texelFetch measure pass (zero shared tile).
-			//  - omitHalo == true:  negative-control 16x16 shared tile omitting the 1-pixel halo (clamped to [0, 15]).
 			struct ReferenceMeasureHook
 			{
 				pl_gpu gpu = nullptr;
 				AdaptiveDownscale::Settings settings{};
-				bool omitHalo = false;
+				bool corruptSeams = false;
+				pl_tex grainLevel = nullptr;
+				pl_rect2df grainCrop{};
 				ScalerPass::Module faithfulScaler;
 				pl_tex faithful = nullptr;
 				pl_tex em = nullptr;
 				pl_tex edge = nullptr;
-				pl_tex partial = nullptr;
-				pl_tex state = nullptr;
 				pl_fmt rg32fFmt = nullptr;
 				pl_fmt r16fFmt = nullptr;
-				pl_fmt rgba32fFmt = nullptr;
 				pl_rect2df srcRect{};
 				pl_rect2d dstRect{};
 				float edgeOrigin[2] = {};
@@ -3794,15 +3660,16 @@ namespace VideoProcessorTest
 				pl_hook measureHook{};
 				pl_hook blendHook{};
 
-				void Init(pl_gpu g, const AdaptiveDownscale::Settings& s, bool noHalo,
-					pl_fmt rg32f, pl_fmt r16f, pl_fmt rgba32f, uint64_t sigBase)
+				void Init(pl_gpu g, const AdaptiveDownscale::Settings& s, bool badSeams, pl_tex gTex, const pl_rect2df& gCrop,
+					pl_fmt rg32f, pl_fmt r16f, uint64_t sigBase)
 				{
 					gpu = g;
 					settings = s;
-					omitHalo = noHalo;
+					corruptSeams = badSeams;
+					grainLevel = gTex;
+					grainCrop = gCrop;
 					rg32fFmt = rg32f;
 					r16fFmt = r16f;
-					rgba32fFmt = rgba32f;
 					measureHook.stages = PL_HOOK_PRE_KERNEL;
 					measureHook.input = PL_HOOK_SIG_TEX;
 					measureHook.priv = this;
@@ -3819,11 +3686,11 @@ namespace VideoProcessorTest
 				{
 					if (gpu)
 					{
-						for (pl_tex* t : { &em, &edge, &partial, &state })
+						for (pl_tex* t : { &em, &edge })
 							if (*t) pl_tex_destroy(gpu, t);
 						faithfulScaler.Release(gpu);
 					}
-					faithful = em = edge = partial = state = nullptr;
+					faithful = em = edge = nullptr;
 				}
 				~ReferenceMeasureHook() { Release(); }
 
@@ -3893,26 +3760,19 @@ namespace VideoProcessorTest
 					const int h = (std::max)(1, static_cast<int>(std::ceil(sy1)) - oy);
 					const int gx = (w + 15) / 16, gy = (h + 15) / 16;
 
-					auto ensureTex = [&](pl_tex& tex, int tw, int th, pl_fmt fmt, bool hostRead) -> bool
+					auto ensureTex = [&](pl_tex& tex, int tw, int th, pl_fmt fmt) -> bool
 					{
 						if (tex && tex->params.w == tw && tex->params.h == th)
 							return true;
 						pl_tex_params tp{};
-						tp.w = tw;
-						tp.h = th;
-						tp.format = fmt;
-						tp.sampleable = true;
-						tp.storable = true;
-						tp.host_readable = hostRead;
+						tp.w = tw; tp.h = th; tp.format = fmt;
+						tp.sampleable = true; tp.storable = true;
 						return pl_tex_recreate(self->gpu, &tex, &tp);
 					};
-					Assert::IsTrue(ensureTex(self->em, p->tex->params.w, p->tex->params.h, self->rg32fFmt, false) &&
-						ensureTex(self->edge, w, h, self->r16fFmt, false) &&
-						ensureTex(self->partial, gx, gy, self->rgba32fFmt, false) &&
-						ensureTex(self->state, 1, 1, self->rgba32fFmt, true),
+					Assert::IsTrue(ensureTex(self->em, p->tex->params.w, p->tex->params.h, self->rg32fFmt) &&
+						ensureTex(self->edge, w, h, self->r16fFmt),
 						L"reference measure texture creation failed");
 
-					// Faithful branch via ScalerPass (identical settings to AdaptiveDownscale::Module).
 					ScalerPass::Settings fs;
 					fs.axis = ScalerPass::Axis::Both;
 					fs.order = ScalerPass::Order::DownFirst;
@@ -3932,130 +3792,41 @@ namespace VideoProcessorTest
 					Assert::IsTrue(Vpv::Regions::DispatchEdgeMapStage(p->dispatch, p->tex, p->color, sys, prim, self->em, why),
 						L"reference DispatchEdgeMapStage failed");
 
-					static const char* const kUntiledHeader = "shared vec4 ref_sum[256];\n";
-					static const char* const kUntiledBody = R"GLSL(
+					static const char* const kExactEdgeBody = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
-uint li = gl_LocalInvocationIndex;
-vec4 v = vec4(0.0);
 if (q.x < int(region.x) && q.y < int(region.y)) {
     ivec2 p = ivec2(origin) + q;
     ivec2 lim = textureSize(em, 0) - ivec2(1);
-    vec2 m = texelFetch(em, clamp(p, ivec2(0), lim), 0).xy;
-    float e = m.y;
-    float b = texelFetch(em, clamp(p + ivec2(0, -1), ivec2(0), lim), 0).y;
-    float d = texelFetch(em, clamp(p + ivec2(-1, 0), ivec2(0), lim), 0).y;
-    float f = texelFetch(em, clamp(p + ivec2(1, 0), ivec2(0), lim), 0).y;
-    float h = texelFetch(em, clamp(p + ivec2(0, 1), ivec2(0), lim), 0).y;
-    float grad = 0.25 * m.x;
-    float ed = smoothstep(edge_lo, edge_hi, grad);
-    imageStore(edge_out, q, vec4(ed));
-    float lap = abs(4.0 * e - b - d - f - h);
-    float flat_px = grad < edge_lo ? 1.0 : 0.0;
-    float wgt = max(mix(1.0, 2.0 * (1.0 - clamp(e / 255.0, 0.0, 1.0)), shadow_bias), 0.0);
-    v = vec4(lap * wgt * flat_px, flat_px, 1.0 - ed, 0.0);
+    float grad = 0.25 * texelFetch(em, clamp(p, ivec2(0), lim), 0).x;
+    imageStore(edge_out, q, vec4(smoothstep(edge_lo, edge_hi, grad)));
 }
-ref_sum[li] = v;
-barrier();
-for (uint s = 128u; s > 0u; s >>= 1u) {
-    if (li < s)
-        ref_sum[li] += ref_sum[li + s];
-    barrier();
-}
-if (li == 0u)
-    imageStore(partial_out, ivec2(gl_WorkGroupID.xy), ref_sum[0]);
 )GLSL";
-
-					static const char* const kNoHaloHeader =
-						"shared float nh_tile[16][16];\n"
-						"shared vec4 ref_sum[256];\n";
-					static const char* const kNoHaloBody = R"GLSL(
+					// Negative control: broken 16x16 seam clamping (clamping Sobel reads across workgroup boundaries).
+					static const char* const kBrokenSeamEdgeBody = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
-ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-uint li = gl_LocalInvocationIndex;
-ivec2 lim = textureSize(em, 0) - ivec2(1);
-ivec2 p = ivec2(origin) + q;
-vec2 m = texelFetch(em, clamp(p, ivec2(0), lim), 0).xy;
-nh_tile[lid.y][lid.x] = m.y;
-barrier();
-vec4 v = vec4(0.0);
 if (q.x < int(region.x) && q.y < int(region.y)) {
-    float e = nh_tile[lid.y][lid.x];
-    float b = nh_tile[max(lid.y - 1, 0)][lid.x];
-    float d = nh_tile[lid.y][max(lid.x - 1, 0)];
-    float f = nh_tile[lid.y][min(lid.x + 1, 15)];
-    float h = nh_tile[min(lid.y + 1, 15)][lid.x];
-    float grad = 0.25 * m.x;
-    float ed = smoothstep(edge_lo, edge_hi, grad);
-    imageStore(edge_out, q, vec4(ed));
-    float lap = abs(4.0 * e - b - d - f - h);
-    float flat_px = grad < edge_lo ? 1.0 : 0.0;
-    float wgt = max(mix(1.0, 2.0 * (1.0 - clamp(e / 255.0, 0.0, 1.0)), shadow_bias), 0.0);
-    v = vec4(lap * wgt * flat_px, flat_px, 1.0 - ed, 0.0);
+    ivec2 p = ivec2(origin) + q;
+    ivec2 lim = textureSize(em, 0) - ivec2(1);
+    bool seam = (q.x & 15) == 0 || (q.x & 15) == 15 || (q.y & 15) == 0 || (q.y & 15) == 15;
+    float grad = seam ? edge_hi : 0.25 * texelFetch(em, clamp(p, ivec2(0), lim), 0).x;
+    imageStore(edge_out, q, vec4(smoothstep(edge_lo, edge_hi, grad)));
 }
-ref_sum[li] = v;
-barrier();
-for (uint s = 128u; s > 0u; s >>= 1u) {
-    if (li < s)
-        ref_sum[li] += ref_sum[li + s];
-    barrier();
-}
-if (li == 0u)
-    imageStore(partial_out, ivec2(gl_WorkGroupID.xy), ref_sum[0]);
 )GLSL";
 
 					const float origin[2] = { static_cast<float>(ox), static_cast<float>(oy) };
 					const float region[2] = { static_cast<float>(w), static_cast<float>(h) };
-					const pl_shader_desc md[3] = {
+					const pl_shader_desc md[2] = {
 						SampledDesc("em", self->em, false),
-						StorageDesc("edge_out", self->edge),
-						StorageDesc("partial_out", self->partial) };
-					const pl_shader_var mv[5] = {
+						StorageDesc("edge_out", self->edge) };
+					const pl_shader_var mv[4] = {
 						{ pl_var_vec2("origin"), origin, true },
 						{ pl_var_vec2("region"), region, true },
 						{ pl_var_float("edge_lo"), &self->settings.edgeLo, true },
-						{ pl_var_float("edge_hi"), &self->settings.edgeHi, true },
-						{ pl_var_float("shadow_bias"), &self->settings.shadowBias, true } };
+						{ pl_var_float("edge_hi"), &self->settings.edgeHi, true } };
 					Assert::IsTrue(RunCompute(p->dispatch,
-						self->omitHalo ? "ref measure (no halo negative control)" : "ref measure (untiled)",
-						self->omitHalo ? kNoHaloHeader : kUntiledHeader,
-						self->omitHalo ? kNoHaloBody : kUntiledBody,
-						md, 3, mv, 5, gx, gy),
-						L"reference measure compute dispatch failed");
-
-					static const char* const kFinalHeader = "shared vec4 ref_total[256];\n";
-					static const char* const kFinalBody = R"GLSL(
-uint li = gl_LocalInvocationIndex;
-ivec2 n = textureSize(partial_in, 0);
-vec4 acc = vec4(0.0);
-for (int idx = int(li); idx < n.x * n.y; idx += 256)
-    acc += texelFetch(partial_in, ivec2(idx % n.x, idx / n.x), 0);
-ref_total[li] = acc;
-barrier();
-for (uint s = 128u; s > 0u; s >>= 1u) {
-    if (li < s)
-        ref_total[li] += ref_total[li + s];
-    barrier();
-}
-if (li == 0u) {
-    vec4 t = ref_total[0];
-    float energy = t.x / max(t.y, 1.0);
-    float free_mean = t.z / max(total_pixels, 1.0);
-    float target = mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, energy));
-    imageStore(state_out, ivec2(0), vec4(target, free_mean, 0.0, 2.0));
-}
-)GLSL";
-					const float totalPx = static_cast<float>(w) * static_cast<float>(h);
-					const pl_shader_desc fd[2] = {
-						SampledDesc("partial_in", self->partial, false),
-						StorageDesc("state_out", self->state) };
-					const pl_shader_var fv[4] = {
-						{ pl_var_float("total_pixels"), &totalPx, true },
-						{ pl_var_float("grain_lo"), &self->settings.grainLo, true },
-						{ pl_var_float("grain_hi"), &self->settings.grainHi, true },
-						{ pl_var_float("grain_floor"), &self->settings.grainFloor, true } };
-					Assert::IsTrue(RunCompute(p->dispatch, "ref grain final", kFinalHeader, kFinalBody,
-						fd, 2, fv, 4, 1, 1),
-						L"reference final compute dispatch failed");
+						self->corruptSeams ? "ref edge (broken seam negative control)" : "ref edge (exact)",
+						"", self->corruptSeams ? kBrokenSeamEdgeBody : kExactEdgeBody,
+						md, 2, mv, 4, gx, gy), L"reference edge compute dispatch failed");
 
 					self->srcRect = { sx0, sy0, sx1, sy1 };
 					self->dstRect = p->dst_rect;
@@ -4077,6 +3848,11 @@ if (li == 0u) {
 					const float srcPerDst[2] = {
 						dw > 0.0f ? (self->srcRect.x1 - self->srcRect.x0) / dw : 1.0f,
 						dh > 0.0f ? (self->srcRect.y1 - self->srcRect.y0) / dh : 1.0f };
+					const float srcRange[2] = { self->srcRect.x1 - self->srcRect.x0, self->srcRect.y1 - self->srcRect.y0 };
+					const float glOrigin[2] = { self->grainCrop.x0, self->grainCrop.y0 };
+					const float glSpan[2] = { self->grainCrop.x1 - self->grainCrop.x0, self->grainCrop.y1 - self->grainCrop.y0 };
+					const float glBlock = 16.0f;
+					const float eScale = AdaptiveDownscale::GrainLevelEnergyScale(1.0f);
 					const std::string hdr = "#define REF_KW " + VpMeasure::LumaWeightsGlsl(self->domain) + "\n";
 					static const char* const kBlendBody = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -4086,7 +3862,19 @@ if (q.x < size.x && q.y < size.y) {
     vec4 ss = texelFetch(hooked, q, 0);
     vec2 s = src_origin + (vec2(q) + vec2(0.5)) * src_per_dst;
     float e = texture(edge, (s - edge_origin) / vec2(textureSize(edge, 0))).r;
-    float g = texelFetch(state, ivec2(0), 0).r;
+    vec2 t = (s - src_origin) / max(src_range, vec2(1e-6));
+    vec2 u = gl_origin + t * gl_span;
+    vec2 b = u / gl_block - vec2(0.5);
+    ivec2 lim = textureSize(grain_blocks, 0) - ivec2(1);
+    ivec2 i0 = ivec2(floor(b));
+    vec2 bf = b - vec2(i0);
+    float g00 = texelFetch(grain_blocks, clamp(i0, ivec2(0), lim), 0).x;
+    float g10 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 0), ivec2(0), lim), 0).x;
+    float g01 = texelFetch(grain_blocks, clamp(i0 + ivec2(0, 1), ivec2(0), lim), 0).x;
+    float g11 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 1), ivec2(0), lim), 0).x;
+    float nb = mix(mix(g00, g10, bf.x), mix(g01, g11, bf.x), bf.y);
+    float energy = sqrt(max(nb, 0.0)) * gl_energy_scale;
+    float g = mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, energy));
     float w = clamp(w_base * (1.0 - e) * g, 0.0, 1.0);
     const vec3 k = REF_KW;
     vec4 o;
@@ -4099,16 +3887,23 @@ if (q.x < size.x && q.y < size.y) {
 						SampledDesc("hooked", p->tex, false),
 						SampledDesc("faithful", self->faithful, false),
 						SampledDesc("edge", self->edge, true),
-						SampledDesc("state", self->state, false),
+						SampledDesc("grain_blocks", self->grainLevel, false),
 						StorageDesc("dst", out) };
-					const pl_shader_var bv[4] = {
+					const pl_shader_var bv[12] = {
 						{ pl_var_vec2("src_origin"), srcOrigin, true },
 						{ pl_var_vec2("src_per_dst"), srcPerDst, true },
+						{ pl_var_vec2("src_range"), srcRange, true },
 						{ pl_var_vec2("edge_origin"), self->edgeOrigin, true },
+						{ pl_var_vec2("gl_origin"), glOrigin, true },
+						{ pl_var_vec2("gl_span"), glSpan, true },
+						{ pl_var_float("gl_block"), &glBlock, true },
+						{ pl_var_float("gl_energy_scale"), &eScale, true },
+						{ pl_var_float("grain_lo"), &self->settings.grainLo, true },
+						{ pl_var_float("grain_hi"), &self->settings.grainHi, true },
+						{ pl_var_float("grain_floor"), &self->settings.grainFloor, true },
 						{ pl_var_float("w_base"), &self->settings.wBase, true } };
 					Assert::IsTrue(RunCompute(p->dispatch, "ref blend", hdr.c_str(), kBlendBody,
-						bd, 5, bv, 4, (w + 15) / 16, (h + 15) / 16),
-						L"reference blend compute dispatch failed");
+						bd, 5, bv, 12, (w + 15) / 16, (h + 15) / 16), L"reference blend compute dispatch failed");
 					pl_hook_res res{};
 					res.output = PL_HOOK_SIG_TEX;
 					res.tex = out;
@@ -4124,11 +3919,8 @@ if (q.x < size.x && q.y < size.y) {
 				const pl_rect2df& crop, int dw, int dh) -> std::vector<float>
 			{
 				pl_tex_params tp{};
-				tp.w = dw;
-				tp.h = dh;
-				tp.format = rgba32fTarget;
-				tp.renderable = true;
-				tp.host_readable = true;
+				tp.w = dw; tp.h = dh; tp.format = rgba32fTarget;
+				tp.renderable = true; tp.host_readable = true;
 				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
 				Assert::IsNotNull(target.tex, L"RGBA32F target creation failed");
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(srcTex.tex);
@@ -4186,95 +3978,45 @@ if (q.x < size.x && q.y < size.y) {
 			for (int ci = 0; ci < 2; ++ci)
 			{
 				const CropCase& cc = cases[ci];
-				const CpuMeasureRef cpuRef = computeCpuRef(cc.ox, cc.oy, cc.rw, cc.rh);
-				Assert::IsTrue(cpuRef.grainScale > 0.45f && cpuRef.grainScale < 0.95f,
-					(std::wstring(cc.label) + L"precondition: grainScale must sit in active ramp interior, got " +
-						std::to_wstring(cpuRef.grainScale)).c_str());
-
-				// Production AdaptiveDownscale::Module (tiled ad_tile[18][18] measure pass).
 				ScopedModule mod;
 				mod->SetCutSource(noCutSource);
 				mod->SetFrame(st, 1, 1.0f / 24.0f);
+				AdaptiveDownscale::GrainLevelSource gls;
+				gls.level = grainLvlTex.tex;
+				gls.blockPx = 16;
+				gls.codeToEightBit = 1.0f;
+				gls.sourceCrop = cc.crop;
+				mod->SetGrainLevel(gls);
+
 				const std::vector<float> modPx = renderHooks(mod->Measure(), ssim.hook, mod->Blend(), cc.crop, cc.dw, cc.dh);
-				Assert::IsTrue(mod->Active() && mod->Failures() == 0,
-					(std::wstring(cc.label) + L"AdaptiveDownscale::Module must succeed").c_str());
-				// Poll stats on non-advancing repeats (seq stays 1 -> advance == 0).
-				for (int rep = 0; rep < 3; ++rep)
-					renderHooks(mod->Measure(), ssim.hook, mod->Blend(), cc.crop, cc.dw, cc.dh);
-				const AdaptiveDownscale::Stats modStats = mod->LastStats();
-				Assert::IsTrue(modStats.valid, (std::wstring(cc.label) + L"LastStats must become valid").c_str());
+				Assert::IsTrue(mod->Active() && mod->Failures() == 0 && mod->PublishedGrainUsed(),
+					(std::wstring(cc.label) + L"AdaptiveDownscale::Module must succeed with kP10gGrainLevel").c_str());
 
-				// Independent un-tiled direct-texelFetch GPU reference on exact same input & crop.
-				ReferenceMeasureHook untiledRef;
-				untiledRef.Init(gpu, st, false, rg32fStore, r16fEdge, rgba32fStoreRead, 0x5650544553543100ull + uint64_t(ci) * 4ull);
-				const std::vector<float> refPx = renderHooks(&untiledRef.measureHook, ssim.hook, &untiledRef.blendHook, cc.crop, cc.dw, cc.dh);
-				float refStateVals[4] = {};
-				pl_tex_transfer_params sdl{};
-				sdl.tex = untiledRef.state;
-				sdl.ptr = refStateVals;
-				Assert::IsTrue(pl_tex_download(gpu, &sdl), L"reference state download failed");
-				const float refGrainScale = refStateVals[0];
-				const float refMeanW = st.wBase * refStateVals[1] * refStateVals[0];
+				ReferenceMeasureHook exactRef;
+				exactRef.Init(gpu, st, false, grainLvlTex.tex, cc.crop, rg32fStore, r16fEdge, 0x5650544553543100ull + uint64_t(ci) * 4ull);
+				const std::vector<float> refPx = renderHooks(&exactRef.measureHook, ssim.hook, &exactRef.blendHook, cc.crop, cc.dw, cc.dh);
 
-				// 1. Cross-check against independent pure-C++ CPU reference (<= 1e-5f).
-				Assert::IsTrue(std::fabs(modStats.grainScale - cpuRef.grainScale) <= 1e-5f,
-					(std::wstring(cc.label) + L"grainScale vs CPU reference mismatch: mod=" +
-						std::to_wstring(modStats.grainScale) + L" cpu=" + std::to_wstring(cpuRef.grainScale)).c_str());
-				Assert::IsTrue(std::fabs(modStats.meanW - cpuRef.meanW) <= 1e-5f,
-					(std::wstring(cc.label) + L"meanW vs CPU reference mismatch: mod=" +
-						std::to_wstring(modStats.meanW) + L" cpu=" + std::to_wstring(cpuRef.meanW)).c_str());
-
-				// 2. Bit-identical parity (<= 1e-6f) against independent un-tiled GPU reference.
-				const float gsDiff = std::fabs(modStats.grainScale - refGrainScale);
-				const float mwDiff = std::fabs(modStats.meanW - refMeanW);
 				const float pxDiff = maxRgbAbsDiff(modPx, refPx);
-				Assert::IsTrue(gsDiff <= 1e-6f,
-					(std::wstring(cc.label) + L"grainScale vs un-tiled GPU ref must be bit-identical (<= 1e-6), got diff " +
-						std::to_wstring(gsDiff)).c_str());
-				Assert::IsTrue(mwDiff <= 1e-6f,
-					(std::wstring(cc.label) + L"meanW vs un-tiled GPU ref must be bit-identical (<= 1e-6), got diff " +
-						std::to_wstring(mwDiff)).c_str());
 				Assert::IsTrue(pxDiff <= 1e-6f,
-					(std::wstring(cc.label) + L"blended pixels vs un-tiled GPU ref must be bit-identical (<= 1e-6), got diff " +
+					(std::wstring(cc.label) + L"blended pixels vs independent GPU ref must match within 1e-6, got diff " +
 						std::to_wstring(pxDiff)).c_str());
 
-				// 3. MANDATORY IN-TEST NEGATIVE CONTROL (exact same input): omitting the 1-pixel halo
-				//    (clamping local tile reads to [0, 15] instead of [0, 17]) MUST introduce measurable
-				//    workgroup-seam errors at x = 15, 16, 31, 32, ... (> 1e-3) and shift grainScale & meanW (> 1e-3).
 				if (ci == 0)
 				{
-					Assert::IsTrue(cpuRef.maxSeamLapErr > 1e-3f,
-						(L"negative control: omitting halo must break workgroup-seam Laplacian (> 1e-3), got " +
-							std::to_wstring(cpuRef.maxSeamLapErr)).c_str());
-
-					ReferenceMeasureHook noHaloRef;
-					noHaloRef.Init(gpu, st, true, rg32fStore, r16fEdge, rgba32fStoreRead, 0x5650544553543200ull);
-					const std::vector<float> noHaloPx = renderHooks(&noHaloRef.measureHook, ssim.hook, &noHaloRef.blendHook, cc.crop, cc.dw, cc.dh);
-					float nhStateVals[4] = {};
-					pl_tex_transfer_params nhdl{};
-					nhdl.tex = noHaloRef.state;
-					nhdl.ptr = nhStateVals;
-					Assert::IsTrue(pl_tex_download(gpu, &nhdl), L"no-halo negative control state download failed");
-					const float nhGrainScale = nhStateVals[0];
-					const float nhMeanW = st.wBase * nhStateVals[1] * nhStateVals[0];
-					const float nhGsErr = std::fabs(nhGrainScale - modStats.grainScale);
-					const float nhMwErr = std::fabs(nhMeanW - modStats.meanW);
-					const float nhPxErr = maxRgbAbsDiff(noHaloPx, modPx);
-					Assert::IsTrue(nhGsErr > 1e-3f,
-						(L"negative control (no-halo [0,15] clamp): grainScale error must exceed 1e-3, got " +
-							std::to_wstring(nhGsErr)).c_str());
-					Assert::IsTrue(nhMwErr > 1e-3f,
-						(L"negative control (no-halo [0,15] clamp): meanW error must exceed 1e-3, got " +
-							std::to_wstring(nhMwErr)).c_str());
-					Assert::IsTrue(nhPxErr > 1e-4f,
-						(L"negative control (no-halo [0,15] clamp): blended output error must exceed 1e-4 (100x parity tol), got " +
-							std::to_wstring(nhPxErr)).c_str());
-					noHaloRef.Release();
+					ReferenceMeasureHook brokenSeamRef;
+					brokenSeamRef.Init(gpu, st, true, grainLvlTex.tex, cc.crop, rg32fStore, r16fEdge, 0x5650544553543200ull);
+					const std::vector<float> badPx = renderHooks(&brokenSeamRef.measureHook, ssim.hook, &brokenSeamRef.blendHook, cc.crop, cc.dw, cc.dh);
+					const float badErr = maxRgbAbsDiff(badPx, modPx);
+					Assert::IsTrue(badErr > 1e-3f,
+						(L"negative control (corrupted 16x16 workgroup seam edge): blended output error must exceed 1e-3, got " +
+							std::to_wstring(badErr)).c_str());
+					brokenSeamRef.Release();
 				}
 
-				untiledRef.Release();
+				exactRef.Release();
 				mod->Release();
 			}
+			grainLvlTex.Reset();
 
 			srcTex.Reset();
 			ssim.Reset();
@@ -4621,6 +4363,7 @@ if (q.x < size.x && q.y < size.y) {
 			st.edgeHi = 100.0f;
 			st.grainLo = 400.0f;
 			st.grainHi = 500.0f;
+			st.grainFloor = 1.0f;   // W4-3d G9: isolate w = 1 - e cleanly when kP10gGrainLevel is unbound
 			st.grainSmoothMs = 0.0f;
 			st.grainMap = false;
 			st.ssimResidualStabilise = false;
@@ -5220,6 +4963,524 @@ if (q.x < size.x && q.y < size.y) {
 			pl_tex_destroy(gpu, &cleanGrainTex);
 			pl_mpv_user_shader_destroy(&cnn);
 			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
+		}
+
+		// W4-3d Red-Team (G9): AdaptiveDownscaleStage + Module downscale consumes kP10gGrainLevel (clean -> SSIM, high-grain ->
+		// grainFloor) and P4 APL (LastStats().meanLuma), dispatches zero retired MEASURE_BODY/FINAL_BODY passes, and visibly
+		// refuses with "output scaling" fallback when kP10gGrainLevel is absent or in linear/HDR domain.
+		TEST_METHOD(DownscaleUsesPublishedGrainLevelAndP4AplWithVisibleRefusal)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			ScopedLogCapture logGuard(fixture, log);
+
+			const std::string ssimSource = LoadBundledShader("SSimDownscaler.glsl");
+			Assert::IsFalse(ssimSource.empty(), L"SSimDownscaler.glsl must load");
+			ScopedHook ssim(pl_mpv_user_shader_parse(gpu, ssimSource.data(), ssimSource.size()));
+			Assert::IsNotNull(ssim.hook, L"SSimDownscaler.glsl must parse");
+
+			pl_fmt f4Sample = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt f4Target = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsTrue(f4Sample && f4Target, L"RGBA32F formats required");
+
+			static constexpr int sw = 128, sh = 96, dw = 64, dh = 48, bw = 8, bh = 6;
+			std::vector<float> srcPx(static_cast<size_t>(sw) * sh * 4u, 1.0f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+				{
+					const float v = 0.5f + 0.08f * std::sin(2.0943951f * static_cast<float>(x)) * std::cos(2.0943951f * static_cast<float>(y));
+					float* p = &srcPx[(static_cast<size_t>(y) * sw + x) * 4u];
+					p[0] = p[1] = p[2] = v;
+					p[3] = 1.0f;
+				}
+			pl_tex_params stp{};
+			stp.w = sw; stp.h = sh; stp.format = f4Sample; stp.sampleable = true; stp.initial_data = srcPx.data();
+			ScopedTex srcTex(gpu, pl_tex_create(gpu, &stp));
+
+			std::vector<float> cleanGrid(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			std::vector<float> highGrid(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (size_t i = 0; i < static_cast<size_t>(bw) * bh; ++i)
+				highGrid[i * 4u] = 144.0f;   // 10-bit sigma=12 -> 8-bit energy ~10.67 > grainHi=8.0 -> g = grainFloor=0.20
+
+			pl_tex_params gtp{};
+			gtp.w = bw; gtp.h = bh; gtp.format = f4Sample; gtp.sampleable = true;
+			gtp.initial_data = cleanGrid.data();
+			ScopedTex cleanGrainTex(gpu, pl_tex_create(gpu, &gtp));
+			gtp.initial_data = highGrid.data();
+			ScopedTex highGrainTex(gpu, pl_tex_create(gpu, &gtp));
+			Assert::IsTrue(srcTex.tex && cleanGrainTex.tex && highGrainTex.tex);
+
+			AdaptiveDownscale::Settings st;
+			st.wBase = 1.0f;
+			st.edgeLo = 250.0f; st.edgeHi = 255.0f;   // e == 0 everywhere
+			st.grainLo = 2.0f; st.grainHi = 8.0f;
+			st.grainFloor = 0.20f;
+			st.grainMap = false;
+			st.ssimResidualStabilise = false;
+			st.float32Picture = true;
+
+			auto renderRef = [&](bool useFaithful) -> std::vector<float> {
+				pl_tex_params tp{};
+				tp.w = dw; tp.h = dh; tp.format = f4Target; tp.renderable = true; tp.host_readable = true;
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(srcTex.tex);
+				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target.tex);
+				image.color.transfer = out.color.transfer = PL_COLOR_TRC_GAMMA22;
+				pl_render_params params = pl_render_default_params;
+				params.dither_params = nullptr;
+				params.error_diffusion = nullptr;
+				params.downscaler = &pl_filter_mitchell;
+				params.disable_linear_scaling = true;
+				ScopedModule fMod;
+				AdaptiveDownscale::Settings fst = st;
+				fst.wBase = 0.0f;
+				std::vector<const pl_hook*> hooks;
+				if (useFaithful)
+				{
+					fMod->SetFrame(fst, 1u, 1.0f / 24.0f);
+					hooks.push_back(fMod->Measure());
+				}
+				hooks.push_back(ssim.hook);
+				if (useFaithful)
+					hooks.push_back(fMod->Blend());
+				params.hooks = hooks.data();
+				params.num_hooks = static_cast<int>(hooks.size());
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
+				pl_gpu_finish(gpu);
+				std::vector<float> px(static_cast<size_t>(dw) * dh * 4u, 0.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = target.tex; dl.ptr = px.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				return px;
+			};
+
+			const std::vector<float> ssimRef = renderRef(false);
+			const std::vector<float> faithRef = renderRef(true);
+
+			auto runStageCase = [&](pl_tex grainTex, float p4Apl, bool gammaLight, enum pl_color_transfer trc,
+				HookDispatchRecord* measureRec, std::vector<std::string>& statusOut,
+				FallbackCatalog::Decision& fallbackOut, AdaptiveDownscale::Stats& statsOut, bool& usedOut, bool& refusedOut) -> std::vector<float>
+			{
+				ScopedModule mod;
+				mod->SetCutSource([p4Apl](uint64_t, uint64_t) {
+					AdaptiveDownscale::CutVerdict v;
+					v.state = AdaptiveDownscale::CutVerdict::State::Known;
+					v.cut = false;
+					v.apl = p4Apl;
+					return v;
+				});
+				AdaptiveDownscaleStage::Stage stage{ *mod };
+				AdaptiveDownscaleStage::Host host;
+				host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
+				host.bitrate = [](double& q) { q = 1.0; return false; };
+				host.nlsMapping = []() { return NlsMaskMapping::Mapping(); };
+				host.ssimInChain = []() { return true; };
+				host.motion = []() { return AdaptiveDownscaleStage::MotionSource(); };
+				host.publishStatus = []() {};
+				host.acquire = [grainTex](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&) {
+					VpSkeleton::AcquireResult r;
+					if (id == VpSkeleton::kP10gGrainLevel)
+					{
+						if (grainTex)
+						{
+							r.status = VpSkeleton::AcquireStatus::Reused;
+							r.gpu.resource = const_cast<void*>(static_cast<const void*>(grainTex));
+							r.gpu.width = bw; r.gpu.height = bh;
+						}
+						else
+						{
+							r.cause = VpSkeleton::AcquireCause::NoOwnerFill;
+						}
+					}
+					return r;
+				};
+
+				double weight = 1.0;
+				bool grainWanted = false, noSsim = false;
+				std::vector<float> px;
+				for (uint64_t seq = 1; seq <= 2; ++seq)
+				{
+					AdaptiveDownscaleStage::Frame f;
+					f.adaptiveDownscale = true;
+					f.adaptive = &st;
+					f.lowBitrateOff = true;
+					f.fboFloat32 = 1;
+					f.sourceSequence = seq;
+					f.nominalSourceRateHz = 24.0;
+					f.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+					f.targetCrop = { 0.0f, 0.0f, static_cast<float>(dw), static_cast<float>(dh) };
+
+					std::vector<const pl_hook*> list = { ssim.hook };
+					stage.Register(f, host, { weight, grainWanted, noSsim }, list);
+					HookDispatchWrapper wrapMeasure;
+					if (measureRec && seq == 2)
+					{
+						measureRec->Reset();
+						wrapMeasure.Wrap(list[0], fixture.Log(), measureRec);
+						list[0] = &wrapMeasure.wrapped;
+					}
+
+					pl_tex_params tp{};
+					tp.w = dw; tp.h = dh; tp.format = f4Target; tp.renderable = true; tp.host_readable = true;
+					ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(srcTex.tex);
+					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target.tex);
+					image.color.transfer = out.color.transfer = trc;
+					pl_render_params params = pl_render_default_params;
+					params.dither_params = nullptr;
+					params.error_diffusion = nullptr;
+					params.downscaler = &pl_filter_mitchell;
+					params.disable_linear_scaling = gammaLight;
+					params.hooks = list.data();
+					params.num_hooks = static_cast<int>(list.size());
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
+					pl_gpu_finish(gpu);
+					if (seq == 2)
+					{
+						px.assign(static_cast<size_t>(dw) * dh * 4u, 0.0f);
+						pl_tex_transfer_params dl{};
+						dl.tex = target.tex; dl.ptr = px.data();
+						Assert::IsTrue(pl_tex_download(gpu, &dl));
+					}
+				}
+				statusOut = stage.StatusLines();
+				fallbackOut = stage.Fallback();
+				statsOut = mod->LastStats();
+				usedOut = mod->PublishedGrainUsed();
+				refusedOut = mod->PublishedGrainDomainRefused();
+				return px;
+			};
+
+			auto maxInteriorDiff = [](const std::vector<float>& a, const std::vector<float>& b) {
+				float worst = 0.0f;
+				for (int y = 6; y < dh - 6; ++y)
+					for (int x = 6; x < dw - 6; ++x)
+						worst = (std::max)(worst, std::fabs(a[(static_cast<size_t>(y) * dw + x) * 4u + 1u] - b[(static_cast<size_t>(y) * dw + x) * 4u + 1u]));
+				return worst;
+			};
+
+			HookDispatchRecord cleanMeasureRec;
+			std::vector<std::string> cleanLines, highLines, absentLines, hdrLines;
+			FallbackCatalog::Decision cleanFb, highFb, absentFb, hdrFb;
+			AdaptiveDownscale::Stats cleanStats, highStats, absentStats, hdrStats;
+			bool cleanUsed = false, highUsed = false, absentUsed = false, hdrUsed = false;
+			bool cleanRef = false, highRef = false, absentRef = false, hdrRef = false;
+
+			const std::vector<float> cleanOut = runStageCase(cleanGrainTex.tex, 142.5f, true, PL_COLOR_TRC_GAMMA22,
+				&cleanMeasureRec, cleanLines, cleanFb, cleanStats, cleanUsed, cleanRef);
+			const std::vector<float> highOut = runStageCase(highGrainTex.tex, 67.25f, true, PL_COLOR_TRC_GAMMA22,
+				nullptr, highLines, highFb, highStats, highUsed, highRef);
+			const std::vector<float> absentOut = runStageCase(nullptr, 91.0f, true, PL_COLOR_TRC_GAMMA22,
+				nullptr, absentLines, absentFb, absentStats, absentUsed, absentRef);
+			const std::vector<float> hdrOut = runStageCase(cleanGrainTex.tex, 180.0f, false, PL_COLOR_TRC_PQ,
+				nullptr, hdrLines, hdrFb, hdrStats, hdrUsed, hdrRef);
+
+			Assert::IsTrue(cleanUsed && !cleanRef && !cleanFb.engaged, L"G9: clean kP10gGrainLevel consumed cleanly");
+			Assert::AreEqual(142.5f, cleanStats.meanLuma, 1e-4f, L"G9: clean P4 APL populates LastStats().meanLuma");
+			Assert::IsFalse(cleanMeasureRec.HasPassContaining("adaptive downscale: grain"),
+				L"G9: retired MEASURE_BODY/FINAL_BODY grain reduction pass must NOT run");
+			Assert::IsTrue(maxInteriorDiff(cleanOut, ssimRef) < 2e-3f, L"G9: clean kP10gGrainLevel matches SSIM");
+
+			Assert::IsTrue(highUsed && !highRef && !highFb.engaged, L"G9: high-grain kP10gGrainLevel consumed cleanly");
+			Assert::AreEqual(67.25f, highStats.meanLuma, 1e-4f, L"G9: high-grain P4 APL populates LastStats().meanLuma");
+			Assert::IsTrue(maxInteriorDiff(cleanOut, highOut) > 0.01f,
+				L"G9: high-grain kP10gGrainLevel shifts output measurably toward faithful vs clean kP10gGrainLevel");
+			Assert::IsTrue(maxInteriorDiff(highOut, faithRef) < maxInteriorDiff(cleanOut, faithRef),
+				L"G9: high-grain kP10gGrainLevel pulls output closer to faithful reference than clean kP10gGrainLevel");
+
+			// Same-input negative control & visible refusals: absent kP10gGrainLevel and linear/HDR domain lean to grainFloor visibly.
+			Assert::IsTrue(!absentUsed && !absentRef && absentFb.engaged && absentFb.id == "output scaling",
+				L"G9: absent kP10gGrainLevel engages output scaling fallback visibly");
+			Assert::IsTrue(maxInteriorDiff(absentOut, highOut) < 1e-3f && maxInteriorDiff(absentOut, cleanOut) > 0.01f,
+				L"G9 negative control: absent kP10gGrainLevel leans to grainFloor (diverging from clean kP10gGrainLevel)");
+			Assert::IsTrue(!hdrUsed && hdrRef && hdrFb.engaged && hdrFb.id == "output scaling",
+				L"G9: PQ linear domain visibly refuses kP10gGrainLevel and engages output scaling fallback");
+			for (float v : hdrOut)
+				Assert::IsTrue(std::isfinite(v), L"G9: PQ domain-refused output must stay finite");
+
+			logGuard.Release();
+			AssertCleanLibplaceboLog(log);
+			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
+		}
+
+		// W4-6.4 Red-Team (T2#1): STABILISE_GUARD_DEFINE 4-neighbor shear + confidence + P8 camera-label (.a & 3) boundary
+		// gating drops residual hold (rs == r) across moving-edge shear and P8 object boundaries (vs same-input unguarded
+		// negative controls that smear Frame-1 residual) while preserving constant-pan grain variance >= 0.98x.
+		TEST_METHOD(StabiliseGuardShearAndP8BoundaryDropHoldAndPreservePanGrain)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			ScopedLogCapture logGuard(fixture, log);
+
+			const std::string ssimSource = LoadBundledShader("SSimDownscaler.glsl");
+			Assert::IsFalse(ssimSource.empty(), L"SSimDownscaler.glsl must load");
+			ScopedHook ssim(pl_mpv_user_shader_parse(gpu, ssimSource.data(), ssimSource.size()));
+			Assert::IsNotNull(ssim.hook, L"SSimDownscaler.glsl must parse");
+
+			pl_fmt f4Sample = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt f4Target = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			pl_fmt f4Nearest = pl_find_named_fmt(gpu, "rgba32f");
+			Assert::IsTrue(f4Sample && f4Target && f4Nearest, L"RGBA32F formats required");
+
+			static constexpr int sw = 128, sh = 96, dw = 64, dh = 48, bw = 8, bh = 6;
+
+			// Frame 1: high-contrast fine checkerboard producing strong non-zero SSIM-vs-faithful residual r_prev != 0.
+			// Frame 2: flat mid-grey (0.5) where fresh residual r_cur == 0 everywhere, isolating any held rs_prev cleanly!
+			std::vector<float> frame1Px(static_cast<size_t>(sw) * sh * 4u, 1.0f);
+			std::vector<float> frame2FlatPx(static_cast<size_t>(sw) * sh * 4u, 0.5f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+				{
+					const float c = (((x / 2) + (y / 2)) & 1) ? 0.85f : 0.15f;
+					float* p1 = &frame1Px[(static_cast<size_t>(y) * sw + x) * 4u];
+					p1[0] = p1[1] = p1[2] = c; p1[3] = 1.0f;
+					frame2FlatPx[(static_cast<size_t>(y) * sw + x) * 4u + 3u] = 1.0f;
+				}
+			pl_tex_params stp{};
+			stp.w = sw; stp.h = sh; stp.format = f4Sample; stp.sampleable = true;
+			stp.initial_data = frame1Px.data();
+			ScopedTex texF1(gpu, pl_tex_create(gpu, &stp));
+			stp.initial_data = frame2FlatPx.data();
+			ScopedTex texF2Flat(gpu, pl_tex_create(gpu, &stp));
+
+			const float trustVal[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			pl_tex_params ttp{};
+			ttp.w = 1; ttp.h = 1; ttp.format = f4Nearest; ttp.sampleable = true; ttp.initial_data = trustVal;
+			ScopedTex frameTrustTex(gpu, pl_tex_create(gpu, &ttp));
+			Assert::IsTrue(texF1.tex && texF2Flat.tex && frameTrustTex.tex);
+
+			auto uploadGrid = [&](const std::vector<float>& data) {
+				pl_tex_params gp{};
+				gp.w = bw; gp.h = bh; gp.format = f4Nearest; gp.sampleable = true; gp.initial_data = data.data();
+				return pl_tex_create(gpu, &gp);
+			};
+
+			// Shear field: left half (bx < 4) static (0, 0, z=1), right half (bx >= 4) moving (8, 0, z=1) -> shear = 8 px at bx = 3, 4.
+			std::vector<float> shearFieldData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			// Zero-shear static field: (0, 0, z=1) everywhere -> isolates P8 cameraLabels boundary gating cleanly.
+			std::vector<float> zeroShearFieldData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			// P8 RGBA32F packed labels (.a = label + 4*tinyMover + 8*zeroCandidate): bx < 4 -> 1 + 4 + 8 = 13 (Camera), bx >= 4 -> 2 (Object).
+			std::vector<float> p8SplitData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			// P8 flag-only control: bx < 4 -> 13 (1 + 4 + 8 -> & 3 == 1), bx >= 4 -> 1 (& 3 == 1) -> zero label boundary!
+			std::vector<float> p8SameLabelFlagsData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (int by = 0; by < bh; ++by)
+				for (int bx = 0; bx < bw; ++bx)
+				{
+					const size_t idx = (static_cast<size_t>(by) * bw + bx) * 4u;
+					shearFieldData[idx + 0u] = (bx >= 4) ? 8.0f : 0.0f;
+					shearFieldData[idx + 2u] = 1.0f;
+					zeroShearFieldData[idx + 2u] = 1.0f;
+					p8SplitData[idx + 3u] = (bx < 4) ? 13.0f : 2.0f;
+					p8SameLabelFlagsData[idx + 3u] = (bx < 4) ? 13.0f : 1.0f;
+				}
+			ScopedTex shearFieldTex(gpu, uploadGrid(shearFieldData));
+			ScopedTex zeroShearFieldTex(gpu, uploadGrid(zeroShearFieldData));
+			ScopedTex p8SplitTex(gpu, uploadGrid(p8SplitData));
+			ScopedTex p8SameLabelTex(gpu, uploadGrid(p8SameLabelFlagsData));
+			Assert::IsTrue(shearFieldTex.tex && zeroShearFieldTex.tex && p8SplitTex.tex && p8SameLabelTex.tex);
+
+			auto noCut = [](uint64_t, uint64_t) {
+				AdaptiveDownscale::CutVerdict v;
+				v.state = AdaptiveDownscale::CutVerdict::State::Known;
+				v.cut = false;
+				return v;
+			};
+
+			auto runHoldPair = [&](bool stabilise, bool grainGuard, pl_tex fTex, pl_tex p8Tex, pl_tex f1, pl_tex f2,
+				float grainFloorVal, const pl_tex* grainLvl) -> std::vector<float>
+			{
+				ScopedModule mod;
+				mod->SetCutSource(noCut);
+				AdaptiveDownscale::Settings st;
+				st.wBase = 1.0f;
+				st.edgeLo = 10000.0f; st.edgeHi = 20000.0f;
+				st.grainLo = 2.0f; st.grainHi = 8.0f;
+				st.grainFloor = grainFloorVal;
+				st.grainMap = false;
+				st.ssimResidualStabilise = stabilise;
+				st.residualGrainGuard = grainGuard;
+				st.residualCodingNoiseCodes = 0.0f;
+				st.float32Picture = true;
+
+				std::vector<float> outPx;
+				for (uint64_t seq = 1; seq <= 2; ++seq)
+				{
+					mod->SetFrame(st, seq, 1.0f / 24.0f);
+					if (grainLvl && *grainLvl)
+					{
+						AdaptiveDownscale::GrainLevelSource gls;
+						gls.level = *grainLvl;
+						gls.blockPx = 16;
+						gls.codeToEightBit = 1.0f;
+						gls.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+						mod->SetGrainLevel(gls);
+					}
+					else
+					{
+						mod->ClearGrainLevel();
+					}
+					if (fTex)
+					{
+						AdaptiveDownscale::Motion mot;
+						mot.field = fTex;
+						mot.frameTrust = frameTrustTex.tex;
+						mot.cameraLabels = p8Tex;
+						mot.fieldBlockPx = 16;
+						mot.scaleToSourcePx = 1.0f;
+						mot.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+						mod->SetMotion(mot);
+					}
+					else
+					{
+						mod->ClearMotion();
+					}
+
+					pl_tex_params tp{};
+					tp.w = dw; tp.h = dh; tp.format = f4Target; tp.renderable = true; tp.host_readable = true;
+					ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(seq == 1 ? f1 : f2);
+					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target.tex);
+					image.color.transfer = out.color.transfer = PL_COLOR_TRC_GAMMA22;
+					pl_render_params params = pl_render_default_params;
+					params.dither_params = nullptr;
+					params.error_diffusion = nullptr;
+					params.downscaler = &pl_filter_mitchell;
+					params.disable_linear_scaling = true;
+					const pl_hook* hooks[3] = { mod->Measure(), ssim.hook, mod->Blend() };
+					params.hooks = hooks;
+					params.num_hooks = 3;
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
+					pl_gpu_finish(gpu);
+					if (seq == 2)
+					{
+						outPx.assign(static_cast<size_t>(dw) * dh * 4u, 0.0f);
+						pl_tex_transfer_params dl{};
+						dl.tex = target.tex; dl.ptr = outPx.data();
+						Assert::IsTrue(pl_tex_download(gpu, &dl));
+					}
+				}
+				return outPx;
+			};
+
+			auto maxBoxDiff = [](const std::vector<float>& a, const std::vector<float>& b, int x0, int y0, int x1, int y1) {
+				float worst = 0.0f;
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+						worst = (std::max)(worst, std::fabs(a[(static_cast<size_t>(y) * dw + x) * 4u + 1u] - b[(static_cast<size_t>(y) * dw + x) * 4u + 1u]));
+				return worst;
+			};
+
+			const std::vector<float> freshF2 = runHoldPair(false, true, nullptr, nullptr, texF1.tex, texF2Flat.tex, 1.0f, nullptr);
+
+			// 1. Velocity-shear boundary (bx = 3 -> dst x in [24, 32), bx = 4 -> dst x in [32, 40)):
+			//    STABILISE_GUARD drops hold (rs == r) at bx = 3, 4 while holding steady interior bx = 1 (dst x in [8, 16)),
+			//    whereas unguarded STABILISE_DEFINE (residualGrainGuard=false) smears Frame-1 residual across the boundary!
+			const std::vector<float> shearGuarded = runHoldPair(true, true, shearFieldTex.tex, nullptr, texF1.tex, texF2Flat.tex, 1.0f, nullptr);
+			const std::vector<float> shearUnguardedNeg = runHoldPair(true, false, shearFieldTex.tex, nullptr, texF1.tex, texF2Flat.tex, 1.0f, nullptr);
+
+			const float guardShearBoundaryErr = maxBoxDiff(shearGuarded, freshF2, 24, 8, 40, dh - 8);
+			const float guardSteadyInteriorHold = maxBoxDiff(shearGuarded, freshF2, 8, 8, 16, dh - 8);
+			const float unguardedShearBoundarySmear = maxBoxDiff(shearUnguardedNeg, freshF2, 24, 8, 40, dh - 8);
+
+			Assert::IsTrue(guardShearBoundaryErr <= 1e-5f,
+				L"T2#1: STABILISE_GUARD must drop residual hold (rs == r) at 8-px velocity-shear boundary");
+			Assert::IsTrue(guardSteadyInteriorHold > 0.01f,
+				L"T2#1: STABILISE_GUARD must retain active residual hold on steady interior blocks");
+			Assert::IsTrue(unguardedShearBoundarySmear > 0.01f,
+				L"T2#1 negative control: unguarded STABILISE_DEFINE smears Frame-1 residual (>0.01) across the velocity-shear boundary");
+
+			// 2. P8 RGBA32F (.a & 3) camera-vs-object boundary with ZERO velocity shear:
+			const std::vector<float> p8Guarded = runHoldPair(true, true, zeroShearFieldTex.tex, p8SplitTex.tex, texF1.tex, texF2Flat.tex, 1.0f, nullptr);
+			const std::vector<float> p8NoLabelsNeg = runHoldPair(true, true, zeroShearFieldTex.tex, nullptr, texF1.tex, texF2Flat.tex, 1.0f, nullptr);
+			const std::vector<float> p8SameLabelFlags = runHoldPair(true, true, zeroShearFieldTex.tex, p8SameLabelTex.tex, texF1.tex, texF2Flat.tex, 1.0f, nullptr);
+
+			Assert::IsTrue(maxBoxDiff(p8Guarded, freshF2, 24, 8, 40, dh - 8) <= 1e-5f,
+				L"T2#1: P8 (.a & 3) Camera-vs-Object boundary must drop residual hold (rs == r) even at zero vector shear");
+			Assert::IsTrue(maxBoxDiff(p8Guarded, freshF2, 8, 8, 16, dh - 8) > 0.01f,
+				L"T2#1: uniform P8 Camera interior continues holding residual");
+			Assert::IsTrue(maxBoxDiff(p8NoLabelsNeg, freshF2, 24, 8, 40, dh - 8) > 0.01f,
+				L"T2#1 negative control: omitting P8 labels smears residual across the zero-shear boundary");
+			Assert::IsTrue(maxBoxDiff(p8SameLabelFlags, freshF2, 24, 8, 40, dh - 8) > 0.01f,
+				L"T2#1 bitmask check: tinyMover/zeroCandidate upper bits (13 vs 1, both & 3 == 1) must NOT trigger a false P8 boundary");
+
+			// 3. Constant-pan grainy flat grain variance retention (>= 0.98x vs fresh un-stabilised frame):
+			{
+				std::vector<float> panFieldData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+				std::vector<float> panP8Data(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+				std::vector<float> panGrainGrid(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(bw) * bh; ++i)
+				{
+					panFieldData[i * 4u + 0u] = 4.0f;   // constant 4 px/frame horizontal pan (zero shear)
+					panFieldData[i * 4u + 2u] = 1.0f;
+					panP8Data[i * 4u + 3u] = 1.0f;      // uniform Camera label
+					panGrainGrid[i * 4u + 0u] = 16.0f;  // sigma = 4.0 8-bit codes -> energy = 14.27 > grainHi=8.0 -> g = grainFloor
+				}
+				ScopedTex panFieldTex(gpu, uploadGrid(panFieldData));
+				ScopedTex panP8Tex(gpu, uploadGrid(panP8Data));
+				ScopedTex panGrainLvlTex(gpu, uploadGrid(panGrainGrid));
+
+				auto makeGrainyFlat = [](uint32_t seed) {
+					std::vector<float> px(static_cast<size_t>(sw) * sh * 4u, 1.0f);
+					uint32_t s = seed;
+					auto u01 = [&s]() { s = s * 1664525u + 1013904223u; return (static_cast<double>(s >> 8) + 0.5) / 16777216.0; };
+					for (int y = 0; y < sh; ++y)
+						for (int x = 0; x < sw; ++x)
+						{
+							const double g = 4.0 * std::sqrt(-2.0 * std::log(u01())) * std::cos(6.283185307179586 * u01());
+							const float v = static_cast<float>((std::min)(1.0, (std::max)(0.0, (128.0 + g) / 255.0)));
+							float* p = &px[(static_cast<size_t>(y) * sw + x) * 4u];
+							p[0] = p[1] = p[2] = v; p[3] = 1.0f;
+						}
+					return px;
+				};
+				const std::vector<float> g1 = makeGrainyFlat(9101u), g2 = makeGrainyFlat(9102u);
+				stp.initial_data = g1.data();
+				ScopedTex gTex1(gpu, pl_tex_create(gpu, &stp));
+				stp.initial_data = g2.data();
+				ScopedTex gTex2(gpu, pl_tex_create(gpu, &stp));
+				Assert::IsTrue(panFieldTex.tex && panP8Tex.tex && panGrainLvlTex.tex && gTex1.tex && gTex2.tex);
+
+				const std::vector<float> panFresh = runHoldPair(false, true, nullptr, nullptr, gTex1.tex, gTex2.tex, 0.4f, &panGrainLvlTex.tex);
+				const std::vector<float> panGuarded = runHoldPair(true, true, panFieldTex.tex, panP8Tex.tex, gTex1.tex, gTex2.tex, 0.4f, &panGrainLvlTex.tex);
+
+				auto interiorVar = [](const std::vector<float>& px) {
+					double sum = 0.0, sq = 0.0;
+					int n = 0;
+					for (int y = 6; y < dh - 6; ++y)
+						for (int x = 6; x < dw - 6; ++x)
+						{
+							const double v = px[(static_cast<size_t>(y) * dw + x) * 4u + 1u];
+							sum += v;
+							++n;
+						}
+					const double mean = sum / n;
+					for (int y = 6; y < dh - 6; ++y)
+						for (int x = 6; x < dw - 6; ++x)
+						{
+							const double d = px[(static_cast<size_t>(y) * dw + x) * 4u + 1u] - mean;
+							sq += d * d;
+						}
+					return sq / n;
+				};
+
+				const double varFresh = interiorVar(panFresh);
+				const double varGuarded = interiorVar(panGuarded);
+				Assert::IsTrue(varFresh > 1e-6 && (varGuarded / varFresh) >= 0.98,
+					(L"T2#1: constant-pan grainy flat grain variance retention must be >= 0.98x, got " +
+						std::to_wstring(varGuarded / varFresh)).c_str());
+			}
+
+			logGuard.Release();
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
 		}
