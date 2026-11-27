@@ -45,7 +45,11 @@ REGISTRY = [
      "owning_unit": ["src/VP-V/modules/repair/grain_split"],
      "signatures": _c(r"grain[_ ]?(rms|level|estimate|noise)", r"wiener",
                       r"noise[_ ]?(level|sigma|estimate)"),
-     "allow": _c(r"vpu_grain_view\w*", r"GrainSplit::Gpu::ViewGlsl")},
+     # P10G SHOULD-4: owner-header include, registration/product assembly calls, and published kP10gGrainLevel product-id reads.
+     "allow": _c(r"vpu_grain_view\w*", r"GrainSplit::Gpu::ViewGlsl",
+                 r"RegisterGrainLevelModule", r"AppendGrainLevelProduct",
+                 r"#\s*include\s*[<\"].*repair/grain_split/GrainLevelGpu\.h",
+                 r"\bkP10gGrainLevel\b")},
     {"id": "U2", "name": "gaussian_band_split",
      "owning_unit": ["src/VP-V/modules/repair/grain_split"],
      "signatures": _c(r"gauss(ian)?[_ ]?(blur|split|sigma|kernel)",
@@ -73,8 +77,12 @@ REGISTRY = [
     {"id": "U4", "name": "block_statistics",
      "owning_unit": ["src/VP-V/modules/input/source_analysis/regions"],
      "signatures": _c(r"block[_ ]?(mean|var|stats|stat)", r"structure[_ ]?tensor"),
-     # kP11RegionBlockStats: the catalog product id, naming the published product to Acquire it (same precedent as kP1HalfLuma); allowed ONLY as the argument of Acquire(...), so a line that computes block statistics and merely mentions the id is still counted.
-     "allow": _c(r"vpu_block_stats", r"Acquire\s*\(\s*(VpSkeleton::)?kP11RegionBlockStats")},
+     # kP11RegionBlockStats: the catalog product id, naming the published product to Acquire/route it (same precedent as kP1HalfLuma);
+     # allowed ONLY as the argument of skeleton access/routing calls or id comparisons, so a line that computes block statistics and merely mentions the id is still counted.
+     "allow": _c(r"vpu_block_stats",
+                 r"(Acquire|ReadOf|TexturesOf|KernelOf|AddConsume|LeaseFor|ReadPublishedBytes|CopyPublished|HasReadyCpu|HasOwnerFill|AheadAdmittedProduct)\s*\([^)]*kP11RegionBlockStats",
+                 r"==\s*(VpSkeleton::)?kP11RegionBlockStats",
+                 r"\bAcquireP11BlockMeans\b")},
     {"id": "U5", "name": "laplacian_ringing",
      "owning_unit": ["src/VP-V/modules/input/source_analysis/regions"],
      "signatures": _c(r"laplac"),
@@ -217,6 +225,13 @@ REGISTRY = [
      # C6-3 K1: the owner's API (LumaCoeff::LumaOf / kBt709* / ForSystem) and its GLSL text macros are consumers. U23 needs no
      # allow: OnePole::AlphaFor* calls carry no "1 - exp(-" signature, so they are not hits at all.
      "allow": _c(r"\bLumaCoeff::\w+", r"\bVP_LUMA_\w+_TEXT\b")},
+    # W4-4 (near-dup D5, Rule 20): the ONE Catmull-Rom (Keys a = -0.5) bicubic sampler (WarpSampler.h: CubicWeights,
+    # SampleBicubic, SampleBicubicClamped, CubicGlslClamped). ScalerKernels::CatmullRomTapWeights is the separate 1-D
+    # resampling-filter tap table for output scaling; ChromaCfl delegates to VpComposed::; RenderedWarp consumes CubicGlslClamped().
+    {"id": "U27", "name": "bicubic_catmull_rom",
+     "owning_unit": ["src/VP-V/modules/motion/estimation/composed/WarpSampler"],
+     "signatures": _c(r"\bCatmullRom\w*\s*\(", r"\bKeysWeights\s*\(", r"\bvec4\s+rw_cubic\s*\("),
+     "allow": _c(r"\bVpComposed::\w+", r"\bScalerKernels::CatmullRomTapWeights\b", r"WarpSampler\.h")},
 ]
 
 DECLARATION_PATHS = _c(

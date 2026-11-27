@@ -66,8 +66,8 @@ class CheckSharedUnitsTest(unittest.TestCase):
     def test_every_unit_registered(self):
         ids = [e["id"] for e in csu.REGISTRY]
         self.assertEqual(sorted(ids, key=lambda u: int(u[1:])),
-                         ["U%d" % i for i in range(1, 17)] + ["U18", "U19", "U20", "U21", "U22", "U23", "U24", "U25", "U26"])
-        self.assertNotIn("U17", ids)   # U17 was never defined: reserved, unused (refs/126 s2)   # U21: SID source geometry; U22: SK-W must-land check 2 (one motion engine instance)
+                         ["U%d" % i for i in range(1, 17)] + ["U18", "U19", "U20", "U21", "U22", "U23", "U24", "U25", "U26", "U27"])
+        self.assertNotIn("U17", ids)   # U17 was never defined: reserved, unused (refs/126 s2)   # U21: SID source geometry; U22: SK-W must-land check 2 (one motion engine instance); U27: near-dup D5 bicubic
 
     def test_default_run_exits_zero_even_with_duplicates(self):
         rc, out = _run(["--root", self.root])
@@ -577,6 +577,28 @@ class FocusAcquireAllowTest(unittest.TestCase):
                      "float blockMean = Sum(p) / n; // kP11RegionBlockStats\n")
             h = _unit(csu.scan(r), "U4")["hits"]
             self.assertEqual([x["line"] for x in h if x["role"] == "duplicate"], [3])
+
+
+class BicubicNearDupD5Test(unittest.TestCase):
+    """W4-4 near-dup D5 (Rule 20): private CatmullRom / KeysWeights / rw_cubic copies outside WarpSampler fail strict;
+    VpComposed:: calls and ScalerKernels::CatmullRomTapWeights are allowed."""
+    def test_private_bicubic_copies_flagged_and_shared_consumers_allowed(self):
+        with tempfile.TemporaryDirectory() as r:
+            _w(r, "src/VP-V/modules/motion/estimation/composed/WarpSampler.h",
+               "inline const char* CubicGlslClamped() { return \"vec4 rw_cubic(vec2 pos){}\"; }\n")
+            f = "src/VP-V/modules/repair/other/PrivateWarp.cpp"
+            _w(r, f,
+               "void f() { double w[4]; VpComposed::CubicWeights(0.5, w); }\n"
+               "void g() { double w[4]; ScalerKernels::CatmullRomTapWeights(0.5, w); }\n"
+               "void h() { double w[4]; CatmullRomWeights(0.5, w); }\n"
+               "void k() { double w[4]; KeysWeights(0.5, w); }\n"
+               "const char* glsl = \"vec4 rw_cubic(vec2 pos) { return vec4(0.0); }\";\n")
+            role = {h["line"]: h["role"] for h in _unit(csu.scan(r, baseline={"units": {}}), "U27")["hits"]}
+            self.assertEqual(role.get(3), "duplicate")
+            self.assertEqual(role.get(4), "duplicate")
+            self.assertEqual(role.get(5), "duplicate")
+            self.assertNotEqual(role.get(1), "duplicate")
+            self.assertNotEqual(role.get(2), "duplicate")
 
 
 if __name__ == "__main__":

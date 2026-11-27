@@ -4,7 +4,7 @@
   "U1": {
    "name": "grain_estimate",
    "blocking": true,
-   "baseline_duplicates": 7,
+   "baseline_duplicates": 0,
    "known_false_positive": [
     {
      "file": "src/VP-V/modules/input/source_analysis/SourceResolutionDetector.cpp",
@@ -61,22 +61,16 @@
      "reason": "reader identity of the composed-vectors depth law (enum Reader::P10gGrainLevel :35 and its Ctrl+I display name \"grain level\" :40): names the P10g reader, computes no grain estimate (ECV3 audit c5-audit-ecv3.md; WAIVER-ECV-U1-KFP)"
     },
     {
-     "file": "src/VP-V/core/hub/HubBootstrap.cpp",
-     "pattern": "^#include <VP-V/modules/repair/grain_split/GrainLevelGpu\\.h>$|^\\s*GrainSplit::LevelGpu::RegisterGrainLevelModule\\(\\);",
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.cpp",
+     "pattern": "kWienerKappa|required for grain level N",
      "kind": "false_positive",
-     "reason": "bootstrap include + registration call of the OWNER's P10g module (the estimate lives in repair/grain_split/GrainLevelGpu.h, inside the owning unit); computes nothing (P10g T3; WAIVER-P10G-U1-KFP)"
-    },
-    {
-     "file": "src/VP-V/modules/input/source_analysis/regions/RegionEvidence.h",
-     "pattern": "^\\s*AppendGrainLevelProduct\\(decls\\);",
-     "kind": "false_positive",
-     "reason": "the skeleton product-set assembly call that appends the P10g declaration (core/Products.h); a declaration, computes no grain estimate (P10g T3; WAIVER-P10G-U1-KFP)"
+     "reason": "TR consumer Wiener kappa constant (from U1 kGrainLaw) and P11 re_s4 diagnostic message (GRAIN_BODY deleted in W4-4; WAIVER-SHARED-UNITS-ZERO)"
     },
     {
      "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
-     "pattern": "grain_level|grainLevel|GrainLevelEnergyScale",
+     "pattern": "grain_level|grainLevel|GrainLevelEnergyScale|useGrainLevelNls|grainNlsActive",
      "kind": "false_positive",
-     "reason": "CF-2 M1: consumer read of published kP10gGrainLevel texture/scale in blend pass (not a private grain estimate; WAIVER-CF2-M1-U1)"
+     "reason": "CF-2 M1 + W4-3d G9: consumer read/NLS flag of published kP10gGrainLevel texture/scale in blend pass (not a private grain estimate; WAIVER-CF2-M1-U1; WAIVER-SHARED-UNITS-ZERO)"
     },
     {
      "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.h",
@@ -101,7 +95,7 @@
   "U2": {
    "name": "gaussian_band_split",
    "blocking": true,
-   "baseline_duplicates": 1,
+   "baseline_duplicates": 0,
    "known_false_positive": [
     {
      "file": "src/VP-V/modules/input/source_analysis/regions/RegionEvidence.h",
@@ -188,6 +182,12 @@
      "reason": "thin forwarder of HalfSigma to the unit; the law lives in BandFromBase"
     },
     {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "^\\s*inline int Radius1\\(",
+     "kind": "false_positive",
+     "reason": "thin forwarder of Radius1 to VpUnit::BandFromBase::BandRadius; the law lives in BandFromBase (WAIVER-SHARED-UNITS-ZERO)"
+    },
+    {
      "file": "src/VP-V/modules/input/source_analysis/identity/FrameQuality.h",
      "pattern": "1\\.4826",
      "kind": "false_positive",
@@ -224,6 +224,18 @@
    "blocking": true,
    "baseline_duplicates": 0,
    "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/colour/appearance/Cam16LutCache.cpp",
+     "pattern": "^float ap_ecc\\(float h\\) \\{ return 0\\.25 \\* \\(cos\\(h \\+ 2\\.0\\) \\+ 3\\.8\\); \\}$",
+     "kind": "false_positive",
+     "reason": "CIECAM16 eccentricity factor e_t = 0.25*(cos(h+2)+3.8) inside 3D LUT generator, not a 2x2 half-luma box (W4-6.6; WAIVER-SHARED-UNITS-ZERO)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/consumers/FrameInterpolator.cpp",
+     "pattern": "vec3 lap = c - 0\\.25 \\* \\(n0 \\+ n1 \\+ n2 \\+ n3\\);",
+     "kind": "false_positive",
+     "reason": "4-neighbor RGB local-contrast Laplacian for soft occlusion weight, not a 2x2 half-luma downsample (W4-6.2; WAIVER-SHARED-UNITS-ZERO)"
+    },
     {
      "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
      "pattern": "^\\s*const char\\* const DOWNSAMPLE_BODY = R\"GLSL\\($|^\\s*bool MotionWarp::Downsample\\(pl_tex luma, pl_tex half,|^\\s*header\\.c_str\\(\\), DOWNSAMPLE_BODY,$|(^\\s*return |[!:(] ?)Downsample\\([ab]\\.luma, half[AB], l1[AB], l2[AB], [ab]\\.fullRange,",
@@ -343,8 +355,14 @@
   "U4": {
    "name": "block_statistics",
    "blocking": true,
-   "baseline_duplicates": 5,
+   "baseline_duplicates": 0,
    "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/control/skeleton/SceneRecordReader.cpp",
+     "pattern": "lease,\\s*VpSkeleton::kP11RegionBlockStats,",
+     "kind": "false_positive",
+     "reason": "continuation line of ReadPublishedBytes(lease, kP11RegionBlockStats, ...) reading published P11 bytes (W4-T3C-FIX; WAIVER-SHARED-UNITS-ZERO)"
+    },
     {
      "file": "src/VP-V/modules/control/skeleton/SkeletonModule.cpp",
      "pattern": "AddGpuJob\\(VpSkeleton::kP11RegionBlockStats",
@@ -727,7 +745,7 @@
   "U10": {
    "name": "global_motion",
    "blocking": true,
-   "baseline_duplicates": 19,
+   "baseline_duplicates": 0,
    "known_false_positive": [
     {
      "file": "src/VP-V/core/FallbackPlainText.h",
@@ -1086,7 +1104,26 @@
     }
    ],
    "blocking": true,
-   "baseline_duplicates": 6
+   "baseline_duplicates": 0
+  },
+  "U27": {
+   "name": "bicubic_catmull_rom",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/scaling/shared/KernelTable.h",
+     "pattern": "^\\s*inline void CatmullRomTapWeights\\(",
+     "kind": "false_positive",
+     "reason": "ScalerKernels::CatmullRomTapWeights 1-D resampling filter tap table (exempted by near-dup D5; WAIVER-NEARDUP-D5)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/chroma_upscale/ChromaCfl.h",
+     "pattern": "CatmullRom(Weights|Clamped|At)\\(",
+     "kind": "false_positive",
+     "reason": "ChromaCfl.h thin forwarders delegating directly to VpComposed::CubicWeights / VpComposed::SampleBicubicClamped (near-dup D1/D5; WAIVER-NEARDUP-D5)"
+    }
+   ]
   }
  },
  "note": "refs/126 B0 (2026-11-12): all registered units blocking at the measured true count; baselines only shrink. U10 baseline = the matcher D1 global search (X1, file-level owner scope), 0 at refs/126 B6. U7 0 at L-B6 (the X2 DetailPulse/TextureRestore private cut/fade shares are removed; was 6). U13 0 (P16 coding evidence moved to regions, df03734f7). U17 is undefined/reserved. U10 = 19 after the audit fix (Dispatch-label lines un-suppressed)."
