@@ -8,9 +8,15 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/core/ProductGraph.h>
+#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/gpu/GpuProductCost.h>
+#include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
+#include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -20,6 +26,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace VideoProcessorTest
@@ -636,6 +643,241 @@ namespace VideoProcessorTest
 			for (uint64_t seq = 100u; seq < 120u; ++seq)
 				Assert::IsTrue(disp.DispatchLive(*p10Node, seq, 0, Header(), 0u),
 					L"S1-H1: DispatchLive clears t->pinned on kP10GrainSplit so 20 consecutive frames never exhaust tap slots");
+		}
+
+		// W4-3e (G1): P13 GPU source builds the R16 tap in 1 GPU pass (p13TapHits >= 1, cpuTapFallbacks == 0, tapBands == 0),
+		// unifies Lane P10 (both Full and Compact storage) with Memo VariantFor(w,h,1.0,10) so kP10GrainSplit + kP10gGrainLevel
+		// reuse AcquireSource::LaneSlot with VariantOwner::Computes() == 0, falls through to VariantOwner::Fill when lane P10
+		// is absent, and visibly falls back to CPU UploadTapRows (cpuTapFallbacks == 1) on the P13-absent negative control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(G1SingleGpuP10FromP13UnifiesLaneAndMemoVariantWithCpuFallbackControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(G1SingleGpuP10FromP13UnifiesLaneAndMemoVariantWithCpuFallbackControl)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int w = 128, h = 96;
+			const Dims d{ uint32_t(w), uint32_t(h) };
+			const std::vector<uint16_t> codes = Codes(w, h, 202604u);
+
+			// Upload P010 MSB-aligned (code << 6) R16 unorm luma plane for P13.
+			std::vector<uint16_t> p010Plane(codes.size());
+			for (size_t i = 0; i < codes.size(); ++i)
+				p010Plane[i] = uint16_t(codes[i] * 64u);
+			pl_tex p13Tex = nullptr;
+			{
+				pl_tex_params tp{};
+				tp.w = w;
+				tp.h = h;
+				tp.format = PlTexBackend::FindFormat(gpu, TexFormat::R16);
+				tp.sampleable = true;
+				tp.initial_data = p010Plane.data();
+				p13Tex = tp.format ? pl_tex_create(gpu, &tp) : nullptr;
+			}
+			Assert::IsNotNull(p13Tex, L"P13 R16 luma texture created");
+			struct P13TexGuard
+			{
+				pl_gpu gpu;
+				pl_tex tex;
+				~P13TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			} p13Guard{ gpu, p13Tex };
+
+			for (const GrainSplit::Storage storage : { GrainSplit::Storage::Full, GrainSplit::Storage::Compact })
+			{
+				struct HostScope
+				{
+					Vpv::Skeleton::OwnerGpuDevice ownerDev;
+					GrainSplit::Gpu::VariantOwner variantOwner;
+					std::shared_ptr<GrainSplit::LevelGpu::Counters> p10gCounters;
+					SkeletonMemo memo;
+					explicit HostScope(pl_gpu g) : ownerDev(g), p10gCounters(std::make_shared<GrainSplit::LevelGpu::Counters>()) {}
+					~HostScope()
+					{
+						memo.ReleaseGpuSpots();
+						ownerDev.Release();
+						Vpv::Capture::SourcePlanes::Forget(this);
+					}
+				} scope(gpu);
+
+				scope.memo.SetHost(&scope);
+				scope.memo.SetRenderThread(std::this_thread::get_id());
+				scope.memo.SetGpuDispatcherPresent(true);
+				scope.memo.SetGpuBudget(true, uint64_t(1) << 30);
+				scope.memo.SetGpuDevice(&scope.ownerDev);
+				Assert::IsTrue(scope.memo.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, Vpv::Capture::SourcePlanes::kUnit,
+					Vpv::Capture::SourcePlanes::MakeOwnerFill()) == SkeletonMemo::Registration::Registered);
+				Assert::IsTrue(scope.variantOwner.Register(scope.memo, w, h) == SkeletonMemo::Registration::Registered);
+				Assert::IsTrue(scope.memo.RegisterOwnerFill(kP10gGrainLevel, AcquireForm::Gpu, GrainSplit::LevelGpu::kOwnerUnit,
+					GrainSplit::LevelGpu::MakeOwnerFill(GrainSplit::LevelGpu::ReserveBytes(d), scope.p10gCounters)) ==
+					SkeletonMemo::Registration::Registered);
+
+				SkeletonGpuDispatcher disp(gpu, true);
+				VpLaneProducts::GrainSplitKernel* grainKernel = new VpLaneProducts::GrainSplitKernel(storage);
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(grainKernel));
+				Setup s(d);
+				Assert::IsTrue(disp.Configure(s.graph, s.reg, s.plan, d), L"configure GrainSplitKernel on dispatcher");
+				const Node& p10Node = s.P10();
+
+				// Wire P13 GPU lookup (mirrors SkeletonModule.cpp SetP13Lookup).
+				SkeletonMemo* memoPtr = &scope.memo;
+				disp.SetP13Lookup([memoPtr](uint64_t seq, SkeletonGpuDispatcher::P13TapSource* out) -> bool {
+					if (!memoPtr || !out)
+						return false;
+					const AcquireResult src = memoPtr->Acquire(kP13SourceRing, seq, AcquireForm::Gpu);
+					const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
+					if (!src.Ok() || !facts || !src.gpu.resource || facts->rgb || facts->fullRange)
+						return false;
+					const pl_tex luma = static_cast<pl_tex>(src.gpu.resource);
+					if (!luma || !luma->params.format || luma->params.format->type != PL_FMT_UNORM ||
+						luma->params.format->num_components != 1 || luma->params.format->component_depth[0] != 16)
+						return false;
+					const int colorDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
+					const int bitShift = facts->repr.bits.bit_shift;
+					if (colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16)
+						return false;
+					out->tex = luma;
+					out->msbShift = uint32_t(16 - colorDepth - bitShift);
+					out->dvRaw = false;
+					out->sourceBits = uint32_t(colorDepth);
+					return true;
+				});
+
+				// Bind lane slot source with G1 Frame wrapper + matchesVariant predicate.
+				uint64_t publishedLaneSeq = 0u;
+				int publishedRingSlot = 0;
+				SkeletonGpuDispatcher* dispPtr = &disp;
+				LaneSlotSource laneSrc;
+				laneSrc.token = &disp;
+				laneSrc.matchesVariant = [dispPtr, d](ProductId id, VariantKey v) -> bool {
+					if (id != kP10GrainSplit)
+						return false;
+					const VpLaneProducts::GrainSplitKernel* gk =
+						dynamic_cast<const VpLaneProducts::GrainSplitKernel*>(dispPtr->KernelOf(id));
+					if (!gk)
+						return false;
+					const int B = RegionEvidence::BlockSizeFor(int(d.height));
+					return v == GrainSplit::Gpu::VariantFor(int(d.width), int(d.height), double(B) / 16.0, gk->SourceBits());
+				};
+				laneSrc.read = [dispPtr, d, &publishedLaneSeq, &publishedRingSlot](ProductId id, uint64_t seq, AcquireForm form, LaneSlotSource::Read* out) -> LaneSlotSource::State {
+					if (id != kP10GrainSplit)
+						return LaneSlotSource::State::NotLaneProduct;
+					if (form != AcquireForm::Gpu || seq == 0u || seq != publishedLaneSeq)
+						return LaneSlotSource::State::Absent;
+					const std::shared_ptr<const VpLaneProducts::GpuProductTextures> set = dispPtr->SharedTexturesOf(id);
+					const VpLaneProducts::GrainSplitKernel* gk =
+						dynamic_cast<const VpLaneProducts::GrainSplitKernel*>(dispPtr->KernelOf(id));
+					if (!set || !gk)
+						return LaneSlotSource::State::NoHandle;
+					struct Hold
+					{
+						std::shared_ptr<const VpLaneProducts::GpuProductTextures> set;
+						GrainSplit::Gpu::Frame frame;
+					};
+					std::shared_ptr<Hold> hold = std::make_shared<Hold>();
+					hold->set = set;
+					if (!gk->BuildFrame(*set, true, publishedRingSlot, seq, d, &hold->frame))
+						return LaneSlotSource::State::NoHandle;
+					out->gpu.resource = &hold->frame;
+					out->gpu.textureSet = set.get();
+					out->gpu.index = publishedRingSlot;
+					out->gpu.ringSlot = true;
+					out->gpu.seq = seq;
+					out->gpu.width = uint32_t(hold->frame.w);
+					out->gpu.height = uint32_t(hold->frame.h);
+					out->gpu.keepAlive = hold;
+					out->pin = set;
+					return LaneSlotSource::State::Present;
+				};
+				scope.memo.BindLane(laneSrc);
+
+				auto offerP13 = [&](uint64_t seq) {
+					Vpv::Capture::SourcePlaneSet set{};
+					set.seq = seq;
+					set.planes = 1;
+					set.tex[0] = p13Tex;
+					set.components[0] = 1;
+					set.repr.sys = PL_COLOR_SYSTEM_BT_709;
+					set.repr.levels = PL_COLOR_LEVELS_LIMITED;
+					set.repr.bits.sample_depth = 16;
+					set.repr.bits.color_depth = 10;
+					set.repr.bits.bit_shift = 6;
+					set.origin = "G1 dispatcher test";
+					Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&scope, set));
+				};
+
+				// 1. P13 GPU offered for seq = 41: P10 lane job builds R16 tap directly on GPU (job.source == nullptr!).
+				offerP13(41u);
+				LaneJobContext job41{};
+				job41.node = &p10Node;
+				job41.seq = 41u;
+				job41.ringSlot = 0;
+				job41.source = nullptr;
+				const uint32_t steps = VpLaneProducts::StepsFor(kP10GrainSplit, d);
+				for (uint32_t i = 0; i < steps; ++i)
+					Assert::IsTrue(disp.Dispatch(job41, i, steps), L"G1 P13-backed P10 lane chunk");
+				publishedLaneSeq = 41u;
+				publishedRingSlot = 0;
+
+				Assert::AreEqual(uint64_t(1), disp.Stats().p13TapHits, L"G1: P13 tap built once on GPU");
+				Assert::AreEqual(uint64_t(0), disp.Stats().cpuTapFallbacks, L"G1: zero CPU UploadTapRows fallbacks");
+				Assert::AreEqual(uint64_t(0), disp.Stats().tapBands, L"G1: zero CPU tap band uploads");
+				Assert::AreEqual(uint64_t(1), disp.Stats().extends, L"G1: 1 ExtendTap pass");
+
+				// Acquire VariantFor(w, h, 1.0, 10) AND kP10gGrainLevel on seq 41: both reuse LaneSlot with 0 VariantOwner computes!
+				const VariantKey varKey = GrainSplit::Gpu::VariantFor(w, h, 1.0, 10);
+				{
+					const AcquireResult varRes = scope.memo.Acquire(kP10GrainSplit, 41u, AcquireForm::Gpu, varKey);
+					Assert::IsTrue(varRes.Ok(), L"G1: VariantFor Acquire succeeds");
+					Assert::IsTrue(varRes.source == AcquireSource::LaneSlot, L"G1: VariantFor hits AcquireSource::LaneSlot");
+					const GrainSplit::Gpu::Frame* gsFrame = GrainSplit::Gpu::FrameOf(varRes);
+					Assert::IsNotNull(gsFrame, L"G1: FrameOf(varRes) returns wrapped lane Frame");
+					Assert::IsTrue(gsFrame->storage == grainKernel->Granted(), L"G1: wrapped Frame carries granted storage layout");
+					Assert::IsTrue(GrainSplit::Gpu::CheckFit(gsFrame, w, h, 16, 1.0, 64.0 / 65535.0, 0, 41u) ==
+						GrainSplit::Gpu::FitResult::Fits, L"G1: wrapped lane Frame passes CheckFit");
+
+					const AcquireResult p10gRes = scope.memo.Acquire(kP10gGrainLevel, 41u, AcquireForm::Gpu);
+					Assert::IsTrue(p10gRes.Ok(), L"G1: kP10gGrainLevel succeeds consuming lane P10 Frame");
+					Assert::AreEqual(uint64_t(1), scope.p10gCounters->fills.load(), L"G1: kP10gGrainLevel computed once");
+					Assert::AreEqual(uint64_t(0), scope.variantOwner.Computes(),
+						L"G1: VariantOwner::Computes() == 0 (single GPU P10 compute for seq 41!)");
+					Assert::IsTrue(scope.memo.CountersOf(kP10GrainSplit).reusedLane >= 2u,
+						L"G1: both direct VariantFor and kP10gGrainLevel reused the lane slot");
+				}
+
+				// 2. Lane-absent fallback on seq = 42 (P13 offered, lane did NOT publish seq 42): falls through to VariantOwner::Fill.
+				offerP13(42u);
+				{
+					const AcquireResult memoFallbackRes = scope.memo.Acquire(kP10GrainSplit, 42u, AcquireForm::Gpu, varKey);
+					Assert::IsTrue(memoFallbackRes.Ok(), L"G1: VariantFor falls through to VariantOwner when lane slot absent");
+					Assert::IsTrue(memoFallbackRes.source == AcquireSource::Memo, L"G1: served from Memo owner fill");
+					Assert::AreEqual(uint64_t(1), scope.variantOwner.Computes(), L"G1: VariantOwner computed once for lane-absent seq 42");
+				}
+
+				// 3. Same-input P13-absent negative control on seq = 43: P13 NOT offered -> falls back visibly to CPU UploadTapRows
+				//    (cpuTapFallbacks == 1, tapBands > 0) and produces bit-identical P10 blocks output to P13 GPU path!
+				const SourceFrameView cpuView = ViewOf(codes, w, h, 43u);
+				LaneJobContext job43{};
+				job43.node = &p10Node;
+				job43.seq = 43u;
+				job43.ringSlot = 1;
+				job43.source = &cpuView;
+				for (uint32_t i = 0; i < steps; ++i)
+					Assert::IsTrue(disp.Dispatch(job43, i, steps), L"G1 negative control: CPU fallback P10 chunk");
+				Assert::AreEqual(uint64_t(1), disp.Stats().p13TapHits, L"negative control: p13TapHits unchanged when P13 absent");
+				Assert::AreEqual(uint64_t(1), disp.Stats().cpuTapFallbacks, L"negative control: cpuTapFallbacks == 1 when P13 absent");
+				Assert::IsTrue(disp.Stats().tapBands > 0u, L"negative control: CPU UploadTapRows uploaded tap bands");
+
+				const size_t blocksTexIdx = grainKernel->Granted() == GrainSplit::Storage::Compact ? 2u : 1u;
+				const std::vector<float> blocksP13 = Download<float>(gpu, disp.TexturesOf(kP10GrainSplit)->Ring(0, blocksTexIdx), 4);
+				const std::vector<float> blocksCpu = Download<float>(gpu, disp.TexturesOf(kP10GrainSplit)->Ring(1, blocksTexIdx), 4);
+				Assert::IsTrue(blocksP13.size() == blocksCpu.size() &&
+					std::memcmp(blocksP13.data(), blocksCpu.data(), blocksP13.size() * sizeof(float)) == 0,
+					L"G1: P13 GPU tap path and CPU UploadTapRows fallback produce bit-identical P10 blocks");
+
+				scope.memo.UnbindLane(&disp);
+				disp.Release();
+			}
 		}
 	};
 }

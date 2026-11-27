@@ -1577,5 +1577,331 @@ namespace VideoProcessorTest
 
 			AssertCleanLibplaceboLog(log);
 		}
+
+		// W4-6.2 (T1#2):
+		// 1. Panning low-texture sky gradient with untrusted block field + valid P7 homography (+ P8 Camera vs Object labels)
+		//    tracks exact phase t=0.5 (RMSE < 0.5 10-bit code) vs hasHomography=false negative control (Hold position error).
+		// 2. Foreground moving over panning textured background warps revealed disoccluded background by v_bg in BOTH
+		//    Grain::Blend and Grain::Preserve modes vs unwarped b0 negative control.
+		// 3. Soft bilinear + grain-invariant photometric occlusion eliminates hard 16x16 seam jumps and sub-block ghosting
+		//    vs softOcclusion=false negative control.
+		// 4. stillHere & EXACT_EQUAL remain 100% bit-exact (maxDiff == 0) and BTB/WTW float values pass unclamped.
+		TEST_METHOD(T12HomographyFallbackDisocclusionBgWarpSoftOcclusionAndStillExact)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
+			};
+
+			const int width = 256, height = 128;
+			const int bxCount = width / 16, byCount = height / 16;   // 16 x 8
+
+			// 1. Panning sky gradient (dx = 8, dy = 4 px/frame): central blocks [4..11] x [2..5] untrusted in P3;
+			//    P8 marks blocks [4..9] as Camera (1) and blocks [10..11] as Object (2).
+			{
+				const int dx = 8, dy = 4;
+				auto skyCode = [](double x, double y) -> uint16_t {
+					const double v = 16384.0 + 180.0 * x + 120.0 * y;
+					return static_cast<uint16_t>((std::min)(65535.0, (std::max)(0.0, std::floor(v + 0.5))));
+				};
+				const DejudderFrame a = MakeDejudderFrame(width, height,
+					[&](int x, int y) { return skyCode(x, y); },
+					[](int, int, int) -> uint16_t { return 32768u; });
+				const DejudderFrame b = MakeDejudderFrame(width, height,
+					[&](int x, int y) { return skyCode(x - dx, y - dy); },
+					[](int, int, int) -> uint16_t { return 32768u; });
+				DejudderGpuPlanes planesA, planesB;
+				UploadDejudderFrame(gpu, a, planesA);
+				UploadDejudderFrame(gpu, b, planesB);
+
+				auto untrustedSky = [](int bx, int by) { return bx >= 4 && bx <= 11 && by >= 2 && by <= 5; };
+				InterpolatorField field;
+				MakeInterpolatorField(gpu, width, height, 0.65f, [&](int bx, int by) {
+					return std::array<float, 4>{ static_cast<float>(dx), static_cast<float>(dy),
+						untrustedSky(bx, by) ? 0.0f : 1.0f, 0.0f };
+				}, field);
+
+				std::vector<float> p8Data(size_t(bxCount) * size_t(byCount) * 4u, 0.0f);
+				for (int by = 0; by < byCount; ++by)
+					for (int bx = 0; bx < bxCount; ++bx)
+						p8Data[(size_t(by) * size_t(bxCount) + size_t(bx)) * 4u + 3u] = (bx >= 10 && bx <= 11) ? 2.0f : 1.0f;
+				TexGuard labelsTex(gpu, MakeFloatTexture(gpu, bxCount, byCount, p8Data));
+
+				Interpolator::Motion mNaive = InterpolatorMotion(field);
+				mNaive.hasHomography = false;
+
+				Interpolator::Motion mHomog = InterpolatorMotion(field);
+				mHomog.hasHomography = true;
+				mHomog.homography[0] = 1.0f; mHomog.homography[1] = 0.0f; mHomog.homography[2] = static_cast<float>(dx);
+				mHomog.homography[3] = 0.0f; mHomog.homography[4] = 1.0f; mHomog.homography[5] = static_cast<float>(dy);
+				mHomog.homography[6] = 0.0f; mHomog.homography[7] = 0.0f; mHomog.homography[8] = 1.0f;
+				mHomog.cameraLabels = labelsTex.tex;
+
+				for (const InterpolationPolicy::Grain mode : { InterpolationPolicy::Grain::Blend, InterpolationPolicy::Grain::Preserve })
+				{
+					Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+					interp.SetGrain(mode);
+					Dejudder::Planes outNaive{}, outHomog{};
+					Assert::IsTrue(interp.Run(planesA.planes, planesB.planes, mNaive, 0.4f,
+						InterpolationPolicy::Fallback::Hold, outNaive), InterpolatorError(interp, log).c_str());
+					const std::vector<uint16_t> lumaNaive = DownloadPlane(gpu, outNaive.luma);
+
+					Assert::IsTrue(interp.Run(planesA.planes, planesB.planes, mHomog, 0.4f,
+						InterpolationPolicy::Fallback::Hold, outHomog), InterpolatorError(interp, log).c_str());
+					const std::vector<uint16_t> lumaHomog = DownloadPlane(gpu, outHomog.luma);
+
+					Assert::AreEqual(1ull, interp.HomographyFallbacks(), L"T1#2: hasHomography=false increments HomographyFallbacks");
+					Assert::AreEqual(1ull, interp.HomographyHits(), L"T1#2: hasHomography=true increments HomographyHits");
+					Assert::AreEqual(1ull, interp.CameraLabelFallbacks(), L"T1#2: null labels increments CameraLabelFallbacks");
+					Assert::AreEqual(1ull, interp.CameraLabelHits(), L"T1#2: bound P8 labels increments CameraLabelHits");
+
+					// Camera-labelled untrusted sky interior x in [72, 152), y in [40, 88):
+					double sqHomog10 = 0.0, sqNaive10 = 0.0;
+					int skyN = 0;
+					for (int y = 40; y < 88; ++y)
+						for (int x = 72; x < 152; ++x)
+						{
+							const double truth16 = skyCode(x - 0.4 * dx, y - 0.4 * dy);
+							const size_t i = size_t(y) * size_t(width) + size_t(x);
+							const double eh10 = (double(lumaHomog[i]) - truth16) / 64.0;
+							const double en10 = (double(lumaNaive[i]) - truth16) / 64.0;
+							sqHomog10 += eh10 * eh10;
+							sqNaive10 += en10 * en10;
+							++skyN;
+						}
+					const double rmseHomog10 = std::sqrt(sqHomog10 / double(skyN));
+					const double rmseNaive10 = std::sqrt(sqNaive10 / double(skyN));
+					Assert::IsTrue(rmseNaive10 > 10.0,
+						L"T1#2 negative control: without P7 homography, untrusted sky holds A with > 10 10-bit code RMSE");
+					Assert::IsTrue(rmseHomog10 < 0.5,
+						(L"T1#2: P7 homography fallback tracks panning sky within < 0.5 10-bit code; RMSE=" + std::to_wstring(rmseHomog10)).c_str());
+
+					// P8 == Object untrusted block (bx=10..11 -> x in [164, 188)) is NOT overwritten by camera homography (holds a0 at t=0.4).
+					for (int y = 40; y < 88; ++y)
+						for (int x = 164; x < 188; ++x)
+						{
+							const size_t i = size_t(y) * size_t(width) + size_t(x);
+							Assert::AreEqual(a.luma[i], lumaHomog[i],
+								L"T1#2: untrusted P8==Object block is not overwritten by camera homography");
+						}
+				}
+			}
+
+			// 2. Disocclusion v_bg warp (foreground moving +16 px right over textured background panning +4 px right):
+			//    revealed strip bx = 6 (x in [96, 112)) warps B at pb = lp + (1 - phase) * v_bg instead of stamping unwarped b0!
+			{
+				const double bgVx = 4.0, fgVx = 16.0;
+				auto bgPattern = [](double x, double y) -> uint16_t {
+					const double v = 30000.0 + 12000.0 * std::sin(2.0 * 3.14159265358979323846 * x / 20.0)
+						+ 4000.0 * std::cos(2.0 * 3.14159265358979323846 * y / 24.0);
+					return static_cast<uint16_t>((std::min)(65535.0, (std::max)(0.0, std::floor(v + 0.5))));
+				};
+				// Frame A: foreground bright slab 58000 at x in [96, 160), panning background elsewhere.
+				// Frame B: foreground slab moved +16 px to x in [112, 176), revealing panned background bgPattern(x - 4, y) in [96, 112).
+				const DejudderFrame a = MakeDejudderFrame(width, height,
+					[&](int x, int y) -> uint16_t { return (x >= 96 && x < 160) ? 58000u : bgPattern(x, y); },
+					[](int, int, int) -> uint16_t { return 32768u; });
+				const DejudderFrame b = MakeDejudderFrame(width, height,
+					[&](int x, int y) -> uint16_t { return (x >= 112 && x < 176) ? 58000u : bgPattern(x - bgVx, y); },
+					[](int, int, int) -> uint16_t { return 32768u; });
+				DejudderGpuPlanes planesA, planesB;
+				UploadDejudderFrame(gpu, a, planesA);
+				UploadDejudderFrame(gpu, b, planesB);
+
+				// Field: bx = 0..5 trusted (+4, 0) panning bg; bx = 6 untrusted disoccluded strip; bx = 7..9 trusted (+16, 0) fg; bx = 10..15 (+4, 0).
+				InterpolatorField field;
+				MakeInterpolatorField(gpu, width, height, 0.90f, [&](int bx, int) {
+					if (bx == 6) return std::array<float, 4>{ 0.0f, 0.0f, 0.0f, 0.0f };
+					if (bx >= 7 && bx <= 9) return std::array<float, 4>{ static_cast<float>(fgVx), 0.0f, 1.0f, 0.0f };
+					return std::array<float, 4>{ static_cast<float>(bgVx), 0.0f, 1.0f, 0.0f };
+				}, field);
+				std::vector<float> occData(size_t(bxCount) * size_t(byCount) * 4u, 1.0f);
+				for (int by = 0; by < byCount; ++by)
+					occData[(size_t(by) * size_t(bxCount) + 6u) * 4u] = 0.0f;
+				field.occlusion = MakeFloatTexture(gpu, bxCount, byCount, occData);
+
+				for (const InterpolationPolicy::Grain mode : { InterpolationPolicy::Grain::Blend, InterpolationPolicy::Grain::Preserve })
+				{
+					Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+					interp.SetGrain(mode);
+					Dejudder::Planes out{};
+					Assert::IsTrue(interp.Run(planesA.planes, planesB.planes, InterpolatorMotion(field), 0.5f,
+						InterpolationPolicy::Fallback::Hold, out), InterpolatorError(interp, log).c_str());
+					const std::vector<uint16_t> luma = DownloadPlane(gpu, out.luma);
+
+					// At t = 0.5, true background at x is bgPattern(x - 2, y); naive unwarped b0 is bgPattern(x - 4, y) (2 px off!).
+					double sqWarped = 0.0, sqUnwarpedB0 = 0.0;
+					int n = 0;
+					const int xLo = (mode == InterpolationPolicy::Grain::Preserve) ? 98 : 98;
+					const int xHi = (mode == InterpolationPolicy::Grain::Preserve) ? 106 : 110;
+					for (int y = 24; y < height - 24; ++y)
+						for (int x = xLo; x < xHi; ++x)
+						{
+							const size_t i = size_t(y) * size_t(width) + size_t(x);
+							const double truth = bgPattern(x - 0.5 * bgVx, y);
+							const double ew = double(luma[i]) - truth;
+							const double eb0 = double(b.luma[i]) - truth;
+							sqWarped += ew * ew;
+							sqUnwarpedB0 += eb0 * eb0;
+							++n;
+						}
+					const double rmseWarped = std::sqrt(sqWarped / double(n));
+					const double rmseB0 = std::sqrt(sqUnwarpedB0 / double(n));
+					Assert::IsTrue(rmseB0 > 4000.0, L"T1#2 negative control: unwarped b0 has large 2-px misalignment error");
+					Assert::IsTrue(rmseWarped < 0.15 * rmseB0,
+						(L"T1#2: v_bg disocclusion warp aligns revealed background (warped=" + std::to_wstring(rmseWarped) +
+							L" vs unwarped b0=" + std::to_wstring(rmseB0) + L")").c_str());
+				}
+			}
+
+			// 3. Soft bilinear + photometric occlusion vs hard occlusion negative control:
+			//    (a) Smooth transition across occ_b 0 -> 1 block seam (no 1-px step cliff at x = 127 -> 128);
+			//    (b) Sub-block photometric mismatch (occ_b = 1, |sa - sb| = 24000 at t = 0.25) avoids ghosting in soft mode.
+			{
+				const DejudderFrame a = MakeDejudderFrame(width, height,
+					[](int, int) -> uint16_t { return 12000u; },
+					[](int, int, int) -> uint16_t { return 32768u; });
+				const DejudderFrame b = MakeDejudderFrame(width, height,
+					[](int x, int) -> uint16_t { return x < 160 ? 15200u : 36000u; },   // mild diff 3200 (< sigma_p) on left, huge 24000 on right
+					[](int, int, int) -> uint16_t { return 32768u; });
+				DejudderGpuPlanes planesA, planesB;
+				UploadDejudderFrame(gpu, a, planesA);
+				UploadDejudderFrame(gpu, b, planesB);
+
+				// Zero-motion trusted field everywhere; occ_b = 0 for bx < 8 (x < 128), occ_b = 1 for bx >= 8 (x >= 128).
+				InterpolatorField field;
+				MakeInterpolatorField(gpu, width, height, 1.0f, [](int, int) {
+					return std::array<float, 4>{ 1.0f, 0.0f, 1.0f, 0.0f };   // 1 px > 1/16 px so not stillHere
+				}, field);
+				std::vector<float> occSeam(size_t(bxCount) * size_t(byCount) * 4u, 1.0f);
+				for (int by = 0; by < byCount; ++by)
+					for (int bx = 0; bx < 8; ++bx)
+						occSeam[(size_t(by) * size_t(bxCount) + size_t(bx)) * 4u] = 0.0f;
+				field.occlusion = MakeFloatTexture(gpu, bxCount, byCount, occSeam);
+
+				Interpolator::Motion mHard = InterpolatorMotion(field);
+				mHard.softOcclusion = false;
+				Interpolator::Motion mSoft = InterpolatorMotion(field);
+				mSoft.softOcclusion = true;
+
+				Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+				interp.SetGrain(InterpolationPolicy::Grain::Blend);
+				Dejudder::Planes outHard{}, outSoft{};
+				Assert::IsTrue(interp.Run(planesA.planes, planesB.planes, mHard, 0.25f, InterpolationPolicy::Fallback::Hold, outHard));
+				const std::vector<uint16_t> lumaHard = DownloadPlane(gpu, outHard.luma);
+				Assert::IsTrue(interp.Run(planesA.planes, planesB.planes, mSoft, 0.25f, InterpolationPolicy::Fallback::Hold, outSoft));
+				const std::vector<uint16_t> lumaSoft = DownloadPlane(gpu, outSoft.luma);
+
+				// Across occ_b boundary (lb = x + 0.5 + 0.75 -> crosses 128 between x=126 and x=127):
+				const int yMid = height / 2;
+				int maxHardStep = 0, maxSoftStep = 0;
+				for (int x = 116; x < 140; ++x)
+				{
+					const size_t i0 = size_t(yMid) * size_t(width) + size_t(x);
+					maxHardStep = (std::max)(maxHardStep, std::abs(int(lumaHard[i0 + 1]) - int(lumaHard[i0])));
+					maxSoftStep = (std::max)(maxSoftStep, std::abs(int(lumaSoft[i0 + 1]) - int(lumaSoft[i0])));
+				}
+				Assert::IsTrue(maxHardStep >= 700,
+					L"T1#2 negative control: hard binary occ_b produces >= 700-unit step jump at 16x16 block seam");
+				Assert::IsTrue(maxSoftStep <= 120,
+					L"T1#2: bilinear soft occlusion smooths the 16x16 occ_b boundary without a step cliff");
+
+				// Right zone x = 200 (occ_b = 1, |sa - sb| = 24000 >> sigma_p at t = 0.25):
+				// hard mode ghosts 0.75 * 12000 + 0.25 * 36000 = 18000; soft mode drops c_photo -> 0 and holds nearer A = 12000!
+				const size_t idxSubOcc = size_t(yMid) * size_t(width) + 200u;
+				Assert::IsTrue(std::abs(int(lumaHard[idxSubOcc]) - 18000) <= 5,
+					L"T1#2 negative control: hard occlusion ghosts 25% of unmasked occluder B onto A");
+				Assert::IsTrue(std::abs(int(lumaSoft[idxSubOcc]) - 12000) <= 10,
+					L"T1#2: photometric soft occlusion suppresses unmasked ghosting and holds nearer A");
+			}
+
+			// 4. stillHere + EXACT_EQUAL bit-exactness pin (maxDiff == 0) + float BTB/WTW unclamped carry.
+			{
+				const DejudderFrame stillFrame = MakeDejudderFrame(width, height,
+					[](int x, int y) { return DejudderTexture(x, y); },
+					[](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); });
+				DejudderGpuPlanes planesA, planesB;
+				UploadDejudderFrame(gpu, stillFrame, planesA);
+				UploadDejudderFrame(gpu, stillFrame, planesB);
+
+				InterpolatorField stillField;
+				MakeInterpolatorField(gpu, width, height, 1.0f, [](int, int) {
+					return std::array<float, 4>{ 0.0f, 0.0f, 1.0f, 0.0f };
+				}, stillField);
+				Interpolator::Motion m = InterpolatorMotion(stillField);
+				m.softOcclusion = true;
+				m.hasHomography = true;   // identity homography
+
+				for (const InterpolationPolicy::Grain mode : { InterpolationPolicy::Grain::Blend, InterpolationPolicy::Grain::Preserve })
+				{
+					Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+					interp.SetGrain(mode);
+					Dejudder::Planes out{};
+					Assert::IsTrue(interp.Run(planesA.planes, planesB.planes, m, 0.5f,
+						InterpolationPolicy::Fallback::Hold, out, width, height), InterpolatorError(interp, log).c_str());
+					Assert::IsTrue(DownloadPlane(gpu, out.luma) == stillFrame.luma,
+						L"T1#2: stillHere + EXACT_EQUAL stays 100% bit-exact on luma with softOcclusion + homography");
+					Assert::IsTrue(DownloadPlane(gpu, out.chroma) == stillFrame.chroma,
+						L"T1#2: stillHere + EXACT_EQUAL stays 100% bit-exact on chroma with softOcclusion + homography");
+				}
+
+				// Extended-range float BTB (-0.15f) and WTW (+1.25f) planes panned +4 px pass through unclamped.
+				pl_fmt f32Fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE | PL_FMT_CAP_LINEAR));
+				if (f32Fmt)
+				{
+					std::vector<float> fltA(size_t(width) * size_t(height), 0.5f), fltB(size_t(width) * size_t(height), 0.5f);
+					for (int y = 0; y < height; ++y)
+						for (int x = 0; x < width; ++x)
+						{
+							fltA[size_t(y) * size_t(width) + size_t(x)] = (x < 128) ? -0.15f : 1.25f;
+							fltB[size_t(y) * size_t(width) + size_t(x)] = (x < 132) ? -0.15f : 1.25f;
+						}
+					auto makeFlt = [&](const std::vector<float>& src) -> pl_tex {
+						pl_tex_params p{};
+						p.w = width; p.h = height; p.format = f32Fmt;
+						p.sampleable = true; p.storable = true; p.host_readable = true; p.initial_data = src.data();
+						return pl_tex_create(gpu, &p);
+					};
+					TexGuard fa(gpu, makeFlt(fltA)), fb(gpu, makeFlt(fltB));
+					InterpolatorField pan4Field;
+					MakeInterpolatorField(gpu, width, height, 0.5f, [](int bx, int) {
+						return std::array<float, 4>{ 4.0f, 0.0f, bx < 8 ? 0.0f : 1.0f, 0.0f };   // left half uses homography!
+					}, pan4Field);
+					Interpolator::Motion mf = InterpolatorMotion(pan4Field);
+					mf.softOcclusion = true;
+					mf.hasHomography = true;
+					mf.homography[2] = 4.0f;
+					Dejudder::Planes pa{}, pb{}, pout{};
+					pa.luma = fa.tex; pb.luma = fb.tex;
+					for (const InterpolationPolicy::Grain mode : { InterpolationPolicy::Grain::Blend, InterpolationPolicy::Grain::Preserve })
+					{
+						Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+						interp.SetGrain(mode);
+						Assert::IsTrue(interp.Run(pa, pb, mf, 0.5f, InterpolationPolicy::Fallback::Hold, pout),
+							InterpolatorError(interp, log).c_str());
+						std::vector<float> got(size_t(width) * size_t(height), 0.0f);
+						pl_tex_transfer_params d{}; d.tex = pout.luma; d.ptr = got.data();
+						Assert::IsTrue(pl_tex_download(gpu, &d));
+						Assert::AreEqual(-0.15f, got[size_t(64) * size_t(width) + 64u], 1e-5f, L"T1#2: BTB < 0 unclamped");
+						Assert::AreEqual(1.25f, got[size_t(64) * size_t(width) + 192u], 1e-5f, L"T1#2: WTW > 1 unclamped");
+					}
+				}
+			}
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
 	};
 }

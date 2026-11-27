@@ -11,12 +11,17 @@
 // the non-blocking P5 readback ring, and two S7 key tests (VRAM drop order, precomputed cut-aligned
 // engage with the cascade). CPU only.
 
+#include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/ProductSlots.h>
 #include <VP-V/core/VramGovernor.h>
+#include <VP-V/modules/input/source_analysis/VpFrameAnalysis.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneReadback.h>
+#include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/tests/SyntheticAnalysisFrames.h>
 
 #include <algorithm>
 #include <cstring>
@@ -1077,6 +1082,215 @@ namespace HalfLumaUnitTestsNs
 				VpLaneProducts::HalfLumaRows(v, out.data(), 0, 1);
 				VpLaneProducts::HalfLumaRows(v, out.data(), 1, hh);
 				Assert::IsTrue(out == reference, (L"HalfLumaRows == the old expression's half plane" + at).c_str());
+			}
+		}
+
+		// W4-3c (15b A6): P1 lane owner 8-bit NVOF engine half-luma variant across P010, P210, V210, UYVY,
+		// R12L, BGRA, and full-range YCbCr fixtures, ComputeOnce("U3") == 1 per frame, HalfLumaPool multi-worker
+		// + Stop() safety, visible miss accounting, and same-input wrong-range / unshifted negative controls.
+		TEST_METHOD(P1EngineHalfOwnerMatchesFormatsCountsU3OnceAndWrongRangeDiverges)
+		{
+			struct ComputeOnceScope
+			{
+				ComputeOnceScope()
+				{
+					ComputeOnce::SetEnabled(true);
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+				}
+				~ComputeOnceScope()
+				{
+					ComputeOnce::Global().Reset();
+					ComputeOnce::Current() = ComputeOnce::ThreadFrame();
+					ComputeOnce::SetEnabled(false);
+				}
+			} computeOnceScope;
+
+			struct CaseSpec
+			{
+				SyntheticAnalysisFrames::Kind kind;
+				bool forceFullRangeYuv;
+				const wchar_t* label;
+			};
+			const CaseSpec cases[] = {
+				{ SyntheticAnalysisFrames::Kind::P010, false, L"P010" },
+				{ SyntheticAnalysisFrames::Kind::P210, false, L"P210" },
+				{ SyntheticAnalysisFrames::Kind::V210, false, L"V210" },
+				{ SyntheticAnalysisFrames::Kind::Uyvy, false, L"UYVY" },
+				{ SyntheticAnalysisFrames::Kind::R12L, false, L"R12L" },
+				{ SyntheticAnalysisFrames::Kind::Bgra, false, L"BGRA" },
+				{ SyntheticAnalysisFrames::Kind::P010Full, false, L"P010Full" },
+				{ SyntheticAnalysisFrames::Kind::V210Full, false, L"V210Full" },
+				{ SyntheticAnalysisFrames::Kind::P210, true, L"P210Full" },
+				{ SyntheticAnalysisFrames::Kind::Uyvy, true, L"UyvyFull" },
+			};
+			const size_t caseCount = sizeof(cases) / sizeof(cases[0]);
+			const int w = SyntheticAnalysisFrames::kWidth;
+			const int h = SyntheticAnalysisFrames::kHeight;
+			const int wantHw = (w + 1) / 2;
+			const int wantHh = (h + 1) / 2;
+
+			auto sampleRefHalf8 = [](const AnalysisLumaSource& src) -> std::vector<uint8_t> {
+				const int sw = src.width, sh = src.height;
+				const int shw = (sw + 1) / 2, shh = (sh + 1) / 2;
+				std::vector<uint8_t> ref(size_t(shw) * size_t(shh), 0u);
+				for (int hy = 0; hy < shh; ++hy)
+				{
+					const int y0 = VpUnit::HalfLuma::Tap0(hy, sh);
+					const int y1 = VpUnit::HalfLuma::Tap1(hy, sh);
+					for (int hx = 0; hx < shw; ++hx)
+					{
+						const int x0 = VpUnit::HalfLuma::Tap0(hx, sw);
+						const int x1 = VpUnit::HalfLuma::Tap1(hx, sw);
+						AnalysisLumaSample s00{}, s10{}, s01{}, s11{};
+						const uint16_t c00 = src.Sample(x0, y0, s00) ? s00.luma : 0u;
+						const uint16_t c10 = src.Sample(x1, y0, s10) ? s10.luma : 0u;
+						const uint16_t c01 = src.Sample(x0, y1, s01) ? s01.luma : 0u;
+						const uint16_t c11 = src.Sample(x1, y1, s11) ? s11.luma : 0u;
+						ref[size_t(hy) * size_t(shw) + size_t(hx)] =
+							VpUnit::HalfLuma::FinishEngine8(VpUnit::HalfLuma::Box4(c00, c10, c01, c11));
+					}
+				}
+				return ref;
+			};
+
+			VpFrameAnalysis::P1Reader liveReader;
+			for (size_t i = 0; i < caseCount; ++i)
+			{
+				SyntheticAnalysisFrames::Frame f = SyntheticAnalysisFrames::Make(cases[i].kind, 2);
+				if (cases[i].forceFullRangeYuv)
+					f.source.fullRangeYuv = true;
+				const uint64_t seq = 500u + uint64_t(i);
+				const std::vector<uint8_t> ref = sampleRefHalf8(f.source);
+
+				std::vector<uint8_t> ownerOut, fwdOut, directOut;
+				int hw = 0, hh = 0, fhw = 0, fhh = 0, dhw = 0, dhh = 0;
+				P1ReadKind how = P1ReadKind::None;
+				Assert::IsTrue(liveReader.ReadEngine8(seq, f.source, ownerOut, hw, hh, how), cases[i].label);
+				Assert::IsTrue(how == P1ReadKind::LiveFill, cases[i].label);
+				Assert::AreEqual(wantHw, hw, cases[i].label);
+				Assert::AreEqual(wantHh, hh, cases[i].label);
+				Assert::IsTrue(ownerOut == ref, (std::wstring(cases[i].label) + L": P1 owner matches Sample+Box4+FinishEngine8").c_str());
+
+				// Forwarder and direct uncounted entry stay byte-identical without duplicating ComputeOnce("U3").
+				SyntheticAnalysisFrames::Frame fresh = SyntheticAnalysisFrames::Make(cases[i].kind, 2);
+				if (cases[i].forceFullRangeYuv)
+					fresh.source.fullRangeYuv = true;
+				Assert::IsTrue(MotionAhead::HalfLuma8(fresh.source, fwdOut, fhw, fhh), cases[i].label);
+				Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(fresh.source, directOut, dhw, dhh), cases[i].label);
+				Assert::IsTrue(fhw == wantHw && fhh == wantHh && fwdOut == ownerOut, cases[i].label);
+				Assert::IsTrue(dhw == wantHw && dhh == wantHh && directOut == ownerOut, cases[i].label);
+			}
+			Assert::AreEqual(uint64_t(caseCount), liveReader.FilledByMotion(), L"every live-filled format counted once");
+
+			// Verify VPV_COMPUTE_ONCE_AT("U3", seq, Variant(w, h)) recorded exactly 1 call per frame (0 duplicates).
+			const std::string wantVar = ComputeOnce::detail::HexVariant(ComputeOnce::Variant(w, h));
+			bool foundU3Row = false;
+			for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows())
+			{
+				if (row.unit == "U3" && row.variant == wantVar)
+				{
+					foundU3Row = true;
+					Assert::AreEqual(uint64_t(caseCount), row.calls, L"U3 ComputeOnce calls == caseCount");
+					Assert::AreEqual(uint64_t(caseCount), row.frames, L"U3 ComputeOnce distinct frames == caseCount");
+					Assert::AreEqual(uint64_t(0), row.dupFrames, L"zero duplicate U3 frames");
+					Assert::AreEqual(uint32_t(1), row.maxPerFrame, L"at most 1 U3 compute per frame");
+				}
+			}
+			Assert::IsTrue(foundU3Row, L"ComputeOnce U3 row present for P1 owner variant");
+			Assert::IsTrue(ComputeOnce::Global().Gaps().empty(), L"zero unattributed frame gaps");
+
+			// Multi-worker HalfLumaPool (halfH = 260 >= 256 threshold) matches single-threaded output byte-for-byte.
+			{
+				const int bigW = 384, bigH = 520;
+				std::vector<uint16_t> p010Words(size_t(bigW) * size_t(bigH) * 3u / 2u, uint16_t(512u * 64u));
+				Rng rng(20261127u);
+				for (int y = 0; y < bigH; ++y)
+					for (int x = 0; x < bigW; ++x)
+						p010Words[size_t(y) * size_t(bigW) + size_t(x)] = uint16_t((rng.Next() & 0x3FFu) * 64u);
+				AnalysisLumaSource bigSrc{};
+				bigSrc.data = reinterpret_cast<const uint8_t*>(p010Words.data());
+				bigSrc.dataBytes = p010Words.size() * sizeof(uint16_t);
+				bigSrc.width = bigW;
+				bigSrc.height = bigH;
+				bigSrc.rowBytes = size_t(bigW) * sizeof(uint16_t);
+				bigSrc.chromaRowBytes = size_t(bigW) * sizeof(uint16_t);
+				bigSrc.format = AnalysisLumaFormat::P010;
+				bigSrc.colorspace = ColorSpace::REC_709;
+				bigSrc.limitedDomain = true;
+
+				std::vector<uint8_t> singleOut, pooledOut;
+				int shw = 0, shh = 0, phw = 0, phh = 0;
+				HalfLumaPool noPool;
+				Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(bigSrc, singleOut, shw, shh, &noPool));
+				HalfLumaPool pool;
+				pool.Start(3);
+				Assert::IsTrue(pool.Active(), L"HalfLumaPool started 3 workers");
+				Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(bigSrc, pooledOut, phw, phh, &pool));
+				pool.Stop();
+				Assert::IsFalse(pool.Active(), L"HalfLumaPool stopped cleanly");
+				Assert::IsTrue(shw == 192 && shh == 260 && phw == shw && phh == shh && pooledOut == singleOut,
+					L"multi-worker HalfLumaPool matches single-threaded P1EngineHalf byte-for-byte");
+			}
+
+			// Visible failure on invalid source: returns false with P1ReadKind::None and increments Unread().
+			{
+				AnalysisLumaSource invalidSrc{};
+				std::vector<uint8_t> badOut;
+				int bhw = 0, bhh = 0;
+				P1ReadKind badHow = P1ReadKind::LanePublished;
+				Assert::IsFalse(liveReader.ReadEngine8(999u, invalidSrc, badOut, bhw, bhh, badHow),
+					L"invalid source must fail ReadEngine8");
+				Assert::IsTrue(badHow == P1ReadKind::None, L"failed ReadEngine8 sets P1ReadKind::None");
+				Assert::AreEqual(uint64_t(1), liveReader.Unread(), L"failed ReadEngine8 increments visible Unread() counter");
+			}
+
+			// In-test same-input negative controls:
+			// (1) Wrong-range control: passing exact same P010Full pixel bytes with fullRangeYuv=false skips full->limited
+			//     studio mapping and diverges measurably from P1 owner output.
+			{
+				SyntheticAnalysisFrames::Frame fullFrame = SyntheticAnalysisFrames::Make(SyntheticAnalysisFrames::Kind::P010Full, 2);
+				AnalysisLumaSource wrongRangeSrc = fullFrame.source;
+				wrongRangeSrc.fullRangeYuv = false;
+				std::vector<uint8_t> rightOut, wrongRangeOut;
+				int rhw = 0, rhh = 0, whw = 0, whh = 0;
+				P1ReadKind rHow = P1ReadKind::None;
+				Assert::IsTrue(liveReader.ReadEngine8(700u, fullFrame.source, rightOut, rhw, rhh, rHow));
+				Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(wrongRangeSrc, wrongRangeOut, whw, whh));
+				size_t rangeDiffs = 0;
+				for (size_t i = 0; i < rightOut.size(); ++i)
+					if (rightOut[i] != wrongRangeOut[i])
+						++rangeDiffs;
+				Assert::IsTrue(rangeDiffs > rightOut.size() / 4u,
+					L"negative control: wrong-range decode on same P010Full buffer produces widespread pixel error");
+			}
+			// (2) Unshifted 10-bit control: reading raw low 10 bits of MSB-aligned P010 words without MSB extraction diverges.
+			{
+				SyntheticAnalysisFrames::Frame p010Frame = SyntheticAnalysisFrames::Make(SyntheticAnalysisFrames::Kind::P010, 2);
+				std::vector<uint8_t> p1Out;
+				int ohw = 0, ohh = 0;
+				P1ReadKind oHow = P1ReadKind::None;
+				Assert::IsTrue(liveReader.ReadEngine8(701u, p010Frame.source, p1Out, ohw, ohh, oHow));
+				std::vector<uint8_t> unshiftedOut(size_t(ohw) * size_t(ohh), 0u);
+				for (int hy = 0; hy < ohh; ++hy)
+				{
+					const uint16_t* r0 = reinterpret_cast<const uint16_t*>(
+						p010Frame.source.data + size_t(VpUnit::HalfLuma::Tap0(hy, h)) * p010Frame.source.rowBytes);
+					const uint16_t* r1 = reinterpret_cast<const uint16_t*>(
+						p010Frame.source.data + size_t(VpUnit::HalfLuma::Tap1(hy, h)) * p010Frame.source.rowBytes);
+					for (int hx = 0; hx < ohw; ++hx)
+					{
+						const int x0 = VpUnit::HalfLuma::Tap0(hx, w), x1 = VpUnit::HalfLuma::Tap1(hx, w);
+						unshiftedOut[size_t(hy) * size_t(ohw) + size_t(hx)] = VpUnit::HalfLuma::FinishEngine8(
+							VpUnit::HalfLuma::Box4(r0[x0] & 0x3FFu, r0[x1] & 0x3FFu, r1[x0] & 0x3FFu, r1[x1] & 0x3FFu));
+					}
+				}
+				size_t unshiftedDiffs = 0;
+				for (size_t i = 0; i < p1Out.size(); ++i)
+					if (p1Out[i] != unshiftedOut[i])
+						++unshiftedDiffs;
+				Assert::IsTrue(unshiftedDiffs > p1Out.size() / 2u,
+					L"negative control: unshifted 10-bit words fail to recover P010 luma");
 			}
 		}
 	};
