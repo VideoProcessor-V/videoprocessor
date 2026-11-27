@@ -44,6 +44,10 @@ namespace VpLaneProducts
 
 		// The plane the kernel reads: R16 unorm, codeUnit 64 / 65535 (the tap law).
 		static double CodeUnit() { return 64.0 / 65535.0; }
+		static int SourceBits() { return GrainSplit::DefaultParams().sourceBits; }
+		// G1: wrap a published lane/live slot of `set` as a GrainSplit::Gpu::Frame for unified Acquire (Full & Compact).
+		bool BuildFrame(const GpuProductTextures& set, bool ring, int index, uint64_t seq, VpSkeleton::Dims dims,
+			GrainSplit::Gpu::Frame* out) const;
 
 	private:
 		GrainSplit::Gpu::StorageChoice Choice() const;

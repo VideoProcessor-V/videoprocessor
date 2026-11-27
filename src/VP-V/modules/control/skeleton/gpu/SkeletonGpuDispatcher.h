@@ -45,10 +45,24 @@ namespace Vpv
 				uint64_t failures = 0;
 				uint64_t tapBands = 0;
 				uint64_t extends = 0;
+				uint64_t p13TapHits = 0;         // G1: tap built directly on GPU from P13 (zero CPU UploadTapRows)
+				uint64_t cpuTapFallbacks = 0;    // G1: tap fell back to CPU UploadTapRows (P13 unavailable / mismatch)
 				uint64_t allocations = 0;        // product texture sets allocated
 				uint64_t releasesQueued = 0;     // texture sets handed to the deferred release
 				uint64_t releasesDone = 0;       // texture sets destroyed by FlushReleases / Release
 			};
+
+			// G1: P13 GPU source view resolved for a frame on the render thread (zero CPU UploadTapRows when present).
+			struct P13TapSource
+			{
+				pl_tex tex = nullptr;
+				uint32_t msbShift = 0;
+				bool dvRaw = false;
+				bool dvBigEndian = false;
+				uint32_t dvBitShift = 0;
+				uint32_t sourceBits = 10;
+			};
+			using P13LookupFn = std::function<bool(uint64_t seq, P13TapSource* out)>;
 
 			// `gpu` is the renderer's (not owned). `hostReadable`: product and tap textures readable (tests only).
 			explicit SkeletonGpuDispatcher(pl_gpu gpu, bool hostReadable = false);
@@ -62,6 +76,8 @@ namespace Vpv
 
 			// Setup: the lane whose ReadOf / SourceOf the live form reads (not owned), and the product kernels.
 			void SetLane(const VpSkeleton::AnalysisLane* lane) { m_lane = lane; }
+			// G1: optional P13 GPU lookup wired by SkeletonModule so tap planes build directly on GPU without CPU UploadTapRows.
+			void SetP13Lookup(P13LookupFn f) { m_p13Lookup = std::move(f); }
 			// Tests without a lane: where the live form finds the source view of a frame.
 			void SetLiveSourceForTesting(std::function<bool(uint64_t, VpSkeleton::SourceFrameView*)> f) { m_liveSource = std::move(f); }
 			void AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel> kernel);
@@ -130,6 +146,9 @@ namespace Vpv
 				uint32_t bands = 0;        // bands uploaded (rows [0, bands * rowsPerBand))
 				const uint16_t* tapLuma = nullptr;
 				uint8_t tapShift = 0;
+				bool p13Built = false;     // G1: tap was built directly on GPU from P13 for this seq
+				pl_tex p13Tex = nullptr;
+				uint32_t p13Shift = 0;
 				bool extendedDone = false;
 				RegionEvidence::Rect picture;
 			};
@@ -155,7 +174,9 @@ namespace Vpv
 			void DrainRetiredTextures();
 			void WatchAttributionIfEnabled();
 			Tap* TapFor(uint64_t seq, bool create);   // null: m_tapError says why (not there, no format, the GPU refused)
-			bool EnsureTap(Tap& t, const VpSkeleton::SourceFrameView& view, const RegionEvidence::Rect& picture, pl_timer timer = nullptr);
+			bool TryBuildTapFromP13(Tap& t, uint64_t seq, pl_timer timer);
+			bool EnsureTap(Tap& t, const VpSkeleton::SourceFrameView* view, const RegionEvidence::Rect& picture,
+				const char* missingSourceWhy, pl_timer timer = nullptr);
 			bool BuildContext(VpLaneProducts::KernelContext& c, const VpSkeleton::Node& node, uint64_t seq, bool live,
 				const VpSkeleton::LaneJobContext* job, uint32_t missing);
 			bool Fail(const std::string& why);
@@ -186,6 +207,7 @@ namespace Vpv
 			std::string m_tapError;
 			std::shared_ptr<TexPool> m_texPool;
 			const VpSkeleton::AnalysisLane* m_lane = nullptr;
+			P13LookupFn m_p13Lookup;
 			std::function<bool(uint64_t, VpSkeleton::SourceFrameView*)> m_liveSource;
 			std::vector<std::unique_ptr<VpLaneProducts::IProductKernel>> m_kernels;
 			std::map<VpSkeleton::ProductId, ProductState> m_products;
