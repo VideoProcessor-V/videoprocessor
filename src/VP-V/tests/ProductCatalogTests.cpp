@@ -714,7 +714,7 @@ namespace ProductCatalogTestsNs
 				}
 			}
 			// The exact set (a new unread declaration must add its flag here AND in ProductFlags()).
-			Assert::AreEqual(size_t(3), notYet, L"P2, P2m, P3 declare P1 and read private copies (C9)");
+			Assert::AreEqual(size_t(2), notYet, L"P2m, P3 declare P1 and read private copies (C9; P2 closed by 15b A6)");
 			Assert::AreEqual(size_t(4), views, L"P10 -> tap view, P14g -> source-frame tap view, P15 / P15c -> FrameQuality view of the P5 tiles (WAIVER-P15DECL-01: 2 + 2)");
 			for (ProductId p : { kQualityPattern, kQualityPatternCausal }) {
 				bool flagged = false;
