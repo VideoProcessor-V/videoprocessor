@@ -1631,7 +1631,7 @@ if (g.y == 0 && g.x < ap_px_count) {
 					// SDR IEC 61966-2-1 sRGB + partial strength 0.80
 					in.transferKind = 2;
 					in.strength = 0.80;
-					in.room.room = RoomLight::Room::Living;
+					in.room.room = RoomLight::Room::LivingLow;
 				}
 				else
 				{

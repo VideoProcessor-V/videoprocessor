@@ -789,7 +789,7 @@ namespace VideoProcessorTest
 					out->pin = set;
 					return LaneSlotSource::State::Present;
 				};
-				scope.memo.BindLane(laneSrc);
+				scope.memo.BindLane(laneSrc, {});
 
 				auto offerP13 = [&](uint64_t seq) {
 					Vpv::Capture::SourcePlaneSet set{};

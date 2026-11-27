@@ -22,6 +22,9 @@
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/tests/SyntheticAnalysisFrames.h>
+#ifdef small
+#undef small
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -1204,7 +1207,7 @@ namespace HalfLumaUnitTestsNs
 			{
 				const int bigW = 384, bigH = 520;
 				std::vector<uint16_t> p010Words(size_t(bigW) * size_t(bigH) * 3u / 2u, uint16_t(512u * 64u));
-				Rng rng(20261127u);
+				LaneProductsTestsNs::Rng rng(20261127u);
 				for (int y = 0; y < bigH; ++y)
 					for (int x = 0; x < bigW; ++x)
 						p010Words[size_t(y) * size_t(bigW) + size_t(x)] = uint16_t((rng.Next() & 0x3FFu) * 64u);
@@ -1221,9 +1224,9 @@ namespace HalfLumaUnitTestsNs
 
 				std::vector<uint8_t> singleOut, pooledOut;
 				int shw = 0, shh = 0, phw = 0, phh = 0;
-				HalfLumaPool noPool;
+				VpLaneProducts::HalfLumaPool noPool;
 				Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(bigSrc, singleOut, shw, shh, &noPool));
-				HalfLumaPool pool;
+				VpLaneProducts::HalfLumaPool pool;
 				pool.Start(3);
 				Assert::IsTrue(pool.Active(), L"HalfLumaPool started 3 workers");
 				Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(bigSrc, pooledOut, phw, phh, &pool));

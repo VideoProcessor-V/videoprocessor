@@ -5118,12 +5118,12 @@ if (q.x < size.x && q.y < size.y) {
 
 					std::vector<const pl_hook*> list = { ssim.hook };
 					stage.Register(f, host, { weight, grainWanted, noSsim }, list);
-					HookDispatchWrapper wrapMeasure;
+					HookDispatchProxy wrapMeasure;
 					if (measureRec && seq == 2)
 					{
 						measureRec->Reset();
-						wrapMeasure.Wrap(list[0], fixture.Log(), measureRec);
-						list[0] = &wrapMeasure.wrapped;
+						wrapMeasure.Init(list[0], measureRec);
+						list[0] = &wrapMeasure.hook;
 					}
 
 					pl_tex_params tp{};
