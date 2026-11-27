@@ -72,9 +72,9 @@ namespace SdrToneShape
 	// GEM-004 (Gemini colour-dv-hdr MUST-4 part 1, applied as written): the fallback for the host's state
 	// (0 off, 1 active, 2 off for HDR, 3 shader did not load, 4 off with a calibration LUT). State 4 is
 	// requested but not applied, so it is engaged and listed, never silently released (ADR-0001).
-	inline FallbackCatalog::Decision StateFallback(int state)
+	inline FallbackCatalog::Decision StateFallback(int state, const std::string& grainFallback = std::string())
 	{
-		return FallbackCatalog::SdrToneShape(state == 1 || state == 3 || state == 4, state == 1, state == 3 ? "the shader did not load" : state == 4 ? "off with a calibration LUT (it would act after the LUT)" : "");
+		return state == 1 && !grainFallback.empty() ? FallbackCatalog::Engaged("SDR tone shape", grainFallback) : FallbackCatalog::SdrToneShape(state == 1 || state == 3 || state == 4, state == 1, state == 3 ? "the shader did not load" : state == 4 ? "off with a calibration LUT (it would act after the LUT)" : "");
 	}
 
 	// Linear light after the placement and the knee (y: linear, already

@@ -342,9 +342,9 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			cs.variables = vars;
 			cs.num_variables = numVars;
 			cs.compute = true;
-			cs.compute_group_size[0] = 4;
-			cs.compute_group_size[1] = 4;
-			cs.compute_group_size[2] = 4;
+			// pl_custom_shader::compute_group_size is int[2] (local_size_z == 1); dispatch all kLutSize Z slices explicitly.
+			cs.compute_group_size[0] = 8;
+			cs.compute_group_size[1] = 8;
 			pl_shader sh = pl_dispatch_begin(dispatch);
 			if (!pl_shader_custom(sh, &cs))
 			{
@@ -353,9 +353,9 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			}
 			pl_dispatch_compute_params cp{};
 			cp.shader = &sh;
-			cp.dispatch_size[0] = (kLutSize + 3) / 4;
-			cp.dispatch_size[1] = (kLutSize + 3) / 4;
-			cp.dispatch_size[2] = (kLutSize + 3) / 4;
+			cp.dispatch_size[0] = (kLutSize + 7) / 8;
+			cp.dispatch_size[1] = (kLutSize + 7) / 8;
+			cp.dispatch_size[2] = kLutSize;
 			return pl_dispatch_compute(dispatch, &cp);
 		}
 	}

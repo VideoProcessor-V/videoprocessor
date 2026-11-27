@@ -159,9 +159,9 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         }
         sdrToneShapeState = state;
     }
-    auto logSdrToneShape = [&](int state)
+    auto logSdrToneShape = [&](int state, const std::string& grainFb = std::string())
     {
-        SyncFallback(SdrToneShape::StateFallback(state));   // GEM-004: state 4 (calibration LUT) is listed
+        SyncFallback(SdrToneShape::StateFallback(state, grainFb));   // GEM-004 + W4-6.7: state 4 (cal LUT) & P10g bind fallback listed
         if (state != sdrToneShapeLogged)
         {
             sdrToneShapeLogged = state;
@@ -312,7 +312,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
             !pipelineSlots.OriginalPathway()) || dvStage.DisplayMappingWantsLutAfter());
     const OutputSegments::ColourCounts colourCounts = outputColour.Collect(colourFrame, pipelineSlots, frameHooks,
         [this](size_t start, PipelineSlots::Id slot) { TagSlotHooks(start, slot); });
-    logSdrToneShape(sdrToneShapeState == 1 && colourCounts.toneShape == 0 ? 3 : sdrToneShapeState);
+    logSdrToneShape(sdrToneShapeState == 1 && colourCounts.toneShape == 0 ? 3 : sdrToneShapeState, colourCounts.toneGrainFallback);
     dvStage.FinishTrims(colourCounts.dvTrims);   // WP-14 phase 2: state, status, fallback, logs
     colourFrame.dv.swap(dvStage.TrimsParameterBuffer());   // GEM-016: the list back to its owner for the next frame
     dvStage.FinishAppearance(colourCounts.appearance);   // CF-1 CAM-3: shader-missing fallback and the status line

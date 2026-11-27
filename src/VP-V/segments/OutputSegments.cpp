@@ -158,11 +158,15 @@ namespace OutputSegments
 				}
 				if (anyBound)
 					toneP10gKeepAlive = f.tone.p10gKeepAlive;
-				if (f.tone.strength > 0.0 && f.tone.recovery > 0.0 && effectiveFallback != lastToneGrainFallback)
+				if (f.tone.strength > 0.0 && f.tone.recovery > 0.0)
 				{
-					lastToneGrainFallback = effectiveFallback;
-					if (!effectiveFallback.empty())
-						DebugLog::Log("SDR tone shape: %s", effectiveFallback.c_str());
+					counts.toneGrainFallback = effectiveFallback;
+					if (effectiveFallback != lastToneGrainFallback)
+					{
+						lastToneGrainFallback = effectiveFallback;
+						if (!effectiveFallback.empty())
+							DebugLog::Log("SDR tone shape: %s", effectiveFallback.c_str()); // VPV-FALLBACK SDR tone shape: synced to FallbackCatalog via SdrToneShape::StateFallback
+					}
 				}
 				counts.toneShape = hooks.size() - start;
 				note(start, Id::ColourSdrToneShape);

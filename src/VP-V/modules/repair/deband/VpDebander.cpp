@@ -135,24 +135,44 @@ if (p.x < sz.x && p.y < sz.y) {
     // The mean's significance: |mean| over its standard error (GrainPreserve::SplitConsistency).
     vec4 rho = abs(ra) / sqrt(max(ra2 - ra * ra, vec4(0.0)) * along_inv_neff + rho_eps);
     vec4 base = lowc + ra * (smoothstep(coh_lo, coh_hi, coh) * smoothstep(rho_lo, rho_hi, rho));
-    vec4 center = base;
+    // In SPLIT mode, `base` is contour-reconstructed while s1..s4 sample blurred `low`; keep the symmetric 4-tap mean
+    // (where `base` + `m = |base - avg|` already protects P11/split contours) and restrict BBAND strictly to !SPLIT.
+    float wsum = 1.0;
+    vec4 avg = (s1 + s2 + s3 + s4) * 0.25;
+    float m = v_max_comp(abs(base - avg));
+    float w = 1.0 - smoothstep(0.6 * thr_local, thr_local, m);
 #else
     vec4 s1 = texture(src, po1 * inv);
     vec4 s2 = texture(src, po2 * inv);
     vec4 s3 = texture(src, pq1 * inv);
     vec4 s4 = texture(src, pq2 * inv);
     vec4 center = c;
-#endif
-    // W4-6.1 (T1#1): symmetric opposite-pair edge-stopped cross check (BBAND).
-    // Dropping an arm symmetrically keeps gradient means unbiased; if both arms drop, w = 0.
+    // W4-6.1 (T1#1): symmetric opposite-pair edge-stopped cross check (BBAND) with exact bilinear-footprint
+    // texelFetch guard so sub-texel linear fetches across a sharp step cannot blend under thr_local.
+    ivec2 src_hi = textureSize(src, 0) - ivec2(1);
+    float foot_o = 0.0, foot_q = 0.0;
+    {
+        vec2 pts[4] = vec2[4](po1, po2, pq1, pq2);
+        for (int ti = 0; ti < 4; ++ti) {
+            vec2 fp = pts[ti] - vec2(0.5);
+            ivec2 i0 = clamp(ivec2(floor(fp)), ivec2(0), src_hi);
+            vec2 fr = clamp(fp - floor(fp), vec2(0.0), vec2(1.0));
+            ivec2 i1 = clamp(i0 + ivec2(greaterThan(fr, vec2(1e-4))), ivec2(0), src_hi);
+            float fd = v_max_comp(abs(texelFetch(src, i0, 0) - center));
+            if (i1.x != i0.x) fd = max(fd, v_max_comp(abs(texelFetch(src, ivec2(i1.x, i0.y), 0) - center)));
+            if (i1.y != i0.y) fd = max(fd, v_max_comp(abs(texelFetch(src, ivec2(i0.x, i1.y), 0) - center)));
+            if (i1.x != i0.x && i1.y != i0.y) fd = max(fd, v_max_comp(abs(texelFetch(src, i1, 0) - center)));
+            if (ti < 2) foot_o = max(foot_o, fd); else foot_q = max(foot_q, fd);
+        }
+    }
     float span_o = v_max_comp(abs(s1 - s2));
     float span_q = v_max_comp(abs(s3 - s4));
     float tap_o = max(v_max_comp(abs(s1 - center)), v_max_comp(abs(s2 - center)));
     float tap_q = max(v_max_comp(abs(s3 - center)), v_max_comp(abs(s4 - center)));
     float mid_o = v_max_comp(abs(0.5 * (s1 + s2) - center));
     float mid_q = v_max_comp(abs(0.5 * (s3 + s4) - center));
-    bool keep_o = (span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local);
-    bool keep_q = (span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local);
+    bool keep_o = (span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local) && (foot_o <= thr_local);
+    bool keep_q = (span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local) && (foot_q <= thr_local);
 #ifdef EDGE_MAP
     // kEdgeMap (BusyEdgeGlsl.h) stores 3x3 Sobel |G| = 4 * step in 10-bit codes;
     // normalized edge stop (0.25 * |G|) / (2 * thr_local_codes10) > 0.5 <=> |G| > 4 * thr_local_codes10.
@@ -171,6 +191,7 @@ if (p.x < sz.x && p.y < sz.y) {
     vec4 avg = (wsum > 0.0) ? ((wo * 0.5 * (s1 + s2) + wq * 0.5 * (s3 + s4)) / wsum) : center;
     float m = (wsum > 0.0) ? v_max_comp(abs(center - avg)) : thr_local;
     float w = (wsum > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m)) : 0.0;
+#endif
 #if defined(HOLD) || defined(GRAIN)
     // The plane position in the de-judder field's source pixels.
     vec2 lp = pos * to_field;
