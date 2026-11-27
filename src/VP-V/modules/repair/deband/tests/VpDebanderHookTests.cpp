@@ -12,10 +12,14 @@
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <vprenderer/GrainPreserve.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/shaders/custom.h>
 
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace VideoProcessorTest
@@ -2402,6 +2406,437 @@ namespace VideoProcessorTest
 				Vpv::Capture::SourcePlanes::Forget(&memo);
 				ownerDev.Release();
 			}
+		}
+
+		// W4-6.1 (T1#1) Red-Team behavioral verification:
+		//  1. Symmetric opposite-pair BBAND cross check preserves a sharp thin dark step (< 0.1 code error) while
+		//     smoothing an adjacent 1-code banded ramp (>= 60% staircase variance reduction, unbiased gradient mean),
+		//     backed by a same-input GPU negative control running the pre-W4 unweighted 4-tap cross (> 1.5 codes bleed).
+		//  2. P3 4-neighbor velocity-shear guard under temporal HOLD drops stale blur weights across a moving-object
+		//     boundary (vs same-input uniform-field HOLD negative control leaking > 0.3 blur weight).
+		//  3. BTB (< 0) and WTW (> 1) pass unclamped, P12/kEdgeMap absence increments visible fallback counters/reasons,
+		//     registered P12 JND scales local threshold strictly within [0.5, 1.5] * thr, and thr <= 0 does zero work.
+		BEGIN_TEST_METHOD_ATTRIBUTE(W4T1DebandBbandStepEdgeShearHoldBtbWtwAndJndFallbacks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(W4T1DebandBbandStepEdgeShearHoldBtbWtwAndJndFallbacks)
+		{
+			using Reg = VpSkeleton::SkeletonMemo::Registration;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_HOST_READABLE));
+			const pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR));
+			Assert::IsNotNull(r32f, L"r32f format unavailable");
+			Assert::IsNotNull(rgba32f, L"rgba32f format unavailable");
+
+			const int W = 256, H = 128;
+			constexpr double kMaxCode = 1023.0;
+			auto uploadCodesF = [&](const std::vector<float>& codes) -> pl_tex
+			{
+				std::vector<float> norm(codes.size());
+				for (size_t i = 0; i < codes.size(); ++i)
+					norm[i] = static_cast<float>(static_cast<double>(codes[i]) / kMaxCode);
+				pl_tex_params tp{};
+				tp.w = W; tp.h = H; tp.format = r32f; tp.sampleable = true; tp.initial_data = norm.data();
+				return pl_tex_create(gpu, &tp);
+			};
+			auto downloadCodesF = [&](pl_tex tex) -> std::vector<double>
+			{
+				pl_tex_params rp{};
+				rp.w = W; rp.h = H; rp.format = r32f; rp.host_readable = true; rp.blit_dst = true;
+				pl_tex readable = pl_tex_create(gpu, &rp);
+				Assert::IsNotNull(readable);
+				pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
+				pl_tex_blit(gpu, &bp);
+				std::vector<float> raw(static_cast<size_t>(W) * H, 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = readable; dl.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				pl_tex_destroy(gpu, &readable);
+				std::vector<double> out(raw.size());
+				for (size_t i = 0; i < raw.size(); ++i)
+					out[i] = static_cast<double>(raw[i]) * kMaxCode;
+				return out;
+			};
+			auto makeYcbcrFrame = [&](pl_tex yPlane) -> pl_frame
+			{
+				pl_frame f{};
+				f.num_planes = 1;
+				f.planes[0].texture = yPlane;
+				f.planes[0].components = 1;
+				f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 32;
+				f.repr.bits.color_depth = 10;
+				f.color = pl_color_space_bt709;
+				return f;
+			};
+
+			// Zero-work guard when thresholdCodes <= 0:
+			{
+				std::vector<float> dummy(static_cast<size_t>(W) * H, 200.0f);
+				pl_tex dummyTex = uploadCodesF(dummy);
+				VpDebander::Module zeroMod;
+				VpDebander::Params zp;
+				zp.thresholdCodes = 0.0;
+				zp.colorDepth = 10;
+				pl_frame zOut{};
+				Assert::IsFalse(zeroMod.Apply(gpu, dispatch, makeYcbcrFrame(dummyTex), zp, zOut),
+					L"thresholdCodes <= 0 must decline cleanly without dispatching work");
+				Assert::AreEqual(0ull, zeroMod.Failures());
+				zeroMod.Release(gpu);
+				pl_tex_destroy(gpu, &dummyTex);
+			}
+
+			// 1. Sharp thin dark step (200 -> 216 codes at x = 64) next to a 1-code banded ramp (x in [112..255]):
+			{
+				std::vector<float> scene(static_cast<size_t>(W) * H, 200.0f);
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; ++x)
+					{
+						float code = 200.0f;
+						if (x >= 64 && x < 112)
+							code = 216.0f;
+						else if (x >= 112)
+							code = 216.0f + static_cast<float>((x - 112) / 8);   // 1-code steps every 8 px
+						scene[static_cast<size_t>(y) * W + x] = code;
+					}
+				}
+				pl_tex sceneTex = uploadCodesF(scene);
+
+				VpDebander::Module bbandMod;
+				VpDebander::Params p;
+				p.thresholdCodes = 6.0;
+				p.colorDepth = 10;
+				p.radiusScale = 1080.0 / H;   // 16 px radius at plane height H
+				p.grainGuard = false;
+				pl_frame bbandOut{};
+				Assert::IsTrue(bbandMod.Apply(gpu, dispatch, makeYcbcrFrame(sceneTex), p, bbandOut),
+					ExtendedRangeGpuProbe::ToWide(bbandMod.LastError()).c_str());
+				const std::vector<double> outBband = downloadCodesF(bbandOut.planes[0].texture);
+
+				// Same-input GPU negative control: dispatch the pre-W4 unweighted 4-tap cross on the EXACT same sceneTex, thr, and radius.
+				pl_tex_params ntp{};
+				ntp.w = W; ntp.h = H; ntp.format = r32f; ntp.storable = true; ntp.blit_src = true;
+				pl_tex naiveDst = pl_tex_create(gpu, &ntp);
+				Assert::IsNotNull(naiveDst);
+				const float thrNorm = static_cast<float>(p.thresholdCodes / kMaxCode);
+				const float radPx = 16.0f;
+				pl_shader_desc naiveDesc[2]{};
+				naiveDesc[0].desc.name = "src";
+				naiveDesc[0].desc.type = PL_DESC_SAMPLED_TEX;
+				naiveDesc[0].binding.object = sceneTex;
+				naiveDesc[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+				naiveDesc[0].binding.sample_mode = PL_TEX_SAMPLE_LINEAR;
+				naiveDesc[1].desc.name = "dst";
+				naiveDesc[1].desc.type = PL_DESC_STORAGE_IMG;
+				naiveDesc[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
+				naiveDesc[1].binding.object = naiveDst;
+				const pl_shader_var naiveVars[2] = {
+					{ pl_var_float("thr"), &thrNorm, true },
+					{ pl_var_float("radius"), &radPx, true }
+				};
+				const char* const naiveBody = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(dst);
+if (p.x < sz.x && p.y < sz.y) {
+    vec2 inv = 1.0 / vec2(textureSize(src, 0));
+    vec2 pos = vec2(p) + vec2(0.5);
+    vec2 lo = vec2(0.5), hi = vec2(sz) - vec2(0.5);
+    vec4 c = texture(src, pos * inv);
+    uint h = uint(p.x) * 1973u + uint(p.y) * 9277u + 26699u;
+    h = (h ^ (h >> 13u)) * 1540483477u;
+    h ^= h >> 15u;
+    float r1 = float(h & 65535u) / 65535.0;
+    float r2 = float(h >> 16u) / 65535.0;
+    float d = mix(1.0, radius, r1);
+    vec2 o = vec2(cos(r2 * 6.2831853), sin(r2 * 6.2831853)) * d;
+    vec2 q = vec2(-o.y, o.x);
+    vec4 avg = 0.25 * (texture(src, clamp(pos + o, lo, hi) * inv) +
+                       texture(src, clamp(pos - o, lo, hi) * inv) +
+                       texture(src, clamp(pos + q, lo, hi) * inv) +
+                       texture(src, clamp(pos - q, lo, hi) * inv));
+    float m = abs(c.x - avg.x);
+    float w = 1.0 - smoothstep(0.6 * thr, thr, m);
+    imageStore(dst, p, mix(c, avg, w));
+}
+)GLSL";
+				pl_custom_shader cs{};
+				cs.description = "W4T1 naive 4-tap cross negative control";
+				cs.header = "";
+				cs.body = naiveBody;
+				cs.descriptors = naiveDesc; cs.num_descriptors = 2;
+				cs.variables = naiveVars; cs.num_variables = 2;
+				cs.compute = true; cs.compute_group_size[0] = 16; cs.compute_group_size[1] = 16;
+				pl_shader sh = pl_dispatch_begin(dispatch);
+				Assert::IsTrue(pl_shader_custom(sh, &cs));
+				pl_dispatch_compute_params cp{};
+				cp.shader = &sh; cp.dispatch_size[0] = (W + 15) / 16; cp.dispatch_size[1] = (H + 15) / 16; cp.dispatch_size[2] = 1;
+				Assert::IsTrue(pl_dispatch_compute(dispatch, &cp));
+				const std::vector<double> outNaive = downloadCodesF(naiveDst);
+
+				double maxBbandStepErr = 0.0, maxNaiveStepErr = 0.0;
+				for (int y = 24; y < H - 24; ++y)
+				{
+					const size_t iL = static_cast<size_t>(y) * W + 63;
+					const size_t iR = static_cast<size_t>(y) * W + 64;
+					maxBbandStepErr = (std::max)(maxBbandStepErr, (std::max)(std::fabs(outBband[iL] - 200.0), std::fabs(outBband[iR] - 216.0)));
+					maxNaiveStepErr = (std::max)(maxNaiveStepErr, (std::max)(std::fabs(outNaive[iL] - 200.0), std::fabs(outNaive[iR] - 216.0)));
+				}
+				Assert::IsTrue(maxNaiveStepErr > 1.5,
+					(L"Negative control: naive unweighted 4-tap cross must bleed > 1.5 codes across 16-code step (got " +
+						std::to_wstring(maxNaiveStepErr) + L")").c_str());
+				Assert::IsTrue(maxBbandStepErr < 0.1,
+					(L"W4-6.1 BBAND cross check must keep sharp step within < 0.1 code (got " +
+						std::to_wstring(maxBbandStepErr) + L")").c_str());
+
+				// Staircase variance off least-squares linear fit over interior ramp columns x in [128..239]:
+				auto rampResidualVar = [&](auto sampleAt) -> std::pair<double, double>
+				{
+					std::vector<double> col;
+					double mean = 0.0;
+					for (int x = 128; x < 240; ++x)
+					{
+						double s = 0.0;
+						for (int y = 24; y < H - 24; ++y)
+							s += sampleAt(static_cast<size_t>(y) * W + x);
+						const double c = s / static_cast<double>(H - 48);
+						col.push_back(c);
+						mean += c;
+					}
+					mean /= static_cast<double>(col.size());
+					const double k = static_cast<double>(col.size());
+					double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+					for (size_t i = 0; i < col.size(); ++i)
+					{
+						const double xi = static_cast<double>(i);
+						sx += xi; sy += col[i]; sxx += xi * xi; sxy += xi * col[i];
+					}
+					const double b = (k * sxy - sx * sy) / (k * sxx - sx * sx);
+					const double a = (sy - b * sx) / k;
+					double var = 0.0;
+					for (size_t i = 0; i < col.size(); ++i)
+					{
+						const double r = col[i] - (a + b * static_cast<double>(i));
+						var += r * r;
+					}
+					return { var / k, mean };
+				};
+				const auto beforeRamp = rampResidualVar([&](size_t i) { return static_cast<double>(scene[i]); });
+				const auto afterRamp = rampResidualVar([&](size_t i) { return outBband[i]; });
+				Assert::IsTrue(afterRamp.first <= 0.40 * beforeRamp.first,
+					(L"W4-6.1 BBAND must reduce 1-code ramp staircase variance by >= 60% (before=" +
+						std::to_wstring(beforeRamp.first) + L", after=" + std::to_wstring(afterRamp.first) + L")").c_str());
+				Assert::AreEqual(beforeRamp.second, afterRamp.second, 0.08,
+					L"W4-6.1 symmetric pair drop must keep linear gradient mean unbiased");
+
+				bbandMod.Release(gpu);
+				pl_tex_destroy(gpu, &naiveDst);
+				pl_tex_destroy(gpu, &sceneTex);
+			}
+
+			// 2. Moving foreground boundary under temporal HOLD (P3 4-neighbor shear guard vs uniform-pan negative control):
+			{
+				// Frame 1: flat 300.0 codes everywhere so prev_w stores w = 1.0 across the left half.
+				std::vector<float> frame1(static_cast<size_t>(W) * H, 300.0f);
+				// Frame 2: flat 300.0 background with a thin vertical detail ridge (+5.4 codes -> 305.4) at x = 104
+				// (inside block bx = 6, columns 96..111). At thr = 6.0 and radius = 32 px, current-frame m = 5.4 < 6.0
+				// yields w_cur ~ 0.156, while stale prev_w at x - 32 = 72 holds wp = 1.0!
+				std::vector<float> frame2(static_cast<size_t>(W) * H, 300.0f);
+				for (int y = 0; y < H; ++y)
+					frame2[static_cast<size_t>(y) * W + 104] = 305.4f;
+
+				pl_tex tex1 = uploadCodesF(frame1);
+				pl_tex tex2 = uploadCodesF(frame2);
+
+				const int fw = W / 16, fh = H / 16;
+				// Uniform field (+32, 0) everywhere: shear == 0 -> naive HOLD leaks wp = 1.0 onto x = 104 (negative control).
+				std::vector<float> uniformFieldData(static_cast<size_t>(fw) * fh * 4, 0.0f);
+				// Sheared foreground-boundary field: foreground blocks bx >= 6 move (+32, 0) while background bx <= 5 is static (0, 0) -> shear = 32 >= 2.0 at bx = 6!
+				std::vector<float> shearedFieldData(static_cast<size_t>(fw) * fh * 4, 0.0f);
+				for (int by = 0; by < fh; ++by)
+				{
+					for (int bx = 0; bx < fw; ++bx)
+					{
+						const size_t idx = (static_cast<size_t>(by) * fw + bx) * 4u;
+						uniformFieldData[idx + 0] = 32.0f; uniformFieldData[idx + 2] = 1.0f;
+						shearedFieldData[idx + 0] = (bx >= 6) ? 32.0f : 0.0f;
+						shearedFieldData[idx + 2] = 1.0f;
+					}
+				}
+				pl_tex_params ftp{};
+				ftp.w = fw; ftp.h = fh; ftp.format = rgba32f; ftp.sampleable = true;
+				ftp.initial_data = uniformFieldData.data();
+				pl_tex uniformField = pl_tex_create(gpu, &ftp);
+				ftp.initial_data = shearedFieldData.data();
+				pl_tex shearedField = pl_tex_create(gpu, &ftp);
+				Assert::IsNotNull(uniformField);
+				Assert::IsNotNull(shearedField);
+
+				VpDebander::Params hp;
+				hp.thresholdCodes = 6.0;
+				hp.colorDepth = 10;
+				hp.radiusScale = 2.0 * (1080.0 / H);   // 32 px radius so taps clear the 1-px ridge at x = 104
+				hp.holdAlpha = 0.10;
+				hp.grainGuard = false;
+
+				auto runHoldPair = [&](pl_tex fieldTex) -> double
+				{
+					VpDebander::Module m;
+					pl_frame out{};
+					VpDebander::Params p1 = hp; p1.field = fieldTex; p1.sequence = 200u;
+					Assert::IsTrue(m.Apply(gpu, dispatch, makeYcbcrFrame(tex1), p1, out));
+					VpDebander::Params p2 = hp; p2.field = fieldTex; p2.sequence = 201u;
+					Assert::IsTrue(m.Apply(gpu, dispatch, makeYcbcrFrame(tex2), p2, out));
+					if (fieldTex != nullptr)
+						Assert::AreEqual(1ull, m.HeldFrames());
+					const std::vector<double> codes = downloadCodesF(out.planes[0].texture);
+					m.Release(gpu);
+					double sum = 0.0;
+					for (int y = 32; y < H - 32; ++y)
+						sum += codes[static_cast<size_t>(y) * W + 104];
+					return sum / static_cast<double>(H - 64);
+				};
+
+				const double curNoHold = runHoldPair(nullptr);         // ground-truth current-frame decision (~304.5)
+				const double uniformHeld = runHoldPair(uniformField);  // zero-shear negative control: leaks wp=1.0 -> crushes toward ~300.5
+				const double shearedHeld = runHoldPair(shearedField);  // W4-6.1 shear guard: drops hold at boundary -> matches curNoHold!
+
+				const double naiveWeightLeak = (curNoHold - uniformHeld) / 5.4;
+				Assert::IsTrue(naiveWeightLeak > 0.30,
+					(L"Negative control: zero-shear HOLD must leak > 0.30 blur weight onto ridge (leak=" +
+						std::to_wstring(naiveWeightLeak) + L")").c_str());
+				Assert::AreEqual(curNoHold, shearedHeld, 0.05,
+					L"W4-6.1 P3 shear guard must drop stale HOLD weight at moving-object boundary (matching current-frame w)");
+
+				pl_tex_destroy(gpu, &uniformField);
+				pl_tex_destroy(gpu, &shearedField);
+				pl_tex_destroy(gpu, &tex1);
+				pl_tex_destroy(gpu, &tex2);
+			}
+
+			// 3. BTB/WTW unclamped preservation + P12/kEdgeMap absent fallback visibility + bounded [0.5, 1.5] * thr P12 JND:
+			{
+				std::vector<float> extCodes(static_cast<size_t>(W) * H, 500.0f);
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; ++x)
+					{
+						if (x < 64)
+							extCodes[static_cast<size_t>(y) * W + x] = -45.0f;     // BTB (< 0)
+						else if (x >= 192)
+							extCodes[static_cast<size_t>(y) * W + x] = 1140.0f;    // WTW (> 1023)
+						else if (x >= 128)
+							extCodes[static_cast<size_t>(y) * W + x] = 508.0f;     // 8-code step at x = 128 (between 1.0x and 1.5x of thr=6)
+					}
+				}
+				pl_tex extTex = uploadCodesF(extCodes);
+
+				VpSkeleton::SkeletonMemo memo;
+				memo.SetHost(&memo);
+				memo.SetRenderThread(std::this_thread::get_id());
+
+				VpDebander::Module mod;
+				VpDebander::Params p;
+				p.thresholdCodes = 6.0;
+				p.colorDepth = 10;
+				p.radiusScale = 1080.0 / H;
+				p.grainGuard = false;
+				p.memo = &memo;
+				p.sequence = 301u;
+
+				// (a) P12 and kEdgeMap absent on memo -> visible fallback counters & non-empty reasons; BTB/WTW unclamped:
+				pl_frame outAbsent{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, makeYcbcrFrame(extTex), p, outAbsent));
+				Assert::AreEqual(0ull, mod.JndHits());
+				Assert::AreEqual(1ull, mod.JndFallbacks(), L"Absent P12 must increment JndFallbacks()");
+				Assert::IsTrue(mod.LastJndFallback().find("P12 unavailable") != std::string::npos,
+					L"LastJndFallback() must name P12 unavailability");
+				Assert::AreEqual(0ull, mod.EdgeMapHits());
+				Assert::AreEqual(1ull, mod.EdgeMapFallbacks(), L"Absent kEdgeMap must increment EdgeMapFallbacks()");
+				Assert::IsTrue(mod.LastEdgeMapFallback().find("kEdgeMap unavailable") != std::string::npos,
+					L"LastEdgeMapFallback() must name kEdgeMap unavailability");
+
+				const std::vector<double> codesAbsent = downloadCodesF(outAbsent.planes[0].texture);
+				Assert::AreEqual(-45.0, codesAbsent[64 * W + 20], 0.05, L"BTB (< 0) must pass unclamped");
+				Assert::AreEqual(1140.0, codesAbsent[64 * W + 220], 0.05, L"WTW (> 1023) must pass unclamped");
+
+				// (b) Register P12 with low visibility V = 0.1, conf = 1.0 -> jnd_scale clamps to upper cap 1.5x (thr_local = 9.0),
+				//     which clears LastJndFallback(), increments JndHits(), and smooths the 8-code step at x = 128 (whereas V = 5.0 -> 0.5x = 3.0 keeps x = 128 exact!).
+				const int rb = RegionEvidence::BlockSizeFor(H);
+				const int gw = (W + rb - 1) / rb, gh = (H + rb - 1) / rb;
+				std::vector<float> p12LoData(static_cast<size_t>(gw) * gh * 4, 0.0f);
+				std::vector<float> p12HiData(static_cast<size_t>(gw) * gh * 4, 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(gw) * gh; ++i)
+				{
+					p12LoData[i * 4 + 2] = 0.05f; p12LoData[i * 4 + 3] = 1.0f;   // 1/0.05 = 20 -> clamped to 1.5x
+					p12HiData[i * 4 + 2] = 5.0f;  p12HiData[i * 4 + 3] = 1.0f;   // 1/5.0 = 0.2 -> clamped to 0.5x
+				}
+				pl_tex_params ltp{};
+				ltp.w = gw; ltp.h = gh; ltp.format = rgba32f; ltp.sampleable = true;
+				ltp.initial_data = p12LoData.data();
+				pl_tex p12LoTex = pl_tex_create(gpu, &ltp);
+				ltp.initial_data = p12HiData.data();
+				pl_tex p12HiTex = pl_tex_create(gpu, &ltp);
+				Assert::IsNotNull(p12LoTex);
+				Assert::IsNotNull(p12HiTex);
+
+				pl_tex activeP12 = p12LoTex;
+				VpSkeleton::OwnerFill p12Fill;
+				p12Fill.view = true;
+				p12Fill.frameScoped = true;
+				p12Fill.fill = [&](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out)
+				{
+					out.gpu.resource = const_cast<void*>(static_cast<const void*>(activeP12));
+					out.gpu.width = static_cast<uint32_t>(gw);
+					out.gpu.height = static_cast<uint32_t>(gh);
+					out.gpu.bytes = 0;
+					return true;
+				};
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP12LightLevel, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP12LightLevel), std::move(p12Fill)) == Reg::Registered);
+
+				p.sequence = 302u;
+				pl_frame outP12Lo{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, makeYcbcrFrame(extTex), p, outP12Lo));
+				Assert::AreEqual(1ull, mod.JndHits(), L"Registered P12 must increment JndHits()");
+				Assert::IsTrue(mod.LastJndFallback().empty(), L"P12 hit must clear LastJndFallback()");
+				const std::vector<double> codesP12Lo = downloadCodesF(outP12Lo.planes[0].texture);
+				memo.OnSeal(302u);
+
+				activeP12 = p12HiTex;
+				p.sequence = 303u;
+				pl_frame outP12Hi{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, makeYcbcrFrame(extTex), p, outP12Hi));
+				Assert::AreEqual(2ull, mod.JndHits());
+				const std::vector<double> codesP12Hi = downloadCodesF(outP12Hi.planes[0].texture);
+				memo.OnSeal(303u);
+
+				double diffLo = 0.0, diffHi = 0.0;
+				for (int y = 24; y < H - 24; ++y)
+				{
+					diffLo += std::fabs(codesP12Lo[static_cast<size_t>(y) * W + 127] - 500.0);
+					diffHi += std::fabs(codesP12Hi[static_cast<size_t>(y) * W + 127] - 500.0);
+				}
+				diffLo /= static_cast<double>(H - 48);
+				diffHi /= static_cast<double>(H - 48);
+				Assert::IsTrue(diffLo > 0.4, L"Low visibility V (1.5x thr = 9.0) must smooth across the 8-code step");
+				Assert::IsTrue(diffHi < 0.01, L"High visibility V (0.5x thr = 3.0) must preserve the 8-code step exact");
+
+				mod.Release(gpu);
+				pl_tex_destroy(gpu, &p12LoTex);
+				pl_tex_destroy(gpu, &p12HiTex);
+				pl_tex_destroy(gpu, &extTex);
+			}
+
+			pl_dispatch_destroy(&dispatch);
 		}
 	};
 }

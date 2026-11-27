@@ -9,9 +9,13 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/colour/appearance/AppearanceStage.h>
 #include <VP-V/modules/colour/appearance/Cam16.h>
+#include <VP-V/modules/colour/appearance/Cam16LutCache.h>
 #include <VP-V/modules/colour/appearance/Cam16Uniforms.h>
+#include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
 #include <array>
@@ -1414,6 +1418,480 @@ namespace VideoProcessorTest
 
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
+
+		// W4-6.6 (T2#3) Red-Team GPU verification for Cam16LutCache + shaders/vp_cam16_appearance.glsl:
+		//  1. appearance = false (and strength = 0) allocates 0 GPU LUT textures/VRAM.
+		//  2. Analytic vs 33^3 rgba32f certified tetrahedral 3D LUT sweep across SDR gamma, BT.1886, sRGB, and HDR ST.2084 PQ
+		//     (neutral ramp, dense 6-simplex interior cube, deep shadow 0..0.05, gamut-bisected primaries, veil, toe, partial strength)
+		//     meets <= 0.25 10-bit code neutral and <= 0.75 10-bit code full-cube bounds (p99 <= 0.25), while a same-input
+		//     coarser 17^3 uncertified trilinear negative control violates > 2.0 codes!
+		//  3. Exhaustive key invalidation matrix mutating every axis (screenWhiteNits, referenceWhiteNits, room/veil, strength,
+		//     huntScale, toeKnee, signalPq, outputGamma, transferKind, transferParam, rgbToXyz BT.709->BT.2020, and Release()
+		//     DeviceEpoch) increments Rebuilds() by 1 and matches fresh analytic (stale-cache negative control fails > 10 codes).
+		//  4. BTB/WTW exact C^0 boundary continuity and visible fallback diagnostics when GPU / set_texture is unavailable.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Cam16Tetrahedral3dLutMeetsPrecisionBoundsInvalidatesEveryAxisAndPreservesBtbWtw)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Cam16Tetrahedral3dLutMeetsPrecisionBoundsInvalidatesEveryAxisAndPreservesBtbWtw)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			// 1. Default-OFF (appearance = false) & strength == 0 allocate 0 GPU LUT textures:
+			{
+				DvHostStage hostStage(
+					{
+						[](const std::string& name, std::string& src, std::string& why)
+						{
+							src = LoadBundledShader(name.c_str()); why = "missing"; return !src.empty();
+						},
+						[gpu](const std::string& src) -> const pl_hook* { return pl_mpv_user_shader_parse(gpu, src.data(), src.size()); },
+						[](const pl_hook*& h) { pl_mpv_user_shader_destroy(&h); }
+					},
+					[](const char*, const std::string&) {},
+					[](const char*) {});
+				CustomHookChain::TemplateValues tmpl;
+				tmpl.outputWidth = tmpl.outputHeight = 64;
+				AppearanceStage::Inputs offIn;
+				offIn.on = false;
+				const AppearanceStage::Decision dOff = hostStage.PrepareAppearance(offIn, tmpl, 0, gpu);
+				Assert::IsFalse(dOff.active);
+				Assert::AreEqual(0ull, hostStage.AppearanceLut().Rebuilds(), L"appearance=false must perform 0 LUT builds");
+				Assert::AreEqual(size_t{ 0 }, hostStage.AppearanceLut().VramBytes(), L"appearance=false must allocate 0 VRAM");
+				Assert::IsNull(hostStage.AppearanceLut().Texture());
+
+				AppearanceStage::Inputs zeroStrength = offIn;
+				zeroStrength.on = true;
+				zeroStrength.strength = 0.0;
+				const AppearanceStage::Decision dZero = hostStage.PrepareAppearance(zeroStrength, tmpl, 0, gpu);
+				Assert::IsFalse(dZero.active);
+				Assert::AreEqual(0ull, hostStage.AppearanceLut().Rebuilds(), L"strength=0 must perform 0 LUT builds");
+				Assert::AreEqual(size_t{ 0 }, hostStage.AppearanceLut().VramBytes());
+				hostStage.ReleaseHooks();
+			}
+
+			// Extract the exact verbatim shader code of shaders/vp_cam16_appearance.glsl starting at #define AP_PQ_M1
+			// and dispatch it into pure RGBA32F storage so FP16 PREOUTPUT FBO quantization never masks sub-code LUT error.
+			const std::string fullShaderSrc = LoadBundledShader("vp_cam16_appearance.glsl");
+			const size_t glslStart = fullShaderSrc.find("#define AP_PQ_M1");
+			Assert::IsTrue(glslStart != std::string::npos, L"vp_cam16_appearance.glsl core #define AP_PQ_M1 not found");
+			const std::string coreGlslHeader =
+				"#define HOOKED_texOff(off) texelFetch(ap_in_px, ivec2(gl_GlobalInvocationID.x, 0), 0)\n" +
+				fullShaderSrc.substr(glslStart);
+			const char* const coreGlslBody = R"GLSL(
+ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+if (g.y == 0 && g.x < ap_px_count) {
+    imageStore(ap_out_px, g, hook());
+}
+)GLSL";
+
+			const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE | PL_FMT_CAP_LINEAR));
+			Assert::IsNotNull(fmt32, L"RGBA32F compute/sampleable format required");
+			const float zeroDummy[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			pl_tex_params d3p{};
+			d3p.w = 1; d3p.h = 1; d3p.d = 1; d3p.format = fmt32; d3p.sampleable = true; d3p.initial_data = zeroDummy;
+			pl_tex dummy3d = pl_tex_create(gpu, &d3p);
+			Assert::IsNotNull(dummy3d);
+
+			auto evalShaderFp32 = [&](const AppearanceStage::ParameterList& params, pl_tex lutTex, float useLut,
+				const std::vector<std::array<float, 3>>& pixels) -> std::vector<std::array<float, 3>>
+			{
+				const int count = static_cast<int>(pixels.size());
+				std::vector<float> inRgba(static_cast<size_t>(count) * 4u, 1.0f);
+				for (int i = 0; i < count; ++i)
+				{
+					inRgba[static_cast<size_t>(i) * 4u + 0] = pixels[static_cast<size_t>(i)][0];
+					inRgba[static_cast<size_t>(i) * 4u + 1] = pixels[static_cast<size_t>(i)][1];
+					inRgba[static_cast<size_t>(i) * 4u + 2] = pixels[static_cast<size_t>(i)][2];
+				}
+				pl_tex_params ip{};
+				ip.w = count; ip.h = 1; ip.format = fmt32; ip.sampleable = true; ip.initial_data = inRgba.data();
+				pl_tex inTex = pl_tex_create(gpu, &ip);
+				pl_tex_params op{};
+				op.w = count; op.h = 1; op.format = fmt32; op.storable = true; op.host_readable = true;
+				pl_tex outTex = pl_tex_create(gpu, &op);
+				Assert::IsNotNull(inTex);
+				Assert::IsNotNull(outTex);
+
+				std::vector<float> fvals(params.size());
+				std::vector<pl_shader_var> vars;
+				vars.reserve(params.size() + 2);
+				for (size_t i = 0; i < params.size(); ++i)
+				{
+					fvals[i] = static_cast<float>(params[i].second);
+					vars.push_back({ pl_var_float(params[i].first), &fvals[i], true });
+				}
+				vars.push_back({ pl_var_float("apx_use_lut"), &useLut, true });
+				vars.push_back({ pl_var_int("ap_px_count"), &count, true });
+
+				pl_shader_desc descs[3]{};
+				descs[0].desc.name = "AP_LUT3D";
+				descs[0].desc.type = PL_DESC_SAMPLED_TEX;
+				descs[0].binding.object = lutTex ? lutTex : dummy3d;
+				descs[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+				descs[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				descs[1].desc.name = "ap_in_px";
+				descs[1].desc.type = PL_DESC_SAMPLED_TEX;
+				descs[1].binding.object = inTex;
+				descs[1].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+				descs[1].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				descs[2].desc.name = "ap_out_px";
+				descs[2].desc.type = PL_DESC_STORAGE_IMG;
+				descs[2].desc.access = PL_DESC_ACCESS_WRITEONLY;
+				descs[2].binding.object = outTex;
+
+				pl_custom_shader cs{};
+				cs.description = "W4T2 CAM16 FP32 accuracy probe";
+				cs.header = coreGlslHeader.c_str();
+				cs.body = coreGlslBody;
+				cs.descriptors = descs; cs.num_descriptors = 3;
+				cs.variables = vars.data(); cs.num_variables = static_cast<int>(vars.size());
+				cs.compute = true; cs.compute_group_size[0] = 64; cs.compute_group_size[1] = 1; cs.compute_group_size[2] = 1;
+
+				pl_shader sh = pl_dispatch_begin(dispatch);
+				Assert::IsTrue(pl_shader_custom(sh, &cs));
+				pl_dispatch_compute_params cp{};
+				cp.shader = &sh; cp.dispatch_size[0] = (count + 63) / 64; cp.dispatch_size[1] = 1; cp.dispatch_size[2] = 1;
+				Assert::IsTrue(pl_dispatch_compute(dispatch, &cp));
+
+				std::vector<float> outRgba(inRgba.size(), 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = outTex; dl.ptr = outRgba.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				pl_tex_destroy(gpu, &outTex);
+				pl_tex_destroy(gpu, &inTex);
+
+				std::vector<std::array<float, 3>> res(static_cast<size_t>(count));
+				for (int i = 0; i < count; ++i)
+					res[static_cast<size_t>(i)] = { { outRgba[i * 4 + 0], outRgba[i * 4 + 1], outRgba[i * 4 + 2] } };
+				return res;
+			};
+
+			// Build comprehensive sweep set: 65 neutral ramp points + 32 deep-shadow points [0..0.05] +
+			// 9^3 = 729 interior cube points hitting all 6 tetrahedral barycentric branches + gamut-bisected saturated primaries:
+			std::vector<std::array<float, 3>> neutralSweep;
+			for (int i = 0; i <= 64; ++i)
+			{
+				const float v = static_cast<float>(i) / 64.0f;
+				neutralSweep.push_back({ { v, v, v } });
+			}
+			std::vector<std::array<float, 3>> cubeSweep;
+			for (int i = 0; i <= 31; ++i)
+			{
+				const float s = 0.05f * static_cast<float>(i) / 31.0f;
+				cubeSweep.push_back({ { s, s, s } });
+				cubeSweep.push_back({ { s, 0.5f * s, 0.1f * s } });
+			}
+			const float grid9[9] = { 0.0f, 0.018f, 0.05f, 0.14f, 0.29f, 0.48f, 0.67f, 0.84f, 1.0f };
+			for (float r : grid9)
+				for (float g : grid9)
+					for (float b : grid9)
+						cubeSweep.push_back({ { r, g, b } });
+			// Explicit non-grid points inside one cell exercising all 6 strict dr/dg/db orderings + saturated gamut boundary:
+			const std::array<float, 3> sixOrders[12] = {
+				{ { 0.525f, 0.515f, 0.505f } }, { { 0.525f, 0.505f, 0.515f } }, { { 0.515f, 0.505f, 0.525f } },
+				{ { 0.505f, 0.515f, 0.525f } }, { { 0.505f, 0.525f, 0.515f } }, { { 0.515f, 0.525f, 0.505f } },
+				{ { 1.0f, 0.0f, 0.0f } }, { { 0.0f, 1.0f, 0.0f } }, { { 0.0f, 0.0f, 1.0f } },
+				{ { 0.98f, 0.02f, 0.01f } }, { { 0.02f, 0.96f, 0.03f } }, { { 0.03f, 0.02f, 0.97f } }
+			};
+			for (const auto& p : sixOrders)
+				cubeSweep.push_back(p);
+
+			// 2. Accuracy sweep across SDR pure gamma, SDR BT.1886, SDR sRGB, and HDR ST.2084 PQ:
+			Cam16LutCache::Cache cache;
+			for (int mode = 0; mode < 4; ++mode)
+			{
+				AppearanceStage::Inputs in;
+				in.on = true;
+				in.screenWhiteNits = 48.0;
+				in.sourceSdr = (mode < 3);
+				if (mode == 0)
+				{
+					// SDR gamma 2.2 + bright room flare + shadow toe
+					in.outputGamma = 2.2;
+					in.room.room = RoomLight::Room::Auto;
+					in.room.reflectNitsPerLux = 0.005;
+					in.room.maxBlackNits = 0.5;
+					in.recordAvailable = true; in.record.valid = true; in.record.smoothedLux = 60.0; in.atCut = true;
+					in.toeKnee = 0.25;
+				}
+				else if (mode == 1)
+				{
+					// SDR ITU-R BT.1886 (black offset b = 0.05)
+					in.transferKind = 1;
+					in.transferParam = 0.05;
+					in.room.room = RoomLight::Room::Cinema;
+				}
+				else if (mode == 2)
+				{
+					// SDR IEC 61966-2-1 sRGB + partial strength 0.80
+					in.transferKind = 2;
+					in.strength = 0.80;
+					in.room.room = RoomLight::Room::Living;
+				}
+				else
+				{
+					// HDR ST.2084 PQ + BT.2020 + trim saturation cap
+					in.signalPq = true;
+					in.sdrTargetNits = 203.0;
+					in.screenWhiteNits = 100.0;
+					in.trimApplied = true;
+					in.trimTargetNits = 203.0;
+					in.trimSaturationGain = 1.30;
+					in.room.room = RoomLight::Room::Cinema;
+					Assert::IsTrue(AppearanceStage::RgbToXyz(kBt2020Red, kBt2020Green, kBt2020Blue, DvMath::kD65, in.rgbToXyz));
+				}
+
+				RoomLight::Smoother smoother;
+				const AppearanceStage::Decision dec = AppearanceStage::Decide(in, smoother);
+				Assert::IsTrue(dec.active);
+				const unsigned long long prevRebuilds = cache.Rebuilds();
+				pl_tex lut = cache.Ensure(gpu, dec.parameters);
+				Assert::IsNotNull(lut, L"Cam16LutCache::Ensure failed to build 33^3 rgba32f LUT");
+				Assert::AreEqual(prevRebuilds + 1ull, cache.Rebuilds());
+				Assert::AreEqual(33, lut->params.w);
+				Assert::AreEqual(33, lut->params.h);
+				Assert::AreEqual(33, lut->params.d);
+				Assert::IsTrue(lut->params.format->component_depth[0] >= 32, L"AP_LUT3D must be pure 32-bit FP32 rgba32f");
+				Assert::AreEqual(static_cast<size_t>(33u * 33u * 33u * 16u), cache.VramBytes(),
+					L"steady-state VRAM must be exact 33^3 * 16 B (scratch m_bake freed)");
+				// Steady-state repeat Ensure does NOT rebuild:
+				Assert::IsTrue(cache.Ensure(gpu, dec.parameters) == lut, L"steady-state Ensure must return cached 3D LUT texture");
+				Assert::AreEqual(prevRebuilds + 1ull, cache.Rebuilds(), L"steady-state frame must incur 0 LUT rebuilds");
+
+				const auto refNeutral = evalShaderFp32(dec.parameters, lut, 0.0f, neutralSweep);
+				const auto lutNeutral = evalShaderFp32(dec.parameters, lut, 1.0f, neutralSweep);
+				double maxNeutralCodes = 0.0;
+				for (size_t i = 0; i < neutralSweep.size(); ++i)
+					for (int c = 0; c < 3; ++c)
+						maxNeutralCodes = (std::max)(maxNeutralCodes, std::fabs(static_cast<double>(lutNeutral[i][c]) - refNeutral[i][c]) * 1023.0);
+				Assert::IsTrue(maxNeutralCodes <= 0.25,
+					(L"mode " + std::to_wstring(mode) + L" neutral max error exceeded 0.25 10-bit code: " + std::to_wstring(maxNeutralCodes)).c_str());
+
+				const auto refCube = evalShaderFp32(dec.parameters, lut, 0.0f, cubeSweep);
+				const auto lutCube = evalShaderFp32(dec.parameters, lut, 1.0f, cubeSweep);
+				std::vector<double> errs;
+				errs.reserve(cubeSweep.size());
+				double maxCubeCodes = 0.0;
+				for (size_t i = 0; i < cubeSweep.size(); ++i)
+				{
+					double pxErr = 0.0;
+					for (int c = 0; c < 3; ++c)
+						pxErr = (std::max)(pxErr, std::fabs(static_cast<double>(lutCube[i][c]) - refCube[i][c]) * 1023.0);
+					errs.push_back(pxErr);
+					maxCubeCodes = (std::max)(maxCubeCodes, pxErr);
+				}
+				std::sort(errs.begin(), errs.end());
+				const double p99Codes = errs[static_cast<size_t>(0.99 * static_cast<double>(errs.size() - 1))];
+				Assert::IsTrue(maxCubeCodes <= 0.75,
+					(L"mode " + std::to_wstring(mode) + L" full-cube max error exceeded 0.75 10-bit code: " + std::to_wstring(maxCubeCodes)).c_str());
+				Assert::IsTrue(p99Codes <= 0.25,
+					(L"mode " + std::to_wstring(mode) + L" p99 error exceeded 0.25 10-bit code: " + std::to_wstring(p99Codes)).c_str());
+
+				// Mandatory same-input negative control on HDR PQ (mode == 3): uncertified coarser 17^3 trilinear LUT
+				// evaluated on the EXACT same cubeSweep violates the 0.75-code precision bound (> 2.0 codes)!
+				if (mode == 3)
+				{
+					const int kCoarse = 17;
+					std::vector<std::array<float, 3>> knots;
+					knots.reserve(kCoarse * kCoarse * kCoarse);
+					for (int z = 0; z < kCoarse; ++z)
+						for (int y = 0; y < kCoarse; ++y)
+							for (int x = 0; x < kCoarse; ++x)
+								knots.push_back({ { x / 16.0f, y / 16.0f, z / 16.0f } });
+					const auto bakedKnots = evalShaderFp32(dec.parameters, nullptr, 0.0f, knots);
+					auto trilinAt = [&](const std::array<float, 3>& p) -> std::array<double, 3>
+					{
+						const double sx = p[0] * 16.0, sy = p[1] * 16.0, sz = p[2] * 16.0;
+						const int x0 = (std::min)(15, (std::max)(0, static_cast<int>(std::floor(sx))));
+						const int y0 = (std::min)(15, (std::max)(0, static_cast<int>(std::floor(sy))));
+						const int z0 = (std::min)(15, (std::max)(0, static_cast<int>(std::floor(sz))));
+						const double fx = sx - x0, fy = sy - y0, fz = sz - z0;
+						auto at = [&](int xi, int yi, int zi, int ch) -> double
+						{
+							return bakedKnots[(static_cast<size_t>(zi) * kCoarse + yi) * kCoarse + xi][ch];
+						};
+						std::array<double, 3> out{};
+						for (int c = 0; c < 3; ++c)
+						{
+							const double c00 = at(x0, y0, z0, c) * (1.0 - fx) + at(x0 + 1, y0, z0, c) * fx;
+							const double c10 = at(x0, y0 + 1, z0, c) * (1.0 - fx) + at(x0 + 1, y0 + 1, z0, c) * fx;
+							const double c01 = at(x0, y0, z0 + 1, c) * (1.0 - fx) + at(x0 + 1, y0, z0 + 1, c) * fx;
+							const double c11 = at(x0, y0 + 1, z0 + 1, c) * (1.0 - fx) + at(x0 + 1, y0 + 1, z0 + 1, c) * fx;
+							out[c] = (c00 * (1.0 - fy) + c10 * fy) * (1.0 - fz) + (c01 * (1.0 - fy) + c11 * fy) * fz;
+						}
+						return out;
+					};
+					double worstTrilinearCodes = 0.0;
+					for (size_t i = 0; i < cubeSweep.size(); ++i)
+					{
+						const auto approx = trilinAt(cubeSweep[i]);
+						for (int c = 0; c < 3; ++c)
+							worstTrilinearCodes = (std::max)(worstTrilinearCodes, std::fabs(approx[c] - refCube[i][c]) * 1023.0);
+					}
+					Assert::IsTrue(worstTrilinearCodes > 2.0,
+						(L"Negative control: uncertified 17^3 trilinear LUT on PQ must violate > 2.0 codes (got " +
+							std::to_wstring(worstTrilinearCodes) + L")").c_str());
+				}
+			}
+
+			// 3. Exhaustive Key Invalidation Matrix + Stale-Cache Negative Control:
+			{
+				const std::vector<std::array<float, 3>> probePx = {
+					{ { 0.15f, 0.15f, 0.15f } }, { { 0.65f, 0.35f, 0.20f } }, { { 0.25f, 0.70f, 0.85f } }, { { 0.90f, 0.90f, 0.90f } }
+				};
+				AppearanceStage::Inputs curIn;
+				curIn.on = true;
+				curIn.sourceSdr = false;
+				curIn.sdrTargetNits = 100.0;
+				curIn.screenWhiteNits = 48.0;
+				curIn.strength = 1.0;
+				curIn.outputGamma = 2.4;
+				RoomLight::Smoother smBase;
+				const AppearanceStage::Decision decBase = AppearanceStage::Decide(curIn, smBase);
+				pl_tex baseLut = cache.Ensure(gpu, decBase.parameters);
+				Assert::IsNotNull(baseLut);
+
+				// Snapshot stale copy of baseLut before mutations to prove a stale cache violates accuracy:
+				pl_tex_params stp{};
+				stp.w = 33; stp.h = 33; stp.d = 33; stp.format = fmt32; stp.sampleable = true; stp.blit_dst = true;
+				pl_tex staleLutCopy = pl_tex_create(gpu, &stp);
+				Assert::IsNotNull(staleLutCopy);
+				pl_tex_blit_params sbp{}; sbp.src = baseLut; sbp.dst = staleLutCopy;
+				pl_tex_blit(gpu, &sbp);
+
+				auto checkAxisMutation = [&](const wchar_t* axisName, auto mutateFn, bool expectLargeStaleError)
+				{
+					mutateFn(curIn);
+					RoomLight::Smoother sm;
+					const AppearanceStage::Decision d = AppearanceStage::Decide(curIn, sm);
+					Assert::IsTrue(d.active);
+					if (expectLargeStaleError)
+					{
+						const auto freshRef = evalShaderFp32(d.parameters, nullptr, 0.0f, probePx);
+						const auto staleOut = evalShaderFp32(d.parameters, staleLutCopy, 1.0f, probePx);
+						double staleErrCodes = 0.0;
+						for (size_t i = 0; i < probePx.size(); ++i)
+							for (int c = 0; c < 3; ++c)
+								staleErrCodes = (std::max)(staleErrCodes, std::fabs(static_cast<double>(staleOut[i][c]) - freshRef[i][c]) * 1023.0);
+						Assert::IsTrue(staleErrCodes > 5.0,
+							(std::wstring(L"Stale-cache negative control must fail > 5 codes on ") + axisName).c_str());
+					}
+					const unsigned long long before = cache.Rebuilds();
+					pl_tex rebuilt = cache.Ensure(gpu, d.parameters);
+					Assert::IsNotNull(rebuilt);
+					Assert::AreEqual(before + 1ull, cache.Rebuilds(),
+						(std::wstring(L"Mutating ") + axisName + L" must increment Rebuilds() by 1").c_str());
+					const auto ref = evalShaderFp32(d.parameters, rebuilt, 0.0f, probePx);
+					const auto got = evalShaderFp32(d.parameters, rebuilt, 1.0f, probePx);
+					for (size_t i = 0; i < probePx.size(); ++i)
+						for (int c = 0; c < 3; ++c)
+							Assert::IsTrue(std::fabs(static_cast<double>(got[i][c]) - ref[i][c]) * 1023.0 <= 0.75,
+								(std::wstring(L"Rebuilt LUT mismatch after mutating ") + axisName).c_str());
+				};
+
+				checkAxisMutation(L"screenWhiteNits", [](AppearanceStage::Inputs& x) { x.screenWhiteNits = 180.0; }, true);
+				checkAxisMutation(L"referenceWhiteNits", [](AppearanceStage::Inputs& x) { x.sdrTargetNits = 203.0; }, true);
+				checkAxisMutation(L"room surround/veil", [](AppearanceStage::Inputs& x) {
+					x.room.room = RoomLight::Room::Auto; x.room.reflectNitsPerLux = 0.01; x.room.maxBlackNits = 0.8;
+					x.recordAvailable = true; x.record.valid = true; x.record.smoothedLux = 80.0; x.atCut = true;
+				}, false);
+				checkAxisMutation(L"strength", [](AppearanceStage::Inputs& x) { x.strength = 0.65; }, false);
+				checkAxisMutation(L"huntScale", [](AppearanceStage::Inputs& x) {
+					x.trimApplied = true; x.trimTargetNits = 203.0; x.trimSaturationGain = 1.60;
+				}, true);
+				checkAxisMutation(L"toeKnee", [](AppearanceStage::Inputs& x) { x.toeKnee = 0.30; }, false);
+				checkAxisMutation(L"outputGamma", [](AppearanceStage::Inputs& x) { x.outputGamma = 2.2; }, true);
+				checkAxisMutation(L"transferKind+Param (BT.1886)", [](AppearanceStage::Inputs& x) { x.transferKind = 1; x.transferParam = 0.04; }, true);
+				checkAxisMutation(L"transferKind (sRGB)", [](AppearanceStage::Inputs& x) { x.transferKind = 2; x.transferParam = 0.0; }, true);
+				checkAxisMutation(L"signalPq", [](AppearanceStage::Inputs& x) { x.signalPq = true; x.toeKnee = 0.0; x.strength = 1.0; x.room.room = RoomLight::Room::Cinema; }, true);
+				checkAxisMutation(L"rgbToXyz (BT.709->BT.2020)", [](AppearanceStage::Inputs& x) {
+					Assert::IsTrue(AppearanceStage::RgbToXyz(kBt2020Red, kBt2020Green, kBt2020Blue, DvMath::kD65, x.rgbToXyz));
+				}, true);
+
+				// DeviceEpoch invalidation via Release():
+				const uint64_t epochBefore = cache.DeviceEpoch();
+				const unsigned long long rebuildsBeforeRelease = cache.Rebuilds();
+				cache.Release();
+				Assert::AreEqual(epochBefore + uint64_t{ 1 }, cache.DeviceEpoch(), L"Release() must bump DeviceEpoch()");
+				Assert::AreEqual(size_t{ 0 }, cache.VramBytes(), L"Release() must free all VRAM");
+				RoomLight::Smoother smAfter;
+				const AppearanceStage::Decision decAfter = AppearanceStage::Decide(curIn, smAfter);
+				Assert::IsNotNull(cache.Ensure(gpu, decAfter.parameters));
+				Assert::AreEqual(rebuildsBeforeRelease + 1ull, cache.Rebuilds(), L"Ensure after Release() must rebuild");
+
+				pl_tex_destroy(gpu, &staleLutCopy);
+			}
+
+			// 4. BTB / WTW Exact C^0 Continuity + Hook Bind / Fallback Visibility:
+			{
+				AppearanceStage::Inputs in;
+				in.on = true;
+				in.sourceSdr = true;
+				in.screenWhiteNits = 48.0;
+				RoomLight::Smoother sm;
+				const AppearanceStage::Decision dec = AppearanceStage::Decide(in, sm);
+				pl_tex lut = cache.Ensure(gpu, dec.parameters);
+				Assert::IsNotNull(lut);
+
+				const std::vector<std::array<float, 3>> extPx = {
+					{ { -0.08f, -0.04f, -0.01f } },   // [0] wholly BTB -> exact identity
+					{ { 0.0f, 0.0f, 0.0f } },         // [1] exact black face
+					{ { 0.9999f, 0.50f, 0.25f } },    // [2] inside x=1 face
+					{ { 1.0000f, 0.50f, 0.25f } },    // [3] on x=1 face
+					{ { 1.0001f, 0.50f, 0.25f } },    // [4] WTW just outside x=1 face
+					{ { 1.1500f, 0.50f, 0.25f } },    // [5] WTW +0.15 excess on x=1 face
+					{ { 1.0000f, 1.0000f, 1.0000f } },// [6] (1,1,1) white corner
+					{ { 1.0001f, 1.0001f, 1.0001f } },// [7] WTW just past white corner
+					{ { 1.2000f, 1.2000f, 1.2000f } } // [8] WTW +0.20 excess past white corner
+				};
+				const auto refExt = evalShaderFp32(dec.parameters, lut, 0.0f, extPx);
+				const auto lutExt = evalShaderFp32(dec.parameters, lut, 1.0f, extPx);
+				for (size_t i = 0; i < extPx.size(); ++i)
+					for (int c = 0; c < 3; ++c)
+						Assert::AreEqual(static_cast<double>(refExt[i][c]), static_cast<double>(lutExt[i][c]), 3e-4,
+							(L"BTB/WTW LUT vs analytic mismatch at pixel " + std::to_wstring(i)).c_str());
+
+				// Wholly BTB identity:
+				for (int c = 0; c < 3; ++c)
+					Assert::AreEqual(extPx[0][c], lutExt[0][c], 0.0f, L"wholly BTB pixel must pass bit-identical");
+				// C^0 continuity across x=1 face and (1,1,1) corner + exact excess carry:
+				Assert::IsTrue(std::fabs(lutExt[4][0] - lutExt[3][0]) <= 2e-4f && std::fabs(lutExt[3][0] - lutExt[2][0]) <= 3e-4f,
+					L"WTW x=1 face must be C^0 continuous");
+				Assert::AreEqual(0.15, static_cast<double>(lutExt[5][0]) - static_cast<double>(lutExt[3][0]), 1e-5,
+					L"WTW +0.15 excess must carry linearly without clipping");
+				Assert::IsTrue(std::fabs(lutExt[7][0] - lutExt[6][0]) <= 2e-4f, L"WTW (1,1,1) corner must be C^0 continuous");
+				Assert::AreEqual(0.20, static_cast<double>(lutExt[8][0]) - static_cast<double>(lutExt[6][0]), 1e-5);
+
+				// Visible fallback counters on invalid inputs & BindToHook:
+				Cam16LutCache::Cache fbCache;
+				Assert::IsNull(fbCache.Ensure(nullptr, dec.parameters));
+				Assert::AreEqual(1ull, fbCache.LutFallbackCount());
+				Assert::IsTrue(fbCache.LastFallbackReason().find("no GPU device") != std::string::npos);
+
+				AppearanceHook apHook(fixture);
+				const bool bound = cache.BindToHook(apHook.hook, lut);
+				Assert::AreEqual(Cam16LutCache::SetTextureSupported(), bound);
+				if (!bound)
+				{
+					Assert::IsTrue(cache.LutFallbackCount() >= 1ull);
+					Assert::IsTrue(cache.LastFallbackReason().find("PL_VP_MPV_USER_SHADER_SET_TEXTURE") != std::string::npos);
+				}
+				else
+				{
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+					pl_mpv_user_shader_set_texture(apHook.hook, "AP_LUT3D", nullptr);
+#endif
+				}
+			}
+
+			cache.Release();
+			pl_tex_destroy(gpu, &dummy3d);
+			pl_dispatch_destroy(&dispatch);
 		}
 	};
 }

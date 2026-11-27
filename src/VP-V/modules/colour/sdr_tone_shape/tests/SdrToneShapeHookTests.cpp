@@ -4,13 +4,17 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -840,11 +844,10 @@ namespace VideoProcessorTest
 		}
 
 
-		// GEM-015 (AMEND): the recovery blur reuses the centre tap (`(i == 0 && j == 0) ? L : to_linear(fetch)`) and keeps the SUM
-		// ORDER (the centre stays the fifth addend; Gemini's `vec3 blur = L` seed moved it to the first and changed the low bits).
-		// The output must be bit-identical to the pre-change shader that re-fetches the centre (tests/fixtures: the fixture copy,
-		// an opus-reviewed WAIVER), on a textured float field with plenty of values over the knee, for several recovery strengths.
-		// The recovery path must actually run (recovery on differs from recovery off), or the identity would be vacuous.
+		// GEM-015 (AMEND) + WAIVER-W4-6.7-SDR-TONESHAPE: W4-6.7 replaced the strided 5x5 per-channel box with a stride-1 3x3
+		// binomial Gaussian ([1,2,1]x[1,2,1]/16) + Rec.709 luminance-proportional recovery (`4.0 * L + 2.0 * s1 + s2`).
+		// Verify that reusing the centre tap `4.0 * L` in bundled SDR tone shape.glsl stays 100% bit-identical to a 9-fetch
+		// reference shader (`4.0 * to_linear(HOOKED_texOff(vec2(0.0, 0.0)).rgb)`) across all 9 (headroom, recovery) pairs!
 		TEST_METHOD(SdrToneShapeRecoveryIsBitIdenticalToTheRefetch)
 		{
 			TargetLutGpuFixture fixture;
@@ -852,7 +855,13 @@ namespace VideoProcessorTest
 			std::string cleanLog;
 			fixture.CaptureLog(&cleanLog);
 			ShaderHook current(fixture, "SDR tone shape.glsl", "sdr_tone_shape");
-			ShaderHook refetch(fixture, "pre-GEM-015 SDR tone shape.glsl", "sdr_tone_shape");
+			std::string refetchSrc = LoadBundledShader("SDR tone shape.glsl");
+			const size_t reuseAt = refetchSrc.find("4.0 * L + 2.0 * s1 + s2");
+			Assert::IsTrue(reuseAt != std::string::npos, L"expected 3x3 binomial centre-tap reuse in SDR tone shape.glsl");
+			refetchSrc.replace(reuseAt, std::strlen("4.0 * L"), "4.0 * to_linear(HOOKED_texOff(vec2(0.0, 0.0)).rgb)");
+			const pl_hook* refetchHook = pl_mpv_user_shader_parse(fixture.Gpu(), refetchSrc.data(), refetchSrc.size());
+			Assert::IsNotNull(refetchHook, L"failed to parse 9-tap centre-refetch reference shader");
+			struct HookGuard { const pl_hook* h; ~HookGuard() { if (h) pl_mpv_user_shader_destroy(&h); } } refetchGuard{ refetchHook };
 			const int width = 64, height = 64;
 			const std::vector<float> source = TexturedField(width, height, 7777u, 0.2f, 1.1f);   // a non-flat 3x3 everywhere, most values over the knee
 			size_t compared = 0;
@@ -860,9 +869,9 @@ namespace VideoProcessorTest
 				for (const double recovery : { 0.5, 1.0, 2.0 })
 				{
 					SetToneShape(current.hook, headroom, 0.5, 0.7, 2.2, recovery);
-					SetToneShape(refetch.hook, headroom, 0.5, 0.7, 2.2, recovery);
+					SetToneShape(refetchHook, headroom, 0.5, 0.7, 2.2, recovery);
 					const std::vector<float> a = RenderFloatField(fixture, current.hook, width, height, source);
-					const std::vector<float> b = RenderFloatField(fixture, refetch.hook, width, height, source);
+					const std::vector<float> b = RenderFloatField(fixture, refetchHook, width, height, source);
 					Assert::AreEqual(b.size(), a.size());
 					for (size_t i = 0; i < a.size(); ++i)
 					{
@@ -992,6 +1001,222 @@ namespace VideoProcessorTest
 
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
+
+		// W4-6.7 (T2#4) Red-Team GPU verification for SDR tone shape.glsl + SdrToneShape::GrainGate:
+		//  1. Saturated warm highlight (R=0.95, G=0.72, B=0.35 over warm surround) preserves exact R:G:B chromaticity
+		//     ratios (< 1e-5 drift vs recovery == 0 in FP32 GPU execution) while recovering luminance contrast, whereas
+		//     the same-input naive per-channel shader (pre-GEM-015 SDR tone shape.glsl) shifts R/G > 0.10 and R/B > 0.50!
+		//  2. P10g SdrToneShape::GrainGate scales across bit depths (8/10/12-bit) and suppresses highlight grain
+		//     amplification on noisy skies (var_gated / var_off <= 1.05 vs clean grain_gate=1.0 boosting > 1.35x).
+		//  3. recovery == 0 matches SdrToneShape::Map bit/FP32-exactly even on high-detail textures, leaving BTB (< 0)
+		//     untouched and WTW (> 1 - headroom) C^1 tangent monotonic.
+		BEGIN_TEST_METHOD_ATTRIBUTE(W4T2SdrToneShapePreservesHighlightHueGatesGrainAndMatchesReference)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(W4T2SdrToneShapePreservesHighlightHueGatesGrainAndMatchesReference)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmt32);
+
+			// Helper dispatching the exact verbatim GLSL body of any SDR tone shape shader in pure RGBA32F (bypassing fp16 FBO rounding):
+			auto evalToneShaderFp32 = [&](const std::string& rawSrc, bool hasGrainGate,
+				int w, int h, const std::vector<float>& inRgba,
+				float headroom, float kneeStart, float strength, float eotf, float recovery, float grainGate) -> std::vector<float>
+			{
+				const size_t fnStart = rawSrc.find("vec3 to_linear");
+				Assert::IsTrue(fnStart != std::string::npos);
+				const std::string header =
+					"#define HOOKED_texOff(off) texelFetch(ts_src, clamp(ivec2(gl_GlobalInvocationID.xy) + ivec2(round(vec2(off))), ivec2(0), imageSize(ts_dst) - ivec2(1)), 0)\n" +
+					rawSrc.substr(fnStart);
+				const char* const body = R"GLSL(
+ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(ts_dst);
+if (g.x < sz.x && g.y < sz.y) {
+    imageStore(ts_dst, g, hook());
+}
+)GLSL";
+				pl_tex_params sp{}; sp.w = w; sp.h = h; sp.format = fmt32; sp.sampleable = true; sp.initial_data = inRgba.data();
+				pl_tex srcTex = pl_tex_create(gpu, &sp);
+				pl_tex_params dp{}; dp.w = w; dp.h = h; dp.format = fmt32; dp.storable = true; dp.host_readable = true;
+				pl_tex dstTex = pl_tex_create(gpu, &dp);
+				Assert::IsNotNull(srcTex);
+				Assert::IsNotNull(dstTex);
+
+				pl_shader_var vars[6] = {
+					{ pl_var_float("headroom"), &headroom, true },
+					{ pl_var_float("knee_start"), &kneeStart, true },
+					{ pl_var_float("strength"), &strength, true },
+					{ pl_var_float("eotf"), &eotf, true },
+					{ pl_var_float("recovery"), &recovery, true },
+					{ pl_var_float("grain_gate"), &grainGate, true }
+				};
+				pl_shader_desc descs[2]{};
+				descs[0].desc.name = "ts_src"; descs[0].desc.type = PL_DESC_SAMPLED_TEX;
+				descs[0].binding.object = srcTex; descs[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP; descs[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				descs[1].desc.name = "ts_dst"; descs[1].desc.type = PL_DESC_STORAGE_IMG; descs[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
+				descs[1].binding.object = dstTex;
+
+				pl_custom_shader cs{};
+				cs.description = "W4T2 SDR tone shape FP32 probe";
+				cs.header = header.c_str();
+				cs.body = body;
+				cs.descriptors = descs; cs.num_descriptors = 2;
+				cs.variables = vars; cs.num_variables = hasGrainGate ? 6 : 5;
+				cs.compute = true; cs.compute_group_size[0] = 16; cs.compute_group_size[1] = 16; cs.compute_group_size[2] = 1;
+
+				pl_shader sh = pl_dispatch_begin(dispatch);
+				Assert::IsTrue(pl_shader_custom(sh, &cs));
+				pl_dispatch_compute_params cp{};
+				cp.shader = &sh; cp.dispatch_size[0] = (w + 15) / 16; cp.dispatch_size[1] = (h + 15) / 16; cp.dispatch_size[2] = 1;
+				Assert::IsTrue(pl_dispatch_compute(dispatch, &cp));
+
+				std::vector<float> out(inRgba.size(), 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = dstTex; dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				pl_tex_destroy(gpu, &dstTex);
+				pl_tex_destroy(gpu, &srcTex);
+				return out;
+			};
+
+			const std::string curSrc = LoadBundledShader("SDR tone shape.glsl");
+			const std::string naiveSrc = LoadToneShapeFixture("pre-GEM-015 SDR tone shape.glsl");
+
+			// 1. Saturated warm sunset highlight hue preservation (< 1e-5 R:G:B ratio drift vs > 0.10 naive per-channel drift):
+			{
+				const int W = 16, H = 16;
+				std::vector<float> warm(static_cast<size_t>(W) * H * 4u, 1.0f);
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; ++x)
+					{
+						const size_t idx = (static_cast<size_t>(y) * W + x) * 4u;
+						const bool peak = (x == 8 && y == 8);
+						warm[idx + 0] = peak ? 0.95f : 0.82f;
+						warm[idx + 1] = peak ? 0.72f : 0.62f;
+						warm[idx + 2] = peak ? 0.35f : 0.30f;
+						warm[idx + 3] = 1.0f;
+					}
+				}
+				const std::vector<float> outNoRec = evalToneShaderFp32(curSrc, true, W, H, warm, 0.0f, 0.5f, 1.0f, 2.2f, 0.0f, 1.0f);
+				const std::vector<float> outW4Rec = evalToneShaderFp32(curSrc, true, W, H, warm, 0.0f, 0.5f, 1.0f, 2.2f, 1.5f, 1.0f);
+				const std::vector<float> outNaive = evalToneShaderFp32(naiveSrc, false, W, H, warm, 0.0f, 0.5f, 1.0f, 2.2f, 1.5f, 1.0f);
+
+				const size_t cIdx = (8u * static_cast<size_t>(W) + 8u) * 4u;
+				const size_t bgIdx = (2u * static_cast<size_t>(W) + 2u) * 4u;
+				auto lin = [](float v) { return std::pow(static_cast<double>(v), 2.2); };
+				const double baseRg = lin(outNoRec[cIdx + 0]) / lin(outNoRec[cIdx + 1]);
+				const double baseRb = lin(outNoRec[cIdx + 0]) / lin(outNoRec[cIdx + 2]);
+				const double w4Rg = lin(outW4Rec[cIdx + 0]) / lin(outW4Rec[cIdx + 1]);
+				const double w4Rb = lin(outW4Rec[cIdx + 0]) / lin(outW4Rec[cIdx + 2]);
+				const double naiveRg = lin(outNaive[cIdx + 0]) / lin(outNaive[cIdx + 1]);
+				const double naiveRb = lin(outNaive[cIdx + 0]) / lin(outNaive[cIdx + 2]);
+
+				// Mandatory same-input negative control: naive per-channel recovery severely shifts R/G and R/B ratios!
+				Assert::IsTrue(std::fabs(naiveRg - baseRg) > 0.10 && std::fabs(naiveRb - baseRb) > 0.50,
+					(L"Negative control: naive per-channel recovery must shift warm highlight hue (dRG=" +
+						std::to_wstring(std::fabs(naiveRg - baseRg)) + L")").c_str());
+
+				// W4-6.7 luminance-proportional recovery preserves exact R:G:B ratios (< 1e-5) in both linear and encoded domains:
+				Assert::IsTrue(std::fabs(w4Rg - baseRg) < 1e-5 && std::fabs(w4Rb - baseRb) < 1e-5,
+					(L"W4-6.7 must preserve linear R:G:B ratio within < 1e-5 (dRG=" + std::to_wstring(std::fabs(w4Rg - baseRg)) +
+						L", dRB=" + std::to_wstring(std::fabs(w4Rb - baseRb)) + L")").c_str());
+				const double encBaseRg = static_cast<double>(outNoRec[cIdx + 0]) / outNoRec[cIdx + 1];
+				const double encW4Rg = static_cast<double>(outW4Rec[cIdx + 0]) / outW4Rec[cIdx + 1];
+				Assert::IsTrue(std::fabs(encW4Rg - encBaseRg) < 1e-5, L"encoded R/G ratio must also stay within < 1e-5");
+
+				// Non-vacuity: luminance contrast at peak (8, 8) vs surround (2, 2) genuinely increased under recovery:
+				auto luma = [&](const std::vector<float>& b, size_t i) {
+					return 0.2126 * lin(b[i + 0]) + 0.7152 * lin(b[i + 1]) + 0.0722 * lin(b[i + 2]);
+				};
+				Assert::IsTrue((luma(outW4Rec, cIdx) - luma(outW4Rec, bgIdx)) > 1.25 * (luma(outNoRec, cIdx) - luma(outNoRec, bgIdx)),
+					L"luminance-proportional recovery must genuinely boost highlight luminance contrast");
+			}
+
+			// 2. P10g SdrToneShape::GrainGate physics + GPU highlight grain suppression on ShaderHook:
+			{
+				Assert::AreEqual(1.0, SdrToneShape::GrainGate(0.0, 10), 0.0);
+				Assert::AreEqual(1.0, SdrToneShape::GrainGate(-2.0, 10), 0.0);
+				Assert::AreEqual(1.0, SdrToneShape::GrainGate(std::numeric_limits<double>::quiet_NaN(), 10), 0.0);
+				Assert::AreEqual(1.0, SdrToneShape::GrainGate(0.5, 10), 1e-12);
+				Assert::AreEqual(0.0, SdrToneShape::GrainGate(2.5, 10), 1e-12);
+				Assert::AreEqual(0.0, SdrToneShape::GrainGate(6.0, 10), 0.0);
+				// Bit-depth scaling 2^(depth - 10): midpoint 1.5 @ 10-bit == 6.0 @ 12-bit == 0.375 @ 8-bit -> exact 0.5:
+				Assert::AreEqual(0.5, SdrToneShape::GrainGate(1.5, 10), 1e-12);
+				Assert::AreEqual(0.5, SdrToneShape::GrainGate(6.0, 12), 1e-12);
+				Assert::AreEqual(0.5, SdrToneShape::GrainGate(0.375, 8), 1e-12);
+
+				std::string cleanLog;
+				fixture.CaptureLog(&cleanLog);
+				ShaderHook hook(fixture, "SDR tone shape.glsl", "sdr_tone_shape");
+				const int W = 32, H = 32;
+				const std::vector<float> grainySky = TexturedField(W, H, 424242u, 0.80f, 0.92f);
+
+				SetToneShape(hook.hook, 0.0, 0.5, 1.0, 2.2, 0.0);
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook.hook, "grain_gate", 1.0));
+				const std::vector<float> plain = RenderFloatField(fixture, hook.hook, W, H, grainySky);
+
+				SetToneShape(hook.hook, 0.0, 0.5, 1.0, 2.2, 2.0);
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook.hook, "grain_gate", SdrToneShape::GrainGate(0.0, 10)));
+				const std::vector<float> cleanUngated = RenderFloatField(fixture, hook.hook, W, H, grainySky);
+
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook.hook, "grain_gate", SdrToneShape::GrainGate(2.4, 10)));
+				const std::vector<float> heavyGated = RenderFloatField(fixture, hook.hook, W, H, grainySky);
+
+				auto lumaVar = [&](const std::vector<float>& img) -> double
+				{
+					std::vector<double> ys;
+					double mean = 0.0;
+					for (int y = 2; y < H - 2; ++y)
+						for (int x = 2; x < W - 2; ++x)
+						{
+							const size_t i = (static_cast<size_t>(y) * W + x) * 4u;
+							const double yl = 0.2126 * img[i] + 0.7152 * img[i + 1] + 0.0722 * img[i + 2];
+							ys.push_back(yl);
+							mean += yl;
+						}
+					mean /= static_cast<double>(ys.size());
+					double v = 0.0;
+					for (double yl : ys) v += (yl - mean) * (yl - mean);
+					return v / static_cast<double>(ys.size());
+				};
+				const double vPlain = lumaVar(plain);
+				const double vClean = lumaVar(cleanUngated);
+				const double vGated = lumaVar(heavyGated);
+				Assert::IsTrue(vClean / vPlain > 1.35, L"Negative control: clean grain_gate=1.0 boosts highlight texture variance > 1.35x");
+				Assert::IsTrue(vGated / vPlain <= 1.05,
+					(L"W4-6.7 heavy-grain P10g gate must cap grain amplification <= 1.05x (got " + std::to_wstring(vGated / vPlain) + L")").c_str());
+
+				fixture.CaptureLog(nullptr);
+				AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+			}
+
+			// 3. recovery == 0 matches SdrToneShape::Map to FP32 precision, BTB untouched, WTW C^1 tangent monotonic:
+			{
+				const float testVals[10] = { -0.08f, -0.02f, 0.0f, 0.35f, 0.75f, 0.90f, 0.999f, 1.000f, 1.001f, 1.25f };
+				std::vector<float> strip(10u * 4u, 1.0f);
+				for (int i = 0; i < 10; ++i)
+					strip[i * 4 + 0] = strip[i * 4 + 1] = strip[i * 4 + 2] = testVals[i];
+				const std::vector<float> got = evalToneShaderFp32(curSrc, true, 10, 1, strip, 0.10f, 0.65f, 0.85f, 2.2f, 0.0f, 1.0f);
+				for (int i = 0; i < 10; ++i)
+				{
+					const double expected = SdrToneShape::Map(static_cast<double>(testVals[i]), 2.2, 0.10, 0.65, 0.85);
+					Assert::AreEqual(expected, static_cast<double>(got[i * 4]), 2e-6,
+						(L"recovery==0 must match SdrToneShape::Map at index " + std::to_wstring(i)).c_str());
+				}
+				Assert::IsTrue(got[0] < 0.0f && got[1] < 0.0f, L"BTB must stay negative");
+				Assert::IsTrue(got[9 * 4] > got[8 * 4] && got[8 * 4] > got[7 * 4] && got[7 * 4] > got[6 * 4],
+					L"WTW C^1 tangent must stay strictly monotonic across 1.0");
+			}
+
+			pl_dispatch_destroy(&dispatch);
 		}
 
 	};

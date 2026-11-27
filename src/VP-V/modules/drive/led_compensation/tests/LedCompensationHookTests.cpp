@@ -4,6 +4,7 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/modules/drive/led_compensation/LedController.h>
 
 namespace VideoProcessorTest
 {
@@ -2618,6 +2619,122 @@ namespace VideoProcessorTest
 					(L"GPU negative control: wtw_passthrough=0 vs 1 did not separate at extended_ceiling for gain=" +
 						std::to_wstring(g)).c_str());
 			}
+		}
+
+		// W4-6.9 (T2#6) GPU hook verification: P7 pan-damped CompensateController prevents LED/compensation-gain
+		// pumping through the live LED compensation.glsl PREOUTPUT hook (vs panValid=false negative control),
+		// while bright-cut jump immediately updates LED + software compensation without highlight clipping.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LedPanDampingPreservesCompensatedPictureStabilityOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LedPanDampingPreservesCompensatedPictureStabilityOnGpu)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			std::string cleanLog;
+			fixture.CaptureLog(&cleanLog);
+
+			CustomHookChain::Chain chain(SigmaLoader(fixture));
+			ConfiguredShaderRule rule;
+			rule.name = "led_compensation";
+			rule.filename = "LED compensation.glsl";
+			chain.Configure({ rule });
+			CustomHookChain::TemplateValues values;
+			values.outputWidth = values.outputHeight = 2;
+			chain.Ensure(values);
+			std::vector<const pl_hook*> hooks;
+			chain.Collect(false, hooks);
+			Assert::AreEqual(size_t{ 1 }, hooks.size());
+			const pl_hook* hook = hooks[0];
+			OutputEncodingRepair::Hook repair;
+
+			LedDrive::LedDriveConfig cfg;
+			cfg.enabled = true;
+			cfg.mode = LedDrive::Mode::Compensate;
+			cfg.ledFloor = 64;
+			cfg.ledFloorReactive = 64;
+			cfg.ledCeiling = 255;
+			cfg.rateUp = 80.0;
+			cfg.rateDown = 80.0;
+			cfg.deadband = 0.0;
+			cfg.cutJump = true;
+			LedDrive::ParseCurve("0:64, 20:64, 50:140, 80:220, 120:255, 255:255", cfg.curve);
+			const LedDrive::FluxModel flux;
+
+			LedDrive::CompensateController naiveCtrl(cfg, flux), dampedCtrl(cfg, flux);
+			naiveCtrl.Reset(64);
+			dampedCtrl.Reset(64);
+
+			auto makeFrame = [](double apl, double hi, bool panValid, float panPx, bool cut = false)
+			{
+				LedDrive::FrameStats s{};
+				s.apl = apl; s.sustainedApl = apl;
+				s.highlight = hi; s.sustainedHighlight = hi;
+				s.blocks = 1000;
+				s.histogram[static_cast<int>(hi)] = 100;
+				s.histogram[static_cast<int>(apl)] += 900;
+				s.panValid = panValid;
+				s.panSpeedPxPerFrame = panPx;
+				s.panFrameWidth = 1920;
+				s.cut = cut;
+				return s;
+			};
+
+			naiveCtrl.Tick(makeFrame(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
+			dampedCtrl.Tick(makeFrame(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
+
+			LedDrive::ControllerOutput outNaive{}, outDamped{};
+			for (int i = 0; i < 8; ++i)
+			{
+				outNaive = naiveCtrl.Tick(makeFrame(80.0, 130.0, false, 90.0f), 40.0, nullptr, true, true);
+				outDamped = dampedCtrl.Tick(makeFrame(80.0, 130.0, true, 90.0f), 40.0, nullptr, true, true);
+			}
+			Assert::IsTrue(outNaive.light - 64 >= 20, L"Negative control: panValid=false pumps LED >= 20 levels");
+			Assert::IsTrue(outDamped.light - 64 <= (outNaive.light - 64) / 2, L"P7 pan damping cuts LED excursion >= 50%");
+
+			auto renderMidtoneWithLed = [&](int ledLevel, const LedDrive::ControllerOutput& co, double sampleSignal) -> int
+			{
+				const double ledShare = flux.Flux(ledLevel) / flux.Flux(cfg.ledCeiling);
+				const double gain = LedDrive::CompensationGainForLed(1.0 / (std::max)(1e-6, ledShare), co, 1.0);
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "boost", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "gain", gain));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "gain_domain", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "knee", co.knee));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "compensation_eotf", cfg.compensationEotf));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "boost_knee", 0.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "boost_knee_width", 0.05));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "shadow_lift", 0.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "veil", 0.0));
+				pl_color_repr target{};
+				target.sys = PL_COLOR_SYSTEM_RGB;
+				target.levels = PL_COLOR_LEVELS_FULL;
+				target.bits.sample_depth = 10;
+				target.bits.color_depth = 10;
+				repair.SetTarget(target);
+				std::vector<const pl_hook*> list = { hook };
+				if (OutputEncodingRepair::Needed(list))
+					list.insert(list.begin(), repair.Get());
+				return fixture.RenderTenBitSequence(list, PL_COLOR_LEVELS_FULL, static_cast<float>(sampleSignal), 1, nullptr, 10)[0];
+			};
+
+			// At start LED=64 vs damped vs naive on a 0.35 mid-tone: damped keeps software gain close to steady dark-room gain,
+			// whereas naive drops software gain sharply (> 40 10-bit codes shift on GPU):
+			const int startCode = renderMidtoneWithLed(64, outDamped, 0.35);
+			const int dampedCode = renderMidtoneWithLed(outDamped.light, outDamped, 0.35);
+			const int naiveCode = renderMidtoneWithLed(outNaive.light, outNaive, 0.35);
+			Assert::IsTrue(std::abs(startCode - naiveCode) > 40, L"Negative control: un-damped pan shifts GPU compensated codes > 40");
+			Assert::IsTrue(std::abs(startCode - dampedCode) <= std::abs(startCode - naiveCode) / 3,
+				L"P7 pan damping stabilizes GPU compensated codes during window pan");
+
+			// Bright cut safety on GPU: immediate jump to 255 -> gain = 1.0, highlight 0.95 unclipped (~972 code):
+			const LedDrive::ControllerOutput cutOut = dampedCtrl.Tick(makeFrame(120.0, 230.0, true, 90.0f, true), 40.0, nullptr, true, true);
+			Assert::IsTrue(cutOut.jump && cutOut.light == 255);
+			const int cutHiCode = renderMidtoneWithLed(cutOut.light, cutOut, 0.95);
+			Assert::IsTrue(std::abs(cutHiCode - static_cast<int>(std::lround(0.95 * 1023.0))) <= 1,
+				L"Bright-cut jump during pan must immediately restore unity gain without highlight clipping");
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 		}
 	};
 }
