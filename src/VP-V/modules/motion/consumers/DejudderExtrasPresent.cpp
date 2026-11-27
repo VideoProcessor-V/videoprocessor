@@ -17,6 +17,7 @@
 #include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
 #include <VP-V/modules/input/signal/ResyncCallSites.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
@@ -66,9 +67,13 @@ namespace Vpv
 					cam = memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
 				if (cam.Ok() && cam.cpu && cam.cpuBytes > 0)
 				{
+					// H2 (CAM-VERDICT-GATES): enforce DejudderWarp's strict confidence floor (0.70) and usable-reason gate
+					// (matching CameraAccessor.h:59-64, 93-98) before allowing homography to warp or overwrite vectors.
+					const double minConfidence = CameraModel::PolicyFor(CameraModel::Consumer::DejudderWarp).floor;
 					CameraModel::CameraMotion rec;
 					if (CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec) &&
 						rec.valid && CameraModel::ReasonUsable(rec.reason) &&
+						std::isfinite(rec.confidence) && rec.confidence >= minConfidence &&
 						((rec.pairFrom == 0 && rec.pairTo == 0 && rec.seq == pairTo) ||
 							(rec.pairFrom == pairFrom && rec.pairTo == pairTo)))
 					{

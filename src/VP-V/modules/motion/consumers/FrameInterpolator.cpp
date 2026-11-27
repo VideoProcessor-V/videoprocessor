@@ -126,9 +126,11 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef OCCLUSION
                 occ_soft = bilerp_occ(lb);
 #endif
-                // Photometric confidence against 1/16 full-scale contrast floor (2^-4; BTB/WTW unclamped).
+                // M2: photometric confidence scaled by local reference contrast above 1/16 floor (2^-4; BTB/WTW unclamped),
+                // matching PRESERVE_BODY's local HF energy scaling so sharp unoccluded edges stay smooth while flat occluders reject ghosting.
                 float d_photo = length(sa.rgb - sb.rgb);
-                float sigma_p = 0.0625;
+                float local_c = (phase >= 0.5) ? local_contrast_b(lb / plane_scale) : local_contrast_a(la / plane_scale);
+                float sigma_p = max(0.0625, local_c);
                 float c_photo = exp(-(d_photo * d_photo) / (2.0 * sigma_p * sigma_p));
                 float wb_occ = phase * occ_soft;
                 float wb_fallback = (occ_soft < 0.5 || phase < 0.5) ? 0.0 : 1.0;
@@ -217,6 +219,23 @@ bool is_camera_block(vec2 lp)
     float code = texelFetch(camera_labels, lc, 0).P8_LABEL_CHANNEL;
     return (int(floor(code + 0.5)) & 3) == 1;
 }
+#endif
+#ifdef SOFT_OCCLUSION
+#define DEFINE_LOCAL_CONTRAST(NAME, TEX) \
+float NAME(vec2 p) \
+{ \
+    ivec2 hi = textureSize(TEX, 0) - ivec2(1); \
+    ivec2 rc = clamp(ivec2(floor(p)), ivec2(0), hi); \
+    vec3 c  = texelFetch(TEX, rc, 0).rgb; \
+    vec3 n0 = texelFetch(TEX, clamp(rc + ivec2(-1, 0), ivec2(0), hi), 0).rgb; \
+    vec3 n1 = texelFetch(TEX, clamp(rc + ivec2( 1, 0), ivec2(0), hi), 0).rgb; \
+    vec3 n2 = texelFetch(TEX, clamp(rc + ivec2( 0,-1), ivec2(0), hi), 0).rgb; \
+    vec3 n3 = texelFetch(TEX, clamp(rc + ivec2( 0, 1), ivec2(0), hi), 0).rgb; \
+    vec3 lap = c - 0.25 * (n0 + n1 + n2 + n3); \
+    return max(length(lap), 0.25 * max(length(n1 - n0), length(n3 - n2))); \
+}
+DEFINE_LOCAL_CONTRAST(local_contrast_a, src_a)
+DEFINE_LOCAL_CONTRAST(local_contrast_b, src_b)
 #endif
 #if defined(SOFT_OCCLUSION) && defined(OCCLUSION)
 float bilerp_occ(vec2 lp)
