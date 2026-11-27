@@ -774,6 +774,22 @@ namespace Vpv
 			// The ladder's L1 (render-ahead gate): the sigma-delta takes the de-judder's vectors
 			// on the extras instead of its own search (dither_vectors own otherwise kept).
 			const bool ditherOwnOnExtras = activeSettings.ditherVectorsOwn && !renderAheadPresenter.l1;
+			// W4-6.2 / W4-6.8: acquire pair (A, B) P9/P7 camera homography + P8 GPU labels once for all extras
+			// (FrameInterpolator, RenderedWarp, VectorField, and NextVectorField) and keep the P8 slot pinned.
+			const Vpv::Skeleton::FrameMemo extraCameraMemo = Vpv::Skeleton::MemoForHost(host.host, f.sourceSequence);
+			const int cameraEstW = a.luma ? a.luma->params.w : (warpField ? warpField->params.w * 16 : 0);
+			const int cameraEstH = a.luma ? a.luma->params.h : (warpField ? warpField->params.h * 16 : 0);
+			float extraCameraHomography[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+			bool hasExtraCameraHomography = false;
+			VpSkeleton::AcquireResult extraCameraLabelsPin;
+			pl_tex extraCameraLabels = nullptr;
+			AcquireCameraHomographyAndLabels(extraCameraMemo.memo.get(), f.sourceSequence, f.nextSourceSequence,
+				cameraEstW, cameraEstH, extraCameraHomography, hasExtraCameraHomography,
+				extraCameraLabelsPin, extraCameraLabels);
+			// RenderedWarp overrides trusted P3 vectors on P8==Camera, so on live production require P8 labels
+			// to avoid overwriting moving foreground objects when P8 is absent.
+			const float* const renderedWarpHomography = (hasExtraCameraHomography && extraCameraLabels) ? extraCameraHomography : nullptr;
+			const pl_tex renderedWarpLabels = renderedWarpHomography ? extraCameraLabels : nullptr;
 			for (;;)
 			{
 				DejudderPolicy::ExtraDecision decision;
@@ -921,7 +937,8 @@ namespace Vpv
 					if (!dejudderExtras.dejudderRenderedWarp->Run(cached, warpField, warpTrust,
 						dejudder->GetSettings().minTrustedShare, shift, dejudderExtras.dejudderGeometry, warpedPicture, warpSub,
 						&renderedWarpSettings, warpCamera, warpMask, warpVectorOk,
-						pixelVectors ? &warpedDisplacement : nullptr, pixelVectors ? (shift - previousShift) / shift : 1.0f))
+						pixelVectors ? &warpedDisplacement : nullptr, pixelVectors ? (shift - previousShift) / shift : 1.0f,
+						renderedWarpHomography, renderedWarpLabels))
 					{
 						failure = "rendered warp failed";
 						break;
@@ -968,11 +985,10 @@ namespace Vpv
 							if (dejudderExtras.dejudderMaskSequence[slot] == f.nextSourceSequence && f.nextSourceSequence != 0 &&
 								motionValidity.Current(dejudderExtras.dejudderMaskEpoch[slot]))
 								motion.occlusionB = calls.Occlusion(slot);
-						const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host.host, f.sourceSequence);
-						VpSkeleton::AcquireResult interpLabelsPin;
-						AcquireCameraHomographyAndLabels(fm.memo.get(), f.sourceSequence, f.nextSourceSequence,
-							a.luma->params.w, a.luma->params.h, motion.homography, motion.hasHomography,
-							interpLabelsPin, motion.cameraLabels);
+						motion.hasHomography = hasExtraCameraHomography;
+						if (hasExtraCameraHomography)
+							std::memcpy(motion.homography, extraCameraHomography, sizeof(motion.homography));
+						motion.cameraLabels = extraCameraLabels;
 						if (!frameInterpolator)
 							frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, d3d11->gpu);
 						frameInterpolator->SetGrain(activeSettings.interpolationGrain);
@@ -988,7 +1004,7 @@ namespace Vpv
 						{
 							// POD1-H1 / S4 T-M1: share RunFrameInterpolationWithMemo with RunVpPhaseInterpolationHost.
 							interpOk = Vpv::MotionHost::RunFrameInterpolationWithMemo(*frameInterpolator, a, b, motion, shift,
-								activeSettings.interpolationFallback, warped, fm.memo.get(), f.sourceSequence, f.nextSourceSequence,
+								activeSettings.interpolationFallback, warped, extraCameraMemo.memo.get(), f.sourceSequence, f.nextSourceSequence,
 								[&calls](const FallbackCatalog::Decision& d) { calls.SyncFallback(d); });
 						}
 						if (!interpOk)
@@ -1076,7 +1092,7 @@ namespace Vpv
 							dejudderExtras.dejudderVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
 						if (!dejudderExtras.dejudderVectorField->Run(warpField, warpTrust,
 							dejudder->GetSettings().minTrustedShare, shift - previousShift, dejudderExtras.dejudderGeometry, w, h, vectors,
-							warpSub, &renderedWarpSettings, warpCamera))
+							warpSub, &renderedWarpSettings, warpCamera, false, renderedWarpHomography, renderedWarpLabels))
 							vectors = nullptr;
 					}
 					const pl_render_params& listParams = *extraParams;
@@ -1341,7 +1357,8 @@ namespace Vpv
 					dejudderExtras.dejudderNextVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
 				pl_tex next = nullptr;
 				if (dejudderExtras.dejudderNextVectorField->Run(warpField, warpTrust, dejudder->GetSettings().minTrustedShare, previousShift,
-						dejudderExtras.dejudderGeometry, w, h, next, warpSub, &renderedWarpSettings, warpCamera, true) && next)
+						dejudderExtras.dejudderGeometry, w, h, next, warpSub, &renderedWarpSettings, warpCamera, true,
+						renderedWarpHomography, renderedWarpLabels) && next)
 				{
 					dejudderExtras.dejudderNextVectors = next;
 					dejudderExtras.dejudderNextVectorsSequence = f.nextSourceSequence;

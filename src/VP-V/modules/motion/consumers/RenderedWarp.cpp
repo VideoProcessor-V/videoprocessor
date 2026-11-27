@@ -71,6 +71,49 @@ vec2 rw_moved(vec2 p, vec2 sp, vec2 slope, vec2 d)
 bool rw_in(vec2 s, vec4 r) { return r.x < r.z && s.x >= r.x && s.y >= r.y && s.x < r.z && s.y < r.w; }
 bool rw_held(vec2 s) { return rw_in(s, hold0) || rw_in(s, hold1) || rw_in(s, hold2) || rw_in(s, hold3); }
 )GLSL";
+		// W4-6.8 (T2#5): exact per-pixel 3x3 projective camera flow on P8==Camera
+		// and exact camera subtraction for object_scale under zoom/rotation.
+		const char* const CAMERA_HOMOGRAPHY_GLSL = R"GLSL(
+bool rw_cam_flow(vec2 sp, out vec2 v_cam)
+{
+    vec3 hp = vec3(dot(cam_h0, vec3(sp, 1.0)), dot(cam_h1, vec3(sp, 1.0)), dot(cam_h2, vec3(sp, 1.0)));
+    if (abs(hp.z) <= 1e-6) {
+        v_cam = vec2(0.0);
+        return false;
+    }
+    vec2 d = hp.xy / hp.z - sp;
+    if (any(isnan(d)) || any(isinf(d))) {
+        v_cam = vec2(0.0);
+        return false;
+    }
+    v_cam = d;
+    return true;
+}
+bool rw_is_camera(vec2 sp)
+{
+#ifdef CAMERA_LABELS
+    ivec2 lsize = textureSize(cam_labels, 0);
+    ivec2 lb = clamp(ivec2(floor(sp / label_pitch)), ivec2(0), lsize - ivec2(1));
+#ifdef CAMERA_LABELS_RGBA
+    float code = texelFetch(cam_labels, lb, 0).a;
+#else
+    float code = texelFetch(cam_labels, lb, 0).r;
+#endif
+    return (int(floor(code + 0.5)) & 3) == 1;
+#else
+    return true;
+#endif
+}
+#ifdef OBJECT
+vec2 rw_object_scale(vec2 sp, vec2 va)
+{
+    vec2 vc;
+    if (rw_cam_flow(sp, vc))
+        return vc + object_strength * (va - vc);
+    return object_scale(va);
+}
+#endif
+)GLSL";
 		const char* const WARP_FUNCTIONS = RW_SOURCE_GLSL R"GLSL(
 vec4 rw_cubic(vec2 pos)
 {
@@ -117,11 +160,29 @@ if (q.x < size.x && q.y < size.y) {
     if (shift != 0.0 && texelFetch(frame_trust, ivec2(0), 0).r >= min_trusted_share) {
         vec2 sp = rw_source(p);
         float sc = shift * strength_scale();
-        vec2 va = field_vector_all(sp);
+        vec2 va;
+#ifdef CAMERA_HOMOGRAPHY
+        vec2 vc;
+        if (rw_is_camera(sp) && rw_cam_flow(sp, vc)) {
+            vec2 vc1;
+            if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
+            if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
+            va = vc;
+        } else {
+            va = field_vector_all(sp);
+            va = field_vector_all(sp - sc * va);
+            va = field_vector_all(sp - sc * va);
+#ifdef OBJECT
+            va = rw_object_scale(sp, va);
+#endif
+        }
+#else
+        va = field_vector_all(sp);
         va = field_vector_all(sp - sc * va);
         va = field_vector_all(sp - sc * va);
 #ifdef OBJECT
         va = object_scale(va);   // delta 14 R-B (audit 2026-10-14)
+#endif
 #endif
         vec2 d = sc * va;
 #ifdef HOLDS
@@ -136,9 +197,19 @@ if (q.x < size.x && q.y < size.y) {
             {
                 // The landing check (as the source warp): the pixel taken
                 // must be carried back here by its own motion.
-                vec2 vl = field_vector_all(sp - d);
+                vec2 vl;
+#ifdef CAMERA_HOMOGRAPHY
+                if (!(rw_is_camera(sp - d) && rw_cam_flow(sp - d, vl))) {
+                    vl = field_vector_all(sp - d);
+#ifdef OBJECT
+                    vl = rw_object_scale(sp - d, vl);
+#endif
+                }
+#else
+                vl = field_vector_all(sp - d);
 #ifdef OBJECT
                 vl = object_scale(vl);
+#endif
 #endif
                 if (length(sc * vl - d) > land_a) m = 0.0;
             }
@@ -167,9 +238,29 @@ if (q.x < size.x && q.y < size.y) {
     bool has_vec = false;
     if (shift != 0.0) {
         vec2 sp = rw_source(p);
-        if (field_vector(sp, v)) {
+#if defined(CAMERA_HOMOGRAPHY) && defined(OBJECT)
+        bool has_field = field_vector_raw(sp, v);
+#else
+        bool has_field = field_vector(sp, v);
+#endif
+        if (has_field) {
             has_vec = true;
-            vec2 d = shift * strength_scale() * block_strength(sp) * v;
+            float sc = shift * strength_scale() * block_strength(sp);
+#ifdef CAMERA_HOMOGRAPHY
+            vec2 vc;
+            if (rw_is_camera(sp) && rw_cam_flow(sp, vc)) {
+                vec2 vc1;
+                if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
+                if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
+                v = vc;
+            }
+#ifdef OBJECT
+            else {
+                v = rw_object_scale(sp, v);
+            }
+#endif
+#endif
+            vec2 d = sc * v;
 #ifdef HOLDS
             // A moved subtitle (and its fill) stays still, and nothing around it
             // samples from it.
@@ -228,14 +319,58 @@ if (b.x < size.x && b.y < size.y) {
 #ifdef TO_NEXT
         // B's first present: B is at the full vector, the last picture of A
         // was at shift x the strength scale.
-        if (!held && field_vector(sp, v)) {
-            vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
-            o.xy = rw_moved(p, sp, slope, (1.0 - shift * strength_scale() * block_strength(sp)) * v);
+        if (!held) {
+#if defined(CAMERA_HOMOGRAPHY) && defined(OBJECT)
+            bool has_field = field_vector_raw(sp, v);
+#else
+            bool has_field = field_vector(sp, v);
+#endif
+            if (has_field) {
+                float sc = 1.0 - shift * strength_scale() * block_strength(sp);
+#ifdef CAMERA_HOMOGRAPHY
+                vec2 vc;
+                if (rw_is_camera(sp) && rw_cam_flow(sp, vc)) {
+                    vec2 vc1;
+                    if (rw_cam_flow(sp - vc, vc1)) vc = vc1;
+                    if (rw_cam_flow(sp - vc, vc1)) vc = vc1;
+                    v = vc;
+                }
+#ifdef OBJECT
+                else {
+                    v = rw_object_scale(sp, v);
+                }
+#endif
+#endif
+                vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+                o.xy = rw_moved(p, sp, slope, sc * v);
+            }
         }
 #else
-        if (!held && shift != 0.0 && field_vector(sp, v)) {
-            vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
-            o.xy = rw_moved(p, sp, slope, shift * strength_scale() * block_strength(sp) * v);
+        if (!held && shift != 0.0) {
+#if defined(CAMERA_HOMOGRAPHY) && defined(OBJECT)
+            bool has_field = field_vector_raw(sp, v);
+#else
+            bool has_field = field_vector(sp, v);
+#endif
+            if (has_field) {
+                float sc = shift * strength_scale() * block_strength(sp);
+#ifdef CAMERA_HOMOGRAPHY
+                vec2 vc;
+                if (rw_is_camera(sp) && rw_cam_flow(sp, vc)) {
+                    vec2 vc1;
+                    if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
+                    if (rw_cam_flow(sp - sc * vc, vc1)) vc = vc1;
+                    v = vc;
+                }
+#ifdef OBJECT
+                else {
+                    v = rw_object_scale(sp, v);
+                }
+#endif
+#endif
+                vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+                o.xy = rw_moved(p, sp, slope, sc * v);
+            }
         }
 #endif
     }
@@ -328,6 +463,16 @@ if (b.x < size.x && b.y < size.y) {
 			compute.dispatch_size[1] = (h + 15) / 16;
 			compute.dispatch_size[2] = 1;
 			return pl_dispatch_compute(dispatch, &compute);
+		}
+
+		bool HasFiniteHomography(const float* h)
+		{
+			if (!h)
+				return false;
+			for (int i = 0; i < 9; ++i)
+				if (!std::isfinite(h[i]))
+					return false;
+			return true;
 		}
 	}
 
@@ -459,7 +604,8 @@ if (b.x < size.x && b.y < size.y) {
 
 	bool Warp::Run(pl_tex cached, pl_tex field, pl_tex frameTrust, float minTrustedShare,
 		float shift, const Geometry& g, pl_tex& out, pl_tex subField, const Dejudder::Settings* matcher, pl_tex camera,
-		pl_tex pixelMask, pl_tex vectorOk, pl_tex* displacementOut, float stepFraction)
+		pl_tex pixelMask, pl_tex vectorOk, pl_tex* displacementOut, float stepFraction,
+		const float* homography, pl_tex cameraLabels)
 	{
 		out = nullptr;
 		if (!dispatch || !cached || !field || !frameTrust)
@@ -522,7 +668,7 @@ if (b.x < size.x && b.y < size.y) {
 			{ pl_var_float("taper_tol"), &taperTol, true },
 			{ pl_var_float("taper_sad"), &taperSad, true } };
 		// The variables in use, in order (feather, then taper).
-		pl_shader_var used[24];   // 11 + feather 1 + taper 2 + holds 4 + object 1 + step 1
+		pl_shader_var used[28];   // 11 + feather 1 + taper 2 + holds 4 + object 1 + land 1 + step 1 + homography 4
 		int n = 0;
 		for (int i = 0; i < 11; ++i) used[n++] = variables[i];
 		if (ms.holdFeatherPx > 0.0f) used[n++] = variables[11];
@@ -538,7 +684,7 @@ if (b.x < size.x && b.y < size.y) {
 		const float objectStrength = ms.objectStrength;
 		const bool object = ms.objectStrength < 1.0f;
 		if (object) used[n++] = { pl_var_float("object_strength"), &objectStrength, true };
-		pl_shader_desc descriptors[9];
+		pl_shader_desc descriptors[10];
 		int numDesc = 0;
 		descriptors[numDesc++] = Sampled("cached", cached);
 		descriptors[numDesc++] = Sampled("field", field);
@@ -577,6 +723,31 @@ if (b.x < size.x && b.y < size.y) {
 			descriptors[numDesc++] = d;
 			used[n++] = { pl_var_float("step_fraction"), &stepFraction, true };
 		}
+		// W4-6.8 (T2#5): optional 3x3 P7/P9 camera homography + P8 camera labels.
+		const bool useHomography = HasFiniteHomography(homography);
+		const bool hasLabels = useHomography && cameraLabels != nullptr && cameraLabels->params.format != nullptr &&
+			cameraLabels->params.w > 0 && cameraLabels->params.h > 0;
+		const bool labelsRgba = hasLabels && cameraLabels->params.format->num_components >= 4;
+		float camH0[3] = { 1.0f, 0.0f, 0.0f };
+		float camH1[3] = { 0.0f, 1.0f, 0.0f };
+		float camH2[3] = { 0.0f, 0.0f, 1.0f };
+		float labelPitch[2] = { 16.0f, 16.0f };
+		if (useHomography)
+		{
+			camH0[0] = homography[0]; camH0[1] = homography[1]; camH0[2] = homography[2];
+			camH1[0] = homography[3]; camH1[1] = homography[4]; camH1[2] = homography[5];
+			camH2[0] = homography[6]; camH2[1] = homography[7]; camH2[2] = homography[8];
+			used[n++] = { pl_var_vec3("cam_h0"), camH0, true };
+			used[n++] = { pl_var_vec3("cam_h1"), camH1, true };
+			used[n++] = { pl_var_vec3("cam_h2"), camH2, true };
+			if (hasLabels)
+			{
+				labelPitch[0] = 16.0f * static_cast<float>(field->params.w) / static_cast<float>(cameraLabels->params.w);
+				labelPitch[1] = 16.0f * static_cast<float>(field->params.h) / static_cast<float>(cameraLabels->params.h);
+				used[n++] = { pl_var_vec2("label_pitch"), labelPitch, true };
+				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
+			}
+		}
 		const uint32_t headerKey =
 			(pixel ? 1u : 0u) |
 			(writeDisp ? 2u : 0u) |
@@ -589,7 +760,10 @@ if (b.x < size.x && b.y < size.y) {
 			(subField != nullptr ? 256u : 0u) |
 			(ms.holdFeatherPx > 0.0f ? 512u : 0u) |
 			(ms.blockTaper ? 1024u : 0u) |
-			(g.numHolds > 0 ? 2048u : 0u);
+			(g.numHolds > 0 ? 2048u : 0u) |
+			(useHomography ? 4096u : 0u) |
+			(hasLabels ? 8192u : 0u) |
+			(labelsRgba ? 16384u : 0u);
 		const char* header = nullptr;
 		{
 			static std::mutex cacheMutex;
@@ -603,9 +777,14 @@ if (b.x < size.x && b.y < size.y) {
 					(pixel && vectorOk ? "#define PIXEL_OWN_VECTORS 1\n" : "") +
 					(pixel && ms.pixelTrustMotion ? "#define PIXEL_MOTION 1\n" : "") +
 					(landCheck ? "#define LAND_A 1\n" : "") +
+					(useHomography ? "#define CAMERA_HOMOGRAPHY 1\n" : "") +
+					(hasLabels ? "#define CAMERA_LABELS 1\n" : "") +
+					(labelsRgba ? "#define CAMERA_LABELS_RGBA 1\n" : "") +
 					OcclusionMask::NlsMapGlsl() +
 					Dejudder::WarpHeader(ms, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
-					(pixel ? Dejudder::FieldAllGlsl() : "") + WARP_FUNCTIONS;
+					(pixel ? Dejudder::FieldAllGlsl() : "") +
+					(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
+					WARP_FUNCTIONS;
 				it = cache.emplace(headerKey, std::move(assembled)).first;
 			}
 			header = it->second.c_str();
@@ -638,7 +817,8 @@ if (b.x < size.x && b.y < size.y) {
 	}
 
 	bool VectorField::Run(pl_tex field, pl_tex frameTrust, float minTrustedShare, float shiftStep, const Geometry& g,
-		int w, int h, pl_tex& out, pl_tex subField, const Dejudder::Settings* matcher, pl_tex camera, bool toNext)
+		int w, int h, pl_tex& out, pl_tex subField, const Dejudder::Settings* matcher, pl_tex camera, bool toNext,
+		const float* homography, pl_tex cameraLabels)
 	{
 		out = nullptr;
 		if (!dispatch || !field || !frameTrust || w <= 0 || h <= 0)
@@ -691,7 +871,7 @@ if (b.x < size.x && b.y < size.y) {
 			holds[i][2] = std::max(r.x0, r.x1);
 			holds[i][3] = std::max(r.y0, r.y1);
 		}
-		pl_shader_var used[20];
+		pl_shader_var used[26];
 		int n = 0;
 		used[n++] = { pl_var_vec2("dst_origin"), dstOrigin, true };
 		used[n++] = { pl_var_vec2("src_origin"), srcOrigin, true };
@@ -723,20 +903,48 @@ if (b.x < size.x && b.y < size.y) {
 		const float objectStrength = fieldSettings.objectStrength;
 		const bool object = fieldSettings.objectStrength < 1.0f;
 		if (object) used[n++] = { pl_var_float("object_strength"), &objectStrength, true };
-		pl_shader_desc descriptors[5];
+		pl_shader_desc descriptors[6];
 		int numDesc = 0;
 		descriptors[numDesc++] = Sampled("field", field);
 		descriptors[numDesc++] = Sampled("frame_trust", frameTrust);
 		descriptors[numDesc++] = Storage(vectors);
 		if (subField) descriptors[numDesc++] = Sampled("sub_field", subField);
 		if (object && camera) descriptors[numDesc++] = Sampled("camera", camera);
+		// W4-6.8 (T2#5): optional 3x3 P7/P9 camera homography + P8 camera labels.
+		const bool useHomography = HasFiniteHomography(homography);
+		const bool hasLabels = useHomography && cameraLabels != nullptr && cameraLabels->params.format != nullptr &&
+			cameraLabels->params.w > 0 && cameraLabels->params.h > 0;
+		const bool labelsRgba = hasLabels && cameraLabels->params.format->num_components >= 4;
+		float camH0[3] = { 1.0f, 0.0f, 0.0f };
+		float camH1[3] = { 0.0f, 1.0f, 0.0f };
+		float camH2[3] = { 0.0f, 0.0f, 1.0f };
+		float labelPitch[2] = { 16.0f, 16.0f };
+		if (useHomography)
+		{
+			camH0[0] = homography[0]; camH0[1] = homography[1]; camH0[2] = homography[2];
+			camH1[0] = homography[3]; camH1[1] = homography[4]; camH1[2] = homography[5];
+			camH2[0] = homography[6]; camH2[1] = homography[7]; camH2[2] = homography[8];
+			used[n++] = { pl_var_vec3("cam_h0"), camH0, true };
+			used[n++] = { pl_var_vec3("cam_h1"), camH1, true };
+			used[n++] = { pl_var_vec3("cam_h2"), camH2, true };
+			if (hasLabels)
+			{
+				labelPitch[0] = 16.0f * static_cast<float>(field->params.w) / static_cast<float>(cameraLabels->params.w);
+				labelPitch[1] = 16.0f * static_cast<float>(field->params.h) / static_cast<float>(cameraLabels->params.h);
+				used[n++] = { pl_var_vec2("label_pitch"), labelPitch, true };
+				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
+			}
+		}
 		const uint32_t headerKey =
 			(toNext ? 1u : 0u) |
 			(object ? 2u : 0u) |
 			(object && camera ? 4u : 0u) |
 			(subField != nullptr ? 8u : 0u) |
 			(fieldSettings.blockTaper ? 16u : 0u) |
-			(g.numHolds > 0 ? 32u : 0u);
+			(g.numHolds > 0 ? 32u : 0u) |
+			(useHomography ? 64u : 0u) |
+			(hasLabels ? 128u : 0u) |
+			(labelsRgba ? 256u : 0u);
 		const char* header = nullptr;
 		{
 			static std::mutex cacheMutex;
@@ -745,8 +953,13 @@ if (b.x < size.x && b.y < size.y) {
 			auto it = cache.find(headerKey);
 			if (it == cache.end())
 			{
-				std::string assembled = std::string(toNext ? "#define TO_NEXT 1\n" : "") + OcclusionMask::NlsMapGlsl() +
+				std::string assembled = std::string(toNext ? "#define TO_NEXT 1\n" : "") +
+					(useHomography ? "#define CAMERA_HOMOGRAPHY 1\n" : "") +
+					(hasLabels ? "#define CAMERA_LABELS 1\n" : "") +
+					(labelsRgba ? "#define CAMERA_LABELS_RGBA 1\n" : "") +
+					OcclusionMask::NlsMapGlsl() +
 					Dejudder::WarpHeader(fieldSettings, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
+					(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
 					WARP_FUNCTIONS_SOURCE_ONLY;
 				it = cache.emplace(headerKey, std::move(assembled)).first;
 			}

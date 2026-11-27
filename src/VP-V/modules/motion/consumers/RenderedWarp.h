@@ -110,10 +110,14 @@ namespace DejudderRendered
 		// 14 R-B when the matcher's objectStrength < 1 (nullptr: no camera).
 		// pixelMask: MotionWarp::PixelMask() for M6 (matcher->pixelTrust),
 		// or nullptr (the block decision).
+		// homography: optional 3x3 row-major direct source-pixel P7/P9 camera
+		// homography (9 floats); cameraLabels: optional P8 camera-label texture
+		// (when given, projective camera flow applies to P8 == Camera pixels
+		// and exact v_cam feeds object_scale).
 		bool Run(pl_tex cached, pl_tex field, pl_tex frameTrust, float minTrustedShare,
 			float shift, const Geometry& geometry, pl_tex& out, pl_tex subField = nullptr,
 			const Dejudder::Settings* matcher = nullptr, pl_tex camera = nullptr, pl_tex pixelMask = nullptr,
-			pl_tex vectorOk = nullptr, pl_tex* displacementOut = nullptr, float stepFraction = 1.0f);
+			pl_tex vectorOk = nullptr, pl_tex* displacementOut = nullptr, float stepFraction = 1.0f, const float* homography = nullptr, pl_tex cameraLabels = nullptr);
 		// displacementOut (planner D2): when given, also the displacement each
 		// output pixel's content was moved by, times stepFraction (the share of
 		// this extra's shift since the previous present): rgba16f at the
@@ -152,7 +156,7 @@ namespace DejudderRendered
 		// at the full vector - for the sigma-delta on B's refresh.
 		bool Run(pl_tex field, pl_tex frameTrust, float minTrustedShare, float shiftStep, const Geometry& geometry,
 			int w, int h, pl_tex& out, pl_tex subField = nullptr, const Dejudder::Settings* matcher = nullptr,
-			pl_tex camera = nullptr, bool toNext = false);
+			pl_tex camera = nullptr, bool toNext = false, const float* homography = nullptr, pl_tex cameraLabels = nullptr);
 		const std::string& Error() const { return error; }
 		static int Blocks(int pixels) { return (pixels + 15) / 16; }
 
