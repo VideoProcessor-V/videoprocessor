@@ -123,35 +123,13 @@ public:
     // The device's compute shared memory per workgroup (bytes); 0 when closed, with no device, or not known (IOwnerGpuDevice).
     uint64_t MaxSharedMemory() const { return open_ && device_ != nullptr ? device_->OwnerMaxSharedMemory() : 0u; }
     // A texture of `shape`, accounted against the grant. False (nothing allocated): closed, no device, over the grant or refused by
-    // the device; `why` says which.
-    bool Allocate(const TexShape& shape, GpuMemoHandle& out, std::string& why)
-    {
-        out = GpuMemoHandle();
-        const uint64_t bytes = ShapeBytes(shape);
-        if (!open_) {
-            why = "the GPU context is used after its fill returned";
-        } else if (device_ == nullptr) {
-            why = "no skeleton GPU device";
-        } else if (bytes == 0) {
-            why = "an empty texture shape";
-        } else if (used_ + bytes > grant_) {
-            why = "a texture of " + std::to_string(bytes) + " bytes would pass the fill's reserve (" + std::to_string(used_) + " of "
-                  + std::to_string(grant_) + " used; OwnerFill::reserveBytes)";
-        } else if (device_->CreateOwnerTexture(shape, out, why)) {
-            out.bytes = bytes;
-            used_ += bytes;
-            ++made_;
-            return true;
-        }
-        out = GpuMemoHandle();
-        ++refused_;
-        lastRefusal_ = why;
-        return false;
-    }
+    // the device; `why` says which. Body out-of-line in core/ProductSlots.cpp (keeps Bill TU <= baseline).
+    bool Allocate(const TexShape& shape, GpuMemoHandle& out, std::string& why);
     uint64_t Granted() const { return grant_; }
     uint64_t Used() const { return used_; }
     uint64_t Made() const { return made_; }
     uint64_t Refused() const { return refused_; }
+    bool OverGrant() const { return overGrant_; }
     const std::string& LastRefusal() const { return lastRefusal_; }
     void Close() { open_ = false; }
 
@@ -163,6 +141,7 @@ private:
     uint64_t refused_ = 0;
     std::string lastRefusal_;
     bool open_ = true;
+    bool overGrant_ = false;
 };
 
 enum class AcquireStatus : uint8_t {
@@ -286,6 +265,10 @@ struct OwnerFill {
     // A GPU VIEW of something another unit owns (0 bytes, no texture made): needs neither the skeleton GPU dispatcher nor a
     // ledger grant (nothing is allocated). Its result must carry gpu.bytes == 0.
     bool view = false;
+    // P-08 / G5 hybrid view-or-owned GPU fill (kP13SourceRing): allows 0-byte Scope::Frame views even without a GPU
+    // dispatcher / ledger grant (MEMO-T9), while providing OwnerGpuContext when gpuPresent_ && gpuGranted_ and enforcing
+    // gpuBytes_ + out.gpu.bytes <= gpuBudget_ for owned Scope::Window allocations.
+    bool hybridViewOrOwned = false;
     // The fill publishes PIXEL values: a Float16 precision request is refused (VariantUndeclared; 12-bit rule).
     bool pixelData = false;
     // Frames its spots are KEPT after their own frame (max with SetKeepFrames): 1 = frame n-1 stays readable while n renders
@@ -737,13 +720,15 @@ public:
         for (const auto& kv : all) {
             const OwnerFill& f = *kv.second;
             const bool gpu = (kv.first & 1u) != 0u;
-            if (gpu && f.view)
+            if (gpu && f.view && !f.hybridViewOrOwned)
                 continue;   // 0 bytes
             AheadCost c;
             c.id = uint16_t(kv.first >> 1);
             c.form = gpu ? uint8_t(1) : uint8_t(0);
             const auto m = measuredBytes_.find(kv.first);
             const uint64_t measured = m != measuredBytes_.end() ? m->second : 0u;
+            if (gpu && f.hybridViewOrOwned && measured == 0 && f.reserveBytes == 0)
+                continue;   // view-only until an owned ahead plane is measured or reserved
             if (gpu) {
                 // One frame's spot holds EVERY GPU result of this product held at once: a product keyed per picture (the edge
                 // map's stage ordinals, CB-18 SHOULD-2) holds several in one render frame, each against its own reserve. The count
@@ -1043,7 +1028,8 @@ public:
         if (ow->renderThreadOnly && !renderThread)
             return Fail(c, id, seq, AcquireCause::WrongThread);
         uint64_t reserve = 0;
-        if (form == AcquireForm::Gpu && !ow->view) {
+        const bool allowViewOnly = ow->view || ow->hybridViewOrOwned;
+        if (form == AcquireForm::Gpu && !allowViewOnly) {
             if (!gpuPresent_)
                 return Fail(c, id, seq, AcquireCause::NoGpuDispatcher);
             if (!gpuGranted_)
@@ -1052,6 +1038,8 @@ public:
             if (gpuBytes_ + reserve > gpuBudget_)
                 return Fail(c, id, seq, AcquireCause::OverBudget);
         }
+        const bool hybridCanAlloc = form == AcquireForm::Gpu && ow->hybridViewOrOwned && gpuPresent_ && gpuGranted_ && gpuDevice_ != nullptr;
+        const uint64_t hybridAvail = (hybridCanAlloc && gpuBudget_ > gpuBytes_) ? (gpuBudget_ - gpuBytes_) : 0u;
 
         // G3: the owner fills it once, outside the lock (other keys proceed; readers of this key wait on the entry).
         const std::shared_ptr<Entry> e = std::make_shared<Entry>();
@@ -1079,10 +1067,13 @@ public:
         req.seq = seq;
         req.form = form;
         req.variant = v;
-        // R2: the one sanctioned GPU context, for a non-view GPU fill only, granted the fill's reserve.
+        // R2: the one sanctioned GPU context, for a non-view GPU fill (or a hybrid fill when GPU + grant are active).
         std::unique_ptr<OwnerGpuContext> gpuContext;
-        if (form == AcquireForm::Gpu && !fill.view) {
+        if (form == AcquireForm::Gpu && !fill.view && !fill.hybridViewOrOwned) {
             gpuContext.reset(new OwnerGpuContext(gpuDevice, reserve));
+            req.gpu = gpuContext.get();
+        } else if (hybridCanAlloc) {
+            gpuContext.reset(new OwnerGpuContext(gpuDevice, hybridAvail));
             req.gpu = gpuContext.get();
         }
         OwnerFillOutput out;
@@ -1101,7 +1092,7 @@ public:
             out.declineReason = gpuContext->LastRefusal();   // a refused allocation is worded with the decline
         if (ok && form == AcquireForm::Cpu && out.bytes.empty()) { ok = false; out.pending = false; }
         if (ok && form == AcquireForm::Gpu && !out.gpu.Valid()) { ok = false; out.pending = false; }
-        if (ok && fill.view && out.gpu.bytes != 0) { ok = false; out.pending = false; }
+        if (ok && fill.view && !fill.hybridViewOrOwned && out.gpu.bytes != 0) { ok = false; out.pending = false; }
         lk.lock();
         AcquireCounters& c2 = counters_[id];
         if (gpuContext) {
@@ -1109,7 +1100,16 @@ public:
             c2.gpuAllocBytes += gpuContext->Used();
             c2.gpuAllocRefused += gpuContext->Refused();
         }
-        AcquireCause cause = ok ? AcquireCause::None : (out.pending ? AcquireCause::ReadbackPending : AcquireCause::OwnerDeclined);
+        AcquireCause cause = AcquireCause::None;
+        if (!ok) {
+            if (out.pending) {
+                cause = AcquireCause::ReadbackPending;
+            } else if (fill.hybridViewOrOwned && gpuContext && gpuContext->OverGrant()) {
+                cause = AcquireCause::OverBudget;
+            } else {
+                cause = AcquireCause::OwnerDeclined;
+            }
+        }
         // W23-SK-M1: if the memo invalidated / bumped epoch / discarded this entry while the fill ran unlocked,
         // refuse the stale result cleanly (never publish stale epoch data, never increment filledAtRead, never call Served).
         if (cause == AcquireCause::None && (e->orphaned || e->epoch != epoch_)) {
@@ -1117,9 +1117,12 @@ public:
             if (out.declineReason.empty())
                 out.declineReason = "frame invalidated while filling";
         }
-        if (ok && cause == AcquireCause::None && form == AcquireForm::Gpu && !e->orphaned && out.gpu.bytes > e->reserved
-            && gpuBytes_ - e->reserved + out.gpu.bytes > gpuBudget_)
-            cause = AcquireCause::OverBudget;
+        if (ok && cause == AcquireCause::None && form == AcquireForm::Gpu && !e->orphaned && out.gpu.bytes > 0) {
+            if (!gpuGranted_)
+                cause = AcquireCause::NoLedgerGrant;
+            else if (out.gpu.bytes > e->reserved && gpuBytes_ - e->reserved + out.gpu.bytes > gpuBudget_)
+                cause = AcquireCause::OverBudget;
+        }
         if (!e->orphaned) {
             gpuBytes_ -= e->reserved;
             e->reserved = 0;

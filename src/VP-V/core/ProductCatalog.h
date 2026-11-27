@@ -721,8 +721,9 @@ inline const UnwiredConsumer* UnwiredConsumerOf(uint16_t consumerId)
     return nullptr;
 }
 
-// A product with no producer today: a Reserved product flag, a lane producer marked "reserved", or one of the products whose
-// producer is not built (P13: EU-P13; td.memory: the TD engine). A read of it is never an actual read (AUDIT-R2 F1).
+// A product with no producer today: a Reserved product flag, a lane producer marked "reserved", or a product whose
+// producer is not built (td.memory: the TD engine). A read of it is never an actual read (AUDIT-R2 F1).
+// P13 (kP13SourceRing) has a live GPU owner fill (SourcePlanes.h Case (i) views + Case (ii) SourceRing GPU unpack; G5 / P-08).
 inline const char* NoProducerReason(ProductId p)
 {
     for (const ProductFlag& f : ProductFlags())
@@ -731,8 +732,6 @@ inline const char* NoProducerReason(ProductId p)
     const ProductRow* row = RowOf(p);
     if (row && std::string(row->laneProducer).find("reserved") == 0)
         return "reserved, no producer";
-    if (p == kP13SourceRing)
-        return "no producer (EU-P13 not built)";
     if (p == kTdMemory)
         return "no producer (TD engine not built)";
     return nullptr;

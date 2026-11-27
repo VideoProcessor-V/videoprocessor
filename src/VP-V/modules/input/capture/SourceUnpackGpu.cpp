@@ -93,6 +93,87 @@ if (g.x < frame_width && g.y < frame_height) {
 		desc.binding.object = tex;
 		return desc;
 	}
+
+	pl_tex CreateDvRangeTable(pl_gpu gpu)
+	{
+		const enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE);
+		pl_fmt r16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, caps);
+		if (!r16)
+			return nullptr;
+		uint16_t table[DvTunnelTapLaw::kLevels];
+		DvTunnelTapLaw::BuildRangeTable(table);
+		for (int i = 0; i < DvTunnelTapLaw::kLevels; ++i)
+			table[i] = static_cast<uint16_t>(table[i] << 4);   // the tap's 16-bit form
+		pl_tex_params params{};
+		params.w = DvTunnelTapLaw::kLevels;
+		params.h = 1;
+		params.format = r16;
+		params.sampleable = true;
+		params.host_writable = true;
+		params.initial_data = table;
+		return pl_tex_create(gpu, &params);
+	}
+
+	bool DispatchUnpackPass(pl_dispatch dispatch, const SourceUnpack::Request& request, pl_tex source, pl_tex dstOut,
+		pl_tex rangeTable, pl_timer timer, SourceUnpack::Cause& causeOut, std::string& errorOut)
+	{
+		const bool dvFull = request.packing == SourceUnpack::Packing::DvTunnel && request.fullRange;
+		const char* body = PLANAR16_BODY;
+		switch (request.packing)
+		{
+		case SourceUnpack::Packing::V210: body = V210_BODY; break;
+		case SourceUnpack::Packing::Uyvy8: body = UYVY_BODY; break;
+		case SourceUnpack::Packing::DvTunnel: body = dvFull ? DV_FULL_BODY : DV_LIMITED_BODY; break;
+		default: break;
+		}
+		const int shift = request.packing == SourceUnpack::Packing::DvTunnel ?
+			static_cast<int>(DolbyVisionTunnelUnpackReference::ContainerShift(request.container, request.rgbBitAlignment == 1)) : 0;
+		const int bigEndian = request.packing == SourceUnpack::Packing::DvTunnel &&
+			DolbyVisionTunnelUnpackReference::ContainerBigEndian(request.container) ? 1 : 0;
+		pl_shader_desc descriptors[3] = { Sampled("raw", source), Storage("dst", dstOut), {} };
+		int descriptorCount = 2;
+		if (dvFull)
+			descriptors[descriptorCount++] = Sampled("range_tab", rangeTable);
+		const pl_shader_var variables[4] = {
+			{ pl_var_int("frame_width"), &request.width, false },
+			{ pl_var_int("frame_height"), &request.height, false },
+			{ pl_var_int("shift"), &shift, false },
+			{ pl_var_int("big_endian"), &bigEndian, false } };
+		pl_custom_shader custom{};
+		custom.description = "VideoProcessor capture: P13 luma plane unpack (GPU)";
+		custom.header = UnpackHeader().c_str();
+		custom.body = body;
+		custom.input = PL_SHADER_SIG_NONE;
+		custom.output = PL_SHADER_SIG_NONE;
+		custom.descriptors = descriptors;
+		custom.num_descriptors = descriptorCount;
+		custom.variables = variables;
+		custom.num_variables = 4;
+		custom.compute = true;
+		custom.compute_group_size[0] = 16;
+		custom.compute_group_size[1] = 16;
+		pl_shader sh = pl_dispatch_begin(dispatch);
+		if (!pl_shader_custom(sh, &custom))
+		{
+			pl_dispatch_abort(dispatch, &sh);
+			causeOut = SourceUnpack::Cause::ShaderRejected;
+			errorOut = "P13 unpack shader rejected";
+			return false;
+		}
+		pl_dispatch_compute_params compute{};
+		compute.shader = &sh;
+		compute.dispatch_size[0] = (request.width + 15) / 16;
+		compute.dispatch_size[1] = (request.height + 15) / 16;
+		compute.dispatch_size[2] = 1;
+		compute.timer = timer;
+		if (!pl_dispatch_compute(dispatch, &compute))
+		{
+			causeOut = SourceUnpack::Cause::DispatchFailed;
+			errorOut = "P13 unpack dispatch failed";
+			return false;
+		}
+		return true;
+	}
 }
 
 namespace SourceUnpack
@@ -182,23 +263,78 @@ namespace SourceUnpack
 	{
 		if (rangeTable)
 			return true;
-		const enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE);
-		pl_fmt r16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, caps);
-		if (!r16)
-			return false;
-		uint16_t table[DvTunnelTapLaw::kLevels];
-		DvTunnelTapLaw::BuildRangeTable(table);
-		for (int i = 0; i < DvTunnelTapLaw::kLevels; ++i)
-			table[i] = static_cast<uint16_t>(table[i] << 4);   // the tap's 16-bit form
-		pl_tex_params params{};
-		params.w = DvTunnelTapLaw::kLevels;
-		params.h = 1;
-		params.format = r16;
-		params.sampleable = true;
-		params.host_writable = true;
-		params.initial_data = table;
-		rangeTable = pl_tex_create(gpu, &params);
+		rangeTable = CreateDvRangeTable(gpu);
 		return rangeTable != nullptr;
+	}
+
+	bool UnpackToTarget(pl_gpu gpu, pl_dispatch dispatch, const Request& request, const void* data, pl_tex uploaded,
+		pl_tex dstOut, Cause* outCause, std::string* outError, pl_timer timer)
+	{
+		auto fail = [&](Cause c, const char* msg) {
+			if (outCause) *outCause = c;
+			if (outError) *outError = msg ? msg : "";
+			return false;
+		};
+		if (outCause) *outCause = Cause::None;
+		if (outError) outError->clear();
+		if (!gpu || !dispatch || !dstOut)
+			return fail(Cause::NoGpu, "no GPU");
+		const Cause invalid = Validate(request);
+		if (invalid != Cause::None)
+			return fail(invalid, CauseName(invalid));
+		if (!data && !uploaded)
+			return fail(Cause::BadGeometry, "no raw bytes and no uploaded texture");
+		if (dstOut->params.w != request.width || dstOut->params.h != request.height || !dstOut->params.storable ||
+			!dstOut->params.format || dstOut->params.format->type != PL_FMT_UNORM ||
+			dstOut->params.format->num_components != 1 || dstOut->params.format->component_depth[0] != 16)
+			return fail(Cause::OutputCreateFailed, "target texture is not storable R16 of the requested size");
+		const int texelsPerRow = static_cast<int>(request.rowBytes / 4);
+		pl_tex tempRaw = nullptr;
+		if (!uploaded)
+		{
+			pl_fmt rgba8 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+			if (!rgba8)
+				return fail(Cause::NoFormat, "no rgba8 format");
+			pl_tex_params rawParams{};
+			rawParams.w = texelsPerRow;
+			rawParams.h = request.height;
+			rawParams.format = rgba8;
+			rawParams.sampleable = true;
+			rawParams.host_writable = true;
+			tempRaw = pl_tex_create(gpu, &rawParams);
+			if (!tempRaw)
+				return fail(Cause::RawUploadFailed, "cannot create the raw texture");
+			pl_tex_transfer_params upload{};
+			upload.tex = tempRaw;
+			upload.ptr = const_cast<void*>(data);
+			upload.row_pitch = request.rowBytes;
+			if (!pl_tex_upload(gpu, &upload))
+			{
+				pl_tex_destroy(gpu, &tempRaw);
+				return fail(Cause::RawUploadFailed, "raw upload failed");
+			}
+		}
+		else if (uploaded->params.w != texelsPerRow || uploaded->params.h < request.height)
+			return fail(Cause::UploadedSizeDiffers, "the uploaded frame's size differs");
+		const bool dvFull = request.packing == Packing::DvTunnel && request.fullRange;
+		pl_tex tempRange = nullptr;
+		if (dvFull)
+		{
+			tempRange = CreateDvRangeTable(gpu);
+			if (!tempRange)
+			{
+				if (tempRaw) pl_tex_destroy(gpu, &tempRaw);
+				return fail(Cause::RangeTableFailed, "cannot create the DV range table");
+			}
+		}
+		Cause c = Cause::None;
+		std::string err;
+		const bool ok = DispatchUnpackPass(dispatch, request, uploaded ? uploaded : tempRaw, dstOut, tempRange, timer, c, err);
+		if (tempRange) pl_tex_destroy(gpu, &tempRange);
+		if (tempRaw) pl_tex_destroy(gpu, &tempRaw);
+		if (!ok)
+			return fail(c, err.c_str());
+		return true;
 	}
 
 	bool SourceUnpackGpu::Unpack(const Request& request, const void* data, pl_tex uploaded, pl_tex* out)
@@ -252,54 +388,6 @@ namespace SourceUnpack
 		if (!pl_tex_recreate(gpu, out, &outParams))
 			return Fail(Cause::OutputCreateFailed, "cannot create the P13 plane");
 
-		const char* body = PLANAR16_BODY;
-		switch (request.packing)
-		{
-		case Packing::V210: body = V210_BODY; break;
-		case Packing::Uyvy8: body = UYVY_BODY; break;
-		case Packing::DvTunnel: body = dvFull ? DV_FULL_BODY : DV_LIMITED_BODY; break;
-		default: break;
-		}
-		const int shift = request.packing == Packing::DvTunnel ?
-			static_cast<int>(DolbyVisionTunnelUnpackReference::ContainerShift(request.container, request.rgbBitAlignment == 1)) : 0;
-		const int bigEndian = request.packing == Packing::DvTunnel &&
-			DolbyVisionTunnelUnpackReference::ContainerBigEndian(request.container) ? 1 : 0;
-		pl_shader_desc descriptors[3] = { Sampled("raw", source), Storage("dst", *out), {} };
-		int descriptorCount = 2;
-		if (dvFull)
-			descriptors[descriptorCount++] = Sampled("range_tab", rangeTable);
-		const pl_shader_var variables[4] = {
-			{ pl_var_int("frame_width"), &request.width, false },
-			{ pl_var_int("frame_height"), &request.height, false },
-			{ pl_var_int("shift"), &shift, false },
-			{ pl_var_int("big_endian"), &bigEndian, false } };
-		pl_custom_shader custom{};
-		custom.description = "VideoProcessor capture: P13 luma plane unpack (GPU)";
-		custom.header = UnpackHeader().c_str();
-		custom.body = body;
-		custom.input = PL_SHADER_SIG_NONE;
-		custom.output = PL_SHADER_SIG_NONE;
-		custom.descriptors = descriptors;
-		custom.num_descriptors = descriptorCount;
-		custom.variables = variables;
-		custom.num_variables = 4;
-		custom.compute = true;
-		custom.compute_group_size[0] = 16;
-		custom.compute_group_size[1] = 16;
-		pl_shader sh = pl_dispatch_begin(dispatch);
-		if (!pl_shader_custom(sh, &custom))
-		{
-			pl_dispatch_abort(dispatch, &sh);
-			return Fail(Cause::ShaderRejected, "P13 unpack shader rejected");
-		}
-		pl_dispatch_compute_params compute{};
-		compute.shader = &sh;
-		compute.dispatch_size[0] = (request.width + 15) / 16;
-		compute.dispatch_size[1] = (request.height + 15) / 16;
-		compute.dispatch_size[2] = 1;
-		compute.timer = timer;
-		if (!pl_dispatch_compute(dispatch, &compute))
-			return Fail(Cause::DispatchFailed, "P13 unpack dispatch failed");
-		return true;
+		return DispatchUnpackPass(dispatch, request, source, *out, rangeTable, timer, cause, error);
 	}
 }

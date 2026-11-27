@@ -78,8 +78,9 @@ namespace Vpv
 		{
 			const void* host = nullptr;
 			std::unique_ptr<ICaptureHost> view;
-			// P10 D5 (refs/118): the P13 source ring of this renderer's queued frames. Inert until a reader (the skeleton) declares
-			// itself with SetWanted; fed by the queue walk through core/SourceRingFeed.h (registered with the host binding), released at Begin (CaptureExtension::OnFrame).
+			// P10 D5 / G5 (refs/118, P-08, S-02): the P13 source ring of this renderer's queued frames. Inert until a reader
+			// (the skeleton) declares itself with SetWanted; fed by the queue walk through core/SourceRingFeed.h (registered
+			// with the host binding), graveyard released at Entrance (CaptureExtension::OnFrame, outside m_queueMutex).
 			SourceRing sourceRing;
 		};
 

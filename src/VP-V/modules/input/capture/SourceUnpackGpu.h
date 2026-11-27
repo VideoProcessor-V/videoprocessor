@@ -98,6 +98,11 @@ namespace SourceUnpack
 	// The cause a request would be refused with before any GPU work (None when the geometry and format are accepted).
 	Cause Validate(const Request& request);
 
+	// G5 / R2 owner-fill unpack: writes the luma plane directly into a caller-owned R16 unorm storable texture (`dstOut`)
+	// using the caller's sanctioned `pl_gpu` and `pl_dispatch` (zero private dispatch or output texture creation).
+	bool UnpackToTarget(pl_gpu gpu, pl_dispatch dispatch, const Request& request, const void* data, pl_tex uploaded,
+		pl_tex dstOut, Cause* outCause = nullptr, std::string* outError = nullptr, pl_timer timer = nullptr);
+
 	class SourceUnpackGpu
 	{
 	public:

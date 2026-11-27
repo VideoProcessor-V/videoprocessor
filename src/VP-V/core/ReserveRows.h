@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "AheadCeiling.h"
 #include "ProductCatalog.h"
 #include "ProductGraph.h"
 #include "Products.h"
@@ -67,19 +68,20 @@ inline uint64_t ReserveRowBytes(const ReserveRow& r, const Dims& d)
 
 inline const std::vector<ReserveRow>& ReserveRows()
 {
-    // P13, full-budget: 8 frames + 3 pins, luma + chroma. 11 x (19.7 + 8.3) = 308 MB (A3 item 2: "about 320 MB with chroma",
-    // "about 220 MB luma": 11 x 19.7 = 216.7).
-    // P13, reduced-budget: 4 frames + 3 pins, luma only (the received chroma stays on the coarse grid: plan 99 s4 laptop line).
-    // The reduced figure is a lane choice and a sizing CEILING, not a depth constant; confirmed by the TD round-3 measurement (99c A3 item 2).
+    // P13 reserve sizing ceilings derived strictly from RingWindowFrames + kAheadCeiling + kMaxRingPins (zero hardcoded 8/4 literals; D3):
+    //   Full-budget tier:    RingWindowFrames(1, kAheadCeiling) = 1 lag-1 history + current + kAheadCeiling ahead (6) = 8 frames + kMaxRingPins (3).
+    //   Reduced-budget tier: RingWindowFrames(0, kAheadCeiling / 2) = current + half-ceiling ahead (3) = 4 frames + kMaxRingPins (3), luma only.
+    constexpr uint8_t kFullRingFrames = static_cast<uint8_t>(RingWindowFrames(1u, kAheadCeiling));
+    constexpr uint8_t kReducedRingFrames = static_cast<uint8_t>(RingWindowFrames(0u, kAheadCeiling / 2u));
     // TD roles: the plan 99 s4 :282 inventory mapped onto the six A3 roles / kTd* ids (the per-id assignment is a mapping); the sum is
     // 439.1 MB, inside the 450 MB reserve (99c A3 item 9).
     static const std::vector<ReserveRow> rows = {
-        { ReserveTier::FullBudget, kP13SourceRing, "keyed source ring", 8, kMaxRingPins,
-          (8u + kMaxRingPins) * (kReserveLumaBytesPerFrame4K + kReserveChromaBytesPerFrame4K), Catalog::FlagKind::DeclaredNotAllocated,
-          "A3 item 2: 8 frames + 3 pins, luma 19.7 MB + chroma 8.3 MB per frame at 4K" },
-        { ReserveTier::ReducedBudget, kP13SourceRing, "keyed source ring", 4, kMaxRingPins,
-          (4u + kMaxRingPins) * kReserveLumaBytesPerFrame4K, Catalog::FlagKind::DeclaredNotAllocated,
-          "reduced tier: 4 frames + 3 pins, luma only (sizing choice, lead to confirm)" },
+        { ReserveTier::FullBudget, kP13SourceRing, "keyed source ring", kFullRingFrames, kMaxRingPins,
+          (uint64_t(kFullRingFrames) + kMaxRingPins) * (kReserveLumaBytesPerFrame4K + kReserveChromaBytesPerFrame4K), Catalog::FlagKind::DeclaredNotAllocated,
+          "A3 item 2: RingWindowFrames(1, kAheadCeiling) + kMaxRingPins, luma 19.7 MB + chroma 8.3 MB per frame at 4K" },
+        { ReserveTier::ReducedBudget, kP13SourceRing, "keyed source ring", kReducedRingFrames, kMaxRingPins,
+          (uint64_t(kReducedRingFrames) + kMaxRingPins) * kReserveLumaBytesPerFrame4K, Catalog::FlagKind::DeclaredNotAllocated,
+          "reduced tier: RingWindowFrames(0, kAheadCeiling / 2) + kMaxRingPins, luma only" },
 
         { ReserveTier::FullBudget, kTdMemory, "recent ring", 0, 0, 5u * (kReserveLumaBytesPerFrame4K + kReserveChromaBytesPerFrame4K),
           Catalog::FlagKind::DeclaredNotAllocated, "plan 99 s4: RECENT ring 5 x (19.7 + 8.3) MB" },

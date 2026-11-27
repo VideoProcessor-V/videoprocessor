@@ -47,6 +47,7 @@
     <ClCompile Include="..\VP-V\modules\control\skeleton\RendererHostHelpers.cpp" />
     <ClCompile Include="..\VP-V\modules\motion\consumers\RenderedWarp.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\GpuCaptureUnpack.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\SourceUnpackGpu.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\GpuRgbUnpack.cpp" />
     <ClCompile Include="..\VP-V\modules\input\signal\GpuDolbyVisionTunnelUnpack.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\EarlyUpload.cpp" />

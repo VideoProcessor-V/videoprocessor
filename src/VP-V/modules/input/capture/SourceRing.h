@@ -228,6 +228,12 @@ namespace Vpv
 				return false;
 			}
 
+			// G5 / SA10 non-mutating peek (body out-of-line in CaptureExtension.cpp to keep Bill TU +0): copies metadata
+			// under m_, releases m_ (leaf lock order), calls EarlyUploadHandoff::PeekAttached (NEVER Take()!), and drops
+			// the handoff copy immediately.
+			std::shared_ptr<void> PeekAttached(uint64_t seq, uint64_t epoch, Entry& outEntry,
+				EarlyUploadHandoff::State* observedState = nullptr, bool* found = nullptr) const;
+
 			Stats GetStats() const
 			{
 				std::lock_guard<std::mutex> lock(m_);
