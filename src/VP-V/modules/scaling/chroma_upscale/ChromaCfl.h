@@ -183,18 +183,43 @@ namespace ChromaUpscale
 	}
 
 	// C: the local linear regression of one chroma channel on the luma at the sites, plus the neighbour range.
+	// T1#3 (W4-6.3): WGIF local 3x3 vs (2r+1)^2 variance regularization (Li et al. IEEE TIP 2015) and luma-edge-weighted
+	// (a, b) aggregation (Ochotorena & Yamashita IEEE TIP 2020).
 	struct Regression
 	{
-		Plane a, b;        // box-averaged
+		Plane a, b;        // edge-weighted guided-filter averaged
 		Plane rho2;        // not averaged
 		Plane lo, hi;      // min / max of the chroma over (2 clampR + 1)^2
 	};
 
-	inline Regression Regress(const Plane& ylo, const Plane& cc, int radius, double eps, int clampR)
+	inline double LocalVar3x3(const Plane& p, int x, int y)
+	{
+		double sy = 0.0;
+		for (int j = -1; j <= 1; ++j)
+			for (int i = -1; i <= 1; ++i)
+				sy += p.get(x + i, y + j);
+		const double m = sy / 9.0;
+		double syy = 0.0;
+		for (int j = -1; j <= 1; ++j)
+			for (int i = -1; i <= 1; ++i)
+			{
+				const double d = p.get(x + i, y + j) - m;
+				syy += d * d;
+			}
+		return (std::max)(syy / 9.0, 0.0);
+	}
+
+	inline Regression Regress(const Plane& ylo, const Plane& cc, int radius, double eps, int clampR, double eps1 = -1.0)
 	{
 		const int w = ylo.w, h = ylo.h;
-		const double n = static_cast<double>((2 * radius + 1) * (2 * radius + 1));
-		Plane a(w, h), b(w, h);
+		const int winEdge = 2 * radius + 1;
+		const double n = static_cast<double>(winEdge * winEdge);
+		// WGIF floor (0.001 * L)^2 when passed explicitly, else 0.25 * eps (exact when epsFrac = 0.002).
+		const double wgifEps1 = eps1 > 0.0 ? eps1 : (0.25 * eps);
+		// Window-geometry ratio bounds [1 / (2r+1), 2r+1] derived from the (2r+1) regression window edge.
+		const double gammaMax = static_cast<double>((std::max)(1, winEdge));
+		const double gammaMin = 1.0 / gammaMax;
+		Plane a(w, h), b(w, h), v3(w, h);
 		Regression r;
 		r.rho2 = Plane(w, h); r.lo = Plane(w, h); r.hi = Plane(w, h);
 		for (int y = 0; y < h; ++y)
@@ -213,10 +238,14 @@ namespace ChromaUpscale
 						syy += dy * dy; scc += dc * dc; syc += dy * dc;
 					}
 				const double vY = (std::max)(syy / n, 0.0), vC = (std::max)(scc / n, 0.0), cov = syc / n;
-				const double aa = cov / (vY + eps);
+				const double vY3 = LocalVar3x3(ylo, x, y);
+				v3.at(x, y) = vY3;
+				const double gamma = (std::max)(gammaMin, (std::min)(gammaMax, (vY3 + wgifEps1) / (vY + wgifEps1)));
+				const double regEps = eps / gamma;
+				const double aa = cov / (vY + regEps);
 				a.at(x, y) = aa;
 				b.at(x, y) = mC - aa * mY;
-				r.rho2.at(x, y) = RampMath::Clamp01<double>(cov * cov / ((vY + eps) * (vC + eps)));
+				r.rho2.at(x, y) = RampMath::Clamp01<double>(cov * cov / ((vY + regEps) * (vC + eps)));
 				double lo = 1e300, hi = -1e300;
 				for (int j = -clampR; j <= clampR; ++j)
 					for (int i = -clampR; i <= clampR; ++i)
@@ -230,11 +259,20 @@ namespace ChromaUpscale
 		for (int y = 0; y < h; ++y)
 			for (int x = 0; x < w; ++x)
 			{
-				double sa = 0.0, sb = 0.0;
+				const double yc = ylo.at(x, y);
+				const double sigmaE2 = (std::max)(v3.at(x, y), eps);
+				double sa = 0.0, sb = 0.0, sw = 0.0;
 				for (int j = -radius; j <= radius; ++j)
-					for (int i = -radius; i <= radius; ++i) { sa += a.get(x + i, y + j); sb += b.get(x + i, y + j); }
-				r.a.at(x, y) = sa / n;
-				r.b.at(x, y) = sb / n;
+					for (int i = -radius; i <= radius; ++i)
+					{
+						const double dy = ylo.get(x + i, y + j) - yc;
+						const double wgt = 1.0 / (1.0 + (dy * dy) / sigmaE2);
+						sa += wgt * a.get(x + i, y + j);
+						sb += wgt * b.get(x + i, y + j);
+						sw += wgt;
+					}
+				r.a.at(x, y) = sa / sw;
+				r.b.at(x, y) = sb / sw;
 			}
 		return r;
 	}
@@ -279,7 +317,8 @@ namespace ChromaUpscale
 		double peak = 1.0;
 		for (int i = 0; i < colorDepth; ++i) peak *= 2.0;
 		const double eps = (p.epsFrac * (peak - 1.0)) * (p.epsFrac * (peak - 1.0));
-		const Regression rB = Regress(ylo, ccB, p.radius, eps, p.clampR), rR = Regress(ylo, ccR, p.radius, eps, p.clampR);
+		const double eps1 = (0.001 * (peak - 1.0)) * (0.001 * (peak - 1.0));
+		const Regression rB = Regress(ylo, ccB, p.radius, eps, p.clampR, eps1), rR = Regress(ylo, ccR, p.radius, eps, p.clampR, eps1);
 		// The prediction at the chroma sites (a Ylo + b): its Catmull-Rom is the part of the prediction the Original kernel
 		// already carries, so only the luma-predicted detail beyond it is added to the base (residual form, grain-safe).
 		Plane plB(ylo.w, ylo.h), plR(ylo.w, ylo.h);

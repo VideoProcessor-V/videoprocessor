@@ -103,10 +103,26 @@ if (j.x < cfl_csize.x && j.y < cfl_csize.y) {
     float vY = max(syy / n, 0.0);
     float vCB = max(sccB / n, 0.0), covB = sycB / n;
     float vCR = max(sccR / n, 0.0), covR = sycR / n;
-    float aB = covB / (vY + cfl_eps), bB = mCB - aB * mY;
-    float aR = covR / (vY + cfl_eps), bR = mCR - aR * mY;
-    float rho2B = clamp(covB * covB / ((vY + cfl_eps) * (vCB + cfl_eps)), 0.0, 1.0);
-    float rho2R = clamp(covR * covR / ((vY + cfl_eps) * (vCR + cfl_eps)), 0.0, 1.0);
+    float sy3 = 0.0;
+    for (int jj = -1; jj <= 1; jj++)
+        for (int ii = -1; ii <= 1; ii++)
+            sy3 += sh_lo[cy + jj][cx + ii].x;
+    float mY3 = sy3 / 9.0;
+    float syy3 = 0.0;
+    for (int jj = -1; jj <= 1; jj++)
+        for (int ii = -1; ii <= 1; ii++) {
+            float dy3 = sh_lo[cy + jj][cx + ii].x - mY3;
+            syy3 += dy3 * dy3;
+        }
+    float vY3 = max(syy3 / 9.0, 0.0);
+    float gammaMax = float(max(1, 2 * CFL_R + 1));
+    float gammaMin = 1.0 / gammaMax;
+    float gamma = clamp((vY3 + cfl_eps1) / (vY + cfl_eps1), gammaMin, gammaMax);
+    float regEps = cfl_eps / gamma;
+    float aB = covB / (vY + regEps), bB = mCB - aB * mY;
+    float aR = covR / (vY + regEps), bR = mCR - aR * mY;
+    float rho2B = clamp(covB * covB / ((vY + regEps) * (vCB + cfl_eps)), 0.0, 1.0);
+    float rho2R = clamp(covR * covR / ((vY + regEps) * (vCR + cfl_eps)), 0.0, 1.0);
     float mnB = 1e30, mxB = -1e30, mnR = 1e30, mxR = -1e30;
     for (int jj = -CFL_CLAMPR; jj <= CFL_CLAMPR; jj++)
         for (int ii = -CFL_CLAMPR; ii <= CFL_CLAMPR; ii++) {
@@ -122,9 +138,10 @@ if (j.x < cfl_csize.x && j.y < cfl_csize.y) {
 }
 )GLSL";
 
-			// The guided filter's second box average of a and b, tiled into sh_ab[CFL_AVG_T][CFL_AVG_T] (20x20 for CFL_R=2).
+			// The guided filter's luma-edge-weighted aggregation of a and b (T1#3), tiled into sh_ab and sh_y (20x20 for CFL_R=2).
 			const char* const AVG_HEADER = R"GLSL(
 shared vec4 sh_ab[CFL_AVG_T][CFL_AVG_T];
+shared float sh_y[CFL_AVG_T][CFL_AVG_T];
 )GLSL";
 
 			const char* const AVG_BODY = R"GLSL(
@@ -136,18 +153,37 @@ for (uint idx = li; idx < uint(CFL_AVG_T * CFL_AVG_T); idx += uint(CFL_WG * CFL_
     int tx = int(idx % uint(CFL_AVG_T));
     ivec2 q = ivec2(clamp(org.x - CFL_AVG_H + tx, 0, cfl_csize.x - 1), clamp(org.y - CFL_AVG_H + ty, 0, cfl_csize.y - 1));
     sh_ab[ty][tx] = texelFetch(t_ab, q, 0);
+    sh_y[ty][tx] = texelFetch(t_lo, q, 0).x;
 }
 barrier();
 ivec2 j = org + lid;
 if (j.x < cfl_csize.x && j.y < cfl_csize.y) {
     int cx = lid.x + CFL_AVG_H;
     int cy = lid.y + CFL_AVG_H;
+    float sy3 = 0.0;
+    for (int jj = -1; jj <= 1; jj++)
+        for (int ii = -1; ii <= 1; ii++)
+            sy3 += sh_y[cy + jj][cx + ii];
+    float mY3 = sy3 / 9.0;
+    float syy3 = 0.0;
+    for (int jj = -1; jj <= 1; jj++)
+        for (int ii = -1; ii <= 1; ii++) {
+            float dy3 = sh_y[cy + jj][cx + ii] - mY3;
+            syy3 += dy3 * dy3;
+        }
+    float vY3 = max(syy3 / 9.0, 0.0);
+    float sigmaE2 = max(vY3, cfl_eps);
+    float yc = sh_y[cy][cx];
     vec4 s = vec4(0.0);
+    float sw = 0.0;
     for (int jj = -CFL_R; jj <= CFL_R; jj++)
-        for (int ii = -CFL_R; ii <= CFL_R; ii++)
-            s += sh_ab[cy + jj][cx + ii];
-    float n = float((2 * CFL_R + 1) * (2 * CFL_R + 1));
-    imageStore(o_avg, j, s / n);
+        for (int ii = -CFL_R; ii <= CFL_R; ii++) {
+            float dy = sh_y[cy + jj][cx + ii] - yc;
+            float w = 1.0 / (1.0 + (dy * dy) / sigmaE2);
+            s += w * sh_ab[cy + jj][cx + ii];
+            sw += w;
+        }
+    imageStore(o_avg, j, s / sw);
 }
 )GLSL";
 
@@ -618,14 +654,15 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			double peak = 1.0;
 			for (int i = 0; i < params.colorDepth; ++i) peak *= 2.0;
 			const double eps = (params.cfl.epsFrac * (peak - 1.0)) * (params.cfl.epsFrac * (peak - 1.0));
-			const int stHalo = (std::max)(0, (std::max)(params.cfl.radius, params.cfl.clampR));
+			const double eps1 = (0.001 * (peak - 1.0)) * (0.001 * (peak - 1.0));
+			const int stHalo = (std::max)(1, (std::max)(params.cfl.radius, params.cfl.clampR));
 			const int stTile = kWg + 2 * stHalo;
-			const int avgHalo = (std::max)(0, params.cfl.radius);
+			const int avgHalo = (std::max)(1, params.cfl.radius);
 			const int avgTile = kWg + 2 * avgHalo;
 			const int upTileW = UpTileDim(fx);
 			const int upTileH = UpTileDim(fy);
 			const size_t stShmem = static_cast<size_t>(stTile) * static_cast<size_t>(stTile) * 4u * sizeof(float);
-			const size_t avgShmem = static_cast<size_t>(avgTile) * static_cast<size_t>(avgTile) * 4u * sizeof(float);
+			const size_t avgShmem = static_cast<size_t>(avgTile) * static_cast<size_t>(avgTile) * 5u * sizeof(float);
 			const size_t upShmem = static_cast<size_t>(upTileW) * static_cast<size_t>(upTileH) * 4u * 4u * sizeof(float);
 			const int uSize[2] = { W, H };
 			const int uPsize[2] = { cw, ch };
@@ -638,6 +675,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			const float uScale[2] = { static_cast<float>(fx), static_cast<float>(fy) };
 			const float uShift[2] = { static_cast<float>(sx), static_cast<float>(sy) };
 			const float uEps = static_cast<float>(eps);
+			const float uEps1 = static_cast<float>(eps1);
 			const float uInvCuL = static_cast<float>(1.0 / cuL);
 			const float uInvCuC = static_cast<float>(1.0 / cuC);
 			const float uCuOut = static_cast<float>(cuOut);
@@ -691,24 +729,27 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					v.data(), static_cast<int>(v.size()), cgx, cgy, 0, kWg, kWg))
 					return fail("luma-at-sites pass failed");
 			}
-			// --- C: fused regression and neighbour range (tiled sh_lo[CFL_ST_T][CFL_ST_T]) ---
+			// --- C: fused WGIF regression and neighbour range (tiled sh_lo[CFL_ST_T][CFL_ST_T]) ---
 			{
 				const std::string hdr = DefineInt("CFL_WG", kWg) + DefineInt("CFL_R", params.cfl.radius) +
 					DefineInt("CFL_CLAMPR", params.cfl.clampR) + DefineInt("CFL_ST_H", stHalo) + DefineInt("CFL_ST_T", stTile) + STATS_HEADER;
 				const pl_shader_desc d[4] = { Sampled("t_lo", loTex), Storage("o_ab", abTex), Storage("o_rho", rhoTex), Storage("o_lohi", lohiTex) };
-				const pl_shader_var v[2] = {
+				const pl_shader_var v[3] = {
 					{ pl_var_ivec2("cfl_csize"), uCsize, true },
-					{ pl_var_float("cfl_eps"), &uEps, true } };
-				if (!Pass(dispatch, "VideoProcessor chroma upscale: regression", hdr, STATS_BODY, d, 4, v, 2, cgx, cgy, stShmem, kWg, kWg))
+					{ pl_var_float("cfl_eps"), &uEps, true },
+					{ pl_var_float("cfl_eps1"), &uEps1, true } };
+				if (!Pass(dispatch, "VideoProcessor chroma upscale: regression", hdr, STATS_BODY, d, 4, v, 3, cgx, cgy, stShmem, kWg, kWg))
 					return fail("regression pass failed");
 			}
-			// --- C2: box average of a and b (tiled sh_ab[CFL_AVG_T][CFL_AVG_T]) ---
+			// --- C2: luma-edge-weighted average of a and b (tiled sh_ab + sh_y) ---
 			{
 				const std::string hdr = DefineInt("CFL_WG", kWg) + DefineInt("CFL_R", params.cfl.radius) +
 					DefineInt("CFL_AVG_H", avgHalo) + DefineInt("CFL_AVG_T", avgTile) + AVG_HEADER;
-				const pl_shader_desc d[2] = { Sampled("t_ab", abTex), Storage("o_avg", avgTex) };
-				const pl_shader_var v[1] = { { pl_var_ivec2("cfl_csize"), uCsize, true } };
-				if (!Pass(dispatch, "VideoProcessor chroma upscale: averaging", hdr, AVG_BODY, d, 2, v, 1, cgx, cgy, avgShmem, kWg, kWg))
+				const pl_shader_desc d[3] = { Sampled("t_ab", abTex), Sampled("t_lo", loTex), Storage("o_avg", avgTex) };
+				const pl_shader_var v[2] = {
+					{ pl_var_ivec2("cfl_csize"), uCsize, true },
+					{ pl_var_float("cfl_eps"), &uEps, true } };
+				if (!Pass(dispatch, "VideoProcessor chroma upscale: averaging", hdr, AVG_BODY, d, 3, v, 2, cgx, cgy, avgShmem, kWg, kWg))
 					return fail("averaging pass failed");
 			}
 			// --- D + E: the upsample (tiled active-picture chroma neighborhood + inline grain raw - cc) ---
