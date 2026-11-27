@@ -711,7 +711,7 @@ namespace FallbackCatalog
 	{
 		return conflict ? Engaged("appearance: calibration LUT", "off: the calibration LUT runs before it (set calibration_lut_stage to auto or vp)") : Released("appearance: calibration LUT");
 	}
-	inline Decision AppearanceOutputTransfer(bool unsupported) { return unsupported ? Engaged("appearance: output transfer", "off: unsupported output transfer (PQ, gamma, BT.1886 or sRGB outputs only)") : Released("appearance: output transfer"); }
+	inline Decision AppearanceOutputTransfer(bool unsupported) { return unsupported ? Engaged("appearance: output transfer", "off: unsupported output transfer (PQ, gamma, BT.1886 or sRGB outputs only)") : Released("appearance: output transfer"); } inline Decision AppearanceLut(bool fallback, const std::string& reason = std::string()) { return fallback ? Engaged("appearance: 3D LUT", reason.empty() ? "using analytic path (3D LUT unavailable)" : reason) : Released("appearance: 3D LUT"); }
 	// Adaptive downscale: GPU failures leave plain SSIM (w = 1); a missing SSimDownscaler leaves
 	// libplacebo's downscaler.
 	inline Decision OutputScaling(bool adaptiveRequested, unsigned long long newFailures, bool ssimShaderMissing)

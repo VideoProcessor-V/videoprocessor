@@ -913,9 +913,15 @@ namespace LedDrive
 			int panWidth = 0;
 			if (ReadPanSpeed(sequence, panSpeed, panWidth) && std::isfinite(panSpeed) && panSpeed >= 0.0f)
 			{
-				stats.panSpeedPxPerFrame = panSpeed;
-				stats.panFrameWidth = panWidth;
-				stats.panValid = true;
+				// W4-SEAL-FIX (M-3): fall back to real active/frame width when camera picture rect is empty;
+				// decline pan damping rather than fabricating a hardcoded 1920.0 width if still unknown.
+				const int effectiveWidth = panWidth > 0 ? panWidth : sourceFrameWidth.load(std::memory_order_relaxed);
+				if (effectiveWidth > 0)
+				{
+					stats.panSpeedPxPerFrame = panSpeed;
+					stats.panFrameWidth = effectiveWidth;
+					stats.panValid = true;
+				}
 			}
 		}
 		UpdateCutJudgeFallbackLocked(stats.sceneKnown, stats.sceneWhy);

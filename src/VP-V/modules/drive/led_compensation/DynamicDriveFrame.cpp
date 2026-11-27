@@ -258,6 +258,11 @@ namespace LedDrive
 			// Delta 8 R2 / POD1 HIGH-1: pass actual source luma raster dimensions so grainPitch never
 			// relies on the symmetric (crop.x0 + crop.x1) heuristic under asymmetric/zoomed crops.
 			const pl_tex srcPlane0 = image.num_planes > 0 ? image.planes[0].texture : nullptr;
+			// W4-SEAL-FIX (M-3): feed actual active/frame width to LedDriveModule so P7/P9 pan damping never assumes 1920.0.
+			const double srcCropW = image.crop.x1 - image.crop.x0;
+			const int activeW = (trusted.available && trusted.right > trusted.left) ? (trusted.right - trusted.left)
+				: (srcCropW > 0.0 ? static_cast<int>(std::lround(srcCropW)) : (srcPlane0 ? srcPlane0->params.w : 0));
+			led->SetSourceFrameWidth(activeW);
 			measurement.SetGrain(config.highlightGrainSuppress ? in.grainMap : nullptr, in.grainFloor, image.crop,
 				srcPlane0 ? srcPlane0->params.w : 0, srcPlane0 ? srcPlane0->params.h : 0);
 			// S2 pushes the measurement hook (and tags it) when its slot runs.

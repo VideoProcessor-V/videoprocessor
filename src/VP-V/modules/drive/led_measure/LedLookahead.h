@@ -195,6 +195,7 @@ namespace LedDrive
 		mutable std::mutex geometryMutex;
 		RawMeasureOptions geometry;     // under geometryMutex
 		std::string lastP11LookaheadFallback;   // under geometryMutex
+		std::string loggedP11LookaheadFallback;   // look-ahead thread only
 		std::atomic<unsigned long long> p11LookaheadHits;
 		std::atomic<unsigned long long> p11LookaheadFallbacks;
 		std::vector<float> p11MeanScratch, p11MaxScratch, p11CovScratch;

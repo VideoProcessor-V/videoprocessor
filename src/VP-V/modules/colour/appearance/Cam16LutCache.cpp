@@ -417,6 +417,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 	{
 		if (!gpu)
 		{
+			m_hasKey = false;
 			RecordFallback("CAM16 3D LUT skipped: no GPU device");
 			return nullptr;
 		}
@@ -427,6 +428,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		const Key key = KeyFromParameters(params, m_deviceEpoch);
 		if (!key.valid)
 		{
+			m_hasKey = false;
 			RecordFallback("CAM16 3D LUT skipped: incomplete uniform parameters");
 			return nullptr;
 		}
@@ -523,15 +525,27 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		}
 		if (!pl_mpv_user_shader_set_texture(hook, "AP_LUT3D", lut))
 		{
+			pl_mpv_user_shader_set_texture(hook, "AP_LUT3D", nullptr);
 			RecordFallback("CAM16 3D LUT fallback: pl_mpv_user_shader_set_texture(AP_LUT3D) refused");
 			return false;
 		}
+		m_lastFallbackReason.clear();
 		return true;
 #else
 		(void)hook;
 		(void)lut;
 		RecordFallback("CAM16 3D LUT fallback: PL_VP_MPV_USER_SHADER_SET_TEXTURE unavailable (using analytic path)");
 		return false;
+#endif
+	}
+
+	void Cache::UnbindHook(const pl_hook* hook)
+	{
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+		if (hook)
+			pl_mpv_user_shader_set_texture(hook, "AP_LUT3D", nullptr);
+#else
+		(void)hook;
 #endif
 	}
 

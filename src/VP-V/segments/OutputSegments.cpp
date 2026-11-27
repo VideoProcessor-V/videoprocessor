@@ -15,7 +15,9 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/motion/estimation/P3FieldFill.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
 #include <VP-V/modules/output/dither/DitherNeedGpu.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/core/OutputHookOrder.h>
@@ -40,6 +42,21 @@ namespace OutputSegments
 		: toneShape(toneShapeIn), dvTrims(dvTrimsIn), measure(measureIn), compensation(compensationIn), lut(lutIn),
 		segment(SegmentRunner::kS2FallbackId, SegmentRunner::OutputColourStages(), SegmentRunner::OutputColourEntry())
 	{
+	}
+
+	OutputColourSegment::~OutputColourSegment()
+	{
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+		if (toneP10gBound || toneP10gKeepAlive)
+		{
+			std::vector<const pl_hook*> prevTone;
+			toneShape.Collect(false, prevTone);
+			for (const pl_hook* h : prevTone)
+				pl_mpv_user_shader_set_texture(h, "P10G_TEX", nullptr);
+		}
+#endif
+		toneP10gBound = false;
+		toneP10gKeepAlive.reset();
 	}
 
 	void OutputColourSegment::ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, ToneShapeParams& tone)
@@ -112,6 +129,18 @@ namespace OutputSegments
 		ColourCounts counts;
 		members.clear();
 		memberSlots.clear();
+		// W4-SEAL-FIX (B-1): explicitly unbind P10G_TEX on live toneShape hooks BEFORE dropping
+		// toneP10gKeepAlive, so a freed frame-scoped pl_tex never dangles on a persistent pl_hook.
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+		if (toneP10gBound || toneP10gKeepAlive)
+		{
+			std::vector<const pl_hook*> prevTone;
+			toneShape.Collect(false, prevTone);
+			for (const pl_hook* h : prevTone)
+				pl_mpv_user_shader_set_texture(h, "P10G_TEX", nullptr);
+		}
+#endif
+		toneP10gBound = false;
 		toneP10gKeepAlive.reset();
 		auto note = [this, &hooks](size_t start, Id slot)
 		{
@@ -141,21 +170,30 @@ namespace OutputSegments
 					SetHookParameter(hooks[i], "recovery", f.tone.recovery);
 					SetHookParameter(hooks[i], "grain_gate", f.tone.grainGate);
 					bool bound = false;
+#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
 					if (f.tone.p10gTex != nullptr)
 					{
-#ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
 						bound = pl_mpv_user_shader_set_texture(hooks[i], "P10G_TEX", f.tone.p10gTex);
-						if (!bound && effectiveFallback.empty())
-							effectiveFallback = "P10g GPU bind refused (grain_gate = 1.0)";
-#else
-						if (effectiveFallback.empty())
-							effectiveFallback = "P10g GPU bind unavailable (PL_VP_MPV_USER_SHADER_SET_TEXTURE missing; grain_gate = 1.0)";
-#endif
+						if (!bound)
+						{
+							pl_mpv_user_shader_set_texture(hooks[i], "P10G_TEX", nullptr);
+							if (effectiveFallback.empty())
+								effectiveFallback = "P10g GPU bind refused (grain_gate = 1.0)";
+						}
 					}
+					else
+					{
+						pl_mpv_user_shader_set_texture(hooks[i], "P10G_TEX", nullptr);
+					}
+#else
+					if (f.tone.p10gTex != nullptr && effectiveFallback.empty())
+						effectiveFallback = "P10g GPU bind unavailable (PL_VP_MPV_USER_SHADER_SET_TEXTURE missing; grain_gate = 1.0)";
+#endif
 					anyBound = anyBound || bound;
 					SetHookParameter(hooks[i], "p10g_use_tex", bound ? 1.0 : 0.0);
 					SetHookParameter(hooks[i], "p10g_scale", bound ? f.tone.p10gScale : 1.0);
 				}
+				toneP10gBound = anyBound;
 				if (anyBound)
 					toneP10gKeepAlive = f.tone.p10gKeepAlive;
 				if (f.tone.strength > 0.0 && f.tone.recovery > 0.0)
@@ -208,6 +246,8 @@ namespace OutputSegments
 					else if (f.appearanceLut->LastFallbackReason().empty())
 						f.appearanceLut->RecordFallback("CAM16 3D LUT texture unavailable; using analytic path");
 				}
+				if (!lutBound)
+					Cam16LutCache::Cache::UnbindHook(hooks[i]);
 				SetHookParameter(hooks[i], "apx_use_lut", lutBound ? 1.0 : 0.0);
 			}
 			counts.appearance = hooks.size() - start;
@@ -891,33 +931,40 @@ namespace OutputSegments
 				if (p7Res.Ok() && p7Res.cpu != nullptr && p7Res.cpuBytes > 0)
 				{
 					CameraModel::CameraMotion cam;
+					const double minConfidence = CameraModel::Policy().floor;
 					if (CameraLink::DecodeRecordPod(p7Res.cpu, p7Res.cpuBytes, cam) &&
 						cam.valid && CameraModel::ReasonUsable(cam.reason) &&
-						cam.params.type != CameraModel::ModelType::None)
+						std::isfinite(cam.confidence) && cam.confidence >= minConfidence &&
+						((cam.pairTo == 0 && cam.seq == req.sourceSequence) || cam.pairTo == req.sourceSequence))
 					{
-						// Convert picture-centred H (CameraMotion.h) into frame-pixel coordinates: T(+c) * H * T(-c).
-						const double cx = !cam.picture.Empty()
-							? cam.picture.CentreX()
-							: 0.5 * static_cast<double>(grid.w > 0 ? grid.w : grid.gw * args.blockPx);
-						const double cy = !cam.picture.Empty()
-							? cam.picture.CentreY()
-							: 0.5 * static_cast<double>(grid.h > 0 ? grid.h : grid.gh * args.blockPx);
-						const double* h = cam.params.h;
-						const double m0 = h[0], m1 = h[1], m2 = h[2] - h[0] * cx - h[1] * cy;
-						const double m3 = h[3], m4 = h[4], m5 = h[5] - h[3] * cx - h[4] * cy;
-						const double m6 = h[6], m7 = h[7], m8 = h[8] - h[6] * cx - h[7] * cy;
-						const double hf[9] = {
-							m0 + cx * m6, m1 + cx * m7, m2 + cx * m8,
-							m3 + cy * m6, m4 + cy * m7, m5 + cy * m8,
-							m6,           m7,           m8
-						};
-						bool allFinite = true;
-						for (int k = 0; k < 9; ++k)
+						const CameraModel::Params& active = (cam.smoothed && cam.smoothedParams.type != CameraModel::ModelType::None)
+							? CameraLink::ActiveParams(cam) : cam.params;
+						if (active.type != CameraModel::ModelType::None)
 						{
-							args.homography[k] = static_cast<float>(hf[k]);
-							if (!std::isfinite(args.homography[k])) allFinite = false;
+							// Convert picture-centred H (CameraMotion.h) into frame-pixel coordinates: T(+c) * H * T(-c).
+							const double cx = !cam.picture.Empty()
+								? cam.picture.CentreX()
+								: 0.5 * static_cast<double>(grid.w > 0 ? grid.w : grid.gw * args.blockPx);
+							const double cy = !cam.picture.Empty()
+								? cam.picture.CentreY()
+								: 0.5 * static_cast<double>(grid.h > 0 ? grid.h : grid.gh * args.blockPx);
+							const double* h = active.h;
+							const double m0 = h[0], m1 = h[1], m2 = h[2] - h[0] * cx - h[1] * cy;
+							const double m3 = h[3], m4 = h[4], m5 = h[5] - h[3] * cx - h[4] * cy;
+							const double m6 = h[6], m7 = h[7], m8 = h[8] - h[6] * cx - h[7] * cy;
+							const double hf[9] = {
+								m0 + cx * m6, m1 + cx * m7, m2 + cx * m8,
+								m3 + cy * m6, m4 + cy * m7, m5 + cy * m8,
+								m6,           m7,           m8
+							};
+							bool allFinite = true;
+							for (int k = 0; k < 9; ++k)
+							{
+								args.homography[k] = static_cast<float>(hf[k]);
+								if (!std::isfinite(args.homography[k])) allFinite = false;
+							}
+							args.hasHomography = allFinite;
 						}
-						args.hasHomography = allFinite;
 					}
 				}
 			}

@@ -1248,13 +1248,13 @@ public:
         std::memcpy(dst, it->second->bytes.data(), n);
         return true;
     }
-    // Non-mutating check: true when a Ready CPU memo entry exists in the current epoch (zero Fail() / lastCause_ mutation).
-    bool HasReadyCpu(ProductId id, uint64_t seq, VariantKey v = VariantKey()) const
-    {
-        std::lock_guard<std::mutex> g(mutex_);
-        const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), v });
-        return it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_;
+    // Non-mutating Ready CPU checks (current epoch, zero Fail() mutation / allocation).
+    bool HasReadyCpu(ProductId id, uint64_t seq, VariantKey v = VariantKey(), size_t* outBytes = nullptr) const {
+        std::lock_guard<std::mutex> g(mutex_); const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), v });
+        const bool ok = it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_;
+        if (ok && outBytes) *outBytes = it->second->bytes.size(); return ok;
     }
+    size_t PublishedCpuBytes(ProductId id, uint64_t seq, VariantKey v = VariantKey()) const { size_t n = 0; return HasReadyCpu(id, seq, v, &n) ? n : size_t(0); }
     // Non-mutating ahead admission check sharing the exact single source of truth with Acquire() (POD1-M7, HIGH-3).
     bool CheckAheadAdmitted(ProductId id, uint64_t seq, AcquireCause& causeOut, VariantKey v = VariantKey()) const
     {

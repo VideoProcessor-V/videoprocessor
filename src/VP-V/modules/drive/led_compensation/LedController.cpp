@@ -672,18 +672,21 @@ namespace LedDrive
 			}
 		}
 
-		// W4-6.9 (T2#6): P7 camera pan-energy damping during sustained fast pans (panNorm > 0.005 = 0.5% width/frame).
+		// W4-6.9 (T2#6) + W4-SEAL-FIX (M-3): P7 camera pan-energy damping during sustained fast pans
+		// (panNorm > kPanThreshold = 0.005 = 0.5% picture width/frame). Declines when panFrameWidth <= 0
+		// (never assumes hardcoded 1920.0), and attenuates by the inverse squared speed ratio
+		// E_0 / E = (kPanThreshold / panNorm)^2 (second-order motion-energy law; zero magic constants).
 		// Strictly bypassed for bright cuts, pre-lifts, and upward highlight-ceiling safety (exceeds || highlightFloor > level).
 		double panDamp = 1.0;
-		if (stats.panValid && std::isfinite(stats.panSpeedPxPerFrame) && stats.panSpeedPxPerFrame > 0.0f)
+		if (stats.panValid && std::isfinite(stats.panSpeedPxPerFrame) && stats.panSpeedPxPerFrame > 0.0f && stats.panFrameWidth > 0)
 		{
-			const double width = stats.panFrameWidth > 0 ? static_cast<double>(stats.panFrameWidth) : 1920.0;
-			const double panNorm = static_cast<double>(stats.panSpeedPxPerFrame) / std::max(width, 1.0);
+			const double width = static_cast<double>(stats.panFrameWidth);
+			const double panNorm = static_cast<double>(stats.panSpeedPxPerFrame) / width;
 			constexpr double kPanThreshold = 0.005;   // 0.5% picture width per frame (10 px @ 1080p, 20 px @ 4K)
 			if (panNorm > kPanThreshold)
 			{
-				const double excess = (panNorm - kPanThreshold) / kPanThreshold;
-				panDamp = 1.0 / (1.0 + 4.0 * excess);
+				const double ratio = kPanThreshold / panNorm;
+				panDamp = ratio * ratio;
 			}
 		}
 		// W4-T3C-FIX (M-1): strictly bypass upward pan damping on highlight ceiling safety,

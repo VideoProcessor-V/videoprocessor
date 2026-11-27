@@ -1,5 +1,6 @@
 #include <pch.h>
 #include "LedLookahead.h"
+#include <DebugLog.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h> // S-2a: the axis maximum (one constant, rule 20)
 
 
@@ -249,7 +250,11 @@ namespace LedDrive
 		if (right - left < 3 || bottom - top < 3)
 			return fail("active picture too small");
 
-		const bool full = range >= 0 ? (range == 1) : p11.fullRange;
+		// W4-SEAL-FIX (M-2): P11 blockMeanY carries its own luma-domain contract (RegionEvidence::kMeanY
+		// is always 10-bit studio codes [64..940], so p11.fullRange == false even on full-range captures).
+		// Never let raw source `range == 1` override p11.fullRange and lift studio blacks.
+		(void)range;
+		const bool full = p11.fullRange;
 		LumaValueTable table{};
 		for (int code = 0; code < LUMA_CODES; ++code)
 		{
@@ -421,8 +426,15 @@ namespace LedDrive
 		if (measuredFromP11)
 		{
 			p11LookaheadHits.fetch_add(1, std::memory_order_relaxed);
-			std::lock_guard<std::mutex> lock(geometryMutex);
-			lastP11LookaheadFallback.clear();
+			{
+				std::lock_guard<std::mutex> lock(geometryMutex);
+				lastP11LookaheadFallback.clear();
+			}
+			if (!loggedP11LookaheadFallback.empty())
+			{
+				loggedP11LookaheadFallback.clear();
+				DebugLog::Log("Dynamic Drive look-ahead: P11 fast path active again"); // VPV-FALLBACK Dynamic Drive P11 lookahead: surfaced in DynamicDriveHost::StatusText
+			}
 		}
 		else
 		{
@@ -430,6 +442,11 @@ namespace LedDrive
 			{
 				std::lock_guard<std::mutex> lock(geometryMutex);
 				lastP11LookaheadFallback = p11Fallback;
+			}
+			if (p11Fallback != loggedP11LookaheadFallback)
+			{
+				loggedP11LookaheadFallback = p11Fallback;
+				DebugLog::Log("Dynamic Drive look-ahead: P11 fast path fallback (%s); using raw CPU walk", p11Fallback.c_str()); // VPV-FALLBACK Dynamic Drive P11 lookahead: surfaced in DynamicDriveHost::StatusText
 			}
 			if (!MeasureRawFrame(luma, activePicture, boosted, raw, module.SourceRange(), &options)) return;
 		}

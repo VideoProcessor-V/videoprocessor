@@ -899,6 +899,16 @@ namespace LedDrive
 			led->DrivingProjector() ? "driving the projector" : "not driving the projector (dry run)",
 			driver.lastSentLight, driver.lastLight, driver.lastSentContrast, driver.commands, driver.timeouts,
 			gain.active ? "on" : "off", gain.gain);
-		return text;
+		std::string out(text);
+		const unsigned long long p11Fb = led->P11LookaheadFallbacks();
+		if (p11Fb > 0)
+		{
+			const std::string p11Reason = led->LastP11LookaheadFallback();
+			out += ", lookahead raw-CPU fallback ";
+			out += std::to_string(p11Fb);
+			if (!p11Reason.empty())
+				out += " (" + p11Reason + ")";
+		}
+		return out;
 	}
 }

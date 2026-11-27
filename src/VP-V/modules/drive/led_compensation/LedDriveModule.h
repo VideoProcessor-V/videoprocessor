@@ -97,6 +97,13 @@ namespace LedDrive
 		// look-ahead's reading of the captured frame.
 		void SetSourceRange(int range) { sourceRange.store(range, std::memory_order_relaxed); }
 		int SourceRange() const override { return sourceRange.load(std::memory_order_relaxed); }
+		// W4-SEAL-FIX (M-3): actual active/source picture width (px) for P7/P9 pan-velocity normalisation when camera picture rect is empty.
+		void SetSourceFrameWidth(int width) { sourceFrameWidth.store(width > 0 ? width : 0, std::memory_order_relaxed); }
+		int SourceFrameWidth() const { return sourceFrameWidth.load(std::memory_order_relaxed); }
+		// W4-SEAL-FIX (H-2): visible P11 look-ahead hit / fallback diagnostics for DynamicDriveHost::StatusText.
+		unsigned long long P11LookaheadHits() const { return lookahead.P11LookaheadHits(); }
+		unsigned long long P11LookaheadFallbacks() const { return lookahead.P11LookaheadFallbacks(); }
+		std::string LastP11LookaheadFallback() const { return lookahead.LastP11LookaheadFallback(); }
 		void SubmitPrediction(uint64_t sequence, const FrameStats& predicted) override;
 		// FIX-LED-CUT-U7: the scene-cut reader of this module's measured and look-ahead builders (empty = the default get-or-compute reader
 		// of the skeleton's scene product). Tests inject one here (per module, never a global). Any thread.
@@ -436,6 +443,7 @@ namespace LedDrive
 		std::atomic<uint64_t> lookaheadEpoch{ 0 };
 		void ResetLookaheadLocked();
 		std::atomic<int> sourceRange{ -1 };
+		std::atomic<int> sourceFrameWidth{ 0 };
 		size_t lookaheadDepth = 0;
 		// Review 2026-10-17: NowMs() of the last walk (SetLookaheadDepth; -1
 		// before any), and the depth-0 warning's state (-1 not yet decided,

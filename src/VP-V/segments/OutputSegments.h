@@ -110,7 +110,7 @@ namespace OutputSegments
 	{
 	public:
 		OutputColourSegment(CustomHookChain::Chain& toneShape, CustomHookChain::Chain& dvTrims,
-			LedDrive::MeasurementHook& measure, CustomHookChain::Chain& compensation, CalibrationLutStage::Hook& lut);
+			LedDrive::MeasurementHook& measure, CustomHookChain::Chain& compensation, CalibrationLutStage::Hook& lut); ~OutputColourSegment();
 
 		// Separate form: appends today's S2 hooks to `hooks` (tagging slot hooks through `tag`, the
 		// host's TagSlotHooks) and records them as this frame's S2 members.
@@ -133,7 +133,7 @@ namespace OutputSegments
 		std::vector<const pl_hook*> members;
 		std::vector<PipelineSlots::Id> memberSlots;   // parallel to members
 		SegmentRunner::Segment segment;
-		std::shared_ptr<void> toneP10gKeepAlive;
+		std::shared_ptr<void> toneP10gKeepAlive; bool toneP10gBound = false;
 		std::string lastToneGrainFallback;
 	};
 

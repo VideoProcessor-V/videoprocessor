@@ -39,7 +39,7 @@ namespace Cam16LutCache
 
 		// Binds `lut` to `AP_LUT3D` on `hook` when PL_VP_MPV_USER_SHADER_SET_TEXTURE is available.
 		// On unsupported libplacebo or bind failure, increments LutFallbackCount() visibly and returns false.
-		bool BindToHook(const pl_hook* hook, pl_tex lut);
+		bool BindToHook(const pl_hook* hook, pl_tex lut); static void UnbindHook(const pl_hook* hook);
 
 		// Destroys cached GPU textures and dispatch on the remembered device and bumps DeviceEpoch().
 		void Release();

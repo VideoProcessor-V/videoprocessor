@@ -7,6 +7,7 @@
 #include <VP-V/core/AnalysisLane.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 
 #include <array>
@@ -103,10 +104,11 @@ namespace VpSkeleton
 				return memo.CheckAheadAdmitted(pid, seq, cause);
 			}
 
-			// W4-T3C-FIX (B-1): Lib-safe CRD1/CRD2 (P7) & CSM1 (P9) POD pan-speed decoder (zero CameraLinkCore.cpp link dep).
-			bool DecodeCameraPanPod(const uint8_t* bytes, size_t n, float& panSpeedOut, int& frameWidthOut)
+			// W4-T3C-FIX (B-1) + W4-SEAL-FIX (M-1): Lib-safe CRD1/CRD2 (P7) & CSM1 (P9) POD pan-speed decoder
+			// enforcing confidence >= CameraModel::Policy().floor (0.5) and sequence/pairTo parity.
+			bool DecodeCameraPanPod(const uint8_t* bytes, size_t n, uint64_t expectedSeq, float& panSpeedOut, int& frameWidthOut)
 			{
-				if (!bytes || n < sizeof(uint32_t))
+				if (!bytes || n < sizeof(uint32_t) || expectedSeq == 0u)
 					return false;
 				constexpr uint32_t kSmoothedPodMagic = 0x43534D31u;   // "CSM1" (CameraSmoother.h)
 				CameraLink::detail::Reader r(bytes, n);
@@ -115,14 +117,16 @@ namespace VpSkeleton
 					return false;
 
 				bool valid = false;
+				bool seqMatch = false;
 				uint8_t activeType = 0;
 				uint8_t reasonByte = 0;
+				double confidence = 0.0;
 				double h[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 				int32_t picL = 0, picT = 0, picR = 0, picB = 0;
 
 				if (magic == kSmoothedPodMagic)
 				{
-					(void)r.Get<uint64_t>();   // seq
+					const uint64_t recSeq = r.Get<uint64_t>();   // seq
 					(void)r.Get<double>();     // pairSeconds
 					valid = r.Get<uint8_t>() != 0;
 					(void)r.Get<uint8_t>();    // smoothed
@@ -132,17 +136,21 @@ namespace VpSkeleton
 					activeType = r.Get<uint8_t>();
 					for (int i = 0; i < 9; ++i)
 						h[i] = r.Get<double>();
-					(void)r.Get<double>();     // confidence
+					confidence = r.Get<double>();
 					picL = r.Get<int32_t>();
 					picT = r.Get<int32_t>();
 					picR = r.Get<int32_t>();
 					picB = r.Get<int32_t>();
 					if (!r.ok || activeType > CameraLink::kRecordPodLastModelType || reasonByte > CameraLink::kRecordPodLastReason)
 						return false;
+					seqMatch = (recSeq == expectedSeq);
 				}
 				else if (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV1)
 				{
-					(void)r.Get<uint64_t>(); (void)r.Get<uint64_t>(); (void)r.Get<uint64_t>(); (void)r.Get<double>();
+					const uint64_t recSeq = r.Get<uint64_t>();
+					(void)r.Get<uint64_t>();   // pairFrom
+					const uint64_t recPairTo = r.Get<uint64_t>();
+					(void)r.Get<double>();     // pairSeconds
 					(void)r.Get<uint64_t>(); (void)r.Get<uint64_t>();
 					valid = r.Get<uint8_t>() != 0;
 					const uint8_t mtype = r.Get<uint8_t>();
@@ -157,7 +165,7 @@ namespace VpSkeleton
 						smoothedH[i] = r.Get<double>();
 					for (int i = 0; i < 4; ++i)
 						(void)r.Get<double>();   // rates
-					(void)r.Get<double>();       // confidence
+					confidence = r.Get<double>();
 					for (int i = 0; i < 9; ++i)
 						(void)r.Get<double>();   // signals
 					(void)r.Get<uint8_t>();      // sigFlags
@@ -172,6 +180,7 @@ namespace VpSkeleton
 						|| smoothedType > CameraLink::kRecordPodLastModelType
 						|| reasonByte > CameraLink::kRecordPodLastReason)
 						return false;
+					seqMatch = (recPairTo == expectedSeq) || (recPairTo == 0u && recSeq == expectedSeq);
 					const bool useSmoothed = (flags & 8u) != 0 && smoothedType != static_cast<uint8_t>(CameraModel::ModelType::None);
 					activeType = useSmoothed ? smoothedType : mtype;
 					const double* srcH = useSmoothed ? smoothedH : rawH;
@@ -184,7 +193,10 @@ namespace VpSkeleton
 				}
 
 				const CameraModel::Reason reason = static_cast<CameraModel::Reason>(reasonByte);
-				if (!valid || !CameraModel::ReasonUsable(reason) || activeType == static_cast<uint8_t>(CameraModel::ModelType::None))
+				const double minConfidence = CameraModel::Policy().floor;
+				if (!valid || !seqMatch || !CameraModel::ReasonUsable(reason)
+					|| !std::isfinite(confidence) || confidence < minConfidence
+					|| activeType == static_cast<uint8_t>(CameraModel::ModelType::None))
 					return false;
 				if (!std::isfinite(h[2]) || !std::isfinite(h[5]) || !std::isfinite(h[8]) || std::fabs(h[8]) <= 1e-6)
 					return false;
@@ -491,7 +503,7 @@ namespace VpSkeleton
 							}
 						});
 					if (pr == VpSkeleton::PublishedRead::Copied
-						&& DecodeCameraPanPod(ptr, bytesN, panSpeedPxPerFrame, frameWidth))
+						&& DecodeCameraPanPod(ptr, bytesN, seq, panSpeedPxPerFrame, frameWidth))
 						return true;
 				}
 
@@ -506,7 +518,7 @@ namespace VpSkeleton
 					const size_t sz = knownSizes[i];
 					if (sz <= recBuf.size() && fm.memo->CopyPublished(pid, seq, recBuf.data(), sz))
 					{
-						if (DecodeCameraPanPod(recBuf.data(), sz, panSpeedPxPerFrame, frameWidth))
+						if (DecodeCameraPanPod(recBuf.data(), sz, seq, panSpeedPxPerFrame, frameWidth))
 							return true;
 					}
 				}
@@ -520,7 +532,7 @@ namespace VpSkeleton
 					return false;
 				const VpSkeleton::AcquireResult ar = fm.memo->Acquire(pid, seq, VpSkeleton::AcquireForm::Cpu);
 				return ar.Ok() && ar.cpu != nullptr && ar.cpuBytes > 0
-					&& DecodeCameraPanPod(ar.cpu, ar.cpuBytes, panSpeedPxPerFrame, frameWidth);
+					&& DecodeCameraPanPod(ar.cpu, ar.cpuBytes, seq, panSpeedPxPerFrame, frameWidth);
 			};
 
 			static const size_t kP9Sizes[] = { 211u, 256u };
@@ -563,21 +575,18 @@ namespace VpSkeleton
 			if (!fm.Valid())
 				return false;
 
-			// 2. Non-mutating memo CopyPublished for valid RegionEvidence grid sizes (safe on any thread).
-			const int preferredB = RegionEvidence::BlockSizeFor(frameH);
-			const int candidates[5] = { preferredB, 16, 8, 32, 64 };
-			const size_t kStrideBytes = static_cast<size_t>(RegionEvidence::kPrecursorChannels) * sizeof(float);
-			std::vector<uint8_t> buf;
-			for (int c = 0; c < 5; ++c)
+			// 2. W4-SEAL-FIX (H-2): query exact Ready CPU byte count BEFORE allocating (0 bytes when absent).
+			size_t pubBytes = 0;
+			if (fm.memo->HasReadyCpu(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::VariantKey(), &pubBytes) && pubBytes > 0)
 			{
-				const RegionEvidence::Grid g = RegionEvidence::MakeGrid(frameW, frameH, candidates[c]);
-				const size_t sz = g.Count() * kStrideBytes;
-				if (sz == 0)
-					continue;
-				buf.resize(sz);
-				if (fm.memo->CopyPublished(VpSkeleton::kP11RegionBlockStats, seq, buf.data(), sz)
-					&& UnpackP11Payload(buf.data(), sz, frameW, frameH, outMeanY, outMaxY, outCoverage, gridW, gridH, blockSize))
-					return true;
+				const size_t kStrideBytes = static_cast<size_t>(RegionEvidence::kPrecursorChannels) * sizeof(float);
+				if ((pubBytes % kStrideBytes) == 0)
+				{
+					std::vector<uint8_t> buf(pubBytes);
+					if (fm.memo->CopyPublished(VpSkeleton::kP11RegionBlockStats, seq, buf.data(), pubBytes)
+						&& UnpackP11Payload(buf.data(), pubBytes, frameW, frameH, outMeanY, outMaxY, outCoverage, gridW, gridH, blockSize))
+						return true;
+				}
 			}
 
 			// 3. Render-thread get-or-compute Acquire (guarded so SkeletonMemo::Fail() is never polluted).

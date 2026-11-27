@@ -247,12 +247,12 @@ public:
 		sync(FallbackCatalog::AppearanceShader(shaderMissing));
 		// VPV-FALLBACK room light sensor
 		sync(FallbackCatalog::RoomLightSensor(live && room.sensorHeld, live && room.sensorDecaying, live && room.sensorMissing));
-		// VPV-FALLBACK appearance: L11 reference mode
+		// VPV-FALLBACK appearance: L11 reference mode / calibration LUT / output transfer / 3D LUT
 		sync(FallbackCatalog::AppearanceL11Reference(m_appearanceWanted && m_appearanceDecision.l11Ignored));
-		// VPV-FALLBACK appearance: calibration LUT
 		sync(FallbackCatalog::AppearanceCalibrationLut(m_appearanceWanted && m_appearanceDecision.lutConflict));
 		sync(FallbackCatalog::AppearanceOutputTransfer(m_appearanceWanted && m_appearanceDecision.transferUnsupported));   // VPV-FALLBACK appearance: output transfer
-		m_appearanceStatus = shaderMissing ? "appearance: shader missing (shaders\\vp_cam16_appearance.glsl did not load)" : (m_appearanceWanted ? m_appearanceDecision.status : std::string("appearance: off"));
+		const std::string& lutFb = m_appearanceLut.LastFallbackReason(); const bool lutFallback = live && !lutFb.empty(); sync(FallbackCatalog::AppearanceLut(lutFallback, lutFb));   // VPV-FALLBACK appearance: 3D LUT
+		m_appearanceStatus = shaderMissing ? "appearance: shader missing (shaders\\vp_cam16_appearance.glsl did not load)" : (m_appearanceWanted ? (lutFallback ? m_appearanceDecision.status + " [analytic fallback: " + lutFb + "]" : m_appearanceDecision.status) : std::string("appearance: off"));
 		if (m_appearanceStatus != m_appearanceLogged)   // on change only
 		{
 			{ std::lock_guard<std::mutex> guard(m_appearanceShownMutex); m_appearanceShown = m_appearanceStatus; }
