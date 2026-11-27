@@ -69,6 +69,7 @@ namespace Tests
 			t.power = 2048;
 			t.chromaWeight = 2048;
 			t.saturationGain = 2048;
+			t.msWeight = -1;   // CMv2.9 L2 unspecified sentinel (IVideoFrameFormatter.h zero-inits to 0)
 			dm.trims[dm.trimCount++] = t;
 			return dm;
 		}
