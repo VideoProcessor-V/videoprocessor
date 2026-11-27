@@ -103,6 +103,94 @@ DisplayModeSharedPtr TranslateDeckLinkDisplayMode(BMDDisplayMode displayMode,
 }
 
 
+bool ReadDeckLinkYCbCr12Preference(const ConfigFile& config,
+	DeckLinkCaptureFormatPreferences::YCbCr12Capture& choice, std::string& error)
+{
+	std::string ycc12;
+	if (!config.TryGetString("decklink", "ycbcr_12bit_capture", ycc12))
+		return true;
+	if (!ParseDeckLinkYCbCr12Capture(ycc12, choice))
+	{
+		error = "Invalid [decklink] ycbcr_12bit_capture='" + ycc12 + "'";
+		return false;
+	}
+	return true;
+}
+
+
+EOTF TranslateEOTF(LONGLONG electroOpticalTransferFuncValue, bool* reserved)
+{
+	if (reserved)
+		*reserved = false;
+
+	// CTA-861.3 EOTF values 0..3; reserved values 4..7 map to SDR and set *reserved
+	// (Bug hunt 2 L10: avoids rejecting the whole video state).
+	switch (electroOpticalTransferFuncValue)
+	{
+	case 0:
+		return EOTF::SDR;
+	case 1:
+		return EOTF::HDR;
+	case 2:
+		return EOTF::PQ;
+	case 3:
+		return EOTF::HLG;
+	}
+
+	if (reserved)
+		*reserved = true;
+	return EOTF::SDR;
+}
+
+
+ColorSpace Translate(BMDColorspace colorSpace, uint32_t verticalLines, bool captureDisplayFixes,
+	double frameRateHz, bool* rec601OnOtherRaster)
+{
+	if (rec601OnOtherRaster)
+		*rec601OnOtherRaster = false;
+
+	switch (colorSpace)
+	{
+	case bmdColorspaceRec601:
+		// capture_display_fixes off: Bill's earlier mapping (486 -> UNKNOWN, 576 -> REC_601_576).
+		// On (Bug hunt 2): active picture height 486/480/525 -> REC_601_525, 576/625 -> REC_601_625.
+		if (!captureDisplayFixes)
+		{
+			if (verticalLines == 486)
+				return ColorSpace::UNKNOWN;
+			if (verticalLines == 525)
+				return ColorSpace::REC_601_525;
+			if (verticalLines == 576)
+				return ColorSpace::REC_601_576;
+			if (verticalLines == 625)
+				return ColorSpace::REC_601_625;
+		}
+		else
+		{
+			if (verticalLines == 486 || verticalLines == 480 || verticalLines == 525)
+				return ColorSpace::REC_601_525;
+			if (verticalLines == 576 || verticalLines == 625)
+				return ColorSpace::REC_601_625;
+		}
+
+		// Bug hunt 2 (M1): Rec.601 on any other raster chooses primaries from the
+		// measured frame-rate family instead of throwing.
+		if (rec601OnOtherRaster)
+			*rec601OnOtherRaster = true;
+		return DeckLinkRateIs625Family(frameRateHz) ?
+			ColorSpace::REC_601_625 : ColorSpace::REC_601_525;
+
+	case bmdColorspaceRec709:
+		return ColorSpace::REC_709;
+
+	case bmdColorspaceRec2020:
+		return ColorSpace::BT_2020;
+	}
+
+	throw std::runtime_error("Failed to translate ColorSpace");
+}
+
+
 DisplayModeSharedPtr TranslateDeckLinkDisplayMode(IDeckLinkDisplayMode* mode)
 {
 	// audit 2026-10-16

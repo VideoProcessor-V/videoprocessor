@@ -21,7 +21,6 @@
 
 #include <DebugLog.h>
 #include <VideoState.h>
-#include <AviInfoFrameColorimetry.h>
 
 #include <stdexcept>
 #include <cmath>
@@ -127,44 +126,6 @@ bool MagewellCaptureDevice::SignalDescription::SameFormatAs(
 		colorSpace == other.colorSpace &&
 		hasHdrData == other.hasHdrData &&
 		hdrData == other.hdrData;
-}
-
-
-//
-// Static helpers (audit 2026-10-16)
-//
-
-
-uint64_t MagewellCaptureDevice::MissedFramesBetween(int64_t previousStart100ns,
-	int64_t currentStart100ns, uint32_t framePeriod100ns, uint64_t maxGapFrames)
-{
-	if (framePeriod100ns == 0 || currentStart100ns <= previousStart100ns)
-		return 0;
-	const uint64_t delta = static_cast<uint64_t>(currentStart100ns - previousStart100ns);
-	// Nearest whole number of frame periods; jitter below half a period is 0.
-	const uint64_t periods = (delta + framePeriod100ns / 2) / framePeriod100ns;
-	if (periods <= 1 || periods > maxGapFrames)
-		return 0;
-	return periods - 1;
-}
-
-
-void MagewellCaptureDevice::OrderPrimariesByChromaticity(const double x[3],
-	const double y[3], int& redIndex, int& greenIndex, int& blueIndex)
-{
-	redIndex = 0;
-	for (int i = 1; i < 3; ++i)
-		if (x[i] > x[redIndex])
-			redIndex = i;
-	greenIndex = -1;
-	for (int i = 0; i < 3; ++i)
-	{
-		if (i == redIndex)
-			continue;
-		if (greenIndex < 0 || y[i] > y[greenIndex])
-			greenIndex = i;
-	}
-	blueIndex = 3 - redIndex - greenIndex;
 }
 
 
@@ -302,12 +263,7 @@ void MagewellCaptureDevice::StartCapture(CaptureRunToken captureRunToken)
 	// The GUI records STARTING before this call. Expected setup failures must
 	// report an error and return to READY, so it cannot remain stuck there.
 	m_state.store(CaptureDeviceState::CAPTUREDEVICESTATE_STARTING);
-	{
-		// Bug hunt 2026-10-17: each capture run logs its first HDR InfoFrame.
-		std::lock_guard<std::mutex> lock(m_hdrInfoFrameLogMutex);
-		m_lastHdrInfoFrameLog.clear();
-		m_lastAviInfoFrameLog.clear();
-	}
+	ClearInfoFrameLogCache();
 	HCHANNEL channel = nullptr;
 	try
 	{
@@ -553,73 +509,9 @@ bool MagewellCaptureDevice::ReadHdrInfoFrame(
 		hdr.maximum_frame_average_light_level_msb);
 
 	signal.hasHdrData = true;
-
-	// Bug hunt 2026-10-17: this is read on every signal poll (4 per second)
-	// and on every InfoFrame notification; log it only when it changes.
-	char description[512] = {};
-	_snprintf_s(description, _TRUNCATE,
-		"eotf=%d wire order R,G,B=%d,%d,%d primaries R(%.4f,%.4f) G(%.4f,%.4f) B(%.4f,%.4f) "
-		"white=(%.4f,%.4f) maxLum=%.0f minLum=%.4f maxCLL=%.0f maxFALL=%.0f",
-		(int)hdr.byEOTF, redIndex, greenIndex, blueIndex,
-		signal.hdrData.displayPrimaryRedX, signal.hdrData.displayPrimaryRedY,
-		signal.hdrData.displayPrimaryGreenX, signal.hdrData.displayPrimaryGreenY,
-		signal.hdrData.displayPrimaryBlueX, signal.hdrData.displayPrimaryBlueY,
-		signal.hdrData.whitePointX, signal.hdrData.whitePointY,
-		signal.hdrData.masteringDisplayMaxLuminance,
-		signal.hdrData.masteringDisplayMinLuminance,
-		signal.hdrData.maxCll, signal.hdrData.maxFall);
-	bool changed = false;
-	{
-		std::lock_guard<std::mutex> lock(m_hdrInfoFrameLogMutex);
-		if (m_lastHdrInfoFrameLog != description)
-		{
-			m_lastHdrInfoFrameLog = description;
-			changed = true;
-		}
-	}
-	if (changed)
-		DebugLog::Log("Magewell HDR InfoFrame: %s", description);
+	LogHdrInfoFrameIfChanged((int)hdr.byEOTF, redIndex, greenIndex, blueIndex, signal.hdrData);
 
 	return true;
-}
-
-
-bool MagewellCaptureDevice::ReadAviBt2020(
-	HCHANNEL channel, const SignalDescription& signal) const
-{
-	DWORD validFlags = 0;
-	if (m_sdkInstance->Api().MWGetHDMIInfoFrameValidFlag(channel, &validFlags) != MW_SUCCEEDED ||
-		(validFlags & MWCAP_HDMI_INFOFRAME_MASK_AVI) == 0)
-		return false;
-	HDMI_INFOFRAME_PACKET packet = {};
-	if (m_sdkInstance->Api().MWGetHDMIInfoFramePacket(
-		channel, MWCAP_HDMI_INFOFRAME_ID_AVI, &packet) != MW_SUCCEEDED)
-		return false;
-	// The payload union starts at PB1 (the HDR read above takes byEOTF, PB1,
-	// from the same offset), so the AVI bytes PB1..PB3 are read from there.
-	const uint8_t* payload =
-		reinterpret_cast<const uint8_t*>(&packet.hdrInfoFramePayload);
-	const AviInfoFrameBytes avi = DecodeAviInfoFrameBytes(payload, 3);
-	// Cross-check the AVI pixel encoding with the SDK's RGB status; a mismatch
-	// means the layout assumption does not hold, so the AVI read is ignored.
-	const bool consistent = avi.valid && avi.pixelEncoding == 0 &&
-		signal.colorFormat == MWCAP_VIDEO_COLOR_FORMAT_RGB;
-	char description[160] = {};
-	_snprintf_s(description, _TRUNCATE, "Y=%d C=%d EC=%d bt2020=%d consistent=%d",
-		avi.pixelEncoding, avi.colorimetry, avi.extended, avi.bt2020 ? 1 : 0,
-		consistent ? 1 : 0);
-	bool changed = false;
-	{
-		std::lock_guard<std::mutex> lock(m_hdrInfoFrameLogMutex);
-		if (m_lastAviInfoFrameLog != description)
-		{
-			m_lastAviInfoFrameLog = description;
-			changed = true;
-		}
-	}
-	if (changed)
-		DebugLog::Log("Magewell AVI InfoFrame (RGB input): %s", description);
-	return consistent && avi.bt2020;
 }
 
 
@@ -727,30 +619,7 @@ bool MagewellCaptureDevice::ReadSignal(
 		signal.colorSpace = ColorSpace::REC_709;
 		break;
 	case MWCAP_VIDEO_COLOR_FORMAT_YUV601:
-		if (signal.height > 576)
-		{
-			// Hunt 2 (08 #4): decided by the source's flag. Above 576 lines the
-			// card's YUV601 may be its own default (unverified), so the AVI
-			// InfoFrame's colorimetry decides: a declared BT.601 keeps the BT.601
-			// matrix (the native YCbCr path asks the card for no conversion, so
-			// the renderer's matrix is the only one); no AVI InfoFrame or C = 00
-			// keeps CTA-861's HD default, BT.709, as before.
-			AviColorimetry declared = AviColorimetry::NoData;
-			DWORD validFlags = 0;
-			HDMI_INFOFRAME_PACKET avi = {};
-			if (m_sdkInstance->Api().MWGetHDMIInfoFrameValidFlag(channel, &validFlags) == MW_SUCCEEDED &&
-				(validFlags & MWCAP_HDMI_INFOFRAME_MASK_AVI) != 0 &&
-				m_sdkInstance->Api().MWGetHDMIInfoFramePacket(channel, MWCAP_HDMI_INFOFRAME_ID_AVI, &avi) == MW_SUCCEEDED)
-				declared = DecodeAviColorimetry(avi.aviInfoFramePayload.byColorimetry,
-					avi.aviInfoFramePayload.byExtendedColorimetry);
-			signal.colorSpace = declared == AviColorimetry::Bt601
-				? Rec601ColorSpace(signal.height,
-					signal.frameDuration100ns > 0
-						? (double)MAGEWELL_CLOCK_TICKS_SECOND / signal.frameDuration100ns : 0.0)
-				: ColorSpace::REC_709;
-		}
-		else
-			signal.colorSpace = signal.height == 576 ? ColorSpace::REC_601_576 : ColorSpace::REC_601_525;
+		signal.colorSpace = ResolveYuv601ColorSpace(channel, signal);
 		break;
 	default:
 		// PQ and HLG imply BT.2020 content regardless of what the wire says.
@@ -798,29 +667,12 @@ void MagewellCaptureDevice::ChooseCaptureFormat(
                 encoding=VideoFrameEncoding::BGRA_8BIT;
                 return;
             }
-			// audit 2026-10-16 (BTB/WTW rule, DIV-CAP-02): VP's 8-bit ARGB is full range by
-			// encoding (formatter contract, GPU unpack, analysis); VideoState has
-			// no range field. Asking the card for FULL ARGB from a limited source
-			// makes it expand 16-235 and clip BTB/WTW. A limited 8-bit RGB source
-			// is therefore captured as RGB10 with LIMITED quantization and
-			// delivered as R10l, which VP already treats as limited RGB: the
-			// source's own range is kept, codes scale x4, BTB/WTW survive. Full or
-			// undeclared 8-bit RGB keeps the FULL ARGB route. The DV RGB8 tunnel
-			// (rawRgbTunnel) is never rerouted: its bytes must stay 8-bit RGB.
-			if (!signal.rawRgbTunnel &&
-				signal.quantRange == MWCAP_VIDEO_QUANTIZATION_LIMITED &&
-				supports(MWFOURCC_RGB10))
-			{
-				fourcc = MWFOURCC_RGB10;
-				encoding = VideoFrameEncoding::R10l;
+			if (TryChooseLimitedRgb8AsRgb10(signal, supportedFormats, fourcc, encoding))
 				return;
-			}
 			// SDK FOURCCs describe byte order. The Pro Capture HDMI 4K+
 			// advertises BGRA (B,G,R,A), not ARGB (A,R,G,B).
 			if (supports(MWFOURCC_ARGB))
 			{
-				if (!signal.rawRgbTunnel && signal.quantRange == MWCAP_VIDEO_QUANTIZATION_LIMITED)
-					DebugLog::Log("Magewell: limited-range 8-bit RGB captured as full-range ARGB (card lacks RGB10); BTB/WTW are clipped by the card");
 				fourcc = MWFOURCC_ARGB;
 				encoding = VideoFrameEncoding::ARGB_8BIT;
 				return;
@@ -1260,10 +1112,6 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
     bool pendingRgb24 = false, pendingRaw = false, pendingNative = false;
 	std::vector<DWORD> supportedFormats;
 	bool capturing = false;
-	// audit 2026-10-16: start time (100ns) of the last delivered frame, -1
-	// after any capture (re)start; used to count frames skipped by
-	// MWCAP_VIDEO_FRAME_ID_NEWEST_BUFFERED.
-	int64_t lastDeliveredFrameStart = -1;
 	std::string lastUnsupportedReason;
 	auto lastSignalPoll = std::chrono::steady_clock::now();
 	auto lastFrameNotification = lastSignalPoll;
@@ -1310,12 +1158,11 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		if (++failures >= 5)
 			throw std::runtime_error(message);
 	};
-	// Declared here so unsupportedSignal (above recoverableFault) can see it.
-	bool validPending = false;
+	RecoverableFaultTracker faults;
 	const auto unsupportedSignal = [&](const char* reason)
 	{
         flushRgb24(false);
-		if (haveState && !validPending)  // Bug hunt 2026-10-17: invalid already published
+		if (haveState && !faults.validPending)
 			PublishInvalidVideoState(captureRunToken);
 		if (capturing)
 		{
@@ -1326,60 +1173,27 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		if (!rgbTunnelRange.Restore())
 			throw std::runtime_error("Magewell could not restore input range after an unsupported signal");
 		haveState = false;
-		lastDeliveredFrameStart = -1;  // audit 2026-10-16
 		if (lastUnsupportedReason != reason)
 		{
 			lastUnsupportedReason = reason;
 			Error(CString(reason));
 		}
 	};
-	// Bug hunt 2026-10-17: faults the card recovers from (no buffered frames
-	// for 2 s, a failed MWStartVideoCapture, the capture memory budget, a
-	// slow frame copy) used to throw out of the thread and needed a manual
-	// Restart. Handle them like an unsupported signal: stop, drop the pool,
-	// forget the state, back off and try again from the signal read.
-	// Follow-up: VP is told "invalid" once per fault burst and is not told
-	// "valid" again until the first complete frame after a restart has
-	// arrived (validPending). A locked source sending no frames therefore
-	// stays steadily invalid while the device restarts stay internal, with a
-	// back-off growing to 30 s (RecoverableFaultBackoffMs). One log line per
-	// burst, one on recovery; the GUI error is posted once per burst.
-	unsigned int droppedForBudget = 0;
-	auto lastBudgetDropLog = std::chrono::steady_clock::time_point();
-	bool budgetDropLogged = false;
-	bool budgetStarving = false;
-	auto budgetStarvingSince = std::chrono::steady_clock::time_point();
-	unsigned int recoverableFaults = 0;  // consecutive, reset by a delivered frame
-	auto recoverableRetryAfter = std::chrono::steady_clock::time_point();
-	int lastSignalLock = -1;  // the last signal read: 1 locked, 0 not, -1 none yet
 	const auto recoverableFault = [&](const char* reason)
 	{
-		// magewell_recover_faults off (restore switch): end capture as before.
 		if (!RecoverFaults())
 			throw std::runtime_error(std::string(reason) + "; capture stopped. Restart required");
-		if (haveState && !validPending)
+		if (haveState && !faults.validPending)
 			PublishInvalidVideoState(captureRunToken);
-		validPending = true;
 		if (capturing)
 		{
 			m_sdkInstance->Api().MWStopVideoCapture(channel);
 			capturing = false;
 		}
-		flushRgb24(false);  // Bill's RGB24 packing must finish before the pool is retired
+		flushRgb24(false);
 		buffers.clear();
 		haveState = false;
-		lastDeliveredFrameStart = -1;
-		budgetStarving = false;
-		++recoverableFaults;
-		const auto backoff = std::chrono::milliseconds(m_recoverableBackoffOverrideMs != 0 ?
-			m_recoverableBackoffOverrideMs : RecoverableFaultBackoffMs(recoverableFaults));
-		recoverableRetryAfter = std::chrono::steady_clock::now() + backoff;
-		if (recoverableFaults == 1)
-			DebugLog::Log(
-				"Magewell recoverable capture fault: %s; video held invalid, "
-				"device restarts internally (first in %lld ms, back-off to %u ms)",
-				reason, static_cast<long long>(backoff.count()),
-				RecoverableFaultBackoffMs(~0u));
+		faults.RecordFault(reason, m_recoverableBackoffOverrideMs);
 		if (lastUnsupportedReason != reason)
 		{
 			lastUnsupportedReason = reason;
@@ -1400,12 +1214,8 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
         flushRgb24(false);
         const bool hadState = haveState;
         haveState = false;
-        // VP-V (DIV-CAP-02): Bill's quiet recovery keeps its tiers and no-popup rule, but the valid
-        // state returns with the first complete frame (validPending) instead of at the restart, so a
-        // locked source that sends no frames does not flap invalid/valid (each flip restarts the
-        // renderer), and an invalid state already published is not published again.
-        if (hadState && !validPending) PublishInvalidVideoState(captureRunToken);
-        validPending = true;
+        if (hadState && !faults.validPending) PublishInvalidVideoState(captureRunToken);
+        faults.validPending = true;
         buffers.clear();
         healthySince = {};
         stallAttempts = (std::min)(stallAttempts + 1, 3u);
@@ -1529,13 +1339,8 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 			MWCAP_NOTIFY_HDMI_INFOFRAME_HDR |
 			MWCAP_NOTIFY_HDMI_INFOFRAME_AVI)) != 0;
 
-		// audit 2026-10-16: set when this pass stopped/reconfigured capture, so
-		// a FRAME_BUFFERED bit in the same notification refers to the old stream.
 		bool captureReconfigured = false;
-		// Bug hunt 2026-10-17: hold off after a recoverable fault - but never
-		// past a real signal change (post-merge audit 2026-10-17).
-		if (RecoverableHoldOff(haveState, recoverableFaults, realSignalChange,
-			std::chrono::steady_clock::now(), recoverableRetryAfter))
+		if (faults.ShouldHoldOff(haveState, realSignalChange))
 			continue;
 		if (formatEvent || !haveState)
 		{
@@ -1554,16 +1359,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				continue;
 			}
 			signalFailures = 0;
-			// Post-merge audit 2026-10-17: unlocked -> locked is a new source; its
-			// faults start again from the shortest back-off.
-			if (signal.locked && lastSignalLock == 0 && recoverableFaults > 0)
-			{
-				DebugLog::Log("Magewell: signal locked again; recoverable fault back-off reset (%u fault(s))",
-					recoverableFaults);
-				recoverableFaults = 0;
-				recoverableRetryAfter = std::chrono::steady_clock::time_point();
-			}
-			lastSignalLock = signal.locked ? 1 : 0;
+			faults.OnSignalLockRead(signal.locked);
             // While the SDK override is active, its status range can describe
             // our interpretation rather than the wire. Never guess SDR levels.
             if (rgbTunnelRange.Active() && requestedRaw && !signal.wireRgbRangeKnown)
@@ -1594,7 +1390,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 
 			if (!signal.locked)
 			{
-				if (haveState && !validPending)  // Bug hunt 2026-10-17
+				if (haveState && !faults.validPending)
 				{
 					VideoStateComPtr invalidState = new VideoState();
 					invalidState->valid = false;
@@ -1613,7 +1409,6 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				if (!rgbTunnelRange.Restore())
 					throw std::runtime_error("Magewell could not restore the input range on signal loss");
 				current = signal;
-				lastDeliveredFrameStart = -1;  // audit 2026-10-16
 				continue;
 			}
 
@@ -1628,14 +1423,13 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 					m_sdkInstance->Api().MWStopVideoCapture(channel);
 					capturing = false;
 				}
-				if (haveState && !validPending) PublishInvalidVideoState(captureRunToken);
+				if (haveState && !faults.validPending) PublishInvalidVideoState(captureRunToken);
 				buffers.clear();
 				if (signal.rawRgbTunnel) rgbTunnelRange.Enable();
 				else if (!rgbTunnelRange.Restore())
 					throw std::runtime_error("Magewell could not restore the input range before ordinary capture");
 				current = signal;
-				captureReconfigured = true;  // audit 2026-10-16
-				lastDeliveredFrameStart = -1;
+				captureReconfigured = true;
                 if (current.rawRgbTunnel)
                 {
                     // Preserve an explicit user interpretation for SDR menus;
@@ -1766,9 +1560,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
                 if (recoveringStall) DebugLog::Log("Magewell capture recovery: restarted; awaiting fresh frames");
                 recoveringStall = false;
 
-				// Bug hunt 2026-10-17: after a recoverable fault the valid
-				// state waits for the first complete frame (see validPending).
-				if (!validPending)
+				if (!faults.validPending)
 				{
 					if (!PublishVideoState(current, encoding, captureRunToken))
 						continue;
@@ -1778,14 +1570,8 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				lastFrameNotification = std::chrono::steady_clock::now();
 			}
 
-			// Bug hunt 2026-10-17: pool starvation is also checked on the
-			// signal poll, so it is reported as such even when no further
-			// frame notification arrives to retry the pool.
-			if (haveState && budgetStarving &&
-				std::chrono::steady_clock::now() - budgetStarvingSince >=
-					std::chrono::seconds(1))
+			if (haveState && faults.ConsumeBudgetStarvation())
 			{
-				budgetStarving = false;
 				recoverableFault("Magewell capture memory budget exhausted; renderer holds every buffer");
 				continue;
 			}
@@ -1794,10 +1580,6 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				std::chrono::steady_clock::now() - lastFrameNotification >
 					std::chrono::seconds(2))
 			{
-				// Both stall paths are kept (rehearsal c-item): Bill's quiet
-				// local recovery when output is on and the requests are
-				// unchanged; otherwise VP-V's recoverable fault (Bug hunt
-				// 2026-10-17: was a throw that ended capture).
 				if (m_captureThreadRunning.load(std::memory_order_acquire) &&
 					m_outputCaptureData.load(std::memory_order_acquire) &&
 					m_rawRgbTunnelRequested.load(std::memory_order_acquire) == rawRequest &&
@@ -1808,10 +1590,6 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				continue;
 			}
 
-			// audit 2026-10-16: a notification can carry FRAME_BUFFERED together
-			// with a format bit (InfoFrame/AVI refresh, unchanged format). That
-			// frame used to be dropped; it is captured now unless this pass
-			// reconfigured capture.
 			if (formatEvent &&
 				(captureReconfigured || (notifyStatus & MWCAP_NOTIFY_VIDEO_FRAME_BUFFERED) == 0))
 				continue;
@@ -1850,53 +1628,25 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		}
 
 		if (buffer)
-			budgetStarving = false;
+			faults.budgetStarving = false;
 		else
 		{
-			// Bug hunt 2026-10-17: when the budget cannot cover another buffer
-			// (the renderer holds them all), drop this frame instead of ending
-			// capture; a buffer comes back as soon as the renderer releases one.
-			// A pool held for a whole second is starvation, not a stall: it
-			// invalidates and restarts through recoverableFault.
 			std::shared_ptr<MagewellCaptureBuffer> grown;
-			try
-			{
-				grown = std::make_shared<MagewellCaptureBuffer>(
-					frameSize, m_memoryBudget);
-			}
+			try { grown = std::make_shared<MagewellCaptureBuffer>(frameSize, m_memoryBudget); }
 			catch (const std::exception& exception)
 			{
-				if (!RecoverFaults())
-					throw;   // magewell_recover_faults off: ends capture, as before
-				++droppedForBudget;
-				const auto now = std::chrono::steady_clock::now();
-				if (!budgetStarving)
+				const auto action = faults.OnBudgetGrowException(exception.what(), buffers.size());
+				if (action == RecoverableFaultTracker::BudgetGrowAction::Rethrow)
+					throw;
+				if (action == RecoverableFaultTracker::BudgetGrowAction::TriggerFault)
 				{
-					budgetStarving = true;
-					budgetStarvingSince = now;
-				}
-				else if (now - budgetStarvingSince >= std::chrono::seconds(1))
-				{
-					budgetStarving = false;
 					recoverableFault("Magewell capture memory budget exhausted; renderer holds every buffer");
 					continue;
-				}
-				if (!budgetDropLogged ||
-					now - lastBudgetDropLog >= std::chrono::seconds(10))
-				{
-					DebugLog::Log(
-						"Magewell capture pool cannot grow beyond %u buffers (%s); "
-						"%u frame(s) dropped since last report",
-						static_cast<unsigned int>(buffers.size()),
-						exception.what(), droppedForBudget);
-					budgetDropLogged = true;
-					lastBudgetDropLog = now;
-					droppedForBudget = 0;
 				}
 				++m_missedVideoFrameCount;
 				continue;
 			}
-			budgetStarving = false;
+			faults.budgetStarving = false;
 			buffers.push_back(std::move(grown));
 			buffer = buffers.back().get();
 			bufferIndex = 0;
@@ -2007,7 +1757,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
         }
         if(current.interlaced && frameInfo.bInterlaced && !frameInfo.bSegmentedFrame) {
             const auto order=frameInfo.bTopFieldFirst?DisplayMode::FieldOrder::TopFirst:DisplayMode::FieldOrder::BottomFirst;
-            if(current.fieldOrder!=order){current.fieldOrder=order;if(!validPending&&!PublishVideoState(current,encoding,captureRunToken))continue;}
+            if(current.fieldOrder!=order){current.fieldOrder=order;if(!faults.validPending&&!PublishVideoState(current,encoding,captureRunToken))continue;}
         }
 
 		// Convert the card's P210 into the v210 the renderer expects. Done
@@ -2037,12 +1787,6 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		const timingclocktime_t captureTimestamp =
 			rawCaptureTicks - baseline;
 
-		// audit 2026-10-16: frames skipped by NEWEST_BUFFERED were counted here;
-		// superseded by Bill's CaptureMissedInputFrames below (counting both
-		// would double the missed total). Only the last-start bookkeeping stays.
-		if (static_cast<int64_t>(rawCaptureTicks) > lastDeliveredFrameStart)
-			lastDeliveredFrameStart = static_cast<int64_t>(rawCaptureTicks);
-
 		LONGLONG deviceTime = 0;
 		if (m_sdkInstance->Api().MWGetDeviceTime(channel, &deviceTime) == MW_SUCCEEDED)
 		{
@@ -2057,16 +1801,12 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 		}
 
 
-		// Bug hunt 2026-10-17: the first complete frame after a recoverable
-		// fault is what makes the state valid again.
-		if (validPending)
+		if (faults.validPending)
 		{
 			if (!PublishVideoState(current, encoding, captureRunToken))
 				continue;
-			validPending = false;
+			faults.MarkRecovered();
 			lastUnsupportedReason.clear();
-			DebugLog::Log("Magewell capture recovered after %u restart(s)",
-				recoverableFaults);
 		}
         const uint64_t missed = CaptureMissedInputFrames(lastDeliveredTicks,
             rawCaptureTicks, current.frameDuration100ns);
@@ -2074,7 +1814,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
         if (missed) m_missedVideoFrameCount.fetch_add(missed, std::memory_order_relaxed);
         lastDeliveredTicks = rawCaptureTicks;
 		const uint64_t counter = ++m_capturedVideoFrameCount;
-		recoverableFaults = 0;  // Bug hunt 2026-10-17
+		faults.recoverableFaults = 0;
 
 		VideoFrame videoFrame(
 			buffer->Data(),
@@ -2257,39 +1997,4 @@ ULONG MagewellCaptureDevice::Release(void)
 		delete this;
 
 	return newRefValue;
-}
-
-
-// Bug hunt 2026-10-17: magewell_recover_faults - whether a recoverable capture
-// fault restarts the device internally (on) or ends capture (off).
-namespace
-{
-	std::atomic<bool> g_magewellRecoverFaults{ true };   // magewell_recover_faults
-}
-
-void MagewellCaptureDevice::SetRecoverFaults(bool on)
-{
-	if (g_magewellRecoverFaults.exchange(on) != on)
-		DebugLog::Log("Magewell: recoverable capture faults %s (magewell_recover_faults)",
-			on ? "restart the device internally" : "end capture (restart required)");
-}
-
-bool MagewellCaptureDevice::RecoverFaults()
-{
-	return g_magewellRecoverFaults.load();
-}
-
-// Bug hunt 2026-10-17: delay before the device restart after recoverable fault
-// number `consecutiveFaults` (1-based): 250 ms doubling, capped at 30 s.
-bool MagewellCaptureDevice::RecoverableHoldOff(bool haveState, uint32_t consecutiveFaults, bool realSignalChange,
-	std::chrono::steady_clock::time_point now, std::chrono::steady_clock::time_point retryAfter)
-{
-	return !haveState && consecutiveFaults > 0 && !realSignalChange && now < retryAfter;
-}
-
-uint32_t MagewellCaptureDevice::RecoverableFaultBackoffMs(uint32_t consecutiveFaults)
-{
-	const uint32_t shift = consecutiveFaults == 0 ? 0 :
-		(std::min)(consecutiveFaults - 1, 7u);
-	return (std::min)(250u << shift, 30000u);
 }

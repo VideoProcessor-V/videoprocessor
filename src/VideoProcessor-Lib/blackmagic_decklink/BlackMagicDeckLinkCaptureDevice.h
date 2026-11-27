@@ -122,23 +122,12 @@ private:
 	BMDDisplayMode m_bmdDisplayMode = BMD_DISPLAY_MODE_INVALID;
     BMDFieldDominance m_bmdFieldDominance=bmdUnknownFieldDominance;
 	timingclocktime_t m_ticksPerFrame = TIMING_CLOCK_TIME_INVALID;
-	// audit 2026-10-16: the active mode as the card described it, so modes
-	// missing from the translation table still produce a DisplayMode.
-	long m_modeWidth = 0;
-	long m_modeHeight = 0;
+	long m_modeWidth = 0, m_modeHeight = 0, m_expectedRowBytes = 0;
 	BMDTimeValue m_modeFrameDuration = 0;
 	BMDTimeScale m_modeTimeScale = 0;
-	// audit 2026-10-16: expected GetRowBytes() for the active mode/packing
-	// (0 = unknown, no check), and the rate-limited drop count on mismatch.
-	long m_expectedRowBytes = 0;
 	uint64_t m_frameGeometryDrops = 0;
-	// audit 2026-10-16: the last video state could not be built; frames are
-	// held back until the next state change instead of flowing unannounced.
 	bool m_videoStateRejected = false;
-	// audit 2026-10-16: a profile change forced the streams to stop.
 	std::atomic_bool m_streamsForcedToStop{ false };
-	// audit 2026-10-16: last good hardware clock value, returned when the
-	// clock cannot be read (input released or streams stopped).
 	std::atomic<timingclocktime_t> m_lastClockTicks{ 0 };
 	bool m_videoHasInputSource = false;
 	bool m_videoInvertedVertical = false;
@@ -163,8 +152,6 @@ private:
 
 	// Current state, update through UpdateState()
 	// WARNING: R/W from the capture thread, do not read from other thread
-	// Bug hunt 2 (L2, partial): read by GetTimingClock() on the GUI thread while
-	// SDK notification threads write it.
 	std::atomic<CaptureDeviceState> m_state{ CaptureDeviceState::CAPTUREDEVICESTATE_UNKNOWN };
 	void UpdateState(CaptureDeviceState state);
 
@@ -175,17 +162,21 @@ private:
 	void OnNotifyStatusChanged(BMDDeckLinkStatusID statusID);
 	void OnLinkStatusBusyChange();
 
-	// audit 2026-10-16: COM rule - a new object starts with the creator's
-	// reference (the discoverer Attach()es it). Was uninitialised. Starting at
-	// 1 also keeps the SDK's AddRef/Release pairs made during construction
-	// (profile/notification callback registration) from deleting the object.
 	std::atomic<ULONG> m_refCount{ 1 };
-
-	// Bug hunt 2026-10-17: rate limit for the frame-arrived exception log
-	// (DeckLink frame callback thread only).
 	ULONGLONG m_frameArrivedExceptionLastLogTick = 0;
 	uint64_t m_frameArrivedExceptionCount = 0;
-
-	// audit 2026-10-16: never throws (card state is informational).
+	static double DeliveryModeFps(BMDTimeValue frameDuration, BMDTimeScale timeScale, BMDDisplayMode mode);
+	static void LogClockReadFailure();
+	void TearDownPreviousInput();
+	bool ResolveModeFrameRate(IDeckLinkDisplayMode* newMode, CaptureRunToken token, BMDTimeValue& dur, BMDTimeScale& scale);
+	void RewriteYCbCr12Flags(IDeckLinkDisplayMode* newMode, BMDDetectedVideoInputFormatFlags& flags);
+	void UpdateActiveModeMetrics(IDeckLinkDisplayMode* newMode, BMDPixelFormat fmt, BMDTimeValue dur, BMDTimeScale scale);
+	bool CheckFrameGeometry(IDeckLinkVideoInputFrame* videoFrame);
+	bool ClearLatchedEotfIfNoHdr(IDeckLinkVideoInputFrame* videoFrame);
+	void LogFrameArrivedException(const char* error);
+	void HandleProfileForcedStop();
+	void PopulateValidatedVideoState(VideoState& videoState);
+	void HandleRejectedVideoState(CaptureRunToken token, const char* what);
+	void PopulateCardStateSignalDetails(CaptureDeviceCardState& cardState);
 	void SendCardStateCallbackNoThrow();
 };
