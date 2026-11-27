@@ -289,6 +289,7 @@ if (q.x < size.x && q.y < size.y) {
         g = acc;
     }
 #endif
+    float rs_motion_trust = 1.0;
 #ifdef AD_MOTION
     // Motion-adapted blend: the factor at this output pixel's source position, bilinear
     // between block centres (no hard block edges), scaled by continuum motion_strength.
@@ -306,11 +307,16 @@ if (q.x < size.x && q.y < size.y) {
         ivec2 m0 = ivec2(floor(mpos));
         vec2 mt = mpos - vec2(m0);
         float macc = 0.0;
+        float mtrust = 0.0;
         for (int y = 0; y <= 1; y++)
-            for (int x = 0; x <= 1; x++)
-                macc += (x == 1 ? mt.x : 1.0 - mt.x) * (y == 1 ? mt.y : 1.0 - mt.y) *
-                    texelFetch(motion_map, clamp(m0 + ivec2(x, y), ivec2(0), mwsz - ivec2(1)), 0).r;
+            for (int x = 0; x <= 1; x++) {
+                vec4 mm = texelFetch(motion_map, clamp(m0 + ivec2(x, y), ivec2(0), mwsz - ivec2(1)), 0);
+                float mwt = (x == 1 ? mt.x : 1.0 - mt.x) * (y == 1 ? mt.y : 1.0 - mt.y);
+                macc += mwt * mm.r;
+                mtrust += mwt * clamp(mm.g, 0.0, 1.0);
+            }
         mf = 1.0 - motion_strength * (1.0 - clamp(macc, 0.0, 1.0));
+        rs_motion_trust = clamp(mtrust, 0.0, 1.0);
     }
 #endif
 #ifdef AD_UPSCALE
@@ -434,30 +440,78 @@ float rs_slope(float y)
     float lo = max(c - 1e-3, 0.0), hi = c + 1e-3;
     return (rs_lin(hi) - rs_lin(lo)) / (hi - lo);
 }
+// T2#1 (W4-6.4): B1 shear, continuous confidence, and optional P8 object-boundary gating for STABILISE_GUARD.
+float rs_neighbor_dv(vec4 fn, vec2 fxy, bool f_xy_ok, float vscale)
+{
+    if (!f_xy_ok || ad_nonfinite(fn.z) || ad_nonfinite(fn.x) || ad_nonfinite(fn.y))
+        return 0.0;
+    float nc = clamp(fn.z, 0.0, 1.0);
+    if (!(nc > 0.0))
+        return 0.0;
+    float dv = length((fn.xy - fxy) * vscale);
+    return ad_nonfinite(dv) ? 0.0 : nc * dv;
+}
+float rs_p8_boundary(ivec2 blk, ivec2 fsz)
+{
+#ifdef AD_RS_P8
+    ivec2 p8sz = textureSize(rs_p8, 0);
+    if (p8sz.x <= 0 || p8sz.y <= 0)
+        return 0.0;
+    ivec2 p8lim = p8sz - ivec2(1);
+    ivec2 p8lo = clamp(ivec2(floor((vec2(rs_blk_lo) + vec2(0.5)) * vec2(p8sz) / vec2(max(fsz, ivec2(1))))), ivec2(0), p8lim);
+    ivec2 p8hi = clamp(ivec2(floor((vec2(rs_blk_hi) + vec2(0.5)) * vec2(p8sz) / vec2(max(fsz, ivec2(1))))), p8lo, p8lim);
+    ivec2 p8b = clamp(ivec2(floor((vec2(blk) + vec2(0.5)) * vec2(p8sz) / vec2(max(fsz, ivec2(1))))), p8lo, p8hi);
+    int lc = int(floor(texelFetch(rs_p8, p8b, 0).AD_RS_P8_CH + 0.5)) & 3;
+    int l0 = int(floor(texelFetch(rs_p8, clamp(p8b + ivec2(-1, 0), p8lo, p8hi), 0).AD_RS_P8_CH + 0.5)) & 3;
+    int l1 = int(floor(texelFetch(rs_p8, clamp(p8b + ivec2( 1, 0), p8lo, p8hi), 0).AD_RS_P8_CH + 0.5)) & 3;
+    int l2 = int(floor(texelFetch(rs_p8, clamp(p8b + ivec2( 0,-1), p8lo, p8hi), 0).AD_RS_P8_CH + 0.5)) & 3;
+    int l3 = int(floor(texelFetch(rs_p8, clamp(p8b + ivec2( 0, 1), p8lo, p8hi), 0).AD_RS_P8_CH + 0.5)) & 3;
+    return (lc != l0 || lc != l1 || lc != l2 || lc != l3) ? 1.0 : 0.0;
+#else
+    return 0.0;
+#endif
+}
 #define STABILISE_AND_STORE { \
     const vec3 kr = AD_KW; \
     float r = dot(o.rgb, kr) - dot(fa.rgb, kr); \
     float rs = r; \
     vec2 sps = rs_crop.xy + (s - src_origin) / src_size * rs_crop.zw; \
     ivec2 fsz = textureSize(rs_field, 0); \
-    vec4 f = texelFetch(rs_field, clamp(ivec2(floor(sps / max(rs_block_px, 1.0))), ivec2(0), fsz - ivec2(1)), 0); \
-    bool frame_ok = texelFetch(rs_trust, ivec2(0), 0).r >= rs_min_share; \
-    if (rs_prev_valid > 0.5 && frame_ok && f.z > 0.5 && texelFetch(state, ivec2(0), 0).a < 1.5) { \
-        vec2 sprev = s - (f.xy * rs_vec_scale) * src_size / rs_crop.zw; \
+    ivec2 blk = clamp(ivec2(floor(sps / max(rs_block_px, 1.0))), ivec2(0), fsz - ivec2(1)); \
+    vec4 f = texelFetch(rs_field, blk, 0); \
+    float trust_val = texelFetch(rs_trust, ivec2(0), 0).r; \
+    bool frame_ok = !ad_nonfinite(trust_val) && trust_val >= rs_min_share; \
+    bool f_xy_ok = !ad_nonfinite(f.x) && !ad_nonfinite(f.y); \
+    float conf = (frame_ok && f_xy_ok && !ad_nonfinite(f.z)) ? min(clamp(f.z, 0.0, 1.0), rs_motion_trust) : 0.0; \
+    float vscale = (!ad_nonfinite(rs_vec_scale) && rs_vec_scale > 0.0) ? rs_vec_scale : 1.0; \
+    vec4 fn0 = texelFetch(rs_field, clamp(blk + ivec2(-1, 0), rs_blk_lo, rs_blk_hi), 0); \
+    vec4 fn1 = texelFetch(rs_field, clamp(blk + ivec2( 1, 0), rs_blk_lo, rs_blk_hi), 0); \
+    vec4 fn2 = texelFetch(rs_field, clamp(blk + ivec2( 0,-1), rs_blk_lo, rs_blk_hi), 0); \
+    vec4 fn3 = texelFetch(rs_field, clamp(blk + ivec2( 0, 1), rs_blk_lo, rs_blk_hi), 0); \
+    float shear = 0.0; \
+    shear = max(shear, rs_neighbor_dv(fn0, f.xy, f_xy_ok, vscale)); \
+    shear = max(shear, rs_neighbor_dv(fn1, f.xy, f_xy_ok, vscale)); \
+    shear = max(shear, rs_neighbor_dv(fn2, f.xy, f_xy_ok, vscale)); \
+    shear = max(shear, rs_neighbor_dv(fn3, f.xy, f_xy_ok, vscale)); \
+    float boundary_flag = rs_p8_boundary(blk, fsz); \
+    float hold_gate = smoothstep(0.25, 0.75, conf) * (1.0 - smoothstep(0.5, 2.0, shear)) * (1.0 - boundary_flag); \
+    if (rs_prev_valid > 0.5 && frame_ok && hold_gate > 0.0 && texelFetch(state, ivec2(0), 0).a < 1.5) { \
+        vec2 sprev = s - (f.xy * vscale) * src_size / rs_crop.zw; \
         vec2 qprev = (sprev - src_origin) / src_per_dst; \
         ivec2 psz = textureSize(rs_prev, 0); \
         float rp = texelFetch(rs_prev, clamp(ivec2(floor(qprev)), ivec2(0), psz - ivec2(1)), 0).r; \
-        rs = mix(rp, r, rs_alpha); \
+        float rs_held = mix(rp, r, rs_alpha); \
         float grainy = clamp((1.0 - g) / max(1.0 - rs_grain_floor, 1e-3), 0.0, 1.0); \
-        rs = mix(rs, r, smoothstep(0.25, 0.75, grainy)); \
+        rs_held = mix(rs_held, r, smoothstep(0.25, 0.75, grainy)); \
         if (rs_noise > 0.0) { \
             float lim = rs_noise; \
             if (rs_linear > 0.5) { \
                 float yl = max(dot(fa.rgb, kr), 0.0); \
                 lim *= rs_slope(yl); \
             } \
-            rs = r + clamp(rs - r, -lim, lim); \
+            rs_held = r + clamp(rs_held - r, -lim, lim); \
         } \
+        rs = mix(r, rs_held, hold_gate); \
     } \
     o.rgb += vec3(rs - r); \
     imageStore(rs_out, q, vec4(rs, 0.0, 0.0, 1.0)); \
@@ -1288,6 +1342,8 @@ float rs_slope(float y)
 			stats.meanW = (upscale.on ? upscale.wBase : settings.wBase) * stats.grainScale;
 			stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
 			if (grainPublished) d.push_back(Sampled("grain_level", grainLevel.level, false));   // RGBA32F: texelFetch only
+			const bool guard = stabilise && settings.residualGrainGuard;
+			const bool useRsP8 = guard && motion.cameraLabels != nullptr;
 			if (stabilise)
 			{
 				d.push_back(Sampled("rs_field", motion.field, false));
@@ -1295,6 +1351,8 @@ float rs_slope(float y)
 				// With no previous residual (rs_prev_valid 0) it is bound but not read.
 				d.push_back(Sampled("rs_prev", residual[1 - writeIndex], true));
 				d.push_back(Storage("rs_out", residual[writeIndex]));
+				if (useRsP8)
+					d.push_back(Sampled("rs_p8", motion.cameraLabels, false));
 			}
 			// Full NLS coordinate mapping across grain map, motion map, and published grain level (emitted once).
 			const bool useMapNls = useMap && mapNls.valid;
@@ -1317,9 +1375,13 @@ float rs_slope(float y)
 				(upscale.superresAlpha ? "#define AD_SUPERRES_ALPHA 1\n" : "") +
 				(upscale.oneAxis ? "#define AD_FAITHFUL_ONLY 1\n" : "") +
 				(motionFloor ? "#define AD_MOTION_FLOOR 1\n" : "") : std::string();
-			const bool guard = stabilise && settings.residualGrainGuard;
+			const bool p8UsesAlpha = useRsP8 && motion.cameraLabels->params.format &&
+				motion.cameraLabels->params.format->num_components >= 4;
+			const std::string p8Header = useRsP8
+				? (std::string("#define AD_RS_P8 1\n#define AD_RS_P8_CH ") + (p8UsesAlpha ? "a\n" : "r\n"))
+				: std::string();
 			const std::string header = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
-				std::string(NONFINITE_GLSL) + upHeader +
+				std::string(NONFINITE_GLSL) + upHeader + p8Header +
 				(grainPublished ? std::string("#define AD_GRAIN_PUBLISHED 1\n") : std::string()) +
 				(useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
@@ -1368,6 +1430,23 @@ float rs_slope(float y)
 			const float rsLinear = p->color.transfer == PL_COLOR_TRC_LINEAR ? 1.0f : 0.0f;
 			const float rsGrainFloor = settings.grainFloor;
 			const GuardTransferParams rsTransfer = GuardTransfer(p->orig_color ? *p->orig_color : p->color);
+			int rsBlkLo[2] = { 0, 0 };
+			int rsBlkHi[2] = { 0, 0 };
+			if (guard && motion.field)
+			{
+				const int fbw = motion.field->params.w, fbh = motion.field->params.h;
+				rsBlkHi[0] = (std::max)(0, fbw - 1);
+				rsBlkHi[1] = (std::max)(0, fbh - 1);
+				if (motion.sourceCrop.x1 > motion.sourceCrop.x0 && motion.sourceCrop.y1 > motion.sourceCrop.y0)
+				{
+					const int lx = (std::max)(0, (std::min)(fbw - 1, static_cast<int>(std::floor(motion.sourceCrop.x0 / rsBlockPxVal))));
+					const int ly = (std::max)(0, (std::min)(fbh - 1, static_cast<int>(std::floor(motion.sourceCrop.y0 / rsBlockPxVal))));
+					const int hx = (std::max)(lx, (std::min)(fbw - 1, static_cast<int>(std::ceil(motion.sourceCrop.x1 / rsBlockPxVal)) - 1));
+					const int hy = (std::max)(ly, (std::min)(fbh - 1, static_cast<int>(std::ceil(motion.sourceCrop.y1 / rsBlockPxVal)) - 1));
+					rsBlkLo[0] = lx; rsBlkLo[1] = ly;
+					rsBlkHi[0] = hx; rsBlkHi[1] = hy;
+				}
+			}
 			if (guard)
 			{
 				v.push_back({ pl_var_float("rs_noise"), &rsNoise, true });
@@ -1377,6 +1456,8 @@ float rs_slope(float y)
 				v.push_back({ pl_var_float("rs_a"), &rsTransfer.a, true });
 				v.push_back({ pl_var_float("rs_b"), &rsTransfer.b, true });
 				v.push_back({ pl_var_float("rs_g"), &rsTransfer.g, true });
+				v.push_back({ pl_var_ivec2("rs_blk_lo"), rsBlkLo, true });
+				v.push_back({ pl_var_ivec2("rs_blk_hi"), rsBlkHi, true });
 			}
 			const float mwCrop[4] = { motionSourceCrop.x0, motionSourceCrop.y0,
 				motionSourceCrop.x1 - motionSourceCrop.x0, motionSourceCrop.y1 - motionSourceCrop.y0 };

@@ -37,6 +37,7 @@ namespace AdaptiveDownscaleStage
 		pl_tex field = nullptr;        // the P3 field view (EstimateState::LiveFor): field
 		pl_tex frameTrust = nullptr;   // ... frameTrust
 		pl_tex grainError = nullptr;   // ... grainError
+		pl_tex cameraLabels = nullptr; // T2#1: optional P8 camera labels texture for STABILISE_GUARD boundary gating
 		float minTrustedShare = 0.25f; int fieldBlockPx = 16; float fieldScaleToSourcePx = 1.0f;
 	};
 
