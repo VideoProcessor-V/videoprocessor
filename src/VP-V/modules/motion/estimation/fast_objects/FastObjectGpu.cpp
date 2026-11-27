@@ -265,12 +265,12 @@ void ComputeChannelMad512(
     float maxX = (float)(w - 1);
     float maxY = (float)(h - 1);
 
-    // 64 x 16 = 1,024 stratified Camera-block probes (4 per thread) filtering strictly non-P_SKIP
-    // temporal diffs (|d| > quantFloor = delta_code / sqrt(12)) so codec P_SKIP zero-copies cannot
-    // collapse sigma_diff to 0 (even at 95% P_SKIP, ~51 >= 16 non-zero samples survive).
+    // 64 x 16 = 1,024 stratified Camera-block probes (4 per thread) with coprime permutation
+    // (997 is prime, gcd(997, 1024) == 1 -> bijection over [0..1023]) so sMadBuf[0..511] samples
+    // uniformly across all rows and columns even when >512 non-P_SKIP samples saturate the buffer.
     for (uint stepIdx = 0u; stepIdx < 4u; ++stepIdx)
     {
-        uint sid = tid + stepIdx * 256u;
+        uint sid = ((tid + stepIdx * 256u) * 997u) & 1023u;
         uint gx = sid & 63u;
         uint gy = sid >> 6u;
         int hx = clamp(hxMin + (int)floor((((float)gx + 0.5) / 64.0) * (float)hxSpan), 0, w - 1);
@@ -447,14 +447,14 @@ groupshared uint  sGroupAnyPass; // Threadgroup-wide OR of sCellPass[] (uniform 
 groupshared uint  sGroupAnyOk;   // Threadgroup-wide OR of ok after guard check (uniform early-out)
 
 #if FAST_OBJ_TILE_FAST
-float CurvFromTilePrev(uint r0, float4 abcd, float fx, float fy, bool doFade, float fadeGain)
+float CurvFromTilePrev(uint r0, float fx, float fy, bool doFade, float fadeGain)
 {
     float wx = 0.5 * min(fx, 1.0 - fx);
     float wy = 0.5 * min(fy, 1.0 - fy);
     if (!(wx > 1e-9) && !(wy > 1e-9))
         return 0.0;
     uint r1 = r0 + 23u;
-    float a = abcd.x, b = abcd.y, c = abcd.z, d = abcd.w;
+    float a = sPrevT[r0], b = sPrevT[r0 + 1u], c = sPrevT[r1], d = sPrevT[r1 + 1u];
     float maxD2x = 0.0, maxD2y = 0.0;
     if (wx > 1e-9)
     {
@@ -477,14 +477,14 @@ float CurvFromTilePrev(uint r0, float4 abcd, float fx, float fy, bool doFade, fl
     return bnd;
 }
 
-float CurvFromTileNext(uint r0, float4 abcd, float fx, float fy, bool doFade, float fadeGain)
+float CurvFromTileNext(uint r0, float fx, float fy, bool doFade, float fadeGain)
 {
     float wx = 0.5 * min(fx, 1.0 - fx);
     float wy = 0.5 * min(fy, 1.0 - fy);
     if (!(wx > 1e-9) && !(wy > 1e-9))
         return 0.0;
     uint r1 = r0 + 23u;
-    float a = abcd.x, b = abcd.y, c = abcd.z, d = abcd.w;
+    float a = sNextT[r0], b = sNextT[r0 + 1u], c = sNextT[r1], d = sNextT[r1 + 1u];
     float maxD2x = 0.0, maxD2y = 0.0;
     if (wx > 1e-9)
     {
@@ -508,13 +508,13 @@ float CurvFromTileNext(uint r0, float4 abcd, float fx, float fy, bool doFade, fl
 }
 
 #if FAST_OBJ_HAS_CHROMA
-float CurvFromTilePrevCb(uint r0, float4 abcd, float fx, float fy, bool doFade, float fadeGain)
+float CurvFromTilePrevCb(uint r0, float fx, float fy, bool doFade, float fadeGain)
 {
     float wx = 0.5 * min(fx, 1.0 - fx);
     float wy = 0.5 * min(fy, 1.0 - fy);
     if (!(wx > 1e-9) && !(wy > 1e-9)) return 0.0;
     uint r1 = r0 + 23u;
-    float a = abcd.x, b = abcd.y, c = abcd.z, d = abcd.w;
+    float a = sPrevCb[r0], b = sPrevCb[r0 + 1u], c = sPrevCb[r1], d = sPrevCb[r1 + 1u];
     float maxD2x = 0.0, maxD2y = 0.0;
     if (wx > 1e-9)
     {
@@ -536,13 +536,13 @@ float CurvFromTilePrevCb(uint r0, float4 abcd, float fx, float fy, bool doFade, 
     return bnd;
 }
 
-float CurvFromTileNextCb(uint r0, float4 abcd, float fx, float fy, bool doFade, float fadeGain)
+float CurvFromTileNextCb(uint r0, float fx, float fy, bool doFade, float fadeGain)
 {
     float wx = 0.5 * min(fx, 1.0 - fx);
     float wy = 0.5 * min(fy, 1.0 - fy);
     if (!(wx > 1e-9) && !(wy > 1e-9)) return 0.0;
     uint r1 = r0 + 23u;
-    float a = abcd.x, b = abcd.y, c = abcd.z, d = abcd.w;
+    float a = sNextCb[r0], b = sNextCb[r0 + 1u], c = sNextCb[r1], d = sNextCb[r1 + 1u];
     float maxD2x = 0.0, maxD2y = 0.0;
     if (wx > 1e-9)
     {
@@ -564,13 +564,13 @@ float CurvFromTileNextCb(uint r0, float4 abcd, float fx, float fy, bool doFade, 
     return bnd;
 }
 
-float CurvFromTilePrevCr(uint r0, float4 abcd, float fx, float fy, bool doFade, float fadeGain)
+float CurvFromTilePrevCr(uint r0, float fx, float fy, bool doFade, float fadeGain)
 {
     float wx = 0.5 * min(fx, 1.0 - fx);
     float wy = 0.5 * min(fy, 1.0 - fy);
     if (!(wx > 1e-9) && !(wy > 1e-9)) return 0.0;
     uint r1 = r0 + 23u;
-    float a = abcd.x, b = abcd.y, c = abcd.z, d = abcd.w;
+    float a = sPrevCr[r0], b = sPrevCr[r0 + 1u], c = sPrevCr[r1], d = sPrevCr[r1 + 1u];
     float maxD2x = 0.0, maxD2y = 0.0;
     if (wx > 1e-9)
     {
@@ -592,13 +592,13 @@ float CurvFromTilePrevCr(uint r0, float4 abcd, float fx, float fy, bool doFade, 
     return bnd;
 }
 
-float CurvFromTileNextCr(uint r0, float4 abcd, float fx, float fy, bool doFade, float fadeGain)
+float CurvFromTileNextCr(uint r0, float fx, float fy, bool doFade, float fadeGain)
 {
     float wx = 0.5 * min(fx, 1.0 - fx);
     float wy = 0.5 * min(fy, 1.0 - fy);
     if (!(wx > 1e-9) && !(wy > 1e-9)) return 0.0;
     uint r1 = r0 + 23u;
-    float a = abcd.x, b = abcd.y, c = abcd.z, d = abcd.w;
+    float a = sNextCr[r0], b = sNextCr[r0 + 1u], c = sNextCr[r1], d = sNextCr[r1 + 1u];
     float maxD2x = 0.0, maxD2y = 0.0;
     if (wx > 1e-9)
     {
@@ -621,7 +621,9 @@ float CurvFromTileNextCr(uint r0, float4 abcd, float fx, float fy, bool doFade, 
 }
 #endif
 #endif
+)HLSL";
 
+		const char* const kFastObjectGpuHlslPart3b = R"HLSL(
 // Pass 1: Camera-compensated 3-frame same-polarity residual + exact 4x4 cell upper-bound
 // curvature/Sobel gate + optional half-res Cb/Cr 3-DOF chi^2 + single-barrier 4x4 reduction
 // + fused bounded InterlockedAdd active-cell compaction into <= 4 KB buffer.
@@ -812,9 +814,8 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
     uint isValid = ok ? 1u : 0u;
 
 #if FAST_OBJ_TILE_FAST
+    // Keep ONLY pr0/nr0/pfx/pfy/nfx/nfy live across Stage 1 barriers (frees 24 float4 quad registers!).
     uint pr0 = 0u, nr0 = 0u;
-    float4 pQuad = float4(0.0, 0.0, 0.0, 0.0);
-    float4 nQuad = float4(0.0, 0.0, 0.0, 0.0);
     float pfx = 0.0, pfy = 0.0, nfx = 0.0, nfy = 0.0;
 #else
     float4 qPrevY = float4(0.0, 0.0, 0.0, 0.0), qNextY = float4(0.0, 0.0, 0.0, 0.0);
@@ -823,10 +824,7 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
 #endif
 #if FAST_OBJ_HAS_CHROMA
     float rCb = 0.0, rCr = 0.0, uCb = 0.0, uCr = 0.0, uChi2 = 0.0;
-#if FAST_OBJ_TILE_FAST
-    float4 pQuadCb = float4(0.0, 0.0, 0.0, 0.0), nQuadCb = float4(0.0, 0.0, 0.0, 0.0);
-    float4 pQuadCr = float4(0.0, 0.0, 0.0, 0.0), nQuadCr = float4(0.0, 0.0, 0.0, 0.0);
-#else
+#if !FAST_OBJ_TILE_FAST
     float4 qPrevCb = float4(0.0, 0.0, 0.0, 0.0), qNextCb = float4(0.0, 0.0, 0.0, 0.0);
     int2 bPrevCb = int2(0, 0), bNextCb = int2(0, 0);
     float2 fPrevCb = float2(0.0, 0.0), fNextCb = float2(0.0, 0.0);
@@ -853,7 +851,7 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
         int px0 = (int)floor(cpx), py0 = (int)floor(cpy);
         pfx = cpx - (float)px0; pfy = cpy - (float)py0;
         pr0 = (uint)(py0 - prevOy) * 23u + (uint)(px0 - prevOx);
-        pQuad = float4(sPrevT[pr0], sPrevT[pr0 + 1u], sPrevT[pr0 + 23u], sPrevT[pr0 + 24u]);
+        float4 pQuad = float4(sPrevT[pr0], sPrevT[pr0 + 1u], sPrevT[pr0 + 23u], sPrevT[pr0 + 24u]);
         float prevY = (pQuad.x * (1.0 - pfx) + pQuad.y * pfx) * (1.0 - pfy) +
                       (pQuad.z * (1.0 - pfx) + pQuad.w * pfx) * pfy;
         if (fadePrev && abs(fadeCfg.x) > 1e-6) prevY = (prevY - fadeCfg.y) / fadeCfg.x;
@@ -863,7 +861,7 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
         int nx0 = (int)floor(cnx), ny0 = (int)floor(cny);
         nfx = cnx - (float)nx0; nfy = cny - (float)ny0;
         nr0 = (uint)(ny0 - nextOy) * 23u + (uint)(nx0 - nextOx);
-        nQuad = float4(sNextT[nr0], sNextT[nr0 + 1u], sNextT[nr0 + 23u], sNextT[nr0 + 24u]);
+        float4 nQuad = float4(sNextT[nr0], sNextT[nr0 + 1u], sNextT[nr0 + 23u], sNextT[nr0 + 24u]);
         float nextY = (nQuad.x * (1.0 - nfx) + nQuad.y * nfx) * (1.0 - nfy) +
                       (nQuad.z * (1.0 - nfx) + nQuad.w * nfx) * nfy;
         if (fadeNext && abs(fadeCfg.z) > 1e-6) nextY = (nextY - fadeCfg.w) / fadeCfg.z;
@@ -884,23 +882,24 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
         if (hasChroma)
         {
 #if FAST_OBJ_TILE_FAST
-            // Shared-tile 3-DOF Chroma fast path: reuse pr0/nr0/pfx/pfy/nfx/nfy with ZERO extra texture fetches!
+            // Shared-tile 3-DOF Chroma fast path: reuse pr0/nr0/pfx/pfy/nfx/nfy with ZERO extra texture fetches
+            // and ZERO float4 quads kept live across Stage 1 barriers (re-read from TGSM in Stage 2 only).
             float curCb = sCurCb[(gtid.y + 1u) * 19u + (gtid.x + 1u)];
-            pQuadCb = float4(sPrevCb[pr0], sPrevCb[pr0 + 1u], sPrevCb[pr0 + 23u], sPrevCb[pr0 + 24u]);
+            float4 pQuadCb = float4(sPrevCb[pr0], sPrevCb[pr0 + 1u], sPrevCb[pr0 + 23u], sPrevCb[pr0 + 24u]);
             float prevCb = (pQuadCb.x * (1.0 - pfx) + pQuadCb.y * pfx) * (1.0 - pfy) +
                            (pQuadCb.z * (1.0 - pfx) + pQuadCb.w * pfx) * pfy;
             if (fadePrev && abs(fadeCfg.x) > 1e-6) prevCb = (prevCb - fadeCfg.y) / fadeCfg.x;
-            nQuadCb = float4(sNextCb[nr0], sNextCb[nr0 + 1u], sNextCb[nr0 + 23u], sNextCb[nr0 + 24u]);
+            float4 nQuadCb = float4(sNextCb[nr0], sNextCb[nr0 + 1u], sNextCb[nr0 + 23u], sNextCb[nr0 + 24u]);
             float nextCb = (nQuadCb.x * (1.0 - nfx) + nQuadCb.y * nfx) * (1.0 - nfy) +
                            (nQuadCb.z * (1.0 - nfx) + nQuadCb.w * nfx) * nfy;
             if (fadeNext && abs(fadeCfg.z) > 1e-6) nextCb = (nextCb - fadeCfg.w) / fadeCfg.z;
 
             float curCr = sCurCr[(gtid.y + 1u) * 19u + (gtid.x + 1u)];
-            pQuadCr = float4(sPrevCr[pr0], sPrevCr[pr0 + 1u], sPrevCr[pr0 + 23u], sPrevCr[pr0 + 24u]);
+            float4 pQuadCr = float4(sPrevCr[pr0], sPrevCr[pr0 + 1u], sPrevCr[pr0 + 23u], sPrevCr[pr0 + 24u]);
             float prevCr = (pQuadCr.x * (1.0 - pfx) + pQuadCr.y * pfx) * (1.0 - pfy) +
                            (pQuadCr.z * (1.0 - pfx) + pQuadCr.w * pfx) * pfy;
             if (fadePrev && abs(fadeCfg.x) > 1e-6) prevCr = (prevCr - fadeCfg.y) / fadeCfg.x;
-            nQuadCr = float4(sNextCr[nr0], sNextCr[nr0 + 1u], sNextCr[nr0 + 23u], sNextCr[nr0 + 24u]);
+            float4 nQuadCr = float4(sNextCr[nr0], sNextCr[nr0 + 1u], sNextCr[nr0 + 23u], sNextCr[nr0 + 24u]);
             float nextCr = (nQuadCr.x * (1.0 - nfx) + nQuadCr.y * nfx) * (1.0 - nfy) +
                            (nQuadCr.z * (1.0 - nfx) + nQuadCr.w * nfx) * nfy;
             if (fadeNext && abs(fadeCfg.z) > 1e-6) nextCr = (nextCr - fadeCfg.w) / fadeCfg.z;
@@ -1023,11 +1022,11 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
         if (rY != 0.0)
         {
 #if FAST_OBJ_TILE_FAST
-            float bPrevY = CurvFromTilePrev(pr0, pQuad, pfx, pfy, fadePrev, fadeCfg.x);
+            float bPrevY = CurvFromTilePrev(pr0, pfx, pfy, fadePrev, fadeCfg.x);
             float bilinY = 0.0;
             if (bPrevY > 0.0)
             {
-                float bNextY = CurvFromTileNext(nr0, nQuad, nfx, nfy, fadeNext, fadeCfg.z);
+                float bNextY = CurvFromTileNext(nr0, nfx, nfy, fadeNext, fadeCfg.z);
                 bilinY = min(bPrevY, bNextY);
             }
             float regY = 0.0;
@@ -1087,11 +1086,11 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
             if (rCb != 0.0)
             {
 #if FAST_OBJ_TILE_FAST
-                float bPrevC = CurvFromTilePrevCb(pr0, pQuadCb, pfx, pfy, fadePrev, fadeCfg.x);
+                float bPrevC = CurvFromTilePrevCb(pr0, pfx, pfy, fadePrev, fadeCfg.x);
                 float bilinCb = 0.0;
                 if (bPrevC > 0.0)
                 {
-                    float bNextC = CurvFromTileNextCb(nr0, nQuadCb, nfx, nfy, fadeNext, fadeCfg.z);
+                    float bNextC = CurvFromTileNextCb(nr0, nfx, nfy, fadeNext, fadeCfg.z);
                     bilinCb = min(bPrevC, bNextC);
                 }
                 float regCb = 0.0;
@@ -1128,11 +1127,11 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
             if (rCr != 0.0)
             {
 #if FAST_OBJ_TILE_FAST
-                float bPrevR = CurvFromTilePrevCr(pr0, pQuadCr, pfx, pfy, fadePrev, fadeCfg.x);
+                float bPrevR = CurvFromTilePrevCr(pr0, pfx, pfy, fadePrev, fadeCfg.x);
                 float bilinCr = 0.0;
                 if (bPrevR > 0.0)
                 {
-                    float bNextR = CurvFromTileNextCr(nr0, nQuadCr, nfx, nfy, fadeNext, fadeCfg.z);
+                    float bNextR = CurvFromTileNextCr(nr0, nfx, nfy, fadeNext, fadeCfg.z);
                     bilinCr = min(bPrevR, bNextR);
                 }
                 float regCr = 0.0;
@@ -1446,6 +1445,7 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 		std::string s(kFastObjectGpuHlslPart1);
 		s += kFastObjectGpuHlslPart2;
 		s += kFastObjectGpuHlslPart3;
+		s += kFastObjectGpuHlslPart3b;
 		s += kFastObjectGpuHlslPart4;
 		return s;
 	}
@@ -2223,6 +2223,7 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 			uint32_t cellH = 0;
 			uint32_t maxActiveCells = kMaxActiveCells;
 			uint32_t submittedCompactCap = kMaxActiveCells;
+			uint32_t stagingCap = kMaxActiveCells;
 			uint32_t abstainReason = AbstainReason::None;
 			bool chromaUsed = false;
 			bool causalMode = false;
@@ -2271,7 +2272,7 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 		int readHead = 0;
 		int pending = 0;
 
-		bool CreateCompactAndStaging(ID3D11Device* dev, uint32_t newCap)
+		bool CreateCompactBuffer(ID3D11Device* dev, uint32_t newCap)
 		{
 			const UINT elemCount = newCap + 2u; // Slot 0 header + slot 1 MAD noise + [2..newCap+1] cells
 			D3D11_BUFFER_DESC sbd = {};
@@ -2293,25 +2294,74 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 			if (FAILED(dev->CreateUnorderedAccessView(newBuf.Get(), &uavd, &newUav)))
 				return false;
 
+			// D3D11 ref-counts old compactBuf for any in-flight CopyResource still reading it.
+			compactBuf = newBuf;
+			compactUav = newUav;
+			compactCapacity = newCap;
+			return true;
+		}
+
+		bool CreateStagingBuffer(ID3D11Device* dev, uint32_t newCap, ComPtr<ID3D11Buffer>& outStaging)
+		{
+			const UINT elemCount = newCap + 2u;
 			D3D11_BUFFER_DESC stgDesc = {};
 			stgDesc.ByteWidth = elemCount * sizeof(GpuActiveCell);
 			stgDesc.Usage = D3D11_USAGE_STAGING;
 			stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 			stgDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
 			stgDesc.StructureByteStride = sizeof(GpuActiveCell);
+			return SUCCEEDED(dev->CreateBuffer(&stgDesc, nullptr, &outStaging));
+		}
+
+		bool CreateCompactAndStaging(ID3D11Device* dev, uint32_t newCap)
+		{
 			ComPtr<ID3D11Buffer> newStaging[kStagingRingSlots];
 			for (int i = 0; i < kStagingRingSlots; ++i)
 			{
-				if (FAILED(dev->CreateBuffer(&stgDesc, nullptr, &newStaging[i])))
+				if (!CreateStagingBuffer(dev, newCap, newStaging[i]))
 					return false;
 			}
-
-			compactBuf = newBuf;
-			compactUav = newUav;
+			if (!CreateCompactBuffer(dev, newCap))
+				return false;
 			for (int i = 0; i < kStagingRingSlots; ++i)
+			{
 				ring[i].staging = newStaging[i];
-			compactCapacity = newCap;
+				ring[i].stagingCap = newCap;
+			}
 			return true;
+		}
+
+		bool UpgradeIdleStagingSlots(ID3D11Device* dev)
+		{
+			for (int i = 0; i < kStagingRingSlots; ++i)
+			{
+				if (!ring[i].inFlight && ring[i].stagingCap < compactCapacity)
+				{
+					ComPtr<ID3D11Buffer> newStg;
+					if (!CreateStagingBuffer(dev, compactCapacity, newStg))
+						return false;
+					ring[i].staging = newStg;
+					ring[i].stagingCap = compactCapacity;
+				}
+			}
+			return true;
+		}
+
+		size_t ComputeActualVramBytes() const
+		{
+			if (!cbParams)
+				return 0;
+			const size_t w = static_cast<size_t>(std::max(0, allocW));
+			const size_t h = static_cast<size_t>(std::max(0, allocH));
+			const size_t cellW = (w + static_cast<size_t>(kCellSizeHalfPx) - 1u) / static_cast<size_t>(kCellSizeHalfPx);
+			const size_t cellH = (h + static_cast<size_t>(kCellSizeHalfPx) - 1u) / static_cast<size_t>(kCellSizeHalfPx);
+			const size_t zMapBytes = allocZMap ? (w * h * 4u) : 0u;
+			const size_t cellGridBytes = allocCellGrid ? (cellW * cellH * 16u) : 0u;
+			const size_t compactBytes = static_cast<size_t>(compactCapacity + 2u) * sizeof(GpuActiveCell);
+			size_t stagingBytes = 0;
+			for (int i = 0; i < kStagingRingSlots; ++i)
+				stagingBytes += static_cast<size_t>(ring[i].stagingCap + 2u) * sizeof(GpuActiveCell);
+			return zMapBytes + cellGridBytes + compactBytes + stagingBytes + 16u + sizeof(GpuParamsCB);
 		}
 
 		void ReleaseFrameResources()
@@ -2339,6 +2389,7 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 				ring[i].tsEnd.Reset();
 				ring[i].inFlight = false;
 				ring[i].timingQueried = false;
+				ring[i].stagingCap = kMaxActiveCells;
 			}
 			noiseSrv.Reset();
 			noiseUav.Reset();
@@ -2602,25 +2653,29 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 			}
 		}
 
-		// Lazily upgrade compact+staging tier from 256 -> 2048 slots once pending ring drains (zero leaks, atomic swap).
-		if (impl_->pendingCapacityUpgrade && impl_->pending == 0 && impl_->compactCapacity < kMaxActiveCellsCeiling)
+		// Lazily upgrade compactBuf immediately (never gated on pending == 0 so steady-state 3-slot async
+		// pipelining never deadlocks; D3D11 ref-counts old compactBuf for in-flight CopyResource sources).
+		// CapacityUpgradeCount increments ONCE when the actual upgrade executes (PROD-H1).
+		if (impl_->pendingCapacityUpgrade && impl_->compactCapacity < kMaxActiveCellsCeiling)
 		{
-			if (!impl_->CreateCompactAndStaging(dev, kMaxActiveCellsCeiling))
+			if (!impl_->CreateCompactBuffer(dev, kMaxActiveCellsCeiling))
 			{
-				SetFailure(GpuFailure::ResourceCreate, "CreateCompactAndStaging(expanded 2048) failed");
+				SetFailure(GpuFailure::ResourceCreate, "CreateCompactBuffer(expanded 2048) failed");
 				return false;
 			}
 			impl_->pendingCapacityUpgrade = false;
-			allocatedVramBytes_ = EstimatedVramBytes(
-				impl_->allocW > 0 ? impl_->allocW : width,
-				impl_->allocH > 0 ? impl_->allocH : height,
-				impl_->allocZMap, true, impl_->allocCellGrid, impl_->compactCapacity);
+			++impl_->capacityUpgrades;
+		}
+		if (!impl_->UpgradeIdleStagingSlots(dev))
+		{
+			SetFailure(GpuFailure::ResourceCreate, "UpgradeIdleStagingSlots(expanded 2048) failed");
+			return false;
 		}
 
 		if (impl_->allocW == width && impl_->allocH == height &&
 			impl_->allocZMap == writeZMap && impl_->allocCellGrid == writeCellGrid)
 		{
-			allocatedVramBytes_ = EstimatedVramBytes(width, height, writeZMap, true, writeCellGrid, impl_->compactCapacity);
+			allocatedVramBytes_ = impl_->ComputeActualVramBytes();
 			return true;
 		}
 
@@ -2645,7 +2700,7 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 				FAILED(dev->CreateShaderResourceView(impl_->zMapTex.Get(), nullptr, &impl_->zMapSrv)))
 			{
 				impl_->ReleaseFrameResources();
-				allocatedVramBytes_ = EstimatedVramBytes(1, 1, false, true, false, impl_->compactCapacity);
+				allocatedVramBytes_ = impl_->ComputeActualVramBytes();
 				SetFailure(GpuFailure::ResourceCreate, "CreateTexture2D(zMap) failed");
 				return false;
 			}
@@ -2667,7 +2722,7 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 				FAILED(dev->CreateShaderResourceView(impl_->cellGridTex.Get(), nullptr, &impl_->cellGridSrv)))
 			{
 				impl_->ReleaseFrameResources();
-				allocatedVramBytes_ = EstimatedVramBytes(1, 1, false, true, false, impl_->compactCapacity);
+				allocatedVramBytes_ = impl_->ComputeActualVramBytes();
 				SetFailure(GpuFailure::ResourceCreate, "CreateTexture2D(cellGrid) failed");
 				return false;
 			}
@@ -2677,7 +2732,7 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 		impl_->allocH = height;
 		impl_->allocZMap = writeZMap;
 		impl_->allocCellGrid = writeCellGrid;
-		allocatedVramBytes_ = EstimatedVramBytes(width, height, writeZMap, true, writeCellGrid, impl_->compactCapacity);
+		allocatedVramBytes_ = impl_->ComputeActualVramBytes();
 		return true;
 	}
 
@@ -2746,6 +2801,13 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 			impl_->ring[impl_->readHead].inFlight = false;
 			impl_->readHead = (impl_->readHead + 1) % kStagingRingSlots;
 			--impl_->pending;
+			// Ensure writeHead's newly freed staging slot matches compactCapacity before CopyResource.
+			if (!impl_->UpgradeIdleStagingSlots(impl_->device.Get()))
+			{
+				SetFailure(GpuFailure::ResourceCreate, "UpgradeIdleStagingSlots(ring-drop) failed");
+				return false;
+			}
+			allocatedVramBytes_ = impl_->ComputeActualVramBytes();
 		}
 
 		const uint32_t stride = in.dormantCoarseMode ? 2u : 1u;
@@ -3094,12 +3156,9 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 		else if (totalActive > slot.submittedCompactCap)
 		{
 			// Active cell count is within area-scaled cap (<= 2048) but exceeded base 256-slot buffer:
-			// trigger lazy upgrade to 2048-slot ceiling (NEVER silently truncate; RunSync retries immediately).
+			// latch lazy upgrade to 2048-slot ceiling (actual upgrade + single counter increment occur in Submit; PROD-H1).
 			if (impl_->compactCapacity < kMaxActiveCellsCeiling)
-			{
 				impl_->pendingCapacityUpgrade = true;
-				++impl_->capacityUpgrades;
-			}
 			out.capacityUpgraded = true;
 			out.clutterOverflow = true;
 			out.abstainReason |= AbstainReason::ClutterOverflow;
@@ -3187,7 +3246,10 @@ void CSCompactActiveCells(uint3 dtid : SV_DispatchThreadID)
 		{
 			if (!Submit(context, cfg, in, frameIndex))
 				return false;
-			return Collect(context, true, out);
+			if (!Collect(context, true, out))
+				return false;
+			// Preserve Rule-4 visibility that this transition frame triggered the 256 -> 2048 upgrade (PROD-H2).
+			out.capacityUpgraded = true;
 		}
 		return true;
 	}

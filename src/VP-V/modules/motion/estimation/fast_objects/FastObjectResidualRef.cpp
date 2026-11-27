@@ -166,7 +166,10 @@ namespace FastObjects
 			}
 			if (outNonZeroCnt)
 				*outNonZeroCnt = static_cast<uint32_t>(nz);
-			if (nz < static_cast<size_t>(kMinMadNonZeroSamples))
+			// Match GPU's 16/1024 (= 1/64 = 1.5625%) minimum non-P_SKIP fraction so a single moving ball
+			// on a >99% P_SKIP frame cannot supply >= 16 non-zero samples on the dense CPU grid and inflate sigma.
+			const size_t minNonZero = std::max<size_t>(static_cast<size_t>(kMinMadNonZeroSamples), n / 64u);
+			if (nz < minNonZero)
 			{
 				if (outFellBack)
 					*outFellBack = true;
