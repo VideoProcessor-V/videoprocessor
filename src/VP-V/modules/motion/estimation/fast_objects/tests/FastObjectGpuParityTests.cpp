@@ -4362,5 +4362,377 @@ namespace VideoProcessorTest
 				}
 			}
 		}
+
+		// =====================================================================
+		// Milestone 7 Independent Carbon High Synthetic Red-Team Test Suite
+		// =====================================================================
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M7RedTeamFastPanCameraFallbackRecoversWhipPanAndRejectsWaterfallGrainZoom)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M7RedTeamFastPanCameraFallbackRecoversWhipPanAndRejectsWaterfallGrainZoom)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"WARP CS 5.0 backend must be available");
+			const auto backends = ActiveBackends(rig);
+
+			// -----------------------------------------------------------------
+			// 1. 58 px/f Whip-Pan With P7 Dropped (!camPrevUsable, !camNextUsable):
+			//    Recovers < 0.05 px (Bidirectional & Causal), Locks Valid With kCameraFallback2Dof
+			//    Across CPU & GPU (16,784 B VRAM Intact!), vs Opt-Out & Identity Negative Controls!
+			// -----------------------------------------------------------------
+			{
+				SceneRecipe whipRec;
+				whipRec.srcW = 1920;
+				whipRec.srcH = 1080;
+				whipRec.numFrames = 7;
+				whipRec.fps = 60.0;
+				whipRec.shutterFraction = 0.15;
+				whipRec.surface = SurfaceKind::SoccerGrass;
+				whipRec.camPanVxPxFrame = 58.0; // Exact 58.0 px/frame X whip-pan (+ -8.0 Y diagonal pan)!
+				whipRec.camPanVyPxFrame = -8.0;
+				whipRec.grainSigma = 0.0015;
+				whipRec.seed = 20261127701ull;
+
+				BallSpec pass;
+				pass.id = 1;
+				pass.expectedType = TrajectoryType::Ballistic;
+				pass.radiusPx = 6.0;
+				pass.x0 = 960.0;
+				pass.y0 = 443.0;
+				pass.vx0 = 2700.0; // +45 px/f world (-13 px/f image under +58 px/f pan -> stays centered!)
+				pass.vy0 = -120.0;
+				pass.ay = 2400.0;
+				pass.baseY = 0.94f;
+				pass.baseCb = -0.10f;
+				pass.baseCr = 0.14f;
+				pass.textured = true;
+				whipRec.balls.push_back(pass);
+
+				const SynthSequence whipSeq = RenderSequence(whipRec);
+
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableMaskedRefine = false;
+				Config optOutCfg = cfg;
+				optOutCfg.enableFastPanCameraFallback = false;
+
+				ResidualWorkspace fbWs;
+
+				// 1A. Sub-0.05 px registration accuracy check (both Bidirectional and Causal Two-Back) + partial-P7 preservation:
+				{
+					ResidualInput dropBi = BuildBidirectionalInput(whipSeq, 2, false);
+					dropBi.uniformGrainSigma = -1.0;
+					dropBi.camPrevToCur = IdentityHomography();
+					dropBi.camCurToNext = IdentityHomography();
+					dropBi.camPrevUsable = false;
+					dropBi.camNextUsable = false;
+
+					FastPanCameraFallbackResult optOutFb;
+					Assert::IsFalse(EstimateFastPanCameraFallback(optOutCfg, dropBi, fbWs, optOutFb),
+						L"Negative control: enableFastPanCameraFallback=false must abstain cleanly");
+
+					FastPanCameraFallbackResult fbBi;
+					Assert::IsTrue(EstimateFastPanCameraFallback(cfg, dropBi, fbWs, fbBi),
+						L"M7-1 must recover 58 px/f coherent sports whip-pan when P7 drops");
+					Assert::IsTrue(fbBi.prevRecovered && fbBi.nextRecovered);
+					Assert::IsTrue(fbBi.prevMadRatio <= 0.25 && fbBi.nextMadRatio <= 0.25);
+					Assert::IsTrue(fbBi.camSigmaPx >= 1.0);
+					const double errPrevPx = std::hypot(fbBi.camPrevToCur.h[2] - (-58.0), fbBi.camPrevToCur.h[5] - 8.0);
+					const double errNextPx = std::hypot(fbBi.camCurToNext.h[2] - (-58.0), fbBi.camCurToNext.h[5] - 8.0);
+					wchar_t panErrMsg[160];
+					swprintf_s(panErrMsg, L"M7-1 bidirectional prev->cur 58 px/f pan error must be < 0.05 px (got %.5f: dx=%.5f dy=%.5f, next=%.5f)",
+						errPrevPx, fbBi.camPrevToCur.h[2], fbBi.camPrevToCur.h[5], errNextPx);
+					Assert::IsTrue(errPrevPx < 0.05, panErrMsg);
+					Assert::IsTrue(errNextPx < 0.05, L"M7-1 bidirectional cur->next 58 px/f pan error must be < 0.05 px");
+
+					// Causal two-back (Y_{t-2} -> Y_{t-1} and Y_{t-1} -> Y_t on frames 1, 2, 3):
+					ResidualInput dropCausal = BuildCausalTwoBackInput(whipSeq, 3);
+					dropCausal.grainVarMap = nullptr;
+					dropCausal.uniformGrainSigma = -1.0;
+					dropCausal.camPrevToCur = IdentityHomography();
+					dropCausal.camCurToNext = IdentityHomography();
+					dropCausal.camPrevUsable = false;
+					dropCausal.camNextUsable = false;
+					FastPanCameraFallbackResult fbCausal;
+					Assert::IsTrue(EstimateFastPanCameraFallback(cfg, dropCausal, fbWs, fbCausal));
+					Assert::IsTrue(std::hypot(fbCausal.camPrevToCur.h[2] - (-58.0), fbCausal.camPrevToCur.h[5] - 8.0) < 0.05,
+						L"M7-1 causal two-back prev->cur 58 px/f pan error must be < 0.05 px");
+					Assert::IsTrue(std::hypot(fbCausal.camCurToNext.h[2] - (-58.0), fbCausal.camCurToNext.h[5] - 8.0) < 0.05,
+						L"M7-1 causal two-back prev2->prev1 58 px/f pan error must be < 0.05 px");
+
+					// Partial P7 preservation: usable P7 camPrevToCur MUST NOT be overwritten!
+					ResidualInput halfUsable = dropBi;
+					halfUsable.camPrevUsable = true;
+					halfUsable.camPrevToCur = MakePanZoomHomography(57.91, 0.0, 1.0);
+					bool usedPartial = false;
+					Assert::IsTrue(ApplyFastPanCameraFallback(cfg, halfUsable, fbWs, &usedPartial));
+					Assert::IsTrue(usedPartial);
+					Assert::AreEqual(-57.91, halfUsable.camPrevToCur.h[2], 1e-12,
+						L"ApplyFastPanCameraFallback must preserve already-usable P7 homography untouched");
+					Assert::IsTrue(halfUsable.camNextUsable);
+
+					// Uncompensated Identity camera negative control on 58 px/f pan: Stage A overflows!
+					ResidualInput uncompId = dropBi;
+					uncompId.camPrevUsable = true;
+					uncompId.camNextUsable = true;
+					ResidualOutput uncompOut;
+					Assert::IsFalse(DetectFastObjectBlobs(cfg, uncompId, fbWs, uncompOut));
+					Assert::IsTrue(uncompOut.clutterOverflow,
+						L"Negative control: uncompensated Identity camera on 58 px/f whip-pan triggers ClutterOverflow");
+				}
+
+				// 1B. End-to-End CPU FastObjectTracker + Opt-Out Negative Control:
+				const int numTrip = static_cast<int>(whipSeq.frames.size()) - 2;
+				FastObjectTracker cpuTracker;
+				FastObjectTracker optOutTracker;
+				for (int t = 0; t < numTrip; ++t)
+				{
+					TrackerFrameInput tfi = BuildTrackerFrameInput(whipSeq, t + 1, false);
+					tfi.residual.uniformGrainSigma = -1.0;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = false;
+					tfi.residual.camNextUsable = false;
+
+					ResidualOutput optStageA;
+					Assert::IsFalse(optOutTracker.PushFrame(optOutCfg, tfi, &optStageA));
+					Assert::IsTrue((optStageA.abstainReason & AbstainReason::NoUsableCamera) != 0u);
+
+					ResidualOutput m7StageA;
+					Assert::IsTrue(cpuTracker.PushFrame(cfg, tfi, &m7StageA));
+					Assert::IsTrue(m7StageA.usedCameraFallback);
+				}
+
+				for (int t = 0; t < numTrip; ++t)
+				{
+					FastObjectTrackSet optTs;
+					Assert::IsFalse(optOutTracker.ResolveAt(optOutCfg, static_cast<uint64_t>(t), nullptr, optTs));
+					Assert::AreEqual(0u, optTs.count, L"Negative control: opt-out must emit 0 tracks across whip-pan");
+				}
+
+				FastObjectTrackSet cpuTs;
+				Assert::IsTrue(cpuTracker.ResolveAt(cfg, 2, nullptr, cpuTs));
+				Assert::AreEqual(1u, cpuTs.diag.validTracks,
+					L"M7-1 CPU FastObjectTracker must lock Valid during 58 px/f whip-pan with P7 dropped");
+				Assert::IsTrue(cpuTs.diag.usedCameraFallback);
+				Assert::IsTrue((cpuTs.tracks[0].flags & TrackFlags::kCameraFallback2Dof) != 0u,
+					L"M7-1 must visibly tag TrackFlags::kCameraFallback2Dof (Rule 4)");
+				Assert::IsTrue(cpuTs.FormatStatus().find("2-DOF pan fallback") != std::string::npos,
+					L"FormatStatus() must visibly surface ', 2-DOF pan fallback' (Rule 4)");
+				const GroundTruthBall& gt2 = whipSeq.frames[3].gtBalls[0];
+				Assert::IsTrue(std::hypot(cpuTs.tracks[0].vx - gt2.vx, cpuTs.tracks[0].vy - gt2.vy) < 1.8,
+					L"58 px/f whip-pan recovered ball velocity EPE must stay < 1.8 px");
+
+				// 1C. End-to-End GPU Pipeline (ApplyFastPanCameraFallback -> Upload -> FastObjectGpu -> Stage B)
+				//     on WARP + Live RTX 3050 Ti, verifying exact 16,784 B base VRAM invariance!
+				for (const D3D11Backend* be : backends)
+				{
+					FastObjectGpu gpu;
+					std::string why;
+					Assert::IsTrue(gpu.Init(be->device.Get(), &why));
+					FastObjectGpuUploader uploader;
+					Assert::IsTrue(uploader.Init(be->device.Get(), &why));
+					ResidualWorkspace gpuWs;
+					TrajectoryTracker gpuTraj;
+
+					for (int t = 0; t < numTrip; ++t)
+					{
+						ResidualInput cpuIn = BuildBidirectionalInput(whipSeq, t + 1, false);
+						cpuIn.uniformGrainSigma = -1.0;
+						cpuIn.camPrevToCur = IdentityHomography();
+						cpuIn.camCurToNext = IdentityHomography();
+						cpuIn.camPrevUsable = false;
+						cpuIn.camNextUsable = false;
+
+						bool usedFb = false;
+						Assert::IsTrue(ApplyFastPanCameraFallback(cfg, cpuIn, gpuWs, &usedFb));
+						Assert::IsTrue(usedFb);
+
+						GpuResidualInput gpuIn;
+						Assert::IsTrue(uploader.Upload(be->context.Get(), cfg, cpuIn, gpuIn, &why));
+						GpuReadbackResult rb;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, gpuIn, rb, static_cast<uint64_t>(t)));
+						Assert::AreEqual(static_cast<size_t>(16784u), gpu.AllocatedVramBytes(),
+							L"M7-1 must preserve exact 16,784 B base VRAM ceiling on GPU");
+
+						ResidualOutput stageA;
+						Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, cpuIn, rb, gpuWs, stageA));
+
+						const SynthFrame& cur = whipSeq.frames[static_cast<size_t>(t + 1)];
+						FrameObservation obs;
+						obs.frameIndex = static_cast<uint64_t>(t);
+						obs.timestampSec = cur.timestampSec;
+						obs.dtFromPrevSec = cur.dtFromPrevSec;
+						obs.camPrevToCur = cpuIn.camPrevToCur;
+						obs.camPrevUsable = cpuIn.camPrevUsable;
+						obs.camSigmaPx = cpuIn.camSigmaPx;
+						obs.picture = cpuIn.picture;
+						obs.blobCount = stageA.blobCount;
+						for (uint32_t bi = 0; bi < stageA.blobCount; ++bi)
+							obs.blobs[bi] = stageA.blobs[bi];
+						obs.usedCameraFallback = usedFb;
+						obs.valid = true;
+						gpuTraj.PushFrame(cfg, obs);
+					}
+
+					FastObjectTrackSet gpuTs;
+					gpuTs.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+					Assert::IsTrue(gpuTraj.ResolveAt(cfg, 2, gpuTs));
+					Assert::AreEqual(1u, gpuTs.diag.validTracks,
+						L"M7-1 GPU-fed tracker must lock Valid during 58 px/f whip-pan on WARP + RTX 3050 Ti");
+					Assert::IsTrue((gpuTs.tracks[0].flags & TrackFlags::kCameraFallback2Dof) != 0u);
+				}
+			}
+
+			// -----------------------------------------------------------------
+			// 2. Four Mandatory Non-Coherent / Non-Translational Negative Scenes:
+			//    Uncorrelated Waterfall, Heavy Grain, Flat Frame, and Strong Zoom (+ Roll)
+			//    MUST ALL Reject Cleanly (EstimateFastPanCameraFallback == false, 0 Valid Tracks)!
+			// -----------------------------------------------------------------
+			{
+				const int hw = 960, hh = 540;
+				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				Config cfg;
+				cfg.enabled = true;
+				ResidualWorkspace ws;
+
+				auto verifyCleanRejection = [&](const std::vector<float>& yP, const std::vector<float>& yC,
+					const std::vector<float>& yN, const wchar_t* label)
+				{
+					TrackerFrameInput tfi;
+					tfi.frameIndex = 0;
+					tfi.timestampSec = 0.0;
+					tfi.dtFromPrevSec = 1.0 / 60.0;
+					tfi.residual.lumaPrev = yP.data();
+					tfi.residual.lumaCur = yC.data();
+					tfi.residual.lumaNext = yN.data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = false;
+					tfi.residual.camNextUsable = false;
+					tfi.residual.uniformGrainSigma = -1.0;
+
+					FastPanCameraFallbackResult fb;
+					Assert::IsFalse(EstimateFastPanCameraFallback(cfg, tfi.residual, ws, fb), label);
+
+					FastObjectTracker trk;
+					for (uint64_t f = 0; f < 3; ++f)
+					{
+						tfi.frameIndex = f;
+						tfi.timestampSec = static_cast<double>(f) / 60.0;
+						ResidualOutput stA;
+						Assert::IsFalse(trk.PushFrame(cfg, tfi, &stA), label);
+						Assert::IsTrue((stA.abstainReason & AbstainReason::NoUsableCamera) != 0u, label);
+						Assert::AreEqual(0u, stA.blobCount, label);
+					}
+					FastObjectTrackSet ts;
+					Assert::IsFalse(trk.ResolveAt(cfg, 2, nullptr, ts), label);
+					Assert::AreEqual(0u, ts.count, label);
+					Assert::AreEqual(0u, ts.diag.validTracks, label);
+				};
+
+				// 2A. Synthetic Uncorrelated Waterfall (chaotic independent vertical foam streaks per frame):
+				{
+					std::vector<float> wf[3];
+					for (int f = 0; f < 3; ++f)
+					{
+						wf[f].resize(n);
+						DetRng rng(20261127810ull + static_cast<uint64_t>(f) * 997ull);
+						std::vector<float> raw(n);
+						for (size_t i = 0; i < n; ++i)
+							raw[i] = static_cast<float>(0.35 + 0.28 * rng.Normal01());
+						for (int y = 0; y < hh; ++y)
+						{
+							for (int x = 0; x < hw; ++x)
+							{
+								float acc = 0.0f;
+								for (int dy = -2; dy <= 2; ++dy)
+								{
+									const int sy = std::min(std::max(y + dy, 0), hh - 1);
+									acc += raw[static_cast<size_t>(sy) * static_cast<size_t>(hw) + static_cast<size_t>(x)];
+								}
+								wf[f][static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] =
+									std::min(1.0f, std::max(0.0f, acc * 0.2f));
+							}
+						}
+					}
+					verifyCleanRejection(wf[0], wf[1], wf[2],
+						L"M7-1 must reject uncorrelated chaotic waterfall (0 valid tracks)");
+				}
+
+				// 2B. Heavy Film Grain Dominating Scene (sigma_g = 0.09 uncorrelated grain):
+				{
+					std::vector<float> gr[3];
+					for (int f = 0; f < 3; ++f)
+					{
+						gr[f].resize(n);
+						DetRng rng(20261127820ull + static_cast<uint64_t>(f) * 131ull);
+						for (int y = 0; y < hh; ++y)
+						{
+							const double gradBg = 0.40 + 0.03 * (static_cast<double>(y) / static_cast<double>(hh));
+							for (int x = 0; x < hw; ++x)
+							{
+								gr[f][static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] =
+									static_cast<float>(std::min(1.0, std::max(0.0, gradBg + 0.09 * rng.Normal01())));
+							}
+						}
+					}
+					verifyCleanRejection(gr[0], gr[1], gr[2],
+						L"M7-1 must reject heavy uncorrelated film grain (0 valid tracks)");
+				}
+
+				// 2C. Flat / Blank Uniform Frame (texture below 4 * sigma_q floor):
+				{
+					const std::vector<float> flatP(n, 0.42f);
+					const std::vector<float> flatC(n, 0.42f);
+					const std::vector<float> flatN(n, 0.42f);
+					verifyCleanRejection(flatP, flatC, flatN,
+						L"M7-1 must reject flat uniform scene via 4*sigma_q texture floor (0 valid tracks)");
+				}
+
+				// 2D. Strong Camera Zoom (+ Roll) on Textured Sports Pitch WITH Moving Ball Present:
+				//     14% per-frame crash-zoom + 6-deg roll cannot be cancelled by any 2-DOF translation,
+				//     so M7-1 MUST reject rather than emit corrupted 2-DOF periphery residuals!
+				{
+					WorldBackdrop pitch;
+					pitch.Build(2400, 1400, -240.0, -160.0, SurfaceKind::SoccerGrass, 20261127840ull, 0.5f, false, 0.0, 0.0);
+					std::vector<float> zm[3];
+					const double zooms[3] = { 1.0 / 1.14, 1.0, 1.14 };
+					const double rolls[3] = { -6.0 * (kPi / 180.0), 0.0, 6.0 * (kPi / 180.0) };
+					for (int f = 0; f < 3; ++f)
+					{
+						zm[f].resize(n);
+						const double invZ = 1.0 / zooms[f];
+						const double cs = std::cos(-rolls[f]) * invZ;
+						const double sn = std::sin(-rolls[f]) * invZ;
+						for (int hy = 0; hy < hh; ++hy)
+						{
+							const double dy = (static_cast<double>(hy) + 0.5) * 2.0 - 540.0;
+							for (int hx = 0; hx < hw; ++hx)
+							{
+								const double dx = (static_cast<double>(hx) + 0.5) * 2.0 - 960.0;
+								const double wx = 960.0 + cs * dx - sn * dy;
+								const double wy = 540.0 + sn * dx + cs * dy;
+								float sy = 0.0f, scb = 0.0f, scr = 0.0f;
+								pitch.SampleRawBilinear(wx, wy, sy, scb, scr);
+								// Stamp bright moving ball so an erroneously accepted 2-DOF fit would spawn false tracks!
+								if (std::hypot((hx * 2.0) - (780.0 + 42.0 * f), (hy * 2.0) - 500.0) <= 6.0)
+									sy = 0.96f;
+								zm[f][static_cast<size_t>(hy) * static_cast<size_t>(hw) + static_cast<size_t>(hx)] = sy;
+							}
+						}
+					}
+					verifyCleanRejection(zm[0], zm[1], zm[2],
+						L"M7-1 must reject strong 14% zoom + 6-deg roll rather than emitting bad 2-DOF residuals");
+				}
+			}
+		}
 	};
 }

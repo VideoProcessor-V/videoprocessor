@@ -1326,5 +1326,629 @@ namespace VideoProcessorTest
 					L"Genuine > 1.0x background luma crossing (shadow -> bright line) must still pair and lock Valid on Q4");
 			}
 		}
+
+		// =====================================================================
+		// Milestone 7 Independent Carbon High Synthetic Red-Team Test Suite
+		// =====================================================================
+
+		TEST_METHOD(M7RedTeamOcclusionCoastingOneFrameRelockAndOverflowBridge)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			Config cfg;
+			cfg.enabled = true;
+
+			CameraModel::Rect pic;
+			pic.left = 0; pic.top = 0; pic.right = 1920; pic.bottom = 1080;
+			constexpr double kDt = 1.0 / 60.0;
+
+			auto makeArcBlob = [](float cx, float cy, bool nearObj, float r = 5.5f, float snr = 16.0f, float area = 24.0f, float flux = 14.0f) -> BlobCandidate
+			{
+				BlobCandidate b;
+				b.cx = cx;
+				b.cy = cy;
+				b.radiusPx = r;
+				b.areaHalfPx = area;
+				b.peakSnr = snr;
+				b.intSnr = snr;
+				b.lumaIntSnr = snr;
+				b.polarity = 1;
+				b.flux = flux;
+				b.meanBgLuma = 0.30f;
+				b.nearLargeObject = nearObj;
+				b.maskBox.left = static_cast<int>(std::floor(cx - 6.0f));
+				b.maskBox.top = static_cast<int>(std::floor(cy - 6.0f));
+				b.maskBox.right = static_cast<int>(std::ceil(cx + 6.0f));
+				b.maskBox.bottom = static_cast<int>(std::ceil(cy + 6.0f));
+				MaskClear(b.maskBits);
+				for (int my = 0; my < kMaskDim; ++my)
+					for (int mx = 0; mx < kMaskDim; ++mx)
+						MaskSetBit(b.maskBits, mx, my);
+				b.hasMaskBits = true;
+				return b;
+			};
+
+			// -----------------------------------------------------------------
+			// 1. Pre-Occlusion Jersey-Edge Clipping + 4-Frame P8 Occlusion Coasting:
+			//    0 vectors while Coasting, synchronous P8 raw-pointer clear, exact Frame-1
+			//    Valid relock with same ID & kOcclusionRelock, and 5-frame caught-ball cap!
+			// -----------------------------------------------------------------
+			{
+				const int gw = 120, gh = 68;
+				const size_t gn = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+				std::vector<uint8_t> playerLabels(gn, static_cast<uint8_t>(CameraModel::Label::Camera));
+				std::vector<uint8_t> tempExcluded(gn, 0u);
+				// Mark P8 Label::Object player spanning x in [480, 640) (gbx 30..39), y in [432, 672) (gby 27..41)
+				// covering frames 5..8 (x = 500, 536, 572, 608):
+				for (int gby = 27; gby <= 41; ++gby)
+					for (int gbx = 30; gbx <= 39; ++gbx)
+						playerLabels[static_cast<size_t>(gby) * static_cast<size_t>(gw) + static_cast<size_t>(gbx)] =
+							static_cast<uint8_t>(CameraModel::Label::Object);
+
+				// Broadcast parabolic lob: ay = 4500 px/s^2 (0.5 * ay * dt^2 = 0.625 px/f^2 <= maxPhysAccel 8640 px/s^2).
+				auto evalTrueArc = [](int f, float& outX, float& outY)
+				{
+					outX = 320.0f + 36.0f * static_cast<float>(f);
+					outY = 540.0f - 10.0f * static_cast<float>(f) + 0.625f * static_cast<float>(f * f);
+				};
+
+				// Mandatory Same-Input Negative Control (pre-M7 raw 2/3-point finite-difference coasting + 3-frame repay):
+				// Frame 4's half-disc jersey-clipped sliver (-1.1 px X, +1.6 px Y) biases raw 3-point finite-difference
+				// velocity/acceleration across the 4-frame coast (frames 5..8) by > 30 px AND pre-M7 fixed backSpan=6
+				// loses pre-occlusion Ballistic support on frame 9 -> 0 valid tracks on emergence frame 1!
+				{
+					float x2 = 0.0f, y2 = 0.0f, x3 = 0.0f, y3 = 0.0f, x4 = 0.0f, y4 = 0.0f, x9 = 0.0f, y9 = 0.0f;
+					evalTrueArc(2, x2, y2);
+					evalTrueArc(3, x3, y3);
+					evalTrueArc(4, x4, y4);
+					evalTrueArc(9, x9, y9);
+					const double x4Clipped = static_cast<double>(x4) - 1.1;
+					const double y4Clipped = static_cast<double>(y4) + 1.6;
+					const double vx34 = (x4Clipped - static_cast<double>(x3)) / kDt;
+					const double vy34 = (y4Clipped - static_cast<double>(y3)) / kDt;
+					const double vx23 = (static_cast<double>(x3) - static_cast<double>(x2)) / kDt;
+					const double vy23 = (static_cast<double>(y3) - static_cast<double>(y2)) / kDt;
+					const double axNaive = (vx34 - vx23) / kDt;
+					const double ayNaive = (vy34 - vy23) / kDt;
+					const double dtCoast = 5.0 * kDt; // Frame 4 -> Frame 9
+					const double naivePredX = x4Clipped + vx34 * dtCoast + 0.5 * axNaive * dtCoast * dtCoast;
+					const double naivePredY = y4Clipped + vy34 * dtCoast + 0.5 * ayNaive * dtCoast * dtCoast;
+					const double naiveMissPx = std::hypot(static_cast<double>(x9) - naivePredX, static_cast<double>(y9) - naivePredY);
+					Assert::IsTrue(naiveMissPx > 32.0,
+						L"Negative control: pre-M7 3-point finite difference amplifies half-disc jersey clip into > 32 px miss across 4-frame occlusion");
+
+					// Fresh post-occlusion seed negative control (without M7-2 relock): frame 9 alone has winCount==1 -> 0 valid tracks!
+					TrajectoryTracker freshPostOcc;
+					FrameObservation f9Only;
+					f9Only.frameIndex = 9;
+					f9Only.timestampSec = 9.0 * kDt;
+					f9Only.dtFromPrevSec = kDt;
+					f9Only.camPrevToCur = IdentityHomography();
+					f9Only.camPrevUsable = true;
+					f9Only.picture = pic;
+					f9Only.blobCount = 1;
+					f9Only.blobs[0] = makeArcBlob(x9, y9, false);
+					f9Only.valid = true;
+					freshPostOcc.PushFrame(cfg, f9Only);
+					FastObjectTrackSet freshSet;
+					freshSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+					Assert::IsTrue(freshPostOcc.ResolveAt(cfg, 9, freshSet));
+					Assert::AreEqual(0u, freshSet.diag.validTracks,
+						L"Negative control: broken track forced to re-birth after occlusion emits 0 valid tracks on emergence frame 1");
+				}
+
+				TrajectoryTracker relockTraj;
+				TrajectoryTracker caughtTraj;
+				uint32_t lockedId = 0;
+
+				for (int f = 0; f <= 11; ++f)
+				{
+					float tx = 0.0f, ty = 0.0f;
+					evalTrueArc(f, tx, ty);
+
+					std::vector<uint8_t> localLabels = playerLabels;
+					std::vector<uint8_t> localExcluded = tempExcluded;
+
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = static_cast<double>(f) * kDt;
+					obs.dtFromPrevSec = kDt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.15;
+					obs.picture = pic;
+					obs.blockLabels = localLabels.data();
+					obs.blockExcluded = localExcluded.data();
+					obs.guardGridW = gw;
+					obs.guardGridH = gh;
+					obs.guardBlockSrcPx = 16.0;
+					obs.valid = true;
+
+					if (f <= 3 || f >= 9)
+					{
+						obs.blobCount = 1;
+						obs.blobs[0] = makeArcBlob(tx, ty, false);
+					}
+					else if (f == 4)
+					{
+						obs.blobCount = 1;
+						// Half-disc visible sliver grazing P8 player edge (4R/(3*pi) centroid shift, reduced sliver SNR/area):
+						obs.blobs[0] = makeArcBlob(tx - 1.1f, ty + 1.6f, true, 4.2f, 4.5f, 12.0f, 7.0f);
+					}
+					else
+					{
+						obs.blobCount = 0; // Frames 5..8 occluded behind P8 player!
+					}
+
+					relockTraj.PushFrame(cfg, obs);
+
+					// Poison temporary caller buffers immediately after PushFrame to verify non-owning pointers were nulled!
+					std::fill(localLabels.begin(), localLabels.end(), static_cast<uint8_t>(0xFFu));
+					std::fill(localExcluded.begin(), localExcluded.end(), static_cast<uint8_t>(0xFFu));
+
+					// Twin caught-ball tracker: stays hidden in P8 mask on frame 9 too (5th occluded frame > kMaxOcclusionCoastFrames=4)!
+					if (f <= 9)
+					{
+						std::vector<uint8_t> caughtLabels(gn, static_cast<uint8_t>(CameraModel::Label::Object));
+						FrameObservation cObs = obs;
+						cObs.blockLabels = caughtLabels.data();
+						cObs.blockExcluded = nullptr;
+						if (f == 9)
+							cObs.blobCount = 0;
+						caughtTraj.PushFrame(cfg, cObs);
+					}
+
+					if (f == 3)
+					{
+						FastObjectTrackSet ts3;
+						ts3.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+						Assert::IsTrue(relockTraj.ResolveAt(cfg, 3, ts3));
+						Assert::AreEqual(1u, ts3.diag.validTracks);
+						lockedId = ts3.tracks[0].id;
+						Assert::IsTrue(lockedId > 0u);
+					}
+					else if (f >= 5 && f <= 8)
+					{
+						FastObjectTrackSet coastSet;
+						coastSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+						Assert::IsTrue(relockTraj.ResolveAt(cfg, static_cast<uint64_t>(f), coastSet));
+						Assert::AreEqual(0u, coastSet.diag.validTracks,
+							L"Coasting track behind P8 player must emit ZERO valid tracks");
+						Assert::AreEqual(1u, coastSet.diag.coastingTracks,
+							L"Confirmed track must remain alive in Coasting state across 4 P8-occluded frames");
+						Assert::AreEqual(static_cast<int>(ValidityState::Coasting), static_cast<int>(coastSet.tracks[0].state));
+						Assert::AreEqual(lockedId, coastSet.tracks[0].id);
+						Assert::AreEqual(0.0f, coastSet.tracks[0].vx, 0.0f);
+						Assert::AreEqual(0.0f, coastSet.tracks[0].vy, 0.0f);
+						Assert::AreEqual(0.0f, coastSet.tracks[0].confidence, 0.0f);
+						float svx = 1.0f, svy = 1.0f;
+						bool disocc = false;
+						Assert::IsFalse(SampleObjectVector(coastSet, tx, ty, 0.0f, svx, svy, disocc),
+							L"SampleObjectVector must emit ZERO vectors while track is Coasting");
+					}
+					else if (f == 9)
+					{
+						// Exact Frame 1 of emergence (causal W_a == 0): MUST immediately lock Valid with same ID & kOcclusionRelock!
+						FastObjectTrackSet relockSet;
+						relockSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+						Assert::IsTrue(relockTraj.ResolveAt(cfg, 9, relockSet));
+						Assert::AreEqual(1u, relockSet.diag.validTracks,
+							L"M7-2: confirmed ball emerging after 4-frame P8 occlusion must re-lock Valid on EXACT frame 1");
+						Assert::AreEqual(lockedId, relockSet.tracks[0].id,
+							L"M7-2: 1-frame occlusion relock must preserve exact pre-occlusion track ID");
+						Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(relockSet.tracks[0].state));
+						Assert::IsTrue((relockSet.tracks[0].flags & TrackFlags::kOcclusionRelock) != 0u,
+							L"M7-2: frame-1 emergence must visibly set TrackFlags::kOcclusionRelock (Rule 4)");
+
+						// Caught-ball twin at 5th occluded frame (> kMaxOcclusionCoastFrames = 4) must be pruned promptly!
+						Assert::IsFalse(caughtTraj.HasActiveOrCoastingTracks(),
+							L"M7-2: P8-occluded ball caught for > 4 frames must retire promptly instead of coasting 200 ms");
+					}
+					else if (f == 11)
+					{
+						FastObjectTrackSet nextSet;
+						nextSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+						Assert::IsTrue(relockTraj.ResolveAt(cfg, 10, nextSet));
+						Assert::AreEqual(1u, nextSet.diag.validTracks);
+						Assert::AreEqual(lockedId, nextSet.tracks[0].id);
+						Assert::AreEqual(0u, (nextSet.tracks[0].flags & TrackFlags::kOcclusionRelock),
+							L"kOcclusionRelock must tag only the relock frame itself, not subsequent frames");
+					}
+				}
+			}
+
+			// -----------------------------------------------------------------
+			// 2. End-to-End Pixel-Rendered 4-Frame P8 Player Occlusion + 1-Frame ClutterOverflow Bridge!
+			// -----------------------------------------------------------------
+			{
+				SceneRecipe occRec;
+				occRec.srcW = 1920;
+				occRec.srcH = 1080;
+				occRec.numFrames = 15;
+				occRec.fps = 60.0;
+				occRec.shutterFraction = 0.20;
+				occRec.surface = SurfaceKind::HardwoodCourt;
+				occRec.camPanVxPxFrame = 8.0; // Non-zero camera pan so dropping a frame breaks homography composition!
+				occRec.grainSigma = 0.004;
+				occRec.seed = 20261127720ull;
+
+				BallSpec pass;
+				pass.id = 1;
+				pass.expectedType = TrajectoryType::Ballistic;
+				pass.radiusPx = 6.5;
+				pass.x0 = 420.0;
+				pass.y0 = 540.0;
+				pass.vx0 = 1920.0; // +32 px/frame world X
+				pass.vy0 = -480.0;
+				pass.ay = 2400.0;
+				pass.baseY = 0.92f;
+				pass.baseCb = -0.14f;
+				pass.baseCr = 0.18f;
+				pass.textured = true;
+				occRec.balls.push_back(pass);
+
+				// Player box [566, 690] x [380, 680]: grazes frame 4 (x=548) and fully occludes 4 frames 5, 6, 7, 8 (x=580, 612, 644, 676)!
+				occRec.player.enabled = true;
+				occRec.player.wx0 = 566.0;
+				occRec.player.wx1 = 690.0;
+				occRec.player.wy0 = 380.0;
+				occRec.player.wy1 = 680.0;
+
+				const SynthSequence occSeq = RenderSequence(occRec);
+				Config pxCfg = cfg;
+				pxCfg.enableMaskedRefine = false;
+
+				// 2A. End-to-end 4-frame P8 player occlusion through FastObjectTracker (causal ProcessFrame):
+				{
+					FastObjectTracker tracker;
+					uint32_t preOccId = 0;
+					bool sawEmergenceRelock = false;
+					const int numTrip = static_cast<int>(occSeq.frames.size()) - 2;
+					for (int t = 0; t < numTrip; ++t)
+					{
+						const int synthFi = t + 1;
+						const TrackerFrameInput tfi = BuildTrackerFrameInput(occSeq, synthFi, true);
+						FastObjectTrackSet ts;
+						Assert::IsTrue(tracker.ProcessFrame(pxCfg, tfi, nullptr, ts));
+						if (t == 2)
+						{
+							Assert::AreEqual(1u, ts.diag.validTracks);
+							preOccId = ts.tracks[0].id;
+						}
+						if (occSeq.frames[static_cast<size_t>(synthFi)].gtBalls[0].occludedByPlayer)
+						{
+							Assert::AreEqual(0u, ts.diag.validTracks,
+								L"End-to-end pixel-rendered P8 player occlusion must emit 0 valid vectors while occluded");
+						}
+						else if (t >= 8 && !sawEmergenceRelock && ts.diag.validTracks == 1u)
+						{
+							// Exact 1st visible post-occlusion frame!
+							Assert::AreEqual(preOccId, ts.tracks[0].id,
+								L"End-to-end pixel-rendered 4-frame P8 occlusion must keep exact same track ID on frame-1 emergence");
+							Assert::IsTrue((ts.tracks[0].flags & TrackFlags::kOcclusionRelock) != 0u,
+								L"End-to-end pixel-rendered frame-1 emergence must flag kOcclusionRelock");
+							sawEmergenceRelock = true;
+						}
+					}
+					Assert::IsTrue(sawEmergenceRelock, L"Must observe immediate frame-1 Valid relock after 4-frame player occlusion");
+				}
+
+				// 2B. End-to-end 1-frame ClutterOverflow camera bridge on panning court (camPanVx = 8 px/f):
+				{
+					SceneRecipe panRec = occRec;
+					panRec.player.enabled = false;
+					panRec.numFrames = 10;
+					const SynthSequence panSeq = RenderSequence(panRec);
+
+					FastObjectTracker bridgedTracker;
+					TrajectoryTracker unbridgedPreM7Ctrl;
+					uint32_t lockedPanId = 0;
+
+					for (int t = 0; t <= 5; ++t)
+					{
+						const int synthFi = t + 1;
+						TrackerFrameInput tfi = BuildTrackerFrameInput(panSeq, synthFi, true);
+						std::vector<float> spikedCurY;
+
+						if (t == 4)
+						{
+							// Inject 1-frame stadium flashbulb/confetti clutter spike (> effectiveMaxActiveCells) into lumaCur!
+							spikedCurY = panSeq.frames[static_cast<size_t>(synthFi)].halfY;
+							for (int cy = 4; cy < panSeq.frames[static_cast<size_t>(synthFi)].halfH - 4; cy += 4)
+							{
+								for (int cx = 4; cx < panSeq.frames[static_cast<size_t>(synthFi)].halfW - 4; cx += 4)
+								{
+									spikedCurY[static_cast<size_t>(cy) * static_cast<size_t>(tfi.residual.width) + static_cast<size_t>(cx)] = 0.99f;
+								}
+							}
+							tfi.residual.lumaCur = spikedCurY.data();
+						}
+
+						ResidualOutput stageA;
+						const bool pushOk = bridgedTracker.PushFrame(pxCfg, tfi, &stageA);
+
+						if (t != 4)
+						{
+							Assert::IsTrue(pushOk);
+							// Feed exact same non-overflow frames into pre-M7 unbridged control (which drops frame 4 on overflow!):
+							FrameObservation rawObs;
+							rawObs.frameIndex = static_cast<uint64_t>(t);
+							rawObs.timestampSec = tfi.timestampSec;
+							rawObs.dtFromPrevSec = tfi.dtFromPrevSec;
+							rawObs.camPrevToCur = tfi.residual.camPrevToCur;
+							rawObs.camPrevUsable = tfi.residual.camPrevUsable;
+							rawObs.camSigmaPx = tfi.residual.camSigmaPx;
+							rawObs.picture = tfi.residual.picture;
+							rawObs.blobCount = stageA.blobCount;
+							for (uint32_t bi = 0; bi < stageA.blobCount; ++bi)
+								rawObs.blobs[bi] = stageA.blobs[bi];
+							rawObs.valid = true;
+							unbridgedPreM7Ctrl.PushFrame(pxCfg, rawObs);
+						}
+						else
+						{
+							// Frame 4 itself MUST visibly report ClutterOverflow and abstain (Rule 4)!
+							Assert::IsFalse(pushOk, L"PushFrame on 1-frame clutterOverflow must still return false");
+							Assert::IsTrue(stageA.clutterOverflow);
+							Assert::IsTrue((stageA.abstainReason & AbstainReason::ClutterOverflow) != 0u);
+							FastObjectTrackSet overflowSet;
+							Assert::IsFalse(bridgedTracker.ResolveAt(pxCfg, 4, nullptr, overflowSet));
+							Assert::AreEqual(0u, overflowSet.count);
+							Assert::IsTrue(overflowSet.FormatStatus().find("clutter overflow") != std::string::npos);
+						}
+
+						if (t == 3)
+						{
+							FastObjectTrackSet ts3;
+							Assert::IsTrue(bridgedTracker.ResolveAt(pxCfg, 3, nullptr, ts3));
+							Assert::AreEqual(1u, ts3.diag.validTracks);
+							lockedPanId = ts3.tracks[0].id;
+						}
+					}
+
+					// Mandatory Same-Input Negative Control: without M7-2 cameraBridgeOnly on frame 4,
+					// ComposeHomographyBetween(3, 5) breaks across the missing pan frame -> 0 valid tracks on frame 5!
+					FastObjectTrackSet unbridgedOut;
+					unbridgedOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+					Assert::IsTrue(unbridgedPreM7Ctrl.ResolveAt(pxCfg, 5, unbridgedOut));
+					Assert::AreEqual(0u, unbridgedOut.diag.validTracks,
+						L"Negative control: dropping 1-frame clutterOverflow from ring breaks homography chain and loses track on t+1");
+
+					// M7-2 Protected Path: frame 5 immediately re-locks Valid with exact same lockedPanId & cameraBridgeOnly reset!
+					FastObjectTrackSet bridgedOut;
+					Assert::IsTrue(bridgedTracker.ResolveAt(pxCfg, 5, nullptr, bridgedOut),
+						L"cameraBridgeOnly must not stick onto frame 5");
+					Assert::AreEqual(1u, bridgedOut.diag.validTracks,
+						L"M7-2 1-frame clutterOverflow camera bridge must re-lock Valid immediately on frame t+1");
+					Assert::AreEqual(lockedPanId, bridgedOut.tracks[0].id,
+						L"M7-2 1-frame clutterOverflow camera bridge must preserve exact same track ID");
+					Assert::IsTrue((bridgedOut.tracks[0].flags & TrackFlags::kOcclusionRelock) != 0u);
+				}
+			}
+		}
+
+		TEST_METHOD(M7RedTeamTwoFrameCometStreakAirborneBirthAndClutterRejection)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			Config cfg;
+			cfg.enabled = true;
+
+			// -----------------------------------------------------------------
+			// 1. End-to-End Pixel-Rendered 54.6 px/f Full-Diameter Comet-Streaked Serve:
+			//    Locks Valid on Frame 2 (kFastTwoFrameBirth) vs Opt-Out Negative Control,
+			//    Upgrades Seamlessly on Frame 3, and NEVER Coasts Without a 3rd Frame!
+			// -----------------------------------------------------------------
+			{
+				SceneRecipe serveRec;
+				serveRec.srcW = 1920;
+				serveRec.srcH = 1080;
+				serveRec.numFrames = 6;
+				serveRec.fps = 60.0;
+				serveRec.shutterFraction = 0.50; // 180-deg shutter -> L = 27.3 px >= 2*r (7.0 px)!
+				serveRec.surface = SurfaceKind::TennisCourt;
+				serveRec.camPanVxPxFrame = 4.0;
+				serveRec.grainSigma = 0.004;
+				serveRec.seed = 20261127730ull;
+
+				BallSpec serve;
+				serve.id = 1;
+				serve.expectedType = TrajectoryType::LinearGlide;
+				serve.radiusPx = 3.5;
+				serve.x0 = 420.0;
+				serve.y0 = 440.0;
+				serve.vx0 = 2880.0; // +48 px/f X
+				serve.vy0 = 1560.0; // +26 px/f Y -> speed = 54.59 px/f (>= 54 px/f, <= 64 px/f v_max!)
+				serve.baseY = 0.95f;
+				serve.baseCb = -0.18f;
+				serve.baseCr = 0.12f;
+				serve.textured = true;
+				serveRec.balls.push_back(serve);
+
+				const SynthSequence serveSeq = RenderSequence(serveRec);
+
+				Config m7Cfg = cfg;
+				m7Cfg.enableMaskedRefine = false;
+				Config optOutCfg = m7Cfg;
+				optOutCfg.enableFastTwoFrameBirth = false;
+
+				FastObjectTracker m7Tracker;
+				FastObjectTracker optOutTracker;
+				FastObjectTracker transient2FrameTracker;
+
+				// Push ONLY 2 frames (t = 0 and t = 1):
+				for (int t = 0; t < 2; ++t)
+				{
+					const TrackerFrameInput tfi = BuildTrackerFrameInput(serveSeq, t + 1, true);
+					Assert::IsTrue(m7Tracker.PushFrame(m7Cfg, tfi, nullptr));
+					Assert::IsTrue(optOutTracker.PushFrame(optOutCfg, tfi, nullptr));
+					Assert::IsTrue(transient2FrameTracker.PushFrame(m7Cfg, tfi, nullptr));
+				}
+
+				// Mandatory Same-Input Negative Control: opt-out enableFastTwoFrameBirth=false emits 0 valid tracks on frame 2!
+				FastObjectTrackSet optOutSet;
+				Assert::IsTrue(optOutTracker.ResolveAt(optOutCfg, 1, nullptr, optOutSet));
+				Assert::AreEqual(0u, optOutSet.diag.validTracks,
+					L"Negative control: enableFastTwoFrameBirth=false must emit 0 valid tracks with only 2 frames");
+				Assert::AreEqual(0u, optOutSet.count);
+
+				// M7-3 Enabled: frame 2 (t = 1, winCount == 2) locks Valid immediately with kFastTwoFrameBirth!
+				FastObjectTrackSet m7BirthSet;
+				Assert::IsTrue(m7Tracker.ResolveAt(m7Cfg, 1, nullptr, m7BirthSet));
+				Assert::AreEqual(1u, m7BirthSet.diag.validTracks,
+					L"M7-3: 54.6 px/f full-diameter comet-streaked serve must lock Valid on frame 2");
+				Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(m7BirthSet.tracks[0].state));
+				Assert::AreEqual(static_cast<int>(TrajectoryType::LinearGlide), static_cast<int>(m7BirthSet.tracks[0].type));
+				Assert::AreEqual(2u, m7BirthSet.tracks[0].ageFrames);
+				Assert::IsTrue((m7BirthSet.tracks[0].flags & TrackFlags::kFastTwoFrameBirth) != 0u,
+					L"M7-3: 2-frame airborne birth must set TrackFlags::kFastTwoFrameBirth (Rule 4)");
+				Assert::IsTrue((m7BirthSet.tracks[0].flags & TrackFlags::kBlurStretched) != 0u);
+				const uint32_t birthId = m7BirthSet.tracks[0].id;
+				const GroundTruthBall& gt1 = serveSeq.frames[2].gtBalls[0];
+				Assert::IsTrue(std::hypot(m7BirthSet.tracks[0].vx - gt1.vx, m7BirthSet.tracks[0].vy - gt1.vy) < 2.0,
+					L"M7-3 2-frame serve velocity error must stay < 2.0 px");
+
+				// Seamless upgrade on 3rd confirming frame (t = 2): preserves exact ID and clears kFastTwoFrameBirth!
+				Assert::IsTrue(m7Tracker.PushFrame(m7Cfg, BuildTrackerFrameInput(serveSeq, 3, true), nullptr));
+				FastObjectTrackSet m7Frame3Set;
+				Assert::IsTrue(m7Tracker.ResolveAt(m7Cfg, 2, nullptr, m7Frame3Set));
+				Assert::AreEqual(1u, m7Frame3Set.diag.validTracks);
+				Assert::AreEqual(birthId, m7Frame3Set.tracks[0].id);
+				Assert::AreEqual(3u, m7Frame3Set.tracks[0].ageFrames);
+				Assert::AreEqual(0u, (m7Frame3Set.tracks[0].flags & TrackFlags::kFastTwoFrameBirth));
+
+				// Mandatory Non-Coasting Invariant: a 2-frame track MUST NEVER coast without a 3rd confirming frame!
+				{
+					FastObjectTrackSet transCheck;
+					Assert::IsTrue(transient2FrameTracker.ResolveAt(m7Cfg, 1, nullptr, transCheck));
+					Assert::AreEqual(1u, transCheck.diag.validTracks);
+
+					// Feed quiet empty frames t = 2, 3 (ball vanished after only 2 frames -> trk.confirmed stayed false!):
+					SceneRecipe quietRec = serveRec;
+					quietRec.balls.clear();
+					const SynthSequence quietSeq = RenderSequence(quietRec);
+					for (int t = 2; t <= 3; ++t)
+					{
+						Assert::IsTrue(transient2FrameTracker.PushFrame(m7Cfg, BuildTrackerFrameInput(quietSeq, t + 1, true), nullptr));
+						FastObjectTrackSet postMissSet;
+						Assert::IsTrue(transient2FrameTracker.ResolveAt(m7Cfg, static_cast<uint64_t>(t), nullptr, postMissSet));
+						Assert::AreEqual(0u, postMissSet.count,
+							L"M7-3 safety invariant: unconfirmed 2-frame birth must NEVER coast when frame 3 misses");
+						Assert::AreEqual(0u, postMissSet.diag.coastingTracks);
+						Assert::AreEqual(0u, postMissSet.diag.validTracks);
+					}
+				}
+			}
+
+			// -----------------------------------------------------------------
+			// 2. Six Adversarial 2-Frame Clutter Traps (0 Valid Tracks on Every One!):
+			//    Perpendicular streak, near-player limb / overlay, waving hand (L < 2r),
+			//    confetti (> 2x shutter mismatch), unstreaked 280 px/f clutter, stationary flicker!
+			// -----------------------------------------------------------------
+			{
+				CameraModel::Rect pic4k;
+				pic4k.left = 0; pic4k.top = 0; pic4k.right = 3840; pic4k.bottom = 2160;
+				constexpr double kDt25 = 1.0 / 25.0; // maxJump = 307.2 px/f (allows 280 px/f jump!)
+
+				auto makeClutterBlob = [](float cx, float cy, float r, float streakL, float streakAng,
+					float snr = 14.0f, bool nearObj = false, bool onOverlay = false) -> BlobCandidate
+				{
+					BlobCandidate b;
+					b.cx = cx;
+					b.cy = cy;
+					b.radiusPx = r;
+					b.areaHalfPx = std::fmax(6.0f, r * std::fmax(r, streakL) * 0.5f);
+					b.streakLenPx = streakL;
+					b.streakAngleRad = streakAng;
+					b.peakSnr = snr;
+					b.intSnr = snr;
+					b.lumaIntSnr = snr;
+					b.polarity = 1;
+					b.flux = 15.0f;
+					b.meanBgLuma = 0.30f;
+					b.nearLargeObject = nearObj;
+					b.overlapsOverlay = onOverlay;
+					return b;
+				};
+
+				// Un-gated 0-DOF two-point CV negative control: any two high-SNR blobs within v_max*dt define a line!
+				auto naiveZeroDofTwoFrameAccepts = [&](const BlobCandidate& b0, const BlobCandidate& b1) -> bool
+				{
+					const double maxJump = cfg.maxSpeedWidthFracPerSec * static_cast<double>(pic4k.Width()) * kDt25;
+					const double dist = std::hypot(static_cast<double>(b1.cx - b0.cx), static_cast<double>(b1.cy - b0.cy));
+					return (dist <= maxJump) && (b0.intSnr >= cfg.seedSigma) && (b1.intSnr >= cfg.seedSigma);
+				};
+
+				auto runTwoFramePair = [&](const BlobCandidate& b0, const BlobCandidate& b1) -> FastObjectTrackSet
+				{
+					Assert::IsTrue(naiveZeroDofTwoFrameAccepts(b0, b1),
+						L"Negative control: un-gated 0-DOF 2-point CV fit falsely accepts 2-frame clutter pair");
+					TrajectoryTracker trk;
+					for (int f = 0; f < 2; ++f)
+					{
+						FrameObservation obs;
+						obs.frameIndex = static_cast<uint64_t>(f);
+						obs.timestampSec = static_cast<double>(f) * kDt25;
+						obs.dtFromPrevSec = kDt25;
+						obs.camPrevToCur = IdentityHomography();
+						obs.camPrevUsable = true;
+						obs.picture = pic4k;
+						obs.blobCount = 1;
+						obs.blobs[0] = (f == 0) ? b0 : b1;
+						obs.valid = true;
+						trk.PushFrame(cfg, obs);
+					}
+					FastObjectTrackSet ts;
+					ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+					Assert::IsTrue(trk.ResolveAt(cfg, 1, ts));
+					return ts;
+				};
+
+				const float kHalfPi = static_cast<float>(0.5 * kPi);
+
+				// 2A. Perpendicular streak (|u . e| = 0 < cos(30 deg)):
+				const FastObjectTrackSet perpOut = runTwoFramePair(
+					makeClutterBlob(500.0f, 600.0f, 3.5f, 22.0f, kHalfPi),
+					makeClutterBlob(560.0f, 600.0f, 3.5f, 22.0f, kHalfPi));
+				Assert::AreEqual(0u, perpOut.count, L"Perpendicular streak must yield 0 tracks on 2-frame birth");
+
+				// 2B. Near-player limb (nearLargeObject == true) & scoreboard overlay (overlapsOverlay == true):
+				const FastObjectTrackSet limbOut = runTwoFramePair(
+					makeClutterBlob(500.0f, 600.0f, 3.5f, 22.0f, 0.0f, 14.0f, true, false),
+					makeClutterBlob(560.0f, 600.0f, 3.5f, 22.0f, 0.0f, 14.0f, true, false));
+				Assert::AreEqual(0u, limbOut.count, L"Near-player limb (nearLargeObject) must yield 0 tracks on 2-frame birth");
+
+				const FastObjectTrackSet ovlOut = runTwoFramePair(
+					makeClutterBlob(500.0f, 600.0f, 3.5f, 22.0f, 0.0f, 14.0f, false, true),
+					makeClutterBlob(560.0f, 600.0f, 3.5f, 22.0f, 0.0f, 14.0f, false, true));
+				Assert::AreEqual(0u, ovlOut.count, L"Overlay-overlapping streak must yield 0 tracks on 2-frame birth");
+
+				// 2C. Waving hand (aligned L = 7.8 px < 2*r = 10.0 px):
+				const FastObjectTrackSet handOut = runTwoFramePair(
+					makeClutterBlob(500.0f, 600.0f, 5.0f, 7.8f, 0.0f),
+					makeClutterBlob(558.0f, 600.0f, 5.0f, 7.8f, 0.0f));
+				Assert::AreEqual(0u, handOut.count, L"Waving hand (L < 2*r) must yield 0 tracks on 2-frame birth");
+
+				// 2D. Tumbling confetti (> 2x shutter-length mismatch: L0 = 8.5 px, L1 = 20.0 px > 2 * 8.5):
+				const FastObjectTrackSet confOut = runTwoFramePair(
+					makeClutterBlob(500.0f, 600.0f, 3.5f, 8.5f, 0.0f),
+					makeClutterBlob(558.0f, 600.0f, 3.5f, 20.0f, 0.0f));
+				Assert::AreEqual(0u, confOut.count, L"Tumbling confetti (max(L) > 2*min(L)) must yield 0 tracks on 2-frame birth");
+
+				// 2E. Unstreaked 280 px/f clutter jump (L == 0, d = 280 px <= 307.2 px v_max):
+				const FastObjectTrackSet jumpOut = runTwoFramePair(
+					makeClutterBlob(500.0f, 600.0f, 3.5f, 0.0f, 0.0f, 13.0f),
+					makeClutterBlob(780.0f, 600.0f, 3.5f, 0.0f, 0.0f, 13.0f));
+				Assert::AreEqual(0u, jumpOut.count, L"Unstreaked 280 px/f clutter must yield 0 tracks on 2-frame birth");
+
+				// 2F. Stationary flicker (d = 4.0 px < 4 * rRef = 14.0 px):
+				const FastObjectTrackSet flickOut = runTwoFramePair(
+					makeClutterBlob(500.0f, 600.0f, 3.5f, 8.0f, 0.0f),
+					makeClutterBlob(504.0f, 600.0f, 3.5f, 8.0f, 0.0f));
+				Assert::AreEqual(0u, flickOut.count, L"Stationary flicker (d < 4*r) must yield 0 tracks on 2-frame birth");
+			}
+		}
 	};
 }
