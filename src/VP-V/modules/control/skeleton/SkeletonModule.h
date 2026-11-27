@@ -49,16 +49,11 @@ namespace Vpv
 	{
 		namespace RE = RendererExtension;
 
-		struct HostState;   // per renderer (SkeletonModule.cpp)
+		struct HostRecord;  // per renderer: unified host record (SkeletonModule.cpp; SK-HOSTRECORD)
+		struct HostState;   // per renderer lane state (SkeletonModule.cpp)
 		struct MemoHost;    // per renderer: the GET-OR-COMPUTE-AND-PUBLISH memo, with or without a lane (SkeletonModule.cpp; L-CORE)
 		struct Bundle;      // the lane and its producers for one source size (SkeletonModule.cpp)
 		class SkeletonGpuDispatcher;   // gpu/SkeletonGpuDispatcher.h (libplacebo; not included here)
-		struct GpuSlotTag
-		{
-			explicit GpuSlotTag(const void* h = nullptr) : host(h) {}
-			const void* host = nullptr;
-			std::atomic<uint32_t> renderTid{ 0 };   // FIX3-D7: per-host Win32 render thread ID (also covers memo-only hosts)
-		};   // the per-renderer pl_gpu (kept as a HostSlots aux) and per-host render TID
 
 		class SkeletonModule : public Hub::ISkeletonModule, public IExternalDemand
 		{
@@ -334,16 +329,19 @@ namespace Vpv
 				bool& wantsCameraFit, size_t& duplicates) const;
 			static void MergeAtomicBits(std::atomic<uint64_t>& bits, const std::function<void(QueueShape&)>& set);
 			uint64_t QueueBitsOf(const void* host) const;
-			void EraseHostQueue(const void* host);
 			void MergeHostQueue(const void* host, const std::function<void(QueueShape&)>& set);
 			void MergeAllQueues(const std::function<void(QueueShape&)>& set);
+			std::shared_ptr<HostRecord> RecordOf(const void* host, bool create) const;
+			std::shared_ptr<HostState> LaneStateOf(const void* host) const;
+			std::shared_ptr<MemoHost> MemoEntryOf(const void* host) const;
+			void* D3d11DeviceOf(const void* host) const;
+			void EraseRaiseSeen(const void* host);
 
 			Skeleton::ConfigLoader loader_;
 			std::function<uint64_t()> nowUs_;
 			uint64_t codingProviderToken_ = 0;   // P16: this module's CodingEvidence::Hub provider installation (cleared only if still ours)
-			Hub::HostSlots<HostState> hosts_;
-			Hub::HostSlots<GpuSlotTag> gpuSlots_;   // aux = the renderer's pl_gpu (GpuCreated), cleared at GpuReleased
-			Hub::HostSlots<MemoHost> memoHosts_;    // L-CORE: the renderers' memos (any thread; dropped at GpuReleased / Shutdown)
+			mutable Hub::HostSlots<HostRecord, 16> records_;   // SK-HOSTRECORD: unified per-renderer record (plGpu, d3d11Device, renderTid, queueBits, lane, memo)
+			mutable std::mutex recordCreateMutex_;             // leaf mutex: serialises first HostRecord creation vs 0-arg PublishQueue / MergeAllQueues
 			// L-CORE: the module-wide owner fills (IExternalDemand::RegisterOwnerFill), installed in every memo made.
 			mutable std::mutex ownerFillsMutex_;
 			std::map<std::pair<VpSkeleton::ProductId, VpSkeleton::AcquireForm>, std::pair<std::string, VpSkeleton::OwnerFill>> ownerFills_;
@@ -372,7 +370,7 @@ namespace Vpv
 			mutable std::mutex externalMutex_;
 			std::vector<ExternalEntry> external_;
 			std::atomic<uint64_t> externalVersion_{ 0 };
-			std::vector<std::pair<const void*, uint64_t>> externalErasures_;   // GF-P2b S3: per host address, under externalMutex_ (only grows)
+			std::vector<std::pair<const void*, uint64_t>> externalErasures_;   // GF-P2b S3 / P-04: per host address, bounded 64-entry LRU under externalMutex_ (never erased on GpuReleased)
 			// 15c-c8: bumped whenever the set of raising entries (or a reason) changes; a host's Begin compares it with the version its
 			// last Reconcile applied (raiseSeen_) and reconciles on the render thread. The pathway each host last reported at
 			// SettingsApplied is kept beside it: a demand-driven Reconcile never raises in the Original pathway (the renderer's word).
@@ -415,8 +413,6 @@ namespace Vpv
 				return q;
 			}
 			std::atomic<uint64_t> queueBits_{ uint64_t(1) << 8 };   // legacy 0-arg fallback snapshot; initial value = Pack of default QueueShape (0 / 1 / 0, nothing wired)
-			mutable std::mutex hostQueueMutex_;                     // K#9: pre-creation per-host QueueShape storage (seeded into HostState / MemoHost on creation)
-			mutable std::vector<std::pair<const void*, uint64_t>> hostQueues_;
 		};
 
 		// Adds SkeletonModule to the hub. Start-up only; idempotent. After RegisterResyncExtension.

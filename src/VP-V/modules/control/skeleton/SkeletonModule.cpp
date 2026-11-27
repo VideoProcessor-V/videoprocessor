@@ -89,6 +89,7 @@ namespace Vpv
 			                                            // frame count, but a REDUCED rebuild (no ring entry joined) starts its run at most 7 pairs back
 			                                            // (counted: sceneRunReduced, the "Skeleton scene" status line)
 			constexpr unsigned kFeedRetries = 8;        // publish attempts per field before it is given up (Begin + AfterRender per frame)
+			constexpr size_t kMaxExternalErasures = 64; // P-04: bounded LRU cap for externalErasures_ (never erased on GpuReleased)
 
 			uint64_t SteadyUs()
 			{
@@ -580,8 +581,6 @@ namespace Vpv
 			bool oldBundleJobsJoined = true;
 
 			// Any thread.
-			std::atomic<uint32_t> renderTid{ 0 };   // FIX3-D7: per-host Win32 render thread ID (0 = not yet observed)
-			std::atomic<uint64_t> queueBits{ uint64_t(1) << 8 };   // K#9: per-host QueueShape (Pack of default 0 / 1 / 0)
 			std::atomic<uint32_t> srcW{ 0 }, srcH{ 0 };
 			std::atomic<uint64_t> srcFrames{ 0 };
 			// W23-4p (G6) / Gate 3 LOW-5: declared BEFORE bundle so bundle (which holds &entranceLiveDriven)
@@ -1162,43 +1161,6 @@ namespace Vpv
 
 		constexpr size_t P2LaneFeed::kPendingCap;
 
-		SkeletonModule::~SkeletonModule()
-		{
-			// First, before any member goes: returns only when no provider call into this module is running; a newer module's provider stays.
-			VpUnit::CodingEvidence::Hub::Instance().ClearMemoProvider(codingProviderToken_);
-			UnregisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, VpUnit::CodingEvidence::kUnitPath);
-			if (SceneSeamUsers().fetch_sub(1, std::memory_order_acq_rel) == 1)
-			{
-				MotionValidity::State::ConfirmedCutFn ours = &ConfirmedCutAt;
-				MotionValidity::State::ConfirmedCutReader().compare_exchange_strong(ours, nullptr, std::memory_order_acq_rel);
-				MotionValidity::State::ConfirmedCutForHostFn oursHost = &ConfirmedCutAtHost;
-				MotionValidity::State::ConfirmedCutHostReader().compare_exchange_strong(oursHost, nullptr, std::memory_order_acq_rel);
-			}
-			std::vector<std::shared_ptr<HostState>> all;
-			hosts_.ForEach([&all](const void*, const std::shared_ptr<HostState>& st) { all.push_back(st); });
-			for (const std::shared_ptr<HostState>& st : all)
-				Teardown(st, false, false);   // process end: the render device may already be gone
-		}
-
-		// ---- diagnostics --------------------------------------------------------------------------
-		bool SkeletonModule::Active(const void* host) const
-		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
-			return st && st->active.load(std::memory_order_acquire);
-		}
-		bool SkeletonModule::TapRegistered(const void* host) const { return VpFrameAnalysis::SourceFrameTap::Wants(host); }
-		size_t SkeletonModule::HostStates() const { return hosts_.States(); }
-		AnalysisLane* SkeletonModule::LaneOf(const void* host) const
-		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
-			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
-			return b ? &b->lane : nullptr;
-		}
-		VpSkeleton::SkeletonMemo* SkeletonModule::MemoOf(const void* host) const
-		{
-			return MemoHostOf(host, false).get();
-		}
-
 		// QKP slice B: the lane lead's min-window over one host's CollectAhead samples (one copy: the lane host and the memo-only host both use it).
 		// Any thread, any rate: every call is a timestamped sample of the queue size; the result is the LOWEST size of the last window.
 		namespace
@@ -1229,7 +1191,6 @@ namespace Vpv
 			}
 			const void* host;
 			std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
-			std::atomic<uint64_t> queueBits{ uint64_t(1) << 8 };   // K#9: per-host QueueShape (Pack of default 0 / 1 / 0)
 			// Render thread (PlanNoLaneGpu): what the last no-lane grant was planned for.
 			bool planned = false;
 			bool plannedGpuPresent = false;
@@ -1254,6 +1215,19 @@ namespace Vpv
 			// OnQueue Drop (any thread): dropped frames past kMaxDropsPerEvent in one event are not discarded from the memo; counted and
 			// shown on the Fallbacks status (audit S4, the memo-only twin of HostState::dropsLost), never silent.
 			std::atomic<uint64_t> dropsLost{ 0 };
+		};
+
+		// SK-HOSTRECORD (P-02..P-04): ONE per-renderer record replacing separate hosts_ / gpuSlots_ / memoHosts_ / hostQueues_.
+		struct HostRecord
+		{
+			explicit HostRecord(const void* h) : host(h) {}
+			const void* host;
+			std::atomic<void*> d3d11Device{ nullptr };           // raw ID3D11Device* (GpuCreated -> GpuReleased, never refcounted)
+			std::atomic<const void*> plGpu{ nullptr };           // raw pl_gpu (GpuCreated -> GpuReleased; cleared FIRST at teardown)
+			std::atomic<uint32_t> renderTid{ 0 };                // FIX3-D7: per-host Win32 render thread ID (0 = not yet observed)
+			std::atomic<uint64_t> queueBits{ uint64_t(1) << 8 }; // K#9: ONE per-host QueueShape (Pack of default 0 / 1 / 0)
+			std::shared_ptr<HostState> lane;                     // std::atomic_load / atomic_store
+			std::shared_ptr<MemoHost> memo;                      // std::atomic_load / atomic_store
 		};
 
 		namespace
@@ -1310,39 +1284,106 @@ namespace Vpv
 			constexpr uint32_t kNoLaneReplanFrames = 240;   // a re-read of the card's free memory without a lane (no per-frame DXGI query)
 		}
 
+		SkeletonModule::~SkeletonModule()
+		{
+			// First, before any member goes: returns only when no provider call into this module is running; a newer module's provider stays.
+			VpUnit::CodingEvidence::Hub::Instance().ClearMemoProvider(codingProviderToken_);
+			UnregisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, VpUnit::CodingEvidence::kUnitPath);
+			if (SceneSeamUsers().fetch_sub(1, std::memory_order_acq_rel) == 1)
+			{
+				MotionValidity::State::ConfirmedCutFn ours = &ConfirmedCutAt;
+				MotionValidity::State::ConfirmedCutReader().compare_exchange_strong(ours, nullptr, std::memory_order_acq_rel);
+				MotionValidity::State::ConfirmedCutForHostFn oursHost = &ConfirmedCutAtHost;
+				MotionValidity::State::ConfirmedCutHostReader().compare_exchange_strong(oursHost, nullptr, std::memory_order_acq_rel);
+			}
+			std::vector<std::shared_ptr<HostRecord>> all;
+			records_.ForEach([&all](const void*, const std::shared_ptr<HostRecord>& rec) { all.push_back(rec); });
+			for (const std::shared_ptr<HostRecord>& rec : all)
+			{
+				rec->plGpu.store(nullptr, std::memory_order_release);
+				if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
+					Teardown(st, false, false);   // process end: the render device may already be gone
+				std::lock_guard<std::mutex> lock(ownerFillsMutex_);
+				if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo))
+					DetachMemoGpu(*mh, false);   // process end: abandon, never touch a dead pl_gpu
+			}
+		}
+
+		// ---- diagnostics & unified HostRecord accessors -------------------------------------------
+		std::shared_ptr<HostRecord> SkeletonModule::RecordOf(const void* host, bool create) const
+		{
+			if (!host)
+				return nullptr;
+			if (std::shared_ptr<HostRecord> rec = records_.Find(host))
+				return rec;
+			if (!create)
+				return nullptr;
+			std::lock_guard<std::mutex> lock(recordCreateMutex_);
+			if (std::shared_ptr<HostRecord> rec = records_.Find(host))
+				return rec;
+			std::shared_ptr<HostRecord> made = std::make_shared<HostRecord>(host);
+			made->queueBits.store(queueBits_.load(std::memory_order_acquire), std::memory_order_release);
+			if (records_.Put(host, made))
+				return made;
+			return records_.Find(host);
+		}
+
+		std::shared_ptr<HostState> SkeletonModule::LaneStateOf(const void* host) const
+		{
+			const std::shared_ptr<HostRecord> rec = records_.Find(host);
+			return rec ? std::atomic_load(&rec->lane) : nullptr;
+		}
+
+		std::shared_ptr<MemoHost> SkeletonModule::MemoEntryOf(const void* host) const
+		{
+			const std::shared_ptr<HostRecord> rec = records_.Find(host);
+			return rec ? std::atomic_load(&rec->memo) : nullptr;
+		}
+
+		void* SkeletonModule::D3d11DeviceOf(const void* host) const
+		{
+			const std::shared_ptr<HostRecord> rec = records_.Find(host);
+			return rec ? rec->d3d11Device.load(std::memory_order_acquire) : nullptr;
+		}
+
+		bool SkeletonModule::Active(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			return st && st->active.load(std::memory_order_acquire);
+		}
+		bool SkeletonModule::TapRegistered(const void* host) const { return VpFrameAnalysis::SourceFrameTap::Wants(host); }
+		size_t SkeletonModule::HostStates() const
+		{
+			size_t n = 0;
+			records_.ForEach([&n](const void*, const std::shared_ptr<HostRecord>& rec) {
+				if (std::atomic_load(&rec->lane) != nullptr)
+					++n;
+			});
+			return n;
+		}
+		AnalysisLane* SkeletonModule::LaneOf(const void* host) const
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
+			return b ? &b->lane : nullptr;
+		}
+		VpSkeleton::SkeletonMemo* SkeletonModule::MemoOf(const void* host) const
+		{
+			return MemoHostOf(host, false).get();
+		}
+
 		void SkeletonModule::RecordRenderTid(const void* host)
 		{
 			if (!host)
 				return;
-			const uint32_t tid = static_cast<uint32_t>(GetCurrentThreadId());
-			if (const std::shared_ptr<HostState> st = hosts_.Find(host))
-				st->renderTid.store(tid, std::memory_order_release);
-			if (const std::shared_ptr<GpuSlotTag> gs = gpuSlots_.Find(host))
-			{
-				gs->renderTid.store(tid, std::memory_order_release);
-			}
-			else
-			{
-				std::shared_ptr<GpuSlotTag> tag = std::make_shared<GpuSlotTag>(host);
-				tag->renderTid.store(tid, std::memory_order_release);
-				if (!gpuSlots_.Put(host, std::move(tag)))
-					if (const std::shared_ptr<GpuSlotTag> gs2 = gpuSlots_.Find(host))
-						gs2->renderTid.store(tid, std::memory_order_release);
-			}
+			if (const std::shared_ptr<HostRecord> rec = RecordOf(host, true))
+				rec->renderTid.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_release);
 		}
 
 		uint32_t SkeletonModule::RenderTidOf(const void* host) const
 		{
-			if (!host)
-				return 0u;
-			if (const std::shared_ptr<HostState> st = hosts_.Find(host))
-			{
-				const uint32_t t = st->renderTid.load(std::memory_order_acquire);
-				if (t != 0u)
-					return t;
-			}
-			if (const std::shared_ptr<GpuSlotTag> gs = gpuSlots_.Find(host))
-				return gs->renderTid.load(std::memory_order_acquire);
+			if (const std::shared_ptr<HostRecord> rec = records_.Find(host))
+				return rec->renderTid.load(std::memory_order_acquire);
 			return 0u;
 		}
 
@@ -1361,96 +1402,32 @@ namespace Vpv
 
 		uint64_t SkeletonModule::QueueBitsOf(const void* host) const
 		{
-			if (host)
-			{
-				if (const std::shared_ptr<HostState> st = hosts_.Find(host))
-					return st->queueBits.load(std::memory_order_acquire);
-				if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host))
-					return mh->queueBits.load(std::memory_order_acquire);
-				std::lock_guard<std::mutex> lock(hostQueueMutex_);
-				if (const std::shared_ptr<HostState> st2 = hosts_.Find(host))
-					return st2->queueBits.load(std::memory_order_acquire);
-				if (const std::shared_ptr<MemoHost> mh2 = memoHosts_.Find(host))
-					return mh2->queueBits.load(std::memory_order_acquire);
-				for (const auto& kv : hostQueues_)
-					if (kv.first == host)
-						return kv.second;
-			}
+			if (const std::shared_ptr<HostRecord> rec = records_.Find(host))
+				return rec->queueBits.load(std::memory_order_acquire);
 			return queueBits_.load(std::memory_order_acquire);
-		}
-
-		void SkeletonModule::EraseHostQueue(const void* host)
-		{
-			if (!host)
-				return;
-			std::lock_guard<std::mutex> lock(hostQueueMutex_);
-			for (auto it = hostQueues_.begin(); it != hostQueues_.end(); ++it)
-				if (it->first == host)
-				{
-					hostQueues_.erase(it);
-					break;
-				}
 		}
 
 		void SkeletonModule::MergeHostQueue(const void* host, const std::function<void(QueueShape&)>& set)
 		{
 			if (!host)
 				return;
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
-			const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host);
-			if (st)
-				MergeAtomicBits(st->queueBits, set);
-			if (mh)
-				MergeAtomicBits(mh->queueBits, set);
-			if (!st || !mh)
-			{
-				std::lock_guard<std::mutex> lock(hostQueueMutex_);
-				// K#9 (Audit MEDIUM-1): re-check any missing handle(s) under hostQueueMutex_ in case a racing Put just inserted HostState/MemoHost.
-				const std::shared_ptr<HostState> st2 = !st ? hosts_.Find(host) : nullptr;
-				const std::shared_ptr<MemoHost> mh2 = !mh ? memoHosts_.Find(host) : nullptr;
-				if (st2)
-					MergeAtomicBits(st2->queueBits, set);
-				if (mh2)
-					MergeAtomicBits(mh2->queueBits, set);
-				if (st || mh || st2 || mh2)
-					return;
-				for (auto& kv : hostQueues_)
-					if (kv.first == host)
-					{
-						QueueShape q = Unpack(kv.second);
-						set(q);
-						kv.second = Pack(q);
-						return;
-					}
-				QueueShape q = Unpack(queueBits_.load(std::memory_order_acquire));
-				set(q);
-				hostQueues_.emplace_back(host, Pack(q));
-			}
+			if (const std::shared_ptr<HostRecord> rec = RecordOf(host, true))
+				MergeAtomicBits(rec->queueBits, set);
 		}
 
 		void SkeletonModule::MergeAllQueues(const std::function<void(QueueShape&)>& set)
 		{
-			std::lock_guard<std::mutex> lock(hostQueueMutex_);
+			std::lock_guard<std::mutex> lock(recordCreateMutex_);
 			MergeAtomicBits(queueBits_, set);
-			hosts_.ForEach([&set](const void*, const std::shared_ptr<HostState>& st) { MergeAtomicBits(st->queueBits, set); });
-			memoHosts_.ForEach([&set](const void*, const std::shared_ptr<MemoHost>& mh) { MergeAtomicBits(mh->queueBits, set); });
-			for (auto& kv : hostQueues_)
-			{
-				QueueShape q = Unpack(kv.second);
-				set(q);
-				kv.second = Pack(q);
-			}
+			records_.ForEach([&set](const void*, const std::shared_ptr<HostRecord>& rec) { MergeAtomicBits(rec->queueBits, set); });
 		}
 
 		void SkeletonModule::PublishQueue(const QueueShape& q)
 		{
 			const uint64_t bits = Pack(q);
-			std::lock_guard<std::mutex> lock(hostQueueMutex_);
+			std::lock_guard<std::mutex> lock(recordCreateMutex_);
 			queueBits_.store(bits, std::memory_order_release);
-			hosts_.ForEach([bits](const void*, const std::shared_ptr<HostState>& st) { st->queueBits.store(bits, std::memory_order_release); });
-			memoHosts_.ForEach([bits](const void*, const std::shared_ptr<MemoHost>& mh) { mh->queueBits.store(bits, std::memory_order_release); });
-			for (auto& kv : hostQueues_)
-				kv.second = bits;
+			records_.ForEach([bits](const void*, const std::shared_ptr<HostRecord>& rec) { rec->queueBits.store(bits, std::memory_order_release); });
 		}
 
 		void SkeletonModule::PublishQueue(const void* host, const QueueShape& q)
@@ -1458,71 +1435,37 @@ namespace Vpv
 			if (!host)
 				return;
 			const uint64_t bits = Pack(q);
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
-			const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host);
-			if (st)
-				st->queueBits.store(bits, std::memory_order_release);
-			if (mh)
-				mh->queueBits.store(bits, std::memory_order_release);
-			if (!st || !mh)
-			{
-				std::lock_guard<std::mutex> lock(hostQueueMutex_);
-				// K#9 (Audit MEDIUM-1): re-check any missing handle(s) under hostQueueMutex_ in case a racing Put just inserted HostState/MemoHost.
-				const std::shared_ptr<HostState> st2 = !st ? hosts_.Find(host) : nullptr;
-				const std::shared_ptr<MemoHost> mh2 = !mh ? memoHosts_.Find(host) : nullptr;
-				if (st2)
-					st2->queueBits.store(bits, std::memory_order_release);
-				if (mh2)
-					mh2->queueBits.store(bits, std::memory_order_release);
-				if (st || mh || st2 || mh2)
-					return;
-				for (auto& kv : hostQueues_)
-					if (kv.first == host)
-					{
-						kv.second = bits;
-						return;
-					}
-				hostQueues_.emplace_back(host, bits);
-			}
+			if (const std::shared_ptr<HostRecord> rec = RecordOf(host, true))
+				rec->queueBits.store(bits, std::memory_order_release);
 		}
 
 		SkeletonModule::QueueShape SkeletonModule::CurrentQueue() const
 		{
-			const void* soleHost = nullptr;
-			size_t hostCount = 0;
-			hosts_.ForEach([&](const void* h, const std::shared_ptr<HostState>&) { soleHost = h; ++hostCount; });
-			if (hostCount == 1)
-				return CurrentQueue(soleHost);
-			if (hostCount == 0)
-			{
-				size_t memoCount = 0;
-				memoHosts_.ForEach([&](const void* h, const std::shared_ptr<MemoHost>&) { soleHost = h; ++memoCount; });
-				if (memoCount == 1)
-					return CurrentQueue(soleHost);
-				if (memoCount == 0)
+			uint64_t soleLaneBits = 0, soleMemoBits = 0, soleAnyBits = 0;
+			size_t laneCount = 0, memoCount = 0, anyCount = 0;
+			records_.ForEach([&](const void*, const std::shared_ptr<HostRecord>& rec) {
+				const uint64_t bits = rec->queueBits.load(std::memory_order_acquire);
+				soleAnyBits = bits;
+				++anyCount;
+				if (std::atomic_load(&rec->lane) != nullptr)
 				{
-					std::lock_guard<std::mutex> lock(hostQueueMutex_);
-					size_t hostCount2 = 0;
-					uint64_t soleBits = 0;
-					hosts_.ForEach([&](const void*, const std::shared_ptr<HostState>& st) {
-						soleBits = st->queueBits.load(std::memory_order_acquire);
-						++hostCount2;
-					});
-					if (hostCount2 == 1)
-						return Unpack(soleBits);
-					if (hostCount2 == 0)
-					{
-						size_t memoCount2 = 0;
-						memoHosts_.ForEach([&](const void*, const std::shared_ptr<MemoHost>& mh) {
-							soleBits = mh->queueBits.load(std::memory_order_acquire);
-							++memoCount2;
-						});
-						if (memoCount2 == 1)
-							return Unpack(soleBits);
-						if (memoCount2 == 0 && hostQueues_.size() == 1)
-							return Unpack(hostQueues_[0].second);
-					}
+					soleLaneBits = bits;
+					++laneCount;
 				}
+				if (std::atomic_load(&rec->memo) != nullptr)
+				{
+					soleMemoBits = bits;
+					++memoCount;
+				}
+			});
+			if (laneCount == 1)
+				return Unpack(soleLaneBits);
+			if (laneCount == 0)
+			{
+				if (memoCount == 1)
+					return Unpack(soleMemoBits);
+				if (memoCount == 0 && anyCount == 1)
+					return Unpack(soleAnyBits);
 			}
 			return Unpack(queueBits_.load(std::memory_order_acquire));
 		}
@@ -1593,14 +1536,17 @@ namespace Vpv
 		void SkeletonModule::PlanNoLaneGpu(const void* host)
 		{
 			// FIX3-D7: strictly per-host render-thread-only (never calls QueryCard or mutates MemoHost planning fields off-thread).
-			const uint32_t rtid = RenderTidOf(host);
+			const std::shared_ptr<HostRecord> rec = records_.Find(host);
+			if (!rec)
+				return;
+			const uint32_t rtid = rec->renderTid.load(std::memory_order_acquire);
 			if (rtid == 0u || static_cast<uint32_t>(GetCurrentThreadId()) != rtid)
 				return;
-			const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host);
+			const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo);
 			if (!mh || mh->memo->LaneBound())
 				return;   // a bound lane plans the memo (its scratch-arena grant, Configure)
 			VpSkeleton::SkeletonMemo& memo = *mh->memo;
-			const void* const gpu = gpuSlots_.Aux(host);
+			const void* const gpu = rec->plGpu.load(std::memory_order_acquire);
 			const bool gpuPresent = gpu != nullptr;
 			const std::vector<uint64_t> levels = memo.GpuNeedLevels();   // QKP B (amendment M6): one level per ahead-ladder step
 			const uint64_t need = levels.empty() ? 0u : levels.front();
@@ -1630,7 +1576,7 @@ namespace Vpv
 			std::string why;
 			if (cardOverride_)
 				card = card_;
-			const bool known = need != 0 && (cardOverride_ || QueryCard(hosts_.Aux(host), card, why));
+			const bool known = need != 0 && (cardOverride_ || QueryCard(rec->d3d11Device.load(std::memory_order_acquire), card, why));
 			mh->cardWhy = known || need == 0 ? std::string() : why;
 			mh->grant = VpSkeleton::PlanMemoGpuGrantLevels(card, known, VpSkeleton::VramUsers::Instance().Take().heldBytes, levels, memo.GpuBytes());
 			memo.SetGpuBudget(mh->grant.granted, mh->grant.bytes);
@@ -1655,7 +1601,7 @@ namespace Vpv
 		{
 			if (!host)
 				return nullptr;
-			if (const std::shared_ptr<MemoHost> m = memoHosts_.Find(host))
+			if (const std::shared_ptr<MemoHost> m = MemoEntryOf(host))
 				return m->memo;
 			if (!create)
 				return nullptr;
@@ -1672,7 +1618,10 @@ namespace Vpv
 			// S1 P-L1: re-check Original pathway under ownerFillsMutex_ to close TOCTOU vs Reconcile live Original switch.
 			if (Hub::ExtensionHub::Instance().OriginalPathway(host) || RecordedPathway(host) == 1)
 				return nullptr;
-			if (const std::shared_ptr<MemoHost> m = memoHosts_.Find(host))
+			const std::shared_ptr<HostRecord> rec = RecordOf(host, true);
+			if (!rec)
+				return nullptr;          // the table is full (sixteen renderers): no memo, the caller's "unavailable" shows it
+			if (const std::shared_ptr<MemoHost> m = std::atomic_load(&rec->memo))
 				return m->memo;
 			std::shared_ptr<MemoHost> made = std::make_shared<MemoHost>(host);
 			VpSkeleton::SkeletonMemo& memo = *made->memo;
@@ -1683,29 +1632,8 @@ namespace Vpv
 			memo.SetFenceCompleted([]() { return ~uint64_t(0); });
 			for (const auto& kv : ownerFills_)
 				memo.RegisterOwnerFill(kv.first.first, kv.first.second, kv.second.first, kv.second.second);
-			AttachMemoGpu(*made, gpuSlots_.Aux(host));   // R2: the sanctioned GPU context's device, when the pl_gpu is known
-			{
-				// K#9 (Audit MEDIUM-1): serialize pre-creation hostQueues_ adoption with Put (lock order: ownerFillsMutex_ -> hostQueueMutex_).
-				std::lock_guard<std::mutex> qLock(hostQueueMutex_);
-				uint64_t seed = queueBits_.load(std::memory_order_acquire);
-				auto qIt = hostQueues_.end();
-				for (auto it = hostQueues_.begin(); it != hostQueues_.end(); ++it)
-					if (it->first == host) { qIt = it; break; }
-				if (const std::shared_ptr<HostState> hs = hosts_.Find(host))
-					seed = hs->queueBits.load(std::memory_order_acquire);
-				else if (qIt != hostQueues_.end())
-					seed = qIt->second;
-				made->queueBits.store(seed, std::memory_order_release);
-				Hub::HostSlots<MemoHost>& slots = const_cast<Hub::HostSlots<MemoHost>&>(memoHosts_);
-				if (!slots.Put(host, made))
-				{
-					if (const std::shared_ptr<MemoHost> other = memoHosts_.Find(host))
-						return other->memo;   // another thread made it first
-					return nullptr;          // the table is full (sixteen renderers): no memo, the caller's "unavailable" shows it
-				}
-				if (qIt != hostQueues_.end())
-					hostQueues_.erase(qIt);
-			}
+			AttachMemoGpu(*made, rec->plGpu.load(std::memory_order_acquire));   // R2: the sanctioned GPU context's device, when the pl_gpu is known
+			std::atomic_store(&rec->memo, made);
 			return made->memo;
 		}
 
@@ -1723,10 +1651,11 @@ namespace Vpv
 				fm.nextSeq = static_cast<uint64_t>(cur.nextSeq);
 				fm.haveNext = true;
 			}
-			fm.gpu = gpuSlots_.Aux(host);
+			const std::shared_ptr<HostRecord> rec = records_.Find(host);
+			fm.gpu = rec ? rec->plGpu.load(std::memory_order_acquire) : nullptr;
 			// FIX3-D7: lazily created no-lane memo on frame 1 plans GPU presence/grant strictly on this host's render thread
 			// (never off-thread on producer/worker threads, and zero mutex held across QueryCard inside PlanNoLaneGpu).
-			const uint32_t rtid = RenderTidOf(host);
+			const uint32_t rtid = rec ? rec->renderTid.load(std::memory_order_acquire) : 0u;
 			if (!fm.memo->LaneBound() && rtid != 0u && static_cast<uint32_t>(GetCurrentThreadId()) == rtid)
 				PlanNoLaneGpu(host);
 			return fm;
@@ -1750,7 +1679,10 @@ namespace Vpv
 				if (ownerFills_.count(key) != 0)
 					return Reg::AlreadyRegistered;
 				ownerFills_[key] = std::make_pair(unit, fill);
-				memoHosts_.ForEach([&memos](const void* h, const std::shared_ptr<MemoHost>& m) { memos.emplace_back(h, m); });
+				records_.ForEach([&memos](const void* h, const std::shared_ptr<HostRecord>& rec) {
+					if (const std::shared_ptr<MemoHost> m = std::atomic_load(&rec->memo))
+						memos.emplace_back(h, m);
+				});
 			}
 			const uint32_t curTid = static_cast<uint32_t>(GetCurrentThreadId());
 			for (const auto& hm : memos)
@@ -1760,7 +1692,7 @@ namespace Vpv
 				// registers on this host's render thread after Begin sealed frame 1, before ahead Acquire calls arrive.
 				const uint32_t rtid = RenderTidOf(hm.first);
 				if (fill.aheadDepth > 0 && rtid != 0u && curTid == rtid && hm.second->memo->Seals() > 0)
-					DeriveMemoWindow(hm.first, hm.second, hm.second->memo->Window().current, hosts_.Find(hm.first), false);
+					DeriveMemoWindow(hm.first, hm.second, hm.second->memo->Window().current, LaneStateOf(hm.first), false);
 			}
 			return Reg::Registered;
 		}
@@ -1783,7 +1715,10 @@ namespace Vpv
 				const auto key = std::make_pair(id, form);
 				had = ownerFills_.count(key) != 0;
 				ownerFills_[key] = std::make_pair(unit, fill);
-				memoHosts_.ForEach([&memos](const void* h, const std::shared_ptr<MemoHost>& m) { memos.emplace_back(h, m); });
+				records_.ForEach([&memos](const void* h, const std::shared_ptr<HostRecord>& rec) {
+					if (const std::shared_ptr<MemoHost> m = std::atomic_load(&rec->memo))
+						memos.emplace_back(h, m);
+				});
 			}
 			const uint32_t curTid = static_cast<uint32_t>(GetCurrentThreadId());
 			for (const auto& hm : memos)
@@ -1791,7 +1726,7 @@ namespace Vpv
 				hm.second->memo->ReplaceOwnerFill(id, form, unit, fill);
 				const uint32_t rtid = RenderTidOf(hm.first);
 				if (fill.aheadDepth > 0 && rtid != 0u && curTid == rtid && hm.second->memo->Seals() > 0)
-					DeriveMemoWindow(hm.first, hm.second, hm.second->memo->Window().current, hosts_.Find(hm.first), false);
+					DeriveMemoWindow(hm.first, hm.second, hm.second->memo->Window().current, LaneStateOf(hm.first), false);
 			}
 			return had ? Reg::Replaced : Reg::Registered;
 		}
@@ -1805,7 +1740,10 @@ namespace Vpv
 				if (it == ownerFills_.end() || it->second.first != unit)
 					return false;
 				ownerFills_.erase(it);
-				memoHosts_.ForEach([&memos](const void*, const std::shared_ptr<MemoHost>& m) { memos.push_back(m->memo); });
+				records_.ForEach([&memos](const void*, const std::shared_ptr<HostRecord>& rec) {
+					if (const std::shared_ptr<MemoHost> m = std::atomic_load(&rec->memo))
+						memos.push_back(m->memo);
+				});
 			}
 			for (const std::shared_ptr<VpSkeleton::SkeletonMemo>& m : memos)
 				m->UnregisterOwnerFill(id, form, unit);
@@ -1819,33 +1757,33 @@ namespace Vpv
 		}
 		VpSkeleton::SpareHost* SkeletonModule::SpareOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? &st->spare : nullptr;
 		}
 		const VpSkeleton::OverloadState* SkeletonModule::OverloadStateOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? &st->overload.State() : nullptr;
 		}
 		VpSkeleton::OverloadArbiter* SkeletonModule::OverloadArbiterOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? &st->overload : nullptr;
 		}
 		void SkeletonModule::SetTdFullTier(const void* host, uint8_t fullTier)
 		{
-			if (const std::shared_ptr<HostState> st = hosts_.Find(host))
+			if (const std::shared_ptr<HostState> st = LaneStateOf(host))
 				st->tdFullTier = fullTier;
 		}
 		std::string SkeletonModule::OverloadFillNoticeOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? st->lastOverloadFillNotice : std::string();
 		}
 		VpSkeleton::LaneLease SkeletonModule::LeaseFor(const void* host, VpSkeleton::ProductId product)
 		{
 			// The bundle is held for the call only; the lease holds the lane state itself (SK-W lease rules).
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
 			if (!b)
 				return VpSkeleton::LaneLease();
@@ -1856,24 +1794,24 @@ namespace Vpv
 		}
 		Dims SkeletonModule::DimsOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
 			return b ? b->dims : Dims{ 0, 0 };
 		}
 		bool SkeletonModule::WorkersRunning(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
 			return b && b->threads.Running();
 		}
 		SkeletonModule::TimingFeed SkeletonModule::TimingFeedOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? st->timing : TimingFeed();
 		}
 		bool SkeletonModule::NoteRenderOnlyMs(const void* host, uint64_t seq, double renderOnlyMs)
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : nullptr;
 			if (!b || !(st->periodMs > 0.0) || !(renderOnlyMs >= 0.0))
 				return false;
@@ -1889,13 +1827,13 @@ namespace Vpv
 		}
 		uint64_t SkeletonModule::VramPendingFreeOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? st->vramShortfall : 0u;
 		}
 		SkeletonModule::QueueInUse SkeletonModule::QueueInUseOf(const void* host) const
 		{
 			QueueInUse out;
-			if (const std::shared_ptr<HostState> st = hosts_.Find(host))
+			if (const std::shared_ptr<HostState> st = LaneStateOf(host))
 			{
 				out.fed = st->queueFed;
 				out.used = st->queueUsed;
@@ -1907,12 +1845,12 @@ namespace Vpv
 		unsigned long long SkeletonModule::ContainedFaults() { return Faults().load(std::memory_order_relaxed); }
 		const SkeletonGpuDispatcher* SkeletonModule::GpuDispatcherFor(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? st->dispatcher.get() : nullptr;
 		}
 		const void* SkeletonModule::MemoDeviceGpuForTesting(const void* host) const
 		{
-			const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host);
+			const std::shared_ptr<MemoHost> mh = MemoEntryOf(host);
 			if (!mh)
 				return nullptr;
 			std::lock_guard<std::mutex> lock(ownerFillsMutex_);   // as the attach / detach sites
@@ -1934,19 +1872,22 @@ namespace Vpv
 				// for it (its pl_dispatch is forgotten, not reused). Covers a memo-only host too (no lane state).
 				{
 					bool laneGpuDispatcher = false;   // GF-P2b MUST-3: the presence a bound lane keeps once the device is gone
-					if (const std::shared_ptr<HostState> hs = hosts_.Find(f.host))
+					if (const std::shared_ptr<HostState> hs = LaneStateOf(f.host))
 						if (const std::shared_ptr<Bundle> hb = std::atomic_load(&hs->bundle))
 							laneGpuDispatcher = hb->lane.HasGpuDispatcher();
 					std::lock_guard<std::mutex> lock(ownerFillsMutex_);   // SHOULD 1: the lock BEFORE the Find, so a MemoHostOf registration cannot slip between them
-					if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(f.host))
+					if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(f.host))
 						DetachMemoGpu(*mh, false, laneGpuDispatcher);
 				}
-				hosts_.SetAux(f.host, f.device);   // the raw device, for the video memory query only
-				gpuSlots_.SetAux(f.host, const_cast<void*>(static_cast<const void*>(f.gpu)));   // 70b G5: the renderer's pl_gpu (null in a unit test: no GPU products)
+				if (const std::shared_ptr<HostRecord> rec = RecordOf(f.host, true))
+				{
+					rec->d3d11Device.store(f.device, std::memory_order_release);   // the raw device, for the video memory query only
+					rec->plGpu.store(static_cast<const void*>(f.gpu), std::memory_order_release);   // 70b G5: the renderer's pl_gpu (null in a unit test: no GPU products)
+				}
 				Reconcile(f.host, -1);
 				{
 					std::lock_guard<std::mutex> lock(ownerFillsMutex_);   // SHOULD 1: the lock BEFORE the Find, so a MemoHostOf registration cannot slip between them
-					if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(f.host))
+					if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(f.host))
 						AttachMemoGpu(*mh, f.gpu);   // R2: a memo made before the device was known gets its GPU context device now
 				}
 				break;
@@ -1961,8 +1902,9 @@ namespace Vpv
 				// The render-ahead term (the host's one generic call at the render-ahead plan block, every planned frame): frames the plan keeps ahead
 				// of the present. Only while this renderer's lane is on; PublishRenderAhead is change-only (a compare-and-swap that leaves the other terms).
 				// QKP B: also for a renderer whose memo exists without the lane (the window needs R whatever the lane does).
-				const std::shared_ptr<HostState> st = hosts_.Find(f.host);
-				const std::shared_ptr<MemoHost> mhq = memoHosts_.Find(f.host);
+				const std::shared_ptr<HostRecord> rec = records_.Find(f.host);
+				const std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
+				const std::shared_ptr<MemoHost> mhq = rec ? std::atomic_load(&rec->memo) : nullptr;
 				if ((st && st->active.load(std::memory_order_acquire)) || mhq)
 				{
 					if (f.value >= 0.0)   // NaN and negative: the host has no value (no source period): unwired, never an old number
@@ -1982,24 +1924,29 @@ namespace Vpv
 			case RE::Lifecycle::GpuReleased:
 			case RE::Lifecycle::Shutdown:
 			{
-				const std::shared_ptr<HostState> st = hosts_.Find(f.host);
-				if (st)
-					Teardown(st, false);   // join lane workers & release dispatcher first while hosts_ still holds aux
-				// FIX3-D7 teardown order: gpuSlots_.Remove -> DetachMemoGpu -> memoHosts_.Remove -> hosts_.Remove.
-				gpuSlots_.Remove(f.host, true);   // clear pl_gpu first so no off-thread MemoHostOf can attach the dying device
+				const std::shared_ptr<HostRecord> rec = records_.Find(f.host);
+				if (rec)
 				{
-					std::lock_guard<std::mutex> lock(ownerFillsMutex_);   // as at GpuCreated (C2 gate SHOULD 2): one lock context for the memo's device   // SHOULD 1: the lock BEFORE the Find, so a MemoHostOf registration cannot slip between them
-					if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(f.host))
-						DetachMemoGpu(*mh, true);     // R2: the memo's GPU spots and the owner textures go while the device lives
+					// P-04 strict 4-step teardown order (FIX3-D7):
+					// Step 1: clear plGpu FIRST so no concurrent off-thread MemoHostOf can attach the dying pl_gpu.
+					rec->plGpu.store(nullptr, std::memory_order_release);
+					// Step 2: join worker bundle & release dispatcher while rec->d3d11Device is still readable.
+					if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
+						Teardown(st, false, true);
+					// Step 3: detach memo GPU device under ownerFillsMutex_ (never invert ownerFillsMutex_ -> memo->mutex_).
+					{
+						std::lock_guard<std::mutex> lock(ownerFillsMutex_);
+						if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo))
+							DetachMemoGpu(*mh, true);     // R2: the memo's GPU spots and the owner textures go while the device lives
+					}
 				}
-				memoHosts_.Remove(f.host, true);  // L-CORE: the renderer's memo (a reader's pin keeps its spots until released)
-				hosts_.Remove(f.host, true);      // remove D3D11 device aux LAST (after memo GPU detach)
-				EraseHostQueue(f.host);           // K#9: drop pre-creation per-host queue snapshot if any
+				// Step 4: drop unified HostRecord slot, external demand, and raiseSeen_ LAST (externalErasures_ kept bounded, never erased here).
+				records_.Remove(f.host, true);
 				EraseExternal(f.host);   // a renderer recreated at this address never inherits the old one's external demand
-				// 15c-c8: with the demand goes its raise of the store; version 0 = the next Begin looks again (a later declaration raises anew).
+				// 15c-c8: with the demand goes its raise of the store; erasing raiseSeen_ keeps multi-host churn O(active hosts).
 				VpFrameAnalysis::SourceFrameTap::SetStoreDemand(f.host, false, std::string());
 				VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
-				NoteRaiseApplied(f.host, 0, std::string(), false);
+				EraseRaiseSeen(f.host);
 				break;
 			}
 			default:
@@ -2013,43 +1960,48 @@ namespace Vpv
 			Settings s = Skeleton::Load(loader_);
 			if (originalFlag >= 0)
 				s.originalPathway = originalFlag != 0;   // the renderer's own word beats the file
-			std::shared_ptr<HostState> st = hosts_.Find(host);
+			std::shared_ptr<HostRecord> rec = records_.Find(host);
+			std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			if (st && st->ownerGen != VpFrameAnalysis::SourceFrameTap::Generation(host))
 			{
 				// A new renderer at the address of one that died without GpuReleased (a failed device create):
 				// the old state's seal hooks, tap and lane belong to the dead one.
+				// P-04: NEVER call records_.Remove(host, true) here — rec may already hold the newly recycled
+				// renderer's plGpu, d3d11Device, renderTid, queueBits, and MemoHost from GpuCreated.
 				Teardown(st, false, false);   // the dead renderer's device objects are not ours to destroy
 				{
-					std::lock_guard<std::mutex> lock(ownerFillsMutex_);   // T-AR3 / C2-GATE-SHOULD-ADV: lock BEFORE Find so MemoHostOf cannot slip between them
-					if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host))
+					std::lock_guard<std::mutex> lock(ownerFillsMutex_);   // T-AR3 / C2-GATE-SHOULD-ADV: lock BEFORE loading memo so MemoHostOf cannot slip between them
+					if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo))
 					{
 						// GF-P2b E2: only the DEAD renderer's device goes. A device on the host's current pl_gpu was attached by this renderer's
 						// GpuCreated (which abandons any older device first, audit S3): the store registering at the first SettingsApplied after it
 						// moves the tap generation and lands here, and detaching that device would leave the new renderer without one (never
 						// re-attached: every GPU owner fill would decline). A later GpuCreated still abandons a device it finds.
-						const void* currentGpu = gpuSlots_.Aux(host);
+						const void* currentGpu = rec->plGpu.load(std::memory_order_acquire);
 						if (!(mh->gpuDevice && currentGpu != nullptr && mh->gpuDevice->OwnerGpu() == currentGpu))
 							DetachMemoGpu(*mh, false);   // R2: nor are its owner textures (forgotten, counted)
 					}
 				}
-				hosts_.Remove(host, false);
+				std::atomic_store(&rec->lane, std::shared_ptr<HostState>());
 				EraseExternal(host);          // nor is its external demand (declared for the dead renderer)
 				st.reset();
 			}
 			// GF-P2b S1 (ADR-0019: Original == Bill, zero cost): a live switch to the Original pathway ends the renderer's memo too. MemoHostOf
 			// returns an existing memo before its Original check, so a kept memo would still be sealed, windowed, planned (card query) and
-			// shown on the status lines. Its device goes while it lives (as at GpuReleased), then the table entry; MemoHostOf(false) is then
-			// null and every memo-host site is inert, and MemoFor makes none while the hub records Original. The renderer's word decides
-			// (as MemoHostOf: the hub's record when this Reconcile carries none), never the file alone.
+			// shown on the status lines. Its device goes while it lives (as at GpuReleased), then rec->memo is cleared (preserving rec's
+			// d3d11Device/plGpu/renderTid for a possible live switch back to VP-V); MemoHostOf(false) is then null and every memo-host site is inert.
 			const bool originalNow = originalFlag >= 0 ? originalFlag != 0 : Hub::ExtensionHub::Instance().OriginalPathway(host);
 			if (originalNow)
 			{
-				// S1 P-L1: acquire ownerFillsMutex_ before Find/Remove so a concurrent MemoHostOf cannot attach after Reconcile checks.
+				// S1 P-L1: acquire ownerFillsMutex_ before loading/clearing memo so a concurrent MemoHostOf cannot attach after Reconcile checks.
 				std::lock_guard<std::mutex> memoLock(ownerFillsMutex_);
-				if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host))
+				if (const std::shared_ptr<HostRecord> rOrig = records_.Find(host))
 				{
-					DetachMemoGpu(*mh, true);
-					memoHosts_.Remove(host, true);
+					if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rOrig->memo))
+					{
+						DetachMemoGpu(*mh, true);
+						std::atomic_store(&rOrig->memo, std::shared_ptr<MemoHost>());
+					}
 				}
 			}
 			// 15c-c8 (coordinator ruling 2026-11-15; the TD fill rule's shape, core/AdmissionTable.h Admit: a product TD OFF still filled FOR the
@@ -2080,26 +2032,12 @@ namespace Vpv
 				{
 					if (!st)
 					{
+						if (!rec)
+							rec = RecordOf(host, true);
+						if (!rec)
+							return;
 						st = std::make_shared<HostState>(host);
-						if (const uint32_t rtid = RenderTidOf(host))
-							st->renderTid.store(rtid, std::memory_order_release);
-						{
-							// K#9 (Audit MEDIUM-1): serialize pre-creation hostQueues_ adoption with Put.
-							std::lock_guard<std::mutex> qLock(hostQueueMutex_);
-							uint64_t seed = queueBits_.load(std::memory_order_acquire);
-							auto qIt = hostQueues_.end();
-							for (auto it = hostQueues_.begin(); it != hostQueues_.end(); ++it)
-								if (it->first == host) { qIt = it; break; }
-							if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host))
-								seed = mh->queueBits.load(std::memory_order_acquire);
-							else if (qIt != hostQueues_.end())
-								seed = qIt->second;
-							st->queueBits.store(seed, std::memory_order_release);
-							if (!hosts_.Put(host, st))
-								return;
-							if (qIt != hostQueues_.end())
-								hostQueues_.erase(qIt);
-						}
+						std::atomic_store(&rec->lane, st);
 					}
 					std::string problems;
 					for (const std::string& p : s.laneProblems)
@@ -2116,30 +2054,16 @@ namespace Vpv
 			}
 			if (!st)
 			{
-				st = std::make_shared<HostState>(host);
-				if (const uint32_t rtid = RenderTidOf(host))
-					st->renderTid.store(rtid, std::memory_order_release);
+				if (!rec)
+					rec = RecordOf(host, true);
+				if (!rec)
 				{
-					// K#9 (Audit MEDIUM-1): serialize pre-creation hostQueues_ adoption with Put.
-					std::lock_guard<std::mutex> qLock(hostQueueMutex_);
-					uint64_t seed = queueBits_.load(std::memory_order_acquire);
-					auto qIt = hostQueues_.end();
-					for (auto it = hostQueues_.begin(); it != hostQueues_.end(); ++it)
-						if (it->first == host) { qIt = it; break; }
-					if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host))
-						seed = mh->queueBits.load(std::memory_order_acquire);
-					else if (qIt != hostQueues_.end())
-						seed = qIt->second;
-					st->queueBits.store(seed, std::memory_order_release);
-					if (!hosts_.Put(host, st))
-					{
-						// The table holds sixteen renderers; without a slot there is no state to show this on.
-						DebugLog::Log("Skeleton: host table full; the analysis lane stays off for this renderer");
-						return;
-					}
-					if (qIt != hostQueues_.end())
-						hostQueues_.erase(qIt);
+					// The table holds sixteen renderers; without a slot there is no state to show this on.
+					DebugLog::Log("Skeleton: host table full; the analysis lane stays off for this renderer");
+					return;
 				}
+				st = std::make_shared<HostState>(host);
+				std::atomic_store(&rec->lane, st);
 			}
 			st->settings = s;
 			st->laneRaise = laneRaise;               // 15c-c8 + W23-4p: before UpdateDispatcher
@@ -2148,7 +2072,7 @@ namespace Vpv
 			// P10 D5: the source ring is fed only while the lane runs with lane_tap_source = auto (Original: cpu, never fed).
 			if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host))
 				capture->sourceRing.SetWanted(s.TapRingWanted());
-			st->gpu = static_cast<pl_gpu>(gpuSlots_.Aux(host));   // const pl_gpu_t*
+			st->gpu = static_cast<pl_gpu>(rec->plGpu.load(std::memory_order_acquire));   // const pl_gpu_t*
 			UpdateDispatcher(*st);
 			st->settingsGen.fetch_add(1, std::memory_order_relaxed);
 			const bool wasActive = st->active.load(std::memory_order_acquire);
@@ -2166,14 +2090,12 @@ namespace Vpv
 								b->lane.BindIndicator(ind);
 							// G0 S4: a new resync era is a discontinuity: the renderer's memo spots are released (Clear).
 							s2->resetSparePending.store(true, std::memory_order_release);
-							if (const std::shared_ptr<MemoHost> mhq = memoHosts_.Find(host))
+							if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(host))
 							{
 								mhq->lastPresentedSeq.store(0, std::memory_order_release);
 								mhq->resetPresentLag.store(true, std::memory_order_release);
 								mhq->memo->Clear();
 							}
-							else if (const std::shared_ptr<VpSkeleton::SkeletonMemo> m = MemoHostOf(host, false))
-								m->Clear();
 						}
 					});
 					seal->Subscribe(kName, [weak](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t seq, VpIndicator::CounterMask changed) {
@@ -2272,7 +2194,8 @@ namespace Vpv
 			st->srcW.store(0, std::memory_order_relaxed);
 			st->srcH.store(0, std::memory_order_relaxed);
 			if (releaseSlot)
-				hosts_.Remove(host, true);   // the seal hooks hold weak references: they become no-ops
+				if (const std::shared_ptr<HostRecord> rec = records_.Find(host))
+					std::atomic_store(&rec->lane, std::shared_ptr<HostState>());   // the seal hooks hold weak references: they become no-ops
 		}
 
 		// ---- external demand and the engine feed (SK-W stage D) ---------------------------------------
@@ -2423,6 +2346,17 @@ namespace Vpv
 			Reconcile(host, flag);
 		}
 
+		void SkeletonModule::EraseRaiseSeen(const void* host)
+		{
+			std::lock_guard<std::mutex> lock(externalMutex_);
+			for (auto it = raiseSeen_.begin(); it != raiseSeen_.end(); ++it)
+				if (it->host == host)
+				{
+					raiseSeen_.erase(it);
+					break;
+				}
+		}
+
 		size_t SkeletonModule::EraseExternal(const void* host)
 		{
 			std::lock_guard<std::mutex> lock(externalMutex_);
@@ -2442,17 +2376,25 @@ namespace Vpv
 			if (erased != 0)
 			{
 				externalVersion_.fetch_add(1, std::memory_order_release);
-				// GF-P2b S3: the declaring components learn that their entry went (ExternalErasures), the tap generation untouched (moving it
-				// would run the dead-renderer teardown).
+				// GF-P2b S3 / P-04: the declaring components learn that their entry went (ExternalErasures), the tap generation untouched.
+				// Bounded 64-entry LRU (never erased on GpuReleased; evicts oldest entry only when full).
 				bool counted = false;
-				for (std::pair<const void*, uint64_t>& e : externalErasures_)
-					if (e.first == host)
+				for (size_t i = 0; i < externalErasures_.size(); ++i)
+					if (externalErasures_[i].first == host)
 					{
-						++e.second;
+						std::pair<const void*, uint64_t> item = externalErasures_[i];
+						++item.second;
+						externalErasures_.erase(externalErasures_.begin() + static_cast<std::ptrdiff_t>(i));
+						externalErasures_.push_back(item);
 						counted = true;
+						break;
 					}
 				if (!counted)
+				{
+					if (externalErasures_.size() >= kMaxExternalErasures)
+						externalErasures_.erase(externalErasures_.begin());
 					externalErasures_.push_back(std::make_pair(host, uint64_t(1)));
+				}
 			}
 			if (raising)
 				raiseVersion_.fetch_add(1, std::memory_order_release);
@@ -2471,7 +2413,7 @@ namespace Vpv
 		DitherNeedGpuInputs SkeletonModule::ReadDitherNeedGpuInputs(const void* host, uint64_t seq) const
 		{
 			DitherNeedGpuInputs out;
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			if (!st || !st->active.load(std::memory_order_acquire) || seq == 0)
 				return out;
 			const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle);
@@ -2542,7 +2484,7 @@ namespace Vpv
 
 		void SkeletonModule::SyncDitherNeedDisplayFacts(const void* host, const DitherNeedDisplayFacts& facts)
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			if (!st || !st->dispatcher)
 				return;
 			// Change-only key so LightLevelKernel's LUT generation only bumps when display facts actually change (POD1-M7: zero per-frame heap alloc).
@@ -2662,13 +2604,13 @@ namespace Vpv
 
 		FeedCounters SkeletonModule::FeedCountersOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? st->feed : FeedCounters();
 		}
 
 		P2LaneFeed::Counters SkeletonModule::P2FeedCountersOf(const void* host) const
 		{
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			const std::shared_ptr<P2LaneFeed> feed = st ? std::atomic_load(&st->p2Feed) : nullptr;
 			return feed ? feed->Read() : P2LaneFeed::Counters();
 		}
@@ -2676,7 +2618,7 @@ namespace Vpv
 		bool SkeletonModule::EngineFieldFactsOf(const void* host, uint64_t seq, EngineFieldFacts& out) const
 		{
 			out = EngineFieldFacts();
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			if (!st || seq == 0)
 				return false;
 			const EngineFieldFacts& f = st->facts[static_cast<size_t>(seq % kFactsRing)];
@@ -2688,7 +2630,7 @@ namespace Vpv
 
 		void SkeletonModule::RetryEngineFeedForTesting(const void* host)
 		{
-			if (const std::shared_ptr<HostState> st = hosts_.Find(host))
+			if (const std::shared_ptr<HostState> st = LaneStateOf(host))
 				FeedEngine(*st, true);
 		}
 
@@ -2939,7 +2881,7 @@ namespace Vpv
 		bool SkeletonModule::SceneFactsOf(const void* host, uint64_t seq, SceneFacts& out) const
 		{
 			out = SceneFacts();
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			if (!st)
 			{
 				out.why = "unknown renderer";
@@ -3206,7 +3148,7 @@ namespace Vpv
 		SceneAnswer SkeletonModule::SceneOf(const void* host, uint64_t seq) const
 		{
 			SceneAnswer a;
-			const std::shared_ptr<HostState> st = hosts_.Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			if (!st)
 			{
 				a.why = "unknown renderer";
@@ -3247,7 +3189,7 @@ namespace Vpv
 		SceneCounters SkeletonModule::SceneCountersOf(const void* host) const
 		{
 			SceneCounters c;
-			if (const std::shared_ptr<HostState> st = hosts_.Find(host))
+			if (const std::shared_ptr<HostState> st = LaneStateOf(host))
 			{
 				c.published = st->scenePublished.load(std::memory_order_relaxed);
 				c.alreadyPresent = st->sceneAlready.load(std::memory_order_relaxed);
@@ -3313,7 +3255,7 @@ namespace Vpv
 				const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State();
 				if (ls && ls->graph.valid && ls->table && ls->table->Find(VpSkeleton::kP2VectorPair))
 				{
-					const std::weak_ptr<HostState> weak = hosts_.Find(st.host);
+					const std::weak_ptr<HostState> weak = LaneStateOf(st.host);
 					feed = std::make_shared<P2LaneFeed>(
 						[weak]() {
 							const std::shared_ptr<HostState> s = weak.lock();
@@ -3572,7 +3514,8 @@ namespace Vpv
 				VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
 			// QKP B (design s3 / amendment M5): the memo's epoch moves AT the call (any thread, coalesced per Begin interval); a Drop discards
 			// its frames' spots. BacklogFlush is a timing restart, not a generation: nothing is released. Memo-only hosts included.
-			if (const std::shared_ptr<MemoHost> mhq = memoHosts_.Find(f.host))
+			const std::shared_ptr<HostRecord> rec = records_.Find(f.host);
+			if (const std::shared_ptr<MemoHost> mhq = rec ? std::atomic_load(&rec->memo) : nullptr)
 			{
 				using IC = VpSkeleton::SkeletonMemo::InvalidateCause;
 				switch (f.kind)
@@ -3603,7 +3546,7 @@ namespace Vpv
 					// POD1-H3: clear monotonic presented tracking on discontinuity/epoch bump so restarts never collapse QueueWindow.
 					mhq->lastPresentedSeq.store(0, std::memory_order_release);
 					mhq->resetPresentLag.store(true, std::memory_order_release);
-					if (const std::shared_ptr<HostState> hst = hosts_.Find(f.host))
+					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
 						hst->resetSparePending.store(true, std::memory_order_release);
 					if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(f.host))
 						capture->sourceRing.OnQueueFact(mhq->memo->Epoch());
@@ -3611,7 +3554,7 @@ namespace Vpv
 			}
 			if (f.kind != RE::QueueEvent::Drop || f.seq <= 0 || f.frames == 0)
 				return;
-			const std::shared_ptr<HostState> st = hosts_.Find(f.host);
+			const std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			if (!st || !st->active.load(std::memory_order_acquire))
 				return;
 			// The call sites pass the sequence that SURVIVED the drop and the number of frames dropped
@@ -3752,7 +3695,7 @@ namespace Vpv
 
 		const VpSkeleton::QueueWindowBoard* SkeletonModule::WindowBoardOf(const void* host) const
 		{
-			const std::shared_ptr<MemoHost> mh = memoHosts_.Find(host);
+			const std::shared_ptr<MemoHost> mh = MemoEntryOf(host);
 			return mh ? &mh->board : nullptr;   // valid while the host's memo table entry lives (render-thread / test use)
 		}
 
@@ -3764,10 +3707,11 @@ namespace Vpv
 				// P5a's CollectAhead call site: the input queue's size is the lane lead (frames queued ahead of the render). Inert off.
 				if (c.phaseData != nullptr)
 				{
-					const std::shared_ptr<HostState> q = hosts_.Find(c.host);
+					const std::shared_ptr<HostRecord> rec = records_.Find(c.host);
+					const std::shared_ptr<HostState> q = rec ? std::atomic_load(&rec->lane) : nullptr;
 					if (q && q->active.load(std::memory_order_acquire))
 						OnCollectAhead(*q, *static_cast<const RE::QueueView*>(c.phaseData));
-					else if (const std::shared_ptr<MemoHost> mhq = memoHosts_.Find(c.host))
+					else if (const std::shared_ptr<MemoHost> mhq = rec ? std::atomic_load(&rec->memo) : nullptr)
 					{
 						// QKP B: a memo-only host delivers the lane lead term too (its window needs L).
 						const RE::QueueView& view = *static_cast<const RE::QueueView*>(c.phaseData);
@@ -3780,7 +3724,7 @@ namespace Vpv
 			if (c.phase == RE::FramePhase::Entrance)
 			{
 				RecordRenderTid(c.host);
-				if (const std::shared_ptr<HostState> e = hosts_.Find(c.host))
+				if (const std::shared_ptr<HostState> e = LaneStateOf(c.host))
 				{
 					e->budgetFeed.NoteCaptureRate(c.captureRateHz);   // S0: measured rate for the slot budget
 					// W23-4p (G6): Entrance is the GPU-legal render-thread point before CollectFrameHooks;
@@ -3813,12 +3757,13 @@ namespace Vpv
 				return false;
 			RecordRenderTid(c.host);
 			if (c.phase == RE::FramePhase::AfterRender)
-				if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(c.host))
+				if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(c.host))
 					if (mh->gpuDevice)
 						mh->gpuDevice->FlushReleases();   // R2: GPU-legal: the owner textures released at the seal are destroyed
 			if (c.phase == RE::FramePhase::Begin)
 				ReconcileIfRaiseMoved(c.host);   // 15c-c8: a consumer's raising demand made / withdrawn on another thread is applied here
-			const std::shared_ptr<HostState> st = hosts_.Find(c.host);
+			const std::shared_ptr<HostRecord> rec = records_.Find(c.host);
+			const std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			// W23-BLOCKER1: cadenceRepeat keeps sourceSequence sealed & unretired until the next distinct source frame begins.
 			if (c.phase == RE::FramePhase::Begin && c.seq > 0 && st && st->activeRenderSeq == static_cast<uint64_t>(c.seq))
 				return false;
@@ -3845,7 +3790,7 @@ namespace Vpv
 			memoSeal.host = c.host;
 			std::shared_ptr<MemoHost> memoHost;
 			if (c.phase == RE::FramePhase::Begin && c.seq > 0)
-				if ((memoHost = memoHosts_.Find(c.host)))
+				if ((memoHost = rec ? std::atomic_load(&rec->memo) : nullptr))
 				{
 					memoSeal.memo = memoHost->memo;
 					memoSeal.seq = static_cast<uint64_t>(c.seq);
@@ -3903,9 +3848,10 @@ namespace Vpv
 			// fx/dv-frame-quiet (refs/121): the frame's native GPU work VP deferred (the monitor's tile pass + copy, the hooks' copies)
 			// is issued here, after the submit and outside libplacebo's frame, for every host and before any early return below.
 			FrameQuiet::Deferred::EndThisFrame();
-			const std::shared_ptr<HostState> st = hosts_.Find(c.host);
+			const std::shared_ptr<HostRecord> rec = records_.Find(c.host);
+			const std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			if (c.seq > 0)
-				if (const std::shared_ptr<MemoHost> mhq = memoHosts_.Find(c.host))
+				if (const std::shared_ptr<MemoHost> mhq = rec ? std::atomic_load(&rec->memo) : nullptr)
 				{
 					// QKP B: the presented source seq (a repeat re-presents the same seq: only a forward move counts), with or without the lane.
 					const uint64_t pseq = static_cast<uint64_t>(c.seq);
@@ -4056,7 +4002,7 @@ namespace Vpv
 				preQueried = true;
 				if (cardOverride_)
 					preCard = card_;
-				preKnown = cardOverride_ || QueryCard(hosts_.Aux(st.host), preCard, preWhy);
+				preKnown = cardOverride_ || QueryCard(D3d11DeviceOf(st.host), preCard, preWhy);
 				// W23-SK-H1 / W23-REG-M1: compare ONLY the unallocated delta of private working memory at `dims`
 				// (sized for the upcoming tap ring depth `3 + R + L` when gap-ahead is enabled) against FreeVram,
 				// so 1080p -> 4K upshifts, tap ring expansion, and lazy allocations are never bypassed.
@@ -4092,7 +4038,7 @@ namespace Vpv
 				std::shared_ptr<VpSkeleton::SkeletonMemo> hostMemo = MemoHostOf(st.host, true);
 				if (!hostMemo)
 					hostMemo = std::make_shared<VpSkeleton::SkeletonMemo>();   // memo table full: the lane keeps a memo of its own (not reachable by MemoFor)
-				const std::weak_ptr<HostState> weakSt = hosts_.Find(st.host);
+				const std::weak_ptr<HostState> weakSt = LaneStateOf(st.host);
 				VpSkeleton::LaneLeaseOf leaseOf = [weakSt](VpSkeleton::ProductId id) {
 					// Any thread: the host's CURRENT bundle is held for the call (the lease then holds the lane state).
 					if (const std::shared_ptr<HostState> s2 = weakSt.lock())
@@ -4108,7 +4054,7 @@ namespace Vpv
 				}
 				if (current)
 				{
-					if (const std::shared_ptr<MemoHost> mhq = memoHosts_.Find(st.host))
+					if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(st.host))
 					{
 						mhq->lastPresentedSeq.store(0, std::memory_order_release);
 						mhq->resetPresentLag.store(true, std::memory_order_release);
@@ -4191,7 +4137,7 @@ namespace Vpv
 				{
 					if (cardOverride_)
 						card = card_;
-					known = cardOverride_ || QueryCard(hosts_.Aux(st.host), card, why);
+					known = cardOverride_ || QueryCard(D3d11DeviceOf(st.host), card, why);
 				}
 				st.cardNote = known ? std::string() : why;
 				TierInput tier;
@@ -4320,8 +4266,8 @@ namespace Vpv
 				b->BindConsumers(consumers);
 				// Refresh the memo window immediately after BindConsumers so MakeAheadNeed sees the newly bound ahead depths (not the
 				// pre-bind aheadCompute=0 snapshot from OnFrame before Begin).
-				if (const std::shared_ptr<MemoHost> mh = memoHosts_.Find(st.host))
-					DeriveMemoWindow(st.host, mh, seq, hosts_.Find(st.host), false);
+				if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(st.host))
+					DeriveMemoWindow(st.host, mh, seq, LaneStateOf(st.host), false);
 				{
 					// B1: the memo's GPU spots are budgeted against the VRAM ledger: the memo user's grant of this plan (GF-P2b S10: its own
 					// id kUserSkeletonMemo, MakeMemoVramUser above; the scratch arena's kUserScratchArena / Extra grants are the arena's).
@@ -4887,7 +4833,8 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 			}
 			if (kind == RE::StatusKind::WorkerOk)
 				return;
-			const std::shared_ptr<HostState> st = hosts_.Find(ctx.host);
+			const std::shared_ptr<HostRecord> rec = records_.Find(ctx.host);
+			const std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			const bool laneShown = st && (st->active.load(std::memory_order_acquire) || st->reporting.load(std::memory_order_acquire));
 			if (!laneShown || !st->active.load(std::memory_order_acquire))
 			{
@@ -4907,7 +4854,7 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 				}
 			// Audit S4: queue drops past the per-event cap that the memo did not discard (lane or not), shown, never silent.
 			if (kind == RE::StatusKind::Fallbacks)
-				if (const std::shared_ptr<MemoHost> mhd = memoHosts_.Find(ctx.host))
+				if (const std::shared_ptr<MemoHost> mhd = rec ? std::atomic_load(&rec->memo) : nullptr)
 				{
 					const uint64_t memoLost = mhd->dropsLost.load(std::memory_order_relaxed);
 					if (memoLost != 0)
@@ -4936,7 +4883,7 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 		{
 			if (!module || !command || std::strcmp(module, kName) != 0 || std::strcmp(command, "status") != 0)
 				return false;
-			const std::shared_ptr<HostState> st = hosts_.Find(ctx.host);
+			const std::shared_ptr<HostState> st = LaneStateOf(ctx.host);
 			if (!st || !st->active.load(std::memory_order_acquire))
 			{
 				reply = "skeleton: off (analysis_lane = off, or the Original pathway)";
