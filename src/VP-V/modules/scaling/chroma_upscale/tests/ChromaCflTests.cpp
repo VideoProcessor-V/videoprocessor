@@ -378,12 +378,24 @@ namespace ChromaCflTestsNs
 				// Cropped active picture: lane producer provides pre-cropped GrainProduct (VariantOwner does not serve crop axis).
 				const ChromaUpscale::Rect lr{ r.left, r.top, r.right, r.bottom };
 				cropL = UploadR16(gpu, ChromaUpscale::CropPlane(s.y, lr));
-				cropCb = UploadR16(gpu, ChromaUpscale::CropPlane(s.cb, cRect));
-				cropCr = UploadR16(gpu, ChromaUpscale::CropPlane(s.cr, cRect));
-				const bool made = cropL && cropCb && cropCr &&
-					pL.Compute(gpu, dev.dispatch, cropL, 0, cu, ChromaUpscale::Scale(lines), ChromaUpscale::BlockPx(lines)) &&
-					pB.Compute(gpu, dev.dispatch, cropCb, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC)) &&
-					pR.Compute(gpu, dev.dispatch, cropCr, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
+				bool made = false;
+				if (threePlane)
+				{
+					cropCb = UploadR16(gpu, ChromaUpscale::CropPlane(s.cb, cRect));
+					cropCr = UploadR16(gpu, ChromaUpscale::CropPlane(s.cr, cRect));
+					made = cropL && cropCb && cropCr &&
+						pL.Compute(gpu, dev.dispatch, cropL, 0, cu, ChromaUpscale::Scale(lines), ChromaUpscale::BlockPx(lines)) &&
+						pB.Compute(gpu, dev.dispatch, cropCb, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC)) &&
+						pR.Compute(gpu, dev.dispatch, cropCr, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
+				}
+				else
+				{
+					cropCb = UploadRg16(gpu, ChromaUpscale::CropPlane(s.cb, cRect), ChromaUpscale::CropPlane(s.cr, cRect));
+					made = cropL && cropCb &&
+						pL.Compute(gpu, dev.dispatch, cropL, 0, cu, ChromaUpscale::Scale(lines), ChromaUpscale::BlockPx(lines)) &&
+						pB.Compute(gpu, dev.dispatch, cropCb, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC)) &&
+						pR.Compute(gpu, dev.dispatch, cropCb, 1, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
+				}
 				Assert::IsTrue(made, L"cropped shared grain products made");
 				sharedProduct.gpu[0] = &pL.Out(); sharedProduct.gpu[1] = &pB.Out(); sharedProduct.gpu[2] = &pR.Out();
 				gp.grain = RegionEvidence::GrainView(&sharedProduct);
@@ -911,12 +923,11 @@ namespace ChromaCflTestsNs
 			const double cu = 1.0 / kFloat32CodePeak;
 			const double lines = static_cast<double>(s.y.h), linesC = lines / fy;
 			cropL = UploadR32f(gpu, ChromaUpscale::CropPlane(s.y, lr));
-			cropCb = UploadR32f(gpu, ChromaUpscale::CropPlane(s.cb, cRect));
-			cropCr = UploadR32f(gpu, ChromaUpscale::CropPlane(s.cr, cRect));
-			const bool made = cropL && cropCb && cropCr &&
+			cropCb = UploadRg32f(gpu, ChromaUpscale::CropPlane(s.cb, cRect), ChromaUpscale::CropPlane(s.cr, cRect));
+			const bool made = cropL && cropCb &&
 				pL.Compute(gpu, dev.dispatch, cropL, 0, cu, ChromaUpscale::Scale(lines), ChromaUpscale::BlockPx(lines)) &&
 				pB.Compute(gpu, dev.dispatch, cropCb, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC)) &&
-				pR.Compute(gpu, dev.dispatch, cropCr, 0, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
+				pR.Compute(gpu, dev.dispatch, cropCb, 1, cu, ChromaUpscale::Scale(linesC), ChromaUpscale::BlockPx(linesC));
 			Assert::IsTrue(made, L"float32 shared grain products made");
 			sharedProduct.gpu[0] = &pL.Out();
 			sharedProduct.gpu[1] = &pB.Out();
@@ -2298,9 +2309,14 @@ vec4 rw_cubic(vec2 pos)
 			{
 				VpSkeleton::PlTexBackend backend(gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
-				// 0: an empty plan; 1: a plan whose tier (T0) is below the module's (T1): shed.
+				// 0: an under-sized T2 plan (slice exhausted on 2nd s4 Acquire); 1: a plan whose tier (T0) is below the module's (T1): shed.
 				if (tierCase == 0)
-					arena.Reserve(VpSkeleton::PlanArena(std::vector<VpSkeleton::ArenaRequest>(), VpSkeleton::Tier::T2));
+				{
+					std::vector<VpSkeleton::ArenaRequest> shortReqs = requests;
+					for (VpSkeleton::ArenaRequest& rq : shortReqs)
+						if (rq.count > 1) rq.count = 1;
+					arena.Reserve(VpSkeleton::PlanArena(shortReqs, VpSkeleton::Tier::T2));
+				}
 				else
 					arena.Reserve(VpSkeleton::PlanArena(requests, VpSkeleton::Tier::T0));
 				ChromaUpscale::Gpu::CflModule module;
@@ -2500,24 +2516,28 @@ vec4 rw_cubic(vec2 pos)
 			src4.planes[3] = makeAlphaPlPlane();
 			src4.repr.alpha = PL_ALPHA_INDEPENDENT;
 
-			GrainSplit::Gpu::Splitter pL, pB, pR;
+			GrainSplit::Gpu::Splitter pL, pB2, pR2, pB4, pR4;
 			struct SplitterCleanup
 			{
-				pl_gpu g; GrainSplit::Gpu::Splitter* l; GrainSplit::Gpu::Splitter* b; GrainSplit::Gpu::Splitter* r;
-				~SplitterCleanup() { if (r) r->Release(g); if (b) b->Release(g); if (l) l->Release(g); }
-			} splitGuard{ gpu, &pL, &pB, &pR };
+				pl_gpu g;
+				GrainSplit::Gpu::Splitter* s[5];
+				~SplitterCleanup()
+				{
+					for (int i = 4; i >= 0; --i)
+						if (s[i]) s[i]->Release(g);
+				}
+			} splitGuard{ gpu, { &pL, &pB2, &pR2, &pB4, &pR4 } };
 			const double cuAlpha = 64.0 / 65535.0;
 			Assert::IsTrue(
 				pL.Compute(gpu, dev.dispatch, luma, 0, cuAlpha, ChromaUpscale::Scale(H), ChromaUpscale::BlockPx(H)) &&
-				pB.Compute(gpu, dev.dispatch, cbTex, 0, cuAlpha, ChromaUpscale::Scale(ch), ChromaUpscale::BlockPx(ch)) &&
-				pR.Compute(gpu, dev.dispatch, crTex, 0, cuAlpha, ChromaUpscale::Scale(ch), ChromaUpscale::BlockPx(ch)),
+				pB2.Compute(gpu, dev.dispatch, chroma, 0, cuAlpha, ChromaUpscale::Scale(ch), ChromaUpscale::BlockPx(ch)) &&
+				pR2.Compute(gpu, dev.dispatch, chroma, 1, cuAlpha, ChromaUpscale::Scale(ch), ChromaUpscale::BlockPx(ch)) &&
+				pB4.Compute(gpu, dev.dispatch, cbTex, 0, cuAlpha, ChromaUpscale::Scale(ch), ChromaUpscale::BlockPx(ch)) &&
+				pR4.Compute(gpu, dev.dispatch, crTex, 0, cuAlpha, ChromaUpscale::Scale(ch), ChromaUpscale::BlockPx(ch)),
 				L"shared grain products computed for alpha-plane test");
-			RegionEvidence::GrainProduct sharedAlpha;
-			sharedAlpha.gpu[0] = &pL.Out(); sharedAlpha.gpu[1] = &pB.Out(); sharedAlpha.gpu[2] = &pR.Out();
-
-			ChromaUpscale::Gpu::Params gp;
-			gp.settings.mode = ChromaUpscale::Mode::Cfl;
-			gp.grain = RegionEvidence::GrainView(&sharedAlpha);
+			RegionEvidence::GrainProduct sharedAlpha[2];
+			sharedAlpha[0].gpu[0] = &pL.Out(); sharedAlpha[0].gpu[1] = &pB2.Out(); sharedAlpha[0].gpu[2] = &pR2.Out();
+			sharedAlpha[1].gpu[0] = &pL.Out(); sharedAlpha[1].gpu[1] = &pB4.Out(); sharedAlpha[1].gpu[2] = &pR4.Out();
 
 			const pl_frame sources[2] = { src3, src4 };
 			Plane outCb[2], outCr[2];
@@ -2525,6 +2545,9 @@ vec4 rw_cubic(vec2 pos)
 			{
 				const pl_frame& src = sources[k];
 				const wchar_t* tag = (k == 0) ? L"3-plane (Y+CbCr+A)" : L"4-plane (Y+Cb+Cr+A)";
+				ChromaUpscale::Gpu::Params gp;
+				gp.settings.mode = ChromaUpscale::Mode::Cfl;
+				gp.grain = RegionEvidence::GrainView(&sharedAlpha[k]);
 				pl_frame out{};
 				Assert::IsTrue(module.Apply(gpu, dev.dispatch, src, gp, out), Wide(module.LastError()).c_str());
 
@@ -2818,8 +2841,36 @@ vec4 rw_cubic(vec2 pos)
 				Assert::IsTrue(diff422VertEdge > 0.01,
 					L"4:2:2 negative control: (-0.5, 0.0) vs mismatched (0.0, 0.0) must shift vertical-edge chroma by > 0.01");
 
-				// Post-SourceRebase fractional 4:2:0 siting (-0.75, -0.25) vs mismatched (0.0, 0.0) negative control.
-				const pl_frame framePostRebase = Frame2(lumaTex, chromaTex, -0.75, -0.25);
+				// Post-SourceRebase fractional 4:2:0 siting (-0.75, -0.25) vs mismatched (0.0, 0.0) negative control:
+				// use a 4-sample correlated transition across [30..33] so CfL_Prediction.glsl's local [chroma_min, chroma_max]
+				// anti-ringing clamp does not saturate a 2-level step identically under both (-0.75, -0.25) and (0.0, 0.0).
+				Plane yRebase(W, H), cbRebase(cw, ch), crRebase(cw, ch);
+				auto rampAt = [](double p) { return (std::max)(0.0, (std::min)(1.0, (p - 29.0) / 4.0)); };
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						const double fg = rampAt(x + 0.5) * rampAt(y + 0.5);
+						yRebase.at(x, y) = 192.0 + 640.0 * fg;
+					}
+				for (int cy = 0; cy < ch; ++cy)
+					for (int cx = 0; cx < cw; ++cx)
+					{
+						const double lx = (cx + 0.5) * 2.0 - 0.75;
+						const double ly = (cy + 0.5) * 2.0 - 0.25;
+						const double fg = rampAt(lx) * rampAt(ly);
+						cbRebase.at(cx, cy) = 736.0 - 448.0 * fg;
+						crRebase.at(cx, cy) = 464.0 + 160.0 * fg;
+					}
+				pl_tex lumaRebaseTex = UploadR16(gpu, yRebase);
+				pl_tex chromaRebaseTex = UploadRg16(gpu, cbRebase, crRebase);
+				struct RebaseTexCleanup
+				{
+					pl_gpu g; pl_tex* l; pl_tex* c;
+					~RebaseTexCleanup() { if (c && *c) pl_tex_destroy(g, c); if (l && *l) pl_tex_destroy(g, l); }
+				} cleanupRebase{ gpu, &lumaRebaseTex, &chromaRebaseTex };
+				Assert::IsTrue(lumaRebaseTex != nullptr && chromaRebaseTex != nullptr, L"post-rebase 4:2:0 textures uploaded");
+
+				const pl_frame framePostRebase = Frame2(lumaRebaseTex, chromaRebaseTex, -0.75, -0.25);
 				ChromaUpscale::ApplyCflHookOffsets(framePostRebase, hooks, rules, false);
 				Assert::AreEqual(-0.75f, parX->data->f, 1e-6f, L"post-rebase ApplyCflHookOffsets must set chroma_offset_x = -0.75");
 				Assert::AreEqual(-0.25f, parY->data->f, 1e-6f, L"post-rebase ApplyCflHookOffsets must set chroma_offset_y = -0.25");
@@ -3769,7 +3820,11 @@ vec4 rw_cubic(vec2 pos)
 						extSc.cb.at(cx, cy) = (cx < cw / 2) ? -48.0 : 512.0;    // BTB negative code
 						extSc.cr.at(cx, cy) = (cx < cw / 2) ? 512.0 : 1088.0;   // WTW > 1023 code
 					}
-				QuantiseFloat32(extSc.y); QuantiseFloat32(extSc.cb); QuantiseFloat32(extSc.cr);
+				auto roundFloat32Unclamped = [](Plane& p) {
+					for (double& v : p.v)
+						v = static_cast<double>(static_cast<float>(v / kFloat32CodePeak)) * kFloat32CodePeak;
+				};
+				roundFloat32Unclamped(extSc.y); roundFloat32Unclamped(extSc.cb); roundFloat32Unclamped(extSc.cr);
 
 				const ChromaUpscale::Result cpuExt = ChromaUpscale::Upsample(extSc.y, extSc.cb, extSc.cr, sx, sy, ActiveRect(), 10, 0.0);
 				const GpuOut gpuExt = RunGpuFloat32(dev, extSc, sx, sy, ActiveRect(), true);

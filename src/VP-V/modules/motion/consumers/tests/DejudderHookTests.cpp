@@ -3930,6 +3930,8 @@ namespace VideoProcessorTest
 			const std::vector<float> imgHomog = downloadRgbaTex(outHomog);
 			const std::vector<float> imgBlock = downloadRgbaTex(outBlock);
 			const std::vector<float> vppix = downloadRgbaTex(dispHomog);
+			Assert::IsTrue(vpvecTex->params.w == blocksX && vpvecTex->params.h == blocksY,
+				L"T2#5: VectorField outputs one texel per 16x16 block");
 			const std::vector<float> vpvec = downloadRgbaTex(vpvecTex);
 
 			// Exact inverse of x_extra = x_A + shift * (H * x_A - x_A) = ((1 - shift) * I + shift * H) * x_A.
@@ -3963,9 +3965,14 @@ namespace VideoProcessorTest
 							sqBlock += eb * eb;
 							++cornerCount;
 
-							const float dxDiff = std::fabs(vppix[idx] - vpvec[idx]);
-							const float dyDiff = std::fabs(vppix[idx + 1] - vpvec[idx + 1]);
-							maxDispMismatch = (std::max)(maxDispMismatch, (std::max)(dxDiff, dyDiff));
+							// FIELD_BODY evaluates at 16x16 block centre vec2(b * 16) + vec2(8.0); compare with WARP_BODY at block centre pixel.
+							if ((x & 15) == 8 && (y & 15) == 8)
+							{
+								const size_t blkIdx = (size_t(y / 16) * size_t(blocksX) + size_t(x / 16)) * 4u;
+								const float dxDiff = std::fabs(vppix[idx] - vpvec[blkIdx]);
+								const float dyDiff = std::fabs(vppix[idx + 1] - vpvec[blkIdx + 1]);
+								maxDispMismatch = (std::max)(maxDispMismatch, (std::max)(dxDiff, dyDiff));
+							}
 						}
 				}
 			}
@@ -3986,12 +3993,13 @@ namespace VideoProcessorTest
 				for (int x = 178; x < 206; ++x)
 				{
 					const size_t idx = (size_t(y) * size_t(width) + size_t(x)) * 4u;
+					const size_t blkIdx = (size_t(y / 16) * size_t(blocksX) + size_t(x / 16)) * 4u;
 					Assert::AreEqual(imgBlock[idx], imgHomog[idx], 1e-6f,
 						L"T2#5: P8==MovingObject keeps local P3 warp instead of camera homography");
 					Assert::AreEqual(8.0f, vppix[idx], 0.02f, L"T2#5: MovingObject VPPIX.x == shift * 10");
 					Assert::AreEqual(-3.2f, vppix[idx + 1], 0.02f, L"T2#5: MovingObject VPPIX.y == shift * -4");
-					Assert::AreEqual(vppix[idx], vpvec[idx], 0.02f, L"T2#5: MovingObject VPVEC.x == VPPIX.x");
-					Assert::AreEqual(vppix[idx + 1], vpvec[idx + 1], 0.02f, L"T2#5: MovingObject VPVEC.y == VPPIX.y");
+					Assert::AreEqual(vppix[idx], vpvec[blkIdx], 0.02f, L"T2#5: MovingObject VPVEC.x == VPPIX.x");
+					Assert::AreEqual(vppix[idx + 1], vpvec[blkIdx + 1], 0.02f, L"T2#5: MovingObject VPVEC.y == VPPIX.y");
 				}
 
 			// Also verify rw_object_scale (objectStrength = 0.5): MovingObject gets vc + 0.5 * (va - vc) in VPVEC!
@@ -4002,14 +4010,15 @@ namespace VideoProcessorTest
 				Assert::IsTrue(vecField.Run(fieldTex, trustTex, objSettings.minTrustedShare, shift, geom, width, height, objVecTex,
 					nullptr, &objSettings, nullptr, false, homography, labelsTex));
 				pl_gpu_finish(gpu);
+				Assert::IsTrue(objVecTex->params.w == blocksX && objVecTex->params.h == blocksY);
 				const std::vector<float> objVec = downloadRgbaTex(objVecTex);
-				const int tx = 192, ty = 120;
-				const std::pair<double, double> vc = camVecAt(tx + 0.5, ty + 0.5);
+				const int bx = 12, by = 7;
+				const std::pair<double, double> vc = camVecAt(bx * 16.0 + 8.0, by * 16.0 + 8.0);
 				const float expectDx = static_cast<float>(shift * (vc.first + 0.5 * (10.0 - vc.first)));
 				const float expectDy = static_cast<float>(shift * (vc.second + 0.5 * (-4.0 - vc.second)));
-				const size_t idx = (size_t(ty) * size_t(width) + size_t(tx)) * 4u;
-				Assert::AreEqual(expectDx, objVec[idx], 0.03f, L"T2#5: rw_object_scale uses exact v_cam X");
-				Assert::AreEqual(expectDy, objVec[idx + 1], 0.03f, L"T2#5: rw_object_scale uses exact v_cam Y");
+				const size_t blkIdx = (size_t(by) * size_t(blocksX) + size_t(bx)) * 4u;
+				Assert::AreEqual(expectDx, objVec[blkIdx], 0.03f, L"T2#5: rw_object_scale uses exact v_cam X");
+				Assert::AreEqual(expectDy, objVec[blkIdx + 1], 0.03f, L"T2#5: rw_object_scale uses exact v_cam Y");
 			}
 
 			// 3. rw_held subtitle rect [240, 400) x [320, 360) stays 100% bit-exact to cached with (0, 0) displacement,
@@ -4022,8 +4031,13 @@ namespace VideoProcessorTest
 						L"T2#5: rw_held subtitle texel is bit-exact to cached");
 					Assert::AreEqual(0.0f, vppix[idx], 0.0f, L"T2#5: held subtitle VPPIX.x == 0");
 					Assert::AreEqual(0.0f, vppix[idx + 1], 0.0f, L"T2#5: held subtitle VPPIX.y == 0");
-					Assert::AreEqual(0.0f, vpvec[idx], 0.0f, L"T2#5: held subtitle VPVEC.x == 0");
-					Assert::AreEqual(0.0f, vpvec[idx + 1], 0.0f, L"T2#5: held subtitle VPVEC.y == 0");
+					// FIELD_BODY evaluates rw_held at block centre (bx * 16 + 8, by * 16 + 8), inside [320, 360) for y < 352.
+					if (y < 352)
+					{
+						const size_t blkIdx = (size_t(y / 16) * size_t(blocksX) + size_t(x / 16)) * 4u;
+						Assert::AreEqual(0.0f, vpvec[blkIdx], 0.0f, L"T2#5: held subtitle VPVEC.x == 0");
+						Assert::AreEqual(0.0f, vpvec[blkIdx + 1], 0.0f, L"T2#5: held subtitle VPVEC.y == 0");
+					}
 				}
 			const size_t btbIdx = (size_t(200) * size_t(width) + size_t(324)) * 4u;
 			const size_t wtwIdx = (size_t(200) * size_t(width) + size_t(332)) * 4u;

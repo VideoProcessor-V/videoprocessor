@@ -1065,7 +1065,6 @@ namespace TextureRestoreTestsNs
 
 		void Offer(uint64_t seq, const Image& img, bool withS4 = true)
 		{
-			memo.OnSeal(seq);
 			const int p11B = RegionEvidence::BlockSizeFor(img.h);
 			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(img.w, img.h, p11B);
 			const size_t nb = g.Count();
@@ -1116,32 +1115,122 @@ namespace TextureRestoreTestsNs
 			const bool repeat = have && sameSize && !forget && p.sequence != 0 && p.sequence == sequence;
 			const bool restartAll = !repeat && (!have || !sameSize || forget || p.sequence == 0 || p.sequence != sequence + 1);
 			tw = ntw; th = nth; tilePx = T; width = y.w; height = y.h;
-			const Bands b = MakeBands(y, scale);
+			const FloatPlane srcNorm = ToNormR16(y);
+			const FloatPlane low2 = MakeLow2F(srcNorm, scale);
 			if (!repeat)
 			{
-				AdvanceP11(y, b, p, field, cap, scale, restartAll);
-				prevLow2 = b.low2;
+				AdvanceP11(y, low2, p, field, cap, scale, restartAll);
+				prevLow2 = low2;
 			}
-			return ApplyGains(y, b);
+			return ApplyGainsF(srcNorm, low2, scale);
 		}
 
 		Image ForeignFrame(const Image& y, const TextureRestore::Params& p) const
 		{
 			using namespace TextureRestore;
-			using namespace TextureRestoreModel;
 			if (!(EffectiveCap(p.cap) > 1.0) || !have) return y;
 			const double scale = Scale(p.planeLines > 0.0 ? p.planeLines : y.h);
-			return ApplyGains(y, MakeBands(y, scale), static_cast<double>(width) / y.w, static_cast<double>(height) / y.h);
+			const FloatPlane srcNorm = ToNormR16(y);
+			const FloatPlane low2 = MakeLow2F(srcNorm, scale);
+			return ApplyGainsF(srcNorm, low2, scale, static_cast<double>(width) / y.w, static_cast<double>(height) / y.h);
 		}
 
 	private:
+		struct FloatPlane
+		{
+			int w = 0, h = 0;
+			std::vector<float> v;
+			FloatPlane() = default;
+			FloatPlane(int width, int height, float fill = 0.0f) : w(width), h(height), v(static_cast<size_t>(width) * height, fill) {}
+			float& at(int x, int y) { return v[static_cast<size_t>(y) * w + x]; }
+			float at(int x, int y) const { return v[static_cast<size_t>(y) * w + x]; }
+			float get(int x, int y) const { return at((std::max)(0, (std::min)(w - 1, x)), (std::max)(0, (std::min)(h - 1, y))); }
+		};
+
+		struct FVec4 { float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f; };
+
+		struct FTileGrid
+		{
+			int w = 0, h = 0;
+			std::vector<FVec4> v;
+			FTileGrid() = default;
+			FTileGrid(int width, int height) : w(width), h(height), v(static_cast<size_t>(width) * height) {}
+			FVec4& at(int x, int y) { return v[static_cast<size_t>(y) * w + x]; }
+			const FVec4& at(int x, int y) const { return v[static_cast<size_t>(y) * w + x]; }
+			const FVec4& get(int x, int y) const { return at((std::max)(0, (std::min)(w - 1, x)), (std::max)(0, (std::min)(h - 1, y))); }
+			FVec4 bilinear(float u, float vv) const
+			{
+				const int x0 = static_cast<int>(std::floor(u)), y0 = static_cast<int>(std::floor(vv));
+				const float fx = u - static_cast<float>(x0), fy = vv - static_cast<float>(y0);
+				const FVec4& a = get(x0, y0); const FVec4& b = get(x0 + 1, y0);
+				const FVec4& c = get(x0, y0 + 1); const FVec4& d = get(x0 + 1, y0 + 1);
+				auto mixF = [&](float pa, float pb, float pc, float pd) {
+					return (pa * (1.0f - fx) + pb * fx) * (1.0f - fy) + (pc * (1.0f - fx) + pd * fx) * fy;
+				};
+				return FVec4{ mixF(a.x, b.x, c.x, d.x), mixF(a.y, b.y, c.y, d.y),
+					mixF(a.z, b.z, c.z, d.z), mixF(a.w, b.w, c.w, d.w) };
+			}
+		};
+
 		bool have = false, forget = false;
 		uint64_t sequence = 0;
 		int tw = 0, th = 0, tilePx = 16, width = 0, height = 0;
-		TextureRestoreModel::TileGrid ref, gains;
-		Image prevLow2;
+		FTileGrid ref, gains;
+		FloatPlane prevLow2;
 
-		static void BandWhiteSharesCpu(double scale, double& n1Share, double& n2Share)
+		static FloatPlane ToNormR16(const Image& y)
+		{
+			FloatPlane out(y.w, y.h);
+			for (size_t i = 0; i < y.v.size(); ++i)
+			{
+				const uint16_t raw = static_cast<uint16_t>((std::min)(1023L, (std::max)(0L, std::lround(y.v[i]))) << 6);
+				out.v[i] = static_cast<float>(raw) / 65535.0f;
+			}
+			return out;
+		}
+
+		static FloatPlane MakeLow2F(const FloatPlane& src, double scale)
+		{
+			const int hw = (src.w + 1) / 2, hh = (src.h + 1) / 2;
+			FloatPlane half(hw, hh), tmp(hw, hh), low2(hw, hh);
+			for (int qy = 0; qy < hh; ++qy)
+				for (int qx = 0; qx < hw; ++qx)
+				{
+					const float acc = src.get(2 * qx, 2 * qy) + src.get(2 * qx + 1, 2 * qy) +
+						src.get(2 * qx, 2 * qy + 1) + src.get(2 * qx + 1, 2 * qy + 1);
+					half.at(qx, qy) = 0.25f * acc;
+				}
+			const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
+			const int r2 = TextureRestore::HalfRadius(s2);
+			std::vector<float> w2(static_cast<size_t>(2 * r2 + 1));
+			for (int k = -r2; k <= r2; ++k) w2[static_cast<size_t>(k + r2)] = static_cast<float>(TextureRestore::HalfWeight(k, s2));
+			for (int qy = 0; qy < hh; ++qy)
+				for (int qx = 0; qx < hw; ++qx)
+				{
+					float acc = 0.0f;
+					for (int i = -r2; i <= r2; ++i) acc += w2[static_cast<size_t>(i + r2)] * half.get(qx + i, qy);
+					tmp.at(qx, qy) = acc;
+				}
+			for (int qy = 0; qy < hh; ++qy)
+				for (int qx = 0; qx < hw; ++qx)
+				{
+					float acc = 0.0f;
+					for (int i = -r2; i <= r2; ++i) acc += w2[static_cast<size_t>(i + r2)] * tmp.get(qx, qy + i);
+					low2.at(qx, qy) = acc;
+				}
+			return low2;
+		}
+
+		static float LowAtPosF(const FloatPlane& half, float px, float py)
+		{
+			const float hx = px * 0.5f - 0.5f, hy = py * 0.5f - 0.5f;
+			const int x0 = static_cast<int>(std::floor(hx)), y0 = static_cast<int>(std::floor(hy));
+			const float fx = hx - static_cast<float>(x0), fy = hy - static_cast<float>(y0);
+			return (half.get(x0, y0) * (1.0f - fx) + half.get(x0 + 1, y0) * fx) * (1.0f - fy) +
+				(half.get(x0, y0 + 1) * (1.0f - fx) + half.get(x0 + 1, y0 + 1) * fx) * fy;
+		}
+
+		static void BandWhiteSharesCpu(double scale, float& n1Share, float& n2Share)
 		{
 			const double s1 = VpUnit::BandFromBase::kSigmaFine * scale;
 			const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
@@ -1161,37 +1250,31 @@ namespace TextureRestoreTestsNs
 			const double a1 = (std::max)(1e-6, 1.0 - 2.0 * w10 * w10 + s11);
 			const double a2 = (std::max)(1e-6, s11 - 2.0 * s12 + s22);
 			const double a12 = (std::max)(1e-6, 1.0 - 2.0 * g20 + s22);
-			n1Share = static_cast<double>(static_cast<float>(a1 / a12));
-			n2Share = static_cast<double>(static_cast<float>(a2 / a12));
+			n1Share = static_cast<float>(a1 / a12);
+			n2Share = static_cast<float>(a2 / a12);
 		}
 
-		static bool VectorAt(const Field* field, const TextureRestore::Params& p, double px, double py, double& vx, double& vy)
+		static bool VectorAtF(const Field* field, const TextureRestore::Params& p, float px, float py, float& vx, float& vy)
 		{
-			vx = vy = 0.0;
+			vx = vy = 0.0f;
 			if (!field) return false;
-			const double toX = p.fieldScaleX > 0.0 ? p.fieldScaleX : p.fieldScale, toY = p.fieldScale;
-			const int fx = (std::max)(0, (std::min)(field->w - 1, static_cast<int>(std::floor(px * toX / 16.0))));
-			const int fy = (std::max)(0, (std::min)(field->h - 1, static_cast<int>(std::floor(py * toY / 16.0))));
+			const float toX = static_cast<float>(p.fieldScaleX > 0.0 ? p.fieldScaleX : p.fieldScale);
+			const float toY = static_cast<float>(p.fieldScale);
+			const int fx = (std::max)(0, (std::min)(field->w - 1, static_cast<int>(std::floor(px * toX / 16.0f))));
+			const int fy = (std::max)(0, (std::min)(field->h - 1, static_cast<int>(std::floor(py * toY / 16.0f))));
 			const float* f = field->at(fx, fy);
 			if (!(f[2] > 0.5f)) return false;
 			vx = f[0] / toX; vy = f[1] / toY;
 			return true;
 		}
 
-		static double LowAtPos(const Image& half, double px, double py)
-		{
-			const double hx = px * 0.5 - 0.5, hy = py * 0.5 - 0.5;
-			const int x0 = static_cast<int>(std::floor(hx)), y0 = static_cast<int>(std::floor(hy));
-			const double fx = hx - x0, fy = hy - y0;
-			return (half.get(x0, y0) * (1.0 - fx) + half.get(x0 + 1, y0) * fx) * (1.0 - fy) +
-				(half.get(x0, y0 + 1) * (1.0 - fx) + half.get(x0 + 1, y0 + 1) * fx) * fy;
-		}
-
-		void AdvanceP11(const Image& y, const TextureRestoreModel::Bands& b, const TextureRestore::Params& p,
+		void AdvanceP11(const Image& y, const FloatPlane& low2, const TextureRestore::Params& p,
 			const Field* field, double cap, double scale, bool restartAll)
 		{
 			using namespace TextureRestore;
-			using namespace TextureRestoreModel;
+			const double cu = 64.0 / 65535.0;
+			const double codeStep = cu * std::pow(2.0, p.colorDepth - 10);
+			const float p11EScale = static_cast<float>(codeStep * codeStep);
 			const int p11B = RegionEvidence::BlockSizeFor(y.h);
 			const RegionEvidence::Grid pg = RegionEvidence::MakeGrid(y.w, y.h, p11B);
 			GrainSplit::Plane pl(y.w, y.h);
@@ -1199,10 +1282,10 @@ namespace TextureRestoreTestsNs
 				for (int xx = 0; xx < y.w; ++xx)
 					pl.at(xx, yy) = y.at(xx, yy);
 			const GrainSplit::Split sp = GrainSplit::Compute(pl, Scale(y.h), p11B, GrainSplit::Params());
-			double n1Share = 0.0, n2Share = 0.0;
+			float n1Share = 0.0f, n2Share = 0.0f;
 			BandWhiteSharesCpu(scale, n1Share, n2Share);
 
-			TileGrid a(tw, th), grain(tw, th);
+			FTileGrid a(tw, th), grain(tw, th);
 			const int T = tilePx;
 			for (int ty = 0; ty < th; ++ty)
 				for (int tx = 0; tx < tw; ++tx)
@@ -1212,114 +1295,159 @@ namespace TextureRestoreTestsNs
 					const int b0x = t0x / p11B, b0y = t0y / p11B;
 					const int b1x = (std::max)(b0x + 1, (t1x + p11B - 1) / p11B);
 					const int b1y = (std::max)(b0y + 1, (t1y + p11B - 1) / p11B);
-					double e1Acc = 0.0, e2Acc = 0.0, e3Acc = 0.0, nAcc = 0.0, aAcc = 0.0;
+					float e1Acc = 0.0f, e2Acc = 0.0f, e3Acc = 0.0f, nAcc = 0.0f, aAcc = 0.0f;
 					for (int by = b0y; by < b1y; ++by)
 					{
 						const int oy = (std::min)(t1y, (by + 1) * p11B) - (std::max)(t0y, by * p11B);
 						for (int bx = b0x; bx < b1x; ++bx)
 						{
 							const int ox = (std::min)(t1x, (bx + 1) * p11B) - (std::max)(t0x, bx * p11B);
-							const double area = static_cast<double>((std::max)(0, ox) * (std::max)(0, oy));
-							if (!(area > 0.0)) continue;
+							const float area = static_cast<float>((std::max)(0, ox) * (std::max)(0, oy));
+							if (!(area > 0.0f)) continue;
 							const int qx = (std::max)(0, (std::min)(pg.gw - 1, bx));
 							const int qy = (std::max)(0, (std::min)(pg.gh - 1, by));
 							const size_t idx = static_cast<size_t>(qy) * static_cast<size_t>(pg.gw) + static_cast<size_t>(qx);
-							e1Acc += area * (std::max)(0.0, sp.e1[idx]);
-							e2Acc += area * (std::max)(0.0, sp.e2[idx]);
-							e3Acc += area * (std::max)(0.0, sp.e3[idx]);
-							nAcc += area * sp.N[idx];
-							aAcc += area;
+							const float s2x = static_cast<float>(sp.e1[idx]);
+							const float s2y = static_cast<float>(sp.e2[idx]);
+							const float s2z = static_cast<float>(sp.e3[idx]);
+							const float nb = static_cast<float>(sp.N[idx]);
+							if (nb >= 0.0f)
+							{
+								e1Acc += area * (std::max)(0.0f, s2x);
+								e2Acc += area * (std::max)(0.0f, s2y);
+								e3Acc += area * (std::max)(0.0f, s2z);
+								nAcc += area * nb;
+								aAcc += area;
+							}
 						}
 					}
 					const int h0x = t0x / 2, h0y = t0y / 2;
-					const int h1x = (std::min)(b.low2.w, (std::max)(h0x + 1, (t1x + 1) / 2));
-					const int h1y = (std::min)(b.low2.h, (std::max)(h0y + 1, (t1y + 1) / 2));
-					double muAcc = 0.0, chgAcc = 0.0, lCnt = 0.0;
+					const int h1x = (std::min)(low2.w, (std::max)(h0x + 1, (t1x + 1) / 2));
+					const int h1y = (std::min)(low2.h, (std::max)(h0y + 1, (t1y + 1) / 2));
+					float muAcc = 0.0f, chgAcc = 0.0f, lCnt = 0.0f;
 					for (int hy = h0y; hy < h1y; ++hy)
 						for (int hx = h0x; hx < h1x; ++hx)
 						{
-							const double l2 = b.low2.at(hx, hy);
+							const float l2 = low2.at(hx, hy);
 							muAcc += l2;
 							if (!restartAll)
 							{
-								const double ppx = hx * 2.0 + 1.0, ppy = hy * 2.0 + 1.0;
-								double vx = 0.0, vy = 0.0;
-								VectorAt(field, p, ppx, ppy, vx, vy);
-								const double dc = l2 - LowAtPos(prevLow2, ppx - vx, ppy - vy);
+								const float ppx = static_cast<float>(hx) * 2.0f + 1.0f;
+								const float ppy = static_cast<float>(hy) * 2.0f + 1.0f;
+								float vx = 0.0f, vy = 0.0f;
+								VectorAtF(field, p, ppx, ppy, vx, vy);
+								const float dc = l2 - LowAtPosF(prevLow2, ppx - vx, ppy - vy);
 								chgAcc += dc * dc;
 							}
-							lCnt += 1.0;
+							lCnt += 1.0f;
 						}
-					const double invA = aAcc > 0.0 ? 1.0 / aAcc : 0.0;
-					const double invL = 1.0 / (std::max)(lCnt, 1.0);
-					a.at(tx, ty) = Vec4{ e1Acc * invA, e2Acc * invA, e3Acc * invA, muAcc * invL };
-					const double nv = nAcc * invA;
-					grain.at(tx, ty) = Vec4{ nv * n1Share, nv * n2Share, chgAcc * invL, 1.0 };
+					const float invA = aAcc > 0.0f ? 1.0f / aAcc : 0.0f;
+					const float invL = 1.0f / (std::max)(lCnt, 1.0f);
+					a.at(tx, ty) = FVec4{ (e1Acc * invA) * p11EScale, (e2Acc * invA) * p11EScale, (e3Acc * invA) * p11EScale, muAcc * invL };
+					const float nv = (nAcc * invA) * p11EScale;
+					grain.at(tx, ty) = FVec4{ nv * n1Share, nv * n2Share, chgAcc * invL, 1.0f };
 				}
 
-			const double allow = MeanAllowanceCodes(p.bitrateQuality, p.colorDepth);
-			auto changed = [&](int tx, int ty) {
-				const Vec4& g = grain.at(tx, ty);
-				return g.z > allow * allow + kLowChangeNoise * g.y;
-			};
+			const double eight = EightBitStep(p.colorDepth);
+			const double allowCodes = MeanAllowanceCodes(p.bitrateQuality, p.colorDepth);
+			const float allow2 = static_cast<float>(allowCodes * allowCodes * cu * cu);
 			bool flag = restartAll;
 			double keep2 = 1.0;
 			if (!restartAll && p.sceneReader)
 			{
-				const VpDetailRestore::SceneRestartAnswer sa = VpDetailRestore::SceneRestartOf(p.sequence, p.sceneReader, p.softReset);
+				const VpDetailRestore::SceneRestartAnswer sa = VpDetailRestore::SceneRestartOf(
+					p.sequence, p.sceneReader, p.softReset, p.vectorVeto, p.vectorTrustReader, p.memo);
 				flag = sa.restart;
 				if (sa.fadePartial || sa.softPartial)
 					keep2 = static_cast<double>(sa.historyKeep) * sa.historyKeep;
 			}
-			const double eight = EightBitStep(p.colorDepth);
-			const double fg = std::pow(kGrainFloorCodes8 * eight, 2.0), ft = std::pow(kTextureFloorCodes8 * eight, 2.0);
-			const double dec = Decay(p.sourceHz);
-			const double sf = std::pow(CodingNoiseCodes8(p.bitrateQuality) * eight, 2.0);
-			TileGrid newRef(tw, th), newGains(tw, th);
-			static const double k3[3] = { 0.25, 0.5, 0.25 };
+			const float fadeKeep2 = static_cast<float>(keep2);
+			const float fg = static_cast<float>(std::pow(kGrainFloorCodes8 * eight * cu, 2.0));
+			const float ft = static_cast<float>(std::pow(kTextureFloorCodes8 * eight * cu, 2.0));
+			const float dec = static_cast<float>(Decay(p.sourceHz));
+			const float sigFloor = static_cast<float>(std::pow(CodingNoiseCodes8(p.bitrateQuality) * eight * cu, 2.0));
+			const float capF = static_cast<float>(cap);
+			auto ssF = [](float lo, float hi, float x) {
+				const float t = (std::max)(0.0f, (std::min)(1.0f, (x - lo) / (hi - lo)));
+				return t * t * (3.0f - 2.0f * t);
+			};
+			FTileGrid newRef(tw, th), newGains(tw, th);
 			for (int ty = 0; ty < th; ++ty)
 				for (int tx = 0; tx < tw; ++tx)
 				{
-					double sE1 = 0.0, sE2 = 0.0, sE3 = 0.0, sN1 = 0.0, sN2 = 0.0;
+					const FVec4& gt = grain.at(tx, ty);
+					float sE1 = 0.0f, sE2 = 0.0f, sE3 = 0.0f, sN1 = 0.0f, sN2 = 0.0f, wSum = 0.0f;
 					for (int dy = -1; dy <= 1; ++dy)
 						for (int dx = -1; dx <= 1; ++dx)
 						{
-							const double wgt = k3[dx + 1] * k3[dy + 1];
-							const Vec4& s = a.get(tx + dx, ty + dy);
-							const Vec4& g = grain.get(tx + dx, ty + dy);
-							sE1 += wgt * s.x; sE2 += wgt * s.y; sE3 += wgt * s.z;
-							sN1 += wgt * g.x; sN2 += wgt * g.y;
+							const float wgt = (dx == 0 ? 0.5f : 0.25f) * (dy == 0 ? 0.5f : 0.25f);
+							const FVec4& s = a.get(tx + dx, ty + dy);
+							const FVec4& g = grain.get(tx + dx, ty + dy);
+							if (g.x >= 0.0f)
+							{
+								sE1 += wgt * s.x; sE2 += wgt * s.y; sE3 += wgt * s.z;
+								sN1 += wgt * g.x; sN2 += wgt * g.y;
+								wSum += wgt;
+							}
 						}
-					const double T1 = (std::max)(0.0, sE1 - kGrainExcess * sN1);
-					const double T2 = (std::max)(0.0, sE2 - kGrainExcess * sN2);
-					const double F = T2 / (T2 + sE3 + ft);
+					if (wSum > 0.0f)
+					{
+						sE1 /= wSum; sE2 /= wSum; sE3 /= wSum;
+						sN1 /= wSum; sN2 /= wSum;
+					}
+					const float T1 = (std::max)(0.0f, sE1 - static_cast<float>(kGrainExcess) * sN1);
+					const float T2 = (std::max)(0.0f, sE2 - static_cast<float>(kGrainExcess) * sN2);
+					const float F = T2 / (T2 + sE3 + ft);
 					bool restart = flag;
-					Vec4 old;
+					FVec4 old{};
 					if (!restart)
 					{
-						const double cx = (std::min)((tx + 0.5) * T, width - 0.5), cy = (std::min)((ty + 0.5) * T, height - 0.5);
-						double vx = 0.0, vy = 0.0;
-						if (field && !VectorAt(field, p, cx, cy, vx, vy)) restart = true;
+						if (field)
+						{
+							const float cx = (std::min)((static_cast<float>(tx) + 0.5f) * static_cast<float>(T), static_cast<float>(width) - 0.5f);
+							const float cy = (std::min)((static_cast<float>(ty) + 0.5f) * static_cast<float>(T), static_cast<float>(height) - 0.5f);
+							const float toX = static_cast<float>(p.fieldScaleX > 0.0 ? p.fieldScaleX : p.fieldScale);
+							const float toY = static_cast<float>(p.fieldScale);
+							const float lpx = cx * toX, lpy = cy * toY;
+							const int fx = (std::max)(0, (std::min)(field->w - 1, static_cast<int>(std::floor(lpx / 16.0f))));
+							const int fy = (std::max)(0, (std::min)(field->h - 1, static_cast<int>(std::floor(lpy / 16.0f))));
+							const float* fv = field->at(fx, fy);
+							if (!(fv[2] > 0.5f)) restart = true;
+							else
+							{
+								const float uvx = (lpx - fv[0]) / toX / static_cast<float>(T) - 0.5f;
+								const float uvy = (lpy - fv[1]) / toY / static_cast<float>(T) - 0.5f;
+								old = ref.bilinear(uvx, uvy);
+							}
+						}
 						else
 						{
-							old = field ? ref.bilinear((cx - vx) / T - 0.5, (cy - vy) / T - 0.5) : ref.at(tx, ty);
-							old.x *= dec * keep2; old.y *= dec * keep2; old.z *= dec * keep2; old.w *= dec;
-							if (changed(tx, ty) || F < kPullLo * old.w || T2 + ft < kMidLossLo * (old.z + ft)) restart = true;
+							old = ref.at(tx, ty);
+						}
+						if (!restart)
+						{
+							old.x *= dec * fadeKeep2;
+							old.y *= dec * fadeKeep2;
+							old.z *= dec * fadeKeep2;
+							old.w *= dec;
+							if (gt.z > allow2 + static_cast<float>(kLowChangeNoise) * gt.y) restart = true;
+							if (F < static_cast<float>(kPullLo) * old.w) restart = true;
+							if (T2 + ft < static_cast<float>(kMidLossLo) * (old.z + ft)) restart = true;
 						}
 					}
-					Vec4 r = restart ? Vec4{ sN1, T1, T2, F } :
-						Vec4{ (std::max)(sN1, old.x), (std::max)(T1, old.y), (std::max)(T2, old.z), (std::max)(F, old.w) };
+					const FVec4 r = restart ? FVec4{ sN1, T1, T2, F } :
+						FVec4{ (std::max)(sN1, old.x), (std::max)(T1, old.y), (std::max)(T2, old.z), (std::max)(F, old.w) };
 					newRef.at(tx, ty) = r;
-					const double gG = Clamp(std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0 + kGrainMargin))), 1.0, cap);
-					double gT1 = Clamp(std::sqrt((r.y + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, cap);
-					double gT2 = Clamp(std::sqrt((r.z + ft) / (T2 + kTextureMargin * sN2 + ft)), 1.0, cap);
-					const double w = RampMath::Smoothstep<double>(kFocusLo, kFocusHi, F, RampMath::SmoothRule::Unguarded) *
-						RampMath::Smoothstep<double>(kFocusLo, kFocusHi, r.w, RampMath::SmoothRule::Unguarded) *
-						RampMath::Smoothstep<double>(kPullLo, kPullHi, F / (std::max)(r.w, 1e-30), RampMath::SmoothRule::Unguarded) *
-						RampMath::Smoothstep<double>(kMidLossLo, kMidLossHi, (T2 + ft) / (r.z + ft), RampMath::SmoothRule::Unguarded) *
-						RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, r.z / (sN2 + sf), RampMath::SmoothRule::Unguarded) *
-						RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, T2 / (sN2 + sf), RampMath::SmoothRule::Unguarded);
-					newGains.at(tx, ty) = Vec4{ gG, 1.0 + (gT1 - 1.0) * w, 1.0 + (gT2 - 1.0) * w, sN1 };
+					const float gG = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0f + static_cast<float>(kGrainMargin))))));
+					const float gT1 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.y + ft) / (T1 + static_cast<float>(kTextureMargin) * sN1 + ft))));
+					const float gT2 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.z + ft) / (T2 + static_cast<float>(kTextureMargin) * sN2 + ft))));
+					const float w = ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), F) *
+						ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), r.w) *
+						ssF(static_cast<float>(kPullLo), static_cast<float>(kPullHi), F / (std::max)(r.w, 1e-30f)) *
+						ssF(static_cast<float>(kMidLossLo), static_cast<float>(kMidLossHi), (T2 + ft) / (r.z + ft)) *
+						ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), r.z / (sN2 + sigFloor)) *
+						ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), T2 / (sN2 + sigFloor));
+					newGains.at(tx, ty) = FVec4{ gG, 1.0f + (gT1 - 1.0f) * w, 1.0f + (gT2 - 1.0f) * w, sN1 };
 				}
 			ref = newRef;
 			gains = newGains;
@@ -1328,34 +1456,60 @@ namespace TextureRestoreTestsNs
 			forget = false;
 		}
 
-		Image ApplyGains(const Image& y, const TextureRestoreModel::Bands& b, double rx = 1.0, double ry = 1.0) const
+		Image ApplyGainsF(const FloatPlane& srcNorm, const FloatPlane& low2, double scale, double rx = 1.0, double ry = 1.0) const
 		{
 			using namespace TextureRestore;
-			using namespace TextureRestoreModel;
-			Image out(y.w, y.h);
-			Image ext(y.w + 2, y.h + 2);
+			const double cu = 64.0 / 65535.0;
+			const float eps = static_cast<float>(kEnergyEps * cu * cu);
+			const double fineSigma = VpUnit::BandFromBase::kSigmaFine * scale;
+			const int r1 = VpUnit::BandFromBase::BandRadius(fineSigma);
+			std::vector<float> w1(static_cast<size_t>(2 * r1 + 1));
+			for (int k = -r1; k <= r1; ++k) w1[static_cast<size_t>(k + r1)] = static_cast<float>(VpUnit::BandFromBase::BandWeight(k, fineSigma));
+
+			FloatPlane ext(srcNorm.w + 2, srcNorm.h + 2), across(srcNorm.w + 2, srcNorm.h + 2), g1(srcNorm.w + 2, srcNorm.h + 2), d1(srcNorm.w + 2, srcNorm.h + 2);
 			for (int yy = 0; yy < ext.h; ++yy)
-				for (int xx = 0; xx < ext.w; ++xx) ext.at(xx, yy) = y.get(xx - 1, yy - 1);
-			const Image extG1 = G1(ext, b.scale);
-			Image d1(ext.w, ext.h);
-			for (size_t i = 0; i < ext.v.size(); ++i) d1.v[i] = ext.v[i] - extG1.v[i];
-			const double T = tilePx;
-			for (int yy = 0; yy < y.h; ++yy)
-				for (int xx = 0; xx < y.w; ++xx)
+				for (int xx = 0; xx < ext.w; ++xx) ext.at(xx, yy) = srcNorm.get(xx - 1, yy - 1);
+			for (int yy = 0; yy < ext.h; ++yy)
+				for (int xx = 0; xx < ext.w; ++xx)
 				{
-					double e1 = 0.0;
+					float acc = 0.0f;
+					for (int k = -r1; k <= r1; ++k) acc += w1[static_cast<size_t>(k + r1)] * ext.get(xx + k, yy);
+					across.at(xx, yy) = acc;
+				}
+			for (int yy = 0; yy < ext.h; ++yy)
+				for (int xx = 0; xx < ext.w; ++xx)
+				{
+					float acc = 0.0f;
+					for (int k = -r1; k <= r1; ++k) acc += w1[static_cast<size_t>(k + r1)] * across.get(xx, yy + k);
+					g1.at(xx, yy) = acc;
+					d1.at(xx, yy) = ext.at(xx, yy) - acc;
+				}
+
+			Image out(srcNorm.w, srcNorm.h);
+			const float tf = static_cast<float>(tilePx);
+			const float rxf = static_cast<float>(rx), ryf = static_cast<float>(ry);
+			for (int yy = 0; yy < srcNorm.h; ++yy)
+				for (int xx = 0; xx < srcNorm.w; ++xx)
+				{
+					float e1 = 0.0f;
 					for (int dy = -1; dy <= 1; ++dy)
 						for (int dx = -1; dx <= 1; ++dx)
 						{
-							const double v = d1.at(xx + 1 + dx, yy + 1 + dy);
+							const float v = d1.at(xx + 1 + dx, yy + 1 + dy);
 							e1 += v * v;
 						}
-					e1 /= 9.0;
-					const double dd1 = d1.at(xx + 1, yy + 1);
-					const double dd2 = b.g1.at(xx, yy) - LowAt(b.low2, xx, yy);
-					const Vec4 g = gains.bilinear((xx + 0.5) * rx / T - 0.5, (yy + 0.5) * ry / T - 0.5);
-					const double f = Clamp(1.0 - kWienerKappa * g.w / (e1 + kEnergyEps), 0.0, 1.0);
-					out.at(xx, yy) = y.at(xx, yy) + (g.x - 1.0) * (1.0 - f) * dd1 + (g.y - 1.0) * f * dd1 + (g.z - 1.0) * f * dd2;
+					e1 /= 9.0f;
+					const float dd1 = d1.at(xx + 1, yy + 1);
+					const float yv = srcNorm.at(xx, yy);
+					const float l2 = LowAtPosF(low2, static_cast<float>(xx) + 0.5f, static_cast<float>(yy) + 0.5f);
+					const float dd2 = (yv - dd1) - l2;
+					const float uvx = (std::max)(0.0f, (std::min)(static_cast<float>(tw - 1), (static_cast<float>(xx) + 0.5f) * rxf / tf - 0.5f));
+					const float uvy = (std::max)(0.0f, (std::min)(static_cast<float>(th - 1), (static_cast<float>(yy) + 0.5f) * ryf / tf - 0.5f));
+					const FVec4 g = gains.bilinear(uvx, uvy);
+					const float f = (std::max)(0.0f, (std::min)(1.0f, 1.0f - static_cast<float>(kWienerKappa) * g.w / (e1 + eps)));
+					const float o = yv + (g.x - 1.0f) * (1.0f - f) * dd1 + (g.y - 1.0f) * f * dd1 + (g.z - 1.0f) * f * dd2;
+					const float clamped = (std::max)(0.0f, (std::min)(1.0f, o));
+					out.at(xx, yy) = std::round(clamped * 65535.0f) / 64.0;
 				}
 			return out;
 		}
@@ -2658,11 +2812,31 @@ namespace TextureRestoreBandFromBaseNs
 					halfTaps[static_cast<size_t>(i + rh)] = static_cast<float>(TextureRestore::HalfWeight(i, fullSigma));
 				std::vector<float> halfRef;
 				BFB::BlurTaps<float>(halfFloat, halfRef, HW, HH, halfTaps, BFB::EdgeMode::Replicate);
-				Assert::AreEqual(halfRef.size(), halfRes.samples.size());
-				Assert::IsTrue(std::memcmp(halfRes.samples.data(), halfRef.data(), halfRef.size() * sizeof(float)) == 0,
-					L"AcquireHalfCpuBand memo hit matches independent BlurTaps bit-for-bit");
-				Assert::IsTrue(std::memcmp(halfRepeat.samples.data(), halfRef.data(), halfRef.size() * sizeof(float)) == 0,
-					L"AcquireHalfCpuBand cached repeat matches independent BlurTaps bit-for-bit");
+
+				// Memo owner fill decodes the canonical 1e-6 micro-pixel VariantKey sigma (ToVariant -> FromVariant).
+				VpUnit::BandMemo::BandKey rawHalfKey;
+				rawHalfKey.resolution = VpUnit::BandMemo::Stage::Half;
+				rawHalfKey.width = static_cast<uint32_t>(HW);
+				rawHalfKey.height = static_cast<uint32_t>(HH);
+				rawHalfKey.sigmaPx = BFB::HalfSigma(fullSigma);
+				rawHalfKey.edge = BFB::EdgeMode::Replicate;
+				VpUnit::BandMemo::BandKey canonHalfKey;
+				Assert::IsTrue(VpUnit::BandMemo::FromVariant(VpUnit::BandMemo::ToVariant(rawHalfKey), &canonHalfKey),
+					L"canonical VariantKey round-trip for factor=3.5 half band");
+				const std::vector<float> halfMemoRef = VpUnit::BandMemo::CpuBand<float>(halfFloat, HW, HH, canonHalfKey);
+				Assert::IsFalse(halfMemoRef.empty(),
+					L"independent CpuBand reference on canonical VariantKey");
+
+				Assert::AreEqual(halfMemoRef.size(), halfRes.samples.size());
+				Assert::IsTrue(std::memcmp(halfRes.samples.data(), halfMemoRef.data(), halfMemoRef.size() * sizeof(float)) == 0,
+					L"AcquireHalfCpuBand memo hit matches canonical VariantKey CpuBand bit-for-bit");
+				Assert::IsTrue(std::memcmp(halfRepeat.samples.data(), halfMemoRef.data(), halfMemoRef.size() * sizeof(float)) == 0,
+					L"AcquireHalfCpuBand cached repeat matches canonical VariantKey CpuBand bit-for-bit");
+				float maxQuantDiff = 0.0f;
+				for (size_t i = 0; i < halfRef.size(); ++i)
+					maxQuantDiff = (std::max)(maxQuantDiff, std::fabs(halfRes.samples[i] - halfRef[i]));
+				Assert::IsTrue(maxQuantDiff < 1e-6f,
+					L"canonical 1e-6 micro-pixel sigma quantization agrees with unquantized HalfWeight within 1e-6");
 
 				const TextureRestore::CpuBandResult halfNull = TextureRestore::AcquireHalfCpuBand(halfFloat, HW, HH, fullSigma, nullptr, kSeq);
 				Assert::IsFalse(halfNull.fromBandMemo || halfNull.fallbackReason.empty(), L"half memo=nullptr visible fallback");

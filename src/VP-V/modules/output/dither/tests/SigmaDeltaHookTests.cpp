@@ -3502,15 +3502,192 @@ if (g.y == 0 && g.x < DN_N) {
 			}
 
 			// 3. Healthy -> NLS decline (W23-NEON-H3 VRAM release) -> recovery -> unsupported domain VRAM release -> recovery -> degenerate crop Invalidate().
+			//    Uses a scoped live SkeletonModule + FakeHost + G6 Entrance fill (matching LiveEndToEndG6EntranceDrivesDitherNeedGpuBlockPassAndRelease)
+			//    so overrideInputs=false exercises real EnsureDemand / ClearDemand transitions alongside GPU VRAM lifecycle.
 			{
-				const DitherNeedSeam::Outcome on = finish.RunDitherNeedGpu(makeOverrideReq(true, false, false), nullptr, 0);
+				namespace RE = RendererExtension;
+				namespace Tap = VpFrameAnalysis::SourceFrameTap;
+				using Vpv::Skeleton::SkeletonModule;
+				using Vpv::Resync::ResyncExtension;
+
+				struct TempCfg
+				{
+					std::string path;
+					explicit TempCfg(const std::string& text)
+					{
+						static std::atomic<int> counter{ 0 };
+						char dir[MAX_PATH] = {};
+						GetTempPathA(MAX_PATH, dir);
+						path = std::string(dir) + "vp-dn-nls-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(counter++) + ".cfg";
+						std::ofstream out(path, std::ios::binary | std::ios::trunc);
+						out << text;
+					}
+					~TempCfg() { std::remove(path.c_str()); }
+					Vpv::Skeleton::ConfigLoader Loader() const
+					{
+						const std::string p = path;
+						return [p](ConfigFile& c) { return c.Load(p, ConfigFile::ReadPolicy::Fresh); };
+					}
+				};
+				struct FakeHost
+				{
+					VpResync::Shadow resync;
+					VpResync::Drive resyncDrive;
+					Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+				};
+				struct HubQueryScope
+				{
+					static SkeletonModule*& Target() { static SkeletonModule* s = nullptr; return s; }
+					static void* Dispatch(const char* iid) { return Target() ? Target()->Query(iid) : nullptr; }
+					Vpv::Hub::QueryFn prev;
+					explicit HubQueryScope(SkeletonModule* sk)
+					{
+						Target() = sk;
+						prev = Vpv::Hub::QuerySlot().exchange(&Dispatch, std::memory_order_acq_rel);
+					}
+					~HubQueryScope()
+					{
+						Vpv::Hub::QuerySlot().store(prev, std::memory_order_release);
+						Target() = nullptr;
+					}
+				};
+
+				TempCfg cfg("[vpv.skeleton]\nanalysis_lane=off\n");
+				std::atomic<uint64_t> clockUs{ 1000 };
+				SkeletonModule sk(cfg.Loader(), [&]() { return clockUs.fetch_add(100) + 100; });
+				sk.SetWorkerThreadsForTesting(false);
+				ResyncExtension resync;
+				FakeHost hostObj;
+				const void* host = &hostObj;
+				HubQueryScope hubScope(&sk);
+
+				VpSkeleton::CardProfile card;
+				card.vramBudgetBytes = 1ull << 30;
+				card.systemRamFreeBytes = 1ull << 30;
+				card.uploadGBps = 10.0;
+				card.computeScale = 1.0;
+				sk.SetCardForTesting(card);
+
+				auto sendLife = [&](RE::Lifecycle kind, int code = 0, pl_gpu g = nullptr)
+				{
+					RE::LifecycleFacts f;
+					f.host = host; f.kind = kind; f.code = code; f.gpu = g;
+					sk.OnLifecycle(f);
+				};
+				{
+					RE::LifecycleFacts rf;
+					rf.host = host; rf.kind = RE::Lifecycle::SettingsApplied; rf.subject = "on";
+					resync.OnLifecycle(rf);
+				}
+				sendLife(RE::Lifecycle::GpuCreated, 0, gpu);
+				sendLife(RE::Lifecycle::SettingsApplied, 0, gpu);
+
+				constexpr uint32_t kW = 64, kH = 48;
+				std::vector<uint16_t> luma(kW * kH);
+				for (uint32_t y = 0; y < kH; ++y)
+					for (uint32_t x = 0; x < kW; ++x)
+						luma[y * kW + x] = static_cast<uint16_t>(120u + (x * 160u) / kW);
+				auto deliverLuma = [&](uint64_t seq)
+				{
+					VpSkeleton::SourceFrameView v;
+					v.seq = seq; v.luma = luma.data(); v.width = kW; v.height = kH; v.strideSamples = kW; v.msbShift = 6;
+					Tap::Deliver(host, v);
+				};
+				auto ingress = [&](int64_t seq)
+				{
+					RE::IngressContext c;
+					c.host = host; c.seq = seq; c.queueGeneration = 1; c.stateKey = 0x2000; c.formatKey = 7;
+					c.frameCounter = seq; c.timestamp = seq * 1000; c.ticksPerSecond = 24000; c.measuredRateHz = 24.0;
+					resync.OnIngress(c);
+				};
+				auto makeLiveReq = [&](bool requested, bool original, bool nlsActive, uint64_t seq)
+				{
+					OutputSegments::DitherNeedGpuRequest req;
+					req.requested = requested;
+					req.originalPathway = original;
+					req.sigmaDeltaActive = true;
+					req.domainSupported = true;
+					req.nlsActive = nlsActive;
+					req.overrideInputs = false;
+					req.requireBind = false;
+					req.colorBits = 8;
+					req.gpu = gpu;
+					req.host = host;
+					req.sourceSequence = seq;
+					req.dtSeconds = 1.0 / 24.0;
+					req.aBase = 0.15;
+					req.sourceCrop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
+					req.targetCrop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
+					req.lightSettings = LightLevel::Read([](const std::string&, std::string&) { return false; });
+					req.lightContext.kind = LightLevel::Context::HdrToSdr;
+					req.lightContext.sourcePeakNits = 1000.0;
+					return req;
+				};
+
+				uint64_t liveSeq = 0;
+				struct ScopedLiveCleanup
+				{
+					SkeletonModule& sk;
+					OutputSegments::OutputFinishSegment& finish;
+					const void* host;
+					pl_gpu gpu;
+					uint64_t& liveSeq;
+					~ScopedLiveCleanup()
+					{
+						if (liveSeq > 0)
+						{
+							RE::FrameContext aft;
+							aft.host = host; aft.phase = RE::FramePhase::AfterRender; aft.seq = static_cast<int64_t>(liveSeq);
+							sk.OnFrame(aft);
+						}
+						finish.ReleaseGpu(gpu);
+						RE::LifecycleFacts rel;
+						rel.host = host; rel.kind = RE::Lifecycle::GpuReleased; rel.code = 0; rel.gpu = nullptr;
+						sk.OnLifecycle(rel);
+					}
+				} liveCleanup{ sk, finish, host, gpu, liveSeq };
+
+				// Prime external demand so G6 Entrance populates live P10/P11 GPU products on the raised lane:
+				(void)finish.RunDitherNeedGpu(makeLiveReq(true, false, false, 1), nullptr, 0);
+				Assert::IsTrue(finish.DitherNeedDemandActive());
+				for (int64_t s = 1; s <= 3; ++s)
+				{
+					clockUs.fetch_add(40000);
+					ingress(s);
+					if (s == 1) deliverLuma(1);
+					deliverLuma(static_cast<uint64_t>(s) + 1);
+					RE::FrameContext beg;
+					beg.host = host; beg.phase = RE::FramePhase::Begin; beg.seq = s; beg.captureRateHz = 24.0;
+					resync.OnFrame(beg);
+					sk.OnFrame(beg);
+					if (VpSkeleton::AnalysisLane* lane = sk.LaneOf(host))
+					{
+						int steps = 0;
+						while (lane->StepWorker(VpSkeleton::Backend::Cpu, 0) && ++steps < 10000) {}
+					}
+					RE::FrameContext ent;
+					ent.host = host; ent.phase = RE::FramePhase::Entrance; ent.seq = s; ent.captureRateHz = 24.0;
+					sk.OnFrame(ent);
+					const Vpv::Skeleton::DitherNeedGpuInputs gi = sk.ReadDitherNeedGpuInputs(host, static_cast<uint64_t>(s));
+					if (gi.haveGrain && gi.haveEvidence)
+					{
+						liveSeq = static_cast<uint64_t>(s);
+						break;
+					}
+					RE::FrameContext aft;
+					aft.host = host; aft.phase = RE::FramePhase::AfterRender; aft.seq = s;
+					sk.OnFrame(aft);
+				}
+				Assert::IsTrue(liveSeq > 0, L"G6 Entrance must populate live P10/P11 GPU products");
+
+				const DitherNeedSeam::Outcome on = finish.RunDitherNeedGpu(makeLiveReq(true, false, false, liveSeq), nullptr, 0);
 				Assert::IsTrue(on.result == DitherNeed::Result::On && on.extraAllowed && !on.fallback.engaged);
 				Assert::IsNotNull(finish.DitherNeedCurrent());
 				const size_t vramWhileOn = finish.DitherNeedVramBytes();
 				Assert::IsTrue(vramWhileOn > 0);
 				Assert::IsTrue(finish.DitherNeedDemandActive());
 
-				const DitherNeedSeam::Outcome nls = finish.RunDitherNeedGpu(makeOverrideReq(true, false, true), nullptr, 0);
+				const DitherNeedSeam::Outcome nls = finish.RunDitherNeedGpu(makeLiveReq(true, false, true, liveSeq), nullptr, 0);
 				Assert::IsTrue(nls.result == DitherNeed::Result::Unavailable && !nls.extraAllowed);
 				Assert::AreEqual(static_cast<unsigned>(DitherNeed::kNonLinearStretch), nls.missing);
 				Assert::IsTrue(nls.fallback.engaged && nls.fallback.reason.find("non-linear stretch active") != std::string::npos);
@@ -3520,7 +3697,7 @@ if (g.y == 0 && g.x < DN_N) {
 					L"W23-NEON-H3 (3ad95bc94): NLS decline must release GPU VRAM and SyncVram(0)");
 				Assert::IsFalse(finish.DitherNeedDemandActive(), L"W23-NEON-H3: NLS decline must clear demand");
 
-				const DitherNeedSeam::Outcome rec = finish.RunDitherNeedGpu(makeOverrideReq(true, false, false), nullptr, 0);
+				const DitherNeedSeam::Outcome rec = finish.RunDitherNeedGpu(makeLiveReq(true, false, false, liveSeq), nullptr, 0);
 				Assert::IsTrue(rec.result == DitherNeed::Result::On && rec.extraAllowed && rec.decision.reset && !rec.fallback.engaged);
 				Assert::IsNotNull(finish.DitherNeedCurrent());
 				Assert::AreEqual(vramWhileOn, finish.DitherNeedVramBytes(),
@@ -3528,23 +3705,26 @@ if (g.y == 0 && g.x < DN_N) {
 				Assert::IsTrue(finish.DitherNeedDemandActive());
 
 				// W23-NEON-H3 sibling branch: !req.domainSupported must also release GPU VRAM & clear demand, then recover.
-				OutputSegments::DitherNeedGpuRequest badDomain = makeOverrideReq(true, false, false);
+				// Note: W23-REG-M2 skips lutCache.Get() and releases LUT textures before Evaluate(), so missing is exact kUnsupportedDomain | kNoLut.
+				OutputSegments::DitherNeedGpuRequest badDomain = makeLiveReq(true, false, false, liveSeq);
 				badDomain.domainSupported = false;
 				const DitherNeedSeam::Outcome domOut = finish.RunDitherNeedGpu(badDomain, nullptr, 0);
 				Assert::IsTrue(domOut.result == DitherNeed::Result::Unavailable && !domOut.extraAllowed);
-				Assert::AreEqual(static_cast<unsigned>(DitherNeed::kUnsupportedDomain), domOut.missing);
+				Assert::AreEqual(static_cast<unsigned>(DitherNeed::kUnsupportedDomain | DitherNeed::kNoLut), domOut.missing);
 				Assert::IsTrue(domOut.fallback.engaged);
 				Assert::IsNull(finish.DitherNeedCurrent());
 				Assert::AreEqual(size_t{ 0 }, finish.DitherNeedVramBytes(),
 					L"W23-NEON-H3: !domainSupported must release GPU VRAM and SyncVram(0)");
 				Assert::IsFalse(finish.DitherNeedDemandActive(), L"W23-NEON-H3: !domainSupported must clear demand");
 
-				const DitherNeedSeam::Outcome recAfterDom = finish.RunDitherNeedGpu(makeOverrideReq(true, false, false), nullptr, 0);
+				const DitherNeedSeam::Outcome recAfterDom = finish.RunDitherNeedGpu(makeLiveReq(true, false, false, liveSeq), nullptr, 0);
 				Assert::IsTrue(recAfterDom.result == DitherNeed::Result::On && recAfterDom.extraAllowed && recAfterDom.decision.reset && !recAfterDom.fallback.engaged);
 				Assert::AreEqual(vramWhileOn, finish.DitherNeedVramBytes());
+				Assert::IsTrue(finish.DitherNeedDemandActive());
 
 				// Degenerate target crop -> fail closed visibly (kPassFailed -> BlockPass::Invalidate() retains allocated VRAM until ReleaseGpu).
-				OutputSegments::DitherNeedGpuRequest badCrop = makeOverrideReq(true, false, false);
+				OutputSegments::DitherNeedGpuRequest badCrop = makeLiveReq(true, false, false, liveSeq);
+				badCrop.discontinuity = true;   // force primary evaluation path rather than secondary-draw reuse
 				badCrop.targetCrop = { 10.0f, 10.0f, 10.0f, 100.0f };   // dstW == 0
 				const DitherNeedSeam::Outcome badOut = finish.RunDitherNeedGpu(badCrop, nullptr, 0);
 				Assert::IsTrue(badOut.result == DitherNeed::Result::Unavailable && !badOut.extraAllowed);

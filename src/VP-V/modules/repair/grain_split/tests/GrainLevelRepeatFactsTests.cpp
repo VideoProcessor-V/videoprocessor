@@ -37,9 +37,12 @@ namespace GrainLevelRepeatFactsNs
 	constexpr int kW = 192, kH = 128, kB = 16;
 
 	// textured = strong high-frequency content: unit 4's N overestimates the grain there (the aerial-crop case of the floor design).
+	// Under W4 v3 GrainSplit (non-overlapping 4x4 interior e1 sub-blocks, kQuietSubBlocks = 4), carrier amplitudes (14, 10, 7)
+	// yield block N ~ 242 vs true sigma^2 = 4 (~60x overestimate), placing independent-grain block residual ratio at ~0.032 inside
+	// (0.020, 0.050): default 0.005 and clamped 0.020 fire 0 times while unclamped 0.05 would false-fire every block.
 	inline double Tex(double x, double y, bool textured)
 	{
-		if (textured) return 400.0 + 60.0 * std::sin(1.1 * x + 0.7 * y) + 45.0 * std::sin(0.9 * x - 1.3 * y) + 30.0 * std::sin(2.1 * x + 0.3 * y);
+		if (textured) return 400.0 + 14.0 * std::sin(1.1 * x + 0.7 * y) + 10.0 * std::sin(0.9 * x - 1.3 * y) + 7.0 * std::sin(2.1 * x + 0.3 * y);
 		return 400.0 + 25.0 * std::sin(0.30 * x + 0.20 * y) + 15.0 * std::sin(0.17 * x - 0.23 * y) + 8.0 * std::sin(0.55 * x + 0.41 * y);
 	}
 	inline Plane Frame(double sigma, uint32_t seed, bool textured)

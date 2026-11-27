@@ -282,6 +282,19 @@ namespace VideoProcessorTest
 		TEST_METHOD(MotionAdaptiveStatusIsVisibleWithoutVectors)
 		{
 			OneAxisStageFixture x;
+			static int dummyGrainTex = 0;
+			x.host.acquire = [](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
+			{
+				VpSkeleton::AcquireResult r;
+				if (id == VpSkeleton::kP10gGrainLevel)
+				{
+					r.status = VpSkeleton::AcquireStatus::Reused;
+					r.gpu.resource = &dummyGrainTex;
+					r.gpu.width = 1;
+					r.gpu.height = 1;
+				}
+				return r;
+			};
 			std::vector<const pl_hook*> hooks;
 			AdaptiveDownscaleStage::Frame f = x.Frame(3840, 2160, 2560, 1440);
 			f.adaptiveDownscale = true;
@@ -588,12 +601,12 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2, p3Asks);
 			Assert::AreEqual(0, otherAsks);
 			Assert::AreEqual(0, motionReads);
-			// The downscale form never asks.
+			// W4-3d G9: the downscale form asks once per frame for kP10gGrainLevel (default key), never kP3AnalysisField.
 			AdaptiveDownscaleStage::Frame d = x.Frame(3840, 2160, 2560, 1440);
 			d.adaptiveDownscale = true;
 			hooks.clear();
 			x.Run(d, hooks);
-			Assert::AreEqual(2, p10gAsks, L"the downscale form is unchanged: no grain-level ask");
+			Assert::AreEqual(3, p10gAsks, L"W4-3d G9: downscale asks once per frame for kP10gGrainLevel");
 			Assert::AreEqual(2, p3Asks, L"the downscale form is unchanged: no P3 upscale Acquire ask");
 			Assert::IsFalse(HasLine(x.stage.StatusLines(), "Adaptive upscale grain"));
 		}
@@ -901,7 +914,7 @@ namespace VideoProcessorTest
 				tp.w = 1; tp.h = 1; tp.format = f1; tp.sampleable = true; tp.initial_data = &share;
 				return pl_tex_create(gpu, &tp);
 			}
-			std::vector<RgbaPixel> Render(AdaptiveDownscale::Module& module, pl_tex src, int ow, int oh, bool upscale)
+			std::vector<RgbaPixel> Render(AdaptiveDownscale::Module& module, pl_tex src, int ow, int oh, bool upscale, bool gammaLight = false)
 			{
 				pl_tex_params tp{};
 				tp.w = ow; tp.h = oh; tp.format = dstFmt; tp.renderable = true; tp.host_readable = true;
@@ -913,6 +926,7 @@ namespace VideoProcessorTest
 				params.error_diffusion = nullptr;
 				params.downscaler = &pl_filter_bilinear;
 				params.upscaler = &pl_filter_bilinear;
+				params.disable_linear_scaling = gammaLight;
 				(void)upscale;
 				const pl_hook* hooks[2] = { module.Measure(), module.Blend() };
 				params.hooks = hooks;
@@ -1341,7 +1355,7 @@ namespace VideoProcessorTest
 					gs.sourceCrop = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
 					module.SetGrainLevel(gs);
 				}
-				std::vector<RgbaPixel> px = g.Render(module, src, ow, oh, true);
+				std::vector<RgbaPixel> px = g.Render(module, src, ow, oh, true, true);
 				Assert::IsTrue(module.Active() && module.Failures() == 0, L"upscale blend must succeed");
 				module.Release();
 				return px;

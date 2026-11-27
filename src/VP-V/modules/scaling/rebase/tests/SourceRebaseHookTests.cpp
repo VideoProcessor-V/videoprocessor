@@ -1475,66 +1475,269 @@ namespace VideoProcessorTest
 		}
 	};
 
-	// Bill v1.4.02 merge (2026-10-31, worker geo): pure CPU, no GPU. Pins the geometry authority
-	// between Bill's presentation (crop, A-lens, NLS: all in native pixels, decided before the
-	// draw) and VP-V's re-base (inside the draw, on a copy of the frame: planes and crop scaled per
-	// axis). The aspect and the lens are applied ONCE, in the final per-axis scale.
+	// Bill v1.4.02 merge (2026-10-31, worker geo) + TQ-SR-S6: pins the geometry authority between
+	// Bill's presentation (crop, A-lens, NLS: all in native pixels, decided before the draw) and VP-V's
+	// real SourceRebase::Module::Apply (inside the draw: planes and pl_frame::crop scaled per axis).
+	// The aspect and the lens are applied ONCE, in the final per-axis scale.
 	TEST_CLASS(MergeGeometryAuthorityTests)
 	{
-		struct Crop { double left, top, right, bottom; };
-		static double Aspect(const Crop& c) { return (c.right - c.left) / (c.bottom - c.top); }
-		// SourceRebase::Module::Apply's crop rule (the GPU-free part): each edge times its axis' factor.
-		static Crop Rebased(const Crop& c, double fx, double fy) { return { c.left * fx, c.top * fy, c.right * fx, c.bottom * fy }; }
-
 	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(RebaseNeverChangesThePresentedAspectWithOrWithoutALens)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RebaseNeverChangesThePresentedAspectWithOrWithoutALens)
 		{
-			const AlphaSourceCrop::PresentationRect panel = { 0.0, 0.0, 3840.0, 2160.0 };
-			const Crop crops[] = {
-				{ 0, 0, 1920, 1080 },        // full raster
-				{ 0, 140, 1920, 940 },       // 2.40 letterbox
-				{ 240, 0, 1680, 1080 },      // 4:3 pillarbox
-				{ 0, 276, 3840, 1884 } };    // 4K letterbox
-			const double lenses[] = { 1.0, 1.25, 1.33, 4.0 / 3.0 };
-			// None, uniform, per axis (anamorphic 1440x1080 across; a vertical-only upscale), 720p class.
-			const double factors[][2] = { { 1.0, 1.0 }, { 0.5, 0.5 }, { 0.75, 1.0 }, { 1.0, 0.5 }, { 720.0 / 1080.0, 720.0 / 1080.0 } };
-			// The re-base factors from the setting strings (per axis) agree with the table above.
+			// TQ-SR-S6: Exercise the REAL production SourceRebase::Factor / FactorX / Scaled / Module::Apply
+			// + AnamorphicPresentation::FitScreen / FitPicture + pl_render_image across 16:9, 2.39:1 scope,
+			// 4:3 pillarbox, and 4K scope crops and anamorphic lens ratios (zero local Rebased() mock).
 			Assert::AreEqual(0.75, SourceRebase::FactorX("1440x1080", 1920, 1080), 1e-12);
 			Assert::AreEqual(1.0, SourceRebase::Factor("1440x1080", 1080), 1e-12);
-			for (const double lens : lenses)
-				for (const bool configured : { false, true })
+			Assert::AreEqual(0.5, SourceRebase::Factor("1080", 2160), 1e-12);
+			Assert::AreEqual(1.0, SourceRebase::FactorX("3840x1080", 3840, 2160), 1e-12);
+			Assert::AreEqual(720.0 / 1080.0, SourceRebase::Factor("720", 1080), 1e-12);
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			struct ScopedRebaseCleanup
+			{
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+				std::vector<pl_tex> textures;
+				SourceRebase::Module rebase;
+				~ScopedRebaseCleanup()
 				{
-					const auto screen = AnamorphicPresentation::FitScreen(configured, 2.35, lens, panel,
-						AlphaSourceCrop::VerticalPictureAlignment::CENTER, 0);
-					Assert::IsTrue(screen.valid);
-					for (const Crop& crop : crops)
+					if (gpu)
 					{
-						// Bill's fit: the native crop's aspect, the lens divided out once.
-						const auto fit = AnamorphicPresentation::FitPicture(Aspect(crop), lens, screen,
-							AlphaSourceCrop::VerticalPictureAlignment::CENTER);
-						Assert::IsTrue(fit.valid);
-						const double pw = fit.picture.right - fit.picture.left, ph = fit.picture.bottom - fit.picture.top;
-						for (const auto& f : factors)
+						rebase.Release(gpu);
+						for (pl_tex& t : textures)
+							if (t) pl_tex_destroy(gpu, &t);
+					}
+					if (dispatch)
+						pl_dispatch_destroy(&dispatch);
+				}
+			} cleanup;
+			cleanup.gpu = gpu;
+			cleanup.dispatch = dispatch;
+
+			const pl_fmt fmtR16 = pl_find_named_fmt(gpu, "r16");
+			const pl_fmt fmtRgba32f = pl_find_named_fmt(gpu, "rgba32f");
+			Assert::IsNotNull(fmtR16);
+			Assert::IsNotNull(fmtRgba32f);
+
+			struct CropCase
+			{
+				int rasterW, rasterH;
+				pl_rect2df crop;   // native active picture inside [0..rasterW] x [0..rasterH]
+				const char* label;
+			};
+			// Scaled 1/3 rasters (640x360 and 1280x720, all re-based heights >= kMinimumHeight 144) preserving
+			// exact 16:9 (1.7778), 2.39:1 scope (640/268 = 2.3881 & 1280/536 = 2.3881), and 4:3 (480/360 = 1.3333):
+			const CropCase cases[] = {
+				{ 640, 360,  { 0.0f,  0.0f, 640.0f, 360.0f },  "16:9 full raster" },
+				{ 640, 360,  { 0.0f, 46.0f, 640.0f, 314.0f },  "2.39:1 scope letterbox" },
+				{ 640, 360,  { 80.0f, 0.0f, 560.0f, 360.0f },  "4:3 pillarbox" },
+				{ 1280, 720, { 0.0f, 92.0f, 1280.0f, 628.0f }, "4K-class 2.39:1 scope letterbox" }
+			};
+			const double lenses[] = { 1.0, 1.25, 1.33, 4.0 / 3.0, 2.0 };
+			const double factors[][2] = {
+				{ 1.0, 1.0 },
+				{ 0.5, 0.5 },
+				{ 0.75, 1.0 },                 // anamorphic horizontal-only re-base (1440x1080 in 1920x1080)
+				{ 1.0, 0.5 },                  // vertical-only re-base (3840x1080 in 3840x2160)
+				{ 720.0 / 1080.0, 720.0 / 1080.0 }
+			};
+
+			const AlphaSourceCrop::PresentationRect panel = { 0.0, 0.0, 960.0, 540.0 };
+			pl_tex_params tp{};
+			tp.w = 960; tp.h = 540; tp.format = fmtRgba32f;
+			tp.renderable = true; tp.blit_dst = true; tp.host_readable = true;
+			pl_tex targetTex = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(targetTex);
+			cleanup.textures.push_back(targetTex);
+
+			auto measureMarkerAspect = [&](const pl_frame& srcFrame, const AlphaSourceCrop::PresentationRect& dstPic,
+				double lens, double& outPhysicalMarkerAspect, double& outInsideMin)
+			{
+				pl_frame fullTarget = TargetLutGpuFixture::MakeRgbFrame(targetTex);
+				fullTarget.color = pl_color_space_bt709;
+				const float clearBlack[3] = { 0.0f, 0.0f, 0.0f };
+				pl_frame_clear(gpu, &fullTarget, clearBlack);
+				pl_frame dst = fullTarget;
+				dst.crop = { static_cast<float>(dstPic.left), static_cast<float>(dstPic.top),
+					static_cast<float>(dstPic.right), static_cast<float>(dstPic.bottom) };
+				pl_render_params rparams = pl_render_default_params;
+				rparams.dither_params = nullptr;
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &srcFrame, &dst, &rparams));
+				pl_gpu_finish(gpu);
+
+				std::vector<float> px(static_cast<size_t>(tp.w) * tp.h * 4u, 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = targetTex; dl.ptr = px.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+
+				int minX = tp.w, maxX = -1, minY = tp.h, maxY = -1;
+				outInsideMin = 1.0;
+				const int ix0 = static_cast<int>(std::ceil(dstPic.left)) + 6;
+				const int ix1 = static_cast<int>(std::floor(dstPic.right)) - 6;
+				const int iy0 = static_cast<int>(std::ceil(dstPic.top)) + 6;
+				const int iy1 = static_cast<int>(std::floor(dstPic.bottom)) - 6;
+				for (int y = iy0; y < iy1; ++y)
+				{
+					for (int x = ix0; x < ix1; ++x)
+					{
+						const float v = px[(static_cast<size_t>(y) * tp.w + x) * 4u];
+						outInsideMin = (std::min)(outInsideMin, static_cast<double>(v));
+						if (v > 0.60f)
 						{
-							// The draw maps the re-based crop onto the same target rectangle, per axis.
-							const Crop r = Rebased(crop, f[0], f[1]);
-							const double sx = pw / (r.right - r.left), sy = ph / (r.bottom - r.top);
-							// Physical picture = native pixels x re-base x final scale x lens.
-							const double physical = (crop.right - crop.left) * f[0] * sx * lens /
-								((crop.bottom - crop.top) * f[1] * sy);
-							Assert::AreEqual(Aspect(crop), physical, 1e-9, L"DAR restored by the lens, independent of the re-base");
-							// The target never depends on the re-base: re-fitting on the re-based crop would
-							// apply the per-axis factor a second time (wrong whenever fx != fy).
-							const auto refit = AnamorphicPresentation::FitPicture(Aspect(r), lens, screen,
-								AlphaSourceCrop::VerticalPictureAlignment::CENTER);
-							const double refitAspect = (refit.picture.right - refit.picture.left) / (refit.picture.bottom - refit.picture.top);
-							if (std::fabs(f[0] - f[1]) > 1e-12)
-								Assert::IsTrue(std::fabs(refitAspect - pw / ph) > 1e-3, L"a fit after the re-base would double-apply the axis factor");
-							else
-								Assert::AreEqual(pw / ph, refitAspect, 1e-6);
+							minX = (std::min)(minX, x);
+							maxX = (std::max)(maxX, x);
+							minY = (std::min)(minY, y);
+							maxY = (std::max)(maxY, y);
 						}
 					}
 				}
+				Assert::IsTrue(maxX > minX && maxY > minY, L"central square marker must be rendered inside target picture");
+				outPhysicalMarkerAspect = (static_cast<double>(maxX - minX + 1) * lens) / static_cast<double>(maxY - minY + 1);
+			};
+
+			for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
+			{
+				const CropCase& cc = cases[ci];
+				const int W = cc.rasterW, H = cc.rasterH;
+				// Paint black bars (0.02) outside cc.crop, mid-grey active picture (0.30) inside cc.crop,
+				// and an exact 1:1 native-pixel square marker (120x120) at the active-picture centre (0.92).
+				const double cx = 0.5 * (cc.crop.x0 + cc.crop.x1);
+				const double cy = 0.5 * (cc.crop.y0 + cc.crop.y1);
+				const double halfSq = 60.0;
+				std::vector<uint16_t> luma(static_cast<size_t>(W) * H, 0u);
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; ++x)
+					{
+						const bool inCrop = (x + 0.5 >= cc.crop.x0 && x + 0.5 <= cc.crop.x1 &&
+							y + 0.5 >= cc.crop.y0 && y + 0.5 <= cc.crop.y1);
+						const bool inMarker = inCrop && (std::fabs((x + 0.5) - cx) <= halfSq && std::fabs((y + 0.5) - cy) <= halfSq);
+						const double level = !inCrop ? 0.02 : (inMarker ? 0.92 : 0.30);
+						luma[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(level * 65535.0));
+					}
+				}
+				pl_tex_params sp{};
+				sp.w = W; sp.h = H; sp.format = fmtR16; sp.sampleable = true; sp.initial_data = luma.data();
+				pl_tex srcTex = pl_tex_create(gpu, &sp);
+				Assert::IsNotNull(srcTex);
+				cleanup.textures.push_back(srcTex);
+
+				pl_frame native{};
+				native.num_planes = 1;
+				native.planes[0].texture = srcTex;
+				native.planes[0].components = 1;
+				native.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				native.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				native.repr.levels = PL_COLOR_LEVELS_FULL;
+				native.color = pl_color_space_bt709;
+				native.crop = cc.crop;
+				const double nativeAspect = static_cast<double>(pl_rect2df_aspect(&native.crop));
+
+				for (size_t fi = 0; fi < sizeof(factors) / sizeof(factors[0]); ++fi)
+				{
+					const double fx = factors[fi][0], fy = factors[fi][1];
+					pl_frame drawnFrame = native;
+					if (fx >= 1.0 && fy >= 1.0)
+					{
+						pl_frame untouched{};
+						Assert::IsFalse(cleanup.rebase.Apply(gpu, dispatch, native, fx, fy, untouched),
+							L"1.0x1.0 native factors must decline re-base and keep the native frame");
+					}
+					else
+					{
+						Assert::IsTrue(cleanup.rebase.Apply(gpu, dispatch, native, fx, fy, drawnFrame),
+							ExtendedRangeGpuProbe::ToWide(cleanup.rebase.LastError()).c_str());
+						Assert::AreEqual(SourceRebase::Scaled(W, fx), drawnFrame.planes[0].texture->params.w,
+							L"SourceRebase::Module::Apply must scale plane width by Scaled(W, fx)");
+						Assert::AreEqual(SourceRebase::Scaled(H, fy), drawnFrame.planes[0].texture->params.h,
+							L"SourceRebase::Module::Apply must scale plane height by Scaled(H, fy)");
+						// Non-tautological check on the REAL production crop written by SourceRebase::Module::Apply:
+						Assert::AreEqual(static_cast<float>(native.crop.x0 * fx), drawnFrame.crop.x0, 1e-4f);
+						Assert::AreEqual(static_cast<float>(native.crop.y0 * fy), drawnFrame.crop.y0, 1e-4f);
+						Assert::AreEqual(static_cast<float>(native.crop.x1 * fx), drawnFrame.crop.x1, 1e-4f);
+						Assert::AreEqual(static_cast<float>(native.crop.y1 * fy), drawnFrame.crop.y1, 1e-4f);
+						Assert::AreEqual(nativeAspect * (fx / fy), static_cast<double>(pl_rect2df_aspect(&drawnFrame.crop)), 1e-5,
+							L"real re-based pl_frame::crop aspect must reflect per-axis factors fx/fy");
+					}
+
+					for (const double lens : lenses)
+					{
+						for (const bool configured : { false, true })
+						{
+							const auto screen = AnamorphicPresentation::FitScreen(configured, 2.39, lens, panel,
+								AlphaSourceCrop::VerticalPictureAlignment::CENTER, 0);
+							Assert::IsTrue(screen.valid);
+							// Production rule (LibplaceboVideoRenderer.cpp:20120): FitPicture runs on NATIVE crop aspect BEFORE re-base.
+							const auto fit = AnamorphicPresentation::FitPicture(nativeAspect, lens, screen,
+								AlphaSourceCrop::VerticalPictureAlignment::CENTER);
+							Assert::IsTrue(fit.valid);
+							const double pw = fit.picture.right - fit.picture.left;
+							const double ph = fit.picture.bottom - fit.picture.top;
+							Assert::AreEqual(nativeAspect, (pw * lens) / ph, 1e-9,
+								L"presented physical DAR (with lens) must equal native crop aspect");
+
+							// Verify active-picture normalized span inside the REAL re-based texture matches native span
+							// (so libplacebo maps exact active picture onto fit.picture without stretching or bar leak):
+							const double rebTexW = static_cast<double>(drawnFrame.planes[0].texture->params.w);
+							const double rebTexH = static_cast<double>(drawnFrame.planes[0].texture->params.h);
+							const double rebSpanU = (drawnFrame.crop.x1 - drawnFrame.crop.x0) / rebTexW;
+							const double rebSpanV = (drawnFrame.crop.y1 - drawnFrame.crop.y0) / rebTexH;
+							const double natSpanU = (native.crop.x1 - native.crop.x0) / static_cast<double>(W);
+							const double natSpanV = (native.crop.y1 - native.crop.y0) / static_cast<double>(H);
+							Assert::AreEqual(natSpanU, rebSpanU, 1.0 / rebTexW + 1e-6);
+							Assert::AreEqual(natSpanV, rebSpanV, 1.0 / rebTexH + 1e-6);
+
+							// Negative control 1: re-fitting FitPicture on drawnFrame.crop AFTER an asymmetric re-base
+							// double-applies fx/fy and corrupts the target aspect!
+							const auto refit = AnamorphicPresentation::FitPicture(
+								static_cast<double>(pl_rect2df_aspect(&drawnFrame.crop)), lens, screen,
+								AlphaSourceCrop::VerticalPictureAlignment::CENTER);
+							const double refitAspect = (refit.picture.right - refit.picture.left) /
+								(refit.picture.bottom - refit.picture.top);
+							if (std::fabs(fx - fy) > 1e-12)
+								Assert::IsTrue(std::fabs(refitAspect - pw / ph) > 0.15,
+									L"negative control: FitPicture after asymmetric re-base must double-apply axis factor");
+							else
+								Assert::AreEqual(pw / ph, refitAspect, 1e-5);
+						}
+					}
+
+					// End-to-end rendered pixel proof + corrupt-crop negative control across all 4 aspect cases
+					// on asymmetric anamorphic re-base (0.75 x 1.0) with 4:3 anamorphic lens:
+					if (std::fabs(fx - 0.75) < 1e-9 && std::fabs(fy - 1.0) < 1e-9)
+					{
+						const double lens = 4.0 / 3.0;
+						const auto screen = AnamorphicPresentation::FitScreen(true, 2.39, lens, panel,
+							AlphaSourceCrop::VerticalPictureAlignment::CENTER, 0);
+						const auto fit = AnamorphicPresentation::FitPicture(nativeAspect, lens, screen,
+							AlphaSourceCrop::VerticalPictureAlignment::CENTER);
+
+						double markerAspect = 0.0, insideMin = 0.0;
+						measureMarkerAspect(drawnFrame, fit.picture, lens, markerAspect, insideMin);
+						Assert::AreEqual(1.0, markerAspect, 0.04,
+							L"1:1 native square marker must render as 1:1 physical square after 0.75x1.0 SourceRebase + 4:3 lens");
+						Assert::IsTrue(insideMin > 0.20,
+							L"re-based crop must exclude 0.02 letterbox/pillarbox bars from the rendered active picture");
+
+						// Mandatory negative control 2: corrupting re-based crop aspect (leaving x0..x1 unscaled by fx)
+						// visibly distorts the rendered marker's physical aspect (> 0.20 error)!
+						pl_frame corruptCrop = drawnFrame;
+						corruptCrop.crop = native.crop;   // bug: forgot to scale crop.x0/x1 by fx = 0.75
+						double corruptMarkerAspect = 0.0, corruptInsideMin = 0.0;
+						measureMarkerAspect(corruptCrop, fit.picture, lens, corruptMarkerAspect, corruptInsideMin);
+						Assert::IsTrue(std::fabs(corruptMarkerAspect - 1.0) > 0.20,
+							L"negative control: unscaled crop after asymmetric SourceRebase must distort rendered physical aspect");
+					}
+				}
+			}
 		}
 
 		TEST_METHOD(NlsDecisionUsesNativeGeometryAndThePhysicalTarget)

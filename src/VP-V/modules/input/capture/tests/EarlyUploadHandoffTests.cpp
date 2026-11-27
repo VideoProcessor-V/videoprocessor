@@ -53,56 +53,82 @@ namespace VideoProcessorTest
 		TEST_METHOD(TakeWhileUploadingBlocksUntilFinishWithTheSlot)
 		{
 			H h;
+			std::promise<void> parked;
+			h.SetOnWaitForTest([&] { parked.set_value(); });
 			Assert::IsTrue(h.BeginUpload());
 			auto slot = std::make_shared<int>(3);
-			std::promise<void> entered;
 			H::Outcome o{};
 			std::shared_ptr<void> got;
 			std::thread render([&]
 			{
-				entered.set_value();
 				got = h.Take(&o);
 			});
-			Assert::IsTrue(entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+			Assert::IsTrue(parked.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+				L"render thread must deterministically enter Take() wait before Finish(slot)");
 			h.Finish(slot);
 			render.join();
-			Assert::IsTrue(o == H::Outcome::WaitedThenEarly || o == H::Outcome::Early);   // the render may reach Take after Finish
+			Assert::IsTrue(o == H::Outcome::WaitedThenEarly, L"parked waiter must report exact WaitedThenEarly");
 			Assert::IsTrue(got == slot);
+			H::Outcome o2{};
+			Assert::IsTrue(h.Take(&o2) == slot && o2 == H::Outcome::Early,
+				L"negative control: subsequent non-blocked Take() reports Early, not WaitedThenEarly");
 		}
 
 		TEST_METHOD(TakeWhileUploadingBlocksUntilFinishWithNoSlot)
 		{
+			// TQ-IN-S2: Deterministically park Take() inside State::Uploading via SetOnWaitForTest before
+			// calling Finish(nullptr), proving the blocking wait path returns exact WaitedThenNone.
 			H h;
+			std::promise<void> parked;
+			h.SetOnWaitForTest([&] { parked.set_value(); });
 			Assert::IsTrue(h.BeginUpload());
-			std::promise<void> entered;
 			H::Outcome o{};
 			std::shared_ptr<void> got = std::make_shared<int>(1);
 			std::thread render([&]
 			{
-				entered.set_value();
 				got = h.Take(&o);
 			});
-			Assert::IsTrue(entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+			Assert::IsTrue(parked.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+				L"render thread must deterministically park in Take() before Finish(nullptr)");
 			h.Finish(nullptr);
 			render.join();
-			Assert::IsTrue(o == H::Outcome::WaitedThenNone || o == H::Outcome::NoSlot);
+			Assert::IsTrue(o == H::Outcome::WaitedThenNone, L"parked Take() must return exact WaitedThenNone");
 			Assert::IsTrue(got == nullptr);
 			Assert::IsTrue(h.Peek() == H::State::None);
+
+			// Mandatory non-blocked negative controls:
+			// 1. Subsequent Take() after State::None returns NoSlot immediately without waiting.
+			H::Outcome oAfter{};
+			Assert::IsTrue(h.Take(&oAfter) == nullptr);
+			Assert::IsTrue(oAfter == H::Outcome::NoSlot, L"negative control: post-Finish Take() must return NoSlot");
+			// 2. Fresh handoff where Finish(nullptr) completes BEFORE Take() never invokes wait hook and returns NoSlot.
+			H unblocked;
+			bool waitFired = false;
+			unblocked.SetOnWaitForTest([&] { waitFired = true; });
+			Assert::IsTrue(unblocked.BeginUpload());
+			unblocked.Finish(nullptr);
+			H::Outcome oUnblocked{};
+			Assert::IsTrue(unblocked.Take(&oUnblocked) == nullptr);
+			Assert::IsFalse(waitFired, L"negative control: non-blocked Take() must not enter wait path");
+			Assert::IsTrue(oUnblocked == H::Outcome::NoSlot, L"negative control: non-blocked path must return NoSlot, not WaitedThenNone");
 		}
 
 		TEST_METHOD(UploadScopeWithoutFinishReleasesAWaiterWithNone)
 		{
+			// TQ-IN-S2: Deterministically park Take() inside State::Uploading before UploadScope unwinds
+			// on an exception without Finish(), proving the waiter is released with exact WaitedThenNone.
 			H h;
+			std::promise<void> parked;
+			h.SetOnWaitForTest([&] { parked.set_value(); });
 			Assert::IsTrue(h.BeginUpload());
-			std::promise<void> entered;
 			H::Outcome o{};
 			std::shared_ptr<void> got = std::make_shared<int>(1);
 			std::thread render([&]
 			{
-				entered.set_value();
 				got = h.Take(&o);
 			});
-			Assert::IsTrue(entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+			Assert::IsTrue(parked.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+				L"render thread must deterministically park in Take() before UploadScope unwinds");
 			try
 			{
 				H::UploadScope scope(h);
@@ -112,8 +138,12 @@ namespace VideoProcessorTest
 			{
 			}
 			render.join();
+			Assert::IsTrue(o == H::Outcome::WaitedThenNone, L"exception-unwound UploadScope must release waiter with exact WaitedThenNone");
 			Assert::IsTrue(got == nullptr);
 			Assert::IsTrue(h.Peek() == H::State::None);
+			H::Outcome oAfter{};
+			Assert::IsTrue(h.Take(&oAfter) == nullptr && oAfter == H::Outcome::NoSlot,
+				L"negative control: subsequent non-blocked Take() returns NoSlot");
 		}
 
 		TEST_METHOD(FinishWhenNotUploadingDropsTheHandleOutsideTheLock)

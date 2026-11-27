@@ -524,11 +524,16 @@ namespace VideoProcessorTest
 		// a loss says it is not reproducible.
 		TEST_METHOD(LostAnalysesAreCountedAndTheRunIsMarkedNotReproducible)
 		{
+			// TQ-IN-S14: Deterministically hold the worker via SetWorkerPausedForTest(true) while submitting
+			// > kJobQueueCap frames so oldest jobs are guaranteed to drop on any CPU speed, then release the
+			// worker and unconditionally verify dropped > 0 && !Reproducible() (zero vacuous else escape).
 			Monitor m;
 			m.SetFrameBound(true, 0);
-			const uint64_t submitted = 12;
+			m.SetWorkerPausedForTest(true);
+			const uint64_t submitted = Monitor::kJobQueueCap * 3;   // 12 > kJobQueueCap (4) -> 8 deterministic drops
 			for (uint64_t seq = 1; seq <= submitted; ++seq)
 				m.SubmitJobForTest(NoiseTiles(seq), 8, SecondsOf(seq), kW, kH, 8, Monitor::kTile, kBlack, seq);
+			m.SetWorkerPausedForTest(false);
 			const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
 			while (!m.ReadyFor(1000) && std::chrono::steady_clock::now() < until)
 				std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -537,16 +542,32 @@ namespace VideoProcessorTest
 			Decide(m, 1000, SecondsOf(1000), false, &factor);   // releases everything held
 			const unsigned long long analysed = m.Read().frames;
 			const unsigned long long dropped = m.JobsDroppedCount();
+			Assert::IsTrue(dropped > 0, L"submitting > kJobQueueCap while worker is paused must drop oldest jobs");
+			Assert::AreEqual(static_cast<unsigned long long>(submitted - Monitor::kJobQueueCap), dropped,
+				L"exact overflow count above kJobQueueCap must be recorded in JobsDroppedCount()");
+			Assert::AreEqual(static_cast<unsigned long long>(Monitor::kJobQueueCap), analysed,
+				L"remaining kJobQueueCap queued jobs must be analysed after unpausing worker");
 			Assert::AreEqual(static_cast<unsigned long long>(submitted), analysed + dropped, L"nothing disappears unaccounted");
 			const std::string text = SourceResolutionMonitor::Describe(m.Read(), 1.0, true);
 			Assert::IsTrue(Contains(text, "copies skipped 0"), L"the skipped-copy counter is shown");
-			if (dropped > 0)
-			{
-				Assert::IsFalse(m.Reproducible());
-				Assert::IsTrue(Contains(text, "not reproducible"), L"a loss is announced");
-			}
-			else
-				Assert::IsTrue(m.Reproducible());
+			Assert::IsFalse(m.Reproducible(), L"a run with dropped jobs must unconditionally report !Reproducible()");
+			Assert::IsTrue(Contains(text, "not reproducible"), L"a loss is unconditionally announced");
+
+			// Mandatory non-overflow control: submitting <= kJobQueueCap frames while paused drops 0 and stays Reproducible().
+			Monitor withinCap;
+			withinCap.SetFrameBound(true, 0);
+			withinCap.SetWorkerPausedForTest(true);
+			for (uint64_t seq = 1; seq <= Monitor::kJobQueueCap; ++seq)
+				withinCap.SubmitJobForTest(NoiseTiles(seq), 8, SecondsOf(seq), kW, kH, 8, Monitor::kTile, kBlack, seq);
+			withinCap.SetWorkerPausedForTest(false);
+			const auto untilWithin = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+			while (!withinCap.ReadyFor(1000) && std::chrono::steady_clock::now() < untilWithin)
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			Assert::IsTrue(withinCap.ReadyFor(1000));
+			Decide(withinCap, 1000, SecondsOf(1000), false, &factor);
+			Assert::AreEqual(0ull, withinCap.JobsDroppedCount(), L"within-cap control must drop 0 jobs");
+			Assert::AreEqual(static_cast<unsigned long long>(Monitor::kJobQueueCap), withinCap.Read().frames);
+			Assert::IsTrue(withinCap.Reproducible(), L"within-cap control with 0 drops must stay Reproducible()");
 		}
 
 		// Audit 2 SHOULD: reproducibility is judged per frame-bound era.

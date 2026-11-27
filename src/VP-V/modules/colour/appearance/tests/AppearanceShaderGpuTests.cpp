@@ -1551,7 +1551,7 @@ if (g.y == 0 && g.x < ap_px_count) {
 				cs.body = coreGlslBody;
 				cs.descriptors = descs; cs.num_descriptors = 3;
 				cs.variables = vars.data(); cs.num_variables = static_cast<int>(vars.size());
-				cs.compute = true; cs.compute_group_size[0] = 64; cs.compute_group_size[1] = 1; cs.compute_group_size[2] = 1;
+				cs.compute = true; cs.compute_group_size[0] = 64; cs.compute_group_size[1] = 1;
 
 				pl_shader sh = pl_dispatch_begin(dispatch);
 				Assert::IsTrue(pl_shader_custom(sh, &cs));

@@ -917,7 +917,9 @@ namespace VideoProcessorTest
 			// - Left half (x in [0..15]): bright WTW highlight field (3.5f) surrounding isolated non-BTB pixels:
 			//     (4, 8): (0.75f, 0.75f, 0.75f) — above knee_start=0.5 so (1 - slope) > 0 while 8 surrounding taps at +-2 px
 			//             are 3.5f (L = 3.5^2.2 = 15.75 >> 0.75^2.2 = 0.531), creating strong negative detail d < 0!
-			//     (8, 8): (0.002f, 0.80f, 0.002f) — mixed dark R/B=0.002f with above-knee G=0.80f surrounded by 3.5f!
+			//     (8, 8): (0.002f, 0.80f, 0.002f) — mixed dark R/B=0.002f with above-knee G=0.80f surrounded by 3.5f
+			//             (W4-6.7 hue-preserving luminance gain clamps all channels proportionally to 0.0f without BTB)!
+			//     (10, 8): (0.002f, 0.002f, 0.002f) — below-knee dark pixel surrounded by 3.5f (preserved > 0.0f)!
 			//     (12, 8): (0.0f, 0.0f, 0.0f) — exact reference black adjacent to 3.5f WTW highlight!
 			// - Right half (x in [16..31]): uniform genuine BTB footroom patch (-0.04f, ~10-bit code 29) that MUST stay < 0.0f.
 			const int width = 32, height = 32;
@@ -951,6 +953,7 @@ namespace VideoProcessorTest
 			};
 			setPixel(4, 8, 0.75f, 0.75f, 0.75f);
 			setPixel(8, 8, 0.002f, 0.80f, 0.002f);
+			setPixel(10, 8, 0.002f, 0.002f, 0.002f);
 			setPixel(12, 8, 0.0f, 0.0f, 0.0f);
 
 			SetToneShape(current.hook, /*headroom=*/0.0, /*kneeStart=*/0.5, /*strength=*/1.0, /*eotf=*/2.2, /*recovery=*/2.0);
@@ -989,7 +992,9 @@ namespace VideoProcessorTest
 			}
 			Assert::AreEqual(0.0f, chAt(outCur, 4, 8, 0), 1e-4f, L"(4,8) clamped cleanly at 0.0 reference black");
 			Assert::AreEqual(0.0f, chAt(outCur, 8, 8, 1), 1e-4f, L"(8,8).g clamped cleanly at 0.0 reference black");
-			Assert::IsTrue(chAt(outCur, 8, 8, 0) > 0.0f && chAt(outCur, 8, 8, 0) < 0.01f, L"(8,8).r below-knee dark channel preserved");
+			Assert::AreEqual(0.0f, chAt(outCur, 8, 8, 0), 1e-4f, L"(8,8).r scaled proportionally to 0.0 (hue-preserving zero clamp, no BTB)");
+			Assert::IsTrue(chAt(outCur, 10, 8, 0) > 0.0f && chAt(outCur, 10, 8, 0) < 0.01f, L"(10,8).r below-knee dark pixel preserved");
+			Assert::AreEqual(0.002f, chAt(outCur, 10, 8, 0), 2e-4f, L"(10,8).r exact below-knee level preserved");
 			Assert::AreEqual(0.0f, chAt(outCur, 12, 8, 0), 1e-5f, L"(12,8) exact black preserved");
 
 			// 3. Genuine BTB footroom patch (-0.04f at centre of right half (24, 16)) still passes through negative untouched!
@@ -1034,6 +1039,10 @@ namespace VideoProcessorTest
 				const size_t fnStart = rawSrc.find("vec3 to_linear");
 				Assert::IsTrue(fnStart != std::string::npos);
 				const std::string header =
+					"#define p10g_use_tex 0.0\n"
+					"#define p10g_scale 1.0\n"
+					"#define P10G_TEX ts_src\n"
+					"#define HOOKED_pos ((vec2(gl_GlobalInvocationID.xy) + vec2(0.5)) / vec2(imageSize(ts_dst)))\n"
 					"#define HOOKED_texOff(off) texelFetch(ts_src, clamp(ivec2(gl_GlobalInvocationID.xy) + ivec2(round(vec2(off))), ivec2(0), imageSize(ts_dst) - ivec2(1)), 0)\n" +
 					rawSrc.substr(fnStart);
 				const char* const body = R"GLSL(
@@ -1070,7 +1079,7 @@ if (g.x < sz.x && g.y < sz.y) {
 				cs.body = body;
 				cs.descriptors = descs; cs.num_descriptors = 2;
 				cs.variables = vars; cs.num_variables = hasGrainGate ? 6 : 5;
-				cs.compute = true; cs.compute_group_size[0] = 16; cs.compute_group_size[1] = 16; cs.compute_group_size[2] = 1;
+				cs.compute = true; cs.compute_group_size[0] = 16; cs.compute_group_size[1] = 16;
 
 				pl_shader sh = pl_dispatch_begin(dispatch);
 				Assert::IsTrue(pl_shader_custom(sh, &cs));

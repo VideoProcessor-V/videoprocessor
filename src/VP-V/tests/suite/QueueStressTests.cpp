@@ -412,7 +412,14 @@ namespace QueueStressTest
 			const Result r = Run(s);
 			std::string text;
 			for (const Failure& f : r.failures) text += f.invariant + " @" + Fmt("%.3f", f.t) + ": " + f.detail + "; ";
-			Assert::IsFalse(r.Failed("FILMCLOCK_BACKWARDS"), W(text).c_str());
+			Assert::IsTrue(r.failures.empty(), W("Q1 stale-burst scenario invariant failure: " + text).c_str());
+			Assert::IsTrue(r.stats.signalFrames > 0 && r.stats.kept > 0 && r.stats.dequeued > 0 && r.stats.locks > 0,
+				L"Q1 stale-burst scenario liveness: frames must be delivered, kept, locked and dequeued");
+			// Mandatory same-input negative control: pre-Q1 arrival/clock law trips FILMCLOCK_BACKWARDS on the exact same scenario.
+			RunOptions legacy;
+			legacy.legacyQ1 = true;
+			Assert::IsTrue(Run(s, legacy).Failed("FILMCLOCK_BACKWARDS"),
+				L"negative control: legacyQ1=true must trip FILMCLOCK_BACKWARDS on the exact same stale-burst scenario");
 		}
 
 		// Q1 on Pulldown::FilmClock alone: frames 0..199 of 24p film; frames 100..104 arrive

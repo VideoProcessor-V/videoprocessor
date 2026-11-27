@@ -164,11 +164,11 @@ namespace VideoProcessorTest
 
 		struct Setup
 		{
-			Registry reg = VpLaneProducts::TapFormProducts(SkeletonProducts());
+			Registry reg;
 			Graph graph;
 			TierPlan plan;
 			Dims dims;
-			explicit Setup(Dims d) : dims(d)
+			explicit Setup(Dims d, bool compact = false) : reg(VpLaneProducts::TapFormProducts(SkeletonProducts(compact))), dims(d)
 			{
 				ConsumerDecl c;
 				c.id = 1;
@@ -715,7 +715,7 @@ namespace VideoProcessorTest
 				SkeletonGpuDispatcher disp(gpu, true);
 				VpLaneProducts::GrainSplitKernel* grainKernel = new VpLaneProducts::GrainSplitKernel(storage);
 				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(grainKernel));
-				Setup s(d);
+				Setup s(d, storage == GrainSplit::Storage::Compact);
 				Assert::IsTrue(disp.Configure(s.graph, s.reg, s.plan, d), L"configure GrainSplitKernel on dispatcher");
 				const Node& p10Node = s.P10();
 

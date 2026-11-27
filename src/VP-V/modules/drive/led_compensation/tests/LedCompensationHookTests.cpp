@@ -2656,6 +2656,8 @@ namespace VideoProcessorTest
 			cfg.ledCeiling = 255;
 			cfg.rateUp = 80.0;
 			cfg.rateDown = 80.0;
+			cfg.rateGainUp = 0.0;
+			cfg.rateGainDown = 0.0;
 			cfg.deadband = 0.0;
 			cfg.cutJump = true;
 			LedDrive::ParseCurve("0:64, 20:64, 50:140, 80:220, 120:255, 255:255", cfg.curve);

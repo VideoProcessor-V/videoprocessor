@@ -381,9 +381,9 @@ namespace Tests
 		{
 			// Behavioral verification of saturation & gamma-boost replacement and per-frame give-back
 			// (replaces fragile source-file substring grepping of CoreSegments.inl / VpvRendererSettings.cpp):
-			Assert::AreEqual(1.0, LedDrive::BoostExponentUnderAppearance(0.15, 2.4, true), 0.0,
+			Assert::AreEqual(1.0, LedDrive::BoostExponentUnderAppearance(2.6, 2.4, true), 0.0,
 				L"active appearance replaces gamma boost with neutral exponent 1.0");
-			Assert::IsTrue(LedDrive::BoostExponentUnderAppearance(0.15, 2.4, false) < 1.0,
+			Assert::IsTrue(LedDrive::BoostExponentUnderAppearance(2.6, 2.4, false) < 1.0,
 				L"negative control: inactive appearance preserves configured gamma boost < 1.0");
 
 #if defined(_WIN64)

@@ -158,6 +158,15 @@ namespace GrainLevelShiftBenchNs
 					bool same = true;
 					for (size_t i = 0; i < wp[0].v.size(); ++i) if (wp[0].v[i] != wp[1].v[i]) same = false;
 					Require(same, "a constant motion warps identically with 16x16 and 8x8 blocks");
+					Require(std::fabs(err[1] - err[0]) < 1e-12, "translation warp MSE is identical between 8x8 and 16x16");
+				}
+				else
+				{
+					// TQ-SR-E3: On smooth non-uniform affine motion v(x) = A x + t, piecewise-constant block-centre
+					// displacement variance over a B x B discrete block is (B^2 - 1) / 12, so halving B from 16 to 8
+					// scales mean-square warp error by (8^2 - 1) / (16^2 - 1) = 63 / 255 ~= 0.247 <= 0.5.
+					Require(err[1] < err[0], std::string(m.name) + ": 8x8 sub-block warp error must be strictly lower than 16x16");
+					Require(err[1] <= 0.5 * err[0], std::string(m.name) + ": 8x8 sub-block warp MSE must beat 16x16 by >= 2x (derived B^2 variance ratio)");
 				}
 			}
 		}

@@ -1342,10 +1342,13 @@ namespace VideoProcessorTest
 
 			pl_tex PatternProbe()
 			{
+				// Corner-passband frequency omega = 1.90 on 1.5x downscale (384x240 -> 256x160):
+				// 1.5 * 1.90 = 0.907 * pi < pi (inside separable Mitchell + SSimDownscaler passband),
+				// 1.5 * sqrt(2) * 1.90 = 1.283 * pi > 1.22 * pi (past EwaLanczosSharp first Jinc zero).
 				std::vector<double> codes(static_cast<size_t>(kSw) * kSh, 128.0);
 				for (int y = 0; y < kSh; ++y)
 					for (int x = 0; x < kSw; ++x)
-						codes[static_cast<size_t>(y) * kSw + x] = 128.0 + 18.0 * std::sin(2.0943951 * x) * std::cos(2.0943951 * y);
+						codes[static_cast<size_t>(y) * kSw + x] = 128.0 + 45.0 * std::sin(1.90 * x) * std::cos(1.90 * y);
 				return Grey(codes);
 			}
 
@@ -1375,7 +1378,7 @@ namespace VideoProcessorTest
 			static AdaptiveDownscale::Settings Ramp()
 			{
 				AdaptiveDownscale::Settings st;
-				st.edgeLo = 250.0f; st.edgeHi = 255.0f;   // e == 0 everywhere so w = g
+				st.edgeLo = 1000.0f; st.edgeHi = 1001.0f;   // e == 0 everywhere so w = g
 				st.shadowBias = 0.0f;
 				st.grainLo = 2.0f; st.grainHi = 16.0f; st.grainFloor = 0.4f;
 				st.grainSmoothMs = 1.0f;
@@ -1437,7 +1440,20 @@ namespace VideoProcessorTest
 				const AdaptiveDownscale::GrainLevelSource* gls, int x0 = 16, int y0 = 16, int x1 = kDw - 16, int y1 = kDh - 16)
 			{
 				uint64_t seqRef = 0;
-				const std::vector<float> ssimPx = RenderPixels(nullptr, seqRef, probe, st, gammaLight, nullptr);
+				const std::vector<float> rawSsimPx = RenderPixels(nullptr, seqRef, probe, st, gammaLight, nullptr);
+				AdaptiveDownscale::Module sMod;
+				AdaptiveDownscale::Settings sSt = st;
+				sSt.wBase = 1.0f;
+				sSt.grainFloor = 1.0f;
+				const std::vector<float> ssimPx = RenderPixels(&sMod, seqRef, probe, sSt, gammaLight, nullptr);
+				sMod.Release();
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+					{
+						const size_t idx = (static_cast<size_t>(y) * kDw + x) * 4u + 1u;
+						Assert::IsTrue(std::fabs(ssimPx[idx] - rawSsimPx[idx]) < 2e-3f,
+							L"w=1 POST_KERNEL SSIM reference agrees with standalone SSimDownscaler within float16 FBO precision");
+					}
 				AdaptiveDownscale::Module fMod;
 				AdaptiveDownscale::Settings fSt = st;
 				fSt.wBase = 0.0f;
@@ -1697,10 +1713,10 @@ namespace VideoProcessorTest
 
 			const Outcome missing = run(missingAcq, true);
 			Assert::IsTrue(missing.ran && missing.grainLines.size() == 1);
-			Assert::AreEqual(std::string("Adaptive downscale grain: no grain level (alias-safe weight; kP10gGrainLevel no_owner_fill)"),
+			Assert::AreEqual(std::string("Adaptive downscale grain: no grain level (alias-safe weight; kP10gGrainLevel no owner fill)"),
 				missing.grainLines[0]);
 			Assert::IsTrue(missing.outScaling.engaged && missing.outScaling.id == "output scaling");
-			Assert::AreEqual(std::string("adaptive downscale: no grain level, alias-safe grain weight (kP10gGrainLevel no_owner_fill)"),
+			Assert::AreEqual(std::string("adaptive downscale: no grain level, alias-safe grain weight (kP10gGrainLevel no owner fill)"),
 				missing.outScaling.reason);
 
 			const Outcome nullTex = run(nullTexAcq, true);
@@ -3141,6 +3157,16 @@ namespace VideoProcessorTest
 				return std::find(lines.begin(), lines.end(), target) != lines.end();
 			};
 
+			const float zeroGrain[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			pl_tex_params gtp{};
+			gtp.w = 1;
+			gtp.h = 1;
+			gtp.format = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			gtp.sampleable = true;
+			gtp.initial_data = zeroGrain;
+			pl_tex dummyGrainTex = pl_tex_create(gpu, &gtp);
+			Assert::IsNotNull(dummyGrainTex, L"dummy kP10gGrainLevel texture creation failed");
+
 			AdaptiveDownscale::Module module;
 			// Known cut source so CutAvailable() is true and never shadows HalfFloatPictureFallback() in Fallback().
 			module.SetCutSource([](uint64_t, uint64_t)
@@ -3159,6 +3185,18 @@ namespace VideoProcessorTest
 			host.ssimInChain = []() { return true; };
 			host.motion = []() { return AdaptiveDownscaleStage::MotionSource(); };
 			host.publishStatus = []() {};
+			host.acquire = [dummyGrainTex](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
+			{
+				VpSkeleton::AcquireResult r;
+				if (id == VpSkeleton::kP10gGrainLevel)
+				{
+					r.status = VpSkeleton::AcquireStatus::Reused;
+					r.gpu.resource = const_cast<void*>(static_cast<const void*>(dummyGrainTex));
+					r.gpu.width = 1;
+					r.gpu.height = 1;
+				}
+				return r;
+			};
 
 			double weight = 1.0;
 			bool grainWanted = false, noSsim = false;
@@ -3291,6 +3329,7 @@ namespace VideoProcessorTest
 				L"negative control (32-bit float available): Fallback() must not be engaged");
 
 			module.Release();
+			pl_tex_destroy(gpu, &dummyGrainTex);
 			pl_tex_destroy(gpu, &srcTex);
 			pl_mpv_user_shader_destroy(&ssim);
 			fixture.CaptureLog(nullptr);
@@ -3868,13 +3907,17 @@ if (q.x < size.x && q.y < size.y) {
     ivec2 lim = textureSize(grain_blocks, 0) - ivec2(1);
     ivec2 i0 = ivec2(floor(b));
     vec2 bf = b - vec2(i0);
-    float g00 = texelFetch(grain_blocks, clamp(i0, ivec2(0), lim), 0).x;
-    float g10 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 0), ivec2(0), lim), 0).x;
-    float g01 = texelFetch(grain_blocks, clamp(i0 + ivec2(0, 1), ivec2(0), lim), 0).x;
-    float g11 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 1), ivec2(0), lim), 0).x;
-    float nb = mix(mix(g00, g10, bf.x), mix(g01, g11, bf.x), bf.y);
-    float energy = sqrt(max(nb, 0.0)) * gl_energy_scale;
-    float g = mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, energy));
+    float nb00 = texelFetch(grain_blocks, clamp(i0, ivec2(0), lim), 0).x;
+    float nb10 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 0), ivec2(0), lim), 0).x;
+    float nb01 = texelFetch(grain_blocks, clamp(i0 + ivec2(0, 1), ivec2(0), lim), 0).x;
+    float nb11 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 1), ivec2(0), lim), 0).x;
+    float g00 = (((floatBitsToUint(nb00) & 0x7F800000u) != 0x7F800000u) && nb00 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb00, 0.0)) * gl_energy_scale)) : grain_floor;
+    float g10 = (((floatBitsToUint(nb10) & 0x7F800000u) != 0x7F800000u) && nb10 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb10, 0.0)) * gl_energy_scale)) : grain_floor;
+    float g01 = (((floatBitsToUint(nb01) & 0x7F800000u) != 0x7F800000u) && nb01 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb01, 0.0)) * gl_energy_scale)) : grain_floor;
+    float g11 = (((floatBitsToUint(nb11) & 0x7F800000u) != 0x7F800000u) && nb11 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb11, 0.0)) * gl_energy_scale)) : grain_floor;
+    float gx0 = g00 + bf.x * (g10 - g00);
+    float gx1 = g01 + bf.x * (g11 - g01);
+    float g = gx0 + bf.y * (gx1 - gx0);
     float w = clamp(w_base * (1.0 - e) * g, 0.0, 1.0);
     const vec3 k = REF_KW;
     vec4 o;
@@ -4994,7 +5037,8 @@ if (q.x < size.x && q.y < size.y) {
 			for (int y = 0; y < sh; ++y)
 				for (int x = 0; x < sw; ++x)
 				{
-					const float v = 0.5f + 0.08f * std::sin(2.0943951f * static_cast<float>(x)) * std::cos(2.0943951f * static_cast<float>(y));
+					// Corner-passband omega = 1.425 on 2.0x downscale: 2.0 * 1.425 = 0.907 * pi < pi, radial 1.283 * pi > 1.22 * pi.
+					const float v = 0.5f + 0.15f * std::sin(1.425f * static_cast<float>(x)) * std::cos(1.425f * static_cast<float>(y));
 					float* p = &srcPx[(static_cast<size_t>(y) * sw + x) * 4u];
 					p[0] = p[1] = p[2] = v;
 					p[3] = 1.0f;
@@ -5018,7 +5062,7 @@ if (q.x < size.x && q.y < size.y) {
 
 			AdaptiveDownscale::Settings st;
 			st.wBase = 1.0f;
-			st.edgeLo = 250.0f; st.edgeHi = 255.0f;   // e == 0 everywhere
+			st.edgeLo = 1000.0f; st.edgeHi = 1001.0f;   // e == 0 everywhere
 			st.grainLo = 2.0f; st.grainHi = 8.0f;
 			st.grainFloor = 0.20f;
 			st.grainMap = false;
@@ -5043,6 +5087,13 @@ if (q.x < size.x && q.y < size.y) {
 				std::vector<const pl_hook*> hooks;
 				if (useFaithful)
 				{
+					fMod->SetSourceDownscales(true);
+					fMod->SetCutSource([](uint64_t, uint64_t) {
+						AdaptiveDownscale::CutVerdict v;
+						v.state = AdaptiveDownscale::CutVerdict::State::Known;
+						v.cut = false;
+						return v;
+					});
 					fMod->SetFrame(fst, 1u, 1.0f / 24.0f);
 					hooks.push_back(fMod->Measure());
 				}

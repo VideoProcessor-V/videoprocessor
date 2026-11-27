@@ -28,6 +28,11 @@ class Model(unittest.TestCase):
             np.testing.assert_allclose(m.process(f), plain, atol=1e-9)
 
     def test_restores_but_never_boosts_above_source(self):
+        # TQ-RG-EP1: ContrastRecovery sets g_full = clip(1 / slope_TM(low), 1, gmax), so local perceptual
+        # contrast is restored above the plain compressed curve without boosting above source PQ contrast
+        # (measured sd(out)/sd(src) = 0.4718 for mode A, 0.4318 for mode B at level=0.75, and <= 0.9707
+        # even near the spline pivot at level=0.30; 1.005 accounts strictly for finite-grid/transfer rounding).
+        sd = lambda a: float(np.std(a[20:-20, 20:-20]))
         f = textured(level=0.75, amp=0.03)
         plain = tr.sdr_to_perceptual_codes(tr.ToneMapper("global", 1000.0, 720).process(f))
         src = f
@@ -35,9 +40,21 @@ class Model(unittest.TestCase):
             m = cw.ContrastRecovery(mode, 1000.0, 720, params=cw.CRParams(s_max=1.0, use_band=False, use_halo=False,
                                                                        use_light=False, rate_limit=1.0, ema=1.0))
             out = tr.sdr_to_perceptual_codes(m.process(f))
-            sd = lambda a: float(np.std(a[20:-20, 20:-20]))
             self.assertGreater(sd(out), sd(plain) * 1.05, mode)       # recovered
-            self.assertLessEqual(sd(out), sd(src) * 1.10, mode)       # not above the source
+            self.assertLessEqual(sd(out), sd(src) * 1.005, mode)      # never boosts above source (<= 0.5% grid rounding)
+            # Near-pivot check (level=0.30, where spline slope peaks near ~0.95): still <= 1.005x source.
+            f_piv = textured(level=0.30, amp=0.03)
+            m_piv = cw.ContrastRecovery(mode, 1000.0, 720, params=cw.CRParams(s_max=1.0, use_band=False, use_halo=False,
+                                                                           use_light=False, rate_limit=1.0, ema=1.0))
+            out_piv = tr.sdr_to_perceptual_codes(m_piv.process(f_piv))
+            self.assertLessEqual(sd(out_piv), sd(f_piv) * 1.005, mode)
+            # Mandatory same-input negative control: over-boosting beyond unit inverse-slope (s_max=6.0, d_cap=1.0)
+            # genuinely exceeds sd(src) * 1.005 on the exact same input f (~1.996x in mode A, ~1.517x in mode B).
+            over = cw.ContrastRecovery(mode, 1000.0, 720, params=cw.CRParams(s_max=6.0, d_cap=1.0, use_band=False,
+                                                                          use_halo=False, use_light=False,
+                                                                          rate_limit=10.0, ema=1.0))
+            out_over = tr.sdr_to_perceptual_codes(over.process(f))
+            self.assertGreater(sd(out_over), sd(src) * 1.005, mode)
 
     def test_light_gate_zero_in_deep_shadow(self):
         f = textured(level=0.02, amp=0.01)          # PQ 0.02 -> far below the 0.3 nit floor after tone mapping
