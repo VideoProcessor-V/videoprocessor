@@ -527,7 +527,9 @@ namespace Vpv
 			std::atomic<bool> resetSparePending{ false };   // W23-SK-H4: deferred render-thread spare/budgetFeed reset on queue/resync discontinuities
 			VpSkeleton::OverloadArbiter overload;   // W4-1 / G3: THE ONE overload arbiter for this renderer (render thread)
 			uint8_t tdFullTier = 0;                 // W4-1 / G3: TD full tier (0 until post-core TD registers)
+			uint64_t lastOverloadSeq = 0;           // W4-T1-FIX (B-1): deduplicate arbiter Step per distinct source frame even when SpareHost has 0 works
 			VpSkeleton::OverloadStep shownOverloadStep = VpSkeleton::OverloadStep::None;
+			std::string shownOverloadFillLine;      // W4-T1-FIX (L-2): refresh immediately if FillOff names change while step stays FillOff
 			std::string lastOverloadFillNotice;     // one-time FillOff notice captured from TakeFillNotice
 			uint64_t shownQueueKey = ~uint64_t(0);   // the queue-in-use / starve state the cached status text was built for
 
@@ -2154,7 +2156,9 @@ namespace Vpv
 			// W4-1 / G3: clear overload arbiter state on teardown / switch to Original.
 			st->overload.Reset();
 			st->tdFullTier = 0;
+			st->lastOverloadSeq = 0;
 			st->shownOverloadStep = VpSkeleton::OverloadStep::None;
+			st->shownOverloadFillLine.clear();
 			st->lastOverloadFillNotice.clear();
 			StopBundle(*st);
 			ReleaseDispatcher(*st, gpuAlive);   // 70b G5: the GPU textures go with the lane (GpuReleased / switched off)
@@ -3836,6 +3840,7 @@ namespace Vpv
 				st->spare.SetBudget(0.0, 0.0);
 				st->budgetFeed.ResetSource(p.presenter);
 				st->overload.Reset();
+				st->lastOverloadSeq = 0;
 				st->lastOverloadFillNotice.clear();
 				if (p.presenter != nullptr)
 					p.presenter->SyncOverloadState(false, true);
@@ -3847,16 +3852,22 @@ namespace Vpv
 			if (p.presenter != nullptr && p.presenter->originalPathway)
 			{
 				st->overload.Reset();
+				st->lastOverloadSeq = 0;
 				st->lastOverloadFillNotice.clear();
 				p.presenter->SyncOverloadState(false, true);
-				if (st->overload.State().step != st->shownOverloadStep)
+				if (st->overload.State().step != st->shownOverloadStep || st->overload.FillLine() != st->shownOverloadFillLine)
 					Refresh(*st);
 				return;
 			}
 			if (r.coreDeferred > 0)
 				st->overload.NoteCoreDeferred(r.coreDeferred);
-			if (!p.cadenceRepeat && r.outcome != VpSkeleton::SpareOutcome::AlreadyRan && r.outcome != VpSkeleton::SpareOutcome::Off)
+			const uint64_t oseq = static_cast<uint64_t>(c.seq);
+			// W4-T1-FIX (B-1): SpareHost::Fire returns SpareOutcome::Off whenever WorkCount()==0 (current production state),
+			// so never gate OverloadArbiter on r.outcome != Off; deduplicate per distinct presented source frame via lastOverloadSeq.
+			if (!p.cadenceRepeat && p.kind != RE::AfterPresentKind::Plain && oseq != st->lastOverloadSeq &&
+				r.outcome != VpSkeleton::SpareOutcome::AlreadyRan)
 			{
+				st->lastOverloadSeq = oseq;
 				const double nowMs = (p.now > 0.0 && std::isfinite(p.now))
 					? (p.now * 1000.0)
 					: (static_cast<double>(nowUs_()) / 1000.0);
@@ -3868,7 +3879,7 @@ namespace Vpv
 				if (p.presenter != nullptr)
 					p.presenter->SyncOverloadState(true, VpSkeleton::ExtrasAllowed(ov));
 			}
-			if (st->overload.State().step != st->shownOverloadStep)
+			if (st->overload.State().step != st->shownOverloadStep || st->overload.FillLine() != st->shownOverloadFillLine)
 				Refresh(*st);
 		}
 
@@ -4012,6 +4023,7 @@ namespace Vpv
 					st.spare.Reset();
 					st.spare.SetBudget(0.0, 0.0);
 					st.budgetFeed.ResetSource();
+					st.lastOverloadSeq = 0;
 				}
 				b = std::make_shared<Bundle>(dims, seq, nowUs_, wiring, hostMemo, std::move(leaseOf),
 					qualityP15_.load(std::memory_order_acquire), qualityP15c_.load(std::memory_order_acquire),
@@ -4439,11 +4451,12 @@ namespace Vpv
 			const uint64_t provisionalCutWithdrawn = st.sceneProvisionalCutWithdrawn.load(std::memory_order_relaxed);
 			const bool liveDriven = st.entranceLiveDriven.load(std::memory_order_acquire);
 			const VpSkeleton::OverloadStep overloadStep = st.overload.State().step;
+			const bool overloadFillMoved = st.overload.FillLine() != st.shownOverloadFillLine;
 			const bool due = st.frames <= kEarlyRefreshFrames || st.frames % kRefreshEvery == 1 || st.waiting != st.shownWaiting ||
 				hasBundle != st.shownBundle || queueWired != st.shownQueueWired || queueKey != st.shownQueueKey || vetoCode != st.shownVetoOff ||
 				noGrid != st.shownNoGrid || sceneRunMisses != st.shownSceneRunMisses ||
 				provisionalCutWithdrawn != st.shownProvisionalCutWithdrawn || liveDriven != st.shownEntranceLiveDriven ||
-				overloadStep != st.shownOverloadStep;
+				overloadStep != st.shownOverloadStep || overloadFillMoved;
 			if (!due)
 				return;
 			st.shownVetoOff = vetoCode;
@@ -4453,6 +4466,7 @@ namespace Vpv
 			st.shownProvisionalCutWithdrawn = provisionalCutWithdrawn;
 			st.shownEntranceLiveDriven = liveDriven;
 			st.shownOverloadStep = overloadStep;
+			st.shownOverloadFillLine = st.overload.FillLine();
 			st.shownQueueKey = queueKey;
 			st.shownQueueWired = queueWired;
 			st.shownWaiting = st.waiting;

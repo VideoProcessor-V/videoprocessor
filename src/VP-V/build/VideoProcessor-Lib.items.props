@@ -149,6 +149,12 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\core\RunningPathway.cpp" />
+    <ClCompile Include="..\VP-V\core\FallbackStatus.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\presentation\RenderAheadPolicy.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\core\ProductSlots.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

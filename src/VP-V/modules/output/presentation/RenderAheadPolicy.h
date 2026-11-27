@@ -780,46 +780,12 @@ namespace RenderAhead
 	public:
 		static constexpr double kWindowSeconds = 5.0;
 		static constexpr size_t kCapacity = 2048;
-		void Reset() { samples.clear(); p95Valid = false; p95Cached = 0.0; }
-		void Add(double now, double ms)
-		{
-			if (!(ms >= 0.0) || !std::isfinite(ms))
-				return;
-			samples.push_back(std::make_pair(now, ms));
-			Trim(now);
-			while (samples.size() > kCapacity)
-				samples.pop_front();
-			p95Valid = false;
-		}
-		void Trim(double now)
-		{
-			bool popped = false;
-			while (!samples.empty() && samples.front().first < now - kWindowSeconds)
-			{
-				samples.pop_front();
-				popped = true;
-			}
-			if (popped)
-				p95Valid = false;
-		}
+		void Reset();
+		void Add(double now, double ms);
+		void Trim(double now);
 		size_t Count() const { return samples.size(); }
 		size_t QuantileEvaluations() const { return quantileEvaluations; }
-		double P95() const
-		{
-			if (samples.empty())
-				return 0.0;
-			if (p95Valid)
-				return p95Cached;
-			std::vector<double> values;
-			values.reserve(samples.size());
-			for (const auto& s : samples)
-				values.push_back(s.second);
-			// core/RobustStats.h (ND06): the nearest-rank percentile, sorted[ceil(0.95 n) - 1].
-			p95Cached = RobustStats::Quantile(std::move(values), 0.95, RobustStats::RankRule::NearestRank);
-			p95Valid = true;
-			++quantileEvaluations;
-			return p95Cached;
-		}
+		double P95() const;
 
 	private:
 		std::deque<std::pair<double, double>> samples;
@@ -1065,19 +1031,7 @@ namespace RenderAhead
 		}
 
 		// AG-code / GEM-182 (IC-2 R7, OD 11-21 Q11): sync level from the ONE OverloadArbiter without running a second budget timer.
-		GateChange SyncFromArbiter(int targetLevel, int maxExtras, const char* why)
-		{
-			GateChange change;
-			const int clamped = std::max(0, std::min(targetLevel, HoldLevel(maxExtras)));
-			change.from = level;
-			level = clamped;
-			overSince = -1.0;
-			underSince = -1.0;
-			change.to = level;
-			change.changed = change.to != change.from;
-			change.why = change.changed && why ? why : "";
-			return change;
-		}
+		GateChange SyncFromArbiter(int targetLevel, int maxExtras, const char* why);
 
 	private:
 		int level = 0;
@@ -1245,21 +1199,7 @@ namespace RenderAhead
 		// UpdatePipelineSlots); ENTERING Original breaks the chain and resets the gate once, ungated, so no plan,
 		// credit or ladder level outlives the switch. Render thread, as the reports. Returns true when entered.
 		bool originalPathway = false;
-		bool SetOriginalPathway(bool on, double now)
-		{
-			const bool entering = on && !originalPathway;
-			originalPathway = false;   // the hand-over runs ungated
-			if (entering)
-			{
-				Break(now);
-				ResetGate();
-				overloadArbiterConnected = false;
-				overloadExtrasAllowed = true;
-				extrasConfiguredForArbiter = false;
-			}
-			originalPathway = on;
-			return entering;
-		}
+		bool SetOriginalPathway(bool on, double now);
 		// r6 fix 4 (P6 rest S1): render-ahead only inside the fixed delay budget
 		// (FitDelayBudget); vetoed, the plain per-refresh path runs as with render_ahead off.
 		bool budgetVeto = false;
@@ -1282,11 +1222,7 @@ namespace RenderAhead
 		bool overloadArbiterConnected = false;
 		bool overloadExtrasAllowed = true;          // VpSkeleton::ExtrasAllowed(arbiter.State())
 		bool extrasConfiguredForArbiter = false;    // source cadence wants extras (frame.maxExtras > 0); prevents ExtrasStepDown oscillation
-		void SyncOverloadState(bool connected, bool extrasAllowed)
-		{
-			overloadArbiterConnected = connected;
-			overloadExtrasAllowed = !connected || extrasAllowed;
-		}
+		void SyncOverloadState(bool connected, bool extrasAllowed);
 		// The vector mode each extra's GPU timer ran with (timer serial -> de-judder vectors).
 		std::deque<std::pair<unsigned long long, bool>> extraTimerModes;
 
@@ -1350,65 +1286,11 @@ namespace RenderAhead
 
 		// The gate per source period (dejudder_gate period): p95 costs over 5 s, the
 		// average and single-frame budgets, the ladder one step at a time.
+		PresenterGateResult UpdateGateActive(double now, const PresenterGateFrame& frame);
 		PresenterGateResult UpdateGate(double now, const PresenterGateFrame& frame)   // VPV-GATED
 		{
 			if (originalPathway) return PresenterGateResult();   // not evaluated, level 0
-			extrasConfiguredForArbiter = frame.maxExtras > 0;
-			newFrameCost.Trim(now);
-			extraCostOwn.Trim(now);
-			extraCostExternal.Trim(now);
-			estimateCost.Trim(now);
-			PresenterGateResult result;
-			GateInput& g = result.input;
-			g.sourcePeriod = frame.sourcePeriod;
-			g.displayPeriod = frame.displayPeriod;
-			g.utilisation = frame.utilisation;
-			// The frame latency the VP-owned chain was made with (bug hunt 05 M6: today's 2
-			// without extras or in low latency).
-			g.queueDepth = frame.vpOwnedChain ? static_cast<int>(chainDepth.latency) : 2;
-			g.l1Available = frame.l1Available;
-			g.costs.newFrameMs = newFrameCost.P95();
-			g.costs.estimateMs = estimateCost.Current();
-			g.costs.spareSlotMs = spareSlotMs.load(std::memory_order_acquire);
-			// X per vector mode, each level priced with its own (M7). A degraded level renders
-			// fewer extras (none at hold), so their windows empty: the last p95 measured
-			// stands for them (KnownCost, 30 s), and with none known the ladder probes one
-			// step up with the extra's cost unknown.
-			const double saving = frame.ditherMsOwn > 0.0 && frame.ditherMsExternal > 0.0 ?
-				frame.ditherMsOwn - frame.ditherMsExternal : 0.0;
-			const GateCosts extra = ExtraCosts(extraCostOwn.Current(), extraCostExternal.Current(), saving,
-				g.l1Available);
-			g.costs.extraMs = extra.extraMs;
-			g.costs.extraCheaperMs = extra.extraCheaperMs;
-			if (overloadArbiterConnected)
-			{
-				// AG-code / GEM-182: SkeletonModule's OverloadArbiter is the sole overload controller (IC-2 R7).
-				// Do not run Gate::Update's second budget timer on the shared signal.
-				const int target = overloadExtrasAllowed ? 0 : HoldLevel(frame.maxExtras);
-				const char* why = overloadExtrasAllowed ? "overload arbiter: extras allowed" : "overload arbiter: extras stepped down";
-				result.change = gate.SyncFromArbiter(target, frame.maxExtras, why);
-				result.evaluated = true;
-				result.probing = false;
-			}
-			else
-			{
-				const bool degraded = gate.Level() > 0;
-				const bool extraMeasured = extraCostOwn.Measured() || extraCostExternal.Measured();
-				const bool extraKnown = extraCostOwn.Known() || extraCostExternal.Known();
-				result.probing = degraded && !extraKnown;
-				const bool measured = newFrameCost.Count() >= 10 &&
-					(frame.maxExtras == 0 || extraMeasured || degraded);
-				if (measured || frame.late)
-				{
-					if (!measured)
-						g.costs = GateCosts();
-					result.change = gate.Update(now, g, frame.late);
-					result.evaluated = true;
-				}
-			}
-			result.level = gate.Level();
-			l1 = g.l1Available && result.level >= 1 && result.level < HoldLevel(frame.maxExtras);
-			return result;
+			return UpdateGateActive(now, frame);
 		}
 
 		// The SyncInterval for the main present now being made: the holds the last plan

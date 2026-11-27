@@ -37,78 +37,15 @@ namespace FallbackStatus
 	};
 
 	// "Fallbacks engaged: a (why); b (why)" or "Fallbacks engaged: none". Ids keep engagement order.
-	inline std::string Format(const std::vector<Entry>& entries)
-	{
-		std::string text = kHeading;
-		if (entries.empty())
-			return text + kNone;
-		for (size_t i = 0; i < entries.size(); ++i)
-		{
-			if (i) text += kSeparator;
-			text += entries[i].id;
-			if (!entries[i].reason.empty())
-				text += " (" + entries[i].reason + ")";
-		}
-		return text;
-	}
+	// Bodies compiled in FallbackStatus.cpp (VideoProcessor-Lib) so Bill TUs carry declarations only.
+	std::string Format(const std::vector<Entry>& entries);
 
 	// The ids in a Format()ted heading (for the GUI's one-time notices). Reasons may contain
 	// "; " inside parentheses; only top-level separators split.
-	inline std::vector<std::string> Ids(const std::string& heading)
-	{
-		std::vector<std::string> ids;
-		const std::string prefix = kHeading;
-		if (heading.compare(0, prefix.size(), prefix) != 0)
-			return ids;
-		const std::string body = heading.substr(prefix.size());
-		if (body.empty() || body == kNone)
-			return ids;
-		int depth = 0;
-		std::string current;
-		bool inReason = false;
-		auto flush = [&]()
-		{
-			size_t end = current.find_last_not_of(' ');
-			std::string id = end == std::string::npos ? std::string() : current.substr(0, end + 1);
-			if (!id.empty())
-				ids.push_back(id);
-			current.clear();
-			inReason = false;
-		};
-		for (size_t i = 0; i < body.size(); ++i)
-		{
-			const char c = body[i];
-			if (c == '(')
-			{
-				if (depth++ == 0)
-					inReason = true;
-				continue;
-			}
-			if (c == ')')
-			{
-				depth = (std::max)(0, depth - 1);
-				continue;
-			}
-			if (depth == 0 && c == ';' && i + 1 < body.size() && body[i + 1] == ' ')
-			{
-				flush();
-				++i;
-				continue;
-			}
-			if (depth == 0 && !inReason)
-				current += c;
-		}
-		flush();
-		return ids;
-	}
+	std::vector<std::string> Ids(const std::string& heading);
 
 	// A heading with one more (host-owned) entry; "none" or empty is replaced by the entry.
-	inline std::string AppendEntry(const std::string& heading, const Entry& entry)
-	{
-		if (heading.empty() || Ids(heading).empty())
-			return Format({ entry });
-		return heading + kSeparator + entry.id + (entry.reason.empty() ? std::string() : " (" + entry.reason + ")");
-	}
+	std::string AppendEntry(const std::string& heading, const Entry& entry);
 
 	// The engaged fallbacks of one component (thread-safe). Engage/Release return true when the
 	// heading changed, so the caller can log once.
