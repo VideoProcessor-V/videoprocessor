@@ -31,36 +31,6 @@ namespace AdaptiveDownscaleStage
 				host.fallbackFramePeriod();
 		}
 
-		// X5-GRAIN-P10: this frame's shared grain products (P10 N, P11 meanY and coverage) from the host, when it
-		// supplies them; none (no callback, or an invalid source) leaves the private Laplacian estimate, shown in StatusLines.
-		// The status text of each grain estimate (one line; the same reasons as GrainSourceFallback).
-		const char* GrainStatusLine(AdaptiveDownscale::GrainSourceUse use)
-		{
-			using U = AdaptiveDownscale::GrainSourceUse;
-			switch (use)
-			{
-			case U::Shared: return "Adaptive grain: from the shared grain split (P10) and region statistics (P11)";
-			case U::NoUsableBlock: return "Adaptive grain: own estimate (no usable shared grain block on the last read-back frame)";
-			case U::MeasureDomain: return "Adaptive grain: own estimate (measure domain is linear / HDR; the shared products are in source codes)";
-			case U::Pending: return "Adaptive grain: shared grain split (P10) bound; waiting for the first read-back of a bound frame";
-			case U::NotSupplied: break;
-			}
-			return "Adaptive grain: own estimate (the shared grain products are not supplied to the scaler)";
-		}
-
-		// Returns whether the host offers the shared products at all (a callback): an offered source that is not used is a
-		// FallbackCatalog downgrade (GrainSourceFallback), not only a status line.
-		bool SetSharedGrain(AdaptiveDownscale::Module& module, const Host& host)
-		{
-			module.ClearGrainSource();
-			if (!host.grainSource)
-				return false;
-			const AdaptiveDownscale::GrainSource source = host.grainSource();
-			if (source.Valid())
-				module.SetGrainSource(source);
-			return true;
-		}
-
 		// Stage 12 §2c / S8-1: the motion for holding the CNN / SSIM residual and the motion-adapted blend
 		// (vectors of this source frame only; carries known NLS mapping when NLS is active so the motion-adapted
 		// blend warps through nls_coordinate while residual hold stays off; never starts the matcher).
@@ -244,11 +214,14 @@ namespace AdaptiveDownscaleStage
 		const bool nlsUnknown = frame.nlsSubmitted && !nlsMap.valid;
 		const bool downscaleOn = frame.slotRuns && frame.adaptiveDownscale;   // slot off: as adaptive_downscale off
 		upscaleThisFrame = upscaleBlend;
+		if (!upscaleBlend && !downscaleOn)
+		{
+			module.ClearGrainLevel();   // G9: do not hold kP10gGrainLevel pin past adaptive upscale / downscale
+			grainTerm = TermSource();
+		}
 		if (!upscaleBlend)
 		{
-			module.ClearGrainLevel();   // the pin is not held past the upscale form
 			module.ClearMotion();       // M1#1: do not hold an upscale P3 motion pin past the upscale form
-			grainTerm = TermSource();
 			upscaleMotionCause.clear();
 			upscaleMotionExternalView = false;
 			haveMotionSequence = false;   // the next upscale run starts a new motion history
@@ -259,7 +232,6 @@ namespace AdaptiveDownscaleStage
 		requested = upscaleBlend || downscaleOn;
 		ssimMissing = false;
 		vectorUser = false;   // set below by the hybrid forms that really register on this frame
-		grainOffered = false;   // set below when the scalar pass is registered and the host offers the shared products
 		// SSimSuperRes takes the grain term through alpha only when the blend runs (its
 		// vp_grain_strength; 0 otherwise).
 		// One-axis: SuperRes takes the (zero) grain term through alpha whatever the setting, so it
@@ -399,7 +371,7 @@ namespace AdaptiveDownscaleStage
 				// scalar).
 				vectorUser = frame.vectorsRun;   // batch B Q1: the hybrid downscaler reads the motion (residual hold, grain map, motion-adapted blend)
 				module.ClearGrainField();
-				grainOffered = SetSharedGrain(module, host);
+				grainTerm = ReadGrain(frame, host, module, nlsMap);
 				const MotionSource m = host.motion ? host.motion() : MotionSource();
 				SetResidualMotion(module, frame, m, std::shared_ptr<const void>(), nlsMap, nlsUnknown);
 				if (adaptive.grainMap && m.live && m.grainError)
@@ -437,6 +409,8 @@ namespace AdaptiveDownscaleStage
 			}
 			else
 			{
+				module.ClearGrainLevel();
+				grainTerm = TermSource();
 				ssimMissing = true;
 				if (!state.noSsimLogged)
 				{
@@ -526,10 +500,16 @@ namespace AdaptiveDownscaleStage
 		// computed in the module without a skeleton memo). The last measured frame's, while the blend is asked for.
 		if (requested && !module.EdgeMapStatus().empty())
 			lines.push_back(module.EdgeMapStatus());
-		// X5-GRAIN-P10 (no silent fallbacks): which grain estimate the last scalar pass used.
-		// Gate cb-u1 r1 MUST 5: "shared" only when the read-back stats tag says the frame's energy came from P10 / P11.
-		if (!upscaleThisFrame && module.Active())
-			lines.push_back(GrainStatusLine(module.LastGrainSourceUse()));
+		// G9 (no silent fallbacks): report kP10gGrainLevel availability / domain refusal visibly on downscale too.
+		if (!upscaleThisFrame && requested && !ssimMissing)
+		{
+			if (!grainTerm.published)
+				lines.push_back("Adaptive downscale grain: no grain level (alias-safe weight; " + grainTerm.cause + ")");
+			else if (module.PublishedGrainDomainRefused())
+				lines.push_back("Adaptive downscale grain: kP10gGrainLevel refused (alias-safe weight; measure domain is linear / HDR)");
+			else if (module.Active())
+				lines.push_back("Adaptive downscale grain: from kP10gGrainLevel");
+		}
 		const std::string td = TdProducts::StatusLine(TdProducts::Consumer::AdaptiveScaler, tdRead);
 		if (!td.empty())
 			lines.push_back(td);
@@ -608,23 +588,20 @@ namespace AdaptiveDownscaleStage
 		// problem report too, not only StatusLines().
 		if (!base.engaged && requested && module.HalfFloatPictureFallback())
 			return FallbackCatalog::Engaged("output scaling", "adaptive scaler: 16-bit float picture (32-bit float not available)");
+		// G9: report missing / linear-HDR-refused kP10gGrainLevel visibly on downscale (matching UpscaleScalingFallback).
+		if (!base.engaged && requested && !ssimMissing)
+		{
+			const std::string downscaleGrainCause = !grainTerm.published ? grainTerm.cause :
+				(module.PublishedGrainDomainRefused() ? std::string("measure domain is linear / HDR") : std::string());
+			if (!downscaleGrainCause.empty())
+				return FallbackCatalog::Engaged("output scaling",
+					"adaptive downscale: no grain level, alias-safe grain weight (" + downscaleGrainCause + ")");
+		}
 		return base;
 	}
 
 	FallbackCatalog::Decision Stage::GrainSourceFallback() const
 	{
-		const char* id = "product.adaptive_downscale";
-		if (upscaleThisFrame || !grainOffered || !module.Active())
-			return FallbackCatalog::Released(id);
-		switch (module.LastGrainSourceUse())
-		{
-		case AdaptiveDownscale::GrainSourceUse::Shared: return FallbackCatalog::Released(id);
-		case AdaptiveDownscale::GrainSourceUse::NoUsableBlock: return FallbackCatalog::Engaged(id, "grain: no usable shared block");
-		case AdaptiveDownscale::GrainSourceUse::MeasureDomain: return FallbackCatalog::Engaged(id, "grain: measure domain is linear / HDR");
-		// r2 NIT: bound, outcome not read back yet; nothing has been dropped, so no downgrade is claimed (the status line says pending).
-		case AdaptiveDownscale::GrainSourceUse::Pending: return FallbackCatalog::Released(id);
-		case AdaptiveDownscale::GrainSourceUse::NotSupplied: break;
-		}
-		return FallbackCatalog::Engaged(id, "grain: the offered shared products are invalid (missing or grid mismatch)");
+		return FallbackCatalog::Released("product.adaptive_downscale");
 	}
 }

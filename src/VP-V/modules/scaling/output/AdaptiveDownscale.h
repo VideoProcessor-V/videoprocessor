@@ -5,7 +5,6 @@
 
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
-#include <VP-V/modules/drive/led_measure/ReadbackRing.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleCut.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
 #include <VP-V/modules/input/source_analysis/regions/MeasureDomain.h>
@@ -54,9 +53,7 @@
 // code units, and is smoothed per block over grain_map_smooth_ms, following
 // the content along the block's vector; a cut resets it. In the blend it is
 // bilinear between block centres; untrusted blocks, and frames without a
-// field, take the scalar.
-namespace LedDrive { class NativeTexReadback; }
-
+// field, take kP10gGrainLevel (or grain_floor when unavailable).
 namespace AdaptiveDownscale
 {
 	struct Settings
@@ -437,24 +434,12 @@ namespace AdaptiveDownscale
 		// scalar). Call every frame; the textures are the matcher's.
 		void SetGrainField(const GrainField& field) { grainField = field; }
 		void ClearGrainField() { grainField = GrainField(); }
-		// X5-GRAIN-P10: after SetFrame, the shared grain products for this source frame (call every frame;
-		// ClearGrainSource = none: the private Laplacian estimate runs, shown in the stage status).
-		void SetGrainSource(const GrainSource& value) { grainSource = value; }
-		void ClearGrainSource() { grainSource = GrainSource(); }
-		// Which estimate the grain energy came from (status, tests; gate cb-u1 r1 MUST 5). The per-frame "no usable block"
-		// fallback runs inside the shader, so Shared needs the read-back stats tag, not only the binding. Gate cb-u1 r2 NIT:
-		// the read-back lags the binding by a few frames, so until a read-back of a frame that BOUND the products arrives
-		// (stats.grainBound) the outcome is Pending, never a transient NoUsableBlock.
-		GrainSourceUse LastGrainSourceUse() const
-		{
-			if (!grainFromShared)
-				return grainDomainRefused ? GrainSourceUse::MeasureDomain : GrainSourceUse::NotSupplied;
-			if (!stats.valid || !stats.grainBound)
-				return GrainSourceUse::Pending;
-			return stats.grainFromShared ? GrainSourceUse::Shared : GrainSourceUse::NoUsableBlock;
-		}
-		// True when the last read-back grain energy came from the shared products (false: the private estimate).
-		bool LastGrainFromSharedProducts() const { return LastGrainSourceUse() == GrainSourceUse::Shared; }
+		// G9: retired legacy scalar P10/P11 grain-source setters (retained as no-op shims for caller compatibility;
+		// both upscale and downscale now read kP10gGrainLevel via SetGrainLevel).
+		void SetGrainSource(const GrainSource&) {}
+		void ClearGrainSource() {}
+		GrainSourceUse LastGrainSourceUse() const;
+		bool LastGrainFromSharedProducts() const { return publishedGrainUsed; }
 		// Stage 12 §2c / S8-1: after SetFrame, the motion for this source frame
 		// (call every frame; ClearMotion when there is none or NLS is active).
 		void SetMotion(const Motion& value) { motion = value; }
@@ -478,13 +463,11 @@ namespace AdaptiveDownscale
 		const pl_hook* Blend() const { return &blend; }
 		// True when the last measured frame downscaled (the blend ran on it).
 		bool Active() const { return active; }
-		// The newest finished statistics (read back a few frames late).
+		// The newest statistics (meanLuma populated directly from P4 APL in ResolveCut; zero GPU readback).
 		Stats LastStats() const { return stats; }
-		// Bug hunt 34 item 1: true while the statistics are read back without waiting (the
-		// D3D11 staging ring); false on another API (libplacebo's poll works there) or when the
-		// ring could not be made on D3D11 (then libplacebo's readback, which waits there).
+		// G9: GPU stats readback ring retired (returns false / 0 for caller compatibility).
 		bool NativeStatsReadback() const;
-		uint64_t StatsDropped() const { return statsSchedule.Dropped(); }
+		uint64_t StatsDropped() const { return 0; }
 		unsigned long long Failures() const { return failures; }
 		// CB-18 S3: where the last measure's edge map came from, when it was not the skeleton memo (a visible status line):
 		// "edge map unavailable (<cause>)" or "edge map computed in the module (no skeleton memo)"; empty when the memo served it.
@@ -497,7 +480,6 @@ namespace AdaptiveDownscale
 		static pl_hook_res RunBlend(void* priv, const pl_hook_params* params);
 		pl_hook_res Measuring(const pl_hook_params* params);
 		pl_hook_res Blending(const pl_hook_params* params);
-		void PollStats();
 		bool ResolveCut();
 		bool UpdateMap(pl_dispatch dispatch, bool advance);
 		bool UpdateMotionMap(pl_dispatch dispatch, bool advance);
@@ -541,7 +523,6 @@ namespace AdaptiveDownscale
 		bool motionFloorUsed = false;
 		std::string motionFloorCause;
 		pl_tex edge = nullptr;
-		pl_tex partial = nullptr;
 		pl_tex state = nullptr;
 		pl_tex map[2] = { nullptr, nullptr };
 		int mapIndex = 0;
@@ -551,9 +532,6 @@ namespace AdaptiveDownscale
 		NlsMaskMapping::Mapping mapNls{};
 		MapState mapState = MapState::Off;
 		GrainField grainField{};
-		GrainSource grainSource{};
-		bool grainFromShared = false;      // the last scalar pass bound the shared products (AD_P10)
-		bool grainDomainRefused = false;   // ... a valid source was refused: the measure domain is not the gamma code domain
 		Motion motion{};
 		pl_tex residual[2] = { nullptr, nullptr };   // luma residual: this source frame's and the previous one's
 		int residualIndex = 0, residualW = 0, residualH = 0;   // residual[residualIndex] = residualSequence's; size (audit 2026-10-16)
@@ -568,20 +546,6 @@ namespace AdaptiveDownscale
 		pl_rect2df motionSourceCrop{};                 // S4-H1: source crop cached with motionMap[motionIndex] (survives ClearMotion on repeats)
 		NlsMaskMapping::Mapping motionNls{};
 		MotionState motionState = MotionState::Off;
-		pl_buf readback = nullptr;
-		bool readbackPending = false;
-		// Bug hunt 34 item 1 (2026-10-31): on D3D11 pl_buf_poll never says "busy" and pl_buf_read
-		// blocks, so the statistics go through a native staging ring instead (NativeReadback.h),
-		// scheduled by ReadbackRing; read a few frames late (the value is smoothed anyway).
-		static constexpr int kStatsSlots = 3;
-		std::unique_ptr<LedDrive::NativeTexReadback> statsNative;
-		bool statsNativeTried = false;
-		LedDrive::ReadbackRing statsSchedule{ kStatsSlots, 8 };
-		uint64_t statsFrames = 0;
-		// Whether the scalar pass whose statistics a slot (native ring) / the buffer holds bound the shared grain products
-		// (gate cb-u1 r2 NIT: LastGrainSourceUse Pending until such a frame is read back).
-		bool statsSlotBound[kStatsSlots] = {};
-		bool readbackBound = false;
 		bool active = false;
 		pl_rect2df srcRect{};
 		pl_rect2d dstRect{};

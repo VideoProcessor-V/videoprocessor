@@ -235,8 +235,7 @@ namespace AdaptiveDownscaleStage
 		unsigned long long lastFailureTick = 0;   // GetTickCount64() of the last frame with new failures
 		bool failureHeld = false;          // a failure within kFailureHoldMs
 		TdProducts::ReadResult tdRead;     // the temporal-detail read path of the frame just registered (nothing used in reset 1)
-		bool grainOffered = false;         // X5-GRAIN-P10: the host offered the shared grain products on the frame just registered
-		TermSource grainTerm;              // CF-2 B1: this frame's grain seam (kP10gGrainLevel)
+		TermSource grainTerm;              // CF-2 B1 + G9: this frame's grain seam (kP10gGrainLevel, upscale and downscale)
 		std::string upscaleMotionCause;    // ... why the upscale motion term is floored (empty: vectors usable)
 		bool upscaleMotionExternalView = false;   // M4: P3 read via host.motion ExternalView (no GPU publication yet)
 		bool haveMotionSequence = false;   // the last upscale frame's sequence (drop / resync / repeat)

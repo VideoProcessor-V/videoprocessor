@@ -22,7 +22,6 @@
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
-#include <VP-V/modules/drive/led_measure/NativeReadback.h>
 
 #include <algorithm>
 #include <vector>
@@ -33,20 +32,8 @@ namespace AdaptiveDownscale
 {
 	namespace
 	{
-		// Edges and per-workgroup sums for the grain term, from the edge map (CB slice 18 S3: P1 kEdgeMap, the stage variant;
-		// design-EDGEMAP-DOMAIN-AXIS rev 2): em (RG32F, the WHOLE base picture) R = Sobel |G| and G = the measure luma in 8-bit
-		// codes of the encoded picture, both in the measure domain of the picture's colour facts. X5's crop is applied HERE, where
-		// the map is read (origin + q over region), not where it is made: the whole-picture map's taps are clamped to the whole
-		// texture exactly as the former private Sobel's were, so every value read inside the crop equals the former one, and the
-		// neighbours' luma (b, d, f, h) are the map's G at the clamped neighbour. The residual guard's noise limit, which is in
-		// the source's own codes, uses the source transfer (GuardTransfer).
-		const char* const MEASURE_HEADER = R"GLSL(
-shared vec4 ad_sum[256];
-shared float ad_tile[18][18];
-)GLSL";
-
-		// S9 (CF-2): on the upscale form, grain comes from kP10gGrainLevel (never the private Laplacian partial sums),
-		// so skip the 4-tap Laplacian and workgroup reduction and write edge_out alone.
+		// Edges from the edge map (CB slice 18 S3: P1 kEdgeMap, stage variant; G9: both upscale and downscale read
+		// kP10gGrainLevel directly in BLEND_BODY, so no private Laplacian reduction pass runs).
 		const char* const MEASURE_EDGE_ONLY_BODY = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 if (q.x < int(region.x) && q.y < int(region.y)) {
@@ -57,57 +44,12 @@ if (q.x < int(region.x) && q.y < int(region.y)) {
 }
 )GLSL";
 
-		// S9 (CF-2): cut-flag state update for upscale.on (UpdateMotionMap reads state.a > 1.5 for cuts; no partial sums).
-		const char* const UPSCALE_STATE_BODY = R"GLSL(
+		// G9: cut-flag state update for both upscale and downscale (UpdateMap / UpdateMotionMap / STABILISE read
+		// state.a > 1.5 for confirmed cuts; state.r holds grain_floor).
+		const char* const CUT_STATE_BODY = R"GLSL(
 if (gl_LocalInvocationIndex == 0u && advance > 0.5) {
     imageStore(state_io, ivec2(0), vec4(grain_floor, 0.0, 0.0, cut_in > 0.5 ? 2.0 : 1.0));
 }
-)GLSL";
-
-		// GEM-077: cache the 16x16 workgroup's 18x18 luma halo (em.y) in shared memory once so the 5-tap Laplacian reads
-		// ad_tile instead of 4 redundant global texelFetch calls per pixel (320 vs 1280 fetches/workgroup; bit-identical).
-		const char* const MEASURE_BODY = R"GLSL(
-ivec2 q = ivec2(gl_GlobalInvocationID.xy);
-uint li = gl_LocalInvocationIndex;
-int lx = int(gl_LocalInvocationID.x);
-int ly = int(gl_LocalInvocationID.y);
-ivec2 p = ivec2(origin) + q;
-ivec2 lim = textureSize(em, 0) - ivec2(1);
-vec2 m = texelFetch(em, clamp(p, ivec2(0), lim), 0).xy;
-ad_tile[ly + 1][lx + 1] = m.y;
-if (ly == 0)
-    ad_tile[0][lx + 1] = texelFetch(em, clamp(p + ivec2(0, -1), ivec2(0), lim), 0).y;
-if (ly == 15)
-    ad_tile[17][lx + 1] = texelFetch(em, clamp(p + ivec2(0, 1), ivec2(0), lim), 0).y;
-if (lx == 0)
-    ad_tile[ly + 1][0] = texelFetch(em, clamp(p + ivec2(-1, 0), ivec2(0), lim), 0).y;
-if (lx == 15)
-    ad_tile[ly + 1][17] = texelFetch(em, clamp(p + ivec2(1, 0), ivec2(0), lim), 0).y;
-barrier();
-vec4 v = vec4(0.0);
-if (q.x < int(region.x) && q.y < int(region.y)) {
-    float e = ad_tile[ly + 1][lx + 1];
-    float b = ad_tile[ly][lx + 1];
-    float d = ad_tile[ly + 1][lx];
-    float f = ad_tile[ly + 1][lx + 2];
-    float h = ad_tile[ly + 2][lx + 1];
-    float grad = 0.25 * m.x;
-    float ed = smoothstep(edge_lo, edge_hi, grad);
-    imageStore(edge_out, q, vec4(ed));
-    float lap = abs(4.0 * e - b - d - f - h);
-    float flat_px = grad < edge_lo ? 1.0 : 0.0;
-    float wgt = max(mix(1.0, 2.0 * (1.0 - clamp(e / 255.0, 0.0, 1.0)), shadow_bias), 0.0);
-    v = vec4(lap * wgt * flat_px, flat_px, 1.0 - ed, 0.0);
-}
-ad_sum[li] = v;
-barrier();
-for (uint s = 128u; s > 0u; s >>= 1u) {
-    if (li < s)
-        ad_sum[li] += ad_sum[li + s];
-    barrier();
-}
-if (li == 0u)
-    imageStore(partial_out, ivec2(gl_WorkGroupID.xy), ad_sum[0]);
 )GLSL";
 
 		// 8b: a luma doubler's output (exactly 2x the source crop) back to the
@@ -122,105 +64,9 @@ if (q.x < size.x && q.y < size.y)
 )GLSL";
 
 		// Non-finite by the IEEE bit pattern (exponent all ones), not isnan / isinf, which a non-strict compile may fold.
-		// Shared by the P10 grain reduction shader (FinalHeader), the grain-map shader (MAP_BODY), and the motion-map shader (MotionHeader); separate passes.
+		// Shared by the grain-map shader (MAP_BODY), the motion-map shader (MotionHeader), and BLEND_BODY; separate passes.
 		const char* const NONFINITE_GLSL =
 			"bool ad_nonfinite(float x) { return (floatBitsToUint(x) & 0x7fffffffu) >= 0x7f800000u; }\n";
-
-		// One workgroup: the frame's totals, the ramp, the smoothing and the
-		// cut snap, into the persistent state (r grain_scale, g mean(1 - edge),
-		// b unused (0; the frame's mean luma is the P4 APL, read on the CPU), a initialised).
-		// The cut is the shared cut event (cut_in: the skeleton scene product's delivered cut, AdaptiveDownscaleCut.h).
-		const char* const FINAL_HEADER = R"GLSL(
-shared vec4 ad_total[256];
-#ifdef AD_P10
-shared vec2 ad_p10[256];
-#endif
-)GLSL";
-
-		const std::string& FinalHeader()
-		{
-			static const std::string header = std::string(NONFINITE_GLSL) + FINAL_HEADER;
-			return header;
-		}
-
-		// X5-GRAIN-P10 (AD_P10: the shared products are bound): the grain energy is derived from P10's per-block grain
-		// level N (a variance, codes^2) as the mean sigma weighted by the shadow law of P11's block mean luma over P11's
-		// flat coverage (picture share x off-edge share), in the Laplacian-per-sigma units the ramp uses. Without the
-		// products (no AD_P10) the private Laplacian partial sums (MEASURE_BODY x / y) give the energy: the visible fallback.
-		const char* const FINAL_BODY_A = R"GLSL(
-uint li = gl_LocalInvocationIndex;
-ivec2 n = textureSize(partial_in, 0);
-vec4 acc = vec4(0.0);
-for (int idx = int(li); idx < n.x * n.y; idx += 256)
-    acc += texelFetch(partial_in, ivec2(idx % n.x, idx / n.x), 0);
-ad_total[li] = acc;
-#ifdef AD_P10
-vec2 pacc = vec2(0.0);
-ivec2 nb = textureSize(p11_s4, 0);
-for (int idx = int(li); idx < nb.x * nb.y; idx += 256) {
-    ivec2 bk = ivec2(idx % nb.x, idx / nb.x);
-    vec2 ctr = (vec2(bk) + vec2(0.5)) * block_px;
-    if (ctr.x < crop_lo.x || ctr.y < crop_lo.y || ctr.x >= crop_hi.x || ctr.y >= crop_hi.y)
-        continue;
-    float lvl = texelFetch(p10_blocks, clamp(bk, ivec2(0), textureSize(p10_blocks, 0) - ivec2(1)), 0).x;
-    vec4 s4 = texelFetch(p11_s4, bk, 0);
-    float cov = s4.x * s4.y;
-    float my = texelFetch(p11_s0, clamp(bk, ivec2(0), textureSize(p11_s0, 0) - ivec2(1)), 0).x;
-    if (ad_nonfinite(lvl) || lvl < 0.0 || ad_nonfinite(cov) || cov <= 0.0 || ad_nonfinite(my))
-        continue;
-    float wgt = max(mix(1.0, 2.0 * (1.0 - clamp(my * p10_scale / 255.0, 0.0, 1.0)), shadow_bias), 0.0);
-    pacc += vec2(sqrt(lvl) * p10_scale * wgt * cov, cov);
-}
-ad_p10[li] = pacc;
-#endif
-barrier();
-for (uint s = 128u; s > 0u; s >>= 1u) {
-    if (li < s) {
-        ad_total[li] += ad_total[li + s];
-#ifdef AD_P10
-        ad_p10[li] += ad_p10[li + s];
-#endif
-    }
-    barrier();
-}
-if (li == 0u && advance > 0.5) {
-    vec4 t = ad_total[0];
-#ifdef AD_P10
-    // No usable block (all vetoed or outside the crop): the private estimate stands in for this frame, and the stats tag
-    // says so (1 = own estimate, 2 = the shared products), so the stage status is never "shared" on such a frame.
-    bool p10_used = ad_p10[0].y > 1e-6;
-    float energy = p10_used ? ENERGY_PER_SIGMA * ad_p10[0].x / ad_p10[0].y : t.x / max(t.y, 1.0);
-    float stats_tag = p10_used ? 2.0 : 1.0;
-#else
-    float energy = t.x / max(t.y, 1.0);
-    float stats_tag = 1.0;
-#endif
-    float free_mean = t.z / max(total_pixels, 1.0);
-    float target = mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, energy));
-    vec4 prev = imageLoad(state_io, ivec2(0));
-)GLSL";
-
-		// A cut: the state was never initialised (first frame), the shared cut event (the scene product's delivered cut) says so,
-		// or the stored grain scale is negative/non-finite (self-heal immediately; never isnan() since D3DCompile/FXC folds it).
-		const char* const FINAL_BODY_B = R"GLSL(    bool cut = !(prev.a >= 0.5) || cut_in > 0.5 || !(prev.r >= 0.0) || ad_nonfinite(prev.r);
-    float scale = cut ? target : mix(prev.r, target, smooth_alpha);
-    // a: 1 initialised, 2 = a cut on this frame (the grain map resets too).
-    imageStore(state_io, ivec2(0), vec4(scale, free_mean, 0.0, cut ? 2.0 : 1.0));
-    if (write_stats > 0.5) {
-#ifdef AD_STATS_IMG
-        imageStore(ad_stats_img, ivec2(0), vec4(scale, free_mean, 0.0, stats_tag));
-#else
-        ad_out = vec4(scale, free_mean, 0.0, stats_tag);
-#endif
-    }
-}
-)GLSL";
-
-		const std::string& FinalBody()
-		{
-			static const std::string body = std::string(FINAL_BODY_A) + FINAL_BODY_B;
-			return body;
-		}
 
 		// 8-3: the per-block map, once per source frame. Each block of A takes
 		// the ramp of its temporal error (shadow-weighted like the scalar) and
@@ -384,7 +230,42 @@ if (q.x < size.x && q.y < size.y) {
 #ifndef AD_FAITHFUL_ONLY
     float e = texture(edge, (s - edge_origin) / vec2(textureSize(edge, 0))).r;
 #endif
-    float g = texelFetch(state, ivec2(0), 0).r;
+    // G9: kP10gGrainLevel bilinear sampling hoisted above AD_UPSCALE so both upscale and downscale evaluate grain
+    // directly from the shared grain-level product (falling back to grain_floor when absent, non-finite, or linear/HDR).
+#ifdef AD_GRAIN_PUBLISHED
+    float g;
+    {
+        vec2 gu = (s - src_origin) / max(src_size, vec2(1e-6));
+#ifdef AD_HAS_NLS
+        if (grain_nls_active > 0.5)
+            gu = clamp(vec2(nls_coordinate(gu.x, nls_scale.x, nls_protect.x),
+                            nls_coordinate(gu.y, nls_scale.y, nls_protect.y)), vec2(0.0), vec2(1.0));
+#endif
+        vec2 gsp = grain_crop.xy + gu * grain_crop.zw;
+        ivec2 lsize = textureSize(grain_level, 0);
+        vec2 lpos = gsp / max(grain_block_px, 1.0) - vec2(0.5);
+        ivec2 l0 = ivec2(floor(lpos));
+        vec2 lt = lpos - vec2(l0);
+        // Separable bilinear interpolation (a + t * (b - a)): exact when all four neighbours agree
+        // (e.g. clean gtarget == 1.0 -> exact 1.0f, avoiding 4-product sum drift to 0.99999988f).
+        float g00, g10, g01, g11;
+        {
+            float nb00 = texelFetch(grain_level, clamp(l0 + ivec2(0, 0), ivec2(0), lsize - ivec2(1)), 0).x;
+            float nb10 = texelFetch(grain_level, clamp(l0 + ivec2(1, 0), ivec2(0), lsize - ivec2(1)), 0).x;
+            float nb01 = texelFetch(grain_level, clamp(l0 + ivec2(0, 1), ivec2(0), lsize - ivec2(1)), 0).x;
+            float nb11 = texelFetch(grain_level, clamp(l0 + ivec2(1, 1), ivec2(0), lsize - ivec2(1)), 0).x;
+            g00 = (!ad_nonfinite(nb00) && nb00 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb00, 0.0)) * grain_level_scale)) : grain_floor;
+            g10 = (!ad_nonfinite(nb10) && nb10 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb10, 0.0)) * grain_level_scale)) : grain_floor;
+            g01 = (!ad_nonfinite(nb01) && nb01 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb01, 0.0)) * grain_level_scale)) : grain_floor;
+            g11 = (!ad_nonfinite(nb11) && nb11 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb11, 0.0)) * grain_level_scale)) : grain_floor;
+        }
+        float gx0 = g00 + lt.x * (g10 - g00);
+        float gx1 = g01 + lt.x * (g11 - g01);
+        g = gx0 + lt.y * (gx1 - gx0);
+    }
+#else
+    float g = grain_floor;
+#endif
 #ifdef AD_USE_MAP
     {
         vec2 u = (s - src_origin) / src_size;   // 0..1 over the source crop
@@ -435,44 +316,6 @@ if (q.x < size.x && q.y < size.y) {
 #ifdef AD_UPSCALE
     // CF-2 B1 (refs/123 N1.2, HybridBlend.h): the sharp branch (POST_KERNEL) is the base (its chroma stays), luma
     // pulled toward the alias-safe branch by 1 - w; w = clamp(w_base (1 - e) g) x motion.
-    // The grain term on this form is kP10gGrainLevel only (no private scalar or map): the block's N_b at this pixel's source
-    // position, bilinear between block centres, through the grain ramp (energy -> target). M2 (grain-consumes-cb-u1):
-    // grain_level_scale (GrainLevelEnergyScale = kEdgeEnergyPerSigma * codeToEightBit) takes sqrt(N_b) to the ramp's unit.
-    // A block without a level (N_b < 0) and a frame without the product (or refused on linear/HDR) take grain_floor: the
-    // alias-safe lean, shown by the stage (never silent).
-#ifdef AD_GRAIN_PUBLISHED
-    {
-        vec2 gu = (s - src_origin) / max(src_size, vec2(1e-6));
-#ifdef AD_HAS_NLS
-        if (grain_nls_active > 0.5)
-            gu = clamp(vec2(nls_coordinate(gu.x, nls_scale.x, nls_protect.x),
-                            nls_coordinate(gu.y, nls_scale.y, nls_protect.y)), vec2(0.0), vec2(1.0));
-#endif
-        vec2 gsp = grain_crop.xy + gu * grain_crop.zw;
-        ivec2 lsize = textureSize(grain_level, 0);
-        vec2 lpos = gsp / max(grain_block_px, 1.0) - vec2(0.5);
-        ivec2 l0 = ivec2(floor(lpos));
-        vec2 lt = lpos - vec2(l0);
-        // Separable bilinear interpolation (a + t * (b - a)): exact when all four neighbours agree
-        // (e.g. clean gtarget == 1.0 -> exact 1.0f, avoiding 4-product sum drift to 0.99999988f).
-        float g00, g10, g01, g11;
-        {
-            float nb00 = texelFetch(grain_level, clamp(l0 + ivec2(0, 0), ivec2(0), lsize - ivec2(1)), 0).x;
-            float nb10 = texelFetch(grain_level, clamp(l0 + ivec2(1, 0), ivec2(0), lsize - ivec2(1)), 0).x;
-            float nb01 = texelFetch(grain_level, clamp(l0 + ivec2(0, 1), ivec2(0), lsize - ivec2(1)), 0).x;
-            float nb11 = texelFetch(grain_level, clamp(l0 + ivec2(1, 1), ivec2(0), lsize - ivec2(1)), 0).x;
-            g00 = (!ad_nonfinite(nb00) && nb00 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb00, 0.0)) * grain_level_scale)) : grain_floor;
-            g10 = (!ad_nonfinite(nb10) && nb10 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb10, 0.0)) * grain_level_scale)) : grain_floor;
-            g01 = (!ad_nonfinite(nb01) && nb01 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb01, 0.0)) * grain_level_scale)) : grain_floor;
-            g11 = (!ad_nonfinite(nb11) && nb11 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb11, 0.0)) * grain_level_scale)) : grain_floor;
-        }
-        float gx0 = g00 + lt.x * (g10 - g00);
-        float gx1 = g01 + lt.x * (g11 - g01);
-        g = gx0 + lt.y * (gx1 - gx0);
-    }
-#else
-    g = grain_floor;
-#endif
 #ifdef AD_FAITHFUL_ONLY
     // 8b one-axis: faithful branch only, and no SuperRes correction (edge and motion are skipped).
     float w = 0.0;
@@ -769,20 +612,13 @@ float rs_slope(float y)
 		{
 			// The residual pair too (found 2026-10-31: it outlived Release and a new GPU recreated
 			// it through the old one's texture).
-			for (pl_tex* tex : { &lowres, &edge, &partial, &state, &map[0], &map[1], &motionMap[0], &motionMap[1],
+			for (pl_tex* tex : { &lowres, &edge, &state, &map[0], &map[1], &motionMap[0], &motionMap[1],
 				&residual[0], &residual[1], &edgeLocal })
 				if (*tex)
 					pl_tex_destroy(gpu, tex);
-			if (readback)
-				pl_buf_destroy(gpu, &readback);
-			if (statsNative)
-				statsNative->Release(gpu);
 		}
-		statsNative.reset();
-		statsNativeTried = false;
-		statsSchedule.Reset();
 		faithfulScaler.Release(gpu);
-		faithful = lowres = edge = partial = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
+		faithful = lowres = edge = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
 		residual[0] = residual[1] = nullptr;
 		edgeLocal = nullptr;
 		edgeOrdinal.Reset();
@@ -806,16 +642,10 @@ float rs_slope(float y)
 		mapNls = NlsMaskMapping::Mapping{};
 		mapState = MapState::Off;
 		grainField = GrainField();
-		grainSource = GrainSource();
 		grainLevel = GrainLevelSource();
+		publishedGrainUsed = false;
+		publishedGrainDomainRefused = false;
 		motion = Motion();
-		grainFromShared = false;
-		grainDomainRefused = false;
-		readback = nullptr;
-		readbackPending = false;
-		readbackBound = false;
-		for (bool& b : statsSlotBound)
-			b = false;
 		gpu = nullptr;
 		active = false;
 		advancedSequence = 0;
@@ -847,6 +677,7 @@ float rs_slope(float y)
 		cutResolvedValue = false;
 		lastApl = verdict.apl;
 		aplCause = verdict.aplCause;
+		stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
 		if (verdict.state == CutVerdict::State::Known)
 		{
 			cutAvailable = true;
@@ -883,50 +714,18 @@ float rs_slope(float y)
 		return static_cast<Module*>(priv)->Blending(params);
 	}
 
-	bool Module::NativeStatsReadback() const
+	GrainSourceUse Module::LastGrainSourceUse() const
 	{
-		return statsNative && statsNative->Active();
+		if (publishedGrainUsed)
+			return GrainSourceUse::Shared;
+		if (publishedGrainDomainRefused)
+			return GrainSourceUse::MeasureDomain;
+		return GrainSourceUse::NotSupplied;
 	}
 
-	void Module::PollStats()
+	bool Module::NativeStatsReadback() const
 	{
-		auto take = [this](const float values[4], bool bound)
-		{
-			stats.valid = true;
-			stats.grainBound = bound;   // r2 NIT: the read-back frame's pass bound the shared products (else Pending)
-			stats.grainScale = values[0];
-			stats.meanW = upscale.on ? upscale.wBase * values[0] : settings.wBase * values[1] * values[0];
-			stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;   // the P4 APL of the newest advanced frame (not a private mean)
-			stats.grainFromShared = values[3] > 1.5f;   // X5-GRAIN-P10 stats tag: 2 = energy from P10 / P11, 1 = own estimate
-		};
-		if (NativeStatsReadback())
-		{
-			// Never waits: a slot is read only once the fence reports its copy complete and the staging copy
-			// maps (DO_NOT_WAIT), oldest first.
-			// A slot whose copy reports an error is handed out too: released and counted as a failure
-			// (the "output scaling" fallback), never kept busy forever.
-			const std::vector<int> slots = statsSchedule.Collect(statsFrames, [this](int slot) {
-				return statsNative->Poll(slot) != LedDrive::ReadState::Pending; });
-			for (int slot : slots)
-			{
-				float values[4] = {};
-				if (!statsNative->Read(slot, values, sizeof(values), 1))
-				{
-					++failures;   // shown by the "output scaling" fallback (the HRESULT is statsNative->LastError())
-					statsSchedule.Release(slot);
-					continue;
-				}
-				take(values, slot >= 0 && slot < kStatsSlots && statsSlotBound[slot]);
-				statsSchedule.Release(slot);
-			}
-			return;
-		}
-		if (!readbackPending || !gpu || !readback || pl_buf_poll(gpu, readback, 0))
-			return;
-		float values[4] = {};
-		if (pl_buf_read(gpu, readback, 0, values, sizeof(values)))
-			take(values, readbackBound);
-		readbackPending = false;
+		return false;
 	}
 
 	pl_hook_res Module::Measuring(const pl_hook_params* p)
@@ -964,16 +763,6 @@ float rs_slope(float y)
 		if (gpu && gpu != p->gpu)
 			Release();
 		gpu = p->gpu;
-		if (!statsNativeTried)
-		{
-			// D3D11: the non-blocking statistics ring (once per GPU); elsewhere libplacebo's
-			// buffer readback, whose poll reports "busy" there.
-			statsNativeTried = true;
-			statsNative.reset(new LedDrive::NativeTexReadback());
-			if (!statsNative->Create(gpu, kStatsSlots, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT))
-				statsNative.reset();
-		}
-		PollStats();
 		pl_tex base = p->tex;
 		if (ratio == 2)
 		{
@@ -1013,21 +802,10 @@ float rs_slope(float y)
 			motion.sourceCrop.x1 > motion.sourceCrop.x0 && motion.sourceCrop.y1 > motion.sourceCrop.y0;
 		halfFloatPicture = false;
 		if ((!oneAxisUpscale && !Ensure(gpu, edge, w, h, 1, 16, false, true)) ||
-			(!upscale.on && !Ensure(gpu, partial, gx, gy, 4, 32, false, false)) ||
 			((!oneAxisUpscale || oneAxisStabilise) && !Ensure(gpu, state, 1, 1, 4, 32, false, false)))
 		{
 			++failures;
 			return unchanged;
-		}
-		if (!oneAxisUpscale && !readback && !NativeStatsReadback())
-		{
-			// The final pass writes the statistics straight into this storage
-			// buffer (the LED measurement's pattern); polled frames later.
-			pl_buf_params bp{};
-			bp.size = sizeof(float) * 4;
-			bp.storable = true;
-			bp.host_readable = true;
-			readback = pl_buf_create(gpu, &bp);
 		}
 
 		// 1. The faithful branch: libplacebo's polar ewa_lanczossharp, or
@@ -1096,7 +874,7 @@ float rs_slope(float y)
 					{ pl_var_float("advance"), &advance, true },
 					{ pl_var_float("cut_in"), &cutIn, true },
 					{ pl_var_float("grain_floor"), &settings.grainFloor, true } };
-				if (!Compute(p->dispatch, "VideoProcessor adaptive upscale: cut state", nullptr, UPSCALE_STATE_BODY,
+				if (!Compute(p->dispatch, "VideoProcessor adaptive upscale: cut state", nullptr, CUT_STATE_BODY,
 					d, 1, v, 3, 1, 1))
 				{
 					++failures;
@@ -1106,6 +884,8 @@ float rs_slope(float y)
 				{
 					advancedSequence = sequence;
 					cutContinuous = true;
+					stats.valid = true;
+					stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
 				}
 			}
 		}
@@ -1114,12 +894,9 @@ float rs_slope(float y)
 			// CB slice 18 S3: the edge map of the WHOLE base picture is P1's kEdgeMap stage variant (design-EDGEMAP-DOMAIN-AXIS
 			// rev 2): this picture is offered to P13 as the stage after scaling.geometry and its edge map asked for under
 			// (seq, stage, size, ordinal); EdgeMapStageOrdinal keeps two pictures of one seq (the de-judder extras, a repeat)
-			// apart. The crop is applied where the map is read (MEASURE_BODY), so no crop axis is needed in the key.
+			// apart. The crop is applied where the map is read (MEASURE_EDGE_ONLY_BODY), so no crop axis is needed in the key.
 			// The memo path, its visible Unavailable and the no-memo dispatch live in MeasureEdgeMap.h (CPU-tested seam,
 			// tests/MeasureEdgeMapTests.cpp); the no-memo branch dispatches THE shared fill into the module's own texture.
-			// GEM-077: AcquireMeasureEdgeMap already skips the private Sobel fill (edgeLocal) whenever the skeleton memo serves
-			// kEdgeMap (edgeMapStatus.empty()). MEASURE_BODY / MEASURE_EDGE_ONLY_BODY still write edge_out (R16F smoothstepped
-			// crop) because em holds raw un-ramped |G| + luma at full base size while BLEND_BODY linearly samples edge.
 			const pl_tex em = AcquireMeasureEdgeMap(Vpv::Skeleton::CurrentFrameMemo(), edgeOrdinal, base, p->color, lumaSystem,
 				lumaPrimaries,
 				[&](std::string& why) -> pl_tex {
@@ -1134,44 +911,24 @@ float rs_slope(float y)
 				++failures;
 				return unchanged;
 			}
-			if (upscale.on)
+			// G9: both upscale and downscale read kP10gGrainLevel directly in BLEND_BODY (zero private Laplacian pass),
+			// so run MEASURE_EDGE_ONLY_BODY + CUT_STATE_BODY for both forms.
 			{
-				// S9 (CF-2): upscale uses kP10gGrainLevel (never the private Laplacian partial sums), so run edge_out alone.
 				const pl_shader_desc d[2] = { Sampled("em", em, false), Storage("edge_out", edge) };
 				const pl_shader_var v[4] = {
 					{ pl_var_vec2("origin"), origin, true },
 					{ pl_var_vec2("region"), region, true },
 					{ pl_var_float("edge_lo"), &settings.edgeLo, true },
 					{ pl_var_float("edge_hi"), &settings.edgeHi, true } };
-				if (!Compute(p->dispatch, "VideoProcessor adaptive upscale: edge", nullptr, MEASURE_EDGE_ONLY_BODY,
-					d, 2, v, 4, gx, gy))
-				{
-					++failures;
-					return unchanged;
-				}
-			}
-			else
-			{
-				const pl_shader_desc d[3] = { Sampled("em", em, false), Storage("edge_out", edge),
-					Storage("partial_out", partial) };
-				const pl_shader_var v[5] = {
-					{ pl_var_vec2("origin"), origin, true },
-					{ pl_var_vec2("region"), region, true },
-					{ pl_var_float("edge_lo"), &settings.edgeLo, true },
-					{ pl_var_float("edge_hi"), &settings.edgeHi, true },
-					{ pl_var_float("shadow_bias"), &settings.shadowBias, true } };
-				// Shared memory: ad_sum[256] (vec4) + ad_tile[18][18] (float) = 5392 bytes.
-				const size_t measureShmem = sizeof(float) * (256u * 4u + 18u * 18u);
-				if (!Compute(p->dispatch, "VideoProcessor adaptive downscale: measure", MEASURE_HEADER, MEASURE_BODY,
-					d, 3, v, 5, gx, gy, measureShmem))
+				if (!Compute(p->dispatch, upscale.on ? "VideoProcessor adaptive upscale: edge" : "VideoProcessor adaptive downscale: edge",
+					nullptr, MEASURE_EDGE_ONLY_BODY, d, 2, v, 4, gx, gy))
 				{
 					++failures;
 					return unchanged;
 				}
 			}
 
-			// 3. The frame's grain term (downscale) or cut flag (upscale, S9) into the state (once per source frame).
-			if (upscale.on)
+			// 3. Cut-flag state update (once per source frame; ResolveCut populates P4 APL in lastApl / stats.meanLuma).
 			{
 				const float advance = sequence != advancedSequence ? 1.0f : 0.0f;
 				float cutIn = 0.0f;
@@ -1182,8 +939,8 @@ float rs_slope(float y)
 					{ pl_var_float("advance"), &advance, true },
 					{ pl_var_float("cut_in"), &cutIn, true },
 					{ pl_var_float("grain_floor"), &settings.grainFloor, true } };
-				if (!Compute(p->dispatch, "VideoProcessor adaptive upscale: cut state", nullptr, UPSCALE_STATE_BODY,
-					d, 1, v, 3, 1, 1))
+				if (!Compute(p->dispatch, upscale.on ? "VideoProcessor adaptive upscale: cut state" : "VideoProcessor adaptive downscale: cut state",
+					nullptr, CUT_STATE_BODY, d, 1, v, 3, 1, 1))
 				{
 					++failures;
 					return unchanged;
@@ -1192,118 +949,13 @@ float rs_slope(float y)
 				{
 					advancedSequence = sequence;
 					cutContinuous = true;
+					stats.valid = true;
+					stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
 				}
-				if (!UpdateMotionMap(p->dispatch, advance > 0.5f))
+				// 4. 8-3: the temporal grain map (downscale only; reads state.a > 1.5 cut flag).
+				if (!upscale.on && !UpdateMap(p->dispatch, advance > 0.5f))
 					++failures;
-			}
-			else
-			{
-				const float advance = sequence != advancedSequence ? 1.0f : 0.0f;
-				// FIX-X5-CUT-P4 / C5: the cut event of this new source frame is the shared one (the scene product), asked once per advance.
-				float cutIn = 0.0f;
-				if (advance > 0.5f)
-					cutIn = ResolveCut() ? 1.0f : 0.0f;
-				const bool native = NativeStatsReadback();
-				// Native: a ring slot for this source frame's statistics (none free: skipped, never
-				// waited for); otherwise the one libplacebo buffer when it is free.
-				const int statsSlot = native && advance > 0.5f ? statsSchedule.Claim(++statsFrames) : -1;
-				const bool writeStats = native ? statsSlot >= 0 : advance > 0.5f && readback && !readbackPending;
-				const float writeStatsF = writeStats ? 1.0f : 0.0f;
-				const float total = static_cast<float>(w) * static_cast<float>(h);
-				const float alpha = OnePole::AlphaForMs(frameSeconds * 1000.0f, settings.grainSmoothMs, OnePole::DtRule::AsGiven);
-				pl_buffer_var outVar{};
-				outVar.var = pl_var_vec4("ad_out");
-				outVar.layout = pl_std430_layout(0, &outVar.var);
-				pl_shader_desc d[6] = { Sampled("partial_in", partial, false),
-					Storage("state_io", state, PL_DESC_ACCESS_READWRITE), pl_shader_desc{} };
-				int numDescriptors = 2;
-				if (native)
-				{
-					// The image is always bound (the shader text stays one); written only when a slot
-					// was claimed (write_stats).
-					d[2] = Storage("ad_stats_img", statsNative->Target(statsSlot >= 0 ? statsSlot : 0));
-					numDescriptors = 3;
-				}
-				else if (readback)
-				{
-					d[2].desc.name = "ad_stats";
-					d[2].desc.type = PL_DESC_BUF_STORAGE;
-					d[2].desc.access = PL_DESC_ACCESS_WRITEONLY;
-					d[2].binding.object = readback;
-					d[2].buffer_vars = &outVar;
-					d[2].num_buffer_vars = 1;
-					d[2].memory = PL_MEMORY_COHERENT;
-					numDescriptors = 3;
-				}
-				// X5-GRAIN-P10: the shared products (P10 N, P11 meanY and flat coverage) when supplied; else the
-				// private Laplacian estimate (visible: LastGrainFromSharedProducts() false, the stage status line).
-				// Gate cb-u1 r1 MUST 6: P10 N is in the source code domain, so it maps onto the ramp's Laplacian units only when
-				// the measure domain is the gamma code domain (mode 0). A linear or HDR measure keeps the private estimate, visibly.
-				const bool supplied = grainSource.Valid();
-				const bool shared = supplied && domain.mode < 0.5f;
-				grainDomainRefused = supplied && !shared;
-				const float blockPx = static_cast<float>(grainSource.blockPx);
-				const float codeScale = grainSource.codeToEightBit;
-				const float cropLo[2] = { (std::min)(grainSource.sourceCrop.x0, grainSource.sourceCrop.x1),
-					(std::min)(grainSource.sourceCrop.y0, grainSource.sourceCrop.y1) };
-				const float cropHi[2] = { (std::max)(grainSource.sourceCrop.x0, grainSource.sourceCrop.x1),
-					(std::max)(grainSource.sourceCrop.y0, grainSource.sourceCrop.y1) };
-				if (shared)
-				{
-					d[3] = Sampled("p10_blocks", grainSource.p10Blocks, false);
-					d[4] = Sampled("p11_s0", grainSource.p11Stats0, false);
-					d[5] = Sampled("p11_s4", grainSource.p11Stats4, false);
-				}
-				const pl_shader_var v[13] = {
-					{ pl_var_float("write_stats"), &writeStatsF, true },
-					{ pl_var_float("advance"), &advance, true },
-					{ pl_var_float("cut_in"), &cutIn, true },
-					{ pl_var_float("total_pixels"), &total, true },
-					{ pl_var_float("grain_lo"), &settings.grainLo, true },
-					{ pl_var_float("grain_hi"), &settings.grainHi, true },
-					{ pl_var_float("grain_floor"), &settings.grainFloor, true },
-					{ pl_var_float("smooth_alpha"), &alpha, true },
-					{ pl_var_float("shadow_bias"), &settings.shadowBias, true },
-					{ pl_var_float("block_px"), &blockPx, true },
-					{ pl_var_float("p10_scale"), &codeScale, true },
-					{ pl_var_vec2("crop_lo"), cropLo, true },
-					{ pl_var_vec2("crop_hi"), cropHi, true } };
-				static const std::string p10Define = std::string("#define AD_P10 1\n#define ENERGY_PER_SIGMA ") +
-					std::to_string(kEdgeEnergyPerSigma) + "\n";
-				static const std::string finalImgHeader = std::string("#define AD_STATS_IMG 1\n") + FinalHeader();
-				static const std::string finalP10Header = p10Define + FinalHeader();
-				static const std::string finalImgP10Header = p10Define + finalImgHeader;
-				const char* finalHeader = shared ? (native ? finalImgP10Header.c_str() : finalP10Header.c_str()) :
-					(native ? finalImgHeader.c_str() : FinalHeader().c_str());
-				// Shared memory: ad_total[256] (vec4) [+ ad_p10[256] (vec2) when AD_P10].
-				const size_t finalShmem = sizeof(float) * 256u * (shared ? 6u : 4u);
-				if (numDescriptors != 3 || !Compute(p->dispatch, "VideoProcessor adaptive downscale: grain",
-					finalHeader, FinalBody().c_str(), d, shared ? 6 : 3, v, shared ? 13 : 8, 1, 1, finalShmem))
-				{
-					if (statsSlot >= 0)
-						statsSchedule.Release(statsSlot);
-					++failures;
-					return unchanged;
-				}
-				grainFromShared = shared;
-				if (statsSlot >= 0 && statsSlot < kStatsSlots)
-					statsSlotBound[statsSlot] = shared;
-				if (statsSlot >= 0)
-					statsNative->QueueDeferred(statsSlot);   // this pass runs inside libplacebo's frame: the native copy follows the frame (NativeReadback.h)
-				if (advance > 0.5f)
-				{
-					advancedSequence = sequence;
-					cutContinuous = true;   // C5: the next ask covers the frames since this one
-					if (writeStats && !native)
-					{
-						readbackPending = true;
-						readbackBound = shared;
-					}
-				}
-				// 4. 8-3: the map, after the scalar (it reads the cut flag).
-				if (!UpdateMap(p->dispatch, advance > 0.5f))
-					++failures;
-				// The motion-adapted factor map (after the scalar: it reads the cut flag).
+				// The motion-adapted factor map (reads state.a > 1.5 cut flag).
 				if (!UpdateMotionMap(p->dispatch, advance > 0.5f))
 					++failures;
 			}
@@ -1623,12 +1275,18 @@ float rs_slope(float y)
 			const char* floorCause = motionFloor ? MotionFloorCause(vectorsInvalid, motionState, motionReady,
 				motionSequence == sequence, motionMap[motionIndex] != nullptr) : nullptr;
 			motionFloorCause = motionFloor ? std::string(floorCause ? floorCause : "no motion map") : std::string();
-			// Switch-over + M2 (grain-consumes-cb-u1): kP10gGrainLevel is in the source gamma code domain; refuse visibly on
-			// linear/HDR measure domains (domain.mode >= 0.5f) so N_b is never silently mis-scaled, falling back to grain_floor.
-			const bool grainLevelSupplied = upscale.on && grainLevel.level != nullptr;
+			// G9 + M2 (grain-consumes-cb-u1): both upscale and downscale read kP10gGrainLevel (source gamma code domain);
+			// refuse visibly on linear/HDR measure domains (domain.mode >= 0.5f), falling back to grain_floor.
+			const bool grainLevelSupplied = grainLevel.level != nullptr;
 			const bool grainPublished = grainLevelSupplied && domain.mode < 0.5f;
 			publishedGrainUsed = grainPublished;
 			publishedGrainDomainRefused = grainLevelSupplied && !grainPublished;
+			stats.valid = true;
+			stats.grainBound = grainLevelSupplied;
+			stats.grainFromShared = grainPublished;
+			stats.grainScale = grainPublished ? 1.0f : settings.grainFloor;
+			stats.meanW = (upscale.on ? upscale.wBase : settings.wBase) * stats.grainScale;
+			stats.meanLuma = lastApl > 0.0f ? lastApl : 0.0f;
 			if (grainPublished) d.push_back(Sampled("grain_level", grainLevel.level, false));   // RGBA32F: texelFetch only
 			if (stabilise)
 			{
@@ -1658,11 +1316,11 @@ float rs_slope(float y)
 				(upscale.oneAxis ? std::string() : HybridBlend::WeightGlsl()) +
 				(upscale.superresAlpha ? "#define AD_SUPERRES_ALPHA 1\n" : "") +
 				(upscale.oneAxis ? "#define AD_FAITHFUL_ONLY 1\n" : "") +
-				(motionFloor ? "#define AD_MOTION_FLOOR 1\n" : "") +
-				(grainPublished ? "#define AD_GRAIN_PUBLISHED 1\n" : "") : std::string();
+				(motionFloor ? "#define AD_MOTION_FLOOR 1\n" : "") : std::string();
 			const bool guard = stabilise && settings.residualGrainGuard;
 			const std::string header = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
 				std::string(NONFINITE_GLSL) + upHeader +
+				(grainPublished ? std::string("#define AD_GRAIN_PUBLISHED 1\n") : std::string()) +
 				(useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
 				(anyNlsHelper ? nlsHeader : std::string()) +
@@ -1737,8 +1395,7 @@ float rs_slope(float y)
 			const float grainCrop[4] = { gc.x0, gc.y0, gc.x1 - gc.x0, gc.y1 - gc.y0 };
 			const float grainLevelScale = GrainLevelEnergyScale(grainLevel.codeToEightBit);
 			const float grainBlockPx = static_cast<float>(grainLevel.blockPx > 0 ? grainLevel.blockPx : 16);
-			if (upscale.on)
-				v.push_back({ pl_var_float("grain_floor"), &settings.grainFloor, true });   // published or not (the floor)
+			v.push_back({ pl_var_float("grain_floor"), &settings.grainFloor, true });   // G9: both upscale & downscale read grain_floor
 			if (grainPublished)
 			{
 				v.push_back({ pl_var_vec4("grain_crop"), grainCrop, true });
