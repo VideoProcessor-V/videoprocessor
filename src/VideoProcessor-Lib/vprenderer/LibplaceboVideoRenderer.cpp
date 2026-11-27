@@ -21246,7 +21246,9 @@ releaseDriftBaseRetention =
                 dejudderExtras.dejudderNlsRetrySequence = sourceSequence;
                 occlusionMaskHook.SetFrame(nullptr, renderImage.crop, linearFallbackCrop);
                 assembleOverlays();
-            }, [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) { return Vpv::HostAccess::DrawFrame(*this, source, destination, parameters, image, sourceSequence, nextSourceSequence, cadenceRepeat); });   // VPV-HOOK
+            }, [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) {
+                return Vpv::HostAccess::DrawFrame(*this, source, destination, parameters, image, sourceSequence, nextSourceSequence, cadenceRepeat);   // VPV-HOOK
+            });
         bool rendered = hookRender.rendered;
         repeatReuse.NoteRendered(repeatReuse.Key(), rendered && !hookRender.retried);   // WP-24 call 3 of 3
         s3Guard.Release();
