@@ -361,31 +361,14 @@ if (li == 0u) {
 }
 )GLSL";
 
-		const char* const GRAIN_BODY = R"GLSL(
+		// W4-4 (U1 cleanup): retired private GRAIN_BODY neighbourhood-minimum estimator. When shared P11 re_s4.w is
+		// absent, emit the neutral sentinel (-1) so REF_BODY holds unit gain (1, 1, 1, 0) visibly without running a
+		// private backup grain estimator; default output when P11 re_s4 is present stays 100% bit-identical.
+		const char* const GRAIN_ABSENT_BODY = R"GLSL(
 ivec2 t = ivec2(gl_GlobalInvocationID.xy);
-ivec2 ts = textureSize(stats_b, 0);
-if (t.x < ts.x && t.y < ts.y) {
-    vec4 self = texelFetch(stats_b, t, 0);
-    if (self.x < 0.0) {
-        imageStore(grain_out, t, vec4(-1.0, -1.0, 0.0, 0.0));
-    } else {
-        float m1 = 3.0e38, m2 = 3.0e38;
-        bool anyValid = false;
-        for (int dy = -NG; dy <= NG; dy++)
-            for (int dx = -NG; dx <= NG; dx++) {
-                vec2 r = texelFetch(stats_b, clamp(t + ivec2(dx, dy), ivec2(0), ts - ivec2(1)), 0).xy;
-                if (r.x >= 0.0 && r.y >= 0.0) {
-                    m1 = min(m1, r.x);
-                    m2 = min(m2, r.y);
-                    anyValid = true;
-                }
-            }
-        if (!anyValid)
-            imageStore(grain_out, t, vec4(-1.0, -1.0, 0.0, 0.0));
-        else
-            imageStore(grain_out, t, vec4(CAL1 * m1, CAL2 * m2, self.z, 1.0));
-    }
-}
+ivec2 ts = imageSize(grain_out);
+if (t.x < ts.x && t.y < ts.y)
+    imageStore(grain_out, t, vec4(-1.0, -1.0, 0.0, 0.0));
 )GLSL";
 
 		// The previous frame's position of a tile's content (FIELD: the de-judder's vector at the
@@ -1229,14 +1212,18 @@ if (p.x < sz.x && p.y < sz.y) {
 				if (!Pass(dispatch, "VideoProcessor texture restore: band energy fallback", header, BAND_FALLBACK_BODY, d, nd, v, nv, tw, th, shmem))
 					return fail("the statistics pass failed");
 			}
-			// 5: GRAIN (runs on fallback or s2-only P11; skipped when P11 re_s4.w supplies N directly).
+			// 5: W4-4 (U1 cleanup): when P11 re_s4.w is absent, never run a private backup estimator;
+			// emit neutral unit-gain tiles visibly (default output with P11 re_s4 present is bit-identical).
 			if (needGrainPass)
 			{
-				const std::string header = "#define NG " + std::to_string(kGrainNeighbourhood) + "\n#define CAL1 " + Num(kGrainCal1) +
-					"\n#define CAL2 " + Num(kGrainCal2) + "\n";
-				const pl_shader_desc d[2] = { Sampled("stats_b", m.statsB), Storage("grain_out", m.grain) };
-				if (!Pass(dispatch, "VideoProcessor texture restore: grain level", header, GRAIN_BODY, d, 2, nullptr, 0, (tw + 15) / 16, (th + 15) / 16, 0))
-					return fail("the grain level pass failed");
+				if (useP11)
+				{
+					++p11EnergyFallbacks;
+					lastP11EnergyFallback = "P11 re_s4 absent: neutral unit-gain fallback";
+				}
+				const pl_shader_desc d[1] = { Storage("grain_out", m.grain) };
+				if (!Pass(dispatch, "VideoProcessor texture restore: neutral fallback", std::string(), GRAIN_ABSENT_BODY, d, 1, nullptr, 0, (tw + 15) / 16, (th + 15) / 16, 0))
+					return fail("the neutral fallback pass failed");
 			}
 			// 6: FRAME.
 			{
