@@ -9,6 +9,8 @@
 
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
 
+#include <libplacebo/shaders/custom.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
