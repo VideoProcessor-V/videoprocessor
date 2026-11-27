@@ -1108,9 +1108,9 @@ if (g.x < sz.x && g.y < sz.y) {
 					{
 						const size_t idx = (static_cast<size_t>(y) * W + x) * 4u;
 						const bool peak = (x == 8 && y == 8);
-						warm[idx + 0] = peak ? 0.95f : 0.82f;
-						warm[idx + 1] = peak ? 0.72f : 0.62f;
-						warm[idx + 2] = peak ? 0.35f : 0.30f;
+						warm[idx + 0] = peak ? 0.98f : 0.86f;
+						warm[idx + 1] = peak ? 0.82f : 0.72f;
+						warm[idx + 2] = peak ? 0.36f : 0.31f;
 						warm[idx + 3] = 1.0f;
 					}
 				}

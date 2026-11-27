@@ -657,7 +657,7 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			const int w = 128, h = 96;
+			const int w = 128, h = 768;   // >= 764 lines so RegionEvidence::BlockSizeFor(h) == 16 (scale == 1.0)
 			const Dims d{ uint32_t(w), uint32_t(h) };
 			const std::vector<uint16_t> codes = Codes(w, h, 202604u);
 

@@ -3810,8 +3810,8 @@ namespace VideoProcessorTest
 			// Bandlimited smooth checkerboard in A with extended-range BTB (-0.12) and WTW (+1.18) sentinel patches,
 			// plus crisp subtitle pattern inside held rect [240, 320, 400, 360).
 			auto patternA = [](double x, double y) -> float {
-				const double k = 2.0 * 3.14159265358979323846 / 16.0;
-				return static_cast<float>(0.5 + 0.35 * std::sin(k * x) * std::sin(k * y));
+				const double k = 2.0 * 3.14159265358979323846 / 8.0;
+				return static_cast<float>(0.5 + 0.45 * std::sin(k * x) * std::sin(k * y));
 			};
 			std::vector<float> cachedRgba(size_t(width) * size_t(height) * 4u, 0.0f);
 			for (int y = 0; y < height; ++y)

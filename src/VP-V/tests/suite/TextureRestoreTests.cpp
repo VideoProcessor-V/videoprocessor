@@ -2329,8 +2329,8 @@ namespace TextureRestoreTestsNs
 			const int p11W = (W + p11B - 1) / p11B, p11H = (H + p11B - 1) / p11B;
 			const size_t nb = static_cast<size_t>(p11W) * static_cast<size_t>(p11H);
 			// Frame 1 (701) carries real sharp I-frame P11 so live restoration references exist; Frame 2 (702) carries
-			// poisoned stage-0 P11 with suppressed current band energy (0.01 code^2 << sharp reference) that falsely
-			// over-boosts Frame 2 toward cap=1.5 if consumed without declining!
+			// poisoned stage-0 P11 with zeroed fine-band energy (e1 = 0) and suppressed grain (N = 6 << sharp N) while
+			// keeping mid-band e2 above kMidLossHi so tiles do not self-restart and over-boost Frame 2 to cap=1.5 if consumed!
 			GrainSplit::Plane sharpPl(W, H);
 			for (int y = 0; y < H; ++y)
 				for (int x = 0; x < W; ++x)
@@ -2346,13 +2346,16 @@ namespace TextureRestoreTestsNs
 				sharpS4[i * 4u + 2u] = 1.0f;
 				sharpS4[i * 4u + 3u] = static_cast<float>(sharpSp.N[i]);
 			}
-			std::vector<float> p11S2(nb * 4u, 0.01f);
+			std::vector<float> p11S2(nb * 4u, 0.0f);
 			std::vector<float> p11S4(nb * 4u, 0.0f);
 			for (size_t i = 0; i < nb; ++i)
 			{
+				p11S2[i * 4u + 0u] = 0.0f;
+				p11S2[i * 4u + 1u] = static_cast<float>((std::max)(30.0, 0.72 * sharpSp.e2[i]));
+				p11S2[i * 4u + 2u] = 0.0f;
 				p11S4[i * 4u + 0u] = 1.0f;
 				p11S4[i * 4u + 2u] = 1.0f;
-				p11S4[i * 4u + 3u] = 0.01f;
+				p11S4[i * 4u + 3u] = 6.0f;
 			}
 			pl_tex_params tp{};
 			tp.w = p11W; tp.h = p11H; tp.format = pl_find_named_fmt(gpu, "rgba32f"); tp.sampleable = true;
@@ -2819,7 +2822,11 @@ namespace TextureRestoreBandFromBaseNs
 				rawHalfKey.width = static_cast<uint32_t>(HW);
 				rawHalfKey.height = static_cast<uint32_t>(HH);
 				rawHalfKey.sigmaPx = BFB::HalfSigma(fullSigma);
+				rawHalfKey.law = VpUnit::BandMemo::Law::Taps;
 				rawHalfKey.edge = BFB::EdgeMode::Replicate;
+				rawHalfKey.factor = 3.5;
+				rawHalfKey.minOne = true;
+				rawHalfKey.eps = 1e-9;
 				VpUnit::BandMemo::BandKey canonHalfKey;
 				Assert::IsTrue(VpUnit::BandMemo::FromVariant(VpUnit::BandMemo::ToVariant(rawHalfKey), &canonHalfKey),
 					L"canonical VariantKey round-trip for factor=3.5 half band");

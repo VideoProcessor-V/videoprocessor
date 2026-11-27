@@ -1467,13 +1467,18 @@ namespace VideoProcessorTest
 				for (float v : outPx)
 					Assert::IsTrue(std::isfinite(v), L"all output float32 channels must remain finite");
 
+				auto blendDomain = [gammaLight](float v) -> double {
+					const double c = static_cast<double>(v);
+					return gammaLight ? c : (c > 0.0 ? std::pow(c, 2.2) : 0.0);
+				};
 				double num = 0.0, den = 0.0;
 				for (int y = y0; y < y1; ++y)
 					for (int x = x0; x < x1; ++x)
 					{
 						const size_t idx = (static_cast<size_t>(y) * kDw + x) * 4u + 1u;
-						const double ds = static_cast<double>(ssimPx[idx]) - static_cast<double>(faithPx[idx]);
-						const double dobs = static_cast<double>(outPx[idx]) - static_cast<double>(faithPx[idx]);
+						const double f0 = blendDomain(faithPx[idx]);
+						const double ds = blendDomain(ssimPx[idx]) - f0;
+						const double dobs = blendDomain(outPx[idx]) - f0;
 						num += dobs * ds;
 						den += ds * ds;
 					}
