@@ -743,24 +743,29 @@ namespace VideoProcessorTest
 					L"steady consecutive pair (2->3) must reuse cached plane 2 and upload only 1 plane");
 				Assert::AreEqual(uint64_t(2), gpuCounters.photoGpuRuns.load());
 
-				// Pair 3 (3 -> 4) with cut = true: InvalidateCache() forces full 2-plane upload before AND after cut!
+				// Pair 3 (3 -> 4) with cut = true: GlobalModelFit skips photometric refinement on a scene cut (0 uploads,
+				// photoGpuRuns unchanged) AND CameraFitWorker calls InvalidateCache(), evicting Pair 2's cached plane 3.
 				rig.PublishInputs(4);
 				Assert::IsTrue(worker.Submit(makeJob(4, 3, 4, trueTx + bias, luma[3], luma[4], true)));
 				Assert::AreEqual(size_t(1), worker.ProcessQueued());
-				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(),
-					L"cut = true must call InvalidateCache() and upload 2 planes");
+				Assert::AreEqual(0, worker.LastPhotoUploadedPlanesForTest(),
+					L"cut = true skips photometric refinement and resets last uploaded plane count to 0");
+				Assert::AreEqual(uint64_t(2), gpuCounters.photoGpuRuns.load(), L"cut = true does not run GPU photometric refinement");
 
-				// Pair 4 (4 -> 5, post-cut): post-cut cache clear forces 2 planes once, then Pair 5 (5 -> 6) resumes 1-plane reuse!
+				// Pair 4 (3 -> 5, post-cut, reusing fromId = 3 that was cached as id[1] in Pair 2): proves cut = true genuinely
+				// called InvalidateCache() (without invalidation, fromId = 3 would hit cache and upload only 1 plane instead of 2!).
 				rig.PublishInputs(5);
-				Assert::IsTrue(worker.Submit(makeJob(5, 4, 5, trueTx + bias, luma[4], luma[5], false)));
+				Assert::IsTrue(worker.Submit(makeJob(5, 3, 5, trueTx + bias, luma[3], luma[4], false)));
 				Assert::AreEqual(size_t(1), worker.ProcessQueued());
-				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(), L"first pair after cut uploads 2 fresh planes");
+				Assert::AreEqual(2, worker.LastPhotoUploadedPlanesForTest(), L"first pair after cut uploads 2 fresh planes even when reusing prior id 3");
+				Assert::AreEqual(uint64_t(3), gpuCounters.photoGpuRuns.load());
 
-				const auto luma6 = renderAt(trueTx * 6, 16);
+				// Pair 5 (5 -> 6): resumes 1-plane steady cache reuse (reusing cached plane 5 holding luma[4], uploading luma[5] as id 6).
 				rig.PublishInputs(6);
-				Assert::IsTrue(worker.Submit(makeJob(6, 5, 6, trueTx + bias, luma[5], luma6, false)));
+				Assert::IsTrue(worker.Submit(makeJob(6, 5, 6, trueTx + bias, luma[4], luma[5], false)));
 				Assert::AreEqual(size_t(1), worker.ProcessQueued());
 				Assert::AreEqual(1, worker.LastPhotoUploadedPlanesForTest(), L"pair (5->6) resumes 1-plane steady cache reuse");
+				Assert::AreEqual(uint64_t(4), gpuCounters.photoGpuRuns.load());
 
 				// Same-ID stale-cache negative control vs ResetRenderPosition() invalidation:
 				// Construct a brand-new opposite pan (-8.0 px) reusing sequence IDs (fromId = 5, toId = 6).
