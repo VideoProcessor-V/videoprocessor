@@ -72,6 +72,7 @@ namespace Vpv
 				int32_t width = 0;                      // the frame width in pixels (0 = not delivered)
 				bool dvTunnel = false;                  // the raw frame is a Dolby Vision tunnel picture
 				bool dvHighAligned = false;             // ... with RGB8 in the high eight bits of the channels
+				bool fullRange = false;                 // H-02: raw / DV tunnel sample range (true = FULL)
 			};
 
 			// Decodes one walk frame (the capture payload lives in the opaque extension slot).
@@ -90,6 +91,7 @@ namespace Vpv
 				e.height = p->earlyHeight;
 				e.dvTunnel = p->dvTunnelRaw;
 				e.dvHighAligned = p->dvTunnelHighAligned;
+				e.fullRange = p->rawFullRange;
 			}
 
 			struct Stats

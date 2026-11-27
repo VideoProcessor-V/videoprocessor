@@ -54,6 +54,9 @@ namespace Vpv
 			// eight bits of the r210 channels.
 			bool dvTunnelRaw = false;
 			bool dvTunnelHighAligned = false;
+			// H-02 / G5: sample range of the raw capture / DV tunnel frame (true = VideoFrameSampleRange::FULL),
+			// propagated into SourceRing::Entry so queued P13 GPU unpack honors Cause::FullRangeYuv and DV_FULL_BODY.
+			bool rawFullRange = false;
 		};
 
 		// The slot's content (null: none).

@@ -1102,13 +1102,9 @@ public:
         }
         AcquireCause cause = AcquireCause::None;
         if (!ok) {
-            if (out.pending) {
-                cause = AcquireCause::ReadbackPending;
-            } else if (fill.hybridViewOrOwned && gpuContext && gpuContext->OverGrant()) {
-                cause = AcquireCause::OverBudget;
-            } else {
-                cause = AcquireCause::OwnerDeclined;
-            }
+            cause = out.pending ? AcquireCause::ReadbackPending
+                  : (fill.hybridViewOrOwned && gpuContext && gpuContext->OverGrant()
+                     ? AcquireCause::OverBudget : AcquireCause::OwnerDeclined);
         }
         // W23-SK-M1: if the memo invalidated / bumped epoch / discarded this entry while the fill ran unlocked,
         // refuse the stale result cleanly (never publish stale epoch data, never increment filledAtRead, never call Served).

@@ -235,13 +235,13 @@ namespace Vpv
 			unpackReq.width = entry.width;
 			unpackReq.height = entry.height;
 			unpackReq.rowBytes = entry.rawRowBytes;
+			unpackReq.fullRange = entry.fullRange;
 			const VideoFrameEncoding enc = static_cast<VideoFrameEncoding>(entry.rawEncoding);
 			if (entry.dvTunnel)
 			{
 				unpackReq.packing = SourceUnpack::Packing::DvTunnel;
 				unpackReq.container = enc;
 				unpackReq.rgbBitAlignment = entry.dvHighAligned ? 1 : 2;
-				unpackReq.fullRange = false;
 				unpackReq.chromaSubsampleY = 1;
 			}
 			else

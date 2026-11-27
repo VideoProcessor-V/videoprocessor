@@ -105,7 +105,7 @@ namespace VpLaneProducts
 
 	struct RegionStatsKernel::P16Pool
 	{
-		struct Slot
+		struct TexPair
 		{
 			pl_tex block = nullptr;    // u6: re_p16_block (rgba32f, gw x gh)
 			pl_tex period = nullptr;   // u7: re_p16_period (rgba32f, gw x gh)
@@ -114,8 +114,65 @@ namespace VpLaneProducts
 			bool hostReadable = false;
 			uint64_t bytes = 0;
 		};
-		std::array<Slot, kP16RingSlots> slots{};
-		bool alive = true;
+		std::mutex mutex;
+		pl_gpu gpu = nullptr;
+		bool abandoned = false;
+		std::array<std::shared_ptr<TexPair>, kP16RingSlots> slots{};
+		std::vector<std::shared_ptr<TexPair>> graveyard;   // M-03: replaced pairs still pinned externally (use_count > 1)
+		std::vector<std::unique_ptr<TexPair>> retired;     // unpinned pairs queued for GPU-legal pl_tex_destroy
+
+		void DrainRetired(pl_gpu activeGpu)
+		{
+			// Drop any graveyard pair whose external keepAlive has been released (custom deleter pushes it to retired).
+			std::vector<std::shared_ptr<TexPair>> stillPinned;
+			for (std::shared_ptr<TexPair>& p : graveyard)
+			{
+				if (p && p.use_count() > 1)
+					stillPinned.push_back(std::move(p));
+			}
+			graveyard.swap(stillPinned);
+
+			for (;;)
+			{
+				std::vector<std::unique_ptr<TexPair>> dead;
+				{
+					std::lock_guard<std::mutex> lk(mutex);
+					if (retired.empty())
+						break;
+					dead.swap(retired);
+				}
+				for (std::unique_ptr<TexPair>& p : dead)
+				{
+					if (p && activeGpu != nullptr)
+					{
+						if (p->block != nullptr)
+							pl_tex_destroy(activeGpu, &p->block);
+						if (p->period != nullptr)
+							pl_tex_destroy(activeGpu, &p->period);
+					}
+				}
+			}
+		}
+
+		void Abandon()
+		{
+			std::vector<std::unique_ptr<TexPair>> leftover;
+			{
+				std::lock_guard<std::mutex> lk(mutex);
+				abandoned = true;
+				gpu = nullptr;
+				leftover.swap(retired);
+			}
+			for (std::unique_ptr<TexPair>& p : leftover)
+			{
+				if (p)
+				{
+					p->block = nullptr;
+					p->period = nullptr;
+				}
+			}
+			graveyard.clear();
+		}
 	};
 
 	RegionStatsKernel::~RegionStatsKernel()
@@ -124,7 +181,10 @@ namespace VpLaneProducts
 		if (m_host != nullptr)
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(m_host);
 		if (m_p16Pool)
-			m_p16Pool->alive = false;
+		{
+			m_p16Pool->Abandon();
+			m_p16Pool.reset();
+		}
 	}
 
 	bool RegionStatsKernel::LastP16Output(VpUnit::CodingEvidence::GpuBlockOutput* out) const
@@ -161,18 +221,41 @@ namespace VpLaneProducts
 		outKeepAlive.reset();
 		if (!gpu || gw <= 0 || gh <= 0)
 			return false;
-		if (!m_p16Pool || !m_p16Pool->alive)
-			m_p16Pool = std::make_shared<P16Pool>();
-		P16Pool::Slot& s = m_p16Pool->slots[static_cast<size_t>(seq % kP16RingSlots)];
-		if (s.block == nullptr || s.period == nullptr || s.gw != gw || s.gh != gh || s.hostReadable != hostReadable)
+		if (!m_p16Pool || m_p16Pool->abandoned || m_p16Pool->gpu != gpu)
 		{
-			if (s.block != nullptr)
-				pl_tex_destroy(gpu, &s.block);
-			if (s.period != nullptr)
-				pl_tex_destroy(gpu, &s.period);
-			if (m_p16AllocBytes >= s.bytes)
-				m_p16AllocBytes -= s.bytes;
-			s = P16Pool::Slot();
+			if (m_p16Pool)
+			{
+				for (std::shared_ptr<P16Pool::TexPair>& s : m_p16Pool->slots)
+				{
+					if (s && s.use_count() > 1)
+						m_p16Pool->graveyard.push_back(std::move(s));
+					else
+						s.reset();
+				}
+				m_p16Pool->DrainRetired(m_p16Pool->gpu);
+				m_p16Pool->Abandon();
+				m_p16AllocBytes = 0;
+			}
+			m_p16Pool = std::make_shared<P16Pool>();
+			m_p16Pool->gpu = gpu;
+		}
+		else
+		{
+			m_p16Pool->DrainRetired(gpu);
+		}
+		std::shared_ptr<P16Pool::TexPair>& s = m_p16Pool->slots[static_cast<size_t>(seq % kP16RingSlots)];
+		if (!s || s->block == nullptr || s->period == nullptr || s->gw != gw || s->gh != gh || s->hostReadable != hostReadable)
+		{
+			if (s)
+			{
+				if (m_p16AllocBytes >= s->bytes)
+					m_p16AllocBytes -= s->bytes;
+				if (s.use_count() > 1)
+					m_p16Pool->graveyard.push_back(std::move(s));
+				else
+					s.reset();
+				m_p16Pool->DrainRetired(gpu);
+			}
 			GpuTexBackend backend(gpu, hostReadable);
 			const VpSkeleton::TexShape shape{ uint32_t(gw), uint32_t(gh), VpSkeleton::TexFormat::RGBA32F };
 			pl_tex blk = backend.Create(shape);
@@ -188,17 +271,39 @@ namespace VpLaneProducts
 				m_error = "P16 u7 period texture: " + backend.lastError;
 				return false;
 			}
-			s.block = blk;
-			s.period = per;
-			s.gw = gw;
-			s.gh = gh;
-			s.hostReadable = hostReadable;
-			s.bytes = static_cast<uint64_t>(kP16Uavs) * VpSkeleton::ShapeBytes(shape);
-			m_p16AllocBytes += s.bytes;
+			std::unique_ptr<P16Pool::TexPair> rawPair(new P16Pool::TexPair());
+			rawPair->block = blk;
+			rawPair->period = per;
+			rawPair->gw = gw;
+			rawPair->gh = gh;
+			rawPair->hostReadable = hostReadable;
+			rawPair->bytes = static_cast<uint64_t>(kP16Uavs) * VpSkeleton::ShapeBytes(shape);
+			const uint64_t pairBytes = rawPair->bytes;
+			std::weak_ptr<P16Pool> weakPool = m_p16Pool;
+			s = std::shared_ptr<P16Pool::TexPair>(
+				rawPair.release(),
+				[weakPool](P16Pool::TexPair* p)
+				{
+					if (!p)
+						return;
+					std::unique_ptr<P16Pool::TexPair> own(p);
+					if (std::shared_ptr<P16Pool> pool = weakPool.lock())
+					{
+						std::lock_guard<std::mutex> lk(pool->mutex);
+						if (!pool->abandoned && pool->gpu != nullptr)
+						{
+							pool->retired.push_back(std::move(own));
+							return;
+						}
+					}
+					own->block = nullptr;
+					own->period = nullptr;
+				});
+			m_p16AllocBytes += pairBytes;
 		}
-		outBlock = s.block;
-		outPeriod = s.period;
-		outKeepAlive = std::static_pointer_cast<void>(m_p16Pool);
+		outBlock = s->block;
+		outPeriod = s->period;
+		outKeepAlive = std::static_pointer_cast<void>(s);
 		return true;
 	}
 
@@ -519,18 +624,17 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		m_lastP16 = VpUnit::CodingEvidence::GpuBlockOutput();
 		if (m_p16Pool)
 		{
-			m_p16Pool->alive = false;
-			if (gpu != nullptr)
+			// M-03: move externally-pinned slots (use_count > 1) to graveyard instead of calling pl_tex_destroy while
+			// an external keepAlive still references them; drain all unpinned pairs cleanly on this GPU-legal thread.
+			for (std::shared_ptr<P16Pool::TexPair>& s : m_p16Pool->slots)
 			{
-				for (P16Pool::Slot& s : m_p16Pool->slots)
-				{
-					if (s.block != nullptr)
-						pl_tex_destroy(gpu, &s.block);
-					if (s.period != nullptr)
-						pl_tex_destroy(gpu, &s.period);
-					s = P16Pool::Slot();
-				}
+				if (s && s.use_count() > 1)
+					m_p16Pool->graveyard.push_back(std::move(s));
+				else
+					s.reset();
 			}
+			m_p16Pool->DrainRetired(gpu);
+			m_p16Pool->Abandon();
 			m_p16Pool.reset();
 		}
 		m_p16AllocDims = VpSkeleton::Dims{ 0, 0 };
