@@ -3885,5 +3885,482 @@ namespace VideoProcessorTest
 				runFilterParityCase(483, 271, 241, 135, 4.60, -1.30, false, 613);
 			}
 		}
+
+		// =====================================================================
+		// Milestone 6 Independent Carbon High Synthetic Red-Team Test Suite
+		// =====================================================================
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M6RedTeamSteadyMadSpikeAutoInvalidatesInOneFrameAndKeyTracksFadeAndRect)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M6RedTeamSteadyMadSpikeAutoInvalidatesInOneFrameAndKeyTracksFadeAndRect)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"WARP CS 5.0 backend must be available");
+			const auto backends = ActiveBackends(rig);
+
+			struct SynthNoiseTriplet
+			{
+				int w = 0, h = 0;
+				std::vector<float> yP, yC, yN;
+
+				void Build(int lumaW, int lumaH, double grainSig, bool gaussianGrain, float ballDeltaY, uint64_t seed)
+				{
+					w = lumaW;
+					h = lumaH;
+					const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+					yP.resize(n);
+					yC.resize(n);
+					yN.resize(n);
+
+					DetRng rng(seed);
+					const double kUnitVarUniformScale = std::sqrt(12.0);
+					auto sampleNoise = [&]() -> double
+					{
+						return gaussianGrain ? rng.Normal01() : ((rng.Uniform01() - 0.5) * kUnitVarUniformScale);
+					};
+					for (size_t i = 0; i < n; ++i)
+					{
+						yP[i] = static_cast<float>(0.22 + sampleNoise() * grainSig);
+						yC[i] = static_cast<float>(0.22 + sampleNoise() * grainSig);
+						yN[i] = static_cast<float>(0.22 + sampleNoise() * grainSig);
+					}
+					if (ballDeltaY > 0.0f)
+					{
+						// Compact 2x2 half-res ball inside a single 4x4 cell [120, 67] -> (480..481, 268..269).
+						for (int dy = 0; dy < 2; ++dy)
+							for (int dx = 0; dx < 2; ++dx)
+								yC[static_cast<size_t>(268 + dy) * static_cast<size_t>(w) + static_cast<size_t>(480 + dx)] = 0.22f + ballDeltaY;
+					}
+				}
+
+				ResidualInput ToInput() const
+				{
+					ResidualInput in;
+					in.lumaPrev = yP.data();
+					in.lumaCur = yC.data();
+					in.lumaNext = yN.data();
+					in.width = w;
+					in.height = h;
+					in.sourceScale = 2.0f;
+					in.camPrevToCur = IdentityHomography();
+					in.camCurToNext = IdentityHomography();
+					in.camPrevUsable = true;
+					in.camNextUsable = true;
+					in.uniformGrainSigma = -1.0; // Trigger GPU Camera-block MAD
+					return in;
+				}
+			};
+
+			SynthNoiseTriplet quietLow, ballLow, subOverflowSpike, heavyOverflowSpike, modContrastBallLow;
+			quietLow.Build(960, 540, 0.004, false, 0.0f, 20261127601ull);
+			ballLow.Build(960, 540, 0.004, false, 0.72f, 20261127602ull);
+			// Sub-overflow unflagged Gaussian noise burst: produces ~60..140 active cells under ballLow's 0.004 MAD (> 8 and > 2x, < 256!)
+			subOverflowSpike.Build(960, 540, 0.0052, true, 0.72f, 20261127603ull);
+			// Overflowing unflagged 6.5x grain jump:
+			heavyOverflowSpike.Build(960, 540, 0.026, false, 0.72f, 20261127604ull);
+			// Moderate-contrast 2x2 ball (DeltaY = +0.065): ~10.8 sigma on true 0.004 grain, < 2.4 sigma under lagged 1/2-EMA heavy grain!
+			modContrastBallLow.Build(960, 540, 0.004, false, 0.065f, 20261127605ull);
+
+			const ResidualInput inQuietLow = quietLow.ToInput();
+			const ResidualInput inBallLow = ballLow.ToInput();
+			const ResidualInput inSubSpike = subOverflowSpike.ToInput();
+			const ResidualInput inHeavySpike = heavyOverflowSpike.ToInput();
+			const ResidualInput inModBallLow = modContrastBallLow.ToInput();
+
+			for (const D3D11Backend* be : backends)
+			{
+				FastObjectGpu gpu;
+				std::string why;
+				Assert::IsTrue(gpu.Init(be->device.Get(), &why));
+				FastObjectGpuUploader upQuiet, upBallLow, upSubSpike, upHeavy, upModBall;
+				Assert::IsTrue(upQuiet.Init(be->device.Get(), &why));
+				Assert::IsTrue(upBallLow.Init(be->device.Get(), &why));
+				Assert::IsTrue(upSubSpike.Init(be->device.Get(), &why));
+				Assert::IsTrue(upHeavy.Init(be->device.Get(), &why));
+				Assert::IsTrue(upModBall.Init(be->device.Get(), &why));
+
+				Config reuseCfg;
+				reuseCfg.enabled = true;
+				reuseCfg.enableChromaResidual = false;
+				reuseCfg.enableSteadyMadReuse = true;
+
+				GpuResidualInput gpuQuiet, gpuBallLow, gpuSubSpike, gpuHeavy, gpuModBall;
+				Assert::IsTrue(upQuiet.Upload(be->context.Get(), reuseCfg, inQuietLow, gpuQuiet, &why));
+				Assert::IsTrue(upBallLow.Upload(be->context.Get(), reuseCfg, inBallLow, gpuBallLow, &why));
+				Assert::IsTrue(upSubSpike.Upload(be->context.Get(), reuseCfg, inSubSpike, gpuSubSpike, &why));
+				Assert::IsTrue(upHeavy.Upload(be->context.Get(), reuseCfg, inHeavySpike, gpuHeavy, &why));
+				Assert::IsTrue(upModBall.Upload(be->context.Get(), reuseCfg, inModBallLow, gpuModBall, &why));
+				ResidualWorkspace gpuWs;
+
+				// -----------------------------------------------------------------
+				// 1A. Quiet-Floor Protection (<= 8 cells): a single ball entering a 0-cell quiet scene
+				//     (0 -> 1 active cell, <= 2 * kCellSizeHalfPx = 8) MUST NOT falsely invalidate steady MAD!
+				// -----------------------------------------------------------------
+				{
+					gpu.ResetMadState();
+					GpuReadbackResult rb90, rb91, rb92;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuQuiet, rb90, 90));
+					Assert::IsFalse(rb90.madReusedFromPrev);
+					Assert::AreEqual(0u, rb90.totalActiveCells);
+
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rb91, 91));
+					Assert::IsTrue(rb91.madReusedFromPrev);
+					Assert::IsTrue(rb91.totalActiveCells >= 1u && rb91.totalActiveCells <= 8u);
+
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rb92, 92));
+					Assert::IsTrue(rb92.madReusedFromPrev,
+						L"M6-1 quiet-floor guard: <= 8 active cells from a single entering ball must keep steady MAD warm");
+				}
+
+				// -----------------------------------------------------------------
+				// 1B. Sub-Overflow > 2x Active-Cell Spike (> 8 cells, < 256 cap) Auto-Invalidates in 1 Frame:
+				// -----------------------------------------------------------------
+				{
+					gpu.ResetMadState();
+					GpuReadbackResult rb100, rb101, rb102;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rb100, 100));
+					Assert::IsFalse(rb100.madReusedFromPrev);
+					Assert::AreEqual(1u, rb100.totalActiveCells);
+
+					// Frame 101: unflagged moderate noise spike (> 8 cells and > 2 * 1, without clutterOverflow):
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuSubSpike, rb101, 101));
+					Assert::IsTrue(rb101.madReusedFromPrev);
+					Assert::IsFalse(rb101.clutterOverflow, L"Sub-overflow spike must stay below maxActiveCells");
+					Assert::IsTrue(rb101.totalActiveCells > 8u && rb101.totalActiveCells > 2u * rb100.totalActiveCells,
+						L"Sub-overflow spike must exceed both 8-cell floor and 2x prior active cells");
+
+					// Mandatory Same-Input Negative Control (pre-M6 stale MAD without spike reset):
+					// Keeping frame 100's stale noise floor across frames 102..105 continues producing the elevated cell spike!
+					{
+						const double sigmaQ = reuseCfg.QuantizationSigma();
+						const double staleVar = static_cast<double>(rb100.noiseSigmaEst) * static_cast<double>(rb100.noiseSigmaEst);
+						GpuResidualInput pinnedStaleIn = gpuSubSpike;
+						pinnedStaleIn.uniformGrainSigma = std::sqrt(std::fmax(0.0, 0.5 * (staleVar - 2.0 * sigmaQ * sigmaQ)));
+						Config noReuseCfg = reuseCfg;
+						noReuseCfg.enableSteadyMadReuse = false;
+						GpuReadbackResult rbStaleCtrl;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), noReuseCfg, pinnedStaleIn, rbStaleCtrl, 1010));
+						Assert::AreEqual(rb101.totalActiveCells, rbStaleCtrl.totalActiveCells,
+							L"Negative control: without M6-1 spike invalidation, stale MAD keeps elevated false active cells on t+1");
+					}
+
+					// Frame 102 (t+1): M6-1 immediately refreshes GPU MAD in 1 frame!
+					const uint32_t reuseBefore102 = gpu.MadReuseCount();
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuSubSpike, rb102, 102));
+					Assert::IsFalse(rb102.madReusedFromPrev,
+						L"M6-1: > 2x active-cell spike (> 8 cells) must auto-invalidate madWarm so frame t+1 immediately refreshes MAD");
+					Assert::AreEqual(reuseBefore102, gpu.MadReuseCount(),
+						L"M6-1: refreshed frame t+1 must not increment MadReuseCount()");
+					Assert::IsTrue(rb102.totalActiveCells * 3u < rb101.totalActiveCells,
+						L"Refreshed MAD on t+1 must immediately suppress false noise cells");
+					ResidualOutput subRecOut;
+					Assert::IsTrue(ExtractBlobsFromGpuCells(reuseCfg, inSubSpike, rb102, gpuWs, subRecOut));
+					Assert::AreEqual(1u, subRecOut.blobCount);
+				}
+
+				// -----------------------------------------------------------------
+				// 1C. Overflowing Unflagged 6.5x Grain Spike Recovers in EXACTLY 1 Frame (vs <= 6 old lag):
+				// -----------------------------------------------------------------
+				{
+					gpu.ResetMadState();
+					GpuReadbackResult rb110, rb111, rb112, rb113;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rb110, 110));
+					Assert::IsFalse(rb110.madReusedFromPrev);
+
+					// Frame 111: reuses low-grain MAD and overflows (proving hazard is real):
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuHeavy, rb111, 111));
+					Assert::IsTrue(rb111.madReusedFromPrev);
+					Assert::IsTrue(rb111.clutterOverflow);
+					Assert::IsTrue((rb111.abstainReason & AbstainReason::ClutterOverflow) != 0u);
+
+					// Mandatory Same-Input Negative Control: stale low-grain MAD without M6-1 stays in ClutterOverflow on frame 112!
+					{
+						const double sigmaQ = reuseCfg.QuantizationSigma();
+						const double staleVar = static_cast<double>(rb110.noiseSigmaEst) * static_cast<double>(rb110.noiseSigmaEst);
+						GpuResidualInput staleHeavyIn = gpuHeavy;
+						staleHeavyIn.uniformGrainSigma = std::sqrt(std::fmax(0.0, 0.5 * (staleVar - 2.0 * sigmaQ * sigmaQ)));
+						Config noReuseCfg = reuseCfg;
+						noReuseCfg.enableSteadyMadReuse = false;
+						GpuReadbackResult rbStaleOverflow;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), noReuseCfg, staleHeavyIn, rbStaleOverflow, 1110));
+						Assert::IsTrue(rbStaleOverflow.clutterOverflow,
+							L"Negative control: un-invalidated stale MAD remains stuck in ClutterOverflow across subsequent frames");
+					}
+
+					// Frame 112 (exact 1-frame recovery, cutting old 5-frame lag to 1 frame!):
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuHeavy, rb112, 112));
+					Assert::IsFalse(rb112.madReusedFromPrev,
+						L"M6-1: ClutterOverflow during steady MAD reuse must force immediate fresh MAD on frame t+1");
+					Assert::IsFalse(rb112.clutterOverflow,
+						L"M6-1: frame t+1 must recover cleanly from ClutterOverflow in 1 frame");
+					ResidualOutput heavyRecOut;
+					Assert::IsTrue(ExtractBlobsFromGpuCells(reuseCfg, inHeavySpike, rb112, gpuWs, heavyRecOut));
+					Assert::AreEqual(1u, heavyRecOut.blobCount);
+
+					// Frame 113: steady heavy-grain stream resumes MAD reuse cleanly!
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuHeavy, rb113, 113));
+					Assert::IsTrue(rb113.madReusedFromPrev);
+					Assert::IsFalse(rb113.clutterOverflow);
+				}
+
+				// -----------------------------------------------------------------
+				// 2. Tightened Steady-MAD Cache Key (M5-AUD-L1 / M6-3):
+				//    Continuous fadeGainPrev/fadeOffsetPrev ramp, active-picture Rect crop,
+				//    quantizationStepOverride (sigmaQ), and out-of-order async Submit monotonicity!
+				// -----------------------------------------------------------------
+				{
+					gpu.ResetMadState();
+					GpuResidualInput fadeIn = gpuBallLow;
+					fadeIn.fadePrev = true;
+					fadeIn.fadeGainPrev = 0.92;
+					fadeIn.fadeOffsetPrev = 0.01;
+
+					GpuReadbackResult rbF0, rbF1, rbF2, rbF3, rbF4;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, fadeIn, rbF0, 120));
+					Assert::IsFalse(rbF0.madReusedFromPrev);
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, fadeIn, rbF1, 121));
+					Assert::IsTrue(rbF1.madReusedFromPrev, L"Identical fadePrev gain/offset must reuse steady MAD");
+
+					fadeIn.fadeGainPrev = 0.84; // Continuous fade ramp mutates gain while fadePrev stays true!
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, fadeIn, rbF2, 122));
+					Assert::IsFalse(rbF2.madReusedFromPrev, L"fadeGainPrev mutation during active fade must invalidate steady MAD");
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, fadeIn, rbF3, 123));
+					Assert::IsTrue(rbF3.madReusedFromPrev);
+
+					fadeIn.fadeOffsetPrev = 0.035; // Mutate fade offset while fadePrev & gain stay constant!
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, fadeIn, rbF4, 124));
+					Assert::IsFalse(rbF4.madReusedFromPrev, L"fadeOffsetPrev mutation during active fade must invalidate steady MAD");
+
+					// Active-picture CameraModel::Rect mutation (16:9 full -> 2.39:1 letterbox crop):
+					GpuReadbackResult rbPicSteady, rbPicCrop, rbPicCropReuse;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rbPicSteady, 125));
+					Assert::IsFalse(rbPicSteady.madReusedFromPrev); // fadePrev true -> false transition
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rbPicSteady, 126));
+					Assert::IsTrue(rbPicSteady.madReusedFromPrev);
+
+					GpuResidualInput cropIn = gpuBallLow;
+					cropIn.picture.left = 0;
+					cropIn.picture.top = 138;
+					cropIn.picture.right = 1920;
+					cropIn.picture.bottom = 942;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, cropIn, rbPicCrop, 127));
+					Assert::IsFalse(rbPicCrop.madReusedFromPrev, L"Active-picture Rect mutation must immediately invalidate steady MAD");
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, cropIn, rbPicCropReuse, 128));
+					Assert::IsTrue(rbPicCropReuse.madReusedFromPrev);
+
+					// Quantization step override mutation at identical lumaBitDepth = 10:
+					Config qOverrideCfg = reuseCfg;
+					qOverrideCfg.quantizationStepOverride = 0.004;
+					GpuReadbackResult rbQuant;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), qOverrideCfg, cropIn, rbQuant, 129));
+					Assert::IsFalse(rbQuant.madReusedFromPrev, L"sigmaQ change at same lumaBitDepth must invalidate steady MAD");
+
+					// Async out-of-order Submit(132) then Submit(131) before Collect (monotonicSubmit key):
+					GpuReadbackResult rbWarmAsync, rbAsync132, rbAsync131;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rbWarmAsync, 130));
+					Assert::IsTrue(gpu.Submit(be->context.Get(), reuseCfg, gpuBallLow, 132));
+					Assert::IsTrue(gpu.Submit(be->context.Get(), reuseCfg, gpuBallLow, 131));
+					Assert::IsTrue(gpu.Collect(be->context.Get(), true, rbAsync132));
+					Assert::IsTrue(gpu.Collect(be->context.Get(), true, rbAsync131));
+					Assert::IsTrue(rbAsync132.madReusedFromPrev);
+					Assert::IsFalse(rbAsync131.madReusedFromPrev,
+						L"Out-of-order pipelined Submit(132) -> Submit(131) must reject reuse on non-monotonic Submit");
+				}
+
+				// -----------------------------------------------------------------
+				// 3. M5-AUD-M1: FastObjectGpuUploader::Upload clears guardScratch on wantGuard: true -> false
+				// -----------------------------------------------------------------
+				{
+					const int gw = 120, gh = 68;
+					const size_t gn = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+					std::vector<uint8_t> labels(gn, static_cast<uint8_t>(CameraModel::Label::Camera));
+					// Large 2x2-block player covering ball cell (480..481, 268..269) -> src (962, 538) -> guard block (60, 33):
+					for (int by = 33; by <= 34; ++by)
+						for (int bx = 60; bx <= 61; ++bx)
+							labels[static_cast<size_t>(by) * gw + bx] = static_cast<uint8_t>(CameraModel::Label::Object);
+
+					ResidualInput guardedIn = inBallLow;
+					guardedIn.blockLabels = labels.data();
+					guardedIn.guardGridW = gw;
+					guardedIn.guardGridH = gh;
+					guardedIn.guardBlockSrcPx = 16.0;
+
+					FastObjectGpuUploader guardUploader;
+					Assert::IsTrue(guardUploader.Init(be->device.Get(), &why));
+					GpuResidualInput gpuGuarded;
+					Assert::IsTrue(guardUploader.Upload(be->context.Get(), reuseCfg, guardedIn, gpuGuarded, &why));
+					Assert::IsNotNull(guardUploader.LastGuardGrid());
+					Assert::AreEqual(gn, guardUploader.LastGuardGridSize());
+					const std::vector<uint32_t> staleGuardCopy(
+						guardUploader.LastGuardGrid(), guardUploader.LastGuardGrid() + guardUploader.LastGuardGridSize());
+
+					// Transition wantGuard: true -> false while keeping guardGridW/H populated on cpuIn!
+					ResidualInput unguardedIn = inBallLow;
+					unguardedIn.blockLabels = nullptr;
+					unguardedIn.guardGridW = gw;
+					unguardedIn.guardGridH = gh;
+					unguardedIn.guardBlockSrcPx = 16.0;
+
+					GpuResidualInput gpuUnguarded;
+					Assert::IsTrue(guardUploader.Upload(be->context.Get(), reuseCfg, unguardedIn, gpuUnguarded, &why));
+					Assert::IsNull(guardUploader.LastGuardGrid(),
+						L"M5-AUD-M1: LastGuardGrid() must return nullptr after wantGuard transitions true -> false");
+					Assert::AreEqual(static_cast<size_t>(0u), guardUploader.LastGuardGridSize(),
+						L"M5-AUD-M1: guardScratch must clear to size 0 on !wantGuard");
+
+					GpuReadbackResult rbUnguarded;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuUnguarded, rbUnguarded, 150));
+
+					// Mandatory Same-Input Negative Control: un-cleared stale guardScratch suppresses the ball!
+					{
+						ResidualInput stalePrebuiltIn = unguardedIn;
+						stalePrebuiltIn.prebuiltGuardGrid = staleGuardCopy.data();
+						ResidualWorkspace staleWs;
+						ResidualOutput staleOut;
+						Assert::IsTrue(ExtractBlobsFromGpuCells(reuseCfg, stalePrebuiltIn, rbUnguarded, staleWs, staleOut));
+						Assert::AreEqual(0u, staleOut.blobCount,
+							L"Negative control: un-cleared stale LastGuardGrid() masks out Frame 2's ball");
+					}
+
+					unguardedIn.prebuiltGuardGrid = guardUploader.LastGuardGrid();
+					ResidualWorkspace cleanWs;
+					ResidualOutput cleanOut;
+					Assert::IsTrue(ExtractBlobsFromGpuCells(reuseCfg, unguardedIn, rbUnguarded, cleanWs, cleanOut));
+					Assert::AreEqual(1u, cleanOut.blobCount,
+						L"M5-AUD-M1: cleared LastGuardGrid() must detect Frame 2's ball cleanly");
+				}
+
+				// -----------------------------------------------------------------
+				// 4. M5-AUD-M2: Stationary [0.25x, 4.0x] Variance EMA Gate Snaps Immediately on Large Noise Steps
+				// -----------------------------------------------------------------
+				{
+					gpu.ResetMadState();
+					GpuReadbackResult rbLow0;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rbLow0, 160));
+					for (uint64_t step = 1; step <= static_cast<uint64_t>(kWindowAheadMax); ++step)
+					{
+						GpuReadbackResult rbTmp;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuBallLow, rbTmp, 160 + step));
+						Assert::IsTrue(rbTmp.madReusedFromPrev);
+					}
+
+					// Cadence refresh frame 167 (sameStream == true): upward 6.5x grain step (> 4.0x variance) must SNAP!
+					GpuReadbackResult rbUpRefresh, rbUpReuse;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuHeavy, rbUpRefresh, 167));
+					Assert::IsFalse(rbUpRefresh.madReusedFromPrev);
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuHeavy, rbUpReuse, 168));
+					Assert::IsTrue(rbUpReuse.madReusedFromPrev);
+					Assert::AreEqual(rbUpRefresh.noiseSigmaEst, rbUpReuse.noiseSigmaEst, 1e-6f,
+						L"M5-AUD-M2 upward step: > 4x variance jump must snap cached MAD immediately without 1/2 EMA lag");
+
+					// Advance to next cadence refresh (frame 174) and test downward 6.5x grain drop (< 0.25x variance) onto modContrastBallLow!
+					for (uint64_t f = 169; f <= 173; ++f)
+					{
+						GpuReadbackResult rbTmp;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuHeavy, rbTmp, f));
+						Assert::IsTrue(rbTmp.madReusedFromPrev);
+					}
+					GpuReadbackResult rbDownRefresh, rbDownReuse;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuModBall, rbDownRefresh, 174));
+					Assert::IsFalse(rbDownRefresh.madReusedFromPrev);
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), reuseCfg, gpuModBall, rbDownReuse, 175));
+					Assert::IsTrue(rbDownReuse.madReusedFromPrev);
+					Assert::AreEqual(rbDownRefresh.noiseSigmaEst, rbDownReuse.noiseSigmaEst, 1e-6f,
+						L"M5-AUD-M2 downward step: < 0.25x variance drop must snap cached MAD immediately without 1/2 EMA lag");
+
+					// Mandatory Same-Input Negative Control: un-snapped 1/2 variance EMA (0.5*var_heavy + 0.5*var_low)
+					// inflates sigma ~4.6x and completely erases the moderate-contrast 2x2 ball on frame 175!
+					{
+						const double sigmaQ = reuseCfg.QuantizationSigma();
+						const double vHigh = static_cast<double>(rbUpRefresh.noiseSigmaEst) * static_cast<double>(rbUpRefresh.noiseSigmaEst);
+						const double vLow = static_cast<double>(rbDownRefresh.noiseSigmaEst) * static_cast<double>(rbDownRefresh.noiseSigmaEst);
+						const double vLaggedEma = 0.5 * vHigh + 0.5 * vLow;
+						GpuResidualInput laggedEmaIn = gpuModBall;
+						laggedEmaIn.uniformGrainSigma = std::sqrt(std::fmax(0.0, 0.5 * (vLaggedEma - 2.0 * sigmaQ * sigmaQ)));
+						Config noReuseCfg = reuseCfg;
+						noReuseCfg.enableSteadyMadReuse = false;
+						GpuReadbackResult rbLaggedCtrl;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), noReuseCfg, laggedEmaIn, rbLaggedCtrl, 1750));
+						Assert::AreEqual(0u, rbLaggedCtrl.totalActiveCells,
+							L"Negative control: un-snapped 1/2 variance EMA after heavy-to-low noise drop erases moderate-contrast ball");
+					}
+
+					ResidualOutput snappedModOut;
+					Assert::IsTrue(ExtractBlobsFromGpuCells(reuseCfg, inModBallLow, rbDownReuse, gpuWs, snappedModOut));
+					Assert::AreEqual(1u, snappedModOut.blobCount,
+						L"M5-AUD-M2: snapped downward MAD must preserve moderate-contrast ball on the very first reused frame");
+				}
+
+				// -----------------------------------------------------------------
+				// 5. M6-3 GPU/CPU Q4 (scale = 4.0) vs P1 (scale = 2.0) (scale/2)^2 Flux & ChromaFlux Parity:
+				// -----------------------------------------------------------------
+				{
+					auto runPyramidScaleCase = [&](int w, int h, float scaleVal, ResidualOutput& outCpu, ResidualOutput& outGpu, uint64_t fidx)
+					{
+						const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+						std::vector<float> bgY(n, 0.30f), curY(n, 0.30f);
+						std::vector<float> bgCb(n, 0.02f), curCb(n, 0.02f);
+						std::vector<float> bgCr(n, -0.02f), curCr(n, -0.02f);
+						// Exact 16x16 source-pixel uniform square ball at [960, 976) x [512, 528) (divisible by both 2 and 4!):
+						for (int iy = 0; iy < h; ++iy)
+						{
+							const double sy = (static_cast<double>(iy) + 0.5) * static_cast<double>(scaleVal);
+							if (sy < 512.0 || sy >= 528.0) continue;
+							for (int ix = 0; ix < w; ++ix)
+							{
+								const double sx = (static_cast<double>(ix) + 0.5) * static_cast<double>(scaleVal);
+								if (sx >= 960.0 && sx < 976.0)
+								{
+									const size_t idx = static_cast<size_t>(iy) * static_cast<size_t>(w) + static_cast<size_t>(ix);
+									curY[idx] = 0.70f;   // +0.40 luma contrast
+									curCb[idx] = -0.14f; // -0.16 Cb contrast
+									curCr[idx] = 0.10f;  // +0.12 Cr contrast -> hypot = 0.20
+								}
+							}
+						}
+						Config scCfg;
+						scCfg.enabled = true;
+						scCfg.enableChromaResidual = true;
+
+						ResidualInput scIn;
+						scIn.lumaPrev = bgY.data(); scIn.lumaCur = curY.data(); scIn.lumaNext = bgY.data();
+						scIn.cbPrev = bgCb.data();  scIn.cbCur = curCb.data();  scIn.cbNext = bgCb.data();
+						scIn.crPrev = bgCr.data();  scIn.crCur = curCr.data();  scIn.crNext = bgCr.data();
+						scIn.width = w; scIn.height = h;
+						scIn.sourceScale = scaleVal;
+						scIn.camPrevToCur = IdentityHomography();
+						scIn.camCurToNext = IdentityHomography();
+						scIn.camPrevUsable = true; scIn.camNextUsable = true;
+						scIn.uniformGrainSigma = 0.005;
+						scIn.uniformChromaGrainSigma = 0.005;
+
+						ResidualWorkspace cWs, gWs;
+						Assert::IsTrue(DetectFastObjectBlobs(scCfg, scIn, cWs, outCpu));
+						FastObjectGpuUploader scUp;
+						Assert::IsTrue(scUp.Init(be->device.Get(), &why));
+						GpuResidualInput gIn;
+						Assert::IsTrue(scUp.Upload(be->context.Get(), scCfg, scIn, gIn, &why));
+						GpuReadbackResult rb;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), scCfg, gIn, rb, fidx));
+						Assert::IsTrue(ExtractBlobsFromGpuCells(scCfg, scIn, rb, gWs, outGpu));
+					};
+
+					ResidualOutput p1Cpu, p1Gpu, q4Cpu, q4Gpu;
+					runPyramidScaleCase(960, 540, 2.0f, p1Cpu, p1Gpu, 180);
+					runPyramidScaleCase(480, 270, 4.0f, q4Cpu, q4Gpu, 181);
+					Assert::AreEqual(1u, p1Gpu.blobCount);
+					Assert::AreEqual(1u, q4Gpu.blobCount);
+					// Exact 64 half-res px * 0.40 = 25.6 luma flux and 64 * 0.20 = 12.8 chroma flux across P1 & Q4 CPU/GPU!
+					Assert::AreEqual(p1Cpu.blobs[0].flux, q4Cpu.blobs[0].flux, 1e-4f);
+					Assert::AreEqual(p1Gpu.blobs[0].flux, q4Gpu.blobs[0].flux, 1e-4f);
+					Assert::AreEqual(p1Cpu.blobs[0].flux, q4Gpu.blobs[0].flux, 1e-4f);
+					Assert::AreEqual(p1Cpu.blobs[0].chromaFlux, q4Gpu.blobs[0].chromaFlux, 1e-4f);
+				}
+			}
+		}
 	};
 }

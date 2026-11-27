@@ -996,5 +996,335 @@ namespace VideoProcessorTest
 					L"M5 2.0x geometric birth size-consistency gate must reject 280 px/f speck-to-limb clutter jump at birth");
 			}
 		}
+
+		TEST_METHOD(M6RedTeamBirthRadiusQuantSlackLocksTinyBlurredBallAndRejectsLimbJump)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			Config cfg;
+			cfg.enabled = true;
+
+			auto makeSynthBlob = [](float cx, float cy, float radiusPx, float areaHalfPx, float intSnr,
+				int8_t polarity, float flux, float streakLenPx = 0.0f, float streakAngleRad = 0.0f, float meanBg = 0.30f)
+			{
+				BlobCandidate b;
+				b.cx = cx;
+				b.cy = cy;
+				b.radiusPx = radiusPx;
+				b.areaHalfPx = areaHalfPx;
+				b.peakSnr = intSnr;
+				b.intSnr = intSnr;
+				b.lumaIntSnr = intSnr;
+				b.polarity = polarity;
+				b.flux = flux;
+				b.streakLenPx = streakLenPx;
+				b.streakAngleRad = streakAngleRad;
+				b.meanBgLuma = meanBg;
+				b.maskBox.left = static_cast<int>(std::floor(cx - std::fmax(1.0f, radiusPx)));
+				b.maskBox.top = static_cast<int>(std::floor(cy - std::fmax(1.0f, radiusPx)));
+				b.maskBox.right = static_cast<int>(std::ceil(cx + std::fmax(1.0f, radiusPx)));
+				b.maskBox.bottom = static_cast<int>(std::ceil(cy + std::fmax(1.0f, radiusPx)));
+				MaskClear(b.maskBits);
+				for (int my = 0; my < kMaskDim; ++my)
+					for (int mx = 0; mx < kMaskDim; ++mx)
+						MaskSetBit(b.maskBits, mx, my);
+				b.hasMaskBits = true;
+				return b;
+			};
+
+			// Pre-M6 strict 2.0x unconfirmed birth gate (WITHOUT M6-2's +1.0 src px Nyquist discretization slack):
+			auto preM6StrictRatioAcceptsBirthSeed = [](const BlobCandidate& b0, const BlobCandidate& b1) -> bool
+			{
+				const double r0 = std::fmax(1.0, static_cast<double>(b0.radiusPx));
+				const double r1 = std::fmax(1.0, static_cast<double>(b1.radiusPx));
+				const double ratio = (r0 >= r1) ? (r0 / r1) : (r1 / r0);
+				return ratio <= 2.0;
+			};
+
+			// Legacy pre-M5/M6 variance-only radius gate (dRad2 <= 16.0 without any 2x geometric ratio bound):
+			auto legacyDRad2OnlyAcceptsBirthSeed = [](const BlobCandidate& b0, const BlobCandidate& b1) -> bool
+			{
+				const double sigObs = std::fmax(0.5 * static_cast<double>(b1.radiusPx) / std::fmax(1.0, static_cast<double>(b1.intSnr)), kInvSqrt12);
+				const double varR = sigObs * sigObs + 1.0;
+				const double dr = static_cast<double>(b1.radiusPx) - static_cast<double>(b0.radiusPx);
+				return (dr * dr) / varR <= 16.0;
+			};
+
+			// -----------------------------------------------------------------
+			// 1A. Synthetic Tiny 1.5 -> 3.6 px Blurred Ball (2.40x ratio, within 2*1.5 + 1.0 = 4.0 px):
+			//     Must lock Valid immediately at frame 2, whereas strict 2.0x negative control rejects it!
+			// -----------------------------------------------------------------
+			{
+				CameraModel::Rect pic4k;
+				pic4k.left = 0; pic4k.top = 0; pic4k.right = 3840; pic4k.bottom = 2160;
+				constexpr double kDt60 = 1.0 / 60.0;
+				const float radii[3] = { 1.5f, 3.6f, 3.5f };
+				const float areas[3] = { 4.0f, 8.0f, 8.0f };
+				const float streakAng = std::atan2(14.0f, 78.0f);
+
+				FrameObservation tinyObs[3];
+				for (int f = 0; f < 3; ++f)
+				{
+					tinyObs[f].frameIndex = static_cast<uint64_t>(f);
+					tinyObs[f].timestampSec = static_cast<double>(f) * kDt60;
+					tinyObs[f].dtFromPrevSec = kDt60;
+					tinyObs[f].camPrevToCur = IdentityHomography();
+					tinyObs[f].camPrevUsable = true;
+					tinyObs[f].picture = pic4k;
+					tinyObs[f].blobCount = 1;
+					tinyObs[f].blobs[0] = makeSynthBlob(
+						320.0f + 78.0f * f, 440.0f + 14.0f * f,
+						radii[f], areas[f], 11.5f, 1, 2.4f, 16.0f, streakAng);
+					tinyObs[f].valid = true;
+				}
+
+				// Mandatory Same-Input Negative Control: pre-M6 strict 2.0x gate rejects 1.5 -> 3.6 px (2.40x > 2.0)!
+				Assert::IsFalse(preM6StrictRatioAcceptsBirthSeed(tinyObs[0].blobs[0], tinyObs[1].blobs[0]),
+					L"Negative control: strict 2.0x birth gate without +1.0 px quantization slack rejects tiny 1.5 -> 3.6 px ball");
+
+				TrajectoryTracker tinyTraj;
+				for (int f = 0; f < 3; ++f)
+					tinyTraj.PushFrame(cfg, tinyObs[f]);
+				FastObjectTrackSet tinyOut;
+				tinyOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(tinyTraj.ResolveAt(cfg, 2, tinyOut));
+				Assert::AreEqual(1u, tinyOut.count);
+				Assert::AreEqual(1u, tinyOut.diag.validTracks,
+					L"M6-2: tiny 1.5 -> 3.6 px blurred ball (<= 2*1.5 + 1.0 = 4.0 px) must lock Valid immediately at birth");
+				Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(tinyOut.tracks[0].state));
+				Assert::AreEqual(78.0f, tinyOut.tracks[0].vx, 0.25f);
+				Assert::AreEqual(14.0f, tinyOut.tracks[0].vy, 0.25f);
+			}
+
+			// -----------------------------------------------------------------
+			// 1B. End-to-End Pixel-Rendered Sub-2px Blurred Streak Through Stage A + FastObjectTracker:
+			//     1-row half-res streak (r_est = 1.155 px) -> 3-row straddled blur (r_est = 3.141 px, 2.72x > 2.0)!
+			// -----------------------------------------------------------------
+			{
+				const int hw = 480, hh = 270;
+				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				std::vector<std::vector<float>> yFrames(5, std::vector<float>(n, 0.25f));
+
+				// Frame 1 (target t=0): 4-sample horizontal streak on row hy=130 -> exact r_est = 2*sqrt(1/3) = 1.155 src px
+				for (int dx = 0; dx < 4; ++dx)
+					yFrames[1][130u * hw + static_cast<size_t>(100 + dx)] = 0.55f;
+				// Frames 2 & 3 (targets t=1, 2): +24 src px/frame step (<= 32 px/f 960p60 maxSpeed) straddling rows 129..131 -> r_est = 3.141 src px (2.72x > 2.0, <= 3.31!)
+				for (int fi = 2; fi <= 3; ++fi)
+				{
+					const int xBase = 100 + 12 * (fi - 1);
+					for (int dx = 0; dx < 4; ++dx)
+					{
+						yFrames[fi][129u * hw + static_cast<size_t>(xBase + dx)] = 0.33f;
+						yFrames[fi][130u * hw + static_cast<size_t>(xBase + dx)] = 0.39f;
+						yFrames[fi][131u * hw + static_cast<size_t>(xBase + dx)] = 0.33f;
+					}
+				}
+
+				Config lumaCfg = cfg;
+				lumaCfg.enableChromaResidual = false;
+				lumaCfg.enableMaskedRefine = false;
+
+				FastObjectTracker pxTracker;
+				ResidualOutput stageABlobs[3];
+				for (int t = 0; t < 3; ++t)
+				{
+					TrackerFrameInput tfi;
+					tfi.frameIndex = static_cast<uint64_t>(t);
+					tfi.timestampSec = static_cast<double>(t) / 60.0;
+					tfi.dtFromPrevSec = 1.0 / 60.0;
+					tfi.residual.lumaPrev = yFrames[t].data();
+					tfi.residual.lumaCur = yFrames[t + 1].data();
+					tfi.residual.lumaNext = yFrames[t + 2].data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = true;
+					tfi.residual.camNextUsable = true;
+					tfi.residual.uniformGrainSigma = 0.005;
+					Assert::IsTrue(pxTracker.PushFrame(lumaCfg, tfi, &stageABlobs[t]));
+					Assert::AreEqual(1u, stageABlobs[t].blobCount);
+				}
+
+				// Verify Stage A deconvolved radii genuinely trigger the > 2.0x lattice discretization ratio on real pixels!
+				Assert::IsFalse(preM6StrictRatioAcceptsBirthSeed(stageABlobs[0].blobs[0], stageABlobs[1].blobs[0]),
+					L"Negative control: Stage A deconvolved radii (1.155 -> 3.141 px, 2.72x) fail strict 2.0x birth gate");
+
+				FastObjectTrackSet pxResolved;
+				Assert::IsTrue(pxTracker.ResolveAt(lumaCfg, 0, nullptr, pxResolved));
+				Assert::AreEqual(1u, pxResolved.diag.validTracks,
+					L"End-to-end rendered sub-2px blurred streak must lock Valid immediately on frame 0 with look-ahead");
+				Assert::AreEqual(24.0f, pxResolved.tracks[0].vx, 0.25f);
+			}
+
+			// -----------------------------------------------------------------
+			// 2. Speck-to-Limb Clutter Jump (2.4 -> 6.1 px, 6.1 > 2*2.4 + 1.0 = 5.8 px)
+			//    and Over-Slack Jump (1.5 -> 4.3 px, 4.3 > 4.0 px) Stay Strictly Rejected!
+			// -----------------------------------------------------------------
+			{
+				CameraModel::Rect pic4k;
+				pic4k.left = 0; pic4k.top = 0; pic4k.right = 3840; pic4k.bottom = 2160;
+				constexpr double kDt25 = 1.0 / 25.0;
+
+				const float limbRadii[3] = { 2.4f, 6.1f, 6.2f };
+				FrameObservation limbObs[3], overSlackObs[3];
+				for (int f = 0; f < 3; ++f)
+				{
+					limbObs[f].frameIndex = static_cast<uint64_t>(f);
+					limbObs[f].timestampSec = static_cast<double>(f) * kDt25;
+					limbObs[f].dtFromPrevSec = kDt25;
+					limbObs[f].camPrevToCur = IdentityHomography();
+					limbObs[f].camPrevUsable = true;
+					limbObs[f].picture = pic4k;
+					limbObs[f].blobCount = 1;
+					limbObs[f].blobs[0] = makeSynthBlob(600.0f + 260.0f * f, 1000.0f, limbRadii[f], 28.0f, 9.5f, 0, 0.0f);
+					limbObs[f].valid = true;
+
+					overSlackObs[f] = limbObs[f];
+					overSlackObs[f].blobs[0] = makeSynthBlob(
+						600.0f + 120.0f * f, 1200.0f, (f == 0) ? 1.5f : 4.3f, 18.0f, 9.5f, 0, 0.0f);
+				}
+
+				// Mandatory Same-Input Negative Control: legacy dRad2 <= 16.0 accepts BOTH 2.4 -> 6.1 and 1.5 -> 4.3 jumps!
+				Assert::IsTrue(legacyDRad2OnlyAcceptsBirthSeed(limbObs[0].blobs[0], limbObs[1].blobs[0]),
+					L"Negative control: legacy dRad2 <= 16.0 accepts 2.4 -> 6.1 px speck-to-limb jump");
+				Assert::IsTrue(legacyDRad2OnlyAcceptsBirthSeed(overSlackObs[0].blobs[0], overSlackObs[1].blobs[0]),
+					L"Negative control: legacy dRad2 <= 16.0 accepts 1.5 -> 4.3 px jump");
+
+				TrajectoryTracker limbTraj, overTraj;
+				for (int f = 0; f < 3; ++f)
+				{
+					limbTraj.PushFrame(cfg, limbObs[f]);
+					overTraj.PushFrame(cfg, overSlackObs[f]);
+				}
+				FastObjectTrackSet limbOut, overOut;
+				limbOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				overOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(limbTraj.ResolveAt(cfg, 2, limbOut));
+				Assert::IsTrue(overTraj.ResolveAt(cfg, 2, overOut));
+				Assert::AreEqual(0u, limbOut.count, L"M6-2 must still reject 2.4 -> 6.1 px (> 5.8 px) speck-to-limb clutter jump");
+				Assert::AreEqual(0u, overOut.count, L"M6-2 must reject 1.5 -> 4.3 px (> 4.0 px) jump beyond +1.0 px slack");
+			}
+
+			// -----------------------------------------------------------------
+			// 3. M6-3 Q4 (scale = 4.0) (scale/2)^2 Flux Normalization Matches P1 (scale = 2.0)
+			//    and Enforces Scale-Invariant Unconfirmed Polarity-Flip Veto!
+			// -----------------------------------------------------------------
+			{
+				auto extractSingleSquareBall = [&](int w, int h, float scaleVal, float bgY, float ballY) -> BlobCandidate
+				{
+					const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+					std::vector<float> bgPlane(n, bgY), curPlane(n, bgY);
+					std::vector<float> bgCb(n, 0.0f), curCb(n, 0.0f), bgCr(n, 0.0f), curCr(n, 0.0f);
+					// 16x16 source-px square at [320, 336) x [256, 272) (exact 8x8 at P1, 4x4 at Q4):
+					for (int iy = 0; iy < h; ++iy)
+					{
+						const double sy = (static_cast<double>(iy) + 0.5) * static_cast<double>(scaleVal);
+						if (sy < 256.0 || sy >= 272.0) continue;
+						for (int ix = 0; ix < w; ++ix)
+						{
+							const double sx = (static_cast<double>(ix) + 0.5) * static_cast<double>(scaleVal);
+							if (sx >= 320.0 && sx < 336.0)
+							{
+								const size_t idx = static_cast<size_t>(iy) * static_cast<size_t>(w) + static_cast<size_t>(ix);
+								curPlane[idx] = ballY;
+								curCb[idx] = -0.12f;
+								curCr[idx] = 0.16f;
+							}
+						}
+					}
+					Config c = cfg;
+					c.enableChromaResidual = true;
+					ResidualInput in;
+					in.lumaPrev = bgPlane.data(); in.lumaCur = curPlane.data(); in.lumaNext = bgPlane.data();
+					in.cbPrev = bgCb.data();      in.cbCur = curCb.data();      in.cbNext = bgCb.data();
+					in.crPrev = bgCr.data();      in.crCur = curCr.data();      in.crNext = bgCr.data();
+					in.width = w; in.height = h;
+					in.sourceScale = scaleVal;
+					in.camPrevToCur = IdentityHomography();
+					in.camCurToNext = IdentityHomography();
+					in.camPrevUsable = true; in.camNextUsable = true;
+					in.uniformGrainSigma = 0.005;
+					in.uniformChromaGrainSigma = 0.005;
+					ResidualWorkspace ws;
+					ResidualOutput out;
+					Assert::IsTrue(DetectFastObjectBlobs(c, in, ws, out));
+					Assert::AreEqual(1u, out.blobCount);
+					return out.blobs[0];
+				};
+
+				const BlobCandidate p1Bright = extractSingleSquareBall(960, 540, 2.0f, 0.30f, 0.70f); // +0.40 contrast
+				const BlobCandidate q4Bright = extractSingleSquareBall(480, 270, 4.0f, 0.30f, 0.70f); // +0.40 contrast
+				Assert::AreEqual(64.0f, p1Bright.areaHalfPx, 1e-4f);
+				Assert::AreEqual(64.0f, q4Bright.areaHalfPx, 1e-4f);
+				Assert::AreEqual(p1Bright.flux, q4Bright.flux, 1e-4f,
+					L"M6-3: Q4 (scale=4) luma flux scaled by (scale/2)^2 must match P1 (scale=2) identically");
+				Assert::AreEqual(p1Bright.chromaFlux, q4Bright.chromaFlux, 1e-4f,
+					L"M6-3: Q4 (scale=4) chromaFlux scaled by (scale/2)^2 must match P1 (scale=2) identically");
+
+				// Behavioral Stage-B proof on luma-only unconfirmed polarity flip:
+				// Frame 0 is bright (+0.40 contrast on bg = 0.30, avgContrast = 0.40).
+				// Frame 1 & 2 are opposite-polarity dark clutter (-0.40 contrast) on a MILD bg shift (bg = 0.46 -> bgShift = 0.16 < 0.40).
+				CameraModel::Rect pic1080;
+				pic1080.left = 0; pic1080.top = 0; pic1080.right = 1920; pic1080.bottom = 1080;
+				Config lumaTrackCfg = cfg;
+				lumaTrackCfg.enableChromaResidual = false;
+
+				auto runQ4PolarityFlipCase = [&](float fluxMult, float f12BgLuma) -> uint32_t
+				{
+					TrajectoryTracker trk;
+					for (int f = 0; f < 3; ++f)
+					{
+						FrameObservation obs;
+						obs.frameIndex = static_cast<uint64_t>(f);
+						obs.timestampSec = static_cast<double>(f) / 60.0;
+						obs.dtFromPrevSec = 1.0 / 60.0;
+						obs.camPrevToCur = IdentityHomography();
+						obs.camPrevUsable = true;
+						obs.picture = pic1080;
+						obs.blobCount = 1;
+						BlobCandidate b = q4Bright;
+						b.hasChroma = false;
+						b.chromaFlux = 0.0f;
+						b.cx = 328.0f + 40.0f * f;
+						b.cy = 264.0f;
+						if (f == 0)
+						{
+							b.polarity = 1;
+							b.flux = q4Bright.flux * fluxMult;
+							b.meanBgLuma = 0.30f;
+						}
+						else
+						{
+							b.polarity = -1;
+							b.flux = -q4Bright.flux * fluxMult;
+							b.meanBgLuma = f12BgLuma;
+						}
+						obs.blobs[0] = b;
+						obs.valid = true;
+						trk.PushFrame(lumaTrackCfg, obs);
+					}
+					FastObjectTrackSet ts;
+					ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+					Assert::IsTrue(trk.ResolveAt(lumaTrackCfg, 2, ts));
+					return ts.diag.validTracks;
+				};
+
+				// Mandatory Same-Input Negative Control: pre-M6 unscaled Q4 flux (fluxMult = 0.25 -> |flux| = 6.4) shrinks
+				// avgContrast 4x to 0.10 < bgShift (0.16), falsely allowing opposite-polarity clutter to lock Valid!
+				Assert::AreEqual(1u, runQ4PolarityFlipCase(0.25f, 0.46f),
+					L"Negative control: unscaled Q4 flux shrinks avgContrast 4x and falsely accepts opposite-polarity clutter");
+
+				// M6-3 Protected Q4 Flux (fluxMult = 1.0): avgContrast == 0.40 > bgShift (0.16) -> vetoes false polarity flip identically to P1!
+				Assert::AreEqual(0u, runQ4PolarityFlipCase(1.0f, 0.46f),
+					L"M6-3: (scale/2)^2-normalized Q4 flux must veto false unconfirmed polarity flip on mild bg shift");
+
+				// Genuine full background contrast crossing (bg: 0.30 -> 0.85, bgShift = 0.55 > 0.40) still locks Valid!
+				Assert::AreEqual(1u, runQ4PolarityFlipCase(1.0f, 0.85f),
+					L"Genuine > 1.0x background luma crossing (shadow -> bright line) must still pair and lock Valid on Q4");
+			}
+		}
 	};
 }
