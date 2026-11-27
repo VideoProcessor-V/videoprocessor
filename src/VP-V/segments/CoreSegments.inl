@@ -155,7 +155,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
             colourFrame.tone.strength = SdrToneShape::EffectiveStrength(activeSettings.sdrTone);
             colourFrame.tone.eotf = LedDisplayGamma(target.color.transfer);
             colourFrame.tone.recovery = SdrToneShape::EffectiveRecovery(activeSettings.sdrTone, colorMap->contrast_recovery);
-            colourFrame.tone.grainGate = OutputSegments::OutputColourSegment::ResolveToneShapeGrainGate(this, sourceSequence, renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10, colourFrame.tone.grainGateFallback);
+            if (colourFrame.tone.strength > 0.0 && colourFrame.tone.recovery > 0.0) OutputSegments::OutputColourSegment::ResolveToneShapeGrainGate(this, sourceSequence, renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10, colourFrame.tone);
         }
         sdrToneShapeState = state;
     }

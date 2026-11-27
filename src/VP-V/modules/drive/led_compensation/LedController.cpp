@@ -686,8 +686,11 @@ namespace LedDrive
 				panDamp = 1.0 / (1.0 + 4.0 * excess);
 			}
 		}
-		const bool highlightSafetyNeedsRise = exceeds || (highlightFloor > level);
-		const double panDampUp = highlightSafetyNeedsRise ? 1.0 : panDamp;
+		// W4-T3C-FIX (M-1): strictly bypass upward pan damping on highlight ceiling safety,
+		// any cut (even when cutJump/brightCutDump are off), or upward pre-cut earlyRamp.
+		const bool bypassPanUp = exceeds || (highlightFloor > level) || stats.cut ||
+			(ahead && ahead->cutAhead) || (early && target > out.lightTarget);
+		const double panDampUp = bypassPanUp ? 1.0 : panDamp;
 		const double panDampDown = panDamp;
 		lastPanDamping = panDamp;
 

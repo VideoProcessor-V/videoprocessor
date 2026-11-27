@@ -50,7 +50,7 @@ namespace VpvRenderer { struct Fields; }
 namespace OutputSegments
 {
 	// ---- S2 -------------------------------------------------------------------------------
-	struct ToneShapeParams { double headroom = 0, kneeStart = 0, strength = 0, eotf = 2.2, recovery = 0, grainGate = 1.0; std::string grainGateFallback; };
+	struct ToneShapeParams { double headroom = 0, kneeStart = 0, strength = 0, eotf = 2.2, recovery = 0, grainGate = 1.0, p10gScale = 1.0; pl_tex p10gTex = nullptr; std::shared_ptr<void> p10gKeepAlive; std::string grainGateFallback; };
 	// The DV trims' shader parameters in the order the host sets them (feat/dv-l8: the selection's
 	// list, the ICtCp/output-primaries list, then signal PQ, gamma, peak, kr, kb). Names are string
 	// literals (DvTrimSelection / DvDolbyStyle ShaderParameters).
@@ -117,8 +117,8 @@ namespace OutputSegments
 		// The stages follow the registry's effective order and run only when their slot runs.
 		ColourCounts Collect(const ColourFrame& frame, const PipelineSlots::Registry& registry,
 			std::vector<const pl_hook*>& hooks, const TagFn& tag);
-		// W4-6.7 (T2#4): resolves P10g grain gate for SDR tone shape recovery (1.0 with visible fallbackNote when P10g absent).
-		static double ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, std::string& fallbackNote);
+		// W4-6.7 (T2#4): resolves live P10g GPU texture (or CPU fallback) grain gate for SDR tone shape recovery.
+		static void ResolveToneShapeGrainGate(const void* host, uint64_t sourceSequence, int colorDepth, ToneShapeParams& tone);
 		bool Member(const pl_hook* hook) const;
 		// The slot a member hook belongs to (Id::Count = not a member), for per-slot timing.
 		PipelineSlots::Id SlotOf(const pl_hook* hook) const;
@@ -133,6 +133,8 @@ namespace OutputSegments
 		std::vector<const pl_hook*> members;
 		std::vector<PipelineSlots::Id> memberSlots;   // parallel to members
 		SegmentRunner::Segment segment;
+		std::shared_ptr<void> toneP10gKeepAlive;
+		std::string lastToneGrainFallback;
 	};
 
 	// ---- S3 -------------------------------------------------------------------------------
