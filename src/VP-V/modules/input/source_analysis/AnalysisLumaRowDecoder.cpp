@@ -425,12 +425,7 @@ bool AnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* out) 
 		const bool mapLimited = limitedDomain;
 		auto fullLuma = [&f, mapLimited](int64_t r, int64_t g, int64_t b) { return Vpv::AnalysisDomain::FullRgbLuma(f, mapLimited, r, g, b); };
 		const uint8_t* row = data + static_cast<size_t>(y) * rowBytes;
-		const bool high = rgbBitAlignment == 1;
-		auto channel = [high](uint32_t code)
-		{
-			return Expand8To10(static_cast<uint8_t>(high ? (code >> 2) : (code & 0xff))); // PRECISION-OK WIRE-BYTES: 8-bit capture format byte unpack expanded to 10-bit
-		};
-		if (!tunnel && (encoding == VideoFrameEncoding::BGRA_8BIT || encoding == VideoFrameEncoding::ARGB_8BIT))
+		if (encoding == VideoFrameEncoding::BGRA_8BIT || encoding == VideoFrameEncoding::ARGB_8BIT)
 		{
 			// 8-bit RGB: byte order as ReadRgb10.
 			const bool bgra = encoding == VideoFrameEncoding::BGRA_8BIT;
@@ -446,14 +441,7 @@ bool AnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* out) 
 		}
 		for (int i = 0; i < count; ++i)
 		{
-			if (tunnel)
-			{
-				const uint32_t word = ReadBigEndian32(row + static_cast<size_t>(x0 + i) * 4);
-				red = channel((word >> 20) & 0x3ff);
-				green = channel((word >> 10) & 0x3ff);
-				blue = channel(word & 0x3ff);
-			}
-			else if (!ReadRgb10(*this, x0 + i, y, red, green, blue))
+			if (!ReadRgb10(*this, x0 + i, y, red, green, blue))
 				return false;
 			out[i] = fullLuma(red, green, blue);
 		}
