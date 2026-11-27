@@ -43,7 +43,11 @@ namespace Dejudder
 		// only the fade pieces stay here: the fade-corrected B is the matcher's named exception (i), an edit-for-matching
 		// derivative (plan lead18/coreplan-B-prereq-P2global-pyramid.md section (b)). The spliced body below is byte-identical to
 		// the former single raw string.
-		const char* const FADE_PLAIN_PIECE = R"GLSL(#ifdef FADE_PLAIN
+		const char* const FADE_PLAIN_PIECE = R"GLSL(#ifdef FADE_SKIP_IF_INACTIVE
+    // GEM-120: plain B is already in dst; skip all reads and writes when no fade is active (zero GPU readbacks).
+    if (texelFetch(fade_state, ivec2(0), 0).z <= 0.5)
+        return;
+#elif defined(FADE_PLAIN)
     // No fade active: B's uncorrected half-size value, stored by the plain
     // pass (the same value this pass would store).
     if (texelFetch(fade_state, ivec2(0), 0).z <= 0.5)
@@ -54,8 +58,12 @@ namespace Dejudder
 		const char* const FADE_APPLY_PIECE = R"GLSL(#ifdef FADE_APPLY
         // M4: B after the fade's global gain and offset (when active).
         vec4 fs = texelFetch(fade_state, ivec2(0), 0);
-        if (fs.z > 0.5)
+        if (fs.z > 0.5) {
+#ifdef FADE_SAVE_PLAIN
+            imageStore(plain_dst, p, vec4(v, 0.0, 0.0, 1.0));
+#endif
             v = v * fs.x + fs.y;
+        }
 #endif
 )GLSL";
 		const std::string& MatcherHalfPass()
@@ -64,6 +72,22 @@ namespace Dejudder
 				+ VpFrameAnalysis::P1Gpu::MatcherHalfCore() + FADE_APPLY_PIECE + VpFrameAnalysis::P1Gpu::MatcherHalfTail();
 			return body;
 		}
+		const std::string& MatcherPyramidSkipIfInactiveBody()
+		{
+			static const std::string body = std::string(
+				"#ifdef FADE_SKIP_IF_INACTIVE\n"
+				"if (texelFetch(fade_state, ivec2(0), 0).z <= 0.5) return;\n"
+				"#endif\n") + VpFrameAnalysis::P1Gpu::MatcherPyramidLevelBody();
+			return body;
+		}
+		const char* const RESTORE_PLAIN_IF_FADE_BODY = R"GLSL(
+if (texelFetch(fade_state, ivec2(0), 0).z <= 0.5)
+    return;
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 size = imageSize(dst);
+if (p.x < size.x && p.y < size.y)
+    imageStore(dst, p, vec4(texelFetch(plain_src, p, 0).r, 0.0, 0.0, 1.0));
+)GLSL";
 
 		// M4: the fade test on the 1/32 pyramids (one work group): A's and B's mean and spread; active when the mean moves smoothly
 		// (the same direction as the last pair's, in the per-frame step window) with both spreads above a code. The kernel and its law
@@ -2677,7 +2701,7 @@ if (q.x < size.x && q.y < size.y) {
 	}
 
 	bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int levels,
-		pl_tex plain)
+		pl_tex plain, bool skipIfInactive)
 	{
 		// L-B4 (BBP-B B3): without the fade this is the owner's law (P1Gpu::BuildPyramidInto, the one code copy; also what the
 		// product's fallback runs). The fade exception (M4) keeps the matcher's own half pass below, then the same pyramid levels.
@@ -2685,25 +2709,54 @@ if (q.x < size.x && q.y < size.y) {
 			return BuildOwnPyramid(luma, half, l1, l2, fullRange, -1, levels);
 		const float codes = VpFrameAnalysis::P1Gpu::MatcherCodes(lumaInCodes, fullRange);
 		const pl_shader_var variables[1] = { { pl_var_float("codes"), &codes, true } };
-		const bool withPlain = fade && plain;
-		const pl_shader_desc first[4] = { Sampled("src", luma, false), Storage("dst", half), Sampled("fade_state", fade, false),
-			Sampled("plain", plain, false) };
+		const bool savePlain = skipIfInactive && plain != nullptr;
+		const bool withPlain = !skipIfInactive && plain != nullptr;
+		const pl_shader_desc first[4] = {
+			Sampled("src", luma, false),
+			Storage("dst", half),
+			Sampled("fade_state", fade, false),
+			savePlain ? Storage("plain_dst", plain) : Sampled("plain", plain, false)
+		};
 		// The header carries the fade defines and the shared half-luma accessor (vpu_half_luma, unit U3).
 		static ShaderHeaderCache fadeApplyHeaders;
-		const uint32_t headerKey = (withPlain ? 1u : 0u) | (fade ? 2u : 0u);
+		const uint32_t headerKey = (withPlain ? 1u : 0u) | (fade ? 2u : 0u) | (skipIfInactive ? 4u : 0u) | (savePlain ? 8u : 0u);
 		const char* header = fadeApplyHeaders.Get(headerKey, [&]() {
-			return std::string(withPlain ? "#define FADE_APPLY 1\n#define FADE_PLAIN 1\n" : fade ? "#define FADE_APPLY 1\n" : "") +
-				VpUnit::HalfLuma::Glsl();
+			std::string h = "#define FADE_APPLY 1\n";
+			if (skipIfInactive) h += "#define FADE_SKIP_IF_INACTIVE 1\n";
+			if (savePlain) h += "#define FADE_SAVE_PLAIN 1\n";
+			if (withPlain) h += "#define FADE_PLAIN 1\n";
+			h += VpUnit::HalfLuma::Glsl();
+			return h;
 		});
-		return Dispatch(fade ? "VideoProcessor de-judder: half-resolution luma after the fade (M4)" : "VideoProcessor de-judder: half-resolution luma",
+		return Dispatch("VideoProcessor de-judder: half-resolution luma after the fade (M4)",
 				header, MatcherHalfPass().c_str(),
-				first, withPlain ? 4 : fade ? 3 : 2, variables, 1, halfW, halfH, 16) &&
-			Pyramid(half, l1, l2, 0, levels);
+				first, (withPlain || savePlain) ? 4 : 3, variables, 1, halfW, halfH, 16) &&
+			Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);
 	}
 
-	bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels)
+	bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)
 	{
-		return BuildOwnPyramid(nullptr, half, l1, l2, false, from, levels);
+		if (!fadeGuard)
+			return BuildOwnPyramid(nullptr, half, l1, l2, false, from, levels);
+		const char* const hdr = "#define FADE_SKIP_IF_INACTIVE 1\n";
+		const char* const body = MatcherPyramidSkipIfInactiveBody().c_str();
+		if (from < 1 && levels >= 1)
+		{
+			if (!half || !l1)
+				return false;
+			const pl_shader_desc d[3] = { Sampled("src", half, false), Storage("dst", l1), Sampled("fade_state", fadeGuard, false) };
+			if (!Dispatch("VideoProcessor de-judder: luma pyramid 1/8", hdr, body, d, 3, nullptr, 0, l1->params.w, l1->params.h, 8))
+				return false;
+		}
+		if (from < 2 && levels >= 2)
+		{
+			if (!l1 || !l2)
+				return false;
+			const pl_shader_desc d[3] = { Sampled("src", l1, false), Storage("dst", l2), Sampled("fade_state", fadeGuard, false) };
+			if (!Dispatch("VideoProcessor de-judder: luma pyramid 1/32", hdr, body, d, 3, nullptr, 0, l2->params.w, l2->params.h, 8))
+				return false;
+		}
+		return true;
 	}
 
 	// The owner's pyramid law (P1Gpu::BuildPyramidInto) run through this matcher's own Dispatch into its own scratch textures:
@@ -2759,10 +2812,16 @@ if (q.x < size.x && q.y < size.y) {
 		{
 			const pl_tex plain = halfB;   // the product's plain B half
 			ReleaseBorrowedB();           // B's slots are the matcher's own scratch again; the pins keep the product alive
-			return Downsample(b.luma, halfB, l1B, l2B, b.fullRange, fadeTex, levels, plain);
+			return Downsample(b.luma, halfB, l1B, l2B, b.fullRange, fadeTex, levels, plain, false);
 		}
-		KeepPlainBInK();
-		return Downsample(b.luma, halfB, l1B, l2B, b.fullRange, fadeTex, levels, halfK);
+		// GEM-120: plain B already lives in halfB/l1B/l2B. Early-out in GPU shaders when fade_state.z <= 0.5
+		// without swapping halfB into halfK or overwriting halfB/l1B/l2B (zero GPU readbacks, bit-identical).
+		// On an active fade (fade_state.z > 0.5), plain B is saved into halfK for next frame's reuseA.
+		if (!Downsample(b.luma, halfB, l1B, l2B, b.fullRange, fadeTex, levels, halfK, true))
+			return false;
+		keptInPlaceFade = true;
+		keptInPlaceFadeFromInner = (fadeTex != fadeState);
+		return true;
 	}
 
 	// B3: A's and B's levels (levelsA / levelsB) from the shared product, bound where the matcher reads them. True = all bound.
@@ -4161,6 +4220,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		{
 			if (!EnsureOwnPyramidScratch())   // LOW-3: A's own levels and the K set, freed while the product was bound
 				return false;
+			bool restoredA = true;
 			if (reuseA)
 			{
 				if (keptInK)
@@ -4174,9 +4234,28 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					std::swap(halfA, halfB);
 					std::swap(l1A, l1B);
 					std::swap(l2A, l2B);
+					if (keptInPlaceFade)
+					{
+						const pl_tex prevFade = keptInPlaceFadeFromInner
+							? (inner ? inner->FadeStateTexture() : nullptr) : fadeState;
+						if (prevFade != nullptr)
+						{
+							const pl_shader_desc rd[3] = {
+								Sampled("plain_src", halfK, false),
+								Storage("dst", halfA),
+								Sampled("fade_state", prevFade, false)
+							};
+							if (!Dispatch("VideoProcessor de-judder: restore plain B after fade",
+									nullptr, RESTORE_PLAIN_IF_FADE_BODY, rd, 3, nullptr, 0, halfW, halfH, 16) ||
+								!Pyramid(halfA, l1A, l2A, 0, (std::min)(keptLevels, levelsA), prevFade))
+								return false;
+						}
+						else
+							restoredA = false;
+					}
 				}
 			}
-			if (!(reuseA ? Pyramid(halfA, l1A, l2A, keptLevels, levelsA) : Downsample(a.luma, halfA, l1A, l2A, a.fullRange, nullptr, levelsA)) ||
+			if (!((reuseA && restoredA) ? Pyramid(halfA, l1A, l2A, keptLevels, levelsA) : Downsample(a.luma, halfA, l1A, l2A, a.fullRange, nullptr, levelsA)) ||
 				!Downsample(b.luma, halfB, l1B, l2B, b.fullRange, nullptr, levelsB))
 				return false;
 		}
@@ -4184,6 +4263,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		keptSequence = b.sequence;
 		keptOwned = !productBound;
 		keptInK = false;
+		keptInPlaceFade = false;
+		keptInPlaceFadeFromInner = false;
 		keptLevels = levelsB;
 		keptFullRange = b.fullRange;
 		pictureFullRange = a.fullRange;
