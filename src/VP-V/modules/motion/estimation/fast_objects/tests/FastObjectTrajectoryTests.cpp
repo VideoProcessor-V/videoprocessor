@@ -683,5 +683,318 @@ namespace VideoProcessorTest
 			priorTracker1.ResetSession();
 			Assert::AreEqual(0u, priorTracker1.Trajectory().Prior().updates, L"ResetSession must clear SessionBallPrior");
 		}
+
+		TEST_METHOD(M5RedTeamBirthPlausibilityFastServeLocksWhileLongJumpClutterRejects)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			Config cfg;
+			cfg.enabled = true;
+
+			auto makeSynthBlob = [](float cx, float cy, float radiusPx, float areaHalfPx, float intSnr,
+				int8_t polarity, float flux, float streakLenPx = 0.0f, float streakAngleRad = 0.0f, float meanBg = 0.35f)
+			{
+				BlobCandidate b;
+				b.cx = cx;
+				b.cy = cy;
+				b.radiusPx = radiusPx;
+				b.areaHalfPx = areaHalfPx;
+				b.peakSnr = intSnr;
+				b.intSnr = intSnr;
+				b.lumaIntSnr = intSnr;
+				b.polarity = polarity;
+				b.flux = flux;
+				b.streakLenPx = streakLenPx;
+				b.streakAngleRad = streakAngleRad;
+				b.meanBgLuma = meanBg;
+				b.maskBox.left = static_cast<int>(std::floor(cx - radiusPx));
+				b.maskBox.top = static_cast<int>(std::floor(cy - radiusPx));
+				b.maskBox.right = static_cast<int>(std::ceil(cx + radiusPx));
+				b.maskBox.bottom = static_cast<int>(std::ceil(cy + radiusPx));
+				MaskClear(b.maskBits);
+				for (int my = 0; my < kMaskDim; ++my)
+					for (int mx = 0; mx < kMaskDim; ++mx)
+						MaskSetBit(b.maskBits, mx, my);
+				b.hasMaskBits = true;
+				return b;
+			};
+
+			// Unprotected pre-M5 single-threshold birth baseline (checks maxJump + dFlux2 <= 16 + dRad2 <= 16 +
+			// ClassifyTrajectoryWindow + single-threshold snrMargin = 1 - growSigma / intSnr >= minConfidence,
+			// WITHOUT M5's 2.0x geometric size ratio or Bonferroni spatial-trial SNR scaling):
+			auto unprotectedSingleThresholdAccepts3FrameBirth = [&](
+				const FrameObservation obs[3], const CameraModel::Rect& pic) -> bool
+			{
+				const double maxSpeed = cfg.maxSpeedWidthFracPerSec * static_cast<double>(pic.Width());
+				for (int i = 0; i < 3; ++i)
+					if (obs[i].blobCount == 0) return false;
+				const BlobCandidate& b0 = obs[0].blobs[0];
+				const BlobCandidate& b1 = obs[1].blobs[0];
+				const BlobCandidate& b2 = obs[2].blobs[0];
+				const double dt1 = obs[1].timestampSec - obs[0].timestampSec;
+				const double d01 = std::hypot(b1.cx - b0.cx, b1.cy - b0.cy);
+				if (d01 > maxSpeed * dt1)
+					return false;
+
+				auto checkApp = [&](const BlobCandidate& prevB, const BlobCandidate& curB) -> bool
+				{
+					const double sigObs = std::fmax(0.5 * curB.radiusPx / std::fmax(1.0f, curB.intSnr), kInvSqrt12);
+					const double varR = sigObs * sigObs + 1.0;
+					const double dr = static_cast<double>(curB.radiusPx) - static_cast<double>(prevB.radiusPx);
+					if ((dr * dr) / varR > 16.0)
+						return false;
+					if (prevB.polarity != 0 && curB.polarity != 0 && prevB.polarity == curB.polarity)
+					{
+						const double lnDiff = std::log(std::fmax(1e-6, static_cast<double>(std::fabs(curB.flux)))) -
+							std::log(std::fmax(1e-6, static_cast<double>(std::fabs(prevB.flux))));
+						const double varLn = 2.0 / std::fmax(1.0, static_cast<double>(curB.intSnr * curB.intSnr)) +
+							2.0 / std::fmax(1.0, static_cast<double>(curB.areaHalfPx));
+						if ((lnDiff * lnDiff) / std::fmax(varLn, 0.04) > 16.0)
+							return false;
+					}
+					return true;
+				};
+				if (!checkApp(b0, b1) || !checkApp(b1, b2))
+					return false;
+
+				WindowSample win[3];
+				for (int i = 0; i < 3; ++i)
+				{
+					const BlobCandidate& bi = obs[i].blobs[0];
+					const double sig = std::fmax(0.5 * bi.radiusPx / std::fmax(1.0f, bi.intSnr), kInvSqrt12);
+					win[i].tauSec = obs[i].timestampSec - obs[2].timestampSec;
+					win[i].dtStepSec = obs[i].dtFromPrevSec;
+					win[i].x = bi.cx;
+					win[i].y = bi.cy;
+					win[i].covXX = sig * sig;
+					win[i].covYY = sig * sig;
+					win[i].radiusPx = bi.radiusPx;
+					win[i].streakLenPx = bi.streakLenPx;
+					win[i].streakDirX = std::cos(bi.streakAngleRad);
+					win[i].streakDirY = std::sin(bi.streakAngleRad);
+					win[i].intSnr = bi.intSnr;
+				}
+				const TrajectoryClassification cls = ClassifyTrajectoryWindow(cfg, win, 3, dt1, pic);
+				if (cls.type == TrajectoryType::Clutter || cls.type == TrajectoryType::Unknown)
+					return false;
+				const double naiveSnrMargin = std::fmin(1.0, std::fmax(0.0,
+					1.0 - cfg.growSigma / std::fmax(cfg.growSigma, static_cast<double>(b2.intSnr))));
+				return static_cast<float>(naiveSnrMargin * cls.blurAlignFactor) >= cfg.minConfidence;
+			};
+
+			// -----------------------------------------------------------------
+			// 1. Genuine Fast Serve / Slapshot (122 px/f) + Small Golf Drive (120 px/f)
+			//    Simultaneous Multi-Ball on 4K60 (v_max = 128 px/f): MUST lock Valid immediately at frame 2!
+			// -----------------------------------------------------------------
+			{
+				CameraModel::Rect pic4k;
+				pic4k.left = 0; pic4k.top = 0; pic4k.right = 3840; pic4k.bottom = 2160;
+				constexpr double kDt60 = 1.0 / 60.0;
+
+				TrajectoryTracker fastTraj;
+				for (int f = 0; f < 4; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = static_cast<double>(f) * kDt60;
+					obs.dtFromPrevSec = kDt60;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.15;
+					obs.picture = pic4k;
+					obs.blobCount = 2;
+					// Ball A: 122 px/frame fast tennis serve / slapshot (consistent r = 4.0 px, solid intSnr = 14.5)
+					const float serveAng = std::atan2(22.0f, 120.0f);
+					obs.blobs[0] = makeSynthBlob(
+						400.0f + 120.0f * f, 500.0f + 22.0f * f,
+						4.0f, 12.0f, 14.5f, 1, 5.4f, 30.0f, serveAng);
+					// Ball B: 120 px/frame small golf ball drive in opposite half of screen (r = 2.1 px, solid intSnr = 11.0)
+					const float golfAng = std::atan2(-24.0f, 117.5f);
+					obs.blobs[1] = makeSynthBlob(
+						600.0f + 117.5f * f, 1680.0f - 24.0f * f,
+						2.1f, 4.0f, 11.0f, 1, 2.2f, 24.0f, golfAng);
+					obs.valid = true;
+					fastTraj.PushFrame(cfg, obs);
+				}
+
+				// Resolve right at 3-frame birth (targetFrameIndex = 2, winCount == 3 when only frames 0..2 pushed;
+				// verify immediate lock on a dedicated 3-frame birth tracker too!):
+				TrajectoryTracker birth3Traj;
+				for (int f = 0; f < 3; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = static_cast<double>(f) * kDt60;
+					obs.dtFromPrevSec = kDt60;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.picture = pic4k;
+					obs.blobCount = 2;
+					const float serveAng = std::atan2(22.0f, 120.0f);
+					obs.blobs[0] = makeSynthBlob(400.0f + 120.0f * f, 500.0f + 22.0f * f, 4.0f, 12.0f, 14.5f, 1, 5.4f, 30.0f, serveAng);
+					const float golfAng = std::atan2(-24.0f, 117.5f);
+					obs.blobs[1] = makeSynthBlob(600.0f + 117.5f * f, 1680.0f - 24.0f * f, 2.1f, 4.0f, 11.0f, 1, 2.2f, 24.0f, golfAng);
+					obs.valid = true;
+					birth3Traj.PushFrame(cfg, obs);
+				}
+				FastObjectTrackSet birthSet;
+				birthSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(birth3Traj.ResolveAt(cfg, 2, birthSet));
+				Assert::AreEqual(2u, birthSet.count,
+					L"Genuine 122 px/f serve + 120 px/f small golf ball must BOTH spawn tracks without false rejection");
+				uint32_t validAtBirth = 0;
+				for (uint32_t i = 0; i < birthSet.count; ++i)
+				{
+					if (birthSet.tracks[i].confidence >= cfg.minConfidence)
+						++validAtBirth;
+				}
+				Assert::AreEqual(2u, validAtBirth,
+					L"Both genuine 120+ px/f fast balls (solid SNR, consistent area) must pass M5 birth plausibility immediately");
+			}
+
+			// Also verify pixel-rendered 122 px/f fast slapshot/serve end-to-end through FastObjectTracker (4K25 / 1080p30):
+			{
+				SceneRecipe fastRec;
+				fastRec.srcW = 1920;
+				fastRec.srcH = 1080;
+				fastRec.numFrames = 7;
+				fastRec.fps = 30.0; // v_max = 2 * 1920 / 30 = 128 px/frame -> 121 px/frame serve!
+				fastRec.shutterFraction = 0.20;
+				fastRec.surface = SurfaceKind::TennisCourt;
+				fastRec.camPanVxPxFrame = 4.0;
+				fastRec.grainSigma = 0.004;
+				fastRec.seed = 2026112755ull;
+
+				BallSpec serve;
+				serve.id = 1;
+				serve.expectedType = TrajectoryType::LinearGlide;
+				serve.radiusPx = 4.5;
+				serve.x0 = 240.0;
+				serve.y0 = 420.0;
+				serve.vx0 = 3600.0; // 120.0 px/frame X
+				serve.vy0 = 480.0;  //  16.0 px/frame Y -> 121.1 px/frame total!
+				serve.baseY = 0.96f;
+				serve.baseCb = -0.18f;
+				serve.baseCr = 0.14f;
+				fastRec.balls.push_back(serve);
+
+				const SynthSequence fastSeq = RenderSequence(fastRec);
+				const auto tracked = RunTrackerWithLookAhead(fastSeq, cfg, 2, true);
+				Assert::IsTrue(tracked.size() >= 3u);
+				Assert::AreEqual(1u, tracked[0].diag.validTracks,
+					L"End-to-end rendered 121 px/f fast serve must lock Valid immediately on frame 0 under W_a=2 look-ahead");
+				const double velErr = std::hypot(
+					tracked[0].tracks[0].vx - fastSeq.frames[1].gtBalls[0].vx,
+					tracked[0].tracks[0].vy - fastSeq.frames[1].gtBalls[0].vy);
+				Assert::IsTrue(velErr < 2.0, L"121 px/f fast serve velocity error must stay < 2.0 px");
+			}
+
+			// -----------------------------------------------------------------
+			// 2. Marginal Long-Jump Clutter (280 px/f on 4K25 where maxJump = 307.2 px/f):
+			//    Verify BOTH Bonferroni marginal-SNR rejection AND 2.0x inconsistent-area rejection,
+			//    backed by same-input unprotected single-threshold negative controls!
+			// -----------------------------------------------------------------
+			CameraModel::Rect pic4k;
+			pic4k.left = 0; pic4k.top = 0; pic4k.right = 3840; pic4k.bottom = 2160;
+			constexpr double kDt25 = 1.0 / 25.0; // maxJump = 2.0 * 3840 * 0.04 = 307.2 px/frame (> 280 px/frame!)
+
+			// 2A. Marginal-SNR (intSnr = 4.18) 280 px/f clutter jump:
+			//     k_eff = sqrt(3^2 + 2 * ln(1 + 280 / 3.0)) = 4.253 > 4.18 -> rejected at seed pairing!
+			{
+				FrameObservation margObs[3];
+				for (int f = 0; f < 3; ++f)
+				{
+					margObs[f].frameIndex = static_cast<uint64_t>(f);
+					margObs[f].timestampSec = static_cast<double>(f) * kDt25;
+					margObs[f].dtFromPrevSec = kDt25;
+					margObs[f].camPrevToCur = IdentityHomography();
+					margObs[f].camPrevUsable = true;
+					margObs[f].picture = pic4k;
+					margObs[f].blobCount = 1;
+					margObs[f].blobs[0] = makeSynthBlob(500.0f + 280.0f * f, 700.0f, 3.0f, 6.0f, 4.18f, 1, 1.1f);
+					margObs[f].valid = true;
+				}
+
+				// Mandatory Same-Input Negative Control: unprotected single-threshold birth ACCEPTS the 280 px/f clutter jump!
+				Assert::IsTrue(unprotectedSingleThresholdAccepts3FrameBirth(margObs, pic4k),
+					L"Negative control: unprotected single-threshold birth accepts 280 px/f marginal-SNR (4.18 sigma) clutter");
+
+				TrajectoryTracker margTraj;
+				for (int f = 0; f < 3; ++f)
+					margTraj.PushFrame(cfg, margObs[f]);
+				FastObjectTrackSet margOut;
+				margOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(margTraj.ResolveAt(cfg, 2, margOut));
+				Assert::AreEqual(0u, margOut.count,
+					L"M5 Bonferroni spatial-trial gate must reject 280 px/f marginal-SNR (4.18 < 4.253) clutter at birth");
+			}
+
+			// 2B. Borderline-SNR (intSnr = 4.80) 280 px/f 3-frame jump:
+			//     Passes 4.253 seed pairing, but ResolveAt winCount==3 confidence = 1 - 4.253/4.80 = 0.114 < 0.25 -> Uncertain!
+			{
+				FrameObservation borderObs[3];
+				for (int f = 0; f < 3; ++f)
+				{
+					borderObs[f].frameIndex = static_cast<uint64_t>(f);
+					borderObs[f].timestampSec = static_cast<double>(f) * kDt25;
+					borderObs[f].dtFromPrevSec = kDt25;
+					borderObs[f].camPrevToCur = IdentityHomography();
+					borderObs[f].camPrevUsable = true;
+					borderObs[f].picture = pic4k;
+					borderObs[f].blobCount = 1;
+					borderObs[f].blobs[0] = makeSynthBlob(500.0f + 280.0f * f, 900.0f, 3.0f, 6.0f, 4.80f, 1, 1.3f);
+					borderObs[f].valid = true;
+				}
+				Assert::IsTrue(unprotectedSingleThresholdAccepts3FrameBirth(borderObs, pic4k),
+					L"Negative control: unprotected growSigma=3.0 gives conf=0.375 >= 0.25 and locks Valid on 4.8-sigma 280 px/f jump");
+
+				TrajectoryTracker borderTraj;
+				for (int f = 0; f < 3; ++f)
+					borderTraj.PushFrame(cfg, borderObs[f]);
+				FastObjectTrackSet borderOut;
+				borderOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(borderTraj.ResolveAt(cfg, 2, borderOut));
+				for (uint32_t i = 0; i < borderOut.count; ++i)
+				{
+					Assert::IsTrue(borderOut.tracks[i].confidence < cfg.minConfidence,
+						L"M5 ResolveAt winCount==3 Bonferroni snrMargin must keep confidence < minConfidence (Uncertain) on 4.8-sigma 280 px/f jump");
+				}
+			}
+
+			// 2C. Inconsistent-Area Speck-to-Limb Clutter Jump at 280 px/f (r = 2.4 -> 6.1 -> 6.3 px, rRatio = 2.54 > 2.0):
+			//     |dr| = 3.7 px passes legacy dRad2 <= 16.0 (3.7^2 / 1.08 = 12.7 <= 16.0), so unprotected birth ACCEPTS it!
+			{
+				const float radii[3] = { 2.4f, 6.1f, 6.3f };
+				const float areas[3] = { 4.5f, 29.0f, 31.0f };
+				FrameObservation sizeMismatchObs[3];
+				for (int f = 0; f < 3; ++f)
+				{
+					sizeMismatchObs[f].frameIndex = static_cast<uint64_t>(f);
+					sizeMismatchObs[f].timestampSec = static_cast<double>(f) * kDt25;
+					sizeMismatchObs[f].dtFromPrevSec = kDt25;
+					sizeMismatchObs[f].camPrevToCur = IdentityHomography();
+					sizeMismatchObs[f].camPrevUsable = true;
+					sizeMismatchObs[f].picture = pic4k;
+					sizeMismatchObs[f].blobCount = 1;
+					// Isoluminant polarity=0 (or conserved flux) speck jumping onto larger limb clutter
+					sizeMismatchObs[f].blobs[0] = makeSynthBlob(
+						600.0f + 280.0f * f, 1100.0f, radii[f], areas[f], 9.0f, 0, 0.0f);
+					sizeMismatchObs[f].valid = true;
+				}
+
+				Assert::IsTrue(unprotectedSingleThresholdAccepts3FrameBirth(sizeMismatchObs, pic4k),
+					L"Negative control: legacy dRad2 <= 16.0 without 2.0x birth size-ratio gate accepts 6.4x area jump (r=2.4 -> 6.1 px)");
+
+				TrajectoryTracker sizeTraj;
+				for (int f = 0; f < 3; ++f)
+					sizeTraj.PushFrame(cfg, sizeMismatchObs[f]);
+				FastObjectTrackSet sizeOut;
+				sizeOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(sizeTraj.ResolveAt(cfg, 2, sizeOut));
+				Assert::AreEqual(0u, sizeOut.count,
+					L"M5 2.0x geometric birth size-consistency gate must reject 280 px/f speck-to-limb clutter jump at birth");
+			}
+		}
 	};
 }
