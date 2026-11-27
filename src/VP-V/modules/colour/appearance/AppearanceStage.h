@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +29,15 @@
 namespace AppearanceStage
 {
 	using ParameterList = std::vector<std::pair<const char*, double>>;
+
+	// W4-6.6 (T2#3): exact bit-pattern cache key over all 48 uniform inputs from ShaderParameters + device epoch.
+	struct LutCacheKey
+	{
+		static constexpr size_t kParamCount = 48;
+		uint32_t bits[kParamCount] = {};
+		uint64_t deviceEpoch = 0;
+		bool valid = false;
+	};
 
 	struct Inputs
 	{

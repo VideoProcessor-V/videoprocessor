@@ -352,8 +352,23 @@
 //!MAXIMUM 4.0
 1.0
 
+//!PARAM apx_use_lut
+//!DESC 1 = use certified 33^3 FP32 tetrahedral 3D LUT AP_LUT3D; 0 = analytic fallback
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
+//!TEXTURE AP_LUT3D
+//!SIZE 1 1 1
+//!FORMAT rgba32f
+//!FILTER NEAREST
+//!BORDER CLAMP
+00000000000000000000000000000000
+
 //!HOOK PREOUTPUT
 //!BIND HOOKED
+//!BIND AP_LUT3D
 //!DESC VideoProcessor CAM16 appearance (colour.appearance)
 
 #define AP_PQ_M1 (2610.0 / 16384.0)
@@ -537,6 +552,44 @@ bool ap_out_of_range(vec3 c)
              c.b >= -1e-4 && c.b <= upper + 1e-4);
 }
 
+// W4-6.6 (T2#3): 6-simplex tetrahedral interpolation on the certified 33^3 FP32 AP_LUT3D cube.
+// Neutral diagonal R=G=B lies on the shared simplex spine (0,0,0)->(1,1,1); boundary faces land on exact knots 0 and 32.
+vec3 ap_tetra_from_cell(ivec3 i0, vec3 f, vec3 c000)
+{
+    ivec3 i1 = i0 + ivec3(1);
+    vec3 c111 = texelFetch(AP_LUT3D, i1, 0).rgb;
+    float dr = f.r, dg = f.g, db = f.b;
+    if (dr >= dg) {
+        if (dg >= db) {
+            vec3 a = texelFetch(AP_LUT3D, ivec3(i1.x, i0.y, i0.z), 0).rgb;
+            vec3 b = texelFetch(AP_LUT3D, ivec3(i1.x, i1.y, i0.z), 0).rgb;
+            return c000 + (a - c000) * dr + (b - a) * dg + (c111 - b) * db;
+        } else if (dr >= db) {
+            vec3 a = texelFetch(AP_LUT3D, ivec3(i1.x, i0.y, i0.z), 0).rgb;
+            vec3 b = texelFetch(AP_LUT3D, ivec3(i1.x, i0.y, i1.z), 0).rgb;
+            return c000 + (a - c000) * dr + (c111 - b) * dg + (b - a) * db;
+        } else {
+            vec3 a = texelFetch(AP_LUT3D, ivec3(i0.x, i0.y, i1.z), 0).rgb;
+            vec3 b = texelFetch(AP_LUT3D, ivec3(i1.x, i0.y, i1.z), 0).rgb;
+            return c000 + (b - a) * dr + (c111 - b) * dg + (a - c000) * db;
+        }
+    } else {
+        if (db >= dg) {
+            vec3 a = texelFetch(AP_LUT3D, ivec3(i0.x, i0.y, i1.z), 0).rgb;
+            vec3 b = texelFetch(AP_LUT3D, ivec3(i0.x, i1.y, i1.z), 0).rgb;
+            return c000 + (c111 - b) * dr + (b - a) * dg + (a - c000) * db;
+        } else if (db >= dr) {
+            vec3 a = texelFetch(AP_LUT3D, ivec3(i0.x, i1.y, i0.z), 0).rgb;
+            vec3 b = texelFetch(AP_LUT3D, ivec3(i0.x, i1.y, i1.z), 0).rgb;
+            return c000 + (c111 - b) * dr + (a - c000) * dg + (b - a) * db;
+        } else {
+            vec3 a = texelFetch(AP_LUT3D, ivec3(i0.x, i1.y, i0.z), 0).rgb;
+            vec3 b = texelFetch(AP_LUT3D, ivec3(i1.x, i1.y, i0.z), 0).rgb;
+            return c000 + (b - a) * dr + (a - c000) * dg + (c111 - b) * db;
+        }
+    }
+}
+
 vec4 hook()
 {
     vec4 color = HOOKED_texOff(0);
@@ -552,41 +605,61 @@ vec4 hook()
     if (outside && allBelow)
         return color;
 
-    // Row-major published values, column-major constructor: transpose by listing columns. The inverse is published
-    // (apn_*, NIT 1), not inverted per pixel.
-    mat3 toXyz = mat3(apm_00, apm_10, apm_20, apm_01, apm_11, apm_21, apm_02, apm_12, apm_22);
-    mat3 fromXyz = mat3(apn_00, apn_10, apn_20, apn_01, apn_11, apn_21, apn_02, apn_12, apn_22);
-
-    vec3 lin = vec3(ap_to_rel(inRange.r), ap_to_rel(inRange.g), ap_to_rel(inRange.b));
-    vec3 jmh = ap_forward(toXyz * (lin * 100.0));
-    jmh.y *= apx_hunt_scale;   // FIX1 SHOULD 2: trim x Hunt within the larger of the two alone (1 without a trim)
-    vec3 outLin = fromXyz * ap_inverse(jmh.x, jmh.y, jmh.z) * 0.01;
-
-    // M compression at the same J and h when a channel would leave the range: a hard 6-step bisection of M to the
-    // gamut boundary (about 1.6 % of M left as residual), not a soft roll-off (NIT 2).
-    if (ap_out_of_range(outLin)) {
-        float lo = 0.0;
-        float hi = jmh.y;
-        bool foundInRange = !ap_out_of_range(fromXyz * ap_inverse(jmh.x, 0.0, jmh.z) * 0.01);
-        for (int i = 0; i < 6; i++) {
-            float mid = 0.5 * (lo + hi);
-            if (ap_out_of_range(fromXyz * ap_inverse(jmh.x, mid, jmh.z) * 0.01)) {
-                hi = mid;
-            } else {
-                lo = mid;
-                foundInRange = true;
+    vec3 lin;
+    vec3 outLin;
+    bool usedLut = false;
+    if (apx_use_lut > 0.5) {
+        vec3 scaled = inRange * 32.0;
+        ivec3 i0 = clamp(ivec3(floor(scaled)), ivec3(0), ivec3(31));
+        vec4 c000 = texelFetch(AP_LUT3D, i0, 0);
+        if (c000.a <= 0.5) {
+            vec3 outEnc = ap_tetra_from_cell(i0, scaled - vec3(i0), c000.rgb);
+            if (apx_veil <= 0.0 && apx_knee <= 0.0 && apx_strength >= 1.0) {
+                color.rgb = outEnc + excess;
+                return color;
             }
+            lin = vec3(ap_to_rel(inRange.r), ap_to_rel(inRange.g), ap_to_rel(inRange.b));
+            outLin = vec3(ap_to_rel(outEnc.r), ap_to_rel(outEnc.g), ap_to_rel(outEnc.b));
+            usedLut = true;
         }
-        vec3 bisected = fromXyz * ap_inverse(jmh.x, lo, jmh.z) * 0.01;
-        if (foundInRange) {
-            outLin = bisected;
-        } else {
-            // When D < 1 at J ~ 100 (e.g. D65 white under dim screen with veil), M = 0 is equi-energy E
-            // (outside [0, upper] with a red cast) rather than D65 white. If no tested M is in-range,
-            // clamp the finite pre-bisection colour to [0, upper] instead of collapsing onto equi-energy E.
-            // POD2-L11: FXC-safe bounded finite check (false for NaN/+Inf/-Inf without relying on FXC isnan/isinf).
-            bool origFinite = all(greaterThanEqual(outLin, vec3(-1e30))) && all(lessThanEqual(outLin, vec3(1e30)));
-            outLin = clamp(origFinite ? outLin : bisected, vec3(0.0), vec3(ap_upper()));
+    }
+    if (!usedLut) {
+        // Row-major published values, column-major constructor: transpose by listing columns. The inverse is published
+        // (apn_*, NIT 1), not inverted per pixel.
+        mat3 toXyz = mat3(apm_00, apm_10, apm_20, apm_01, apm_11, apm_21, apm_02, apm_12, apm_22);
+        mat3 fromXyz = mat3(apn_00, apn_10, apn_20, apn_01, apn_11, apn_21, apn_02, apn_12, apn_22);
+
+        lin = vec3(ap_to_rel(inRange.r), ap_to_rel(inRange.g), ap_to_rel(inRange.b));
+        vec3 jmh = ap_forward(toXyz * (lin * 100.0));
+        jmh.y *= apx_hunt_scale;   // FIX1 SHOULD 2: trim x Hunt within the larger of the two alone (1 without a trim)
+        outLin = fromXyz * ap_inverse(jmh.x, jmh.y, jmh.z) * 0.01;
+
+        // M compression at the same J and h when a channel would leave the range: a hard 6-step bisection of M to the
+        // gamut boundary (about 1.6 % of M left as residual), not a soft roll-off (NIT 2).
+        if (ap_out_of_range(outLin)) {
+            float lo = 0.0;
+            float hi = jmh.y;
+            bool foundInRange = !ap_out_of_range(fromXyz * ap_inverse(jmh.x, 0.0, jmh.z) * 0.01);
+            for (int i = 0; i < 6; i++) {
+                float mid = 0.5 * (lo + hi);
+                if (ap_out_of_range(fromXyz * ap_inverse(jmh.x, mid, jmh.z) * 0.01)) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    foundInRange = true;
+                }
+            }
+            vec3 bisected = fromXyz * ap_inverse(jmh.x, lo, jmh.z) * 0.01;
+            if (foundInRange) {
+                outLin = bisected;
+            } else {
+                // When D < 1 at J ~ 100 (e.g. D65 white under dim screen with veil), M = 0 is equi-energy E
+                // (outside [0, upper] with a red cast) rather than D65 white. If no tested M is in-range,
+                // clamp the finite pre-bisection colour to [0, upper] instead of collapsing onto equi-energy E.
+                // POD2-L11: FXC-safe bounded finite check (false for NaN/+Inf/-Inf without relying on FXC isnan/isinf).
+                bool origFinite = all(greaterThanEqual(outLin, vec3(-1e30))) && all(lessThanEqual(outLin, vec3(1e30)));
+                outLin = clamp(origFinite ? outLin : bisected, vec3(0.0), vec3(ap_upper()));
+            }
         }
     }
 

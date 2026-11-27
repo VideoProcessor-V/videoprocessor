@@ -12,6 +12,8 @@
     "src/VP-V/modules/colour/appearance/Cam16Uniforms.h",
     "src/VP-V/modules/colour/appearance/RoomLight.h",
     "src/VP-V/modules/colour/appearance/AppearanceStage.h",
+    "src/VP-V/modules/colour/appearance/Cam16LutCache.h",
+    "src/VP-V/modules/colour/appearance/Cam16LutCache.cpp",
     "shaders/vp_cam16_appearance.glsl"
   ],
   "components": {

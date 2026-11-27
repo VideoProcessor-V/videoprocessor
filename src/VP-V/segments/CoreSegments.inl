@@ -241,10 +241,10 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
             }
         }
         const AppearanceStage::Decision& decision = dvStage.PrepareAppearance(appearance, hookTemplates,
-            vpv.motion.intent.intentInterpreter ? vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0);
+            vpv.motion.intent.intentInterpreter ? vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0, d3d11 ? d3d11->gpu : nullptr);
         colourFrame.appearance = decision.active;
         colourFrame.appearanceParams = decision.parameters;
-        colourFrame.appearanceChain = &dvStage.AppearanceHook();
+        colourFrame.appearanceChain = &dvStage.AppearanceHook(); colourFrame.appearanceLut = &dvStage.AppearanceLut();
     }
     // Rendered-frame captures (DV comparison capture; the WP-17 diagnostics adapter is the one
     // caller). The context is built only while one is on (it consumes the trim selection).

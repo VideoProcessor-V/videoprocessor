@@ -2,6 +2,7 @@
 #include "OutputSegments.h"
 
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
+#include <VP-V/modules/colour/appearance/Cam16LutCache.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
@@ -88,7 +89,7 @@ namespace OutputSegments
 				note(start, Id::ColourDmTrims);
 			}
 		};
-		// colour.appearance (CF-1 CAM-3): the CAM16 room and screen adaptation, after the DV trims and before the LED measurement.
+		// colour.appearance (CF-1 CAM-3 + W4-6.6): the CAM16 room and screen adaptation, after the DV trims and before the LED measurement.
 		auto appearanceStage = [&]()
 		{
 			if (!f.appearance || !f.appearanceChain)
@@ -96,9 +97,21 @@ namespace OutputSegments
 			const size_t start = hooks.size();
 			f.appearanceChain->Collect(false, hooks);
 			tag(start, Id::ColourAppearance);
+			pl_tex lutTex = f.appearanceLut ? f.appearanceLut->Texture() : nullptr;
 			for (size_t i = start; i < hooks.size(); ++i)
+			{
 				for (const auto& parameter : f.appearanceParams)
 					SetHookParameter(hooks[i], parameter.first, parameter.second);
+				bool lutBound = false;
+				if (f.appearanceLut != nullptr)
+				{
+					if (lutTex != nullptr)
+						lutBound = f.appearanceLut->BindToHook(hooks[i], lutTex);
+					else
+						f.appearanceLut->RecordFallback("CAM16 3D LUT texture unavailable; using analytic path");
+				}
+				SetHookParameter(hooks[i], "apx_use_lut", lutBound ? 1.0 : 0.0);
+			}
 			counts.appearance = hooks.size() - start;
 			note(start, Id::ColourAppearance);
 		};
