@@ -1,0 +1,127 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Libplacebo-facing VP-V Dolby Vision fidelity helpers (Tier 1: T1.1, T1.2, T1.4).
+#pragma warning(push)
+#pragma warning(disable: 4244)
+#include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
+#pragma warning(pop)
+
+namespace DvHostFidelity
+{
+	DvFidelity::GamutClass GamutFromPlPrimaries(enum pl_color_primaries prim)
+	{
+		switch (prim)
+		{
+		case PL_COLOR_PRIM_BT_709: return DvFidelity::GamutClass::Bt709;
+		case PL_COLOR_PRIM_DISPLAY_P3:
+		case PL_COLOR_PRIM_DCI_P3: return DvFidelity::GamutClass::DciP3;
+		case PL_COLOR_PRIM_BT_2020: return DvFidelity::GamutClass::Bt2020;
+		default: return DvFidelity::GamutClass::Unknown;
+		}
+	}
+
+	void PrepareDvFidelityFrame(FrameState& st, pl_frame& renderImage, const DolbyVisionTunnelFrameMetadata* dm,
+		const DvFidelity::FrameExtension* ext, bool dolbyStyleWanted, bool isFreshFrame,
+		uint64_t sourceSequence, pl_renderer processingRenderer)
+	{
+		st.authoritativeDvL1 = false;
+		st.lastFrameSceneRefresh = false;
+		if (renderImage.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION || !dm || !dm->valid)
+		{
+			st.hasSceneRefreshSequence = false;
+			return;
+		}
+		// T1.2: wire L9 mastering display primaries (index or custom 16B CIE xy) into hdr.prim.
+		DvFidelity::RawPrimaries l9Prim;
+		if (DvFidelity::ResolveL9(*dm, ext, l9Prim))
+		{
+			pl_raw_primaries p = {};
+			p.red.x = static_cast<float>(l9Prim.rx); p.red.y = static_cast<float>(l9Prim.ry);
+			p.green.x = static_cast<float>(l9Prim.gx); p.green.y = static_cast<float>(l9Prim.gy);
+			p.blue.x = static_cast<float>(l9Prim.bx); p.blue.y = static_cast<float>(l9Prim.by);
+			p.white.x = static_cast<float>(l9Prim.wx); p.white.y = static_cast<float>(l9Prim.wy);
+			if (pl_primaries_valid(&p))
+				renderImage.color.hdr.prim = p;
+		}
+		// T1.1 + T1.4: apply L1_eff = clamp(L1 + L3, 0, 4095) and sync scene_avg + scene_max[0..2]
+		// so live peak_detect cannot overwrite L1 avg or ratchet tone.input_max above L1 max.
+		const DvFidelity::EffectiveL1 eff = DvFidelity::ComputeEffectiveL1(*dm, ext);
+		if (eff.valid)
+		{
+			st.authoritativeDvL1 = true;
+			renderImage.color.hdr.max_pq_y = static_cast<float>(eff.maxPq) / 4095.0f;
+			renderImage.color.hdr.avg_pq_y = static_cast<float>(eff.avgPq) / 4095.0f;
+			renderImage.color.hdr.scene_avg = eff.avgPq > 0
+				? pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, renderImage.color.hdr.avg_pq_y) : 0.0f;
+			const float maxNits = eff.maxPq > 0
+				? pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, renderImage.color.hdr.max_pq_y) : 0.0f;
+			renderImage.color.hdr.scene_max[0] = maxNits;
+			renderImage.color.hdr.scene_max[1] = maxNits;
+			renderImage.color.hdr.scene_max[2] = maxNits;
+			if (dolbyStyleWanted)
+			{
+				// T1.4: bounded per-scene min_pq into min_luma (capped at ITU-R BT.2035 0.05 nits floor).
+				const double boundedMinPq = DvFidelity::ComputeBoundedSceneMinPq(*dm, ext);
+				const float minNits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, static_cast<float>(boundedMinPq));
+				renderImage.color.hdr.min_luma = minNits > PL_COLOR_HDR_BLACK ? minNits : PL_COLOR_HDR_BLACK;
+			}
+		}
+		// T1.1: authoritative dm[1] scene_refresh_flag == 1 resets libplacebo's detected peak on fresh shots.
+		if (!dm->reusedPreviousDm && ext && ext->sceneRefreshFlag && isFreshFrame &&
+			(!st.hasSceneRefreshSequence || sourceSequence != st.lastSceneRefreshSequence))
+		{
+			st.hasSceneRefreshSequence = true;
+			st.lastSceneRefreshSequence = sourceSequence;
+			st.lastFrameSceneRefresh = true;
+			if (processingRenderer)
+				pl_renderer_flush_cache(processingRenderer);
+		}
+	}
+
+	void ApplyColorMapSwitch(ColorMapSwitchState& st, pl_color_map_params& params,
+		bool wantCieY, bool wantDolbyStyle)
+	{
+		if (!st.metaOverridden || params.metadata != st.appliedMeta)
+			st.configuredMeta = params.metadata;
+		if (wantCieY)
+		{
+			params.metadata = PL_HDR_METADATA_CIE_Y;
+			st.appliedMeta = params.metadata;
+			st.metaOverridden = true;
+		}
+		else if (st.metaOverridden)
+		{
+			params.metadata = st.configuredMeta;
+			st.metaOverridden = false;
+		}
+#if defined(VP_LIBPLACEBO_BETA)
+		if (!st.dolbyOverridden || params.dynamic_target != st.appliedDynamicTarget)
+			st.configuredDynamicTarget = params.dynamic_target;
+		if (!st.dolbyOverridden || params.film_strength != st.appliedFilmStrength)
+			st.configuredFilmStrength = params.film_strength;
+		if (wantDolbyStyle)
+		{
+			params.dynamic_target = false;
+			params.film_strength = 0.0f;
+			st.appliedDynamicTarget = params.dynamic_target;
+			st.appliedFilmStrength = params.film_strength;
+			st.dolbyOverridden = true;
+		}
+		else if (st.dolbyOverridden)
+		{
+			params.dynamic_target = st.configuredDynamicTarget;
+			params.film_strength = st.configuredFilmStrength;
+			st.dolbyOverridden = false;
+		}
+#else
+		(void)wantDolbyStyle;
+#endif
+	}
+
+	void ResetColorMapSwitch(ColorMapSwitchState& st)
+	{
+		st.metaOverridden = false;
+		st.dolbyOverridden = false;
+	}
+}

@@ -19,6 +19,7 @@
 // rejects the DM; the container layout is an assumption until a live packet is checked
 // (the formatter logs the raw L2/L8 bytes once per title; the same applies here).
 #include <video_frame_formatter/IVideoFrameFormatter.h>
+#include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -73,15 +74,14 @@ namespace DvSignalLevels
 		return true;
 	}
 
-	// L9: the source primary index (the first block wins). Explicit primaries are not kept.
-	inline bool ParseL9(const uint8_t* payload, size_t length, DolbyVisionTunnelFrameMetadata& md)
+	// L9 (source primary index + optional 16B custom CIE xy), L3 (CMv4.0 L1 offsets), and L1_eff helpers.
+	inline bool ParseL9(const uint8_t* payload, size_t length, DolbyVisionTunnelFrameMetadata& md, DvFidelity::FrameExtension* ext = nullptr)
 	{
-		if (md.hasL9 || (length != 1 && length != 17))
-			return false;
-		md.hasL9 = true;
-		md.l9SourcePrimaryIndex = payload[0];
-		return true;
+		return DvFidelity::ParseL9Block(payload, length, md, ext);
 	}
+	inline bool ParseL3(const uint8_t* payload, size_t length, DvFidelity::FrameExtension& ext) { return DvFidelity::ParseL3Block(payload, length, ext); }
+	inline bool ResolveL9Primaries(const DolbyVisionTunnelFrameMetadata& md, const DvFidelity::FrameExtension* ext, DvFidelity::RawPrimaries& out) { return DvFidelity::ResolveL9(md, ext, out); }
+	inline DvFidelity::EffectiveL1 ComputeEffectiveL1(const DolbyVisionTunnelFrameMetadata& md, const DvFidelity::FrameExtension* ext = nullptr) { return DvFidelity::ComputeEffectiveL1(md, ext); }
 
 	// The L10 target with this index, or null.
 	inline const DolbyVisionTunnelFrameMetadata::TargetDisplay* FindTarget(const DolbyVisionTunnelFrameMetadata& md, uint8_t index)

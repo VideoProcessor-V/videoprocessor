@@ -187,14 +187,10 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         state.videoFrameEncoding == VideoFrameEncoding::R12L ? "R12L" : "";
     const bool dvVpMapping = dvStage.SyncContainer(state.dolbyVisionTunnel, dvContainer, activeSettings.dvDisplayMapping);
     dvStage.SyncProjectionEpoch(pictureProcessingEpoch);
+    const DvFidelity::FrameExtension* dvFidelity = (!pipelineSlots.OriginalPathway() && dvVpMapping && convertedPayload) ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension) : nullptr;
+    dvStage.PrepareDvFidelityFrame(renderImage, (!pipelineSlots.OriginalPathway() && dvVpMapping && convertedPayload) ? &convertedPayload->dolby : nullptr, dvFidelity, dvNeedsView && !target.lut, !cadenceRepeat, sourceSequence, temporalRenderer.ProcessingRenderer(renderer));
     colourFrame.dv.swap(dvStage.TrimsParameterBuffer());   // GEM-016: last frame's list capacity (PrepareToneAndTrims clears it)
-    dvStage.PrepareToneAndTrims({ dvVpMapping ? activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && activeSettings.dvTrims, activeSettings.toneMapping,
-        activeSettings.dvCompareCaptureFolder, pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target,
-        convertedPayload ? &convertedPayload->dolby : nullptr, LedDisplayGamma(target.color.transfer), state,
-        convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(),
-        pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims),
-        dvNeedsView ? &dvQualityView : nullptr },   // VPV-HOOK
-        colorMapParams, hookTemplates, colourFrame.dvTrims, colourFrame.dv);
+    dvStage.PrepareToneAndTrims({ dvVpMapping ? activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && activeSettings.dvTrims, activeSettings.toneMapping, activeSettings.dvCompareCaptureFolder, dvVpMapping && pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target, convertedPayload ? &convertedPayload->dolby : nullptr, LedDisplayGamma(target.color.transfer), state, convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(), pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims), dvNeedsView ? &dvQualityView : nullptr, dvFidelity }, colorMapParams, hookTemplates, colourFrame.dvTrims, colourFrame.dv);   // VPV-HOOK
     // CF-1 CAM-3 (colour.appearance, refs/125): the CAM16 room and screen adaptation. Off by default; off on the Original pathway.
     // The decision, hook and status live in DvHostStage (VP-V); this is the one call site. The room is the room_light product
     // (the LED intent's one sensor filter); the picture's L11 reference-mode flag and the trim that ran come from the DV metadata.
@@ -241,7 +237,8 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
             }
         }
         const AppearanceStage::Decision& decision = dvStage.PrepareAppearance(appearance, hookTemplates,
-            vpv.motion.intent.intentInterpreter ? vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0);
+            vpv.motion.intent.intentInterpreter ? vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0,
+            !pipelineSlots.OriginalPathway() && dvVpMapping && dvStage.LastFrameSceneRefresh());
         colourFrame.appearance = decision.active;
         colourFrame.appearanceParams = decision.parameters;
         colourFrame.appearanceChain = &dvStage.AppearanceHook();
@@ -568,6 +565,8 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         outputEncodingRepairLogged = true;
     }
     frameParams = renderParams;
+    if (!pipelineSlots.OriginalPathway() && dvVpMapping && dvStage.HasAuthoritativeDvL1())
+        frameParams.peak_detect_params = nullptr;
     // CF1-FIN SHOULD B: saturation is replaced only while appearance is ACTIVE this frame. PostLoad forced the step off for a
     // configured appearance; a frame where the pass is not active (a calibration LUT before it) gets the user's saturation
     // back, and the Fallbacks row follows the frame. Never on the Original pathway (saturationReplaced is false there).

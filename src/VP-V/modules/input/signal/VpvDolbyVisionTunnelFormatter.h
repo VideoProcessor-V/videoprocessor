@@ -4,6 +4,7 @@
 
 #include <video_frame_formatter/IVideoFrameFormatter.h>
 #include <VP-V/modules/input/signal/DolbyVisionMetadataExtension.h>
+#include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 #include <VideoFrameEncoding.h>
 #include <Windows.h>
 #include <array>
@@ -106,6 +107,7 @@ public:
 			m_metadataExtension->Decorate(metadata, m_currentPictureHasValidHeader);
 		return metadata;
 	}
+	DvFidelity::FrameExtension GetDolbyVisionFidelityMetadata() const;
 
 private:
 	static constexpr uint32_t MAX_WORKERS = 2;
@@ -165,9 +167,12 @@ private:
 	bool m_haveDiagnosticIds = false;
 	std::array<bool, 256> m_seenExtensionLevels{};
 	DolbyVisionTunnelFrameMetadata m_metadata;
+	DvFidelity::FrameExtension m_fidelity;
+	bool m_currentPictureSceneRefresh = false;
 	bool m_currentPictureDmAccepted = true;   // this picture's own DM was accepted (else reused)
 	std::shared_ptr<IDolbyVisionMetadataExtension> m_metadataExtension;   // optional (DolbyVisionMetadataExtension.h)
 	DolbyVisionTunnelFrameMetadata m_pendingMetadata;
+	DvFidelity::FrameExtension m_pendingFidelity;
 	bool m_hasPendingMetadata = false;
 	uint8_t m_pendingAffectedId = 0;
 	uint8_t m_pendingCurrentId = 0;
@@ -224,12 +229,14 @@ public:
 		LONG byteCount = 0;
 		VideoFrameFormatterOutputContract contract;
 		DolbyVisionTunnelFrameMetadata dolby;
+		DvFidelity::FrameExtension dolbyFidelity;
 	};
 
 	struct FormatOutcome
 	{
 		VideoFrameFormatterOutputContract contract;
 		DolbyVisionTunnelFrameMetadata dolby;
+		DvFidelity::FrameExtension dolbyFidelity;
 	};
 
 	void ApplySettings(bool dvTunnelFixes, std::mutex& formatterMutex);

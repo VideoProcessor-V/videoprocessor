@@ -90,18 +90,18 @@ namespace DmCurve
 		return r;
 	}
 
-	// ---- contrast recovery from the need --------------------------------------------------------------------------
+	// ---- contrast recovery from the need (and DV L2/L8 ms_weight, T1.5) ------------------------------------------
+	constexpr int kMsWeightUnspecified = -1, kMsWeightNeutral = 2048, kMsWeightMax = 4095;
+	inline bool ValidMsWeight(int msWeight) { return msWeight >= 0 && msWeight <= kMsWeightMax; }
 	struct Recovery
 	{
-		double value = 0.0;           // the contrast_recovery to give libplacebo for this DV picture
-		bool needed = true;           // the need product says the picture benefits
-		std::string status;           // "" = nothing to report; else the visible classical-quality wording
+		double value = 0.0; bool needed = true; std::string status;
 	};
-
-	// `configured` is the profile's contrast_recovery (libplacebo's own value). The need comes only from the view.
-	inline Recovery RecoveryFromNeed(const SourceIdentity::QualityView& view, double configured)
+	// `configured` is the profile's contrast_recovery; valid DV ms_weight (0..4095, 2048 = 1.0x) scales proportionally (T1.5).
+	inline Recovery RecoveryFromNeed(const SourceIdentity::QualityView& view, double configured, int msWeight = kMsWeightUnspecified)
 	{
 		Recovery r;
+		if (DvFidelity::ScaleContrastRecovery(msWeight, configured, r.needed, r.value)) return r;
 		r.status = SourceIdentity::ConsumerStatus(view, SourceIdentity::QualityConsumer::ContrastRecovery);
 		r.needed = SourceIdentity::ContrastRecoveryActive(view);
 		r.value = r.needed ? configured : 0.0;

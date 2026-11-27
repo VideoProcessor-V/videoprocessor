@@ -27,6 +27,7 @@
     "src/VP-V/modules/input/signal/DvGpuUnpackSession.h",
     "src/VP-V/modules/input/signal/DvTunnelMetadataExtension.h",
     "src/VP-V/modules/input/signal/DolbyVisionMetadataExtension.h",
+    "src/VP-V/modules/input/signal/DvFidelityMetadata.h",
     "src/VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h",
     "src/VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.cpp",
     "src/VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.AVX2.cpp",

@@ -125,6 +125,7 @@
     <ClInclude Include="..\VP-V\modules\input\signal\HdrInferenceSignalBuilder.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\DolbyVisionTunnelHandoff.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\DolbyVisionMetadataExtension.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\DvFidelityMetadata.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\VpvDolbyVisionTunnelFormatter.h" />
     <ClInclude Include="ShortcutDefaults.h" />
     <ClInclude Include="ShortcutChord.h" />
@@ -228,6 +229,9 @@
     <ClCompile Include="..\VP-V\modules\input\capture\CTwoPlane420VideoFrameFormatter.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\DeckLinkTranslatePolicy.cpp" />
     <ClCompile Include="..\VP-V\modules\input\signal\VpvDolbyVisionTunnelFormatter.cpp" />
+    <ClCompile Include="..\VP-V\modules\colour\display_mapping\DvFidelity.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\signal\VpvDolbyVisionTunnelFormatter.AVX2.cpp">
       <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
       <WholeProgramOptimization>false</WholeProgramOptimization>

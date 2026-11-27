@@ -152,17 +152,17 @@ namespace DvDolbyStyle
 		return c;
 	}
 
-	// The curve for a DM and a target (nits). Source anchors: static mastering sourceMinPq (matching
-	// DolbyVisionLuminancePolicy + GPU MapLut, W23-DV-M2) and L1 scene avg/max when present, else sourceMaxPq.
-	inline Curve ForDm(const DolbyVisionTunnelFrameMetadata& dm, double targetMinNits, double targetMaxNits)
+	// T1.4: ITU-R BT.2035 0.05-nit black floor bounds per-scene L1+L3 min_pq against fog/veil crush.
+	constexpr double kSceneMinAdaptCeilingNits = 0.05;
+	inline double BoundedSceneMinPq(const DolbyVisionTunnelFrameMetadata& dm, const DvFidelity::FrameExtension* ext = nullptr) { return DvFidelity::ComputeBoundedSceneMinPq(dm, ext); }
+
+	// The curve for a DM and a target (nits): bounded per-scene L1+L3 min/avg/max when present, else static sourceMin/Max.
+	inline Curve ForDm(const DolbyVisionTunnelFrameMetadata& dm, double targetMinNits, double targetMaxNits, const DvFidelity::FrameExtension* ext = nullptr)
 	{
-		const double sMin = dm.sourceMinPq / 4095.0;
+		const double sMin = BoundedSceneMinPq(dm, ext);
 		double sMax = dm.sourceMaxPq / 4095.0, sAvg = 0.0;
-		if (dm.hasSceneMetadata && dm.sceneMaxPq > dm.sceneMinPq)
-		{
-			sMax = dm.sceneMaxPq / 4095.0;
-			sAvg = dm.sceneAvgPq / 4095.0;
-		}
+		const DvFidelity::EffectiveL1 eff = DvSignalLevels::ComputeEffectiveL1(dm, ext);
+		if (eff.valid && eff.maxPq > eff.minPq) { sMax = eff.maxPq / 4095.0; sAvg = eff.avgPq / 4095.0; }
 		return Build(sMin, sAvg, sMax, DolbyVisionTrims::PqFromNits(targetMinNits), DolbyVisionTrims::PqFromNits(targetMaxNits));
 	}
 
@@ -361,7 +361,7 @@ namespace DvDolbyStyle
 	};
 
 	inline ReferenceConditions Conditions(const DolbyVisionTunnelFrameMetadata& dm, const DvTrimSelection::Selection& trims,
-		bool dolbyStyle, const std::string& curveName)
+		bool dolbyStyle, const std::string& curveName, const DvFidelity::FrameExtension* ext = nullptr)
 	{
 		ReferenceConditions r;
 		r.valid = dm.valid;
@@ -371,9 +371,11 @@ namespace DvDolbyStyle
 		r.trimApplied = trims.apply;
 		auto targetOf = [&](int index, double& minNits, double& maxNits)
 		{
-			if (index < 0 || index >= dm.trimCount)
+			const bool fromExt = trims.l8FromExtension && ext != nullptr;
+			const int limit = fromExt ? static_cast<int>(ext->l8TrimCount) : static_cast<int>(dm.trimCount);
+			if (index < 0 || index >= limit)
 				return false;
-			const auto& t = dm.trims[index];
+			const auto& t = fromExt ? ext->l8Trims[index] : dm.trims[index];
 			if (t.level == 2)
 			{
 				maxNits = DolbyVisionTrims::NitsFromPq(t.targetMaxPq / 4095.0);

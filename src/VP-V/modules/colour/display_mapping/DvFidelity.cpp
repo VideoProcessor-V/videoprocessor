@@ -1,0 +1,501 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Pure C++14 implementation of VP-V Dolby Vision fidelity helpers (Tier 1: T1.1-T1.5).
+// Also compiles the shared display-mapping / signal / capture-payload headers in a VP-V
+// production translation unit (zero libplacebo dependency).
+#include <VP-V/modules/input/signal/DvFidelityMetadata.h>
+#include <VP-V/modules/input/signal/DvSignalLevels.h>
+#include <VP-V/modules/input/capture/CapturePayload.h>
+#include <VP-V/modules/colour/display_mapping/DvMath.h>
+
+#include <cmath>
+#include <cstring>
+
+namespace DvFidelity
+{
+	namespace
+	{
+		constexpr uint16_t kPqCodeMax = 4095U;
+		constexpr int kOffsetNeutral = 2048;             // 12-bit biased neutral code (2^11)
+		constexpr uint16_t kTrimNeutralCode = 2048U;     // 12-bit neutral trim code
+		constexpr uint16_t kChromaticityMax = 32767U;    // Q0.15 CIE xy max (2^15 - 1) in CMv4.0 L9/L10
+
+		inline uint16_t ReadBe16(const uint8_t* p)
+		{
+			return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+		}
+
+		inline int16_t ReadBeS16(const uint8_t* p)
+		{
+			return static_cast<int16_t>(ReadBe16(p));
+		}
+
+		// Reads a 12-bit unsigned value at bit offset `bitPos` (MSB-first) in `buf`.
+		inline uint16_t ReadBits12(const uint8_t* buf, size_t bitPos)
+		{
+			const size_t byteIdx = bitPos / 8;
+			const unsigned shift = static_cast<unsigned>(bitPos % 8);
+			const uint32_t word = (static_cast<uint32_t>(buf[byteIdx]) << 16) |
+				(static_cast<uint32_t>(buf[byteIdx + 1]) << 8) |
+				(shift > 4 ? static_cast<uint32_t>(buf[byteIdx + 2]) : 0U);
+			return static_cast<uint16_t>((word >> (12U - shift)) & 0xFFFU);
+		}
+
+		inline int Pq12FromNits(double nits)
+		{
+			return static_cast<int>(std::lround(DvMath::PqFromNits(nits) * static_cast<double>(kPqCodeMax)));
+		}
+
+		inline uint16_t ClampPq12(int v)
+		{
+			return v < 0 ? 0U : (v > static_cast<int>(kPqCodeMax) ? kPqCodeMax : static_cast<uint16_t>(v));
+		}
+
+		inline bool ValidXy(double x, double y)
+		{
+			return std::isfinite(x) && std::isfinite(y) && x > 0.0 && y > 0.0 && (x + y) <= 1.0;
+		}
+	}
+
+	bool ValidPrimaries(const RawPrimaries& p)
+	{
+		if (!ValidXy(p.rx, p.ry) || !ValidXy(p.gx, p.gy) || !ValidXy(p.bx, p.by) || !ValidXy(p.wx, p.wy))
+			return false;
+		const double r[2] = { p.rx, p.ry }, g[2] = { p.gx, p.gy };
+		const double b[2] = { p.bx, p.by }, w[2] = { p.wx, p.wy };
+		double xyz[3][3];
+		return DvMath::RgbToXyz(r, g, b, w, xyz);
+	}
+
+	bool PredefinedSourcePrimaries(uint8_t index, RawPrimaries& out)
+	{
+		switch (index)
+		{
+		case 0: // Display P3 / P3-D65 (SMPTE EG 432-1)
+			out = { 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290 };
+			return true;
+		case 1: // ITU-R BT.709
+			out = { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290 };
+			return true;
+		case 2: // ITU-R BT.2020
+			out = { 0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290 };
+			return true;
+		case 3: // DCI-P3 D60 (SMPTE RP 431-2 primaries + ACES D60 white)
+			out = { 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.32168, 0.33767 };
+			return true;
+		case 4: // DCI-P3 DCI theatrical white (SMPTE RP 431-2)
+			out = { 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.314, 0.351 };
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	bool ParseL9CustomPrimaries(const uint8_t* payload, size_t length, RawPrimaries& out)
+	{
+		if (!payload || length != 17)
+			return false;
+		uint16_t raw[8];
+		for (size_t i = 0; i < 8; ++i)
+		{
+			raw[i] = ReadBe16(payload + 1 + i * 2);
+			if (raw[i] > kChromaticityMax)
+				return false;
+		}
+		const double inv = 1.0 / static_cast<double>(kChromaticityMax);
+		RawPrimaries p;
+		p.rx = raw[0] * inv; p.ry = raw[1] * inv;
+		p.gx = raw[2] * inv; p.gy = raw[3] * inv;
+		p.bx = raw[4] * inv; p.by = raw[5] * inv;
+		p.wx = raw[6] * inv; p.wy = raw[7] * inv;
+		if (!ValidPrimaries(p))
+			return false;
+		out = p;
+		return true;
+	}
+
+	bool ParseL3Offsets(const uint8_t* payload, size_t length, int16_t& minOff, int16_t& maxOff, int16_t& avgOff)
+	{
+		if (!payload)
+			return false;
+		uint16_t rawMin = 0, rawMax = 0, rawAvg = 0;
+		if (length == 6)
+		{
+			rawMin = ReadBe16(payload);
+			rawMax = ReadBe16(payload + 2);
+			rawAvg = ReadBe16(payload + 4);
+		}
+		else if (length == 5)
+		{
+			// 36 bits MSB-first + 4 padding bits (RPU ext_block_length == 5).
+			uint64_t bits = 0;
+			for (size_t i = 0; i < 5; ++i)
+				bits = (bits << 8) | payload[i];
+			bits >>= 4;
+			rawMin = static_cast<uint16_t>((bits >> 24) & 0xFFFU);
+			rawMax = static_cast<uint16_t>((bits >> 12) & 0xFFFU);
+			rawAvg = static_cast<uint16_t>(bits & 0xFFFU);
+		}
+		else
+			return false;
+		if (rawMin > kPqCodeMax || rawMax > kPqCodeMax || rawAvg > kPqCodeMax)
+			return false;
+		minOff = static_cast<int16_t>(static_cast<int>(rawMin) - kOffsetNeutral);
+		maxOff = static_cast<int16_t>(static_cast<int>(rawMax) - kOffsetNeutral);
+		avgOff = static_cast<int16_t>(static_cast<int>(rawAvg) - kOffsetNeutral);
+		return true;
+	}
+
+	EffectiveL1 ComputeEffectiveL1(const DolbyVisionTunnelFrameMetadata& dm, const FrameExtension* ext)
+	{
+		EffectiveL1 out;
+		if (!dm.valid || !dm.hasSceneMetadata ||
+			dm.sceneMinPq > kPqCodeMax || dm.sceneMaxPq > kPqCodeMax || dm.sceneAvgPq > kPqCodeMax)
+			return out;
+		int mn = static_cast<int>(dm.sceneMinPq);
+		int mx = static_cast<int>(dm.sceneMaxPq);
+		int av = static_cast<int>(dm.sceneAvgPq);
+		if (ext && ext->hasL3)
+		{
+			mn += ext->l3MinPqOffset;
+			mx += ext->l3MaxPqOffset;
+			av += ext->l3AvgPqOffset;
+		}
+		out.minPq = ClampPq12(mn);
+		out.maxPq = ClampPq12(mx);
+		out.avgPq = ClampPq12(av);
+		if (out.minPq > out.maxPq)
+			out.minPq = out.maxPq;
+		if (out.avgPq > out.maxPq)
+			out.avgPq = out.maxPq;
+		if (out.avgPq > 0 && out.avgPq < out.minPq)
+			out.avgPq = out.minPq;
+		out.valid = true;
+		return out;
+	}
+
+	// Published Dolby CMv4.0 predefined Target Display IDs; 12-bit PQ codes derived directly from ST 2084.
+	int PredefinedTargetMaxPq(uint8_t index)
+	{
+		switch (index)
+		{
+		case 1:  return Pq12FromNits(100.0);    // 2081: 100-nit BT.709 SDR
+		case 16: // 48-nit P3-D60 cinema
+		case 18: // 48-nit P3-DCI cinema
+		case 21: // 48-nit P3-D65 cinema / dark-room projector
+			return Pq12FromNits(48.0);          // 1726
+		case 42: return Pq12FromNits(108.0);    // 2117: 108-nit P3-D65 Dolby Cinema HDR
+		case 27: // 600-nit P3-D65
+		case 28: // 600-nit BT.2020
+			return Pq12FromNits(600.0);         // 2851
+		case 20: // 1000-nit P3-D65
+		case 48: // 1000-nit P3-D65
+		case 49: // 1000-nit BT.2020
+			return Pq12FromNits(1000.0);        // 3079
+		case 37: // 2000-nit P3-D65
+		case 38: // 2000-nit BT.2020
+			return Pq12FromNits(2000.0);        // 3388
+		default:
+			return -1;
+		}
+	}
+
+	GamutClass PredefinedTargetPrimaries(uint8_t index)
+	{
+		switch (index)
+		{
+		case 1:  return GamutClass::Bt709;
+		case 16:
+		case 18:
+		case 20:
+		case 21:
+		case 27:
+		case 37:
+		case 42:
+		case 48: return GamutClass::DciP3;
+		case 28:
+		case 38:
+		case 49: return GamutClass::Bt2020;
+		default: return GamutClass::Unknown;
+		}
+	}
+
+	GamutClass GamutFromL10PrimaryIndex(uint8_t primaryIndex)
+	{
+		switch (primaryIndex)
+		{
+		case 0:
+		case 3:
+		case 4: return GamutClass::DciP3;
+		case 1: return GamutClass::Bt709;
+		case 2: return GamutClass::Bt2020;
+		default: return GamutClass::Unknown;
+		}
+	}
+
+	int GamutMatchRank(GamutClass candidate, GamutClass display)
+	{
+		if (display == GamutClass::Unknown || candidate == GamutClass::Unknown)
+			return 0;
+		if (candidate == display)
+			return 3;
+		// Nearest gamut volume fallback when no exact gamut match exists.
+		if (display == GamutClass::Bt709)
+			return candidate == GamutClass::DciP3 ? 2 : 1;
+		if (display == GamutClass::DciP3)
+			return candidate == GamutClass::Bt2020 ? 2 : 1;
+		return candidate == GamutClass::DciP3 ? 2 : 1; // Bt2020 prefers P3 over BT.709
+	}
+
+	static bool ParseL8Container16(const uint8_t* payload, size_t length, DolbyVisionTunnelFrameMetadata::Trim& trim)
+	{
+		if (length < 13)
+			return false;
+		trim = DolbyVisionTunnelFrameMetadata::Trim();
+		trim.level = 8;
+		trim.targetDisplayIndex = payload[0];
+		trim.slope = ReadBe16(payload + 1);
+		trim.offset = ReadBe16(payload + 3);
+		trim.power = ReadBe16(payload + 5);
+		trim.chromaWeight = ReadBe16(payload + 7);
+		trim.saturationGain = ReadBe16(payload + 9);
+		trim.msWeight = ReadBeS16(payload + 11);
+		size_t at = 13;
+		if (length >= at + 4)
+		{
+			trim.hasMidContrastAndClip = true;
+			trim.midContrast = ReadBe16(payload + at);
+			trim.clipTrim = ReadBe16(payload + at + 2);
+			at += 4;
+		}
+		else if (length >= at + 2)
+		{
+			// 15-byte container block: target_mid_contrast present without clip_trim (default clip_trim = 2048 neutral).
+			trim.hasMidContrastAndClip = true;
+			trim.midContrast = ReadBe16(payload + at);
+			trim.clipTrim = kTrimNeutralCode;
+			at += 2;
+		}
+		if (length >= at + 6)
+		{
+			trim.hasSaturationVector = true;
+			std::memcpy(trim.saturationVector, payload + at, 6);
+			at += 6;
+		}
+		if (length >= at + 6)
+		{
+			trim.hasHueVector = true;
+			std::memcpy(trim.hueVector, payload + at, 6);
+		}
+		return true;
+	}
+
+	static bool ParseL8RpuPacked(const uint8_t* payload, size_t length, DolbyVisionTunnelFrameMetadata::Trim& trim)
+	{
+		if (length != 10 && length != 12 && length != 13 && length != 19 && length != 25)
+			return false;
+		trim = DolbyVisionTunnelFrameMetadata::Trim();
+		trim.level = 8;
+		trim.targetDisplayIndex = payload[0];
+		// Bits 8..79: six 12-bit fields (slope, offset, power, chromaWeight, saturationGain, msWeight).
+		trim.slope = ReadBits12(payload, 8);
+		trim.offset = ReadBits12(payload, 20);
+		trim.power = ReadBits12(payload, 32);
+		trim.chromaWeight = ReadBits12(payload, 44);
+		trim.saturationGain = ReadBits12(payload, 56);
+		trim.msWeight = static_cast<int16_t>(ReadBits12(payload, 68));
+		if (length == 12)
+		{
+			// 80 + 12 = 92 bits + 4 padding bits: mid_contrast only (clip_trim = 2048 neutral).
+			trim.hasMidContrastAndClip = true;
+			trim.midContrast = ReadBits12(payload, 80);
+			trim.clipTrim = kTrimNeutralCode;
+		}
+		else if (length >= 13)
+		{
+			trim.hasMidContrastAndClip = true;
+			trim.midContrast = ReadBits12(payload, 80);
+			trim.clipTrim = ReadBits12(payload, 92);
+			if (length >= 19)
+			{
+				trim.hasSaturationVector = true;
+				std::memcpy(trim.saturationVector, payload + 13, 6);
+			}
+			if (length >= 25)
+			{
+				trim.hasHueVector = true;
+				std::memcpy(trim.hueVector, payload + 19, 6);
+			}
+		}
+		return true;
+	}
+
+	bool ParseTrimPayload(const uint8_t* payload, size_t length, uint8_t level,
+		DolbyVisionTunnelFrameMetadata::Trim& trim)
+	{
+		if (!payload)
+			return false;
+		if (level == 2)
+		{
+			if (length >= 14)
+			{
+				trim = DolbyVisionTunnelFrameMetadata::Trim();
+				trim.level = 2;
+				trim.targetMaxPq = ReadBe16(payload);
+				trim.slope = ReadBe16(payload + 2);
+				trim.offset = ReadBe16(payload + 4);
+				trim.power = ReadBe16(payload + 6);
+				trim.chromaWeight = ReadBe16(payload + 8);
+				trim.saturationGain = ReadBe16(payload + 10);
+				trim.msWeight = ReadBeS16(payload + 12);
+				return true;
+			}
+			if (length == 11)
+			{
+				// RPU bit-packed L2: six 12-bit unsigned fields (72b) + 13-bit signed ms_weight = 85b (+ 3 pad bits).
+				trim = DolbyVisionTunnelFrameMetadata::Trim();
+				trim.level = 2;
+				trim.targetMaxPq = ReadBits12(payload, 0);
+				trim.slope = ReadBits12(payload, 12);
+				trim.offset = ReadBits12(payload, 24);
+				trim.power = ReadBits12(payload, 36);
+				trim.chromaWeight = ReadBits12(payload, 48);
+				trim.saturationGain = ReadBits12(payload, 60);
+				const uint16_t rawMs = static_cast<uint16_t>(((static_cast<uint16_t>(payload[9]) << 5) | (payload[10] >> 3)) & 0x1FFFU);
+				trim.msWeight = static_cast<int16_t>(rawMs >= 4096U ? static_cast<int>(rawMs) - 8192 : static_cast<int>(rawMs));
+				return true;
+			}
+			return false;
+		}
+		if (level != 8)
+			return false;
+
+		// Lengths uniquely identifying RPU bit-packed L8 (10, 12, 19, 25 bytes).
+		if (length == 10 || length == 12 || length == 19 || length == 25)
+			return ParseL8RpuPacked(payload, length, trim);
+
+		// Ambiguous 13-byte length: 16-bit BE base container vs RPU bit-packed (base + mid_contrast + clip_trim).
+		// In 16-bit BE container form, every 12-bit base trim code is in [0, 4095] and msWeight is -1 or [0, 4095].
+		if (length == 13)
+		{
+			DolbyVisionTunnelFrameMetadata::Trim beTrim;
+			ParseL8Container16(payload, length, beTrim);
+			const bool beInRange = beTrim.slope <= kPqCodeMax && beTrim.offset <= kPqCodeMax &&
+				beTrim.power <= kPqCodeMax && beTrim.chromaWeight <= kPqCodeMax &&
+				beTrim.saturationGain <= kPqCodeMax &&
+				(beTrim.msWeight == -1 || (beTrim.msWeight >= 0 && beTrim.msWeight <= static_cast<int16_t>(kPqCodeMax)));
+			if (beInRange)
+			{
+				trim = beTrim;
+				return true;
+			}
+			return ParseL8RpuPacked(payload, length, trim);
+		}
+
+		// 16-bit BE container lengths (15, 17, 23, 29, or longer container payloads).
+		return ParseL8Container16(payload, length, trim);
+	}
+
+	void StripDynamicToStatic(FrameExtension& ext)
+	{
+		ext.sceneRefreshFlag = false;
+		ext.hasL3 = false;
+		ext.l3MinPqOffset = ext.l3MaxPqOffset = ext.l3AvgPqOffset = 0;
+		ext.l8TrimCount = 0;
+		ext.l8TrimOverflow = false;
+		for (auto& t : ext.l8Trims)
+			t = DolbyVisionTunnelFrameMetadata::Trim();
+	}
+
+	// T1.4: ITU-R BT.2035 reference SDR dark-room black floor (100 nits / 2000:1 contrast = 0.05 nits).
+	double ComputeBoundedSceneMinPq(const DolbyVisionTunnelFrameMetadata& dm, const FrameExtension* ext)
+	{
+		constexpr double kSceneMinAdaptCeilingNits = 0.05;
+		const double staticMin = dm.sourceMinPq <= kPqCodeMax ? static_cast<double>(dm.sourceMinPq) / static_cast<double>(kPqCodeMax) : 0.0;
+		const EffectiveL1 eff = ComputeEffectiveL1(dm, ext);
+		if (!eff.valid || eff.maxPq == 0)
+			return staticMin;
+		const double effMin = static_cast<double>(eff.minPq) / static_cast<double>(kPqCodeMax);
+		const double effMax = static_cast<double>(eff.maxPq) / static_cast<double>(kPqCodeMax);
+		const double ceilPq = staticMin > DvMath::PqFromNits(kSceneMinAdaptCeilingNits)
+			? staticMin : DvMath::PqFromNits(kSceneMinAdaptCeilingNits);
+		const double bounded = effMin < ceilPq ? effMin : ceilPq;
+		return bounded < effMax ? bounded : (staticMin < effMin ? staticMin : effMin);
+	}
+
+	// T1.5: proportional contrast_recovery scaling from valid non-sentinel ms_weight (0..4095, 2048 = 1.0x).
+	bool ScaleContrastRecovery(int msWeight, double configured, bool& outNeeded, double& outValue)
+	{
+		if (msWeight < 0 || msWeight > static_cast<int>(kPqCodeMax))
+			return false;
+		outNeeded = msWeight > 0;
+		outValue = (outNeeded && configured > 0.0)
+			? configured * (static_cast<double>(msWeight) / static_cast<double>(kOffsetNeutral)) : 0.0;
+		return true;
+	}
+
+	int InterpolateMsWeight(int loMs, int hiMs, double weight, bool single)
+	{
+		if (single) return loMs;
+		if (loMs >= 0 && hiMs >= 0) return static_cast<int>(std::lround(loMs + (hiMs - loMs) * weight));
+		return loMs >= 0 ? loMs : hiMs;
+	}
+
+	int FadeMsWeight(int loMs, double weight)
+	{
+		return loMs >= 0 ? static_cast<int>(std::lround(loMs * (1.0 - weight))) : -1;
+	}
+
+	bool ParseL9Block(const uint8_t* payload, size_t length, DolbyVisionTunnelFrameMetadata& md, FrameExtension* ext)
+	{
+		if (md.hasL9 || !payload || (length != 1 && length != 17))
+			return false;
+		if (length == 17 && ext)
+		{
+			RawPrimaries custom;
+			if (ParseL9CustomPrimaries(payload, length, custom))
+			{
+				ext->hasL9CustomPrimaries = true;
+				ext->l9CustomPrimaries = custom;
+			}
+			else if (payload[0] == 255)
+				return false;
+		}
+		md.hasL9 = true;
+		md.l9SourcePrimaryIndex = payload[0];
+		return true;
+	}
+
+	bool ParseL3Block(const uint8_t* payload, size_t length, FrameExtension& ext)
+	{
+		if (ext.hasL3)
+			return false;
+		int16_t minOff = 0, maxOff = 0, avgOff = 0;
+		if (!ParseL3Offsets(payload, length, minOff, maxOff, avgOff))
+			return false;
+		ext.hasL3 = true;
+		ext.l3MinPqOffset = minOff;
+		ext.l3MaxPqOffset = maxOff;
+		ext.l3AvgPqOffset = avgOff;
+		return true;
+	}
+
+	bool ResolveL9(const DolbyVisionTunnelFrameMetadata& md, const FrameExtension* ext, RawPrimaries& out)
+	{
+		if (!md.hasL9)
+			return false;
+		if (ext && ext->hasL9CustomPrimaries && ValidPrimaries(ext->l9CustomPrimaries))
+		{
+			out = ext->l9CustomPrimaries;
+			return true;
+		}
+		return PredefinedSourcePrimaries(md.l9SourcePrimaryIndex, out);
+	}
+
+	const FrameExtension* ExtensionFromPayloadSlot(const std::shared_ptr<void>& slot)
+	{
+		const Vpv::Capture::PayloadExtension* e = Vpv::Capture::ExtensionOf(slot);
+		return e && e->hasDvFidelity ? &e->dvFidelity : nullptr;
+	}
+}

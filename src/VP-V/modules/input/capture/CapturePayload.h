@@ -21,6 +21,7 @@
 // C++14.
 
 #include <VideoFrameEncoding.h>
+#include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 
 #include <cstddef>
 #include <memory>
@@ -54,6 +55,9 @@ namespace Vpv
 			// eight bits of the r210 channels.
 			bool dvTunnelRaw = false;
 			bool dvTunnelHighAligned = false;
+			// Tier 1 DV fidelity metadata extension (scene_refresh_flag, L9 custom primaries, separate L8 trims, L3 offsets).
+			bool hasDvFidelity = false;
+			DvFidelity::FrameExtension dvFidelity;
 		};
 
 		// The slot's content (null: none).
