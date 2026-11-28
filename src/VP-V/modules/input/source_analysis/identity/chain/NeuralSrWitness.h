@@ -8,7 +8,7 @@
 //   (a) classical LTI resampling (Lanczos, Bicubic, Spline, Bilinear), and
 //   (b) native sharp photographic / CG 1/f^2 broadband content.
 //
-// Physics & Rule 1 constant derivations (zero invented magic numbers):
+// Physics & Rule 1 constant derivations (SID fix L4: post-hoc rationales, NOT calibrations: tunables pending the real-video corpus):
 //   - Pillar 1 (Classical LTI Veto):
 //       ltiDipVeto = -0.09 = 3.0 * EvidenceSettings::majorityDip (-0.03, ChainEvidence.h:92; matching
 //       ChainResidualSpectrum.h:45). Any candidate whose best classical LTI descale statistic clears
@@ -63,6 +63,7 @@
 // OFF by default (enabled = false); every degraded or abstained path returns an explicit NeuralSrReason.
 
 #include "ChainCommon.h"
+#include <VP-V/core/Radix2Fft.h>
 
 #include <algorithm>
 #include <cmath>
@@ -147,8 +148,8 @@ namespace SourceIdentity
 		{
 			// Precomputed radix-2 FFT twiddle tables and spatial Tukey taper for size fftN.
 			int fftN = 0;
-			std::vector<double> cosTab;
-			std::vector<double> sinTab;
+			std::vector<double> twRe;
+			std::vector<double> twIm;
 			std::vector<size_t> bitRev;
 			std::vector<double> taperWin;
 			double winEnergy = 0.0;
@@ -194,8 +195,8 @@ namespace SourceIdentity
 			{
 				fftN = 0;
 				winEnergy = 0.0;
-				cosTab.clear();
-				sinTab.clear();
+				twRe.clear();
+				twIm.clear();
 				bitRev.clear();
 				taperWin.clear();
 				re.clear();
@@ -301,8 +302,8 @@ namespace SourceIdentity
 			inline void EnsureWorkspaceFft(NeuralSrWorkspace& ws, int fftN)
 			{
 				if (ws.fftN == fftN &&
-					ws.cosTab.size() == static_cast<size_t>(fftN / 2) &&
-					ws.sinTab.size() == static_cast<size_t>(fftN / 2) &&
+					ws.twRe.size() == static_cast<size_t>(fftN - 1) &&
+					ws.twIm.size() == static_cast<size_t>(fftN - 1) &&
 					ws.bitRev.size() == static_cast<size_t>(fftN) &&
 					ws.taperWin.size() == static_cast<size_t>(fftN))
 				{
@@ -314,24 +315,12 @@ namespace SourceIdentity
 				ws.fftN = fftN;
 
 				ws.bitRev.assign(n, 0u);
-				for (size_t i = 1, j = 0; i < n; ++i)
-				{
-					size_t bit = half;
-					for (; (j & bit) != 0u; bit >>= 1)
-						j ^= bit;
-					j ^= bit;
-					ws.bitRev[i] = j;
-				}
+				VpCore::Radix2Fft::BuildBitReverse(n, ws.bitRev.data());
 
-				ws.cosTab.assign(half, 0.0);
-				ws.sinTab.assign(half, 0.0);
-				const double angStep = -2.0 * kPi / static_cast<double>(fftN);
-				for (size_t k = 0; k < half; ++k)
-				{
-					const double ang = angStep * static_cast<double>(k);
-					ws.cosTab[k] = std::cos(ang);
-					ws.sinTab[k] = std::sin(ang);
-				}
+				// SID fix M4: per-stage twiddles of the shared U27 unit (core/Radix2Fft.h), n - 1 entries.
+				ws.twRe.assign(n - 1, 0.0);
+				ws.twIm.assign(n - 1, 0.0);
+				VpCore::Radix2Fft::BuildStageTwiddles(n, ws.twRe.data(), ws.twIm.data());
 
 				const int margin = fftN / 8;
 				ws.taperWin.assign(n, 1.0);
@@ -352,60 +341,6 @@ namespace SourceIdentity
 					energy += w * w;
 				}
 				ws.winEnergy = energy;
-			}
-
-			// Deterministic iterative radix-2 Cooley-Tukey FFT / IFFT using workspace twiddle tables.
-			inline void FftRadix2(std::vector<double>& re, std::vector<double>& im, const NeuralSrWorkspace& ws, bool inverse)
-			{
-				const size_t n = static_cast<size_t>(ws.fftN);
-				for (size_t i = 1; i < n; ++i)
-				{
-					const size_t j = ws.bitRev[i];
-					if (i < j)
-					{
-						std::swap(re[i], re[j]);
-						std::swap(im[i], im[j]);
-					}
-				}
-
-				const double* cosPtr = ws.cosTab.data();
-				const double* sinPtr = ws.sinTab.data();
-				const double sinSign = inverse ? -1.0 : 1.0;
-
-				for (size_t len = 2; len <= n; len <<= 1)
-				{
-					const size_t halfLen = len >> 1;
-					const size_t stride = n / len;
-					for (size_t start = 0; start < n; start += len)
-					{
-						for (size_t j = 0; j < halfLen; ++j)
-						{
-							const size_t twIdx = j * stride;
-							const double wr = cosPtr[twIdx];
-							const double wi = sinSign * sinPtr[twIdx];
-							const size_t uIdx = start + j;
-							const size_t vIdx = uIdx + halfLen;
-							const double vr = re[vIdx] * wr - im[vIdx] * wi;
-							const double vi = re[vIdx] * wi + im[vIdx] * wr;
-							const double ur = re[uIdx];
-							const double ui = im[uIdx];
-							re[uIdx] = ur + vr;
-							im[uIdx] = ui + vi;
-							re[vIdx] = ur - vr;
-							im[vIdx] = ui - vi;
-						}
-					}
-				}
-
-				if (inverse)
-				{
-					const double invN = 1.0 / static_cast<double>(ws.fftN);
-					for (size_t i = 0; i < n; ++i)
-					{
-						re[i] *= invN;
-						im[i] *= invN;
-					}
-				}
 			}
 
 			// Builds strictly band-supported raised-cosine spectral weights H[k] on [kLo, kHi]
@@ -472,7 +407,7 @@ namespace SourceIdentity
 					ws.re[km] = ws.specRe[km] * w;
 					ws.im[km] = ws.specIm[km] * w;
 				}
-				FftRadix2(ws.re, ws.im, ws, true);
+				VpCore::Radix2Fft::InverseScaled(ws.re.data(), ws.im.data(), ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), static_cast<size_t>(ws.fftN));
 				outSignal.resize(n);
 				for (size_t i = 0; i < n; ++i)
 					outSignal[i] = ws.re[i];
@@ -556,7 +491,7 @@ namespace SourceIdentity
 							ws.re[static_cast<size_t>(s)] = (line[segStart + s] - segMean) * ws.taperWin[static_cast<size_t>(s)];
 							ws.im[static_cast<size_t>(s)] = 0.0;
 						}
-						detail_neural_sr::FftRadix2(ws.re, ws.im, ws, false);
+						VpCore::Radix2Fft::Forward(ws.re.data(), ws.im.data(), ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), static_cast<size_t>(ws.fftN));
 
 						const size_t baseOff = (static_cast<size_t>(lineIdx) * static_cast<size_t>(segsPerLine) + static_cast<size_t>(segIdx)) * nFft;
 						double* dstRe = &ws.preparedSpecRe[baseOff];
@@ -780,7 +715,7 @@ namespace SourceIdentity
 								ws.im[static_cast<size_t>(s)] = 0.0;
 							}
 
-							detail_neural_sr::FftRadix2(ws.re, ws.im, ws, false);
+							VpCore::Radix2Fft::Forward(ws.re.data(), ws.im.data(), ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), static_cast<size_t>(ws.fftN));
 							for (size_t k = 0; k < nFft; ++k)
 							{
 								ws.specRe[k] = ws.re[k];

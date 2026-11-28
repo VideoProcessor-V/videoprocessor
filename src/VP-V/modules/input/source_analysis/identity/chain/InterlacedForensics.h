@@ -7,7 +7,8 @@
 // motion-bobbed fields and weave-combed interlaced frames, as well as native 1080i) from
 // genuine progressive 540p/720p/1080p -> 2160p upscales and native 2160p fine horizontal gratings.
 //
-// Physics & Rule 1 constant derivations (zero invented magic numbers):
+// Physics & Rule 1 constant derivations (SID fix L4: these derivations are post-hoc rationales, NOT calibrations; every
+// constant below is a tunable pending the real-video corpus, see the fix log and identity/README.md "Measurement gates"):
 //   - Second-difference white-noise floor:
 //       d(y; s) = I(x, y - s) - 2*I(x, y) + I(x, y + s) annihilates DC and linear vertical slope.
 //       For i.i.d. white noise of std `floorCodes`, Var(d) = (1^2 + (-2)^2 + 1^2) * floorCodes^2
@@ -65,6 +66,7 @@
 // Default OFF (enabled = false); every degraded/rejected/abstained path exposes explicit InterlacedReason.
 
 #include "ChainCommon.h"
+#include <VP-V/core/Radix2Fft.h>
 
 #include <algorithm>
 #include <cmath>
@@ -519,51 +521,6 @@ namespace SourceIdentity
 				return true;
 			}
 
-			// Deterministic iterative radix-2 Cooley-Tukey FFT (power-of-two n <= kSegPx).
-			inline void FftRadix2InPlace(
-				double* re,
-				double* im,
-				const double* twRe,
-				const double* twIm,
-				const size_t* bitRev,
-				size_t n)
-			{
-				for (size_t i = 1; i < n; ++i)
-				{
-					const size_t j = bitRev[i];
-					if (i < j)
-					{
-						std::swap(re[i], re[j]);
-						std::swap(im[i], im[j]);
-					}
-				}
-				for (size_t len = 2; len <= n; len <<= 1)
-				{
-					const size_t halfLen = len >> 1;
-					const size_t offset = halfLen - 1;
-					const double* stageRe = twRe + offset;
-					const double* stageIm = twIm + offset;
-					for (size_t start = 0; start < n; start += len)
-					{
-						for (size_t j = 0; j < halfLen; ++j)
-						{
-							const double wr = stageRe[j];
-							const double wi = stageIm[j];
-							const size_t uIdx = start + j;
-							const size_t vIdx = uIdx + halfLen;
-							const double vr = re[vIdx] * wr - im[vIdx] * wi;
-							const double vi = re[vIdx] * wi + im[vIdx] * wr;
-							const double ur = re[uIdx];
-							const double ui = im[uIdx];
-							re[uIdx] = ur + vr;
-							im[uIdx] = ui + vi;
-							re[vIdx] = ur - vr;
-							im[vIdx] = ui - vi;
-						}
-					}
-				}
-			}
-
 			inline void RecordParityPhase(InterlacedWorkspace& ws, double phaseV, uint64_t frameSeq)
 			{
 				if (ws.count > 0 && frameSeq == ws.seqHistory[ws.count - 1])
@@ -665,27 +622,9 @@ namespace SourceIdentity
 				return 0.0;
 
 			size_t bitRev[kSegPx];
-			bitRev[0] = 0u;
-			for (size_t i = 1, j = 0; i < n; ++i)
-			{
-				size_t bit = n >> 1;
-				for (; (j & bit) != 0u; bit >>= 1)
-					j ^= bit;
-				j ^= bit;
-				bitRev[i] = j;
-			}
-			for (size_t len = 2; len <= n; len <<= 1)
-			{
-				const size_t halfLen = len >> 1;
-				const size_t offset = halfLen - 1;
-				const double angStep = -2.0 * kPi / static_cast<double>(len);
-				for (size_t j = 0; j < halfLen; ++j)
-				{
-					const double ang = angStep * static_cast<double>(j);
-					twRe[offset + j] = std::cos(ang);
-					twIm[offset + j] = std::sin(ang);
-				}
-			}
+			// SID fix M4: the shared U27 unit (core/Radix2Fft.h) builds the tables and runs the transform.
+			VpCore::Radix2Fft::BuildBitReverse(n, bitRev);
+			VpCore::Radix2Fft::BuildStageTwiddles(n, twRe, twIm);
 
 			int totalSegs = 0;
 			for (int li = 0; li < lsH.count; ++li)
@@ -705,7 +644,7 @@ namespace SourceIdentity
 						re[static_cast<size_t>(i)] = (i < winLen) ? (line[start + i] - mean) * win[static_cast<size_t>(i)] : 0.0;
 						im[static_cast<size_t>(i)] = 0.0;
 					}
-					detail_interlaced::FftRadix2InPlace(re, im, twRe, twIm, bitRev, n);
+					VpCore::Radix2Fft::Forward(re, im, bitRev, twRe, twIm, n);
 					for (int k = kLo; k <= kHi; ++k)
 					{
 						const double rk = re[static_cast<size_t>(k)];

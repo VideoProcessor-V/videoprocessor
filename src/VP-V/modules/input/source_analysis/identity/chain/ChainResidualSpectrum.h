@@ -54,6 +54,7 @@
 #include "KernelBank.h"
 #include "../SourceGeometryProduct.h"
 
+#include <VP-V/core/Radix2Fft.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -294,70 +295,15 @@ namespace SourceIdentity
 				{
 					fftN = n;
 					bitRev.assign(n, 0u);
-					for (size_t i = 1, j = 0; i < n; ++i)
-					{
-						size_t bit = n >> 1;
-						for (; (j & bit) != 0u; bit >>= 1)
-							j ^= bit;
-						j ^= bit;
-						bitRev[i] = j;
-					}
 					re.assign(n > 0 ? n - 1 : 0, 0.0);
 					im.assign(n > 0 ? n - 1 : 0, 0.0);
-					for (size_t len = 2; len <= n; len <<= 1)
-					{
-						const size_t halfLen = len >> 1;
-						const size_t offset = halfLen - 1;
-						const double angStep = -2.0 * kPi / static_cast<double>(len);
-						for (size_t j = 0; j < halfLen; ++j)
-						{
-							const double ang = angStep * static_cast<double>(j);
-							re[offset + j] = std::cos(ang);
-							im[offset + j] = std::sin(ang);
-						}
-					}
+					if (n == 0)
+						return;
+					// SID fix M4: the shared U27 unit (core/Radix2Fft.h) builds the tables.
+					VpCore::Radix2Fft::BuildBitReverse(n, bitRev.data());
+					VpCore::Radix2Fft::BuildStageTwiddles(n, re.data(), im.data());
 				}
 			};
-
-			// Deterministic iterative radix-2 Cooley-Tukey FFT using precomputed twiddle tables (N a power of two >= 2).
-			inline void FftRadix2(std::vector<double>& re, std::vector<double>& im, const FftTwiddles& tw)
-			{
-				const size_t n = re.size();
-				for (size_t i = 1; i < n; ++i)
-				{
-					const size_t j = tw.bitRev[i];
-					if (i < j)
-					{
-						std::swap(re[i], re[j]);
-						std::swap(im[i], im[j]);
-					}
-				}
-				for (size_t len = 2; len <= n; len <<= 1)
-				{
-					const size_t halfLen = len >> 1;
-					const size_t offset = halfLen - 1;
-					const double* twRe = &tw.re[offset];
-					const double* twIm = &tw.im[offset];
-					for (size_t start = 0; start < n; start += len)
-					{
-						for (size_t j = 0; j < halfLen; ++j)
-						{
-							const double wr = twRe[j];
-							const double wi = twIm[j];
-							const size_t uIdx = start + j;
-							const size_t vIdx = uIdx + halfLen;
-							const double vr = re[vIdx] * wr - im[vIdx] * wi;
-							const double vi = re[vIdx] * wi + im[vIdx] * wr;
-							const double ur = re[uIdx];
-							const double ui = im[uIdx];
-							re[uIdx] = ur + vr;
-							im[uIdx] = ui + vi;
-							re[vIdx] = ur - vr;
-							im[vIdx] = ui - vi;
-						}
-					}
-				}
-			}
 
 			// Selects FFT length in {64, 128, 256, 512, 1024}: largest power of two <= min(length, 1024),
 			// or 64 (zero-padded with Hann window over length) when 32 <= length < 64.
@@ -440,7 +386,7 @@ namespace SourceIdentity
 							re[static_cast<size_t>(i)] = (i < winLen) ? (line[start + i] - mean) * win[static_cast<size_t>(i)] : 0.0;
 							im[static_cast<size_t>(i)] = 0.0;
 						}
-						FftRadix2(re, im, tw);
+						VpCore::Radix2Fft::Forward(re.data(), im.data(), tw.bitRev.data(), tw.re.data(), tw.im.data(), re.size());
 						for (int k = 0; k <= half; ++k)
 						{
 							const double rk = re[static_cast<size_t>(k)];

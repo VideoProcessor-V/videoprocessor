@@ -42,6 +42,7 @@
 #include "../SourceGeometryProduct.h"
 
 #include <VP-V/core/RobustStats.h>
+#include <VP-V/core/Radix2Fft.h>
 
 #include <algorithm>
 #include <cmath>
@@ -315,28 +316,13 @@ namespace SourceIdentity
 					return;
 				fftN = n;
 				fftBitRev.assign(n, 0u);
-				for (size_t i = 1, j = 0; i < n; ++i)
-				{
-					size_t bit = n >> 1;
-					for (; (j & bit) != 0u; bit >>= 1)
-						j ^= bit;
-					j ^= bit;
-					fftBitRev[i] = j;
-				}
 				fftTwRe.assign(n > 0 ? n - 1 : 0, 0.0);
 				fftTwIm.assign(n > 0 ? n - 1 : 0, 0.0);
-				for (size_t len = 2; len <= n; len <<= 1)
-				{
-					const size_t halfLen = len >> 1;
-					const size_t offset = halfLen - 1;
-					const double angStep = -2.0 * kPi / static_cast<double>(len);
-					for (size_t j = 0; j < halfLen; ++j)
-					{
-						const double ang = angStep * static_cast<double>(j);
-						fftTwRe[offset + j] = std::cos(ang);
-						fftTwIm[offset + j] = std::sin(ang);
-					}
-				}
+				if (n == 0)
+					return;
+				// SID fix M4: the shared U27 unit (core/Radix2Fft.h) builds the tables.
+				VpCore::Radix2Fft::BuildBitReverse(n, fftBitRev.data());
+				VpCore::Radix2Fft::BuildStageTwiddles(n, fftTwRe.data(), fftTwIm.data());
 			}
 
 			void Reset()
@@ -435,45 +421,6 @@ namespace SourceIdentity
 				return std::sqrt(sumSq / static_cast<double>(totalSamples));
 			}
 
-			inline void FftRadix2(std::vector<double>& re, std::vector<double>& im, const ChromaWorkspace& ws)
-			{
-				const size_t n = re.size();
-				for (size_t i = 1; i < n; ++i)
-				{
-					const size_t j = ws.fftBitRev[i];
-					if (i < j)
-					{
-						std::swap(re[i], re[j]);
-						std::swap(im[i], im[j]);
-					}
-				}
-				for (size_t len = 2; len <= n; len <<= 1)
-				{
-					const size_t halfLen = len >> 1;
-					const size_t offset = halfLen - 1;
-					const double* twRe = &ws.fftTwRe[offset];
-					const double* twIm = &ws.fftTwIm[offset];
-					for (size_t start = 0; start < n; start += len)
-					{
-						for (size_t j = 0; j < halfLen; ++j)
-						{
-							const double wr = twRe[j];
-							const double wi = twIm[j];
-							const size_t uIdx = start + j;
-							const size_t vIdx = uIdx + halfLen;
-							const double vr = re[vIdx] * wr - im[vIdx] * wi;
-							const double vi = re[vIdx] * wi + im[vIdx] * wr;
-							const double ur = re[uIdx];
-							const double ui = im[uIdx];
-							re[uIdx] = ur + vr;
-							im[uIdx] = ui + vi;
-							re[vIdx] = ur - vr;
-							im[vIdx] = ui - vi;
-						}
-					}
-				}
-			}
-
 			// Computes mean PSD in below-Nyquist [0.08, 0.22] and above-Nyquist [0.28, 0.48] cyc/px bands
 			// across cb (and optional cr) with exact white-noise variance normalization.
 			inline bool ComputeChromaBandPowers(
@@ -545,7 +492,7 @@ namespace SourceIdentity
 								re[static_cast<size_t>(i)] = (i < curWinLen) ? (line[start + i] - mean) * win[static_cast<size_t>(i)] : 0.0;
 								im[static_cast<size_t>(i)] = 0.0;
 							}
-							FftRadix2(re, im, ws);
+							VpCore::Radix2Fft::Forward(re.data(), im.data(), ws.fftBitRev.data(), ws.fftTwRe.data(), ws.fftTwIm.data(), re.size());
 							for (int k = 0; k <= half; ++k)
 							{
 								const double rk = re[static_cast<size_t>(k)];
@@ -1692,7 +1639,7 @@ namespace SourceIdentity
 										re[static_cast<size_t>(i)] = (i < curWinLen) ? (line[start + i] - mean) * win[static_cast<size_t>(i)] : 0.0;
 										im[static_cast<size_t>(i)] = 0.0;
 									}
-									FftRadix2(re, im, ws);
+									VpCore::Radix2Fft::Forward(re.data(), im.data(), ws.fftBitRev.data(), ws.fftTwRe.data(), ws.fftTwIm.data(), re.size());
 									for (int k = 0; k <= half; ++k)
 									{
 										const double rk = re[static_cast<size_t>(k)];
