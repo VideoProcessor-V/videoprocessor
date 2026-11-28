@@ -15,6 +15,7 @@
 #include "PhotometricRefineScenes.h"
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/motion/estimation/global_model/PhotometricVerdict.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 #include <VP-V/modules/motion/estimation/global_model/PhotometricWiring.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitProducer.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraFitStatus.h>
@@ -221,6 +222,40 @@ namespace VideoProcessorTest
 			Assert::IsTrue(r.confidence >= 0.5 && ReasonUsable(r.reason), L"a verified refine does not cost the record its usability");
 		}
 
+		TEST_METHOD(TheTemporalHistoryTakesTheVectorRatesWhenTheRefineMovedTheModel)
+		{
+			// R-M3 (camera fix review 2026-11-28): after N1 a refined record's temporal consistency is judged on the VECTOR fit's rates, so
+			// the history must hold vector rates too (like with like). Over a sequence whose vectors carry a steady bias that R3 removes,
+			// the signals of the refined run equal those of the vector-only run pair for pair, while every published model is the refined one.
+			const Frame hd{ 1920, 1080 };
+			const double tx = 6.0, ty = -2.0, bias = 0.6;
+			Field f(hd.Grid(), R3Scenes::Pic(hd.frameW, hd.frameH));
+			f.FromModel(CameraSynth::PanModel(tx + bias, ty), true);
+			f.AddNoise(0.05, 4242);
+			const LumaPair lp(hd, 2.0, tx, ty);
+			Fitter vec, ref;
+			int refinedPairs = 0;
+			for (uint64_t seq = 5; seq < 11; ++seq)
+			{
+				PairInput a = f.Input(1.0 / 24, seq);
+				const CameraMotion rv = vec.Fit(a);
+				PhotometricInput photo;
+				photo.luma = lp.View();
+				PairInput b = f.Input(1.0 / 24, seq);
+				b.photometric = &photo;
+				const CameraMotion rr = ref.Fit(b);
+				if (photo.outcome == PhotometricOutcome::Refined)
+				{
+					++refinedPairs;
+					Assert::IsTrue(std::fabs(rr.params.h[2] - tx) < 0.1, L"the published model is the refined one");
+				}
+				Assert::AreEqual(rv.signals.temporal, rr.signals.temporal, 1e-9, (L"temporal signal like with like at seq " + std::to_wstring(seq)).c_str());
+				Assert::AreEqual(rv.signals.inverse, rr.signals.inverse, 1e-12);
+				Assert::AreEqual(rv.confidence >= 0.5, rr.confidence >= 0.5, L"the same usability");
+			}
+			Assert::IsTrue(refinedPairs >= 4, L"premise: R3 moved the model on most pairs");
+		}
+
 		TEST_METHOD(AFallBackKeepsTheVectorModelAndTheRecord)
 		{
 			// The luma pair moves the OTHER way (a pan the vectors do not show): the verification refuses the warp,
@@ -312,14 +347,12 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TheFitRefinementsLineShowsEverySwitchThatIsOn)
 		{
-			// H1 / H3: a fitter refinement that is on changes what the camera publishes, so it is never silent.
-			CameraLink::FitCounters c;
-			Assert::IsTrue(CameraLink::FitRefinementsLine(c, false, false, false, false).empty(), L"all off: no line");
-			c.shearStepBack.store(7);
-			const std::string g = CameraLink::FitRefinementsLine(c, true, false, false, false);
-			Assert::IsTrue(g.find("shear/dipole guard (7 fits stepped back") != std::string::npos, L"the guard with its step-back count");
-			const std::string all = CameraLink::FitRefinementsLine(c, true, true, true, true);
-			for (const char* part : { "shear/dipole guard", "water block exclusion", "dynamic-texture detector", "static-camera hypothesis" })
+			// H3: a fitter refinement that is on changes what the camera publishes, so it is never silent.
+			Assert::IsTrue(CameraLink::FitRefinementsLine(false, false, false).empty(), L"all off: no line");
+			const std::string one = CameraLink::FitRefinementsLine(false, false, true);
+			Assert::IsTrue(one.find("static-camera hypothesis") != std::string::npos && one.find("water") == std::string::npos, L"only the one that is on");
+			const std::string all = CameraLink::FitRefinementsLine(true, true, true);
+			for (const char* part : { "water block exclusion", "dynamic-texture detector", "static-camera hypothesis" })
 				Assert::IsTrue(all.find(part) != std::string::npos, L"each refinement that is on is named");
 			Assert::IsTrue(all.back() != ';', L"no trailing separator");
 		}
@@ -885,6 +918,197 @@ namespace VideoProcessorTest
 			}
 			warpCtx->ClearState();
 			warpCtx->Flush();
+		}
+
+		// R-H2 / R-M4 (camera fix review 2026-11-28): the shared WARP rig of the GPU worker tests below.
+		struct GpuRig
+		{
+			Microsoft::WRL::ComPtr<ID3D11Device> dev;
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+			int w = 0, h = 0;
+			double s = 4.0, trueTx = 10.0, bias = 0.6;
+			std::shared_ptr<const std::vector<uint8_t>> luma[6];
+			GpuRig()
+			{
+				const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+				HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+				if (FAILED(hr))
+					hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION, dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+				Assert::IsTrue(SUCCEEDED(hr) && dev != nullptr && ctx != nullptr, L"WARP D3D11 device required");
+				const Frame uhd{ 3840, 2160 };
+				w = static_cast<int>(uhd.frameW / s);
+				h = static_cast<int>(uhd.frameH / s);
+				const std::vector<R3Scenes::Wave> waves = R3Scenes::MakeWaves(29, s, 90.0);
+				for (int i = 0; i < 6; ++i)
+					luma[i] = std::make_shared<const std::vector<uint8_t>>(R3Scenes::To8(R3Scenes::RenderD(w, h, s,
+						std::vector<R3Scenes::Layer>(1, R3Scenes::Shifted(waves, trueTx * i, 0.0)), 1.0, 0.0, static_cast<uint64_t>(10 + i), 1.0)));
+			}
+			CameraLink::CameraFitJob Job(uint64_t seq, uint64_t fromId, uint64_t toId) const
+			{
+				CameraLink::CameraFitJob j = CameraLinkTest::PanJob(seq, trueTx + bias);
+				auto f = std::make_shared<CameraLink::FieldCopy>(*j.field);
+				f->pairFrom = fromId;
+				f->pairTo = toId;
+				f->haveP2 = true;
+				f->p2Epoch = 1;
+				j.field = std::move(f);
+				j.lumaFrom = luma[fromId];
+				j.lumaTo = luma[toId];
+				j.lumaW = w;
+				j.lumaH = h;
+				j.lumaStep = s;
+				return j;
+			}
+			// The WARP adapter's LUID (IDXGIDevice of the WARP device).
+			bool Luid(uint32_t* low, int32_t* high, std::string* name) const
+			{
+				Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+				Microsoft::WRL::ComPtr<IDXGIAdapter> ad;
+				DXGI_ADAPTER_DESC desc = {};
+				if (FAILED(dev.As(&dxgi)) || FAILED(dxgi->GetAdapter(ad.GetAddressOf())) || FAILED(ad->GetDesc(&desc)))
+					return false;
+				*low = desc.AdapterLuid.LowPart;
+				*high = desc.AdapterLuid.HighPart;
+				name->clear();
+				for (const wchar_t* p = desc.Description; *p; ++p)
+					*name += (*p < 128) ? static_cast<char>(*p) : '?';
+				return true;
+			}
+		};
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ALateGpuRefineIsSkippedVisiblyAndNeverQueuesASecondJob)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ALateGpuRefineIsSkippedVisiblyAndNeverQueuesASecondJob)
+		{
+			// R-H2: a GPU later than the budget skips R3 for the pair (the vector model stands, no CPU refine on top), and while that
+			// job is still running the next pair is skipped WITHOUT a new submission or upload: work never piles up on the render GPU.
+			GpuRig g;
+			CameraLinkTest::Rig rig;
+			CameraLink::CameraRecordPool pool(32);
+			CameraLink::FitCounters c;
+			CameraLink::CameraFitProducer prod(CameraModel::Config(), &c);
+			CameraLink::TimingFacts tf;
+			tf.measuredSourceHz = 24.0;
+			prod.SetTimingFacts(tf);
+			prod.NoteTiming();
+			CameraLink::CameraFitEnv env = rig.Env(&pool, &c);
+			env.gpuPhotometric = true;
+			env.gpuDeviceFactory = [&g](ID3D11Device** d, ID3D11DeviceContext** x, std::string*) -> bool {
+				g.dev.CopyTo(d);
+				g.ctx.CopyTo(x);
+				return *d != nullptr && *x != nullptr;
+			};
+			env.gpuCollectBudgetOverrideSeconds = 0.0;   // one non-blocking poll: the seam below decides "not finished yet"
+			CameraLink::CameraFitWorker worker(prod, env);
+			CameraModel::CameraTestSeams::GpuCollectNotReadyArmed().store(1000000);
+			struct Disarm { ~Disarm() { CameraModel::CameraTestSeams::GpuCollectNotReadyArmed().store(0); } } disarm;
+
+			rig.PublishInputs(2);
+			Assert::IsTrue(worker.Submit(g.Job(2, 1, 2)));
+			Assert::AreEqual(size_t(1), worker.ProcessQueued());
+			Assert::AreEqual(uint64_t(1), c.photoSkippedLate.load(), L"pair 1: the GPU is late: R3 skipped (counted)");
+			Assert::AreEqual(uint64_t(0), c.photoGpuRuns.load() + c.photoGpuCpuFallbacks.load(), L"no GPU result used, no CPU refine added");
+			CameraLink::PoolEntry e1;
+			Assert::IsTrue(pool.Get(2, e1, true) && e1.record && e1.record->valid);
+			Assert::IsTrue(std::fabs(e1.record->params.h[2] - (g.trueTx + g.bias)) < 0.1, L"the vector model stands");
+			rig.Retire(2);
+
+			rig.PublishInputs(3);
+			Assert::IsTrue(worker.Submit(g.Job(3, 2, 3)));
+			Assert::AreEqual(size_t(1), worker.ProcessQueued());
+			Assert::AreEqual(uint64_t(1), c.photoGpuBusy.load(), L"pair 2: the previous job still runs: skipped without a submission");
+			Assert::AreEqual(uint64_t(2), c.photoSkippedLate.load());
+			Assert::AreEqual(0, worker.LastPhotoUploadedPlanesForTest(), L"nothing uploaded or queued while the GPU is busy");
+			rig.Retire(3);
+
+			bool late = false;
+			for (const FallbackCatalog::Decision& d : CameraLink::PhotometricDecisions(c, true))
+				if (d.id == CameraLink::kIdPhotometricGpuLate)
+					late = d.engaged;
+			Assert::IsTrue(late, L"the late GPU refine is a Fallbacks decision");
+			Assert::IsTrue(CameraLink::PhotometricStatusLine(c).find("(gpu late)") != std::string::npos, L"the status line names the gpu-late path");
+		}
+
+		TEST_METHOD(ALateOnlyRefineIsShownAsNotRunningAndLate)
+		{
+			// R-M1: counters only (CPU). A refine that is late on every pair is not running: both decisions engage, and the path is
+			// "gpu late", never "cpu reference".
+			CameraLink::FitCounters c;
+			c.photoSkippedLate.store(3);
+			c.photoGpuBusy.store(1);
+			bool notRunning = false, late = false;
+			std::string lateText;
+			for (const FallbackCatalog::Decision& d : CameraLink::PhotometricDecisions(c, true))
+			{
+				if (d.id == CameraLink::kIdPhotometricNotRunning)
+					notRunning = d.engaged;
+				if (d.id == CameraLink::kIdPhotometricGpuLate)
+				{
+					late = d.engaged;
+					lateText = d.reason;
+				}
+			}
+			Assert::IsTrue(notRunning, L"late on every pair = not running");
+			Assert::IsTrue(late && lateText.find("late on 3 pairs (1 with the previous job still running)") != std::string::npos, L"the late decision with its counts");
+			const std::string line = CameraLink::PhotometricStatusLine(c);
+			Assert::IsTrue(line.find("(gpu late)") != std::string::npos && line.find("cpu reference") == std::string::npos, L"path gpu late");
+			Assert::IsTrue(line.find("3 late") != std::string::npos, L"the late count on the line");
+			CameraLink::FitCounters none;
+			for (const FallbackCatalog::Decision& d : CameraLink::PhotometricDecisions(none, true))
+				if (d.id == CameraLink::kIdPhotometricGpuLate)
+					Assert::IsFalse(d.engaged, L"nothing late: released");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TheGpuDeviceIsMadeOnTheRenderAdapterOnlyOnceItIsKnown)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TheGpuDeviceIsMadeOnTheRenderAdapterOnlyOnceItIsKnown)
+		{
+			// H2 / R-M4: no injected factory = the production path. Until the render adapter is known no device is made (visible
+			// "unavailable": the CPU reference refines); then the device is made on THAT adapter (matched by LUID; here the WARP one).
+			GpuRig g;
+			CameraLinkTest::Rig rig;
+			CameraLink::CameraRecordPool pool(32);
+			CameraLink::FitCounters c;
+			CameraLink::CameraFitProducer prod(CameraModel::Config(), &c);
+			CameraLink::TimingFacts tf;
+			tf.measuredSourceHz = 24.0;
+			prod.SetTimingFacts(tf);
+			prod.NoteTiming();
+			CameraLink::CameraFitEnv env = rig.Env(&pool, &c);
+			env.gpuPhotometric = true;
+			bool known = false;
+			uint32_t low = 0;
+			int32_t high = 0;
+			std::string warpName;
+			Assert::IsTrue(g.Luid(&low, &high, &warpName), L"premise: the WARP adapter's LUID");
+			env.renderAdapter = [&](uint32_t* l, int32_t* hi, std::string* n) {
+				if (!known)
+					return false;
+				*l = low;
+				*hi = high;
+				*n = warpName;
+				return true;
+			};
+			env.gpuCollectBudgetOverrideSeconds = 30.0;   // generous: this test is about the device, not the deadline
+			CameraLink::CameraFitWorker worker(prod, env);
+
+			rig.PublishInputs(2);
+			Assert::IsTrue(worker.Submit(g.Job(2, 1, 2)));
+			Assert::AreEqual(size_t(1), worker.ProcessQueued());
+			Assert::AreEqual(std::string("none (the render adapter is not known yet)"), worker.PhotoGpuAdapter());
+			Assert::AreEqual(uint64_t(1), c.photoGpuUnavailable.load(), L"no render adapter yet: visible unavailable");
+			Assert::AreEqual(uint64_t(1), c.photoGpuCpuFallbacks.load(), L"... and the CPU reference refined the pair");
+			rig.Retire(2);
+
+			known = true;
+			rig.PublishInputs(3);
+			Assert::IsTrue(worker.Submit(g.Job(3, 2, 3)));
+			Assert::AreEqual(size_t(1), worker.ProcessQueued());
+			Assert::AreEqual(warpName + " (the render adapter)", worker.PhotoGpuAdapter(), L"made on the render adapter, retried once known");
+			Assert::AreEqual(uint64_t(1), c.photoGpuRuns.load(), L"the GPU form ran on it");
+			rig.Retire(3);
 		}
 #endif
 	};
