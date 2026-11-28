@@ -638,6 +638,9 @@ namespace SourceIdentity
 						o.reason = o.classicalVoided ? JointLatchReason::ClassicalVoided : JointLatchReason::MenuHoldActive;
 					}
 					// SID fix M6: a menu / overlay is not a material change of the stream: the stability anchor is kept.
+					// The resume privilege lasts one starvation bound past the END of the menu (refreshed on every menu step).
+					if (haveResume_)
+						resumeUntilUs_ = t + static_cast<int64_t>(s_.releaseBoundSec * 1e6);
 					detailAboveActive_ = false;
 					detailAboveSinceUs_ = -1;
 					o.reasonBits |= kReasonMenuHold;
@@ -723,6 +726,8 @@ namespace SourceIdentity
 				const bool shotCreditFinite = std::isfinite(in.currentShotDwellSec) &&
 					std::isfinite(in.currentShotCreditX) && std::isfinite(in.currentShotCreditY) && std::isfinite(jNeed);
 
+				if (haveResume_ && t > resumeUntilUs_)
+					haveResume_ = false;   // the window after the menu has passed: back to the earned bar
 				const bool resumeChain = !latched_ && haveResume_ && chainConv && PairsMatch(in.chainNx, in.chainNxDenom, in.chainNy,
 					in.chainNyDenom, rnx_, rNx_, rny_, rNy_);
 				const double chainBar = resumeChain ? in.c1 : bar;
@@ -1198,6 +1203,7 @@ namespace SourceIdentity
 			int64_t detailAboveSinceUs_ = -1;
 			bool haveResume_ = false;                       // SID fix M6: the pair a menu released
 			int rnx_ = 0, rNx_ = 1, rny_ = 0, rNy_ = 1;
+			int64_t resumeUntilUs_ = 0;
 		};
 	}
 }

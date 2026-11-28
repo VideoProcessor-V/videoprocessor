@@ -2010,6 +2010,8 @@ namespace SourceIdentity
 					s2JointCounters.wouldBeClassicalOnly += c.wouldBeClassicalOnly - jointLatchBase.wouldBeClassicalOnly;
 					s2JointCounters.classicalVoided += c.classicalVoided - jointLatchBase.classicalVoided;
 					s2JointCounters.blockedByStepMark += c.blockedByStepMark - jointLatchBase.blockedByStepMark;
+					s2JointCounters.preStepEvidenceRefused += c.preStepEvidenceRefused - jointLatchBase.preStepEvidenceRefused;   // SID fix H2
+					s2JointCounters.menuResumes += c.menuResumes - jointLatchBase.menuResumes;   // SID fix M6
 					s2JointCounters.heldBack += c.heldBack - jointLatchBase.heldBack;
 					s2JointCounters.nonConventional += c.nonConventional - jointLatchBase.nonConventional;
 					s2JointCounters.detailAboveTransientIgnored += c.detailAboveTransientIgnored - jointLatchBase.detailAboveTransientIgnored;
@@ -2041,6 +2043,7 @@ namespace SourceIdentity
 					s2StepCounters.rejectedInvalidInput += c.rejectedInvalidInput - stepMarkBase.rejectedInvalidInput;
 					s2StepCounters.confirmedByChain += c.confirmedByChain - stepMarkBase.confirmedByChain;
 					s2StepCounters.confirmedByClassical += c.confirmedByClassical - stepMarkBase.confirmedByClassical;
+					s2StepCounters.classicalFramesIgnoredByGate += c.classicalFramesIgnoredByGate - stepMarkBase.classicalFramesIgnoredByGate;   // SID fix H2
 					s2StepCounters.immediateReleases += c.immediateReleases - stepMarkBase.immediateReleases;
 					s2StepCounters.challengesOpened += c.challengesOpened - stepMarkBase.challengesOpened;
 					s2StepCounters.challengesCleared += c.challengesCleared - stepMarkBase.challengesCleared;
