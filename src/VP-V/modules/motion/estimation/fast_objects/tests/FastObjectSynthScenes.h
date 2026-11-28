@@ -1162,6 +1162,7 @@ namespace VideoProcessorTest
 			in.camNextUsable = next.camPrevUsable;
 			in.camSigmaPx = cur.camSigmaPx;
 			in.picture = cur.picture;
+			in.dtFromPrevSec = cur.dtFromPrevSec;   // audit M4: the measured duration travels with the input
 
 			if (useGrainMap)
 			{

@@ -3340,6 +3340,7 @@ namespace VideoProcessorTest
 				ResidualInput ToInput() const
 				{
 					ResidualInput in;
+					in.dtFromPrevSec = 1.0 / 60.0;   // audit M4: the steady-MAD refresh needs the measured duration (60p synthetic)
 					in.lumaPrev = yP.data(); in.lumaCur = yC.data(); in.lumaNext = yN.data();
 					in.cbPrev = cbP.data();  in.cbCur = cbC.data();  in.cbNext = cbN.data();
 					in.crPrev = crP.data();  in.crCur = crC.data();  in.crNext = crN.data();
@@ -3940,6 +3941,7 @@ namespace VideoProcessorTest
 				ResidualInput ToInput() const
 				{
 					ResidualInput in;
+					in.dtFromPrevSec = 1.0 / 60.0;   // audit M4: the steady-MAD refresh needs the measured duration (60p synthetic)
 					in.lumaPrev = yP.data();
 					in.lumaCur = yC.data();
 					in.lumaNext = yN.data();
@@ -4523,8 +4525,8 @@ namespace VideoProcessorTest
 				Assert::IsTrue(cpuTs.diag.usedCameraFallback);
 				Assert::IsTrue((cpuTs.tracks[0].flags & TrackFlags::kCameraFallback2Dof) != 0u,
 					L"M7-1 must visibly tag TrackFlags::kCameraFallback2Dof (Rule 4)");
-				Assert::IsTrue(cpuTs.FormatStatus().find("2-DOF pan fallback") != std::string::npos,
-					L"FormatStatus() must visibly surface ', 2-DOF pan fallback' (Rule 4)");
+				Assert::IsTrue(cpuTs.FormatStatus().find("EVALUATION camera stand-in") != std::string::npos,
+					L"FormatStatus() must visibly surface the evaluation camera stand-in (Rule 4, audit H2)");
 				const GroundTruthBall& gt2 = whipSeq.frames[3].gtBalls[0];
 				Assert::IsTrue(std::hypot(cpuTs.tracks[0].vx - gt2.vx, cpuTs.tracks[0].vy - gt2.vy) < 1.8,
 					L"58 px/f whip-pan recovered ball velocity EPE must stay < 1.8 px");
@@ -4913,8 +4915,9 @@ namespace VideoProcessorTest
 						gpuTraj.PushFrame(cfg, obs);
 						FastObjectTrackSet ts;
 						ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+						// Audit H1: resolving the newest frame (no look-ahead) gives Predicted, not Valid: count either as the lock.
 						if (gpuTraj.ResolveAt(cfg, static_cast<uint64_t>(t), ts) &&
-							ts.diag.validTracks == 1u && (ts.tracks[0].flags & TrackFlags::kCameraFallback2Dof) != 0u)
+							(ts.diag.validTracks + ts.diag.predictedTracks) == 1u && (ts.tracks[0].flags & TrackFlags::kCameraFallback2Dof) != 0u)
 						{
 							++gpuValidFb;
 						}

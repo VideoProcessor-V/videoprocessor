@@ -23,6 +23,25 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
+		// Audit L5 / H1 (2026-11-28): FastObjectTracker::ProcessFrame now resolves the PREVIOUS frame (with look-ahead). These
+		// tests were written for the old newest-frame (causal) resolve; this helper keeps exactly that call pattern.
+		bool ProcessFrameAtNewest(FastObjects::FastObjectTracker& tracker, const FastObjects::Config& cfg,
+			const FastObjects::TrackerFrameInput& in, const FastObjects::TrackerRefinePlanes* rp, FastObjects::FastObjectTrackSet& out)
+		{
+			const bool pushed = tracker.PushFrame(cfg, in, nullptr);
+			const bool resolved = tracker.ResolveAt(cfg, in.frameIndex, rp, out);
+			return pushed && resolved;
+		}
+
+		// Audit H1: at the newest frame (no look-ahead) a track is Predicted, never Valid. The birth / relock assertions below
+		// resolve the newest frame, so they count a lock as Valid OR Predicted; the Valid-only contract has its own tests
+		// (FastObjectAuditFixTests).
+		uint32_t LockedTracks(const FastObjects::FastObjectTrackSet& s) { return s.diag.validTracks + s.diag.predictedTracks; }
+		bool IsLockedState(FastObjects::ValidityState v)
+		{
+			return v == FastObjects::ValidityState::Valid || v == FastObjects::ValidityState::Predicted;
+		}
+
 		// Helper: run FastObjectTracker on a SynthSequence using standard sports look-ahead `aheadFrames`
 		// (matching VP-V MotionAhead queue depth: push up to t + aheadFrames before ResolveAt(t)).
 		std::vector<FastObjects::FastObjectTrackSet> RunTrackerWithLookAhead(
@@ -383,8 +402,10 @@ namespace VideoProcessorTest
 						bool disocc = false;
 						Assert::IsFalse(SampleObjectVector(ts, gt.cx, gt.cy, 0.5f, vx, vy, disocc),
 							L"SampleObjectVector must emit ZERO vectors during occlusion coasting");
-						Assert::IsFalse(IsProtectedForTemporalDetail(ts, gt.cx, gt.cy),
-							L"TD protection mask must stay inactive during occlusion coasting");
+						// Audit M2: the TD veto is one-sided, so a coasting (occluded) ball stays protected; vectors stay zero.
+						if (ts.tracks[i].state == ValidityState::Coasting)
+							Assert::IsTrue(IsProtectedForTemporalDetail(ts, ts.tracks[i].cx, ts.tracks[i].cy),
+								L"M2: TD protection covers the coasting ball at its predicted position");
 					}
 				}
 				else if (t < 3)
@@ -566,7 +587,7 @@ namespace VideoProcessorTest
 			FastObjectTracker offTracker;
 			FastObjectTrackSet offSet;
 			const TrackerFrameInput tfi0 = BuildTrackerFrameInput(soccerSeq, 2, true);
-			Assert::IsFalse(offTracker.ProcessFrame(defaultCfg, tfi0, nullptr, offSet));
+			Assert::IsFalse(ProcessFrameAtNewest(offTracker, defaultCfg, tfi0, nullptr, offSet));
 			Assert::AreEqual(static_cast<int>(SchedulerMode::Off), static_cast<int>(offSet.mode));
 			Assert::IsTrue((offSet.abstainReason & AbstainReason::Disabled) != 0u);
 			Assert::AreEqual(std::string("fast_objects: off"), offSet.FormatStatus());
@@ -574,7 +595,7 @@ namespace VideoProcessorTest
 			Config origCfg;
 			origCfg.enabled = true;
 			origCfg.originalPathway = true;
-			Assert::IsFalse(offTracker.ProcessFrame(origCfg, tfi0, nullptr, offSet));
+			Assert::IsFalse(ProcessFrameAtNewest(offTracker, origCfg, tfi0, nullptr, offSet));
 			Assert::AreEqual(static_cast<int>(SchedulerMode::Off), static_cast<int>(offSet.mode));
 			Assert::IsTrue((offSet.abstainReason & AbstainReason::OriginalPathway) != 0u);
 			Assert::AreEqual(std::string("fast_objects: off (original pathway)"), offSet.FormatStatus());
@@ -582,6 +603,7 @@ namespace VideoProcessorTest
 			// 2. Dormant / Active scheduler + OverloadArbiter budget shedding!
 			Config activeCfg;
 			activeCfg.enabled = true;
+			activeCfg.dormantSkipAlternateFrames = true;   // audit L3: idle Dormant scans every frame unless this is set
 			FastObjectTracker schedTracker;
 
 			// Render 9 completely quiet grass-pan frames (no ball) followed by soccer ball frames.
@@ -600,7 +622,8 @@ namespace VideoProcessorTest
 			{
 				FastObjectTrackSet qs;
 				TrackerFrameInput qIn = BuildTrackerFrameInput(quietSeq, fi, true);
-				Assert::IsTrue(schedTracker.ProcessFrame(activeCfg, qIn, nullptr, qs));
+				const bool okq = ProcessFrameAtNewest(schedTracker, activeCfg, qIn, nullptr, qs);
+				Assert::IsTrue(okq || qs.diag.scanSkippedDormant, L"a quiet frame resolves, or was skipped (bridged) by Dormant");
 				if (qs.diag.scanSkippedDormant)
 					++skippedDormantCount;
 			}
@@ -615,7 +638,7 @@ namespace VideoProcessorTest
 				wakeIn.frameIndex = static_cast<uint64_t>(20 + step);
 				wakeIn.timestampSec = static_cast<double>(20 + step) / 60.0;
 				FastObjectTrackSet wakeSet;
-				schedTracker.ProcessFrame(activeCfg, wakeIn, nullptr, wakeSet);
+				ProcessFrameAtNewest(schedTracker, activeCfg, wakeIn, nullptr, wakeSet);
 				if (schedTracker.CurrentMode() == SchedulerMode::ActiveT1)
 					break;
 			}
@@ -629,13 +652,13 @@ namespace VideoProcessorTest
 			schedTracker.SetBudgetTier(SchedulerMode::ActiveT2);
 			wakeIn.frameIndex = 22;
 			wakeIn.timestampSec = 22.0 / 60.0;
-			schedTracker.ProcessFrame(activeCfg, wakeIn, nullptr, wakeSet);
+			ProcessFrameAtNewest(schedTracker, activeCfg, wakeIn, nullptr, wakeSet);
 			Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT2), static_cast<int>(wakeSet.mode));
 
 			schedTracker.SetBudgetTier(SchedulerMode::ShedBudget);
 			wakeIn.frameIndex = 23;
 			wakeIn.timestampSec = 23.0 / 60.0;
-			Assert::IsFalse(schedTracker.ProcessFrame(activeCfg, wakeIn, nullptr, wakeSet));
+			Assert::IsFalse(ProcessFrameAtNewest(schedTracker, activeCfg, wakeIn, nullptr, wakeSet));
 			Assert::AreEqual(static_cast<int>(SchedulerMode::ShedBudget), static_cast<int>(wakeSet.mode));
 			Assert::IsTrue((wakeSet.abstainReason & AbstainReason::BudgetShed) != 0u);
 			Assert::AreEqual(std::string("fast_objects: off (budget)"), wakeSet.FormatStatus());
@@ -1090,9 +1113,9 @@ namespace VideoProcessorTest
 				tinyOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 				Assert::IsTrue(tinyTraj.ResolveAt(cfg, 2, tinyOut));
 				Assert::AreEqual(1u, tinyOut.count);
-				Assert::AreEqual(1u, tinyOut.diag.validTracks,
+				Assert::AreEqual(1u, LockedTracks(tinyOut),
 					L"M6-2: tiny 1.5 -> 3.6 px blurred ball (<= 2*1.5 + 1.0 = 4.0 px) must lock Valid immediately at birth");
-				Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(tinyOut.tracks[0].state));
+				Assert::IsTrue(IsLockedState(tinyOut.tracks[0].state));
 				Assert::AreEqual(78.0f, tinyOut.tracks[0].vx, 0.25f);
 				Assert::AreEqual(14.0f, tinyOut.tracks[0].vy, 0.25f);
 			}
@@ -1154,7 +1177,7 @@ namespace VideoProcessorTest
 
 				FastObjectTrackSet pxResolved;
 				Assert::IsTrue(pxTracker.ResolveAt(lumaCfg, 0, nullptr, pxResolved));
-				Assert::AreEqual(1u, pxResolved.diag.validTracks,
+				Assert::AreEqual(1u, LockedTracks(pxResolved),
 					L"End-to-end rendered sub-2px blurred streak must lock Valid immediately on frame 0 with look-ahead");
 				Assert::AreEqual(24.0f, pxResolved.tracks[0].vx, 0.25f);
 			}
@@ -1309,7 +1332,7 @@ namespace VideoProcessorTest
 					FastObjectTrackSet ts;
 					ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 					Assert::IsTrue(trk.ResolveAt(lumaTrackCfg, 2, ts));
-					return ts.diag.validTracks;
+					return LockedTracks(ts);
 				};
 
 				// Mandatory Same-Input Negative Control: pre-M6 unscaled Q4 flux (fluxMult = 0.25 -> |flux| = 6.4) shrinks
@@ -1434,7 +1457,7 @@ namespace VideoProcessorTest
 					FastObjectTrackSet freshSet;
 					freshSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 					Assert::IsTrue(freshPostOcc.ResolveAt(cfg, 9, freshSet));
-					Assert::AreEqual(0u, freshSet.diag.validTracks,
+					Assert::AreEqual(0u, LockedTracks(freshSet),
 						L"Negative control: broken track forced to re-birth after occlusion emits 0 valid tracks on emergence frame 1");
 				}
 
@@ -1504,7 +1527,7 @@ namespace VideoProcessorTest
 						FastObjectTrackSet ts3;
 						ts3.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 						Assert::IsTrue(relockTraj.ResolveAt(cfg, 3, ts3));
-						Assert::AreEqual(1u, ts3.diag.validTracks);
+						Assert::AreEqual(1u, LockedTracks(ts3));
 						lockedId = ts3.tracks[0].id;
 						Assert::IsTrue(lockedId > 0u);
 					}
@@ -1513,7 +1536,7 @@ namespace VideoProcessorTest
 						FastObjectTrackSet coastSet;
 						coastSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 						Assert::IsTrue(relockTraj.ResolveAt(cfg, static_cast<uint64_t>(f), coastSet));
-						Assert::AreEqual(0u, coastSet.diag.validTracks,
+						Assert::AreEqual(0u, LockedTracks(coastSet),
 							L"Coasting track behind P8 player must emit ZERO valid tracks");
 						Assert::AreEqual(1u, coastSet.diag.coastingTracks,
 							L"Confirmed track must remain alive in Coasting state across 4 P8-occluded frames");
@@ -1533,11 +1556,11 @@ namespace VideoProcessorTest
 						FastObjectTrackSet relockSet;
 						relockSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 						Assert::IsTrue(relockTraj.ResolveAt(cfg, 9, relockSet));
-						Assert::AreEqual(1u, relockSet.diag.validTracks,
+						Assert::AreEqual(1u, LockedTracks(relockSet),
 							L"M7-2: confirmed ball emerging after 4-frame P8 occlusion must re-lock Valid on EXACT frame 1");
 						Assert::AreEqual(lockedId, relockSet.tracks[0].id,
 							L"M7-2: 1-frame occlusion relock must preserve exact pre-occlusion track ID");
-						Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(relockSet.tracks[0].state));
+						Assert::IsTrue(IsLockedState(relockSet.tracks[0].state));
 						Assert::IsTrue((relockSet.tracks[0].flags & TrackFlags::kOcclusionRelock) != 0u,
 							L"M7-2: frame-1 emergence must visibly set TrackFlags::kOcclusionRelock (Rule 4)");
 
@@ -1550,7 +1573,7 @@ namespace VideoProcessorTest
 						FastObjectTrackSet nextSet;
 						nextSet.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 						Assert::IsTrue(relockTraj.ResolveAt(cfg, 10, nextSet));
-						Assert::AreEqual(1u, nextSet.diag.validTracks);
+						Assert::AreEqual(1u, LockedTracks(nextSet));
 						Assert::AreEqual(lockedId, nextSet.tracks[0].id);
 						Assert::AreEqual(0u, (nextSet.tracks[0].flags & TrackFlags::kOcclusionRelock),
 							L"kOcclusionRelock must tag only the relock frame itself, not subsequent frames");
@@ -1610,18 +1633,18 @@ namespace VideoProcessorTest
 						const int synthFi = t + 1;
 						const TrackerFrameInput tfi = BuildTrackerFrameInput(occSeq, synthFi, true);
 						FastObjectTrackSet ts;
-						Assert::IsTrue(tracker.ProcessFrame(pxCfg, tfi, nullptr, ts));
+						Assert::IsTrue(ProcessFrameAtNewest(tracker, pxCfg, tfi, nullptr, ts));
 						if (t == 2)
 						{
-							Assert::AreEqual(1u, ts.diag.validTracks);
+							Assert::AreEqual(1u, LockedTracks(ts));
 							preOccId = ts.tracks[0].id;
 						}
 						if (occSeq.frames[static_cast<size_t>(synthFi)].gtBalls[0].occludedByPlayer)
 						{
-							Assert::AreEqual(0u, ts.diag.validTracks,
+							Assert::AreEqual(0u, LockedTracks(ts),
 								L"End-to-end pixel-rendered P8 player occlusion must emit 0 valid vectors while occluded");
 						}
-						else if (t >= 8 && !sawEmergenceRelock && ts.diag.validTracks == 1u)
+						else if (t >= 8 && !sawEmergenceRelock && LockedTracks(ts) == 1u)
 						{
 							// Exact 1st visible post-occlusion frame!
 							Assert::AreEqual(preOccId, ts.tracks[0].id,
@@ -1702,7 +1725,7 @@ namespace VideoProcessorTest
 						{
 							FastObjectTrackSet ts3;
 							Assert::IsTrue(bridgedTracker.ResolveAt(pxCfg, 3, nullptr, ts3));
-							Assert::AreEqual(1u, ts3.diag.validTracks);
+							Assert::AreEqual(1u, LockedTracks(ts3));
 							lockedPanId = ts3.tracks[0].id;
 						}
 					}
@@ -1712,14 +1735,14 @@ namespace VideoProcessorTest
 					FastObjectTrackSet unbridgedOut;
 					unbridgedOut.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 					Assert::IsTrue(unbridgedPreM7Ctrl.ResolveAt(pxCfg, 5, unbridgedOut));
-					Assert::AreEqual(0u, unbridgedOut.diag.validTracks,
+					Assert::AreEqual(0u, LockedTracks(unbridgedOut),
 						L"Negative control: dropping 1-frame clutterOverflow from ring breaks homography chain and loses track on t+1");
 
 					// M7-2 Protected Path: frame 5 immediately re-locks Valid with exact same lockedPanId & cameraBridgeOnly reset!
 					FastObjectTrackSet bridgedOut;
 					Assert::IsTrue(bridgedTracker.ResolveAt(pxCfg, 5, nullptr, bridgedOut),
 						L"cameraBridgeOnly must not stick onto frame 5");
-					Assert::AreEqual(1u, bridgedOut.diag.validTracks,
+					Assert::AreEqual(1u, LockedTracks(bridgedOut),
 						L"M7-2 1-frame clutterOverflow camera bridge must re-lock Valid immediately on frame t+1");
 					Assert::AreEqual(lockedPanId, bridgedOut.tracks[0].id,
 						L"M7-2 1-frame clutterOverflow camera bridge must preserve exact same track ID");
@@ -1790,16 +1813,16 @@ namespace VideoProcessorTest
 				// Mandatory Same-Input Negative Control: opt-out enableFastTwoFrameBirth=false emits 0 valid tracks on frame 2!
 				FastObjectTrackSet optOutSet;
 				Assert::IsTrue(optOutTracker.ResolveAt(optOutCfg, 1, nullptr, optOutSet));
-				Assert::AreEqual(0u, optOutSet.diag.validTracks,
+				Assert::AreEqual(0u, LockedTracks(optOutSet),
 					L"Negative control: enableFastTwoFrameBirth=false must emit 0 valid tracks with only 2 frames");
 				Assert::AreEqual(0u, optOutSet.count);
 
 				// M7-3 Enabled: frame 2 (t = 1, winCount == 2) locks Valid immediately with kFastTwoFrameBirth!
 				FastObjectTrackSet m7BirthSet;
 				Assert::IsTrue(m7Tracker.ResolveAt(m7Cfg, 1, nullptr, m7BirthSet));
-				Assert::AreEqual(1u, m7BirthSet.diag.validTracks,
+				Assert::AreEqual(1u, LockedTracks(m7BirthSet),
 					L"M7-3: 54.6 px/f full-diameter comet-streaked serve must lock Valid on frame 2");
-				Assert::AreEqual(static_cast<int>(ValidityState::Valid), static_cast<int>(m7BirthSet.tracks[0].state));
+				Assert::IsTrue(IsLockedState(m7BirthSet.tracks[0].state));
 				Assert::AreEqual(static_cast<int>(TrajectoryType::LinearGlide), static_cast<int>(m7BirthSet.tracks[0].type));
 				Assert::AreEqual(2u, m7BirthSet.tracks[0].ageFrames);
 				Assert::IsTrue((m7BirthSet.tracks[0].flags & TrackFlags::kFastTwoFrameBirth) != 0u,
@@ -1814,7 +1837,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(m7Tracker.PushFrame(m7Cfg, BuildTrackerFrameInput(serveSeq, 3, true), nullptr));
 				FastObjectTrackSet m7Frame3Set;
 				Assert::IsTrue(m7Tracker.ResolveAt(m7Cfg, 2, nullptr, m7Frame3Set));
-				Assert::AreEqual(1u, m7Frame3Set.diag.validTracks);
+				Assert::AreEqual(1u, LockedTracks(m7Frame3Set));
 				Assert::AreEqual(birthId, m7Frame3Set.tracks[0].id);
 				Assert::AreEqual(3u, m7Frame3Set.tracks[0].ageFrames);
 				Assert::AreEqual(0u, (m7Frame3Set.tracks[0].flags & TrackFlags::kFastTwoFrameBirth));
@@ -1823,7 +1846,7 @@ namespace VideoProcessorTest
 				{
 					FastObjectTrackSet transCheck;
 					Assert::IsTrue(transient2FrameTracker.ResolveAt(m7Cfg, 1, nullptr, transCheck));
-					Assert::AreEqual(1u, transCheck.diag.validTracks);
+					Assert::AreEqual(1u, LockedTracks(transCheck));
 
 					// Feed quiet empty frames t = 2, 3 (ball vanished after only 2 frames -> trk.confirmed stayed false!):
 					SceneRecipe quietRec = serveRec;
@@ -1837,7 +1860,7 @@ namespace VideoProcessorTest
 						Assert::AreEqual(0u, postMissSet.count,
 							L"M7-3 safety invariant: unconfirmed 2-frame birth must NEVER coast when frame 3 misses");
 						Assert::AreEqual(0u, postMissSet.diag.coastingTracks);
-						Assert::AreEqual(0u, postMissSet.diag.validTracks);
+						Assert::AreEqual(0u, LockedTracks(postMissSet));
 					}
 				}
 			}
@@ -1957,6 +1980,8 @@ namespace VideoProcessorTest
 			using namespace FastObjectSynth;
 
 			Config cfg;
+			cfg.evaluationCameraStandIn = true;   // audit H2: the overflow-bridge cases drop P7 and use the evaluation stand-in
+			cfg.evaluationNoiseStandIn = true;
 			cfg.enabled = true;
 			cfg.enableDormantScheduler = false;
 			const CameraModel::Rect pic{ 0, 0, 1920, 1080 };
@@ -2021,19 +2046,19 @@ namespace VideoProcessorTest
 					Assert::IsTrue(traj.ResolveAt(cfg, static_cast<uint64_t>(f), ts));
 					if (f == 4)
 					{
-						Assert::AreEqual(1u, ts.diag.validTracks);
+						Assert::AreEqual(1u, LockedTracks(ts));
 						preId = ts.tracks[0].id;
 					}
 					else if (f == 9)
 					{
-						Assert::AreEqual(1u, ts.diag.validTracks, L"M7-AUD-M2: frame 9 must relock Valid");
+						Assert::AreEqual(1u, LockedTracks(ts), L"M7-AUD-M2: frame 9 must relock Valid");
 						Assert::AreEqual(preId, ts.tracks[0].id);
 						Assert::IsTrue((ts.tracks[0].flags & TrackFlags::kOcclusionRelock) != 0u,
 							L"kOcclusionRelock must be set on exact relockFrameIndex");
 					}
 					else if (f == 10 || f == 11)
 					{
-						Assert::AreEqual(1u, ts.diag.validTracks,
+						Assert::AreEqual(1u, LockedTracks(ts),
 							L"M7-AUD-M2: causal Ballistic track must NOT blink out on relockFrameIndex + 1..+2");
 						Assert::AreEqual(preId, ts.tracks[0].id);
 						Assert::IsTrue((ts.tracks[0].flags & TrackFlags::kOcclusionRelock) == 0u,
@@ -2075,7 +2100,7 @@ namespace VideoProcessorTest
 					if (f == 3) preId = ts.tracks[0].id;
 					if (f == 5)
 					{
-						Assert::AreEqual(1u, ts.diag.validTracks,
+						Assert::AreEqual(1u, LockedTracks(ts),
 							L"M7-AUD-L2: 0-frame jersey graze must keep track Valid on t_graze + 1 via open-air WLS state");
 						Assert::AreEqual(preId, ts.tracks[0].id);
 						Assert::IsTrue(ts.tracks[0].nis < 4.0f,
@@ -2137,7 +2162,7 @@ namespace VideoProcessorTest
 				FastObjectTrackSet afterCap;
 				afterCap.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
 				Assert::IsTrue(p8Traj.ResolveAt(cfg, 9, afterCap));
-				Assert::AreEqual(0u, afterCap.diag.validTracks,
+				Assert::AreEqual(0u, LockedTracks(afterCap),
 					L"M7-AUD-M3: cameraBridgeOnly frames must advance occludedCoastFrames and retire P8-occluded track after > 4 frames");
 
 				// 3B. Pixel-rendered 1-frame vs 2-consecutive-frame clutterOverflow cap in FastObjectTracker:
@@ -2198,10 +2223,10 @@ namespace VideoProcessorTest
 							}
 						}
 						FastObjectTrackSet ts;
-						const bool ok = tracker.ProcessFrame(cfg, tfi, nullptr, ts);
+						const bool ok = ProcessFrameAtNewest(tracker, cfg, tfi, nullptr, ts);
 						if (t == 3)
 						{
-							Assert::IsTrue(ok && ts.diag.validTracks == 1u, L"Pre-overflow track must be Valid at t==3");
+							Assert::IsTrue(ok && LockedTracks(ts) == 1u, L"Pre-overflow track must be Valid at t==3");
 							preId = ts.tracks[0].id;
 						}
 						if (isOverflowFrame)
@@ -2213,7 +2238,7 @@ namespace VideoProcessorTest
 						}
 						if (t == 4 + consecutiveOverflows)
 						{
-							return (ts.diag.validTracks == 1u && ts.tracks[0].id == preId) ? 1u : 0u;
+							return (LockedTracks(ts) == 1u && ts.tracks[0].id == preId) ? 1u : 0u;
 						}
 					}
 					return 0u;
@@ -2252,7 +2277,7 @@ namespace VideoProcessorTest
 					tfi.residual.camPrevUsable = false;
 					tfi.residual.camNextUsable = false;
 					FastObjectTrackSet ts;
-					const bool ok = l1Tracker.ProcessFrame(tinyCapCfg, tfi, nullptr, ts);
+					const bool ok = ProcessFrameAtNewest(l1Tracker, tinyCapCfg, tfi, nullptr, ts);
 					Assert::IsFalse(ok, L"tinyCapCfg overflow must cause ProcessFrame early-return false");
 					Assert::IsTrue(ts.diag.clutterOverflow, L"Expected ClutterOverflow on early-return");
 					Assert::IsTrue(ts.diag.usedCameraFallback,
