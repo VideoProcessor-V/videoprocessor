@@ -9,6 +9,7 @@
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -68,28 +69,29 @@ namespace DvFidelity
 		return DvMath::RgbToXyz(r, g, b, w, xyz);
 	}
 
+	// R2-FIX-DVFID H2: the CM v4.0 predefined colour-space primaries (L9 source_primary_index, L10 target_primary_index),
+	// exactly the public reference quietvoid/dovi_tool dolby_vision/src/rpu/extension_metadata/primaries.rs
+	// PREDEFINED_COLORSPACE_PRIMARIES (commit 614c816b6446dcd1dbaf433403d499a6026fbb5a, the pin of D:\testclips\dv).
+	// Order per row: red x/y, green x/y, blue x/y, white x/y. Indices 6-8 have imaginary primaries (a y <= 0 or an x of 0):
+	// they are kept as published; ValidPrimaries / pl_primaries_valid reject them, so they never reach hdr.prim.
 	bool PredefinedSourcePrimaries(uint8_t index, RawPrimaries& out)
 	{
-		switch (index)
-		{
-		case 0: // Display P3 / P3-D65 (SMPTE EG 432-1)
-			out = { 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290 };
-			return true;
-		case 1: // ITU-R BT.709
-			out = { 0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290 };
-			return true;
-		case 2: // ITU-R BT.2020
-			out = { 0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290 };
-			return true;
-		case 3: // DCI-P3 D60 (SMPTE RP 431-2 primaries + ACES D60 white)
-			out = { 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.32168, 0.33767 };
-			return true;
-		case 4: // DCI-P3 DCI theatrical white (SMPTE RP 431-2)
-			out = { 0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.314, 0.351 };
-			return true;
-		default:
+		static const double kTable[9][8] = {
+			{ 0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329 },              // 0 DCI-P3 D65
+			{ 0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.329 },               // 1 BT.709
+			{ 0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.329 },         // 2 BT.2020
+			{ 0.63, 0.34, 0.31, 0.595, 0.155, 0.07, 0.3127, 0.329 },             // 3 BT.601 NTSC / SMPTE-C
+			{ 0.64, 0.33, 0.29, 0.60, 0.15, 0.06, 0.3127, 0.329 },               // 4 BT.601 PAL / BT.470 BG
+			{ 0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.314, 0.351 },               // 5 DCI-P3 (DCI white)
+			{ 0.7347, 0.2653, 0.0, 1.0, 0.0001, -0.077, 0.32168, 0.33767 },      // 6 ACES
+			{ 0.73, 0.28, 0.14, 0.855, 0.10, -0.05, 0.3127, 0.329 },             // 7 S-Gamut
+			{ 0.766, 0.275, 0.225, 0.80, 0.089, -0.087, 0.3127, 0.329 },         // 8 S-Gamut3.Cine
+		};
+		if (index > 8)
 			return false;
-		}
+		const double* r = kTable[index];
+		out = { r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7] };
+		return true;
 	}
 
 	bool ParseL9CustomPrimaries(const uint8_t* payload, size_t length, RawPrimaries& out)
@@ -175,60 +177,59 @@ namespace DvFidelity
 		return out;
 	}
 
-	// Published Dolby CMv4.0 predefined Target Display IDs; 12-bit PQ codes derived directly from ST 2084.
+	// R2-FIX-DVFID M4: the CM v4.0 predefined L8 target displays, from the public reference quietvoid/dovi_tool
+	// dolby_vision/src/rpu/extension_metadata/blocks/level8.rs trim_target_nits (commit 614c816b6446dcd1dbaf433403d499a6026fbb5a):
+	// 16|18|21 => 48, 42 => 108, 24|25 => 300, 27|28 => 600, 48|49 => 1000, 37|38 => 2000 nits; 1 is the 100-nit default
+	// target (dovi_tool's Default trim). dovi_tool maps every other id to 100 nits; VP leaves them unresolved (counted and
+	// shown), as before. Id 20 is NOT a preset: the public fixture unordered_l8_blocks.bin defines it through L10 (~400 nits).
+	// Used only with dv_l8_targets on (else index 1 alone, the base's table). 12-bit PQ codes from ST 2084.
 	int PredefinedTargetMaxPq(uint8_t index)
 	{
 		switch (index)
 		{
-		case 1:  return Pq12FromNits(100.0);    // 2081: 100-nit BT.709 SDR
-		case 16: // 48-nit P3-D60 cinema
-		case 18: // 48-nit P3-DCI cinema
-		case 21: // 48-nit P3-D65 cinema / dark-room projector
+		case 1:  return Pq12FromNits(100.0);    // 2081
+		case 16: case 18: case 21:
 			return Pq12FromNits(48.0);          // 1787
-		case 42: return Pq12FromNits(108.0);    // 2112: 108-nit P3-D65 Dolby Cinema HDR
-		case 27: // 600-nit P3-D65
-		case 28: // 600-nit BT.2020
+		case 42: return Pq12FromNits(108.0);    // 2112
+		case 24: case 25:
+			return Pq12FromNits(300.0);
+		case 27: case 28:
 			return Pq12FromNits(600.0);         // 2851
-		case 20: // 1000-nit P3-D65
-		case 48: // 1000-nit P3-D65
-		case 49: // 1000-nit BT.2020
+		case 48: case 49:
 			return Pq12FromNits(1000.0);        // 3079
-		case 37: // 2000-nit P3-D65
-		case 38: // 2000-nit BT.2020
+		case 37: case 38:
 			return Pq12FromNits(2000.0);        // 3388
 		default:
 			return -1;
 		}
 	}
 
+	// R2-FIX-DVFID M4: the target gamut class per predefined id is VP's ASSUMPTION (no public source gives the primaries of
+	// the presets; dovi_tool level8.rs carries nits only). Read only with dv_l8_gamut_match on, for the equal-peak tie-break.
 	GamutClass PredefinedTargetPrimaries(uint8_t index)
 	{
 		switch (index)
 		{
 		case 1:  return GamutClass::Bt709;
-		case 16:
-		case 18:
-		case 20:
-		case 21:
-		case 27:
-		case 37:
-		case 42:
-		case 48: return GamutClass::DciP3;
-		case 28:
-		case 38:
-		case 49: return GamutClass::Bt2020;
+		case 16: case 18: case 21: case 27: case 37: case 42: case 48:
+			return GamutClass::DciP3;
+		case 28: case 38: case 49:
+			return GamutClass::Bt2020;
 		default: return GamutClass::Unknown;
 		}
 	}
 
+	// R2-FIX-DVFID H2: the class of an L10 target_primary_index (same table as L9). The class of 3 / 4 (SMPTE-C, PAL)
+	// as BT.709-sized is VP's ASSUMPTION (their volumes are close to BT.709); 6-8 (ACES, S-Gamut) are Unknown.
 	GamutClass GamutFromL10PrimaryIndex(uint8_t primaryIndex)
 	{
 		switch (primaryIndex)
 		{
 		case 0:
+		case 5: return GamutClass::DciP3;
+		case 1:
 		case 3:
-		case 4: return GamutClass::DciP3;
-		case 1: return GamutClass::Bt709;
+		case 4: return GamutClass::Bt709;
 		case 2: return GamutClass::Bt2020;
 		default: return GamutClass::Unknown;
 		}
@@ -424,14 +425,17 @@ namespace DvFidelity
 		return bounded < effMax ? bounded : (staticMin < effMin ? staticMin : effMin);
 	}
 
-	// T1.5: proportional contrast_recovery scaling from valid non-sentinel ms_weight (0..4095, 2048 = 1.0x).
+	// T1.5 (dv_ms_weight): contrast_recovery scaling from a valid non-sentinel ms_weight (0..4095, 2048 = 1.0x).
+	// R2-FIX-DVFID H5: the scale is capped at 1.0 - ms_weight may lower the P14 value it is given, never raise it (no
+	// public source says Dolby's multi-scale weight is libplacebo's high-frequency recovery; the grain rule forbids
+	// adding recovery the need product did not ask for). dovi_tool's Default trim writes 2048, so most titles get 1.0x.
 	bool ScaleContrastRecovery(int msWeight, double configured, bool& outNeeded, double& outValue)
 	{
 		if (msWeight < 0 || msWeight > static_cast<int>(kPqCodeMax))
 			return false;
+		const double scale = (std::min)(1.0, static_cast<double>(msWeight) / static_cast<double>(kOffsetNeutral));
 		outNeeded = msWeight > 0;
-		outValue = (outNeeded && configured > 0.0)
-			? configured * (static_cast<double>(msWeight) / static_cast<double>(kOffsetNeutral)) : 0.0;
+		outValue = (outNeeded && configured > 0.0) ? configured * scale : 0.0;
 		return true;
 	}
 
@@ -499,7 +503,9 @@ namespace DvFidelity
 		return e && e->hasDvFidelity ? &e->dvFidelity : nullptr;
 	}
 
-	// ---- Tier 2 (T2.1): Exact analytic inverse of ST 2094-10 rational tone curve for in-loop chroma_weight ----
+	// ---- Tier 2 (T2.1, dv_trims_tone_chroma): analytic inverse of VP's Dolby-style rational curve for chroma_weight ----
+	// R2-FIX-DVFID L3: the inverse is of VP's curve only. libplacebo's gamut mapping and tone mode sit between that curve
+	// and the PRE_OUTPUT trims, so the I_source it recovers is an approximation, not an exact inverse of the chain.
 	double InverseToneMapIntensity(const ToneCurveParams& c, double y)
 	{
 		if (!c.active)
@@ -535,8 +541,11 @@ namespace DvFidelity
 
 		const double* CachedIctcpAngles()
 		{
-			// Derived strictly from ITU-R BT.2100 Table 7 (kRgb2020ToLms -> ST 2084 PQ -> kLmsToIctcp)
-			// for BT.2020 R/Y/G/C/B/M primaries at ITU-R BT.2035 100-nit reference white. Zero magic angles.
+			// Derived from ITU-R BT.2100 Table 7 (kRgb2020ToLms -> ST 2084 PQ -> kLmsToIctcp) for BT.2020 R/Y/G/C/B/M
+			// primaries at a 100-nit reference white. R2-FIX-DVFID L1: these 100-nit angles are applied at every intensity
+			// (ICtCp hue drifts slightly with intensity: an approximation), and that Dolby defines the L8 sectors in ICtCp
+			// angles at all is VP's assumption (no public source). The shader's DV_ICTCP_PHI literal is pinned to this by
+			// DvFidelitySwitchTests::ShaderIctcpAnglesArePinnedToTheCpuDerivation.
 			static double angles[6] = {};
 			static const bool init = []() {
 				constexpr double kRef = 100.0;
@@ -666,25 +675,15 @@ namespace DvFidelity
 		const int l5B = sourceHeight - static_cast<int>(dm->activeAreaBottom);
 		if (l5L < 0 || l5T < 0 || l5R > sourceWidth || l5B > sourceHeight || l5R <= l5L || l5B <= l5T)
 			return trustedAvailable;
-		if (!trustedAvailable)
-		{
-			outLeft = l5L;
-			outTop = l5T;
-			outRight = l5R;
-			outBottom = l5B;
+		// R2-FIX-DVFID M1: L5 only at cold start, until the optical trusted bounds settle. Once they are available they
+		// alone decide (a wrong or stale L5 - common enough that dovi_tool ships an L5 editor - can no longer shrink the
+		// LED APL or the peak region for the rest of the title).
+		if (trustedAvailable)
 			return true;
-		}
-		const int iL = trustedLeft > l5L ? trustedLeft : l5L;
-		const int iT = trustedTop > l5T ? trustedTop : l5T;
-		const int iR = trustedRight < l5R ? trustedRight : l5R;
-		const int iB = trustedBottom < l5B ? trustedBottom : l5B;
-		if (iR > iL && iB > iT)
-		{
-			outLeft = iL;
-			outTop = iT;
-			outRight = iR;
-			outBottom = iB;
-		}
+		outLeft = l5L;
+		outTop = l5T;
+		outRight = l5R;
+		outBottom = l5B;
 		return true;
 	}
 
@@ -716,5 +715,60 @@ namespace DvFidelity
 		outXyz[1] = 100.0;
 		outXyz[2] = 100.0 * (1.0 - xD - yD) / yD;
 		return true;
+	}
+
+	// ---- R2-FIX-DVFID H1: the DV metadata fidelity switches (DvFidelitySwitches.h) -----------------------------------
+	// Owner rule 115 COLOUR 23: each display-mapping behaviour behind its OWN switch, OFF until the owner judges it.
+	// Every DV-FID behaviour that changes the picture, the LED or libplacebo's parameters reads one member. All default
+	// off: with the defaults the DV-tunnel picture is the base's (e52e607db). The Original pathway and
+	// dv_display_mapping=original force all of them off (the host passes Switches() there).
+	//   dv_l1_authority        L1 scene max/avg replace libplacebo's peak detection
+	//   dv_l1_cie_y            libplacebo's tone mapping reads the L1 (CIE_Y) metadata only
+	//   dv_l3_scene_min        L3 offsets + bounded per-scene black for the Dolby-style curve
+	//   dv_l9_primaries        L9 mastering primaries written into the picture's hdr.prim
+	//   dv_scene_refresh_reset scene_refresh_flag resets peak detection / marks a CAM16 cut (rate-guarded)
+	//   dv_l5_bounds           L5 active area seeds the LED APL / peak-detect crop until trusted bounds settle
+	//   dv_ms_weight           L2/L8 ms_weight may LOWER the P14 contrast recovery (never raise)
+	//   dv_l8_targets          CM v4.0 predefined L8 targets (dovi_tool level8.rs) + the sidecar's own L8 store
+	//   dv_l8_gamut_match      equal-peak L8 trims chosen by (assumed) target gamut
+	//   dv_l254_trim_level     L254 dm_version < 2 keeps L2 trims over L8
+	//   dv_trims_ictcp_hue     L8 six-vector hue sectors in ICtCp angles (else the RGB hexagon)
+	//   dv_trims_tone_chroma   chroma_weight through the inverse Dolby-style curve
+	//   dv_l11_whitepoint      CAM16 reference white from the L11 whitepoint code
+	//   dv_resync_relatch      a resync FULL resets the tunnel session and the DV state
+	bool Switches::Any() const
+	{
+		return l1Authority || l1CieY || l3SceneMin || l9Primaries || sceneRefreshReset || l5Bounds || msWeight ||
+			l8Targets || l8GamutMatch || l254Level || ictcpHue || toneChroma || l11Whitepoint || resyncRelatch;
+	}
+
+	const SwitchKey* SwitchKeys()
+	{
+		static const SwitchKey keys[kSwitchCount] = {
+			{ "dv_l1_authority", &Switches::l1Authority, "DV L1 scene values replace peak detection" },
+			{ "dv_l1_cie_y", &Switches::l1CieY, "DV tone mapping reads the L1 metadata only" },
+			{ "dv_l3_scene_min", &Switches::l3SceneMin, "DV L3 offsets and per-scene black (Dolby-style curve)" },
+			{ "dv_l9_primaries", &Switches::l9Primaries, "DV L9 mastering primaries" },
+			{ "dv_scene_refresh_reset", &Switches::sceneRefreshReset, "DV scene refresh resets peak detection" },
+			{ "dv_l5_bounds", &Switches::l5Bounds, "DV L5 active area for LED and peak measurement" },
+			{ "dv_ms_weight", &Switches::msWeight, "DV ms_weight lowers contrast recovery" },
+			{ "dv_l8_targets", &Switches::l8Targets, "DV L8 predefined targets (CM v4.0)" },
+			{ "dv_l8_gamut_match", &Switches::l8GamutMatch, "DV L8 trims matched by display gamut" },
+			{ "dv_l254_trim_level", &Switches::l254Level, "DV L254 version chooses L2 over L8" },
+			{ "dv_trims_ictcp_hue", &Switches::ictcpHue, "DV trims: hue sectors in ICtCp" },
+			{ "dv_trims_tone_chroma", &Switches::toneChroma, "DV trims: chroma weight through the tone curve" },
+			{ "dv_l11_whitepoint", &Switches::l11Whitepoint, "Appearance: L11 whitepoint as reference white" },
+			{ "dv_resync_relatch", &Switches::resyncRelatch, "DV state relatch on a resync" },
+		};
+		return keys;
+	}
+
+	Switches AllSwitchesOn()
+	{
+		Switches s;
+		const SwitchKey* k = SwitchKeys();
+		for (size_t i = 0; i < kSwitchCount; ++i)
+			s.*(k[i].member) = true;
+		return s;
 	}
 }

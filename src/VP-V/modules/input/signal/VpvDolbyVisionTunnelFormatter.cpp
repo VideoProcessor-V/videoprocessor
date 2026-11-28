@@ -185,10 +185,58 @@ namespace
 	//       saturation_gain, ms_weight(signed)                     = 13 bytes
 	//       [+ target_mid_contrast, clip_trim] [+ 6 saturation] [+ 6 hue]
 	// A short/odd trim block is skipped; it never rejects the DM.
+	// R2-FIX-DVFID M6: the tunnel carries 16-bit containers only (L2 = 14+ bytes, L8 = 13+ bytes), so this is the base
+	// parse, unchanged: no RPU bit-packed decode and no length heuristic here (DvFidelity::ParseTrimPayload is for an
+	// RPU source). A block too short for the container is skipped and logged once per title (the first-trim log line).
 	bool ParseTrim(const uint8_t* payload, size_t length, uint8_t level,
 		DolbyVisionTunnelFrameMetadata::Trim& trim)
 	{
-		return DvFidelity::ParseTrimPayload(payload, length, level, trim);
+		trim = DolbyVisionTunnelFrameMetadata::Trim();
+		trim.level = level;
+		size_t at = 0;
+		if (level == 2)
+		{
+			if (length < 14)
+				return false;
+			trim.targetMaxPq = ReadUnsigned16(payload);
+			at = 2;
+		}
+		else
+		{
+			if (length < 13)
+				return false;
+			trim.targetDisplayIndex = payload[0];
+			at = 1;
+		}
+		trim.slope = ReadUnsigned16(payload + at);
+		trim.offset = ReadUnsigned16(payload + at + 2);
+		trim.power = ReadUnsigned16(payload + at + 4);
+		trim.chromaWeight = ReadUnsigned16(payload + at + 6);
+		trim.saturationGain = ReadUnsigned16(payload + at + 8);
+		trim.msWeight = ReadSigned16(payload + at + 10);
+		at += 12;
+		if (level == 8)
+		{
+			if (length >= at + 4)
+			{
+				trim.hasMidContrastAndClip = true;
+				trim.midContrast = ReadUnsigned16(payload + at);
+				trim.clipTrim = ReadUnsigned16(payload + at + 2);
+				at += 4;
+			}
+			if (length >= at + 6)
+			{
+				trim.hasSaturationVector = true;
+				memcpy(trim.saturationVector, payload + at, 6);
+				at += 6;
+			}
+			if (length >= at + 6)
+			{
+				trim.hasHueVector = true;
+				memcpy(trim.hueVector, payload + at, 6);
+			}
+		}
+		return true;
 	}
 
 	// Content intent (intent interpreter item 1, 2026-10-17): L5 / L6 / L11.
@@ -332,7 +380,8 @@ namespace
 		// extension levels are bounded/skipped; they are not display trims.
 		size_t extension = 71;
 		DolbyVisionTunnelFrameMetadata::Trim l8Trims[DolbyVisionTunnelFrameMetadata::kMaxTrims];
-		uint8_t l8Count = 0; // Bug hunt 2026-10-17: L8 after L2 in dm.trims[]; all L8 stored in parsedFidelity.l8Trims (T1.3)
+		uint8_t l8Count = 0; // Bug hunt 2026-10-17: L8 after L2, see below
+		bool l9Seen = false;   // R2-FIX-DVFID: the first L9 block's custom primaries (as the metadata extension's first-block rule)
 		for (unsigned block = 0; block < dm[70]; ++block)
 		{
 			if (length - extension < 5)
@@ -355,36 +404,43 @@ namespace
 					memcpy(raw.bytes, payload, (std::min)(static_cast<size_t>(payloadLength),
 						sizeof(raw.bytes)));
 				}
-				// T1.3: parse L8 into dedicated l8Trims[16] independent of L2's 8 slots in dm.trims[].
+				// Bug hunt 2026-10-17: L2 trims (the ones dv_trims applies)
+				// take the slots first; L8 blocks are held aside and fill only
+				// the slots left after the last block, so a DM carrying many
+				// L8 blocks before its L2 blocks can no longer crowd L2 out.
+				if (!l2First)
+				{
+					// dv_tunnel_fixes off: the slots in block order.
+					if (parsed.trimCount >= DolbyVisionTunnelFrameMetadata::kMaxTrims)
+						parsed.trimOverflow = true;
+					else if (ParseTrim(payload, payloadLength, level,
+						parsed.trims[parsed.trimCount]))
+						++parsed.trimCount;
+				}
+				else if (level == 2)
+				{
+					if (parsed.trimCount >= DolbyVisionTunnelFrameMetadata::kMaxTrims)
+						parsed.trimOverflow = true;
+					else if (ParseTrim(payload, payloadLength, level,
+						parsed.trims[parsed.trimCount]))
+						++parsed.trimCount;
+				}
+				else if (l8Count >= DolbyVisionTunnelFrameMetadata::kMaxTrims)
+					parsed.trimOverflow = true;
+				else if (ParseTrim(payload, payloadLength, level, l8Trims[l8Count]))
+					++l8Count;
+				// R2-FIX-DVFID: every L8 block also goes to the DV-FID sidecar's own store (16 slots, never crowded by L2); read
+				// only with dv_l8_targets on. dm.trims[] above is the base's, unchanged.
 				if (level == 8)
 				{
-					DolbyVisionTunnelFrameMetadata::Trim parsedL8;
-					if (ParseTrim(payload, payloadLength, 8, parsedL8))
+					DolbyVisionTunnelFrameMetadata::Trim sidecarL8;
+					if (ParseTrim(payload, payloadLength, 8, sidecarL8))
 					{
 						if (parsedFidelity.l8TrimCount >= DvFidelity::FrameExtension::kMaxL8Trims)
 							parsedFidelity.l8TrimOverflow = true;
 						else
-							parsedFidelity.l8Trims[parsedFidelity.l8TrimCount++] = parsedL8;
-						if (!l2First)
-						{
-							if (parsed.trimCount >= DolbyVisionTunnelFrameMetadata::kMaxTrims)
-								parsed.trimOverflow = true;
-							else
-								parsed.trims[parsed.trimCount++] = parsedL8;
-						}
-						else if (l8Count >= DolbyVisionTunnelFrameMetadata::kMaxTrims)
-							parsed.trimOverflow = true;
-						else
-							l8Trims[l8Count++] = parsedL8;
+							parsedFidelity.l8Trims[parsedFidelity.l8TrimCount++] = sidecarL8;
 					}
-				}
-				else
-				{
-					if (parsed.trimCount >= DolbyVisionTunnelFrameMetadata::kMaxTrims)
-						parsed.trimOverflow = true;
-					else if (ParseTrim(payload, payloadLength, 2,
-						parsed.trims[parsed.trimCount]))
-						++parsed.trimCount;
 				}
 			}
 			if (level == 1)
@@ -401,21 +457,35 @@ namespace
 				parsed.sceneMaxPq = sceneMax;
 				parsed.sceneAvgPq = sceneAvg;
 			}
-			// Content intent 2026-10-17: L5 / L6 / L11, plus T1.2 L9 (with custom 16B CIE xy) and T1.4 L3 offsets.
+			// Content intent 2026-10-17: L5 / L6 / L11 (the first block of each;
+			// the payload is inside the validated body: payloadLength bytes).
 			if (level == 5 && !parsed.hasActiveArea)
 				ParseActiveArea(dm + extension + 5, payloadLength, parsed);
 			else if (level == 6 && !parsed.hasL6)
 				ParseL6(dm + extension + 5, payloadLength, parsed);
 			else if (level == 11 && !parsed.hasL11)
 				ParseL11(dm + extension + 5, payloadLength, parsed);
-			else if (level == 3)
-				DvSignalLevels::ParseL3(dm + extension + 5, payloadLength, parsedFidelity);
-			else if (level == 9)
-				DvSignalLevels::ParseL9(dm + extension + 5, payloadLength, parsed, &parsedFidelity);
-			else if (level == 254)
-				DvFidelity::ParseL254Block(dm + extension + 5, payloadLength, parsedFidelity);
-			else if (metadataExtension)   // levels this parser does not handle (DolbyVisionMetadataExtension.h)
-				metadataExtension->ParseExtensionBlock(level, dm + extension + 5, payloadLength, parsed);
+			else
+			{
+				// R2-FIX-DVFID H1: L3 / L254 and L9's custom primaries go to the DV-FID sidecar only; the DM itself is the
+				// base's (L9's index still comes from the metadata extension, dv_tunnel_fixes, exactly as before).
+				if (level == 3)
+					DvSignalLevels::ParseL3(dm + extension + 5, payloadLength, parsedFidelity);
+				else if (level == 254)
+					DvFidelity::ParseL254Block(dm + extension + 5, payloadLength, parsedFidelity);
+				else if (level == 9 && !l9Seen)
+				{
+					l9Seen = true;
+					DvFidelity::RawPrimaries custom;
+					if (payloadLength == 17 && DvFidelity::ParseL9CustomPrimaries(dm + extension + 5, payloadLength, custom))
+					{
+						parsedFidelity.hasL9CustomPrimaries = true;
+						parsedFidelity.l9CustomPrimaries = custom;
+					}
+				}
+				if (metadataExtension)   // levels this parser does not handle (DolbyVisionMetadataExtension.h)
+					metadataExtension->ParseExtensionBlock(level, dm + extension + 5, payloadLength, parsed);
+			}
 			extension = end;
 		}
 		for (uint8_t i = 0; i < l8Count; ++i)
@@ -1288,9 +1358,8 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 				if (!rawTrims[slot].present || m_titleTrimLogged[slot])
 					continue;
 				m_titleTrimLogged[slot] = true;
-				const DolbyVisionTunnelFrameMetadata::Trim* trim =
-					(level == 8 && parsed.fidelity.l8TrimCount > 0) ? &parsed.fidelity.l8Trims[0] : nullptr;
-				for (uint8_t t = 0; !trim && t < parsed.metadata.trimCount; ++t)
+				const DolbyVisionTunnelFrameMetadata::Trim* trim = nullptr;
+				for (uint8_t t = 0; t < parsed.metadata.trimCount; ++t)
 				{
 					if (parsed.metadata.trims[t].level == level)
 					{
@@ -1699,6 +1768,7 @@ struct VpvDvTunnelSession::State
 	std::unique_ptr<VpvDolbyVisionTunnelFormatter> formatter;
 	VideoStateComPtr videoState;
 	std::atomic<bool> fixesWanted{ true };
+	std::atomic<bool> fidelityWanted{ false };   // R2-FIX-DVFID L2: any DV-FID switch on (else no sidecar per frame)
 
 	VpvDolbyVisionTunnelFormatter& EnsureFormatterLocked(VideoStateComPtr& state)
 	{
@@ -1748,6 +1818,11 @@ void VpvDvTunnelSession::ApplySettings(bool dvTunnelFixes, std::mutex& formatter
 	}
 }
 
+void VpvDvTunnelSession::ApplyFidelity(bool anySwitchOn)
+{
+	m_state->fidelityWanted.store(anySwitchOn, std::memory_order_release);
+}
+
 void VpvDvTunnelSession::Reset(std::mutex& formatterMutex)
 {
 	std::lock_guard<std::mutex> guard(formatterMutex);
@@ -1783,7 +1858,9 @@ VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
 	out.highAligned = dv.PlanesHighAligned();
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetDolbyVisionTunnelMetadata();
-	out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
+	out.hasDolbyFidelity = m_state->fidelityWanted.load(std::memory_order_acquire);
+	if (out.hasDolbyFidelity)
+		out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
 	return out;
 }
 
@@ -1802,7 +1879,9 @@ VpvDvTunnelSession::FormatOutcome VpvDvTunnelSession::FormatFrame(
 		throw std::runtime_error("frame conversion failed");
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetDolbyVisionTunnelMetadata();
-	out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
+	out.hasDolbyFidelity = m_state->fidelityWanted.load(std::memory_order_acquire);
+	if (out.hasDolbyFidelity)
+		out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
 	return out;
 }
 

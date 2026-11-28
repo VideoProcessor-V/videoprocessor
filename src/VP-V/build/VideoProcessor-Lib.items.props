@@ -129,6 +129,7 @@
     <ClInclude Include="..\VP-V\modules\input\signal\DolbyVisionTunnelHandoff.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\DolbyVisionMetadataExtension.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\DvFidelityMetadata.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\DvFidelitySwitches.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\VpvDolbyVisionTunnelFormatter.h" />
     <ClInclude Include="ShortcutDefaults.h" />
     <ClInclude Include="ShortcutChord.h" />

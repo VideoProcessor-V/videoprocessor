@@ -5,6 +5,7 @@
 // VP-V Dolby Vision fidelity metadata extension (Tier 1: T1.1-T1.5).
 // Pure C++14, zero libplacebo dependency; all non-trivial bodies live in DvFidelity.cpp.
 #include <video_frame_formatter/IVideoFrameFormatter.h>
+#include "DvFidelitySwitches.h"
 
 #include <cstddef>
 #include <cstdint>

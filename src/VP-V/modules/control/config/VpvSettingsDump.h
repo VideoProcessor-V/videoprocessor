@@ -187,6 +187,8 @@ inline void VpvDumpRendererSettings(const RendererSettings& s, std::ostream& o)
 	Put(o, "dvToneMapping", s.dvToneMapping);
 	Put(o, "dvCompareCaptureFolder", s.dvCompareCaptureFolder);
 	Put(o, "dvTunnelFixes", s.dvTunnelFixes);
+	Put(o, "dvFidelity.l1Authority", s.dvFidelity.l1Authority); Put(o, "dvFidelity.l1CieY", s.dvFidelity.l1CieY); Put(o, "dvFidelity.l3SceneMin", s.dvFidelity.l3SceneMin); Put(o, "dvFidelity.l9Primaries", s.dvFidelity.l9Primaries); Put(o, "dvFidelity.sceneRefreshReset", s.dvFidelity.sceneRefreshReset); Put(o, "dvFidelity.l5Bounds", s.dvFidelity.l5Bounds); Put(o, "dvFidelity.msWeight", s.dvFidelity.msWeight);
+	Put(o, "dvFidelity.l8Targets", s.dvFidelity.l8Targets); Put(o, "dvFidelity.l8GamutMatch", s.dvFidelity.l8GamutMatch); Put(o, "dvFidelity.l254Level", s.dvFidelity.l254Level); Put(o, "dvFidelity.ictcpHue", s.dvFidelity.ictcpHue); Put(o, "dvFidelity.toneChroma", s.dvFidelity.toneChroma); Put(o, "dvFidelity.l11Whitepoint", s.dvFidelity.l11Whitepoint); Put(o, "dvFidelity.resyncRelatch", s.dvFidelity.resyncRelatch);
 	Put(o, "dejudderPulldown", s.dejudderPulldown);
 	Put(o, "dejudderPixelTrustLo", s.dejudderPixelTrustLo);
 	Put(o, "dejudderPixelTrustHi", s.dejudderPixelTrustHi);

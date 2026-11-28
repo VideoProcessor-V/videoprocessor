@@ -90,21 +90,23 @@ namespace DmCurve
 		return r;
 	}
 
-	// ---- contrast recovery from the need (and DV L2/L8 ms_weight, T1.5) ------------------------------------------
+	// ---- contrast recovery from the need --------------------------------------------------------------------------
 	constexpr int kMsWeightUnspecified = -1, kMsWeightNeutral = 2048, kMsWeightMax = 4095;
 	inline bool ValidMsWeight(int msWeight) { return msWeight >= 0 && msWeight <= kMsWeightMax; }
 	struct Recovery
 	{
-		double value = 0.0; bool needed = true; std::string status;
+		double value = 0.0; bool needed = true; std::string status;   // libplacebo's value; the need says it helps; "" or the classical-quality wording
 	};
-	// `configured` is the profile's contrast_recovery; valid DV ms_weight (0..4095, 2048 = 1.0x) scales proportionally (T1.5).
+	// `configured` = the profile's contrast_recovery; the need comes only from the view (R2-FIX-DVFID H5: authoritative).
+	// A valid ms_weight (dv_ms_weight on only) may then only LOWER the value (DvFidelity::ScaleContrastRecovery), never raise it.
 	inline Recovery RecoveryFromNeed(const SourceIdentity::QualityView& view, double configured, int msWeight = kMsWeightUnspecified)
 	{
 		Recovery r;
-		if (DvFidelity::ScaleContrastRecovery(msWeight, configured, r.needed, r.value)) return r;
 		r.status = SourceIdentity::ConsumerStatus(view, SourceIdentity::QualityConsumer::ContrastRecovery);
 		r.needed = SourceIdentity::ContrastRecoveryActive(view);
 		r.value = r.needed ? configured : 0.0;
+		bool scaledNeeded = true; double scaled = r.value;
+		if (r.needed && ValidMsWeight(msWeight) && DvFidelity::ScaleContrastRecovery(msWeight, r.value, scaledNeeded, scaled)) r.value = scaled;
 		return r;
 	}
 }

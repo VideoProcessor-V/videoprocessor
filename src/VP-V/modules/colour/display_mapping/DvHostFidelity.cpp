@@ -2,13 +2,28 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Libplacebo-facing VP-V Dolby Vision fidelity helpers (Tier 1: T1.1, T1.2, T1.4; Tier 2: T2.3, T2.4).
+//
+// R2-FIX-DVFID (opus audit 2026-11-28; the header is kept to declarations because it is compiled into Bill's renderer TU):
+//   FrameInputs: dm / ext = the picture's DM and DV-FID sidecar (null on the Original pathway / dv_display_mapping
+//     original); switches = the DV metadata switches (DvFidelitySwitches.h, all off by default); dolbyStyleWanted =
+//     dv_tone_mapping dolby_style wanted (T1.4 min_luma); isFreshFrame = not a cadence repeat; temporalActive = Bill's
+//     TemporalRenderer mixes / deinterlaces (its history captured the metadata before this point: M3 holds every switch);
+//     processingRenderer = the renderer whose cache a scene reset flushes.
+//   FrameState: authoritativeDvL1 = L1 replaced peak detection this frame (dv_l1_authority); lastFrameSceneRefresh =
+//     a (rate-guarded) scene reset ran this frame; haveLastReset / lastReset / resets / resetsSuppressed = the M2 rate
+//     guard and its counters (shown); heldByTemporal = M3 hold (Fallbacks engaged "DV metadata switches"); l9Applied /
+//     l9Index / l9Unusable = the L9 primaries written or refused (shown); l5Used = L5 seeded the measurement (cold start).
+//   ColorMapSwitchState::filmStrengthZeroWithRecovery = H5 (beta): a configured film_strength 0 is kept although
+//     contrast_recovery > 0, so recovery has no effect (shown).
 #pragma warning(push)
 #pragma warning(disable: 4244)
 #include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
 #pragma warning(pop)
 #include <VP-V/core/Ramp.h>
+#include <VP-V/modules/colour/display_mapping/DvTrimSelection.h>
 #include <algorithm>
 #include <cmath>
+#include <string>
 
 namespace DvHostFidelity
 {
@@ -24,33 +39,61 @@ namespace DvHostFidelity
 		}
 	}
 
-	void PrepareDvFidelityFrame(FrameState& st, pl_frame& renderImage, const DolbyVisionTunnelFrameMetadata* dm,
-		const DvFidelity::FrameExtension* ext, bool dolbyStyleWanted, bool isFreshFrame,
-		uint64_t sourceSequence, pl_renderer processingRenderer)
+	void PrepareDvFidelityFrame(FrameState& st, pl_frame& renderImage, const FrameInputs& in)
 	{
 		st.authoritativeDvL1 = false;
 		st.lastFrameSceneRefresh = false;
-		if (renderImage.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION || !dm || !dm->valid)
+		st.heldByTemporal = false;
+		st.l9Applied = nullptr;
+		st.l9Unusable = -1;
+		st.l9Index = -1;
+		const DvFidelity::Switches& sw = in.switches;
+		const DolbyVisionTunnelFrameMetadata* dm = in.dm;
+		const DvFidelity::FrameExtension* ext = in.ext;
+		const bool sceneMin = sw.l3SceneMin && in.dolbyStyleWanted;
+		// R2-FIX-DVFID H1: with every switch off nothing here touches the picture (the base's renderImage).
+		const bool anyWrite = sw.l1Authority || sw.l9Primaries || sw.sceneRefreshReset || sceneMin;
+		if (!anyWrite || renderImage.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION || !dm || !dm->valid)
 		{
 			st.hasSceneRefreshSequence = false;
 			return;
 		}
-		// T1.2: wire L9 mastering display primaries (index or custom 16B CIE xy) into hdr.prim.
-		DvFidelity::RawPrimaries l9Prim;
-		if (DvFidelity::ResolveL9(*dm, ext, l9Prim))
+		// R2-FIX-DVFID M3 (Gemini T1 M1): Bill's TemporalRenderer captures image.color.hdr into its history before this
+		// point, so with smooth motion / deinterlace nothing written here reaches the rendered frames. Rather than the
+		// mixed state (peak detection removed, L1/L9 never applied), every metadata switch holds off and the host lists it.
+		if (in.temporalActive)
 		{
-			pl_raw_primaries p = {};
-			p.red.x = static_cast<float>(l9Prim.rx); p.red.y = static_cast<float>(l9Prim.ry);
-			p.green.x = static_cast<float>(l9Prim.gx); p.green.y = static_cast<float>(l9Prim.gy);
-			p.blue.x = static_cast<float>(l9Prim.bx); p.blue.y = static_cast<float>(l9Prim.by);
-			p.white.x = static_cast<float>(l9Prim.wx); p.white.y = static_cast<float>(l9Prim.wy);
-			if (pl_primaries_valid(&p))
-				renderImage.color.hdr.prim = p;
+			st.heldByTemporal = true;
+			st.hasSceneRefreshSequence = false;
+			return;
 		}
-		// T1.1 + T1.4: apply L1_eff = clamp(L1 + L3, 0, 4095) and sync scene_avg + scene_max[0..2]
-		// so live peak_detect cannot overwrite L1 avg or ratchet tone.input_max above L1 max.
-		const DvFidelity::EffectiveL1 eff = DvFidelity::ComputeEffectiveL1(*dm, ext);
-		if (eff.valid)
+		// T1.2 (dv_l9_primaries): wire L9 mastering display primaries (index or custom 16B CIE xy) into hdr.prim.
+		if (sw.l9Primaries && dm->hasL9)
+		{
+			st.l9Index = dm->l9SourcePrimaryIndex;
+			DvFidelity::RawPrimaries l9Prim;
+			bool applied = false;
+			if (DvFidelity::ResolveL9(*dm, ext, l9Prim) && DvFidelity::ValidPrimaries(l9Prim))
+			{
+				pl_raw_primaries p = {};
+				p.red.x = static_cast<float>(l9Prim.rx); p.red.y = static_cast<float>(l9Prim.ry);
+				p.green.x = static_cast<float>(l9Prim.gx); p.green.y = static_cast<float>(l9Prim.gy);
+				p.blue.x = static_cast<float>(l9Prim.bx); p.blue.y = static_cast<float>(l9Prim.by);
+				p.white.x = static_cast<float>(l9Prim.wx); p.white.y = static_cast<float>(l9Prim.wy);
+				if (pl_primaries_valid(&p))
+				{
+					renderImage.color.hdr.prim = p;
+					st.l9Applied = (ext && ext->hasL9CustomPrimaries) ? "custom" : "index";
+					applied = true;
+				}
+			}
+			if (!applied)
+				st.l9Unusable = dm->l9SourcePrimaryIndex;   // unknown index or imaginary primaries: hdr.prim untouched, shown
+		}
+		// T1.1 (dv_l1_authority) + T1.4 (dv_l3_scene_min): L1_eff = clamp(L1 [+ L3], 0, 4095); scene_avg + scene_max[0..2]
+		// follow it so live peak detection cannot overwrite L1 avg or ratchet tone.input_max above L1 max.
+		const DvFidelity::EffectiveL1 eff = DvFidelity::ComputeEffectiveL1(*dm, sw.l3SceneMin ? ext : nullptr);
+		if (sw.l1Authority && eff.valid)
 		{
 			st.authoritativeDvL1 = true;
 			renderImage.color.hdr.max_pq_y = static_cast<float>(eff.maxPq) / 4095.0f;
@@ -62,24 +105,56 @@ namespace DvHostFidelity
 			renderImage.color.hdr.scene_max[0] = maxNits;
 			renderImage.color.hdr.scene_max[1] = maxNits;
 			renderImage.color.hdr.scene_max[2] = maxNits;
-			if (dolbyStyleWanted)
-			{
-				// T1.4: bounded per-scene min_pq into min_luma (capped at ITU-R BT.2035 0.05 nits floor).
-				const double boundedMinPq = DvFidelity::ComputeBoundedSceneMinPq(*dm, ext);
-				const float minNits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, static_cast<float>(boundedMinPq));
-				renderImage.color.hdr.min_luma = minNits > PL_COLOR_HDR_BLACK ? minNits : PL_COLOR_HDR_BLACK;
-			}
 		}
-		// T1.1: authoritative dm[1] scene_refresh_flag == 1 resets libplacebo's detected peak on fresh shots.
-		if (!dm->reusedPreviousDm && ext && ext->sceneRefreshFlag && isFreshFrame &&
-			(!st.hasSceneRefreshSequence || sourceSequence != st.lastSceneRefreshSequence))
+		if (sceneMin && eff.valid)
+		{
+			// T1.4: bounded per-scene min_pq into min_luma (capped at the ITU-R BT.2035 0.05-nit floor).
+			const double boundedMinPq = DvFidelity::ComputeBoundedSceneMinPq(*dm, ext);
+			const float minNits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, static_cast<float>(boundedMinPq));
+			renderImage.color.hdr.min_luma = minNits > PL_COLOR_HDR_BLACK ? minNits : PL_COLOR_HDR_BLACK;
+		}
+		// T1.1 (dv_scene_refresh_reset): an authoritative dm[1] scene_refresh_flag == 1 on a fresh picture resets
+		// libplacebo's detected peak. R2-FIX-DVFID M2: (a) the flush runs only while peak detection is still in force
+		// (with dv_l1_authority the peak state is unused: a flush would be pure cost); (b) at most once per
+		// kSceneResetMinSeconds, the suppressed ones counted on the DV line (also the CAM16 cut); (c) no TemporalRenderer
+		// history can borrow the flushed cache here (temporal active returned above), so the MotionHostHelpers
+		// flush + Clear pairing has no history to clear.
+		if (sw.sceneRefreshReset && !dm->reusedPreviousDm && ext && ext->sceneRefreshFlag && in.isFreshFrame &&
+			(!st.hasSceneRefreshSequence || in.sourceSequence != st.lastSceneRefreshSequence))
 		{
 			st.hasSceneRefreshSequence = true;
-			st.lastSceneRefreshSequence = sourceSequence;
-			st.lastFrameSceneRefresh = true;
-			if (processingRenderer)
-				pl_renderer_flush_cache(processingRenderer);
+			st.lastSceneRefreshSequence = in.sourceSequence;
+			const auto now = std::chrono::steady_clock::now();
+			if (st.haveLastReset && std::chrono::duration<double>(now - st.lastReset).count() < kSceneResetMinSeconds)
+				++st.resetsSuppressed;
+			else
+			{
+				st.haveLastReset = true;
+				st.lastReset = now;
+				++st.resets;
+				st.lastFrameSceneRefresh = true;
+				if (!st.authoritativeDvL1 && in.processingRenderer)
+					pl_renderer_flush_cache(in.processingRenderer);
+			}
 		}
+	}
+
+	// R2-FIX-DVFID H1: the base's L8 per-hue lookup (DvDolbyStyle::ApplyPixelIctcp before T2.2, moved out of the header
+	// unchanged): the RGB hexagon of the linear chroma, as the L2 path. The default (dv_trims_ictcp_hue off).
+	void RgbHexagonHueEval(const double pos[3], double kr, double kg, double kb, const double sat[6], const double hueDeg[6],
+		bool evalSat, bool evalHue, double& outSat, double& outDeltaRad)
+	{
+		outSat = 1.0;
+		outDeltaRad = 0.0;
+		const double Y = kr * pos[0] + kg * pos[1] + kb * pos[2];
+		double C[3] = { pos[0] - Y, pos[1] - Y, pos[2] - Y }, hx = 0.0, hy = 0.0, degrees = 0.0;
+		double turn = 0.0;
+		if ((evalSat || evalHue) && DvTrimSelection::HueOf(C, hx, hy, degrees))
+		{
+			if (evalSat) outSat = DvTrimSelection::HueInterp(sat, degrees);
+			if (evalHue) turn = DvTrimSelection::HueInterp(hueDeg, degrees);
+		}
+		outDeltaRad = turn * DvTrimSelection::kPi / 180.0;
 	}
 
 	void ApplyColorMapSwitch(ColorMapSwitchState& st, pl_color_map_params& params,
@@ -110,9 +185,10 @@ namespace DvHostFidelity
 			// per-cone tm_o branch blended by film_strength; zeroing film_strength while contrast_recovery > 0
 			// discards T1.5 ms_weight detail recovery while running 2 dead feature-map FBO passes. Zero
 			// film_strength only when contrast_recovery <= 0; otherwise preserve configured (or default) strength.
-			params.film_strength = params.contrast_recovery > 0.0f
-				? (st.configuredFilmStrength > 0.0f ? st.configuredFilmStrength : pl_color_map_default_params.film_strength)
-				: 0.0f;
+			// R2-FIX-DVFID H5 (beta): a configured film_strength is kept as configured, 0 included (never raised to
+			// libplacebo's default); a 0 with contrast_recovery > 0 means recovery cannot act, which the DV line says.
+			params.film_strength = params.contrast_recovery > 0.0f ? st.configuredFilmStrength : 0.0f;
+			st.filmStrengthZeroWithRecovery = params.contrast_recovery > 0.0f && !(st.configuredFilmStrength > 0.0f);
 			st.appliedDynamicTarget = params.dynamic_target;
 			st.appliedFilmStrength = params.film_strength;
 			st.dolbyOverridden = true;
@@ -122,6 +198,8 @@ namespace DvHostFidelity
 			params.dynamic_target = st.configuredDynamicTarget;
 			params.film_strength = st.configuredFilmStrength;
 			st.dolbyOverridden = false;
+
+			st.filmStrengthZeroWithRecovery = false;
 		}
 #else
 		(void)wantDolbyStyle;
@@ -132,6 +210,7 @@ namespace DvHostFidelity
 	{
 		st.metaOverridden = false;
 		st.dolbyOverridden = false;
+		st.filmStrengthZeroWithRecovery = false;
 	}
 
 	// T2.1: pass the active ST 2094-10 rational curve parameters to shaders/DV trims.glsl so
@@ -236,8 +315,42 @@ namespace DvHostFidelity
 		st.lastFrameSceneRefresh = false;
 		st.hasSceneRefreshSequence = false;
 		st.lastSceneRefreshSequence = 0;
+		st.haveLastReset = false;
 		ResetColorMapSwitch(sw);
 		if (processingRenderer)
 			pl_renderer_flush_cache(processingRenderer);
+	}
+
+	std::string StatusText(const DvFidelity::Switches& sw, const FrameState& st, const ColorMapSwitchState& cm)
+	{
+		if (!sw.Any())
+			return std::string();
+		std::string t = "DV metadata (under test):";
+		const DvFidelity::SwitchKey* keys = DvFidelity::SwitchKeys();
+		bool first = true;
+		for (size_t i = 0; i < DvFidelity::kSwitchCount; ++i)
+		{
+			if (!(sw.*(keys[i].member)))
+				continue;
+			t += first ? " " : ", ";
+			first = false;
+			t += keys[i].key;
+		}
+		if (st.heldByTemporal)
+			t += "; held off: the temporal renderer (smooth motion / deinterlace) keeps the source metadata";
+		if (sw.l1Authority && st.authoritativeDvL1)
+			t += "; L1 replaces peak detection";
+		if (sw.l9Primaries && st.l9Applied)
+			t += std::string("; L9 primaries ") + st.l9Applied + (st.l9Index >= 0 ? " (index " + std::to_string(st.l9Index) + ")" : std::string());
+		if (sw.l9Primaries && st.l9Unusable >= 0)
+			t += "; L9 index " + std::to_string(st.l9Unusable) + " not usable (picture primaries kept)";
+		if (sw.sceneRefreshReset)
+			t += "; scene resets " + std::to_string(st.resets) +
+				(st.resetsSuppressed ? " (" + std::to_string(st.resetsSuppressed) + " suppressed by the rate guard)" : std::string());
+		if (sw.l5Bounds && st.l5Used)
+			t += "; L5 active area seeds the measurement (cold start)";
+		if (cm.filmStrengthZeroWithRecovery)
+			t += "; film_strength 0: contrast recovery has no effect";
+		return t;
 	}
 }

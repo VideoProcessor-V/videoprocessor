@@ -392,6 +392,21 @@ namespace VpvRendererSettings
 			std::make_pair("dv_tunnel_gpu_unpack", &settings.dvTunnelGpuUnpack),
 			std::make_pair("dv_trims", &settings.dvTrims),
 			std::make_pair("dv_tunnel_fixes", &settings.dvTunnelFixes),
+			// R2-FIX-DVFID H1: the DV metadata fidelity switches (DvFidelitySwitches.h), each its own key, default off.
+			std::make_pair("dv_l1_authority", &settings.dvFidelity.l1Authority),
+			std::make_pair("dv_l1_cie_y", &settings.dvFidelity.l1CieY),
+			std::make_pair("dv_l3_scene_min", &settings.dvFidelity.l3SceneMin),
+			std::make_pair("dv_l9_primaries", &settings.dvFidelity.l9Primaries),
+			std::make_pair("dv_scene_refresh_reset", &settings.dvFidelity.sceneRefreshReset),
+			std::make_pair("dv_l5_bounds", &settings.dvFidelity.l5Bounds),
+			std::make_pair("dv_ms_weight", &settings.dvFidelity.msWeight),
+			std::make_pair("dv_l8_targets", &settings.dvFidelity.l8Targets),
+			std::make_pair("dv_l8_gamut_match", &settings.dvFidelity.l8GamutMatch),
+			std::make_pair("dv_l254_trim_level", &settings.dvFidelity.l254Level),
+			std::make_pair("dv_trims_ictcp_hue", &settings.dvFidelity.ictcpHue),
+			std::make_pair("dv_trims_tone_chroma", &settings.dvFidelity.toneChroma),
+			std::make_pair("dv_l11_whitepoint", &settings.dvFidelity.l11Whitepoint),
+			std::make_pair("dv_resync_relatch", &settings.dvFidelity.resyncRelatch),
 			// Stage 12 §2c / S8-1 / Q2-B3: the residual held along the vectors (on = when they exist).
 			// Legacy cnn_residual_stabilise is read before sharp_residual_stabilise so sharp_residual_stabilise takes precedence when both exist.
 			std::make_pair("cnn_residual_stabilise", &settings.adaptive.cnnResidualStabilise),
@@ -1150,6 +1165,20 @@ namespace VpvRendererSettings
 		settings.dvTunnelFixes = false;                    // key=dv_tunnel_fixes
 		settings.dvCompareCaptureFolder.clear();           // key=dv_compare_capture_folder
 		settings.dvTrims = false;                          // key=dv_trims
+		settings.dvFidelity.l1Authority = false;           // key=dv_l1_authority
+		settings.dvFidelity.l1CieY = false;                // key=dv_l1_cie_y
+		settings.dvFidelity.l3SceneMin = false;            // key=dv_l3_scene_min
+		settings.dvFidelity.l9Primaries = false;           // key=dv_l9_primaries
+		settings.dvFidelity.sceneRefreshReset = false;     // key=dv_scene_refresh_reset
+		settings.dvFidelity.l5Bounds = false;              // key=dv_l5_bounds
+		settings.dvFidelity.msWeight = false;              // key=dv_ms_weight
+		settings.dvFidelity.l8Targets = false;             // key=dv_l8_targets
+		settings.dvFidelity.l8GamutMatch = false;          // key=dv_l8_gamut_match
+		settings.dvFidelity.l254Level = false;             // key=dv_l254_trim_level
+		settings.dvFidelity.ictcpHue = false;              // key=dv_trims_ictcp_hue
+		settings.dvFidelity.toneChroma = false;            // key=dv_trims_tone_chroma
+		settings.dvFidelity.l11Whitepoint = false;         // key=dv_l11_whitepoint
+		settings.dvFidelity.resyncRelatch = false;         // key=dv_resync_relatch
 		settings.dvToneMapping = "libplacebo";             // key=dv_tone_mapping
 		settings.dvDisplayMapping = "original";            // key=dv_display_mapping
 		settings.dvPostDecodeDeband = "off";               // key=dv_post_decode_deband
@@ -1287,6 +1316,20 @@ namespace VpvRendererSettings
 			<< settings.dvTunnelGpuUnpack << '|'
 			<< settings.dvTrims << '|'
 			<< settings.dvTunnelFixes << '|'
+			<< settings.dvFidelity.l1Authority << '|'
+			<< settings.dvFidelity.l1CieY << '|'
+			<< settings.dvFidelity.l3SceneMin << '|'
+			<< settings.dvFidelity.l9Primaries << '|'
+			<< settings.dvFidelity.sceneRefreshReset << '|'
+			<< settings.dvFidelity.l5Bounds << '|'
+			<< settings.dvFidelity.msWeight << '|'
+			<< settings.dvFidelity.l8Targets << '|'
+			<< settings.dvFidelity.l8GamutMatch << '|'
+			<< settings.dvFidelity.l254Level << '|'
+			<< settings.dvFidelity.ictcpHue << '|'
+			<< settings.dvFidelity.toneChroma << '|'
+			<< settings.dvFidelity.l11Whitepoint << '|'
+			<< settings.dvFidelity.resyncRelatch << '|'
 			<< settings.dejudderHoldFeatherPx << '|'
 			<< settings.dejudderHoldHysteresis << '|'
 			<< settings.dejudderBlockTaper << '|'
@@ -1786,6 +1829,20 @@ namespace VpvRendererSettings
 		changed(current.dvPostDecodeDeband != next.dvPostDecodeDeband, "dv_post_decode_deband");
 		changed(current.dvCompareCaptureFolder != next.dvCompareCaptureFolder, "dv_compare_capture_folder");
 		changed(current.dvTunnelFixes != next.dvTunnelFixes, "dv_tunnel_fixes");
+		changed(current.dvFidelity.l1Authority != next.dvFidelity.l1Authority, "dv_l1_authority");
+		changed(current.dvFidelity.l1CieY != next.dvFidelity.l1CieY, "dv_l1_cie_y");
+		changed(current.dvFidelity.l3SceneMin != next.dvFidelity.l3SceneMin, "dv_l3_scene_min");
+		changed(current.dvFidelity.l9Primaries != next.dvFidelity.l9Primaries, "dv_l9_primaries");
+		changed(current.dvFidelity.sceneRefreshReset != next.dvFidelity.sceneRefreshReset, "dv_scene_refresh_reset");
+		changed(current.dvFidelity.l5Bounds != next.dvFidelity.l5Bounds, "dv_l5_bounds");
+		changed(current.dvFidelity.msWeight != next.dvFidelity.msWeight, "dv_ms_weight");
+		changed(current.dvFidelity.l8Targets != next.dvFidelity.l8Targets, "dv_l8_targets");
+		changed(current.dvFidelity.l8GamutMatch != next.dvFidelity.l8GamutMatch, "dv_l8_gamut_match");
+		changed(current.dvFidelity.l254Level != next.dvFidelity.l254Level, "dv_l254_trim_level");
+		changed(current.dvFidelity.ictcpHue != next.dvFidelity.ictcpHue, "dv_trims_ictcp_hue");
+		changed(current.dvFidelity.toneChroma != next.dvFidelity.toneChroma, "dv_trims_tone_chroma");
+		changed(current.dvFidelity.l11Whitepoint != next.dvFidelity.l11Whitepoint, "dv_l11_whitepoint");
+		changed(current.dvFidelity.resyncRelatch != next.dvFidelity.resyncRelatch, "dv_resync_relatch");
 		changed(current.dejudderHoldFeatherPx != next.dejudderHoldFeatherPx ||
 			current.dejudderHoldHysteresis != next.dejudderHoldHysteresis ||
 			current.dejudderBlockTaper != next.dejudderBlockTaper || current.dejudderTaperSad != next.dejudderTaperSad,
@@ -1936,6 +1993,20 @@ namespace VpvRendererSettings
 		<< "dv_post_decode_deband=" << s.dvPostDecodeDeband << "\n"
 		<< "dv_compare_capture_folder=" << s.dvCompareCaptureFolder << "\n"
 		<< "dv_tunnel_fixes=" << (s.dvTunnelFixes ? "on" : "off") << "\n"
+		<< "dv_l1_authority=" << (s.dvFidelity.l1Authority ? "on" : "off") << "\n"
+		<< "dv_l1_cie_y=" << (s.dvFidelity.l1CieY ? "on" : "off") << "\n"
+		<< "dv_l3_scene_min=" << (s.dvFidelity.l3SceneMin ? "on" : "off") << "\n"
+		<< "dv_l9_primaries=" << (s.dvFidelity.l9Primaries ? "on" : "off") << "\n"
+		<< "dv_scene_refresh_reset=" << (s.dvFidelity.sceneRefreshReset ? "on" : "off") << "\n"
+		<< "dv_l5_bounds=" << (s.dvFidelity.l5Bounds ? "on" : "off") << "\n"
+		<< "dv_ms_weight=" << (s.dvFidelity.msWeight ? "on" : "off") << "\n"
+		<< "dv_l8_targets=" << (s.dvFidelity.l8Targets ? "on" : "off") << "\n"
+		<< "dv_l8_gamut_match=" << (s.dvFidelity.l8GamutMatch ? "on" : "off") << "\n"
+		<< "dv_l254_trim_level=" << (s.dvFidelity.l254Level ? "on" : "off") << "\n"
+		<< "dv_trims_ictcp_hue=" << (s.dvFidelity.ictcpHue ? "on" : "off") << "\n"
+		<< "dv_trims_tone_chroma=" << (s.dvFidelity.toneChroma ? "on" : "off") << "\n"
+		<< "dv_l11_whitepoint=" << (s.dvFidelity.l11Whitepoint ? "on" : "off") << "\n"
+		<< "dv_resync_relatch=" << (s.dvFidelity.resyncRelatch ? "on" : "off") << "\n"
 		<< "hdr_inference=" << s.hdrInference << "\n"
 		<< "occlusion_mask=" << s.occlusionMask << "\n"
 		<< "dither_vectors_own=" << s.ditherVectorsOwn << "\n"

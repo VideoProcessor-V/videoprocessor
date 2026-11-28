@@ -193,11 +193,21 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     const char* const dvContainer = state.videoFrameEncoding == VideoFrameEncoding::R12B ? "R12B" :
         state.videoFrameEncoding == VideoFrameEncoding::R12L ? "R12L" : "";
     const bool dvVpMapping = h.dvStage.SyncContainer(state.dolbyVisionTunnel, dvContainer, h.activeSettings.dvDisplayMapping);
-    h.dvStage.SyncProjectionEpoch(h.pictureProcessingEpoch); if (!h.pipelineSlots.OriginalPathway()) { const VpDvResync::Reader::Pending dvPending = Vpv::Resync::ResyncExtension::TakeDvPending(&h); if (dvPending.relatch) { const bool fullRelatch = (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0; if (fullRelatch) h.dvUnpack.Tunnel().Reset(h.formatterMutex); h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr); } }
-    const DvFidelity::FrameExtension* dvFidelity = (!h.pipelineSlots.OriginalPathway() && dvVpMapping && convertedPayload) ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension) : nullptr;
-    h.dvStage.PrepareDvFidelityFrame(renderImage, (!h.pipelineSlots.OriginalPathway() && dvVpMapping && convertedPayload) ? &convertedPayload->dolby : nullptr, dvFidelity, dvNeedsView && !target.lut, !cadenceRepeat, sourceSequence, h.temporalRenderer.ProcessingRenderer(h.renderer));
+    h.dvStage.SyncProjectionEpoch(h.pictureProcessingEpoch);
+    // R2-FIX-DVFID H1: the DV metadata switches (DvFidelitySwitches.h), each off until the owner judges it; all off on Original / dv_display_mapping original.
+    const DvFidelity::Switches dvSwitches = (!h.pipelineSlots.OriginalPathway() && dvVpMapping) ? h.activeSettings.dvFidelity : DvFidelity::Switches();
+    Vpv::Resync::ResyncExtension::SetDvRelatchWired(&h, dvSwitches.resyncRelatch);   // L4: the DV relatch on a resync FULL only with dv_resync_relatch
+    if (dvSwitches.resyncRelatch) { const VpDvResync::Reader::Pending dvPending = Vpv::Resync::ResyncExtension::TakeDvPending(&h); const bool fullRelatch = dvPending.relatch && (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0; if (fullRelatch) h.dvUnpack.Tunnel().Reset(h.formatterMutex); if (dvPending.relatch) h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr); }
+    const DvFidelity::FrameExtension* dvFidelity = (dvSwitches.Any() && convertedPayload) ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension) : nullptr;
+    h.dvStage.PrepareDvFidelityFrame(renderImage, { (dvSwitches.Any() && convertedPayload) ? &convertedPayload->dolby : nullptr, dvFidelity, dvSwitches, dvNeedsView && !target.lut, !cadenceRepeat, h.temporalRenderer.Active(), sourceSequence, h.temporalRenderer.ProcessingRenderer(h.renderer) });   // M3: temporal = held
     colourFrame.dv.swap(h.dvStage.TrimsParameterBuffer());   // GEM-016: last frame's list capacity (PrepareToneAndTrims clears it)
-    h.dvStage.PrepareToneAndTrims({ dvVpMapping ? h.activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && h.activeSettings.dvTrims, h.activeSettings.toneMapping, h.activeSettings.dvCompareCaptureFolder, dvVpMapping && h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target, convertedPayload ? &convertedPayload->dolby : nullptr, h.LedDisplayGamma(target.color.transfer), state, convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(), h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims), dvNeedsView ? &dvQualityView : nullptr, dvFidelity }, h.colorMapParams, hookTemplates, colourFrame.dvTrims, colourFrame.dv);   // VPV-HOOK
+    h.dvStage.PrepareToneAndTrims({ dvVpMapping ? h.activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && h.activeSettings.dvTrims, h.activeSettings.toneMapping,
+        h.activeSettings.dvCompareCaptureFolder, h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target,
+        convertedPayload ? &convertedPayload->dolby : nullptr, h.LedDisplayGamma(target.color.transfer), state,
+        convertedPayload ? Vpv::Capture::RawFrameOf(*convertedPayload) : nullptr, videoFrame.GetCounter(),
+        h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims),
+        dvNeedsView ? &dvQualityView : nullptr, dvFidelity },   // VPV-HOOK (switches: latched by PrepareDvFidelityFrame)
+        h.colorMapParams, hookTemplates, colourFrame.dvTrims, colourFrame.dv);
     // CF-1 CAM-3 (colour.appearance, refs/125): the CAM16 room and screen adaptation. Off by default; off on the Original pathway.
     // The decision, hook and status live in DvHostStage (VP-V); this is the one call site. The room is the room_light product
     // (the LED intent's one sensor filter); the picture's L11 reference-mode flag and the trim that ran come from the DV metadata.
@@ -229,7 +239,8 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
             appearance.honourL11 = h.activeSettings.appearanceHonourL11;
             appearance.calibrationLutBefore = target.lut != nullptr;   // FIX1 MUST 2 (null when VP's stage took the LUT)
             const DolbyVisionTunnelFrameMetadata* dolbyMetadata = convertedPayload ? &convertedPayload->dolby : nullptr;
-            appearance.l11ReferenceMode = dolbyMetadata && dolbyMetadata->valid && dolbyMetadata->hasL11 && dolbyMetadata->l11ReferenceMode; appearance.l11Whitepoint = (dolbyMetadata && dolbyMetadata->valid && dolbyMetadata->hasL11) ? dolbyMetadata->l11Whitepoint : 0;
+            appearance.l11ReferenceMode = dolbyMetadata && dolbyMetadata->valid && dolbyMetadata->hasL11 && dolbyMetadata->l11ReferenceMode;   // M5: whitepoint only with dv_l11_whitepoint
+            appearance.l11Whitepoint = (dvSwitches.l11Whitepoint && dolbyMetadata && dolbyMetadata->valid && dolbyMetadata->hasL11) ? dolbyMetadata->l11Whitepoint : 0;
             pl_color_space display = target.color;
             pl_color_space_infer(&display);
             // FIX1 SHOULD 1 (refs/125 s2): keyed by the SOURCE content: SDR content refers to 100 nits; HDR10, DV without a
@@ -245,7 +256,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         }
         const AppearanceStage::Decision& decision = h.dvStage.PrepareAppearance(appearance, hookTemplates,
             h.vpv.motion.intent.intentInterpreter ? h.vpv.motion.intent.intentInterpreter->DisplayedCuts() : 0, h.d3d11 ? h.d3d11->gpu : nullptr,
-            !h.pipelineSlots.OriginalPathway() && dvVpMapping && h.dvStage.LastFrameSceneRefresh());
+            dvSwitches.sceneRefreshReset && h.dvStage.LastFrameSceneRefresh());   // R2-FIX-DVFID: rate-guarded (M2)
         colourFrame.appearance = decision.active;
         colourFrame.appearanceParams = decision.parameters;
         colourFrame.appearanceChain = &h.dvStage.AppearanceHook(); colourFrame.appearanceLut = &h.dvStage.AppearanceLut();
@@ -279,7 +290,8 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         led.renderAheadActive = h.RenderAheadActive() && h.renderAheadSchedule.Active();
         led.renderAheadNextVsyncSeconds = led.renderAheadActive ? h.renderAheadSchedule.NextVsync() : 0.0;
         led.sourceSequence = sourceSequence;
-        led.trustedPicture = &hdrTrustedPicture; led.dvMetadata = DvHostFidelity::EffectiveDvMetadataForStage(h.pipelineSlots.OriginalPathway(), dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr);
+        led.trustedPicture = &hdrTrustedPicture;   // R2-FIX-DVFID M1: L5 (dv_l5_bounds) seeds the APL rectangle until trusted bounds settle
+        led.dvMetadata = DvHostFidelity::EffectiveDvMetadataForStage(h.pipelineSlots.OriginalPathway() || !dvSwitches.l5Bounds, dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr);
         led.subtitle = &h.subtitleBoxResult;
         led.sourceWidth = width;
         led.sourceHeight = height;
@@ -572,8 +584,10 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         h.outputEncodingRepairLogged = true;
     }
     frameParams = h.renderParams;
-    if (!h.pipelineSlots.OriginalPathway() && dvVpMapping && h.dvStage.HasAuthoritativeDvL1()) frameParams.peak_detect_params = nullptr;
-    else if (const DolbyVisionTunnelFrameMetadata* l5Dm = DvHostFidelity::EffectiveDvMetadataForStage(h.pipelineSlots.OriginalPathway(), dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr)) h.dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, l5Dm, width, height, frameParams, &renderImage.crop);
+    // R2-FIX-DVFID H1: dv_l1_authority removes peak detection while L1 drives the curve; dv_l5_bounds seeds its crop from L5 at cold start.
+    if (dvSwitches.l1Authority && h.dvStage.HasAuthoritativeDvL1()) frameParams.peak_detect_params = nullptr;
+    else if (const DolbyVisionTunnelFrameMetadata* l5Dm = DvHostFidelity::EffectiveDvMetadataForStage(h.pipelineSlots.OriginalPathway() || !dvSwitches.l5Bounds, dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr)) h.dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, l5Dm, width, height, frameParams, &renderImage.crop);
+    h.dvStage.NoteL5Used(dvSwitches.l5Bounds && !hdrTrustedPicture.available && convertedPayload && convertedPayload->dolby.valid && convertedPayload->dolby.hasActiveArea);
     // CF1-FIN SHOULD B: saturation is replaced only while appearance is ACTIVE this frame. PostLoad forced the step off for a
     // configured appearance; a frame where the pass is not active (a calibration LUT before it) gets the user's saturation
     // back, and the Fallbacks row follows the frame. Never on the Original pathway (saturationReplaced is false there).

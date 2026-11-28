@@ -229,6 +229,7 @@ public:
 		LONG byteCount = 0;
 		VideoFrameFormatterOutputContract contract;
 		DolbyVisionTunnelFrameMetadata dolby;
+		bool hasDolbyFidelity = false;   // R2-FIX-DVFID L2: filled only while a DV-FID switch is on
 		DvFidelity::FrameExtension dolbyFidelity;
 	};
 
@@ -236,10 +237,12 @@ public:
 	{
 		VideoFrameFormatterOutputContract contract;
 		DolbyVisionTunnelFrameMetadata dolby;
+		bool hasDolbyFidelity = false;   // R2-FIX-DVFID L2: filled only while a DV-FID switch is on
 		DvFidelity::FrameExtension dolbyFidelity;
 	};
 
 	void ApplySettings(bool dvTunnelFixes, std::mutex& formatterMutex);
+	void ApplyFidelity(bool anySwitchOn);   // R2-FIX-DVFID L2: the DV-FID sidecar is built only while a switch is on
 	void Reset(std::mutex& formatterMutex);
 	AnalyzeOutcome AnalyzeFrame(std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame);
 	FormatOutcome FormatFrame(std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,

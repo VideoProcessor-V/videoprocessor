@@ -60,3 +60,40 @@ Check with `ffprobe` (a "DOVI configuration record" side data line) or MediaInfo
   question, the mapping is. The Apple TV's DM version (CM v2.9 vs v4.0 handling) applies.
 - Authoring L8 (CM v4.0 trims, target display index via L10 / predefined targets) is the
   next extension of `generator.json`.
+
+## DV metadata fidelity switches: the owner's A/B (R2-FIX-DVFID, 2026-11-28)
+
+Evidence status (searched 2026-11-28): this machine holds NO captured Dolby Vision tunnel or LLDV picture of a
+real title. D:\testclips\dv holds the public dovi_tool test RPUs (metadata only, Dolby-authored CM v2.9 / v4.0 XML
+converted to RPU; no pictures) and D:\codex\dv-synth-* holds VP's own synthetic corpora. The "JND before / after"
+figures in the DV-FID Tier 1/2 suites therefore measure VP against VP's own model of Dolby's mapping
+(model-consistency checks), not fidelity to Dolby. What the public RPUs do show (all frames of the 37 fixtures):
+L9 source_primary_index 0 (P3-D65) in 1,064 frames, 2 (BT.2020) in 2, custom (255) in 24, never 3-8; L8 targets 1, 48,
+25 / 28 / 20 / 255 (the last three only with an L10 block; index 20 is ~400 nits there, not a preset); ms_weight 2048
+in 803 of 828 L8 blocks and 1,531 of 1,548 L2 blocks; L254 dm_version_index 2 everywhere; L11 whitepoint 0 everywhere.
+
+Each switch (VP-V > Colour > Advanced > "Dolby Vision metadata (under test)", all off by default) is judged ALONE
+against the Apple TV's certified LLDV picture of the same title, in this order (most picture impact first):
+
+1. `dv_l9_primaries` (titles mastered on P3-D65: almost all; changes saturated colours only).
+2. `dv_l1_authority` with `peak_detection` as configured (changes highlights; watch a title with bright specular
+   highlights - an under-reported L1 max clips them with the switch on).
+3. `dv_l1_cie_y`, then `dv_scene_refresh_reset` (cut behaviour; ingress line shows resets and suppressed resets).
+4. `dv_l8_targets` (+ `dv_l8_gamut_match`) on a CM v4.0 title, `dv_trims_ictcp_hue`, `dv_trims_tone_chroma` (Dolby-style
+   curve only), `dv_ms_weight`, `dv_l3_scene_min` (Dolby-style curve only), `dv_l5_bounds` (LED APL at the start of
+   a letterboxed title), `dv_l11_whitepoint` (appearance on), `dv_resync_relatch` (resync on).
+
+Capture procedure per switch (about 10 min per switch once the chain is set up; owner present):
+
+1. Pick 3 titles: one bright HDR action title (highlights), one dark title (shadows), one saturated animation; note
+   a 20 s segment of each (chapter + time).
+2. LLDV reference: Integral 2 EDID = LLDV at VP's profile target; Apple TV Match Dynamic Range on; VP raw recording
+   (`VP_RAW_CAPTURE_PATH`, Ctrl+Alt+W) of each segment. Once per title (the reference does not change).
+3. Tunnel: EDID = TV-led DV, tunnel on; record the same segments raw. Once per title.
+4. Render the tunnel recording twice per switch, off and on, through
+   `DvAutotestGpuRendersTunnelCorpusForLldvCompare` with `VP_TEST_DV_RENDER_EXTRA="[vprenderer.Default]\n<switch>: on"`
+   (and without it), into two folders.
+5. `python tools/dv_compare/dv_lldv_vs_tunnel.py --lldv <LLDV rec> --tunnel <tunnel rec> --tunnel-render <folder>
+   --out <report>` for each folder; keep the switch only if Delta E ITP against LLDV drops on all three titles and no
+   scene gets worse by more than 1 (the owner also views both renders blind, labelled A / B).
+6. Record the verdict in the owner question window; turning a switch on by default is a separate owner decision.
