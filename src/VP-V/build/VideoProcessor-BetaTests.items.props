@@ -54,5 +54,8 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\core\ProductSlots.cpp"/>
+    <ClCompile Include="..\VP-V\core\SkeletonAcquire.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
 </Project>

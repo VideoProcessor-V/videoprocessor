@@ -48,5 +48,8 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\core\ProductSlots.cpp"/>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\core\SkeletonAcquire.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
 </Project>
