@@ -26,6 +26,7 @@
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
+#include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 // Last: DiagnosticOverrides.h includes <windows.h> without NOMINMAX; the headers above use (std::min/max) forms that its macros break.
 #include <VP-V/modules/control/diagnostics/DiagnosticOverridesModule.h>
 #include <VP-V/modules/control/diagnostics/ComputeOnceModule.h>
@@ -58,6 +59,7 @@ namespace
 		Vpv::Capture::RegisterSourcePlanesModule();
 		// Activation (all off by default, [vpv.skeleton]): the analysis lane, then the camera link (report).
 		Vpv::Skeleton::RegisterSkeletonModule();
+		VpRebase::OwnerFills::RegisterRebaseOwnerModule();   // W6-3d / P-10: kP0RebaseDecision (Cpu) + kP6EntranceAhead (Gpu) owner fills
 		Vpv::Regions::RegisterEdgeMapModule();   // L-B5: kEdgeMap owner fill (rule 3; needs the skeleton + P13 views)
 		GrainSplit::Gpu::RegisterGrainSplitOwnerModule();   // 15b A1: kP10GrainSplit + kP10cGrainSplitChroma variant owner fills (before P10g)
 		GrainSplit::LevelGpu::RegisterGrainLevelModule();   // P10g T3: kP10gGrainLevel owner fill (sees P10 AlreadyRegistered from A1)

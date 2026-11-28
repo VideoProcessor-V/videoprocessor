@@ -1,0 +1,106 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// W6-3d / P-10 (PRODUCER-NP-P6): Skeleton owner fills for kP0RebaseDecision (CPU, 256 B POD)
+// and kP6EntranceAhead (GPU, 0-byte view backed in-place by EntranceSegment's entranceRing).
+//
+// Zero libplacebo headers and zero inline function bodies here (keeps Bill TU +0 and satisfies
+// PrivateTextureScanTests::OwnerFillsTakeNoPrivateGpu). All bodies live in RebaseOwnerFills.cpp.
+
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/modules/scaling/rebase/RebaseDecision.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace Vpv
+{
+	namespace Skeleton
+	{
+		class IExternalDemand;
+	}
+}
+
+namespace VpRebase
+{
+	namespace OwnerFills
+	{
+		constexpr const char* kUnit = "scaling/rebase";
+		constexpr uint32_t kDecisionMagic = 0x50305242u;   // 'P0RB'
+		constexpr uint32_t kDecisionRecordVersion = 1u;
+
+		// 256-byte POD wire layout of kP0RebaseDecision (Products.h p0.size.fixedBytes == 256).
+		struct DecisionRecord
+		{
+			uint32_t magic = kDecisionMagic;
+			uint32_t version = kDecisionRecordVersion;
+			uint64_t seq = 0;
+			double factorH = 1.0;
+			double fromH = 1.0;
+			double weightH = 1.0;
+			double factorV = 1.0;
+			double fromV = 1.0;
+			double weightV = 1.0;
+			int32_t kernel = -1;
+			uint32_t flags = 0;   // bit 0: changedH, bit 1: changedV, bit 2: kernelChanged, bit 3: preview
+			uint8_t reserved[184] = {};
+		};
+		static_assert(sizeof(DecisionRecord) == 256, "kP0RebaseDecision POD size must match Products.h fixedBytes (256)");
+
+		// Opaque request/result passed from kP6EntranceAhead's owner fill into the host's EntranceSegment runner.
+		struct EntranceAheadRunRequest
+		{
+			uint64_t seq = 0;            // B's source frame sequence (nextSequence)
+			uint64_t aSequence = 0;      // current A sequence (0 if pure ahead)
+			void* lumaTex = nullptr;     // opaque pl_tex from Acquire(kP13SourceRing, seq, Gpu, plane 1)
+			void* chromaTex = nullptr;   // opaque pl_tex from Acquire(kP13SourceRing, seq, Gpu, plane 2)
+			Decision decision;           // from Acquire(kP0RebaseDecision, seq, Cpu)
+			bool haveP3 = false;         // true when Acquire(kP3AnalysisField, seq, Gpu) succeeded
+			void* p3FieldTex = nullptr;  // opaque pl_tex from P3 when available
+		};
+
+		struct EntranceAheadRunResult
+		{
+			void* outLumaTex = nullptr;          // opaque pl_tex in entranceRing (or rawB luma if identity)
+			void* outChromaTex = nullptr;        // opaque pl_tex in entranceRing (or rawB chroma if identity)
+			const void* ownedEntrance = nullptr; // const EntranceSegment::OwnedEntrance* in entranceRing
+			uint32_t width = 0;
+			uint32_t height = 0;
+			bool identity = false;
+			std::string declineReason;
+		};
+
+		using EntranceAheadRunner = std::function<bool(const EntranceAheadRunRequest&, EntranceAheadRunResult&)>;
+
+		// Pure serialization & non-mutating look-ahead preview helpers for kP0RebaseDecision.
+		void SerialiseDecision(const Decision& d, bool isPreview, std::vector<uint8_t>& out);
+		bool DeserialiseDecision(const uint8_t* data, size_t size, Decision& out, bool* isPreview = nullptr);
+		bool DecisionOf(const VpSkeleton::AcquireResult& r, Decision& out, bool* isPreview = nullptr);
+		Decision PreviewDecision(const Decision& current, uint64_t targetSeq, double fadeUsH, double fadeUsV, double periodUs);
+
+		// Per-host decision & runner publication (render thread writes; Acquire reads cleanly under leaf mutex).
+		void PublishDecision(const void* host, const Decision& d, double fadeUsH = 0.0, double fadeUsV = 0.0, double periodUs = 0.0);
+		bool HasDecision(const void* host);
+		void ClearDecision(const void* host);
+
+		void SetEntranceRunner(const void* host, EntranceAheadRunner runner);
+		void ClearEntranceRunner(const void* host);
+		void ClearHost(const void* host);
+
+		// Extract the EntranceSegment::OwnedEntrance* or full EntranceAheadRunResult from a kP6EntranceAhead AcquireResult.
+		const void* OwnedEntranceOf(const VpSkeleton::AcquireResult& r);
+		bool EntranceResultOf(const VpSkeleton::AcquireResult& r, EntranceAheadRunResult& out);
+
+		// Skeleton owner fills (owner = "scaling/rebase").
+		VpSkeleton::OwnerFill MakeP0OwnerFill();
+		VpSkeleton::OwnerFill MakeP6OwnerFill();
+
+		// Hub module registration (called from HubBootstrap.cpp; idempotent) & explicit helper for unit tests.
+		void RegisterRebaseOwnerModule();
+		bool EnsureRebaseOwnerFillsRegistered(Vpv::Skeleton::IExternalDemand* demand = nullptr);
+	}
+}

@@ -68,8 +68,8 @@ bool LibplaceboVideoRenderer::Impl::EntranceOncePhasePicture(const pl_frame& sou
 	if (!pa)
 		return false;
 	pl_frame rawB = source;
-	rawB.planes[0].texture = vpPhaseB.luma;
-	rawB.planes[1].texture = vpPhaseB.chroma;
+	rawB.planes[0].texture = vpPhaseB.luma; rawB.planes[1].texture = vpPhaseB.chroma;
+	EntranceSegment::OfferBPlanes(this, nextSequence, pictureProcessingEpoch, rawB);
 	const OwnedEntrance* pb = entrance.ProcessedB(rawB, nextSequence, sequence);
 	// (i) the estimate ahead replaced the live (A, B) field: A's picture reads the snapshot.
 	if (vpPhaseVectors && EntranceOnceSnapshotFor(sequence) && dejudderLiveFieldFrom != sequence)
@@ -151,8 +151,8 @@ bool LibplaceboVideoRenderer::Impl::EntranceOnceExtra(const pl_frame& image, uin
 			return false;
 		}
 		pl_frame rawB = image;
-		rawB.planes[0].texture = dejudderNextTextures[0];
-		rawB.planes[1].texture = dejudderNextTextures[1];
+		rawB.planes[0].texture = dejudderNextTextures[0]; rawB.planes[1].texture = dejudderNextTextures[1];
+		EntranceSegment::OfferBPlanes(this, nextSequence, pictureProcessingEpoch, rawB);
 		pb = entrance.ProcessedB(rawB, nextSequence, sequence);
 		if (!pb)
 			return false;

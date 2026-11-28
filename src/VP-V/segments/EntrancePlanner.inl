@@ -208,10 +208,10 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 			rebaseFromFactor = blend.fromY;
 			rebaseFromFactorX = blend.fromX;
 		}
-		rebaseP0Status.Publish(p0);
+		rebaseP0Status.Publish(p0); EntranceSegment::PublishP0Decision(this, p0, fadeUs, fadeUs, p0RateHz > 0.0 ? 1.0e6 / p0RateHz : 0.0);
 	}
 	else
-		rebaseP0Status.Clear();
+		{ rebaseP0Status.Clear(); EntranceSegment::ClearP0Decision(this); }
 	// MotionValidity step 1 (RebaseChange): the motion field belongs to the native
 	// frame and survives a factor change, but VP deband's hold weights are
 	// plane-sized: they start over (no motion invalidation, so this frame's
@@ -438,7 +438,7 @@ void LibplaceboVideoRenderer::Impl::ResetEntrancePlan()
 	detailPulseRuns = textureRestoreRuns = false;
 	detailPulseParams = DetailPulse::Params();
 	textureRestoreParams = TextureRestore::Params();
-	rebaseP0Status.Clear();
+	rebaseP0Status.Clear(); EntranceSegment::ClearP0Decision(this);
 	SyncFallback(FallbackCatalog::RebasePaused(false, rebasePauseSeconds, sourceRebase.LastError()));
 	detailPulse.Forget();
 	textureRestore.Forget();

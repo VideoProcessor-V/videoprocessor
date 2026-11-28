@@ -18,12 +18,14 @@
   },
   "default_read": ["\\bInput\\(\\s*(VpSkeleton::)?{k}\\b", "\\bAcquire\\(\\s*(VpSkeleton::)?{k}\\b", "\\bReadOf\\(\\s*(VpSkeleton::)?{k}\\b", "\\bFind\\(\\s*(VpSkeleton::)?{k}\\b"],
   "products": {
+    "kP0RebaseDecision": {"files": ["scaling/rebase/RebaseOwnerFills.cpp"], "note": "W6-3d P-10: P0 CPU owner fill (RebaseOwnerModule), 256-byte POD record with non-mutating N+1 look-ahead preview"},
     "kP1HalfLuma": {"files": ["input/source_analysis/lane/LaneCpuProducts.h"]},
     "kP2VectorPair": {"files": ["motion/estimation/MotionAheadProducer.cpp"]},
     "kP2mMatcherPair": {"files": ["motion/estimation/matcher/DejudderWarp.cpp"]},
     "kP3AnalysisField": {"files": ["motion/estimation/matcher/DejudderWarp.cpp"]},
     "kP4SourceStats": {"files": ["input/source_analysis/lane/LaneCpuProducts.h"]},
     "kP5MonitorTiles": {"files": ["input/source_analysis/SourceResolutionMonitor.h"]},
+    "kP6EntranceAhead": {"files": ["scaling/rebase/RebaseOwnerFills.cpp"], "note": "W6-3d P-10: P6 GPU owner fill (RebaseOwnerModule), acquires kP13SourceRing, kP0RebaseDecision, kP3AnalysisField and routes through EntranceSegment entranceRing (0 B extra VRAM, 0 duplicate compute)"},
     "kP7CameraFit": {"files": ["motion/estimation/global_model/link/CameraExtension.cpp", "motion/estimation/global_model/link/CameraFitWorker.cpp"]},
     "kCameraFitField": {"files": ["motion/estimation/global_model/link/CameraFitWorker.cpp"]},
     "kP8CameraLabels": {"files": ["motion/estimation/global_model/link/CameraLabelFill.cpp"]},
@@ -69,8 +71,6 @@
     {"product": "kP7CameraFit", "input": "kP2VectorPair", "note": "undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView)"}
   ],
   "no_producer_owners": {
-    "kP0RebaseDecision": "held by scaling/rebase (decision record, no skeleton fill); 102b trigger: P6 entrance-ahead producer row below",
-    "kP6EntranceAhead": "OWNER GAP: no lane in refs/129; 102b PRODUCER-NP-P6 (new row): trigger = the entrance-ahead owner fill is scheduled on the skeleton (scaling/rebase, product.entrance)",
     "kP10cGrainSplitChroma": "L-B2; ProductCatalog flag Reserved, built with C10; 102b PRODUCER-NP-P10C (new row)",
     "kQualityPattern": "102b TD-CORE-P15 PRODUCER BUILD (trigger: R2-9 P15-DECL landed + TD phase 1); lane L-B5",
     "kQualityPatternCausal": "102b TD-CORE-P15 PRODUCER BUILD (same job as P15); lane L-B5",

@@ -4,6 +4,8 @@
 #include <VP-V/core/EntranceEpoch.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
@@ -28,6 +30,38 @@
 namespace EntranceSegment
 {
 	using PipelineSlots::Id;
+
+	void OfferBPlanes(const void* host, uint64_t seq, int64_t generation, const pl_frame& rawB)
+	{
+		if (!host || seq == 0)
+			return;
+		Vpv::Capture::SourcePlaneSet setB;
+		setB.seq = seq;
+		setB.generation = generation;
+		setB.planes = rawB.num_planes < 4 ? rawB.num_planes : 4;
+		for (int i = 0; i < setB.planes; ++i)
+		{
+			setB.tex[size_t(i)] = rawB.planes[i].texture;
+			setB.components[size_t(i)] = rawB.planes[i].components;
+		}
+		setB.repr = rawB.repr;
+		setB.crop = rawB.crop;
+		setB.sourceBits = rawB.repr.bits.color_depth > 0 ? rawB.repr.bits.color_depth : rawB.repr.bits.sample_depth;
+		setB.rgb = rawB.repr.sys == PL_COLOR_SYSTEM_RGB;
+		setB.fullRange = rawB.repr.levels == PL_COLOR_LEVELS_FULL;
+		setB.origin = "entrance B";
+		Vpv::Capture::SourcePlanes::Offer(host, setB);
+	}
+
+	void PublishP0Decision(const void* host, const VpRebase::Decision& d, double fadeUsH, double fadeUsV, double periodUs)
+	{
+		VpRebase::OwnerFills::PublishDecision(host, d, fadeUsH, fadeUsV, periodUs);
+	}
+
+	void ClearP0Decision(const void* host)
+	{
+		VpRebase::OwnerFills::ClearDecision(host);
+	}
 
 	pl_frame OwnedFrame(const OwnedEntrance& e, const pl_frame& raw)
 	{
@@ -85,7 +119,14 @@ namespace EntranceSegment
 	Segment::Segment(Host& host, const Bindings& bindings)
 		: host(host), b(bindings), route4k(new Route4kState()) {}
 
-	Segment::~Segment() = default;
+	Segment::~Segment()
+	{
+		if (p6RunnerHost != nullptr)
+		{
+			VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
+			p6RunnerHost = nullptr;
+		}
+	}
 
 	void Segment::ReleaseRoute4kGpu()
 	{
@@ -519,6 +560,11 @@ namespace EntranceSegment
 
 	void Segment::ReleaseDevice(pl_gpu gpu)
 	{
+		if (p6RunnerHost != nullptr)
+		{
+			VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
+			p6RunnerHost = nullptr;
+		}
 		entranceCache.Invalidate();         // the cached entrance result pointed at those textures
 		ReleaseRing(gpu);                   // B3: the processed pictures' own copies
 		if (route4k)
@@ -808,9 +854,8 @@ namespace EntranceSegment
 		return entranceRing.Find(sequence, key, Role::A);
 	}
 
-	// The processed B (the next source frame) ahead of its own draw: the per-picture stages of an
-	// extra (re-base, VP deband per picture, the detail stages' decision of A as a repeat), never
-	// advancing any stage's state. Once per next frame (the ring).
+	// The processed B (the next source frame) ahead of its own draw: routed through Acquire(kP6EntranceAhead)
+	// backed in-place by entranceRing (0 extra VRAM, 0 duplicate compute; P-10 / W6-3d).
 	const OwnedEntrance* Segment::ProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence)
 	{
 		if (nextSequence == 0)
@@ -820,6 +865,107 @@ namespace EntranceSegment
 		}
 		const uint64_t key = RingKey(rawB);
 		// B already processed as its own A (ahead, or stateless).
+		if (const OwnedEntrance* hit = entranceRing.Find(nextSequence, key, Role::A))
+		{
+			++entranceOnceReused;
+			return hit;
+		}
+		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+		VpSkeleton::SkeletonMemo* memo = (cf.Valid() && !b.slots->OriginalPathway())
+			? Vpv::Skeleton::MemoForHost(cf.host, nextSequence).memo.get() : nullptr;
+		if (memo != nullptr)
+		{
+			// Bridge B's luma + chroma planes into kP13SourceRing (0 extra VRAM) if not already offered by EntranceHostMembers.inl.
+			if (!Vpv::Capture::SourcePlanes::Find(cf.host, nextSequence) && rawB.planes[0].texture != nullptr)
+				OfferBPlanes(cf.host, nextSequence, 0, rawB);
+			// Ensure kP0RebaseDecision is published for this host even when resync_event is off so Acquire(kP0RebaseDecision) succeeds.
+			if (!VpRebase::OwnerFills::HasDecision(cf.host))
+			{
+				VpRebase::Decision cur{};
+				cur.seq = aSequence != 0 ? aSequence : nextSequence;
+				cur.axis[VpRebase::kH].factor = cur.axis[VpRebase::kH].from = rebaseFactorX();
+				cur.axis[VpRebase::kV].factor = cur.axis[VpRebase::kV].from = rebaseFactor();
+				cur.kernel = b.sourceRebase ? b.sourceRebase->Kernel() : -1;
+				VpRebase::OwnerFills::PublishDecision(cf.host, cur);
+			}
+			// Also confirm P0 through the skeleton memo (ConsumerRow 12 rule-b read verification).
+			VpRebase::Decision p0Check;
+			const VpSkeleton::AcquireResult rP0 = memo->Acquire(VpSkeleton::kP0RebaseDecision, nextSequence, VpSkeleton::AcquireForm::Cpu);
+			(void)VpRebase::OwnerFills::DecisionOf(rP0, p0Check);
+
+			if (p6RunnerHost != cf.host)
+			{
+				if (p6RunnerHost != nullptr)
+					VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
+				p6RunnerHost = cf.host;
+				VpRebase::OwnerFills::SetEntranceRunner(cf.host,
+					[this](const VpRebase::OwnerFills::EntranceAheadRunRequest& req, VpRebase::OwnerFills::EntranceAheadRunResult& out) -> bool
+					{
+						pl_frame frameB{};
+						if (p6ActiveRawB != nullptr)
+							frameB = *p6ActiveRawB;
+						else
+						{
+							frameB.num_planes = 2;
+							frameB.planes[0].texture = static_cast<pl_tex>(req.lumaTex);
+							frameB.planes[0].components = 1;
+							frameB.planes[1].texture = static_cast<pl_tex>(req.chromaTex);
+							frameB.planes[1].components = 2;
+						}
+						const OwnedEntrance* owned = ComputeProcessedB(frameB, req.seq, p6ActiveASeq != 0 ? p6ActiveASeq : req.aSequence);
+						if (!owned)
+						{
+							out.declineReason = "p6: entrance stage compute failed";
+							return false;
+						}
+						const pl_frame drawn = OwnedFrame(*owned, frameB);
+						out.ownedEntrance = owned;
+						out.outLumaTex = const_cast<void*>(static_cast<const void*>(drawn.planes[0].texture));
+						out.outChromaTex = const_cast<void*>(static_cast<const void*>(drawn.planes[1].texture));
+						out.width = drawn.planes[0].texture ? uint32_t(drawn.planes[0].texture->params.w) : 0u;
+						out.height = drawn.planes[0].texture ? uint32_t(drawn.planes[0].texture->params.h) : 0u;
+						out.identity = owned->identity;
+						return out.outLumaTex != nullptr;
+					});
+			}
+
+			struct ActiveRawBScope
+			{
+				const pl_frame*& slotRaw;
+				uint64_t& slotASeq;
+				const pl_frame* prevRaw;
+				uint64_t prevASeq;
+				ActiveRawBScope(const pl_frame*& sr, uint64_t& sa, const pl_frame* nextRaw, uint64_t nextASeq)
+					: slotRaw(sr), slotASeq(sa), prevRaw(sr), prevASeq(sa)
+				{
+					slotRaw = nextRaw;
+					slotASeq = nextASeq;
+				}
+				~ActiveRawBScope()
+				{
+					slotRaw = prevRaw;
+					slotASeq = prevASeq;
+				}
+			} rawBScope(p6ActiveRawB, p6ActiveASeq, &rawB, aSequence);
+
+			const VpSkeleton::AcquireResult rP6 = memo->Acquire(VpSkeleton::kP6EntranceAhead, nextSequence, VpSkeleton::AcquireForm::Gpu);
+			if (rP6.Ok())
+			{
+				if (const OwnedEntrance* owned = static_cast<const OwnedEntrance*>(VpRebase::OwnerFills::OwnedEntranceOf(rP6)))
+					return owned;
+			}
+			// Standalone / un-windowed path: fall back directly to ComputeProcessedB only when the memo has no P6 fill or has not planned N+1 ahead.
+			if (rP6.cause != VpSkeleton::AcquireCause::NoOwnerFill
+				&& rP6.cause != VpSkeleton::AcquireCause::NotPlannedAhead
+				&& rP6.cause != VpSkeleton::AcquireCause::NotQueued)
+				return nullptr;
+		}
+		return ComputeProcessedB(rawB, nextSequence, aSequence);
+	}
+
+	const OwnedEntrance* Segment::ComputeProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence)
+	{
+		const uint64_t key = RingKey(rawB);
 		if (const OwnedEntrance* hit = entranceRing.Find(nextSequence, key, Role::A))
 		{
 			++entranceOnceReused;

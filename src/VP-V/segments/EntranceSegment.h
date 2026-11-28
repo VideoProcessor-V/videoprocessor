@@ -41,8 +41,14 @@
 // (FieldAhead), the field B takes (FieldOf), the next frame's upload (NextUpload), and the
 // motion consumers that interpolate/warp the processed A and B (EntranceOncePhasePicture,
 // EntranceOnceExtra). They reach the segment through Host and ProcessedA/ProcessedB.
+namespace VpRebase { struct Decision; }
+
 namespace EntranceSegment
 {
+	// P-10 / W6-3d: zero-copy B-plane bridge into kP13SourceRing (0 extra VRAM) and P0 decision publication (out-of-line in EntranceSegment.cpp).
+	void OfferBPlanes(const void* host, uint64_t seq, int64_t generation, const pl_frame& rawB);
+	void PublishP0Decision(const void* host, const VpRebase::Decision& d, double fadeUsH = 0.0, double fadeUsV = 0.0, double periodUs = 0.0);
+	void ClearP0Decision(const void* host);
 	// B3's stateful-history chain (audit HIGH 1), pure so it is pinned on the CPU (EntranceSegmentTests).
 	// Note: a stateful main run for an EARLIER source frame than one already run is a break (A after B was
 	// processed as B's A: the hold chain and the history would restart). A forward skip is a capture gap.
@@ -292,6 +298,7 @@ namespace EntranceSegment
 		bool CopyEntrance(const pl_frame& in, OwnedEntrance& out);
 		bool StoreOwned(uint64_t sequence, uint64_t key, Role role, const pl_frame& raw, const pl_frame& result);
 		void ReleaseRing(pl_gpu gpu);
+		const OwnedEntrance* ComputeProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence);
 		const OwnedEntrance* ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key);
 		void Rebase(StageRun& run, pl_frame& frame);
 		void Deband(StageRun& run, pl_frame& frame);
@@ -327,5 +334,8 @@ namespace EntranceSegment
 		bool entranceOnceForcedRead = false;
 		std::string rebaseFormatNoteLogged;
 		std::string debandFailLogged, detailPulseFailLogged, textureRestoreFailLogged;   // each reason logged once
+		const void* p6RunnerHost = nullptr;
+		const pl_frame* p6ActiveRawB = nullptr;
+		uint64_t p6ActiveASeq = 0;
 	};
 }
