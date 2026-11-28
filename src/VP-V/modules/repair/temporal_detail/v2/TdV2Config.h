@@ -337,6 +337,17 @@ namespace TdV2
 			return UsesFableEnergyEstimator() ? VarianceEstimator::A3_ConservativeMin : estimator;
 		}
 
+		// Moment pooling radius of the LUMA estimator: the FableEnergy estimator is strictly 1x1 own-cell on every band
+		// (rulings s5); the stacked estimators (A1 / A2 / A3) keep PoolRadiusForBand. Chroma keeps PoolRadiusForBand in every mode.
+		int EstimatorPoolRadiusForBand(int band) const
+		{
+			return UsesFableEnergyEstimator() ? 0 : PoolRadiusForBand(band);
+		}
+
+		// Chroma takes the luma weights when asked (Plan 6.6 chromaReuseLumaWeights) and always under the FableEnergy
+		// estimator (rulings s5: "chroma in this mode: reuse luma weights (existing path), visibly").
+		bool ChromaReusesLumaWeights() const { return chromaReuseLumaWeights || UsesFableEnergyEstimator(); }
+
 		// Per-pixel 3-sigma per-corner Huber outlier taper psi(r) = min(1, 9/r) during spatial weight recomposition.
 		// Default true; setting false disables per-corner Huber taper on the exact same engine (negative control).
 		bool enablePerCornerHuber = true;

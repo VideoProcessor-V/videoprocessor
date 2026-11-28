@@ -1869,7 +1869,14 @@ float td_band_comp(vec4 v, int b)
 
 	// Carbon LOW-2: Stride-65 padding (30 * 65 = 1950 floats, +120 B LDS) eliminates 24-way/32-way LDS bank conflicts!
 	constexpr const char* kPass2CellStatsHeader = R"GLSL(
+#ifndef TD_FABLE_ENERGY
+#define TD_FABLE_ENERGY 0
+#endif
+#if TD_FABLE_ENERGY
+shared float td_p2a_sh[2925];
+#else
 shared float td_p2a_sh[1950];
+#endif
 shared uint td_p2a_m[64];
 shared float td_p2a_meta[4];
 
@@ -1922,6 +1929,91 @@ vec2 td_p2a_ld3_lds_base(int bL, ivec2 p, ivec2 hBase, ivec2 hLo, ivec2 hHi)
     return vec2(lTop * (1.0 - f.y) + lBot * f.y, dTop * (1.0 - f.y) + dBot * f.y);
 }
 #endif
+)GLSL";
+
+	// TD-OPT-1 FableEnergy helpers for Pass 2A (appended to the p2a header only when TD_FABLE_ENERGY == 1; 1:1 with
+	// TdV2BlendMath FableMomentsFromOwnSums + EstimateFableEnergyC). Joint Welford of the current band x with the reference
+	// differences d_k = x - y_k on exactly the ownCkk pixels (the d part is bit-identical to td_welford_add / td_cp_merge),
+	// then per reference: centred moments on L, raw second moments on M/H, grain term on both energies, form, derived margin
+	// z * sqrt(2 (ex^2 + ey^2 - 2 m^2) / nEff), 0 <= c <= C_kk own-cell. Host defines: TD_FABLE_FORM (0 anti, 1 full, 2 min),
+	// TD_FABLE_Z, TD_FABLE_CORR_AREA_L/M/H (2 pi sigma_b^2 of EffectiveSamplesForBand), TD_GAIN_LOW/MID/FINE.
+	constexpr const char* kPass2FableEnergyHelpers = R"GLSL(
+void td_welford_add_x(inout float n, inout vec3 mu, inout vec4 sA, inout vec2 sB,
+                      inout float mx, inout float sxx, inout vec3 sxd, float x, vec3 dIn)
+{
+    float nNew = n + 1.0;
+    vec3 d = dIn - mu;
+    float dx = x - mx;
+    float w = n / nNew;
+    mu += d / nNew;
+    mx += dx / nNew;
+    vec3 dw = d * w;
+    sA += vec4(d.x * dw.x, d.x * dw.y, d.x * dw.z, d.y * dw.y);
+    sB += vec2(d.y * dw.z, d.z * dw.z);
+    sxx += dx * dx * w;
+    sxd += dx * dw;
+    n = nNew;
+}
+
+void td_cp_merge_x(inout float nA, inout vec3 muA, inout vec4 sAA, inout vec2 sBA,
+                   inout float mxA, inout float sxxA, inout vec3 sxdA,
+                   float nB, vec3 muB, vec4 sAB, vec2 sBB, float mxB, float sxxB, vec3 sxdB)
+{
+    if (nB <= 0.5) return;
+    if (nA <= 0.5)
+    {
+        nA = nB; muA = muB; sAA = sAB; sBA = sBB; mxA = mxB; sxxA = sxxB; sxdA = sxdB;
+        return;
+    }
+    float nNew = nA + nB;
+    vec3 d = muB - muA;
+    float dx = mxB - mxA;
+    float w = (nA * nB) / nNew;
+    muA += d * (nB / nNew);
+    mxA += dx * (nB / nNew);
+    sAA += sAB + vec4(d.x * d.x, d.x * d.y, d.x * d.z, d.y * d.y) * w;
+    sBA += sBB + vec2(d.y * d.z, d.z * d.z) * w;
+    sxxA += sxxB + dx * dx * w;
+    sxdA += sxdB + dx * d * w;
+    nA = nNew;
+}
+
+// One reference k of band b from the merged own-cell stats: n, mean x mx, centred M2 sxx, centred cross M2 sxdK, mean d_k mdK,
+// centred M2 of d_k sddK; grainTerm = effRetGVar * gain_b * psd_b.
+float td_fable_c(int b, float n, float mx, float sxx, float sxdK, float mdK, float sddK, float grainTerm)
+{
+    if (!(n > 0.5))
+        return 0.0;
+    float inv = 1.0 / n;
+    float varX = sxx * inv;
+    float covXD = sxdK * inv;
+    float varD = sddK * inv;
+    float exx = (b == 0) ? varX : (varX + mx * mx);
+    float exd = (b == 0) ? covXD : (covXD + mx * mdK);
+    float edd = (b == 0) ? varD : (varD + mdK * mdK);
+    float exP = max(0.0, exx);
+    float eyP = max(0.0, exx - 2.0 * exd + edd);
+    float m = exx - exd;
+    float gT = max(0.0, grainTerm);
+    float cleanX = max(0.0, exP - gT);
+    float cleanY = max(0.0, eyP - gT);
+#if TD_FABLE_FORM == 1
+    float c = cleanY - m;
+#elif TD_FABLE_FORM == 2
+    float c = cleanY - max(cleanX, m);
+#else
+    float c = max(0.0, cleanY - cleanX);
+#endif
+    float corrArea = (b == 0) ? TD_FABLE_CORR_AREA_L : ((b == 1) ? TD_FABLE_CORR_AREA_M : TD_FABLE_CORR_AREA_H);
+    float nEff = max(1.0, n / corrArea);
+    float varDiff = 2.0 * (exP * exP + eyP * eyP - 2.0 * m * m) / nEff;
+    float se = (varDiff > 0.0) ? sqrt(varDiff) : 0.0;
+    c -= max(0.0, TD_FABLE_Z) * se;
+    if (td_is_bad(c) || !(c > 0.0))
+        return 0.0;
+    float cKk = max(0.0, varD + mdK * mdK);
+    return min(c, cKk);
+}
 )GLSL";
 
 	// Split into Part1 + Part2 to stay well below MSVC's 16,380-byte raw string literal limit (C2026).
@@ -2031,6 +2123,11 @@ float n0 = 0.0, n1 = 0.0, n2 = 0.0;
 vec3 mu0 = vec3(0.0), mu1 = vec3(0.0), mu2 = vec3(0.0);
 vec4 sA0 = vec4(0.0), sA1 = vec4(0.0), sA2 = vec4(0.0);
 vec2 sB0 = vec2(0.0), sB1 = vec2(0.0), sB2 = vec2(0.0);
+#if TD_FABLE_ENERGY
+float fx0 = 0.0, fx1 = 0.0, fx2 = 0.0;
+float fxx0 = 0.0, fxx1 = 0.0, fxx2 = 0.0;
+vec3 fxd0 = vec3(0.0), fxd1 = vec3(0.0), fxd2 = vec3(0.0);
+#endif
 
 if (!phaseASkipCell)
 for (int oy = ly; oy < TD_CELL_PX; oy += 4)
@@ -2129,7 +2226,11 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
             if ((cellGateMaskL & 1) != 0) { float v = cb.x - rb0.x; if (td_is_bad(v)) ok = false; else d.x = v; }
             if (ok && (cellGateMaskL & 2) != 0) { float v = cb.x - rb1.x; if (td_is_bad(v)) ok = false; else d.y = v; }
             if (ok && (cellGateMaskL & 4) != 0) { float v = cb.x - rb2.x; if (td_is_bad(v)) ok = false; else d.z = v; }
+#if TD_FABLE_ENERGY
+            if (ok) td_welford_add_x(n0, mu0, sA0, sB0, fx0, fxx0, fxd0, cb.x, d);
+#else
             if (ok) td_welford_add(n0, mu0, sA0, sB0, d);
+#endif
         }
         if (cellGateMaskMH != 0 && (refValidMask & cellGateMaskMH) == cellGateMaskMH)
         {
@@ -2137,7 +2238,11 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
             if ((cellGateMaskMH & 1) != 0) { float v = cb.y - rb0.y; if (td_is_bad(v)) okM = false; else dM.x = v; }
             if (okM && (cellGateMaskMH & 2) != 0) { float v = cb.y - rb1.y; if (td_is_bad(v)) okM = false; else dM.y = v; }
             if (okM && (cellGateMaskMH & 4) != 0) { float v = cb.y - rb2.y; if (td_is_bad(v)) okM = false; else dM.z = v; }
+#if TD_FABLE_ENERGY
+            if (okM) td_welford_add_x(n1, mu1, sA1, sB1, fx1, fxx1, fxd1, cb.y, dM);
+#else
             if (okM) td_welford_add(n1, mu1, sA1, sB1, dM);
+#endif
         }
         if (!rtLmOnly && cellGateMaskH != 0 && (refValidMask & cellGateMaskH) == cellGateMaskH)
         {
@@ -2145,7 +2250,11 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
             if ((cellGateMaskH & 1) != 0) { float v = cb.z - rb0.z; if (td_is_bad(v)) okH = false; else dH.x = v; }
             if (okH && (cellGateMaskH & 2) != 0) { float v = cb.z - rb1.z; if (td_is_bad(v)) okH = false; else dH.y = v; }
             if (okH && (cellGateMaskH & 4) != 0) { float v = cb.z - rb2.z; if (td_is_bad(v)) okH = false; else dH.z = v; }
+#if TD_FABLE_ENERGY
+            if (okH) td_welford_add_x(n2, mu2, sA2, sB2, fx2, fxx2, fxd2, cb.z, dH);
+#else
             if (okH) td_welford_add(n2, mu2, sA2, sB2, dH);
+#endif
         }
     }
 }
@@ -2470,6 +2579,11 @@ if (tid == 0)
     td_p2a_meta[0] = cellMeanCleanY;
     td_p2a_meta[1] = cellStdCleanY;
     td_p2a_meta[2] = cM2;
+#if TD_FABLE_ENERGY
+    float fRawGv = priorT.x;
+    float fRetG = (td_is_bad(fRawGv) || fRawGv < 0.0) ? 0.0 : fRawGv;
+    td_p2a_meta[3] = fRetG * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, cellOwnGrainVar + fRetG);
+#endif
 }
 memoryBarrierShared();
 barrier();
@@ -2489,6 +2603,11 @@ if ((td_p2a_m[0] & 64u) != 0u)
         if (reaccL) { n0 = 0.0; mu0 = vec3(0.0); sA0 = vec4(0.0); sB0 = vec2(0.0); }
         if (reaccM) { n1 = 0.0; mu1 = vec3(0.0); sA1 = vec4(0.0); sB1 = vec2(0.0); }
         if (reaccH) { n2 = 0.0; mu2 = vec3(0.0); sA2 = vec4(0.0); sB2 = vec2(0.0); }
+#if TD_FABLE_ENERGY
+        if (reaccL) { fx0 = 0.0; fxx0 = 0.0; fxd0 = vec3(0.0); }
+        if (reaccM) { fx1 = 0.0; fxx1 = 0.0; fxd1 = vec3(0.0); }
+        if (reaccH) { fx2 = 0.0; fxx2 = 0.0; fxd2 = vec3(0.0); }
+#endif
         for (int oy = ly; oy < TD_CELL_PX; oy += 4)
         {
             int py = cell.y * TD_CELL_PX + oy;
@@ -2518,7 +2637,11 @@ if ((td_p2a_m[0] & 64u) != 0u)
                     if ((effL & 1) != 0) { float v = cb.x - rb0.x; if (td_is_bad(v)) ok = false; else d.x = v; }
                     if (ok && (effL & 2) != 0) { float v = cb.x - rb1.x; if (td_is_bad(v)) ok = false; else d.y = v; }
                     if (ok && (effL & 4) != 0) { float v = cb.x - rb2.x; if (td_is_bad(v)) ok = false; else d.z = v; }
+#if TD_FABLE_ENERGY
+                    if (ok) td_welford_add_x(n0, mu0, sA0, sB0, fx0, fxx0, fxd0, cb.x, d);
+#else
                     if (ok) td_welford_add(n0, mu0, sA0, sB0, d);
+#endif
                 }
                 if (needM)
                 {
@@ -2526,7 +2649,11 @@ if ((td_p2a_m[0] & 64u) != 0u)
                     if ((effMH & 1) != 0) { float v = cb.y - rb0.y; if (td_is_bad(v)) okM = false; else dM.x = v; }
                     if (okM && (effMH & 2) != 0) { float v = cb.y - rb1.y; if (td_is_bad(v)) okM = false; else dM.y = v; }
                     if (okM && (effMH & 4) != 0) { float v = cb.y - rb2.y; if (td_is_bad(v)) okM = false; else dM.z = v; }
+#if TD_FABLE_ENERGY
+                    if (okM) td_welford_add_x(n1, mu1, sA1, sB1, fx1, fxx1, fxd1, cb.y, dM);
+#else
                     if (okM) td_welford_add(n1, mu1, sA1, sB1, dM);
+#endif
                 }
                 if (needH)
                 {
@@ -2534,7 +2661,11 @@ if ((td_p2a_m[0] & 64u) != 0u)
                     if ((effH & 1) != 0) { float v = cb.z - rb0.z; if (td_is_bad(v)) okH = false; else dH.x = v; }
                     if (okH && (effH & 2) != 0) { float v = cb.z - rb1.z; if (td_is_bad(v)) okH = false; else dH.y = v; }
                     if (okH && (effH & 4) != 0) { float v = cb.z - rb2.z; if (td_is_bad(v)) okH = false; else dH.z = v; }
+#if TD_FABLE_ENERGY
+                    if (okH) td_welford_add_x(n2, mu2, sA2, sB2, fx2, fxx2, fxd2, cb.z, dH);
+#else
                     if (okH) td_welford_add(n2, mu2, sA2, sB2, dH);
+#endif
                 }
             }
         }
@@ -2554,6 +2685,14 @@ td_p2a_sh[18 * 65 + tid] = sB1.x; td_p2a_sh[19 * 65 + tid] = sB1.y;
 td_p2a_sh[20 * 65 + tid] = n2;   td_p2a_sh[21 * 65 + tid] = mu2.x; td_p2a_sh[22 * 65 + tid] = mu2.y; td_p2a_sh[23 * 65 + tid] = mu2.z;
 td_p2a_sh[24 * 65 + tid] = sA2.x; td_p2a_sh[25 * 65 + tid] = sA2.y; td_p2a_sh[26 * 65 + tid] = sA2.z; td_p2a_sh[27 * 65 + tid] = sA2.w;
 td_p2a_sh[28 * 65 + tid] = sB2.x; td_p2a_sh[29 * 65 + tid] = sB2.y;
+#if TD_FABLE_ENERGY
+td_p2a_sh[30 * 65 + tid] = fx0; td_p2a_sh[31 * 65 + tid] = fxx0;
+td_p2a_sh[32 * 65 + tid] = fxd0.x; td_p2a_sh[33 * 65 + tid] = fxd0.y; td_p2a_sh[34 * 65 + tid] = fxd0.z;
+td_p2a_sh[35 * 65 + tid] = fx1; td_p2a_sh[36 * 65 + tid] = fxx1;
+td_p2a_sh[37 * 65 + tid] = fxd1.x; td_p2a_sh[38 * 65 + tid] = fxd1.y; td_p2a_sh[39 * 65 + tid] = fxd1.z;
+td_p2a_sh[40 * 65 + tid] = fx2; td_p2a_sh[41 * 65 + tid] = fxx2;
+td_p2a_sh[42 * 65 + tid] = fxd2.x; td_p2a_sh[43 * 65 + tid] = fxd2.y; td_p2a_sh[44 * 65 + tid] = fxd2.z;
+#endif
 memoryBarrierShared();
 barrier();
 
@@ -2564,19 +2703,37 @@ if (tid < 24)
     int bs = b * 10;
     int go = g * 8;
     float rN = 0.0; vec3 rMu = vec3(0.0); vec4 rSA = vec4(0.0); vec2 rSB = vec2(0.0);
+#if TD_FABLE_ENERGY
+    int xs = 30 + b * 5;
+    float rMx = 0.0, rSxx = 0.0; vec3 rSxd = vec3(0.0);
+#endif
     for (int i = 0; i < 8; ++i)
     {
         int pIdx = go + i;
+#if TD_FABLE_ENERGY
+        td_cp_merge_x(rN, rMu, rSA, rSB, rMx, rSxx, rSxd,
+            td_p2a_sh[(bs + 0) * 65 + pIdx],
+            vec3(td_p2a_sh[(bs + 1) * 65 + pIdx], td_p2a_sh[(bs + 2) * 65 + pIdx], td_p2a_sh[(bs + 3) * 65 + pIdx]),
+            vec4(td_p2a_sh[(bs + 4) * 65 + pIdx], td_p2a_sh[(bs + 5) * 65 + pIdx], td_p2a_sh[(bs + 6) * 65 + pIdx], td_p2a_sh[(bs + 7) * 65 + pIdx]),
+            vec2(td_p2a_sh[(bs + 8) * 65 + pIdx], td_p2a_sh[(bs + 9) * 65 + pIdx]),
+            td_p2a_sh[(xs + 0) * 65 + pIdx], td_p2a_sh[(xs + 1) * 65 + pIdx],
+            vec3(td_p2a_sh[(xs + 2) * 65 + pIdx], td_p2a_sh[(xs + 3) * 65 + pIdx], td_p2a_sh[(xs + 4) * 65 + pIdx]));
+#else
         td_cp_merge(rN, rMu, rSA, rSB,
             td_p2a_sh[(bs + 0) * 65 + pIdx],
             vec3(td_p2a_sh[(bs + 1) * 65 + pIdx], td_p2a_sh[(bs + 2) * 65 + pIdx], td_p2a_sh[(bs + 3) * 65 + pIdx]),
             vec4(td_p2a_sh[(bs + 4) * 65 + pIdx], td_p2a_sh[(bs + 5) * 65 + pIdx], td_p2a_sh[(bs + 6) * 65 + pIdx], td_p2a_sh[(bs + 7) * 65 + pIdx]),
             vec2(td_p2a_sh[(bs + 8) * 65 + pIdx], td_p2a_sh[(bs + 9) * 65 + pIdx]));
+#endif
     }
     td_p2a_sh[(bs + 0) * 65 + go] = rN;
     td_p2a_sh[(bs + 1) * 65 + go] = rMu.x; td_p2a_sh[(bs + 2) * 65 + go] = rMu.y; td_p2a_sh[(bs + 3) * 65 + go] = rMu.z;
     td_p2a_sh[(bs + 4) * 65 + go] = rSA.x; td_p2a_sh[(bs + 5) * 65 + go] = rSA.y; td_p2a_sh[(bs + 6) * 65 + go] = rSA.z; td_p2a_sh[(bs + 7) * 65 + go] = rSA.w;
     td_p2a_sh[(bs + 8) * 65 + go] = rSB.x; td_p2a_sh[(bs + 9) * 65 + go] = rSB.y;
+#if TD_FABLE_ENERGY
+    td_p2a_sh[(xs + 0) * 65 + go] = rMx; td_p2a_sh[(xs + 1) * 65 + go] = rSxx;
+    td_p2a_sh[(xs + 2) * 65 + go] = rSxd.x; td_p2a_sh[(xs + 3) * 65 + go] = rSxd.y; td_p2a_sh[(xs + 4) * 65 + go] = rSxd.z;
+#endif
 }
 memoryBarrierShared();
 barrier();
@@ -2611,19 +2768,52 @@ if (tid < 3)
     float cellMidVar = td_p2a_meta[2];
 
     float tN = 0.0; vec3 tMu = vec3(0.0); vec4 tSA = vec4(0.0); vec2 tSB = vec2(0.0);
+#if TD_FABLE_ENERGY
+    float tMx = 0.0, tSxx = 0.0; vec3 tSxd = vec3(0.0);
+    int xsF = 30 + b * 5;
+#endif
     if (!skipMoments)
     {
         int bs = b * 10;
         for (int g = 0; g < 8; ++g)
         {
             int pIdx = g * 8;
+#if TD_FABLE_ENERGY
+            td_cp_merge_x(tN, tMu, tSA, tSB, tMx, tSxx, tSxd,
+                td_p2a_sh[(bs + 0) * 65 + pIdx],
+                vec3(td_p2a_sh[(bs + 1) * 65 + pIdx], td_p2a_sh[(bs + 2) * 65 + pIdx], td_p2a_sh[(bs + 3) * 65 + pIdx]),
+                vec4(td_p2a_sh[(bs + 4) * 65 + pIdx], td_p2a_sh[(bs + 5) * 65 + pIdx], td_p2a_sh[(bs + 6) * 65 + pIdx], td_p2a_sh[(bs + 7) * 65 + pIdx]),
+                vec2(td_p2a_sh[(bs + 8) * 65 + pIdx], td_p2a_sh[(bs + 9) * 65 + pIdx]),
+                td_p2a_sh[(xsF + 0) * 65 + pIdx], td_p2a_sh[(xsF + 1) * 65 + pIdx],
+                vec3(td_p2a_sh[(xsF + 2) * 65 + pIdx], td_p2a_sh[(xsF + 3) * 65 + pIdx], td_p2a_sh[(xsF + 4) * 65 + pIdx]));
+#else
             td_cp_merge(tN, tMu, tSA, tSB,
                 td_p2a_sh[(bs + 0) * 65 + pIdx],
                 vec3(td_p2a_sh[(bs + 1) * 65 + pIdx], td_p2a_sh[(bs + 2) * 65 + pIdx], td_p2a_sh[(bs + 3) * 65 + pIdx]),
                 vec4(td_p2a_sh[(bs + 4) * 65 + pIdx], td_p2a_sh[(bs + 5) * 65 + pIdx], td_p2a_sh[(bs + 6) * 65 + pIdx], td_p2a_sh[(bs + 7) * 65 + pIdx]),
                 vec2(td_p2a_sh[(bs + 8) * 65 + pIdx], td_p2a_sh[(bs + 9) * 65 + pIdx]));
+#endif
         }
     }
+#if TD_FABLE_ENERGY
+    {
+        // TD-OPT-1: per-reference FableEnergy c of this band on the own-cell stats just merged (refs outside the band's gate
+        // mask stay 0; Pass 2B applies the per-ref gates and exact copies). .w = own-cell sample count.
+        int bMaskF = (b == 0) ? int(round(fMaskL)) : ((b == 1) ? int(round(fMaskMH)) : int(round(fMaskH)));
+        float bGainF = (b == 0) ? TD_GAIN_LOW : ((b == 1) ? TD_GAIN_MID : TD_GAIN_FINE);
+        float bPsdF = (b == 0) ? u_psd_low : ((b == 1) ? u_psd_mid : u_psd_fine);
+        float gTermF = max(0.0, td_p2a_meta[3]) * bGainF * max(0.0, bPsdF);
+        vec4 fc = vec4(0.0);
+        if (!skipMoments && tN > 0.5)
+        {
+            if (K > 0 && (bMaskF & 1) != 0) fc.x = td_fable_c(b, tN, tMx, tSxx, tSxd.x, tMu.x, tSA.x, gTermF);
+            if (K > 1 && (bMaskF & 2) != 0) fc.y = td_fable_c(b, tN, tMx, tSxx, tSxd.y, tMu.y, tSA.w, gTermF);
+            if (K > 2 && (bMaskF & 4) != 0) fc.z = td_fable_c(b, tN, tMx, tSxx, tSxd.z, tMu.z, tSB.y, gTermF);
+            fc.w = tN;
+        }
+        imageStore(cell_fable_c, ivec2(b * TD_CW + cell.x, cell.y), fc);
+    }
+#endif
 
     if (skipMoments || tN <= 0.5)
     {
@@ -2655,6 +2845,12 @@ if (tid < 3)
 	// Outputs: cell_weights (3*cw x ch RGBA32F), cell_diag_c (3*cw x ch RGBA32F),
 	//          td_maps (cw x 3*ch RGBA32F), cell_diag_flags (cw x ch RGBA32F).
 	constexpr const char* kPass2MergeSolveHeader = R"GLSL(
+#ifndef TD_FABLE_ENERGY
+#define TD_FABLE_ENERGY 0
+#endif
+#ifndef TD_EXPORT_CELL_DIAG
+#define TD_EXPORT_CELL_DIAG 0
+#endif
 float td_band_gain(int b)
 {
     if (b == 0) return TD_GAIN_LOW;
@@ -4563,6 +4759,19 @@ for (int b = 0; b < 3; ++b)
 
         float cVec[3];
         cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
+#if TD_FABLE_ENERGY
+        {
+            // TD-OPT-1: FableEnergy c from Pass 2A (own-cell 1x1, current frame); inactive refs and exact copies stay 0.
+            vec4 fcB = texelFetch(cell_fable_c, ivec2(b * TD_CW + cell.x, cell.y), 0);
+            for (int k = 0; k < K; ++k)
+            {
+                if ((cellActMask & (1 << k)) == 0 || td_is_exact_copy(k))
+                    continue;
+                float fck = (k == 0) ? fcB.x : ((k == 1) ? fcB.y : fcB.z);
+                cVec[k] = td_is_bad(fck) ? 0.0 : clamp(fck, 0.0, max(0.0, C[k][k]));
+            }
+        }
+#else
         for (int k = 0; k < K; ++k)
         {
             if ((cellActMask & (1 << k)) == 0)
@@ -4721,13 +4930,14 @@ for (int b = 0; b < 3; ++b)
                 }
             }
         }
+#endif
 
         // TD-U3 (H-1 / UPG-BLKR-4): Per-block own-error variance U_j(block) for the honest transform-unknown statistical limit.
 )GLSL";
 
 	constexpr const char* kPass2MergeAndSolvePart2b = R"GLSL(
         float blockOwnU = (u_a2_valid > 0.5) ? (u_a2_total_var * cellStepScaleSq * bGain) : 0.0;
-        if (u_use_empirical_u > 0.5 && ebValid)
+        if (u_use_empirical_u > 0.5 && (ebValid || TD_FABLE_ENERGY != 0))
         {
             float sumC = 0.0;
             float nC = 0.0;
@@ -4742,6 +4952,16 @@ for (int b = 0; b < 3; ++b)
             blockOwnU = (nC > 0.5) ? (sumC / nC) : 0.0;
         }
         bandU[b] = blockOwnU;
+#if TD_EXPORT_CELL_DIAG
+        // TD-OPT-2 (1:1 with the CPU export point): the final c handed to the solver and the own-cell C_kk; per band, row 0 =
+        // (c_0, c_1, c_2, solved = 1), row 1 = own-cell C_kk. The host clears the texture before this pass (solved = 0).
+        if (cellActMask != 0)
+        {
+            imageStore(cell_diag_export, ivec2(b * TD_CW + cell.x, cell.y), vec4(cVec[0], cVec[1], cVec[2], 1.0));
+            vec3 oDiag = hasOwnStats ? ownDiag : vec3(C[0][0], C[1][1], C[2][2]);
+            imageStore(cell_diag_export, ivec2(b * TD_CW + cell.x, TD_CH + cell.y), vec4(oDiag, 0.0));
+        }
+#endif
 
         // Compact active subproblem so barred/occluded references NEVER distort C^-1 or steal simplex budget.
         int subK = 0;

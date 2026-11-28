@@ -218,6 +218,16 @@ namespace TdV2
 			problem = "invalid td_stats_pooling value '" + value + "' (expected band_shrink|two_frame_same_role|legacy_1x1)";
 			return false;
 		}
+		if (k == "td_blind_estimator")
+		{
+			// TD-OPT-1 (owner rulings 2026-11-28 s5): Fable band-energy estimator switch, default current.
+			if (v == "current") { settings.fableEnergyEstimator = false; settings.fableForm = FableForm::Antisymmetric; return true; }
+			if (v == "fable_anti") { settings.fableEnergyEstimator = true; settings.fableForm = FableForm::Antisymmetric; return true; }
+			if (v == "fable_full") { settings.fableEnergyEstimator = true; settings.fableForm = FableForm::Full; return true; }
+			if (v == "fable_min") { settings.fableEnergyEstimator = true; settings.fableForm = FableForm::MinGuarded; return true; }
+			problem = "invalid td_blind_estimator value '" + value + "' (expected current|fable_anti|fable_full|fable_min)";
+			return false;
+		}
 		if (k == "td_chroma_weights")
 		{
 			if (v == "independent") { settings.chromaReuseLuma = false; return true; }
@@ -277,6 +287,9 @@ namespace TdV2
 			cfg.enableEmpiricalBayesShrinkage = true;
 			cfg.enableTwoFrameSameRoleStatsPool = (s.statsPoolingMode == StatsPoolingMode::TwoFrameSameRole);
 		}
+		if (s.fableEnergyEstimator)
+			cfg.estimator = VarianceEstimator::FableEnergy; // else the preset's stacked estimator stays
+		cfg.fableForm = s.fableForm;
 		cfg.enableAnchoredCarry = s.anchoredCarry;
 		cfg.enableSmoothWarpVectors = s.smoothWarp;
 		cfg.enableHardFbOcclusionGate = s.hardFbGate;
@@ -467,6 +480,12 @@ namespace TdV2
 			line += ", limit: statistical (transform unknown), kappa=" + kappaOss.str();
 			line += ", mode=" + std::string(ResidualModeToken(in.settings.residualMode)) + " (inactive: transform unknown)";
 		}
+		// TD-OPT-1: name the active blind c estimator (rulings s5: "a status line showing the active mode").
+		if (in.settings.fableEnergyEstimator)
+			line += ", estimator=fable band-energy (" + std::string(FableFormToken(in.settings.fableForm)) +
+			        ", 1x1 own-cell; chroma: luma weights)";
+		else
+			line += ", estimator=current";
 		if (in.settings.overlay != OverlayMode::Off)
 			line += ", overlay=" + std::string(OverlayModeToken(in.settings.overlay));
 		line += ", tier=" + std::string(TdTierName(in.tier));
