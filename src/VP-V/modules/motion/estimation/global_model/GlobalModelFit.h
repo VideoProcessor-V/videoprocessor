@@ -19,6 +19,11 @@
 
 namespace CameraModel
 {
+	// CameraMotion::verdictFlags bit, informational, NOT a demotion: the C4 shear/dipole guard (Config::shearDipoleGuard) stepped the
+	// model back to Similarity / Translation on this record (H1, camera audit 2026-11-28). Never part of kVerdictAnyDemotion. Kept here
+	// (not in CameraMotion.h) so no Bill translation unit compiles it.
+	constexpr uint8_t kVerdictShearStepBack = 8;
+
 	// Microsecond clock injected by the caller (null = no deadline enforcement).
 	using Clock = int64_t(*)();
 
