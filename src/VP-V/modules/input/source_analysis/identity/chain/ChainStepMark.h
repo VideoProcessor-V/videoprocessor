@@ -181,6 +181,10 @@ namespace SourceIdentity
 			int64_t actionFromTimeUs = -1;   // t0 for backward voiding when action is ConfirmVoid*
 			uint32_t reasonBits = 0;         // Chain::kReason*
 			std::vector<TentativeEvalRecord> bucket;  // MergedBucket on CancelAndMergeBucket, or PostBucket on ConfirmVoid*
+			// SID fix H2 (diagnostic): the classical-pair confirmation was reached but the E1c gate is closed; the action it
+			// would have taken (ConfirmVoidOnly / ConfirmVoidAndRelease / ConfirmVoidAndChallenge). Nothing was changed.
+			bool classicalWouldConfirm = false;
+			StepMarkAction classicalWouldAction = StepMarkAction::None;
 		};
 
 		struct StepMarkCounters
@@ -192,6 +196,7 @@ namespace SourceIdentity
 			uint64_t confirmedByChain = 0;
 			uint64_t confirmedByClassical = 0;
 			uint64_t classicalFramesIgnoredByGate = 0;   // SID fix H2: fresh classical frames during a pending mark that may not confirm
+			uint64_t classicalWouldConfirm = 0;          // SID fix H2: classical-pair confirmations reached but held by the E1c gate
 			uint64_t immediateReleases = 0;
 			uint64_t challengesOpened = 0;
 			uint64_t challengesCleared = 0;
@@ -338,17 +343,12 @@ namespace SourceIdentity
 					o.reason = StepMarkReason::None;
 					return o;
 				}
-				if (!ClassicalPairConfirmAllowed())
-				{
-					// SID fix H2: the E1c criterion-4 failure class never confirms (visible counter); the mark keeps waiting
-					// for a chain contradiction or times out and merges its bucket back.
+				// SID fix H2: while the E1c gate is closed the classical frame is still fully evaluated (pre-t0, void, pair,
+				// streak), so the logic stays tested, but a reached confirmation is reported as `classicalWouldConfirm` (with
+				// the action it would take) instead of being acted on; the mark keeps waiting for a chain contradiction.
+				const bool confirmAllowed = ClassicalPairConfirmAllowed();
+				if (!confirmAllowed)
 					++c_.classicalFramesIgnoredByGate;
-					o.state = state_;
-					o.blocksEntryOrMove = true;
-					o.pullNextEval = true;
-					o.actionFromTimeUs = markTimeUs_;
-					return o;
-				}
 				if (f.timeUs < markTimeUs_)
 				{
 					// Pre-t0 frame cannot confirm a post-t0 mark (prevents stale pre-step A reading leakage).
@@ -418,6 +418,20 @@ namespace SourceIdentity
 				const int need = (std::max)(1, s_.classicalConfirmFrames);
 				if (classicalStreak_ >= need)
 				{
+					if (!confirmAllowed)
+					{
+						// Gated (E1c criterion 4): report what would happen, change nothing; the streak restarts so one
+						// episode is counted once.
+						++c_.classicalWouldConfirm;
+						classicalStreak_ = 0;
+						o.state = state_;
+						o.blocksEntryOrMove = true;
+						o.pullNextEval = true;
+						o.actionFromTimeUs = markTimeUs_;
+						o.classicalWouldConfirm = true;
+						o.classicalWouldAction = WouldConfirmAction(rx, ry, ctx);
+						return o;
+					}
 					++c_.confirmedByClassical;
 					return ConfirmMark(f.timeUs, rx, ry, StepMarkReason::ConfirmedByClassicalPair, ctx);
 				}
@@ -573,6 +587,14 @@ namespace SourceIdentity
 				const double lry = static_cast<double>(ctx.ny) / static_cast<double>(ctx.Ny);
 				return rx > lrx * (1.0 + s_.ratioChangeTolerance) ||
 					ry > lry * (1.0 + s_.ratioChangeTolerance);
+			}
+
+			// The action ConfirmMark would take for a confirmation at (rx, ry), without changing any state (same rule).
+			StepMarkAction WouldConfirmAction(double rx, double ry, const StepMarkLatchContext& ctx) const
+			{
+				if (!ctx.latched)
+					return StepMarkAction::ConfirmVoidOnly;
+				return IsLargerThanLatch(rx, ry, ctx) ? StepMarkAction::ConfirmVoidAndRelease : StepMarkAction::ConfirmVoidAndChallenge;
 			}
 
 			void AppendBucket(const TentativeEvalRecord& rec)

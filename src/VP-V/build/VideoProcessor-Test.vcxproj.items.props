@@ -7,6 +7,13 @@
   against the project).
 -->
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- SID fix (review M3): the test / replay project is the source-identity EVALUATION build: construction settings may open a
+       closed measurement gate here (identity/chain/SidGates.h kEvaluationBuild); the product projects never define this. -->
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>VP_SID_EVALUATION_BUILD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DolbyVisionTrimsTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\FileSideDataTests.cpp" />

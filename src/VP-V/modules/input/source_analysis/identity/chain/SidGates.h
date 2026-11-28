@@ -38,6 +38,15 @@ namespace SourceIdentity
 			constexpr bool kDitherFloorNullCalibrated = false;          // Tracker::Settings::ditherFloorDetailAbove
 			constexpr bool kHdrPerceptualFloorNullCalibrated = false;   // TileInput::hdrPerceptualNoiseFloor
 
+			// Review M3: gated features given at CONSTRUCTION are honoured only in an evaluation build (the test / replay project
+			// defines VP_SID_EVALUATION_BUILD; the renderer, Lib and GUI projects do not). In a production build they are refused like
+			// a runtime request, so no seam compiled into the product can open a gate.
+#if defined(VP_SID_EVALUATION_BUILD)
+			constexpr bool kEvaluationBuild = true;
+#else
+			constexpr bool kEvaluationBuild = false;
+#endif
+
 			enum GateBit : uint32_t
 			{
 				kGateJointLatch = 1u << 0,

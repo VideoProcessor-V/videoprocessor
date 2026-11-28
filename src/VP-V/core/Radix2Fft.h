@@ -112,6 +112,41 @@ namespace VpCore
 			}
 		}
 
+		// The PSD building blocks the analysis code shares (review M5): one demeaned, windowed, zero-padded segment transform
+		// and the |X|^2 band accumulation. Arithmetic order = the four private Welch loops they replace (bit-identical).
+		//   seg: winLen samples; win: winLen weights; re / im: n entries (winLen <= n). The mean is taken over the winLen samples.
+		inline void WindowedSegmentSpectrum(const double* seg, int winLen, const double* win, size_t n, const size_t* bitRev,
+			const double* twRe, const double* twIm, double* re, double* im)
+		{
+			double mean = 0.0;
+			for (int i = 0; i < winLen; ++i)
+				mean += seg[i];
+			mean /= static_cast<double>(winLen);
+			for (size_t i = 0; i < n; ++i)
+			{
+				re[i] = (static_cast<int>(i) < winLen) ? (seg[i] - mean) * win[i] : 0.0;
+				im[i] = 0.0;
+			}
+			Forward(re, im, bitRev, twRe, twIm, n);
+		}
+
+		// psd[k] += |X_k|^2 for k in [kLo, kHi]; oneSided doubles every bin except DC (k == 0) and Nyquist (k == half).
+		inline void AccumulatePower(const double* re, const double* im, int kLo, int kHi, int half, bool oneSided, double* psd)
+		{
+			for (int k = kLo; k <= kHi; ++k)
+			{
+				const double rk = re[static_cast<size_t>(k)];
+				const double ik = im[static_cast<size_t>(k)];
+				if (oneSided)
+				{
+					const double weight = (k == 0 || k == half) ? 1.0 : 2.0;
+					psd[static_cast<size_t>(k)] += (rk * rk + ik * ik) * weight;
+				}
+				else
+					psd[static_cast<size_t>(k)] += rk * rk + ik * ik;
+			}
+		}
+
 		// A cached plan for one length (rebuilt only when the length changes; no allocation at a steady length).
 		struct Plan
 		{

@@ -634,23 +634,9 @@ namespace SourceIdentity
 				bool done = false;
 				while (!done)
 				{
-					double mean = 0.0;
-					for (int i = 0; i < winLen; ++i)
-						mean += line[start + i];
-					mean /= static_cast<double>(winLen);
-
-					for (int i = 0; i < fftN; ++i)
-					{
-						re[static_cast<size_t>(i)] = (i < winLen) ? (line[start + i] - mean) * win[static_cast<size_t>(i)] : 0.0;
-						im[static_cast<size_t>(i)] = 0.0;
-					}
-					VpCore::Radix2Fft::Forward(re, im, bitRev, twRe, twIm, n);
-					for (int k = kLo; k <= kHi; ++k)
-					{
-						const double rk = re[static_cast<size_t>(k)];
-						const double ik = im[static_cast<size_t>(k)];
-						psd[static_cast<size_t>(k)] += rk * rk + ik * ik;
-					}
+					// Review M5: the shared U27 segment transform and PSD accumulation (core/Radix2Fft.h).
+					VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, winLen, win, n, bitRev, twRe, twIm, re, im);
+					VpCore::Radix2Fft::AccumulatePower(re, im, kLo, kHi, half, false, psd);
 					++totalSegs;
 
 					if (lsH.length <= fftN)

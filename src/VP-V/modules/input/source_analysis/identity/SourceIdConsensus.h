@@ -79,7 +79,7 @@ namespace SourceIdentity
 		int64_t abrWindowUs = 8000000;       // after an ABR boundary ...
 		int64_t abrDwellUs = 500000;         // ... the dwell is this long (a rendition switch is sudden)
 		double ratioTolerance = 0.03;        // relative; ratios within it are the same value
-		// Stage S2 (Owner-approved OD-1, default OFF; M2 fix): when true, ClassicalResolution alone NEVER steps an axis
+		// Stage S2 (OD-1 = owner decision A; forced on whenever the chain voter is wired, SID fix M3): when true, ClassicalResolution alone NEVER steps an axis
 		// LOWER (neither native -> upscaled nor upscaled -> lower-upscaled, logged/counted visibly as "would-be (classical only)");
 		// Chain alone and Joint (Classical + Chain) remain full entry/move paths; steps UP and releases to native are never blocked.
 		bool blockClassicalAloneEntry = false;
@@ -462,7 +462,7 @@ namespace SourceIdentity
 			if (fr.voters < needVoters)
 				return Hold(fr, st, "held: too few voters");
 
-			// Stage S2 (Owner-approved OD-1, default OFF; M2 fix): classical alone NEVER steps an axis LOWER
+			// Stage S2 (OD-1 = owner decision A; SID fix M3): classical alone NEVER steps an axis LOWER
 			// (neither native -> upscaled nor upscaled -> lower-upscaled such as 0.5 -> 0.25) without a chain witness.
 			// Chain alone and Joint (Classical + Chain) remain full entry/move paths; steps UP and releases back to
 			// native (cand.value > cur) are never blocked.

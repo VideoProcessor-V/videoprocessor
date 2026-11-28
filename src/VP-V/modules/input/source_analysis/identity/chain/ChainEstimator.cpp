@@ -184,7 +184,7 @@ namespace SourceIdentity
 			// SID fix 2026-11-28: measurement gates (SidGates.h). gatedRuntimeMask = features a runtime setter asked for and was refused;
 			// evaluationMask = gated features honoured because they came with the construction settings (offline evaluation only).
 			std::atomic<uint32_t> gatedRuntimeMask{ 0u };
-			std::atomic<uint64_t> cGatedRuntimeRequests{ 0 }, cLiveFloorHeldNoNull{ 0 };
+			std::atomic<uint64_t> cGatedRuntimeRequests{ 0 }, cLiveFloorHeldNoNull{ 0 }, cAbrMarksForJoint{ 0 };
 			uint32_t evaluationMask = 0u;
 			int64_t lastAbrMarkUs = -1;              // SID fix H2: t0 of the newest ABR step mark (joint entry pre-step guard)
 			bool lastClassicalOnlyBlocked = false;   // SID fix M8: the classical-only refusal notice is posted on its edge only
@@ -367,17 +367,40 @@ namespace SourceIdentity
 				wantStaticRankA.store(reqStaticPatchRank.enabled && !reqOriginal, std::memory_order_release);
 				if (cfg.hdrNoise.enabled)
 					cfg.verifier.hdrNoise = cfg.hdrNoise;
-				// SID fix: gated features that arrive with the construction settings are the offline-evaluation path (SidGates.h);
-				// they are honoured and shown as "EVALUATION ONLY".
-				const bool gatedOn[5] = { reqHdrNoise.enabled, reqNeuralSr.enabled, reqInterlaced.enabled, reqStaticPatchRank.enabled,
-					reqEwaJinc.enabled };
-				const uint32_t gatedBit[5] = { Gates::kGateHdrNoise, Gates::kGateNeuralSr, Gates::kGateInterlaced, Gates::kGateStaticPatchRank,
-					Gates::kGateEwaJinc };
-				if (reqJointLatch.enabled && !Gates::Open(Gates::kGateJointLatch))
-					evaluationMask |= Gates::kGateJointLatch;
-				for (int g = 0; g < 5; ++g)
-					if (gatedOn[g] && !Gates::Open(gatedBit[g]))
-						evaluationMask |= gatedBit[g];
+				// SID fix + review M3: gated features that arrive with the construction settings are honoured only in an evaluation
+				// build (shown "EVALUATION ONLY"); a production build refuses them like a runtime request (counted, shown).
+				{
+					EstimatorSettings gated;
+					gated.jointLatch = reqJointLatch;
+					gated.hdrNoise = reqHdrNoise;
+					gated.neuralSr = reqNeuralSr;
+					gated.interlaced = reqInterlaced;
+					gated.staticPatchRank = reqStaticPatchRank;
+					gated.ewaJinc = reqEwaJinc;
+					uint32_t held = 0u;
+					ApplyConstructionGates(gated, Gates::kEvaluationBuild, held, evaluationMask);
+					if (held != 0u)
+					{
+						reqJointLatch = gated.jointLatch;
+						reqHdrNoise = gated.hdrNoise;
+						reqNeuralSr = gated.neuralSr;
+						reqInterlaced = gated.interlaced;
+						reqStaticPatchRank = gated.staticPatchRank;
+						reqEwaJinc = gated.ewaJinc;
+						cfg.jointLatch = gated.jointLatch;
+						cfg.hdrNoise = gated.hdrNoise;
+						cfg.verifier.hdrNoise = gated.hdrNoise;
+						cfg.neuralSr = gated.neuralSr;
+						cfg.interlaced = gated.interlaced;
+						cfg.staticPatchRank = gated.staticPatchRank;
+						cfg.ewaJinc = gated.ewaJinc;
+						wantInterlacedA.store(false, std::memory_order_release);
+						wantEwaJincA.store(false, std::memory_order_release);
+						wantStaticRankA.store(false, std::memory_order_release);
+						gatedRuntimeMask.fetch_or(held, std::memory_order_acq_rel);
+						cGatedRuntimeRequests.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
 				safetyA.store(reqSafety || reqJointLatch.enabled, std::memory_order_release);
 				for (int a = 0; a < 2; ++a)
 				{
@@ -524,6 +547,22 @@ namespace SourceIdentity
 				}
 				Wake();
 			}
+
+#if defined(VP_SID_EVALUATION_BUILD)
+			void SetJointLatchUngated(const JointLatchSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqJointLatch = s;
+					if (s.enabled && !Gates::Open(Gates::kGateJointLatch))
+						evaluationMask |= Gates::kGateJointLatch;
+					safetyA.store(reqSafety || reqJointLatch.enabled, std::memory_order_release);
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+#endif
 
 			JointLatchSettings GetJointLatch() const
 			{
@@ -940,8 +979,8 @@ namespace SourceIdentity
 				bool pullForward = false;
 				{
 					std::lock_guard<std::mutex> lk(m);
-					if (!reqStepMark.enabled)
-						return;
+					if (!reqStepMark.enabled && !reqJointLatch.enabled)
+						return;   // SID fix (review M4): the joint latch's pre-step guard also needs the ABR marks
 					AbrStepEventRec rec;
 					rec.seq = seq;
 					rec.t0Us = t0Us;
@@ -2044,6 +2083,7 @@ namespace SourceIdentity
 					s2StepCounters.confirmedByChain += c.confirmedByChain - stepMarkBase.confirmedByChain;
 					s2StepCounters.confirmedByClassical += c.confirmedByClassical - stepMarkBase.confirmedByClassical;
 					s2StepCounters.classicalFramesIgnoredByGate += c.classicalFramesIgnoredByGate - stepMarkBase.classicalFramesIgnoredByGate;   // SID fix H2
+					s2StepCounters.classicalWouldConfirm += c.classicalWouldConfirm - stepMarkBase.classicalWouldConfirm;   // SID fix H2 (review M1)
 					s2StepCounters.immediateReleases += c.immediateReleases - stepMarkBase.immediateReleases;
 					s2StepCounters.challengesOpened += c.challengesOpened - stepMarkBase.challengesOpened;
 					s2StepCounters.challengesCleared += c.challengesCleared - stepMarkBase.challengesCleared;
@@ -2504,7 +2544,7 @@ namespace SourceIdentity
 					classical[0] = classicalRatio[0];
 					classical[1] = classicalRatio[1];
 					cf = classicalFresh;
-					if (stepMarkOn && !abrStepEvents.empty())
+					if ((stepMarkOn || jointLatchOn) && !abrStepEvents.empty())
 					{
 						for (size_t i = 0; i < abrStepEvents.size();)
 						{
@@ -2593,6 +2633,14 @@ namespace SourceIdentity
 					return ctx;
 				};
 				DiagEvalExtra diagExtra;
+				// SID fix H2 / review M4: the newest ABR mark for the joint latch's pre-step guard, with or without the step mark
+				// (any mark at or above the step mark's ratio threshold, confirmed or not).
+				for (size_t i = 0; i < abrStepsNow.size(); ++i)
+					if (std::fabs(abrStepsNow[i].ratioStep) >= cfg.stepMark.minRatioStep && abrStepsNow[i].t0Us > lastAbrMarkUs)
+					{
+						lastAbrMarkUs = abrStepsNow[i].t0Us;
+						cAbrMarksForJoint.fetch_add(1, std::memory_order_relaxed);
+					}
 				if (stepMarkOn)
 				{
 					if (areaChanged)
@@ -2605,11 +2653,7 @@ namespace SourceIdentity
 						stepMark.Reset(StepMarkReason::ResetOnCut);
 					}
 					for (size_t i = 0; i < abrStepsNow.size(); ++i)
-					{
 						stepMark.OnAbrStep(abrStepsNow[i].t0Us, abrStepsNow[i].ratioStep);
-						if (std::fabs(abrStepsNow[i].ratioStep) >= cfg.stepMark.minRatioStep && abrStepsNow[i].t0Us > lastAbrMarkUs)
-							lastAbrMarkUs = abrStepsNow[i].t0Us;   // SID fix H2: any mark (it may yet be cancelled)
-					}
 					// H1: deduplicate classical frames so one stale snapshot can never be counted as two consecutive frames.
 					const bool cfIsNew = cf.valid &&
 						((cf.frameSeq > 0 && cf.frameSeq != lastStepMarkClassicalSeq) ||
@@ -2716,6 +2760,7 @@ namespace SourceIdentity
 				bool empValid[2] = { false, false };
 				bool empFallback = false;
 				double liveFloorCandidate = -1.0;   // SID fix M7
+				EvaluationDetail::SotaRaw sotaRaw;   // SOTA raw scores of this evaluation (observer diagnostics only)
 				bool haveDepthEmpFloor = false;
 				double empFloorForDepth = 0.0;
 				auto recordDepthFloor = [&](const EmpiricalFloorResult& ef, const EdgeStatsSettings& efCfg) {
@@ -3025,6 +3070,13 @@ namespace SourceIdentity
 						{
 							const NeuralSrResult nsr = NeuralSrWitness::Evaluate(
 								run[a].ls, nsrCands[ni], minLtiStat, floorCodes, cfg.neuralSr, neuralSrWs[a], nsrPrepared);
+							sotaRaw.nsrRan[a] = true;   // raw-score diagnostics (observer only)
+							sotaRaw.nsrN[a] = nsrCands[ni];
+							sotaRaw.nsrVerdict[a] = static_cast<int>(nsr.verdict);
+							sotaRaw.nsrBicoherence[a] = nsr.edgePhaseBicoherence;
+							sotaRaw.nsrEdgeToInteriorHf[a] = nsr.edgeToInteriorHfRatio;
+							sotaRaw.nsrKurtosis[a] = nsr.hfKurtosis;
+							sotaRaw.nsrDropExcess[a] = nsr.interiorSpectralDropExcessDecades;
 							if (nsr.neuralUpscaled)
 							{
 								neuralSrHit[a] = true;
@@ -3124,6 +3176,9 @@ namespace SourceIdentity
 						}
 						bobRes = AnalyzeMotionBob(bi, &run[0].ls, floorCodes, s.seq, cfg.interlaced, interlacedWs);
 						ranBob = true;
+						sotaRaw.intlBobRan = true;
+						sotaRaw.bobAxisVOverH = bobRes.axisRatioVOverH;
+						sotaRaw.bobHorizSnr = bobRes.horizAboveHalfSnr;
 						interlacedRes = bobRes;
 					}
 					if (!interlacedRes.interlacedDetected && job.frame.Valid())
@@ -3190,6 +3245,11 @@ namespace SourceIdentity
 						if (lsForRank == nullptr)
 							continue;
 						staticRankRes[a] = SubmitFrame(*lsForRank, floorCodes, cfg.staticPatchRank, staticRankWs[a]);
+						sotaRaw.rankValid[a] = staticRankRes[a].valid;
+						sotaRaw.rankEffective[a] = staticRankRes[a].effectiveRank;
+						sotaRaw.rankStaticFrames[a] = staticRankRes[a].staticFramesUsed;
+						sotaRaw.rankCliffRatio[a] = staticRankRes[a].cliffRatio;
+						sotaRaw.rankTrailingShare[a] = staticRankRes[a].trailingEnergyShare;
 						cStaticRankEvals.fetch_add(1, std::memory_order_relaxed);
 						if (staticRankRes[a].rankCliffDetected)
 							cStaticRankCliffsDetected.fetch_add(1, std::memory_order_relaxed);
@@ -3243,6 +3303,12 @@ namespace SourceIdentity
 							ewaPatchBuf.data(), ps, ps, ps, ox, oy,
 							s.active.w, bestN[0], s.active.h, bestN[1],
 							bestPhase[0], bestPhase[1], floorCodes, cfg.ewaJinc, ewaJincWs);
+						sotaRaw.ewaRan = er.valid;
+						sotaRaw.ewaVerdict = static_cast<int>(er.verdict);
+						sotaRaw.ewaStat = er.statEwa;
+						sotaRaw.ewaSepLanczos3 = er.statSepLanczos3;
+						sotaRaw.ewaSepBicubic = er.statSepBicubic;
+						sotaRaw.ewaMargin = er.ewaMarginOverSeparable;
 						if (er.valid && er.verdict == EwaProbeVerdict::EwaJinc)
 						{
 							ewaJincVerified = true;
@@ -3438,6 +3504,15 @@ namespace SourceIdentity
 					d.cachedMB = static_cast<double>(verifier->CachedBytes() + probeVerifier->CachedBytes()) / 1048576.0;
 					d.empiricalFloorMode = effFloorMode;
 					d.theoreticalFloorCodes = theoreticalFloorCodes;
+					if (interlacedRes.kind != InterlacedKind::None || weaveRes.kind != InterlacedKind::None)
+					{
+						sotaRaw.intlKind = static_cast<int>(interlacedRes.kind);
+						sotaRaw.weaveCombRatio = weaveRes.weaveCombRatio;
+						sotaRaw.weaveFlatToEdge = weaveRes.flatToEdgeCombRatio;
+						sotaRaw.weaveStride = weaveRes.weaveStride;
+					}
+					sotaRaw.intlWeaveRan = ranWeave;
+					d.sota = sotaRaw;
 					d.empiricalFloorCodes[0] = empFloor[0];
 					d.empiricalFloorCodes[1] = empFloor[1];
 					d.empiricalFloorValid[0] = empValid[0];
@@ -3950,6 +4025,7 @@ namespace SourceIdentity
 				c.abrStepEventsEvicted = cAbrStepEventsEvicted.load(std::memory_order_relaxed);
 				c.gatedRuntimeRequests = cGatedRuntimeRequests.load(std::memory_order_relaxed);
 				c.liveFloorHeldNoCalibratedNull = cLiveFloorHeldNoNull.load(std::memory_order_relaxed);
+				c.abrMarksForJoint = cAbrMarksForJoint.load(std::memory_order_relaxed);
 				c.hdrLinearizedEvals = cHdrLinearizedEvals.load(std::memory_order_relaxed);
 				c.hdrDarkToeClamps = cHdrDarkToeClamps.load(std::memory_order_relaxed);
 				c.neuralSrDetections = cNeuralSrDetections.load(std::memory_order_relaxed);
@@ -4054,6 +4130,31 @@ namespace SourceIdentity
 		bool ChainEstimator::SafetyRules() const { return st_->safetyA.load(std::memory_order_acquire); }
 		void ChainEstimator::SetLatchAbrStepTrigger(bool on) { st_->SetAbr(on); }
 		void ChainEstimator::SetJointLatchSettings(const JointLatchSettings& s) { st_->SetJointLatch(s); }
+#if defined(VP_SID_EVALUATION_BUILD)
+		void ChainEstimator::SetJointLatchSettingsForEvaluation(const JointLatchSettings& s) { st_->SetJointLatchUngated(s); }
+#endif
+
+		void ApplyConstructionGates(EstimatorSettings& s, bool evaluationBuild, uint32_t& held, uint32_t& evaluation)
+		{
+			held = 0u;
+			evaluation = 0u;
+			struct Item { bool* enabled; uint32_t bit; };
+			const Item items[6] = { { &s.jointLatch.enabled, Gates::kGateJointLatch }, { &s.hdrNoise.enabled, Gates::kGateHdrNoise },
+				{ &s.neuralSr.enabled, Gates::kGateNeuralSr }, { &s.interlaced.enabled, Gates::kGateInterlaced },
+				{ &s.staticPatchRank.enabled, Gates::kGateStaticPatchRank }, { &s.ewaJinc.enabled, Gates::kGateEwaJinc } };
+			for (const Item& it : items)
+			{
+				if (!*it.enabled || Gates::Open(it.bit))
+					continue;
+				if (evaluationBuild)
+					evaluation |= it.bit;
+				else
+				{
+					*it.enabled = false;
+					held |= it.bit;
+				}
+			}
+		}
 		JointLatchSettings ChainEstimator::GetJointLatchSettings() const { return st_->GetJointLatch(); }
 		void ChainEstimator::SetStepMarkSettings(const StepMarkSettings& s) { st_->SetStepMark(s); }
 		StepMarkSettings ChainEstimator::GetStepMarkSettings() const { return st_->GetStepMark(); }

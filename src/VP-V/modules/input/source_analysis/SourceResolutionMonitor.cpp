@@ -840,12 +840,14 @@ if (tile < int(tiles) && g.y < ts) {
 		return true;
 	}
 
+#if defined(VP_SID_EVALUATION_BUILD)
 	void Monitor::SetChainEstimatorForTest(std::unique_ptr<SourceIdentity::Chain::ChainEstimator> estimator)
 	{
 		if (!estimator || chainEnabled.load(std::memory_order_acquire)) return;   // never swapped under a running chain
 		chainEst->Stop();
 		chainEst = std::move(estimator);
 	}
+#endif
 
 	void Monitor::RequestChainEvidenceDump(const std::string& why) { chainEst->RequestEvidenceDump(why); }
 	bool Monitor::TakeChainNotice(std::string& text) { return chainEst->TakeNotice(text); }

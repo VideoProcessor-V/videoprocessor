@@ -284,27 +284,6 @@ namespace SourceIdentity
 				return true;
 			}
 
-			struct FftTwiddles
-			{
-				size_t fftN = 0;
-				std::vector<size_t> bitRev;
-				std::vector<double> re; // size fftN - 1: stage offset = halfLen - 1
-				std::vector<double> im;
-
-				void Build(size_t n)
-				{
-					fftN = n;
-					bitRev.assign(n, 0u);
-					re.assign(n > 0 ? n - 1 : 0, 0.0);
-					im.assign(n > 0 ? n - 1 : 0, 0.0);
-					if (n == 0)
-						return;
-					// SID fix M4: the shared U27 unit (core/Radix2Fft.h) builds the tables.
-					VpCore::Radix2Fft::BuildBitReverse(n, bitRev.data());
-					VpCore::Radix2Fft::BuildStageTwiddles(n, re.data(), im.data());
-				}
-			};
-
 			// Selects FFT length in {64, 128, 256, 512, 1024}: largest power of two <= min(length, 1024),
 			// or 64 (zero-padded with Hann window over length) when 32 <= length < 64.
 			inline int ChooseFftLength(int length)
@@ -341,8 +320,8 @@ namespace SourceIdentity
 				if (!(winEnergy > 0.0))
 					return false;
 
-				FftTwiddles tw;
-				tw.Build(static_cast<size_t>(outFftN));
+				VpCore::Radix2Fft::Plan tw;   // review L6: the shared plan replaces the private twiddle struct
+				tw.Ensure(static_cast<size_t>(outFftN));
 
 				// Deterministic segment start offsets covering the full line.
 				std::vector<int> segStarts;
@@ -376,24 +355,10 @@ namespace SourceIdentity
 					for (size_t si = 0; si < segStarts.size(); ++si)
 					{
 						const int start = segStarts[si];
-						double mean = 0.0;
-						for (int i = 0; i < winLen; ++i)
-							mean += line[start + i];
-						mean /= static_cast<double>(winLen);
-
-						for (int i = 0; i < outFftN; ++i)
-						{
-							re[static_cast<size_t>(i)] = (i < winLen) ? (line[start + i] - mean) * win[static_cast<size_t>(i)] : 0.0;
-							im[static_cast<size_t>(i)] = 0.0;
-						}
-						VpCore::Radix2Fft::Forward(re.data(), im.data(), tw.bitRev.data(), tw.re.data(), tw.im.data(), re.size());
-						for (int k = 0; k <= half; ++k)
-						{
-							const double rk = re[static_cast<size_t>(k)];
-							const double ik = im[static_cast<size_t>(k)];
-							const double weight = (k == 0 || k == half) ? 1.0 : 2.0;
-							outPsd[static_cast<size_t>(k)] += (rk * rk + ik * ik) * weight;
-						}
+						// Review M5: the shared U27 segment transform and PSD accumulation (core/Radix2Fft.h).
+						VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, winLen, win.data(), re.size(), tw.bitRev.data(), tw.twRe.data(),
+							tw.twIm.data(), re.data(), im.data());
+						VpCore::Radix2Fft::AccumulatePower(re.data(), im.data(), 0, half, half, true, outPsd.data());
 						++totalSegs;
 					}
 				}

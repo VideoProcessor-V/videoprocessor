@@ -139,7 +139,7 @@ namespace SourceIdentity
 			: s_(s), consensus_(s.consensus), detector_(s.detector), notice_(s.notice), signal_(s.quality) {}
 
 		void SetConsensusOn(bool on) { consensusOn_ = on; }
-		// Stage S2 (Owner-approved OD-1, default OFF): blocks ClassicalResolution from entering upscaled alone.
+		// Stage S2 (OD-1 = owner decision A): FORCES ON the block on ClassicalResolution entering upscaled alone; it is applied anyway whenever the chain voter is wired (SID fix M3), so false only matters without a chain.
 		void SetBlockClassicalAloneEntry(bool on)
 		{
 			s_.consensus.blockClassicalAloneEntry = on;

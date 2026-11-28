@@ -483,23 +483,10 @@ namespace SourceIdentity
 						for (size_t si = 0; si < segStarts.size(); ++si)
 						{
 							const int start = segStarts[si];
-							double mean = 0.0;
-							for (int i = 0; i < curWinLen; ++i)
-								mean += line[start + i];
-							mean /= static_cast<double>(curWinLen);
-							for (int i = 0; i < fftN; ++i)
-							{
-								re[static_cast<size_t>(i)] = (i < curWinLen) ? (line[start + i] - mean) * win[static_cast<size_t>(i)] : 0.0;
-								im[static_cast<size_t>(i)] = 0.0;
-							}
-							VpCore::Radix2Fft::Forward(re.data(), im.data(), ws.fftBitRev.data(), ws.fftTwRe.data(), ws.fftTwIm.data(), re.size());
-							for (int k = 0; k <= half; ++k)
-							{
-								const double rk = re[static_cast<size_t>(k)];
-								const double ik = im[static_cast<size_t>(k)];
-								const double weight = (k == 0 || k == half) ? 1.0 : 2.0;
-								psd[static_cast<size_t>(k)] += (rk * rk + ik * ik) * weight;
-							}
+							// Review M5: the shared U27 segment transform and PSD accumulation (core/Radix2Fft.h).
+							VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, curWinLen, win.data(), re.size(), ws.fftBitRev.data(),
+								ws.fftTwRe.data(), ws.fftTwIm.data(), re.data(), im.data());
+							VpCore::Radix2Fft::AccumulatePower(re.data(), im.data(), 0, half, half, true, psd.data());
 							++totalSegs;
 						}
 					}
@@ -1630,23 +1617,10 @@ namespace SourceIdentity
 								const double* line = ls.Line(li);
 								for (int start = 0; start + curWinLen <= ls.length; start += curWinLen)
 								{
-									double mean = 0.0;
-									for (int i = 0; i < curWinLen; ++i)
-										mean += line[start + i];
-									mean /= static_cast<double>(curWinLen);
-									for (int i = 0; i < fftN; ++i)
-									{
-										re[static_cast<size_t>(i)] = (i < curWinLen) ? (line[start + i] - mean) * win[static_cast<size_t>(i)] : 0.0;
-										im[static_cast<size_t>(i)] = 0.0;
-									}
-									VpCore::Radix2Fft::Forward(re.data(), im.data(), ws.fftBitRev.data(), ws.fftTwRe.data(), ws.fftTwIm.data(), re.size());
-									for (int k = 0; k <= half; ++k)
-									{
-										const double rk = re[static_cast<size_t>(k)];
-										const double ik = im[static_cast<size_t>(k)];
-										const double weight = (k == 0 || k == half) ? 1.0 : 2.0;
-										psd[static_cast<size_t>(k)] += (rk * rk + ik * ik) * weight;
-									}
+									// Review M5: the shared U27 segment transform and PSD accumulation (core/Radix2Fft.h).
+									VpCore::Radix2Fft::WindowedSegmentSpectrum(line + start, curWinLen, win.data(), re.size(), ws.fftBitRev.data(),
+										ws.fftTwRe.data(), ws.fftTwIm.data(), re.data(), im.data());
+									VpCore::Radix2Fft::AccumulatePower(re.data(), im.data(), 0, half, half, true, psd.data());
 									++totalSegs;
 								}
 							}

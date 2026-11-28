@@ -116,6 +116,10 @@ namespace SourceIdentity
 			int repeatCap = 16;                  // pending repeat marks kept
 		};
 
+		// Review M3: applies the measurement gates to CONSTRUCTION settings. evaluationBuild = Gates::kEvaluationBuild in the estimator;
+		// false strips every closed-gate feature (bits returned in `held`), true keeps them (bits returned in `evaluation`).
+		void ApplyConstructionGates(EstimatorSettings& s, bool evaluationBuild, uint32_t& held, uint32_t& evaluation);
+
 		// Exact-stage lines of one axis for this evaluation (0 = all sampled lines): latchedExactLines while both axes are confident and the
 		// monitor holds nothing out (latchedMode); confidentAxisExactLines for a confident axis whose OTHER axis is not (the lever, off by
 		// default); otherwise all lines. Both confident without latchedMode (N2: natives held out) re-tests on all lines.
@@ -225,6 +229,7 @@ namespace SourceIdentity
 			// S3 Live empirical floor was held to shadow because no calibrated depth null exists for it (M7).
 			uint64_t gatedRuntimeRequests = 0;
 			uint64_t liveFloorHeldNoCalibratedNull = 0;
+			uint64_t abrMarksForJoint = 0;          // ABR marks taken as the joint latch's newest pre-step mark (review M4)
 			// SOTA #1-#3 counters (zero while switches are OFF):
 			uint64_t hdrLinearizedEvals = 0;
 			uint64_t hdrDarkToeClamps = 0;
@@ -288,6 +293,26 @@ namespace SourceIdentity
 			BitDepthClass nullTableDepthClass = BitDepthClass::Unknown;
 			// SOTA #4 diagnostic visibility (false / 1.0 while staticPatchRank.enabled == false):
 			bool staticRankCliffDetected[2] = { false, false };
+			// SOTA #2-#5 raw statistics of this evaluation (owner 11-28: per-detector raw scores for the replay; diagnostic only,
+			// filled only while the detector is enabled, never read by a decision). Per axis [0] = H, [1] = V where it applies.
+			struct SotaRaw
+			{
+				bool nsrRan[2] = { false, false };
+				int nsrN[2] = { 0, 0 };              // candidate of the reported result (the hit, or the last evaluated)
+				int nsrVerdict[2] = { 0, 0 };        // NeuralSrVerdict
+				double nsrBicoherence[2] = { 0, 0 }, nsrEdgeToInteriorHf[2] = { 0, 0 }, nsrKurtosis[2] = { 0, 0 }, nsrDropExcess[2] = { 0, 0 };
+				bool intlBobRan = false, intlWeaveRan = false;
+				int intlKind = 0;                    // InterlacedKind of the reported result
+				double bobAxisVOverH = 0, bobHorizSnr = 0, weaveCombRatio = 0, weaveFlatToEdge = 0;
+				int weaveStride = 0;
+				bool rankValid[2] = { false, false };
+				int rankEffective[2] = { 0, 0 }, rankStaticFrames[2] = { 0, 0 };
+				double rankCliffRatio[2] = { 0, 0 }, rankTrailingShare[2] = { 0, 0 };
+				bool ewaRan = false;
+				int ewaVerdict = 0;
+				double ewaStat = 0, ewaSepLanczos3 = 0, ewaSepBicubic = 0, ewaMargin = 0;
+			};
+			SotaRaw sota;
 			double staticRankEstimatedRatio[2] = { 1.0, 1.0 };
 			AxisDetail axis[2];
 		};
@@ -372,6 +397,11 @@ namespace SourceIdentity
 			void SetLatchAbrStepTrigger(bool on);
 			// ---- Stage S2 opt-in controls (all default OFF; applied cleanly at next start / epoch bump) -------------------------
 			void SetJointLatchSettings(const JointLatchSettings& s);
+#if defined(VP_SID_EVALUATION_BUILD)
+			// Evaluation builds only (tests, replay): a runtime joint-latch request that bypasses the measurement gate. Not compiled
+			// into the product.
+			void SetJointLatchSettingsForEvaluation(const JointLatchSettings& s);
+#endif
 			JointLatchSettings GetJointLatchSettings() const;
 			void SetStepMarkSettings(const StepMarkSettings& s);
 			StepMarkSettings GetStepMarkSettings() const;

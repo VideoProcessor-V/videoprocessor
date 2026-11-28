@@ -481,17 +481,9 @@ namespace SourceIdentity
 					for (int segIdx = 0; segIdx < segsPerLine; ++segIdx)
 					{
 						const int segStart = ws.preparedSegStarts[static_cast<size_t>(segIdx)];
-						double segMean = 0.0;
-						for (int s = 0; s < fftN; ++s)
-							segMean += line[segStart + s];
-						segMean /= static_cast<double>(fftN);
-
-						for (int s = 0; s < fftN; ++s)
-						{
-							ws.re[static_cast<size_t>(s)] = (line[segStart + s] - segMean) * ws.taperWin[static_cast<size_t>(s)];
-							ws.im[static_cast<size_t>(s)] = 0.0;
-						}
-						VpCore::Radix2Fft::Forward(ws.re.data(), ws.im.data(), ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), static_cast<size_t>(ws.fftN));
+						// Review M5: the shared U27 segment transform (core/Radix2Fft.h).
+						VpCore::Radix2Fft::WindowedSegmentSpectrum(line + segStart, fftN, ws.taperWin.data(), static_cast<size_t>(ws.fftN),
+							ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), ws.re.data(), ws.im.data());
 
 						const size_t baseOff = (static_cast<size_t>(lineIdx) * static_cast<size_t>(segsPerLine) + static_cast<size_t>(segIdx)) * nFft;
 						double* dstRe = &ws.preparedSpecRe[baseOff];
@@ -704,18 +696,9 @@ namespace SourceIdentity
 						int coveredEnd = margin;
 						for (int segStart = 0; ; )
 						{
-							double segMean = 0.0;
-							for (int s = 0; s < fftN; ++s)
-								segMean += line[segStart + s];
-							segMean /= static_cast<double>(fftN);
-
-							for (int s = 0; s < fftN; ++s)
-							{
-								ws.re[static_cast<size_t>(s)] = (line[segStart + s] - segMean) * ws.taperWin[static_cast<size_t>(s)];
-								ws.im[static_cast<size_t>(s)] = 0.0;
-							}
-
-							VpCore::Radix2Fft::Forward(ws.re.data(), ws.im.data(), ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), static_cast<size_t>(ws.fftN));
+							// Review M5: the shared U27 segment transform (core/Radix2Fft.h).
+							VpCore::Radix2Fft::WindowedSegmentSpectrum(line + segStart, fftN, ws.taperWin.data(), static_cast<size_t>(ws.fftN),
+								ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), ws.re.data(), ws.im.data());
 							for (size_t k = 0; k < nFft; ++k)
 							{
 								ws.specRe[k] = ws.re[k];

@@ -352,6 +352,7 @@ namespace SourceResolutionMonitor
 		void SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s);
 		void SetChainConventionProposals(bool on);
 		void SetChainEdgeStats(const SourceIdentity::Chain::EdgeStatsSettings& s, bool empiricalFloor = false);
+		// Review L2: FORCE-ON only. While the chain voter is wired the pipeline applies decision A (block) regardless; false matters only without a chain.
 		void SetSourceIdBlockClassicalAlone(bool on);
 		// SID r2: the single-axis re-base (exactly one axis wanted below native by the consensus) is OFF by default: the re-base needs
 		// BOTH axes (a single-axis reading is a codec-grid fluke far more often than a real anamorphic source). The detection is still
@@ -397,7 +398,10 @@ namespace SourceResolutionMonitor
 		// SID r2 N2: the no-cut ceiling's crossfade cue is still pending (as of the last AutoFactor(s) call; AutoFactors thread).
 		bool LatchCeilingCuePendingForTest() const { return latchCeilingPending; }
 		// Tests: replaces the (inert) estimator with one built with an injected clock / settings. Before SetChainEnabled(true) only.
+#if defined(VP_SID_EVALUATION_BUILD)
+		// Review M3: compiled into evaluation builds only (the test / replay project), never into the product.
 		void SetChainEstimatorForTest(std::unique_ptr<SourceIdentity::Chain::ChainEstimator> estimator);
+#endif
 		// Dump v4 (identity/SidDiagDump.h; written only while VP_SID_DUMP_V4_DIR is set, decision neutral): the file-name tag of the
 		// classical rows (<tag>.a_frames.csv: one row per analysed frame; <tag>.a_abr.csv: every ABR step event and every cut-confounded
 		// step) and of the monitor's own estimator (<tag>.monchain.b_*.csv); a new tag re-reads the variable at the next analysed frame.
