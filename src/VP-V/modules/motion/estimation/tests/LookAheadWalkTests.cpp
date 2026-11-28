@@ -697,20 +697,19 @@ namespace LookAheadWalkTest
 			Assert::AreEqual(0ull, impl.vectorEngine.motionAheadP1Deferred.load(), L"non-laned P1 must incur 0 deferrals");
 			set->SetLaneGranted(true);
 
-			// 3. Bounded deferral cap (LeadFor(depth=2, queuedAhead=2) == 2 passes):
-			//    Pass 1 & 2 defer seq 12; Pass 3 bypasses, engages visible "motion ahead P1" fallback, and submits seq 12.
-			runOne(12);
-			Assert::AreEqual(2ull, impl.vectorEngine.motionProducer->submitted.load(), L"pass 1 defers missing P1");
-			Assert::AreEqual(1ull, impl.vectorEngine.motionAheadP1Deferred.load());
-			Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"));
+			// 3. Bounded deferral cap (MotionAhead::LeadCapTracker::kLeadCapRun == 24 passes):
+			//    Passes 1..kLeadCapRun defer seq 12; pass kLeadCapRun + 1 bypasses, engages visible "motion ahead P1" fallback, and submits seq 12.
+			const unsigned long long cap = static_cast<unsigned long long>(MotionAhead::LeadCapTracker::kLeadCapRun);
+			for (unsigned long long pass = 1; pass <= cap; ++pass)
+			{
+				runOne(12);
+				Assert::AreEqual(2ull, impl.vectorEngine.motionProducer->submitted.load(), L"passes within kLeadCapRun defer missing P1");
+				Assert::AreEqual(pass, impl.vectorEngine.motionAheadP1Deferred.load());
+				Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"));
+			}
 
 			runOne(12);
-			Assert::AreEqual(2ull, impl.vectorEngine.motionProducer->submitted.load(), L"pass 2 defers missing P1 up to lead=2");
-			Assert::AreEqual(2ull, impl.vectorEngine.motionAheadP1Deferred.load());
-			Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"));
-
-			runOne(12);
-			Assert::AreEqual(3ull, impl.vectorEngine.motionProducer->submitted.load(), L"pass 3 hits lead cap and unblocks seq 12");
+			Assert::AreEqual(3ull, impl.vectorEngine.motionProducer->submitted.load(), L"pass after kLeadCapRun hits cap and unblocks seq 12");
 			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"), L"bypassing P1 deferral must engage visible fallback");
 
 			// 4. Subsequent frame seq 13 with Published P1 submits immediately and releases the fallback.
