@@ -192,6 +192,11 @@ namespace SchedulerNeverDropsTestsNs
 				// True default config: NO analysis_lane=on, NO resync_event=on, NO frame_analysis_store=on.
 				TempCfg cfg("");
 				SkeletonModule sk(cfg.Loader(), [&clockUs]() { return clockUs; });
+				VpSkeleton::CardProfile card;   // unit test has no render device: supply a card profile with room for the lane (cf. SkeletonModuleTests)
+				card.vramBudgetBytes = 1ull << 30;
+				card.systemRamFreeBytes = 1ull << 30;
+				card.uploadGBps = 10.0;
+				sk.SetCardForTesting(card);
 				sk.SetWorkerThreadsForTesting(false);
 				ResyncExtension resync;
 				FakeRenderer rend;

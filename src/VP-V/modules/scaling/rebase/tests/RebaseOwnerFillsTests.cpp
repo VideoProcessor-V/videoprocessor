@@ -453,7 +453,8 @@ namespace VideoProcessorTest
 			Assert::IsFalse(seg.Once(), L"OriginalPathway disables EntranceOnce");
 			Assert::IsFalse(memo.HasAheadDemands(), L"OriginalPathway clears P0/P6 ahead demand back to NoConsumer");
 			EntranceSegment::ClearP0Decision(&hostTag);
-			const AcquireResult rOrig = memo.Acquire(kP0RebaseDecision, 32, AcquireForm::Cpu);
+			memo.OnSeal(33);
+			const AcquireResult rOrig = memo.Acquire(kP0RebaseDecision, 33, AcquireForm::Cpu);
 			Assert::IsTrue(rOrig.cause == AcquireCause::OwnerDeclined, L"OriginalPathway leaves P0 inert");
 
 			seg.ReleaseDevice(gpu);
