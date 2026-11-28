@@ -1405,6 +1405,49 @@ namespace VideoProcessorTest
 	TEST_CLASS(ChromaCflModelTests)
 	{
 	public:
+		// Audit 2026-11-28 M7: the WGIF-style regulariser is LOCAL (the 3x3 luma variance over the regression window's own
+		// variance, bounded to [1 / (2r+1), 2r+1]), the documented design choice; on a flat window it is the plain guided filter
+		// (Gamma = 1), at a luma edge it regularises less (the slope a is closer to cov / var), and a far-away busy region does
+		// not change the result (no whole-picture normalisation, unlike the cited paper).
+		TEST_METHOD(WgifVariantGammaIsLocalAndBounded)
+		{
+			const int w = 48, h = 24, r = 2;
+			const double eps = 64.0, eps1 = (0.001 * 1023.0) * (0.001 * 1023.0);
+			auto make = [&](bool busyFar) {
+				ChromaUpscale::Plane y(w, h, 500.0), c(w, h, 400.0);
+				for (int yy = 0; yy < h; ++yy)
+					for (int x = 0; x < w; ++x)
+					{
+						const double step = x >= 12 ? 120.0 : 0.0;   // a luma edge at x = 12, chroma following it at half gain
+						y.at(x, yy) = 500.0 + step;
+						c.at(x, yy) = 400.0 + 0.5 * step;
+						if (busyFar && x >= 36)
+							y.at(x, yy) += ((x + yy) & 1) ? 90.0 : -90.0;   // a busy region far from the probes
+					}
+				return std::make_pair(y, c);
+			};
+			const auto quiet = make(false), busy = make(true);
+			const ChromaUpscale::Regression rq = ChromaUpscale::Regress(quiet.first, quiet.second, r, eps, 1, eps1);
+			const ChromaUpscale::Regression rb = ChromaUpscale::Regress(busy.first, busy.second, r, eps, 1, eps1);
+			// Locality: the probes at the edge (x = 11, 12) and on the flat (x = 4) do not see the far busy region.
+			for (int x : { 4, 11, 12 })
+				Assert::AreEqual(rq.a.at(x, 12), rb.a.at(x, 12), 1e-12, L"no whole-picture normalisation (local Gamma)");
+				// The regression slope stays inside [0, the true chroma / luma gain 0.5] everywhere (no overshoot from the edge-aware
+			// regulariser, on the step and on a thin line inside a smoother window).
+			ChromaUpscale::Plane ly(w, h, 500.0), lc(w, h, 400.0);
+			for (int yy = 0; yy < h; ++yy) { ly.at(24, yy) = 620.0; lc.at(24, yy) = 460.0; }
+			const ChromaUpscale::Regression rl = ChromaUpscale::Regress(ly, lc, r, eps, 1, eps1);
+			for (int x = 0; x < w; ++x)
+			{
+				Assert::IsTrue(rq.a.at(x, 12) >= -1e-9 && rq.a.at(x, 12) <= 0.5 + 1e-9, L"step: 0 <= a <= 0.5");
+				Assert::IsTrue(rl.a.at(x, 12) >= -1e-9 && rl.a.at(x, 12) <= 0.5 + 1e-9, L"thin line: 0 <= a <= 0.5");
+			}
+			Assert::IsTrue(rq.a.at(12, 12) > 0.1 && rl.a.at(24, 12) > 0.1, L"the regression follows the luma at the edge and the line");
+			// Flat window: a = 0 (no luma variation), b = the chroma mean.
+			Assert::AreEqual(0.0, rq.a.at(4, 12), 1e-12, L"flat window: no slope");
+			Assert::AreEqual(400.0, rq.b.at(4, 12), 1e-9, L"flat window: the chroma mean");
+		}
+
 		TEST_METHOD(ChromaCflFlatChromaStaysExact)
 		{
 			// A flat chroma plane is flat at every pixel, whatever the luma does, including the blacker-than-black (40) and

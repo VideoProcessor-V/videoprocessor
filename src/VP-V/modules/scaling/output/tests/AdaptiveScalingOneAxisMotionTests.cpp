@@ -356,28 +356,31 @@ namespace VideoProcessorTest
 			t.edge = 0.25f;
 			t.grain = 0.5f;
 			t.motion = 1.0f;
-			Assert::AreEqual(0.8f * 0.75f * 0.5f, Weight(t), 1e-6f, L"edge term 1 - e, grain multiplies");
+			// Audit 2026-11-28 H4 (WAIVER-SCALER-FIX-H4): edges lean SHARP - the edge term lifts the grain lean,
+			// eg = 1 - (1 - e)(1 - g); the motion term still scales after the clamp.
+			Assert::AreEqual(0.8f * (1.0f - 0.75f * 0.5f), Weight(t), 1e-6f, L"edge-grain term 1 - (1 - e)(1 - g)");
 			t.edge = 1.0f;
-			Assert::AreEqual(0.0f, Weight(t), L"a full edge: the alias-safe branch");
+			Assert::AreEqual(0.8f, Weight(t), 1e-6f, L"a full edge: the sharp branch (w_base)");
 			t.edge = 2.0f;
-			Assert::AreEqual(0.0f, Weight(t), L"e clamps to 1");
+			Assert::AreEqual(0.8f, Weight(t), 1e-6f, L"e clamps to 1");
 			t.edge = -1.0f;
-			Assert::AreEqual(0.4f, Weight(t), 1e-6f, L"e clamps to 0");
+			Assert::AreEqual(0.4f, Weight(t), 1e-6f, L"e clamps to 0: the grain term alone");
 			Assert::AreEqual(0.3f, MotionTerm(true, 0.3f, 0.25f), 1e-6f, L"valid vectors: the map's factor");
 			Assert::AreEqual(0.25f, MotionTerm(false, 0.9f, 0.25f), 1e-6f, L"no or invalid vectors: the floor (alias-safe lean)");
 			Assert::AreEqual(1.0f, MotionTerm(false, 0.0f, 3.0f), L"the floor clamps");
-			// Monotone: more edge never raises the sharp weight.
+			// Monotone (H4): more edge never LOWERS the sharp weight.
 			for (int i = 0; i < 20; ++i)
 			{
 				Terms a, b;
 				a.wBase = b.wBase = 0.9f;
+				a.grain = b.grain = 0.4f;
 				a.edge = i * 0.05f;
 				b.edge = a.edge + 0.05f;
-				Assert::IsTrue(Weight(b) <= Weight(a) + 1e-7f);
+				Assert::IsTrue(Weight(b) >= Weight(a) - 1e-7f);
 			}
 			// The GLSL text is the same law (order and clamps).
 			const std::string glsl = WeightGlsl();
-			Assert::IsTrue(glsl.find("clamp(w_base * (1.0 - clamp(e, 0.0, 1.0)) * g, 0.0, 1.0) * clamp(m, 0.0, 1.0)") != std::string::npos);
+			Assert::IsTrue(glsl.find("hb_unit(w_base * hb_unit(b) * eg) * hb_unit(m)") != std::string::npos);
 		}
 
 		TEST_METHOD(HybridBlendPassesBtbWtwAndTwelveBitCodes)
@@ -607,7 +610,9 @@ namespace VideoProcessorTest
 			hooks.clear();
 			x.Run(d, hooks);
 			Assert::AreEqual(3, p10gAsks, L"W4-3d G9: downscale asks once per frame for kP10gGrainLevel");
-			Assert::AreEqual(2, p3Asks, L"the downscale form is unchanged: no P3 upscale Acquire ask");
+			// Audit 2026-11-28 M2 (WAIVER-SCALER-FIX-M2): the downscale form reads its motion through the same Acquire seam now
+			// (one kP3AnalysisField ask per frame, with the validity verdict), never the host std::function.
+			Assert::AreEqual(3, p3Asks, L"M2: the downscale form asks kP3AnalysisField once per frame");
 			Assert::IsFalse(HasLine(x.stage.StatusLines(), "Adaptive upscale grain"));
 		}
 
@@ -1128,10 +1133,15 @@ namespace VideoProcessorTest
 			// V only (128x64 -> 128x96).
 			const auto oneAxis = run(w, h * 3 / 2, 1.0f, static_cast<float>(w), true, active, ratio);
 			Assert::IsTrue(active && ratio == 1, L"one-axis: the module ran on the source picture");
-			const auto faithfulOnly = run(w, h * 3 / 2, 0.0f, static_cast<float>(w), false, active, ratio);
-			const auto cnnBlend = run(w, h * 3 / 2, 1.0f, static_cast<float>(w), false, active, ratio);
-			Assert::IsTrue(MaxDiff(cnnBlend, faithfulOnly) > 0, L"the branches must differ for the test to mean anything");
-			Assert::AreEqual(0, MaxDiff(oneAxis, faithfulOnly), L"one-axis = the faithful branch whatever w_base");
+			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the two-axis form's alias-safe branch is the soft ScalerPass (hermite) now,
+			// while the one-axis form stays the faithful 1-D Lanczos (doc 115 C32): one-axis is the same picture whatever w_base,
+			// and it is NOT the two-axis alias-safe (hermite) picture.
+			const auto oneAxisW0 = run(w, h * 3 / 2, 0.0f, static_cast<float>(w), true, active, ratio);
+			const auto aliasSafeOnly = run(w, h * 3 / 2, 0.0f, static_cast<float>(w), false, active, ratio);
+			const auto sharpBlend = run(w, h * 3 / 2, 1.0f, static_cast<float>(w), false, active, ratio);
+			Assert::IsTrue(MaxDiff(sharpBlend, aliasSafeOnly) > 0, L"the branches must differ for the test to mean anything");
+			Assert::AreEqual(0, MaxDiff(oneAxis, oneAxisW0), L"one-axis = the faithful branch whatever w_base");
+			Assert::IsTrue(MaxDiff(oneAxis, aliasSafeOnly) > 0, L"one-axis is the faithful Lanczos, not the soft alias-safe branch");
 			// H only (128x64 -> 192x64): the height-only gate left it alone; with the width it runs.
 			run(w * 3 / 2, h, 1.0f, 0.0f, false, active, ratio);
 			Assert::IsFalse(active, L"no width given: today's height-only gate");
@@ -1338,6 +1348,10 @@ namespace VideoProcessorTest
 				settings.ssimResidualStabilise = false;
 				settings.grainMap = false;
 				settings.motionStrength = 0.0f;
+				// Audit 2026-11-28 H4 (WAIVER-SCALER-FIX-H4): a clean edge now lifts the grain lean; the edge ramp is put out of
+				// reach so this test isolates the grain term (e = 0: w = w_base x g), as before.
+				settings.edgeLo = 1000.0f;
+				settings.edgeHi = 1001.0f;
 				settings.grainFloor = 0.0f;
 				settings.grainLo = 2.0f;
 				settings.grainHi = 8.0f;

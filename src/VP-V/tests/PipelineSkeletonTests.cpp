@@ -98,13 +98,20 @@ namespace PipelineSkeletonTestsNs
 				Assert::IsTrue(info.order > previous, L"default order not in pipeline order");
 				previous = info.order;
 			}
-			// The slots that existed before the appended ones keep their table position.
+			// The slots that existed before the appended ones keep their table position. Audit 2026-11-28 H2
+			// (WAIVER-SCALER-FIX-H2): scaling.chroma_upscale moved to order 95 (the coded grid, before the 4K route); ids are
+			// append-only, so it is checked by its own order rule (after texture restore, before the route), not the id walk.
 			int lastOld = 0;
 			for (size_t i = 0; i < static_cast<size_t>(Id::ColourDmPre); ++i)
 			{
+				if (static_cast<Id>(i) == Id::ScalingChromaUpscale)
+					continue;
 				Assert::IsTrue(PipelineSlots::Slots()[i].order > lastOld, L"original slots out of order");
 				lastOld = PipelineSlots::Slots()[i].order;
 			}
+			const int chromaOrder = PipelineSlots::Get(Id::ScalingChromaUpscale).order;
+			Assert::IsTrue(chromaOrder > PipelineSlots::Get(Id::RepairTextureRestore).order &&
+				chromaOrder < PipelineSlots::Get(Id::ScalingRoute4k).order, L"chroma between the repairs and the 4K route");
 		}
 
 		TEST_METHOD(PlaceholdersDefaultOffAndNeverRun)
@@ -128,13 +135,14 @@ namespace PipelineSkeletonTestsNs
 				registry.SetComponent(id, true);
 				registry.SetEnabled(id, true);
 			}
+			// Audit 2026-11-28 H2 (WAIVER-SCALER-FIX-H2): chroma on the coded grid BEFORE the 4K route (doc 115 A13, refs/123 B2).
 			const std::vector<Id> expected = { Id::ScalingRebase, Id::RepairEncoding, Id::RepairDeband,
-				Id::RepairTextureRestore, Id::ScalingRoute4k, Id::ScalingRefine, Id::ScalingChromaUpscale };
+				Id::RepairTextureRestore, Id::ScalingChromaUpscale, Id::ScalingRoute4k, Id::ScalingRefine };
 			Assert::IsTrue(registry.ActiveEntrance() == expected);
 			// ADR-0005 alternative: re-base after repair, before deband.
 			registry.SetRebaseFirst(false);
 			const std::vector<Id> swapped = { Id::RepairEncoding, Id::ScalingRebase, Id::RepairDeband,
-				Id::RepairTextureRestore, Id::ScalingRoute4k, Id::ScalingRefine, Id::ScalingChromaUpscale };
+				Id::RepairTextureRestore, Id::ScalingChromaUpscale, Id::ScalingRoute4k, Id::ScalingRefine };
 			Assert::IsTrue(registry.ActiveEntrance() == swapped);
 			// Motion estimation is a prepass but never an entrance stage (it reads the original).
 			Assert::IsFalse(PipelineSlots::IsEntranceStage(Id::MotionEstimation));

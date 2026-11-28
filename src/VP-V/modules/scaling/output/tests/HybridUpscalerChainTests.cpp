@@ -19,14 +19,20 @@
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/config/editor/SharpResidualMigration.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
+#include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <libplacebo/filters.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -75,9 +81,752 @@ namespace VideoProcessorTest
 		};
 	}
 
+	// An environment value (empty when unset), without the deprecated getenv.
+	inline std::string VpTestEnv(const char* name)
+	{
+		char* buf = nullptr;
+		size_t len = 0;
+		std::string v;
+		if (_dupenv_s(&buf, &len, name) == 0 && buf)
+			v = buf;
+		free(buf);
+		return v;
+	}
+
 	TEST_CLASS(HybridUpscalerChainTests)
 	{
 	public:
+		// Audit 2026-11-28 H6 (refs/123 N7.7 / M1 V1-V5): the production END placement (AdaptiveDownscaleStage::Register +
+		// ApplyLight + the module's hooks in pl_render_image; the sharp branch = the main scaler override, the alias-safe branch =
+		// ScalerPass(upscale_safe); kP10gGrainLevel from the production single-frame grain law GrainSplit::Compute on the decoded
+		// frame) on CODED real footage (x264 8-bit, x265 10-bit; tools/scaler_coded_fixtures.py) at the real ratios 1080->2160,
+		// 1080->1600, 720->2160, 576->2160 (PAR) and 1440->2160, against the sharp branch alone (separable Lanczos-3, antiring
+		// 0.5: the standard single pass). Asserted:
+		//   grain kept, two-sided, full band: HP RMS(hybrid) / HP RMS(sharp) in [0.95, 1.05] flat and dark-flat, [0.90, 1.10] texture;
+		//   BTB / WTW: the below-black and above-white patches written into the source before encoding stay below code 64 and
+		//   above 940 (10-bit scale) through the hybrid;
+		//   ringing: the hybrid's overshoot beyond the source's local range near edges is not above the sharp single pass's.
+		// Reported: PSNR against the 4K master for the x2 / x3 / PAR rows. VP_TEST_SCALER_CODED_DIR names the fixture folder;
+		// SKIP-NO-FOOTAGE without it (a failure under VP_TEST_REQUIRE_FOOTAGE=1). CSV at VP_TEST_SCALER_CODED_OUT.
+		BEGIN_TEST_METHOD_ATTRIBUTE(HybridUpscalerCodedFootage)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HybridUpscalerCodedFootage)
+		{
+			struct Fixture { std::string name, kase, codec, file, truth; int bits = 0, w = 0, h = 0, outW = 0, outH = 0, btb = 0, wtw = 0; };
+			const std::string dir = VpTestEnv("VP_TEST_SCALER_CODED_DIR");
+			const std::string safeOverride = VpTestEnv("VP_TEST_SCALER_SAFE");
+			std::vector<Fixture> fixtures;
+			if (!dir.empty())
+			{
+				std::ifstream list(dir + "/scaler-coded.txt");
+				Fixture f;
+				while (list >> f.name >> f.kase >> f.codec >> f.bits >> f.file >> f.w >> f.h >> f.outW >> f.outH >> f.btb >> f.wtw >> f.truth)
+					fixtures.push_back(f);
+			}
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "HybridUpscalerCodedFootage",
+				!fixtures.empty(), "VP_TEST_SCALER_CODED_DIR must name a folder made by tools/scaler_coded_fixtures.py"))
+				return;
+			auto readGray16 = [](const std::string& path, int w, int h, std::vector<float>& out) {
+				std::ifstream f(path, std::ios::binary);
+				std::vector<uint16_t> raw(static_cast<size_t>(w) * h);
+				f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size() * 2));
+				if (!f) return false;
+				out.resize(raw.size());
+				for (size_t i = 0; i < raw.size(); ++i) out[i] = raw[i] / 65535.0f;
+				return true;
+			};
+			// Box mean over (2r+1)^2 (clamped), the CPU helper of the zone and band metrics.
+			auto box = [](const std::vector<double>& a, int w, int h, int r) {
+				std::vector<double> ii(static_cast<size_t>(w + 1) * (h + 1), 0.0), out(a.size());
+				for (int y = 0; y < h; ++y)
+				{
+					double row = 0.0;
+					for (int x = 0; x < w; ++x)
+					{
+						row += a[static_cast<size_t>(y) * w + x];
+						ii[static_cast<size_t>(y + 1) * (w + 1) + x + 1] = ii[static_cast<size_t>(y) * (w + 1) + x + 1] + row;
+					}
+				}
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						const int x0 = (std::max)(0, x - r), x1 = (std::min)(w, x + r + 1), y0 = (std::max)(0, y - r), y1 = (std::min)(h, y + r + 1);
+						const double s = ii[static_cast<size_t>(y1) * (w + 1) + x1] - ii[static_cast<size_t>(y0) * (w + 1) + x1] -
+							ii[static_cast<size_t>(y1) * (w + 1) + x0] + ii[static_cast<size_t>(y0) * (w + 1) + x0];
+						out[static_cast<size_t>(y) * w + x] = s / ((x1 - x0) * (y1 - y0));
+					}
+				return out;
+			};
+			auto percentile = [](const std::vector<double>& all, double p) {
+				std::vector<double> v;
+				v.reserve(all.size() / 7 + 1);
+				for (size_t i = 0; i < all.size(); i += 7) v.push_back(all[i]);   // a strided sample is enough for a zone threshold
+				std::sort(v.begin(), v.end());
+				return v[static_cast<size_t>(p * (v.size() - 1))];
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(rgba32f);
+			std::string csv = "name,case,codec,ret_flat,ret_dark,ret_tex,ring_hybrid,ring_sharp,psnr_hybrid,psnr_sharp,btb,wtw\n";
+			std::vector<std::string> failures;
+			for (const Fixture& fx : fixtures)
+			{
+				std::vector<float> y;
+				Assert::IsTrue(readGray16(dir + "/" + fx.file, fx.w, fx.h, y), (L"fixture read: " + std::wstring(fx.file.begin(), fx.file.end())).c_str());
+				std::vector<float> rgba(y.size() * 4);
+				for (size_t i = 0; i < y.size(); ++i) { rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = y[i]; rgba[i * 4 + 3] = 1.0f; }
+				pl_tex_params sp{};
+				sp.w = fx.w; sp.h = fx.h; sp.format = rgba32f; sp.sampleable = true; sp.initial_data = rgba.data();
+				pl_tex src = pl_tex_create(gpu, &sp);
+				// kP10gGrainLevel from the production single-frame law on the decoded luma (10-bit-equivalent codes).
+				GrainSplit::Plane yp(fx.w, fx.h);
+				for (size_t i = 0; i < y.size(); ++i) yp.v[i] = y[i] * 1023.0;
+				const GrainSplit::Split split = GrainSplit::Compute(yp, 1.0, 16);
+				std::vector<float> lv(static_cast<size_t>(split.bw) * split.bh * 4, 0.0f);
+				for (size_t b = 0; b < split.N.size(); ++b) lv[b * 4] = static_cast<float>(split.N[b]);
+				pl_tex_params lp{};
+				lp.w = split.bw; lp.h = split.bh; lp.format = rgba32f; lp.sampleable = true; lp.initial_data = lv.data();
+				pl_tex level = pl_tex_create(gpu, &lp);
+				pl_tex_params tp{};
+				tp.w = fx.outW; tp.h = fx.outH; tp.format = rgba32f; tp.renderable = true; tp.host_readable = true;
+				pl_tex target = pl_tex_create(gpu, &tp);
+				Assert::IsTrue(src && level && target);
+				auto render = [&](bool hybrid) {
+					AdaptiveDownscale::Module mod;
+					AdaptiveDownscaleStage::Stage stage{ mod };
+					AdaptiveDownscale::Settings st;   // the production defaults
+					// VP_TEST_SCALER_SAFE: an alias-safe candidate to measure (M2a); unset = the product default (upscale_safe).
+					if (!safeOverride.empty()) st.upscaleSafe = safeOverride;
+					AdaptiveDownscaleStage::Frame f;
+					f.adaptive = &st;
+					f.adaptiveUpscale = hybrid;
+					f.lowBitrateOff = true;
+					f.fboFloat32 = 1;
+					f.sourceSequence = 1;
+					f.nominalSourceRateHz = 24.0;
+					f.vectorsRun = false;
+					f.sourceCrop = { 0.0f, 0.0f, static_cast<float>(fx.w), static_cast<float>(fx.h) };
+					f.targetCrop = { 0.0f, 0.0f, static_cast<float>(fx.outW), static_cast<float>(fx.outH) };
+					AdaptiveDownscaleStage::Host host;
+					host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
+					host.bitrate = [](double& q) { q = 1.0; return false; };
+					host.nlsMapping = []() { return NlsMaskMapping::Mapping{}; };
+					host.ssimInChain = []() { return false; };
+					host.motion = []() { return AdaptiveDownscaleStage::MotionSource{}; };
+					host.publishStatus = []() {};
+					host.acquire = [&](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&) {
+						VpSkeleton::AcquireResult ar;
+						if (id == VpSkeleton::kP10gGrainLevel)
+						{
+							ar.status = VpSkeleton::AcquireStatus::Reused;
+							ar.gpu.resource = const_cast<void*>(static_cast<const void*>(level));
+							ar.gpu.width = split.bw;
+							ar.gpu.height = split.bh;
+						}
+						return ar;
+					};
+					double weight = 1.0;
+					bool grainWanted = false, noSsim = false;
+					std::vector<const pl_hook*> hooks;
+					stage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
+					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
+					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
+					image.repr.levels = out.repr.levels = PL_COLOR_LEVELS_FULL;
+					image.color.transfer = out.color.transfer = PL_COLOR_TRC_BT_1886;
+					pl_render_params params = pl_render_default_params;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+					params.fbo_float32 = true;
+#endif
+					params.dither_params = nullptr;
+					params.error_diffusion = nullptr;
+					pl_filter_config sharp = ScalerPass::FilterConfig(Route4k::DefaultSharpFilter());
+					sharp.antiring = 0.5f;
+					params.upscaler = &sharp;              // the reference: the sharp branch alone (the stage overrides the same)
+					params.antiringing_strength = 0.5f;
+					params.sigmoid_params = nullptr;       // the production upscale light (linear, no sigmoid)
+					params.hooks = hooks.empty() ? nullptr : hooks.data();
+					params.num_hooks = static_cast<int>(hooks.size());
+					AdaptiveDownscaleStage::Light light;
+					light.sourceCrop = f.sourceCrop;
+					light.targetCrop = f.targetCrop;
+					light.slotRuns = true;
+					stage.ApplyLight(params, light);
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
+					pl_gpu_finish(gpu);
+					if (hybrid)
+						Assert::IsTrue(mod.Active() && mod.Failures() == 0 && mod.PublishedGrainUsed(), L"the hybrid ran with the grain level");
+					std::vector<float> o(static_cast<size_t>(fx.outW) * fx.outH * 4);
+					pl_tex_transfer_params dl{};
+					dl.tex = target; dl.ptr = o.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					mod.Release();
+					std::vector<double> luma(static_cast<size_t>(fx.outW) * fx.outH);
+					for (size_t i = 0; i < luma.size(); ++i) luma[i] = o[i * 4 + 1];
+					return luma;
+				};
+				const std::vector<double> hyb = render(true), ref = render(false);
+				const int W = fx.outW, H = fx.outH;
+				const double sx = static_cast<double>(fx.w) / W, syy = static_cast<double>(fx.h) / H;
+				const int r = (std::max)(2, static_cast<int>(std::lround(3.0 / (std::min)(sx, syy))));
+				const std::vector<double> m = box(ref, W, H, r);
+				std::vector<double> sq(ref.size());
+				for (size_t i = 0; i < ref.size(); ++i) sq[i] = ref[i] * ref[i];
+				const std::vector<double> m2 = box(sq, W, H, r);
+				std::vector<double> sd(ref.size()), gr(ref.size(), 0.0);
+				for (size_t i = 0; i < ref.size(); ++i) sd[i] = std::sqrt((std::max)(m2[i] - m[i] * m[i], 0.0));
+				for (int yy = 1; yy < H - 1; ++yy)
+					for (int x = 1; x < W - 1; ++x)
+					{
+						const size_t i = static_cast<size_t>(yy) * W + x;
+						gr[i] = std::hypot(ref[i + 1] - ref[i - 1], ref[i + W] - ref[i - W]);
+					}
+				const std::vector<double> edge = box(gr, W, H, r);
+				const double sd30 = percentile(sd, 0.30), sd40 = percentile(sd, 0.40), sd70 = percentile(sd, 0.70), e95 = percentile(edge, 0.95);
+				const std::vector<double> hh = box(hyb, W, H, 2), hr = box(ref, W, H, 2);
+				double acc[3][2] = {};
+				size_t cnt[3] = {};
+				const int margin = 4 * r + 80;   // away from the frame border and the BTB / WTW patches
+				for (int yy = margin; yy < H - 8 * r; ++yy)
+					for (int x = 8 * r; x < W - 8 * r; ++x)
+					{
+						const size_t i = static_cast<size_t>(yy) * W + x;
+						int z = -1;
+						if (sd[i] <= sd30 && m[i] > 0.15) z = 0;
+						else if (sd[i] <= sd40 && m[i] <= 0.15) z = 1;
+						else if (sd[i] >= sd70 && edge[i] < e95) z = 2;
+						if (z < 0) continue;
+						const double a = hyb[i] - hh[i], b = ref[i] - hr[i];
+						acc[z][0] += a * a; acc[z][1] += b * b; ++cnt[z];
+					}
+				double ret[3] = { -1.0, -1.0, -1.0 };
+				for (int z = 0; z < 3; ++z)
+					if (cnt[z] > 2000 && acc[z][1] > 0.0) ret[z] = std::sqrt(acc[z][0] / acc[z][1]);
+				// Ringing: overshoot beyond the 2x2 source neighbourhood's range at the output pixel's source position, near edges.
+				double ringH = 0.0, ringR = 0.0;
+				size_t ringN = 0;
+				for (int yy = 8; yy < H - 8; ++yy)
+					for (int x = 8; x < W - 8; ++x)
+					{
+						const double u = (x + 0.5) * sx - 0.5, v = (yy + 0.5) * syy - 0.5;
+						const int x0 = (std::max)(0, (std::min)(fx.w - 2, static_cast<int>(std::floor(u))));
+						const int y0 = (std::max)(0, (std::min)(fx.h - 2, static_cast<int>(std::floor(v))));
+						const double s00 = y[static_cast<size_t>(y0) * fx.w + x0], s10 = y[static_cast<size_t>(y0) * fx.w + x0 + 1];
+						const double s01 = y[static_cast<size_t>(y0 + 1) * fx.w + x0], s11 = y[static_cast<size_t>(y0 + 1) * fx.w + x0 + 1];
+						const double lo = (std::min)((std::min)(s00, s10), (std::min)(s01, s11)), hi = (std::max)((std::max)(s00, s10), (std::max)(s01, s11));
+						if (hi - lo < 0.08) continue;
+						const size_t i = static_cast<size_t>(yy) * W + x;
+						ringH += (std::max)(0.0, (std::max)(hyb[i] - hi, lo - hyb[i]));
+						ringR += (std::max)(0.0, (std::max)(ref[i] - hi, lo - ref[i]));
+						++ringN;
+					}
+				ringH /= (std::max)(ringN, static_cast<size_t>(1));
+				ringR /= (std::max)(ringN, static_cast<size_t>(1));
+				// BTB / WTW patches (source 64x64 at the top corners; their centres scaled to the output).
+				const int bx = static_cast<int>(32 / sx), by = static_cast<int>(32 / syy), wx = static_cast<int>((fx.w - 32) / sx);
+				const double btb = hyb[static_cast<size_t>(by) * W + bx], wtw = hyb[static_cast<size_t>(by) * W + wx];
+				// PSNR against the 4K master where the output is its raster.
+				double psnrH = 0.0, psnrR = 0.0;
+				if (fx.truth != "-")
+				{
+					std::vector<float> truth;
+					if (readGray16(dir + "/" + fx.truth, W, H, truth))
+					{
+						double eh = 0.0, er = 0.0;
+						size_t n = 0;
+						for (int yy = 80; yy < H - 16; ++yy)
+							for (int x = 16; x < W - 16; ++x)
+							{
+								const size_t i = static_cast<size_t>(yy) * W + x;
+								eh += (hyb[i] - truth[i]) * (hyb[i] - truth[i]);
+								er += (ref[i] - truth[i]) * (ref[i] - truth[i]);
+								++n;
+							}
+						psnrH = 10.0 * std::log10(1.0 / (std::max)(eh / n, 1e-12));
+						psnrR = 10.0 * std::log10(1.0 / (std::max)(er / n, 1e-12));
+					}
+				}
+				char line[400];
+				std::snprintf(line, sizeof line,
+					"SCALER-CODED %s %s %s ret_flat=%.4f ret_dark=%.4f ret_tex=%.4f ring_hybrid=%.6f ring_sharp=%.6f psnr_hybrid=%.3f psnr_sharp=%.3f btb=%.1f wtw=%.1f (10-bit codes)\n",
+					fx.name.c_str(), fx.kase.c_str(), fx.codec.c_str(), ret[0], ret[1], ret[2], ringH, ringR, psnrH, psnrR, btb * 1023.0, wtw * 1023.0);
+				Logger::WriteMessage(line);
+				csv += fx.name + "," + fx.kase + "," + fx.codec + "," + std::to_string(ret[0]) + "," + std::to_string(ret[1]) + "," +
+					std::to_string(ret[2]) + "," + std::to_string(ringH) + "," + std::to_string(ringR) + "," + std::to_string(psnrH) + "," +
+					std::to_string(psnrR) + "," + std::to_string(btb * 1023.0) + "," + std::to_string(wtw * 1023.0) + "\n";
+				const std::string id = fx.name + " " + fx.kase + " " + fx.codec;
+				const double lo[3] = { 0.95, 0.95, 0.90 }, hi[3] = { 1.05, 1.05, 1.10 };
+				const char* zn[3] = { "flat", "dark-flat", "texture" };
+				for (int z = 0; z < 3; ++z)
+					if (ret[z] >= 0.0 && (ret[z] < lo[z] || ret[z] > hi[z]))
+						failures.push_back(id + ": grain " + zn[z] + " " + std::to_string(ret[z]));
+				if (!(btb * 1023.0 < 64.0)) failures.push_back(id + ": BTB lost (" + std::to_string(btb * 1023.0) + ")");
+				if (!(wtw * 1023.0 > 940.0)) failures.push_back(id + ": WTW lost (" + std::to_string(wtw * 1023.0) + ")");
+				if (ringH > ringR * 1.02 + 1e-6) failures.push_back(id + ": ringing above the sharp pass");
+				pl_tex_destroy(gpu, &src);
+				pl_tex_destroy(gpu, &level);
+				pl_tex_destroy(gpu, &target);
+			}
+			const std::string codedOut = VpTestEnv("VP_TEST_SCALER_CODED_OUT");
+			if (const char* outPath = codedOut.empty() ? nullptr : codedOut.c_str())
+			{
+				std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+				ofs << csv;
+			}
+			std::string all;
+			for (const std::string& f : failures) all += f + "\n";
+			Logger::WriteMessage(("SCALER-CODED failures: " + std::to_string(failures.size()) + "\n" + all).c_str());
+			Assert::IsTrue(failures.empty(), std::wstring(all.begin(), all.end()).c_str());
+		}
+
+		// Audit 2026-11-28 H6 / N7.8 (refs/123 M1 V4, the M1 harness's ramp_precision law: f32 vs exact, 12-bit within 1 LSB): the
+		// production end placement on a smooth 12-bit RAMP keeps 12-bit precision - the picture of (ramp + 0.4 LSB) minus the
+		// picture of the ramp is 0.4 LSB within 1 LSB at every interior pixel (the hybrid is linear in the picture on a ramp:
+		// fixed weights), so no 8- / 10- / 16-bit-float step sits anywhere in the chain. Negative control: the same through an
+		// 8-bit target fails. The kernel-shape error against the analytic ramp is REPORTED (a soft kernel is not linear-exact).
+		BEGIN_TEST_METHOD_ATTRIBUTE(HybridUpscaler12BitRampWithinOneLsb)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HybridUpscaler12BitRampWithinOneLsb)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int sw = 320, sh = 180, ow = 640, oh = 360;
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			auto ramp = [](double u, double v) { return 0.15 + 0.6 * u + 0.1 * v; };   // 12-bit exact at the source centres
+			std::vector<float> px(static_cast<size_t>(sw) * sh * 4);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+				{
+					const double c = std::round(ramp((x + 0.5) / sw, (y + 0.5) / sh) * 4095.0) / 4095.0;
+					float* p = &px[(static_cast<size_t>(y) * sw + x) * 4];
+					p[0] = p[1] = p[2] = static_cast<float>(c); p[3] = 1.0f;
+				}
+			const float delta = static_cast<float>(0.4 / 4095.0);
+			std::vector<float> pxd = px;
+			for (size_t i = 0; i < pxd.size(); ++i) if (i % 4 != 3) pxd[i] += delta;
+			pl_tex_params sp{}; sp.w = sw; sp.h = sh; sp.format = rgba32f; sp.sampleable = true; sp.initial_data = px.data();
+			pl_tex src = pl_tex_create(gpu, &sp);
+			sp.initial_data = pxd.data();
+			pl_tex srcd = pl_tex_create(gpu, &sp);
+			pl_tex_params tp{}; tp.w = ow; tp.h = oh; tp.format = rgba32f; tp.renderable = true; tp.host_readable = true;
+			pl_tex target = pl_tex_create(gpu, &tp);
+			pl_fmt rgba8 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			tp.format = rgba8;
+			pl_tex target8 = pl_tex_create(gpu, &tp);
+			Assert::IsTrue(src && srcd && target && target8);
+			auto run = [&](bool hybrid, const pl_filter_config* forced, pl_tex input, pl_tex dst) {
+				AdaptiveDownscale::Module mod;
+				AdaptiveDownscaleStage::Stage stage{ mod };
+				AdaptiveDownscale::Settings st;
+				AdaptiveDownscaleStage::Frame f;
+				f.adaptive = &st; f.adaptiveUpscale = hybrid; f.lowBitrateOff = true; f.fboFloat32 = 1; f.sourceSequence = 1;
+				f.vectorsRun = false;
+				f.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				f.targetCrop = { 0.0f, 0.0f, static_cast<float>(ow), static_cast<float>(oh) };
+				AdaptiveDownscaleStage::Host host;
+				host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
+				host.bitrate = [](double& q) { q = 1.0; return false; };
+				host.nlsMapping = []() { return NlsMaskMapping::Mapping{}; };
+				host.ssimInChain = []() { return false; };
+				host.motion = []() { return AdaptiveDownscaleStage::MotionSource{}; };
+				host.publishStatus = []() {};
+				host.acquire = [](VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&) { return VpSkeleton::AcquireResult(); };
+				double weight = 1.0; bool gw = false, ns = false;
+				std::vector<const pl_hook*> hooks;
+				stage.Register(f, host, { weight, gw, ns }, hooks);
+				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(input), out = TargetLutGpuFixture::MakeRgbFrame(dst);
+				image.repr.levels = out.repr.levels = PL_COLOR_LEVELS_FULL;
+				image.color.transfer = out.color.transfer = PL_COLOR_TRC_BT_1886;
+				pl_render_params params = pl_render_default_params;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				params.fbo_float32 = true;
+#endif
+				params.dither_params = nullptr; params.error_diffusion = nullptr; params.sigmoid_params = nullptr;
+				params.disable_linear_scaling = true;   // the ramp is linear in codes (gamma light)
+				params.upscaler = forced ? forced : &pl_filter_lanczos;
+				params.hooks = hooks.empty() ? nullptr : hooks.data();
+				params.num_hooks = static_cast<int>(hooks.size());
+				AdaptiveDownscaleStage::Light light;
+				light.sourceCrop = f.sourceCrop; light.targetCrop = f.targetCrop; light.slotRuns = true; light.upscaleGamma = true;
+				stage.ApplyLight(params, light);
+				if (forced) params.upscaler = forced;
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
+				pl_gpu_finish(gpu);
+				if (hybrid) Assert::IsTrue(mod.Active() && mod.Failures() == 0);
+				std::vector<float> o(static_cast<size_t>(ow) * oh * 4);
+				if (dst == target)
+				{
+					pl_tex_transfer_params dl{}; dl.tex = dst; dl.ptr = o.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+				}
+				else
+				{
+					std::vector<uint8_t> o8(o.size());
+					pl_tex_transfer_params dl{}; dl.tex = dst; dl.ptr = o8.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					for (size_t i = 0; i < o.size(); ++i) o[i] = o8[i] / 255.0f;
+				}
+				mod.Release();
+				return o;
+			};
+			auto analytic = [&](const std::vector<float>& o) {
+				double worst = 0.0;
+				for (int y = 16; y < oh - 16; ++y)
+					for (int x = 16; x < ow - 16; ++x)
+						worst = (std::max)(worst, std::fabs(o[(static_cast<size_t>(y) * ow + x) * 4 + 1] - ramp((x + 0.5) / ow, (y + 0.5) / oh)));
+				return worst * 4095.0;
+			};
+			auto linearity = [&](const std::vector<float>& a, const std::vector<float>& b) {
+				double worst = 0.0;
+				for (int y = 16; y < oh - 16; ++y)
+					for (int x = 16; x < ow - 16; ++x)
+					{
+						const size_t i = (static_cast<size_t>(y) * ow + x) * 4 + 1;
+						worst = (std::max)(worst, std::fabs((b[i] - a[i]) - delta));
+					}
+				return worst * 4095.0;
+			};
+			const std::vector<float> h0 = run(true, nullptr, src, target), h1 = run(true, nullptr, srcd, target);
+			const std::vector<float> e0 = run(true, nullptr, src, target8), e1 = run(true, nullptr, srcd, target8);
+			const pl_filter_config sharpOnly = ScalerPass::FilterConfig(Route4k::DefaultSharpFilter());
+			const std::vector<float> s0 = run(false, &sharpOnly, src, target);
+			const double hybridLin = linearity(h0, h1), eightLin = linearity(e0, e1);
+			char line[240];
+			std::snprintf(line, sizeof line, "12-bit ramp: hybrid precision %.3f LSB (8-bit control %.3f LSB); shape vs analytic: hybrid %.3f LSB, sharp alone %.3f LSB\n",
+				hybridLin, eightLin, analytic(h0), analytic(s0));
+			Logger::WriteMessage(line);
+			Assert::IsTrue(hybridLin <= 1.0, L"the hybrid keeps 12-bit precision (offset linearity within 1 LSB)");
+			Assert::IsTrue(eightLin > 1.0, L"negative control: an 8-bit step in the chain breaks the bound");
+			for (pl_tex* t : { &src, &srcd, &target, &target8 }) pl_tex_destroy(gpu, t);
+		}
+
+		// Audit 2026-11-28 H5 (refs/123 N5 / M3; MEM vp-gpu-timing-clocks): the END placement's GPU cost on the real adapter,
+		// from libplacebo's own per-pass timers (pl_render_params.info_callback: the PassTimers form), 1080p -> 2160p (x2) and
+		// -> 2560x1440 (a 16:10 display fit, x1.33), plus the 4K route's passes (pl_dispatch_callback on its dispatch). Arms:
+		//   bill     = Bill's default upscaler (ewa_lanczossharp polar), no hooks
+		//   sharp    = the sharp branch alone (separable lanczos3, antiring 0.5)
+		//   hybrid   = the full end placement (sharp main scaler + measure + alias-safe hermite ScalerPass + blend; edge map, grain)
+		//   hybridM  = hybrid with the motion term (strength 1, a synthetic trusted field: the motion-map pass)
+		// Opt-in (VP_TEST_BENCH=1, VP_TEST_GPU=hardware): a measurement, report only; the clocks / pstate are logged by the run
+		// script around it (nvidia-smi). Output lines "SCALER-BENCH <arm> <out> median_ms=<..> p90_ms=<..>" and the per-pass
+		// medians; optional CSV at VP_TEST_SCALER_BENCH_OUT.
+		BEGIN_TEST_METHOD_ATTRIBUTE(HybridUpscalerCostBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HybridUpscalerCostBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "HybridUpscalerCostBench",
+				HardwarePrerequisites::BenchOptedIn() && ExtendedRangeGpuProbe::OnHardwareGpu(),
+				"VP_TEST_BENCH=1 and VP_TEST_GPU=hardware are required for the scaler cost bench"))
+				return;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int sw = 1920, sh = 1080;
+			pl_fmt rgba16 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			pl_fmt target16 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE));
+			Assert::IsTrue(rgba16 && rgba32f && target16);
+			// A grainy, textured, edged picture (all three blend zones present).
+			std::vector<uint16_t> px(static_cast<size_t>(sw) * sh * 4);
+			uint32_t rng = 0x9e3779b9u;
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+				{
+					rng = rng * 1664525u + 1013904223u;
+					const double grain = (static_cast<double>(rng >> 8) / 16777216.0 - 0.5) * 0.03;
+					const double v = 0.45 + 0.2 * std::sin(x * 0.07) * std::cos(y * 0.05) + ((x / 64 + y / 64) & 1 ? 0.15 : -0.15) + grain;
+					const uint16_t c = static_cast<uint16_t>(std::lround((std::max)(0.0, (std::min)(1.0, v)) * 65535.0));
+					uint16_t* p = &px[(static_cast<size_t>(y) * sw + x) * 4];
+					p[0] = p[1] = p[2] = c; p[3] = 65535;
+				}
+			pl_tex_params sp{};
+			sp.w = sw; sp.h = sh; sp.format = rgba16; sp.sampleable = true; sp.initial_data = px.data();
+			pl_tex src = pl_tex_create(gpu, &sp);
+			Assert::IsNotNull(src);
+			const int bw = (sw + 15) / 16, bh = (sh + 15) / 16;
+			std::vector<float> level(static_cast<size_t>(bw) * bh * 4, 0.0f), fieldPx(static_cast<size_t>(bw) * bh * 4, 0.0f);
+			for (size_t i = 0; i < level.size(); i += 4) { level[i] = (i / 4) % 3 == 0 ? 36.0f : 4.0f; fieldPx[i] = 3.0f; fieldPx[i + 2] = 1.0f; }
+			pl_tex_params lp{};
+			lp.w = bw; lp.h = bh; lp.format = rgba32f; lp.sampleable = true; lp.initial_data = level.data();
+			pl_tex levelTex = pl_tex_create(gpu, &lp);
+			lp.initial_data = fieldPx.data();
+			pl_tex fieldTex = pl_tex_create(gpu, &lp);
+			const float one = 1.0f;
+			pl_tex_params tpp{};
+			tpp.w = 1; tpp.h = 1; tpp.format = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE); tpp.sampleable = true; tpp.initial_data = &one;
+			pl_tex trustTex = pl_tex_create(gpu, &tpp);
+			Assert::IsTrue(levelTex && fieldTex && trustTex);
+
+			struct PassAcc { std::map<std::string, std::vector<double>> byPass; std::vector<double> frame; double current = 0.0; };
+			auto collect = [](void* priv, const pl_render_info* info) {
+				PassAcc* a = static_cast<PassAcc*>(priv);
+				if (!info || !info->pass) return;
+				const double ms = static_cast<double>(info->pass->last) * 1e-6;
+				a->current += ms;
+				const char* d = info->pass->shader && info->pass->shader->description ? info->pass->shader->description : "pass";
+				a->byPass[d].push_back(ms);
+			};
+			auto median = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+			auto p90 = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[(v.size() * 9) / 10]; };
+			std::string csv = "arm,out,median_ms,p90_ms\n";
+			const int warm = 60, frames = 240;
+			const struct { int w, h; const char* name; } outs[] = { { 3840, 2160, "2160p" }, { 2560, 1440, "1440p(16:10 fit)" } };
+			for (const auto& o : outs)
+			{
+				pl_tex_params tp{};
+				tp.w = o.w; tp.h = o.h; tp.format = target16; tp.renderable = true;
+				pl_tex target = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(target);
+				for (int arm = 0; arm < 4; ++arm)
+				{
+					const char* armName = arm == 0 ? "bill" : arm == 1 ? "sharp" : arm == 2 ? "hybrid" : "hybridM";
+					AdaptiveDownscale::Module module;
+					AdaptiveDownscale::Settings st;
+					st.float32Picture = true;
+					st.cnnResidualStabilise = false;
+					if (arm == 3) st.motionStrength = 1.0f;
+					PassAcc acc;
+					pl_filter_config sharpCfg = ScalerPass::FilterConfig(Route4k::DefaultSharpFilter());
+					sharpCfg.antiring = 0.5f;
+					for (int f = 0; f < warm + frames; ++f)
+					{
+						std::vector<const pl_hook*> hooks;
+						if (arm >= 2)
+						{
+							module.SetFrame(st, static_cast<uint64_t>(f + 1), 1.0f / 24.0f);
+							AdaptiveDownscale::Upscale up;
+							up.on = true; up.wBase = 1.0f; up.nativeWidth = static_cast<float>(sw); up.nativeHeight = static_cast<float>(sh);
+							module.SetUpscale(up);
+							AdaptiveDownscale::GrainLevelSource gl;
+							gl.level = levelTex; gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+							module.SetGrainLevel(gl);
+							if (arm == 3)
+							{
+								AdaptiveDownscale::Motion m;
+								m.field = fieldTex; m.frameTrust = trustTex;
+								m.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+								module.SetMotion(m);
+							}
+							hooks = { module.Measure(), module.Blend() };
+						}
+						pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
+						pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
+						image.color.transfer = out.color.transfer = PL_COLOR_TRC_BT_1886;
+						pl_render_params params = pl_render_default_params;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+						params.fbo_float32 = true;
+#endif
+						params.upscaler = arm == 0 ? &pl_filter_ewa_lanczossharp : &sharpCfg;
+						params.antiringing_strength = arm == 0 ? 0.0f : 0.5f;
+						params.sigmoid_params = nullptr;
+						params.hooks = hooks.empty() ? nullptr : hooks.data();
+						params.num_hooks = static_cast<int>(hooks.size());
+						params.info_callback = collect;
+						params.info_priv = &acc;
+						acc.current = 0.0;
+						Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
+						pl_gpu_flush(gpu);
+						if (f >= warm)
+							acc.frame.push_back(acc.current);
+					}
+					pl_gpu_finish(gpu);
+					if (arm >= 2)
+						Assert::IsTrue(module.Active() && module.Failures() == 0, L"the hybrid ran on every frame");
+					char line[256];
+					std::snprintf(line, sizeof line, "SCALER-BENCH %s %s median_ms=%.3f p90_ms=%.3f\n", armName, o.name,
+						median(acc.frame), p90(acc.frame));
+					Logger::WriteMessage(line);
+					csv += std::string(armName) + "," + o.name + "," + std::to_string(median(acc.frame)) + "," + std::to_string(p90(acc.frame)) + "\n";
+					for (const auto& kv : acc.byPass)
+					{
+						std::snprintf(line, sizeof line, "SCALER-BENCH   %s %s pass '%s' median_ms=%.3f (n=%zu)\n", armName, o.name,
+							kv.first.c_str(), median(kv.second), kv.second.size());
+						Logger::WriteMessage(line);
+					}
+					Assert::IsTrue(median(acc.frame) > 0.0, L"timers delivered");
+					module.Release();
+				}
+				pl_tex_destroy(gpu, &target);
+			}
+
+			// The 4K route at x2 (live edge map + grain level, hermite / lanczos3, Catmull-Rom chroma on two 4:2:0 planes).
+			{
+				std::vector<float> y(static_cast<size_t>(sw) * sh), c(static_cast<size_t>(sw / 2) * (sh / 2), 0.5f), e(static_cast<size_t>(sw) * sh, 60.0f);
+				for (size_t i = 0; i < y.size(); ++i) y[i] = px[i * 4] / 65535.0f;
+				pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+				pl_tex_params yp{}; yp.w = sw; yp.h = sh; yp.format = r32f; yp.sampleable = true; yp.initial_data = y.data();
+				pl_tex yTex = pl_tex_create(gpu, &yp);
+				yp.initial_data = e.data();
+				pl_tex eTex = pl_tex_create(gpu, &yp);
+				pl_tex_params cp{}; cp.w = sw / 2; cp.h = sh / 2; cp.format = r32f; cp.sampleable = true; cp.initial_data = c.data();
+				pl_tex cbTex = pl_tex_create(gpu, &cp), crTex = pl_tex_create(gpu, &cp);
+				Assert::IsTrue(yTex && eTex && cbTex && crTex);
+				pl_frame f{};
+				f.num_planes = 3;
+				f.planes[0].texture = yTex; f.planes[0].components = 1; f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.planes[1].texture = cbTex; f.planes[1].components = 1; f.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+				f.planes[2].texture = crTex; f.planes[2].components = 1; f.planes[2].component_mapping[0] = PL_CHANNEL_CR;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				Route4k::Config rc;
+				rc.mode = Route4k::Mode::Always4k;
+				Assert::IsTrue(Route4k::ParseTarget("3840x2160", rc.target, rc.rasterW, rc.rasterH));
+				const Route4k::PlanResult plan = Route4k::Plan(sw, sh, sw, sh, 2560, 1440, false, true, false, rc);
+				Assert::IsTrue(plan.shouldRun && plan.geometry.dstW == 3840);
+				Route4k::Terms terms;
+				terms.edgeMap = eTex; terms.grainLevel = levelTex; terms.deliveredW = sw; terms.deliveredH = sh;
+				pl_dispatch dp = pl_dispatch_create(fixture.Log(), gpu);
+				struct DispAcc { double current = 0.0; std::map<std::string, std::vector<double>> byPass; } dacc;
+				pl_dispatch_callback(dp, &dacc, [](void* priv, const pl_dispatch_info* info) {
+					DispAcc* a = static_cast<DispAcc*>(priv);
+					const double ms = static_cast<double>(info->last) * 1e-6;
+					a->current += ms;
+					a->byPass[info->shader && info->shader->description ? info->shader->description : "pass"].push_back(ms);
+				});
+				Route4k::Module mod;
+				std::vector<double> frameMs;
+				for (int i = 0; i < warm + frames; ++i)
+				{
+					pl_frame routed{};
+					dacc.current = 0.0;
+					Assert::IsTrue(mod.Apply(gpu, dp, f, plan, rc, routed, 0, terms), L"route ran");
+					pl_gpu_flush(gpu);
+					if (i >= warm) frameMs.push_back(dacc.current);
+				}
+				pl_gpu_finish(gpu);
+				char line[256];
+				std::snprintf(line, sizeof line, "SCALER-BENCH route4k 1080p->2160p median_ms=%.3f p90_ms=%.3f\n", median(frameMs), p90(frameMs));
+				Logger::WriteMessage(line);
+				csv += "route4k,2160p," + std::to_string(median(frameMs)) + "," + std::to_string(p90(frameMs)) + "\n";
+				for (const auto& kv : dacc.byPass)
+				{
+					std::snprintf(line, sizeof line, "SCALER-BENCH   route4k pass '%s' median_ms=%.3f (n=%zu)\n", kv.first.c_str(), median(kv.second), kv.second.size());
+					Logger::WriteMessage(line);
+				}
+				mod.Release(gpu);
+				pl_dispatch_destroy(&dp);
+				for (pl_tex* t : { &yTex, &eTex, &cbTex, &crTex }) pl_tex_destroy(gpu, t);
+			}
+			const std::string benchOut = VpTestEnv("VP_TEST_SCALER_BENCH_OUT");
+			if (const char* outPath = benchOut.empty() ? nullptr : benchOut.c_str())
+			{
+				std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
+				ofs << csv;
+			}
+			for (pl_tex* t : { &src, &levelTex, &fieldTex, &trustTex }) pl_tex_destroy(gpu, t);
+		}
+
+		// Audit 2026-11-28 B1 / M4 / M2 (CPU, the stage only): on a hybrid frame the SHARP branch is libplacebo's main scaler
+		// overridden from upscale_sharp + upscale_sharp_antiring (Bill's upscaler replaced only there); a token outside its role's
+		// list is replaced visibly; a non-hybrid frame leaves Bill's upscaler alone; the downscale form takes its motion through
+		// Acquire with the validity verdict (no host std::function vector read), visibly when absent. Red on d01f67e84 (no
+		// override existed: ApplyLight never touched params.upscaler).
+		BEGIN_TEST_METHOD_ATTRIBUTE(HybridSharpBranchOverridesBillUpscalerOnlyOnHybridFrames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HybridSharpBranchOverridesBillUpscalerOnlyOnHybridFrames)
+		{
+			AdaptiveDownscale::Module module;
+			AdaptiveDownscaleStage::Stage stage{ module };
+			AdaptiveDownscale::Settings st;
+			AdaptiveDownscaleStage::Frame f;
+			f.adaptive = &st;
+			f.adaptiveUpscale = true;
+			f.lowBitrateOff = true;
+			f.sourceSequence = 1;
+			f.nominalSourceRateHz = 24.0;
+			f.sourceCrop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+			f.targetCrop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
+			f.vectorsRun = false;
+			st.upscaleSharp = "lanczos4";
+			st.upscaleSafe = "mitchell";
+			st.upscaleSharpAntiring = 0.3;
+			int motionCalls = 0;
+			AdaptiveDownscaleStage::Host host;
+			host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
+			host.bitrate = [](double& q) { q = 1.0; return false; };
+			host.nlsMapping = []() { return NlsMaskMapping::Mapping{}; };
+			host.ssimInChain = []() { return true; };
+			host.motion = [&motionCalls]() { ++motionCalls; return AdaptiveDownscaleStage::MotionSource{}; };
+			host.publishStatus = []() {};
+			host.acquire = [](VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&) { return VpSkeleton::AcquireResult(); };
+			double weight = 1.0;
+			bool grainWanted = false, noSsim = false;
+			std::vector<const pl_hook*> hooks;
+			stage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
+			Assert::IsTrue(stage.UpscaleThisFrame(), L"premise: a hybrid upscale frame");
+			const pl_filter_config* ov = stage.SharpOverride();
+			Assert::IsNotNull(ov, L"B1: the sharp branch overrides Bill's upscaler on a hybrid frame");
+			Assert::AreEqual(4.0f, ov->radius, 1e-6f, L"upscale_sharp lanczos4 drives the main scaler's kernel");
+			Assert::IsTrue(!ov->polar && ov->kernel == pl_filter_lanczos.kernel, L"separable Lanczos");
+			Assert::AreEqual(0.3f, ov->antiring, 1e-6f, L"upscale_sharp_antiring drives the sharp branch");
+			pl_render_params params = pl_render_default_params;
+			params.upscaler = &pl_filter_ewa_lanczossharp;   // Bill's key
+			AdaptiveDownscaleStage::Light light;
+			light.sourceCrop = f.sourceCrop;
+			light.targetCrop = f.targetCrop;
+			light.slotRuns = true;
+			stage.ApplyLight(params, light);
+			Assert::IsTrue(params.upscaler == ov, L"ApplyLight installs the override");
+			Assert::AreEqual(0.3f, params.antiringing_strength, 1e-6f);
+			Assert::IsTrue(stage.BranchNote().empty(), L"both tokens are in their roles: no note");
+			// (The "hybrid <sharp> / <safe>" status line is the measured frame's: covered by the GPU tests, the module ran there.)
+
+			// M4: a sharp token as the alias-safe branch (and the reverse) is replaced by the role's default, visibly.
+			st.upscaleSharp = "hermite";
+			st.upscaleSafe = "lanczos3";
+			f.sourceSequence = 2;
+			hooks.clear();
+			stage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
+			Assert::IsTrue(stage.BranchNote().find("upscale_sharp 'hermite'") != std::string::npos &&
+				stage.BranchNote().find("upscale_safe 'lanczos3'") != std::string::npos, L"role violations are named");
+			Assert::AreEqual(3.0f, stage.SharpOverride()->radius, 1e-6f, L"the sharp role's default (lanczos3)");
+
+			// Not a hybrid frame (adaptive_upscale off): Bill's upscaler stays.
+			f.adaptiveUpscale = false;
+			st.upscaleSharp = "lanczos4";
+			st.upscaleSafe = "mitchell";
+			f.sourceSequence = 3;
+			hooks.clear();
+			stage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
+			Assert::IsNull(stage.SharpOverride(), L"no override without the hybrid");
+			pl_render_params bill = pl_render_default_params;
+			bill.upscaler = &pl_filter_ewa_lanczossharp;
+			stage.ApplyLight(bill, light);
+			Assert::IsTrue(bill.upscaler == &pl_filter_ewa_lanczossharp, L"Bill's upscaler untouched off the hybrid");
+
+			// M2: the downscale form reads motion through Acquire with the validity verdict; P3 absent -> the plain blend,
+			// visibly, and the host std::function is not the motion source.
+			AdaptiveDownscale::Settings mst;
+			mst.motionStrength = 0.5f;
+			AdaptiveDownscaleStage::Frame d = f;
+			d.adaptive = &mst;
+			d.adaptiveDownscale = true;
+			d.vectorsRun = true;
+			d.sourceCrop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
+			d.targetCrop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+			d.sourceSequence = 4;
+			hooks.clear();
+			stage.Register(d, host, { weight, grainWanted, noSsim }, hooks);
+			Assert::IsFalse(stage.UpscaleThisFrame());
+			Assert::IsTrue(stage.DownscaleMotionCause().find("kP3AnalysisField") != std::string::npos,
+				(L"M2: the downscale verdict names the absent P3 read, got: " +
+					std::wstring(stage.DownscaleMotionCause().begin(), stage.DownscaleMotionCause().end())).c_str());
+			bool shown = false;
+			for (const std::string& line : stage.StatusLines())
+				shown = shown || line.find("Adaptive downscale motion: no vectors (plain blend)") != std::string::npos;
+			Assert::IsTrue(shown, L"M2: the plain blend on missing vectors is visible");
+			Assert::IsNull(module.MotionMap(), L"no motion map from a host-path read");
+		}
+
 		TEST_METHOD(B3SchemaValidationAndConservativeM4Defaults)
 		{
 			using namespace HybridUpscalerChainDetail;
@@ -93,17 +842,24 @@ namespace VideoProcessorTest
 			for (const char* bad : { "on", "2x", "zzz", "" })
 				Assert::IsFalse(schemaValid("upscale_route", bad), (L"negative control: upscale_route must reject " + Wide(bad)).c_str());
 
-			// upscale_sharp
-			for (const char* ok : { "lanczos3", "ewa_lanczossharp", "catmull_rom", "lanczos2", "lanczos4", "bicubic" })
+			// Audit 2026-11-28 M4 (WAIVER-SCALER-FIX-M4; refs/123 B3): each branch from its role's list. upscale_sharp: the sharp
+			// kernels; upscale_safe: the soft, non-ringing ones (Mitchell added; the duplicate "bicubic" = Catmull-Rom removed).
+			for (const char* ok : { "lanczos3", "lanczos2", "lanczos4", "ewa_lanczossharp" })
 				Assert::IsTrue(schemaValid("upscale_sharp", ok), (L"upscale_sharp must accept " + Wide(ok)).c_str());
-			for (const char* bad : { "hermite", "bilinear", "box", "invalid_k", "" })
+			for (const char* bad : { "hermite", "catmull_rom", "mitchell", "bicubic", "bilinear", "box", "invalid_k", "" })
 				Assert::IsFalse(schemaValid("upscale_sharp", bad), (L"negative control: upscale_sharp must reject " + Wide(bad)).c_str());
 
 			// upscale_safe
-			for (const char* ok : { "hermite", "lanczos3", "catmull_rom", "ewa_lanczossharp", "bicubic", "bilinear" })
+			for (const char* ok : { "hermite", "catmull_rom", "mitchell" })
 				Assert::IsTrue(schemaValid("upscale_safe", ok), (L"upscale_safe must accept " + Wide(ok)).c_str());
-			for (const char* bad : { "lanczos2", "lanczos4", "box", "invalid_k", "" })
+			for (const char* bad : { "lanczos3", "lanczos2", "lanczos4", "ewa_lanczossharp", "bicubic", "bilinear", "box", "invalid_k", "" })
 				Assert::IsFalse(schemaValid("upscale_safe", bad), (L"negative control: upscale_safe must reject " + Wide(bad)).c_str());
+
+			// Audit 2026-11-28 H3: upscale_route_target
+			for (const char* ok : { "3840x2160", "display_fit" })
+				Assert::IsTrue(schemaValid("upscale_route_target", ok), (L"upscale_route_target must accept " + Wide(ok)).c_str());
+			for (const char* bad : { "4k", "3840", "auto", "" })
+				Assert::IsFalse(schemaValid("upscale_route_target", bad), (L"upscale_route_target must reject " + Wide(bad)).c_str());
 
 			// upscale_sharp_antiring
 			for (const char* ok : { "0.0", "0.5", "1.0", "0", "1" })
@@ -256,8 +1012,9 @@ namespace VideoProcessorTest
 				};
 
 				{ VpvRenderer::Fields m = base; m.upscaleRoute = "rebased_only"; checkSensitivity(m, "upscale_route"); }
-				{ VpvRenderer::Fields m = base; m.upscaleSharp = "catmull_rom"; checkSensitivity(m, "upscale_sharp"); }
-				{ VpvRenderer::Fields m = base; m.upscaleSafe = "bicubic"; checkSensitivity(m, "upscale_safe"); }
+				{ VpvRenderer::Fields m = base; m.upscaleSharp = "lanczos4"; checkSensitivity(m, "upscale_sharp"); }
+				{ VpvRenderer::Fields m = base; m.upscaleSafe = "mitchell"; checkSensitivity(m, "upscale_safe"); }
+				{ VpvRenderer::Fields m = base; m.upscaleRouteTarget = "display_fit"; checkSensitivity(m, "upscale_route_target"); }
 				{ VpvRenderer::Fields m = base; m.upscaleSharpAntiring = 0.25; checkSensitivity(m, "upscale_sharp_antiring"); }
 				{ VpvRenderer::Fields m = base; m.adaptive.cnnResidualStabilise = false; checkSensitivity(m, "adaptive_downscale"); }
 
@@ -722,6 +1479,13 @@ namespace VideoProcessorTest
 				entBindings.textureRestoreRuns = &detailOff;
 
 				EntranceSegment::Segment entrance(entHost, entBindings);
+				// Audit 2026-11-28 H3 (WAIVER-SCALER-FIX-H3): the route's default target is the 4K processing raster now; this chain test
+				// pins the DISPLAY-FIT variant (upscale_route_target = display_fit), the pre-fix behaviour it was written for.
+				{
+					EntranceSegment::Segment::Route4kInputs dfInputs;
+					dfInputs.target = "display_fit";
+					entrance.SetRoute4kInputs(dfInputs);
+				}
 				struct EntranceGuard
 				{
 					EntranceSegment::Segment& seg;
