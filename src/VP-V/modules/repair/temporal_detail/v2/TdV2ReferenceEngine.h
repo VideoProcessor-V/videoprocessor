@@ -1004,6 +1004,8 @@ namespace TdV2
 		// Pass 4 telemetry (Rule 4 visible off-state / mask observability):
 		bool realTimeLmOnlyActive = false;
 		size_t fastObjectMaskedCells = 0;
+		// TD-OPT-1 telemetry: true when this frame's blind c came from the Fable band-energy estimator.
+		bool fableEnergyEstimatorActive = false;
 
 		// Step-0 harness diagnostics, filled only when FrameProcessInput::exportCellDiagnostics (else empty):
 		// [band][ref slot][cell] final blind c_k handed to the solver, and the own-cell (1x1) C_kk; NaN = not solved.

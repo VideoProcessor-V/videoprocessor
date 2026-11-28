@@ -1978,6 +1978,10 @@ namespace TdV2
 		bool pulldownRepeatSkipped = false;
 		bool realTimeLmOnlyActive = false;
 		size_t fastObjectMaskedCells = 0;
+		// TD-OPT-1: Fable band-energy estimator selected -> chroma takes the luma weights (no chroma c estimate);
+		// without luma weights the chroma is held at received (both visible as stand-ins).
+		bool fableLumaWeightsUsed = false;
+		bool fableChromaHeld = false;
 	};
 
 	// ---- Stage TD-S4 Coded-Grid Chroma Recovery Engine ----

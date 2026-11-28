@@ -4166,6 +4166,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped anchor update
 		bool realTimeLmOnlyActive = false;       // Pass 4 SC-11: true when realTimeLmOnly L+M tier skipped H & Layer-4
 		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
+		bool fableLumaWeightsUsed = false;       // TD-OPT-1: Fable estimator -> chroma took the luma weights
+		bool fableChromaHeld = false;            // TD-OPT-1: Fable estimator without luma weights -> chroma held at received
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;
@@ -4211,6 +4213,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped anchor update
 		bool realTimeLmOnlyActive = false;       // Pass 4 SC-11: true when realTimeLmOnly L+M tier skipped H & Layer-4
 		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
+		bool fableLumaWeightsUsed = false;       // TD-OPT-1: Fable estimator -> chroma took the luma weights
+		bool fableChromaHeld = false;            // TD-OPT-1: Fable estimator without luma weights -> chroma held at received
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;

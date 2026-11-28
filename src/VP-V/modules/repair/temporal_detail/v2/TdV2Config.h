@@ -131,6 +131,48 @@ namespace TdV2
 		return "?";
 	}
 
+	// Blind c estimator family (TD-OPT-1, owner rulings 2026-11-28 s5; Fable 5.2 direction consult s4 Q1d):
+	//   - Current (default): the stacked estimator selected by `estimator` (A1 hat / A2 rounding cells / A3 min), with the
+	//     A2e frame prior, EB shrinkage, bi-prediction relaxation, energy-deficit lifts and band-dependent pooling.
+	//   - FableEnergy: one own-cell (1x1) band-energy estimator per cell, band and active reference on the same aligned
+	//     own-cell pixels as ownCkk (E_x = <x,x>, E_y = <y,y>, M = <x,y>; cell-centred on the coarse band L), grain term
+	//     subtracted from both energies, derived 2-sigma margin, then 0 <= c <= C_kk. Bypasses A1, A2/A2e, EB, bi-pred
+	//     relaxation and the energy-deficit lifts; keeps exact-copy (c = 0), the motion/focus gates, the kappa bound, the
+	//     Huber taper, the convex active-set solver and the grain split. Chroma reuses the luma weights in this mode.
+	// Default OFF (Current) until the Step-0 harness bake-off decides.
+	enum class BlindEstimatorMode : uint8_t
+	{
+		Current = 0,
+		FableEnergy = 1
+	};
+
+	// Form of the FableEnergy estimator (x = current band, y = aligned reference band, g = grain term):
+	//   - Antisymmetric (default): c = (E_y - g) - (E_x - g)          (= EstimateEnergyDeficitC: who has more)
+	//   - Full:                    c = (E_y - g) - M                    (= <y, y - x>, the LS-model c)
+	//   - MinGuarded:              c = (E_y - g) - max(E_x - g, M)      (never averages equals, never above the LS-model c)
+	enum class FableForm : uint8_t
+	{
+		Antisymmetric = 0,
+		Full = 1,
+		MinGuarded = 2
+	};
+
+	inline const char* BlindEstimatorModeToken(BlindEstimatorMode m)
+	{
+		return m == BlindEstimatorMode::FableEnergy ? "fable-energy" : "current";
+	}
+
+	inline const char* FableFormToken(FableForm f)
+	{
+		switch (f)
+		{
+		case FableForm::Antisymmetric: return "antisymmetric";
+		case FableForm::Full: return "full";
+		case FableForm::MinGuarded: return "min-guarded";
+		}
+		return "unknown";
+	}
+
 	// Constrained convex blend solver mode (TD-U2 / H-2):
 	//   - ActiveSetExact (default): solves exact QP min w'Cw - 2 w'c s.t. w_k >= 0, sum w_k <= 1 by subset enumeration
 	//   - LegacyClipRescale: original refs/111 s3.5 unconstrained solve + clip-then-rescale (retained strictly for ablation)
@@ -224,6 +266,9 @@ namespace TdV2
 		Mode mode = Mode::Off;
 		ResidualMode residualMode = ResidualMode::Cell;
 		VarianceEstimator estimator = VarianceEstimator::A3_ConservativeMin;
+		// TD-OPT-1: blind c estimator family and the FableEnergy form (default Current = the estimator above, unchanged).
+		BlindEstimatorMode blindEstimatorMode = BlindEstimatorMode::Current;
+		FableForm fableForm = FableForm::Antisymmetric;
 		SolverMode solverMode = SolverMode::ActiveSetExact;
 		QualitySignalMode qualitySignalMode = QualitySignalMode::AlignedSharpnessA2e;
 		bool enableA2eEmpiricalPrior = true;
