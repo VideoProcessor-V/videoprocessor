@@ -404,8 +404,9 @@ namespace VideoProcessorTest
 							L"SampleObjectVector must emit ZERO vectors during occlusion coasting");
 						// Audit M2: the TD veto is one-sided, so a coasting (occluded) ball stays protected; vectors stay zero.
 						if (ts.tracks[i].state == ValidityState::Coasting)
-							Assert::IsTrue(IsProtectedForTemporalDetail(ts, ts.tracks[i].cx, ts.tracks[i].cy),
-								L"M2: TD protection covers the coasting ball at its predicted position");
+							// Review L-d: checked at the TRUE (ground-truth) ball position, not at the track's own centre (always true).
+							Assert::IsTrue(IsProtectedForTemporalDetail(ts, gt.cx, gt.cy),
+								L"M2: TD protection covers the occluded ball at its true position while the track coasts");
 					}
 				}
 				else if (t < 3)
@@ -1177,8 +1178,10 @@ namespace VideoProcessorTest
 
 				FastObjectTrackSet pxResolved;
 				Assert::IsTrue(pxTracker.ResolveAt(lumaCfg, 0, nullptr, pxResolved));
-				Assert::AreEqual(1u, LockedTracks(pxResolved),
+				// Review MEDIUM-1: frames 1 and 2 are in the ring, so frame 0 has look-ahead and the track must be Valid (not Predicted).
+				Assert::AreEqual(1u, pxResolved.diag.validTracks,
 					L"End-to-end rendered sub-2px blurred streak must lock Valid immediately on frame 0 with look-ahead");
+				Assert::AreEqual(0u, pxResolved.diag.predictedTracks, L"with look-ahead the streak is never only Predicted");
 				Assert::AreEqual(24.0f, pxResolved.tracks[0].vx, 0.25f);
 			}
 
@@ -1510,7 +1513,7 @@ namespace VideoProcessorTest
 					std::fill(localLabels.begin(), localLabels.end(), static_cast<uint8_t>(0xFFu));
 					std::fill(localExcluded.begin(), localExcluded.end(), static_cast<uint8_t>(0xFFu));
 
-					// Twin caught-ball tracker: stays hidden in P8 mask on frame 9 too (5th occluded frame > kMaxOcclusionCoastFrames=4)!
+					// Twin caught-ball tracker: stays hidden in P8 mask on frame 9 too (5th occluded frame > the kOcclusionCoastSec ceiling = 4 f at 60p)!
 					if (f <= 9)
 					{
 						std::vector<uint8_t> caughtLabels(gn, static_cast<uint8_t>(CameraModel::Label::Object));
@@ -1564,7 +1567,7 @@ namespace VideoProcessorTest
 						Assert::IsTrue((relockSet.tracks[0].flags & TrackFlags::kOcclusionRelock) != 0u,
 							L"M7-2: frame-1 emergence must visibly set TrackFlags::kOcclusionRelock (Rule 4)");
 
-						// Caught-ball twin at 5th occluded frame (> kMaxOcclusionCoastFrames = 4) must be pruned promptly!
+						// Caught-ball twin at 5th occluded frame (> the kOcclusionCoastSec ceiling = 4 f at 60p) must be pruned promptly!
 						Assert::IsFalse(caughtTraj.HasActiveOrCoastingTracks(),
 							L"M7-2: P8-occluded ball caught for > 4 frames must retire promptly instead of coasting 200 ms");
 					}
@@ -2115,7 +2118,7 @@ namespace VideoProcessorTest
 			// -----------------------------------------------------------------
 			{
 				// 3A. Verify cameraBridgeOnly increments occludedCoastFrames when occludedByP8 so a caught ball
-				//     still retires promptly after kMaxOcclusionCoastFrames (4) total occluded frames!
+				//     still retires promptly after the kOcclusionCoastSec ceiling (4 f at 60p) total occluded frames!
 				const int gw = 120, gh = 68;
 				std::vector<uint8_t> p8Obj(static_cast<size_t>(gw) * static_cast<size_t>(gh),
 					static_cast<uint8_t>(CameraModel::Label::Object));

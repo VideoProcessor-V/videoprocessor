@@ -148,6 +148,64 @@ namespace VideoProcessorTest
 			return f;
 		}
 
+		// A Stage A blob as the 3-frame residual gives it (work lane 11-28: Stage B on real residual blobs).
+		BlobCandidate ResidualBlob(float cx, float cy, float r, float streakLen, float angleRad, float flux, float area, float snr, float bg)
+		{
+			BlobCandidate b;
+			b.cx = cx;
+			b.cy = cy;
+			b.radiusPx = r;
+			b.streakLenPx = streakLen;
+			b.streakAngleRad = angleRad;
+			b.areaHalfPx = area;
+			b.peakSnr = snr;
+			b.intSnr = snr;
+			b.lumaIntSnr = snr;
+			b.polarity = 1;
+			b.flux = flux;
+			b.meanBgLuma = bg;
+			b.maskBox.left = static_cast<int>(std::floor(cx - r - 2.0f));
+			b.maskBox.top = static_cast<int>(std::floor(cy - r - 2.0f));
+			b.maskBox.right = static_cast<int>(std::ceil(cx + r + 2.0f));
+			b.maskBox.bottom = static_cast<int>(std::ceil(cy + r + 2.0f));
+			MaskClear(b.maskBits);
+			for (int my = 0; my < kMaskDim; ++my)
+				for (int mx = 0; mx < kMaskDim; ++mx)
+					MaskSetBit(b.maskBits, mx, my);
+			b.hasMaskBits = true;
+			return b;
+		}
+
+		FrameObservation StaticCameraObs(uint64_t f, double dt, const BlobCandidate* blobs, uint32_t n)
+		{
+			FrameObservation o;
+			o.frameIndex = f;
+			o.timestampSec = static_cast<double>(f) * dt;
+			o.dtFromPrevSec = dt;
+			o.camPrevToCur = IdentityHomography();
+			o.camPrevUsable = true;
+			o.camSigmaPx = 0.4;
+			o.picture.left = 0;
+			o.picture.top = 0;
+			o.picture.right = 1920;
+			o.picture.bottom = 1080;
+			for (uint32_t i = 0; i < n; ++i)
+				o.blobs[i] = blobs[i];
+			o.blobCount = n;
+			o.valid = true;
+			return o;
+		}
+
+		// Valid tracks within `gate` px of (x, y) at the resolved frame.
+		uint32_t ValidNear(const FastObjectTrackSet& ts, float x, float y, float gate)
+		{
+			uint32_t n = 0;
+			for (uint32_t i = 0; i < ts.count; ++i)
+				if (ts.tracks[i].state == ValidityState::Valid && std::hypot(ts.tracks[i].cx - x, ts.tracks[i].cy - y) <= gate)
+					++n;
+			return n;
+		}
+
 		void Splat(std::vector<float>& img, int w, int h, float cx, float cy, float r, float v)
 		{
 			for (int y = std::max(0, static_cast<int>(cy - r - 1)); y <= std::min(h - 1, static_cast<int>(cy + r + 1)); ++y)
@@ -291,6 +349,142 @@ namespace VideoProcessorTest
 			Assert::IsTrue(evalDecisions[2].engaged, L"the evaluation stand-in is visible whenever it is on");
 			for (const auto& d : evalDecisions)
 				Assert::IsTrue(std::string(FallbackSentence(d.id)).size() > 0u, L"every id has its plain sentence");
+		}
+
+		// Review MEDIUM-2 (OD 11-28 ~11:00, U1): without the shared grain product a frame abstains VISIBLY (status + catalog id
+		// "fast objects noise"); the evaluation-only MAD noise stand-in is labelled whenever it sets a frame's noise (status +
+		// catalog id "fast objects evaluation noise"), and is never used when a shared noise value is given.
+		TEST_METHOD(ReviewM2NoSharedNoiseAbstainsVisiblyAndNoiseStandInIsLabelled)
+		{
+			Config def;
+			Assert::IsFalse(def.evaluationNoiseStandIn, L"the noise stand-in is OFF by default (evaluation only)");
+			auto find = [](const std::vector<FallbackCatalog::Decision>& ds, const char* id) -> const FallbackCatalog::Decision* {
+				for (const auto& d : ds)
+					if (d.id == id)
+						return &d;
+				return nullptr;
+			};
+
+			const SynthSequence seq = MakeSoccerParabolicLobScene(60.0, 8);
+			const Config cfg = ActiveCfg();
+			{
+				FastObjectTracker tracker;
+				TrackerFrameInput in = BuildTrackerFrameInput(seq, 2, false);
+				in.residual.uniformGrainSigma = -1.0;   // no shared grain product at all
+				ResidualOutput stageA;
+				Assert::IsFalse(tracker.PushFrame(cfg, in, &stageA), L"U1: no shared noise -> Stage A abstains (no private MAD floor)");
+				Assert::IsTrue((stageA.abstainReason & AbstainReason::NoSharedNoise) != 0u, L"the abstain names the missing noise product");
+				Assert::IsFalse(stageA.usedNoiseStandIn);
+				FastObjectTrackSet ts;
+				Assert::IsFalse(tracker.ResolveAt(cfg, in.frameIndex, nullptr, ts));
+				Assert::IsTrue(ts.FormatStatus().find("no shared grain") != std::string::npos, L"visible status");
+				const auto ds = FallbackDecisions(cfg, ts);
+				const FallbackCatalog::Decision* noise = find(ds, kFallbackNoiseId);
+				Assert::IsNotNull(noise, L"a catalog id for the missing shared noise");
+				Assert::IsTrue(noise->engaged, L"the no-shared-noise pause is a catalog decision, not log-only");
+				const FallbackCatalog::Decision* evalNoise = find(ds, kFallbackEvaluationNoiseId);
+				Assert::IsNotNull(evalNoise, L"a catalog id for the evaluation noise stand-in");
+				Assert::IsFalse(evalNoise->engaged, L"released while the stand-in is off");
+			}
+
+			Config evalCfg = cfg;
+			evalCfg.evaluationNoiseStandIn = true;
+			{
+				FastObjectTracker tracker;
+				FastObjectTrackSet ts;
+				bool resolved = false;
+				for (int fi = 1; fi + 1 < static_cast<int>(seq.frames.size()); ++fi)
+				{
+					TrackerFrameInput in = BuildTrackerFrameInput(seq, fi, false);
+					in.residual.uniformGrainSigma = -1.0;
+					FastObjectTrackSet out;
+					if (tracker.ProcessFrame(evalCfg, in, nullptr, out))
+					{
+						ts = out;
+						resolved = true;
+					}
+				}
+				Assert::IsTrue(resolved, L"the stand-in lets frames resolve");
+				Assert::IsTrue(ts.diag.usedNoiseStandIn, L"the frame's noise came from the evaluation MAD floor: flagged");
+				Assert::IsTrue(ts.FormatStatus().find("EVALUATION noise stand-in") != std::string::npos, L"labelled in the status");
+				const auto ds = FallbackDecisions(evalCfg, ts);
+				Assert::IsTrue(find(ds, kFallbackEvaluationNoiseId) != nullptr && find(ds, kFallbackEvaluationNoiseId)->engaged,
+					L"the evaluation noise decision is engaged whenever the stand-in is on");
+				Assert::IsFalse(find(ds, kFallbackNoiseId)->engaged, L"no pause while the stand-in supplies the noise");
+				for (const auto& d : ds)
+					Assert::IsTrue(std::string(FallbackSentence(d.id)).size() > 0u, L"every id has its plain sentence");
+			}
+			{
+				// A shared scalar noise value wins over the stand-in: not flagged.
+				FastObjectTracker tracker;
+				FastObjectTrackSet ts;
+				bool resolved = false;
+				for (int fi = 1; fi + 1 < static_cast<int>(seq.frames.size()); ++fi)
+				{
+					TrackerFrameInput in = BuildTrackerFrameInput(seq, fi, false);
+					in.residual.uniformGrainSigma = 0.004;
+					FastObjectTrackSet out;
+					if (tracker.ProcessFrame(evalCfg, in, nullptr, out))
+					{
+						ts = out;
+						resolved = true;
+					}
+				}
+				Assert::IsTrue(resolved);
+				Assert::IsFalse(ts.diag.usedNoiseStandIn, L"shared noise given: the stand-in never sets it");
+				Assert::IsTrue(ts.FormatStatus().find("EVALUATION noise") == std::string::npos);
+			}
+		}
+
+		// Work lane 11-28 (the stage that failed on real footage): a ball displaced by LESS than its own footprint per frame
+		// (8 px/f, r_est 5) gives a 3-frame residual made of the lenses NOT covered by either neighbour, which lie ACROSS the
+		// motion: elongated (L_est 11 > r_est) perpendicular to the path. Stage B refused every such pair as a "misaligned blur
+		// streak" (seed pairing |cos| >= 0.5) and its g_blur collapsed the confidence; below one footprint per frame the
+		// orientation carries no path information, so the ball locks Valid with look-ahead. 60p, static camera.
+		TEST_METHOD(WorkResidualLensBallBelowFootprintLocksValid)
+		{
+			const Config cfg = ActiveCfg();
+			const double dt = 1.0 / 60.0;
+			TrajectoryTracker tr;
+			const float kPerp = 1.5707963f;   // axis across the motion (motion along +x)
+			for (int f = 0; f < 8; ++f)
+			{
+				const BlobCandidate b = ResidualBlob(400.0f + 8.0f * f, 300.0f, 5.0f, 11.0f, kPerp, 18.0f, 24.0f, 40.0f, 0.3f);
+				tr.PushFrame(cfg, StaticCameraObs(static_cast<uint64_t>(f), dt, &b, 1));
+			}
+			uint32_t validFrames = 0;
+			for (int f = 2; f <= 6; ++f)
+			{
+				FastObjectTrackSet ts;
+				ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				tr.ResolveAt(cfg, static_cast<uint64_t>(f), ts);
+				validFrames += ValidNear(ts, 400.0f + 8.0f * f, 300.0f, 15.0f) > 0u ? 1u : 0u;
+			}
+			Assert::AreEqual(5u, validFrames, L"the residual-lens ball below one footprint per frame is Valid on every look-ahead frame");
+		}
+
+		// The same blobs moving 30 px/f (beyond the footprint): the elongation is then a blur streak and must lie along the path;
+		// a streak ACROSS the path stays refused (the orientation test still guards the blur regime).
+		TEST_METHOD(WorkCrossPathStreakBeyondFootprintStaysRefused)
+		{
+			const Config cfg = ActiveCfg();
+			const double dt = 1.0 / 60.0;
+			TrajectoryTracker tr;
+			const float kPerp = 1.5707963f;
+			for (int f = 0; f < 8; ++f)
+			{
+				const BlobCandidate b = ResidualBlob(400.0f + 30.0f * f, 300.0f, 5.0f, 11.0f, kPerp, 18.0f, 24.0f, 40.0f, 0.3f);
+				tr.PushFrame(cfg, StaticCameraObs(static_cast<uint64_t>(f), dt, &b, 1));
+			}
+			uint32_t validFrames = 0;
+			for (int f = 2; f <= 6; ++f)
+			{
+				FastObjectTrackSet ts;
+				ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				tr.ResolveAt(cfg, static_cast<uint64_t>(f), ts);
+				validFrames += ValidNear(ts, 400.0f + 30.0f * f, 300.0f, 15.0f) > 0u ? 1u : 0u;
+			}
+			Assert::AreEqual(0u, validFrames, L"a blur streak across the path beyond one footprint per frame is never a Valid track");
 		}
 
 		// H2: ApplySharedCamera is the one production camera input: CameraLink::Usable decides, stale records are refused,
