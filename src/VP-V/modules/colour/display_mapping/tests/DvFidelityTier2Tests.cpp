@@ -2029,5 +2029,145 @@ namespace Tests
 			Assert::IsTrue(postT2MobiusPassMs < kFrameBudget60HzMs && postT2FullL8PassMs < kFrameBudget60HzMs,
 				L"4K DV trims pass cost must remain inside real-time 4K60 (16.67 ms) frame budget");
 		}
+
+		// Carbon M1 regression test:
+		// (a) ApplyL5PeakDetectCrop normalizes L5 relative to active renderImage.crop (no double-crop after
+		//     automatic_crop settles) AND intersects with any pre-existing tighter analysis_crop (preserving
+		//     hdrPeakAnalysisPictureOnly top-band subtitle guards) rather than blindly overwriting it;
+		// (b) EffectiveDvMetadataForStage gates both LED APL L5 bounds (CoreSegments.inl:275) and peak_detect
+		//     L5 analysis_crop (CoreSegments.inl:569) on !OriginalPathway() && dvVpMapping so
+		//     dv_display_mapping="original" (and R12B/R12L non-VP containers) stays 100% untouched.
+		TEST_METHOD(Tier2M1L5PeakDetectCropBasisSubtitleIntersectionAndDvVpMappingGate)
+		{
+			using namespace DvFidelityTier2Support;
+			constexpr int kW = 3840, kH = 2160, kBar = 280;
+			DolbyVisionTunnelFrameMetadata dmL5;
+			dmL5.valid = true;
+			dmL5.hasActiveArea = true;
+			dmL5.activeAreaLeft = 0;
+			dmL5.activeAreaRight = 0;
+			dmL5.activeAreaTop = kBar;
+			dmL5.activeAreaBottom = kBar;
+
+			FallbackRegistry reg;
+			DvHostStage stage(NoShaderLoader(), reg.Engage(), reg.Release());
+
+			// Mandatory in-test negative control: naive full-raster normalization blindly writes
+			// [0, 280/2160, 1, 1880/2160], double-cropping settled 2.39:1 picture by ~25.9% AND
+			// widening a 0.75 top-band subtitle guard out to 0.87037:
+			const float naiveY0 = static_cast<float>(kBar) / static_cast<float>(kH);
+			const float naiveY1 = static_cast<float>(kH - kBar) / static_cast<float>(kH);
+			Assert::IsTrue(naiveY0 > 0.12f && naiveY1 > 0.87f,
+				L"negative control: naive full-raster overwrite double-crops settled picture and widens subtitle guard");
+
+			// (a1) Post-settle automatic_crop matching L5 (renderImage.crop = [0, 280, 3840, 1880]), no prior crop:
+			// Must leave peak_detect_params untouched (ZERO double-crop).
+			const pl_rect2df settledCrop = { 0.0f, static_cast<float>(kBar), static_cast<float>(kW), static_cast<float>(kH - kBar) };
+			pl_peak_detect_params baseEmpty = pl_peak_detect_default_params;
+			baseEmpty.analysis_crop = {};
+			pl_render_params fpSettled = pl_render_default_params;
+			fpSettled.peak_detect_params = &baseEmpty;
+			stage.ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, &dmL5, kW, kH, fpSettled, &settledCrop);
+			Assert::IsTrue(fpSettled.peak_detect_params == &baseEmpty,
+				L"M1: settled automatic_crop matching L5 must not double-crop peak_detect analysis_crop");
+			Assert::AreEqual(0.0f, fpSettled.peak_detect_params->analysis_crop.y0, 0.0f);
+			Assert::AreEqual(0.0f, fpSettled.peak_detect_params->analysis_crop.y1, 0.0f);
+
+			// (a2) Post-settle automatic_crop + tighter hdrPeakAnalysisPictureOnly top-band subtitle guard [0, 0, 1, 0.75]:
+			// Must preserve exact [0, 0, 1, 0.75] untouched (must NOT widen y1 to naiveY1=0.87037).
+			pl_peak_detect_params baseSubGuard = pl_peak_detect_default_params;
+			baseSubGuard.analysis_crop = { 0.0f, 0.0f, 1.0f, 0.75f };
+			pl_render_params fpSettledSub = pl_render_default_params;
+			fpSettledSub.peak_detect_params = &baseSubGuard;
+			stage.ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, &dmL5, kW, kH, fpSettledSub, &settledCrop);
+			Assert::IsTrue(fpSettledSub.peak_detect_params == &baseSubGuard,
+				L"M1: settled crop + tighter subtitle guard must stay untouched");
+			Assert::AreEqual(0.0f, fpSettledSub.peak_detect_params->analysis_crop.y0, 0.0f);
+			Assert::AreEqual(0.75f, fpSettledSub.peak_detect_params->analysis_crop.y1, 0.0f);
+
+			// Full raster (pre-settle) + tighter top-band subtitle guard [0, 0, 1, 0.75]:
+			// Must cut top bar (y0 = 280/2160) AND intersect to preserve tighter bottom subtitle guard (y1 = 0.75).
+			const pl_rect2df fullCrop = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH) };
+			pl_render_params fpFullSub = pl_render_default_params;
+			fpFullSub.peak_detect_params = &baseSubGuard;
+			stage.ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, &dmL5, kW, kH, fpFullSub, &fullCrop);
+			Assert::IsTrue(fpFullSub.peak_detect_params != &baseSubGuard);
+			Assert::AreEqual(0.0f, fpFullSub.peak_detect_params->analysis_crop.x0, 1e-6f);
+			Assert::AreEqual(naiveY0, fpFullSub.peak_detect_params->analysis_crop.y0, 1e-6f);
+			Assert::AreEqual(1.0f, fpFullSub.peak_detect_params->analysis_crop.x1, 1e-6f);
+			Assert::AreEqual(0.75f, fpFullSub.peak_detect_params->analysis_crop.y1, 1e-6f,
+				L"M1: intersection must preserve tighter bottom subtitle guard 0.75 vs naive 0.87037");
+			Assert::AreEqual(0.0f, baseSubGuard.analysis_crop.y0, 0.0f, L"shared baseSubGuard remains unmodified");
+
+			// (a3) Partially narrowed automatic_crop (renderImage.crop = [0, 140, 3840, 2020]) + L5=280 + subtitle guard 0.75:
+			// Normalized L5 inside partialCrop (height 1880): y0 = 140/1880, y1 = 1740/1880 (~0.9255).
+			// Intersected with [0, 0, 1, 0.75] => exact [0, 140/1880, 1, 0.75].
+			const pl_rect2df partialCrop = { 0.0f, 140.0f, static_cast<float>(kW), static_cast<float>(kH - 140) };
+			pl_render_params fpPartialSub = pl_render_default_params;
+			fpPartialSub.peak_detect_params = &baseSubGuard;
+			stage.ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, &dmL5, kW, kH, fpPartialSub, &partialCrop);
+			Assert::IsTrue(fpPartialSub.peak_detect_params != &baseSubGuard);
+			Assert::AreEqual(0.0f, fpPartialSub.peak_detect_params->analysis_crop.x0, 1e-6f);
+			Assert::AreEqual(140.0f / 1880.0f, fpPartialSub.peak_detect_params->analysis_crop.y0, 1e-6f);
+			Assert::AreEqual(1.0f, fpPartialSub.peak_detect_params->analysis_crop.x1, 1e-6f);
+			Assert::AreEqual(0.75f, fpPartialSub.peak_detect_params->analysis_crop.y1, 1e-6f);
+
+			// (a4) Disjoint pre-existing analysis_crop (strictly inside top black bar y in [0, 0.08]) vs L5 (y0 = 0.1296):
+			// Empty intersection must leave peak_detect_params untouched (never pass empty/inverted rect to libplacebo).
+			pl_peak_detect_params baseDisjoint = pl_peak_detect_default_params;
+			baseDisjoint.analysis_crop = { 0.0f, 0.0f, 1.0f, 0.08f };
+			pl_render_params fpDisjoint = pl_render_default_params;
+			fpDisjoint.peak_detect_params = &baseDisjoint;
+			stage.ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, &dmL5, kW, kH, fpDisjoint, &fullCrop);
+			Assert::IsTrue(fpDisjoint.peak_detect_params == &baseDisjoint,
+				L"M1: disjoint existing analysis_crop vs L5 must leave peak_detect_params untouched");
+
+			// (b) dvVpMapping gate (CoreSegments.inl:188, 275, 569):
+			// When dv_display_mapping="original" (or non-VP R12B container) with VP-V slots active (!OriginalPathway),
+			// dvVpMapping == false -> EffectiveDvMetadataForStage returns nullptr -> both LED APL L5 bounds
+			// and ApplyL5PeakDetectCrop are skipped cleanly.
+			const bool dvVpMappingOriginal = stage.SyncContainer(true, "", "original");
+			const bool dvVpMappingR12B = stage.SyncContainer(true, "R12B", "vp");
+			const bool dvVpMappingActive = stage.SyncContainer(true, "", "vp");
+			Assert::IsFalse(dvVpMappingOriginal);
+			Assert::IsFalse(dvVpMappingR12B);
+			Assert::IsTrue(dvVpMappingActive);
+
+			const DolbyVisionTunnelFrameMetadata* dmWhenOrigMapping =
+				DvHostFidelity::EffectiveDvMetadataForStage(false, dvVpMappingOriginal, &dmL5);
+			const DolbyVisionTunnelFrameMetadata* dmWhenR12B =
+				DvHostFidelity::EffectiveDvMetadataForStage(false, dvVpMappingR12B, &dmL5);
+			const DolbyVisionTunnelFrameMetadata* dmWhenOriginalPathway =
+				DvHostFidelity::EffectiveDvMetadataForStage(true, dvVpMappingActive, &dmL5);
+			const DolbyVisionTunnelFrameMetadata* dmWhenActive =
+				DvHostFidelity::EffectiveDvMetadataForStage(false, dvVpMappingActive, &dmL5);
+
+			Assert::IsNull(dmWhenOrigMapping, L"M1: dv_display_mapping=original must suppress L5 host-stage metadata");
+			Assert::IsNull(dmWhenR12B, L"M1: R12B non-VP container must suppress L5 host-stage metadata");
+			Assert::IsNull(dmWhenOriginalPathway, L"OriginalPathway must suppress L5 host-stage metadata");
+			Assert::IsTrue(dmWhenActive == &dmL5, L"positive control: active VP DV mapping forwards L5 metadata");
+
+			// Confirm both downstream consumers (LED APL ResolveActivePictureBounds + ApplyL5PeakDetectCrop)
+			// stay 100% untouched when gated off by dvVpMapping == false:
+			int l = 0, t = 0, r = kW, b = kH;
+			Assert::IsFalse(DvFidelity::ResolveActivePictureBounds(false, 0, 0, 0, 0, dmWhenOrigMapping, kW, kH, l, t, r, b),
+				L"M1: LED APL bounds must ignore L5 when dv_display_mapping=original");
+			pl_render_params fpOrigMapping = pl_render_default_params;
+			fpOrigMapping.peak_detect_params = &baseEmpty;
+			stage.ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, dmWhenOrigMapping, kW, kH, fpOrigMapping, &fullCrop);
+			Assert::IsTrue(fpOrigMapping.peak_detect_params == &baseEmpty,
+				L"M1: ApplyL5PeakDetectCrop must stay untouched when dv_display_mapping=original");
+
+			// Positive control: with dmWhenActive (&dmL5) on full raster, both consumers engage:
+			Assert::IsTrue(DvFidelity::ResolveActivePictureBounds(false, 0, 0, 0, 0, dmWhenActive, kW, kH, l, t, r, b));
+			Assert::AreEqual(kBar, t);
+			Assert::AreEqual(kH - kBar, b);
+			pl_render_params fpActive = pl_render_default_params;
+			fpActive.peak_detect_params = &baseEmpty;
+			stage.ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, dmWhenActive, kW, kH, fpActive, &fullCrop);
+			Assert::IsTrue(fpActive.peak_detect_params != &baseEmpty);
+			Assert::AreEqual(naiveY0, fpActive.peak_detect_params->analysis_crop.y0, 1e-6f);
+			Assert::AreEqual(naiveY1, fpActive.peak_detect_params->analysis_crop.y1, 1e-6f);
+		}
 	};
 }
