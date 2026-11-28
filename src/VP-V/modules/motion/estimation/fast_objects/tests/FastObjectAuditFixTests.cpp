@@ -633,7 +633,8 @@ namespace VideoProcessorTest
 				&device, nullptr, &context)), L"WARP device");
 
 			const SynthSequence seq = MakeSoccerParabolicLobScene(60.0, 11);
-			const Config cfg = ActiveCfg();
+			Config cfg = ActiveCfg();
+			cfg.evaluationNoiseStandIn = true;   // the MAD floor on both paths (no P10g here): CPU and GPU compute the same floor
 			FastObjectGpu gpu;
 			FastObjectGpuUploader uploader;
 			std::string why;

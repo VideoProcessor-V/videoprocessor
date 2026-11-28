@@ -4418,6 +4418,7 @@ namespace VideoProcessorTest
 				cfg.enabled = true;
 				cfg.enableMaskedRefine = false;
 				cfg.evaluationCameraStandIn = true;   // audit H2: the 2-DOF search is an EVALUATION stand-in, opt-in only
+				cfg.evaluationNoiseStandIn = true;    // shared-unit U1: these inputs carry no P10g, the MAD floor is the evaluation stand-in
 				Config optOutCfg = cfg;
 				optOutCfg.evaluationCameraStandIn = false;
 
@@ -4753,6 +4754,7 @@ namespace VideoProcessorTest
 			cfg.enabled = true;
 			cfg.enableDormantScheduler = false;
 			cfg.evaluationCameraStandIn = true;   // audit H2: evaluation stand-in, opt-in only
+			cfg.evaluationNoiseStandIn = true;    // shared-unit U1: no P10g in these inputs (MAD floor = evaluation stand-in)
 
 			// -----------------------------------------------------------------
 			// 1. P0 Static-Camera Waterfall/Cliffs Gate (shiftMag < 1.0 working px):

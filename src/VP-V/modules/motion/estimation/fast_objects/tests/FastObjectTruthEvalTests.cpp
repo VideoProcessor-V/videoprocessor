@@ -293,6 +293,7 @@ namespace VideoProcessorTest
 			cfg.enableChromaResidual = false;
 			cfg.enableMaskedRefine = false;
 			cfg.evaluationCameraStandIn = useStandIn;
+			cfg.evaluationNoiseStandIn = true;   // no P10g producer in this harness: the MAD floor is the (evaluation-only) noise source
 			FastObjects::FastObjectTracker tracker;
 			tracker.Reserve(W / 2, H / 2, (W + 15) / 16, (H + 15) / 16);
 
@@ -439,6 +440,7 @@ namespace VideoProcessorTest
 				cfg.enabled = true;
 				cfg.enableMaskedRefine = false;
 				cfg.enableDormantScheduler = false;   // the ACTIVE cost (the ball is in every frame)
+				cfg.evaluationNoiseStandIn = true;    // GPU MAD floor included in the cost (no P10g producer here): an upper bound
 				FastObjects::FastObjectGpu gpu;
 				FastObjects::FastObjectGpuUploader up;
 				std::string why;
