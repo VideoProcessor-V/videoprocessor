@@ -33,6 +33,7 @@ namespace CameraLink
 	// PhotometricRefineGpu failure counter is non-zero. Both reach the Ctrl+I lines, the one-time notice, Config status and Ctrl+Alt+D.
 	constexpr const char* kIdPhotometricNotRunning = "camera.photometric.not_running";
 	constexpr const char* kIdPhotometricGpuFailed = "camera.photometric.gpu_failed";
+	constexpr const char* kIdPhotometricGpuLate = "camera.photometric.gpu_late";   // R-M1: the GPU refine later than the pair period
 
 	constexpr double kAmbiguousEngageSeconds = 0.5;
 
@@ -91,12 +92,11 @@ namespace CameraLink
 		std::atomic<uint64_t> aheadEpochRace{ 0 };   // G-A3: FlowOf answered while the vectors-valid epoch moved (refused at the copy)
 		// R3 (photometric refinement of the chosen model). One counter per outcome: nothing is skipped silently.
 		std::atomic<uint64_t> photoRefined{ 0 }, photoFellBack{ 0 }, photoSkippedNoLuma{ 0 }, photoSkippedResolution{ 0 }, photoSkippedOther{ 0 };
-		std::atomic<uint64_t> photoSkippedLate{ 0 };   // H2: the GPU refine had not answered within the pair period
+		std::atomic<uint64_t> photoSkippedLate{ 0 };   // H2: the GPU refine had not answered within the pair period (or was still busy)
+		std::atomic<uint64_t> photoGpuBusy{ 0 };       // R-H2: of those, pairs skipped with no submission: the previous GPU job was still running
 		// CE-R3-GPU-FORM: PhotometricRefinerGpu execution, visible CPU fallback, and failure counters (Unavailable / Limit / Ensure / Readback).
 		std::atomic<uint64_t> photoGpuRuns{ 0 }, photoGpuCpuFallbacks{ 0 };
 		std::atomic<uint64_t> photoGpuUnavailable{ 0 }, photoGpuLimit{ 0 }, photoGpuEnsure{ 0 }, photoGpuReadback{ 0 };
-		// H1: records the C4 shear/dipole guard (Config::shearDipoleGuard, default off) stepped back to Similarity / Translation.
-		std::atomic<uint64_t> shearStepBack{ 0 };
 		void NotePhotometric(CameraModel::PhotometricOutcome o)
 		{
 			using O = CameraModel::PhotometricOutcome;
@@ -211,7 +211,8 @@ namespace CameraLink
 		using namespace FallbackCatalog;
 		std::vector<Decision> d;
 		const unsigned long long ran = c.photoRefined.load() + c.photoFellBack.load();
-		const unsigned long long skipped = c.photoSkippedNoLuma.load() + c.photoSkippedResolution.load() + c.photoSkippedOther.load();
+		const unsigned long long skipped = c.photoSkippedNoLuma.load() + c.photoSkippedResolution.load() + c.photoSkippedOther.load()
+			+ c.photoSkippedLate.load();   // R-M1: a refine that is always late is not running either
 		const bool notRunning = graphHasP7 && ran == 0 && skipped > 0;
 		d.push_back(notRunning ? Engaged(kIdPhotometricNotRunning,
 			"camera: photometric refine not running (no luma pair, the resolution rule, or a degenerate input): the vector model is used unrefined")
@@ -221,6 +222,11 @@ namespace CameraLink
 			(unsigned long long)c.photoGpuUnavailable.load(), (unsigned long long)c.photoGpuLimit.load(),
 			(unsigned long long)c.photoGpuEnsure.load(), (unsigned long long)c.photoGpuReadback.load());
 		d.push_back(graphHasP7 && PhotometricGpuFailures(c) > 0 ? Engaged(kIdPhotometricGpuFailed, b) : Released(kIdPhotometricGpuFailed));
+		// R-M1: the GPU refine later than the pair period (those pairs kept the vector model) is a visible fallback of its own.
+		char lb[220];
+		std::snprintf(lb, sizeof(lb), "camera: photometric refine GPU late on %llu pairs (%llu with the previous job still running): those pairs used the vector model unrefined",
+			(unsigned long long)c.photoSkippedLate.load(), (unsigned long long)c.photoGpuBusy.load());
+		d.push_back(graphHasP7 && c.photoSkippedLate.load() > 0 ? Engaged(kIdPhotometricGpuLate, lb) : Released(kIdPhotometricGpuLate));
 		return d;
 	}
 	// The R3 status line (always shown while the camera link is active): outcomes, active path (gpu / cpu fallback / cpu reference), and GPU failure counters.
@@ -228,14 +234,15 @@ namespace CameraLink
 	{
 		const unsigned long long gpuRuns = c.photoGpuRuns.load();
 		const unsigned long long gpuFails = PhotometricGpuFailures(c);
+		const unsigned long long late = c.photoSkippedLate.load();
 		const char* path = gpuRuns > 0
-			? (gpuFails > 0 ? "gpu; cpu fallback" : "gpu")
-			: (gpuFails > 0 ? "cpu fallback" : "cpu reference");
+			? (gpuFails > 0 ? (late > 0 ? "gpu; gpu late; cpu fallback" : "gpu; cpu fallback") : (late > 0 ? "gpu; gpu late" : "gpu"))
+			: (late > 0 ? (gpuFails > 0 ? "gpu late; cpu fallback" : "gpu late") : (gpuFails > 0 ? "cpu fallback" : "cpu reference"));
 		char b[460];
-		std::snprintf(b, sizeof(b), "camera photometric refine (%s): %llu refined, %llu fell back, %llu no luma, %llu resolution rule, %llu other; gpu runs %llu, cpu fallbacks %llu, gpu failures %llu unavailable, %llu limit, %llu ensure, %llu readback",
+		std::snprintf(b, sizeof(b), "camera photometric refine (%s): %llu refined, %llu fell back, %llu no luma, %llu resolution rule, %llu other, %llu late; gpu runs %llu, cpu fallbacks %llu, gpu failures %llu unavailable, %llu limit, %llu ensure, %llu readback",
 			path,
 			(unsigned long long)c.photoRefined.load(), (unsigned long long)c.photoFellBack.load(), (unsigned long long)c.photoSkippedNoLuma.load(),
-			(unsigned long long)c.photoSkippedResolution.load(), (unsigned long long)c.photoSkippedOther.load(),
+			(unsigned long long)c.photoSkippedResolution.load(), (unsigned long long)c.photoSkippedOther.load(), late,
 			gpuRuns, (unsigned long long)c.photoGpuCpuFallbacks.load(),
 			(unsigned long long)c.photoGpuUnavailable.load(), (unsigned long long)c.photoGpuLimit.load(),
 			(unsigned long long)c.photoGpuEnsure.load(), (unsigned long long)c.photoGpuReadback.load());
@@ -244,13 +251,11 @@ namespace CameraLink
 
 	// H1 / H3 (camera audit 2026-11-28): the fitter refinements that are on (camera_fit_*), shown while any is on: each changes the model
 	// or the verdict the camera publishes, so none is silent. "" when all are off (nothing to show).
-	inline std::string FitRefinementsLine(const FitCounters& c, bool shearGuard, bool waterExclude, bool dynTexture, bool staticCamera)
+	inline std::string FitRefinementsLine(bool waterExclude, bool dynTexture, bool staticCamera)
 	{
-		if (!shearGuard && !waterExclude && !dynTexture && !staticCamera)
+		if (!waterExclude && !dynTexture && !staticCamera)
 			return std::string();
 		std::string s = "camera fit refinements on:";
-		if (shearGuard)
-			s += " shear/dipole guard (" + std::to_string(c.shearStepBack.load()) + " fits stepped back from Affine / Homography to Similarity / Translation);";
 		if (waterExclude)
 			s += " water block exclusion;";
 		if (dynTexture)

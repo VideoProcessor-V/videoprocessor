@@ -13,6 +13,7 @@
 #endif
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <cctype>
 #include <thread>
@@ -46,8 +47,18 @@ namespace CameraLink
 				return false;
 			}
 			Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
-			for (UINT i = 0; factory->EnumAdapters1(i, ad.ReleaseAndGetAddressOf()) == S_OK; ++i)
+			// The adapter with that LUID: IDXGIFactory4::EnumAdapterByLuid when present (it also finds the software adapter), else the list.
+			LUID luid = {};
+			luid.LowPart = luidLow;
+			luid.HighPart = luidHigh;
+			Microsoft::WRL::ComPtr<IDXGIFactory4> factory4;
+			Microsoft::WRL::ComPtr<IDXGIAdapter1> byLuid;
+			const bool haveByLuid = SUCCEEDED(factory.As(&factory4))
+				&& SUCCEEDED(factory4->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(byLuid.GetAddressOf())));
+			for (UINT i = 0; haveByLuid ? i == 0 : factory->EnumAdapters1(i, ad.ReleaseAndGetAddressOf()) == S_OK; ++i)
 			{
+				if (haveByLuid)
+					ad = byLuid;
 				DXGI_ADAPTER_DESC1 desc = {};
 				if (FAILED(ad->GetDesc1(&desc)) || desc.AdapterLuid.LowPart != luidLow || desc.AdapterLuid.HighPart != luidHigh)
 					continue;
@@ -304,7 +315,7 @@ namespace CameraLink
 		}
 	}
 
-	bool CameraFitWorker::RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, double budgetSeconds, const CameraModel::Params& model,
+	bool CameraFitWorker::RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, double budgetSeconds, bool blocking, const CameraModel::Params& model,
 		const CameraModel::LumaPairView& luma, const CameraModel::Rect& picture,
 		const CameraModel::InlierMask& mask, CameraModel::RefineResult& out)
 	{
@@ -315,6 +326,28 @@ namespace CameraLink
 			m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
 			RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Unavailable);
 			return false;
+		}
+		ID3D11DeviceContext* ctx = m_gpuPhoto->context.Get();
+		auto skippedLate = [&]() {
+			out = CameraModel::RefineResult();
+			out.status = CameraModel::RefineStatus::SkippedLate;
+			out.model = model;
+			return true;   // a final answer (counted as the SkippedLate outcome): no CPU fallback
+		};
+		// R-H2: never queue a second job on the render adapter while the last one is still running. A late job is retired (its stale
+		// result discarded) once the GPU has finished it; until then each new pair is skipped without a submission (and without an
+		// upload: the plane cache is dropped, the next submission uploads both planes).
+		if (m_gpuPhoto->refiner->Pending())
+		{
+			CameraModel::RefineResult stale;
+			const bool retired = !CameraModel::CameraTestSeams::TakeGpuCollectNotReady() && m_gpuPhoto->refiner->Collect(ctx, false, &stale);
+			if (!retired)
+			{
+				m_gpuPhoto->upload->InvalidateCache();
+				if (m_env.counters)
+					m_env.counters->photoGpuBusy.fetch_add(1, std::memory_order_relaxed);
+				return skippedLate();
+			}
 		}
 		m_gpuPhoto->upload->Set(luma, fromSeq, toSeq);
 		CameraModel::RefineGpuLuma gpuLuma;
@@ -327,30 +360,26 @@ namespace CameraLink
 			return false;
 		}
 		m_lastPhotoUploadedPlanes.store(m_gpuPhoto->upload->LastUploadedPlanesForTest(), std::memory_order_release);
-		// H2: Submit, then poll (no spin-wait) within the pair period: a GPU that has not answered by then would make the one fit
-		// thread fall behind the pairs, so R3 is SKIPPED for this pair, visibly (SkippedLate -> its own counter); the vector model
-		// stands and no CPU refine is added on top. The unanswered result is discarded by the next Submit (droppedPending).
-		// No known pair period (budgetSeconds <= 0): wait, as before.
-		ID3D11DeviceContext* ctx = m_gpuPhoto->context.Get();
+		// H2 / R-H2: Submit, then poll within `budgetSeconds` (what is left of this pair's period after the fit, see ProcessJob). A GPU that
+		// has not answered by then would make the one fit thread fall behind the pairs, so R3 is SKIPPED for this pair, visibly
+		// (SkippedLate); the vector model stands, no CPU refine is added, and the job stays pending until it is retired (above).
+		// The poll yields (no sleep: Windows timer granularity would turn a short sleep into 1-15 ms, R-L5). blocking = wait (an injected
+		// test device without a budget override: deterministic results).
 		m_gpuPhoto->refiner->Submit(ctx, model, gpuLuma, picture, mask);
-		bool collected = m_gpuPhoto->refiner->Collect(ctx, false, &out);
+		auto poll = [&]() { return !CameraModel::CameraTestSeams::TakeGpuCollectNotReady() && m_gpuPhoto->refiner->Collect(ctx, false, &out); };
+		bool collected = poll();
 		if (!collected)
 		{
 			const auto start = std::chrono::steady_clock::now();
 			const auto budget = std::chrono::duration<double>(budgetSeconds);
-			while (!collected && (budgetSeconds <= 0 || std::chrono::steady_clock::now() - start < budget))
+			while (!collected && (blocking || std::chrono::steady_clock::now() - start < budget))
 			{
-				std::this_thread::sleep_for(std::chrono::microseconds(200));
-				collected = m_gpuPhoto->refiner->Collect(ctx, false, &out);
+				std::this_thread::yield();
+				collected = poll();
 			}
 		}
 		if (!collected)
-		{
-			out = CameraModel::RefineResult();
-			out.status = CameraModel::RefineStatus::SkippedLate;
-			out.model = model;
-			return true;   // a final answer (counted as the SkippedLate outcome): no CPU fallback
-		}
+			return skippedLate();
 		const CameraModel::RefineGpuFailure fail = m_gpuPhoto->refiner->LastFailure();
 		if (fail != CameraModel::RefineGpuFailure::None)
 		{
@@ -364,7 +393,7 @@ namespace CameraLink
 			m_env.counters->photoGpuRuns.fetch_add(1, std::memory_order_relaxed);
 		return true;
 #else
-		(void)fromSeq; (void)toSeq; (void)budgetSeconds; (void)model; (void)luma; (void)picture; (void)mask; (void)out;
+		(void)fromSeq; (void)toSeq; (void)budgetSeconds; (void)blocking; (void)model; (void)luma; (void)picture; (void)mask; (void)out;
 		m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
 		RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Unavailable);
 		return false;
@@ -668,13 +697,22 @@ namespace CameraLink
 			const uint64_t toSeq = job.field ? job.field->pairTo : 0;
 			if (job.facts.pairSeconds > 0)
 				m_lastPairSeconds = job.facts.pairSeconds;   // the measured pair period (never a rate literal)
-			// An injected device (the tests' seam, a WARP / named adapter) keeps the blocking collect: deterministic results.
-			const double budget = m_env.gpuDeviceFactory ? 0.0 : m_lastPairSeconds;
-			CameraModel::PhotometricInput::RefineHook gpuHook = [this, fromSeq, toSeq, budget](
+			// R-H2: the wait budget fits the whole job inside one pair period. At the refine, the fit has spent `elapsed` (field assembly,
+			// RANSAC, the ladder: the bulk of it); the rest after R3 (signals, labels) is bounded by that, so the GPU may take what remains
+			// after reserving it again: pairSeconds - 2 x elapsed (<= 0: one non-blocking poll, no wait). No known period: no wait.
+			// An injected device (the tests' seam) waits (deterministic results) unless gpuCollectBudgetOverrideSeconds is set.
+			const auto jobStart = std::chrono::steady_clock::now();
+			const double period = m_lastPairSeconds;
+			const bool overridden = m_env.gpuCollectBudgetOverrideSeconds >= 0;
+			const bool blocking = m_env.gpuDeviceFactory && !overridden;
+			const double overrideBudget = m_env.gpuCollectBudgetOverrideSeconds;
+			CameraModel::PhotometricInput::RefineHook gpuHook = [this, fromSeq, toSeq, jobStart, period, overridden, blocking, overrideBudget](
 				const CameraModel::Params& model, const CameraModel::LumaPairView& luma,
 				const CameraModel::Rect& picture, const CameraModel::InlierMask& mask,
 				CameraModel::RefineResult& out) -> bool {
-				return RunGpuPhotometric(fromSeq, toSeq, budget, model, luma, picture, mask, out);
+				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - jobStart).count();
+				const double budget = overridden ? overrideBudget : period - 2.0 * elapsed;
+				return RunGpuPhotometric(fromSeq, toSeq, budget, blocking, model, luma, picture, mask, out);
 			};
 			fit = m_producer.Fit(job, &gpuHook);
 		}

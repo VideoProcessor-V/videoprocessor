@@ -346,16 +346,18 @@ mean Huber cost before / after on the same pixels and sigma, correction in sourc
   input model's on the same pixels by `minImprovement` (1e-6 relative); also on a correction above `maxCorrectionLumaPx`
   (1 engine px, the sub-pixel basin), gain outside [0.5, 2], or a degenerate system. The status says which
   (`RefineStatusText`).
-- Counters (`PhotometricRefiner::Counters()`): refined / fell back / skipped no luma / skipped other. They are the
-  visible R3 status lines once wired (not wired yet: the fit worker holds no luma; the camfix integration plumbs the
-  producer's luma pair to the worker and adds the status line).
+- Counters (`PhotometricRefiner::Counters()`): refined / fell back / skipped no luma / skipped other. They feed the
+  link's `FitCounters` (one counter per `PhotometricOutcome`, `SkippedLate` included) and the status line "camera photometric
+  refine (path): ..." (path: cpu reference / gpu / gpu late / cpu fallback), plus "camera photometric refine GPU: <adapter>; N
+  pairs skipped late" and the Fallbacks decisions `camera.photometric.not_running`, `.gpu_failed`, `.gpu_late`.
 - Determinism: single thread, fixed order, double accumulation, no clocks; the scratch buffers are cost only. Byte-equal
   repeat runs are a test.
 - Cost (CPU, laptop, `PhotometricRefineTests::CostLine`, median of 5): see the TRX `cost ...` lines; recorded in the
   commit and the lane hand-back.
 - GPU form (doc 103 s5 R3-GPU stage 1; doc 91 section D and its line 99 apply as stated above, nothing new decided here):
   `PhotometricRefinerGpu` (`PhotometricRefineGpu.h/.cpp`, kernels in `PhotometricRefineGpuShaders.inl`) runs the same
-  algorithm as D3D11 cs_5_0 compute on the camera fit thread's own device on the render adapter (H2, 2026-11-28; it was a private default-adapter device before) (`MotionAheadProducer.cpp` CreateDevice): candidate
+  algorithm as D3D11 cs_5_0 compute on the camera fit thread's own D3D11 device, made on the RENDER adapter by LUID (`link/CameraFitWorker.cpp`
+  CreateWorkerD3d11Device; H2, 2026-11-28; before, a private device on the default adapter): candidate
   pass + 4096-bin gradient histogram, threshold bin with raster-order ties via a row prefix, then per Gauss-Newton pass the
   residuals, an exact radix-select median of |r| (the GPU Upper-median twin; its factor is `VP_MAD_TO_SIGMA` from `core/RobustStatsShaders.h` `kMadToSigmaHlsl`, prepended to the source by the host: compiled DXBC of all 12 kernels byte-identical to the former inline literal, checked with D3DCompile 2026-11-15), the Huber normal equations as a fixed-order tree reduction and a
   one-thread solve / inverse-compositional update, the verification sums last. All passes are dispatched up front (passes
@@ -367,8 +369,10 @@ mean Huber cost before / after on the same pixels and sigma, correction in sourc
   (device: `VP_TEST_ADAPTER` substring, else WARP; a named adapter that is absent fails). Input is one interface
   (`RefineLumaInput`); stage 1 has the CPU-upload path only (`RefineUploadInput`: the `HalfLuma8` / quarter 8-bit buffer,
   or full-resolution 10-bit codes from `AnalysisLumaSource` as R16, codeScale 255/1023); the twin / fence inputs are a
-  later swap behind it. Limits: luma at most 8191 x 2304 (else `SkippedNoLuma` with `LastError`). Not wired: no setting,
-  no status line. Cost at Q / H / F for 1080 and 4K: `GpuCostLine` (opt-in `VP_R3_GPU_COST=1`, run under GPU-QUIET).
+  later swap behind it. Limits: luma at most 8191 x 2304 (else `SkippedNoLuma` with `LastError`). Wired on the camera fit thread
+  (`link/CameraFitWorker.cpp`): one job in flight at most (a pair arriving while it runs is skipped, `SkippedLate`), the collect
+  bounded by what is left of the pair period (pair period - 2 x the fit's time so far; R-H2), status lines as above; no named
+  resolution setting yet (open). Cost at Q / H / F for 1080 and 4K: `GpuCostLine` (opt-in `VP_R3_GPU_COST=1`, run under GPU-QUIET).
 
 INPUT SCAN (rules 24/25). Read before writing: `PixelResidualReference.h/.cpp` (per-block residual shares from float luma
 under a frozen shader-mirror spec; measures, never refines: extended would disturb that spec, so a new unit), `GlobalModelFit.h`

@@ -137,14 +137,12 @@ static double g_dt[4] = { -1, -1, -1, -1 };
 static double g_sc[3] = { -1, -1, -1 };
 static bool g_static = false;
 static bool g_waterExclude = false;
-static int g_c4Guard = -1;   // --c4-guard on|off: Config::shearDipoleGuard (-1 = Config default)
 
 static Config MakeConfig(bool phase1, bool twoLayer = false, bool dynTexture = false)
 {
 	Config c;
 	c.staticCamera = g_static;
 	c.waterBlockExclude = g_waterExclude;
-	if (g_c4Guard >= 0) c.shearDipoleGuard = g_c4Guard != 0;
 	if (g_sc[0] >= 0) c.staticCfg.minStaticShare = g_sc[0];
 	if (g_sc[1] >= 0) c.staticCfg.margin = g_sc[1];
 	if (g_sc[2] >= 0) c.staticCfg.ringFraction = g_sc[2];
@@ -250,7 +248,6 @@ static bool Parse(int argc, char** argv, Args& a)
 		else if (s == "--luma") a.luma = next();
 		else if (s == "--ta") a.ta = next();
 		else if (s == "--tb") a.tb = next();
-		else if (s == "--c4-guard") { const std::string v = next(); g_c4Guard = v == "on" ? 1 : (v == "off" ? 0 : -1); }
 		else if (s == "--csv") a.csv = next();
 		else if (s == "--dump-flo") a.dumpFlo = next();
 		else if (s == "--frames") a.N = atoi(next());

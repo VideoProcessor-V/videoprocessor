@@ -15,10 +15,9 @@
 //   camera_ahead_fit             on | off                              the fit reads the AHEAD NVOF pair (IVectorEngine::FlowOf) and
 //                                                                      publishes P7 on time when it can (link/README.md "Ahead fit");
 //                                                                      a LINK key: not on the Camera model card yet (kCameraLinkKeys)
-//   camera_fit_shear_guard       on | off                              FIT keys (kCameraFitKeys, not on the card yet; camera audit
-//   camera_fit_water_exclude     on | off                              2026-11-28 H1 / H3): CameraModel::Config shearDipoleGuard,
-//   camera_fit_dyn_texture       on | off                              waterBlockExclude, dynTexture, staticCamera. Default off; each
-//   camera_fit_static_camera     on | off                              is shown on the camera status line while on
+//   camera_fit_water_exclude     on | off                              FIT keys (kCameraFitKeys, not on the card yet; camera audit
+//   camera_fit_dyn_texture       on | off                              2026-11-28 H3): CameraModel::Config waterBlockExclude, dynTexture,
+//   camera_fit_static_camera     on | off                              staticCamera. Default off; each is shown on the status line while on
 //
 // The switches and the consumers need camera_model = on: with it off they are inert, and the status says so. An invalid value
 // keeps the default and is listed in `problems` (shown under Fallbacks, never log-only). Keys of the section this parser does
@@ -85,18 +84,17 @@ namespace Vpv
 		constexpr size_t kCameraLinkKeyCount = sizeof(kCameraLinkKeys) / sizeof(kCameraLinkKeys[0]);
 		// Keys that switch fitter refinements (CameraModel::Config). Parsed and validated like the others, not on the card yet, every
 		// one default OFF (the camera's acceptance decides; owner rule: camera off while C4 fails).
-		static const char* const kCameraFitKeys[] = { "camera_fit_shear_guard", "camera_fit_water_exclude", "camera_fit_dyn_texture",
-			"camera_fit_static_camera" };
+		static const char* const kCameraFitKeys[] = { "camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera" };
 		constexpr size_t kCameraFitKeyCount = sizeof(kCameraFitKeys) / sizeof(kCameraFitKeys[0]);
 
 		// The fitter refinements (camera_fit_*), all default off = CameraModel::Config defaults.
 		struct FitSwitches
 		{
-			bool shearGuard = false, waterExclude = false, dynTexture = false, staticCamera = false;
-			bool Any() const { return shearGuard || waterExclude || dynTexture || staticCamera; }
+			bool waterExclude = false, dynTexture = false, staticCamera = false;
+			bool Any() const { return waterExclude || dynTexture || staticCamera; }
 			bool operator==(const FitSwitches& o) const
 			{
-				return shearGuard == o.shearGuard && waterExclude == o.waterExclude && dynTexture == o.dynTexture && staticCamera == o.staticCamera;
+				return waterExclude == o.waterExclude && dynTexture == o.dynTexture && staticCamera == o.staticCamera;
 			}
 		};
 
@@ -169,7 +167,6 @@ namespace Vpv
 				if (key == "camera_use_filler") return &s.use.filler;
 				if (key == "camera_use_dejudder") return &s.use.dejudder;
 				if (key == "camera_ahead_fit") return &s.aheadFit;
-				if (key == "camera_fit_shear_guard") return &s.fit.shearGuard;
 				if (key == "camera_fit_water_exclude") return &s.fit.waterExclude;
 				if (key == "camera_fit_dyn_texture") return &s.fit.dynTexture;
 				if (key == "camera_fit_static_camera") return &s.fit.staticCamera;

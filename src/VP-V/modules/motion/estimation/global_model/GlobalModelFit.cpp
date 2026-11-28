@@ -547,34 +547,6 @@ namespace CameraModel
 			*lrOut = (wL > 0.0 && wR > 0.0) ? std::hypot(rxL / wL - rxR / wR, ryL / wL - ryR / wR) : 0.0;
 		}
 
-		// H1 (camera audit 2026-11-28): the C4 guard's dipole. The same half-frame mean signed residual difference as
-		// ComputeDipoles, but over the MODEL'S OWN SUPPORT only (r^2 <= 9 x Threshold2, the ladder's support set and cost
-		// radius), with the model's own residual: movers and water far from the model never enter (the signal form above
-		// keeps its capped all-sample definition for the record). No cap is needed: every support residual is within 3 x threshold.
-		void ComputeSupportDipoles(const Field& f, const Params& model, double* tbOut, double* lrOut)
-		{
-			double rxT = 0.0, ryT = 0.0, wT = 0.0;
-			double rxB = 0.0, ryB = 0.0, wB = 0.0;
-			double rxL = 0.0, ryL = 0.0, wL = 0.0;
-			double rxR = 0.0, ryR = 0.0, wR = 0.0;
-			const bool aff = AffineRow(model);
-			for (size_t i = 0; i < f.s.size(); ++i)
-			{
-				const Sample& s = f.s[i];
-				double dx = 0.0, dy = 0.0;
-				Disp(model, aff, s.x, s.y, &dx, &dy);
-				const double ex = s.dx - dx, ey = s.dy - dy;
-				if (!(ex * ex + ey * ey <= 9.0 * Threshold2(f, dx * dx + dy * dy)))
-					continue;
-				const double w = s.w;
-				if (s.y < 0.0) { rxT += w * ex; ryT += w * ey; wT += w; }
-				else { rxB += w * ex; ryB += w * ey; wB += w; }
-				if (s.x < 0.0) { rxL += w * ex; ryL += w * ey; wL += w; }
-				else { rxR += w * ex; ryR += w * ey; wR += w; }
-			}
-			*tbOut = (wT > 0.0 && wB > 0.0) ? std::hypot(rxT / wT - rxB / wB, ryT / wT - ryB / wB) : 0.0;
-			*lrOut = (wL > 0.0 && wR > 0.0) ? std::hypot(rxL / wL - rxR / wR, ryL / wL - ryR / wR) : 0.0;
-		}
 
 		// CE-WATER spatial-spread / leverage check: 2x2 covariance eigenvalues of surviving rigid block centres
 		// normalized by picture half-extents (aspect-ratio invariant: full 2D uniform support has lambdaMin = lambdaMax = 1/3,
@@ -640,7 +612,6 @@ namespace CameraModel
 		{
 			Params model;
 			bool ok = false;
-			bool shearStepBack = false;   // the C4 guard (Config::shearDipoleGuard) replaced the ladder's Affine / Homography
 		};
 
 		// Local optimisation + model choice from a start model (the RANSAC winner, or a competing layer's model): refine,
@@ -813,67 +784,13 @@ namespace CameraModel
 					}
 				}
 			}
-			// C4 shear/dipole overfit guard (Config::shearDipoleGuard, DEFAULT OFF; H1 camera audit 2026-11-28): when Affine or
-			// Homography wins on mediocre rawShare (< inlierShareHi) with statistically significant non-similarity shear
-			// (shearEnergy > absThr = absThresholdSigmas * prec) AND the WINNER'S OWN SUPPORT residuals show a > absThr top-bottom
-			// or left-right dipole (ComputeSupportDipoles), step back to the best Similarity/Translation model, visibly
-			// (ChosenModel::shearStepBack -> kVerdictShearStepBack). The Similarity's own dipole is NOT a trigger: a true
-			// perspective / rolling-shutter field always leaves one in the Similarity residual.
-			bool shearStepBack = false;
-			if (c.shearDipoleGuard && haveChosen && (chosen.type == ModelType::Affine || chosen.type == ModelType::Homography))
-			{
-				double inlMass = 0.0;
-				const bool cAff = AffineRow(chosen);
-				for (size_t i = 0; i < f.s.size(); ++i)
-				{
-					double r2, pm2;
-					ResidualSq(chosen, cAff, f.s[i], &r2, &pm2);
-					if (r2 <= Threshold2(f, pm2))
-						inlMass += f.s[i].w;
-				}
-				const double chosenRawShare = f.trustSum > 0.0 ? RampMath::Clamp01<double>(inlMass / f.trustSum) : 0.0;
-				const double shearE = ComputeShearEnergy(chosen, f.pic);
-				if (chosenRawShare < c.inlierShareHi && shearE > f.absThr)
-				{
-					if (!haveBestSim)
-					{
-						const ModelType fallbacks[2] = { ModelType::Similarity, ModelType::Translation };
-						for (int fi = 0; fi < 2 && !haveBestSim; ++fi)
-						{
-							const ModelType fty = fallbacks[fi];
-							Params fp;
-							if (static_cast<int>(wbuf.size()) >= MinimalCount(fty)
-								&& FitWeighted(fty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, fp))
-							{
-								fp.type = fty;
-								if (!IsDegenerate(fp, f.pic))
-								{
-									Refine(f, f.s, fp, irls);
-									if (!IsDegenerate(fp, f.pic))
-									{
-										bestSim = fp;
-										haveBestSim = true;
-									}
-								}
-							}
-						}
-					}
-					if (haveBestSim)
-					{
-						double dipTB = 0.0, dipLR = 0.0;
-						ComputeSupportDipoles(f, chosen, &dipTB, &dipLR);
-						if (std::max(dipTB, dipLR) > f.absThr)
-						{
-							chosen = bestSim;
-							shearStepBack = true;
-						}
-					}
-				}
-			}
+			// The C4 shear/dipole step-back (unconditional in d01f67e84) is REMOVED (camera audit H1, fix review R-L1, 2026-11-28): measured
+			// on the coded-picture yardstick it never helped (the old form cost tos usable 0.023 and lowered no miss count; lead20
+			// verify-CE-c4 had already measured Similarity projections as harmful), and its corrected form (the winner's own support
+			// dipole) can never exceed absThr: the support radius caps any half-frame dipole below it. git d01f67e84 keeps the old form.
 			ChosenModel r;
 			r.ok = haveChosen;
 			r.model = chosen;
-			r.shearStepBack = shearStepBack;
 			return r;
 		}
 
@@ -1201,6 +1118,11 @@ namespace CameraModel
 				publishedRates = rates;
 			if (havePublished)
 				rec.rates = publishedRates;
+			// R-M3: remember the vector rates of a refined record for the temporal history (HistoryRates).
+			F.m_haveConsistencyRates = consistency != nullptr && haveRates;
+			F.m_consistencySeq = in.seq;
+			if (F.m_haveConsistencyRates)
+				F.m_consistencyRates = rates;
 			if (haveRates)
 			{
 				if (temporalRead && F.m_temporal.Valid())
@@ -1464,7 +1386,6 @@ namespace CameraModel
 
 			// ---- Local optimisation + model choice (layer A: the RANSAC winner) ----
 			const ChosenModel chA = ChooseModel(f, c, winner, earlyExit, maxModel, irls);
-			bool shearStepBack = chA.shearStepBack;   // of the layer that ends up the camera (layer B below replaces it)
 			if (!chA.ok)
 			{
 				rec.reason = Reason::Degenerate;
@@ -1814,7 +1735,6 @@ namespace CameraModel
 						BuildCand(f, c, in, cellsTotal, chB.model, cdB);
 						cam = &cdB;
 						flags |= 4;
-						shearStepBack = chB.shearStepBack;
 					}
 					else
 					{
@@ -1940,8 +1860,6 @@ namespace CameraModel
 			Finish(F, in, c, f, temporalRead, *cam, ambiguity, rec, photoMoved ? &vectorModel : nullptr);
 			rec.signals.waterExcludedShare = waterExcludedShare;
 			rec.finalRefineCells = fullCells;
-			if (shearStepBack)
-				rec.verdictFlags |= kVerdictShearStepBack;   // informational (not a demotion): visible in the record and the link counter
 			if (c.twoLayer)
 			{
 				if (layerRisk > 0)
@@ -2376,7 +2294,7 @@ namespace CameraModel
 						rec.labelsOnGpu = seed.labelsOnGpu;   // GEM-131: the labels' home follows the blocks that are carried over
 						m_previous = rec;
 						m_havePrevious = true;
-						m_temporal.Update(in.next->pairSeconds, seed.rates, updateFloor(*in.next, seedPrec));
+						m_temporal.Update(in.next->pairSeconds, HistoryRates(seed), updateFloor(*in.next, seedPrec));
 						m_seedPending = true;
 					}
 					else if (seed.verdictFlags != 0)
@@ -2484,7 +2402,7 @@ namespace CameraModel
 				m_havePrevious = true;
 				m_seedPending = false;
 				if (ReasonUsable(fit.reason) && (fit.verdictFlags & kVerdictAnyDemotion) == 0)
-					m_temporal.Update(in.pairSeconds, fit.rates, updateFloor(in, fitPrec));   // an unusable or demoted fit never feeds the camera prediction
+					m_temporal.Update(in.pairSeconds, HistoryRates(fit), updateFloor(in, fitPrec));   // an unusable or demoted fit never feeds the camera prediction
 			}
 			if (m_config.twoLayer)
 				Impl::ApplyTl(*this, in, fit, tlNext);

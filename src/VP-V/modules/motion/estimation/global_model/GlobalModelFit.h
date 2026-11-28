@@ -19,11 +19,6 @@
 
 namespace CameraModel
 {
-	// CameraMotion::verdictFlags bit, informational, NOT a demotion: the C4 shear/dipole guard (Config::shearDipoleGuard) stepped the
-	// model back to Similarity / Translation on this record (H1, camera audit 2026-11-28). Never part of kVerdictAnyDemotion. Kept here
-	// (not in CameraMotion.h) so no Bill translation unit compiles it.
-	constexpr uint8_t kVerdictShearStepBack = 8;
-
 	// Microsecond clock injected by the caller (null = no deadline enforcement).
 	using Clock = int64_t(*)();
 
@@ -151,14 +146,6 @@ namespace CameraModel
 		// confidence below 0.5. It only demotes: it never creates a usable verdict.
 		bool staticCamera = false;
 		StaticCameraConfig staticCfg;
-		// C4 shear/dipole step-back (H1, camera audit 2026-11-28). false (DEFAULT) = the ladder's choice stands (records are
-		// byte-identical to the fitter without the guard). true: an Affine / Homography winner with rawShare < inlierShareHi and
-		// shear energy > absThr steps back to the best Similarity / Translation when the winner's OWN SUPPORT residuals (the
-		// ladder's 3 x threshold support set; movers / water outside it do not count) show a top-bottom or left-right dipole
-		// > absThr. Visible: verdictFlags & kVerdictShearStepBack and the link's counter. Default off: the lead20 C4 forensics
-		// measured Similarity projections as harmful on real perspective (boat 14 -> 145, tos 0 -> 161 misses); it stays off
-		// unless the coded-picture yardstick shows it helps.
-		bool shearDipoleGuard = false;
 		Clock clock = nullptr;
 	};
 
@@ -206,6 +193,16 @@ namespace CameraModel
 		TwoLayerState m_tl;
 		PhotometricRefiner m_photometric;           // scratch + counters of the R3 refine (PairInput::photometric)
 		std::vector<uint8_t> m_photoLabel;          // per-block camera label handed to the refine as its inlier mask (scratch)
+		// R-M3 (camera fix 2026-11-28): when R3 moved a record's model, its temporal consistency was judged on the VECTOR fit's rates, so
+		// the temporal history it feeds must be the vector rates too (like with like). Keyed by the record's seq (a seed peek has its own).
+		SimilarityRates m_consistencyRates;
+		uint64_t m_consistencySeq = 0;
+		bool m_haveConsistencyRates = false;
+		// The rates the temporal history takes for record `r`: the vector fit's when R3 moved r's model, else r's published rates.
+		const SimilarityRates& HistoryRates(const CameraMotion& r) const
+		{
+			return (m_haveConsistencyRates && m_consistencySeq == r.seq) ? m_consistencyRates : r.rates;
+		}
 		DynTextureState m_dyn;                      // previous pair's residual field (Config::dynTexture)
 		DynTextureState m_waterPrev;                // CE-WATER-C1: previous pair's raw vectors (Config::waterBlockExclude)
 		std::vector<uint8_t> m_scratchWaterMask;    // CE-WATER-C1: reused per-block water mask scratch

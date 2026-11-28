@@ -131,6 +131,8 @@ namespace CameraModel
 		bool Submit(ID3D11DeviceContext* context, const Params& model, const RefineGpuLuma& luma, const Rect& picture, const InlierMask& mask);
 		// The result of the last Submit. wait = false returns false while the GPU has not finished (poll again later).
 		bool Collect(ID3D11DeviceContext* context, bool wait, RefineResult* out);
+		// R-H2: a submission is still in flight (its result not collected yet).
+		bool Pending() const;
 		// Submit + Collect(wait).
 		RefineResult Refine(ID3D11DeviceContext* context, const Params& model, const RefineGpuLuma& luma, const Rect& picture, const InlierMask& mask);
 
