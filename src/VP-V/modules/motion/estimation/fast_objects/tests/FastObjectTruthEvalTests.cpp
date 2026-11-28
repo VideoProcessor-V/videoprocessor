@@ -447,29 +447,40 @@ namespace VideoProcessorTest
 				cfg.enableDormantScheduler = false;   // the ACTIVE cost (the ball is in every frame)
 				cfg.evaluationNoiseStandIn = true;    // GPU MAD floor included in the cost (no P10g producer here): an upper bound
 				FastObjects::FastObjectGpu gpu;
-				FastObjects::FastObjectGpuUploader up;
 				std::string why;
 				Assert::IsTrue(gpu.Init(device.Get(), &why));
-				Assert::IsTrue(up.Init(device.Get(), &why));
 				gpu.EnableTiming(true);
+				// The planes are uploaded ONCE per rendered frame (in production P1 already lives on the GPU): the timed loop is the
+				// GPU pass + readback + CPU extraction + Stage B only, back to back, so the GPU is kept busy as in the live player.
+				const int span = static_cast<int>(seq.frames.size()) - 2;
+				std::vector<std::unique_ptr<FastObjects::FastObjectGpuUploader>> ups;
+				std::vector<FastObjects::GpuResidualInput> gins(static_cast<size_t>(span));
+				std::vector<double> uploadOnceMs;
+				for (int k = 0; k < span; ++k)
+				{
+					ups.emplace_back(new FastObjects::FastObjectGpuUploader());
+					Assert::IsTrue(ups.back()->Init(device.Get(), &why));
+					const FastObjects::TrackerFrameInput in0 = FastObjectSynth::BuildTrackerFrameInput(seq, k + 1, false);
+					const auto u0 = std::chrono::steady_clock::now();
+					Assert::IsTrue(ups.back()->Upload(ctx.Get(), cfg, in0.residual, gins[static_cast<size_t>(k)], &why));
+					uploadOnceMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - u0).count());
+					gins[static_cast<size_t>(k)].dtFromPrevSec = 1.0 / 60.0;
+				}
 				FastObjects::FastObjectTracker tracker;
 				std::unique_ptr<FastObjects::GpuReadbackResult> rb(new FastObjects::GpuReadbackResult());
 
 				std::vector<double> upMs, gpuMs, syncMs, cpuMs, totMs;
 				auto runOne = [&](int iter, bool record) {
 					// Ping-pong through the rendered frames so the content stays a continuous trajectory.
-					const int span = static_cast<int>(seq.frames.size()) - 2;
 					const int phase = iter % (2 * span);
 					const int fi = 1 + (phase < span ? phase : (2 * span - 1 - phase));
 					FastObjects::TrackerFrameInput in = FastObjectSynth::BuildTrackerFrameInput(seq, fi, false);
 					in.frameIndex = static_cast<uint64_t>(iter);
 					in.timestampSec = iter / 60.0;
 					in.dtFromPrevSec = 1.0 / 60.0;
-					FastObjects::GpuResidualInput gin;
+					const FastObjects::GpuResidualInput& gin = gins[static_cast<size_t>(fi - 1)];
 					const auto u0 = std::chrono::steady_clock::now();
-					Assert::IsTrue(up.Upload(ctx.Get(), cfg, in.residual, gin, &why));
-					gin.dtFromPrevSec = in.dtFromPrevSec;
-					const auto s0 = std::chrono::steady_clock::now();
+					const auto s0 = u0;
 					Assert::IsTrue(gpu.RunSync(ctx.Get(), cfg, gin, *rb, in.frameIndex));
 					const auto c0 = std::chrono::steady_clock::now();
 					tracker.PushFrameFromGpu(cfg, in, *rb, in.frameIndex, nullptr);
@@ -478,7 +489,7 @@ namespace VideoProcessorTest
 						tracker.ResolveAt(cfg, in.frameIndex - 1u, nullptr, ts);
 					const auto c1 = std::chrono::steady_clock::now();
 					if (!record) return;
-					upMs.push_back(std::chrono::duration<double, std::milli>(s0 - u0).count());
+					upMs.push_back(uploadOnceMs[static_cast<size_t>(fi - 1)]);
 					syncMs.push_back(std::chrono::duration<double, std::milli>(c0 - s0).count());
 					cpuMs.push_back(std::chrono::duration<double, std::milli>(c1 - c0).count());
 					totMs.push_back(std::chrono::duration<double, std::milli>(c1 - s0).count());
