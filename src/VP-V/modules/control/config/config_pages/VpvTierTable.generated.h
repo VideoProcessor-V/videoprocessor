@@ -170,11 +170,11 @@ namespace Vpv
                 u.taste.push_back("dejudder_strength");
                 u.taste.push_back("dejudder_strength_even");
                 u.toggles.push_back({ "interpolation_fill_gaps", "Fill dropped frames (hiccup repair)", { "on", "off" }, "motion.consumers" });
-                u.toggles.push_back({ "interpolation", "Frame interpolation (50/60p)", { "off", "auto", "always" }, "motion.consumers" });
+                u.toggles.push_back({ "interpolation", "Frame interpolation", { "off", "auto", "always" }, "motion.consumers" });
                 u.toggles.push_back({ "dejudder_estimate_ahead", "Estimate motion ahead", { "on", "off" }, "motion.estimation" });
                 u.toggles.push_back({ "vector_demand", "Motion engine", { "on", "off" }, "motion.estimation" });
                 u.toggles.push_back({ "dither_vectors", "Dither reuses the de-judder's motion", { "auto", "own" }, "motion.consumers" });
-                u.toggles.push_back({ "render_ahead", "De-judder: render ahead (under test)", { "off", "on" }, "output.presentation" });
+                u.toggles.push_back({ "render_ahead", "De-judder: render ahead (default off, under test)", { "off", "on" }, "output.presentation" });
                 u.toggles.push_back({ "interpolation_fallback", "Where motion is not trusted: hold or blend", { "hold", "blend" }, "motion.consumers" });
                 u.toggles.push_back({ "intent_motion", "Ease the de-judder per shot (only ever lower)", { "on", "off" }, "motion.consumers" });
                 u.toggles.push_back({ "optical_flow_on_demand", "Optical flow on demand (when look-ahead misses)", { "auto", "on", "off" }, "motion.estimation" });

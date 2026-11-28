@@ -6697,7 +6697,7 @@ namespace
 				auto* linkWarn = control<QWidget>(window, Vpv::ObjectName("camera.camera_link_warning"));
 
 				require(analysisLane->currentIndex() == 0 && analysisLane->currentData().toString().isEmpty(),
-					"W23-CFG-H3: expert.analysis_lane must default to Off");
+					"W23-CFG-H3: expert.analysis_lane must start at unset default index 0");
 				require(cameraLink->currentIndex() == 0 && cameraLink->currentData().toString().isEmpty(),
 					"W23-CFG-H3: expert.camera_link must default to Off");
 				require(!cameraAheadFit->isChecked(),
@@ -6928,6 +6928,180 @@ namespace
 		require(probe.capturedDocFn && probe.capturedDocFn() == nullptr,
 			"W5-1a S-05: QPointer<ConfigEditorWindow> must null documentFn() after ~ConfigEditorWindow() completes");
 	}
+
+	// W6-4a: Core Settings UI polish, accurate W4-6 defaults/statuses, and Rule Q-1 (zero dead TD v2
+	// or Source-ID S1-S5 controls exposed while gemini/td and gemini/source-id remain unmerged).
+	void testW64aCoreSettingsUiPolishAndRuleQ1ZeroDeadControls()
+	{
+		Vpv::RegisterConfigProviders();
+
+		// 1. Rule Q-1 scanner + mandatory in-test negative control proving the scanner catches dead TD/SID keys.
+		auto isUnmergedTdOrSidKey = [](const QString& rawKey) -> bool
+		{
+			const QString k = rawKey.trimmed().toLower();
+			return k.startsWith(QStringLiteral("td_")) ||
+				k.startsWith(QStringLiteral("temporal_detail")) ||
+				k.startsWith(QStringLiteral("sid_")) ||
+				k.startsWith(QStringLiteral("source_id"));
+		};
+		require(isUnmergedTdOrSidKey(QStringLiteral("td_strength")) &&
+			isUnmergedTdOrSidKey(QStringLiteral("temporal_detail_v2")) &&
+			isUnmergedTdOrSidKey(QStringLiteral("sid_s1_mode")) &&
+			isUnmergedTdOrSidKey(QStringLiteral("source_id_consensus")),
+			"W6-4a Q-1 negative control: scanner must catch synthetic TD v2 and Source-ID S1-S5 keys");
+		require(!isUnmergedTdOrSidKey(QStringLiteral("source_geometry_detect")) &&
+			!isUnmergedTdOrSidKey(QStringLiteral("texture_restore")) &&
+			!isUnmergedTdOrSidKey(QStringLiteral("cut_soft_reset")),
+			"W6-4a Q-1 negative control: scanner must allow core keys");
+
+		const Vpv::Table& table = Vpv::TierTable();
+		for (const Vpv::Unit& u : table.units)
+		{
+			for (const Vpv::Toggle& t : u.toggles)
+				require(!isUnmergedTdOrSidKey(QString::fromLatin1(t.key)),
+					(std::string("W6-4a Q-1: dead TD/SID toggle in TierTable: ") + t.key).c_str());
+			for (const Vpv::Preset& p : u.presets)
+				for (const Vpv::KeyValue& kv : p.set)
+					require(!isUnmergedTdOrSidKey(QString::fromLatin1(kv.key)),
+						(std::string("W6-4a Q-1: dead TD/SID preset key in TierTable: ") + kv.key).c_str());
+		}
+		for (const Vpv::Card& card : Vpv::Organisation())
+			for (const Vpv::CardItem& item : card.items)
+				if (item.kind != Vpv::ItemKind::Note && item.id)
+					require(!isUnmergedTdOrSidKey(QString::fromLatin1(item.id)),
+						(std::string("W6-4a Q-1: dead TD/SID item in Organisation(): ") + item.id).c_str());
+
+		require(Vpv::SameValue(table.Default("render_ahead"), "off") && Vpv::SameValue(table.Default("interpolation"), "off"),
+			"W6-4a: render_ahead and interpolation must stay default off in TierTable");
+
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir, "[general]\nfullscreen: false\n[vprenderer]\nvector_demand: on\n");
+		{
+			ConfigEditorWindow window(path, 0, true);
+			QCoreApplication::processEvents();
+
+			// 2. Rule Q-1 live widget scan: zero TD v2 / Source-ID S1-S5 widgets (enabled or disabled) under vpv.section,
+			//    checking every '.'-delimited segment of objectName().
+			auto hasUnmergedTdOrSidSegment = [&](const QString& objName) -> bool
+			{
+				for (const QString& seg : objName.split(QLatin1Char('.'), Qt::SkipEmptyParts))
+					if (isUnmergedTdOrSidKey(seg)) return true;
+				return false;
+			};
+			require(hasUnmergedTdOrSidSegment(QStringLiteral("vpv.repair.card.td_v2.title")) &&
+				hasUnmergedTdOrSidSegment(QStringLiteral("config.vprenderer.source_id_consensus.buttons")) &&
+				!hasUnmergedTdOrSidSegment(QStringLiteral("vpv.repair.cut_soft_reset")),
+				"W6-4a Q-1 negative control: multi-segment widget scanner must catch nested TD/SID tokens");
+			auto* vpvRoot = control<QWidget>(window, Vpv::ObjectName("section"));
+			for (QWidget* w : vpvRoot->findChildren<QWidget*>())
+			{
+				const QString name = w->objectName();
+				if (name.isEmpty()) continue;
+				require(!hasUnmergedTdOrSidSegment(name),
+					("W6-4a Q-1: dead TD/SID widget exposed in VP-V UI: " + S(name)).c_str());
+			}
+
+			// 3. analysis_lane default ON + unified OverloadArbiter + explicit 'off' override round-trip.
+			auto* analysisLane = control<QComboBox>(window, Vpv::ObjectName("expert.analysis_lane"));
+			require(analysisLane->currentIndex() == 0 && analysisLane->currentData().toString().isEmpty(),
+				"W6-4a: expert.analysis_lane starts on default unset index 0");
+			require(analysisLane->itemText(0).contains(QStringLiteral("On (default"), Qt::CaseInsensitive) &&
+				analysisLane->itemText(0).contains(QStringLiteral("OverloadArbiter")),
+				("W6-4a: expert.analysis_lane default item must reflect On + OverloadArbiter, got: " + S(analysisLane->itemText(0))).c_str());
+			require(analysisLane->toolTip().contains(QStringLiteral("OverloadArbiter")) &&
+				analysisLane->toolTip().contains(QStringLiteral("Original pathway")),
+				"W6-4a: expert.analysis_lane tooltip must document OverloadArbiter and Original pathway");
+			const int laneOffIdx = analysisLane->findData(QStringLiteral("off"));
+			require(laneOffIdx > 0, "W6-4a: expert.analysis_lane must offer an explicit 'off' choice");
+
+			// 4. Overview Live Pipeline Status reflects live analysis_lane (OverloadArbiter) & 12-bit scene detection.
+			auto* pathwayStatus = control<QLabel>(window, Vpv::ObjectName("overview.status.pathway"));
+			require(pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")) &&
+				pathwayStatus->text().contains(QStringLiteral("12-bit active")),
+				("W6-4a: Overview status must show OverloadArbiter and 12-bit scene detection on VP-V, got: " + S(pathwayStatus->text())).c_str());
+
+			// Negative control: switching analysis_lane -> off updates Overview status away from OverloadArbiter.
+			analysisLane->setCurrentIndex(laneOffIdx);
+			QCoreApplication::processEvents();
+			require(!pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")) &&
+				pathwayStatus->text().contains(QStringLiteral("Analysis lane <b>Off</b>")),
+				("W6-4a negative control: setting analysis_lane=off must reflect Off on Overview status, got: " + S(pathwayStatus->text())).c_str());
+
+			// Negative control: switching to Original pathway shows Off (Original pathway) for both.
+			auto* pathway = control<QComboBox>(window, Vpv::ObjectName("pathway"));
+			pathway->setCurrentIndex(1);   // Original
+			QCoreApplication::processEvents();
+			require(pathwayStatus->text().contains(QStringLiteral("Off (Original pathway)")) &&
+				!pathwayStatus->text().contains(QStringLiteral("12-bit active")),
+				("W6-4a negative control: Original pathway must show Off (Original pathway) on Overview status, got: " + S(pathwayStatus->text())).c_str());
+			pathway->setCurrentIndex(0);   // back to VP-V
+			QCoreApplication::processEvents();
+
+			// 5. 12-bit scene detection (S3F-D1) active on VP-V (stale provisional D8 wording removed).
+			auto* cutSoftReset = control<QComboBox>(window, Vpv::ObjectName("repair.cut_soft_reset"));
+			require(cutSoftReset->toolTip().contains(QStringLiteral("12-bit scene detection")) &&
+				!cutSoftReset->toolTip().contains(QStringLiteral("provisional until the D8 truth run")),
+				("W6-4a: cut_soft_reset tooltip must reflect 12-bit scene detection, got: " + S(cutSoftReset->toolTip())).c_str());
+
+			// 6. Camera controls clearly labelled experimental / default OFF (no stale cfg-only wording).
+			auto* camTitle = control<QLabel>(window, Vpv::ObjectName("motion.card.camera.title"));
+			auto* camModel = control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"));
+			auto* camDebugToggle = control<QToolButton>(window, Vpv::ObjectName("developer.card.camera_debug.toggle"));
+			auto* camLink = control<QComboBox>(window, Vpv::ObjectName("expert.camera_link"));
+			auto* camAhead = control<QCheckBox>(window, Vpv::ObjectName("expert.camera_ahead_fit"));
+			require(camTitle->text().contains(QStringLiteral("Experimental"), Qt::CaseInsensitive) &&
+				camTitle->text().contains(QStringLiteral("Default Off"), Qt::CaseInsensitive),
+				("W6-4a: camera card title must label Experimental + Default Off, got: " + S(camTitle->text())).c_str());
+			require(camModel->toolTip().contains(QStringLiteral("Experimental"), Qt::CaseInsensitive) &&
+				!camModel->toolTip().contains(QStringLiteral("cfg only"), Qt::CaseInsensitive),
+				("W6-4a: camera_model tooltip must label Experimental without stale cfg-only note, got: " + S(camModel->toolTip())).c_str());
+			require(camDebugToggle->text().contains(QStringLiteral("experimental"), Qt::CaseInsensitive),
+				("W6-4a: camera debug card must label experimental, got: " + S(camDebugToggle->text())).c_str());
+			require(camLink->itemText(0).contains(QStringLiteral("experimental"), Qt::CaseInsensitive) &&
+				camLink->toolTip().contains(QStringLiteral("Experimental"), Qt::CaseInsensitive),
+				"W6-4a: camera_link must label experimental and default off");
+			require(camAhead->text().contains(QStringLiteral("experimental"), Qt::CaseInsensitive) &&
+				camAhead->text().contains(QStringLiteral("default off"), Qt::CaseInsensitive),
+				"W6-4a: camera_ahead_fit must label experimental and default off");
+
+			// 7. render_ahead clearly labelled default OFF.
+			auto* renderAhead = control<QComboBox>(window, Vpv::ObjectName("motion.render_ahead"));
+			require(renderAhead->accessibleName().contains(QStringLiteral("default off"), Qt::CaseInsensitive) &&
+				renderAhead->toolTip().contains(QStringLiteral("Default off"), Qt::CaseInsensitive),
+				("W6-4a: render_ahead must clearly label default off, got: " + S(renderAhead->accessibleName())).c_str());
+
+			// 8. Q-9 interpolation: always copy accurate for 24/25/29.97/30p -> 60/120 Hz.
+			auto* vpvInterp = control<QComboBox>(window, Vpv::ObjectName("motion.interpolation"));
+			auto* interpNote = control<QLabel>(window, QStringLiteral("config.vprenderer.interpolation_note"));
+			auto* interpCombo = control<QComboBox>(window, QStringLiteral("config.vprenderer.interpolation"));
+			auto* interpAlwaysRadio = control<QRadioButton>(window, QStringLiteral("config.vprenderer.interpolation.always"));
+			require(vpvInterp->toolTip().contains(QStringLiteral("24/25/29.97/30p")), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+				("W6-4a: vpv.motion.interpolation tooltip must document Q-9 24/25/29.97/30p Always interpolation, got: " + S(vpvInterp->toolTip())).c_str());
+			require(interpNote->text().contains(QStringLiteral("Off for film")) &&
+				interpNote->text().contains(QStringLiteral("24/25/29.97/30p")), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+				("W6-4a: interpolation_note must preserve 'Off for film' and document Q-9 Always, got: " + S(interpNote->text())).c_str());
+			require(interpCombo->toolTip().contains(QStringLiteral("24/25/29.97/30p")) && // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+				interpAlwaysRadio->toolTip().contains(QStringLiteral("24/25/29.97/30p")), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+				"W6-4a: interpolation combo and Always radio tooltips must document Q-9 24/25/29.97/30p");
+
+			// Persist explicit analysis_lane = off and verify clean reload.
+			save(window);
+		}
+		{
+			ConfigFile saved;
+			std::string v;
+			require(saved.Load(path.toStdString()), "W6-4a: reload saved explicit analysis_lane=off");
+			require(saved.TryGetString("vpv.skeleton", "analysis_lane", v) && v == "off",
+				"W6-4a: explicit analysis_lane=off must save to [vpv.skeleton]");
+			requireVpReads(path);
+
+			ConfigEditorWindow reopened(path, 0, true);
+			QCoreApplication::processEvents();
+			auto* reopenedLane = control<QComboBox>(reopened, Vpv::ObjectName("expert.analysis_lane"));
+			require(reopenedLane->currentData().toString() == QStringLiteral("off"),
+				"W6-4a: explicit analysis_lane=off must reload cleanly into expert.analysis_lane");
+		}
+	}
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -7000,5 +7174,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: Q2-B3 sharp_residual_stabilise load-time migration, precedence, and backup", testSharpResidualStabiliseLoadMigration);
 	failures += run("VP-V: W23-CFG developer camera/skeleton controls, link warning, legacy Original greying, and inherited warp", testW23CfgDeveloperCameraSkeletonAndInheritedWarp);
 	failures += run("VP-V: W5-1a AA#3 ConfigFormApi::document() null before load, live after load, and safe after close", testW5Aa3ConfigFormApiDocumentNullBeforeLoadLiveAfterAndSafeOnClose);
+	failures += run("VP-V: W6-4a Core Settings UI polish, W4-6 defaults/statuses, and Rule Q-1 zero dead TD/SID controls", testW64aCoreSettingsUiPolishAndRuleQ1ZeroDeadControls);
 	return failures;
 }

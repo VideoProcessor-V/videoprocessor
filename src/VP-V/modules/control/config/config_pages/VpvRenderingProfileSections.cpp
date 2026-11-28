@@ -1211,7 +1211,9 @@ namespace Vpv
             auto* heading = new QLabel(QStringLiteral("<b>Motion smoothing (interpolation)</b>"));
             heading->setObjectName(controlName(sectionPrefix, QStringLiteral("interpolation_heading")));
             form->addRow(heading);
-            auto* note = helpLabel(QStringLiteral("Off for film (film keeps the de-judder). Hiccup repair is separate, below."));
+            auto* note = helpLabel(QStringLiteral(
+                "Off for film in Auto (film keeps the de-judder); Always also interpolates 24/25/29.97/30p -> 60/120 Hz " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+                "when de-judder is off. Hiccup repair is separate, below."));
             note->setObjectName(controlName(sectionPrefix, QStringLiteral("interpolation_note")));
             form->addRow(note);
         }
@@ -1262,12 +1264,12 @@ namespace Vpv
         auto* interpolation = addChoice(QStringLiteral("Frame interpolation"), QStringLiteral("interpolation"),
             { QStringLiteral("off"), QStringLiteral("auto"), QStringLiteral("always") });
         interpolation->setToolTip(QStringLiteral(
-            "VP's own HDR-safe frame interpolation for video sources (50p / 60p and other video rates), from the "
-            "motion vectors above. Off (default): today's picture. Auto: only where the source rate does not divide "
-            "the display rate (50p on 60 Hz, 60p on 50 Hz): every display refresh shows the picture at its true " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
-            "time, instead of repeated or dropped frames. Always: also at whole ratios (30p video on 60 Hz). Film stays with the " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
-            "de-judder; 50/60p at the display's own rate is never touched; the low-latency queue switches it off. " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
-            "Exclusive with libplacebo's smooth motion."));
+            "VP's own HDR-safe frame interpolation from the motion vectors above. Off (default): today's picture. "
+            "Auto: video sources where the source rate does not divide the display rate (50p on 60 Hz, 60p on 50 Hz): " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+            "every display refresh shows the picture at its true time, leaving even film cadences to de-judder. "
+            "Always: also interpolates whole ratios > 1 including 24/25/29.97/30p -> 48/50/60/72/100/120 Hz when " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+            "de-judder is off (explicit de-judder still takes precedence; 1:1 and decimation stay untouched; "
+            "the low-latency queue switches it off). Exclusive with libplacebo's smooth motion."));
         auto* interpolationFallback = addChoice(QStringLiteral("Where the motion is not trusted"),
             QStringLiteral("interpolation_fallback"), { QStringLiteral("hold"), QStringLiteral("blend") });
         interpolationFallback->setToolTip(QStringLiteral(
@@ -1288,8 +1290,9 @@ namespace Vpv
                 { { "off", QStringLiteral("Off"), QStringLiteral("Today's picture (the default).") },
                   { "auto", QStringLiteral("Auto (rate mismatch only)"), QStringLiteral(
                       "Only where the source rate does not divide the display rate, e.g. 50p on 60 Hz or 60p on 50 Hz.") }, // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
-                  { "always", QStringLiteral("Always (video sources)"), QStringLiteral(
-                      "Also at whole ratios (30p video on 60 Hz): smooth-motion parity. Film keeps the de-judder.") } }, // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+                  { "always", QStringLiteral("Always (whole ratios > 1)"), QStringLiteral(
+                      "Also interpolates whole ratios > 1 including 24/25/29.97/30p -> 60/120 Hz when de-judder is off " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+                      "(explicit de-judder still takes precedence; 1:1 and decimation stay untouched).") } },
                 QStringLiteral("off"), nullptr);
             QWidget* fallbackButtons = nullptr;
             const auto syncFallback = exclusiveButtons(interpolationFallback, QStringLiteral("interpolation_fallback"),
@@ -1410,7 +1413,7 @@ namespace Vpv
             "or content recognition still needs that frame. Off: the earlier behaviour."));
         // Render-ahead (docs/VP-render-ahead-design.md, owner 2026-10-17): processing follows the
         // source frame rate, not the display refresh. Off by default until the on-screen runs pass.
-        auto* renderAhead = addChoice(QStringLiteral("De-judder: render ahead (under test)"), QStringLiteral("render_ahead"),
+        auto* renderAhead = addChoice(QStringLiteral("De-judder: render ahead (default off, under test)"), QStringLiteral("render_ahead"),
             { QStringLiteral("off"), QStringLiteral("on") });
         renderAhead->setToolTip(QStringLiteral(
             "Under test (default off). On: a frame's de-judder in-between pictures are queued straight after the frame, "
