@@ -180,9 +180,51 @@ namespace Tests
 			return true;
 		}
 
+		// H1 replay variants (SID fix 2026-11-28, test seam only): VP_SOURCE_ID_VARIANTS=<comma list of names> runs one extra chain
+		// estimator per name on the SAME planes, active area and cut / blank stand-ins as the primary chain lane (one decode serves all of
+		// them); VP_SOURCE_ID_VARIANT_OUT=<dir> receives <dir>\<reel>.<name>.csv, one row per 0.5 s analysis call (kVariantHeader). The
+		// primary lane, evaluations.csv and every dump are unchanged. Names: base (defaults), rules (r2 safety rules), joint (rules + S2
+		// joint latch), step (rules + ABR step mark), s2 (rules + joint + step + P3), p3 (convention-driven proposals), floorlive (S3
+		// empirical floor Live), eightbit (S3 8-bit promotion), and the SOTA detectors on top of rules: hdr (#1, PQ transfer on *pq12* reels,
+		// else SDR), nsr (#2), intl (#3), rank (#4), ewa (#5). SOTA #6 (chroma) needs chroma planes, which this luma harness does not have.
+		struct Variant
+		{
+			std::string name;
+			std::unique_ptr<C::ChainEstimator> est;
+			std::ofstream out;
+		};
+		static const char* kVariantHeader =
+			"reel,variant,out_frame,t,seg,bits,state,meas_state_x,meas_state_y,app_state_x,app_state_y,meas_n_x,meas_n_y,app_n_x,app_n_y,"
+			"meas_bits_x,meas_bits_y,app_bits_x,app_bits_y,evaluations\n";
+
+		inline bool VariantSettings(const std::string& name, const std::string& reelId, C::EstimatorSettings& s)
+		{
+			if (name == "base") return true;
+			if (name == "p3") { s.conventionDrivenProposals = true; return true; }
+			if (name == "floorlive") { s.empiricalFloorMode = C::EmpiricalFloorMode::Live; return true; }
+			if (name == "eightbit") { s.eightBitPromotion = true; return true; }
+			s.safetyRules = true;
+			if (name == "rules") return true;
+			if (name == "joint") { s.jointLatch.enabled = true; return true; }
+			if (name == "step") { s.stepMark.enabled = true; return true; }
+			if (name == "s2") { s.jointLatch.enabled = true; s.stepMark.enabled = true; s.conventionDrivenProposals = true; return true; }
+			if (name == "hdr")
+			{
+				s.hdrNoise.enabled = true;
+				s.hdrNoise.transfer = reelId.find("pq12") != std::string::npos ? C::HdrTransfer::Pq : C::HdrTransfer::Sdr;
+				return true;
+			}
+			if (name == "nsr") { s.neuralSr.enabled = true; return true; }
+			if (name == "intl") { s.interlaced.enabled = true; return true; }
+			if (name == "rank") { s.staticPatchRank.enabled = true; return true; }
+			if (name == "ewa") { s.ewaJinc.enabled = true; return true; }
+			return false;
+		}
+
 		// One reel's run state (the harness calls the seam on its own thread, one reel at a time).
 		struct Rig
 		{
+			std::vector<std::unique_ptr<Variant>> variants;   // H1 replay variants (empty unless VP_SOURCE_ID_VARIANTS is set)
 			ChainFx::ManualClock clock;   // source time in ms: the estimator's clock
 			std::unique_ptr<C::ChainEstimator> est;
 			std::map<std::string, ReelTruth> truth;
@@ -339,6 +381,40 @@ namespace Tests
 			r.est->SetDiagnosticTag(reelId + ".chain");   // dump v4 (VP_SID_DUMP_V4_DIR): <dir>\<reel>.chain.b_*.csv
 			r.est->SetEvaluationObserver([](const C::EvaluationDetail& d) { WriteCalibrationRows(R(), d); WriteCostRow(R(), d); });
 			r.est->SetMode(C::EstimatorMode::Shadow);
+			for (auto& v : r.variants)
+				if (v->est)
+					v->est->Stop();
+			r.variants.clear();
+			const std::string variantOut = RealClip::Env("VP_SOURCE_ID_VARIANT_OUT");
+			std::string list = RealClip::Env("VP_SOURCE_ID_VARIANTS");
+			if (!variantOut.empty() && !list.empty())
+			{
+				CreateDirectoryA(variantOut.c_str(), nullptr);
+				list += ',';
+				std::string name;
+				for (char ch : list)
+				{
+					if (ch != ',') { name += ch; continue; }
+					C::EstimatorSettings vs;
+					ApplyLever(vs);
+					if (!name.empty() && VariantSettings(name, reelId, vs))
+					{
+						std::unique_ptr<Variant> v(new Variant());
+						v->name = name;
+						v->est.reset(new C::ChainEstimator(vs, r.clock.Fn()));
+						v->est->SetSynchronous(true);
+						v->est->SetMode(C::EstimatorMode::Shadow);
+						std::string file = reelId + "." + name + ".csv";
+						for (char& c : file)
+							if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+								c = '_';
+						v->out.open(variantOut + "\\" + file, std::ios::out | std::ios::trunc);
+						v->out << kVariantHeader;
+						r.variants.push_back(std::move(v));
+					}
+					name.clear();
+				}
+			}
 			if (r.cal.is_open())
 				r.cal.close();
 			r.calOpen = false;
@@ -382,6 +458,10 @@ namespace Tests
 			if (r.est)
 				r.est->Stop();
 			r.est.reset();
+			for (auto& v : r.variants)
+				if (v->est)
+					v->est->Stop();
+			r.variants.clear();
 		}
 
 		// Stand-in for the monitor's cuts and blanks: a 16 x 9 grid of block means from every 4th pixel; a cut is a large jump of the grid
@@ -412,7 +492,11 @@ namespace Tests
 			mean /= static_cast<float>(blocks.size());
 			const bool blank = mean < 72.0f && top < 90.0f;
 			if (blank && !r.wasBlank)
+			{
 				r.est->NoteEvent(C::EstimatorEvent::Blank, seq);
+				for (auto& v : r.variants)
+					v->est->NoteEvent(C::EstimatorEvent::Blank, seq);
+			}
 			r.wasBlank = blank;
 			if (!r.prevBlocks.empty() && !blank)
 			{
@@ -423,6 +507,8 @@ namespace Tests
 				if (diff > 30.0 && diff > 4.0 * r.diffAverage)
 				{
 					r.est->NoteEvent(C::EstimatorEvent::Cut, seq);
+					for (auto& v : r.variants)
+						v->est->NoteEvent(C::EstimatorEvent::Cut, seq);
 					++r.cutsDetected;
 				}
 				else
@@ -506,6 +592,8 @@ namespace Tests
 					r.est->SetDiagnosticDepths(sg->codedBits, sg->bits);   // dump v4 hint only
 			}
 			r.est->NoteFrame(seq, t, r.active.x, r.active.y, r.active.w, r.active.h);
+			for (auto& v : r.variants)
+				v->est->NoteFrame(seq, t, r.active.x, r.active.y, r.active.w, r.active.h);
 			VpSkeleton::SourceFrameView v;
 			v.seq = seq;
 			v.luma = luma;
@@ -521,6 +609,8 @@ namespace Tests
 				r.lastEvalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 				r.lastEvaluations = r.est->GetCounters().evaluations;
 			}
+			for (auto& vr : r.variants)
+				vr->est->Deliver(v);
 		}
 
 		inline const char* FamilyName(int kernelIndex)
@@ -595,6 +685,39 @@ namespace Tests
 			r.haveLast = true;
 		}
 
+		// One row per variant at the harness's 0.5 s cadence: overall state as the scorer defines it (CONFIDENT = both applied axes
+		// confident), per-axis measured / applied states, raster-referenced n (applied 0 = not confident) and the reason bits.
+		inline void WriteVariantRows(Rig& r)
+		{
+			const int dims[2] = { r.rasterW, r.rasterH };
+			const int g = static_cast<int>(r.lastFrameSeq) - 1;
+			const SegTruth* seg = r.haveTruth ? r.cur.SegAt(g) : nullptr;
+			for (auto& v : r.variants)
+			{
+				G::Record rec;
+				if (!v->est->Held().ReadLatest(0, rec))
+					continue;
+				double mn[2] = { 0, 0 }, an[2] = { 0, 0 };
+				for (int a = 0; a < 2; ++a)
+				{
+					const G::AxisGeom& m = rec.measured[a];
+					const G::AxisGeom& p = rec.applied[a];
+					if (m.n > 0 && m.N > 0)
+						mn[a] = static_cast<double>(m.n) / m.N * dims[a];
+					if (IsConfident(p.state) && p.n > 0 && p.N > 0)
+						an[a] = static_cast<double>(p.n) / p.N * dims[a];
+				}
+				const bool both = IsConfident(rec.applied[0].state) && IsConfident(rec.applied[1].state);
+				v->out << CsvText(r.cur.id) << ',' << v->name << ',' << g << ',' << Num(r.lastFrameT) << ',' << (seg ? seg->idx : -1) << ','
+					<< (seg ? seg->bits : 0) << ',' << (both ? "CONFIDENT" : "UNSURE") << ','
+					<< Upper(G::StateText(rec.measured[0].state)) << ',' << Upper(G::StateText(rec.measured[1].state)) << ','
+					<< Upper(G::StateText(rec.applied[0].state)) << ',' << Upper(G::StateText(rec.applied[1].state)) << ','
+					<< Num(mn[0]) << ',' << Num(mn[1]) << ',' << Num(an[0]) << ',' << Num(an[1]) << ','
+					<< rec.measured[0].reasonBits << ',' << rec.measured[1].reasonBits << ',' << rec.applied[0].reasonBits << ','
+					<< rec.applied[1].reasonBits << ',' << v->est->GetCounters().evaluations << "\n";
+			}
+		}
+
 		inline bool OnChainRow(double, SidChain::ChainRow& row)
 		{
 			Rig& r = R();
@@ -651,6 +774,7 @@ namespace Tests
 			}
 			row.ms = r.lastEvalMs;
 			TrackEvents(r, rec, measuredN, appliedN);
+			WriteVariantRows(r);
 			return true;
 		}
 
