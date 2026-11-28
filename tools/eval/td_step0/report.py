@@ -17,7 +17,7 @@ import numpy as np
 
 STREAMS = r"D:\testclips\td-step0\streams"
 RUNS = r"D:\testclips\td-step0\runs"
-CLASSES = ["all", "dark", "flat", "texture", "edge", "face", "moving", "still", "chroma_edge", "smooth_bright"]
+CLASSES = ["all", "dark", "flat", "texture", "edge", "face", "moving", "still", "chroma_edge", "smooth_bright", "defocus"]
 ORACLE = "OR_true"
 
 
@@ -138,15 +138,23 @@ def load_stream(run_id, sid):
                     boxkind[name] = bx
     bits = lab["class_bits"]
     masks = {}
+    dpath = os.path.join(STREAMS, sid, "defocus.u8")
+    dfc = None
+    if os.path.exists(dpath):
+        d = np.fromfile(dpath, np.uint8)
+        if d.size >= nf * ch * cw:
+            dfc = d[: (d.size // (ch * cw)) * ch * cw].reshape(-1, ch, cw)[:nf] > 0
     for c in CLASSES:
         if c == "all":
             masks[c] = np.ones((nf, ch, cw), bool)
         elif c == "still":
             masks[c] = (cls[:nf] & bits["moving"]) == 0
+        elif c == "defocus":
+            masks[c] = dfc if dfc is not None else np.zeros((nf, ch, cw), bool)
         else:
             masks[c] = (cls[:nf] & bits[c]) > 0
     return dict(lab=lab, cfg=cfg, rd=rd, start=start, nf=nf, boxkind=boxkind, rec=rec[:nf], arms={k: v[:nf] for k, v in arms.items()},
-                masks=masks, tp=tp[:nf], starved=starved[:nf], ftype=ftype[:nf], fps=float(cfg["fps"]))
+                masks=masks, tp=tp[:nf], starved=starved[:nf], ftype=ftype[:nf], fps=float(cfg["fps"]), has_defocus=dfc is not None)
 
 
 def masked_gain(sr, so, m, frames):
@@ -213,6 +221,14 @@ def arm_metrics(S, arm):
         out["dB_worst5"] = float(np.mean(g))
         out["hf_out_recv"] = float(a[v][..., 3].sum() / max(rec[v][..., 3].sum(), 1e-12))
         out["hf_out_master"] = float(a[v][..., 3].sum() / max(rec[v][..., 4].sum(), 1e-12))
+        for c in ("defocus", "flat", "texture"):
+            m = masks[c][v]
+            if m.any():
+                lo, lr, lm = a[v][..., 3][m], rec[v][..., 3][m], rec[v][..., 4][m]
+                out["hf_master_" + c] = float(lo.sum() / max(lm.sum(), 1e-12))     # output HF / master HF
+                out["hf_recv_master_" + c] = float(lr.sum() / max(lm.sum(), 1e-12))  # received HF / master HF
+                # share of cells whose output HF exceeds the master's by > 10% (energy beyond the master)
+                out["hf_excess_cells_" + c] = float(np.mean(lo > 1.10 * np.maximum(lm, 1e-9)))
     out["flicker_ratio"] = flicker_ratio(rec[..., 1].reshape(nf, -1), a[..., 1].reshape(nf, -1), S["fps"])
     # Gating evidence (Q-F): how concentrated is the SSE reduction over (cell, valley frame) pairs?
     if v.size:
@@ -334,6 +350,15 @@ def main():
         if gl:
             lines.append("\ngating evidence (oracle SSE reduction concentration, true valleys):")
             lines += ["- " + g for g in gl]
+        if S.get("has_defocus"):
+            lines.append("\ndefocus / bokeh cells (master + engine focus law, flat cells excluded by the structure floor): %.1f%% of cells" % (
+                100.0 * float(S["masks"]["defocus"].mean())))
+            lines.append("| arm | valley dB on defocus cells | HF out / master (defocus) | HF recv / master (defocus) | cells with HF > 1.1 x master |")
+            lines.append("|---|---|---|---|---|")
+            for arm, m in sorted(mets.items()):
+                if "hf_master_defocus" in m:
+                    lines.append("| %s | %s | %.3f | %.3f | %.1f%% |" % (arm, fmt(m.get("dB_defocus")), m["hf_master_defocus"],
+                                                                     m["hf_recv_master_defocus"], 100.0 * m["hf_excess_cells_defocus"]))
         rl = role_lines(S, lab)
         if rl:
             lines.append("\nrole detection (window frames; production detector Peak roles without forced peaks vs true peaks):")

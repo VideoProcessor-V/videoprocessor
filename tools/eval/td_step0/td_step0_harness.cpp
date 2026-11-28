@@ -213,6 +213,8 @@ namespace
 		bool pool = true;   // per-band moment pooling radius of cfg
 		bool huber = true;  // bilinear per-corner Huber weight upsample (else per-cell constant weights)
 		bool bound = true;  // per-band + joint kappa * sqrt(U) bounds
+		bool lmDefocus = false;                        // H band weight 0 on the true defocus cells (L + M only there)
+		const std::vector<uint8_t>* defocusMask = nullptr; // per-cell true defocus label of the current frame (set per frame)
 	};
 
 	const TdV2Plane& BandOf(const ThreeBandPlanes& b, int i) { return i == 0 ? b.L : (i == 1 ? b.M : b.H); }
@@ -421,7 +423,8 @@ namespace
 						if (s.nonFiniteClosed || s.singular) continue;
 						for (int k = 0; k < K; ++k)
 						{
-							const double g = (o.engineLike && o.gate) ? ((b == 0) ? refs[k].gate.gateL[ci] : refs[k].gate.gateMH[ci]) : 1.0;
+							double g = (o.engineLike && o.gate) ? ((b == 0) ? refs[k].gate.gateL[ci] : refs[k].gate.gateMH[ci]) : 1.0;
+							if (o.lmDefocus && b == 2 && o.defocusMask != nullptr && ci < o.defocusMask->size() && (*o.defocusMask)[ci]) g = 0.0;
 							wFold[b][fold][k][ci] = s.weights[k] * g;
 						}
 					}
@@ -906,6 +909,7 @@ namespace
 		bool intended = false;
 		bool refsAll = false;   // variant: references = Peak + Reference roles (true: I/P/B), confirmed = Peak (true: I/P)
 		bool noCamH = false;    // variant: no P7 camera homographies (step / reference) even when the fitter has them
+		int focusMap = 0;       // 0 none; 1 blind focus maps (received clean bands); 2 current frame from the master (label oracle)
 		// carry / drift telemetry (proves the memory reference and kDrift are exercised; CPU engine arms)
 		size_t nAnchorUsed = 0, nDriftBarredCells = 0, nHeldOutRejectCells = 0, nDriftReduced = 0;
 		size_t nPrevPeak2 = 0, nDirectField = 0, nCutFrames = 0, nComposedField = 0;
@@ -1027,6 +1031,10 @@ namespace
 		else if (m == "4k60") ApplyRealTime4k60Speedups(c);
 		else if (m == "refsAll") a.refsAll = true;
 		else if (m == "noCamH") a.noCamH = true;
+		else if (m == "focusMap") a.focusMap = 1;
+		else if (m == "focusTrue") a.focusMap = 2;
+		else if (m == "bokehMatch") c.bokehMatchDelta = kBokehMatchDeltaNormal;
+		else if (m == "lmDefocus") a.oo.lmDefocus = true;
 #ifdef TD_HAS_FABLE
 		else if (m == "fable" || m == "fableFull" || m == "fableMin")
 		{
@@ -1521,6 +1529,22 @@ int main(int argc, char** argv)
 			auto it = adjCache.find({ from, to });
 			return it == adjCache.end() ? nullptr : it->second;
 		}, W, H, cellPx);
+	// true defocus / bokeh class from the master (engine focus law), once per stream, next to classes.u8
+	std::string defocusPath;
+	{
+		const std::string fc = cfgKv.S("frames_csv");
+		const size_t sl = fc.find_last_of("\\/");
+		if (sl != std::string::npos) defocusPath = fc.substr(0, sl) + "\\defocus.u8";
+	}
+	std::FILE* defocusOut = nullptr;
+	if (!defocusPath.empty())
+	{
+		std::ifstream probe(defocusPath, std::ios::binary);
+		if (!probe.good()) defocusOut = std::fopen((defocusPath + ".tmp" + std::to_string(GetCurrentProcessId())).c_str(), "wb");
+	}
+	int defocusFrames = 0;
+	bool needFocusMaps = false, needTrueDefocus = false;
+	for (const auto& ap : arms) { if (ap->focusMap != 0) needFocusMaps = true; if (ap->oo.lmDefocus) needTrueDefocus = true; }
 	double secShared = 0.0, secMotion = 0.0;
 	std::map<int, Homography3x3> stepH; // t -> P7 step homography H_{t -> t-1} (invalid when the fitter has none)
 	std::map<int, Homography3x3> fwdH;  // t -> forward step H_{t-1 -> t} (TD_HAS_CAMFWD)
@@ -1708,6 +1732,30 @@ int main(int argc, char** argv)
 		std::mutex xMu;
 		lastOutByBase.clear(); // cross-check pairs only arms of the SAME frame
 		SharedCache fcache;    // warps / band splits shared by this frame's oracle arms
+		// the engine's static defocus flag (focus law + structure floor) as a 0 / 1 focus confidence per cell
+		auto defocusFlags = [&](const ThreeBandPlanes& b) -> std::vector<uint8_t>
+		{
+			const std::vector<ThreeBandPlanes> none;
+			const std::vector<FocusCellInfo> fi = EvaluateFocusGuardStandIn(b, none, ActiveRect::Full(W, H), cw, ch, cellPx, 10, 1.0 / 12.0, nullptr, nullptr);
+			std::vector<uint8_t> dm(nCells, 0u);
+			for (size_t ci = 0; ci < nCells && ci < fi.size(); ++ci) dm[ci] = fi[ci].isDefocused ? 1u : 0u;
+			return dm;
+		};
+		std::vector<uint8_t> trueDefocus; // master label, window frames
+		if (inWin && (defocusOut != nullptr || needTrueDefocus))
+		{
+			trueDefocus = defocusFlags(*fcache.Bands(t, 2, mY));
+			if (defocusOut != nullptr) { std::fwrite(trueDefocus.data(), 1, trueDefocus.size(), defocusOut); ++defocusFrames; }
+		}
+		std::map<int, std::vector<double>> blindFocus; // frame -> per-cell focus confidence from its received clean bands
+		std::vector<double> trueFocusCur;
+		if (needFocusMaps)
+		{
+			auto confOf = [&](const std::vector<uint8_t>& dm) { std::vector<double> c(dm.size()); for (size_t i = 0; i < dm.size(); ++i) c[i] = dm[i] ? 0.0 : 1.0; return c; };
+			for (int f = (std::max)(decodeFrom, t - kContractBackRefs); f <= (std::min)(lastNeeded, t + kContractAheadCeiling); ++f)
+				if (ring.count(f)) blindFocus[f] = confOf(defocusFlags(*fcache.Bands(f, 0, ring.at(f)->clean)));
+			if (!trueDefocus.empty()) trueFocusCur = confOf(trueDefocus);
+		}
 		auto runArm = [&](size_t ai)
 		{
 			Arm& a = *arms[ai];
@@ -1822,6 +1870,16 @@ int main(int argc, char** argv)
 					const Homography3x3 hn = chainFwdH(t, nx);
 					if (hn.valid) { in.nextPeak.cameraHomography = hn; in.nextPeak.hasCameraHomography = true; }
 				}
+				if (a.intended && a.focusMap != 0)
+				{
+					const std::vector<double>* curF = (a.focusMap == 2 && !trueFocusCur.empty()) ? &trueFocusCur
+						: (blindFocus.count(t) ? &blindFocus.at(t) : nullptr);
+					in.p11FocusConfidence = curF;
+					if (in.prevPeak.cleanPlane != nullptr && blindFocus.count(pr)) in.prevPeak.focusConfidence = &blindFocus.at(pr);
+					if (in.nextPeak.cleanPlane != nullptr && blindFocus.count(nx)) in.nextPeak.focusConfidence = &blindFocus.at(nx);
+					if (in.prevPeak2.cleanPlane != nullptr && armRefs[ai].pr2 >= 0 && blindFocus.count(armRefs[ai].pr2))
+						in.prevPeak2.focusConfidence = &blindFocus.at(armRefs[ai].pr2);
+				}
 				FrameProcessResult r;
 				if (a.gpu)
 				{
@@ -1925,7 +1983,9 @@ int main(int argc, char** argv)
 				if (nm != nullptr) rin.push_back(RefIn{ ring.at(nx).get(), nm });
 				if (inWin)
 				{
-					if (a.kind == ArmKind::OracleConvex) outY = RunOracleConvex(a.cfg, a.oo, cur, mY, rin, fcache);
+					OracleOpts oo = a.oo;
+					oo.defocusMask = trueDefocus.empty() ? nullptr : &trueDefocus;
+					if (a.kind == ArmKind::OracleConvex) outY = RunOracleConvex(a.cfg, oo, cur, mY, rin, fcache);
 					if (a.kind == ArmKind::OracleConvex && a.chromaOracle) RunOracleChroma(a.cfg, cur, mCb, mCr, rin, outCb, outCr, fcache);
 					else if (a.kind == ArmKind::OracleLs) outY = RunLsOracleCv(a.cfg, cur, mY, rin, fcache);
 				}
@@ -1971,6 +2031,14 @@ int main(int argc, char** argv)
 		}
 	}
 	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); }
+	if (defocusOut != nullptr)
+	{
+		std::fclose(defocusOut);
+		const std::string tmp = defocusPath + ".tmp" + std::to_string(GetCurrentProcessId());
+		if (defocusFrames == winLen) MoveFileExA(tmp.c_str(), defocusPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+		else DeleteFileA(tmp.c_str());
+		LOG("defocus class (master, engine focus law): %d window frames -> %s", defocusFrames, defocusPath.c_str());
+	}
 	std::fclose(recvOut);
 	decR.Close(); decM.Close();
 	{
