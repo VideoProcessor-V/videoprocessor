@@ -1146,7 +1146,7 @@
      "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelMeasurement.h",
      "pattern": "double precisionPx = 0;\\s*//",
      "kind": "false_positive",
-     "reason": "field declaration; its trailing comment names the convention (NominalPrecisionPx computes it)"
+     "reason": "field declaration; its trailing comment names the convention (CameraPrecision.h NominalPrecisionPx computes it)"
     }
    ]
   }
