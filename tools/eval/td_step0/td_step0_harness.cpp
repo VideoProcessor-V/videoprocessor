@@ -24,6 +24,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRole.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
 
 // GPU mode (production TdV2GpuEngine / TdV2ChromaGpuEngine through libplacebo on D3D11)
@@ -312,6 +313,11 @@ namespace
 		bool engineLike = true;  // pooled stats per cfg, motion/focus gates, kappa bound, Huber taper
 		bool useSplit = true;    // fuse the grain-free layer (TD design) vs the full received picture
 		double kappa = 3.0;
+		// engine-like parts (used only when engineLike): which of the engine's structures the oracle keeps
+		bool gate = true;   // camera-relative motion gate + focus guard
+		bool pool = true;   // per-band moment pooling radius of cfg
+		bool huber = true;  // bilinear per-corner Huber weight upsample (else per-cell constant weights)
+		bool bound = true;  // per-band + joint kappa * sqrt(U) bounds
 	};
 
 	const TdV2Plane& BandOf(const ThreeBandPlanes& b, int i) { return i == 0 ? b.L : (i == 1 ? b.M : b.H); }
@@ -449,7 +455,7 @@ namespace
 		std::vector<CellSums> sums(nCells);
 		for (int b = 0; b < 3; ++b)
 		{
-			const int poolR = o.engineLike ? cfg.PoolRadiusForBand(b) : 0;
+			const int poolR = (o.engineLike && o.pool) ? cfg.PoolRadiusForBand(b) : 0;
 			const TdV2Plane& xb = BandOf(xB, b);
 			const TdV2Plane& yb = BandOf(yB, b);
 			const TdV2Plane& tb = BandOf(tB, b);
@@ -482,7 +488,7 @@ namespace
 				for (int cx = 0; cx < cw; ++cx)
 				{
 					const size_t ci = static_cast<size_t>(cy) * cw + cx;
-					if (o.engineLike && focus[ci].focusChange) continue;
+					if (o.engineLike && o.gate && focus[ci].focusChange) continue;
 					double C[2][kMaxBlendRefs][kMaxBlendRefs] = {};
 					double cv[2][kMaxBlendRefs] = {};
 					double uSum = 0.0, cAll[kMaxBlendRefs][kMaxBlendRefs] = {};
@@ -491,7 +497,7 @@ namespace
 						for (int px = (std::max)(0, cx - poolR); px <= (std::min)(cw - 1, cx + poolR); ++px)
 						{
 							const size_t pi = static_cast<size_t>(py) * cw + px;
-							if (o.engineLike && focus[pi].focusChange) continue;
+							if (o.engineLike && o.gate && focus[pi].focusChange) continue;
 							const CellSums& s = sums[pi];
 							for (int fold = 0; fold < 2; ++fold)
 							{
@@ -520,7 +526,7 @@ namespace
 						if (s.nonFiniteClosed || s.singular) continue;
 						for (int k = 0; k < K; ++k)
 						{
-							const double g = o.engineLike ? ((b == 0) ? refs[k].gate.gateL[ci] : refs[k].gate.gateMH[ci]) : 1.0;
+							const double g = (o.engineLike && o.gate) ? ((b == 0) ? refs[k].gate.gateL[ci] : refs[k].gate.gateMH[ci]) : 1.0;
 							wFold[b][fold][k][ci] = s.weights[k] * g;
 						}
 					}
@@ -545,12 +551,12 @@ namespace
 					{
 						if (!refs[k].valid[p]) continue;
 						const double diff = BandOf(refs[k].bands, b).v[p] - xb.v[p];
-						const double wEff = o.engineLike
+						const double wEff = (o.engineLike && o.huber)
 							? SpatialBilinearHuberWeight(wFold[b][applyFold][k].data(), diagC[b][k].data(), cw, ch, x, y, cellPx, diff)
 							: SpatialBilinearWeight(wFold[b][applyFold][k].data(), cw, ch, x, y, cellPx);
 						db += wEff * diff;
 					}
-					if (o.engineLike)
+					if (o.engineLike && o.bound)
 					{
 						const double uB = (std::max)(0.0, ownU[b][ci]);
 						sumU += uB;
@@ -559,7 +565,7 @@ namespace
 					}
 					sumDelta += db;
 				}
-				if (o.engineLike)
+				if (o.engineLike && o.bound)
 				{
 					const double jc = o.kappa * std::sqrt(sumU);
 					if (std::fabs(sumDelta) > jc) sumDelta = (sumDelta >= 0.0) ? jc : -jc;
@@ -1037,12 +1043,86 @@ namespace
 		return c;
 	}
 
+	// INTENDED OPERATING POINT (owner rule 11-28): what VP-V would run with every TD setting at its default and
+	// temporal_detail = on, built through the production mapping (TdV2Settings.h ParseTdV2Settings defaults ->
+	// BuildTdV2Config), not hand-assembled: RealTime preset, kappa 1.0, A3 + exact QP, A2e prior, band pooling + EB.
+	// sourceBits is the stream's (production: SourcePlanes::SourceBitsOf, G8); 10 for every Step-0 stream.
+	Config ProdDefaultCfg()
+	{
+		TdV2RuntimeSettings st;
+		st.mode = Mode::On;
+		Config c = BuildTdV2Config(st, false);
+		c.sourceBits = 10;
+		return c;
+	}
+
+	std::string ConfigDump(const Config& c)
+	{
+		std::ostringstream o;
+		o << "mode=" << static_cast<int>(c.mode) << " preset=" << (c.preset == Preset::RealTime ? "RealTime" : "Reference")
+		  << " kappa=" << c.pixelBoundKappa << " joint=" << c.enableJointCrossBandBound
+		  << " estimator=" << static_cast<int>(c.estimator) << " solver=" << static_cast<int>(c.solverMode)
+		  << " a2e=" << c.enableA2eEmpiricalPrior << " bandDepPool=" << c.enableBandDependentPool
+		  << " poolR=" << c.momentPoolRadiusCells << " eb=" << c.enableEmpiricalBayesShrinkage
+		  << " twoFrame=" << c.enableTwoFrameSameRoleStatsPool << " carry=" << c.enableCarryForward
+		  << " anchored=" << c.enableAnchoredCarry << " longAnchor=" << c.enableLongAnchor << " dpb=" << c.enableDpbDetailBankV2
+		  << " lmOnly=" << c.realTimeLmOnly << " smoothWarp=" << c.enableSmoothWarpVectors << " hardFb=" << c.enableHardFbOcclusionGate
+		  << " trajDil=" << c.enableTrajectoryMotionDilation << " huber=" << c.enablePerCornerHuber
+		  << " huberRenorm=" << c.enableActiveCornerHuberRenorm << " edgeUp=" << c.enableEdgeAwareWeightUpsample
+		  << " softClamp=" << c.enableNeighborhoodSoftClamp << " subpixDebias=" << c.enableSubpixelHAttenuationDebias
+		  << " region=" << c.enableRegionTailoring << " bokehDelta=" << c.bokehMatchDelta << " deband=" << c.enableRegionDeband
+		  << " chromaReuse=" << c.chromaReuseLumaWeights << " lean=" << c.enableLeanChromaLumaReuse
+		  << " norm16=" << c.enableNorm16RealTimeBands << " halfChromaL=" << c.enableHalfResChromaL
+		  << " phaseA=" << c.enablePhaseATileEarlyOut << " ring=" << c.enableBandRingCache
+		  << " bilinear=" << c.enableBilinearHardwareWarp << " roleK=" << c.enableRoleAdaptiveK
+		  << " cov K=" << c.enableCoverageAdaptiveK << " auto4k60=" << c.enableAuto4k60SingleRef
+		  << " forensicV2=" << c.enableForensicGopPeakV2 << " smoothL4=" << c.enableSmoothLayer4Guard
+		  << " skipHbokeh=" << c.skipFineBandInBokeh << " aq=" << c.enableAqStepScaling << " cellProjIt=" << c.cellProjIterations
+		  << " sourceBits=" << c.sourceBits << " sourceHz=" << c.sourceHz;
+		return o.str();
+	}
+
+	// one-factor modifiers on any arm's Config (P0_prod+<mod>...)
+	bool ApplyConfigModifier(const std::string& m, Arm& a)
+	{
+		Config& c = a.cfg;
+		if (m == "k2") c.pixelBoundKappa = 2.0;
+		else if (m == "k3") c.pixelBoundKappa = 3.0;
+		else if (m == "ref") { const Config r = MakePreset(Preset::Reference, c.mode); c.preset = r.preset; c.momentPoolRadiusCells = r.momentPoolRadiusCells; c.enableLongAnchor = r.enableLongAnchor; c.cellProjIterations = r.cellProjIterations; }
+		else if (m == "A1") c.estimator = VarianceEstimator::A1_ThreeCorneredHat;
+		else if (m == "A2") c.estimator = VarianceEstimator::A2_RoundingCells;
+		else if (m == "legacySolver") c.solverMode = SolverMode::LegacyClipRescale;
+		else if (m == "1x1") { c.enableBandDependentPool = false; c.enableEmpiricalBayesShrinkage = false; c.enableTwoFrameSameRoleStatsPool = false; c.momentPoolRadiusCells = 0; }
+		else if (m == "noEB") c.enableEmpiricalBayesShrinkage = false;
+		else if (m == "noBandDep") c.enableBandDependentPool = false;
+		else if (m == "noA2e") c.enableA2eEmpiricalPrior = false;
+		else if (m == "twoFrame") c.enableTwoFrameSameRoleStatsPool = true;
+		else if (m == "anchored") c.enableAnchoredCarry = true;
+		else if (m == "dpb") { c.enableAnchoredCarry = true; c.enableDpbDetailBankV2 = true; }
+		else if (m == "lmOnly") c.realTimeLmOnly = true;
+		else if (m == "reuse") { c.chromaReuseLumaWeights = true; a.chroma = true; }
+		else if (m == "region") { c.enableRegionTailoring = true; c.bokehMatchDelta = kBokehMatchDeltaNormal; c.enableRegionDeband = true; }
+		else if (m == "noSmoothWarp") c.enableSmoothWarpVectors = false;
+		else if (m == "noHardFb") c.enableHardFbOcclusionGate = false;
+		else if (m == "noTrajDil") c.enableTrajectoryMotionDilation = false;
+		else if (m == "noHuber") c.enablePerCornerHuber = false;
+		else if (m == "huberRenorm") c.enableActiveCornerHuberRenorm = true;
+		else if (m == "edgeUp") c.enableEdgeAwareWeightUpsample = true;
+		else if (m == "softClamp") c.enableNeighborhoodSoftClamp = true;
+		else if (m == "subpix") c.enableSubpixelHAttenuationDebias = true;
+		else if (m == "noJoint") c.enableJointCrossBandBound = false;
+		else if (m == "4k60") ApplyRealTime4k60Speedups(c);
+		else return false;
+		return true;
+	}
+
 	bool MakeArm(const std::string& spec, Arm& a)
 	{
 		// spec = name[+true][+chroma][+cdiag]
 		std::vector<std::string> parts = Split(spec, '+');
 		if (parts.empty()) return false;
 		a.name = spec;
+		std::vector<std::string> mods;
 		const std::string n = parts[0];
 		for (size_t i = 1; i < parts.size(); ++i)
 		{
@@ -1054,12 +1134,13 @@ namespace
 			else if (parts[i] == "box422") { a.boxFmt = 422; a.chroma = true; }
 			else if (parts[i] == "chroma") a.chroma = true;
 			else if (parts[i] == "cdiag") a.cdiag = true;
-			else return false;
+			else mods.push_back(parts[i]);  // config modifiers, applied after the base arm (below)
 		}
 		Config k2 = BaseCfg(); k2.pixelBoundKappa = 2.0;
 		Config k3 = BaseCfg(); k3.pixelBoundKappa = 3.0;
 		a.kind = ArmKind::Engine;
 		if (n == "Off") { a.cfg = MakePreset(Preset::Reference, Mode::Off); }
+		else if (n == "P0_prod") a.cfg = ProdDefaultCfg();
 		else if (n == "B1_default_k1") a.cfg = BaseCfg();
 		else if (n == "B2_default_k2") a.cfg = k2;
 		else if (n == "B3_default_k3") a.cfg = k3;
@@ -1102,7 +1183,31 @@ namespace
 		else if (n == "OR_blind_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.chromaOracle = true; }
 		else if (n == "OR_adj_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.adjRefs = true; a.chromaOracle = true; }
 		else if (n == "LS_adj_cv") { a.kind = ArmKind::OracleLs; a.cfg = k3; a.adjRefs = true; }
+		// engine-like oracle split into its parts, true peaks, at the production default config (P0: kappa 1, RealTime
+		// pooling) - which part of the engine's structure costs the ceiling
+		else if (n.rfind("ORP_", 0) == 0)
+		{
+			a.kind = ArmKind::OracleConvex; a.trueRefs = true; a.cfg = ProdDefaultCfg();
+			OracleOpts o{ true, true, a.cfg.pixelBoundKappa };
+			if (n == "ORP_all") {}
+			else if (n == "ORP_none") o.engineLike = false;
+			else if (n == "ORP_noGate") o.gate = false;
+			else if (n == "ORP_noPool") o.pool = false;
+			else if (n == "ORP_noHuber") o.huber = false;
+			else if (n == "ORP_noBound") o.bound = false;
+			else if (n == "ORP_gateOnly") { o.pool = false; o.huber = false; o.bound = false; }
+			else if (n == "ORP_poolOnly") { o.gate = false; o.huber = false; o.bound = false; }
+			else if (n == "ORP_huberOnly") { o.gate = false; o.pool = false; o.bound = false; }
+			else if (n == "ORP_boundOnly") { o.gate = false; o.pool = false; o.huber = false; }
+			else return false;
+			a.oo = o;
+		}
 		else return false;
+		for (const std::string& m : mods)
+		{
+			if (!ApplyConfigModifier(m, a)) return false;
+			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
+		}
 		return true;
 	}
 } // namespace
@@ -1674,6 +1779,15 @@ int main(int argc, char** argv)
 		std::fprintf(rj, "cells_w=%d\ncells_h=%d\nwindow_start=%d\nwindow_len=%d\nfields_arm=sseY,meanErrY,sseC,lapE\nfields_recv=sseY,meanErrY,sseC,lapE,lapE_master\n", cw, ch, winStart, winLen);
 		std::fprintf(rj, "cdiag_checked=%zu\ncdiag_mismatch=%zu\ncdiag_max_rel=%.3e\n", cdiagChecked, cdiagMismatch, cdiagMaxRel);
 		for (auto& ap : arms) std::fprintf(rj, "arm=%s secs=%.1f processed=%zu gpu_failures=%zu box=%d%s\n", ap->name.c_str(), ap->secs, ap->processed, ap->gpuFailures, ap->boxFmt, ap->boxUnidentified ? "u" : "");
+		// the configuration next to every number (owner rule 11-28): full engine Config per arm, oracle parts, refs, path
+		for (auto& ap : arms)
+		{
+			const char* kind = ap->kind == ArmKind::Engine ? "engine" : (ap->kind == ArmKind::OracleConvex ? "oracle_convex" : (ap->kind == ArmKind::OracleLs ? "oracle_ls" : "other"));
+			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f] cfg=[%s]\n",
+			             ap->name.c_str(), kind, ap->gpu ? "gpu_production_engine(ProcessFrame,cpu_staging)" : "cpu", ap->trueRefs ? "true_peaks" : (ap->adjRefs ? "adjacent" : "blind_peaks"),
+			             ap->chroma ? 1 : 0, ap->boxFmt, ap->oo.engineLike ? 1 : 0, ap->oo.gate ? 1 : 0, ap->oo.pool ? 1 : 0, ap->oo.huber ? 1 : 0, ap->oo.bound ? 1 : 0,
+			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ConfigDump(ap->cfg).c_str());
+		}
 		for (auto& x : xcheck) std::fprintf(rj, "xcheck=%s frames=%d max_abs=%.6g mean_abs=%.6g\n", x.first.c_str(), xcheckN[x.first], x.second.first, x.second.second / (std::max)(1, xcheckN[x.first]));
 		if (G) std::fprintf(rj, "gpu_adapter=%s%s\n", G->adapter.c_str(), G->software ? " (software)" : "");
 		std::fclose(rj);
