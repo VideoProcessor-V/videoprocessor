@@ -1201,6 +1201,7 @@ namespace FastObjects
 			baseDiffVarLuma = std::fmax(madDiffSigma * madDiffSigma, twoSigmaQ2);
 		}
 		out.noiseSigmaEst = static_cast<float>(std::sqrt(baseDiffVarLuma));
+		out.usedNoiseStandIn = needMadLuma;   // the private MAD floor ran (evaluation only: the tracker refuses it in production)
 
 		double baseDiffVarCb = baseDiffVarLuma;
 		double baseDiffVarCr = baseDiffVarLuma;
@@ -1589,6 +1590,7 @@ namespace FastObjects
 					const double areaToHalfScale = (scale != 2.0) ? ((scale * 0.5) * (scale * 0.5)) : 1.0;
 					blob.areaHalfPx = static_cast<float>(static_cast<double>(area) * areaToHalfScale);
 					blob.radiusPx = static_cast<float>(rEst);
+					blob.samplePitchPx = static_cast<float>(scale);
 					blob.streakLenPx = static_cast<float>(lEst);
 					blob.streakAngleRad = static_cast<float>(angle);
 					// Scale integrated flux by (scale/2)^2 to match areaHalfPx so flux & avgContrast stay pyramid-scale-invariant (M5-AUD-L3).

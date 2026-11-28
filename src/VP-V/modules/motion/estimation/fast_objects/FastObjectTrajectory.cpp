@@ -735,6 +735,16 @@ namespace FastObjects
 		}
 
 		// Compute motion-blur tangent alignment factor g_blur and median online shutter estimate tau_s.
+		// The 3-frame same-polarity residual of an object displaced by d per frame (relative to the background) keeps only the
+		// part of frame t's footprint that neither neighbour covers. While d is below the footprint (d < max(2 r_est, L_est), the
+		// residual's minor and major extents), that part is the pair of lenses ACROSS the motion: the blob is elongated
+		// perpendicular to its path. Only once the object clears its footprint is the elongation the motion-blur streak along the
+		// path. So the streak orientation carries motion information only in that regime (geometry only, no tuned constant).
+		inline bool ResidualOrientationInformative(double stepDispPx, double radiusPx, double streakLenPx)
+		{
+			return stepDispPx >= std::fmax(2.0 * radiusPx, streakLenPx);
+		}
+
 		void EvaluateMotionBlurCoupling(
 			const WindowSample* samples, int n,
 			const TrajectoryClassification& cls,
@@ -769,6 +779,9 @@ namespace FastObjects
 				const double spd = std::sqrt(vx * vx + vy * vy);
 				if (!(spd > 1e-3))
 					continue;
+				// Below one footprint per frame the elongation is the 3-frame residual geometry (across the motion), not blur.
+				if (s.dtStepSec > 1e-6 && !ResidualOrientationInformative(spd * s.dtStepSec, s.radiusPx, s.streakLenPx))
+					continue;
 
 				const double dot = std::fabs((vx * s.streakDirX + vy * s.streakDirY) / spd);
 				const double clampedDot = std::fmin(1.0, dot);
@@ -801,6 +814,10 @@ namespace FastObjects
 		}
 
 		// Cramer-Rao centroid localization std in source px (spec B.1).
+		// Centroid sigma: the Cramer-Rao term (extent / integrated SNR) floored by the quantisation of a thresholded component on
+		// its working-sample grid, pitch / sqrt(12) (the pitch the blob was detected at; 1 source px when unknown), plus the
+		// support-geometry term r_est / sqrt(12): a 3-frame residual blob is the part of the footprint its neighbours do not
+		// cover, so its centroid wanders over the inner footprint as that part changes (measured, soccer61: 1.3-2.6 px p75-p90).
 		inline double CramerRaoCentroidSigmaPx(const BlobCandidate& b)
 		{
 			const double r = static_cast<double>(b.radiusPx);
@@ -808,7 +825,9 @@ namespace FastObjects
 			const double lambda2 = 0.25 * r * r;
 			const double lambda1 = lambda2 + (l * l) / 12.0;
 			const double sigma = std::sqrt(std::fmax(lambda1 + lambda2, 0.0)) / std::fmax(1.0, static_cast<double>(b.intSnr));
-			return std::fmax(sigma, kCentroidFloorPx);
+			const double floorPx = kCentroidFloorPx * std::fmax(1.0, static_cast<double>(b.samplePitchPx));
+			const double base = std::fmax(sigma, floorPx);
+			return std::sqrt(base * base + r * r * (kInvSqrt12 * kInvSqrt12));
 		}
 	}
 
@@ -1798,6 +1817,7 @@ namespace FastObjects
 
 	void TrajectoryTracker::AssociateLatestFrame(const Config& cfg, int latestSlot)
 	{
+		debugRejectCount_ = 0;
 		lastBirthsRefused_ = 0;
 		const FrameObservation& curObs = ring_[latestSlot];
 		const uint32_t blobCount = std::min(curObs.blobCount, kMaxBlobs);   // VPV-FALLBACK none: array bound (Stage A already counts droppedBlobs)
@@ -2024,6 +2044,21 @@ namespace FastObjects
 			for (uint32_t k = 0; k < blobCount; ++k)
 			{
 				const BlobCandidate& b = curObs.blobs[k];
+				// 3-frame residual geometry (see ResidualOrientationInformative): while the implied step is below the footprint, the
+				// blob is the UNCOVERED part of the object, so its area, flux and minor radius change with the step and the background,
+				// not with the object: the appearance terms stay in the cost but are not hard vetoes there.
+				const double pairStepPx = isSeedSinglePoint
+					? std::hypot(static_cast<double>(b.cx) - px, static_cast<double>(b.cy) - py)
+					: std::hypot(px - lMappedX, py - lMappedY);
+				const bool residualLens = !ResidualOrientationInformative(pairStepPx,
+					std::fmax(trk.emaRadiusPx, static_cast<double>(b.radiusPx)),
+					std::fmax(static_cast<double>(b.streakLenPx), static_cast<double>(lastPt.blob.streakLenPx)));
+				const bool diagNear = std::hypot(static_cast<double>(b.cx) - px, static_cast<double>(b.cy) - py) <=
+					4.0 * std::fmax(trk.emaRadiusPx, static_cast<double>(b.radiusPx)) + 8.0;
+				auto diagReject = [&](uint8_t reason) {
+					if (diagNear && debugRejectCount_ < kDebugRejectCap)
+						debugRejects_[debugRejectCount_++] = DebugReject{ trk.id, k, reason, trk.historyCount };
+				};
 
 				// Polarity veto (unless isoluminant or background luma crossed object luma).
 				// Unconfirmed luma-only births require a full 1.0x background contrast crossing to flip polarity.
@@ -2033,14 +2068,17 @@ namespace FastObjects
 					const double avgContrast = std::fabs(trk.emaFlux) / std::fmax(1.0, static_cast<double>(b.areaHalfPx));
 					const double bgCrossMult = (!trk.confirmed && !(trk.hasChroma && b.hasChroma)) ? 1.0 : 0.5;
 					if (!(bgShift > bgCrossMult * avgContrast))
-						continue;
+						{
+							diagReject(1);
+							continue;
+						}
 				}
 
 				// Unconfirmed birth 2.5D geometric size consistency (Rule 1: elementary 2x perspective factor bound
 				// plus exact Nyquist 0.5-half-res-pixel (+1.0 source px = 1 half-res pixel diameter) contour
 				// quantization slack so sub-3px balls with 1-sample motion-blur/threshold jitter pair cleanly
 				// while speck-to-limb clutter jumps (e.g. 2.4 -> 6.1 px, 6.4x area) remain rejected; M6-2).
-				if (!trk.confirmed && trk.historyCount < 3)
+				if (!trk.confirmed && trk.historyCount < 3 && !residualLens)
 				{
 					constexpr double kRadiusQuantSlackPx = 1.0; // Half of one half-res working pixel pitch (sourceScale / 2)
 					const double rPrevEff = std::fmax(1.0, trk.emaRadiusPx);
@@ -2048,7 +2086,10 @@ namespace FastObjects
 					const double rMin = std::fmin(rPrevEff, rObsEff);
 					const double rMax = std::fmax(rPrevEff, rObsEff);
 					if (rMax > 2.0 * rMin + kRadiusQuantSlackPx)
-						continue;
+						{
+							diagReject(2);
+							continue;
+						}
 				}
 
 				const double sigObs = CramerRaoCentroidSigmaPx(b);
@@ -2064,7 +2105,10 @@ namespace FastObjects
 					// Birth seed pairing within derived speed bound v_max = 2.0 * W_pic px/s.
 					const double maxJump = maxSpeedPxSec * dtSinceLast;
 					if (dist2 > maxJump * maxJump)
-						continue;
+						{
+							diagReject(3);
+							continue;
+						}
 
 					// First-principles Bonferroni spatial-trial plausibility for long-jump unconfirmed seed births:
 					// searching distance d around radius r tests M = (d / r)^2 resolution cells -> require
@@ -2076,7 +2120,10 @@ namespace FastObjects
 						const double reqSnr = std::sqrt(cfg.growSigma * cfg.growSigma + 2.0 * std::log(1.0 + dist / rRef));
 						const double pairMinSnr = std::fmin(static_cast<double>(lastPt.blob.intSnr), static_cast<double>(b.intSnr));
 						if (pairMinSnr < reqSnr)
-							continue;
+							{
+								diagReject(4);
+								continue;
+							}
 					}
 
 					// If either blob is motion-blur elongated, require displacement direction to align with streak axis!
@@ -2088,13 +2135,18 @@ namespace FastObjects
 						{
 							if (!(sb.streakLenPx > sb.radiusPx))
 								return true;
+							if (!ResidualOrientationInformative(dist, sb.radiusPx, sb.streakLenPx))
+								return true;   // residual lenses across the motion: orientation says nothing about the path
 							const double ex = std::cos(static_cast<double>(sb.streakAngleRad));
 							const double ey = std::sin(static_cast<double>(sb.streakAngleRad));
 							const double dot = std::fabs(ux * ex + uy * ey);
 							return dot >= 0.5; // Within 60 deg (exact cos(pi/3) = 1/2)
 						};
 						if (!checkStreakSeed(b) || !checkStreakSeed(lastPt.blob))
-							continue;
+							{
+								diagReject(5);
+								continue;
+							}
 					}
 					dKin2 = dist2 / std::fmax(maxJump * maxJump / kChi2Dof2_99, 1.0);
 				}
@@ -2131,7 +2183,10 @@ namespace FastObjects
 						}
 					}
 					if (dKin2 > kChi2Dof2_99)
-						continue;
+						{
+							diagReject(6);
+							continue;
+						}
 				}
 
 				// Conserved flux term: luma flux for luma-dominant balls; chroma flux for isoluminant chroma balls.
@@ -2159,19 +2214,35 @@ namespace FastObjects
 					}
 					const double lnDiff = std::log(obsFluxMag) - std::log(trkFluxMag);
 					const double invSnr2 = 1.0 / std::fmax(1.0, static_cast<double>(b.intSnr * b.intSnr));
-					const double varLnFlux = 2.0 * invSnr2 + 2.0 / std::fmax(1.0, static_cast<double>(b.areaHalfPx));
+					// A residual blob's luma flux is (object - background) x area: when the measured background under the object changes
+					// by dBg, ln(flux) moves by about dBg / contrast with an unchanged object (contrast = the track's flux per sample).
+					double varLnBg = 0.0;
+					if (lumaReliable)
+					{
+						const double contrast = trkFluxMag / std::fmax(1.0, static_cast<double>(b.areaHalfPx));
+						const double bgShift = std::fabs(static_cast<double>(b.meanBgLuma) - trk.lastBgLuma);
+						if (contrast > 1e-6)
+							varLnBg = (bgShift / contrast) * (bgShift / contrast);
+					}
+					const double varLnFlux = 2.0 * invSnr2 + 2.0 / std::fmax(1.0, static_cast<double>(b.areaHalfPx)) + varLnBg;
 					dFlux2 = (lnDiff * lnDiff) / std::fmax(varLnFlux, 0.04);
 					// Reject extreme flux mismatch (> 4 sigma in log-flux).
-					if (dFlux2 > 16.0)
-						continue;
+					if (dFlux2 > 16.0 && !residualLens)
+						{
+							diagReject(7);
+							continue;
+						}
 				}
 
 				// Minor-axis radius invariance term (uses projective predicted radius when depth is changing).
 				const double refRadius = (hasProjPred && usedProjGate) ? rPred : trk.emaRadiusPx;
 				const double dr = static_cast<double>(b.radiusPx) - refRadius;
 				const double dRad2 = (dr * dr) / varR;
-				if (dRad2 > 16.0)
-					continue;
+				if (dRad2 > 16.0 && !residualLens)
+					{
+						diagReject(8);
+						continue;
+					}
 
 				// Optional chroma contrast distance.
 				double dChroma2 = 0.0;
@@ -2555,7 +2626,7 @@ namespace FastObjects
 
 			// Map track's window points within [target - W_b, target + W_a] into frame t's stabilized plane.
 			// M7-2 / M7-AUD-M2: If a confirmed track just re-acquired after a P8 occlusion coast, keep the
-			// extended look-back span (kWindowBackMax + kMaxOcclusionCoastFrames, capped by ring availability)
+			// extended look-back span (kWindowBackMax + the kOcclusionCoastSec frames, capped by ring availability)
 			// active across [relockFrameIndex, relockFrameIndex + 2] so causal Ballistic/LinearGlide tracks
 			// never blink out on relock + 1 while keeping kOcclusionRelock strictly on relockFrameIndex.
 			const bool isRelockAtTarget = (trk.confirmed && trk.hasRelockFrame && trk.relockFrameIndex == targetFrameIndex);

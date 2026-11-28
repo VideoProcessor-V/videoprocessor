@@ -86,7 +86,6 @@ namespace FastObjects
 	constexpr double kMaxSpeedWidthFracPerSec = 2.0;           // 2.0 * W_pic px/s (Plan 73 s2.3)
 	constexpr double kWaterProbThreshold = 0.5;                // CE-WATER exclusion threshold (DynamicTexture.h)
 	constexpr double kCoastMaxSec = 0.200;                     // 200 ms occlusion coasting ceiling
-	constexpr uint32_t kMaxOcclusionCoastFrames = 4u;          // Derived P8-occlusion coast floor (4f = 67 ms @ 60p / 133 ms @ 30p <= 200 ms)
 	constexpr double kHotspotDecaySec = 2.0;                   // 2.0 s exponential decay for clutter hotspots
 	constexpr double kManeuverAccelHeightFracPerSec2 = 1.0;    // 1.0 * H_pic px/s^2 broadcast gravity scale
 	constexpr float kDefaultMinConfidence = 0.25f;             // Elementary 1/4 floor (> g_NIS(chi2(2,0.99))=0.165)
@@ -477,6 +476,10 @@ namespace FastObjects
 	// -------------------------------------------------------------------------
 	struct BlobCandidate
 	{
+		// Source px per Stage A working sample (sourceScale: 2 on the half-size plane). The centroid of a thresholded component
+		// moves in steps of one working sample as its support changes, so its quantisation floor is pitch / sqrt(12) (measured on
+		// soccer61: 0.55 px per axis at pitch 2, against the old fixed 1/sqrt(12) = 0.29 px source-pixel floor).
+		float samplePitchPx = 1.0f;
 		float cx = 0.0f;               // Sub-pixel centroid X (source px, top-left origin)
 		float cy = 0.0f;               // Sub-pixel centroid Y (source px, top-left origin)
 		float areaHalfPx = 0.0f;       // Component area in half-luma px
@@ -575,6 +578,7 @@ namespace FastObjects
 		bool scanSkippedDormant = false;
 		bool usedCameraFallback = false;   // The EVALUATION-ONLY camera stand-in filled a pair the shared camera called unusable
 		bool sharedCameraUnusable = false; // H2: the shared camera product (P7) said "unusable" for a pair of this frame
+		bool usedNoiseStandIn = false;     // Review MEDIUM-2: the EVALUATION-ONLY MAD noise floor (not the shared P10g grain) set this frame's noise
 		uint32_t detectionLagFrames = 0;   // L1: frames between the newest GPU submit and the frame these detections belong to
 		float noiseSigmaEst = 0.0f;
 	};
@@ -647,6 +651,8 @@ namespace FastObjects
 				tier, diag.causalMode ? ", causal mode (no look-ahead: vectors predicted, not used)" : "",
 				diag.usedCameraFallback ? ", EVALUATION camera stand-in (not production)" : "");
 			std::string s(buf);
+			if (diag.usedNoiseStandIn)
+				s += ", EVALUATION noise stand-in (not production)";
 			if (diag.tracksDroppedCap > 0u || diag.birthsRefusedCap > 0u)
 			{
 				char cap[96];

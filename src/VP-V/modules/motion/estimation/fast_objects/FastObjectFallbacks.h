@@ -22,6 +22,8 @@ namespace FastObjects
 	constexpr const char* kFallbackCameraId = "fast objects camera";
 	constexpr const char* kFallbackNoLookAheadId = "fast objects no look-ahead";
 	constexpr const char* kFallbackEvaluationCameraId = "fast objects evaluation camera";
+	constexpr const char* kFallbackNoiseId = "fast objects noise";
+	constexpr const char* kFallbackEvaluationNoiseId = "fast objects evaluation noise";
 
 	// The shared camera product said "unusable" for a pair: detection pauses (no private camera replaces it).
 	inline FallbackCatalog::Decision FallbackCamera(bool enabled, bool unusable)
@@ -47,6 +49,22 @@ namespace FastObjects
 			: FallbackCatalog::Released(kFallbackEvaluationCameraId);
 	}
 
+	// No shared grain / noise product (P10g) for this frame: detection pauses (no private noise estimate is used; U1, OD 11-28).
+	inline FallbackCatalog::Decision FallbackNoise(bool enabled, bool noSharedNoise)
+	{
+		return (enabled && noSharedNoise)
+			? FallbackCatalog::Engaged(kFallbackNoiseId, "no shared grain / noise product for this frame; fast-object detection paused (no private noise estimate is used)")
+			: FallbackCatalog::Released(kFallbackNoiseId);
+	}
+
+	// The EVALUATION-ONLY MAD noise floor is on (owner ruling 2026-11-28 ~11:00: same rule as the camera stand-in).
+	inline FallbackCatalog::Decision FallbackEvaluationNoise(bool enabled, bool standInOn)
+	{
+		return (enabled && standInOn)
+			? FallbackCatalog::Engaged(kFallbackEvaluationNoiseId, "evaluation-only noise stand-in on (private MAD floor; test aid, not production)")
+			: FallbackCatalog::Released(kFallbackEvaluationNoiseId);
+	}
+
 	// The one-time notice sentence of an id ("" when the id is not one of these).
 	inline const char* FallbackSentence(const std::string& id)
 	{
@@ -56,6 +74,10 @@ namespace FastObjects
 			return "Ball movement is only predicted (no frames ahead), so it is not used to move the ball; the ball is still protected from smearing";
 		if (id == kFallbackEvaluationCameraId)
 			return "A test-only camera estimate is in use for the ball tracker (evaluation, not for normal viewing)";
+		if (id == kFallbackNoiseId)
+			return "Ball protection is paused because the picture's noise level is not available for this frame";
+		if (id == kFallbackEvaluationNoiseId)
+			return "A test-only noise estimate is in use for the ball tracker (evaluation, not for normal viewing)";
 		return "";
 	}
 
@@ -70,6 +92,8 @@ namespace FastObjects
 		out.push_back(FallbackCamera(on, cameraUnusable && !set.diag.usedCameraFallback));
 		out.push_back(FallbackNoLookAhead(on, causal));
 		out.push_back(FallbackEvaluationCamera(on, cfg.evaluationCameraStandIn));
+		out.push_back(FallbackNoise(on, (set.abstainReason & AbstainReason::NoSharedNoise) != 0u));
+		out.push_back(FallbackEvaluationNoise(on, cfg.evaluationNoiseStandIn));
 		return out;
 	}
 }

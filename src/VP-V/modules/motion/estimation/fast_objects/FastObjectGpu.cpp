@@ -3209,6 +3209,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 					const double areaToHalfScale = (scale != 2.0) ? ((scale * 0.5) * (scale * 0.5)) : 1.0;
 					blob.areaHalfPx = static_cast<float>(static_cast<double>(area) * areaToHalfScale);
 					blob.radiusPx = static_cast<float>(rEst);
+					blob.samplePitchPx = static_cast<float>(scale);
 					blob.streakLenPx = static_cast<float>(lEst);
 					blob.streakAngleRad = static_cast<float>(0.5 * std::atan2(2.0 * mxy, diff));
 					// Scale integrated flux by (scale/2)^2 to match areaHalfPx (1:1 CPU parity, M5-AUD-L3).

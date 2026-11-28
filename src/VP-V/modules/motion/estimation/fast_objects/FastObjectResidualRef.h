@@ -117,6 +117,7 @@ namespace FastObjects
 		bool chromaUsed = false;
 		bool causalMode = false;
 		bool usedCameraFallback = false; // True when derived 2-DOF fast-pan translation fallback bridged missing P7 (Rule 4)
+		bool usedNoiseStandIn = false;   // True when the EVALUATION-ONLY MAD floor set the luma noise (no shared grain given)
 		float noiseSigmaEst = 0.0f; // Estimated baseline diff noise floor (sqrt(2*sigma_g^2 + 2*sigma_q^2))
 
 		void Clear()
@@ -132,6 +133,7 @@ namespace FastObjects
 			chromaUsed = false;
 			causalMode = false;
 			usedCameraFallback = false;
+			usedNoiseStandIn = false;
 			noiseSigmaEst = 0.0f;
 		}
 	};
