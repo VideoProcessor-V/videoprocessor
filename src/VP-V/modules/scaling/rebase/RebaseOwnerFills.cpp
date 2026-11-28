@@ -21,6 +21,8 @@ namespace VpRebase
 	{
 		namespace
 		{
+			namespace RE = RendererExtension;
+
 			constexpr uint32_t kFlagChangedH = 1u << 0;
 			constexpr uint32_t kFlagChangedV = 1u << 1;
 			constexpr uint32_t kFlagKernelChanged = 1u << 2;
@@ -48,12 +50,19 @@ namespace VpRebase
 				uint64_t stamp = 0;
 			};
 
+			struct AheadEntry
+			{
+				bool active = false;
+				uint64_t stamp = 0;
+			};
+
 			struct State
 			{
 				std::mutex mutex;
 				uint64_t nextStamp = 1;
 				std::map<const void*, DecisionEntry> decisions;
 				std::map<const void*, RunnerEntry> runners;
+				std::map<const void*, AheadEntry> aheadActive;
 			};
 
 			// Leaked singleton: survives static destruction order cleanly (same contract as CodingEvidence::Hub).
@@ -257,6 +266,34 @@ namespace VpRebase
 			st.runners.erase(host);
 		}
 
+		void SetEntranceAheadActive(const void* host, bool active)
+		{
+			if (!host)
+				return;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			if (!active)
+			{
+				st.aheadActive.erase(host);
+				return;
+			}
+			if (st.aheadActive.find(host) == st.aheadActive.end())
+				TrimOldestLocked(st.aheadActive);
+			AheadEntry& e = st.aheadActive[host];
+			e.active = true;
+			e.stamp = st.nextStamp++;
+		}
+
+		bool IsEntranceAheadActive(const void* host)
+		{
+			if (!host)
+				return false;
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			const auto it = st.aheadActive.find(host);
+			return it != st.aheadActive.end() && it->second.active;
+		}
+
 		void ClearHost(const void* host)
 		{
 			if (!host)
@@ -265,6 +302,7 @@ namespace VpRebase
 			std::lock_guard<std::mutex> lk(st.mutex);
 			st.decisions.erase(host);
 			st.runners.erase(host);
+			st.aheadActive.erase(host);
 		}
 
 		const void* OwnedEntranceOf(const VpSkeleton::AcquireResult& r)
@@ -272,7 +310,12 @@ namespace VpRebase
 			if (!r.Ok() || r.gpu.textureSet != P6ResultTag() || !r.gpu.keepAlive)
 				return nullptr;
 			const P6ViewHold* hold = static_cast<const P6ViewHold*>(r.gpu.keepAlive.get());
-			return hold ? hold->result.ownedEntrance : nullptr;
+			if (!hold)
+				return nullptr;
+			if (hold->result.liveRingGen
+				&& hold->result.liveRingGen->load(std::memory_order_acquire) != hold->result.ringGen)
+				return nullptr;
+			return hold->result.ownedEntrance;
 		}
 
 		bool EntranceResultOf(const VpSkeleton::AcquireResult& r, EntranceAheadRunResult& out)
@@ -281,6 +324,9 @@ namespace VpRebase
 				return false;
 			const P6ViewHold* hold = static_cast<const P6ViewHold*>(r.gpu.keepAlive.get());
 			if (!hold)
+				return false;
+			if (hold->result.liveRingGen
+				&& hold->result.liveRingGen->load(std::memory_order_acquire) != hold->result.ringGen)
 				return false;
 			out = hold->result;
 			return true;
@@ -294,6 +340,9 @@ namespace VpRebase
 			f.view = false;
 			f.historyFrames = 1;
 			f.jobClass = VpSkeleton::JobClass::Core;
+			f.aheadDepth = 1;
+			f.aheadBy = "entrance B-ahead";
+			f.aheadActive = &IsEntranceAheadActive;
 			f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool
 			{
 				if (!req.host)
@@ -342,6 +391,9 @@ namespace VpRebase
 			// Backed in-place by EntranceSegment's entranceRing (0 extra VRAM allocations, 0 duplicate compute).
 			f.view = true;
 			f.jobClass = VpSkeleton::JobClass::Fill;
+			f.aheadDepth = 1;
+			f.aheadBy = "entrance B-ahead";
+			f.aheadActive = &IsEntranceAheadActive;
 			f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) -> bool
 			{
 				if (!req.host)
@@ -388,16 +440,19 @@ namespace VpRebase
 					return false;
 				}
 
-				// Acquire kP3AnalysisField (GPU) when present; absence is handled visibly by the runner (stateless Role::B fallback).
-				const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, req.seq, VpSkeleton::AcquireForm::Gpu);
+				// H-01 / H-02: pass host, sequence, P13 textures, and P0 decision; defer optional kP3AnalysisField
+				// acquisition to stateful entrance stages AFTER FieldAhead succeeds (prevents latching Entry::Declined
+				// and false "Fallbacks engaged" entries on stateless rebase or before FieldAhead runs).
+				runReq.host = req.host;
 				runReq.seq = req.seq;
+				runReq.aSequence = req.seq > 0 ? req.seq - 1 : 0;
 				runReq.lumaTex = rLuma.gpu.resource;
 				runReq.chromaTex = rChroma.gpu.resource;
-				if (rP3.Ok() && rP3.gpu.resource)
+				runReq.acquireP3 = [&memo](uint64_t targetSeq) -> void*
 				{
-					runReq.haveP3 = true;
-					runReq.p3FieldTex = rP3.gpu.resource;
-				}
+					const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::AcquireForm::Gpu);
+					return (rP3.Ok() && rP3.gpu.resource) ? rP3.gpu.resource : nullptr;
+				};
 
 				VPV_COMPUTE_ONCE_AT("P6", req.seq, 0);
 				EntranceAheadRunResult runRes;

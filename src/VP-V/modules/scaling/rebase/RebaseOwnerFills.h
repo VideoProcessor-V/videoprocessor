@@ -11,9 +11,11 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/scaling/rebase/RebaseDecision.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -21,7 +23,7 @@ namespace Vpv
 {
 	namespace Skeleton
 	{
-		class IExternalDemand;
+		struct IExternalDemand;
 	}
 }
 
@@ -54,13 +56,14 @@ namespace VpRebase
 		// Opaque request/result passed from kP6EntranceAhead's owner fill into the host's EntranceSegment runner.
 		struct EntranceAheadRunRequest
 		{
+			const void* host = nullptr;  // renderer host pointer (for SourcePlanes::Find reconstruction on standalone Acquire)
 			uint64_t seq = 0;            // B's source frame sequence (nextSequence)
-			uint64_t aSequence = 0;      // current A sequence (0 if pure ahead)
+			uint64_t aSequence = 0;      // current A sequence (defaults to seq - 1 on standalone Acquire)
 			void* lumaTex = nullptr;     // opaque pl_tex from Acquire(kP13SourceRing, seq, Gpu, plane 1)
 			void* chromaTex = nullptr;   // opaque pl_tex from Acquire(kP13SourceRing, seq, Gpu, plane 2)
 			Decision decision;           // from Acquire(kP0RebaseDecision, seq, Cpu)
-			bool haveP3 = false;         // true when Acquire(kP3AnalysisField, seq, Gpu) succeeded
-			void* p3FieldTex = nullptr;  // opaque pl_tex from P3 when available
+			// H-02: deferred optional P3 acquisition invoked ONLY by stateful entrance stages AFTER FieldAhead succeeds.
+			std::function<void*(uint64_t)> acquireP3;
 		};
 
 		struct EntranceAheadRunResult
@@ -71,6 +74,8 @@ namespace VpRebase
 			uint32_t width = 0;
 			uint32_t height = 0;
 			bool identity = false;
+			uint64_t ringGen = 0;                // M-02: Segment entranceRing generation at fill time
+			std::shared_ptr<const std::atomic<uint64_t>> liveRingGen;  // M-02: live generation counter for stale-view detection
 			std::string declineReason;
 		};
 
@@ -89,6 +94,8 @@ namespace VpRebase
 
 		void SetEntranceRunner(const void* host, EntranceAheadRunner runner);
 		void ClearEntranceRunner(const void* host);
+		void SetEntranceAheadActive(const void* host, bool active);
+		bool IsEntranceAheadActive(const void* host);
 		void ClearHost(const void* host);
 
 		// Extract the EntranceSegment::OwnedEntrance* or full EntranceAheadRunResult from a kP6EntranceAhead AcquireResult.

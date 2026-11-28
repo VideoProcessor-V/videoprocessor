@@ -12,7 +12,9 @@
 #include <libplacebo/renderer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -48,6 +50,7 @@ namespace EntranceSegment
 	// P-10 / W6-3d: zero-copy B-plane bridge into kP13SourceRing (0 extra VRAM) and P0 decision publication (out-of-line in EntranceSegment.cpp).
 	void OfferBPlanes(const void* host, uint64_t seq, int64_t generation, const pl_frame& rawB);
 	void PublishP0Decision(const void* host, const VpRebase::Decision& d, double fadeUsH = 0.0, double fadeUsV = 0.0, double periodUs = 0.0);
+	void PublishSteadyP0Decision(const void* host, uint64_t seq, double factorX, double factorY, int kernel);
 	void ClearP0Decision(const void* host);
 	// B3's stateful-history chain (audit HIGH 1), pure so it is pinned on the CPU (EntranceSegmentTests).
 	// Note: a stateful main run for an EARLIER source frame than one already run is a break (A after B was
@@ -267,6 +270,10 @@ namespace EntranceSegment
 
 		// ---- B3 (the motion consumers, still in the host, read the ring) ----
 		bool Once() const { return *b.entranceOnceSetting && !b.slots->OriginalPathway(); }
+		// H-01 / B-04: eagerly register kP6EntranceAhead runner and sync ahead-demand activation for `host`.
+		void BindHost(const void* host);
+		unsigned long long P6WarmupBypasses() const { return entranceP6WarmupBypasses; }
+		uint64_t RingGeneration() const { return entranceRingGen ? entranceRingGen->load(std::memory_order_acquire) : 0u; }
 		const OwnedEntrance* ProcessedA(const pl_frame& rawA, uint64_t sequence, uint64_t nextSequence, const pl_frame* image);
 		const OwnedEntrance* ProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence);
 		void SetCurrentA(uint64_t sequence) { entranceOnceCurrentA = sequence; }
@@ -294,12 +301,15 @@ namespace EntranceSegment
 		bool StatelessNow() const;
 		uint64_t EpochFor(const pl_frame& source, bool withGeneration = true) const;
 		uint64_t RingKey(const pl_frame& raw) const;
+		uint64_t RingKeyFor(const pl_frame& raw, double fx, double fy) const;
 		void NoteStatefulRun(uint64_t sequence);
 		bool CopyEntrance(const pl_frame& in, OwnedEntrance& out);
 		bool StoreOwned(uint64_t sequence, uint64_t key, Role role, const pl_frame& raw, const pl_frame& result);
 		void ReleaseRing(pl_gpu gpu);
-		const OwnedEntrance* ComputeProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence);
-		const OwnedEntrance* ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key);
+		const OwnedEntrance* ComputeProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence,
+			const VpRebase::Decision* p0Decision = nullptr, const std::function<void*(uint64_t)>* acquireP3 = nullptr);
+		const OwnedEntrance* ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key,
+			double fx, double fy, const std::function<void*(uint64_t)>* acquireP3 = nullptr);
 		void Rebase(StageRun& run, pl_frame& frame);
 		void Deband(StageRun& run, pl_frame& frame);
 		void Detail(StageRun& run, pl_frame& frame);
@@ -337,5 +347,7 @@ namespace EntranceSegment
 		const void* p6RunnerHost = nullptr;
 		const pl_frame* p6ActiveRawB = nullptr;
 		uint64_t p6ActiveASeq = 0;
+		std::shared_ptr<std::atomic<uint64_t>> entranceRingGen;
+		unsigned long long entranceP6WarmupBypasses = 0;
 	};
 }

@@ -59,7 +59,14 @@ namespace Vpv
 			int planes = 0;
 			std::array<pl_tex, 4> tex{ { nullptr, nullptr, nullptr, nullptr } };
 			std::array<int, 4> components{ { 0, 0, 0, 0 } };
+			std::array<std::array<int, 4>, 4> componentMapping{ {
+				{ { 0, -1, -1, -1 } },
+				{ { 1, 2, -1, -1 } },
+				{ { -1, -1, -1, -1 } },
+				{ { -1, -1, -1, -1 } }
+			} };
 			pl_color_repr repr{};
+			pl_color_space color{};
 			pl_rect2df crop{ 0.0f, 0.0f, 0.0f, 0.0f };   // active picture rect in luma-plane pixels (empty = full plane)
 			int sourceBits = 0;       // G8: canonical source bit depth (repr.bits / SourceUnpack::SourceBits; never output link bits)
 			bool rgb = false;         // repr.sys == RGB: no luma plane
@@ -204,8 +211,11 @@ namespace Vpv
 				{
 					s.tex[size_t(i)] = image.planes[i].texture;
 					s.components[size_t(i)] = image.planes[i].components;
+					for (int c = 0; c < 4; ++c)
+						s.componentMapping[size_t(i)][size_t(c)] = image.planes[i].component_mapping[c];
 				}
 				s.repr = image.repr;
+				s.color = image.color;
 				s.crop = image.crop;
 				s.sourceBits = image.repr.bits.color_depth > 0 ? image.repr.bits.color_depth : image.repr.bits.sample_depth;
 				s.rgb = image.repr.sys == PL_COLOR_SYSTEM_RGB;

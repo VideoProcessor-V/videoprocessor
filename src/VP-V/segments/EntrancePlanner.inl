@@ -34,7 +34,7 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 		renderParams.output_fbo_float32 = false;   // CC W4 MUST-6 / SHOULD-W4-2: before this frame's subtitle / NLS preparation copies renderParams
 #endif
 		sourceAutoActive.store(false, std::memory_order_release);
-		if (sourceRebase.Kernel() != -1) sourceRebase.SetKernel(-1);
+		if (sourceRebase.Kernel() != -1) sourceRebase.SetKernel(-1); EntranceSegment::ClearP0Decision(this);
 		return;
 	}
 	frameQuiet.Arm(d3d11 ? d3d11->gpu : nullptr);
@@ -208,10 +208,10 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 			rebaseFromFactor = blend.fromY;
 			rebaseFromFactorX = blend.fromX;
 		}
-		rebaseP0Status.Publish(p0); EntranceSegment::PublishP0Decision(this, p0, fadeUs, fadeUs, p0RateHz > 0.0 ? 1.0e6 / p0RateHz : 0.0);
+		rebaseP0Status.Publish(p0); EntranceSegment::PublishP0Decision(this, p0, fadeUs, fadeUs, p0RateHz > 0.0 ? 1.0e6 / p0RateHz : 0.0); entrance.BindHost(this);
 	}
 	else
-		{ rebaseP0Status.Clear(); EntranceSegment::ClearP0Decision(this); }
+		{ rebaseP0Status.Clear(); EntranceSegment::PublishSteadyP0Decision(this, sourceSequence, rebaseFactorX, rebaseFactor, sourceRebase.Kernel()); entrance.BindHost(this); }
 	// MotionValidity step 1 (RebaseChange): the motion field belongs to the native
 	// frame and survives a factor change, but VP deband's hold weights are
 	// plane-sized: they start over (no motion invalidation, so this frame's

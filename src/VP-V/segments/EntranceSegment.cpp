@@ -43,8 +43,11 @@ namespace EntranceSegment
 		{
 			setB.tex[size_t(i)] = rawB.planes[i].texture;
 			setB.components[size_t(i)] = rawB.planes[i].components;
+			for (int c = 0; c < 4; ++c)
+				setB.componentMapping[size_t(i)][size_t(c)] = rawB.planes[i].component_mapping[c];
 		}
 		setB.repr = rawB.repr;
+		setB.color = rawB.color;
 		setB.crop = rawB.crop;
 		setB.sourceBits = rawB.repr.bits.color_depth > 0 ? rawB.repr.bits.color_depth : rawB.repr.bits.sample_depth;
 		setB.rgb = rawB.repr.sys == PL_COLOR_SYSTEM_RGB;
@@ -58,9 +61,22 @@ namespace EntranceSegment
 		VpRebase::OwnerFills::PublishDecision(host, d, fadeUsH, fadeUsV, periodUs);
 	}
 
+	void PublishSteadyP0Decision(const void* host, uint64_t seq, double factorX, double factorY, int kernel)
+	{
+		VpRebase::Decision d{};
+		d.seq = seq;
+		d.axis[VpRebase::kH].factor = d.axis[VpRebase::kH].from = factorX;
+		d.axis[VpRebase::kH].weight = 1.0;
+		d.axis[VpRebase::kV].factor = d.axis[VpRebase::kV].from = factorY;
+		d.axis[VpRebase::kV].weight = 1.0;
+		d.kernel = kernel;
+		VpRebase::OwnerFills::PublishDecision(host, d);
+	}
+
 	void ClearP0Decision(const void* host)
 	{
 		VpRebase::OwnerFills::ClearDecision(host);
+		VpRebase::OwnerFills::SetEntranceAheadActive(host, false);
 	}
 
 	pl_frame OwnedFrame(const OwnedEntrance& e, const pl_frame& raw)
@@ -117,13 +133,17 @@ namespace EntranceSegment
 	};
 
 	Segment::Segment(Host& host, const Bindings& bindings)
-		: host(host), b(bindings), route4k(new Route4kState()) {}
+		: host(host), b(bindings), route4k(new Route4kState()),
+		  entranceRingGen(std::make_shared<std::atomic<uint64_t>>(1u)) {}
 
 	Segment::~Segment()
 	{
+		if (entranceRingGen)
+			entranceRingGen->fetch_add(1u, std::memory_order_acq_rel);
 		if (p6RunnerHost != nullptr)
 		{
 			VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
+			VpRebase::OwnerFills::SetEntranceAheadActive(p6RunnerHost, false);
 			p6RunnerHost = nullptr;
 		}
 	}
@@ -549,6 +569,8 @@ namespace EntranceSegment
 
 	void Segment::Invalidate()
 	{
+		if (entranceRingGen)
+			entranceRingGen->fetch_add(1u, std::memory_order_acq_rel);
 		entranceCache.Invalidate();
 		entranceRing.Invalidate();
 		if (route4k)
@@ -563,6 +585,7 @@ namespace EntranceSegment
 		if (p6RunnerHost != nullptr)
 		{
 			VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
+			VpRebase::OwnerFills::SetEntranceAheadActive(p6RunnerHost, false);
 			p6RunnerHost = nullptr;
 		}
 		entranceCache.Invalidate();         // the cached entrance result pointed at those textures
@@ -586,6 +609,8 @@ namespace EntranceSegment
 
 	void Segment::OnceSwitchedOff()
 	{
+		if (p6RunnerHost != nullptr)
+			VpRebase::OwnerFills::SetEntranceAheadActive(p6RunnerHost, false);
 		entranceOnceNote.clear();
 		host.ReleaseFallback("entrance once");
 		host.ReleaseFallback("entrance once fill");
@@ -620,6 +645,11 @@ namespace EntranceSegment
 	// apply invalidates the ring (Invalidate).
 	uint64_t Segment::RingKey(const pl_frame& raw) const
 	{
+		return RingKeyFor(raw, rebaseFactorX(), rebaseFactor());
+	}
+
+	uint64_t Segment::RingKeyFor(const pl_frame& raw, double fx, double fy) const
+	{
 		EntranceEpoch::Key key;
 		key.Add(0x5354415445ull);
 		// The planes' layout, the codes' meaning and the crop (what the stages read); the per-frame
@@ -641,7 +671,7 @@ namespace EntranceSegment
 		// start-up crop hold releasing must re-process a repeated frame (2026-10-24, still-frame
 		// identity with B3 on vs off). Only the per-frame HDR metadata stays out.
 		key.Add(raw.crop.x0).Add(raw.crop.y0).Add(raw.crop.x1).Add(raw.crop.y1);
-		key.Add(rebaseFactor()).Add(rebaseFactorX());
+		key.Add(fy).Add(fx);
 		for (Id id : slots().ActiveEntrance())
 			key.Add(static_cast<int>(id));
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
@@ -820,6 +850,8 @@ namespace EntranceSegment
 
 	void Segment::ReleaseRing(pl_gpu gpu)
 	{
+		if (entranceRingGen)
+			entranceRingGen->fetch_add(1u, std::memory_order_acq_rel);
 		entranceRing.ForEachPayload([&](OwnedEntrance& e)
 			{
 				for (pl_tex& t : e.tex)
@@ -854,6 +886,97 @@ namespace EntranceSegment
 		return entranceRing.Find(sequence, key, Role::A);
 	}
 
+	void Segment::BindHost(const void* hostPtr)
+	{
+		if (hostPtr == nullptr)
+			return;
+		if (b.slots && b.slots->OriginalPathway())
+		{
+			VpRebase::OwnerFills::SetEntranceAheadActive(hostPtr, false);
+			return;
+		}
+		VpRebase::OwnerFills::SetEntranceAheadActive(hostPtr, Once());
+		if (p6RunnerHost == hostPtr)
+			return;
+		if (p6RunnerHost != nullptr)
+		{
+			VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
+			VpRebase::OwnerFills::SetEntranceAheadActive(p6RunnerHost, false);
+		}
+		p6RunnerHost = hostPtr;
+		VpRebase::OwnerFills::SetEntranceRunner(hostPtr,
+			[this](const VpRebase::OwnerFills::EntranceAheadRunRequest& req, VpRebase::OwnerFills::EntranceAheadRunResult& out) -> bool
+			{
+				pl_frame frameB{};
+				if (p6ActiveRawB != nullptr)
+				{
+					frameB = *p6ActiveRawB;
+					// H-01: genuinely bind the skeleton-acquired P13 textures into frameB.
+					if (req.lumaTex != nullptr && frameB.num_planes > 0)
+						frameB.planes[0].texture = static_cast<pl_tex>(req.lumaTex);
+					if (req.chromaTex != nullptr && frameB.num_planes > 1)
+						frameB.planes[1].texture = static_cast<pl_tex>(req.chromaTex);
+				}
+				else
+				{
+					// H-01: standalone Acquire(kP6EntranceAhead) reconstructs the full pl_frame from
+					// SourcePlanes::Find so RingKey(frameB, fx, fy) == RingKey(rawB, fx, fy) identically
+					// (0 duplicate GPU compute when ProcessedB runs afterwards).
+					const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> setB =
+						Vpv::Capture::SourcePlanes::Find(req.host, req.seq);
+					frameB.num_planes = (setB && setB->planes >= 2) ? (setB->planes < 4 ? setB->planes : 4) : 2;
+					frameB.planes[0].texture = static_cast<pl_tex>(req.lumaTex);
+					frameB.planes[0].components = (setB && setB->components[0] > 0) ? setB->components[0] : 1;
+					frameB.planes[1].texture = static_cast<pl_tex>(req.chromaTex);
+					frameB.planes[1].components = (setB && setB->components[1] > 0) ? setB->components[1] : 2;
+					if (setB)
+					{
+						for (int p = 0; p < frameB.num_planes; ++p)
+						{
+							if (p >= 2)
+							{
+								frameB.planes[p].texture = setB->tex[size_t(p)];
+								frameB.planes[p].components = setB->components[size_t(p)];
+							}
+							for (int c = 0; c < 4; ++c)
+								frameB.planes[p].component_mapping[c] = setB->componentMapping[size_t(p)][size_t(c)];
+						}
+						frameB.repr = setB->repr;
+						frameB.color = setB->color;
+						frameB.crop = setB->crop;
+					}
+					else
+					{
+						frameB.planes[0].component_mapping[0] = 0;
+						frameB.planes[0].component_mapping[1] = PL_CHANNEL_NONE;
+						frameB.planes[0].component_mapping[2] = PL_CHANNEL_NONE;
+						frameB.planes[0].component_mapping[3] = PL_CHANNEL_NONE;
+						frameB.planes[1].component_mapping[0] = 1;
+						frameB.planes[1].component_mapping[1] = 2;
+						frameB.planes[1].component_mapping[2] = PL_CHANNEL_NONE;
+						frameB.planes[1].component_mapping[3] = PL_CHANNEL_NONE;
+					}
+				}
+				const uint64_t aSeq = p6ActiveASeq != 0 ? p6ActiveASeq : req.aSequence;
+				const OwnedEntrance* owned = ComputeProcessedB(frameB, req.seq, aSeq, &req.decision, &req.acquireP3);
+				if (!owned)
+				{
+					out.declineReason = "p6: entrance stage compute failed";
+					return false;
+				}
+				const pl_frame drawn = OwnedFrame(*owned, frameB);
+				out.ownedEntrance = owned;
+				out.outLumaTex = const_cast<void*>(static_cast<const void*>(drawn.planes[0].texture));
+				out.outChromaTex = const_cast<void*>(static_cast<const void*>(drawn.planes[1].texture));
+				out.width = drawn.planes[0].texture ? uint32_t(drawn.planes[0].texture->params.w) : 0u;
+				out.height = drawn.planes[0].texture ? uint32_t(drawn.planes[0].texture->params.h) : 0u;
+				out.identity = owned->identity;
+				out.ringGen = entranceRingGen ? entranceRingGen->load(std::memory_order_acquire) : 0u;
+				out.liveRingGen = entranceRingGen;
+				return out.outLumaTex != nullptr;
+			});
+	}
+
 	// The processed B (the next source frame) ahead of its own draw: routed through Acquire(kP6EntranceAhead)
 	// backed in-place by entranceRing (0 extra VRAM, 0 duplicate compute; P-10 / W6-3d).
 	const OwnedEntrance* Segment::ProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence)
@@ -875,58 +998,20 @@ namespace EntranceSegment
 			? Vpv::Skeleton::MemoForHost(cf.host, nextSequence).memo.get() : nullptr;
 		if (memo != nullptr)
 		{
+			BindHost(cf.host);
 			// Bridge B's luma + chroma planes into kP13SourceRing (0 extra VRAM) if not already offered by EntranceHostMembers.inl.
 			if (!Vpv::Capture::SourcePlanes::Find(cf.host, nextSequence) && rawB.planes[0].texture != nullptr)
 				OfferBPlanes(cf.host, nextSequence, 0, rawB);
-			// Ensure kP0RebaseDecision is published for this host even when resync_event is off so Acquire(kP0RebaseDecision) succeeds.
-			if (!VpRebase::OwnerFills::HasDecision(cf.host))
+			// B-04: during the 1.0 s LowestLeadSample startup warm-up, the sealed queue window may not yet admit
+			// nextSequence > lastSeal_. Probe admission read-only before Acquire so we never poison lastCause_ with
+			// false NotQueued / NotPlannedAhead "Fallbacks engaged" entries, and record any warm-up bypass visibly.
+			if (!memo->WouldAdmitAhead(VpSkeleton::kP6EntranceAhead, nextSequence)
+				|| !memo->WouldAdmitAhead(VpSkeleton::kP0RebaseDecision, nextSequence))
 			{
-				VpRebase::Decision cur{};
-				cur.seq = aSequence != 0 ? aSequence : nextSequence;
-				cur.axis[VpRebase::kH].factor = cur.axis[VpRebase::kH].from = rebaseFactorX();
-				cur.axis[VpRebase::kV].factor = cur.axis[VpRebase::kV].from = rebaseFactor();
-				cur.kernel = b.sourceRebase ? b.sourceRebase->Kernel() : -1;
-				VpRebase::OwnerFills::PublishDecision(cf.host, cur);
-			}
-			// Also confirm P0 through the skeleton memo (ConsumerRow 12 rule-b read verification).
-			VpRebase::Decision p0Check;
-			const VpSkeleton::AcquireResult rP0 = memo->Acquire(VpSkeleton::kP0RebaseDecision, nextSequence, VpSkeleton::AcquireForm::Cpu);
-			(void)VpRebase::OwnerFills::DecisionOf(rP0, p0Check);
-
-			if (p6RunnerHost != cf.host)
-			{
-				if (p6RunnerHost != nullptr)
-					VpRebase::OwnerFills::ClearEntranceRunner(p6RunnerHost);
-				p6RunnerHost = cf.host;
-				VpRebase::OwnerFills::SetEntranceRunner(cf.host,
-					[this](const VpRebase::OwnerFills::EntranceAheadRunRequest& req, VpRebase::OwnerFills::EntranceAheadRunResult& out) -> bool
-					{
-						pl_frame frameB{};
-						if (p6ActiveRawB != nullptr)
-							frameB = *p6ActiveRawB;
-						else
-						{
-							frameB.num_planes = 2;
-							frameB.planes[0].texture = static_cast<pl_tex>(req.lumaTex);
-							frameB.planes[0].components = 1;
-							frameB.planes[1].texture = static_cast<pl_tex>(req.chromaTex);
-							frameB.planes[1].components = 2;
-						}
-						const OwnedEntrance* owned = ComputeProcessedB(frameB, req.seq, p6ActiveASeq != 0 ? p6ActiveASeq : req.aSequence);
-						if (!owned)
-						{
-							out.declineReason = "p6: entrance stage compute failed";
-							return false;
-						}
-						const pl_frame drawn = OwnedFrame(*owned, frameB);
-						out.ownedEntrance = owned;
-						out.outLumaTex = const_cast<void*>(static_cast<const void*>(drawn.planes[0].texture));
-						out.outChromaTex = const_cast<void*>(static_cast<const void*>(drawn.planes[1].texture));
-						out.width = drawn.planes[0].texture ? uint32_t(drawn.planes[0].texture->params.w) : 0u;
-						out.height = drawn.planes[0].texture ? uint32_t(drawn.planes[0].texture->params.h) : 0u;
-						out.identity = owned->identity;
-						return out.outLumaTex != nullptr;
-					});
+				if (++entranceP6WarmupBypasses == 1)
+					DebugLog::Log("Entrance once (P6): queue window warm-up not yet admitting ahead frame %llu; computing in-place until lead settles",
+						static_cast<unsigned long long>(nextSequence));
+				return ComputeProcessedB(rawB, nextSequence, aSequence);
 			}
 
 			struct ActiveRawBScope
@@ -951,8 +1036,11 @@ namespace EntranceSegment
 			const VpSkeleton::AcquireResult rP6 = memo->Acquire(VpSkeleton::kP6EntranceAhead, nextSequence, VpSkeleton::AcquireForm::Gpu);
 			if (rP6.Ok())
 			{
+				// M-02: OwnedEntranceOf verifies liveRingGen == ringGen; null means Invalidate()/ReleaseRing() ran
+				// mid-frame after P6 was memoized, so recompute safely rather than dereferencing a stale entry.
 				if (const OwnedEntrance* owned = static_cast<const OwnedEntrance*>(VpRebase::OwnerFills::OwnedEntranceOf(rP6)))
 					return owned;
+				return ComputeProcessedB(rawB, nextSequence, aSequence);
 			}
 			// Standalone / un-windowed path: fall back directly to ComputeProcessedB only when the memo has no P6 fill or has not planned N+1 ahead.
 			if (rP6.cause != VpSkeleton::AcquireCause::NoOwnerFill
@@ -963,9 +1051,12 @@ namespace EntranceSegment
 		return ComputeProcessedB(rawB, nextSequence, aSequence);
 	}
 
-	const OwnedEntrance* Segment::ComputeProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence)
+	const OwnedEntrance* Segment::ComputeProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence,
+		const VpRebase::Decision* p0Decision, const std::function<void*(uint64_t)>* acquireP3)
 	{
-		const uint64_t key = RingKey(rawB);
+		const double fx = p0Decision ? p0Decision->axis[VpRebase::kH].factor : rebaseFactorX();
+		const double fy = p0Decision ? p0Decision->axis[VpRebase::kV].factor : rebaseFactor();
+		const uint64_t key = RingKeyFor(rawB, fx, fy);
 		if (const OwnedEntrance* hit = entranceRing.Find(nextSequence, key, Role::A))
 		{
 			++entranceOnceReused;
@@ -981,7 +1072,7 @@ namespace EntranceSegment
 			std::string why;
 			if (host.FieldAhead(aSequence, nextSequence, why))
 			{
-				const OwnedEntrance* bA = ProcessBAsA(rawB, nextSequence, key);
+				const OwnedEntrance* bA = ProcessBAsA(rawB, nextSequence, key, fx, fy, acquireP3);
 				if (bA)
 					entranceOnceBAsAFor = aSequence;
 				return bA;
@@ -998,8 +1089,8 @@ namespace EntranceSegment
 			}
 		StageRun run;
 		run.path = Path::Extra;
-		run.factorX = rebaseFactorX();
-		run.factorY = rebaseFactor();
+		run.factorX = fx;
+		run.factorY = fy;
 		run.sequence = aSequence;   // the detail stages apply A's decision (a repeat, never advancing)
 		pl_frame frame = rawB;
 		RunStages(run, frame);      // moves entranceGeneration: the plain cache is not reused after it
@@ -1013,7 +1104,8 @@ namespace EntranceSegment
 	// B through the main (stateful) path as its own A: B's field and sequence in the stages'
 	// parameters (the readings stay A's: a one-frame lag of the bitrate/level readings), the hold
 	// and the history advanced on B once. Kept as B's A in the ring.
-	const OwnedEntrance* Segment::ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key)
+	const OwnedEntrance* Segment::ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key,
+		double fx, double fy, const std::function<void*(uint64_t)>* acquireP3)
 	{
 		VpDebander::Params& vpDebandParams = *b.vpDebandParams;
 		DetailPulse::Params& detailPulseParams = *b.detailPulseParams;
@@ -1021,7 +1113,13 @@ namespace EntranceSegment
 		const VpDebander::Params savedDeband = vpDebandParams;
 		const DetailPulse::Params savedPulse = detailPulseParams;
 		const TextureRestore::Params savedRestore = textureRestoreParams;
-		const Host::Field bField = host.FieldOf(bSequence);
+		Host::Field bField = host.FieldOf(bSequence);
+		// H-02: acquire optional kP3AnalysisField ONLY here (stateful entrance, after FieldAhead succeeded).
+		if (acquireP3 && *acquireP3)
+		{
+			if (pl_tex p3Tex = static_cast<pl_tex>((*acquireP3)(bSequence)))
+				bField.field = p3Tex;
+		}
 		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
 		VpSkeleton::SkeletonMemo* bMemo = cf.Valid() ? Vpv::Skeleton::MemoForHost(cf.host, bSequence).memo.get() : nullptr;
 		vpDebandParams.field = bField.field;
@@ -1036,8 +1134,8 @@ namespace EntranceSegment
 		textureRestoreParams.memo = bMemo;
 		StageRun run;
 		run.path = Path::Main;
-		run.factorX = rebaseFactorX();
-		run.factorY = rebaseFactor();
+		run.factorX = fx;
+		run.factorY = fy;
 		run.sequence = bSequence;
 		run.source = &rawB;
 		run.nextSequence = 0;   // the detail look-ahead (optional) is not taken ahead
