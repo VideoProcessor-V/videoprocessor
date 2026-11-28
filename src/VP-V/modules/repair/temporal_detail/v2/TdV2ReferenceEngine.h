@@ -1650,19 +1650,12 @@ namespace TdV2
 
 			// Pass 3C: Compose single-resample camera homography H_{cur->key} = H_{prev->key} * H_{cur->prev}
 			// strictly on unique non-repeat frames (never double-composed on 3:2 pulldown repeats!).
-			if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking &&
-			    hasAnchor_ && !in.isPulldownRepeat && in.stepCameraHomography.valid)
+			// TD-ANCHOR-H: a frame without a P7 step breaks the chain (invalid until the next re-anchor, never stale).
+			if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && hasAnchor_ && !in.isPulldownRepeat)
 			{
-				if (!anchorHomography_.valid)
-					anchorHomography_ = in.stepCameraHomography;
-				else
-					anchorHomography_ = Homography3x3::Compose(anchorHomography_, in.stepCameraHomography);
-				if (!anchorHomography_.valid || anchorHomography_.HasDegenerateProjection(active.x0, active.y0, active.x1, active.y1))
-				{
-					anchorHomography_ = Homography3x3{};
-					if (standIns != nullptr)
-						standIns->Engage(StandInKind::NonFiniteClosure, "TdV2ReferenceEngine composed anchorHomography degenerate/non-finite");
-				}
+				if (!AdvanceAnchorHomography(anchorHomography_, in.stepCameraHomography, anchorAgeFrames_,
+				                             active.x0, active.y0, active.x1, active.y1) && standIns != nullptr)
+					standIns->Engage(StandInKind::NonFiniteClosure, "TdV2ReferenceEngine composed anchorHomography degenerate/non-finite");
 			}
 
 			// Pass 3A adaptive-K & budget-protection controller (4K60 auto K=1, Role-Adaptive K=0/1/2, Coverage-Adaptive K=2->1).
@@ -1831,7 +1824,7 @@ namespace TdV2
 					anchorClean_ = curClean;
 					hasAnchor_ = true;
 					anchorAgeFrames_ = 1;
-					anchorHomography_ = Homography3x3::Identity(true);
+					anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography); // TD-ANCHOR-H
 					const double dS = DepthScale(cfg_.sourceBits);
 					const double bqVar = (dS * dS) / 12.0;
 					anchorPrecisionCells_.assign(numCells, (bqVar > kEngineNumFloor) ? (1.0 / bqVar) : 1.0);
@@ -4731,7 +4724,7 @@ namespace TdV2
 					}
 					hasAnchor_ = true;
 					anchorAgeFrames_ = 1;
-					anchorHomography_ = Homography3x3::Identity(true);
+					anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography); // TD-ANCHOR-H
 					anchorBarredCells_ = std::move(nextSpanBarredCells);
 					anchorReseedCells_.assign(numCells, 0u);
 				}

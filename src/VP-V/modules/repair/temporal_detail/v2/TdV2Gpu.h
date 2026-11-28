@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Temporal Detail v2 â€” Stage TD-S5 + TD-S5-OPT (2026-11-23_TD-consolidated-plan.md s3.2 TD-S5):
+// Temporal Detail v2 Ã¢â‚¬â€ Stage TD-S5 + TD-S5-OPT (2026-11-23_TD-consolidated-plan.md s3.2 TD-S5):
 // Optimized libplacebo Compute Dispatch Wrapper & WARP-Testable GPU Engine:
 //   - Mirrors TdV2ReferenceEngine (TD-S3), TdV2BlendMath (TD-S1), and TdV2Chroma apply (TD-S4)
 //     across 4 optimized compute stages ("td_v2_p1_*", "td_v2_p2a_*", "td_v2_p2b_*", "td_v2_p3_*", "td_v2_p4_*")
@@ -10,7 +10,7 @@
 //       1. LDS-tiled single-loop separable blurs (kPass1BandH / kPass1BandV, FP32)
 //       2. 2-stage coalesced LDS cell reduction + fused Focus Guard (kPass2CellStats -> kPass2MergeAndSolve, Chan-Pebay merge, FP32)
 //       3. Compact Preset::RealTime band storage (SC-05 trade-off: half-res 2x2 area-reduced FP32 RG32F (L,D3) via U2 HalfSigma
-//          + full-res FP32 RG32F (M,H); ALL band storage & moment inputs stay strictly FP32 per plan L60 â€” never FP16!
+//          + full-res FP32 RG32F (M,H); ALL band storage & moment inputs stay strictly FP32 per plan L60 Ã¢â‚¬â€ never FP16!
 //          Preset::Reference retains full-res RGBA32F parity <= 1e-3 10-bit codes)
 //       4. Single-dispatch fused Pass 4 (kPass4FusedApplyGuard: 5 dispatches -> 1, eliminates ownGrain/candOut/guardFine scratch;
 //          Mode::Shadow skips out_y imageStore completely)
@@ -22,9 +22,9 @@
 //   - Shared ScratchArena (kArenaScope = 0x0402, kArenaOwner = "temporal_detail_v2", Tier::T1):
 //     acquires ALL per-frame intermediate GPU scratch textures via RAII ArenaScopeGuard.
 //     Any arena shortage fails visibly (scratchShort = true, StandInKind::GpuScratchShortage,
-//     carry reset, succeeded = false â€” ZERO silent fallback to private textures!).
+//     carry reset, succeeded = false Ã¢â‚¬â€ ZERO silent fallback to private textures!).
 //   - VRAM governor declaration via MakeVramUser() under VpSkeleton::kUserTemporalDetail.
-//   - Persistent GPU carryCleanTex_ (strictly grain-free â€” NEVER receives Layer-4 add-back),
+//   - Persistent GPU carryCleanTex_ (strictly grain-free Ã¢â‚¬â€ NEVER receives Layer-4 add-back),
 //     reset cleanly on cut / span-invalid / resolution change / scratch shortage / Release(gpu).
 //
 // Header-only, C++14/17, no Windows headers.
@@ -839,7 +839,7 @@ namespace Gpu
 			return ArenaRequests(gpu, w, h, cfg.cellPx, cfg.preset, ShouldUseNorm16Bands(cfg));
 		}
 
-		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth â€” zero drift!).
+		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth Ã¢â‚¬â€ zero drift!).
 		static uint64_t EstimatedScratchVramBytes(
 			int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
 			bool useNorm16Bands = false)
@@ -905,7 +905,7 @@ namespace Gpu
 		// Persistent TD-owned VRAM bytes at w x h (persistent carryCleanTex_ + all 8 persistent cell-grid IO/output
 		// textures + Reference CPU staging/readback or RealTime fallback internal outputs + optional cached chroma).
 		// Strictly excludes ArenaRequests scratch textures (budgeted separately under kUserScratchArena /
-		// kUserScratchArenaExtra â€” zero double-counting!).
+		// kUserScratchArenaExtra Ã¢â‚¬â€ zero double-counting!).
 		// Note (LOW-1): Preset::RealTime targets zero-copy ProcessFrameGpu; callers invoking CPU-staging ProcessFrame
 		// under Preset::RealTime pass includeCpuStagingInputs = true to budget engine-owned in*Tex_ staging planes too.
 		static uint64_t EstimatedPersistentVramBytes(
@@ -1662,19 +1662,12 @@ namespace Gpu
 
 			// Pass 3C: Compose single-resample camera homography H_{cur->key} on unique non-repeat frames.
 			const ActiveRect effActCovGpu = in.activeRect.Empty() ? ActiveRect::Full(w, h) : in.activeRect.ClampedTo(w, h);
-			if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking &&
-			    hasAnchor_ && !in.isPulldownRepeat && in.stepCameraHomography.valid)
+			// TD-ANCHOR-H: a frame without a P7 step breaks the chain (invalid until the next re-anchor, never stale).
+			if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && hasAnchor_ && !in.isPulldownRepeat)
 			{
-				if (!anchorHomography_.valid)
-					anchorHomography_ = in.stepCameraHomography;
-				else
-					anchorHomography_ = Homography3x3::Compose(anchorHomography_, in.stepCameraHomography);
-				if (!anchorHomography_.valid || anchorHomography_.HasDegenerateProjection(effActCovGpu.x0, effActCovGpu.y0, effActCovGpu.x1, effActCovGpu.y1))
-				{
-					anchorHomography_ = Homography3x3{};
-					if (standIns != nullptr)
-						standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuEngine composed anchorHomography degenerate/non-finite");
-				}
+				if (!AdvanceAnchorHomography(anchorHomography_, in.stepCameraHomography, anchorAgeFrames_,
+				                             effActCovGpu.x0, effActCovGpu.y0, effActCovGpu.x1, effActCovGpu.y1) && standIns != nullptr)
+					standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuEngine composed anchorHomography degenerate/non-finite");
 			}
 
 			// Pass 3A adaptive-K & budget-protection controller (HIGH-3: 1:1 CPU parity on covMf, camera-relative speed & enableHardFbOcclusionGate!).
@@ -1938,7 +1931,7 @@ namespace Gpu
 							anchorW_ = w;
 							anchorH_ = h;
 							anchorAgeFrames_ = 1;
-							anchorHomography_ = Homography3x3::Identity(true);
+							anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography); // TD-ANCHOR-H
 							ancBarSlot_ = 0;
 							anchorPrecSlot_ = 0;
 							anchorSourceTex_ = curCleanTex;
@@ -2051,6 +2044,7 @@ namespace Gpu
 			p.transformIdentified8x8 = in.transformIdentified8x8;
 			p.frameRole = in.frameRole;
 			p.isConfirmedPeak = in.isConfirmedPeak;
+			p.stepCameraHomography = in.stepCameraHomography;
 			p.isPulldownRepeat = in.isPulldownRepeat;
 			p.anchoredCarryRefIdx = anchoredCarryRefIdx;
 			p.hasAnchorComposedMotion = in.hasAnchorComposedMotion;
@@ -2401,19 +2395,12 @@ namespace Gpu
 			}
 
 			// Pass 3C: Compose single-resample camera homography H_{cur->key} on unique non-repeat frames.
-			if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking &&
-			    hasAnchor_ && !in.isPulldownRepeat && in.stepCameraHomography.valid)
+			// TD-ANCHOR-H: a frame without a P7 step breaks the chain (invalid until the next re-anchor, never stale).
+			if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && hasAnchor_ && !in.isPulldownRepeat)
 			{
-				if (!anchorHomography_.valid)
-					anchorHomography_ = in.stepCameraHomography;
-				else
-					anchorHomography_ = Homography3x3::Compose(anchorHomography_, in.stepCameraHomography);
-				if (!anchorHomography_.valid || anchorHomography_.HasDegenerateProjection(active.x0, active.y0, active.x1, active.y1))
-				{
-					anchorHomography_ = Homography3x3{};
-					if (standIns != nullptr)
-						standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuEngine composed anchorHomography degenerate/non-finite");
-				}
+				if (!AdvanceAnchorHomography(anchorHomography_, in.stepCameraHomography, anchorAgeFrames_,
+				                             active.x0, active.y0, active.x1, active.y1) && standIns != nullptr)
+					standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuEngine composed anchorHomography degenerate/non-finite");
 			}
 
 			// Pass 3A adaptive-K & budget-protection controller (HIGH-3: 1:1 CPU parity on covMf, camera-relative speed & enableHardFbOcclusionGate!).
@@ -2568,7 +2555,7 @@ namespace Gpu
 						anchorW_ = w;
 						anchorH_ = h;
 						anchorAgeFrames_ = 1;
-						anchorHomography_ = Homography3x3::Identity(true);
+						anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography); // TD-ANCHOR-H
 						anchorSourceTex_ = nullptr;
 						ancBarSlot_ = 0;
 						anchorPrecSlot_ = 0;
@@ -2643,7 +2630,7 @@ namespace Gpu
 						anchorW_ = w;
 						anchorH_ = h;
 						anchorAgeFrames_ = 1;
-						anchorHomography_ = Homography3x3::Identity(true);
+						anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography); // TD-ANCHOR-H
 						anchorSourceTex_ = nullptr;
 						ancBarSlot_ = 0;
 						anchorPrecSlot_ = 0;
@@ -2769,6 +2756,7 @@ namespace Gpu
 			p.transformIdentified8x8 = in.transformIdentified8x8;
 			p.frameRole = in.frameRole;
 			p.isConfirmedPeak = in.isConfirmedPeak;
+			p.stepCameraHomography = in.stepCameraHomography;
 			p.isPulldownRepeat = in.isPulldownRepeat;
 			p.anchoredCarryRefIdx = anchoredCarryRefIdx;
 			p.hasAnchorComposedMotion = in.hasAnchorComposedMotion;
@@ -3264,6 +3252,7 @@ namespace Gpu
 			bool transformIdentified8x8 = false;
 			QualityPattern::FrameRole frameRole = QualityPattern::FrameRole::Unknown;
 			bool isConfirmedPeak = false;
+			Homography3x3 stepCameraHomography{};   // TD-ANCHOR-H: this frame's P7 step (a re-anchor keeps the chain only when valid)
 			bool isPulldownRepeat = false;
 			int anchoredCarryRefIdx = -1;
 			bool hasAnchorComposedMotion = false;
@@ -5474,7 +5463,7 @@ namespace Gpu
 
 			// ---- PASS 3A: Spatial-Only Weight Interpolation + 3-Sigma Huber Taper + Honest Output Limit (TD-U3) ----
 			// Hardware-profiled RTX 3050 Ti optimal: separate p3_blend_bound (2,468 B default-OFF LDS = 100% SM occupancy!)
-			// + p4_fused_apply_guard (6,856 B LDS when sameCleanRec = 4 WGs/SM!) â€” zero 22x22 halo blend duplication!
+			// + p4_fused_apply_guard (6,856 B LDS when sameCleanRec = 4 WGs/SM!) Ã¢â‚¬â€ zero 22x22 halo blend duplication!
 			const bool runSmoothGuard = cfg_.enableSmoothLayer4Guard && cfg_.ModifiesPixels() && !cfg_.realTimeLmOnly;
 			{
 				const bool enableDpbEnvClamp = cfg_.enableDpbDetailBankV2 && cfg_.enableDpbNeighborhoodEnvelopeClamp;
@@ -5871,7 +5860,7 @@ namespace Gpu
 						anchorW_ = w;
 						anchorH_ = h;
 						anchorAgeFrames_ = 1;
-						anchorHomography_ = Homography3x3::Identity(true);
+						anchorHomography_ = AnchorHomographyAtReanchor(p.stepCameraHomography); // TD-ANCHOR-H
 						anchorSourceTex_ = p.curCleanTex;
 						// PROD-GPU-BUG-2: When re-anchoring at a confirmed peak without composed drift audit
 						// (anchorDriftMode == 0), clear anchorBarredTex_[ancBarSlot_] to 0.0 for the new span!

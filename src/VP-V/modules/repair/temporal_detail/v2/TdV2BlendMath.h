@@ -1737,6 +1737,42 @@ namespace TdV2
 		}
 	};
 
+	// TD-ANCHOR-H (Pass 3C intent; TD lead 2026-11-28): the single-resample anchor homography H_{cur->anchor} exists only
+	// while a chain of P7 step homographies H_{t->t-1} (FrameProcessInput / GpuFrameInput::stepCameraHomography) links the
+	// current frame to the anchor. At the re-anchor it is H_{anchor->anchor} = Identity when that frame carries a valid
+	// step (the chain is live), else invalid. Each later unique frame advances it with AdvanceAnchorHomography: a valid
+	// step composes (H_{cur->anchor} = H_{prev->anchor} * H_{cur->prev}) or starts the chain when the anchor is the previous
+	// unique frame; a missing step breaks the chain until the next re-anchor, so a stale H is never used. An invalid H
+	// makes the anchor's camera cells use the vectors (dpbHomographyUsed stays false). CPU engine and both GPU paths share
+	// these two functions.
+	inline Homography3x3 AnchorHomographyAtReanchor(const Homography3x3& stepAtReanchor)
+	{
+		return stepAtReanchor.valid ? Homography3x3::Identity(true) : Homography3x3{};
+	}
+
+	// Returns false only when the composed chain degenerated over the active rect (h is then invalid; the caller reports
+	// it visibly). anchorAgeFrames = unique frames since the re-anchor before this frame (1 = the anchor is the previous one).
+	inline bool AdvanceAnchorHomography(Homography3x3& h, const Homography3x3& step, int anchorAgeFrames, int x0, int y0, int x1, int y1)
+	{
+		if (!step.valid)
+		{
+			h = Homography3x3{};
+			return true;
+		}
+		if (h.valid)
+			h = Homography3x3::Compose(h, step);
+		else if (anchorAgeFrames == 1)
+			h = step;
+		else
+			return true;
+		if (!h.valid || !h.AllFinite() || h.HasDegenerateProjection(x0, y0, x1, y1))
+		{
+			h = Homography3x3{};
+			return false;
+		}
+		return true;
+	}
+
 	// ---- Stage A4-1: Continuous C^1 Hermite Smoothstep & Per-Region Descriptor Math (Rule 1) ----
 
 	// Canonical C^1 cubic Hermite smoothstep delegating to shared U25 RampMath::Smoothstep (StepWhenEqual),
