@@ -217,6 +217,13 @@ REGISTRY = [
      # C6-3 K1: the owner's API (LumaCoeff::LumaOf / kBt709* / ForSystem) and its GLSL text macros are consumers. U23 needs no
      # allow: OnePole::AlphaFor* calls carry no "1 - exp(-" signature, so they are not hits at all.
      "allow": _c(r"\bLumaCoeff::\w+", r"\bVP_LUMA_\w+_TEXT\b")},
+    # SID fix M4 (2026-11-28): the one radix-2 FFT of VP-V CPU analysis code (core/Radix2Fft.h). A private FftRadix2* routine or a
+    # hand-rolled stage butterfly (re[u] = ur + vr) outside the owner is a duplicate; calls of the owner's API are consumers. The W1
+    # std::complex FFT of SourceResolutionDetector.cpp has neither signature (W1 arithmetic, its own layout).
+    {"id": "U27", "name": "radix2_fft",
+     "owning_unit": ["src/VP-V/core/Radix2Fft"],
+     "signatures": _c(r"\bFftRadix2\w*\s*\(", r"=\s*ur\s*\+\s*vr\b", r"\bBuildStageTwiddles\s*\(", r"\bBuildBitReverse\s*\("),
+     "allow": _c(r"VpCore::Radix2Fft::\w+", r"core/Radix2Fft\.h")},
 ]
 
 DECLARATION_PATHS = _c(

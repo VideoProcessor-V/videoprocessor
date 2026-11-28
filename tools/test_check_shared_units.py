@@ -66,7 +66,7 @@ class CheckSharedUnitsTest(unittest.TestCase):
     def test_every_unit_registered(self):
         ids = [e["id"] for e in csu.REGISTRY]
         self.assertEqual(sorted(ids, key=lambda u: int(u[1:])),
-                         ["U%d" % i for i in range(1, 17)] + ["U18", "U19", "U20", "U21", "U22", "U23", "U24", "U25", "U26"])
+                         ["U%d" % i for i in range(1, 17)] + ["U18", "U19", "U20", "U21", "U22", "U23", "U24", "U25", "U26", "U27"])
         self.assertNotIn("U17", ids)   # U17 was never defined: reserved, unused (refs/126 s2)   # U21: SID source geometry; U22: SK-W must-land check 2 (one motion engine instance)
 
     def test_default_run_exits_zero_even_with_duplicates(self):
