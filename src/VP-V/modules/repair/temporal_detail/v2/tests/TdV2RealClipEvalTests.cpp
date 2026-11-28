@@ -29,6 +29,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
+#include <VP-V/modules/repair/temporal_detail/v2/tests/TdV2EvalInputs.h>
 
 #include <algorithm>
 #include <array>
@@ -777,6 +778,8 @@ namespace TdV2RealClipEvalNs
 		Config cfg;
 		bool feedNonBlockStepPrior = false;
 		bool feedLegacy8pxStepPrior = false;
+		// 11-28: references = Peak + Reference roles, confirmed = Peak roles, U14 composed anchor field + direct kDrift field
+		bool designedCarryInputs = false;
 	};
 
 	struct ClipArmMetrics
@@ -1023,6 +1026,18 @@ public:
 			p4RtLmK2.pixelBoundKappa = 2.0;
 			p4RtLmK2.realTimeLmOnly = true;
 			arms.push_back(AblationArmSpec{ "18_RealTime_Pass4_LmOnly_k2", false, false, p4RtLmK2, false, false });
+
+			// 11-28 (coordinator item 3): carry tested as designed. Arms 11 / 17 above keep their legacy inputs (the memory
+			// reference IS the previous peak and the drift fields are identical, so kDrift == 0); these three are additive.
+			AblationArmSpec refsAll{ "19_RefsAll_k2", false, false, k2, false, false };
+			refsAll.designedCarryInputs = true;
+			arms.push_back(refsAll);
+			AblationArmSpec ancDesigned{ "20_AnchoredCarry_Designed_k2", false, false, ancCarry, false, false };
+			ancDesigned.designedCarryInputs = true;
+			arms.push_back(ancDesigned);
+			AblationArmSpec dpbDesigned{ "21_DPB_Designed_k2", false, false, p4DpbK2, false, false };
+			dpbDesigned.designedCarryInputs = true;
+			arms.push_back(dpbDesigned);
 		}
 
 		std::ostringstream report;
@@ -1328,6 +1343,53 @@ public:
 					nextPeakMv[t] = EstimateForwardBackwardMotionField(recCleanY[t], recCleanY[nextPeakIdx[t]], cellPx, 20);
 			}
 
+			// 11-28 designed carry inputs (arms with designedCarryInputs): see the arm comment above.
+			std::vector<bool> confirmedPk(static_cast<size_t>(nFrames), false), refAll(static_cast<size_t>(nFrames), false);
+			for (int t = 0; t < nFrames; ++t)
+			{
+				const auto role = static_cast<QualityPattern::FrameRole>(rolesAligned[t].role);
+				confirmedPk[t] = (t == 0) || role == QualityPattern::FrameRole::Peak;
+				refAll[t] = confirmedPk[t] || role == QualityPattern::FrameRole::Reference;
+			}
+			std::vector<int> prevAllIdx(static_cast<size_t>(nFrames), -1), nextAllIdx(static_cast<size_t>(nFrames), -1);
+			std::vector<int> lastConfIdx(static_cast<size_t>(nFrames), -1);
+			for (int t = 0; t < nFrames; ++t)
+			{
+				for (int j = t - 1; j >= (std::max)(0, t - kContractBackRefs); --j) if (refAll[j]) { prevAllIdx[t] = j; break; }
+				for (int j = t + 1; j <= (std::min)(nFrames - 1, t + kContractAheadCeiling); ++j) if (refAll[j]) { nextAllIdx[t] = j; break; }
+				for (int j = t - 1; j >= (std::max)(0, t - kContractBackRefs); --j) if (confirmedPk[j]) { lastConfIdx[t] = j; break; }
+			}
+			std::vector<CellMotionField> prevAllMv(static_cast<size_t>(nFrames)), nextAllMv(static_cast<size_t>(nFrames));
+			std::vector<CellMotionField> revAdjMv(static_cast<size_t>(nFrames)), composedConfMv(static_cast<size_t>(nFrames));
+			std::vector<CellMotionField> directConfMv(static_cast<size_t>(nFrames));
+			std::vector<bool> hasComposedConf(static_cast<size_t>(nFrames), false), hasDirectConf(static_cast<size_t>(nFrames), false);
+			for (int t = 0; t < nFrames; ++t)
+			{
+				if (prevAllIdx[t] >= 0) prevAllMv[t] = EstimateForwardBackwardMotionField(recCleanY[t], recCleanY[prevAllIdx[t]], cellPx, 20);
+				if (nextAllIdx[t] >= 0) nextAllMv[t] = EstimateForwardBackwardMotionField(recCleanY[t], recCleanY[nextAllIdx[t]], cellPx, 20);
+				if (t >= 1) revAdjMv[t] = EstimateForwardBackwardMotionField(recCleanY[t - 1], recCleanY[t], cellPx, 16);
+			}
+			{
+				TdV2::EvalInputs::Composer composer(
+					[&](int from, int to) -> std::shared_ptr<const CellMotionField>
+					{
+						if (from >= 1 && from < nFrames && to == from - 1) return std::shared_ptr<const CellMotionField>(std::shared_ptr<void>(), &adjMv[from]);
+						if (to >= 1 && to < nFrames && from == to - 1) return std::shared_ptr<const CellMotionField>(std::shared_ptr<void>(), &revAdjMv[to]);
+						return nullptr;
+					}, cropW, cropH, cellPx);
+				for (int t = 1; t < nFrames; ++t)
+				{
+					composer.Prune(t);
+					if (lastConfIdx[t] < 0) continue;
+					hasComposedConf[t] = composer.ComposedBack(t, t - lastConfIdx[t], composedConfMv[t]);
+					if (confirmedPk[t])
+					{
+						directConfMv[t] = EstimateForwardBackwardMotionField(recCleanY[t], recCleanY[lastConfIdx[t]], cellPx, 20);
+						hasDirectConf[t] = true;
+					}
+				}
+			}
+
 			// Baseline received P5 0.5-4 Hz energy & master high-frequency energy.
 			std::vector<TdV2Plane> recYVec(static_cast<size_t>(nFrames));
 			for (int t = 0; t < nFrames; ++t) recYVec[t] = recFrames[t].y;
@@ -1345,6 +1407,7 @@ public:
 				double sumGlobalDeltaDb = 0.0, sumW3DeltaDb = 0.0, sumWorst5Db = 0.0, sumWorsened = 0.0;
 				double sumW1Db = 0.0, sumW1Step = 0.0, sumW2Db = 0.0, sumPanRet = 0.0, sumHfRatio = 0.0, sumW4ChromaDb = 0.0;
 				size_t cntGlobal = 0, cntW3 = 0, cntW1 = 0, cntW2 = 0, cntPan = 0, cntHf = 0, cntW4 = 0;
+				size_t carryAnchorUsed = 0, carryDriftBarred = 0, carryDirectFields = 0, carryComposedFields = 0;
 
 				for (int t = 0; t < nFrames; ++t)
 				{
@@ -1374,7 +1437,34 @@ public:
 						fIn.frameRole = static_cast<QualityPattern::FrameRole>(rolesAligned[t].role);
 						fIn.isConfirmedPeak = isPeakFrame[t];
 
-						if (!isPeakFrame[t] && prevPeakIdx[t] >= 0)
+						if (arm.designedCarryInputs)
+						{
+							fIn.isConfirmedPeak = confirmedPk[t];
+							if (!confirmedPk[t] && prevAllIdx[t] >= 0)
+							{
+								fIn.prevPeak.cleanPlane = &recCleanY[prevAllIdx[t]];
+								fIn.prevPeak.motion = &prevAllMv[t];
+								fIn.prevPeak.frameSpan = t - prevAllIdx[t];
+							}
+							if (!confirmedPk[t] && nextAllIdx[t] >= 0)
+							{
+								fIn.nextPeak.cleanPlane = &recCleanY[nextAllIdx[t]];
+								fIn.nextPeak.motion = &nextAllMv[t];
+								fIn.nextPeak.frameSpan = nextAllIdx[t] - t;
+							}
+							if (cfg.enableAnchoredCarry && hasComposedConf[t])
+							{
+								fIn.hasAnchorComposedMotion = true;
+								fIn.anchorComposedMotion = composedConfMv[t];
+								fIn.anchorFrameSpan = t - lastConfIdx[t];
+								if (hasDirectConf[t])
+								{
+									fIn.hasDirectPeakToPeakMotion = true;
+									fIn.directPeakToPeakMotion = directConfMv[t];
+								}
+							}
+						}
+						else if (!isPeakFrame[t] && prevPeakIdx[t] >= 0)
 						{
 							fIn.prevPeak.cleanPlane = &recCleanY[prevPeakIdx[t]];
 							fIn.prevPeak.motion = &prevPeakMv[t];
@@ -1394,7 +1484,7 @@ public:
 							fIn.hasDirectPeakToPeakMotion = true;
 							fIn.directPeakToPeakMotion = prevPeakMv[t];
 						}
-						if (!isPeakFrame[t] && nextPeakIdx[t] >= 0)
+						if (!arm.designedCarryInputs && !isPeakFrame[t] && nextPeakIdx[t] >= 0)
 						{
 							fIn.nextPeak.cleanPlane = &recCleanY[nextPeakIdx[t]];
 							fIn.nextPeak.motion = &nextPeakMv[t];
@@ -1413,12 +1503,24 @@ public:
 						}
 
 						const FrameProcessResult lRes = lumaEng.ProcessFrame(fIn);
-						if (!isPeakFrame[t])
+						const bool passThrough = arm.designedCarryInputs ? confirmedPk[t] : isPeakFrame[t];
+						if (!passThrough)
 							outY = lRes.outputY;
+						if (arm.designedCarryInputs)
+						{
+							carryAnchorUsed += lRes.anchoredCarryUsed ? 1u : 0u;
+							carryDriftBarred += lRes.driftBarredCells;
+							carryDirectFields += fIn.hasDirectPeakToPeakMotion ? 1u : 0u;
+							carryComposedFields += fIn.hasAnchorComposedMotion ? 1u : 0u;
+						}
 
 						// Run production coded-grid chroma recovery on non-peak frames.
-						if (!isPeakFrame[t])
+						if (!passThrough)
 						{
+							const int cPrev = arm.designedCarryInputs ? prevAllIdx[t] : prevPeakIdx[t];
+							const int cNext = arm.designedCarryInputs ? nextAllIdx[t] : nextPeakIdx[t];
+							const CellMotionField& cPrevMv = arm.designedCarryInputs ? prevAllMv[t] : prevPeakMv[t];
+							const CellMotionField& cNextMv = arm.designedCarryInputs ? nextAllMv[t] : nextPeakMv[t];
 							ChromaProcessInput cIn;
 							cIn.seq = static_cast<uint64_t>(t);
 							cIn.lumaW = cropW;
@@ -1430,19 +1532,19 @@ public:
 							cIn.receivedCb = recFrames[t].cb;
 							cIn.receivedCr = recFrames[t].cr;
 							cIn.frameRole = fIn.frameRole;
-							if (prevPeakIdx[t] >= 0)
+							if (cPrev >= 0)
 							{
-								cIn.prevPeak.cleanCb = &recFrames[prevPeakIdx[t]].cb;
-								cIn.prevPeak.cleanCr = &recFrames[prevPeakIdx[t]].cr;
-								cIn.prevPeak.lumaMotion = &prevPeakMv[t];
-								cIn.prevPeak.frameSpan = t - prevPeakIdx[t];
+								cIn.prevPeak.cleanCb = &recFrames[cPrev].cb;
+								cIn.prevPeak.cleanCr = &recFrames[cPrev].cr;
+								cIn.prevPeak.lumaMotion = &cPrevMv;
+								cIn.prevPeak.frameSpan = t - cPrev;
 							}
-							if (nextPeakIdx[t] >= 0)
+							if (cNext >= 0)
 							{
-								cIn.nextPeak.cleanCb = &recFrames[nextPeakIdx[t]].cb;
-								cIn.nextPeak.cleanCr = &recFrames[nextPeakIdx[t]].cr;
-								cIn.nextPeak.lumaMotion = &nextPeakMv[t];
-								cIn.nextPeak.frameSpan = nextPeakIdx[t] - t;
+								cIn.nextPeak.cleanCb = &recFrames[cNext].cb;
+								cIn.nextPeak.cleanCr = &recFrames[cNext].cr;
+								cIn.nextPeak.lumaMotion = &cNextMv;
+								cIn.nextPeak.frameSpan = cNext - t;
 							}
 							std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> packedLw;
 							if (cfg.chromaReuseLumaWeights && lRes.lumaActiveRefCount > 0)
@@ -1580,6 +1682,15 @@ public:
 					cntHf ? (sumHfRatio / cntHf) : 1.0,
 					cntW4 ? (sumW4ChromaDb / cntW4) : 0.0);
 				ablationTable << line;
+				if (arm.designedCarryInputs)
+				{
+					// proof the memory reference and kDrift are exercised (11-28): frames where the anchored carry served as a
+					// reference, composed / direct fields fed, cells barred by a measured kDrift
+					char cl[256];
+					std::snprintf(cl, sizeof(cl), "|   carry inputs %s | anchor used %zu frames | composed fields %zu | direct fields %zu | drift-barred cells %zu |\n",
+					              arm.name, carryAnchorUsed, carryComposedFields, carryDirectFields, carryDriftBarred);
+					ablationTable << cl;
+				}
 			}
 		}
 
