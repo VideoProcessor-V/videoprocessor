@@ -6726,7 +6726,8 @@ namespace Tests
 			size_t optLength = 0;
 			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_H3_LOOKAHEAD") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
-			if (!optIn) { Logger::WriteMessage("H3LookaheadCostCropSubtitle4K: VP_TEST_H3_LOOKAHEAD not set: skipped\n"); return; }
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"H3LookaheadCostCropSubtitle4K", optIn, "set VP_TEST_H3_LOOKAHEAD=1")) return;
 			if (!RequireHardwareOrSkip("H3LookaheadCostCropSubtitle4K")) return;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
@@ -6780,7 +6781,8 @@ namespace Tests
 			size_t optLength = 0;
 			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
-			if (!optIn) { Logger::WriteMessage("GateVerifyGapFillEarlyAndSteady: VP_TEST_GATE_VERIFY not set: skipped\n"); return; }
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"GateVerifyGapFillEarlyAndSteady", optIn, "set VP_TEST_GATE_VERIFY=1")) return;
 			if (!RequireHardwareOrSkip("GateVerifyGapFillEarlyAndSteady")) return;
 			const double source = HarnessMonitorHz() * 5.0 / 6.0;
 			struct Case { const char* name; const char* extra; bool early; };
@@ -6830,7 +6832,8 @@ namespace Tests
 			size_t optLength = 0;
 			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
-			if (!optIn) { Logger::WriteMessage("GateVerifyCropLayoutAtStartUp: VP_TEST_GATE_VERIFY not set: skipped\n"); return; }
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"GateVerifyCropLayoutAtStartUp", optIn, "set VP_TEST_GATE_VERIFY=1")) return;
 			if (!RequireHardwareOrSkip("GateVerifyCropLayoutAtStartUp")) return;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;

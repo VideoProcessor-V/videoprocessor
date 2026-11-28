@@ -5,6 +5,7 @@
 #include <VP-V/nets/NetSlot.h>
 #include <VP-V/nets/NetFusion.h>
 #include <VP-V/nets/PlNetRunner.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include "NetTestSupport.h"
 
@@ -471,7 +472,9 @@ namespace NetRunnerTestsNs
 		{
 			NetGpu g;
 			pl_timer probe = pl_timer_create(g.gpu);
-			if (!probe) { Log("SKIPPED: this device has no timer queries"); return; }
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"GpuTimingIsRecordedAgainstTheSlot", probe != nullptr, "this device has no timer queries"))
+				return;
 			pl_timer_destroy(g.gpu, &probe);
 			const NetPackage pkg = SyntheticPackage();
 			CpuTexture in = SyntheticPlane(64, 32);
@@ -590,7 +593,9 @@ namespace NetRunnerTestsNs
 		// size (2160 source -> 2560x1600). Hardware GPU only (VP_TEST_GPU=hardware), short.
 		TEST_METHOD(FusedTimingVsExportedPasses)
 		{
-			if (Env("VP_TEST_GPU") != "hardware") { Log("SKIPPED: timing needs VP_TEST_GPU=hardware"); return; }
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"FusedTimingVsExportedPasses", Env("VP_TEST_GPU") == "hardware", "timing needs VP_TEST_GPU=hardware"))
+				return;
 			RefCase c;
 			std::string skip, err;
 			if (!LoadCase("round1/D_hybrid_refine", c, &skip) && !LoadCase("smoke/D_hybrid_refine", c, &skip)) { Log("SKIPPED: " + skip); return; }

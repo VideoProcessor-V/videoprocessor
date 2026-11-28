@@ -14,6 +14,7 @@
 #include <video_frame_formatter/CRGBDolbyVisionTunnelFormatter.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h>
 #include <VP-V/tests/support/DolbyVisionTunnelSender.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <vprenderer/DolbyVisionTunnelUnpackReference.h>
 #include <AnalysisFrame.h>
 #include <SceneDescriptor.h>
@@ -984,9 +985,10 @@ namespace Tests
                     Formatter::ConversionMethod::AVX2 })
                 {
                     if (method == Formatter::ConversionMethod::AVX2 &&
-                        !CpuFeatures::SupportsAvx2Kernels())
+                        !HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Hardware,
+                            "AllContainersTimingsAndRastersUnpackBitExact", CpuFeatures::SupportsAvx2Kernels(),
+                            "CPU/OS lacks AVX2 support"))
                     {
-                        Logger::WriteMessage(L"AVX2 qualification skipped: CPU/OS lacks AVX2 support");
                         continue;
                     }
                     Formatter formatter;
