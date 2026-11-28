@@ -252,7 +252,7 @@
         },
         {
           "key": "interpolation",
-          "label": "Frame interpolation (50/60p)",
+          "label": "Frame interpolation",
           "values": [
             "off",
             "auto",
@@ -289,7 +289,7 @@
         },
         {
           "key": "render_ahead",
-          "label": "De-judder: render ahead (under test)",
+          "label": "De-judder: render ahead (default off, under test)",
           "values": [
             "off",
             "on"

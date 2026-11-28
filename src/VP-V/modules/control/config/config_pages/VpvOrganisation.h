@@ -103,7 +103,7 @@ namespace Vpv
 				{ K::Toggle, "interpolation_fill_gaps" }, { K::Toggle, "interpolation" }, { K::Toggle, "interpolation_fallback" } },
 				{ L::Feature, "the motion engine", "vector_demand", nullptr, "off", "on",
 					{ "interpolation_fill_gaps", "interpolation", "interpolation_fallback" } } },
-			{ "motion", "render_ahead", "Render ahead (under test)", "Draws de-judder frames early to absorb timing hiccups.", false, false, {
+			{ "motion", "render_ahead", "Render ahead (under test)", "Default off. Draws de-judder frames early to absorb timing hiccups.", false, false, {
 				{ K::Toggle, "render_ahead" } },
 				{ L::Feature, "the motion engine", "vector_demand", nullptr, "off", "on", { "render_ahead" } } },
 			{ "motion", "easing", "Per-shot easing", "Lowers the de-judder on shots that need less (never raises it).", false, false, {
@@ -149,9 +149,9 @@ namespace Vpv
 			// C5 batch B (owner 2026-11-15 08:35 U7 Q4; settings register row 9): the switch belongs to its owner unit, Repair
 			// (repair.texture_restore reads it; the scene/fade detector itself stays automatic with no setting, owner 12:20).
 			{ "repair", "scene_events", "Scene changes: soft reset",
-				"At a confirmed cut detail pulse and texture restore start over; on a fade they shrink their history. With the soft "
-				"reset on, a near-cut the judge is very sure of (a high bar) shrinks it too; below the bar nothing happens. Used only "
-				"while detail pulse or texture restore is on.", true, false, {
+				"12-bit scene detection is active on VP-V. At a confirmed cut detail pulse and texture restore start over; on a fade they shrink their history. "
+				"With soft reset on, a high-confidence near-cut shrinks it too; below the bar nothing happens. "
+				"Used only while detail pulse or texture restore is on.", true, false, {
 				{ K::Toggle, "cut_soft_reset" } },
 				{ L::Feature, "detail pulse or texture restore", "detail_pulse_stabilise|texture_restore", nullptr, "off", "off" } },
 

@@ -1262,7 +1262,14 @@ namespace Vpv
 					"A confirmed cut still starts over and a fade still shrinks the history, whatever this says. Off: no soft "
 					"reset (shown as \"soft reset: off\" on the detail pulse / texture restore status lines). It acts only on "
 					"confirmed verdicts: where they stay provisional (low latency) the lines read \"soft reset: on (inactive: "
-					"provisional verdicts only)\". The bar is provisional until the D8 truth run.\n\n")
+					"provisional verdicts only)\". 12-bit scene detection (S3F-D1) is active on the VP-V pathway.\n\n")
+				: std::string(toggle.key) == "interpolation" ?
+				QStringLiteral("Default off. Auto: interpolates uneven video cadences (e.g. 50p on 60 Hz) and leaves even film " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+					"cadences to de-judder. Always: also interpolates whole ratios > 1 including 24/25/29.97/30p -> 48/50/60/72/100/120 Hz " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
+					"when de-judder is off (explicit de-judder still takes precedence; 1:1 and decimation stay untouched).\n\n")
+				: std::string(toggle.key) == "render_ahead" ?
+				QStringLiteral("Default off (under test). Draws de-judder frames early using a per-source-frame GPU budget "
+					"to absorb timing hiccups.\n\n")
 				: std::string(toggle.key) == "appearance_room" ?
 				QStringLiteral("Default Cinema (Dark). Living Room (Dim): a living room with low light. Living Room (Lit): a lit "
 					"living room. Auto (Light Sensor): follow the room light sensor (with no reading the room is taken as dark and "
@@ -2208,19 +2215,19 @@ namespace Vpv
 		{
 			const QString camSection = QStringLiteral("vpv.camera");
 			CardBox card = MakeCard(ObjectName(QStringLiteral("motion.card.camera")),
-				QStringLiteral("Global Camera Model (Preview \u2014 Default Off)"),
-				QStringLiteral("Fits one global camera motion per source frame pair. Off by default and off on the Original pathway."),
+				QStringLiteral("Global Camera Model (Experimental \u2014 Default Off)"),
+				QStringLiteral("Experimental: fits one global camera motion per source frame pair. Off by default and off on the Original pathway."),
 				false);
 			if (parentLayout) parentLayout->addWidget(card.frame);
 
 			auto* model = new QCheckBox(QStringLiteral("Camera model"));
 			model->setObjectName(ObjectName(QStringLiteral("camera.camera_model")));
-			model->setToolTip(QStringLiteral("Key camera_model (section [vpv.camera]). Fits one camera motion per source frame pair "
-				"for camera-guided motion steps. Needs camera_link = report in [vpv.skeleton] to attach (cfg only)."));
+			model->setToolTip(QStringLiteral("Experimental (default off). Key camera_model (section [vpv.camera]). Fits one camera motion per source frame pair "
+				"for camera-guided motion steps. Needs Camera link = Report in Developer > Pipeline & Diagnostics ([vpv.skeleton] camera_link = report) to attach."));
 			card.Form()->addRow(QStringLiteral("Camera model"), model);
 
 			auto* previewNote = Help(QStringLiteral(
-				"Preview feature (default off). Follows the motion engine: when the motion engine is off, the camera model is off. "
+				"Experimental feature (default off). Follows the motion engine: when the motion engine is off, the camera model is off. "
 				"Developer switches and diagnostics live in Developer > Pipeline & Diagnostics (enable \"Show developer tools\" above)."));
 			previewNote->setProperty("help", true);
 			card.Add(previewNote);
@@ -2289,8 +2296,8 @@ namespace Vpv
 				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder." },
 			};
 			const QString camSection = QStringLiteral("vpv.camera");
-			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Camera diagnostics (developer)"),
-				QStringLiteral("Diagnostics and per-stage switches for the global camera model (enable Camera model on Motion > Main first). "
+			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Camera diagnostics (experimental, developer)"),
+				QStringLiteral("Experimental diagnostics and per-stage switches for the global camera model (enable Camera model on Motion > Main first). "
 					"Everything is off by default and the Original pathway keeps it off. The switches act only while Camera model is on."), true);
 			if (parentLayout) parentLayout->addWidget(card.frame);
 
@@ -2864,16 +2871,18 @@ namespace Vpv
 				state->RefreshAll();
 			});
 
-			// W23-CFG-H3: expose [vpv.skeleton] analysis_lane & camera_link and [vpv.camera] camera_ahead_fit on
-			// Developer > Pipeline & Diagnostics (all strictly default OFF) so camera model / guidance gates are reachable in UI.
+			// W23-CFG-H3 / W6-4a: expose [vpv.skeleton] analysis_lane (default ON on VP-V with unified OverloadArbiter,
+			// off on Original pathway) & experimental camera_link / [vpv.camera] camera_ahead_fit (default OFF).
 			const QString skelSection = QStringLiteral("vpv.skeleton");
 			const QString camSection = QStringLiteral("vpv.camera");
 			auto* analysisLane = new QComboBox;
 			analysisLane->setObjectName(ObjectName(QStringLiteral("expert.analysis_lane")));
-			analysisLane->addItem(QStringLiteral("Off (default)"), QString());
+			analysisLane->addItem(QStringLiteral("On (default \u2014 CPU + GPU lane, OverloadArbiter)"), QString());
 			analysisLane->addItem(QStringLiteral("Shadow (CPU lane only)"), QStringLiteral("shadow"));
-			analysisLane->addItem(QStringLiteral("On (CPU + GPU lane)"), QStringLiteral("on"));
-			analysisLane->setToolTip(QStringLiteral("Key analysis_lane ([vpv.skeleton]). Off by default; required for ahead camera guidance."));
+			analysisLane->addItem(QStringLiteral("Off (lane disabled)"), QStringLiteral("off"));
+			analysisLane->setToolTip(QStringLiteral("Key analysis_lane ([vpv.skeleton]). On by default on VP-V (off on Original pathway): "
+				"runs CPU + GPU analysis lane work under the unified OverloadArbiter (sheds optional work before frame drops). "
+				"Also required for ahead camera guidance."));
 			form->addRow(QStringLiteral("Analysis lane"), analysisLane);
 			QObject::connect(analysisLane, qOverload<int>(&QComboBox::currentIndexChanged), analysisLane, [state, analysisLane, skelSection](int i)
 			{
@@ -2884,9 +2893,9 @@ namespace Vpv
 
 			auto* cameraLink = new QComboBox;
 			cameraLink->setObjectName(ObjectName(QStringLiteral("expert.camera_link")));
-			cameraLink->addItem(QStringLiteral("Off (default)"), QString());
+			cameraLink->addItem(QStringLiteral("Off (experimental, default)"), QString());
 			cameraLink->addItem(QStringLiteral("Report (attach camera link)"), QStringLiteral("report"));
-			cameraLink->setToolTip(QStringLiteral("Key camera_link ([vpv.skeleton]). Off by default; required for Global Camera Model to attach."));
+			cameraLink->setToolTip(QStringLiteral("Key camera_link ([vpv.skeleton]). Experimental, off by default; required for Global Camera Model to attach."));
 			form->addRow(QStringLiteral("Camera link"), cameraLink);
 			QObject::connect(cameraLink, qOverload<int>(&QComboBox::currentIndexChanged), cameraLink, [state, cameraLink, skelSection](int i)
 			{
@@ -2895,9 +2904,9 @@ namespace Vpv
 				state->RefreshAll();
 			});
 
-			auto* cameraAheadFit = new QCheckBox(QStringLiteral("Ahead camera fit (default off)"));
+			auto* cameraAheadFit = new QCheckBox(QStringLiteral("Ahead camera fit (experimental, default off)"));
 			cameraAheadFit->setObjectName(ObjectName(QStringLiteral("expert.camera_ahead_fit")));
-			cameraAheadFit->setToolTip(QStringLiteral("Key camera_ahead_fit ([vpv.camera]). Off by default; feeds the camera fit from ahead NVOF pairs."));
+			cameraAheadFit->setToolTip(QStringLiteral("Key camera_ahead_fit ([vpv.camera]). Experimental, off by default; feeds the camera fit from ahead NVOF pairs."));
 			form->addRow(QStringLiteral("Camera ahead fit"), cameraAheadFit);
 			QObject::connect(cameraAheadFit, &QCheckBox::toggled, cameraAheadFit, [state, camSection](bool on)
 			{
@@ -2956,7 +2965,7 @@ namespace Vpv
 				{
 					const QSignalBlocker blocker(analysisLane);
 					const QString value = getSec(skelSection, "analysis_lane").toLower();
-					analysisLane->setCurrentIndex(value == QStringLiteral("on") ? 2 : value == QStringLiteral("shadow") ? 1 : 0);
+					analysisLane->setCurrentIndex(value == QStringLiteral("off") ? 2 : value == QStringLiteral("shadow") ? 1 : 0);
 					analysisLane->setEnabled(!original);
 					SetGreyReason(analysisLane, origTip);
 				}
@@ -4597,8 +4606,17 @@ namespace Vpv
 			if (activeProfile.compare(kDefaultProfile, Qt::CaseInsensitive) == 0)
 				activeProfile = QStringLiteral("Default (vprenderer)");
 			const QString modeText = state->vpvOn ? QStringLiteral("VP-V Enhanced") : QStringLiteral("Original (Bill's Baseline)");
-			pathwayStatus->setText(QStringLiteral("Mode: <b>%1</b> &nbsp;&middot;&nbsp; Rendering profile: <b>%2</b>")
-				.arg(modeText.toHtmlEscaped(), activeProfile.toHtmlEscaped()));
+			const QString laneRaw = state->host.value
+				? state->host.value(QStringLiteral("vpv.skeleton"), QStringLiteral("analysis_lane")).trimmed().toLower()
+				: QString();
+			const QString laneText = !state->vpvOn ? QStringLiteral("Off (Original pathway)")
+				: laneRaw == QStringLiteral("off") ? QStringLiteral("Off")
+				: laneRaw == QStringLiteral("shadow") ? QStringLiteral("Shadow (CPU only)")
+				: QStringLiteral("On (OverloadArbiter)");
+			const QString sceneText = state->vpvOn ? QStringLiteral("12-bit active") : QStringLiteral("Off (Original pathway)");
+			pathwayStatus->setText(QStringLiteral("Mode: <b>%1</b> &nbsp;&middot;&nbsp; Rendering profile: <b>%2</b>"
+				"<br>Core pipeline: Analysis lane <b>%3</b> &nbsp;&middot;&nbsp; Scene detection: <b>%4</b>")
+				.arg(modeText.toHtmlEscaped(), activeProfile.toHtmlEscaped(), laneText.toHtmlEscaped(), sceneText.toHtmlEscaped()));
 
 			const int g = MatchGlobal(TierTable(), state->MakeGetter());
 			// Line 2: live per-unit tier summary.
