@@ -172,13 +172,6 @@ ALLOW_CALLEES = [
                "in Original (test adapter env unset in production, AnalyzeScene calls Bill's SceneDetector::Analyze verbatim on Original, "
                "PlanMotionProducer only stops leftover producers on Original). Proof: OriginalPathwayByteIdenticalToBill, EntranceHookTests, "
                "VectorEngineHookTests, DiagnosticsAdapterTests."},
-    {"callee": r"PassTimers::Inbox::Motion\(\)\.DrainInto",
-     "reason": "pass-timer telemetry drain (control\\diagnostics PassTimers): a pure observer of timing records; writes nothing "
-               "Bill reads. Proof: PassTimersTests."},
-    {"callee": r"rebaseWarmup\.Stop",
-     "reason": "teardown of the FX-RB warm-up worker (scaling\\rebase RebaseWarmupJob.h): the worker starts only on the VP-V "
-               "pathway (its Frame() call carries !pipelineSlots.OriginalPathway()), but a live switch to Original must still "
-               "stop a running worker at GPU release; no worker = no effect. Proof: RebaseWarmupGateTests."},
 ]
 
 # Allow-list by SITE: file + a text fragment unique to the statement + reason. Keep it short.
