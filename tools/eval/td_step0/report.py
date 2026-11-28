@@ -31,6 +31,42 @@ def kv(path):
     return d
 
 
+def arm_config_lines(run):
+    """'arm: preset kappa estimator ... | inputs | carry' per arm from run.txt (owner rule 11-28: config next to every number)."""
+    out = []
+    cfgs = {}
+    for v in run.get("armcfg", []):
+        name, rest = v.split(" ", 1)
+        cfg = rest.split("cfg=[", 1)[1].rstrip("]") if "cfg=[" in rest else ""
+        kv_ = dict(x.split("=", 1) for x in cfg.split() if "=" in x)
+        kind = rest.split("kind=", 1)[1].split(" ", 1)[0] if "kind=" in rest else "?"
+        refs = rest.split("refs=", 1)[1].split(" ", 1)[0] if "refs=" in rest else "?"
+        path = rest.split("path=", 1)[1].split(" ", 1)[0] if "path=" in rest else "?"
+        orc = rest.split("oracle=[", 1)[1].split("]", 1)[0] if "oracle=[" in rest else ""
+        short = "%s preset=%s kappa=%s est=%s pool=%s/%s eb=%s a2e=%s anchored=%s dpb=%s lmOnly=%s 4k60levers=%s refs=%s path=%s" % (
+            kind, kv_.get("preset"), kv_.get("kappa"), kv_.get("estimator"), kv_.get("bandDepPool"), kv_.get("poolR"),
+            kv_.get("eb"), kv_.get("a2e"), kv_.get("anchored"), kv_.get("dpb"), kv_.get("lmOnly"), kv_.get("bilinear"), refs, path)
+        if kind.startswith("oracle"):
+            short += " oracle[" + orc + "]"
+        cfgs[name] = short
+    inputs = dict(v.split(" ", 1) for v in run.get("arminputs", []) if " " in v)
+    carry = dict(v.split(" ", 1) for v in run.get("carry", []) if " " in v)
+    io = {"chroma", "cdiag", "gpu", "true", "adj", "box444", "box444u", "box422"}  # outputs / references, not config changes
+    for name in sorted(cfgs):
+        parts = name.split("+")
+        mods = [x for x in parts[1:] if x not in io]
+        if parts[0] == "Off":
+            point = "baseline (TD off)"
+        elif parts[0] == "P0_prod":
+            point = "INTENDED POINT" if not mods else "intended point + %d change(s): %s" % (len(mods), ", ".join(mods))
+        elif parts[0].startswith("ORP_"):
+            point = "oracle at the intended point" + ((" + " + ", ".join(mods)) if mods else "")
+        else:
+            point = "VARIANT (legacy Reference-preset arm, not the shipping point)"
+        out.append("- %s [%s]: %s | inputs %s | %s" % (name, point, cfgs[name], inputs.get(name, "?"), carry.get(name, "")))
+    return out
+
+
 def load_stream(run_id, sid):
     rd = os.path.join(RUNS, run_id, sid)
     lab = json.load(open(os.path.join(STREAMS, sid, "labels.json")))
@@ -223,8 +259,13 @@ def main():
             lines.append("C_kk self-check: %s values, %s mismatches (max rel %s)\n" % (
                 run.get("cdiag_checked", ["-"])[0], run.get("cdiag_mismatch", ["-"])[0], run.get("cdiag_max_rel", ["-"])[0]))
         mets = {arm: arm_metrics(S, arm) for arm in S["arms"] if arm not in S["boxkind"]}
+        cfg_lines = arm_config_lines(run)
         orc = mets.get(ORACLE, {})
         hdr = "| arm | valley dB | capture | dark | flat | texture | edge | moving | chroma-edge | worst5% | starved | worsened | flicker | HF out/recv | chroma dB |"
+        if cfg_lines:
+            lines.append("configuration of every arm (the numbers below were measured at exactly these):")
+            lines.extend(cfg_lines)
+            lines.append("")
         lines.append(hdr)
         lines.append("|" + "---|" * (hdr.count("|") - 1))
         area = {c: float(S["masks"][c].mean()) for c in CLASSES}

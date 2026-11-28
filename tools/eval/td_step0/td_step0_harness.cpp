@@ -25,6 +25,16 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
+#include <VP-V/modules/repair/temporal_detail/v2/tests/TdV2EvalInputs.h>
+#if defined(TD_HAS_OPT) && !defined(TD_HAS_FABLE)
+#define TD_HAS_FABLE 1
+#endif
+#ifdef TD_HAS_OPT
+// opt track r2/td-opt (ccef8c658+): one settings mapping, the camera-step adapter, the shared camera fitter
+#include <VP-V/modules/control/config/VpvTdV2Settings.h>
+#include <VP-V/modules/motion/estimation/global_model/GlobalModelFit.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2CameraStep.h>
+#endif
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
 
 // GPU mode (production TdV2GpuEngine / TdV2ChromaGpuEngine through libplacebo on D3D11)
@@ -1006,6 +1016,14 @@ namespace
 		Config cfg;
 		bool trueRefs = false;
 		bool adjRefs = false;
+		// intended inputs (P0_prod family, ORP_*): U7 cuts honoured, no forced peaks, prevPeak2 when no next peak, anchor
+		// from U14 composed vectors + direct field (real kDrift). Legacy arms keep the pre-11-28 inputs (labelled).
+		bool intended = false;
+		bool refsAll = false;   // variant: references = Peak + Reference roles (true: I/P/B), confirmed = Peak (true: I/P)
+		bool noCamH = false;    // variant: no P7 camera homographies (step / reference) even when the fitter has them
+		// carry / drift telemetry (proves the memory reference and kDrift are exercised; CPU engine arms)
+		size_t nAnchorUsed = 0, nDriftBarredCells = 0, nHeldOutRejectCells = 0, nDriftReduced = 0;
+		size_t nPrevPeak2 = 0, nDirectField = 0, nCutFrames = 0, nComposedField = 0;
 		bool chromaOracle = false;   // oracle arms: also run the chroma ceiling (Cb, Cr)        // references = the adjacent frames t-1, t+1 (every frame processed)
 		bool chroma = false;
 		bool cdiag = false;
@@ -1049,9 +1067,19 @@ namespace
 	// sourceBits is the stream's (production: SourcePlanes::SourceBitsOf, G8); 10 for every Step-0 stream.
 	Config ProdDefaultCfg()
 	{
+#ifdef TD_HAS_OPT
+		// the renderer's own path (opt track TD-SET-1): profile fields at their defaults, temporal_detail = on
+		VpvRenderer::Fields f;
+		std::string problem;
+		const VpvTdV2Settings::FieldRef* ref = VpvTdV2Settings::Find("temporal_detail");
+		if (ref == nullptr || !VpvTdV2Settings::Assign(f, *ref, "on", problem))
+			std::fprintf(stderr, "P0_prod: cannot set temporal_detail=on through the field path (%s)\n", problem.c_str());
+		Config c = VpvTdV2Settings::ToTdV2Config(f, false);
+#else
 		TdV2RuntimeSettings st;
 		st.mode = Mode::On;
 		Config c = BuildTdV2Config(st, false);
+#endif
 		c.sourceBits = 10;
 		return c;
 	}
@@ -1112,6 +1140,15 @@ namespace
 		else if (m == "subpix") c.enableSubpixelHAttenuationDebias = true;
 		else if (m == "noJoint") c.enableJointCrossBandBound = false;
 		else if (m == "4k60") ApplyRealTime4k60Speedups(c);
+		else if (m == "refsAll") a.refsAll = true;
+		else if (m == "noCamH") a.noCamH = true;
+#ifdef TD_HAS_FABLE
+		else if (m == "fable" || m == "fableFull" || m == "fableMin")
+		{
+			c.estimator = VarianceEstimator::FableEnergy;
+			c.fableForm = (m == "fableFull") ? FableForm::Full : (m == "fableMin" ? FableForm::MinGuarded : FableForm::Antisymmetric);
+		}
+#endif
 		else return false;
 		return true;
 	}
@@ -1140,7 +1177,7 @@ namespace
 		Config k3 = BaseCfg(); k3.pixelBoundKappa = 3.0;
 		a.kind = ArmKind::Engine;
 		if (n == "Off") { a.cfg = MakePreset(Preset::Reference, Mode::Off); }
-		else if (n == "P0_prod") a.cfg = ProdDefaultCfg();
+		else if (n == "P0_prod") { a.cfg = ProdDefaultCfg(); a.intended = true; }
 		else if (n == "B1_default_k1") a.cfg = BaseCfg();
 		else if (n == "B2_default_k2") a.cfg = k2;
 		else if (n == "B3_default_k3") a.cfg = k3;
@@ -1187,7 +1224,7 @@ namespace
 		// pooling) - which part of the engine's structure costs the ceiling
 		else if (n.rfind("ORP_", 0) == 0)
 		{
-			a.kind = ArmKind::OracleConvex; a.trueRefs = true; a.cfg = ProdDefaultCfg();
+			a.kind = ArmKind::OracleConvex; a.trueRefs = true; a.cfg = ProdDefaultCfg(); a.intended = true;
 			OracleOpts o{ true, true, a.cfg.pixelBoundKappa };
 			if (n == "ORP_all") {}
 			else if (n == "ORP_none") o.engineLike = false;
@@ -1237,6 +1274,7 @@ int main(int argc, char** argv)
 
 	// ---- frames.csv (labels from prep: true peaks / refs)
 	std::map<int, std::array<int, 3>> truth; // idx -> {truePeak, truePrev, trueNext}
+	std::map<int, char> frameType;           // idx -> encoder / decoder picture type (I, P, B = referenced B, b)
 	{
 		std::ifstream f(cfgKv.S("frames_csv"));
 		std::string line;
@@ -1246,6 +1284,7 @@ int main(int argc, char** argv)
 			auto c = Split(line, ',');
 			if (c.size() < 11) continue;
 			truth[std::atoi(c[0].c_str())] = { std::atoi(c[7].c_str()), std::atoi(c[8].c_str()), std::atoi(c[9].c_str()) };
+			frameType[std::atoi(c[0].c_str())] = c[2].empty() ? '?' : c[2][0];
 		}
 	}
 	auto isTruePeak = [&](int t) { auto it = truth.find(t); return it != truth.end() && it->second[0] != 0; };
@@ -1276,6 +1315,46 @@ int main(int argc, char** argv)
 			th.emplace_back([&]() { for (int i = next++; i < n; i = next++) fn(i); });
 		for (auto& x : th) x.join();
 	};
+	// ================================================================ PASS 0: U7 cuts (shared judge, received luma)
+	TdV2::EvalInputs::CutDetector cuts;
+	{
+		const std::string cutsPath = outDir + "\\cuts.csv";
+		std::ifstream cf(cutsPath);
+		if (cf.good())
+		{
+			std::string line; std::getline(cf, line);
+			while (std::getline(cf, line)) { auto c = Split(line, ','); if (c.size() >= 2) cuts.SetKnown(static_cast<uint64_t>(std::atoll(c[0].c_str())), std::atoi(c[1].c_str()) != 0); }
+		}
+		else
+		{
+			const auto t0c = Clock::now();
+			PipeDecoder dec;
+			if (!dec.Open(ffmpeg, encPath, av1, W, H)) { LOG("cannot open %s", encPath.c_str()); return 3; }
+			TdV2Plane y(W, H, 0.0);
+			for (int t = 0; t <= lastNeeded + 1; ++t)
+			{
+				Raw10 raw;
+				if (!dec.Next(raw)) break;
+				if (t < decodeFrom - kContractBackRefs - 1) continue;
+				for (size_t i = 0; i < y.v.size(); ++i) y.v[i] = raw.y[i];
+				cuts.Push(static_cast<uint64_t>(t), y, 10);
+			}
+			dec.Close();
+			std::FILE* cfo = std::fopen(cutsPath.c_str(), "w");
+			std::fprintf(cfo, "idx,cut\n");
+			int nCut = 0;
+			for (const auto& kv : cuts.All()) { std::fprintf(cfo, "%llu,%d\n", static_cast<unsigned long long>(kv.first), kv.second ? 1 : 0); nCut += kv.second ? 1 : 0; }
+			std::fclose(cfo);
+			LOG("pass0: U7 cut judge over %zu frames: %d cut(s) in %.1f s", cuts.All().size(), nCut, Secs(t0c));
+		}
+	}
+	auto cutBetween = [&](int a, int b) // a cut at any frame s with a < s <= b (a reference at a must not serve b)
+	{
+		if (a > b) std::swap(a, b);
+		for (int s2 = a + 1; s2 <= b; ++s2) if (cuts.CutAt(static_cast<uint64_t>(s2))) return true;
+		return false;
+	};
+
 	// ================================================================ PASS 1: blind roles (production detector)
 	const std::string rolesPath = outDir + "\\blind_roles.csv";
 	std::map<int, int> blindRole;   // idx -> QualityPattern::FrameRole as int
@@ -1370,7 +1449,8 @@ int main(int argc, char** argv)
 				if (b.hasPrev)
 					as = MeasureAlignedSharpnessFromCellEnergies(b.cM, b.cH, b.pM, b.pH, b.mv.vx, b.mv.vy, b.trust, nullptr, &b.fd->retGrain, 10,
 					                                             nb.exactCopyFracPrev1, nb.exactCopyFracPrev2);
-				const FrameRoleEvidence ev = tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(idxs[i]), as, nullptr, false, false, 10);
+				const FrameRoleEvidence ev = tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(idxs[i]), as, nullptr,
+				                                                              cuts.CutAt(static_cast<uint64_t>(idxs[i])), false, 10);
 				record(det.PushAndClassify(ev));
 				p2 = p1; p1 = b.fd->recvY.v;
 			}
@@ -1405,6 +1485,55 @@ int main(int argc, char** argv)
 	}
 	auto blindPrev = [&](int t) { for (int j = t - 1; j >= decodeFrom; --j) if (isBlindPeak[j]) return j; return -1; };
 	auto blindNext = [&](int t) { for (int j = t + 1; j <= (std::min)(lastNeeded, t + kContractAheadCeiling); ++j) if (isBlindPeak[j]) return j; return -1; };
+	// intended inputs: the detector's peaks only (no forced peak: the P15 producer reports roles, it never invents a peak),
+	// references within the reach and never across a U7 cut; refsAll variant also takes Reference-role frames (true: I/P/B)
+	auto isPeakI = [&](int t, bool truth_, bool all) -> bool
+	{
+		if (truth_)
+		{
+			if (!all) return isTruePeak(t);
+			const auto it = frameType.find(t);
+			return it != frameType.end() && (it->second == 'I' || it->second == 'P' || it->second == 'B');
+		}
+		const auto it = blindRole.find(t);
+		if (it == blindRole.end()) return false;
+		const auto role = static_cast<QualityPattern::FrameRole>(it->second);
+		return role == QualityPattern::FrameRole::Peak || (all && role == QualityPattern::FrameRole::Reference);
+	};
+	auto isConfirmedI = [&](int t, bool truth_, bool all) -> bool
+	{
+		if (!all) return isPeakI(t, truth_, false); // every peak is confirmed at the 4-ahead design point (lead >= 2)
+		if (truth_) { const auto it = frameType.find(t); return it != frameType.end() && (it->second == 'I' || it->second == 'P'); }
+		const auto it = blindRole.find(t);
+		return it != blindRole.end() && static_cast<QualityPattern::FrameRole>(it->second) == QualityPattern::FrameRole::Peak;
+	};
+	auto prevI = [&](int t, bool truth_, bool all, int reach) -> int
+	{
+		for (int j = t - 1; j >= (std::max)(decodeFrom, t - reach); --j)
+		{
+			if (cuts.CutAt(static_cast<uint64_t>(j + 1))) return -1; // a cut between j and t
+			if (isPeakI(j, truth_, all)) return j;
+		}
+		return -1;
+	};
+	auto nextI = [&](int t, bool truth_, bool all) -> int
+	{
+		for (int j = t + 1; j <= (std::min)(lastNeeded, t + kContractAheadCeiling); ++j)
+		{
+			if (cuts.CutAt(static_cast<uint64_t>(j))) return -1;
+			if (isPeakI(j, truth_, all)) return j;
+		}
+		return -1;
+	};
+	auto lastConfirmedI = [&](int t, bool truth_, bool all, int maxAge) -> int
+	{
+		for (int j = t - 1; j >= (std::max)(decodeFrom, t - maxAge); --j)
+		{
+			if (cuts.CutAt(static_cast<uint64_t>(j + 1))) return -1;
+			if (isConfirmedI(j, truth_, all)) return j;
+		}
+		return -1;
+	};
 	{
 		std::FILE* pf = std::fopen((outDir + "\\peaks.csv").c_str(), "w");
 		std::fprintf(pf, "idx,blind_peak,blind_prev,blind_next,true_peak,true_prev,true_next\n");
@@ -1496,7 +1625,38 @@ int main(int argc, char** argv)
 		return mf.get();
 	};
 
+	// U14 composed vectors over the harness's adjacent pairs (the IPairSource the lanes are meant to provide)
+	std::map<std::pair<int, int>, std::shared_ptr<CellMotionField>> adjCache;
+	int composeFailLogged = 0;
+	auto composer = std::make_unique<TdV2::EvalInputs::Composer>(
+		[&](int from, int to) -> std::shared_ptr<const CellMotionField>
+		{
+			auto it = adjCache.find({ from, to });
+			return it == adjCache.end() ? nullptr : it->second;
+		}, W, H, cellPx);
 	double secShared = 0.0, secMotion = 0.0;
+	std::map<int, Homography3x3> stepH; // t -> P7 step homography H_{t -> t-1} (invalid when the fitter has none)
+	size_t camFits = 0, camValid = 0;
+	bool cameraWanted = false;
+	for (const auto& ap : arms) if (ap->intended && !ap->noCamH && ap->kind == ArmKind::Engine) cameraWanted = true;
+#ifdef TD_HAS_OPT
+	CameraModel::Fitter fitterInst;
+	CameraModel::Fitter* cameraFitter = &fitterInst;
+#endif
+	auto chainH = [&](int cur, int ref) -> Homography3x3 // H_{cur -> ref}, ref < cur, composed single-resample
+	{
+		Homography3x3 h;
+		if (ref >= cur) return h;
+		// H_{cur->ref} = H_{ref+1->ref} * ... * H_{cur->cur-1}: build from the reference side, Compose(H_{prev->key}, H_{cur->prev})
+		for (int s2 = ref + 1; s2 <= cur; ++s2)
+		{
+			auto it = stepH.find(s2);
+			if (it == stepH.end() || !it->second.valid) return Homography3x3{};
+			h = (s2 == ref + 1) ? it->second : Homography3x3::Compose(h, it->second);
+			if (!h.valid) return Homography3x3{};
+		}
+		return h;
+	};
 	// CPU-vs-GPU cross-check: when arm "X" and "X+gpu" both run, compare their luma outputs per frame
 	std::map<std::string, TdV2Plane> lastOutByBase;
 	std::map<std::string, std::pair<double, double>> xcheck; // base -> (max abs diff, sum of per-frame mean abs diff)
@@ -1509,6 +1669,10 @@ int main(int argc, char** argv)
 		if (!ensure((std::min)(lastNeeded, t + kContractAheadCeiling))) { LOG("decode ended early at %d", nextDecode); break; }
 		for (auto it = ring.begin(); it != ring.end();) { if (it->first < t - kContractBackRefs - 1) it = ring.erase(it); else ++it; }
 		for (auto it = mcache.begin(); it != mcache.end();) { if (it->first.first < t) it = mcache.erase(it); else ++it; }
+		for (auto it = adjCache.begin(); it != adjCache.end();) { if ((std::max)(it->first.first, it->first.second) < t - kContractBackRefs - 1) it = adjCache.erase(it); else ++it; }
+		composer->Prune(t);
+		for (auto it = stepH.begin(); it != stepH.end();) { if (it->first < t - kContractBackRefs - 1) it = stepH.erase(it); else ++it; }
+		if (cuts.CutAt(static_cast<uint64_t>(t))) composer->Invalidate(); // an epoch cause: no chain across a cut
 		const FrameData& cur = *ring[t];
 		const bool inWin = (t >= winStart && t < winEnd);
 		TdV2Plane mY, mCb, mCr;
@@ -1521,20 +1685,47 @@ int main(int argc, char** argv)
 			std::fwrite(rec.data(), sizeof(float), rec.size(), recvOut);
 		}
 		// reference sets per arm, then every needed motion field once, in parallel
-		struct ArmRefs { bool peak; int pr, nx; };
+		struct ArmRefs { bool peak = false; int pr = -1, nx = -1, pr2 = -1, lc = -1; bool confirmed = false; };
 		std::vector<ArmRefs> armRefs(arms.size());
 		std::set<std::pair<int, int>> needPairs;
+		std::set<int> needChains; // anchor offsets t - lc to compose through U14
 		for (size_t ai = 0; ai < arms.size(); ++ai)
 		{
 			const Arm& a = *arms[ai];
 			ArmRefs r;
-			r.peak = a.adjRefs ? false : (a.trueRefs ? isTruePeak(t) : isBlindPeak.at(t));
-			r.pr = a.adjRefs ? (t - 1 >= decodeFrom ? t - 1 : -1) : (a.trueRefs ? truePrev(t) : blindPrev(t));
-			r.nx = a.adjRefs ? (t + 1 <= lastNeeded ? t + 1 : -1) : (a.trueRefs ? trueNext(t) : blindNext(t));
+			if (a.intended)
+			{
+				const bool tr = a.trueRefs;
+				r.peak = a.adjRefs ? false : isPeakI(t, tr, a.refsAll);
+				r.pr = a.adjRefs ? ((t - 1 >= decodeFrom && !cutBetween(t - 1, t)) ? t - 1 : -1) : prevI(t, tr, a.refsAll, kContractBackRefs);
+				r.nx = a.adjRefs ? ((t + 1 <= lastNeeded && !cutBetween(t, t + 1)) ? t + 1 : -1) : nextI(t, tr, a.refsAll);
+				// one-sided valley: the engine's optional second past peak (A1 partner when nextPeak is absent)
+				if (!a.adjRefs && r.nx < 0 && r.pr >= 0)
+				{
+					const int p2 = prevI(r.pr, tr, a.refsAll, kContractBackRefs);
+					if (p2 >= 0 && t - p2 <= kContractBackRefs) r.pr2 = p2;
+				}
+				r.confirmed = !a.adjRefs && isConfirmedI(t, tr, a.refsAll);
+				if (a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry)
+					r.lc = lastConfirmedI(t, tr, a.refsAll, a.cfg.maxAnchorAgeFrames);
+			}
+			else
+			{
+				r.peak = a.adjRefs ? false : (a.trueRefs ? isTruePeak(t) : isBlindPeak.at(t));
+				r.pr = a.adjRefs ? (t - 1 >= decodeFrom ? t - 1 : -1) : (a.trueRefs ? truePrev(t) : blindPrev(t));
+				r.nx = a.adjRefs ? (t + 1 <= lastNeeded ? t + 1 : -1) : (a.trueRefs ? trueNext(t) : blindNext(t));
+				r.confirmed = r.peak;
+			}
 			armRefs[ai] = r;
 			if (!r.peak && r.pr >= 0) needPairs.insert({ t, r.pr });
 			if (!r.peak && r.nx >= 0) needPairs.insert({ t, r.nx });
-			if (r.peak && r.pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) needPairs.insert({ t, r.pr });
+			if (!r.peak && r.pr2 >= 0) needPairs.insert({ t, r.pr2 });
+			if (!a.intended && r.peak && r.pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) needPairs.insert({ t, r.pr });
+			if (a.intended && r.lc >= 0)
+			{
+				needChains.insert(t - r.lc);
+				if (r.confirmed) needPairs.insert({ t, r.lc }); // the DIRECT field for kDrift
+			}
 		}
 		{
 			const auto tm = Clock::now();
@@ -1546,6 +1737,63 @@ int main(int argc, char** argv)
 				res[i] = std::make_shared<CellMotionField>(EstimateFbMotion(ring.at(todo[i].first)->clean, ring.at(todo[i].second)->clean, cellPx, 20));
 			});
 			for (size_t i = 0; i < todo.size(); ++i) mcache[todo[i]] = res[i];
+			secMotion += Secs(tm);
+		}
+#ifdef TD_HAS_OPT
+		// P7 for this frame: the shared camera fitter on the adjacent pair (t-1 -> t) of the harness vectors
+		if (cameraWanted && !stepH.count(t) && ring.count(t - 1) && !cuts.CutAt(static_cast<uint64_t>(t)))
+		{
+			for (const auto& pq : { std::make_pair(t - 1, t), std::make_pair(t, t - 1) })
+				if (!adjCache.count(pq))
+					adjCache[pq] = std::make_shared<CellMotionField>(EstimateFbMotion(ring.at(pq.first)->clean, ring.at(pq.second)->clean, cellPx, 20));
+			const CellMotionField& fw = *adjCache.at({ t - 1, t });   // forward: frame t-1 -> t (on t-1's grid)
+			const CellMotionField& bw = *adjCache.at({ t, t - 1 });   // backward: frame t -> t-1
+			const size_t n = static_cast<size_t>(cw) * ch;
+			std::vector<float> fx(n), fy(n), ft(n), bx(n), by(n), bt(n);
+			for (size_t i = 0; i < n; ++i)
+			{
+				fx[i] = static_cast<float>(fw.vx[i]); fy[i] = static_cast<float>(fw.vy[i]); ft[i] = fw.valid[i] ? 1.0f : 0.0f;
+				bx[i] = static_cast<float>(bw.vx[i]); by[i] = static_cast<float>(bw.vy[i]); bt[i] = bw.valid[i] ? 1.0f : 0.0f;
+			}
+			CameraModel::PairInput pin;
+			pin.gridW = cw; pin.gridH = ch; pin.blockSize = cellPx;
+			pin.picture.left = 0; pin.picture.top = 0; pin.picture.right = W; pin.picture.bottom = H;
+			pin.fwdX = fx.data(); pin.fwdY = fy.data(); pin.fwdTrust = ft.data();
+			pin.bwdX = bx.data(); pin.bwdY = by.data(); pin.bwdTrust = bt.data();
+			pin.seq = static_cast<uint64_t>(t); pin.pairFrom = static_cast<uint64_t>(t - 1); pin.pairTo = static_cast<uint64_t>(t);
+			pin.pairSeconds = 1.0 / fps;
+			const CameraModel::CameraMotion cm = cameraFitter->Fit(pin);
+			stepH[t] = TdV2::StepHomographyFromCamera(cm, ActiveRect::Full(W, H));
+			camValid += stepH[t].valid ? 1u : 0u;
+			++camFits;
+		}
+#endif
+		std::map<int, CellMotionField> composedByOffset; // k -> U14 composed field t -> t - k
+		if (!needChains.empty())
+		{
+			const auto tm = Clock::now();
+			const int kMax = *needChains.rbegin();
+			// adjacent pairs (s -> s-1) and their reverses for U14's landing check, computed once, in parallel
+			std::vector<std::pair<int, int>> todo;
+			for (int s2 = t; s2 > t - kMax; --s2)
+			{
+				if (!ring.count(s2) || !ring.count(s2 - 1)) continue;
+				if (!adjCache.count({ s2, s2 - 1 })) todo.push_back({ s2, s2 - 1 });
+				if (!adjCache.count({ s2 - 1, s2 })) todo.push_back({ s2 - 1, s2 });
+			}
+			std::vector<std::shared_ptr<CellMotionField>> res(todo.size());
+			parallelFor(static_cast<int>(todo.size()), [&](int i)
+			{
+				res[i] = std::make_shared<CellMotionField>(EstimateFbMotion(ring.at(todo[i].first)->clean, ring.at(todo[i].second)->clean, cellPx, 20));
+			});
+			for (size_t i = 0; i < todo.size(); ++i) adjCache[todo[i]] = res[i];
+			for (int k : needChains)
+			{
+				CellMotionField f;
+				std::string why;
+				if (composer->ComposedBack(t, k, f, &why)) composedByOffset[k] = std::move(f);
+				else if (composeFailLogged++ < 5) LOG("U14 composed t=%d k=%d refused: %s", t, k, why.c_str());
+			}
 			secMotion += Secs(tm);
 		}
 		std::mutex xMu;
@@ -1560,7 +1808,7 @@ int main(int argc, char** argv)
 			const int nx = armRefs[ai].nx;
 			const CellMotionField* pm = (!peak && pr >= 0) ? motionGet(t, pr) : nullptr;
 			const CellMotionField* nm = (!peak && nx >= 0) ? motionGet(t, nx) : nullptr;
-			const CellMotionField* anchorMv = (peak && pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) ? motionGet(t, pr) : nullptr;
+			const CellMotionField* anchorMv = (!a.intended && peak && pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) ? motionGet(t, pr) : nullptr;
 			TdV2Plane outY = cur.recvY, outCb = cur.recvCb, outCr = cur.recvCr;
 			if (a.kind == ArmKind::Engine && a.boxFmt != 0)
 			{
@@ -1620,9 +1868,36 @@ int main(int argc, char** argv)
 				in.retainedGrainVar = cur.retGrain;
 				in.frameRole = a.trueRefs ? (peak ? QualityPattern::FrameRole::Peak : QualityPattern::FrameRole::NonReference)
 				                          : static_cast<QualityPattern::FrameRole>(blindRole.count(t) ? blindRole.at(t) : 0);
-				in.isConfirmedPeak = peak;
+				in.isConfirmedPeak = armRefs[ai].confirmed;
 				in.exportCellDiagnostics = a.cdiag && inWin && !peak;
-				if (pm != nullptr)
+				if (a.intended)
+				{
+					// intended inputs: U7 cut flag, references as selected (never across a cut), prevPeak2 on one-sided valleys,
+					// the anchor's composed field (U14) and, at a confirmed peak, the separate direct field (real kDrift)
+					in.isCutOrSpanInvalid = cuts.CutAt(static_cast<uint64_t>(t));
+					if (pm != nullptr) { in.prevPeak.cleanPlane = &ring.at(pr)->clean; in.prevPeak.motion = pm; in.prevPeak.frameSpan = t - pr; }
+					if (!a.noCamH)
+					{
+						auto sh = stepH.find(t);
+						if (sh != stepH.end()) in.stepCameraHomography = sh->second;
+						if (pm != nullptr) { const Homography3x3 hp = chainH(t, pr); if (hp.valid) { in.prevPeak.cameraHomography = hp; in.prevPeak.hasCameraHomography = true; } }
+					}
+					const int pr2 = armRefs[ai].pr2;
+					const CellMotionField* pm2 = (!peak && pr2 >= 0) ? motionGet(t, pr2) : nullptr;
+					if (pm2 != nullptr)
+					{
+						in.prevPeak2.cleanPlane = &ring.at(pr2)->clean; in.prevPeak2.motion = pm2; in.prevPeak2.frameSpan = t - pr2;
+						if (!a.noCamH) { const Homography3x3 h2 = chainH(t, pr2); if (h2.valid) { in.prevPeak2.cameraHomography = h2; in.prevPeak2.hasCameraHomography = true; } }
+					}
+					const int lc = armRefs[ai].lc;
+					if (lc >= 0 && composedByOffset.count(t - lc))
+					{
+						in.hasAnchorComposedMotion = true; in.anchorComposedMotion = composedByOffset.at(t - lc); in.anchorFrameSpan = t - lc;
+						const CellMotionField* direct = armRefs[ai].confirmed ? motionGet(t, lc) : nullptr;
+						if (direct != nullptr) { in.hasDirectPeakToPeakMotion = true; in.directPeakToPeakMotion = *direct; }
+					}
+				}
+				else if (pm != nullptr)
 				{
 					in.prevPeak.cleanPlane = &ring.at(pr)->clean; in.prevPeak.motion = pm; in.prevPeak.frameSpan = t - pr;
 					if (a.cfg.enableAnchoredCarry) { in.hasAnchorComposedMotion = true; in.anchorComposedMotion = *pm; in.anchorFrameSpan = t - pr; }
@@ -1645,7 +1920,17 @@ int main(int argc, char** argv)
 					r.lumaActiveRefCount = 0;
 				}
 				else
+				{
 					r = a.eng->ProcessFrame(in);
+					a.nAnchorUsed += r.anchoredCarryUsed ? 1u : 0u;
+					a.nDriftBarredCells += r.driftBarredCells;
+					a.nHeldOutRejectCells += r.anchoredCarryHeldOutRejectCells;
+					a.nDriftReduced += r.driftReducedSearchUsed ? 1u : 0u;
+				}
+				a.nPrevPeak2 += in.prevPeak2.cleanPlane != nullptr ? 1u : 0u;
+				a.nDirectField += in.hasDirectPeakToPeakMotion ? 1u : 0u;
+				a.nComposedField += in.hasAnchorComposedMotion ? 1u : 0u;
+				a.nCutFrames += in.isCutOrSpanInvalid ? 1u : 0u;
 				if (!peak && !r.outputY.Empty()) outY = r.outputY;
 				if (!peak && (a.ceng || a.gceng))
 				{
@@ -1783,12 +2068,27 @@ int main(int argc, char** argv)
 		for (auto& ap : arms)
 		{
 			const char* kind = ap->kind == ArmKind::Engine ? "engine" : (ap->kind == ArmKind::OracleConvex ? "oracle_convex" : (ap->kind == ArmKind::OracleLs ? "oracle_ls" : "other"));
+			std::fprintf(rj, "carry=%s anchor_used_frames=%zu composed_field_frames=%zu direct_field_frames=%zu drift_barred_cells=%zu held_out_reject_cells=%zu drift_reduced_frames=%zu prevpeak2_frames=%zu cut_frames=%zu\n",
+			             ap->name.c_str(), ap->nAnchorUsed, ap->nComposedField, ap->nDirectField, ap->nDriftBarredCells, ap->nHeldOutRejectCells,
+			             ap->nDriftReduced, ap->nPrevPeak2, ap->nCutFrames);
+			std::fprintf(rj, "arminputs=%s %s\n", ap->name.c_str(), ap->intended
+			             ? (ap->refsAll ? "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAll-variant(refs Peak+Reference, confirmed Peak)"
+			                            : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift)")
+			             : "legacy(pre-11-28: forced peak every 8, anchor field == prev-peak field, kDrift 0, no U7, no prevPeak2)");
 			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f] cfg=[%s]\n",
 			             ap->name.c_str(), kind, ap->gpu ? "gpu_production_engine(ProcessFrame,cpu_staging)" : "cpu", ap->trueRefs ? "true_peaks" : (ap->adjRefs ? "adjacent" : "blind_peaks"),
 			             ap->chroma ? 1 : 0, ap->boxFmt, ap->oo.engineLike ? 1 : 0, ap->oo.gate ? 1 : 0, ap->oo.pool ? 1 : 0, ap->oo.huber ? 1 : 0, ap->oo.bound ? 1 : 0,
 			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ConfigDump(ap->cfg).c_str());
 		}
 		for (auto& x : xcheck) std::fprintf(rj, "xcheck=%s frames=%d max_abs=%.6g mean_abs=%.6g\n", x.first.c_str(), xcheckN[x.first], x.second.first, x.second.second / (std::max)(1, xcheckN[x.first]));
+		std::fprintf(rj, "camera=fits %zu valid %zu (shared CameraModel::Fitter on the harness pairs; P7 step + prev-side reference homographies; next side: vectors until the forward adapter)%s\n",
+		             camFits, camValid,
+#ifdef TD_HAS_OPT
+		             ""
+#else
+		             " [harness built without TD_HAS_OPT: no camera input]"
+#endif
+		);
 		if (G) std::fprintf(rj, "gpu_adapter=%s%s\n", G->adapter.c_str(), G->software ? " (software)" : "");
 		std::fclose(rj);
 	}
