@@ -1265,6 +1265,24 @@ namespace TdV2
 		return 0.0;
 	}
 
+	// Pass 5 (Lever 1): Un-clamp proven orthogonal bi-prediction (betaBiPred > 0) inside A3_ConservativeMin.
+	// Smoothly blends min(cA1, cA2) toward cA1 by betaBiPred in [0, 1]:
+	//   - betaBiPred == 0 (unaligned or non-bi-predicted cells): bit-identical to EstimateC_A3(cA1, cA2).
+	//   - betaBiPred == 1 (proven opposite-sign bi-predicted valley with aligned M-band refs): trusts cA1.
+	//   - Strictly <= cA1 everywhere so blurrier-ref abstention (cA1 == 0) remains exact 0.0.
+	inline double SelectBlindCWithBiPred(VarianceEstimator est, double cA1, double cA2, double betaBiPred)
+	{
+		if (est != VarianceEstimator::A3_ConservativeMin)
+			return SelectBlindC(est, cA1, cA2);
+		const double a1 = (std::isfinite(cA1) && cA1 > 0.0) ? cA1 : 0.0;
+		const double a2 = (std::isfinite(cA2) && cA2 > 0.0) ? cA2 : 0.0;
+		const double cMin = (a1 < a2) ? a1 : a2;
+		const double b = (std::isfinite(betaBiPred) && betaBiPred > 0.0)
+			? (betaBiPred > 1.0 ? 1.0 : betaBiPred)
+			: 0.0;
+		return cMin + b * (a1 - cMin);
+	}
+
 	// ---- STRICT & CELL Residual Projection (refs/111 s5; Owner Q1) ----
 
 	// Project one transform coefficient `blendedCoeff` against its received quantized residual `sentCoeff`
@@ -1570,8 +1588,10 @@ namespace TdV2
 			const double w = h[6] * x + h[7] * y + h[8];
 			if (!std::isfinite(w) || std::fabs(w) <= kHomographyDenominatorFloor)
 				return false;
-			const double sx = (h[0] * x + h[1] * y + h[2]) / w;
-			const double sy = (h[3] * x + h[4] * y + h[5]) / w;
+			const double safeW = (std::fabs(w) > kHomographyDenominatorFloor) ? w : 1.0;
+			const double invW = 1.0 / safeW;
+			const double sx = (h[0] * x + h[1] * y + h[2]) * invW;
+			const double sy = (h[3] * x + h[4] * y + h[5]) * invW;
 			if (!std::isfinite(sx) || !std::isfinite(sy))
 				return false;
 			outSx = sx;

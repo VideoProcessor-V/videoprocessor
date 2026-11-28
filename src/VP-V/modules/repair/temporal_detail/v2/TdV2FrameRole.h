@@ -1236,7 +1236,8 @@ namespace TdV2
 		int sourceBits,
 		double& outSparsityPi0,
 		size_t& outTexturedBlocks,
-		const ActiveRect* activeRect = nullptr)
+		const ActiveRect* activeRect = nullptr,
+		double scalarGrainVar = 0.0)
 	{
 		outSparsityPi0 = 0.0;
 		outTexturedBlocks = 0;
@@ -1247,7 +1248,9 @@ namespace TdV2
 
 		const double dScale = DepthScale(sourceBits);
 		const double halfLsb = 0.5 * dScale;
-		const double minTexturedAcEnergy = 63.0 * (dScale * dScale) / 12.0;
+		const double effGrainVar = (std::isfinite(scalarGrainVar) && scalarGrainVar > 0.0) ? scalarGrainVar : 0.0;
+		const double baseQuantVar = (dScale * dScale) / 12.0;
+		const double minTexturedAcEnergy = 63.0 * (baseQuantVar + effGrainVar);
 
 		const int rx0 = (activeRect != nullptr && activeRect->IsValid(w, h)) ? activeRect->x0 : 0;
 		const int ry0 = (activeRect != nullptr && activeRect->IsValid(w, h)) ? activeRect->y0 : 0;
@@ -1339,7 +1342,8 @@ namespace TdV2
 		bool& outHasBidir,
 		size_t& outCellCount,
 		const ActiveRect* activeRect = nullptr,
-		const uint8_t* trustedCellMask = nullptr)
+		const uint8_t* trustedCellMask = nullptr,
+		double scalarGrainVar = 0.0)
 	{
 		outInnovationRatio = 0.0;
 		outBidirAsymmetryRatio = 0.0;
@@ -1357,6 +1361,7 @@ namespace TdV2
 		const double quantSigma = dScale / std::sqrt(12.0);
 		if (!(quantSigma > 0.0))
 			return false;
+		const double grainFloor = (std::isfinite(scalarGrainVar) && scalarGrainVar > 0.0) ? scalarGrainVar : 0.0;
 
 		const int rx0 = (activeRect != nullptr && activeRect->IsValid(w, h)) ? activeRect->x0 : 0;
 		const int ry0 = (activeRect != nullptr && activeRect->IsValid(w, h)) ? activeRect->y0 : 0;
@@ -1430,13 +1435,18 @@ namespace TdV2
 					continue;
 
 				const double invN = 1.0 / static_cast<double>(cnt);
-				const double rmsPrev = std::sqrt(sumPrev2 * invN);
+				// Pass 5 (Lever 4): Subtract exact uncorrelated noise floor (2*grainFloor on pairwise diffs,
+				// 1.5*grainFloor on midpoint diff) to eliminate the sqrt(1.5/2.0)=0.866 fake valley bias on heavy grain.
+				const double varPrevClean = (std::max)(0.0, sumPrev2 * invN - 2.0 * grainFloor);
+				const double rmsPrev = std::sqrt(varPrevClean);
 				innovRatios.push_back(rmsPrev / quantSigma);
 
 				if (nextWarpedCleanY != nullptr)
 				{
-					const double rmsNext = std::sqrt(sumNext2 * invN);
-					const double rmsMid = std::sqrt(sumMid2 * invN);
+					const double varNextClean = (std::max)(0.0, sumNext2 * invN - 2.0 * grainFloor);
+					const double varMidClean = (std::max)(0.0, sumMid2 * invN - 1.5 * grainFloor);
+					const double rmsNext = std::sqrt(varNextClean);
+					const double rmsMid = std::sqrt(varMidClean);
 					const double avgSide = 0.5 * (rmsPrev + rmsNext);
 					if (avgSide > quantSigma)
 						bidirRatios.push_back(RampMath::Clamp01(rmsMid / avgSide));
@@ -1509,7 +1519,7 @@ namespace TdV2
 		if (cfg.enableAcSparsity)
 		{
 			sig.hasAcSparsity = MeasureCleanAcSparsityPi0(
-				curCleanY, w, h, sourceBits, sig.acSparsityPi0, sig.texturedAcBlocks, activeRect);
+				curCleanY, w, h, sourceBits, sig.acSparsityPi0, sig.texturedAcBlocks, activeRect, scalarGrainVar);
 			if (sig.hasAcSparsity)
 			{
 				scoreSum += RampMath::Clamp01(1.0 - sig.acSparsityPi0);
@@ -1522,7 +1532,7 @@ namespace TdV2
 			sig.hasInnovation = MeasureCleanInnovationAndBidirAsymmetry(
 				curCleanY, prevWarpedCleanY, nextWarpedCleanY, w, h, cellPx, sourceBits,
 				sig.innovationResetRatio, sig.bidirAsymmetryRatio, sig.hasBidirAsymmetry,
-				sig.innovationCells, activeRect, trustedCellMask);
+				sig.innovationCells, activeRect, trustedCellMask, scalarGrainVar);
 			if (sig.hasInnovation)
 			{
 				scoreSum += NormalizeInnovationCue(sig.innovationResetRatio, innovationWindowMedian);
@@ -2866,6 +2876,36 @@ namespace TdV2
 			{
 				isPeak = true;
 				dec.cadencePromotedPeak = true;
+			}
+
+			// Pass 5 (Lever 4): AlignedSharpness precision gate on individual ForensicPeakV2 peak promotions.
+			// When alignedSharpnessScore is available for the sliding window, block false peak promotion on
+			// motion/grain-spiked valleys that are strictly blurrier than the window's aligned-sharpness median.
+			if (isPeak && forensicCfg_.enableForensicGopPeakV2 &&
+			    target.hasAlignedSharpness && std::isfinite(target.alignedSharpnessScore))
+			{
+				std::vector<double> alignedScores;
+				alignedScores.reserve(window_.size());
+				for (size_t i = 0; i < window_.size(); ++i)
+				{
+					const FrameRoleEvidence& we = window_[i].ev;
+					if (we.isFade || we.isFlash)
+						continue;
+					uint8_t cf = 0;
+					if (i != targetIdx && (we.isPulldownRepeat || IsExactCopy(we, cf)))
+						continue;
+					if (we.hasAlignedSharpness && std::isfinite(we.alignedSharpnessScore))
+						alignedScores.push_back(RampMath::Clamp01(we.alignedSharpnessScore));
+				}
+				if (alignedScores.size() >= 2u)
+				{
+					const double alignedMed = RobustStats::Median(alignedScores, RobustStats::MedianRule::MeanOfMiddle);
+					if (RampMath::Clamp01(target.alignedSharpnessScore) + quantScoreFloor < alignedMed)
+					{
+						isPeak = false;
+						dec.cadencePromotedPeak = false;
+					}
+				}
 			}
 
 			if (isPeak)

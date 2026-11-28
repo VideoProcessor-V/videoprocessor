@@ -2392,6 +2392,7 @@ bool isDefocused = ((expFocusBits & 2) != 0);
 bool isFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 
 bool cellNonFinite = false;
+bool cellStepScaleBad = false;
 bool cellSingular = false;
 bool cellSingleRefA2 = false;
 
@@ -2413,7 +2414,7 @@ else retGVar[1] = rawGvCr;
 
 float rawStepScale = (u_cell_prior_has_step_scale > 0.5) ? priorTexel.z : 1.0;
 float cellStepScale = 0.0;
-if (td_is_bad(rawStepScale) || !(rawStepScale > 0.0)) cellNonFinite = true;
+if (td_is_bad(rawStepScale) || !(rawStepScale > 0.0)) { cellNonFinite = true; cellStepScaleBad = true; }
 else cellStepScale = clamp(rawStepScale, TD_STEP_SCALE_MIN, TD_STEP_SCALE_MAX);
 float cellStepScaleSq = cellStepScale * cellStepScale;
 
@@ -2604,7 +2605,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
 		constexpr const char* kPassChromaMergeSolvePart2b = R"GLSL(
         vec4 wOut = vec4(0.0);
         vec4 diagOut = vec4(0.0, 0.0, 0.0, blockOwnU);
-        if (!isFace && nPool > 0.5)
+        if (!isFace && !cellStepScaleBad && nPool > 0.5)
         {
             float invN = 1.0 / nPool;
             float C[3][3];
@@ -2686,12 +2687,13 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 }
                 cA2 = min(cA2, C[k][k]);
                 float cA1 = cA2;
+                float betaBiPred = 0.0;
                 if (partner >= 0)
                 {
                     float cRawBase = C[k][partner] - gTerm;
                     float cRaw = cRawBase;
                     float upperCap = max(0.0, min(C[k][k], C[partner][partner]));
-                    float betaBiPred = td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
+                    betaBiPred = td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
                     if (betaBiPred > 0.0 && hasOwnCM)
                     {
                         float rEmK = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);
@@ -2764,8 +2766,11 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     }
                 }
                 if (!exactCopy && estMode != 1 && blurrierK)
+                {
                     cA1 = 0.0;
-                cVec[k] = exactCopy ? 0.0 : td_select_blind_c(estMode, cA1, cA2);
+                    betaBiPred = 0.0;
+                }
+                cVec[k] = exactCopy ? 0.0 : td_select_blind_c_bipred(estMode, cA1, cA2, betaBiPred);
             }
 
             if (u_use_empirical_u > 0.5 && (coarseOnly || ebHasA2e))
@@ -2924,7 +2929,8 @@ shared float td_c3_face[16];
 
 float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActiveMask, float mGateOwn,
                       float curV, float refV, vec4 w00, vec4 w10, vec4 w01, vec4 w11,
-                      vec4 d00, vec4 d10, vec4 d01, vec4 d11, float tx, float ty, bool enableHuber)
+                      vec4 d00, vec4 d10, vec4 d01, vec4 d11, float tx, float ty, bool enableHuber,
+                      float act00, float act10, float act01, float act11)
 {
     if (!refOk || wSlot < 0)
         return 0.0;
@@ -2954,9 +2960,16 @@ float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActi
         t01 *= td_huber_taper(diffSq, td_vec_comp(d01, dSlot));
         t11 *= td_huber_taper(diffSq, td_vec_comp(d11, dSlot));
     }
-    float top = t00 + (t10 - t00) * tx;
-    float bot = t01 + (t11 - t01) * tx;
-    float wEff = top + (bot - top) * ty;
+    float a00 = (1.0 - tx) * (1.0 - ty);
+    float a10 = tx * (1.0 - ty);
+    float a01 = (1.0 - tx) * ty;
+    float a11 = tx * ty;
+    float wEff = a00 * t00 + a10 * t10 + a01 * t01 + a11 * t11;
+    if (enableHuber && (TD_ACTIVE_CORNER_HUBER_RENORM != 0))
+    {
+        float actSum = a00 * act00 + a10 * act10 + a01 * act01 + a11 * act11;
+        wEff = (actSum > TD_NUM_FLOOR) ? (wEff / actSum) : 0.0;
+    }
     return (wEff > 0.0) ? (-wEff * diff) : 0.0;
 }
 )GLSL";
@@ -3189,12 +3202,20 @@ for (int b = 0; b < 3; ++b)
         float bandDelta = 0.0;
         if (allowBlend)
         {
+            float sum00 = 0.0, sum10 = 0.0, sum01 = 0.0, sum11 = 0.0;
+            if (K > 0 && wSlot0 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot0)); sum10 += max(0.0, td_vec_comp(w10, wSlot0)); sum01 += max(0.0, td_vec_comp(w01, wSlot0)); sum11 += max(0.0, td_vec_comp(w11, wSlot0)); }
+            if (K > 1 && wSlot1 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot1)); sum10 += max(0.0, td_vec_comp(w10, wSlot1)); sum01 += max(0.0, td_vec_comp(w01, wSlot1)); sum11 += max(0.0, td_vec_comp(w11, wSlot1)); }
+            if (K > 2 && wSlot2 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot2)); sum10 += max(0.0, td_vec_comp(w10, wSlot2)); sum01 += max(0.0, td_vec_comp(w01, wSlot2)); sum11 += max(0.0, td_vec_comp(w11, wSlot2)); }
+            float act00 = (sum00 > 0.0) ? 1.0 : 0.0;
+            float act10 = (sum10 > 0.0) ? 1.0 : 0.0;
+            float act01 = (sum01 > 0.0) ? 1.0 : 0.0;
+            float act11 = (sum11 > 0.0) ? 1.0 : 0.0;
             bandDelta += td_c3_accum_ref(refOk0, 0, wSlot0, reuseLumaW, ownActiveMask, mg0, curV, (chIdx == 0) ? r0B.x : r0B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber, act00, act10, act01, act11);
             bandDelta += td_c3_accum_ref(refOk1, 1, wSlot1, reuseLumaW, ownActiveMask, mg1, curV, (chIdx == 0) ? r1B.x : r1B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber, act00, act10, act01, act11);
             bandDelta += td_c3_accum_ref(refOk2, 2, wSlot2, reuseLumaW, ownActiveMask, mg2, curV, (chIdx == 0) ? r2B.x : r2B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber, act00, act10, act01, act11);
         }
         if (abs(bandDelta) > 0.0)
             bandDelta = clamp(bandDelta, -bound, bound);
@@ -6294,6 +6315,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c3Hdr += VpvGpu::Define("TD_HUBER_KNEE_SQ", kHuberKneeSq);
 				c3Hdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
 				c3Hdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
+				c3Hdr += VpvGpu::DefineInt("TD_ACTIVE_CORNER_HUBER_RENORM", cfg_.enableActiveCornerHuberRenorm ? 1 : 0);
 				c3Hdr += Shaders::kCoreHelpers;
 				c3Hdr += ChromaShaders::kChromaLFetchHelper;
 				c3Hdr += ChromaShaders::kSitedCoordHelpers;

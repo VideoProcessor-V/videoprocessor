@@ -5349,6 +5349,7 @@ namespace Gpu
 				bHdr += VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0);
 				bHdr += VpvGpu::DefineInt("TD_NEED_NBR_CLAMP", needNbrClamp ? 1 : 0);
 				bHdr += VpvGpu::DefineInt("TD_NEED_DERIVED_PX_EDGE", needDerivedPxEdge ? 1 : 0);
+				bHdr += VpvGpu::DefineInt("TD_ACTIVE_CORNER_HUBER_RENORM", cfg_.enableActiveCornerHuberRenorm ? 1 : 0);
 				bHdr += VpvGpu::Define("TD_GAIN_LOW", gains.low);
 				bHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				bHdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
@@ -5549,6 +5550,8 @@ namespace Gpu
 				p4Hdr += Shaders::BuildFineTapHeader();
 				p4Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
 				p4Hdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
+				p4Hdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVar);
+				p4Hdr += VpvGpu::Define("TD_HUBER_KNEE_SQ", kHuberKneeSq);
 				p4Hdr += Shaders::kCoreHelpers;
 				p4Hdr += Shaders::kPass4FusedApplyGuardHeader;
 
@@ -5582,7 +5585,7 @@ namespace Gpu
 				};
 				const size_t shmemP4 = ((sameCleanRec ? 2u : 3u) * fineTileDim * fineTileDim +
 				                        (sameCleanRec ? 2u : 3u) * fineTileDim * 16u +
-				                        (sameCleanRec ? 1u : 2u) * 256u + 512u + 2u) * sizeof(float);
+				                        (sameCleanRec ? 1u : 2u) * 256u + 512u + 3u) * sizeof(float);
 				const std::string p4Body = Shaders::BuildPass4FusedApplyGuardBody();
 				if (!runPass("td_v2_p4_fused_apply_guard", p4Hdr, p4Body.c_str(),
 				             d4, nD4, v4, 10, cw, ch, 16, 16, shmemP4))

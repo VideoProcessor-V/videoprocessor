@@ -381,6 +381,10 @@ namespace TdV2
 		bool realTimeLmOnly = false;
 		bool enableTrajectoryMotionDilation = true;
 
+		// Pass 5 (Lever 2): Active-cell surviving-corner Huber weight renormalization (default OFF so
+		// legacy spatial bilinear stays bit-identical for SOTA-4/SOTA-8; enabled in MakeRealTime4k60Preset).
+		bool enableActiveCornerHuberRenorm = false;
+
 		// Measured source rate in Hz (used to express any temporal horizon in seconds, never hardcoded frame counts).
 		double sourceHz = kDefaultSourceHz;
 
@@ -520,6 +524,8 @@ namespace TdV2
 	}
 
 	// Build canonical Reference or RealTime preset config (mode stays Off by default until caller opts in).
+	// Full 7-lever Pass 3A 4K60 speedups + RoleAdaptiveK live in `ApplyRealTime4k60Speedups` / `MakeRealTime4k60Preset`
+	// (keeping `enableCheckerboardCellStats = false`, which was measured -4.7% slower on RTX 3050 Ti).
 	inline Config MakePreset(Preset preset, Mode mode = Mode::Off)
 	{
 		Config cfg;
@@ -536,7 +542,31 @@ namespace TdV2
 			cfg.momentPoolRadiusCells = 0;  // 1x1 pooling (SC-01 active)
 			cfg.enableLongAnchor = false;   // SC-02 active
 			cfg.cellProjIterations = 1;     // SC-03 active
+			cfg.enableCheckerboardCellStats = false;
 		}
+		return cfg;
+	}
+
+	// Pass 5 (Lever 5): Apply full RTX 3050 Ti-proven Pass 3A 4K60 speedup stack + RoleAdaptiveK (K=0 on confirmed peaks)
+	// + active-corner Huber renormalization for config-aware callers using `ArenaRequestsForConfig` / `MakeVramUserForConfig`.
+	inline void ApplyRealTime4k60Speedups(Config& cfg)
+	{
+		cfg.preset = Preset::RealTime;
+		cfg.enableNorm16RealTimeBands = true;
+		cfg.enableHalfResChromaL = true;
+		cfg.enableLeanChromaLumaReuse = true;
+		cfg.enablePhaseATileEarlyOut = true;
+		cfg.enableBandRingCache = true;
+		cfg.enableBilinearHardwareWarp = true;
+		cfg.enableRoleAdaptiveK = true;
+		cfg.enableActiveCornerHuberRenorm = true;
+		cfg.enableCheckerboardCellStats = false;
+	}
+
+	inline Config MakeRealTime4k60Preset(Mode mode = Mode::Off)
+	{
+		Config cfg = MakePreset(Preset::RealTime, mode);
+		ApplyRealTime4k60Speedups(cfg);
 		return cfg;
 	}
 

@@ -143,7 +143,8 @@ namespace TdV2
 		const std::vector<RegionMotionClass>* cellCls = nullptr,
 		const Homography3x3* cameraH = nullptr,
 		std::vector<uint8_t>* outNonFiniteCells = nullptr,
-		bool enableSmoothWarpVectors = true)
+		bool enableSmoothWarpVectors = true,
+		bool useBilinearWarp = false)
 	{
 		WarpDiagnostics diag;
 		const int w = refClean.w;
@@ -308,7 +309,19 @@ namespace TdV2
 					syLocal = static_cast<double>(y - ar.y0) + vy;
 				}
 				double val = 0.0;
-				if (VpComposed::SampleBicubic(view, sxLocal, syLocal, val) && std::isfinite(val))
+				const bool inBilinBounds = sxLocal >= 0.0 && syLocal >= 0.0 &&
+				                           sxLocal <= static_cast<double>(ar.Width() - 1) &&
+				                           syLocal <= static_cast<double>(ar.Height() - 1);
+				if (useBilinearWarp && inBilinBounds)
+				{
+					const double bVal = sampleBilinearClamped(sxLocal, syLocal);
+					const int ix0 = static_cast<int>(std::floor(sxLocal));
+					const int iy0 = static_cast<int>(std::floor(syLocal));
+					outWarped.at(x, y) = bVal;
+					if (std::isfinite(bVal) && !footprintHasNonFinite(ix0, iy0, ix0 + 1, iy0 + 1))
+						outValid[static_cast<size_t>(y) * w + x] = 1u;
+				}
+				else if (!useBilinearWarp && VpComposed::SampleBicubic(view, sxLocal, syLocal, val) && std::isfinite(val))
 				{
 					const int ix0 = static_cast<int>(std::floor(sxLocal));
 					const int iy0 = static_cast<int>(std::floor(syLocal));
@@ -316,9 +329,7 @@ namespace TdV2
 					if (!footprintHasNonFinite(ix0 - 1, iy0 - 1, ix0 + 2, iy0 + 2))
 						outValid[static_cast<size_t>(y) * w + x] = 1u;
 				}
-				else if (sxLocal >= 0.0 && syLocal >= 0.0 &&
-				         sxLocal <= static_cast<double>(ar.Width() - 1) &&
-				         syLocal <= static_cast<double>(ar.Height() - 1))
+				else if (inBilinBounds)
 				{
 					// Active-rect 1-2 px border bilinear fallback (never crossing bar edges; visibly counted).
 					const double bVal = sampleBilinearClamped(sxLocal, syLocal);
@@ -1047,6 +1058,76 @@ namespace TdV2
 		const double top = t00 + (t10 - t00) * tx;
 		const double bot = t01 + (t11 - t01) * tx;
 		return top + (bot - top) * ty;
+	}
+
+	// Pass 5 (Lever 2): Active-cell bilinear Huber weight upsampling with surviving-corner renormalization.
+	// When the pixel's own cell is active (caller enforces w_own > 0) and adjacent corner cells have zero
+	// total band weight (vetoed/quiet neighbor), divides strictly by the spatial support mass of active corners
+	// so active cells next to boundaries do NOT lose 25%-75% of their blend weight while preserving:
+	//   - Exact 1.0 activeSum (bit-identical to SpatialBilinearHuberWeight) when all 4 corners are active.
+	//   - Full 3-sigma Huber outlier taper (Huber taper stays in the numerator, never normalized away).
+	//   - Strict convexity sum_k wEff_k <= 1.0 across simplex corners (only corners with total band weight <= 0 excluded).
+	inline double SpatialBilinearHuberWeightRenorm(
+		const double* cellWeights,
+		const double* cellDiagC,
+		const uint8_t* cellBandActive,
+		int cellsW,
+		int cellsH,
+		double pxX,
+		double pxY,
+		int cellPx,
+		double diff)
+	{
+		if (cellWeights == nullptr || cellDiagC == nullptr || cellsW <= 0 || cellsH <= 0 || cellPx <= 0 ||
+		    !std::isfinite(pxX) || !std::isfinite(pxY) || !std::isfinite(diff))
+		{
+			return 0.0;
+		}
+		const double gx = (pxX + 0.5) / static_cast<double>(cellPx) - 0.5;
+		const double gy = (pxY + 0.5) / static_cast<double>(cellPx) - 0.5;
+		const int x0 = (std::max)(0, (std::min)(cellsW - 1, static_cast<int>(std::floor(gx))));
+		const int y0 = (std::max)(0, (std::min)(cellsH - 1, static_cast<int>(std::floor(gy))));
+		const int x1 = (std::min)(cellsW - 1, x0 + 1);
+		const int y1 = (std::min)(cellsH - 1, y0 + 1);
+		const double tx = RampMath::Clamp01(gx - static_cast<double>(x0));
+		const double ty = RampMath::Clamp01(gy - static_cast<double>(y0));
+
+		const size_t i00 = static_cast<size_t>(y0) * cellsW + x0;
+		const size_t i10 = static_cast<size_t>(y0) * cellsW + x1;
+		const size_t i01 = static_cast<size_t>(y1) * cellsW + x0;
+		const size_t i11 = static_cast<size_t>(y1) * cellsW + x1;
+
+		const double w00 = cellWeights[i00];
+		const double w10 = cellWeights[i10];
+		const double w01 = cellWeights[i01];
+		const double w11 = cellWeights[i11];
+		const double d00 = cellDiagC[i00];
+		const double d10 = cellDiagC[i10];
+		const double d01 = cellDiagC[i01];
+		const double d11 = cellDiagC[i11];
+		if (!std::isfinite(w00) || !std::isfinite(w10) || !std::isfinite(w01) || !std::isfinite(w11) ||
+		    !std::isfinite(d00) || !std::isfinite(d10) || !std::isfinite(d01) || !std::isfinite(d11))
+		{
+			return 0.0;
+		}
+
+		const double a00 = (1.0 - tx) * (1.0 - ty);
+		const double a10 = tx * (1.0 - ty);
+		const double a01 = (1.0 - tx) * ty;
+		const double a11 = tx * ty;
+
+		const double t00 = w00 * HuberPixelTaper(diff, d00);
+		const double t10 = w10 * HuberPixelTaper(diff, d10);
+		const double t01 = w01 * HuberPixelTaper(diff, d01);
+		const double t11 = w11 * HuberPixelTaper(diff, d11);
+		const double numer = a00 * t00 + a10 * t10 + a01 * t01 + a11 * t11;
+
+		const bool act00 = (cellBandActive != nullptr) ? (cellBandActive[i00] != 0u) : (w00 > 0.0);
+		const bool act10 = (cellBandActive != nullptr) ? (cellBandActive[i10] != 0u) : (w10 > 0.0);
+		const bool act01 = (cellBandActive != nullptr) ? (cellBandActive[i01] != 0u) : (w01 > 0.0);
+		const bool act11 = (cellBandActive != nullptr) ? (cellBandActive[i11] != 0u) : (w11 > 0.0);
+		const double activeSum = (act00 ? a00 : 0.0) + (act10 ? a10 : 0.0) + (act01 ? a01 : 0.0) + (act11 ? a11 : 0.0);
+		return (activeSum > kEngineNumFloor) ? (numer / activeSum) : 0.0;
 	}
 
 	// ---- Clean-Luma-Guided Edge-Aware Weight Upsampling (SOTA #4 / SC-04, Rule 1) ----
@@ -1837,7 +1918,8 @@ namespace TdV2
 					*spec.cleanPlane, curClean, active, spec.motion->vx, spec.motion->vy,
 					res.cellsW, res.cellsH, cellPx, wr.clean, wr.validPx, standIns,
 					&spec.motion->valid, &spec.motion->cls, &spec.cameraHomography, &nonFiniteCellFlag,
-					cfg_.enableSmoothWarpVectors);
+					cfg_.enableSmoothWarpVectors,
+					(cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp);
 				res.borderBilinearPixels += wDiag.borderBilinearPixels;
 				if (wDiag.nonFinitePixels > 0)
 				{
@@ -2468,6 +2550,7 @@ namespace TdV2
 				double C[kMaxBlendRefs][kMaxBlendRefs] = {};
 				double cIvRaw[kMaxBlendRefs] = {};      // Grain-corrected unbounded c_IV (before [0, min(C_pp, C_nn)] clip)
 				double cIvClipped[kMaxBlendRefs] = {};  // Clipped c_A1 in [0, min(C_pp, C_nn)]
+				double cIvBetaBiPred[kMaxBlendRefs] = {}; // Pass 5 (Lever 1): derived bi-prediction alignment gate in [0, 1]
 				double cIvSeSq[kMaxBlendRefs] = {};     // Wishart sampling variance se^2 = (C_pp C_nn + C_pn^2) / N_eff
 				double cIvUpperCap[kMaxBlendRefs] = {}; // Physical upper cap min(C_pp, C_nn)
 				double ownCkk[kMaxBlendRefs] = {};      // Unpooled own-cell E_cell[(X_b - Y_{k,b})^2] for exact Pythagorean blur check
@@ -2975,6 +3058,7 @@ namespace TdV2
 								}
 								cm.cIvRaw[k] = std::isfinite(effRawC) ? effRawC : 0.0;
 								cm.cIvUpperCap[k] = effUpperCap;
+								cm.cIvBetaBiPred[k] = blurrierRef2a ? 0.0 : betaBiPred;
 								cm.cIvSeSq[k] = SamplingVarianceOfCrossMoment(cm.C[k][k], cm.C[partner][partner], cm.C[k][partner], nEff);
 								const double clippedC = (cm.cIvRaw[k] <= 0.0) ? 0.0 : (cm.cIvRaw[k] < effUpperCap ? cm.cIvRaw[k] : effUpperCap);
 								cm.cIvClipped[k] = clippedC;
@@ -3365,8 +3449,8 @@ namespace TdV2
 						}
 					}
 
-					// H3: Fail closed (w = 0, kValidity = 0) on any cell with non-finite P11/P12/kEdgeMap/stepScale/grain prior!
-					for (int b = 0; !cellRegionNonFinite && b < 3; ++b)
+					// H3: Fail closed (w = 0, kValidity = 0) on any cell with non-finite P11/P12/kEdgeMap or non-positive stepScale!
+					for (int b = 0; !cellRegionNonFinite && cellStepScaleVal > 0.0 && b < 3; ++b)
 					{
 						// Pass 4 (Workstream 4 / Owner Option 4): RealTime L+M-only tier leaves H-band untouched.
 						if (cfg_.realTimeLmOnly && b == 2)
@@ -3576,7 +3660,8 @@ namespace TdV2
 
 							if (!refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierM[k])
 								cA1 = 0.0;
-							cVec[k] = SelectBlindC(cfg_.estimator, cA1, cA2);
+							const double effBetaBiPred = (refs[k].isExactCopy || refBlurrierM[k]) ? 0.0 : cm.cIvBetaBiPred[k];
+							cVec[k] = SelectBlindCWithBiPred(cfg_.estimator, cA1, cA2, effBetaBiPred);
 							if (refs[k].isExactCopy)
 								cVec[k] = 0.0;
 						}
@@ -3865,6 +3950,23 @@ namespace TdV2
 			// TD-U3 (H-1): 8x8 DCT STRICT/CELL POCS runs ONLY when BOTH transformIdentified8x8 AND a real encoder prediction
 			// `codecModelPb` are present (warped-peak substitute refs[0].clean is removed; absent P_B falls back visibly
 			// to the statistical per-band + joint cross-band limit).
+			// Pass 5 (Lever 2): Precompute per-band total-weight activity mask so SpatialBilinearHuberWeightRenorm
+			// excludes ONLY genuinely inactive/vetoed neighbor cells (sum_k w_k == 0), keeping simplex-corner
+			// transitions strictly convex (sum_k wEff_k <= 1.0) and hard-0 veto barriers intact.
+			std::vector<uint8_t> cellBandActive[3];
+			for (int b = 0; b < 3; ++b)
+			{
+				cellBandActive[b].assign(numCells, 0u);
+				for (size_t ci = 0; ci < numCells; ++ci)
+				{
+					double sumW = 0.0;
+					for (int k = 0; k < K; ++k)
+						sumW += cellW[b][k][ci];
+					if (sumW > 0.0)
+						cellBandActive[b][ci] = 1u;
+				}
+			}
+
 			TdV2Plane deltaPlane(w, h, 0.0);
 			const int bxStart = ((active.x0 + 7) / 8) * 8;
 			const int byStart = ((active.y0 + 7) / 8) * 8;
@@ -4056,10 +4158,18 @@ namespace TdV2
 									static_cast<double>(x), static_cast<double>(y), cellPx,
 									diff, curClean.at(x, y), pxQuantSigma, cfg_.enablePerCornerHuber);
 							}
+							else if (cfg_.enablePerCornerHuber && cfg_.enableActiveCornerHuberRenorm)
+							{
+								wEff = SpatialBilinearHuberWeightRenorm(
+									cellW[b][k].data(), cellDiagC[b][k].data(), cellBandActive[b].data(),
+									res.cellsW, res.cellsH,
+									static_cast<double>(x), static_cast<double>(y), cellPx, diff);
+							}
 							else if (cfg_.enablePerCornerHuber)
 							{
 								wEff = SpatialBilinearHuberWeight(
-									cellW[b][k].data(), cellDiagC[b][k].data(), res.cellsW, res.cellsH,
+									cellW[b][k].data(), cellDiagC[b][k].data(),
+									res.cellsW, res.cellsH,
 									static_cast<double>(x), static_cast<double>(y), cellPx, diff);
 							}
 							else
@@ -4264,12 +4374,14 @@ namespace TdV2
 					double ownGrainFineE = 0.0;
 					double inFineE = 0.0, outFineE = 0.0;
 					double inCovOwn = 0.0, outCovOwn = 0.0;
+					double covGd = 0.0, varD = 0.0;
 					size_t cnt = 0;
 					for (int y = y0; y < y1; ++y)
 					{
 						for (int x = x0; x < x1; ++x)
 						{
 							const double og = ownGrain.at(x, y);
+							const double dv = deltaPlane.at(x, y);
 							const double inf = inFullBands.H.at(x, y);
 							const double outf = outFullBands.H.at(x, y);
 							ownGrainEnergy += og * og;
@@ -4279,6 +4391,8 @@ namespace TdV2
 								ownGrainFineE += ogf * ogf;
 								inCovOwn += inf * ogf;
 								outCovOwn += outf * ogf;
+								covGd += og * dv;
+								varD += dv * dv;
 							}
 							inFineE += inf * inf;
 							outFineE += outf * outf;
@@ -4287,6 +4401,33 @@ namespace TdV2
 					}
 					if (cnt == 0) continue;
 					const double invC = 1.0 / static_cast<double>(cnt);
+
+					// Pass 5 (Lever 3): Temporal-coherent ownGrain overshoot de-duplication.
+					// Genuine random or leaked film grain has E[ownGrain * delta] <= 0 (so projScale == 0.0 bit-exact!).
+					// Only when single-frame GrainSplit over-stripped temporally-coherent valley detail into ownGrain
+					// (covGD > 0 and correlation exceeds 3-sigma rMin = min(0.5, 3/sqrt(N_eff_H))) do we subtract the
+					// statistically proven redundant positive projection along delta (never touching candClean/carryClean).
+					if (splitActive && covGd > 0.0 && varD > kEngineNumFloor)
+					{
+						const double meanVarG = ownGrainEnergy * invC;
+						const double meanVarD = varD * invC;
+						const double meanCovGd = covGd * invC;
+						if (meanVarG > 2.0 * baseQuantVar && meanVarD > kEngineNumFloor)
+						{
+							const double nEffH = EffectiveSamplesForBand(2, static_cast<double>(cnt));
+							const double rMin = (std::min)(0.5, std::sqrt(kHuberKneeSq) / std::sqrt(nEffH));
+							const double corr = meanCovGd / std::sqrt(meanVarG * meanVarD);
+							const double cohGate = SmoothstepC1(rMin, 2.0 * rMin, corr);
+							const double projScale = (cohGate > 0.0) ? (RampMath::Clamp01(meanCovGd / meanVarD) * cohGate) : 0.0;
+							if (projScale > kEngineNumFloor)
+							{
+								for (int y = y0; y < y1; ++y)
+									for (int x = x0; x < x1; ++x)
+										candOut.at(x, y) -= projScale * deltaPlane.at(x, y);
+							}
+						}
+					}
+
 					if (splitActive && ownGrainEnergy * invC <= kEngineNumFloor && cellRetainedGrain[cIdx] <= kEngineNumFloor)
 						continue;
 

@@ -417,7 +417,8 @@ namespace TdV2
 			const CellMotionField* lumaMf = nullptr,
 			const Homography3x3* cameraH = nullptr,
 			std::vector<uint8_t>* outNonFiniteCells = nullptr,
-			bool enableSmoothWarpVectors = false)
+			bool enableSmoothWarpVectors = false,
+			bool useBilinearWarp = false)
 		{
 			WarpDiagnostics diag;
 			const int w = refPlane.w;
@@ -549,7 +550,19 @@ namespace TdV2
 						syLocal = static_cast<double>(y - ar.y0) + vy * invSubY;
 					}
 					double val = 0.0;
-					if (VpComposed::SampleBicubic(view, sxLocal, syLocal, val) && std::isfinite(val))
+					const bool inBilinBounds = sxLocal >= 0.0 && syLocal >= 0.0 &&
+					                           sxLocal <= static_cast<double>(ar.Width() - 1) &&
+					                           syLocal <= static_cast<double>(ar.Height() - 1);
+					if (useBilinearWarp && inBilinBounds)
+					{
+						const double bVal = SampleBilinearClampedLocal(view, sxLocal, syLocal);
+						const int ix0 = static_cast<int>(std::floor(sxLocal));
+						const int iy0 = static_cast<int>(std::floor(syLocal));
+						outWarped.at(x, y) = bVal;
+						if (std::isfinite(bVal) && !footprintHasNonFinite(ix0, iy0, ix0 + 1, iy0 + 1))
+							outValid[static_cast<size_t>(y) * w + x] = 1u;
+					}
+					else if (!useBilinearWarp && VpComposed::SampleBicubic(view, sxLocal, syLocal, val) && std::isfinite(val))
 					{
 						const int ix0 = static_cast<int>(std::floor(sxLocal));
 						const int iy0 = static_cast<int>(std::floor(syLocal));
@@ -557,9 +570,7 @@ namespace TdV2
 						if (!footprintHasNonFinite(ix0 - 1, iy0 - 1, ix0 + 2, iy0 + 2))
 							outValid[static_cast<size_t>(y) * w + x] = 1u;
 					}
-					else if (sxLocal >= 0.0 && syLocal >= 0.0 &&
-					         sxLocal <= static_cast<double>(ar.Width() - 1) &&
-					         syLocal <= static_cast<double>(ar.Height() - 1))
+					else if (inBilinBounds)
 					{
 						const double bVal = SampleBilinearClampedLocal(view, sxLocal, syLocal);
 						const int ix0 = static_cast<int>(std::floor(sxLocal));
@@ -2470,14 +2481,15 @@ namespace TdV2
 					cr.motionVy = useMf->vy;
 					std::vector<uint8_t> validCb, validCr;
 					const Homography3x3 resolvedH = rIn.ResolvedCameraHomography();
+					const bool useBilinCh = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp;
 					const WarpDiagnostics dCb = ChromaDetail::WarpChromaPlaneWithLumaMotion(
 						*rIn.cleanCb, curCleanCb, delivActive, dSubX, dSubY, in.siting,
 						useMf->vx, useMf->vy, res.cellsW, res.cellsH, cellPx, cr.warpedCb, validCb, standIns, useMf,
-						&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
+						&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors, useBilinCh);
 					const WarpDiagnostics dCr = ChromaDetail::WarpChromaPlaneWithLumaMotion(
 						*rIn.cleanCr, curCleanCr, delivActive, dSubX, dSubY, in.siting,
 						useMf->vx, useMf->vy, res.cellsW, res.cellsH, cellPx, cr.warpedCr, validCr, standIns, useMf,
-						&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
+						&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors, useBilinCh);
 					res.borderBilinearPixels += dCb.borderBilinearPixels + dCr.borderBilinearPixels;
 					if (dCb.nonFinitePixels > 0)
 						markNonFiniteRefCells(*rIn.cleanCb);
@@ -2766,6 +2778,17 @@ namespace TdV2
 						}
 					}
 
+					// Pass 5 (Lever 2): Per-cell total-weight activity mask for surviving-corner Huber renormalization.
+					std::vector<uint8_t> cellBandActiveCoarse(numCells, 0u);
+					for (size_t ci = 0; ci < numCells; ++ci)
+					{
+						double sumW = 0.0;
+						for (int k = 0; k < K; ++k)
+							sumW += cellW[k][ci];
+						if (sumW > 0.0)
+							cellBandActiveCoarse[ci] = 1u;
+					}
+
 					// TD-U3 (H-1 / Owner D3 / PROD-CPU-GPU-BUG-6B): Per-cell coarse-band statistical limit with ClampPixelBoundKappa(cfg_.pixelBoundKappa).
 					const double effKappa = ClampPixelBoundKappa(cfg_.pixelBoundKappa);
 					for (int y = delivActive.y0; y < delivActive.y1; ++y)
@@ -2801,7 +2824,9 @@ namespace TdV2
 									const TdV2Plane& refP = isCb ? cRefs[k].coarseCb : cRefs[k].coarseCr;
 									const double diff = curV - refP.at(x, y);
 									const double wEff = cfg_.enablePerCornerHuber
-										? SpatialBilinearHuberWeight(cellW[k].data(), cellDiagC[k].data(), res.cellsW, res.cellsH, lx, ly, cellPx, diff)
+										? (cfg_.enableActiveCornerHuberRenorm
+											? SpatialBilinearHuberWeightRenorm(cellW[k].data(), cellDiagC[k].data(), cellBandActiveCoarse.data(), res.cellsW, res.cellsH, lx, ly, cellPx, diff)
+											: SpatialBilinearHuberWeight(cellW[k].data(), cellDiagC[k].data(), res.cellsW, res.cellsH, lx, ly, cellPx, diff))
 										: SpatialBilinearWeight(cellW[k].data(), res.cellsW, res.cellsH, lx, ly, cellPx);
 									if (wEff <= 0.0)
 										continue;
@@ -3127,14 +3152,15 @@ namespace TdV2
 				wr.motionVy = useMf->vy;
 				std::vector<uint8_t> validCb, validCr;
 				const Homography3x3 resolvedH = rIn.ResolvedCameraHomography();
+				const bool useBilinCh = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp;
 				const WarpDiagnostics dCb = ChromaDetail::WarpChromaPlaneWithLumaMotion(
 					*refCb, codedCleanCb, codedActive, cSubX, cSubY, in.siting,
 					useMf->vx, useMf->vy, res.cellsW, res.cellsH, cellPx, wr.cleanCb, validCb, standIns, useMf,
-					&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
+					&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors, useBilinCh);
 				const WarpDiagnostics dCr = ChromaDetail::WarpChromaPlaneWithLumaMotion(
 					*refCr, codedCleanCr, codedActive, cSubX, cSubY, in.siting,
 					useMf->vx, useMf->vy, res.cellsW, res.cellsH, cellPx, wr.cleanCr, validCr, standIns, useMf,
-					&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors);
+					&resolvedH, &nonFiniteCellFlag, cfg_.enableSmoothWarpVectors, useBilinCh);
 				res.borderBilinearPixels += dCb.borderBilinearPixels + dCr.borderBilinearPixels;
 				if (dCb.nonFinitePixels > 0)
 					markNonFiniteCodedRefCells(*refCb);
@@ -3687,6 +3713,7 @@ namespace TdV2
 					double cIvRaw[kMaxBlendRefs] = {};
 					double cIvSeSq[kMaxBlendRefs] = {};
 					double cIvUpperCap[kMaxBlendRefs] = {};
+					double cIvBetaBiPred[kMaxBlendRefs] = {};
 					double cIvClipped[kMaxBlendRefs] = {};
 					double ownCkk[kMaxBlendRefs] = {};
 					int activeIdx[kMaxBlendRefs] = {};
@@ -4128,6 +4155,7 @@ namespace TdV2
 										}
 										cm.cIvRaw[ai] = std::isfinite(effRawC) ? effRawC : 0.0;
 										cm.cIvUpperCap[ai] = effUpperCap;
+										cm.cIvBetaBiPred[ai] = blurrierC ? 0.0 : betaBiPred;
 										cm.cIvSeSq[ai] = SamplingVarianceOfCrossMoment(cm.C[ai][ai], cm.C[partner][partner], cm.C[ai][partner], nEff);
 										cm.cIvClipped[ai] = (cm.cIvRaw[ai] <= 0.0) ? 0.0 : (cm.cIvRaw[ai] < effUpperCap ? cm.cIvRaw[ai] : effUpperCap);
 										if (!contributed && !refs[static_cast<size_t>(k)].isExactCopy && !isFocusVetoedBand(cIdx, b))
@@ -4354,7 +4382,8 @@ namespace TdV2
 								}
 								if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierM[k])
 									cA1 = 0.0;
-								cVec[ai] = SelectBlindC(cfg_.estimator, cA1, cA2);
+								const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || refBlurrierM[k]) ? 0.0 : cm.cIvBetaBiPred[ai];
+								cVec[ai] = SelectBlindCWithBiPred(cfg_.estimator, cA1, cA2, effBetaCh);
 								if (refs[static_cast<size_t>(k)].isExactCopy)
 									cVec[ai] = 0.0;
 							}
@@ -4545,6 +4574,21 @@ namespace TdV2
 					return true;
 				};
 
+				// Pass 5 (Lever 2): Per-band total-weight activity mask for surviving-corner Huber renormalization.
+				std::vector<uint8_t> cellBandActive[3];
+				for (int b = 0; b < 3; ++b)
+				{
+					cellBandActive[b].assign(numCells, 0u);
+					for (size_t ci = 0; ci < numCells; ++ci)
+					{
+						double sumW = 0.0;
+						for (int k = 0; k < K; ++k)
+							sumW += cellW[b][k][ci];
+						if (sumW > 0.0)
+							cellBandActive[b][ci] = 1u;
+					}
+				}
+
 				for (int y = codedActive.y0; y < codedActive.y1; ++y)
 				{
 					const double ly = in.siting.CodedToLumaY(static_cast<double>(y), cSubY);
@@ -4594,7 +4638,9 @@ namespace TdV2
 									const ThreeBandPlanes& rBands = isCb ? wr.bandsCb : wr.bandsCr;
 									const double diff = curV - bandPlaneOf(rBands, b).at(x, y);
 									const double wEff = cfg_.enablePerCornerHuber
-										? SpatialBilinearHuberWeight(cellW[b][k].data(), cellDiagC[b][k].data(), res.cellsW, res.cellsH, lx, ly, cellPx, diff)
+										? (cfg_.enableActiveCornerHuberRenorm
+											? SpatialBilinearHuberWeightRenorm(cellW[b][k].data(), cellDiagC[b][k].data(), cellBandActive[b].data(), res.cellsW, res.cellsH, lx, ly, cellPx, diff)
+											: SpatialBilinearHuberWeight(cellW[b][k].data(), cellDiagC[b][k].data(), res.cellsW, res.cellsH, lx, ly, cellPx, diff))
 										: SpatialBilinearWeight(cellW[b][k].data(), res.cellsW, res.cellsH, lx, ly, cellPx);
 									if (wEff <= 0.0)
 										continue;
