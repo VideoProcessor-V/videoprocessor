@@ -725,6 +725,9 @@
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvRendererSettingsPostLoadTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\StateReportTests.cpp" />
     <ClCompile Include="..\VP-V\tests\harness\RendererCaptureHarnessTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\harness\VirtualHdmiExhaustiveSoakTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariantMathTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
