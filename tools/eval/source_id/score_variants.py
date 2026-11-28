@@ -33,6 +33,7 @@ class Seg:
         self.raster = (float(r['width']), float(r['height']))
         self.native = bool(g.get('native_coded')) or (self.truth[0] >= self.raster[0] - 1 and self.truth[1] >= self.raster[1] - 1)
         self.bits = int(g.get('bits', 10))
+        self.coded = int(g.get('coded_bits', 0) or 0)   # 0 = unknown (run-1 reels: the delivered depth is the coded one)
         self.regime = g.get('regime', 'stream')
         self.hold = bool(g.get('hold_expected'))
 
@@ -52,6 +53,20 @@ def rows_classical(path, lane, W, H):
                 continue
             fx, fy = float(r['fx']), float(r['fy'])
             calls = [fx * W if fx < 1 - 1e-9 else None, fy * H if fy < 1 - 1e-9 else None]
+            out.append((int(r['out_frame']), float(r['t']), calls, 0))
+    return out
+
+
+def rows_classical_declared(path, lane, W, H):
+    """Owner 11-28 latency: the classical lane's DECLARED reading (tracker declared ratio < 1), engaged or not: the time to
+    declaration, before the latch dwell. Both axes take the declared ratio."""
+    out = []
+    with open(path, newline='', encoding='utf-8') as f:
+        for r in csv.DictReader(f):
+            if r['lane'] != lane:
+                continue
+            d = float(r['declared'] or 1.0)
+            calls = [d * W, d * H] if d < 0.999 else [None, None]
             out.append((int(r['out_frame']), float(r['t']), calls, 0))
     return out
 
@@ -112,6 +127,7 @@ def main():
         if os.path.exists(ev):
             for lane in ('off', 'on'):
                 sources.append(('classical_' + lane, rows_classical(ev, lane, r['width'], r['height'])))
+            sources.append(('classical_off_declared', rows_classical_declared(ev, 'off', r['width'], r['height'])))
             sources.append(('chain_base', rows_chain_primary(ev)))
         for p in glob.glob(os.path.join(a.variant_dir, rid.replace(':', '_') + '.*.csv')):
             v = os.path.basename(p)[len(rid) + 1:-4]
@@ -134,7 +150,7 @@ def main():
                     prev_false = [False, False]
                     continue
                 if s.native:
-                    groups = ['all', 'b%d' % s.bits] + (['soft'] if soft(rid) else [])
+                    groups = ['all', 'b%d' % s.bits, 'c%d_d%d' % (s.coded or s.bits, s.bits)] + (['soft'] if soft(rid) else [])
                     falses = [calls[k] is not None and calls[k] < s.raster[k] - tol(s.raster[k]) for k in range(2)]
                     for gname in groups:
                         st = nat[lane][gname]
@@ -157,7 +173,7 @@ def main():
                     prev_false = [False, False]
                     key = (rid, si)
                     ss = seg_state.setdefault(key, {'sec': 0.0, 'correct_sec': 0.0, 'wrong_sec': 0.0, 'first': None, 'bits': s.bits,
-                                                    'len': s.frames / fps})
+                                                    'coded': s.coded or s.bits, 'len': s.frames / fps})
                     ss['sec'] += dt
                     ok = [calls[k] is not None and abs(calls[k] - s.truth[k]) <= tol(s.truth[k]) for k in range(2)]
                     wrong = any(calls[k] is not None and abs(calls[k] - s.truth[k]) > tol(s.truth[k]) for k in range(2))
@@ -173,7 +189,7 @@ def main():
             for (rid2, si), ss in seg_state.items():
                 if ss['len'] < a.min_seg_s:
                     continue
-                for gname in ('all', 'b%d' % ss['bits']):
+                for gname in ('all', 'b%d' % ss['bits'], 'c%d_d%d' % (ss['coded'], ss['bits'])):
                     st = ups[lane][gname]
                     st['segs'] += 1
                     st['recalled'] += 1 if ss['first'] is not None else 0
@@ -193,7 +209,7 @@ def main():
          '|---|---|---|---|---|---|---|']
     js = {'natives': {}, 'upscales': {}, 'fire': {}}
     for lane in lanes:
-        for gname in ('all', 'b8', 'b10', 'soft'):
+        for gname in ['all', 'b8', 'b10', 'b12', 'soft'] + sorted(g for g in nat[lane] if g.startswith('c')):
             st = nat[lane].get(gname)
             if not st or st['sec'] <= 0:
                 continue
@@ -206,7 +222,7 @@ def main():
           '| lane | group | segments | recalled | recall % | median time to first (s) | correct time % | wrong-size time % | segments with a wrong size |',
           '|---|---|---|---|---|---|---|---|---|']
     for lane in lanes:
-        for gname in ('all', 'b8', 'b10'):
+        for gname in ['all', 'b8', 'b10', 'b12'] + sorted(g for g in ups[lane] if g.startswith('c')):
             st = ups[lane].get(gname)
             if not st or st['segs'] <= 0:
                 continue
@@ -216,6 +232,7 @@ def main():
                 lane, gname, st['segs'], st['recalled'], 100 * st['recalled'] / st['segs'], med, 100 * st['correct_sec'] / max(st['sec'], 1e-9),
                 100 * st['wrong_sec'] / max(st['sec'], 1e-9), st['wrong_segs']))
             js['upscales'].setdefault(lane, {})[gname] = {'segs': st['segs'], 'recalled': st['recalled'], 'median_ttf': med,
+                                                          'ttf': ttf,
                                                           'correct_pct': 100 * st['correct_sec'] / max(st['sec'], 1e-9),
                                                           'wrong_pct': 100 * st['wrong_sec'] / max(st['sec'], 1e-9), 'wrong_segs': st['wrong_segs']}
     L += ['', '## SOTA reason bits (#2 nsr, #3 intl, #4 rank, #5 ewa): share of rows with the bit set', '',
