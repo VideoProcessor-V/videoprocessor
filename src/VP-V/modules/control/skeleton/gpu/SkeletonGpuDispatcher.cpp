@@ -662,7 +662,9 @@ namespace Vpv
 			{
 				if (view == nullptr || !view->Valid())
 					return Fail(missingSourceWhy ? missingSourceWhy : "the tap plane has no source frame");
-				const int viewBits = static_cast<int>(view->CanonicalSourceBits());
+				const int viewBits = (view->sourceBits >= 8 && view->sourceBits <= 12)
+					? static_cast<int>(view->sourceBits)
+					: (view->msbShift == 4 ? 12 : 0);
 				if (t.p13Built || t.tapLuma != view->luma || t.tapShift != view->msbShift)
 				{
 					t.p13Built = false;
@@ -852,7 +854,9 @@ namespace Vpv
 					{
 						t->tapLuma = job.source->luma;
 						t->tapShift = job.source->msbShift;
-						t->sourceBits = static_cast<int>(job.source->CanonicalSourceBits());
+						t->sourceBits = (job.source->sourceBits >= 8 && job.source->sourceBits <= 12)
+							? static_cast<int>(job.source->sourceBits)
+							: (job.source->msbShift == 4 ? 12 : 0);
 					}
 					if (t->bands != chunk)
 					{

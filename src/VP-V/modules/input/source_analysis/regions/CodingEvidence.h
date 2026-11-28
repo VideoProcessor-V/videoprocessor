@@ -156,8 +156,7 @@ namespace CodingEvidence
 	{
 		void* blockTex = nullptr;
 		void* periodTex = nullptr;
-		uint64_t seq = 0;
-		uint64_t epoch = 0;        // H-02: memo/queue epoch (invalidates cross-discontinuity stale reads)
+		uint64_t seq = 0, epoch = 0;   // H-02: memo/queue epoch (invalidates cross-discontinuity stale reads)
 		uint32_t width = 0;
 		uint32_t height = 0;
 		uint32_t gridW = 0;
