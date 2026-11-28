@@ -66,6 +66,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -833,6 +834,7 @@ namespace SoakCommon
 		bool includeL11 = false;
 		bool l11ReferenceMode = false;
 		bool pqGreyscalePatches = false; // true -> 7 vertical nit columns (10, 50, 100, 203, 400, 700, 1000)
+		bool tileGrid256x256 = false;    // MEDIUM-1: 32x32 grid of 8x8 flat IPT tiles at (64,64) covering c in [0..1023]
 		uint8_t sceneRefresh = 1;
 		int frameIndex = 0;
 	};
@@ -845,7 +847,24 @@ namespace SoakCommon
 		DvLoopback::IptPicture pic;
 		pic.Resize(static_cast<uint32_t>(spec.width), static_cast<uint32_t>(spec.height));
 
-		if (spec.pqGreyscalePatches)
+		if (spec.tileGrid256x256)
+		{
+			std::fill(pic.i.begin(), pic.i.end(), static_cast<uint16_t>(256));
+			std::fill(pic.ct.begin(), pic.ct.end(), static_cast<uint16_t>(2048));
+			std::fill(pic.cp.begin(), pic.cp.end(), static_cast<uint16_t>(2048));
+			for (int c = 0; c < 1024; ++c)
+			{
+				const int tx = c % 32;
+				const int ty = c / 32;
+				const int x0 = 64 + tx * 8;
+				const int y0 = 64 + ty * 8;
+				const uint16_t ipt12 = static_cast<uint16_t>((c * 4095) / 1023);
+				for (int dy = 0; dy < 8 && (y0 + dy) < spec.height; ++dy)
+					for (int dx = 0; dx < 8 && (x0 + dx) < spec.width; ++dx)
+						pic.i[static_cast<size_t>(y0 + dy) * static_cast<size_t>(spec.width) + static_cast<size_t>(x0 + dx)] = ipt12;
+			}
+		}
+		else if (spec.pqGreyscalePatches)
 		{
 			static const double kNits[7] = { 10.0, 50.0, 100.0, 203.0, 400.0, 700.0, 1000.0 };
 			const int colW = (std::max)(16, spec.width / 7);
@@ -1009,6 +1028,32 @@ namespace SoakCommon
 		}
 	};
 
+	// HIGH-2: Cache one HMODULE per DLL path so multi-hour back-to-back Phase 13 runs never leak OS refcounts.
+	inline HMODULE CachedLoadLibrary(const std::string& dllPath)
+	{
+		static std::mutex s_dllMutex;
+		static std::map<std::string, HMODULE> s_dllCache;
+		std::lock_guard<std::mutex> guard(s_dllMutex);
+		auto it = s_dllCache.find(dllPath);
+		if (it != s_dllCache.end() && it->second != nullptr)
+			return it->second;
+		HMODULE mod = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+		if (mod)
+			s_dllCache[dllPath] = mod;
+		return mod;
+	}
+
+	// HIGH-2: Deletes verified capture sidecar (.json) and companion (.png) after VerifyCaptureJson
+	// so multi-hour Phase 13 overnight runs never accumulate gigabytes of temporary captures.
+	inline void DeleteCaptureFiles(const std::string& jsonPath)
+	{
+		if (jsonPath.size() < 6)
+			return;
+		DeleteFileA(jsonPath.c_str());
+		const std::string pngPath = jsonPath.substr(0, jsonPath.size() - 5) + ".png";
+		DeleteFileA(pngPath.c_str());
+	}
+
 	// -------------------------------------------------------------------------
 	// SoakRendererHandle (RAII, MUST-3 Physical Geometry, MUST-8 Hermetic DLL)
 	// -------------------------------------------------------------------------
@@ -1075,7 +1120,7 @@ namespace SoakCommon
 			const std::string dllPath = customScope->effectiveDllPath.empty()
 				? (folder + "vprenderer\\VideoProcessorVPRenderer.dll")
 				: customScope->effectiveDllPath;
-			dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			dll = CachedLoadLibrary(dllPath);
 			if (!dll)
 				return false;
 			const CreateFn createFn = reinterpret_cast<CreateFn>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
@@ -1129,6 +1174,7 @@ namespace SoakCommon
 		int computeOnceDuplicate = 0;          // "Compute-once DUPLICATE"
 		int computeOnceGpuUnattributed = 0;    // "Compute-once gpu UNATTRIBUTED"
 		int ditherNeedFallbackTransitions = 0; // "Fallbacks engaged: dither_need"
+		int compatibleLiveUpdates = 0;         // "compatible live update queued" (HIGH-1)
 	};
 
 	struct SoakLegResult
@@ -1157,6 +1203,7 @@ namespace SoakCommon
 		std::string gpuUnattributedDetail;
 		int postWarmupShaderCompiles = 0;
 		int logErrorsOrNans = 0;
+		uint64_t firstMainLoopSeq = 0;
 		uint64_t finalGpuSourceSeq = 0;
 		uint64_t droppedFrames = 0;
 		ExactLogTokenCounts exactTokens;
@@ -1262,6 +1309,8 @@ namespace SoakCommon
 			}
 			if (i >= warmupLogMark && line.find("Fallbacks engaged: dither_need") != std::string::npos)
 				++out.exactTokens.ditherNeedFallbackTransitions;
+			if (line.find("compatible live update queued") != std::string::npos)
+				++out.exactTokens.compatibleLiveUpdates;
 
 			at = line.find("Compute-once summary ");
 			if (at != std::string::npos)
@@ -1367,6 +1416,11 @@ namespace SoakCommon
 		std::vector<int> subVsyncCapturePairAtFrames;
 		int memorySampleStride = 0;
 		int latencySampleStride = 0;
+		// BLOCKER-3: explicit queue policy & delay budget (default preserves legacy 2/3; >= 0 calls SetQueueDelayBudget).
+		size_t queueCapacity = 8;
+		size_t queueStartupPolicy = 2;
+		size_t queueSteadyPolicy = 3;
+		int queueDelayBudgetMs = -1;
 		std::function<FrameAction(int frameIdx, SoakRendererHandle& handle, VideoStateComPtr& state, std::vector<BYTE>& slotBuf)> onFrame;
 		std::function<void(SoakRendererHandle& handle, VideoStateComPtr& state)> afterLastFrame;
 	};
@@ -1386,7 +1440,7 @@ namespace SoakCommon
 		}
 
 		SoakRendererHandle handle;
-		if (!handle.Open(configPath, opt.windowWidth, opt.windowHeight, 8, opt.customDllPath, opt.reuseHwnd, opt.keepHwndOnClose))
+		if (!handle.Open(configPath, opt.windowWidth, opt.windowHeight, opt.queueCapacity, opt.customDllPath, opt.reuseHwnd, opt.keepHwndOnClose))
 		{
 			res.errorDetail = "failed to open renderer DLL/window for " + opt.name;
 			return res;
@@ -1408,7 +1462,9 @@ namespace SoakCommon
 
 		handle.renderer->Build();
 		handle.renderer->SetRenderLoadDisplayRefreshRate(ExactMonitorHz());
-		handle.renderer->SetQueueFramePolicy(2, 3, true);
+		handle.renderer->SetQueueFramePolicy(opt.queueStartupPolicy, opt.queueSteadyPolicy, true);
+		if (opt.queueDelayBudgetMs >= 0)
+			VpvCalls::SetQueueDelayBudget(handle.extension, opt.queueDelayBudgetMs);
 		if (opt.subtitleRelocation)
 			handle.renderer->SetSubtitleRepositioningMode(SubtitleRepositionMode::ADVANCED);
 		handle.renderer->Start();
@@ -1418,6 +1474,8 @@ namespace SoakCommon
 		const size_t ringCount = 16;
 		std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(expectedBytes, 0));
 		std::vector<SoakSourceBuffer> buffers(ringCount);
+		std::vector<BYTE> lastSentBuf(expectedBytes, 0);
+		bool hasLastSentBuf = false;
 
 		const double ticksPerUs = static_cast<double>(handle.clock.TimingClockTicksPerSecond()) / 1e6;
 		const timingclocktime_t startTicks = handle.clock.TimingClockNow();
@@ -1466,6 +1524,7 @@ namespace SoakCommon
 		uint64_t lastGpuSeq = 0;
 		size_t capturesRequested = 0;
 		size_t warmupLogMark = 0;
+		res.firstMainLoopSeq = seq + 1;
 
 		for (int f = 0; f < opt.totalFrames; ++f)
 		{
@@ -1499,7 +1558,18 @@ namespace SoakCommon
 				else
 					++seq;
 
+				const size_t activeBytes = state ? static_cast<size_t>(state->BytesPerFrame()) : slotBuf.size();
+				if (!action.customBuffer && slotBuf.size() < activeBytes)
+					slotBuf.resize(activeBytes, 0);
 				const BYTE* payload = action.customBuffer ? action.customBuffer->data() : slotBuf.data();
+				const size_t payloadBytes = action.customBuffer ? action.customBuffer->size() : slotBuf.size();
+				if (lastSentBuf.size() != payloadBytes)
+					lastSentBuf.resize(payloadBytes);
+				if (payloadBytes > 0)
+				{
+					std::memcpy(lastSentBuf.data(), payload, payloadBytes);
+					hasLastSentBuf = true;
+				}
 				const timingclocktime_t stamp = startTicks +
 					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * opt.framePeriodMs * 1000LL) * ticksPerUs);
 				VideoFrame vf(const_cast<BYTE*>(payload), seq, stamp, &buffers[slot], stamp);
@@ -1636,12 +1706,16 @@ namespace SoakCommon
 			while (CountCompletedCapturesInLog() < wantedCaptures && std::chrono::steady_clock::now() < deadline)
 			{
 				PumpWindowMessages();
-				if (!framePool.empty() && extraNudge < 30)
+				if ((!framePool.empty() || hasLastSentBuf) && extraNudge < 30)
 				{
 					++seq;
 					const size_t slot = static_cast<size_t>(opt.totalFrames + extraNudge) % ringCount;
-					const std::vector<BYTE>& src = framePool[static_cast<size_t>(extraNudge) % framePool.size()];
-					std::memcpy(ring[slot].data(), src.data(), (std::min)(src.size(), ring[slot].size()));
+					const std::vector<BYTE>& src = !framePool.empty()
+						? framePool[static_cast<size_t>(extraNudge) % framePool.size()]
+						: lastSentBuf;
+					if (ring[slot].size() < src.size())
+						ring[slot].resize(src.size(), 0);
+					std::memcpy(ring[slot].data(), src.data(), src.size());
 					const timingclocktime_t stamp = handle.clock.TimingClockNow();
 					VideoFrame vf(ring[slot].data(), seq, stamp, &buffers[slot], stamp);
 					handle.renderer->OnVideoFrame(vf);

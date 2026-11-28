@@ -413,6 +413,102 @@ namespace SoakInvariants
 		return buf;
 	}
 
+	// Phase 7e-AsymTrim (HIGH-4): 10-bit 4:2:2 P210 asymmetric highlight+grain probe for testing
+	// vertical crop-pitch invariance ([0, 0, 1920, 1000] asymmetric 80-px bottom trim).
+	inline std::vector<uint8_t> BuildAsymmetricHighlightGrainP210(int width, int height, uint64_t seed,
+		int cropX0, int cropY0, int cropW, int cropH)
+	{
+		std::vector<uint8_t> buf(P210FrameBytes(width, height), 0);
+		std::mt19937_64 rng(seed);
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				int yCode = 64;
+				if (x >= cropX0 && x < cropX0 + cropW && y >= cropY0 && y < cropY0 + cropH)
+				{
+					const int lx = x - cropX0;
+					const int ly = y - cropY0;
+					yCode = 112;
+					if (lx >= (cropW / 16) && lx < (cropW * 5 / 16) &&
+						ly >= (cropH / 12) && ly < (cropH * 4 / 12))
+					{
+						yCode = 880;
+					}
+					else if (lx >= (cropW * 10 / 16) && lx < (cropW * 15 / 16) &&
+						ly >= (cropH * 7 / 12) && ly < (cropH * 11 / 12))
+					{
+						yCode = static_cast<int>(std::llround(880.0 + NextGaussian(rng) * 24.0));
+					}
+				}
+				SetP210Y(buf, width, x, y, yCode);
+			}
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP210Uv(buf, width, height, cx, y, 512, 512);
+		}
+		return buf;
+	}
+
+	// Phase 7.2 (HIGH-3): dedicated uniform dark active picture (Y=darkY, default 76 = 12 codes above limited black 64)
+	// across the full container so applying letterbox/pillarbox bars leaves the ENTIRE active height uniform
+	// (zero overlap between outer 64-px strip [140, 204) and true interior [300, 780)).
+	inline std::vector<uint8_t> BuildDarkBorderBleedProbeP010(int width, int height, int darkY = 76)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		for (int y = 0; y < height; ++y)
+			for (int x = 0; x < width; ++x)
+				SetP010Y(buf, width, x, y, darkY);
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	// Phase 13 (HIGH-2): scales limited-range P010 luma toward black (Y=64) for genuine mid-run fade ramps.
+	inline void ApplyFadeScaleP010(std::vector<uint8_t>& p010, int width, int height, double gain)
+	{
+		const double g = ClampDouble(gain, 0.0, 1.0);
+		uint16_t* yPlane = reinterpret_cast<uint16_t*>(p010.data());
+		const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
+		for (size_t i = 0; i < n; ++i)
+		{
+			const double c = static_cast<double>(yPlane[i] >> 6);
+			const double faded = kLimitedBlack10 + (c - kLimitedBlack10) * g;
+			yPlane[i] = EncodeP010Code(static_cast<int>(std::llround(faded)));
+		}
+	}
+
+	// Phase 8a / Phase 11 (HIGH-1 & BLOCKER-2): deterministic non-identity 17x17x17 .cube 3D LUT text.
+	// Applies a smooth, measurable chromatic/gamma shift (R^0.86, G^0.96, B^1.12) so calibration_lut_stage
+	// auto <-> libplacebo relocation measurably alters output pixels when paired with dv_trims / appearance.
+	inline std::string BuildSyntheticNonIdentityCubeLutText(int size = 17)
+	{
+		std::ostringstream oss;
+		oss << "TITLE \"VP-V Soak Synthetic Non-Identity 3D LUT\"\n"
+		    << "LUT_3D_SIZE " << size << "\n"
+		    << "DOMAIN_MIN 0.0 0.0 0.0\n"
+		    << "DOMAIN_MAX 1.0 1.0 1.0\n";
+		oss << std::fixed << std::setprecision(6);
+		const double denom = static_cast<double>((std::max)(1, size - 1));
+		for (int b = 0; b < size; ++b)
+		{
+			const double bv = static_cast<double>(b) / denom;
+			for (int g = 0; g < size; ++g)
+			{
+				const double gv = static_cast<double>(g) / denom;
+				for (int r = 0; r < size; ++r)
+				{
+					const double rv = static_cast<double>(r) / denom;
+					const double ro = ClampDouble(std::pow(rv, 0.86), 0.0, 1.0);
+					const double go = ClampDouble(std::pow(gv, 0.96), 0.0, 1.0);
+					const double bo = ClampDouble(std::pow(bv, 1.12), 0.0, 1.0);
+					oss << ro << " " << go << " " << bo << "\n";
+				}
+			}
+		}
+		return oss.str();
+	}
+
 	// Phase 7 Assertion 6: centered bright boxW x boxH square inside 2.39:1 scope bars for FWHM aspect check.
 	inline std::vector<uint8_t> BuildAnamorphicBoxP010(int width, int height, int boxW = 120, int boxH = 120,
 		int barTop = 140, int barBottom = 140)
@@ -810,14 +906,20 @@ namespace SoakInvariants
 		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
 		const double edgeX = ParabolicPanEdgeX(width, static_cast<double>(frameIdx), baseVelPx, accelPxPerFrame2);
 		const double barW = 160.0;
+		// BLOCKER-1: keep sine background texture strictly outside the central clean measurement band
+		// y in [860, 1300) so global NVOF locks onto rich upper/lower texture while the measured vertical
+		// edge centroid at y in [900, 1260) has zero background sine bias!
+		const int cleanBandY0 = (height * 860) / 2160;
+		const int cleanBandY1 = (height * 1300) / 2160;
 		for (int y = 0; y < height; ++y)
 		{
-			const int bgBand = 220 + ((y / 32) % 4) * 16;
+			const bool inCleanBand = (y >= cleanBandY0 && y < cleanBandY1);
+			const int bgBand = inCleanBand ? 220 : (220 + ((y / 32) % 4) * 16);
 			for (int x = 0; x < width; ++x)
 			{
-				// Repeating pan texture + crisp tracking bar so global optical flow locks cleanly
 				const double shifted = static_cast<double>(x) - edgeX;
-				double yVal = static_cast<double>(bgBand) + 32.0 * std::sin(shifted * 0.025);
+				double yVal = inCleanBand ? static_cast<double>(bgBand)
+					: (static_cast<double>(bgBand) + 32.0 * std::sin(shifted * 0.025));
 				if (shifted >= -2.0 && shifted <= barW + 2.0)
 				{
 					const double lead = SmoothStepEdge(shifted, 0.0, 0.0, 1.0);
@@ -1036,6 +1138,52 @@ namespace SoakInvariants
 				for (int c = 0; c < 3; ++c)
 					mx = (std::max)(mx, static_cast<int>(img.At(x, y, c)));
 		return mx;
+	}
+
+	// Phase 8b (HIGH-5): exact per-pixel minimum RGB and luma codes across an ROI (never masked by spatial averaging).
+	inline int MeasureMinRgbCode10(const CapturedImage10& img, const RectInt& roi)
+	{
+		if (!img.Valid())
+			return 0;
+		const int x0 = (std::max)(0, roi.x0);
+		const int y0 = (std::max)(0, roi.y0);
+		const int x1 = (std::min)(img.width, roi.x1);
+		const int y1 = (std::min)(img.height, roi.y1);
+		int mn = 1023;
+		for (int y = y0; y < y1; ++y)
+			for (int x = x0; x < x1; ++x)
+				for (int c = 0; c < 3; ++c)
+					mn = (std::min)(mn, static_cast<int>(img.At(x, y, c)));
+		return mn;
+	}
+
+	inline double MeasureMinLumaCode10(const CapturedImage10& img, const RectInt& roi, bool bt2020 = false)
+	{
+		if (!img.Valid())
+			return 0.0;
+		const int x0 = (std::max)(0, roi.x0);
+		const int y0 = (std::max)(0, roi.y0);
+		const int x1 = (std::min)(img.width, roi.x1);
+		const int y1 = (std::min)(img.height, roi.y1);
+		double mn = 1023.0;
+		for (int y = y0; y < y1; ++y)
+		{
+			for (int x = x0; x < x1; ++x)
+			{
+				double yv = 0.0, cb = 0.0, cr = 0.0;
+				Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+				if (yv < mn) mn = yv;
+			}
+		}
+		return mn;
+	}
+
+	// HIGH-5 analytical negative control (Pod 2 MEDIUM-2): un-clamped linear contrast recovery
+	// `out = L + recovery * (L - blur)` on a positive pixel adjacent to WTW produces negative BTB
+	// when `recovery * (blur - L) > L`.
+	inline double AnalyticalUnclampedSdrRecoveryMin(double pixelLuma, double neighborBlurLuma, double recovery)
+	{
+		return pixelLuma + recovery * (pixelLuma - neighborBlurLuma);
 	}
 
 	// Phase 7 Assertion 2: measures dark active-strip bleed relative to interior mean + bar black max.
@@ -1351,6 +1499,69 @@ namespace SoakInvariants
 			r.crCentroid = baseCoord + crc;
 			r.cbOffsetPx = std::fabs(cbc - yc);
 			r.crOffsetPx = std::fabs(crc - yc);
+			r.valid = true;
+		}
+		return r;
+	}
+
+	// BLOCKER-1: dedicated luma-only subpixel edge centroid evaluator (never fails on neutral flat chroma
+	// Cb = Cr = 512 where chroma gradient denominator is 0).
+	struct LumaCentroidResult
+	{
+		double centroidPx = 0.0;
+		bool valid = false;
+	};
+
+	inline LumaCentroidResult MeasureLumaEdgeCentroidPx(const CapturedImage10& img, const RectInt& strip,
+		bool horizontalEdge, bool bt2020 = false)
+	{
+		LumaCentroidResult r;
+		if (!img.Valid())
+			return r;
+		const int x0 = (std::max)(0, strip.x0);
+		const int y0 = (std::max)(0, strip.y0);
+		const int x1 = (std::min)(img.width, strip.x1);
+		const int y1 = (std::min)(img.height, strip.y1);
+		if (x1 - x0 < 3 || y1 - y0 < 3)
+			return r;
+
+		const size_t len = static_cast<size_t>(horizontalEdge ? (y1 - y0) : (x1 - x0));
+		std::vector<double> pY(len, 0.0);
+		if (!horizontalEdge)
+		{
+			const double invH = 1.0 / static_cast<double>(y1 - y0);
+			for (int x = x0; x < x1; ++x)
+			{
+				double sy = 0.0;
+				for (int y = y0; y < y1; ++y)
+				{
+					double yv = 0.0, cb = 0.0, cr = 0.0;
+					Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+					sy += yv;
+				}
+				pY[static_cast<size_t>(x - x0)] = sy * invH;
+			}
+		}
+		else
+		{
+			const double invW = 1.0 / static_cast<double>(x1 - x0);
+			for (int y = y0; y < y1; ++y)
+			{
+				double sy = 0.0;
+				for (int x = x0; x < x1; ++x)
+				{
+					double yv = 0.0, cb = 0.0, cr = 0.0;
+					Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+					sy += yv;
+				}
+				pY[static_cast<size_t>(y - y0)] = sy * invW;
+			}
+		}
+		const double baseCoord = static_cast<double>(horizontalEdge ? y0 : x0);
+		const double yc = Compute1dEdgeCentroid(pY);
+		if (yc >= 0.0)
+		{
+			r.centroidPx = baseCoord + yc;
 			r.valid = true;
 		}
 		return r;
@@ -1711,9 +1922,9 @@ namespace SoakInvariants
 				"temporal_dither: off\n[vpv]\ndither_need: off\n",
 				ProbeSignalKind::BandedGrain, false, "sigma_delta + dither_need modulation + VRAM release" },
 			{ PipelineSlots::Id::OutputPresentation, "output.presentation", false,
-				"repeat_render_reuse: on\n",
-				"repeat_render_reuse: off\n",
-				ProbeSignalKind::DuplicateFrames, true, "repeat_render_reuse bit-exact to original draw" }
+				"render_ahead: on\n",
+				"render_ahead: off\n",
+				ProbeSignalKind::DuplicateFrames, true, "render_ahead owns presentation bit-exact to original draw" }
 		};
 		return kProbes;
 	}

@@ -383,5 +383,55 @@ namespace VideoProcessorTest
 					L"Duplicate PipelineSlots::Id in DefaultModuleProbes");
 			}
 		}
+
+		TEST_METHOD(LumaOnlyEdgeCentroidAndPerPixelMinNegativeControls)
+		{
+			// 1. BLOCKER-1: MeasureLumaEdgeCentroidPx recovers exact parabolic pan edge on flat-chroma P010
+			//    even where MeasureEdgeCentroidOffsetPx returns valid == false due to flat Cb=Cr=512!
+			const int w = 640, h = 360;
+			const int frameIdx = 7;
+			const std::vector<uint8_t> panP010 = Build4kAcceleratingPanP010(w, h, frameIdx, 10.0, 1.2);
+			const CapturedImage10 panImg = RenderP010Analytically(panP010, w, h, ChromaSitingKind::Left, false);
+			const double expectedX = ParabolicPanEdgeX(w, static_cast<double>(frameIdx), 10.0, 1.2);
+			const int sx = static_cast<int>(std::llround(expectedX));
+			const RectInt strip{ (std::max)(0, sx - 24), (h * 900) / 2160, (std::min)(w, sx + 24), (h * 1260) / 2160 };
+
+			// Negative control: chroma-dependent centroid fails on flat neutral chroma
+			const CentroidResult chromaDep = MeasureEdgeCentroidOffsetPx(panImg, strip, false, false);
+			Assert::IsFalse(chromaDep.valid, L"Neutral flat chroma must return valid==false in chroma-offset evaluator");
+
+			// Luma-only evaluator succeeds with subpixel accuracy <= 0.15 px (well inside <= 0.35 px budget)
+			const LumaCentroidResult lumaC = MeasureLumaEdgeCentroidPx(panImg, strip, false, false);
+			Assert::IsTrue(lumaC.valid, L"MeasureLumaEdgeCentroidPx must succeed on flat-chroma pan bar");
+			Assert::IsTrue(std::fabs(lumaC.centroidPx - expectedX) <= 0.15,
+				L"MeasureLumaEdgeCentroidPx must track clean-band ParabolicPanEdgeX within <= 0.15 px");
+
+			// 2. HIGH-5: Per-pixel min detects single-column WTW-edge BTB inversion missed by ROI mean!
+			CapturedImage10 edgeImg;
+			edgeImg.width = 64; edgeImg.height = 32;
+			edgeImg.rgb.assign(64u * 32u * 3u, 800u);
+			// Inject a 1-column BTB inversion (code 0) right at boundary x = 47 while mean stays ~775
+			for (int y = 0; y < 32; ++y)
+				edgeImg.Set(47, y, 0, 0, 0);
+			const double meanVal = MeasureMeanLuma10(edgeImg, { 0, 0, 48, 32 }, false);
+			const int minRgb = MeasureMinRgbCode10(edgeImg, { 40, 0, 48, 32 });
+			const double minY = MeasureMinLumaCode10(edgeImg, { 40, 0, 48, 32 }, false);
+			Assert::IsTrue(meanVal > 700.0, L"ROI mean masks a single inverted boundary column");
+			Assert::AreEqual(0, minRgb, L"Per-pixel min RGB must pinpoint boundary BTB inversion");
+			Assert::IsTrue(minY <= 0.5, L"Per-pixel min luma must pinpoint boundary BTB inversion");
+
+			// Analytical negative control: un-clamped contrast recovery on low-luma pixel next to WTW goes negative.
+			Assert::IsTrue(AnalyticalUnclampedSdrRecoveryMin(0.15, 0.50, 2.0) < 0.0,
+				L"Un-clamped linear recovery=2.0 must invert below 0.0 on bright halo");
+
+			// 3. Dedicated dark-bleed probe, P210 asymmetric highlight probe, and synthetic non-identity .cube LUT.
+			const std::vector<uint8_t> darkP010 = BuildDarkBorderBleedProbeP010(128, 128, 76);
+			Assert::AreEqual(P010FrameBytes(128, 128), darkP010.size());
+			const std::vector<uint8_t> asymP210 = BuildAsymmetricHighlightGrainP210(128, 128, 42ULL, 0, 0, 128, 112);
+			Assert::AreEqual(P210FrameBytes(128, 128), asymP210.size());
+			const std::string cubeLut = BuildSyntheticNonIdentityCubeLutText(17);
+			Assert::IsTrue(cubeLut.find("LUT_3D_SIZE 17") != std::string::npos);
+			Assert::IsTrue(cubeLut.size() > 100000u);
+		}
 	};
 }
