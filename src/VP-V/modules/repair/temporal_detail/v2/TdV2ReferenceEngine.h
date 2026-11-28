@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace TdV2
@@ -946,6 +947,10 @@ namespace TdV2
 		int carryFrameSpan = 1;                // Frame separation for recurrent carry motion normalization
 		int anchorFrameSpan = 1;               // Frame separation for anchored carry / DPB motion normalization
 		const std::vector<uint8_t>* fastObjectMask = nullptr; // Optional per-cell (cellsW * cellsH) hard-0 veto hook for exp-fast-objects
+
+		// Step-0 measurement harness only (tools/eval/td_step0): export the per-cell blind c and own-cell C_kk into
+		// FrameProcessResult::diagCellC / diagOwnCkk. Write-only diagnostics: the output is bit-identical either way.
+		bool exportCellDiagnostics = false;
 	};
 
 	struct FrameProcessResult
@@ -999,6 +1004,12 @@ namespace TdV2
 		// Pass 4 telemetry (Rule 4 visible off-state / mask observability):
 		bool realTimeLmOnlyActive = false;
 		size_t fastObjectMaskedCells = 0;
+
+		// Step-0 harness diagnostics, filled only when FrameProcessInput::exportCellDiagnostics (else empty):
+		// [band][ref slot][cell] final blind c_k handed to the solver, and the own-cell (1x1) C_kk; NaN = not solved.
+		// Ref slot k maps to lumaRefRoles[k].
+		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagCellC;
+		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagOwnCkk;
 	};
 
 	// ---- Corner-Tapered Spatial-Only Bilinear Weight Interpolation (Zero New Constants) ----
@@ -2266,6 +2277,18 @@ namespace TdV2
 				{
 					cellW[b][k].assign(numCells, 0.0);
 					cellDiagC[b][k].assign(numCells, 0.0);
+				}
+			}
+			// Step-0 harness diagnostics (opt-in, write-only; never read by the engine): NaN = cell/band/ref not solved.
+			if (in.exportCellDiagnostics)
+			{
+				for (int b = 0; b < 3; ++b)
+				{
+					for (int k = 0; k < kMaxBlendRefs; ++k)
+					{
+						res.diagCellC[b][k].assign(numCells, std::numeric_limits<double>::quiet_NaN());
+						res.diagOwnCkk[b][k].assign(numCells, std::numeric_limits<double>::quiet_NaN());
+					}
 				}
 			}
 
@@ -3664,6 +3687,14 @@ namespace TdV2
 							cVec[k] = SelectBlindCWithBiPred(cfg_.estimator, cA1, cA2, effBetaBiPred);
 							if (refs[k].isExactCopy)
 								cVec[k] = 0.0;
+						}
+						if (in.exportCellDiagnostics)
+						{
+							for (int k = 0; k < K; ++k)
+							{
+								res.diagCellC[b][k][cIdx] = refActive[k] ? cVec[k] : 0.0;
+								res.diagOwnCkk[b][k][cIdx] = cm.ownCkk[k];
+							}
 						}
 
 						// TD-U3 (H-1): Per-block own-error variance U_j(block) for the honest transform-unknown statistical limit.
