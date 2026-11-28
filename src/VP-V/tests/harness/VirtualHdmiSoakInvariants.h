@@ -890,8 +890,7 @@ namespace SoakInvariants
 		return buf;
 	}
 
-	// Phase 10d (MUST-5): 4K parabolic accelerating pan probe.
-	// Edge center at frame t: x(t) = x0 + baseVelPx * t + 0.5 * accelPxPerFrame2 * t * t.
+	// Phase 10d (MUST-5): 4K parabolic accelerating pan probe (legacy helper retained for CPU math check).
 	inline double ParabolicPanEdgeX(int width, double t, double baseVelPx = 10.0, double accelPxPerFrame2 = 1.2)
 	{
 		const double x0 = static_cast<double>(width) * 0.20;
@@ -900,15 +899,44 @@ namespace SoakInvariants
 		return x0 + std::fmod(raw, span);
 	}
 
-	inline std::vector<uint8_t> Build4kAcceleratingPanP010(int width, int height, int frameIdx,
-		double baseVelPx = 10.0, double accelPxPerFrame2 = 1.2)
+	// Phase 10d (DELTA-BLOCKER-4): 4K non-zero-jerk sinusoidal pan probe.
+	// Derivation (Rule 1): CameraSmoother::EvaluateLooInnovation measures the 2nd-difference
+	//   I(k) = |d_k - 0.5 * (d_{k-1} + d_{k+1})|,  where d_k = x(k) - x(k - 1).
+	// For a quadratic pan d_k is strictly linear so I(k) == 0 identically (never exercises Pod 1 HIGH-2!).
+	// For sinusoidal x(t) = x0 + vBase * t + amp * sin(2*pi*t / periodFrames):
+	//   max_k I(k) = 2 * amp * sin(pi / period) * (1 - cos(2*pi / period)).
+	// At amp = 46.0 px, period = 16.0 frames: max_k I(k) = 1.366 px — strictly > 0.75 px (old 1080p-derived
+	// false-spike floor) and strictly < 1.84 px (4K true noise floor 1.5 * sqrt(1.5)), with v_k in [6.0, 42.0] px/f.
+	inline double SinusoidalPanEdgeX(double t, double x0 = 320.0, double vBase = 24.0,
+		double amp = 46.0, double periodFrames = 16.0)
+	{
+		static constexpr double kTwoPi = 6.283185307179586476925;
+		return x0 + vBase * t + amp * std::sin((kTwoPi * t) / periodFrames);
+	}
+
+	inline double SinusoidalPanDisplacementPx(int k, double x0 = 320.0, double vBase = 24.0,
+		double amp = 46.0, double periodFrames = 16.0)
+	{
+		return SinusoidalPanEdgeX(static_cast<double>(k), x0, vBase, amp, periodFrames) -
+			SinusoidalPanEdgeX(static_cast<double>(k - 1), x0, vBase, amp, periodFrames);
+	}
+
+	inline double SinusoidalPanLooInnovationPx(int k, double x0 = 320.0, double vBase = 24.0,
+		double amp = 46.0, double periodFrames = 16.0)
+	{
+		const double dm1 = SinusoidalPanDisplacementPx(k - 1, x0, vBase, amp, periodFrames);
+		const double d0 = SinusoidalPanDisplacementPx(k, x0, vBase, amp, periodFrames);
+		const double dp1 = SinusoidalPanDisplacementPx(k + 1, x0, vBase, amp, periodFrames);
+		return std::fabs(d0 - 0.5 * (dm1 + dp1));
+	}
+
+	inline std::vector<uint8_t> Build4kPanBarP010AtEdgeX(int width, int height, double edgeX)
 	{
 		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
-		const double edgeX = ParabolicPanEdgeX(width, static_cast<double>(frameIdx), baseVelPx, accelPxPerFrame2);
 		const double barW = 160.0;
-		// BLOCKER-1: keep sine background texture strictly outside the central clean measurement band
+		// Keep sine background texture strictly outside the central clean measurement band
 		// y in [860, 1300) so global NVOF locks onto rich upper/lower texture while the measured vertical
-		// edge centroid at y in [900, 1260) has zero background sine bias!
+		// edge centroid at y in [900, 1260) has zero background sine bias.
 		const int cleanBandY0 = (height * 860) / 2160;
 		const int cleanBandY1 = (height * 1300) / 2160;
 		for (int y = 0; y < height; ++y)
@@ -933,6 +961,72 @@ namespace SoakInvariants
 		for (int cy = 0; cy < height / 2; ++cy)
 			for (int cx = 0; cx < width / 2; ++cx)
 				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	inline std::vector<uint8_t> Build4kSinusoidalPanP010(int width, int height, int frameIdx,
+		double x0 = 320.0, double vBase = 24.0, double amp = 46.0, double periodFrames = 16.0)
+	{
+		return Build4kPanBarP010AtEdgeX(width, height,
+			SinusoidalPanEdgeX(static_cast<double>(frameIdx), x0, vBase, amp, periodFrames));
+	}
+
+	inline std::vector<uint8_t> Build4kAcceleratingPanP010(int width, int height, int frameIdx,
+		double baseVelPx = 10.0, double accelPxPerFrame2 = 1.2)
+	{
+		return Build4kPanBarP010AtEdgeX(width, height,
+			ParabolicPanEdgeX(width, static_cast<double>(frameIdx), baseVelPx, accelPxPerFrame2));
+	}
+
+	// Phase 8b (DELTA-HIGH-3): 4:4:4 12-bit limited-range R12L probe exercising SDR tone shape.glsl:162's
+	// max(0.0, ...) clamp on GPU. Inside [patchX0..patchX0+patchW) x [patchY0..patchY0+patchH), isolated 1x1
+	// pure-magenta pixels (R=1.0, G=0.0, B=1.0 -> 12-bit limited codes 3760, 256, 3760) sit surrounded on all
+	// 8 neighbors by WTW white (4095, 4095, 4095 -> 1.0956). At knee_start=0.50, recovery=2.0, output_gamma=2.4,
+	// above.rb == 1 (recovery branch executes) while Y_c = 0.2848 << Y_blur = 1.0049, driving the unclamped
+	// numerator negative (-0.0268 < 0) so only the shader's max(0.0, ...) guard prevents BTB/NaN inversion.
+	inline std::vector<uint8_t> BuildSdrRecoveryBtbProbeR12L(int width, int height,
+		int patchX0 = 320, int patchY0 = 240, int patchW = 256, int patchH = 256)
+	{
+		const size_t rowBytes = static_cast<size_t>((width * 36) / 8);
+		std::vector<uint8_t> buf(rowBytes * static_cast<size_t>(height), 0);
+		const int groups = width / 8;
+		for (int y = 0; y < height; ++y)
+		{
+			uint8_t* dstRow = buf.data() + static_cast<size_t>(y) * rowBytes;
+			for (int g = 0; g < groups; ++g)
+			{
+				uint16_t c[24];
+				for (int p = 0; p < 8; ++p)
+				{
+					const int x = g * 8 + p;
+					uint16_t r12 = 2008u, g12 = 2008u, b12 = 2008u;
+					if (x >= patchX0 && x < patchX0 + patchW && y >= patchY0 && y < patchY0 + patchH)
+					{
+						const bool isMagentaDot = ((x - patchX0) % 4 == 2) && ((y - patchY0) % 4 == 2);
+						if (isMagentaDot)
+						{
+							r12 = 3760u; g12 = 256u; b12 = 3760u; // exact legal (1.0, 0.0, 1.0)
+						}
+						else
+						{
+							r12 = 4095u; g12 = 4095u; b12 = 4095u; // WTW white (1.0956)
+						}
+					}
+					c[p * 3 + 0] = r12;
+					c[p * 3 + 1] = g12;
+					c[p * 3 + 2] = b12;
+				}
+				uint8_t* d = dstRow + static_cast<size_t>(g) * 36u;
+				for (int pair = 0; pair < 12; ++pair)
+				{
+					const uint16_t a = c[pair * 2 + 0];
+					const uint16_t b = c[pair * 2 + 1];
+					d[pair * 3 + 0] = static_cast<uint8_t>(a & 0xFFu);
+					d[pair * 3 + 1] = static_cast<uint8_t>(((a >> 8) & 0x0Fu) | ((b & 0x0Fu) << 4));
+					d[pair * 3 + 2] = static_cast<uint8_t>((b >> 4) & 0xFFu);
+				}
+			}
+		}
 		return buf;
 	}
 
@@ -1178,12 +1272,85 @@ namespace SoakInvariants
 		return mn;
 	}
 
-	// HIGH-5 analytical negative control (Pod 2 MEDIUM-2): un-clamped linear contrast recovery
-	// `out = L + recovery * (L - blur)` on a positive pixel adjacent to WTW produces negative BTB
-	// when `recovery * (blur - L) > L`.
-	inline double AnalyticalUnclampedSdrRecoveryMin(double pixelLuma, double neighborBlurLuma, double recovery)
+	// HIGH-5 / DELTA-HIGH-3 analytical negative control (SDR tone shape.glsl:115-162 exact law):
+	// Computes the exact unclamped recovery numerator
+	//   Y_shaped + recovery * (1 - slope_Y) * (1 - headroom) * (Y_c - Y_blur)
+	// for an isolated 1x1 pixel of linear RGB (rLin, gLin, bLin) surrounded on all 8 neighbors by
+	// uniform linear surroundLin under the 3x3 binomial kernel [1,2,1]x[1,2,1]/16.
+	inline double AnalyticalUnclampedSdrRecoveryNumerator(double rLin, double gLin, double bLin,
+		double surroundLin, double kneeStart, double strength, double headroom, double recovery)
 	{
-		return pixelLuma + recovery * (pixelLuma - neighborBlurLuma);
+		const double white = 1.0 - headroom;
+		const double k = (std::max)(1.0 - kneeStart, 1e-6);
+		auto shapeChan = [&](double lVal, double& outSlope) -> double {
+			const double y = lVal * white;
+			if (y < kneeStart || lVal < 0.0)
+			{
+				outSlope = 1.0;
+				return y;
+			}
+			const double yc = (std::min)(y, white);
+			const double e = std::exp(-((std::max)(yc, kneeStart) - kneeStart) / k);
+			const double rolled = kneeStart + k * (1.0 - e);
+			const double m = (1.0 - strength) + strength * e;
+			outSlope = m;
+			return yc * (1.0 - strength) + rolled * strength + m * (std::max)(y - white, 0.0);
+		};
+		double sR = 1.0, sG = 1.0, sB = 1.0;
+		const double shR = shapeChan(rLin, sR);
+		const double shG = shapeChan(gLin, sG);
+		const double shB = shapeChan(bLin, sB);
+		const double yCenter = 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
+		const double yBlur = (4.0 * yCenter + 12.0 * surroundLin) / 16.0;
+		const double yShaped = 0.2126 * shR + 0.7152 * shG + 0.0722 * shB;
+		const double slopeY = 0.2126 * sR + 0.7152 * sG + 0.0722 * sB;
+		return yShaped + recovery * (1.0 - slopeY) * white * (yCenter - yBlur);
+	}
+
+	// Phase 8e (DELTA-BLOCKER-3): Independent physical projector backlight model integrated strictly
+	// from timestamped wire LPW1 commands + physical dead-time (and optional exponential settle).
+	// Strictly independent of GPU shader gain G(t) — eliminates any G * (1/G) == 1 tautology!
+	struct WireLpwEvent
+	{
+		double timeMs = 0.0;
+		int level = 255;
+	};
+
+	inline double EvaluatePhysicalBacklightFraction(const std::vector<WireLpwEvent>& wireCommands,
+		int initialLevel, int ceilingLevel, double evalTimeMs, double deadTimeMs, double settleMs = 0.0)
+	{
+		const double denom = static_cast<double>((std::max)(1, ceilingLevel));
+		std::vector<WireLpwEvent> sorted = wireCommands;
+		std::sort(sorted.begin(), sorted.end(),
+			[](const WireLpwEvent& a, const WireLpwEvent& b) { return a.timeMs < b.timeMs; });
+		double current = static_cast<double>(initialLevel);
+		double target = current;
+		double lastT = -1e12;
+		auto advanceTo = [&](double t) {
+			if (t <= lastT)
+				return;
+			if (settleMs <= 1e-6)
+				current = target;
+			else
+				current = target + (current - target) * std::exp(-(t - lastT) / settleMs);
+			lastT = t;
+		};
+		for (const WireLpwEvent& cmd : sorted)
+		{
+			const double landT = cmd.timeMs + deadTimeMs;
+			if (landT > evalTimeMs)
+				break;
+			if (lastT < -1e11)
+				lastT = landT;
+			else
+				advanceTo(landT);
+			target = static_cast<double>(cmd.level);
+			if (settleMs <= 1e-6)
+				current = target;
+		}
+		if (lastT > -1e11)
+			advanceTo(evalTimeMs);
+		return ClampDouble(current / denom, 0.0, 1.0);
 	}
 
 	// Phase 7 Assertion 2: measures dark active-strip bleed relative to interior mean + bar black max.
@@ -1799,7 +1966,121 @@ namespace SoakInvariants
 	}
 
 	// -------------------------------------------------------------------------
-	// Wiring-Aware Module Probe Registry (Phase 11 — MUST-1)
+	// DELTA-BLOCKER-1: Structured Target-Model Unified Profile Builder (Pure CPU)
+	// Guarantees every setting lives in its exact schema-owned group section and
+	// never emits duplicate section headers.
+	// -------------------------------------------------------------------------
+	inline std::string LoopbackBarcoProjectorSection(int ledLatencyMs = 0, int ledSettleMs = 0, int cntrLatencyMs = 0)
+	{
+		std::ostringstream os;
+		os << "[projector.default]\n"
+		   << "protocol: barco_ascii\n"
+		   << "port: COM9\n"
+		   << "baud: 19200\n"
+		   << "read_back: true\n"
+		   << "echo: true\n"
+		   << "terminator: cr\n"
+		   << "min_command_gap_ms: 10\n"
+		   << "max_levels_per_command: 0\n"
+		   << "light_min: 60\n"
+		   << "light_max: 255\n"
+		   << "led_latency_ms: " << ledLatencyMs << "\n"
+		   << "led_settle_ms: " << ledSettleMs << "\n"
+		   << "cntr_latency_ms: " << cntrLatencyMs << "\n";
+		return os.str();
+	}
+
+	struct SoakProfileSections
+	{
+		std::string general;  // [general] (auto-includes persist_profile_selection: false)
+		std::string base;     // [vprenderer] (e.g. deband: off)
+		std::string input;    // [vprenderer.input.soak] (auto-includes when: $source_rate > 0, capture_path)
+		std::string scaling;  // [vprenderer.scaling.soak] (e.g. dithering: off, chroma_upscale_vp)
+		std::string viewport; // [vprenderer.viewport.soak] (automatic_crop, anamorphic_scale, blank_*)
+		std::string color;    // [vprenderer.color.soak] (calibration_lut_*, output_gamma, output_presentation, diagnostic_vp_owned_dxgi_presenter)
+		std::string motion;   // [vprenderer.motion.soak] (motion_engine, smooth_motion, deinterlace)
+		std::string queue;    // [queue.soak] (target_latency_ms, low_latency_path)
+		std::string vpv;      // [vpv] (pipeline_original_pathway, resync_event, frame_analysis_store, dither_need, calibration_lut_stage, hdr_inference)
+		std::string skeleton; // [vpv.skeleton] (analysis_lane, skeleton_gpu_gap, analysis_lane_chunk_us)
+		std::string extra;    // [shader.nls.standard], [projector.default], [led_drive.default], [vpv.camera], [ambient_light]
+
+		static void AppendLineBlock(std::ostringstream& os, const std::string& text)
+		{
+			if (text.empty())
+				return;
+			os << text;
+			if (text.back() != '\n')
+				os << "\n";
+		}
+
+		std::string Build(const std::string& capturePath = "gpu", bool includeDefaultSkeleton = false) const
+		{
+			std::ostringstream os;
+			os << "[general]\npersist_profile_selection: false\n";
+			AppendLineBlock(os, general);
+			if (!base.empty())
+			{
+				os << "[vprenderer]\n";
+				AppendLineBlock(os, base);
+			}
+			os << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: " << capturePath << "\n";
+			AppendLineBlock(os, input);
+			if (!scaling.empty())
+			{
+				os << "[vprenderer.scaling.soak]\nwhen: $source_rate > 0\n";
+				AppendLineBlock(os, scaling);
+			}
+			if (!viewport.empty())
+			{
+				os << "[vprenderer.viewport.soak]\nwhen: $source_rate > 0\n";
+				AppendLineBlock(os, viewport);
+			}
+			if (!color.empty())
+			{
+				os << "[vprenderer.color.soak]\nwhen: $source_rate > 0\n";
+				AppendLineBlock(os, color);
+			}
+			if (!motion.empty())
+			{
+				os << "[vprenderer.motion.soak]\nwhen: $source_rate > 0\n";
+				AppendLineBlock(os, motion);
+			}
+			if (!queue.empty())
+			{
+				os << "[queue.soak]\nwhen: $source_rate > 0\n";
+				AppendLineBlock(os, queue);
+			}
+			if (!vpv.empty() || includeDefaultSkeleton)
+			{
+				os << "[vpv]\n";
+				if (includeDefaultSkeleton)
+				{
+					if (vpv.find("resync_event:") == std::string::npos)
+						os << "resync_event: on\n";
+					if (vpv.find("frame_analysis_store:") == std::string::npos)
+						os << "frame_analysis_store: on\n";
+				}
+				AppendLineBlock(os, vpv);
+			}
+			if (!skeleton.empty() || includeDefaultSkeleton)
+			{
+				os << "[vpv.skeleton]\n";
+				if (!skeleton.empty())
+				{
+					AppendLineBlock(os, skeleton);
+				}
+				else
+				{
+					os << "analysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n";
+				}
+			}
+			AppendLineBlock(os, extra);
+			return os.str();
+		}
+	};
+
+	// -------------------------------------------------------------------------
+	// Wiring-Aware Module Probe Registry (Phase 11 — MUST-1 & DELTA-BLOCKER-1/2)
 	// -------------------------------------------------------------------------
 	enum class ProbeSignalKind
 	{
@@ -1819,112 +2100,155 @@ namespace SoakInvariants
 		PipelineSlots::Id slotId = PipelineSlots::Id::Count;
 		const char* slotName = "";
 		bool isEntranceStage = false;
-		const char* configOn = "";
-		const char* configOff = "";
+		SoakProfileSections sectionsOn;
+		SoakProfileSections sectionsOff;
 		ProbeSignalKind signal = ProbeSignalKind::RealCinema;
 		bool deterministicRevert = true;
+		bool needsLoopbackProjector = false;
 		const char* activeProofNote = "";
 	};
 
+	inline SoakProfileSections MakeProbeSec(
+		const char* input, const char* scaling = "", const char* viewport = "",
+		const char* color = "", const char* motion = "", const char* queue = "",
+		const char* vpv = "", const char* skeleton = "", const char* extra = "",
+		const char* general = "")
+	{
+		SoakProfileSections s;
+		s.general = general;
+		s.base = "deband: off\n";
+		const std::string inStr(input ? input : "");
+		const std::string scStr(scaling ? scaling : "");
+		s.input = (inStr.find("temporal_dither:") == std::string::npos)
+			? (std::string("temporal_dither: off\n") + inStr)
+			: inStr;
+		s.scaling = (scStr.find("dithering:") == std::string::npos)
+			? (std::string("dithering: off\n") + scStr)
+			: scStr;
+		s.viewport = viewport;
+		s.color = color;
+		s.motion = motion;
+		s.queue = queue;
+		s.vpv = vpv;
+		s.skeleton = skeleton;
+		s.extra = extra;
+		return s;
+	}
+
 	inline const std::vector<SoakModuleProbe>& DefaultModuleProbes()
 	{
+		static const std::string kBarco0 = LoopbackBarcoProjectorSection(0, 0, 0);
+		static const std::string kLedMeasureOnExtra =
+			kBarco0 + "[led_drive.default]\nenabled: true\nmode: compensate\nled_highlight_grain_suppress: true\nled_floor: 100\n"
+			"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
+		static const std::string kLedCompOnExtra =
+			kBarco0 + "[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 150\nhighlight_percentile: 90.0\n"
+			"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
+		static const std::string kLedOffExtra = "[led_drive.default]\nenabled: false\n";
+
 		static const std::vector<SoakModuleProbe> kProbes = {
 			{ PipelineSlots::Id::InputCapture, "input.capture", false,
-				"capture_path: gpu\ncapture_upload: early\ndv_tunnel_gpu_unpack: on\n",
-				"capture_path: standard\ncapture_upload: render\ndv_tunnel_gpu_unpack: off\n",
-				ProbeSignalKind::DvTunnelR210, true, "early upload + unpack parity" },
+				MakeProbeSec("capture_upload: early\ndv_tunnel_gpu_unpack: on\n"),
+				MakeProbeSec("capture_upload: render\ndv_tunnel_gpu_unpack: off\n"),
+				ProbeSignalKind::DvTunnelR210, true, false, "early upload + GPU unpack parity" },
 			{ PipelineSlots::Id::InputSignal, "input.signal", false,
-				"[vpv]\nhdr_inference: vp\n",
-				"[vpv]\nhdr_inference: original\n",
-				ProbeSignalKind::HdrPq, true, "VP HDR inference status" },
+				MakeProbeSec("", "", "", "", "", "", "hdr_inference: vp\n", "", "", "newlldv: true\n"),
+				MakeProbeSec("", "", "", "", "", "", "hdr_inference: original\n", "", "", "newlldv: true\n"),
+				ProbeSignalKind::HdrPq, true, false, "VP vs original HDR inference on identical signal" },
 			{ PipelineSlots::Id::InputQueueTiming, "input.queue_timing", false,
-				"target_latency_ms: 80\nlow_latency_path: off\npulldown_fixes: on\n",
-				"target_latency_ms: 0\nlow_latency_path: on\npulldown_fixes: off\n",
-				ProbeSignalKind::RealCinema, false, "3:2 cadence lock + queue latency" },
+				MakeProbeSec("pulldown_fixes: on\n", "", "", "", "", "target_latency_ms: 80\nlow_latency_path: off\n"),
+				MakeProbeSec("pulldown_fixes: off\n", "", "", "", "", "target_latency_ms: 0\nlow_latency_path: on\n"),
+				ProbeSignalKind::RealCinema, false, false, "3:2 cadence lock + queue latency" },
 			{ PipelineSlots::Id::InputSourceAnalysis, "input.source_analysis", false,
-				"source_resolution: auto\ncut_soft_reset: on\n[vpv.skeleton]\nanalysis_lane: on\n",
-				"source_resolution: native\ncut_soft_reset: off\n[vpv.skeleton]\nanalysis_lane: off\n",
-				ProbeSignalKind::RealCinema, true, "source resolution & cut/fade analysis" },
+				MakeProbeSec("source_resolution: auto\ncut_soft_reset: on\n", "", "", "", "", "", "",
+					"analysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n"),
+				MakeProbeSec("source_resolution: native\ncut_soft_reset: off\n", "", "", "", "", "", "",
+					"analysis_lane: off\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n"),
+				ProbeSignalKind::RealCinema, true, false, "source resolution & cut/fade analysis" },
 			{ PipelineSlots::Id::MotionEstimation, "motion.estimation", false,
-				"optical_flow: on\noptical_flow_global: on\nmotion_ahead_frames: 4\ndejudder_strength: 0.35\n",
-				"optical_flow: off\noptical_flow_global: off\ndejudder_strength: 0\n",
-				ProbeSignalKind::PanMotion, false, "NVOF + global camera model active" },
+				MakeProbeSec("optical_flow: on\noptical_flow_global: on\nmotion_ahead_frames: 4\ndejudder_strength: 0.35\n"),
+				MakeProbeSec("optical_flow: off\noptical_flow_global: off\ndejudder_strength: 0\n"),
+				ProbeSignalKind::PanMotion, false, false, "NVOF + global camera model active" },
 			{ PipelineSlots::Id::ScalingRebase, "scaling.rebase", true,
-				"source_resolution: 720\nrebase_kernel_match: on\n",
-				"source_resolution: native\n",
-				ProbeSignalKind::RealCinema, true, "720p rebase alters HF energy & status" },
+				MakeProbeSec("source_resolution: 720\nrebase_kernel_match: on\n"),
+				MakeProbeSec("source_resolution: native\n"),
+				ProbeSignalKind::RealCinema, true, false, "720p rebase alters HF energy & status" },
 			{ PipelineSlots::Id::RepairDeband, "repair.deband", true,
-				"deband_vp: on\ndeband_vp_grain_guard: on\n",
-				"deband_vp: off\n",
-				ProbeSignalKind::BandedGrain, true, "staircase step reduction >= 45% + grain guard" },
+				MakeProbeSec("deband_vp: on\ndeband_vp_grain_guard: on\n"),
+				MakeProbeSec("deband_vp: off\n"),
+				ProbeSignalKind::BandedGrain, true, false, "staircase step reduction >= 45% + grain guard" },
 			{ PipelineSlots::Id::ColourDmPre, "colour.dm_pre", false,
-				"dv_post_decode_deband: auto\n",
-				"dv_post_decode_deband: off\n",
-				ProbeSignalKind::DvTunnelR210, true, "shallow PQ band smoothing inside active rect" },
+				MakeProbeSec("dv_post_decode_deband: auto\n"),
+				MakeProbeSec("dv_post_decode_deband: off\n"),
+				ProbeSignalKind::DvTunnelR210, true, false, "shallow PQ band smoothing inside active rect" },
 			{ PipelineSlots::Id::RepairTextureRestore, "repair.texture_restore", true,
-				"detail_pulse_stabilise: on\ntexture_restore: statistical\n",
-				"detail_pulse_stabilise: off\ntexture_restore: off\n",
-				ProbeSignalKind::BandedGrain, true, "HF detail energy lift within cap" },
+				MakeProbeSec("detail_pulse_stabilise: on\ntexture_restore: statistical\n"),
+				MakeProbeSec("detail_pulse_stabilise: off\ntexture_restore: off\n"),
+				ProbeSignalKind::BandedGrain, true, false, "HF detail energy lift within cap" },
 			{ PipelineSlots::Id::ScalingRoute4k, "scaling.route_4k", true,
-				"upscale_route: always_4k\nupscale_sharp: lanczos3\n",
-				"upscale_route: off\n",
-				ProbeSignalKind::SharpChromaEdge, true, "pre-render 4K upscale acutance (wiring-gated)" },
+				MakeProbeSec("upscale_route: always_4k\nupscale_sharp: lanczos3\n"),
+				MakeProbeSec("upscale_route: off\n"),
+				ProbeSignalKind::SharpChromaEdge, true, false, "pre-render 4K upscale acutance (wiring-gated)" },
 			{ PipelineSlots::Id::ScalingChromaUpscale, "scaling.chroma_upscale", true,
-				"chroma_upscale_vp: cfl\n",
-				"chroma_upscale_vp: off\n",
-				ProbeSignalKind::SharpChromaEdge, true, "CfL chroma edge sharpness (wiring-gated)" },
+				MakeProbeSec("", "chroma_upscale_vp: cfl\n"),
+				MakeProbeSec("", "chroma_upscale_vp: off\n"),
+				ProbeSignalKind::SharpChromaEdge, true, false, "CfL chroma edge sharpness (wiring-gated)" },
 			{ PipelineSlots::Id::MotionConsumers, "motion.consumers", false,
-				"dejudder_strength: 0.50\nocclusion_mask: on\ninterpolation: always\noptical_flow: on\n",
-				"dejudder_strength: 0\nocclusion_mask: off\ninterpolation: off\noptical_flow: off\n",
-				ProbeSignalKind::PanMotion, false, "interpolated subframe centroid shift > 1.0 px" },
+				MakeProbeSec("dejudder_strength: 0.50\nocclusion_mask: on\ninterpolation: always\noptical_flow: on\n"),
+				MakeProbeSec("dejudder_strength: 0\nocclusion_mask: off\ninterpolation: off\noptical_flow: off\n"),
+				ProbeSignalKind::PanMotion, false, false, "interpolated subframe centroid shift > 1.0 px" },
 			{ PipelineSlots::Id::ScalingGeometry, "scaling.geometry", false,
-				"anamorphic_scale: 1.3333\nautomatic_crop: true\n[vprenderer]\nblank_left: 48\nblank_bottom: 24\n",
-				"anamorphic_scale: 1.0\nautomatic_crop: false\n[vprenderer]\nblank_left: 0\nblank_bottom: 0\n",
-				ProbeSignalKind::AnamorphicBox, true, "edge blanking exact 0 + 1.33x FWHM aspect" },
+				MakeProbeSec("", "", "anamorphic_scale: 1.3333\nautomatic_crop: true\nblank_left: 48\nblank_bottom: 24\n"),
+				MakeProbeSec("", "", "anamorphic_scale: 1.0\nautomatic_crop: false\nblank_left: 0\nblank_bottom: 0\n"),
+				ProbeSignalKind::AnamorphicBox, true, false, "edge blanking exact 0 + 1.33x FWHM aspect" },
 			{ PipelineSlots::Id::ScalingOutput, "scaling.output", false,
-				"adaptive_downscale: on\nadaptive_grain_map: on\nadaptive_motion: on\n",
-				"adaptive_downscale: off\nadaptive_grain_map: off\nadaptive_motion: off\n",
-				ProbeSignalKind::RealCinema, true, "adaptive downscale edge acutance vs fixed Hermite" },
+				MakeProbeSec("adaptive_downscale: on\nadaptive_grain_map: on\nadaptive_motion: on\n"),
+				MakeProbeSec("adaptive_downscale: off\nadaptive_grain_map: off\nadaptive_motion: off\n"),
+				ProbeSignalKind::RealCinema, true, false, "adaptive downscale edge acutance vs fixed Hermite" },
 			{ PipelineSlots::Id::ColourDmCurve, "colour.dm_curve", false,
-				"dv_tone_mapping: dolby_style\n",
-				"dv_tone_mapping: libplacebo\n",
-				ProbeSignalKind::DvTunnelR210, true, "dolby_style midtone/roll-off differs smoothly" },
+				MakeProbeSec("dv_tone_mapping: dolby_style\n"),
+				MakeProbeSec("dv_tone_mapping: libplacebo\n"),
+				ProbeSignalKind::DvTunnelR210, true, false, "dolby_style midtone/roll-off differs smoothly" },
 			{ PipelineSlots::Id::ColourExtendedRange, "colour.extended_range", false,
-				"preserve_extended_range: on\nextended_range_more_cases: on\n",
-				"preserve_extended_range: off\n",
-				ProbeSignalKind::ExtendedRangeTile, true, "BTB/WTW excursions preserved vs clipped" },
+				MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\n"),
+				MakeProbeSec("preserve_extended_range: off\n"),
+				ProbeSignalKind::ExtendedRangeTile, true, false, "BTB/WTW excursions preserved vs clipped" },
 			{ PipelineSlots::Id::ColourSdrToneShape, "colour.sdr_tone_shape", false,
-				"sdr_tone_shape: knee\nsdr_knee_start: 0.85\nsdr_contrast_recovery: 1.0\n",
-				"sdr_tone_shape: off\n",
-				ProbeSignalKind::ExtendedRangeTile, true, "smooth shoulder roll-off above 0.85, 0 BTB invert" },
+				MakeProbeSec("sdr_tone_shape: knee\nsdr_knee_start: 0.85\nsdr_contrast_recovery: 1.0\n"),
+				MakeProbeSec("sdr_tone_shape: off\n"),
+				ProbeSignalKind::ExtendedRangeTile, true, false, "smooth shoulder roll-off above 0.85, 0 BTB invert" },
 			{ PipelineSlots::Id::ColourDmTrims, "colour.dm_trims", false,
-				"dv_trims: on\n",
-				"dv_trims: off\n",
-				ProbeSignalKind::DvTunnelR210, true, "L2/L8 trim midtone shift, 0 NaN" },
+				MakeProbeSec("dv_trims: on\n"),
+				MakeProbeSec("dv_trims: off\n"),
+				ProbeSignalKind::DvTunnelR210, true, false, "L2/L8 trim midtone shift, 0 NaN" },
 			{ PipelineSlots::Id::ColourAppearance, "colour.appearance", false,
-				"appearance: on\nappearance_room: living_lit\nappearance_strength: 0.90\nappearance_honour_l11: on\n",
-				"appearance: off\n",
-				ProbeSignalKind::HdrPq, true, "CAM16 monotonic shift without PQ nit collapse" },
+				MakeProbeSec("appearance: on\nappearance_room: living_lit\nappearance_strength: 0.90\nappearance_honour_l11: on\n"),
+				MakeProbeSec("appearance: off\n"),
+				ProbeSignalKind::HdrPq, true, false, "CAM16 monotonic shift without PQ nit collapse" },
 			{ PipelineSlots::Id::DriveLedMeasure, "drive.led_measure", false,
-				"adaptive_downscale: on\nadaptive_grain_map: on\n[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n[led_drive.default]\nenabled: true\nmode: compensate\nled_highlight_grain_suppress: true\nled_floor: 100\n",
-				"[led_drive.default]\nenabled: false\n",
-				ProbeSignalKind::RealCinema, true, "LED measure drives picture gain > 1.30" },
+				MakeProbeSec("adaptive_downscale: on\nadaptive_grain_map: on\n", "", "", "", "", "", "", "", kLedMeasureOnExtra.c_str()),
+				MakeProbeSec("", "", "", "", "", "", "", "", kLedOffExtra.c_str()),
+				ProbeSignalKind::RealCinema, true, true, "loopback barco_ascii LED measure drives picture gain > 1.30" },
 			{ PipelineSlots::Id::DriveLedCompensation, "drive.led_compensation", false,
-				"[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 150\ncntr_assist: true\ncntr_assist_max: 70\n",
-				"[led_drive.default]\nenabled: false\n",
-				ProbeSignalKind::ExtendedRangeTile, true, "LED compensation C0 at 1.0 (gain > 1 & < 1)" },
+				MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n",
+					"", "", "", "", "", "", "", kLedCompOnExtra.c_str()),
+				MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n",
+					"", "", "", "", "", "", "", kLedOffExtra.c_str()),
+				ProbeSignalKind::ExtendedRangeTile, true, true, "loopback barco_ascii LED compensation active + C0 at 1.0" },
 			{ PipelineSlots::Id::OutputCalibrationLut, "output.calibration_lut", false,
-				"dv_tone_mapping: dolby_style\n[vpv]\ncalibration_lut_stage: libplacebo\n",
-				"dv_tone_mapping: dolby_style\n[vpv]\ncalibration_lut_stage: auto\n",
-				ProbeSignalKind::DvTunnelR210, true, "live calibration_lut_stage relocation" },
+				MakeProbeSec("dv_tone_mapping: dolby_style\ndv_trims: on\n", "", "", "", "", "", "calibration_lut_stage: libplacebo\n"),
+				MakeProbeSec("dv_tone_mapping: dolby_style\ndv_trims: on\n", "", "", "", "", "", "calibration_lut_stage: auto\n"),
+				ProbeSignalKind::DvTunnelR210, true, false, "live calibration_lut_stage relocation with .cube in [vprenderer.color.soak]" },
 			{ PipelineSlots::Id::OutputDither, "output.dither", false,
-				"temporal_dither: sigma_delta\n[vpv]\ndither_need: auto\n",
-				"temporal_dither: off\n[vpv]\ndither_need: off\n",
-				ProbeSignalKind::BandedGrain, false, "sigma_delta + dither_need modulation + VRAM release" },
+				MakeProbeSec("temporal_dither: sigma_delta\n", "", "", "", "", "", "dither_need: auto\n"),
+				MakeProbeSec("temporal_dither: off\n", "", "", "", "", "", "dither_need: off\n"),
+				ProbeSignalKind::BandedGrain, false, false, "sigma_delta + dither_need modulation + VRAM release" },
 			{ PipelineSlots::Id::OutputPresentation, "output.presentation", false,
-				"render_ahead: on\n",
-				"render_ahead: off\n",
-				ProbeSignalKind::DuplicateFrames, true, "render_ahead owns presentation bit-exact to original draw" }
+				MakeProbeSec("render_ahead: on\nrepeat_render_reuse: on\n", "", "",
+					"output_presentation: direct\ndiagnostic_vp_owned_dxgi_presenter: true\n"),
+				MakeProbeSec("render_ahead: off\nrepeat_render_reuse: off\n", "", "",
+					"output_presentation: direct\ndiagnostic_vp_owned_dxgi_presenter: true\n"),
+				ProbeSignalKind::DuplicateFrames, true, false, "VP-owned direct render_ahead + repeat_render_reuse bit-exact parity" }
 		};
 		return kProbes;
 	}
@@ -2068,57 +2392,67 @@ namespace SoakInvariants
 		ChaosFeatureVector features;
 		std::vector<ChaosEvent> events;
 
-		std::string BuildConfigText() const
+		std::string BuildConfigText(const std::string& capturePath = "gpu") const
 		{
-			std::ostringstream cfg;
-			cfg << "dithering: off\n";
-			cfg << "deband: off\n";
-			cfg << "deband_vp: " << (features.debandVp ? "on" : "off") << "\n";
-			cfg << "adaptive_downscale: " << (features.adaptiveDownscale ? "on" : "off") << "\n";
-			cfg << "adaptive_grain_map: " << ((features.adaptiveDownscale || features.ledDrive) ? "on" : "off") << "\n";
-			cfg << "upscale_route: " << (features.upscaleRoute4k ? "always_4k" : "off") << "\n";
-			cfg << "chroma_upscale_vp: " << (features.chromaCfl ? "cfl" : "off") << "\n";
+			SoakProfileSections sec;
+			sec.base = "deband: off\n";
+			sec.scaling = std::string("dithering: off\nchroma_upscale_vp: ") +
+				(features.chromaCfl ? "cfl" : "off") + "\n";
+			sec.viewport = std::string("automatic_crop: ") +
+				((aspect == ChaosAspect::Scope239 || aspect == ChaosAspect::Pillar43) ? "true" : "false") + "\n";
+
+			std::ostringstream in;
+			in << "deband_vp: " << (features.debandVp ? "on" : "off") << "\n";
+			in << "adaptive_downscale: " << (features.adaptiveDownscale ? "on" : "off") << "\n";
+			in << "adaptive_grain_map: " << ((features.adaptiveDownscale || features.ledDrive) ? "on" : "off") << "\n";
+			in << "upscale_route: " << (features.upscaleRoute4k ? "always_4k" : "off") << "\n";
 			if (features.dejudderOn)
 			{
-				cfg << "optical_flow: on\n"
-					<< "optical_flow_global: on\n"
-					<< "dejudder_strength: " << std::fixed << std::setprecision(2) << features.dejudderStrength << "\n";
+				in << "optical_flow: on\n"
+				   << "optical_flow_global: on\n"
+				   << "dejudder_strength: " << std::fixed << std::setprecision(2) << features.dejudderStrength << "\n";
 			}
 			else
 			{
-				cfg << "optical_flow: off\n"
-					<< "dejudder_strength: 0\n";
+				in << "optical_flow: off\n"
+				   << "dejudder_strength: 0\n";
 			}
-			cfg << "temporal_dither: " << (features.ditherNeedAuto ? "sigma_delta" : "off") << "\n";
-			cfg << "appearance: " << (features.appearanceOn ? "on" : "off") << "\n";
+			in << "temporal_dither: " << (features.ditherNeedAuto ? "sigma_delta" : "off") << "\n";
+			in << "appearance: " << (features.appearanceOn ? "on" : "off") << "\n";
 			if (features.appearanceOn)
 			{
-				cfg << "appearance_room: " << (features.appearanceLivingLit ? "living_lit" : "cinema") << "\n"
-					<< "appearance_strength: 0.70\n";
+				in << "appearance_room: " << (features.appearanceLivingLit ? "living_lit" : "cinema") << "\n"
+				   << "appearance_strength: 0.70\n";
 			}
-			cfg << "sdr_tone_shape: " << (features.sdrToneShape ? "knee" : "off") << "\n";
+			in << "sdr_tone_shape: " << (features.sdrToneShape ? "knee" : "off") << "\n";
 			if (features.sdrToneShape)
-				cfg << "sdr_knee_start: 0.85\nsdr_contrast_recovery: 0.80\n";
-			cfg << "dv_tone_mapping: " << (features.dvDolbyStyle ? "dolby_style" : "libplacebo") << "\n";
-			cfg << "dv_trims: " << (features.dvTrims ? "on" : "off") << "\n";
-			cfg << "render_ahead: " << (features.renderAhead ? "on" : "off") << "\n";
-			cfg << "preserve_extended_range: on\n";
-			cfg << "automatic_crop: " << ((aspect == ChaosAspect::Scope239 || aspect == ChaosAspect::Pillar43) ? "true" : "false") << "\n";
+				in << "sdr_knee_start: 0.85\nsdr_contrast_recovery: 0.80\n";
+			in << "dv_tone_mapping: " << (features.dvDolbyStyle ? "dolby_style" : "libplacebo") << "\n";
+			in << "dv_trims: " << (features.dvTrims ? "on" : "off") << "\n";
+			in << "render_ahead: " << (features.renderAhead ? "on" : "off") << "\n";
+			in << "preserve_extended_range: on\n";
+			sec.input = in.str();
+
 			if (features.ledDrive)
 			{
-				cfg << "[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
-					<< "[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 120\n";
+				sec.extra = LoopbackBarcoProjectorSection(0, 0, 0) +
+					"[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 120\n";
 			}
-			cfg << "[vpv]\n"
-				<< "resync_event: on\n"
-				<< "frame_analysis_store: on\n"
-				<< "dither_need: " << (features.ditherNeedAuto ? "auto" : "off") << "\n"
-				<< "pipeline_original_pathway: off\n"
-				<< "[vpv.skeleton]\n"
-				<< "analysis_lane: " << (features.analysisLane ? "on" : "off") << "\n"
-				<< "skeleton_gpu_gap: after_render\n"
-				<< "analysis_lane_chunk_us: 4000\n";
-			return cfg.str();
+
+			std::ostringstream vpv;
+			vpv << "resync_event: on\n"
+			    << "frame_analysis_store: on\n"
+			    << "dither_need: " << (features.ditherNeedAuto ? "auto" : "off") << "\n"
+			    << "pipeline_original_pathway: off\n";
+			sec.vpv = vpv.str();
+
+			std::ostringstream skel;
+			skel << "analysis_lane: " << (features.analysisLane ? "on" : "off") << "\n"
+			     << "skeleton_gpu_gap: after_render\n"
+			     << "analysis_lane_chunk_us: 4000\n";
+			sec.skeleton = skel.str();
+
+			return sec.Build(capturePath, false);
 		}
 
 		std::string ToManifestJson() const

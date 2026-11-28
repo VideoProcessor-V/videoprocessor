@@ -10,12 +10,17 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 
+#include <ConfigFile.h>
+#include <MainConfigSchema.h>
+#include <RendererProfileConfig.h>
+#include <UnifiedProfileRuntime.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakInvariants.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <set>
 #include <string>
 #include <vector>
@@ -420,9 +425,16 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, minRgb, L"Per-pixel min RGB must pinpoint boundary BTB inversion");
 			Assert::IsTrue(minY <= 0.5, L"Per-pixel min luma must pinpoint boundary BTB inversion");
 
-			// Analytical negative control: un-clamped contrast recovery on low-luma pixel next to WTW goes negative.
-			Assert::IsTrue(AnalyticalUnclampedSdrRecoveryMin(0.15, 0.50, 2.0) < 0.0,
-				L"Un-clamped linear recovery=2.0 must invert below 0.0 on bright halo");
+			// Analytical negative control (DELTA-HIGH-3): exact SDR tone shape.glsl:115-162 unclamped numerator
+			// on isolated 1x1 magenta (1.0, 0.0, 1.0) surrounded by WTW white (1.0956) at gamma 2.4 goes negative!
+			const double surroundLin = std::pow(1.095605, 2.4);
+			const double unclampedNum = AnalyticalUnclampedSdrRecoveryNumerator(
+				1.0, 0.0, 1.0, surroundLin, 0.50, 1.0, 0.0, 2.0);
+			Assert::IsTrue(unclampedNum < -0.01,
+				L"Un-clamped SDR tone shape recovery=2.0 on isolated magenta next to WTW white must invert below 0.0");
+			const std::vector<uint8_t> btbR12L = BuildSdrRecoveryBtbProbeR12L(128, 128, 16, 16, 64, 64);
+			Assert::AreEqual(R12LRowBytes(128) * 128u, btbR12L.size(),
+				L"BuildSdrRecoveryBtbProbeR12L must produce exact 12-bit R12L frame byte count");
 
 			// 3. Dedicated dark-bleed probe, P210 asymmetric highlight probe, and synthetic non-identity .cube LUT.
 			const std::vector<uint8_t> darkP010 = BuildDarkBorderBleedProbeP010(128, 128, 76);
@@ -432,6 +444,164 @@ namespace VideoProcessorTest
 			const std::string cubeLut = BuildSyntheticNonIdentityCubeLutText(17);
 			Assert::IsTrue(cubeLut.find("LUT_3D_SIZE 17") != std::string::npos);
 			Assert::IsTrue(cubeLut.size() > 100000u);
+		}
+
+		TEST_METHOD(Sinusoidal4kPanLooInnovationAndPhysicalBacklightModel)
+		{
+			// 1. DELTA-BLOCKER-4 negative control: quadratic parabolic pan has ZERO 2nd-difference LOO innovation!
+			{
+				const double dm1 = ParabolicPanEdgeX(3840, 15.0, 10.0, 1.2) - ParabolicPanEdgeX(3840, 14.0, 10.0, 1.2);
+				const double d0 = ParabolicPanEdgeX(3840, 16.0, 10.0, 1.2) - ParabolicPanEdgeX(3840, 15.0, 10.0, 1.2);
+				const double dp1 = ParabolicPanEdgeX(3840, 17.0, 10.0, 1.2) - ParabolicPanEdgeX(3840, 16.0, 10.0, 1.2);
+				const double quadLoo = std::fabs(d0 - 0.5 * (dm1 + dp1));
+				Assert::IsTrue(quadLoo < 1e-9, L"Quadratic pan LOO innovation must be identically 0.0 px");
+			}
+
+			// 2. DELTA-BLOCKER-4 sinusoidal pan: peak LOO innovation sits strictly inside (0.75, 1.84) px!
+			const double sinLoo16 = SinusoidalPanLooInnovationPx(16);
+			Assert::IsTrue(sinLoo16 > 0.75 && sinLoo16 < 1.84,
+				L"Sinusoidal 4K pan LOO innovation at k=16 must sit strictly inside Pod 1 HIGH-2 (0.75, 1.84) px window");
+			const int w = 640, h = 360;
+			const std::vector<uint8_t> sinP010 = Build4kSinusoidalPanP010(w, h, 8, 120.0, 12.0, 24.0, 16.0);
+			const CapturedImage10 sinImg = RenderP010Analytically(sinP010, w, h, ChromaSitingKind::Left, false);
+			const double expectedX = SinusoidalPanEdgeX(8.0, 120.0, 12.0, 24.0, 16.0);
+			const int sx = static_cast<int>(std::llround(expectedX));
+			const RectInt strip{ (std::max)(0, sx - 24), (h * 900) / 2160, (std::min)(w, sx + 24), (h * 1260) / 2160 };
+			const LumaCentroidResult cSin = MeasureLumaEdgeCentroidPx(sinImg, strip, false, false);
+			Assert::IsTrue(cSin.valid && std::fabs(cSin.centroidPx - expectedX) <= 0.15,
+				L"MeasureLumaEdgeCentroidPx must recover sinusoidal pan edge within <= 0.15 px");
+
+			// 3. DELTA-BLOCKER-3 independent physical backlight model: synced (-84 ms lead) vs unsynced (0 ms lead)!
+			const std::vector<WireLpwEvent> syncedCmds = { { 100.0, 100 }, { 1000.0 - 84.0, 255 } };
+			const std::vector<WireLpwEvent> unsyncedCmds = { { 100.0, 100 }, { 1000.0, 255 } };
+			const double ledSynced = EvaluatePhysicalBacklightFraction(syncedCmds, 255, 255, 1000.0, 84.0, 0.0);
+			const double ledUnsynced = EvaluatePhysicalBacklightFraction(unsyncedCmds, 255, 255, 1000.0, 84.0, 0.0);
+			Assert::AreEqual(1.0, ledSynced, 1e-6,
+				L"Pre-sent wire LPW1 command (t_cut - 84 ms) must land at full 1.00 backlight at t_cut");
+			Assert::IsTrue(std::fabs(ledUnsynced - (100.0 / 255.0)) < 1e-6 && (1.0 - ledUnsynced) > 0.40,
+				L"Negative control: unsynced wire LPW1 command at t_cut must still lag at dimmed floor (> 40% error)");
+		}
+
+		TEST_METHOD(AllGeneratedUnifiedConfigsPassTargetModelSchema)
+		{
+			char tempDir[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, tempDir);
+			const std::string cfgPath = std::string(tempDir) + "vp-soak-schema-cpu-" +
+				std::to_string(GetCurrentProcessId()) + ".cfg";
+			struct CleanupGuard {
+				std::string p;
+				~CleanupGuard() { DeleteFileA(p.c_str()); }
+			} cleanup{ cfgPath };
+
+			auto validateText = [&](const std::string& text, std::string& outErr) -> bool {
+				{
+					std::ofstream out(cfgPath, std::ios::trunc);
+					out << text;
+				}
+				ConfigFile cfg;
+				if (!cfg.Load(cfgPath))
+				{
+					outErr = "ConfigFile::Load failed";
+					return false;
+				}
+				if (!MainConfigSchema::Validate(cfg, outErr))
+					return false;
+				RendererProfileConfig::Model model;
+				if (!RendererProfileConfig::Read(cfg, model, outErr))
+					return false;
+				if (!model.warnings.empty())
+				{
+					outErr = "warning: " + model.warnings.front();
+					return false;
+				}
+				UnifiedProfileRuntime::Runtime runtime;
+				if (!runtime.Initialize(cfg, {}, outErr))
+					return false;
+				return true;
+			};
+
+			std::string err;
+			// 1. Validate ALL 24 DefaultModuleProbes() (both ON and OFF configurations)!
+			const auto& probes = DefaultModuleProbes();
+			for (const SoakModuleProbe& probe : probes)
+			{
+				SoakProfileSections onSec = probe.sectionsOn;
+				SoakProfileSections offSec = probe.sectionsOff;
+				if (probe.slotId == PipelineSlots::Id::OutputCalibrationLut)
+				{
+					const std::string calBlock =
+						"calibration_lut_enabled: true\n"
+						"calibration_lut_bt709: soak_test.cube\n"
+						"calibration_lut_p3_d65: soak_test.cube\n"
+						"calibration_lut_bt2020: soak_test.cube\n";
+					onSec.color += calBlock;
+					offSec.color += calBlock;
+				}
+				const std::string cap = (probe.signal == ProbeSignalKind::DvTunnelR210 &&
+					probe.slotId != PipelineSlots::Id::InputCapture) ? "standard" : "gpu";
+				Assert::IsTrue(validateText(onSec.Build(cap, true), err),
+					(std::wstring(L"Probe ON rejected: ") + std::wstring(probe.slotName, probe.slotName + std::strlen(probe.slotName)) +
+						L" -> " + std::wstring(err.begin(), err.end())).c_str());
+				Assert::IsTrue(validateText(offSec.Build(cap, true), err),
+					(std::wstring(L"Probe OFF rejected: ") + std::wstring(probe.slotName, probe.slotName + std::strlen(probe.slotName)) +
+						L" -> " + std::wstring(err.begin(), err.end())).c_str());
+			}
+
+			// 2. Validate ALL 64 Phase 13 ChaosRunPlan::BuildConfigText() configs!
+			const uint64_t seed = 0x20261127CAFEBABEULL;
+			for (uint64_t run = 0; run < 64; ++run)
+			{
+				const ChaosRunPlan plan = GenerateChaosRunPlan(seed, run);
+				const bool isDv = (plan.format == ChaosFormat::R210DvTunnel || plan.format == ChaosFormat::BgraDvTunnel);
+				Assert::IsTrue(validateText(plan.BuildConfigText(isDv ? "standard" : "gpu"), err),
+					(std::wstring(L"ChaosRunPlan ") + std::to_wstring(run) + L" rejected: " +
+						std::wstring(err.begin(), err.end())).c_str());
+			}
+
+			// 3. Validate representative Phase 7-12 special configs (NLS, base blanking, LED queue, R12L gamma, Original w/ VP-V keys).
+			{
+				SoakProfileSections nlsSec = MakeProbeSec("temporal_dither: sigma_delta\n", "", "automatic_crop: true\n",
+					"", "", "", "dither_need: auto\n", "",
+					"[shader.nls.standard]\nwhen: $source_rate > 0\nshader_type: nls\nglsl_file: NLS.glsl\n");
+				Assert::IsTrue(validateText(nlsSec.Build("gpu", true), err),
+					(std::wstring(L"NLS config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
+
+				SoakProfileSections baseBlankSec = MakeProbeSec("");
+				baseBlankSec.base += "blank_left: 48\nblank_bottom: 24\n";
+				Assert::IsTrue(validateText(baseBlankSec.Build("gpu", true), err),
+					(std::wstring(L"Base blanking config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
+
+				const std::string ledCutExtra = LoopbackBarcoProjectorSection(84, 0, 250) +
+					"[led_drive.default]\nenabled: true\nmode: compensate\nsoftware_first: false\n"
+					"cntr_assist: true\ncntr_assist_max: 74\ngamma_boost: 2.4\nled_floor: 100\nhighlight_percentile: 90.0\n"
+					"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n"
+					"[vpv.camera]\ncamera_model: on\n";
+				SoakProfileSections ledCutSec = MakeProbeSec(
+					"sdr_tone_shape: knee\nsdr_knee_start: 0.99\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n",
+					"", "", "output_gamma: 2.4\n", "", "target_latency_ms: 120\nlow_latency_path: off\n",
+					"", "", ledCutExtra.c_str());
+				Assert::IsTrue(validateText(ledCutSec.Build("gpu", true), err),
+					(std::wstring(L"LED/SDR/Queue config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
+			}
+
+			// 4. Negative controls (DELTA-BLOCKER-1 & DELTA-HIGH-4): prove every prior schema violation fails!
+			const std::vector<std::pair<const char*, std::string>> badConfigs = {
+				{ "dithering in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\ndithering: off\n" },
+				{ "deband in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\ndeband: off\n" },
+				{ "automatic_crop in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\nautomatic_crop: true\n" },
+				{ "calibration_lut in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\ncalibration_lut_enabled: true\n" },
+				{ "target_latency_ms in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\ntarget_latency_ms: 120\n" },
+				{ "sdr_knee_start=1.0", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\nsdr_knee_start: 1.0\n" },
+				{ "gamma_boost=0.15", "[general]\npersist_profile_selection: false\n[led_drive.default]\nenabled: true\ngamma_boost: 0.15\n" },
+				{ "unknown_test_key in led_drive", "[general]\npersist_profile_selection: false\n[led_drive.default]\nenabled: true\nunknown_test_key: invalid\n" },
+				{ "shader.nls type=single", "[general]\npersist_profile_selection: false\n[shader.nls]\ntype: single\n[shader.nls.standard]\nwhen: $source_rate > 0\nshader_type: nls\nglsl_file: NLS.glsl\n" }
+			};
+			for (const auto& bc : badConfigs)
+			{
+				Assert::IsFalse(validateText(bc.second, err),
+					(std::wstring(L"Negative control unexpectedly passed schema validation: ") +
+						std::wstring(bc.first, bc.first + std::strlen(bc.first))).c_str());
+			}
 		}
 	};
 }

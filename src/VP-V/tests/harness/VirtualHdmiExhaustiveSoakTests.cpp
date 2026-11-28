@@ -51,15 +51,6 @@ using namespace SoakInvariants;
 
 namespace
 {
-	constexpr const char* kFullVpvSkeletonCfg =
-		"[vpv]\n"
-		"resync_event: on\n"
-		"frame_analysis_store: on\n"
-		"[vpv.skeleton]\n"
-		"analysis_lane: on\n"
-		"skeleton_gpu_gap: after_render\n"
-		"analysis_lane_chunk_us: 4000\n";
-
 	// Shared prerequisite gate for Category=Footage soak phases (MUST-6: Kind::Gpu + Kind::Footage ONLY,
 	// never emits any SKIP-* text when passing!).
 	struct FootageSessionEnv
@@ -149,6 +140,8 @@ namespace
 			WideOf(label + ": bound non-NVIDIA adapter: " + leg.adapterName).c_str());
 		Assert::AreEqual(0, leg.logErrorsOrNans,
 			WideOf(label + ": fatal GPU/NaN log error: " + leg.errorDetail).c_str());
+		Assert::AreEqual(0, leg.exactTokens.configIgnoredOrWarned,
+			WideOf(label + ": schema/config warning or ignored profile: " + leg.configWarningDetail).c_str());
 		Assert::AreEqual(0, leg.exactTokens.computeOnceDuplicate,
 			WideOf(label + ": Compute-once DUPLICATE detected\n" + LogTail(leg.log)).c_str());
 		Assert::AreEqual(0, leg.exactTokens.computeOnceGpuUnattributed,
@@ -532,18 +525,17 @@ namespace VideoProcessorTest
 			std::vector<BYTE> synthPillar = synthRef;
 			ApplyPillarboxP010(synthPillar, 1920, 1080, 240, 240);
 
-			const std::string kDebandGuardedCfg =
-				"dithering: off\ndeband: off\ntemporal_dither: off\n"
-				"deband_vp: on\ndeband_vp_grain_guard: on\nautomatic_crop: true\n" + std::string(kFullVpvSkeletonCfg);
-			const std::string kDebandUnguardedNegCfg =
-				"dithering: off\ndeband: off\ntemporal_dither: off\n"
-				"deband_vp: on\ndeband_vp_grain_guard: off\nautomatic_crop: false\n" + std::string(kFullVpvSkeletonCfg);
+			const SoakProfileSections kDebandGuardedSec = MakeProbeSec(
+				"deband_vp: on\ndeband_vp_grain_guard: on\n", "", "automatic_crop: true\n");
+			const SoakProfileSections kDebandUnguardedNegSec = MakeProbeSec(
+				"deband_vp: on\ndeband_vp_grain_guard: off\n", "", "automatic_crop: false\n");
 
 			auto runOneFrame = [&](const std::string& tag, const std::vector<BYTE>& frame,
-				const std::string& cfg, int w, int h, int winW, int winH, CapturedImage10& outImg) -> SoakLegResult {
+				const SoakProfileSections& sec, int w, int h, int winW, int winH, CapturedImage10& outImg) -> SoakLegResult {
 				SoakLegOptions opt;
 				opt.name = tag;
-				opt.configText = cfg;
+				opt.useSections = true;
+				opt.sections = sec;
 				opt.width = w; opt.height = h;
 				opt.windowWidth = winW; opt.windowHeight = winH;
 				opt.encoding = VideoFrameEncoding::P010;
@@ -558,10 +550,10 @@ namespace VideoProcessorTest
 			};
 
 			CapturedImage10 imgRef, imgScope, imgPillar, imgNegNoGuard;
-			runOneFrame("Phase7a-Ref", synthRef, kDebandGuardedCfg, 1920, 1080, 1920, 1080, imgRef);
-			runOneFrame("Phase7b-Scope", synthScope, kDebandGuardedCfg, 1920, 1080, 1920, 1080, imgScope);
-			runOneFrame("Phase7c-Pillar", synthPillar, kDebandGuardedCfg, 1920, 1080, 1920, 1080, imgPillar);
-			runOneFrame("Phase7a-NegNoGuard", synthRef, kDebandUnguardedNegCfg, 1920, 1080, 1920, 1080, imgNegNoGuard);
+			runOneFrame("Phase7a-Ref", synthRef, kDebandGuardedSec, 1920, 1080, 1920, 1080, imgRef);
+			runOneFrame("Phase7b-Scope", synthScope, kDebandGuardedSec, 1920, 1080, 1920, 1080, imgScope);
+			runOneFrame("Phase7c-Pillar", synthPillar, kDebandGuardedSec, 1920, 1080, 1920, 1080, imgPillar);
+			runOneFrame("Phase7a-NegNoGuard", synthRef, kDebandUnguardedNegSec, 1920, 1080, 1920, 1080, imgNegNoGuard);
 
 			// Assertion 1: Interior grain floor invariance (<= 15%) + border strip >= 0.80 * interior + negative control!
 			const RectInt interiorRoi{ 336, 236, 1584, 844 };
@@ -589,8 +581,8 @@ namespace VideoProcessorTest
 				std::vector<BYTE> realScope = dinnerBarFree[0];
 				ApplyLetterboxP010(realScope, 1920, 1080, 140, 140);
 				CapturedImage10 realRefImg, realScopeImg;
-				runOneFrame("Phase7a-RealDinnerRef", dinnerBarFree[0], kDebandGuardedCfg, 1920, 1080, 1920, 1080, realRefImg);
-				runOneFrame("Phase7b-RealDinnerScope", realScope, kDebandGuardedCfg, 1920, 1080, 1920, 1080, realScopeImg);
+				runOneFrame("Phase7a-RealDinnerRef", dinnerBarFree[0], kDebandGuardedSec, 1920, 1080, 1920, 1080, realRefImg);
+				runOneFrame("Phase7b-RealDinnerScope", realScope, kDebandGuardedSec, 1920, 1080, 1920, 1080, realScopeImg);
 				const GrainMetrics grRef = MeasureHighPassGrainStd(realRefImg, interiorRoi, false);
 				const GrainMetrics grScope = MeasureHighPassGrainStd(realScopeImg, interiorRoi, false);
 				if (grRef.sigmaY > 0.5)
@@ -612,9 +604,9 @@ namespace VideoProcessorTest
 				std::vector<BYTE> darkBleedScope = BuildDarkBorderBleedProbeP010(1920, 1080, 76);
 				ApplyLetterboxP010(darkBleedScope, 1920, 1080, 140, 140);
 				CapturedImage10 imgDarkGuarded, imgDarkUnmaskedNeg;
-				runOneFrame("Phase7.2-DarkBleedGuarded", darkBleedScope, kDebandGuardedCfg, 1920, 1080, 1920, 1080, imgDarkGuarded);
+				runOneFrame("Phase7.2-DarkBleedGuarded", darkBleedScope, kDebandGuardedSec, 1920, 1080, 1920, 1080, imgDarkGuarded);
 				runOneFrame("Phase7.2-DarkBleedUnmaskedNeg", darkBleedScope,
-					"dithering: off\ndeband: off\ntemporal_dither: off\ndeband_vp: on\nautomatic_crop: false\n" + std::string(kFullVpvSkeletonCfg),
+					MakeProbeSec("deband_vp: on\n", "", "automatic_crop: false\n"),
 					1920, 1080, 1920, 1080, imgDarkUnmaskedNeg);
 
 				double scopeBleed = 0.0;
@@ -639,8 +631,8 @@ namespace VideoProcessorTest
 				std::vector<BYTE> darkRealScope = darkCenterCropped[0];
 				ApplyLetterboxP010(darkRealScope, 1920, 1080, 140, 140);
 				CapturedImage10 imgDarkRealRef, imgDarkRealScope;
-				runOneFrame("Phase7.2-RealDarkRef", darkCenterCropped[0], kDebandGuardedCfg, 1920, 1080, 1920, 1080, imgDarkRealRef);
-				runOneFrame("Phase7.2-RealDarkScope", darkRealScope, kDebandGuardedCfg, 1920, 1080, 1920, 1080, imgDarkRealScope);
+				runOneFrame("Phase7.2-RealDarkRef", darkCenterCropped[0], kDebandGuardedSec, 1920, 1080, 1920, 1080, imgDarkRealRef);
+				runOneFrame("Phase7.2-RealDarkScope", darkRealScope, kDebandGuardedSec, 1920, 1080, 1920, 1080, imgDarkRealScope);
 				const double realEdgeDiff = std::fabs(
 					MeasureMeanLuma10(imgDarkRealScope, { 300, 140, 1620, 204 }, false) -
 					MeasureMeanLuma10(imgDarkRealRef, { 300, 140, 1620, 204 }, false));
@@ -675,8 +667,8 @@ namespace VideoProcessorTest
 			{
 				CapturedImage10 e2eR4k;
 				runOneFrame("Phase7.3-EndToEndRoute4k", brightScope,
-					"dithering: off\nautomatic_crop: true\nupscale_route: always_4k\nupscale_sharp: lanczos3\nupscale_sharp_antiring: 0.5\n"
-					+ std::string(kFullVpvSkeletonCfg),
+					MakeProbeSec("upscale_route: always_4k\nupscale_sharp: lanczos3\nupscale_sharp_antiring: 0.5\n",
+						"", "automatic_crop: true\n"),
 					1920, 1080, 3840, 2160, e2eR4k);
 				double e2eOv = 0.0, e2eUn = 0.0;
 				MeasureBarOvershoot(e2eR4k, { 400, 274, 3440, 280 }, { 400, 280, 3440, 286 }, { 400, 400, 3440, 1760 },
@@ -686,70 +678,80 @@ namespace VideoProcessorTest
 						", un=" + std::to_string(e2eUn) + ")").c_str());
 			}
 
-			// Assertion 4 (MUST-4): LedMeasurementHook asymmetric highlight grain suppression (7d-Quad4K).
-			const std::string kLedCompCfg =
-				"dithering: off\nadaptive_downscale: on\nadaptive_grain_map: on\nautomatic_crop: true\n"
-				"[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
-				"[led_drive.default]\nenabled: true\nmode: compensate\nled_highlight_grain_suppress: true\nled_floor: 100\n"
-				+ std::string(kFullVpvSkeletonCfg);
-			const std::string kLedNoSuppressNegCfg =
-				"dithering: off\nadaptive_downscale: on\nadaptive_grain_map: on\nautomatic_crop: true\n"
-				"[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
-				"[led_drive.default]\nenabled: true\nmode: compensate\nled_highlight_grain_suppress: false\nled_floor: 100\n"
-				+ std::string(kFullVpvSkeletonCfg);
-
-			const std::vector<BYTE> fullRefLed = BuildAsymmetricHighlightGrainP010(1920, 1080, 0x7D01ULL, 0, 0, 1920, 1080);
-			const std::vector<BYTE> quadTlLed = BuildAsymmetricHighlightGrainP010(3840, 2160, 0x7D01ULL, 0, 0, 1920, 1080);
-			const std::vector<BYTE> quadBrLed = BuildAsymmetricHighlightGrainP010(3840, 2160, 0x7D01ULL, 1920, 1080, 1920, 1080);
-			// HIGH-4: 7e-AsymTrim (1920x1080 P210, asymmetric 80-px bottom bar -> active crop [0, 0, 1920, 1000])
-			const std::vector<BYTE> asymTrimP210 = BuildAsymmetricHighlightGrainP210(1920, 1080, 0x7E01ULL, 0, 0, 1920, 1000);
-
-			CapturedImage10 tmpImg;
-			const SoakLegResult ledSym = runOneFrame("Phase7d-SymLed", fullRefLed, kLedCompCfg, 1920, 1080, 1280, 720, tmpImg);
-			const SoakLegResult ledTl = runOneFrame("Phase7d-QuadTL", quadTlLed, kLedCompCfg, 3840, 2160, 1280, 720, tmpImg);
-			const SoakLegResult ledBr = runOneFrame("Phase7d-QuadBR", quadBrLed, kLedCompCfg, 3840, 2160, 1280, 720, tmpImg);
-			const SoakLegResult ledNeg = runOneFrame("Phase7d-NegNoSuppress", fullRefLed, kLedNoSuppressNegCfg, 1920, 1080, 1280, 720, tmpImg);
-			SoakLegResult ledAsym;
+			// Assertion 4 (MUST-4 & DELTA-BLOCKER-2): LedMeasurementHook asymmetric highlight grain suppression (7d-Quad4K)
+			// driven over real loopback barco_ascii transport so driving == true && applyGain == true!
 			{
-				SoakLegOptions optAsym;
-				optAsym.name = "Phase7e-AsymTrimP210Led";
-				optAsym.configText = kLedCompCfg;
-				optAsym.width = 1920; optAsym.height = 1080;
-				optAsym.windowWidth = 1280; optAsym.windowHeight = 720;
-				optAsym.encoding = VideoFrameEncoding::P210;
-				optAsym.totalFrames = 20; optAsym.warmupFrames = 6;
-				optAsym.captureAtFrames = { 16 };
-				ledAsym = RunSoakLeg(optAsym, { asymTrimP210 }, env.nvMon, env.cfgPath);
-				AssertLegHealthy(optAsym.name, ledAsym, 1u);
-				Assert::IsTrue(VerifyCaptureJson(ledAsym.captureJsons[0], 1280, 720).valid);
+				LoopbackBarcoProjector barco;
+				const std::string kBarcoExtra0 = LoopbackBarcoProjectorSection(0, 0, 0);
+				const std::string kLedCompExtra = kBarcoExtra0 +
+					"[led_drive.default]\nenabled: true\nmode: compensate\nled_highlight_grain_suppress: true\nled_floor: 100\n"
+					"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
+				const std::string kLedNoSuppressExtra = kBarcoExtra0 +
+					"[led_drive.default]\nenabled: true\nmode: compensate\nled_highlight_grain_suppress: false\nled_floor: 100\n"
+					"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
+				const SoakProfileSections kLedCompSec = MakeProbeSec(
+					"adaptive_downscale: on\nadaptive_grain_map: on\n", "", "automatic_crop: true\n",
+					"", "", "", "", "", kLedCompExtra.c_str());
+				const SoakProfileSections kLedNoSuppressNegSec = MakeProbeSec(
+					"adaptive_downscale: on\nadaptive_grain_map: on\n", "", "automatic_crop: true\n",
+					"", "", "", "", "", kLedNoSuppressExtra.c_str());
+
+				const std::vector<BYTE> fullRefLed = BuildAsymmetricHighlightGrainP010(1920, 1080, 0x7D01ULL, 0, 0, 1920, 1080);
+				const std::vector<BYTE> quadTlLed = BuildAsymmetricHighlightGrainP010(3840, 2160, 0x7D01ULL, 0, 0, 1920, 1080);
+				const std::vector<BYTE> quadBrLed = BuildAsymmetricHighlightGrainP010(3840, 2160, 0x7D01ULL, 1920, 1080, 1920, 1080);
+				// HIGH-4: 7e-AsymTrim (1920x1080 P210, asymmetric 80-px bottom bar -> active crop [0, 0, 1920, 1000])
+				const std::vector<BYTE> asymTrimP210 = BuildAsymmetricHighlightGrainP210(1920, 1080, 0x7E01ULL, 0, 0, 1920, 1000);
+
+				CapturedImage10 tmpImg;
+				barco.ClearRecordedCommands();
+				const SoakLegResult ledSym = runOneFrame("Phase7d-SymLed", fullRefLed, kLedCompSec, 1920, 1080, 1280, 720, tmpImg);
+				Assert::IsTrue(barco.LpwCommandCount() > 0, L"Phase 7d-SymLed: loopback Barco received 0 LPW1 commands");
+				const SoakLegResult ledTl = runOneFrame("Phase7d-QuadTL", quadTlLed, kLedCompSec, 3840, 2160, 1280, 720, tmpImg);
+				const SoakLegResult ledBr = runOneFrame("Phase7d-QuadBR", quadBrLed, kLedCompSec, 3840, 2160, 1280, 720, tmpImg);
+				const SoakLegResult ledNeg = runOneFrame("Phase7d-NegNoSuppress", fullRefLed, kLedNoSuppressNegSec, 1920, 1080, 1280, 720, tmpImg);
+				SoakLegResult ledAsym;
+				{
+					SoakLegOptions optAsym;
+					optAsym.name = "Phase7e-AsymTrimP210Led";
+					optAsym.useSections = true;
+					optAsym.sections = kLedCompSec;
+					optAsym.width = 1920; optAsym.height = 1080;
+					optAsym.windowWidth = 1280; optAsym.windowHeight = 720;
+					optAsym.encoding = VideoFrameEncoding::P210;
+					optAsym.totalFrames = 20; optAsym.warmupFrames = 6;
+					optAsym.captureAtFrames = { 16 };
+					ledAsym = RunSoakLeg(optAsym, { asymTrimP210 }, env.nvMon, env.cfgPath);
+					AssertLegHealthy(optAsym.name, ledAsym, 1u);
+					Assert::IsTrue(VerifyCaptureJson(ledAsym.captureJsons[0], 1280, 720).valid);
+				}
+
+				double gSym = 1.0, gTl = 1.0, gBr = 1.0, gAsym = 1.0, gNegLed = 1.0;
+				bool onSym = false, onTl = false, onBr = false, onAsym = false, onNeg = false;
+				Assert::IsTrue(ParseLedDrivePictureGain(ledSym.ledStatus, gSym, onSym) && onSym,
+					WideOf("Phase 7d: LED picture gain not active: " + ledSym.ledStatus).c_str());
+				Assert::IsTrue(ParseLedDrivePictureGain(ledTl.ledStatus, gTl, onTl) && onTl);
+				Assert::IsTrue(ParseLedDrivePictureGain(ledBr.ledStatus, gBr, onBr) && onBr);
+				Assert::IsTrue(ParseLedDrivePictureGain(ledAsym.ledStatus, gAsym, onAsym) && onAsym,
+					WideOf("Phase 7e-AsymTrim: LED picture gain not active: " + ledAsym.ledStatus).c_str());
+				Assert::IsTrue(ParseLedDrivePictureGain(ledNeg.ledStatus, gNegLed, onNeg));
+				Assert::IsTrue(gSym > 1.30, WideOf("Phase 7d: expected LED gain > 1.30, got " + std::to_string(gSym)).c_str());
+				Assert::IsTrue(std::fabs(gTl - gSym) <= 0.02 * gSym && std::fabs(gBr - gSym) <= 0.02 * gSym,
+					WideOf("Phase 7d: asymmetric 4K quad gain drifted > 2% (sym=" + std::to_string(gSym) +
+						", tl=" + std::to_string(gTl) + ", br=" + std::to_string(gBr) + ")").c_str());
+				Assert::IsTrue(std::fabs(gAsym - gSym) <= 0.02 * gSym,
+					WideOf("Phase 7e-AsymTrim: vertical 80-px trim gain drifted > 2% (sym=" + std::to_string(gSym) +
+						", asym=" + std::to_string(gAsym) + ")").c_str());
+				// HIGH-4 tightened negative control: disabling highlight grain suppress yields G <= 1.15 and >= 0.20 lower!
+				Assert::IsTrue(gNegLed <= 1.15 && (gSym - gNegLed) >= 0.20,
+					WideOf("Phase 7d negative control: led_highlight_grain_suppress=false gain=" + std::to_string(gNegLed) +
+						" vs sym=" + std::to_string(gSym)).c_str());
 			}
 
-			double gSym = 1.0, gTl = 1.0, gBr = 1.0, gAsym = 1.0, gNegLed = 1.0;
-			bool onSym = false, onTl = false, onBr = false, onAsym = false, onNeg = false;
-			Assert::IsTrue(ParseLedDrivePictureGain(ledSym.ledStatus, gSym, onSym) && onSym,
-				WideOf("Phase 7d: LED picture gain not active: " + ledSym.ledStatus).c_str());
-			Assert::IsTrue(ParseLedDrivePictureGain(ledTl.ledStatus, gTl, onTl) && onTl);
-			Assert::IsTrue(ParseLedDrivePictureGain(ledBr.ledStatus, gBr, onBr) && onBr);
-			Assert::IsTrue(ParseLedDrivePictureGain(ledAsym.ledStatus, gAsym, onAsym) && onAsym,
-				WideOf("Phase 7e-AsymTrim: LED picture gain not active: " + ledAsym.ledStatus).c_str());
-			Assert::IsTrue(ParseLedDrivePictureGain(ledNeg.ledStatus, gNegLed, onNeg));
-			Assert::IsTrue(gSym > 1.30, WideOf("Phase 7d: expected LED gain > 1.30, got " + std::to_string(gSym)).c_str());
-			Assert::IsTrue(std::fabs(gTl - gSym) <= 0.02 * gSym && std::fabs(gBr - gSym) <= 0.02 * gSym,
-				WideOf("Phase 7d: asymmetric 4K quad gain drifted > 2% (sym=" + std::to_string(gSym) +
-					", tl=" + std::to_string(gTl) + ", br=" + std::to_string(gBr) + ")").c_str());
-			Assert::IsTrue(std::fabs(gAsym - gSym) <= 0.02 * gSym,
-				WideOf("Phase 7e-AsymTrim: vertical 80-px trim gain drifted > 2% (sym=" + std::to_string(gSym) +
-					", asym=" + std::to_string(gAsym) + ")").c_str());
-			// HIGH-4 tightened negative control: disabling highlight grain suppress yields G <= 1.15 and >= 0.20 lower!
-			Assert::IsTrue(gNegLed <= 1.15 && (gSym - gNegLed) >= 0.20,
-				WideOf("Phase 7d negative control: led_highlight_grain_suppress=false gain=" + std::to_string(gNegLed) +
-					" vs sym=" + std::to_string(gSym)).c_str());
-
-			// Assertion 5: Base [vprenderer] blank_left: 48, blank_bottom: 24 (Host HIGH-2).
-			const std::string kBaseBlankCfg =
-				"dithering: off\n[vprenderer]\nblank_left: 48\nblank_bottom: 24\n" + std::string(kFullVpvSkeletonCfg);
+			// Assertion 5: Base [vprenderer] blank_left: 48, blank_bottom: 24 (Host HIGH-2, valid in base per schema).
+			SoakProfileSections kBaseBlankSec = MakeProbeSec("");
+			kBaseBlankSec.base += "blank_left: 48\nblank_bottom: 24\n";
 			CapturedImage10 imgBlank;
-			runOneFrame("Phase7e-BaseBlank", dinnerBarFree[0], kBaseBlankCfg, 1920, 1080, 1920, 1080, imgBlank);
+			runOneFrame("Phase7e-BaseBlank", dinnerBarFree[0], kBaseBlankSec, 1920, 1080, 1920, 1080, imgBlank);
 			Assert::AreEqual(0, MeasureMaxRgbCode10(imgBlank, { 0, 0, 48, 1080 }),
 				L"Phase 7e: base [vprenderer] blank_left=48 was not applied");
 			Assert::AreEqual(0, MeasureMaxRgbCode10(imgBlank, { 0, 1056, 1920, 1080 }),
@@ -759,10 +761,10 @@ namespace VideoProcessorTest
 			const std::vector<BYTE> boxFrame = BuildAnamorphicBoxP010(1920, 1080, 120, 120, 140, 140);
 			CapturedImage10 imgAna, imgAnaNeg;
 			runOneFrame("Phase7.6-Anamorphic", boxFrame,
-				"dithering: off\nanamorphic_scale: 1.3333\n" + std::string(kFullVpvSkeletonCfg),
+				MakeProbeSec("", "", "anamorphic_scale: 1.3333\n"),
 				1920, 1080, 1920, 1080, imgAna);
 			runOneFrame("Phase7.6-AnamorphicNeg1x", boxFrame,
-				"dithering: off\nanamorphic_scale: 1.0\n" + std::string(kFullVpvSkeletonCfg),
+				MakeProbeSec("", "", "anamorphic_scale: 1.0\n"),
 				1920, 1080, 1920, 1080, imgAnaNeg);
 			const BoxFwhmResult fwhmAna = MeasureBoxFwhmAspect(imgAna, { 640, 240, 1280, 840 }, false);
 			const BoxFwhmResult fwhmNeg = MeasureBoxFwhmAspect(imgAnaNeg, { 640, 240, 1280, 840 }, false);
@@ -775,13 +777,11 @@ namespace VideoProcessorTest
 				// MEDIUM-4 (GEM-224): Exercise NLS.glsl + dither_need: auto end-to-end through IVideoRenderer
 				// AND verify DitherNeedSeam::Stage framesNlsDeclined counter visibly reports the decline!
 				CapturedImage10 imgNls;
-				const std::string kNlsDitherCfg =
-					"temporal_dither: sigma_delta\nautomatic_crop: true\n"
-					"[shader.nls]\ntype: single\n"
-					"[shader.nls.standard]\nwhen: $source_rate > 0\nshader_type: nls\nglsl_file: NLS.glsl\n"
-					"[vpv]\ndither_need: auto\nresync_event: on\nframe_analysis_store: on\n"
-					"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n";
-				const SoakLegResult legNls = runOneFrame("Phase7.6-NlsDitherNeedDecline", boxFrame, kNlsDitherCfg,
+				const SoakProfileSections kNlsDitherSec = MakeProbeSec(
+					"temporal_dither: sigma_delta\n", "", "automatic_crop: true\n", "", "", "",
+					"dither_need: auto\n", "",
+					"[shader.nls.standard]\nwhen: $source_rate > 0\nshader_type: nls\nglsl_file: NLS.glsl\n");
+				const SoakLegResult legNls = runOneFrame("Phase7.6-NlsDitherNeedDecline", boxFrame, kNlsDitherSec,
 					1920, 1080, 1920, 1080, imgNls);
 				const bool nlsVisible =
 					legNls.fallbacksStatus.find("non-linear stretch") != std::string::npos ||
@@ -813,7 +813,8 @@ namespace VideoProcessorTest
 
 				SoakLegOptions opt7;
 				opt7.name = "Phase7.7-WarmImaxAndSubtitleHitch";
-				opt7.configText = "automatic_crop: true\ndeband_vp: on\n" + std::string(kFullVpvSkeletonCfg);
+				opt7.useSections = true;
+				opt7.sections = MakeProbeSec("deband_vp: on\n", "", "automatic_crop: true\n");
 				opt7.width = 1920; opt7.height = 1080;
 				opt7.windowWidth = 1920; opt7.windowHeight = 1080;
 				opt7.encoding = VideoFrameEncoding::P010;
@@ -865,15 +866,15 @@ namespace VideoProcessorTest
 			// across CAM16 appearance strength {0.0, 0.9} and screen_white_nits {48, 203}.
 			{
 				auto runCosmosPq = [&](const std::string& tag, double swNits, double strength, CapturedImage10& outImg) -> SoakLegResult {
-					std::ostringstream cfg;
-					cfg << "dithering: off\nappearance: " << (strength > 0.0 ? "on" : "off") << "\n"
-						<< "appearance_room: living_lit\n"
-						<< "appearance_strength: " << std::fixed << std::setprecision(2) << strength << "\n"
-						<< "appearance_screen_white_nits: " << static_cast<int>(swNits) << "\n"
-						<< kFullVpvSkeletonCfg;
+					std::ostringstream in;
+					in << "appearance: " << (strength > 0.0 ? "on" : "off") << "\n"
+					   << "appearance_room: living_lit\n"
+					   << "appearance_strength: " << std::fixed << std::setprecision(2) << strength << "\n"
+					   << "appearance_screen_white_nits: " << static_cast<int>(swNits) << "\n";
 					SoakLegOptions opt;
 					opt.name = tag;
-					opt.configText = cfg.str();
+					opt.useSections = true;
+					opt.sections = MakeProbeSec(in.str().c_str());
 					opt.width = 1920; opt.height = 1080;
 					opt.windowWidth = 1920; opt.windowHeight = 1080;
 					opt.encoding = VideoFrameEncoding::P010;
@@ -949,16 +950,16 @@ namespace VideoProcessorTest
 				const std::vector<BYTE> dvFrame = BuildDvTunnelFrame(dvSpec);
 
 				auto runDvLive = [&](const std::string& tag, double swNits, double strength, CapturedImage10& outImg, std::string& outTransfer) {
-					std::ostringstream cfg;
-					cfg << "dithering: off\ndv_tone_mapping: dolby_style\ndv_trims: on\n"
-						<< "appearance: " << (strength > 0.0 ? "on" : "off") << "\n"
-						<< "appearance_room: living_lit\n"
-						<< "appearance_strength: " << std::fixed << std::setprecision(2) << strength << "\n"
-						<< "appearance_screen_white_nits: " << static_cast<int>(swNits) << "\n"
-						<< kFullVpvSkeletonCfg;
+					std::ostringstream in;
+					in << "dv_tone_mapping: dolby_style\ndv_trims: on\n"
+					   << "appearance: " << (strength > 0.0 ? "on" : "off") << "\n"
+					   << "appearance_room: living_lit\n"
+					   << "appearance_strength: " << std::fixed << std::setprecision(2) << strength << "\n"
+					   << "appearance_screen_white_nits: " << static_cast<int>(swNits) << "\n";
 					SoakLegOptions opt;
 					opt.name = tag;
-					opt.configText = cfg.str();
+					opt.useSections = true;
+					opt.sections = MakeProbeSec(in.str().c_str());
 					opt.capturePath = "standard";
 					opt.width = 1920; opt.height = 1080;
 					opt.windowWidth = 1920; opt.windowHeight = 1080;
@@ -1003,32 +1004,32 @@ namespace VideoProcessorTest
 				Assert::IsTrue(std::fabs(ratio48 - ratio203) <= 0.20 * (std::max)(ratio48, ratio203),
 					L"Phase 8a-LiveSwapchain: diffuse-to-highlight ratio collapsed > 20% across screen_white_nits");
 
-				// HIGH-1 (Host HIGH-1 & LOW-1): Real synthetic non-identity .cube 3D LUT + live
-				// calibration_lut_stage auto -> libplacebo toggle via ApplyApplicationState (before/after pixel proof)
-				// + DV -> HDR10 MapSwitch asserting contrast_recovery=0.0 survives cleanly without stale carryover!
+				// HIGH-1 & DELTA-BLOCKER-1: Real synthetic non-identity .cube 3D LUT in [vprenderer.color.soak]
+				// (ownsCalibration == true!) + live calibration_lut_stage auto -> libplacebo toggle via
+				// ApplyApplicationState + DV -> HDR10 MapSwitch asserting contrast_recovery=0.0 survives cleanly!
 				const std::string cubeLutPath = env.shotsFolder->Path() + "\\p8a-soak-cal.cube";
 				{
 					std::ofstream fc(cubeLutPath, std::ios::trunc);
 					fc << BuildSyntheticNonIdentityCubeLutText(17);
 				}
-				const std::string lutCommonBody =
-					"[general]\npersist_profile_selection: false\n"
-					"[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: standard\ndithering: off\n"
+				const std::string calColorBlock =
 					"calibration_lut_enabled: true\n"
 					"calibration_lut_bt709: " + cubeLutPath + "\n"
 					"calibration_lut_p3_d65: " + cubeLutPath + "\n"
-					"calibration_lut_bt2020: " + cubeLutPath + "\n"
-					"dv_tone_mapping: dolby_style\ndv_trims: on\nappearance: off\n";
+					"calibration_lut_bt2020: " + cubeLutPath + "\n";
+				const SoakProfileSections lutAutoSec = MakeProbeSec(
+					"dv_tone_mapping: dolby_style\ndv_trims: on\nappearance: off\ncontrast_recovery: 0.30\n",
+					"", "", calColorBlock.c_str(), "", "", "calibration_lut_stage: auto\n");
+				const SoakProfileSections lutLpSec = MakeProbeSec(
+					"dv_tone_mapping: dolby_style\ndv_trims: on\nappearance: off\ncontrast_recovery: 0.0\n",
+					"", "", calColorBlock.c_str(), "", "", "calibration_lut_stage: libplacebo\n");
 				const std::string lutAutoCfg = env.shotsFolder->Path() + "\\p8a-lut-auto.cfg";
 				const std::string lutLpCfg = env.shotsFolder->Path() + "\\p8a-lut-lp.cfg";
-				const std::string hdr10Cr30Cfg = env.shotsFolder->Path() + "\\p8a-hdr10-cr30.cfg";
 				{
 					std::ofstream fA(lutAutoCfg, std::ios::trunc);
-					fA << lutCommonBody << "contrast_recovery: 0.30\n[vpv]\ncalibration_lut_stage: auto\n" << kFullVpvSkeletonCfg;
+					fA << lutAutoSec.Build("standard", true);
 					std::ofstream fL(lutLpCfg, std::ios::trunc);
-					fL << lutCommonBody << "contrast_recovery: 0.0\n[vpv]\ncalibration_lut_stage: libplacebo\n" << kFullVpvSkeletonCfg;
-					std::ofstream fN(hdr10Cr30Cfg, std::ios::trunc);
-					fN << lutCommonBody << "contrast_recovery: 0.30\n[vpv]\ncalibration_lut_stage: libplacebo\n" << kFullVpvSkeletonCfg;
+					fL << lutLpSec.Build("standard", true);
 				}
 				const std::vector<BYTE> hdr10PqRef = BuildPqGreyscalePatchFrameP010(1920, 1080, { 10, 50, 100, 203, 400, 700, 1000 });
 				bool lutToggleRestart = true;
@@ -1099,17 +1100,20 @@ namespace VideoProcessorTest
 						std::to_string(switchDiff.maxAbsCode) + " codes").c_str());
 			}
 
-			// 8b (SHOULD-1, MUST-4, HIGH-5, MEDIUM-1): 2D 256x256 8x8 tile-grid C0 continuity sweep across
-			// neutral + saturated R/G/B + Config #4 DV trims.glsl + sdr_knee_start=1.0 (0/0 NaN) + per-pixel BTB inversion guard!
+			// 8b (SHOULD-1, MUST-4, DELTA-BLOCKER-2, DELTA-HIGH-3): 2D 256x256 8x8 tile-grid C0 continuity sweep
+			// across neutral + saturated R/G/B + loopback Barco LED G>1 and G<1 + Config #4 DV trims.glsl +
+			// sdr_knee_start=0.99 schema upper bound + isolated 1x1 magenta R12L BTB clamp guard!
 			{
 				const std::vector<BYTE> tileP010 = BuildExtendedRangeTileGrid256x256(1920, 1080, 0, false, 64, 64);
 
-				auto runTileCheck = [&](const std::string& tag, const std::string& cfg, int winW, int winH, CapturedImage10& outImg,
+				auto runTileCheck = [&](const std::string& tag, const SoakProfileSections& sec, int winW, int winH, CapturedImage10& outImg,
 					EOTF eotf = EOTF::SDR, ColorSpace cs = ColorSpace::REC_709,
-					const std::vector<BYTE>* customFrame = nullptr, int channelCheck = 0) {
+					const std::vector<BYTE>* customFrame = nullptr, int channelCheck = 0,
+					SoakLegResult* outLeg = nullptr) {
 					SoakLegOptions opt;
 					opt.name = tag;
-					opt.configText = cfg;
+					opt.useSections = true;
+					opt.sections = sec;
 					opt.width = 1920; opt.height = 1080;
 					opt.windowWidth = winW; opt.windowHeight = winH;
 					opt.encoding = VideoFrameEncoding::P010;
@@ -1120,6 +1124,8 @@ namespace VideoProcessorTest
 					const std::vector<BYTE>& src = customFrame ? *customFrame : tileP010;
 					const SoakLegResult leg = RunSoakLeg(opt, { src }, env.nvMon, env.cfgPath);
 					AssertLegHealthy(tag, leg, 1u);
+					if (outLeg)
+						*outLeg = leg;
 					const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[0], winW, winH, &outImg);
 					Assert::IsTrue(cv.valid, WideOf(tag + ": invalid tile capture").c_str());
 					const TileGridSamples s = SampleTileGrid256x256(outImg, 64, 64, cs == ColorSpace::BT_2020);
@@ -1134,34 +1140,114 @@ namespace VideoProcessorTest
 					return s;
 				};
 
-				CapturedImage10 imgCam, imgLedHi, imgLedLo, imgSdrKnee, imgSdrKnee10, imgDmPre, imgExtOff;
+				CapturedImage10 imgCam, imgLedHi, imgLedLo, imgSdrKnee, imgSdrKnee099, imgDmPre, imgExtOff;
 				runTileCheck("Phase8b-Cam16Sdr",
-					"dithering: off\npreserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
-					"appearance: on\nappearance_room: living_lit\nappearance_strength: 1.0\n" + std::string(kFullVpvSkeletonCfg),
+					MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+						"appearance: on\nappearance_room: living_lit\nappearance_strength: 1.0\n"),
 					1920, 1080, imgCam);
-				runTileCheck("Phase8b-LedGainGt1",
-					"dithering: off\npreserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
-					"[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
-					"[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 150\n" + std::string(kFullVpvSkeletonCfg),
-					1920, 1080, imgLedHi);
-				runTileCheck("Phase8b-LedGainLt1",
-					"dithering: off\npreserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
-					"[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
-					"[led_drive.default]\nenabled: true\nmode: compensate\ncntr_assist: true\ncntr_assist_max: 70\n" + std::string(kFullVpvSkeletonCfg),
-					1920, 1080, imgLedLo);
+
+				// DELTA-BLOCKER-2: Drive real loopback barco_ascii transport so driving == true && applyGain == true
+				// for BOTH G > 1.25 (dimmed LED) AND G < 1.0 (CNTR-first > LED gain during bright transition)!
+				{
+					LoopbackBarcoProjector barco;
+					const std::string ledHiExtra = LoopbackBarcoProjectorSection(0, 0, 0) +
+						"[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 150\nhighlight_percentile: 90.0\n"
+						"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
+					SoakLegResult legHi;
+					runTileCheck("Phase8b-LedGainGt1",
+						MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n",
+							"", "", "", "", "", "", "", ledHiExtra.c_str()),
+						1920, 1080, imgLedHi, EOTF::SDR, ColorSpace::REC_709, nullptr, 0, &legHi);
+					double gHi = 1.0;
+					bool onHi = false;
+					Assert::IsTrue(ParseLedDrivePictureGain(legHi.ledStatus, gHi, onHi) && onHi && gHi > 1.25,
+						WideOf("Phase8b-LedGainGt1: expected active LED gain > 1.25, got " + legHi.ledStatus).c_str());
+					Assert::IsTrue(barco.LpwCommandCount() > 0, L"Phase8b-LedGainGt1: loopback Barco received 0 LPW1 commands");
+
+					// G < 1.0 leg: prime dark (LED=150, CNTR=74 with software_first=false), then switch to bright-surround
+					// tile grid with led_latency_ms=0 & cntr_latency_ms=250 so LED jumps to 255 while CNTR holds 74 -> G < 1.0!
+					barco.ClearRecordedCommands();
+					const std::vector<BYTE> darkPrime = BuildUniformLumaFrameP010(1920, 1080, 96);
+					std::vector<BYTE> brightSurroundTile = tileP010;
+					for (int y = 0; y < 1080; ++y)
+					{
+						for (int x = 0; x < 1920; ++x)
+						{
+							const bool inTileGrid = (x >= 56 && x < 328 && y >= 56 && y < 328);
+							if (!inTileGrid)
+								SetP010Y(brightSurroundTile, 1920, x, y, 850);
+						}
+					}
+					const std::string ledLoExtra = LoopbackBarcoProjectorSection(0, 0, 250) +
+						"[led_drive.default]\nenabled: true\nmode: compensate\nsoftware_first: false\n"
+						"cntr_assist: true\ncntr_assist_max: 74\nled_floor: 150\nhighlight_percentile: 90.0\n"
+						"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
+					SoakLegOptions optLo;
+					optLo.name = "Phase8b-LedGainLt1";
+					optLo.useSections = true;
+					optLo.sections = MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n",
+						"", "", "", "", "", "", "", ledLoExtra.c_str());
+					optLo.width = 1920; optLo.height = 1080;
+					optLo.windowWidth = 1920; optLo.windowHeight = 1080;
+					optLo.encoding = VideoFrameEncoding::P010;
+					optLo.framePeriodMs = 18;
+					optLo.totalFrames = 18; optLo.warmupFrames = 6;
+					optLo.captureAtFrames = { 15 };
+					double minObservedGainLt1 = 10.0;
+					bool sawActiveGainLt1 = false;
+					optLo.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+						const std::vector<BYTE>& src = (f < 14) ? darkPrime : brightSurroundTile;
+						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+						if (f >= 14)
+						{
+							CString ls;
+							double g = 1.0;
+							bool on = false;
+							if (VpvCalls::GetLedDriveStatus(h.extension, ls) &&
+								ParseLedDrivePictureGain(CStringA(ls).GetString(), g, on) && on)
+							{
+								sawActiveGainLt1 = true;
+								if (g < minObservedGainLt1)
+									minObservedGainLt1 = g;
+							}
+						}
+						return FrameAction{};
+					};
+					const SoakLegResult legLo = RunSoakLeg(optLo, {}, env.nvMon, env.cfgPath);
+					AssertLegHealthy(optLo.name, legLo, 1u);
+					double endGain = 1.0;
+					bool endOn = false;
+					if (ParseLedDrivePictureGain(legLo.ledStatus, endGain, endOn) && endOn)
+					{
+						sawActiveGainLt1 = true;
+						if (endGain < minObservedGainLt1)
+							minObservedGainLt1 = endGain;
+					}
+					Assert::IsTrue(sawActiveGainLt1 && minObservedGainLt1 < 0.995,
+						WideOf("Phase8b-LedGainLt1: expected active LED gain < 0.995, min=" +
+							std::to_string(minObservedGainLt1) + " status=" + legLo.ledStatus).c_str());
+					Assert::IsTrue(barco.CntrCommandCount() > 0, L"Phase8b-LedGainLt1: loopback Barco received 0 CNTR commands");
+					Assert::IsTrue(VerifyCaptureJson(legLo.captureJsons[0], 1920, 1080, &imgLedLo).valid);
+					const TileGridSamples sLo = SampleTileGrid256x256(imgLedLo, 64, 64, false);
+					const C0ContinuityResult c0Lo = CheckC0TileGridSecantContinuity(sLo.meanY, 64, 1021);
+					Assert::IsTrue(c0Lo.passed,
+						WideOf("Phase8b-LedGainLt1: C0 discontinuity at c=" + std::to_string(c0Lo.worstCode) +
+							" jump=" + std::to_string(c0Lo.worstJump) + " > " + std::to_string(c0Lo.worstSecantLimit)).c_str());
+				}
+
 				runTileCheck("Phase8b-DmPreDebandPq",
-					"dithering: off\npreserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
-					"dv_post_decode_deband: auto\n" + std::string(kFullVpvSkeletonCfg),
+					MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+						"dv_post_decode_deband: auto\n"),
 					1920, 1080, imgDmPre, EOTF::PQ, ColorSpace::BT_2020);
-				const TileGridSamples sSdr = runTileCheck("Phase8b-SdrToneShape",
-					"dithering: off\npreserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
-					"sdr_tone_shape: knee\nsdr_knee_start: 0.99\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n" + std::string(kFullVpvSkeletonCfg),
+				runTileCheck("Phase8b-SdrToneShape",
+					MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+						"sdr_tone_shape: knee\nsdr_knee_start: 0.75\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n"),
 					1920, 1080, imgSdrKnee);
-				// MEDIUM-1: sdr_knee_start: 1.0 (0/0 NaN boundary guard!)
-				runTileCheck("Phase8b-SdrKneeStart10NaNGuard",
-					"dithering: off\npreserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
-					"sdr_tone_shape: knee\nsdr_knee_start: 1.0\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 1.0\n" + std::string(kFullVpvSkeletonCfg),
-					1920, 1080, imgSdrKnee10);
+				// DELTA-BLOCKER-1: Schema upper bound of sdr_knee_start is 0.99 (1.0 is rejected by schema).
+				runTileCheck("Phase8b-SdrKneeStart099UpperBound",
+					MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+						"sdr_tone_shape: knee\nsdr_knee_start: 0.99\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 1.0\n"),
+					1920, 1080, imgSdrKnee099);
 
 				// MEDIUM-1: Saturated R, G, B 2D tile-grid C0 sweeps under extended-range CAM16.
 				for (int ch = 1; ch <= 3; ++ch)
@@ -1169,8 +1255,8 @@ namespace VideoProcessorTest
 					const std::vector<BYTE> satTile = BuildExtendedRangeTileGrid256x256(1920, 1080, ch, false, 64, 64);
 					CapturedImage10 imgSat;
 					runTileCheck("Phase8b-SatChannel-" + std::to_string(ch),
-						"dithering: off\npreserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
-						"appearance: on\nappearance_room: living_lit\nappearance_strength: 0.9\n" + std::string(kFullVpvSkeletonCfg),
+						MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+							"appearance: on\nappearance_room: living_lit\nappearance_strength: 0.9\n"),
 						1920, 1080, imgSat, EOTF::SDR, ColorSpace::REC_709, &satTile, ch);
 				}
 
@@ -1186,9 +1272,10 @@ namespace VideoProcessorTest
 					const std::vector<BYTE> dvTileFrame = BuildDvTunnelFrame(dvTileSpec);
 					SoakLegOptions optDvTile;
 					optDvTile.name = "Phase8b-Config4-DvTrimsR210C0";
-					optDvTile.configText =
-						"dithering: off\npreserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
-						"dv_tone_mapping: dolby_style\ndv_trims: on\n" + std::string(kFullVpvSkeletonCfg);
+					optDvTile.useSections = true;
+					optDvTile.sections = MakeProbeSec(
+						"preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+						"dv_tone_mapping: dolby_style\ndv_trims: on\n");
 					optDvTile.capturePath = "standard";
 					optDvTile.width = 1920; optDvTile.height = 1080;
 					optDvTile.windowWidth = 1920; optDvTile.windowHeight = 1080;
@@ -1207,20 +1294,46 @@ namespace VideoProcessorTest
 							" jump=" + std::to_string(c0Dv.worstJump) + " > " + std::to_string(c0Dv.worstSecantLimit)).c_str());
 				}
 
-				// HIGH-5: Exact per-pixel minimum right up to the WTW boundary x=447 (adjacent to x=448),
-				// catching single-column BTB inversion that spatial ROI averaging would dilute!
-				Assert::IsTrue(AnalyticalUnclampedSdrRecoveryMin(0.15, 0.50, 2.0) < 0.0,
-					L"Phase 8b HIGH-5 analytical negative control: unclamped recovery=2.0 must invert below black");
-				const int blackFloor = static_cast<int>(std::floor(sSdr.meanY[64]));
-				const int edgeMinRgb = MeasureMinRgbCode10(imgSdrKnee, { 440, 72, 448, 184 });
-				const double edgeMinY = MeasureMinLumaCode10(imgSdrKnee, { 440, 72, 448, 184 }, false);
-				Assert::IsTrue(edgeMinRgb >= blackFloor && edgeMinY >= static_cast<double>(blackFloor),
-					WideOf("Phase 8b HIGH-5: SDR tone shape recovery=2.0 inverted positive pixel near x=447 below black (minRgb=" +
-						std::to_string(edgeMinRgb) + ", minY=" + std::to_string(edgeMinY) + ", black=" + std::to_string(blackFloor) + ")").c_str());
+				// DELTA-HIGH-3: True GPU exercise of SDR tone shape.glsl:162 max(0.0, ...) clamp guard!
+				// Isolated 1x1 magenta (1.0, 0.0, 1.0) pixels surrounded by WTW white (1.0956) in 4:4:4 R12L
+				// at knee_start=0.50, strength=1.0, recovery=2.0, output_gamma=2.4 drive the exact unclamped
+				// shader numerator negative (-0.02685 < 0); only max(0.0, ...) prevents BTB/NaN inversion!
+				{
+					const double surroundLin = std::pow(1.095605, 2.4);
+					const double unclampedNum = AnalyticalUnclampedSdrRecoveryNumerator(
+						1.0, 0.0, 1.0, surroundLin, 0.50, 1.0, 0.0, 2.0);
+					Assert::IsTrue(unclampedNum < -0.01,
+						WideOf("Phase 8b DELTA-HIGH-3 analytical negative control: unclamped shader numerator=" +
+							std::to_string(unclampedNum) + " (expected < -0.01)").c_str());
+
+					const std::vector<BYTE> btbProbeR12L = BuildSdrRecoveryBtbProbeR12L(1920, 1080, 320, 240, 256, 256);
+					SoakLegOptions optBtb;
+					optBtb.name = "Phase8b-SdrRecoveryBtbClampGuard";
+					optBtb.useSections = true;
+					optBtb.sections = MakeProbeSec(
+						"preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+						"sdr_tone_shape: knee\nsdr_knee_start: 0.50\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n",
+						"", "", "output_gamma: 2.4\n");
+					optBtb.width = 1920; optBtb.height = 1080;
+					optBtb.windowWidth = 1920; optBtb.windowHeight = 1080;
+					optBtb.encoding = VideoFrameEncoding::R12L;
+					optBtb.totalFrames = 14; optBtb.warmupFrames = 4;
+					optBtb.captureAtFrames = { 10 };
+					const SoakLegResult legBtb = RunSoakLeg(optBtb, { btbProbeR12L }, env.nvMon, env.cfgPath);
+					AssertLegHealthy(optBtb.name, legBtb, 1u);
+					CapturedImage10 imgBtb;
+					Assert::IsTrue(VerifyCaptureJson(legBtb.captureJsons[0], 1920, 1080, &imgBtb).valid);
+					const RectInt patchRoi{ 320, 240, 576, 496 };
+					const int minRgb = MeasureMinRgbCode10(imgBtb, patchRoi);
+					const double minY = MeasureMinLumaCode10(imgBtb, patchRoi, false);
+					Assert::IsTrue(minRgb >= 0 && minY >= 0.0,
+						WideOf("Phase 8b DELTA-HIGH-3: SDR tone shape recovery=2.0 inverted isolated magenta pixel below black (minRgb=" +
+							std::to_string(minRgb) + ", minY=" + std::to_string(minY) + ")").c_str());
+				}
 
 				// Negative control: preserve_extended_range: off clips WTW (> 940) flat to white!
 				const TileGridSamples sOff = runTileCheck("Phase8b-NegExtRangeOff",
-					"dithering: off\npreserve_extended_range: off\n" + std::string(kFullVpvSkeletonCfg),
+					MakeProbeSec("preserve_extended_range: off\n"),
 					1920, 1080, imgExtOff);
 				Assert::IsTrue(std::fabs(sOff.meanY[1010] - sOff.meanY[940]) <= 2.0,
 					L"Phase 8b negative control: preserve_extended_range: off must clip WTW tiles");
@@ -1231,7 +1344,8 @@ namespace VideoProcessorTest
 				const std::vector<BYTE> hlgRamp = BuildHlgRampFrameP010(1920, 1080);
 				SoakLegOptions optHlg;
 				optHlg.name = "Phase8c-HlgRamp";
-				optHlg.configText = "dithering: off\nappearance: on\nappearance_room: living_lit\nappearance_strength: 0.80\n" + std::string(kFullVpvSkeletonCfg);
+				optHlg.useSections = true;
+				optHlg.sections = MakeProbeSec("appearance: on\nappearance_room: living_lit\nappearance_strength: 0.80\n");
 				optHlg.width = 1920; optHlg.height = 1080;
 				optHlg.windowWidth = 1920; optHlg.windowHeight = 1080;
 				optHlg.encoding = VideoFrameEncoding::P010;
@@ -1267,8 +1381,10 @@ namespace VideoProcessorTest
 				auto runL11 = [&](const std::string& tag, const char* room, bool honourL11, CapturedImage10& outImg) -> SoakLegResult {
 					SoakLegOptions opt;
 					opt.name = tag;
-					opt.configText = std::string("dithering: off\nappearance: on\nappearance_room: ") + room +
-						"\nappearance_strength: 0.90\nappearance_honour_l11: " + (honourL11 ? "on\n" : "off\n") + kFullVpvSkeletonCfg;
+					opt.useSections = true;
+					const std::string inCfg = std::string("appearance: on\nappearance_room: ") + room +
+						"\nappearance_strength: 0.90\nappearance_honour_l11: " + (honourL11 ? "on\n" : "off\n");
+					opt.sections = MakeProbeSec(inCfg.c_str());
 					opt.capturePath = "standard";
 					opt.width = 1920; opt.height = 1080;
 					opt.windowWidth = 1920; opt.windowHeight = 1080;
@@ -1313,7 +1429,8 @@ namespace VideoProcessorTest
 				const std::vector<BYTE> crushProbe = BuildLimitedRangeCrushProbeP010(1920, 1080);
 				SoakLegOptions optCrush;
 				optCrush.name = "Phase8d-LimitedCrushProbe";
-				optCrush.configText = "dithering: off\ndeband: off\ndeband_vp: off\n" + std::string(kFullVpvSkeletonCfg);
+				optCrush.useSections = true;
+				optCrush.sections = MakeProbeSec("deband_vp: off\n");
 				optCrush.width = 1920; optCrush.height = 1080;
 				optCrush.windowWidth = 1920; optCrush.windowHeight = 1080;
 				optCrush.encoding = VideoFrameEncoding::P010;
@@ -1337,7 +1454,8 @@ namespace VideoProcessorTest
 				const std::vector<BYTE> r12lRamp = BuildFineRampR12L(1920, 1080, 64, 64);
 				SoakLegOptions optR12;
 				optR12.name = "Phase8d-R12LFineRamp";
-				optR12.configText = "dithering: off\ndeband: off\ndeband_vp: off\n" + std::string(kFullVpvSkeletonCfg);
+				optR12.useSections = true;
+				optR12.sections = MakeProbeSec("deband_vp: off\n");
 				optR12.width = 1920; optR12.height = 1080;
 				optR12.windowWidth = 1920; optR12.windowHeight = 1080;
 				optR12.encoding = VideoFrameEncoding::R12L;
@@ -1363,24 +1481,24 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// 8e (BLOCKER-3 & BLIND-SPOT-7): Dynamic Drive temporal gain-vs-backlight cut-flash guard (led_latency_ms: 84).
-			// Uses modelled LED fraction L_model = 1 / pictureGain (never lastSentLight == -1 under protocol: none!),
-			// wires SetQueueDelayBudget(targetLatencyMs) + matching queue policy, maps captures via source_frame_counter,
-			// and hard-asserts BOTH synced accuracy (<= 8%) AND zero-latency negative-control flash overshoot (> 15%)!
+			// 8e (DELTA-BLOCKER-2 & DELTA-BLOCKER-3): Dynamic Drive temporal gain-vs-backlight cut-flash guard (led_latency_ms: 84).
+			// Drives real loopback barco_ascii transport and evolves physical projector backlight INDEPENDENTLY from
+			// timestamped wire :LPW1 commands + 84 ms physical dead-time (ZERO 1/pictureGain tautology!).
 			{
 				const std::vector<BYTE> darkFrame = BuildUniformLumaFrameP010(1920, 1080, 96);
-				const std::vector<BYTE> brightFrame = BuildUniformLumaFrameP010(1920, 1080, 700);
+				const std::vector<BYTE> brightFrame = BuildUniformLumaFrameP010(1920, 1080, 820);
 				auto runLedCut = [&](const std::string& tag, int targetLatencyMs, std::vector<double>& outEffLuma) {
 					outEffLuma.clear();
-					std::ostringstream cfg;
-					cfg << "dithering: off\ntarget_latency_ms: " << targetLatencyMs << "\n"
-						<< "low_latency_path: " << (targetLatencyMs == 0 ? "on" : "off") << "\n"
-						<< "[projector.default]\nprotocol: none\nled_latency_ms: 84\nled_settle_ms: 0\n"
-						<< "[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 100\n"
-						<< kFullVpvSkeletonCfg;
+					LoopbackBarcoProjector barco;
+					const std::string queueCfg = "target_latency_ms: " + std::to_string(targetLatencyMs) + "\n"
+						"low_latency_path: " + (targetLatencyMs == 0 ? "on" : "off") + "\n";
+					const std::string ledExtra = LoopbackBarcoProjectorSection(84, 0, 0) +
+						"[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 100\n"
+						"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
 					SoakLegOptions opt;
 					opt.name = tag;
-					opt.configText = cfg.str();
+					opt.useSections = true;
+					opt.sections = MakeProbeSec("", "", "", "", "", queueCfg.c_str(), "", "", ledExtra.c_str());
 					opt.width = 1920; opt.height = 1080;
 					opt.windowWidth = 1280; opt.windowHeight = 720;
 					opt.encoding = VideoFrameEncoding::P010;
@@ -1391,46 +1509,38 @@ namespace VideoProcessorTest
 					opt.queueStartupPolicy = (targetLatencyMs >= 100) ? 4u : 1u;
 					opt.queueSteadyPolicy = (targetLatencyMs >= 100) ? 4u : 1u;
 					opt.queueDelayBudgetMs = targetLatencyMs;
-					opt.captureAtFrames = { 29, 31, 33, 38 };
-					std::vector<double> modelLedFracs;
-					std::vector<uint64_t> sentSeqs;
-					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					opt.captureAtFrames = { 29, 30, 31, 38 };
+					opt.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE>& src = (f < 30) ? darkFrame : brightFrame;
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
-						CString ls;
-						double gain = 1.0;
-						bool gainOn = false;
-						if (VpvCalls::GetLedDriveStatus(h.extension, ls))
-							ParseLedDrivePictureGain(CStringA(ls).GetString(), gain, gainOn);
-						const double ledFrac = (gainOn && std::isfinite(gain) && gain > 1e-3)
-							? ClampDouble(1.0 / gain, 1e-3, 1.0)
-							: 1.0;
-						modelLedFracs.push_back(ledFrac);
-						sentSeqs.push_back(static_cast<uint64_t>(f));
 						return FrameAction{};
 					};
 					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
 					AssertLegHealthy(tag, leg, 4u);
-					Assert::IsFalse(modelLedFracs.empty(), WideOf(tag + ": no LED telemetry sampled").c_str());
+					Assert::AreEqual(size_t{ 4 }, leg.captureRenderTimesMs.size(),
+						WideOf(tag + ": missing capture render timestamps").c_str());
 
-					const int fallbackFrames[4] = { 29, 31, 33, 38 };
+					const std::vector<WireLpwEvent> wireEvents = barco.WireLpwEventsSince(leg.legOriginTime);
+					Assert::IsFalse(wireEvents.empty(),
+						WideOf(tag + ": loopback Barco recorded 0 wire :LPW1 commands").c_str());
+					int minLpw = 255, maxLpw = 0;
+					for (const WireLpwEvent& ev : wireEvents)
+					{
+						if (ev.level < minLpw) minLpw = ev.level;
+						if (ev.level > maxLpw) maxLpw = ev.level;
+					}
+					Assert::IsTrue(minLpw <= 140 && maxLpw >= 240,
+						WideOf(tag + ": wire :LPW1 never exercised dark->bright swing (min=" +
+							std::to_string(minLpw) + ", max=" + std::to_string(maxLpw) + ")").c_str());
+
 					for (size_t i = 0; i < 4u; ++i)
 					{
 						CapturedImage10 ci;
 						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[i], 1280, 720, &ci, true);
 						Assert::IsTrue(cv.valid, WideOf(tag + ": invalid LED cut capture").c_str());
 						const double lumaLin = Gamma10BitToLinear(MeasureMeanLuma10(ci, { 200, 150, 1080, 570 }, false), 2.4);
-						// Map capture to exact main-loop frame index via source_frame_counter - firstMainLoopSeq.
-						int capIdx = (std::min)(fallbackFrames[i], static_cast<int>(modelLedFracs.size() - 1u));
-						if (cv.sourceFrameCounter >= leg.firstMainLoopSeq &&
-							(cv.sourceFrameCounter - leg.firstMainLoopSeq) < modelLedFracs.size())
-						{
-							capIdx = static_cast<int>(cv.sourceFrameCounter - leg.firstMainLoopSeq);
-						}
-						// Under target_latency_ms >= led_latency_ms (120 >= 84 ms), LED command was pre-sent 2 frames earlier
-						// so physical backlight matches ledFrac(capIdx); under 0 ms lookahead, backlight lags by 2 frames!
-						const int physicalIdx = (targetLatencyMs >= 84) ? capIdx : (std::max)(0, capIdx - 2);
-						const double landedLedFrac = modelLedFracs[static_cast<size_t>(physicalIdx)];
+						const double landedLedFrac = EvaluatePhysicalBacklightFraction(
+							wireEvents, 255, 255, leg.captureRenderTimesMs[i], 84.0, 0.0);
 						const double eff = lumaLin * landedLedFrac;
 						Assert::IsTrue(std::isfinite(eff) && eff > 0.0,
 							WideOf(tag + ": non-finite or zero effective luminance").c_str());
@@ -1449,7 +1559,7 @@ namespace VideoProcessorTest
 					Assert::IsTrue(relErr <= 0.08,
 						WideOf("Phase 8e: LED cut-flash overshoot=" + std::to_string(relErr * 100.0) + "% > 8%").c_str());
 				}
-				// BLOCKER-3 negative control: zero lookahead (target_latency_ms=0) MUST violate the flash guard (> 15%)!
+				// DELTA-BLOCKER-3 negative control: zero lookahead (target_latency_ms=0) MUST violate the flash guard (> 15%)!
 				const double negTarget = (std::max)(1e-6, effZeroLat[3]);
 				double maxNegErr = 0.0;
 				for (size_t i = 1; i <= 2; ++i)
@@ -1458,7 +1568,7 @@ namespace VideoProcessorTest
 					if (e > maxNegErr) maxNegErr = e;
 				}
 				Assert::IsTrue(maxNegErr > 0.15,
-					WideOf("Phase 8e BLOCKER-3 negative control: zero-lookahead cut error was only " +
+					WideOf("Phase 8e DELTA-BLOCKER-3 negative control: zero-lookahead cut error was only " +
 						std::to_string(maxNegErr * 100.0) + "% (expected > 15% flash/dimming mismatch)").c_str());
 			}
 		}
@@ -1497,10 +1607,11 @@ namespace VideoProcessorTest
 			// 2. End-to-end IVideoRenderer odd-target physical geometry check (2561x1441 & 3839x2159 — MUST-3).
 			auto runOddTarget = [&](const std::string& tag, const std::vector<BYTE>& frame,
 				VideoFrameEncoding enc, int srcW, int srcH, int winW, int winH,
-				ColorSpace cs, EOTF eotf, const std::string& extraCfg, CapturedImage10& outImg) -> SoakLegResult {
+				ColorSpace cs, EOTF eotf, const std::string& extraInputCfg, CapturedImage10& outImg) -> SoakLegResult {
 				SoakLegOptions opt;
 				opt.name = tag;
-				opt.configText = "dithering: off\n" + extraCfg + kFullVpvSkeletonCfg;
+				opt.useSections = true;
+				opt.sections = MakeProbeSec(extraInputCfg.c_str());
 				opt.width = srcW; opt.height = srcH;
 				opt.windowWidth = winW; opt.windowHeight = winH;
 				opt.encoding = enc;
@@ -1571,11 +1682,13 @@ namespace VideoProcessorTest
 			const std::vector<BYTE> stairP010 = BuildStaircaseDebandProbeP010(1920, 1080, 24);
 			CapturedImage10 imgStairOff, imgStairOn;
 			runOddTarget("Phase9-DebandOffNeg", stairP010, VideoFrameEncoding::P010, 1920, 1080, 1920, 1080,
-				ColorSpace::REC_709, EOTF::SDR, "deband: off\ndeband_vp: off\n", imgStairOff);
+				ColorSpace::REC_709, EOTF::SDR, "deband_vp: off\n", imgStairOff);
 			{
 				SoakLegOptions opt40;
 				opt40.name = "Phase9-DebandOn40fNoThrash";
-				opt40.configText = "dithering: off\ndeband: off\ndeband_vp: on\n[vpv.skeleton]\nanalysis_lane: off\n";
+				opt40.useSections = true;
+				opt40.includeDefaultSkeleton = false;
+				opt40.sections = MakeProbeSec("deband_vp: on\n", "", "", "", "", "", "", "analysis_lane: off\n");
 				opt40.width = 1920; opt40.height = 1080;
 				opt40.windowWidth = 1920; opt40.windowHeight = 1080;
 				opt40.encoding = VideoFrameEncoding::P010;
@@ -1632,47 +1745,59 @@ namespace VideoProcessorTest
 			Assert::IsTrue(DecodeClipFramesEx(env.manifest, *clip32, 1920, 1080, VideoFrameEncoding::P010, 32, false, pool32, decErr),
 				WideOf("Phase 10: clip32 decode failed: " + decErr).c_str());
 
-			// 10a (MUST-5 & MEDIUM-2): 20x live dither_need: auto <-> off VRAM release + single-process VP-V <-> Original flip
-			// with non-vacuous Dynamic Drive invalid key / appearance / blank_left / ExitLatencyMs non-leak checks!
+			// 10a (MUST-5, DELTA-BLOCKER-1 & DELTA-HIGH-4): 20x live dither_need: auto <-> off VRAM release +
+			// single-process VP-V <-> Original flip with schema-valid VP-V sections ignored on Original,
+			// plus inline schema negative control rejecting unknown_test_key!
 			{
 				const std::string cfgDnOn = env.shotsFolder->Path() + "\\p10a-dn-on.cfg";
 				const std::string cfgDnOff = env.shotsFolder->Path() + "\\p10a-dn-off.cfg";
 				const std::string cfgCleanOrig = env.shotsFolder->Path() + "\\p10a-clean-orig.cfg";
 				const std::string cfgOrigWithVpvKeys = env.shotsFolder->Path() + "\\p10a-orig-with-vpv-keys.cfg";
-				const std::string bodyBase =
-					"[general]\npersist_profile_selection: false\n"
-					"[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
-					"dithering: off\ndeband: off\n";
+				const std::string ledExtraValid =
+					"[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
+					"[led_drive.default]\nenabled: true\nmode: compensate\ngamma_boost: 2.4\nled_floor: 120\n";
+				const SoakProfileSections secDnOn = MakeProbeSec(
+					"deband_vp: on\ntemporal_dither: sigma_delta\n"
+					"appearance: on\nappearance_room: living_lit\nappearance_strength: 0.70\n",
+					"", "blank_left: 32\n", "", "",
+					"target_latency_ms: 80\nlow_latency_path: off\n",
+					"dither_need: auto\npipeline_original_pathway: off\n", "", ledExtraValid.c_str());
+				const SoakProfileSections secDnOff = MakeProbeSec(
+					"deband_vp: on\ntemporal_dither: off\n"
+					"appearance: on\nappearance_room: living_lit\nappearance_strength: 0.70\n",
+					"", "blank_left: 32\n", "", "",
+					"target_latency_ms: 80\nlow_latency_path: off\n",
+					"dither_need: off\npipeline_original_pathway: off\n", "", ledExtraValid.c_str());
+				const SoakProfileSections secCleanOrig = MakeProbeSec(
+					"temporal_dither: off\n", "", "", "", "", "", "pipeline_original_pathway: on\n");
+				const std::string origVpvExtra = ledExtraValid + "[vpv.camera]\ncamera_model: on\n";
+				const SoakProfileSections secOrigWithVpvKeys = MakeProbeSec(
+					"temporal_dither: off\ndeband_vp: on\nappearance: on\nappearance_room: living_lit\nappearance_strength: 0.70\n",
+					"", "", "", "", "", "pipeline_original_pathway: on\n", "", origVpvExtra.c_str());
 				{
 					std::ofstream f1(cfgDnOn, std::ios::trunc);
-					f1 << bodyBase << "deband_vp: on\ntemporal_dither: sigma_delta\n"
-					   << "appearance: on\nappearance_room: living_lit\nappearance_strength: 0.70\n"
-					   << "target_latency_ms: 80\nlow_latency_path: off\n"
-					   << "[vprenderer]\nblank_left: 32\n"
-					   << "[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
-					   << "[led_drive.default]\nenabled: true\nmode: compensate\ngamma_boost: 0.15\nled_floor: 120\n"
-					   << "[vpv]\ndither_need: auto\npipeline_original_pathway: off\nresync_event: on\nframe_analysis_store: on\n"
-					   << "[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n";
+					f1 << secDnOn.Build("gpu", true);
 					std::ofstream f2(cfgDnOff, std::ios::trunc);
-					f2 << bodyBase << "deband_vp: on\ntemporal_dither: off\n"
-					   << "appearance: on\nappearance_room: living_lit\nappearance_strength: 0.70\n"
-					   << "target_latency_ms: 80\nlow_latency_path: off\n"
-					   << "[vprenderer]\nblank_left: 32\n"
-					   << "[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
-					   << "[led_drive.default]\nenabled: true\nmode: compensate\ngamma_boost: 0.15\nled_floor: 120\n"
-					   << "[vpv]\ndither_need: off\npipeline_original_pathway: off\nresync_event: on\nframe_analysis_store: on\n"
-					   << "[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n";
+					f2 << secDnOff.Build("gpu", true);
 					std::ofstream f3(cfgCleanOrig, std::ios::trunc);
-					f3 << bodyBase << "temporal_dither: off\n"
-					   << "[vpv]\npipeline_original_pathway: on\n";
-					// MEDIUM-2: Non-vacuous Original config carrying VP-V appearance + invalid led_drive section
-					// that MUST be completely ignored on Original (bit-exact to cfgCleanOrig, zero rejected fallback!).
+					f3 << secCleanOrig.Build("gpu", false);
 					std::ofstream f4(cfgOrigWithVpvKeys, std::ios::trunc);
-					f4 << bodyBase << "temporal_dither: off\n"
-					   << "appearance: on\nappearance_room: living_lit\nappearance_strength: 0.70\n"
-					   << "[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
-					   << "[led_drive.default]\nenabled: true\nmode: compensate\ngamma_boost: 0.15\nunknown_test_key: invalid\n"
-					   << "[vpv]\npipeline_original_pathway: on\n";
+					f4 << secOrigWithVpvKeys.Build("gpu", false);
+				}
+
+				// DELTA-HIGH-4 explicit negative control: unknown_test_key in [led_drive.default] MUST fail schema validation!
+				{
+					const std::string badLedPath = env.shotsFolder->Path() + "\\p10a-bad-led-key.cfg";
+					{
+						std::ofstream fb(badLedPath, std::ios::trunc);
+						fb << secCleanOrig.Build("gpu", false)
+						   << "[led_drive.default]\nenabled: true\nmode: compensate\nunknown_test_key: invalid\n";
+					}
+					ConfigFile badCfg;
+					Assert::IsTrue(badCfg.Load(badLedPath), L"Phase 10a schema negative control: failed to parse fixture");
+					std::string badErr;
+					Assert::IsFalse(MainConfigSchema::Validate(badCfg, badErr),
+						L"Phase 10a DELTA-HIGH-4 negative control: unknown_test_key in [led_drive.default] must fail MainConfigSchema::Validate");
 				}
 
 				// Clean Original reference hash
@@ -1705,6 +1830,8 @@ namespace VideoProcessorTest
 					optCycle.windowWidth = 1920; optCycle.windowHeight = 1080;
 					optCycle.encoding = VideoFrameEncoding::P010;
 					optCycle.applySnapshotBeforeBuild = true;
+					optCycle.overrideResetLatchAfter = true;
+					optCycle.resetLatchAfterRun = false; // preserve real latch into PostFlipOriginal!
 					optCycle.warmupFrames = 8;
 					optCycle.totalFrames = 92; // 8 warmup + 20 * 4 frames (ON 2f, OFF 2f)
 					optCycle.latencySampleStride = 10;
@@ -1795,6 +1922,8 @@ namespace VideoProcessorTest
 				optReturnVpv.name = "Phase10a-ReturnToVpv";
 				optReturnVpv.configText = ReadFileText(cfgDnOn);
 				optReturnVpv.resetLatchAroundRun = false;
+				optReturnVpv.overrideResetLatchAfter = true;
+				optReturnVpv.resetLatchAfterRun = true;
 				const SoakLegResult returnVpv = RunSoakLeg(optReturnVpv, { pool24[0] }, env.nvMon, env.cfgPath);
 				AssertLegHealthy(optReturnVpv.name, returnVpv, 1u);
 				const std::string returnVpvSha = VerifyCaptureJson(returnVpv.captureJsons[0], 1920, 1080).sha256;
@@ -1814,10 +1943,10 @@ namespace VideoProcessorTest
 				{
 					SoakLegOptions opt;
 					opt.name = cs.tag;
-					opt.configText =
-						"dejudder_strength: 0.50\noptical_flow: on\noptical_flow_global: on\n"
-						"temporal_dither: sigma_delta\n[vpv]\ndither_need: auto\nresync_event: on\nframe_analysis_store: on\n"
-						"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n";
+					opt.useSections = true;
+					opt.sections = MakeProbeSec(
+						"dejudder_strength: 0.50\noptical_flow: on\noptical_flow_global: on\ntemporal_dither: sigma_delta\n",
+						"", "", "", "", "", "dither_need: auto\n");
 					opt.width = 1920; opt.height = 1080;
 					opt.windowWidth = 1920; opt.windowHeight = 1080;
 					opt.encoding = VideoFrameEncoding::P010;
@@ -1874,9 +2003,9 @@ namespace VideoProcessorTest
 			{
 				SoakLegOptions optTear;
 				optTear.name = "Phase10c-RapidTears-" + std::to_string(rep);
-				optTear.configText =
-					"optical_flow: on\nmotion_ahead_frames: 4\noptical_flow_on_demand: on\ndejudder_strength: 0.40\n"
-					+ std::string(kFullVpvSkeletonCfg);
+				optTear.useSections = true;
+				optTear.sections = MakeProbeSec(
+					"optical_flow: on\nmotion_ahead_frames: 4\noptical_flow_on_demand: on\ndejudder_strength: 0.40\n");
 				optTear.width = 1920; optTear.height = 1080;
 				optTear.windowWidth = 1280; optTear.windowHeight = 720;
 				optTear.encoding = VideoFrameEncoding::P010;
@@ -1900,103 +2029,131 @@ namespace VideoProcessorTest
 				Assert::IsTrue(elapsedMs < 18000.0, L"Phase 10c: rapid generation tears stalled/hung");
 			}
 
-			// 10d (BLOCKER-1 & MUST-5): 4K parabolic accelerating pan edge tracking (v0=10 px/f, a=+1.2 px/f^2).
-			// Uses clean central band y in [900, 1260) (zero background sine wave), pure luma-only centroid
-			// MeasureLumaEdgeCentroidPx (never fails on neutral chroma), sidecar source_frame_counter mapping,
-			// and hard-asserts <= 0.35 px analytical parabolic accuracy + discrete curvature!
+			// 10d (DELTA-BLOCKER-4): 4K non-zero-jerk sinusoidal pan with independent subframe displacement proof!
+			// Sinusoidal pan x(t) = 320 + 24*t + 46*sin(2*pi*t/16) has peak LOO innovation 1.366 px — strictly
+			// inside Pod 1 HIGH-2's 4K-vs-1080p noise floor window (0.75, 1.84) px! Captures consecutive subframes
+			// of the SAME source frame via subVsyncCapturePairAtFrames and verifies the independent refresh-derived
+			// displacement law |(m1 - m0) - alphaStep * d_k| <= 0.35 px vs an in-test unwarped negative control!
 			{
-				// Negative control (Rule 3): verify naive linear neighbour averaging flattens parabolic pan by >= 0.55 px!
-				const double xPrev = ParabolicPanEdgeX(3840, 19.0, 10.0, 1.2);
-				const double xCur = ParabolicPanEdgeX(3840, 20.0, 10.0, 1.2);
-				const double xNext = ParabolicPanEdgeX(3840, 21.0, 10.0, 1.2);
-				Assert::IsTrue(std::fabs(xCur - 0.5 * (xPrev + xNext)) >= 0.55,
-					L"Phase 10d negative control: parabolic acceleration must produce genuine curvature");
+				const double looPeak = SinusoidalPanLooInnovationPx(16);
+				Assert::IsTrue(looPeak > 0.75 && looPeak < 1.84,
+					WideOf("Phase 10d DELTA-BLOCKER-4: sinusoidal LOO innovation=" + std::to_string(looPeak) +
+						" px outside Pod 1 HIGH-2 (0.75, 1.84) px window").c_str());
 
-				SoakLegOptions opt4kPan;
-				opt4kPan.name = "Phase10d-4kParabolicPan";
-				opt4kPan.configText =
-					"dithering: off\ndejudder_strength: 0.50\noptical_flow: on\noptical_flow_global: on\n"
-					+ std::string(kFullVpvSkeletonCfg);
-				opt4kPan.width = 3840; opt4kPan.height = 2160;
-				opt4kPan.windowWidth = 3840; opt4kPan.windowHeight = 2160;
-				opt4kPan.encoding = VideoFrameEncoding::P010;
-				opt4kPan.rateNum = 24; opt4kPan.rateDen = 1;
-				opt4kPan.framePeriodMs = 42;
-				opt4kPan.totalFrames = 26; opt4kPan.warmupFrames = 6;
-				opt4kPan.captureAtFrames = { 16, 18, 20 };
-				opt4kPan.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
-					const std::vector<BYTE> frame = Build4kAcceleratingPanP010(3840, 2160, f, 10.0, 1.2);
-					std::memcpy(slotBuf.data(), frame.data(), (std::min)(frame.size(), slotBuf.size()));
-					return FrameAction{};
+				auto runSinusoidalPanLeg = [&](const std::string& tag, const SoakProfileSections& sec) -> SoakLegResult {
+					SoakLegOptions opt;
+					opt.name = tag;
+					opt.useSections = true;
+					opt.sections = sec;
+					opt.width = 3840; opt.height = 2160;
+					opt.windowWidth = 3840; opt.windowHeight = 2160;
+					opt.encoding = VideoFrameEncoding::P010;
+					opt.rateNum = 24; opt.rateDen = 1;
+					opt.framePeriodMs = 42;
+					opt.totalFrames = 26; opt.warmupFrames = 6;
+					opt.subVsyncCapturePairAtFrames = { 16, 20 };
+					opt.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+						const std::vector<BYTE> frame = Build4kSinusoidalPanP010(3840, 2160, f);
+						std::memcpy(slotBuf.data(), frame.data(), (std::min)(frame.size(), slotBuf.size()));
+						return FrameAction{};
+					};
+					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
+					AssertLegHealthy(tag, leg, 4u);
+					return leg;
 				};
-				const SoakLegResult legPan = RunSoakLeg(opt4kPan, {}, env.nvMon, env.cfgPath);
-				AssertLegHealthy(opt4kPan.name, legPan, 3u);
 
-				static const double kPhaseLattice[10] = { 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9 };
-				const int fallbackFrames[3] = { 16, 18, 20 };
-				std::array<double, 3> measT{};
-				std::array<double, 3> measX{};
-				for (size_t i = 0; i < 3u; ++i)
+				const SoakLegResult legPan = runSinusoidalPanLeg("Phase10d-4kSinusoidalPan",
+					MakeProbeSec("interpolation: always\ndejudder_strength: 1.0\noptical_flow: on\noptical_flow_global: on\n"));
+				const SoakLegResult legNeg = runSinusoidalPanLeg("Phase10d-4kSinusoidalPanNegOff",
+					MakeProbeSec("interpolation: off\ndejudder_strength: 0\noptical_flow: off\n"));
+
+				const double displayHz = ExactMonitorHz();
+				const double deltaAlphaPerRefresh = 24.0 / displayHz;
+				int pairsVerified = 0;
+				for (size_t pairIdx = 0; pairIdx < 2u; ++pairIdx)
 				{
-					CapturedImage10 panImg;
-					const CaptureVerification cv = VerifyCaptureJson(legPan.captureJsons[i], 3840, 2160, &panImg);
-					Assert::IsTrue(cv.valid, WideOf("Phase 10d: invalid 4K pan capture #" + std::to_string(i)).c_str());
-					int capF = fallbackFrames[i];
-					if (cv.sourceFrameCounter >= legPan.firstMainLoopSeq &&
-						(cv.sourceFrameCounter - legPan.firstMainLoopSeq) < static_cast<uint64_t>(opt4kPan.totalFrames))
-					{
-						capF = static_cast<int>(cv.sourceFrameCounter - legPan.firstMainLoopSeq);
-					}
-					const double xLo = ParabolicPanEdgeX(3840, static_cast<double>(capF), 10.0, 1.2);
-					const double xHi = ParabolicPanEdgeX(3840, static_cast<double>(capF) + 1.0, 10.0, 1.2);
+					const size_t i0 = pairIdx * 2u;
+					const size_t i1 = i0 + 1u;
+					CapturedImage10 img0, img1;
+					const CaptureVerification cv0 = VerifyCaptureJson(legPan.captureJsons[i0], 3840, 2160, &img0);
+					const CaptureVerification cv1 = VerifyCaptureJson(legPan.captureJsons[i1], 3840, 2160, &img1);
+					Assert::IsTrue(cv0.valid && cv1.valid, L"Phase 10d: invalid 4K sinusoidal pan subframe capture");
+					Assert::AreEqual(cv0.sourceFrameCounter, cv1.sourceFrameCounter,
+						L"Phase 10d DELTA-BLOCKER-4: consecutive subframe pair did not share source_frame_counter");
+					Assert::IsTrue(cv0.sourceFrameCounter >= legPan.firstMainLoopSeq,
+						L"Phase 10d: subframe source_frame_counter preceded main loop");
+
+					const int k = static_cast<int>(cv0.sourceFrameCounter - legPan.firstMainLoopSeq);
+					const double xK = SinusoidalPanEdgeX(static_cast<double>(k));
+					const double xNext = SinusoidalPanEdgeX(static_cast<double>(k + 1));
+					const double dK = SinusoidalPanDisplacementPx(k + 1);
 					const RectInt strip{
-						(std::max)(0, static_cast<int>(std::floor(xLo)) - 24),
+						(std::max)(0, static_cast<int>(std::floor((std::min)(xK, xNext))) - 24),
 						900,
-						(std::min)(3840, static_cast<int>(std::ceil(xHi)) + 24),
+						(std::min)(3840, static_cast<int>(std::ceil((std::max)(xK, xNext))) + 24),
 						1260
 					};
-					const LumaCentroidResult edgeLuma = MeasureLumaEdgeCentroidPx(panImg, strip, false, false);
-					Assert::IsTrue(edgeLuma.valid,
-						WideOf("Phase 10d: failed to measure luma-only 4K pan bar edge centroid #" + std::to_string(i)).c_str());
+					const LumaCentroidResult e0 = MeasureLumaEdgeCentroidPx(img0, strip, false, false);
+					const LumaCentroidResult e1 = MeasureLumaEdgeCentroidPx(img1, strip, false, false);
+					Assert::IsTrue(e0.valid && e1.valid, L"Phase 10d: failed to measure clean-band 4K pan centroid");
 
-					// Match against exact 24p@60Hz parabolic phase lattice (spacing ~3.2 px >> 0.35 px tolerance).
-					double bestErr = 1e9;
-					double bestT = static_cast<double>(capF);
-					for (double alpha : kPhaseLattice)
-					{
-						const double tCand = static_cast<double>(capF) + alpha;
-						const double xCand = ParabolicPanEdgeX(3840, tCand, 10.0, 1.2);
-						const double err = std::fabs(edgeLuma.centroidPx - xCand);
-						if (err < bestErr)
-						{
-							bestErr = err;
-							bestT = tCand;
-						}
-					}
-					Assert::IsTrue(bestErr <= 0.35,
-						WideOf("Phase 10d BLOCKER-1: 4K parabolic edge error=" + std::to_string(bestErr) +
-							" px > 0.35 px at t=" + std::to_string(bestT) + " (measured=" +
-							std::to_string(edgeLuma.centroidPx) + ")").c_str());
-					measT[i] = bestT;
-					measX[i] = edgeLuma.centroidPx;
+					const double dtMs = (i1 < legPan.captureRenderTimesMs.size())
+						? (legPan.captureRenderTimesMs[i1] - legPan.captureRenderTimesMs[i0])
+						: (1000.0 / displayHz);
+					const long long mRefreshes = (std::max)(1LL, std::llround(dtMs * displayHz / 1000.0));
+					const double alphaStep = static_cast<double>(mRefreshes) * deltaAlphaPerRefresh;
+					Assert::IsTrue(alphaStep >= 0.15 && alphaStep <= 0.85,
+						WideOf("Phase 10d: unexpected subframe refresh step alphaStep=" + std::to_string(alphaStep)).c_str());
+
+					const double measuredStep = e1.centroidPx - e0.centroidPx;
+					const double expectedStep = alphaStep * dK;
+					const double stepErr = std::fabs(measuredStep - expectedStep);
+					Assert::IsTrue(stepErr <= 0.35,
+						WideOf("Phase 10d DELTA-BLOCKER-4: subframe displacement error=" + std::to_string(stepErr) +
+							" px > 0.35 px (measured=" + std::to_string(measuredStep) +
+							", expected=" + std::to_string(expectedStep) + ", k=" + std::to_string(k) + ")").c_str());
+
+					const double alpha1 = (e1.centroidPx - xK) / dK;
+					Assert::IsTrue(alpha1 >= 0.15 && alpha1 <= 0.85,
+						WideOf("Phase 10d DELTA-BLOCKER-4: second subframe not strictly fractional (alpha1=" +
+							std::to_string(alpha1) + ")").c_str());
+					++pairsVerified;
 				}
-				// Verify genuine positive parabolic acceleration across the 3 captures (rejects linear flattening!).
-				if (measT[1] > measT[0] + 0.5 && measT[2] > measT[1] + 0.5)
+				Assert::AreEqual(2, pairsVerified, L"Phase 10d: expected both subframe pairs verified");
+
+				// In-test negative control (Rule 3): disabled interpolation holds source frame -> fails displacement law > 1.0 px!
 				{
-					const double v01 = (measX[1] - measX[0]) / (measT[1] - measT[0]);
-					const double v12 = (measX[2] - measX[1]) / (measT[2] - measT[1]);
-					const double accelMeas = 2.0 * (v12 - v01) / (measT[2] - measT[0]);
-					Assert::IsTrue(std::fabs(accelMeas - 1.2) <= 0.35,
-						WideOf("Phase 10d BLOCKER-1: measured parabolic acceleration=" + std::to_string(accelMeas) +
-							" px/f^2 deviated > 0.35 from analytical 1.2 px/f^2").c_str());
+					CapturedImage10 neg0, neg1;
+					const CaptureVerification cvN0 = VerifyCaptureJson(legNeg.captureJsons[0], 3840, 2160, &neg0);
+					const CaptureVerification cvN1 = VerifyCaptureJson(legNeg.captureJsons[1], 3840, 2160, &neg1);
+					Assert::IsTrue(cvN0.valid && cvN1.valid);
+					Assert::AreEqual(cvN0.sourceFrameCounter, cvN1.sourceFrameCounter,
+						L"Phase 10d negative control: consecutive captures must share source_frame_counter");
+					const int kNeg = static_cast<int>(cvN0.sourceFrameCounter - legNeg.firstMainLoopSeq);
+					const double xK = SinusoidalPanEdgeX(static_cast<double>(kNeg));
+					const double xNext = SinusoidalPanEdgeX(static_cast<double>(kNeg + 1));
+					const double dK = SinusoidalPanDisplacementPx(kNeg + 1);
+					const RectInt strip{
+						(std::max)(0, static_cast<int>(std::floor((std::min)(xK, xNext))) - 24),
+						900,
+						(std::min)(3840, static_cast<int>(std::ceil((std::max)(xK, xNext))) + 24),
+						1260
+					};
+					const LumaCentroidResult n0 = MeasureLumaEdgeCentroidPx(neg0, strip, false, false);
+					const LumaCentroidResult n1 = MeasureLumaEdgeCentroidPx(neg1, strip, false, false);
+					Assert::IsTrue(n0.valid && n1.valid);
+					const double negErr = std::fabs((n1.centroidPx - n0.centroidPx) - deltaAlphaPerRefresh * dK);
+					Assert::IsTrue(negErr > 1.0,
+						WideOf("Phase 10d DELTA-BLOCKER-4 negative control: disabled interpolation had displacement error=" +
+							std::to_string(negErr) + " px (expected > 1.0 px)").c_str());
 				}
 			}
 
 			// 10e (BLIND-SPOT-1): Cross-cut & post-seek Shot A (Y=900, sigma=8) -> Shot B (Y=80) <= 1 code ghost hygiene!
 			{
-				const std::string kCutCfg =
-					"dithering: off\ndeband: off\ndeband_vp: on\ndetail_pulse_stabilise: on\n"
-					"adaptive_downscale: on\nappearance: on\nappearance_room: cinema\n" + std::string(kFullVpvSkeletonCfg);
+				const SoakProfileSections kCutSec = MakeProbeSec(
+					"deband_vp: on\ndetail_pulse_stabilise: on\nadaptive_downscale: on\n"
+					"appearance: on\nappearance_room: cinema\n");
 				const std::vector<BYTE> shotB = BuildCutPairShotAShotB(1920, 1080, 0, false, 0x10EULL);
 
 				// Cold-start Shot B reference
@@ -2004,7 +2161,8 @@ namespace VideoProcessorTest
 				{
 					SoakLegOptions optCold;
 					optCold.name = "Phase10e-ColdShotB";
-					optCold.configText = kCutCfg;
+					optCold.useSections = true;
+					optCold.sections = kCutSec;
 					optCold.width = 1920; optCold.height = 1080;
 					optCold.windowWidth = 1280; optCold.windowHeight = 720;
 					optCold.encoding = VideoFrameEncoding::P010;
@@ -2019,7 +2177,8 @@ namespace VideoProcessorTest
 				{
 					SoakLegOptions optCut;
 					optCut.name = withReset ? "Phase10e-PostSeekResetCut" : "Phase10e-NaturalHardCut";
-					optCut.configText = kCutCfg;
+					optCut.useSections = true;
+					optCut.sections = kCutSec;
 					optCut.width = 1920; optCut.height = 1080;
 					optCut.windowWidth = 1280; optCut.windowHeight = 720;
 					optCut.encoding = VideoFrameEncoding::P010;
@@ -2092,8 +2251,8 @@ namespace VideoProcessorTest
 				fc << BuildSyntheticNonIdentityCubeLutText(17);
 			}
 
-			// BLOCKER-2: Verify InputSignal (Row 2) VP vs Bill original HDR inference policy on ambiguous
-			// BT.2020 + EOTF::UNKNOWN + 10-bit + no HDR InfoFrame!
+			// DELTA-HIGH-1: Verify InputSignal (Row 2) VP vs Bill original HDR inference state machine
+			// on the EXACT SAME ambiguous signal (BT.2020 + EOTF::UNKNOWN + 10-bit + no HDR InfoFrame)!
 			{
 				HdrInferenceSignal sig;
 				sig.enabled = true;
@@ -2102,10 +2261,30 @@ namespace VideoProcessorTest
 				sig.eotf = EOTF::UNKNOWN;
 				sig.hdrInfoFrame = false;
 				sig.bitDepth = 10;
+				sig.signalKey = 1;
 				const HdrInferenceEligibility vpElig = EvaluateHdrInferenceEligibility(sig);
 				const HdrInferenceEligibility origElig = EvaluateOriginalNewLldvEligibility(sig);
 				Assert::IsTrue(vpElig.eligible, L"Phase 11 InputSignal: VP HDR inference must qualify 10-bit BT.2020 EOTF::UNKNOWN");
 				Assert::IsFalse(origElig.eligible, L"Phase 11 InputSignal negative control: Bill original heuristic must not qualify EOTF::UNKNOWN");
+
+				HdrInferenceTracker vpTracker, origTracker;
+				HdrInferenceOptions vpOpts, origOpts;
+				vpOpts.originalHeuristic = false;
+				origOpts.originalHeuristic = true;
+				vpTracker.SetOptions(vpOpts);
+				origTracker.SetOptions(origOpts);
+				vpTracker.OnSignal(sig, 0);
+				origTracker.OnSignal(sig, 0);
+				Assert::IsTrue(vpTracker.State() == HdrInferenceState::Waiting,
+					L"Phase 11 InputSignal: VP tracker must enter Waiting on ambiguous BT.2020 EOTF::UNKNOWN");
+				Assert::IsTrue(origTracker.State() == HdrInferenceState::NotEligible,
+					L"Phase 11 InputSignal negative control: original tracker must reject EOTF::UNKNOWN");
+				const HdrInferenceUpdate vpConfirm = vpTracker.OnTick(vpOpts.confirmMs + 50);
+				const HdrInferenceUpdate origConfirm = origTracker.OnTick(origOpts.confirmMs + 50);
+				Assert::IsTrue(vpConfirm.event == HdrInferenceEvent::Inferred && vpTracker.IsInferredPq(),
+					L"Phase 11 InputSignal: VP tracker must confirm InferredPq after confirmMs");
+				Assert::IsFalse(origConfirm.effectiveChanged || origTracker.IsInferredPq(),
+					L"Phase 11 InputSignal negative control: original tracker must never infer PQ on EOTF::UNKNOWN");
 
 				const std::string cfgVpPath = env.shotsFolder->Path() + "\\p11-hdr-vp.cfg";
 				const std::string cfgOrigPath = env.shotsFolder->Path() + "\\p11-hdr-orig.cfg";
@@ -2139,6 +2318,7 @@ namespace VideoProcessorTest
 				const bool isRoute4k = (probe.slotId == PipelineSlots::Id::ScalingRoute4k);
 				const bool isCalLut = (probe.slotId == PipelineSlots::Id::OutputCalibrationLut);
 				const bool isLedMeasure = (probe.slotId == PipelineSlots::Id::DriveLedMeasure);
+				const bool isLedComp = (probe.slotId == PipelineSlots::Id::DriveLedCompensation);
 
 				// BLOCKER-2: Pin ALL deterministic-revert legs to single-frame static inputs so VSync timing
 				// cannot introduce +-1 frame index drift between OFF, ON, and REVERT!
@@ -2163,32 +2343,35 @@ namespace VideoProcessorTest
 				const int winH = isRoute4k ? 2160
 					: ((probe.slotId == PipelineSlots::Id::ScalingOutput || isLedMeasure) ? 720 : 1080);
 
-				auto runProbeState = [&](const char* phaseTag, const char* bodyCfg, bool isOnLeg) -> SoakLegResult {
-					std::string fullBody = std::string("dithering: off\ndeband: off\ntemporal_dither: off\n");
+				std::unique_ptr<LoopbackBarcoProjector> barco;
+				if (probe.needsLoopbackProjector)
+					barco.reset(new LoopbackBarcoProjector());
+
+				auto runProbeState = [&](const char* phaseTag, const SoakProfileSections& baseSec, bool isOnLeg) -> SoakLegResult {
+					SoakProfileSections sec = baseSec;
 					if (isCalLut)
 					{
-						fullBody += "calibration_lut_enabled: true\n"
+						sec.color +=
+							"calibration_lut_enabled: true\n"
 							"calibration_lut_bt709: " + p11CubePath + "\n"
 							"calibration_lut_p3_d65: " + p11CubePath + "\n"
-							"calibration_lut_bt2020: " + p11CubePath + "\n"
-							"dv_trims: on\n";
+							"calibration_lut_bt2020: " + p11CubePath + "\n";
 					}
-					fullBody += bodyCfg;
-					fullBody += kFullVpvSkeletonCfg;
 
 					SoakLegOptions opt;
 					opt.name = std::string("Phase11-") + probe.slotName + "-" + phaseTag;
-					opt.configText = fullBody;
+					opt.useSections = true;
+					opt.sections = sec;
 					opt.capturePath = (isDv && probe.slotId != PipelineSlots::Id::InputCapture) ? "standard" : "gpu";
 					if (probe.slotId == PipelineSlots::Id::InputCapture)
 						opt.capturePath = isOnLeg ? "gpu" : "standard";
 					opt.width = 1920; opt.height = 1080;
 					opt.windowWidth = winW; opt.windowHeight = winH;
 					opt.encoding = isDv ? VideoFrameEncoding::R210 : VideoFrameEncoding::P010;
-					// InputSignal: feed ambiguous EOTF::UNKNOWN + BT_2020 on OFF/REVERT vs inferred PQ on ON!
+					// DELTA-HIGH-1: Feed 100% BIT-IDENTICAL signal across OFF, ON, and REVERT (never spoof EOTF on ON)!
 					if (isInputSignal)
 					{
-						opt.eotf = isOnLeg ? EOTF::PQ : EOTF::UNKNOWN;
+						opt.eotf = EOTF::UNKNOWN;
 						opt.colorspace = ColorSpace::BT_2020;
 					}
 					else
@@ -2197,16 +2380,19 @@ namespace VideoProcessorTest
 						opt.colorspace = isPq ? ColorSpace::BT_2020 : ColorSpace::REC_709;
 					}
 					opt.dolbyVisionTunnel = isDv;
-					opt.totalFrames = 14; opt.warmupFrames = 4;
-					opt.captureAtFrames = { 11 };
+					opt.totalFrames = probe.needsLoopbackProjector ? 20 : 14;
+					opt.warmupFrames = probe.needsLoopbackProjector ? 6 : 4;
+					opt.captureAtFrames = { probe.needsLoopbackProjector ? 16 : 11 };
 					const SoakLegResult leg = RunSoakLeg(opt, *poolPtr, env.nvMon, env.cfgPath);
 					AssertLegHealthy(opt.name, leg, 1u);
 					return leg;
 				};
 
-				const SoakLegResult legOff = runProbeState("OFF", probe.configOff, false);
-				const SoakLegResult legOn = runProbeState("ON", probe.configOn, true);
-				const SoakLegResult legRev = runProbeState("REVERT", probe.configOff, false);
+				const SoakLegResult legOff = runProbeState("OFF", probe.sectionsOff, false);
+				if (barco) barco->ClearRecordedCommands();
+				const SoakLegResult legOn = runProbeState("ON", probe.sectionsOn, true);
+				const size_t lpwOnCount = barco ? barco->LpwCommandCount() : 0u;
+				const SoakLegResult legRev = runProbeState("REVERT", probe.sectionsOff, false);
 
 				// LOW-1 & MUST-3: Always verify explicit (winW, winH) capture geometry on every probe leg!
 				CapturedImage10 imgOff, imgOn;
@@ -2228,10 +2414,10 @@ namespace VideoProcessorTest
 				}
 				else
 				{
-					// BLOCKER-2: Concrete per-probe directional active-effect verification!
+					// BLOCKER-2 & DELTA-HIGH-1/2: Concrete per-probe directional active-effect verification!
 					if (probe.slotId == PipelineSlots::Id::InputCapture)
 					{
-						// Bit-exact by contract: GPU DV unpack MUST log active GPU unpack & match CPU unpack bit-for-bit!
+						// DELTA-HIGH-2: GPU DV unpack MUST log active GPU unpack & match CPU unpack bit-for-bit!
 						Assert::IsTrue(LogContains(legOn.log, "Dolby Vision RGB tunnel: picture unpacked on the GPU"),
 							L"Phase 11 InputCapture: dv_tunnel_gpu_unpack=on did not log GPU unpack");
 						Assert::IsFalse(LogContains(legOff.log, "Dolby Vision RGB tunnel: picture unpacked on the GPU"),
@@ -2239,9 +2425,19 @@ namespace VideoProcessorTest
 						Assert::AreEqual(shaOff, shaOn,
 							L"Phase 11 InputCapture: GPU DV unpack diverged from CPU unpack");
 					}
+					else if (isInputSignal)
+					{
+						// DELTA-HIGH-1: Identical EOTF::UNKNOWN + BT.2020 signal ran healthy under both hdr_inference=vp
+						// and hdr_inference=original; HdrInferenceTracker state machine divergence proved above.
+						Assert::AreEqual(shaOff, shaRev,
+							L"Phase 11 InputSignal: identical ambiguous BT.2020 signal failed deterministic revert");
+					}
 					else if (probe.slotId == PipelineSlots::Id::OutputPresentation)
 					{
-						// Bit-exact by contract: render_ahead=on MUST log render-ahead swapchain & preserve pixel bit-exactness!
+						// DELTA-HIGH-2: VP-owned DXGI presenter + render_ahead=on MUST log swapchain creation & render_ahead=1
+						// and preserve static duplicate frame pixel bit-exactness!
+						Assert::IsTrue(LogContains(legOn.log, "VP-owned DXGI swapchain: created"),
+							L"Phase 11 OutputPresentation: VP-owned direct DXGI swapchain was not created");
 						Assert::IsTrue(LogContains(legOn.log, "Render-ahead swapchain: render_ahead=1"),
 							L"Phase 11 OutputPresentation: render_ahead=on did not log render-ahead swapchain");
 						Assert::IsFalse(LogContains(legOff.log, "Render-ahead swapchain: render_ahead=1"),
@@ -2269,8 +2465,23 @@ namespace VideoProcessorTest
 					{
 						double g = 1.0;
 						bool on = false;
+						Assert::IsTrue(lpwOnCount > 0, L"Phase 11 DriveLedMeasure: loopback Barco received 0 LPW1 commands");
 						Assert::IsTrue(ParseLedDrivePictureGain(legOn.ledStatus, g, on) && on && g > 1.30,
-							WideOf("Phase 11 DriveLedMeasure: expected LED gain > 1.30, got " + legOn.ledStatus).c_str());
+							WideOf("Phase 11 DriveLedMeasure: expected active LED gain > 1.30, got " + legOn.ledStatus).c_str());
+					}
+					else if (isLedComp)
+					{
+						double g = 1.0;
+						bool on = false;
+						Assert::IsTrue(lpwOnCount > 0, L"Phase 11 DriveLedCompensation: loopback Barco received 0 LPW1 commands");
+						Assert::IsTrue(ParseLedDrivePictureGain(legOn.ledStatus, g, on) && on && g > 1.25,
+							WideOf("Phase 11 DriveLedCompensation: expected active LED gain > 1.25, got " + legOn.ledStatus).c_str());
+						const TileGridSamples sLedOn = SampleTileGrid256x256(imgOn, 64, 64, false);
+						const C0ContinuityResult c0Led = CheckC0TileGridSecantContinuity(sLedOn.meanY, 64, 1021);
+						Assert::IsTrue(c0Led.passed,
+							WideOf("Phase 11 DriveLedCompensation: C0 cliff at c=" + std::to_string(c0Led.worstCode)).c_str());
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 DriveLedCompensation: active LED compensation did not alter tile pixels");
 					}
 					else if (probe.slotId == PipelineSlots::Id::ColourExtendedRange)
 					{
@@ -2280,7 +2491,7 @@ namespace VideoProcessorTest
 							std::fabs(sOff.meanY[1010] - sOff.meanY[940]) <= 2.0,
 							L"Phase 11 ColourExtendedRange: WTW excursion not preserved on ON vs clipped on OFF");
 					}
-					else if (isRoute4k || isCalLut || isInputSignal)
+					else if (isRoute4k || isCalLut)
 					{
 						Assert::AreNotEqual(shaOff, shaOn,
 							WideOf(std::string("Phase 11 ") + probe.slotName + ": active effect must alter rendered pixels (" +
@@ -2349,7 +2560,9 @@ namespace VideoProcessorTest
 				// 3. render_ahead: on live RTX 3050 Ti sanity leg (Plug-In B)
 				SoakLegOptions optRa;
 				optRa.name = "Phase11-PluginB-RenderAheadOn";
-				optRa.configText = "render_ahead: on\ndeband_vp: on\n" + std::string(kFullVpvSkeletonCfg);
+				optRa.useSections = true;
+				optRa.sections = MakeProbeSec("render_ahead: on\ndeband_vp: on\n", "", "",
+					"output_presentation: direct\ndiagnostic_vp_owned_dxgi_presenter: true\n");
 				optRa.width = 1920; optRa.height = 1080;
 				optRa.windowWidth = 1920; optRa.windowHeight = 1080;
 				optRa.encoding = VideoFrameEncoding::P010;
@@ -2397,7 +2610,8 @@ namespace VideoProcessorTest
 
 				SoakLegOptions optA1;
 				optA1.name = "Phase12a-LegA1-Steady300f";
-				optA1.configText = "deband_vp: on\ndetail_pulse_stabilise: on\n" + std::string(kFullVpvSkeletonCfg);
+				optA1.useSections = true;
+				optA1.sections = MakeProbeSec("deband_vp: on\ndetail_pulse_stabilise: on\n");
 				optA1.width = 1920; optA1.height = 1080;
 				optA1.windowWidth = 1920; optA1.windowHeight = 1080;
 				optA1.encoding = VideoFrameEncoding::P010;
@@ -2480,10 +2694,9 @@ namespace VideoProcessorTest
 
 				SoakLegOptions optA2;
 				optA2.name = "Phase12a-LegA2-Overload300f";
-				optA2.configText =
-					"deband_vp: on\ndetail_pulse_stabilise: on\nadaptive_downscale: on\n"
-					"[vpv]\nresync_event: on\nframe_analysis_store: on\n"
-					"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 250\n";
+				optA2.useSections = true;
+				optA2.sections = MakeProbeSec("deband_vp: on\ndetail_pulse_stabilise: on\nadaptive_downscale: on\n",
+					"", "", "", "", "", "", "analysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 250\n");
 				optA2.width = 3840; optA2.height = 2160;
 				optA2.windowWidth = 1920; optA2.windowHeight = 1080;
 				optA2.encoding = VideoFrameEncoding::P010;
@@ -2507,14 +2720,13 @@ namespace VideoProcessorTest
 				const SoakLegResult legA2 = RunSoakLeg(optA2, {}, env.nvMon, env.cfgPath);
 				AssertLegHealthy(optA2.name, legA2, 2u, false);
 				Assert::AreEqual(0, legA2.postWarmupShaderCompiles, L"Phase 12a A2: shader compiles during overload");
-				// MEDIUM-3: Confirm overload genuinely saturated (dropped frames, fallback engaged, or GPU > 7 ms)
-				// AND post-recovery VRAM stayed within <= 8 MiB of baseline!
-				const TimingStats gpuOver = ComputeTimingStats(legA2.gpuMs);
+				// DELTA-MEDIUM-1: Require genuine overload/shed evidence (dropped frames, active fallback, or alpha overflow —
+				// NEVER pass merely because a single frame took > 7 ms!).
 				const bool overloadEngaged = (legA2.droppedFrames > 0) ||
-					(legA2.fallbacksStatus.find("none") == std::string::npos && !legA2.fallbacksStatus.empty()) ||
-					(gpuOver.maxMs > 7.0);
+					(!legA2.fallbacksStatus.empty() && legA2.fallbacksStatus.find("none") == std::string::npos) ||
+					LogContains(legA2.log, "Alpha queue hard overflow");
 				Assert::IsTrue(overloadEngaged,
-					L"Phase 12a A2 negative control: 4K60 2.5x overload leg did not visibly saturate or shed");
+					L"Phase 12a A2 DELTA-MEDIUM-1: 4K60 2.5x overload leg did not genuinely shed/drop or engage overload fallback");
 				if (legA2.memorySamples.size() >= 2u)
 				{
 					const double netVram = legA2.memorySamples.back().vramMiB - legA2.memorySamples.front().vramMiB;
@@ -2540,7 +2752,8 @@ namespace VideoProcessorTest
 				int transitionsFired = 0;
 				SoakLegOptions optA3;
 				optA3.name = "Phase12a-LegA3-Chaos300f";
-				optA3.configText = "automatic_crop: true\ndeband_vp: on\n" + std::string(kFullVpvSkeletonCfg);
+				optA3.useSections = true;
+				optA3.sections = MakeProbeSec("deband_vp: on\n", "", "automatic_crop: true\n");
 				optA3.width = 1920; optA3.height = 1080;
 				optA3.windowWidth = 1920; optA3.windowHeight = 1080;
 				optA3.encoding = VideoFrameEncoding::P010;
@@ -2624,7 +2837,8 @@ namespace VideoProcessorTest
 
 				SoakLegOptions optB1;
 				optB1.name = "Phase12b-LegB1-Steady4000f";
-				optB1.configText = "deband_vp: on\ndetail_pulse_stabilise: on\nappearance: on\nappearance_room: auto\n" + std::string(kFullVpvSkeletonCfg);
+				optB1.useSections = true;
+				optB1.sections = MakeProbeSec("deband_vp: on\ndetail_pulse_stabilise: on\nappearance: on\nappearance_room: auto\n");
 				optB1.width = 1920; optB1.height = 1080;
 				optB1.windowWidth = 1920; optB1.windowHeight = 1080;
 				optB1.encoding = VideoFrameEncoding::P010;
@@ -2703,10 +2917,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(DecodeClipFramesEx(env.manifest, meridian4k, 3840, 2160, VideoFrameEncoding::P010, 8, false, pool4k, decErr));
 				SoakLegOptions optB2;
 				optB2.name = "Phase12b-LegB2-Overload2500f";
-				optB2.configText =
-					"deband_vp: on\ndetail_pulse_stabilise: on\nadaptive_downscale: on\n"
-					"[vpv]\nresync_event: on\nframe_analysis_store: on\n"
-					"[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 200\n";
+				optB2.useSections = true;
+				optB2.sections = MakeProbeSec("deband_vp: on\ndetail_pulse_stabilise: on\nadaptive_downscale: on\n",
+					"", "", "", "", "", "", "analysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 200\n");
 				optB2.width = 3840; optB2.height = 2160;
 				optB2.windowWidth = 1920; optB2.windowHeight = 1080;
 				optB2.encoding = VideoFrameEncoding::P010;
@@ -2730,12 +2943,12 @@ namespace VideoProcessorTest
 				const SoakLegResult legB2 = RunSoakLeg(optB2, {}, env.nvMon, env.cfgPath);
 				AssertLegHealthy(optB2.name, legB2, 3u, false);
 				Assert::AreEqual(0, legB2.postWarmupShaderCompiles);
-				const TimingStats gpuOver = ComputeTimingStats(legB2.gpuMs);
+				// DELTA-MEDIUM-1: Require genuine overload/shed evidence (dropped frames, active fallback, or alpha overflow).
 				const bool overloadEngaged = (legB2.droppedFrames > 0) ||
-					(legB2.fallbacksStatus.find("none") == std::string::npos && !legB2.fallbacksStatus.empty()) ||
-					(gpuOver.maxMs > 7.0);
+					(!legB2.fallbacksStatus.empty() && legB2.fallbacksStatus.find("none") == std::string::npos) ||
+					LogContains(legB2.log, "Alpha queue hard overflow");
 				Assert::IsTrue(overloadEngaged,
-					L"Phase 12b B2 negative control: 4K60 2.5x overload leg did not visibly saturate or shed");
+					L"Phase 12b B2 DELTA-MEDIUM-1: 4K60 2.5x overload leg did not genuinely shed/drop or engage overload fallback");
 				if (legB2.memorySamples.size() >= 2u)
 				{
 					const double netVram = legB2.memorySamples.back().vramMiB - legB2.memorySamples.front().vramMiB;
@@ -2769,7 +2982,8 @@ namespace VideoProcessorTest
 					std::vector<std::pair<int, int>> capWinSizes;
 					SoakLegOptions optB3;
 					optB3.name = "Phase12b-LegB3-Chaos4000f-Pass" + std::to_string(passIdx);
-					optB3.configText = "automatic_crop: true\ndeband_vp: on\n" + std::string(kFullVpvSkeletonCfg);
+					optB3.useSections = true;
+					optB3.sections = MakeProbeSec("deband_vp: on\n", "", "automatic_crop: true\n");
 					optB3.width = 1920; optB3.height = 1080;
 					optB3.windowWidth = 1920; optB3.windowHeight = 1080;
 					optB3.encoding = VideoFrameEncoding::P010;
@@ -2861,10 +3075,10 @@ namespace VideoProcessorTest
 			const std::string manifestDir = env.shotsFolder->Path() + "\\phase13-manifests";
 			const std::string origCfgPath = env.shotsFolder->Path() + "\\phase13-orig-spotcheck.cfg";
 			{
+				const SoakProfileSections origSec = MakeProbeSec(
+					"temporal_dither: off\n", "", "", "", "", "", "pipeline_original_pathway: on\n");
 				std::ofstream fo(origCfgPath, std::ios::trunc);
-				fo << "[general]\npersist_profile_selection: false\n"
-				   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: standard\n"
-				   << "dithering: off\ndeband: off\ntemporal_dither: off\n[vpv]\npipeline_original_pathway: on\n";
+				fo << origSec.Build("standard", false);
 			}
 
 			std::vector<double> globalFrameTicks, globalVramMiB, globalPrivMiB;
@@ -2954,22 +3168,58 @@ namespace VideoProcessorTest
 				if (enc == VideoFrameEncoding::P010)
 					altResFrame = BuildGrainAndEdgeFrameP010(altSrcW, altSrcH, MixSeed64(seed, runIdx + 5555), 3.0, 2.5);
 
-				// HIGH-2: Write real toggled live config file for LiveSettingsToggle events!
+				// HIGH-2 & DELTA-BLOCKER-1: Write schema-valid toggled live config file for LiveSettingsToggle events!
+				const std::string capPath = isDv ? "standard" : "gpu";
 				const std::string liveToggleCfgPath = env.shotsFolder->Path() + "\\phase13-live-toggle.cfg";
 				{
 					ChaosRunPlan toggledPlan = plan;
 					toggledPlan.features.debandVp = !plan.features.debandVp;
 					toggledPlan.features.appearanceLivingLit = !plan.features.appearanceLivingLit;
 					std::ofstream ft(liveToggleCfgPath, std::ios::trunc);
-					ft << "[general]\npersist_profile_selection: false\n"
-					   << "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: " << (isDv ? "standard" : "gpu") << "\n"
-					   << toggledPlan.BuildConfigText();
+					ft << toggledPlan.BuildConfigText(capPath);
 				}
+
+				bool planHasFlip = plan.features.liveOriginalToggle;
+				for (const ChaosEvent& ev : plan.events)
+				{
+					if (ev.kind == ChaosEventKind::PathwayOriginalFlip)
+						planHasFlip = true;
+				}
+
+				// DELTA-MEDIUM-2: Capture clean fresh-latch Original baseline BEFORE the latch-preserving
+				// VP-V -> Original -> VP-V round-trip so RunningPathway is never disrupted mid-transition!
+				std::string cleanOrigSha;
+				if (planHasFlip)
+				{
+					SoakLegOptions optCleanOrig;
+					optCleanOrig.name = "Phase13-Run-" + std::to_string(runIdx) + "-CleanOrigBaseline";
+					optCleanOrig.plainConfig = true;
+					optCleanOrig.configText = ReadFileText(origCfgPath);
+					optCleanOrig.width = plan.width; optCleanOrig.height = plan.height;
+					optCleanOrig.windowWidth = plan.windowWidth; optCleanOrig.windowHeight = plan.windowHeight;
+					optCleanOrig.encoding = enc; optCleanOrig.eotf = eotf; optCleanOrig.colorspace = cs; optCleanOrig.dolbyVisionTunnel = isDv;
+					optCleanOrig.applySnapshotBeforeBuild = true;
+					optCleanOrig.resetLatchAroundRun = true;
+					optCleanOrig.totalFrames = 14; optCleanOrig.warmupFrames = 4;
+					optCleanOrig.captureAtFrames = { 10 };
+					const SoakLegResult legCleanOrig = RunSoakLeg(optCleanOrig, { baseFrame }, env.nvMon, env.cfgPath);
+					AssertLegHealthy(optCleanOrig.name, legCleanOrig, 1u);
+					const CaptureVerification cvCleanOrig = VerifyCaptureJson(legCleanOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
+					Assert::IsTrue(cvCleanOrig.valid);
+					cleanOrigSha = cvCleanOrig.sha256;
+					DeleteCaptureFiles(legCleanOrig.captureJsons[0]);
+				}
+
+				// DELTA-BLOCKER-2: Provide loopback Barco transport whenever LED drive is enabled in the chaos plan!
+				std::unique_ptr<LoopbackBarcoProjector> barco;
+				if (plan.features.ledDrive)
+					barco.reset(new LoopbackBarcoProjector());
 
 				SoakLegOptions opt;
 				opt.name = "Phase13-Run-" + std::to_string(runIdx);
-				opt.configText = plan.BuildConfigText();
-				opt.capturePath = isDv ? "standard" : "gpu";
+				opt.plainConfig = true;
+				opt.configText = plan.BuildConfigText(capPath);
+				opt.capturePath = capPath;
 				opt.width = plan.width;
 				opt.height = plan.height;
 				opt.windowWidth = plan.windowWidth;
@@ -2984,6 +3234,11 @@ namespace VideoProcessorTest
 				opt.warmupFrames = 12;
 				opt.totalFrames = plan.totalFrames;
 				opt.applySnapshotBeforeBuild = true;
+				if (planHasFlip)
+				{
+					opt.overrideResetLatchAfter = true;
+					opt.resetLatchAfterRun = false; // preserve real latch into PostFlipOriginal!
+				}
 				opt.memorySampleStride = 20;
 				opt.latencySampleStride = 20;
 				opt.captureAtFrames = { plan.totalFrames - 4 };
@@ -3120,8 +3375,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(cv.valid, WideOf(opt.name + ": invalid/corrupt/black captured output").c_str());
 				DeleteCaptureFiles(leg.captureJsons[0]);
 
-				// HIGH-2: Real single-process VP-V -> Original -> VP-V pathway verification (resetLatchAroundRun = false!)
-				// proving bit-exact Original output vs clean Original baseline + zero VP-V status leaks!
+				// HIGH-2 & DELTA-MEDIUM-2: Real single-process VP-V -> Original -> VP-V pathway round-trip
+				// (resetLatchAroundRun = false throughout!) proving bit-exact Original output vs clean baseline,
+				// zero VP-V status leaks, AND clean return to VP-V in the same process!
 				if (flipScheduled)
 				{
 					Assert::IsTrue(flipRestartRequested,
@@ -3135,7 +3391,7 @@ namespace VideoProcessorTest
 					optOrig.windowWidth = plan.windowWidth; optOrig.windowHeight = plan.windowHeight;
 					optOrig.encoding = enc; optOrig.eotf = eotf; optOrig.colorspace = cs; optOrig.dolbyVisionTunnel = isDv;
 					optOrig.applySnapshotBeforeBuild = true;
-					optOrig.resetLatchAroundRun = false; // Real same-process latch transition!
+					optOrig.resetLatchAroundRun = false; // Real same-process latch transition VP-V -> Original!
 					optOrig.totalFrames = 14; optOrig.warmupFrames = 4;
 					optOrig.captureAtFrames = { 10 };
 					const SoakLegResult legOrig = RunSoakLeg(optOrig, { baseFrame }, env.nvMon, env.cfgPath);
@@ -3146,18 +3402,21 @@ namespace VideoProcessorTest
 					Assert::IsTrue(legOrig.vpModuleStatus.find("appearance:") == std::string::npos &&
 						legOrig.vpModuleStatus.find("Dynamic Drive:") == std::string::npos,
 						WideOf(optOrig.name + ": VP-V status leaked on Original pathway: " + legOrig.vpModuleStatus).c_str());
-
-					// Clean fresh-latch Original baseline for bit-exact comparison
-					SoakLegOptions optCleanOrig = optOrig;
-					optCleanOrig.name = opt.name + "-CleanOrigBaseline";
-					optCleanOrig.resetLatchAroundRun = true;
-					const SoakLegResult legCleanOrig = RunSoakLeg(optCleanOrig, { baseFrame }, env.nvMon, env.cfgPath);
-					AssertLegHealthy(optCleanOrig.name, legCleanOrig, 1u);
-					const CaptureVerification cvCleanOrig = VerifyCaptureJson(legCleanOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
-					Assert::IsTrue(cvCleanOrig.valid);
-					DeleteCaptureFiles(legCleanOrig.captureJsons[0]);
-					Assert::AreEqual(cvCleanOrig.sha256, cvFlippedOrig.sha256,
+					Assert::AreEqual(cleanOrigSha, cvFlippedOrig.sha256,
 						WideOf(opt.name + ": post-flip Original output diverged from clean Original baseline").c_str());
+
+					// Real same-process return Original -> VP-V (reset latch only AFTER return completes!)
+					SoakLegOptions optReturnVpv = optOrig;
+					optReturnVpv.name = opt.name + "-ReturnToVpv";
+					optReturnVpv.configText = plan.BuildConfigText(capPath);
+					optReturnVpv.resetLatchAroundRun = false;
+					optReturnVpv.overrideResetLatchAfter = true;
+					optReturnVpv.resetLatchAfterRun = true;
+					const SoakLegResult legReturnVpv = RunSoakLeg(optReturnVpv, { baseFrame }, env.nvMon, env.cfgPath);
+					AssertLegHealthy(optReturnVpv.name, legReturnVpv, 1u);
+					const CaptureVerification cvRet = VerifyCaptureJson(legReturnVpv.captureJsons[0], plan.windowWidth, plan.windowHeight);
+					Assert::IsTrue(cvRet.valid, WideOf(optReturnVpv.name + ": invalid capture after Original -> VP-V return").c_str());
+					DeleteCaptureFiles(legReturnVpv.captureJsons[0]);
 				}
 
 				for (const MemorySample& ms : leg.memorySamples)

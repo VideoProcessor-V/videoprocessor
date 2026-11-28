@@ -36,7 +36,9 @@
 #include <HDRData.h>
 #include <IRenderer.h>
 #include <ITimingClock.h>
+#include <MainConfigSchema.h>
 #include <P210FrameLayout.h>
+#include <RendererProfileConfig.h>
 #include <SubtitleRepositionMode.h>
 #include <UnifiedProfileRuntime.h>
 #include <VideoFrame.h>
@@ -90,10 +92,18 @@ namespace SoakCommon
 		return lines;
 	}
 
+	inline std::vector<std::chrono::steady_clock::time_point>& LogTimes()
+	{
+		static std::vector<std::chrono::steady_clock::time_point> times;
+		return times;
+	}
+
 	inline void __cdecl CaptureLogSink(const char* message)
 	{
+		const auto now = std::chrono::steady_clock::now();
 		std::lock_guard<std::mutex> guard(LogMutex());
 		LogLines().emplace_back(message ? message : "");
+		LogTimes().push_back(now);
 	}
 
 	inline size_t CurrentLogCount()
@@ -983,9 +993,33 @@ namespace SoakCommon
 		}
 	}
 
+	// DELTA-BLOCKER-1: Hard pre-flight Target-Model unified schema & MainConfigSchema check.
+	// Guarantees zero silently ignored profiles or schema warnings across Phases 7-13.
+	inline void ValidateSoakConfigOrAssert(const std::string& cfgFilePath, const std::string& context)
+	{
+		ConfigFile cfg;
+		Assert::IsTrue(cfg.Load(cfgFilePath),
+			WideOf(context + ": ConfigFile::Load failed on " + cfgFilePath).c_str());
+		std::string err;
+		Assert::IsTrue(RendererProfileConfig::ValidateOwnedSections(cfg, err),
+			WideOf(context + ": ValidateOwnedSections failed: " + err).c_str());
+		Assert::IsTrue(MainConfigSchema::Validate(cfg, err),
+			WideOf(context + ": MainConfigSchema::Validate failed: " + err).c_str());
+		RendererProfileConfig::Model model;
+		Assert::IsTrue(RendererProfileConfig::Read(cfg, model, err),
+			WideOf(context + ": RendererProfileConfig::Read failed: " + err).c_str());
+		Assert::IsTrue(model.warnings.empty(),
+			WideOf(context + ": RendererProfileConfig::Read emitted warning: " +
+				(model.warnings.empty() ? std::string() : model.warnings.front())).c_str());
+		UnifiedProfileRuntime::Runtime rt;
+		Assert::IsTrue(rt.Initialize(cfg, {}, err),
+			WideOf(context + ": UnifiedProfileRuntime::Initialize failed: " + err).c_str());
+	}
+
 	inline void ApplyConfigLiveOrAssert(IVideoRenderer& renderer, const std::string& cfgFilePath,
 		bool& outRestart, bool& outLive, const std::string& context)
 	{
+		ValidateSoakConfigOrAssert(cfgFilePath, context);
 		ConfigFile nextCfg;
 		Assert::IsTrue(nextCfg.Load(cfgFilePath),
 			WideOf(context + ": ConfigFile::Load failed on " + cfgFilePath).c_str());
@@ -1002,6 +1036,255 @@ namespace SoakCommon
 			WideOf(context + ": ApplyApplicationState returned false (" +
 				std::string(CStringA(active).GetString()) + ")").c_str());
 	}
+
+	// -------------------------------------------------------------------------
+	// DELTA-BLOCKER-2 & DELTA-BLOCKER-3: In-Process Named-Pipe Barco ASCII Loopback
+	// Drives real BarcoAsciiDriver -> LedDriveModule -> LED compensation.glsl across
+	// the DLL boundary with driving == true && applyGain == true, and timestamps every
+	// wire :LPW1<nnn>\r and :CNTR<nnn>\r command independently of GPU shader gain.
+	// -------------------------------------------------------------------------
+	class LoopbackBarcoProjector
+	{
+	public:
+		struct RecordedCommand
+		{
+			std::chrono::steady_clock::time_point sentAt;
+			int value = 0;
+		};
+
+		LoopbackBarcoProjector()
+		{
+			static std::atomic<uint64_t> s_pipeSeq{ 0 };
+			m_pipeName = "\\\\.\\pipe\\vp-test-barco-" + std::to_string(GetCurrentProcessId()) +
+				"-" + std::to_string(++s_pipeSeq);
+			m_stopEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+			m_pipe = CreateNamedPipeA(
+				m_pipeName.c_str(),
+				PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+				1, 4096, 4096, 50, nullptr);
+			Assert::IsTrue(m_pipe != INVALID_HANDLE_VALUE && m_stopEvent != nullptr,
+				WideOf("LoopbackBarcoProjector: failed to create named pipe " + m_pipeName).c_str());
+			m_envGuard.reset(new ScopedEnvVar("VP_TEST_LED_LOOPBACK_PIPE", m_pipeName));
+			m_thread = std::thread(&LoopbackBarcoProjector::Run, this);
+		}
+
+		~LoopbackBarcoProjector()
+		{
+			Stop();
+		}
+
+		LoopbackBarcoProjector(const LoopbackBarcoProjector&) = delete;
+		LoopbackBarcoProjector& operator=(const LoopbackBarcoProjector&) = delete;
+
+		void Stop()
+		{
+			if (m_stopped.exchange(true))
+				return;
+			m_envGuard.reset();
+			if (m_stopEvent)
+				SetEvent(m_stopEvent);
+			if (m_pipe != INVALID_HANDLE_VALUE)
+				CancelIoEx(m_pipe, nullptr);
+			if (m_thread.joinable())
+				m_thread.join();
+			if (m_pipe != INVALID_HANDLE_VALUE)
+			{
+				CloseHandle(m_pipe);
+				m_pipe = INVALID_HANDLE_VALUE;
+			}
+			if (m_stopEvent)
+			{
+				CloseHandle(m_stopEvent);
+				m_stopEvent = nullptr;
+			}
+		}
+
+		void ClearRecordedCommands()
+		{
+			std::lock_guard<std::mutex> guard(m_mutex);
+			m_lpwCommands.clear();
+			m_cntrCommands.clear();
+		}
+
+		std::vector<SoakInvariants::WireLpwEvent> WireLpwEventsSince(
+			std::chrono::steady_clock::time_point origin) const
+		{
+			std::lock_guard<std::mutex> guard(m_mutex);
+			std::vector<SoakInvariants::WireLpwEvent> out;
+			out.reserve(m_lpwCommands.size());
+			for (const RecordedCommand& c : m_lpwCommands)
+			{
+				SoakInvariants::WireLpwEvent ev;
+				ev.timeMs = std::chrono::duration<double, std::milli>(c.sentAt - origin).count();
+				ev.level = c.value;
+				out.push_back(ev);
+			}
+			return out;
+		}
+
+		size_t LpwCommandCount() const
+		{
+			std::lock_guard<std::mutex> guard(m_mutex);
+			return m_lpwCommands.size();
+		}
+
+		size_t CntrCommandCount() const
+		{
+			std::lock_guard<std::mutex> guard(m_mutex);
+			return m_cntrCommands.size();
+		}
+
+	private:
+		static std::string FormatReply(const char* mnemonic, int value)
+		{
+			char buf[40] = {};
+			std::snprintf(buf, sizeof(buf), "%%001 %s %06d\r", mnemonic, value);
+			return std::string(buf);
+		}
+
+		bool WaitOverlapped(OVERLAPPED& ov, DWORD& bytesTransferred)
+		{
+			HANDLE waits[2] = { ov.hEvent, m_stopEvent };
+			const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+			if (w != WAIT_OBJECT_0)
+			{
+				CancelIoEx(m_pipe, &ov);
+				return false;
+			}
+			return GetOverlappedResult(m_pipe, &ov, &bytesTransferred, FALSE) != FALSE;
+		}
+
+		void WriteReply(const std::string& reply, HANDLE ioEvent)
+		{
+			if (reply.empty())
+				return;
+			ResetEvent(ioEvent);
+			OVERLAPPED ov{};
+			ov.hEvent = ioEvent;
+			DWORD written = 0;
+			if (!WriteFile(m_pipe, reply.data(), static_cast<DWORD>(reply.size()), &written, &ov))
+			{
+				if (GetLastError() == ERROR_IO_PENDING)
+					WaitOverlapped(ov, written);
+			}
+		}
+
+		void HandleLine(const std::string& body, HANDLE writeEvent)
+		{
+			const auto now = std::chrono::steady_clock::now();
+			std::string reply;
+			if (body == ":ECHO1")
+				reply = FormatReply("ECHO", 1);
+			else if (body == ":LPW1?")
+				reply = FormatReply("LPW1", m_light);
+			else if (body == ":LPW1 ?N")
+				reply = FormatReply("LPW1", 60);
+			else if (body == ":LPW1 ?M")
+				reply = FormatReply("LPW1", 255);
+			else if (body == ":CNTR?")
+				reply = FormatReply("CNTR", m_contrast);
+			else if (body.rfind(":LPW1", 0) == 0 && body.size() > 5 &&
+				std::isdigit(static_cast<unsigned char>(body[5])))
+			{
+				m_light = std::atoi(body.c_str() + 5);
+				{
+					std::lock_guard<std::mutex> guard(m_mutex);
+					m_lpwCommands.push_back({ now, m_light });
+				}
+				reply = FormatReply("LPW1", m_light);
+			}
+			else if (body.rfind(":CNTR", 0) == 0 && body.size() > 5 &&
+				std::isdigit(static_cast<unsigned char>(body[5])))
+			{
+				m_contrast = std::atoi(body.c_str() + 5);
+				{
+					std::lock_guard<std::mutex> guard(m_mutex);
+					m_cntrCommands.push_back({ now, m_contrast });
+				}
+				reply = FormatReply("CNTR", m_contrast);
+			}
+			else if (body.size() > 5 && body[0] == ':' && body.find('?') == std::string::npos &&
+				std::isdigit(static_cast<unsigned char>(body[5])))
+			{
+				const std::string mnem = body.substr(1, 4);
+				reply = FormatReply(mnem.c_str(), std::atoi(body.c_str() + 5));
+			}
+			WriteReply(reply, writeEvent);
+		}
+
+		void Run()
+		{
+			HANDLE ioEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+			HANDLE writeEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+			while (WaitForSingleObject(m_stopEvent, 0) != WAIT_OBJECT_0)
+			{
+				ResetEvent(ioEvent);
+				OVERLAPPED ovConnect{};
+				ovConnect.hEvent = ioEvent;
+				bool connected = ConnectNamedPipe(m_pipe, &ovConnect) != FALSE;
+				if (!connected)
+				{
+					const DWORD err = GetLastError();
+					if (err == ERROR_PIPE_CONNECTED)
+						connected = true;
+					else if (err == ERROR_IO_PENDING)
+					{
+						DWORD dummy = 0;
+						connected = WaitOverlapped(ovConnect, dummy);
+					}
+				}
+				if (!connected)
+					break;
+
+				std::string pending;
+				char buf[256];
+				while (WaitForSingleObject(m_stopEvent, 0) != WAIT_OBJECT_0)
+				{
+					ResetEvent(ioEvent);
+					OVERLAPPED ovRead{};
+					ovRead.hEvent = ioEvent;
+					DWORD got = 0;
+					BOOL ok = ReadFile(m_pipe, buf, sizeof(buf), &got, &ovRead);
+					if (!ok)
+					{
+						if (GetLastError() == ERROR_IO_PENDING)
+							ok = WaitOverlapped(ovRead, got) ? TRUE : FALSE;
+					}
+					if (!ok || got == 0)
+						break;
+					pending.append(buf, got);
+					for (;;)
+					{
+						const size_t cr = pending.find('\r');
+						if (cr == std::string::npos)
+							break;
+						std::string line;
+						for (size_t i = 0; i < cr; ++i)
+							if (pending[i] != '\n') line.push_back(pending[i]);
+						pending.erase(0, cr + 1);
+						if (!line.empty())
+							HandleLine(line, writeEvent);
+					}
+				}
+				DisconnectNamedPipe(m_pipe);
+			}
+			if (ioEvent) CloseHandle(ioEvent);
+			if (writeEvent) CloseHandle(writeEvent);
+		}
+
+		std::string m_pipeName;
+		HANDLE m_pipe = INVALID_HANDLE_VALUE;
+		HANDLE m_stopEvent = nullptr;
+		std::unique_ptr<ScopedEnvVar> m_envGuard;
+		std::atomic_bool m_stopped{ false };
+		std::thread m_thread;
+		int m_light = 255;
+		int m_contrast = 50;
+		mutable std::mutex m_mutex;
+		std::vector<RecordedCommand> m_lpwCommands;
+		std::vector<RecordedCommand> m_cntrCommands;
+	};
 
 	// -------------------------------------------------------------------------
 	// MUST-8: Hermetic Custom DLL + Shader Dir + Cache Isolation Scope
@@ -1114,6 +1397,7 @@ namespace SoakCommon
 			{
 				std::lock_guard<std::mutex> guard(LogMutex());
 				LogLines().clear();
+				LogTimes().clear();
 			}
 			customScope.reset(new HermeticCustomDllScope(customDllPath));
 			const std::string folder = BinaryFolder();
@@ -1175,6 +1459,7 @@ namespace SoakCommon
 		int computeOnceGpuUnattributed = 0;    // "Compute-once gpu UNATTRIBUTED"
 		int ditherNeedFallbackTransitions = 0; // "Fallbacks engaged: dither_need"
 		int compatibleLiveUpdates = 0;         // "compatible live update queued" (HIGH-1)
+		int configIgnoredOrWarned = 0;         // DELTA-BLOCKER-1 hard schema/warning watchdog
 	};
 
 	struct SoakLegResult
@@ -1184,9 +1469,11 @@ namespace SoakCommon
 		int framesSent = 0;
 		int restarts = 0;
 		double stopAndDestroyMs = 0.0;
+		std::chrono::steady_clock::time_point legOriginTime;
 		std::string adapterName;
 		std::vector<std::string> log;
 		std::vector<std::string> captureJsons;
+		std::vector<double> captureRenderTimesMs; // exact render timestamp per capture relative to legOriginTime
 		std::vector<double> gpuMs;
 		std::vector<double> cpuRenderMs;
 		std::vector<MemorySample> memorySamples;
@@ -1207,6 +1494,7 @@ namespace SoakCommon
 		uint64_t finalGpuSourceSeq = 0;
 		uint64_t droppedFrames = 0;
 		ExactLogTokenCounts exactTokens;
+		std::string configWarningDetail;
 		std::string errorDetail;
 	};
 
@@ -1279,7 +1567,9 @@ namespace SoakCommon
 		return false;
 	}
 
-	inline void ParseLogDiagnostics(const std::vector<std::string>& log, size_t warmupLogMark, SoakLegResult& out)
+	inline void ParseLogDiagnostics(const std::vector<std::string>& log,
+		const std::vector<std::chrono::steady_clock::time_point>& logTimes,
+		size_t warmupLogMark, SoakLegResult& out)
 	{
 		out.adapterName = ParseAdapterNameFromLog(log);
 		for (size_t i = 0; i < log.size(); ++i)
@@ -1312,6 +1602,18 @@ namespace SoakCommon
 			if (line.find("compatible live update queued") != std::string::npos)
 				++out.exactTokens.compatibleLiveUpdates;
 
+			// DELTA-BLOCKER-1 hard watchdog: never allow silently ignored or rejected unified profiles!
+			if (line.find("unified renderer configuration ignored") != std::string::npos ||
+				line.find("unified renderer profile selection failed") != std::string::npos ||
+				line.find("configuration warning") != std::string::npos ||
+				line.find("configuration rejected") != std::string::npos ||
+				line.find("Dynamic Drive: WARNING") != std::string::npos)
+			{
+				++out.exactTokens.configIgnoredOrWarned;
+				if (out.configWarningDetail.empty())
+					out.configWarningDetail = line;
+			}
+
 			at = line.find("Compute-once summary ");
 			if (at != std::string::npos)
 			{
@@ -1331,6 +1633,16 @@ namespace SoakCommon
 				{
 					const size_t end = line.find(" raw_bytes=", m);
 					out.captureJsons.push_back(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
+					double renderMs = 0.0;
+					if (i < logTimes.size())
+					{
+						double elapsedMs = 0.0;
+						const size_t el = line.find("elapsed_ms=", m);
+						if (el != std::string::npos)
+							elapsedMs = std::strtod(line.c_str() + el + 11, nullptr);
+						renderMs = std::chrono::duration<double, std::milli>(logTimes[i] - out.legOriginTime).count() - elapsedMs;
+					}
+					out.captureRenderTimesMs.push_back(renderMs);
 				}
 			}
 
@@ -1387,6 +1699,9 @@ namespace SoakCommon
 	{
 		std::string name;
 		std::string configText;
+		SoakInvariants::SoakProfileSections sections;
+		bool useSections = false;
+		bool includeDefaultSkeleton = true;
 		std::string capturePath = "gpu";
 		int width = 1920;
 		int height = 1080;
@@ -1407,6 +1722,8 @@ namespace SoakCommon
 		bool applySnapshotBeforeBuild = false;
 		bool plainConfig = false;
 		bool resetLatchAroundRun = true;
+		bool overrideResetLatchAfter = false;
+		bool resetLatchAfterRun = true;
 		bool allowOccludedOffscreen = false;
 		std::string customDllPath;
 		HWND reuseHwnd = nullptr;
@@ -1431,13 +1748,27 @@ namespace SoakCommon
 		SoakLegResult res;
 		{
 			std::ofstream cfg(configPath, std::ios::trunc);
-			if (opt.plainConfig)
-				cfg << "[general]\npersist_profile_selection: false\n" << opt.configText;
+			if (opt.useSections)
+			{
+				cfg << opt.sections.Build(opt.capturePath, opt.includeDefaultSkeleton);
+			}
+			else if (opt.plainConfig)
+			{
+				if (opt.configText.find("[general]") == std::string::npos)
+					cfg << "[general]\npersist_profile_selection: false\n";
+				cfg << opt.configText;
+			}
 			else
+			{
 				cfg << "[general]\npersist_profile_selection: false\n"
 					<< "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: " << opt.capturePath << "\n"
 					<< opt.configText;
+			}
 		}
+
+		// DELTA-BLOCKER-1: Hard pre-flight schema validation before opening the renderer!
+		ValidateSoakConfigOrAssert(configPath, opt.name);
+		res.legOriginTime = std::chrono::steady_clock::now();
 
 		SoakRendererHandle handle;
 		if (!handle.Open(configPath, opt.windowWidth, opt.windowHeight, opt.queueCapacity, opt.customDllPath, opt.reuseHwnd, opt.keepHwndOnClose))
@@ -1759,14 +2090,17 @@ namespace SoakCommon
 		res.stopAndDestroyMs = std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - closeStart).count();
 
-		if (opt.resetLatchAroundRun)
+		const bool doResetAfter = opt.overrideResetLatchAfter ? opt.resetLatchAfterRun : opt.resetLatchAroundRun;
+		if (doResetAfter)
 			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
 
+		std::vector<std::chrono::steady_clock::time_point> logTimes;
 		{
 			std::lock_guard<std::mutex> guard(LogMutex());
 			res.log = LogLines();
+			logTimes = LogTimes();
 		}
-		ParseLogDiagnostics(res.log, warmupLogMark, res);
+		ParseLogDiagnostics(res.log, logTimes, warmupLogMark, res);
 		return res;
 	}
 
