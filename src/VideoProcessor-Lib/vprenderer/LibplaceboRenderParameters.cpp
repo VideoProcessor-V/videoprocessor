@@ -1,7 +1,5 @@
 #include "LibplaceboRenderParameters.h"
 
-#include <VP-V/modules/colour/appearance/SdrAmbientLift.h>
-
 #include <Windows.h>
 
 #include <cmath>
@@ -148,18 +146,6 @@ namespace LibplaceboRenderParameters
 			target.hdr.min_luma = ResolveTargetBlack(blackNits);
 			target.hdr.max_luma = targetNits;
 		}
-	}
-
-	bool SdrAmbientLift(double ownerBlackNits, double effectiveBlackNits, double whiteNits,
-		enum pl_color_transfer sourceTransfer, float& contrast, float& brightness)
-	{
-		return SdrAmbientLiftModule::SdrAmbientLift(ownerBlackNits, effectiveBlackNits, whiteNits,
-			sourceTransfer, contrast, brightness);
-	}
-
-	void ApplySdrAmbientLift(float contrast, float brightness, pl_color_adjustment& adjustment)
-	{
-		SdrAmbientLiftModule::ApplySdrAmbientLift(contrast, brightness, adjustment);
 	}
 
 	pl_color_space MakeSwapchainColorHint(const pl_color_space& output)

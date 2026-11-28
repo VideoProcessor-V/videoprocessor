@@ -13,6 +13,14 @@
 #include <sstream>
 #include <windows.h>
 
+void FlushAtomicTempFile(const std::string& path);
+void ReleaseStaleProfileSessionOverrides(bool resolved, bool persistSelection,
+	const std::map<std::string, std::string>& automatic, std::map<std::string, std::string>& lastAutomaticByGroup,
+	RendererProfileConfig::Selections& manual, std::set<std::string>& sessionOverrides);
+std::string LookupNormalizedProfileSetting(const RendererProfileConfig::Model& model,
+	const RendererProfileConfig::Selections& effective, const char* key, const std::string& fallback);
+double ParseSourceCadenceHz(const DisplayRuleExpression::ValueLookup& values);
+
 
 namespace
 {
@@ -677,37 +685,11 @@ namespace UnifiedProfileRuntime
 			result.snapshot = current;
 			return true;
 		}
-		// Delta 6: a change in what the rules select for a group (a new
-		// source, a profile change) releases that group's live key override;
-		// the same rules result (the same source re-detected) keeps it. With
-		// persistence on, live overrides stay (the earlier behaviour).
 		bool resolved = false;
 		const std::map<std::string, std::string> automatic = AutomaticByGroup(sourceValues, resolved);
 		RendererProfileConfig::Selections manual = current->manualSelections;
 		std::set<std::string> sessionOverrides = m_sessionOverrideGroups;
-		if (resolved && !m_model.persistSelection && !m_lastAutomaticByGroup.empty())
-		{
-			size_t released = 0;
-			for (auto group = sessionOverrides.begin(); group != sessionOverrides.end();)
-			{
-				const auto now = automatic.find(*group);
-				const auto before = m_lastAutomaticByGroup.find(*group);
-				const std::string nowText = now == automatic.end() ? std::string() : now->second;
-				const std::string beforeText = before == m_lastAutomaticByGroup.end() ? std::string() : before->second;
-				if (nowText != beforeText)
-				{
-					manual.erase(*group);
-					group = sessionOverrides.erase(group);
-					++released;
-				}
-				else
-					++group;
-			}
-			if (released)
-				DebugLog::Log("unified profile: rules changed for the source; %zu key override(s) released", released);
-		}
-		if (resolved)
-			m_lastAutomaticByGroup = automatic;
+		ReleaseStaleProfileSessionOverrides(resolved, m_model.persistSelection, automatic, m_lastAutomaticByGroup, manual, sessionOverrides);
 		std::shared_ptr<const Snapshot> candidate;
 		if (!BuildSnapshot(manual,
 			sessionOverrides, sourceValues,
@@ -795,37 +777,6 @@ namespace UnifiedProfileRuntime
 	std::shared_ptr<const Snapshot> Runtime::GetSnapshot() const
 	{
 		return std::atomic_load(&m_snapshot);
-	}
-
-	std::vector<std::string> Runtime::SessionOverrideGroups() const
-	{
-		std::lock_guard<std::mutex> guard(m_mutex);
-		return std::vector<std::string>(m_sessionOverrideGroups.begin(), m_sessionOverrideGroups.end());
-	}
-
-	// What the rules alone select for these source values, per group
-	// (profiles, configured defaults marked).
-	std::map<std::string, std::string> Runtime::AutomaticByGroup(
-		const DisplayRuleExpression::ValueLookup& sourceValues, bool& resolved) const
-	{
-		const DisplayRuleExpression::ValueLookup values = sourceValues ?
-			sourceValues :
-			[](const std::string&, std::string&) { return false; };
-		std::vector<RendererProfileConfig::AutomaticSelection> automatic;
-		std::string ignored;
-		std::map<std::string, std::string> byGroup;
-		resolved = RendererProfileConfig::SelectAutomatic(m_model, values, automatic, ignored);
-		if (!resolved)
-			return byGroup;
-		for (const RendererProfileConfig::AutomaticSelection& selection : automatic)
-		{
-			std::string text;
-			for (const std::string& profile : selection.profiles)
-				text += profile + ",";
-			text += selection.configuredDefault ? "d" : "r";
-			byGroup[selection.group] = text;
-		}
-		return byGroup;
 	}
 
 
@@ -1065,21 +1016,10 @@ namespace UnifiedProfileRuntime
 				output << "profile." << group.name << ": " <<
 					RendererProfileConfig::FormatSelection(selection->second) << "\n";
 		}
-		// audit 2026-10-16: flush the stream and the file to disk before the
-		// atomic rename, so a power loss cannot commit an empty state file.
 		output.flush();
 		output.close();
 		if (output)
-		{
-			const HANDLE flushHandle = CreateFileA(temporaryPath.c_str(),
-				GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-				FILE_ATTRIBUTE_NORMAL, nullptr);
-			if (flushHandle != INVALID_HANDLE_VALUE)
-			{
-				FlushFileBuffers(flushHandle);
-				CloseHandle(flushHandle);
-			}
-		}
+			FlushAtomicTempFile(temporaryPath);
 		if (!output)
 		{
 			DeleteFileA(temporaryPath.c_str());
@@ -1200,29 +1140,13 @@ namespace UnifiedProfileRuntime
 				m_model, selectedLldv->second.front(), lldv, error))
 			return false;
 
-		// The optical-flow look-ahead (owner 2026-10-16): on or off; on needs 4 frames ahead.
 		size_t lookAheadQueueFrames = 0;
 		bool generalRateFixes = true;
 		{
 			auto setting = [&](const char* key, const std::string& fallback) {
-				std::string value = fallback;
-				for (const char* group : { "display", "input" })   // the input profile's value wins
-				{
-					const auto selected = effective.find(group);
-					if (selected == effective.end() || selected->second.empty()) continue;
-					const auto profile = m_model.profiles.find(std::string(group) + "." + selected->second.front());
-					if (profile == m_model.profiles.end()) continue;
-					const auto found = profile->second.settings.find(key);
-					if (found != profile->second.settings.end()) value = found->second;
-				}
-				return ConfigFile::NormalizeName(value);
+				return LookupNormalizedProfileSetting(m_model, effective, key, fallback);
 			};
-			double sourceHz = 0.0;
-			{
-				std::string cadence;
-				if (values("cadence", cadence) && !cadence.empty())
-					DisplayRuleExpression::ParseNumber(cadence, sourceHz);
-			}
+			const double sourceHz = ParseSourceCadenceHz(values);
 			// VPV-HOOK
 			const bool originalPathway = Vpv::ProfileQueueAdvice::BillQueueOnOriginal(m_configuration.get(), queue);   // P14, GEM-032/034: the VP-V queue rules live in control\config
 			const Vpv::ProfileQueueAdvice::Advice advice = Vpv::ProfileQueueAdvice::Compute(setting, sourceHz, originalPathway);

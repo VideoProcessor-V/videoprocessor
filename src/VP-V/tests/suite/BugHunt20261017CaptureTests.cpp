@@ -3,6 +3,8 @@
 
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
 #include <DebugLogRetention.h>
+#include <VP-V/modules/control/diagnostics/LogRollover.h>
+#include <VP-V/modules/input/signal/CaptureColorimetry.h>
 #include <DisplayTopologySession.h>
 #include <RendererResetPolicy.h>
 #include <VideoState.h>
@@ -234,7 +236,7 @@ namespace VideoProcessorTest
 			for (int part = 1; part <= 5; ++part)
 			{
 				WriteText(active, "part " + std::to_string(part));
-				Assert::IsTrue(DebugLogRetention::RollOver(active, 3, diagnostics));
+				Assert::IsTrue(Vpv::Diagnostics::RollOverLog(active, 3, diagnostics));
 				Assert::IsFalse(Exists(active));
 			}
 			// Newest first: .r1 = part 5, .r2 = part 4, .r3 = part 3.
@@ -246,7 +248,7 @@ namespace VideoProcessorTest
 			// mistaken for archives by startup retention.
 			Assert::AreEqual(std::string("previous session"), ReadText(sessionArchive));
 			Assert::IsFalse(DebugLogRetention::IsArchiveFileName("vp.log", "vp.log.r1"));
-			Assert::IsTrue(DebugLogRetention::ROLLOVER_BYTES >= 100ULL * 1024 * 1024);
+			Assert::IsTrue(Vpv::Diagnostics::kLogRolloverBytes >= 100ULL * 1024 * 1024);
 
 			for (const char* name : { ".r1", ".r2", ".r3", ".1" })
 				DeleteFileA((active + name).c_str());

@@ -33,7 +33,7 @@ void LibplaceboVideoRenderer::Impl::UpdatePipelineSlots(const RendererSettings& 
 	if (!settings.frameAnalysisStore || settings.pipelineOriginalPathway) ReleaseFallback(FrameAnalysis::kFallbackId); if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband)) ReleaseFallback("product.debander"); if (settings.pipelineOriginalPathway || settings.upscaleRoute == "off" || !pipelineSlots.Runs(PipelineSlots::Id::ScalingRoute4k)) entrance.ResetRoute4k();
 	if (settings.pipelineOriginalPathway)
 	{
-		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { LogVpTimeline(what); });
+		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { VpvImpl::LogVpTimeline(*this, what); });
 		motionAheadFailures = FallbackCatalog::MotionAheadWorker();
 		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage", "calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.detail_pulse", "product.texture_restore", "queue analysis floor" }) ReleaseFallback(id);
 		vpPhasePlanesValid = false;
@@ -101,6 +101,7 @@ void LibplaceboVideoRenderer::Impl::ReportRenderErrors()
         if (calibration.engaged) EngageFallback(calibration.id.c_str(), calibration.reason);
         SyncFallback(calibrationHost.SlopeFallbackDecision());
     }
+    PassTimers::Inbox::Motion().DrainInto(passTimerHook.acc);
 }
 
 static void TraceFrameHookList(const void* renderer, const pl_render_params& frameParams,
@@ -362,7 +363,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         adaptiveHost.motion = [&]() {
             AdaptiveDownscaleStage::MotionSource m;
             const VpMotion::P3FieldSet live = h.vectorEstimate.LiveFor(sourceSequence, h.activeSettings.motionHistoryFixes);   // P5c: R1   // VPV-HOOK
-            m.live = live.valid && !h.VpPhaseDrawn(renderImage);   // VPV-HOOK
+            m.live = live.valid && !VpvImpl::VpPhaseDrawn(h, renderImage);   // VPV-HOOK
             if (m.live) { m.field = live.field; m.frameTrust = live.frameTrust; m.grainError = live.grainError; m.minTrustedShare = h.vectorEstimate.MinTrustedShare(); }   // VPV-HOOK
             return m;
         };
@@ -435,7 +436,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         // position, so they hold at any re-base size (the vectors are the
         // native frame's; a factor change does not touch them).
         // (A picture between frames is not A: A's mask would sit t * v off.)
-        bool install = h.activeSettings.occlusionMask && maskSlot >= 0 && h.dejudder && !cadenceRepeat && !h.VpPhaseDrawn(renderImage) &&
+        bool install = h.activeSettings.occlusionMask && maskSlot >= 0 && h.dejudder && !cadenceRepeat && !VpvImpl::VpPhaseDrawn(h, renderImage) &&
             h.vectorEstimate.OcclusionOnVp(h.pipelineSlots.OriginalPathway(), maskSlot);   // VPV-HOOK (VPV-GATED)
         bool grainInstall = grainMap != nullptr;
         // 6c-2: with NLS the mask follows the NLS shader's own map. Only
@@ -599,7 +600,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     // (saturation): libplacebo's colour decode, before anything else sees the picture.
     if (h.vpv.led.sdrLift.ambientSdrLift)
     {
-        LibplaceboRenderParameters::ApplySdrAmbientLift(h.vpv.led.sdrLift.ambientSdrContrast, h.vpv.led.sdrLift.ambientSdrBrightness, h.frameColorAdjustment);
+        Vpv::LedSdrLift::ApplyAmbientSdrLift(h.vpv.led.sdrLift.ambientSdrContrast, h.vpv.led.sdrLift.ambientSdrBrightness, h.frameColorAdjustment);
         frameParams.color_adjustment = &h.frameColorAdjustment;
     }
     // Hunt 2 picture sweep: deband_vp_exclusive yields libplacebo's automatic deband to VP's

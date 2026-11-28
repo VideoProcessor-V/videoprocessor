@@ -11,6 +11,9 @@
 #include "VideoState.h"
 #include <P210FrameLayout.h>
 
+uint32_t TwoPlane420RowBytesPolicy(VideoFrameEncoding encoding, unsigned int width, unsigned int height);
+uint32_t TwoPlane420FrameBytesPolicy(VideoFrameEncoding encoding, unsigned int width, unsigned int height, uint32_t rowBytes);
+
 
 VideoState::VideoState(const VideoState& other):
 	m_refCount(0)   // Bug hunt 2026-10-17: a copy is a new object with its own count
@@ -95,14 +98,7 @@ uint32_t VideoState::BytesPerRow() const
 		return static_cast<uint32_t>(layout.rowBytes);
 	}
 	case VideoFrameEncoding::P010:
-	{
-		// Bill's layout for even geometry (same row bytes as the VP-V two-plane
-		// formula); odd file-source widths keep the rounded-even row below.
-		P210FrameLayout layout;
-		if (displayMode && GetP010FrameLayout(displayMode->FrameWidth(), displayMode->FrameHeight(), layout))
-			return static_cast<uint32_t>(layout.rowBytes);
-		return ((displayMode->FrameWidth() + 1) & ~1u) * 2;
-	}
+		return TwoPlane420RowBytesPolicy(videoFrameEncoding, displayMode->FrameWidth(), displayMode->FrameHeight());
 
 	case VideoFrameEncoding::ARGB_8BIT:
 	case VideoFrameEncoding::BGRA_8BIT:
@@ -117,13 +113,9 @@ uint32_t VideoState::BytesPerRow() const
 	case VideoFrameEncoding::R12L:
 		return ((displayMode->FrameWidth() * 36) / 8);
 
-	// ABI 37: luma-plane row of the two-plane 4:2:0 encodings; the CbCr plane
-	// uses the same stride (width / 2 interleaved pairs, width rounded up even).
 	case VideoFrameEncoding::NV12:
-		return ((displayMode->FrameWidth() + 1) & ~1u);
-
 	case VideoFrameEncoding::P016:
-		return ((displayMode->FrameWidth() + 1) & ~1u) * 2;
+		return TwoPlane420RowBytesPolicy(videoFrameEncoding, displayMode->FrameWidth(), displayMode->FrameHeight());
 	}
 
 	throw std::runtime_error("Don't know how to calculate row bytes for given format");
@@ -139,17 +131,7 @@ uint32_t VideoState::BytesPerFrame() const
 			throw std::runtime_error("Invalid native P210 frame geometry");
 		return static_cast<uint32_t>(layout.frameBytes);
 	}
-	if (videoFrameEncoding == VideoFrameEncoding::P010)
-	{
-		// Bill's strict even-geometry layout when it applies; file sources with
-		// odd sizes keep VP-V's rounded two-plane size (identical for even sizes).
-		P210FrameLayout layout;
-		if (displayMode && GetP010FrameLayout(displayMode->FrameWidth(), displayMode->FrameHeight(), layout))
-			return static_cast<uint32_t>(layout.frameBytes);
-	}
-	// VP-V: two-plane 4:2:0 (NV12/P010/P016): luma rows plus ceil(height / 2) CbCr rows.
 	if (VideoFrameEncodingIsTwoPlane420(videoFrameEncoding))
-		return BytesPerRow() * (displayMode->FrameHeight() +
-			(displayMode->FrameHeight() + 1) / 2);
+		return TwoPlane420FrameBytesPolicy(videoFrameEncoding, displayMode->FrameWidth(), displayMode->FrameHeight(), BytesPerRow());
 	return BytesPerRow() * displayMode->FrameHeight();
 }

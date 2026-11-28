@@ -4,17 +4,40 @@
 // CC slice 12 step 12.2 / series A (refs/112 P2: ONE host include in place of the per-module .inl lines): the out-of-line
 // bodies and forwarding-only Vpv::HostAccess adapters of LibplaceboVideoRenderer::Impl, right after the Impl struct.
 // Included exactly once, by one `// VPV-HOOK` line; no other translation unit may include it.
+struct Vpv::HostAccess::ImplFn
+{
+	static void SyncEarlyUpload(LibplaceboVideoRenderer::Impl& self, size_t frameBytes);
+	static pl_tex EarlyTexture(LibplaceboVideoRenderer::Impl& self, const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& payload, EarlyUpload::Slot*& slot, LibplaceboVideoRenderer::Impl::EarlyTake* take = nullptr);
+	static void BookUploadTimers(LibplaceboVideoRenderer::Impl& self, pl_tex early, const LibplaceboVideoRenderer::Impl::EarlyTake& take, double startMs);
+	static bool UnpackDolbyVisionPayload(LibplaceboVideoRenderer::Impl& self, const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& payload, int width, int height, pl_tex (&planes)[2], bool sessionFallback);
+	static void DrainEntranceBeforeRender(LibplaceboVideoRenderer::Impl& self);
+	static bool EntranceOncePhasePicture(LibplaceboVideoRenderer::Impl& self, const pl_frame& source, uint64_t sequence, uint64_t nextSequence, const pl_frame* image, pl_frame& frame, const EntranceSegment::OwnedEntrance** heldA = nullptr);
+	static bool EntranceOnceExtra(LibplaceboVideoRenderer::Impl& self, const pl_frame& image, uint64_t sequence, uint64_t nextSequence, bool interpolating, const ::Dejudder::Planes& a, ::Dejudder::Planes& processedA, ::Dejudder::Planes& processedB, const pl_frame*& processedFrame);
+	static bool RenderCrossfadeMix(LibplaceboVideoRenderer::Impl& self, const pl_frame& from, const pl_frame& to, const pl_frame& destination, const pl_render_params& parameters, const pl_color_space* historyColor, double weight);
+	static bool RunVpPhaseInterpolation(LibplaceboVideoRenderer::Impl& self);
+	static bool VpTimelineWanted(const LibplaceboVideoRenderer::Impl& self);
+	static bool VpPhaseDrawn(const LibplaceboVideoRenderer::Impl& self, const pl_frame& image);
+	static void LogVpTimeline(LibplaceboVideoRenderer::Impl& self, const char* what);
+	static void WarmIdleMotionEngine(LibplaceboVideoRenderer::Impl& self, const VideoFrameFormatterOutputContract& contract, bool lossless422, bool nativeRgb);
+	static void PollMotionEngineBudget(LibplaceboVideoRenderer::Impl& self, int width, int height, bool engineHeld);
+	static bool QueryMotionEngineBudget(LibplaceboVideoRenderer::Impl& self, uint64_t& usage, uint64_t& budget);
+	static void LogInterpolationDecision(LibplaceboVideoRenderer::Impl& self, const InterpolationPolicy::Input& in);
+	static void LogDejudderAhead(LibplaceboVideoRenderer::Impl& self);
+	static bool UploadDejudderPlanes(LibplaceboVideoRenderer::Impl& self, const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>& payloadPtr, pl_tex (&dst)[2], LibplaceboVideoRenderer::Impl::DejudderPlaneUpload* upload = nullptr, uint64_t sequence = 0);
+	static bool EstimateAhead(LibplaceboVideoRenderer::Impl& self, uint64_t sourceSequence, uint64_t nextSourceSequence, bool renderedPath, Vpv::Dejudder::FrameGpuTimingScope* timing = nullptr, bool forEntranceOnce = false);
+};
+using VpvImpl = Vpv::HostAccess::ImplFn;
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>   // Package C 5: compiled in MotionHostHelpers.cpp
 #include <VP-V/modules/motion/estimation/VectorEngineEstimate.inl>   // P5a-5: the estimate and the engine keeper (Impl members)
 #include <VP-V/modules/motion/consumers/DejudderPolicyRunner.inl>   // M2 P5b-3: the de-judder policy (Impl members)
 #include <VP-V/modules/motion/consumers/PhaseTimeline.inl>   // M2 P5b-4: phase picture, timeline helpers, status, release (Impl members)
 #include <VP-V/modules/input/capture/CaptureImpl.inl>   // P10: the capture code (Impl members)
+#include <VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h>   // P11a-d: compiled in LedSdrLiftMethods.cpp (before CoreSegments.inl)
 #include <VP-V/segments/CoreSegments.inl>   // P4-2: UpdatePipelineSlots, OrderFrameSlotHooks (Impl members)
 #include <VP-V/segments/EntranceHostMembers.inl>   // P4-5: the entrance host B3 helpers, RenderCrossfadeMix, DrainEntranceBeforeRender (Impl members)
 #include <VP-V/segments/EntrancePlanner.inl>   // P4 e: the entrance planner (Impl member)
 #include <VP-V/modules/motion/consumers/IntentMotionMethods.h>   // P11a-f: compiled in IntentMotionMethods.cpp
 #include <VP-V/modules/drive/led_compensation/LedIntentMethods.h>   // P11a-f: compiled in LedIntentMethods.cpp
-#include <VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h>   // P11a-d: compiled in LedSdrLiftMethods.cpp
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>   // Package C 4: compiled in PresentationHostHelpers.cpp
 #include <VP-V/modules/control/skeleton/RendererHostHelpers.h>   // Package C 6: compiled in RendererHostHelpers.cpp
 
@@ -62,7 +85,7 @@ void LibplaceboVideoRenderer::Impl::CheckRenderAheadChainDepthLocked()
 
 VpRepeatReuse::VpContext LibplaceboVideoRenderer::Impl::RepeatReuseContext(const pl_frame& image, const pl_frame& target)
 {
-	Vpv::PresentationHost::RepeatReuseHost h{ interpolating || VpPhaseDrawn(image), dejudderReason == DejudderPolicy::Reason::Active && dejudderExtrasAllowed,
+	Vpv::PresentationHost::RepeatReuseHost h{ interpolating || VpvImpl::VpPhaseDrawn(*this, image), dejudderReason == DejudderPolicy::Reason::Active && dejudderExtrasAllowed,
 		rebaseFade < 1.0, startupHoldBlack, temporalRenderer.Active(), smoothMotionEngine || temporalRenderer.Mixing(),
 		frameHooks, dynamicDrive.MeasurementHookPointer(), &dejudderExtras.dejudderCache, d3d11 ? d3d11->gpu : nullptr,
 		outputEncodingRepair.Get(), calibrationHost.Stage().Get(), extendedRangeHooks, adaptiveDownscale,
@@ -196,19 +219,19 @@ bool Vpv::HostAccess::PresentDejudderExtras(HostImpl& i, const Vpv::Dejudder::Ex
 			bool interpolating, const ::Dejudder::Planes& a, ::Dejudder::Planes& processedA,
 			::Dejudder::Planes& processedB, const pl_frame*& processedFrame) override
 		{
-			return i.EntranceOnceExtra(image, sourceSequence, nextSourceSequence, interpolating, a, processedA, processedB, processedFrame);
+			return VpvImpl::EntranceOnceExtra(i, image, sourceSequence, nextSourceSequence, interpolating, a, processedA, processedB, processedFrame);
 		}
-		void DrainEntranceBeforeRender() override { i.DrainEntranceBeforeRender(); }
+		void DrainEntranceBeforeRender() override { VpvImpl::DrainEntranceBeforeRender(i); }
 		bool DitherVectorsSupported() const override { return i.DitherVectorsSupported(); }
 		bool RenderCrossfadeMix(const pl_frame& from, const pl_frame& to, pl_frame& target,
 			const pl_render_params& params, const pl_color_space* historyColor, double factor) override
 		{
-			return i.RenderCrossfadeMix(from, to, target, params, historyColor, factor);
+			return VpvImpl::RenderCrossfadeMix(i, from, to, target, params, historyColor, factor);
 		}
 		bool EstimateAhead(uint64_t sourceSequence, uint64_t nextSourceSequence, bool renderedPath,
 			Vpv::Dejudder::FrameGpuTimingScope* timing) override
 		{
-			return i.EstimateAhead(sourceSequence, nextSourceSequence, renderedPath, timing);
+			return VpvImpl::EstimateAhead(i, sourceSequence, nextSourceSequence, renderedPath, timing);
 		}
 		void SyncFallback(const FallbackCatalog::Decision& entry) override { i.SyncFallback(entry); }
 		VpMotion::P3FieldSet LiveFieldSet() const override { return i.vectorEstimate.Live(); }
@@ -242,3 +265,9 @@ bool Vpv::HostAccess::PresentDejudderExtras(HostImpl& i, const Vpv::Dejudder::Ex
 	};
 	return Vpv::Dejudder::PresentExtras(host, i.dejudderExtras, f);
 }
+
+#include <VP-V/modules/input/queue_timing/IngressPolicy.inl>
+#include <VP-V/modules/input/queue_timing/TimedFileFrames.inl>
+#include <VP-V/modules/input/queue_timing/QueueDelayHold.inl>
+#include <VP-V/modules/input/queue_timing/QueueTarget.inl>
+#include <VP-V/modules/control/diagnostics/StatusMethods.inl>

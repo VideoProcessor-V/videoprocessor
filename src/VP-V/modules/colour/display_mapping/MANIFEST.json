@@ -13,7 +13,10 @@
     "src/VP-V/modules/colour/display_mapping/DvDolbyStyle.h",
     "src/VP-V/modules/colour/display_mapping/DvHostStage.h",
     "src/VP-V/modules/colour/display_mapping/DmContainer.h",
-    "src/VP-V/modules/colour/display_mapping/AmbientAdaptation.h"
+    "src/VP-V/modules/colour/display_mapping/AmbientAdaptation.h",
+    "src/VP-V/modules/colour/display_mapping/DvSceneMinPolicy.cpp",
+    "src/VP-V/modules/colour/display_mapping/DvSceneMinPolicy.h",
+    "src/VP-V/modules/colour/display_mapping/DvDisplayProfileAdapter.cpp"
   ],
   "components": {
     "files": {

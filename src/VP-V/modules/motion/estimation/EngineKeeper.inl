@@ -16,45 +16,45 @@
 // H3 F4 follow-up: create the matcher, its optical-flow engine and textures, and the
 // interpolator's planes and passes once, on A's own planes (A -> A); nothing they produce
 // is used (no live field, no picture), and the history is forgotten.
-void LibplaceboVideoRenderer::Impl::WarmIdleMotionEngine(const VideoFrameFormatterOutputContract& contract, bool lossless422, bool nativeRgb)
+void Vpv::HostAccess::ImplFn::WarmIdleMotionEngine(LibplaceboVideoRenderer::Impl& self, const VideoFrameFormatterOutputContract& contract, bool lossless422, bool nativeRgb)
 {
 	// W2-C1 (H3Idle): a permanent bail (the source's format never takes the matcher) ends the warm-up for this source; a transient
 	// one (textures or the render device not there yet) keeps it pending for the next frame. Every bail is logged (a transient
 	// reason once per change).
-	if (nativeRgb || dejudderRgbLuma)
+	if (nativeRgb || self.dejudderRgbLuma)
 	{
-		motionEngineWarmPending = false;
+		self.motionEngineWarmPending = false;
 		DebugLog::Log("Motion engine: idle warm-up skipped (%s)", nativeRgb ? "native RGB" : "RGB luma");
 		return;
 	}
-	const char* transient = !d3d11 || !d3d11->gpu ? "no render device yet" : (!textures[0] || !textures[1]) ? "no source textures yet" : nullptr;
+	const char* transient = !self.d3d11 || !self.d3d11->gpu ? "no render device yet" : (!self.textures[0] || !self.textures[1]) ? "no source textures yet" : nullptr;
 	if (transient)
 	{
-		if (vectorEngine.motionWarmSkipLogged != transient)
+		if (self.vectorEngine.motionWarmSkipLogged != transient)
 		{
-			vectorEngine.motionWarmSkipLogged = transient;
+			self.vectorEngine.motionWarmSkipLogged = transient;
 			DebugLog::Log("Motion engine: idle warm-up skipped (%s; retried next frame)", transient);
 		}
 		return;
 	}
-	motionEngineWarmPending = false;
-	vectorEngine.motionWarmSkipLogged = nullptr;
-	++vectorEngine.WorkCounters().warmUps;
-	Dejudder::Planes a;
-	a.luma = textures[0];
-	a.chroma = textures[1];
+	self.motionEngineWarmPending = false;
+	self.vectorEngine.motionWarmSkipLogged = nullptr;
+	++self.vectorEngine.WorkCounters().warmUps;
+	::Dejudder::Planes a;
+	a.luma = self.textures[0];
+	a.chroma = self.textures[1];
 	a.chromaShiftX = 1;
 	a.chromaShiftY = lossless422 ? 0 : 1;
 	a.fullRange = contract.sampleRange == VideoFrameSampleRange::FULL;
 	const auto started = std::chrono::steady_clock::now();
-	vectorEstimate.motionEngineWarming = true;
-	const bool estimated = RunDejudderEstimate(a, a, 0, 0);
-	vectorEstimate.motionEngineWarming = false;
-	dejudderLiveFieldFrom = 0;
-	motionSegment.Retract(VpMotion::Direction::Forward);
-	vpPhasePlanesValid = false;
-	if (dejudder)
-		dejudder->ForgetHistory();
+	self.vectorEstimate.motionEngineWarming = true;
+	const bool estimated = self.RunDejudderEstimate(a, a, 0, 0);
+	self.vectorEstimate.motionEngineWarming = false;
+	self.dejudderLiveFieldFrom = 0;
+	self.motionSegment.Retract(VpMotion::Direction::Forward);
+	self.vpPhasePlanesValid = false;
+	if (self.dejudder)
+		self.dejudder->ForgetHistory();
 	// W23-C2-S4-M2: ReleaseIdleConsumers sheds kUserInterpolator (~160 MB at 4K) while idle, so warm only the matcher here.
 	DebugLog::Log("Motion engine: loaded idle for hiccup repair at the source's start (%.1f ms; estimate %s)",
 		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
@@ -63,43 +63,43 @@ void LibplaceboVideoRenderer::Impl::WarmIdleMotionEngine(const VideoFrameFormatt
 
 // Bug hunt 3 F4: one DXGI video memory reading a second for the idle motion engine's
 // low-memory fallback (engineHeld: its bytes are already in the usage).
-void LibplaceboVideoRenderer::Impl::PollMotionEngineBudget(int width, int height, bool engineHeld)
+void Vpv::HostAccess::ImplFn::PollMotionEngineBudget(LibplaceboVideoRenderer::Impl& self, int width, int height, bool engineHeld)
 {
 	const double now = static_cast<double>(GetTickCount64()) / 1000.0;
-	vectorEstimate.motionEngineIdle.NoteTime(now);
-	if (!vectorEstimate.motionEngineIdle.BudgetDue(now))
+	self.vectorEstimate.motionEngineIdle.NoteTime(now);
+	if (!self.vectorEstimate.motionEngineIdle.BudgetDue(now))
 		return;
 	uint64_t usage = 0, budget = 0;
-	const bool reported = QueryMotionEngineBudget(usage, budget);
-	vectorEstimate.motionEngineIdle.NoteBudgetReported(reported);
-	vectorEstimate.motionEngineIdle.NoteBudget(reported ? usage : 0, reported ? budget : 0,
+	const bool reported = VpvImpl::QueryMotionEngineBudget(self, usage, budget);
+	self.vectorEstimate.motionEngineIdle.NoteBudgetReported(reported);
+	self.vectorEstimate.motionEngineIdle.NoteBudget(reported ? usage : 0, reported ? budget : 0,
 		engineHeld ? 0 : MotionEngineIdle::IdleBytes(width, height), now);
-	SyncFallback(FallbackCatalog::MotionEnginePressure(vectorEstimate.motionEngineIdle.Pressured()));   // SK-MV: dropping the standing demand is visible
+	self.SyncFallback(FallbackCatalog::MotionEnginePressure(self.vectorEstimate.motionEngineIdle.Pressured()));   // SK-MV: dropping the standing demand is visible
 	// W2-C1 (B9): the release is a hard engine state (VramRelease), and the one reading is shared with the skeleton's tier plan
 	// (QueryCard reads it while fresh instead of querying DXGI again).
-	vectorEngine.NoteVramRelease(vectorEstimate.motionEngineIdle.Pressured() && !engineHeld);   // a held matcher is not released
+	self.vectorEngine.NoteVramRelease(self.vectorEstimate.motionEngineIdle.Pressured() && !engineHeld);   // a held matcher is not released
 	DXGI_ADAPTER_DESC desc{};
-	if (reported && motionEngineBudgetAdapter && SUCCEEDED(motionEngineBudgetAdapter->GetDesc(&desc)))
+	if (reported && self.motionEngineBudgetAdapter && SUCCEEDED(self.motionEngineBudgetAdapter->GetDesc(&desc)))
 		VpSkeleton::VramUsers::Instance().NoteBudget((static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
 			static_cast<uint64_t>(desc.AdapterLuid.LowPart), usage, budget, now);
 }
 
-bool LibplaceboVideoRenderer::Impl::QueryMotionEngineBudget(uint64_t& usage, uint64_t& budget)
+bool Vpv::HostAccess::ImplFn::QueryMotionEngineBudget(LibplaceboVideoRenderer::Impl& self, uint64_t& usage, uint64_t& budget)
 {
-	if (!d3d11 || !d3d11->gpu)
+	if (!self.d3d11 || !self.d3d11->gpu)
 		return false;
-	if (!motionEngineBudgetAdapter)
+	if (!self.motionEngineBudgetAdapter)
 	{
-		pl_d3d11 d3d = pl_d3d11_get(d3d11->gpu);
+		pl_d3d11 d3d = pl_d3d11_get(self.d3d11->gpu);
 		CComPtr<IDXGIDevice> dxgiDevice;
 		CComPtr<IDXGIAdapter> adapter;
 		if (!d3d || !d3d->device || FAILED(d3d->device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) ||
-			FAILED(dxgiDevice->GetAdapter(&adapter)) || FAILED(adapter->QueryInterface(IID_PPV_ARGS(&motionEngineBudgetAdapter))))
+			FAILED(dxgiDevice->GetAdapter(&adapter)) || FAILED(adapter->QueryInterface(IID_PPV_ARGS(&self.motionEngineBudgetAdapter))))
 			return false;
 	}
 	// Local: a discrete card's own memory; on an integrated GPU Windows reports its shared budget here.
 	DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-	if (FAILED(motionEngineBudgetAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || info.Budget == 0)
+	if (FAILED(self.motionEngineBudgetAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || info.Budget == 0)
 		return false;
 	usage = info.CurrentUsage;
 	budget = info.Budget;

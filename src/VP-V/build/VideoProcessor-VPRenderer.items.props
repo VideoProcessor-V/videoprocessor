@@ -18,6 +18,9 @@
     <ClCompile Include="..\VP-V\modules\output\presentation\PresenterExtension.cpp" />
     <ClCompile Include="..\VP-V\modules\output\presentation\RenderAheadHostSteps.cpp" />
     <ClCompile Include="..\VP-V\modules\output\presentation\PresentationHostHelpers.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\presentation\MonitorRefreshQuery.cpp" />
+    <ClCompile Include="..\VP-V\modules\colour\display_mapping\DvDisplayProfileAdapter.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\RendererDiagExport.cpp" />
     <ClCompile Include="..\VP-V\modules\output\dither\OutputEncodingRepair.cpp" />
     <ClCompile Include="..\VP-V\modules\output\dither\DitherNeed.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -57,6 +60,7 @@
     <ClCompile Include="..\VP-V\modules\scaling\route_4k\Route4k.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="..\VP-V\modules\scaling\chroma_upscale\CflHookOffsets.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\DmPreDeband.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="..\VP-V\modules\colour\display_mapping\DvSceneMinPolicy.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="..\VP-V\modules\output\calibration_lut\CalibrationLutHost.cpp" />
     <ClCompile Include="..\VP-V\modules\scaling\rebase\SourceRebase.cpp" />
     <ClCompile Include="..\VP-V\modules\input\source_analysis\SourceResolutionMonitor.cpp" />

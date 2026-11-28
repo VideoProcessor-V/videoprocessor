@@ -4,7 +4,7 @@
 #include "LedSdrLiftMethods.h"
 
 #include <DebugLog.h>
-#include <vprenderer/LibplaceboRenderParameters.h>
+#include <VP-V/modules/colour/appearance/SdrAmbientLift.h>
 
 #include <cstdio>
 #include <string>
@@ -23,7 +23,7 @@ namespace Vpv
 			// Off, strength 0 or a dark room: renderBlackNits is the owner's black exactly and
 			// nothing changes (bit-identical).
 			float contrast = 1.0f, brightness = 0.0f;
-			sdrLift.ambientSdrLift = inputIsSdr && LibplaceboRenderParameters::SdrAmbientLift(sdrBlackNits, renderBlackNits,
+			sdrLift.ambientSdrLift = inputIsSdr && SdrAmbientLiftModule::SdrAmbientLift(sdrBlackNits, renderBlackNits,
 				sdrTargetNits, transfer, contrast, brightness);
 			sdrLift.ambientSdrContrast = sdrLift.ambientSdrLift ? contrast : 1.0f;
 			sdrLift.ambientSdrBrightness = sdrLift.ambientSdrLift ? brightness : 0.0f;
@@ -68,6 +68,11 @@ namespace Vpv
 			case PL_COLOR_TRC_SRGB: return 2.2;
 			default: return 2.2;
 			}
+		}
+
+		void ApplyAmbientSdrLift(float contrast, float brightness, struct pl_color_adjustment& adjustment)
+		{
+			SdrAmbientLiftModule::ApplySdrAmbientLift(contrast, brightness, adjustment);
 		}
 	}
 }

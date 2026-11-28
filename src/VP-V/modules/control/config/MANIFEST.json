@@ -36,6 +36,8 @@
     "src/VP-V/modules/control/config/VpvSchemaValidation.cpp",
     "src/VP-V/modules/control/config/VpvProfileQueueAdvice.h",
     "src/VP-V/modules/control/config/VpvProfileQueueAdvice.cpp",
+    "src/VP-V/modules/control/config/VpvProfileOverridePolicy.cpp",
+    "src/VP-V/modules/control/config/TargetShaderPolicy.cpp",
     "src/VideoProcessor-Lib/RendererProfileConfig.h",
     "src/VP-V/modules/control/config/config_pages/ConfigEditorAccess.inl",
     "src/VP-V/modules/control/config/config_pages/VpvBothPathwayCards.h",

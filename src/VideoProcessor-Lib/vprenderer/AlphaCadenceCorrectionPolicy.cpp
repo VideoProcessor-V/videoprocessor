@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cmath>
 
+bool ResolveCadenceCaptureRatePolicy(const AlphaCadenceCorrectionInput& input, AlphaArrivalRateEstimator& arrivalRate,
+	uint32_t rateFilterSamples, double& captureRateHz, bool& updateFilter);
+
 void AlphaCadenceCorrectionPolicy::Reset(uint64_t generation)
 {
 	m_arrivalRate.Reset();
@@ -107,32 +110,14 @@ AlphaCadenceCorrectionDecision AlphaCadenceCorrectionPolicy::Evaluate(
 		input.captureRateHz, MINIMUM_STABLE_SAMPLES, fixes);
 	const uint32_t cooldownFrames = FramesFor(COOLDOWN_SECONDS,
 		input.captureRateHz, COOLDOWN_FRAMES, fixes);
-	// Hunt 2 13-timing M1: with arrival times the capture rate is measured on QPC,
-	// the display rate's clock; the card's clock (tens of ppm from QPC) would show
-	// a mismatch the queue never sees. Without arrival times, a nominal fallback
-	// rate (after a timestamp break) is not a measurement and does not feed the
-	// filter.
 	double captureRateHz = input.captureRateHz;
 	bool updateFilter = true;
-	if (fixes)
+	if (!ResolveCadenceCaptureRatePolicy(input, m_arrivalRate, m_rateFilterSamples, captureRateHz, updateFilter))
 	{
-		if (input.arrivalSeconds > 0.0)
-		{
-			m_arrivalRate.Add(input.arrivalSeconds, input.captureRateHz);
-			captureRateHz = m_arrivalRate.RateHz();
-			updateFilter = captureRateHz > 0.0;
-		}
-		else
-		{
-			updateFilter = input.captureRateMeasured;
-		}
-		if (!updateFilter && m_rateFilterSamples == 0)
-		{
-			decision.phaseFrames = m_phaseFrames;
-			decision.timingStatus = AlphaCadenceTimingStatus::Measuring;
-			decision.blockReason = AlphaCadenceBlockReason::StabilizingRates;
-			return decision;
-		}
+		decision.phaseFrames = m_phaseFrames;
+		decision.timingStatus = AlphaCadenceTimingStatus::Measuring;
+		decision.blockReason = AlphaCadenceBlockReason::StabilizingRates;
+		return decision;
 	}
 	const double rawPhasePerFrame = updateFilter ?
 		captureRateHz / input.displayRateHz - 1.0 : m_filteredPhasePerFrame;

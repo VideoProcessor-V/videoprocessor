@@ -24,6 +24,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/hub/HostSlots.h>
+#include <VP-V/modules/control/renderer/VpvHostAccess.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
 #include <vprenderer/RendererExtension.h>
 
@@ -53,6 +54,8 @@ namespace Vpv
 			// The renderer's "Fallbacks engaged" entry (no silent fallbacks): HostBinding raises
 			// FallbackCatalog::CaptureUnbound when the renderer could not be registered.
 			virtual void SyncFallback(const FallbackCatalog::Decision& decision) = 0;
+			// Entrance phase (render thread, outside m_queueMutex): runs HostAccess::PlanMotionProducer.
+			virtual void OnEntrance() {}
 		};
 
 		template<class Impl>
@@ -65,6 +68,7 @@ namespace Vpv
 			bool Convert(RE::ConvertContext& cc) override { return impl_.CaptureConvert(cc); }
 			void AfterPublish(RE::PublishView& pv) override { impl_.CaptureAfterPublish(pv); }
 			void SyncFallback(const FallbackCatalog::Decision& decision) override { impl_.SyncFallback(decision); }
+			void OnEntrance() override { Vpv::HostAccess::PlanMotionProducer(impl_); }
 
 		private:
 			Impl& impl_;
@@ -96,6 +100,7 @@ namespace Vpv
 		private:
 			const void* host_ = nullptr;
 			bool registered_ = false;
+			bool overflowRegistered_ = false;
 		};
 
 		// The registered adapter of `host` (null: none; the hook then leaves the host's own code to run).

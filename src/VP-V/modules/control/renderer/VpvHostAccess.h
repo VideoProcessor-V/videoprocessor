@@ -15,6 +15,7 @@
 
 #include <dxgi.h>
 #include <vprenderer/RendererExtension.h>
+#include <VP-V/modules/colour/display_mapping/DvSceneMinPolicy.h>
 
 class LibplaceboVideoRenderer;
 class VideoFrame;
@@ -61,6 +62,7 @@ namespace Vpv
 
 	struct HostAccess
 	{
+		struct ImplFn;
 		// Defined in VpvRenderer.cpp (uses LibplaceboVideoRenderer's private IngressState base).
 		static Ingress::CallbackGate& IngressGate(LibplaceboVideoRenderer& r);
 

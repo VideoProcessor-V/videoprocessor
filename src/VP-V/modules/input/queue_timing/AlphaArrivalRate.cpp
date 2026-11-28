@@ -95,3 +95,27 @@ double AlphaCadenceCorrectionPolicy::FilterAlpha(double rateHz, bool timingFixes
 		return RATE_FILTER_ALPHA;
 	return OnePole::AlphaPerFrame(RATE_FILTER_SECONDS, rateHz);
 }
+
+bool ResolveCadenceCaptureRatePolicy(
+	const AlphaCadenceCorrectionInput& input,
+	AlphaArrivalRateEstimator& arrivalRate,
+	uint32_t rateFilterSamples,
+	double& captureRateHz,
+	bool& updateFilter)
+{
+	captureRateHz = input.captureRateHz;
+	updateFilter = true;
+	if (!input.timingFixes)
+		return true;
+	if (input.arrivalSeconds > 0.0)
+	{
+		arrivalRate.Add(input.arrivalSeconds, input.captureRateHz);
+		captureRateHz = arrivalRate.RateHz();
+		updateFilter = captureRateHz > 0.0;
+	}
+	else
+	{
+		updateFilter = input.captureRateMeasured;
+	}
+	return updateFilter || rateFilterSamples != 0;
+}

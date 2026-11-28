@@ -151,6 +151,14 @@ bool LibplaceboVideoRenderer::GetModuleStatus(const char* module, CString& statu
 	return answered;
 }
 
+bool LibplaceboVideoRenderer::InvokeModuleCommand(const char* module, const char* command, CString& reply)
+{
+	std::string text;
+	const bool handled = RendererExtension::CommandFor(m_impl.get(), module, command, text);
+	reply = CString(text.c_str());
+	return handled;
+}
+
 // feat/dv-l8 WIP (plugin API 43): the dv_compare_capture shortcut (DvCompareCapture.h).
 bool LibplaceboVideoRenderer::ToggleDvCompareCapture(CString& status)
 {
