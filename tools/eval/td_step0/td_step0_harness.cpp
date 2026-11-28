@@ -322,34 +322,106 @@ namespace
 		const CellMotionField* mf = nullptr;
 	};
 
+	// Per-frame cache shared by the oracle arms (several arms use the same references): warped references with their
+	// band split, and band splits of the current / master planes. Thread-safe; each entry is computed exactly once.
+	struct WarpOut
+	{
+		TdV2Plane warped;
+		std::vector<uint8_t> valid;
+		ThreeBandPlanes bands;
+	};
+	class SharedCache
+	{
+	public:
+		// kind: 0 = clean luma, 1 = received luma, 2 = Cb (half vectors), 3 = Cr (half vectors); +8 = smooth warp vectors
+		std::shared_ptr<const WarpOut> Warp(int t, int r, int kind, const std::function<void(WarpOut&)>& make)
+		{
+			std::shared_ptr<Slot<WarpOut>> sl;
+			{
+				std::lock_guard<std::mutex> lk(mu_);
+				auto& e = warps_[std::make_tuple(t, r, kind)];
+				if (!e) e = std::make_shared<Slot<WarpOut>>();
+				sl = e;
+			}
+			std::call_once(sl->once, [&]() { auto v = std::make_shared<WarpOut>(); make(*v); sl->v = v; });
+			return sl->v;
+		}
+		// kind: 0 = clean, 1 = received Y, 2 = master Y, 3 = recv Cb, 4 = recv Cr, 5 = master Cb, 6 = master Cr
+		std::shared_ptr<const ThreeBandPlanes> Bands(int t, int kind, const TdV2Plane& plane)
+		{
+			std::shared_ptr<Slot<ThreeBandPlanes>> sl;
+			{
+				std::lock_guard<std::mutex> lk(mu_);
+				auto& e = bands_[std::make_pair(t, kind)];
+				if (!e) e = std::make_shared<Slot<ThreeBandPlanes>>();
+				sl = e;
+			}
+			std::call_once(sl->once, [&]()
+			{
+				sl->v = std::make_shared<ThreeBandPlanes>(DecomposeActiveBands(plane, ActiveRect::Full(plane.w, plane.h), nullptr));
+			});
+			return sl->v;
+		}
+		void Clear()
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			warps_.clear();
+			bands_.clear();
+		}
+	private:
+		template <class T> struct Slot { std::once_flag once; std::shared_ptr<T> v; };
+		std::mutex mu_;
+		std::map<std::tuple<int, int, int>, std::shared_ptr<Slot<WarpOut>>> warps_;
+		std::map<std::pair<int, int>, std::shared_ptr<Slot<ThreeBandPlanes>>> bands_;
+	};
+
+	std::shared_ptr<const WarpOut> CachedLumaWarp(SharedCache& cache, const Config& cfg, const FrameData& cur, const RefIn& ri, bool clean)
+	{
+		const int cellPx = kCanonicalBlockPx;
+		const int cw = (cur.recvY.w + cellPx - 1) / cellPx, ch = (cur.recvY.h + cellPx - 1) / cellPx;
+		return cache.Warp(cur.idx, ri.fd->idx, (clean ? 0 : 1) + (cfg.enableSmoothWarpVectors ? 8 : 0), [&](WarpOut& o)
+		{
+			const ActiveRect active = ActiveRect::Full(cur.recvY.w, cur.recvY.h);
+			WarpCleanReference(clean ? ri.fd->clean : ri.fd->recvY, clean ? cur.clean : cur.recvY, active, ri.mf->vx, ri.mf->vy, cw, ch, cellPx,
+			                   o.warped, o.valid, nullptr, &ri.mf->valid, &ri.mf->cls, nullptr, nullptr, cfg.enableSmoothWarpVectors);
+			o.bands = DecomposeActiveBands(o.warped, active, nullptr);
+		});
+	}
+
 	// Convex per-band fusion with c from the master, 2-fold checkerboard cross-validated (fit on one half of each
 	// cell's pixels, apply on the other). Target per band = band(Y) - band(T) (includes the own-grain cross term).
 	TdV2Plane RunOracleConvex(const Config& cfg, const OracleOpts& o, const FrameData& cur, const TdV2Plane& masterY,
-	                          const std::vector<RefIn>& refsIn)
+	                          const std::vector<RefIn>& refsIn, SharedCache& cache)
 	{
 		const int w = cur.recvY.w, h = cur.recvY.h, cellPx = kCanonicalBlockPx;
 		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
 		const size_t nCells = static_cast<size_t>(cw) * ch;
 		const ActiveRect active = ActiveRect::Full(w, h);
 		const TdV2Plane& X = o.useSplit ? cur.clean : cur.recvY;
-		struct R { TdV2Plane warped; ThreeBandPlanes bands; std::vector<uint8_t> valid; MotionGateResult gate; };
+		struct R
+		{
+			std::shared_ptr<const WarpOut> keep;
+			const ThreeBandPlanes& bands;
+			const std::vector<uint8_t>& valid;
+			MotionGateResult gate;
+			R(std::shared_ptr<const WarpOut> k, MotionGateResult g) : keep(std::move(k)), bands(keep->bands), valid(keep->valid), gate(std::move(g)) {}
+		};
 		std::vector<R> refs;
 		for (const RefIn& ri : refsIn)
 		{
 			if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(cw, ch)) continue;
-			R r;
-			const TdV2Plane& src = o.useSplit ? ri.fd->clean : ri.fd->recvY;
-			WarpCleanReference(src, X, active, ri.mf->vx, ri.mf->vy, cw, ch, cellPx, r.warped, r.valid, nullptr,
-			                   &ri.mf->valid, &ri.mf->cls, nullptr, nullptr, cfg.enableSmoothWarpVectors);
-			r.bands = DecomposeActiveBands(r.warped, active, nullptr);
-			r.gate = EvaluateCameraRelativeMotionGate(*ri.mf, nullptr, cfg.enableHardFbOcclusionGate);
-			refs.push_back(std::move(r));
+			refs.emplace_back(CachedLumaWarp(cache, cfg, cur, ri, o.useSplit),
+			                  o.engineLike ? EvaluateCameraRelativeMotionGate(*ri.mf, nullptr, cfg.enableHardFbOcclusionGate) : MotionGateResult{});
 		}
 		const int K = static_cast<int>(refs.size());
 		if (K == 0) return cur.recvY;
-		const ThreeBandPlanes xB = DecomposeActiveBands(X, active, nullptr);
-		const ThreeBandPlanes yB = o.useSplit ? DecomposeActiveBands(cur.recvY, active, nullptr) : xB;
-		const ThreeBandPlanes tB = DecomposeActiveBands(masterY, active, nullptr);
+		(void)X;
+		const auto xBp = cache.Bands(cur.idx, o.useSplit ? 0 : 1, o.useSplit ? cur.clean : cur.recvY);
+		const auto yBp = cache.Bands(cur.idx, 1, cur.recvY);
+		const auto tBp = cache.Bands(cur.idx, 2, masterY);
+		const ThreeBandPlanes& xB = *xBp;
+		const ThreeBandPlanes& yB = *yBp;
+		const ThreeBandPlanes& tB = *tBp;
 		std::vector<FocusCellInfo> focus;
 		if (o.engineLike)
 		{
@@ -500,7 +572,108 @@ namespace
 
 	// Unconstrained per-cell least squares on [Y, y_p, y_n, 1] (full band, no split), 2-fold CV: the analogue of
 	// td-oracle2's MFonly_lscv (outside the convex S3 family: may scale Y, add a constant, extrapolate).
-	TdV2Plane RunLsOracleCv(const Config& cfg, const FrameData& cur, const TdV2Plane& masterY, const std::vector<RefIn>& refsIn)
+	// Chroma ceiling (owner: chroma counts on every tier): per plane (Cb, Cr) convex per-band fusion at the coded 4:2:0
+	// resolution with c from the master, ungated, 2-fold CV; references warped with the LUMA vectors halved (8-px chroma
+	// cells = the same cell grid as the 16-px luma cells). No grain split on chroma (as the production chroma path).
+	void RunOracleChroma(const Config& cfg, const FrameData& cur, const TdV2Plane& mCb, const TdV2Plane& mCr,
+	                     const std::vector<RefIn>& refsIn, TdV2Plane& outCb, TdV2Plane& outCr, SharedCache& cache)
+	{
+		outCb = cur.recvCb; outCr = cur.recvCr;
+		const int cwL = (cur.recvY.w + kCanonicalBlockPx - 1) / kCanonicalBlockPx, chL = (cur.recvY.h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
+		const int w = cur.recvCb.w, h = cur.recvCb.h, cpx = kCanonicalBlockPx / 2;
+		const int cw = (w + cpx - 1) / cpx, ch = (h + cpx - 1) / cpx;
+		if (cw != cwL || ch != chL) return; // cell grids must coincide (4:2:0, even sizes)
+		const size_t nCells = static_cast<size_t>(cw) * ch;
+		const ActiveRect active = ActiveRect::Full(w, h);
+		for (int plane = 0; plane < 2; ++plane)
+		{
+			const TdV2Plane& X = plane == 0 ? cur.recvCb : cur.recvCr;
+			const TdV2Plane& T = plane == 0 ? mCb : mCr;
+			struct R
+			{
+				std::shared_ptr<const WarpOut> keep;
+				const ThreeBandPlanes& bands;
+				const std::vector<uint8_t>& valid;
+				explicit R(std::shared_ptr<const WarpOut> k) : keep(std::move(k)), bands(keep->bands), valid(keep->valid) {}
+			};
+			std::vector<R> refs;
+			for (const RefIn& ri : refsIn)
+			{
+				if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(cw, ch)) continue;
+				refs.emplace_back(cache.Warp(cur.idx, ri.fd->idx, 2 + plane + (cfg.enableSmoothWarpVectors ? 8 : 0), [&](WarpOut& o)
+				{
+					std::vector<double> hx(ri.mf->vx.size()), hy(ri.mf->vy.size());
+					for (size_t i = 0; i < hx.size(); ++i) { hx[i] = 0.5 * ri.mf->vx[i]; hy[i] = 0.5 * ri.mf->vy[i]; }
+					WarpCleanReference(plane == 0 ? ri.fd->recvCb : ri.fd->recvCr, X, active, hx, hy, cw, ch, cpx, o.warped, o.valid, nullptr,
+					                   &ri.mf->valid, &ri.mf->cls, nullptr, nullptr, cfg.enableSmoothWarpVectors);
+					o.bands = DecomposeActiveBands(o.warped, active, nullptr);
+				}));
+			}
+			const int K = static_cast<int>(refs.size());
+			if (K == 0) continue;
+			const auto xBp = cache.Bands(cur.idx, 3 + plane, X);
+			const auto tBp = cache.Bands(cur.idx, 5 + plane, T);
+			const ThreeBandPlanes& xB = *xBp;
+			const ThreeBandPlanes& tB = *tBp;
+			std::array<std::array<std::array<std::vector<double>, kMaxBlendRefs>, 2>, 3> wFold;
+			for (int b = 0; b < 3; ++b)
+				for (int k = 0; k < K; ++k) { wFold[b][0][k].assign(nCells, 0.0); wFold[b][1][k].assign(nCells, 0.0); }
+			for (int b = 0; b < 3; ++b)
+			{
+				const TdV2Plane& xb = BandOf(xB, b);
+				const TdV2Plane& tb = BandOf(tB, b);
+				struct CS { double C[2][kMaxBlendRefs][kMaxBlendRefs]; double cv[2][kMaxBlendRefs]; size_t n[2]; };
+				std::vector<CS> sums(nCells);
+				std::memset(sums.data(), 0, sums.size() * sizeof(CS));
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						const size_t q = static_cast<size_t>(y) * w + x;
+						bool ok = true;
+						for (int k = 0; k < K; ++k) if (!refs[k].valid[q]) { ok = false; break; }
+						if (!ok) continue;
+						CS& c = sums[static_cast<size_t>(y / cpx) * cw + x / cpx];
+						const int fold = (((y >> 1) + (x >> 1)) & 1);
+						const double e = xb.v[q] - tb.v[q];
+						double d[kMaxBlendRefs];
+						for (int k = 0; k < K; ++k) d[k] = xb.v[q] - BandOf(refs[k].bands, b).v[q];
+						for (int i = 0; i < K; ++i) { c.cv[fold][i] += e * d[i]; for (int j = 0; j < K; ++j) c.C[fold][i][j] += d[i] * d[j]; }
+						++c.n[fold];
+					}
+				for (size_t ci = 0; ci < nCells; ++ci)
+				{
+					const CS& c = sums[ci];
+					if (c.n[0] < 4u || c.n[1] < 4u) continue;
+					for (int fold = 0; fold < 2; ++fold)
+					{
+						double Cm[kMaxBlendRefs][kMaxBlendRefs] = {}, cm[kMaxBlendRefs] = {};
+						for (int i = 0; i < K; ++i) { cm[i] = c.cv[fold][i] / c.n[fold]; for (int j = 0; j < K; ++j) Cm[i][j] = c.C[fold][i][j] / c.n[fold]; }
+						const BlendSolveResult sres = SolveConvexWeights(Cm, cm, K, kDefaultTraceRegScale, nullptr, SolverMode::ActiveSetExact);
+						if (sres.nonFiniteClosed || sres.singular) continue;
+						for (int k = 0; k < K; ++k) wFold[b][fold][k][ci] = sres.weights[k];
+					}
+				}
+			}
+			TdV2Plane& out = plane == 0 ? outCb : outCr;
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const size_t q = static_cast<size_t>(y) * w + x;
+					const int applyFold = 1 - (((y >> 1) + (x >> 1)) & 1);
+					double delta = 0.0;
+					for (int b = 0; b < 3; ++b)
+						for (int k = 0; k < K; ++k)
+						{
+							if (!refs[k].valid[q]) continue;
+							const double wEff = SpatialBilinearWeight(wFold[b][applyFold][k].data(), cw, ch, x, y, cpx);
+							delta += wEff * (BandOf(refs[k].bands, b).v[q] - BandOf(xB, b).v[q]);
+						}
+					out.v[q] = X.v[q] + delta;
+				}
+		}
+	}
+
+	TdV2Plane RunLsOracleCv(const Config& cfg, const FrameData& cur, const TdV2Plane& masterY, const std::vector<RefIn>& refsIn, SharedCache& cache)
 	{
 		const int w = cur.recvY.w, h = cur.recvY.h, cellPx = kCanonicalBlockPx;
 		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
@@ -510,9 +683,10 @@ namespace
 		for (const RefIn& ri : refsIn)
 		{
 			if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(cw, ch)) continue;
-			TdV2Plane warped; std::vector<uint8_t> valid;
-			WarpCleanReference(ri.fd->recvY, cur.recvY, active, ri.mf->vx, ri.mf->vy, cw, ch, cellPx, warped, valid, nullptr,
-			                   &ri.mf->valid, &ri.mf->cls, nullptr, nullptr, cfg.enableSmoothWarpVectors);
+			const auto wo = CachedLumaWarp(cache, cfg, cur, ri, false);
+			TdV2Plane warped = wo->warped;
+			const std::vector<uint8_t>& valid = wo->valid;
+			(void)active;
 			for (size_t p = 0; p < warped.v.size(); ++p) if (!valid[p]) warped.v[p] = cur.recvY.v[p];
 			feats.push_back(std::move(warped));
 		}
@@ -585,26 +759,24 @@ namespace
 	// equality self-check against the engine's exported own-cell C_kk.
 	void OwnCellOracleC(const Config& cfg, const FrameData& cur, const TdV2Plane& masterY, const std::vector<RefIn>& refsIn,
 	                    std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3>& cOr,
-	                    std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3>& ckk)
+	                    std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3>& ckk, SharedCache& cache)
 	{
 		const int w = cur.recvY.w, h = cur.recvY.h, cellPx = kCanonicalBlockPx;
 		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
 		const size_t nCells = static_cast<size_t>(cw) * ch;
 		const ActiveRect active = ActiveRect::Full(w, h);
-		std::vector<ThreeBandPlanes> rb;
-		std::vector<std::vector<uint8_t>> rv;
-		for (const RefIn& ri : refsIn)
-		{
-			TdV2Plane warped; std::vector<uint8_t> valid;
-			WarpCleanReference(ri.fd->clean, cur.clean, active, ri.mf->vx, ri.mf->vy, cw, ch, cellPx, warped, valid, nullptr,
-			                   &ri.mf->valid, &ri.mf->cls, nullptr, nullptr, cfg.enableSmoothWarpVectors);
-			rb.push_back(DecomposeActiveBands(warped, active, nullptr));
-			rv.push_back(std::move(valid));
-		}
-		const int K = static_cast<int>(rb.size());
-		const ThreeBandPlanes xB = DecomposeActiveBands(cur.clean, active, nullptr);
-		const ThreeBandPlanes yB = DecomposeActiveBands(cur.recvY, active, nullptr);
-		const ThreeBandPlanes tB = DecomposeActiveBands(masterY, active, nullptr);
+		std::vector<std::shared_ptr<const WarpOut>> keep;
+		for (const RefIn& ri : refsIn) keep.push_back(CachedLumaWarp(cache, cfg, cur, ri, true));
+		(void)active;
+		const int K = static_cast<int>(keep.size());
+		auto rbOf = [&](int k) -> const ThreeBandPlanes& { return keep[k]->bands; };
+		auto rvOf = [&](int k) -> const std::vector<uint8_t>& { return keep[k]->valid; };
+		const auto xBp = cache.Bands(cur.idx, 0, cur.clean);
+		const auto yBp = cache.Bands(cur.idx, 1, cur.recvY);
+		const auto tBp = cache.Bands(cur.idx, 2, masterY);
+		const ThreeBandPlanes& xB = *xBp;
+		const ThreeBandPlanes& yB = *yBp;
+		const ThreeBandPlanes& tB = *tBp;
 		for (int b = 0; b < 3; ++b)
 			for (int k = 0; k < kMaxBlendRefs; ++k)
 			{
@@ -622,12 +794,12 @@ namespace
 						{
 							const size_t p = static_cast<size_t>(y) * w + x;
 							bool ok = true;
-							for (int k = 0; k < K; ++k) if (!rv[k][p]) { ok = false; break; }
+							for (int k = 0; k < K; ++k) if (!rvOf(k)[p]) { ok = false; break; }
 							if (!ok) continue;
 							const double e = BandOf(yB, b).v[p] - BandOf(tB, b).v[p];
 							for (int k = 0; k < K; ++k)
 							{
-								const double d = BandOf(xB, b).v[p] - BandOf(rb[k], b).v[p];
+								const double d = BandOf(xB, b).v[p] - BandOf(rbOf(k), b).v[p];
 								cs[k] += d * e;
 								cc[k] += d * d;
 							}
@@ -827,7 +999,8 @@ namespace
 		ArmKind kind = ArmKind::Engine;
 		Config cfg;
 		bool trueRefs = false;
-		bool adjRefs = false;        // references = the adjacent frames t-1, t+1 (every frame processed)
+		bool adjRefs = false;
+		bool chromaOracle = false;   // oracle arms: also run the chroma ceiling (Cb, Cr)        // references = the adjacent frames t-1, t+1 (every frame processed)
 		bool chroma = false;
 		bool cdiag = false;
 		int boxFmt = 0;              // 0 = direct 4:2:0 delivery; 444 / 422 = box-upsampled delivery (chroma-only arm)
@@ -915,7 +1088,7 @@ namespace
 		else if (n == "F_anti_k2" || n == "F_full_k2" || n == "F_min_k2" || n == "F_anti_k1" || n == "F_anti_k3")
 		{
 			a.cfg = (n == "F_anti_k1") ? BaseCfg() : (n == "F_anti_k3" ? k3 : k2);
-			a.cfg.blindEstimatorMode = BlindEstimatorMode::FableEnergy;
+			a.cfg.estimator = VarianceEstimator::FableEnergy;
 			a.cfg.fableForm = (n == "F_full_k2") ? FableForm::Full : (n == "F_min_k2" ? FableForm::MinGuarded : FableForm::Antisymmetric);
 			a.cfg.enableBandDependentPool = false;
 			a.cfg.momentPoolRadiusCells = 0;
@@ -923,11 +1096,11 @@ namespace
 #endif
 		else if (n == "OR_same") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ true, true, 3.0 }; }
 		else if (n == "OR_true") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ true, true, 3.0 }; a.trueRefs = true; }
-		else if (n == "OR_true_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.trueRefs = true; }
+		else if (n == "OR_true_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.trueRefs = true; a.chromaOracle = true; }
 		else if (n == "OR_true_nosplit") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, false, 3.0 }; a.trueRefs = true; }
 		else if (n == "LS_true_cv") { a.kind = ArmKind::OracleLs; a.cfg = k3; a.trueRefs = true; }
-		else if (n == "OR_blind_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; }
-		else if (n == "OR_adj_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.adjRefs = true; }
+		else if (n == "OR_blind_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.chromaOracle = true; }
+		else if (n == "OR_adj_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.adjRefs = true; a.chromaOracle = true; }
 		else if (n == "LS_adj_cv") { a.kind = ArmKind::OracleLs; a.cfg = k3; a.adjRefs = true; }
 		else return false;
 		return true;
@@ -1272,6 +1445,7 @@ int main(int argc, char** argv)
 		}
 		std::mutex xMu;
 		lastOutByBase.clear(); // cross-check pairs only arms of the SAME frame
+		SharedCache fcache;    // warps / band splits shared by this frame's oracle arms
 		auto runArm = [&](size_t ai)
 		{
 			Arm& a = *arms[ai];
@@ -1404,7 +1578,7 @@ int main(int argc, char** argv)
 					// per-cell blind c vs own-cell oracle c on the same refs; slots mapped by RefRole
 					std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> cOr, ckk;
 					std::vector<RefIn> rin = { RefIn{ ring.at(pr).get(), pm }, RefIn{ ring.at(nx).get(), nm } };
-					OwnCellOracleC(a.cfg, cur, mY, rin, cOr, ckk);
+					OwnCellOracleC(a.cfg, cur, mY, rin, cOr, ckk, fcache);
 					int slot[2] = { -1, -1 };
 					for (int k = 0; k < r.lumaActiveRefCount && k < kMaxBlendRefs; ++k)
 					{
@@ -1447,8 +1621,9 @@ int main(int argc, char** argv)
 				if (nm != nullptr) rin.push_back(RefIn{ ring.at(nx).get(), nm });
 				if (inWin)
 				{
-					if (a.kind == ArmKind::OracleConvex) outY = RunOracleConvex(a.cfg, a.oo, cur, mY, rin);
-					else if (a.kind == ArmKind::OracleLs) outY = RunLsOracleCv(a.cfg, cur, mY, rin);
+					if (a.kind == ArmKind::OracleConvex) outY = RunOracleConvex(a.cfg, a.oo, cur, mY, rin, fcache);
+					if (a.kind == ArmKind::OracleConvex && a.chromaOracle) RunOracleChroma(a.cfg, cur, mCb, mCr, rin, outCb, outCr, fcache);
+					else if (a.kind == ArmKind::OracleLs) outY = RunLsOracleCv(a.cfg, cur, mY, rin, fcache);
 				}
 			}
 			if (a.kind == ArmKind::Engine && !peak)

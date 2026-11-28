@@ -22,6 +22,7 @@ Cell classes (16x16 luma cells, from the master, thresholds frozen in the design
   bit7 smooth_bright  flat and not dark and mean Y > mid-grey (W1-like: skies / banding-prone gradients)
 """
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -45,6 +46,10 @@ except Exception:
 CELL = 16
 BACK_REACH = 8      # kContractBackRefs (TdV2Config.h:33)
 AHEAD_REACH = 6     # kContractAheadCeiling (TdV2Config.h:35)
+# Master-only cell classes are identical for every encode of a master with the same window (all tiers of one master
+# share the GOP length, so the first keyframe at/after 1 s is the same frame): computed once and reused from here.
+CLASS_CACHE = r"D:\testclips\td-step0\cls-cache"
+CLASS_CACHE_VERSION = 1  # bump when cell_feats / classify / thresholds change
 DARK_MAX = 64.0 + 0.15 * 876.0
 MID_GREY = 64.0 + 0.5 * 876.0
 BITS = dict(dark=1, flat=2, texture=4, edge=8, face=16, moving=32, chroma_edge=64, smooth_bright=128)
@@ -269,13 +274,17 @@ def prep_stream(sid, nwin, outroot):
     fps = dr.fps
     fr_info = []
     W = H = None
-    while True:
+    stop_at = None  # frames needed: window + look-ahead reach + true-peak neighbours (+-2), from the decoder key flags
+    while stop_at is None or len(fr_info) < stop_at:
         m, r = dm.next(), dr.next()
         if m is None or r is None:
             break
         if W is None:
             H, W = r["Y"].shape
         fr_info.append(dict(psnr=psnr(r["Y"], m["Y"]), key=r["key"], pict=r["pict"], pts=r["pts"]))
+        k = len(fr_info) - 1
+        if stop_at is None and r["key"] and k >= int(round(fps)):
+            stop_at = k + nwin + AHEAD_REACH + 6
     nfr = len(fr_info)
     for i, fi in enumerate(fr_info):
         fi["bits"] = dr.bits.get(fi["pts"], None)
@@ -324,19 +333,35 @@ def prep_stream(sid, nwin, outroot):
     for fi in fr_info:
         qm = qmed_t.get(fi["type"])
         fi["starved"] = bool((qm is not None and fi["qp"] is not None and fi["qp"] >= qm + 3) or fi["psnr"] <= p10)
-    # pass B: classes from the master for window frames
-    dm = Dec(st["master"])
-    feats, prev, i = [], None, 0
-    while i < end:
-        m = dm.next()
-        if m is None:
-            break
-        if i >= start:
-            feats.append(cell_feats(m, prev))
-        prev = m
-        i += 1
-    dm.close()
-    cls, thr = classify(feats)
+    # pass B: classes from the master for window frames (cached per master + window)
+    ck = os.path.join(CLASS_CACHE, "%s_%s__s%d_n%d_c%d_v%d" % (
+        os.path.splitext(os.path.basename(st["master"]))[0], hashlib.sha1(st["master"].lower().encode()).hexdigest()[:8],
+        start, nwin, CELL, CLASS_CACHE_VERSION))
+    if os.path.exists(ck + ".json") and os.path.exists(ck + ".u8"):
+        meta = json.load(open(ck + ".json"))
+        assert meta["master"] == st["master"] and meta["start"] == start and meta["nwin"] == nwin
+        cls = np.fromfile(ck + ".u8", np.uint8).reshape(nwin, meta["cells_h"], meta["cells_w"])
+        thr = meta["thr"]
+        print("%s: classes from cache %s" % (sid, ck), flush=True)
+    else:
+        dm = Dec(st["master"])
+        feats, prev, i = [], None, 0
+        while i < end:
+            m = dm.next()
+            if m is None:
+                break
+            if i >= start:
+                feats.append(cell_feats(m, prev))
+            prev = m
+            i += 1
+        dm.close()
+        cls, thr = classify(feats)
+        os.makedirs(CLASS_CACHE, exist_ok=True)
+        cls.tofile(ck + ".u8.tmp")
+        os.replace(ck + ".u8.tmp", ck + ".u8")
+        with open(ck + ".json", "w") as f:
+            json.dump(dict(master=st["master"], start=start, nwin=nwin, cells_h=int(cls.shape[1]), cells_w=int(cls.shape[2]),
+                           thr=thr), f)
     cls.tofile(os.path.join(od, "classes.u8"))
     ch, cw = cls.shape[1], cls.shape[2]
     area = {k: float(np.mean((cls & v) > 0)) for k, v in BITS.items()}

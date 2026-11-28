@@ -26,10 +26,14 @@ def main():
         ids = sorted(k for k in STREAMS if k.startswith(sel[:-1]))
     else:
         ids = sel.split(",")
-    for sid in ids:
-        lab = os.path.join(LAB, sid, "labels.json")
-        while not os.path.exists(lab):
-            time.sleep(60)  # prep_when_ready.py produces it when the encode is finished
+    todo = list(ids)
+    while todo:
+        # the first stream of the list whose labels exist (prep_when_ready.py writes them as encodes finish)
+        sid = next((s for s in todo if os.path.exists(os.path.join(LAB, s, "labels.json"))), None)
+        if sid is None:
+            time.sleep(60)
+            continue
+        todo.remove(sid)
         done = os.path.join(r"D:\testclips\td-step0\runs", run_id, sid, "run.txt")
         if os.path.exists(done):
             continue

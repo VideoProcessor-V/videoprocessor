@@ -15,7 +15,8 @@ def main():
     prefix = sys.argv[1]
     n = int(sys.argv[sys.argv.index("--frames") + 1]) if "--frames" in sys.argv else 120
     todo = [k for k in STREAMS if k.startswith(prefix)]
-    todo.sort(key=lambda k: (STREAMS[k]["prio"], k))
+    tier_rank = {"starved": 0, "atv": 1}
+    todo.sort(key=lambda k: (STREAMS[k]["prio"], tier_rank.get(STREAMS[k].get("tier"), 2), k))
     out = r"D:\testclips\td-step0\streams"
     while todo:
         progressed = False
@@ -31,6 +32,7 @@ def main():
                     print("FAILED", sid, e, flush=True)
                 todo.remove(sid)
                 progressed = True
+                break  # re-scan from the top: a higher-priority stream may have become ready meanwhile
         if not progressed:
             time.sleep(60)
 
