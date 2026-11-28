@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <Windows.h>
 
-class IRendererCallback;
+struct IRendererCallback;
 class ITimingClock;
 class IVideoRenderer;
 enum class VideoConversionOverride;

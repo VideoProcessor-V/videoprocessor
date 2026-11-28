@@ -34,7 +34,7 @@ namespace Vpv
 {
 	namespace Skeleton
 	{
-		class IExternalDemand;
+		struct IExternalDemand;
 	}
 }
 
