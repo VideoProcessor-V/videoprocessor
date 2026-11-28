@@ -6267,6 +6267,255 @@ namespace Tests
 			parseAndAssertLeg(rLaneOn, "", expect, expectLogLine, baseline);
 		}
 
+		// W6-2 (L-DET multi-clip real-clip replay suite): exercises real encoded clips from the
+		// configured real-clip manifest (RealClip::Manifest) across 24p film, dark animation, 59.94p
+		// native video, 3:2 pulldown, and 4K HDR10 PQ under scheduler default ON (empty config ""),
+		// asserting computed <= 1 per (frame, variant) (duplicates == 0) AND gpu-unattributed == 0,
+		// plus zero gaps / hidden copies. Emits `== ldet-replay ...` rows for tools/check_ldet_replay.py.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LDETRealClipReplaySuite)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LDETRealClipReplaySuite)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("LDETRealClipReplaySuite")) return;
+
+			const RealClip::Manifest manifest = RealClip::Manifest::Load();
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"LDETRealClipReplaySuite", manifest.Loaded(),
+				manifest.Loaded() ? std::string() : ("no clip manifest (" + manifest.error + ")")))
+				return;
+
+			struct ReplayClipCase
+			{
+				const char* name;
+				const char* clipId;
+				int width;
+				int height;
+				int rateNum;
+				int rateDen;
+				int decodeFrames;
+				double seconds;
+				double pqNits;
+				const char* expectUnits;
+			};
+			const ReplayClipCase cases[] = {
+				{ "tos_24p_1080p_sdr",       "tos_1920x800_24p",     1920, 1080, 24000, 1001, 64, 6.0,    0.0, "U3,U6,U7,U8,U10" },
+				{ "cosmos_24p_1080p_sdr",    "cosmos_1920x800_24p",  1920, 1080, 24000, 1001, 64, 6.0,    0.0, "U3,U6,U7,U8,U10" },
+				{ "meridian_60p_1080p_sdr",  "meridian_1920x800_60p",1920, 1080, 60000, 1001, 72, 5.0,    0.0, "U3,U6,U7,U8,U10" },
+				{ "tos_32pulldown_5994p_sdr","tos_32_5994p_3min",    1920, 1080, 60000, 1001, 72, 5.0,    0.0, "U3,U6,U7,U8,U10" },
+				{ "tos_4k_24p_hdr10",        "tos_1920x800_24p",     3840, 2160, 24000, 1001, 24, 5.0, 1000.0, "U3,U6,U7,U8,U10" },
+			};
+
+			const std::string clipFilter = RealClip::Env("VP_LDET_CLIPS");
+			auto clipSelected = [&clipFilter](const char* name) {
+				if (clipFilter.empty())
+					return true;
+				for (size_t at = 0; at <= clipFilter.size();)
+				{
+					size_t end = clipFilter.find(',', at);
+					if (end == std::string::npos)
+						end = clipFilter.size();
+					if (clipFilter.substr(at, end - at) == name)
+						return true;
+					at = end + 1;
+				}
+				return false;
+			};
+
+			auto loadV210Scaled = [&manifest](const std::string& id, int w, int h, int maxFrames,
+				std::vector<std::vector<BYTE>>& out, std::string& error) -> bool {
+				const RealClip::Clip* clip = manifest.Find(id);
+				if (!clip)
+				{
+					error = "clip " + id + " not in manifest";
+					return false;
+				}
+				RealClip::Decoder decoder;
+				const std::string filter = "scale=" + std::to_string(w) + ":-2,pad=" + std::to_string(w) + ":" + std::to_string(h)
+					+ ":(ow-iw)/2:(oh-ih)/2:black,format=yuv422p10le";
+				if (!decoder.OpenRaw(manifest, *clip, filter, "yuv422p10le", error))
+					return false;
+				const size_t lumaBytes = static_cast<size_t>(w) * h * 2;
+				const size_t chromaBytes = static_cast<size_t>(w / 2) * h * 2;
+				const size_t rowBytes = static_cast<size_t>((w + 47) / 48) * 128;
+				std::vector<uint8_t> raw;
+				out.clear();
+				for (int i = 0; i < maxFrames && decoder.NextRaw(raw, lumaBytes + 2 * chromaBytes); ++i)
+				{
+					const uint16_t* Y = reinterpret_cast<const uint16_t*>(raw.data());
+					const uint16_t* U = reinterpret_cast<const uint16_t*>(raw.data() + lumaBytes);
+					const uint16_t* V = reinterpret_cast<const uint16_t*>(raw.data() + lumaBytes + chromaBytes);
+					std::vector<BYTE> frame(rowBytes * h, 0);
+					for (int y = 0; y < h; ++y)
+					{
+						uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rowBytes * y);
+						const uint16_t* yl = Y + static_cast<size_t>(y) * w;
+						const uint16_t* ul = U + static_cast<size_t>(y) * (w / 2);
+						const uint16_t* vl = V + static_cast<size_t>(y) * (w / 2);
+						auto L = [&](int x) { return static_cast<uint32_t>(yl[(std::min)(x, w - 1)] & 0x3FF); };
+						auto Cb = [&](int x) { return static_cast<uint32_t>(ul[(std::min)(x, w / 2 - 1)] & 0x3FF); };
+						auto Cr = [&](int x) { return static_cast<uint32_t>(vl[(std::min)(x, w / 2 - 1)] & 0x3FF); };
+						for (int pack = 0; pack < (w + 5) / 6; ++pack)
+						{
+							const int x = pack * 6, c = pack * 3;
+							row[pack * 4 + 0] = Cb(c) | (L(x) << 10) | (Cr(c) << 20);
+							row[pack * 4 + 1] = L(x + 1) | (Cb(c + 1) << 10) | (L(x + 2) << 20);
+							row[pack * 4 + 2] = Cr(c + 1) | (L(x + 3) << 10) | (Cb(c + 2) << 20);
+							row[pack * 4 + 3] = L(x + 4) | (Cr(c + 2) << 10) | (L(x + 5) << 20);
+						}
+					}
+					out.push_back(std::move(frame));
+				}
+				decoder.Close();
+				if (out.empty())
+					error = "no frame decoded from " + id;
+				return !out.empty();
+			};
+
+			struct LdetEnvGuard
+			{
+				bool active = true;
+				LdetEnvGuard()
+				{
+					const std::wstring one = L"1";
+					SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", &one);
+					ComputeOnce::RefreshFromEnvironment();
+				}
+				void Clear()
+				{
+					if (active)
+					{
+						SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", nullptr);
+						ComputeOnce::RefreshFromEnvironment();
+						active = false;
+					}
+				}
+				~LdetEnvGuard() { Clear(); }
+			} computeOnceEnv;
+
+			int executed = 0;
+			int skipped = 0;
+			for (const ReplayClipCase& c : cases)
+			{
+				if (!clipSelected(c.name))
+					continue;
+				std::vector<std::vector<BYTE>> clip;
+				std::string error;
+				if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+					(std::string("LDETRealClipReplaySuite:") + c.name).c_str(),
+					loadV210Scaled(c.clipId, c.width, c.height, c.decodeFrames, clip, error), error))
+				{
+					++skipped;
+					continue;
+				}
+
+				g_harnessDolbyVision = false;
+				g_harnessPqSourceNits = c.pqNits;
+				g_harnessWidth = c.width;
+				g_harnessHeight = c.height;
+				g_harnessWindowWidth = c.width;
+				g_harnessWindowHeight = c.height;
+				g_harnessDvFrames = std::move(clip);
+
+				const int frames = static_cast<int>(g_harnessDvFrames.size());
+				FramePlan plan;
+				plan.rateNumerator = c.rateNum;
+				plan.rateDenominator = c.rateDen;
+				plan.step = [frames](int n) { FrameStep f; f.content = n % frames; return f; };
+				plan.captureTimes = { c.seconds * 0.5 };
+
+				// True default config "": exercises W6-1 scheduler default ON + P-11 demand-raising.
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", c.seconds, false, "", false, &plan);
+				g_harnessDvFrames.clear();
+				++executed;
+
+				size_t from = r.log.size();
+				for (size_t i = 0; i < r.log.size(); ++i)
+					if (r.log[i].find("Compute-once report (") != std::string::npos)
+						from = i;
+				std::string summary;
+				for (size_t i = from; i < r.log.size(); ++i)
+				{
+					const std::string& l = r.log[i];
+					if (l.find("Compute-once summary ") != std::string::npos)
+						summary = l;
+					if (l.find("Compute-once DUPLICATE ") != std::string::npos || l.find("Compute-once HIDDEN-COPY ") != std::string::npos
+						|| l.find("Compute-once gap ") != std::string::npos || l.find("Compute-once gpu UNATTRIBUTED ") != std::string::npos
+						|| l.find("Compute-once gpu HIDDEN-COPY ") != std::string::npos || l.find("Compute-once unit ") != std::string::npos)
+					{
+						Logger::WriteMessage(("   [" + std::string(c.name) + "] " + l + (l.empty() || l.back() != '\n' ? "\n" : "")).c_str());
+					}
+				}
+
+				auto field = [&summary](const char* name) {
+					const std::string key = std::string(" ") + name + " ";
+					const size_t at = summary.find(key);
+					return at == std::string::npos ? -1LL : std::atoll(summary.c_str() + at + key.size());
+				};
+				const long long duplicates = field("duplicates");
+				const long long unattributed = field("gpu-unattributed");
+				const long long passes = field("gpu-passes");
+				const long long gaps = field("gaps");
+				const long long hidden = field("hidden-copies");
+				const long long gpuHidden = field("gpu-hidden-copies");
+				const long long rulesMatched = field("gpu-rules-matched");
+
+				const std::string expect = RealClip::Env("VP_COMPUTE_ONCE_EXPECT").empty()
+					? std::string(c.expectUnits) : RealClip::Env("VP_COMPUTE_ONCE_EXPECT");
+				std::string missing;
+				for (size_t at = 0; at <= expect.size();)
+				{
+					size_t end = expect.find(',', at);
+					if (end == std::string::npos)
+						end = expect.size();
+					const std::string unit = expect.substr(at, end - at);
+					at = end + 1;
+					if (unit.empty())
+						continue;
+					bool seen = false;
+					for (size_t i = from; i < r.log.size() && !seen; ++i)
+						seen = r.log[i].find("Compute-once unit " + unit + " variant ") != std::string::npos;
+					if (!seen)
+						missing += (missing.empty() ? "" : ",") + unit;
+				}
+
+				const std::string hdrTag = c.pqNits > 0.0 ? ("pq" + std::to_string(static_cast<int>(c.pqNits))) : std::string("sdr");
+				Logger::WriteMessage(("== ldet-replay clip=" + std::string(c.name)
+					+ " source=" + std::string(c.clipId)
+					+ " dims=" + std::to_string(c.width) + "x" + std::to_string(c.height)
+					+ " rate=" + std::to_string(c.rateNum) + "/" + std::to_string(c.rateDen)
+					+ " hdr=" + hdrTag
+					+ " presented=" + std::string(r.presented ? "yes" : "NO")
+					+ " duplicates=" + std::to_string(duplicates)
+					+ " gpu-unattributed=" + std::to_string(unattributed)
+					+ " gpu-passes=" + std::to_string(passes)
+					+ " gaps=" + std::to_string(gaps)
+					+ " hidden-copies=" + std::to_string(hidden)
+					+ " gpu-hidden-copies=" + std::to_string(gpuHidden)
+					+ " gpu-rules-matched=" + std::to_string(rulesMatched)
+					+ " missing=" + (missing.empty() ? std::string("none") : missing) + "\n").c_str());
+
+				const std::string tagStr = std::string("[") + c.name + "] ";
+				const std::wstring wTag(tagStr.begin(), tagStr.end());
+				Assert::IsTrue(r.presented, (wTag + L"clip must present frames").c_str());
+				Assert::IsFalse(summary.empty(), (wTag + L"missing Compute-once summary in log").c_str());
+				Assert::IsTrue(passes > 0, (wTag + L"GPU attribution must see >0 passes").c_str());
+				Assert::IsTrue(rulesMatched > 0, (wTag + L"GPU attribution rules must match >0 passes").c_str());
+				Assert::IsTrue(missing.empty(), (wTag + L"expected units missing: " + std::wstring(missing.begin(), missing.end())).c_str());
+				Assert::AreEqual(0LL, duplicates, (wTag + L"computed <= 1 per (frame, variant) violated (duplicates > 0)").c_str());
+				Assert::AreEqual(0LL, unattributed, (wTag + L"gpuUnattributed must be 0").c_str());
+				Assert::AreEqual(0LL, gaps, (wTag + L"Compute-once gaps must be 0").c_str());
+				Assert::AreEqual(0LL, hidden, (wTag + L"CPU hidden-copies must be 0").c_str());
+				Assert::AreEqual(0LL, gpuHidden, (wTag + L"GPU hidden-copies must be 0").c_str());
+			}
+			computeOnceEnv.Clear();
+			if (executed == 0)
+			{
+				Assert::IsTrue(skipped > 0, L"VP_LDET_CLIPS matched no clips and no SKIP-NO-FOOTAGE occurred");
+			}
+		}
+
 		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceOnceRealClipAcceptance)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
