@@ -191,6 +191,44 @@ void AddEdgeBlankingRows(
     const std::function<QLabel*(const QString&)>& makeHelpLabel);
 }
 
+namespace ConfigEditorApply
+{
+int ResolveExternalDiskConflict(
+    QWidget* parent,
+    bool promptsEnabled,
+    bool& overwriteExternalChanges);
+void PruneUnusedSeededDefaults(
+    ConfigEditorCore::ConfigDocument& document,
+    bool seededMotionDefault,
+    bool seededOutputDisplayDefault);
+struct AsyncRemoteApplyArgs
+{
+    QWidget* receiver = nullptr;
+    QThread** remoteApplyThread = nullptr;
+    const ConfigurationRpcClient* remoteClient = nullptr;
+    std::unique_ptr<ConfigEditorCore::ConfigDocument>* document = nullptr;
+    std::shared_ptr<const ConfigEditorCore::ConfigDocument> rollback;
+    QStringList draftedActions;
+    bool testMode = false;
+    QString* configPath = nullptr;
+    bool* hasPendingMigrations = nullptr;
+    bool* dirty = nullptr;
+    QPushButton* saveButton = nullptr;
+    QPushButton* applyButton = nullptr;
+    std::function<void(bool)> setBusy;
+    std::function<void(const QString&, bool)> setStatus;
+    std::function<void()> updateValidationState;
+    std::function<void()> refreshSavedSnapshot;
+    std::function<void()> rebuildConfigurationShell;
+    std::function<void()> updateEffectSummary;
+    std::function<void(const QStringList&)> showDraftedActions;
+    std::function<void()> refreshConfigToggleShortcut;
+    std::function<QString(const QString&)> displayActionName;
+    std::function<void()> afterRemoteApply;
+};
+void StartAsyncRemoteApply(AsyncRemoteApplyArgs args);
+}
+
 namespace
 {
 // What an unset key in a Rendering profile ([vprenderer] and
@@ -1946,85 +1984,6 @@ void ConfigEditorWindow::runLoadMigrations()
         document_->requiresMigrationBackup = document_->existedAtLoad;
 }
 
-void ConfigEditorWindow::discardEdits()
-{
-    // The working copy is discarded without touching the file or signaling
-    // VideoProcessor.
-    dirty_ = false;
-    if (remoteClient_ && document_)
-    {
-        const std::string baseline = document_->loadedBytes;
-        document_->LoadBytes(configPath_.toStdWString(), baseline);
-        savedSnapshot_ = captureDocumentSnapshot(*document_);
-        seededMotionDefault_ = false;
-        seededOutputDisplayDefault_ = false;
-        // Hunt 3 (CFG7): the fold and empty-header removal a fresh load runs.
-        const bool migrated = configurationLoaded_ && foldLegacyInputPolicy();
-        dirty_ = migrated;
-        hasPendingMigrations_ = migrated;
-        if (migrated) document_->requiresMigrationBackup = document_->existedAtLoad;
-    }
-    else loadConfiguration();
-    runLoadMigrations();
-    rebuildConfigurationShell();
-}
-
-bool ConfigEditorWindow::configurationChangedOnDisk() const
-{
-    if (!document_ || remoteClient_ || noTarget_ || !configurationLoaded_ ||
-        document_->remoteSource || document_->path.empty())
-        return false;
-    QFile file(QString::fromStdWString(document_->path));
-    if (!file.exists()) return document_->existedAtLoad;
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    const QByteArray current = file.readAll();
-    if (!document_->existedAtLoad) return true;
-    return current.size() != static_cast<qsizetype>(document_->loadedBytes.size()) ||
-        std::memcmp(current.constData(), document_->loadedBytes.data(), document_->loadedBytes.size()) != 0;
-}
-
-bool ConfigEditorWindow::reloadIfChangedOnDisk()
-{
-    // Out-of-band edits (audit 2026-10-17): closing hides Config in the tray
-    // with the old document, so a later reveal reloads a clean editor whose
-    // file changed meanwhile. A dirty editor keeps its edits; saving asks.
-    if (dirty_ || remoteApplyThread_ || !configurationChangedOnDisk()) return false;
-    loadConfiguration();
-    runLoadMigrations();
-    rebuildConfigurationShell();
-    setStatus(QStringLiteral("The configuration changed outside Config; reloaded it."));
-    return true;
-}
-
-bool ConfigEditorWindow::resolveUnsavedEdits(const QString& action, bool reloadOnDiscard)
-{
-    if (!dirty_ || !promptsEnabled()) return true;
-    QMessageBox prompt(this);
-    prompt.setWindowTitle(QStringLiteral("Unsaved changes"));
-    prompt.setText(QStringLiteral("The configuration has unsaved changes."));
-    prompt.setInformativeText(QStringLiteral("Save them before %1, discard them, or keep editing?").arg(action));
-    prompt.setStandardButtons(QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
-    prompt.button(QMessageBox::Cancel)->setText(QStringLiteral("Keep editing"));
-    prompt.setDefaultButton(QMessageBox::Save);
-    const int answer = prompt.exec();
-    if (answer == QMessageBox::Save)
-        // A remote Apply finishes later and reports there; stay open meanwhile.
-        return saveChanges() && !dirty_;
-    if (answer == QMessageBox::Discard)
-    {
-        if (reloadOnDiscard) discardEdits();
-        else dirty_ = false;
-        return true;
-    }
-    return false;
-}
-
-void ConfigEditorWindow::requestExit()
-{
-    if (!resolveUnsavedEdits(QStringLiteral("exiting"), false)) return;
-    exitApplication();
-}
-
 void ConfigEditorWindow::migrateUnifiedColorOutputProfiles()
 {
     if (!configurationLoaded_ || !document_) return;
@@ -2660,78 +2619,6 @@ void ConfigEditorWindow::installProfileContextMenu(QListWidget* list,
 			if (menu.exec(list->viewport()->mapToGlobal(point)) == command)
 				runTargetCommand(group, name, enabled, false);
 		});
-}
-
-bool ConfigEditorWindow::liveProfileCommand(const QString& sectionPrefix,
-	const QListWidgetItem* item, QString& group, QString& name, bool& enabled,
-	QString& label) const
-{
-			if (!item) return false;
-			const QString section = item->data(Qt::UserRole).toString();
-			if (section.isEmpty()) return false;
-			// Group identity from Bill's ProfileGroups table (superseded by Bill);
-			// the out-parameter shape of our liveProfileCommand helper is kept.
-			const auto* identity = ProfileGroups::ForSection(sectionPrefix.toStdString());
-			group = identity ? QString::fromLatin1(identity->name) : QString();
-			if (group.isEmpty() ||
-				(section.compare(sectionPrefix, Qt::CaseInsensitive) != 0 &&
-				 !section.startsWith(sectionPrefix + u'.', Qt::CaseInsensitive)))
-				return false;
-			name = section.compare(sectionPrefix,
-				Qt::CaseInsensitive) == 0 ? QStringLiteral("base") :
-				section.mid(sectionPrefix.size() + 1);
-			const bool standard = group == QStringLiteral("standard_shaders");
-			const bool defaultShader = standard && name == QStringLiteral("base");
-			enabled = !standard || defaultShader ||
-				!item->data(ActiveProfileRole).toBool();
-			label = standard && !defaultShader ?
-				(enabled ? QStringLiteral("Enable in VP") :
-					QStringLiteral("Disable in VP")) :
-				QStringLiteral("Activate in VP");
-			return true;
-}
-
-QPushButton* ConfigEditorWindow::addLiveToggle(QListWidget* list, const QString& sectionPrefix)
-{
-	auto* toggle = new QPushButton(QStringLiteral("Switch on in VP"));
-	toggle->setObjectName(controlName(sectionPrefix, QStringLiteral("live_toggle")));
-	toggle->setAccessibleDescription(QStringLiteral(
-		"Switches the selected profile in the running VideoProcessor, using its saved configuration."));
-	toggle->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-	for (ProfileListBinding& binding : activeProfileLists_)
-		if (binding.list == list) binding.liveToggle = toggle;
-	connect(toggle, &QPushButton::clicked, this, [this, list, sectionPrefix]
-	{
-		QString group, name, label;
-		bool enabled = true;
-		if (liveProfileCommand(sectionPrefix, list->currentItem(), group, name, enabled, label))
-			runTargetCommand(group, name, enabled, false);
-	});
-	connect(list, &QListWidget::currentItemChanged, this, [this] { refreshLiveToggles(); });
-	return toggle;
-}
-
-void ConfigEditorWindow::refreshLiveToggles()
-{
-	for (const ProfileListBinding& binding : activeProfileLists_)
-	{
-		if (!binding.liveToggle || !binding.list) continue;
-		const QListWidgetItem* item = binding.list->currentItem();
-		QString group, name, label;
-		bool enabled = true;
-		const bool command = liveProfileCommand(binding.sectionPrefix, item, group, name, enabled, label);
-		const bool standard = group == QStringLiteral("standard_shaders") && name != QStringLiteral("base");
-		const bool active = item && item->data(ActiveProfileRole).toBool();
-		QString text = standard ? (active ? QStringLiteral("Switch off in VP") :
-			QStringLiteral("Switch on in VP")) :
-			(active ? QStringLiteral("In use in VP") : QStringLiteral("Use in VP"));
-		const bool usable = command && !noTarget_ && !manualCommandThread_ && (standard || !active);
-		if (binding.liveToggle->text() != text) binding.liveToggle->setText(text);
-		binding.liveToggle->setEnabled(usable);
-		binding.liveToggle->setToolTip(noTarget_ ?
-			QStringLiteral("Start VideoProcessor (or choose it as the target) to switch this live.") :
-			QStringLiteral("Takes effect in VideoProcessor at once and is remembered when VP restarts."));
-	}
 }
 
 void ConfigEditorWindow::installActionContextMenu(QListWidget* list)
@@ -4262,36 +4149,20 @@ bool ConfigEditorWindow::saveChanges(std::function<void()> afterRemoteApply)
         setStatus(QStringLiteral("Still applying on the target; wait for it to finish."));
         return false;
     }
-    // Audit 2026-10-17: the file changed on disk after it was loaded (a hand
-    // edit, another tool): ask instead of silently overwriting it.
     bool overwriteExternalChanges = false;
     if (!remoteClient_ && configurationChangedOnDisk())
     {
-        if (!promptsEnabled()) overwriteExternalChanges = true;   // tests without prompts: as before
-        else
+        if (const int conflictAction = ConfigEditorApply::ResolveExternalDiskConflict(
+            this, promptsEnabled(), overwriteExternalChanges); conflictAction != 0)
         {
-            QMessageBox prompt(this);
-            prompt.setWindowTitle(QStringLiteral("Configuration changed on disk"));
-            prompt.setText(QStringLiteral("VideoProcessor.cfg changed outside Config after it was loaded."));
-            prompt.setInformativeText(QStringLiteral("Reload it (your unsaved edits are discarded), overwrite it "
-                "with your edits (the other changes are lost), or cancel and keep editing."));
-            prompt.setStandardButtons(QMessageBox::Reset | QMessageBox::Save | QMessageBox::Cancel);
-            prompt.button(QMessageBox::Reset)->setText(QStringLiteral("Reload"));
-            prompt.button(QMessageBox::Save)->setText(QStringLiteral("Overwrite"));
-            prompt.setDefaultButton(QMessageBox::Cancel);
-            const int answer = prompt.exec();
-            if (answer == QMessageBox::Reset)
+            if (conflictAction == 1)
             {
                 discardEdits();
                 setStatus(QStringLiteral("Reloaded the configuration from disk; your edits were discarded."));
                 return false;
             }
-            if (answer != QMessageBox::Save)
-            {
-                setStatus(QStringLiteral("Not saved: the configuration changed on disk. Reload or overwrite it."), true);
-                return false;
-            }
-            overwriteExternalChanges = true;
+            setStatus(QStringLiteral("Not saved: the configuration changed on disk. Reload or overwrite it."), true);
+            return false;
         }
     }
     // audit 2026-10-16: canonical shortcut spelling and disabled action drafts
@@ -4338,29 +4209,7 @@ bool ConfigEditorWindow::saveChanges(std::function<void()> afterRemoteApply)
         }
     }
 
-    // The Motion page's starting profile was added only to show it: not
-    // written while it holds no settings (audit 2026-10-17), unless it is the
-    // only VP Renderer section (its header marks the unified layout that
-    // [general]'s startup keys are validated with).
-    if (seededMotionDefault_ &&
-        document_->SectionSettings("vprenderer.motion.Default").empty() &&
-        document_->SectionNamesWithPrefix("vprenderer").size() > 1)
-        document_->RemoveSection("vprenderer.motion.Default");
-
-    // The Display page's starting profile, likewise: not written while it holds only the defaults.
-    if (seededOutputDisplayDefault_)
-    {
-        const auto settings = document_->SectionSettings("output_display.Default");
-        const auto only = [&settings](const char* key, const char* want)
-        {
-            for (const auto& setting : settings)
-                if (ConfigFile::NormalizeName(setting.first) == key) return ConfigFile::Trim(setting.second) == want;
-            return false;
-        };
-        if (settings.size() == 3 && only("mode_policy", "auto") && only("restore_previous_mode", "true") &&
-            only("monitor", "auto") && document_->SectionNamesWithPrefix("output_display").size() == 1)
-            document_->RemoveSection("output_display.Default");
-    }
+    ConfigEditorApply::PruneUnusedSeededDefaults(*document_, seededMotionDefault_, seededOutputDisplayDefault_);
 
     // Saving is also the boundary at which an unfinished enabled action becomes
     // a draft.  Do not make users discover every required action field merely
@@ -4414,159 +4263,20 @@ bool ConfigEditorWindow::saveChanges(std::function<void()> afterRemoteApply)
     };
 	if (remoteClient_)
 	{
-		// audit 2026-10-16: VP may take up to about a minute to answer an
-		// Apply. Run it on a worker thread (like runTargetCommand) with a
-		// copy of the stateless client, and keep the editor locked meanwhile
-		// so the document cannot change under the request.
-		// Second pass (audit 2026-10-16):
-		// - ValidateCandidate skips remote documents, so the local drafting
-		//   loop above never sees an unfinished action. The worker drafts on
-		//   VP's own "[actions.x] ..." rejection and applies again (once per
-		//   action).
-		// - On a receive timeout it reads the target's configuration back: if
-		//   it already equals the candidate the Apply took effect.
-		// - The worker captures no window state, so exit can leave it running.
-		struct Outcome
-		{
-			bool ok = false;
-			bool timedOut = false;
-			bool confirmedAfterTimeout = false;
-			bool targetRead = false;
-			ConfigurationRpcClient::ApplyResult applied;
-			std::string error;
-			std::string targetPath;
-			std::string targetBytes;
-			std::string candidate;
-			std::vector<std::string> draftedSections;
-			ConfigEditorCore::ConfigDocument document;
-		};
-		const auto outcome = std::make_shared<Outcome>();
-		outcome->document = *document_;
-		const ConfigurationRpcClient client = *remoteClient_;
-		const std::string baseline = document_->loadedBytes;
-		remoteApplyThread_ = QThread::create([client, baseline, outcome]
-		{
-			const size_t maximumDrafts = outcome->document.SectionNamesWithPrefix("actions").size();
-			const std::regex actionError(R"(\[(actions\.[^\]]+)\] (?!enabled(?: |$)))");
-			for (size_t attempt = 0; attempt <= maximumDrafts; ++attempt)
-			{
-				outcome->candidate = outcome->document.Serialize();
-				outcome->error.clear();
-				outcome->ok = client.ApplyConfig(baseline, outcome->candidate, outcome->applied, outcome->error);
-				if (outcome->ok || ConfigurationRpcClient::IsTimeoutError(outcome->error)) break;
-				std::smatch match;
-				if (!std::regex_search(outcome->error, match, actionError)) break;
-				const std::string section = match[1].str();
-				const std::string enabled = ConfigFile::NormalizeName(
-					ConfigFile::Trim(outcome->document.Get(section.c_str(), "enabled")));
-				if (enabled == "false" || enabled == "0" || enabled == "no" || enabled == "off") break;
-				if (!outcome->document.SetKnown(section, "enabled", "false")) break;
-				outcome->draftedSections.push_back(section);
-			}
-			if (!outcome->ok && ConfigurationRpcClient::IsTimeoutError(outcome->error))
-			{
-				outcome->timedOut = true;
-				std::string readError;
-				outcome->targetRead = client.GetConfig(outcome->targetPath, outcome->targetBytes, readError);
-				outcome->confirmedAfterTimeout = outcome->targetRead && outcome->targetBytes == outcome->candidate;
-			}
+		ConfigEditorApply::StartAsyncRemoteApply({
+			this, &remoteApplyThread_, remoteClient_.get(), &document_, rollback, draftedActions, testMode_,
+			&configPath_, &hasPendingMigrations_, &dirty_, saveButton_, applyButton_,
+			[this](bool busy) { setRemoteApplyBusy(busy); },
+			[this](const QString& message, bool error) { setStatus(message, error); },
+			[this] { updateValidationState(); },
+			[this] { savedSnapshot_ = captureDocumentSnapshot(*document_); },
+			[this] { rebuildConfigurationShell(); },
+			[this] { updateEffectSummary(); },
+			showDraftedActions,
+			[this] { refreshConfigToggleShortcut(); },
+			[](const QString& section) { return displayName(section, QStringLiteral("actions")); },
+			std::move(afterRemoteApply)
 		});
-		remoteApplyThread_->setParent(this);
-		QThread* worker = remoteApplyThread_;
-		setRemoteApplyBusy(true);
-		setStatus(QStringLiteral("Applying on the target… VP can take up to a minute to answer."));
-		connect(worker, &QThread::finished, this, [this, worker, outcome, rollback,
-			draftedActions, showDraftedActions, afterRemoteApply]
-		{
-			if (remoteApplyThread_ == worker) remoteApplyThread_ = nullptr;
-			worker->deleteLater();
-			setRemoteApplyBusy(false);
-			if (!document_) return;
-			if (!outcome->ok && !outcome->confirmedAfterTimeout)
-			{
-				*document_ = *rollback;
-				updateValidationState();
-				if (!outcome->timedOut)
-				{
-					setStatus(QString::fromUtf8(outcome->error), true);
-					return;
-				}
-				if (!outcome->targetRead)
-				{
-					setStatus(QStringLiteral("VP did not answer in time and its configuration could not be read back; "
-						"the outcome is unknown. Check VP and reload its configuration before applying again."), true);
-					return;
-				}
-				// VP may still apply the change after this answer: offer the
-				// target's current configuration instead of a blind retry.
-				bool reload = false;
-				if (!testMode_)
-				{
-					QMessageBox prompt(this);
-					prompt.setWindowTitle(QStringLiteral("Apply not confirmed"));
-					prompt.setText(QStringLiteral("VP did not confirm the Apply in time, and its configuration does not "
-						"match your edits yet. VP may still be applying them."));
-					prompt.setInformativeText(QStringLiteral("Reload the target's current configuration (your unapplied "
-						"edits are discarded), or keep your edits and check VP before applying again."));
-					auto* reloadButton = prompt.addButton(QStringLiteral("Reload from VP"), QMessageBox::AcceptRole);
-					prompt.addButton(QStringLiteral("Keep my edits"), QMessageBox::RejectRole);
-					prompt.exec();
-					reload = prompt.clickedButton() == reloadButton;
-				}
-				if (!reload)
-				{
-					setStatus(QStringLiteral("VP did not confirm the Apply; the outcome is unknown. Check VP and reload "
-						"its configuration before applying again."), true);
-					return;
-				}
-				configPath_ = QString::fromUtf8(outcome->targetPath);
-				document_->LoadBytes(configPath_.toStdWString(), outcome->targetBytes);
-				savedSnapshot_ = captureDocumentSnapshot(*document_);
-				hasPendingMigrations_ = false;
-				dirty_ = false;
-				rebuildConfigurationShell();
-				setStatus(QStringLiteral("Reloaded the target's current configuration."));
-				return;
-			}
-			*document_ = outcome->document;
-			QStringList drafted = draftedActions;
-			for (const std::string& section : outcome->draftedSections)
-				drafted.push_back(displayName(QString::fromStdString(section), QStringLiteral("actions")));
-			document_->loadedBytes = outcome->candidate;
-			document_->requiresMigrationBackup = false;
-			dirty_ = false;
-			if (saveButton_) saveButton_->setEnabled(true);
-			if (applyButton_) applyButton_->setEnabled(false);
-			savedSnapshot_ = captureDocumentSnapshot(*document_);
-			if (auto* notice = findChild<QLabel*>(QStringLiteral("rendererNoInheritanceNote")))
-			{
-			    notice->setProperty("migrationAcknowledged", true);
-			    notice->hide();
-			}
-			updateEffectSummary();
-			showDraftedActions(drafted);
-			showCanonicalShortcutSpelling(this);
-			refreshConfigToggleShortcut();
-			QString message;
-			if (outcome->confirmedAfterTimeout)
-				message = QStringLiteral("Saved on target: VP answered slowly, and its configuration now matches your edits.");
-			else
-			{
-				const QString applied = outcome->applied.status == 0 ?
-					QStringLiteral("Saved on target for next start") :
-					outcome->applied.status == 1 ? QStringLiteral("Applied on target") :
-					QStringLiteral("Saved on target; reset or restart requested");
-				message = QStringLiteral("%1: %2.").arg(applied,
-					QString::fromUtf8(outcome->applied.action));
-			}
-			if (!drafted.isEmpty())
-				message += QStringLiteral(" Incomplete action%1 %2 saved as disabled draft%1.")
-					.arg(drafted.size() == 1 ? QString() : QStringLiteral("s"),
-						drafted.join(QStringLiteral(", ")));
-			setStatus(message);
-			if (afterRemoteApply) afterRemoteApply();
-		});
-		worker->start();
 		return false;
 	}
     // Any pending migration keeps a copy of the original file (audit 2026-10-17).

@@ -68,7 +68,10 @@
     "src/VP-V/modules/control/config/editor/Migrations.cpp",
     "src/VP-V/modules/control/config/editor/SharpResidualMigration.h",
     "src/VP-V/modules/control/config/editor/VpvAppMainHelpers.cpp",
+    "src/VP-V/modules/control/config/editor/VpvEditorLifecycle.cpp",
     "src/VP-V/modules/control/config/editor/VpvFormHelpers.cpp",
+    "src/VP-V/modules/control/config/editor/VpvProfileLiveToggle.cpp",
+    "src/VP-V/modules/control/config/editor/VpvRemoteApply.cpp",
     "src/VP-V/modules/control/config/editor/VpvShortcutValidation.cpp",
     "src/VP-V/modules/control/config/editor/VpvStandardShaderSettings.cpp"
   ],
