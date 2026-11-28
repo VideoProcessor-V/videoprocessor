@@ -19,7 +19,7 @@ Counts: R 21, X 7, N 9, NP 31.
 | **P6** p6_entrance_ahead | - | - | P0 | NP | no production producer |
 |  |  |  | P3 | NP | no production producer |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>PairGlobalFill.h | P4 | X | outside-acquire: CameraExtension.cpp:167; CameraExtension.cpp:210; CameraExtension.cpp:227 |
-|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:245; CameraExtension.cpp:482; CameraExtension.cpp:648 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
+|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:245; CameraExtension.cpp:496; CameraExtension.cpp:658 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | X | partial: CameraLabelFill.cpp:106; CameraLabelFill.cpp:236 |
 |  |  |  | P7f | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:68 |
 | **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp<br>CameraSmoother.cpp | P7 lead2 | X | outside-acquire: CameraLinkCore.cpp:412; CameraLinkCore.cpp:544; CameraLinkCore.cpp:873 |

@@ -382,12 +382,12 @@
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       482,
+       496,
        "if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       648,
+       658,
        "if (engine->SeedFieldOf(s, sf))"
       ]
      ],
