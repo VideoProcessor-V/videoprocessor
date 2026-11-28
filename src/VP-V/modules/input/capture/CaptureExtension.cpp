@@ -390,7 +390,11 @@ namespace Vpv
 				return false;
 			const std::shared_ptr<HostEntry> entry = Find(c.host);
 			if (entry)
+			{
 				entry->sourceRing.ReleaseGraveyard();
+				if (entry->view)
+					entry->view->OnEntrance();
+			}
 			return false;
 		}
 

@@ -4985,8 +4985,6 @@ struct LibplaceboVideoRenderer::Impl
 	double renderAheadChainWantedSince = -1.0;               // another depth wanted since (RenderAheadNow)
 	AlphaD3D11FrameGpuTimer renderAheadExtraTimer, renderAheadEstimateTimer;   // X and E on the GPU
 	bool renderAheadTimersReady = false;
-	unsigned long long& renderAheadIntervalPresents = renderAheadPresenter.intervalPresents;   // VPV-HOOK
-	int& renderAheadLastMainInterval = renderAheadPresenter.lastMainInterval;   // VPV-HOOK
 	// Render-ahead without DXGI frame statistics (follow-up 2026-10-17): the display
 	// rate the extras plan with (renderAheadPresenter.displayRate), the system candidates (re-read
 	// every 2 s), the last-resort vblank cadence, and lateness seen by QPC (no
@@ -6354,7 +6352,6 @@ struct LibplaceboVideoRenderer::Impl
 		if (!outputResourcesRetired)
 		{
             nlsPreparation.Stop();
-            rebaseWarmup.Stop(); // VPV-HOOK
             subtitlePipelinePreparation.Stop();
             pictureProofWorker.Stop();
             lookaheadMeasurementWorker.Stop();
@@ -20525,8 +20522,6 @@ releaseDriftBaseRetention =
             hdrPeakAnalysisMotionProtectionPixels=SubtitleHdrProtectionPixels(relocatedSubtitle,true,
                 hdrTrustedPicture.top,hdrTrustedPicture.bottom);
 
-		Vpv::HostAccess::PlanMotionProducer(*this);   // VPV-HOOK
-
 		RendererExtension::NotifyEntrance(this, static_cast<int64_t>(sourceSequence), static_cast<int64_t>(nextSourceSequence), static_cast<int64_t>(frameGeneration), &renderImage, &target, width, height, cadenceRepeat, captureRateHz);   // VPV-HOOK: the Entrance phase (GPU work, entrance planning; fan-out, observers only)
 		PlanEntrance(renderImage, target, image, sourceSequence, captureRateHz, nominalSourceRateHz, state);   // VPV-HOOK P4 e: the entrance planner (EntrancePlanner.inl): re-base factor, deband and detail-restore parameters; owner REVERT 2026-11-12: called in Original too (feeds the source-resolution monitor as before P4, 77fe0397e); the body stops before the VP-V stages there
 
@@ -21230,7 +21225,6 @@ releaseDriftBaseRetention =
 		passTimerHook.CpuMark("render: submit + present (may wait for the swap chain)", PassTimers::Kind::CpuWait);
 		passTimerHook.CpuEnd();
 		entranceSpans.Poll(passTimerHook.acc);   // T2: finished entrance spans (never waits)
-		PassTimers::Inbox::Motion().DrainInto(passTimerHook.acc);   // VPV-HOOK
 		{
 			const std::string readout = passTimerHook.DueReadout(
 				std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count());
@@ -24917,9 +24911,6 @@ bool LibplaceboVideoRenderer::GetPresentationTargetTiming(
 		std::memory_order_relaxed);
 	return m_presentationTargetTimingKnown.load(std::memory_order_acquire);
 }
-
-bool LibplaceboVideoRenderer::InvokeModuleCommand(const char* module, const char* command, CString& reply) // VPV-HOOK
-{ std::string text; const bool handled = RendererExtension::CommandFor(m_impl.get(), module, command, text); reply = CString(text.c_str()); return handled; } // VPV-HOOK
 
 bool LibplaceboVideoRenderer::GetPresentationTimingStatus(CString& status) const
 {

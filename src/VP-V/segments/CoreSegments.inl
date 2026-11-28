@@ -101,6 +101,7 @@ void LibplaceboVideoRenderer::Impl::ReportRenderErrors()
         if (calibration.engaged) EngageFallback(calibration.id.c_str(), calibration.reason);
         SyncFallback(calibrationHost.SlopeFallbackDecision());
     }
+    PassTimers::Inbox::Motion().DrainInto(passTimerHook.acc);
 }
 
 static void TraceFrameHookList(const void* renderer, const pl_render_params& frameParams,

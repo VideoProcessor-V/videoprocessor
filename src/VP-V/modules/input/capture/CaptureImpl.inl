@@ -34,6 +34,7 @@ void LibplaceboVideoRenderer::Impl::CaptureApplySettings()
 // Retire path), as before.
 void LibplaceboVideoRenderer::Impl::CaptureReleaseGpu()
 {
+	rebaseWarmup.Stop();   // FX-RB: stop warm-up worker before SaveShaderCache / pl_d3d11_destroy / pl_cache_destroy
 	if (!d3d11)
 		return;
 				captureUnpack.reset();   // its textures and dispatch, before the device
