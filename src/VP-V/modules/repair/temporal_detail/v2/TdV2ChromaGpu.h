@@ -2693,7 +2693,9 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     float cRawBase = C[k][partner] - gTerm;
                     float cRaw = cRawBase;
                     float upperCap = max(0.0, min(C[k][k], C[partner][partner]));
-                    betaBiPred = td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
+                    // Carbon Pass-5 HIGH-3: an unidentified grid has no M band to prove the pair is aligned, so coarse-only
+                    // keeps the classical A3 c of CPU Branch A (no bi-prediction lift).
+                    betaBiPred = coarseOnly ? 0.0 : td_bipred_indicator(C[k][k], C[partner][partner], C[k][partner], nEff, TD_BASE_QUANT_VAR * bGain);
                     if (betaBiPred > 0.0 && hasOwnCM)
                     {
                         float rEmK = (k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z);

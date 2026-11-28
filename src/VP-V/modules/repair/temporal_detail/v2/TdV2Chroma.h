@@ -2336,17 +2336,31 @@ namespace TdV2
 			}
 
 			// CHR-HIGH-2: Per-cell AQ step scale (1:1 parity with GPU chroma; gated behind cfg_.enableAqStepScaling per M-6).
+			// Carbon Pass-5 HIGH-1: a non-finite or non-positive scale fails closed exactly like the GPU chroma engine and the
+			// luma engine (scale 0, cell flagged non-finite, visible NonFiniteClosure, zero weights and bound in both branches),
+			// never a silent 1.0.
 			const double maxAllowedStepScale = cfg_.enableAqStepScaling ? kCellStepScaleMax : 1.0;
 			std::vector<double> cellStepScales(numCells, 1.0);
+			std::vector<uint8_t> badStepScaleCell(numCells, 0u);
 			if (!in.cellStepScale.empty())
 			{
 				for (size_t ci = 0; ci < numCells && ci < in.cellStepScale.size(); ++ci)
 				{
 					const double sc = in.cellStepScale[ci];
 					if (std::isfinite(sc) && sc > 0.0)
+					{
 						cellStepScales[ci] = (std::max)(kCellStepScaleMin, (std::min)(maxAllowedStepScale, sc));
+					}
+					else
+					{
+						cellStepScales[ci] = 0.0;
+						badStepScaleCell[ci] = 1u;
+						if (standIns != nullptr)
+							standIns->Engage(StandInKind::NonFiniteClosure, "TdV2ChromaEngine non-finite or non-positive cellStepScale");
+					}
 				}
 			}
+			auto isBadStepScaleCell = [&](size_t cellIdx) -> bool { return badStepScaleCell[cellIdx] != 0u; };
 
 			// =========================================================================
 			// Branch A: Unidentified coded grid -> Visible coarse-band-only chroma mode
@@ -2426,7 +2440,7 @@ namespace TdV2
 				};
 				std::vector<CoarseRef> cRefs;
 				cRefs.reserve(2);
-				std::vector<uint8_t> nonFiniteCellFlag(numCells, 0u);
+				std::vector<uint8_t> nonFiniteCellFlag(badStepScaleCell); // HIGH-1: bad step-scale cells start closed
 				std::vector<uint8_t> singleRefA2CellFlag(numCells, 0u);
 				std::vector<uint8_t> singularCellFlag(numCells, 0u);
 
@@ -2549,6 +2563,13 @@ namespace TdV2
 							// Pass-1 face / non-rigid mask (H13) and rack-focus/bokeh L-band veto (LOW-3): skip cell solve so cellW[k][cIdx] stays 0.0.
 							if (isFaceMaskedCell(cIdx) || isFocusVetoedBand(cIdx, 0))
 								continue;
+							// HIGH-1: a bad step scale closes the cell (weights and bound 0), as the GPU coarse-only solve does.
+							if (isBadStepScaleCell(cIdx))
+							{
+								cellOwnErrU[cIdx] = 0.0;
+								continue;
+							}
+							const double cellStepScaleSq = cellStepScales[cIdx] * cellStepScales[cIdx];
 
 							double cellGrainVar = 0.0;
 							bool hasCellGrainPrior = false;
@@ -2711,9 +2732,10 @@ namespace TdV2
 							double cVec[kMaxBlendRefs] = {};
 							for (int k = 0; k < K; ++k)
 							{
-								// Unit-sum low-pass DC transfer gain = (sum G_sigma)^2 = 1.0 (Rule 1),
-								// capped to [0, C[k][k]] per Plan L81 (c_k <= E[(e_0 - e_k)^2] = C_kk).
-								const double cA2 = (std::min)(EstimateC_A2(a2Stats, cRefs[k].isExactCopy), C[k][k]);
+								// Unit-sum low-pass DC transfer gain = (sum G_sigma)^2 = 1.0 (Rule 1) times the cell's AQ step scale
+								// squared (HIGH-1: 1:1 with the GPU coarse-only cA2Step), capped to [0, C[k][k]] per Plan L81
+								// (c_k <= E[(e_0 - e_k)^2] = C_kk).
+								const double cA2 = (std::min)(EstimateC_A2(a2Stats, cRefs[k].isExactCopy) * cellStepScaleSq, C[k][k]);
 								double cA1 = cA2;
 								if (K >= 2)
 								{
@@ -2733,8 +2755,9 @@ namespace TdV2
 							}
 
 							// PROD-CPU-GPU-BUG-6B: Per-cell coarse-band own-error variance U_L(block) for honest statistical limit.
-							// Unit-sum low-pass DC transfer = 1.0 (Rule 1), or per-cell mean(cVec) when enableA2eEmpiricalPrior is active.
-							double blockOwnU = a2Stats.valid ? a2Stats.totalVar : 0.0;
+							// Unit-sum low-pass DC transfer = 1.0 (Rule 1) times the step scale squared (HIGH-1, as the GPU),
+							// or per-cell mean(cVec) when enableA2eEmpiricalPrior is active.
+							double blockOwnU = a2Stats.valid ? a2Stats.totalVar * cellStepScaleSq : 0.0;
 							if (cfg_.enableA2eEmpiricalPrior)
 							{
 								double sumC = 0.0;
@@ -3069,7 +3092,7 @@ namespace TdV2
 			};
 			std::vector<WarpedChromaRef> refs;
 			refs.reserve(kMaxBlendRefs);
-			std::vector<uint8_t> nonFiniteCellFlag(numCells, 0u);
+			std::vector<uint8_t> nonFiniteCellFlag(badStepScaleCell); // HIGH-1: bad step-scale cells start closed
 			std::vector<uint8_t> singleRefA2CellFlag(numCells, 0u);
 			std::vector<uint8_t> singularCellFlag(numCells, 0u);
 
@@ -4158,7 +4181,9 @@ namespace TdV2
 										cm.cIvBetaBiPred[ai] = blurrierC ? 0.0 : betaBiPred;
 										cm.cIvSeSq[ai] = SamplingVarianceOfCrossMoment(cm.C[ai][ai], cm.C[partner][partner], cm.C[ai][partner], nEff);
 										cm.cIvClipped[ai] = (cm.cIvRaw[ai] <= 0.0) ? 0.0 : (cm.cIvRaw[ai] < effUpperCap ? cm.cIvRaw[ai] : effUpperCap);
-										if (!contributed && !refs[static_cast<size_t>(k)].isExactCopy && !isFocusVetoedBand(cIdx, b))
+										// HIGH-1: a bad step-scale cell never feeds the frame A2e prior (GPU EB prep excludes it too).
+										if (!contributed && !refs[static_cast<size_t>(k)].isExactCopy && !isFocusVetoedBand(cIdx, b) &&
+										    !isBadStepScaleCell(cIdx))
 										{
 											const double mGate = (b == 0)
 												? refs[static_cast<size_t>(k)].motionGate.gateL[cIdx]
@@ -4206,7 +4231,7 @@ namespace TdV2
 							size_t cnt[kA2eActivityClasses] = {};
 							for (size_t ci = 0; ci < numCells; ++ci)
 							{
-								if (isFaceMaskedCell(ci) || isFocusVetoedBand(ci, b)) continue;
+								if (isFaceMaskedCell(ci) || isFocusVetoedBand(ci, b) || isBadStepScaleCell(ci)) continue;
 								const ChromaCellBandMom& cm = cellMom[b][ci];
 								if (cm.sampleCount == 0) continue;
 								const int ac = static_cast<int>(cellActivityClass[ci]);
@@ -4246,6 +4271,18 @@ namespace TdV2
 					{
 						if (isFaceMaskedCell(cIdx))
 							continue;
+						// HIGH-1: a bad step scale closes the cell in every band (weights, including reused luma weights,
+						// and the own-error bound 0), as the GPU C2B solve and C3 bound do.
+						if (isBadStepScaleCell(cIdx))
+						{
+							for (int b = 0; b < 3; ++b)
+							{
+								cellOwnErrU[b][cIdx] = 0.0;
+								for (int k = 0; k < K; ++k)
+									cellW[b][k][cIdx] = 0.0;
+							}
+							continue;
+						}
 						const double cellGrainVar = cellRetainedGrain[cIdx];
 						const double cellOwnGrainVar = cellOwnGrainVarArr[cIdx];
 						const double cellStepScaleVal = cellStepScales[cIdx];
@@ -4723,7 +4760,7 @@ namespace TdV2
 										const double lx = in.siting.CodedToLumaX(static_cast<double>(bx + i), cSubX);
 										const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 										const size_t bCellIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-										if (isFaceMaskedCell(bCellIdx) || isFocusChangeCell(bCellIdx) ||
+										if (isFaceMaskedCell(bCellIdx) || isFocusChangeCell(bCellIdx) || isBadStepScaleCell(bCellIdx) ||
 										    (isDefocusedCell(bCellIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
 										{
 											outCodedDelta.at(bx + i, by + j) = 0.0;

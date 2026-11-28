@@ -6710,16 +6710,16 @@ for (int subY = 0; subY < subTiles; ++subY)
 
                 float candOutVal = (badRecOrClean || badD || dRaw == 0.0) ? recV : (newClean + (recV - cleanV));
                 float fineDiffVal = inFullH - outFullH;
+                // HIGH-2: with a clean split the Lever-3 projection is only known in Part 2, so cells > 16 px store there.
 #if TD_SAME_CLEAN_REC
                 if (deferSmoothGuard && !shadowMode)
-#else
-                if (deferSmoothGuard && !shadowMode && subTiles > 1)
-#endif
                 {
                     // Store (candOut, fineDiff) directly to RG32F scratch so Pass 4B needs ZERO G_fine re-blur!
                     imageStore(out_y, p, vec4(candOutVal, fineDiffVal, 0.0, 0.0));
                 }
-                else if (subTiles == 1)
+                else
+#endif
+                if (subTiles == 1)
                 {
                     regRecY = recV;
                     regCandOut = candOutVal;
@@ -6862,15 +6862,16 @@ if (tid == 0)
         float invC = 1.0 / totCnt;
 
         // Pass 5 (Lever 3): Temporal-coherent ownGrain overshoot de-duplication (1:1 CPU parity).
+        // HIGH-4: uncapped 3-sigma rMin; abstain when the 6-sigma ramp end exceeds |corr| <= 1 (too few samples).
         if (hasCleanSplit && totCovGd > 0.0 && totVarD > TD_NUM_FLOOR)
         {
             float meanVarG = totOgE * invC;
             float meanVarD = totVarD * invC;
             float meanCovGd = totCovGd * invC;
-            if (meanVarG > 2.0 * TD_BASE_QUANT_VAR && meanVarD > TD_NUM_FLOOR)
+            float nEffH = max(1.0, totCnt / 1.5707963267948966);
+            float rMin = sqrt(TD_HUBER_KNEE_SQ) / sqrt(nEffH);
+            if (meanVarG > 2.0 * TD_BASE_QUANT_VAR && meanVarD > TD_NUM_FLOOR && 2.0 * rMin < 1.0)
             {
-                float nEffH = max(1.0, totCnt / 1.5707963267948966);
-                float rMin = min(0.5, sqrt(TD_HUBER_KNEE_SQ) / sqrt(nEffH));
                 float corr = meanCovGd / sqrt(meanVarG * meanVarD);
                 float tCoh = clamp((corr - rMin) / max(rMin, TD_NUM_FLOOR), 0.0, 1.0);
                 float cohGate = tCoh * tCoh * (3.0 - 2.0 * tCoh);
@@ -6945,20 +6946,21 @@ float cellProjScale = td_sh_gout[2];
 bool applyAddBack = (!cellIsFace) && ((cellGFlags & 1) != 0) && (cellAddBack > 0.0);
 
 #if !TD_SAME_CLEAN_REC
-if (deferSmoothGuard)
+// HIGH-2: cells <= 16 px store the projected candidate + fineDiff for Pass 4B from registers; larger cells use the
+// general path below, which projects too (the CPU projects for every cell size).
+if (deferSmoothGuard && subTiles == 1)
 {
-    if (subTiles == 1)
+    if (regInCellPx)
     {
-        if (regInCellPx)
-        {
-            float outC = (regInActive && !cellIsFace) ? (regCandOut - cellProjScale * regDelta) : regRecY;
-            float outF = (regInActive && !cellIsFace) ? regFineDiff : 0.0;
-            imageStore(out_y, regP, vec4(outC, outF, 0.0, 0.0));
-        }
+        float outC = (regInActive && !cellIsFace) ? (regCandOut - cellProjScale * regDelta) : regRecY;
+        float outF = (regInActive && !cellIsFace) ? regFineDiff : 0.0;
+        imageStore(out_y, regP, vec4(outC, outF, 0.0, 0.0));
     }
     return;
 }
 #endif
+// A deferred guard (Pass 4B) needs fineDiff for every active pixel, so the general path re-blurs then too.
+bool needFine = applyAddBack || deferSmoothGuard;
 
 if (subTiles == 1)
 {
@@ -6993,7 +6995,7 @@ else
             {
                 float rVal = 0.0;
                 float cOutVal = 0.0;
-                if (applyAddBack)
+                if (needFine)
                 {
                     int ty = idx / tileDim;
                     int tx = idx % tileDim;
@@ -7022,7 +7024,7 @@ else
             {
                 float ar = 0.0;
                 float ad = 0.0;
-                if (applyAddBack)
+                if (needFine)
                 {
                     int ty = idx / 16;
                     int tx = idx % 16;
@@ -7054,7 +7056,8 @@ else
                 float cv = td_is_bad(rawC) ? 0.0 : rawC;
                 float dv = badPx ? 0.0 : rawD;
                 float outVal = (badPx || dv == 0.0) ? rv : (((cv + dv) + (rv - cv)) - cellProjScale * dv);
-                if (applyAddBack)
+                float fineDiff = 0.0;
+                if (needFine)
                 {
                     float gr = 0.0;
                     float gd = 0.0;
@@ -7067,11 +7070,11 @@ else
                         gd += w * td_sh_dh[hIdx];
                     }
                     int cIdx2 = cyBase * tileDim + (lx + TD_RAD_FINE);
-                    float inFullH = td_sh_r[cIdx2] - gr;
-                    float outFullH = td_sh_d[cIdx2] - gd;
-                    outVal += cellAddBack * (inFullH - outFullH);
+                    fineDiff = (td_sh_r[cIdx2] - gr) - (td_sh_d[cIdx2] - gd);
+                    if (!deferSmoothGuard)
+                        outVal += cellAddBack * fineDiff;
                 }
-                imageStore(out_y, p, vec4(outVal, 0.0, 0.0, 0.0));
+                imageStore(out_y, p, vec4(outVal, deferSmoothGuard ? fineDiff : 0.0, 0.0, 0.0));
             }
             memoryBarrierShared();
             barrier();
