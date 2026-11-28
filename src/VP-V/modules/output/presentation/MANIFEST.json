@@ -18,6 +18,7 @@
     "src/VP-V/modules/output/presentation/PresentationHostHelpers.h",
     "src/VP-V/modules/output/presentation/PresentationHostHelpers.cpp",
     "src/VP-V/modules/output/presentation/DisplayTopologyPolicy.cpp",
+    "src/VP-V/modules/output/presentation/MonitorRefreshQuery.cpp",
     "src/VideoProcessor-Lib/vprenderer/AlphaPresentationTelemetry.cpp",
     "src/VP-V/modules/output/presentation/OpenLoopDisplayRate.h",
     "src/VideoProcessor-Lib/DisplayRefreshRatePolicy.cpp",

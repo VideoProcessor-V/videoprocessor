@@ -734,11 +734,11 @@ namespace DisplayTopologySession
 		std::string& error)
 	{
 		return RecoverDisplayTopologyStartupPolicy(statePath, reason, RECOVERY_KEY,
-			[&](std::string& enc) { return ReadRecovery(statePath, enc); },
-			[](const std::string& enc, std::string& decErr, LONG& res) {
+			[&](std::string& encoded) { return ReadRecovery(statePath, encoded); },
+			[](const std::string& encoded, std::string& decErr, LONG& status) {
 				Topology topo;
-				if (!Deserialize(enc, topo, decErr)) return false;
-				return ApplyTopology(topo, true, true, res) && ApplyTopology(topo, false, true, res);
+				if (!Deserialize(encoded, topo, decErr)) return false;
+				return ApplyTopology(topo, true, true, status) && ApplyTopology(topo, false, true, status);
 			},
 			[&](const std::string& qKey, std::string& qErr) { return UpdateRecoveryEntry(statePath, nullptr, qErr, &qKey); },
 			restored, quarantined, error);
@@ -827,9 +827,9 @@ namespace DisplayTopologySession
 		if (!activeSelected && CaptureDisplayFixes::Enabled())
 		{
 			return ActivateInactiveDisplayTargetPolicy(*selected, friendlyName, statePath,
-				[](const DISPLAYCONFIG_PATH_INFO& p, LONG& res) {
+				[](const DISPLAYCONFIG_PATH_INFO& p, LONG& status) {
 					Topology pathOnly; pathOnly.paths.push_back(p);
-					return ApplyTopology(pathOnly, true, true, res) && ApplyTopology(pathOnly, false, true, res);
+					return ApplyTopology(pathOnly, true, true, status) && ApplyTopology(pathOnly, false, true, status);
 				},
 				[&]() { return WaitForOnlyTarget(selectedIdentity); },
 				[](DISPLAYCONFIG_PATH_INFO& out) {

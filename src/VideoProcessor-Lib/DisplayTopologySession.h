@@ -31,9 +31,9 @@ namespace DisplayTopologySession
 
 	bool IsMaximumModeCandidate(const DisplayModeCandidate& mode, bool fixes = true);
 	bool DisplayModeRanksAbove(const DisplayModeCandidate& candidate, const DisplayModeCandidate& best, bool fixes = true);
-	bool FitsNativeMode(const DisplayModeCandidate& mode, uint32_t nativeWidth, uint32_t nativeHeight, bool fixes = true);
-	bool DisplayModeRanksAboveNative(const DisplayModeCandidate& candidate, const DisplayModeCandidate& best, uint32_t nativeWidth, uint32_t nativeHeight, bool fixes = true);
-	int ChooseMaximumMode(const std::vector<DisplayModeCandidate>& modes, uint32_t nativeWidth, uint32_t nativeHeight, bool fixes = true);
+	bool FitsNativeMode(const DisplayModeCandidate& mode, uint32_t, uint32_t, bool fixes = true);
+	bool DisplayModeRanksAboveNative(const DisplayModeCandidate& candidate, const DisplayModeCandidate& best, uint32_t, uint32_t, bool fixes = true);
+	int ChooseMaximumMode(const std::vector<DisplayModeCandidate>& modes, uint32_t, uint32_t, bool fixes = true);
 
 	// Captures and persists the current topology, then atomically replaces it
 	// with the one uniquely connected target matching friendlyName. The target

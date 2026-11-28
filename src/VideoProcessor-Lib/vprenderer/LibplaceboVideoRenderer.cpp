@@ -242,6 +242,12 @@
 #include <vector>
 
 
+double MonitorRefreshHz(HWND);
+double ExtractDisplayConfigRefreshHz(const DISPLAYCONFIG_PATH_INFO&, const DISPLAYCONFIG_MODE_INFO*, UINT32);
+bool DwmCompositionTiming(double&, int64_t&);
+DisplayProfile BuildRendererDisplayProfile(double, double, enum pl_color_transfer, enum pl_color_primaries, const std::string&);
+DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor&, const pl_hdr_metadata&, double, double, enum pl_color_transfer, enum pl_color_primaries, const std::string&, uint32_t&, uint32_t&);
+
 namespace
 {
 	// Stage 6: B (the next source frame) is only usable for the de-judder when
@@ -630,23 +636,6 @@ namespace
 		return true;
 	}
 
-	// Integer refresh of the monitor showing the output window, for the
-	// {{refresh_hz}} custom-hook template. 0 when unknown.
-	double MonitorRefreshHz(HWND window)
-	{
-		if (!window) return 0.0;
-		MONITORINFOEXW monitor{};
-		monitor.cbSize = sizeof(monitor);
-		if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
-			return 0.0;
-		DEVMODEW mode{};
-		mode.dmSize = sizeof(mode);
-		if (!EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) ||
-			mode.dmDisplayFrequency <= 1)
-			return 0.0;
-		return static_cast<double>(mode.dmDisplayFrequency);
-	}
-
 	std::string FileNameFromPath(const std::string& path)
 	{
 		const size_t separator = path.find_last_of("\\/");
@@ -994,34 +983,6 @@ namespace
 		}
 
 		return result;
-	}
-
-	// DV next step (f): the display profile's EOTF from the target transfer.
-	DisplayEotf ToDisplayEotf(enum pl_color_transfer transfer)
-	{
-		switch (transfer)
-		{
-		case PL_COLOR_TRC_BT_1886: return DisplayEotf::Bt1886;
-		case PL_COLOR_TRC_SRGB: return DisplayEotf::Srgb;
-		case PL_COLOR_TRC_GAMMA22: return DisplayEotf::Gamma22;
-		case PL_COLOR_TRC_GAMMA24: return DisplayEotf::Gamma24;
-		case PL_COLOR_TRC_PQ: return DisplayEotf::Pq;
-		case PL_COLOR_TRC_HLG: return DisplayEotf::Hlg;
-		case PL_COLOR_TRC_LINEAR: return DisplayEotf::Linear;
-		case PL_COLOR_TRC_UNKNOWN: return DisplayEotf::Unknown;
-		default: return DisplayEotf::Other;
-		}
-	}
-
-	DisplayGamut ToDisplayGamut(enum pl_color_primaries primaries)
-	{
-		switch (primaries)
-		{
-		case PL_COLOR_PRIM_BT_709: return DisplayGamut::Bt709;
-		case PL_COLOR_PRIM_DISPLAY_P3: return DisplayGamut::DisplayP3;
-		case PL_COLOR_PRIM_BT_2020: return DisplayGamut::Bt2020;
-		default: return DisplayGamut::Unknown;
-		}
 	}
 
 	bool IsNativeRgbUpload(VideoFrameEncoding encoding,
@@ -3533,63 +3494,16 @@ namespace
 		return false;
 	}
 
-	// Render-ahead open loop (2026-10-17): the current refresh of the monitor the
-	// window is on, as the exact rational of its target mode (59.94 stays 59.94,
-	// unlike EnumDisplaySettings). 0 when unknown.
 	double MonitorDisplayConfigHz(HWND window)
 	{
 		const std::wstring device = DisplayDeviceNameForWindow(window);
-		if (device.empty())
-			return 0.0;
+		if (device.empty()) return 0.0;
 		std::vector<DISPLAYCONFIG_PATH_INFO> paths;
 		std::vector<DISPLAYCONFIG_MODE_INFO> modes;
 		UINT32 pathCount = 0, modeCount = 0;
 		size_t match = 0;
-		if (!QueryDisplayPath(device, paths, modes, pathCount, modeCount, match) || match >= pathCount)
-			return 0.0;
-		const DISPLAYCONFIG_PATH_INFO& path = paths[match];
-		const auto hzOf = [](const DISPLAYCONFIG_RATIONAL& r)
-		{
-			const double hz = r.Denominator ? static_cast<double>(r.Numerator) / static_cast<double>(r.Denominator) : 0.0;
-			return DisplayRefreshBounds::Accepts(hz) ? hz : 0.0;
-		};
-		const UINT32 index = path.targetInfo.modeInfoIdx;
-		if (index != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && index < modeCount &&
-			modes[index].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
-		{
-			const double hz = hzOf(modes[index].targetMode.targetVideoSignalInfo.vSyncFreq);
-			if (hz > 0.0)
-				return hz;
-		}
-		return path.targetInfo.targetAvailable ? hzOf(path.targetInfo.refreshRate) : 0.0;
-	}
-
-	// DWM's composition timing (non-blocking; hwnd must be null since Windows 8.1):
-	// its refresh period as a rate and its last vblank (QPC). dwmapi is loaded once
-	// and kept, as the renderer does not link it.
-	bool DwmCompositionTiming(double& hz, int64_t& vblankQpc)
-	{
-		hz = 0.0;
-		vblankQpc = 0;
-		using Fn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
-		static const Fn getTiming = []() -> Fn
-		{
-			const HMODULE module = LoadLibraryW(L"dwmapi.dll");
-			return module ? reinterpret_cast<Fn>(GetProcAddress(module, "DwmGetCompositionTimingInfo")) : nullptr;
-		}();
-		LARGE_INTEGER frequency{};
-		if (!getTiming || !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)
-			return false;
-		DWM_TIMING_INFO timing{};
-		timing.cbSize = sizeof(timing);
-		if (FAILED(getTiming(nullptr, &timing)) || timing.qpcRefreshPeriod == 0)
-			return false;
-		const double rate = static_cast<double>(frequency.QuadPart) / static_cast<double>(timing.qpcRefreshPeriod);
-		if (!DisplayRefreshBounds::Accepts(rate))
-			return false;
-		hz = rate;
-		vblankQpc = static_cast<int64_t>(timing.qpcVBlank);
-		return true;
+		if (!QueryDisplayPath(device, paths, modes, pathCount, modeCount, match) || match >= pathCount) return 0.0;
+		return ExtractDisplayConfigRefreshHz(paths[match], modes.data(), modeCount);
 	}
 
 	struct RankedDisplayRefreshRate
@@ -16938,66 +16852,27 @@ struct LibplaceboVideoRenderer::Impl
 		LibplaceboRenderParameters::ApplyTargetLuminance(
 			inputIsSdr, static_cast<float>(sdrTargetNits),
 			static_cast<float>(renderBlackNits), baseTarget.color);
-		// DV next step (f): display profile from today's target settings, and
-		// the mapping policy's libplacebo parameters compared bit for bit with
-		// the HDR metadata actually given to libplacebo (no behaviour change:
-		// the existing values stay in use). Exposed for future consumers.
 		{
-			DisplayProfileRendererSettings displaySettings;
-			displaySettings.targetNits = sdrTargetNits;
-			displaySettings.resolvedBlackNits = LibplaceboRenderParameters::ResolveTargetBlack(
-				static_cast<float>(renderBlackNits));
-			displaySettings.outputEotf = ToDisplayEotf(baseTarget.color.transfer);
-			displaySettings.targetGamut = ToDisplayGamut(baseTarget.color.primaries);
-			displaySettings.displayBitDepth = activeSettings.displayBitDepth;
-			const DisplayProfile displayProfile = DisplayProfiles::FromRendererSettings(displaySettings);
-			const MappingPolicy mappingPolicy = MappingPolicies::Default();
-			const pl_hdr_metadata mapped = MappingPolicies::ToLibplaceboHdrMetadata(
-				frameScene, displayProfile, mappingPolicy);
-			const bool sameMapping = MappingPolicies::SameHdrMetadataBits(mapped, image.color.hdr);
-			const uint32_t sourceBit = 1u << static_cast<unsigned>(frameScene.source);
-			if (sameMapping && !(sceneMappingMatchLoggedSources & sourceBit))
-			{
-				sceneMappingMatchLoggedSources |= sourceBit;
-				DebugLog::Log("Scene descriptor: source=%s mapping=%s reproduces the HDR metadata given to libplacebo "
-					"(bit-identical); display profile peak=%.2f black=%.5f eotf=%s gamut=%s link_bits=%d own_dynamic_mapping=%d",
-					ToString(frameScene.source), ToString(mappingPolicy.curve), displayProfile.peakNits,
-					displayProfile.blackNits, ToString(displayProfile.eotf), ToString(displayProfile.gamut),
-					displayProfile.linkBitDepth, displayProfile.doesOwnDynamicMapping ? 1 : 0);
-			}
-			else if (!sameMapping && !(sceneMappingMismatchLoggedSources & sourceBit))
-			{
-				sceneMappingMismatchLoggedSources |= sourceBit;
-				DebugLog::Log("Scene descriptor: MISMATCH source=%s mapping=%s: mapped min=%.7g max=%.7g cll=%.7g fall=%.7g "
-					"max_pq_y=%.7g avg_pq_y=%.7g; libplacebo min=%.7g max=%.7g cll=%.7g fall=%.7g max_pq_y=%.7g avg_pq_y=%.7g "
-					"(the existing values stay in use)",
-					ToString(frameScene.source), ToString(mappingPolicy.curve),
-					mapped.min_luma, mapped.max_luma, mapped.max_cll, mapped.max_fall, mapped.max_pq_y, mapped.avg_pq_y,
-					image.color.hdr.min_luma, image.color.hdr.max_luma, image.color.hdr.max_cll,
-					image.color.hdr.max_fall, image.color.hdr.max_pq_y, image.color.hdr.avg_pq_y);
-			}
+			const DisplayProfile dp = EvaluateSceneDisplayProfileShadow(
+				frameScene, image.color.hdr, sdrTargetNits, renderBlackNits,
+				baseTarget.color.transfer, baseTarget.color.primaries,
+				activeSettings.displayBitDepth,
+				sceneMappingMatchLoggedSources, sceneMappingMismatchLoggedSources);
 			std::lock_guard<std::mutex> guard(ingressStatusMutex);
 			if (sourceLuminanceQueueGeneration == frameGeneration)
 			{
 				sceneDescriptor = frameScene;
-				sceneDisplayProfile = displayProfile;
+				sceneDisplayProfile = dp;
 				sceneDescriptorObserved = true;
 			}
 		}
-		// Black protection / display mapping readout (intent interpreter items 4-5,
-		// report only; led_protect hands the LED its shadow cap). Off: nothing runs.
 		if (activeSettings.intentBlack != BlackIntentMode::Off || activeSettings.intentDisplay ||
 			activeSettings.ambientAdapt || vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare != 0.0 ||
 			vpv.led.intent.ledIntentLimitsSent.ambientBlackNits != 0.0)
 		{
-			DisplayProfileRendererSettings intentDisplaySettings;
-			intentDisplaySettings.targetNits = sdrTargetNits;
-			intentDisplaySettings.resolvedBlackNits = LibplaceboRenderParameters::ResolveTargetBlack(
-				static_cast<float>(renderBlackNits));
-			intentDisplaySettings.outputEotf = ToDisplayEotf(baseTarget.color.transfer);
-			intentDisplaySettings.targetGamut = ToDisplayGamut(baseTarget.color.primaries);
-			intentDisplaySettings.displayBitDepth = activeSettings.displayBitDepth;
-			EvaluateIntentBlackDisplay(frameScene, DisplayProfiles::FromRendererSettings(intentDisplaySettings));
+			EvaluateIntentBlackDisplay(frameScene, BuildRendererDisplayProfile(
+				sdrTargetNits, renderBlackNits, baseTarget.color.transfer,
+				baseTarget.color.primaries, activeSettings.displayBitDepth));
 		}
 		std::ostringstream luminanceSignature;
 		luminanceSignature << static_cast<int>(state.eotf) << '|' << inputIsSdr << '|'
@@ -29259,29 +29134,18 @@ void LibplaceboVideoRenderer::SetState(RendererState state)
 	m_callback.OnRendererState(state, m_callbackGeneration);
 }
 
-// Tests (owner 2026-10-14: the settings a configuration really activates):
-// loads `configPath` through the renderer's own loader for an unknown source
-// (the first profile applies) and writes key=value lines of the resulting
-// settings - the renderer's and the de-judder matcher's (matcher.*), as
-// RunDejudderEstimate passes them. Returns the length, or -1.
-extern "C" __declspec(dllexport) int __cdecl VideoProcessorLibplaceboDescribeSettingsForTest(
-	const char* configPath, char* out, int outSize)
+bool LibplaceboRendererDescribeSettingsForTest(const char* configPath, std::string& out)
 {
 	ConfigFile config;
 	if (!configPath || !config.Load(configPath))
-		return -1;
+		return false;
 	VideoState state;
 	std::string rule;
 	const RendererSettings s = LoadRendererSettings(config, state, rule);
 	const Dejudder::Settings m = MatcherSettingsFromProfile::MatcherSettings(s, Dejudder::Settings());
 	const std::string text = VpvRendererSettings::Describe(s, s.motion.Fingerprint(), m, rule);
-	if (out && outSize > 0)
-	{
-		const size_t n = std::min(text.size(), static_cast<size_t>(outSize - 1));
-		memcpy(out, text.data(), n);
-		out[n] = '\0';
-	}
-	return static_cast<int>(text.size());
+	out = text;
+	return true;
 }
 
 bool LibplaceboVideoRenderer::GetDolbyVisionLuminanceStatus(
@@ -29293,13 +29157,6 @@ bool LibplaceboVideoRenderer::GetDolbyVisionLuminanceStatus(
 	std::lock_guard<std::mutex> guard(m_impl->ingressStatusMutex);
 	status = m_impl->sourceLuminance;
 	return m_impl->sourceLuminanceObserved;
-}
-
-bool LibplaceboVideoRenderer::WriteDiagnosticHistory(
-	VpDiagnosticHistorySink sink, void* context, int64_t referenceQpc) const
-{
-	// Report-a-problem: this module's rings, tagged "renderer" (VP diagnostics adapter).
-	return VpDiagnostics::WriteRendererHistory(sink, context, referenceQpc);
 }
 
 bool LibplaceboVideoRenderer::GetSceneDescriptor(
