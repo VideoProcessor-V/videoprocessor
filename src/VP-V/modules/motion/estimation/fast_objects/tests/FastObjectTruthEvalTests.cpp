@@ -282,6 +282,8 @@ namespace VideoProcessorTest
 			const bool useShared = camMode != "standin";
 			const bool useStandIn = camMode == "standin" || camMode == "shared+standin";
 			int maxFrames = FoEnvInt("VP_FASTOBJ_FRAMES", 1 << 30);
+			// VP_FASTOBJ_LABELS=0: do not pass the shared record's block labels as P8 (diagnostic: separates the camera from the labels).
+			const bool useLabels = FoEnvInt("VP_FASTOBJ_LABELS", 1) != 0;
 
 			MotionAhead::Producer producer;
 			Assert::IsTrue(producer.Start(device.Get(), NvOpticalFlow::Preset::Slow), L"the NVOF producer started");
@@ -303,7 +305,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(static_cast<bool>(csv), L"cannot write the csv");
 			csv << "frame,processed,track_id,state,type,cx,cy,vx,vy,radius,confidence,flags,cam_usable\n";
 			std::ofstream meta(outPath + ".meta.csv", std::ios::trunc);
-			meta << "frame,cam_prev_usable,cam_next_usable,cam_reason_prev,cam_conf_prev,standin_used,abstain,stageA_ms,resolve_ms,blobs,active_cells\n";
+			meta << "frame,cam_prev_usable,cam_next_usable,cam_reason_prev,cam_conf_prev,cam_sigma_px,labels,standin_used,abstain,stageA_ms,resolve_ms,blobs,active_cells\n";
 
 			const double dt = 1.0 / clip.fps;
 			std::vector<uint8_t> luma[3];
@@ -363,7 +365,7 @@ namespace VideoProcessorTest
 					v = FastObjects::ApplySharedCamera(rec[sCur].get(), static_cast<uint64_t>(n - 1), static_cast<uint64_t>(n),
 						rec[sNext].get(), static_cast<uint64_t>(n), static_cast<uint64_t>(n + 1), r);
 					const CameraModel::CameraMotion* lab = rec[sCur].get();
-					if (lab && lab->blocks && !lab->blocks->label.empty() && lab->blocks->blockSize > 0.0)
+					if (useLabels && lab && lab->blocks && !lab->blocks->label.empty() && lab->blocks->blockSize > 0.0)
 					{
 						r.blockLabels = lab->blocks->label.data();
 						r.blockExcluded = lab->blocks->excluded.size() == lab->blocks->label.size() ? lab->blocks->excluded.data() : nullptr;
@@ -391,6 +393,7 @@ namespace VideoProcessorTest
 				const CameraModel::CameraMotion* pr = rec[sCur].get();
 				meta << n << ',' << (v.prevUsable ? 1 : 0) << ',' << (v.nextUsable ? 1 : 0) << ','
 					<< (pr ? CameraModel::ReasonTextOf(pr->reason, pr->verdictFlags) : "none") << ',' << (pr ? pr->confidence : 0.0) << ','
+					<< r.camSigmaPx << ',' << (r.blockLabels ? 1 : 0) << ','
 					<< (ts.diag.usedCameraFallback ? 1 : 0) << ',' << ts.abstainReason << ',' << ms << ",0," << ts.diag.blobCount << ','
 					<< ts.diag.activeCells << '\n';
 				++framesWritten;
