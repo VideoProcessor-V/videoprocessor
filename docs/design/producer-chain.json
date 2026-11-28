@@ -348,17 +348,17 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       163,
+       167,
        "SceneRead ReadScene(FrameAnalysis::Store* store, uint64_t seq, bool& have, bool& cut, bool& fade, CameraModel:"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       206,
+       210,
        "ReadScene(store, f.pairTo, have, cut, fade, &facts.picture);"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       223,
+       227,
        "ReadScene(store, f.pairTo, have, cut, fade, &d.facts.picture);"
       ]
      ],
@@ -377,17 +377,17 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       241,
+       245,
        "if (!engine.FlowOf(seq, v))"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       478,
+       482,
        "if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       633,
+       648,
        "if (engine->SeedFieldOf(s, sf))"
       ]
      ],
@@ -497,17 +497,17 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       364,
+       412,
        "const bool have = m_pool->Get(seq, e, true);"
       ],
       [
        "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       496,
+       544,
        "if (m_pool->Get(f.seq, e, true))"
       ],
       [
        "motion/estimation/global_model/link/CameraLinkCore.cpp",
-       806,
+       873,
        "if (!m_pool->Get(seq, e))"
       ]
      ],
@@ -548,12 +548,12 @@
      "evidence": [
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       804,
+       819,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ],
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       923,
+       943,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -675,7 +675,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       563,
+       580,
        "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
       ]
      ],
@@ -694,7 +694,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       612,
+       642,
        "const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);"
       ]
      ],
@@ -1457,7 +1457,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2459,
+       2464,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1476,12 +1476,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/CodingEvidence.cpp",
-       950,
+       976,
        "const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acqu"
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2481,
+       2486,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1500,7 +1500,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       291,
+       295,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],

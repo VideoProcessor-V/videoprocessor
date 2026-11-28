@@ -3,7 +3,7 @@
 """B1 (camera audit 2026-11-28): score the camera PER CLIP on two yardsticks, master truth and CODED-PICTURE truth.
 
 Usage (python -I):
-  python -I yardstick.py --exe bin/camera_eval.exe --out OUT_DIR [--real-root D:/codex/td-real-vectors-out]
+  python -I yardstick.py --exe bin/camera_eval.exe --out OUT_DIR [--real-root ROOT (default: xcheck_real.DEFAULT_ROOT)]
                          [--config NAME=EXE|FLAGS ...] [--jobs 3] [--real-frames 72]
 
 Owner ruling (lead20 verify-CE-c4.md (d), COORDINATOR-RESTART 11-21): judge the camera against the picture VP receives (the coded
@@ -34,6 +34,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from score_synth import read_camf  # noqa: E402
+import xcheck_real  # noqa: E402
 from xcheck_real import disp_at  # noqa: E402
 
 CLIPS = ['boat', 'crowd', 'sol', 'tos']
@@ -123,7 +124,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--exe', required=True, help='camera_eval.exe of this tip (truth fits + truth mode)')
     ap.add_argument('--out', required=True)
-    ap.add_argument('--real-root', default='D:/codex/td-real-vectors-out')
+    ap.add_argument('--real-root', default=xcheck_real.DEFAULT_ROOT)
     ap.add_argument('--config', action='append', default=[], help='NAME=EXE|FLAGS (FLAGS may contain LUMA)')
     ap.add_argument('--jobs', type=int, default=3)
     ap.add_argument('--real-frames', type=int, default=72)
