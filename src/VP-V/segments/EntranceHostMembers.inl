@@ -8,13 +8,13 @@
 // stand-alone header. Render thread (renderMutex held), as before.
 #pragma once
 
-void LibplaceboVideoRenderer::Impl::DrainEntranceBeforeRender()
+void Vpv::HostAccess::ImplFn::DrainEntranceBeforeRender(LibplaceboVideoRenderer::Impl& self)
 {
 	EntranceGpuDrain::Mode mode = EntranceGpuDrain::Mode::Off;
-	if (!pipelineSlots.OriginalPathway()) EntranceGpuDrain::Parse(activeSettings.entranceGpuDrain, mode);
-	pl_gpu gpu = d3d11 ? d3d11->gpu : nullptr;
+	if (!self.pipelineSlots.OriginalPathway()) EntranceGpuDrain::Parse(self.activeSettings.entranceGpuDrain, mode);
+	pl_gpu gpu = self.d3d11 ? self.d3d11->gpu : nullptr;
 	std::string summary;
-	entranceDrain.BeforeRender(gpu ? mode : EntranceGpuDrain::Mode::Off, pipelineSlots.Runs(PipelineSlots::Id::ScalingRebase),
+	self.entranceDrain.BeforeRender(gpu ? mode : EntranceGpuDrain::Mode::Off, self.pipelineSlots.Runs(PipelineSlots::Id::ScalingRebase),
 		[gpu]() { pl_gpu_flush(gpu); }, [gpu]() { pl_gpu_finish(gpu); }, &summary);
 	if (!summary.empty()) DebugLog::Log("%s", summary.c_str());
 }
@@ -33,7 +33,7 @@ bool LibplaceboVideoRenderer::Impl::EntranceOnceFieldAhead(uint64_t aSequence, u
 		why = entranceOnceAheadFailure;   // tried once for this A (never every refresh)
 		return false;
 	}
-	const bool snapshotInUse = EstimateAhead(aSequence, bSequence, true, nullptr, true);
+	const bool snapshotInUse = VpvImpl::EstimateAhead(*this, aSequence, bSequence, true, nullptr, true);
 	if (snapshotInUse)
 	{
 		entranceOnceSnapFor = aSequence;
@@ -53,31 +53,31 @@ bool LibplaceboVideoRenderer::Impl::EntranceOnceFieldAhead(uint64_t aSequence, u
 	return false;
 }
 
-bool LibplaceboVideoRenderer::Impl::EntranceOncePhasePicture(const pl_frame& source, uint64_t sequence, uint64_t nextSequence, const pl_frame* image,
-	pl_frame& frame, const OwnedEntrance** heldA)
+bool Vpv::HostAccess::ImplFn::EntranceOncePhasePicture(LibplaceboVideoRenderer::Impl& self, const pl_frame& source, uint64_t sequence, uint64_t nextSequence, const pl_frame* image,
+	pl_frame& frame, const EntranceSegment::OwnedEntrance** heldA)
 {
-	entrance.SetCurrentA(sequence);
+	self.entrance.SetCurrentA(sequence);
 	if (heldA) *heldA = nullptr;
-	dejudderExtras.entranceOnceInterpFailed = false;
-	if (EntranceOnceCrossfading())
+	self.dejudderExtras.entranceOnceInterpFailed = false;
+	if (self.EntranceOnceCrossfading())
 	{
-		entrance.OnceFallback("source-resolution crossfade");
+		self.entrance.OnceFallback("source-resolution crossfade");
 		return false;
 	}
-	const OwnedEntrance* pa = entrance.ProcessedA(source, sequence, nextSequence, image);
+	const EntranceSegment::OwnedEntrance* pa = self.entrance.ProcessedA(source, sequence, nextSequence, image);
 	if (!pa)
 		return false;
 	pl_frame rawB = source;
-	rawB.planes[0].texture = vpPhaseB.luma;
-	rawB.planes[1].texture = vpPhaseB.chroma;
-	const OwnedEntrance* pb = entrance.ProcessedB(rawB, nextSequence, sequence);
+	rawB.planes[0].texture = self.vpPhaseB.luma;
+	rawB.planes[1].texture = self.vpPhaseB.chroma;
+	const EntranceSegment::OwnedEntrance* pb = self.entrance.ProcessedB(rawB, nextSequence, sequence);
 	// (i) the estimate ahead replaced the live (A, B) field: A's picture reads the snapshot.
-	if (vpPhaseVectors && EntranceOnceSnapshotFor(sequence) && dejudderLiveFieldFrom != sequence)
+	if (self.vpPhaseVectors && self.EntranceOnceSnapshotFor(sequence) && self.dejudderLiveFieldFrom != sequence)
 	{
-		const auto snapSet = vectorEstimate.Snapshot();   // P5c: R4 of the P3 field view
-		vpPhaseMotion.field = snapSet.Field();
-		vpPhaseMotion.frameTrust = snapSet.FrameTrust();
-		vpPhaseMotion.subField = snapSet.SubField();
+		const auto snapSet = self.vectorEstimate.Snapshot();   // P5c: R4 of the P3 field view
+		self.vpPhaseMotion.field = snapSet.Field();
+		self.vpPhaseMotion.frameTrust = snapSet.FrameTrust();
+		self.vpPhaseMotion.subField = snapSet.SubField();
 	}
 	if (heldA && !pa->identity) *heldA = pa;
 	if (!pb)
@@ -87,95 +87,95 @@ bool LibplaceboVideoRenderer::Impl::EntranceOncePhasePicture(const pl_frame& sou
 	const pl_frame drawnA = EntranceSegment::OwnedFrame(*pa, source), drawnB = EntranceSegment::OwnedFrame(*pb, rawB);
 	if (drawnA.num_planes != 2 || drawnB.num_planes != 2)
 	{
-		entrance.OnceFallback("processed picture not in two planes");
+		self.entrance.OnceFallback("processed picture not in two planes");
 		return false;
 	}
-	if (entrance.ForcedFallback())
+	if (self.entrance.ForcedFallback())
 	{
-		entrance.OnceFallback("test: forced late fallback");
+		self.entrance.OnceFallback("test: forced late fallback");
 		return false;
 	}
-	Dejudder::Planes a = vpPhaseA, b = vpPhaseA, out;
+	Dejudder::Planes a = self.vpPhaseA, b = self.vpPhaseA, out;
 	a.luma = drawnA.planes[0].texture;
 	a.chroma = drawnA.planes[1].texture;
 	b.luma = drawnB.planes[0].texture;
 	b.chroma = drawnB.planes[1].texture;
-	if (!frameInterpolator)
-		frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, d3d11->gpu);
-	frameInterpolator->SetGrain(activeSettings.interpolationGrain);
+	if (!self.frameInterpolator)
+		self.frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(self.log, self.d3d11->gpu);
+	self.frameInterpolator->SetGrain(self.activeSettings.interpolationGrain);
 	// W23-IR-H4: processed S1 planes intentionally differ from raw P13 luma; keep "product.interpolator" and
 	// "motion consumers" fallbacks synced on every EntranceOnce call (never leaving stale entries stuck).
-	const bool ran = frameInterpolator->Run(a, b, vpPhaseMotion, vpPhaseT, activeSettings.interpolationFallback, out,
-		vpPhaseA.luma->params.w, vpPhaseA.luma->params.h);
-	SyncFallback(dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), ran ? nullptr : "interpolation failed"));
-	SyncFallback(FallbackCatalog::Released("product.interpolator"));
+	const bool ran = self.frameInterpolator->Run(a, b, self.vpPhaseMotion, self.vpPhaseT, self.activeSettings.interpolationFallback, out,
+		self.vpPhaseA.luma->params.w, self.vpPhaseA.luma->params.h);
+	self.SyncFallback(self.dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), ran ? nullptr : "interpolation failed"));
+	self.SyncFallback(FallbackCatalog::Released("product.interpolator"));
 	if (!ran)
 	{
-		entrance.OnceFallback("interpolation on the processed planes failed (" + frameInterpolator->LastError() + ")");
+		self.entrance.OnceFallback("interpolation on the processed planes failed (" + self.frameInterpolator->LastError() + ")");
 		if (heldA) *heldA = pa;
-		dejudderExtras.entranceOnceInterpFailed = true;
+		self.dejudderExtras.entranceOnceInterpFailed = true;
 		return false;
 	}
 	frame = drawnA;
 	frame.planes[0].texture = out.luma;
 	frame.planes[1].texture = out.chroma;
-	entrance.OnceWorking();
+	self.entrance.OnceWorking();
 	return true;
 }
 
-bool LibplaceboVideoRenderer::Impl::EntranceOnceExtra(const pl_frame& image, uint64_t sequence, uint64_t nextSequence, bool interpolating,
+bool Vpv::HostAccess::ImplFn::EntranceOnceExtra(LibplaceboVideoRenderer::Impl& self, const pl_frame& image, uint64_t sequence, uint64_t nextSequence, bool interpolating,
 	const Dejudder::Planes& a, Dejudder::Planes& processedA, Dejudder::Planes& processedB, const pl_frame*& processedFrame)
 {
 	processedFrame = nullptr;
-	entrance.SetCurrentA(sequence);
-	ReleaseFallback("entrance once fill");   // engaged again below only when this extra warps processed planes
-	if (EntranceOnceCrossfading())
+	self.entrance.SetCurrentA(sequence);
+	self.ReleaseFallback("entrance once fill");   // engaged again below only when this extra warps processed planes
+	if (self.EntranceOnceCrossfading())
 	{
-		entrance.OnceFallback("source-resolution crossfade");
+		self.entrance.OnceFallback("source-resolution crossfade");
 		return false;
 	}
 	if (image.num_planes != 2 || image.planes[0].texture != a.luma || image.planes[1].texture != a.chroma)
 	{
-		entrance.OnceFallback("composed picture");
+		self.entrance.OnceFallback("composed picture");
 		return false;
 	}
-	const OwnedEntrance* pa = entrance.ProcessedA(image, sequence, nextSequence, &image);
+	const EntranceSegment::OwnedEntrance* pa = self.entrance.ProcessedA(image, sequence, nextSequence, &image);
 	if (!pa)
 		return false;
-	const OwnedEntrance* pb = nullptr;
+	const EntranceSegment::OwnedEntrance* pb = nullptr;
 	if (interpolating)
 	{
-		if (!dejudderNextTextures[0] || !dejudderNextTextures[1])
+		if (!self.dejudderNextTextures[0] || !self.dejudderNextTextures[1])
 		{
-			entrance.OnceFallback("the next frame's planes are not uploaded");
+			self.entrance.OnceFallback("the next frame's planes are not uploaded");
 			return false;
 		}
 		pl_frame rawB = image;
-		rawB.planes[0].texture = dejudderNextTextures[0];
-		rawB.planes[1].texture = dejudderNextTextures[1];
-		pb = entrance.ProcessedB(rawB, nextSequence, sequence);
+		rawB.planes[0].texture = self.dejudderNextTextures[0];
+		rawB.planes[1].texture = self.dejudderNextTextures[1];
+		pb = self.entrance.ProcessedB(rawB, nextSequence, sequence);
 		if (!pb)
 			return false;
 	}
 	if (pa->identity && (!pb || pb->identity))
 		return false;   // no stage changes the picture: today's path draws the same picture
-	entranceOnceExtraFrame = EntranceSegment::OwnedFrame(*pa, image);
+	self.entranceOnceExtraFrame = EntranceSegment::OwnedFrame(*pa, image);
 	pl_frame drawnB{};
 	if (pb)
 	{
 		pl_frame rawB = image;
-		rawB.planes[0].texture = dejudderNextTextures[0];
-		rawB.planes[1].texture = dejudderNextTextures[1];
+		rawB.planes[0].texture = self.dejudderNextTextures[0];
+		rawB.planes[1].texture = self.dejudderNextTextures[1];
 		drawnB = EntranceSegment::OwnedFrame(*pb, rawB);
 	}
-	if (entranceOnceExtraFrame.num_planes != 2 || (pb && drawnB.num_planes != 2))
+	if (self.entranceOnceExtraFrame.num_planes != 2 || (pb && drawnB.num_planes != 2))
 	{
-		entrance.OnceFallback("processed picture not in two planes");
+		self.entrance.OnceFallback("processed picture not in two planes");
 		return false;
 	}
 	processedA = a;
-	processedA.luma = entranceOnceExtraFrame.planes[0].texture;
-	processedA.chroma = entranceOnceExtraFrame.planes[1].texture;
+	processedA.luma = self.entranceOnceExtraFrame.planes[0].texture;
+	processedA.chroma = self.entranceOnceExtraFrame.planes[1].texture;
 	if (pb)
 	{
 		processedB = a;
@@ -184,48 +184,48 @@ bool LibplaceboVideoRenderer::Impl::EntranceOnceExtra(const pl_frame& image, uin
 	}
 	// Audit MED 5: the source warp's occlusion fill reads B at the estimate size; on processed
 	// planes it is off - shown, never silent.
-	if (!interpolating && dejudder && dejudder->GetSettings().occlusionFill)
-		EngageFallback("entrance once fill", "the source warp's occlusion fill is off on processed planes");
+	if (!interpolating && self.dejudder && self.dejudder->GetSettings().occlusionFill)
+		self.EngageFallback("entrance once fill", "the source warp's occlusion fill is off on processed planes");
 	else
-		ReleaseFallback("entrance once fill");
-	processedFrame = &entranceOnceExtraFrame;
+		self.ReleaseFallback("entrance once fill");
+	processedFrame = &self.entranceOnceExtraFrame;
 	return true;
 }
 
-bool LibplaceboVideoRenderer::Impl::RenderCrossfadeMix(const pl_frame& from, const pl_frame& to, const pl_frame& destination,
+bool Vpv::HostAccess::ImplFn::RenderCrossfadeMix(LibplaceboVideoRenderer::Impl& self, const pl_frame& from, const pl_frame& to, const pl_frame& destination,
 	const pl_render_params& parameters, const pl_color_space* historyColor, double weight)
 {
-	const pl_hook* late = extendedRangeHooks.LateRestore();
-	bool ok = crossfadeMixer.RenderFrom(renderer, d3d11->gpu, from, destination, parameters, late);
+	const pl_hook* late = self.extendedRangeHooks.LateRestore();
+	bool ok = self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, parameters, late);
 	if (ok)
 	{
-		std::vector<const pl_hook*> mixed = crossfadeMixer.WithMix(parameters.hooks, parameters.num_hooks, late, weight);
+		std::vector<const pl_hook*> mixed = self.crossfadeMixer.WithMix(parameters.hooks, parameters.num_hooks, late, weight);
 		// The mix is a texture-input PRE_OUTPUT hook: libplacebo 7.360 then drops the output
 		// encoding unless the repair runs first at OUTPUT (OutputEncodingRepair.h).
-		const pl_render_errors errors = pl_renderer_get_errors(renderer);
-		if (std::find(mixed.begin(), mixed.end(), outputEncodingRepair.Get()) == mixed.end() &&
+		const pl_render_errors errors = pl_renderer_get_errors(self.renderer);
+		if (std::find(mixed.begin(), mixed.end(), self.outputEncodingRepair.Get()) == mixed.end() &&
 			OutputEncodingRepair::Needed(mixed, &errors, destination.lut ? destination.lut_type : PL_LUT_UNKNOWN))
 		{
-			outputEncodingRepair.SetTarget(destination.repr);
-			mixed.insert(mixed.begin(), outputEncodingRepair.Get());
+			self.outputEncodingRepair.SetTarget(destination.repr);
+			mixed.insert(mixed.begin(), self.outputEncodingRepair.Get());
 		}
 		pl_render_params withMix = parameters;
 		withMix.hooks = mixed.data();
 		withMix.num_hooks = static_cast<int>(mixed.size());
-		const unsigned long long before = crossfadeMixer.Mixed();
-		++rebaseFadeRender;
-		ok = temporalRenderer.Render(renderer, to, destination, withMix, pictureProcessingEpoch, historyColor) && crossfadeMixer.Mixed() > before;
+		const unsigned long long before = self.crossfadeMixer.Mixed();
+		++self.rebaseFadeRender;
+		ok = self.temporalRenderer.Render(self.renderer, to, destination, withMix, self.pictureProcessingEpoch, historyColor) && self.crossfadeMixer.Mixed() > before;
 	}
 	const int state = ok ? 1 : 0;
-	if (state != crossfadeMixLogged)
+	if (state != self.crossfadeMixLogged)
 	{
-		crossfadeMixLogged = state;
+		self.crossfadeMixLogged = state;
 		if (ok)
 			DebugLog::Log("Source resolution crossfade: mixed in the output signal domain (VP hooks; BTB/WTW carried, "
 				"the late restore per path)");
 		else
 			DebugLog::Log("Source resolution crossfade: VP's signal-domain mix failed (%llu failures); libplacebo's frame "
-				"mixer instead (it clips BTB while the fade runs)", crossfadeMixer.Failures());
+				"mixer instead (it clips BTB while the fade runs)", self.crossfadeMixer.Failures());
 	}
 	return ok;
 }
@@ -297,13 +297,13 @@ bool Vpv::HostAccess::DrawFrame(HostImpl& h, const pl_frame& source, const pl_fr
         fromRq.path = EntranceSegment::Path::CrossfadeFrom;
         fromRq.sequence = sourceSequence;
         const bool fromReady = h.entrance.Run(fromRq, from);
-        h.DrainEntranceBeforeRender();   // entrance_gpu_drain: after the last entrance run (the path left)
+        VpvImpl::DrainEntranceBeforeRender(h);   // entrance_gpu_drain: after the last entrance run (the path left)
         if (fromReady)
         {
             // Hunt 3 F1: mixed in the output signal domain by VP's PRE_OUTPUT hooks
             // (CrossfadeMix.h): BTB/WTW carried exactly, the extended-range late restore
             // (calibration LUT, wide gamut) once per path before the mix.
-            if (h.RenderCrossfadeMix(from, frame, destination, parameters,
+            if (VpvImpl::RenderCrossfadeMix(h, from, frame, destination, parameters,
                 h.s3Frame.extendedRangeRelabelled ? &source.color : nullptr, h.rebaseFade))
                 return true;
             // The fallback: libplacebo's frame mixer (linear light: BTB clipped while it runs).
@@ -333,7 +333,7 @@ bool Vpv::HostAccess::DrawFrame(HostImpl& h, const pl_frame& source, const pl_fr
             }
         }
     }
-    h.DrainEntranceBeforeRender();   // entrance_gpu_drain: once, after the draw's last entrance run
+    VpvImpl::DrainEntranceBeforeRender(h);   // entrance_gpu_drain: once, after the draw's last entrance run
     return h.temporalRenderer.Render(h.renderer,frame,destination,parameters,h.pictureProcessingEpoch,
         h.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);   // Bill's epoch + VP-V history relabel
 }

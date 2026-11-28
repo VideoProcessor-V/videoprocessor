@@ -69,7 +69,7 @@ namespace
 		bool TemporalMixing() const { return impl.temporalRenderer.Mixing(); }
 		double IntentMotionScale(uint64_t sourceSequence) const { return impl.vpv.motion.intent.intentInterpreter->AppliedMotionScale(sourceSequence); }
 		double TimelineDisplayHz() const { return impl.TimelineDisplayHz(); }
-		void LogInterpolationDecision(const InterpolationPolicy::Input& ii) { impl.LogInterpolationDecision(ii); }
+		void LogInterpolationDecision(const InterpolationPolicy::Input& ii) { VpvImpl::LogInterpolationDecision(impl, ii); }
 		void SetCadenceRatio(double ratio) { impl.dejudderExtras.dejudderExtraStats.cadenceRatio = ratio; }
 		ULONGLONG Tick() const { return GetTickCount64(); }
 		void RecordDecision(const char* kind, const char* name, int64_t a, int64_t b, double x, double y)
@@ -87,10 +87,10 @@ namespace
 				impl.dejudderStatus.clear();
 			}
 		}
-		void PollMotionEngineBudget(int width, int height, bool held) { impl.PollMotionEngineBudget(width, height, held); }
+		void PollMotionEngineBudget(int width, int height, bool held) { VpvImpl::PollMotionEngineBudget(impl, width, height, held); }
 		MotionEngineIdle::Keeper& IdleKeeper() { return impl.vectorEstimate.motionEngineIdle; }
 		unsigned long long& IdleReleasesLogged() { return impl.motionEngineIdleReleasesLogged; }
-		void WarmIdleMotionEngine() { impl.WarmIdleMotionEngine(call.contract, call.lossless422, call.nativeRgb); }
+		void WarmIdleMotionEngine() { VpvImpl::WarmIdleMotionEngine(impl, call.contract, call.lossless422, call.nativeRgb); }
 		void ReleaseDejudder() { impl.ReleaseDejudder(); }
 	};
 	// LogInterpolationDecision's clock and log.
@@ -313,13 +313,13 @@ void LibplaceboVideoRenderer::Impl::RunDejudderPolicy(const DejudderEstimateCall
 		dejudderAhead.NoteEpoch(dejudderEstimatedEpoch);   // E12: the next entry is made in this field's epoch
 		vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;   // T-AR3-N1: the P3 view's pair gate
 		vectorEstimate.dejudderEstimatedPeriods = 1;   // estimated ahead: an adjacent pair
-		LogDejudderAhead();
+		VpvImpl::LogDejudderAhead(*this);
 		return;
 	}
-	LogDejudderAhead();
+	VpvImpl::LogDejudderAhead(*this);
 	// B: the same plane layout as A's upload above.
 	dejudderNextUploadedSequence = 0;
-	if (!UploadDejudderPlanes(next, dejudderNextTextures, &dejudderNextUpload, nextSourceSequence))
+	if (!VpvImpl::UploadDejudderPlanes(*this, next, dejudderNextTextures, &dejudderNextUpload, nextSourceSequence))
 	{
 		vectorEstimate.motionEngineIdle.NoteAllocationFailure(static_cast<double>(GetTickCount64()) / 1000.0);   // Bug hunt 3 F4
 		if (++dejudderFailures == 1 || dejudderFailures % 2400 == 0)
@@ -354,31 +354,31 @@ void LibplaceboVideoRenderer::Impl::RunDejudderPolicy(const DejudderEstimateCall
 
 // Interpolation: the decision when it changes (at most one line per 5 s), with the
 // measured rates it came from (VpMotion::LogInterpolationDecisionFor: the old statements).
-void LibplaceboVideoRenderer::Impl::LogInterpolationDecision(const InterpolationPolicy::Input& in)
+void Vpv::HostAccess::ImplFn::LogInterpolationDecision(LibplaceboVideoRenderer::Impl& self, const InterpolationPolicy::Input& in)
 {
 	DejudderLogHost host;
-	VpMotion::LogInterpolationDecisionFor(activeSettings, dejudderPolicy, dejudderExtras.interpolatedPresents, in, host);
+	VpMotion::LogInterpolationDecisionFor(self.activeSettings, self.dejudderPolicy, self.dejudderExtras.interpolatedPresents, in, host);
 }
 
-void LibplaceboVideoRenderer::Impl::LogDejudderAhead()
+void Vpv::HostAccess::ImplFn::LogDejudderAhead(LibplaceboVideoRenderer::Impl& self)
 {
-	if (!activeSettings.dejudderEstimateAhead)
+	if (!self.activeSettings.dejudderEstimateAhead)
 		return;
 	const ULONGLONG now = GetTickCount64();
-	if (dejudderPolicy.dejudderAheadLogTick != 0 && now - dejudderPolicy.dejudderAheadLogTick < 5000)
+	if (self.dejudderPolicy.dejudderAheadLogTick != 0 && now - self.dejudderPolicy.dejudderAheadLogTick < 5000)
 		return;
-	dejudderPolicy.dejudderAheadLogTick = now;
+	self.dejudderPolicy.dejudderAheadLogTick = now;
 	using Reason = Dejudder::AheadSchedule::Reason;
 	DebugLog::Log("De-judder estimate ahead: %llu frames ahead, %llu before the frame (%llu estimated ahead for a "
 		"pair that did not come, %llu of them from an older epoch); not ahead: no frame after next %llu, source "
 		"warp %llu, other %llu; last: %s",
-		dejudderAhead.Hits(), dejudderAhead.Sequential(), dejudderAhead.Misses(), dejudderAhead.EpochMisses(),
-		dejudderAhead.Count(Reason::NoAfter), dejudderAhead.Count(Reason::SourceWarp),
-		dejudderAhead.Count(Reason::AfterNotNew) + dejudderAhead.Count(Reason::NotEstimated) +
-			dejudderAhead.Count(Reason::Layout) + dejudderAhead.Count(Reason::SnapshotFailed) +
-			dejudderAhead.Count(Reason::UploadFailed) + dejudderAhead.Count(Reason::EstimateFailed) +
-			dejudderAhead.Count(Reason::NoNext) + dejudderAhead.Count(Reason::NotActive),
-		Dejudder::AheadSchedule::Name(dejudderAhead.LastReason()));
+		self.dejudderAhead.Hits(), self.dejudderAhead.Sequential(), self.dejudderAhead.Misses(), self.dejudderAhead.EpochMisses(),
+		self.dejudderAhead.Count(Reason::NoAfter), self.dejudderAhead.Count(Reason::SourceWarp),
+		self.dejudderAhead.Count(Reason::AfterNotNew) + self.dejudderAhead.Count(Reason::NotEstimated) +
+			self.dejudderAhead.Count(Reason::Layout) + self.dejudderAhead.Count(Reason::SnapshotFailed) +
+			self.dejudderAhead.Count(Reason::UploadFailed) + self.dejudderAhead.Count(Reason::EstimateFailed) +
+			self.dejudderAhead.Count(Reason::NoNext) + self.dejudderAhead.Count(Reason::NotActive),
+		Dejudder::AheadSchedule::Name(self.dejudderAhead.LastReason()));
 }
 
 void LibplaceboVideoRenderer::Impl::DejudderHold(const char* why)

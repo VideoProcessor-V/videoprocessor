@@ -62,6 +62,7 @@ namespace Vpv
 
 	struct HostAccess
 	{
+		struct ImplFn;
 		// Defined in VpvRenderer.cpp (uses LibplaceboVideoRenderer's private IngressState base).
 		static Ingress::CallbackGate& IngressGate(LibplaceboVideoRenderer& r);
 

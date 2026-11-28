@@ -19,15 +19,15 @@
 // The next frames' planes (B, or C ahead) in B's layout.
 // upload (efficiency_fixes): filled with how the planes were made, for the reuse when this
 // frame is shown; cleared first (a failed or luma-only upload is never reused).
-bool LibplaceboVideoRenderer::Impl::UploadDejudderPlanes(const std::shared_ptr<const QueuedFrame::ConvertedPayload>& payloadPtr, pl_tex (&dst)[2],
-	DejudderPlaneUpload* upload, uint64_t sequence)
+bool Vpv::HostAccess::ImplFn::UploadDejudderPlanes(LibplaceboVideoRenderer::Impl& self, const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>& payloadPtr, pl_tex (&dst)[2],
+	LibplaceboVideoRenderer::Impl::DejudderPlaneUpload* upload, uint64_t sequence)
 {
 	if (upload)
 		upload->Clear();
 	if (!payloadPtr)
 		return false;
-	const QueuedFrame::ConvertedPayload& payload = *payloadPtr;
-	const DejudderUploadLayout& l = dejudderLayout;
+	const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& payload = *payloadPtr;
+	const LibplaceboVideoRenderer::Impl::DejudderUploadLayout& l = self.dejudderLayout;
 	if (!l.valid || Vpv::Capture::BytesOf(payload) != l.pixelBytes)
 		return false;
 	auto record = [&](bool raw, const pl_plane* planes)
@@ -56,23 +56,23 @@ bool LibplaceboVideoRenderer::Impl::UploadDejudderPlanes(const std::shared_ptr<c
 	const Vpv::Capture::PayloadExtension* const cap = Vpv::Capture::RawOf(payload);   // the raw capture frame's slot
 	if (cap && !cap->dvTunnelRaw && GpuRgbUnpack::Supports(cap->rawEncoding))
 	{
-		if (!l.raw || !l.rgb || cap->rawEncoding != l.rawEncoding || !d3d11)
+		if (!l.raw || !l.rgb || cap->rawEncoding != l.rawEncoding || !self.d3d11)
 			return false;
-		if (!rgbUnpack)
-			rgbUnpack = std::make_unique<GpuRgbUnpack>(log, d3d11->gpu);
+		if (!self.rgbUnpack)
+			self.rgbUnpack = std::make_unique<GpuRgbUnpack>(self.log, self.d3d11->gpu);
 		EarlyUpload::Slot* slot = nullptr;
-		const pl_tex early = EarlyTexture(payload, slot);
-		bool unpacked = rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
-			l.width, l.height, dejudderRgbScratch, dst[0], true, early);
+		const pl_tex early = VpvImpl::EarlyTexture(self, payload, slot);
+		bool unpacked = self.rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
+			l.width, l.height, self.dejudderRgbScratch, dst[0], true, early);
 		if (slot)
-			earlyUpload->Used(*slot);
+			self.earlyUpload->Used(*slot);
 		if (!unpacked && early)
-			unpacked = rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
-				l.width, l.height, dejudderRgbScratch, dst[0], true);
+			unpacked = self.rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
+				l.width, l.height, self.dejudderRgbScratch, dst[0], true);
 		if (unpacked)
 			return true;
 		DebugLog::Log("Native RGB ingest: a de-judder frame's GPU unpack failed (%s); that frame skipped",
-			rgbUnpack->Error().c_str());
+			self.rgbUnpack->Error().c_str());
 		return false;
 	}
 	if (cap)
@@ -80,7 +80,7 @@ bool LibplaceboVideoRenderer::Impl::UploadDejudderPlanes(const std::shared_ptr<c
 		// capture_path: gpu; the route and format must be B's (A's layout).
 		if (!l.raw || cap->rawEncoding != l.rawEncoding || cap->dvTunnelRaw != l.dvTunnelRaw)
 			return false;
-		if (!UnpackRawPayload(payload, l.width, l.height, dst, false))
+		if (!self.UnpackRawPayload(payload, l.width, l.height, dst, false))
 			return false;
 		record(true, nullptr);
 		return true;
@@ -106,7 +106,7 @@ bool LibplaceboVideoRenderer::Impl::UploadDejudderPlanes(const std::shared_ptr<c
 	planes[1].pixels = uvPixels;
 	pl_plane uploaded[2]{};
 	for (int plane = 0; plane < 2; ++plane)
-		if (!pl_upload_plane(d3d11->gpu, &uploaded[plane], &dst[plane], &planes[plane]))
+		if (!pl_upload_plane(self.d3d11->gpu, &uploaded[plane], &dst[plane], &planes[plane]))
 			return false;
 	record(false, uploaded);
 	return true;
@@ -595,55 +595,55 @@ bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(const Dejudder::Planes& 
 // timestamps with the GPU idle and was measured as GPU time (p95 20-37 ms on a
 // 3050 Ti for an estimate of a few ms; render-ahead follow-up 2026-10-17).
 // forEntranceOnce: B3's B ahead (any path: its consumers read the snapshot; ProcessedB).
-bool LibplaceboVideoRenderer::Impl::EstimateAhead(uint64_t sourceSequence, uint64_t nextSourceSequence, bool renderedPath,
+bool Vpv::HostAccess::ImplFn::EstimateAhead(LibplaceboVideoRenderer::Impl& self, uint64_t sourceSequence, uint64_t nextSourceSequence, bool renderedPath,
 	Vpv::Dejudder::FrameGpuTimingScope* timing, bool forEntranceOnce)
 {
 	Dejudder::AheadSchedule::Conditions c;
-	c.enabled = activeSettings.dejudderEstimateAhead;
-	c.renderedWarp = forEntranceOnce || (activeSettings.dejudderWarpRendered && renderedPath);
-	c.active = dejudder && dejudderReason == DejudderPolicy::Reason::Active &&
-		dejudderNextTextures[0] && (dejudderNextTextures[1] || dejudderLayout.rgb);
+	c.enabled = self.activeSettings.dejudderEstimateAhead;
+	c.renderedWarp = forEntranceOnce || (self.activeSettings.dejudderWarpRendered && renderedPath);
+	c.active = self.dejudder && self.dejudderReason == DejudderPolicy::Reason::Active &&
+		self.dejudderNextTextures[0] && (self.dejudderNextTextures[1] || self.dejudderLayout.rgb);
 	c.source = sourceSequence;
 	c.next = nextSourceSequence;
-	c.after = dejudderAheadPayload ? dejudderAheadPayloadSequence : 0;
-	c.estimated = dejudderEstimatedSequence;
-	c.layoutMatches = dejudderAheadPayload && dejudderLayout.valid &&
-		Vpv::Capture::BytesOf(*dejudderAheadPayload) == dejudderLayout.pixelBytes &&
-		Vpv::Capture::IsRaw(*dejudderAheadPayload) == dejudderLayout.raw &&
-		(!dejudderLayout.raw || Vpv::Capture::RawEncodingOf(*dejudderAheadPayload) == dejudderLayout.rawEncoding) &&
-		Vpv::Capture::DvTunnelRawOf(*dejudderAheadPayload) == dejudderLayout.dvTunnelRaw &&
-		dejudderAheadPayload->contract.sampleRange == dejudderLayout.contract.sampleRange &&
-		dejudderAheadPayload->contract.colorDepth == dejudderLayout.contract.colorDepth &&
-		dejudderAheadPayload->contract.bitShift == dejudderLayout.contract.bitShift;
+	c.after = self.dejudderAheadPayload ? self.dejudderAheadPayloadSequence : 0;
+	c.estimated = self.dejudderEstimatedSequence;
+	c.layoutMatches = self.dejudderAheadPayload && self.dejudderLayout.valid &&
+		Vpv::Capture::BytesOf(*self.dejudderAheadPayload) == self.dejudderLayout.pixelBytes &&
+		Vpv::Capture::IsRaw(*self.dejudderAheadPayload) == self.dejudderLayout.raw &&
+		(!self.dejudderLayout.raw || Vpv::Capture::RawEncodingOf(*self.dejudderAheadPayload) == self.dejudderLayout.rawEncoding) &&
+		Vpv::Capture::DvTunnelRawOf(*self.dejudderAheadPayload) == self.dejudderLayout.dvTunnelRaw &&
+		self.dejudderAheadPayload->contract.sampleRange == self.dejudderLayout.contract.sampleRange &&
+		self.dejudderAheadPayload->contract.colorDepth == self.dejudderLayout.contract.colorDepth &&
+		self.dejudderAheadPayload->contract.bitShift == self.dejudderLayout.contract.bitShift;
 	Dejudder::AheadSchedule::Steps steps;
-	steps.snapshot = [this, timing]()
+	steps.snapshot = [&self, timing]()
 	{
 		if (timing) timing->BeginStage(AlphaD3D11FrameGpuTimer::Stage::CoreRender);
-		const bool done = dejudder->SnapshotForWarp(); if (done) vectorEngine.NoteSnapshotTaken(dejudderLiveFieldFrom);
+		const bool done = self.dejudder->SnapshotForWarp(); if (done) self.vectorEngine.NoteSnapshotTaken(self.dejudderLiveFieldFrom);
 		if (timing) timing->EndStage();
 		return done;
 	};
-	steps.uploadAfter = [this]() { return UploadDejudderPlanes(dejudderAheadPayload, dejudderAheadTextures, &dejudderAheadUpload,
-		dejudderAheadPayloadSequence); };
-	steps.estimate = [this, timing, sourceSequence](uint64_t bSequence, uint64_t cSequence)
+	steps.uploadAfter = [&self]() { return VpvImpl::UploadDejudderPlanes(self, self.dejudderAheadPayload, self.dejudderAheadTextures, &self.dejudderAheadUpload,
+		self.dejudderAheadPayloadSequence); };
+	steps.estimate = [&self, timing, sourceSequence](uint64_t bSequence, uint64_t cSequence)
 	{
 		Dejudder::Planes b, c;
-		b.luma = dejudderNextTextures[0];
-		b.chroma = dejudderLayout.rgb ? nullptr : dejudderNextTextures[1];
+		b.luma = self.dejudderNextTextures[0];
+		b.chroma = self.dejudderLayout.rgb ? nullptr : self.dejudderNextTextures[1];
 		b.chromaShiftX = 1;
-		b.chromaShiftY = dejudderLayout.lossless422 ? 0 : 1;
-		b.fullRange = dejudderLayout.fullRange;
+		b.chromaShiftY = self.dejudderLayout.lossless422 ? 0 : 1;
+		b.fullRange = self.dejudderLayout.fullRange;
 		c = b;
-		c.luma = dejudderAheadTextures[0];
-		c.chroma = dejudderLayout.rgb ? nullptr : dejudderAheadTextures[1];
+		c.luma = self.dejudderAheadTextures[0];
+		c.chroma = self.dejudderLayout.rgb ? nullptr : self.dejudderAheadTextures[1];
 		if (timing) timing->BeginStage(AlphaD3D11FrameGpuTimer::Stage::CoreRender);
-		const bool done = RunDejudderEstimate(b, c, bSequence, cSequence, true);   // ahead: EstimateContext::ahead for the K4 hook
+		const bool done = self.RunDejudderEstimate(b, c, bSequence, cSequence, true);   // ahead: EstimateContext::ahead for the K4 hook
 		if (timing) timing->EndStage();
 		// GEM-W1A N1: doc 91's 3-behind rule in estimate-ahead mode too (the regular estimate, which prunes, is skipped for a pair
 		// estimated ahead). Pruned at the RENDER frame (c.source), never at b: that would drop the render frame's pair.
-		if (vectorEngine.motionProducer && vectorEngine.motionProducer->Running())
-			vectorEngine.PruneBehindRender(sourceSequence);
+		if (self.vectorEngine.motionProducer && self.vectorEngine.motionProducer->Running())
+			self.vectorEngine.PruneBehindRender(sourceSequence);
 		return done;
 	};
-	return dejudderAhead.TryAhead(c, steps);
+	return self.dejudderAhead.TryAhead(c, steps);
 }

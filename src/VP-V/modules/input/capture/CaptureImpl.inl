@@ -271,82 +271,82 @@ bool LibplaceboVideoRenderer::Impl::EarlyActive() const
 	return EarlyRequested() && !earlyGuardBlocked.load(std::memory_order_acquire);
 }
 
-void LibplaceboVideoRenderer::Impl::SyncEarlyUpload(size_t frameBytes)
+void Vpv::HostAccess::ImplFn::SyncEarlyUpload(LibplaceboVideoRenderer::Impl& self, size_t frameBytes)
 {
-	const bool requested = EarlyRequested() && d3d11;
+	const bool requested = self.EarlyRequested() && self.d3d11;
 	if (!requested)
 	{
-		if (earlyUpload->IsOpen())
+		if (self.earlyUpload->IsOpen())
 		{
-			earlyUpload->Close();
+			self.earlyUpload->Close();
 			DebugLog::Log("Early upload: off (%llu frames read early, %llu took the render upload (%llu before the early upload started), %llu waited for a running upload)",
-				static_cast<unsigned long long>(earlyUsed), static_cast<unsigned long long>(earlyFallback),
-				static_cast<unsigned long long>(earlyLate), static_cast<unsigned long long>(earlyWaited));
+				static_cast<unsigned long long>(self.earlyUsed), static_cast<unsigned long long>(self.earlyFallback),
+				static_cast<unsigned long long>(self.earlyLate), static_cast<unsigned long long>(self.earlyWaited));
 		}
-		earlyOpenFailed = false;
-		earlyGuardChecked = false;
-		earlyGuardBlocked.store(false, std::memory_order_release);
-		SyncFallback(FallbackCatalog::EarlyUpload(false, false, std::string()));
-		earlyRenderUploads = FallbackCatalog::EarlyUploadRenderUploads();
-		SyncFallback(earlyRenderUploads.last);
+		self.earlyOpenFailed = false;
+		self.earlyGuardChecked = false;
+		self.earlyGuardBlocked.store(false, std::memory_order_release);
+		self.SyncFallback(FallbackCatalog::EarlyUpload(false, false, std::string()));
+		self.earlyRenderUploads = FallbackCatalog::EarlyUploadRenderUploads();
+		self.SyncFallback(self.earlyRenderUploads.last);
 		return;
 	}
-	SyncFallback(earlyRenderUploads.Current(GetTickCount64()));   // ages out with no eligible payloads
-	if (earlyUpload->IsOpen())
+	self.SyncFallback(self.earlyRenderUploads.Current(GetTickCount64()));   // ages out with no eligible payloads
+	if (self.earlyUpload->IsOpen())
 		return;
 	const SteadyClock::time_point now = SteadyClock::now();
-	if (earlyGuardChecked && now - earlyGuardCheckedAt < std::chrono::seconds(5))
+	if (self.earlyGuardChecked && now - self.earlyGuardCheckedAt < std::chrono::seconds(5))
 		return;
-	earlyGuardChecked = true;
-	earlyGuardCheckedAt = now;
+	self.earlyGuardChecked = true;
+	self.earlyGuardCheckedAt = now;
 	// Frames in flight (queue, de-judder next / ahead, the one being
 	// filled, a cadence repeat) plus a margin of 3 (owner 2026-10-15);
 	// capped at 1 GB and a quarter of the card's memory. The queue part
 	// follows the queue target (hunt 2 13-timing L4).
-	const int slots = AlphaQueuePolicy::EarlyUploadSlots(earlyUploadQueueTarget.load(std::memory_order_acquire));
+	const int slots = AlphaQueuePolicy::EarlyUploadSlots(self.earlyUploadQueueTarget.load(std::memory_order_acquire));
 	EarlyUploadPolicy::Input guard;
-	guard.mode = earlyWanted.load(std::memory_order_acquire) ? EarlyUploadPolicy::Mode::Early : EarlyUploadPolicy::Mode::Auto;
-	guard.device = d3d11 && d3d11->device;
+	guard.mode = self.earlyWanted.load(std::memory_order_acquire) ? EarlyUploadPolicy::Mode::Early : EarlyUploadPolicy::Mode::Auto;
+	guard.device = self.d3d11 && self.d3d11->device;
 	guard.slots = slots;
 	guard.frameBytes = frameBytes;
 	uint64_t usage = 0, budget = 0;
-	if (QueryMotionEngineBudget(usage, budget))
+	if (VpvImpl::QueryMotionEngineBudget(self, usage, budget))
 	{
 		guard.usageBytes = usage;
 		guard.budgetBytes = budget;
 	}
-	guard.openFailed = earlyOpenFailed;
-	guard.guard = earlyEfficiency.load(std::memory_order_acquire);
+	guard.openFailed = self.earlyOpenFailed;
+	guard.guard = self.earlyEfficiency.load(std::memory_order_acquire);
 	const EarlyUploadPolicy::Decision decision = EarlyUploadPolicy::Decide(guard);
 	if (decision.reason == EarlyUploadPolicy::Reason::FrameSizeUnknown)
 	{
-		earlyGuardChecked = false;   // not known yet: decide on the next raw frame (no pool, no entry)
+		self.earlyGuardChecked = false;   // not known yet: decide on the next raw frame (no pool, no entry)
 		return;
 	}
-	earlyGuardBlocked.store(!decision.early, std::memory_order_release);
+	self.earlyGuardBlocked.store(!decision.early, std::memory_order_release);
 	if (!decision.early)
 	{
 		const std::string why = decision.FallbackReason();
 		if (!why.empty())
-			SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));
+			self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));
 		return;
 	}
-	if (earlyUpload->Open(d3d11->device, d3d11->gpu, slots))
+	if (self.earlyUpload->Open(self.d3d11->device, self.d3d11->gpu, slots))
 	{
 		DebugLog::Log("Early upload: on (%d slots, up to %zu MB; frames uploaded as they arrive on a second device)", slots,
-			earlyUpload->CapBytes() >> 20);
-		SyncFallback(FallbackCatalog::EarlyUpload(true, true, std::string()));
+			self.earlyUpload->CapBytes() >> 20);
+		self.SyncFallback(FallbackCatalog::EarlyUpload(true, true, std::string()));
 	}
 	else
 	{
-		earlyOpenFailed = true;
-		earlyGuardBlocked.store(true, std::memory_order_release);
-		DebugLog::Log("Early upload: not available (%s); the render upload", earlyUpload->LastError().c_str());
-		SyncFallback(FallbackCatalog::EarlyUpload(true, false, earlyUpload->LastError()));
+		self.earlyOpenFailed = true;
+		self.earlyGuardBlocked.store(true, std::memory_order_release);
+		DebugLog::Log("Early upload: not available (%s); the render upload", self.earlyUpload->LastError().c_str());
+		self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, self.earlyUpload->LastError()));
 	}
 }
 
-pl_tex LibplaceboVideoRenderer::Impl::EarlyTexture(const QueuedFrame::ConvertedPayload& payload, EarlyUpload::Slot*& slot, EarlyTake* take)
+pl_tex Vpv::HostAccess::ImplFn::EarlyTexture(LibplaceboVideoRenderer::Impl& self, const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& payload, EarlyUpload::Slot*& slot, LibplaceboVideoRenderer::Impl::EarlyTake* take)
 {
 	const Vpv::Capture::PayloadExtension* const capture = Vpv::Capture::CaptureOf(payload);
 	std::shared_ptr<void> handle = capture ? capture->early : std::shared_ptr<void>();
@@ -357,15 +357,15 @@ pl_tex LibplaceboVideoRenderer::Impl::EarlyTexture(const QueuedFrame::ConvertedP
 		handle = capture->earlyHandoff->Take(&outcome, &first);   // the slot stays alive through the handoff the payload holds
 	const bool waited = outcome == EarlyUploadHandoff::Outcome::WaitedThenEarly || outcome == EarlyUploadHandoff::Outcome::WaitedThenNone;
 	slot = handle ? static_cast<EarlyUpload::Slot*>(handle.get()) : nullptr;
-	pl_tex tex = slot && earlyUpload->IsOpen() ? earlyUpload->Acquire(*slot) : nullptr;
+	pl_tex tex = slot && self.earlyUpload->IsOpen() ? self.earlyUpload->Acquire(*slot) : nullptr;
 	if (!tex)
 		slot = nullptr;
-	++(tex ? earlyUsed : earlyFallback);
+	++(tex ? self.earlyUsed : self.earlyFallback);
 	const bool late = outcome == EarlyUploadHandoff::Outcome::Late;   // once per payload (Pending -> Abandoned)
-	earlyLate += late ? 1 : 0;
-	earlyWaited += waited ? 1 : 0;
+	self.earlyLate += late ? 1 : 0;
+	self.earlyWaited += waited ? 1 : 0;
 	if (first)   // once per early-eligible payload: the visible share of render uploads
-		SyncFallback(earlyRenderUploads.Note(GetTickCount64(), late, !tex && !late, waited));
+		self.SyncFallback(self.earlyRenderUploads.Note(GetTickCount64(), late, !tex && !late, waited));
 	if (take)
 	{
 		take->late = late || outcome == EarlyUploadHandoff::Outcome::AbandonedAgain;
@@ -374,11 +374,11 @@ pl_tex LibplaceboVideoRenderer::Impl::EarlyTexture(const QueuedFrame::ConvertedP
 	return tex;
 }
 
-void LibplaceboVideoRenderer::Impl::BookUploadTimers(pl_tex early, const EarlyTake& take, double startMs)
+void Vpv::HostAccess::ImplFn::BookUploadTimers(LibplaceboVideoRenderer::Impl& self, pl_tex early, const LibplaceboVideoRenderer::Impl::EarlyTake& take, double startMs)
 {
 	if (take.waitedMs > 0.0)
-		passTimerHook.AddCpu("upload: waited for the conversion-thread upload", PassTimers::Kind::CpuWait, take.waitedMs);
-	passTimerHook.AddCpu(early ? "upload: unpack submit (early slot)" : take.late ?
+		self.passTimerHook.AddCpu("upload: waited for the conversion-thread upload", PassTimers::Kind::CpuWait, take.waitedMs);
+	self.passTimerHook.AddCpu(early ? "upload: unpack submit (early slot)" : take.late ?
 		"upload: CPU copy + unpack submit (render thread, early upload not started)" : "upload: CPU copy + unpack submit (render thread)",
 		PassTimers::Kind::CpuWork, PassTimerHook::Hook::NowMs() - startMs - take.waitedMs);
 }
@@ -390,16 +390,16 @@ bool LibplaceboVideoRenderer::Impl::UnpackRgbPayload(const QueuedFrame::Converte
 		return false;
 	if (!rgbUnpack)
 		rgbUnpack = std::make_unique<GpuRgbUnpack>(log, d3d11->gpu);
-	SyncEarlyUpload(raw->rawBytes);
+	VpvImpl::SyncEarlyUpload(*this, raw->rawBytes);
 	EarlyUpload::Slot* slot = nullptr;
 	const double uploadCpuStart = PassTimerHook::Hook::NowMs();   // efficiency timers T4
 	EarlyTake take;
-	const pl_tex early = EarlyTexture(payload, slot, &take);
+	const pl_tex early = VpvImpl::EarlyTexture(*this, payload, slot, &take);
 	bool unpacked = rgbUnpack->Unpack(raw->rawEncoding, bt2020, raw->rawFrame->GetData(), raw->rawRowBytes, width, height,
 		rgb, luma, false, early);
 	if (slot)
 		earlyUpload->Used(*slot);
-	BookUploadTimers(early, take, uploadCpuStart);
+	VpvImpl::BookUploadTimers(*this, early, take, uploadCpuStart);
 	if (!unpacked && early)
 		unpacked = rgbUnpack->Unpack(raw->rawEncoding, bt2020, raw->rawFrame->GetData(), raw->rawRowBytes, width, height, rgb, luma);
 	if (unpacked)
@@ -435,32 +435,32 @@ bool LibplaceboVideoRenderer::Impl::UnpackDolbyVisionOnCpu(const QueuedFrame::Co
 		raw->rawRowBytes, width, height, raw->dvTunnelHighAligned, pixels);
 }
 
-bool LibplaceboVideoRenderer::Impl::UnpackDolbyVisionPayload(const QueuedFrame::ConvertedPayload& payload, int width, int height, pl_tex (&planes)[2],
+bool Vpv::HostAccess::ImplFn::UnpackDolbyVisionPayload(LibplaceboVideoRenderer::Impl& self, const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& payload, int width, int height, pl_tex (&planes)[2],
 	bool sessionFallback)
 {
 	// After a failure this session the payloads still in flight go straight
 	// to the CPU fallback (no GPU retry per frame, no burst of late frames).
-	if (dvGpuFailed.load(std::memory_order_acquire))
+	if (self.dvGpuFailed.load(std::memory_order_acquire))
 		return false;
 	const Vpv::Capture::PayloadExtension* const raw = Vpv::Capture::RawOf(payload);   // the callers pass a raw DV payload
 	if (!raw)
 		return false;
-	GpuDolbyVisionTunnelUnpack& unpack = dvUnpack.Unpacker(log, d3d11->gpu);
-	SyncEarlyUpload(raw->rawBytes);
+	GpuDolbyVisionTunnelUnpack& unpack = self.dvUnpack.Unpacker(self.log, self.d3d11->gpu);
+	VpvImpl::SyncEarlyUpload(self, raw->rawBytes);
 	EarlyUpload::Slot* slot = nullptr;
 	const double uploadCpuStart = PassTimerHook::Hook::NowMs();   // efficiency timers T4
-	EarlyTake take;
-	const pl_tex early = EarlyTexture(payload, slot, &take);
+	LibplaceboVideoRenderer::Impl::EarlyTake take;
+	const pl_tex early = VpvImpl::EarlyTexture(self, payload, slot, &take);
 	bool unpacked = unpack.Unpack(raw->rawEncoding, raw->rawFrame->GetData(), raw->rawRowBytes, width, height,
 		raw->dvTunnelHighAligned, planes, early);
 	if (slot)
-		earlyUpload->Used(*slot);
-	BookUploadTimers(early, take, uploadCpuStart);
+		self.earlyUpload->Used(*slot);
+	VpvImpl::BookUploadTimers(self, early, take, uploadCpuStart);
 	if (!unpacked && early)   // the early texture refused: the frame itself
 		unpacked = unpack.Unpack(raw->rawEncoding, raw->rawFrame->GetData(), raw->rawRowBytes, width, height,
 			raw->dvTunnelHighAligned, planes);
-	return dvUnpack.Finish(unpacked, width, height, raw->dvTunnelHighAligned, sessionFallback, dvGpuFailed,
-		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); });
+	return self.dvUnpack.Finish(unpacked, width, height, raw->dvTunnelHighAligned, sessionFallback, self.dvGpuFailed,
+		[&self](const char* id, const std::string& reason) { self.EngageFallback(id, reason); });
 }
 
 bool LibplaceboVideoRenderer::Impl::UnpackRawPayload(const QueuedFrame::ConvertedPayload& payload, int width, int height, pl_tex (&planes)[2],
@@ -470,19 +470,19 @@ bool LibplaceboVideoRenderer::Impl::UnpackRawPayload(const QueuedFrame::Converte
 	if (!raw || !d3d11)
 		return false;
 	if (raw->dvTunnelRaw)
-		return UnpackDolbyVisionPayload(payload, width, height, planes, sessionFallback);
+		return VpvImpl::UnpackDolbyVisionPayload(*this, payload, width, height, planes, sessionFallback);
 	if (!captureUnpack)
 		captureUnpack = std::make_unique<GpuCaptureUnpack>(log, d3d11->gpu);
-	SyncEarlyUpload(raw->rawBytes);
+	VpvImpl::SyncEarlyUpload(*this, raw->rawBytes);
 	EarlyUpload::Slot* slot = nullptr;
 	const double uploadCpuStart = PassTimerHook::Hook::NowMs();   // efficiency timers T4
 	EarlyTake take;
-	const pl_tex early = EarlyTexture(payload, slot, &take);
+	const pl_tex early = VpvImpl::EarlyTexture(*this, payload, slot, &take);
 	bool unpacked = captureUnpack->Unpack(raw->rawEncoding, raw->rawFrame->GetData(), raw->rawRowBytes, width, height,
 		planes, early);
 	if (slot)
 		earlyUpload->Used(*slot);
-	BookUploadTimers(early, take, uploadCpuStart);
+	VpvImpl::BookUploadTimers(*this, early, take, uploadCpuStart);
 	if (!unpacked && early)   // the early texture refused: the frame itself
 		unpacked = captureUnpack->Unpack(raw->rawEncoding, raw->rawFrame->GetData(), raw->rawRowBytes, width, height, planes);
 	if (unpacked)

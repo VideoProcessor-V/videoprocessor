@@ -14,9 +14,9 @@
 #include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
 
-bool LibplaceboVideoRenderer::Impl::RunVpPhaseInterpolation()
+bool Vpv::HostAccess::ImplFn::RunVpPhaseInterpolation(LibplaceboVideoRenderer::Impl& self)
 {
-	return Vpv::MotionHost::RunVpPhaseInterpolationHost(frameInterpolator, log, d3d11->gpu, activeSettings, vpPhaseA, vpPhaseB, vpPhaseMotion, vpPhaseT, vpPhasePlanes, vectorEngine, dejudderExtras, GetTickCount64(), [this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
+	return Vpv::MotionHost::RunVpPhaseInterpolationHost(self.frameInterpolator, self.log, self.d3d11->gpu, self.activeSettings, self.vpPhaseA, self.vpPhaseB, self.vpPhaseMotion, self.vpPhaseT, self.vpPhasePlanes, self.vectorEngine, self.dejudderExtras, GetTickCount64(), [&self](const FallbackCatalog::Decision& d) { self.SyncFallback(d); });
 }
 
 double LibplaceboVideoRenderer::Impl::TimelineDisplayHz() const
@@ -24,15 +24,15 @@ double LibplaceboVideoRenderer::Impl::TimelineDisplayHz() const
 	return dejudderPolicy.timelineDisplayRateHold.Update(presentationTelemetry.Snapshot().measuredDisplayHz, renderLoadDisplayRefreshHz.load(std::memory_order_acquire), activeSettings.timingContinuityFixes);
 }
 
-bool LibplaceboVideoRenderer::Impl::VpTimelineWanted() const
+bool Vpv::HostAccess::ImplFn::VpTimelineWanted(const LibplaceboVideoRenderer::Impl& self)
 {
 	// A queue momentarily without B keeps the schedule (A is held, never waited for), so a
 	// shallow queue does not restart the phases.
-	const bool keep = dejudderPolicy.interpolationDecision.reason == InterpolationPolicy::Reason::NoNextFrame && dejudderPolicy.vpTimeline.Initialized();
-	if (vpGapFillStandalone && !lowLatencyQueueActive.load(std::memory_order_acquire))
+	const bool keep = self.dejudderPolicy.interpolationDecision.reason == InterpolationPolicy::Reason::NoNextFrame && self.dejudderPolicy.vpTimeline.Initialized();
+	if (self.vpGapFillStandalone && !self.lowLatencyQueueActive.load(std::memory_order_acquire))
 		return true;   // hiccup repair: this gap pair only
-	return activeSettings.interpolation != InterpolationPolicy::Mode::Off && (interpolating || keep) &&
-		!lowLatencyQueueActive.load(std::memory_order_acquire);
+	return self.activeSettings.interpolation != InterpolationPolicy::Mode::Off && (self.interpolating || keep) &&
+		!self.lowLatencyQueueActive.load(std::memory_order_acquire);
 }
 
 void LibplaceboVideoRenderer::Impl::PrepareVpPhasePicture(uint64_t sourceSequence, uint64_t nextSourceSequence, bool lossless422, bool fullRange)
@@ -121,7 +121,7 @@ void LibplaceboVideoRenderer::Impl::PrepareVpPhasePicture(uint64_t sourceSequenc
 	Vpv::MotionHost::PrepareDejudderCamera(dejudderPolicy.cameraBindings, this, sourceSequence, vpPhaseT);
 	// B3: made in the draw from the processed planes (the same inputs).
 	vpPhaseDeferred = EntranceOnce();
-	if (!vpPhaseDeferred && !RunVpPhaseInterpolation())
+	if (!vpPhaseDeferred && !VpvImpl::RunVpPhaseInterpolation(*this))
 		return;
 	vpPhasePlanesValid = true;
 	++vpPhasePictures;
@@ -129,25 +129,25 @@ void LibplaceboVideoRenderer::Impl::PrepareVpPhasePicture(uint64_t sourceSequenc
 		++vpHeldPictures;
 	static GeneralRate::LogInterval picturesLog = GeneralRate::LogInterval::ForFrames(2400);   // fixed-constant batch B7 2026-10-18: seconds, not frames
 	if (picturesLog.DueOr(vpPhasePictures == 1))
-		LogVpTimeline("pictures");
+		VpvImpl::LogVpTimeline(*this, "pictures");
 }
 
-bool LibplaceboVideoRenderer::Impl::VpPhaseDrawn(const pl_frame& image) const
+bool Vpv::HostAccess::ImplFn::VpPhaseDrawn(const LibplaceboVideoRenderer::Impl& self, const pl_frame& image)
 {
-	return vpPhasePlanesValid && image.num_planes == 2 && image.planes[0].texture == textures[0] &&
-		image.planes[1].texture == textures[1];
+	return self.vpPhasePlanesValid && image.num_planes == 2 && image.planes[0].texture == self.textures[0] &&
+		image.planes[1].texture == self.textures[1];
 }
 
-void LibplaceboVideoRenderer::Impl::LogVpTimeline(const char* what)
+void Vpv::HostAccess::ImplFn::LogVpTimeline(LibplaceboVideoRenderer::Impl& self, const char* what)
 {
 	// M2 P5b-5: the format and arguments are VpMotion::VpTimelineLine's (TimelinePlanner.h, CPU-tested).
 	VpMotion::VpTimelineCounters counters;
-	counters.phasePictures = vpPhasePictures;
-	counters.heldPictures = vpHeldPictures;
-	counters.skippedFrames = vpSkippedFrames;
-	counters.filmUpdates = dejudderPolicy.vpFilmUpdates;
-	counters.gapPairs = vpGapPairs;
-	DebugLog::Log("%s", VpMotion::VpTimelineLine(what, vpOutputPhase, counters, dejudderPolicy.vpTimeline).c_str());
+	counters.phasePictures = self.vpPhasePictures;
+	counters.heldPictures = self.vpHeldPictures;
+	counters.skippedFrames = self.vpSkippedFrames;
+	counters.filmUpdates = self.dejudderPolicy.vpFilmUpdates;
+	counters.gapPairs = self.vpGapPairs;
+	DebugLog::Log("%s", VpMotion::VpTimelineLine(what, self.vpOutputPhase, counters, self.dejudderPolicy.vpTimeline).c_str());
 }
 
 void LibplaceboVideoRenderer::Impl::PublishDejudderStatus(bool force)
@@ -336,10 +336,10 @@ bool LibplaceboVideoRenderer::Impl::VpStageBFrame(uint64_t sourceSequence, uint6
 			if (dejudderPolicy.vpSkipIsUpdate)
 			{
 				if (++dejudderPolicy.vpFilmUpdates == 1)
-					LogVpTimeline("first pulldown film update (shown with the next film frame)");
+					VpvImpl::LogVpTimeline(*this, "first pulldown film update (shown with the next film frame)");
 			}
 			else if (++vpSkippedFrames == 1)
-				LogVpTimeline("first source frame skipped (the source is faster than the display)");
+				VpvImpl::LogVpTimeline(*this, "first source frame skipped (the source is faster than the display)");
 			return true;
 		}
 		if (phaseUploadable)
@@ -362,7 +362,7 @@ bool LibplaceboVideoRenderer::Impl::DrawVpPhasePicture(const pl_frame& source, c
     if (phasePicture && vpPhaseDeferred)
     {
         const OwnedEntrance* heldA = nullptr;
-        entranceOnceDone = EntranceOncePhasePicture(source, sourceSequence, nextSourceSequence, &image, frame, &heldA);
+        entranceOnceDone = VpvImpl::EntranceOncePhasePicture(*this, source, sourceSequence, nextSourceSequence, &image, frame, &heldA);
         const bool interpFailed = dejudderExtras.entranceOnceInterpFailed;
         bAlreadyA = bAsADone();
         // W23-IR-H4 / W23-REG-H3: if EntranceOncePhasePicture failed inside frameInterpolator->Run (explicit out-param,
@@ -373,7 +373,7 @@ bool LibplaceboVideoRenderer::Impl::DrawVpPhasePicture(const pl_frame& source, c
             frame = EntranceSegment::OwnedFrame(*heldA, source);   // the processed A, held (no stage runs)
             entranceOnceDone = true;
         }
-        else if (!entranceOnceDone && !interpFailed && !RunVpPhaseInterpolation())
+        else if (!entranceOnceDone && !interpFailed && !VpvImpl::RunVpPhaseInterpolation(*this))
             phasePicture = false;   // A (never waiting)
         else if (interpFailed)
             phasePicture = false;
@@ -438,7 +438,7 @@ namespace
 				(VpIndicator::Bit(VpIndicator::kContinuity)|VpIndicator::Bit(VpIndicator::kTiming)))!=0;
 		}
 		bool TemporalActive() const { return impl.temporalRenderer.Active(); }
-		bool VpTimelineWanted() const { return impl.VpTimelineWanted(); }
+		bool VpTimelineWanted() const { return VpvImpl::VpTimelineWanted(impl); }
 		double QpcFrequency() const
 		{
 			LARGE_INTEGER qpcFrequencyTimeline{};
@@ -450,7 +450,7 @@ namespace
 			return VpResync::ReaderGeneration(impl.resync,frameGeneration,sourceSequence);
 		}
 		double TimelineDisplayHz() const { return impl.TimelineDisplayHz(); }
-		void LogVpTimeline(const char* what) { impl.LogVpTimeline(what); }
+		void LogVpTimeline(const char* what) { VpvImpl::LogVpTimeline(impl, what); }
 	};
 }
 
