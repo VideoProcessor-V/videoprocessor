@@ -604,7 +604,7 @@ class BicubicNearDupD5Test(unittest.TestCase):
     def test_u28_private_camera_precision_copies_flagged_owner_calls_consumers(self):
         # Camera fix round 3: the pair precision (quarter px per 16-px block, NVOF floor q / sqrt(12)) has one owner.
         with tempfile.TemporaryDirectory() as r:
-            _w(r, "src/VP-V/modules/motion/estimation/global_model/CameraMotion.h",
+            _w(r, "src/VP-V/modules/motion/estimation/global_model/CameraPrecision.h",
                "inline double QuantumSigma(double q) { return q / std::sqrt(12.0); }\n")
             f = "src/VP-V/modules/motion/estimation/global_model/DynamicTexture.cpp"
             _w(r, f,
