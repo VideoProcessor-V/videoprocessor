@@ -702,18 +702,6 @@ float dv_inv_tone_map(float y)
 // (derived from kRgb2020ToLms -> SMPTE ST 2084 PQ -> kLmsToIctcp -> atan2(Cp, Ct); mirrors DvFidelity::IctcpHueEval).
 const float DV_ICTCP_PHI[6] = float[6](106.822105, 171.416288, 195.670072, 259.476971, 319.335197, 36.153827);
 
-float dv_ictcp_angle_from_u(float u)
-{
-    float w = mod(u, 6.0);
-    if (w < 0.0)
-        w += 6.0;
-    int k = int(floor(w)) % 6;
-    int kn = (k + 1) % 6;
-    float f = w - floor(w);
-    float span = mod(DV_ICTCP_PHI[kn] - DV_ICTCP_PHI[k] + 360.0, 360.0);
-    return mod(DV_ICTCP_PHI[k] + f * span, 360.0);
-}
-
 float dv_ictcp_u_from_ctcp(float ct, float cp)
 {
     float phi = mod(degrees(atan(cp, ct)) + 360.0, 360.0);

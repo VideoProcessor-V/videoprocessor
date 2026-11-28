@@ -279,7 +279,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         led.renderAheadActive = h.RenderAheadActive() && h.renderAheadSchedule.Active();
         led.renderAheadNextVsyncSeconds = led.renderAheadActive ? h.renderAheadSchedule.NextVsync() : 0.0;
         led.sourceSequence = sourceSequence;
-        led.trustedPicture = &hdrTrustedPicture; led.dvMetadata = (!h.pipelineSlots.OriginalPathway() && convertedPayload) ? &convertedPayload->dolby : nullptr;
+        led.trustedPicture = &hdrTrustedPicture; led.dvMetadata = DvHostFidelity::EffectiveDvMetadataForStage(h.pipelineSlots.OriginalPathway(), dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr);
         led.subtitle = &h.subtitleBoxResult;
         led.sourceWidth = width;
         led.sourceHeight = height;
@@ -573,7 +573,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     }
     frameParams = h.renderParams;
     if (!h.pipelineSlots.OriginalPathway() && dvVpMapping && h.dvStage.HasAuthoritativeDvL1()) frameParams.peak_detect_params = nullptr;
-    else if (!h.pipelineSlots.OriginalPathway() && convertedPayload) h.dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, &convertedPayload->dolby, width, height, frameParams);
+    else if (const DolbyVisionTunnelFrameMetadata* l5Dm = DvHostFidelity::EffectiveDvMetadataForStage(h.pipelineSlots.OriginalPathway(), dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr)) h.dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, l5Dm, width, height, frameParams, &renderImage.crop);
     // CF1-FIN SHOULD B: saturation is replaced only while appearance is ACTIVE this frame. PostLoad forced the step off for a
     // configured appearance; a frame where the pass is not active (a calibration LUT before it) gets the user's saturation
     // back, and the Fallbacks row follows the frame. Never on the Original pathway (saturationReplaced is false there).

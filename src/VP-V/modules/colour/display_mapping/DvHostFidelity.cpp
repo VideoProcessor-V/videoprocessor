@@ -1,11 +1,13 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Libplacebo-facing VP-V Dolby Vision fidelity helpers (Tier 1: T1.1, T1.2, T1.4).
+// Libplacebo-facing VP-V Dolby Vision fidelity helpers (Tier 1: T1.1, T1.2, T1.4; Tier 2: T2.3, T2.4).
 #pragma warning(push)
 #pragma warning(disable: 4244)
 #include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
 #pragma warning(pop)
+#include <algorithm>
+#include <cmath>
 
 namespace DvHostFidelity
 {
@@ -150,11 +152,21 @@ namespace DvHostFidelity
 		out.emplace_back("dv_tm_slope_max", tc.slopeMax);
 	}
 
+	// Gate DV host-stage metadata consumers (LED APL L5 bounds, peak_detect L5 analysis_crop) on both
+	// !OriginalPathway and dvVpMapping so dv_display_mapping="original" stays 100% untouched.
+	const DolbyVisionTunnelFrameMetadata* EffectiveDvMetadataForStage(bool originalPathway, bool dvVpMapping,
+		const DolbyVisionTunnelFrameMetadata* dm)
+	{
+		return (!originalPathway && dvVpMapping) ? dm : nullptr;
+	}
+
 	// T2.3: when peak_detect is active on a DV frame without authoritative L1, seed its analysis_crop
-	// immediately from L5 active-area bounds (intersected with trusted picture bounds if available).
+	// immediately from L5 active-area bounds (intersected with trusted picture bounds if available),
+	// normalized relative to the active presentation crop (renderImage.crop) and intersected with any
+	// pre-existing tighter analysis_crop (e.g. hdrPeakAnalysisPictureOnly top-band subtitle guard).
 	void ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight,
 		int trustedBottom, const DolbyVisionTunnelFrameMetadata* dm, int width, int height,
-		pl_peak_detect_params& scratch, pl_render_params& frameParams)
+		pl_peak_detect_params& scratch, pl_render_params& frameParams, const pl_rect2df* imageCrop)
 	{
 		if (!frameParams.peak_detect_params || !dm || !dm->valid || !dm->hasActiveArea || width <= 0 || height <= 0)
 			return;
@@ -162,13 +174,58 @@ namespace DvHostFidelity
 		if (!DvFidelity::ResolveActivePictureBounds(trustedAvailable, trustedLeft, trustedTop, trustedRight,
 			trustedBottom, dm, width, height, l, t, r, b))
 			return;
-		if (l == 0 && t == 0 && r == width && b == height)
+
+		double px0 = 0.0, py0 = 0.0;
+		double px1 = static_cast<double>(width), py1 = static_cast<double>(height);
+		if (imageCrop &&
+			std::isfinite(imageCrop->x0) && std::isfinite(imageCrop->y0) &&
+			std::isfinite(imageCrop->x1) && std::isfinite(imageCrop->y1) &&
+			imageCrop->x1 > imageCrop->x0 && imageCrop->y1 > imageCrop->y0)
+		{
+			px0 = static_cast<double>(imageCrop->x0);
+			py0 = static_cast<double>(imageCrop->y0);
+			px1 = static_cast<double>(imageCrop->x1);
+			py1 = static_cast<double>(imageCrop->y1);
+		}
+
+		const auto clamp01 = [](double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); };
+		const double pw = px1 - px0;
+		const double ph = py1 - py0;
+		double nx0 = clamp01((static_cast<double>(l) - px0) / pw);
+		double ny0 = clamp01((static_cast<double>(t) - py0) / ph);
+		double nx1 = clamp01((static_cast<double>(r) - px0) / pw);
+		double ny1 = clamp01((static_cast<double>(b) - py0) / ph);
+		if (!(nx1 > nx0) || !(ny1 > ny0))
 			return;
+
+		const pl_rect2df cur = frameParams.peak_detect_params->analysis_crop;
+		const bool curFinite = std::isfinite(cur.x0) && std::isfinite(cur.y0) &&
+			std::isfinite(cur.x1) && std::isfinite(cur.y1);
+		const bool hasExisting = curFinite &&
+			cur.x0 >= 0.0f && cur.y0 >= 0.0f && cur.x1 <= 1.0f && cur.y1 <= 1.0f &&
+			cur.x1 > cur.x0 && cur.y1 > cur.y0;
+		if (hasExisting)
+		{
+			nx0 = (std::max)(nx0, static_cast<double>(cur.x0));
+			ny0 = (std::max)(ny0, static_cast<double>(cur.y0));
+			nx1 = (std::min)(nx1, static_cast<double>(cur.x1));
+			ny1 = (std::min)(ny1, static_cast<double>(cur.y1));
+			if (!(nx1 > nx0) || !(ny1 > ny0))
+				return;
+			if (static_cast<float>(nx0) == cur.x0 && static_cast<float>(ny0) == cur.y0 &&
+				static_cast<float>(nx1) == cur.x1 && static_cast<float>(ny1) == cur.y1)
+				return;
+		}
+		else if (nx0 <= 0.0 && ny0 <= 0.0 && nx1 >= 1.0 && ny1 >= 1.0)
+		{
+			return;
+		}
+
 		scratch = *frameParams.peak_detect_params;
-		scratch.analysis_crop.x0 = static_cast<float>(l) / static_cast<float>(width);
-		scratch.analysis_crop.y0 = static_cast<float>(t) / static_cast<float>(height);
-		scratch.analysis_crop.x1 = static_cast<float>(r) / static_cast<float>(width);
-		scratch.analysis_crop.y1 = static_cast<float>(b) / static_cast<float>(height);
+		scratch.analysis_crop.x0 = static_cast<float>(nx0);
+		scratch.analysis_crop.y0 = static_cast<float>(ny0);
+		scratch.analysis_crop.x1 = static_cast<float>(nx1);
+		scratch.analysis_crop.y1 = static_cast<float>(ny1);
 		frameParams.peak_detect_params = &scratch;
 	}
 

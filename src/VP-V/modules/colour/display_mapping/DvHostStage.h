@@ -73,7 +73,7 @@ public:
 	{ DvHostFidelity::PrepareDvFidelityFrame(m_fidelityFrame, renderImage, dm, ext, dolbyStyleWanted, isFreshFrame, sourceSequence, processingRenderer); }
 	bool HasAuthoritativeDvL1() const { return m_fidelityFrame.authoritativeDvL1; }
 	bool LastFrameSceneRefresh() const { return m_fidelityFrame.lastFrameSceneRefresh; }
-	void ApplyL5PeakDetectCrop(bool trustedAvail, int tL, int tT, int tR, int tB, const DolbyVisionTunnelFrameMetadata* dm, int w, int h, pl_render_params& fp) { DvHostFidelity::ApplyL5PeakDetectCrop(trustedAvail, tL, tT, tR, tB, dm, w, h, m_fidelityFrame.peakDetectScratch, fp); }
+	void ApplyL5PeakDetectCrop(bool trustedAvail, int tL, int tT, int tR, int tB, const DolbyVisionTunnelFrameMetadata* dm, int w, int h, pl_render_params& fp, const pl_rect2df* imageCrop = nullptr) { DvHostFidelity::ApplyL5PeakDetectCrop(trustedAvail, tL, tT, tR, tB, dm, w, h, m_fidelityFrame.peakDetectScratch, fp, imageCrop); }
 	void OnDvResyncRelatch(pl_renderer processingRenderer = nullptr) { m_lutKeyValid = false; m_lastToneCurve = DvDolbyStyle::Curve(); m_toneSwitch.Reset(); m_mapSwitch.Reset(); DvHostFidelity::OnDvResyncRelatch(m_fidelityFrame, m_fidelitySwitch, processingRenderer); }
 
 	DvHostStage(CustomHookChain::Loader loader, Engage engage, Release release)
