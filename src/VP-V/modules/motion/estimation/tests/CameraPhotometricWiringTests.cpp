@@ -250,7 +250,9 @@ namespace VideoProcessorTest
 					Assert::IsTrue(std::fabs(rr.params.h[2] - tx) < 0.1, L"the published model is the refined one");
 				}
 				Assert::AreEqual(rv.signals.temporal, rr.signals.temporal, 1e-9, (L"temporal signal like with like at seq " + std::to_wstring(seq)).c_str());
-				Assert::AreEqual(rv.signals.inverse, rr.signals.inverse, 1e-12);
+				// The early-exit seed of each fit is the PUBLISHED previous record (refined in one run), so the two runs' vector models differ
+				// by ~1e-5 px from the second pair on; the backward check follows that within 1e-4 (measured 6e-6).
+				Assert::AreEqual(rv.signals.inverse, rr.signals.inverse, 1e-4);
 				Assert::AreEqual(rv.confidence >= 0.5, rr.confidence >= 0.5, L"the same usability");
 			}
 			Assert::IsTrue(refinedPairs >= 4, L"premise: R3 moved the model on most pairs");
