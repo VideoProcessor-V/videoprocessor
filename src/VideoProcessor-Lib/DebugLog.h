@@ -12,7 +12,6 @@
 #include "DebugLogAsync.h"
 
 #include <algorithm>
-#include <chrono>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -20,12 +19,22 @@
 #include <mutex>
 #include <Windows.h>
 #include <string>
-#include <queue>
-#include <deque>
-#include <vector>
 #include <thread>
 #include <atomic>
 #include <cstdio>
+
+struct DebugLogRollover
+{
+	std::string path;
+	unsigned long long bytesWritten = 0;
+	bool reopenPending = false;
+	unsigned long long nextReopenTick = 0;
+	unsigned long long reopenWaitMs = 250;
+	unsigned long long droppedWhileClosed = 0;
+	void Open(const std::string& logPath);
+	bool BeforeWrite(std::ofstream& file, size_t count);
+	void AfterWrite(std::ofstream& file, size_t used, bool enhancedLogging);
+};
 
 
 /**
@@ -241,83 +250,16 @@ private:
 		std::time_t cachedTimestamp = static_cast<std::time_t>(-1);
 		char timestampText[32]{};
 		bool haveTimestamp = false;
-		// VP-V (bug hunt 2026-10-17, kept on top of Bill's transport): in-session size
-		// rollover (DebugLogRetention::RollOver) and a back-off reopen after a failed rollover.
-		std::string path;
-		unsigned long long bytesWritten = 0;
-		bool reopenPending = false;
-		unsigned long long nextReopenTick = 0;
-		unsigned long long reopenBackoffMs = 250;
-		unsigned long long droppedWhileClosed = 0;
+		DebugLogRollover rollover;
 		explicit FileSink(std::ofstream& output, const std::string& logPath)
-			: file(output), path(logPath)
+			: file(output)
 		{
-			WIN32_FILE_ATTRIBUTE_DATA data = {};
-			if (GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data))
-				bytesWritten = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-		}
-		void TryReopen()
-		{
-			if (!reopenPending || GetTickCount64() < nextReopenTick) return;
-			file.clear();
-			file.open(path, std::ios::app);
-			if (file.is_open())
-			{
-				// Bug hunt 2 (2026-10-17, L3): log the gap once the file reopens.
-				char gap[128];
-				const int length = std::snprintf(gap, sizeof(gap),
-					"Log reopened after a failed rollover reopen; %llu message(s) were not written",
-					droppedWhileClosed);
-				const std::time_t now = std::time(nullptr);
-				struct tm local{};
-				localtime_s(&local, &now);
-				char stamp[32]{};
-				std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
-				file << stamp << " | " << (length > 0 ? gap : "") << '\n';
-				bytesWritten += std::strlen(stamp) + 3 + (length > 0 ? static_cast<size_t>(length) : 0) + 1;
-				reopenPending = false;
-				reopenBackoffMs = 250;
-				droppedWhileClosed = 0;
-			}
-			else
-			{
-				nextReopenTick = GetTickCount64() + reopenBackoffMs;
-				reopenBackoffMs = (std::min)(reopenBackoffMs * 2, 30000ULL);
-			}
-		}
-		void MaybeRollOver()
-		{
-			if (bytesWritten < DebugLogRetention::ROLLOVER_BYTES ||
-				GetEnhancedLoggingEnabled().load(std::memory_order_acquire))
-				return;
-			file.flush();
-			file.close();
-			std::vector<std::string> diagnostics;
-			DebugLogRetention::RollOver(path, DebugLogRetention::ROLLOVER_KEEP, diagnostics);
-			file.clear();
-			file.open(path, std::ios::app);
-			bytesWritten = 0;
-			if (!file.is_open())
-			{
-				reopenPending = true;
-				nextReopenTick = GetTickCount64() + reopenBackoffMs;
-				return;
-			}
-			for (const std::string& diagnostic : diagnostics)
-			{
-				file << diagnostic << '\n';
-				bytesWritten += diagnostic.size() + 1;
-			}
-			file.flush();
+			rollover.Open(logPath);
 		}
 		size_t WriteBatch(const Transport::Record* records, size_t count)
 		{
-			TryReopen();
-			if (!file.is_open())
-			{
-				if (reopenPending) droppedWhileClosed += count;
+			if (!rollover.BeforeWrite(file, count))
 				return 0;
-			}
 			size_t used = 0;
 			for (size_t index = 0; index < count; ++index)
 			{
@@ -339,8 +281,7 @@ private:
 			}
 			file.write(buffer.get(), static_cast<std::streamsize>(used));
 			if (!file.good()) return 0;
-			bytesWritten += used;
-			MaybeRollOver();
+			rollover.AfterWrite(file, used, GetEnhancedLoggingEnabled().load(std::memory_order_acquire));
 			return used;
 		}
 		void Flush() { file.flush(); }

@@ -10,6 +10,7 @@
 #include <DeckLinkAPI_h.h>
 
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
+#include <VP-V/modules/input/signal/CaptureColorimetry.h>
 
 
 namespace

@@ -3,7 +3,7 @@
 
 #include "pch.h"
 
-#include <ColorSpace.h>
+#include <VP-V/modules/input/signal/CaptureColorimetry.h>
 
 #include <cmath>
 

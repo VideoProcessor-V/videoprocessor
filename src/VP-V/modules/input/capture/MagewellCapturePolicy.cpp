@@ -13,6 +13,7 @@
 
 #include <DebugLog.h>
 #include <magewell/MagewellBackend.h>
+#include <VP-V/modules/input/signal/CaptureColorimetry.h>
 
 namespace
 {

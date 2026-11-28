@@ -10,6 +10,7 @@
 
 #include "WallClock.h"
 #include "IntegerMath.h"
+#include <VP-V/core/SaturatingMulDiv.h>
 
 
 timestamp_t GetWallClockTime()
@@ -28,7 +29,6 @@ timestamp_t GetWallClockTime()
 	// Convert to 100ns increments (ticks) for compatibility with existing code
 	// counter.QuadPart / frequency.QuadPart = seconds
 	// seconds * 10,000,000 = 100ns ticks
-	// Bug hunt 2 (L11): counter * 1e7 overflowed int64 after ~25.6 h of
-	// uptime at a 10 MHz QPC; the 128-bit conversion never does.
+	// Bug hunt 2 (L11): 128-bit saturating conversion avoids int64 overflow after ~25.6h at 10 MHz QPC.
 	return I64_MulDivRoundSaturating(counter.QuadPart, 10000000, frequency.QuadPart);
 }

@@ -9,6 +9,7 @@
     "src/VP-V/modules/input/signal/HdrInference.cpp",
     "src/VP-V/modules/input/signal/HdrInference.h",
     "src/VP-V/modules/input/signal/CaptureColorimetry.cpp",
+    "src/VP-V/modules/input/signal/CaptureColorimetry.h",
     "src/VideoProcessor-Lib/HDRData.cpp",
     "src/VideoProcessor-Lib/ColorSpace.cpp",
     "src/VideoProcessor-Lib/EOTF.cpp",

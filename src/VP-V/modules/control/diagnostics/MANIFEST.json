@@ -16,6 +16,8 @@
     "src/VP-V/core/GpuAttributionPl.h",
     "src/VP-V/modules/control/diagnostics/StateReport.cpp",
     "src/VP-V/modules/control/diagnostics/CrashState.cpp",
+    "src/VP-V/modules/control/diagnostics/LogRollover.cpp",
+    "src/VP-V/modules/control/diagnostics/LogRollover.h",
     "src/VP-V/modules/control/diagnostics/ExeLogRing.cpp",
     "src/VP-V/modules/control/diagnostics/CrashState.h",
     "src/VP-V/modules/control/diagnostics/StateReport.h",

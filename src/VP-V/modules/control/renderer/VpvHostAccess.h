@@ -15,6 +15,7 @@
 
 #include <dxgi.h>
 #include <vprenderer/RendererExtension.h>
+#include <VP-V/modules/colour/display_mapping/DvSceneMinPolicy.h>
 
 class LibplaceboVideoRenderer;
 class VideoFrame;
