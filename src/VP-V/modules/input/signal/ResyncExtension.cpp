@@ -95,7 +95,7 @@ namespace Vpv
 			// the shared FrameSeal, raise effective mode to On; explicit resync_event=shadow stays Shadow; Original stays Off.
 			void ApplyResyncMode(HostResync& h)
 			{
-				const VpResync::Shadow::Mode effective = (!h.originalPathway && h.configuredMode == VpResync::Shadow::Mode::Off && h.sealDemanded)
+				const VpResync::Shadow::Mode effective = (!h.originalPathway && h.configuredMode == VpResync::Shadow::Mode::Off && h.sealDemanded.load(std::memory_order_acquire))
 					? VpResync::Shadow::Mode::On
 					: (h.originalPathway ? VpResync::Shadow::Mode::Off : h.configuredMode);
 				h.mode = effective;
@@ -254,19 +254,19 @@ namespace Vpv
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			if (!h)
 				return;
-			if (h->sealDemanded == wanted)
+			if (h->sealDemanded.load(std::memory_order_acquire) == wanted)
 			{
 				if (!wanted || h->shadow.Driving() || h->originalPathway || h->configuredMode != VpResync::Shadow::Mode::Off)
 					return;
 			}
-			h->sealDemanded = wanted;
+			h->sealDemanded.store(wanted, std::memory_order_release);
 			ApplyResyncMode(*h);
 		}
 
 		bool ResyncExtension::SealDemanded(const void* host)
 		{
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
-			return h && h->sealDemanded;
+			return h && h->sealDemanded.load(std::memory_order_acquire);
 		}
 
 		bool ResyncExtension::StormHeld(const void* host)

@@ -76,7 +76,7 @@ namespace Vpv
 			// W1-C2a A1: the "motion" provider. motionReadersOn = the era the motion readers were registered on (the vector engine's
 			// own readers); motionBound = the engine's validity is bound to it now (off unbinds; on again over the same era rebinds).
 			std::weak_ptr<VpIndicator::Indicator> motionReadersOn;
-			bool motionBound = false, originalPathway = false, sealDemanded = false;
+			bool motionBound = false, originalPathway = false;
 
 			// Capture thread only (the pulldown runs in OnVideoFrame before the frame is queued).
 			VpResync::Drive::Cursor pulldownCursor;
@@ -96,7 +96,7 @@ namespace Vpv
 			// W1-C2a A1 (writer: the "motion" provider, render thread; readers: status). Eras that started with no vector engine for
 			// this host (motion stays unbound for that era: immediate epochs), and whether the current era is one of them.
 			std::atomic<unsigned long long> motionNoEngine{ 0 };
-			std::atomic<bool> motionNoEngineNow{ false };
+			std::atomic<bool> motionNoEngineNow{ false }, sealDemanded{ false };
 
 			// Source seconds of recently enqueued frames, by sequence (single writer: the ingress, under the
 			// renderer's queue mutex; reader: the render thread at the seal). A slot whose sequence does not
