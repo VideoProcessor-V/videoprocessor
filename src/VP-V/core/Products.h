@@ -736,10 +736,8 @@ inline Registry FirstProducts()
     p3.refRenderMs = 2.5f;
     d.push_back(p3);
 
-    // P4: single-frame source stats only (rect, histogram, APL/percentiles, LED cells, HDR veto grid, grain);
-    // history = the stats window. U7 (CutFadeJudge) derives cut/fade/flash per consumer from two P4 records.
-    // Field list (doc 51 section 3), system RAM, 8-16 KB: 1024-bin histogram (4 KB), APL/p1/p50/p99, peak (picture
-    // only), LED 32x18 cells, HDR veto grid, Bill's active-picture rect, 8x8 grain summary.
+    // P4: single-frame source stats only (rect, histogram, APL/percentiles, LED cells, HDR veto, grain; U7 derives cut/fade/flash from two P4 records).
+    // Field list (doc 51 section 3), system RAM, 8-16 KB: 1024-bin histogram (4 KB), APL/p1/p50/p99, peak (picture only), LED 32x18 cells, HDR veto grid, active rect, 8x8 grain.
     ProductDecl p4 = Make(kP4SourceStats, "p4_source_stats", "source stats", Backend::Cpu, 1, Tier::T0, fullOnly,
                           Bit(kSettingsAnalysis));
     AddInput(p4, kP1HalfLuma, 0);

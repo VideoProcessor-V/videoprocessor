@@ -69,37 +69,20 @@ namespace MotionAhead
 		template <class Engine>
 		void NoteP1DeferredImpl(Engine&, uint64_t, std::false_type) {}
 
-		template <class Engine>
-		void ResetP1DeferStreakImpl(Engine& engine, std::true_type)
-		{
-			engine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
-		}
-		template <class Engine>
-		void ResetP1DeferStreakImpl(Engine&, std::false_type) {}
-
+		template <class Engine> void ResetP1DeferStreakImpl(Engine& engine, std::true_type) { engine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed); }
+		template <class Engine> void ResetP1DeferStreakImpl(Engine&, std::false_type) {}
 		template <class Engine, class = void> struct HasP1DeferCap : std::false_type {};
-		template <class Engine> struct HasP1DeferCap<Engine, typename P1DeferVoid<
-			decltype(std::declval<Engine&>().motionAheadP1WaitSeq),
-			decltype(std::declval<Engine&>().motionAheadP1WaitPasses),
-			decltype(std::declval<Engine&>().motionAheadP1BypassShown)>::type> : std::true_type {};
-
-		template <class Engine> P1GateAction RunP1GateImpl(const void* host, Engine& e, uint64_t seq, bool differs, size_t maxP, unsigned long long& waited, std::true_type)
-		{ return EvaluateP1Gate(host, seq, differs, maxP, &e.motionAheadP1WaitSeq, &e.motionAheadP1WaitPasses, &waited); }
-		template <class Engine> P1GateAction RunP1GateImpl(const void* host, Engine&, uint64_t seq, bool differs, size_t maxP, unsigned long long& waited, std::false_type)
-		{ return EvaluateP1Gate(host, seq, differs, maxP, nullptr, nullptr, &waited); }
+		template <class Engine> struct HasP1DeferCap<Engine, typename P1DeferVoid<decltype(std::declval<Engine&>().motionAheadP1WaitSeq), decltype(std::declval<Engine&>().motionAheadP1WaitPasses), decltype(std::declval<Engine&>().motionAheadP1BypassShown)>::type> : std::true_type {};
+		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w, std::true_type) { return EvaluateP1Gate(h, seq, d, m, &e.motionAheadP1WaitSeq, &e.motionAheadP1WaitPasses, &w); }
+		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine&, uint64_t seq, bool d, size_t m, unsigned long long& w, std::false_type) { return EvaluateP1Gate(h, seq, d, m, nullptr, nullptr, &w); }
 		template <class Engine> void ClearP1WaitImpl(Engine& e, std::true_type) { e.motionAheadP1WaitSeq = 0; e.motionAheadP1WaitPasses = 0; }
 		template <class Engine> void ClearP1WaitImpl(Engine&, std::false_type) {}
-		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::true_type)
-		{ if (bypassed || impl.vectorEngine.motionAheadP1BypassShown) { impl.vectorEngine.motionAheadP1BypassShown = bypassed; impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(bypassed, seq, passes)); } }
-		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::false_type)
-		{ if (bypassed) impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(true, seq, passes)); }
-
-		template <class Engine> void NoteP1Deferred(Engine& engine, uint64_t seq) { NoteP1DeferredImpl(engine, seq, HasP1DeferCounters<Engine>()); }
-		template <class Engine> void ResetP1DeferStreak(Engine& engine) { ResetP1DeferStreakImpl(engine, HasP1DeferCounters<Engine>()); ClearP1WaitImpl(engine, HasP1DeferCap<Engine>()); }
-		template <class Engine> P1GateAction RunP1Gate(const void* host, Engine& engine, uint64_t seq, bool differs, size_t maxP, unsigned long long& waited)
-		{ return RunP1GateImpl(host, engine, seq, differs, maxP, waited, HasP1DeferCap<Engine>()); }
-		template <class Impl> void SyncP1DeferFallback(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes)
-		{ SyncP1BypassImpl(impl, bypassed, seq, passes, HasP1DeferCap<decltype(impl.vectorEngine)>()); }
+		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::true_type) { if (bypassed || impl.vectorEngine.motionAheadP1BypassShown) { impl.vectorEngine.motionAheadP1BypassShown = bypassed; impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(bypassed, seq, passes)); } }
+		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::false_type) { if (bypassed) impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(true, seq, passes)); }
+		template <class Engine> void NoteP1Deferred(Engine& e, uint64_t seq) { NoteP1DeferredImpl(e, seq, HasP1DeferCounters<Engine>()); }
+		template <class Engine> void ResetP1DeferStreak(Engine& e) { ResetP1DeferStreakImpl(e, HasP1DeferCounters<Engine>()); ClearP1WaitImpl(e, HasP1DeferCap<Engine>()); }
+		template <class Engine> P1GateAction RunP1Gate(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w) { return RunP1GateImpl(h, e, seq, d, m, w, HasP1DeferCap<Engine>()); }
+		template <class Impl> void SyncP1DeferFallback(Impl& impl, bool b, uint64_t seq, unsigned long long p) { SyncP1BypassImpl(impl, b, seq, p, HasP1DeferCap<decltype(impl.vectorEngine)>()); }
 	}
 
 	// P10 D5 phase A (refs/118 s3), carrier (a): fills one core-level AheadFrame (core/SourceRingFeed.h) from a queued frame (seq, size, the extension slot as an opaque pointer). The
