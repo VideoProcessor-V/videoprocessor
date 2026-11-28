@@ -50,6 +50,15 @@
     <ClCompile Include="..\VP-V\core\hub\ExtensionHub.cpp"/>
     <!-- M1#7: DejudderWarp.cpp reads U7 scene verdicts via SceneRecordReader::AcquireScene. -->
     <ClCompile Include="..\VP-V\modules\control\skeleton\SceneRecordReader.cpp"/>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\events\shared\CutFadeJudge.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\core\ProductSlots.cpp"/>
+    <ClCompile Include="..\VP-V\core\SkeletonAcquire.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\FallbackCatalog.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
 </Project>

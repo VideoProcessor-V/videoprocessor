@@ -16,6 +16,10 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ObjectFileName>$(IntDir)VpvSchemaValidationStandalone.obj</ObjectFileName>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\drive\led_compensation\LedDriveConfig.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ObjectFileName>$(IntDir)LedDriveConfigStandalone.obj</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\output\calibration_lut\CalibrationLutHostPolicy.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ObjectFileName>$(IntDir)CalibrationLutHostPolicyStandalone.obj</ObjectFileName>

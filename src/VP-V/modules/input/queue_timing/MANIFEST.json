@@ -27,6 +27,7 @@
     "src/VideoProcessor-Lib/VideoTimingController.cpp",
     "src/VideoProcessor-Lib/TimingClock.cpp",
     "src/VideoProcessor-Lib/UnifiedProfileRuntime.cpp",
+    "src/VP-V/modules/input/queue_timing/PulldownDetector.cpp",
     "src/VP-V/modules/input/queue_timing/PulldownDetector.h",
     "src/VP-V/modules/input/queue_timing/PulldownResync.h",
     "src/VideoProcessor-Lib/vprenderer/AlphaQueuePolicy.h",

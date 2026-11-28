@@ -110,6 +110,8 @@ def collect_constants(text):
 SECTION_MAP = {
     "src/VP-V/modules/drive/led_compensation/LedDriveConfig.h": {
         "ProjectorRules": "projector.default", "ReadProjectorConfig": "projector.default", "*": "led_drive.default"},
+    "src/VP-V/modules/drive/led_compensation/LedDriveConfig.cpp": {
+        "ProjectorRules": "projector.default", "ReadProjectorConfig": "projector.default", "*": "led_drive.default"},
     "src/VP-V/modules/colour/appearance/AmbientConfig.h": {"*": "ambient"},
 }
 # Spec-builder / lambda reads, only trusted in the files of SECTION_MAP (their names are common words elsewhere).
@@ -119,7 +121,10 @@ _RETIRED = re.compile(r'\bCustom\(\s*"(' + KEY_RE + r')"\s*,\s*\[\]\([^)]*\)\s*\
 _RETIRED_READ = re.compile(r'TryGet\w+\(\s*section\s*,\s*"(' + KEY_RE + r')"\s*,\s*moved\s*\)')
 # Keys read from a key/value map or accessor lambda (TemporalDetail.h, DitherNeed.h): profile-level, bare ids.
 _KV_READ = re.compile(r'\b(?:kv\.find|getKey|number)\(\s*"([a-z][a-z0-9_]*)"')
-_FUNC_DEF = re.compile(r'^[ \t]*inline\s+[\w:<>,\s\*&]*?\b(\w+)\s*\(', re.M)
+_FUNC_DEF = re.compile(
+    r'^[ \t]*(?:inline\s+)?(?!return\b|else\b|if\b|for\b|while\b|switch\b|case\b)[\w:]+(?:<[^>\n]*>)?[\w:<>,\s\*&]*\s+\b(\w+)\s*\(',
+    re.M,
+)
 
 # Files outside src/VP-V that carry VP-V-added keys: path -> the only keys taken from it.
 EXTRA_KEY_FILES = {

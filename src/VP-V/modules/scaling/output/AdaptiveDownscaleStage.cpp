@@ -346,8 +346,6 @@ namespace AdaptiveDownscaleStage
 			// Switch-over: the upscale form's grain term is kP10gGrainLevel (ReadGrain), so no private grain map here; the
 			// estimate is still wanted for the residual hold and the motion-adapted blend.
 			module.ClearGrainField();
-			// S4-H2: upscale uses kP10gGrainLevel via ReadGrain(), never the downscale scalar P10/P11 grainSource.
-			module.ClearGrainSource();
 			SetResidualMotion(module, frame, host, um.motion, um.pin, nlsMap, nlsUnknown);
 			state.grainMapWanted = (AdaptiveDownscale::MotionSanitizeUnit(adaptive.motionStrength) > 0.0f) && module.Active() && frame.vectorsRun;
 			hooks.insert(hooks.begin(), module.Measure());

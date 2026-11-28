@@ -6,7 +6,9 @@
 #include <cmath>
 #include <complex>
 #include <climits>
+#include <cstdint>
 #include <limits>
+#include <mutex>
 #include <cstdio>
 #include <cassert>
 #include <utility>
@@ -21,30 +23,133 @@ namespace SourceResolution
 
 		bool PowerOfTwo(int n) { return n >= 64 && n <= 1024 && (n & (n - 1)) == 0; }
 
-		// In-place iterative radix-2 FFT.
-		void Fft(std::vector<std::complex<double>>& a)
+		int PlanIndex(int n)
 		{
-			const size_t n = a.size();
-			for (size_t i = 1, j = 0; i < n; ++i)
+			switch (n)
 			{
-				size_t bit = n >> 1;
+			case 64: return 0;
+			case 128: return 1;
+			case 256: return 2;
+			case 512: return 3;
+			case 1024: return 4;
+			default: return -1;
+			}
+		}
+
+		// Precomputed FFT plan, Hann window, window autocorrelation, and cosine table per
+		// valid tile size (64..1024). Values follow the exact IEEE-754 evaluation order of
+		// the uncached loops so Analyse() stays bit-identical while avoiding per-tile setup.
+		struct FftTilePlan
+		{
+			int n = 0;
+			int maxLag = 0;
+			double windowEnergy = 0.0;
+			std::vector<double> window;
+			std::vector<double> windowAuto;
+			std::vector<std::pair<uint16_t, uint16_t>> bitrevPairs;
+			std::vector<std::vector<std::complex<double>>> stageTwiddles;
+			std::vector<double> cosTable;
+		};
+
+		struct TileScratch
+		{
+			std::vector<int> rows;
+			std::vector<int> columns;
+			std::vector<std::complex<double>> line;
+			std::vector<std::complex<double>> lines;
+			std::vector<double> r;
+			std::vector<double> v;
+		};
+
+		TileScratch& GetTileScratch()
+		{
+			thread_local TileScratch scratch;
+			return scratch;
+		}
+
+		void BuildFftTilePlan(FftTilePlan& plan, int n)
+		{
+			plan.n = n;
+			plan.maxLag = n / 4;
+			plan.window.resize(static_cast<size_t>(n));
+			double energy = 0.0;
+			for (int i = 0; i < n; ++i)
+			{
+				const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (i + 0.5) / n);
+				plan.window[static_cast<size_t>(i)] = w;
+				energy += w * w;
+			}
+			plan.windowEnergy = energy;
+
+			plan.windowAuto.assign(static_cast<size_t>(plan.maxLag) + 2, 0.0);
+			for (int lag = 0; lag <= plan.maxLag + 1; ++lag)
+			{
+				double s = 0.0;
+				for (int i = 0; i + lag < n; ++i)
+					s += plan.window[static_cast<size_t>(i)] * plan.window[static_cast<size_t>(i + lag)];
+				plan.windowAuto[static_cast<size_t>(lag)] = s / plan.windowEnergy;
+			}
+
+			const size_t sz = static_cast<size_t>(n);
+			for (size_t i = 1, j = 0; i < sz; ++i)
+			{
+				size_t bit = sz >> 1;
 				for (; j & bit; bit >>= 1) j ^= bit;
 				j ^= bit;
-				if (i < j) std::swap(a[i], a[j]);
+				if (i < j) plan.bitrevPairs.emplace_back(static_cast<uint16_t>(i), static_cast<uint16_t>(j));
 			}
-			for (size_t len = 2; len <= n; len <<= 1)
+			for (size_t len = 2; len <= sz; len <<= 1)
 			{
 				const double angle = -2.0 * kPi / static_cast<double>(len);
 				const std::complex<double> wl(std::cos(angle), std::sin(angle));
+				std::vector<std::complex<double>> tw(len / 2);
+				std::complex<double> w(1.0, 0.0);
+				for (size_t k = 0; k < len / 2; ++k)
+				{
+					tw[k] = w;
+					w *= wl;
+				}
+				plan.stageTwiddles.push_back(std::move(tw));
+			}
+
+			const int bins = n / 2 + 1;
+			plan.cosTable.assign(static_cast<size_t>(plan.maxLag + 2) * static_cast<size_t>(bins), 0.0);
+			for (int lag = 0; lag <= plan.maxLag + 1; ++lag)
+			{
+				double* row = plan.cosTable.data() + static_cast<size_t>(lag) * static_cast<size_t>(bins);
+				for (int k = 1; k <= n / 2; ++k)
+					row[k] = std::cos(2.0 * kPi * k * lag / n);
+			}
+		}
+
+		const FftTilePlan& GetFftTilePlan(int n)
+		{
+			static FftTilePlan plans[5];
+			static std::once_flag flags[5];
+			const int idx = PlanIndex(n);
+			assert(idx >= 0 && idx < 5);
+			std::call_once(flags[idx], [idx, n]() { BuildFftTilePlan(plans[idx], n); });
+			return plans[idx];
+		}
+
+		// In-place iterative radix-2 FFT using precomputed bit-reversal pairs and stage twiddles.
+		void Fft(std::vector<std::complex<double>>& a, const FftTilePlan& plan)
+		{
+			const size_t n = static_cast<size_t>(plan.n);
+			for (const std::pair<uint16_t, uint16_t>& p : plan.bitrevPairs)
+				std::swap(a[p.first], a[p.second]);
+			size_t stage = 0;
+			for (size_t len = 2; len <= n; len <<= 1, ++stage)
+			{
+				const size_t half = len / 2;
+				const std::complex<double>* tw = plan.stageTwiddles[stage].data();
 				for (size_t i = 0; i < n; i += len)
 				{
-					std::complex<double> w(1.0, 0.0);
-					for (size_t k = 0; k < len / 2; ++k)
+					for (size_t k = 0; k < half; ++k)
 					{
-						const std::complex<double> u = a[i + k], v = a[i + k + len / 2] * w;
+						const std::complex<double> u = a[i + k], v = a[i + k + half] * tw[k];
 						a[i + k] = u + v;
-						a[i + k + len / 2] = u - v;
-						w *= wl;
+						a[i + k + half] = u - v;
 					}
 				}
 			}
@@ -72,9 +177,12 @@ namespace SourceResolution
 		// steps down are counted.
 		// `lines` (optional): the separate bands of sharp steps along the axis that gave the share
 		// (text lines; mixed-screen guard: subtitles are one or two, UI panels three or more).
-		double TextBand(const float* luma, int stride, int n, int* lines = nullptr, double* sharpAcross = nullptr, double* sharpDown = nullptr)
+		double TextBand(const float* luma, int stride, int n, TileScratch& scratch, int* lines = nullptr, double* sharpAcross = nullptr, double* sharpDown = nullptr)
 		{
-			std::vector<int> rows(static_cast<size_t>(n), 0), columns(static_cast<size_t>(n), 0);
+			scratch.rows.assign(static_cast<size_t>(n), 0);
+			scratch.columns.assign(static_cast<size_t>(n), 0);
+			std::vector<int>& rows = scratch.rows;
+			std::vector<int>& columns = scratch.columns;
 			long acrossTotal = 0, downTotal = 0;
 			for (int y = 0; y < n; ++y)
 			{
@@ -135,22 +243,21 @@ namespace SourceResolution
 	bool Analyse(const float* luma, int stride, int n, Spectrum& out, int codeMaximum)
 	{
 		if (!luma || !PowerOfTwo(n) || stride < n) return false;
+		const FftTilePlan& plan = GetFftTilePlan(n);
+		TileScratch& scratch = GetTileScratch();
 		out.n = n;
-		out.textBand = TextBand(luma, stride, n, &out.textLines, &out.sharpStepsH, &out.sharpStepsV);
+		out.textBand = TextBand(luma, stride, n, scratch, &out.textLines, &out.sharpStepsH, &out.sharpStepsV);
 		out.sharpSteps = 0.5 * (out.sharpStepsH + out.sharpStepsV);
 		out.vertical.assign(n / 2 + 1, 0.0);
 		out.horizontal.assign(n / 2 + 1, 0.0);
-		std::vector<double> window(n);
-		double windowEnergy = 0.0;
-		for (int i = 0; i < n; ++i)
-		{
-			window[i] = 0.5 - 0.5 * std::cos(2.0 * kPi * (i + 0.5) / n);
-			windowEnergy += window[i] * window[i];
-		}
+		const std::vector<double>& window = plan.window;
+		const double windowEnergy = plan.windowEnergy;
 		double total = 0.0;
-		std::vector<std::complex<double>> line(n);
+		std::vector<std::complex<double>>& line = scratch.line;
+		line.resize(static_cast<size_t>(n));
 		const int bins = n / 2 + 1;
-		std::vector<std::complex<double>> lines(static_cast<size_t>(n) * bins);
+		std::vector<std::complex<double>>& lines = scratch.lines;
+		lines.resize(static_cast<size_t>(n) * static_cast<size_t>(bins));
 		// Columns (vertical frequencies) then rows (horizontal).
 		for (int pass = 0; pass < 2; ++pass)
 		{
@@ -168,7 +275,7 @@ namespace SourceResolution
 					const double v = pass == 0 ? luma[static_cast<size_t>(i) * stride + l] : luma[static_cast<size_t>(l) * stride + i];
 					line[i] = std::complex<double>((v - mean) * window[i], 0.0);
 				}
-				Fft(line);
+				Fft(line, plan);
 				for (int k = 0; k <= n / 2; ++k)
 				{
 					power[k] += std::norm(line[k]) * (k == 0 || k == n / 2 ? 1.0 : 2.0);
@@ -228,24 +335,21 @@ namespace SourceResolution
 		// local maximum standing at least 0.2 above the lowest value at a shorter lag: smooth
 		// content decays without a return, periodic content dips and comes back.
 		{
-			const int maxLag = n / 4;
-			std::vector<double> windowAuto(static_cast<size_t>(maxLag) + 2, 0.0);
-			for (int lag = 0; lag <= maxLag + 1; ++lag)
-			{
-				double s = 0.0;
-				for (int i = 0; i + lag < n; ++i) s += window[i] * window[i + lag];
-				windowAuto[static_cast<size_t>(lag)] = s / windowEnergy;
-			}
+			const int maxLag = plan.maxLag;
+			const std::vector<double>& windowAuto = plan.windowAuto;
 			auto repeat = [&](const std::vector<double>& power) {
-				std::vector<double> r(static_cast<size_t>(maxLag) + 2, 0.0);
+				std::vector<double>& r = scratch.r;
+				r.assign(static_cast<size_t>(maxLag) + 2, 0.0);
 				for (int lag = 0; lag <= maxLag + 1; ++lag)
 				{
+					const double* cosRow = plan.cosTable.data() + static_cast<size_t>(lag) * static_cast<size_t>(bins);
 					double s = 0.0;
-					for (int k = 1; k <= n / 2; ++k) s += power[static_cast<size_t>(k)] * std::cos(2.0 * kPi * k * lag / n);
+					for (int k = 1; k <= n / 2; ++k) s += power[static_cast<size_t>(k)] * cosRow[k];
 					r[static_cast<size_t>(lag)] = s;
 				}
 				if (r[0] <= 0.0) return 0.0;
-				std::vector<double> v(r.size(), 0.0);
+				std::vector<double>& v = scratch.v;
+				v.assign(r.size(), 0.0);
 				for (size_t lag = 0; lag < r.size(); ++lag)
 					v[lag] = windowAuto[lag] > 0.05 ? r[lag] / r[0] / windowAuto[lag] : 0.0;
 				double lowest = v[1], peak = 0.0;

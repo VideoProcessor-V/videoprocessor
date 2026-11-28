@@ -41,7 +41,7 @@ Two independent modules run in one slot, in this order: detail pulse stabilise (
 
 - Constants shared with the model (bands 1 / 2.5 / 6 px, 16 px tiles x `Scale`, 2 s hold half-life, focus and pull gates), `kDefaultCap` 1.5, `kCapMin`/`kCapMax` 1.0..2.0.
 - `Params`: `cap`, `colorDepth`, `planeLines`, `sourceHz`, `bitrateQuality`, `field`/`fieldScale`/`fieldScaleX`, `sequence`.
-- `Module::Apply`: eight passes. Half-resolution low bands; tile statistics; grain level; restart flag (the shared judge's verdict); references and gains; apply. A repeat reuses its frame's gains with its own low bands (`lowRepeat`) and never advances the references. A `cap` of 1.0 returns the input itself and restarts the references when the cap rises.
+- `Module::Apply`: seven passes. Half-resolution low bands; tile statistics; neutral grain fallback (when P11 `re_s4` is absent); references and gains (with the shared judge's `restart_all` verdict passed as a uniform); apply. A repeat reuses its frame's gains with its own low bands (`lowRepeat`) and never advances the references. A `cap` of 1.0 returns the input itself and restarts the references when the cap rises.
 - `ApplyForeign`, `Forget()`, `Release(gpu)`, `LastError()`, `Failures()`, `Frames()`, `HistorySequence()`.
 
 ### Data flow

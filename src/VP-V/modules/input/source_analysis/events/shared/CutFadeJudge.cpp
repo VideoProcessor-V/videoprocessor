@@ -1747,6 +1747,442 @@ bool ResolveSceneVectorVeto(uint64_t seq, bool cut, bool (*trustReader)(uint64_t
     return ApplyVectorVeto(cut, vv, vetoedOut);
 }
 
+void GridOf(const SourceStats::Record& r, Grid* out)
+{
+    out->valid = r.gridFound != 0;
+    for (int y = 0; y < kGridH; ++y)
+        for (int x = 0; x < kGridW; ++x)
+            out->g[y][x] = double(r.cells[y * kGridW + x]) * kGridScale;
+    double total = 0.0;
+    for (uint32_t i = 0; i < SourceStats::kHistBins; ++i)
+        total += double(r.hist[i]);
+    const double inv = total > 0.0 ? 1.0 / total : 0.0;
+    for (uint32_t i = 0; i < SourceStats::kHistBins; ++i)
+        out->hn[i] = double(r.hist[i]) * inv;
+}
+
+double MeanCellDifference(const Grid& a, const Grid& b)
+{
+    double s = 0.0;
+    for (int y = 0; y < kGridH; ++y)
+        for (int x = 0; x < kGridW; ++x)
+            s += std::fabs(a.g[y][x] - b.g[y][x]);
+    return s / double(kGridH * kGridW);
+}
+
+double HistHalfL1(const Grid& a, const Grid& b)
+{
+    double s = 0.0;
+    for (uint32_t i = 0; i < SourceStats::kHistBins; ++i)
+        s += std::fabs(a.hn[i] - b.hn[i]);
+    return 0.5 * s;
+}
+
+void LocalResidual(const Grid& prev, const Grid& cur, double* residual, double* gain)
+{
+    const double n = double(kGridH * kGridW);
+    double sx = 0.0, sy = 0.0;
+    for (int y = 0; y < kGridH; ++y)
+        for (int x = 0; x < kGridW; ++x) {
+            sx += prev.g[y][x];
+            sy += cur.g[y][x];
+        }
+    const double mx = sx / n, my = sy / n;
+    double sxx = 0.0, sxy = 0.0;
+    for (int y = 0; y < kGridH; ++y)
+        for (int x = 0; x < kGridW; ++x) {
+            const double dx = prev.g[y][x] - mx;
+            sxx += dx * dx;
+            sxy += dx * (cur.g[y][x] - my);
+        }
+    const double a = sxx > 1e-12 ? sxy / sxx : 0.0;
+    const double c = my - a * mx;
+    double s = 0.0;
+    for (int y = kLocalRadius; y < kGridH - kLocalRadius; ++y)
+        for (int x = kLocalRadius; x < kGridW - kLocalRadius; ++x) {
+            double best = 1e9;
+            for (int dy = -kLocalRadius; dy <= kLocalRadius; ++dy)
+                for (int dx = -kLocalRadius; dx <= kLocalRadius; ++dx) {
+                    const double d = std::fabs(cur.g[y][x] - (a * prev.g[y + dy][x + dx] + c));
+                    if (d < best)
+                        best = d;
+                }
+            s += best;
+        }
+    *residual = s / double((kGridH - 2 * kLocalRadius) * (kGridW - 2 * kLocalRadius));
+    *gain = sxx > 1e-12 ? a : 1.0;
+}
+
+void GradientsOf(const Grid& a, Gradients* out)
+{
+    double lg[kGridH][kGridW];
+    for (int y = 0; y < kGridH; ++y)
+        for (int x = 0; x < kGridW; ++x)
+            lg[y][x] = std::log(a.g[y][x] + kLogOffset);
+    for (int y = 0; y < kGridH; ++y)
+        for (int x = 0; x + 1 < kGridW; ++x)
+            out->h[y][x] = lg[y][x + 1] - lg[y][x];
+    for (int y = 0; y + 1 < kGridH; ++y)
+        for (int x = 0; x < kGridW; ++x)
+            out->v[y][x] = lg[y + 1][x] - lg[y][x];
+}
+
+double Flatness(const Grid& a)
+{
+    Gradients d;
+    GradientsOf(a, &d);
+    double s = 0.0;
+    for (int y = 0; y < kGridH; ++y)
+        for (int x = 0; x + 1 < kGridW; ++x)
+            s += d.h[y][x] * d.h[y][x];
+    for (int y = 0; y + 1 < kGridH; ++y)
+        for (int x = 0; x < kGridW; ++x)
+            s += d.v[y][x] * d.v[y][x];
+    return std::sqrt(s / double(kGridH * (kGridW - 1) + (kGridH - 1) * kGridW));
+}
+
+double BilinearGrid(const double g[kGridH][kGridW], double y, double x)
+{
+    const double cy = (std::min)(double(kGridH - 1), (std::max)(0.0, y));
+    const double cx = (std::min)(double(kGridW - 1), (std::max)(0.0, x));
+    const int y0 = int(std::floor(cy));
+    const int x0 = int(std::floor(cx));
+    const int y1 = (std::min)(y0 + 1, kGridH - 1);
+    const int x1 = (std::min)(x0 + 1, kGridW - 1);
+    const double fy = cy - double(y0);
+    const double fx = cx - double(x0);
+    const double top = g[y0][x0] * (1.0 - fx) + g[y0][x1] * fx;
+    const double bot = g[y1][x0] * (1.0 - fx) + g[y1][x1] * fx;
+    return top * (1.0 - fy) + bot * fy;
+}
+
+void CountCellStepSigns(const uint32_t* prevCells, const uint32_t* curCells, int* outBrightened, int* outDarkened)
+{
+    constexpr int R = kLocalRadius;
+    int brightened = 0, darkened = 0;
+    for (int y = R; y < kGridH - R; ++y)
+        for (int x = R; x < kGridW - R; ++x) {
+            const double delta = (double(curCells[y * kGridW + x]) - double(prevCells[y * kGridW + x])) * kGridScale;
+            if (delta > kFadeCellStepEps)
+                ++brightened;
+            else if (delta < -kFadeCellStepEps)
+                ++darkened;
+        }
+    *outBrightened = brightened;
+    *outDarkened = darkened;
+}
+
+uint32_t HistDistance(const SourceStats::Record& a, const SourceStats::Record& b)
+{
+    const double na = a.pixelCount > 0 ? double(a.pixelCount) : 1.0;
+    const double nb = b.pixelCount > 0 ? double(b.pixelCount) : 1.0;
+    const double frac = SourceStats::HalfL1Distance<double>(a.hist, b.hist, SourceStats::kHistBins, na, nb);   // 0..1
+    const double v = frac * 65535.0 + 0.5;
+    return v >= 65535.0 ? 65535u : uint32_t(v);
+}
+
+double ShiftedCorrelation(const Gradients& p, const Gradients& c, int sy, int sx)
+{
+    struct Sums {
+        double sa = 0.0, sb = 0.0, saa = 0.0, sbb = 0.0, sab = 0.0, n = 0.0;
+        void Add(double va, double vb)
+        {
+            sa += va;
+            sb += vb;
+            saa += va * va;
+            sbb += vb * vb;
+            sab += va * vb;
+            n += 1.0;
+        }
+    };
+    Sums hs, vs;
+    const int py0 = sy > 0 ? sy : 0, cy0 = sy < 0 ? -sy : 0;
+    const int px0 = sx > 0 ? sx : 0, cx0 = sx < 0 ? -sx : 0;
+    const int ay = sy < 0 ? -sy : sy, ax = sx < 0 ? -sx : sx;
+    for (int y = 0; y < kGridH - ay; ++y)
+        for (int x = 0; x < kGridW - 1 - ax; ++x)
+            hs.Add(p.h[py0 + y][px0 + x], c.h[cy0 + y][cx0 + x]);
+    for (int y = 0; y < kGridH - 1 - ay; ++y)
+        for (int x = 0; x < kGridW - ax; ++x)
+            vs.Add(p.v[py0 + y][px0 + x], c.v[cy0 + y][cx0 + x]);
+    double va = 0.0, vb = 0.0, cov = 0.0;
+    const Sums* parts[2] = { &hs, &vs };
+    for (const Sums* s : parts) {
+        if (s->n <= 0.0)
+            continue;
+        va += s->saa - s->sa * s->sa / s->n;
+        vb += s->sbb - s->sb * s->sb / s->n;
+        cov += s->sab - s->sa * s->sb / s->n;
+    }
+    const double d = std::sqrt((va > 0.0 ? va : 0.0) * (vb > 0.0 ? vb : 0.0));
+    return d > 1e-12 ? cov / d : 0.0;
+}
+
+double StructureCorrelation(const Grid& prev, const Grid& cur)
+{
+    Gradients p, c;
+    GradientsOf(prev, &p);
+    GradientsOf(cur, &c);
+    double best = -1.0;
+    for (int sy = -kShiftRadius; sy <= kShiftRadius; ++sy)
+        for (int sx = -kShiftRadius; sx <= kShiftRadius; ++sx) {
+            const double r = ShiftedCorrelation(p, c, sy, sx);
+            if (r > best)
+                best = r;
+        }
+    return best;
+}
+
+PairScore ScorePair(const Grid& prev, const Grid& cur)
+{
+    PairScore s;
+    LocalResidual(prev, cur, &s.L, &s.A);
+    s.G = MeanCellDifference(prev, cur);
+    s.H = HistHalfL1(prev, cur);
+    s.S = StructureCorrelation(prev, cur);
+    return s;
+}
+
+void CutTracker::Reset()
+{
+    count_ = 0;
+    hasPending_ = false;
+}
+
+CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec)
+{
+    Entry next;
+    next.seq = seq;
+    GridOf(rec, &next.grid);
+    next.fallbackRec = rec.gridFound == 0;
+    if (next.fallbackRec)
+        next.rec = rec;
+    next.F = next.grid.valid ? Flatness(next.grid) : 1.0;
+    next.flat = next.grid.valid && next.F < kFlatF;
+    CutVerdict out;
+    if (hasPending_) {
+        const bool contiguous = seq == pending_.seq + 1u;
+        if (contiguous)
+            ScoreAgainst(pending_, &next);
+        out = Judge(&pending_, contiguous ? &next : nullptr);
+        out.confirmed = true;
+        pending_.verdict.confirmed = true;
+        Commit(pending_);
+        if (!contiguous)
+            count_ = 0;
+    }
+    next.partStart = count_ == 0;
+    pending_ = next;
+    hasPending_ = true;
+    if (pending_.partStart)
+        pending_.verdict = StartVerdict(pending_.seq);
+    return out;
+}
+
+CutVerdict CutTracker::Provisional()
+{
+    if (!hasPending_)
+        return CutVerdict();
+    Entry copy = pending_;
+    return Judge(&copy, nullptr);
+}
+
+CutVerdict CutTracker::StartVerdict(uint64_t seq)
+{
+    CutVerdict v;
+    v.seq = seq;
+    v.known = true;
+    v.partStart = true;
+    return v;
+}
+
+const CutTracker::Entry* CutTracker::Back(int i) const
+{
+    return i >= 1 && i <= count_ ? &history_[(head_ + kHistory - i) % kHistory] : nullptr;
+}
+
+void CutTracker::ScoreAgainst(const Entry& prev, Entry* cur) const
+{
+    if (prev.grid.valid && cur->grid.valid) {
+        cur->score = ScorePair(prev.grid, cur->grid);
+        cur->scored = true;
+    }
+}
+
+void CutTracker::Commit(const Entry& e)
+{
+    head_ = (head_ + 1) % kHistory;
+    history_[(head_ + kHistory - 1) % kHistory] = e;
+    if (count_ < kHistory)
+        ++count_;
+}
+
+bool CutTracker::Lit(const Entry& j, const Entry* before)
+{
+    return j.scored && j.score.S >= kSameStructure && !j.flat && before != nullptr && !before->flat;
+}
+
+CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead) const
+{
+    if (k->partStart) {
+        k->verdict = StartVerdict(k->seq);
+        k->verdict.confirmed = true;
+        return k->verdict;
+    }
+    CutVerdict v;
+    v.seq = k->seq;
+    v.known = true;
+    v.confirmed = ahead != nullptr;
+    const Entry* prev = Back(1);
+    if (!k->scored || prev == nullptr) {
+        if (prev != nullptr && k->fallbackRec == prev->fallbackRec && k->fallbackRec) {
+            const EventSignals e = ClassifyEvents(prev->rec, k->rec, false, false);
+            v.cut = e.cut;
+            v.flash = e.flash;
+            v.candidate = e.cutPossible;
+            v.strength = e.cut ? 1.0f : 0.0f;
+        }
+        v.confirmed = true;
+        k->verdict = v;
+        return v;
+    }
+    v.gridLaw = true;
+    v.score = k->score;
+    const double L = k->score.L;
+    double ctx = 0.0;
+    bool anyCtx = false;
+    for (int i = 1; i <= kBackFrames; ++i) {
+        const Entry* j = Back(i);
+        if (j == nullptr || j->partStart)
+            break;
+        if (!j->scored || j->verdict.cut || j->verdict.flash || Lit(*j, Back(i + 1)))
+            continue;
+        ctx = anyCtx && ctx >= j->score.L ? ctx : j->score.L;
+        anyCtx = true;
+    }
+    PairScore aheadScore;
+    bool aheadScored = false;
+    if (ahead != nullptr && ahead->scored) {
+        aheadScore = ahead->score;
+        aheadScored = true;
+        const bool aheadLit = aheadScore.S >= kSameStructure && !ahead->flat && !k->flat;
+        if (!aheadLit) {
+            ctx = anyCtx && ctx >= aheadScore.L ? ctx : aheadScore.L;
+            anyCtx = true;
+        }
+    }
+    const double bar = kSpikeRatio * ctx + kSpikeEps;
+    v.bar = float(bar);
+    bool spike = L >= kSpikeL && L >= bar;
+    if (!spike && L >= kLowTierL && L >= bar && !k->flat && !prev->flat && k->score.S < kLowTierS)
+        spike = true;
+    const bool hard = k->score.H > kHardH && k->score.G >= kHardG;
+    v.strength = L >= kSpikeL ? float(L / (bar + 1e-9) < 1.0 ? L / (bar + 1e-9) : 1.0) : 0.0f;
+    if (!(spike || hard)) {
+        k->verdict = v;
+        return v;
+    }
+    // Emergence of a genuine brightening fade-in from flat dark/black: prev is flat dark (< kFadeMaxBlack),
+    // prev -> k brightens monotonically within a single-frame fade step (< kFadeMaxStepCodes) with zero interior
+    // cells darkening > kFadeCellStepEps, and k -> ahead is a verified 576-cell affine brightening fade.
+    if (prev->flat && ahead != nullptr && ahead->grid.valid) {
+        double prevMean = 0.0, kMean = 0.0;
+        for (int y = 0; y < kGridH; ++y)
+            for (int x = 0; x < kGridW; ++x) {
+                prevMean += prev->grid.g[y][x];
+                kMean += k->grid.g[y][x];
+            }
+        prevMean /= double(kGridH * kGridW);
+        kMean /= double(kGridH * kGridW);
+        if (prevMean < double(kFadeMaxBlack) && kMean > prevMean && (kMean - prevMean) < double(kFadeMaxStepCodes)) {
+            int darkened = 0;
+            for (int y = kLocalRadius; y < kGridH - kLocalRadius; ++y)
+                for (int x = kLocalRadius; x < kGridW - kLocalRadius; ++x)
+                    if (k->grid.g[y][x] - prev->grid.g[y][x] < -kFadeCellStepEps)
+                        ++darkened;
+            if (darkened == 0 && !(ahead->scored && ahead->score.G == 0.0)) {
+                const GridFadeFit aheadFit = FitGridFadeGrid(k->grid.g, ahead->grid.g, kShiftRadius);
+                // Duration-invariant emergence ratio from black (linear 2.0, BT.709 1.366, half-frame phase 1.258):
+                // require gain >= 1 + 1/kFadeMaxDiv (1.25) so hard cuts into dim shots with gentle +5..15% lighting rise stay cuts.
+                if (aheadFit.valid && aheadFit.dir > 0 && aheadFit.gain >= 1.0 + 1.0 / double(kFadeMaxDiv)) {
+                    k->verdict = v;
+                    return v;
+                }
+            }
+        }
+    }
+    v.candidate = true;
+    int refIndex = 1;
+    while (refIndex < kRefFrames) {
+        const Entry* r = Back(refIndex);
+        if (r == nullptr || !r->flat || r->partStart)
+            break;
+        ++refIndex;
+    }
+    const Entry* ref = Back(refIndex);
+    if (ref == nullptr)
+        ref = prev;
+    const bool prevFlash = prev->verdict.flash;
+    if (k->flat) {
+        if (ahead != nullptr && ahead->grid.valid && !ahead->flat && !ref->flat && ref->grid.valid
+            && StructureCorrelation(ref->grid, ahead->grid) >= kSameStructure) {
+            v.flash = true;
+        } else if (!prevFlash) {
+            v.cut = true;
+        }
+    } else if (!ref->flat && ref->grid.valid
+               && (ref == prev ? k->score.S : StructureCorrelation(ref->grid, k->grid)) >= kSameStructure) {
+        v.flash = true;
+    } else if (aheadScored && ahead->grid.valid
+               && MeanCellDifference(prev->grid, ahead->grid) * kReturnFraction < k->score.G
+               && HistHalfL1(prev->grid, ahead->grid) * kReturnFraction < k->score.H) {
+        v.flash = true;
+    } else if (!(prevFlash && !prev->flat)) {
+        v.cut = true;
+    }
+    if (v.cut)
+        v.strength = 1.0f;
+    k->verdict = v;
+    return v;
+}
+
+FadeOut FadeFit(const FadeIn& in, const FadeParams& p)
+{
+    FadeOut o;
+    if (!p.enabled)
+        return o;
+    const float d = in.meanB - in.meanA;
+    const float g = in.spreadB / (std::max)(in.spreadA, kFadeDivGuard);
+    const float black = std::fabs(1.0f - g) > kFadeScaleEps ? (in.meanB - g * in.meanA) / (1.0f - g) : kFadeNoBlack;
+    const bool scaled = std::fabs(1.0f - g) > kFadeScaleEps && black > p.minBlack && black < p.maxBlack;
+    const float ad = std::fabs(d), ap = std::fabs(in.previousStep);
+    const bool sameSign = (d > 0.0f) == (in.previousStep > 0.0f) && (d < 0.0f) == (in.previousStep < 0.0f);
+    o.fading = scaled && ad > p.minStepCodes && ad < p.maxStepCodes && ap > p.minStepCodes && sameSign &&
+        in.spreadA > kFadeMinSpread && in.spreadB > kFadeMinSpread;
+    o.gain = (std::min)((std::max)(in.spreadA / (std::max)(in.spreadB, kFadeDivGuard), kFadeGainMin), kFadeGainMax);
+    o.offset = in.meanA - o.gain * in.meanB;
+    o.step = d;
+    return o;
+}
+
+double PairFadeKeep(const SourceStats::Record& prev, const SourceStats::Record& cur)
+{
+    const uint32_t sp = prev.p99 > prev.p01 ? prev.p99 - prev.p01 : 0u;
+    const uint32_t sc = cur.p99 > cur.p01 ? cur.p99 - cur.p01 : 0u;
+    const uint32_t lo = (std::min)(sp, sc), hi = (std::max)(sp, sc);
+    return hi == 0u ? 1.0 : double(lo) / double(hi);
+}
+
+double FrameFadeKeep(const SourceStats::Record& prev, const SourceStats::Record& cur, bool pairFade, bool runFade, double runKeep)
+{
+    double k = 1.0;
+    if (runFade)
+        k = (std::min)(k, runKeep);
+    if (pairFade)
+        k = (std::min)(k, PairFadeKeep(prev, cur));
+    return k < 0.0 ? 0.0 : k;
+}
+
 } // namespace CutFadeJudge
 } // namespace VpUnit
 

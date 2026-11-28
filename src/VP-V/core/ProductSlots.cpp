@@ -1,8 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Out-of-line non-template bodies of VpSkeleton::SlotSet, OwnerGpuContext::Allocate, and MakeMotionMatcherVramUser.
+// Out-of-line non-template bodies of VpSkeleton::SlotSet and MakeMotionMatcherVramUser.
 #include <VP-V/core/ProductSlots.h>
-#include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VramUsers.h>
 
 namespace VpSkeleton {
@@ -488,32 +487,6 @@ void SlotSet::Ack(LaneTicket& t)
             break;
     }
     t.valid = false;
-}
-
-bool OwnerGpuContext::Allocate(const TexShape& shape, GpuMemoHandle& out, std::string& why)
-{
-    out = GpuMemoHandle();
-    const uint64_t bytes = ShapeBytes(shape);
-    if (!open_) {
-        why = "the GPU context is used after its fill returned";
-    } else if (device_ == nullptr) {
-        why = "no skeleton GPU device";
-    } else if (bytes == 0) {
-        why = "an empty texture shape";
-    } else if (used_ + bytes > grant_) {
-        overGrant_ = true;
-        why = "a texture of " + std::to_string(bytes) + " bytes would pass the fill's reserve (" + std::to_string(used_) + " of "
-              + std::to_string(grant_) + " used; OwnerFill::reserveBytes)";
-    } else if (device_->CreateOwnerTexture(shape, out, why)) {
-        out.bytes = bytes;
-        used_ += bytes;
-        ++made_;
-        return true;
-    }
-    out = GpuMemoHandle();
-    ++refused_;
-    lastRefusal_ = why;
-    return false;
 }
 
 VramUser MakeMotionMatcherVramUser(Dims dims, int ringDepth)

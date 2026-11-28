@@ -126,8 +126,21 @@ namespace MotionAhead
 		for (size_t i = 0; i < cells; ++i) ++hist[costs[i]];
 		uint8_t costLimit = 255;
 		for (size_t c = 0, acc = 0, target = cells / 2; c < 256; ++c) { if ((acc += hist[c]) > target) { costLimit = static_cast<uint8_t>(c); break; } }
-		thread_local std::vector<int> votes;
-		votes.assign(static_cast<size_t>(kBins) * kBins, 0);
+		struct VoteScratch
+		{
+			std::vector<int> votes;
+			std::vector<uint32_t> touched;
+		};
+		thread_local VoteScratch scratch;
+		const size_t gridSize = static_cast<size_t>(kBins) * static_cast<size_t>(kBins);
+		if (scratch.votes.size() < gridSize) scratch.votes.resize(gridSize, 0);
+		scratch.touched.clear();
+		struct ScratchZeroGuard
+		{
+			VoteScratch& s;
+			explicit ScratchZeroGuard(VoteScratch& v) : s(v) {}
+			~ScratchZeroGuard() { for (uint32_t idx : s.touched) s.votes[idx] = 0; s.touched.clear(); }
+		} zeroGuard(scratch);
 		long confident = 0;
 		const int binOffset = 2 * kRange;
 		for (size_t i = 0; i < cells; ++i)
@@ -135,9 +148,12 @@ namespace MotionAhead
 			if (costs[i] > costLimit) continue;
 			const int bx = FlowGlobalBinOf(vectors[i * 2]) + binOffset, by = FlowGlobalBinOf(vectors[i * 2 + 1]) + binOffset;
 			if (bx < 0 || by < 0 || bx >= kBins || by >= kBins) continue;
-			++votes[static_cast<size_t>(by) * kBins + bx]; ++confident;
+			const uint32_t idx = static_cast<uint32_t>(static_cast<size_t>(by) * kBins + bx);
+			if (scratch.votes[idx]++ == 0) scratch.touched.push_back(idx);
+			++confident;
 		}
 		if (confident == 0 || confident < static_cast<long>(cells / 10)) return;   // too few to judge: ambiguous (none: no 0/0, audit 2026-10-16)
+		std::sort(scratch.touched.begin(), scratch.touched.end());
 		// The 3 x 3 summed vote (a texel-and-a-half window): its peak, then away from it.
 		auto window = [&](int bx, int by) {
 			int s = 0;
@@ -145,18 +161,18 @@ namespace MotionAhead
 				for (int dx = -1; dx <= 1; ++dx)
 				{
 					const int x = bx + dx, y = by + dy;
-					if (x >= 0 && y >= 0 && x < kBins && y < kBins) s += votes[static_cast<size_t>(y) * kBins + x];
+					if (x >= 0 && y >= 0 && x < kBins && y < kBins) s += scratch.votes[static_cast<size_t>(y) * kBins + x];
 				}
 			return s;
 		};
 		int best = -1, bestX = 0, bestY = 0;
-		for (int y = 0; y < kBins; ++y)
-			for (int x = 0; x < kBins; ++x)
-			{
-				if (!votes[static_cast<size_t>(y) * kBins + x]) continue;
-				const int s = window(x, y);
-				if (s > best) { best = s; bestX = x; bestY = y; }
-			}
+		for (uint32_t idx : scratch.touched)
+		{
+			const int y = static_cast<int>(idx / static_cast<uint32_t>(kBins));
+			const int x = static_cast<int>(idx - static_cast<uint32_t>(y) * static_cast<uint32_t>(kBins));
+			const int s = window(x, y);
+			if (s > best) { best = s; bestX = x; bestY = y; }
+		}
 		// Refine: the mean of the confident cells within one texel of the peak.
 		const double px = (bestX - binOffset) / 2.0, py = (bestY - binOffset) / 2.0;
 		double sx = 0.0, sy = 0.0;
@@ -176,14 +192,14 @@ namespace MotionAhead
 		global[2] = static_cast<float>((std::min)(1.0, (std::max)(0.05, 1.05 - share * 0.45 / 0.3)));
 		// The second layer: the best window more than a texel from the first.
 		int secondBest = 0, sxBin = 0, syBin = 0;
-		for (int y = 0; y < kBins; ++y)
-			for (int x = 0; x < kBins; ++x)
-			{
-				if (!votes[static_cast<size_t>(y) * kBins + x]) continue;
-				if (std::abs(x - bestX) <= 2 && std::abs(y - bestY) <= 2) continue;
-				const int s = window(x, y);
-				if (s > secondBest) { secondBest = s; sxBin = x; syBin = y; }
-			}
+		for (uint32_t idx : scratch.touched)
+		{
+			const int y = static_cast<int>(idx / static_cast<uint32_t>(kBins));
+			const int x = static_cast<int>(idx - static_cast<uint32_t>(y) * static_cast<uint32_t>(kBins));
+			if (std::abs(x - bestX) <= 2 && std::abs(y - bestY) <= 2) continue;
+			const int s = window(x, y);
+			if (s > secondBest) { secondBest = s; sxBin = x; syBin = y; }
+		}
 		if (secondBest > 0 && secondBest >= confident / 10)
 		{ second[0] = static_cast<float>((sxBin - binOffset) / 2.0); second[1] = static_cast<float>((syBin - binOffset) / 2.0); second[3] = 1.0f; }
 	}

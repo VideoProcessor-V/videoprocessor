@@ -24,15 +24,14 @@
 //  4. STATS  one workgroup per tile: G1 in shared memory, the bands, per tile (E1, E2, E3, mu),
 //            the quiet sub-block energies and the low band's change energy against the
 //            previous frame's L2 (along the vector where trusted)     (reads the plane once)
-//  5. GRAIN  per tile: the neighbourhood minimum, calibrated          (tile grid)
-//  6. FRAME  one workgroup: writes the restart flag (the shared U7 judge's verdict, decided on the CPU)
-//  7. REF    per tile: smoothed statistics, carried references, gains (tile grid)
-//  8. APPLY  per pixel: G1 again in shared memory, the pixel split, the gains -> 16-bit output
+//  5. GRAIN  per tile: neutral fallback when P11 re_s4 is absent      (tile grid)
+//  6. REF    per tile: smoothed statistics, carried references, gains (tile grid; takes restart_all uniform directly)
+//  7. APPLY  per pixel: G1 again in shared memory, the pixel split, the gains -> 16-bit output
 //                                                                     (reads once, writes once)
-// A repeated sequence runs 1-3 and 8 with the frame's own gains, its low bands in a set of its
+// A repeated sequence runs 1-3 and 7 with the frame's own gains, its low bands in a set of its
 // own (hunt 3 F7: a repeat may show another picture - a Stage B phase picture, a gap fill, an
 // extra - and the next new frame compares against the frame before it, not that picture). A
-// picture of another geometry (the crossfade's path being left) runs 1-3 and 8 on textures of
+// picture of another geometry (the crossfade's path being left) runs 1-3 and 7 on textures of
 // its own, the gains read at the same picture position.
 namespace TextureRestore
 {
@@ -402,13 +401,6 @@ bool carry(ivec2 t, out vec2 uv)
 #endif
 )GLSL";
 
-		// The frame's restart flag for the REF pass: the shared judge's verdict (U7 via the P4 scene group, SceneRestart.h) or a
-		// forced restart. The retired private tile-change cut and two-step fade judge lived here (registered fix D8).
-		const char* const FRAME_BODY = R"GLSL(
-if (gl_LocalInvocationIndex == 0u)
-    imageStore(state_out, ivec2(0), vec4(restart_all > 0.5 ? 1.0 : 0.0, 0.0, 0.0, 0.0));
-)GLSL";
-
 		const char* const REF_HEADER = R"GLSL(
 DEFINE_TILEBI(ref_bi, ref_old)
 )GLSL";
@@ -441,7 +433,7 @@ if (t.x < ts.x && t.y < ts.y) {
         float T1 = max(0.0, sE.x - EXCESS * sN.x);
         float T2 = max(0.0, sE.y - EXCESS * sN.y);
         float F = T2 / (T2 + sE.z + ft);
-        bool restart = texelFetch(state_new, ivec2(0), 0).x > 0.5;
+        bool restart = restart_all > 0.5;
         vec4 old = vec4(0.0);
         if (!restart) {
             old = texelFetch(ref_old, clamp(t, ivec2(0), textureSize(ref_old, 0) - ivec2(1)), 0);
@@ -801,8 +793,8 @@ if (p.x < sz.x && p.y < sz.y) {
 		pl_tex out = nullptr, half = nullptr, tmp = nullptr, low[2] = {};
 		pl_tex lowRepeat = nullptr;                                    // a repeat's own low bands (F7)
 		pl_tex fOut = nullptr, fHalf = nullptr, fTmp = nullptr, fLow = nullptr;   // ApplyForeign's
-		pl_tex statsA = nullptr, statsB = nullptr, grain = nullptr, ref[2] = {}, gains = nullptr, state[2] = {};
-		int cur = 0;                // low / ref / state of the last frame that advanced
+		pl_tex statsA = nullptr, statsB = nullptr, grain = nullptr, ref[2] = {}, gains = nullptr;
+		int cur = 0;                // low / ref of the last frame that advanced
 		bool have = false, forget = false;
 		uint64_t sequence = 0;
 		int w = 0, h = 0, tile = 0, tw = 0, th = 0;
@@ -835,7 +827,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (impl && gpu)
 		{
 			for (pl_tex* t : { &impl->out, &impl->half, &impl->tmp, &impl->low[0], &impl->low[1], &impl->statsA, &impl->statsB,
-				&impl->grain, &impl->ref[0], &impl->ref[1], &impl->gains, &impl->state[0], &impl->state[1],
+				&impl->grain, &impl->ref[0], &impl->ref[1], &impl->gains,
 				&impl->lowRepeat, &impl->fOut, &impl->fHalf, &impl->fTmp, &impl->fLow })
 				if (*t) pl_tex_destroy(gpu, t);
 		}
@@ -1046,7 +1038,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		if (!Ensure(gpu, m.statsA, tw, th, f4) || !Ensure(gpu, m.statsB, tw, th, f4) ||
 			!Ensure(gpu, m.grain, tw, th, f4) || !Ensure(gpu, m.ref[0], tw, th, f4) || !Ensure(gpu, m.ref[1], tw, th, f4) ||
-			!Ensure(gpu, m.gains, tw, th, f4) || !Ensure(gpu, m.state[0], 1, 1, f4) || !Ensure(gpu, m.state[1], 1, 1, f4))
+			!Ensure(gpu, m.gains, tw, th, f4))
 			return fail("no float texture for the tile statistics");
 		// (A repeat implies m.have: `repeat` needs sameSize, which needs m.have, and `fail` returns.)
 
@@ -1225,31 +1217,24 @@ if (p.x < sz.x && p.y < sz.y) {
 				if (!Pass(dispatch, "VideoProcessor texture restore: neutral fallback", std::string(), GRAIN_ABSENT_BODY, d, 1, nullptr, 0, (tw + 15) / 16, (th + 15) / 16, 0))
 					return fail("the neutral fallback pass failed");
 			}
-			// 6: FRAME.
-			{
-				const pl_shader_desc d[1] = { Storage("state_out", m.state[next]) };
-				const pl_shader_var v[1] = { { pl_var_float("restart_all"), &restartF, true } };
-				if (!Pass(dispatch, "VideoProcessor texture restore: restart flag", std::string(), FRAME_BODY, d, 1, v, 1, 1, 1, 0))
-					return fail("the cut pass failed");
-			}
-			// 7: REF.
+			// 6: REF (restart_all passed directly as a uniform; legacy 1x1 FRAME pass retired).
 			{
 				const std::string header = tileDef + fieldDef + lowDef +
 					"#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
 					"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
 					"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
 					"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" + CARRY_GLSL + REF_HEADER;
-				pl_shader_desc d[7];
+				pl_shader_desc d[6];
 				int nd = 0;
 				d[nd++] = Sampled("stats_cur", m.statsA);
 				d[nd++] = Sampled("grain", m.grain);
 				d[nd++] = Sampled("ref_old", m.ref[m.cur]);
-				d[nd++] = Sampled("state_new", m.state[next]);
 				d[nd++] = Storage("ref_out", m.ref[next]);
 				d[nd++] = Storage("gains_out", m.gains);
 				if (useField) d[nd++] = Sampled("field", params.field);
 				pl_shader_var v[10];
 				int nv = 0;
+				v[nv++] = { pl_var_float("restart_all"), &restartF, true };
 				v[nv++] = { pl_var_float("allow2"), &allow2, true };
 				v[nv++] = { pl_var_float("fade_keep2"), &fadeKeep2, true };
 				v[nv++] = { pl_var_float("fg"), &fg, true };
@@ -1267,7 +1252,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 		}
 
-		// 8: APPLY.
+		// 7: APPLY.
 		{
 			const float eps = static_cast<float>(kEnergyEps * cu * cu);
 			const std::string header = tileDef + "#define KAPPA " + Num(kWienerKappa) + "\n" + picDef + FINITE_GLSL + w1 + LOW_AT_GLSL + APPLY_HEADER;
