@@ -117,7 +117,9 @@ namespace Tests
 			using namespace DvDolby;
 			DolbyVisionTunnelFrameMetadata dm;
 			dm.valid = true;
-			dm.sourceMinPq = 62;
+			// Stale since 0fd081fdb (W23-CARBON: ForDm's lower anchor is the static sourceMinPq, W23-DV-M2): the lifted-black
+			// path needs a mastering minimum below the 0.005-nit target, so the fixture's sourceMinPq is 0 (was 62).
+			dm.sourceMinPq = 0;
 			dm.sourceMaxPq = static_cast<uint16_t>(Pq(4000.0) * 4095.0);
 			dm.hasSceneMetadata = true;
 			dm.sceneMinPq = 0;
@@ -146,6 +148,13 @@ namespace Tests
 					const DvDolbyStyle::Curve d = DvDolbyStyle::Build(Pq(0.0), Pq(peakNits * 0.1), Pq(peakNits), Pq(0.005), Pq(targetNits));
 					Assert::IsTrue(d.Map(Pq(peakNits)) <= Pq(peakNits) + 1e-6, L"Build: a dark scene is never expanded above its peak");
 				}
+			// The former fixture (mastering minimum code 62, above the 0.005-nit target): the 40-nit scene fits the target, so
+			// the curve is the identity and still lifts nothing above the scene peak.
+			DolbyVisionTunnelFrameMetadata fits = dm;
+			fits.sourceMinPq = 62;
+			const DvDolbyStyle::Curve f = DvDolbyStyle::ForDm(fits, 0.005, 48.0);
+			Assert::IsTrue(f.identity, L"sourceMinPq 62: the scene fits the target, the identity");
+			Assert::IsTrue(f.Map(Pq(40.0)) <= Pq(40.0) + 1e-6, L"sourceMinPq 62: the 40-nit peak is not lifted");
 		}
 
 		// GEM-006: a scene that COMPRESSES (its peak above the target's) is untouched by the dark-scene clamp: min(tMax, sMax) is
