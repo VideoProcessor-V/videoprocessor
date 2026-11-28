@@ -149,6 +149,9 @@
     <ClCompile Include="..\VP-V\modules\control\config\VpvSchemaValidation.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\drive\led_compensation\LedDriveConfig.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\core\RunningPathway.cpp" />
     <ClCompile Include="..\VP-V\core\FallbackStatus.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>

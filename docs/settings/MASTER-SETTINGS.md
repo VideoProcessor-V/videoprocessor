@@ -600,11 +600,11 @@ Keys the code still accepts or rejects with a message but no longer acts on; the
 
 | Key | Found in |
 |---|---|
-| `led_drive.lead_ms` | LedDriveConfig.h |
-| `led_drive.led_response_ms` | LedDriveConfig.h |
-| `led_drive.listen_log` | LedDriveConfig.h |
-| `led_drive.listen_port` | LedDriveConfig.h |
-| `led_drive.listen_script` | LedDriveConfig.h |
-| `led_drive.python` | LedDriveConfig.h |
-| `led_drive.python_drives_port` | LedDriveConfig.h |
-| `led_drive.python_feed` | LedDriveConfig.h |
+| `led_drive.lead_ms` | LedDriveConfig.cpp |
+| `led_drive.led_response_ms` | LedDriveConfig.cpp |
+| `led_drive.listen_log` | LedDriveConfig.cpp |
+| `led_drive.listen_port` | LedDriveConfig.cpp |
+| `led_drive.listen_script` | LedDriveConfig.cpp |
+| `led_drive.python` | LedDriveConfig.cpp |
+| `led_drive.python_drives_port` | LedDriveConfig.cpp |
+| `led_drive.python_feed` | LedDriveConfig.cpp |
