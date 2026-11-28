@@ -813,7 +813,7 @@ namespace VideoProcessorTest
 				double weight = 1.0;
 				bool grainWanted = false, noSsim = false;
 				int publishedCount = 0;
-				int p10gAsks = 0, p3Asks = 0, otherAsks = 0;
+				int p10gAsks = 0, p3Asks = 0, otherAsks = 0, p3rAsks = 0;
 				static int dummyGrainTex = 0;
 				static int dummyMotionTex = 0;
 				bool vectorsLive = false;
@@ -842,6 +842,13 @@ namespace VideoProcessorTest
 						}
 						else
 							r.cause = VpSkeleton::AcquireCause::OwnerDeclined;
+					}
+					else if (id == VpSkeleton::kRefinedField && key.IsDefault())
+					{
+						// Audit 2026-11-28 M1 (WAIVER-SCALER-FIX-M1): the motion term reads P3r once per frame when the vectors are
+						// valid; absent here (the producer is a placeholder): P3 confidence alone, visibly.
+						++p3rAsks;
+						r.cause = VpSkeleton::AcquireCause::OwnerDeclined;
 					}
 					else
 					{
@@ -916,6 +923,7 @@ namespace VideoProcessorTest
 					Assert::AreEqual(3, p10gAsks, L"P10g acquired once on frame 3");
 					Assert::AreEqual(3, p3Asks, L"P3 acquired once on frame 3");
 					Assert::AreEqual(0, otherAsks, L"no unexpected stage Acquire calls on frame 3");
+					Assert::IsTrue(p3rAsks <= 1, L"M1: P3r asked at most once per frame (only with valid vectors)");
 					const std::vector<std::string> lines75 = stage.StatusLines();
 					const std::string joined75 = JoinLines(lines75);
 					Assert::IsTrue(HasSubstring(lines75, "0.75") && !HasSubstring(lines75, "0.35"),
@@ -1618,6 +1626,111 @@ namespace VideoProcessorTest
 		}
 
 	public:
+		// Audit 2026-11-28 B1 (refs/123 N1.2): the END placement's alias-safe branch is the soft ScalerPass of upscale_safe from the
+		// PRE_KERNEL picture. With w = 0 (w_base 0) the output luma IS that branch: it equals an independent ScalerPass of the same
+		// kernel, it changes when upscale_safe changes, and it is not the downscale's polar / Lanczos faithful branch. Red on
+		// d01f67e84 (the end placement ignored upscale_safe and used ewa_lanczossharp / Lanczos-3).
+		BEGIN_TEST_METHOD_ATTRIBUTE(EndPlacementAliasSafeBranchIsTheUpscaleSafeScalerPass)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EndPlacementAliasSafeBranchIsTheUpscaleSafeScalerPass)
+		{
+			WarpRig rig;
+			Assert::IsTrue(rig.Create(), L"Could not create WARP GPU test device");
+			const int sw = 96, sh = 64, ow = 192, oh = 128;
+			pl_tex src = rig.FloatPicture(sw, sh, [](int x, int y, float* p) {
+				const float v = 0.5f + 0.3f * std::sin(x * 0.9f) * std::cos(y * 0.7f) + ((x / 8 + y / 8) & 1 ? 0.1f : -0.1f);
+				p[0] = p[1] = p[2] = v; p[3] = 1.0f;
+			});
+			auto runSafe = [&](const char* token) {
+				AdaptiveDownscale::Module module;
+				AdaptiveDownscale::Settings st;
+				st.float32Picture = true;
+				st.cnnResidualStabilise = false;
+				module.SetFrame(st, 1, 1.0f / 24.0f);
+				AdaptiveDownscale::Upscale up;
+				up.on = true; up.wBase = 0.0f;
+				up.nativeWidth = static_cast<float>(sw); up.nativeHeight = static_cast<float>(sh);
+				Assert::IsTrue(ScalerKernels::ParseToken(token, up.safeFilter));
+				module.SetUpscale(up);
+				const std::vector<float> out = rig.RenderFloat32(src, ow, oh, { module.Measure(), module.Blend() }, &pl_filter_lanczos);
+				Assert::IsTrue(module.Active() && module.Failures() == 0, L"the upscale form ran");
+				module.Release();
+				return out;
+			};
+			// The independent reference: libplacebo's main scaler with the same table kernel (ScalerPass::FilterConfig) and the
+			// same anti-ringing, no hooks (the ScalerPass output itself is not host-readable).
+			auto independent = [&](const char* token) {
+				ScalerKernels::Spec spec;
+				Assert::IsTrue(ScalerKernels::ParseToken(token, spec));
+				const pl_filter_config cfg = ScalerPass::FilterConfig(spec);
+				return rig.RenderFloat32(src, ow, oh, {}, &cfg);
+			};
+			const std::vector<float> hermite = runSafe("hermite");
+			const std::vector<float> catmull = runSafe("catmull_rom");
+			const std::vector<float> refHermite = independent("hermite");
+			const std::vector<float> refLanczos = independent("lanczos3");
+			double maxErr = 0.0, maxVsCatmull = 0.0, maxVsLanczos = 0.0;
+			for (int y = 8; y < oh - 8; ++y)
+				for (int x = 8; x < ow - 8; ++x)
+				{
+					const size_t i = (static_cast<size_t>(y) * ow + x) * 4;
+					maxErr = (std::max)(maxErr, std::fabs(static_cast<double>(hermite[i + 1]) - refHermite[i + 1]));
+					maxVsCatmull = (std::max)(maxVsCatmull, std::fabs(static_cast<double>(hermite[i + 1]) - catmull[i + 1]));
+					maxVsLanczos = (std::max)(maxVsLanczos, std::fabs(static_cast<double>(hermite[i + 1]) - refLanczos[i + 1]));
+				}
+			Assert::IsTrue(maxErr < 2e-4, (L"w = 0: the output IS ScalerPass(upscale_safe), maxErr=" + std::to_wstring(maxErr)).c_str());
+			Assert::IsTrue(maxVsCatmull > 2e-3, L"changing upscale_safe changes the end placement's output");
+			Assert::IsTrue(maxVsLanczos > 2e-3, L"the alias-safe branch is not a sharp Lanczos pass");
+		}
+
+		// Audit 2026-11-28 M1 (refs/123 N1.3): P3r's confidence multiplies into the motion target through the ONE motion-map law
+		// (AdaptiveDownscale::DispatchMotionMap, shared with scaling/route_4k). A steady, fully trusted field gives factor 1;
+		// the same field with P3r confidence 0 on the left half gives the floor there; without P3r the map is unchanged
+		// (P3 confidence only). Red on d01f67e84 (no P3r read; no shared dispatch).
+		BEGIN_TEST_METHOD_ATTRIBUTE(RefinedConfidenceMultipliesIntoTheSharedMotionLaw)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RefinedConfidenceMultipliesIntoTheSharedMotionLaw)
+		{
+			WarpRig rig;
+			Assert::IsTrue(rig.Create(), L"Could not create WARP GPU test device");
+			const int bw = 8, bh = 4;   // 16 px field blocks over 128 x 64
+			pl_tex field = rig.Field(bw, bh, [](int, int, float* c) { c[0] = 0.0f; c[1] = 0.0f; c[2] = 1.0f; c[3] = 0.0f; });
+			pl_tex trust = rig.Trust(1.0f);
+			pl_tex state = rig.Field(1, 1, [](int, int, float* c) { c[3] = 1.0f; });
+			// P3r per 8 px block (16 x 8): confidence 0 (of 255) on the left half, 255 on the right.
+			pl_tex refined = rig.Field(2 * bw, 2 * bh, [bw](int x, int, float* c) { c[2] = x < bw ? 0.0f : 255.0f; });
+			auto storable = [&](int w, int h) {
+				pl_tex_params tp{};
+				tp.w = w; tp.h = h; tp.format = rig.rgba32f; tp.sampleable = true; tp.storable = true; tp.host_readable = true;
+				return rig.Track(pl_tex_create(rig.gpu, &tp));
+			};
+			pl_tex mapIn = storable(bw, bh), outPlain = storable(bw, bh), outRefined = storable(bw, bh);
+			pl_dispatch dp = pl_dispatch_create(rig.fixture.Log(), rig.gpu);
+			AdaptiveDownscale::MotionMapPass pass;
+			pass.field = field; pass.frameTrust = trust; pass.state = state; pass.mapIn = mapIn;
+			pass.first = true; pass.cropH = 64.0f; pass.frameSeconds = 1.0f / 24.0f; pass.motionFloor = 0.2f;
+			pass.fieldBlockPx = 16.0f; pass.sourceCrop = { 0.0f, 0.0f, 128.0f, 64.0f };
+			pass.mapOut = outPlain;
+			Assert::IsTrue(AdaptiveDownscale::DispatchMotionMap(dp, pass), L"plain motion map");
+			pass.mapOut = outRefined;
+			pass.refined = refined;
+			pass.refinedBlockPx = 8;
+			Assert::IsTrue(AdaptiveDownscale::DispatchMotionMap(dp, pass), L"motion map with P3r");
+			pl_gpu_finish(rig.gpu);
+			const std::vector<float> plain = rig.ReadRgba32f(outPlain), withP3r = rig.ReadRgba32f(outRefined);
+			for (int y = 0; y < bh; ++y)
+				for (int x = 0; x < bw; ++x)
+				{
+					const size_t i = (static_cast<size_t>(y) * bw + x) * 4;
+					Assert::AreEqual(1.0f, plain[i], 1e-5f, L"steady trusted field without P3r: full sharp factor");
+					Assert::AreEqual(x < bw / 2 ? 0.2f : 1.0f, withP3r[i], 1e-5f,
+						L"P3r confidence 0 -> the floor; 255 -> unchanged");
+				}
+			pl_dispatch_destroy(&dp);
+		}
+
 		// Upgrade 1 (WARP GPU): Continuous confidence f.z = {0.25, 0.45, 0.55, 0.80} on GPU MOTION_BODY
 		// (both motionMap.r target and motionMap.g continuous confidence c) AND rendered pixel blend weights,
 		// proving zero cliff at 0.5 and exact GPU/CPU parity, plus !frameTrusted -> c = 0.0 negative check.

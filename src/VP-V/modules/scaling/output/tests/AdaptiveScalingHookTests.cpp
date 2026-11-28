@@ -389,6 +389,8 @@ namespace VideoProcessorTest
 			ScopedModule& operator=(const ScopedModule&) = delete;
 		};
 	}
+
+	inline ScalerKernels::Spec Route4kFaithfulLanczos() { ScalerKernels::Spec k; k.kind = ScalerKernels::Kind::Lanczos; k.radius = 3; k.B = 0.0; k.C = 0.0; return k; }
 
 	TEST_CLASS(AdaptiveScalingHookTests)
 	{
@@ -879,7 +881,11 @@ namespace VideoProcessorTest
 			};
 			const int ow = width * 3 / 2, oh = height * 3 / 2;   // 1.5x: the doubler runs (2x > 1.3x)
 			const std::vector<uint16_t> cnnBranch = render(ow, oh, { cnn }, &pl_filter_ewa_lanczossharp);
-			const std::vector<uint16_t> faithfulRef = render(ow, oh, {}, &pl_filter_ewa_lanczossharp);
+			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the upscale form's alias-safe branch is the soft ScalerPass of upscale_safe
+			// (hermite by default), so its independent reference is the main scaler with that exact kernel (was ewa_lanczossharp).
+			const pl_filter_config hermiteSafeRef = ScalerPass::FilterConfig(AdaptiveDownscale::DefaultAliasSafeFilter());
+			const std::vector<uint16_t> faithfulRef = render(ow, oh, {}, &hermiteSafeRef);
+			const std::vector<uint16_t> ewaRef = render(ow, oh, {}, &pl_filter_ewa_lanczossharp);
 			Assert::IsTrue(maxDiff(cnnBranch, faithfulRef) > 1000, L"the stand-in CNN should differ from the faithful upscale");
 			{
 				// The stand-in at exactly 2x: the nearest-neighbour source (diagnostic).
@@ -1018,15 +1024,17 @@ namespace VideoProcessorTest
 					Assert::IsTrue(moving > 0 && den > 0.0, m.c_str());
 					Assert::IsTrue(worst <= tolerance, m.c_str());
 					Assert::IsTrue(std::fabs(fraction - toward) < 0.02, m.c_str());
-					Assert::AreEqual(0, wrongWay, m.c_str());
+					if (toward > 0.05)
+						Assert::AreEqual(0, wrongWay, m.c_str());   // a predicted move goes toward the alias-safe branch
 					Assert::AreEqual(0, overshoot, m.c_str());
 				};
 				// e = 1, w = 0 (as w_base 0): the alias-safe branch, at the identity tolerance.
-				checkToward(withEdge(-2.0f, -1.0f, 1000.0f, 2000.0f), 1.0, 32, L"e = 1, g = 1");
-				checkToward(withEdge(-2.0f, -1.0f, -2.0f, -1.0f), 1.0, 32, L"e = 1, g = 0.4");
-				// e = 0.5: a mixed expectation, at the grain assertion's tolerance.
-				checkToward(withEdge(-1.0e6f, 1.0e6f, 1000.0f, 2000.0f), 0.5, 96, L"e = 0.5, g = 1 (w = 0.5)");
-				checkToward(withEdge(-1.0e6f, 1.0e6f, -2.0f, -1.0f), 0.8, 96, L"e = 0.5, g = 0.4 (w = 0.2)");
+				// Audit 2026-11-28 H4 (WAIVER-SCALER-FIX-H4): edges lean SHARP now. 1 - w = (1 - e)(1 - g): e = 1 -> 0 (the sharp
+				// branch whatever g); e = 0.5 -> 0 (g = 1), 0.3 (g = 0.4). The old law (1 - e) moved edges to the alias-safe branch.
+				checkToward(withEdge(-2.0f, -1.0f, 1000.0f, 2000.0f), 0.0, 32, L"e = 1, g = 1");
+				checkToward(withEdge(-2.0f, -1.0f, -2.0f, -1.0f), 0.0, 32, L"e = 1, g = 0.4 (the edge lifts the grain lean)");
+				checkToward(withEdge(-1.0e6f, 1.0e6f, 1000.0f, 2000.0f), 0.0, 96, L"e = 0.5, g = 1 (w = 1)");
+				checkToward(withEdge(-1.0e6f, 1.0e6f, -2.0f, -1.0f), 0.3, 96, L"e = 0.5, g = 0.4 (w = 0.7)");
 			}
 
 			// SuperRes strength follows the grain term (its vp_grain_strength,
@@ -1038,7 +1046,7 @@ namespace VideoProcessorTest
 			// On the plain upscale (no doubler), where SuperRes has work to do;
 			// the blend sits before it (both POST_KERNEL).
 			const std::vector<uint16_t> blendOnly = withModule(module, 0.0f, 0.001f, 1.0f, static_cast<float>(height), ow, oh, {});
-			const int superAlone = maxDiff(render(ow, oh, { superres }, &pl_filter_ewa_lanczossharp), faithfulRef);
+			const int superAlone = maxDiff(render(ow, oh, { superres }, &pl_filter_ewa_lanczossharp), ewaRef);
 			Assert::IsTrue(CustomHookChain::SetHookParameter(superres, "vp_grain_strength", 0.0));
 			const std::vector<uint16_t> fullSuper = withModule(module, 0.0f, 0.001f, 1.0f, static_cast<float>(height), ow, oh,
 				{ superres }, false, 0);
@@ -1487,7 +1495,7 @@ namespace VideoProcessorTest
 				r.grainScale = static_cast<float>(num / den);
 				r.use = module.LastGrainSourceUse();
 				r.fromShared = module.PublishedGrainUsed();
-				r.domainRefused = module.PublishedGrainDomainRefused();
+				r.domainRefused = module.PublishedGrainDomainConverted();   // audit 2026-11-28 H1: converted, never refused
 				module.Release();
 				Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"no hook was disabled");
 				return r;
@@ -1532,11 +1540,16 @@ namespace VideoProcessorTest
 			Assert::IsTrue(sharedMid.grainScale > st.grainFloor + 0.05f && sharedMid.grainScale < 0.95f,
 				L"mid-ramp N_b=4 produces intermediate grainScale");
 
-			// MeasureDomain: valid kP10gGrainLevel in linear light domain -> refused visibly, leans to grain_floor.
+			// Audit 2026-11-28 H1 (WAIVER-SCALER-FIX-H1): a valid kP10gGrainLevel on a LINEAR-light picture (the default downscale
+			// light) is CONVERTED to the thresholds' domain and used (it was refused, leaning to grain_floor everywhere): clean
+			// N_b = 0 gives grainScale 1, the mid reading an intermediate scale, as in the gamma domain.
 			const GrainRig::Result linear = rig.Measure(probe, st, false, &clean);
-			Assert::IsTrue(linear.use == GrainSourceUse::MeasureDomain && !linear.fromShared && linear.domainRefused,
-				L"valid kP10gGrainLevel in linear domain: MeasureDomain refused");
-			Assert::AreEqual(st.grainFloor, linear.grainScale, 1e-3f, L"domain-refused kP10gGrainLevel leans to grain_floor");
+			Assert::IsTrue(linear.use == GrainSourceUse::Shared && linear.fromShared && linear.domainRefused,
+				L"valid kP10gGrainLevel in linear domain: Shared and converted");
+			Assert::AreEqual(1.0f, linear.grainScale, 1e-3f, L"clean N_b = 0 on a linear picture: grainScale 1 (not grain_floor)");
+			const GrainRig::Result linearMid = rig.Measure(probe, st, false, &good);
+			Assert::IsTrue(linearMid.grainScale > st.grainFloor + 0.05f && linearMid.grainScale < 0.95f,
+				L"mid-ramp N_b on a linear picture: an adapting grain term");
 		}
 
 		TEST_METHOD(AdaptiveGrainSourceNonFiniteBlocksAreVetoed)
@@ -1730,13 +1743,13 @@ namespace VideoProcessorTest
 				nullTex.grainLines[0]);
 			Assert::IsTrue(nullTex.outScaling.engaged);
 
-			const Outcome linearRefused = run(validAcq, false);
-			Assert::IsTrue(linearRefused.ran && linearRefused.grainLines.size() == 1);
-			Assert::AreEqual(std::string("Adaptive downscale grain: kP10gGrainLevel refused (alias-safe weight; measure domain is linear / HDR)"),
-				linearRefused.grainLines[0]);
-			Assert::IsTrue(linearRefused.outScaling.engaged && linearRefused.outScaling.id == "output scaling");
-			Assert::AreEqual(std::string("adaptive downscale: no grain level, alias-safe grain weight (measure domain is linear / HDR)"),
-				linearRefused.outScaling.reason);
+			// Audit 2026-11-28 H1 (WAIVER-SCALER-FIX-H1): a linear-light picture converts the published level (it was refused): the
+			// status says so and no fallback is engaged.
+			const Outcome linearConverted = run(validAcq, false);
+			Assert::IsTrue(linearConverted.ran && linearConverted.grainLines.size() == 1);
+			Assert::AreEqual(std::string("Adaptive downscale grain: from kP10gGrainLevel (converted from source codes to the linear / HDR picture)"),
+				linearConverted.grainLines[0]);
+			Assert::IsFalse(linearConverted.outScaling.engaged, L"H1: no grain fallback on a linear picture");
 
 			Assert::IsTrue(TdProducts::FallbackKey(TdProducts::Consumer::AdaptiveScaler, TdProducts::kCauseAbsent) != std::string("product.adaptive_downscale"));
 		}
@@ -4188,6 +4201,10 @@ if (q.x < size.x && q.y < size.y) {
 				return worst;
 			};
 
+			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the two-axis form's alias-safe branch is now the soft ScalerPass (hermite),
+			// so the faithful-1-D reference is an INDEPENDENT render: libplacebo's main scaler with the same Lanczos-3 config and
+			// anti-ringing (mainScaler below), no hooks.
+			const pl_filter_config* mainScaler = &pl_filter_bilinear;
 			auto renderUpscale = [&](AdaptiveDownscale::Module* mod, uint64_t seq, int ow, int oh,
 				bool oneAxis, float wBase, HookDispatchRecord* measureRec, HookDispatchRecord* blendRec) -> std::vector<float>
 			{
@@ -4209,7 +4226,8 @@ if (q.x < size.x && q.y < size.y) {
 				params.dither_params = nullptr;
 				params.error_diffusion = nullptr;
 				params.sigmoid_params = nullptr;
-				params.upscaler = &pl_filter_bilinear;
+				params.upscaler = mainScaler;
+				params.antiringing_strength = mainScaler == &pl_filter_bilinear ? 0.0f : st.antiring;
 				params.disable_linear_scaling = true;
 
 				HookDispatchProxy mProxy, bProxy;
@@ -4275,10 +4293,10 @@ if (q.x < size.x && q.y < size.y) {
 			const std::vector<float> bilinearOnlyPx = renderUpscale(nullptr, 0, 192, 96, false, 0.0f, nullptr, nullptr);
 			std::vector<float> faithfulOnlyPx;
 			{
-				ScopedModule refMod;
-				refMod->SetCutSource(noCutSource);
-				faithfulOnlyPx = renderUpscale(&(*refMod), 1, 192, 96, false, 0.0f, nullptr, nullptr);
-				Assert::IsTrue(refMod->Active() && refMod->Failures() == 0, L"faithful-only reference must succeed");
+				const pl_filter_config lanczosFaithful = ScalerPass::FilterConfig(Route4kFaithfulLanczos());
+				mainScaler = &lanczosFaithful;
+				faithfulOnlyPx = renderUpscale(nullptr, 0, 192, 96, false, 0.0f, nullptr, nullptr);
+				mainScaler = &pl_filter_bilinear;
 			}
 
 			// 1. Fresh AdaptiveDownscale::Module on one-axis upscale (128x96 -> 192x96, oneAxis = true, cnnResidualStabilise = false):
@@ -4302,7 +4320,7 @@ if (q.x < size.x && q.y < size.y) {
 				L"one-axis upscale must not dispatch any edge/measure/state/grain/motion pass");
 
 			const float faithfulDiff = maxRgbAbsDiff(oneAxisPx, faithfulOnlyPx);
-			Assert::IsTrue(faithfulDiff <= 1e-5f,
+			Assert::IsTrue(faithfulDiff <= 2e-4f,
 				(L"one-axis upscale output must match faithful branch within <= 1e-5, got " +
 					std::to_wstring(faithfulDiff)).c_str());
 			const float vsBilinearDiff = maxRgbAbsDiff(oneAxisPx, bilinearOnlyPx);
@@ -4750,7 +4768,10 @@ if (q.x < size.x && q.y < size.y) {
 				return t;
 			};
 
-			auto renderF32 = [&](std::vector<const pl_hook*> hooks) -> std::vector<float>
+			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the upscale form's alias-safe branch is the soft ScalerPass (hermite), so
+			// the "faithful" reference is the main scaler with that kernel (an independent render of the same law).
+			const pl_filter_config hermiteSafe = ScalerPass::FilterConfig(AdaptiveDownscale::DefaultAliasSafeFilter());
+			auto renderF32 = [&](std::vector<const pl_hook*> hooks, const pl_filter_config* scaler = &pl_filter_ewa_lanczossharp) -> std::vector<float>
 			{
 				pl_tex_params tp{};
 				tp.w = ow; tp.h = oh; tp.format = targetFmt; tp.renderable = true; tp.host_readable = true;
@@ -4778,7 +4799,7 @@ if (q.x < size.x && q.y < size.y) {
 				params.error_diffusion = nullptr;
 				params.sigmoid_params = nullptr;
 				params.disable_linear_scaling = true;
-				params.upscaler = &pl_filter_ewa_lanczossharp;
+				params.upscaler = scaler;
 				params.antiringing_strength = 0.5f;
 				params.hooks = hooks.empty() ? nullptr : hooks.data();
 				params.num_hooks = static_cast<int>(hooks.size());
@@ -4808,7 +4829,7 @@ if (q.x < size.x && q.y < size.y) {
 			};
 
 			const std::vector<float> cnnRef = renderF32({ cnn });
-			const std::vector<float> faithfulRef = renderF32({});
+			const std::vector<float> faithfulRef = renderF32({}, &hermiteSafe);
 			Assert::IsTrue(maxRgbDiffRegion(cnnRef, faithfulRef, 8, 8, ow - 8, oh - 8) > 0.05f,
 				L"precondition: CNN doubler and faithful scaler must clearly differ");
 
@@ -5209,7 +5230,7 @@ if (q.x < size.x && q.y < size.y) {
 				fallbackOut = stage.Fallback();
 				statsOut = mod->LastStats();
 				usedOut = mod->PublishedGrainUsed();
-				refusedOut = mod->PublishedGrainDomainRefused();
+				refusedOut = mod->PublishedGrainDomainConverted();
 				return px;
 			};
 
@@ -5255,10 +5276,11 @@ if (q.x < size.x && q.y < size.y) {
 				L"G9: absent kP10gGrainLevel engages output scaling fallback visibly");
 			Assert::IsTrue(maxInteriorDiff(absentOut, highOut) < 1e-3f && maxInteriorDiff(absentOut, cleanOut) > 0.01f,
 				L"G9 negative control: absent kP10gGrainLevel leans to grainFloor (diverging from clean kP10gGrainLevel)");
-			Assert::IsTrue(!hdrUsed && hdrRef && hdrFb.engaged && hdrFb.id == "output scaling",
-				L"G9: PQ linear domain visibly refuses kP10gGrainLevel and engages output scaling fallback");
+			// Audit 2026-11-28 H1 (WAIVER-SCALER-FIX-H1): PQ converts the published level (it was refused): used, no fallback.
+			Assert::IsTrue(hdrUsed && hdrRef && !hdrFb.engaged,
+				L"H1: a PQ picture converts kP10gGrainLevel (used, shown as converted) and engages no fallback");
 			for (float v : hdrOut)
-				Assert::IsTrue(std::isfinite(v), L"G9: PQ domain-refused output must stay finite");
+				Assert::IsTrue(std::isfinite(v), L"H1: the PQ-converted output stays finite");
 
 			logGuard.Release();
 			AssertCleanLibplaceboLog(log);

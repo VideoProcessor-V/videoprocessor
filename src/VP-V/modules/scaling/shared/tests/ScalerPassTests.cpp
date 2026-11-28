@@ -109,21 +109,21 @@ namespace ScalerPassTestsNs
 			Assert::AreEqual(-1, ScalerKernels::Find("no such kernel"));
 		}
 
-		TEST_METHOD(ScalerCatmullRomTapWeightsSharedWithChromaCfl)
+		// Audit 2026-11-28 L1 (WAIVER-SCALER-FIX-L1): the table's dead CatmullRomTapWeights copy is gone; the chroma CfL model's
+		// weights (one owner: VpComposed::CubicWeights) equal this table's Cubic(0, 0.5) law at every tap distance.
+		TEST_METHOD(ScalerCatmullRomTableMatchesChromaCfl)
 		{
 			for (int i = 0; i <= 16; ++i)
 			{
 				const double t = i / 16.0;
-				double a[4], b[4];
-				ScalerKernels::CatmullRomTapWeights(t, a);
+				double b[4];
 				ChromaUpscale::CatmullRomWeights(t, b);
 				double sum = 0.0;
 				for (int k = 0; k < 4; ++k)
 				{
-					Assert::IsTrue(a[k] == b[k], L"chroma CfL weights are the shared table weights (bit for bit)");
-					sum += a[k];
+					sum += b[k];
 					const double viaKernel = ScalerKernels::Cubic(0.0, 0.5, std::fabs(t - (k - 1)));
-					Assert::IsTrue(std::fabs(a[k] - viaKernel) < 1e-12, L"tap weight equals Cubic(0,0.5) at its distance");
+					Assert::IsTrue(std::fabs(b[k] - viaKernel) < 1e-12, L"chroma CfL tap weight equals the table's Cubic(0,0.5)");
 				}
 				Assert::IsTrue(std::fabs(sum - 1.0) < 1e-12, L"Catmull-Rom taps sum to one");
 			}

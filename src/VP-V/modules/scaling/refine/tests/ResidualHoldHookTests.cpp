@@ -55,7 +55,10 @@ namespace VideoProcessorTest
 					[f](int x, int y) { return static_cast<uint16_t>((DejudderTexture(x, y) * 7 + DejudderTexture(x, y, 1000u + static_cast<unsigned>(f))) / 8); },
 					[](int, int, int) { return static_cast<uint16_t>(32768); });
 			};
-			auto render = [&](const DejudderFrame& frame, std::vector<const pl_hook*> hooks) {
+			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the upscale form's alias-safe branch is the soft ScalerPass (hermite); the
+			// residual the hold keeps is measured against that branch, so the "faithful" reference renders with the same kernel.
+			const pl_filter_config hermiteSafe = ScalerPass::FilterConfig(AdaptiveDownscale::DefaultAliasSafeFilter());
+			auto render = [&](const DejudderFrame& frame, std::vector<const pl_hook*> hooks, const pl_filter_config* scaler = &pl_filter_ewa_lanczossharp) {
 				DejudderGpuPlanes planes;
 				UploadDejudderFrame(gpu, frame, planes);
 				pl_tex_params tp{};
@@ -73,7 +76,7 @@ namespace VideoProcessorTest
 				t.repr.levels = PL_COLOR_LEVELS_FULL; t.color.transfer = PL_COLOR_TRC_BT_1886;
 				pl_render_params params = pl_render_fast_params;
 				params.dither_params = nullptr; params.error_diffusion = nullptr; params.sigmoid_params = nullptr;
-				params.disable_linear_scaling = true; params.upscaler = &pl_filter_ewa_lanczossharp; params.antiringing_strength = 0.5f;
+				params.disable_linear_scaling = true; params.upscaler = scaler; params.antiringing_strength = 0.5f;
 				params.hooks = hooks.empty() ? nullptr : hooks.data();
 				params.num_hooks = static_cast<int>(hooks.size());
 				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &t, &params));
@@ -86,7 +89,7 @@ namespace VideoProcessorTest
 			};
 			const int frames = 10;
 			std::vector<std::vector<uint16_t>> faithful;
-			for (int f = 0; f < frames; ++f) faithful.push_back(render(frameOf(f), {}));
+			for (int f = 0; f < frames; ++f) faithful.push_back(render(frameOf(f), {}, &hermiteSafe));
 			auto run = [&](bool stabilise, pl_tex field) {
 				AdaptiveDownscale::Module module;
 				AdaptiveDownscale::Settings st;

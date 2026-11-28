@@ -15,6 +15,8 @@
 #include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/PipelineSlots.h>
+#include <VP-V/core/SlotContracts.h>
+#include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
@@ -29,6 +31,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -77,6 +80,43 @@ namespace Route4kTestsNs
 		~TexGuard() { if (tex && gpu) pl_tex_destroy(gpu, &tex); }
 		TexGuard(const TexGuard&) = delete;
 		TexGuard& operator=(const TexGuard&) = delete;
+	};
+
+	// Audit 2026-11-28 H7 (WAIVER-SCALER-FIX-H7): the route's blend reads LIVE per-pixel terms; the GPU tests hand it a constant
+	// edge map (e = 1: a clean edge, so the edge-grain term is 1 and w = w_base x b exactly) and a constant grain level, so the
+	// former static-weight expectations (w = w_base) hold through the live law; with no edge map the route takes the sharp
+	// branch alone (N1.4).
+	struct LiveTermsFixture
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex edge = nullptr, grain = nullptr;
+		Route4k::Terms terms;
+		LiveTermsFixture(pl_gpu g, int deliveredW, int deliveredH, int inputW, int inputH, double edgeGrad8 = 200.0, double nb = 0.0) : gpu(g)
+		{
+			pl_fmt r32f = pl_find_named_fmt(gpu, "r32f"), rgba32f = pl_find_named_fmt(gpu, "rgba32f");
+			const double scale = 0.25 * (255.0 / 1023.0) * std::sqrt((static_cast<double>(deliveredW) / inputW) * (static_cast<double>(deliveredH) / inputH));
+			std::vector<float> e(static_cast<size_t>(deliveredW) * deliveredH, static_cast<float>(edgeGrad8 / scale));
+			pl_tex_params ep{};
+			ep.w = deliveredW; ep.h = deliveredH; ep.format = r32f; ep.sampleable = true; ep.initial_data = e.data();
+			edge = pl_tex_create(gpu, &ep);
+			const int bw = (deliveredW + 15) / 16, bh = (deliveredH + 15) / 16;
+			std::vector<float> gl(static_cast<size_t>(bw) * bh * 4, 0.0f);
+			for (size_t i = 0; i < gl.size(); i += 4) gl[i] = static_cast<float>(nb);
+			pl_tex_params gp{};
+			gp.w = bw; gp.h = bh; gp.format = rgba32f; gp.sampleable = true; gp.initial_data = gl.data();
+			grain = pl_tex_create(gpu, &gp);
+			terms.edgeMap = edge;
+			terms.grainLevel = grain;
+			terms.deliveredW = deliveredW;
+			terms.deliveredH = deliveredH;
+		}
+		~LiveTermsFixture()
+		{
+			if (edge) pl_tex_destroy(gpu, &edge);
+			if (grain) pl_tex_destroy(gpu, &grain);
+		}
+		LiveTermsFixture(const LiveTermsFixture&) = delete;
+		LiveTermsFixture& operator=(const LiveTermsFixture&) = delete;
 	};
 
 	struct Route4kGuard
@@ -153,6 +193,10 @@ namespace Route4kTestsNs
 				L"scaling.route_4k must run strictly after repair.texture_restore (90)");
 			Assert::IsTrue(route.order < refine.order && refine.order == 110,
 				L"scaling.route_4k must run strictly before scaling.refine (110)");
+			// Audit 2026-11-28 H2 (WAIVER-SCALER-FIX-H2): the omitted comparison - coded-grid chroma before the route.
+			const PipelineSlots::Info& chroma = PipelineSlots::Get(PipelineSlots::Id::ScalingChromaUpscale);
+			Assert::IsTrue(chroma.order < route.order && chroma.order > restore.order,
+				L"scaling.chroma_upscale (coded grid) must run after the repairs and before scaling.route_4k");
 			Assert::IsTrue(route.order < output.order && output.order == 160,
 				L"scaling.route_4k must run strictly before scaling.output (160)");
 			Assert::IsTrue(EntranceSegment::StageFor(PipelineSlots::Id::ScalingRoute4k) == EntranceSegment::Stage::Route4k);
@@ -447,12 +491,13 @@ namespace Route4kTestsNs
 			Route4k::Module mod;
 			Route4kGuard modGuard(gpu, mod);
 			pl_frame outFrame{};
-			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, srcFrame, plan, cfg, outFrame, 0),
+			LiveTermsFixture live(gpu, dw, dh, sw, sh, 20.0, 9.0);   // a partial edge and grain reading: a real blend
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, srcFrame, plan, cfg, outFrame, 0, live.terms),
 				Wide("Route4k::Apply failed: " + mod.LastError()).c_str());
 			Assert::AreEqual(0ull, mod.Failures());
-			// POD2-H3 (432818710): static hybrid weights (wBase > 0 without live e/g/m maps) visibly surface Fallback().
-			Assert::IsTrue(mod.Fallback().engaged && mod.Fallback().reason.find("static hybrid weights") != std::string::npos,
-				L"POD2-H3: static wBase=0.5 visibly engages static hybrid weights fallback");
+			// Audit H7: every term live -> the blend ran with them and no fallback is engaged (the static-weight entry is gone).
+			Assert::IsTrue(!mod.Fallback().engaged && mod.LastTerms().edge && mod.LastTerms().grain,
+				Wide("live terms: no fallback, got: " + mod.Fallback().reason).c_str());
 			Assert::IsNotNull(outFrame.planes[0].texture);
 			Assert::AreEqual(dw, outFrame.planes[0].texture->params.w);
 			Assert::AreEqual(dh, outFrame.planes[0].texture->params.h);
@@ -562,7 +607,8 @@ namespace Route4kTestsNs
 			Route4k::Module mod;
 			Route4kGuard modGuard(gpu, mod);
 			pl_frame out{};
-			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0),
+			LiveTermsFixture live(gpu, dw, dh, sw, sh);   // e = 1: w = w_base exactly
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0, live.terms),
 				Wide("Route4k::Apply failed: " + mod.LastError()).c_str());
 
 			// Independent ground truth for plane 0: run ScalerPass sharp (lanczos3) and safe (hermite) separately
@@ -622,19 +668,20 @@ namespace Route4kTestsNs
 			ScalerPass::Module chromaRef, chromaWrongRef;
 			ScalerGuard chromaRefGuard(gpu, chromaRef), chromaWrongGuard(gpu, chromaWrongRef);
 			const ScalerPass::Source cSrc = { chromaTex.tex, 0.0f, 0.0f, static_cast<float>(cw), static_cast<float>(ch) };
+			// Audit 2026-11-28 H2 (WAIVER-SCALER-FIX-H2): the route's chroma is Catmull-Rom (the N6 standard), never the sharp branch.
 			ScalerPass::Settings cSt;
-			cSt.filter = cfg.sharpFilter;
+			cSt.filter = Route4k::ChromaFilter();
 			cSt.axis = ScalerPass::Axis::Both;
 			cSt.plane = ScalerPass::Plane::Chroma;
 			cSt.precision = ScalerPass::Precision::F32;
 			cSt.order = ScalerPass::Order::AcrossFirst;
-			cSt.antiring = cfg.sharpAntiring;
+			cSt.antiring = 0.0f;
 			pl_tex chromaRefOut = nullptr;
 			Assert::IsTrue(chromaRef.Apply(gpu, dev.dispatch, cSrc, dcw, dch, cSt, chromaRefOut, 0));
 
 			ScalerPass::Settings cWrongSt = cSt;
-			cWrongSt.filter = cfg.safeFilter;
-			cWrongSt.antiring = cfg.safeAntiring;
+			cWrongSt.filter = cfg.sharpFilter;   // the pre-fix route chroma (Lanczos-3 on the subsampled grid)
+			cWrongSt.antiring = cfg.sharpAntiring;
 			pl_tex chromaWrongOut = nullptr;
 			Assert::IsTrue(chromaWrongRef.Apply(gpu, dev.dispatch, cSrc, dcw, dch, cWrongSt, chromaWrongOut, 0));
 
@@ -652,7 +699,7 @@ namespace Route4kTestsNs
 				maxChromaNegDiff = (std::max)(maxChromaNegDiff, std::fabs(gotChroma[i] - wrongChroma[i]));
 			}
 			Assert::IsTrue(maxChromaNegDiff > 0.005f,
-				(L"negative control: hermite chroma reference must differ from lanczos3 plane 1 output, maxDiff=" + std::to_wstring(maxChromaNegDiff)).c_str());
+				(L"negative control: the Lanczos-3 chroma (pre-fix) must differ from the Catmull-Rom plane 1 output, maxDiff=" + std::to_wstring(maxChromaNegDiff)).c_str());
 			Assert::IsTrue(maxChromaErr <= 1e-5f,
 				(L"Route4k plane 1 chroma diverged from ScalerPass reference: maxErr=" + std::to_wstring(maxChromaErr)).c_str());
 
@@ -727,7 +774,8 @@ namespace Route4kTestsNs
 			Route4k::Module mod;
 			Route4kGuard modGuard(gpu, mod);
 			pl_frame out{};
-			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0),
+			LiveTermsFixture live(gpu, dw, dh, sw, sh);   // e = 1: w = w_base exactly (WAIVER-SCALER-FIX-H7)
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0, live.terms),
 				Wide("Route4k RGB Apply failed: " + mod.LastError()).c_str());
 
 			// Independent ScalerPass sharp & safe branches.
@@ -806,16 +854,16 @@ namespace Route4kTestsNs
 				(L"Route4k RGB output altered alpha: maxErr=" + std::to_wstring(maxAlphaErr)).c_str());
 		}
 
-		// POD2-M8 regression test (WARP): default Config::wBase=0.5 engages HybridBlend (not sharpOnly),
-		// edgeTerm/grainTerm/motionTerm feed hb_weight in GPU compute, and Status() honestly reports static e/g/m.
-		BEGIN_TEST_METHOD_ATTRIBUTE(DefaultWBaseAndStaticEdgeGrainMotionTermsEngageHybridBlend)
+		// Audit 2026-11-28 H7 (WAIVER-SCALER-FIX-H7): the route's blend reads the LIVE per-pixel terms (kEdgeMap, kP10gGrainLevel,
+		// the bitrate term) through hb_weight, the same law as the end placement; no edge map = the sharp branch alone (N1.4,
+		// visible). Replaces POD2-M8's static e/g/m test (static terms no longer exist).
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveEdgeGrainBitrateTermsDriveTheRouteBlend)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(DefaultWBaseAndStaticEdgeGrainMotionTermsEngageHybridBlend)
+		TEST_METHOD(LiveEdgeGrainBitrateTermsDriveTheRouteBlend)
 		{
 			Route4k::Config defaultCfg;
-			Assert::AreEqual(0.5f, defaultCfg.wBase, 1e-6f,
-				L"POD2-M8: default Config::wBase must be 0.5 (not 1.0 which bypassed HybridBlend)");
+			Assert::AreEqual(1.0f, defaultCfg.wBase, 1e-6f, L"the route's w_base default is adaptive_upscale_w_base's (1.0)");
 
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
@@ -828,11 +876,32 @@ namespace Route4kTestsNs
 					srcPx[static_cast<size_t>(y) * sw + x] = ((x / 2 + y / 2) & 1) ? 0.85f : 0.15f;
 
 			pl_fmt r32f = pl_find_named_fmt(gpu, "r32f");
+			pl_fmt rgba32f = pl_find_named_fmt(gpu, "rgba32f");
 			Assert::IsNotNull(r32f);
+			Assert::IsNotNull(rgba32f);
 			pl_tex_params sp{};
 			sp.w = sw; sp.h = sh; sp.format = r32f; sp.sampleable = true; sp.initial_data = srcPx.data();
 			TexGuard srcTex(gpu, pl_tex_create(gpu, &sp));
 			Assert::IsNotNull(srcTex.tex);
+
+			// The edge map at the delivered raster (dw x dh), constant: grad = 0.25 x G x 255/1023 x sqrt(dw/sw x dh/sh) = 24
+			// (8-bit codes) -> e = smoothstep(8, 40, 24) = 0.5.
+			const double gradScale = 0.25 * (255.0 / 1023.0) * std::sqrt((static_cast<double>(dw) / sw) * (static_cast<double>(dh) / sh));
+			const float edgeG = static_cast<float>(24.0 / gradScale);
+			std::vector<float> edgePx(static_cast<size_t>(dw) * dh, edgeG);
+			pl_tex_params ep{};
+			ep.w = dw; ep.h = dh; ep.format = r32f; ep.sampleable = true; ep.initial_data = edgePx.data();
+			TexGuard edgeTex(gpu, pl_tex_create(gpu, &ep));
+			Assert::IsNotNull(edgeTex.tex);
+			// The grain level per 16 x 16 delivered block, constant N: energy = sqrt(N) x 3.5682 x 255/1023 = 5 ->
+			// g = mix(0.4, 1, 1 - smoothstep(2, 8, 5)) = 0.7.
+			const double nb = std::pow(5.0 / static_cast<double>(AdaptiveDownscale::GrainLevelEnergyScale(255.0f / 1023.0f)), 2.0);
+			std::vector<float> grainPx(static_cast<size_t>(dw / 16) * (dh / 16) * 4, 0.0f);
+			for (size_t i = 0; i < grainPx.size(); i += 4) grainPx[i] = static_cast<float>(nb);
+			pl_tex_params gp{};
+			gp.w = dw / 16; gp.h = dh / 16; gp.format = rgba32f; gp.sampleable = true; gp.initial_data = grainPx.data();
+			TexGuard grainTex(gpu, pl_tex_create(gpu, &gp));
+			Assert::IsNotNull(grainTex.tex);
 
 			pl_frame srcFrame{};
 			srcFrame.num_planes = 1;
@@ -841,63 +910,74 @@ namespace Route4kTestsNs
 			srcFrame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
 			srcFrame.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
 
-			auto runWith = [&](const Route4k::Config& c, std::string& outStatus) -> std::vector<float>
+			auto runWith = [&](const Route4k::Config& c, const Route4k::Terms& t, std::string& outStatus, std::string& outNote) -> std::vector<float>
 			{
 				const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, c);
 				Assert::IsTrue(plan.shouldRun);
 				Route4k::Module mod;
 				Route4kGuard guard(gpu, mod);
 				pl_frame outF{};
-				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, srcFrame, plan, c, outF, 0),
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, srcFrame, plan, c, outF, 0, t),
 					Wide("Route4k::Apply failed: " + mod.LastError()).c_str());
 				outStatus = mod.Status();
+				outNote = mod.TermNote();
 				std::vector<float> got;
 				Assert::IsTrue(DownloadFloats(gpu, outF.planes[0].texture, got));
 				return got;
 			};
+			Route4k::Terms live;
+			live.edgeMap = edgeTex.tex;
+			live.grainLevel = grainTex.tex;
+			live.deliveredW = dw;
+			live.deliveredH = dh;
+			live.bitrate = 0.9f;
 
-			Route4k::Config sharpCfg;
-			sharpCfg.mode = Route4k::Mode::Always4k;
-			sharpCfg.wBase = 1.0f;
-			std::string sharpStatus;
-			const std::vector<float> sharpOut = runWith(sharpCfg, sharpStatus);
-
-			Route4k::Config safeCfg;
-			safeCfg.mode = Route4k::Mode::Always4k;
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 0.8f;
+			std::string sharpStatus, sharpNote, safeStatus, safeNote, status, note;
+			// No edge map: the sharp branch alone, visibly (N1.4).
+			const std::vector<float> sharpOut = runWith(cfg, Route4k::Terms(), sharpStatus, sharpNote);
+			Assert::IsTrue(sharpNote.find("no edge map: sharp branch alone") != std::string::npos,
+				(L"no edge map is visible, got: " + Wide(sharpNote)).c_str());
+			Route4k::Config safeCfg = cfg;
 			safeCfg.wBase = 0.0f;
-			std::string safeStatus;
-			const std::vector<float> safeOut = runWith(safeCfg, safeStatus);
-
-			Route4k::Config weightedCfg;
-			weightedCfg.mode = Route4k::Mode::Always4k;
-			weightedCfg.wBase = 0.8f;
-			weightedCfg.edgeTerm = 0.25f;
-			weightedCfg.grainTerm = 0.75f;
-			weightedCfg.motionTerm = 0.5f;
-			std::string weightedStatus;
-			const std::vector<float> weightedOut = runWith(weightedCfg, weightedStatus);
-
-			Assert::IsTrue(weightedStatus.find("blend") != std::string::npos &&
-				weightedStatus.find("static e/g/m") != std::string::npos,
-				(L"POD2-M8: Status() must honestly report blend + static e/g/m, got: " + Wide(weightedStatus)).c_str());
+			const std::vector<float> safeOut = runWith(safeCfg, live, safeStatus, safeNote);
+			const std::vector<float> out = runWith(cfg, live, status, note);
+			Assert::IsTrue(status.find("terms e+ g+") != std::string::npos, (L"status names the live terms, got: " + Wide(status)).c_str());
+			Assert::IsTrue(note.empty(), (L"no term fallback with every product live, got: " + Wide(note)).c_str());
 
 			HybridBlend::Terms t;
-			t.wBase = weightedCfg.wBase;
-			t.edge = weightedCfg.edgeTerm;
-			t.grain = weightedCfg.grainTerm;
-			t.motion = weightedCfg.motionTerm;
-			const float expectedW = HybridBlend::Weight(t);   // 0.8 * 0.75 * 0.75 * 0.5 = 0.225
+			t.wBase = cfg.wBase;
+			t.edge = 0.5f;
+			t.grain = 0.7f;
+			t.motion = 1.0f;
+			t.bitrate = live.bitrate;
+			const float expectedW = HybridBlend::Weight(t);   // 0.8 x 0.9 x (1 - 0.5 x 0.3) = 0.612
+			Assert::AreEqual(0.612f, expectedW, 1e-5f, L"the CPU law of this case");
 			float maxErr = 0.0f, maxVsSharp = 0.0f;
-			for (size_t i = 0; i < weightedOut.size(); ++i)
+			for (size_t i = 0; i < out.size(); ++i)
 			{
 				const float want = HybridBlend::BlendLuma(sharpOut[i], safeOut[i], expectedW);
-				maxErr = (std::max)(maxErr, std::fabs(weightedOut[i] - want));
-				maxVsSharp = (std::max)(maxVsSharp, std::fabs(weightedOut[i] - sharpOut[i]));
+				maxErr = (std::max)(maxErr, std::fabs(out[i] - want));
+				maxVsSharp = (std::max)(maxVsSharp, std::fabs(out[i] - sharpOut[i]));
 			}
-			Assert::IsTrue(maxErr <= 1e-5f,
-				(L"POD2-M8: GPU weighted Route4k blend must match HybridBlend::Weight(wBase,e,g,m), maxErr=" + std::to_wstring(maxErr)).c_str());
-			Assert::IsTrue(maxVsSharp > 0.02f,
-				L"POD2-M8 negative control: edge/grain/motion terms must move output strictly away from sharp-only branch");
+			Assert::IsTrue(maxErr <= 2e-4f,
+				(L"GPU route blend must match HybridBlend::Weight(w_base, e, g, m, b) per pixel, maxErr=" + std::to_wstring(maxErr)).c_str());
+			Assert::IsTrue(maxVsSharp > 0.02f, L"negative control: the live terms move the output away from the sharp branch");
+			// Polarity (H4): a clean edge (e = 1) lifts the grain lean: w = w_base x b exactly.
+			std::vector<float> strongEdge(static_cast<size_t>(dw) * dh, static_cast<float>(200.0 / gradScale));
+			pl_tex_params sp2 = ep; sp2.initial_data = strongEdge.data();
+			TexGuard strongTex(gpu, pl_tex_create(gpu, &sp2));
+			Route4k::Terms edgeTerms = live;
+			edgeTerms.edgeMap = strongTex.tex;
+			const std::vector<float> edgeOut = runWith(cfg, edgeTerms, status, note);
+			const float wEdge = cfg.wBase * live.bitrate;
+			float maxEdgeErr = 0.0f;
+			for (size_t i = 0; i < edgeOut.size(); ++i)
+				maxEdgeErr = (std::max)(maxEdgeErr, std::fabs(edgeOut[i] - HybridBlend::BlendLuma(sharpOut[i], safeOut[i], wEdge)));
+			Assert::IsTrue(maxEdgeErr <= 2e-4f,
+				(L"H4: a clean edge leans sharp (grain lean lifted), maxErr=" + std::to_wstring(maxEdgeErr)).c_str());
 		}
 
 		// S3-H2 (1): Active crop clamping (CROP_CLAMP_BODY) on BOTH 2-plane (NV12/P010) and 3-plane (YUV420P)
@@ -1010,6 +1090,16 @@ namespace Route4kTestsNs
 						maxActiveYErr = (std::max)(maxActiveYErr, std::fabs(gotY[static_cast<size_t>(y) * dw + x] - 0.90f));
 				Assert::IsTrue(maxActiveYErr <= 2e-4f,
 					(L"CROP_CLAMP_BODY must prevent bar ringing into active luma (maxErr=" + std::to_wstring(maxActiveYErr) + L")").c_str());
+				// Audit 2026-11-28 L2: the clamp feeds the samplers only - the output's bars are the input's bars (black), never the
+				// edge-replicated picture (0.90) the clamp texture holds there (red on d01f67e84).
+				float maxBarY = 0.0f;
+				for (int y = 0; y < dh; ++y)
+				{
+					if (y >= 16 && y < 80) continue;
+					for (int x = 0; x < dw; ++x)
+						maxBarY = (std::max)(maxBarY, std::fabs(gotY[static_cast<size_t>(y) * dw + x]));
+				}
+				Assert::IsTrue(maxBarY <= 1e-6f, (L"L2: luma bars stay the input's black, maxBar=" + std::to_wstring(maxBarY)).c_str());
 
 				if (numPlanes == 2)
 				{
@@ -1056,12 +1146,14 @@ namespace Route4kTestsNs
 			}
 		}
 
-		// S3-H2 (2): One-axis GPU upscale (H-only 64x96 -> 128x96 and V-only 128x48 -> 128x96) routes through safeFilter,
-		// does NOT engage the static-hybrid-weights Fallback(), and preserves 1-px Nyquist stripes on the 1:1 axis untouched.
-		BEGIN_TEST_METHOD_ATTRIBUTE(OneAxisGpuUpscaleUsesSafeFilterReleasesFallbackAndPreservesNyquist)
+		// S3-H2 (2) + audit 2026-11-28 M6 (WAIVER-SCALER-FIX-M6; doc 115 C32 "one-axis upscale: faithful 1-D only"): a one-axis
+		// GPU upscale (H-only 64x96 -> 128x96 and V-only 128x48 -> 128x96) runs the faithful 1-D SHARP kernel with its
+		// anti-ringing (it ran the softest kernel, hermite, on the only axis being scaled), engages no fallback, and preserves
+		// 1-px Nyquist stripes on the 1:1 axis untouched.
+		BEGIN_TEST_METHOD_ATTRIBUTE(OneAxisGpuUpscaleUsesFaithfulSharpKernelReleasesFallbackAndPreservesNyquist)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(OneAxisGpuUpscaleUsesSafeFilterReleasesFallbackAndPreservesNyquist)
+		TEST_METHOD(OneAxisGpuUpscaleUsesFaithfulSharpKernelReleasesFallbackAndPreservesNyquist)
 		{
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
@@ -1071,7 +1163,7 @@ namespace Route4kTestsNs
 
 			Route4k::Config cfg;
 			cfg.mode = Route4k::Mode::Always4k;
-			cfg.wBase = 0.75f;   // non-zero wBase, yet oneAxis forces safeOnly (staticWeightsActive == false)!
+			cfg.wBase = 0.75f;   // any w_base: one axis is the faithful 1-D form, never the blend
 			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
 			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
 			cfg.preferFloat32 = true;
@@ -1103,10 +1195,9 @@ namespace Route4kTestsNs
 				Route4kGuard guard(gpu, mod);
 				pl_frame out{};
 				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0));
-				Assert::IsTrue(mod.Status().find("(safe,") != std::string::npos,
-					Wide("one-axis Status() must report safe branch: " + mod.Status()).c_str());
-				Assert::IsFalse(mod.Fallback().engaged,
-					L"one-axis safeOnly GPU upscale must NOT engage static hybrid weights Fallback()");
+				Assert::IsTrue(mod.Status().find("(one-axis faithful 1-D;") != std::string::npos,
+					Wide("one-axis Status() must report the faithful 1-D form: " + mod.Status()).c_str());
+				Assert::IsFalse(mod.Fallback().engaged, L"one-axis upscale engages no fallback");
 
 				std::vector<float> got;
 				Assert::IsTrue(DownloadFloats(gpu, out.planes[0].texture, got));
@@ -1146,7 +1237,7 @@ namespace Route4kTestsNs
 				Route4kGuard guard(gpu, mod);
 				pl_frame out{};
 				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0));
-				Assert::IsTrue(mod.Status().find("(safe,") != std::string::npos);
+				Assert::IsTrue(mod.Status().find("(one-axis faithful 1-D;") != std::string::npos);
 				Assert::IsFalse(mod.Fallback().engaged);
 
 				std::vector<float> got;
@@ -1232,7 +1323,9 @@ namespace Route4kTestsNs
 				Route4kGuard guard(gpu, mod);
 				pl_frame out{};
 				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0));
-				Assert::IsTrue(mod.Fallback().engaged && mod.Fallback().reason.find("static hybrid weights") != std::string::npos);
+				// Audit H7 (WAIVER-SCALER-FIX-H7): no edge map handed in -> the sharp branch alone, visibly (N1.4).
+				Assert::IsTrue(mod.Fallback().engaged && mod.Fallback().reason.find("no edge map: sharp branch alone") != std::string::npos,
+					Wide("no edge map is a visible fallback: " + mod.Fallback().reason).c_str());
 
 				std::vector<float> gotUv;
 				Assert::IsTrue(DownloadFloatComponents(gpu, out.planes[1].texture, 2, gotUv));
@@ -1282,18 +1375,237 @@ namespace Route4kTestsNs
 				Route4k::Module mod;
 				Route4kGuard guard(gpu, mod);
 				pl_frame outF16{};
-				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, f16Cfg, outF16, 0),
+				LiveTermsFixture live(gpu, dw, dh, sw, sh, 20.0, 9.0);
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, f16Cfg, outF16, 0, live.terms),
 					Wide("F16 Route4k::Apply failed: " + mod.LastError()).c_str());
 				Assert::AreEqual(16, outF16.planes[0].texture->params.format->component_depth[0]);
 				Assert::IsTrue(mod.FormatNote().find("route_4k blend: half float (f16 requested)") != std::string::npos,
 					Wide("expected F16 FormatNote(), got: " + mod.FormatNote()).c_str());
-				Assert::IsTrue(mod.Fallback().engaged);
+				Assert::IsFalse(mod.Fallback().engaged, L"every term live: no fallback");
 
-				Route4k::Config safeOnlyCfg = f16Cfg;
-				safeOnlyCfg.wBase = 0.0f;
-				pl_frame outSafe{};
-				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, safeOnlyCfg, outSafe, 1));
-				Assert::IsFalse(mod.Fallback().engaged, L"wBase=0.0f safeOnly must release static-weight Fallback()");
+				// The same frame without the products: the term fallbacks engage visibly, and release when they return.
+				pl_frame outNoTerms{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, f16Cfg, outNoTerms, 1));
+				Assert::IsTrue(mod.Fallback().engaged, L"no edge map / grain level: a visible term fallback");
+				pl_frame outAgain{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, f16Cfg, outAgain, 1, live.terms));
+				Assert::IsFalse(mod.Fallback().engaged, L"the term fallback releases when the products return");
+			}
+		}
+	};
+
+	// Audit 2026-11-28 fixes (opus scaler fixer): CPU proofs of the one blend law, the grain domain, the branch roles, the
+	// processing target, the chain order and the chroma siting bound. Each test fails on gemini/w5-union d01f67e84 (red) and
+	// passes on r2/fix-scaler (green); see C:\dev\gemini-handoff\reviews\2026-11-28_scaler-FIX-log.md.
+	TEST_CLASS(ScalerAuditFixCpuTests)
+	{
+	public:
+		// H4: the edge term lifts the GRAIN lean on a clean edge (sharp), never the motion or the bitrate lean; off edges the
+		// grain term alone. A mutation back to the downscale polarity (edge_term = 1 - e) fails every line here.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EdgesLeanSharpGrainMotionBitrateLeanSafe)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EdgesLeanSharpGrainMotionBitrateLeanSafe)
+		{
+			HybridBlend::Terms t;
+			t.wBase = 1.0f; t.grain = 0.4f; t.motion = 1.0f; t.bitrate = 1.0f;
+			t.edge = 1.0f;
+			Assert::AreEqual(1.0f, HybridBlend::Weight(t), 1e-6f, L"a clean edge leans fully sharp whatever the grain reading");
+			t.edge = 0.0f;
+			Assert::AreEqual(0.4f, HybridBlend::Weight(t), 1e-6f, L"off edges the grain term alone");
+			t.edge = 0.5f;
+			Assert::AreEqual(0.7f, HybridBlend::Weight(t), 1e-6f, L"eg = 1 - (1 - e)(1 - g)");
+			t.edge = 1.0f; t.motion = 0.25f;
+			Assert::AreEqual(0.25f, HybridBlend::Weight(t), 1e-6f, L"the motion lean is NOT lifted on edges (pans shimmer on edges)");
+			t.motion = 1.0f; t.bitrate = 0.5f;
+			Assert::AreEqual(0.5f, HybridBlend::Weight(t), 1e-6f, L"the bitrate lean is NOT lifted on edges (coded noise rings on edges)");
+			// Clean still detail (no grain, no motion, clean bitrate) leans sharp at any edge reading.
+			t.bitrate = 1.0f; t.grain = 1.0f;
+			for (float e : { 0.0f, 0.3f, 1.0f })
+			{
+				t.edge = e;
+				Assert::AreEqual(1.0f, HybridBlend::Weight(t), 1e-6f, L"clean still detail leans sharp");
+			}
+			// Fail safe: non-finite inputs give the alias-safe lean.
+			t.edge = std::numeric_limits<float>::quiet_NaN(); t.grain = std::numeric_limits<float>::quiet_NaN();
+			Assert::AreEqual(0.0f, HybridBlend::Weight(t), 1e-6f, L"NaN edge and grain fail safe (alias-safe)");
+			// The GLSL law is the same expression (5 terms, the edge-grain form): its text names both.
+			const std::string glsl = HybridBlend::WeightGlsl();
+			Assert::IsTrue(glsl.find("float hb_weight(float w_base, float e, float g, float m, float b)") != std::string::npos);
+			Assert::IsTrue(glsl.find("1.0 - (1.0 - hb_unit(e)) * (1.0 - hb_unit(g))") != std::string::npos);
+		}
+
+		// H1: the grain measure is converted from source codes to the thresholds' reference domain, never refused: slope 1 for
+		// source-code pictures (unchanged), ~1 for a linear-hooked gamma-2.2 source, the transfer's own slope for BT.1886 and PQ.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GrainDomainSlopeConvertsLinearAndPqInsteadOfRefusing)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GrainDomainSlopeConvertsLinearAndPqInsteadOfRefusing)
+		{
+			AdaptiveDownscale::GuardTransferParams g22;   // power 2.2, a = 1
+			for (double c : { 0.05, 0.2, 0.5, 0.9 })
+			{
+				Assert::AreEqual(1.0f, AdaptiveDownscale::GrainDomainSlope(0.0f, g22, c), 0.0f, L"mode 0: slope exactly 1 (byte-identical)");
+				const double y = AdaptiveDownscale::GuardLinear(g22, c);   // the linear-hooked luma of source code c
+				Assert::AreEqual(1.0f, AdaptiveDownscale::GrainDomainSlope(1.0f, g22, y), 2e-3f, L"linear-hooked 2.2 source: slope ~1");
+			}
+			AdaptiveDownscale::GuardTransferParams bt1886;
+			bt1886.g = 2.4f;
+			const float sDark = AdaptiveDownscale::GrainDomainSlope(1.0f, bt1886, AdaptiveDownscale::GuardLinear(bt1886, 0.1));
+			const float sBright = AdaptiveDownscale::GrainDomainSlope(1.0f, bt1886, AdaptiveDownscale::GuardLinear(bt1886, 0.9));
+			Assert::IsTrue(std::fabs(sDark - sBright) > 0.05f, L"BT.1886: the slope follows the level (not a constant)");
+			AdaptiveDownscale::GuardTransferParams pq;
+			pq.mode = 1.0f;
+			float lo = 1e9f, hi = -1e9f;
+			for (double c : { 0.1, 0.3, 0.5, 0.58, 0.75 })
+			{
+				const float s = AdaptiveDownscale::GrainDomainSlope(2.0f, pq, c);
+				Assert::IsTrue(std::isfinite(s) && s >= HybridBlend::kGrainSlopeMin && s <= HybridBlend::kGrainSlopeMax,
+					L"PQ: finite, bounded slope");
+				lo = (std::min)(lo, s); hi = (std::max)(hi, s);
+			}
+			Assert::IsTrue(hi - lo > 0.1f, L"PQ: the slope varies with the code (a per-pixel conversion, not a refusal)");
+			// Physics check at SDR white in PQ (c = 0.58 ~ 203 nits): one PQ code there is about how many 2.2-reference codes?
+			const double c = 0.58, h = 1e-4;
+			auto refCode = [](double y) { return std::pow(y > 0.0 ? y : 0.0, 1.0 / 2.2); };
+			const double num = (refCode(AdaptiveDownscale::GuardLinear(pq, c + h)) - refCode(AdaptiveDownscale::GuardLinear(pq, c - h))) / (2.0 * h);
+			Assert::AreEqual(static_cast<float>(num), AdaptiveDownscale::GrainDomainSlope(2.0f, pq, c), 1e-2f, L"CPU slope = the derivative");
+		}
+
+		// B1 / M4: one parser, each branch from its role's list; Mitchell is in the table; legacy duplicates are refused.
+		BEGIN_TEST_METHOD_ATTRIBUTE(BranchTokensFollowTheirRoles)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BranchTokensFollowTheirRoles)
+		{
+			ScalerKernels::Spec s;
+			for (const char* sharp : { "lanczos2", "lanczos3", "lanczos4", "ewa_lanczossharp" })
+			{
+				Assert::IsTrue(ScalerKernels::ParseToken(sharp, s), L"sharp token parses");
+				Assert::IsFalse(ScalerKernels::IsAliasSafeKind(s), L"a sharp kernel is not alias-safe");
+			}
+			for (const char* safe : { "catmull_rom", "mitchell", "hermite", " Hermite " })
+			{
+				Assert::IsTrue(ScalerKernels::ParseToken(safe, s), L"safe token parses");
+				Assert::IsTrue(ScalerKernels::IsAliasSafeKind(s), L"an alias-safe kernel");
+			}
+			Assert::IsTrue(ScalerKernels::ParseToken("mitchell", s) && s.kind == ScalerKernels::Kind::Bicubic &&
+				std::fabs(s.B - 1.0 / 3.0) < 1e-12 && std::fabs(s.C - 1.0 / 3.0) < 1e-12, L"Mitchell = bicubic B = C = 1/3");
+			Assert::IsTrue(ScalerKernels::ParseToken("catmull_rom", s) && s.kind == ScalerKernels::Kind::CatmullRom);
+			Assert::IsFalse(ScalerKernels::ParseToken("bicubic", s), L"the legacy duplicate 'bicubic' (= Catmull-Rom) is gone");
+			Assert::IsTrue(ScalerKernels::Find("mitchell") >= 0, L"Mitchell is a table entry");
+			// KernelInverse's candidates keep their order (Mitchell appended after them).
+			Assert::IsFalse(ScalerKernels::Table()[static_cast<size_t>(ScalerKernels::Find("mitchell"))].inKernelInverse);
+			Route4k::Config dc;
+			Assert::IsTrue(ScalerKernels::IsAliasSafeKind(dc.safeFilter) && !ScalerKernels::IsAliasSafeKind(dc.sharpFilter));
+			Assert::IsTrue(ScalerKernels::IsAliasSafeKind(AdaptiveDownscale::DefaultAliasSafeFilter()),
+				L"the end placement's default alias-safe branch is soft (hermite), not the polar faithful branch");
+			Assert::IsTrue(Route4k::ChromaFilter().kind == ScalerKernels::Kind::CatmullRom, L"H2: route chroma = Catmull-Rom");
+		}
+
+		// H3: the route's processing target is the processing raster fitted to the delivered raster (never the display size),
+		// derived per frame (no fixed ratio); display_fit is the selectable cheaper variant (the old behaviour).
+		BEGIN_TEST_METHOD_ATTRIBUTE(RouteTargetsTheProcessingRasterNotTheDisplay)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RouteTargetsTheProcessingRasterNotTheDisplay)
+		{
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			Assert::IsTrue(Route4k::ParseTarget("3840x2160", cfg.target, cfg.rasterW, cfg.rasterH));
+			Assert::IsTrue(cfg.target == Route4k::Target::Processing && cfg.rasterW == 3840 && cfg.rasterH == 2160);
+			// Native 1080p on a 16:10 display (display fit 2560x1440): always_4k reaches 3840x2160.
+			Route4k::PlanResult p = Route4k::Plan(1920, 1080, 1920, 1080, 2560, 1440, false, true, false, cfg);
+			Assert::IsTrue(p.shouldRun && p.geometry.dstW == 3840 && p.geometry.dstH == 2160,
+				L"H3: always_4k on a sub-4K display goes to the 4K processing raster");
+			// 720p and SD PAR (non-square pixels kept: the raster fit is uniform on the delivered raster).
+			p = Route4k::Plan(1280, 720, 1280, 720, 2560, 1440, false, true, false, cfg);
+			Assert::IsTrue(p.geometry.dstW == 3840 && p.geometry.dstH == 2160);
+			p = Route4k::Plan(720, 576, 720, 576, 2560, 1600, false, true, false, cfg);
+			Assert::IsTrue(p.geometry.dstW == 2700 && p.geometry.dstH == 2160, L"SD PAR: k = min(3840/720, 2160/576) = 3.75");
+			p = Route4k::Plan(1440, 1080, 1440, 1080, 2560, 1440, false, true, false, cfg);
+			Assert::IsTrue(p.geometry.dstW == 2880 && p.geometry.dstH == 2160, L"1440x1080 anamorphic: k = 2");
+			// Re-based HD in a 4K signal on a 16:10 display: back to the delivered 4K raster (doc 115 A7), not 2560x1440.
+			Route4k::Config rb = cfg;
+			rb.mode = Route4k::Mode::RebasedOnly;
+			p = Route4k::Plan(1920, 1080, 3840, 2160, 2560, 1440, true, true, false, rb);
+			Assert::IsTrue(p.shouldRun && p.geometry.dstW == 3840 && p.geometry.dstH == 2160);
+			// A larger raster from the tier table is honoured (no hard-coded 4K in the planner).
+			Route4k::Config r8 = cfg;
+			Assert::IsTrue(Route4k::ParseTarget("7680x4320", r8.target, r8.rasterW, r8.rasterH));
+			p = Route4k::Plan(1920, 1080, 1920, 1080, 3840, 2160, false, true, false, r8);
+			Assert::IsTrue(p.geometry.dstW == 7680 && p.geometry.dstH == 4320);
+			// display_fit: the cheaper variant (the pre-fix behaviour).
+			Route4k::Config df = cfg;
+			Assert::IsTrue(Route4k::ParseTarget("display_fit", df.target, df.rasterW, df.rasterH));
+			p = Route4k::Plan(1920, 1080, 1920, 1080, 2560, 1440, false, true, false, df);
+			Assert::IsTrue(p.geometry.dstW == 2560 && p.geometry.dstH == 1440, L"display_fit stops at the display size");
+			// Bad values are refused (the caller keeps the default raster).
+			Route4k::Target t; int w = 0, h = 0;
+			for (const char* bad : { "", "4k", "3840", "x2160", "3840x", "-1x2160", "3840x2160x1" })
+				Assert::IsFalse(Route4k::ParseTarget(bad, t, w, h));
+			Assert::IsFalse(Route4k::WillDownstreamUpscale(Route4k::Plan(1920, 1080, 1920, 1080, 2560, 1440, false, true, false, cfg),
+				1920, 1080, 2560, 1440), L"no double upscale: the end placement does not upscale again after the route");
+		}
+
+		// H2: chroma is rebuilt on the coded grid BEFORE the 4K route (the comparison the old chain-order test omitted).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaRunsBeforeTheRoute)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaRunsBeforeTheRoute)
+		{
+			const PipelineSlots::Info& route = PipelineSlots::Get(PipelineSlots::Id::ScalingRoute4k);
+			const PipelineSlots::Info& chroma = PipelineSlots::Get(PipelineSlots::Id::ScalingChromaUpscale);
+			const PipelineSlots::Info& restore = PipelineSlots::Get(PipelineSlots::Id::RepairTextureRestore);
+			const PipelineSlots::Info& rebase = PipelineSlots::Get(PipelineSlots::Id::ScalingRebase);
+			Assert::IsTrue(rebase.order < restore.order && restore.order < chroma.order && chroma.order < route.order,
+				L"re-base -> coded-grid repairs -> coded-grid chroma -> 4K route (refs/123 B2 step 2)");
+			// The contract keeps it under any reorder: chroma needs the coded grid (delivered / encoded), the route gives Processing.
+			const PipelineSlots::Contract cc = PipelineSlots::ContractOf(PipelineSlots::Id::ScalingChromaUpscale);
+			const PipelineSlots::Contract rc = PipelineSlots::ContractOf(PipelineSlots::Id::ScalingRoute4k);
+			Assert::IsTrue((cc.needRes & PipelineSlots::Res::Processing) == 0 && rc.giveRes == PipelineSlots::Res::Processing,
+				L"chroma cannot follow the route: it needs the coded grid, the route gives the processing raster");
+			// The registry's entrance walk with every placeholder given a component: chroma comes before the route.
+			PipelineSlots::Registry registry;
+			for (PipelineSlots::Id id : { PipelineSlots::Id::RepairEncoding, PipelineSlots::Id::ScalingRefine,
+				PipelineSlots::Id::ScalingChromaUpscale })
+			{
+				registry.SetComponent(id, true);
+				registry.SetEnabled(id, true);
+			}
+			const std::vector<PipelineSlots::Id>& walk = registry.ActiveEntrance();
+			const auto at = [&](PipelineSlots::Id id) { return std::find(walk.begin(), walk.end(), id) - walk.begin(); };
+			Assert::IsTrue(at(PipelineSlots::Id::ScalingChromaUpscale) < at(PipelineSlots::Id::ScalingRoute4k));
+			Assert::IsTrue(at(PipelineSlots::Id::ScalingRoute4k) < at(PipelineSlots::Id::ScalingRefine));
+		}
+
+		// L3: at a non-integer chroma product (odd destination) cw = round(cIn x fx). Because the planes are sampled over their
+		// FULL span (W23-NEON-H4), output chroma texel i holds the source chroma at (i + 0.5) cIn / cw, i.e. source luma
+		// (i + 0.5) srcW / cw + shift; libplacebo places it at output luma (i + 0.5) dstW / cw + shift_out. With
+		// shift_out = ShiftAfterResample(shift, fx) = fx x shift the two are equal for every i: the siting is exact at any ratio
+		// (the audit's suspected error does not occur). This pins it, including odd destinations.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaSitingErrorBoundedAtOddRatio)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaSitingErrorBoundedAtOddRatio)
+		{
+			struct Case { int srcW, cIn, dstW; };
+			for (const Case& c : { Case{ 1920, 960, 3840 }, Case{ 1280, 640, 3839 }, Case{ 720, 360, 2701 }, Case{ 1440, 720, 2161 } })
+			{
+				const double fx = static_cast<double>(c.dstW) / c.srcW;
+				const int cw = (std::max)(1, static_cast<int>(std::lround(c.cIn * fx)));
+				for (double shift : { 0.0, -0.5, 0.25 })
+				{
+					const double shiftOut = ChromaSiting::ShiftAfterResample(static_cast<float>(shift), fx);
+					double worst = 0.0;
+					for (int i = 0; i < cw; i += (std::max)(1, cw / 97))
+					{
+						const double contentLumaOut = fx * ((i + 0.5) * static_cast<double>(c.srcW) / cw + shift);
+						const double placedLumaOut = (i + 0.5) * static_cast<double>(c.dstW) / cw + shiftOut;
+						worst = (std::max)(worst, std::fabs(contentLumaOut - placedLumaOut));
+					}
+					Assert::IsTrue(worst < 1e-3, L"L3: chroma siting exact at any ratio (float shift rounding only)");
+				}
 			}
 		}
 	};
