@@ -1,6 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 #include "CameraFitWorker.h"
+#include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 
 #include "AheadFlow.h"
 #include "CameraFitFieldPod.h"
