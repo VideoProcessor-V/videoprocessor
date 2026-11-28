@@ -1250,7 +1250,9 @@ namespace TdV2
 		return lo > 0.0 ? lo : 0.0;
 	}
 
-	// Dispatch blind c estimation per configured VarianceEstimator.
+	// Dispatch blind c estimation per configured VarianceEstimator. FableEnergy has no stacked c of its own (its c comes
+	// from EstimateFableEnergyC on the Fable path); a stacked decision outside that path reads it as A3
+	// (Config::StackedEstimator()).
 	inline double SelectBlindC(VarianceEstimator est, double cA1, double cA2)
 	{
 		switch (est)
@@ -1260,6 +1262,7 @@ namespace TdV2
 		case VarianceEstimator::A2_RoundingCells:
 			return (std::isfinite(cA2) && cA2 > 0.0) ? cA2 : 0.0;
 		case VarianceEstimator::A3_ConservativeMin:
+		case VarianceEstimator::FableEnergy:
 			return EstimateC_A3(cA1, cA2);
 		}
 		return 0.0;
@@ -1272,7 +1275,7 @@ namespace TdV2
 	//   - Strictly <= cA1 everywhere so blurrier-ref abstention (cA1 == 0) remains exact 0.0.
 	inline double SelectBlindCWithBiPred(VarianceEstimator est, double cA1, double cA2, double betaBiPred)
 	{
-		if (est != VarianceEstimator::A3_ConservativeMin)
+		if (est != VarianceEstimator::A3_ConservativeMin && est != VarianceEstimator::FableEnergy)
 			return SelectBlindC(est, cA1, cA2);
 		const double a1 = (std::isfinite(cA1) && cA1 > 0.0) ? cA1 : 0.0;
 		const double a2 = (std::isfinite(cA2) && cA2 > 0.0) ? cA2 : 0.0;

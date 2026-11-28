@@ -106,6 +106,11 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped age/bank advance
 		bool realTimeLmOnlyActive = false;       // Pass 4: RealTime L+M-only tier active (H-band untouched)
 		size_t fastObjectMaskedCells = 0;        // Pass 4: fast-object mask hard-zeroed cells
+		bool fableEnergyEstimatorActive = false; // TD-OPT-1: blind c came from the Fable band-energy estimator this frame
+		// TD-OPT-2 Step-0 harness diagnostics (filled only when FrameProcessInput::exportCellDiagnostics, else empty), with the
+		// CPU's names, layout and NaN convention: [band][ref slot][cell] final blind c handed to the solver, own-cell C_kk.
+		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagCellC;
+		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagOwnCkk;
 		bool succeeded = false;
 		std::string lastError;
 	};
@@ -243,6 +248,10 @@ namespace Gpu
 		bool isResync = false;
 		bool isPulldownRepeat = false;
 		Homography3x3 stepCameraHomography;
+
+		// TD-OPT-2 Step-0 harness only (mirrors FrameProcessInput::exportCellDiagnostics): read back the per-cell final blind c
+		// and own-cell C_kk into GpuFrameOutput::diagCellC / diagOwnCkk. Off = no extra pass, write, texture or readback.
+		bool exportCellDiagnostics = false;
 	};
 
 	struct GpuFrameOutput
@@ -305,9 +314,13 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped age/bank advance
 		bool realTimeLmOnlyActive = false;       // Pass 4: RealTime L+M-only tier active (H-band untouched)
 		size_t fastObjectMaskedCells = 0;        // Pass 4: fast-object mask hard-zeroed cells
+		bool fableEnergyEstimatorActive = false; // TD-OPT-1: blind c came from the Fable band-energy estimator this frame
 		bool succeeded = false;
 		std::string lastError;
 		std::vector<TdMapsView::Block> tdMaps;
+		// TD-OPT-2: filled only when GpuFrameInput::exportCellDiagnostics (else empty); CPU names, layout and NaN convention.
+		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagCellC;
+		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagOwnCkk;
 	};
 
 	// ---- Chroma GPU Delta Apply Input / Output (for direct parity verification against TD-S4) ----
@@ -3957,7 +3970,7 @@ namespace Gpu
 			const float uPoolRH = static_cast<float>(cfg_.PoolRadiusForBand(2));
 			const float uEnableEbShrink = cfg_.enableEmpiricalBayesShrinkage ? 1.0f : 0.0f;
 			const float uActivityTexFloor = static_cast<float>(2.0 * (gains.mid + gains.fine) * baseQuantVar);
-			const float uEstimator = static_cast<float>(static_cast<int>(cfg_.estimator));
+			const float uEstimator = static_cast<float>(static_cast<int>(cfg_.StackedEstimator())); // FableEnergy reads as A3 here
 			const float uRefMotionSlot0 = (K > 0) ? static_cast<float>(refSpecs[0].motionSlot) : 0.0f;
 			const float uRefMotionSlot1 = (K > 1) ? static_cast<float>(refSpecs[1].motionSlot) : 0.0f;
 			const float uRefMotionSlot2 = (K > 2) ? static_cast<float>(refSpecs[2].motionSlot) : 2.0f;

@@ -95,6 +95,10 @@ namespace TdV2
 		SolverMode solverMode = SolverMode::ActiveSetExact;
 		QualitySignalMode qualitySignalMode = QualitySignalMode::AlignedSharpnessA2e;
 		StatsPoolingMode statsPoolingMode = StatsPoolingMode::BandShrink;
+		// TD-OPT-1 (owner rulings 2026-11-28 s5): td_blind_estimator = current (default: the preset's Config::estimator, A3)
+		// | fable_anti | fable_full | fable_min (Config::estimator = VarianceEstimator::FableEnergy with that form).
+		bool fableEnergyEstimator = false;
+		FableForm fableForm = FableForm::Antisymmetric;
 		bool anchoredCarry = false;        // TD-U5 / D2: OFF by default until fault tests pass
 		bool smoothWarp = true;            // 6.1 / L-1
 		bool hardFbGate = true;            // 6.2 / M-3

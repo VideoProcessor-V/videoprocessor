@@ -68,6 +68,10 @@ namespace TdV2
 		ChromaLeanLumaReuse,
 		RealTimeLmOnlyActive,
 		FastObjectMaskActive,
+		FableEnergyEstimatorActive,     // TD-OPT-1: Fable band-energy estimator selected (status line names it)
+		FableChromaLumaWeights,         // TD-OPT-1: chroma reuses the luma weights under the Fable estimator
+		FableChromaLumaWeightsMissing,  // TD-OPT-1: Fable estimator selected but no luma weights supplied -> chroma held
+		FableChromaCoarseCurrent,       // TD-OPT-1: Fable estimator on an unidentified chroma grid -> coarse band keeps its estimator
 		Count
 	};
 
@@ -177,7 +181,15 @@ namespace TdV2
 			{ StandInKind::RealTimeLmOnlyActive, "td.opt4.realtime_lm_only",
 			  "L+M only mode active (H band bit-exact untouched, Layer-4 grain guard bypassed)", "Full L+M+H blend with Layer-4 guard" },
 			{ StandInKind::FastObjectMaskActive, "td.mask.fast_object",
-			  "upstream fast-object hard-0 veto mask active", "Motion-gate velocity classification" }
+			  "upstream fast-object hard-0 veto mask active", "Motion-gate velocity classification" },
+			{ StandInKind::FableEnergyEstimatorActive, "td.opt.fable_estimator",
+			  "blind estimator: Fable band-energy (1x1 own-cell; A1/A2e/EB/bi-pred bypassed)", "Current stacked estimator (td_blind_estimator = current)" },
+			{ StandInKind::FableChromaLumaWeights, "td.opt.fable_chroma_luma_weights",
+			  "chroma: luma weights (Fable band-energy estimator)", "Chroma under the current estimator" },
+			{ StandInKind::FableChromaLumaWeightsMissing, "td.opt.fable_chroma_held",
+			  "chroma held at received (Fable estimator needs the luma weights)", "Luma weights passed to the chroma engine" },
+			{ StandInKind::FableChromaCoarseCurrent, "td.opt.fable_chroma_coarse_current",
+			  "chroma coarse band (grid not identified): current estimator (luma weights apply on the coded grid only)", "Identified coded chroma grid (TD-CG / SID-F)" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))

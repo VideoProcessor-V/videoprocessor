@@ -112,12 +112,23 @@ namespace TdV2
 		Carry = 3
 	};
 
-	// Blind error-covariance estimator for c_j (refs/111 s3.2-3.4).
+	// Blind error-covariance estimator for c_j (refs/111 s3.2-3.4): the ONE selector of the blind c estimator.
+	//   - A1 / A2 / A3: the stacked estimators (A3 = min(A1, A2), default), with the A2e frame prior, EB shrinkage,
+	//     bi-prediction relaxation, energy-deficit lifts and band-dependent pooling.
+	//   - FableEnergy (TD-OPT-1, owner rulings 2026-11-28 s5; Fable 5.2 direction consult s4 Q1d; default OFF until the
+	//     Step-0 harness bake-off decides): one own-cell (1x1) band-energy estimator per cell, band and active reference on
+	//     the same aligned own-cell pixels as ownCkk (E_x = <x,x>, E_y = <y,y>, M = <x,y>; cell-centred on the coarse band
+	//     L), grain term subtracted from both energies, derived 2-sigma margin, then 0 <= c <= C_kk; form = Config::fableForm.
+	//     Bypasses A1, A2/A2e, EB, bi-pred relaxation and the energy-deficit lifts; keeps exact-copy (c = 0), the
+	//     motion/focus gates, the kappa bound, the Huber taper, the convex active-set solver and the grain split. It has no
+	//     stacked c: every stacked-estimator decision outside the Fable path (chroma's coarse band, the A2 checks, the GPU
+	//     u_estimator) sees A3 (Config::StackedEstimator()). Chroma reuses the luma weights in this mode.
 	enum class VarianceEstimator : uint8_t
 	{
 		A1_ThreeCorneredHat = 0,  // Grain-corrected instrumental variable E[d_p d_n] - kappa_g * N_g
 		A2_RoundingCells = 1,     // Codec rounding prior from dead-zone step variance V_0, V_1
-		A3_ConservativeMin = 2    // min(A1, A2) — primary default
+		A3_ConservativeMin = 2,   // min(A1, A2) — primary default
+		FableEnergy = 3           // Fable's own-cell band-energy c (TD-OPT-1), form = Config::fableForm
 	};
 
 	inline const char* EstimatorToken(VarianceEstimator e)
@@ -127,8 +138,31 @@ namespace TdV2
 		case VarianceEstimator::A1_ThreeCorneredHat: return "A1";
 		case VarianceEstimator::A2_RoundingCells: return "A2";
 		case VarianceEstimator::A3_ConservativeMin: return "A3";
+		case VarianceEstimator::FableEnergy: return "Fable";
 		}
 		return "?";
+	}
+
+	// Form of the FableEnergy estimator (x = current band, y = aligned reference band, g = grain term):
+	//   - Antisymmetric (default): c = (E_y - g) - (E_x - g)          (= EstimateEnergyDeficitC: who has more)
+	//   - Full:                    c = (E_y - g) - M                    (= <y, y - x>, the LS-model c)
+	//   - MinGuarded:              c = (E_y - g) - max(E_x - g, M)      (never averages equals, never above the LS-model c)
+	enum class FableForm : uint8_t
+	{
+		Antisymmetric = 0,
+		Full = 1,
+		MinGuarded = 2
+	};
+
+	inline const char* FableFormToken(FableForm f)
+	{
+		switch (f)
+		{
+		case FableForm::Antisymmetric: return "antisymmetric";
+		case FableForm::Full: return "full";
+		case FableForm::MinGuarded: return "min-guarded";
+		}
+		return "unknown";
 	}
 
 	// Constrained convex blend solver mode (TD-U2 / H-2):
@@ -224,6 +258,8 @@ namespace TdV2
 		Mode mode = Mode::Off;
 		ResidualMode residualMode = ResidualMode::Cell;
 		VarianceEstimator estimator = VarianceEstimator::A3_ConservativeMin;
+		// TD-OPT-1: form of the FableEnergy estimator (read only when estimator == VarianceEstimator::FableEnergy).
+		FableForm fableForm = FableForm::Antisymmetric;
 		SolverMode solverMode = SolverMode::ActiveSetExact;
 		QualitySignalMode qualitySignalMode = QualitySignalMode::AlignedSharpnessA2e;
 		bool enableA2eEmpiricalPrior = true;
@@ -289,6 +325,16 @@ namespace TdV2
 			if (band == 1)
 				return 1; // 3x3 cells for mid band M (~367 effective independent samples)
 			return baseR; // 3x3 (Reference) or 1x1 (RealTime SC-01) for fine band H
+		}
+
+		// TD-OPT-1: true when the luma blind c comes from the FableEnergy estimator.
+		bool UsesFableEnergyEstimator() const { return estimator == VarianceEstimator::FableEnergy; }
+
+		// The stacked estimator (A1 / A2 / A3) behind every stacked-estimator decision outside the Fable path: the FableEnergy
+		// estimator has no stacked c, so it reads as A3 there (chroma's coarse band, the A2 checks, the GPU u_estimator).
+		VarianceEstimator StackedEstimator() const
+		{
+			return UsesFableEnergyEstimator() ? VarianceEstimator::A3_ConservativeMin : estimator;
 		}
 
 		// Per-pixel 3-sigma per-corner Huber outlier taper psi(r) = min(1, 9/r) during spatial weight recomposition.
