@@ -50,6 +50,8 @@
 #include <thread>
 #include <vector>
 
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
 namespace
 {
 	std::string FoEnv(const char* name)
