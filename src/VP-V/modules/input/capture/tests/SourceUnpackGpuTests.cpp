@@ -685,9 +685,9 @@ namespace VideoProcessorTest
 			payload->rawEncoding = VideoFrameEncoding::R210;
 			payload->rawRowBytes = rowBytes;
 			payload->earlyHeight = hgt;
-			payload->dvTunnel = true;
-			payload->dvHighAligned = false;   // alignment 2
-			payload->fullRangeYuv = true;     // full-range DV tunnel input -> DV_FULL_BODY outputs studio-limited R16
+			payload->dvTunnelRaw = true;
+			payload->dvTunnelHighAligned = false;   // alignment 2
+			payload->rawFullRange = true;           // full-range DV tunnel input -> DV_FULL_BODY outputs studio-limited R16
 			VpSkeleton::AheadFrame af;
 			af.seq = 12u;
 			af.width = w;
