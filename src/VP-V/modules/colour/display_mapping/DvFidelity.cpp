@@ -182,6 +182,8 @@ namespace DvFidelity
 	// 16|18|21 => 48, 42 => 108, 24|25 => 300, 27|28 => 600, 48|49 => 1000, 37|38 => 2000 nits; 1 is the 100-nit default
 	// target (dovi_tool's Default trim). dovi_tool maps every other id to 100 nits; VP leaves them unresolved (counted and
 	// shown), as before. Id 20 is NOT a preset: the public fixture unordered_l8_blocks.bin defines it through L10 (~400 nits).
+	// Review L-5: dovi_tool disagrees with itself on 24 / 25: level8.rs trim_target_nits maps them to 300 nits, but level10.rs
+	// PRESET_TARGET_DISPLAYS (1, 16, 18, 21, 27, 28, 37, 38, 42, 48, 49) omits them; VP follows level8.rs (the luminance source).
 	// Used only with dv_l8_targets on (else index 1 alone, the base's table). 12-bit PQ codes from ST 2084.
 	int PredefinedTargetMaxPq(uint8_t index)
 	{

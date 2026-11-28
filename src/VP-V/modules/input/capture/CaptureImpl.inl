@@ -26,7 +26,7 @@ void LibplaceboVideoRenderer::Impl::CaptureApplySettings()
 	earlyAuto.store(activeSettings.captureUpload == "auto", std::memory_order_release);   // live too (audit 2026-10-16)
 	earlyEfficiency.store(activeSettings.efficiencyFixes, std::memory_order_release);   // modularity 2026-10-25
 	dvUnpack.Tunnel().ApplySettings(activeSettings.dvTunnelFixes, formatterMutex);   // OQ1(a): VP-V DV reader fixes switch
-	dvUnpack.Tunnel().ApplyFidelity(!activeSettings.pipelineOriginalPathway && activeSettings.dvFidelity.Any());   // R2-FIX-DVFID L2
+	dvUnpack.Tunnel().ApplyFidelity(!activeSettings.pipelineOriginalPathway && activeSettings.dvDisplayMapping != "original" && activeSettings.dvFidelity.Any());   // R2-FIX-DVFID L2 / review L-1
 }
 
 // Item d (P10-2): the capture unpackers, the RGB luma and the early-upload pool at the renderer's GPU release.
