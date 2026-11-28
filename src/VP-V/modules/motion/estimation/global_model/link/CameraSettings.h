@@ -82,7 +82,7 @@ namespace Vpv
 		// (that list is the card's).
 		static const char* const kCameraLinkKeys[] = { "camera_ahead_fit" };
 		constexpr size_t kCameraLinkKeyCount = sizeof(kCameraLinkKeys) / sizeof(kCameraLinkKeys[0]);
-		// Keys that switch fitter refinements (CameraModel::Config). Parsed and validated like the others, not on the card yet, every
+		// Keys that switch fitter refinements (CameraModel::Config). Parsed and validated like the others, on the camera diagnostics card (round 3), every
 		// one default OFF (the camera's acceptance decides; owner rule: camera off while C4 fails).
 		static const char* const kCameraFitKeys[] = { "camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera" };
 		constexpr size_t kCameraFitKeyCount = sizeof(kCameraFitKeys) / sizeof(kCameraFitKeys[0]);
