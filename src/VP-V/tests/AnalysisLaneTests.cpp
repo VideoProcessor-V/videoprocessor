@@ -3246,7 +3246,7 @@ namespace AnalysisLaneTestsNs
 			// Prime frame 0 cleanly so frame 1 has its lag-1 P1 ancestor for P2.
 			for (int i = 0; i < 400; ++i) {
 				const bool c = r.lane.StepWorker(Backend::Cpu, 1000);
-				const bool o = r.lane.StepWorker(Backend::OpticalFlow, 1000);
+				const bool o = r.lane.StepWorker(Backend::Ofa, 1000);
 				if (!c && !o) break;
 			}
 			const std::vector<ProductFrameResult> res0 = r.Begin(0);
@@ -3256,7 +3256,7 @@ namespace AnalysisLaneTestsNs
 			// Ahead-publish frame 1 (both P4 and P2) and frame 2 (P4) BEFORE advancing the Indicator.
 			for (int i = 0; i < 400; ++i) {
 				const bool c = r.lane.StepWorker(Backend::Cpu, 1000);
-				const bool o = r.lane.StepWorker(Backend::OpticalFlow, 1000);
+				const bool o = r.lane.StepWorker(Backend::Ofa, 1000);
 				if (!c && !o) break;
 			}
 			const std::shared_ptr<LaneState> st = r.lane.State();

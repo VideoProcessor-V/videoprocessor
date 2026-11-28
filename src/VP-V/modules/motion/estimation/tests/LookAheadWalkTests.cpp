@@ -150,6 +150,37 @@ namespace LookAheadWalkTest
 		{
 			template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
 		};
+
+		// Host carrying P1 deferral counters + per-sequence wait cap state (PROD-H-02).
+		struct P1WalkImpl
+		{
+			FallbackStatus::Registry fallbacks;
+			void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
+			FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+			FakeValidity motionValidity;
+			std::atomic<size_t> queuedFutureFrames{ 2 };
+			struct { bool vectorDemand = false, timingContinuityFixes = false, motionHistoryFixes = false; } activeSettings;
+			std::atomic<int> queueAheadCapacity{ 4 };
+			VectorDemand::Decision vectorDemand;
+			struct
+			{
+				std::atomic<int> motionAheadConfigured{ 2 }, motionAheadDepth{ 2 };
+				bool motionAheadEngaged = true;
+				unsigned long long motionAheadEngagedGeneration = 1;
+				std::shared_ptr<FakeProducer> motionProducer;
+				bool motionAheadPrevKnown = false;
+				unsigned long long motionAheadPrevGeneration = 0;
+				DejudderPolicy::MotionAheadFrame motionAheadPrev;
+				std::atomic<unsigned long long> motionAheadP1Deferred{ 0 };
+				std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
+				std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
+				uint64_t motionAheadP1WaitSeq = 0;
+				unsigned long long motionAheadP1WaitPasses = 0;
+				bool motionAheadP1BypassShown = false;
+			} vectorEngine;
+			template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
+		};
 	}
 
 	// P5a-rest item h: the look-ahead copy (render loop, queue lock), moved verbatim into CollectQueueAhead. The rule:
@@ -541,7 +572,8 @@ namespace LookAheadWalkTest
 			impl.motionAheadDepth.store(2);
 			impl.queuedFutureFrames.store(2);
 			std::shared_ptr<FakeFeed> feed = std::make_shared<FakeFeed>();
-			VpSkeleton::SourceRingFeeds::Registration reg(&impl, feed);
+			Assert::IsTrue(VpSkeleton::SourceRingFeeds::Register(&impl, feed));
+			struct FeedGuard { const void* h; ~FeedGuard() { VpSkeleton::SourceRingFeeds::Unregister(h); } } feedGuard{ &impl };
 
 			// Case 1: queue[0] is a cadenceRepeat -> collect at most depth (2) future frames, NOT depth + 1 (3).
 			std::vector<FakeQueued> repeatQueue;
@@ -580,36 +612,6 @@ namespace LookAheadWalkTest
 		// with visible FallbackCatalog::MotionAheadP1Deferral engagement & clean release.
 		TEST_METHOD(P1DeferralGateHandlesLiveNonLanedTerminalAndBoundedCap)
 		{
-			struct P1WalkImpl
-			{
-				FallbackStatus::Registry fallbacks;
-				void SyncFallback(const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(fallbacks, d); }
-				FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
-				FakeValidity motionValidity;
-				std::atomic<size_t> queuedFutureFrames{ 2 };
-				struct { bool vectorDemand = false, timingContinuityFixes = false, motionHistoryFixes = false; } activeSettings;
-				std::atomic<int> queueAheadCapacity{ 4 };
-				VectorDemand::Decision vectorDemand;
-				struct
-				{
-					std::atomic<int> motionAheadConfigured{ 2 }, motionAheadDepth{ 2 };
-					bool motionAheadEngaged = true;
-					unsigned long long motionAheadEngagedGeneration = 1;
-					std::shared_ptr<FakeProducer> motionProducer;
-					bool motionAheadPrevKnown = false;
-					unsigned long long motionAheadPrevGeneration = 0;
-					DejudderPolicy::MotionAheadFrame motionAheadPrev;
-					std::atomic<unsigned long long> motionAheadP1Deferred{ 0 };
-					std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
-					std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
-					std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
-					uint64_t motionAheadP1WaitSeq = 0;
-					unsigned long long motionAheadP1WaitPasses = 0;
-					bool motionAheadP1BypassShown = false;
-				} vectorEngine;
-				template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
-			};
-
 			struct LeaseDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
 			{
 				const void* host = nullptr;
@@ -669,7 +671,7 @@ namespace LookAheadWalkTest
 			};
 
 			// 1. ReadInfo::Live must NOT defer, and ReadPublishedBytes must copy live bytes cleanly.
-			const VpSkeleton::SealResult sr10 = set->Seal(10, VpIndicator::Stamp{}, 0, [](const VpSkeleton::Header&) { return VpSkeleton::SealReason::Accepted; });
+			const VpSkeleton::SealResult sr10 = set->Seal(10, [](const VpSkeleton::Header&) { return VpSkeleton::SealReason::Accepted; });
 			Assert::IsTrue(sr10.outcome == VpSkeleton::SealOutcome::NeedsLive);
 			const int liveIdx = set->BeginLive(10);
 			Assert::IsTrue(liveIdx >= 0);
@@ -713,20 +715,21 @@ namespace LookAheadWalkTest
 
 			// 4. Subsequent frame seq 13 with Published P1 submits immediately and releases the fallback.
 			VpSkeleton::LaneTicket t13;
-			Assert::IsTrue(set->Claim(13, VpAncestry::Provenance::LaneAhead, ~uint64_t(0), &t13) == VpSkeleton::ClaimResult::Claimed);
+			Assert::IsTrue(set->Claim(13, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t13) == VpSkeleton::ClaimResult::Claimed);
 			Assert::IsTrue(set->StartWriting(t13));
 			VpSkeleton::Header hdr13;
 			hdr13.seq = 13;
-			Assert::IsTrue(set->Publish(t13, hdr13, 0, 0) == VpSkeleton::PublishResult::Published);
+			set->LaneHeader(t13) = hdr13;
+			Assert::IsTrue(set->Publish(t13, 0, ~uint64_t(0)) == VpSkeleton::PublishResult::Published);
 			runOne(13);
 			Assert::AreEqual(4ull, impl.vectorEngine.motionProducer->submitted.load());
 			Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"), L"clean P1-ready submit must release fallback");
 
 			// 5. Terminally absent Abandoned slot (seq 14) must bypass immediately without extra deferral passes.
 			VpSkeleton::LaneTicket t14;
-			Assert::IsTrue(set->Claim(14, VpAncestry::Provenance::LaneAhead, ~uint64_t(0), &t14) == VpSkeleton::ClaimResult::Claimed);
+			Assert::IsTrue(set->Claim(14, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t14) == VpSkeleton::ClaimResult::Claimed);
 			Assert::IsTrue(set->StartWriting(t14));
-			Assert::IsTrue(set->Abandon(t14, 0, 0));
+			Assert::IsTrue(set->Abandon(t14, 0, ~uint64_t(0)));
 			const unsigned long long defBefore14 = impl.vectorEngine.motionAheadP1Deferred.load();
 			runOne(14);
 			Assert::AreEqual(5ull, impl.vectorEngine.motionProducer->submitted.load(), L"Abandoned P1 slot must submit immediately");
