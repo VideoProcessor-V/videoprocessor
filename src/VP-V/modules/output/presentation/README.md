@@ -235,7 +235,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 ## Tests
 
 - Placeholder (byte-identity on/off, zero cost): n/a.
-- Isolation (fixed inputs, expected outputs, cost): RenderAheadPolicy tests; AlphaPresentationTelemetry tests; `PresenterExtensionTests` (src/VP-V/modules/output/presentation/tests/, the seam handlers).
+- Isolation (fixed inputs, expected outputs, cost): RenderAheadPolicy tests; AlphaPresentationTelemetry tests.
 - Contract (formats, geometry, fallback entry): render-ahead at 24p fits 200 ms.
 - Chain (total delay at the 4/3/2-frame budgets): delay gate.
 - Combinations: pairwise / high-risk / random lines in `tests/vpv/` that set this slot's unit (`tools/run_combinations.ps1`); matrix: `docs/design/slot-test-matrix.md`.

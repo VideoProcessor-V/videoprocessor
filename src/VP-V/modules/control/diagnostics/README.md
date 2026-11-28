@@ -280,7 +280,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 ## Settings
 
-- Keys: `state_report`, `raw_capture`, `auto_report`, `report_thumbnail`.
+- Keys: `state_report`, `raw_capture`, `auto_report`, `report_thumbnail`, `intent_display`.
 - Tiers: n/a.
 - Fallback entry ("Fallbacks engaged"): none (control slot).
 

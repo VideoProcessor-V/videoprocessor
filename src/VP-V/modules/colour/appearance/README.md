@@ -98,13 +98,12 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 ## Settings
 
-- Keys: none yet.
-- Keys: `appearance`, `appearance_strength`, `appearance_room`, `appearance_screen_white_nits`, `appearance_screen_white_measured`, `appearance_honour_l11` (CAM-4). While `appearance` runs, `ambient_adapt` is forced off and listed under Fallbacks engaged (one owner of the room-light correction).
+- Keys: `appearance`, `appearance_honour_l11`, `appearance_room`, `appearance_screen_white_measured`, `appearance_screen_white_nits`, `appearance_strength`.
 - Tiers: every tier when on (cost ~0).
 - VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
-- Listed under the tier: `ambient_adapt`.
+- Listed under the tier: `ambient_adapt`, `appearance`, `appearance_room`, `appearance_screen_white_measured`, `appearance_honour_l11`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
-- Fallback entry ("Fallbacks engaged"): `Appearance: off (shader failed)`.
+- Fallback entry ("Fallbacks engaged"): `Colour appearance (shader missing: shaders\vp_cam16_appearance.glsl did not load)`.
 
 ## Tests
 

@@ -14,8 +14,11 @@ Reserved by lane DVDM P1 (2026-11-14) from the VP-V DV display-mapping proposal 
 
 ## Settings
 
-- Keys: `dv_trims` (documented under colour.sdr_tone_shape), `dv_display_mapping` (under colour.dm_curve).
-- Tiers: none.
+- Keys: `dv_display_mapping`, `dv_trims`.
+- Tiers: all tiers (CPU-side selection; one hook).
+- VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
+- Listed under the tier: `dv_trims`.
+- Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
 - Fallback entry ("Fallbacks engaged"): `DV display mapping (trims): off (<reason>)`.
 
 ## Tests

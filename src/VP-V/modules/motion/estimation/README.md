@@ -375,7 +375,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 - Planned keys (not yet implemented): `motion_ahead_ms`.
 - Tiers: Classic off .. Upper full (NVOF + matcher).
 - VP-V page, Motion tab: tiers Classic / Low / Mid / Upper; tier keys `dejudder_est_qpel`, `dejudder_est_split`, `motion_ahead_frames`, `optical_flow`.
-- Listed under the tier: `dejudder_estimate_ahead`, `vector_demand`.
+- Listed under the tier: `dejudder_estimate_ahead`, `vector_demand`, `optical_flow_on_demand`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#3-motion](../../../../../docs/settings/VP-settings-reference.md#3-motion).
 - Fallback entry ("Fallbacks engaged"): `motion: matcher only (optical flow failed: <error>) / no optical-flow look-ahead (producer stopped: <error>)`.
 

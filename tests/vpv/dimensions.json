@@ -195,12 +195,20 @@
    "source": "toggle:motion"
   },
   {
+   "name": "optical_flow_on_demand",
+   "values": [
+    "auto",
+    "on",
+    "off"
+   ],
+   "source": "toggle:motion"
+  },
+  {
    "name": "repair.tier",
    "values": [
     "Classic",
     "Low",
-    "Mid",
-    "Upper"
+    "Mid"
    ],
    "source": "tiers"
   },
@@ -235,6 +243,14 @@
     "auto",
     "off",
     "on"
+   ],
+   "source": "toggle:repair"
+  },
+  {
+   "name": "cut_soft_reset",
+   "values": [
+    "on",
+    "off"
    ],
    "source": "toggle:repair"
   },
@@ -304,7 +320,7 @@
    "source": "toggle:scaling"
   },
   {
-   "name": "cnn_residual_stabilise",
+   "name": "sharp_residual_stabilise",
    "values": [
     "on",
     "off"
@@ -318,6 +334,55 @@
     "off"
    ],
    "source": "toggle:scaling"
+  },
+  {
+   "name": "upscale_route",
+   "values": [
+    "off",
+    "rebased_only",
+    "always_4k"
+   ],
+   "source": "toggle:scaling"
+  },
+  {
+   "name": "upscale_sharp",
+   "values": [
+    "lanczos3",
+    "ewa_lanczossharp",
+    "catmull_rom",
+    "lanczos2",
+    "lanczos4",
+    "bicubic"
+   ],
+   "source": "toggle:scaling"
+  },
+  {
+   "name": "upscale_safe",
+   "values": [
+    "hermite",
+    "lanczos3",
+    "catmull_rom",
+    "ewa_lanczossharp",
+    "bicubic",
+    "bilinear"
+   ],
+   "source": "toggle:scaling"
+  },
+  {
+   "name": "source_resolution_frame_bound",
+   "values": [
+    "on",
+    "off"
+   ],
+   "source": "toggle:scaling"
+  },
+  {
+   "name": "dv_display_mapping",
+   "values": [
+    "vp",
+    "original"
+   ],
+   "source": "toggle:colour"
   },
   {
    "name": "dv_trims",
@@ -354,6 +419,40 @@
   },
   {
    "name": "ambient_adapt",
+   "values": [
+    "on",
+    "off"
+   ],
+   "source": "toggle:colour"
+  },
+  {
+   "name": "appearance",
+   "values": [
+    "on",
+    "off"
+   ],
+   "source": "toggle:colour"
+  },
+  {
+   "name": "appearance_room",
+   "values": [
+    "cinema",
+    "living_low",
+    "living_lit",
+    "auto"
+   ],
+   "source": "toggle:colour"
+  },
+  {
+   "name": "appearance_screen_white_measured",
+   "values": [
+    "on",
+    "off"
+   ],
+   "source": "toggle:colour"
+  },
+  {
+   "name": "appearance_honour_l11",
    "values": [
     "on",
     "off"
