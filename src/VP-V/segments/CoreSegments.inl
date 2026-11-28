@@ -290,7 +290,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         led.renderAheadActive = h.RenderAheadActive() && h.renderAheadSchedule.Active();
         led.renderAheadNextVsyncSeconds = led.renderAheadActive ? h.renderAheadSchedule.NextVsync() : 0.0;
         led.sourceSequence = sourceSequence;
-        led.trustedPicture = &hdrTrustedPicture;   // R2-FIX-DVFID M1: L5 (dv_l5_bounds) seeds the APL rectangle until trusted bounds settle
+        led.trustedPicture = &hdrTrustedPicture;   // R2-FIX-DVFID M1: L5 (dv_l5_bounds) seeds the LED measurement rectangle until trusted bounds settle
         led.dvMetadata = DvHostFidelity::EffectiveDvMetadataForStage(h.pipelineSlots.OriginalPathway() || !dvSwitches.l5Bounds, dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr);
         led.subtitle = &h.subtitleBoxResult;
         led.sourceWidth = width;
