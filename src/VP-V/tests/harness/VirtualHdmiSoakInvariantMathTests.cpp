@@ -571,17 +571,27 @@ namespace VideoProcessorTest
 				Assert::IsTrue(validateText(baseBlankSec.Build("gpu", true), err),
 					(std::wstring(L"Base blanking config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
 
-				const std::string ledCutExtra = LoopbackBarcoProjectorSection(84, 0, 250) +
+				const std::string ledCutExtra = LoopbackBarcoProjectorSection(84, 0, 200) +
+					"dmd_clip_cntr: 74\n"
 					"[led_drive.default]\nenabled: true\nmode: compensate\nsoftware_first: false\n"
-					"cntr_assist: true\ncntr_assist_max: 74\ngamma_boost: 2.4\nled_floor: 100\nhighlight_percentile: 90.0\n"
+					"cntr_assist: true\ncntr_assist_max: 74\ncntr_pair_predict: false\nshaped_recovery: false\n"
+					"gamma_boost: 2.4\nled_floor: 100\nhighlight_percentile: 90.0\n"
 					"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n"
 					"[vpv.camera]\ncamera_model: on\n";
 				SoakProfileSections ledCutSec = MakeProbeSec(
 					"sdr_tone_shape: knee\nsdr_knee_start: 0.99\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n",
-					"", "", "output_gamma: 2.4\n", "", "target_latency_ms: 120\nlow_latency_path: off\n",
+					"", "", "output_gamma: 2.4\n", "", "target_latency_ms: 270\nlow_latency_path: off\n",
 					"", "", ledCutExtra.c_str());
 				Assert::IsTrue(validateText(ledCutSec.Build("gpu", true), err),
 					(std::wstring(L"LED/SDR/Queue config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
+
+				SoakProfileSections btbNoSkelSec = MakeProbeSec(
+					"preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+					"sdr_tone_shape: knee\nsdr_knee_start: 0.50\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n",
+					"", "", "output_gamma: 2.4\n", "", "",
+					"frame_analysis_store: off\n", "analysis_lane: off\n");
+				Assert::IsTrue(validateText(btbNoSkelSec.Build("gpu", false), err),
+					(std::wstring(L"BTB no-skeleton config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
 			}
 
 			// 4. Negative controls (DELTA-BLOCKER-1 & DELTA-HIGH-4): prove every prior schema violation fails!

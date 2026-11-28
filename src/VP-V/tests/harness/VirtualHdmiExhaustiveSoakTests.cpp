@@ -1164,8 +1164,11 @@ namespace VideoProcessorTest
 						WideOf("Phase8b-LedGainGt1: expected active LED gain > 1.25, got " + legHi.ledStatus).c_str());
 					Assert::IsTrue(barco.LpwCommandCount() > 0, L"Phase8b-LedGainGt1: loopback Barco received 0 LPW1 commands");
 
-					// G < 1.0 leg: prime dark (LED=150, CNTR=74 with software_first=false), then switch to bright-surround
-					// tile grid with led_latency_ms=0 & cntr_latency_ms=250 so LED jumps to 255 while CNTR holds 74 -> G < 1.0!
+					// SEAL2-BLOCKER-2 (G < 1.0 leg): prime dark for 24 frames @ 25 ms (600 ms >> cntr_latency_ms=200)
+					// with cntr_assist=true, software_first=false, dmd_clip_cntr=74, cntr_pair_predict=false,
+					// shaped_recovery=false so LED dims to 150 (ledGain=1.70) AND CNTR=64 lands (cntrLight=1.722).
+					// At f=24, cut to brightSurroundTile with led_latency_ms=0 & cntr_latency_ms=200 (1-frame queue):
+					// LED jumps immediately to 255 (ledGain=1.0) while CNTR holds 64 for 200 ms -> gain = 1.0/1.722 = 0.581 < 1.0!
 					barco.ClearRecordedCommands();
 					const std::vector<BYTE> darkPrime = BuildUniformLumaFrameP010(1920, 1080, 96);
 					std::vector<BYTE> brightSurroundTile = tileP010;
@@ -1178,9 +1181,11 @@ namespace VideoProcessorTest
 								SetP010Y(brightSurroundTile, 1920, x, y, 850);
 						}
 					}
-					const std::string ledLoExtra = LoopbackBarcoProjectorSection(0, 0, 250) +
+					const std::string ledLoExtra = LoopbackBarcoProjectorSection(0, 0, 200) +
+						"dmd_clip_cntr: 74\n"
 						"[led_drive.default]\nenabled: true\nmode: compensate\nsoftware_first: false\n"
-						"cntr_assist: true\ncntr_assist_max: 74\nled_floor: 150\nhighlight_percentile: 90.0\n"
+						"cntr_assist: true\ncntr_assist_max: 74\ncntr_pair_predict: false\nshaped_recovery: false\n"
+						"led_floor: 150\nhighlight_percentile: 90.0\n"
 						"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
 					SoakLegOptions optLo;
 					optLo.name = "Phase8b-LedGainLt1";
@@ -1190,15 +1195,18 @@ namespace VideoProcessorTest
 					optLo.width = 1920; optLo.height = 1080;
 					optLo.windowWidth = 1920; optLo.windowHeight = 1080;
 					optLo.encoding = VideoFrameEncoding::P010;
-					optLo.framePeriodMs = 18;
-					optLo.totalFrames = 18; optLo.warmupFrames = 6;
-					optLo.captureAtFrames = { 15 };
+					optLo.framePeriodMs = 25;
+					optLo.queueStartupPolicy = 1u;
+					optLo.queueSteadyPolicy = 1u;
+					optLo.queueDelayBudgetMs = 0;
+					optLo.totalFrames = 32; optLo.warmupFrames = 6;
+					optLo.captureAtFrames = { 25, 26, 27, 28 };
 					double minObservedGainLt1 = 10.0;
 					bool sawActiveGainLt1 = false;
 					optLo.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
-						const std::vector<BYTE>& src = (f < 14) ? darkPrime : brightSurroundTile;
+						const std::vector<BYTE>& src = (f < 24) ? darkPrime : brightSurroundTile;
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
-						if (f >= 14)
+						if (f >= 24)
 						{
 							CString ls;
 							double g = 1.0;
@@ -1214,7 +1222,7 @@ namespace VideoProcessorTest
 						return FrameAction{};
 					};
 					const SoakLegResult legLo = RunSoakLeg(optLo, {}, env.nvMon, env.cfgPath);
-					AssertLegHealthy(optLo.name, legLo, 1u);
+					AssertLegHealthy(optLo.name, legLo, 4u);
 					double endGain = 1.0;
 					bool endOn = false;
 					if (ParseLedDrivePictureGain(legLo.ledStatus, endGain, endOn) && endOn)
@@ -1227,7 +1235,27 @@ namespace VideoProcessorTest
 						WideOf("Phase8b-LedGainLt1: expected active LED gain < 0.995, min=" +
 							std::to_string(minObservedGainLt1) + " status=" + legLo.ledStatus).c_str());
 					Assert::IsTrue(barco.CntrCommandCount() > 0, L"Phase8b-LedGainLt1: loopback Barco received 0 CNTR commands");
-					Assert::IsTrue(VerifyCaptureJson(legLo.captureJsons[0], 1920, 1080, &imgLedLo).valid);
+
+					// Match exact dequeued post-step brightSurroundTile frame via sourceFrameCounter >= firstMainLoopSeq + 24!
+					bool matchedPostStepTile = false;
+					for (size_t ci = 0; ci < legLo.captureJsons.size(); ++ci)
+					{
+						CapturedImage10 candImg;
+						const CaptureVerification cvLo = VerifyCaptureJson(legLo.captureJsons[ci], 1920, 1080, &candImg);
+						Assert::IsTrue(cvLo.valid, L"Phase8b-LedGainLt1: invalid capture in dequeue window");
+						if (cvLo.sourceFrameCounter >= legLo.firstMainLoopSeq + 24u)
+						{
+							imgLedLo = std::move(candImg);
+							matchedPostStepTile = true;
+							break;
+						}
+					}
+					Assert::IsTrue(matchedPostStepTile,
+						L"Phase8b-LedGainLt1 (SEAL2-BLOCKER-2): no captured frame matched post-step brightSurroundTile sourceFrameCounter >= firstMainLoopSeq + 24");
+					const double surroundMeanY = MeasureMeanLuma10(imgLedLo, { 600, 400, 1400, 800 }, false);
+					Assert::IsTrue(surroundMeanY > 250.0,
+						WideOf("Phase8b-LedGainLt1: matched post-step frame still showed dark surround (meanY=" +
+							std::to_string(surroundMeanY) + ")").c_str());
 					const TileGridSamples sLo = SampleTileGrid256x256(imgLedLo, 64, 64, false);
 					const C0ContinuityResult c0Lo = CheckC0TileGridSecantContinuity(sLo.meanY, 64, 1021);
 					Assert::IsTrue(c0Lo.passed,
@@ -1294,10 +1322,11 @@ namespace VideoProcessorTest
 							" jump=" + std::to_string(c0Dv.worstJump) + " > " + std::to_string(c0Dv.worstSecantLimit)).c_str());
 				}
 
-				// DELTA-HIGH-3: True GPU exercise of SDR tone shape.glsl:162 max(0.0, ...) clamp guard!
+				// DELTA-HIGH-3 & SEAL2-BLOCKER-3: True GPU exercise of SDR tone shape.glsl:162 max(0.0, ...) clamp guard!
 				// Isolated 1x1 magenta (1.0, 0.0, 1.0) pixels surrounded by WTW white (1.0956) in 4:4:4 R12L
 				// at knee_start=0.50, strength=1.0, recovery=2.0, output_gamma=2.4 drive the exact unclamped
-				// shader numerator negative (-0.02685 < 0); only max(0.0, ...) prevents BTB/NaN inversion!
+				// shader numerator negative (-0.02685 < 0). Disable P10g skeleton binding (includeDefaultSkeleton=false,
+				// frame_analysis_store=off, analysis_lane=off) so eff_grain_gate == 1.0 and max(0.0, ...) genuinely runs!
 				{
 					const double surroundLin = std::pow(1.095605, 2.4);
 					const double unclampedNum = AnalyticalUnclampedSdrRecoveryNumerator(
@@ -1310,10 +1339,12 @@ namespace VideoProcessorTest
 					SoakLegOptions optBtb;
 					optBtb.name = "Phase8b-SdrRecoveryBtbClampGuard";
 					optBtb.useSections = true;
+					optBtb.includeDefaultSkeleton = false;
 					optBtb.sections = MakeProbeSec(
 						"preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
 						"sdr_tone_shape: knee\nsdr_knee_start: 0.50\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n",
-						"", "", "output_gamma: 2.4\n");
+						"", "", "output_gamma: 2.4\n", "", "",
+						"frame_analysis_store: off\n", "analysis_lane: off\n");
 					optBtb.width = 1920; optBtb.height = 1080;
 					optBtb.windowWidth = 1920; optBtb.windowHeight = 1080;
 					optBtb.encoding = VideoFrameEncoding::R12L;
@@ -1327,8 +1358,31 @@ namespace VideoProcessorTest
 					const int minRgb = MeasureMinRgbCode10(imgBtb, patchRoi);
 					const double minY = MeasureMinLumaCode10(imgBtb, patchRoi, false);
 					Assert::IsTrue(minRgb >= 0 && minY >= 0.0,
-						WideOf("Phase 8b DELTA-HIGH-3: SDR tone shape recovery=2.0 inverted isolated magenta pixel below black (minRgb=" +
+						WideOf("Phase 8b SEAL2-BLOCKER-3: SDR tone shape recovery=2.0 inverted isolated magenta pixel below black (minRgb=" +
 							std::to_string(minRgb) + ", minY=" + std::to_string(minY) + ")").c_str());
+
+					// Verify the isolated magenta pixels themselves were genuinely clamped to black (gain == 0.0 -> (0,0,0),
+					// NOT bypassed by P10g grain gating which would leave R/B ~ 940!), while WTW white neighbors stay >= 940!
+					int maxClampedR = 0, maxClampedG = 0, maxClampedB = 0;
+					int minNeighborRgb = 1023;
+					for (int my = 240 + 18; my < 496 - 16; my += 4)
+					{
+						for (int mx = 320 + 18; mx < 576 - 16; mx += 4)
+						{
+							maxClampedR = (std::max)(maxClampedR, static_cast<int>(imgBtb.At(mx, my, 0)));
+							maxClampedG = (std::max)(maxClampedG, static_cast<int>(imgBtb.At(mx, my, 1)));
+							maxClampedB = (std::max)(maxClampedB, static_cast<int>(imgBtb.At(mx, my, 2)));
+							for (int c = 0; c < 3; ++c)
+								minNeighborRgb = (std::min)(minNeighborRgb, static_cast<int>(imgBtb.At(mx + 1, my, c)));
+						}
+					}
+					Assert::IsTrue(maxClampedR <= 4 && maxClampedG <= 3 && maxClampedB <= 4,
+						WideOf("Phase 8b SEAL2-BLOCKER-3: magenta dots were NOT clamped to black (maxR=" +
+							std::to_string(maxClampedR) + ", maxG=" + std::to_string(maxClampedG) +
+							", maxB=" + std::to_string(maxClampedB) + " — P10g grain gate bypassed max(0.0,...)?)").c_str());
+					Assert::IsTrue(minNeighborRgb >= 940,
+						WideOf("Phase 8b SEAL2-BLOCKER-3: WTW white neighbor collapsed (minNeighborRgb=" +
+							std::to_string(minNeighborRgb) + " < 940)").c_str());
 				}
 
 				// Negative control: preserve_extended_range: off clips WTW (> 940) flat to white!
@@ -1481,17 +1535,25 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// 8e (DELTA-BLOCKER-2 & DELTA-BLOCKER-3): Dynamic Drive temporal gain-vs-backlight cut-flash guard (led_latency_ms: 84).
-			// Drives real loopback barco_ascii transport and evolves physical projector backlight INDEPENDENTLY from
-			// timestamped wire :LPW1 commands + 84 ms physical dead-time (ZERO 1/pictureGain tautology!).
+			// 8e (DELTA-BLOCKER-2, DELTA-BLOCKER-3 & SEAL2-BLOCKER-1): Dynamic Drive temporal gain-vs-backlight cut-flash guard
+			// (led_latency_ms: 84). Uses feasible 23.976p delay budget (270 ms, startup=3, steady=4 -> 4 queued frames without
+			// "too short for 2 queued frames" fallback), captures across the full dequeue window {29..37, 45}, and matches
+			// exact rendered post-cut frames via cv.sourceFrameCounter == firstMainLoopSeq + 30 / 31 (plus steady >= 39) in BOTH
+			// legs so neither leg ever scores a pre-cut dark frame!
 			{
 				const std::vector<BYTE> darkFrame = BuildUniformLumaFrameP010(1920, 1080, 96);
 				const std::vector<BYTE> brightFrame = BuildUniformLumaFrameP010(1920, 1080, 820);
-				auto runLedCut = [&](const std::string& tag, int targetLatencyMs, std::vector<double>& outEffLuma) {
-					outEffLuma.clear();
+				struct CutEvalResult
+				{
+					double effCut0 = 0.0;
+					double effCut1 = 0.0;
+					double effSteady = 0.0;
+				};
+				auto runLedCut = [&](const std::string& tag, int targetLatencyMs, CutEvalResult& outEval) {
 					LoopbackBarcoProjector barco;
+					const bool synced = (targetLatencyMs >= 200);
 					const std::string queueCfg = "target_latency_ms: " + std::to_string(targetLatencyMs) + "\n"
-						"low_latency_path: " + (targetLatencyMs == 0 ? "on" : "off") + "\n";
+						"low_latency_path: " + (synced ? "off" : "on") + "\n";
 					const std::string ledExtra = LoopbackBarcoProjectorSection(84, 0, 0) +
 						"[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 100\n"
 						"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n";
@@ -1504,20 +1566,20 @@ namespace VideoProcessorTest
 					opt.encoding = VideoFrameEncoding::P010;
 					opt.rateNum = 24000; opt.rateDen = 1001;
 					opt.framePeriodMs = 42;
-					opt.totalFrames = 44; opt.warmupFrames = 6;
+					opt.totalFrames = 48; opt.warmupFrames = 6;
 					opt.queueCapacity = 10;
-					opt.queueStartupPolicy = (targetLatencyMs >= 100) ? 4u : 1u;
-					opt.queueSteadyPolicy = (targetLatencyMs >= 100) ? 4u : 1u;
+					opt.queueStartupPolicy = synced ? 3u : 1u;
+					opt.queueSteadyPolicy = synced ? 4u : 1u;
 					opt.queueDelayBudgetMs = targetLatencyMs;
-					opt.captureAtFrames = { 29, 30, 31, 38 };
+					opt.captureAtFrames = { 29, 30, 31, 32, 33, 34, 35, 36, 37, 45 };
 					opt.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE>& src = (f < 30) ? darkFrame : brightFrame;
 						std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 						return FrameAction{};
 					};
 					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
-					AssertLegHealthy(tag, leg, 4u);
-					Assert::AreEqual(size_t{ 4 }, leg.captureRenderTimesMs.size(),
+					AssertLegHealthy(tag, leg, opt.captureAtFrames.size());
+					Assert::AreEqual(opt.captureAtFrames.size(), leg.captureRenderTimesMs.size(),
 						WideOf(tag + ": missing capture render timestamps").c_str());
 
 					const std::vector<WireLpwEvent> wireEvents = barco.WireLpwEventsSince(leg.legOriginTime);
@@ -1533,42 +1595,66 @@ namespace VideoProcessorTest
 						WideOf(tag + ": wire :LPW1 never exercised dark->bright swing (min=" +
 							std::to_string(minLpw) + ", max=" + std::to_string(maxLpw) + ")").c_str());
 
-					for (size_t i = 0; i < 4u; ++i)
+					bool foundCut0 = false, foundCut1 = false, foundSteady = false;
+					int steadyFrameIdx = -1;
+					for (size_t i = 0; i < leg.captureJsons.size(); ++i)
 					{
 						CapturedImage10 ci;
 						const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[i], 1280, 720, &ci, true);
 						Assert::IsTrue(cv.valid, WideOf(tag + ": invalid LED cut capture").c_str());
+						if (cv.sourceFrameCounter < leg.firstMainLoopSeq)
+							continue;
+						const int mainIdx = static_cast<int>(cv.sourceFrameCounter - leg.firstMainLoopSeq);
 						const double lumaLin = Gamma10BitToLinear(MeasureMeanLuma10(ci, { 200, 150, 1080, 570 }, false), 2.4);
 						const double landedLedFrac = EvaluatePhysicalBacklightFraction(
 							wireEvents, 255, 255, leg.captureRenderTimesMs[i], 84.0, 0.0);
 						const double eff = lumaLin * landedLedFrac;
 						Assert::IsTrue(std::isfinite(eff) && eff > 0.0,
 							WideOf(tag + ": non-finite or zero effective luminance").c_str());
-						outEffLuma.push_back(eff);
+						if (mainIdx == 30 && !foundCut0)
+						{
+							Assert::IsTrue(lumaLin > 0.15, WideOf(tag + ": matched cut frame 30 was dark (lumaLin=" + std::to_string(lumaLin) + ")").c_str());
+							outEval.effCut0 = eff;
+							foundCut0 = true;
+						}
+						else if (mainIdx == 31 && !foundCut1)
+						{
+							Assert::IsTrue(lumaLin > 0.15, WideOf(tag + ": matched cut frame 31 was dark (lumaLin=" + std::to_string(lumaLin) + ")").c_str());
+							outEval.effCut1 = eff;
+							foundCut1 = true;
+						}
+						else if (mainIdx >= 39 && mainIdx > steadyFrameIdx)
+						{
+							Assert::IsTrue(lumaLin > 0.15, WideOf(tag + ": steady bright frame was dark (lumaLin=" + std::to_string(lumaLin) + ")").c_str());
+							outEval.effSteady = eff;
+							steadyFrameIdx = mainIdx;
+							foundSteady = true;
+						}
 					}
+					Assert::IsTrue(foundCut0 && foundCut1 && foundSteady,
+						WideOf(tag + " (SEAL2-BLOCKER-1): missing exact rendered cut captures (cut30=" +
+							std::to_string(foundCut0) + ", cut31=" + std::to_string(foundCut1) +
+							", steady>=39=" + std::to_string(foundSteady) + ")").c_str());
 				};
-				std::vector<double> effSynced, effZeroLat;
-				runLedCut("Phase8e-LedCutLookahead120", 120, effSynced);
-				runLedCut("Phase8e-LedCutNegZeroLat", 0, effZeroLat);
+				CutEvalResult evalSynced, evalZeroLat;
+				runLedCut("Phase8e-LedCutLookahead270", 270, evalSynced);
+				runLedCut("Phase8e-LedCutNegZeroLat", 0, evalZeroLat);
 
-				// Synced lookahead (target_latency_ms=120 >= led_latency_ms=84): post-cut frames stay within +-8% of steady bright!
-				const double targetBright = (std::max)(1e-6, effSynced[3]);
-				for (size_t i = 1; i <= 2; ++i)
-				{
-					const double relErr = std::fabs(effSynced[i] - targetBright) / targetBright;
-					Assert::IsTrue(relErr <= 0.08,
-						WideOf("Phase 8e: LED cut-flash overshoot=" + std::to_string(relErr * 100.0) + "% > 8%").c_str());
-				}
-				// DELTA-BLOCKER-3 negative control: zero lookahead (target_latency_ms=0) MUST violate the flash guard (> 15%)!
-				const double negTarget = (std::max)(1e-6, effZeroLat[3]);
-				double maxNegErr = 0.0;
-				for (size_t i = 1; i <= 2; ++i)
-				{
-					const double e = std::fabs(effZeroLat[i] - negTarget) / negTarget;
-					if (e > maxNegErr) maxNegErr = e;
-				}
+				// Synced lookahead (target_latency_ms=270 >= led_latency_ms=84 + fixed costs): exact cut frames 30 & 31 stay within +-8%!
+				const double targetBright = (std::max)(1e-6, evalSynced.effSteady);
+				const double errSync0 = std::fabs(evalSynced.effCut0 - targetBright) / targetBright;
+				const double errSync1 = std::fabs(evalSynced.effCut1 - targetBright) / targetBright;
+				Assert::IsTrue(errSync0 <= 0.08 && errSync1 <= 0.08,
+					WideOf("Phase 8e: synced LED cut-flash error > 8% (cut30=" + std::to_string(errSync0 * 100.0) +
+						"%, cut31=" + std::to_string(errSync1 * 100.0) + "%)").c_str());
+
+				// DELTA-BLOCKER-3 & SEAL2-BLOCKER-1 negative control: zero lookahead on exact cut frames 30 & 31 MUST violate > 15%!
+				const double negTarget = (std::max)(1e-6, evalZeroLat.effSteady);
+				const double errNeg0 = std::fabs(evalZeroLat.effCut0 - negTarget) / negTarget;
+				const double errNeg1 = std::fabs(evalZeroLat.effCut1 - negTarget) / negTarget;
+				const double maxNegErr = (std::max)(errNeg0, errNeg1);
 				Assert::IsTrue(maxNegErr > 0.15,
-					WideOf("Phase 8e DELTA-BLOCKER-3 negative control: zero-lookahead cut error was only " +
+					WideOf("Phase 8e SEAL2-BLOCKER-1 negative control: zero-lookahead cut error was only " +
 						std::to_string(maxNegErr * 100.0) + "% (expected > 15% flash/dimming mismatch)").c_str());
 			}
 		}
@@ -2182,8 +2268,10 @@ namespace VideoProcessorTest
 					optCut.width = 1920; optCut.height = 1080;
 					optCut.windowWidth = 1280; optCut.windowHeight = 720;
 					optCut.encoding = VideoFrameEncoding::P010;
-					optCut.totalFrames = 26; optCut.warmupFrames = 5;
-					optCut.captureAtFrames = { 18, 21 }; // frame 18 = Shot A negative control, frame 21 = post-cut Shot B
+					optCut.totalFrames = 32; optCut.warmupFrames = 5;
+					// SEAL2-HIGH-1: Capture pre-cut Shot A at f=16, then scan dequeue window {21..27} to match the
+					// exact first dequeued post-cut Shot B frame (sourceFrameCounter >= firstMainLoopSeq + 20)!
+					optCut.captureAtFrames = { 16, 21, 22, 23, 24, 25, 26, 27 };
 					optCut.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 						const std::vector<BYTE> frame = BuildCutPairShotAShotB(1920, 1080, f, f < 20, 0x10EULL);
 						std::memcpy(slotBuf.data(), frame.data(), (std::min)(frame.size(), slotBuf.size()));
@@ -2193,13 +2281,32 @@ namespace VideoProcessorTest
 						return act;
 					};
 					const SoakLegResult legCut = RunSoakLeg(optCut, {}, env.nvMon, env.cfgPath);
-					AssertLegHealthy(optCut.name, legCut, 2u);
+					AssertLegHealthy(optCut.name, legCut, optCut.captureAtFrames.size());
 					CapturedImage10 shotAImg, postCutBImg;
-					VerifyCaptureJson(legCut.captureJsons[0], 1280, 720, &shotAImg, true);
-					VerifyCaptureJson(legCut.captureJsons[1], 1280, 720, &postCutBImg, true);
+					const CaptureVerification cvA = VerifyCaptureJson(legCut.captureJsons[0], 1280, 720, &shotAImg, true);
+					Assert::IsTrue(cvA.valid && cvA.sourceFrameCounter < legCut.firstMainLoopSeq + 20u,
+						WideOf(optCut.name + ": capture[0] did not match pre-cut Shot A").c_str());
+
+					bool foundPostCutB = false;
+					uint64_t matchedPostSeq = 0;
+					for (size_t ci = 1u; ci < legCut.captureJsons.size(); ++ci)
+					{
+						CapturedImage10 candImg;
+						const CaptureVerification cvB = VerifyCaptureJson(legCut.captureJsons[ci], 1280, 720, &candImg, true);
+						Assert::IsTrue(cvB.valid, WideOf(optCut.name + ": invalid post-cut capture #" + std::to_string(ci)).c_str());
+						if (cvB.sourceFrameCounter >= legCut.firstMainLoopSeq + 20u)
+						{
+							postCutBImg = std::move(candImg);
+							matchedPostSeq = cvB.sourceFrameCounter;
+							foundPostCutB = true;
+							break;
+						}
+					}
+					Assert::IsTrue(foundPostCutB && matchedPostSeq >= legCut.firstMainLoopSeq + 20u,
+						WideOf(optCut.name + " (SEAL2-HIGH-1): no capture matched post-cut Shot B sourceFrameCounter >= firstMainLoopSeq + 20").c_str());
 
 					const RectInt roi{ 64, 64, 1216, 656 };
-					// Negative control: Shot A differs massively (> 700 codes) from Shot B!
+					// Negative control: Shot A differs massively (> 600 codes) from Shot B!
 					const DiffMetrics negADiff = MeasureMaxAbsAndMeanDiff(shotAImg, coldB, roi);
 					Assert::IsTrue(negADiff.meanAbsDelta > 600.0,
 						L"Phase 10e negative control: Shot A must differ from Shot B by > 600 codes");
