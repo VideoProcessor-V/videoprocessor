@@ -149,6 +149,8 @@
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectOverlay.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectSharedCamera.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectFallbacks.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\VP-V\modules\control\config\VpvProfileQueueAdvice.cpp" />

@@ -239,11 +239,15 @@
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.cpp",
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h",
     "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.cpp",
+    "src/VP-V/modules/motion/estimation/fast_objects/FastObjectSharedCamera.h",
+    "src/VP-V/modules/motion/estimation/fast_objects/FastObjectFallbacks.h",
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h",
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectResidualTests.cpp",
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectTrajectoryTests.cpp",
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectRefineTests.cpp",
-    "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp"
+    "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+    "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectAuditFixTests.cpp",
+    "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectTruthEvalTests.cpp"
   ],
   "forwarding_headers": [
     "src/VideoProcessor-Lib/MotionAhead.h",

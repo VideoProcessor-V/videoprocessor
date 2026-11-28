@@ -4039,7 +4039,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		const bool wantMadChroma = (hasChroma && !hasGrain && in.uniformChromaGrainSigma < 0.0 && in.uniformGrainSigma < 0.0);
 
 		// M5-A steady-frame MAD elision (Rule 4 visible): elides CSComputeMadAndClear on steady non-cut frames
-		// when opted in via cfg.enableSteadyMadReuse || in.allowSteadyMadReuse, refreshing every kWindowAheadMax frames
+		// when opted in via cfg.enableSteadyMadReuse || in.allowSteadyMadReuse, refreshing every kSteadyMadRefreshSec of measured
+		// time (audit M4; ring-capped at kWindowAheadMax frames; unknown dt -> never reused)
 		// (or immediately on any dim/fade/quant/pic/monotonicity change [M5-AUD-L1] or active-cell spike [M6-1]).
 		const bool allowSteadyReuse = (cfg.enableSteadyMadReuse || in.allowSteadyMadReuse);
 		const bool sameFadeRamp = (!in.fadePrev) ||
@@ -4059,7 +4060,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			samePic &&
 			frameIndex > impl_->madLastFrameIndex &&
 			monotonicSubmit &&
-			impl_->framesSinceMad < static_cast<uint32_t>(kWindowAheadMax);
+			impl_->framesSinceMad < FramesForSeconds(kSteadyMadRefreshSec, in.dtFromPrevSec, 1u, static_cast<uint32_t>(kWindowAheadMax));
 		const bool needMadLuma = wantMadLuma && !reuseSteadyMad;
 		const bool needMadChroma = wantMadChroma && !reuseSteadyMad;
 

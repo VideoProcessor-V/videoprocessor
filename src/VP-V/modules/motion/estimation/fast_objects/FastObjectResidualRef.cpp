@@ -814,7 +814,7 @@ namespace FastObjects
 		FastPanCameraFallbackResult& out)
 	{
 		out = FastPanCameraFallbackResult{};
-		if (!cfg.enableFastPanCameraFallback || in.sceneDiscontinuity || in.dynamicTextureVeto)
+		if (!cfg.evaluationCameraStandIn || in.sceneDiscontinuity || in.dynamicTextureVeto)
 			return false;
 		if (!in.lumaPrev || !in.lumaCur || !in.lumaNext || in.width < 32 || in.height < 24 || !(in.sourceScale > 0.0f))
 			return false;
@@ -899,6 +899,8 @@ namespace FastObjects
 			*outUsedFallback = false;
 		if (inOut.camPrevUsable && inOut.camNextUsable)
 			return true;
+		if (!cfg.evaluationCameraStandIn)
+			return false;   // production: the shared camera's "unusable" verdict stands (audit H2)
 		FastPanCameraFallbackResult fb;
 		if (!EstimateFastPanCameraFallback(cfg, inOut, ws, fb))
 			return false;

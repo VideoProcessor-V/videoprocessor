@@ -22,6 +22,35 @@
 
 namespace FastObjects
 {
+	// Audit H1: the ONE consumer test for a usable object vector: Valid (look-ahead measured) and never causal. Predicted /
+	// Uncertain / Coasting / Clutter tracks never drive a warp, a vector, a search ROI or a deblur hint.
+	inline bool IsMeasuredValid(const FastObjectTrack& trk)
+	{
+		return trk.state == ValidityState::Valid && (trk.flags & TrackFlags::kCausalMode) == 0u;
+	}
+
+	// Audit M2: the tracks the TD protection mask covers: every real object hypothesis (Valid, Predicted, Uncertain, Coasting).
+	// A veto is one-sided: protecting a doubtful ball costs a little temporal detail, skipping it smears the ball.
+	inline bool IsProtectableTrack(const FastObjectTrack& trk)
+	{
+		return trk.type != TrajectoryType::Clutter &&
+			(trk.state == ValidityState::Valid || trk.state == ValidityState::Predicted ||
+			 trk.state == ValidityState::Uncertain || trk.state == ValidityState::Coasting);
+	}
+
+	// Audit M3: which frame a disoccluded (trail) pixel must be filled from at output phase phi. The ball covers p0's footprint
+	// in frame t and p1's in frame t+1: a pixel under the ball at t shows background only at t+1 (FromNext), one under it at
+	// t+1 only at t (FromPrev). Under it in both: no clean source (Neither: the caller keeps its own fallback). Under it in
+	// neither (the middle of a long streak): both frames show background (Either).
+	enum class DisocclusionFill : uint8_t
+	{
+		None = 0,     // not in any trail
+		FromPrev = 1, // take frame t
+		FromNext = 2, // take frame t+1
+		Either = 3,
+		Neither = 4
+	};
+
 	// Evaluates the exact trajectory position p(phaseT) in source px for phaseT in [0, 1] across pair [t, t+1].
 	// LinearGlide: exact linear chord.
 	// Ballistic: exact parabolic arc p0 + v*phi - 0.5*a_pair*phi*(1 - phi) passing through p(0) and p(1).
@@ -74,6 +103,9 @@ namespace FastObjects
 	// capsules and two-leg Impulse hulls through the bounce vertex).
 	inline bool IsInsideSweptHull(const FastObjectTrack& trk, float x, float y, float extraRadiusPx = 0.0f)
 	{
+		// A track without a capsule (non-Valid: zero-vector contract) has no swept hull; the dilation never makes one at (0, 0).
+		if (!(trk.disocclusionCapsule.radiusPx > 0.0f))
+			return false;
 		const float r = trk.disocclusionCapsule.radiusPx + extraRadiusPx;
 		if (!(r > 0.0f))
 			return false;
@@ -104,7 +136,8 @@ namespace FastObjects
 		float& outToNextX,
 		float& outToNextY,
 		bool& outDisoccluded,
-		uint32_t* outTrackId = nullptr)
+		uint32_t* outTrackId = nullptr,
+		DisocclusionFill* outFill = nullptr)
 	{
 		outToPrevX = 0.0f;
 		outToPrevY = 0.0f;
@@ -113,6 +146,9 @@ namespace FastObjects
 		outDisoccluded = false;
 		if (outTrackId)
 			*outTrackId = 0;
+		if (outFill)
+			*outFill = DisocclusionFill::None;
+		bool anyPrev = false, anyNext = false, anyNeither = false, anyEither = false;
 
 		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);
 		int bestIdx = -1;
@@ -123,7 +159,7 @@ namespace FastObjects
 		for (uint32_t i = 0; i < n; ++i)
 		{
 			const FastObjectTrack& trk = trackSet.tracks[i];
-			if (trk.state != ValidityState::Valid)
+			if (!IsMeasuredValid(trk))
 				continue;
 
 			float px = 0.0f, py = 0.0f;
@@ -158,6 +194,16 @@ namespace FastObjects
 			else if (IsInsideSweptHull(trk, x, y, 0.0f))
 			{
 				anyDisocc = true;
+				// M3: the phase-correct source side from the ball's footprints at t (p0) and t+1 (p1).
+				const float r = std::max(trk.disocclusionCapsule.radiusPx, std::max(trk.radiusPx, 1.0f));
+				const float d0x = x - trk.cx, d0y = y - trk.cy;
+				const float d1x = x - (trk.cx + trk.vx), d1y = y - (trk.cy + trk.vy);
+				const bool under0 = (d0x * d0x + d0y * d0y) <= r * r;
+				const bool under1 = (d1x * d1x + d1y * d1y) <= r * r;
+				if (under0 && !under1) anyNext = true;
+				else if (under1 && !under0) anyPrev = true;
+				else if (under0 && under1) anyNeither = true;
+				else anyEither = true;
 			}
 		}
 
@@ -175,6 +221,14 @@ namespace FastObjects
 		}
 
 		outDisoccluded = anyDisocc;
+		if (outFill && anyDisocc)
+		{
+			// Several trails over one pixel: a side both need wins; conflicting needs have no clean source.
+			if (anyNeither || (anyPrev && anyNext)) *outFill = DisocclusionFill::Neither;
+			else if (anyPrev) *outFill = DisocclusionFill::FromPrev;
+			else if (anyNext) *outFill = DisocclusionFill::FromNext;
+			else if (anyEither) *outFill = DisocclusionFill::Either;
+		}
 		return false;
 	}
 
@@ -204,8 +258,9 @@ namespace FastObjects
 	}
 
 	// Temporal Detail fast-object protection mask (spec C.2.3, Owner G5 / TD-36 / TD-37):
-	// Returns true inside any Valid track's dilated (r_est + dilatePx, default 2.0 px) ball + swept
-	// trail footprint so TD sets temporal accumulation weight -> 0 and never erases flying balls.
+	// Returns true inside any protectable track's (audit M2: Valid, Predicted, Uncertain or Coasting; never Clutter) dilated
+	// ball + swept trail footprint so TD sets temporal accumulation weight -> 0 and never erases a flying ball. The dilation is
+	// dilatePx + 3 * posSigmaPx, so it grows with the track's position uncertainty (a coasting ball's region grows with time).
 	inline bool IsProtectedForTemporalDetail(
 		const FastObjectTrackSet& trackSet,
 		float x,
@@ -213,14 +268,21 @@ namespace FastObjects
 		float dilatePx = 2.0f)
 	{
 		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);
-		const float d = std::max(dilatePx, 0.0f);
 		for (uint32_t i = 0; i < n; ++i)
 		{
 			const FastObjectTrack& trk = trackSet.tracks[i];
-			if (trk.state != ValidityState::Valid)
+			if (!IsProtectableTrack(trk))
 				continue;
+			const float d = std::max(dilatePx, 0.0f) + 3.0f * std::max(trk.posSigmaPx, 0.0f);
 			if (IsInsideSweptHull(trk, x, y, d))
 				return true;
+			// Non-Valid tracks carry no capsule (zero-vector contract): protect the disc at the position estimate.
+			{
+				const float r = std::max(trk.radiusPx, 1.0f) + d;
+				const float dx = x - trk.cx, dy = y - trk.cy;
+				if (dx * dx + dy * dy <= r * r)
+					return true;
+			}
 			if (!trk.maskBox.Empty())
 			{
 				if (x >= static_cast<float>(trk.maskBox.left) - d &&
@@ -266,7 +328,7 @@ namespace FastObjects
 		for (uint32_t i = 0; i < n; ++i)
 		{
 			const FastObjectTrack& trk = trackSet.tracks[i];
-			if (trk.state != ValidityState::Valid)
+			if (!IsMeasuredValid(trk))
 				continue;
 			const double pad = std::fmax(static_cast<double>(trk.radiusPx), 2.0);
 			if (!trk.maskBox.Empty())
@@ -308,7 +370,7 @@ namespace FastObjects
 		for (uint32_t i = 0; i < n; ++i)
 		{
 			const FastObjectTrack& trk = trackSet.tracks[i];
-			if (trk.state != ValidityState::Valid)
+			if (!IsMeasuredValid(trk))
 				continue;
 			if ((trk.flags & TrackFlags::kBlurStretched) == 0u || !(trk.streakLenPx > trk.radiusPx))
 				continue;

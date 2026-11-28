@@ -198,7 +198,13 @@ namespace FastObjects
 		void Reserve(int width, int height, int guardGridW = 0, int guardGridH = 0);
 	};
 
-	// Result of derived 2-DOF global translation fallback when upstream P7 camera lock drops during fast whip-pans (M7-1).
+	// ---------------------------------------------------------------------------------------------------------------------
+	// TEST / EVALUATION CAMERA STAND-IN (owner ruling 2026-11-28, audit H2). NOT a production camera source.
+	// A private 2-DOF translation search over the working luma. Production uses ONLY the shared camera product (P7, see
+	// FastObjectSharedCamera.h) and honours its "unusable" verdict (Stage A abstains, NoUsableCamera, visible in the status).
+	// These functions do nothing unless Config::evaluationCameraStandIn is set (default OFF); every pair they fill is flagged.
+	// ---------------------------------------------------------------------------------------------------------------------
+	// Result of the evaluation-only 2-DOF global translation stand-in.
 	struct FastPanCameraFallbackResult
 	{
 		bool prevRecovered = false;
@@ -220,7 +226,7 @@ namespace FastObjects
 		ResidualWorkspace& ws,
 		FastPanCameraFallbackResult& out);
 
-	// Convenience helper (for both CPU and GPU pipelines): if cfg.enableFastPanCameraFallback && !inOut.sceneDiscontinuity
+	// Convenience helper (EVALUATION ONLY): if cfg.evaluationCameraStandIn && !inOut.sceneDiscontinuity
 	// and either camera is unusable, fills the missing pair(s) in-place and sets *outUsedFallback = true when recovered.
 	bool ApplyFastPanCameraFallback(
 		const Config& cfg,

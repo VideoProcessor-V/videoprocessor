@@ -43,7 +43,32 @@ namespace FastObjects
 	constexpr int kHotspotGridW = 64;                          // 16:9 coarse clutter-hotspot map
 	constexpr int kHotspotGridH = 36;
 	constexpr int kHotspotGridCells = kHotspotGridW * kHotspotGridH;
-	constexpr uint32_t kDormantIdleFrames = static_cast<uint32_t>(VpSkeleton::kAheadCeiling); // 6 quiet frames
+	constexpr uint32_t kDormantIdleFrames = static_cast<uint32_t>(VpSkeleton::kAheadCeiling); // Frame CAP of the quiet run (ring-bound)
+
+	// Rate-independent windows (vp-general-not-fixed, audit M4): every rule is stated in SECONDS and converted to frames with
+	// the MEASURED pair duration, then capped by the structural ring (kWindowBackMax / kWindowAheadMax frames, which follow
+	// VpSkeleton::kAheadCeiling). The second values reproduce the original 6- and 4-frame rules at 60p exactly.
+	constexpr double kWindowBackSec = 0.25;                    // Look-back span (6 f at 24p; the ring caps it at 6 f above 24p)
+	constexpr double kDormantIdleSec = 0.1;                    // Quiet time before Dormant (6 f at 60p, 3 f at 30p, 12 f at 120p)
+	constexpr double kOcclusionCoastSec = 4.0 / 60.0;          // P8-occlusion coast ceiling (4 f at 60p, 2 f at 30p, 8 f at 120p)
+	constexpr double kSteadyMadRefreshSec = 0.1;               // GPU steady-MAD reuse refresh (6 f at 60p, 3 f at 30p; ring-capped at 6 f)
+
+	// Converts a time span to a frame count with the measured pair duration: floor(sec / dt) (+1e-9 keeps exact multiples),
+	// clamped to [minFrames, capFrames]. Returns 0 when dt is unknown (<= 0): callers abstain rather than assume a rate.
+	inline uint32_t FramesForSeconds(double sec, double dtSec, uint32_t minFrames, uint32_t capFrames)
+	{
+		if (!(dtSec > 0.0) || !(sec > 0.0))
+			return 0u;
+		const double f = std::floor(sec / dtSec + 1e-9);
+		const double clamped = std::fmin(static_cast<double>(capFrames), std::fmax(static_cast<double>(minFrames), f));
+		return static_cast<uint32_t>(clamped);
+	}
+
+	// GPU Stage A readback latency (audit L1): FastObjectGpu's 3-slot async staging ring returns frame t's cells up to
+	// kStagingRingSlots - 1 = 2 submits later. With look-ahead (lane lead >= 2) the tracker still resolves frame t with its own
+	// cells; in causal use the detections are that many frames old, so a causal result is never Valid (ValidityState::Predicted)
+	// and PushFrameFromGpu refuses cells of another frame (AbstainReason::StaleDetection).
+	constexpr uint32_t kGpuReadbackLatencyFrames = 2u;
 
 	// -------------------------------------------------------------------------
 	// Physics & Statistical Constants (Rule 1: every constant derived)
@@ -221,7 +246,11 @@ namespace FastObjects
 		Invalid = 0,
 		Uncertain = 1,
 		Coasting = 2,
-		Valid = 3
+		Valid = 3,
+		// Audit H1: the t -> t+1 vector is an EXTRAPOLATION of the fitted model (no t+1 observation: causal / no look-ahead).
+		// The position at t may be measured; the vector is not. No consumer accessor uses Predicted tracks for vectors, warps,
+		// ROIs or deblur (they require == Valid); only the TD protection mask covers them (protecting costs only detail).
+		Predicted = 4
 	};
 
 	enum class SchedulerMode : uint8_t
@@ -243,6 +272,11 @@ namespace FastObjects
 		constexpr uint32_t ClutterOverflow = 1u << 4;
 		constexpr uint32_t CausalNoLookAhead = 1u << 5;
 		constexpr uint32_t BudgetShed = 1u << 6;
+		constexpr uint32_t VectorsInvalid = 1u << 7;      // M1: U10 per-pair vectors-valid false (drop / drift correction / renderer reset)
+		constexpr uint32_t UnknownPairDuration = 1u << 8; // M4: the measured pair duration is unknown: no rate is assumed
+		constexpr uint32_t NoStageADiag = 1u << 9;        // L2: the target frame has no Stage A record (never borrowed from another frame)
+		constexpr uint32_t StaleDetection = 1u << 10;     // L1: GPU cells belong to a different frame than the one pushed
+		constexpr uint32_t RepeatFrame = 1u << 11;        // M1: frame t repeats t-1 (cadence repeat): nothing new to resolve
 	}
 
 	namespace TrackFlags
@@ -257,7 +291,7 @@ namespace FastObjects
 		constexpr uint32_t kCrossingAmbiguity = 1u << 6; // Gate overlap < 2 sigma separation (forced Uncertain)
 		constexpr uint32_t kSessionPriorMatch = 1u << 7; // Softly prioritized by session ball appearance prior
 		constexpr uint32_t kIsoLumaChroma = 1u << 8;     // Isoluminant chroma-driven track (skips luma-only ZNCC)
-		constexpr uint32_t kCameraFallback2Dof = 1u << 9;// Tracked through derived 2-DOF fast-pan camera fallback (M7-1)
+		constexpr uint32_t kCameraFallback2Dof = 1u << 9;// Camera from the EVALUATION-ONLY 2-DOF stand-in (Config::evaluationCameraStandIn)
 		constexpr uint32_t kOcclusionRelock = 1u << 10;  // 1-frame ballistic/WLS re-acquisition after P8 occlusion coast (M7-2)
 		constexpr uint32_t kFastTwoFrameBirth = 1u << 11;// High-SNR streak-aligned / isolated 2-frame airborne birth (M7-3)
 	}
@@ -501,6 +535,14 @@ namespace FastObjects
 		uint32_t coastFrames = 0;      // Consecutive coasted frames
 		uint32_t flags = TrackFlags::None;
 
+		// Audit H1 / vp-low-latency-vectors: the MEASURED backward displacement t-1 -> t (source px, raw image coordinates) when
+		// the track was detected in both frames. A measurement, valid in causal mode too (unlike vx/vy there).
+		float backVx = 0.0f;
+		float backVy = 0.0f;
+		bool hasBackVector = false;
+		bool positionMeasured = false; // True when frame t itself had the detection (false while Coasting)
+		float posSigmaPx = 0.0f;       // 1-sigma position uncertainty at t (source px): measurement + camera, or coast extrapolation (M2)
+
 		CameraModel::Rect maskBox;
 		uint64_t maskBits[4] = { 0ull, 0ull, 0ull, 0ull };
 		bool hasMaskBits = false;
@@ -515,6 +557,7 @@ namespace FastObjects
 		uint32_t validTracks = 0;
 		uint32_t uncertainTracks = 0;
 		uint32_t coastingTracks = 0;
+		uint32_t predictedTracks = 0;    // H1: causal tracks whose vector is an extrapolation (not used by vector consumers)
 		uint32_t clutterRejected = 0;
 		uint32_t ballisticTracks = 0;
 		uint32_t linearGlideTracks = 0;
@@ -527,7 +570,9 @@ namespace FastObjects
 		bool causalMode = false;
 		bool chromaUsed = false;
 		bool scanSkippedDormant = false;
-		bool usedCameraFallback = false;
+		bool usedCameraFallback = false;   // The EVALUATION-ONLY camera stand-in filled a pair the shared camera called unusable
+		bool sharedCameraUnusable = false; // H2: the shared camera product (P7) said "unusable" for a pair of this frame
+		uint32_t detectionLagFrames = 0;   // L1: frames between the newest GPU submit and the frame these detections belong to
 		float noiseSigmaEst = 0.0f;
 	};
 
@@ -535,6 +580,8 @@ namespace FastObjects
 	{
 		FastObjectTrack tracks[kMaxTracksHardCap];
 		uint32_t count = 0;
+		uint64_t frameIndex = 0;   // The frame these tracks are resolved at (ProcessFrame resolves one frame behind: L5)
+		bool hasFrame = false;
 		SchedulerMode mode = SchedulerMode::Off;
 		uint32_t abstainReason = AbstainReason::Disabled;
 		Diagnostics diag;
@@ -542,6 +589,8 @@ namespace FastObjects
 		void Clear(SchedulerMode newMode, uint32_t reason)
 		{
 			count = 0;
+			frameIndex = 0;
+			hasFrame = false;
 			mode = newMode;
 			abstainReason = reason;
 			diag = Diagnostics{};
@@ -565,7 +614,17 @@ namespace FastObjects
 			if ((abstainReason & AbstainReason::SceneDiscontinuity) != 0u)
 				return "fast_objects: paused (scene cut/flash)";
 			if ((abstainReason & AbstainReason::NoUsableCamera) != 0u)
-				return "fast_objects: paused (camera model unusable)";
+				return "fast_objects: paused (shared camera unusable for this pair)";
+			if ((abstainReason & AbstainReason::VectorsInvalid) != 0u)
+				return "fast_objects: paused (vectors invalid: drop / drift correction / reset)";
+			if ((abstainReason & AbstainReason::UnknownPairDuration) != 0u)
+				return "fast_objects: paused (frame duration unknown)";
+			if ((abstainReason & AbstainReason::NoStageADiag) != 0u)
+				return "fast_objects: paused (no detection record for this frame)";
+			if ((abstainReason & AbstainReason::StaleDetection) != 0u)
+				return "fast_objects: paused (detections belong to another frame)";
+			if ((abstainReason & AbstainReason::RepeatFrame) != 0u)
+				return "fast_objects: repeat frame (nothing new)";
 			if (mode == SchedulerMode::Off)
 				return "fast_objects: off";
 			if (mode == SchedulerMode::Dormant)
@@ -576,12 +635,12 @@ namespace FastObjects
 				return std::string(buf);
 			}
 			const char* tier = (mode == SchedulerMode::ActiveT2) ? "T2" : "T1";
-			char buf[256];
+			char buf[320];
 			std::snprintf(buf, sizeof(buf),
-				"fast_objects: %u tracks (%u valid, %u ballistic / %u glide / %u impulse), tier %s%s%s",
-				count, diag.validTracks, diag.ballisticTracks, diag.linearGlideTracks, diag.impulseTracks,
-				tier, diag.causalMode ? ", causal mode (no look-ahead)" : "",
-				diag.usedCameraFallback ? ", 2-DOF pan fallback" : "");
+				"fast_objects: %u tracks (%u valid, %u predicted, %u ballistic / %u glide / %u impulse), tier %s%s%s",
+				count, diag.validTracks, diag.predictedTracks, diag.ballisticTracks, diag.linearGlideTracks, diag.impulseTracks,
+				tier, diag.causalMode ? ", causal mode (no look-ahead: vectors predicted, not used)" : "",
+				diag.usedCameraFallback ? ", EVALUATION camera stand-in (not production)" : "");
 			return std::string(buf);
 		}
 	};
@@ -601,12 +660,21 @@ namespace FastObjects
 		bool enableMaskedRefine = true;                            // Stage B.5 masked pyramid ZNCC
 		bool enableAreaScaledClutterCap = true;                    // Scale overflow cap to 2% active cells in [256, 2048]
 		bool enableSteadyMadReuse = false;                         // Reuse GPU MAD on steady non-cut frames (refreshed every kWindowAheadMax frames)
-		bool enableFastPanCameraFallback = true;                   // Derived 2-DOF global translation fallback when P7 drops on fast sports whip-pans (M7-1)
+		// TEST / EVALUATION REFERENCE ONLY (owner ruling 2026-11-28, audit H2). A private 2-DOF global-translation camera search that
+		// fills pairs the shared camera (P7) called unusable. It breaks the one-motion-source rule, so it is OFF by default and stays
+		// off in production; it exists so the truth-set evaluation has a camera while the shared camera is not yet accepted. Every
+		// pair it fills is visible (diag.usedCameraFallback, TrackFlags::kCameraFallback2Dof, FormatStatus "EVALUATION camera
+		// stand-in"). Cost: 2-3 ms CPU per active frame (Gemini M8 eval), only while enabled.
+		bool evaluationCameraStandIn = false;
 		bool enableFastTwoFrameBirth = true;                       // High-SNR streak-aligned / isolated 2-frame airborne birth promotion (M7-3)
 
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
-		uint32_t dormantIdleFrames = kDormantIdleFrames;           // 6 quiet frames
+		uint32_t dormantIdleFrames = 0;                            // 0 = derive from dormantIdleSec and the measured dt (M4); > 0 = override
+		double dormantIdleSec = kDormantIdleSec;                   // 0.1 s quiet before Dormant
+		// L3: the idle Dormant scan runs on EVERY frame so a serve / shot is seen on its first frame. Alternate-frame skipping
+		// happens only when the OverloadArbiter forces Dormant (SetBudgetTier(Dormant)) or when this is set.
+		bool dormantSkipAlternateFrames = false;
 
 		double seedSigma = kSeedSigma;                             // 4.0 sigma
 		double growSigma = kGrowSigma;                             // 3.0 sigma

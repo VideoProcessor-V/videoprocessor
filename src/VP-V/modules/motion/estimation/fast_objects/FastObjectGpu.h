@@ -119,7 +119,8 @@ namespace FastObjects
 		bool sceneDiscontinuity = false;
 		bool causalTwoBack = false;
 		bool dormantCoarseMode = false; // True -> 2x2 decimated coarse wake-up pass (~1/4 threads, <= 0.06 ms @ 4K)
-		bool allowSteadyMadReuse = false; // True -> elide CSComputeMadAndClear on steady non-cut frames (refreshed every kWindowAheadMax frames)
+		bool allowSteadyMadReuse = false; // True -> elide CSComputeMadAndClear on steady non-cut frames (refreshed every kSteadyMadRefreshSec)
+		double dtFromPrevSec = 0.0;       // Measured pair duration (M4): the steady-MAD refresh period in frames derives from it; 0 = no reuse
 		bool writeZMap = false;         // Optional R32_FLOAT half-res z-map UAV (default false: saves 8.3 MB VRAM & writes @ 4K)
 		bool writeCellGrid = false;     // Optional R32G32B32A32_FLOAT cell-grid UAV (default false: saves 2.07 MB VRAM & writes @ 4K)
 

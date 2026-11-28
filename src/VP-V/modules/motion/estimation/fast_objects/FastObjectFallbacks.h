@@ -1,0 +1,75 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Audit M5 (vp-no-silent-fallbacks): the Fast Objects downgrades as FallbackCatalog decisions (ids, technical reasons for
+// Ctrl+I / Config status / the log) plus one plain sentence per id for the one-time notice. A future host call site syncs
+// each decision into the renderer's FallbackStatus registry (one line, FallbackCatalog::Sync).
+// Parked add-on, default OFF and unwired: the builders live here, in the module, so no Bill translation unit compiles a
+// line of them today (check_hook_gating tu ceiling). At wiring they move into core/FallbackCatalog.h and
+// core/FallbackPlainText.h with their catalog tests (check_fallback_coverage), as every catalog entry does.
+// Header-only, pure, C++14.
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include <VP-V/core/FallbackCatalog.h>
+
+#include "FastObjectTypes.h"
+
+namespace FastObjects
+{
+	constexpr const char* kFallbackCameraId = "fast objects camera";
+	constexpr const char* kFallbackNoLookAheadId = "fast objects no look-ahead";
+	constexpr const char* kFallbackEvaluationCameraId = "fast objects evaluation camera";
+
+	// The shared camera product said "unusable" for a pair: detection pauses (no private camera replaces it).
+	inline FallbackCatalog::Decision FallbackCamera(bool enabled, bool unusable)
+	{
+		return (enabled && unusable)
+			? FallbackCatalog::Engaged(kFallbackCameraId, "shared camera unusable for this pair; fast-object detection paused (no private camera is used)")
+			: FallbackCatalog::Released(kFallbackCameraId);
+	}
+
+	// No look-ahead: ball vectors are extrapolations (ValidityState::Predicted), never used for warps; TD protection only.
+	inline FallbackCatalog::Decision FallbackNoLookAhead(bool enabled, bool causal)
+	{
+		return (enabled && causal)
+			? FallbackCatalog::Engaged(kFallbackNoLookAheadId, "no look-ahead: ball vectors predicted, not measured, and not used; TD protection only")
+			: FallbackCatalog::Released(kFallbackNoLookAheadId);
+	}
+
+	// The EVALUATION-ONLY 2-DOF camera stand-in is on (owner ruling 2026-11-28: a test aid while the shared camera is not accepted).
+	inline FallbackCatalog::Decision FallbackEvaluationCamera(bool enabled, bool standInOn)
+	{
+		return (enabled && standInOn)
+			? FallbackCatalog::Engaged(kFallbackEvaluationCameraId, "evaluation-only camera stand-in on (test aid, not production)")
+			: FallbackCatalog::Released(kFallbackEvaluationCameraId);
+	}
+
+	// The one-time notice sentence of an id ("" when the id is not one of these).
+	inline const char* FallbackSentence(const std::string& id)
+	{
+		if (id == kFallbackCameraId)
+			return "Ball protection is paused because the camera movement could not be measured for this frame";
+		if (id == kFallbackNoLookAheadId)
+			return "Ball movement is only predicted (no frames ahead), so it is not used to move the ball; the ball is still protected from smearing";
+		if (id == kFallbackEvaluationCameraId)
+			return "A test-only camera estimate is in use for the ball tracker (evaluation, not for normal viewing)";
+		return "";
+	}
+
+	// Every decision for the current frame's track set (engaged or released, one per id, fixed order).
+	inline std::vector<FallbackCatalog::Decision> FallbackDecisions(const Config& cfg, const FastObjectTrackSet& set)
+	{
+		const bool on = cfg.enabled && !cfg.originalPathway;
+		const bool cameraUnusable = set.diag.sharedCameraUnusable || (set.abstainReason & AbstainReason::NoUsableCamera) != 0u;
+		const bool causal = set.diag.causalMode || set.diag.predictedTracks > 0u ||
+			(set.abstainReason & AbstainReason::CausalNoLookAhead) != 0u;
+		std::vector<FallbackCatalog::Decision> out;
+		out.push_back(FallbackCamera(on, cameraUnusable && !set.diag.usedCameraFallback));
+		out.push_back(FallbackNoLookAhead(on, causal));
+		out.push_back(FallbackEvaluationCamera(on, cfg.evaluationCameraStandIn));
+		return out;
+	}
+}

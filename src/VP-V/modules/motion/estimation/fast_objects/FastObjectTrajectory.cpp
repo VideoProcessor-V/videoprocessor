@@ -1692,7 +1692,10 @@ namespace FastObjects
 		}
 		if (winCount < 3)
 			return;
-		const double dtStep = (curObs.dtFromPrevSec > 0.0) ? curObs.dtFromPrevSec : (1.0 / 60.0);
+		// M4: the measured pair duration only; unknown -> no confirmation this frame (never an assumed rate).
+		if (!(curObs.dtFromPrevSec > 0.0))
+			return;
+		const double dtStep = curObs.dtFromPrevSec;
 		const TrajectoryClassification cls = ClassifyTrajectoryWindow(cfg, win, winCount, dtStep, curObs.picture);
 		if (cls.type != TrajectoryType::Clutter && cls.type != TrajectoryType::Unknown)
 		{
@@ -1763,6 +1766,7 @@ namespace FastObjects
 	void TrajectoryTracker::PruneExpiredTracks(const Config& cfg)
 	{
 		const CameraModel::Rect latestPic = (ringCount_ > 0) ? ring_[ringCount_ - 1].picture : CameraModel::Rect{};
+		const double latestDt = (ringCount_ > 0) ? ring_[ringCount_ - 1].dtFromPrevSec : 0.0;
 		for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
 		{
 			TrackRecord& trk = tracks_[i];
@@ -1770,11 +1774,13 @@ namespace FastObjects
 				continue;
 			// Unconfirmed 1-point seeds expire immediately on miss; unconfirmed 2-point seeds survive
 			// 2 frames so AttemptImpulseStitching can bridge a bounce across frames (k, k+1);
-			// confirmed tracks coast up to cfg.coastMaxSec (default 200 ms), and P8-occluded tracks
-			// cap at kMaxOcclusionCoastFrames (4) so a player-caught ball retires promptly.
+			// confirmed tracks coast up to cfg.coastMaxSec (default 200 ms), and P8-occluded tracks cap at
+			// kOcclusionCoastSec (M4: 4 f at 60p, 2 f at 30p, from the measured dt; ring-capped) so a caught ball retires promptly.
+			// Unknown dt -> cap 0 -> an occluded track expires (never an assumed rate).
+			const uint32_t occlusionCap = FramesForSeconds(kOcclusionCoastSec, latestDt, 1u, static_cast<uint32_t>(kWindowBackMax));
 			const bool expire = (!trk.confirmed && trk.historyCount < 2) ||
 				(!trk.confirmed && trk.coastFrames > 2) ||
-				(trk.occludedByP8 && trk.occludedCoastFrames > kMaxOcclusionCoastFrames) ||
+				(trk.occludedByP8 && trk.occludedCoastFrames > occlusionCap) ||
 				(trk.coastElapsedSec > cfg.coastMaxSec);
 			if (expire)
 			{
@@ -2455,9 +2461,11 @@ namespace FastObjects
 
 				if (!appendTrackPts(inTrk) || !appendTrackPts(outTrk) || combCount < 4)
 					continue;
+				if (!(curObs.dtFromPrevSec > 0.0))
+					continue;   // M4: the measured pair duration only
 
 				const TrajectoryClassification cls = ClassifyTrajectoryWindow(
-					cfg, combined, combCount, std::fmax(curObs.dtFromPrevSec, 1.0 / 60.0), curObs.picture);
+					cfg, combined, combCount, curObs.dtFromPrevSec, curObs.picture);
 				if (cls.type == TrajectoryType::Impulse && cls.hasImpulse)
 				{
 					// Stitch outTrk onto inTrk while preserving inTrk's persistent ID!
@@ -2491,7 +2499,16 @@ namespace FastObjects
 		const FrameObservation& targetObs = ring_[targetSlot];
 		if (targetObs.cameraBridgeOnly)
 			return false;
-		const bool hasLookAhead = (targetSlot + 1 < ringCount_);
+		// Audit H1: look-ahead means an OBSERVED later frame (not a camera-only bridge, not a zero-duration repeat).
+		bool hasLookAhead = false;
+		for (int s = targetSlot + 1; s < ringCount_; ++s)
+		{
+			if (!ring_[s].cameraBridgeOnly && ring_[s].dtFromPrevSec > 0.0)
+			{
+				hasLookAhead = true;
+				break;
+			}
+		}
 		const bool causalMode = !hasLookAhead || targetObs.causalMode;
 		const double targetCx = targetObs.picture.Empty() ? 0.0 : targetObs.picture.CentreX();
 		const double targetCy = targetObs.picture.Empty() ? 0.0 : targetObs.picture.CentreY();
@@ -2501,7 +2518,16 @@ namespace FastObjects
 		if (targetSlot + 1 < ringCount_ && ring_[targetSlot + 1].dtFromPrevSec > 0.0)
 			pairSeconds = ring_[targetSlot + 1].dtFromPrevSec;
 		if (!(pairSeconds > 0.0))
-			pairSeconds = 1.0 / 60.0;
+		{
+			// M4 (vp-general-not-fixed): no measured pair duration -> abstain visibly; never assume 1/60 s.
+			outSet.count = 0;
+			outSet.abstainReason |= AbstainReason::UnknownPairDuration;
+			return false;
+		}
+		// M4: look-back span in seconds from the measured duration, capped by the ring (kWindowBackMax frames); the relock
+		// extension adds the occlusion coast span the same way.
+		const uint64_t backSpanFrames = FramesForSeconds(kWindowBackSec, pairSeconds, 2u, static_cast<uint32_t>(kWindowBackMax));
+		const uint64_t relockExtraFrames = FramesForSeconds(kOcclusionCoastSec, pairSeconds, 1u, static_cast<uint32_t>(kWindowBackMax));
 
 		outSet.count = 0;
 		outSet.diag.causalMode = causalMode;
@@ -2529,9 +2555,7 @@ namespace FastObjects
 			const bool extendRelockWindow = (trk.confirmed && trk.hasRelockFrame &&
 				targetFrameIndex >= trk.relockFrameIndex &&
 				targetFrameIndex <= trk.relockFrameIndex + 2u);
-			const uint64_t backSpan = extendRelockWindow
-				? static_cast<uint64_t>(kWindowBackMax + static_cast<int>(kMaxOcclusionCoastFrames))
-				: static_cast<uint64_t>(kWindowBackMax);
+			const uint64_t backSpan = extendRelockWindow ? (backSpanFrames + relockExtraFrames) : backSpanFrames;
 
 			WindowSample win[kWindowRingCapacity];
 			int winHistIdx[kWindowRingCapacity] = {};
@@ -2539,6 +2563,7 @@ namespace FastObjects
 			int targetPtIdx = -1;
 			uint64_t lastSeenFrameAtOrBeforeTarget = 0;
 			bool hasAtOrBeforeTarget = false;
+			bool hasAfterTarget = false;   // H1: the track itself was measured after t (its t -> t+1 vector is then not extrapolated)
 
 			for (int h = 0; h < trk.historyCount; ++h)
 			{
@@ -2607,6 +2632,8 @@ namespace FastObjects
 
 				if (pt.frameIndex == targetFrameIndex)
 					targetPtIdx = h;
+				if (pt.frameIndex > targetFrameIndex)
+					hasAfterTarget = true;
 				if (pt.frameIndex <= targetFrameIndex)
 				{
 					hasAtOrBeforeTarget = true;
@@ -2820,7 +2847,44 @@ namespace FastObjects
 			outTrk.disocclusionCapsule.y1 = outTrk.cy + outTrk.vy;
 			outTrk.disocclusionCapsule.radiusPx = outTrk.radiusPx;
 
+			// Audit H1 / vp-low-latency-vectors: the MEASURED backward displacement t-1 -> t (raw image coordinates of both frames).
+			outTrk.positionMeasured = (targetPtIdx >= 0);
+			if (targetPtIdx > 0 && targetFrameIndex > 0 &&
+				trk.history[targetPtIdx - 1].frameIndex + 1u == targetFrameIndex)
+			{
+				const BlobCandidate& b1 = trk.history[targetPtIdx].blob;
+				const BlobCandidate& b0 = trk.history[targetPtIdx - 1].blob;
+				outTrk.backVx = b1.cx - b0.cx;
+				outTrk.backVy = b1.cy - b0.cy;
+				outTrk.hasBackVector = true;
+			}
+
+			// M2: 1-sigma position uncertainty at t. Measured: the propagated measurement covariance of the target sample.
+			// Coasting: the cached WLS state's Gauss-Markov extrapolation over the coast time (position + velocity + acceleration).
+			{
+				double var = -1.0;
+				for (int w = 0; w < winCount; ++w)
+				{
+					if (winHistIdx[w] == targetPtIdx && targetPtIdx >= 0)
+					{
+						var = 0.5 * (win[w].covXX + win[w].covYY);
+						break;
+					}
+				}
+				if (var < 0.0 && trk.hasFittedState)
+				{
+					const double dtc = std::fmax(0.0, targetObs.timestampSec - trk.fittedTimestampSec);
+					var = trk.fittedPosVarPx2 + trk.fittedVelVarPx2PerSec2 * dtc * dtc +
+						0.25 * trk.fittedAccVarPx2PerSec4 * dtc * dtc * dtc * dtc;
+				}
+				if (var < 0.0)
+					var = static_cast<double>(outTrk.radiusPx) * static_cast<double>(outTrk.radiusPx);
+				outTrk.posSigmaPx = static_cast<float>(std::sqrt(std::fmax(var, 0.0)));
+			}
+
 			// Initial validity state machine (spec C.3: Coasting & Uncertain emit ZERO vectors to consumers).
+			// Audit H1: without look-ahead (no t+1 observation) the t -> t+1 vector is an extrapolation of the fitted model, so a
+			// track that would be Valid is Predicted: consumers that need a measured vector never receive it (they require Valid).
 			if (isCoastingAtTarget)
 			{
 				outTrk.state = ValidityState::Coasting;
@@ -2829,6 +2893,10 @@ namespace FastObjects
 			else if (targetCrossing || baseConfidence < cfg.minConfidence)
 			{
 				outTrk.state = ValidityState::Uncertain;
+			}
+			else if (causalMode || !hasAfterTarget)
+			{
+				outTrk.state = ValidityState::Predicted;
 			}
 			else
 			{
@@ -2862,9 +2930,9 @@ namespace FastObjects
 				{
 					a.flags |= TrackFlags::kCrossingAmbiguity;
 					b.flags |= TrackFlags::kCrossingAmbiguity;
-					if (a.state == ValidityState::Valid || a.state == ValidityState::Coasting)
+					if (a.state == ValidityState::Valid || a.state == ValidityState::Coasting || a.state == ValidityState::Predicted)
 						a.state = ValidityState::Uncertain;
-					if (b.state == ValidityState::Valid || b.state == ValidityState::Coasting)
+					if (b.state == ValidityState::Valid || b.state == ValidityState::Coasting || b.state == ValidityState::Predicted)
 						b.state = ValidityState::Uncertain;
 				}
 			}
@@ -2877,9 +2945,16 @@ namespace FastObjects
 		outSet.diag.ballisticTracks = 0;
 		outSet.diag.linearGlideTracks = 0;
 		outSet.diag.impulseTracks = 0;
+		outSet.diag.predictedTracks = 0;
 		for (uint32_t i = 0; i < outSet.count; ++i)
 		{
 			FastObjectTrack& outTrk = outSet.tracks[i];
+			if (outTrk.state == ValidityState::Predicted)
+			{
+				// H1: the prediction is kept (labelled, opt-in) but never counted as Valid and never fed to the session prior.
+				++outSet.diag.predictedTracks;
+				continue;
+			}
 			if (outTrk.state == ValidityState::Valid)
 			{
 				++outSet.diag.validTracks;
