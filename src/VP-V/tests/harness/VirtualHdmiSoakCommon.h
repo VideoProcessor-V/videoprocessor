@@ -1,0 +1,1732 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// Shared header-only RAII harness for the Exhaustive Virtual HDMI Soak Suite (Phases 7-13).
+// Leaves VirtualHdmiSoakTests.cpp (Phases 1-6) 100% unmodified.
+//
+// Key design contracts enforced here:
+//   - MUST-3: Physical window geometry guard (DisplayWindowGeometry::PhysicalCoordinates +
+//     WM_GETMINMAXINFO {8192, 8192} + hard-assert cv.width == opt.windowWidth && cv.height == opt.windowHeight).
+//   - MUST-5: Zero cross-DLL VramUsers reads; VRAM tracking uses IDXGIAdapter3::QueryVideoMemoryInfo.
+//   - MUST-7: WIC 16-bit PNG -> CapturedImage10, MakeDirectClip via HardwarePrerequisites::RequireOrSkip,
+//     bar-free center-crop decoder, MakeVideoState with explicit EOTF/ColorSpace/dolbyVisionTunnel.
+//   - MUST-8: Hermetic VP_SOAK_CUSTOM_DLL loader syncing VP_TEST_SHADER_DIR + fresh VP_TEST_SHADER_CACHE_DIR.
+//   - SHOULD-2: 2 ms sub-vsync consecutive-subframe capture polling verifying identical "source_sequence".
+//   - SHOULD-4: Exact emitted log token scanners (zero casing typos).
+//   - Phase 13: Crash-safe per-run manifest writer flushed to disk before run execution.
+
+#include "CppUnitTest.h"
+
+#include <atlbase.h>
+#include <dwmapi.h>
+#include <dxgi1_4.h>
+#include <psapi.h>
+#include <wincodec.h>
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+
+#include <ConfigFile.h>
+#include <DisplayMode.h>
+#include <DisplayWindowGeometry.h>
+#include <DolbyVisionTunnelSourceState.h>
+#include <HDRData.h>
+#include <IRenderer.h>
+#include <ITimingClock.h>
+#include <P210FrameLayout.h>
+#include <SubtitleRepositionMode.h>
+#include <UnifiedProfileRuntime.h>
+#include <VideoFrame.h>
+#include <VideoState.h>
+#include <dv_loopback/DvCaptureContainer.h>
+#include <dv_loopback/DvTunnelPacker.h>
+#include <vprenderer/LibplaceboRendererPluginApi.h>
+
+#include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakInvariants.h>
+#include <VP-V/tests/support/DolbyVisionTunnelSender.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/RealClipLibrary.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace SoakCommon
+{
+	using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+	inline std::mutex& LogMutex()
+	{
+		static std::mutex m;
+		return m;
+	}
+
+	inline std::vector<std::string>& LogLines()
+	{
+		static std::vector<std::string> lines;
+		return lines;
+	}
+
+	inline void __cdecl CaptureLogSink(const char* message)
+	{
+		std::lock_guard<std::mutex> guard(LogMutex());
+		LogLines().emplace_back(message ? message : "");
+	}
+
+	inline size_t CurrentLogCount()
+	{
+		std::lock_guard<std::mutex> guard(LogMutex());
+		return LogLines().size();
+	}
+
+	inline size_t CountCompletedCapturesInLog()
+	{
+		std::lock_guard<std::mutex> guard(LogMutex());
+		size_t n = 0;
+		for (const std::string& line : LogLines())
+			if (line.find("Rendered-output capture complete") != std::string::npos)
+				++n;
+		return n;
+	}
+
+	inline std::wstring WideOf(const std::string& s)
+	{
+		return std::wstring(s.begin(), s.end());
+	}
+
+	inline std::string UpperOf(std::string s)
+	{
+		for (size_t i = 0; i < s.size(); ++i)
+			s[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i])));
+		return s;
+	}
+
+	inline std::string SoakEnv(const char* name)
+	{
+		char* v = nullptr;
+		size_t n = 0;
+		std::string value;
+		if (_dupenv_s(&v, &n, name) == 0 && v)
+			value = v;
+		std::free(v);
+		return value;
+	}
+
+	inline void SetBothEnv(const char* name, const std::string* value)
+	{
+		if (value)
+		{
+			_putenv_s(name, value->c_str());
+			SetEnvironmentVariableA(name, value->c_str());
+		}
+		else
+		{
+			_putenv_s(name, "");
+			SetEnvironmentVariableA(name, nullptr);
+		}
+	}
+
+	class ScopedEnvVar
+	{
+	public:
+		ScopedEnvVar(const char* name, const std::string& nextValue)
+			: m_name(name)
+		{
+			char buf[4096] = {};
+			const DWORD got = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+			if (got > 0 && got < sizeof(buf))
+			{
+				m_hadPrev = true;
+				m_prev.assign(buf, got);
+			}
+			else
+			{
+				const std::string crt = SoakEnv(name);
+				if (!crt.empty())
+				{
+					m_hadPrev = true;
+					m_prev = crt;
+				}
+			}
+			SetBothEnv(m_name.c_str(), &nextValue);
+			if (m_name == "VP_DEBUG_COMPUTE_ONCE")
+				ComputeOnce::RefreshFromEnvironment();
+		}
+		~ScopedEnvVar()
+		{
+			SetBothEnv(m_name.c_str(), m_hadPrev ? &m_prev : nullptr);
+			if (m_name == "VP_DEBUG_COMPUTE_ONCE")
+				ComputeOnce::RefreshFromEnvironment();
+		}
+		ScopedEnvVar(const ScopedEnvVar&) = delete;
+		ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+	private:
+		std::string m_name;
+		std::string m_prev;
+		bool m_hadPrev = false;
+	};
+
+	inline std::string BinaryFolder()
+	{
+		char here[MAX_PATH] = {};
+		HMODULE self = nullptr;
+		GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCSTR>(&CaptureLogSink), &self);
+		GetModuleFileNameA(self, here, MAX_PATH);
+		const std::string binary(here);
+		return binary.substr(0, binary.find_last_of("\\/") + 1);
+	}
+
+	inline std::string StripTrailingSlash(std::string p)
+	{
+		while (!p.empty() && (p.back() == '\\' || p.back() == '/'))
+			p.pop_back();
+		return p;
+	}
+
+	inline std::string DirectoryOfPath(const std::string& path)
+	{
+		const size_t pos = path.find_last_of("\\/");
+		return pos == std::string::npos ? std::string() : path.substr(0, pos);
+	}
+
+	// Derives the matching shader root for a custom DLL path (MUST-8):
+	// if DLL sits inside "...\vprenderer\VideoProcessorVPRenderer.dll", returns "...";
+	// otherwise returns the DLL's own directory.
+	inline std::string CustomDllShaderRoot(const std::string& customDllPath)
+	{
+		const std::string overrideDir = StripTrailingSlash(SoakEnv("VP_SOAK_CUSTOM_SHADER_DIR"));
+		if (!overrideDir.empty())
+			return overrideDir;
+		std::string dllDir = StripTrailingSlash(DirectoryOfPath(customDllPath));
+		const size_t slash = dllDir.find_last_of("\\/");
+		if (slash != std::string::npos)
+		{
+			const std::string leaf = UpperOf(dllDir.substr(slash + 1));
+			if (leaf == "VPRENDERER")
+				return dllDir.substr(0, slash);
+		}
+		return dllDir;
+	}
+
+	inline void RemoveFolderTree(const std::string& folder)
+	{
+		WIN32_FIND_DATAA found{};
+		const HANDLE search = FindFirstFileA((folder + "\\*").c_str(), &found);
+		if (search != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				const std::string name = found.cFileName;
+				if (name == "." || name == "..") continue;
+				const std::string path = folder + "\\" + name;
+				if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+					RemoveFolderTree(path);
+				else
+				{
+					SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+					DeleteFileA(path.c_str());
+				}
+			} while (FindNextFileA(search, &found));
+			FindClose(search);
+		}
+		RemoveDirectoryA(folder.c_str());
+	}
+
+	class TempFolderScope
+	{
+	public:
+		explicit TempFolderScope(const std::string& suffix)
+		{
+			static std::atomic<uint64_t> s_seq{ 0 };
+			char tempPath[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, tempPath);
+			m_path = std::string(tempPath) + suffix + "-" + std::to_string(GetCurrentProcessId()) +
+				"-" + std::to_string(++s_seq);
+			RemoveFolderTree(m_path);
+			CreateDirectoryA(m_path.c_str(), nullptr);
+		}
+		~TempFolderScope()
+		{
+			RemoveFolderTree(m_path);
+		}
+		const std::string& Path() const { return m_path; }
+		TempFolderScope(const TempFolderScope&) = delete;
+		TempFolderScope& operator=(const TempFolderScope&) = delete;
+
+	private:
+		std::string m_path;
+	};
+
+	inline double ExactMonitorHz()
+	{
+		DEVMODEW mode{};
+		mode.dmSize = sizeof(mode);
+		if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+			return static_cast<double>(mode.dmDisplayFrequency);
+		return 60.0;
+	}
+
+	// -------------------------------------------------------------------------
+	// Process & DXGI Memory / Handle Telemetry (MUST-5: zero cross-DLL VramUsers)
+	// -------------------------------------------------------------------------
+	struct MemorySample
+	{
+		int frameIndex = 0;
+		double vramMiB = 0.0;
+		double workingSetMiB = 0.0;
+		double privateBytesMiB = 0.0;
+		uint32_t handleCount = 0;
+	};
+
+	inline double GetProcessPrivateBytesMiB()
+	{
+		PROCESS_MEMORY_COUNTERS_EX pmc{};
+		pmc.cb = sizeof(pmc);
+		const BOOL ok = GetProcessMemoryInfo(GetCurrentProcess(),
+			reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+		Assert::IsTrue(ok != FALSE, L"GetProcessMemoryInfo failed");
+		return static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
+	}
+
+	inline uint32_t GetCurrentProcessHandleCount()
+	{
+		DWORD count = 0;
+		const BOOL ok = ::GetProcessHandleCount(GetCurrentProcess(), &count);
+		Assert::IsTrue(ok != FALSE, L"GetProcessHandleCount failed");
+		return static_cast<uint32_t>(count);
+	}
+
+	class NvidiaAdapterMonitor
+	{
+	public:
+		bool Initialize(std::string& outName, std::string& error)
+		{
+			CComPtr<IDXGIFactory4> factory;
+			if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+			{
+				error = "CreateDXGIFactory1 failed";
+				return false;
+			}
+			for (UINT i = 0;; ++i)
+			{
+				CComPtr<IDXGIAdapter1> adapter;
+				if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND)
+					break;
+				DXGI_ADAPTER_DESC1 desc{};
+				if (FAILED(adapter->GetDesc1(&desc)))
+					continue;
+				if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+					continue;
+				std::string name;
+				for (const wchar_t* p = desc.Description; *p; ++p)
+					name.push_back(static_cast<char>(*p < 128 ? *p : '?'));
+				if (UpperOf(name).find("NVIDIA") != std::string::npos)
+				{
+					CComPtr<IDXGIAdapter3> adapter3;
+					if (SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&adapter3))))
+					{
+						m_adapter3 = adapter3;
+						m_name = name;
+						outName = name;
+						return true;
+					}
+				}
+			}
+			error = "no hardware NVIDIA DXGI adapter found";
+			return false;
+		}
+
+		double QueryLocalVramMiB() const
+		{
+			Assert::IsNotNull(m_adapter3.p, L"NvidiaAdapterMonitor::QueryLocalVramMiB called before Initialize");
+			DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+			const HRESULT hr = m_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+			Assert::IsTrue(SUCCEEDED(hr), L"IDXGIAdapter3::QueryVideoMemoryInfo failed");
+			const double mib = static_cast<double>(info.CurrentUsage) / (1024.0 * 1024.0);
+			Assert::IsTrue(mib > 0.0, L"IDXGIAdapter3::QueryVideoMemoryInfo reported 0.0 MiB local VRAM usage");
+			return mib;
+		}
+
+		static void QueryProcessRamMiB(double& workingSetMiB, double& privateMiB)
+		{
+			PROCESS_MEMORY_COUNTERS_EX pmc{};
+			pmc.cb = sizeof(pmc);
+			const BOOL ok = GetProcessMemoryInfo(GetCurrentProcess(),
+				reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+			Assert::IsTrue(ok != FALSE, L"GetProcessMemoryInfo failed");
+			workingSetMiB = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+			privateMiB = static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
+			Assert::IsTrue(workingSetMiB > 0.0 && privateMiB > 0.0,
+				L"GetProcessMemoryInfo reported 0.0 MiB process memory");
+		}
+
+		const std::string& Name() const { return m_name; }
+
+	private:
+		CComPtr<IDXGIAdapter3> m_adapter3;
+		std::string m_name;
+	};
+
+	// -------------------------------------------------------------------------
+	// MUST-3: Physical Offscreen Window Geometry Guard (WM_GETMINMAXINFO 8192x8192)
+	// -------------------------------------------------------------------------
+	inline LRESULT CALLBACK SoakPhysicalWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+	{
+		if (msg == WM_GETMINMAXINFO)
+		{
+			MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+			if (mmi)
+			{
+				mmi->ptMaxSize.x = 8192;
+				mmi->ptMaxSize.y = 8192;
+				mmi->ptMaxTrackSize.x = 8192;
+				mmi->ptMaxTrackSize.y = 8192;
+			}
+			return 0;
+		}
+		return DefWindowProcA(hwnd, msg, wp, lp);
+	}
+
+	inline HWND CreatePhysicalOffscreenWindow(int width, int height)
+	{
+		const DisplayWindowGeometry::PhysicalCoordinates physical(true);
+		WNDCLASSA wc{};
+		wc.lpfnWndProc = &SoakPhysicalWndProc;
+		wc.hInstance = GetModuleHandleA(nullptr);
+		wc.lpszClassName = "VpVirtualHdmiSoakPhysicalWindow";
+		RegisterClassA(&wc);
+		HWND hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
+			"VP Virtual HDMI Exhaustive Soak", WS_POPUP, -4000, -4000, width, height,
+			nullptr, nullptr, wc.hInstance, nullptr);
+		if (hwnd)
+		{
+			SetWindowPos(hwnd, nullptr, -4000, -4000, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+			ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+		}
+		return hwnd;
+	}
+
+	inline bool ResizePhysicalOffscreenWindow(HWND hwnd, int width, int height)
+	{
+		if (!hwnd)
+			return false;
+		const DisplayWindowGeometry::PhysicalCoordinates physical(true);
+		return SetWindowPos(hwnd, nullptr, 0, 0, width, height,
+			SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != FALSE;
+	}
+
+	// -------------------------------------------------------------------------
+	// Captured Sidecar JSON + WIC 16-bit PNG Loader (MUST-3 & MUST-7)
+	// -------------------------------------------------------------------------
+	struct CaptureVerification
+	{
+		bool valid = false;
+		std::string sha256;
+		std::string actualPixelTransfer;
+		uint64_t sourceSequence = 0;
+		uint64_t sourceFrameCounter = 0;
+		int width = 0;
+		int height = 0;
+		int minCode = 1023;
+		int maxCode = 0;
+		double meanCode = 0.0;
+		double stdDevCode = 0.0;
+	};
+
+	inline std::string ReadFileText(const std::string& path)
+	{
+		std::ifstream in(WideOf(path));
+		if (!in)
+			return std::string();
+		return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	}
+
+	inline std::string ParseJsonStringField(const std::string& json, const char* key)
+	{
+		const std::string needle = std::string("\"") + key + "\": \"";
+		const size_t at = json.find(needle);
+		if (at == std::string::npos)
+			return std::string();
+		const size_t start = at + needle.size();
+		const size_t end = json.find('"', start);
+		return end == std::string::npos ? std::string() : json.substr(start, end - start);
+	}
+
+	inline uint64_t ParseJsonUint64Field(const std::string& json, const char* key)
+	{
+		const std::string needle = std::string("\"") + key + "\": ";
+		const size_t at = json.find(needle);
+		if (at == std::string::npos)
+			return 0;
+		return std::strtoull(json.c_str() + at + needle.size(), nullptr, 10);
+	}
+
+	inline bool LoadWic16BitPngToImage10(const std::string& pngPath, SoakInvariants::CapturedImage10& outImg)
+	{
+		outImg = {};
+		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		CComPtr<IWICImagingFactory> factory;
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
+			return false;
+		CComPtr<IWICBitmapDecoder> decoder;
+		if (FAILED(factory->CreateDecoderFromFilename(WideOf(pngPath).c_str(), nullptr, GENERIC_READ,
+			WICDecodeMetadataCacheOnDemand, &decoder)))
+			return false;
+		CComPtr<IWICBitmapFrameDecode> frame;
+		if (FAILED(decoder->GetFrame(0, &frame)))
+			return false;
+		WICPixelFormatGUID format{};
+		if (FAILED(frame->GetPixelFormat(&format)))
+			return false;
+		const bool rgba = (format == GUID_WICPixelFormat64bppRGBA);
+		if (!rgba && format != GUID_WICPixelFormat48bppRGB)
+			return false;
+		const size_t channels = rgba ? 4u : 3u;
+		UINT uw = 0, uh = 0;
+		frame->GetSize(&uw, &uh);
+		if (uw == 0 || uh == 0)
+			return false;
+		std::vector<uint16_t> samples(static_cast<size_t>(uw) * static_cast<size_t>(uh) * channels);
+		if (FAILED(frame->CopyPixels(nullptr, static_cast<UINT>(uw * channels * 2u),
+			static_cast<UINT>(samples.size() * 2u), reinterpret_cast<BYTE*>(samples.data()))))
+			return false;
+
+		outImg.width = static_cast<int>(uw);
+		outImg.height = static_cast<int>(uh);
+		const size_t pixelCount = static_cast<size_t>(uw) * static_cast<size_t>(uh);
+		outImg.rgb.resize(pixelCount * 3u);
+		for (size_t i = 0; i < pixelCount; ++i)
+		{
+			outImg.rgb[i * 3u + 0u] = static_cast<uint16_t>(samples[i * channels + 0u] >> 6);
+			outImg.rgb[i * 3u + 1u] = static_cast<uint16_t>(samples[i * channels + 1u] >> 6);
+			outImg.rgb[i * 3u + 2u] = static_cast<uint16_t>(samples[i * channels + 2u] >> 6);
+		}
+		return true;
+	}
+
+	// Verifies JSON sidecar + 16-bit PNG pixels.
+	// MUST-3: When expectedWidth > 0 && expectedHeight > 0, hard-asserts exact pixel dimensions.
+	// When allowFlatImage == true (e.g. uniform-luma Shot B or LED cut probe), omits the spatial stdDev > 1.0 gate.
+	inline CaptureVerification VerifyCaptureJson(const std::string& jsonPath,
+		int expectedWidth = 0, int expectedHeight = 0,
+		SoakInvariants::CapturedImage10* outImage = nullptr,
+		bool allowFlatImage = false)
+	{
+		CaptureVerification v;
+		if (jsonPath.size() < 6)
+			return v;
+		const std::string jsonText = ReadFileText(jsonPath);
+		v.sha256 = ParseJsonStringField(jsonText, "raw_r10_sha256");
+		v.actualPixelTransfer = ParseJsonStringField(jsonText, "actual_pixel_transfer");
+		v.sourceSequence = ParseJsonUint64Field(jsonText, "source_sequence");
+		v.sourceFrameCounter = ParseJsonUint64Field(jsonText, "source_frame_counter");
+
+		const std::string pngPath = jsonPath.substr(0, jsonPath.size() - 5) + ".png";
+		SoakInvariants::CapturedImage10 img;
+		if (!LoadWic16BitPngToImage10(pngPath, img))
+			return v;
+
+		v.width = img.width;
+		v.height = img.height;
+
+		// MUST-3: Hard-assert physical window geometry matches captured pixel dimensions.
+		if (expectedWidth > 0 && expectedHeight > 0)
+		{
+			Assert::AreEqual(expectedWidth, v.width,
+				WideOf("MUST-3 capture width mismatch (OS/DPI clamped?): " + jsonPath).c_str());
+			Assert::AreEqual(expectedHeight, v.height,
+				WideOf("MUST-3 capture height mismatch (OS/DPI clamped?): " + jsonPath).c_str());
+		}
+
+		double sum = 0.0;
+		double sumSq = 0.0;
+		const size_t nSamples = img.rgb.size();
+		for (size_t i = 0; i < nSamples; ++i)
+		{
+			const int code = static_cast<int>(img.rgb[i]);
+			if (code < v.minCode) v.minCode = code;
+			if (code > v.maxCode) v.maxCode = code;
+			const double cd = static_cast<double>(code);
+			sum += cd;
+			sumSq += cd * cd;
+		}
+		const double dn = static_cast<double>(nSamples);
+		v.meanCode = sum / dn;
+		const double variance = (std::max)(0.0, (sumSq / dn) - (v.meanCode * v.meanCode));
+		v.stdDevCode = std::sqrt(variance);
+		if (allowFlatImage)
+			v.valid = (v.sha256.size() == 64);
+		else
+			v.valid = (v.sha256.size() == 64) && (v.maxCode > v.minCode) &&
+				((v.maxCode - v.minCode) >= 16) && (v.stdDevCode > 1.0);
+
+		if (outImage)
+			*outImage = std::move(img);
+		return v;
+	}
+
+	// -------------------------------------------------------------------------
+	// MUST-7: Asset Loaders, Bar-Free Center-Crop Decode & Explicit VideoState
+	// -------------------------------------------------------------------------
+	inline bool MakeDirectClip(const std::string& manifestRoot, const std::string& relPath,
+		int width, int height, int rateNum, int rateDen, const char* testName, RealClip::Clip& outClip)
+	{
+		outClip = {};
+		const std::string fullPath = StripTrailingSlash(manifestRoot) + "\\" + relPath;
+		const bool exists = RealClip::FileExists(fullPath);
+		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, testName, exists,
+			"direct footage asset missing: " + fullPath))
+			return false;
+		outClip.id = relPath;
+		outClip.path = relPath;
+		outClip.width = width;
+		outClip.height = height;
+		outClip.rateNum = rateNum;
+		outClip.rateDen = (std::max)(1, rateDen);
+		return true;
+	}
+
+	inline void PackRgb48ToR210(const std::vector<uint8_t>& rgb48, int width, int height, size_t rowBytes, std::vector<BYTE>& out)
+	{
+		out.assign(rowBytes * static_cast<size_t>(height), 0);
+		for (int y = 0; y < height; ++y)
+		{
+			uint32_t* dst = reinterpret_cast<uint32_t*>(out.data() + static_cast<size_t>(y) * rowBytes);
+			const uint16_t* src = reinterpret_cast<const uint16_t*>(rgb48.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 6u);
+			for (int x = 0; x < width; ++x)
+			{
+				const uint32_t r10 = static_cast<uint32_t>(src[x * 3 + 0] >> 6) & 0x3FFu;
+				const uint32_t g10 = static_cast<uint32_t>(src[x * 3 + 1] >> 6) & 0x3FFu;
+				const uint32_t b10 = static_cast<uint32_t>(src[x * 3 + 2] >> 6) & 0x3FFu;
+				const uint32_t packed = (r10 << 20) | (g10 << 10) | b10;
+				dst[x] = _byteswap_ulong(packed);
+			}
+		}
+	}
+
+	inline void PackRgb48ToR12L(const std::vector<uint8_t>& rgb48, int width, int height, size_t rowBytes, std::vector<BYTE>& out)
+	{
+		out.assign(rowBytes * static_cast<size_t>(height), 0);
+		const int groups = width / 8;
+		for (int y = 0; y < height; ++y)
+		{
+			uint8_t* dstRow = out.data() + static_cast<size_t>(y) * rowBytes;
+			const uint16_t* srcRow = reinterpret_cast<const uint16_t*>(rgb48.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 6u);
+			for (int g = 0; g < groups; ++g)
+			{
+				uint16_t c[24];
+				for (int k = 0; k < 24; ++k)
+					c[k] = static_cast<uint16_t>(srcRow[g * 24 + k] >> 4) & 0xFFFu;
+				uint8_t* d = dstRow + static_cast<size_t>(g) * 36u;
+				for (int pair = 0; pair < 12; ++pair)
+				{
+					const uint16_t a = c[pair * 2 + 0];
+					const uint16_t b = c[pair * 2 + 1];
+					d[pair * 3 + 0] = static_cast<uint8_t>(a & 0xFFu);
+					d[pair * 3 + 1] = static_cast<uint8_t>(((a >> 8) & 0x0Fu) | ((b & 0x0Fu) << 4));
+					d[pair * 3 + 2] = static_cast<uint8_t>((b >> 4) & 0xFFu);
+				}
+			}
+		}
+	}
+
+	// Decodes frames with optional bar-free center crop (MUST-7: increase,crop=W:H instead of decrease,pad).
+	inline bool DecodeClipFramesEx(const RealClip::Manifest& manifest, const RealClip::Clip& clip,
+		int width, int height, VideoFrameEncoding encoding, int count, bool barFreeCenterCrop,
+		std::vector<std::vector<BYTE>>& out, std::string& error)
+	{
+		out.clear();
+		RealClip::Decoder decoder;
+		std::ostringstream vf;
+		if (barFreeCenterCrop)
+		{
+			vf << "scale=" << width << ":" << height << ":force_original_aspect_ratio=increase,"
+			   << "crop=" << width << ":" << height;
+		}
+		else
+		{
+			vf << "scale=" << width << ":" << height << ":force_original_aspect_ratio=decrease,"
+			   << "pad=" << width << ":" << height << ":(ow-iw)/2:(oh-ih)/2:black";
+		}
+
+		std::string pixFmt;
+		size_t rawFrameBytes = 0;
+		size_t packedRowBytes = 0;
+		if (encoding == VideoFrameEncoding::P010)
+		{
+			pixFmt = "p010le";
+			P010FrameLayout layout{};
+			GetP010FrameLayout(static_cast<uint32_t>(width), static_cast<uint32_t>(height), layout);
+			rawFrameBytes = layout.frameBytes;
+		}
+		else if (encoding == VideoFrameEncoding::P210)
+		{
+			pixFmt = "p210le";
+			P210FrameLayout layout{};
+			GetP210FrameLayout(static_cast<uint32_t>(width), static_cast<uint32_t>(height), layout);
+			rawFrameBytes = layout.frameBytes;
+		}
+		else if (encoding == VideoFrameEncoding::BGRA_8BIT)
+		{
+			pixFmt = "bgra";
+			rawFrameBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+		}
+		else if (encoding == VideoFrameEncoding::R210)
+		{
+			pixFmt = "rgb48le";
+			rawFrameBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 6u;
+			packedRowBytes = static_cast<size_t>(((width + 63) / 64) * 256);
+		}
+		else if (encoding == VideoFrameEncoding::R12L)
+		{
+			pixFmt = "rgb48le";
+			rawFrameBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 6u;
+			packedRowBytes = static_cast<size_t>((width * 36) / 8);
+		}
+		else
+		{
+			error = "unsupported soak encoding";
+			return false;
+		}
+		vf << ",format=" << pixFmt;
+		if (!decoder.OpenRaw(manifest, clip, vf.str(), pixFmt, error))
+			return false;
+
+		std::vector<uint8_t> raw;
+		for (int i = 0; i < count && decoder.NextRaw(raw, rawFrameBytes); ++i)
+		{
+			if (encoding == VideoFrameEncoding::R210)
+			{
+				std::vector<BYTE> packed;
+				PackRgb48ToR210(raw, width, height, packedRowBytes, packed);
+				out.push_back(std::move(packed));
+			}
+			else if (encoding == VideoFrameEncoding::R12L)
+			{
+				std::vector<BYTE> packed;
+				PackRgb48ToR12L(raw, width, height, packedRowBytes, packed);
+				out.push_back(std::move(packed));
+			}
+			else
+			{
+				out.emplace_back(raw.begin(), raw.end());
+			}
+		}
+		decoder.Close();
+		if (out.empty())
+		{
+			error = "decoder returned 0 frames for " + clip.id;
+			return false;
+		}
+		return true;
+	}
+
+	inline void BurnSubtitleBoxP010(std::vector<BYTE>& p010, int width, int height,
+		int boxY, int boxHeight, int boxX, int boxWidth)
+	{
+		P010FrameLayout layout{};
+		if (!GetP010FrameLayout(static_cast<uint32_t>(width), static_cast<uint32_t>(height), layout) ||
+			p010.size() < layout.frameBytes)
+			return;
+		uint16_t* yPlane = reinterpret_cast<uint16_t*>(p010.data());
+		uint16_t* uvPlane = reinterpret_cast<uint16_t*>(p010.data() + layout.planeBytes);
+		const int y0 = (std::max)(0, boxY) & ~1;
+		const int y1 = (std::min)(height, boxY + boxHeight) & ~1;
+		const int x0 = (std::max)(0, boxX) & ~1;
+		const int x1 = (std::min)(width, boxX + boxWidth) & ~1;
+		for (int y = y0; y < y1; ++y)
+		{
+			uint16_t* yRow = yPlane + static_cast<size_t>(y) * static_cast<size_t>(width);
+			for (int x = x0; x < x1; ++x)
+			{
+				const bool glyph = ((x / 6) % 2 == 0) && ((y - y0) > 6 && (y1 - y) > 6);
+				const uint16_t luma10 = glyph ? 940u : 64u;
+				yRow[x] = static_cast<uint16_t>(luma10 << 6);
+			}
+		}
+		for (int cy = y0 / 2; cy < y1 / 2; ++cy)
+		{
+			uint16_t* uvRow = uvPlane + static_cast<size_t>(cy) * static_cast<size_t>(width);
+			for (int x = x0; x < x1; ++x)
+				uvRow[x] = static_cast<uint16_t>(512u << 6);
+		}
+	}
+
+	// MUST-7: Explicit EOTF, ColorSpace, and dolbyVisionTunnel VideoState builder.
+	inline VideoStateComPtr MakeVideoState(int width, int height, VideoFrameEncoding encoding,
+		int rateNum, int rateDen, EOTF eotf = EOTF::SDR, ColorSpace colorspace = ColorSpace::REC_709,
+		double maxCll = 1000.0, double maxFall = 250.0, bool dolbyVisionTunnel = false)
+	{
+		VideoStateComPtr state = new VideoState();
+		state->valid = true;
+		state->displayMode = std::make_shared<DisplayMode>(width, height, false, rateNum, rateDen);
+		state->videoFrameEncoding = encoding;
+		state->dolbyVisionTunnel = dolbyVisionTunnel;
+		if (dolbyVisionTunnel)
+		{
+			ApplyDolbyVisionTunnelSourceState(*state);
+		}
+		else if (eotf == EOTF::PQ || eotf == EOTF::HLG)
+		{
+			state->eotf = eotf;
+			state->colorspace = colorspace;
+			state->hdrData = std::make_shared<HDRData>();
+			state->hdrData->displayPrimaryRedX = ColorSpaceToCie1931RedX(colorspace);
+			state->hdrData->displayPrimaryRedY = ColorSpaceToCie1931RedY(colorspace);
+			state->hdrData->displayPrimaryGreenX = ColorSpaceToCie1931GreenX(colorspace);
+			state->hdrData->displayPrimaryGreenY = ColorSpaceToCie1931GreenY(colorspace);
+			state->hdrData->displayPrimaryBlueX = ColorSpaceToCie1931BlueX(colorspace);
+			state->hdrData->displayPrimaryBlueY = ColorSpaceToCie1931BlueY(colorspace);
+			state->hdrData->whitePointX = ColorSpaceToCie1931WpX(colorspace);
+			state->hdrData->whitePointY = ColorSpaceToCie1931WpY(colorspace);
+			state->hdrData->masteringDisplayMinLuminance = 0.0001;
+			state->hdrData->masteringDisplayMaxLuminance = maxCll;
+			state->hdrData->maxCll = maxCll;
+			state->hdrData->maxFall = maxFall;
+		}
+		else
+		{
+			state->eotf = eotf;
+			state->colorspace = colorspace;
+		}
+		return state;
+	}
+
+	// Builds a single Dolby Vision tunnel frame strictly in R210 or BGRA_8BIT (MUST-7 — never R12L!).
+	// Supports L1, L2 (trim target PQ + slope/offset/satGain), L5, L6, L8, and L11 (referenceModeFlag).
+	struct DvTunnelSpec
+	{
+		int width = 1920;
+		int height = 1080;
+		VideoFrameEncoding encoding = VideoFrameEncoding::R210; // R210 or BGRA_8BIT
+		uint16_t trimTargetPq = 3079; // 1000 nits PQ (12-bit: round(0.7518 * 4095) = 3079)
+		uint16_t l2Slope = 2176;
+		uint16_t l2Offset = 2048;
+		uint16_t l2SatGain = 2144;
+		bool includeL5 = false;
+		uint16_t l5TopBottom = 0;
+		bool includeL8 = false;
+		bool includeL11 = false;
+		bool l11ReferenceMode = false;
+		bool pqGreyscalePatches = false; // true -> 7 vertical nit columns (10, 50, 100, 203, 400, 700, 1000)
+		uint8_t sceneRefresh = 1;
+		int frameIndex = 0;
+	};
+
+	inline std::vector<BYTE> BuildDvTunnelFrame(const DvTunnelSpec& spec)
+	{
+		Assert::IsTrue(spec.encoding == VideoFrameEncoding::R210 || spec.encoding == VideoFrameEncoding::BGRA_8BIT,
+			L"MUST-7: DV tunnel frames must use R210 or BGRA_8BIT (never R12L)");
+
+		DvLoopback::IptPicture pic;
+		pic.Resize(static_cast<uint32_t>(spec.width), static_cast<uint32_t>(spec.height));
+
+		if (spec.pqGreyscalePatches)
+		{
+			static const double kNits[7] = { 10.0, 50.0, 100.0, 203.0, 400.0, 700.0, 1000.0 };
+			const int colW = (std::max)(16, spec.width / 7);
+			for (int y = 0; y < spec.height; ++y)
+			{
+				for (int x = 0; x < spec.width; ++x)
+				{
+					const int idx = (std::min)(6, x / colW);
+					const double pq12 = (SoakInvariants::NitsToPq10Bit(kNits[idx]) / 1023.0) * 4095.0;
+					pic.i[static_cast<size_t>(y) * static_cast<size_t>(spec.width) + static_cast<size_t>(x)] =
+						static_cast<uint16_t>(SoakInvariants::ClampDouble(pq12, 0.0, 4095.0));
+				}
+			}
+		}
+		else
+		{
+			const uint32_t shiftX = static_cast<uint32_t>(spec.frameIndex * 20);
+			for (int y = 0; y < spec.height; ++y)
+			{
+				for (int x = 0; x < spec.width; ++x)
+				{
+					const size_t p = static_cast<size_t>(y) * static_cast<size_t>(spec.width) + static_cast<size_t>(x);
+					const uint32_t sx = (static_cast<uint32_t>(x) + shiftX) % static_cast<uint32_t>(spec.width);
+					pic.i[p] = static_cast<uint16_t>(256u + (sx * 2800u) / static_cast<uint32_t>(spec.width) +
+						static_cast<uint32_t>((y * 3 + spec.frameIndex * 11) & 127));
+				}
+				for (int hx = 0; hx < spec.width / 2; ++hx)
+				{
+					const size_t cpIdx = static_cast<size_t>(y) * static_cast<size_t>(spec.width / 2) + static_cast<size_t>(hx);
+					pic.ct[cpIdx] = static_cast<uint16_t>(2048 + (((hx + spec.frameIndex * 3) & 63) - 32) * 3);
+					pic.cp[cpIdx] = static_cast<uint16_t>(2048 + (((y / 4 + spec.frameIndex * 5) & 63) - 32) * 3);
+				}
+			}
+		}
+
+		DvLoopback::DmFields dm = DvLoopback::DmFields::Ipt();
+		dm.sceneRefresh = spec.sceneRefresh;
+		dm.sourceMinPq = 62;
+		dm.sourceMaxPq = 3696;
+		dm.ext.push_back(DvLoopback::Ext::L1(62, 3079, 1400));
+		dm.ext.push_back(DvLoopback::Ext::L2(spec.trimTargetPq, spec.l2Slope, spec.l2Offset, 2048, 2048, spec.l2SatGain, 0));
+		if (spec.includeL5)
+			dm.ext.push_back(DvLoopback::Ext::L5(0, 0, spec.l5TopBottom, spec.l5TopBottom));
+		dm.ext.push_back(DvLoopback::Ext::L6(1000, 1, 1000, 250));
+		if (spec.includeL8)
+			dm.ext.push_back(DvLoopback::Ext::L8(1, spec.l2Slope, spec.l2Offset, 2048, 2048, spec.l2SatGain, 0));
+		if (spec.includeL11)
+			dm.ext.push_back(DvLoopback::Ext::L11(1, 0, spec.l11ReferenceMode));
+
+		DvLoopback::PacketHeader header{};
+		header.currentId = header.affectedId = static_cast<uint8_t>(1 + (spec.frameIndex % 4));
+		std::vector<uint8_t> rgb8;
+		Assert::IsTrue(DvLoopback::BuildTunnelRgb8(pic, dm, header, rgb8),
+			L"BuildDvTunnelFrame: BuildTunnelRgb8 failed");
+
+		DvLoopback::ContainerOptions container{};
+		container.encoding = spec.encoding;
+		if (spec.encoding == VideoFrameEncoding::R210)
+			container.rowBytes = static_cast<uint32_t>(((spec.width + 63) / 64) * 256);
+		else
+			container.rowBytes = static_cast<uint32_t>(spec.width * 4);
+		std::vector<BYTE> out;
+		DvLoopback::WrapRgb8(rgb8, static_cast<uint32_t>(spec.width), static_cast<uint32_t>(spec.height), container, out);
+		return out;
+	}
+
+	// -------------------------------------------------------------------------
+	// Callback, Clock, SourceBuffer & Live Config Apply
+	// -------------------------------------------------------------------------
+	struct SoakCallback : IRendererCallback
+	{
+		std::atomic<int> state{ -1 };
+		std::atomic<int> restarts{ 0 };
+		void OnRendererState(RendererState s, uint32_t) override { state = static_cast<int>(s); }
+		void OnRendererDetailString(const CString&, uint32_t) override {}
+		void OnRendererRestartRequired(uint32_t) override { ++restarts; }
+	};
+
+	struct SoakSourceBuffer : IUnknown
+	{
+		std::atomic<long> references{ 1 };
+		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
+		{
+			if (riid == __uuidof(IUnknown)) { *out = this; AddRef(); return S_OK; }
+			*out = nullptr;
+			return E_NOINTERFACE;
+		}
+		ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++references); }
+		ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(--references); }
+	};
+
+	struct SoakClock : ITimingClock
+	{
+		timingclocktime_t TimingClockNow() override
+		{
+			LARGE_INTEGER now{};
+			QueryPerformanceCounter(&now);
+			return now.QuadPart;
+		}
+		timingclocktime_t TimingClockTicksPerSecond() const override
+		{
+			LARGE_INTEGER freq{};
+			QueryPerformanceFrequency(&freq);
+			return freq.QuadPart;
+		}
+		const TCHAR* TimingClockDescription() override { return TEXT("soak QPC"); }
+	};
+
+	inline void PumpWindowMessages()
+	{
+		MSG msg{};
+		while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&msg);
+			DispatchMessageA(&msg);
+		}
+	}
+
+	inline void ApplyConfigLiveOrAssert(IVideoRenderer& renderer, const std::string& cfgFilePath,
+		bool& outRestart, bool& outLive, const std::string& context)
+	{
+		ConfigFile nextCfg;
+		Assert::IsTrue(nextCfg.Load(cfgFilePath),
+			WideOf(context + ": ConfigFile::Load failed on " + cfgFilePath).c_str());
+		std::string err;
+		UnifiedProfileRuntime::Runtime rt;
+		Assert::IsTrue(rt.Initialize(nextCfg, {}, err),
+			WideOf(context + ": UnifiedProfileRuntime::Initialize failed: " + err).c_str());
+		const auto snap = rt.GetSnapshot();
+		Assert::IsTrue(snap != nullptr, WideOf(context + ": GetSnapshot returned null").c_str());
+		CString active;
+		outRestart = false;
+		outLive = false;
+		Assert::IsTrue(renderer.ApplyApplicationState(*snap, active, outRestart, outLive),
+			WideOf(context + ": ApplyApplicationState returned false (" +
+				std::string(CStringA(active).GetString()) + ")").c_str());
+	}
+
+	// -------------------------------------------------------------------------
+	// MUST-8: Hermetic Custom DLL + Shader Dir + Cache Isolation Scope
+	// -------------------------------------------------------------------------
+	struct HermeticCustomDllScope
+	{
+		std::string effectiveDllPath;
+		std::unique_ptr<TempFolderScope> isolatedCacheFolder;
+		std::unique_ptr<ScopedEnvVar> shaderDirGuard;
+		std::unique_ptr<ScopedEnvVar> cacheDirGuard;
+
+		explicit HermeticCustomDllScope(const std::string& explicitCustomDll = std::string())
+		{
+			effectiveDllPath = explicitCustomDll.empty() ? SoakEnv("VP_SOAK_CUSTOM_DLL") : explicitCustomDll;
+			if (!effectiveDllPath.empty())
+			{
+				const std::string shaderRoot = CustomDllShaderRoot(effectiveDllPath);
+				if (!shaderRoot.empty())
+					shaderDirGuard.reset(new ScopedEnvVar("VP_TEST_SHADER_DIR", shaderRoot));
+				isolatedCacheFolder.reset(new TempFolderScope("vp-soak-custom-dll-cache"));
+				CreateDirectoryA((isolatedCacheFolder->Path() + "\\vprenderer").c_str(), nullptr);
+				cacheDirGuard.reset(new ScopedEnvVar("VP_TEST_SHADER_CACHE_DIR", isolatedCacheFolder->Path()));
+			}
+		}
+	};
+
+	// -------------------------------------------------------------------------
+	// SoakRendererHandle (RAII, MUST-3 Physical Geometry, MUST-8 Hermetic DLL)
+	// -------------------------------------------------------------------------
+	struct SoakRendererHandle
+	{
+		using CreateFn = IVideoRenderer* (__cdecl*)(IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
+			VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
+		using DestroyFn = void(__cdecl*)(IVideoRenderer*);
+
+		HMODULE dll = nullptr;
+		DestroyFn destroyFn = nullptr;
+		IVideoRenderer* renderer = nullptr;
+		IVideoRenderer* extension = nullptr;
+		HWND hwnd = nullptr;
+		bool ownsHwnd = true;
+		bool started = false;
+		SoakCallback callback;
+		SoakClock clock;
+		std::unique_ptr<HermeticCustomDllScope> customScope;
+
+		~SoakRendererHandle() { Close(); }
+
+		void Close()
+		{
+			if (renderer)
+			{
+				if (started)
+					renderer->Stop();
+				if (destroyFn)
+					destroyFn(renderer);
+				renderer = nullptr;
+				extension = nullptr;
+				started = false;
+			}
+			if (hwnd && ownsHwnd)
+			{
+				DestroyWindow(hwnd);
+			}
+			hwnd = nullptr;
+			ownsHwnd = true;
+			customScope.reset();
+		}
+
+		bool ResizeWindow(int newWidth, int newHeight)
+		{
+			if (!hwnd)
+				return false;
+			const bool ok = ResizePhysicalOffscreenWindow(hwnd, newWidth, newHeight);
+			PumpWindowMessages();
+			if (ok && renderer)
+				renderer->OnSize();
+			return ok;
+		}
+
+		bool Open(const std::string& configPath, int windowWidth, int windowHeight, size_t queueCapacity,
+			const std::string& customDllPath = std::string(), HWND externalHwnd = nullptr, bool keepExternalHwnd = false)
+		{
+			{
+				std::lock_guard<std::mutex> guard(LogMutex());
+				LogLines().clear();
+			}
+			customScope.reset(new HermeticCustomDllScope(customDllPath));
+			const std::string folder = BinaryFolder();
+			const std::string dllPath = customScope->effectiveDllPath.empty()
+				? (folder + "vprenderer\\VideoProcessorVPRenderer.dll")
+				: customScope->effectiveDllPath;
+			dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			if (!dll)
+				return false;
+			const CreateFn createFn = reinterpret_cast<CreateFn>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
+			destroyFn = reinterpret_cast<DestroyFn>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
+			if (!createFn || !destroyFn)
+				return false;
+			std::string attachReason;
+			const bool attached = Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason);
+
+			if (externalHwnd != nullptr)
+			{
+				hwnd = externalHwnd;
+				ownsHwnd = !keepExternalHwnd;
+				ResizePhysicalOffscreenWindow(hwnd, windowWidth, windowHeight);
+			}
+			else
+			{
+				hwnd = CreatePhysicalOffscreenWindow(windowWidth, windowHeight);
+				if (!hwnd)
+					return false;
+				ownsHwnd = true;
+			}
+
+			renderer = createFn(&callback, 1, hwnd, &clock, true, queueCapacity,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, configPath.c_str(), &CaptureLogSink);
+			if (!renderer)
+				return false;
+			extension = attached ? renderer : nullptr;
+			// MUST-8: Hard-assert extension attached cleanly when VP-V DLL is loaded.
+			Assert::IsNotNull(extension,
+				WideOf("MUST-8: Vpv::PluginGuard::Attach failed on " + dllPath + " (" + attachReason + ")").c_str());
+			return true;
+		}
+	};
+
+	// -------------------------------------------------------------------------
+	// Log Diagnostic Parsing (SHOULD-4 exact tokens + MUST-4 LED gain parser)
+	// -------------------------------------------------------------------------
+	struct LatencySample
+	{
+		int frameIndex = 0;
+		double exitLatencyMs = 0.0;
+		size_t queueDepth = 0;
+	};
+
+	struct ExactLogTokenCounts
+	{
+		int slotReleaseExactOrderErrors = 0;   // "slot-release exact-order errors"
+		int orderError = 0;                    // "order_error"
+		int fillDeclined = 0;                  // "fill_declined"
+		int computeOnceDuplicate = 0;          // "Compute-once DUPLICATE"
+		int computeOnceGpuUnattributed = 0;    // "Compute-once gpu UNATTRIBUTED"
+		int ditherNeedFallbackTransitions = 0; // "Fallbacks engaged: dither_need"
+	};
+
+	struct SoakLegResult
+	{
+		bool created = false;
+		bool presented = false;
+		int framesSent = 0;
+		int restarts = 0;
+		double stopAndDestroyMs = 0.0;
+		std::string adapterName;
+		std::vector<std::string> log;
+		std::vector<std::string> captureJsons;
+		std::vector<double> gpuMs;
+		std::vector<double> cpuRenderMs;
+		std::vector<MemorySample> memorySamples;
+		std::vector<LatencySample> latencySamples;
+		std::string dejudderStatus;
+		std::string sourceStatus;
+		std::string ledStatus;
+		std::string fallbacksStatus;
+		std::string vpModuleStatus;
+		int shaderCacheLoadedObjects = -1;
+		int shaderCacheSavedObjects = -1;
+		long long gpuPasses = -1;
+		long long gpuUnattributed = -1;
+		std::string gpuUnattributedDetail;
+		int postWarmupShaderCompiles = 0;
+		int logErrorsOrNans = 0;
+		uint64_t finalGpuSourceSeq = 0;
+		uint64_t droppedFrames = 0;
+		ExactLogTokenCounts exactTokens;
+		std::string errorDetail;
+	};
+
+	inline std::string ParseAdapterNameFromLog(const std::vector<std::string>& log)
+	{
+		const std::string dxgiKey = "libplacebo DXGI adapter: name=";
+		const std::string initKey = "libplacebo initialized: D3D11 on ";
+		for (const std::string& line : log)
+		{
+			const size_t at = line.find(dxgiKey);
+			if (at != std::string::npos)
+			{
+				const size_t from = at + dxgiKey.size();
+				const size_t end = line.find(" luid=", from);
+				return line.substr(from, end == std::string::npos ? std::string::npos : end - from);
+			}
+		}
+		for (const std::string& line : log)
+		{
+			const size_t at = line.find(initKey);
+			if (at != std::string::npos)
+			{
+				const size_t from = at + initKey.size();
+				const size_t comma = line.find(',', from);
+				return line.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+			}
+		}
+		return std::string();
+	}
+
+	// MUST-4: Parses "picture gain on <G>" (DynamicDriveHost.cpp:896).
+	inline bool ParseLedDrivePictureGain(const std::string& ledStatus, double& outGain, bool& outOn)
+	{
+		outGain = 1.0;
+		outOn = false;
+		const size_t at = ledStatus.find("picture gain ");
+		if (at == std::string::npos)
+			return false;
+		const char* p = ledStatus.c_str() + at + 13;
+		if (std::strncmp(p, "on ", 3) == 0)
+		{
+			outOn = true;
+			outGain = std::strtod(p + 3, nullptr);
+			return true;
+		}
+		if (std::strncmp(p, "off ", 4) == 0)
+		{
+			outOn = false;
+			outGain = std::strtod(p + 4, nullptr);
+			return true;
+		}
+		return false;
+	}
+
+	inline bool ParseLedDriveLastSentLight(const std::string& ledStatus, int& outLight)
+	{
+		outLight = 255;
+		const size_t at = ledStatus.find("light last sent ");
+		if (at == std::string::npos)
+			return false;
+		outLight = std::atoi(ledStatus.c_str() + at + 16);
+		return true;
+	}
+
+	inline bool LogContains(const std::vector<std::string>& log, const char* needle)
+	{
+		for (const std::string& line : log)
+			if (line.find(needle) != std::string::npos)
+				return true;
+		return false;
+	}
+
+	inline void ParseLogDiagnostics(const std::vector<std::string>& log, size_t warmupLogMark, SoakLegResult& out)
+	{
+		out.adapterName = ParseAdapterNameFromLog(log);
+		for (size_t i = 0; i < log.size(); ++i)
+		{
+			const std::string& line = log[i];
+			size_t at = line.find("libplacebo persistent shader cache loaded: ");
+			if (at != std::string::npos)
+				out.shaderCacheLoadedObjects = std::atoi(line.c_str() + at + 43);
+
+			at = line.find("libplacebo persistent shader cache saved: ");
+			if (at != std::string::npos)
+				out.shaderCacheSavedObjects = std::atoi(line.c_str() + at + 42);
+
+			// SHOULD-4 exact token scanners
+			if (line.find("slot-release exact-order errors") != std::string::npos)
+				++out.exactTokens.slotReleaseExactOrderErrors;
+			if (line.find("order_error") != std::string::npos)
+				++out.exactTokens.orderError;
+			if (line.find("fill_declined") != std::string::npos)
+				++out.exactTokens.fillDeclined;
+			if (line.find("Compute-once DUPLICATE") != std::string::npos)
+				++out.exactTokens.computeOnceDuplicate;
+			if (line.find("Compute-once gpu UNATTRIBUTED") != std::string::npos)
+			{
+				++out.exactTokens.computeOnceGpuUnattributed;
+				out.gpuUnattributedDetail += line.substr(line.find("Compute-once gpu UNATTRIBUTED")) + "; ";
+			}
+			if (i >= warmupLogMark && line.find("Fallbacks engaged: dither_need") != std::string::npos)
+				++out.exactTokens.ditherNeedFallbackTransitions;
+
+			at = line.find("Compute-once summary ");
+			if (at != std::string::npos)
+			{
+				const size_t gp = line.find(" gpu-passes ", at);
+				const size_t gu = line.find(" gpu-unattributed ", at);
+				if (gp != std::string::npos)
+					out.gpuPasses = std::atoll(line.c_str() + gp + 12);
+				if (gu != std::string::npos)
+					out.gpuUnattributed = std::atoll(line.c_str() + gu + 18);
+			}
+
+			at = line.find("Rendered-output capture complete");
+			if (at != std::string::npos)
+			{
+				const size_t m = line.find("metadata=", at);
+				if (m != std::string::npos)
+				{
+					const size_t end = line.find(" raw_bytes=", m);
+					out.captureJsons.push_back(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
+				}
+			}
+
+			if (i >= warmupLogMark)
+			{
+				const bool isCompile =
+					(line.find("Spent ") != std::string::npos &&
+					 (line.find("compiling") != std::string::npos ||
+					  line.find("translating") != std::string::npos ||
+					  line.find("creating pipeline") != std::string::npos ||
+					  line.find("shader") != std::string::npos)) ||
+					line.find("Re-base shader warm-up") != std::string::npos ||
+					line.find("Compiling shader") != std::string::npos;
+				if (isCompile)
+					++out.postWarmupShaderCompiles;
+			}
+
+			if (line.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos ||
+				line.find("DXGI_ERROR_DEVICE_RESET") != std::string::npos ||
+				line.find("E_OUTOFMEMORY") != std::string::npos ||
+				line.find("pl_pass_run failed") != std::string::npos ||
+				line.find("NaN") != std::string::npos ||
+				line.find("-nan") != std::string::npos)
+			{
+				++out.logErrorsOrNans;
+				if (out.errorDetail.empty())
+					out.errorDetail = line;
+			}
+		}
+	}
+
+	inline std::string LogTail(const std::vector<std::string>& log, size_t maxLines = 25)
+	{
+		std::string out;
+		const size_t from = log.size() > maxLines ? log.size() - maxLines : 0;
+		for (size_t i = from; i < log.size(); ++i)
+			out += "  | " + log[i] + "\n";
+		return out;
+	}
+
+	// -------------------------------------------------------------------------
+	// RunSoakLeg: Unified Runner with Sub-Vsync Poll (SHOULD-2) & Telemetry
+	// -------------------------------------------------------------------------
+	struct FrameAction
+	{
+		bool send = true;
+		bool resetBefore = false;
+		uint64_t overrideSeq = 0;
+		int stallAfterMs = 0;
+		const std::vector<BYTE>* customBuffer = nullptr;
+	};
+
+	struct SoakLegOptions
+	{
+		std::string name;
+		std::string configText;
+		std::string capturePath = "gpu";
+		int width = 1920;
+		int height = 1080;
+		int windowWidth = 1920;
+		int windowHeight = 1080;
+		VideoFrameEncoding encoding = VideoFrameEncoding::P010;
+		int rateNum = 24000;
+		int rateDen = 1001;
+		int framePeriodMs = 18;
+		int totalFrames = 24;
+		int warmupFrames = 6;
+		EOTF eotf = EOTF::SDR;
+		ColorSpace colorspace = ColorSpace::REC_709;
+		double maxCll = 1000.0;
+		double maxFall = 250.0;
+		bool dolbyVisionTunnel = false;
+		bool subtitleRelocation = false;
+		bool applySnapshotBeforeBuild = false;
+		bool plainConfig = false;
+		bool resetLatchAroundRun = true;
+		bool allowOccludedOffscreen = false;
+		std::string customDllPath;
+		HWND reuseHwnd = nullptr;
+		bool keepHwndOnClose = false;
+		std::vector<int> captureAtFrames;
+		// SHOULD-2: frames where two consecutive subframes are captured via 2 ms sub-vsync polling
+		std::vector<int> subVsyncCapturePairAtFrames;
+		int memorySampleStride = 0;
+		int latencySampleStride = 0;
+		std::function<FrameAction(int frameIdx, SoakRendererHandle& handle, VideoStateComPtr& state, std::vector<BYTE>& slotBuf)> onFrame;
+		std::function<void(SoakRendererHandle& handle, VideoStateComPtr& state)> afterLastFrame;
+	};
+
+	inline SoakLegResult RunSoakLeg(const SoakLegOptions& opt, const std::vector<std::vector<BYTE>>& framePool,
+		const NvidiaAdapterMonitor& nvMon, const std::string& configPath)
+	{
+		SoakLegResult res;
+		{
+			std::ofstream cfg(configPath, std::ios::trunc);
+			if (opt.plainConfig)
+				cfg << "[general]\npersist_profile_selection: false\n" << opt.configText;
+			else
+				cfg << "[general]\npersist_profile_selection: false\n"
+					<< "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: " << opt.capturePath << "\n"
+					<< opt.configText;
+		}
+
+		SoakRendererHandle handle;
+		if (!handle.Open(configPath, opt.windowWidth, opt.windowHeight, 8, opt.customDllPath, opt.reuseHwnd, opt.keepHwndOnClose))
+		{
+			res.errorDetail = "failed to open renderer DLL/window for " + opt.name;
+			return res;
+		}
+		res.created = true;
+
+		VideoStateComPtr state = MakeVideoState(opt.width, opt.height, opt.encoding, opt.rateNum, opt.rateDen,
+			opt.eotf, opt.colorspace, opt.maxCll, opt.maxFall, opt.dolbyVisionTunnel);
+		Assert::IsTrue(handle.renderer->OnVideoState(state),
+			WideOf(opt.name + ": initial OnVideoState rejected").c_str());
+
+		if (opt.applySnapshotBeforeBuild)
+		{
+			if (opt.resetLatchAroundRun)
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+			bool restart = false, live = false;
+			ApplyConfigLiveOrAssert(*handle.renderer, configPath, restart, live, opt.name + " pre-Build snapshot");
+		}
+
+		handle.renderer->Build();
+		handle.renderer->SetRenderLoadDisplayRefreshRate(ExactMonitorHz());
+		handle.renderer->SetQueueFramePolicy(2, 3, true);
+		if (opt.subtitleRelocation)
+			handle.renderer->SetSubtitleRepositioningMode(SubtitleRepositionMode::ADVANCED);
+		handle.renderer->Start();
+		handle.started = true;
+
+		const size_t expectedBytes = static_cast<size_t>(state->BytesPerFrame());
+		const size_t ringCount = 16;
+		std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(expectedBytes, 0));
+		std::vector<SoakSourceBuffer> buffers(ringCount);
+
+		const double ticksPerUs = static_cast<double>(handle.clock.TimingClockTicksPerSecond()) / 1e6;
+		const timingclocktime_t startTicks = handle.clock.TimingClockNow();
+		const auto period = std::chrono::milliseconds((std::max)(1, opt.framePeriodMs));
+		const bool allowOccluded = opt.allowOccludedOffscreen || (SoakEnv("VP_TEST_ALLOW_OCCLUDED_DESKTOP") == "1");
+
+		uint64_t seq = 0;
+		int64_t logicalTick = 0;
+		{
+			std::vector<BYTE> primeBuf(expectedBytes, 0);
+			if (!framePool.empty())
+				std::memcpy(primeBuf.data(), framePool[0].data(), (std::min)(framePool[0].size(), primeBuf.size()));
+			else if (opt.onFrame)
+				opt.onFrame(0, handle, state, primeBuf);
+
+			const auto syncDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+			auto nextSync = std::chrono::steady_clock::now();
+			auto isReady = [&]() -> bool {
+				if (handle.renderer->HasPresentedLiveFrame())
+					return true;
+				if (allowOccluded)
+				{
+					RendererRenderLoad load{};
+					if (handle.renderer->GetRenderLoad(load) && load.gpuValid && load.latestGpuSourceSequence >= 2)
+						return true;
+				}
+				return false;
+			};
+			while (!isReady() && std::chrono::steady_clock::now() < syncDeadline)
+			{
+				const size_t slot = static_cast<size_t>(logicalTick) % ringCount;
+				std::memcpy(ring[slot].data(), primeBuf.data(), expectedBytes);
+				++seq;
+				const timingclocktime_t stamp = startTicks +
+					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * opt.framePeriodMs * 1000LL) * ticksPerUs);
+				VideoFrame vf(ring[slot].data(), seq, stamp, &buffers[slot], stamp);
+				handle.renderer->OnVideoFrame(vf);
+				++logicalTick;
+				PumpWindowMessages();
+				nextSync += period;
+				std::this_thread::sleep_until(nextSync);
+			}
+		}
+
+		auto loopStart = std::chrono::steady_clock::now();
+		uint64_t lastGpuSeq = 0;
+		size_t capturesRequested = 0;
+		size_t warmupLogMark = 0;
+
+		for (int f = 0; f < opt.totalFrames; ++f)
+		{
+			if (f == opt.warmupFrames)
+				warmupLogMark = CurrentLogCount();
+
+			const size_t slot = static_cast<size_t>(logicalTick) % ringCount;
+			std::vector<BYTE>& slotBuf = ring[slot];
+			FrameAction action;
+			if (opt.onFrame)
+			{
+				action = opt.onFrame(f, handle, state, slotBuf);
+			}
+			else if (!framePool.empty())
+			{
+				const std::vector<BYTE>& src = framePool[static_cast<size_t>(f) % framePool.size()];
+				std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+			}
+
+			if (action.resetBefore)
+			{
+				handle.renderer->Reset();
+				Assert::IsTrue(handle.renderer->OnVideoState(state),
+					WideOf(opt.name + ": OnVideoState after Reset failed").c_str());
+			}
+
+			if (action.send)
+			{
+				if (action.overrideSeq > 0)
+					seq = action.overrideSeq;
+				else
+					++seq;
+
+				const BYTE* payload = action.customBuffer ? action.customBuffer->data() : slotBuf.data();
+				const timingclocktime_t stamp = startTicks +
+					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * opt.framePeriodMs * 1000LL) * ticksPerUs);
+				VideoFrame vf(const_cast<BYTE*>(payload), seq, stamp, &buffers[slot], stamp);
+				handle.renderer->OnVideoFrame(vf);
+				++res.framesSent;
+			}
+			++logicalTick;
+
+			// Normal single-shot captures
+			for (size_t ci = 0; ci < opt.captureAtFrames.size(); ++ci)
+			{
+				if (opt.captureAtFrames[ci] == f)
+				{
+					CString capStatus;
+					if (handle.renderer->RequestRenderedOutputCapture(capStatus))
+						++capturesRequested;
+					else
+					{
+						for (int retry = 0; retry < 15; ++retry)
+						{
+							PumpWindowMessages();
+							std::this_thread::sleep_for(std::chrono::milliseconds(40));
+							if (handle.renderer->RequestRenderedOutputCapture(capStatus))
+							{
+								++capturesRequested;
+								break;
+							}
+						}
+					}
+				}
+			}
+
+			// SHOULD-2: Sub-vsync 2 ms polling loop to capture two consecutive subframes of the SAME source frame.
+			for (size_t si = 0; si < opt.subVsyncCapturePairAtFrames.size(); ++si)
+			{
+				if (opt.subVsyncCapturePairAtFrames[si] == f)
+				{
+					const size_t baseCompleted = CountCompletedCapturesInLog();
+					CString capStatus;
+					if (handle.renderer->RequestRenderedOutputCapture(capStatus))
+					{
+						++capturesRequested;
+						const auto subDeadline = std::chrono::steady_clock::now() +
+							std::chrono::milliseconds((std::max)(42, opt.framePeriodMs));
+						bool queuedSecond = false;
+						while (std::chrono::steady_clock::now() < subDeadline)
+						{
+							PumpWindowMessages();
+							if (!queuedSecond && CountCompletedCapturesInLog() > baseCompleted)
+							{
+								if (handle.renderer->RequestRenderedOutputCapture(capStatus))
+								{
+									++capturesRequested;
+									queuedSecond = true;
+									break;
+								}
+							}
+							std::this_thread::sleep_for(std::chrono::milliseconds(2));
+						}
+						if (!queuedSecond)
+						{
+							// Fallback retry if first capture finishes just past single hold window
+							for (int retry = 0; retry < 25; ++retry)
+							{
+								PumpWindowMessages();
+								if (handle.renderer->RequestRenderedOutputCapture(capStatus))
+								{
+									++capturesRequested;
+									break;
+								}
+								std::this_thread::sleep_for(std::chrono::milliseconds(2));
+							}
+						}
+					}
+				}
+			}
+
+			PumpWindowMessages();
+
+			if (f >= opt.warmupFrames)
+			{
+				RendererRenderLoad load{};
+				if (handle.renderer->GetRenderLoad(load))
+				{
+					if (load.gpuValid && load.latestGpuSourceSequence != lastGpuSeq && load.gpu.last > 0.0)
+					{
+						lastGpuSeq = load.latestGpuSourceSequence;
+						res.finalGpuSourceSeq = lastGpuSeq;
+						res.gpuMs.push_back(load.gpu.last);
+					}
+					if (load.valid && load.render.last > 0.0)
+						res.cpuRenderMs.push_back(load.render.last);
+				}
+				if (opt.memorySampleStride > 0 && ((f - opt.warmupFrames) % opt.memorySampleStride == 0))
+				{
+					MemorySample ms;
+					ms.frameIndex = f - opt.warmupFrames;
+					ms.vramMiB = nvMon.QueryLocalVramMiB();
+					NvidiaAdapterMonitor::QueryProcessRamMiB(ms.workingSetMiB, ms.privateBytesMiB);
+					ms.handleCount = GetCurrentProcessHandleCount();
+					res.memorySamples.push_back(ms);
+				}
+				if (opt.latencySampleStride > 0 && ((f - opt.warmupFrames) % opt.latencySampleStride == 0))
+				{
+					LatencySample ls;
+					ls.frameIndex = f - opt.warmupFrames;
+					ls.exitLatencyMs = handle.renderer->ExitLatencyMs();
+					ls.queueDepth = handle.renderer->GetFrameQueueSize();
+					res.latencySamples.push_back(ls);
+				}
+			}
+
+			if (action.stallAfterMs > 0)
+			{
+				const auto stallEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(action.stallAfterMs);
+				while (std::chrono::steady_clock::now() < stallEnd)
+				{
+					PumpWindowMessages();
+					std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				}
+				loopStart += std::chrono::milliseconds(action.stallAfterMs);
+			}
+
+			std::this_thread::sleep_until(loopStart + period * (f + 1));
+		}
+
+		const size_t wantedCaptures = opt.captureAtFrames.size() + opt.subVsyncCapturePairAtFrames.size() * 2u;
+		if (wantedCaptures > 0)
+		{
+			Assert::AreEqual(wantedCaptures, capturesRequested,
+				WideOf(opt.name + ": failed to accept all requested rendered-output captures").c_str());
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			int extraNudge = 0;
+			while (CountCompletedCapturesInLog() < wantedCaptures && std::chrono::steady_clock::now() < deadline)
+			{
+				PumpWindowMessages();
+				if (!framePool.empty() && extraNudge < 30)
+				{
+					++seq;
+					const size_t slot = static_cast<size_t>(opt.totalFrames + extraNudge) % ringCount;
+					const std::vector<BYTE>& src = framePool[static_cast<size_t>(extraNudge) % framePool.size()];
+					std::memcpy(ring[slot].data(), src.data(), (std::min)(src.size(), ring[slot].size()));
+					const timingclocktime_t stamp = handle.clock.TimingClockNow();
+					VideoFrame vf(ring[slot].data(), seq, stamp, &buffers[slot], stamp);
+					handle.renderer->OnVideoFrame(vf);
+					++extraNudge;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(30));
+			}
+		}
+
+		for (int wait = 0; wait < 25 && !handle.renderer->HasPresentedLiveFrame() && !allowOccluded; ++wait)
+		{
+			PumpWindowMessages();
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+
+		if (opt.afterLastFrame)
+			opt.afterLastFrame(handle, state);
+
+		res.presented = handle.renderer->HasPresentedLiveFrame() || allowOccluded;
+		res.restarts = handle.callback.restarts.load();
+		res.droppedFrames = handle.renderer->DroppedFrameCount();
+
+		CString status;
+		if (VpvCalls::GetDejudderStatus(handle.extension, status))
+			res.dejudderStatus = CStringA(status).GetString();
+		status.Empty();
+		if (VpvCalls::GetSourceResolutionStatus(handle.extension, status))
+			res.sourceStatus = CStringA(status).GetString();
+		status.Empty();
+		if (VpvCalls::GetLedDriveStatus(handle.extension, status))
+			res.ledStatus = CStringA(status).GetString();
+		status.Empty();
+		if (VpvCalls::GetFallbacksStatus(handle.extension, status))
+			res.fallbacksStatus = CStringA(status).GetString();
+		status.Empty();
+		if (VpvCalls::GetModuleStatus(handle.extension, "vp", status))
+			res.vpModuleStatus = CStringA(status).GetString();
+
+		const auto closeStart = std::chrono::steady_clock::now();
+		handle.Close();
+		res.stopAndDestroyMs = std::chrono::duration<double, std::milli>(
+			std::chrono::steady_clock::now() - closeStart).count();
+
+		if (opt.resetLatchAroundRun)
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+
+		{
+			std::lock_guard<std::mutex> guard(LogMutex());
+			res.log = LogLines();
+		}
+		ParseLogDiagnostics(res.log, warmupLogMark, res);
+		return res;
+	}
+
+	// -------------------------------------------------------------------------
+	// Phase 13 Crash-Safe Run Manifest Writer (flushed to disk before execution)
+	// -------------------------------------------------------------------------
+	inline std::string WritePhase13RunManifest(const std::string& manifestDir, const SoakInvariants::ChaosRunPlan& plan)
+	{
+		// Line 1 of stdout / TRX log carries exact seed & run index for instant single-run replay.
+		std::ostringstream banner;
+		banner << "VP_SOAK_SEED=" << plan.seed << " RUN=" << plan.runIndex << "\n";
+		Logger::WriteMessage(banner.str().c_str());
+
+		CreateDirectoryA(manifestDir.c_str(), nullptr);
+		std::ostringstream name;
+		name << manifestDir << "\\phase13_seed_" << plan.seed << "_run_" << plan.runIndex << ".json";
+		const std::string path = name.str();
+		const std::string payload = plan.ToManifestJson();
+
+		HANDLE fh = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+			CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+		if (fh != INVALID_HANDLE_VALUE)
+		{
+			DWORD written = 0;
+			WriteFile(fh, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
+			FlushFileBuffers(fh);
+			CloseHandle(fh);
+		}
+		else
+		{
+			std::ofstream out(path, std::ios::binary | std::ios::trunc);
+			out << payload;
+			out.flush();
+		}
+		return path;
+	}
+}

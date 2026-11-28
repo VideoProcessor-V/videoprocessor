@@ -725,6 +725,9 @@
     <ClCompile Include="..\VP-V\modules\control\config\tests\VpvRendererSettingsPostLoadTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\StateReportTests.cpp" />
     <ClCompile Include="..\VP-V\tests\harness\RendererCaptureHarnessTests.cpp" />
+    <ClCompile Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariantMathTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\tests\harness\VirtualHdmiSoakTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
@@ -1077,6 +1080,8 @@
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\TimelinePlanLegacyCopy.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\TimelinePlanScenarios.h" />
     <ClInclude Include="..\VP-V\tests\support\RealClipLibrary.h" />
+    <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakCommon.h" />
+    <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariants.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelGolden.generated.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelCrossCheck.generated.h" />
   </ItemGroup>

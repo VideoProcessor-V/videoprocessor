@@ -1,0 +1,2083 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// Pure C++14 quantitative signal, pixel, telemetry, and seeded-chaos scenario helpers for the
+// Exhaustive Virtual HDMI Soak Suite (Phases 7-13).
+//
+// Design invariants:
+//   - Strictly pure C++14: ZERO DXGI/D3D11/Windows/libplacebo headers so every evaluator,
+//     synthetic pattern generator, and Phase 13 PRNG scenario planner is directly unit-tested
+//     on CPU in VirtualHdmiSoakInvariantMathTests.cpp.
+//   - Rule 1 (SUBAGENT-RULES.md): every threshold carries its inline physical, quantization,
+//     or contract derivation. Zero invented magic constants.
+
+#include <VP-V/core/PipelineSlots.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <limits>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace SoakInvariants
+{
+	// -------------------------------------------------------------------------
+	// Core image & geometry containers (10-bit RGB captured output, [0..1023])
+	// -------------------------------------------------------------------------
+	struct RectInt
+	{
+		int x0 = 0;
+		int y0 = 0;
+		int x1 = 0;
+		int y1 = 0;
+
+		int Width() const { return x1 > x0 ? (x1 - x0) : 0; }
+		int Height() const { return y1 > y0 ? (y1 - y0) : 0; }
+		bool Empty() const { return x1 <= x0 || y1 <= y0; }
+	};
+
+	struct CapturedImage10
+	{
+		int width = 0;
+		int height = 0;
+		// Interleaved RGB 10-bit codes [0..1023], size == width * height * 3.
+		std::vector<uint16_t> rgb;
+
+		bool Valid() const
+		{
+			return width > 0 && height > 0 &&
+				rgb.size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
+		}
+
+		uint16_t At(int x, int y, int c) const
+		{
+			const int cx = (std::max)(0, (std::min)(width - 1, x));
+			const int cy = (std::max)(0, (std::min)(height - 1, y));
+			return rgb[(static_cast<size_t>(cy) * static_cast<size_t>(width) + static_cast<size_t>(cx)) * 3u + static_cast<size_t>(c)];
+		}
+
+		void Set(int x, int y, uint16_t r, uint16_t g, uint16_t b)
+		{
+			if (x < 0 || x >= width || y < 0 || y >= height)
+				return;
+			const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3u;
+			rgb[idx + 0] = r;
+			rgb[idx + 1] = g;
+			rgb[idx + 2] = b;
+		}
+	};
+
+	// -------------------------------------------------------------------------
+	// Exact Color Space & Electro-Optical Transfer Physics (Rule 1)
+	// -------------------------------------------------------------------------
+	// ITU-R BT.709-6 Table 4 and ITU-R BT.2020-2 Table 4 luma weights.
+	constexpr double kBt709Kr = 0.2126;
+	constexpr double kBt709Kb = 0.0722;
+	constexpr double kBt709Kg = 1.0 - kBt709Kr - kBt709Kb;   // 0.7152
+
+	constexpr double kBt2020Kr = 0.2627;
+	constexpr double kBt2020Kb = 0.0593;
+	constexpr double kBt2020Kg = 1.0 - kBt2020Kr - kBt2020Kb; // 0.6780
+
+	// 10-bit narrow (limited) studio-range quantization constants (ITU-R BT.2020 Table 5):
+	//   Y  in [64..940]  (span = 876 = 219 * 4)
+	//   Cb/Cr in [64..960] centered at 512 (half-span = 448 = 112 * 4)
+	constexpr double kLimitedBlack10 = 64.0;
+	constexpr double kLimitedWhite10 = 940.0;
+	constexpr double kLimitedLumaSpan10 = 876.0;
+	constexpr double kLimitedChromaCenter10 = 512.0;
+	constexpr double kLimitedChromaHalfSpan10 = 448.0;
+	constexpr double kFullScale10 = 1023.0;
+
+	inline double ClampDouble(double v, double lo, double hi)
+	{
+		return v < lo ? lo : (v > hi ? hi : v);
+	}
+
+	inline uint16_t ClampCode10(double v)
+	{
+		const long long r = static_cast<long long>(std::llround(v));
+		if (r <= 0) return 0u;
+		if (r >= 1023) return 1023u;
+		return static_cast<uint16_t>(r);
+	}
+
+	// Converts full-range 10-bit RGB [0..1023] to continuous 10-bit full-scale Y', Cb', Cr'
+	// (Y' in [0..1023], Cb'/Cr' in [0..1023] centered at 512) using exact BT.709 or BT.2020 matrix.
+	inline void Rgb10ToYCbCr10(double r10, double g10, double b10, bool bt2020,
+		double& outY, double& outCb, double& outCr)
+	{
+		const double kr = bt2020 ? kBt2020Kr : kBt709Kr;
+		const double kb = bt2020 ? kBt2020Kb : kBt709Kb;
+		const double kg = bt2020 ? kBt2020Kg : kBt709Kg;
+		const double r = r10 / kFullScale10;
+		const double g = g10 / kFullScale10;
+		const double b = b10 / kFullScale10;
+		const double y = kr * r + kg * g + kb * b;
+		const double cb = (b - y) / (2.0 * (1.0 - kb));
+		const double cr = (r - y) / (2.0 * (1.0 - kr));
+		outY = y * kFullScale10;
+		outCb = 512.0 + cb * kFullScale10;
+		outCr = 512.0 + cr * kFullScale10;
+	}
+
+	// Converts 10-bit YCbCr (limited 64..940 / 64..960 or full 0..1023) to full-range 10-bit RGB [0..1023].
+	inline void YCbCr10ToRgb10(double y10, double cb10, double cr10, bool bt2020, bool limitedRange,
+		double& outR, double& outG, double& outB)
+	{
+		const double kr = bt2020 ? kBt2020Kr : kBt709Kr;
+		const double kb = bt2020 ? kBt2020Kb : kBt709Kb;
+		const double kg = bt2020 ? kBt2020Kg : kBt709Kg;
+		const double y = limitedRange ? (y10 - kLimitedBlack10) / kLimitedLumaSpan10 : (y10 / kFullScale10);
+		const double cb = limitedRange ? (cb10 - kLimitedChromaCenter10) / (2.0 * kLimitedChromaHalfSpan10)
+			: ((cb10 - 512.0) / kFullScale10);
+		const double cr = limitedRange ? (cr10 - kLimitedChromaCenter10) / (2.0 * kLimitedChromaHalfSpan10)
+			: ((cr10 - 512.0) / kFullScale10);
+		const double r = y + 2.0 * (1.0 - kr) * cr;
+		const double b = y + 2.0 * (1.0 - kb) * cb;
+		const double g = (y - kr * r - kb * b) / kg;
+		outR = ClampDouble(r, 0.0, 1.0) * kFullScale10;
+		outG = ClampDouble(g, 0.0, 1.0) * kFullScale10;
+		outB = ClampDouble(b, 0.0, 1.0) * kFullScale10;
+	}
+
+	// Converts normalized [0..1] RGB to limited-range 10-bit YCbCr codes (Y in [64..940], Cb/Cr in [64..960]).
+	inline void RgbNormToLimitedYCbCr10(double r, double g, double b, bool bt2020,
+		uint16_t& outY, uint16_t& outCb, uint16_t& outCr)
+	{
+		const double kr = bt2020 ? kBt2020Kr : kBt709Kr;
+		const double kb = bt2020 ? kBt2020Kb : kBt709Kb;
+		const double kg = bt2020 ? kBt2020Kg : kBt709Kg;
+		const double y = kr * r + kg * g + kb * b;
+		const double cb = (b - y) / (2.0 * (1.0 - kb));
+		const double cr = (r - y) / (2.0 * (1.0 - kr));
+		outY = ClampCode10(kLimitedBlack10 + y * kLimitedLumaSpan10);
+		outCb = ClampCode10(kLimitedChromaCenter10 + cb * (2.0 * kLimitedChromaHalfSpan10));
+		outCr = ClampCode10(kLimitedChromaCenter10 + cr * (2.0 * kLimitedChromaHalfSpan10));
+	}
+
+	// SMPTE ST 2084:2014 exact PQ EOTF constants.
+	constexpr double kPqM1 = 2610.0 / 16384.0;
+	constexpr double kPqM2 = (2523.0 / 4096.0) * 128.0;
+	constexpr double kPqC1 = 3424.0 / 4096.0;
+	constexpr double kPqC2 = (2413.0 / 4096.0) * 32.0;
+	constexpr double kPqC3 = (2392.0 / 4096.0) * 32.0;
+	constexpr double kPqPeakNits = 10000.0;
+
+	inline double Pq10BitToNits(double code10)
+	{
+		const double e = ClampDouble(code10 / kFullScale10, 0.0, 1.0);
+		const double ep = std::pow(e, 1.0 / kPqM2);
+		const double num = (std::max)(0.0, ep - kPqC1);
+		const double den = (std::max)(1e-12, kPqC2 - kPqC3 * ep);
+		return std::pow(num / den, 1.0 / kPqM1) * kPqPeakNits;
+	}
+
+	inline double NitsToPq10Bit(double nits)
+	{
+		const double y = ClampDouble(nits / kPqPeakNits, 0.0, 1.0);
+		const double ym = std::pow(y, kPqM1);
+		const double e = std::pow((kPqC1 + kPqC2 * ym) / (1.0 + kPqC3 * ym), kPqM2);
+		return e * kFullScale10;
+	}
+
+	inline double Gamma10BitToLinear(double code10, double gamma = 2.4)
+	{
+		const double e = ClampDouble(code10 / kFullScale10, 0.0, 1.0);
+		return std::pow(e, gamma);
+	}
+
+	// -------------------------------------------------------------------------
+	// Layout Helpers (P010, P210, R12L) — pure byte buffers matching VideoProcessor-Lib
+	// -------------------------------------------------------------------------
+	inline size_t P010FrameBytes(int width, int height)
+	{
+		const size_t yPlane = static_cast<size_t>(width) * static_cast<size_t>(height) * 2u;
+		return yPlane + yPlane / 2u;
+	}
+
+	inline size_t P210FrameBytes(int width, int height)
+	{
+		const size_t yPlane = static_cast<size_t>(width) * static_cast<size_t>(height) * 2u;
+		return yPlane * 2u;
+	}
+
+	inline size_t R12LRowBytes(int width)
+	{
+		return static_cast<size_t>(((width + 7) / 8) * 36);
+	}
+
+	inline uint16_t EncodeP010Code(int code10)
+	{
+		const int c = (std::max)(0, (std::min)(1023, code10));
+		return static_cast<uint16_t>(c << 6);
+	}
+
+	inline void SetP010Y(std::vector<uint8_t>& buf, int width, int x, int y, int code10)
+	{
+		uint16_t* yPlane = reinterpret_cast<uint16_t*>(buf.data());
+		yPlane[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] = EncodeP010Code(code10);
+	}
+
+	inline void SetP010Uv(std::vector<uint8_t>& buf, int width, int height, int cx, int cy, int cb10, int cr10)
+	{
+		uint16_t* uvPlane = reinterpret_cast<uint16_t*>(buf.data() + static_cast<size_t>(width) * static_cast<size_t>(height) * 2u);
+		const size_t idx = (static_cast<size_t>(cy) * static_cast<size_t>(width / 2) + static_cast<size_t>(cx)) * 2u;
+		uvPlane[idx + 0] = EncodeP010Code(cb10);
+		uvPlane[idx + 1] = EncodeP010Code(cr10);
+	}
+
+	inline void SetP210Y(std::vector<uint8_t>& buf, int width, int x, int y, int code10)
+	{
+		uint16_t* yPlane = reinterpret_cast<uint16_t*>(buf.data());
+		yPlane[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] = EncodeP010Code(code10);
+	}
+
+	inline void SetP210Uv(std::vector<uint8_t>& buf, int width, int height, int cx, int y, int cb10, int cr10)
+	{
+		uint16_t* uvPlane = reinterpret_cast<uint16_t*>(buf.data() + static_cast<size_t>(width) * static_cast<size_t>(height) * 2u);
+		const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(width / 2) + static_cast<size_t>(cx)) * 2u;
+		uvPlane[idx + 0] = EncodeP010Code(cb10);
+		uvPlane[idx + 1] = EncodeP010Code(cr10);
+	}
+
+	// -------------------------------------------------------------------------
+	// Deterministic Synthetic Pattern Generators (Rule 3)
+	// -------------------------------------------------------------------------
+	// Box-Muller normal sample from std::mt19937_64 for deterministic synthetic film grain.
+	inline double NextGaussian(std::mt19937_64& rng)
+	{
+		const double u1 = (std::max)(1e-12, (static_cast<double>(rng() >> 11) + 0.5) * (1.0 / 9007199254740992.0));
+		const double u2 = (static_cast<double>(rng() >> 11)) * (1.0 / 9007199254740992.0);
+		return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.2831853071795864769 * u2);
+	}
+
+	// Phase 7 calibrated synthetic probe: textured + grainy neutral-chroma active field
+	// (sigmaY, sigmaC around Cb=Cr=512) with an optional dark border band (Y = darkEdgeY, e.g. 76,
+	// 12 codes above limited black Y=64) to trigger VpDebander edge bleed if unmasked.
+	inline std::vector<uint8_t> BuildGrainAndEdgeFrameP010(int width, int height, uint64_t seed,
+		double sigmaY = 3.0, double sigmaC = 2.5, int baseY = 380, int darkEdgeY = 76)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		std::mt19937_64 rng(seed);
+		for (int y = 0; y < height; ++y)
+		{
+			const bool inDarkBand = (darkEdgeY > 0) &&
+				((y >= 140 && y < 220) || (y >= height - 220 && y < height - 140));
+			const int targetY = inDarkBand ? darkEdgeY : baseY;
+			for (int x = 0; x < width; ++x)
+			{
+				const double subtleTexture = inDarkBand ? 0.0 : (18.0 * std::sin(static_cast<double>(x) * 0.03) * std::cos(static_cast<double>(y) * 0.025));
+				const double noiseY = inDarkBand ? 0.0 : (NextGaussian(rng) * sigmaY);
+				SetP010Y(buf, width, x, y, static_cast<int>(std::llround(static_cast<double>(targetY) + subtleTexture + noiseY)));
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+		{
+			const int py = cy * 2;
+			const bool inDarkBand = (darkEdgeY > 0) &&
+				((py >= 140 && py < 220) || (py >= height - 220 && py < height - 140));
+			for (int cx = 0; cx < width / 2; ++cx)
+			{
+				const double nCb = inDarkBand ? 0.0 : (NextGaussian(rng) * sigmaC);
+				const double nCr = inDarkBand ? 0.0 : (NextGaussian(rng) * sigmaC);
+				SetP010Uv(buf, width, height, cx, cy,
+					static_cast<int>(std::llround(512.0 + nCb)),
+					static_cast<int>(std::llround(512.0 + nCr)));
+			}
+		}
+		return buf;
+	}
+
+	inline std::vector<uint8_t> BuildGrainAndEdgeFrameP210(int width, int height, uint64_t seed,
+		double sigmaY = 3.0, double sigmaC = 2.5, int baseY = 380, int darkEdgeY = 76)
+	{
+		std::vector<uint8_t> buf(P210FrameBytes(width, height), 0);
+		std::mt19937_64 rng(seed);
+		for (int y = 0; y < height; ++y)
+		{
+			const bool inDarkBand = (darkEdgeY > 0) &&
+				((y >= 140 && y < 220) || (y >= height - 220 && y < height - 140));
+			const int targetY = inDarkBand ? darkEdgeY : baseY;
+			for (int x = 0; x < width; ++x)
+			{
+				const double subtleTexture = inDarkBand ? 0.0 : (18.0 * std::sin(static_cast<double>(x) * 0.03) * std::cos(static_cast<double>(y) * 0.025));
+				const double noiseY = inDarkBand ? 0.0 : (NextGaussian(rng) * sigmaY);
+				SetP210Y(buf, width, x, y, static_cast<int>(std::llround(static_cast<double>(targetY) + subtleTexture + noiseY)));
+			}
+			for (int cx = 0; cx < width / 2; ++cx)
+			{
+				const double nCb = inDarkBand ? 0.0 : (NextGaussian(rng) * sigmaC);
+				const double nCr = inDarkBand ? 0.0 : (NextGaussian(rng) * sigmaC);
+				SetP210Uv(buf, width, height, cx, y,
+					static_cast<int>(std::llround(512.0 + nCb)),
+					static_cast<int>(std::llround(512.0 + nCr)));
+			}
+		}
+		return buf;
+	}
+
+	// Overwrites y < barTop or y >= height - barBottom with exact limited black (Y=64, Cb=Cr=512),
+	// leaving the interior active picture pixels 100% bit-identical to the bar-free reference (MUST-7).
+	inline void ApplyLetterboxP010(std::vector<uint8_t>& p010, int width, int height,
+		int barTop, int barBottom, int barY = 64, int barUv = 512)
+	{
+		for (int y = 0; y < height; ++y)
+		{
+			if (y < barTop || y >= height - barBottom)
+			{
+				for (int x = 0; x < width; ++x)
+					SetP010Y(p010, width, x, y, barY);
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+		{
+			const int py = cy * 2;
+			if (py < barTop || py >= height - barBottom)
+			{
+				for (int cx = 0; cx < width / 2; ++cx)
+					SetP010Uv(p010, width, height, cx, cy, barUv, barUv);
+			}
+		}
+	}
+
+	// Overwrites x < barLeft or x >= width - barRight with exact limited black (Y=64, Cb=Cr=512).
+	inline void ApplyPillarboxP010(std::vector<uint8_t>& p010, int width, int height,
+		int barLeft, int barRight, int barY = 64, int barUv = 512)
+	{
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				if (x < barLeft || x >= width - barRight)
+					SetP010Y(p010, width, x, y, barY);
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+		{
+			for (int cx = 0; cx < width / 2; ++cx)
+			{
+				const int px = cx * 2;
+				if (px < barLeft || px >= width - barRight)
+					SetP010Uv(p010, width, height, cx, cy, barUv, barUv);
+			}
+		}
+	}
+
+	// Phase 7d/7e asymmetric LedMeasurementHook probe: fills container with dark base (Y=96),
+	// then inside [cropX0, cropY0, cropX0 + cropW, cropY0 + cropH] places a clean specular highlight
+	// (Y=880 flat) in the top-left sub-region and a high-luma grainy patch (Y=880 +- 24) in the
+	// bottom-right sub-region.
+	inline std::vector<uint8_t> BuildAsymmetricHighlightGrainP010(int width, int height, uint64_t seed,
+		int cropX0, int cropY0, int cropW, int cropH)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		std::mt19937_64 rng(seed);
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				int yCode = 64;
+				if (x >= cropX0 && x < cropX0 + cropW && y >= cropY0 && y < cropY0 + cropH)
+				{
+					const int lx = x - cropX0;
+					const int ly = y - cropY0;
+					yCode = 112;
+					// Top-left clean specular highlight (small area so APL stays low -> LED gain > 1.30)
+					if (lx >= (cropW / 16) && lx < (cropW * 5 / 16) &&
+						ly >= (cropH / 12) && ly < (cropH * 4 / 12))
+					{
+						yCode = 880;
+					}
+					// Bottom-right high-luma grainy patch (Y = 880 +- 24)
+					else if (lx >= (cropW * 10 / 16) && lx < (cropW * 15 / 16) &&
+						ly >= (cropH * 7 / 12) && ly < (cropH * 11 / 12))
+					{
+						yCode = static_cast<int>(std::llround(880.0 + NextGaussian(rng) * 24.0));
+					}
+				}
+				SetP010Y(buf, width, x, y, yCode);
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	// Phase 7 Assertion 6: centered bright boxW x boxH square inside 2.39:1 scope bars for FWHM aspect check.
+	inline std::vector<uint8_t> BuildAnamorphicBoxP010(int width, int height, int boxW = 120, int boxH = 120,
+		int barTop = 140, int barBottom = 140)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		const int cx = width / 2;
+		const int cy = height / 2;
+		const int bx0 = cx - boxW / 2;
+		const int bx1 = bx0 + boxW;
+		const int by0 = cy - boxH / 2;
+		const int by1 = by0 + boxH;
+		for (int y = 0; y < height; ++y)
+		{
+			const bool bar = (y < barTop || y >= height - barBottom);
+			for (int x = 0; x < width; ++x)
+			{
+				int yCode = bar ? 64 : 160;
+				if (!bar && x >= bx0 && x < bx1 && y >= by0 && y < by1)
+					yCode = 880;
+				SetP010Y(buf, width, x, y, yCode);
+			}
+		}
+		for (int chY = 0; chY < height / 2; ++chY)
+			for (int chX = 0; chX < width / 2; ++chX)
+				SetP010Uv(buf, width, height, chX, chY, 512, 512);
+		return buf;
+	}
+
+	// Phase 8b (SHOULD-1): 2D 256x256 grid of 32x32 flat 8x8 tiles covering ALL 1,024 10-bit input codes
+	// c in [0..1023] (BTB 0..63, in-range 64..940, WTW 941..1023), zero 1D horizontal scaler bleed!
+	// Also places a sharp 0.85-adjacent-to-WTW(1.09) edge patch to the right of the grid (x in [originX+320..originX+448])
+	// to exercise SDR tone shape.glsl recovery=2.0 positive-to-negative BTB inversion guard (Pod 2 MEDIUM-2).
+	// channelMode: 0=neutral grey, 1=red, 2=green, 3=blue.
+	inline std::vector<uint8_t> BuildExtendedRangeTileGrid256x256(int width, int height,
+		int channelMode = 0, bool bt2020 = false, int originX = 64, int originY = 64)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		// Low-APL dark neutral background (Y=88) so LED compensation runs at gain > 1.0 when active.
+		for (int y = 0; y < height; ++y)
+			for (int x = 0; x < width; ++x)
+				SetP010Y(buf, width, x, y, 88);
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+
+		for (int c = 0; c < 1024; ++c)
+		{
+			const int tx = c % 32;
+			const int ty = c / 32;
+			const int x0 = originX + tx * 8;
+			const int y0 = originY + ty * 8;
+			uint16_t yCode = static_cast<uint16_t>(c);
+			uint16_t cbCode = 512;
+			uint16_t crCode = 512;
+			if (channelMode != 0)
+			{
+				const double norm = (static_cast<double>(c) - kLimitedBlack10) / kLimitedLumaSpan10;
+				const double r = (channelMode == 1) ? norm : 0.0;
+				const double g = (channelMode == 2) ? norm : 0.0;
+				const double b = (channelMode == 3) ? norm : 0.0;
+				RgbNormToLimitedYCbCr10(r, g, b, bt2020, yCode, cbCode, crCode);
+			}
+			for (int dy = 0; dy < 8 && (y0 + dy) < height; ++dy)
+			{
+				for (int dx = 0; dx < 8 && (x0 + dx) < width; ++dx)
+					SetP010Y(buf, width, x0 + dx, y0 + dy, yCode);
+			}
+			for (int dy = 0; dy < 4 && ((y0 / 2) + dy) < (height / 2); ++dy)
+			{
+				for (int dx = 0; dx < 4 && ((x0 / 2) + dx) < (width / 2); ++dx)
+					SetP010Uv(buf, width, height, (x0 / 2) + dx, (y0 / 2) + dy, cbCode, crCode);
+			}
+		}
+
+		// Sharp 0.85-adjacent-to-1.09 WTW step edge patch (Y=809 left half, Y=1020 right half)
+		// for SDR tone shape recovery=2.0 BTB inversion probe.
+		const int edgeX0 = originX + 320;
+		const int edgeY0 = originY;
+		if (edgeX0 + 128 <= width && edgeY0 + 128 <= height)
+		{
+			const int code085 = static_cast<int>(std::llround(kLimitedBlack10 + 0.85 * kLimitedLumaSpan10)); // 809
+			const int codeWtw = 1020; // ~1.091 relative
+			for (int dy = 0; dy < 128; ++dy)
+			{
+				for (int dx = 0; dx < 128; ++dx)
+					SetP010Y(buf, width, edgeX0 + dx, edgeY0 + dy, dx < 64 ? code085 : codeWtw);
+			}
+		}
+		return buf;
+	}
+
+	// Phase 8d (BLIND-SPOT-4): limited-range P010 shadow/highlight crush probe.
+	// 16 columns of width 64 px each across [64, 68, 72, 80, 128, 256, 384, 512, 640, 768, 840, 880, 920, 932, 936, 940].
+	inline const std::array<int, 16>& LimitedCrushProbeCodes()
+	{
+		static const std::array<int, 16> kCodes = { {
+			64, 68, 72, 80, 128, 256, 384, 512, 640, 768, 840, 880, 920, 932, 936, 940
+		} };
+		return kCodes;
+	}
+
+	inline std::vector<uint8_t> BuildLimitedRangeCrushProbeP010(int width, int height)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		const auto& codes = LimitedCrushProbeCodes();
+		const int colW = (std::max)(16, width / static_cast<int>(codes.size()));
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				const size_t ci = (std::min)(codes.size() - 1u, static_cast<size_t>(x / colW));
+				SetP010Y(buf, width, x, y, codes[ci]);
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	// Phase 8d (BLIND-SPOT-4): R12L 12-bit fine ramp stepping c12 = 0..508 in steps of 4 (= 1 10-bit LSB)
+	// as flat 8x8 tiles on a 128-tile grid (16 cols x 8 rows) starting at (originX, originY).
+	inline std::vector<uint8_t> BuildFineRampR12L(int width, int height, int originX = 64, int originY = 64)
+	{
+		const size_t rowBytes = R12LRowBytes(width);
+		std::vector<uint8_t> buf(rowBytes * static_cast<size_t>(height), 0);
+		// Build 12-bit RGB grid then pack 8 pixels -> 36 bytes (SMPTE 268M Method C4 little-endian).
+		std::vector<uint16_t> rgb12(static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 512u);
+		for (int step = 0; step < 128; ++step)
+		{
+			const uint16_t c12 = static_cast<uint16_t>(step * 4);
+			const int tx = step % 16;
+			const int ty = step / 16;
+			const int x0 = originX + tx * 8;
+			const int y0 = originY + ty * 8;
+			for (int dy = 0; dy < 8 && (y0 + dy) < height; ++dy)
+			{
+				for (int dx = 0; dx < 8 && (x0 + dx) < width; ++dx)
+				{
+					const size_t idx = (static_cast<size_t>(y0 + dy) * static_cast<size_t>(width) + static_cast<size_t>(x0 + dx)) * 3u;
+					rgb12[idx + 0] = c12;
+					rgb12[idx + 1] = c12;
+					rgb12[idx + 2] = c12;
+				}
+			}
+		}
+		const int groups = width / 8;
+		for (int y = 0; y < height; ++y)
+		{
+			uint8_t* dstRow = buf.data() + static_cast<size_t>(y) * rowBytes;
+			const uint16_t* srcRow = rgb12.data() + static_cast<size_t>(y) * static_cast<size_t>(width) * 3u;
+			for (int g = 0; g < groups; ++g)
+			{
+				uint8_t* d = dstRow + static_cast<size_t>(g) * 36u;
+				for (int pair = 0; pair < 12; ++pair)
+				{
+					const uint16_t a = srcRow[g * 24 + pair * 2 + 0] & 0xFFFu;
+					const uint16_t b = srcRow[g * 24 + pair * 2 + 1] & 0xFFFu;
+					d[pair * 3 + 0] = static_cast<uint8_t>(a & 0xFFu);
+					d[pair * 3 + 1] = static_cast<uint8_t>(((a >> 8) & 0x0Fu) | ((b & 0x0Fu) << 4));
+					d[pair * 3 + 2] = static_cast<uint8_t>((b >> 4) & 0xFFu);
+				}
+			}
+		}
+		return buf;
+	}
+
+	// Phase 9 (MUST-1, BLIND-SPOT-2): 4:2:0 chroma siting + edge alignment + BT.709/BT.2020 matrix probe.
+	enum class ChromaSitingKind
+	{
+		Left,    // MPEG-2 / BT.709 4:2:0: chroma sample at (0.0, +0.5) relative to top-left luma of 2x2 block
+		TopLeft  // UHD / BT.2020 4:2:0: chroma sample co-sited at (0.0, 0.0) with top-left luma
+	};
+
+	// Analytic smooth step profile centered at edgePos (continuous luma coordinate):
+	// transitions from lo to hi over width ~2.0 luma pixels so linear interpolation accurately reflects siting.
+	inline double SmoothStepEdge(double pos, double edgePos, double lo, double hi)
+	{
+		const double t = ClampDouble((pos - (edgePos - 1.0)) / 2.0, 0.0, 1.0);
+		return lo + (hi - lo) * t;
+	}
+
+	inline std::vector<uint8_t> BuildChromaEdgeProbeP010(int width, int height,
+		ChromaSitingKind siting, bool bt2020)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		const double vEdges[3] = {
+			std::floor(width * 0.10) + 0.5,
+			std::floor(width * 0.50) + 0.5,
+			std::floor(width * 0.90) + 0.5
+		};
+		const double hEdgeCenter = std::floor(height * 0.50) + 0.5;
+		const double hEdgeBottom = std::floor(height * 0.90) + 0.5;
+		const double chromaOffsetY = (siting == ChromaSitingKind::Left) ? 0.5 : 0.0;
+
+		auto evalAt = [&](double x, double y, double& outY, double& outCb, double& outCr) {
+			// Default neutral grey -> saturated cyan/red step at vertical edges (upper half)
+			// and horizontal edges (lower-center band) so each strip isolates a single 1D edge cleanly.
+			if (y < height * 0.35)
+			{
+				// Three crisp vertical step edges at 0.10 W, 0.50 W, 0.90 W (alternating step directions)
+				double t = 0.0;
+				if (x < width * 0.30)
+					t = SmoothStepEdge(x, vEdges[0], 0.0, 1.0);
+				else if (x < width * 0.70)
+					t = SmoothStepEdge(x, vEdges[1], 0.0, 1.0);
+				else
+					t = SmoothStepEdge(x, vEdges[2], 0.0, 1.0);
+				outY = 300.0 + 400.0 * t;
+				outCb = 512.0 + 248.0 * t;
+				outCr = 512.0 - 248.0 * t;
+			}
+			else if (y < height * 0.70)
+			{
+				// Horizontal step edge at exact center (0.50 H) for siting measurement
+				const double t = SmoothStepEdge(y, hEdgeCenter, 0.0, 1.0);
+				outY = 300.0 + 400.0 * t;
+				outCb = 512.0 + 248.0 * t;
+				outCr = 512.0 - 248.0 * t;
+			}
+			else if (y < height * 0.82)
+			{
+				// Three saturated R/G/B reference patches for BT.709 vs BT.2020 matrix parity (BLIND-SPOT-2)
+				uint16_t yC = 512, cbC = 512, crC = 512;
+				if (x < width / 3)
+					RgbNormToLimitedYCbCr10(0.85, 0.05, 0.05, bt2020, yC, cbC, crC);
+				else if (x < (width * 2) / 3)
+					RgbNormToLimitedYCbCr10(0.05, 0.85, 0.05, bt2020, yC, cbC, crC);
+				else
+					RgbNormToLimitedYCbCr10(0.05, 0.05, 0.85, bt2020, yC, cbC, crC);
+				outY = static_cast<double>(yC);
+				outCb = static_cast<double>(cbC);
+				outCr = static_cast<double>(crC);
+			}
+			else
+			{
+				// Horizontal step edge at 0.90 H for vertical odd-scale alignment check
+				const double t = SmoothStepEdge(y, hEdgeBottom, 0.0, 1.0);
+				outY = 300.0 + 400.0 * t;
+				outCb = 512.0 + 248.0 * t;
+				outCr = 512.0 - 248.0 * t;
+			}
+		};
+
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				double yv = 0.0, cbv = 512.0, crv = 512.0;
+				evalAt(static_cast<double>(x), static_cast<double>(y), yv, cbv, crv);
+				SetP010Y(buf, width, x, y, static_cast<int>(std::llround(yv)));
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+		{
+			const double py = static_cast<double>(cy * 2) + chromaOffsetY;
+			for (int cx = 0; cx < width / 2; ++cx)
+			{
+				const double px = static_cast<double>(cx * 2);
+				double yv = 0.0, cbv = 512.0, crv = 512.0;
+				evalAt(px, py, yv, cbv, crv);
+				SetP010Uv(buf, width, height, cx, cy,
+					static_cast<int>(std::llround(cbv)),
+					static_cast<int>(std::llround(crv)));
+			}
+		}
+		return buf;
+	}
+
+	inline std::vector<uint8_t> BuildChromaEdgeProbeP210(int width, int height, bool bt2020)
+	{
+		std::vector<uint8_t> buf(P210FrameBytes(width, height), 0);
+		const double vEdges[3] = {
+			std::floor(width * 0.10) + 0.5,
+			std::floor(width * 0.50) + 0.5,
+			std::floor(width * 0.90) + 0.5
+		};
+		const double hEdgeCenter = std::floor(height * 0.50) + 0.5;
+		const double hEdgeBottom = std::floor(height * 0.90) + 0.5;
+
+		auto evalAt = [&](double x, double y, double& outY, double& outCb, double& outCr) {
+			if (y < height * 0.35)
+			{
+				const double edge = (x < width * 0.30) ? vEdges[0] : (x < width * 0.70 ? vEdges[1] : vEdges[2]);
+				const double t = SmoothStepEdge(x, edge, 0.0, 1.0);
+				outY = 300.0 + 400.0 * t;
+				outCb = 512.0 + 248.0 * t;
+				outCr = 512.0 - 248.0 * t;
+			}
+			else if (y < height * 0.70)
+			{
+				const double t = SmoothStepEdge(y, hEdgeCenter, 0.0, 1.0);
+				outY = 300.0 + 400.0 * t;
+				outCb = 512.0 + 248.0 * t;
+				outCr = 512.0 - 248.0 * t;
+			}
+			else if (y < height * 0.82)
+			{
+				uint16_t yC = 512, cbC = 512, crC = 512;
+				if (x < width / 3)
+					RgbNormToLimitedYCbCr10(0.85, 0.05, 0.05, bt2020, yC, cbC, crC);
+				else if (x < (width * 2) / 3)
+					RgbNormToLimitedYCbCr10(0.05, 0.85, 0.05, bt2020, yC, cbC, crC);
+				else
+					RgbNormToLimitedYCbCr10(0.05, 0.05, 0.85, bt2020, yC, cbC, crC);
+				outY = static_cast<double>(yC);
+				outCb = static_cast<double>(cbC);
+				outCr = static_cast<double>(crC);
+			}
+			else
+			{
+				const double t = SmoothStepEdge(y, hEdgeBottom, 0.0, 1.0);
+				outY = 300.0 + 400.0 * t;
+				outCb = 512.0 + 248.0 * t;
+				outCr = 512.0 - 248.0 * t;
+			}
+		};
+
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				double yv = 0.0, cbv = 512.0, crv = 512.0;
+				evalAt(static_cast<double>(x), static_cast<double>(y), yv, cbv, crv);
+				SetP210Y(buf, width, x, y, static_cast<int>(std::llround(yv)));
+			}
+			for (int cx = 0; cx < width / 2; ++cx)
+			{
+				double yv = 0.0, cbv = 512.0, crv = 512.0;
+				evalAt(static_cast<double>(cx * 2), static_cast<double>(y), yv, cbv, crv);
+				SetP210Uv(buf, width, height, cx, y,
+					static_cast<int>(std::llround(cbv)),
+					static_cast<int>(std::llround(crv)));
+			}
+		}
+		return buf;
+	}
+
+	// Phase 9 Assertion 2: 2-code staircase banding gradient (width = 24 px) simultaneously on Y, Cb, Cr
+	// in upper half + crisp 40-code sharp edge in lower half.
+	inline std::vector<uint8_t> BuildStaircaseDebandProbeP010(int width, int height, int bandWidthPx = 24)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		const int splitY = (height * 2) / 3;
+		const int sharpX = width / 2;
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				int yCode = 300;
+				if (y < splitY)
+				{
+					const int stepIdx = (x / bandWidthPx) % 64;
+					yCode = 240 + stepIdx * 2;
+				}
+				else
+				{
+					yCode = (x < sharpX) ? 300 : 340; // crisp 40-code edge
+				}
+				SetP010Y(buf, width, x, y, yCode);
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+		{
+			const int py = cy * 2;
+			for (int cx = 0; cx < width / 2; ++cx)
+			{
+				const int px = cx * 2;
+				int cb = 512, cr = 512;
+				if (py < splitY)
+				{
+					const int stepIdx = (px / bandWidthPx) % 64;
+					cb = 460 + stepIdx * 2;
+					cr = 564 - stepIdx * 2;
+				}
+				SetP010Uv(buf, width, height, cx, cy, cb, cr);
+			}
+		}
+		return buf;
+	}
+
+	// Phase 10d (MUST-5): 4K parabolic accelerating pan probe.
+	// Edge center at frame t: x(t) = x0 + baseVelPx * t + 0.5 * accelPxPerFrame2 * t * t.
+	inline double ParabolicPanEdgeX(int width, double t, double baseVelPx = 10.0, double accelPxPerFrame2 = 1.2)
+	{
+		const double x0 = static_cast<double>(width) * 0.20;
+		const double span = static_cast<double>(width) * 0.60;
+		const double raw = baseVelPx * t + 0.5 * accelPxPerFrame2 * t * t;
+		return x0 + std::fmod(raw, span);
+	}
+
+	inline std::vector<uint8_t> Build4kAcceleratingPanP010(int width, int height, int frameIdx,
+		double baseVelPx = 10.0, double accelPxPerFrame2 = 1.2)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		const double edgeX = ParabolicPanEdgeX(width, static_cast<double>(frameIdx), baseVelPx, accelPxPerFrame2);
+		const double barW = 160.0;
+		for (int y = 0; y < height; ++y)
+		{
+			const int bgBand = 220 + ((y / 32) % 4) * 16;
+			for (int x = 0; x < width; ++x)
+			{
+				// Repeating pan texture + crisp tracking bar so global optical flow locks cleanly
+				const double shifted = static_cast<double>(x) - edgeX;
+				double yVal = static_cast<double>(bgBand) + 32.0 * std::sin(shifted * 0.025);
+				if (shifted >= -2.0 && shifted <= barW + 2.0)
+				{
+					const double lead = SmoothStepEdge(shifted, 0.0, 0.0, 1.0);
+					const double trail = SmoothStepEdge(shifted, barW, 1.0, 0.0);
+					const double barMask = (std::min)(lead, trail);
+					yVal = yVal * (1.0 - barMask) + 840.0 * barMask;
+				}
+				SetP010Y(buf, width, x, y, static_cast<int>(std::llround(yVal)));
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	// Phase 10e (BLIND-SPOT-1): cross-cut / post-seek Shot A (bright Y=900, high grain sigma=8, fast pan +20px/f)
+	// vs Shot B (dark flat Y=80, Cb=Cr=512).
+	inline std::vector<uint8_t> BuildCutPairShotAShotB(int width, int height, int frameIdx, bool isShotA, uint64_t seed)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		if (!isShotA)
+		{
+			for (int y = 0; y < height; ++y)
+				for (int x = 0; x < width; ++x)
+					SetP010Y(buf, width, x, y, 80);
+			for (int cy = 0; cy < height / 2; ++cy)
+				for (int cx = 0; cx < width / 2; ++cx)
+					SetP010Uv(buf, width, height, cx, cy, 512, 512);
+			return buf;
+		}
+		std::mt19937_64 rng(seed ^ (static_cast<uint64_t>(frameIdx) * 0x9E3779B97F4A7C15ULL));
+		const int panShift = frameIdx * 20;
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				const double stripe = ((x + panShift) / 48) % 2 == 0 ? 18.0 : -18.0;
+				const double yVal = 900.0 + stripe + NextGaussian(rng) * 8.0;
+				SetP010Y(buf, width, x, y, static_cast<int>(std::llround(yVal)));
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	// Phase 8a: PQ greyscale patches at exact nit levels (e.g. 10, 50, 100, 203, 400, 700, 1000 nits)
+	// encoded into limited-range P010 (Y = 64 + round(pq * 876)).
+	inline std::vector<uint8_t> BuildPqGreyscalePatchFrameP010(int width, int height,
+		const std::vector<double>& nitsList)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		const size_t n = nitsList.empty() ? 1u : nitsList.size();
+		const int colW = (std::max)(16, width / static_cast<int>(n));
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				const size_t idx = (std::min)(n - 1u, static_cast<size_t>(x / colW));
+				const double pqNorm = NitsToPq10Bit(nitsList.empty() ? 100.0 : nitsList[idx]) / kFullScale10;
+				const int yCode = static_cast<int>(std::llround(kLimitedBlack10 + pqNorm * kLimitedLumaSpan10));
+				SetP010Y(buf, width, x, y, yCode);
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	// Phase 8c: 10-bit HLG monotonic tile ramp (64 flat vertical bands covering limited [64..940]).
+	inline std::vector<uint8_t> BuildHlgRampFrameP010(int width, int height)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		const int bands = 64;
+		const int colW = (std::max)(8, width / bands);
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				const int b = (std::min)(bands - 1, x / colW);
+				const int yCode = 64 + (b * 876) / (bands - 1);
+				SetP010Y(buf, width, x, y, yCode);
+			}
+		}
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	// Phase 8e: uniform luma frame (for dark APL=5% -> bright Y=700 cut).
+	inline std::vector<uint8_t> BuildUniformLumaFrameP010(int width, int height, int yCode)
+	{
+		std::vector<uint8_t> buf(P010FrameBytes(width, height), 0);
+		for (int y = 0; y < height; ++y)
+			for (int x = 0; x < width; ++x)
+				SetP010Y(buf, width, x, y, yCode);
+		for (int cy = 0; cy < height / 2; ++cy)
+			for (int cx = 0; cx < width / 2; ++cx)
+				SetP010Uv(buf, width, height, cx, cy, 512, 512);
+		return buf;
+	}
+
+	// -------------------------------------------------------------------------
+	// Quantitative Pixel & Signal Invariant Evaluators (Rule 1)
+	// -------------------------------------------------------------------------
+	struct GrainMetrics
+	{
+		double sigmaY = 0.0;
+		double sigmaCb = 0.0;
+		double sigmaCr = 0.0;
+	};
+
+	// Unbiased 2D 4-neighbor discrete Laplacian high-pass noise estimator:
+	//   L(x,y) = 4*I(x,y) - I(x-1,y) - I(x+1,y) - I(x,y-1) - I(x,y+1)
+	// Derivation (Rule 1): for zero-mean i.i.d. noise of variance sigma^2,
+	//   Var(L) = (4^2 + (-1)^2 * 4) * sigma^2 = 20 * sigma^2  =>  sigma_hat = std(L) / sqrt(20).
+	// Constant offsets and linear gradients cancel identically.
+	inline GrainMetrics MeasureHighPassGrainStd(const CapturedImage10& img, const RectInt& roi, bool bt2020 = false)
+	{
+		GrainMetrics m;
+		if (!img.Valid())
+			return m;
+		const int x0 = (std::max)(1, roi.x0);
+		const int y0 = (std::max)(1, roi.y0);
+		const int x1 = (std::min)(img.width - 1, roi.x1);
+		const int y1 = (std::min)(img.height - 1, roi.y1);
+		if (x1 <= x0 || y1 <= y0)
+			return m;
+
+		const int rw = (x1 - x0) + 2;
+		const int rh = (y1 - y0) + 2;
+		std::vector<double> yBuf(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+		std::vector<double> cbBuf(yBuf.size());
+		std::vector<double> crBuf(yBuf.size());
+		for (int dy = 0; dy < rh; ++dy)
+		{
+			const int py = (y0 - 1) + dy;
+			for (int dx = 0; dx < rw; ++dx)
+			{
+				const int px = (x0 - 1) + dx;
+				const size_t idx = static_cast<size_t>(dy) * static_cast<size_t>(rw) + static_cast<size_t>(dx);
+				Rgb10ToYCbCr10(img.At(px, py, 0), img.At(px, py, 1), img.At(px, py, 2), bt2020,
+					yBuf[idx], cbBuf[idx], crBuf[idx]);
+			}
+		}
+
+		double sumY = 0.0, sumSqY = 0.0;
+		double sumCb = 0.0, sumSqCb = 0.0;
+		double sumCr = 0.0, sumSqCr = 0.0;
+		size_t n = 0;
+		const double invNorm = 1.0 / std::sqrt(20.0);
+		for (int dy = 1; dy < rh - 1; ++dy)
+		{
+			for (int dx = 1; dx < rw - 1; ++dx)
+			{
+				const size_t c = static_cast<size_t>(dy) * static_cast<size_t>(rw) + static_cast<size_t>(dx);
+				const double ly = (4.0 * yBuf[c] - yBuf[c - 1] - yBuf[c + 1] - yBuf[c - rw] - yBuf[c + rw]) * invNorm;
+				const double lcb = (4.0 * cbBuf[c] - cbBuf[c - 1] - cbBuf[c + 1] - cbBuf[c - rw] - cbBuf[c + rw]) * invNorm;
+				const double lcr = (4.0 * crBuf[c] - crBuf[c - 1] - crBuf[c + 1] - crBuf[c - rw] - crBuf[c + rw]) * invNorm;
+				sumY += ly; sumSqY += ly * ly;
+				sumCb += lcb; sumSqCb += lcb * lcb;
+				sumCr += lcr; sumSqCr += lcr * lcr;
+				++n;
+			}
+		}
+		if (n > 1)
+		{
+			const double dn = static_cast<double>(n);
+			m.sigmaY = std::sqrt((std::max)(0.0, (sumSqY / dn) - (sumY / dn) * (sumY / dn)));
+			m.sigmaCb = std::sqrt((std::max)(0.0, (sumSqCb / dn) - (sumCb / dn) * (sumCb / dn)));
+			m.sigmaCr = std::sqrt((std::max)(0.0, (sumSqCr / dn) - (sumCr / dn) * (sumCr / dn)));
+		}
+		return m;
+	}
+
+	inline double MeasureMeanLuma10(const CapturedImage10& img, const RectInt& roi, bool bt2020 = false)
+	{
+		if (!img.Valid())
+			return 0.0;
+		const int x0 = (std::max)(0, roi.x0);
+		const int y0 = (std::max)(0, roi.y0);
+		const int x1 = (std::min)(img.width, roi.x1);
+		const int y1 = (std::min)(img.height, roi.y1);
+		if (x1 <= x0 || y1 <= y0)
+			return 0.0;
+		double sum = 0.0;
+		size_t n = 0;
+		for (int y = y0; y < y1; ++y)
+		{
+			for (int x = x0; x < x1; ++x)
+			{
+				double yv = 0.0, cb = 0.0, cr = 0.0;
+				Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+				sum += yv;
+				++n;
+			}
+		}
+		return n > 0 ? sum / static_cast<double>(n) : 0.0;
+	}
+
+	inline int MeasureMaxRgbCode10(const CapturedImage10& img, const RectInt& roi)
+	{
+		if (!img.Valid())
+			return 0;
+		const int x0 = (std::max)(0, roi.x0);
+		const int y0 = (std::max)(0, roi.y0);
+		const int x1 = (std::min)(img.width, roi.x1);
+		const int y1 = (std::min)(img.height, roi.y1);
+		int mx = 0;
+		for (int y = y0; y < y1; ++y)
+			for (int x = x0; x < x1; ++x)
+				for (int c = 0; c < 3; ++c)
+					mx = (std::max)(mx, static_cast<int>(img.At(x, y, c)));
+		return mx;
+	}
+
+	// Phase 7 Assertion 2: measures dark active-strip bleed relative to interior mean + bar black max.
+	inline void MeasureBorderBleed(const CapturedImage10& img, const RectInt& outerStrip,
+		const RectInt& interiorRoi, const RectInt& barRoi, bool bt2020,
+		double& outMeanDiffCodes, int& outBarMaxCode)
+	{
+		const double outerMean = MeasureMeanLuma10(img, outerStrip, bt2020);
+		const double interiorMean = MeasureMeanLuma10(img, interiorRoi, bt2020);
+		outMeanDiffCodes = std::fabs(outerMean - interiorMean);
+		outBarMaxCode = MeasureMaxRgbCode10(img, barRoi);
+	}
+
+	// Phase 7 Assertion 3: measures max overshoot inside black bar strip & max undershoot inside active edge.
+	inline void MeasureBarOvershoot(const CapturedImage10& img, const RectInt& barStrip,
+		const RectInt& activeEdgeStrip, const RectInt& interiorBrightRoi, bool bt2020,
+		double& outBarOvershootCodes, double& outActiveUndershootCodes)
+	{
+		const double interiorBright = MeasureMeanLuma10(img, interiorBrightRoi, bt2020);
+		double maxBar = 0.0;
+		for (int y = (std::max)(0, barStrip.y0); y < (std::min)(img.height, barStrip.y1); ++y)
+		{
+			for (int x = (std::max)(0, barStrip.x0); x < (std::min)(img.width, barStrip.x1); ++x)
+			{
+				double yv = 0.0, cb = 0.0, cr = 0.0;
+				Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+				if (yv > maxBar) maxBar = yv;
+			}
+		}
+		double minActive = interiorBright;
+		for (int y = (std::max)(0, activeEdgeStrip.y0); y < (std::min)(img.height, activeEdgeStrip.y1); ++y)
+		{
+			for (int x = (std::max)(0, activeEdgeStrip.x0); x < (std::min)(img.width, activeEdgeStrip.x1); ++x)
+			{
+				double yv = 0.0, cb = 0.0, cr = 0.0;
+				Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+				if (yv < minActive) minActive = yv;
+			}
+		}
+		outBarOvershootCodes = maxBar;
+		outActiveUndershootCodes = (std::max)(0.0, interiorBright - minActive);
+	}
+
+	// Phase 7 Assertion 6: Full-Width-at-Half-Maximum (FWHM) box geometry evaluator.
+	struct BoxFwhmResult
+	{
+		double widthPx = 0.0;
+		double heightPx = 0.0;
+		double heightOverWidth = 0.0;
+		bool valid = false;
+	};
+
+	inline double Compute1dFwhm(const std::vector<double>& profile)
+	{
+		if (profile.size() < 4)
+			return 0.0;
+		double lo = profile[0], hi = profile[0];
+		for (double v : profile)
+		{
+			if (v < lo) lo = v;
+			if (v > hi) hi = v;
+		}
+		if (hi - lo < 16.0)
+			return 0.0;
+		const double half = 0.5 * (lo + hi);
+		double leftCross = -1.0;
+		for (size_t i = 1; i < profile.size(); ++i)
+		{
+			if (profile[i - 1] < half && profile[i] >= half)
+			{
+				const double denom = (std::max)(1e-9, profile[i] - profile[i - 1]);
+				leftCross = static_cast<double>(i - 1) + (half - profile[i - 1]) / denom;
+				break;
+			}
+		}
+		double rightCross = -1.0;
+		for (size_t i = profile.size() - 1; i >= 1; --i)
+		{
+			if (profile[i] < half && profile[i - 1] >= half)
+			{
+				const double denom = (std::max)(1e-9, profile[i - 1] - profile[i]);
+				rightCross = static_cast<double>(i - 1) + (profile[i - 1] - half) / denom;
+				break;
+			}
+		}
+		if (leftCross < 0.0 || rightCross <= leftCross)
+			return 0.0;
+		return rightCross - leftCross;
+	}
+
+	inline BoxFwhmResult MeasureBoxFwhmAspect(const CapturedImage10& img, const RectInt& searchRoi, bool bt2020 = false)
+	{
+		BoxFwhmResult r;
+		if (!img.Valid())
+			return r;
+		const int x0 = (std::max)(0, searchRoi.x0);
+		const int y0 = (std::max)(0, searchRoi.y0);
+		const int x1 = (std::min)(img.width, searchRoi.x1);
+		const int y1 = (std::min)(img.height, searchRoi.y1);
+		if (x1 - x0 < 8 || y1 - y0 < 8)
+			return r;
+
+		const int midY = (y0 + y1) / 2;
+		const int midX = (x0 + x1) / 2;
+		std::vector<double> horiz(static_cast<size_t>(x1 - x0), 0.0);
+		for (int x = x0; x < x1; ++x)
+		{
+			double sum = 0.0;
+			int cnt = 0;
+			for (int dy = -2; dy <= 2; ++dy)
+			{
+				const int py = (std::max)(y0, (std::min)(y1 - 1, midY + dy));
+				double yv = 0.0, cb = 0.0, cr = 0.0;
+				Rgb10ToYCbCr10(img.At(x, py, 0), img.At(x, py, 1), img.At(x, py, 2), bt2020, yv, cb, cr);
+				sum += yv;
+				++cnt;
+			}
+			horiz[static_cast<size_t>(x - x0)] = sum / static_cast<double>(cnt);
+		}
+		std::vector<double> vert(static_cast<size_t>(y1 - y0), 0.0);
+		for (int y = y0; y < y1; ++y)
+		{
+			double sum = 0.0;
+			int cnt = 0;
+			for (int dx = -2; dx <= 2; ++dx)
+			{
+				const int px = (std::max)(x0, (std::min)(x1 - 1, midX + dx));
+				double yv = 0.0, cb = 0.0, cr = 0.0;
+				Rgb10ToYCbCr10(img.At(px, y, 0), img.At(px, y, 1), img.At(px, y, 2), bt2020, yv, cb, cr);
+				sum += yv;
+				++cnt;
+			}
+			vert[static_cast<size_t>(y - y0)] = sum / static_cast<double>(cnt);
+		}
+
+		r.widthPx = Compute1dFwhm(horiz);
+		r.heightPx = Compute1dFwhm(vert);
+		if (r.widthPx > 1.0 && r.heightPx > 1.0)
+		{
+			r.heightOverWidth = r.heightPx / r.widthPx;
+			r.valid = true;
+		}
+		return r;
+	}
+
+	// Phase 8b (SHOULD-1): samples strictly the center 4x4 pixels of every 8x8 tile on the 256x256 grid.
+	struct TileGridSamples
+	{
+		std::array<double, 1024> meanR{};
+		std::array<double, 1024> meanG{};
+		std::array<double, 1024> meanB{};
+		std::array<double, 1024> meanY{};
+	};
+
+	inline TileGridSamples SampleTileGrid256x256(const CapturedImage10& img,
+		int originX = 64, int originY = 64, bool bt2020 = false)
+	{
+		TileGridSamples out;
+		for (int c = 0; c < 1024; ++c)
+		{
+			const int tx = c % 32;
+			const int ty = c / 32;
+			const int x0 = originX + tx * 8 + 2;
+			const int y0 = originY + ty * 8 + 2;
+			double sr = 0.0, sg = 0.0, sb = 0.0, sy = 0.0;
+			for (int dy = 0; dy < 4; ++dy)
+			{
+				for (int dx = 0; dx < 4; ++dx)
+				{
+					const double r = img.At(x0 + dx, y0 + dy, 0);
+					const double g = img.At(x0 + dx, y0 + dy, 1);
+					const double b = img.At(x0 + dx, y0 + dy, 2);
+					double yv = 0.0, cb = 0.0, cr = 0.0;
+					Rgb10ToYCbCr10(r, g, b, bt2020, yv, cb, cr);
+					sr += r; sg += g; sb += b; sy += yv;
+				}
+			}
+			out.meanR[static_cast<size_t>(c)] = sr / 16.0;
+			out.meanG[static_cast<size_t>(c)] = sg / 16.0;
+			out.meanB[static_cast<size_t>(c)] = sb / 16.0;
+			out.meanY[static_cast<size_t>(c)] = sy / 16.0;
+		}
+		return out;
+	}
+
+	// Phase 8b (SHOULD-1) exact derived C0 continuity law:
+	// On a C1 transfer curve sampled on flat 8x8 tiles (zero spatial scaler bleed), worst-case
+	// +-0.5 LSB input/output quantization rounding bounds each step against its adjacent secants:
+	//   s_loc(c) = max(|y(c) - y(c-1)|, |y(c+2) - y(c+1)|)
+	//   |y(c+1) - y(c)| <= s_loc(c) + 2.0 codes
+	// Any >= 3-code cliff at 1.0 or 0.0 fails deterministically.
+	struct C0ContinuityResult
+	{
+		bool passed = true;
+		int worstCode = -1;
+		double worstJump = 0.0;
+		double worstSecantLimit = 0.0;
+	};
+
+	inline C0ContinuityResult CheckC0TileGridSecantContinuity(const std::array<double, 1024>& yCodes,
+		int cStart = 1, int cEnd = 1021)
+	{
+		C0ContinuityResult r;
+		const int lo = (std::max)(1, cStart);
+		const int hi = (std::min)(1021, cEnd);
+		double worstExcess = -1e9;
+		for (int c = lo; c <= hi; ++c)
+		{
+			const double sPrev = std::fabs(yCodes[static_cast<size_t>(c)] - yCodes[static_cast<size_t>(c - 1)]);
+			const double sNext = std::fabs(yCodes[static_cast<size_t>(c + 2)] - yCodes[static_cast<size_t>(c + 1)]);
+			const double sLoc = (std::max)(sPrev, sNext);
+			const double jump = std::fabs(yCodes[static_cast<size_t>(c + 1)] - yCodes[static_cast<size_t>(c)]);
+			const double limit = sLoc + 2.0; // Derivation: 2 * (+-0.5 LSB rounding) + 1.0 quantization margin
+			const double excess = jump - limit;
+			if (excess > worstExcess)
+			{
+				worstExcess = excess;
+				r.worstCode = c;
+				r.worstJump = jump;
+				r.worstSecantLimit = limit;
+			}
+			if (jump > limit)
+				r.passed = false;
+		}
+		return r;
+	}
+
+	// Phase 9 (MUST-1, BLIND-SPOT-2): subpixel gradient centroid alignment between Y' and Cb'/Cr'.
+	// horizontalEdge == false -> differentiates along x (vertical edge); returns x_c in output luma px.
+	// horizontalEdge == true  -> differentiates along y (horizontal edge); returns y_c in output luma px.
+	struct CentroidResult
+	{
+		double yCentroid = 0.0;
+		double cbCentroid = 0.0;
+		double crCentroid = 0.0;
+		double cbOffsetPx = 0.0;
+		double crOffsetPx = 0.0;
+		bool valid = false;
+	};
+
+	inline double Compute1dEdgeCentroid(const std::vector<double>& profile)
+	{
+		if (profile.size() < 3)
+			return -1.0;
+		double num = 0.0;
+		double den = 0.0;
+		for (size_t i = 0; i + 1 < profile.size(); ++i)
+		{
+			const double g = std::fabs(profile[i + 1] - profile[i]);
+			// Center of finite difference [i, i+1] is at coordinate (i + 0.5).
+			num += (static_cast<double>(i) + 0.5) * g;
+			den += g;
+		}
+		return den > 1e-6 ? (num / den) : -1.0;
+	}
+
+	inline CentroidResult MeasureEdgeCentroidOffsetPx(const CapturedImage10& img, const RectInt& strip,
+		bool horizontalEdge, bool bt2020 = false)
+	{
+		CentroidResult r;
+		if (!img.Valid())
+			return r;
+		const int x0 = (std::max)(0, strip.x0);
+		const int y0 = (std::max)(0, strip.y0);
+		const int x1 = (std::min)(img.width, strip.x1);
+		const int y1 = (std::min)(img.height, strip.y1);
+		if (x1 - x0 < 3 || y1 - y0 < 3)
+			return r;
+
+		const size_t len = static_cast<size_t>(horizontalEdge ? (y1 - y0) : (x1 - x0));
+		std::vector<double> pY(len, 0.0), pCb(len, 0.0), pCr(len, 0.0);
+		if (!horizontalEdge)
+		{
+			const double invH = 1.0 / static_cast<double>(y1 - y0);
+			for (int x = x0; x < x1; ++x)
+			{
+				double sy = 0.0, scb = 0.0, scr = 0.0;
+				for (int y = y0; y < y1; ++y)
+				{
+					double yv = 0.0, cb = 0.0, cr = 0.0;
+					Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+					sy += yv; scb += cb; scr += cr;
+				}
+				const size_t k = static_cast<size_t>(x - x0);
+				pY[k] = sy * invH; pCb[k] = scb * invH; pCr[k] = scr * invH;
+			}
+		}
+		else
+		{
+			const double invW = 1.0 / static_cast<double>(x1 - x0);
+			for (int y = y0; y < y1; ++y)
+			{
+				double sy = 0.0, scb = 0.0, scr = 0.0;
+				for (int x = x0; x < x1; ++x)
+				{
+					double yv = 0.0, cb = 0.0, cr = 0.0;
+					Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+					sy += yv; scb += cb; scr += cr;
+				}
+				const size_t k = static_cast<size_t>(y - y0);
+				pY[k] = sy * invW; pCb[k] = scb * invW; pCr[k] = scr * invW;
+			}
+		}
+
+		const double baseCoord = static_cast<double>(horizontalEdge ? y0 : x0);
+		const double yc = Compute1dEdgeCentroid(pY);
+		const double cbc = Compute1dEdgeCentroid(pCb);
+		const double crc = Compute1dEdgeCentroid(pCr);
+		if (yc >= 0.0 && cbc >= 0.0 && crc >= 0.0)
+		{
+			r.yCentroid = baseCoord + yc;
+			r.cbCentroid = baseCoord + cbc;
+			r.crCentroid = baseCoord + crc;
+			r.cbOffsetPx = std::fabs(cbc - yc);
+			r.crOffsetPx = std::fabs(crc - yc);
+			r.valid = true;
+		}
+		return r;
+	}
+
+	// Phase 9 Assertion 2: staircase step-height evaluator across Y, Cb, Cr + sharp-edge max slope.
+	struct DebandStepResult
+	{
+		double stepY = 0.0;
+		double stepCb = 0.0;
+		double stepCr = 0.0;
+		double sharpEdgeSlope = 0.0;
+	};
+
+	inline DebandStepResult MeasureDebandStepMetrics(const CapturedImage10& img, const RectInt& bandRoi,
+		int bandWidthPx, const RectInt& sharpEdgeRoi, bool bt2020 = false)
+	{
+		DebandStepResult r;
+		if (!img.Valid() || bandWidthPx < 4)
+			return r;
+		const int x0 = (std::max)(0, bandRoi.x0);
+		const int y0 = (std::max)(0, bandRoi.y0);
+		const int x1 = (std::min)(img.width, bandRoi.x1);
+		const int y1 = (std::min)(img.height, bandRoi.y1);
+		if (x1 - x0 >= bandWidthPx * 2 && y1 > y0)
+		{
+			const int len = x1 - x0;
+			std::vector<double> pY(static_cast<size_t>(len), 0.0);
+			std::vector<double> pCb(static_cast<size_t>(len), 0.0);
+			std::vector<double> pCr(static_cast<size_t>(len), 0.0);
+			const double invH = 1.0 / static_cast<double>(y1 - y0);
+			for (int x = x0; x < x1; ++x)
+			{
+				double sy = 0.0, scb = 0.0, scr = 0.0;
+				for (int y = y0; y < y1; ++y)
+				{
+					double yv = 0.0, cb = 0.0, cr = 0.0;
+					Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+					sy += yv; scb += cb; scr += cr;
+				}
+				const size_t k = static_cast<size_t>(x - x0);
+				pY[k] = sy * invH; pCb[k] = scb * invH; pCr[k] = scr * invH;
+			}
+			// Measure mean instantaneous step jump at staircase boundaries (x % bandWidthPx == 0).
+			double sumY = 0.0, sumCb = 0.0, sumCr = 0.0;
+			int edges = 0;
+			for (int k = 1; k + 1 < len; ++k)
+			{
+				if (((x0 + k) % bandWidthPx) == 0)
+				{
+					sumY += std::fabs(pY[static_cast<size_t>(k)] - pY[static_cast<size_t>(k - 1)]);
+					sumCb += std::fabs(pCb[static_cast<size_t>(k)] - pCb[static_cast<size_t>(k - 1)]);
+					sumCr += std::fabs(pCr[static_cast<size_t>(k)] - pCr[static_cast<size_t>(k - 1)]);
+					++edges;
+				}
+			}
+			if (edges > 0)
+			{
+				r.stepY = sumY / static_cast<double>(edges);
+				r.stepCb = sumCb / static_cast<double>(edges);
+				r.stepCr = sumCr / static_cast<double>(edges);
+			}
+		}
+
+		const int sx0 = (std::max)(0, sharpEdgeRoi.x0);
+		const int sy0 = (std::max)(0, sharpEdgeRoi.y0);
+		const int sx1 = (std::min)(img.width, sharpEdgeRoi.x1);
+		const int sy1 = (std::min)(img.height, sharpEdgeRoi.y1);
+		if (sx1 - sx0 >= 4 && sy1 > sy0)
+		{
+			const int len = sx1 - sx0;
+			std::vector<double> pY(static_cast<size_t>(len), 0.0);
+			const double invH = 1.0 / static_cast<double>(sy1 - sy0);
+			for (int x = sx0; x < sx1; ++x)
+			{
+				double sy = 0.0;
+				for (int y = sy0; y < sy1; ++y)
+				{
+					double yv = 0.0, cb = 0.0, cr = 0.0;
+					Rgb10ToYCbCr10(img.At(x, y, 0), img.At(x, y, 1), img.At(x, y, 2), bt2020, yv, cb, cr);
+					sy += yv;
+				}
+				pY[static_cast<size_t>(x - sx0)] = sy * invH;
+			}
+			for (int k = 1; k < len; ++k)
+			{
+				const double d = std::fabs(pY[static_cast<size_t>(k)] - pY[static_cast<size_t>(k - 1)]);
+				if (d > r.sharpEdgeSlope)
+					r.sharpEdgeSlope = d;
+			}
+		}
+		return r;
+	}
+
+	// Step reduction ratio R = 1 - stepAfter / stepBefore.
+	inline double MeasureDebandStepReduction(double stepBefore, double stepAfter)
+	{
+		if (stepBefore <= 1e-6)
+			return 0.0;
+		return 1.0 - (stepAfter / stepBefore);
+	}
+
+	// Phase 10e (BLIND-SPOT-1): pixel-by-pixel max abs diff & signed mean diff.
+	struct DiffMetrics
+	{
+		double maxAbsCode = 0.0;
+		double meanSignedDelta = 0.0;
+		double meanAbsDelta = 0.0;
+		size_t sampleCount = 0;
+	};
+
+	inline DiffMetrics MeasureMaxAbsAndMeanDiff(const CapturedImage10& a, const CapturedImage10& b, const RectInt& roi)
+	{
+		DiffMetrics m;
+		if (!a.Valid() || !b.Valid() || a.width != b.width || a.height != b.height)
+			return m;
+		const int x0 = (std::max)(0, roi.x0);
+		const int y0 = (std::max)(0, roi.y0);
+		const int x1 = (std::min)(a.width, roi.x1);
+		const int y1 = (std::min)(a.height, roi.y1);
+		double sumSigned = 0.0;
+		double sumAbs = 0.0;
+		for (int y = y0; y < y1; ++y)
+		{
+			for (int x = x0; x < x1; ++x)
+			{
+				for (int c = 0; c < 3; ++c)
+				{
+					const double d = static_cast<double>(a.At(x, y, c)) - static_cast<double>(b.At(x, y, c));
+					const double ad = std::fabs(d);
+					if (ad > m.maxAbsCode) m.maxAbsCode = ad;
+					sumSigned += d;
+					sumAbs += ad;
+					++m.sampleCount;
+				}
+			}
+		}
+		if (m.sampleCount > 0)
+		{
+			m.meanSignedDelta = sumSigned / static_cast<double>(m.sampleCount);
+			m.meanAbsDelta = sumAbs / static_cast<double>(m.sampleCount);
+		}
+		return m;
+	}
+
+	// -------------------------------------------------------------------------
+	// Time-Series, Leak Regression & Percentile Math (Rule 1)
+	// -------------------------------------------------------------------------
+	struct TimingStats
+	{
+		size_t count = 0;
+		double p50 = 0.0;
+		double p95 = 0.0;
+		double p99 = 0.0;
+		double maxMs = 0.0;
+	};
+
+	inline double PercentileSorted(const std::vector<double>& sorted, double q)
+	{
+		if (sorted.empty())
+			return 0.0;
+		const double pos = ClampDouble(q, 0.0, 1.0) * static_cast<double>(sorted.size() - 1u);
+		const size_t lo = static_cast<size_t>(std::floor(pos));
+		const size_t hi = (std::min)(sorted.size() - 1u, lo + 1u);
+		const double frac = pos - static_cast<double>(lo);
+		return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+	}
+
+	inline TimingStats ComputeTimingStats(std::vector<double> samples)
+	{
+		TimingStats s;
+		s.count = samples.size();
+		if (samples.empty())
+			return s;
+		std::sort(samples.begin(), samples.end());
+		s.p50 = PercentileSorted(samples, 0.50);
+		s.p95 = PercentileSorted(samples, 0.95);
+		s.p99 = PercentileSorted(samples, 0.99);
+		s.maxMs = samples.back();
+		return s;
+	}
+
+	// Ordinary Least Squares (OLS) linear slope scaled per 100 frames:
+	//   slope = 100 * cov(x, y) / var(x)
+	// Derivation: catches slow 4 KiB/frame leaks (0.39 MiB/100f) on >= 3,000f runs against the
+	// 0.005 MiB/100f bound with >75x margin while filtering out 64 KiB WDDM allocation page steps.
+	inline double ComputeOlsSlopePer100Frames(const std::vector<double>& frameIndices, const std::vector<double>& values)
+	{
+		if (frameIndices.size() < 2u || frameIndices.size() != values.size())
+			return 0.0;
+		const double n = static_cast<double>(frameIndices.size());
+		double meanX = 0.0, meanY = 0.0;
+		for (size_t i = 0; i < frameIndices.size(); ++i)
+		{
+			meanX += frameIndices[i];
+			meanY += values[i];
+		}
+		meanX /= n;
+		meanY /= n;
+		double sxx = 0.0, sxy = 0.0;
+		for (size_t i = 0; i < frameIndices.size(); ++i)
+		{
+			const double dx = frameIndices[i] - meanX;
+			const double dy = values[i] - meanY;
+			sxx += dx * dx;
+			sxy += dx * dy;
+		}
+		if (sxx <= 1e-12)
+			return 0.0;
+		return (sxy / sxx) * 100.0;
+	}
+
+	// Counts consecutive samples rising by more than hysteresisThreshold (e.g. 0.5 MiB).
+	inline int CountRisingSteps(const std::vector<double>& values, double hysteresisThreshold = 0.5)
+	{
+		int rising = 0;
+		for (size_t i = 1; i < values.size(); ++i)
+		{
+			if (values[i] > values[i - 1] + hysteresisThreshold)
+				++rising;
+		}
+		return rising;
+	}
+
+	// Analytical negative-control helper for Phase 9: naive lround(cInW * fx) resampling shift
+	// at right edge (0.90 W) when upscaling 4:2:0 from srcW to dstW (Pod 2 HIGH-3).
+	inline double NaiveRoundedChromaEdgeDriftPx(int srcW, int dstW, double fracX = 0.90)
+	{
+		const double fx = static_cast<double>(dstW) / static_cast<double>(srcW);
+		const double cInW = static_cast<double>(srcW / 2);
+		const double exactChromaOutW = cInW * fx;
+		const double roundedChromaOutW = std::floor(exactChromaOutW + 0.5);
+		// Scaling error in output luma pixels = 2 * fracX * |rounded - exact|.
+		return 2.0 * fracX * std::fabs(roundedChromaOutW - exactChromaOutW);
+	}
+
+	// -------------------------------------------------------------------------
+	// Wiring-Aware Module Probe Registry (Phase 11 — MUST-1)
+	// -------------------------------------------------------------------------
+	enum class ProbeSignalKind
+	{
+		RealCinema,
+		BandedGrain,
+		SharpChromaEdge,
+		HdrPq,
+		DvTunnelR210,
+		PanMotion,
+		AnamorphicBox,
+		ExtendedRangeTile,
+		DuplicateFrames
+	};
+
+	struct SoakModuleProbe
+	{
+		PipelineSlots::Id slotId = PipelineSlots::Id::Count;
+		const char* slotName = "";
+		bool isEntranceStage = false;
+		const char* configOn = "";
+		const char* configOff = "";
+		ProbeSignalKind signal = ProbeSignalKind::RealCinema;
+		bool deterministicRevert = true;
+		const char* activeProofNote = "";
+	};
+
+	inline const std::vector<SoakModuleProbe>& DefaultModuleProbes()
+	{
+		static const std::vector<SoakModuleProbe> kProbes = {
+			{ PipelineSlots::Id::InputCapture, "input.capture", false,
+				"capture_path: gpu\ncapture_upload: early\ndv_tunnel_gpu_unpack: on\n",
+				"capture_path: standard\ncapture_upload: render\ndv_tunnel_gpu_unpack: off\n",
+				ProbeSignalKind::DvTunnelR210, true, "early upload + unpack parity" },
+			{ PipelineSlots::Id::InputSignal, "input.signal", false,
+				"[vpv]\nhdr_inference: vp\n",
+				"[vpv]\nhdr_inference: original\n",
+				ProbeSignalKind::HdrPq, true, "VP HDR inference status" },
+			{ PipelineSlots::Id::InputQueueTiming, "input.queue_timing", false,
+				"target_latency_ms: 80\nlow_latency_path: off\npulldown_fixes: on\n",
+				"target_latency_ms: 0\nlow_latency_path: on\npulldown_fixes: off\n",
+				ProbeSignalKind::RealCinema, false, "3:2 cadence lock + queue latency" },
+			{ PipelineSlots::Id::InputSourceAnalysis, "input.source_analysis", false,
+				"source_resolution: auto\ncut_soft_reset: on\n[vpv.skeleton]\nanalysis_lane: on\n",
+				"source_resolution: native\ncut_soft_reset: off\n[vpv.skeleton]\nanalysis_lane: off\n",
+				ProbeSignalKind::RealCinema, true, "source resolution & cut/fade analysis" },
+			{ PipelineSlots::Id::MotionEstimation, "motion.estimation", false,
+				"optical_flow: on\noptical_flow_global: on\nmotion_ahead_frames: 4\ndejudder_strength: 0.35\n",
+				"optical_flow: off\noptical_flow_global: off\ndejudder_strength: 0\n",
+				ProbeSignalKind::PanMotion, false, "NVOF + global camera model active" },
+			{ PipelineSlots::Id::ScalingRebase, "scaling.rebase", true,
+				"source_resolution: 720\nrebase_kernel_match: on\n",
+				"source_resolution: native\n",
+				ProbeSignalKind::RealCinema, true, "720p rebase alters HF energy & status" },
+			{ PipelineSlots::Id::RepairDeband, "repair.deband", true,
+				"deband_vp: on\ndeband_vp_grain_guard: on\n",
+				"deband_vp: off\n",
+				ProbeSignalKind::BandedGrain, true, "staircase step reduction >= 45% + grain guard" },
+			{ PipelineSlots::Id::ColourDmPre, "colour.dm_pre", false,
+				"dv_post_decode_deband: auto\n",
+				"dv_post_decode_deband: off\n",
+				ProbeSignalKind::DvTunnelR210, true, "shallow PQ band smoothing inside active rect" },
+			{ PipelineSlots::Id::RepairTextureRestore, "repair.texture_restore", true,
+				"detail_pulse_stabilise: on\ntexture_restore: statistical\n",
+				"detail_pulse_stabilise: off\ntexture_restore: off\n",
+				ProbeSignalKind::BandedGrain, true, "HF detail energy lift within cap" },
+			{ PipelineSlots::Id::ScalingRoute4k, "scaling.route_4k", true,
+				"upscale_route: always_4k\nupscale_sharp: lanczos3\n",
+				"upscale_route: off\n",
+				ProbeSignalKind::SharpChromaEdge, true, "pre-render 4K upscale acutance (wiring-gated)" },
+			{ PipelineSlots::Id::ScalingChromaUpscale, "scaling.chroma_upscale", true,
+				"chroma_upscale_vp: cfl\n",
+				"chroma_upscale_vp: off\n",
+				ProbeSignalKind::SharpChromaEdge, true, "CfL chroma edge sharpness (wiring-gated)" },
+			{ PipelineSlots::Id::MotionConsumers, "motion.consumers", false,
+				"dejudder_strength: 0.50\nocclusion_mask: on\ninterpolation: always\noptical_flow: on\n",
+				"dejudder_strength: 0\nocclusion_mask: off\ninterpolation: off\noptical_flow: off\n",
+				ProbeSignalKind::PanMotion, false, "interpolated subframe centroid shift > 1.0 px" },
+			{ PipelineSlots::Id::ScalingGeometry, "scaling.geometry", false,
+				"anamorphic_scale: 1.3333\nautomatic_crop: true\n[vprenderer]\nblank_left: 48\nblank_bottom: 24\n",
+				"anamorphic_scale: 1.0\nautomatic_crop: false\n[vprenderer]\nblank_left: 0\nblank_bottom: 0\n",
+				ProbeSignalKind::AnamorphicBox, true, "edge blanking exact 0 + 1.33x FWHM aspect" },
+			{ PipelineSlots::Id::ScalingOutput, "scaling.output", false,
+				"adaptive_downscale: on\nadaptive_grain_map: on\nadaptive_motion: on\n",
+				"adaptive_downscale: off\nadaptive_grain_map: off\nadaptive_motion: off\n",
+				ProbeSignalKind::RealCinema, true, "adaptive downscale edge acutance vs fixed Hermite" },
+			{ PipelineSlots::Id::ColourDmCurve, "colour.dm_curve", false,
+				"dv_tone_mapping: dolby_style\n",
+				"dv_tone_mapping: libplacebo\n",
+				ProbeSignalKind::DvTunnelR210, true, "dolby_style midtone/roll-off differs smoothly" },
+			{ PipelineSlots::Id::ColourExtendedRange, "colour.extended_range", false,
+				"preserve_extended_range: on\nextended_range_more_cases: on\n",
+				"preserve_extended_range: off\n",
+				ProbeSignalKind::ExtendedRangeTile, true, "BTB/WTW excursions preserved vs clipped" },
+			{ PipelineSlots::Id::ColourSdrToneShape, "colour.sdr_tone_shape", false,
+				"sdr_tone_shape: knee\nsdr_knee_start: 0.85\nsdr_contrast_recovery: 1.0\n",
+				"sdr_tone_shape: off\n",
+				ProbeSignalKind::ExtendedRangeTile, true, "smooth shoulder roll-off above 0.85, 0 BTB invert" },
+			{ PipelineSlots::Id::ColourDmTrims, "colour.dm_trims", false,
+				"dv_trims: on\n",
+				"dv_trims: off\n",
+				ProbeSignalKind::DvTunnelR210, true, "L2/L8 trim midtone shift, 0 NaN" },
+			{ PipelineSlots::Id::ColourAppearance, "colour.appearance", false,
+				"appearance: on\nappearance_room: living_lit\nappearance_strength: 0.90\nappearance_honour_l11: on\n",
+				"appearance: off\n",
+				ProbeSignalKind::HdrPq, true, "CAM16 monotonic shift without PQ nit collapse" },
+			{ PipelineSlots::Id::DriveLedMeasure, "drive.led_measure", false,
+				"adaptive_downscale: on\nadaptive_grain_map: on\n[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n[led_drive.default]\nenabled: true\nmode: compensate\nled_highlight_grain_suppress: true\nled_floor: 100\n",
+				"[led_drive.default]\nenabled: false\n",
+				ProbeSignalKind::RealCinema, true, "LED measure drives picture gain > 1.30" },
+			{ PipelineSlots::Id::DriveLedCompensation, "drive.led_compensation", false,
+				"[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 150\ncntr_assist: true\ncntr_assist_max: 70\n",
+				"[led_drive.default]\nenabled: false\n",
+				ProbeSignalKind::ExtendedRangeTile, true, "LED compensation C0 at 1.0 (gain > 1 & < 1)" },
+			{ PipelineSlots::Id::OutputCalibrationLut, "output.calibration_lut", false,
+				"dv_tone_mapping: dolby_style\n[vpv]\ncalibration_lut_stage: libplacebo\n",
+				"dv_tone_mapping: dolby_style\n[vpv]\ncalibration_lut_stage: auto\n",
+				ProbeSignalKind::DvTunnelR210, true, "live calibration_lut_stage relocation" },
+			{ PipelineSlots::Id::OutputDither, "output.dither", false,
+				"temporal_dither: sigma_delta\n[vpv]\ndither_need: auto\n",
+				"temporal_dither: off\n[vpv]\ndither_need: off\n",
+				ProbeSignalKind::BandedGrain, false, "sigma_delta + dither_need modulation + VRAM release" },
+			{ PipelineSlots::Id::OutputPresentation, "output.presentation", false,
+				"repeat_render_reuse: on\n",
+				"repeat_render_reuse: off\n",
+				ProbeSignalKind::DuplicateFrames, true, "repeat_render_reuse bit-exact to original draw" }
+		};
+		return kProbes;
+	}
+
+	// -------------------------------------------------------------------------
+	// Phase 13 Deterministic Seeded Chaos Scenario Generator (Pure CPU, std::mt19937_64)
+	// -------------------------------------------------------------------------
+	enum class ChaosFormat
+	{
+		P010 = 0,
+		P210 = 1,
+		R210DvTunnel = 2,
+		BgraDvTunnel = 3,
+		R12L = 4
+	};
+
+	enum class ChaosTransfer
+	{
+		Sdr709 = 0,
+		Hdr10Pq = 1,
+		Hlg2020 = 2,
+		DvTunnel = 3
+	};
+
+	enum class ChaosAspect
+	{
+		Full16x9 = 0,
+		Scope239 = 1,
+		Pillar43 = 2,
+		Uhd4k = 3
+	};
+
+	enum class ChaosEventKind
+	{
+		HardCut = 0,
+		Fade = 1,
+		AspectBarToggle = 2,
+		ResolutionFormatSwitch = 3,
+		SeekFlush = 4,
+		BriefStall = 5,
+		LateFrameBurst = 6,
+		LiveSettingsToggle = 7,
+		PathwayOriginalFlip = 8
+	};
+
+	struct ChaosEvent
+	{
+		int atFrame = 0;
+		ChaosEventKind kind = ChaosEventKind::HardCut;
+		int param = 0; // e.g., stall ms, fade steps, or sub-mode
+	};
+
+	struct ChaosFeatureVector
+	{
+		bool analysisLane = true;
+		bool debandVp = false;
+		bool adaptiveDownscale = false;
+		bool upscaleRoute4k = false;
+		bool chromaCfl = false;
+		bool dejudderOn = false;
+		double dejudderStrength = 0.0;
+		bool ditherNeedAuto = false;
+		bool appearanceOn = false;
+		bool appearanceLivingLit = false;
+		bool sdrToneShape = false;
+		bool dvDolbyStyle = false;
+		bool dvTrims = false;
+		bool ledDrive = false;
+		bool renderAhead = false;
+		bool liveOriginalToggle = false;
+	};
+
+	inline const char* ChaosFormatName(ChaosFormat f)
+	{
+		switch (f)
+		{
+		case ChaosFormat::P010: return "P010";
+		case ChaosFormat::P210: return "P210";
+		case ChaosFormat::R210DvTunnel: return "R210_DV";
+		case ChaosFormat::BgraDvTunnel: return "BGRA_DV";
+		case ChaosFormat::R12L: return "R12L";
+		}
+		return "P010";
+	}
+
+	inline const char* ChaosTransferName(ChaosTransfer t)
+	{
+		switch (t)
+		{
+		case ChaosTransfer::Sdr709: return "SDR_709";
+		case ChaosTransfer::Hdr10Pq: return "HDR10_PQ";
+		case ChaosTransfer::Hlg2020: return "HLG_2020";
+		case ChaosTransfer::DvTunnel: return "DV_TUNNEL";
+		}
+		return "SDR_709";
+	}
+
+	inline const char* ChaosAspectName(ChaosAspect a)
+	{
+		switch (a)
+		{
+		case ChaosAspect::Full16x9: return "16:9";
+		case ChaosAspect::Scope239: return "2.39:1";
+		case ChaosAspect::Pillar43: return "4:3";
+		case ChaosAspect::Uhd4k: return "4K_16:9";
+		}
+		return "16:9";
+	}
+
+	inline const char* ChaosEventName(ChaosEventKind k)
+	{
+		switch (k)
+		{
+		case ChaosEventKind::HardCut: return "hard_cut";
+		case ChaosEventKind::Fade: return "fade";
+		case ChaosEventKind::AspectBarToggle: return "aspect_bar_toggle";
+		case ChaosEventKind::ResolutionFormatSwitch: return "res_format_switch";
+		case ChaosEventKind::SeekFlush: return "seek_flush";
+		case ChaosEventKind::BriefStall: return "brief_stall";
+		case ChaosEventKind::LateFrameBurst: return "late_frame_burst";
+		case ChaosEventKind::LiveSettingsToggle: return "live_settings_toggle";
+		case ChaosEventKind::PathwayOriginalFlip: return "pathway_original_flip";
+		}
+		return "hard_cut";
+	}
+
+	struct ChaosRunPlan
+	{
+		uint64_t seed = 0;
+		uint64_t runIndex = 0;
+		ChaosFormat format = ChaosFormat::P010;
+		ChaosTransfer transfer = ChaosTransfer::Sdr709;
+		ChaosAspect aspect = ChaosAspect::Full16x9;
+		int width = 1920;
+		int height = 1080;
+		int windowWidth = 1920;
+		int windowHeight = 1080;
+		int rateNum = 24000;
+		int rateDen = 1001;
+		int totalFrames = 120;
+		ChaosFeatureVector features;
+		std::vector<ChaosEvent> events;
+
+		std::string BuildConfigText() const
+		{
+			std::ostringstream cfg;
+			cfg << "dithering: off\n";
+			cfg << "deband: off\n";
+			cfg << "deband_vp: " << (features.debandVp ? "on" : "off") << "\n";
+			cfg << "adaptive_downscale: " << (features.adaptiveDownscale ? "on" : "off") << "\n";
+			cfg << "adaptive_grain_map: " << ((features.adaptiveDownscale || features.ledDrive) ? "on" : "off") << "\n";
+			cfg << "upscale_route: " << (features.upscaleRoute4k ? "always_4k" : "off") << "\n";
+			cfg << "chroma_upscale_vp: " << (features.chromaCfl ? "cfl" : "off") << "\n";
+			if (features.dejudderOn)
+			{
+				cfg << "optical_flow: on\n"
+					<< "optical_flow_global: on\n"
+					<< "dejudder_strength: " << std::fixed << std::setprecision(2) << features.dejudderStrength << "\n";
+			}
+			else
+			{
+				cfg << "optical_flow: off\n"
+					<< "dejudder_strength: 0\n";
+			}
+			cfg << "temporal_dither: " << (features.ditherNeedAuto ? "sigma_delta" : "off") << "\n";
+			cfg << "appearance: " << (features.appearanceOn ? "on" : "off") << "\n";
+			if (features.appearanceOn)
+			{
+				cfg << "appearance_room: " << (features.appearanceLivingLit ? "living_lit" : "cinema") << "\n"
+					<< "appearance_strength: 0.70\n";
+			}
+			cfg << "sdr_tone_shape: " << (features.sdrToneShape ? "knee" : "off") << "\n";
+			if (features.sdrToneShape)
+				cfg << "sdr_knee_start: 0.85\nsdr_contrast_recovery: 0.80\n";
+			cfg << "dv_tone_mapping: " << (features.dvDolbyStyle ? "dolby_style" : "libplacebo") << "\n";
+			cfg << "dv_trims: " << (features.dvTrims ? "on" : "off") << "\n";
+			cfg << "render_ahead: " << (features.renderAhead ? "on" : "off") << "\n";
+			cfg << "preserve_extended_range: on\n";
+			cfg << "automatic_crop: " << ((aspect == ChaosAspect::Scope239 || aspect == ChaosAspect::Pillar43) ? "true" : "false") << "\n";
+			if (features.ledDrive)
+			{
+				cfg << "[projector.default]\nprotocol: none\nled_latency_ms: 0\nled_settle_ms: 0\n"
+					<< "[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: 120\n";
+			}
+			cfg << "[vpv]\n"
+				<< "resync_event: on\n"
+				<< "frame_analysis_store: on\n"
+				<< "dither_need: " << (features.ditherNeedAuto ? "auto" : "off") << "\n"
+				<< "pipeline_original_pathway: off\n"
+				<< "[vpv.skeleton]\n"
+				<< "analysis_lane: " << (features.analysisLane ? "on" : "off") << "\n"
+				<< "skeleton_gpu_gap: after_render\n"
+				<< "analysis_lane_chunk_us: 4000\n";
+			return cfg.str();
+		}
+
+		std::string ToManifestJson() const
+		{
+			std::ostringstream j;
+			j << "{\n"
+			  << "  \"seed\": " << seed << ",\n"
+			  << "  \"run_index\": " << runIndex << ",\n"
+			  << "  \"format\": \"" << ChaosFormatName(format) << "\",\n"
+			  << "  \"transfer\": \"" << ChaosTransferName(transfer) << "\",\n"
+			  << "  \"aspect\": \"" << ChaosAspectName(aspect) << "\",\n"
+			  << "  \"width\": " << width << ",\n"
+			  << "  \"height\": " << height << ",\n"
+			  << "  \"window_width\": " << windowWidth << ",\n"
+			  << "  \"window_height\": " << windowHeight << ",\n"
+			  << "  \"rate_num\": " << rateNum << ",\n"
+			  << "  \"rate_den\": " << rateDen << ",\n"
+			  << "  \"total_frames\": " << totalFrames << ",\n"
+			  << "  \"features\": {\n"
+			  << "    \"analysis_lane\": " << (features.analysisLane ? "true" : "false") << ",\n"
+			  << "    \"deband_vp\": " << (features.debandVp ? "true" : "false") << ",\n"
+			  << "    \"adaptive_downscale\": " << (features.adaptiveDownscale ? "true" : "false") << ",\n"
+			  << "    \"upscale_route_4k\": " << (features.upscaleRoute4k ? "true" : "false") << ",\n"
+			  << "    \"chroma_cfl\": " << (features.chromaCfl ? "true" : "false") << ",\n"
+			  << "    \"dejudder_on\": " << (features.dejudderOn ? "true" : "false") << ",\n"
+			  << "    \"dejudder_strength\": " << std::fixed << std::setprecision(2) << features.dejudderStrength << ",\n"
+			  << "    \"dither_need_auto\": " << (features.ditherNeedAuto ? "true" : "false") << ",\n"
+			  << "    \"appearance_on\": " << (features.appearanceOn ? "true" : "false") << ",\n"
+			  << "    \"appearance_living_lit\": " << (features.appearanceLivingLit ? "true" : "false") << ",\n"
+			  << "    \"sdr_tone_shape\": " << (features.sdrToneShape ? "true" : "false") << ",\n"
+			  << "    \"dv_dolby_style\": " << (features.dvDolbyStyle ? "true" : "false") << ",\n"
+			  << "    \"dv_trims\": " << (features.dvTrims ? "true" : "false") << ",\n"
+			  << "    \"led_drive\": " << (features.ledDrive ? "true" : "false") << ",\n"
+			  << "    \"render_ahead\": " << (features.renderAhead ? "true" : "false") << ",\n"
+			  << "    \"live_original_toggle\": " << (features.liveOriginalToggle ? "true" : "false") << "\n"
+			  << "  },\n"
+			  << "  \"events\": [\n";
+			for (size_t i = 0; i < events.size(); ++i)
+			{
+				j << "    { \"at_frame\": " << events[i].atFrame
+				  << ", \"kind\": \"" << ChaosEventName(events[i].kind)
+				  << "\", \"param\": " << events[i].param << " }"
+				  << (i + 1 < events.size() ? "," : "") << "\n";
+			}
+			j << "  ]\n}\n";
+			return j.str();
+		}
+	};
+
+	// SplitMix64 mixing so adjacent (seed, runIndex) pairs produce statistically independent streams.
+	inline uint64_t MixSeed64(uint64_t seed, uint64_t runIndex)
+	{
+		uint64_t z = seed ^ (runIndex * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+		return z ^ (z >> 31);
+	}
+
+	inline ChaosRunPlan GenerateChaosRunPlan(uint64_t seed, uint64_t runIndex)
+	{
+		ChaosRunPlan p;
+		p.seed = seed;
+		p.runIndex = runIndex;
+		std::mt19937_64 rng(MixSeed64(seed, runIndex));
+
+		auto coin = [&](double probTrue) -> bool {
+			return (static_cast<double>(rng() >> 11) * (1.0 / 9007199254740992.0)) < probTrue;
+		};
+		auto pickInt = [&](int lo, int hi) -> int {
+			return lo + static_cast<int>(rng() % static_cast<uint64_t>(hi - lo + 1));
+		};
+
+		// 1. Format & transfer (enforcing valid combinations: DV tunnel strictly R210 or BGRA_8BIT!)
+		p.format = static_cast<ChaosFormat>(pickInt(0, 4));
+		if (p.format == ChaosFormat::R210DvTunnel || p.format == ChaosFormat::BgraDvTunnel)
+		{
+			p.transfer = ChaosTransfer::DvTunnel;
+		}
+		else
+		{
+			p.transfer = static_cast<ChaosTransfer>(pickInt(0, 2)); // Sdr709, Hdr10Pq, Hlg2020
+		}
+
+		// 2. Aspect & resolution (R12L / DV kept at 1080p for rapid multi-run turnaround; P010/P210 include 4K)
+		if (p.format == ChaosFormat::P010 || p.format == ChaosFormat::P210)
+			p.aspect = static_cast<ChaosAspect>(pickInt(0, 3));
+		else
+			p.aspect = static_cast<ChaosAspect>(pickInt(0, 2));
+
+		if (p.aspect == ChaosAspect::Uhd4k)
+		{
+			p.width = 3840;
+			p.height = 2160;
+			const int winChoice = pickInt(0, 2);
+			if (winChoice == 0) { p.windowWidth = 1920; p.windowHeight = 1080; }
+			else if (winChoice == 1) { p.windowWidth = 1280; p.windowHeight = 720; }
+			else { p.windowWidth = 2561; p.windowHeight = 1441; }
+		}
+		else
+		{
+			p.width = 1920;
+			p.height = 1080;
+			const int winChoice = pickInt(0, 2);
+			if (winChoice == 0) { p.windowWidth = 1920; p.windowHeight = 1080; }
+			else if (winChoice == 1) { p.windowWidth = 1280; p.windowHeight = 720; }
+			else { p.windowWidth = 2561; p.windowHeight = 1441; }
+		}
+
+		// 3. Cadence rotation: 23.976, 24, 25, 29.97, 50, 59.94, 60 Hz
+		static const std::array<std::pair<int, int>, 7> kRates = { {
+			{ 24000, 1001 }, { 24, 1 }, { 25, 1 }, { 30000, 1001 }, { 50, 1 }, { 60000, 1001 }, { 60, 1 }
+		} };
+		const auto& rate = kRates[static_cast<size_t>(pickInt(0, 6))];
+		p.rateNum = rate.first;
+		p.rateDen = rate.second;
+		p.totalFrames = pickInt(90, 180);
+
+		// 4. Valid randomized VP-V feature vector
+		p.features.analysisLane = coin(0.80);
+		p.features.debandVp = coin(0.65);
+		p.features.adaptiveDownscale = coin(0.55);
+		p.features.upscaleRoute4k = coin(0.45);
+		p.features.chromaCfl = coin(0.35);
+		p.features.dejudderOn = coin(0.50);
+		p.features.dejudderStrength = p.features.dejudderOn ? (0.20 + 0.15 * static_cast<double>(pickInt(0, 3))) : 0.0;
+		p.features.ditherNeedAuto = p.features.analysisLane && coin(0.55);
+		p.features.appearanceOn = coin(0.55);
+		p.features.appearanceLivingLit = p.features.appearanceOn && coin(0.60);
+		p.features.sdrToneShape = (p.transfer == ChaosTransfer::Sdr709) && coin(0.50);
+		p.features.dvDolbyStyle = (p.transfer == ChaosTransfer::DvTunnel) && coin(0.75);
+		p.features.dvTrims = (p.transfer == ChaosTransfer::DvTunnel) && coin(0.75);
+		p.features.ledDrive = coin(0.40);
+		if (p.features.ledDrive)
+		{
+			// MUST-4: downscale target ensures Stage-8 grainMap is populated for LED measurement.
+			p.features.adaptiveDownscale = true;
+			p.windowWidth = 1280;
+			p.windowHeight = 720;
+		}
+		p.features.renderAhead = coin(0.45);
+		p.features.liveOriginalToggle = coin(0.35);
+
+		// 5. Randomized mid-stream event timeline (every ~20-35 frames after warmup)
+		const int eventCount = pickInt(3, 6);
+		for (int i = 0; i < eventCount; ++i)
+		{
+			ChaosEvent ev;
+			const int span = (std::max)(12, (p.totalFrames - 30) / eventCount);
+			ev.atFrame = 16 + i * span + pickInt(0, (std::max)(1, span / 2));
+			if (ev.atFrame >= p.totalFrames - 8)
+				ev.atFrame = p.totalFrames - 8;
+			ev.kind = static_cast<ChaosEventKind>(pickInt(0, 8));
+			if (ev.kind == ChaosEventKind::BriefStall)
+				ev.param = pickInt(1, 3) * 150; // 150..450 ms stall
+			else if (ev.kind == ChaosEventKind::LateFrameBurst)
+				ev.param = pickInt(2, 5);
+			else
+				ev.param = pickInt(0, 3);
+			p.events.push_back(ev);
+		}
+		if (p.features.liveOriginalToggle)
+		{
+			ChaosEvent flip;
+			flip.atFrame = p.totalFrames / 2;
+			flip.kind = ChaosEventKind::PathwayOriginalFlip;
+			flip.param = 1;
+			p.events.push_back(flip);
+		}
+		std::sort(p.events.begin(), p.events.end(),
+			[](const ChaosEvent& a, const ChaosEvent& b) { return a.atFrame < b.atFrame; });
+		return p;
+	}
+}
