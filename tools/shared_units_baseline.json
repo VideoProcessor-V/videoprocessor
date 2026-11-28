@@ -988,7 +988,14 @@
   },
   "U27": {
    "name": "radix2_fft",
-   "known_false_positive": [],
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/input/source_analysis/SourceResolutionDetector.cpp",
+     "pattern": "void Fft\\(",
+     "kind": "keep",
+     "reason": "W1 std::complex FFT of the classical detector: W1 bit-exact contract (default product path); folding it would change W1 arithmetic order (SID fix review M5, 2026-11-28)"
+    }
+   ],
    "blocking": true,
    "baseline_duplicates": 0
   }

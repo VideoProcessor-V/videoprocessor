@@ -222,7 +222,10 @@ REGISTRY = [
     # std::complex FFT of SourceResolutionDetector.cpp has neither signature (W1 arithmetic, its own layout).
     {"id": "U27", "name": "radix2_fft",
      "owning_unit": ["src/VP-V/core/Radix2Fft"],
-     "signatures": _c(r"\bFftRadix2\w*\s*\(", r"=\s*ur\s*\+\s*vr\b", r"\bBuildStageTwiddles\s*\(", r"\bBuildBitReverse\s*\("),
+     # review M5: also the demean-and-window segment idiom of a private Welch loop ((x[start + i] - mean) * win[i]) and any other
+     # in-place FFT routine; the W1 std::complex FFT of SourceResolutionDetector.cpp is a DECLARED keep (baseline known_false_positive).
+     "signatures": _c(r"\bFftRadix2\w*\s*\(", r"=\s*ur\s*\+\s*vr\b", r"\bBuildStageTwiddles\s*\(", r"\bBuildBitReverse\s*\(",
+                      r"\bvoid\s+Fft\s*\(", r"\(\s*\w+\[\s*\w+\s*\+\s*\w+\s*\]\s*-\s*\w*[mM]ean\s*\)\s*\*\s*[\w.]*[wW]in\w*\["),
      "allow": _c(r"VpCore::Radix2Fft::\w+", r"core/Radix2Fft\.h")},
 ]
 
