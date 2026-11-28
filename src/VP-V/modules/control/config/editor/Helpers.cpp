@@ -8,8 +8,11 @@
 
 #include <QApplication>
 #include <QFile>
+#include <QIODevice>
 #include <QLineEdit>
+#include <QList>
 #include <QSignalBlocker>
+#include <QString>
 #include <QStringList>
 #include <QWidget>
 

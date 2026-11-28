@@ -9,6 +9,7 @@
 #include <QAbstractButton>
 #include <QByteArray>
 #include <QFile>
+#include <QIODevice>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QString>

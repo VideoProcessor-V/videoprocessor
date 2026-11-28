@@ -125,7 +125,7 @@ bool CVideoProcessorDlg::HandleCapturePreRenderGuards(
 		// restart never come - after about two seconds of pictures.
 		const double rate = tunnelState && tunnelState->displayMode ?
 			tunnelState->displayMode->RefreshRateHz() : 0.0;
-		const uint64_t limit = static_cast<uint64_t>((std::max)(2.0, std::ceil((rate > 0 ? rate : 24.0) * 2.0)));
+		const uint64_t limit = static_cast<uint64_t>((std::max)(2.0, std::ceil((rate > 0 ? rate : 24.0) * 2.0))); // GENERAL-REF: 2-second safety cap uses measured RefreshRateHz(); 24.0 Hz fallback only when displayMode is absent/0
 		if (renderer != s.dvTunnelTakeBackRenderer)
 			s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
 		else if (++s.dvTunnelTakeBackHeldFrames > limit)
@@ -199,7 +199,7 @@ void CVideoProcessorDlg::UpdateFallbacksStatus(const std::string& heading)
 
 void CVideoProcessorDlg::ShowFallbackNotice(const std::string& id, const std::string& heading)
 {
-	DebugLog::Log("Fallback notice: %s (%s)", id.c_str(), heading.c_str());
+	DebugLog::Log("Fallback notice: %s (%s)", id.c_str(), heading.c_str()); // VPV-FALLBACK gui-notice-presenter: this function is the GUI presenter that displays FallbackStatus::Notices on OSD toast or status line
 	if (m_profileChangeDisplaySeconds == 0)
 	{
 		// The overlay is switched off: say it on the status line instead.

@@ -53,17 +53,6 @@ const ShortcutDefinition kHostShortcutDefinitions[] =
 	{ "display_rules_auto",    ID_COMMAND_DISPLAY_RULE_AUTO },
 };
 
-// audit 2026-10-16: keyboard auto-repeat (a held key) re-dispatches only the
-// commands listed here. The allow-list is deliberately empty: every
-// configurable command toggles, selects, cycles (unified profile keys),
-// captures or restarts - none is a volume-like step or nudge - so a held key
-// must act once. Add a command here only if it is a genuine step command.
-bool IsRepeatableShortcutCommand(WORD command)
-{
-	(void)command;
-	return false;
-}
-
 class GlobalShortcutObserver
 {
 public:
@@ -280,6 +269,17 @@ std::set<WORD> GlobalShortcutObserver::s_pressedKeys;
 bool GlobalShortcutObserver::s_sameProcessOnly = false;
 HWND (*GlobalShortcutObserver::s_findConfigEditor)() = nullptr;
 } // namespace
+
+// audit 2026-10-16: keyboard auto-repeat (a held key) re-dispatches only the
+// commands listed here. The allow-list is deliberately empty: every
+// configurable command toggles, selects, cycles (unified profile keys),
+// captures or restarts - none is a volume-like step or nudge - so a held key
+// must act once. Add a command here only if it is a genuine step command.
+bool IsRepeatableShortcutCommand(WORD command)
+{
+	(void)command;
+	return false;
+}
 
 const std::vector<ShortcutDefinition>& AllShortcutDefinitions()
 {

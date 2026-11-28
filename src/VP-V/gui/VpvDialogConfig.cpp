@@ -140,7 +140,7 @@ void CVideoProcessorDlg::LoadDisplayRefreshRateOverrides()
 		{
 			DebugLog::Log(
 				"Display timing override ignored: invalid entry %s=%s "
-				"(expected a nominal rate up to 1000 (60, 59.94, 60000/1001) = rate %.1f-%.1f or AUTO)",
+				"(expected a nominal rate up to 1000 (60, 59.94, 60000/1001) = rate %.1f-%.1f or AUTO)", // GENERAL-REF: diagnostic usage examples in format string, not hardcoded rate policy
 				setting.first.c_str(), setting.second.c_str(),
 				DisplayRefreshBounds::kMinimumHz, DisplayRefreshBounds::kMaximumHz);
 		}

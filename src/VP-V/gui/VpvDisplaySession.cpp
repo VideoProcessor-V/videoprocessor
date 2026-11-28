@@ -89,7 +89,7 @@ bool CVideoProcessorApp::BeginTargetOnlyDisplaySession(const CString& target,
 		DebugLog::Log("Target-only display session entered: reason=%s", reason);
 		return true;
 	}
-	DebugLog::Log("Target-only display session skipped: reason=%s %s; continuing with existing fullscreen fallback",
+	DebugLog::Log("Target-only display session skipped: reason=%s %s; continuing with existing fullscreen fallback", // VPV-FALLBACK target-only-display-session: app-level Win32 SetDisplayConfig fallback before/outside any renderer FallbackStatus
 		reason, error.c_str());
 	return false;
 }
@@ -108,7 +108,7 @@ bool CVideoProcessorApp::RestoreDisplayTopologyBounded(const char* reason,
 		DisplayTopologyRestoreMutex(), lockTimeoutMs,
 		[this, reason]() { return RestoreDisplayTopologyLocked(reason); }, wasSkipped);
 	if (wasSkipped)
-		DebugLog::Log("Display topology restore skipped: reason=%s another thread holds the restore "
+		DebugLog::Log("Display topology restore skipped: reason=%s another thread holds the restore " // VPV-FALLBACK display-topology-restore: app-level shutdown/restore mutex busy; pending recovery record retained for next start
 			"(timeout_ms=%u); the pending record stays for the next start", reason, lockTimeoutMs);
 	if (skipped)
 		*skipped = wasSkipped;

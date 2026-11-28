@@ -116,6 +116,7 @@ struct ShortcutDefinition
 const std::vector<ShortcutDefinition>& AllShortcutDefinitions();
 bool TryGetCompiledDefault(const char* configKey, const char*& chord, bool& rendererSpecific);
 bool TryParseShortcut(const std::string& value, ACCEL& accelerator);
+bool IsRepeatableShortcutCommand(WORD command);
 void StartObserverForDialog(
 	HWND target,
 	bool modernInterface,
@@ -7139,7 +7140,7 @@ LRESULT CVideoProcessorDlg::OnMessageExternalShortcut(WPARAM wParam,
 	{
 		// audit 2026-10-16: a held key acts once; auto-repeats of
 		// non-repeatable commands are consumed without dispatch or logging.
-		if (repeat && !IsRepeatableShortcutCommand(matchedAccelerator->cmd))
+		if (repeat && !DialogShortcuts::IsRepeatableShortcutCommand(matchedAccelerator->cmd))
 			return 1;
 		// Bug hunt 3 (SH7): a bare fullscreen_exit (Esc) acts only while VP's
 		// fullscreen output has focus.

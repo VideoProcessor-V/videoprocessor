@@ -12,9 +12,11 @@
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QList>
 #include <QObject>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSizePolicy>
 #include <QSpinBox>
 #include <QString>
 #include <QStringList>
