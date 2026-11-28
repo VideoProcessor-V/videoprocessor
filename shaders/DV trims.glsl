@@ -382,8 +382,15 @@
 //!MAXIMUM 8.0
 1.124873
 
+//!PARAM dv_hue_ictcp
+//!DESC R2-FIX-DVFID T2.2 (dv_trims_ictcp_hue): 1 = L8 hue sectors in ICtCp angles; 0 = the RGB hexagon (base)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
 //!PARAM dv_tm_active
-//!DESC T2.1: 1 = invert rational tone curve to recover I_source for chroma_weight
+//!DESC T2.1 (dv_trims_tone_chroma): 1 = invert rational tone curve to recover I_source for chroma_weight; 0 = base I2/I1
 //!TYPE DYNAMIC float
 //!MINIMUM 0.0
 //!MAXIMUM 1.0
@@ -682,7 +689,8 @@ bool dv_out_of_gamut(vec3 o, float tolerance)
     return !(o.r >= tolerance) || !(o.g >= tolerance) || !(o.b >= tolerance);
 }
 
-// T2.1: exact analytic inverse of ST 2094-10 rational tone curve (mirrors DvFidelity::InverseToneMapIntensity).
+// T2.1 (dv_trims_tone_chroma): analytic inverse of VP's Dolby-style curve (mirrors DvFidelity::InverseToneMapIntensity;
+// approximate: libplacebo's gamut mapping and tone mode sit between that curve and this pass).
 float dv_inv_tone_map(float y)
 {
     if (dv_tm_active < 0.5)
@@ -698,7 +706,8 @@ float dv_inv_tone_map(float y)
     return abs(denom) > 1e-7 ? (y - dv_tm_c1) / denom : y;
 }
 
-// T2.2: Exact ITU-R BT.2100 ICtCp angles (deg) of BT.2020 R/Y/G/C/B/M at 100 nits
+// T2.2 (dv_trims_ictcp_hue): BT.2100 ICtCp angles (deg) of BT.2020 R/Y/G/C/B/M at 100 nits, applied at every intensity
+// (an approximation; pinned to DvFidelity::IctcpPrimaryAnglesDeg by DvFidelitySwitchTests)
 // (derived from kRgb2020ToLms -> SMPTE ST 2084 PQ -> kLmsToIctcp -> atan2(Cp, Ct); mirrors DvFidelity::IctcpHueEval).
 const float DV_ICTCP_PHI[6] = float[6](106.822105, 171.416288, 195.670072, 259.476971, 319.335197, 36.153827);
 
@@ -746,19 +755,42 @@ vec4 dv_hook_ictcp(vec4 color)
     float delta_rad = 0.0;
     if (dv_ext > 0.5) {
         bool sat_neutral = dv_sat_neutral();
-        if ((dv_rotate > 0.5 || !sat_neutral) && !(ictcp.y == 0.0 && ictcp.z == 0.0)) {
-            float u = dv_ictcp_u_from_ctcp(ictcp.y, ictcp.z);
-            float hdeg = u * 60.0;
-            if (!sat_neutral)
-                hue_sat = dv_hue_interp(dv_sat_r, dv_sat_y, dv_sat_g, dv_sat_c, dv_sat_b, dv_sat_m, hdeg);
-            if (dv_rotate > 0.5) {
-                float turn = dv_hue_interp(dv_hue_r, dv_hue_y, dv_hue_g, dv_hue_c, dv_hue_b, dv_hue_m, hdeg);
-                delta_rad = radians(turn);
+        if (dv_hue_ictcp > 0.5) {
+            // R2-FIX-DVFID T2.2 (dv_trims_ictcp_hue on): sectors in ICtCp angles.
+            if ((dv_rotate > 0.5 || !sat_neutral) && !(ictcp.y == 0.0 && ictcp.z == 0.0)) {
+                float u = dv_ictcp_u_from_ctcp(ictcp.y, ictcp.z);
+                float hdeg = u * 60.0;
+                if (!sat_neutral)
+                    hue_sat = dv_hue_interp(dv_sat_r, dv_sat_y, dv_sat_g, dv_sat_c, dv_sat_b, dv_sat_m, hdeg);
+                if (dv_rotate > 0.5) {
+                    float turn = dv_hue_interp(dv_hue_r, dv_hue_y, dv_hue_g, dv_hue_c, dv_hue_b, dv_hue_m, hdeg);
+                    delta_rad = radians(turn);
+                }
+            }
+        } else {
+            // Base (GEM-012): Y / C / x / y feed only the L8 hue lookups: the RGB hexagon of the linear chroma.
+            float kg = 1.0 - dv_kr - dv_kb;
+            float Y = dv_kr * pos.r + kg * pos.g + dv_kb * pos.b;
+            vec3 C = pos - vec3(Y);
+            float x = C.r - 0.5 * (C.g + C.b);
+            float y = 0.86602540378443864676 * (C.g - C.b);
+            if ((dv_rotate > 0.5 || !sat_neutral) && !(x == 0.0 && y == 0.0)) {
+                float hdeg = degrees(atan(y, x));
+                if (hdeg < 0.0)
+                    hdeg += 360.0;
+                if (!sat_neutral)
+                    hue_sat = dv_hue_interp(dv_sat_r, dv_sat_y, dv_sat_g, dv_sat_c, dv_sat_b, dv_sat_m, hdeg);
+                if (dv_rotate > 0.5)
+                    delta_rad = radians(dv_hue_interp(dv_hue_r, dv_hue_y, dv_hue_g, dv_hue_c, dv_hue_b, dv_hue_m, hdeg));
             }
         }
     }
-    float i_src = dv_inv_tone_map(ictcp.x);
-    float ratio = i_src > 1e-6 ? (I2 / i_src) : 1.0;
+    // R2-FIX-DVFID T2.1: base ratio I2 / I1 unless dv_trims_tone_chroma is on (dv_tm_active).
+    float ratio = I2 / ictcp.x;
+    if (dv_tm_active > 0.5) {
+        float i_src = dv_inv_tone_map(ictcp.x);
+        ratio = i_src > 1e-6 ? (I2 / i_src) : 1.0;
+    }
     float gain = clamp(dv_sat_gain * hue_sat * (dv_chroma_weight == 0.0 ? 1.0 : pow(max(ratio, 1e-6), dv_chroma_weight)), 0.0, 2.0);
     float ct = ictcp.y;
     float cp = ictcp.z;

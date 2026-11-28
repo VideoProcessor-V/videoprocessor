@@ -22,7 +22,15 @@
     "tools": [],
     "config_keys": [
       "dv_display_mapping",
-      "dv_tone_mapping"
+      "dv_tone_mapping",
+      "dv_l1_authority",
+      "dv_l1_cie_y",
+      "dv_l3_scene_min",
+      "dv_l9_primaries",
+      "dv_scene_refresh_reset",
+      "dv_l5_bounds",
+      "dv_ms_weight",
+      "dv_resync_relatch"
     ],
     "upstream_modules": [
       "colour.tone_gamut"

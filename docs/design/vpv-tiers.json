@@ -73,6 +73,20 @@
     "source_range": "auto",
     "dv_display_mapping": "vp",
     "dv_trims": "on",
+    "dv_l1_authority": "off",
+    "dv_l1_cie_y": "off",
+    "dv_l3_scene_min": "off",
+    "dv_l9_primaries": "off",
+    "dv_scene_refresh_reset": "off",
+    "dv_l5_bounds": "off",
+    "dv_ms_weight": "off",
+    "dv_l8_targets": "off",
+    "dv_l8_gamut_match": "off",
+    "dv_l254_trim_level": "off",
+    "dv_trims_ictcp_hue": "off",
+    "dv_trims_tone_chroma": "off",
+    "dv_l11_whitepoint": "off",
+    "dv_resync_relatch": "off",
     "intent_content": "off",
     "interpolation_fallback": "hold",
     "intent_motion": "off",
@@ -662,6 +676,132 @@
             "off"
           ],
           "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_l1_authority",
+          "label": "DV L1 scene values replace peak detection (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l1_cie_y",
+          "label": "DV tone mapping reads the L1 metadata only (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l3_scene_min",
+          "label": "DV L3 offsets and per-scene black, Dolby-style curve (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l9_primaries",
+          "label": "DV L9 mastering primaries (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_scene_refresh_reset",
+          "label": "DV scene refresh resets peak detection (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l5_bounds",
+          "label": "DV L5 active area for the LED and peak measurement (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_ms_weight",
+          "label": "DV ms_weight may lower contrast recovery (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l8_targets",
+          "label": "DV L8 predefined targets, CM v4.0 (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_l8_gamut_match",
+          "label": "DV L8 trims matched by display gamut (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_l254_trim_level",
+          "label": "DV L254 version keeps L2 trims (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_trims_ictcp_hue",
+          "label": "DV trims: hue sectors in ICtCp (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_trims_tone_chroma",
+          "label": "DV trims: chroma weight through the tone curve (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_l11_whitepoint",
+          "label": "Appearance: L11 whitepoint as reference white (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.appearance"
+        },
+        {
+          "key": "dv_resync_relatch",
+          "label": "DV state relatch on a resync (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
         },
         {
           "key": "preserve_extended_range",

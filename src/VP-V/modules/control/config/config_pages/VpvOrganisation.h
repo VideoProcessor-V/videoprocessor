@@ -197,6 +197,9 @@ namespace Vpv
 			// ---- Colour ----
 			{ "colour", "dv", "Display mapping", "How Dolby Vision pictures are mapped to your display. VP's mapping is an approximation of Dolby's, not certified; Original uses libplacebo's own mapping.", false, false, {
 				{ K::Toggle, "dv_display_mapping" }, { K::Toggle, "dv_trims" }, { K::Row, "dv_tone_mapping" }, { K::Row, "dv_post_decode_deband" } } },
+			// R2-FIX-DVFID H1 (owner rule 115 COLOUR 23): one switch per DV metadata behaviour, all off until judged.
+			{ "colour", "dv_metadata", "Dolby Vision metadata (under test)", "Each switch turns on one way VP reads the Dolby Vision metadata. All off by default: the picture is then VP's mapping as before. Judge one at a time against the LLDV picture of the same title.", true, false, {
+				{ K::Toggle, "dv_l1_authority" }, { K::Toggle, "dv_l1_cie_y" }, { K::Toggle, "dv_l3_scene_min" }, { K::Toggle, "dv_l9_primaries" }, { K::Toggle, "dv_scene_refresh_reset" }, { K::Toggle, "dv_l5_bounds" }, { K::Toggle, "dv_ms_weight" }, { K::Toggle, "dv_l8_targets" }, { K::Toggle, "dv_l8_gamut_match" }, { K::Toggle, "dv_l254_trim_level" }, { K::Toggle, "dv_trims_ictcp_hue" }, { K::Toggle, "dv_trims_tone_chroma" }, { K::Toggle, "dv_l11_whitepoint" }, { K::Toggle, "dv_resync_relatch" } } },
 			{ "colour", "range", "Range and precision", "Keeps every value the source carries.", false, false, {
 				{ K::Toggle, "preserve_extended_range" }, { K::Elsewhere, "fbo_float32" },
 				{ K::Note, "Full precision (32-bit float intermediates) is chosen once for every tier, on the Overview tab." } } },

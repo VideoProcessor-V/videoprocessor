@@ -1388,7 +1388,7 @@
         "delay_share": "0 frames (one libplacebo tone function)",
         "lookahead": "none"
       },
-      "settings_keys": ["dv_display_mapping", "dv_tone_mapping"],
+      "settings_keys": ["dv_display_mapping", "dv_tone_mapping", "dv_l1_authority", "dv_l1_cie_y", "dv_l3_scene_min", "dv_l9_primaries", "dv_scene_refresh_reset", "dv_l5_bounds", "dv_ms_weight", "dv_resync_relatch"],
       "planned_keys": [],
       "tiers": "all tiers (libplacebo tone function)",
       "fallback": {
@@ -1557,7 +1557,7 @@
         "delay_share": "0 frames (one PRE_OUTPUT hook)",
         "lookahead": "none"
       },
-      "settings_keys": ["dv_display_mapping", "dv_trims"],
+      "settings_keys": ["dv_display_mapping", "dv_trims", "dv_l8_targets", "dv_l8_gamut_match", "dv_l254_trim_level", "dv_trims_ictcp_hue", "dv_trims_tone_chroma"],
       "planned_keys": [],
       "tiers": "all tiers (CPU-side selection; one hook)",
       "fallback": {
@@ -1615,7 +1615,8 @@
         "appearance_room",
         "appearance_screen_white_measured",
         "appearance_screen_white_nits",
-        "appearance_strength"
+        "appearance_strength",
+        "dv_l11_whitepoint"
       ],
       "planned_keys": [],
       "tiers": "every tier when on (cost ~0)",

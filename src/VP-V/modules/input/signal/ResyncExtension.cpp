@@ -76,7 +76,8 @@ namespace Vpv
 			constexpr uint64_t kStatusEvery = 32;
 			void RefreshDriveStatus(HostResync& h)
 			{
-				std::string text = h.seal.Describe() + "; " + h.metrics.StatusText() + "; " + h.dv.StatusText();
+				std::string text = h.seal.Describe() + "; " + h.metrics.StatusText() + "; " + h.dv.StatusText() +
+					(h.dvRelatchWired.load(std::memory_order_acquire) ? "" : " (relatch not wired in this build)");
 				std::lock_guard<std::mutex> lock(h.statusMutex);
 				h.driveStatus.swap(text);
 			}
@@ -227,6 +228,13 @@ namespace Vpv
 		{
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			return h && h->stormHeld.load(std::memory_order_acquire);
+		}
+
+		void ResyncExtension::SetDvRelatchWired(const void* host, bool wired)
+		{
+			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			if (h)
+				h->dvRelatchWired.store(wired, std::memory_order_release);
 		}
 
 		VpDvResync::Reader::Pending ResyncExtension::TakeDvPending(const void* host)

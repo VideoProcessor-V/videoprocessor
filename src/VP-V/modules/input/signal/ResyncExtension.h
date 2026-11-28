@@ -90,6 +90,7 @@ namespace Vpv
 			std::atomic<double> measuredRateHz{ 0.0 };       // last ingress measurement
 			std::atomic<double> lastSealedSourceSeconds{ -1.0 };
 			std::atomic<bool> stormHeld{ false };            // On only: the rendered frame is under the storm hold
+			std::atomic<bool> dvRelatchWired{ false };       // R2-FIX-DVFID L4: dv_resync_relatch on (else the base's "not wired")
 			std::atomic<unsigned> sealLateProviders{ 0 };
 			std::atomic<unsigned> sealRejectedReaders{ 0 };
 			std::atomic<unsigned long long> injectUnavailable{ 0 };
@@ -163,6 +164,8 @@ namespace Vpv
 			static bool StormHeld(const void* host);
 			// T2.4: consume pending VpDvResync relatch/hold action for `host` on the render thread.
 			static VpDvResync::Reader::Pending TakeDvPending(const void* host);
+			// R2-FIX-DVFID L4: whether the render thread consumes the DV relatch (dv_resync_relatch); the status line says so.
+			static void SetDvRelatchWired(const void* host, bool wired);
 			// Bound hosts (tests / diagnostics) and bindings that found the slot table full.
 			static size_t BoundHosts();
 			static unsigned long long BindOverflows();

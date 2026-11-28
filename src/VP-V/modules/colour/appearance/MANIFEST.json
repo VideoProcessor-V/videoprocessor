@@ -33,7 +33,8 @@
       "appearance_room",
       "appearance_screen_white_measured",
       "appearance_screen_white_nits",
-      "appearance_strength"
+      "appearance_strength",
+      "dv_l11_whitepoint"
     ],
     "upstream_modules": [
       "colour.sdr_tone_shape"
