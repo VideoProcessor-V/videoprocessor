@@ -28,6 +28,7 @@
 
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
+#include <VP-V/core/LaneLease.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 
@@ -38,6 +39,7 @@
 #include <vector>
 
 namespace CameraLink { class CameraLinkCore; class CameraDump; class CameraGuidanceAdapter; class CameraLane; }
+namespace Vpv { namespace Skeleton { struct IExternalDemand; } }   // SkeletonFacts.h
 
 namespace Vpv
 {
@@ -46,6 +48,18 @@ namespace Vpv
 		namespace RE = RendererExtension;
 
 		struct CameraHostState;
+
+		// M6 / M-02 (camera audit 2026-11-28; tested since fix round 3): the ONE rule that binds the camera label fill's P8 storage.
+		// When the skeleton declares P8 (CameraExtension.cpp kSkeletonDeclaresP8: false today, G-A4) and a skeleton demand entry exists,
+		// P8 is published outside and the fill holds the skeleton lane's P8 lease (a fresh LeaseFor per use); otherwise the lane bridge's
+		// table. Both use sites (the declaration's outside list and the fill) take it from here, so the two cannot disagree. Pure.
+		struct P8StorageBinding
+		{
+			VpSkeleton::LaneLeaseSource source;
+			bool publishedOutside = false;
+		};
+		P8StorageBinding BindP8Storage(bool skeletonDeclaresP8, Skeleton::IExternalDemand* demand, const void* host,
+			VpSkeleton::LaneLeaseSource bridge);
 
 		class CameraExtension : public Hub::ISkeletonModule
 		{

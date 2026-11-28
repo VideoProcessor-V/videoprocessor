@@ -111,6 +111,16 @@ namespace CameraModel
 		// below the gate, so a failed verdict is never usable (< 0.5). false = phase 1 (the reason was set, but
 		// the logistic confidence could still exceed 0.5, e.g. a 60 % moving object over a 40 % background).
 		bool verdictGatesConfidence = true;
+		// Camera fix round 3 (owner 2026-11-28 ~15:00, C4): the dominance margin against a competing motion that
+		// SHARES part of the winner's inlier band. The shipped competitor test counts a competitor only when less
+		// than half of its support is also a winner inlier; two real layers about one inlier band apart (boat: a
+		// static region beside a 1-2 px move) overlap by 51-65 % under vector noise and were never counted, so the
+		// camera stayed confident on a two-motion pair. true: each competitor is also judged on EXCLUSIVE support
+		// (the samples it explains better than the winner, against the winner's remaining inliers), when it is a
+		// resolvable motion (over those samples it departs from the winner by more than the winner's own threshold
+		// there); the ambiguity is the lower of the two tests (demote, never promote). No new constant: the
+		// threshold, the ratio scale and the gate are the existing ones. false = the shipped test alone.
+		bool exclusiveDominance = true;
 		// Two-layer foreground fix (K10a). false = records are byte-identical to the single-layer fitter (every
 		// two-layer path sits behind this). true: the best competing motion is kept as a second layer; the camera
 		// layer is the one with the best support x continuity x border evidence x area history; a foreground that
@@ -214,6 +224,7 @@ namespace CameraModel
 		std::vector<Sample> m_scratchSamples;
 		std::vector<Sample> m_scratchFullAll, m_scratchRefineBuf;
 		std::vector<int> m_scratchBlk;
+		std::vector<double> m_scratchDomR2, m_scratchDomT2;   // round 3: winner residual / threshold per sample (exclusiveDominance)
 		std::vector<uint8_t> m_scratchExcluded, m_scratchZero;
 		friend struct Impl;
 	};
