@@ -15,15 +15,16 @@
 // capture rate) and the measured display rate. No source rate, display rate,
 // cadence or resolution is fixed here; only ratios and tolerances.
 //
-// The rules (owner decisions 2026-10-16, defaults; confirmation open, see the plan):
+// The rules (owner decisions 2026-10-16; Q-9 2026-11-26):
 // - interpolation off by default. auto = only at a non-integer source/display
-//   ratio (50p on 60 Hz); always = smooth-motion parity for video-class sources
-//   (also integer ratios above 1, e.g. 30p video on 60 Hz).
-// - Film class stays with the de-judder: a film-like source the de-judder has a
-//   strength for is never interpolated. A film-like source the de-judder leaves
-//   alone (no strength for its cadence) may be interpolated in auto at a
-//   non-integer ratio (25p inside a 50 Hz stream on a 60 Hz display, through
-//   the pulldown film clock), never at an integer ratio.
+//   ratio (50p on 60 Hz); always = full interpolation for any whole ratio > 1
+//   (both film 24/25/29.97/30p -> 48/50/60/72/100/120 Hz and video 50/60p ->
+//   100/120 Hz) whenever de-judder does not take the frame.
+// - Explicit de-judder keeps precedence: a film-like source the de-judder has
+//   a strength for returns FilmToDejudder in both auto and always. A film-like
+//   source the de-judder leaves alone (no strength for its cadence) may be
+//   interpolated in auto only at a non-integer ratio (25p on 60 Hz), and in
+//   always at any ratio > 1 including even cadences (Q-9).
 // - Integer ratios pass through untouched in auto (50/60 live sports on 50/60 Hz:
 //   no smoothing, no de-judder).
 // - Near-1 ratios (59.94 on 60) count as integer: they are left to drift
@@ -216,8 +217,9 @@ namespace InterpolationPolicy
 		d.filmLike = IsFilmLike(in.sourceClass, in.sourceHz, in.displayHz, in.pulldownLocked, in.classFixes,
 			in.generalRates);
 		if (d.filmLike && DejudderTakes(in)) { d.reason = Reason::FilmToDejudder; return d; }
-		// Film at a whole cadence (the de-judder's own tolerance): its even cadence, never interpolated.
-		if (d.filmLike && DejudderPolicy::IsEvenCadence(d.ratio)) { d.reason = Reason::FilmIntegerRatio; return d; }
+		// Film at a whole cadence (the de-judder's own tolerance): in auto, its even cadence passes through;
+		// in always (Q-9, when de-judder does not take it), full interpolation runs on 24/25/29.97/30p -> 48/50/60/72/100/120 Hz.
+		if (in.mode != Mode::Always && d.filmLike && DejudderPolicy::IsEvenCadence(d.ratio)) { d.reason = Reason::FilmIntegerRatio; return d; }
 		// Hunt 2 (06-interp L5): film within the de-judder's cadence tolerance of 1:1 (24p on
 		// 25 Hz, 25p on 25.6) is drift correction's, as near-1 video is - the relative
 		// kRatioTolerance below would otherwise send it to full interpolation.
@@ -229,11 +231,11 @@ namespace InterpolationPolicy
 		const int whole = WholeRatio(d.ratio);
 		// 1:1 or near it (drift correction), or a whole decimation (120p on 60 Hz).
 		if (whole == 1 || whole <= -2) { d.reason = Reason::IntegerRatio; return d; }
-		if (whole >= 2)
+		if (whole >= 2 && in.mode != Mode::Always)
 		{
-			// Always: smooth-motion parity for video; film keeps its even cadence.
-			if (d.filmLike) { d.reason = Reason::FilmIntegerRatio; return d; }
-			if (in.mode != Mode::Always) { d.reason = Reason::IntegerRatio; return d; }
+			// Auto: whole ratios pass through; Always (Q-9): interpolate any ratio > 1 whole ratio (film or video).
+			d.reason = d.filmLike ? Reason::FilmIntegerRatio : Reason::IntegerRatio;
+			return d;
 		}
 		d.perVsync = d.ratio < 1.0;
 		if (d.perVsync && !in.perVsyncAvailable) { d.reason = Reason::RatioBelowOne; return d; }
