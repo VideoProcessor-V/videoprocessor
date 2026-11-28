@@ -44,7 +44,7 @@
 
 namespace MotionAhead
 {
-	enum class P1GateAction : unsigned char { SubmitClean, Defer, SubmitBypass }; P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses, uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses);
+	enum class P1GateAction : unsigned char { SubmitClean, Defer, SkipBypass }; P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses, uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses);
 	namespace detail
 	{
 		template <class...> struct P1DeferVoid { using type = void; };
@@ -270,6 +270,7 @@ namespace MotionAhead
 					return static_cast<double>(q.frame.GetTimingTimestamp()) / static_cast<double>(view.timingClock->TimingClockTicksPerSecond());
 				return 0.0;
 			};
+			bool p1Bypassed = false, p1Submitted = false; uint64_t p1BypassSeq = 0; unsigned long long p1BypassPasses = 0;
 			for (Queued& ahead : view.frames)
 			{
 				const auto& aheadState = *ahead.state;
@@ -304,23 +305,21 @@ namespace MotionAhead
 					impl.activeSettings.timingContinuityFixes, aheadRateHz, aheadState.dolbyVisionTunnel,
 					havePrev, impl.vectorEngine.motionAheadPrev, aheadFrame, impl.activeSettings.motionHistoryFixes);
 				// Wait up to kLeadCapRun passes for laned P1 (Ring or Live); never stall on !LaneGranted(), Ring/Live, or terminal absence (H-02).
-				const size_t maxP1DeferPasses = static_cast<size_t>(
-					MotionAhead::LeadCapTracker::kLeadCapRun);
+				const size_t maxP1DeferPasses = static_cast<size_t>(MotionAhead::LeadCapTracker::kLeadCapRun);
 				unsigned long long p1WaitedPasses = 0;
 				const P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
 					VpFrameAnalysis::P1EngineViewDiffersFromProducer(prepared.source), maxP1DeferPasses, p1WaitedPasses);
-				if (p1Action == P1GateAction::Defer)
-				{
-					detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
-					break;
-				}
+				if (p1Action == P1GateAction::Defer) { detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence); break; }
 				detail::ResetP1DeferStreak(impl.vectorEngine);
-				detail::SyncP1DeferFallback(impl, p1Action == P1GateAction::SubmitBypass, ahead.sourceSequence, p1WaitedPasses);
+				if (p1Action == P1GateAction::SkipBypass) { p1Bypassed = true; p1BypassSeq = ahead.sourceSequence; p1BypassPasses = p1WaitedPasses; continue; }
 				producer->Submit(ahead.sourceSequence, generation, prepared.source, breakBefore);
+				p1Submitted = true;
 				impl.vectorEngine.motionAheadPrevKnown = true;
 				impl.vectorEngine.motionAheadPrevGeneration = generation;
 				impl.vectorEngine.motionAheadPrev = aheadFrame;
 			}
+			if (p1Bypassed) detail::SyncP1DeferFallback(impl, true, p1BypassSeq, p1BypassPasses);
+			else if (p1Submitted) detail::SyncP1DeferFallback(impl, false, 0, 0);
 		}
 		catch (const std::exception& e)
 		{

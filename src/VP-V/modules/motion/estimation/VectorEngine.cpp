@@ -2263,7 +2263,7 @@ namespace VpMotion
 
 namespace MotionAhead
 {
-	enum class P1GateAction : unsigned char { SubmitClean, Defer, SubmitBypass };
+	enum class P1GateAction : unsigned char { SubmitClean, Defer, SkipBypass };
 	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
 		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses)
 	{
@@ -2292,9 +2292,8 @@ namespace MotionAhead
 			st == VpSkeleton::SlotState::ReleasedLaneOwned;
 		if (laneWillNotPublish || !waitSeq || !waitPasses)
 		{
-			if (waitSeq) *waitSeq = 0;
-			if (waitPasses) *waitPasses = 0;
-			return P1GateAction::SubmitBypass;
+			if (waitSeq && *waitSeq == seq) { *waitSeq = 0; if (waitPasses) *waitPasses = 0; }
+			return P1GateAction::SkipBypass;
 		}
 		if (*waitSeq != seq)
 		{
@@ -2310,8 +2309,6 @@ namespace MotionAhead
 		}
 		if (outWaitedPasses)
 			*outWaitedPasses = *waitPasses;
-		*waitSeq = 0;
-		*waitPasses = 0;
-		return P1GateAction::SubmitBypass;
+		return P1GateAction::SkipBypass;
 	}
 }
