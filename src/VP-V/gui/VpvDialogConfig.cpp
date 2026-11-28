@@ -4,22 +4,30 @@
 #include <pch.h>
 
 #include "VideoProcessorDlg.h"
+#include "VpvDialogState.h"
 
 #include <AmbientConfig.h>
 #include <CaptureDisplayFixes.h>
 #include <ConfigFile.h>
 #include <DebugLog.h>
+#include <DisplayRefreshRatePolicy.h>
+#include <GeneralRate.h>
 #include <MainConfigSchema.h>
+#include <RefreshKey.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
+#include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 #include <VP-V/modules/output/calibration_lut/calibration/LedRun.h>
 #include <led/LedDriveConfig.h>
 #include <magewell/MagewellBackend.h>
 
+#include <cmath>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace
 {
@@ -79,10 +87,94 @@ bool ReadGeneralBoolean(const ConfigFile& config, const char* key, bool fallback
 }
 } // namespace
 
+void CVideoProcessorDlg::LoadDisplayRefreshRateOverrides()
+{
+	m_displayRefreshRateOverridesHz.clear();
+
+	ConfigFile config;
+	if (!config.Load() || !config.HasSection("display_refresh_rate_override"))
+		return;
+
+	const auto* values = config.GetSectionValues("display_refresh_rate_override");
+	if (!values)
+		return;
+
+	for (const auto& setting : *values)
+	{
+		try
+		{
+			// Fixed-constant batch B7 (2026-10-18): one refresh-key convention (RefreshKey) - an
+			// integer, decimal (59.94) or ratio key; saved band keys (59) were migrated at load.
+			double nominalRate = 0.0;
+			if (!RefreshKey::Parse(setting.first, nominalRate) || nominalRate > 1000.0)
+			{
+				throw std::runtime_error("out of range");
+			}
+
+			if (ConfigFile::NormalizeName(setting.second) == "auto")
+			{
+				// Match [ppm_correction]: AUTO explicitly selects normal automatic
+				// measurement for this nominal rate rather than an override.
+				m_displayRefreshRateOverridesHz[nominalRate] = 0.0;
+				DebugLog::Log(
+					"Display timing override loaded: nominal %s Hz = AUTO (measurement enabled)",
+					setting.first.c_str());
+				continue;
+			}
+
+			size_t valueLength = 0;
+			const double overrideRate = std::stod(setting.second, &valueLength);
+			if (valueLength != setting.second.length() ||
+				!std::isfinite(overrideRate) ||
+				!DisplayRefreshBounds::Accepts(overrideRate))   // bug hunt 2 (L2)
+			{
+				throw std::runtime_error("out of range");
+			}
+
+			m_displayRefreshRateOverridesHz[nominalRate] = overrideRate;
+			DebugLog::Log(
+				"Display timing override loaded: nominal %s Hz = %.6f Hz",
+				setting.first.c_str(), overrideRate);
+		}
+		catch (const std::exception&)
+		{
+			DebugLog::Log(
+				"Display timing override ignored: invalid entry %s=%s "
+				"(expected a nominal rate up to 1000 (60, 59.94, 60000/1001) = rate %.1f-%.1f or AUTO)",
+				setting.first.c_str(), setting.second.c_str(),
+				DisplayRefreshBounds::kMinimumHz, DisplayRefreshBounds::kMaximumHz);
+		}
+	}
+}
+
+bool CVideoProcessorDlg::TryGetDisplayRefreshRateOverride(
+	double nominalRateHz, double& overrideRateHz, int& matchedNominalRate) const
+{
+	overrideRateHz = 0.0;
+	matchedNominalRate = 0;
+	if (m_displayRefreshRateOverridesHz.empty())
+		return false;
+
+	// Fixed-constant batch B7 (2026-10-18): the shared refresh-key lookup (RefreshKey::Find:
+	// exact, then the integer band, then the nearest within 0.5 Hz; off = truncate, then nearest).
+	std::vector<double> keys;
+	for (const auto& entry : m_displayRefreshRateOverridesHz)
+		keys.push_back(entry.first);
+	const int index = RefreshKey::Find(keys, nominalRateHz, GeneralRate::ProcessEnabled());
+	if (index < 0)
+		return false;
+	const auto overrideIt = m_displayRefreshRateOverridesHz.find(keys[static_cast<size_t>(index)]);
+
+	overrideRateHz = overrideIt->second;
+	matchedNominalRate = RefreshKey::LegacyKey(overrideIt->first);
+	return overrideRateHz > 0.0;
+}
+
 void CVideoProcessorDlg::LoadStartupDialogSettings(const ConfigFile& profileConfig)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	std::string stateReportError;
-	if (!StateReportSettings::Read(profileConfig, m_stateReportSettings, stateReportError))
+	if (!StateReportSettings::Read(profileConfig, s.stateReportSettings, stateReportError))
 		DebugLog::Log("Problem report settings retained defaults: %s", stateReportError.c_str());
 	std::string delta6Error;
 	if (!ReadShortcutsGlobalHotkeys(profileConfig, m_shortcutsGlobalHotkeys, delta6Error))
@@ -102,13 +194,13 @@ void CVideoProcessorDlg::LoadStartupDialogSettings(const ConfigFile& profileConf
 	m_statsOverlayRequestedVisible = m_statsOverlayConfigured;
 	{
 		std::string ambientError;
-		if (!Ambient::Read(profileConfig, m_ambientConfigured, ambientError))
+		if (!Ambient::Read(profileConfig, s.ambientConfigured, ambientError))
 			DebugLog::Log("Room lights retained defaults: %s", ambientError.c_str());
-		m_ambientState.Configure(m_ambientConfigured);
+		s.ambientState.Configure(s.ambientConfigured);
 		ConfigureAmbientSensor();
-		m_ambientValue = CurrentAmbientValue();
-		if (m_ambientConfigured.mode != Ambient::Mode::Off)
-			DebugLog::Log("Room lights: %s (%s)", m_ambientValue.c_str(), Ambient::Name(m_ambientConfigured.mode));
+		s.ambientValue = CurrentAmbientValue();
+		if (s.ambientConfigured.mode != Ambient::Mode::Off)
+			DebugLog::Log("Room lights: %s (%s)", s.ambientValue.c_str(), Ambient::Name(s.ambientConfigured.mode));
 	}
 	{
 		std::string configFolder = profileConfig.GetLoadedPath();
@@ -121,7 +213,8 @@ void CVideoProcessorDlg::LoadStartupDialogSettings(const ConfigFile& profileConf
 
 bool CVideoProcessorDlg::StageDelta6RuntimeSettings(const ConfigFile& config, std::string& error)
 {
-	if (!StateReportSettings::Read(config, m_stagedRuntimeSettings.stateReport, error))
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (!StateReportSettings::Read(config, s.stagedStateReport, error))
 		return false;
 	if (!ReadShortcutsGlobalHotkeys(config,
 		m_stagedRuntimeSettings.shortcutsGlobalHotkeys, error))
@@ -139,13 +232,14 @@ bool CVideoProcessorDlg::StageDelta6RuntimeSettings(const ConfigFile& config, st
 		!ReadGeneralBoolean(config, "capture_display_fixes", true,
 			m_stagedRuntimeSettings.captureDisplayFixes, error))   // post-merge audit 2026-10-17
 		return false;
-	if (!Ambient::Read(config, m_stagedRuntimeSettings.ambient, error))
+	if (!Ambient::Read(config, s.stagedAmbient, error))
 		return false;
 	return true;
 }
 
 void CVideoProcessorDlg::PublishDelta6RuntimeSettings()
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// Delta 6: a saved value that changed takes effect now and ends any key
 	// override of it; an unchanged one leaves a live key override alone.
 	if (m_stagedRuntimeSettings.statsOverlay != m_statsOverlayConfigured)
@@ -170,12 +264,12 @@ void CVideoProcessorDlg::PublishDelta6RuntimeSettings()
 	}
 	// Stage 9: a changed [ambient] takes effect now and ends the room_lights
 	// key override.
-	if (!(m_stagedRuntimeSettings.ambient == m_ambientConfigured))
+	if (!(s.stagedAmbient == s.ambientConfigured))
 	{
-		m_ambientConfigured = m_stagedRuntimeSettings.ambient;
-		m_ambientState.Configure(m_ambientConfigured);
+		s.ambientConfigured = s.stagedAmbient;
+		s.ambientState.Configure(s.ambientConfigured);
 		ConfigureAmbientSensor();
-		m_ambientOverride = false;
+		s.ambientOverride = false;
 		m_keyOverrides.erase("room lights");
 		UpdateAmbient("ambient-settings");
 	}
@@ -188,9 +282,12 @@ void CVideoProcessorDlg::PublishDelta6RuntimeSettings()
 	if (m_stagedConfiguration)
 	{
 		const auto hc = HdrInferenceChoice::FromConfig(*m_stagedConfiguration);
-		SelectOriginalNewLldvHeuristic(hc.effective == HdrInferenceChoice::Mode::Original, hc);
+		ApplyNewLldvHeuristicChoice(hc.effective == HdrInferenceChoice::Mode::Original,
+			hc.originalPathway, hc.problem,
+			HdrInferenceChoice::StartupLine(true, hc),
+			HdrInferenceChoice::StartupLine(false, hc), false);
 	}
-	MagewellBackend::SetRecoverFaults(m_dvTunnelOriginalPathway ? false : m_stagedRuntimeSettings.magewellRecoverFaults);
+	MagewellBackend::SetRecoverFaults(s.dvTunnelOriginalPathway ? false : m_stagedRuntimeSettings.magewellRecoverFaults);
 	// Restore switch (post-merge audit 2026-10-17): [general] capture_display_fixes.
 	if (CaptureDisplayFixes::Set(m_stagedRuntimeSettings.captureDisplayFixes))
 		DebugLog::Log("capture_display_fixes: %s (display mode ranking, DeckLink Rec.601 lines)",
@@ -207,6 +304,12 @@ void CVideoProcessorDlg::PublishDelta6RuntimeSettings()
 		if (!m_rendererFailureKeepFullscreen)
 			ResetRendererFailureRetry("policy-disabled");
 	}
+	if (s.stateReportSettings.autoReport != s.stagedStateReport.autoReport ||
+		s.stateReportSettings.thumbnail != s.stagedStateReport.thumbnail)
+		DebugLog::Log("Problem report settings applied live: auto_report=%d report_thumbnail=%d",
+			s.stagedStateReport.autoReport ? 1 : 0,
+			s.stagedStateReport.thumbnail ? 1 : 0);
+	s.stateReportSettings = s.stagedStateReport;
 	// Applying settings replaces these session choices (survey: video
 	// conversion, the DirectShow transfer box and the capture device).
 	for (const char* replaced : { "video conversion", "transfer (DirectShow)", "capture device" })

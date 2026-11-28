@@ -7,21 +7,24 @@
 
 #include "VideoProcessorDlg.h"
 #include "VideoProcessorApp.h"
+#include "VpvDialogState.h"
 
 #include <IntentInterpreterSupport.h>
 #include <QueueLookahead.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/gui/VpStatusAdapter.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
+
 // Stage 9: the room as the rules' `ambient` variable ("" when off).
 std::string CVideoProcessorDlg::CurrentAmbientValue() const
 {
-	if (m_ambientConfigured.mode == Ambient::Mode::Off)
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.ambientConfigured.mode == Ambient::Mode::Off)
 		return std::string();
-	if (m_ambientOverride)
-		return Ambient::Name(m_ambientOverrideRoom);
+	if (s.ambientOverride)
+		return Ambient::Name(s.ambientOverrideRoom);
 	Ambient::Room room = Ambient::Room::Dark;
-	if (!m_ambientState.Current(static_cast<double>(GetTickCount64()) / 1000.0, room))
+	if (!s.ambientState.Current(static_cast<double>(GetTickCount64()) / 1000.0, room))
 		return std::string();
 	return Ambient::Name(room);
 }
@@ -30,12 +33,13 @@ std::string CVideoProcessorDlg::CurrentAmbientValue() const
 // runtime while there is no capture signal, as for every rules change).
 void CVideoProcessorDlg::UpdateAmbient(const char* reason)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	const std::string value = CurrentAmbientValue();
-	if (value == m_ambientValue)
+	if (value == s.ambientValue)
 		return;
-	DebugLog::Log("Room lights: %s -> %s (%s)", m_ambientValue.empty() ? "off" : m_ambientValue.c_str(),
+	DebugLog::Log("Room lights: %s -> %s (%s)", s.ambientValue.empty() ? "off" : s.ambientValue.c_str(),
 		value.empty() ? "off" : value.c_str(), reason);
-	m_ambientValue = value;
+	s.ambientValue = value;
 	RefreshUnifiedProfilesForRuleContext(reason);
 }
 
@@ -43,36 +47,47 @@ void CVideoProcessorDlg::UpdateAmbient(const char* reason)
 // restarted when the port or speed changes.
 void CVideoProcessorDlg::ConfigureAmbientSensor()
 {
-	const Ambient::Settings& s = m_ambientConfigured;
-	if (s.mode != Ambient::Mode::Sensor || s.port.empty())
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	const Ambient::Settings& cfg = s.ambientConfigured;
+	if (cfg.mode != Ambient::Mode::Sensor || cfg.port.empty())
 	{
-		if (m_ambientSensor.Running())
+		if (s.ambientSensor.Running())
 		{
-			m_ambientSensor.Stop();
+			s.ambientSensor.Stop();
 			DebugLog::Log("Room light sensor: stopped");
 		}
 		return;
 	}
-	if (m_ambientSensor.Running() && m_ambientSensor.Port() == s.port && m_ambientSensor.Baud() == s.baud)
+	if (s.ambientSensor.Running() && s.ambientSensor.Port() == cfg.port && s.ambientSensor.Baud() == cfg.baud)
 		return;
-	m_ambientSensorSequence = 0;
-	m_ambientSensor.Start(s.port, s.baud, [] { return LedDrive::CreateWin32SerialPort(); });
+	s.ambientSensorSequence = 0;
+	s.ambientSensor.Start(cfg.port, cfg.baud, [] { return LedDrive::CreateWin32SerialPort(); });
 }
 
 // Once a second: the newest reading into the state; a detector that went
 // quiet falls back to the saved room, and its next reading decides at once.
 void CVideoProcessorDlg::PollAmbientSensor()
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	const double now = static_cast<double>(GetTickCount64()) / 1000.0;
 	double lux = 0.0;
-	if (m_ambientSensor.Newest(m_ambientSensorSequence, lux))
-		m_ambientState.AddReading(lux, now);
-	else if (m_ambientState.Sensed() && m_ambientState.DetectorLost(now))
+	if (s.ambientSensor.Newest(s.ambientSensorSequence, lux))
+		s.ambientState.AddReading(lux, now);
+	else if (s.ambientState.Sensed() && s.ambientState.DetectorLost(now))
 	{
 		DebugLog::Log("Room light sensor: no reading for %.0f s; using the saved room (%s)",
-			m_ambientConfigured.lostSeconds, Ambient::Name(m_ambientConfigured.room));
-		m_ambientState.ResetSensor();
+			s.ambientConfigured.lostSeconds, Ambient::Name(s.ambientConfigured.room));
+		s.ambientState.ResetSensor();
 	}
+}
+
+void CVideoProcessorDlg::PollAmbientSensorOnTimer()
+{
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.ambientConfigured.mode != Ambient::Mode::Sensor)
+		return;
+	PollAmbientSensor();
+	UpdateAmbient("ambient-sensor");
 }
 
 // Content intent (intent interpreter item 1, 2026-10-17): the renderer's
@@ -88,6 +103,7 @@ void CVideoProcessorDlg::PollAmbientSensor()
 // Correctness fix, no switch: intent_content off still gives "".
 void CVideoProcessorDlg::UpdateContentIntent(const char* reason)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	ContentIntentStatus status;
 	const bool rendering = m_videoRenderer &&
 		m_rendererState == RendererState::RENDERSTATE_RENDERING;
@@ -96,9 +112,9 @@ void CVideoProcessorDlg::UpdateContentIntent(const char* reason)
 	if (!statusAvailable)
 		status = ContentIntentStatus();
 	if (rendering)
-		m_contentStatus = status;   // the overlay line shows the live state
+		s.contentStatus = status;   // the overlay line shows the live state
 	const std::string value =
-		m_contentRuleHold.Update(rendering, statusAvailable, status);
+		s.contentRuleHold.Update(rendering, statusAvailable, status);
 	if (value == m_contentValue)
 		return;
 	DebugLog::Log("Content intent: rules see content=%s (was %s; %s, %s)",
@@ -114,13 +130,14 @@ void CVideoProcessorDlg::UpdateContentIntent(const char* reason)
 // low-latency path is a queue-profile property, so normal here).
 size_t CVideoProcessorDlg::StartupActivePictureLookaheadFrames()
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	if (m_profileQueueDefaultsCaptured || videoProcessorApp.IsActivePictureLookaheadConfigured())
 	{
-		m_activePictureLookaheadAutomatic = m_profileQueueDefaultsCaptured ?
-			!m_activePictureLookaheadLoggedConfigured : false;
+		s.activePictureLookaheadAutomatic = m_profileQueueDefaultsCaptured ?
+			!s.activePictureLookaheadLoggedConfigured : false;
 		return videoProcessorApp.GetActivePictureLookaheadFrames();
 	}
-	m_activePictureLookaheadAutomatic = true;
+	s.activePictureLookaheadAutomatic = true;
 	const size_t frames = QueueLookahead::ResolveActivePictureLookahead(false, 0, false,
 		videoProcessorApp.GetQueueSteadyReserveFrames(), GetRendererVideoFrameQueueSizeMax());
 	if (frames != videoProcessorApp.GetActivePictureLookaheadFrames())
@@ -138,8 +155,9 @@ void CVideoProcessorDlg::ApplyStartupActivePictureLookahead()
 {
 	if (!m_videoRenderer)
 		return;
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	const size_t frames = StartupActivePictureLookaheadFrames();
-	VpvCalls::SetActivePictureLookaheadAutomatic(m_videoRenderer.get(), m_activePictureLookaheadAutomatic);
+	VpvCalls::SetActivePictureLookaheadAutomatic(m_videoRenderer.get(), s.activePictureLookaheadAutomatic);
 	m_videoRenderer->SetActivePictureLookaheadFrames(frames);
 }
 
@@ -149,6 +167,7 @@ void CVideoProcessorDlg::ApplyStartupActivePictureLookahead()
 // the stats overlay (toggled only) and the crash state; each change is logged.
 void CVideoProcessorDlg::UpdateIntentInterpreter()
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	const bool rendering = m_videoRenderer &&
 		m_rendererState == RendererState::RENDERSTATE_RENDERING;
 	IntentStatus status;
@@ -156,47 +175,49 @@ void CVideoProcessorDlg::UpdateIntentInterpreter()
 	{
 		const double now = static_cast<double>(GetTickCount64()) / 1000.0;
 		double lux = 0.0;
-		const Ambient::Room overrideRoom = m_ambientOverrideRoom;
-		const bool valid = IntentInterpreter::AmbientLuxFromDetector(m_ambientState, now, lux,
-			m_ambientOverride ? &overrideRoom : nullptr);
+		const Ambient::Room overrideRoom = s.ambientOverrideRoom;
+		const bool valid = IntentInterpreter::AmbientLuxFromDetector(s.ambientState, now, lux,
+			s.ambientOverride ? &overrideRoom : nullptr);
 		VpvCalls::SetAmbientLux(m_videoRenderer.get(), lux, valid, now);
 		if (!VpvCalls::GetIntentStatus(m_videoRenderer.get(), status))
 			status = IntentStatus();
 	}
-	m_intentStatus = status;
+	s.intentStatus = status;
 	const std::string keys[4] = {
 		IntentInterpreter::MotionLogKey(status.motion), IntentInterpreter::AmbientLogKey(status.ambient),
 		IntentInterpreter::BlackLogKey(status.black), IntentInterpreter::DisplayIntentLine(status.display) };
 	static const char* const kNames[4] = { "Motion intent", "Ambient", "Black", "Display" };
 	for (int i = 0; i < 4; ++i)
 	{
-		if (keys[i] == m_intentLogKeys[i])
+		if (keys[i] == s.intentLogKeys[i])
 			continue;
 		if (rendering || keys[i].empty())
 			DebugLog::Log("Intent interpreter: %s: %s", kNames[i], keys[i].empty() ? "off" : keys[i].c_str());
-		m_intentLogKeys[i] = keys[i];
+		s.intentLogKeys[i] = keys[i];
 	}
 }
 
 // "sports (inferred)" / "film (from metadata)"; empty while the switch is off.
 CString CVideoProcessorDlg::ContentIntentLine() const
 {
-	return VpvGui::ContentIntentLine(m_contentStatus);   // wording: src/VP-V/core/StatusText.h (WP-11)
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	return VpvGui::ContentIntentLine(s.contentStatus);   // wording: src/VP-V/core/StatusText.h (WP-11)
 }
 
 CString CVideoProcessorDlg::AmbientOverlayLine() const
 {
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// Wording: src/VP-V/core/StatusText.h (WP-11); the facts are the dialog's ambient state.
 	VpStatusText::AmbientFacts facts;
-	facts.enabled = m_ambientConfigured.mode != Ambient::Mode::Off;
+	facts.enabled = s.ambientConfigured.mode != Ambient::Mode::Off;
 	if (facts.enabled)
 	{
 		facts.value = CurrentAmbientValue();
-		facts.keyOverride = m_ambientOverride;
-		facts.manual = m_ambientConfigured.mode == Ambient::Mode::Manual;
-		facts.portSet = !m_ambientConfigured.port.empty();
-		facts.sensed = facts.portSet && m_ambientState.Sensed();
-		facts.lux = facts.sensed ? m_ambientState.LastLux() : 0.0;
+		facts.keyOverride = s.ambientOverride;
+		facts.manual = s.ambientConfigured.mode == Ambient::Mode::Manual;
+		facts.portSet = !s.ambientConfigured.port.empty();
+		facts.sensed = facts.portSet && s.ambientState.Sensed();
+		facts.lux = facts.sensed ? s.ambientState.LastLux() : 0.0;
 	}
 	return VpvGui::AmbientLine(facts);
 }
@@ -205,20 +226,21 @@ CString CVideoProcessorDlg::AmbientOverlayLine() const
 // change of [ambient]; a second press ends the override.
 void CVideoProcessorDlg::OnCommandRoomLights()
 {
-	if (m_ambientConfigured.mode == Ambient::Mode::Off)
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.ambientConfigured.mode == Ambient::Mode::Off)
 	{
-		if (!m_ambientKeyOffLogged)
+		if (!s.ambientKeyOffLogged)
 			DebugLog::Log("Room lights key ignored: [ambient] mode is off");
-		m_ambientKeyOffLogged = true;
+		s.ambientKeyOffLogged = true;
 		return;
 	}
-	if (m_ambientOverride)
-		m_ambientOverride = false;
+	if (s.ambientOverride)
+		s.ambientOverride = false;
 	else
 	{
-		m_ambientOverrideRoom = CurrentAmbientValue() == "lit" ? Ambient::Room::Dark : Ambient::Room::Lit;
-		m_ambientOverride = true;
+		s.ambientOverrideRoom = CurrentAmbientValue() == "lit" ? Ambient::Room::Dark : Ambient::Room::Lit;
+		s.ambientOverride = true;
 	}
-	ToggleKeyOverride("room lights", CString(Ambient::Name(m_ambientOverrideRoom)));
+	ToggleKeyOverride("room lights", CString(Ambient::Name(s.ambientOverrideRoom)));
 	UpdateAmbient("ambient-key");
 }

@@ -6,6 +6,7 @@
 #include "pch.h"
 
 #include "VideoProcessorDlg.h"
+#include "VpvDialogState.h"
 
 #include <AnalysisFrame.h>
 #include <DolbyVisionTunnelGate.h>
@@ -20,8 +21,10 @@
 #include <RendererId.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
+
 bool CVideoProcessorDlg::HdrModesPermitInference()
 {
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// Owner decision 2026-10-17: newlldv no longer requires both "Follow input
 	// (LLDV)" modes. Every follow mode lets the inference supply what it
 	// follows; explicit primaries/luminance still win for the fields they set.
@@ -35,12 +38,13 @@ bool CVideoProcessorDlg::HdrModesPermitInference()
 			m_colorspaceContainerCombo.GetCurSel())) : ColorSpace::UNKNOWN;
 	// F-8: the original heuristic uses its candidate only with both modes Follow input (LLDV), exactly
 	// as upstream's isHDFuryLLDV (HdrInferenceChoice::ModesPermit).
-	return HdrInferenceChoice::ModesPermit(m_hdrInference.Options().originalHeuristic, LldvModesSelected(),
+	return HdrInferenceChoice::ModesPermit(s.hdrInference.Options().originalHeuristic, LldvModesSelected(),
 		HdrSettingsPermitInference(hdrRec709, container));
 }
 
-HdrInferenceSignal CVideoProcessorDlg::BuildHdrInferenceSignal()
+int CVideoProcessorDlg::RefreshNewLldvCandidateEvent(bool* effectiveChangedOut)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// HdrInferenceSignalBuilder.h (2026-10-17: moved unchanged so the
 	// incoming-HDR-mode tests build the same signal).
 	const bool enableDolbyVisionTunnel = m_profileDolbyVisionTunnelOverride >= 0
@@ -57,80 +61,104 @@ HdrInferenceSignal CVideoProcessorDlg::BuildHdrInferenceSignal()
 	tunnelGate.handedOff = DvTunnelHandedOff();   // DV input fixes 2026-10-18
 	tunnelGate.declineYCbCr = DvTunnelHandoffActive();
 	const VideoState* state = m_captureDeviceVideoState;
-	return BuildHdrInferenceSignalFromState(state, m_useNewLldvHeuristic,
-		m_captureInputBitDepth, tunnelGate,
+	const HdrInferenceSignal signal = BuildHdrInferenceSignalFromState(
+		state, m_useNewLldvHeuristic, m_captureInputBitDepth, tunnelGate,
 		state && state->valid ? !HdrModesPermitInference() : false);
-}
 
-HdrInferenceUpdate CVideoProcessorDlg::UpdateNewLldvCandidate()
-{
-	const HdrInferenceSignal signal = BuildHdrInferenceSignal();
 	const HdrInferenceUpdate update =
-		m_hdrInference.OnSignal(signal, GetTickCount64());
+		s.hdrInference.OnSignal(signal, GetTickCount64());
 	switch (update.event)
 	{
 	case HdrInferenceEvent::CandidateSeen:
-		if (m_hdrInference.Options().originalHeuristic)   // F-8: no bit-depth gate in Bill's decision
+		if (s.hdrInference.Options().originalHeuristic)   // F-8: no bit-depth gate in Bill's decision
 			DebugLog::Log("newlldv (original): BT.2020 / SDR / no HDR InfoFrame candidate seen; waiting %ums before treating it as PQ",
-				m_hdrInference.Options().confirmMs);
+				s.hdrInference.Options().confirmMs);
 		else
 			DebugLog::Log(
 				"newlldv: BT.2020 / %d-bit / no HDR InfoFrame candidate seen (epoch %llu); waiting %ums before treating it as PQ",
 				signal.bitDepth,
-				static_cast<unsigned long long>(m_hdrInference.Epoch()),
-				m_hdrInference.Options().confirmMs);
+				static_cast<unsigned long long>(s.hdrInference.Epoch()),
+				s.hdrInference.Options().confirmMs);
 		break;
 	case HdrInferenceEvent::Inferred:
 		DebugLog::Log(
 			"newlldv: candidate confirmed after stabilization (epoch %llu); treating it as PQ / BT.2020",
-			static_cast<unsigned long long>(m_hdrInference.Epoch()));
+			static_cast<unsigned long long>(s.hdrInference.Epoch()));
 		break;
 	case HdrInferenceEvent::CandidateCleared:
 		DebugLog::Log(
 			"newlldv: candidate cleared before confirmation: %s",
-			m_hdrInference.Reason());
+			s.hdrInference.Reason());
 		break;
 	case HdrInferenceEvent::Ended:
 		DebugLog::Log(
 			"newlldv: inference epoch %llu ended: %s; capture state is now %s / %s",
-			static_cast<unsigned long long>(m_hdrInference.Epoch()),
-			m_hdrInference.Reason(),
+			static_cast<unsigned long long>(s.hdrInference.Epoch()),
+			s.hdrInference.Reason(),
 			signal.valid ? CStringA(ToString(signal.eotf)).GetString() : "invalid",
 			signal.valid ? CStringA(ToString(signal.colorspace)).GetString() : "invalid");
 		break;
 	case HdrInferenceEvent::NewEpoch:
 		DebugLog::Log(
 			"newlldv: signal changed while eligible; new epoch %llu state=%s",
-			static_cast<unsigned long long>(m_hdrInference.Epoch()),
-			ToString(m_hdrInference.State()));
+			static_cast<unsigned long long>(s.hdrInference.Epoch()),
+			ToString(s.hdrInference.State()));
 		break;
 	default:
 		break;
 	}
-	if (signal.enabled && !m_hdrInference.IsCandidate())
+	if (signal.enabled && !s.hdrInference.IsCandidate())
 	{
-		const std::string eligibility = m_hdrInference.Reason();
-		if (eligibility != m_lastHdrInferenceEligibilityLog)
+		const std::string eligibility = s.hdrInference.Reason();
+		if (eligibility != s.lastHdrInferenceEligibilityLog)
 		{
 			DebugLog::Log("newlldv: not inferring HDR: %s", eligibility.c_str());
-			m_lastHdrInferenceEligibilityLog = eligibility;
+			s.lastHdrInferenceEligibilityLog = eligibility;
 		}
 	}
 	else
-		m_lastHdrInferenceEligibilityLog.clear();
-	m_newLldvCandidateActive = m_hdrInference.IsCandidate();
-	m_newLldvCandidateConfirmed = m_hdrInference.IsInferredPq();
+		s.lastHdrInferenceEligibilityLog.clear();
+	m_newLldvCandidateActive = s.hdrInference.IsCandidate();
+	m_newLldvCandidateConfirmed = s.hdrInference.IsInferredPq();
 	UpdateHdrVetoMeasurement();
-	return update;
+	if (effectiveChangedOut)
+		*effectiveChangedOut = update.effectiveChanged;
+	return static_cast<int>(update.event);
+}
+
+bool CVideoProcessorDlg::RefreshNewLldvCandidateInferred()
+{
+	return RefreshNewLldvCandidateEvent(nullptr) == static_cast<int>(HdrInferenceEvent::Inferred);
+}
+
+bool CVideoProcessorDlg::PollHdrInferenceCandidateOnTimer()
+{
+	bool effectiveChanged = false;
+	const int eventCode = RefreshNewLldvCandidateEvent(&effectiveChanged);
+	if (eventCode == static_cast<int>(HdrInferenceEvent::VetoWithoutCut))
+	{
+		ApplyHdrInferenceVetoEvent(eventCode, effectiveChanged, "timer");
+		return false;
+	}
+	return eventCode == static_cast<int>(HdrInferenceEvent::Inferred) && HdrModesPermitInference();
+}
+
+const TCHAR* CVideoProcessorDlg::InferredEotfDisplayText() const
+{
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	return s.hdrInference.Options().originalHeuristic ?
+		(s.hdrInferenceProblem.empty() ? _T("PQ (inferred, original)") : _T("PQ (inferred, original; hdr_inference invalid)")) :
+		(s.hdrInferenceProblem.empty() ? _T("PQ (inferred)") : _T("PQ (inferred; hdr_inference invalid)"));
 }
 
 void CVideoProcessorDlg::UpdateHdrVetoMeasurement()
 {
-	const bool measure = m_hdrInference.WantsPictureStatistics() &&
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	const bool measure = s.hdrInference.WantsPictureStatistics() &&
 		!ProfileTunnelClaimsSignal() && HdrModesPermitInference();
 	const bool previous = m_hdrVetoMeasure.load(std::memory_order_acquire);
-	if (!measure || !m_hdrInference.VetoArmed())
-		m_hdrVetoGate.Disarm();   // bug hunt 3 C2: no switch outside an armed veto
+	if (!measure || !s.hdrInference.VetoArmed())
+		s.hdrVetoGate.Disarm();   // bug hunt 3 C2: no switch outside an armed veto
 	if (measure == previous)
 		return;
 	if (measure)
@@ -138,7 +166,7 @@ void CVideoProcessorDlg::UpdateHdrVetoMeasurement()
 	m_hdrVetoMeasure.store(measure, std::memory_order_release);
 	DebugLog::Log("newlldv SDR veto: picture statistics %s (epoch %llu)",
 		measure ? "started" : "stopped",
-		static_cast<unsigned long long>(m_hdrInference.Epoch()));
+		static_cast<unsigned long long>(s.hdrInference.Epoch()));
 }
 
 namespace
@@ -164,13 +192,14 @@ namespace
 VideoStateComPtr CVideoProcessorDlg::MeasureHdrVetoPicture(const VideoStateComPtr& state,
 	const VideoFrame& frame, uint64_t generation)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// WARNING: capture thread, only while the veto is measuring. 160 x 90
 	// samples per picture. Not armed: after the frame was handed to the
 	// renderer (no added latency to it), at most every 50 ms. Armed (bug hunt 3
 	// C2): every frame, before the renderer has it, so the cut frame itself
 	// can be queued as SDR.
 	const ULONGLONG now = GetTickCount64();
-	if (!m_hdrVetoGate.WantsSample(generation, now))
+	if (!s.hdrVetoGate.WantsSample(generation, now))
 		return nullptr;
 	if (!state || !state->valid || !state->displayMode || !frame.GetData())
 		return nullptr;
@@ -196,10 +225,10 @@ VideoStateComPtr CVideoProcessorDlg::MeasureHdrVetoPicture(const VideoStateComPt
 	input.sourceGeneration = generation;
 	const PreparedAnalysisFrame prepared = PrepareAnalysisFrame(input);
 	if (prepared.IsValid() &&
-		SampleHdrVetoGrid(prepared.source, 160, 90, m_hdrVetoGrid))
+		SampleHdrVetoGrid(prepared.source, 160, 90, s.hdrVetoGrid))
 	{
 		const HdrVetoFrameStats stats =
-			MeasureHdrVetoGrid(m_hdrVetoGrid.data(), 160, 90);
+			MeasureHdrVetoGrid(s.hdrVetoGrid.data(), 160, 90);
 		message->supported = true;
 		message->observation.measured = stats.measured;
 		message->observation.activePicture = stats.activePicture;
@@ -211,13 +240,13 @@ VideoStateComPtr CVideoProcessorDlg::MeasureHdrVetoPicture(const VideoStateComPt
 		// sealed yet (pass 0 -> visible GridHistCut fallback). When unarmed (after OnVideoFrame),
 		// translate (counter, timestamp) to the renderer-local sourceSequence recorded at Ingress.
 		uint64_t rendererSequence = 0;
-		if (!m_hdrVetoGate.Armed(generation))
+		if (!s.hdrVetoGate.Armed(generation))
 			VpSkeleton::SceneRecordReader::ResolveCaptureSequence(
 				frame.GetCounter(), static_cast<int64_t>(frame.GetTimingTimestamp()), rendererSequence);
-		const HdrVetoCaptureGate::Observation observed = m_hdrVetoGate.Observe(generation, stats, rendererSequence);
+		const HdrVetoCaptureGate::Observation observed = s.hdrVetoGate.Observe(generation, stats, rendererSequence);
 		message->observation.cut = observed.cut;
 		message->gridDifference = observed.gridDifference;
-		message->histogramDistance = m_hdrVetoGate.LastHistogramDistance();
+		message->histogramDistance = s.hdrVetoGate.LastHistogramDistance();
 		message->cutUsedFallback = observed.usedFallback;
 		message->cutFallbackReason = observed.fallbackReason;
 		switchState = observed.switchState;
@@ -261,17 +290,19 @@ VideoStateComPtr CVideoProcessorDlg::BuildHdrVetoSdrState()
 
 void CVideoProcessorDlg::RefreshHdrVetoGate()
 {
-	if (!m_hdrVetoMeasure.load(std::memory_order_acquire) || !m_hdrInference.VetoArmed() ||
-		!m_hdrInference.IsInferredPq())
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (!m_hdrVetoMeasure.load(std::memory_order_acquire) || !s.hdrInference.VetoArmed() ||
+		!s.hdrInference.IsInferredPq())
 	{
-		m_hdrVetoGate.Disarm();
+		s.hdrVetoGate.Disarm();
 		return;
 	}
-	m_hdrVetoGate.Arm(m_hdrVetoGeneration.load(std::memory_order_acquire), BuildHdrVetoSdrState());
+	s.hdrVetoGate.Arm(m_hdrVetoGeneration.load(std::memory_order_acquire), BuildHdrVetoSdrState());
 }
 
 LRESULT CVideoProcessorDlg::OnMessageHdrInferencePicture(WPARAM wParam, LPARAM)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	std::unique_ptr<HdrVetoPictureMessage> message(
 		reinterpret_cast<HdrVetoPictureMessage*>(wParam));
 	if (!message ||
@@ -287,12 +318,12 @@ LRESULT CVideoProcessorDlg::OnMessageHdrInferencePicture(WPARAM wParam, LPARAM)
 	}
 	if (!message->supported)
 	{
-		if (m_hdrVetoUnsupportedLoggedGeneration != message->generation)
+		if (s.hdrVetoUnsupportedLoggedGeneration != message->generation)
 		{
 			DebugLog::Log( // VPV-FALLBACK gui-hdr-veto: MFC dialog unsupported capture format diagnostic, no renderer FallbackStatus
 				"newlldv SDR veto: picture statistics unavailable for capture format %s; the veto cannot act",
 				CStringA(ToString(message->encoding)).GetString());
-			m_hdrVetoUnsupportedLoggedGeneration = message->generation;
+			s.hdrVetoUnsupportedLoggedGeneration = message->generation;
 		}
 		return 0;
 	}
@@ -308,28 +339,28 @@ LRESULT CVideoProcessorDlg::OnMessageHdrInferencePicture(WPARAM wParam, LPARAM)
 			message->measureUs, src);
 	}
 	const HdrInferenceUpdate update =
-		m_hdrInference.OnPicture(picture, message->tickMs);
+		s.hdrInference.OnPicture(picture, message->tickMs);
 	switch (update.event)
 	{
 	case HdrInferenceEvent::ShotEvidence:
 		DebugLog::Log(
 			"newlldv SDR veto: SDR evidence in shot %u of %u (codes>=880 %.3f%%, p99.9=%u, measure_us=%u)",
-			m_hdrInference.ShotsWithEvidence(), m_hdrInference.Options().shotsRequired,
+			s.hdrInference.ShotsWithEvidence(), s.hdrInference.Options().shotsRequired,
 			picture.fractionAt880 * 100.0, static_cast<unsigned>(picture.p999),
 			message->measureUs);
 		break;
 	case HdrInferenceEvent::VetoArmed:
 		DebugLog::Log(
 			"newlldv SDR veto: armed after SDR evidence in %u shots (codes>=880 %.3f%%, p99.9=%u); returning to SDR at the next cut (or in %u s without one)",
-			m_hdrInference.ShotsWithEvidence(), picture.fractionAt880 * 100.0,
+			s.hdrInference.ShotsWithEvidence(), picture.fractionAt880 * 100.0,
 			static_cast<unsigned>(picture.p999),
-			m_hdrInference.Options().noCutFallbackMs / 1000);
+			s.hdrInference.Options().noCutFallbackMs / 1000);
 		// Bug hunt 3 (C2): from now on the capture thread switches on the cut frame.
 		RefreshHdrVetoGate();
 		break;
 	case HdrInferenceEvent::VetoAtCut:
 	case HdrInferenceEvent::VetoWithoutCut:
-		ApplyHdrInferenceVeto(update, "picture");
+		ApplyHdrInferenceVetoEvent(static_cast<int>(update.event), update.effectiveChanged, "picture");
 		break;
 	default:
 		if (message->switchedAtCut)
@@ -358,26 +389,27 @@ namespace
 	};
 }
 
-DolbyVisionTunnelHandoffEvent CVideoProcessorDlg::ProbeDvTunnelHandoff(const VideoStateComPtr& state,
+bool CVideoProcessorDlg::ProbeDvTunnelHandoffTakeBack(const VideoStateComPtr& state,
 	const VideoFrame& frame, uint64_t generation)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// WARNING: capture thread. DolbyVisionTunnelHandoff.h: a CRC check of the
 	// first packet and two sparse grids per picture (well under a millisecond
 	// at 2160p), after the renderer has the frame.
 	if (!state || !state->valid || !state->displayMode || !frame.GetData())
-		return DolbyVisionTunnelHandoffEvent::None;
-	if (!m_dvTunnelHandoffCaptureActive || generation != m_dvTunnelHandoffCaptureGeneration)
+		return false;
+	if (!s.dvTunnelHandoffCaptureActive || generation != s.dvTunnelHandoffCaptureGeneration)
 	{
 		// A new signal: the UI pushes its state through the ordinary path.
-		m_dvTunnelTakeBackPending.store(false, std::memory_order_release);
+		s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
 		DolbyVisionTunnelHandoffSignal signal;
 		signal.colorspace = state->colorspace;
 		signal.hdrInfoFrame = state->hdrData != nullptr;
 		signal.vsif = state->dolbyVisionVsif;
 		signal.frameRate = state->displayMode->RefreshRateHz();
-		m_dvTunnelHandoffCaptureProbe.Reset(signal);
-		m_dvTunnelHandoffCaptureGeneration = generation;
-		m_dvTunnelHandoffCaptureActive = true;
+		s.dvTunnelHandoffCaptureProbe.Reset(signal);
+		s.dvTunnelHandoffCaptureGeneration = generation;
+		s.dvTunnelHandoffCaptureActive = true;
 	}
 	VpvDolbyVisionTunnelFormatter::RasterView raster;
 	raster.data = frame.GetData();
@@ -386,28 +418,29 @@ DolbyVisionTunnelHandoffEvent CVideoProcessorDlg::ProbeDvTunnelHandoff(const Vid
 	raster.stride = state->BytesPerRow();
 	raster.encoding = state->videoFrameEncoding;
 	const DolbyVisionTunnelHandoffEvent event =
-		m_dvTunnelHandoffCaptureProbe.OnFrame(raster, frame.GetCounter());
+		s.dvTunnelHandoffCaptureProbe.OnFrame(raster, frame.GetCounter());
 	if (event == DolbyVisionTunnelHandoffEvent::None)
-		return event;
+		return false;
 	if (event == DolbyVisionTunnelHandoffEvent::TakeBack)
-		m_dvTunnelTakeBackPending.store(true, std::memory_order_release);
+		s.dvTunnelTakeBackPending.store(true, std::memory_order_release);
 	std::unique_ptr<DvTunnelHandoffMessage> message(new DvTunnelHandoffMessage());
 	message->generation = generation;
 	message->event = event;
 	message->counter = frame.GetCounter();
-	message->windowPictures = m_dvTunnelHandoffCaptureProbe.WindowPictures();
-	message->reason = m_dvTunnelHandoffCaptureProbe.Reason();
-	message->content = ToString(m_dvTunnelHandoffCaptureProbe.LastContent());
+	message->windowPictures = s.dvTunnelHandoffCaptureProbe.WindowPictures();
+	message->reason = s.dvTunnelHandoffCaptureProbe.Reason();
+	message->content = ToString(s.dvTunnelHandoffCaptureProbe.LastContent());
 	if (PostMessage(WM_MESSAGE_DV_TUNNEL_HANDOFF,
 		reinterpret_cast<WPARAM>(message.get()), 0))
 		message.release();
 	else
-		m_dvTunnelTakeBackPending.store(false, std::memory_order_release);
-	return event;
+		s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
+	return event == DolbyVisionTunnelHandoffEvent::TakeBack;
 }
 
 LRESULT CVideoProcessorDlg::OnMessageDvTunnelHandoff(WPARAM wParam, LPARAM)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	std::unique_ptr<DvTunnelHandoffMessage> message(
 		reinterpret_cast<DvTunnelHandoffMessage*>(wParam));
 	// A take-back holds frames back on the capture thread until a renderer
@@ -419,25 +452,25 @@ LRESULT CVideoProcessorDlg::OnMessageDvTunnelHandoff(WPARAM wParam, LPARAM)
 		message->generation != m_dvTunnelHandoffGeneration.load(std::memory_order_acquire))
 	{
 		if (takeBack)
-			m_dvTunnelTakeBackPending.store(false, std::memory_order_release);
+			s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
 		return 0;
 	}
 	const bool handOff = message->event == DolbyVisionTunnelHandoffEvent::HandOff;
 	if (handOff == DvTunnelHandedOff())
 	{
 		if (takeBack)
-			m_dvTunnelTakeBackPending.store(false, std::memory_order_release);
+			s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
 		return 0;
 	}
-	m_dvTunnelHandedOff = handOff;
-	m_dvTunnelHandedOffGeneration = message->generation;
-	m_dvTunnelHandoffReason = message->reason + " (content " + message->content + ")";
+	s.dvTunnelHandedOff = handOff;
+	s.dvTunnelHandedOffGeneration = message->generation;
+	s.dvTunnelHandoffReason = message->reason + " (content " + message->content + ")";
 	DebugLog::Log(handOff ?
 		"Dolby Vision RGB tunnel hand-off: picture %llu: %s; no tunnel evidence for %llu pictures; the normal path takes the signal (newlldv may infer PQ)" :
 		"Dolby Vision RGB tunnel hand-off: picture %llu: %s; the tunnel takes the signal back (%llu-picture window)",
-		static_cast<unsigned long long>(message->counter), m_dvTunnelHandoffReason.c_str(),
+		static_cast<unsigned long long>(message->counter), s.dvTunnelHandoffReason.c_str(),
 		static_cast<unsigned long long>(message->windowPictures));
-	UpdateNewLldvCandidate();
+	RefreshNewLldvCandidateEvent(nullptr);
 	const bool rendererAcceptedState = BuildPushVideoState();
 	if (m_videoRenderer && m_rendererState == RendererState::RENDERSTATE_RENDERING &&
 		(!m_videoRenderer->SupportsDynamicVideoState() || !rendererAcceptedState))
@@ -446,24 +479,25 @@ LRESULT CVideoProcessorDlg::OnMessageDvTunnelHandoff(WPARAM wParam, LPARAM)
 		m_wantToRestartRenderer = true;
 	}
 	else if (takeBack)
-		m_dvTunnelTakeBackPending.store(false, std::memory_order_release);
+		s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
 	UpdateState();
 	return 0;
 }
 
-void CVideoProcessorDlg::ApplyHdrInferenceVeto(const HdrInferenceUpdate& update,
+void CVideoProcessorDlg::ApplyHdrInferenceVetoEvent(int eventCode, bool effectiveChanged,
 	const char* source)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	DebugLog::Log(
 		"newlldv SDR veto: returning epoch %llu to SDR %s (source=%s); it stays SDR until the signal changes",
-		static_cast<unsigned long long>(m_hdrInference.Epoch()),
-		update.event == HdrInferenceEvent::VetoAtCut ? "at a cut" :
+		static_cast<unsigned long long>(s.hdrInference.Epoch()),
+		eventCode == static_cast<int>(HdrInferenceEvent::VetoAtCut) ? "at a cut" :
 			"without a cut (none within the fallback interval; switched in place, no crossfade)",
 		source);
-	m_newLldvCandidateConfirmed = m_hdrInference.IsInferredPq();
-	m_newLldvCandidateActive = m_hdrInference.IsCandidate();
+	m_newLldvCandidateConfirmed = s.hdrInference.IsInferredPq();
+	m_newLldvCandidateActive = s.hdrInference.IsCandidate();
 	UpdateHdrVetoMeasurement();
-	if (!update.effectiveChanged)
+	if (!effectiveChanged)
 		return;
 	KillTimer(LLDV_CHANGE_RESTART_TIMER_ID);
 	m_lldvChangeRestartDelaySeconds = -1;
@@ -488,6 +522,7 @@ void CVideoProcessorDlg::LogLldvDecisionAndRecordNote(
 	const std::string& rawEotf,
 	const std::string& rawColorspace)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	std::string lldvDecisionReason;
 	if (!m_captureDeviceVideoState->valid)
 	{
@@ -496,16 +531,16 @@ void CVideoProcessorDlg::LogLldvDecisionAndRecordNote(
 	else if (m_useNewLldvHeuristic)
 	{
 		if (isLldv)
-			lldvDecisionReason = m_hdrInference.Options().originalHeuristic ?
+			lldvDecisionReason = s.hdrInference.Options().originalHeuristic ?
 				"new-match (original): stabilized BT.2020 / SDR / no HDR InfoFrame, both modes Follow input (LLDV)" :
 				"new-match: stabilized BT.2020 / 10-12-bit / no HDR InfoFrame (LLDV or HDR10)";
-		else if (m_hdrInference.State() == HdrInferenceState::Waiting)
+		else if (s.hdrInference.State() == HdrInferenceState::Waiting)
 			lldvDecisionReason = "new-candidate-waiting: stabilization not complete";
-		else if (m_hdrInference.State() == HdrInferenceState::VetoedSdr)
+		else if (s.hdrInference.State() == HdrInferenceState::VetoedSdr)
 			lldvDecisionReason = "new-vetoed: picture statistics say SDR for this epoch";
 		else
 			lldvDecisionReason = std::string("rejected: ") +
-				m_hdrInference.Reason();
+				s.hdrInference.Reason();
 	}
 	else if (isLegacyLldv)
 	{
@@ -534,9 +569,9 @@ void CVideoProcessorDlg::LogLldvDecisionAndRecordNote(
 		" raw_hdr=" + (hasRawHdr ? "1" : "0") +
 		" newlldv=" + (m_useNewLldvHeuristic ? "1" : "0") +
 		" hdr_modes_permit=" + (HdrModesPermitInference() ? "1" : "0") +
-		" inference=" + ToString(m_hdrInference.State()) +
-		" hdr_inference=" + (m_hdrInference.Options().originalHeuristic ? "original" : "vp") +
-		(m_hdrInferenceProblem.empty() ? std::string() : " hdr_inference_problem=" + m_hdrInferenceProblem);
+		" inference=" + ToString(s.hdrInference.State()) +
+		" hdr_inference=" + (s.hdrInference.Options().originalHeuristic ? "original" : "vp") +
+		(s.hdrInferenceProblem.empty() ? std::string() : " hdr_inference_problem=" + s.hdrInferenceProblem);
 	// A veto preview (BuildHdrVetoSdrState) logs and records nothing.
 	if (!m_hdrVetoPreviewing)
 	{
@@ -613,6 +648,7 @@ void CVideoProcessorDlg::EvaluateAndApplyDolbyVisionTunnel(
 	bool tunnelSwitchOn,
 	bool isLibplacebo)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// DolbyVisionTunnelGate.h (2026-10-17: the same predicate, shared with the
 	// DV loopback harness and the HDR-mode tests).
 	DolbyVisionTunnelGateInput tunnelGate;
@@ -637,13 +673,13 @@ void CVideoProcessorDlg::EvaluateAndApplyDolbyVisionTunnel(
 	{
 		if (!probeHandoff && m_dvTunnelHandoffProbe.load(std::memory_order_acquire))
 		{
-			m_dvTunnelHandedOff = false;
+			s.dvTunnelHandedOff = false;
 			m_dvTunnelHandoffGeneration.fetch_add(1, std::memory_order_acq_rel);
 		}
 		m_dvTunnelHandoffProbe.store(probeHandoff, std::memory_order_release);
 		if (tunnelGate.handedOff && DolbyVisionTunnelGateWouldOpen(tunnelGate))
 			DebugLog::Log("Dolby Vision RGB tunnel: signal handed to the normal path (not a tunnel; dv_tunnel_handoff): %s",
-				m_dvTunnelHandoffReason.c_str());
+				s.dvTunnelHandoffReason.c_str());
 	}
 	if (videoState.dolbyVisionTunnel)
 	{
@@ -663,7 +699,8 @@ void CVideoProcessorDlg::UpdateHdrInferredTransitionState(
 	const std::string& rawEotf,
 	const std::string& rawColorspace)
 {
-	if (inferred == m_hdrInferredApplied)
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (inferred == s.hdrInferredApplied)
 		return;
 	const HDRData* inferredHdr = m_builtVideoState->hdrData.get();
 	if (inferred)
@@ -672,27 +709,27 @@ void CVideoProcessorDlg::UpdateHdrInferredTransitionState(
 			"HDR10 inferred (no HDR flag from source; newlldv): raw=%s/%s effective=PQ/%s epoch=%llu metadata MaxCLL=%g MaxFALL=%g mastering=%g..%g sdr_veto=%s",
 			rawColorspace.c_str(), rawEotf.c_str(),
 			CStringA(ToString(m_builtVideoState->colorspace)).GetString(),
-			static_cast<unsigned long long>(m_hdrInference.Epoch()),
+			static_cast<unsigned long long>(s.hdrInference.Epoch()),
 			inferredHdr ? inferredHdr->maxCll : -1.0,
 			inferredHdr ? inferredHdr->maxFall : -1.0,
 			inferredHdr ? inferredHdr->masteringDisplayMinLuminance : -1.0,
 			inferredHdr ? inferredHdr->masteringDisplayMaxLuminance : -1.0,
-			m_hdrInferenceSdrVeto ? "on" : "off");
+			s.hdrInferenceSdrVeto ? "on" : "off");
 	}
 	else
 	{
 		DebugLog::Log(
 			"HDR10 inference ended (newlldv): state=%s reason=%s raw=%s/%s",
-			ToString(m_hdrInference.State()), m_hdrInference.Reason(),
+			ToString(s.hdrInference.State()), s.hdrInference.Reason(),
 			rawColorspace.c_str(), rawEotf.c_str());
 	}
-	if (m_hdrInference.State() == HdrInferenceState::VetoedSdr || inferred)
+	if (s.hdrInference.State() == HdrInferenceState::VetoedSdr || inferred)
 	{
 		ShowProfileOverlayItems({ { "hdr", "HDR",
-			inferred ? (m_hdrInference.Options().originalHeuristic ? "PQ inferred (no HDR flag; original heuristic)" : "PQ inferred (no HDR flag)") :
+			inferred ? (s.hdrInference.Options().originalHeuristic ? "PQ inferred (no HDR flag; original heuristic)" : "PQ inferred (no HDR flag)") :
 				"SDR (picture veto; no HDR flag)",
 			ProfileChangeOverlay::Item::Indicator::None } },
 			false, "hdr-inference");
 	}
-	m_hdrInferredApplied = inferred;
+	s.hdrInferredApplied = inferred;
 }

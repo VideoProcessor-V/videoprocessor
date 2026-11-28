@@ -4,6 +4,7 @@
 #include <pch.h>
 
 #include "VideoProcessorDlg.h"
+#include "VpvDialogState.h"
 
 #include <DebugLog.h>
 #include <DiagnosticHistory.h>
@@ -100,24 +101,24 @@ bool CVideoProcessorDlg::HandleCapturePreRenderGuards(
 	bool& vetoBeforeOut,
 	VideoFrame& frame)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// DV tunnel hand-off: while a signal is handed off, the probe runs before
 	// the renderer so the first tunnel picture (CRC-valid header) never
 	// reaches the normal path; it and its successors are held back until the
 	// UI has given the signal back to the tunnel formatter.
 	probedOut = false;
-	if (probeTunnel && m_dvTunnelHandoffCaptureActive &&
-		tunnelGen == m_dvTunnelHandoffCaptureGeneration &&
-		m_dvTunnelHandoffCaptureProbe.HandedOff())
+	if (probeTunnel && s.dvTunnelHandoffCaptureActive &&
+		tunnelGen == s.dvTunnelHandoffCaptureGeneration &&
+		s.dvTunnelHandoffCaptureProbe.HandedOff())
 	{
 		probedOut = true;
-		if (ProbeDvTunnelHandoff(tunnelState, frame, tunnelGen) ==
-			DolbyVisionTunnelHandoffEvent::TakeBack)
+		if (ProbeDvTunnelHandoffTakeBack(tunnelState, frame, tunnelGen))
 		{
-			m_dvTunnelTakeBackRenderer = renderer;
-			m_dvTunnelTakeBackHeldFrames = 0;
+			s.dvTunnelTakeBackRenderer = renderer;
+			s.dvTunnelTakeBackHeldFrames = 0;
 		}
 	}
-	if (m_dvTunnelTakeBackPending.load(std::memory_order_acquire))
+	if (s.dvTunnelTakeBackPending.load(std::memory_order_acquire))
 	{
 		// Released by a renderer other than the one that had the normal-path
 		// state (the restart), by the UI, or - as a last resort, should the
@@ -125,13 +126,13 @@ bool CVideoProcessorDlg::HandleCapturePreRenderGuards(
 		const double rate = tunnelState && tunnelState->displayMode ?
 			tunnelState->displayMode->RefreshRateHz() : 0.0;
 		const uint64_t limit = static_cast<uint64_t>((std::max)(2.0, std::ceil((rate > 0 ? rate : 24.0) * 2.0)));
-		if (renderer != m_dvTunnelTakeBackRenderer)
-			m_dvTunnelTakeBackPending.store(false, std::memory_order_release);
-		else if (++m_dvTunnelTakeBackHeldFrames > limit)
+		if (renderer != s.dvTunnelTakeBackRenderer)
+			s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
+		else if (++s.dvTunnelTakeBackHeldFrames > limit)
 		{
-			m_dvTunnelTakeBackPending.store(false, std::memory_order_release);
+			s.dvTunnelTakeBackPending.store(false, std::memory_order_release);
 			DebugLog::Log("Dolby Vision RGB tunnel hand-off: %llu pictures held back after the take-back without a renderer change; releasing",
-				static_cast<unsigned long long>(m_dvTunnelTakeBackHeldFrames));
+				static_cast<unsigned long long>(s.dvTunnelTakeBackHeldFrames));
 		}
 		else
 			return false;
@@ -142,7 +143,7 @@ bool CVideoProcessorDlg::HandleCapturePreRenderGuards(
 	// (shot evidence) are taken after the renderer has the frame, as before.
 	vetoGenOut = measureVeto ?
 		m_hdrVetoGeneration.load(std::memory_order_acquire) : 0;
-	vetoBeforeOut = measureVeto && m_hdrVetoGate.Armed(vetoGenOut);
+	vetoBeforeOut = measureVeto && s.hdrVetoGate.Armed(vetoGenOut);
 	if (vetoBeforeOut)
 	{
 		VideoStateComPtr sdrState = MeasureHdrVetoPicture(vetoState, frame, vetoGenOut);
@@ -168,16 +169,17 @@ void CVideoProcessorDlg::HandleCapturePostRenderHooks(
 	uint64_t vetoGen,
 	VideoFrame& frame)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	if (measureVeto && !vetoBefore)
 		MeasureHdrVetoPicture(vetoState, frame, vetoGen);
 	// DV tunnel hand-off probe: after the renderer has the frame too.
 	if (probeTunnel)
 	{
 		if (!probedOut)
-			ProbeDvTunnelHandoff(tunnelState, frame, tunnelGen);
+			ProbeDvTunnelHandoffTakeBack(tunnelState, frame, tunnelGen);
 	}
 	else
-		m_dvTunnelHandoffCaptureActive = false;
+		s.dvTunnelHandoffCaptureActive = false;
 }
 
 // r6 fix 7 (vp-no-silent-fallbacks): the renderer's "Fallbacks engaged" heading, polled with the
@@ -185,11 +187,12 @@ void CVideoProcessorDlg::HandleCapturePostRenderHooks(
 // first time this session gets a brief transient notice (never an always-on OSD).
 void CVideoProcessorDlg::UpdateFallbacksStatus(const std::string& heading)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	if (heading == m_lastFallbacksHeading)
 		return;
 	m_lastFallbacksHeading = heading;
 	DiagnosticHistory::Global().RecordDecision("fallbacks", heading.empty() ? "-" : heading.c_str());
-	for (const std::string& id : m_fallbackNotices.Take(heading))
+	for (const std::string& id : s.fallbackNotices.Take(heading))
 		ShowFallbackNotice(id, heading);
 	PublishActiveProfileStatus();
 }

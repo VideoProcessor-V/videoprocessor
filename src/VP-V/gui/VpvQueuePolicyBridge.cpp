@@ -4,6 +4,7 @@
 #include <pch.h>
 
 #include "VideoProcessorDlg.h"
+#include "VpvDialogState.h"
 
 #include <DebugLog.h>
 #include <QueueLatency.h>
@@ -19,9 +20,10 @@ void CVideoProcessorDlg::ApplyUnifiedQueueTargetAndLookahead(
 	bool capacityChanged,
 	bool& policyChanged)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// Stage 5: a time target becomes the frame count for this source rate;
 	// the pacing below still works only in frames.
-	m_queueTargetDecision = QueueLatency::ResolveTargetFrames(
+	s.queueTargetDecision = QueueLatency::ResolveTargetFrames(
 		snapshot.queue.hasTargetLatencyMs, snapshot.queue.targetLatencyMs,
 		snapshot.queue.hasTargetFrames, snapshot.queue.targetFrames,
 		m_profileBaseTargetLatencyMs, m_profileBaseTargetFrames,
@@ -30,8 +32,8 @@ void CVideoProcessorDlg::ApplyUnifiedQueueTargetAndLookahead(
 	// optical-flow look-ahead any more (it raised every de-judder/interpolation queue to 5 frames,
 	// 208 ms at 24p). The target follows the configured depth (target_latency_ms / target_frames);
 	// the look-ahead (time-based, 2 ahead at 24p) uses what is queued and the matcher covers the rest.
-	m_queueTargetDecision = QueueLatency::ClampToCapacity(
-		m_queueTargetDecision, queueCapacity);
+	s.queueTargetDecision = QueueLatency::ClampToCapacity(
+		s.queueTargetDecision, queueCapacity);
 	// VP-V delay budget (ADR-0020, barrier B2): a time target is ONE total delay, the same at
 	// every frame rate; the VP renderer realises it as its queue hold (DelayBudget.h, padding
 	// included) and overrides the frame count above. Same precedence as ResolveTargetFrames;
@@ -47,8 +49,8 @@ void CVideoProcessorDlg::ApplyUnifiedQueueTargetAndLookahead(
 	{
 		static size_t s_loggedShortTarget = 0;
 		const size_t lookAheadFrames = snapshot.queue.lowLatencyPath ? 0 : snapshot.lookAheadQueueFrames;
-		const size_t shortTarget = lookAheadFrames > 0 && m_queueTargetDecision.frames > 0 &&
-			m_queueTargetDecision.frames < lookAheadFrames ? m_queueTargetDecision.frames : 0;
+		const size_t shortTarget = lookAheadFrames > 0 && s.queueTargetDecision.frames > 0 &&
+			s.queueTargetDecision.frames < lookAheadFrames ? s.queueTargetDecision.frames : 0;
 		if (shortTarget != s_loggedShortTarget)
 		{
 			s_loggedShortTarget = shortTarget;
@@ -57,7 +59,7 @@ void CVideoProcessorDlg::ApplyUnifiedQueueTargetAndLookahead(
 					"(no added delay; the matcher covers the rest)", shortTarget, lookAheadFrames);
 		}
 	}
-	const size_t desiredTargetFrames = m_queueTargetDecision.frames;
+	const size_t desiredTargetFrames = s.queueTargetDecision.frames;
 	const size_t desiredStartupPreroll =
 		snapshot.queue.hasStartupPrerollFrames ?
 		snapshot.queue.startupPrerollFrames :
@@ -85,17 +87,17 @@ void CVideoProcessorDlg::ApplyUnifiedQueueTargetAndLookahead(
 		m_profileBaseActivePictureLookaheadFrames,
 		snapshot.queue.lowLatencyPath, desiredTargetFrames, queueCapacity);
 	if (videoProcessorApp.GetActivePictureLookaheadFrames() != desiredLookahead ||
-		lookaheadConfigured != m_activePictureLookaheadLoggedConfigured)
+		lookaheadConfigured != s.activePictureLookaheadLoggedConfigured)
 	{
 		DebugLog::Log("Queue: active_picture_lookahead_frames=%zu (%s; profile=%s target=%zu queue_size=%zu low_latency=%d)",
 			desiredLookahead, lookaheadConfigured ? "configured" : "auto", snapshot.queue.profile.c_str(),
 			desiredTargetFrames, queueCapacity, snapshot.queue.lowLatencyPath ? 1 : 0);
-		m_activePictureLookaheadLoggedConfigured = lookaheadConfigured;
+		s.activePictureLookaheadLoggedConfigured = lookaheadConfigured;
 	}
-	if (m_activePictureLookaheadAutomatic == lookaheadConfigured)
+	if (s.activePictureLookaheadAutomatic == lookaheadConfigured)
 	{
-		m_activePictureLookaheadAutomatic = !lookaheadConfigured;
-		VpvCalls::SetActivePictureLookaheadAutomatic(m_videoRenderer.get(), m_activePictureLookaheadAutomatic);
+		s.activePictureLookaheadAutomatic = !lookaheadConfigured;
+		VpvCalls::SetActivePictureLookaheadAutomatic(m_videoRenderer.get(), s.activePictureLookaheadAutomatic);
 		policyChanged = true;
 	}
 	if (videoProcessorApp.GetActivePictureLookaheadFrames() != desiredLookahead)
@@ -104,4 +106,24 @@ void CVideoProcessorDlg::ApplyUnifiedQueueTargetAndLookahead(
 		m_videoRenderer->SetActivePictureLookaheadFrames(desiredLookahead);
 		policyChanged = true;
 	}
+}
+
+void CVideoProcessorDlg::LogQueueTargetFromTimeIfNeeded(bool policyChanged) const
+{
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (policyChanged && s.queueTargetDecision.fromLatency)
+		DebugLog::Log(
+			"Queue target from time: target_latency_ms=%d source_rate=%.3f "
+			"target_frames=%zu effective_delay_ms=%.1f%s",
+			s.queueTargetDecision.latencyMs, s.queueTargetDecision.rateHz,
+			s.queueTargetDecision.frames, s.queueTargetDecision.effectiveMs, "");
+}
+
+void CVideoProcessorDlg::PopulateQueueTargetStats(StatsData& stats) const
+{
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	stats.queueTargetFromTime = s.queueTargetDecision.fromLatency;
+	stats.queueTargetFrames = s.queueTargetDecision.frames;
+	stats.queueTargetEffectiveMs = s.queueTargetDecision.effectiveMs;
+	stats.queueTargetLatencyMs = s.queueTargetDecision.latencyMs;
 }

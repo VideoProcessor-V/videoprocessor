@@ -79,7 +79,6 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
 #include <DisplayTopologySession.h>
 #include <CaptureStatePolicy.h>
 #include <AnalysisFrame.h>
-#include <HdrInference.h>
 #include <RendererGenerationGate.h>
 #include <RendererQueueLaunchAudit.h>
 #include <RendererProfileConfig.h>
@@ -122,7 +121,7 @@ void StartObserverForDialog(
 	bool modernInterface,
 	bool hideUi,
 	bool foregroundOnly,
-	bool globalHotkeys,
+	bool allowGlobal,
 	const std::set<std::string>& globalActions,
 	const std::vector<ACCEL>& configuredAccelerators,
 	HWND (*findConfigEditor)());
@@ -2021,6 +2020,7 @@ static const std::vector<VideoConversionOverride> RENDERER_VIDEO_CONVERSION =
 CVideoProcessorDlg::CVideoProcessorDlg():
 	CDialog(CVideoProcessorDlg::IDD, nullptr)
 {
+	InitDialogExtensionState();
 	m_hIcon = AfxGetApp()->LoadIcon(IDR_MAINFRAME);
 	m_livenessWatchdogStopEvent =
 		CreateEvent(nullptr, TRUE, FALSE, nullptr);
@@ -2088,66 +2088,6 @@ CVideoProcessorDlg::CVideoProcessorDlg():
 	// Initialize stats overlay
 	m_statsOverlay = new StatsOverlayWindow();
 	m_lastStatsData = new StatsData();
-}
-
-void CVideoProcessorDlg::LoadDisplayRefreshRateOverrides()
-{
-	m_displayRefreshRateOverridesHz.clear();
-
-	ConfigFile config;
-	if (!config.Load() || !config.HasSection("display_refresh_rate_override"))
-		return;
-
-	const auto* values = config.GetSectionValues("display_refresh_rate_override");
-	if (!values)
-		return;
-
-	for (const auto& setting : *values)
-	{
-		try
-		{
-			// Fixed-constant batch B7 (2026-10-18): one refresh-key convention (RefreshKey) - an
-			// integer, decimal (59.94) or ratio key; saved band keys (59) were migrated at load.
-			double nominalRate = 0.0;
-			if (!RefreshKey::Parse(setting.first, nominalRate) || nominalRate > 1000.0)
-			{
-				throw std::runtime_error("out of range");
-			}
-
-			if (ConfigFile::NormalizeName(setting.second) == "auto")
-			{
-				// Match [ppm_correction]: AUTO explicitly selects normal automatic
-				// measurement for this nominal rate rather than an override.
-				m_displayRefreshRateOverridesHz[nominalRate] = 0.0;
-				DebugLog::Log(
-					"Display timing override loaded: nominal %s Hz = AUTO (measurement enabled)",
-					setting.first.c_str());
-				continue;
-			}
-
-			size_t valueLength = 0;
-			const double overrideRate = std::stod(setting.second, &valueLength);
-			if (valueLength != setting.second.length() ||
-				!std::isfinite(overrideRate) ||
-				!DisplayRefreshBounds::Accepts(overrideRate))   // bug hunt 2 (L2)
-			{
-				throw std::runtime_error("out of range");
-			}
-
-			m_displayRefreshRateOverridesHz[nominalRate] = overrideRate;
-			DebugLog::Log(
-				"Display timing override loaded: nominal %s Hz = %.6f Hz",
-				setting.first.c_str(), overrideRate);
-		}
-		catch (const std::exception&)
-		{
-			DebugLog::Log(
-				"Display timing override ignored: invalid entry %s=%s "
-				"(expected a nominal rate up to 1000 (60, 59.94, 60000/1001) = rate %.1f-%.1f or AUTO)",
-				setting.first.c_str(), setting.second.c_str(),
-				DisplayRefreshBounds::kMinimumHz, DisplayRefreshBounds::kMaximumHz);
-		}
-	}
 }
 
 void CVideoProcessorDlg::ReloadConfiguredAccelerators()
@@ -4398,12 +4338,6 @@ void CVideoProcessorDlg::PublishStagedRuntimeSettings()
 		m_stagedRuntimeSettings.profileChangeDisplaySeconds;
 	if (m_profileChangeDisplaySeconds == 0)
 		ClearProfileChangeOverlay();
-	if (m_stateReportSettings.autoReport != m_stagedRuntimeSettings.stateReport.autoReport ||
-		m_stateReportSettings.thumbnail != m_stagedRuntimeSettings.stateReport.thumbnail)
-		DebugLog::Log("Problem report settings applied live: auto_report=%d report_thumbnail=%d",
-			m_stagedRuntimeSettings.stateReport.autoReport ? 1 : 0,
-			m_stagedRuntimeSettings.stateReport.thumbnail ? 1 : 0);
-	m_stateReportSettings = m_stagedRuntimeSettings.stateReport;
 	if (previousProfileDisplaySeconds != m_profileChangeDisplaySeconds)
 		DebugLog::Log(
 			"Profile change display setting applied live: previous_seconds=%u current_seconds=%u enabled=%d",
@@ -4767,36 +4701,13 @@ void CVideoProcessorDlg::ClearStagedConfiguration()
 	m_stagedConfigurationAction =
 		ConfigurationApplyPolicy::Action::SaveOnly;
 	m_stagedRuntimeSettings = StagedRuntimeSettings();
-}
-
-bool CVideoProcessorDlg::TryGetDisplayRefreshRateOverride(
-	double nominalRateHz, double& overrideRateHz, int& matchedNominalRate) const
-{
-	overrideRateHz = 0.0;
-	matchedNominalRate = 0;
-	if (m_displayRefreshRateOverridesHz.empty())
-		return false;
-
-	// Fixed-constant batch B7 (2026-10-18): the shared refresh-key lookup (RefreshKey::Find:
-	// exact, then the integer band, then the nearest within 0.5 Hz; off = truncate, then nearest).
-	std::vector<double> keys;
-	for (const auto& entry : m_displayRefreshRateOverridesHz)
-		keys.push_back(entry.first);
-	const int index = RefreshKey::Find(keys, nominalRateHz, GeneralRate::ProcessEnabled());
-	if (index < 0)
-		return false;
-	const auto overrideIt = m_displayRefreshRateOverridesHz.find(keys[static_cast<size_t>(index)]);
-
-	overrideRateHz = overrideIt->second;
-	matchedNominalRate = RefreshKey::LegacyKey(overrideIt->first);
-	return overrideRateHz > 0.0;
+	ClearStagedExtensionSettings();
 }
 
 CVideoProcessorDlg::~CVideoProcessorDlg()
 {
 	m_configurationRpcServer.Stop();
-	if (m_calibration)
-		m_calibration->Shutdown();
+	ShutdownCalibrationController();
 	KillTimer(PROFILE_CHANGE_OVERLAY_TIMER_ID);
 	KillTimer(ANALYSIS_DIAGNOSTIC_STATUS_TIMER_ID);
 	ClearStagedConfiguration();
@@ -4925,18 +4836,7 @@ CVideoProcessorDlg::~CVideoProcessorDlg()
 
 
 	}
-	// Bug hunt 2 (H1): cancel the shutdown watchdog last, so it also covers the
-	// joins above. If it is already forcing the exit, this waits for the
-	// process to end (it holds the mutex and never returns).
-	if (m_shutdownWatchdog)
-	{
-		{
-			std::lock_guard<std::mutex> lock(m_shutdownWatchdog->mutex);
-			m_shutdownWatchdog->cancelled = true;
-			m_shutdownWatchdog->dialog = nullptr;
-		}
-		m_shutdownWatchdog->wake.notify_all();
-	}
+	CancelShutdownWatchdog();
 }
 
 //
@@ -5992,8 +5892,7 @@ LRESULT CVideoProcessorDlg::OnMessageCaptureDeviceVideoStateChange(WPARAM wParam
 		HdrModesPermitInference();
 
 	m_captureDeviceVideoState = videoState;
-	const bool newLldvJustConfirmed =
-		UpdateNewLldvCandidate().event == HdrInferenceEvent::Inferred;
+	const bool newLldvJustConfirmed = RefreshNewLldvCandidateInferred();
 	const bool newLldvWasCleared =
 		wasNewLldvEffective && !m_newLldvCandidateConfirmed;
 	const bool newLldvJustEndedInSdr =
@@ -6799,11 +6698,8 @@ bool CVideoProcessorDlg::TryFinalizeRendererRetirement(
 				ConvertHandoffToShutdown;
 		m_shutdownRendererRetirementBlocked = action ==
 			RendererRetirementService::IncompleteAction::RetainFailedShutdown;
-		// Bug hunt 2026-10-17: bound the wait (see PollShutdownDeadline). A
-		// fail-closed shutdown retirement brings the shutdown deadline forward.
 		if (m_shutdownRendererRetirementBlocked)
-			m_shutdownDeadline.BringForward(
-				GetTickCount64(), ShutdownBlockedRetirementDeadlineMs);
+			BringShutdownDeadlineForwardForBlockedRetirement();
 		if (convertHandoffToShutdown)
 		{
 			m_failedRendererRetirementNextRetryTick = 0;
@@ -10041,8 +9937,7 @@ void CVideoProcessorDlg::DestroyVideoRenderer()
 		return;
 	// Automatic calibration: patches stop and a run is cancelled before the
 	// renderer goes (the session never calls a renderer being destroyed).
-	if (m_calibration)
-		m_calibration->RendererGoing();
+	NotifyCalibrationRendererGoing();
 	if (m_fullscreenRetargetPending)
 		ClearFullscreenRetarget(true);
 	m_rendererCaptureVideoStateNotificationSequence = 0;
@@ -11899,10 +11794,8 @@ bool CVideoProcessorDlg::BuildPushVideoStateCore()
 		m_videoValidText.SetWindowText(_T("Yes"));
 		m_videoDisplayModeText.SetWindowText(videoState->displayMode->ToString());
 		m_videoPixelFormatText.SetWindowText(ToString(videoState->videoFrameEncoding));
-		if (videoState->hdrInferred)   // F-8: which decision inferred it, and an unreadable key, are shown
-			m_videoEotfText.SetWindowText(m_hdrInference.Options().originalHeuristic ?
-				(m_hdrInferenceProblem.empty() ? _T("PQ (inferred, original)") : _T("PQ (inferred, original; hdr_inference invalid)")) :
-				(m_hdrInferenceProblem.empty() ? _T("PQ (inferred)") : _T("PQ (inferred; hdr_inference invalid)")));
+		if (videoState->hdrInferred)
+			m_videoEotfText.SetWindowText(InferredEotfDisplayText());
 		else
 			m_videoEotfText.SetWindowText(ToString(videoState->eotf));
 		m_videoColorSpaceText.SetWindowText(ToString(videoState->colorspace));
@@ -12668,12 +12561,7 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 				videoProcessorApp.GetQueueSteadyReserveFrames(),
 				videoProcessorApp.GetActivePictureLookaheadFrames(),
 				m_queueResetDelaySeconds, m_queueResetHighWaterPercent);
-		if (queuePolicyChanged && m_queueTargetDecision.fromLatency)
-			DebugLog::Log(
-				"Queue target from time: target_latency_ms=%d source_rate=%.3f "
-				"target_frames=%zu effective_delay_ms=%.1f%s",
-				m_queueTargetDecision.latencyMs, m_queueTargetDecision.rateHz,
-				m_queueTargetDecision.frames, m_queueTargetDecision.effectiveMs, "");
+		LogQueueTargetFromTimeIfNeeded(queuePolicyChanged);
 	}
 
 	CString activeState;
@@ -14670,8 +14558,7 @@ void CVideoProcessorDlg::OnClose()
 	}
 	m_configurationRpcServer.Stop();
 	// Automatic calibration: cancel a run (patterns off, meter closed) first.
-	if (m_calibration)
-		m_calibration->Shutdown();
+	ShutdownCalibrationController();
 	KillTimer(FULLSCREEN_FOCUS_TIMER_ID);
 	KillTimer(FULLSCREEN_ACTIVATION_TIMER_ID);
 	m_fullscreenActivation.Cancel();
@@ -15336,12 +15223,7 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 		if (m_failedRendererRetirement)
 			UpdateState();
 		PollRendererFailureRetry(uiNow);         // Bug hunt 2026-10-17
-		// Stage 9: a lost detector falls back to the saved room.
-		if (m_ambientConfigured.mode == Ambient::Mode::Sensor)
-		{
-			PollAmbientSensor();
-			UpdateAmbient("ambient-sensor");
-		}
+		PollAmbientSensorOnTimer();
 		UpdateContentIntent("content-intent");   // intent interpreter item 1
 		UpdateIntentInterpreter();               // intent interpreter items 2-5
 		UpdateActiveOutputSweep(uiNow);
@@ -15349,11 +15231,7 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 		// A source can publish its BT.2020/SDR state only once at startup.
 		// Re-evaluate the opt-in LLDV candidate here so confirmation does not
 		// depend on receiving a second video-state notification.
-		const HdrInferenceUpdate hdrInferenceUpdate = UpdateNewLldvCandidate();
-		if (hdrInferenceUpdate.event == HdrInferenceEvent::VetoWithoutCut)
-			ApplyHdrInferenceVeto(hdrInferenceUpdate, "timer");
-		else if (hdrInferenceUpdate.event == HdrInferenceEvent::Inferred &&
-			HdrModesPermitInference())
+		if (PollHdrInferenceCandidateOnTimer())
 		{
 			DbgLog((LOG_TRACE, 1, TEXT("New LLDV heuristic confirmed; preparing PQ and synthetic HDR metadata")));
 
@@ -16644,10 +16522,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay()
 		// audit 2026-10-16: an unknown capacity (0) is not "full".
 		stats.isQueueFull = stats.maxQueueSize > 0 &&
 			stats.currentQueueSize >= stats.maxQueueSize;
-		stats.queueTargetFromTime = m_queueTargetDecision.fromLatency;
-		stats.queueTargetFrames = m_queueTargetDecision.frames;
-		stats.queueTargetEffectiveMs = m_queueTargetDecision.effectiveMs;
-		stats.queueTargetLatencyMs = m_queueTargetDecision.latencyMs;
+		PopulateQueueTargetStats(stats);
 
 		RendererLatencySnapshot latencySnapshot;
 		if (m_videoRenderer->GetLatencySnapshot(latencySnapshot))

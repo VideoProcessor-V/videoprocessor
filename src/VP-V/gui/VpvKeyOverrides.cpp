@@ -4,12 +4,14 @@
 #include <pch.h>
 
 #include "VideoProcessorDlg.h"
+#include "VpvDialogState.h"
 
 #include <DebugLog.h>
 #include <DolbyVisionTunnelGate.h>
 #include <RendererProfileConfig.h>
 #include <VP-V/gui/VpStatusAdapter.h>
 #include <VP-V/modules/control/diagnostics/CrashState.h>
+#include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 #include <magewell/MagewellBackend.h>
 
 #include <cstdio>
@@ -27,25 +29,29 @@ void CVideoProcessorDlg::EnableNewLldvHeuristic(bool enabled)
 
 void CVideoProcessorDlg::EnableHdrInferenceSdrVeto(bool enabled)
 {
-	m_hdrInferenceSdrVeto = enabled;
-	HdrInferenceOptions options = m_hdrInference.Options();
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	s.hdrInferenceSdrVeto = enabled;
+	HdrInferenceOptions options = s.hdrInference.Options();
 	options.sdrVeto = enabled;
-	m_hdrInference.SetOptions(options);
+	s.hdrInference.SetOptions(options);
 	DebugLog::Log("newlldv_sdr_veto: %s", enabled ? "on" : "off");
 }
 
 // F-8 (owner rule vp-either-or-overlaps): Bill's original newlldv heuristic or VP's inference,
 // one tracker option (HdrInferenceOptions::originalHeuristic).
-void CVideoProcessorDlg::SelectOriginalNewLldvHeuristic(bool original, const HdrInferenceChoice::Resolved& fromConfig, bool fromCli)
+void CVideoProcessorDlg::ApplyNewLldvHeuristicChoice(
+	bool useOriginal, bool isOriginalPath, const std::string& issueText,
+	const std::string& logWhenOriginal, const std::string& logWhenVp, bool isCli)
 {
-	if (fromCli) { m_hdrInferenceCliOverride = true; m_hdrInferenceCliOriginal = original; }
-	const bool eff = (m_hdrInferenceCliOverride && !fromConfig.originalPathway) ? m_hdrInferenceCliOriginal : original;
-	HdrInferenceOptions options = m_hdrInference.Options(); options.originalHeuristic = eff; m_hdrInference.SetOptions(options);
-	m_hdrInferenceProblem = fromConfig.problem;
-	m_dvTunnelOriginalPathway = fromConfig.originalPathway; if (m_dvTunnelOriginalPathway) MagewellBackend::SetRecoverFaults(false);
-	if (m_dvTunnelOriginalPathway)
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (isCli) { s.hdrInferenceCliOverride = true; s.hdrInferenceCliOriginal = useOriginal; }
+	const bool eff = (s.hdrInferenceCliOverride && !isOriginalPath) ? s.hdrInferenceCliOriginal : useOriginal;
+	HdrInferenceOptions options = s.hdrInference.Options(); options.originalHeuristic = eff; s.hdrInference.SetOptions(options);
+	s.hdrInferenceProblem = issueText;
+	s.dvTunnelOriginalPathway = isOriginalPath; if (s.dvTunnelOriginalPathway) MagewellBackend::SetRecoverFaults(false);
+	if (s.dvTunnelOriginalPathway)
 		DebugLog::Log("dv_tunnel_handoff: not used (the Original pathway keeps Bill's tunnel gate)");
-	DebugLog::Log("hdr_inference: %s", HdrInferenceChoice::StartupLine(eff, fromConfig).c_str());
+	DebugLog::Log("hdr_inference: %s", (eff ? logWhenOriginal : logWhenVp).c_str());
 }
 
 // F-8: Bill's IsNewLldvModeSelected, restored for the USE of his candidate (original mode only).
@@ -69,8 +75,15 @@ void CVideoProcessorDlg::EnableDolbyVisionTunnel(bool enabled)
 // [general] dv_tunnel_handoff (DV input fixes 2026-10-18, default on).
 void CVideoProcessorDlg::EnableDolbyVisionTunnelHandoff(bool enabled)
 {
-	m_dvTunnelHandoffEnabled = enabled;
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	s.dvTunnelHandoffEnabled = enabled;
 	DebugLog::Log("dv_tunnel_handoff: %s", enabled ? "on" : "off");
+}
+
+bool CVideoProcessorDlg::DvTunnelHandoffActive() const
+{
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	return s.dvTunnelHandoffEnabled && !s.dvTunnelOriginalPathway;
 }
 
 // A profile whose DV mode is DV Tunneling owns the capture for the LLDV /
@@ -88,8 +101,9 @@ bool CVideoProcessorDlg::ProfileTunnelClaimsSignal() const
 
 bool CVideoProcessorDlg::DvTunnelHandedOff() const
 {
-	return DvTunnelHandoffActive() && m_dvTunnelHandedOff &&
-		m_dvTunnelHandedOffGeneration ==
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	return DvTunnelHandoffActive() && s.dvTunnelHandedOff &&
+		s.dvTunnelHandedOffGeneration ==
 			m_dvTunnelHandoffGeneration.load(std::memory_order_acquire);
 }
 
@@ -166,6 +180,7 @@ bool CVideoProcessorDlg::FullscreenOutputHasFocus() const
 
 std::shared_ptr<void> CVideoProcessorDlg::PollDialogStatusAndRecordCrashState(double refreshRateHz)
 {
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// VP-V (WP-11): one poll of the renderer's VP lines for the crash state and the overlay.
 	auto snapshot = std::make_shared<VpvGui::Snapshot>(VpvGui::Poll(m_videoRenderer.get()));
 	// Crash state (owner 2026-10-15): the key facts of this moment, kept in
@@ -200,7 +215,7 @@ std::shared_ptr<void> CVideoProcessorDlg::PollDialogStatusAndRecordCrashState(do
 	}
 	// VP-V (WP-11): the renderer-owned keys ("-" for each without a renderer).
 	VpvGui::RecordCrashState(crashState, m_videoRenderer.get(), *snapshot,
-		m_videoRenderer ? ContentIntentLine() : CString(), m_intentStatus);
+		m_videoRenderer ? ContentIntentLine() : CString(), s.intentStatus);
 	UpdateFallbacksStatus(VpvGui::FallbacksHeading(*snapshot));   // r6 fix 7
 	return snapshot;
 }
@@ -213,11 +228,12 @@ void CVideoProcessorDlg::FillDialogCtrlIRows(
 {
 	if (!statusToken)
 		return;
+	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	const auto* snapshot = static_cast<const VpvGui::Snapshot*>(statusToken.get());
 	VpvGui::DialogLines lines;
 	lines.keyOverrides = KeyOverrideSummary();
 	lines.room = AmbientOverlayLine();
 	lines.content = ContentIntentLine();
-	lines.intent = m_intentStatus;
+	lines.intent = s.intentStatus;
 	VpvGui::FillCtrlIRows(beforeShaders, afterList, *snapshot, lines, alphaRenderer);
 }

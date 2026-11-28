@@ -253,10 +253,15 @@ namespace AppBootstrap
 		if (ReadBoolOption(pArgs, i, iNumOfArgs, L"/newlldv_sdr_veto", booleanValue))
 			dlg.EnableHdrInferenceSdrVeto(booleanValue);
 		if (wcscmp(pArgs[i], L"/hdr_inference") == 0 && (i + 1) < iNumOfArgs)
-			dlg.SelectOriginalNewLldvHeuristic(
+		{
+			const auto cfg = HdrInferenceChoice::Load();
+			dlg.ApplyNewLldvHeuristicChoice(
 				_wcsicmp(pArgs[i + 1], L"original") == 0,
-				HdrInferenceChoice::Load(),
+				cfg.originalPathway, cfg.problem,
+				HdrInferenceChoice::StartupLine(true, cfg),
+				HdrInferenceChoice::StartupLine(false, cfg),
 				i > configuredArgCount);
+		}
 		if (ReadBoolOption(pArgs, i, iNumOfArgs, L"/dv_tunnel_handoff", booleanValue))
 			dlg.EnableDolbyVisionTunnelHandoff(booleanValue);
 	}
