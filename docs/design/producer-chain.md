@@ -16,8 +16,8 @@ Counts: R 23, X 7, N 9, NP 29.
 |  |  |  | P2 | N |  |
 | **P4** p4_source_stats | L-B4 | LaneCpuProducts.h | P1 | R | LaneCpuProducts.h:296; LaneCpuProducts.h:309 |
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
-| **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:435 |
-|  |  |  | P3 | R | RebaseOwnerFills.cpp:453 |
+| **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:447 |
+|  |  |  | P3 | R | RebaseOwnerFills.cpp:465 |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>PairGlobalFill.h | P4 | X | outside-acquire: CameraExtension.cpp:163; CameraExtension.cpp:206; CameraExtension.cpp:223 |
 |  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:241; CameraExtension.cpp:478; CameraExtension.cpp:633 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | X | partial: CameraLabelFill.cpp:106; CameraLabelFill.cpp:236 |
