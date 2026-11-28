@@ -1,8 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-// R2-FIX-DVFID H1: the DV metadata fidelity switches (one key each, default off; keys, docs and bodies in DvFidelity.cpp).
-#include <cstddef>
+#include <cstddef>   // R2-FIX-DVFID H1: the DV metadata fidelity switches, one key each, default off (keys, docs, bodies: DvFidelity.cpp)
 namespace DvFidelity
 {
 	struct Switches
@@ -12,7 +11,7 @@ namespace DvFidelity
 		bool Any() const;
 	};
 	struct SwitchKey { const char* key; bool Switches::* member; const char* label; };
-	constexpr size_t kSwitchCount = 14;
+	size_t SwitchCount();   // 14
 	const SwitchKey* SwitchKeys();
 	Switches AllSwitchesOn();   // tests of the opt-in behaviour only; never a production default
 }

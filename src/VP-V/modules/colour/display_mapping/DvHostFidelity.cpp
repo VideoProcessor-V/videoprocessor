@@ -328,7 +328,7 @@ namespace DvHostFidelity
 		std::string t = "DV metadata (under test):";
 		const DvFidelity::SwitchKey* keys = DvFidelity::SwitchKeys();
 		bool first = true;
-		for (size_t i = 0; i < DvFidelity::kSwitchCount; ++i)
+		for (size_t i = 0; i < DvFidelity::SwitchCount(); ++i)
 		{
 			if (!(sw.*(keys[i].member)))
 				continue;

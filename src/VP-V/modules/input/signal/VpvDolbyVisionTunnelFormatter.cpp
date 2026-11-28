@@ -1823,6 +1823,11 @@ void VpvDvTunnelSession::ApplyFidelity(bool anySwitchOn)
 	m_state->fidelityWanted.store(anySwitchOn, std::memory_order_release);
 }
 
+bool VpvDvTunnelSession::FidelityWanted() const
+{
+	return m_state->fidelityWanted.load(std::memory_order_acquire);
+}
+
 void VpvDvTunnelSession::Reset(std::mutex& formatterMutex)
 {
 	std::lock_guard<std::mutex> guard(formatterMutex);
@@ -1858,8 +1863,7 @@ VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
 	out.highAligned = dv.PlanesHighAligned();
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetDolbyVisionTunnelMetadata();
-	out.hasDolbyFidelity = m_state->fidelityWanted.load(std::memory_order_acquire);
-	if (out.hasDolbyFidelity)
+	if (FidelityWanted())
 		out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
 	return out;
 }
@@ -1879,8 +1883,7 @@ VpvDvTunnelSession::FormatOutcome VpvDvTunnelSession::FormatFrame(
 		throw std::runtime_error("frame conversion failed");
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetDolbyVisionTunnelMetadata();
-	out.hasDolbyFidelity = m_state->fidelityWanted.load(std::memory_order_acquire);
-	if (out.hasDolbyFidelity)
+	if (FidelityWanted())
 		out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
 	return out;
 }
