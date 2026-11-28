@@ -14,5 +14,6 @@ namespace Vpv
 			double renderBlackNits, bool inputIsSdr, enum pl_color_transfer transfer);
 
 		double DisplayGamma(enum pl_color_transfer transfer);
+		void ApplyAmbientSdrLift(float contrast, float brightness, struct pl_color_adjustment& adjustment);
 	}
 }

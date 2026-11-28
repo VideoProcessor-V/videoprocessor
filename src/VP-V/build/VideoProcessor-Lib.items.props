@@ -148,6 +148,12 @@
   <ItemGroup>
     <ClCompile Include="..\VP-V\modules\control\config\VpvProfileQueueAdvice.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\VpvProfileOverridePolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\TargetShaderPolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\DirectShowRatePolicy.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\signal\DisplayModeRateLog.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\signal\TwoPlane420Layout.cpp" />
     <ClCompile Include="..\VP-V\core\AtomicFileFlush.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

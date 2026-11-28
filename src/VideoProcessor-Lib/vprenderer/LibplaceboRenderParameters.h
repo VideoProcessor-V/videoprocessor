@@ -111,13 +111,6 @@ namespace LibplaceboRenderParameters
 	void ApplyTargetLuminance(bool inputIsSdr, float targetNits, float blackNits,
 		pl_color_space& target);
 
-	// Hunt 3 F2: SDR ambient black-lift. Implemented in
-	// VP-V/modules/colour/appearance/SdrAmbientLift.h (colour.appearance); these forward to it.
-	bool SdrAmbientLift(double ownerBlackNits, double effectiveBlackNits, double whiteNits,
-		enum pl_color_transfer sourceTransfer, float& contrast, float& brightness);
-	// The lift on top of an existing adjustment (saturation etc.): RGB' = s (c RGB + b) + o.
-	void ApplySdrAmbientLift(float contrast, float brightness, pl_color_adjustment& adjustment);
-
 	// Contain the pre-upstream-4dbc490b D3D11 max_luma-based HDR selection.
 	// This copy is transport metadata only; HDR tone mapping keeps its target.
 	pl_color_space MakeSwapchainColorHint(const pl_color_space& output);

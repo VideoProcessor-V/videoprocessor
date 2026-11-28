@@ -599,7 +599,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     // (saturation): libplacebo's colour decode, before anything else sees the picture.
     if (h.vpv.led.sdrLift.ambientSdrLift)
     {
-        LibplaceboRenderParameters::ApplySdrAmbientLift(h.vpv.led.sdrLift.ambientSdrContrast, h.vpv.led.sdrLift.ambientSdrBrightness, h.frameColorAdjustment);
+        Vpv::LedSdrLift::ApplyAmbientSdrLift(h.vpv.led.sdrLift.ambientSdrContrast, h.vpv.led.sdrLift.ambientSdrBrightness, h.frameColorAdjustment);
         frameParams.color_adjustment = &h.frameColorAdjustment;
     }
     // Hunt 2 picture sweep: deband_vp_exclusive yields libplacebo's automatic deband to VP's

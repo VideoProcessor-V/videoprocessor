@@ -3,7 +3,9 @@
 
 #include "pch.h"
 
+#include <AnalysisFrame.h>
 #include <AnalysisLumaSource.h>
+#include <vprenderer/DolbyVisionTunnelUnpackReference.h>
 #include "AnalysisLumaDomain.h"
 
 #include <algorithm>
@@ -473,4 +475,44 @@ uint16_t AnalysisLumaSource::PlaneLuma(uint16_t code) const
 {
 	code &= 0x3ff;
 	return fullRangeYuv ? FullLumaToLimited(code, 1) : code;
+}
+
+bool AnalysisFrameSupportsDvContainer(VideoFrameEncoding encoding)
+{
+	return DolbyVisionTunnelUnpackReference::SupportsContainer(encoding);
+}
+
+bool PreparePackedDolbyVisionAnalysisFrame(
+	const AnalysisFrameInput& input,
+	AnalysisLumaSource& backing,
+	PreparedAnalysisFrame& result)
+{
+	if ((input.encoding != VideoFrameEncoding::R210 &&
+			input.encoding != VideoFrameEncoding::R10b &&
+			input.encoding != VideoFrameEncoding::R10l) ||
+		!input.nativeOwner || !input.converted422 ||
+		(input.dolbyTunnelPackedAlignment != 1 &&
+			input.dolbyTunnelPackedAlignment != 2) ||
+		!input.convertedContract.IsValid() ||
+		input.convertedContract.colorDepth != 12 ||
+		input.convertedContract.bitShift != 4 ||
+		input.convertedContract.sampleRange !=
+			(input.dolby.fullRange ? VideoFrameSampleRange::FULL :
+				VideoFrameSampleRange::LIMITED))
+		return false;
+	backing = AnalysisLumaSource{
+		input.nativeData, input.nativeBytes, input.width, input.height,
+		input.nativeRowBytes, 0, AnalysisLumaFormat::PackedDolbyVision422,
+		input.encoding, input.colorspace, input.sourceGeneration
+	};
+	backing.rgbBitAlignment = input.dolbyTunnelPackedAlignment;
+	backing.fullRangeYuv = input.vpLimitedDomain && input.dolby.fullRange;
+	result.domain = AnalysisFrameDomain::DecodedDolbyVision422;
+	result.sourceOwner = input.nativeOwner;
+	result.sampleRange = input.convertedContract.sampleRange;
+	result.colorDepth = input.convertedContract.colorDepth;
+	result.bitShift = input.convertedContract.bitShift;
+	result.rgbBitAlignment = input.dolbyTunnelPackedAlignment;
+	result.dolbyFullRange = input.dolby.fullRange;
+	return true;
 }

@@ -602,36 +602,13 @@ bool MatchesTargetShaderWhen(const std::string& rawWhen,
 }
 
 
-// audit 2026-10-16: whether a target-shader rule declares the pressed key.
-// MergeShortcutIntoWhen rewrites `shortcut: X` as `(auto) || ${key}=="X"`, so
-// evaluating every rule on a key press also pinned members (or reset groups)
-// whose automatic condition merely happened to be true for the current source.
-// As in the unified path (RendererProfileConfig::SelectForKey's matchingChord),
-// only rules that declare a chord equal to the pressed key take part in a key
-// press; chords compare canonically (L == l, Shift+L distinct), falling back
-// to the literal spelling when either side is not a registrable chord.
+bool TargetShaderWhenDeclaresKeyPolicy(const std::string& rawWhen, const std::string& key, bool& declares, std::string& reason);
+bool ReadTargetShaderCinemaOnlyPolicy(const ConfigFile& config, const std::string& section, bool& cinemaOnly);
+
 bool TargetShaderWhenDeclaresKey(const std::string& rawWhen,
 	const std::string& key, bool& declares, std::string& reason)
 {
-	declares = false;
-	DisplayRuleExpression::Expression expression;
-	if (!expression.Compile(rawWhen, reason, true))
-		return false;
-	std::string canonicalKey;
-	const bool keyCanonical =
-		RendererProfileConfig::CanonicalizeKeyChord(key, canonicalKey);
-	for (const std::string& chord : expression.KeyChords())
-	{
-		std::string canonicalChord;
-		const bool chordCanonical = keyCanonical &&
-			RendererProfileConfig::CanonicalizeKeyChord(chord, canonicalChord);
-		if (chordCanonical ? canonicalChord == canonicalKey : chord == key)
-		{
-			declares = true;
-			break;
-		}
-	}
-	return true;
+	return TargetShaderWhenDeclaresKeyPolicy(rawWhen, key, declares, reason);
 }
 
 
@@ -1488,15 +1465,9 @@ ShaderRule LoadTargetRule(const ConfigFile& config, const std::string& name,
 	}
 	else if (backend == ShaderRendererBackend::LIBPLACEBO)
 	{
-		// Custom GLSL hooks take //!PARAM values and {{name}} templates from
-		// param_<name>; cinema_only skips the hook in the Low_Latency queue.
 		LoadShaderParameters(config, section, rule);
-		if (config.TryGetString(section, "cinema_only", value) &&
-			!config.TryGetBool(section, "cinema_only", rule.cinemaOnly))
-		{
-			DebugLog::Log("Shaders: [%s] cinema_only must be true or false", section.c_str());
+		if (!ReadTargetShaderCinemaOnlyPolicy(config, section, rule.cinemaOnly))
 			rule.valid = false;
-		}
 	}
 	std::string stage = "pre_resize";
 	config.TryGetString(section, "stage", stage);

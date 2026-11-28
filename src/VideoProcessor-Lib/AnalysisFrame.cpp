@@ -1,7 +1,9 @@
 #include "pch.h"
 #include "AnalysisFrame.h"
 #include <DolbyVisionTunnelInput.h>
-#include "vprenderer/DolbyVisionTunnelUnpackReference.h"
+
+bool AnalysisFrameSupportsDvContainer(VideoFrameEncoding encoding);
+bool PreparePackedDolbyVisionAnalysisFrame(const AnalysisFrameInput& input, AnalysisLumaSource& backing, PreparedAnalysisFrame& result);
 
 #include <algorithm>
 #include <utility>
@@ -132,39 +134,13 @@ PreparedAnalysisFrame PrepareAnalysisFrame(const AnalysisFrameInput& input)
             return result;
         if (input.dolby.valid && input.dolbyTunnelPackedAlignment != 0)
         {
-            // The same decoded codes, unpacked at each sample from the raw
-            // frame (the planes were unpacked on the GPU): r210, R10b, R10l.
-            if ((input.encoding != VideoFrameEncoding::R210 &&
-                    input.encoding != VideoFrameEncoding::R10b &&
-                    input.encoding != VideoFrameEncoding::R10l) ||
-                !input.nativeOwner || !input.converted422 ||
-                (input.dolbyTunnelPackedAlignment != 1 &&
-                    input.dolbyTunnelPackedAlignment != 2) ||
-                !input.convertedContract.IsValid() ||
-                input.convertedContract.colorDepth != 12 ||
-                input.convertedContract.bitShift != 4 ||
-                input.convertedContract.sampleRange !=
-                    (input.dolby.fullRange ? VideoFrameSampleRange::FULL :
-                        VideoFrameSampleRange::LIMITED))
+            if (!PreparePackedDolbyVisionAnalysisFrame(input, backing, result))
                 return result;
-            backing = native(AnalysisLumaFormat::PackedDolbyVision422,
-                input.colorspace);
-            backing.rgbBitAlignment = input.dolbyTunnelPackedAlignment;
-            backing.fullRangeYuv = input.vpLimitedDomain && input.dolby.fullRange;   // as the decoded planes
-            result.domain = AnalysisFrameDomain::DecodedDolbyVision422;
-            result.sourceOwner = input.nativeOwner;
-            result.sampleRange = input.convertedContract.sampleRange;
-            result.colorDepth = input.convertedContract.colorDepth;
-            result.bitShift = input.convertedContract.bitShift;
-            result.rgbBitAlignment = input.dolbyTunnelPackedAlignment;
-            result.dolbyFullRange = input.dolby.fullRange;
         }
         else if (input.dolby.valid)
         {
-            // Bug hunt 2026-10-17: the CPU formatter's decoded planes, from any
-            // tunnel container it unpacks (r210, R10b, R10l, RGB8), not r210 only.
             if (!(DolbyVisionTunnelEncodingSupported(input.encoding) ||
-                    DolbyVisionTunnelUnpackReference::SupportsContainer(input.encoding)) ||
+                    AnalysisFrameSupportsDvContainer(input.encoding)) ||
                 !input.convertedOwner || !input.converted422 ||
                 !input.convertedContract.IsValid() ||
                 input.convertedContract.colorDepth != 12 ||
