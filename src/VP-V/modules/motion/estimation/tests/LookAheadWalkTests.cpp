@@ -77,12 +77,13 @@ namespace LookAheadWalkTest
 		{
 			MotionAhead::Producer::Health health;
 			std::atomic<unsigned long long> submitted{ 0 };
+			std::atomic<unsigned long long> lastSubmittedSeq{ 0 };
 			unsigned long long last = 0;
 			MotionAhead::Producer::Health GetHealth() const { return health; }
 			int lead = -1;   // B1: the last lead the walk handed over (SetLead), -1 = never
 			unsigned long long LastSubmitted() const { return last; }
 			void SetLead(int l) { lead = l; }
-			void Submit(unsigned long long, unsigned long long, const AnalysisLumaSource&, bool) { submitted.fetch_add(1, std::memory_order_relaxed); }
+			void Submit(unsigned long long seq, unsigned long long, const AnalysisLumaSource&, bool) { submitted.fetch_add(1, std::memory_order_relaxed); lastSubmittedSeq.store(seq, std::memory_order_relaxed); }
 		};
 		struct FakeMonitor
 		{
@@ -661,13 +662,25 @@ namespace LookAheadWalkTest
 			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
 			struct HubResetGuard { ~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
 
-			auto runOne = [&](uint64_t seq) {
+			auto runBatch = [&](std::initializer_list<uint64_t> seqs) {
 				std::vector<FakeQueued> frames;
-				FakeQueued q = OneFrame();
-				q.sourceSequence = seq;
-				frames.push_back(q);
+				for (uint64_t seq : seqs)
+				{
+					FakeQueued q = OneFrame();
+					q.sourceSequence = seq;
+					frames.push_back(q);
+				}
 				MotionAhead::AheadView<P1WalkImpl, FakeQueued, FakeClock> view{ impl, frames, &clock, rate };
 				MotionAhead::RunQueueWalk(view);
+			};
+			auto publishSeq = [&](uint64_t seq) {
+				VpSkeleton::LaneTicket t;
+				Assert::IsTrue(set->Claim(seq, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t) == VpSkeleton::ClaimResult::Claimed);
+				Assert::IsTrue(set->StartWriting(t));
+				VpSkeleton::Header hdr;
+				hdr.seq = seq;
+				set->LaneHeader(t) = hdr;
+				Assert::IsTrue(set->Publish(t, 0, ~uint64_t(0)) == VpSkeleton::PublishResult::Published);
 			};
 
 			// 1. ReadInfo::Live must NOT defer, and ReadPublishedBytes must copy live bytes cleanly.
@@ -685,55 +698,57 @@ namespace LookAheadWalkTest
 			Assert::IsTrue(livePr == VpSkeleton::PublishedRead::Copied && copiedLive.size() == bufs->Bytes() && copiedLive[0] == 0x5A,
 				L"ReadPublishedBytes must seqlock-copy ReadInfo::Live P1 bytes cleanly");
 
-			runOne(10);
+			runBatch({ 10 });
 			Assert::AreEqual(1ull, impl.vectorEngine.motionProducer->submitted.load(), L"ReadInfo::Live must submit immediately");
+			Assert::AreEqual(10ull, impl.vectorEngine.motionProducer->lastSubmittedSeq.load());
 			Assert::AreEqual(0ull, impl.vectorEngine.motionAheadP1Deferred.load(), L"ReadInfo::Live must incur 0 deferrals");
 			Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"));
 
 			// 2. !set->LaneGranted() (OverloadArbiter / Regulator forced P1 off-lane) must submit immediately with 0 deferrals.
 			set->SetLaneGranted(false);
-			runOne(11);
+			runBatch({ 11 });
 			Assert::AreEqual(2ull, impl.vectorEngine.motionProducer->submitted.load(), L"non-laned P1 must submit immediately");
+			Assert::AreEqual(11ull, impl.vectorEngine.motionProducer->lastSubmittedSeq.load());
 			Assert::AreEqual(0ull, impl.vectorEngine.motionAheadP1Deferred.load(), L"non-laned P1 must incur 0 deferrals");
 			set->SetLaneGranted(true);
 
 			// 3. Bounded deferral cap (MotionAhead::LeadCapTracker::kLeadCapRun == 24 passes):
-			//    Passes 1..kLeadCapRun defer seq 12; pass kLeadCapRun + 1 bypasses, engages visible "motion ahead P1" fallback, and submits seq 12.
+			//    Passes 1..kLeadCapRun defer seq 12; pass kLeadCapRun + 1 skips seq 12 (no private U3 decode),
+			//    engages visible "motion ahead P1" fallback, and unblocks head-of-line seq 13 (Published).
+			publishSeq(13);
 			const unsigned long long cap = static_cast<unsigned long long>(MotionAhead::LeadCapTracker::kLeadCapRun);
 			for (unsigned long long pass = 1; pass <= cap; ++pass)
 			{
-				runOne(12);
+				runBatch({ 12, 13 });
 				Assert::AreEqual(2ull, impl.vectorEngine.motionProducer->submitted.load(), L"passes within kLeadCapRun defer missing P1");
 				Assert::AreEqual(pass, impl.vectorEngine.motionAheadP1Deferred.load());
 				Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"));
 			}
 
-			runOne(12);
-			Assert::AreEqual(3ull, impl.vectorEngine.motionProducer->submitted.load(), L"pass after kLeadCapRun hits cap and unblocks seq 12");
-			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"), L"bypassing P1 deferral must engage visible fallback");
+			runBatch({ 12, 13 });
+			Assert::AreEqual(3ull, impl.vectorEngine.motionProducer->submitted.load(), L"pass after kLeadCapRun skips seq 12 and unblocks seq 13");
+			Assert::AreEqual(13ull, impl.vectorEngine.motionProducer->lastSubmittedSeq.load(), L"only Published seq 13 is submitted (seq 12 skipped, zero private U3)");
+			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"), L"skipping missing P1 must engage visible fallback");
 
-			// 4. Subsequent frame seq 13 with Published P1 submits immediately and releases the fallback.
-			VpSkeleton::LaneTicket t13;
-			Assert::IsTrue(set->Claim(13, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t13) == VpSkeleton::ClaimResult::Claimed);
-			Assert::IsTrue(set->StartWriting(t13));
-			VpSkeleton::Header hdr13;
-			hdr13.seq = 13;
-			set->LaneHeader(t13) = hdr13;
-			Assert::IsTrue(set->Publish(t13, 0, ~uint64_t(0)) == VpSkeleton::PublishResult::Published);
-			runOne(13);
+			// 4. Subsequent clean pass with Published seq 14 submits immediately and releases the fallback.
+			publishSeq(14);
+			runBatch({ 14 });
 			Assert::AreEqual(4ull, impl.vectorEngine.motionProducer->submitted.load());
+			Assert::AreEqual(14ull, impl.vectorEngine.motionProducer->lastSubmittedSeq.load());
 			Assert::IsFalse(impl.fallbacks.Engaged("motion ahead P1"), L"clean P1-ready submit must release fallback");
 
-			// 5. Terminally absent Abandoned slot (seq 14) must bypass immediately without extra deferral passes.
-			VpSkeleton::LaneTicket t14;
-			Assert::IsTrue(set->Claim(14, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t14) == VpSkeleton::ClaimResult::Claimed);
-			Assert::IsTrue(set->StartWriting(t14));
-			Assert::IsTrue(set->Abandon(t14, 0, ~uint64_t(0)));
-			const unsigned long long defBefore14 = impl.vectorEngine.motionAheadP1Deferred.load();
-			runOne(14);
-			Assert::AreEqual(5ull, impl.vectorEngine.motionProducer->submitted.load(), L"Abandoned P1 slot must submit immediately");
-			Assert::AreEqual(defBefore14, impl.vectorEngine.motionAheadP1Deferred.load(), L"Abandoned slot must not waste deferral passes");
-			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"), L"bypassing Abandoned P1 must engage visible fallback");
+			// 5. Terminally absent Abandoned slot (seq 15) must skip immediately without extra deferral passes and unblock Published seq 16.
+			VpSkeleton::LaneTicket t15;
+			Assert::IsTrue(set->Claim(15, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t15) == VpSkeleton::ClaimResult::Claimed);
+			Assert::IsTrue(set->StartWriting(t15));
+			Assert::IsTrue(set->Abandon(t15, 0, ~uint64_t(0)));
+			publishSeq(16);
+			const unsigned long long defBefore15 = impl.vectorEngine.motionAheadP1Deferred.load();
+			runBatch({ 15, 16 });
+			Assert::AreEqual(5ull, impl.vectorEngine.motionProducer->submitted.load(), L"Abandoned seq 15 must skip and unblock Published seq 16");
+			Assert::AreEqual(16ull, impl.vectorEngine.motionProducer->lastSubmittedSeq.load(), L"only Published seq 16 is submitted (Abandoned seq 15 skipped)");
+			Assert::AreEqual(defBefore15, impl.vectorEngine.motionAheadP1Deferred.load(), L"Abandoned slot must not waste deferral passes");
+			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"), L"skipping Abandoned P1 must engage visible fallback");
 		}
 	};
 }
