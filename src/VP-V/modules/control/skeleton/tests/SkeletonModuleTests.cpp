@@ -862,7 +862,7 @@ namespace SkeletonModuleTestsNs
 
 		TEST_METHOD(SwitchingOnAfterTheFirstFrameIsShownAsALateProvider)
 		{
-			Rig rig("[general]\nx=1\n");
+			Rig rig(Lane("off"));
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			for (int64_t s = 1; s <= 3; ++s)
@@ -1159,7 +1159,7 @@ namespace SkeletonModuleTestsNs
 
 		TEST_METHOD(TheQueuePhaseIsInertWhenTheLaneIsOffOrOriginal)
 		{
-			Rig off("[general]\nx=1\n");
+			Rig off(Lane("off"));
 			off.ResyncApply("on");
 			off.Life(RE::Lifecycle::GpuCreated);
 			Collect(off, 9);

@@ -105,16 +105,19 @@ namespace ProductCatalogTestsNs
 		{
 			std::set<int> ids;
 			std::set<uint32_t> keys;
-			const std::string fallbackText = SettingsTestSupport::ReadFile(SettingsTestSupport::RepoRoot()
+			const std::string fallbackHeader = SettingsTestSupport::ReadFile(SettingsTestSupport::RepoRoot()
 				+ "src\\VP-V\\core\\FallbackCatalog.h");
-			Assert::IsTrue(!fallbackText.empty(), L"FallbackCatalog.h readable");
+			const std::string fallbackSource = SettingsTestSupport::ReadFile(SettingsTestSupport::RepoRoot()
+				+ "src\\VP-V\\core\\FallbackCatalog.cpp");
+			Assert::IsTrue(!fallbackHeader.empty() && !fallbackSource.empty(), L"FallbackCatalog.{h,cpp} readable");
+			const std::string fallbackText = fallbackHeader + fallbackSource;
 			for (const ConsumerRow& c : ConsumerRows()) {
 				Assert::IsTrue(ids.insert(int(c.decl.id)).second, L"unique consumer ids");
 				Assert::IsTrue(keys.insert(PathwayKey(c)).second, L"unique pathway order");
 				Assert::IsTrue(c.fallbackId != nullptr && c.fallbackId[0] != '\0', L"a fallback is declared");
 				Assert::IsNotNull(FallbackCatalog::FindProductEntry(c.fallbackId), L"the fallback id exists in the catalog table");
 				Assert::IsTrue(fallbackText.find(std::string("\"") + c.fallbackId + "\"") != std::string::npos,
-					L"the fallback id appears in FallbackCatalog.h");
+					L"the fallback id appears in FallbackCatalog.{h,cpp}");
 				Assert::IsTrue(c.decl.hasReducedMode);
 				Assert::IsTrue(c.module != nullptr && c.module[0] != '\0');
 			}
