@@ -210,6 +210,11 @@ namespace Tests
 
 		inline bool VariantSettings(const std::string& name, const std::string& reelId, C::EstimatorSettings& s)
 		{
+			// Owner 11-28 (evaluate at the intended operating point): "a+b" applies both variants' settings, e.g. "s2+nsr" runs SOTA #2 at
+			// its intended point (the S2 set with witness A, where its classical block acts). The name keeps its "s2" prefix for the A feed.
+			const size_t plus = name.find('+');
+			if (plus != std::string::npos)
+				return VariantSettings(name.substr(0, plus), reelId, s) && VariantSettings(name.substr(plus + 1), reelId, s);
 			if (name == "base") return true;
 			if (name == "p3") { s.conventionDrivenProposals = true; return true; }
 			if (name == "floorlive") { s.empiricalFloorMode = C::EmpiricalFloorMode::Live; return true; }
