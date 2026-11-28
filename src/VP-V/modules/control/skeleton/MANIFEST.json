@@ -53,6 +53,7 @@
     "src/VP-V/tests/QueueKeyedMemoTests.cpp",
     "src/VP-V/tests/SkeletonRenderAheadLifetimeTests.cpp",
     "src/VP-V/tests/suite/QueueKeyedTimelineTests.cpp",
+    "src/VP-V/tests/suite/SchedulerNeverDropsTests.cpp",
     "src/VP-V/core/hub/CurrentFrame.h",
     "src/VP-V/modules/control/skeleton/SkeletonAccess.h",
     "src/VP-V/modules/control/skeleton/RendererHostHelpers.h",
