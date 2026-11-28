@@ -14,7 +14,9 @@
     <ClCompile Include="..\VP-V\modules\control\config\editor\Helpers.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\editor\Migrations.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\editor\VpvAppMainHelpers.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvFormHelpers.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\editor\VpvShortcutValidation.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvStandardShaderSettings.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\VpvSchemaValidation.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ObjectFileName>$(IntDir)VpvSchemaValidationStandalone.obj</ObjectFileName>
