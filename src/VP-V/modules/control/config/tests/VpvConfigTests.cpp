@@ -6697,7 +6697,7 @@ namespace
 				auto* linkWarn = control<QWidget>(window, Vpv::ObjectName("camera.camera_link_warning"));
 
 				require(analysisLane->currentIndex() == 0 && analysisLane->currentData().toString().isEmpty(),
-					"W23-CFG-H3: expert.analysis_lane must default to Off");
+					"W23-CFG-H3: expert.analysis_lane must start at unset default index 0");
 				require(cameraLink->currentIndex() == 0 && cameraLink->currentData().toString().isEmpty(),
 					"W23-CFG-H3: expert.camera_link must default to Off");
 				require(!cameraAheadFit->isChecked(),
@@ -6980,16 +6980,25 @@ namespace
 			ConfigEditorWindow window(path, 0, true);
 			QCoreApplication::processEvents();
 
-			// 2. Rule Q-1 live widget scan: zero live enabled TD v2 / Source-ID S1-S5 controls under vpv.section.
+			// 2. Rule Q-1 live widget scan: zero TD v2 / Source-ID S1-S5 widgets (enabled or disabled) under vpv.section,
+			//    checking every '.'-delimited segment of objectName().
+			auto hasUnmergedTdOrSidSegment = [&](const QString& objName) -> bool
+			{
+				for (const QString& seg : objName.split(QLatin1Char('.'), Qt::SkipEmptyParts))
+					if (isUnmergedTdOrSidKey(seg)) return true;
+				return false;
+			};
+			require(hasUnmergedTdOrSidSegment(QStringLiteral("vpv.repair.card.td_v2.title")) &&
+				hasUnmergedTdOrSidSegment(QStringLiteral("config.vprenderer.source_id_consensus.buttons")) &&
+				!hasUnmergedTdOrSidSegment(QStringLiteral("vpv.repair.cut_soft_reset")),
+				"W6-4a Q-1 negative control: multi-segment widget scanner must catch nested TD/SID tokens");
 			auto* vpvRoot = control<QWidget>(window, Vpv::ObjectName("section"));
 			for (QWidget* w : vpvRoot->findChildren<QWidget*>())
 			{
 				const QString name = w->objectName();
 				if (name.isEmpty()) continue;
-				const QString leaf = name.section(QLatin1Char('.'), -1);
-				if (isUnmergedTdOrSidKey(leaf))
-					require(!w->isEnabled(),
-						("W6-4a Q-1: live enabled TD/SID widget exposed in VP-V UI: " + S(name)).c_str());
+				require(!hasUnmergedTdOrSidSegment(name),
+					("W6-4a Q-1: dead TD/SID widget exposed in VP-V UI: " + S(name)).c_str());
 			}
 
 			// 3. analysis_lane default ON + unified OverloadArbiter + explicit 'off' override round-trip.

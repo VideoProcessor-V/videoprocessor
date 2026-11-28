@@ -180,7 +180,8 @@ namespace InterpolationPolicyTest
 				std::make_pair(24.0, 25.0), std::make_pair(60000.0 / 1001.0, 60.0), std::make_pair(60.0, 60.0) })
 			{
 				const auto d = Decide(VideoInput(nearOne.first, nearOne.second, Mode::Always));
-				Assert::IsTrue(d.reason != Reason::Interpolate, Describe("Q-9 near-1:1", nearOne.first, nearOne.second, d.reason).c_str());
+				const Reason expectedReason = d.filmLike ? Reason::FilmIntegerRatio : Reason::IntegerRatio;
+				Assert::IsTrue(d.reason == expectedReason, Describe("Q-9 near-1:1", nearOne.first, nearOne.second, d.reason).c_str());
 			}
 
 			// Negative control 4: whole decimation (whole <= -2) holds IntegerRatio in Mode::Always.
