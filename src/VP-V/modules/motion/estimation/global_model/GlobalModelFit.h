@@ -5,8 +5,6 @@
 // Pure C++14, deterministic, no threads, no unordered containers, no std distributions.
 #pragma once
 
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -45,7 +43,7 @@ namespace CameraModel
 		uint64_t seq = 0, pairFrom = 0, pairTo = 0;
 		double pairSeconds = 0;                     // <= 0 -> NoInput
 		uint64_t resyncGeneration = 0, rebaseGeneration = 0;
-		double precisionPx = 0;                     // <= 0 -> 0.25 * blockSize / 16
+		double precisionPx = 0;                     // <= 0 -> NominalPrecisionPx (CameraPrecision.h, U28)
 		// Camfix R2 (doc 103 s4 R2): one vector quantum of an NVOF field in source px (0.25 engine px x enginePxToSource); 0 = not an
 		// NVOF field (unchanged). With it the pair's precision is max(the above, quantumPx / sqrt(12) (the rounding error's sigma, R2F),
 		// 1.4826 x MAD of the winner's inlier residuals - kept only when the winner refined under it stays within its fit precision, R2F),
@@ -65,15 +63,6 @@ namespace CameraModel
 		PhotometricInput* photometric = nullptr;
 	};
 
-	// The pair's vector precision (source px): THE one computation (shared unit U28 camera_pair_precision, camera fix round 3; the
-	// fitter, the GPU label constants, the dynamic-texture and static-camera detectors all call it). precisionPx when given, else a
-	// quarter pixel per 16-px block; an NVOF field (quantumPx > 0) never assumes less than its rounding error's sigma q / sqrt(12)
-	// (Camfix R2F: an error uniform over one quantum; QuantumSigma, CameraMotion.h). The fitter may raise it further (Fitter::Run, R2).
-	inline double PairPrecision(const PairInput& in)
-	{
-		const double base = NominalPrecisionPx(in.precisionPx, in.blockSize);   // CameraMotion.h (U28)
-		return in.quantumPx > 0 ? (std::max)(base, QuantumSigma(in.quantumPx)) : base;
-	}
 
 	struct Config
 	{

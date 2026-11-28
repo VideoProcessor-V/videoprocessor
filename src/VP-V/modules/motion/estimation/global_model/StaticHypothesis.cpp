@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "GlobalModelFit.h"
+#include "CameraPrecision.h"
 
 namespace CameraModel
 {

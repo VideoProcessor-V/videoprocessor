@@ -20,6 +20,7 @@ texture), and to narrow the matcher's search.
 | File | Role |
 |---|---|
 | `CameraMotion.h` | record + conventions (header-only) |
+| `CameraPrecision.h` | THE pair vector precision (shared unit U28): `NominalPrecisionPx`, `QuantumSigma`, `PairPrecision`; camera TUs only (never via a header a Bill TU compiles) |
 | `GlobalModelGeometry.h/.cpp` | minimal solvers, weighted LS, invert/compose, decomposition, interpolation, degeneracy tests |
 | `GlobalModelFit.h/.cpp` | `PairInput`, `Config`, `Fitter` (plan section 1 steps 1-11) |
 | `GlobalModelTemporal.h/.cpp` | `TemporalFilter` (prediction + consistency only), `FixedLagSmoother` |

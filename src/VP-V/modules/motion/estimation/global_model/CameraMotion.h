@@ -29,12 +29,6 @@ namespace CameraModel
 	inline bool IsFiniteBits(float v) { uint32_t u; std::memcpy(&u, &v, sizeof(u)); return (u & 0x7F800000u) != 0x7F800000u; }
 	inline bool IsFiniteBits(double v) { uint64_t u; std::memcpy(&u, &v, sizeof(u)); return (u & 0x7FF0000000000000ull) != 0x7FF0000000000000ull; }
 
-	// The camera's vector precision convention (source px): THE one computation (shared unit U28 camera_pair_precision, camera fix
-	// round 3). precisionPx when given, else a quarter pixel per 16-px block. An NVOF field rounds each vector to a quantum q; its
-	// error is uniform over one quantum, sigma q / sqrt(12) (Camfix R2F). PairPrecision (GlobalModelFit.h) combines the two.
-	inline double NominalPrecisionPx(double precisionPx, double blockSize) { return precisionPx > 0 ? precisionPx : 0.25 * blockSize / 16.0; }
-	inline double QuantumSigma(double quantumPx) { return quantumPx / std::sqrt(12.0); }
-
 	// CameraMotion::verdictFlags bits (why an Ambiguous verdict was given beyond the competing-motion signal).
 	constexpr uint8_t kVerdictDynamicTexture = 1;
 	constexpr uint8_t kVerdictStaticCamera = 2;   // Ambiguous because the static (identity) model explains the background as well as the fit (Config::staticCamera)

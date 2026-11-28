@@ -4,6 +4,7 @@
 // Global camera model: the GPU label pass (see CameraModelGpu.h). The GLSL follows the branch order of
 // GlobalModelFit.cpp Labels() exactly, in float arithmetic; LabelBlockMirror is its CPU twin.
 #include "CameraModelGpu.h"
+#include "CameraPrecision.h"
 
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/core/GpuAttributionPl.h>
