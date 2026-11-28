@@ -2262,10 +2262,13 @@ namespace
 		// 2. Choice defaults match VpvRenderer::Fields{} and pass VpvSchemaKeys validation (S5-M4: covers all default-OFF VP-V switches too).
 		const VpvRenderer::Fields fields{};
 		const Vpv::Skeleton::Settings skelDefaults{};
+		Vpv::Skeleton::Settings origSkel{};
+		origSkel.originalPathway = true;
 		const Vpv::Camera::CameraSettings camDefaults{};
-		require(skelDefaults.lane.mode == VpSkeleton::LaneSettings::Mode::Off &&
+		require(skelDefaults.lane.mode == VpSkeleton::LaneSettings::Mode::On && skelDefaults.LaneWanted() &&
+			!origSkel.LaneWanted() &&
 			skelDefaults.camera == Vpv::Skeleton::CameraLinkMode::Off && !skelDefaults.CameraWanted(),
-			"Vpv::Skeleton::Settings defaults must keep analysis_lane and camera_link OFF");
+			"Vpv::Skeleton::Settings defaults must enable analysis_lane ON (off on Original pathway) while keeping camera_link OFF");
 		require(!camDefaults.model && !camDefaults.aheadFit && !camDefaults.AnySet(),
 			"Vpv::Camera::CameraSettings defaults must keep camera_model and camera_ahead_fit OFF");
 		const std::vector<std::pair<const char*, std::string>> expected = {
