@@ -24,6 +24,8 @@
     "src/VP-V/modules/control/config/VpvRendererExtension.h",
     "src/VP-V/modules/control/config/VpvRendererSettings.h",
     "src/VP-V/modules/control/config/VpvRendererSettings.cpp",
+    "src/VP-V/modules/control/config/VpvTdV2Settings.h",
+    "src/VP-V/modules/control/config/tests/VpvTdV2SettingsTests.cpp",
     "src/VP-V/modules/control/config/VpvSettingsModule.h",
     "src/VP-V/modules/control/config/VpvSettingsModule.cpp",
     "src/VP-V/modules/control/config/VpvSettingsDump.h",

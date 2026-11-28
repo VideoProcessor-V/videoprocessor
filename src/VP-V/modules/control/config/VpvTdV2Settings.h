@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// SCAFFOLD (TD-SET-1-SCAFFOLD, inert declarations). TD-SET-1 (TD lead / coordinator 2026-11-28, fix-not-defer): the ONE production mapping of the Temporal Detail v2 profile
+// TD-SET-1 (TD lead / coordinator 2026-11-28, fix-not-defer): the ONE production mapping of the Temporal Detail v2 profile
 // keys, VpvRenderer::Fields td_* -> TdV2::TdV2RuntimeSettings -> TdV2::BuildTdV2Config.
 // Every td_* value is validated by the module's own parser, TdV2::ParseTdV2Settings (TdV2Settings.h). The renderer's
 // display-rule reader (VpvRendererSettings.cpp) stores a value only through Assign(), so the same keys are no longer parsed
@@ -81,22 +81,30 @@ namespace VpvTdV2Settings
 	// then untouched (the caller keeps the base setting and logs `problem`).
 	inline bool Assign(VpvRenderer::Fields& f, const FieldRef& r, const std::string& raw, std::string& problem)
 	{
-		// SCAFFOLD (TD-SET-1-SCAFFOLD): inert; the mapping lands in TD-SET-1 (prod).
-		(void)f;
-		(void)r;
-		(void)raw;
-		problem = "td_* mapping not built yet (scaffold)";
-		return false;
+		TdV2::TdV2RuntimeSettings scratch;
+		if (!TdV2::ParseTdV2Settings(r.key, raw, scratch, problem))
+			return false;
+		if (r.text != nullptr)
+			f.*(r.text) = TdV2::Detail::NormalizeSettingToken(raw);
+		else
+			f.*(r.number) = scratch.limitKappa;
+		return true;
 	}
 
 	// The engine-facing settings of a renderer profile: every key through the module parser, starting from the module's
 	// defaults (a field holding a value the parser rejects keeps that key's default, and `problems` names it).
 	inline TdV2::TdV2RuntimeSettings ToTdV2RuntimeSettings(const VpvRenderer::Fields& f, std::string* problems = nullptr)
 	{
-		// SCAFFOLD (TD-SET-1-SCAFFOLD): inert, the module defaults whatever the fields say.
-		(void)f;
-		(void)problems;
-		return TdV2::TdV2RuntimeSettings{};
+		TdV2::TdV2RuntimeSettings s;
+		size_t n = 0;
+		const FieldRef* refs = Fields(n);
+		for (size_t i = 0; i < n; ++i)
+		{
+			std::string problem;
+			if (!TdV2::ParseTdV2Settings(refs[i].key, ValueOf(f, refs[i]), s, problem) && problems != nullptr)
+				*problems += (problems->empty() ? "" : "; ") + problem;
+		}
+		return s;
 	}
 
 	// The engine Config of a renderer profile (the Original pathway forces TD off: Original == Bill).
