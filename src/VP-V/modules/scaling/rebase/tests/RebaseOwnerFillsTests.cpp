@@ -11,6 +11,9 @@
 #include <VP-V/core/Products.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/hub/CurrentFrame.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/segments/EntranceSegment.h>
@@ -76,7 +79,7 @@ namespace VideoProcessorTest
 			const RebaseOwnerCleanupGuard guard(&host);
 
 			const Registry reg = FirstProducts();
-			Assert::AreEqual(uint64_t(sizeof(VpRebase::OwnerFills::DecisionRecord)),
+			Assert::AreEqual(uint32_t(sizeof(VpRebase::OwnerFills::DecisionRecord)),
 				reg.Get(kP0RebaseDecision).size.fixedBytes,
 				L"P0 POD record size matches Products.h fixedBytes (256 B)");
 
@@ -178,6 +181,10 @@ namespace VideoProcessorTest
 			Assert::IsTrue(memo.RegisterOwnerFill(kP6EntranceAhead, AcquireForm::Gpu,
 				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP6OwnerFill()) == SkeletonMemo::Registration::Registered);
 
+			// B-04: when EntranceOnce is inactive, ahead demand stays 0 (NoConsumer) so non-interpolating playback is unaffected.
+			Assert::IsFalse(memo.HasAheadDemands(), L"inactive EntranceOnce must keep HasAheadDemands == false");
+			Assert::IsTrue(memo.ActiveAheadDemands().empty(), L"inactive EntranceOnce must report 0 active ahead demands");
+
 			// Negative control 1 (OriginalPathway / no runner): declines visibly.
 			const AcquireResult rNoRunner = memo.Acquire(kP6EntranceAhead, 20, AcquireForm::Gpu);
 			Assert::IsTrue(rNoRunner.cause == AcquireCause::OwnerDeclined
@@ -186,10 +193,12 @@ namespace VideoProcessorTest
 
 			int runnerCalls = 0;
 			EntranceSegment::OwnedEntrance fakeOwned{};
+			std::shared_ptr<std::atomic<uint64_t>> liveRingGen = std::make_shared<std::atomic<uint64_t>>(7u);
 			VpRebase::OwnerFills::SetEntranceRunner(&host,
 				[&](const VpRebase::OwnerFills::EntranceAheadRunRequest& req, VpRebase::OwnerFills::EntranceAheadRunResult& res) -> bool
 				{
 					++runnerCalls;
+					Assert::IsTrue(req.host == &host);
 					Assert::IsTrue(req.lumaTex == &lumaTex && req.chromaTex == &chromaTex);
 					Assert::AreEqual(0.5, req.decision.axis[VpRebase::kH].factor, 1e-9);
 					res.outLumaTex = &outLumaTex;
@@ -198,6 +207,8 @@ namespace VideoProcessorTest
 					res.width = 960;
 					res.height = 540;
 					res.identity = false;
+					res.ringGen = liveRingGen->load(std::memory_order_acquire);
+					res.liveRingGen = liveRingGen;
 					return true;
 				});
 
@@ -215,6 +226,30 @@ namespace VideoProcessorTest
 				&& HasText(memo.LastCause(kP6EntranceAhead), "p6: B chroma plane not offered"),
 				L"negative control: luma-only P13 declines visibly without calling runner");
 			Assert::AreEqual(0, runnerCalls);
+
+			// B-04: activating EntranceOnce raises aheadDepth == 1 so DeriveWindow + OnSeal(21) admits N+1 (seq 22) cleanly!
+			VpRebase::OwnerFills::SetEntranceAheadActive(&host, true);
+			Assert::IsTrue(memo.HasAheadDemands(), L"active EntranceOnce must advertise ahead demand");
+			std::vector<VpSkeleton::AheadDemand> windowDemands;
+			for (const SkeletonMemo::AheadDemand& d : memo.ActiveAheadDemands())
+			{
+				VpSkeleton::AheadDemand ad;
+				ad.need = d.depth;
+				ad.consumer = d.by ? d.by : "entrance";
+				windowDemands.push_back(ad);
+			}
+			Assert::IsFalse(windowDemands.empty());
+			QueueWindowTerms terms{};
+			terms.laneLead = 1;
+			terms.wired = QueueWindowTerms::kLaneLead | QueueWindowTerms::kHistory;
+			SetAheadConsumers(terms, windowDemands);
+			const QueueWindow winSteady = DeriveWindow(terms, 21, memo.Epoch());
+			Assert::IsTrue(winSteady.ahead >= 1 && winSteady.aheadCompute >= 1,
+				L"B-04: DeriveWindow must admit aheadCompute >= 1 when EntranceOnce is active");
+			memo.SetWindow(winSteady);
+			memo.OnSeal(21);
+			Assert::IsTrue(memo.WouldAdmitAhead(kP6EntranceAhead, 22) && memo.WouldAdmitAhead(kP0RebaseDecision, 22),
+				L"B-04: sealed window with laneLead=1 must admit seq N+1 (22)");
 
 			// Positive case: OfferBPlanes bridges luma + chroma (0 B extra VRAM) + PublishDecision -> computes ONCE!
 			pl_frame rawB{};
@@ -236,18 +271,28 @@ namespace VideoProcessorTest
 			VpRebase::OwnerFills::PublishDecision(&host, d21);
 
 			const AcquireResult rFirst = memo.Acquire(kP6EntranceAhead, 22, AcquireForm::Gpu);
-			Assert::IsTrue(rFirst.status == AcquireStatus::FilledAtRead, L"first P6 Acquire fills once");
+			Assert::IsTrue(rFirst.status == AcquireStatus::FilledAtRead, L"first P6 Acquire fills once under sealed window");
 			Assert::AreEqual(1, runnerCalls);
 			Assert::AreEqual(uint64_t(0), rFirst.gpu.bytes, L"P-10: P6 view charges 0 extra VRAM bytes");
 			Assert::AreEqual(uint64_t(0), memo.GpuBytes(), L"P-10: memo holds 0 extra VRAM bytes");
 			Assert::IsTrue(rFirst.gpu.resource == &outLumaTex && rFirst.gpu.view == &outChromaTex);
 			Assert::IsTrue(VpRebase::OwnerFills::OwnedEntranceOf(rFirst) == &fakeOwned);
+			// H-02: stateless P6 fill must NEVER prematurely Acquire kP3AnalysisField or latch a false fallback!
+			Assert::AreEqual(std::string(""), memo.LastCause(kP3AnalysisField),
+				L"H-02: P6 must not latch p3_analysis_field OwnerDeclined when stateful P3 is not requested");
+			Assert::IsTrue(memo.Decisions().empty(),
+				L"B-04/H-02: clean sealed-window P6 Acquire must leave zero fallback decisions");
 
 			// Second Acquire for same frame reuses memoized result with ZERO duplicate compute!
 			const AcquireResult rSecond = memo.Acquire(kP6EntranceAhead, 22, AcquireForm::Gpu);
 			Assert::IsTrue(rSecond.status == AcquireStatus::Reused, L"second P6 Acquire reuses memo");
 			Assert::AreEqual(1, runnerCalls, L"zero duplicate compute on second Acquire");
 			Assert::IsTrue(VpRebase::OwnerFills::OwnedEntranceOf(rSecond) == &fakeOwned);
+
+			// M-02: mid-frame ring invalidation bumps liveRingGen so OwnedEntranceOf refuses stale pointer safely.
+			liveRingGen->fetch_add(1u, std::memory_order_acq_rel);
+			Assert::IsNull(VpRebase::OwnerFills::OwnedEntranceOf(rSecond),
+				L"M-02: OwnedEntranceOf must return null after mid-frame ring invalidation");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(P6EntranceAheadWarpRebaseReusesEntranceRingAndIsInertOnOriginal)
@@ -337,49 +382,272 @@ namespace VideoProcessorTest
 			Assert::IsTrue(memo.RegisterOwnerFill(kP6EntranceAhead, AcquireForm::Gpu,
 				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP6OwnerFill()) == SkeletonMemo::Registration::Registered);
 
+			// H-01 / B-04: bind production EntranceSegment runner eagerly (zero test lambda!) and seal window at seq 31.
+			seg.BindHost(&hostTag);
+			Assert::IsTrue(memo.HasAheadDemands(), L"BindHost with Once()==true activates P0/P6 ahead demand");
+			std::vector<VpSkeleton::AheadDemand> demands;
+			for (const SkeletonMemo::AheadDemand& d : memo.ActiveAheadDemands())
+			{
+				VpSkeleton::AheadDemand ad;
+				ad.need = d.depth;
+				ad.consumer = d.by ? d.by : "entrance";
+				demands.push_back(ad);
+			}
+			QueueWindowTerms terms{};
+			terms.laneLead = 1;
+			terms.wired = QueueWindowTerms::kLaneLead | QueueWindowTerms::kHistory;
+			SetAheadConsumers(terms, demands);
+			memo.SetWindow(DeriveWindow(terms, 31, memo.Epoch()));
+			memo.OnSeal(31);
+
+			// M-01: publish authoritative steady-state P0 decision + offer B's luma & chroma planes.
 			EntranceSegment::OfferBPlanes(&hostTag, 32, 1, rawB);
-			VpRebase::Decision d31{};
-			d31.seq = 31;
-			d31.axis[VpRebase::kH].factor = d31.axis[VpRebase::kH].from = factorX;
-			d31.axis[VpRebase::kV].factor = d31.axis[VpRebase::kV].from = factor;
-			VpRebase::OwnerFills::PublishDecision(&hostTag, d31);
+			EntranceSegment::PublishSteadyP0Decision(&hostTag, 31, factorX, factor, -1);
 
-			VpRebase::OwnerFills::SetEntranceRunner(&hostTag,
-				[&](const VpRebase::OwnerFills::EntranceAheadRunRequest& req, VpRebase::OwnerFills::EntranceAheadRunResult& res) -> bool
-				{
-					const EntranceSegment::OwnedEntrance* owned = seg.ProcessedB(rawB, req.seq, 31);
-					if (!owned)
-						return false;
-					const pl_frame drawn = EntranceSegment::OwnedFrame(*owned, rawB);
-					res.ownedEntrance = owned;
-					res.outLumaTex = const_cast<void*>(static_cast<const void*>(drawn.planes[0].texture));
-					res.outChromaTex = const_cast<void*>(static_cast<const void*>(drawn.planes[1].texture));
-					res.width = uint32_t(drawn.planes[0].texture->params.w);
-					res.height = uint32_t(drawn.planes[0].texture->params.h);
-					res.identity = owned->identity;
-					return true;
-				});
-
+			// Standalone Acquire(kP6EntranceAhead, 32) uses production EntranceSegment runner and reconstructs full pl_frame.
 			const AcquireResult r1 = memo.Acquire(kP6EntranceAhead, 32, AcquireForm::Gpu);
-			Assert::IsTrue(r1.status == AcquireStatus::FilledAtRead, L"WARP P6 fill runs real EntranceSegment rebase");
+			Assert::IsTrue(r1.status == AcquireStatus::FilledAtRead, L"WARP P6 fill runs real EntranceSegment rebase under sealed window");
 			Assert::AreEqual(1, segHost.stageRuns, L"real EntranceSegment stage chain ran exactly once");
 			Assert::AreEqual(uint32_t(W / 2), r1.gpu.width, L"rebased P6 luma width == W/2");
 			Assert::AreEqual(uint32_t(H / 2), r1.gpu.height, L"rebased P6 luma height == H/2");
 			Assert::AreEqual(uint64_t(0), r1.gpu.bytes, L"0 extra VRAM beyond entranceRing");
 			Assert::AreEqual(uint64_t(0), memo.GpuBytes());
+			Assert::IsTrue(memo.Decisions().empty(), L"B-04/H-02: zero false fallback decisions on WARP P6 Acquire");
 
-			// Second Acquire reuses memo & entranceRing with 0 extra GPU passes.
+			// Second Acquire reuses memo with 0 extra GPU passes.
 			const AcquireResult r2 = memo.Acquire(kP6EntranceAhead, 32, AcquireForm::Gpu);
 			Assert::IsTrue(r2.status == AcquireStatus::Reused);
 			Assert::AreEqual(1, segHost.stageRuns, L"0 duplicate GPU compute on repeat Acquire");
 			Assert::IsTrue(r2.gpu.resource == r1.gpu.resource && r2.gpu.view == r1.gpu.view);
 
-			// OriginalPathway negative control: switching to Original makes EntranceSegment::Once() false and clears P0.
-			slots.SetOriginalPathway(true);
+			// H-01 exact RingKey parity: ProcessedB(rawB, 32, 31) hits the EXACT entranceRing entry produced by standalone Acquire!
+			const EntranceSegment::OwnedEntrance* pbHit = seg.ProcessedB(rawB, 32, 31);
+			Assert::IsNotNull(pbHit);
+			Assert::IsTrue(pbHit == VpRebase::OwnerFills::OwnedEntranceOf(r1),
+				L"H-01: ProcessedB must hit exact entranceRing entry populated by standalone Acquire(kP6EntranceAhead)");
+			Assert::AreEqual(1, segHost.stageRuns, L"H-01: 0 duplicate GPU passes between standalone Acquire and ProcessedB");
+
+			// M-02: mid-frame Segment::Invalidate() invalidates P6ViewHold so OwnedEntranceOf returns null, and ProcessedB recomputes safely.
+			seg.Invalidate();
+			Assert::IsNull(VpRebase::OwnerFills::OwnedEntranceOf(r1),
+				L"M-02: Segment::Invalidate() must invalidate cached P6ViewHold pointer");
+			const EntranceSegment::OwnedEntrance* pbAfterInv = seg.ProcessedB(rawB, 32, 31);
+			Assert::IsNotNull(pbAfterInv);
+			Assert::AreEqual(2, segHost.stageRuns, L"M-02: ProcessedB recomputes cleanly after mid-frame Invalidate()");
+
+			// B-04 warm-up admission probe: when laneLead == 0 (startup warm-up), WouldAdmitAhead returns false without poisoning Decisions().
+			QueueWindowTerms warmupTerms{};
+			warmupTerms.laneLead = 0;
+			warmupTerms.wired = QueueWindowTerms::kLaneLead | QueueWindowTerms::kHistory;
+			SetAheadConsumers(warmupTerms, demands);
+			memo.SetWindow(DeriveWindow(warmupTerms, 32, memo.Epoch()));
+			memo.OnSeal(32);
+			Assert::IsFalse(memo.WouldAdmitAhead(kP6EntranceAhead, 33),
+				L"B-04: WouldAdmitAhead must report false during laneLead==0 startup warm-up");
+			Assert::IsTrue(memo.Decisions().empty(),
+				L"B-04: WouldAdmitAhead must not mutate lastCause_ or Decisions()");
+
+			// OriginalPathway negative control: switching to Original makes EntranceSegment::Once() false, clears ahead demand and P0.
+			slots.ApplyOriginalPathway();
+			seg.BindHost(&hostTag);
 			Assert::IsFalse(seg.Once(), L"OriginalPathway disables EntranceOnce");
+			Assert::IsFalse(memo.HasAheadDemands(), L"OriginalPathway clears P0/P6 ahead demand back to NoConsumer");
 			EntranceSegment::ClearP0Decision(&hostTag);
-			const AcquireResult rOrig = memo.Acquire(kP0RebaseDecision, 33, AcquireForm::Cpu);
+			const AcquireResult rOrig = memo.Acquire(kP0RebaseDecision, 32, AcquireForm::Cpu);
 			Assert::IsTrue(rOrig.cause == AcquireCause::OwnerDeclined, L"OriginalPathway leaves P0 inert");
+
+			seg.ReleaseDevice(gpu);
+			sourceRebase.Release(gpu);
+			pl_tex_destroy(gpu, &rawLuma);
+			pl_tex_destroy(gpu, &rawChroma);
+			pl_dispatch_destroy(&dispatch);
+		}
+
+		// B-04 / H-01 / H-02 / M-02 live-path test: exercises EntranceSegment::ProcessedB's production
+		// `if (memo != nullptr)` branch via RecordCurrentFrame + IExternalDemand + SetWindow + OnSeal(N).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ProcessedBLiveMemoPathAdmitsSteadyAheadAndBypassesWarmupWithoutFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ProcessedBLiveMemoPathAdmitsSteadyAheadAndBypassesWarmupWithoutFallback)
+		{
+			struct LiveMemoDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* targetHost = nullptr;
+				std::shared_ptr<SkeletonMemo> memo;
+				const char* Name() const override { return "test.p6_live_memo"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&, const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (h == targetHost && memo)
+					{
+						fm.memo = memo;
+						fm.seq = seq;
+					}
+					return fm;
+				}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP libplacebo test device required");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const int W = 128, H = 128;
+			std::vector<uint16_t> lumaData(size_t(W) * H, static_cast<uint16_t>(400u << 6));
+			std::vector<uint16_t> chromaData(size_t(W / 2) * (H / 2) * 2u, static_cast<uint16_t>(512u << 6));
+			pl_tex_params lp{};
+			lp.w = W; lp.h = H; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = lumaData.data();
+			pl_tex_params cp{};
+			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
+			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			Assert::IsTrue(rawLuma != nullptr && rawChroma != nullptr);
+
+			pl_frame rawB{};
+			rawB.num_planes = 2;
+			rawB.planes[0].texture = rawLuma; rawB.planes[0].components = 1; rawB.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			rawB.planes[1].texture = rawChroma; rawB.planes[1].components = 2;
+			rawB.planes[1].component_mapping[0] = PL_CHANNEL_CB; rawB.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			rawB.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			rawB.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			rawB.repr.bits.color_depth = 10;
+			rawB.repr.bits.sample_depth = 16;
+			rawB.color = pl_color_space_bt709;
+			rawB.crop = { 0.0f, 0.0f, float(W), float(H) };
+			pl_frame_set_chroma_location(&rawB, PL_CHROMA_CENTER);
+
+			int hostTag = 0;
+			const RebaseOwnerCleanupGuard guard(&hostTag);
+			std::shared_ptr<SkeletonMemo> memo = std::make_shared<SkeletonMemo>();
+			memo->SetHost(&hostTag);
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->SetGpuDispatcherPresent(false);
+			memo->SetGpuBudget(false, 0);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill()) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP0RebaseDecision, AcquireForm::Cpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP0OwnerFill()) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP6EntranceAhead, AcquireForm::Gpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP6OwnerFill()) == SkeletonMemo::Registration::Registered);
+
+			LiveMemoDemand* hubMod = new LiveMemoDemand();
+			hubMod->targetHost = &hostTag;
+			hubMod->memo = memo;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(hubMod));
+			struct LiveScopeGuard
+			{
+				const void* host;
+				explicit LiveScopeGuard(const void* h) : host(h) {}
+				~LiveScopeGuard()
+				{
+					Vpv::Hub::ForgetCurrentFrame(host);
+					Vpv::Hub::ResetThisThreadFrameForTesting();
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			} scopeGuard(&hostTag);
+
+			WarpEntranceHost segHost(gpu, dispatch);
+			SourceRebase::Module sourceRebase;
+			PipelineSlots::Registry slots;
+			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
+			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
+			bool entranceOnce = true;
+			double factor = 0.5, factorX = 0.5, fromFactor = 1.0, fromFactorX = 1.0, debandThreshold = 0.0;
+			VpDebander::Params debandParams{};
+			DetailPulse::Params pulseParams{};
+			TextureRestore::Params restoreParams{};
+			bool pulseRuns = false, restoreRuns = false;
+			std::string pulseInactive, restoreInactive;
+			uint64_t pulseAhead = 0;
+			EntranceSegment::Bindings bind{};
+			bind.sourceRebase = &sourceRebase;
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnce;
+			bind.rebaseFactor = &factor;
+			bind.rebaseFactorX = &factorX;
+			bind.rebaseFromFactor = &fromFactor;
+			bind.rebaseFromFactorX = &fromFactorX;
+			bind.debandThreshold = &debandThreshold;
+			bind.vpDebandParams = &debandParams;
+			bind.detailPulseParams = &pulseParams;
+			bind.textureRestoreParams = &restoreParams;
+			bind.detailPulseRuns = &pulseRuns;
+			bind.textureRestoreRuns = &restoreRuns;
+			bind.detailPulseInactive = &pulseInactive;
+			bind.textureRestoreInactive = &restoreInactive;
+			bind.detailPulseAheadSequence = &pulseAhead;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			seg.BindHost(&hostTag);
+			EntranceSegment::PublishSteadyP0Decision(&hostTag, 40, factorX, factor, -1);
+
+			// 1. Steady-state sealed window at seq 40 with laneLead=1: ProcessedB(41, 40) routes through Acquire(kP6EntranceAhead).
+			std::vector<VpSkeleton::AheadDemand> demands;
+			for (const SkeletonMemo::AheadDemand& d : memo->ActiveAheadDemands())
+			{
+				VpSkeleton::AheadDemand ad;
+				ad.need = d.depth;
+				ad.consumer = d.by ? d.by : "entrance";
+				demands.push_back(ad);
+			}
+			QueueWindowTerms steady{};
+			steady.laneLead = 1;
+			steady.wired = QueueWindowTerms::kLaneLead | QueueWindowTerms::kHistory;
+			SetAheadConsumers(steady, demands);
+			memo->SetWindow(DeriveWindow(steady, 40, memo->Epoch()));
+			memo->OnSeal(40);
+
+			RendererExtension::FrameContext fc{};
+			fc.host = &hostTag;
+			fc.phase = RendererExtension::FramePhase::Entrance;
+			fc.seq = 40;
+			fc.nextSeq = 41;
+			Vpv::Hub::RecordCurrentFrame(fc);
+
+			const EntranceSegment::OwnedEntrance* pbSteady = seg.ProcessedB(rawB, 41, 40);
+			Assert::IsNotNull(pbSteady);
+			Assert::AreEqual(uint64_t(1), memo->CountersOf(kP6EntranceAhead).filledAtRead,
+				L"B-04: live ProcessedB must fill kP6EntranceAhead through SkeletonMemo under sealed window");
+			Assert::AreEqual(1, segHost.stageRuns);
+			Assert::AreEqual(0ull, seg.P6WarmupBypasses());
+			Assert::IsTrue(memo->Decisions().empty(),
+				L"B-04/H-02: live ProcessedB must leave zero fallback decisions in SkeletonMemo");
+
+			// 2. M-02: mid-frame Invalidate() clears entranceRing + bumps entranceRingGen; second ProcessedB(41, 40)
+			// must NOT return the stale memoized OwnedEntrance* — it safely recomputes instead.
+			seg.Invalidate();
+			const EntranceSegment::OwnedEntrance* pbAfterInv = seg.ProcessedB(rawB, 41, 40);
+			Assert::IsNotNull(pbAfterInv);
+			Assert::AreEqual(2, segHost.stageRuns, L"M-02: invalidated P6 view must trigger safe recompute");
+
+			// 3. B-04 startup warm-up (laneLead == 0): ProcessedB(42, 41) detects !WouldAdmitAhead, records a visible
+			// P6WarmupBypasses counter, computes cleanly, and NEVER poisons memo->Decisions() with NotQueued/NotPlannedAhead!
+			QueueWindowTerms warmup{};
+			warmup.laneLead = 0;
+			warmup.wired = QueueWindowTerms::kLaneLead | QueueWindowTerms::kHistory;
+			SetAheadConsumers(warmup, demands);
+			memo->SetWindow(DeriveWindow(warmup, 41, memo->Epoch()));
+			memo->OnSeal(41);
+			fc.seq = 41;
+			fc.nextSeq = 42;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			EntranceSegment::PublishSteadyP0Decision(&hostTag, 41, factorX, factor, -1);
+
+			const EntranceSegment::OwnedEntrance* pbWarmup = seg.ProcessedB(rawB, 42, 41);
+			Assert::IsNotNull(pbWarmup);
+			Assert::AreEqual(1ull, seg.P6WarmupBypasses(),
+				L"B-04: startup warm-up bypass must be counted visibly (never silent)");
+			Assert::IsTrue(memo->Decisions().empty(),
+				L"B-04: startup warm-up must NEVER poison SkeletonMemo Decisions() with NotQueued/NotPlannedAhead");
 
 			seg.ReleaseDevice(gpu);
 			sourceRebase.Release(gpu);
