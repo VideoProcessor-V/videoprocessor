@@ -134,66 +134,11 @@ namespace RenderAhead
 	};
 	// capacity (P6-rest audit S1): the queue's capacity, 0 = not known (no cap); only RaiseQueue reads it, exactly as
 	// VpQueueRules::CombineQueueTarget(..., raiseAboveDesired, capacity) caps the raised target.
-	inline BudgetDecision FitDelayBudget(double sourcePeriod, double displayPeriod, size_t queueFrames, bool creditOn,
+	BudgetDecision FitDelayBudget(double sourcePeriod, double displayPeriod, size_t queueFrames, bool creditOn,
 		size_t floorFrames, FloorPolicy policy, size_t capacity = 0);
 	inline BudgetDecision FitDelayBudget(double sourcePeriod, double displayPeriod, size_t queueFrames, bool creditOn)
 	{
 		return FitDelayBudget(sourcePeriod, displayPeriod, queueFrames, creditOn, 0, FloorPolicy::CreditWins);
-	}
-	inline BudgetDecision FitDelayBudget(double sourcePeriod, double displayPeriod, size_t queueFrames, bool creditOn,
-		size_t floorFrames, FloorPolicy policy, size_t capacity)
-	{
-		BudgetDecision d;
-		d.floorFrames = floorFrames;
-		d.queueFrames = queueFrames;
-		const double lead = PlannedLead(sourcePeriod, displayPeriod);
-		d.leadMs = lead * 1000.0;
-		d.budgetMs = sourcePeriod > 0.0 ? static_cast<double>(queueFrames) * sourcePeriod * 1000.0 : 0.0;
-		d.totalMs = d.budgetMs;
-		d.realTotalMs = d.totalMs;
-		if (!(lead > 0.0) || !(sourcePeriod > 0.0) || !std::isfinite(lead / sourcePeriod))
-			return d;
-		constexpr double kSlackMs = 0.5;   // timestamp rounding
-		const size_t wanted = static_cast<size_t>(std::ceil(lead / sourcePeriod - 1e-9));
-		if (creditOn && queueFrames >= wanted + kBudgetMinQueued)
-		{
-			// The floor the queue keeps (CombineQueueTarget: never above the target, except RaiseQueue, which is never above
-			// the capacity when it is known and never below today's capped floor; audit S1).
-			const size_t cappedFloor = (std::min)(floorFrames, queueFrames);
-			const size_t raisedFloor = capacity > 0 ? (std::min)(floorFrames, capacity) : floorFrames;
-			const size_t floorKept = policy == FloorPolicy::RaiseQueue ? (std::max)(cappedFloor, raisedFloor) : cappedFloor;
-			if (floorKept > queueFrames)
-				d.raisedQueueFrames = floorKept;
-			size_t credit = wanted;
-			if (floorKept > queueFrames - wanted)
-			{
-				d.floorCompetes = true;
-				if (policy == FloorPolicy::FloorWins)
-					credit = queueFrames - (std::max)(floorKept, kBudgetMinQueued);   // what the floor leaves
-			}
-			if (credit < wanted)
-			{
-				// FloorWins: the frames left do not cover the lead.
-				d.creditFrames = 0;
-				d.totalMs = d.budgetMs + d.leadMs;
-				d.realTotalMs = d.totalMs;
-				d.fits = false;
-				d.reason = "the analysis floor keeps the frames the lead needs";
-				return d;
-			}
-			d.creditFrames = credit;
-			d.totalMs = (static_cast<double>(queueFrames - credit) * sourcePeriod + lead) * 1000.0;
-			d.realTotalMs = (static_cast<double>((std::max)(queueFrames - credit, floorKept)) * sourcePeriod + lead) * 1000.0;
-			d.fits = d.totalMs <= d.budgetMs + kSlackMs;
-			d.reason = d.fits ? "the queue gives the lead back" : "the lead exceeds the frames given back";
-			return d;
-		}
-		d.totalMs = d.budgetMs + d.leadMs;
-		d.realTotalMs = d.totalMs;
-		d.fits = false;
-		d.reason = !creditOn ? "the lead would add delay (render_ahead_queue_credit off)" :
-			"the queue is too short to give the lead back";
-		return d;
 	}
 
 	// The queue credit, latched (bug hunt 05 M4): it stays while render-ahead runs at
@@ -208,40 +153,14 @@ namespace RenderAhead
 		static constexpr double kReleaseSeconds = 2.0;
 		static constexpr double kCadenceChange = 0.02;   // refreshes per source frame, as the phase reset
 
-		void Reset()
-		{
-			frames = 0;
-			ratio = 0.0;
-			brokenSince = -1.0;
-		}
+		void Reset();
 		// A frame's plan was queued: the credit for its lead at this cadence.
-		size_t Commit(double lead, double sourcePeriod, double cadenceRatio)
-		{
-			return CommitFrames(CreditFrames(lead, sourcePeriod), cadenceRatio);
-		}
+		size_t Commit(double lead, double sourcePeriod, double cadenceRatio);
 		// r6 fix 4: the frames the delay budget decided (FitDelayBudget's ceil credit).
-		size_t CommitFrames(size_t wanted, double cadenceRatio)
-		{
-			brokenSince = -1.0;
-			if (frames == 0 || std::abs(cadenceRatio - ratio) > kCadenceChange)
-			{
-				frames = wanted;
-				ratio = cadenceRatio;
-			}
-			return frames;
-		}
+		size_t CommitFrames(size_t wanted, double cadenceRatio);
 		// A frame not queued by the plan: the credit stays until the chain has been
 		// broken for kReleaseSeconds.
-		size_t Break(double now)
-		{
-			if (frames == 0)
-				return 0;
-			if (brokenSince < 0.0)
-				brokenSince = now;
-			else if (now - brokenSince >= kReleaseSeconds)
-				Reset();
-			return frames;
-		}
+		size_t Break(double now);
 		size_t Frames() const { return frames; }
 
 	private:
@@ -344,139 +263,18 @@ namespace RenderAhead
 		return std::max(kPhaseEpsilon, refreshes * in.displayPeriod / in.sourcePeriod);
 	}
 
-	inline float ShiftFor(const FrameInput& in, double delta)
-	{
-		const double tolerance = PhaseTolerance(in);
-		if (!(delta > tolerance))
-			return 0.0f;
-		if (in.evenCycle > 0)
-		{
-			// Delta 10: an even cadence's extras sit at the exact phases k/N; a phase
-			// within the tolerance below k/N is still k (the same tolerance in k).
-			const double toleranceK = std::min(0.49, std::max(1e-6, tolerance * in.evenCycle));
-			const double k = std::floor(delta * in.evenCycle + toleranceK);
-			if (!(k >= 1.0))
-				return 0.0f;
-			return static_cast<float>(in.strength * std::min(k, static_cast<double>(in.evenCycle - 1)) / in.evenCycle);
-		}
-		return static_cast<float>(in.strength * std::min(delta, 1.0));
-	}
+	float ShiftFor(const FrameInput& in, double delta);
 
 	// Recomputes the intervals from the render flags.
-	inline void AssignIntervals(FramePlan& plan)
-	{
-		int run = 0;
-		plan.rendered = 0;
-		for (Slot& slot : plan.slots)
-		{
-			if (slot.render)
-			{
-				slot.interval = 1 + run;
-				run = 0;
-				++plan.rendered;
-			}
-			else
-			{
-				slot.interval = 0;
-				++run;
-			}
-		}
-		plan.nextInterval = 1 + run;
-	}
-
-	inline bool IntervalsFit(const FramePlan& plan)
-	{
-		if (plan.nextInterval > kMaxSyncInterval)
-			return false;
-		for (const Slot& slot : plan.slots)
-			if (slot.render && slot.interval > kMaxSyncInterval)
-				return false;
-		return true;
-	}
+	void AssignIntervals(FramePlan& plan);
+	bool IntervalsFit(const FramePlan& plan);
 
 	// All of A's refreshes and their phases. A owns the refreshes from its own
 	// (firstVsync) while their phase is below 1. A refresh with phase <= 0 (A shown
 	// before its time: a restart with the lead) holds A; the others render an extra,
 	// except the `dropExtras` with the smallest s*delta (owner 2026-10-17: the least
 	// visible extra goes first), so long as no present needs an interval above DXGI's.
-	inline FramePlan PlanFrame(const FrameInput& in)
-	{
-		FramePlan plan;
-		if (!(in.sourcePeriod > 0.0) || !(in.displayPeriod > 0.0) || !std::isfinite(in.firstVsync) ||
-			!std::isfinite(in.filmTime))
-			return plan;
-		plan.valid = true;
-		const double tolerance = PhaseTolerance(in);
-		plan.phi0 = Phase(in, in.firstVsync);
-		if (plan.phi0 < 0.0 && plan.phi0 > -tolerance)
-			plan.phi0 = 0.0;   // within the tolerance of 0: A's own time (H2)
-		// A owns refreshes while the phase is below 1; at most its extras, the restart
-		// lead's refreshes and DXGI's longest run of holds (a long restart lead is shown
-		// as holds and re-rendered A's at most, all on A: B then continues the chain).
-		const int leadRefreshes = in.lead > 0.0 ?
-			static_cast<int>(std::ceil(in.lead / in.displayPeriod - 1e-6)) : 0;
-		const int ownedCap = std::max(1, in.maxExtras + 1 + (kMaxSyncInterval - 1) + std::min(leadRefreshes, 16));
-		int refreshes = 1;
-		while (refreshes < ownedCap &&
-			Phase(in, in.firstVsync + refreshes * in.displayPeriod) < 1.0 - tolerance)
-			++refreshes;
-		plan.refreshes = refreshes;
-		for (int k = 1; k < refreshes; ++k)
-		{
-			Slot slot;
-			slot.vsync = in.firstVsync + k * in.displayPeriod;
-			slot.delta = std::max(0.0, std::min(Phase(in, slot.vsync), std::nextafter(1.0, 0.0)));
-			slot.shift = ShiftFor(in, Phase(in, slot.vsync));
-			slot.render = slot.shift > 0.0f && in.strength > 0.0;
-			plan.slots.push_back(slot);
-		}
-		// The extras the cap allows (the earliest render slots keep their place).
-		int renderSlots = 0;
-		for (Slot& slot : plan.slots)
-			if (slot.render && ++renderSlots > in.maxExtras)
-				slot.render = false;
-		AssignIntervals(plan);
-		// Too many holds in a row (a long lead at a restart): the present after them
-		// would need an interval above DXGI's, so A is presented again there (at its
-		// slot's shift, 0 before A's time).
-		{
-			int run = 0;
-			for (Slot& slot : plan.slots)
-			{
-				if (slot.render) { run = 0; continue; }
-				if (run + 1 > kMaxSyncInterval - 1) { slot.render = true; run = 0; }
-				else ++run;
-			}
-			AssignIntervals(plan);
-		}
-		// The drops: smallest s*delta first (earliest on a tie), one at a time, each
-		// only when every interval still fits.
-		for (int d = 0; d < in.dropExtras; ++d)
-		{
-			int best = -1;
-			for (size_t i = 0; i < plan.slots.size(); ++i)
-			{
-				Slot& slot = plan.slots[i];
-				if (!slot.render || !(slot.shift > 0.0f))
-					continue;
-				slot.render = false;
-				AssignIntervals(plan);
-				const bool fits = IntervalsFit(plan);
-				slot.render = true;
-				AssignIntervals(plan);
-				if (fits && (best < 0 || slot.shift < plan.slots[static_cast<size_t>(best)].shift))
-					best = static_cast<int>(i);
-			}
-			if (best < 0)
-				break;
-			plan.slots[static_cast<size_t>(best)].render = false;
-			plan.slots[static_cast<size_t>(best)].dropped = true;
-			++plan.dropped;
-			AssignIntervals(plan);
-		}
-		plan.nextFirstVsync = in.firstVsync + refreshes * in.displayPeriod;
-		return plan;
-	}
+	FramePlan PlanFrame(const FrameInput& in);
 
 	// ---------------------------------------------------------------------
 	// The schedule: where the next present lands. Closed loop with DXGI's frame
@@ -486,20 +284,7 @@ namespace RenderAhead
 	class Schedule
 	{
 	public:
-		void Reset()
-		{
-			active = false;
-			nextVsync = 0.0;
-			lateDrops = 0;
-			reanchorPending = false;
-			pending.clear();
-			anchored = false;
-			anchorLatency = 0.0;
-			tooLateSince = -1.0;
-			haveLastFilm = false;
-			lastFilm = 0.0;
-			arrivalJitter = 0.0;
-		}
+		void Reset();
 
 		// L, the constant that fixes which refresh is phase 0 (FrameInput::latencyFloor),
 		// for the frame whose own present lands at firstVsync (FirstVsync). Fixed at the
@@ -519,16 +304,7 @@ namespace RenderAhead
 		// holds are real display time, which FIFO back-pressure turns into queued input
 		// frames: the flush's re-anchor holding them again overflowed the queue once more,
 		// a cascade of flushes and re-anchors.
-		double AnchorLatency(bool restart, double firstVsync, double filmTime, double withoutLead = 0.0)
-		{
-			if (restart || !anchored)
-			{
-				anchorLatency = firstVsync - filmTime - std::max(0.0, withoutLead);
-				anchored = true;
-				tooLateSince = -1.0;
-			}
-			return anchorLatency;
-		}
+		double AnchorLatency(bool restart, double firstVsync, double filmTime, double withoutLead = 0.0);
 		bool Anchored() const { return anchored; }
 
 		// The anchor's L is too late (render-ahead on-screen 2026-10-17): a chained frame
@@ -542,30 +318,7 @@ namespace RenderAhead
 		// not behind). True: replace the anchor now (the caller restarts on this frame's
 		// own vsync, a re-anchor, not late). One short dip (a queue that drained a frame)
 		// does not: the frame holds until its time, as designed.
-		bool AnchorTooLate(double firstVsync, double filmTime, double lead, double sourcePeriod)
-		{
-			if (!anchored || !(sourcePeriod > 0.0) || !std::isfinite(firstVsync) || !std::isfinite(filmTime))
-			{
-				tooLateSince = -1.0;
-				return false;
-			}
-			const double phi0 = (firstVsync - filmTime - anchorLatency - lead) / sourcePeriod;
-			if (!(phi0 < -std::max(0.0, lead) / sourcePeriod - kAnchorLateMarginPeriods))
-			{
-				tooLateSince = -1.0;
-				return false;
-			}
-			if (tooLateSince < 0.0)
-			{
-				tooLateSince = filmTime;
-				return false;
-			}
-			if (filmTime - tooLateSince < kAnchorLateSeconds)
-				return false;
-			tooLateSince = -1.0;
-			++anchorsLowered;
-			return true;
-		}
+		bool AnchorTooLate(double firstVsync, double filmTime, double lead, double sourcePeriod);
 		unsigned long long AnchorsLowered() const { return anchorsLowered; }
 
 		// The arrival jitter the phase tolerance allows for (FrameInput::arrivalJitter),
@@ -574,18 +327,7 @@ namespace RenderAhead
 		// later frame), decaying slowly (half-life about 700 frames). A step of half a
 		// source period or more is a dropped or repeated frame, not jitter. Kept across
 		// breaks (it belongs to the source); Reset clears it.
-		double NoteArrival(double filmTime, double sourcePeriod)
-		{
-			if (haveLastFilm && sourcePeriod > 0.0 && std::isfinite(filmTime))
-			{
-				const double step = std::abs(filmTime - lastFilm - sourcePeriod);
-				if (step < 0.5 * sourcePeriod)
-					arrivalJitter = std::max(step, arrivalJitter * kJitterDecay);
-			}
-			lastFilm = filmTime;
-			haveLastFilm = std::isfinite(filmTime);
-			return arrivalJitter;
-		}
+		double NoteArrival(double filmTime, double sourcePeriod);
 		double ArrivalJitter() const { return arrivalJitter; }
 
 		bool Active() const { return active; }
@@ -603,36 +345,11 @@ namespace RenderAhead
 		// after a backlog flush; the open loop never sees it): a restart, not late
 		// (render-ahead follow-up 2026-10-17).
 		double FirstVsync(double earliest, double displayPeriod, double gridVsync, bool& restart, bool& behind,
-			double maxAhead = 0.0) const
-		{
-			const bool tooFarAhead = active && maxAhead > 0.0 && nextVsync > earliest + maxAhead;
-			restart = !active || !(nextVsync >= earliest - 0.25 * displayPeriod) || tooFarAhead;
-			behind = active && restart && !tooFarAhead;
-			if (!restart)
-				return nextVsync;
-			if (gridVsync > 0.0 && displayPeriod > 0.0)
-			{
-				const double k = std::ceil((earliest - gridVsync) / displayPeriod - 1e-6);
-				return gridVsync + k * displayPeriod;
-			}
-			return earliest;
-		}
+			double maxAhead = 0.0) const;
 
 		// After A's plan is queued: B's refresh, and A's present ids with the vsync
 		// each was planned for (for the lateness check).
-		void Commit(double nextFirstVsync, const std::vector<std::pair<uint32_t, double>>& planned)
-		{
-			// A new anchor (the chain was not active): its first observation re-anchors
-			// only (bug hunt 05 M2).
-			if (!active)
-				reanchorPending = true;
-			active = true;
-			nextVsync = nextFirstVsync;
-			for (const auto& p : planned)
-				pending.push_back(p);
-			while (pending.size() > 64)
-				pending.pop_front();
-		}
+		void Commit(double nextFirstVsync, const std::vector<std::pair<uint32_t, double>>& planned);
 
 		void Break() { active = false; pending.clear(); reanchorPending = false; }
 
@@ -645,51 +362,7 @@ namespace RenderAhead
 		// work may still run, so A often lands a refresh or more later. That is where the
 		// chain really starts, not lateness: the chain moves, nothing is dropped, and it
 		// is not late (the gate does not step down).
-		bool Observe(uint32_t presentId, double actual, double displayPeriod)
-		{
-			bool late = false;
-			while (!pending.empty() && static_cast<int32_t>(presentId - pending.front().first) > 0)
-				pending.pop_front();
-			if (!pending.empty() && pending.front().first == presentId)
-			{
-				const double planned = pending.front().second;
-				pending.pop_front();
-				const double error = actual - planned;
-				lastObservedId = presentId;
-				lastObservedError = displayPeriod > 0.0 ? error / displayPeriod : 0.0;
-				++observedCount;
-				const bool reanchor = reanchorPending;
-				reanchorPending = false;
-				if (error > 0.5 * displayPeriod)
-				{
-					if (reanchor)
-						++reanchors;
-					else
-					{
-						late = true;
-						lateDrops = 1;
-					}
-					const double refreshes = std::round(error / displayPeriod);
-					nextVsync += refreshes * displayPeriod;
-					for (auto& p : pending)
-						p.second += refreshes * displayPeriod;
-				}
-				else if (error < -0.5 * displayPeriod)
-				{
-					// Shown earlier than planned: the chain ran ahead of the screen (a
-					// FIFO present shows at the first free refresh, so it is never early
-					// on a true plan). The chain moves back by the difference - not late.
-					// Before, only lateness moved it and the plan stayed ahead for good
-					// (render-ahead follow-up 2026-10-17).
-					const double refreshes = std::round(-error / displayPeriod);
-					nextVsync -= refreshes * displayPeriod;
-					for (auto& p : pending)
-						p.second -= refreshes * displayPeriod;
-					++earlyCorrections;
-				}
-			}
-			return late;
-		}
+		bool Observe(uint32_t presentId, double actual, double displayPeriod);
 
 		// Open loop (no statistics): a present seen late by its QPC return time
 		// (OpenLoopDisplayRate::LateRefreshes). As Observe: the chain and the
@@ -697,29 +370,10 @@ namespace RenderAhead
 		// The first after a new anchor re-anchors only (as Observe). Returns true when
 		// it counts as late (an open-loop drift correction: the gate takes it only when
 		// sustained, SustainedLateness).
-		bool NoteLate(int refreshes, double displayPeriod)
-		{
-			if (refreshes <= 0 || !(displayPeriod > 0.0))
-				return false;
-			const bool reanchor = reanchorPending;
-			reanchorPending = false;
-			if (reanchor)
-				++reanchors;
-			else
-				lateDrops = 1;
-			nextVsync += refreshes * displayPeriod;
-			for (auto& p : pending)
-				p.second += refreshes * displayPeriod;
-			return !reanchor;
-		}
+		bool NoteLate(int refreshes, double displayPeriod);
 
 		// The drops lateness asks of the next frame (consumed).
-		int TakeLateDrops()
-		{
-			const int drops = lateDrops;
-			lateDrops = 0;
-			return drops;
-		}
+		int TakeLateDrops();
 
 		size_t Pending() const { return pending.size(); }
 		unsigned long long EarlyCorrections() const { return earlyCorrections; }
@@ -803,31 +457,16 @@ namespace RenderAhead
 		static constexpr double kHoldSeconds = 30.0;
 
 		explicit KnownCost(size_t minSamples = 4) : minSamples(minSamples) {}
-		void Reset()
-		{
-			window.Reset();
-			knownMs = 0.0;
-			knownAt = 0.0;
-		}
+		void Reset();
 		void Add(double now, double ms) { window.Add(now, ms); }
 		// Trims the window; a measured p95 refreshes the held value.
-		void Trim(double now)
-		{
-			window.Trim(now);
-			if (Measured())
-			{
-				knownMs = window.P95();
-				knownAt = now;
-			}
-			else if (knownMs > 0.0 && now - knownAt > kHoldSeconds)
-				knownMs = 0.0;
-		}
+		void Trim(double now);
 		bool Measured() const { return window.Count() >= minSamples && minSamples > 0; }
 		size_t Count() const { return window.Count(); }
 		size_t QuantileEvaluations() const { return window.QuantileEvaluations(); }
 		double P95() const { return window.P95(); }
 		// The window's p95 when measured, else the held value (0 = unknown).
-		double Current() const { return Measured() ? window.P95() : knownMs; }
+		double Current() const;
 		bool Known() const { return Measured() || knownMs > 0.0; }
 
 	private:
@@ -886,20 +525,7 @@ namespace RenderAhead
 	// second time. When only one mode is measured the other is estimated from the
 	// sigma-delta's own/external time (saving = own - external, never negative).
 	// Returns extraMs (level 0) and extraCheaperMs (L1 and below; 0 = no L1).
-	inline GateCosts ExtraCosts(double ownMs, double externalMs, double savingMs, bool l1Available)
-	{
-		GateCosts c;
-		const double saving = savingMs > 0.0 && std::isfinite(savingMs) ? savingMs : 0.0;
-		if (!l1Available)
-		{
-			// One mode for every level (dither_vectors not own): the dearer of what was timed.
-			c.extraMs = std::max(ownMs, externalMs);
-			return c;
-		}
-		c.extraMs = ownMs > 0.0 ? ownMs : externalMs > 0.0 ? externalMs + saving : 0.0;
-		c.extraCheaperMs = externalMs > 0.0 ? externalMs : ownMs > 0.0 ? std::max(0.0, ownMs - saving) : 0.0;
-		return c;
-	}
+	GateCosts ExtraCosts(double ownMs, double externalMs, double savingMs, bool l1Available);
 
 	struct GateInput
 	{
@@ -913,29 +539,11 @@ namespace RenderAhead
 	};
 
 	// The GPU work of one source frame at a level (ms, average over the cadence).
-	inline double FrameCostMs(const GateInput& in, int level)
-	{
-		const double ratio = in.sourcePeriod / in.displayPeriod;
-		const double extras = ExtrasPerFrame(ratio, DropsAt(level));
-		const double x = level >= 1 && in.costs.extraCheaperMs > 0.0 ? std::min(in.costs.extraMs, in.costs.extraCheaperMs) :
-			in.costs.extraMs;
-		return in.costs.newFrameMs + (extras > 0.0 ? in.costs.estimateMs : 0.0) + extras * x + in.costs.spareSlotMs;
-	}
+	double FrameCostMs(const GateInput& in, int level);
 
 	// Both checks of the design: the average, sum(N + E + extras * X) + margin <=
 	// u * P_s; and the single frame, N + X * n <= (n + Q - 1) * P_d.
-	inline bool Fits(const GateInput& in, int level, double utilisation)
-	{
-		if (!(in.sourcePeriod > 0.0) || !(in.displayPeriod > 0.0))
-			return false;
-		const double ratio = in.sourcePeriod / in.displayPeriod;
-		if (FrameCostMs(in, level) + in.marginMs > utilisation * 1000.0 * in.sourcePeriod)
-			return false;
-		const int n = MaxExtrasPerFrame(ratio, DropsAt(level));
-		const double x = level >= 1 && in.costs.extraCheaperMs > 0.0 ? std::min(in.costs.extraMs, in.costs.extraCheaperMs) :
-			in.costs.extraMs;
-		return in.costs.newFrameMs + x * n <= (n + in.queueDepth - 1) * 1000.0 * in.displayPeriod;
-	}
+	bool Fits(const GateInput& in, int level, double utilisation);
 
 	struct GateChange
 	{
@@ -953,82 +561,17 @@ namespace RenderAhead
 		static constexpr double kUpAfterDownSeconds = 10.0;
 		static constexpr double kUpMargin = 0.10;
 
-		void Reset()
-		{
-			level = 0;
-			overSince = -1.0;
-			underSince = -1.0;
-			lastDown = -1e9;
-		}
+		void Reset();
 		int Level() const { return level; }
 
 		// The next level down (more degraded) / up, skipping L1 when it changes nothing.
-		static int Down(int level, bool l1Available, int maxExtras)
-		{
-			int next = level + 1;
-			if (next == 1 && !l1Available) next = 2;
-			return std::min(next, HoldLevel(maxExtras));
-		}
-		static int Up(int level, bool l1Available)
-		{
-			int next = level - 1;
-			if (next == 1 && !l1Available) next = 0;
-			return std::max(0, next);
-		}
+		static int Down(int level, bool l1Available, int maxExtras);
+		static int Up(int level, bool l1Available);
 
 		// One step at a time: down after kDownSeconds over budget, or at once on a
 		// late frame; up after kUpSeconds with the level above under u - 0.10, and no
 		// sooner than kUpAfterDownSeconds after the last step down.
-		GateChange Update(double now, const GateInput& in, bool lateFrame)
-		{
-			GateChange change;
-			const double ratio = in.displayPeriod > 0.0 ? in.sourcePeriod / in.displayPeriod : 0.0;
-			const int maxExtras = MaxExtras(ratio);
-			// The cadence changed: the same hold at the new cadence, not a step down (bug
-			// hunt 05 L1: it set lastDown, delaying recovery by 10 s, and logged a change
-			// with no reason).
-			if (level > HoldLevel(maxExtras))
-				level = HoldLevel(maxExtras);
-			change.from = level;
-			const bool over = !Fits(in, level, in.utilisation);
-			if (lateFrame && level < HoldLevel(maxExtras))
-			{
-				level = Down(level, in.l1Available, maxExtras);
-				change.why = "late frame";
-			}
-			else if (over && level < HoldLevel(maxExtras))
-			{
-				if (overSince < 0.0) overSince = now;
-				if (now - overSince >= kDownSeconds)
-				{
-					level = Down(level, in.l1Available, maxExtras);
-					change.why = "over budget for 2 s";
-				}
-			}
-			else
-				overSince = -1.0;
-			if (level != change.from)
-			{
-				lastDown = now;
-				overSince = -1.0;
-				underSince = -1.0;
-			}
-			else if (level > 0 && Fits(in, Up(level, in.l1Available), in.utilisation - kUpMargin))
-			{
-				if (underSince < 0.0) underSince = now;
-				if (now - underSince >= kUpSeconds && now - lastDown >= kUpAfterDownSeconds)
-				{
-					level = Up(level, in.l1Available);
-					underSince = -1.0;
-					change.why = "under budget for 5 s";
-				}
-			}
-			else
-				underSince = -1.0;
-			change.to = level;
-			change.changed = change.to != change.from;
-			return change;
-		}
+		GateChange Update(double now, const GateInput& in, bool lateFrame);
 
 		// AG-code / GEM-182 (IC-2 R7, OD 11-21 Q11): sync level from the ONE OverloadArbiter without running a second budget timer.
 		GateChange SyncFromArbiter(int targetLevel, int maxExtras, const char* why);
@@ -1054,16 +597,7 @@ namespace RenderAhead
 		void Reset() { times.clear(); }
 		// A correction at `now`; true when it makes kCount within the window (the gate
 		// steps down, and the count starts again).
-		bool Note(double now)
-		{
-			while (!times.empty() && now - times.front() > kWindowSeconds)
-				times.pop_front();
-			times.push_back(now);
-			if (times.size() < kCount)
-				return false;
-			times.clear();
-			return true;
-		}
+		bool Note(double now);
 
 	private:
 		std::deque<double> times;
@@ -1079,16 +613,7 @@ namespace RenderAhead
 		static constexpr double kCadenceChange = 0.02;   // as the de-judder's phase reset
 
 		void Invalidate() { valid = false; }
-		bool Changed(uint64_t generation, double cadenceRatio)
-		{
-			const bool changed = !valid || generation != currentGeneration ||
-				!(std::abs(cadenceRatio - currentRatio) <= kCadenceChange);
-			valid = true;
-			currentGeneration = generation;
-			if (changed)
-				currentRatio = cadenceRatio;
-			return changed;
-		}
+		bool Changed(uint64_t generation, double cadenceRatio);
 
 	private:
 		bool valid = false;
@@ -1096,13 +621,7 @@ namespace RenderAhead
 		double currentRatio = 0.0;
 	};
 
-	inline std::string LevelName(int level, int maxExtras)
-	{
-		if (level <= 0) return "full";
-		if (level >= HoldLevel(maxExtras)) return "hold";
-		if (level == 1) return "L1 (de-judder vectors for the sigma-delta)";
-		return "drop " + std::to_string(DropsAt(level)) + " extra(s) per frame";
-	}
+	std::string LevelName(int level, int maxExtras);
 
 	// ---------------------------------------------------------------------
 	// The Presenter API (M2 P6-4, doc 77 decision 4: interface first).
@@ -1362,62 +881,19 @@ namespace RenderAhead
 
 		// The visible line when the floor and the credit compete (both policies; empty when
 		// they do not): what was vetoed or kept and why.
-		static std::string FloorReport(const BudgetDecision& d, FloorPolicy policy)
-		{
-			if (!d.floorCompetes)
-				return std::string();
-			char line[240];
-			if (policy == FloorPolicy::FloorWins)
-				snprintf(line, sizeof(line), "the analysis floor (%zu frames) wins: render-ahead's credit is vetoed, "
-					"its %.0f ms lead does not fit", d.floorFrames, d.leadMs);
-			else if (policy == FloorPolicy::RaiseQueue && d.raisedQueueFrames > 0)
-				snprintf(line, sizeof(line), "the analysis floor (%zu frames) raises the queue above the desired %zu frames: "
-					"the real delay is %.0f ms, not %.0f ms (%.0f ms budget)", d.floorFrames, d.queueFrames, d.realTotalMs,
-					d.totalMs, d.budgetMs);
-			else
-				snprintf(line, sizeof(line), "the credit wins over the analysis floor (%zu frames): the queue stays at the "
-					"floor, so the real delay is %.0f ms, not %.0f ms (%.0f ms budget)", d.floorFrames, d.realTotalMs,
-					d.totalMs, d.budgetMs);
-			return line;
-		}
+		static std::string FloorReport(const BudgetDecision& d, FloorPolicy policy);
 
 		// A changed veto: off breaks the chain and returns the credit at once; on starts
 		// the gate again (as render_ahead switched on).
-		void ApplyBudgetVeto(bool veto, double now)
-		{
-			if (veto)
-			{
-				Break(now);
-				credit.Reset();
-				creditFrames.store(0, std::memory_order_release);
-			}
-			else
-				epoch.Invalidate();
-			budgetVeto = veto;
-		}
+		void ApplyBudgetVeto(bool veto, double now);
 
 		// The vector mode an extra's GPU timer ran with (true: the de-judder's vectors), by
 		// its submission serial; older entries are dropped. Unknown: `lastExternal` (the
 		// last extra's).
-		bool TakeExtraTimerMode(unsigned long long serial, bool lastExternal)
-		{
-			bool external = lastExternal;
-			while (!extraTimerModes.empty() && extraTimerModes.front().first <= serial)
-			{
-				if (extraTimerModes.front().first == serial)
-					external = extraTimerModes.front().second;
-				extraTimerModes.pop_front();
-			}
-			return external;
-		}
+		bool TakeExtraTimerMode(unsigned long long serial, bool lastExternal);
 
 		// A timed extra: its serial's vector mode (the 64 newest kept).
-		void NoteExtraTimerMode(unsigned long long serial, bool external)
-		{
-			extraTimerModes.emplace_back(serial, external);
-			while (extraTimerModes.size() > 64)
-				extraTimerModes.pop_front();
-		}
+		void NoteExtraTimerMode(unsigned long long serial, bool external);
 
 		// The extras' (X) and the estimate ahead's (E) GPU times, resolved late, never
 		// flushing: up to 8 per timer into the cost windows. The timers and their context
@@ -1456,26 +932,11 @@ namespace RenderAhead
 		// statistics-observed late present would (the first after a new anchor re-anchors
 		// only, bug hunt 05 M2). An extras frame stores the queue credit, latched while the
 		// cadence holds (M4); a hold-only frame leaves it as it is.
-		void Commit(const PresenterCommit& c, const std::vector<std::pair<uint32_t, double>>& plannedIds)
-		{
-			schedule.Commit(c.nextFirstVsync, plannedIds);
-			if (c.lateRefreshes > 0)
-				openLoopLate = schedule.NoteLate(c.lateRefreshes, c.displayPeriod);
-			mainInterval = c.nextInterval;
-			expectedPresent = c.expectedPresent;
-			committed = true;
-			if (c.storeCredit)
-				creditFrames.store(c.queueCredit ? credit.CommitFrames(budgetCredit, c.cadenceRatio) : 0,
-					std::memory_order_release);
-		}
+		void Commit(const PresenterCommit& c, const std::vector<std::pair<uint32_t, double>>& plannedIds);
 
 		// Open loop (hunt 2 05-renderahead L3): the target is not measured, so a queued
 		// frame's planned lead is published as an estimate; 0 otherwise.
-		void PublishEstimatedLead(bool targetTimingKnown)
-		{
-			estimatedLeadMs.store(committed && !targetTimingKnown && displayRate.openLoop ? targetLeadMs : 0.0,
-				std::memory_order_relaxed);
-		}
+		void PublishEstimatedLead(bool targetTimingKnown);
 
 		// ---- P6 rest S4: the named chain restart ----
 
@@ -1488,77 +949,27 @@ namespace RenderAhead
 		// ---- P6 rest S3: the present bookkeeping ----
 
 		// Present ids belong to one swapchain: another one starts them again.
-		void NoteIdsSwapchain(const void* swapchain)
-		{
-			if (idsSwapchain != swapchain)
-			{
-				extraIds.clear();
-				mainRefresh.clear();
-				idsSwapchain = swapchain;
-			}
-		}
+		void NoteIdsSwapchain(const void* swapchain);
 
 		// Teardown: no ids, no swapchain.
-		void ClearPresentIds()
-		{
-			extraIds.clear();
-			mainRefresh.clear();
-			idsSwapchain = nullptr;
-		}
+		void ClearPresentIds();
 
 		// An extra was presented with this id (the 256 newest kept).
-		void NoteExtraPresent(uint32_t presentId)
-		{
-			extraIds.push_back(presentId);
-			if (extraIds.size() > 256)
-				extraIds.pop_front();
-		}
+		void NoteExtraPresent(uint32_t presentId);
 
 		// The main present `presentId` showed on refresh `refresh` (the 64 newest kept).
-		void NoteMainRefresh(uint32_t presentId, uint32_t refresh)
-		{
-			mainRefresh.emplace_back(presentId, refresh);
-			if (mainRefresh.size() > 64)
-				mainRefresh.pop_front();
-		}
+		void NoteMainRefresh(uint32_t presentId, uint32_t refresh);
 
 		// The statistics' latest present: kept as a main present's refresh unless it is
 		// an extra or already the newest kept.
-		void NoteStatisticsPresent(uint32_t presentId, uint32_t refresh)
-		{
-			if (std::find(extraIds.begin(), extraIds.end(), presentId) == extraIds.end() &&
-				(mainRefresh.empty() || mainRefresh.back().first != presentId))
-				NoteMainRefresh(presentId, refresh);
-		}
+		void NoteStatisticsPresent(uint32_t presentId, uint32_t refresh);
 
 		// A planned present's SyncInterval (diagnostics); `keep` > 0 keeps that many newest.
-		void NotePresentInterval(uint32_t presentId, int interval, size_t keep)
-		{
-			presentIntervals.emplace_back(presentId, interval);
-			if (keep > 0)
-				while (presentIntervals.size() > keep)
-					presentIntervals.pop_front();
-		}
+		void NotePresentInterval(uint32_t presentId, int interval, size_t keep);
 
 		// A new observation by the schedule: its shown - planned error counted per kind
 		// (interval 1, or a present after holds) when its interval is known.
-		void NoteObservation()
-		{
-			if (schedule.ObservedCount() == observedSeen)
-				return;
-			observedSeen = schedule.ObservedCount();
-			const uint32_t id = schedule.LastObservedId();
-			const auto known = std::find_if(presentIntervals.begin(), presentIntervals.end(),
-				[id](const std::pair<uint32_t, int>& p) { return p.first == id; });
-			if (known != presentIntervals.end())
-			{
-				const int kind = known->second > 1 ? 1 : 0;
-				const double e = schedule.LastObservedError();
-				shownError[kind] += e;
-				++shownCount[kind];
-				if (std::abs(e) <= 0.5) ++shownOnTime[kind];
-			}
-		}
+		void NoteObservation();
 	};
 }
 
