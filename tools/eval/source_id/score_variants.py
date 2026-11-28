@@ -56,13 +56,28 @@ def rows_classical(path, lane, W, H):
     return out
 
 
+def rows_chain_primary(path):
+    """The harness's own chain lane (default settings): n_x / n_y hold the applied (confident) size, empty when unsure."""
+    out = []
+    with open(path, newline='', encoding='utf-8') as f:
+        for r in csv.DictReader(f):
+            if r['lane'] != 'chain':
+                continue
+            calls = [float(r['n_x']) if r['n_x'] else None, float(r['n_y']) if r['n_y'] else None]
+            bits = int(r['reason_bits_x'] or 0) | int(r['reason_bits_y'] or 0)
+            out.append((int(r['out_frame']), float(r['t']), calls, bits))
+    return out
+
+
 def rows_variant(path):
     out = []
     with open(path, newline='', encoding='utf-8') as f:
         for r in csv.DictReader(f):
+            if not r.get('meas_bits_y'):
+                continue   # a truncated last row
             calls = []
             for a in 'xy':
-                calls.append(float(r['app_n_' + a]) if r['app_state_' + a] == 'LATCHED' and float(r['app_n_' + a]) > 0 else None)
+                calls.append(float(r['app_n_' + a]) if r['app_state_' + a] in ('CONFIDENT', 'LATCHED') and float(r['app_n_' + a]) > 0 else None)
             bits = int(r['meas_bits_x']) | int(r['meas_bits_y'])
             out.append((int(r['out_frame']), float(r['t']), calls, bits))
     return out
@@ -90,11 +105,14 @@ def main():
         if not segs:
             continue
         fps = r['fps'][0] / r['fps'][1]
+        if not os.path.exists(os.path.join(a.eval_dir, 'reels', rid, 'done.csv')):
+            continue   # only reels the harness finished (a reel in progress has a .tmp directory and partial variant rows)
         sources = []
         ev = os.path.join(a.eval_dir, 'reels', rid, 'evaluations.csv')
         if os.path.exists(ev):
             for lane in ('off', 'on'):
                 sources.append(('classical_' + lane, rows_classical(ev, lane, r['width'], r['height'])))
+            sources.append(('chain_base', rows_chain_primary(ev)))
         for p in glob.glob(os.path.join(a.variant_dir, rid.replace(':', '_') + '.*.csv')):
             v = os.path.basename(p)[len(rid) + 1:-4]
             if '.' in v:
