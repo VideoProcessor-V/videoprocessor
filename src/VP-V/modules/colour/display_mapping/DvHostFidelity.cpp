@@ -6,6 +6,7 @@
 #pragma warning(disable: 4244)
 #include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
 #pragma warning(pop)
+#include <VP-V/core/Ramp.h>
 #include <algorithm>
 #include <cmath>
 
@@ -188,13 +189,12 @@ namespace DvHostFidelity
 			py1 = static_cast<double>(imageCrop->y1);
 		}
 
-		const auto clamp01 = [](double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); };
 		const double pw = px1 - px0;
 		const double ph = py1 - py0;
-		double nx0 = clamp01((static_cast<double>(l) - px0) / pw);
-		double ny0 = clamp01((static_cast<double>(t) - py0) / ph);
-		double nx1 = clamp01((static_cast<double>(r) - px0) / pw);
-		double ny1 = clamp01((static_cast<double>(b) - py0) / ph);
+		double nx0 = RampMath::Clamp01((static_cast<double>(l) - px0) / pw);
+		double ny0 = RampMath::Clamp01((static_cast<double>(t) - py0) / ph);
+		double nx1 = RampMath::Clamp01((static_cast<double>(r) - px0) / pw);
+		double ny1 = RampMath::Clamp01((static_cast<double>(b) - py0) / ph);
 		if (!(nx1 > nx0) || !(ny1 > ny0))
 			return;
 
