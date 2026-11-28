@@ -18,6 +18,7 @@
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraExtension.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 
 #include <atomic>
 #include <cstdio>
@@ -123,9 +124,63 @@ namespace CameraExtensionTestsNs
 		}
 	};
 
+	// M6 / R-L6 (fix round 3): a skeleton demand that records the leases asked of it.
+	namespace
+	{
+	struct LeaseRecordingDemand : Vpv::Skeleton::IExternalDemand
+	{
+		void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+		void ClearExternalDemand(const void*, const void*) override {}
+		VpSkeleton::LaneLease LeaseFor(const void* host, VpSkeleton::ProductId product) override
+		{
+			++calls;
+			lastHost = host;
+			lastProduct = product;
+			return VpSkeleton::LaneLease();
+		}
+		int calls = 0;
+		const void* lastHost = nullptr;
+		VpSkeleton::ProductId lastProduct = VpSkeleton::kP7CameraFit;
+	};
+	}
+
 	TEST_CLASS(CameraExtensionTests)
 	{
 	public:
+		// M6 / R-L6: the label fill's P8 storage and the declaration's outside list follow ONE flag. Declared with a skeleton demand:
+		// P8 is published outside and every use takes a fresh P8 lease from the skeleton for THIS host. Not declared, or no demand:
+		// the lane bridge's table, and the skeleton is never asked.
+		TEST_METHOD(TheP8StorageFollowsTheSkeletonDeclaration)
+		{
+			int hostTag = 0;
+			const void* host = &hostTag;
+			int bridgeCalls = 0;
+			auto bridge = [&bridgeCalls]() { ++bridgeCalls; return VpSkeleton::LaneLease(); };
+
+			LeaseRecordingDemand demand;
+			Vpv::Camera::P8StorageBinding b = Vpv::Camera::BindP8Storage(true, &demand, host, bridge);
+			Assert::IsTrue(b.publishedOutside, L"declared: P8 is published outside");
+			Assert::IsTrue(static_cast<bool>(b.source));
+			b.source();
+			b.source();
+			Assert::AreEqual(2, demand.calls, L"declared: a fresh skeleton lease per use");
+			Assert::IsTrue(demand.lastHost == host, L"the lease is this host's");
+			Assert::IsTrue(demand.lastProduct == VpSkeleton::kP8CameraLabels, L"the lease is P8's");
+			Assert::AreEqual(0, bridgeCalls, L"declared: the bridge table is not the storage");
+
+			LeaseRecordingDemand d2;
+			b = Vpv::Camera::BindP8Storage(false, &d2, host, bridge);
+			Assert::IsFalse(b.publishedOutside, L"not declared: P8 is not published outside");
+			b.source();
+			Assert::AreEqual(1, bridgeCalls, L"not declared: the bridge table");
+			Assert::AreEqual(0, d2.calls, L"not declared: the skeleton is never asked");
+
+			b = Vpv::Camera::BindP8Storage(true, nullptr, host, bridge);
+			Assert::IsFalse(b.publishedOutside, L"declared without a demand entry: nothing is published outside");
+			b.source();
+			Assert::AreEqual(2, bridgeCalls, L"declared without a demand entry: the bridge table");
+		}
+
 		TEST_METHOD(OffIsInert)
 		{
 			Rig rig("[general]\nx=1\n");

@@ -387,6 +387,85 @@ namespace VideoProcessorTest
 			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("two layers 50/50", r));
 		}
 
+		// Camera fix round 3 (owner 2026-11-28 ~15:00, C4; Config::exclusiveDominance). The boat case: a static region on 45 % of
+		// the picture beside a 1.5 + 1.5 px move on the rest, at 30 pairs/s. The two layers are about 2.8 inlier bands apart, so
+		// under vector noise more than half of the static layer's support also sits in the winner's band, and the shipped
+		// competitor test (less than half overlap) never counted it: the camera was confident on a two-motion pair. On exclusive
+		// support the static layer is a rival of comparable size: Ambiguous, never usable.
+		static Field BoatLikeTwoLayers(double noise)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(1.5, 1.5));
+			const int w = static_cast<int>(0.45 * f.gridW);
+			f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+			f.AddNoise(noise, 77);
+			return f;
+		}
+
+		TEST_METHOD(TwoLayersSharingTheInlierBandAreAmbiguous)
+		{
+			for (const double noise : { 0.15, 0.25 })
+			{
+				const Field f = BoatLikeTwoLayers(noise);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5,
+					Fmt("static 45 % beside a 1.5 px move", r) + " noise=" + std::to_string(noise));
+			}
+		}
+
+		// The exclusive test only demotes: off, the same field is the shipped (confident) record, and on, the ambiguity is
+		// never higher than off on any field of the set (two layers, one noisy motion, the crowd case's single pan).
+		TEST_METHOD(ExclusiveDominanceOnlyDemotes)
+		{
+			Config off;
+			off.exclusiveDominance = false;
+			std::vector<Field> fields;
+			fields.push_back(BoatLikeTwoLayers(0.15));
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(1.5, 1.5));
+				f.AddNoise(0.35, 78);
+				fields.push_back(f);
+			}
+			{
+				Field f(Grid4K());
+				f.FromModel(Pan4K());
+				f.AddNoise(0.05, 79);
+				fields.push_back(f);
+			}
+			for (size_t k = 0; k < fields.size(); ++k)
+			{
+				Fitter a, b(off);
+				const CameraMotion on = a.Fit(fields[k].Input(1.0 / 30, 5));
+				const CameraMotion was = b.Fit(fields[k].Input(1.0 / 30, 5));
+				Require(on.signals.ambiguity <= was.signals.ambiguity && on.confidence <= was.confidence,
+					"field " + std::to_string(k) + ": " + Fmt("on", on) + " / " + Fmt("off", was));
+				Require(SameParams(on.params, was.params), "field " + std::to_string(k) + ": the model is unchanged (confidence only)");
+			}
+			// Field 0 is the change: confident off (the shipped test), not usable on.
+			Fitter a, b(off);
+			const CameraMotion on = a.Fit(fields[0].Input(1.0 / 30, 5));
+			const CameraMotion was = b.Fit(fields[0].Input(1.0 / 30, 5));
+			Require(was.valid && was.reason == Reason::Ok && was.confidence >= 0.5, Fmt("premise: shipped test is confident", was));
+			Require(on.confidence < 0.5, Fmt("on: demoted", on));
+		}
+
+		// No rival from noise: one motion with vector noise up to the inlier band stays a confident camera with the test on
+		// (a near-copy of the winner that splits the noise departs by less than the winner's band and is never counted).
+		TEST_METHOD(OneNoisyMotionIsNoRival)
+		{
+			for (const double noise : { 0.15, 0.25, 0.35 })
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(1.5, 1.5));
+				f.AddNoise(noise, 80);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("one noisy pan", r) + " noise=" + std::to_string(noise));
+			}
+		}
+
 		TEST_METHOD(ObjectOverBackgroundSixtyForty)
 		{
 			Field f(Grid4K());

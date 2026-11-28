@@ -93,7 +93,7 @@ namespace VideoProcessorTest
 	TEST_CLASS(WaterBlockExclusionTests)
 	{
 	public:
-		TEST_METHOD(DefaultOffIsByteIdenticalToSingleLayerFitter)
+		TEST_METHOD(DefaultOffKeepsTheWaterInTheFitAndOnExcludesIt)
 		{
 			CameraModel::Config def;
 			Assert::IsFalse(def.waterBlockExclude, L"CE-WATER-C1 defaults to OFF");
