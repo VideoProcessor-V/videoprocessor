@@ -122,7 +122,7 @@ namespace CameraModel
 		}
 		const double k = (in.nextPairSeconds > 0.0 && prev->pairSeconds > 0.0) ? in.nextPairSeconds / prev->pairSeconds : 1.0;
 		const double blockSize = b != nullptr && b->blockSize > 0 ? b->blockSize : 16.0;
-		const double precision = in.precisionPx > 0.0 ? in.precisionPx : 0.25 * blockSize / 16.0;
+		const double precision = NominalPrecisionPx(in.precisionPx, blockSize);   // U28 (CameraMotion.h)
 
 		// ---- model as D1's global ----
 		if (sw.modelGlobal)
