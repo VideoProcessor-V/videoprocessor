@@ -257,6 +257,7 @@ namespace FastObjects
 
 		const float scale = in.planeScale;
 		const float invScale = 1.0f / scale;
+		// VPV-FALLBACK none: a ball beyond the capped search is not matched, and the track keeps its centroid vector visibly (kCentroidVector)
 		const float clampedSearchSrc = std::min(std::max(in.searchRadiusPx, 2.0f), kMaxSearchRadiusPx);
 		const int searchSamples = std::max(2, static_cast<int>(std::ceil(clampedSearchSrc * invScale)));
 

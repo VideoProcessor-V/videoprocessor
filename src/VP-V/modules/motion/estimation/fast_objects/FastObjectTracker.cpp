@@ -305,10 +305,13 @@ namespace FastObjects
 
 		ResidualOutput stageA;
 		bool stageAOk = false;
-		if (camReady)
-			stageAOk = DetectFastObjectBlobs(cfg, effResidual, residualWs_, stageA);
-		else
+		const bool sharedNoise = effResidual.grainVarMap != nullptr || effResidual.uniformGrainSigma >= 0.0;
+		if (!camReady)
 			stageA.abstainReason |= AbstainReason::NoUsableCamera;
+		else if (!sharedNoise && !cfg.evaluationNoiseStandIn)
+			stageA.abstainReason |= AbstainReason::NoSharedNoise;   // U1: the shared grain product only (no private MAD in production)
+		else
+			stageAOk = DetectFastObjectBlobs(cfg, effResidual, residualWs_, stageA);
 		stageA.usedCameraFallback = stageA.usedCameraFallback || usedCamFallback;
 		if (outStageA)
 			*outStageA = stageA;
@@ -349,6 +352,12 @@ namespace FastObjects
 		if (sharedUnusable && !stageA.clutterOverflow)
 		{
 			stageA.abstainReason |= AbstainReason::NoUsableCamera;
+			stageAOk = false;
+		}
+		// U1: the GPU pass ran its MAD floor only if no shared grain product was given; production refuses that result.
+		if (effResidual.grainVarMap == nullptr && effResidual.uniformGrainSigma < 0.0 && !cfg.evaluationNoiseStandIn && !stageA.clutterOverflow)
+		{
+			stageA.abstainReason |= AbstainReason::NoSharedNoise;
 			stageAOk = false;
 		}
 		if (outStageA)
@@ -500,7 +509,7 @@ namespace FastObjects
 		outTrackSet.hasFrame = true;
 		CopyDiag(*frameDiag, outTrackSet);
 
-		const uint32_t hardAbstain = AbstainReason::SceneDiscontinuity | AbstainReason::NoUsableCamera |
+		const uint32_t hardAbstain = AbstainReason::SceneDiscontinuity | AbstainReason::NoUsableCamera | AbstainReason::NoSharedNoise |
 			AbstainReason::VectorsInvalid | AbstainReason::UnknownPairDuration | AbstainReason::StaleDetection |
 			AbstainReason::RepeatFrame;
 		if (frameDiag->clutterOverflow || (frameDiag->abstainReason & hardAbstain) != 0u)

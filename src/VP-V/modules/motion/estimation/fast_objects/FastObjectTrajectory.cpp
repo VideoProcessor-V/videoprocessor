@@ -1159,8 +1159,8 @@ namespace FastObjects
 			outRowToCol[r] = -1;
 		if (nRows <= 0 || nCols <= 0)
 			return;
-		const int rows = std::min(nRows, static_cast<int>(kMaxTracksHardCap));
-		const int cols = std::min(nCols, static_cast<int>(kMaxBlobs));
+		const int rows = std::min(nRows, static_cast<int>(kMaxTracksHardCap));   // VPV-FALLBACK none: array bounds of the fixed cost matrix
+		const int cols = std::min(nCols, static_cast<int>(kMaxBlobs));   // VPV-FALLBACK none: array bounds of the fixed cost matrix
 		// Pad to square dimension N = max(rows, cols) with dummy edges of cost = forbiddenCost.
 		const int dim = std::max(rows, cols);
 		constexpr int kMaxDim = 33; // 1-indexed [1..32]
@@ -1254,6 +1254,7 @@ namespace FastObjects
 			tracks_[i] = TrackRecord{};
 		std::memset(hotspotHeat_, 0, sizeof(hotspotHeat_));
 		lastHotspotSuppressed_ = 0;
+		lastBirthsRefused_ = 0;
 	}
 
 	void TrajectoryTracker::ResetSession()
@@ -1797,8 +1798,9 @@ namespace FastObjects
 
 	void TrajectoryTracker::AssociateLatestFrame(const Config& cfg, int latestSlot)
 	{
+		lastBirthsRefused_ = 0;
 		const FrameObservation& curObs = ring_[latestSlot];
-		const uint32_t blobCount = std::min(curObs.blobCount, kMaxBlobs);
+		const uint32_t blobCount = std::min(curObs.blobCount, kMaxBlobs);   // VPV-FALLBACK none: array bound (Stage A already counts droppedBlobs)
 		const double picW = curObs.picture.Empty() ? 1920.0 : static_cast<double>(curObs.picture.Width());
 		const double picH = curObs.picture.Empty() ? 1080.0 : static_cast<double>(curObs.picture.Height());
 		const double maxSpeedPxSec = cfg.maxSpeedWidthFracPerSec * picW;
@@ -2325,7 +2327,7 @@ namespace FastObjects
 
 		// Spawn tentative tracks for unassociated blobs (filtered by Clutter-Hotspot Auto-Mask).
 		uint32_t suppressed = 0;
-		const uint32_t capTracks = std::min(std::max(cfg.maxTracks, 1u), kMaxTracksHardCap);
+		const uint32_t capTracks = std::min(std::max(cfg.maxTracks, 1u), kMaxTracksHardCap);   // VPV-FALLBACK none: config clamp; refused births are counted (birthsRefusedCap)
 		// Reserve internal slots up to kMaxTracksHardCap so tentative seeds do not starve valid tracks.
 		for (uint32_t k = 0; k < blobCount; ++k)
 		{
@@ -2347,8 +2349,12 @@ namespace FastObjects
 				else if (freeSlot < 0)
 					freeSlot = static_cast<int>(i);
 			}
+			// VPV-FALLBACK none: births refused at the live-track cap are counted (Diagnostics::birthsRefusedCap, FormatStatus)
 			if (freeSlot < 0 || liveCount >= std::min(kMaxTracksHardCap, capTracks * 2u))
+			{
+				++lastBirthsRefused_;
 				break;
+			}
 
 			TrackRecord& nt = tracks_[freeSlot];
 			nt = TrackRecord{};
@@ -2534,10 +2540,11 @@ namespace FastObjects
 		outSet.diag.chromaUsed = targetObs.chromaUsed;
 		outSet.diag.usedCameraFallback = targetObs.usedCameraFallback;
 		outSet.diag.hotspotSuppressedBlobs = lastHotspotSuppressed_;
+		outSet.diag.birthsRefusedCap = lastBirthsRefused_;
 		if (causalMode)
 			outSet.abstainReason |= AbstainReason::CausalNoLookAhead;
 
-		const uint32_t maxOutTracks = std::min(std::max(cfg.maxTracks, 1u), kMaxTracksHardCap);
+		const uint32_t maxOutTracks = std::min(std::max(cfg.maxTracks, 1u), kMaxTracksHardCap);   // VPV-FALLBACK none: tracks beyond it are counted (tracksDroppedCap)
 		uint32_t outSrcTrackIdx[kMaxTracksHardCap] = {};
 
 		for (uint32_t ti = 0; ti < kMaxTracksHardCap; ++ti)
@@ -2747,7 +2754,10 @@ namespace FastObjects
 			const float baseConfidence = static_cast<float>(std::fmin(1.0, std::fmax(0.0, snrMargin * gNis * gBlur * gAge)));
 
 			if (outSet.count >= maxOutTracks)
+			{
+				++outSet.diag.tracksDroppedCap;   // visible: never a silent drop
 				continue;
+			}
 
 			outSrcTrackIdx[outSet.count] = ti;
 			FastObjectTrack& outTrk = outSet.tracks[outSet.count++];

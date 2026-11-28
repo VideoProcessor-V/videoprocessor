@@ -95,6 +95,12 @@
      "pattern": "kP10gGrainLevel",
      "kind": "false_positive",
      "reason": "CF-2 M1: comment/struct documenting kP10gGrainLevel consumer seam (not a private grain estimate; WAIVER-CF2-M1-U1)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise)"
     }
    ]
   },
@@ -216,6 +222,18 @@
      "pattern": "^\\s*constexpr double kSigma1 = VpUnit::BandFromBase::kSigmaFine, kSigma2 = VpUnit::BandFromBase::kSigmaBase, kSigma3 = VpUnit::BandFromBase::kSigmaLow;",
      "kind": "false_positive",
      "reason": "reads the U2 unit sigma table; band splits is a trailing comment (B2 unit move, ND04; verified at r2/job1-b2 f2a63dd3e)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "exp\\(-0\\.5",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: normal / chi-square density terms of the exact statistical tail helpers, not a Gaussian band split"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectRefineRef.h",
+     "pattern": "ceil\\(3\\*",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: field note: 3-sigma search radius, not a Gaussian kernel"
     }
    ]
   },
@@ -337,6 +355,18 @@
      "pattern": "out\\.declineReason = half \\? \"band_memo: no GPU half luma plane",
      "kind": "false_positive",
      "reason": "diagnostic decline string naming P1 Acquire failure, not a 2x2 downsample (C8 slice 8 BandMemoFill.h:126)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectRefineRef.cpp",
+     "pattern": "Downsample(Masked)?2x",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: 2x2 decimation of a <= 96 px ROI patch (support-mask weighted for frame A) inside the Stage B.5 refine; not the frame half luma (Stage A consumes P1)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTrajectory.cpp",
+     "pattern": "gNis",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: NIS confidence factor (x 0.25), not a downsample"
     }
    ]
   },
@@ -683,6 +713,12 @@
      "pattern": "^\\s*module\\.SetCutSource\\(AdaptiveDownscale::SceneCutSource\\(\\)\\);$",
      "kind": "false_positive",
      "reason": "WAIVER-X5DUP-FP-ANCHORS: call site binding the scene-product reader to the module; no judgement"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here"
     }
    ],
    "waiver": "WAIVER-JOB1-U7 EXPIRED at B6: the X2 copies are removed (L-B6), U7 measures 0 and the baseline is lowered 6 -> 0 (WAIVER-LB6-U7, gate C3)"
@@ -918,7 +954,14 @@
   },
   "U16": {
    "name": "lighting_fit",
-   "known_false_positive": [],
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit)"
+    }
+   ],
    "blocking": true,
    "baseline_duplicates": 0
   },
@@ -985,6 +1028,12 @@
      "pattern": "^\\s*uint32_t Percentile\\(uint64_t target\\) const$",
      "kind": "false_positive",
      "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [definition]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain"
     }
    ],
    "blocking": true,

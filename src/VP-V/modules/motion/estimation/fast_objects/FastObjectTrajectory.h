@@ -245,5 +245,6 @@ namespace FastObjects
 		float hotspotHeat_[kHotspotGridCells];
 		SessionBallPrior sessionPrior_;
 		uint32_t lastHotspotSuppressed_ = 0;
+		uint32_t lastBirthsRefused_ = 0;   // births refused at the live-track cap in the latest frame
 	};
 }

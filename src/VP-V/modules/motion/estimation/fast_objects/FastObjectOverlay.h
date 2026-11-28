@@ -150,7 +150,7 @@ namespace FastObjects
 			*outFill = DisocclusionFill::None;
 		bool anyPrev = false, anyNext = false, anyNeither = false, anyEither = false;
 
-		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);
+		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds the fixed capacity)
 		int bestIdx = -1;
 		float bestConf = -1.0f;
 		float bestPx = 0.0f, bestPy = 0.0f;
@@ -267,7 +267,7 @@ namespace FastObjects
 		float y,
 		float dilatePx = 2.0f)
 	{
-		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);
+		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds the fixed capacity)
 		for (uint32_t i = 0; i < n; ++i)
 		{
 			const FastObjectTrack& trk = trackSet.tracks[i];
@@ -309,7 +309,7 @@ namespace FastObjects
 		outRois.clear();
 		if (gridW <= 0 || gridH <= 0 || !(blockSize > 0.0) || maxRois == 0)
 			return;
-		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);
+		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds the fixed capacity)
 		const double invBlock = 1.0 / blockSize;
 
 		auto emitBox = [&](double x0, double y0, double x1, double y1)
@@ -366,7 +366,7 @@ namespace FastObjects
 		outAxisX = 0.0f;
 		outAxisY = 0.0f;
 		outStreakLenPx = 0.0f;
-		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);
+		const uint32_t n = std::min(trackSet.count, kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds the fixed capacity)
 		for (uint32_t i = 0; i < n; ++i)
 		{
 			const FastObjectTrack& trk = trackSet.tracks[i];

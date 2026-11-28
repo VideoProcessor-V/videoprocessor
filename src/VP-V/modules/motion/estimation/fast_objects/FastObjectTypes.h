@@ -277,6 +277,7 @@ namespace FastObjects
 		constexpr uint32_t NoStageADiag = 1u << 9;        // L2: the target frame has no Stage A record (never borrowed from another frame)
 		constexpr uint32_t StaleDetection = 1u << 10;     // L1: GPU cells belong to a different frame than the one pushed
 		constexpr uint32_t RepeatFrame = 1u << 11;        // M1: frame t repeats t-1 (cadence repeat): nothing new to resolve
+		constexpr uint32_t NoSharedNoise = 1u << 12;      // U1 shared unit: no shared grain / noise product (P10g) for this frame
 	}
 
 	namespace TrackFlags
@@ -558,6 +559,8 @@ namespace FastObjects
 		uint32_t uncertainTracks = 0;
 		uint32_t coastingTracks = 0;
 		uint32_t predictedTracks = 0;    // H1: causal tracks whose vector is an extrapolation (not used by vector consumers)
+		uint32_t tracksDroppedCap = 0;   // tracks beyond Config::maxTracks this frame (visible, never silent)
+		uint32_t birthsRefusedCap = 0;   // new tracks refused at the live-track cap in the latest frame
 		uint32_t clutterRejected = 0;
 		uint32_t ballisticTracks = 0;
 		uint32_t linearGlideTracks = 0;
@@ -623,6 +626,8 @@ namespace FastObjects
 				return "fast_objects: paused (no detection record for this frame)";
 			if ((abstainReason & AbstainReason::StaleDetection) != 0u)
 				return "fast_objects: paused (detections belong to another frame)";
+			if ((abstainReason & AbstainReason::NoSharedNoise) != 0u)
+				return "fast_objects: paused (no shared grain / noise product)";
 			if ((abstainReason & AbstainReason::RepeatFrame) != 0u)
 				return "fast_objects: repeat frame (nothing new)";
 			if (mode == SchedulerMode::Off)
@@ -641,7 +646,14 @@ namespace FastObjects
 				count, diag.validTracks, diag.predictedTracks, diag.ballisticTracks, diag.linearGlideTracks, diag.impulseTracks,
 				tier, diag.causalMode ? ", causal mode (no look-ahead: vectors predicted, not used)" : "",
 				diag.usedCameraFallback ? ", EVALUATION camera stand-in (not production)" : "");
-			return std::string(buf);
+			std::string s(buf);
+			if (diag.tracksDroppedCap > 0u || diag.birthsRefusedCap > 0u)
+			{
+				char cap[96];
+				std::snprintf(cap, sizeof(cap), ", track cap: %u dropped, %u births refused", diag.tracksDroppedCap, diag.birthsRefusedCap);
+				s += cap;
+			}
+			return s;
 		}
 	};
 
@@ -666,6 +678,12 @@ namespace FastObjects
 		// pair it fills is visible (diag.usedCameraFallback, TrackFlags::kCameraFallback2Dof, FormatStatus "EVALUATION camera
 		// stand-in"). Cost: 2-3 ms CPU per active frame (Gemini M8 eval), only while enabled.
 		bool evaluationCameraStandIn = false;
+		// TEST / EVALUATION REFERENCE ONLY (shared-unit rule U1, check_shared_units; same pattern as the camera stand-in). Stage A's
+		// own MAD noise floor over camera-block temporal differences is a private copy of the shared grain estimate (P10g,
+		// repair/grain_split). Production takes the noise from the shared product (ResidualInput::grainVarMap, or a shared scalar
+		// in uniformGrainSigma); without it the frame abstains visibly (AbstainReason::NoSharedNoise). The MAD floor runs only
+		// with this switch, e.g. in the truth-set harness, which has no P10g producer.
+		bool evaluationNoiseStandIn = false;
 		bool enableFastTwoFrameBirth = true;                       // High-SNR streak-aligned / isolated 2-frame airborne birth promotion (M7-3)
 
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
