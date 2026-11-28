@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Temporal Detail v2 — SOTA #3: Fused RG32F GPU Coded-Grid Chroma Fusion Compute Pipeline
+// Temporal Detail v2 â€” SOTA #3: Fused RG32F GPU Coded-Grid Chroma Fusion Compute Pipeline
 // Modular header (zero bloat in TdV2Gpu.h) operating on packed RG32F (Cb, Cr) at the exact coded
 // chroma grid (cW x cH):
 //   - 4:2:0 coded -> 1/2 x 1/2 = 1/4 luma pixels (~0.3 ms on RTX 3090, ~0.8 ms on RTX 3050 Ti)
@@ -4125,7 +4125,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 
 	struct ChromaGpuOutput
 	{
-		// Signed coded-grid chroma delta output (cW x cH RG32F, storable — required when Mode != Off).
+		// Signed coded-grid chroma delta output (cW x cH RG32F, storable â€” required when Mode != Off).
 		pl_tex outCodedDeltaTex = nullptr;
 
 		// Optional zero-copy delivered apply outputs (ZERO CPU roundtrip in live playback!):
@@ -4388,7 +4388,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				pushOrMergeReq(ucHalfW, ucHalfH, lFmt, 5u);
 			else
 				pushOrMergeReq(ucW, ucH, lFmt, 4u);
-			// Coded-grid RGBA32F (5 — dead bandTmpCr eliminated, freeing 33-133 MiB!): curMH, refMH[0..2], bandTmpCb
+			// Coded-grid RGBA32F (5 â€” dead bandTmpCr eliminated, freeing 33-133 MiB!): curMH, refMH[0..2], bandTmpCb
 			pushOrMergeReq(ucW, ucH, VpSkeleton::TexFormat::RGBA32F, 5u);
 			// Coded-grid R16 (2): refFlags[0..1]
 			pushOrMergeReq(ucW, ucH, VpSkeleton::TexFormat::R16, 2u);
@@ -4518,7 +4518,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			const uint64_t bRGBA32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RGBA32F);
 
 			uint64_t total = 0;
-			const bool leanSkipC2 = (!coarseOnly && cfg.chromaReuseLumaWeights && cfg.enableLeanChromaLumaReuse);
+			const bool leanSkipC2 = (!coarseOnly && cfg.ChromaReusesLumaWeights() && cfg.enableLeanChromaLumaReuse);
 			if (!leanSkipC2)
 			{
 				total += (6u * 2u) * bRGBA32;                // ebPriorTex_
@@ -4546,7 +4546,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				total += dPx * bRG32;                        // inCleanUvTex_
 				total += cPx * bRG32;                        // outCodedDeltaTex_
 				total += dPx * (bRGBA32 + bRG32);            // outDelivUvTex_/outDelivRgbTex_, outDelivDeltaTex_
-				if (cfg.chromaReuseLumaWeights)
+				if (cfg.ChromaReusesLumaWeights())
 					total += (3u * cells) * bRGBA32;         // inLumaCellWeightsTex_
 			}
 			return total;
@@ -4702,6 +4702,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			out.pulldownRepeatSkipped = false;
 			out.realTimeLmOnlyActive = false;
 			out.fastObjectMaskedCells = 0;
+			out.fableLumaWeightsUsed = false;
+			out.fableChromaHeld = false;
 			out.scratchShort = false;
 			out.succeeded = false;
 			out.lastError.clear();
@@ -4921,6 +4923,33 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			}
 			const bool isFadeActive = (effFadeKeep > 0.0 && effFadeKeep < 1.0);
 			const bool effectiveCut = in.isCutOrSpanInvalid || (effFadeKeep <= 0.0);
+			// TD-OPT-1 (1:1 with TdV2ChromaEngine): under the FableEnergy estimator the coded-grid chroma takes the luma
+			// weights; without a valid luma weight texture it is held at received (no refs -> zero delta), visibly. On an
+			// unidentified grid (coarse band only) there is no luma-weight path, so the coarse band keeps its estimator, visibly.
+			const bool fableChroma = cfg_.UsesFableEnergyEstimator();
+			const bool fableLumaWeightsOk = in.lumaCellWeightsTex != nullptr &&
+				in.lumaCellWeightsTex->params.w == 3 * cw && in.lumaCellWeightsTex->params.h == ch;
+			const bool fableChromaHeld = fableChroma && !coarseOnly && !fableLumaWeightsOk;
+			if (fableChroma)
+			{
+				if (coarseOnly)
+				{
+					if (standIns != nullptr)
+						standIns->Engage(StandInKind::FableChromaCoarseCurrent, "TdV2ChromaGpuEngine Branch A");
+				}
+				else if (fableChromaHeld)
+				{
+					out.fableChromaHeld = true;
+					if (standIns != nullptr)
+						standIns->Engage(StandInKind::FableChromaLumaWeightsMissing, "TdV2ChromaGpuEngine: no valid lumaCellWeightsTex");
+				}
+				else
+				{
+					out.fableLumaWeightsUsed = true;
+					if (standIns != nullptr)
+						standIns->Engage(StandInKind::FableChromaLumaWeights, FableFormToken(cfg_.fableForm));
+				}
+			}
 			if (in.isResync)
 			{
 				Reset();
@@ -4942,7 +4971,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				}
 				if (in.isPulldownRepeat)
 					out.pulldownRepeatSkipped = true;
-				if (!effectiveCut)
+				if (!effectiveCut && !fableChromaHeld)
 				{
 					tryAddRef(in.prevPeak, 0, 0);
 					tryAddRef(in.nextPeak, 1, 1);
@@ -4984,7 +5013,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			const float uKb = static_cast<float>(in.matrix.kb);
 			const float uMidCodeAnchor = static_cast<float>(std::ldexp(1.0, cfg_.sourceBits - 1));
 
-			// H2 + HIGH-2: Persistent GPU chroma anchor snapshot helper — allows post-cut frame 0 I-frame seeding
+			// H2 + HIGH-2: Persistent GPU chroma anchor snapshot helper â€” allows post-cut frame 0 I-frame seeding
 			// (effFadeKeep > 0.0 && !isFadeActive) and supports BOTH cW x cH AND dW x dH cleanUvTex (reducing on-the-fly if needed)!
 			auto updateChromaAnchor = [&](int& dispCount, pl_tex snapshotSrcTex) -> bool
 			{
@@ -5893,7 +5922,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			// and ALWAYS compute chroma's own residual variance (sc.diagCb/Cr) & blockOwnU without requiring lumaCellDiagCTex!
 			const bool reuseLumaWeightsGpu =
 				!coarseOnly &&
-				cfg_.chromaReuseLumaWeights &&
+				cfg_.ChromaReusesLumaWeights() &&
 				in.lumaCellWeightsTex != nullptr &&
 				in.lumaCellWeightsTex->params.w == 3 * cw && in.lumaCellWeightsTex->params.h == ch;
 			int lumaSlotForChroma[3] = { -1, -1, -1 };
@@ -6664,7 +6693,7 @@ float td_huber_taper(float diffSq, float diagC)
 			gIn.frameRole = in.frameRole;
 
 			// RED-BUG-6: Upload CPU lumaCellWeights into persistent inLumaCellWeightsTex_ (3*cw x ch RGBA32F) when supplied!
-			if (cfg_.chromaReuseLumaWeights && in.lumaCellWeights != nullptr)
+			if (cfg_.ChromaReusesLumaWeights() && in.lumaCellWeights != nullptr)
 			{
 				const int cellPxUpload = cfg_.cellPx > 0 ? cfg_.cellPx : kCanonicalBlockPx;
 				const int uCw = (in.lumaW + cellPxUpload - 1) / cellPxUpload;
@@ -6816,6 +6845,8 @@ float td_huber_taper(float diffSq, float diagC)
 			res.usedNorm16ChromaL = gOut.usedNorm16ChromaL;
 			res.usedNorm16ChromaMH = gOut.usedNorm16ChromaMH;
 			res.usedLeanLumaReuse = gOut.usedLeanLumaReuse;
+			res.fableLumaWeightsUsed = gOut.fableLumaWeightsUsed;
+			res.fableChromaHeld = gOut.fableChromaHeld;
 			res.reusedLumaMotionGate = gOut.reusedLumaMotionGate;
 			res.anchorReset = gOut.anchorReset;
 			res.flashAbstained = gOut.flashAbstained;

@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Temporal Detail v2 — Stage TD-S5 + TD-S5-OPT (2026-11-23_TD-consolidated-plan.md s3.2 TD-S5):
+// Temporal Detail v2 â€” Stage TD-S5 + TD-S5-OPT (2026-11-23_TD-consolidated-plan.md s3.2 TD-S5):
 // Optimized libplacebo Compute Dispatch Wrapper & WARP-Testable GPU Engine:
 //   - Mirrors TdV2ReferenceEngine (TD-S3), TdV2BlendMath (TD-S1), and TdV2Chroma apply (TD-S4)
 //     across 4 optimized compute stages ("td_v2_p1_*", "td_v2_p2a_*", "td_v2_p2b_*", "td_v2_p3_*", "td_v2_p4_*")
@@ -10,7 +10,7 @@
 //       1. LDS-tiled single-loop separable blurs (kPass1BandH / kPass1BandV, FP32)
 //       2. 2-stage coalesced LDS cell reduction + fused Focus Guard (kPass2CellStats -> kPass2MergeAndSolve, Chan-Pebay merge, FP32)
 //       3. Compact Preset::RealTime band storage (SC-05 trade-off: half-res 2x2 area-reduced FP32 RG32F (L,D3) via U2 HalfSigma
-//          + full-res FP32 RG32F (M,H); ALL band storage & moment inputs stay strictly FP32 per plan L60 — never FP16!
+//          + full-res FP32 RG32F (M,H); ALL band storage & moment inputs stay strictly FP32 per plan L60 â€” never FP16!
 //          Preset::Reference retains full-res RGBA32F parity <= 1e-3 10-bit codes)
 //       4. Single-dispatch fused Pass 4 (kPass4FusedApplyGuard: 5 dispatches -> 1, eliminates ownGrain/candOut/guardFine scratch;
 //          Mode::Shadow skips out_y imageStore completely)
@@ -22,9 +22,9 @@
 //   - Shared ScratchArena (kArenaScope = 0x0402, kArenaOwner = "temporal_detail_v2", Tier::T1):
 //     acquires ALL per-frame intermediate GPU scratch textures via RAII ArenaScopeGuard.
 //     Any arena shortage fails visibly (scratchShort = true, StandInKind::GpuScratchShortage,
-//     carry reset, succeeded = false — ZERO silent fallback to private textures!).
+//     carry reset, succeeded = false â€” ZERO silent fallback to private textures!).
 //   - VRAM governor declaration via MakeVramUser() under VpSkeleton::kUserTemporalDetail.
-//   - Persistent GPU carryCleanTex_ (strictly grain-free — NEVER receives Layer-4 add-back),
+//   - Persistent GPU carryCleanTex_ (strictly grain-free â€” NEVER receives Layer-4 add-back),
 //     reset cleanly on cut / span-invalid / resolution change / scratch shortage / Release(gpu).
 //
 // Header-only, C++14/17, no Windows headers.
@@ -761,7 +761,7 @@ namespace Gpu
 					&inRegionFocusTex_, &inRegionPriorsTex_, &inEdgeMapTex_, &cellRegionAuxTex_, &cellRefBandEnergyTex_, &bandRingFiniteTex_,
 					&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
-					&outLumaCellDiagCTex_, &outLumaMotionGateTex_,
+					&outLumaCellDiagCTex_, &outLumaMotionGateTex_, &diagExportTex_,
 					&ebPriorTex_, &ebPriorRawTex_, &ebScratchTex_, &ebHistTex_[0], &ebHistTex_[1], &counterSummaryTex_[0], &counterSummaryTex_[1], &prevRoleStatsTex_[0], &prevRoleStatsTex_[1], &prevRoleStatsTex_[2],
 					&dummySampledTex_[0], &dummySampledTex_[1], &dummySampledTex_[2], &dummySampledTex_[3],
 					&anchorCleanTex_, &anchorBarredTex_[0], &anchorBarredTex_[1], &anchorPrecTex_[0], &anchorPrecTex_[1], &cellDriftTex_,
@@ -790,7 +790,7 @@ namespace Gpu
 					&inRegionFocusTex_, &inRegionPriorsTex_, &inEdgeMapTex_, &cellRegionAuxTex_, &cellRefBandEnergyTex_, &bandRingFiniteTex_,
 					&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
-					&outLumaCellDiagCTex_, &outLumaMotionGateTex_,
+					&outLumaCellDiagCTex_, &outLumaMotionGateTex_, &diagExportTex_,
 					&chromaCodedDeltaTex_, &chromaDelivUvTex_, &chromaDelivRgbTex_,
 					&chromaOutUvTex_, &chromaOutRgbTex_, &chromaOutDeltaTex_ })
 				{
@@ -839,7 +839,7 @@ namespace Gpu
 			return ArenaRequests(gpu, w, h, cfg.cellPx, cfg.preset, ShouldUseNorm16Bands(cfg));
 		}
 
-		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth — zero drift!).
+		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth â€” zero drift!).
 		static uint64_t EstimatedScratchVramBytes(
 			int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
 			bool useNorm16Bands = false)
@@ -905,7 +905,7 @@ namespace Gpu
 		// Persistent TD-owned VRAM bytes at w x h (persistent carryCleanTex_ + all 8 persistent cell-grid IO/output
 		// textures + Reference CPU staging/readback or RealTime fallback internal outputs + optional cached chroma).
 		// Strictly excludes ArenaRequests scratch textures (budgeted separately under kUserScratchArena /
-		// kUserScratchArenaExtra — zero double-counting!).
+		// kUserScratchArenaExtra â€” zero double-counting!).
 		// Note (LOW-1): Preset::RealTime targets zero-copy ProcessFrameGpu; callers invoking CPU-staging ProcessFrame
 		// under Preset::RealTime pass includeCpuStagingInputs = true to budget engine-owned in*Tex_ staging planes too.
 		static uint64_t EstimatedPersistentVramBytes(
@@ -1043,7 +1043,7 @@ namespace Gpu
 				includeRealTimeInternalOutputs, includeCpuStagingInputs,
 				cfg.enableTwoFrameSameRoleStatsPool,
 				cfg.enableAnchoredCarry,
-				cfg.chromaReuseLumaWeights,
+				cfg.ChromaReusesLumaWeights(),
 				cfg.enableRegionTailoring || cfg.enableRegionDeband,
 				cfg.enableBandRingCache,
 				ShouldUseNorm16Bands(cfg));
@@ -2068,6 +2068,7 @@ namespace Gpu
 			p.outLumaCellDiagCTex = out.lumaCellDiagCTex;
 			p.outLumaMotionGateTex = out.lumaMotionGateTex;
 			p.readbackCellDiag = out.readbackCellDiagnostics;
+			p.exportCellDiag = in.exportCellDiagnostics;
 
 			CoreDispatchOutcome oc{};
 			if (!ExecuteGpuCore(gpu, dispatch, p, refSpecs, arena, oc, standIns))
@@ -2077,6 +2078,12 @@ namespace Gpu
 				out.lastError = lastError_;
 				out.succeeded = false;
 				return false;
+			}
+			out.fableEnergyEstimatorActive = oc.fableEnergyEstimatorActive;
+			if (in.exportCellDiagnostics)
+			{
+				out.diagCellC = std::move(oc.diagCellC);
+				out.diagOwnCkk = std::move(oc.diagOwnCkk);
 			}
 
 			out.dispatchCount = oc.dispatches;
@@ -2776,6 +2783,7 @@ namespace Gpu
 			p.outGuardCellTex = outGuardCellTex_;
 			p.outWarpDiagTex = outWarpDiagTex_;
 			p.readbackCellDiag = true;
+			p.exportCellDiag = in.exportCellDiagnostics;
 
 			CoreDispatchOutcome oc{};
 			if (!ExecuteGpuCore(gpu, dispatch, p, refSpecs, arena, oc, standIns))
@@ -2785,6 +2793,12 @@ namespace Gpu
 				res.lastError = lastError_;
 				res.succeeded = false;
 				return res;
+			}
+			res.fableEnergyEstimatorActive = oc.fableEnergyEstimatorActive;
+			if (in.exportCellDiagnostics)
+			{
+				res.diagCellC = std::move(oc.diagCellC);
+				res.diagOwnCkk = std::move(oc.diagOwnCkk);
 			}
 
 			res.dispatchCount = oc.dispatches;
@@ -3267,6 +3281,7 @@ namespace Gpu
 			pl_tex outLumaCellDiagCTex = nullptr;
 			pl_tex outLumaMotionGateTex = nullptr;
 			bool readbackCellDiag = false;
+			bool exportCellDiag = false;          // TD-OPT-2: read back per-cell c / own-cell C_kk (Step-0 harness only)
 		};
 
 		struct CoreDispatchOutcome
@@ -3291,8 +3306,12 @@ namespace Gpu
 			size_t dpbKalmanUpdatedCells = 0;
 			bool fadeFrozenBank = false;
 			bool realTimeLmOnlyActive = false;
+			bool fableEnergyEstimatorActive = false;
 			size_t fastObjectMaskedCells = 0;
 			std::vector<TdMapsView::Block> tdMaps;
+			// TD-OPT-2: host-side copies of the exported per-cell c / own-cell C_kk (exportCellDiagnostics only).
+			std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagCellC;
+			std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagOwnCkk;
 		};
 
 		struct ScratchSet
@@ -3778,6 +3797,11 @@ namespace Gpu
 			oc.realTimeLmOnlyActive = cfg_.realTimeLmOnly;
 			if (cfg_.realTimeLmOnly && standIns != nullptr)
 				standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2GpuEngine RealTime L+M-only tier active (H-band untouched)");
+			// TD-OPT-1: Fable band-energy estimator selected (1:1 with TdV2ReferenceEngine, visible with its form).
+			const bool fableMode = cfg_.UsesFableEnergyEstimator();
+			oc.fableEnergyEstimatorActive = fableMode;
+			if (fableMode && standIns != nullptr)
+				standIns->Engage(StandInKind::FableEnergyEstimatorActive, FableFormToken(cfg_.fableForm));
 
 			if (!Detail::EnsureTex(gpu, cellRefBandEnergyTex_, 2 * cw, ch, fmtRGBA32, true, true, false, false) ||
 			    !Detail::EnsureTex(gpu, bandRingFiniteTex_, 3, 1, fmtR32, true, true, true, false) ||
@@ -3961,13 +3985,16 @@ namespace Gpu
 			const float uXform8x8 = runDctPocs ? 1.0f : 0.0f;
 			const float uPixelBoundKappa = static_cast<float>(ClampPixelBoundKappa(cfg_.pixelBoundKappa));
 			const float uEnableJointBound = cfg_.enableJointCrossBandBound ? 1.0f : 0.0f;
-			const float uUseEmpiricalU = (cfg_.enableA2eEmpiricalPrior && !p.transformIdentified8x8) ? 1.0f : 0.0f;
+			// TD-OPT-1: under the FableEnergy estimator the block own-error U is the mean active c whenever the transform is
+			// unknown (A2e bypassed; 1:1 with TdV2ReferenceEngine), and the luma moments are strictly 1x1 own-cell.
+			const float uUseEmpiricalU = (fableMode ? !p.transformIdentified8x8
+			                                        : (cfg_.enableA2eEmpiricalPrior && !p.transformIdentified8x8)) ? 1.0f : 0.0f;
 			const float uUseA2ePrior = (cfg_.enableA2eEmpiricalPrior && !p.transformIdentified8x8 && !p.hasStepPrior) ? 1.0f : 0.0f;
 			const float uPocsIters = static_cast<float>((std::max)(1, (std::min)(2, cfg_.cellProjIterations)));
 			const float uResidualMode = (cfg_.residualMode == ResidualMode::Strict) ? 1.0f : 0.0f;
-			const float uPoolRL = static_cast<float>(cfg_.PoolRadiusForBand(0));
-			const float uPoolRM = static_cast<float>(cfg_.PoolRadiusForBand(1));
-			const float uPoolRH = static_cast<float>(cfg_.PoolRadiusForBand(2));
+			const float uPoolRL = static_cast<float>(cfg_.EstimatorPoolRadiusForBand(0));
+			const float uPoolRM = static_cast<float>(cfg_.EstimatorPoolRadiusForBand(1));
+			const float uPoolRH = static_cast<float>(cfg_.EstimatorPoolRadiusForBand(2));
 			const float uEnableEbShrink = cfg_.enableEmpiricalBayesShrinkage ? 1.0f : 0.0f;
 			const float uActivityTexFloor = static_cast<float>(2.0 * (gains.mid + gains.fine) * baseQuantVar);
 			const float uEstimator = static_cast<float>(static_cast<int>(cfg_.StackedEstimator())); // FableEnergy reads as A3 here
@@ -4070,7 +4097,7 @@ namespace Gpu
 					return failCore("td_v2_p1_motion_gate dispatch failed", StandInKind::GpuDispatchFailed);
 				}
 				// Pass 3A: Export lifetime-safe persistent luma motion gate for Chroma reuse (avoids redundant c1_motion_gate!).
-				if ((cfg_.chromaReuseLumaWeights && cfg_.enableLeanChromaLumaReuse) || p.outLumaMotionGateTex != nullptr)
+				if ((cfg_.ChromaReusesLumaWeights() && cfg_.enableLeanChromaLumaReuse) || p.outLumaMotionGateTex != nullptr)
 				{
 					pl_tex dstMg = p.outLumaMotionGateTex;
 					if (!dstMg && Detail::EnsureTex(gpu, outLumaMotionGateTex_, 3 * cw, ch, fmtRGBA32, true, true, false, false))
@@ -4796,10 +4823,28 @@ namespace Gpu
 			pl_tex cellDriftBind = hasCellDriftTex ? cellDriftTex_ : dummySampledTex_[1];
 			const bool sameCleanRec = (p.curCleanTex == p.recYTex);
 			const float uSameCleanRec = sameCleanRec ? 1.0f : 0.0f;
+			// TD-OPT-1: the FableEnergy c per cell/band/ref is written by Pass 2A into the (in this mode idle) EB scratch
+			// (3*cw x ch RGBA32F, already budgeted in EstimatedPersistentVramBytes) and read by Pass 2B.
+			if (fableMode && !Detail::EnsureTex(gpu, ebScratchTex_, 3 * cw, ch, fmtRGBA32, true, true, false, false))
+			{
+				resetCarryIfActive();
+				return failCore("TdV2GpuEngine Fable c texture (ebScratchTex_) alloc failed", StandInKind::GpuDispatchFailed);
+			}
 			{
 				std::string p2aHdr = staticGeom + norm16Defines + phaseADefine;
 				if (checkerboardStats)
 					p2aHdr += VpvGpu::DefineInt("TD_CHECKERBOARD_STATS", 1);
+				p2aHdr += VpvGpu::DefineInt("TD_FABLE_ENERGY", fableMode ? 1 : 0);
+				if (fableMode)
+				{
+					p2aHdr += VpvGpu::DefineInt("TD_FABLE_FORM", static_cast<int>(cfg_.fableForm));
+					p2aHdr += VpvGpu::Define("TD_FABLE_Z", ForensicGopCadenceLock::kMinLockSeparationZ);
+					p2aHdr += VpvGpu::Define("TD_FABLE_CORR_AREA_L", EffectiveSampleCorrAreaForBand(0));
+					p2aHdr += VpvGpu::Define("TD_FABLE_CORR_AREA_M", EffectiveSampleCorrAreaForBand(1));
+					p2aHdr += VpvGpu::Define("TD_FABLE_CORR_AREA_H", EffectiveSampleCorrAreaForBand(2));
+					p2aHdr += VpvGpu::Define("TD_GAIN_LOW", gains.low);
+					p2aHdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
+				}
 				p2aHdr += VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0);
 				p2aHdr += VpvGpu::DefineInt("TD_NEED_LUMA_STATS", (cfg_.enableEdgeAwareWeightUpsample || cfg_.enableRegionTailoring || cfg_.enableRegionDeband) ? 1 : 0);
 				p2aHdr += VpvGpu::DefineInt("TD_NEED_REGION_AUX", anyRegionFeature ? 1 : 0);
@@ -4819,6 +4864,8 @@ namespace Gpu
 					p2aHdr += Shaders::kHalfBandSamplerHelper;
 				p2aHdr += Shaders::kBandFetchHelpers;
 				p2aHdr += Shaders::kPass2CellStatsHeader;
+				if (fableMode)
+					p2aHdr += Shaders::kPass2FableEnergyHelpers;
 
 				pl_shader_var v2a[24] = {
 					VpvGpu::Var("u_k", &uK),
@@ -4847,15 +4894,27 @@ namespace Gpu
 					VpvGpu::Var("u_has_region_focus", &uHasRegionFocus)
 				};
 				const bool p2aBindRegionFocus = anyRegionFeature || hasRegionFocus;
-				const int nV2a = p2aBindRegionFocus ? 24 : 23;
-				const size_t shmemP2a = (1950u + 64u + 4u) * sizeof(float);
+				const int nV2aBase = p2aBindRegionFocus ? 24 : 23;
+				// TD-OPT-1: FableEnergy adds the P10g PSD shape uniforms (grain term per band) after the base list.
+				pl_shader_var v2aAll[27] = {};
+				int nV2a = 0;
+				for (int vi = 0; vi < nV2aBase; ++vi)
+					v2aAll[nV2a++] = v2a[vi];
+				if (fableMode)
+				{
+					v2aAll[nV2a++] = VpvGpu::Var("u_psd_low", &uPsdLow);
+					v2aAll[nV2a++] = VpvGpu::Var("u_psd_mid", &uPsdMid);
+					v2aAll[nV2a++] = VpvGpu::Var("u_psd_fine", &uPsdFine);
+				}
+				// LDS: 30 stride-65 rows of d moments (+ 15 rows of x moments under FableEnergy) + 64 mask words + 4 meta.
+				const size_t shmemP2a = ((fableMode ? 2925u : 1950u) + 64u + 4u) * sizeof(float);
 				// Distinct dummy texture (sc.cellWeights is unused in Pass 2A) when curCleanTex aliases recYTex.
 				pl_tex p2aCurCleanBind = sameCleanRec ? sc.cellWeights : p.curCleanTex;
 				pl_tex p2aRegionFocusBind = hasRegionFocus ? regionFocusTex : dummySampledTex_[2];
 
 				bool ok2a = false;
 				const std::string p2aBody = Shaders::BuildPass2CellStatsBody();
-				pl_shader_desc d2a[21] = {};
+				pl_shader_desc d2a[22] = {};
 				int nD2a = 0;
 				if (!compactBands)
 				{
@@ -4890,7 +4949,9 @@ namespace Gpu
 				d2a[nD2a++] = VpvGpu::Storage("cell_ref_energy", cellRefBandEnergyTex_);
 				d2a[nD2a++] = VpvGpu::Storage("warp_diag", dstWarpDiag);
 				d2a[nD2a++] = VpvGpu::Storage("cell_stats", sc.cellStats);
-				ok2a = runPass("td_v2_p2a_cell_stats", p2aHdr, p2aBody.c_str(), d2a, nD2a, v2a, nV2a, cw, ch, 16, 4, shmemP2a);
+				if (fableMode)
+					d2a[nD2a++] = VpvGpu::Storage("cell_fable_c", ebScratchTex_);
+				ok2a = runPass("td_v2_p2a_cell_stats", p2aHdr, p2aBody.c_str(), d2a, nD2a, v2aAll, nV2a, cw, ch, 16, 4, shmemP2a);
 				if (!ok2a)
 				{
 					resetCarryIfActive();
@@ -4912,8 +4973,9 @@ namespace Gpu
 			if (!p.isPulldownRepeat)
 				elapsedSec_ += (1.0 / frameHzGpu);
 			int roleSlot = -1;
-			if (p.fadeKeep < 1.0)
+			if (p.fadeKeep < 1.0 || fableMode)
 			{
+				// TD-OPT-1: the FableEnergy estimator is strictly own-cell, current frame (no 2-frame statistics pooling).
 				for (int r = 0; r < 3; ++r)
 					hasPrevRoleStats_[r] = false;
 			}
@@ -4981,6 +5043,8 @@ namespace Gpu
 			{
 				std::string p2bSharedHdr = staticGeom;
 				p2bSharedHdr += VpvGpu::DefineInt("TD_NEED_REGION_AUX", anyRegionFeature ? 1 : 0);
+				p2bSharedHdr += VpvGpu::DefineInt("TD_FABLE_ENERGY", fableMode ? 1 : 0);
+				p2bSharedHdr += VpvGpu::DefineInt("TD_EXPORT_CELL_DIAG", p.exportCellDiag ? 1 : 0);
 				p2bSharedHdr += VpvGpu::Define("TD_GAIN_LOW", gains.low);
 				p2bSharedHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				p2bSharedHdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
@@ -5003,7 +5067,8 @@ namespace Gpu
 				p2bSharedHdr += Shaders::kCoreHelpers;
 				p2bSharedHdr += Shaders::kPass2MergeSolveHeader;
 
-				const bool needEbPrior = cfg_.enableEmpiricalBayesShrinkage || cfg_.enableA2eEmpiricalPrior;
+				// TD-OPT-1: the A2e prior / EB passes are bypassed by the FableEnergy estimator (eb_prior stays invalid).
+				const bool needEbPrior = !fableMode && (cfg_.enableEmpiricalBayesShrinkage || cfg_.enableA2eEmpiricalPrior);
 				const bool useGpuEbHist = !p.readbackCellDiag && compactBands;
 				float ebBuf[24] = {}; // 3 bands x 2 activity classes x 4 floats (U, tauSq, valid, cnt)
 				bool ebPriorUpdatedOnGpu = false;
@@ -5207,9 +5272,23 @@ namespace Gpu
 				float uSolverMode = (cfg_.solverMode == SolverMode::LegacyClipRescale) ? 1.0f : 0.0f;
 
 				pl_tex regionPriorsBind = hasRegionPriors ? regionPriorsTex : dummySampledTex_[3];
-				pl_shader_desc d2b[15] = {};
+				// TD-OPT-2: per-cell export target (3*cw x 2*ch RGBA32F), allocated, cleared (solved = 0) and bound only when the
+				// harness asks; Pass 2B writes the solved bands.
+				if (p.exportCellDiag)
+				{
+					const std::vector<float> zeros(static_cast<size_t>(3 * cw) * static_cast<size_t>(2 * ch) * 4u, 0.0f);
+					if (!Detail::EnsureTex(gpu, diagExportTex_, 3 * cw, 2 * ch, fmtRGBA32, true, true, true, true) ||
+					    !Detail::UploadFloats(gpu, diagExportTex_, zeros.data()))
+					{
+						resetCarryIfActive();
+						return failCore("TdV2GpuEngine cell diagnostic export texture alloc/clear failed", StandInKind::GpuDispatchFailed);
+					}
+				}
+				pl_shader_desc d2b[17] = {};
 				int nD2b = 0;
 				d2b[nD2b++] = VpvGpu::Sampled("cell_stats", sc.cellStats);
+				if (fableMode)
+					d2b[nD2b++] = VpvGpu::Sampled("cell_fable_c", ebScratchTex_);
 				d2b[nD2b++] = VpvGpu::Sampled("prev_cell_stats", prevStatsBind);
 				d2b[nD2b++] = VpvGpu::Sampled("eb_prior", ebPriorTex_);
 				d2b[nD2b++] = VpvGpu::Sampled("cell_focus", sc.cellFocus);
@@ -5227,6 +5306,8 @@ namespace Gpu
 				d2b[nD2b++] = VpvGpu::Storage("cell_diag_c", sc.cellDiagC);
 				d2b[nD2b++] = VpvGpu::Storage("td_maps", dstTdMaps);
 				d2b[nD2b++] = VpvGpu::Storage("cell_diag_flags", dstDiagFlags);
+				if (p.exportCellDiag)
+					d2b[nD2b++] = VpvGpu::Storage("cell_diag_export", diagExportTex_);
 				const float uEnableDpbBankV2 = cfg_.enableDpbDetailBankV2 ? 1.0f : 0.0f;
 				const float uEnableDpbVoter = (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbAgreementVoter) ? 1.0f : 0.0f;
 				pl_shader_var v2b[44] = {
@@ -5282,11 +5363,53 @@ namespace Gpu
 					return failCore("td_v2_p2b_merge_solve dispatch failed", StandInKind::GpuDispatchFailed);
 				}
 
+				// TD-OPT-2: read back the per-cell final c and own-cell C_kk into the CPU layout [band][ref slot][cell] with the
+				// CPU's NaN convention (NaN = band not solved in that cell, or ref slot k >= K; else c = 0 on an inactive ref).
+				if (p.exportCellDiag)
+				{
+					std::vector<float> ex(static_cast<size_t>(3 * cw) * static_cast<size_t>(2 * ch) * 4u, 0.0f);
+					if (!Detail::DownloadFloats(gpu, diagExportTex_, ex.data()))
+					{
+						resetCarryIfActive();
+						return failCore("TdV2GpuEngine cell diagnostic export download failed", StandInKind::GpuDispatchFailed);
+					}
+					const double nanV = std::numeric_limits<double>::quiet_NaN();
+					for (int b = 0; b < 3; ++b)
+					{
+						for (int k = 0; k < kMaxBlendRefs; ++k)
+						{
+							oc.diagCellC[b][k].assign(numCells, nanV);
+							oc.diagOwnCkk[b][k].assign(numCells, nanV);
+						}
+					}
+					const size_t rowFloats = static_cast<size_t>(3 * cw) * 4u;
+					for (int cy = 0; cy < ch; ++cy)
+					{
+						for (int cx = 0; cx < cw; ++cx)
+						{
+							const size_t ci = static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx);
+							for (int b = 0; b < 3; ++b)
+							{
+								const size_t col = (static_cast<size_t>(b) * static_cast<size_t>(cw) + static_cast<size_t>(cx)) * 4u;
+								const size_t t0 = static_cast<size_t>(cy) * rowFloats + col;
+								const size_t t1 = static_cast<size_t>(ch + cy) * rowFloats + col;
+								if (!(ex[t0 + 3u] > 0.5f))
+									continue;
+								for (int k = 0; k < K && k < kMaxGpuRefs; ++k)
+								{
+									oc.diagCellC[b][k][ci] = static_cast<double>(ex[t0 + static_cast<size_t>(k)]);
+									oc.diagOwnCkk[b][k][ci] = static_cast<double>(ex[t1 + static_cast<size_t>(k)]);
+								}
+							}
+						}
+					}
+				}
+
 				// Plan 6.6 / CHR-HIGH-3: Export lifetime-safe persistent luma cell weights & explicit RefRole metadata.
 				lastLumaActiveRefCount_ = K;
 				for (int i = 0; i < 3; ++i)
 					lastLumaRefRoles_[i] = (i < K) ? refSpecs[static_cast<size_t>(i)].refRole : -1;
-				if (cfg_.chromaReuseLumaWeights || p.outLumaCellWeightsTex != nullptr)
+				if (cfg_.ChromaReusesLumaWeights() || p.outLumaCellWeightsTex != nullptr)
 				{
 					pl_tex dstLw = p.outLumaCellWeightsTex;
 					if (!dstLw && Detail::EnsureTex(gpu, outLumaCellWeightsTex_, 3 * cw, ch, fmtRGBA32, true, true, false, false))
@@ -5305,7 +5428,7 @@ namespace Gpu
 						}
 					}
 				}
-				if ((cfg_.chromaReuseLumaWeights && cfg_.enableLeanChromaLumaReuse) || p.outLumaCellDiagCTex != nullptr)
+				if ((cfg_.ChromaReusesLumaWeights() && cfg_.enableLeanChromaLumaReuse) || p.outLumaCellDiagCTex != nullptr)
 				{
 					pl_tex dstLd = p.outLumaCellDiagCTex;
 					if (!dstLd && Detail::EnsureTex(gpu, outLumaCellDiagCTex_, 3 * cw, ch, fmtRGBA32, true, true, false, false))
@@ -5351,7 +5474,7 @@ namespace Gpu
 
 			// ---- PASS 3A: Spatial-Only Weight Interpolation + 3-Sigma Huber Taper + Honest Output Limit (TD-U3) ----
 			// Hardware-profiled RTX 3050 Ti optimal: separate p3_blend_bound (2,468 B default-OFF LDS = 100% SM occupancy!)
-			// + p4_fused_apply_guard (6,856 B LDS when sameCleanRec = 4 WGs/SM!) — zero 22x22 halo blend duplication!
+			// + p4_fused_apply_guard (6,856 B LDS when sameCleanRec = 4 WGs/SM!) â€” zero 22x22 halo blend duplication!
 			const bool runSmoothGuard = cfg_.enableSmoothLayer4Guard && cfg_.ModifiesPixels() && !cfg_.realTimeLmOnly;
 			{
 				const bool enableDpbEnvClamp = cfg_.enableDpbDetailBankV2 && cfg_.enableDpbNeighborhoodEnvelopeClamp;
@@ -6422,6 +6545,9 @@ float td_fine_hp_warp_gain(vec2 mv)
 		pl_tex outLumaMotionGateTex_ = nullptr;
 		int lastLumaRefRoles_[3] = { 0, 1, 2 };
 		int lastLumaActiveRefCount_ = 0;
+		// TD-OPT-2: Step-0 harness per-cell export (3*cw x 2*ch RGBA32F), allocated only when exportCellDiagnostics is
+		// requested (harness-only, never in a render loop, so it is not part of the governor budget).
+		pl_tex diagExportTex_ = nullptr;
 
 		// TD-U4 + M-9 + Speedup #2: Compact 3x2 EB prior, 3*cw x ch EB prep scratch, GPU rolling-median ring (2 x 32x6),
 		// 2-slot counter summary ring, + optional 2-frame same-role stats snapshots.

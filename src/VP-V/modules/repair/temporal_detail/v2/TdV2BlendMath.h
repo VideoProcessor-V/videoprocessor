@@ -892,14 +892,21 @@ namespace TdV2
 	//   sigma_L = kSigmaBase (2.5 px) -> 2*pi*sigma_L^2 ~= 39.27 px^2 (~6.52/cell, ~163 per 5x5 pool)
 	//   sigma_M = kSigmaFine (1.0 px) -> 2*pi*sigma_M^2 ~=  6.28 px^2 (~40.7/cell, ~367 per 3x3 pool)
 	//   sigma_H = 0.5 px (Nyquist half-pixel correlation floor) -> 2*pi*(0.5)^2 = pi/2 (~163/cell)
+	// Correlation area 2 pi sigma_b^2 (px^2) of one effectively independent sample of band b (shared by the CPU engines and,
+	// as host-computed shader defines, by the GPU passes that need it).
+	inline double EffectiveSampleCorrAreaForBand(int band)
+	{
+		const double sigma = (band == 0)
+			? VpUnit::BandFromBase::kSigmaBase
+			: ((band == 1) ? VpUnit::BandFromBase::kSigmaFine : 0.5);
+		return 2.0 * kDctPi * sigma * sigma;
+	}
+
 	inline double EffectiveSamplesForBand(int band, double sampleCountPx)
 	{
 		if (!std::isfinite(sampleCountPx) || sampleCountPx <= 0.0)
 			return 1.0;
-		const double sigma = (band == 0)
-			? VpUnit::BandFromBase::kSigmaBase
-			: ((band == 1) ? VpUnit::BandFromBase::kSigmaFine : 0.5);
-		const double corrArea = 2.0 * kDctPi * sigma * sigma;
+		const double corrArea = EffectiveSampleCorrAreaForBand(band);
 		const double nEff = sampleCountPx / corrArea;
 		return (std::isfinite(nEff) && nEff > 1.0) ? nEff : 1.0;
 	}
@@ -1053,6 +1060,107 @@ namespace TdV2
 		const double cleanCur = (std::max)(0.0, curBandEnergy - gTerm);
 		const double deficit = cleanRef - cleanCur;
 		return (std::isfinite(deficit) && deficit > 0.0) ? deficit : 0.0;
+	}
+
+	// ---- TD-OPT-1: Fable 5.2 own-cell band-energy estimator (owner rulings 2026-11-28 s5; Fable consult s4 Q1d) ----
+	// Inputs are measured on the SAME aligned own-cell pixels as ownCkk for one band b and one active reference k
+	// (x = current clean band, y = aligned reference clean band; the caller passes cell-centred moments on the coarse band L
+	// so the DC level never dominates, raw second moments on the zero-mean detail bands M and H):
+	//   ex = <x, x>,  ey = <y, y>,  m = <x, y>,  g = retainedGrainVar * bandShare * psdScale (subtracted from BOTH energies and
+	//   floored at 0, exactly as EstimateEnergyDeficitC):
+	//     Antisymmetric: c = (ey - g)+ - (ex - g)+                 (= EstimateEnergyDeficitC: take only what the reference has EXTRA)
+	//     Full:          c = (ey - g)+ - m                         (= <y, y - x>, the least-squares-codec model c)
+	//     MinGuarded:    c = (ey - g)+ - max((ex - g)+, m)          (never averages equals, never above the Full c)
+	//   Derived margin (no new constant): c = max(0, c - z * se) with se = sqrt(2 (ex^2 + ey^2 - 2 m^2) / nEff), the sampling
+	//   standard deviation of mean(y^2) - mean(x^2) for jointly Gaussian x, y over nEff independent samples (Var(mean x^2) =
+	//   2 ex^2 / n, Var(mean y^2) = 2 ey^2 / n, Cov = 2 m^2 / n); ex^2 + ey^2 - 2 m^2 >= 0 by Cauchy-Schwarz. z is the caller's
+	//   kMinLockSeparationZ (2.0). Finally 0 <= c <= C_kk (cKk = the solver's own-cell C_kk).
+	// Any non-finite input abstains (0.0), so a bad cell can never import.
+	inline double EstimateFableEnergyC(
+		FableForm form,
+		double ex,
+		double ey,
+		double m,
+		double retainedGrainVar,
+		double bandShare,
+		double psdScale,
+		double nEff,
+		double z,
+		double cKk)
+	{
+		if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(m) || !std::isfinite(retainedGrainVar) ||
+		    !std::isfinite(bandShare) || !std::isfinite(psdScale) || !std::isfinite(nEff) || !std::isfinite(z) ||
+		    !std::isfinite(cKk))
+		{
+			return 0.0;
+		}
+		const double exP = ex > 0.0 ? ex : 0.0;
+		const double eyP = ey > 0.0 ? ey : 0.0;
+		const double gTerm = (std::max)(0.0, retainedGrainVar) * (std::max)(0.0, bandShare) * (std::max)(0.0, psdScale);
+		const double cleanX = (std::max)(0.0, exP - gTerm);
+		const double cleanY = (std::max)(0.0, eyP - gTerm);
+		double c = 0.0;
+		switch (form)
+		{
+		case FableForm::Antisymmetric:
+			c = EstimateEnergyDeficitC(eyP, exP, retainedGrainVar, bandShare, psdScale);
+			break;
+		case FableForm::Full:
+			c = cleanY - m;
+			break;
+		case FableForm::MinGuarded:
+			c = cleanY - (std::max)(cleanX, m);
+			break;
+		}
+		const double effN = nEff > 1.0 ? nEff : 1.0;
+		const double varDiff = 2.0 * (exP * exP + eyP * eyP - 2.0 * m * m) / effN;
+		const double se = (std::isfinite(varDiff) && varDiff > 0.0) ? std::sqrt(varDiff) : 0.0;
+		c -= (z > 0.0 ? z : 0.0) * se;
+		if (!std::isfinite(c) || c <= 0.0)
+			return 0.0;
+		const double cap = cKk > 0.0 ? cKk : 0.0;
+		return c < cap ? c : cap;
+	}
+
+	// Own-cell band moments for EstimateFableEnergyC from the raw own-cell sums over n pixels of x (current band) and
+	// d_k = x - y_k: sx = sum x, sxx = sum x^2, sxd = sum x d_k, sd = sum d_k, sdd = sum d_k^2. centred == true (coarse band L)
+	// removes the cell means (variance / covariance form), else raw second moments (detail bands M, H):
+	//   ex = E[x^2], ey = E[(x - d)^2] = ex - 2 E[x d] + E[d^2], m = E[x (x - d)] = ex - E[x d].
+	struct FableOwnMoments
+	{
+		double ex = 0.0;
+		double ey = 0.0;
+		double m = 0.0;
+		bool valid = false;
+	};
+
+	inline FableOwnMoments FableMomentsFromOwnSums(
+		double n, double sx, double sxx, double sxd, double sd, double sdd, bool centred)
+	{
+		FableOwnMoments r;
+		if (!(n > 0.0) || !std::isfinite(sx) || !std::isfinite(sxx) || !std::isfinite(sxd) ||
+		    !std::isfinite(sd) || !std::isfinite(sdd))
+		{
+			return r;
+		}
+		const double inv = 1.0 / n;
+		double exx = sxx * inv;
+		double exd = sxd * inv;
+		double edd = sdd * inv;
+		if (centred)
+		{
+			const double mx = sx * inv;
+			const double md = sd * inv;
+			exx -= mx * mx;
+			exd -= mx * md;
+			edd -= md * md;
+		}
+		r.ex = exx > 0.0 ? exx : 0.0;
+		const double eyRaw = exx - 2.0 * exd + edd;
+		r.ey = eyRaw > 0.0 ? eyRaw : 0.0;
+		r.m = exx - exd;
+		r.valid = std::isfinite(r.ex) && std::isfinite(r.ey) && std::isfinite(r.m);
+		return r;
 	}
 
 	// Exact Pythagorean / Hilbert-space blur detector (Rule 1, zero invented constants):

@@ -2373,6 +2373,10 @@ namespace TdV2
 			{
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::ChromaGridDetector, "chroma: coarse band only (coded chroma grid not identified)");
+				// TD-OPT-1: no luma-weight path exists on the unidentified-grid coarse band (CPU or GPU), so under the
+				// FableEnergy estimator this branch keeps its own coarse estimator, visibly.
+				if (cfg_.UsesFableEnergyEstimator() && standIns != nullptr)
+					standIns->Engage(StandInKind::FableChromaCoarseCurrent, "TdV2ChromaEngine Branch A");
 				res.coarseBandOnly = true;
 				res.deliveredDeltaCb = TdV2Plane(dW, dH, 0.0);
 				res.deliveredDeltaCr = TdV2Plane(dW, dH, 0.0);
@@ -3682,8 +3686,27 @@ namespace TdV2
 
 				// Plan 6.6 / CHR-HIGH-3 (`chromaReuseLumaWeights`):
 				// Strictly map each chroma ref k to the matching luma RefRole (never blind index k!).
-				const bool reuseLumaW = cfg_.chromaReuseLumaWeights && in.lumaCellWeights != nullptr;
-				if (reuseLumaW)
+				// TD-OPT-1: the FableEnergy estimator has no chroma c estimate, so chroma always takes the luma weights; without
+				// them chroma is held at received (zero weights, chroma solve skipped), visibly, instead of mixing estimators.
+				const bool fableChroma = cfg_.UsesFableEnergyEstimator();
+				const bool fableChromaHeld = fableChroma && in.lumaCellWeights == nullptr;
+				if (fableChroma)
+				{
+					if (fableChromaHeld)
+					{
+						res.fableChromaHeld = true;
+						if (standIns != nullptr)
+							standIns->Engage(StandInKind::FableChromaLumaWeightsMissing, "TdV2ChromaEngine: no lumaCellWeights");
+					}
+					else
+					{
+						res.fableLumaWeightsUsed = true;
+						if (standIns != nullptr)
+							standIns->Engage(StandInKind::FableChromaLumaWeights, FableFormToken(cfg_.fableForm));
+					}
+				}
+				const bool reuseLumaW = (cfg_.ChromaReusesLumaWeights() && in.lumaCellWeights != nullptr) || fableChromaHeld;
+				if (reuseLumaW && !fableChromaHeld)
 				{
 					int lumaSlotForChroma[kMaxBlendRefs] = { -1, -1, -1, -1 };
 					const int lumaK = (in.lumaRefRoles != nullptr && in.lumaActiveRefCount > 0)
@@ -4935,7 +4958,7 @@ namespace TdV2
 			// H1 / HIGH-1: When Pass 3C DPB v2 is active, s3.5 fade tapering was already applied strictly to carried/anchor/CfL
 			// weights post-normalizer BEFORE blend & Layer-4 guard (never scaling local peaks or Layer-4 grain add-back!).
 			// Legacy default-OFF SOTA #7 mode retains post-guard scaling when !chromaReusedLumaFade.
-			const bool chromaReusedLumaFade = cfg_.chromaReuseLumaWeights && (in.lumaCellWeights != nullptr);
+			const bool chromaReusedLumaFade = cfg_.ChromaReusesLumaWeights() && (in.lumaCellWeights != nullptr);
 			if (effFadeKeep < 1.0 && !chromaReusedLumaFade && !cfg_.enableDpbDetailBankV2)
 			{
 				for (double& v : res.codedDeltaCb.v) v *= effFadeKeep;

@@ -1744,6 +1744,15 @@ namespace TdV2
 					standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2ReferenceEngine realTimeLmOnly active (L+M only, H bit-exact, Layer-4 skipped)");
 			}
 
+			// TD-OPT-1: the Fable band-energy estimator is selected (visible on the status line with its form).
+			const bool fableMode = cfg_.UsesFableEnergyEstimator();
+			if (fableMode)
+			{
+				res.fableEnergyEstimatorActive = true;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::FableEnergyEstimatorActive, FableFormToken(cfg_.fableForm));
+			}
+
 			if (!effectiveCut && adaptiveK.maxExternalRefs > 0)
 			{
 				if (in.prevPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs)
@@ -2583,6 +2592,11 @@ namespace TdV2
 				bool ebEligible[kMaxBlendRefs] = {};    // H1: True iff both ref k and its A1 partner pass ebMask (no rack-focus transition!)
 				size_t sampleCount = 0;
 				size_t ownSampleCount = 0;
+				// TD-OPT-1 FableEnergy own-cell moments on the ownCkk pixels (cell-centred on L): <x,x>, <y_k,y_k>, <x,y_k>.
+				bool fableValid = false;
+				double fableEx = 0.0;
+				double fableEy[kMaxBlendRefs] = {};
+				double fableM[kMaxBlendRefs] = {};
 			};
 
 			std::vector<double> cellSpatialDetailRms(numCells, 0.0);
@@ -2825,13 +2839,18 @@ namespace TdV2
 					for (int bOrd = 0; bOrd < 3; ++bOrd)
 					{
 						const int b = kBandOrder2a[bOrd];
-						const int bandPoolR = cfg_.PoolRadiusForBand(b);
+						const int bandPoolR = cfg_.EstimatorPoolRadiusForBand(b);
 						const TdV2Plane& curB = bandPlaneOf(curBands, b);
 						double muWelford[kMaxBlendRefs] = {};
 						double scatterWelford[kMaxBlendRefs][kMaxBlendRefs] = {};
 						size_t sampleCount = 0;
 						double ownSumProd[kMaxBlendRefs][kMaxBlendRefs] = {};
 						size_t ownSampleCount = 0;
+						// TD-OPT-1: own-cell sums of x and x * d_k on the same pixels as ownSumProd (FableEnergy only).
+						double fableSumX = 0.0;
+						double fableSumXX = 0.0;
+						double fableSumXD[kMaxBlendRefs] = {};
+						double fableSumD[kMaxBlendRefs] = {};
 
 						const int py0 = (std::max)(active.y0, (cy - bandPoolR) * cellPx);
 						const int py1 = (std::min)(active.y1, (cy + bandPoolR + 1) * cellPx);
@@ -2924,6 +2943,16 @@ namespace TdV2
 										for (int i = 0; i < K; ++i)
 											for (int j = i; j < K; ++j)
 												ownSumProd[i][j] += diffs[i] * diffs[j];
+										if (fableMode)
+										{
+											fableSumX += curV;
+											fableSumXX += curV * curV;
+											for (int i = 0; i < K; ++i)
+											{
+												fableSumXD[i] += curV * diffs[i];
+												fableSumD[i] += diffs[i];
+											}
+										}
 									}
 								}
 							}
@@ -2968,6 +2997,34 @@ namespace TdV2
 								}
 							}
 							hasOwnCM2a = true;
+						}
+
+						// TD-OPT-1 FableEnergy: own-cell band moments per active reference (cell-centred on the coarse band L).
+						// The A1 three-cornered hat, its A2e frame-prior samples and the EB inputs are bypassed in this mode.
+						if (fableMode)
+						{
+							if (ownSampleCount > 0)
+							{
+								const double nOwnD = static_cast<double>(ownSampleCount);
+								bool allValid = true;
+								for (int k = 0; k < K; ++k)
+								{
+									if (!cellRefActive[k])
+										continue;
+									const FableOwnMoments fm = FableMomentsFromOwnSums(
+										nOwnD, fableSumX, fableSumXX, fableSumXD[k], fableSumD[k], ownSumProd[k][k], b == 0);
+									if (!fm.valid)
+									{
+										allValid = false;
+										break;
+									}
+									cm.fableEx = fm.ex;
+									cm.fableEy[k] = fm.ey;
+									cm.fableM[k] = fm.m;
+								}
+								cm.fableValid = allValid;
+							}
+							continue;
 						}
 
 						// Precompute grain-corrected three-cornered-hat c_IV per ref for A2e frame prior pooling.
@@ -3125,8 +3182,9 @@ namespace TdV2
 				}
 			};
 			const int roleIdx = roleToPoolIdx(in.frameRole);
-			if (effectiveCut || effFadeKeep < 1.0)
+			if (effectiveCut || effFadeKeep < 1.0 || fableMode)
 			{
+				// TD-OPT-1: the FableEnergy estimator is strictly own-cell, current frame (no 2-frame statistics pooling).
 				for (auto& slot : sameRoleStats_)
 					slot.Reset();
 			}
@@ -3273,6 +3331,9 @@ namespace TdV2
 					nullptr, nullptr, nullptr, nullptr, standIns);
 			}
 
+			// TD-OPT-1: the A2e frame prior (and with it the EB spread below) is bypassed by the FableEnergy estimator; the
+			// result's empiricalOwnError stays invalid and the A2e history is left untouched.
+			if (!fableMode)
 			{
 				EmpiricalOwnErrorPrior rawA2e;
 				bool anyClassValid = false;
@@ -3454,7 +3515,7 @@ namespace TdV2
 					const double effBlurNoise2b = (std::max)(2.0 * baseQuantVar, a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0);
 					{
 						const CellBandMoments& cmM = cellMoments[1][cIdx];
-						if (cmM.sampleCount > 0 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
+						if (!fableMode && cmM.sampleCount > 0 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
 						{
 							const double gTermM = effRetainedGrainVar2b * bandTransfer[1] * in.psdShape.ForBand(1);
 							const double gTermH = effRetainedGrainVar2b * bandTransfer[2] * in.psdShape.ForBand(2);
@@ -3591,6 +3652,18 @@ namespace TdV2
 								cVec[k] = 0.0;
 								continue;
 							}
+							if (fableMode)
+							{
+								// TD-OPT-1 FableEnergy: c from the own-cell band energies of this cell, band and reference
+								// (exact copy c = 0; margin from N_eff of the own-cell pixels; 0 <= c <= C_kk own-cell).
+								const double nEffFable = EffectiveSamplesForBand(b, static_cast<double>(cm.ownSampleCount));
+								cVec[k] = (refs[k].isExactCopy || !cm.fableValid || cm.ownSampleCount == 0)
+									? 0.0
+									: EstimateFableEnergyC(cfg_.fableForm, cm.fableEx, cm.fableEy[k], cm.fableM[k],
+									                       effRetainedGrainVar2b, bandTransfer[b], in.psdShape.ForBand(b), nEffFable,
+									                       ForensicGopCadenceLock::kMinLockSeparationZ, C[k][k]);
+								continue;
+							}
 							// A2 prior for ref k on band b (TD-U3 / H-1 / UPG-HIGH-5 + Pass 4):
 							// Keep pure A2 rounding-cell prior when hasStepPrior == true, while lifting b >= 1 2-ref
 							// cells by the local Parseval energy deficit Delta E_{k,b}^+ whenever spatial blur/dead-zone
@@ -3700,8 +3773,11 @@ namespace TdV2
 						}
 
 						// TD-U3 (H-1): Per-block own-error variance U_j(block) for the honest transform-unknown statistical limit.
+						// TD-OPT-1: under the FableEnergy estimator (A2/A2e bypassed) U is the mean active c of this block, the same
+						// own-error rule as the A2e branch below, whenever the transform is unknown.
 						double blockOwnU = a2Stats.totalVar * cellStepScaleSq * bandTransfer[b];
-						if (cfg_.enableA2eEmpiricalPrior && !in.transformIdentified8x8 && res.empiricalOwnError.valid)
+						if (fableMode ? !in.transformIdentified8x8
+						              : (cfg_.enableA2eEmpiricalPrior && !in.transformIdentified8x8 && res.empiricalOwnError.valid))
 						{
 							double sumC = 0.0;
 							int nC = 0;
