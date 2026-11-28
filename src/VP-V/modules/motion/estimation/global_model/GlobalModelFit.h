@@ -146,6 +146,14 @@ namespace CameraModel
 		// confidence below 0.5. It only demotes: it never creates a usable verdict.
 		bool staticCamera = false;
 		StaticCameraConfig staticCfg;
+		// C4 shear/dipole step-back (H1, camera audit 2026-11-28). false (DEFAULT) = the ladder's choice stands (records are
+		// byte-identical to the fitter without the guard). true: an Affine / Homography winner with rawShare < inlierShareHi and
+		// shear energy > absThr steps back to the best Similarity / Translation when the winner's OWN SUPPORT residuals (the
+		// ladder's 3 x threshold support set; movers / water outside it do not count) show a top-bottom or left-right dipole
+		// > absThr. Visible: verdictFlags & kVerdictShearStepBack and the link's counter. Default off: the lead20 C4 forensics
+		// measured Similarity projections as harmful on real perspective (boat 14 -> 145, tos 0 -> 161 misses); it stays off
+		// unless the coded-picture yardstick shows it helps.
+		bool shearDipoleGuard = false;
 		Clock clock = nullptr;
 	};
 

@@ -32,6 +32,11 @@ namespace CameraModel
 		* (kPhotometricDisagreeSigmas * RefineOptions().minScaleCodes);
 	constexpr double kPhotometricBrightnessFloorCodes2 =
 		0.5 * RefineOptions().minGradientCodes * RefineOptions().minGradientCodes;
+	//  * kPhotometricKneeCostPerSigma2 = 0.5 * RefineOptions().huberK^2 (M1, camera audit 2026-11-28): the Huber cost of a residual
+	//    AT the Huber knee, per sigma^2 of the refine's own robust scale (0.905 at k = 1.345). Pure Gaussian noise of that scale
+	//    costs about 0.47 sigma^2 per pixel, so a mean cost above the knee cost means the residual is NOT noise (structure the
+	//    model leaves behind), whatever the grain or the light level. The brightness floor above stays as a lower bound only.
+	constexpr double kPhotometricKneeCostPerSigma2 = 0.5 * RefineOptions().huberK * RefineOptions().huberK;
 
 	// Pure predicate: true when an attempted R3 refine indicates genuine pixel-domain disagreement
 	// with the vector model (brightness-constancy failure or > 3-sigma geometric disagreement).
@@ -47,8 +52,12 @@ namespace CameraModel
 		{
 			const bool worsened = refined.residualAfter > refined.residualBefore
 				&& refined.residualAfter > kPhotometricQuantFloorCodes2;
+			// M1: "elevated" is noise-relative. An absolute floor (8 codes^2) vetoed exact fits on grainy / low-light film, whose
+			// grain alone costs 10-13 codes^2; the cost must exceed the Huber knee cost at the refine's own robust sigma as well.
+			const double sigma2 = refined.robustSigma * refined.robustSigma;
 			const bool elevated = refined.residualAfter >= refined.residualBefore
-				&& refined.residualAfter > kPhotometricBrightnessFloorCodes2;
+				&& refined.residualAfter > kPhotometricBrightnessFloorCodes2
+				&& IsFiniteBits(sigma2) && refined.residualAfter > kPhotometricKneeCostPerSigma2 * sigma2;
 			if (worsened || elevated)
 				return true;
 		}

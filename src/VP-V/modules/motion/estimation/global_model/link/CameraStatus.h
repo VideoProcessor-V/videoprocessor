@@ -100,6 +100,10 @@ namespace Vpv
 						out.push_back(kv.first == "camera_model_overlay" ? kv.first + "=" + kv.second : kv.first);
 				if (c.aheadFit)
 					out.push_back("camera_ahead_fit");   // the link key (not in KeyValues: kCameraLinkKeys)
+				for (size_t i = 0; i < kCameraFitKeyCount; ++i)   // the fit keys (camera audit H1 / H3; not in KeyValues: kCameraFitKeys)
+					if (const bool* slot = Detail::BoolSlot(c, kCameraFitKeys[i]))
+						if (*slot)
+							out.push_back(kCameraFitKeys[i]);
 				return out;
 			}
 

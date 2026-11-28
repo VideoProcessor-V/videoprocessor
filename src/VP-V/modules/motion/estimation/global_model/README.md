@@ -27,8 +27,8 @@ texture), and to narrow the matcher's search.
 | `StaticHypothesis.h/.cpp` | `EvaluateStaticCamera`: the competing static (identity) camera hypothesis on the border ring (`Config::staticCamera`; Ambiguous + `verdictFlags`, demotes only) |
 | `GlobalModelObjects.h/.cpp` | 1-3 object models with persistent ids (only when `Config::objects`) |
 | `PixelResidualReference.h/.cpp` | CPU reference / shader-mirror spec of the tiny-mover measure (not on the runtime path yet) |
-| `PhotometricRefine.h/.cpp` | R3 direct photometric refinement of the chosen model on the luma pair (CPU reference; inverse-compositional Gauss-Newton + fade terms, inlier blocks, verified fall-back, counters). Not wired yet |
-| `PhotometricRefineGpu.h/.cpp`, `PhotometricRefineGpuShaders.inl` | R3 GPU form (D3D11 compute, CPU-upload input; matches the CPU reference to rounding); GPU-side failures counted apart (`Failures()`: unavailable / size limit / resource creation / readback, dropped pending results). Cost about 13-25 ms per call wall on the busy laptop; the quiet-machine re-measure (GPU-QUIET) settles it. Not wired yet |
+| `PhotometricRefine.h/.cpp` | R3 direct photometric refinement of the chosen model on the luma pair (CPU reference; inverse-compositional Gauss-Newton + fade terms, inlier blocks, verified fall-back, counters). Wired in the per-pair fit (PairInput::photometric, PhotometricWiring.h) with the verdict (PhotometricVerdict.h) |
+| `PhotometricRefineGpu.h/.cpp`, `PhotometricRefineGpuShaders.inl` | R3 GPU form (D3D11 compute, CPU-upload input; matches the CPU reference to rounding); GPU-side failures counted apart (`Failures()`: unavailable / size limit / resource creation / readback, dropped pending results). Cost about 13-25 ms per call wall on the busy laptop; the quiet-machine re-measure (GPU-QUIET) settles it. Wired on the camera fit thread (link/CameraFitWorker.cpp): own device on the RENDER adapter, collect bounded by the pair period (H2, 2026-11-28) |
 | `CameraAccessor.h` | per-consumer policy, blend state, `FieldVector` (pure, header-only) |
 | `GlobalModelSearchHints.h/.cpp` | phase-2 matcher hints (data API only, nothing wired) |
 | `GlobalModelMeasurement.h/.cpp` | phase-2 measurement plan: switches, `BuildMeasurementPlan`, verification / escalation, diagnostics, GPU guide texels |
@@ -355,7 +355,7 @@ mean Huber cost before / after on the same pixels and sigma, correction in sourc
   commit and the lane hand-back.
 - GPU form (doc 103 s5 R3-GPU stage 1; doc 91 section D and its line 99 apply as stated above, nothing new decided here):
   `PhotometricRefinerGpu` (`PhotometricRefineGpu.h/.cpp`, kernels in `PhotometricRefineGpuShaders.inl`) runs the same
-  algorithm as D3D11 cs_5_0 compute on the producer worker's own device (`MotionAheadProducer.cpp` CreateDevice): candidate
+  algorithm as D3D11 cs_5_0 compute on the camera fit thread's own device on the render adapter (H2, 2026-11-28; it was a private default-adapter device before) (`MotionAheadProducer.cpp` CreateDevice): candidate
   pass + 4096-bin gradient histogram, threshold bin with raster-order ties via a row prefix, then per Gauss-Newton pass the
   residuals, an exact radix-select median of |r| (the GPU Upper-median twin; its factor is `VP_MAD_TO_SIGMA` from `core/RobustStatsShaders.h` `kMadToSigmaHlsl`, prepended to the source by the host: compiled DXBC of all 12 kernels byte-identical to the former inline literal, checked with D3DCompile 2026-11-15), the Huber normal equations as a fixed-order tree reduction and a
   one-thread solve / inverse-compositional update, the verification sums last. All passes are dispatched up front (passes

@@ -91,6 +91,10 @@ namespace CameraLink
 		// Optional D3D11 compute device factory (test / caller seam: returns an AddRef'd device + immediate context owned by the
 		// worker thread, or false with `why` to exercise visible Unavailable -> CPU fallback). Empty = default private D3D11 device.
 		std::function<bool(ID3D11Device**, ID3D11DeviceContext**, std::string*)> gpuDeviceFactory;
+		// H2 (camera audit 2026-11-28): the RENDER adapter, asked lazily on the fit thread when the R3 GPU device is first made
+		// (the render GPU can arrive after the lane). Writes the adapter LUID (LowPart, HighPart) and its name; false = not known
+		// yet, and then no GPU device is made (visible as "unavailable": the CPU reference runs). Never the default adapter.
+		std::function<bool(uint32_t*, int32_t*, std::string*)> renderAdapter;
 	};
 
 	class CameraFitWorker
@@ -108,6 +112,8 @@ namespace CameraLink
 		static int ThreadsEverStarted();   // test hook: the CameraOff test asserts it stays at its starting value
 		static int GpuRefinersCreated();   // test hook (CE-R3-GPU-FORM): 0 when camera OFF or gpuPhotometric == false
 		CameraModel::RefineGpuFailureCounters PhotoGpuFailures() const;
+		// H2: the adapter the R3 GPU device was made on ("" until made; the reason when it could not be).
+		std::string PhotoGpuAdapter() const;
 		int LastPhotoUploadedPlanesForTest() const { return m_lastPhotoUploadedPlanes.load(std::memory_order_acquire); }
 
 		// Render thread. True: queued (a thread, or ProcessQueued, runs it). False: the queue is full (counted, fitter reset requested),
@@ -161,7 +167,7 @@ namespace CameraLink
 		void EnsureGpuPhotometric();
 		void ReleaseGpuPhotometric();
 		void InvalidateGpuPhotometricCacheIfNeeded(const CameraFitJob& job, bool hasLuma);
-		bool RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, const CameraModel::Params& model,
+		bool RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, double budgetSeconds, const CameraModel::Params& model,
 			const CameraModel::LumaPairView& luma, const CameraModel::Rect& picture,
 			const CameraModel::InlierMask& mask, CameraModel::RefineResult& out);
 		void RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure kind);
@@ -188,6 +194,8 @@ namespace CameraLink
 		std::unique_ptr<GpuPhotometricState> m_gpuPhoto;   // fitting thread ONLY (lazy-created, destroyed before Loop exits)
 		mutable std::mutex m_gpuStatsMutex;
 		CameraModel::RefineGpuFailureCounters m_gpuFailuresSnapshot;
+		std::string m_gpuAdapterSnapshot;          // H2: PhotoGpuAdapter() (under m_gpuStatsMutex)
+		double m_lastPairSeconds = 0;              // H2: the last known pair period (fit thread only): the R3 GPU collect budget
 		std::atomic<int> m_lastPhotoUploadedPlanes{ 0 };
 		std::thread m_thread;
 	};

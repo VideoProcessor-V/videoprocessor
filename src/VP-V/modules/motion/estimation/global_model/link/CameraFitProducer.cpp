@@ -120,6 +120,8 @@ namespace CameraLink
 		in.photometric = nullptr;
 		if (m_counters)
 			m_counters->NotePhotometric(photo.outcome);
+		if (m_counters && (rec->verdictFlags & CameraModel::kVerdictShearStepBack) != 0)
+			m_counters->shearStepBack.fetch_add(1, std::memory_order_relaxed);
 		if (m_counters)
 			m_counters->fitted.fetch_add(1, std::memory_order_relaxed);
 		// EWMA of the measured cost (1/4 weight): the producer's chunk prediction.

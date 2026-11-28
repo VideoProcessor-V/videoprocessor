@@ -8,6 +8,13 @@
 
 #include <VP-V/core/PassTimerInbox.h>
 
+#ifdef _WIN32
+#include <d3d11.h>
+#include <dxgi.h>
+#include <libplacebo/d3d11.h>
+#include <wrl/client.h>
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -150,6 +157,16 @@ namespace CameraLink
 		env.p2Epoch = ahead ? m_p2Epoch : std::function<uint64_t()>();
 		env.aheadGlobal = ahead ? m_aheadGlobal : std::function<void(AheadCopy&)>();
 		env.gpuPhotometric = !m_settings.deterministic;   // CE-R3-GPU-FORM: lazy GPU R3 on worker thread only when camera is active
+		// H2: the R3 GPU device is made on the RENDER adapter (never the default adapter); asked lazily on the fit thread.
+		env.renderAdapter = [this](uint32_t* low, int32_t* high, std::string* name) {
+			std::lock_guard<std::mutex> lock(m_adapterMutex);
+			if (!m_haveAdapter)
+				return false;
+			*low = m_adapterLuidLow;
+			*high = m_adapterLuidHigh;
+			*name = m_adapterName;
+			return true;
+		};
 		env.onResult = [this](const CameraFitJob& j, const CameraFitResult& r, PublishOutcome o) { OnResult(j, r, o); };
 		m_worker.reset(new CameraFitWorker(*m_producer, env));
 		if (!m_settings.deterministic)
@@ -187,6 +204,33 @@ namespace CameraLink
 	{
 		m_gpu = gpu;
 		m_log = log;
+#ifdef _WIN32
+		{
+			// H2: the render device's adapter (LUID + name), for the fit thread's R3 GPU device.
+			bool have = false;
+			uint32_t low = 0;
+			int32_t high = 0;
+			std::string name;
+			const pl_d3d11 d3d = gpu ? pl_d3d11_get(gpu) : nullptr;
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+			Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+			DXGI_ADAPTER_DESC desc = {};
+			if (d3d && d3d->device && SUCCEEDED(d3d->device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgi.GetAddressOf())))
+				&& SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && SUCCEEDED(adapter->GetDesc(&desc)))
+			{
+				have = true;
+				low = desc.AdapterLuid.LowPart;
+				high = desc.AdapterLuid.HighPart;
+				for (const wchar_t* p = desc.Description; *p; ++p)
+					name += (*p < 128) ? static_cast<char>(*p) : '?';
+			}
+			std::lock_guard<std::mutex> lock(m_adapterMutex);
+			m_haveAdapter = have;
+			m_adapterLuidLow = low;
+			m_adapterLuidHigh = high;
+			m_adapterName = name;
+		}
+#endif
 		if (m_active && m_pool && gpu && !m_ring)
 			m_ring.reset(new FieldReadbackRing(gpu, (std::max<int>)(3, static_cast<int>(m_settings.readbackEntries)), log));
 	}
@@ -195,6 +239,10 @@ namespace CameraLink
 	{
 		m_ring.reset();   // destructor tolerates copies in flight
 		m_gpu = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(m_adapterMutex);
+			m_haveAdapter = false;
+		}
 	}
 
 	void CameraLinkCore::SubmitReady(const std::vector<std::shared_ptr<FieldCopy>>& ready, const FramePhaseFacts& f)
@@ -778,6 +826,19 @@ namespace CameraLink
 			return;
 		lines.push_back(StatusLine(m_counters));
 		lines.push_back(PhotometricStatusLine(m_counters));
+		if (m_worker && !m_settings.deterministic)
+		{
+			// H2: where the R3 GPU form runs, and how often it was later than the pair period (skipped, the vector model stood).
+			const std::string adapter = m_worker->PhotoGpuAdapter();
+			lines.push_back("camera photometric refine GPU: " + (adapter.empty() ? std::string("not made yet (no luma pair yet)") : adapter)
+				+ "; " + std::to_string(m_counters.photoSkippedLate.load()) + " pairs skipped late (the GPU had not answered within the pair period)");
+		}
+		{
+			const CameraModel::Config& fc = m_settings.fit;
+			const std::string refinements = FitRefinementsLine(m_counters, fc.shearDipoleGuard, fc.waterBlockExclude, fc.dynTexture, fc.staticCamera);
+			if (!refinements.empty())
+				lines.push_back(refinements);
+		}
 		if (m_settings.p9Wanted && m_smoother)
 			lines.push_back(m_smoother->StatusLine());
 		if (m_settings.aheadFit)
