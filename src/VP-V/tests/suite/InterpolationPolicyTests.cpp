@@ -120,16 +120,77 @@ namespace InterpolationPolicyTest
 			Assert::IsTrue(Decide(hfr).reason == Reason::Interpolate);
 		}
 
-		TEST_METHOD(AlwaysAddsWholeRatiosForVideoOnly)
+		TEST_METHOD(AlwaysAddsWholeRatiosForVideoAndFilmWhenDejudderOff)
 		{
 			Assert::IsTrue(Decide(VideoInput(50.0, 100.0, Mode::Always)).reason == Reason::Interpolate);
 			Assert::IsTrue(Decide(VideoInput(50.0, 60.0, Mode::Always)).reason == Reason::Interpolate);
 			// 1:1 and near-1 still pass through (nothing to fill; drift correction).
 			Assert::IsTrue(Decide(VideoInput(60.0, 60.0, Mode::Always)).reason == Reason::IntegerRatio);
 			Assert::IsTrue(Decide(VideoInput(59.94, 60.0, Mode::Always)).reason == Reason::IntegerRatio);
-			// Film at a whole ratio keeps its even cadence (no soap opera).
+			// Q-9: Always with de-judder off interpolates whole film ratios too; Auto keeps even cadence.
 			Input film = VideoInput(24.0, 48.0, Mode::Always);
-			Assert::IsTrue(Decide(film).reason == Reason::FilmIntegerRatio);
+			Assert::IsTrue(Decide(film).reason == Reason::Interpolate);
+			Assert::IsTrue(Decide(VideoInput(24.0, 48.0, Mode::Auto)).reason == Reason::FilmIntegerRatio);
+		}
+
+		// W6-4b (Q-9): interpolation=always full interpolation on 24/25/29.97/30p -> 48/50/60/72/100/120 Hz
+		// plus negative controls for Mode::Auto, explicit de-judder precedence, near-1:1, and decimation.
+		TEST_METHOD(Q9AlwaysInterpolatesWholeFilmRatiosWithNegativeControls)
+		{
+			const std::pair<double, double> filmWholePairs[] = {
+				{ 24.0, 48.0 },
+				{ 24.0, 72.0 },
+				{ 24.0, 120.0 },
+				{ 24000.0 / 1001.0, 120.0 },
+				{ 25.0, 50.0 },
+				{ 25.0, 100.0 },
+				{ 30000.0 / 1001.0, 60.0 },
+				{ 30.0, 60.0 },
+				{ 30.0, 120.0 },
+			};
+			for (const auto& pair : filmWholePairs)
+			{
+				const double src = pair.first, dst = pair.second;
+				// Positive: Mode::Always with de-judder off -> Interpolate.
+				const auto alwaysDec = Decide(VideoInput(src, dst, Mode::Always));
+				Assert::IsTrue(alwaysDec.reason == Reason::Interpolate, Describe("Q-9 always", src, dst, alwaysDec.reason).c_str());
+				Assert::IsTrue(alwaysDec.filmLike, Describe("Q-9 always filmLike", src, dst, alwaysDec.reason).c_str());
+
+				// Negative control 1: exact same rates with Mode::Auto -> FilmIntegerRatio.
+				const auto autoDec = Decide(VideoInput(src, dst, Mode::Auto));
+				Assert::IsTrue(autoDec.reason == Reason::FilmIntegerRatio, Describe("Q-9 auto negative", src, dst, autoDec.reason).c_str());
+
+				// Negative control 2: exact same rates with Mode::Always + explicit even de-judder -> FilmToDejudder.
+				Input djEven = VideoInput(src, dst, Mode::Always);
+				djEven.dejudderStrengthEven = 0.5;
+				djEven.dejudderEvenIncludes1001 = true;
+				const auto djDec = Decide(djEven);
+				Assert::IsTrue(djDec.reason == Reason::FilmToDejudder, Describe("Q-9 dejudder precedence", src, dst, djDec.reason).c_str());
+			}
+
+			// Negative control 2b: uneven film cadence with Mode::Always + dejudderStrength > 0 -> FilmToDejudder.
+			{
+				Input djUneven = VideoInput(24000.0 / 1001.0, 60.0, Mode::Always);
+				djUneven.dejudderStrength = 0.6;
+				Assert::IsTrue(Decide(djUneven).reason == Reason::FilmToDejudder);
+			}
+
+			// Negative control 3: near-1:1 drift-correction guard holds in Mode::Always (never falsely interpolates).
+			for (const auto& nearOne : { std::make_pair(24.0, 24.0), std::make_pair(24000.0 / 1001.0, 24.0),
+				std::make_pair(24.0, 25.0), std::make_pair(60000.0 / 1001.0, 60.0), std::make_pair(60.0, 60.0) })
+			{
+				const auto d = Decide(VideoInput(nearOne.first, nearOne.second, Mode::Always));
+				Assert::IsTrue(d.reason != Reason::Interpolate, Describe("Q-9 near-1:1", nearOne.first, nearOne.second, d.reason).c_str());
+			}
+
+			// Negative control 4: whole decimation (whole <= -2) holds IntegerRatio in Mode::Always.
+			for (const auto& dec : { std::make_pair(120.0, 60.0), std::make_pair(48.0, 24.0) })
+			{
+				Input in = VideoInput(dec.first, dec.second, Mode::Always);
+				in.perVsyncAvailable = true;
+				const auto d = Decide(in);
+				Assert::IsTrue(d.reason == Reason::IntegerRatio, Describe("Q-9 decimation", dec.first, dec.second, d.reason).c_str());
+			}
 		}
 
 		TEST_METHOD(FilmStaysWithTheDejudder)

@@ -443,12 +443,12 @@ ROW("interp-30-on-60-film", { IP5060 s.sourceHz=30.0; },
 	0ull, 0ull,
 	"" })
 ROW("interp-always-30-on-60-film", { IP5060 s.activeSettings.interpolation=InterpolationPolicy::Mode::Always; s.sourceHz=30.0; },
-	{ R::Off, false, 0.0f, 2, false, I::FilmIntegerRatio, 2, true, false, 1.0f, 2, false, O::ReleaseBranch, false, false, false, false, 2, false,
-	"interpolation: film-like source at a whole ratio",
-	"interpolation: film-like source at a whole ratio",
-	"Interpolation: film-like source at a whole ratio (interpolation=always, fallback=hold, source_class=legacy, source 30.000 Hz, display 60.000 Hz, ratio 2.0000, film-like; 0 interpolated pictures so far)\n",
-	0ull, 0ull,
-	"" })
+	{ R::Active, true, 1.0f, 2, true, I::Interpolate, 2, true, false, 1.0f, 2, false, O::PairCheck, false, false, false, false, 2, false,
+	"off",
+	"interpolating (hold), ratio 2.000, +0 pictures 0.0 ms, late 0, full 0, held 0",
+	"Interpolation: interpolating (interpolation=always, fallback=hold, source_class=legacy, source 30.000 Hz, display 60.000 Hz, ratio 2.0000, film-like; 0 interpolated pictures so far)\nDe-judder: active (strength 0.00, extras on, occlusion mask off, source 30.000 Hz, display 60.000 Hz, match tolerance 4.5)\n",
+	100000ull, 0ull,
+	"dejudder-mode active a=0 b=0 x=30 y=60\n" })
 ROW("interp-always-60-on-120", { IP5060 s.activeSettings.interpolation=InterpolationPolicy::Mode::Always; s.sourceHz=60.0; s.measuredDisplayHz=120.0; },
 	{ R::Active, true, 1.0f, 2, true, I::Interpolate, 2, false, false, 1.0f, 2, false, O::PairCheck, false, false, false, false, 2, false,
 	"off",

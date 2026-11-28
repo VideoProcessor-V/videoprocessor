@@ -310,9 +310,16 @@ namespace Hunt2CadenceClass
 			hfr.sourceHz = 60.0;
 			hfr.displayHz = 120.0;
 			hfr.haveNext = true;
-			Assert::IsTrue(InterpolationPolicy::Decide(hfr).reason == InterpolationPolicy::Reason::Interpolate, L"60p@120 always: video");
+			const auto hfrOn = InterpolationPolicy::Decide(hfr);
+			Assert::IsTrue(hfrOn.reason == InterpolationPolicy::Reason::Interpolate && !hfrOn.filmLike, L"60p@120 always: video");
 			hfr.classFixes = false;
-			Assert::IsTrue(InterpolationPolicy::Decide(hfr).reason == InterpolationPolicy::Reason::FilmIntegerRatio, L"off: film");
+			const auto hfrOff = InterpolationPolicy::Decide(hfr);
+			Assert::IsTrue(hfrOff.reason == InterpolationPolicy::Reason::Interpolate && hfrOff.filmLike, L"off: film (Q-9 always interpolates)");
+			hfr.mode = InterpolationPolicy::Mode::Auto;
+			hfr.classFixes = true;
+			Assert::IsTrue(InterpolationPolicy::Decide(hfr).reason == InterpolationPolicy::Reason::IntegerRatio, L"60p@120 auto: video");
+			hfr.classFixes = false;
+			Assert::IsTrue(InterpolationPolicy::Decide(hfr).reason == InterpolationPolicy::Reason::FilmIntegerRatio, L"60p@120 auto off: film");
 		}
 
 		// L5: film within the cadence tolerance of 1:1 is drift correction's, not interpolated.
