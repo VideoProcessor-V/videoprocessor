@@ -6,12 +6,9 @@
 
 // Post-merge audit 2026-10-17 & Bug hunt 2026-10-17: automatic renderer retry
 // cap and shutdown retirement/LED-restore timeouts.
-enum : uint32_t
-{
-	RendererFailureRetryMaxAttempts = 10u,
-	ShutdownBlockedRetirementDeadlineMs = 10000u,
-	ShutdownLedRestoreTimeoutMs = 3000u
-};
+constexpr uint32_t RendererFailureRetryMaxAttempts = 10u;
+constexpr uint32_t ShutdownBlockedRetirementDeadlineMs = 10000u;
+constexpr uint32_t ShutdownLedRestoreTimeoutMs = 3000u;
 
 uint32_t RendererFailureRetryDelayMs(uint32_t attempt);
 bool RendererFailureRetryAllowed(uint32_t attemptsMade);
