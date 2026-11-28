@@ -8,6 +8,7 @@
 
 #include "VideoProcessorDlg.h"
 #include "VideoProcessorApp.h"
+#include "VpvDialogState.h"
 
 #include <GuiLifecyclePolicy.h>
 #include <SessionEndShutdown.h>
@@ -166,25 +167,35 @@ void CVideoProcessorDlg::TeardownUnwantedFullscreenHost(const char* site)
 }
 
 
-ShutdownDeadline::Blockers CVideoProcessorDlg::CurrentShutdownBlockers() const
+void CVideoProcessorDlg::BringShutdownDeadlineForwardForBlockedRetirement()
 {
-	ShutdownDeadline::Blockers blockers;
-	blockers.retirementPending = m_rendererRetirementPending;
-	blockers.failedRetirement = m_failedRendererRetirement != nullptr;
-	blockers.retirementShutdownBlocked = m_shutdownRendererRetirementBlocked;
-	blockers.constructionActive = m_rendererConstructionActive;
-	blockers.captureStopping = m_captureStopInProgress ||
-		m_captureDeviceState == CaptureDeviceState::CAPTUREDEVICESTATE_STOPPING;
-	blockers.rendererPresent = m_videoRenderer != nullptr;
-	blockers.capturePresent = m_captureDevice != nullptr;
-	return blockers;
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	s.shutdownDeadline.BringForward(
+		GetTickCount64(), ShutdownBlockedRetirementDeadlineMs);
+}
+
+void CVideoProcessorDlg::CancelShutdownWatchdog()
+{
+	if (!m_extensionState)
+		return;
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.shutdownWatchdog)
+	{
+		{
+			std::lock_guard<std::mutex> lock(s.shutdownWatchdog->mutex);
+			s.shutdownWatchdog->cancelled = true;
+			s.shutdownWatchdog->dialog = nullptr;
+		}
+		s.shutdownWatchdog->wake.notify_all();
+	}
 }
 
 
 void CVideoProcessorDlg::ArmShutdownDeadline(const char* site)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	const ULONGLONG now = GetTickCount64();
-	if (!m_shutdownDeadline.Arm(now, ShutdownDeadline::ForcedExitDeadlineMs))
+	if (!s.shutdownDeadline.Arm(now, ShutdownDeadline::ForcedExitDeadlineMs))
 		return;
 	DebugLog::Log(
 		"Application shutdown deadline armed: site=%s deadline_ms=%u "
@@ -196,7 +207,7 @@ void CVideoProcessorDlg::ArmShutdownDeadline(const char* site)
 	// forces the exit after the deadline plus a grace. The destructor cancels
 	// it under the same mutex, so it never touches a destroyed dialog; while it
 	// runs the forced exit, the destructor waits for the process to end.
-	auto state = std::make_shared<ShutdownWatchdogState>();
+	auto state = std::make_shared<VpvGuiInternal::ShutdownWatchdogState>();
 	state->dialog = this;
 	try
 	{
@@ -214,7 +225,7 @@ void CVideoProcessorDlg::ArmShutdownDeadline(const char* site)
 				state->dialog->ForceExitProcess(
 					"shutdown-watchdog", "ui-thread-unresponsive");
 			}).detach();
-		m_shutdownWatchdog = std::move(state);
+		s.shutdownWatchdog = std::move(state);
 	}
 	catch (...)
 	{
@@ -228,20 +239,29 @@ void CVideoProcessorDlg::PollShutdownDeadline(ULONGLONG now)
 {
 	if (!m_wantToTerminate)
 		return;
-	if (!m_shutdownDeadline.Armed())
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (!s.shutdownDeadline.Armed())
 		ArmShutdownDeadline("poll");
 	if (m_shutdownRendererRetirementBlocked)
-		m_shutdownDeadline.BringForward(now, ShutdownBlockedRetirementDeadlineMs);
-	if (m_shutdownDeadline.Evaluate(now) != ShutdownDeadline::Decision::Expire)
+		s.shutdownDeadline.BringForward(now, ShutdownBlockedRetirementDeadlineMs);
+	if (s.shutdownDeadline.Evaluate(now) != ShutdownDeadline::Decision::Expire)
 		return;
-	const ShutdownDeadline::Blockers blockers = CurrentShutdownBlockers();
+	ShutdownDeadline::Blockers blockers;
+	blockers.retirementPending = m_rendererRetirementPending;
+	blockers.failedRetirement = m_failedRendererRetirement != nullptr;
+	blockers.retirementShutdownBlocked = m_shutdownRendererRetirementBlocked;
+	blockers.constructionActive = m_rendererConstructionActive;
+	blockers.captureStopping = m_captureStopInProgress ||
+		m_captureDeviceState == CaptureDeviceState::CAPTUREDEVICESTATE_STOPPING;
+	blockers.rendererPresent = m_videoRenderer != nullptr;
+	blockers.capturePresent = m_captureDevice != nullptr;
 	DebugLog::Log(
 		"Application shutdown deadline expired: blocking=%s elapsed_ms=%llu "
 		"retirement_pending=%d retirement_failed=%d retirement_blocked=%d "
 		"construction=%d capture_state=%d capture_stop_in_progress=%d "
 		"renderer=%d renderer_state=%d retiring=%S action=forced-exit",
 		ShutdownDeadline::Describe(blockers),
-		static_cast<unsigned long long>(now - m_shutdownDeadline.ArmedAt()),
+		static_cast<unsigned long long>(now - s.shutdownDeadline.ArmedAt()),
 		blockers.retirementPending ? 1 : 0, blockers.failedRetirement ? 1 : 0,
 		blockers.retirementShutdownBlocked ? 1 : 0,
 		blockers.constructionActive ? 1 : 0,
@@ -259,7 +279,8 @@ void CVideoProcessorDlg::PollShutdownDeadline(ULONGLONG now)
 // blocked backend and no windowless process is left behind.
 void CVideoProcessorDlg::ForceExitProcess(const char* reason, const char* blocking)
 {
-	if (m_forcedShutdownStarted.exchange(true))
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.forcedShutdownStarted.exchange(true))
 	{
 		// Another thread is already forcing the exit. If it is itself stuck,
 		// end the process after the grace anyway.
@@ -268,7 +289,7 @@ void CVideoProcessorDlg::ForceExitProcess(const char* reason, const char* blocki
 		for (;;)
 			Sleep(INFINITE);
 	}
-	const bool uiThread = ::GetCurrentThreadId() == m_uiThreadId;
+	const bool uiThread = ::GetCurrentThreadId() == s.uiThreadId;
 	const ShutdownDeadline::ForcedExitPlan plan =
 		ShutdownDeadline::PlanForcedExit(ShutdownDeadline::Blockers{});
 	DebugLog::Log("Forced shutdown: reason=%s blocking=%s thread=%s",
@@ -394,18 +415,20 @@ void CVideoProcessorDlg::OnCancel()
 // Bug hunt 3 (SH1): Windows shutdown / logoff (SessionEndShutdown.h).
 BOOL CVideoProcessorDlg::OnQueryEndSession()
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	SessionEnd::Steps steps;
 	steps.log = [](const char* phase) { DebugLog::Log("Windows %s", phase); };
-	const SessionEnd::Outcome outcome = SessionEnd::Handle(WM_QUERYENDSESSION, 0, 0, steps, m_sessionEndRan);
+	const SessionEnd::Outcome outcome = SessionEnd::Handle(WM_QUERYENDSESSION, 0, 0, steps, s.sessionEndRan);
 	return static_cast<BOOL>(outcome.result);
 }
 
 
 void CVideoProcessorDlg::OnEndSession(BOOL ending)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	SessionEnd::Steps steps;
 	steps.log = [](const char* phase) { DebugLog::Log("Windows %s", phase); };
-	const bool uiThread = ::GetCurrentThreadId() == m_uiThreadId;
+	const bool uiThread = ::GetCurrentThreadId() == s.uiThreadId;
 	steps.cancelProjectorTest = [this]()
 	{
 		CancelProjectorTestForExit(ShutdownDeadline::ProjectorTestCancelTimeoutMs, "session-end");
@@ -429,15 +452,16 @@ void CVideoProcessorDlg::OnEndSession(BOOL ending)
 	};
 	steps.finish = [this]()
 	{
+		auto& st = VpvGuiInternal::StateOf(m_extensionState);
 		// Windows may end the process at any moment once this returns; end
 		// it here, so no renderer or destructor runs on into a half-ended
 		// session (LED, topology and crash state are already done).
-		m_forcedShutdownStarted.store(true);
+		st.forcedShutdownStarted.store(true);
 		DebugLog::Log("Windows session end: process exits (exit_code=0)");
 		DEBUGLOG_SHUTDOWN();
 		TerminateProcess(GetCurrentProcess(), 0);
 	};
-	SessionEnd::Handle(WM_ENDSESSION, ending ? TRUE : FALSE, 0, steps, m_sessionEndRan);
+	SessionEnd::Handle(WM_ENDSESSION, ending ? TRUE : FALSE, 0, steps, s.sessionEndRan);
 }
 
 
@@ -511,7 +535,9 @@ bool CVideoProcessorDlg::WaitForShutdownWorkers(DWORD timeoutMs)
 	}
 	// Bug hunt 3 (SH11): a problem report being written is finished (its
 	// thumbnail wait cut short), not killed mid-write.
-	const bool reportDone = m_reportRun.WaitForExit(deadline, timeoutMs);
+	const bool reportDone = m_extensionState
+		? VpvGuiInternal::StateOf(m_extensionState).reportRun.WaitForExit(deadline, timeoutMs)
+		: true;
 	if (!retirementDone || !resetDone || !livenessDone || !unifiedDone || !projectorTestDone || !reportDone)
 	{
 		DebugLog::Log(

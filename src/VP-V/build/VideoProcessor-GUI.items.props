@@ -36,5 +36,13 @@
     <ClCompile Include="..\VP-V\gui\VpvShutdownAndRetry.cpp" />
     <ClCompile Include="..\VP-V\gui\VpvRpcExtensions.cpp" />
     <ClCompile Include="..\VP-V\gui\VpvHdrInference.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvAppBootstrap.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvCaptureTelemetry.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvDialogConfig.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvDialogState.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvDisplaySession.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvKeyOverrides.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvQueuePolicyBridge.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvShortcutHook.cpp" />
   </ItemGroup>
 </Project>

@@ -6,6 +6,7 @@
 #include "pch.h"
 
 #include "VideoProcessorDlg.h"
+#include "VpvDialogState.h"
 
 #include <ActiveProfileStatus.h>
 #include <ConfigFile.h>
@@ -25,9 +26,7 @@ namespace
 		ConfigurationRpcProtocol::WriteString(response.payload, message);
 		return response;
 	}
-}
-namespace
-{
+
 	ConfigurationRpcProtocol::Frame ProjectorTestResponse(bool pass, bool refused,
 		const std::string& summary, const std::string& details)
 	{
@@ -43,6 +42,24 @@ namespace
 	}
 }
 
+void CVideoProcessorDlg::ShutdownCalibrationController()
+{
+	if (!m_extensionState)
+		return;
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.calibration)
+		s.calibration->Shutdown();
+}
+
+void CVideoProcessorDlg::NotifyCalibrationRendererGoing()
+{
+	if (!m_extensionState)
+		return;
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.calibration)
+		s.calibration->RendererGoing();
+}
+
 // UI thread: the renderer frees the port (refused while video plays), then a
 // worker runs the test on a read-back connection; OnProjectorTestDone
 // restarts the LED drive and answers Config.
@@ -50,7 +67,8 @@ void CVideoProcessorDlg::StartProjectorTest(
 	const std::shared_ptr<ConfigurationRpcServer::Pending>& pending)
 {
 	using namespace ConfigurationRpcProtocol;
-	if (m_projectorTestPending)
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.projectorTestPending)
 	{
 		pending->response = ConfigurationRpcError(pending->request.operation,
 			"A projector test is already running.");
@@ -65,8 +83,8 @@ void CVideoProcessorDlg::StartProjectorTest(
 		m_configurationRpcServer.Complete(pending);
 		return;
 	}
-	m_projectorTestSuspendedRenderer = m_videoRenderer != nullptr;
-	m_projectorTestPending = pending;
+	s.projectorTestSuspendedRenderer = m_videoRenderer != nullptr;
+	s.projectorTestPending = pending;
 	const HWND window = GetSafeHwnd();
 	// The result goes through a shared object, never through `this`, so VP
 	// closing during the test cannot leave the worker writing a destroyed window.
@@ -109,13 +127,14 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleCalibrationRpc(
 	const ConfigurationRpcProtocol::Frame& request)
 {
 	using namespace ConfigurationRpcProtocol;
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	size_t cursor = 2;
 	std::string command, arguments;
 	if (!ReadString(request.payload, cursor, command) || command.empty() || command.size() > 32 ||
 		!ReadString(request.payload, cursor, arguments) || arguments.size() > 4096 ||
 		cursor != request.payload.size())
 		return ConfigurationRpcError(request.operation, "Invalid calibration request.");
-	if (!m_calibration)
+	if (!s.calibration)
 	{
 		Calibration::CalibrationController::Hooks hooks;
 		hooks.renderer = [this]()
@@ -149,12 +168,13 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleCalibrationRpc(
 		// Phase 2 (ambient-light check): the room light sensor's newest reading.
 		hooks.roomLux = [this](double& lux)
 		{
+			auto& st = VpvGuiInternal::StateOf(m_extensionState);
 			uint64_t sequence = 0;
-			return m_ambientSensor.Newest(sequence, lux);
+			return st.ambientSensor.Newest(sequence, lux);
 		};
-		m_calibration.reset(new Calibration::CalibrationController(hooks));
+		s.calibration.reset(new Calibration::CalibrationController(hooks));
 	}
-	const std::string text = m_calibration->Handle(command, arguments);
+	const std::string text = s.calibration->Handle(command, arguments);
 	Frame response;
 	response.operation = static_cast<uint16_t>(request.operation | ResponseFlag);
 	if (!WriteString(response.payload, text))
@@ -174,15 +194,16 @@ LRESULT CVideoProcessorDlg::OnCalibrationApplied(WPARAM, LPARAM)
 
 LRESULT CVideoProcessorDlg::OnProjectorTestDone(WPARAM, LPARAM)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// Also when the renderer was created during the test (audit stage8-rs232
 	// item 1): its LED drive could not open the port the test held.
 	// Bug hunt 3 (SH5): not while closing - the close path cancelled the test
 	// so the light stays restored; resuming would start the drive again.
 	if (m_videoRenderer && !m_wantToTerminate)
 		VpvCalls::ResumeLedDriveAfterTest(m_videoRenderer.get());
-	m_projectorTestSuspendedRenderer = false;
-	const auto pending = std::move(m_projectorTestPending);
-	m_projectorTestPending.reset();
+	s.projectorTestSuspendedRenderer = false;
+	const auto pending = std::move(s.projectorTestPending);
+	s.projectorTestPending.reset();
 	const auto shared = std::atomic_exchange_explicit(&m_projectorTestShared,
 		std::shared_ptr<ProjectorTestShared>(), std::memory_order_acq_rel);
 	if (pending && shared)

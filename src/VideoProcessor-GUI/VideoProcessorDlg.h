@@ -8,8 +8,6 @@
 
 #pragma once
 #include <ConfigurationLiveApply.h>
-#include <AmbientState.h>
-#include <AmbientSensor.h>
 #include <StartupPresentationReadiness.h>
 #include <FullscreenActivation.h>
 
@@ -31,16 +29,12 @@
 #include <PixelValueRange.h>
 #include <OutputReadinessController.h>
 #include <ShortcutRepeatGuard.h>
-#include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
-#include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <CCie1931Control.h>
 #include <IRenderer.h>
 #include <ProcessCpuUsageMeter.h>
 #include <RendererPostStallResetAdvisor.h>
 #include <RendererResetCoordinator.h>
 #include <RendererResetPolicy.h>
-#include <GuiLifecyclePolicy.h>
-#include <SessionEndShutdown.h>
 #include <RendererRetirementService.h>
 #include <RendererTransitionModel.h>
 #include <EotfTransitionStabilizer.h>
@@ -48,8 +42,6 @@
 #include <InvalidCaptureStateGrace.h>
 #include <RendererQueueLaunchContractModel.h>
 #include <QueueProfileRestartPolicy.h>
-#include <QueueLatency.h>
-#include <RefreshKey.h>
 #include <EventActionLauncher.h>
 #include <UnifiedProfileRuntime.h>
 #include <VideoFrame.h>
@@ -64,17 +56,11 @@
 #include <StatsOverlayWindow.h>
 #include <AspectRatioOsd.h>
 #include <CadenceIntervalEstimate.h>
-#include <VP-V/core/FallbackStatus.h>   // VP-V (src/VP-V/core)
 #include <ApplicationInterface.h>
 #include <ConfigurationApplyPolicy.h>
 #include <CaptureVideoStatePolicy.h>
-#include <HdrInference.h>
-#include <VP-V/modules/input/signal/HdrInferenceChoice.h>   // F-8: [vpv] hdr_inference
-#include <DolbyVisionTunnelHandoff.h>
-#include <HdrVetoCaptureGate.h>
 #include <ConfigEditorCore.h>
 #include "ConfigurationRpcServer.h"
-#include <VP-V/modules/output/calibration_lut/calibration/CalibrationController.h>
 #include "ModernOperatorView.h"
 
 #include "resource.h"
@@ -222,7 +208,8 @@ public:
 	void SubtitleRepositioning(SubtitleRepositionMode mode);
 	void EnableNewLldvHeuristic(bool enabled = true);
 	void EnableHdrInferenceSdrVeto(bool enabled = true);
-	void SelectOriginalNewLldvHeuristic(bool original, const HdrInferenceChoice::Resolved& fromConfig, bool fromCli = false);   // F-8: [vpv] hdr_inference
+	void ApplyNewLldvHeuristicChoice(bool useOriginal, bool isOriginalPath, const std::string& issueText,
+		const std::string& logWhenOriginal, const std::string& logWhenVp, bool isCli = false);
 	void EnableDolbyVisionTunnel(bool enabled = true);
 	void EnableDolbyVisionTunnelHandoff(bool enabled = true);
 	void EnableBoundedInvalidCaptureRecovery(bool enabled);
@@ -418,56 +405,31 @@ protected:
 	bool m_lldvProfileApplyPending = false;
 	bool m_newLldvCandidateActive = false;
 	bool m_newLldvCandidateConfirmed = false;
-	// Owner decision 2026-10-17: newlldv infers PQ for BT.2020, 10/12-bit,
-	// no-HDR-InfoFrame signals (LLDV and HDR10 with the flag dropped), with a
-	// picture-statistics SDR veto ([general] newlldv_sdr_veto, default on).
-	HdrInferenceTracker m_hdrInference;
-	bool m_hdrInferenceSdrVeto = true;
-	std::string m_hdrInferenceProblem;   // F-8: an unreadable [vpv] hdr_inference (shown with the EOTF)
+	std::shared_ptr<void> m_extensionState;
+	void InitDialogExtensionState();
+	void ClearStagedExtensionSettings();
 	BitDepth m_captureInputBitDepth = BitDepth::UNKNOWN;
-	bool m_hdrInferredApplied = false;
-	std::string m_lastHdrInferenceEligibilityLog;
-	uint64_t m_hdrVetoUnsupportedLoggedGeneration = 0;
-	// The capture thread measures pictures only while this is set; the
-	// generation discards results from an earlier measuring period.
 	std::atomic<bool> m_hdrVetoMeasure{ false };
 	std::atomic<uint64_t> m_hdrVetoGeneration{ 0 };
-	// Veto measurement cadence, cut detector and the switch on the cut frame
-	// (bug hunt 3 C2): armed by the UI thread, used by the capture thread.
-	HdrVetoCaptureGate m_hdrVetoGate;
-	// Capture-thread-only sample grid.
-	std::vector<uint16_t> m_hdrVetoGrid;
-	// DV input fixes 2026-10-18 ([general] dv_tunnel_handoff, default on):
-	// with the tunnel gate open, the capture thread's probe
-	// (DolbyVisionTunnelHandoff.h) hands a signal that is not a tunnel to the
-	// normal path, and takes it back on a CRC-valid header. The generation
-	// counts material capture states (capture thread); a hand-off belongs to
-	// the generation it was decided in.
-	bool m_dvTunnelHandoffEnabled = true;
-	// W4 #4 either/or: the Original pathway uses Bill's tunnel gate exactly (no hand-off probe,
-	// no YCbCr decline); set from the configuration at start-up (SelectOriginalNewLldvHeuristic).
-	bool m_dvTunnelOriginalPathway = false; bool m_hdrInferenceCliOverride = false; bool m_hdrInferenceCliOriginal = false;
-	bool DvTunnelHandoffActive() const { return m_dvTunnelHandoffEnabled && !m_dvTunnelOriginalPathway; }
-	bool m_dvTunnelHandedOff = false;
-	uint64_t m_dvTunnelHandedOffGeneration = 0;
 	std::atomic<bool> m_dvTunnelHandoffProbe{ false };
 	std::atomic<uint64_t> m_dvTunnelHandoffGeneration{ 1 };
-	// Set by the capture thread when a tunnel header arrives on a handed-off
-	// signal: frames are held back from the renderer (the normal path would
-	// show packed pixels) until the UI has pushed the tunnel state again.
-	std::atomic<bool> m_dvTunnelTakeBackPending{ false };
-	// Capture-thread-only probe state.
-	DolbyVisionTunnelHandoffProbe m_dvTunnelHandoffCaptureProbe;
-	uint64_t m_dvTunnelHandoffCaptureGeneration = 0;
-	bool m_dvTunnelHandoffCaptureActive = false;
-	const void* m_dvTunnelTakeBackRenderer = nullptr;
-	uint64_t m_dvTunnelTakeBackHeldFrames = 0;
-	std::string m_dvTunnelHandoffReason;
+	bool DvTunnelHandoffActive() const;
 	bool DvTunnelHandedOff() const;
 	bool ProfileTunnelClaimsSignal() const;
-	// BuildHdrVetoSdrState: BuildPushVideoState computes the vetoed state only.
 	bool m_hdrVetoPreviewing = false;
 	VideoStateComPtr m_hdrVetoPreview;
+	bool HandleCapturePreRenderGuards(IVideoRenderer* renderer, bool probeTunnel,
+		const VideoStateComPtr& tunnelState, uint64_t tunnelGen, bool& probedOut,
+		bool measureVeto, const VideoStateComPtr& vetoState, uint64_t& vetoGenOut,
+		bool& vetoBeforeOut, VideoFrame& frame);
+	void HandleCapturePostRenderHooks(bool probeTunnel, bool probedOut,
+		const VideoStateComPtr& tunnelState, uint64_t tunnelGen, bool measureVeto,
+		bool vetoBefore, const VideoStateComPtr& vetoState, uint64_t vetoGen, VideoFrame& frame);
+	void LogLldvDecisionAndRecordNote(bool isLldv, bool isLegacyLldv, bool hasVertex2Hdr,
+		bool hasRawHdr, bool tunnelSwitchOn, const std::string& rawEotf, const std::string& rawColorspace);
+	void ApplyLldvStaticMetadataToState(HDRData& hdrData);
+	void EvaluateAndApplyDolbyVisionTunnel(VideoState& videoState, bool tunnelSwitchOn, bool isLibplacebo);
+	void UpdateHdrInferredTransitionState(bool inferred, const std::string& rawEotf, const std::string& rawColorspace);
 	int m_lldvChangeRestartDelaySeconds = -1;
 	bool m_lldvRestartPending = false;
 
@@ -588,23 +550,21 @@ protected:
 	HACCEL m_accelerator = nullptr;
 	std::vector<ACCEL> m_configuredAccelerators;
 	bool m_shortcutsForegroundOnly = false;
-	// Delta 6: [shortcuts] global_hotkeys. Bug hunt 3 (SH6): on marks every
-	// binding global; off (the default) - only the actions listed in
-	// [shortcuts] global_actions (none by default) act while another
-	// application has focus.
 	bool m_shortcutsGlobalHotkeys = false;
 	std::set<std::string> m_shortcutsGlobalActions;
-	// Delta 6: saved startup state for the stats overlay and the two queue
-	// checks ([general] stats_overlay, use_frame_queue, queue_auto_reset).
 	bool m_statsOverlayConfigured = false;
 	bool m_useFrameQueueConfigured = true;
 	bool m_queueAutoResetConfigured = true;
-	// Delta 6: what a key changed this session that differs from the saved
-	// settings, by name; shown on the stats overlay ("Key override").
 	std::map<std::string, CString> m_keyOverrides;
 	void NoteKeyOverride(const char* what, const CString& value);
 	void ToggleKeyOverride(const char* what, const CString& value);
 	CString KeyOverrideSummary() const;
+	void LoadStartupDialogSettings(const ConfigFile& config);
+	bool StageDelta6RuntimeSettings(const ConfigFile& config, std::string& error);
+	void PublishDelta6RuntimeSettings();
+	std::shared_ptr<void> PollDialogStatusAndRecordCrashState(double refreshRateHz);
+	void FillDialogCtrlIRows(std::vector<StatsExtraRow>& beforeShaders,
+		std::vector<StatsExtraRow>& afterList, const std::shared_ptr<void>& statusToken, bool alphaRenderer);
 	bool m_configurationEditorModal = false;
 	bool m_configurationEditorActivationPending = false;
 	bool m_configurationEditorFallbackLaunched = false;
@@ -640,10 +600,9 @@ protected:
 		bool statsOverlay = false;
 		bool useFrameQueue = true;
 		bool queueAutoReset = true;
-		bool rendererFailureKeepFullscreen = true;   // Bug hunt 2026-10-17
-		bool magewellRecoverFaults = true;   // restore switch 2026-10-17
-		bool captureDisplayFixes = true;     // restore switch, post-merge audit 2026-10-17
-		Ambient::Settings ambient;      // Stage 9: [ambient]
+		bool rendererFailureKeepFullscreen = true;
+		bool magewellRecoverFaults = true;
+		bool captureDisplayFixes = true;
 		bool hasCaptureDevice = false;
 		CString captureDevice;
 		bool hasCaptureInput = false;
@@ -696,55 +655,29 @@ protected:
 		bool sceneDetect = false;
 		unsigned int profileChangeDisplaySeconds =
 			ProfileChangeOverlay::DefaultDisplaySeconds;
-		StateReportSettings::Settings stateReport;   // [logging] auto_report, report_thumbnail
 	};
 	StagedRuntimeSettings m_stagedRuntimeSettings;
-	// Report-a-problem (owner 2026-10-17).
-	StateReportSettings::Settings m_stateReportSettings;
-	VpDiagnostics::ReportRun m_reportRun;   // the report-a-problem run (VP diagnostics adapter)
 	std::atomic<uint64_t> m_diagnosticCapturedFrames{ 0 };
 	std::atomic<uint64_t> m_diagnosticRejectedFrames{ 0 };
-	uint64_t m_diagnosticLastCapturedFrames = 0;
-	ULONGLONG m_diagnosticLastStatsTick = 0;
-	// Stage 9: room lights for the rules' `ambient` variable.
-	Ambient::Settings m_ambientConfigured;
-	Ambient::State m_ambientState;
-	bool m_ambientOverride = false;              // the room_lights key
-	Ambient::Room m_ambientOverrideRoom = Ambient::Room::Dark;
-	std::string m_ambientValue;                  // as the rules last saw it
-	bool m_ambientKeyOffLogged = false;
-	Ambient::SensorReader m_ambientSensor;       // 9b: its own COM port and thread
-	uint64_t m_ambientSensorSequence = 0;
 	std::string CurrentAmbientValue() const;
 	void UpdateAmbient(const char* reason);
 	void ConfigureAmbientSensor();
 	void PollAmbientSensor();
+	void PollAmbientSensorOnTimer();
 	CString AmbientOverlayLine() const;
-	// Content intent (intent interpreter item 1): the rules' `content` variable.
-	ContentIntentStatus m_contentStatus;
-	std::string m_contentValue;                  // as the rules last saw it ("" = off)
-	// Bug hunt 2 (H2): held across renderer stops/restarts (GuiLifecyclePolicy.h).
-	ContentRuleHold m_contentRuleHold;
+	std::string m_contentValue;
 	void UpdateContentIntent(const char* reason);
 	CString ContentIntentLine() const;
-	// Intent interpreter items 2-5 (2026-10-17): the lux feed to the renderer and
-	// the status it publishes (motion / ambient / black / display), once a second.
-	IntentStatus m_intentStatus;
-	// r6 fix 7: "Fallbacks engaged" - the renderer's heading as last seen (Config status, report)
-	// and the ids already announced by a one-time notice this session.
 	std::string m_lastFallbacksHeading;
-	FallbackStatus::Notices m_fallbackNotices;
 	void UpdateFallbacksStatus(const std::string& heading);
 	void ShowFallbackNotice(const std::string& id, const std::string& heading);
-	std::string m_intentLogKeys[4];             // the last logged state per function
 	void UpdateIntentInterpreter();
-	// Owner 2026-10-17: active_picture_lookahead_frames follows the queue unless set.
-	bool m_activePictureLookaheadLoggedConfigured = false;
 	size_t StartupActivePictureLookaheadFrames();
-	// Bug hunt 3 F2: the look-ahead is automatic (follows the queue), told to the renderer
-	// so the locked-film queue scaling takes no floor from it.
-	bool m_activePictureLookaheadAutomatic = true;
 	void ApplyStartupActivePictureLookahead();
+	void ApplyUnifiedQueueTargetAndLookahead(const UnifiedProfileRuntime::Snapshot& snapshot,
+		size_t queueCapacity, double sourceRateHz, bool capacityChanged, bool& policyChanged);
+	void LogQueueTargetFromTimeIfNeeded(bool policyChanged) const;
+	void PopulateQueueTargetStats(StatsData& stats) const;
 	std::unique_ptr<ConfigFile> m_stagedConfiguration;
 	ConfigurationApplyPolicy::Action m_stagedConfigurationAction =
 		ConfigurationApplyPolicy::Action::SaveOnly;
@@ -886,8 +819,6 @@ protected:
 	size_t m_profileBaseLeadFrames = 1;
 	size_t m_profileBaseTargetFrames = 0;
 	int m_profileBaseTargetLatencyMs = 0;
-	// Stage 5: how the current queue target was reached (for the OSD).
-	QueueLatency::TargetDecision m_queueTargetDecision;
 	size_t m_profileBaseActivePictureLookaheadFrames = 0;
 	size_t m_profileBaseStartupPrerollFrames = 0;
 	int m_profileBaseQueueResetDelaySeconds = 5;
@@ -1071,12 +1002,6 @@ protected:
 	bool m_wantToRestartRenderer = false;
 	bool m_wantToTerminate = false;
 
-	// Bug hunt 2026-10-17: [general] renderer_failure_keep_fullscreen (default
-	// true; false = the old behaviour, which cleared the fullscreen check and
-	// restored the display topology on any renderer failure, with no retry).
-	// When on, a failure keeps the operator's fullscreen intent (suspended by
-	// failure: host and topology stay) and retries the renderer while capture
-	// is valid, after 2 s, 5 s, 10 s and then every 30 s.
 	bool m_rendererFailureKeepFullscreen = true;
 	bool m_fullscreenSuspendedByRendererFailure = false;
 	uint32_t m_rendererFailureRetryAttempt = 0;
@@ -1084,39 +1009,14 @@ protected:
 	void HandleRendererFailureFullscreen(const char* site);
 	void ResetRendererFailureRetry(const char* reason);
 	void PollRendererFailureRetry(ULONGLONG now);
-	// Bug hunt 2026-10-17: a blocked shutdown retirement used to make
-	// UpdateState return forever. Exit is forced after
-	// ShutdownBlockedRetirementDeadlineMs (m_shutdownDeadline brought forward).
-	// Bug hunt 2 (2026-10-17, H1): one shutdown deadline for every blocking
-	// kind, armed at the first close request (OnClose) and polled from the UI
-	// timers whatever blocks; a watchdog thread backs it up when the UI thread
-	// itself is blocked. See GuiLifecyclePolicy.h.
-	ShutdownDeadline::Tracker m_shutdownDeadline;
 	void ArmShutdownDeadline(const char* site);
 	void PollShutdownDeadline(ULONGLONG now);
-	ShutdownDeadline::Blockers CurrentShutdownBlockers() const;
-	// The renderer handed to the retirement worker (for the forced-exit LED
-	// restore while the worker may be blocked inside its Retire()).
+	void BringShutdownDeadlineForwardForBlockedRetirement();
+	void CancelShutdownWatchdog();
 	std::mutex m_shutdownRetiringRendererMutex;
 	std::weak_ptr<IVideoRenderer> m_shutdownRetiringRenderer;
-	std::atomic<bool> m_forcedShutdownStarted{ false };
-	const DWORD m_uiThreadId = ::GetCurrentThreadId();
-	struct ShutdownWatchdogState
-	{
-		std::mutex mutex;
-		std::condition_variable wake;
-		bool cancelled = false;
-		CVideoProcessorDlg* dialog = nullptr;
-	};
-	std::shared_ptr<ShutdownWatchdogState> m_shutdownWatchdog;
-	// Bug hunt 2 (M5): when the renderer last entered RENDERING (0 = not
-	// rendering); the retry count clears only after sustained rendering.
 	ULONGLONG m_rendererRenderingSinceTick = 0;
-	// Bug hunt 2 (M4): destroys the fullscreen host and restores the topology
-	// when fullscreen is off and no renderer or lifecycle work holds the host.
 	void TeardownUnwantedFullscreenHost(const char* site);
-	// Bug hunt 2026-10-17: true only while CaptureStop is inside
-	// ACaptureDevice::StopCapture (which may pump messages).
 	bool m_captureStopInProgress = false;
 
 	// Stats overlay
@@ -1346,19 +1246,17 @@ protected:
 		const char* trigger);
 	void LivenessWatchdogWorker();
 	void ApplyNoUiLayout();
-	HdrInferenceUpdate UpdateNewLldvCandidate();
+	int RefreshNewLldvCandidateEvent(bool* effectiveChangedOut);
+	bool RefreshNewLldvCandidateInferred();
+	bool PollHdrInferenceCandidateOnTimer();
+	const TCHAR* InferredEotfDisplayText() const;
 	bool HdrModesPermitInference();
-	bool LldvModesSelected();   // F-8: Bill's IsNewLldvModeSelected (both HDR modes Follow input (LLDV))
-	HdrInferenceSignal BuildHdrInferenceSignal();
+	bool LldvModesSelected();
 	void UpdateHdrVetoMeasurement();
-	void ApplyHdrInferenceVeto(const HdrInferenceUpdate& update, const char* source);
-	DolbyVisionTunnelHandoffEvent ProbeDvTunnelHandoff(const VideoStateComPtr& state, const VideoFrame& frame, uint64_t generation);
-	// Capture thread. Returns the SDR state to queue this frame with when the
-	// armed veto's cut is on this frame (bug hunt 3 C2), else null.
+	void ApplyHdrInferenceVetoEvent(int eventCode, bool effectiveChanged, const char* source);
+	bool ProbeDvTunnelHandoffTakeBack(const VideoStateComPtr& state, const VideoFrame& frame, uint64_t generation);
 	VideoStateComPtr MeasureHdrVetoPicture(const VideoStateComPtr& state, const VideoFrame& frame,
 		uint64_t generation);
-	// UI thread: the effective state the armed veto returns to, and the gate
-	// kept armed with it while the veto is armed (bug hunt 3 C2).
 	VideoStateComPtr BuildHdrVetoSdrState();
 	void RefreshHdrVetoGate();
 
@@ -1427,13 +1325,8 @@ protected:
 	afx_msg void OnClose();
 	// Bug hunt 3 (SH2): IDCANCEL goes through OnClose, never EndDialog.
 	void OnCancel() override;
-	// Bug hunt 3 (SH1): Windows shutdown / logoff (SessionEndShutdown.h).
 	afx_msg BOOL OnQueryEndSession();
 	afx_msg void OnEndSession(BOOL ending);
-	bool m_sessionEndRan = false;
-	// SH7: fullscreen is on and a VP window (the fullscreen output, a
-	// renderer window in it, or VP's own window) is the foreground window. A
-	// bare-key fullscreen_exit (Esc) acts only then.
 	bool FullscreenOutputHasFocus() const;
 	afx_msg void OnSysCommand(UINT command, LPARAM lParam);
 	afx_msg void OnTimer(UINT_PTR nIDEvent);
@@ -1443,28 +1336,20 @@ protected:
 	afx_msg LRESULT OnStateReportDone(WPARAM wParam, LPARAM lParam);
 	afx_msg LRESULT OnMessageHdrInferencePicture(WPARAM wParam, LPARAM lParam);
 	afx_msg LRESULT OnMessageDvTunnelHandoff(WPARAM wParam, LPARAM lParam);
-	// Automatic calibration (Config's Calibration page): the wizard's session,
-	// created on the first calibration RPC; the configuration it changed is
-	// applied on the UI thread.
 	afx_msg LRESULT OnCalibrationApplied(WPARAM wParam, LPARAM lParam);
-	std::unique_ptr<Calibration::CalibrationController> m_calibration;
+	void ShutdownCalibrationController();
+	void NotifyCalibrationRendererGoing();
 	ConfigurationRpcProtocol::Frame HandleCalibrationRpc(const ConfigurationRpcProtocol::Frame& request);
-	// RS-232 connection test (Config's LED drive page): the RPC waiting for it
-	// and its result, handed from the worker thread to the UI thread.
 	void StartProjectorTest(const std::shared_ptr<ConfigurationRpcServer::Pending>& pending);
-	std::shared_ptr<ConfigurationRpcServer::Pending> m_projectorTestPending;
 	struct ProjectorTestShared
 	{
 		std::mutex mutex;
 		ConfigurationRpcProtocol::Frame response;
-		// Bug hunt 3 (SH5): the close paths cancel the test (the hold ends,
-		// the light goes back up) and wait for `done`.
 		std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
 		std::condition_variable doneChanged;
 		bool done = false;
 	};
 	std::shared_ptr<ProjectorTestShared> m_projectorTestShared;
-	bool m_projectorTestSuspendedRenderer = false;
 	afx_msg LRESULT OnConfigurationEditorAssociation(WPARAM wParam,
 		LPARAM lParam);
 	afx_msg LRESULT OnConfigurationEditorPresentationTargetAcknowledgement(

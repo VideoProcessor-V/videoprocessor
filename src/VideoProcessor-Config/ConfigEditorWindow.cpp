@@ -31,10 +31,7 @@
 #include <ConfigurationRpcClient.h>
 #include <RendererProfileConfig.h>
 #include <MainConfigSchema.h>
-#include <ShortcutDefaults.h>
 #include <QueueLatency.h>
-#include <RefreshKey.h>
-#include <QueueLookahead.h>
 
 #include <QAbstractItemView>
 #include <QAbstractItemModel>
@@ -134,6 +131,103 @@
 #include <VP-V/modules/control/config/config_pages/VpvRenderingProfileSections.h>
 
 #pragma comment(lib, "dxgi.lib")
+
+namespace ConfigEditorShortcuts
+{
+struct FixedShortcutField
+{
+    const char* label;
+    const char* key;
+    const char* defaultValue;
+};
+struct ShortcutIssue
+{
+    QString message;
+    QString field;
+    QString otherField;
+};
+const FixedShortcutField* ApplicationShortcutFields(size_t& count);
+const FixedShortcutField* CaptureShortcutFields(size_t& count);
+std::vector<ShortcutIssue> ShortcutIssues(const ConfigEditorCore::ConfigDocument& document);
+void LockDisplayRulesAutoIfUnified(const ConfigEditorCore::ConfigDocument* document, QWidget* captureCard);
+}
+
+namespace ConfigEditorShaderSettings
+{
+struct StandardShaderSettingsArgs
+{
+    QObject* receiver = nullptr;
+    QVBoxLayout* detailsLayout = nullptr;
+    QLineEdit* glsl = nullptr;
+    std::function<QString()> configPath;
+    std::function<bool()> isRemote;
+    std::function<QString()> currentSection;
+    std::function<bool()> isLoading;
+    std::function<ConfigEditorCore::ConfigDocument*()> getDocument;
+    std::function<QString(const QString&, const QString&)> getValue;
+    std::function<void()> markDirty;
+    std::shared_ptr<std::function<void()>> refreshRawParameters;
+    std::function<QLabel*(const QString&)> makeHelpLabel;
+};
+std::shared_ptr<std::function<void()>> AttachStandardShaderSettingsPanel(const StandardShaderSettingsArgs& args);
+}
+
+namespace ConfigEditorFormHelpers
+{
+void AttachBooleanUnsetButton(
+    QObject* receiver,
+    QCheckBox* check,
+    const QString& key,
+    std::function<QString()> currentSection,
+    std::function<bool()> isLoading,
+    std::function<ConfigEditorCore::ConfigDocument*()> getDocument,
+    std::function<QString(const QString&)> deprecatedViewportAlias,
+    bool (*parseBool)(const QString&, bool),
+    std::function<void()> markDirty);
+void NormalizeSwitchRefreshRateChoice(QComboBox* switchRate, const QString& rawRateValue);
+void AddEdgeBlankingRows(
+    QFormLayout* form,
+    const std::function<QLineEdit*(const QString&, const QString&, const QString&)>& addText,
+    const std::function<QLabel*(const QString&)>& makeHelpLabel);
+}
+
+namespace ConfigEditorApply
+{
+int ResolveExternalDiskConflict(
+    QWidget* parent,
+    bool promptsEnabled,
+    bool& overwriteExternalChanges);
+void PruneUnusedSeededDefaults(
+    ConfigEditorCore::ConfigDocument& document,
+    bool seededMotionDefault,
+    bool seededOutputDisplayDefault);
+struct AsyncRemoteApplyArgs
+{
+    QWidget* receiver = nullptr;
+    QThread** remoteApplyThread = nullptr;
+    const ConfigurationRpcClient* remoteClient = nullptr;
+    std::unique_ptr<ConfigEditorCore::ConfigDocument>* document = nullptr;
+    std::shared_ptr<const ConfigEditorCore::ConfigDocument> rollback;
+    QStringList draftedActions;
+    bool testMode = false;
+    QString* configPath = nullptr;
+    bool* hasPendingMigrations = nullptr;
+    bool* dirty = nullptr;
+    QPushButton* saveButton = nullptr;
+    QPushButton* applyButton = nullptr;
+    std::function<void(bool)> setBusy;
+    std::function<void(const QString&, bool)> setStatus;
+    std::function<void()> updateValidationState;
+    std::function<void()> refreshSavedSnapshot;
+    std::function<void()> rebuildConfigurationShell;
+    std::function<void()> updateEffectSummary;
+    std::function<void(const QStringList&)> showDraftedActions;
+    std::function<void()> refreshConfigToggleShortcut;
+    std::function<QString(const QString&)> displayActionName;
+    std::function<void()> afterRemoteApply;
+};
+void StartAsyncRemoteApply(AsyncRemoteApplyArgs args);
+}
 
 namespace
 {
@@ -892,205 +986,6 @@ ShaderParameterControls addShaderParameterControls(QWidget* dialogParent,
 QString controlName(const QString& section, const QString& key)
 {
     return QStringLiteral("config.%1.%2").arg(section, key);
-}
-
-// The fixed [shortcuts] commands and VP's compiled defaults, shown on the
-// Shortcuts page and validated before Apply (audit 2026-10-16). The defaults
-// come from ShortcutDefaults.h, the table VP itself uses (2026-10-18).
-struct FixedShortcutField
-{
-    const char* label;
-    const char* key;
-    const char* defaultValue;
-};
-const FixedShortcutField kApplicationShortcutFields[] = {
-    { "Open configuration", "config_editor", ShortcutDefaultChord("config_editor") },
-    { "Toggle video-only UI", "toggle_noui", ShortcutDefaultChord("toggle_noui") },
-    { "Toggle fullscreen", "fullscreen_toggle", ShortcutDefaultChord("fullscreen_toggle") },
-    { "Exit fullscreen", "fullscreen_exit", ShortcutDefaultChord("fullscreen_exit") },
-    { "Toggle statistics", "toggle_stats_overlay", ShortcutDefaultChord("toggle_stats_overlay") },
-    { "Screenshot", "capture_rendered_output", ShortcutDefaultChord("capture_rendered_output") },
-    { "Save problem report", "state_report", ShortcutDefaultChord("state_report") },
-    { "Re-apply rules", "reapply_rules", ShortcutDefaultChord("reapply_rules") },
-    { "Room lights (dark / lit)", "room_lights", ShortcutDefaultChord("room_lights") },
-    { "Show profiles", "show_profiles", ShortcutDefaultChord("show_profiles") },
-    { "Automatic transfer (DirectShow only)", "auto_set", ShortcutDefaultChord("auto_set") },
-    { "PQ transfer (DirectShow only)", "pq_set", ShortcutDefaultChord("pq_set") }
-};
-const FixedShortcutField kCaptureShortcutFields[] = {
-    { "Restart renderer", "renderer_restart", ShortcutDefaultChord("renderer_restart") },
-    { "Reset renderer", "renderer_reset", ShortcutDefaultChord("renderer_reset") },
-    { "DeckLink input 1", "capture_1", ShortcutDefaultChord("capture_1") },
-    { "DeckLink input 2", "capture_2", ShortcutDefaultChord("capture_2") },
-    { "DeckLink input 3", "capture_3", ShortcutDefaultChord("capture_3") },
-    { "DeckLink input 4", "capture_4", ShortcutDefaultChord("capture_4") },
-    { "Video conversion off", "video_conversion_off", ShortcutDefaultChord("video_conversion_off") },
-    { "V210 to P010 conversion", "video_conversion_p010", ShortcutDefaultChord("video_conversion_p010") },
-    { "Raw capture recording (needs VP_RAW_CAPTURE_PATH)", "raw_capture", ShortcutDefaultChord("raw_capture") },
-    { "DV comparison capture (needs its Diagnostics folder)", "dv_compare_capture", ShortcutDefaultChord("dv_compare_capture") },
-    // Bug hunt 3 (SH8): it had no field. VP reads it from this file's
-    // [shortcuts] (the separate renderer file stays the legacy fallback) and
-    // uses it only for a configuration that is not unified.
-    { "Automatic display rule (legacy layout only)", "display_rules_auto", ShortcutDefaultChord("display_rules_auto") }
-};
-
-struct ShortcutIssue
-{
-    QString message;
-    QString field;
-    QString otherField; // the other side of a clash, marked too
-};
-
-// As RendererProfileConfig::IsUnified plus VP's LLDV rule: whether VP takes
-// this configuration's renderer settings from the main file (second pass,
-// audit 2026-10-16).
-bool documentUsesUnifiedRendererConfig(const ConfigEditorCore::ConfigDocument& document)
-{
-    for (const std::string& section : document.SectionNames())
-    {
-        const std::string name = ConfigFile::NormalizeName(section);
-        if (name == "vprenderer" || name == "profile_groups" || name == "general" ||
-            name == "event_actions" || name == "profiles.input" || name == "profiles.scaling" ||
-            name == "profiles.display" || name == "profiles.viewport" || name == "lldv" ||
-            name.rfind("profile_groups.", 0) == 0 || name.rfind("profiles.", 0) == 0 ||
-            name.rfind("event_actions.", 0) == 0 || name.rfind("lldv.", 0) == 0)
-            return true;
-    }
-    return false;
-}
-
-// audit 2026-10-16: the editor's port of the legacy Config's
-// ValidateFixedShortcuts. Fixed shortcuts (an absent key keeps VP's default,
-// an empty one disables it) and renderer-selection shortcuts (render.N) must
-// be valid chords and unique; a profile's shortcut= or cycle_shortcut must be
-// a valid chord and must not take a fixed shortcut. Several NLS modes may
-// share one cycle_shortcut (that is one cycle), and profile-to-profile
-// clashes are left to VP's own profile validation.
-std::vector<ShortcutIssue> shortcutIssues(const ConfigEditorCore::ConfigDocument& document)
-{
-    std::vector<ShortcutIssue> issues;
-    const QString chordHelp = QStringLiteral(
-        "Use one key (A-Z, 0-9, F1-F24, Esc or Enter) with optional Ctrl, Alt or Shift, such as Ctrl+Shift+A.");
-    std::map<std::string, std::string> configured;
-    for (const auto& setting : document.SectionSettings("shortcuts"))
-        configured[ConfigFile::NormalizeName(setting.first)] = setting.second;
-
-    std::map<std::string, std::pair<QString, QString>> used; // canonical chord -> owner label, field
-    // render.N chords live apart (second pass, audit 2026-10-16): VP pairs a
-    // renderer selection with a profile shortcut on the same chord on purpose
-    // (VideoProcessorDlg: "Paired shortcut"), so they clash only with fixed
-    // shortcuts and with each other.
-    std::map<std::string, std::pair<QString, QString>> renderUsed;
-    auto useFixed = [&](const QString& label, const QString& key, const std::string& text,
-        bool rendererSelection = false)
-    {
-        const std::string trimmed = ConfigFile::Trim(text);
-        if (trimmed.empty()) return;
-        std::string canonical;
-        if (!RendererProfileConfig::CanonicalizeKeyChord(trimmed, canonical))
-        {
-            issues.push_back({ QStringLiteral("[shortcuts] %1: '%2' is not a valid shortcut. %3")
-                .arg(label, QString::fromLocal8Bit(trimmed.c_str()), chordHelp),
-                controlName(QStringLiteral("shortcuts"), key) });
-            return;
-        }
-        const QString field = controlName(QStringLiteral("shortcuts"), key);
-        const std::pair<QString, QString>* owner = nullptr;
-        if (const auto fixed = used.find(canonical); fixed != used.end())
-            owner = &fixed->second;
-        else if (rendererSelection)
-            if (const auto renderer = renderUsed.find(canonical); renderer != renderUsed.end())
-                owner = &renderer->second;
-        if (owner)
-        {
-            issues.push_back({ QStringLiteral("[shortcuts] %1 and %2 both use %3. Fixed shortcuts must be unique.")
-                .arg(owner->first, label, QString::fromStdString(canonical)),
-                field, owner->second });
-            return;
-        }
-        (rendererSelection ? renderUsed : used).emplace(canonical, std::make_pair(label, field));
-    };
-    auto useFixedFields = [&](const FixedShortcutField* fields, size_t count)
-    {
-        const bool unified = documentUsesUnifiedRendererConfig(document);
-        for (size_t index = 0; index < count; ++index)
-        {
-            const FixedShortcutField& field = fields[index];
-            // display_rules_auto acts only for a configuration that is not
-            // unified, so only then does it take its chord.
-            if (unified && std::strcmp(field.key, "display_rules_auto") == 0)
-                continue;
-            const auto entry = configured.find(field.key);
-            useFixed(QString::fromLatin1(field.label), QString::fromLatin1(field.key),
-                entry != configured.end() ? entry->second : std::string(field.defaultValue));
-        }
-    };
-    useFixedFields(kApplicationShortcutFields, std::size(kApplicationShortcutFields));
-    useFixedFields(kCaptureShortcutFields, std::size(kCaptureShortcutFields));
-    // display_rules_auto is a field of kCaptureShortcutFields now (bug hunt
-    // 3, SH8), checked above only for a configuration that is not unified.
-    for (const auto& entry : configured)
-    {
-        unsigned int index = 0;
-        if (!ConfigFile::TryParseIndexedKey(entry.first, "render", index)) continue;
-        useFixed(QStringLiteral("Renderer %1 selection").arg(index),
-            QString::fromStdString(entry.first), entry.second, true);
-    }
-    // [shaders.X] shortcuts count only for rules listed in [shaders] rules,
-    // as VP reads them (second pass, audit 2026-10-16).
-    std::set<std::string> listedShaderRules;
-    {
-        std::string rules;
-        for (const auto& setting : document.SectionSettings("shaders"))
-            if (ConfigFile::NormalizeName(setting.first) == "rules") rules = setting.second;
-        std::istringstream stream(rules);
-        std::string item;
-        while (std::getline(stream, item, ','))
-            if (!ConfigFile::Trim(item).empty())
-                listedShaderRules.insert(ConfigFile::NormalizeName(ConfigFile::Trim(item)));
-    }
-
-    const char* profileRoots[] = { "queue", "lldv", "vprenderer", "shader", "shaders" };
-    for (const std::string& section : document.SectionNames())
-    {
-        const std::string normalized = ConfigFile::NormalizeName(section);
-        bool profileSection = false;
-        for (const char* root : profileRoots)
-        {
-            const std::string prefix(root);
-            if (normalized == prefix ||
-                (normalized.size() > prefix.size() && normalized.compare(0, prefix.size(), prefix) == 0 &&
-                    normalized[prefix.size()] == '.'))
-                profileSection = true;
-        }
-        if (!profileSection) continue;
-        if (normalized == "shaders") continue; // [shaders] holds the rule list, not a shortcut
-        if (normalized.compare(0, 8, "shaders.") == 0 && !listedShaderRules.count(normalized.substr(8)))
-            continue;
-        for (const auto& setting : document.SectionSettings(section))
-        {
-            const std::string key = ConfigFile::NormalizeName(setting.first);
-            if (key != "shortcut" && key != "cycle_shortcut") continue;
-            const std::string trimmed = ConfigFile::Trim(setting.second);
-            if (trimmed.empty()) continue;
-            const QString sectionText = QString::fromStdString(section);
-            const QString keyText = QString::fromStdString(key);
-            std::string canonical;
-            if (!RendererProfileConfig::CanonicalizeKeyChord(trimmed, canonical))
-            {
-                issues.push_back({ QStringLiteral("[%1] %2 '%3' is not a valid shortcut. %4")
-                    .arg(sectionText, keyText, QString::fromLocal8Bit(trimmed.c_str()), chordHelp),
-                    controlName(sectionText, keyText) });
-                continue;
-            }
-            const auto fixed = used.find(canonical);
-            if (fixed != used.end())
-                issues.push_back({ QStringLiteral("[%1] %2 %3 is already the fixed shortcut for %4. Change one of them.")
-                    .arg(sectionText, keyText, QString::fromStdString(canonical), fixed->second.first),
-                    controlName(sectionText, keyText), fixed->second.second });
-        }
-    }
-    return issues;
 }
 
 QString accessibleSettingName(QString key)
@@ -2089,85 +1984,6 @@ void ConfigEditorWindow::runLoadMigrations()
         document_->requiresMigrationBackup = document_->existedAtLoad;
 }
 
-void ConfigEditorWindow::discardEdits()
-{
-    // The working copy is discarded without touching the file or signaling
-    // VideoProcessor.
-    dirty_ = false;
-    if (remoteClient_ && document_)
-    {
-        const std::string baseline = document_->loadedBytes;
-        document_->LoadBytes(configPath_.toStdWString(), baseline);
-        savedSnapshot_ = captureDocumentSnapshot(*document_);
-        seededMotionDefault_ = false;
-        seededOutputDisplayDefault_ = false;
-        // Hunt 3 (CFG7): the fold and empty-header removal a fresh load runs.
-        const bool migrated = configurationLoaded_ && foldLegacyInputPolicy();
-        dirty_ = migrated;
-        hasPendingMigrations_ = migrated;
-        if (migrated) document_->requiresMigrationBackup = document_->existedAtLoad;
-    }
-    else loadConfiguration();
-    runLoadMigrations();
-    rebuildConfigurationShell();
-}
-
-bool ConfigEditorWindow::configurationChangedOnDisk() const
-{
-    if (!document_ || remoteClient_ || noTarget_ || !configurationLoaded_ ||
-        document_->remoteSource || document_->path.empty())
-        return false;
-    QFile file(QString::fromStdWString(document_->path));
-    if (!file.exists()) return document_->existedAtLoad;
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    const QByteArray current = file.readAll();
-    if (!document_->existedAtLoad) return true;
-    return current.size() != static_cast<qsizetype>(document_->loadedBytes.size()) ||
-        std::memcmp(current.constData(), document_->loadedBytes.data(), document_->loadedBytes.size()) != 0;
-}
-
-bool ConfigEditorWindow::reloadIfChangedOnDisk()
-{
-    // Out-of-band edits (audit 2026-10-17): closing hides Config in the tray
-    // with the old document, so a later reveal reloads a clean editor whose
-    // file changed meanwhile. A dirty editor keeps its edits; saving asks.
-    if (dirty_ || remoteApplyThread_ || !configurationChangedOnDisk()) return false;
-    loadConfiguration();
-    runLoadMigrations();
-    rebuildConfigurationShell();
-    setStatus(QStringLiteral("The configuration changed outside Config; reloaded it."));
-    return true;
-}
-
-bool ConfigEditorWindow::resolveUnsavedEdits(const QString& action, bool reloadOnDiscard)
-{
-    if (!dirty_ || !promptsEnabled()) return true;
-    QMessageBox prompt(this);
-    prompt.setWindowTitle(QStringLiteral("Unsaved changes"));
-    prompt.setText(QStringLiteral("The configuration has unsaved changes."));
-    prompt.setInformativeText(QStringLiteral("Save them before %1, discard them, or keep editing?").arg(action));
-    prompt.setStandardButtons(QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
-    prompt.button(QMessageBox::Cancel)->setText(QStringLiteral("Keep editing"));
-    prompt.setDefaultButton(QMessageBox::Save);
-    const int answer = prompt.exec();
-    if (answer == QMessageBox::Save)
-        // A remote Apply finishes later and reports there; stay open meanwhile.
-        return saveChanges() && !dirty_;
-    if (answer == QMessageBox::Discard)
-    {
-        if (reloadOnDiscard) discardEdits();
-        else dirty_ = false;
-        return true;
-    }
-    return false;
-}
-
-void ConfigEditorWindow::requestExit()
-{
-    if (!resolveUnsavedEdits(QStringLiteral("exiting"), false)) return;
-    exitApplication();
-}
-
 void ConfigEditorWindow::migrateUnifiedColorOutputProfiles()
 {
     if (!configurationLoaded_ || !document_) return;
@@ -2803,78 +2619,6 @@ void ConfigEditorWindow::installProfileContextMenu(QListWidget* list,
 			if (menu.exec(list->viewport()->mapToGlobal(point)) == command)
 				runTargetCommand(group, name, enabled, false);
 		});
-}
-
-bool ConfigEditorWindow::liveProfileCommand(const QString& sectionPrefix,
-	const QListWidgetItem* item, QString& group, QString& name, bool& enabled,
-	QString& label) const
-{
-			if (!item) return false;
-			const QString section = item->data(Qt::UserRole).toString();
-			if (section.isEmpty()) return false;
-			// Group identity from Bill's ProfileGroups table (superseded by Bill);
-			// the out-parameter shape of our liveProfileCommand helper is kept.
-			const auto* identity = ProfileGroups::ForSection(sectionPrefix.toStdString());
-			group = identity ? QString::fromLatin1(identity->name) : QString();
-			if (group.isEmpty() ||
-				(section.compare(sectionPrefix, Qt::CaseInsensitive) != 0 &&
-				 !section.startsWith(sectionPrefix + u'.', Qt::CaseInsensitive)))
-				return false;
-			name = section.compare(sectionPrefix,
-				Qt::CaseInsensitive) == 0 ? QStringLiteral("base") :
-				section.mid(sectionPrefix.size() + 1);
-			const bool standard = group == QStringLiteral("standard_shaders");
-			const bool defaultShader = standard && name == QStringLiteral("base");
-			enabled = !standard || defaultShader ||
-				!item->data(ActiveProfileRole).toBool();
-			label = standard && !defaultShader ?
-				(enabled ? QStringLiteral("Enable in VP") :
-					QStringLiteral("Disable in VP")) :
-				QStringLiteral("Activate in VP");
-			return true;
-}
-
-QPushButton* ConfigEditorWindow::addLiveToggle(QListWidget* list, const QString& sectionPrefix)
-{
-	auto* toggle = new QPushButton(QStringLiteral("Switch on in VP"));
-	toggle->setObjectName(controlName(sectionPrefix, QStringLiteral("live_toggle")));
-	toggle->setAccessibleDescription(QStringLiteral(
-		"Switches the selected profile in the running VideoProcessor, using its saved configuration."));
-	toggle->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-	for (ProfileListBinding& binding : activeProfileLists_)
-		if (binding.list == list) binding.liveToggle = toggle;
-	connect(toggle, &QPushButton::clicked, this, [this, list, sectionPrefix]
-	{
-		QString group, name, label;
-		bool enabled = true;
-		if (liveProfileCommand(sectionPrefix, list->currentItem(), group, name, enabled, label))
-			runTargetCommand(group, name, enabled, false);
-	});
-	connect(list, &QListWidget::currentItemChanged, this, [this] { refreshLiveToggles(); });
-	return toggle;
-}
-
-void ConfigEditorWindow::refreshLiveToggles()
-{
-	for (const ProfileListBinding& binding : activeProfileLists_)
-	{
-		if (!binding.liveToggle || !binding.list) continue;
-		const QListWidgetItem* item = binding.list->currentItem();
-		QString group, name, label;
-		bool enabled = true;
-		const bool command = liveProfileCommand(binding.sectionPrefix, item, group, name, enabled, label);
-		const bool standard = group == QStringLiteral("standard_shaders") && name != QStringLiteral("base");
-		const bool active = item && item->data(ActiveProfileRole).toBool();
-		QString text = standard ? (active ? QStringLiteral("Switch off in VP") :
-			QStringLiteral("Switch on in VP")) :
-			(active ? QStringLiteral("In use in VP") : QStringLiteral("Use in VP"));
-		const bool usable = command && !noTarget_ && !manualCommandThread_ && (standard || !active);
-		if (binding.liveToggle->text() != text) binding.liveToggle->setText(text);
-		binding.liveToggle->setEnabled(usable);
-		binding.liveToggle->setToolTip(noTarget_ ?
-			QStringLiteral("Start VideoProcessor (or choose it as the target) to switch this live.") :
-			QStringLiteral("Takes effect in VideoProcessor at once and is remembered when VP restarts."));
-	}
 }
 
 void ConfigEditorWindow::installActionContextMenu(QListWidget* list)
@@ -3996,9 +3740,7 @@ QStringList ConfigEditorWindow::validationErrors(QStringList& fields,
             fields.push_back(controlName(section, QStringLiteral("sdr_black_nits")));
         }
     }
-    // audit 2026-10-16: invalid, duplicate or clashing shortcuts block Apply
-    // instead of being saved for VP to reject or silently drop.
-    for (const ShortcutIssue& issue : shortcutIssues(*document_))
+    for (const auto& issue : ConfigEditorShortcuts::ShortcutIssues(*document_))
     {
         errors.push_back(issue.message);
         fields.push_back(issue.field);
@@ -4037,7 +3779,7 @@ bool ConfigEditorWindow::updateValidationState()
         // the mark once they are corrected.
         QStringList marked;
         if (configurationLoaded_ && document_)
-            for (const ShortcutIssue& issue : shortcutIssues(*document_))
+            for (const auto& issue : ConfigEditorShortcuts::ShortcutIssues(*document_))
                 for (const QString& name : { issue.field, issue.otherField })
                     if (!name.isEmpty()) marked.push_back(name);
         QStringList touched = invalidShortcutFields_;
@@ -4407,36 +4149,20 @@ bool ConfigEditorWindow::saveChanges(std::function<void()> afterRemoteApply)
         setStatus(QStringLiteral("Still applying on the target; wait for it to finish."));
         return false;
     }
-    // Audit 2026-10-17: the file changed on disk after it was loaded (a hand
-    // edit, another tool): ask instead of silently overwriting it.
     bool overwriteExternalChanges = false;
     if (!remoteClient_ && configurationChangedOnDisk())
     {
-        if (!promptsEnabled()) overwriteExternalChanges = true;   // tests without prompts: as before
-        else
+        if (const int conflictAction = ConfigEditorApply::ResolveExternalDiskConflict(
+            this, promptsEnabled(), overwriteExternalChanges); conflictAction != 0)
         {
-            QMessageBox prompt(this);
-            prompt.setWindowTitle(QStringLiteral("Configuration changed on disk"));
-            prompt.setText(QStringLiteral("VideoProcessor.cfg changed outside Config after it was loaded."));
-            prompt.setInformativeText(QStringLiteral("Reload it (your unsaved edits are discarded), overwrite it "
-                "with your edits (the other changes are lost), or cancel and keep editing."));
-            prompt.setStandardButtons(QMessageBox::Reset | QMessageBox::Save | QMessageBox::Cancel);
-            prompt.button(QMessageBox::Reset)->setText(QStringLiteral("Reload"));
-            prompt.button(QMessageBox::Save)->setText(QStringLiteral("Overwrite"));
-            prompt.setDefaultButton(QMessageBox::Cancel);
-            const int answer = prompt.exec();
-            if (answer == QMessageBox::Reset)
+            if (conflictAction == 1)
             {
                 discardEdits();
                 setStatus(QStringLiteral("Reloaded the configuration from disk; your edits were discarded."));
                 return false;
             }
-            if (answer != QMessageBox::Save)
-            {
-                setStatus(QStringLiteral("Not saved: the configuration changed on disk. Reload or overwrite it."), true);
-                return false;
-            }
-            overwriteExternalChanges = true;
+            setStatus(QStringLiteral("Not saved: the configuration changed on disk. Reload or overwrite it."), true);
+            return false;
         }
     }
     // audit 2026-10-16: canonical shortcut spelling and disabled action drafts
@@ -4483,29 +4209,7 @@ bool ConfigEditorWindow::saveChanges(std::function<void()> afterRemoteApply)
         }
     }
 
-    // The Motion page's starting profile was added only to show it: not
-    // written while it holds no settings (audit 2026-10-17), unless it is the
-    // only VP Renderer section (its header marks the unified layout that
-    // [general]'s startup keys are validated with).
-    if (seededMotionDefault_ &&
-        document_->SectionSettings("vprenderer.motion.Default").empty() &&
-        document_->SectionNamesWithPrefix("vprenderer").size() > 1)
-        document_->RemoveSection("vprenderer.motion.Default");
-
-    // The Display page's starting profile, likewise: not written while it holds only the defaults.
-    if (seededOutputDisplayDefault_)
-    {
-        const auto settings = document_->SectionSettings("output_display.Default");
-        const auto only = [&settings](const char* key, const char* want)
-        {
-            for (const auto& setting : settings)
-                if (ConfigFile::NormalizeName(setting.first) == key) return ConfigFile::Trim(setting.second) == want;
-            return false;
-        };
-        if (settings.size() == 3 && only("mode_policy", "auto") && only("restore_previous_mode", "true") &&
-            only("monitor", "auto") && document_->SectionNamesWithPrefix("output_display").size() == 1)
-            document_->RemoveSection("output_display.Default");
-    }
+    ConfigEditorApply::PruneUnusedSeededDefaults(*document_, seededMotionDefault_, seededOutputDisplayDefault_);
 
     // Saving is also the boundary at which an unfinished enabled action becomes
     // a draft.  Do not make users discover every required action field merely
@@ -4559,159 +4263,20 @@ bool ConfigEditorWindow::saveChanges(std::function<void()> afterRemoteApply)
     };
 	if (remoteClient_)
 	{
-		// audit 2026-10-16: VP may take up to about a minute to answer an
-		// Apply. Run it on a worker thread (like runTargetCommand) with a
-		// copy of the stateless client, and keep the editor locked meanwhile
-		// so the document cannot change under the request.
-		// Second pass (audit 2026-10-16):
-		// - ValidateCandidate skips remote documents, so the local drafting
-		//   loop above never sees an unfinished action. The worker drafts on
-		//   VP's own "[actions.x] ..." rejection and applies again (once per
-		//   action).
-		// - On a receive timeout it reads the target's configuration back: if
-		//   it already equals the candidate the Apply took effect.
-		// - The worker captures no window state, so exit can leave it running.
-		struct Outcome
-		{
-			bool ok = false;
-			bool timedOut = false;
-			bool confirmedAfterTimeout = false;
-			bool targetRead = false;
-			ConfigurationRpcClient::ApplyResult applied;
-			std::string error;
-			std::string targetPath;
-			std::string targetBytes;
-			std::string candidate;
-			std::vector<std::string> draftedSections;
-			ConfigEditorCore::ConfigDocument document;
-		};
-		const auto outcome = std::make_shared<Outcome>();
-		outcome->document = *document_;
-		const ConfigurationRpcClient client = *remoteClient_;
-		const std::string baseline = document_->loadedBytes;
-		remoteApplyThread_ = QThread::create([client, baseline, outcome]
-		{
-			const size_t maximumDrafts = outcome->document.SectionNamesWithPrefix("actions").size();
-			const std::regex actionError(R"(\[(actions\.[^\]]+)\] (?!enabled(?: |$)))");
-			for (size_t attempt = 0; attempt <= maximumDrafts; ++attempt)
-			{
-				outcome->candidate = outcome->document.Serialize();
-				outcome->error.clear();
-				outcome->ok = client.ApplyConfig(baseline, outcome->candidate, outcome->applied, outcome->error);
-				if (outcome->ok || ConfigurationRpcClient::IsTimeoutError(outcome->error)) break;
-				std::smatch match;
-				if (!std::regex_search(outcome->error, match, actionError)) break;
-				const std::string section = match[1].str();
-				const std::string enabled = ConfigFile::NormalizeName(
-					ConfigFile::Trim(outcome->document.Get(section.c_str(), "enabled")));
-				if (enabled == "false" || enabled == "0" || enabled == "no" || enabled == "off") break;
-				if (!outcome->document.SetKnown(section, "enabled", "false")) break;
-				outcome->draftedSections.push_back(section);
-			}
-			if (!outcome->ok && ConfigurationRpcClient::IsTimeoutError(outcome->error))
-			{
-				outcome->timedOut = true;
-				std::string readError;
-				outcome->targetRead = client.GetConfig(outcome->targetPath, outcome->targetBytes, readError);
-				outcome->confirmedAfterTimeout = outcome->targetRead && outcome->targetBytes == outcome->candidate;
-			}
+		ConfigEditorApply::StartAsyncRemoteApply({
+			this, &remoteApplyThread_, remoteClient_.get(), &document_, rollback, draftedActions, testMode_,
+			&configPath_, &hasPendingMigrations_, &dirty_, saveButton_, applyButton_,
+			[this](bool busy) { setRemoteApplyBusy(busy); },
+			[this](const QString& message, bool error) { setStatus(message, error); },
+			[this] { updateValidationState(); },
+			[this] { savedSnapshot_ = captureDocumentSnapshot(*document_); },
+			[this] { rebuildConfigurationShell(); },
+			[this] { updateEffectSummary(); },
+			showDraftedActions,
+			[this] { refreshConfigToggleShortcut(); },
+			[](const QString& section) { return displayName(section, QStringLiteral("actions")); },
+			std::move(afterRemoteApply)
 		});
-		remoteApplyThread_->setParent(this);
-		QThread* worker = remoteApplyThread_;
-		setRemoteApplyBusy(true);
-		setStatus(QStringLiteral("Applying on the target… VP can take up to a minute to answer."));
-		connect(worker, &QThread::finished, this, [this, worker, outcome, rollback,
-			draftedActions, showDraftedActions, afterRemoteApply]
-		{
-			if (remoteApplyThread_ == worker) remoteApplyThread_ = nullptr;
-			worker->deleteLater();
-			setRemoteApplyBusy(false);
-			if (!document_) return;
-			if (!outcome->ok && !outcome->confirmedAfterTimeout)
-			{
-				*document_ = *rollback;
-				updateValidationState();
-				if (!outcome->timedOut)
-				{
-					setStatus(QString::fromUtf8(outcome->error), true);
-					return;
-				}
-				if (!outcome->targetRead)
-				{
-					setStatus(QStringLiteral("VP did not answer in time and its configuration could not be read back; "
-						"the outcome is unknown. Check VP and reload its configuration before applying again."), true);
-					return;
-				}
-				// VP may still apply the change after this answer: offer the
-				// target's current configuration instead of a blind retry.
-				bool reload = false;
-				if (!testMode_)
-				{
-					QMessageBox prompt(this);
-					prompt.setWindowTitle(QStringLiteral("Apply not confirmed"));
-					prompt.setText(QStringLiteral("VP did not confirm the Apply in time, and its configuration does not "
-						"match your edits yet. VP may still be applying them."));
-					prompt.setInformativeText(QStringLiteral("Reload the target's current configuration (your unapplied "
-						"edits are discarded), or keep your edits and check VP before applying again."));
-					auto* reloadButton = prompt.addButton(QStringLiteral("Reload from VP"), QMessageBox::AcceptRole);
-					prompt.addButton(QStringLiteral("Keep my edits"), QMessageBox::RejectRole);
-					prompt.exec();
-					reload = prompt.clickedButton() == reloadButton;
-				}
-				if (!reload)
-				{
-					setStatus(QStringLiteral("VP did not confirm the Apply; the outcome is unknown. Check VP and reload "
-						"its configuration before applying again."), true);
-					return;
-				}
-				configPath_ = QString::fromUtf8(outcome->targetPath);
-				document_->LoadBytes(configPath_.toStdWString(), outcome->targetBytes);
-				savedSnapshot_ = captureDocumentSnapshot(*document_);
-				hasPendingMigrations_ = false;
-				dirty_ = false;
-				rebuildConfigurationShell();
-				setStatus(QStringLiteral("Reloaded the target's current configuration."));
-				return;
-			}
-			*document_ = outcome->document;
-			QStringList drafted = draftedActions;
-			for (const std::string& section : outcome->draftedSections)
-				drafted.push_back(displayName(QString::fromStdString(section), QStringLiteral("actions")));
-			document_->loadedBytes = outcome->candidate;
-			document_->requiresMigrationBackup = false;
-			dirty_ = false;
-			if (saveButton_) saveButton_->setEnabled(true);
-			if (applyButton_) applyButton_->setEnabled(false);
-			savedSnapshot_ = captureDocumentSnapshot(*document_);
-			if (auto* notice = findChild<QLabel*>(QStringLiteral("rendererNoInheritanceNote")))
-			{
-			    notice->setProperty("migrationAcknowledged", true);
-			    notice->hide();
-			}
-			updateEffectSummary();
-			showDraftedActions(drafted);
-			showCanonicalShortcutSpelling(this);
-			refreshConfigToggleShortcut();
-			QString message;
-			if (outcome->confirmedAfterTimeout)
-				message = QStringLiteral("Saved on target: VP answered slowly, and its configuration now matches your edits.");
-			else
-			{
-				const QString applied = outcome->applied.status == 0 ?
-					QStringLiteral("Saved on target for next start") :
-					outcome->applied.status == 1 ? QStringLiteral("Applied on target") :
-					QStringLiteral("Saved on target; reset or restart requested");
-				message = QStringLiteral("%1: %2.").arg(applied,
-					QString::fromUtf8(outcome->applied.action));
-			}
-			if (!drafted.isEmpty())
-				message += QStringLiteral(" Incomplete action%1 %2 saved as disabled draft%1.")
-					.arg(drafted.size() == 1 ? QString() : QStringLiteral("s"),
-						drafted.join(QStringLiteral(", ")));
-			setStatus(message);
-			if (afterRemoteApply) afterRemoteApply();
-		});
-		worker->start();
 		return false;
 	}
     // Any pending migration keeps a copy of the original file (audit 2026-10-17).
@@ -6085,56 +5650,13 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         check->setTristate(false);
         form->addRow(label, check);
         fields->push_back({ key, check, Field::Boolean });
-        // Audit 2026-10-17: a named profile's own tick can be removed again
-        // ("Not set"), so the default profile's value (or VP's) applies. The
-        // button sits inside the check box's row, right of its indicator.
-        auto* unset = new QToolButton(check);
-        unset->setObjectName(check->objectName() + QStringLiteral(".unset"));
-        unset->setText(QStringLiteral("Not set"));
-        unset->setToolTip(QStringLiteral(
-            "Removes this profile's setting: the default profile's value (or the built-in default) applies."));
-        {
-            auto* inner = new QHBoxLayout(check);
-            inner->setContentsMargins(28, 0, 0, 0);
-            inner->addWidget(unset);
-            inner->addStretch(1);
-        }
-        unset->setVisible(false);
-        connect(unset, &QToolButton::clicked, this,
-            [this, state, key, deprecatedViewportAlias, check, unset]()
-        {
-            if (state->loading || state->section.isEmpty() || !document_) return;
-            const QString alias = deprecatedViewportAlias(key);
-            if (!alias.isEmpty())
-                document_->RemoveKnown(state->section.toStdString(), alias.toStdString().c_str());
-            document_->RemoveKnown(state->section.toStdString(), key.toStdString().c_str());
-            {
-                const QSignalBlocker blocker(check);
-                check->setChecked(configuredBooleanValue(check->property("inheritedValue").toString(), false));
-            }
-            check->setProperty("inherited", true);
-            check->style()->unpolish(check);
-            check->style()->polish(check);
-            unset->setVisible(false);
-            markDirty();
-        });
-        connect(check, &QCheckBox::toggled, this,
-            [this, state, key, deprecatedViewportAlias, check, unset](bool checked)
-        {
-            if (state->loading || state->section.isEmpty() || !document_) return;
-            unset->setVisible(check->property("namedProfile").toBool());
-            if (check->property("inherited").toBool())
-            {
-                check->setProperty("inherited", false);
-                check->style()->unpolish(check);
-                check->style()->polish(check);
-            }
-            const QString alias = deprecatedViewportAlias(key);
-            if (!alias.isEmpty())
-                document_->RemoveKnown(state->section.toStdString(), alias.toStdString().c_str());
-            document_->SetKnown(state->section.toStdString(), key.toStdString().c_str(), checked ? "true" : "false");
-            markDirty();
-        });
+        ConfigEditorFormHelpers::AttachBooleanUnsetButton(
+            this, check, key,
+            [state] { return state->section; },
+            [state] { return state->loading; },
+            [this] { return document_.get(); },
+            deprecatedViewportAlias, &configuredBooleanValue,
+            [this] { markDirty(); });
 		return check;
     };
     auto addChoice = [&](const QString& label, const QString& key,
@@ -6367,31 +5889,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 QStringLiteral("Always") });
         switchRate->setObjectName(QStringLiteral("config.general.switch_refresh_rate"));
         switchRate->setAccessibleName(QStringLiteral("Switch refresh rate"));
-        // Unset is VP's default, Full Screen Only: shown, not written (audit 2026-10-17).
-        // The runtime's own aliases show as what they mean, also without writing:
-        // true/yes/on/1/full_screen_only = Full Screen Only, false/no/off/0 = Never.
-        {
-            const QString rawRate = value(QStringLiteral("general"),
-                QStringLiteral("switch_refresh_rate")).trimmed().toLower();
-            QString shownRate;
-            if (rawRate.isEmpty() || rawRate == QStringLiteral("true") || rawRate == QStringLiteral("yes") ||
-                rawRate == QStringLiteral("on") || rawRate == QStringLiteral("1") ||
-                rawRate == QStringLiteral("full_screen_only"))
-                shownRate = QStringLiteral("fullscreen_only");
-            else if (rawRate == QStringLiteral("false") || rawRate == QStringLiteral("no") ||
-                rawRate == QStringLiteral("off") || rawRate == QStringLiteral("0"))
-                shownRate = QStringLiteral("never");
-            if (!shownRate.isEmpty())
-            {
-                const QSignalBlocker blocker(switchRate);
-                // bindChoiceField appended the alias as a custom item; the alias is not a choice.
-                for (int i = switchRate->count() - 1; i >= 0; --i)
-                    if (!rawRate.isEmpty() && switchRate->itemData(i).toString().trimmed().toLower() == rawRate &&
-                        rawRate != shownRate)
-                        switchRate->removeItem(i);
-                switchRate->setCurrentIndex(switchRate->findData(shownRate));
-            }
-        }
+        ConfigEditorFormHelpers::NormalizeSwitchRefreshRateChoice(
+            switchRate, value(QStringLiteral("general"), QStringLiteral("switch_refresh_rate")));
         form->addRow(QStringLiteral("Switch refresh rate"), switchRate);
         auto* everyRefresh = bindCheckField(
             QStringLiteral("Present on every display refresh"),
@@ -8487,21 +7986,10 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 		connect(verticalAlignment, qOverload<int>(&QComboBox::currentIndexChanged),
 			this, [updateScreenEdgePadding](int) { updateScreenEdgePadding(); });
 		updateScreenEdgePadding();
-		for (const auto& blank : {
-			std::make_pair(QStringLiteral("Blank left edge"), QStringLiteral("blank_left")),
-			std::make_pair(QStringLiteral("Blank right edge"), QStringLiteral("blank_right")),
-			std::make_pair(QStringLiteral("Blank top edge"), QStringLiteral("blank_top")),
-			std::make_pair(QStringLiteral("Blank bottom edge"), QStringLiteral("blank_bottom")) })
-		{
-			auto* blankEdge = addText(blank.first, blank.second, QStringLiteral("px"));
-			blankEdge->setValidator(new QIntValidator(0, 4000, blankEdge));
-			blankEdge->setToolTip(QStringLiteral(
-				"Output pixels at this panel edge that are always black. The picture "
-				"is scaled into the remaining area, so nothing is cut off."));
-		}
-		form->addRow(QString(), helpLabel(QStringLiteral(
-			"Use for panel edges the display cannot show cleanly. Ignored if the "
-			"blanked area would exceed half the output width or height.")));
+		ConfigEditorFormHelpers::AddEdgeBlankingRows(
+			form,
+			[&addText](const QString& label, const QString& key, const QString& unit) { return addText(label, key, unit); },
+			[](const QString& text) { return helpLabel(text); });
         anamorphicEnabled = new QCheckBox(QStringLiteral("Enable anamorphic lens compensation"));
         anamorphicEnabled->setObjectName(controlName(sectionPrefix,
             QStringLiteral("anamorphic_enabled")));
@@ -10772,199 +10260,18 @@ QWidget* ConfigEditorWindow::createStandardShadersPage()
         "Other existing shader sections are preserved unchanged."));
     detailsLayout->addWidget(unsupported);
 
-    // The selected shader's own settings (its //!PARAM blocks): description,
-    // range and default from the shader file, saved as param_<name> - the
-    // same keys the custom parameter table below shows.
-    auto* settingsTitle = new QLabel(QStringLiteral("Shader settings"));
-    settingsTitle->setObjectName(QStringLiteral("config.shader.standard.settings_title"));
-    auto* settingsBox = new QWidget;
-    settingsBox->setObjectName(QStringLiteral("config.shader.standard.settings"));
-    auto* settingsForm = new QFormLayout(settingsBox);
-    settingsForm->setContentsMargins(0, 0, 0, 0);
-    settingsForm->setHorizontalSpacing(18);
-    settingsForm->setVerticalSpacing(8);
-    auto* settingsNote = helpLabel(QString());
-    settingsNote->setObjectName(QStringLiteral("config.shader.standard.settings_note"));
-    auto* settingsReset = new QPushButton(QStringLiteral("Reset to shader defaults"));
-    settingsReset->setObjectName(QStringLiteral("config.shader.standard.settings_reset"));
-    settingsReset->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    detailsLayout->addWidget(settingsTitle);
-    detailsLayout->addWidget(settingsBox);
-    detailsLayout->addWidget(settingsNote);
-    detailsLayout->addWidget(settingsReset, 0, Qt::AlignLeft);
-    // Owner 2026-10-16: for the shaders VP adds to, a list of VP's add-ons for the selected shader -
-    // the relative GPU cost (+ small, ++ moderate, +++ large; from earlier measurements), whether the
-    // motion (the de-judder's vectors) must be on, whether it is recommended, and where it is set.
-    auto* addonsLabel = new QLabel;
-    addonsLabel->setObjectName(QStringLiteral("config.shader.standard.addons"));
-    addonsLabel->setWordWrap(true);
-    addonsLabel->setTextFormat(Qt::RichText);
-    addonsLabel->setVisible(false);
-    detailsLayout->addWidget(addonsLabel);
     auto refreshRawParameters = std::make_shared<std::function<void()>>([] {});
-    auto reloadSettings = std::make_shared<std::function<void()>>();
-    auto shaderFile = [this](const QString& name)
-    {
-        // VP loads shaders from the shaders folder next to VideoProcessor.exe;
-        // Config lives in that folder's config subfolder or beside it.
-        const QStringList candidates = {
-            QDir(QFileInfo(configPath_).absolutePath()).filePath(QStringLiteral("shaders/") + name),
-            QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("shaders/") + name),
-            QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("../shaders/") + name) };
-        for (const QString& candidate : candidates)
-            if (QFileInfo::exists(candidate)) return candidate;
-        return QString();
-    };
-    *reloadSettings = [this, state, glsl, settingsTitle, settingsBox, settingsForm, settingsNote,
-        settingsReset, refreshRawParameters, shaderFile, addonsLabel]
-    {
-        while (settingsForm->rowCount() > 0) settingsForm->removeRow(0);
-        const QString name = glsl->text().trimmed();
-        const bool available = !state->section.isEmpty();
-        {
-            // VP's add-ons for this shader: name, GPU cost, motion needed, recommended, where.
-            struct Addon { const char* name; const char* cost; const char* motion; const char* recommended; const char* where; };
-            std::vector<Addon> addons;
-            const QString file = name.toLower();
-            if (file.contains(QStringLiteral("ssimdownscaler")))
-                addons = {
-                    { "SSIM / faithful blend", "++", "no", "yes, for grainy film", "VP Renderer: Adaptive downscale" },
-                    { "Grain-true filter: Auto (polar where able) / 1D", "Auto ++ (about 2.4 ms more), 1D +", "no", "Auto", "Adaptive downscale" },
-                    { "Grain map from motion", "+ with the de-judder on; +++ with it off (runs the matcher, about 5.5 ms at 4K)", "yes", "yes, with the de-judder on", "Adaptive downscale" },
-                    { "Blend chroma too", "+", "no", "no (can fringe colour)", "Adaptive downscale" },
-                    // audit 2026-10-16: these switches moved out of Fixes under test.
-                    { "Steady SSIM detail", "+", "yes", "yes (default on)", "Adaptive downscale" },
-                    { "Gentler on poor streams", "negligible", "no", "yes (default on)", "Adaptive downscale" } };
-            else if (file.contains(QStringLiteral("fsrcnnx")) || file.contains(QStringLiteral("artcnn")))
-                addons = {
-                    { "CNN / faithful blend", "++", "no", "optional", "VP Renderer: Adaptive upscale" },
-                    { "Steady CNN detail", "+", "yes", "yes (default on)", "Adaptive upscale" },
-                    { "Gentler on poor streams", "negligible", "no", "yes (default on)", "Adaptive downscale (SSIM and CNN)" } };
-            else if (file.contains(QStringLiteral("ssimsuperres")))
-                addons = {
-                    { "SuperRes strength follows grain (with the CNN / faithful blend on)", "negligible", "no", "yes (default on)", "Adaptive upscale" } };
-            else if (file.contains(QStringLiteral("sigma-delta")) || file.contains(QStringLiteral("sigma_delta")))
-                addons = {
-                    { "Dither carried along the motion", "+", "yes", "yes (default auto)", "VP Renderer: Temporal dither" } };
-            if (available && !addons.empty())
-            {
-                QString html = QStringLiteral("<b>VP add-ons for this shader</b> (GPU cost: + small, ++ moderate, +++ large)"
-                    "<table cellspacing='0' cellpadding='3'><tr><th align='left'>Add-on</th><th align='left'>Cost</th>"
-                    "<th align='left'>Needs motion</th><th align='left'>Recommended</th><th align='left'>Set in</th></tr>");
-                for (const Addon& a : addons)
-                    html += QStringLiteral("<tr><td>%1</td><td>%2</td><td>%3</td><td>%4</td><td>%5</td></tr>")
-                        .arg(QString::fromUtf8(a.name), QString::fromUtf8(a.cost), QString::fromUtf8(a.motion),
-                            QString::fromUtf8(a.recommended), QString::fromUtf8(a.where));
-                html += QStringLiteral("</table>\"Needs motion\": uses the de-judder's vectors (film profiles); without them it does nothing or measures per frame.");
-                addonsLabel->setText(html);
-                addonsLabel->setVisible(true);
-            }
-            else
-                addonsLabel->setVisible(false);
-        }
-        settingsTitle->setVisible(available);
-        settingsBox->setVisible(false);
-        settingsReset->setVisible(false);
-        settingsNote->setVisible(available);
-        if (!available) return;
-        if (name.isEmpty())
-        {
-            settingsNote->setText(QStringLiteral("Set the VP Renderer shader file to see its settings."));
-            return;
-        }
-        const QString path = remoteClient_ ? QString() : shaderFile(name);
-        bool found = false;
-        const QList<GlslShaderParameter> parameters = path.isEmpty() ?
-            QList<GlslShaderParameter>() : readGlslShaderParameters(path, found);
-        if (!found)
-        {
-            settingsNote->setText(remoteClient_ ?
-                QStringLiteral("The shader files are on the VP computer; use Custom parameters below.") :
-                QStringLiteral("%1 was not found in VP's shaders folder.").arg(name));
-            return;
-        }
-        if (parameters.isEmpty())
-        {
-            settingsNote->setText(QStringLiteral("This shader has no adjustable settings."));
-            return;
-        }
-        settingsNote->setVisible(false);
-        settingsBox->setVisible(true);
-        settingsReset->setVisible(true);
-        for (const GlslShaderParameter& parameter : parameters)
-        {
-            const QString key = QStringLiteral("param_") + parameter.name;
-            bool configured = false;
-            const double stored = value(state->section, key).toDouble(&configured);
-            const double minimum = parameter.hasMinimum ? parameter.minimum : -1.0e6;
-            const double maximum = parameter.hasMaximum ? parameter.maximum : 1.0e6;
-            const double current = std::max(minimum, std::min(configured ? stored : parameter.defaultValue, maximum));
-            QWidget* control = nullptr;
-            const QString objectName = QStringLiteral("config.shader.standard.setting.") + parameter.name;
-            const auto save = [this, state, key, refreshRawParameters](const QString& text)
-            {
-                if (state->loading || state->section.isEmpty() || !document_) return;
-                document_->SetKnown(state->section.toStdString(), key.toLocal8Bit().constData(),
-                    text.toLocal8Bit().constData());
-                markDirty();
-                (*refreshRawParameters)();
-            };
-            // An on/off setting: range 0-1 and a description that says what 0
-            // or 1 means ("1 = ...", "0 for ..."). A tick box, not 0.000-1.000.
-            const bool toggle = parameter.hasMinimum && parameter.hasMaximum &&
-                parameter.minimum == 0.0 && parameter.maximum == 1.0 &&
-                QRegularExpression(QStringLiteral("^\\s*[01]\\s*(=|for\\b|when\\b)"))
-                    .match(parameter.description).hasMatch();
-            if (toggle)
-            {
-                auto* check = new QCheckBox;
-                check->setChecked(current >= 0.5);
-                check->setAccessibleName(parameter.description);
-                connect(check, &QCheckBox::toggled, this,
-                    [save](bool on) { save(on ? QStringLiteral("1") : QStringLiteral("0")); });
-                control = check;
-            }
-            else if (parameter.integer)
-            {
-                auto* spin = new QSpinBox;
-                spin->setRange(static_cast<int>(minimum), static_cast<int>(maximum));
-                spin->setValue(static_cast<int>(std::lround(current)));
-                connect(spin, qOverload<int>(&QSpinBox::valueChanged), this,
-                    [save](int number) { save(QString::number(number)); });
-                control = spin;
-            }
-            else
-            {
-                auto* spin = new QDoubleSpinBox;
-                spin->setDecimals(3);
-                spin->setRange(minimum, maximum);
-                spin->setSingleStep(parameter.hasMinimum && parameter.hasMaximum ?
-                    std::max(0.001, (maximum - minimum) / 100.0) : 0.1);
-                spin->setValue(current);
-                connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-                    [save](double number) { save(QString::number(number, 'g', 6)); });
-                control = spin;
-            }
-            control->setObjectName(objectName);
-            control->setMaximumWidth(120);
-            control->setToolTip(QStringLiteral("%1 (default %2)").arg(key)
-                .arg(parameter.defaultValue, 0, 'g', 6));
-            settingsForm->addRow(parameter.description.isEmpty() ? parameter.name : parameter.description, control);
-        }
-    };
-    connect(glsl, &QLineEdit::textChanged, this, [reloadSettings] { (*reloadSettings)(); });
-    connect(settingsReset, &QPushButton::clicked, this, [this, state, glsl, reloadSettings,
-        refreshRawParameters, shaderFile]
-    {
-        if (state->section.isEmpty() || !document_) return;
-        bool found = false;
-        for (const GlslShaderParameter& parameter :
-            readGlslShaderParameters(shaderFile(glsl->text().trimmed()), found))
-            document_->RemoveKnown(state->section.toStdString(),
-                (QStringLiteral("param_") + parameter.name).toLocal8Bit().constData());
-        markDirty();
-        (*reloadSettings)();
-        (*refreshRawParameters)();
+    auto reloadSettings = ConfigEditorShaderSettings::AttachStandardShaderSettingsPanel({
+        this, detailsLayout, glsl,
+        [this] { return configPath_; },
+        [this] { return remoteClient_ != nullptr; },
+        [state] { return state->section; },
+        [state] { return state->loading; },
+        [this] { return document_.get(); },
+        [this](const QString& section, const QString& key) { return value(section, key); },
+        [this] { markDirty(); },
+        refreshRawParameters,
+        [](const QString& text) { return helpLabel(text); }
     });
 
     const ShaderParameterControls parameterEditor = addShaderParameterControls(
@@ -11700,10 +11007,11 @@ QWidget* ConfigEditorWindow::createLogsPage()
 
 QWidget* ConfigEditorWindow::createShortcutsPage()
 {
-    // The field lists are shared with shortcut validation (audit 2026-10-16).
-    using ShortcutField = FixedShortcutField;
-    const auto& applicationFields = kApplicationShortcutFields;
-    const auto& captureFields = kCaptureShortcutFields;
+    using ShortcutField = ConfigEditorShortcuts::FixedShortcutField;
+    size_t applicationFieldCount = 0;
+    const ShortcutField* applicationFields = ConfigEditorShortcuts::ApplicationShortcutFields(applicationFieldCount);
+    size_t captureFieldCount = 0;
+    const ShortcutField* captureFields = ConfigEditorShortcuts::CaptureShortcutFields(captureFieldCount);
 
     auto makeEditor = [this](const QString& key, const QString& defaultValue)
     {
@@ -11784,25 +11092,14 @@ QWidget* ConfigEditorWindow::createShortcutsPage()
     auto* fixedShortcuts = new ResponsiveCardGrid;
     auto* applicationCard = createCard(QStringLiteral("Application"),
         QStringLiteral("Built-in application and display controls."),
-        makeForm(applicationFields, std::size(applicationFields)));
+        makeForm(applicationFields, applicationFieldCount));
     auto* captureCard = createCard(QStringLiteral("Capture & renderer"),
         QStringLiteral("Capture selection, renderer control, and active-renderer conversion."),
-        makeForm(captureFields, std::size(captureFields)));
+        makeForm(captureFields, captureFieldCount));
     fixedShortcuts->addCard(applicationCard);
     fixedShortcuts->addCard(captureCard);
     layout->addWidget(fixedShortcuts);
-    // Bug hunt 3 (SH8): a unified configuration may not hold the legacy
-    // display_rules_auto key (RendererProfileConfig rejects it), and VP does
-    // not use it there; the field is shown but locked.
-    if (document_ && documentUsesUnifiedRendererConfig(*document_))
-        if (auto* displayRulesAuto = captureCard->findChild<QLineEdit*>(
-            controlName(QStringLiteral("shortcuts"), QStringLiteral("display_rules_auto"))))
-        {
-            displayRulesAuto->setEnabled(false);
-            displayRulesAuto->setToolTip(QStringLiteral(
-                "Used only by the legacy layout (renderer settings in VideoProcessorRenderer.cfg). "
-                "This configuration uses unified profiles, which select display settings themselves."));
-        }
+    ConfigEditorShortcuts::LockDisplayRulesAutoIfUnified(document_.get(), captureCard);
 
     const QStringList& renderers = allRenderers_;
     if (!renderers.isEmpty())
@@ -11831,28 +11128,6 @@ QWidget* ConfigEditorWindow::createShortcutsPage()
     return createPage(QStringLiteral("Shortcuts"),
         QStringLiteral("Configure keyboard shortcuts. Defaults are shown; clear a field and save to disable it. A running VP applies saved shortcuts immediately."),
         content);
-}
-
-void ConfigEditorWindow::refreshConfigToggleShortcut()
-{
-    if (!configToggleShortcut_) return;
-    // An absent key keeps VP's compiled default, an empty value disables it,
-    // and the chord is read with the grammar VP uses (CanonicalizeKeyChord).
-    std::string chord = ShortcutDefaultChord("config_editor");
-    if (configurationLoaded_ && document_)
-        for (const auto& setting : document_->SectionSettings("shortcuts"))
-            if (ConfigFile::NormalizeName(setting.first) == "config_editor")
-                chord = setting.second;
-    std::string canonical;
-    const std::string trimmed = ConfigFile::Trim(chord);
-    if (trimmed.empty() || !RendererProfileConfig::CanonicalizeKeyChord(trimmed, canonical))
-    {
-        configToggleShortcut_->setKey(QKeySequence());
-        configToggleShortcut_->setEnabled(false);
-        return;
-    }
-    configToggleShortcut_->setKey(QKeySequence(QString::fromStdString(canonical)));
-    configToggleShortcut_->setEnabled(true);
 }
 
 bool ConfigEditorWindow::savedForegroundOnlyEnabled() const

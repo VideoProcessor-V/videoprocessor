@@ -11,7 +11,15 @@
     <ClCompile Include="..\VP-V\modules\control\config\config_pages\VpvSection.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\config_pages\VpvRenderingProfileSections.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\config_pages\VpvGeneralPageCards.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\Helpers.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\editor\Migrations.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvAppMainHelpers.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvEditorLifecycle.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvFormHelpers.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvProfileLiveToggle.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvRemoteApply.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvShortcutValidation.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvStandardShaderSettings.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\VpvSchemaValidation.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ObjectFileName>$(IntDir)VpvSchemaValidationStandalone.obj</ObjectFileName>

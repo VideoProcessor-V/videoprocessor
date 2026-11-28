@@ -50,6 +50,7 @@ The VP-V members of the renderer settings live here, not in `LibplaceboVideoRend
 | `file_av_offset_ms` | general (startup) | int | -2000 to 2000 | 0 | Config > VP-V page > On both pathways > File playback (VP Renderer filter) > Picture offset (A/V) | n/a (VP-only) | Moves the picture against the sound for files played through the VP Renderer filter: positive shows the picture later; capture is not affected. | not tiered |
 | `file_led_holdover_ms` | general (startup) | int | 0 to 30000 | 3000 | Config > VP-V page > On both pathways > File playback (VP Renderer filter) > Dynamic Drive hold between files | n/a (VP-only) | The filter keeps Dynamic Drive running this long between files so the next file continues from the current LED level; 0 = restore full light at once. (Owning module may be drive.led_compensation.) | not tiered |
 | `general.fullscreen_monitor_name` | general (startup) | string | display name (empty = unset) | empty | Legacy upstream key (Config migrates to Display profile monitor) | unchanged by Original (upstream key) | Read by `VpvRpcExtensions.cpp` as the configured fullscreen monitor name for RPC display queries. | not tiered |
+| `general.fullscreen_monitor_session_mode` | general (startup) | enum | existing, target-only | existing | Upstream key (General > Fullscreen monitor session mode) | unchanged by Original (upstream key) | Read by `VpvDisplaySession.cpp` at startup for target-only fullscreen display topology sessions. | not tiered |
 | `retirement_a` | [vpv] (global; also read from the profile) | enum | approve, keep | unset (not decided) | VP-V > Proposed retirement tab, group A decision | n/a (VP-only): unchanged by the Original pathway | The owner's Approve / Keep decision for retirement group A, recorded by the VP-V page's Proposed retirement tab. UI-only record: nothing in the renderer reads it and nothing is hidden or removed by it | same on all (not tiered) |
 | `retirement_b` | [vpv] (global; also read from the profile) | enum | approve, keep | unset (not decided) | VP-V > Proposed retirement tab, group B decision | n/a (VP-only): unchanged by the Original pathway | The owner's Approve / Keep decision for retirement group B, recorded by the VP-V page's Proposed retirement tab. UI-only record: nothing in the renderer reads it and nothing is hidden or removed by it | same on all (not tiered) |
 | `retirement_c` | [vpv] (global; also read from the profile) | enum | approve, keep | unset (not decided) | VP-V > Proposed retirement tab, group C decision | n/a (VP-only): unchanged by the Original pathway | The owner's Approve / Keep decision for retirement group C, recorded by the VP-V page's Proposed retirement tab. UI-only record: nothing in the renderer reads it and nothing is hidden or removed by it | same on all (not tiered) |
@@ -463,21 +464,20 @@ Bill's editor file only gets call sites; the logic is here (header-only):
 - `VpvRenderingDefaults.h`: what an unset VP-V key shows on a Rendering profile (moved out of
   Bill's file) and `IsVpvChoiceKey`, the VP-V choice keys that keep their "Inherited / not set"
   item and whose explicit `auto` is a live value (Bill's concrete-only rules are for his keys).
-- `editor/Helpers.h` (P9 rows i, h): the VP-only helper functions that sat inside Bill's `ConfigEditorWindow.cpp`,
-  moved byte for byte: the sandbox-preview switch, `queueLatencyNoteText`, `showCanonicalShortcutSpelling`,
-  `snapNumberFieldToStep`, `clampNumberFieldOnLeave`, `retiredChoiceTarget`, `addChoiceUnsetButton`,
-  `markChoiceButtons` and the GLSL `//!PARAM` reader (`readGlslShaderParameters`). Included by that one file
-  only (through `VpvRenderingDefaults.h`, so it gains no include line); its call sites are unchanged.
-- `editor/Migrations.h` (P9 row a): the load-time migrations that exist only in VP-V (`migrateRefreshKeys`,
-  `migrateLegacyQueueOwnership`, `migrateLegacyRendererName`, `migrateProfileValueNormalisations`,
-  `foldLegacyInputPolicy`), moved byte for byte as member definitions; their declarations stay in the class.
-  `runLoadMigrations` (Bill's calls plus the VPV-HOOK line) stays in the .cpp; `testLoadMigrationsMoved` (`tests/VpvConfigTests.cpp`) covers the moved steps.
-- `editor/ApplyEffects.h` (P9 row d): `setRemoteApplyBusy`, moved byte for byte. Both headers are included by
-  `ConfigEditorWindow.cpp` only (through `VpvRenderingDefaults.h`); the definitions are not inline.
-  Single-TU contract (`editor/Helpers.h`, `Migrations.h`, `ApplyEffects.h`): they hold non-inline member and
-  function definitions, so a second translation unit that includes them (directly or through
-  `VpvRenderingDefaults.h`) fails to link with duplicate definitions (LNK2005). Tests drive the editor through
-  the public class, not by including these headers.
+- `editor/Helpers.h` & `editor/Helpers.cpp`: multi-TU declaration header + compiled VP-V helper definitions
+  (`sandboxPreview`, `queueLatencyNoteText`, `showCanonicalShortcutSpelling`, `retiredChoiceTarget`,
+  and the GLSL `//!PARAM` reader `readGlslShaderParameters`). Included by `ConfigEditorWindow.cpp`
+  (through `VpvRenderingDefaults.h`) and compiled editor units (`Helpers.cpp`, `VpvRemoteApply.cpp`,
+  `VpvStandardShaderSettings.cpp`).
+- `editor/Migrations.cpp` (with `editor/Migrations.h` retained as a minimal stub): compiled `ConfigEditorWindow`
+  load-time VP-V migrations (`migrateRefreshKeys`, `migrateLegacyQueueOwnership`, `migrateLegacyRendererName`,
+  `migrateProfileValueNormalisations`, `foldLegacyInputPolicy`); `runLoadMigrations` stays in `ConfigEditorWindow.cpp`
+  and `testLoadMigrationsMoved` (`tests/VpvConfigTests.cpp`) covers the moved steps.
+- `editor/VpvAppMainHelpers.cpp`, `editor/VpvShortcutValidation.cpp`, `editor/VpvStandardShaderSettings.cpp`,
+  `editor/VpvFormHelpers.cpp`, `editor/VpvEditorLifecycle.cpp`, `editor/VpvProfileLiveToggle.cpp`,
+  `editor/VpvRemoteApply.cpp` (with `editor/ApplyEffects.h` retained as a minimal stub): compiled VP-V Config
+  editor units registered in `VideoProcessor-Config.items.props` and `VideoProcessor-ConfigTests.items.props`
+  (replacing the earlier single-TU inline-header arrangement).
 - Page lookups are by name (`ConfigEditorWindow::pageIndex`, `selectPage(QString)`): Bill's pages
   keep his order and numbers (0-22); Dynamic Drive, Calibration and VP-V follow them (23-25).
   In the navigation list the VP-V leaf closes Bill's list and has child leaves (Dynamic Drive,

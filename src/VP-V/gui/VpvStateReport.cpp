@@ -6,6 +6,7 @@
 #include "pch.h"
 
 #include "VideoProcessorDlg.h"
+#include "VpvDialogState.h"
 #include "version.h"
 
 #include <VP-V/abi/VpvHostCalls.h>
@@ -14,6 +15,7 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VpBuildIdentity.h>
 #include <vprenderer/LibplaceboRendererPluginApi.h>
+
 // Report-a-problem (owner 2026-10-17, StateReport.h). The state_report
 // shortcut (default Ctrl+Alt+D) and the system-menu item save a report of the
 // last few seconds of VP's state to logs\reports for problems that do not
@@ -52,18 +54,20 @@ void CVideoProcessorDlg::ShowStateReportToast(const std::string& value)
 
 void CVideoProcessorDlg::MaybeAutoReport(const char* reason)
 {
-	if (m_reportRun.AllowAutomatic(m_stateReportSettings.autoReport, reason, GetTickCount64()))
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	if (s.reportRun.AllowAutomatic(s.stateReportSettings.autoReport, reason, GetTickCount64()))
 		SaveStateReport((std::string("auto:") + reason).c_str());
 }
 
 void CVideoProcessorDlg::RecordDiagnosticStats(double sourceHz, double displayHz)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	const ULONGLONG now = GetTickCount64();
-	if (m_diagnosticLastStatsTick != 0 && now - m_diagnosticLastStatsTick < 900)
+	if (s.diagnosticLastStatsTick != 0 && now - s.diagnosticLastStatsTick < 900)
 		return;
-	const double seconds = m_diagnosticLastStatsTick != 0 ?
-		static_cast<double>(now - m_diagnosticLastStatsTick) / 1000.0 : 0.0;
-	m_diagnosticLastStatsTick = now;
+	const double seconds = s.diagnosticLastStatsTick != 0 ?
+		static_cast<double>(now - s.diagnosticLastStatsTick) / 1000.0 : 0.0;
+	s.diagnosticLastStatsTick = now;
 	DiagnosticHistory::StatsRecord record;
 	record.values[0] = sourceHz;
 	record.values[1] = displayHz;
@@ -81,8 +85,8 @@ void CVideoProcessorDlg::RecordDiagnosticStats(double sourceHz, double displayHz
 	record.values[7] = m_processCpuUsage.CurrentPercent();
 	const uint64_t captured = m_diagnosticCapturedFrames.load(std::memory_order_relaxed);
 	if (seconds > 0.0)
-		record.values[10] = static_cast<double>(captured - m_diagnosticLastCapturedFrames) / seconds;
-	m_diagnosticLastCapturedFrames = captured;
+		record.values[10] = static_cast<double>(captured - s.diagnosticLastCapturedFrames) / seconds;
+	s.diagnosticLastCapturedFrames = captured;
 	record.values[11] = static_cast<double>(m_diagnosticRejectedFrames.load(std::memory_order_relaxed));
 	record.values[12] = static_cast<double>(m_rendererGeneration.load(std::memory_order_acquire));
 	record.values[13] = m_captureDeviceVideoState && m_captureDeviceVideoState->valid ? 1.0 : 0.0;
@@ -91,13 +95,14 @@ void CVideoProcessorDlg::RecordDiagnosticStats(double sourceHz, double displayHz
 
 void CVideoProcessorDlg::SaveStateReport(const char* trigger)
 {
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// The run, the shared inputs and the worker: VP diagnostics adapter (DiagnosticsReportRun.h).
-	if (!m_reportRun.TryBegin(GetTickCount64()))
+	if (!s.reportRun.TryBegin(GetTickCount64()))
 	{
 		ShowStateReportToast("already saving");
 		return;
 	}
-	auto inputs = m_reportRun.NewInputs(trigger, m_videoRenderer.get());
+	auto inputs = s.reportRun.NewInputs(trigger, m_videoRenderer.get());
 	inputs->buildId = VpBuildIdentity::Id();
 	inputs->commit = VpBuildIdentity::Commit();
 	inputs->version = std::string(CStringA(VERSION_DESCRIBE).GetString()) + " (" +
@@ -118,8 +123,8 @@ void CVideoProcessorDlg::SaveStateReport(const char* trigger)
 	settings.emplace_back("profile_change_display_seconds", std::to_string(m_profileChangeDisplaySeconds));
 	settings.emplace_back("shortcuts.foreground_only", m_shortcutsForegroundOnly ? "true" : "false");
 	settings.emplace_back("shortcuts.global_hotkeys", m_shortcutsGlobalHotkeys ? "true" : "false");
-	settings.emplace_back("logging.auto_report", m_stateReportSettings.autoReport ? "true" : "false");
-	settings.emplace_back("logging.report_thumbnail", m_stateReportSettings.thumbnail ? "true" : "false");
+	settings.emplace_back("logging.auto_report", s.stateReportSettings.autoReport ? "true" : "false");
+	settings.emplace_back("logging.report_thumbnail", s.stateReportSettings.thumbnail ? "true" : "false");
 	settings.emplace_back("logging.enhanced", DebugLog::IsEnhancedLoggingEnabled() ? "true" : "false");
 	if (m_captureDeviceVideoState && m_captureDeviceVideoState->valid && m_captureDeviceVideoState->displayMode)
 	{
@@ -139,16 +144,17 @@ void CVideoProcessorDlg::SaveStateReport(const char* trigger)
 	VpvGui::AppendBundleSettings(settings, m_videoRenderer.get());   // VP-V (WP-11)
 
 	// Optional picture (report_thumbnail, off by default).
-	m_reportRun.RequestThumbnail(*inputs, m_stateReportSettings.thumbnail, m_videoRenderer.get());
+	s.reportRun.RequestThumbnail(*inputs, s.stateReportSettings.thumbnail, m_videoRenderer.get());
 
 	ShowStateReportToast("saving...");
-	if (!m_reportRun.Start(inputs, GetSafeHwnd(), WM_MESSAGE_STATE_REPORT_DONE))
+	if (!s.reportRun.Start(inputs, GetSafeHwnd(), WM_MESSAGE_STATE_REPORT_DONE))
 		ShowStateReportToast("failed");
 }
 
 LRESULT CVideoProcessorDlg::OnStateReportDone(WPARAM, LPARAM lParam)
 {
-	const std::string toast = m_reportRun.Finish(lParam);
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	const std::string toast = s.reportRun.Finish(lParam);
 	if (!toast.empty())
 		ShowStateReportToast(toast);
 	return 0;
