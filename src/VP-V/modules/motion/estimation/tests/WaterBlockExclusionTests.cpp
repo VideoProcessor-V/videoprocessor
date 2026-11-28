@@ -671,13 +671,12 @@ namespace VideoProcessorTest
 				Assert::IsTrue(rLR.signals.dipoleTB < 0.15, L"top-bottom dipole stays near zero on symmetric columns");
 			}
 
-			// (b) C4 shear-dipole guard (H1, camera audit 2026-11-28: the old test certified the WRONG model). The top 50 % is a TRUE
+			// (b) the removed C4 shear-dipole guard (H1 / R-L1, camera audit 2026-11-28: the old test certified the WRONG model). The top 50 % is a TRUE
 			// camera with horizontal shear (dx = 2 + 0.015*(y + 80), dy = 0; rawShare 0.50 < inlierShareHi; Affine shearEnergy ~ 1.82 px
 			// > absThr 0.75 px); the bottom half is water / movers far from it. Truth is the shear field, so the answer is judged by its
 			// ERROR against that truth over the true-camera half, not by its type:
-			//  * guard off (the default): the ladder's Affine stands and reproduces the true shear exactly; no step-back flag.
-			//  * guard on (the fixed definition: the winner's OWN SUPPORT dipole, no Similarity term): the bottom-half dipole lies
-			//    outside the support, so the true Affine still stands (the old guard stepped back to Similarity here: 1.04 px error).
+			//  * the ladder's Affine stands and reproduces the true shear exactly (the removed C4 guard stepped back to Similarity
+			//    here: 1.04 px error over the true-camera half).
 			//  * negative control (zero-mean symmetric bottom outliers): Affine with populated shearEnergy, as before.
 			{
 				SyntheticGrid gDipole(32, 20);
@@ -710,11 +709,7 @@ namespace VideoProcessorTest
 					}
 
 				CameraModel::Fitter fDipole, fNoDipole;
-				CameraModel::Config guardOn;
-				guardOn.shearDipoleGuard = true;
-				CameraModel::Fitter fGuard(guardOn);
 				const CameraModel::CameraMotion rDipole = fDipole.Fit(gDipole.Input(1));
-				const CameraModel::CameraMotion rGuard = fGuard.Fit(gDipole.Input(1));
 				const CameraModel::CameraMotion rNoDipole = fNoDipole.Fit(gNoDipole.Input(1));
 				// Max error of a record against the true shear over the true-camera (top) half.
 				auto topHalfErr = [&](const CameraModel::CameraMotion& m)
@@ -742,17 +737,12 @@ namespace VideoProcessorTest
 				Assert::IsTrue(rNoDipole.signals.dipoleTB < 0.5, L"zero-mean bottom outliers produce low dipoleTB");
 				Assert::IsTrue(rNoDipole.signals.rawShare <= 0.52, L"rawShare stays below inlierShareHi (0.55)");
 
-				// Default (guard off): the true camera, judged against truth.
+				// The true camera, judged against truth.
 				Assert::IsTrue(rDipole.valid, L"dipole shear fit is valid");
-				Assert::IsTrue(topHalfErr(rDipole) < 0.05, L"guard off: the fit reproduces the true shear over the true-camera half (< 0.05 px)");
-				Assert::IsTrue(rDipole.signals.shearEnergy > 1.0, L"guard off: the true shear is kept (Affine / Homography)");
-				Assert::IsTrue((rDipole.verdictFlags & CameraModel::kVerdictShearStepBack) == 0, L"guard off: no step-back flag");
+				Assert::IsTrue(topHalfErr(rDipole) < 0.05, L"the fit reproduces the true shear over the true-camera half (< 0.05 px)");
+				Assert::IsTrue(rDipole.signals.shearEnergy > 1.0, L"the true shear is kept (Affine / Homography)");
 				Assert::IsTrue(rDipole.signals.dipoleTB > 0.75, L"the record's (all-sample) dipole signal still reports the half-frame dipole");
 				Assert::IsTrue(rDipole.signals.rawShare < 0.55, L"rawShare is below inlierShareHi");
-				// Guard on, fixed definition: the water dipole is outside the winner's support, so the true model stands.
-				Assert::IsTrue(rGuard.valid, L"guard-on fit is valid");
-				Assert::IsTrue(topHalfErr(rGuard) < 0.05, L"guard on: a dipole outside the support never forces the wrong (Similarity) model");
-				Assert::IsTrue((rGuard.verdictFlags & CameraModel::kVerdictShearStepBack) == 0, L"guard on: no step-back on this field");
 			}
 		}
 
