@@ -185,7 +185,7 @@ def main():
         print('coded truth done', flush=True)
 
     # scoring
-    perclip, pair_rows, truth_rows = {}, [], []
+    perclip, pair_rows, truth_rows, calibration = {}, [], [], {}
     for clip in clips:
         c0 = tier_case(cs, clip, 'master')
         W, H = c0['w'], c0['h']
@@ -193,6 +193,8 @@ def main():
         mn = read_camf(os.path.join(out, 'truth', '%s_master_nvof.camf' % clip))
         mrt = region_truth(md, mn, W, H)
         mconf = region_truth(md, mn, W, H, confident=True)
+        # R-M2 calibration (fix review 2026-11-28): pairs whose truth is AMBIGUOUS (both master fits valid, not both confident).
+        ambiguous = {t for t, (a, b) in enumerate(zip(md[3], mn[3])) if a['valid'] and b['valid'] and not (a['conf'] >= 0.5 and b['conf'] >= 0.5)}
         crt_by_tier = {}
         for tier in TIERS:
             if tier == 'master':
@@ -214,6 +216,11 @@ def main():
                     continue
                 cand = read_camf(os.path.join(out, name, '%s_%s_%s.camf' % (clip, tier, src)))
                 crt = crt_by_tier.get(tier, {})
+                cal = calibration.setdefault((name, clip), [0, 0])
+                for t in ambiguous:
+                    if t < len(cand[3]):
+                        cal[1] += 1
+                        cal[0] += bool(cand[3][t]['valid'] and cand[3][t]['conf'] >= 0.5)
                 for ys, rt in (('master', mrt), ('coded', crt), ('master_conf', {t: v for t, v in mrt.items() if t in mconf}),
                                ('coded_conf', {t: v for t, v in crt.items() if t in mconf})):
                     u, n, j, w, w15, pr = score(cand, rt, W, H)
@@ -249,16 +256,19 @@ def main():
         return '%d / %d (%.2f %%)' % (g['w'], g['j'], 100.0 * g['w'] / max(1, g['j']))
     L += ['', '## Per clip', '', 'Four yardsticks: master / coded truth as specified, and the same restricted to pairs whose two master fits are both USABLE '
           '(confidence >= 0.5; "_conf"). Verdict column = coded as specified; coded_conf in the next one.', '',
-          '| config | clip | usable | master | >1.5 | coded | >1.5 | coded <= 1 % | master_conf | coded_conf | coded_conf <= 1 % |', '|---|---|---|---|---|---|---|---|---|---|---|']
+          'CALIBRATION column: among the records of pairs whose truth is AMBIGUOUS (both master fits valid, not both confident), the share the '
+          'candidate calls usable (the owner rule "never confidently wrong" needs no truth here: near 0 is the target).', '',
+          '| config | clip | usable | master | >1.5 | coded | >1.5 | coded <= 1 % | master_conf | coded_conf | coded_conf <= 1 % | usable where truth ambiguous |', '|---|---|---|---|---|---|---|---|---|---|---|---|']
     for name, _, flags in configs:
         for clip in clips:
             m, cd = perclip.get((name, clip, 'master')), perclip.get((name, clip, 'coded'))
             mc, cc = perclip.get((name, clip, 'master_conf')), perclip.get((name, clip, 'coded_conf'))
             if not m or not cd:
                 continue
-            L.append('| %s | %s | %.3f | %s | %d | %s | %d | %s | %s | %s | %s |' % (
+            ca = calibration.get((name, clip), [0, 0])
+            L.append('| %s | %s | %.3f | %s | %d | %s | %d | %s | %s | %s | %s | %d / %d (%.2f) |' % (
                 name, clip, m['u'] / m['n'], cell(m), m['w15'], cell(cd), cd['w15'], 'PASS' if cd['j'] and cd['w'] / cd['j'] <= 0.01 else 'FAIL',
-                cell(mc), cell(cc), 'PASS' if cc['j'] and cc['w'] / cc['j'] <= 0.01 else 'FAIL'))
+                cell(mc), cell(cc), 'PASS' if cc['j'] and cc['w'] / cc['j'] <= 0.01 else 'FAIL', ca[0], ca[1], ca[0] / max(1, ca[1])))
     L += ['', '## Configurations', '']
     for name, exe, flags in configs:
         L.append('- %s: %s %s' % (name, exe, ' '.join(flags)))
