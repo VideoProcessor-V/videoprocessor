@@ -387,6 +387,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             Served(id);
             return r;
         }
+        if (s == LaneSlotSource::State::Released && memo_.find(key) == memo_.end())
+            return Fail(counters_[id], id, seq, AcquireCause::FrameReleased);
         ow = OwnerLocked(OwnerKey(id, form));   // re-read after the unlock (a bind may have changed it)
     }
     AcquireCounters& c = counters_[id];

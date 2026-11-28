@@ -303,9 +303,9 @@ namespace MotionAhead
 				const bool breakBefore = DejudderPolicy::MotionAheadBreakBefore(ahead.gapBefore, ahead.filmUpdate,
 					impl.activeSettings.timingContinuityFixes, aheadRateHz, aheadState.dolbyVisionTunnel,
 					havePrev, impl.vectorEngine.motionAheadPrev, aheadFrame, impl.activeSettings.motionHistoryFixes);
-				// Wait up to active lead passes for laned P1 (Ring or Live); never stall on !LaneGranted(), Ring/Live, or terminal absence (H-02).
-				const size_t maxP1DeferPasses = (std::max)(size_t{ 1 }, static_cast<size_t>(MotionAhead::LeadFor(
-					impl.vectorEngine.motionAheadDepth.load(std::memory_order_acquire), queuedAhead)));
+				// Wait up to kLeadCapRun passes for laned P1 (Ring or Live); never stall on !LaneGranted(), Ring/Live, or terminal absence (H-02).
+				const size_t maxP1DeferPasses = static_cast<size_t>(
+					MotionAhead::LeadCapTracker::kLeadCapRun);
 				unsigned long long p1WaitedPasses = 0;
 				const P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
 					VpFrameAnalysis::P1EngineViewDiffersFromProducer(prepared.source), maxP1DeferPasses, p1WaitedPasses);

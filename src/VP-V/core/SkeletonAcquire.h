@@ -271,7 +271,7 @@ struct OwnerFill {
 
 // The lane's slots as the first G2 source (SkeletonAcquireLane.h binds it). Default variant only.
 struct LaneSlotSource {
-    enum class State : uint8_t { NotLaneProduct, Absent, Present, Pending, Failed, NoHandle };
+    enum class State : uint8_t { NotLaneProduct, Absent, Present, Pending, Failed, NoHandle, Released };
     struct Read {
         const uint8_t* cpu = nullptr;
         size_t cpuBytes = 0;
