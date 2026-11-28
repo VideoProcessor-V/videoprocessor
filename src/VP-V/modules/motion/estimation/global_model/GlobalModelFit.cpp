@@ -90,6 +90,10 @@ namespace CameraModel
 			return a.cost < b.cost;
 		}
 
+		// The ambiguity below which a record is Ambiguous (a competing motion with about a third or more of the camera's support,
+		// on the 0.5 ratio scale of the competitor tests). One value for the verdict (Finish) and the round-3 dominance test.
+		constexpr double kAmbiguousGate = 0.35;
+
 		// Squared agreement threshold from the squared predicted magnitude: max(abs, rel * |pred|)^2.
 		inline double Threshold2(const Field& f, double pm2)
 		{
@@ -1141,7 +1145,7 @@ namespace CameraModel
 			rec.confidence = 1.0 / (1.0 + std::exp(-logit));
 			rec.params = published;
 			rec.valid = true;
-			if (sg.ambiguity < 0.35)
+			if (sg.ambiguity < kAmbiguousGate)
 				rec.reason = Reason::Ambiguous;
 			else if (sg.haveBackward && sg.inverse < 0.3)
 				rec.reason = Reason::InverseMismatch;
@@ -1154,7 +1158,7 @@ namespace CameraModel
 			// its confidence is halved and scaled by how far the signal fell below its gate, so it stays < 0.5.
 			if (c.verdictGatesConfidence && (rec.reason == Reason::Ambiguous || rec.reason == Reason::InverseMismatch))
 			{
-				const double g = rec.reason == Reason::Ambiguous ? RampMath::Clamp01<double>(sg.ambiguity / 0.35) : RampMath::Clamp01<double>(sg.inverse / 0.3);
+				const double g = rec.reason == Reason::Ambiguous ? RampMath::Clamp01<double>(sg.ambiguity / kAmbiguousGate) : RampMath::Clamp01<double>(sg.inverse / 0.3);
 				rec.confidence *= 0.5 * g;
 			}
 		}
@@ -1587,6 +1591,84 @@ namespace CameraModel
 				}
 				const double ratio = inlierCount > 0 ? static_cast<double>(bestSup) / inlierCount : 1.0;
 				ambA = searchCompetitor ? 1.0 - RampMath::Clamp01<double>(ratio / 0.5) : 1.0;
+				// Camera fix round 3 (Config::exclusiveDominance): the dominance margin on EXCLUSIVE support, over the same
+				// competitor hypotheses. A competitor takes the samples it explains (within its own threshold) better than the
+				// winner; the winner keeps its other inliers. It counts only as a resolvable motion: over the samples it takes,
+				// its displacement departs from the winner's by more than the winner's own threshold there (so a near-copy of
+				// the winner that splits the noise is never a rival). The ratio exclusive-competitor / exclusive-winner then
+				// uses the shipped scale and gate. The lower ambiguity wins: this can only demote.
+				if (c.exclusiveDominance && searchCompetitor && !cands.empty())
+				{
+					std::vector<double>& rA2 = F.m_scratchDomR2;
+					std::vector<double>& tA2 = F.m_scratchDomT2;
+					rA2.resize(f.s.size());
+					tA2.resize(f.s.size());
+					const bool aAff = AffineRow(cdA.model);
+					for (size_t i = 0; i < f.s.size(); ++i)
+					{
+						double pm2;
+						ResidualSq(cdA.model, aAff, f.s[i], &rA2[i], &pm2);
+						tA2[i] = Threshold2(f, pm2);
+					}
+					// Exclusive support of p (0 when p is not a resolvable motion) and the winner's remaining inliers.
+					auto exclusive = [&](const Params& p, int* exA) -> int
+					{
+						int b = 0, a = 0;
+						double depart = 0, band = 0;
+						const bool aff = AffineRow(p);
+						for (size_t i = 0; i < f.s.size(); ++i)
+						{
+							double r2, pm2;
+							ResidualSq(p, aff, f.s[i], &r2, &pm2);
+							if (r2 <= Threshold2(f, pm2) && r2 < rA2[i])
+							{
+								++b;
+								double px, py, qx, qy;
+								Disp(p, aff, f.s[i].x, f.s[i].y, &px, &py);
+								Disp(cdA.model, aAff, f.s[i].x, f.s[i].y, &qx, &qy);
+								depart += std::hypot(px - qx, py - qy);
+								band += std::sqrt(tA2[i]);
+							}
+							else if (inl[i])
+								++a;
+						}
+						*exA = a;
+						return (b > 0 && depart > band && separated(p)) ? b : 0;
+					};
+					int xB = 0, xA = 0;
+					Params xP;
+					for (size_t k = 0; k < cands.size(); ++k)
+					{
+						int a = 0;
+						const int b = exclusive(cands[k], &a);
+						if (b > xB)
+						{
+							xB = b;
+							xA = a;
+							xP = cands[k];
+						}
+					}
+					if (xB > 0)
+					{
+						Params q = xP;
+						if (Refine(f, f.s, q, 2))
+						{
+							int a = 0;
+							const int b = exclusive(q, &a);
+							if (b > xB)
+							{
+								xB = b;
+								xA = a;
+							}
+						}
+						// A verdict, not a new graded input: only a rival that makes the record Ambiguous lowers the ambiguity
+						// (the logistic keeps the shipped signal otherwise, so a weak rival does not shave a clear camera).
+						const double xRatio = xA > 0 ? static_cast<double>(xB) / xA : 1.0;
+						const double xAmb = 1.0 - RampMath::Clamp01<double>(xRatio / 0.5);
+						if (xAmb < kAmbiguousGate)
+							ambA = std::min(ambA, xAmb);
+					}
+				}
 			}
 
 			CM_PROF_MARK(4);

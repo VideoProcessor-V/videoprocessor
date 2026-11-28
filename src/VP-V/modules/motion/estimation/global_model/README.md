@@ -199,6 +199,20 @@ Phase-1 behaviour = `{inlierShareLo 0.4, inlierShareHi 0.9, temporalNoiseFloor f
 `TwoLayerHalfAndHalfIsAmbiguous`, `ObjectOverBackgroundSixtyForty`, `NewDefaultsAreDeterministic`, and the temporal
 noise-floor tests.
 
+### Two motions sharing the inlier band (camera fix round 3, 2026-11-28; `Config::exclusiveDominance`, default true)
+The shipped competitor test counts a rival motion only when less than half of its support is also a winner inlier. Two real
+layers one or two inlier bands apart (boat: a static region on ~41 % of the picture beside a 1-2 px move) overlap by 51-65 %
+under vector noise, so the rival was never counted and the camera stayed confident on a two-motion pair (boat: 34 % of the
+records on pairs whose reference is unsure were usable; 7 of the 9 coded-yardstick misses). The fit now also judges each
+competitor hypothesis on EXCLUSIVE support: the samples it explains (within its own threshold) better than the winner, against
+the winner's remaining inliers. It is a rival only when it is a resolvable motion: over the samples it takes, its displacement
+departs from the winner's by more than the winner's own threshold there (a near-copy that splits the noise is never a rival);
+the NVOF quantum separation still applies. The exclusive ratio uses the shipped scale (`ratio / 0.5`) and the shipped gate
+(`kAmbiguousGate`, 0.35): only a rival that makes the record Ambiguous lowers the ambiguity, so the graded logistic input is
+otherwise the shipped signal and the test only demotes. No new constant. Cost: one pass over the samples per competitor
+hypothesis (24 at most). The model is unchanged (confidence and reason only). Tests: `TwoLayersSharingTheInlierBandAreAmbiguous`,
+`ExclusiveDominanceOnlyDemotes`, `OneNoisyMotionIsNoRival`; `camera_eval fit --no-exclusive-dominance` = the shipped test alone.
+
 Measured with `tools/camera_eval` (`run_eval.py --match`; usable = valid and confidence >= 0.5; real truth = master
 DIS/NVOF fits that agree, region metric described in `tools/camera_eval/xcheck_real.py`):
 
@@ -393,6 +407,7 @@ The fitter's own options are `Config` fields set by the tests and `tools/camera_
 |---|---|---|---|---|---|---|---|---|
 | `camera_link` (see `link/README.md`) | `[vpv.skeleton]` | choice | off, report | off | none yet (master VP-V page, Pipeline) | off | `camera_link` entry (cannot report); status line | none |
 | `Config::twoLayer` (internal; no key) | internal | bool | false, true | false | none (internal) | not built | foreground-suspect records are `Ambiguous` (`ForegroundSuspect`) in the camera status text; never usable | same on every tier |
+| `Config::exclusiveDominance` (internal; no key) | internal | bool | false, true | true | none (internal) | not built | a two-motion record is `Ambiguous` ("no dominant camera motion") in the camera status text; never usable | same on every tier |
 | `Config::dynTexture` (internal; no key) | internal | bool | false, true | false | none (internal) | not built | `Ambiguous` with the dynamic-texture reason text; never usable (visible fallback) | same on every tier |
 | `Config::staticCamera` (internal; no key) | internal | bool | false, true | false | none (internal) | not built | `Ambiguous` with the static-background reason text (foreground object); never usable (visible fallback) | same on every tier |
 | `Config::staticCfg.minStaticShare` | internal | float | 0..1 | 0.4 | none (internal) | not built | none | same on every tier |
