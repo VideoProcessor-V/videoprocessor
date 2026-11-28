@@ -50,7 +50,10 @@ namespace Vpv
 					"camera_meas_tiny_mover_roi",
 					"camera_use_grain", "camera_use_detail", "camera_use_dither",
 					"camera_use_deband", "camera_use_filler", "camera_use_dejudder",
-					"camera_ahead_fit"
+					"camera_ahead_fit",
+					// camera fix round 3: the fitter refinement switches (CameraSettings.h kCameraFitKeys, default off) were parsed by the
+					// camera but refused here as unknown keys, so a config that set one could not be validated.
+					"camera_fit_water_exclude", "camera_fit_dyn_texture", "camera_fit_static_camera"
 				};
 				for (const auto& value : *camValues)
 				{
