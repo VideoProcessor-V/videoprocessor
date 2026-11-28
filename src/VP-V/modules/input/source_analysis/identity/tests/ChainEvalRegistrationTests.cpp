@@ -187,12 +187,23 @@ namespace Tests
 		// joint latch), step (rules + ABR step mark), s2 (rules + joint + step + P3), p3 (convention-driven proposals), floorlive (S3
 		// empirical floor Live), eightbit (S3 8-bit promotion), and the SOTA detectors on top of rules: hdr (#1, PQ transfer on *pq12* reels,
 		// else SDR), nsr (#2), intl (#3), rank (#4), ewa (#5). SOTA #6 (chroma) needs chroma planes, which this luma harness does not have.
+		// Owner 11-28 (SOTA review): VP_SOURCE_ID_SOTA_RAW=1 also writes <reel>.<variant>.raw.csv, one row per evaluation of the
+		// variant estimator with the SOTA #2-#5 raw statistics (EvaluationDetail::sota) and the segment truth (coded / delivered
+		// depth, truth n). VP_SOURCE_ID_FEED_A=1 feeds the classical W1 lane's declared reading as witness A (SetClassicalFresh)
+		// and the consensus lane's ABR step events (NoteAbrStepEvent) to every variant: the E1c re-run input. Both off by default.
 		struct Variant
 		{
 			std::string name;
 			std::unique_ptr<C::ChainEstimator> est;
 			std::ofstream out;
+			std::ofstream raw;
 		};
+		static const char* kRawHeader =
+			"reel,variant,seq,t,seg,coded_bits,bits,truth_n_x,truth_n_y,raster_x,raster_y,"
+			"nsr_ran_x,nsr_n_x,nsr_verdict_x,nsr_bicoh_x,nsr_e2i_x,nsr_kurt_x,nsr_drop_x,nsr_ran_y,nsr_n_y,nsr_verdict_y,nsr_bicoh_y,nsr_e2i_y,nsr_kurt_y,nsr_drop_y,"
+			"intl_bob,intl_weave,intl_kind,bob_vh,bob_hsnr,weave_comb,weave_flat_edge,weave_stride,"
+			"rank_valid_x,rank_eff_x,rank_frames_x,rank_cliff_x,rank_trail_x,rank_valid_y,rank_eff_y,rank_frames_y,rank_cliff_y,rank_trail_y,"
+			"ewa_ran,ewa_verdict,ewa_stat,ewa_sep_l3,ewa_sep_bc,ewa_margin\n";
 		static const char* kVariantHeader =
 			"reel,variant,out_frame,t,seg,bits,state,meas_state_x,meas_state_y,app_state_x,app_state_y,meas_n_x,meas_n_y,app_n_x,app_n_y,"
 			"meas_bits_x,meas_bits_y,app_bits_x,app_bits_y,evaluations\n";
@@ -208,6 +219,14 @@ namespace Tests
 			if (name == "joint") { s.jointLatch.enabled = true; return true; }
 			if (name == "step") { s.stepMark.enabled = true; return true; }
 			if (name == "s2") { s.jointLatch.enabled = true; s.stepMark.enabled = true; s.conventionDrivenProposals = true; return true; }
+			if (name == "s2g2")   // decision G comparison (owner 11-28): the same S2 set with the G2 once-per-bound joint renewal
+			{
+				s.jointLatch.enabled = true;
+				s.jointLatch.holdPolicy = C::JointHoldPolicy::G2_JointOncePerBound;
+				s.stepMark.enabled = true;
+				s.conventionDrivenProposals = true;
+				return true;
+			}
 			if (name == "hdr")
 			{
 				s.hdrNoise.enabled = true;
@@ -220,6 +239,10 @@ namespace Tests
 			if (name == "ewa") { s.ewaJinc.enabled = true; return true; }
 			return false;
 		}
+
+		struct Rig;
+		inline Rig& R();
+		inline void WriteRawRow(Rig& r, Variant& v, const C::EvaluationDetail& d);
 
 		// One reel's run state (the harness calls the seam on its own thread, one reel at a time).
 		struct Rig
@@ -410,6 +433,14 @@ namespace Tests
 								c = '_';
 						v->out.open(variantOut + "\\" + file, std::ios::out | std::ios::trunc);
 						v->out << kVariantHeader;
+						if (RealClip::Env("VP_SOURCE_ID_SOTA_RAW") == "1")
+						{
+							std::string rawFile = file.substr(0, file.size() - 4) + ".raw.csv";
+							v->raw.open(variantOut + "\\" + rawFile, std::ios::out | std::ios::trunc);
+							v->raw << kRawHeader;
+							Variant* vp = v.get();
+							v->est->SetEvaluationObserver([vp](const C::EvaluationDetail& d) { WriteRawRow(R(), *vp, d); });
+						}
 						r.variants.push_back(std::move(v));
 					}
 					name.clear();
@@ -718,6 +749,58 @@ namespace Tests
 			}
 		}
 
+		inline void WriteRawRow(Rig& r, Variant& v, const C::EvaluationDetail& d)
+		{
+			if (!v.raw.is_open())
+				return;
+			const int g = static_cast<int>(d.seq) - 1;
+			const SegTruth* seg = r.haveTruth ? r.cur.SegAt(g) : nullptr;
+			const C::EvaluationDetail::SotaRaw& x = d.sota;
+			std::ostringstream o;
+			o << CsvText(r.cur.id) << ',' << v.name << ',' << d.seq << ',' << Num(static_cast<double>(d.timeUs) / 1e6) << ','
+				<< (seg ? seg->idx : -1) << ',' << (seg ? seg->codedBits : 0) << ',' << (seg ? seg->bits : 0) << ','
+				<< (seg ? seg->truthN[0] : 0) << ',' << (seg ? seg->truthN[1] : 0) << ',' << r.rasterW << ',' << r.rasterH;
+			for (int a = 0; a < 2; ++a)
+				o << ',' << x.nsrRan[a] << ',' << x.nsrN[a] << ',' << x.nsrVerdict[a] << ',' << Num(x.nsrBicoherence[a]) << ','
+					<< Num(x.nsrEdgeToInteriorHf[a]) << ',' << Num(x.nsrKurtosis[a]) << ',' << Num(x.nsrDropExcess[a]);
+			o << ',' << x.intlBobRan << ',' << x.intlWeaveRan << ',' << x.intlKind << ',' << Num(x.bobAxisVOverH) << ',' << Num(x.bobHorizSnr)
+				<< ',' << Num(x.weaveCombRatio) << ',' << Num(x.weaveFlatToEdge) << ',' << x.weaveStride;
+			for (int a = 0; a < 2; ++a)
+				o << ',' << x.rankValid[a] << ',' << x.rankEffective[a] << ',' << x.rankStaticFrames[a] << ',' << Num(x.rankCliffRatio[a]) << ','
+					<< Num(x.rankTrailingShare[a]);
+			o << ',' << x.ewaRan << ',' << x.ewaVerdict << ',' << Num(x.ewaStat) << ',' << Num(x.ewaSepLanczos3) << ',' << Num(x.ewaSepBicubic)
+				<< ',' << Num(x.ewaMargin) << '\n';
+			v.raw << o.str();
+		}
+
+		// E1c harness (VP_SOURCE_ID_FEED_A=1): witness A and the ABR marks, forwarded to every variant.
+		inline void OnClassical(double t, uint64_t seq, double declaredRatio, double confidence)
+		{
+			Rig& r = R();
+			if (r.variants.empty() || RealClip::Env("VP_SOURCE_ID_FEED_A") != "1")
+				return;
+			C::ClassicalFreshInput in;
+			in.valid = confidence > 0.0;
+			in.ratioH = declaredRatio;
+			in.ratioV = declaredRatio;
+			in.frameSeq = seq;
+			in.timeUs = static_cast<int64_t>(t * 1e6);
+			in.analysisIntervalSec = 0.5;
+			for (auto& v : r.variants)
+				if (v->name == "joint" || v->name.compare(0, 2, "s2") == 0)   // only the joint-latch variants take witness A
+					v->est->SetClassicalFresh(in);
+		}
+
+		inline void OnAbrStep(double boundarySeconds, double ratioStep, uint64_t seq)
+		{
+			Rig& r = R();
+			if (r.variants.empty() || RealClip::Env("VP_SOURCE_ID_FEED_A") != "1")
+				return;
+			for (auto& v : r.variants)
+				if (v->name == "joint" || v->name == "step" || v->name.compare(0, 2, "s2") == 0)
+					v->est->NoteAbrStepEvent(static_cast<int64_t>(boundarySeconds * 1e6), ratioStep, seq);
+		}
+
 		inline bool OnChainRow(double, SidChain::ChainRow& row)
 		{
 			Rig& r = R();
@@ -793,6 +876,8 @@ namespace Tests
 			s.frame = &OnFrame;
 			s.chainRow = &OnChainRow;
 			s.chainEvents = &OnChainEvents;
+			s.classical = &OnClassical;
+			s.abrStep = &OnAbrStep;
 		});
 	}
 

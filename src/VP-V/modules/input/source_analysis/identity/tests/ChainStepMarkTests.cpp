@@ -303,6 +303,12 @@ namespace Tests
 				// mark stays pending and the chain contradiction confirms the step to the larger truth with an immediate release.
 				const auto oF2 = sm.OnClassicalFrame(ClassicalFrame(22, 1920, 1080), ctx);
 				Assert::IsTrue(oF2.action == StepMarkAction::None);
+				// Review M1: the confirm logic still runs behind the gate; its decision is reported (classicalWouldConfirm / action).
+				Assert::IsFalse(oPre.classicalWouldConfirm || oVoid.classicalWouldConfirm || oF1.classicalWouldConfirm,
+					L"pre-t0, voided and single frames never reach a confirmation");
+				Assert::IsTrue(oF2.classicalWouldConfirm && oF2.classicalWouldAction == StepMarkAction::ConfirmVoidAndRelease,
+					L"2 consecutive post-t0 frames at the larger 1920x1080 reach a confirm-and-release decision");
+				Assert::AreEqual(uint64_t(1), sm.Counters().classicalWouldConfirm);
 				Assert::IsTrue(oF2.reason != StepMarkReason::ConfirmedByClassicalPair);
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
 				Assert::IsTrue(sm.IsPending());
@@ -482,11 +488,15 @@ namespace Tests
 				// Voided frame breaks streak!
 				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(12, 1920, 1080, true, true), ctx).action == StepMarkAction::None);
 				// Next single valid frame must be streak == 1 (NOT confirm yet).
-				Assert::IsTrue(sm.OnClassicalFrame(ClassicalFrame(13, 1920, 1080), ctx).action == StepMarkAction::None);
+				const auto o13 = sm.OnClassicalFrame(ClassicalFrame(13, 1920, 1080), ctx);
+				Assert::IsTrue(o13.action == StepMarkAction::None);
+				Assert::IsFalse(o13.classicalWouldConfirm, L"the voided frame reset the streak: one frame does not reach a decision");
 				Assert::IsTrue(sm.IsPending());
 				// SID fix H2 (E1c criterion 4): a second consecutive valid frame no longer confirms (closed E1c gate).
 				const auto oConf = sm.OnClassicalFrame(ClassicalFrame(14, 1920, 1080), ctx);
 				Assert::IsTrue(oConf.action == StepMarkAction::None);
+				// Review M1: the confirm logic still runs behind the gate; its decision is reported (classicalWouldConfirm / action).
+				Assert::IsTrue(oConf.classicalWouldConfirm && oConf.classicalWouldAction == StepMarkAction::ConfirmVoidAndRelease);
 				Assert::IsTrue(sm.IsPending());
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
 			}
@@ -546,6 +556,10 @@ namespace Tests
 				const auto oConf = sm.OnClassicalFrame(ClassicalFrame(15, 960, 540), ctx);
 				Assert::IsTrue(oConf.action == StepMarkAction::None);
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
+				// Review M1: the confirm logic still runs behind the gate; its decision is reported (classicalWouldConfirm / action).
+				Assert::IsTrue(oConf.classicalWouldConfirm && oConf.classicalWouldAction == StepMarkAction::ConfirmVoidAndChallenge,
+					L"2 consecutive 960x540 under a 1920x1080 latch reach the step-down challenge decision");
+				Assert::AreEqual(uint64_t(1), sm.Counters().classicalWouldConfirm, L"non-conventional, same-as-latched and alternating frames never did");
 			}
 
 			// 4. Bounded tentative bucket enforces maxBucketRecords visibly (Rule 2 + Rule 4).
@@ -638,6 +652,9 @@ namespace Tests
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
 				Assert::AreEqual(uint64_t(2), sm.Counters().classicalFramesIgnoredByGate);
 				Assert::IsTrue(sm.IsPending());
+				// Review M1: the confirm logic still runs behind the gate; its decision is reported (classicalWouldConfirm / action).
+				Assert::IsTrue(o2.classicalWouldConfirm && o2.classicalWouldAction == StepMarkAction::ConfirmVoidAndRelease,
+					L"positive detail-above native frames reach the native-release decision (blind native frames never do)");
 			}
 
 			// 3. Unlatched context (!ctx.latched): even nativeReading=true + positiveDetailAbove=true does NOT falsely confirm.

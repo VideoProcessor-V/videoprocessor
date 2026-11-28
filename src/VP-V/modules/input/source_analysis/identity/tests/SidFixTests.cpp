@@ -568,5 +568,134 @@ namespace Tests
 				}
 			}
 		}
+
+		// ---- Review M5: the shared Welch-PSD building blocks are bit-identical to the private loops they replaced -----------
+		TEST_METHOD(M5_SharedWindowedPsdIsBitIdenticalToTheReplacedLoops)
+		{
+			namespace F = VpCore::Radix2Fft;
+			const size_t n = 256;
+			const int winLen = 200;   // zero-padded segment, as in the residual / chroma wrappers when the line is short
+			std::vector<double> line(600), win(winLen);
+			uint32_t x = 777u;
+			for (double& v : line)
+			{
+				x = x * 1664525u + 1013904223u;
+				v = 300.0 + static_cast<double>(x >> 20) / 16.0;
+			}
+			const double kPi = 3.14159265358979323846;
+			for (int i = 0; i < winLen; ++i)
+				win[static_cast<size_t>(i)] = 0.5 - 0.5 * std::cos(2.0 * kPi * (i + 0.5) / winLen);
+			F::Plan plan;
+			plan.Ensure(n);
+			const int half = static_cast<int>(n / 2);
+			for (int oneSided = 0; oneSided < 2; ++oneSided)
+			{
+				std::vector<double> psdOld(n / 2 + 1, 0.0), psdNew(n / 2 + 1, 0.0);
+				for (int start = 0; start + winLen <= static_cast<int>(line.size()); start += 137)
+				{
+					// the private loop (verbatim arithmetic of the four wrappers)
+					std::vector<double> re(n), im(n);
+					double mean = 0.0;
+					for (int i = 0; i < winLen; ++i)
+						mean += line[static_cast<size_t>(start + i)];
+					mean /= static_cast<double>(winLen);
+					for (int i = 0; i < static_cast<int>(n); ++i)
+					{
+						re[static_cast<size_t>(i)] = (i < winLen) ? (line[static_cast<size_t>(start + i)] - mean) * win[static_cast<size_t>(i)] : 0.0;
+						im[static_cast<size_t>(i)] = 0.0;
+					}
+					SidFix::OldStageFft(re, im);
+					for (int k = 0; k <= half; ++k)
+					{
+						const double rk = re[static_cast<size_t>(k)], ik = im[static_cast<size_t>(k)];
+						if (oneSided)
+							psdOld[static_cast<size_t>(k)] += (rk * rk + ik * ik) * ((k == 0 || k == half) ? 1.0 : 2.0);
+						else
+							psdOld[static_cast<size_t>(k)] += rk * rk + ik * ik;
+					}
+					// the shared unit
+					std::vector<double> sre(n), sim(n);
+					F::WindowedSegmentSpectrum(line.data() + start, winLen, win.data(), n, plan.bitRev.data(), plan.twRe.data(), plan.twIm.data(),
+						sre.data(), sim.data());
+					F::AccumulatePower(sre.data(), sim.data(), 0, half, half, oneSided != 0, psdNew.data());
+				}
+				Assert::AreEqual(0, std::memcmp(psdOld.data(), psdNew.data(), psdOld.size() * sizeof(double)), L"bit-identical PSD");
+			}
+		}
+
+		// ---- Review M3: closed-gate construction settings are refused outside an evaluation build --------------------------
+		TEST_METHOD(M3_ConstructionSettingsCannotOpenAGateInAProductionBuild)
+		{
+			Assert::IsTrue(C::Gates::kEvaluationBuild, L"fixture: the test project is the evaluation build (VP_SID_EVALUATION_BUILD)");
+			C::EstimatorSettings s;
+			s.jointLatch.enabled = true;
+			s.neuralSr.enabled = true;
+			s.ewaJinc.enabled = true;
+			uint32_t held = 0u, evaluation = 0u;
+			C::EstimatorSettings product = s;
+			C::ApplyConstructionGates(product, false, held, evaluation);   // the production build's call (kEvaluationBuild == false)
+			Assert::IsFalse(product.jointLatch.enabled || product.neuralSr.enabled || product.ewaJinc.enabled, L"production: all stripped");
+			Assert::AreEqual(static_cast<uint32_t>(C::Gates::kGateJointLatch | C::Gates::kGateNeuralSr | C::Gates::kGateEwaJinc), held);
+			Assert::AreEqual(0u, evaluation);
+			C::EstimatorSettings eval = s;
+			C::ApplyConstructionGates(eval, true, held, evaluation);
+			Assert::IsTrue(eval.jointLatch.enabled && eval.neuralSr.enabled && eval.ewaJinc.enabled, L"evaluation build: honoured");
+			Assert::AreEqual(0u, held);
+			Assert::AreNotEqual(0u, evaluation);
+		}
+
+		// ---- Review M4: the joint latch's pre-step guard is fed ABR marks with the step mark OFF --------------------------
+		TEST_METHOD(M4_JointLatchPreStepGuardIsFedWithTheStepMarkOff)
+		{
+			C::EstimatorSettings cfg;
+			cfg.jointLatch.enabled = true;   // evaluation construction
+			cfg.stepMark.enabled = false;
+			ChainFx::ManualClock clock;
+			C::ChainEstimator est(cfg, clock.Fn());
+			est.SetSynchronous(true);
+			est.SetMode(C::EstimatorMode::On);
+			const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 41, 1);
+			for (int i = 0; i < 12; ++i)
+			{
+				const double t = 0.5 * i;
+				clock.Set(t * 1000.0);
+				if (i == 4)
+					est.NoteAbrStepEvent(2000000, -0.25, static_cast<uint64_t>(i) + 1);
+				ChainFx::Feed(est, p, static_cast<uint64_t>(i) + 1, t);
+			}
+			Assert::AreEqual<uint64_t>(1, est.GetCounters().abrMarksForJoint, L"the mark reached the joint latch's guard without the step mark");
+		}
+
+		// ---- Review L3: a FALSE latch released by a menu may resume, and is then released again by its own evidence -------
+		TEST_METHOD(L3_FalseLatchResumedAfterAMenuIsReleasedByItsOwnEvidence)
+		{
+			using namespace SidFix;
+			C::ChainJointLatch jl(JointOn());
+			C::JointLatchInput e = In(0.0);
+			ChainPair(e, 2.0, 2);
+			Assert::IsTrue(jl.Step(e).latched, L"fixture: a (false) chain-alone latch");
+			for (int t = 1; t < 50; ++t)
+				jl.Step(In(t));
+			C::JointLatchInput menu = In(50.0);
+			menu.menuHold = true;
+			Assert::IsTrue(jl.Step(menu).event == C::JointLatchEvent::ReleasedMenu);
+			C::JointLatchInput back = In(52.0);
+			ChainPair(back, 1.1, 2);   // the misreading persists at the base bar only
+			Assert::IsTrue(jl.Step(back).latched, L"the menu-released pair resumes at the base bar");
+			Assert::AreEqual<uint64_t>(1, jl.Counters().menuResumes);
+			double releasedAt = -1.0;
+			for (int t = 53; t <= 400 && releasedAt < 0; ++t)
+			{
+				C::JointLatchInput in = In(t);
+				in.shotBoundary = (t % 30) == 0;
+				in.chainInformative = true;   // informative but never re-crediting the false pair
+				if (C::JointLatchEventIsRelease(jl.Step(in).event))
+					releasedAt = t;
+			}
+			Assert::IsTrue(releasedAt > 0 && releasedAt <= 52.0 + 181.0, L"no fresh proof: released within the 180 s guarantee after resuming");
+			C::JointLatchInput again = In(releasedAt + 5.0);
+			ChainPair(again, 1.1, 2);
+			Assert::IsFalse(jl.Step(again).latched, L"after its own starvation release the false pair faces the earned bar, not the base bar");
+		}
 	};
 }

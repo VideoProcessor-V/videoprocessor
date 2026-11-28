@@ -1303,6 +1303,9 @@ namespace Tests
 				Assert::AreEqual(uint64_t(0), cntOn.stepMark.confirmedByChain);
 				Assert::AreEqual(uint64_t(0), cntOn.stepMark.immediateReleases);
 				Assert::IsTrue(cntOn.stepMark.classicalFramesIgnoredByGate >= 1, L"the refused classical confirmations are counted");
+				// Review M1: the confirm logic still runs behind the gate: exactly one would-be confirmation (the 2 distinct frames).
+				Assert::AreEqual(uint64_t(1), cntOn.stepMark.classicalWouldConfirm);
+				Assert::AreEqual(uint64_t(0), cntOff.stepMark.classicalWouldConfirm, L"control: with the mark off nothing is evaluated");
 			}
 
 			// (d) Unconfirmed ABR mark on steady native 4K stream times out cleanly with 0 false confirmations/entries!
@@ -1644,6 +1647,19 @@ namespace Tests
 				Assert::AreEqual(0, est.StatusInput().latchNx, L"Phase 3: no latch from a refused request");
 				Assert::AreEqual(uint64_t(1), est.GetCounters().gatedRuntimeRequests);
 				Assert::IsTrue(est.StatusLine().find("held off by measurement gate: joint latch") != std::string::npos);
+				// Review M1: the original intent (an OFF -> ON toggle leaks no stale state and re-latches cleanly in 1 shot) through
+				// the evaluation-build seam, which is not compiled into the product.
+				est.SetJointLatchSettingsForEvaluation(jOn);
+				est.SetClassicalFresh(true, 0.5, 0.5, false);
+				for (int s = 16; s <= 21; ++s)
+				{
+					clk.Set(static_cast<double>(s) * 1500.0);
+					const C::LineSnapshot up = MakeSynthSnapshot(kUhdW, kUhdH, 1920, 1080, kBilinear, 1,
+						static_cast<uint64_t>(10 + s), static_cast<int64_t>(s) * 1000000, 7301u + s, s == 16, 0.0, true, 0.50);
+					Assert::IsTrue(est.SubmitLines(up));
+				}
+				Assert::AreEqual(1920, est.StatusInput().latchNx, L"Phase 3: cleanly re-latches after OFF->ON toggle (evaluation seam)");
+				Assert::AreEqual(uint64_t(2), est.GetCounters().jointLatch.entriesJoint);
 			}
 		}
 
@@ -2315,6 +2331,8 @@ namespace Tests
 					Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.confirmedByChain);
 					Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.immediateReleases);
 					Assert::IsTrue(est.GetCounters().stepMark.classicalFramesIgnoredByGate >= 1);
+					// Review M1: active-height pairing still reaches the would-be confirmation (Ny = 1608); the spurious static mark did not.
+					Assert::AreEqual(uint64_t(1), est.GetCounters().stepMark.classicalWouldConfirm);
 				}
 
 				// In-test negative control (Rule 3): feeding the exact same letterboxed 0.5x0.5 active height (ny = 804)
@@ -3079,6 +3097,8 @@ namespace Tests
 						L"TEST-M1: ChainEstimator wired cfr.positiveDetailAbove=true to the mark (counted by the gate)");
 					Assert::AreEqual(uint64_t(0), cntPos.stepMark.immediateReleases);
 					Assert::AreEqual(uint64_t(0), cntPos.jointLatch.releasesAbr);
+					Assert::IsTrue(cntPos.stepMark.classicalWouldConfirm >= 1, L"review M1: positive detail-above reaches the would-be confirmation");
+					Assert::AreEqual(uint64_t(0), cnt.stepMark.classicalWouldConfirm, L"review M1: the 10 blind-native marks never did");
 				}
 
 				// Also verify standalone ChainStepMark::OnClassicalFrame directly for unit isolation:
@@ -3108,6 +3128,8 @@ namespace Tests
 				Assert::AreEqual(uint64_t(0), smDirect.Counters().confirmedByClassical);
 				Assert::AreEqual(uint64_t(2), smDirect.Counters().classicalFramesIgnoredByGate);
 				Assert::AreEqual(uint64_t(0), smDirect.Counters().immediateReleases);
+				Assert::IsTrue(oPos.classicalWouldConfirm && oPos.classicalWouldAction == C::StepMarkAction::ConfirmVoidAndRelease,
+					L"review M1: unit control reaches the confirm-and-release decision");
 			}
 
 			// Part B (H1): Single classical snapshot (same frameSeq / single SetClassicalFresh call) across 2+ chain evals
@@ -3174,6 +3196,8 @@ namespace Tests
 				Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.immediateReleases);
 				Assert::AreEqual(ignoredBeforeB + 2u, est.GetCounters().stepMark.classicalFramesIgnoredByGate,
 					L"contrast control (b): 2 distinct classical frameSeqs reach the mark as 2 frames");
+				Assert::AreEqual(uint64_t(1), est.GetCounters().stepMark.classicalWouldConfirm,
+					L"review M1: the 2 distinct frames reach one would-be confirmation; the single stale snapshot (a) reached none");
 
 				// TEST-L3: Legacy 7-arg SetClassicalFresh (frameSeq == 0) also deduplicates 1 snapshot across 2 evals
 				//          via updateGen (0 false confirmations), and confirms cleanly on 2 distinct 7-arg calls!
@@ -3229,6 +3253,8 @@ namespace Tests
 					Assert::AreEqual(uint64_t(0), lEst.GetCounters().stepMark.immediateReleases);
 					Assert::AreEqual(lIgnoredBefore + 2u, lEst.GetCounters().stepMark.classicalFramesIgnoredByGate,
 						L"TEST-L3: 2 distinct legacy calls reach the mark as 2 frames (updateGen de-duplication)");
+					Assert::AreEqual(uint64_t(1), lEst.GetCounters().stepMark.classicalWouldConfirm,
+						L"review M1: one would-be confirmation (the de-duplicated snapshot reached none)");
 				}
 			}
 

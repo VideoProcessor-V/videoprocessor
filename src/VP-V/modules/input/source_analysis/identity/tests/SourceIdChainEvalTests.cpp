@@ -494,8 +494,12 @@ namespace Tests
 								events << reel.id << ',' << l->name << ',' << t << ",," << g << ',' << seg << ",declared," << l->declared << ',' << s.declaredRatio << ",\n";
 								l->declared = s.declaredRatio;
 							}
+							if (li == 0 && Seam().classical)
+								Seam().classical(t, seq, s.declaredRatio, s.confidence);
 							if (have && l->monitor.SourceIdEvents() != l->events)
 							{
+								if (Seam().abrStep)
+									Seam().abrStep(rec.abrTimeUs / 1e6, rec.abrRatioStep, seq);
 								l->events = l->monitor.SourceIdEvents();
 								// event_t = the rung-change BOUNDARY the detector reports (comparable with replay.py's +-1 s boundary match)
 								events << reel.id << ',' << l->name << ',' << t << ',' << rec.abrTimeUs / 1e6 << ',' << g << ',' << seg << ",abr," << (rec.abrDirection == 1 ? "drop" : "rise") << ','
