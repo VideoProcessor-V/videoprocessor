@@ -131,7 +131,7 @@ namespace VpMotion
 	//   1. cutOrFlash (highest precedence: clears vec + second)
 	//   2. CameraModel (useModelGlobal && globalPrior)
 	//   3. Engine (globalPrior && opticalFlowGlobal && seeded && engineValid && engineGlobalClear)
-	//   4. GapSeed (gapSeedCandidate && globalPrior && gapSeedHolds()) â€” rejected falls through to MatcherD1
+	//   4. GapSeed (gapSeedCandidate && globalPrior && gapSeedHolds()) - rejected falls through to MatcherD1
 	//   5. MatcherD1 (globalPrior)
 	//   6. Cleared (!globalPrior)
 	inline void SelectPairGlobal(const PairGlobalSelectionInput& in, PairGlobal& outRecord, PairGlobalSelectionOutcome& out)

@@ -91,9 +91,12 @@ namespace CameraLink
 		std::atomic<uint64_t> aheadEpochRace{ 0 };   // G-A3: FlowOf answered while the vectors-valid epoch moved (refused at the copy)
 		// R3 (photometric refinement of the chosen model). One counter per outcome: nothing is skipped silently.
 		std::atomic<uint64_t> photoRefined{ 0 }, photoFellBack{ 0 }, photoSkippedNoLuma{ 0 }, photoSkippedResolution{ 0 }, photoSkippedOther{ 0 };
+		std::atomic<uint64_t> photoSkippedLate{ 0 };   // H2: the GPU refine had not answered within the pair period
 		// CE-R3-GPU-FORM: PhotometricRefinerGpu execution, visible CPU fallback, and failure counters (Unavailable / Limit / Ensure / Readback).
 		std::atomic<uint64_t> photoGpuRuns{ 0 }, photoGpuCpuFallbacks{ 0 };
 		std::atomic<uint64_t> photoGpuUnavailable{ 0 }, photoGpuLimit{ 0 }, photoGpuEnsure{ 0 }, photoGpuReadback{ 0 };
+		// H1: records the C4 shear/dipole guard (Config::shearDipoleGuard, default off) stepped back to Similarity / Translation.
+		std::atomic<uint64_t> shearStepBack{ 0 };
 		void NotePhotometric(CameraModel::PhotometricOutcome o)
 		{
 			using O = CameraModel::PhotometricOutcome;
@@ -104,6 +107,7 @@ namespace CameraLink
 			case O::SkippedNoLuma: photoSkippedNoLuma.fetch_add(1, std::memory_order_relaxed); break;
 			case O::SkippedResolution: photoSkippedResolution.fetch_add(1, std::memory_order_relaxed); break;
 			case O::SkippedOther: photoSkippedOther.fetch_add(1, std::memory_order_relaxed); break;
+			case O::SkippedLate: photoSkippedLate.fetch_add(1, std::memory_order_relaxed); break;
 			default: break;
 			}
 		}
@@ -236,6 +240,25 @@ namespace CameraLink
 			(unsigned long long)c.photoGpuUnavailable.load(), (unsigned long long)c.photoGpuLimit.load(),
 			(unsigned long long)c.photoGpuEnsure.load(), (unsigned long long)c.photoGpuReadback.load());
 		return b;
+	}
+
+	// H1 / H3 (camera audit 2026-11-28): the fitter refinements that are on (camera_fit_*), shown while any is on: each changes the model
+	// or the verdict the camera publishes, so none is silent. "" when all are off (nothing to show).
+	inline std::string FitRefinementsLine(const FitCounters& c, bool shearGuard, bool waterExclude, bool dynTexture, bool staticCamera)
+	{
+		if (!shearGuard && !waterExclude && !dynTexture && !staticCamera)
+			return std::string();
+		std::string s = "camera fit refinements on:";
+		if (shearGuard)
+			s += " shear/dipole guard (" + std::to_string(c.shearStepBack.load()) + " fits stepped back from Affine / Homography to Similarity / Translation);";
+		if (waterExclude)
+			s += " water block exclusion;";
+		if (dynTexture)
+			s += " dynamic-texture detector;";
+		if (staticCamera)
+			s += " static-camera hypothesis;";
+		s.pop_back();
+		return s;
 	}
 
 	// "camera: fits 120, published 118, late 2, unusable 3, slip 0, queue full 0"

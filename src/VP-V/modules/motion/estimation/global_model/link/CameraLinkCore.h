@@ -252,6 +252,13 @@ namespace CameraLink
 		std::unique_ptr<FieldReadbackRing> m_ring;
 		pl_gpu m_gpu = nullptr;
 		pl_log m_log = nullptr;
+		// H2 (camera audit 2026-11-28): the render adapter (from the render GPU at OnGpuCreated), read by the fit thread when it makes
+		// the R3 GPU device (CameraFitEnv::renderAdapter). Under m_adapterMutex.
+		mutable std::mutex m_adapterMutex;
+		bool m_haveAdapter = false;
+		uint32_t m_adapterLuidLow = 0;
+		int32_t m_adapterLuidHigh = 0;
+		std::string m_adapterName;
 		uint64_t m_lastRequestedField = 0;
 		uint64_t m_lastEra = 0;               // IVectorEngine::FieldEra of the last request
 		std::chrono::steady_clock::time_point m_lastFrameAt;

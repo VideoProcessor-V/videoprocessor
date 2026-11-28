@@ -22,7 +22,8 @@ namespace CameraModel
 		FellBack,          // the refine verified against the record and returned the input model (reason in result.status)
 		SkippedNoLuma,     // no usable luma pair arrived with the field
 		SkippedResolution, // the luma form is too coarse for the accuracy target at this frame size (measured rule below)
-		SkippedOther       // too few pixels / no model / a degenerate input model
+		SkippedOther,      // too few pixels / no model / a degenerate input model
+		SkippedLate        // H2: the GPU refine had not answered within the pair period (the vector model stands)
 	};
 	inline const char* PhotometricOutcomeText(PhotometricOutcome o)
 	{
@@ -33,6 +34,7 @@ namespace CameraModel
 		case PhotometricOutcome::SkippedNoLuma: return "skipped (no luma)";
 		case PhotometricOutcome::SkippedResolution: return "skipped (resolution)";
 		case PhotometricOutcome::SkippedOther: return "skipped (other)";
+		case PhotometricOutcome::SkippedLate: return "skipped (late)";
 		default: return "not attempted";
 		}
 	}
