@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <thread>
 
 namespace LedDrive
 {
@@ -167,8 +169,177 @@ namespace LedDrive
 		return false;
 	}
 
+	namespace
+	{
+		// Test-only Win32 named-pipe loopback byte transport (opt-in strictly via
+		// VP_TEST_LED_LOOPBACK_PIPE=\\.\pipe\vp-test-...). Allows end-to-end renderer
+		// plugin tests to drive real BarcoAsciiDriver + LedDriveModule + LED compensation.glsl
+		// across the DLL boundary without physical RS-232 hardware. Production runs leave
+		// the env var unset and always construct Win32SerialPort unchanged.
+		class NamedPipeLoopbackPort : public ISerialPort
+		{
+		public:
+			explicit NamedPipeLoopbackPort(std::string pipePathIn)
+				: pipePath(std::move(pipePathIn)), handle(INVALID_HANDLE_VALUE)
+			{
+			}
+
+			~NamedPipeLoopbackPort() override
+			{
+				Close();
+			}
+
+			bool Open(const std::string&, int, std::string& error) override
+			{
+				Close();
+				HANDLE opened = INVALID_HANDLE_VALUE;
+				for (int attempt = 0; attempt < 10; ++attempt)
+				{
+					opened = CreateFileA(pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+						nullptr, OPEN_EXISTING, 0, nullptr);
+					if (opened != INVALID_HANDLE_VALUE)
+						break;
+					const DWORD lastErr = GetLastError();
+					if (lastErr == ERROR_PIPE_BUSY)
+					{
+						WaitNamedPipeA(pipePath.c_str(), 100);
+						continue;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
+				if (opened == INVALID_HANDLE_VALUE)
+				{
+					error = "cannot open loopback pipe " + pipePath + " (Windows error " +
+						std::to_string(GetLastError()) + ")";
+					return false;
+				}
+				DWORD mode = PIPE_READMODE_BYTE | PIPE_WAIT;
+				SetNamedPipeHandleState(opened, &mode, nullptr, nullptr);
+				handle = opened;
+				pending.clear();
+				return true;
+			}
+
+			void Close() override
+			{
+				if (handle != INVALID_HANDLE_VALUE)
+					CloseHandle(static_cast<HANDLE>(handle));
+				handle = INVALID_HANDLE_VALUE;
+				pending.clear();
+			}
+
+			bool IsOpen() const override
+			{
+				return handle != INVALID_HANDLE_VALUE;
+			}
+
+			void DiscardInput() override
+			{
+				pending.clear();
+				if (!IsOpen())
+					return;
+				for (;;)
+				{
+					DWORD avail = 0;
+					if (!PeekNamedPipe(static_cast<HANDLE>(handle), nullptr, 0, nullptr, &avail, nullptr) || avail == 0)
+						break;
+					char scratch[256];
+					DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(scratch)));
+					DWORD got = 0;
+					if (!ReadFile(static_cast<HANDLE>(handle), scratch, toRead, &got, nullptr) || got == 0)
+						break;
+				}
+			}
+
+			bool Write(const std::string& bytes, std::string& error) override
+			{
+				if (!IsOpen())
+				{
+					error = "port is not open";
+					return false;
+				}
+				size_t offset = 0;
+				while (offset < bytes.size())
+				{
+					DWORD written = 0;
+					if (!WriteFile(static_cast<HANDLE>(handle), bytes.data() + offset,
+						static_cast<DWORD>(bytes.size() - offset), &written, nullptr) || written == 0)
+					{
+						error = "loopback write failed (Windows error " + std::to_string(GetLastError()) + ")";
+						Close();
+						return false;
+					}
+					offset += written;
+				}
+				return true;
+			}
+
+			bool ReadLine(int timeoutMs, std::string& line) override
+			{
+				line.clear();
+				if (!IsOpen())
+					return false;
+				const auto deadline = std::chrono::steady_clock::now() +
+					std::chrono::milliseconds((std::max)(0, timeoutMs));
+				for (;;)
+				{
+					const size_t cr = pending.find('\r');
+					if (cr != std::string::npos)
+					{
+						for (char c : pending.substr(0, cr))
+							if (c != '\n') line += c;
+						pending.erase(0, cr + 1);
+						return true;
+					}
+					DWORD avail = 0;
+					if (!PeekNamedPipe(static_cast<HANDLE>(handle), nullptr, 0, nullptr, &avail, nullptr))
+					{
+						Close();
+						return false;
+					}
+					if (avail > 0)
+					{
+						char buffer[256];
+						const DWORD toRead = (std::min)(avail, static_cast<DWORD>(sizeof(buffer)));
+						DWORD read = 0;
+						if (!ReadFile(static_cast<HANDLE>(handle), buffer, toRead, &read, nullptr))
+						{
+							Close();
+							return false;
+						}
+						if (read > 0)
+						{
+							pending.append(buffer, read);
+							if (pending.size() > 4096)
+								pending.erase(0, pending.size() - 4096);
+							continue;
+						}
+					}
+					if (std::chrono::steady_clock::now() >= deadline)
+						break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				return false;
+			}
+
+		private:
+			std::string pipePath;
+			void* handle;
+			std::string pending;
+		};
+	}
+
 	std::unique_ptr<ISerialPort> CreateWin32SerialPort()
 	{
+		static constexpr const char kLoopbackPrefix[] = "\\\\.\\pipe\\vp-test-";
+		char pipeBuf[256] = {};
+		const DWORD len = GetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", pipeBuf,
+			static_cast<DWORD>(sizeof(pipeBuf)));
+		if (len >= sizeof(kLoopbackPrefix) && len < sizeof(pipeBuf) &&
+			std::strncmp(pipeBuf, kLoopbackPrefix, sizeof(kLoopbackPrefix) - 1) == 0)
+		{
+			return std::make_unique<NamedPipeLoopbackPort>(std::string(pipeBuf, len));
+		}
 		return std::make_unique<Win32SerialPort>();
 	}
 }
