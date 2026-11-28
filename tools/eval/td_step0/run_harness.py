@@ -13,7 +13,7 @@ import sys
 
 STREAMS = r"D:\testclips\td-step0\streams"
 RUNS = r"D:\testclips\td-step0\runs"
-EXE = r"D:\codex\reviews-scratch\r2-td\bin5\td_step0_harness.exe"
+EXE = r"D:\codex\reviews-scratch\r2-td\bin6\td_step0_harness.exe"
 SETS = {
     "first": "Off,B1_default_k1,B2_default_k2+chroma+cdiag,B9_1x1_k2,B2_default_k2+true,OR_same,OR_true,OR_true_ungated,OR_true_nosplit,LS_true_cv",
     "tuning": "Off,B1_default_k1,B2_default_k2+chroma+cdiag,B9_1x1_k2,B17_dpb_k2,B18_rt_lm_k2,B2_default_k2+true,OR_same,OR_true,OR_true_ungated,OR_true_nosplit,LS_true_cv",

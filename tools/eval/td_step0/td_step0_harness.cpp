@@ -976,6 +976,17 @@ int main(int argc, char** argv)
 	LOG("td_step0_harness: %s | %dx%d %.3f fps | decode_from %d engine_from %d window %d-%d | arms %s",
 	    encPath.c_str(), W, H, fps, decodeFrom, engineFrom, winStart, winEnd - 1, cfgKv.S("arms").c_str());
 
+	const int nThreads = (std::max)(1, cfgKv.I("threads", 1));
+	// run n independent tasks on nThreads threads (tasks must not share mutable state)
+	auto parallelFor = [&](int n, const std::function<void(int)>& fn)
+	{
+		if (nThreads <= 1 || n <= 1) { for (int i = 0; i < n; ++i) fn(i); return; }
+		std::atomic<int> next{ 0 };
+		std::vector<std::thread> th;
+		for (int k = 0; k < (std::min)(nThreads, n); ++k)
+			th.emplace_back([&]() { for (int i = next++; i < n; i = next++) fn(i); });
+		for (auto& x : th) x.join();
+	};
 	// ================================================================ PASS 1: blind roles (production detector)
 	const std::string rolesPath = outDir + "\\blind_roles.csv";
 	std::map<int, int> blindRole;   // idx -> QualityPattern::FrameRole as int
@@ -1003,54 +1014,78 @@ int main(int argc, char** argv)
 			for (const auto& fl : d.flushedBeforeCut) if (fl.produced) recs[static_cast<int>(fl.record.seq)] = fl.record;
 			if (d.produced) recs[static_cast<int>(d.record.seq)] = d.record;
 		};
-		Raw10 raw;
+		// Heavy per-frame work (grain split, motion t -> t-1, warp, bands, cell energies) runs in parallel batches;
+		// the stateful parts (non-block summary, sharpness tracker, role detector) stay strictly sequential.
+		struct P1 { std::shared_ptr<FrameData> fd; bool hasPrev = false; CellMotionField mv; std::vector<double> cM, cH, pM, pH; std::vector<uint8_t> trust; };
+		const int B = (std::max)(1, nThreads * 2);
 		std::vector<double> p1, p2; // raw luma of t-1, t-2
 		std::shared_ptr<FrameData> prev;
 		int t = 0;
-		while (t <= lastNeeded && dec.Next(raw))
+		bool eof = false;
+		while (!eof && t <= lastNeeded)
 		{
-			if (t < decodeFrom) { ++t; continue; }
-			auto fd = MakeFrame(t, raw, W, H, cellPx);
-			const double* pp1 = p1.empty() ? nullptr : p1.data();
-			const double* pp2 = p2.empty() ? nullptr : p2.data();
-			const CodingGridSummary nb = nonBlockEst.MeasureWithOverlay(fd->recvY.v.data(), pp1, pp2, W, H, 10, nullptr, cellPx, nullptr);
-			AlignedSharpnessSummary as;
-			as.exactCopyFracPrev1 = nb.exactCopyFracPrev1;
-			as.exactCopyFracPrev2 = nb.exactCopyFracPrev2;
-			if (prev)
+			std::vector<Raw10> raws;
+			std::vector<int> idxs;
+			while (static_cast<int>(raws.size()) < B && t <= lastNeeded)
 			{
-				const CellMotionField mv = EstimateFbMotion(fd->clean, prev->clean, cellPx, 16);
+				Raw10 raw;
+				if (!dec.Next(raw)) { eof = true; break; }
+				if (t >= decodeFrom) { raws.push_back(std::move(raw)); idxs.push_back(t); }
+				++t;
+			}
+			const int n = static_cast<int>(raws.size());
+			if (n == 0) continue;
+			std::vector<P1> batch(static_cast<size_t>(n));
+			parallelFor(n, [&](int i) { batch[i].fd = MakeFrame(idxs[i], raws[i], W, H, cellPx); });
+			parallelFor(n, [&](int i)
+			{
+				const FrameData* pv = (i == 0) ? prev.get() : batch[i - 1].fd.get();
+				if (pv == nullptr) return;
+				P1& b = batch[i];
+				const FrameData& fd = *b.fd;
+				b.hasPrev = true;
+				b.mv = EstimateFbMotion(fd.clean, pv->clean, cellPx, 16);
 				TdV2Plane warped; std::vector<uint8_t> valid;
-				WarpCleanReference(prev->clean, fd->clean, ActiveRect::Full(W, H), mv.vx, mv.vy, cw, ch, cellPx, warped, valid,
-				                   nullptr, &mv.valid, &mv.cls, nullptr, nullptr, true);
+				WarpCleanReference(pv->clean, fd.clean, ActiveRect::Full(W, H), b.mv.vx, b.mv.vy, cw, ch, cellPx, warped, valid,
+				                   nullptr, &b.mv.valid, &b.mv.cls, nullptr, nullptr, true);
 				const ThreeBandPlanes pb = DecomposeActiveBands(warped, ActiveRect::Full(W, H), nullptr);
-				const ThreeBandPlanes cb = DecomposeActiveBands(fd->clean, ActiveRect::Full(W, H), nullptr);
-				std::vector<double> cM(nCells, 0.0), cH(nCells, 0.0), pM(nCells, 0.0), pH(nCells, 0.0);
+				const ThreeBandPlanes cb = DecomposeActiveBands(fd.clean, ActiveRect::Full(W, H), nullptr);
+				b.cM.assign(nCells, 0.0); b.cH.assign(nCells, 0.0); b.pM.assign(nCells, 0.0); b.pH.assign(nCells, 0.0);
 				for (int cy = 0; cy < ch; ++cy)
 					for (int cx = 0; cx < cw; ++cx)
 					{
 						const size_t ci = static_cast<size_t>(cy) * cw + cx;
-						double a = 0, b = 0, c = 0, d = 0; size_t n = 0;
+						double a = 0, bb = 0, c = 0, d = 0; size_t m = 0;
 						for (int y = cy * cellPx; y < (std::min)(H, (cy + 1) * cellPx); ++y)
 							for (int x = cx * cellPx; x < (std::min)(W, (cx + 1) * cellPx); ++x)
 							{
-								const size_t p = static_cast<size_t>(y) * W + x;
-								if (!valid[p]) continue;
-								a += cb.M.v[p] * cb.M.v[p]; b += cb.H.v[p] * cb.H.v[p];
-								c += pb.M.v[p] * pb.M.v[p]; d += pb.H.v[p] * pb.H.v[p]; ++n;
+								const size_t q = static_cast<size_t>(y) * W + x;
+								if (!valid[q]) continue;
+								a += cb.M.v[q] * cb.M.v[q]; bb += cb.H.v[q] * cb.H.v[q];
+								c += pb.M.v[q] * pb.M.v[q]; d += pb.H.v[q] * pb.H.v[q]; ++m;
 							}
-						if (n) { cM[ci] = a / n; cH[ci] = b / n; pM[ci] = c / n; pH[ci] = d / n; }
+						if (m) { b.cM[ci] = a / m; b.cH[ci] = bb / m; b.pM[ci] = c / m; b.pH[ci] = d / m; }
 					}
-				std::vector<uint8_t> trust = mv.valid;
-				for (size_t i = 0; i < nCells; ++i) if (mv.fbErrorPx[i] > 1.0) trust[i] = 0u;
-				as = MeasureAlignedSharpnessFromCellEnergies(cM, cH, pM, pH, mv.vx, mv.vy, trust, nullptr, &fd->retGrain, 10,
-				                                             nb.exactCopyFracPrev1, nb.exactCopyFracPrev2);
+				b.trust = b.mv.valid;
+				for (size_t k = 0; k < nCells; ++k) if (b.mv.fbErrorPx[k] > 1.0) b.trust[k] = 0u;
+			});
+			for (int i = 0; i < n; ++i)
+			{
+				P1& b = batch[i];
+				const double* pp1 = p1.empty() ? nullptr : p1.data();
+				const double* pp2 = p2.empty() ? nullptr : p2.data();
+				const CodingGridSummary nb = nonBlockEst.MeasureWithOverlay(b.fd->recvY.v.data(), pp1, pp2, W, H, 10, nullptr, cellPx, nullptr);
+				AlignedSharpnessSummary as;
+				as.exactCopyFracPrev1 = nb.exactCopyFracPrev1;
+				as.exactCopyFracPrev2 = nb.exactCopyFracPrev2;
+				if (b.hasPrev)
+					as = MeasureAlignedSharpnessFromCellEnergies(b.cM, b.cH, b.pM, b.pH, b.mv.vx, b.mv.vy, b.trust, nullptr, &b.fd->retGrain, 10,
+					                                             nb.exactCopyFracPrev1, nb.exactCopyFracPrev2);
+				const FrameRoleEvidence ev = tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(idxs[i]), as, nullptr, false, false, 10);
+				record(det.PushAndClassify(ev));
+				p2 = p1; p1 = b.fd->recvY.v;
 			}
-			const FrameRoleEvidence ev = tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(t), as, nullptr, false, false, 10);
-			record(det.PushAndClassify(ev));
-			p2 = p1; p1 = fd->recvY.v;
-			prev = fd;
-			++t;
+			prev = batch[n - 1].fd;
 		}
 		for (const auto& d : det.FlushEndOfStream()) if (d.produced) recs[static_cast<int>(d.record.seq)] = d.record;
 		dec.Close();
@@ -1155,17 +1190,6 @@ int main(int argc, char** argv)
 		return true;
 	};
 	std::map<std::pair<int, int>, std::shared_ptr<CellMotionField>> mcache;
-	const int nThreads = (std::max)(1, cfgKv.I("threads", 1));
-	// run n independent tasks on nThreads threads (tasks must not share mutable state)
-	auto parallelFor = [&](int n, const std::function<void(int)>& fn)
-	{
-		if (nThreads <= 1 || n <= 1) { for (int i = 0; i < n; ++i) fn(i); return; }
-		std::atomic<int> next{ 0 };
-		std::vector<std::thread> th;
-		for (int k = 0; k < (std::min)(nThreads, n); ++k)
-			th.emplace_back([&]() { for (int i = next++; i < n; i = next++) fn(i); });
-		for (auto& x : th) x.join();
-	};
 	auto motionGet = [&](int t, int r) -> const CellMotionField*
 	{
 		if (r < 0) return nullptr;
@@ -1236,6 +1260,7 @@ int main(int argc, char** argv)
 			secMotion += Secs(tm);
 		}
 		std::mutex xMu;
+		lastOutByBase.clear(); // cross-check pairs only arms of the SAME frame
 		auto runArm = [&](size_t ai)
 		{
 			Arm& a = *arms[ai];
