@@ -28,7 +28,7 @@ namespace CameraModel
 		out.seedX.assign(n, 0.0f);
 		out.seedY.assign(n, 0.0f);
 
-		const double precision = precisionPx > 0.0 ? precisionPx : 0.25 * b.blockSize / 16.0;
+		const double precision = NominalPrecisionPx(precisionPx, b.blockSize);   // U28 (CameraMotion.h)
 		out.narrowRadiusPx = cfg.narrowRadiusSigmas * precision;
 		const bool haveModel = b.modelX.size() >= n && b.modelY.size() >= n;
 		const bool haveLabel = b.label.size() >= n;
