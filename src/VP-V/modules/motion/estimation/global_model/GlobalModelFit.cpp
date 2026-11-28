@@ -46,13 +46,7 @@ namespace CameraModel
 		// Camfix R2F: a vector rounded to a quantum q carries an error uniform over one quantum, whose standard deviation is
 		// q / sqrt(12). R2 used q itself as the sigma: a gate 3.5 x too wide, so movers one quantum off the camera joined its inliers and
 		// biased the winner (real set crowd, nvof: 0.4 % -> 2.6 % confident-wrong).
-		inline double QuantumSigma(double quantumPx) { return quantumPx / std::sqrt(12.0); }
-
-		inline double PairPrecision(const PairInput& in)
-		{
-			const double base = in.precisionPx > 0 ? in.precisionPx : 0.25 * in.blockSize / 16.0;
-			return in.quantumPx > 0 ? std::max(base, QuantumSigma(in.quantumPx)) : base;
-		}
+		// QuantumSigma / PairPrecision: GlobalModelFit.h (shared unit U28, one copy).
 
 
 		// The usable, stratified sample set of one pair (picture-centred positions).

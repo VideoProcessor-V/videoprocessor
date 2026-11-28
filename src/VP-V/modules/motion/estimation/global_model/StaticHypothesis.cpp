@@ -36,7 +36,9 @@ namespace CameraModel
 		const int ringX = std::max(1, static_cast<int>(std::lround(cfg.ringFraction * pw)));
 		const int ringY = std::max(1, static_cast<int>(std::lround(cfg.ringFraction * ph)));
 		// SHOULD-1: the fitter's FINAL precision when it passes one; 0 = the pair's nominal precision.
-		const double prec = resolvedPrecPx > 0 ? resolvedPrecPx : (in.precisionPx > 0 ? in.precisionPx : 0.25 * in.blockSize / 16.0);
+		// U28 (camera fix round 3): the pair precision is the fitter's (GlobalModelFit.h); the private copy here lacked the NVOF
+		// quantum floor (direct calls only: the fitter always passes its resolved precision).
+		const double prec = resolvedPrecPx > 0 ? resolvedPrecPx : PairPrecision(in);
 		const double absThr = cfg.absSigmas * prec;
 		int ring = 0, staticOk = 0, fitOk = 0, moving = 0;
 		for (int by = by0; by <= by1; ++by)

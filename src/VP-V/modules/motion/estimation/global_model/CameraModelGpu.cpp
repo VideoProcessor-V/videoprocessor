@@ -164,9 +164,7 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 			k.absThr = static_cast<float>(rec.absThresholdPx);
 		else
 		{
-			const double base = in.precisionPx > 0 ? in.precisionPx : 0.25 * in.blockSize / 16.0;
-			// Uniform quantization sigma = quantumPx / sqrt(12), matching GlobalModelFit.cpp QuantumSigma().
-			const double prec = in.quantumPx > 0 ? (std::max)(base, in.quantumPx / std::sqrt(12.0)) : base;
+			const double prec = PairPrecision(in);   // U28: the fitter's own pair precision (GlobalModelFit.h)
 			k.absThr = static_cast<float>(cfg.absThresholdSigmas * prec);
 		}
 		k.rel = (rec.blocks && rec.blocks->relThreshold > 0.0f && IsFiniteBits(rec.blocks->relThreshold))
