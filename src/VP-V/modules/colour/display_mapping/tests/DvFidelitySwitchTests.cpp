@@ -247,6 +247,34 @@ namespace Tests
 			Assert::IsTrue(status.find("held off") != std::string::npos, L"visible: held off");
 		}
 
+		// Review M-3: the temporal hold names exactly the switches it holds (the ones that write the picture's metadata or the
+		// colour map: dv_l1_authority, dv_l1_cie_y, dv_l3_scene_min, dv_l9_primaries, dv_scene_refresh_reset); the others
+		// keep acting under smooth motion / deinterlace and must not be reported as held.
+		TEST_METHOD(TemporalHoldNamesOnlyTheHeldSwitches)
+		{
+			using namespace DvFidelitySwitchSupport;
+			const Decoded d = DecodeRichDm();
+			auto heldClause = [&](const DvFidelity::Switches& sw)
+			{
+				DvHostFidelity::FrameState st;
+				pl_frame image = DvPicture();
+				DvHostFidelity::FrameInputs in = Inputs(d, sw);
+				in.temporalActive = true;
+				DvHostFidelity::PrepareDvFidelityFrame(st, image, in);
+				const std::string status = DvHostFidelity::StatusText(sw, st, DvHostFidelity::ColorMapSwitchState());
+				const size_t at = status.find("held off");
+				return at == std::string::npos ? std::string() : status.substr(at, status.find(';', at) - at);
+			};
+			DvFidelity::Switches l5Only; l5Only.l5Bounds = true;
+			Assert::IsTrue(heldClause(l5Only).empty(), L"dv_l5_bounds keeps acting: nothing is held");
+			const std::string held = heldClause(DvFidelity::AllSwitchesOn());
+			for (const char* k : { "dv_l1_authority", "dv_l1_cie_y", "dv_l3_scene_min", "dv_l9_primaries", "dv_scene_refresh_reset" })
+				Assert::IsTrue(held.find(k) != std::string::npos, (L"named as held: " + std::wstring(k, k + std::strlen(k))).c_str());
+			for (const char* k : { "dv_l5_bounds", "dv_ms_weight", "dv_l8_targets", "dv_l8_gamut_match", "dv_l254_trim_level",
+				"dv_trims_ictcp_hue", "dv_trims_tone_chroma", "dv_l11_whitepoint", "dv_resync_relatch" })
+				Assert::IsTrue(held.find(k) == std::string::npos, (L"not held: " + std::wstring(k, k + std::strlen(k))).c_str());
+		}
+
 		// M2: a source that sets scene_refresh_flag on every picture triggers at most one reset per guard interval; with
 		// dv_l1_authority (peak detection unused) the reset never flushes (no renderer needed here: none is passed).
 		TEST_METHOD(SceneRefreshResetIsRateGuardedAndCounted)
