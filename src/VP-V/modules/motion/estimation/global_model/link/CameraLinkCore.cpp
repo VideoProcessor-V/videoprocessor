@@ -834,8 +834,14 @@ namespace CameraLink
 				+ "; " + std::to_string(m_counters.photoSkippedLate.load()) + " pairs skipped late (the GPU had not answered within the pair period)");
 		}
 		{
-			const CameraModel::Config& fc = m_settings.fit;
-			const std::string refinements = FitRefinementsLine(m_counters, fc.shearDipoleGuard, fc.waterBlockExclude, fc.dynTexture, fc.staticCamera);
+			// R-L3: the line names what the RUNNING fitter has (built at the lane attach), and says when the settings differ from it.
+			const CameraModel::Config& want = m_settings.fit;
+			const CameraModel::Config& fc = m_producer ? m_producer->FitConfig() : want;
+			std::string refinements = FitRefinementsLine(fc.waterBlockExclude, fc.dynTexture, fc.staticCamera);
+			const bool pending = fc.waterBlockExclude != want.waterBlockExclude || fc.dynTexture != want.dynTexture || fc.staticCamera != want.staticCamera;
+			if (pending)
+				refinements += std::string(refinements.empty() ? "camera fit refinements:" : ";")
+					+ " changed camera_fit_* settings apply when the camera lane is next rebuilt";
 			if (!refinements.empty())
 				lines.push_back(refinements);
 		}

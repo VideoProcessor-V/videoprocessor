@@ -832,9 +832,8 @@ namespace Vpv
 				settings.p7Wanted = fitWanted;
 				settings.aheadFit = aheadWanted;
 				settings.fit.cpuLabels = !cam.LabelsGpu();
-				// camera_fit_* (H1 / H3, camera audit 2026-11-28): the fitter refinements, default off; shown on the status line while on.
+				// camera_fit_* (H3, camera audit 2026-11-28): the fitter refinements, default off; shown on the status line while on.
 				const Vpv::Camera::FitSwitches fs = cam.Fit();
-				settings.fit.shearDipoleGuard = fs.shearGuard;
 				settings.fit.waterBlockExclude = fs.waterExclude;
 				settings.fit.dynTexture = fs.dynTexture;
 				settings.fit.staticCamera = fs.staticCamera;

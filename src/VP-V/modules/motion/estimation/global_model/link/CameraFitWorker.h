@@ -95,6 +95,9 @@ namespace CameraLink
 		// (the render GPU can arrive after the lane). Writes the adapter LUID (LowPart, HighPart) and its name; false = not known
 		// yet, and then no GPU device is made (visible as "unavailable": the CPU reference runs). Never the default adapter.
 		std::function<bool(uint32_t*, int32_t*, std::string*)> renderAdapter;
+		// R-H2 test seam: >= 0 replaces the measured R3 GPU wait budget (seconds), also with an injected device (which otherwise waits:
+		// deterministic results). -1 = the production rule (see RunGpuPhotometric).
+		double gpuCollectBudgetOverrideSeconds = -1;
 	};
 
 	class CameraFitWorker
@@ -167,7 +170,7 @@ namespace CameraLink
 		void EnsureGpuPhotometric();
 		void ReleaseGpuPhotometric();
 		void InvalidateGpuPhotometricCacheIfNeeded(const CameraFitJob& job, bool hasLuma);
-		bool RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, double budgetSeconds, const CameraModel::Params& model,
+		bool RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, double budgetSeconds, bool blocking, const CameraModel::Params& model,
 			const CameraModel::LumaPairView& luma, const CameraModel::Rect& picture,
 			const CameraModel::InlierMask& mask, CameraModel::RefineResult& out);
 		void RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure kind);
