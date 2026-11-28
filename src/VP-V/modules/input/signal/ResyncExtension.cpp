@@ -89,6 +89,31 @@ namespace Vpv
 				const std::string kind = args.substr(0, end);
 				return kind == "minor" || kind == "full";
 			}
+
+			// P-11 (S-3a): apply effective resync mode from configuredMode, originalPathway, and lane sealDemanded.
+			// Never flips any [vpv] config key: when resync_event is configured off (default) and the VP-V analysis lane demands
+			// the shared FrameSeal, raise effective mode to On; explicit resync_event=shadow stays Shadow; Original stays Off.
+			void ApplyResyncMode(HostResync& h)
+			{
+				const VpResync::Shadow::Mode effective = (!h.originalPathway && h.configuredMode == VpResync::Shadow::Mode::Off && h.sealDemanded)
+					? VpResync::Shadow::Mode::On
+					: (h.originalPathway ? VpResync::Shadow::Mode::Off : h.configuredMode);
+				h.mode = effective;
+				size_t capacity = h.queueCapacity.load(std::memory_order_acquire);
+				if (capacity == 0)
+					capacity = AlphaQueuePolicy::HardCapacity(AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH);   // until the queue reports its own
+				h.configuredCapacity = capacity;
+				h.shadow.SetLogger([](const std::string& text) { DebugLog::Log("%s", text.c_str()); });
+				// Frames in flight: queue capacity + motion look-ahead + render-ahead 2 + this frame (as before).
+				h.shadow.Configure(h.mode, FramesInFlight(capacity, static_cast<size_t>((std::max)(0, h.motionAheadFrames)), 0, 2, 0));
+				if (!h.shadow.Driving())
+				{
+					h.drive.Detach();   // R3: the readers' pending changes are dropped when not `on`
+					if (h.motionBound)   // W1-C2a A1: off again: the motion epoch is immediate again (never deferred to a seal that will not come)
+						VpMotion::VectorEngine::BindResyncFor(h.host, nullptr);
+					h.motionBound = false;
+				}
+			}
 		}
 
 		// ---- HostResync ---------------------------------------------------------------------------
@@ -224,6 +249,26 @@ namespace Vpv
 			return h ? &h->seal : nullptr;
 		}
 
+		void ResyncExtension::SetSealDemand(const void* host, bool wanted)
+		{
+			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			if (!h)
+				return;
+			if (h->sealDemanded == wanted)
+			{
+				if (!wanted || h->shadow.Driving() || h->originalPathway || h->configuredMode != VpResync::Shadow::Mode::Off)
+					return;
+			}
+			h->sealDemanded = wanted;
+			ApplyResyncMode(*h);
+		}
+
+		bool ResyncExtension::SealDemanded(const void* host)
+		{
+			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			return h && h->sealDemanded;
+		}
+
 		bool ResyncExtension::StormHeld(const void* host)
 		{
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
@@ -260,22 +305,10 @@ namespace Vpv
 				// subject = resync_event text, code = Original pathway, value = motion look-ahead frames.
 				// Render thread (settings apply), as Shadow::Configure requires.
 				const char* raw = static_cast<const char*>(f.subject);
-				h->mode = VpResync::ModeFromSetting(raw ? std::string(raw) : std::string(), f.code != 0);
+				h->originalPathway = f.code != 0;
+				h->configuredMode = VpResync::ModeFromSetting(raw ? std::string(raw) : std::string(), h->originalPathway);
 				h->motionAheadFrames = static_cast<int>(f.value);
-				size_t capacity = h->queueCapacity.load(std::memory_order_acquire);
-				if (capacity == 0)
-					capacity = AlphaQueuePolicy::HardCapacity(AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH);   // until the queue reports its own
-				h->configuredCapacity = capacity;
-				h->shadow.SetLogger([](const std::string& text) { DebugLog::Log("%s", text.c_str()); });
-				// Frames in flight: queue capacity + motion look-ahead + render-ahead 2 + this frame (as before).
-				h->shadow.Configure(h->mode, FramesInFlight(capacity, static_cast<size_t>((std::max)(0, h->motionAheadFrames)), 0, 2, 0));
-				if (!h->shadow.Driving())
-				{
-					h->drive.Detach();   // R3: the readers' pending changes are dropped when not `on`
-					if (h->motionBound)   // W1-C2a A1: off again: the motion epoch is immediate again (never deferred to a seal that will not come)
-						VpMotion::VectorEngine::BindResyncFor(h->host, nullptr);
-					h->motionBound = false;
-				}
+				ApplyResyncMode(*h);
 				break;
 			}
 			case RE::Lifecycle::StateRefused:

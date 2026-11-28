@@ -1323,6 +1323,9 @@ namespace Vpv
 				std::atomic_store(&rec->externalLiveFill, std::shared_ptr<const IExternalDemand::ExternalLiveFill>());
 				if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
 					Teardown(st, false, false);   // process end: the render device may already be gone
+				VpFrameAnalysis::SourceFrameTap::SetStoreDemand(rec->host, false, std::string());
+				Resync::ResyncExtension::SetSealDemand(rec->host, false);
+				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(rec->host);
 				std::lock_guard<std::mutex> lock(ownerFillsMutex_);
 				if (const std::shared_ptr<MemoHost> mh = std::atomic_load(&rec->memo))
 					DetachMemoGpu(*mh, false);   // process end: abandon, never touch a dead pl_gpu
@@ -1967,8 +1970,10 @@ namespace Vpv
 				// Step 4: drop unified HostRecord slot, external demand, and raiseSeen_ LAST (externalErasures_ kept bounded, never erased here).
 				records_.Remove(f.host, true);
 				EraseExternal(f.host);   // a renderer recreated at this address never inherits the old one's external demand
-				// 15c-c8: with the demand goes its raise of the store; erasing raiseSeen_ keeps multi-host churn O(active hosts).
+				// 15c-c8 + P-11: with the demand goes its raise of the store & FrameSeal; erasing raiseSeen_ keeps multi-host churn O(active hosts).
 				VpFrameAnalysis::SourceFrameTap::SetStoreDemand(f.host, false, std::string());
+				Resync::ResyncExtension::SetSealDemand(f.host, false);
+				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(f.host);
 				VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
 				EraseRaiseSeen(f.host);
 				break;
@@ -2039,11 +2044,11 @@ namespace Vpv
 			// last reported, so a GpuCreated reconcile with no word cannot raise there). The version is read first: a declaration made while
 			// this runs moves it again and the next Begin reconciles once more.
 			const uint64_t raiseVer = raiseVersion_.load(std::memory_order_acquire);
-			const bool raiseBlocked = s.originalPathway || RecordedPathway(host) == 1;
+			const bool raiseBlocked = s.originalPathway || originalNow || RecordedPathway(host) == 1;
+			if (raiseBlocked)
+				s.originalPathway = true;   // W6-1 (S-3a): Original stays off across GpuCreated/Reconcile even with analysis_lane default On
 			const std::string raise = raiseBlocked ? std::string() : RaiseReasonOf(host);
 			const bool raisedWantsGpu = !raiseBlocked && RaisingWantsGpuOf(host);
-			VpFrameAnalysis::SourceFrameTap::SetStoreDemand(host, !raise.empty(), raise);
-			NoteRaiseApplied(host, raiseVer, raise, raisedWantsGpu);
 			std::string laneRaise;
 			const LaneSettings::Mode configuredMode = s.lane.mode;
 			if (!raise.empty() && s.lane.mode != LaneSettings::Mode::On)
@@ -2051,6 +2056,13 @@ namespace Vpv
 				s.lane.mode = LaneSettings::Mode::On;
 				laneRaise = raise;
 			}
+			// P-11 (S-3a): demand-raise the frame-analysis store and shared FrameSeal whenever the lane is wanted on VP-V
+			// (zero [vpv] config key flips; strictly inert on Original pathway and when analysis_lane=off with no raising consumer).
+			const bool laneActive = !raiseBlocked && s.LaneWanted();
+			const std::string storeReason = !raise.empty() ? raise : (laneActive ? std::string("analysis_lane") : std::string());
+			VpFrameAnalysis::SourceFrameTap::SetStoreDemand(host, laneActive, storeReason);
+			Resync::ResyncExtension::SetSealDemand(host, laneActive);
+			NoteRaiseApplied(host, raiseVer, raise, raisedWantsGpu);
 			if (!s.LaneWanted())
 			{
 				if (st)
@@ -4121,6 +4133,7 @@ namespace Vpv
 						mhq->lastBeginSeq = 0;
 					}
 					hostMemo->Clear();   // G0 S4: a graph rebuild is a discontinuity: every memo spot of the old graph is released
+					VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(st.host);   // L-03: match resync-era ClearHost (:2127)
 					st.spare.Reset();
 					st.spare.SetBudget(0.0, 0.0);
 					st.budgetFeed.ResetSource();
