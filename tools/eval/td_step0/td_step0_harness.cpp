@@ -1636,6 +1636,8 @@ int main(int argc, char** argv)
 		}, W, H, cellPx);
 	double secShared = 0.0, secMotion = 0.0;
 	std::map<int, Homography3x3> stepH; // t -> P7 step homography H_{t -> t-1} (invalid when the fitter has none)
+	std::map<int, Homography3x3> fwdH;  // t -> forward step H_{t-1 -> t} (TD_HAS_CAMFWD)
+	int camFitNext = 0;                 // the fitter sees the pairs strictly in frame order
 	size_t camFits = 0, camValid = 0;
 	bool cameraWanted = false;
 	for (const auto& ap : arms) if (ap->intended && !ap->noCamH && ap->kind == ArmKind::Engine) cameraWanted = true;
@@ -1643,6 +1645,19 @@ int main(int argc, char** argv)
 	CameraModel::Fitter fitterInst;
 	CameraModel::Fitter* cameraFitter = &fitterInst;
 #endif
+	auto chainFwdH = [&](int cur, int ref) -> Homography3x3 // H_{cur -> ref}, ref > cur: F_ref * ... * F_{cur+1}
+	{
+		Homography3x3 h;
+		if (ref <= cur) return h;
+		for (int s2 = cur + 1; s2 <= ref; ++s2)
+		{
+			auto it = fwdH.find(s2);
+			if (it == fwdH.end() || !it->second.valid) return Homography3x3{};
+			h = (s2 == cur + 1) ? it->second : Homography3x3::Compose(it->second, h);
+			if (!h.valid) return Homography3x3{};
+		}
+		return h;
+	};
 	auto chainH = [&](int cur, int ref) -> Homography3x3 // H_{cur -> ref}, ref < cur, composed single-resample
 	{
 		Homography3x3 h;
@@ -1672,6 +1687,7 @@ int main(int argc, char** argv)
 		for (auto it = adjCache.begin(); it != adjCache.end();) { if ((std::max)(it->first.first, it->first.second) < t - kContractBackRefs - 1) it = adjCache.erase(it); else ++it; }
 		composer->Prune(t);
 		for (auto it = stepH.begin(); it != stepH.end();) { if (it->first < t - kContractBackRefs - 1) it = stepH.erase(it); else ++it; }
+		for (auto it = fwdH.begin(); it != fwdH.end();) { if (it->first < t - kContractBackRefs - 1) it = fwdH.erase(it); else ++it; }
 		if (cuts.CutAt(static_cast<uint64_t>(t))) composer->Invalidate(); // an epoch cause: no chain across a cut
 		const FrameData& cur = *ring[t];
 		const bool inWin = (t >= winStart && t < winEnd);
@@ -1741,13 +1757,16 @@ int main(int argc, char** argv)
 		}
 #ifdef TD_HAS_OPT
 		// P7 for this frame: the shared camera fitter on the adjacent pair (t-1 -> t) of the harness vectors
-		if (cameraWanted && !stepH.count(t) && ring.count(t - 1) && !cuts.CutAt(static_cast<uint64_t>(t)))
+		for (int s3 = (std::max)(camFitNext, t); cameraWanted && s3 <= (std::min)(lastNeeded, t + kContractAheadCeiling); ++s3)
 		{
-			for (const auto& pq : { std::make_pair(t - 1, t), std::make_pair(t, t - 1) })
+			camFitNext = s3 + 1;
+			if (!ring.count(s3) || !ring.count(s3 - 1) || cuts.CutAt(static_cast<uint64_t>(s3))) continue;
+			const int tF = s3; // the pair (tF-1 -> tF)
+			for (const auto& pq : { std::make_pair(tF - 1, tF), std::make_pair(tF, tF - 1) })
 				if (!adjCache.count(pq))
 					adjCache[pq] = std::make_shared<CellMotionField>(EstimateFbMotion(ring.at(pq.first)->clean, ring.at(pq.second)->clean, cellPx, 20));
-			const CellMotionField& fw = *adjCache.at({ t - 1, t });   // forward: frame t-1 -> t (on t-1's grid)
-			const CellMotionField& bw = *adjCache.at({ t, t - 1 });   // backward: frame t -> t-1
+			const CellMotionField& fw = *adjCache.at({ tF - 1, tF });   // forward: frame tF-1 -> tF (on tF-1's grid)
+			const CellMotionField& bw = *adjCache.at({ tF, tF - 1 });   // backward: frame tF -> tF-1
 			const size_t n = static_cast<size_t>(cw) * ch;
 			std::vector<float> fx(n), fy(n), ft(n), bx(n), by(n), bt(n);
 			for (size_t i = 0; i < n; ++i)
@@ -1760,11 +1779,14 @@ int main(int argc, char** argv)
 			pin.picture.left = 0; pin.picture.top = 0; pin.picture.right = W; pin.picture.bottom = H;
 			pin.fwdX = fx.data(); pin.fwdY = fy.data(); pin.fwdTrust = ft.data();
 			pin.bwdX = bx.data(); pin.bwdY = by.data(); pin.bwdTrust = bt.data();
-			pin.seq = static_cast<uint64_t>(t); pin.pairFrom = static_cast<uint64_t>(t - 1); pin.pairTo = static_cast<uint64_t>(t);
+			pin.seq = static_cast<uint64_t>(tF); pin.pairFrom = static_cast<uint64_t>(tF - 1); pin.pairTo = static_cast<uint64_t>(tF);
 			pin.pairSeconds = 1.0 / fps;
 			const CameraModel::CameraMotion cm = cameraFitter->Fit(pin);
-			stepH[t] = TdV2::StepHomographyFromCamera(cm, ActiveRect::Full(W, H));
-			camValid += stepH[t].valid ? 1u : 0u;
+			stepH[tF] = TdV2::StepHomographyFromCamera(cm, ActiveRect::Full(W, H));
+#ifdef TD_HAS_CAMFWD
+			fwdH[tF] = TdV2::ForwardStepHomographyFromCamera(cm, ActiveRect::Full(W, H)); // H_{tF-1 -> tF}
+#endif
+			camValid += stepH[tF].valid ? 1u : 0u;
 			++camFits;
 		}
 #endif
@@ -1908,6 +1930,11 @@ int main(int argc, char** argv)
 					in.hasDirectPeakToPeakMotion = true; in.directPeakToPeakMotion = *anchorMv;
 				}
 				if (nm != nullptr) { in.nextPeak.cleanPlane = &ring.at(nx)->clean; in.nextPeak.motion = nm; in.nextPeak.frameSpan = nx - t; }
+				if (a.intended && !a.noCamH && nm != nullptr)
+				{
+					const Homography3x3 hn = chainFwdH(t, nx);
+					if (hn.valid) { in.nextPeak.cameraHomography = hn; in.nextPeak.hasCameraHomography = true; }
+				}
 				FrameProcessResult r;
 				if (a.gpu)
 				{
@@ -2081,8 +2108,13 @@ int main(int argc, char** argv)
 			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ConfigDump(ap->cfg).c_str());
 		}
 		for (auto& x : xcheck) std::fprintf(rj, "xcheck=%s frames=%d max_abs=%.6g mean_abs=%.6g\n", x.first.c_str(), xcheckN[x.first], x.second.first, x.second.second / (std::max)(1, xcheckN[x.first]));
-		std::fprintf(rj, "camera=fits %zu valid %zu (shared CameraModel::Fitter on the harness pairs; P7 step + prev-side reference homographies; next side: vectors until the forward adapter)%s\n",
+		std::fprintf(rj, "camera=fits %zu valid %zu (shared CameraModel::Fitter on the harness pairs; P7 step + reference homographies: %s)%s\n",
 		             camFits, camValid,
+#ifdef TD_HAS_CAMFWD
+		             "prev and next side",
+#else
+		             "prev side only (next side: vectors; build without TD_HAS_CAMFWD)",
+#endif
 #ifdef TD_HAS_OPT
 		             ""
 #else
