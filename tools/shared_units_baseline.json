@@ -89,6 +89,24 @@
      "pattern": "kP10gGrainLevel",
      "kind": "false_positive",
      "reason": "CF-2 M1: comment/struct documenting kP10gGrainLevel consumer seam (not a private grain estimate; WAIVER-CF2-M1-U1)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/route_4k/Route4k.cpp",
+     "pattern": "grain_level|grainLevel|GrainLevelEnergyScale|hb_grain_block|no grain level",
+     "kind": "false_positive",
+     "reason": "SCALER-FIX H7: the 4K route's consumer read of the published kP10gGrainLevel texture through the ONE grain-term law HybridBlend::GrainTermGlsl (hb_grain_block) and AdaptiveDownscale::GrainLevelEnergyScale, as AdaptiveDownscale.cpp's entry (not a private grain estimate; WAIVER-SCALER-FIX-U1)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/route_4k/Route4k.h",
+     "pattern": "grainLevel",
+     "kind": "false_positive",
+     "reason": "SCALER-FIX H7: Route4k::Terms holder of the Acquired kP10gGrainLevel texture (not a private grain estimate; WAIVER-SCALER-FIX-U1)"
+    },
+    {
+     "file": "src/VP-V/segments/EntranceSegment.cpp",
+     "pattern": "t\\.grainLevel = static_cast<pl_tex>\\(r\\.gpu\\.resource\\);",
+     "kind": "false_positive",
+     "reason": "SCALER-FIX H7: the entrance hands the route the Acquire result of kP10gGrainLevel (a consumer seam; WAIVER-SCALER-FIX-U1)"
     }
    ]
   },
@@ -701,6 +719,12 @@
      "pattern": "^\\s*module\\.SetCutSource\\(AdaptiveDownscale::SceneCutSource\\(\\)\\);$",
      "kind": "false_positive",
      "reason": "WAIVER-X5DUP-FP-ANCHORS: call site binding the scene-product reader to the module; no judgement"
+    },
+    {
+     "file": "src/VP-V/segments/EntranceSegment.cpp",
+     "pattern": "AdaptiveDownscale::SceneCutSource\\(\\)\\(",
+     "kind": "false_positive",
+     "reason": "SCALER-FIX H7: the route's motion map takes its cut verdict from the shared scene-product reader AdaptiveDownscale::SceneCutSource (AdaptiveDownscaleCut.h); it judges nothing itself (WAIVER-SCALER-FIX-U7)"
     }
    ],
    "waiver": "WAIVER-JOB1-U7 EXPIRED at B6: the X2 copies are removed (L-B6), U7 measures 0 and the baseline is lowered 6 -> 0 (WAIVER-LB6-U7, gate C3)"
@@ -1046,6 +1070,18 @@
      "pattern": "\\bsmoothstep\\s*\\(",
      "kind": "false_positive",
      "reason": "GLSL built-in smoothstep() in shader text (:75/:129/:175/:394 at C6-1 U25 C7): the shading language's own law, not a private copy; core/Ramp.h keeps the GLSL built-in (no GLSL twin). Case-sensitive, lowercase only: a C++ Smoothstep/Clamp01/Ramp line without a GLSL smoothstep still counts (the 20 covered lines carry no C++ form, checked at C7). Follow-up 102b: the built-in is undefined when e0 >= e1"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/route_4k/Route4k.cpp",
+     "pattern": "\\bsmoothstep\\s*\\(",
+     "kind": "false_positive",
+     "reason": "GLSL built-in smoothstep() in the route's shader text (the edge ramp), as AdaptiveDownscale.cpp's entry: the shading language's own law, core/Ramp.h has no GLSL twin (WAIVER-SCALER-FIX-U25)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/shared/HybridBlend.h",
+     "pattern": "\\bsmoothstep\\s*\\(",
+     "kind": "false_positive",
+     "reason": "GLSL built-in smoothstep() inside HybridBlend::GrainTermGlsl (the one grain-term law text shared by both placements): the shading language's own law (WAIVER-SCALER-FIX-U25)"
     }
    ],
    "blocking": true,
