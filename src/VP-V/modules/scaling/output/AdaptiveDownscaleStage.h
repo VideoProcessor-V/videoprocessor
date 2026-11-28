@@ -241,5 +241,23 @@ namespace AdaptiveDownscaleStage
 		bool upscaleMotionExternalView = false;   // M4: P3 read via host.motion ExternalView (no GPU publication yet)
 		bool haveMotionSequence = false;   // the last upscale frame's sequence (drop / resync / repeat)
 		uint64_t motionSequenceSeen = 0;
+		// Audit 2026-11-28 B1: the sharp branch's override of Bill's `upscaler` on a hybrid frame (ApplyLight), built in Register.
+		pl_filter_config sharpConfig{};
+		bool sharpOverride = false;
+		std::string sharpName = "lanczos3", safeName = "hermite";
+		std::string branchNote;            // a branch token outside its list: replaced by the default (visible)
+		// Audit 2026-11-28 M2: the downscale form's own discontinuity verdict (the same rule as the upscale form).
+		std::string downscaleMotionCause;
+		bool haveDownscaleSequence = false;
+		uint64_t downscaleSequenceSeen = 0;
+		// Audit 2026-11-28 M1: P3r (kRefinedField) this frame: published, else why not (P3 confidence alone, visible).
+		bool refinedPublished = false;
+		std::string refinedCause;
+	public:
+		// The VP-V override of Bill's `upscaler` on the last registered frame (tests, Config status): null when Bill's key rules.
+		const pl_filter_config* SharpOverride() const;
+		const std::string& BranchNote() const;
+		const std::string& DownscaleMotionCause() const;
+		bool RefinedPublished() const;
 	};
 }

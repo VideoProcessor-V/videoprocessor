@@ -1,10 +1,14 @@
 # 4K route (entrance stage 2b) (`scaling.route_4k`)
 
-Unit: **scaling** | side: input | order: 100 | status: **built** | hook point: prepass
+Unit: **scaling** | side: input | order: 100 (after the coded-grid chroma slot, 95) | status: **built** | hook point: prepass
 
 ## Purpose / why
 
-Upscale planes to the derived processing geometry (`target = max(delivered, output)`, `dst = max(input, target)`) before render-time stages using the single `ScalerPass` unit (`scaling/shared/ScalerPass.h`) and the single `HybridBlend` law (`scaling/shared/HybridBlend.h`). Geometry ratios are derived from active delivered/output dimensions and `Scaling::GeometrySet` (`scaling/geometry/SourceGeometrySet.h`) — never hard-coded fixed x2 shaders or fixed resolution literals, and never downscaling an axis.
+The ENTRANCE placement of the hybrid upscaler (refs/123 N1.5): upscale the coded-grid planes (after the re-base, the coded-grid repairs and the coded-grid chroma slot) to the PROCESSING RASTER before the render-time stages, using the single `ScalerPass` unit (`scaling/shared/ScalerPass.h`) and the single `HybridBlend` law (`scaling/shared/HybridBlend.h`) with the same live terms as the end placement.
+
+- Target (audit 2026-11-28 H3; doc 91 F "rest at 4K", doc 115 A7): `upscale_route_target` = the processing raster (tier value, default `3840x2160`) fitted to the delivered raster (k = max(1, min(rasterW / deliveredW, rasterH / deliveredH)), target = delivered x k, dst = max(input, target) per axis): re-based HD in a 4K signal goes back to 4K, always_4k takes native 1080p / 720p / SD to 4K whatever the display, the output downscale follows. `display_fit` is the cheaper selectable variant (target = max(delivered, display-fit output)). Never a fixed x2 or a resolution in code; never downscales an axis.
+- Blend (H7): w = HybridBlend::Weight(w_base, e, g, m, b) per pixel: e from kEdgeMap's default variant (Sobel of the source luma, 10-bit codes, scaled to the coded grid), g from kP10gGrainLevel, m from the shared P3 field (+ P3r) through the one motion law (`AdaptiveDownscale::DispatchMotionMap`, the owner's strength continuum `adaptive_motion`), b the bitrate term; PQ / HLG planes convert the codes to the thresholds' domain (H1). Products are Acquired once per source frame (`EntranceSegment.cpp` GatherRoute4kTerms) with the end placement's validity verdict. No edge map: the sharp branch alone; no grain level: grain_floor; no / invalid vectors with motion on: motion_floor - each visible (`TermNote()`, the "4K route" Fallbacks entry).
+- Chroma (H2): Catmull-Rom (the N6 standard) on the subsampled grid, never the sharp branch. One axis (M6): the faithful 1-D sharp kernel with its anti-ringing. Bars (L2): the crop clamp feeds the samplers only; the output's bar area is the input's bars.
 
 When `upscale_route` is `off` (default), the slot runs zero GPU passes and zero allocations, leaving the picture byte-identical straight to output scaling.
 
@@ -20,9 +24,10 @@ When `upscale_route` is `off` (default), the slot runs zero GPU passes and zero 
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `upscale_route` | profile ([vprenderer.Default] and matching profiles) | enum | off, rebased_only, always_4k | off | VP-V > Scaling > Main > Grain-aware upscale | Original pathway sets `off` (ADR-0019) | Controls pre-render 4K route upscaling: `off` bypasses with zero GPU passes (byte-identical); `rebased_only` upscales only frames that were rebased; `always_4k` upscales whenever derived processing target exceeds input. On GPU failure engages `4K route: off (<reason>)` | same on all (not tiered; conservative off default) |
+| `upscale_route` | profile ([vprenderer.Default] and matching profiles) | enum | off, rebased_only, always_4k | off | VP-V > Scaling > Main > Grain-aware upscale | Original pathway sets `off` (ADR-0019) | Controls pre-render 4K route upscaling: `off` bypasses with zero GPU passes (byte-identical); `rebased_only` takes re-based frames back to the processing raster; `always_4k` takes every smaller source to the processing raster. On GPU failure engages `4K route: off (<reason>)`; term fallbacks engage `4K route: <term note>` | same on all (not tiered; off until measured: owner decision, refs/123 N6 says rebased_only) |
+| `upscale_route_target` | profile ([vprenderer.Default] and matching profiles) | enum | 3840x2160, display_fit | 3840x2160 | VP-V > Developer > Grain-aware scaler thresholds (measured, leave alone) | Original pathway sets `3840x2160` (unused there: the route is off) | The 4K route's processing raster (audit 2026-11-28 H3), or `display_fit` (the cheaper variant: the chain runs at the display size) | same on all (not tiered) |
 
-- Existing keys: `upscale_route`
+- Existing keys: `upscale_route`, `upscale_route_target` (and the end placement's `upscale_sharp`, `upscale_safe`, `upscale_sharp_antiring`, `adaptive_upscale_w_base`, `adaptive_edge_*`, `adaptive_grain_*`, `adaptive_motion*`: one set for both placements)
 - Planned keys: (none)
 - Tiers: off by default across tiers (`rebased_only` / `always_4k` opt-in)
 
@@ -42,7 +47,7 @@ Build the solution via the shared build-slot runner (see AGENTS.md); tests singl
 
 - Bypass: byte-identical with `upscale_route = off` / slot off / Original pathway; zero GPU passes and zero allocations.
 - Geometry: derived ratios via `SourceGeometrySet` + delivered/output dimensions; never downscales an axis; no double upscale downstream (`WillDownstreamUpscale == false`).
-- Blend & precision: luma sharp/safe blend uses `HybridBlend::WeightGlsl()` (`HybridBlendLumaReference`), preserves BTB `< 0.0` and WTW `> 1.0`, one-axis runs safe branch alone, chroma preserves subsampling and siting shifts.
+- Blend & precision: luma sharp/safe blend uses `HybridBlend::WeightGlsl()` (`HybridBlendLumaReference`) with the live terms (`LiveEdgeGrainBitrateTermsDriveTheRouteBlend`), preserves BTB `< 0.0` and WTW `> 1.0`, one-axis runs the faithful 1-D sharp kernel, chroma (Catmull-Rom) preserves subsampling and siting shifts (exact at any ratio: `ChromaSitingErrorBoundedAtOddRatio`), the target is the processing raster (`RouteTargetsTheProcessingRasterNotTheDisplay`), chroma runs before the route (`ChromaRunsBeforeTheRoute`).
 
 ## Where the code lives (live file list)
 

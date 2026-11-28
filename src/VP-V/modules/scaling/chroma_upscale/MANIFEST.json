@@ -2,7 +2,7 @@
   "schema": "vp-module-manifest/1",
   "slot": "scaling.chroma_upscale",
   "unit": "scaling",
-  "order": 120,
+  "order": 95,
   "status": "placeholder",
   "code_location": "migrated",
   "live_files": [
@@ -30,7 +30,7 @@
       "chroma_upscaler"
     ],
     "upstream_modules": [
-      "scaling.refine"
+      "repair.texture_restore"
     ]
   },
   "fallback_when_missing": "Off = libplacebo's chroma upscaler (today's behaviour).",

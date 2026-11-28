@@ -852,6 +852,41 @@
       "fallback_when_missing": "Failure renders without it (already counted in the status)."
     },
     {
+      "slot": "scaling.chroma_upscale",
+      "order": 95,
+      "status": "placeholder",
+      "code_location": "migrated",
+      "live_files": [
+        "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h",
+        "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.cpp",
+        "src/VP-V/modules/scaling/chroma_upscale/ChromaCfl.h",
+        "src/VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h",
+        "src/VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.cpp",
+        "src/VP-V/modules/scaling/chroma_upscale/README.md",
+        "src/VP-V/modules/scaling/chroma_upscale/tests/ChromaCflTests.cpp",
+        "src/VP-V/modules/scaling/chroma_upscale/tests/README.md"
+      ],
+      "components": {
+        "files": {
+          "required": [],
+          "optional": []
+        },
+        "hardware": {
+          "required": [],
+          "optional": []
+        },
+        "tools": [],
+        "config_keys": [
+          "chroma_upscale_vp",
+          "chroma_upscaler"
+        ],
+        "upstream_modules": [
+          "repair.texture_restore"
+        ]
+      },
+      "fallback_when_missing": "Off = libplacebo's chroma upscaler (today's behaviour)."
+    },
+    {
       "slot": "scaling.route_4k",
       "order": 100,
       "status": "built",
@@ -875,7 +910,8 @@
         ],
         "upstream_modules": [
           "scaling.rebase",
-          "repair.texture_restore"
+          "repair.texture_restore",
+          "scaling.chroma_upscale"
         ]
       },
       "fallback_when_missing": "Off or failed -> libplacebo scales straight to output (FallbackCatalog::Engaged(\"4K route\", ...))."
@@ -907,41 +943,6 @@
         ]
       },
       "fallback_when_missing": "Bypass per combination group; off in low latency unless a cheap variant exists."
-    },
-    {
-      "slot": "scaling.chroma_upscale",
-      "order": 120,
-      "status": "placeholder",
-      "code_location": "migrated",
-      "live_files": [
-        "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h",
-        "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.cpp",
-        "src/VP-V/modules/scaling/chroma_upscale/ChromaCfl.h",
-        "src/VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h",
-        "src/VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.cpp",
-        "src/VP-V/modules/scaling/chroma_upscale/README.md",
-        "src/VP-V/modules/scaling/chroma_upscale/tests/ChromaCflTests.cpp",
-        "src/VP-V/modules/scaling/chroma_upscale/tests/README.md"
-      ],
-      "components": {
-        "files": {
-          "required": [],
-          "optional": []
-        },
-        "hardware": {
-          "required": [],
-          "optional": []
-        },
-        "tools": [],
-        "config_keys": [
-          "chroma_upscale_vp",
-          "chroma_upscaler"
-        ],
-        "upstream_modules": [
-          "scaling.refine"
-        ]
-      },
-      "fallback_when_missing": "Off = libplacebo's chroma upscaler (today's behaviour)."
     },
     {
       "slot": "scaling.shared",
@@ -1930,6 +1931,7 @@
         "src/VP-V/modules/control/config/config_pages/VpvOrganisation.h",
         "src/VP-V/modules/control/config/config_pages/VpvProfileUseRows.h",
         "src/VP-V/modules/control/config/config_pages/VpvQueueBillGrey.h",
+        "src/VP-V/modules/control/config/config_pages/VpvUpscalerBillGrey.h",
         "src/VP-V/modules/control/config/config_pages/VpvQueueRows.h",
         "src/VP-V/modules/control/config/config_pages/VpvRenderingDefaults.h",
         "src/VP-V/modules/control/config/config_pages/VpvRenderingProfileSections.cpp",

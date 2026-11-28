@@ -428,8 +428,9 @@ namespace VpvRenderer
 		std::string upscaleLight = "linear";     // linear | gamma
 		// Q2-B3 (scaling.route_4k / scaling.output): 4K route mode and hybrid upscaler branch kernels.
 		std::string upscaleRoute = "off";        // off | rebased_only | always_4k
-		std::string upscaleSharp = "lanczos3";   // lanczos3 | ewa_lanczossharp | catmull_rom | lanczos2 | lanczos4 | bicubic
-		std::string upscaleSafe = "hermite";     // hermite | lanczos3 | catmull_rom | ewa_lanczossharp | bicubic | bilinear
+		std::string upscaleSharp = "lanczos3";   // lanczos3 | lanczos2 | lanczos4 | ewa_lanczossharp (refs/123 B3; audit 2026-11-28 M4)
+		std::string upscaleSafe = "hermite";     // hermite | catmull_rom | mitchell (soft, non-ringing: N1.2)
+		std::string upscaleRouteTarget = "3840x2160";   // the 4K route's processing raster "WxH" | display_fit (audit H3)
 		double upscaleSharpAntiring = 0.5;       // 0.0..1.0
 		AdaptiveDownscale::Settings adaptive;
 		bool debandGrain = false;   // deband_grain: libplacebo's deband adds grain (off: VP's dither does that job)

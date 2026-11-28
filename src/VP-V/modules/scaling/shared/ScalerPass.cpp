@@ -12,9 +12,49 @@
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <string>
+
+namespace ScalerKernels
+{
+	bool ParseToken(const std::string& token, Spec& out)
+	{
+		size_t a = 0, b = token.size();
+		while (a < b && std::isspace(static_cast<unsigned char>(token[a]))) ++a;
+		while (b > a && std::isspace(static_cast<unsigned char>(token[b - 1]))) --b;
+		std::string v;
+		for (size_t i = a; i < b; ++i) v.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(token[i]))));
+		const char* name = v == "catmull_rom" ? "bicubic C0.5 (Catmull-Rom)" : v.c_str();
+		if (v != "lanczos2" && v != "lanczos3" && v != "lanczos4" && v != "ewa_lanczossharp" && v != "hermite" &&
+			v != "bilinear" && v != "mitchell" && v != "catmull_rom")
+			return false;
+		const int idx = Find(name);
+		if (idx < 0)
+			return false;
+		out = Table()[static_cast<size_t>(idx)].spec;
+		if (v == "catmull_rom")
+			out.kind = Kind::CatmullRom;
+		return true;
+	}
+
+	bool IsAliasSafeKind(const Spec& s)
+	{
+		return s.kind == Kind::CatmullRom || s.kind == Kind::Hermite ||
+			(s.kind == Kind::Bicubic && std::fabs(s.B - 1.0 / 3.0) < 1e-9 && std::fabs(s.C - 1.0 / 3.0) < 1e-9);
+	}
+
+	Spec DefaultAliasSafe()
+	{
+		Spec s;
+		s.kind = Kind::Hermite;
+		s.radius = 2;
+		s.B = 0.0;
+		s.C = 0.0;
+		return s;
+	}
+}
 
 namespace ScalerPass
 {

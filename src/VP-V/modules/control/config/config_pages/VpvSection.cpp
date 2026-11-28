@@ -3,6 +3,7 @@
 
 #include "VpvSection.h"
 #include "VpvConfigProviders.h"
+#include "VpvUpscalerBillGrey.h"
 
 #include "VpvOrganisation.h"
 #define VPV_RENDERING_DEFAULTS_PURE
@@ -1237,7 +1238,13 @@ namespace Vpv
 					const std::string sv(v);
 					shown = sv == "off" ? QStringLiteral("Off")
 						: sv == "rebased_only" ? QStringLiteral("Rebased frames only")
-						: sv == "always_4k" ? QStringLiteral("Always (when target exceeds input)") : Q(v);
+						: sv == "always_4k" ? QStringLiteral("Always via the 4K processing raster") : Q(v);
+				}
+				else if (std::string(toggle.key) == "upscale_route_target")
+				{
+					const std::string sv(v);
+					shown = sv == "display_fit" ? QStringLiteral("Display fit (cheaper; rest of the chain at display size)")
+						: QStringLiteral("Processing raster ") + Q(v);
 				}
 				else if (std::string(toggle.key) == "upscale_sharp" || std::string(toggle.key) == "upscale_safe")
 				{
@@ -1247,6 +1254,7 @@ namespace Vpv
 						: sv == "catmull_rom" ? QStringLiteral("Catmull-Rom")
 						: sv == "lanczos2" ? QStringLiteral("Lanczos 2")
 						: sv == "lanczos4" ? QStringLiteral("Lanczos 4")
+						: sv == "mitchell" ? QStringLiteral("Mitchell")
 						: sv == "bicubic" ? QStringLiteral("Bicubic")
 						: sv == "hermite" ? QStringLiteral("Hermite")
 						: sv == "bilinear" ? QStringLiteral("Bilinear") : Q(v);
@@ -5125,6 +5133,18 @@ namespace Vpv
 		ConfigPageHost::ConfigFormApi& api)
 	{
 		if (!widget || sectionPrefix != QStringLiteral("vprenderer")) return;
+		// Audit 2026-11-28 B1 (refs/123 R5): Bill's `upscaler` greyed with a pointer while the VP-V hybrid upscale overrides it.
+		if (key == QStringLiteral("upscaler"))
+		{
+			const bool original = ConfigOriginalPathwayOn([&api](const QString& s, const QString& k) { return api.value(s, k); });
+			const QString section = widget->property("profileSection").toString();
+			QString adaptive = section.isEmpty() ? QString() : api.value(section, QStringLiteral("adaptive_upscale"));
+			if (adaptive.trimmed().isEmpty())
+				adaptive = api.value(QStringLiteral("vprenderer"), QStringLiteral("adaptive_upscale"));
+			QueueGreyDetail::Grey(widget, "vpvUpscalerGrey", UpscalerGreyDetail::PointerText(),
+				UpscalerGreyDetail::ShouldGrey(original, adaptive));
+			return;
+		}
 		if (widget->objectName().startsWith(QStringLiteral("vpv."))) return;
 		for (QWidget* p = widget; p; p = p->parentWidget())
 			if (p->property("vpvKeyHome").toBool()) return;

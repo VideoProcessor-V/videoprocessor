@@ -770,7 +770,8 @@
       },
       "upstream": [
         "scaling.rebase",
-        "repair.texture_restore"
+        "repair.texture_restore",
+        "scaling.chroma_upscale"
       ],
       "fingerprint": "ScalerPass kernel spec + HybridBlend law (single source of truth)",
       "tests": {
@@ -870,13 +871,13 @@
       "name": "Chroma upscale (placeholder)",
       "unit": "scaling",
       "side": "input",
-      "order": 120,
+      "order": 95,
       "status": "placeholder",
       "hook_point": "prepass",
       "purpose": "Reserve a VP-owned chroma upscale right after the input stages, in case libplacebo's chroma upscaling (chroma_upscaler auto / CfL) proves a compromise. When active, libplacebo must receive 4:4:4 and not re-upsample.",
       "contract": {
-        "input": "luma + subsampled chroma (4:2:2 / 4:2:0) at the processing size",
-        "output": "2 planes: luma + full-resolution CbCr (4:4:4 in a 2-plane layout; barrier R4), at the processing size",
+        "input": "luma + subsampled chroma (4:2:2 / 4:2:0) on the CODED grid (after the re-base and the coded-grid repairs, before the 4K route; audit 2026-11-28 H2, doc 115 A13)",
+        "output": "2 planes: luma + full-resolution CbCr (4:4:4 in a 2-plane layout; barrier R4), on the coded grid",
         "geometry": "chroma siting respected; active area",
         "delay_share": "0 frames",
         "lookahead": "none"
@@ -892,7 +893,7 @@
         "behaviour": "Off = libplacebo's chroma upscaler (today's behaviour)."
       },
       "upstream": [
-        "scaling.refine"
+        "repair.texture_restore"
       ],
       "fingerprint": null,
       "tests": {

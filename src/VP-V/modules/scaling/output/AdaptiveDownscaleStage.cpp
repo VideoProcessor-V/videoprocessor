@@ -36,7 +36,8 @@ namespace AdaptiveDownscaleStage
 		// blend warps through nls_coordinate while residual hold stays off; optionally wires P8 camera labels from
 		// MotionSource or the live skeleton memo when host.acquire is not overridden).
 		void SetResidualMotion(AdaptiveDownscale::Module& module, const Frame& frame, const Host& host, const MotionSource& m,
-			const std::shared_ptr<const void>& pin, const NlsMaskMapping::Mapping& nlsMap, bool nlsUnknown)
+			const std::shared_ptr<const void>& pin, const NlsMaskMapping::Mapping& nlsMap, bool nlsUnknown,
+			pl_tex refined = nullptr, const std::shared_ptr<const void>& refinedPin = std::shared_ptr<const void>(), int refinedBlockPx = 8)
 		{
 			module.ClearMotion();
 			if (!nlsUnknown && m.live && m.field && m.frameTrust)
@@ -64,6 +65,9 @@ namespace AdaptiveDownscaleStage
 				motion.scaleToSourcePx = (m.fieldScaleToSourcePx > 0.0f && std::isfinite(m.fieldScaleToSourcePx)) ? m.fieldScaleToSourcePx : 1.0f;
 				motion.sourceCrop = frame.sourceCrop;
 				motion.nls = frame.nlsSubmitted ? nlsMap : NlsMaskMapping::Mapping{};
+				motion.refined = refined;
+				motion.refinedPin = refinedPin;
+				motion.refinedBlockPx = refinedBlockPx > 0 ? refinedBlockPx : 8;
 				module.SetMotion(motion);
 			}
 		}
@@ -123,6 +127,65 @@ namespace AdaptiveDownscaleStage
 			}
 			out.pin = r.pin;
 			return out;
+		}
+
+		// Audit 2026-11-28 M1 (refs/123 N1.3, brief s1): P3r (kRefinedField) confidence, Acquired once per frame for both forms.
+		// The producer is a placeholder that publishes "absent" today: the motion term then uses P3's own confidence, visibly.
+		struct RefinedRead
+		{
+			pl_tex tex = nullptr;
+			std::shared_ptr<const void> pin;
+			std::string cause;   // empty when published
+		};
+
+		RefinedRead ReadRefined(const Frame& frame, const Host& host)
+		{
+			RefinedRead out;
+			VpSkeleton::AcquireResult r;
+			if (host.acquire)
+				r = host.acquire(VpSkeleton::kRefinedField, frame.sourceSequence, VpSkeleton::VariantKey());
+			else
+			{
+				const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
+				if (!fm.Valid())
+				{
+					out.cause = "no skeleton memo for this renderer";
+					return out;
+				}
+				r = fm.memo->Acquire(VpSkeleton::kRefinedField, fm.seq, VpSkeleton::AcquireForm::Gpu);
+			}
+			if (!r.Ok() || !r.gpu.Valid() || r.gpu.resource == nullptr)
+			{
+				out.cause = std::string("kRefinedField ") + (r.Ok() ? "has no GPU texture" : VpSkeleton::Token(r.cause));
+				return out;
+			}
+			out.tex = static_cast<pl_tex>(r.gpu.resource);
+			out.pin = r.pin;
+			return out;
+		}
+
+		// Audit 2026-11-28 B1 / M4: the branch tokens through the one parser (ScalerKernels::ParseToken); a token outside its
+		// role's list (a sharp kernel as alias-safe, or the reverse) is replaced by the role's default, visibly (note).
+		void ParseBranches(const Frame& frame, ScalerKernels::Spec& sharp, ScalerKernels::Spec& safe, std::string& sharpName,
+			std::string& safeName, std::string& note)
+		{
+			note.clear();
+			const AdaptiveDownscale::Settings& a = *frame.adaptive;
+			sharpName = a.upscaleSharp;
+			safeName = a.upscaleSafe;
+			if (!ScalerKernels::ParseToken(a.upscaleSharp, sharp) || ScalerKernels::IsAliasSafeKind(sharp))
+			{
+				(void)ScalerKernels::ParseToken("lanczos3", sharp);
+				note = "upscale_sharp '" + a.upscaleSharp + "' is not a sharp kernel: lanczos3 used";
+				sharpName = "lanczos3";
+			}
+			if (!ScalerKernels::ParseToken(a.upscaleSafe, safe) || !ScalerKernels::IsAliasSafeKind(safe))
+			{
+				safe = AdaptiveDownscale::DefaultAliasSafeFilter();
+				note += std::string(note.empty() ? "" : "; ") + "upscale_safe '" + a.upscaleSafe +
+					"' is not an alias-safe kernel: hermite used";
+				safeName = "hermite";
+			}
 		}
 
 		// CF-2 switch-over: the grain term's single seam. kP10gGrainLevel (id 35, "grain.level", the repair.grain_split owner
@@ -302,12 +365,32 @@ namespace AdaptiveDownscaleStage
 		// the skeleton's SceneOf, also with frame_analysis_store off; never re-classified here); the module asks it once per new source frame.
 		if (!module.HasCutSource())
 			module.SetCutSource(AdaptiveDownscale::SceneCutSource());
+		// Audit 2026-11-28 B1: the branches (every frame, so the Config status and the override follow the keys).
+		ScalerKernels::Spec sharpSpec, safeSpec;
+		ParseBranches(frame, sharpSpec, safeSpec, sharpName, safeName, branchNote);
+		sharpConfig = ScalerPass::FilterConfig(sharpSpec);
+		{
+			const double ar = std::isfinite(frame.adaptive->upscaleSharpAntiring) ? frame.adaptive->upscaleSharpAntiring : 0.5;
+			sharpConfig.antiring = static_cast<float>((std::max)(0.0, (std::min)(1.0, ar)));
+		}
+		sharpOverride = upscaleBlend;
+		refinedPublished = false;
+		refinedCause.clear();
+		if (!upscaleBlend)
+		{
+			downscaleMotionCause.clear();
+			if (!downscaleOn)
+				haveDownscaleSequence = false;
+		}
 		if (upscaleBlend)
 		{
 			module.SetFrame(adaptiveNow, frame.sourceSequence, FramePeriod(frame, host));
 			AdaptiveDownscale::Upscale up;
 			up.on = true;
-			up.wBase = static_cast<float>(frame.upscaleWBase * state.bitrateWeightScale);
+			// The bitrate term is its own factor of HybridBlend::Weight (b), no longer folded into w_base (same product).
+			up.wBase = static_cast<float>(frame.upscaleWBase);
+			up.bitrate = static_cast<float>(state.bitrateWeightScale);
+			up.safeFilter = safeSpec;
 			up.superresAlpha = (frame.upscaleSuperresScale || oneAxis) && superresFound;
 			up.nativeHeight = sourceCropH;
 			up.nativeWidth = sourceCropW;
@@ -348,7 +431,14 @@ namespace AdaptiveDownscaleStage
 			module.ClearGrainField();
 			// S4-H2: upscale uses kP10gGrainLevel via ReadGrain(), never the downscale scalar P10/P11 grainSource.
 			module.ClearGrainSource();
-			SetResidualMotion(module, frame, host, um.motion, um.pin, nlsMap, nlsUnknown);
+			RefinedRead rr;
+			if (motionLive && up.vectorsInvalid == false && motionAdaptiveOn)
+			{
+				rr = ReadRefined(frame, host);
+				refinedPublished = rr.tex != nullptr;
+				refinedCause = rr.cause;
+			}
+			SetResidualMotion(module, frame, host, um.motion, um.pin, nlsMap, nlsUnknown, rr.tex, rr.pin);
 			state.grainMapWanted = (AdaptiveDownscale::MotionSanitizeUnit(adaptive.motionStrength) > 0.0f) && module.Active() && frame.vectorsRun;
 			hooks.insert(hooks.begin(), module.Measure());
 			// The blend before SSimSuperRes (both POST_KERNEL): SuperRes refines the blended picture
@@ -388,8 +478,39 @@ namespace AdaptiveDownscaleStage
 				vectorUser = frame.vectorsRun;   // batch B Q1: the hybrid downscaler reads the motion (residual hold, grain map, motion-adapted blend)
 				module.ClearGrainField();
 				grainTerm = ReadGrain(frame, host, module, nlsMap);
+				// The matcher's grain error for the 8-3 grain map still comes from the host's estimate (a grain product, not the
+				// motion read); the MOTION is the shared P3 through Acquire with the same validity verdict as the upscale form
+				// (audit 2026-11-28 M2, refs/123 B1 step 1, MEM vp-vector-validity): no host-path vector read for the blend.
 				const MotionSource m = host.motion ? host.motion() : MotionSource();
-				SetResidualMotion(module, frame, host, m, std::shared_ptr<const void>(), nlsMap, nlsUnknown);
+				UpscaleMotionRead dm;
+				if (frame.vectorsRun && !nlsUnknown)
+					dm = ReadUpscaleMotion(frame, host);
+				const bool downscaleLive = dm.motion.live && dm.motion.field && dm.motion.frameTrust;
+				if (!(haveDownscaleSequence && frame.sourceSequence == downscaleSequenceSeen))
+				{
+					const char* why = MotionDiscontinuity(frame.vectorsRun, nlsUnknown, downscaleLive,
+						haveDownscaleSequence, downscaleSequenceSeen, frame.sourceSequence);
+					if (why != nullptr)
+						downscaleMotionCause = (!downscaleLive && !dm.cause.empty() && std::string(why) == "no live estimate")
+							? dm.cause : std::string(why);
+					else
+						downscaleMotionCause.clear();
+					haveDownscaleSequence = true;
+					downscaleSequenceSeen = frame.sourceSequence;
+				}
+				RefinedRead rr;
+				if (downscaleMotionCause.empty())
+				{
+					if (motionAdaptiveOn)
+					{
+						rr = ReadRefined(frame, host);
+						refinedPublished = rr.tex != nullptr;
+						refinedCause = rr.cause;
+					}
+					SetResidualMotion(module, frame, host, dm.motion, dm.pin, nlsMap, nlsUnknown, rr.tex, rr.pin);
+				}
+				else
+					module.ClearMotion();   // the downscale rule: no valid vectors = the plain blend (factor 1), visible below
 				if (adaptive.grainMap && m.live && m.grainError)
 				{
 					AdaptiveDownscale::GrainField field;
@@ -456,6 +577,11 @@ namespace AdaptiveDownscaleStage
 		}
 	}
 
+	const pl_filter_config* Stage::SharpOverride() const { return sharpOverride ? &sharpConfig : nullptr; }
+	const std::string& Stage::BranchNote() const { return branchNote; }
+	const std::string& Stage::DownscaleMotionCause() const { return downscaleMotionCause; }
+	bool Stage::RefinedPublished() const { return refinedPublished; }
+
 	std::vector<std::string> Stage::StatusLines() const
 	{
 		std::vector<std::string> lines;
@@ -471,13 +597,18 @@ namespace AdaptiveDownscaleStage
 					(droppedPrescalers > 0 ? "Adaptive upscale: faithful only (one-axis upscale; CNN doubler skipped)" :
 						"Adaptive upscale: faithful only (one-axis upscale)") :
 					module.LastUpscaleRatio() == 2 ?
-					"Adaptive upscale: hybrid (sharp = CNN prescaler + main scaler: the CNN evaluation arm; alias-safe = ScalerPass)" :
-					"Adaptive upscale: hybrid (sharp = main scaler, alias-safe = ScalerPass)");
-			// CF-2 switch-over: kP10gGrainLevel not read or refused on linear/HDR domain: the grain floor (alias-safe lean), with cause.
+					"Adaptive upscale: hybrid (sharp = CNN prescaler + main scaler " + sharpName +
+						": the CNN evaluation arm; alias-safe = ScalerPass " + safeName + ")" :
+					"Adaptive upscale: hybrid " + sharpName + " / " + safeName +
+						" (sharp = main scaler, overriding Bill's upscaler; alias-safe = ScalerPass)");
+			if (!branchNote.empty())
+				lines.push_back("Adaptive upscale: " + branchNote);
+			// CF-2 switch-over: kP10gGrainLevel not read: the grain floor (alias-safe lean), with cause. A linear / HDR measure
+			// domain is converted (audit H1), shown as such.
 			if (!oneAxisThisFrame && !grainTerm.published)
 				lines.push_back("Adaptive upscale grain: no grain level (alias-safe weight; " + grainTerm.cause + ")");
-			else if (!oneAxisThisFrame && module.PublishedGrainDomainRefused())
-				lines.push_back("Adaptive upscale grain: kP10gGrainLevel refused (alias-safe weight; measure domain is linear / HDR)");
+			else if (!oneAxisThisFrame && module.PublishedGrainDomainConverted())
+				lines.push_back("Adaptive upscale grain: from kP10gGrainLevel (converted from source codes to the linear / HDR picture)");
 			// M4 (CF-2): P3 motion read via host.motion ExternalView (no GPU Acquire publication yet) — visible, never silent.
 			if (!oneAxisThisFrame && upscaleMotionExternalView)
 				lines.push_back("Adaptive upscale motion: P3 read through the ExternalView (P3 has no GPU publication)");
@@ -488,6 +619,12 @@ namespace AdaptiveDownscaleStage
 			else if (motionAdaptiveOn && !oneAxisThisFrame && module.MotionFloorUsed())
 				lines.push_back("Adaptive upscale motion: no vectors (alias-safe weight) (" + module.MotionFloorCauseText() + ")");
 		}
+		// Audit 2026-11-28 M1: P3r not published: the motion term uses P3's own confidence (visible).
+		if (motionAdaptiveOn && !refinedPublished && !refinedCause.empty())
+			lines.push_back("Motion-adapted blend: P3 confidence only (refined field not published: " + refinedCause + ")");
+		// Audit 2026-11-28 M2: the downscale form's own validity verdict.
+		if (motionAdaptiveOn && !upscaleThisFrame && !downscaleMotionCause.empty())
+			lines.push_back("Adaptive downscale motion: no vectors (plain blend) (" + downscaleMotionCause + ")");
 		if (motionAdaptiveOn)
 		{
 			const int pct = static_cast<int>(std::lround(AdaptiveDownscale::MotionSanitizeUnit(motionStrengthActive) * 100.0f));
@@ -521,8 +658,8 @@ namespace AdaptiveDownscaleStage
 		{
 			if (!grainTerm.published)
 				lines.push_back("Adaptive downscale grain: no grain level (alias-safe weight; " + grainTerm.cause + ")");
-			else if (module.PublishedGrainDomainRefused())
-				lines.push_back("Adaptive downscale grain: kP10gGrainLevel refused (alias-safe weight; measure domain is linear / HDR)");
+			else if (module.Active() && module.PublishedGrainDomainConverted())
+				lines.push_back("Adaptive downscale grain: from kP10gGrainLevel (converted from source codes to the linear / HDR picture)");
 			else if (module.Active())
 				lines.push_back("Adaptive downscale grain: from kP10gGrainLevel");
 		}
@@ -552,6 +689,16 @@ namespace AdaptiveDownscaleStage
 		// and quality!=fast (Original pathway or slot-off leaves upstream hermite untouched).
 		if (light.slotRuns && light.vpvDefaultDownscaler)
 			params.downscaler = &pl_filter_lanczos;
+		// Audit 2026-11-28 B1 (refs/123 N1.2, N9 R5): on a hybrid frame the SHARP branch is libplacebo's main scaler through the
+		// VP-V override of Bill's `upscaler`: upscale_sharp's separable kernel with upscale_sharp_antiring (the filter's own
+		// antiring and the frame's antiringing_strength, which libplacebo applies to the main scaler). Bill's key is greyed with
+		// a pointer on his page while the hybrid is on (VpvUpscalerBillGrey.h); the Original pathway never registers the hybrid,
+		// so Bill's value rules there.
+		if (upscaleThisFrame && light.slotRuns && sharpOverride)
+		{
+			params.upscaler = &sharpConfig;
+			params.antiringing_strength = sharpConfig.antiring;
+		}
 		// 8b: both branches in one light domain: linear (no sigmoid) or gamma.
 		if (upscaleThisFrame && light.slotRuns)
 		{
@@ -586,12 +733,12 @@ namespace AdaptiveDownscaleStage
 			in.moduleFloorCause = module.MotionFloorCauseText();
 			in.cutAvailable = module.CutAvailable();
 			in.cutCause = in.cutAvailable ? std::string() : module.CutCause();
-			in.grainCause = oneAxisThisFrame ? std::string() :
-				(!grainTerm.published ? grainTerm.cause :
-				(module.PublishedGrainDomainRefused() ? std::string("measure domain is linear / HDR") : std::string()));
+			in.grainCause = oneAxisThisFrame ? std::string() : (!grainTerm.published ? grainTerm.cause : std::string());
 			in.edgeMapStatus = module.EdgeMapStatus();
 			in.motionExternalView = upscaleMotionExternalView;
 			const FallbackCatalog::Decision up = UpscaleScalingFallback(in);
+			if (!up.engaged && requested && !branchNote.empty())
+				return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + branchNote);
 			if (!up.engaged && requested && module.HalfFloatPictureFallback())
 				return FallbackCatalog::Engaged("output scaling", "adaptive scaler: 16-bit float picture (32-bit float not available)");
 			return up;
@@ -607,8 +754,7 @@ namespace AdaptiveDownscaleStage
 		// G9: report missing / linear-HDR-refused kP10gGrainLevel visibly on downscale (matching UpscaleScalingFallback).
 		if (!base.engaged && requested && !ssimMissing)
 		{
-			const std::string downscaleGrainCause = !grainTerm.published ? grainTerm.cause :
-				(module.PublishedGrainDomainRefused() ? std::string("measure domain is linear / HDR") : std::string());
+			const std::string downscaleGrainCause = !grainTerm.published ? grainTerm.cause : std::string();
 			if (!downscaleGrainCause.empty())
 				return FallbackCatalog::Engaged("output scaling",
 					"adaptive downscale: no grain level, alias-safe grain weight (" + downscaleGrainCause + ")");

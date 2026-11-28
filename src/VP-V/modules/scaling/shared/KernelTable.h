@@ -5,11 +5,17 @@
 // Header-only, no libplacebo, C++14. The 1-D weight expressions are the SAME expressions as
 // KernelInverse::Candidates() (scaling/rebase/KernelInverse.cpp), so a table entry's phase taps equal that
 // candidate's taps bit for bit (ScalerKernelTableMatchesKernelInverseTaps). B5a: KernelInverse now DRAWS its
-// candidates from this table (one expression, one place), and the chroma CfL model's Catmull-Rom tap weights
-// (ChromaCfl.h) are CatmullRomTapWeights below.
+// candidates from this table (one expression, one place). The chroma CfL model's Catmull-Rom tap weights are NOT drawn from
+// here: ChromaCfl.h delegates to the motion unit's one Catmull-Rom law (VpComposed::CubicWeights, WarpSampler.h); this
+// table's Cubic(0, 0.5) gives the same weights (ScalerCatmullRomTableMatchesChromaCfl) - one law, one owner per form
+// (audit 2026-11-28 L1: the dead CatmullRomTapWeights copy was removed).
+// Hybrid branch tokens (refs/123 N1.2 / B3; audit M4): ParseToken() maps the Config tokens of upscale_sharp
+// {lanczos2, lanczos3, lanczos4, ewa_lanczossharp} and upscale_safe {catmull_rom, mitchell, hermite} (plus bilinear for tests)
+// onto table entries; the one parser for both placements.
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -71,17 +77,6 @@ namespace ScalerKernels
 		}
 	}
 
-	// The four Catmull-Rom tap weights for the taps floor(u) - 1 .. floor(u) + 2 at fraction t
-	// (the Cubic(0, 0.5) kernel in polynomial form). The expression is the one the chroma CfL CPU model has always
-	// used (ChromaCfl.h, now calling this), kept in this exact polynomial form so its sums are bit-identical.
-	inline void CatmullRomTapWeights(double t, double w[4])
-	{
-		const double t2 = t * t, t3 = t2 * t;
-		w[0] = -0.5 * t3 + t2 - 0.5 * t;
-		w[1] = 1.5 * t3 - 2.5 * t2 + 1.0;
-		w[2] = -1.5 * t3 + 2.0 * t2 + 0.5 * t;
-		w[3] = 0.5 * t3 - 0.5 * t2;
-	}
 
 	struct Entry
 	{
@@ -90,8 +85,8 @@ namespace ScalerKernels
 		bool inKernelInverse = false;
 	};
 
-	// The table: the seven KernelInverse candidates (same names, same order), then hermite and
-	// ewa_lanczossharp. Entries are drawn from KernelInverse (owner brief).
+	// The table: the seven KernelInverse candidates (same names, same order), then hermite, ewa_lanczossharp and Mitchell
+	// (bicubic B = C = 1/3, an alias-safe candidate of N1.2, appended so KernelInverse's order is unchanged).
 	inline const std::vector<Entry>& Table()
 	{
 		static const std::vector<Entry> list = [] {
@@ -110,6 +105,7 @@ namespace ScalerKernels
 			add("bilinear", Kind::Bilinear, 1, 0.0, 0.0, true);
 			add("hermite", Kind::Hermite, 2, 0.0, 0.0, false);
 			add("ewa_lanczossharp", Kind::EwaLanczosSharp, 0, 0.0, 0.0, false);
+			add("mitchell", Kind::Bicubic, 2, 1.0 / 3.0, 1.0 / 3.0, false);
 			return v;
 		}();
 		return list;
@@ -121,6 +117,21 @@ namespace ScalerKernels
 		for (size_t i = 0; i < t.size(); ++i) if (t[i].name == name) return static_cast<int>(i);
 		return -1;
 	}
+
+	// The hybrid's Config tokens (case and surrounding blanks ignored) -> a table spec. False (out untouched) on an unknown
+	// token. "catmull_rom" is the table's Catmull-Rom entry tagged Kind::CatmullRom (libplacebo's pl_filter_catmull_rom in
+	// ScalerPass); "mitchell" the B = C = 1/3 entry. The legacy duplicate "bicubic" (it mapped to Catmull-Rom) is gone.
+	bool ParseToken(const std::string& token, Spec& out);
+
+	// A soft, non-ringing alias-safe kernel of N1.2 (the upscale_safe list): Catmull-Rom, Mitchell (bicubic B = C = 1/3) or
+	// hermite. The sharp kernels (Lanczos, ewa_lanczossharp) are not.
+	bool IsAliasSafeKind(const Spec& s);
+
+	// The default alias-safe branch kernel (upscale_safe = hermite until M2a picks; refs/123 N6), both placements.
+	Spec DefaultAliasSafe();
+
+	// (ParseToken / IsAliasSafeKind / DefaultAliasSafe are defined in ScalerPass.cpp: no function body here compiles in a
+	// Bill translation unit, tools/check_hook_gating.py tu.)
 
 	// The 2x upscale phase filter at source offset `s` (-0.25 / +0.25: KernelInverse's two phases): taps
 	// 2 * radius + 3 starting at first = -radius - 1, normalised, as KernelInverse::Make().

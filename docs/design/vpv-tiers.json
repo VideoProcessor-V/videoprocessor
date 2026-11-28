@@ -81,6 +81,7 @@
     "source_resolution_mixed_guard": "on",
     "adaptive_upscale": "off",
     "upscale_route": "off",
+    "upscale_route_target": "3840x2160",
     "upscale_sharp": "lanczos3",
     "upscale_safe": "hermite",
     "adaptive_grain_map": "on",
@@ -579,15 +580,22 @@
           "slot": "scaling.route_4k"
         },
         {
+          "key": "upscale_route_target",
+          "label": "4K route target",
+          "values": [
+            "3840x2160",
+            "display_fit"
+          ],
+          "slot": "scaling.route_4k"
+        },
+        {
           "key": "upscale_sharp",
           "label": "Hybrid upscaler: sharp branch filter",
           "values": [
             "lanczos3",
-            "ewa_lanczossharp",
-            "catmull_rom",
             "lanczos2",
             "lanczos4",
-            "bicubic"
+            "ewa_lanczossharp"
           ],
           "slot": "scaling.output"
         },
@@ -596,11 +604,8 @@
           "label": "Hybrid upscaler: alias-safe branch filter",
           "values": [
             "hermite",
-            "lanczos3",
             "catmull_rom",
-            "ewa_lanczossharp",
-            "bicubic",
-            "bilinear"
+            "mitchell"
           ],
           "slot": "scaling.output"
         },
