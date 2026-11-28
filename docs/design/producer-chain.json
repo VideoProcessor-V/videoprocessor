@@ -304,7 +304,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       383,
+       435,
        "const VpSkeleton::AcquireResult rP0 = memo.Acquire(VpSkeleton::kP0RebaseDecision, req.seq, VpSkeleton::Acquire"
       ]
      ],
@@ -323,8 +323,8 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       392,
-       "const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, req.seq, VpSkeleton::AcquireF"
+       453,
+       "const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::Acquir"
       ]
      ],
      "kind": "",
