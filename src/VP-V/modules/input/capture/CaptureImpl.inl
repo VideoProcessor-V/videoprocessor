@@ -208,7 +208,7 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 					dvUnpack.Tunnel().FormatFrame(formatterMutex, state, frame, converted->pixels);
 				converted->contract = out.contract;
 				converted->dolby = out.dolby;   // R2-FIX-DVFID L2: the DV-FID sidecar only while a switch is on (default: the base's slot)
-				if (out.hasDolbyFidelity) { auto cap = std::make_shared<Vpv::Capture::PayloadExtension>(); cap->hasDvFidelity = true; cap->dvFidelity = out.dolbyFidelity; converted->extension = std::move(cap); }
+				if (dvUnpack.Tunnel().FidelityWanted()) { auto cap = std::make_shared<Vpv::Capture::PayloadExtension>(); cap->hasDvFidelity = true; cap->dvFidelity = out.dolbyFidelity; converted->extension = std::move(cap); }
 			}
 			else   // ConvertRoute::DvAnalyse
 			{
@@ -219,7 +219,7 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 					std::shared_ptr<Vpv::Capture::PayloadExtension> capture;
 					auto raw = makeRaw(capture);
 					capture->dvTunnelRaw = true;
-					capture->dvTunnelHighAligned = out.highAligned; capture->hasDvFidelity = out.hasDolbyFidelity; if (out.hasDolbyFidelity) capture->dvFidelity = out.dolbyFidelity;   // R2-FIX-DVFID L2
+					capture->dvTunnelHighAligned = out.highAligned; capture->hasDvFidelity = dvUnpack.Tunnel().FidelityWanted(); if (capture->hasDvFidelity) capture->dvFidelity = out.dolbyFidelity;   // R2-FIX-DVFID L2
 					capture->rawFullRange = out.contract.sampleRange == VideoFrameSampleRange::FULL;
 					capture->rawBt2020 = true;
 					raw->extension = std::move(capture);

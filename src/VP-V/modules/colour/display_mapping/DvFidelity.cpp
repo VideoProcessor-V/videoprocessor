@@ -744,7 +744,7 @@ namespace DvFidelity
 
 	const SwitchKey* SwitchKeys()
 	{
-		static const SwitchKey keys[kSwitchCount] = {
+		static const SwitchKey keys[14] = {
 			{ "dv_l1_authority", &Switches::l1Authority, "DV L1 scene values replace peak detection" },
 			{ "dv_l1_cie_y", &Switches::l1CieY, "DV tone mapping reads the L1 metadata only" },
 			{ "dv_l3_scene_min", &Switches::l3SceneMin, "DV L3 offsets and per-scene black (Dolby-style curve)" },
@@ -763,11 +763,13 @@ namespace DvFidelity
 		return keys;
 	}
 
+	size_t SwitchCount() { return 14; }
+
 	Switches AllSwitchesOn()
 	{
 		Switches s;
 		const SwitchKey* k = SwitchKeys();
-		for (size_t i = 0; i < kSwitchCount; ++i)
+		for (size_t i = 0; i < SwitchCount(); ++i)
 			s.*(k[i].member) = true;
 		return s;
 	}
