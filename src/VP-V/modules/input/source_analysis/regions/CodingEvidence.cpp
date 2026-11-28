@@ -896,20 +896,45 @@ namespace CodingEvidence
 		vec.push_back(output);
 	}
 
-	bool GpuRegistry::Find(const void* host, uint64_t seq, GpuBlockOutput* out) const
+	bool GpuRegistry::Find(const void* host, uint64_t seq, uint64_t epoch, GpuBlockOutput* out) const
 	{
 		std::lock_guard<std::mutex> g(mutex_);
 		const auto it = hosts_.find(host);
 		if (it == hosts_.end())
 			return false;
 		for (auto r = it->second.rbegin(); r != it->second.rend(); ++r)
-			if (r->seq == seq)
+			if (r->seq == seq && r->epoch == epoch)
 			{
 				if (out)
 					*out = *r;
 				return true;
 			}
 		return false;
+	}
+
+	void GpuRegistry::Erase(const void* host, uint64_t seq)
+	{
+		std::vector<GpuBlockOutput> dropped;
+		{
+			std::lock_guard<std::mutex> g(mutex_);
+			const auto it = hosts_.find(host);
+			if (it != hosts_.end())
+			{
+				std::vector<GpuBlockOutput>& vec = it->second;
+				for (auto e = vec.begin(); e != vec.end();)
+				{
+					if (e->seq == seq)
+					{
+						dropped.push_back(std::move(*e));
+						e = vec.erase(e);
+					}
+					else
+						++e;
+				}
+				if (vec.empty())
+					hosts_.erase(it);
+			}
+		}
 	}
 
 	void GpuRegistry::ClearHost(const void* host)
@@ -942,9 +967,10 @@ namespace CodingEvidence
 		f.renderThreadOnly = true;
 		f.jobClass = VpSkeleton::JobClass::Core;
 		f.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) -> bool {
+			const uint64_t epoch = memo.Epoch();
 			GpuBlockOutput found;
 			std::shared_ptr<const void> p11Pin;
-			if (!GpuRegistry::Instance().Find(req.host, req.seq, &found))
+			if (!GpuRegistry::Instance().Find(req.host, req.seq, epoch, &found))
 			{
 				// P-09 single-pass cross-publish: trigger P11's fused pass ONCE so GPU pass count == 1 in either Acquire order.
 				const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::AcquireForm::Gpu);
@@ -954,7 +980,7 @@ namespace CodingEvidence
 					return false;
 				}
 				p11Pin = p11.pin;
-				if (!GpuRegistry::Instance().Find(req.host, req.seq, &found))
+				if (!GpuRegistry::Instance().Find(req.host, req.seq, epoch, &found))
 				{
 					out.declineReason = "p16: fused P11 pass did not publish coding evidence for this seq";
 					return false;

@@ -49,6 +49,9 @@ namespace VpLaneProducts
 		void BindHost(const void* host) { m_host = host; }
 		void SetSourceBits(int bits) { m_sourceBits = (bits >= 8 && bits <= 12) ? bits : 10; }
 		int SourceBits() const { return m_sourceBits; }
+		// H-01 / Rule 4: visible fallback counters when neither KernelContext nor SourcePlanes supplied canonical sourceBits.
+		uint64_t SourceBitsFallbacks() const { return m_sourceBitsFallbacks; }
+		bool SourceBitsDefaulted() const { return m_sourceBitsDefaulted; }
 		// The most recent fused P16 output produced by Step (u6 re_p16_block, u7 re_p16_period).
 		bool LastP16Output(VpUnit::CodingEvidence::GpuBlockOutput* out) const;
 
@@ -94,6 +97,8 @@ namespace VpLaneProducts
 		std::string m_bandsWhy;
 		bool m_noBands = false;
 		bool m_defaultFacts = true;
+		bool m_sourceBitsDefaulted = false;
+		uint64_t m_sourceBitsFallbacks = 0;
 		int m_transfer = 0;
 		int m_sourceBits = 10;
 		double m_sdrWhite = 100.0;

@@ -52,10 +52,12 @@ namespace
 		// the R14 present end. Before the skeleton module: at R12 the Presenter's step ran before the skeleton's
 		// post-present spare in the host's own order.
 		Vpv::Presentation::RegisterPresenterExtension();
+		// L-CORE (P13 source-plane views): BEFORE the skeleton module so SourcePlanesModule::OnFrame(Entrance) offers
+		// the current render frame BEFORE SkeletonModule::OnFrame(Entrance) runs RunDeferredLive (H-01: prevents premature
+		// P13 Entry::Declined latching and supplies canonical G8 sourceBits); owner fill registers lazily via EnsureRegistered().
+		Vpv::Capture::RegisterSourcePlanesModule();
 		// Activation (all off by default, [vpv.skeleton]): the analysis lane, then the camera link (report).
 		Vpv::Skeleton::RegisterSkeletonModule();
-		// L-CORE (P13 source-plane views): after the skeleton module, whose owner registration it uses; an observer of Begin / Entrance.
-		Vpv::Capture::RegisterSourcePlanesModule();
 		Vpv::Regions::RegisterEdgeMapModule();   // L-B5: kEdgeMap owner fill (rule 3; needs the skeleton + P13 views)
 		GrainSplit::Gpu::RegisterGrainSplitOwnerModule();   // 15b A1: kP10GrainSplit + kP10cGrainSplitChroma variant owner fills (before P10g)
 		GrainSplit::LevelGpu::RegisterGrainLevelModule();   // P10g T3: kP10gGrainLevel owner fill (sees P10 AlreadyRegistered from A1)

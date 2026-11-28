@@ -35,7 +35,13 @@ struct SourceFrameView {
     const uint16_t* luma = nullptr;
     uint32_t width = 0, height = 0, strideSamples = 0;   // samples per row (>= width)
     uint8_t msbShift = 0;
+    uint8_t sourceBits = 0;   // G8 canonical source bit depth (8 / 10 / 12; 0 = unspecified)
     bool Valid() const { return luma != nullptr && width > 0 && height > 0 && strideSamples >= width; }
+    // G8: returns explicit sourceBits when valid (8..12), or 12 for the dedicated 12-bit DV tap shift (4); 0 if unknown.
+    uint8_t CanonicalSourceBits() const {
+        if (sourceBits >= 8 && sourceBits <= 12) return sourceBits;
+        return msbShift == 4 ? uint8_t(12) : uint8_t(0);
+    }
     // The ONE MSB-align law (doc 91 D5): one raw luma sample scaled to the full 16-bit range, (raw << msbShift).
     uint16_t MsbAlign(uint16_t raw) const { return uint16_t(uint32_t(raw) << msbShift); }
     // Row y, samples [x0, x0 + n), MSB-aligned into dst (n samples). The caller guarantees Valid() and the range.

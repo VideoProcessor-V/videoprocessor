@@ -284,6 +284,10 @@ namespace Vpv
 					wiring.dispatcher->SetLane(&lane);
 					// G1: resolve P13 GPU source planes so SkeletonGpuDispatcher builds the R16 tap directly on GPU.
 					std::weak_ptr<VpSkeleton::SkeletonMemo> weakMemo = memo;
+					wiring.dispatcher->SetEpochSource([weakMemo]() -> uint64_t {
+						const std::shared_ptr<VpSkeleton::SkeletonMemo> m = weakMemo.lock();
+						return m ? m->Epoch() : 0u;
+					});
 					wiring.dispatcher->SetP13Lookup([weakMemo](uint64_t seq, SkeletonGpuDispatcher::P13TapSource* out) -> bool {
 						const std::shared_ptr<VpSkeleton::SkeletonMemo> m = weakMemo.lock();
 						if (!m || !out)
@@ -2120,6 +2124,7 @@ namespace Vpv
 								mhq->resetPresentLag.store(true, std::memory_order_release);
 								mhq->memo->Clear();
 							}
+							VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
 						}
 					});
 					seal->Subscribe(kName, [weak](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t seq, VpIndicator::CounterMask changed) {
@@ -3563,7 +3568,10 @@ namespace Vpv
 		void SkeletonModule::OnQueue(const RE::QueueFacts& f)
 		{
 			if (f.host && f.kind != RE::QueueEvent::Drop && f.kind != RE::QueueEvent::BacklogFlush)
+			{
 				VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
+				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(f.host);
+			}
 			// QKP B (design s3 / amendment M5): the memo's epoch moves AT the call (any thread, coalesced per Begin interval); a Drop discards
 			// its frames' spots. BacklogFlush is a timing restart, not a generation: nothing is released. Memo-only hosts included.
 			const std::shared_ptr<HostRecord> rec = records_.Find(f.host);

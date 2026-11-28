@@ -44,8 +44,9 @@ namespace Vpv
 
 	Renderer::~Renderer() noexcept
 	{
-		m_abiBridge.reset();
+		// L-01: drain all in-flight ingress callbacks (including TimedImpl file frames) BEFORE destroying m_abiBridge.
 		HostAccess::IngressGate(*this).CloseAndDrain();
+		m_abiBridge.reset();
 	}
 
 	bool Renderer::OnVideoState(VideoStateComPtr& videoState)

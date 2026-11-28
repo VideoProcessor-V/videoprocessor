@@ -85,6 +85,8 @@ namespace VpLaneProducts
 		pl_dispatch dispatch = nullptr;
 		VpSkeleton::ProductId id = VpSkeleton::kNoProduct;
 		uint64_t seq = 0;
+		uint64_t epoch = 0;            // H-02: memo/queue epoch for cross-discontinuity invalidation
+		int sourceBits = 0;            // G8 / H-01: canonical source bit depth (8 / 10 / 12; 0 = not supplied by tap)
 		VpSkeleton::Dims dims;
 		bool live = false;
 		pl_tex tap = nullptr;

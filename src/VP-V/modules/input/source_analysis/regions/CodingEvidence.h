@@ -157,6 +157,7 @@ namespace CodingEvidence
 		void* blockTex = nullptr;
 		void* periodTex = nullptr;
 		uint64_t seq = 0;
+		uint64_t epoch = 0;        // H-02: memo/queue epoch (invalidates cross-discontinuity stale reads)
 		uint32_t width = 0;
 		uint32_t height = 0;
 		uint32_t gridW = 0;
@@ -204,7 +205,8 @@ namespace CodingEvidence
 	public:
 		static GpuRegistry& Instance();
 		void Publish(const void* host, const GpuBlockOutput& output);
-		bool Find(const void* host, uint64_t seq, GpuBlockOutput* out) const;
+		bool Find(const void* host, uint64_t seq, uint64_t epoch, GpuBlockOutput* out) const;
+		void Erase(const void* host, uint64_t seq);
 		void ClearHost(const void* host);
 	private:
 		mutable std::mutex mutex_;

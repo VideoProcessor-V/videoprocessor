@@ -78,6 +78,8 @@ namespace Vpv
 			void SetLane(const VpSkeleton::AnalysisLane* lane) { m_lane = lane; }
 			// G1: optional P13 GPU lookup wired by SkeletonModule so tap planes build directly on GPU without CPU UploadTapRows.
 			void SetP13Lookup(P13LookupFn f) { m_p13Lookup = std::move(f); }
+			// H-02: optional epoch provider (SkeletonMemo::Epoch) so GPU kernels tag cross-published outputs with the live epoch.
+			void SetEpochSource(std::function<uint64_t()> f) { m_epochOf = std::move(f); }
 			// Tests without a lane: where the live form finds the source view of a frame.
 			void SetLiveSourceForTesting(std::function<bool(uint64_t, VpSkeleton::SourceFrameView*)> f) { m_liveSource = std::move(f); }
 			void AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel> kernel);
@@ -149,6 +151,7 @@ namespace Vpv
 				bool p13Built = false;     // G1: tap was built directly on GPU from P13 for this seq
 				pl_tex p13Tex = nullptr;
 				uint32_t p13Shift = 0;
+				int sourceBits = 0;        // G8 / H-01: canonical source bit depth (8 / 10 / 12; 0 = unknown)
 				bool extendedDone = false;
 				RegionEvidence::Rect picture;
 			};
@@ -208,6 +211,7 @@ namespace Vpv
 			std::shared_ptr<TexPool> m_texPool;
 			const VpSkeleton::AnalysisLane* m_lane = nullptr;
 			P13LookupFn m_p13Lookup;
+			std::function<uint64_t()> m_epochOf;
 			std::function<bool(uint64_t, VpSkeleton::SourceFrameView*)> m_liveSource;
 			std::vector<std::unique_ptr<VpLaneProducts::IProductKernel>> m_kernels;
 			std::map<VpSkeleton::ProductId, ProductState> m_products;

@@ -611,6 +611,7 @@ namespace Vpv
 			victim->p13Built = false;
 			victim->p13Tex = nullptr;
 			victim->p13Shift = 0;
+			victim->sourceBits = 0;
 			victim->extendedDone = false;
 			return victim;
 		}
@@ -628,8 +629,12 @@ namespace Vpv
 				return false;
 			const uint32_t bands = VpLaneProducts::TapBands(m_dims);
 			const uint32_t shift = p13.dvRaw ? p13.dvBitShift : p13.msbShift;
+			const int resolvedBits = p13.dvRaw ? 12 : static_cast<int>(p13.sourceBits);
 			if (t.p13Built && t.bands == bands && t.p13Tex == p13.tex && t.p13Shift == shift)
+			{
+				t.sourceBits = resolvedBits;
 				return true;
+			}
 			const bool ok = p13.dvRaw
 				? VpLaneProducts::BuildDvTapFromP13Raw(m_dispatch, p13.tex, t.tap, p13.dvBigEndian, p13.dvBitShift, timer)
 				: VpLaneProducts::BuildTapFromP13Luma(m_dispatch, p13.tex, t.tap, p13.msbShift, timer);
@@ -638,6 +643,7 @@ namespace Vpv
 			t.p13Built = true;
 			t.p13Tex = p13.tex;
 			t.p13Shift = shift;
+			t.sourceBits = resolvedBits;
 			t.tapLuma = nullptr;
 			t.tapShift = 0;
 			t.bands = bands;
@@ -656,6 +662,7 @@ namespace Vpv
 			{
 				if (view == nullptr || !view->Valid())
 					return Fail(missingSourceWhy ? missingSourceWhy : "the tap plane has no source frame");
+				const int viewBits = static_cast<int>(view->CanonicalSourceBits());
 				if (t.p13Built || t.tapLuma != view->luma || t.tapShift != view->msbShift)
 				{
 					t.p13Built = false;
@@ -665,6 +672,11 @@ namespace Vpv
 					t.extendedDone = false;
 					t.tapLuma = view->luma;
 					t.tapShift = view->msbShift;
+					t.sourceBits = viewBits;
+				}
+				else if (viewBits > 0)
+				{
+					t.sourceBits = viewBits;
 				}
 				const uint32_t rpb = VpLaneProducts::TapRowsPerBand(d);
 				bool didCpuUpload = false;
@@ -716,6 +728,7 @@ namespace Vpv
 			c.dispatch = m_dispatch;
 			c.id = node.id;
 			c.seq = seq;
+			c.epoch = m_epochOf ? m_epochOf() : 0u;
 			c.dims = m_dims;
 			c.live = live;
 			c.missing = missing;
@@ -819,6 +832,7 @@ namespace Vpv
 					t->p13Built = false;
 					t->p13Tex = nullptr;
 					t->p13Shift = 0;
+					t->sourceBits = 0;
 					t->extendedDone = false;
 					t->pinned = true;
 					// G1: build the R16 tap directly on GPU from P13 when present (zero CPU UploadTapRows).
@@ -838,6 +852,7 @@ namespace Vpv
 					{
 						t->tapLuma = job.source->luma;
 						t->tapShift = job.source->msbShift;
+						t->sourceBits = static_cast<int>(job.source->CanonicalSourceBits());
 					}
 					if (t->bands != chunk)
 					{
@@ -882,6 +897,7 @@ namespace Vpv
 				c.tap = t->tap;
 				c.extended = t->extendedDone ? t->extended : nullptr;
 				c.picture = t->picture;
+				c.sourceBits = t->sourceBits;
 			}
 			else
 				c.picture = picture;
@@ -941,6 +957,7 @@ namespace Vpv
 				c.tap = t->tap;
 				c.extended = t->extended;
 				c.picture = t->picture;
+				c.sourceBits = t->sourceBits;
 			}
 			const uint32_t steps = k->Steps(m_dims);
 			for (uint32_t i = 0; i < steps; ++i)

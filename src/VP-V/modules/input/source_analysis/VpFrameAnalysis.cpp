@@ -437,6 +437,38 @@ namespace VpFrameAnalysis
 		view.height = static_cast<uint32_t>(source.height);
 		view.strideSamples = view.width;
 		view.msbShift = 6;   // 10-bit sampler codes in the low bits of 16
+		// G8 / H-01: carry canonical source bit depth on CPU tap views so downstream kernels never assume 10-bit.
+		if (source.format == AnalysisLumaFormat::PackedDolbyVision422)
+			view.sourceBits = 12;
+		else
+		{
+			switch (source.encoding)
+			{
+			case VideoFrameEncoding::UYVY:
+			case VideoFrameEncoding::HDYC:
+			case VideoFrameEncoding::ARGB_8BIT:
+			case VideoFrameEncoding::BGRA_8BIT:
+			case VideoFrameEncoding::NV12:
+				view.sourceBits = 8;
+				break;
+			case VideoFrameEncoding::V210:
+			case VideoFrameEncoding::R210:
+			case VideoFrameEncoding::R10b:
+			case VideoFrameEncoding::R10l:
+			case VideoFrameEncoding::P210:
+			case VideoFrameEncoding::P010:
+				view.sourceBits = 10;
+				break;
+			case VideoFrameEncoding::R12B:
+			case VideoFrameEncoding::R12L:
+			case VideoFrameEncoding::P016:
+				view.sourceBits = 12;
+				break;
+			default:
+				view.sourceBits = 0;
+				break;
+			}
+		}
 		view.keepAlive = std::shared_ptr<const void>(plane);
 		return true;
 	}
@@ -503,6 +535,7 @@ namespace VpFrameAnalysis
 		view.height = static_cast<uint32_t>(source.height);
 		view.strideSamples = view.width;
 		view.msbShift = static_cast<uint8_t>(DvTunnelTapLaw::kLaneShift);   // MsbAlign(code12) is the Q6 axis value
+		view.sourceBits = static_cast<uint8_t>(DvTunnelTapLaw::kBits);       // G8 / H-01: canonical 12-bit DV tunnel source depth
 		view.keepAlive = std::shared_ptr<const void>(plane);
 		return true;
 	}

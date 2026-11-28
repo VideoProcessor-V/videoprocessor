@@ -113,6 +113,8 @@ namespace VpLaneProducts
 			int gh = 0;
 			bool hostReadable = false;
 			uint64_t bytes = 0;
+			uint64_t lastSeq = UINT64_MAX;   // H-02: last seq published from this slot (for GpuRegistry eviction)
+			bool hasPublishedSeq = false;
 		};
 		std::mutex mutex;
 		pl_gpu gpu = nullptr;
@@ -283,7 +285,20 @@ namespace VpLaneProducts
 		}
 		DrainRetiredPools(gpu);
 		std::shared_ptr<P16Pool::TexPair>& s = m_p16Pool->slots[static_cast<size_t>(seq % kP16RingSlots)];
-		if (!s || s->block == nullptr || s->period == nullptr || s->gw != gw || s->gh != gh || s->hostReadable != hostReadable)
+		// H-02: before reusing or replacing slot s, evict its prior seq from GpuRegistry and clear m_lastP16 if it
+		// aliases s. Dropping internal registry/last references first ensures an unpinned slot has use_count() == 1
+		// (zero churn on normal ring wrap), while any externally pinned memo/consumer keepAlive keeps use_count() > 1
+		// so we move s to graveyard and allocate a fresh TexPair instead of overwriting a live consumer's pl_tex.
+		if (s && s->hasPublishedSeq)
+		{
+			if (m_host != nullptr)
+				VpUnit::CodingEvidence::GpuRegistry::Instance().Erase(m_host, s->lastSeq);
+			if (m_lastP16.blockTex == s->block || m_lastP16.periodTex == s->period)
+				m_lastP16 = VpUnit::CodingEvidence::GpuBlockOutput();
+			s->hasPublishedSeq = false;
+		}
+		if (!s || s->block == nullptr || s->period == nullptr || s->gw != gw || s->gh != gh || s->hostReadable != hostReadable
+			|| s.use_count() > 1)
 		{
 			if (s)
 			{
@@ -340,6 +355,8 @@ namespace VpLaneProducts
 				});
 			m_p16AllocBytes += pairBytes;
 		}
+		s->lastSeq = seq;
+		s->hasPublishedSeq = true;
 		outBlock = s->block;
 		outPeriod = s->period;
 		outKeepAlive = std::static_pointer_cast<void>(s);
@@ -585,9 +602,16 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			bands = m_dummy;
 		}
 
-		// G8: read canonical sourceBits from kP13SourceRing when offered for this host/seq, falling back to m_sourceBits.
+		// G8 / H-01: resolve canonical sourceBits from KernelContext (P13 GPU tap or CPU SourceFrameView) first,
+		// else SourcePlanes::Find(host, seq), else fall back visibly to m_sourceBits (Rule 4: never silent).
 		int sourceBits = m_sourceBits;
-		if (m_host != nullptr)
+		bool canonicalSourceBits = false;
+		if (c.sourceBits == 8 || c.sourceBits == 10 || c.sourceBits == 12)
+		{
+			sourceBits = c.sourceBits;
+			canonicalSourceBits = true;
+		}
+		else if (m_host != nullptr)
 		{
 			const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> p13 = Vpv::Capture::SourcePlanes::Find(m_host, c.seq);
 			if (p13)
@@ -595,9 +619,15 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 				const int bits = p13->sourceBits > 0 ? p13->sourceBits
 					: (p13->repr.bits.color_depth > 0 ? p13->repr.bits.color_depth : p13->repr.bits.sample_depth);
 				if (bits >= 8 && bits <= 12)
+				{
 					sourceBits = bits;
+					canonicalSourceBits = true;
+				}
 			}
 		}
+		m_sourceBitsDefaulted = !canonicalSourceBits;
+		if (!canonicalSourceBits)
+			++m_sourceBitsFallbacks;
 		const VpUnit::CodingEvidence::BitDepthLaw p16Law = VpUnit::CodingEvidence::BitDepthConfig(sourceBits);
 
 		// G4 / P-09: allocate/reuse the 2 fused P16 UAVs (u6 re_p16_block, u7 re_p16_period) on the same grid (total 8 UAVs).
@@ -638,6 +668,7 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		p16Out.blockTex = const_cast<void*>(static_cast<const void*>(p16BlockTex));
 		p16Out.periodTex = const_cast<void*>(static_cast<const void*>(p16PeriodTex));
 		p16Out.seq = c.seq;
+		p16Out.epoch = c.epoch;
 		p16Out.width = c.dims.width;
 		p16Out.height = c.dims.height;
 		p16Out.gridW = static_cast<uint32_t>(g.gw);
@@ -731,6 +762,11 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 				std::to_string(int(m_vis.displayPeakNits)) + " nits) until the light level unit supplies them"));
 		else
 			out.push_back(FallbackCatalog::Released("region_stats_display"));
+		if (m_sourceBitsDefaulted)
+			out.push_back(FallbackCatalog::Engaged("region_stats_source_bits",
+				"P16 source bit depth defaulted to " + std::to_string(m_sourceBits) + "-bit (tap & P13 had no canonical sourceBits)"));
+		else
+			out.push_back(FallbackCatalog::Released("region_stats_source_bits"));
 		return out;
 	}
 }

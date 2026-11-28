@@ -349,6 +349,9 @@ namespace Vpv
 				std::shared_ptr<void> texKeepAlive;
 			};
 			const int sourceBits = SourceUnpack::SourceBits(unpackReq.packing);
+			// M-01: for DvTunnel, DV_FULL_BODY maps full-range 12-bit intensity through FullLumaToLimited12 << 4 into
+			// studio-limited R16 codes, so the unpacked texture is limited-range even when unpackReq.fullRange is true.
+			const bool outputFullRange = unpackReq.packing == SourceUnpack::Packing::DvTunnel ? false : unpackReq.fullRange;
 			std::shared_ptr<OwnedPlaneHold> hold = std::make_shared<OwnedPlaneHold>();
 			hold->texKeepAlive = std::move(ownedTex.keepAlive);
 			hold->facts.seq = seq;
@@ -358,12 +361,12 @@ namespace Vpv
 			hold->facts.components[0] = 1;
 			hold->facts.sourceBits = sourceBits;
 			hold->facts.repr.sys = PL_COLOR_SYSTEM_BT_709;
-			hold->facts.repr.levels = unpackReq.fullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+			hold->facts.repr.levels = outputFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
 			hold->facts.repr.bits.color_depth = sourceBits;
 			hold->facts.repr.bits.sample_depth = 16;
 			hold->facts.repr.bits.bit_shift = 16 - sourceBits;
 			hold->facts.rgb = false;
-			hold->facts.fullRange = unpackReq.fullRange;
+			hold->facts.fullRange = outputFullRange;
 			hold->facts.origin = "source ring (gpu unpack)";
 
 			out.scope = VpSkeleton::OwnerFillOutput::Scope::Window;
