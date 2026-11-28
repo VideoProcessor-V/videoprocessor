@@ -123,14 +123,14 @@ inline const std::vector<ServiceProductRow>& ServiceProductRows()
 inline const std::vector<ProductRow>& ProductRows()
 {
     static const std::vector<ProductRow> rows = {
-        { kP0RebaseDecision, "scaling/rebase", kExpectedRebaseUnit, "" },
+        { kP0RebaseDecision, "scaling/rebase", kExpectedRebaseUnit, "rebase decision owner fill (Acquire)" },
         { kP1HalfLuma, "input/source_analysis/lane", kExpectedHalfLumaUnit, "HalfLumaProducer" },
         { kP2VectorPair, "motion/estimation", kExpectedVectorUnit, "NVOF producer (MotionAheadProducer)" },
         { kP2mMatcherPair, "motion/estimation", kExpectedVectorUnit, "matcher (DejudderWarp estimate)" },
         { kP3AnalysisField, "motion/estimation", kExpectedVectorUnit, "analysis field pass" },
         { kP4SourceStats, "input/source_analysis/lane", kExpectedStatsUnit, "SourceStatsProducer" },
         { kP5MonitorTiles, "input/source_analysis", kExpectedMonitorUnit, "tile pass + async readback" },
-        { kP6EntranceAhead, "scaling/rebase", kExpectedRebaseUnit, "entrance B-ahead" },
+        { kP6EntranceAhead, "scaling/rebase", kExpectedRebaseUnit, "entrance B-ahead owner fill (Acquire)" },
         { kP7CameraFit, "motion/estimation/global_model", kExpectedCameraUnit, "camera fit (CPU worker)" },
         { kP8CameraLabels, "motion/estimation/global_model", kExpectedCameraUnit, "camera label pass" },
         { kP9CameraSmoothed, "motion/estimation/global_model", kExpectedCameraUnit, "camera smoothing (CPU)" },
@@ -304,7 +304,7 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
                             20, { kP5MonitorTiles, kP4SourceStats }, own, "product.source_id"));
         r.push_back(MakeRow(6, "HDR inference", "VP-V/modules/input/signal", PathwayUnit::Input, 30, { kP4SourceStats }, own,
                             "product.hdr_inference"));
-        r.push_back(MakeRow(12, "entrance stages", "VP-V/core/EntranceStages", PathwayUnit::Input, 40,
+        r.push_back(MakeRow(12, "entrance stages", "VP-V/segments/EntranceSegment", PathwayUnit::Input, 40,
                             { kP0RebaseDecision, kP6EntranceAhead }, FallbackKind::Off, "product.entrance"));
         r.push_back(MakeRow(15, "region evidence (derived maps)", "VP-V/modules/input/source_analysis/regions",
                             PathwayUnit::Input, 50, { kP10GrainSplit, kP11RegionBlockStats, kP12LightLevel }, own,

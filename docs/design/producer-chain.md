@@ -4,11 +4,11 @@
 
 Machine-checked (refs/129 L-PROD). R = read shape found (a regex hit on the owner fill, NOT proven Acquire); X = it recomputes it privately or reads it outside Acquire; N = declared but never read; NP = the product has no production producer. Fix owners are the lanes of refs/129. Counts count declared (product, input) pairs.
 
-Counts: R 21, X 7, N 9, NP 31.
+Counts: R 23, X 7, N 9, NP 29.
 
 | Product | Lane | Producer files | Input (lag/lead) | St | Evidence / note |
 |---|---|---|---|---|---|
-| **P0** p0_rebase_decision | - | - | (no inputs) | - | |
+| **P0** p0_rebase_decision | - | RebaseOwnerFills.cpp | (no inputs) | - | |
 | **P1** p1_half_luma | L-B4 | LaneCpuProducts.h<br>P1CpuFill.cpp<br>P1GpuFill.cpp | (no inputs) | - | |
 | **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:69; MotionAheadProducer.cpp:940; MotionAheadProducer.cpp:1059 |
 | **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2703; DejudderWarp.cpp:2734; DejudderWarp.cpp:2737 / flag NotYetConsumed: C9 |
@@ -16,19 +16,19 @@ Counts: R 21, X 7, N 9, NP 31.
 |  |  |  | P2 | N |  |
 | **P4** p4_source_stats | L-B4 | LaneCpuProducts.h | P1 | R | LaneCpuProducts.h:296; LaneCpuProducts.h:309 |
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
-| **P6** p6_entrance_ahead | - | - | P0 | NP | no production producer |
-|  |  |  | P3 | NP | no production producer |
+| **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:435 |
+|  |  |  | P3 | R | RebaseOwnerFills.cpp:453 |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>PairGlobalFill.h | P4 | X | outside-acquire: CameraExtension.cpp:163; CameraExtension.cpp:206; CameraExtension.cpp:223 |
 |  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:241; CameraExtension.cpp:478; CameraExtension.cpp:633 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | X | partial: CameraLabelFill.cpp:106; CameraLabelFill.cpp:236 |
 |  |  |  | P7f | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:68 |
 | **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp<br>CameraSmoother.cpp | P7 lead2 | X | outside-acquire: CameraLinkCore.cpp:364; CameraLinkCore.cpp:496; CameraLinkCore.cpp:806 |
-| **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp<br>GrainSplitVariantOwner.h | P4 | R | SkeletonGpuDispatcher.cpp:804; SkeletonGpuDispatcher.cpp:923 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
+| **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp<br>GrainSplitVariantOwner.h | P4 | R | SkeletonGpuDispatcher.cpp:819; SkeletonGpuDispatcher.cpp:943 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
 |  |  |  | P13 | R | GrainSplitVariantOwner.h:251; GrainSplitVariantOwner.h:295 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b |
 | **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h | P4 | N |  |
 |  |  |  | P13 | R | GrainSplitVariantOwner.h:251; GrainSplitVariantOwner.h:295 |
-| **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h | P10 | R | LaneGpuRegionKernel.cpp:563 |
-|  |  |  | P4 | R | LaneGpuRegionKernel.cpp:612 / P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product) |
+| **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h | P10 | R | LaneGpuRegionKernel.cpp:580 |
+|  |  |  | P4 | R | LaneGpuRegionKernel.cpp:642 / P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product) |
 |  |  |  | P13 | N | INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
 | **P12** p12_light_level | L-B5 | LaneGpuLightKernel.cpp | P11 | R | LaneGpuLightKernel.cpp:183 |
 |  |  |  | P4 | R | LaneGpuLightKernel.cpp:201 |
@@ -59,9 +59,9 @@ Counts: R 21, X 7, N 9, NP 31.
 |  |  |  | P13 | R | GrainLevelGpu.h:229 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp | P7 | N |  |
 |  |  |  | P4 | N |  |
-| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2459 |
-|  |  |  | P11 | R | CodingEvidence.cpp:950; SkeletonModule.cpp:2481 |
-|  |  |  | P13 | R | SkeletonModule.cpp:291 |
+| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2464 |
+|  |  |  | P11 | R | CodingEvidence.cpp:976; SkeletonModule.cpp:2486 |
+|  |  |  | P13 | R | SkeletonModule.cpp:295 |
 | **P15** quality_pattern (variants, short-queue P15c) | L-B5 | - | P16 lead1,lead2 | NP | no production producer |
 |  |  |  | P15 lag1 | NP | no production producer |
 |  |  |  | P5 | NP | no production producer; flag ViewIsActual: C9b |
@@ -90,8 +90,6 @@ Each carries an owner lane or a 102b trigger (A1c: NP is allowed with a trigger,
 
 | Product | Lane | Owner / 102b trigger |
 |---|---|---|
-| **P0** p0_rebase_decision | - | held by scaling/rebase (decision record, no skeleton fill); 102b trigger: P6 entrance-ahead producer row below |
-| **P6** p6_entrance_ahead | - | OWNER GAP: no lane in refs/129; 102b PRODUCER-NP-P6 (new row): trigger = the entrance-ahead owner fill is scheduled on the skeleton (scaling/rebase, product.entrance) |
 | **td.memory** td.memory | L-B2 | 102b PRODUCER-NP-TD (new row): TD engine phase 1 (doc 99 TD-P); lane L-B2 |
 | **td.anchor_pass** td.anchor_pass | L-B2 | 102b PRODUCER-NP-TD: TD engine phase 1; lane L-B2 |
 | **P15** quality_pattern | L-B5 | 102b TD-CORE-P15 PRODUCER BUILD (trigger: R2-9 P15-DECL landed + TD phase 1); lane L-B5 |

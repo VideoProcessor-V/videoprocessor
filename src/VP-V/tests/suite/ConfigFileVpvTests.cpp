@@ -28,6 +28,7 @@
 #include <MotionAhead.h>
 #include <QueueProfileRestartPolicy.h>
 #include <ProfileChangeOverlay.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
 #include <guid.h>
 #include <microsoft_directshow/DirectShowTranslations.h>
@@ -437,11 +438,10 @@ namespace VideoProcessorTest
         TEST_METHOD(OlderShippedConfigurationsLoad)
         {
             char folder[MAX_PATH] = {};
-            if (GetEnvironmentVariableA("VP_TEST_OLD_CONFIGS", folder, MAX_PATH) == 0)
-            {
-                Logger::WriteMessage("VP_TEST_OLD_CONFIGS not set; skipped");
+            const bool hasFolder = GetEnvironmentVariableA("VP_TEST_OLD_CONFIGS", folder, MAX_PATH) != 0 && folder[0] != '\0';
+            if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+                "OlderShippedConfigurationsLoad", hasFolder, "set VP_TEST_OLD_CONFIGS"))
                 return;
-            }
             WIN32_FIND_DATAA found{};
             const std::string pattern = std::string(folder) + "\\*.cfg";
             HANDLE search = FindFirstFileA(pattern.c_str(), &found);

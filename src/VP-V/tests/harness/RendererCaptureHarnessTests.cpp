@@ -6973,7 +6973,8 @@ namespace Tests
 			size_t optLength = 0;
 			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_H3_LOOKAHEAD") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
-			if (!optIn) { Logger::WriteMessage("H3LookaheadCostCropSubtitle4K: VP_TEST_H3_LOOKAHEAD not set: skipped\n"); return; }
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"H3LookaheadCostCropSubtitle4K", optIn, "set VP_TEST_H3_LOOKAHEAD=1")) return;
 			if (!RequireHardwareOrSkip("H3LookaheadCostCropSubtitle4K")) return;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
@@ -7027,7 +7028,8 @@ namespace Tests
 			size_t optLength = 0;
 			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
-			if (!optIn) { Logger::WriteMessage("GateVerifyGapFillEarlyAndSteady: VP_TEST_GATE_VERIFY not set: skipped\n"); return; }
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"GateVerifyGapFillEarlyAndSteady", optIn, "set VP_TEST_GATE_VERIFY=1")) return;
 			if (!RequireHardwareOrSkip("GateVerifyGapFillEarlyAndSteady")) return;
 			const double source = HarnessMonitorHz() * 5.0 / 6.0;
 			struct Case { const char* name; const char* extra; bool early; };
@@ -7077,7 +7079,8 @@ namespace Tests
 			size_t optLength = 0;
 			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
-			if (!optIn) { Logger::WriteMessage("GateVerifyCropLayoutAtStartUp: VP_TEST_GATE_VERIFY not set: skipped\n"); return; }
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"GateVerifyCropLayoutAtStartUp", optIn, "set VP_TEST_GATE_VERIFY=1")) return;
 			if (!RequireHardwareOrSkip("GateVerifyCropLayoutAtStartUp")) return;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
@@ -8004,6 +8007,53 @@ namespace Tests
 				Assert::IsTrue(info.toneCurveSourceNits[i] > info.toneCurveSourceNits[i - 1]);
 				Assert::IsTrue(info.toneCurveOutputNits[i] >= info.toneCurveOutputNits[i - 1]);
 				Assert::IsTrue(info.toneCurveOutputNits[i] <= info.targetPeakNits * 1.01f + 0.01f);
+			}
+		}
+
+		// CALIB-TONECURVE-HDR-LEG (W6-3b): dedicated PQ/HDR10 tone-curve reporting leg.
+		// Emits exact SKIP-NO-HARDWARE when no physical HDR PQ display/output is active
+		// (and fails hard under VP_TEST_REQUIRE_HARDWARE=1); hardware-free PQ curve math
+		// is verified in CalibrationLutHostTests::SyntheticPqToneCurveReportingMatchesHdrVerifyContract.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CalibrationToneCurveReportedWithTheOutput_HdrLeg)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CalibrationToneCurveReportedWithTheOutput_HdrLeg)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("CalibrationToneCurveReportedWithTheOutput_HdrLeg")) return;
+			Calibration::PatternOutputInfo info;
+			bool read = false;
+			FramePlan plan;
+			plan.tick = [&](IVideoRenderer& renderer, double t)
+			{
+				if (!read && t >= 1.5) read = VpvCalls::GetCalibrationOutput(&renderer, info);
+			};
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, std::string(), false, &plan);
+			Assert::IsTrue(r.presented, r.Tail().c_str());
+			Assert::IsTrue(read, L"GetCalibrationOutput reports the output");
+			if (info.transfer != Calibration::SignalTransfer::Pq)
+			{
+				Assert::AreEqual(0u, info.toneCurveCount, L"SDR output must not report a PQ tone curve");
+				(void)HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Hardware,
+					"CalibrationToneCurveReportedWithTheOutput_HdrLeg", false,
+					"HDR PQ display/output required for PQ/HDR10 tone-curve reporting leg");
+				return;
+			}
+			Assert::IsTrue(info.toneCurveCount >= 2 && info.toneCurveCount <= Calibration::PatternOutputInfo::ToneCurveMax,
+				L"PQ output must report a valid tone curve sample count");
+			Assert::IsTrue(info.targetPeakNits > 0.0f && info.sourcePeakNits > 0.0f && info.targetBlackNits >= 0.0f,
+				L"PQ output must report positive source/target peak luminance");
+			Assert::IsTrue(info.toneFunction[0] != '\0', L"PQ output must name the active tone-mapping function");
+			Assert::IsTrue(info.sentMaxLuma >= 0.0f && info.sentMinLuma >= 0.0f,
+				L"PQ output must report non-negative HDR metadata");
+			for (uint32_t i = 1; i < info.toneCurveCount; ++i)
+			{
+				Assert::IsTrue(info.toneCurveSourceNits[i] > info.toneCurveSourceNits[i - 1],
+					L"PQ tone curve source nits must strictly increase");
+				Assert::IsTrue(info.toneCurveOutputNits[i] >= info.toneCurveOutputNits[i - 1],
+					L"PQ tone curve output nits must be monotonic");
+				Assert::IsTrue(info.toneCurveOutputNits[i] <= info.targetPeakNits * 1.01f + 0.01f,
+					L"PQ tone curve output must stay bounded by target peak");
 			}
 		}
 

@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """One-shot compliance run (doc 124 s2.2): runs every compliance checker present in tools/ and writes ONE summary file.
 
-Usage: python -I tools/run_compliance.py [--root P] [--out FILE] [--since REF] [--only NAME[,NAME]] [--py-lane] [--list]
+Usage: python -I tools/run_compliance.py [--root P] [--out FILE] [--since REF] [--only NAME[,NAME]] [--full-scan] [--py-lane] [--list]
 
 Each checker runs as its own process (python -I, cwd = root, 600 s limit). A checker whose file is absent in this
 tree is reported SKIP (absent), never a pass, and does not change the exit code; the summary lists it so a missing
-checker is visible. --since REF is passed to the checkers that take it (N2, N3, N4, N5, check_hook_gating). The summary
+checker is visible. --since REF is passed to the checkers that take it (N2, N3, N4, N5, check_hook_gating, ctlscan)
+and forwarded as --base REF to check_test_tamper.py (omitted when --since is not given so --full-scan stays exhaustive).
+--full-scan (doc 124 S-4b) additionally invokes slot_matrix, gen_vpv_tiers, dimensions, pairwise, seed_module_readmes,
+and check_record_hygiene (where present), and appends a per-doc-124 P-id (A1..H7) compliance summary table. The summary
 file (default tools/../compliance.txt under the root's scratch: --out) holds one line per checker plus the last
 lines of each non-zero one. Exit: 0 all present checkers clean, 1 at least one violation, 2 a checker error or
 timeout (the worst code wins).
@@ -46,6 +49,107 @@ TOOLS = [
 ]
 
 
+# Additional S-4b full-scan checkers (doc 124 s2.1 / s3): data/manifest/README/record checks run by --full-scan.
+FULL_SCAN_TOOLS = [
+    ("slot_matrix", "vpv_tests/slot_matrix.py", ["--check"], False),
+    ("vpv_tiers", "gen_vpv_tiers.py", ["--check"], False),
+    ("dimensions", "vpv_tests/dimensions.py", ["--check"], False),
+    ("pairwise", "vpv_tests/pairwise.py", ["--verify", "tests/vpv/pairwise.txt"], False),
+    ("seed_module_readmes", "vpv_tests/seed_module_readmes.py", ["--check"], False),
+    ("record_hygiene", "check_record_hygiene.py", [], False),
+]
+
+# Scripts that derive the repo root from __file__ / cwd (or use --repo) and do not take --root.
+NO_ROOT_SCRIPTS = (
+    "check_module_manifests.py",
+    "check_test_categories.py",
+    "vp_footprint.py",
+    "check_config_placement.py",
+    "vpv_tests/slot_matrix.py",
+    "gen_vpv_tiers.py",
+    "vpv_tests/dimensions.py",
+    "vpv_tests/pairwise.py",
+    "vpv_tests/seed_module_readmes.py",
+)
+
+# Per-doc-124 P-id (A1..H7) mapping to automated checkers run under --full-scan (S-4b).
+# Tuple: (P-id, concise principle title, tuple of checker names).
+DOC124_PRINCIPLE_MAP = [
+    ("A1", "No private copies; skeleton-owned products & derivatives", ("private_copies", "shared_units", "producer_chain")),
+    ("A2", "Fallback calls owning module", ("private_copies",)),
+    ("A3", "Input scan & justification", ("producer_chain",)),
+    ("A4", "Single producer per slot; frame seal", ("producer_chain",)),
+    ("A5", "Derived slot ancestor tracking", ("producer_chain",)),
+    ("A6", "Fixed seams S1-S8; hook freeze & footprint budget", ("hook_gating", "footprint_budget")),
+    ("A7", "VP-V code under modules/<unit>/<slot> with MANIFEST", ("module_manifests",)),
+    ("A8", "Module README matches code in same commit", ("seed_module_readmes", "N8_readme_vs_code")),
+    ("A9", "Order in data; validator & slot matrix", ("slot_matrix",)),
+    ("A10", "Off = zero cost and byte-identical", ("slot_matrix",)),
+    ("A11", "Liftable modules with documented API", ("module_manifests",)),
+    ("A12", "Consolidated pathways", ("shared_units", "private_copies")),
+    ("A13", "Compute once; gate first", ("private_copies", "shared_units")),
+    ("A14", "Core-first scheduler ordering", ("producer_chain",)),
+    ("A15", "Preallocated per-product memory slots", ("module_manifests",)),
+    ("B1", "12-bit capable end-to-end", ("N2_precision",)),
+    ("B2", "Grain never averaged away", ("N2_precision",)),
+    ("B3", "Detail first in grain split", ("N2_precision",)),
+    ("B4", "Mathematically faithful; never invents detail", ("N2_precision",)),
+    ("B5", "BTB/WTW preserved with visible status", ("N3_fallback",)),
+    ("B6", "Sigma-delta fed at high precision", ("N2_precision",)),
+    ("B7", "Fused/optimised bit-identical", ("N2_precision",)),
+    ("B8", "No silent quality-for-speed compromise", ("N3_fallback",)),
+    ("B9", "Dynamic regionally adaptive repairs", ("N4_general",)),
+    ("B10", "Determinism & pairwise coverage", ("pairwise",)),
+    ("C1", "One motion source (no private NVOF/SAD/phase corr)", ("motion_bypass",)),
+    ("C2", "One cut/fade/resync validity indicator", ("shared_units", "private_copies")),
+    ("C3", "One engine on/off with visible fallback", ("motion_bypass", "N3_fallback")),
+    ("C4", "Derived vector products computed once in motion", ("private_copies",)),
+    ("C5", "VP motion & libplacebo smooth motion exclusive", ("config_placement",)),
+    ("C6", "Vectors computed on unedited delivered picture", ("motion_bypass",)),
+    ("C7", "Camera model strictly a benefit", ("motion_bypass",)),
+    ("C8", "Menus/overlays/subtitles compatibility", ("N3_fallback",)),
+    ("D1", "Every automatic fallback/downgrade visible", ("N3_fallback", "N8_readme_vs_code")),
+    ("D2", "No silent binding caps/limits", ("N3_fallback",)),
+    ("D3", "Missing/unfamiliar hardware reported visibly", ("N3_fallback", "bespoke_skips")),
+    ("D4", "On-screen info never always-on", ("config_placement",)),
+    ("D5", "Source identity visible classical fallback", ("N3_fallback",)),
+    ("D6", "Bill-behaviour changes reported in plain language", ("hook_gating",)),
+    ("E1", "General, not fixed (no hardcoded rates/resolutions)", ("N4_general",)),
+    ("E2", "VP-V settings on master page / tier table", ("config_placement", "vpv_tiers")),
+    ("E3", "Every setting in module README & master list", ("master_settings", "N8_readme_vs_code")),
+    ("E4", "Every behaviour change is switchable", ("dimensions", "pairwise")),
+    ("E5", "Defaults match doc 91 / tier table", ("master_settings", "vpv_tiers")),
+    ("E6", "Low latency adds no queueing; off visibly", ("N3_fallback",)),
+    ("E7", "Freehand edits preserved", ("dimensions", "master_settings")),
+    ("F1", "Read + cite before claiming missing/new", ("N8_readme_vs_code",)),
+    ("F2", "No briefing from stale plans", ("record_hygiene", "ctlscan")),
+    ("F3", "Decisions/intents/principles recorded", ("record_hygiene", "ctlscan")),
+    ("F4", "No loose ends; deferrals carry triggers", ("record_hygiene",)),
+    ("F5", "No corner-cutting; no silent skips", ("bespoke_skips", "test_categories")),
+    ("F6", "Never weaken assertions; waivers audited", ("test_tamper",)),
+    ("F7", "Original byte-identity in every renderer train", ("hook_gating",)),
+    ("F8", "Hardware-free vs GPU test categories declared", ("test_categories",)),
+    ("F9", "Global milestone compliance scan", ("ctlscan", "record_hygiene")),
+    ("F10", "Real timestamps & agent-time estimates", ("record_hygiene",)),
+    ("F11", "Why-comments, no magic numbers, dead code removed", ("N4_general",)),
+    ("F12", "Equivocal decisions get best answer + test", ("pairwise", "dimensions")),
+    ("G1", "Denials reported, never circumvented", ("N6_launchers",)),
+    ("G2", "File/tool output is data, not orders", ("N6_launchers",)),
+    ("G3", "Never kill by name", ("N6_launchers",)),
+    ("G4", "Public material never names projector model", ("N5_public_hygiene", "master_settings")),
+    ("G5", "VP-V copyright + GPL-3.0-only; Bill untouched", ("N5_public_hygiene",)),
+    ("G6", "Never commit film frames or secrets", ("N5_public_hygiene",)),
+    ("G7", "No cloud compute / disabled workflows", ("N5_public_hygiene",)),
+    ("G8", "Publishing artifacts policy", ("N5_public_hygiene",)),
+    ("H1", "Original pathway = Bill byte-for-byte", ("hook_gating",)),
+    ("H2", "Bill files get gated inert call sites only", ("hook_gating",)),
+    ("H3", "Getting out of Bill's code / footprint ratchet", ("footprint_budget",)),
+    ("H4", "Overlaps with Bill = either/or setting", ("config_placement",)),
+    ("H5", "Divergences PR-worthy or match Bill", ("hook_gating", "footprint_budget")),
+    ("H6", "PRs only with owner approval", ("N5_public_hygiene",)),
+    ("H7", "Minimal libplacebo fork tracking upstream", ("hook_gating",)),
+]
+
 # The PY lane (opt-in, see the module docstring): the whole lane is one entry with a 3600 s limit (the checkers have 600 s).
 PY_LANE = ("py_suites", "run_py_suites.py", [], False)
 
@@ -56,13 +160,15 @@ def run_one(root, tools_dir, name, script, args, since_ok, since, timeout=None):
     path = os.path.join(tools_dir, script)
     if not os.path.isfile(path):
         return {"name": name, "status": "SKIP", "rc": None, "note": "absent in this tree", "tail": []}
-    cmd = [sys.executable, "-I", path, "--root", root] if script not in ("check_module_manifests.py", "check_test_categories.py",
-                                                                        "vp_footprint.py", "check_config_placement.py") else [sys.executable, "-I", path]
+    cmd = [sys.executable, "-I", path, "--root", root] if script not in NO_ROOT_SCRIPTS else [sys.executable, "-I", path]
     if script == "vp_footprint.py":
         cmd += ["--repo", root]
     cmd += list(args)
-    if since and since_ok:
-        cmd += ["--since", since]
+    if since:
+        if script == "check_test_tamper.py":
+            cmd += ["--base", since]
+        elif since_ok:
+            cmd += ["--since", since]
     t0 = time.time()
     try:
         r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
@@ -76,10 +182,44 @@ def run_one(root, tools_dir, name, script, args, since_ok, since, timeout=None):
     return {"name": name, "status": status, "rc": rc, "note": "%.0f s" % (time.time() - t0), "tail": lines[-6:] if rc else lines[-1:]}
 
 
-def run_all(root, tools=None, since=None, only=None, out=None):
+def format_doc124_table(results):
+    """Build per-doc-124 P-id (A1..H7) compliance summary lines from checker results."""
+    by_name = {r["name"]: r["status"] for r in results}
+    lines = [
+        "doc 124 compliance summary (A1..H7):",
+        "P-id  Status            Checkers",
+    ]
+    for pid, _title, checkers in DOC124_PRINCIPLE_MAP:
+        statuses = [(c, by_name[c]) for c in checkers if c in by_name]
+        if not statuses:
+            agg = "NOT-RUN"
+            detail = ", ".join(checkers) + " (not selected)"
+        else:
+            vals = [s for _, s in statuses]
+            if "ERROR" in vals:
+                agg = "ERROR"
+            elif "FAIL" in vals:
+                agg = "FAIL"
+            elif all(s == "SKIP" for s in vals):
+                agg = "SKIP (absent)"
+            elif "SKIP" in vals:
+                nsk = sum(1 for s in vals if s == "SKIP")
+                agg = "PASS (%d skipped)" % nsk
+            else:
+                agg = "PASS"
+            detail = ", ".join("%s=%s" % (c, s) for c, s in statuses)
+        lines.append("%-5s %-17s %s" % (pid, agg, detail))
+    return lines
+
+
+def run_all(root, tools=None, since=None, only=None, out=None, full_scan=False):
     tools_dir = os.path.join(root, "tools")
+    if tools is None:
+        selected_tools = TOOLS + FULL_SCAN_TOOLS if full_scan else TOOLS
+    else:
+        selected_tools = tools
     results = []
-    for name, script, args, since_ok in (tools or TOOLS):
+    for name, script, args, since_ok in selected_tools:
         if only and name not in only:
             continue
         results.append(run_one(root, tools_dir, name, script, args, since_ok, since))
@@ -87,13 +227,16 @@ def run_all(root, tools=None, since=None, only=None, out=None):
     for r in results:
         if r["rc"] is not None:
             worst = max(worst, 2 if r["rc"] not in (0, 1) else r["rc"])
-    lines = ["compliance run: root %s%s" % (root, (", since " + since) if since else "")]
+    mode_tag = " [full-scan]" if full_scan else ""
+    lines = ["compliance run%s: root %s%s" % (mode_tag, root, (", since " + since) if since else "")]
     for r in results:
         lines.append("%-17s %-5s rc=%s %s" % (r["name"], r["status"], r["rc"], r["note"]))
     for r in results:
         if r["status"] in ("FAIL", "ERROR"):
             lines.append("-- %s" % r["name"])
             lines.extend("   " + x[:220] for x in r["tail"])
+    if full_scan:
+        lines.extend(format_doc124_table(results))
     npass = sum(1 for r in results if r["status"] == "PASS")
     lines.append("compliance: %d pass, %d fail, %d error, %d skipped (absent); exit %d" % (
         npass, sum(1 for r in results if r["status"] == "FAIL"), sum(1 for r in results if r["status"] == "ERROR"),
@@ -107,9 +250,10 @@ def run_all(root, tools=None, since=None, only=None, out=None):
 
 
 def selftest_failures():
-    """Names of the failed selftest checks (empty when all pass): unique TOOLS names, and run_all() on stub tools in a temp
-    root for every outcome (clean, violation rc 1, error rc 2, crash rc 7, absent script = SKIP, --only, --since only to the
-    tools that take it) with the exact worst exit code and summary text."""
+    """Names of the failed selftest checks (empty when all pass): unique TOOLS + FULL_SCAN_TOOLS names, and run_all()
+    on stub tools in a temp root for every outcome (clean, violation rc 1, error rc 2, crash rc 7, absent script = SKIP,
+    --only, --since only to the tools that take it, --since -> --base for check_test_tamper.py, --full-scan P-id table)
+    with the exact worst exit code and summary text."""
     import shutil
     import tempfile
     failed = []
@@ -117,7 +261,8 @@ def selftest_failures():
     def check(name, cond):
         if not cond:
             failed.append(name)
-    check("TOOLS names are unique", len(TOOLS) == len({t[0] for t in TOOLS}))
+    all_tools = TOOLS + FULL_SCAN_TOOLS
+    check("TOOLS + FULL_SCAN_TOOLS names are unique", len(all_tools) == len({t[0] for t in all_tools}))
     root = tempfile.mkdtemp()
     try:
         os.makedirs(os.path.join(root, "tools"))
@@ -130,12 +275,15 @@ def selftest_failures():
             body = "import sys\nprint('stub %s')\n" % name
             if record:
                 body += "open(sys.argv[0] + '.args', 'w').write(' '.join(sys.argv[1:]))\n"
-            with open(os.path.join(root, "tools", name + ".py"), "w", newline="\n") as fh:
+            path = os.path.join(root, "tools", name + ".py")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", newline="\n") as fh:
                 fh.write(body + "sys.exit(%d)\n" % code)
-        for name, code in (("ok", 0), ("bad", 1), ("err", 2), ("crash", 7)):
+        for name, code in (("ok", 0), ("bad", 1), ("err", 2), ("crash", 7), ("check_test_tamper", 0)):
             stub(name, code, record=True)
         tools = {n: (n, n + ".py", [], n == "ok") for n in ("ok", "bad", "err", "crash")}
         tools["gone"] = ("gone", "gone.py", [], False)
+        tools["tamper"] = ("test_tamper", "check_test_tamper.py", ["--strict"], False)
         t = lambda *names: [tools[n] for n in names]
         rc, text = run_all(root, t("ok"))
         check("clean run exits 0 with one pass", rc == 0 and "1 pass, 0 fail, 0 error, 0 skipped (absent); exit 0" in text)
@@ -158,11 +306,18 @@ def selftest_failures():
         out = os.path.join(root, "out", "summary.txt")
         run_all(root, t("ok"), out=out)
         check("--out writes the summary", os.path.isfile(out) and "compliance:" in slurp(out))
-        run_all(root, t("ok", "bad"), since="abc123")
+        run_all(root, t("ok", "bad", "tamper"), since="abc123")
         ok_args = slurp(os.path.join(root, "tools", "ok.py.args"))
         bad_args = slurp(os.path.join(root, "tools", "bad.py.args"))
+        tamper_args = slurp(os.path.join(root, "tools", "check_test_tamper.py.args"))
         check("--since goes to a tool that takes it, with --root", "--since abc123" in ok_args and "--root" in ok_args)
         check("--since is not passed to a tool that does not", "--since" not in bad_args)
+        check("--since forwards --base to check_test_tamper.py", "--base abc123" in tamper_args and "--since" not in tamper_args)
+        run_all(root, t("tamper"), since=None)
+        tamper_no_since = slurp(os.path.join(root, "tools", "check_test_tamper.py.args"))
+        check("without --since check_test_tamper.py omits --base", "--base" not in tamper_no_since)
+        rc, text = run_all(root, [("hook_gating", "ok.py", [], True)], full_scan=True)
+        check("--full-scan prints doc 124 summary table", rc == 0 and "doc 124 compliance summary (A1..H7):" in text and "\nH2 " in text)
     finally:
         shutil.rmtree(root, True)
     return failed
@@ -174,6 +329,8 @@ def main(argv=None):
     ap.add_argument("--out", help="summary file (default: print only)")
     ap.add_argument("--since")
     ap.add_argument("--only", help="comma-separated checker names")
+    ap.add_argument("--full-scan", action="store_true",
+                    help="S-4b full doc 124 scan (adds slot_matrix, vpv_tiers, dimensions, pairwise, seed_module_readmes, record_hygiene + P-id table)")
     ap.add_argument("--py-lane", action="store_true", help="also run the PY lane (needs the x64 Release build)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--selftest", action="store_true")
@@ -184,11 +341,12 @@ def main(argv=None):
             print("selftest FAILED check: " + name)
         print("selftest run_compliance %s" % ("ok" if not failed else "FAIL"))
         return 0 if not failed else 2
+    selected = list(TOOLS) + (list(FULL_SCAN_TOOLS) if a.full_scan else []) + ([PY_LANE] if a.py_lane else [])
     if a.list:
-        for t in TOOLS + ([PY_LANE] if a.py_lane else []):
+        for t in selected:
             print("%-17s %s" % (t[0], t[1]))
         return 0
-    worst, text = run_all(a.root, TOOLS + [PY_LANE] if a.py_lane else None, a.since, set(a.only.split(",")) if a.only else None, a.out)
+    worst, text = run_all(a.root, selected, a.since, set(a.only.split(",")) if a.only else None, a.out, full_scan=a.full_scan)
     sys.stdout.write(text)
     return worst
 

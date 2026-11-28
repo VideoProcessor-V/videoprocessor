@@ -174,7 +174,7 @@ namespace VideoProcessorTest
 					if (mode == 1) Assert::IsTrue(warp.GlobalFromEngine(), L"the engine's global was used");
 					readGlobal(warp, g[mode]);
 				}
-				if (!engine) { Logger::WriteMessage("optical flow engine unavailable: not run\n"); return; }
+				if (!engine) return;
 				char line[240];
 				snprintf(line, sizeof(line), "pan %2d px: search (%.2f, %.2f) px z %.2f; engine (%.2f, %.2f) px z %.2f\n",
 					dx, g[0][0] * 8.0f, g[0][1] * 8.0f, g[0][2], g[1][0] * 8.0f, g[1][1] * 8.0f, g[1][2]);

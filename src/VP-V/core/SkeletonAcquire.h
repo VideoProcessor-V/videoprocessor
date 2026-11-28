@@ -288,6 +288,9 @@ struct OwnerFill {
     // requester (a static string; null = unnamed). Both only feed the window's existing ceiling notice (ActiveAheadDemands).
     uint16_t aheadAsked = 0;
     const char* aheadBy = nullptr;
+    // Optional activation predicate (B-04 / W6-3d): when set, aheadDepth is active only while aheadActive(host) returns true.
+    // Null = unconditional (default for all other fills).
+    std::function<bool(const void*)> aheadActive;
 };
 
 // The lane's slots as the first G2 source (SkeletonAcquireLane.h binds it). Default variant only.
@@ -747,7 +750,8 @@ public:
                 c.measured = true;
             }
             c.cls = f.jobClass;
-            c.declaredDepth = f.aheadDepth;
+            const bool activeAhead = !f.aheadActive || f.aheadActive(host_);
+            c.declaredDepth = activeAhead ? f.aheadDepth : 0;
             n.costs.push_back(c);
         }
         if (gpuOnly)
@@ -776,7 +780,21 @@ public:
         const char* by = nullptr;   // the requester (OwnerFill::aheadBy), null = unnamed
     };
     // Lock-free O(1) fast check (K#10): true iff ActiveAheadDemands() would be non-empty.
-    bool HasAheadDemands() const { return hasAheadDemands_.load(std::memory_order_acquire); }
+    bool HasAheadDemands() const
+    {
+        if (hasAheadDemands_.load(std::memory_order_acquire))
+            return true;
+        if (!hasConditionalAhead_.load(std::memory_order_acquire))
+            return false;
+        std::lock_guard<std::mutex> g(mutex_);
+        for (const auto& kv : MergedOwnersLocked()) {
+            if (kv.second->aheadDepth == 0)
+                continue;
+            if (!kv.second->aheadActive || kv.second->aheadActive(host_))
+                return true;
+        }
+        return false;
+    }
     // The kAheadNeed term's input: every registered fill (lane fill shadowing a module's) declaring an ahead depth > 0, ordered
     // by owner key. Empty = no consumer (aheadCompute stays 0 / NoConsumer upstream).
     std::vector<AheadDemand> ActiveAheadDemands() const
@@ -785,6 +803,8 @@ public:
         std::vector<AheadDemand> out;
         for (const auto& kv : MergedOwnersLocked()) {
             if (kv.second->aheadDepth == 0)
+                continue;
+            if (kv.second->aheadActive && !kv.second->aheadActive(host_))
                 continue;
             AheadDemand d;
             d.id = uint16_t(kv.first >> 1);
@@ -795,6 +815,13 @@ public:
             out.push_back(d);
         }
         return out;
+    }
+    // Read-only admission probe matching CheckAheadAdmittedLocked (mutates zero counters and zero lastCause_ entries).
+    bool WouldAdmitAhead(ProductId id, uint64_t seq, const VariantKey& v = VariantKey()) const
+    {
+        std::lock_guard<std::mutex> g(mutex_);
+        AcquireCause cause = AcquireCause::None;
+        return CheckAheadAdmittedLocked(id, seq, v, cause);
     }
     // The plan the admission made (S3's PlanAhead / the interim PlanAheadLadder): an Acquire that would FILL a frame further ahead
     // of the render frame than its product's planned depth is NotPlannedAhead (visible, counted; the frame is made at its render).
@@ -1551,13 +1578,23 @@ private:
 
     void RefreshHasAheadDemandsLocked()
     {
-        bool any = false;
+        bool uncond = false;
+        bool cond = false;
+        auto visit = [&](const OwnerFill& f) {
+            if (f.aheadDepth == 0)
+                return;
+            if (f.aheadActive)
+                cond = true;
+            else
+                uncond = true;
+        };
         for (const auto& kv : laneOwners_)
-            if (kv.second.aheadDepth > 0) { any = true; break; }
-        if (!any)
-            for (const auto& kv : owners_)
-                if (laneOwners_.find(kv.first) == laneOwners_.end() && kv.second.aheadDepth > 0) { any = true; break; }
-        hasAheadDemands_.store(any, std::memory_order_release);
+            visit(kv.second);
+        for (const auto& kv : owners_)
+            if (laneOwners_.find(kv.first) == laneOwners_.end())
+                visit(kv.second);
+        hasAheadDemands_.store(uncond, std::memory_order_release);
+        hasConditionalAhead_.store(cond, std::memory_order_release);
     }
 
     Registration Register(ProductId id, AcquireForm form, const std::string& unit, OwnerFill fill, bool replace)
@@ -1713,7 +1750,8 @@ private:
     std::condition_variable cv_;
     std::map<uint32_t, OwnerFill> owners_;        // module registrations
     std::map<uint32_t, OwnerFill> laneOwners_;    // the bound lane's fills (precedence while bound)
-    std::atomic<bool> hasAheadDemands_{ false };  // K#10: mirrors ActiveAheadDemands() non-empty
+    std::atomic<bool> hasAheadDemands_{ false };  // K#10: mirrors unconditional ActiveAheadDemands() non-empty
+    std::atomic<bool> hasConditionalAhead_{ false };  // B-04: at least one fill declares aheadDepth > 0 with aheadActive predicate
     std::thread::id renderThread_;                // none = every thread counts as the render thread
     uint64_t laneBinds_ = 0;
     uint64_t seals_ = 0;

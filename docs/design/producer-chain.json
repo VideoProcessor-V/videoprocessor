@@ -1,10 +1,10 @@
 {
  "schema": 1,
  "counts": {
-  "R": 21,
+  "R": 23,
   "X": 7,
   "N": 9,
-  "NP": 31
+  "NP": 29
  },
  "products": [
   {
@@ -17,11 +17,13 @@
    "noOfaSubstitute": null,
    "shortQueueSubstitute": null,
    "lane": "-",
-   "producer_files": [],
-   "producer_text": "",
+   "producer_files": [
+    "scaling/rebase/RebaseOwnerFills.cpp"
+   ],
+   "producer_text": "rebase decision owner fill (Acquire)",
    "reserved": false,
-   "no_producer": true,
-   "no_producer_owner": "held by scaling/rebase (decision record, no skeleton fill); 102b trigger: P6 entrance-ahead producer row below",
+   "no_producer": false,
+   "no_producer_owner": "",
    "edges": []
   },
   {
@@ -283,11 +285,13 @@
    "noOfaSubstitute": null,
    "shortQueueSubstitute": null,
    "lane": "-",
-   "producer_files": [],
-   "producer_text": "entrance B-ahead",
+   "producer_files": [
+    "scaling/rebase/RebaseOwnerFills.cpp"
+   ],
+   "producer_text": "entrance B-ahead owner fill (Acquire)",
    "reserved": false,
-   "no_producer": true,
-   "no_producer_owner": "OWNER GAP: no lane in refs/129; 102b PRODUCER-NP-P6 (new row): trigger = the entrance-ahead owner fill is scheduled on the skeleton (scaling/rebase, product.entrance)",
+   "no_producer": false,
+   "no_producer_owner": "",
    "edges": [
     {
      "input": "kP0RebaseDecision",
@@ -296,10 +300,16 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "NP",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "scaling/rebase/RebaseOwnerFills.cpp",
+       435,
+       "const VpSkeleton::AcquireResult rP0 = memo.Acquire(VpSkeleton::kP0RebaseDecision, req.seq, VpSkeleton::Acquire"
+      ]
+     ],
      "kind": "",
-     "note": "no production producer",
+     "note": "",
      "interim": ""
     },
     {
@@ -309,10 +319,16 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "NP",
-     "evidence": [],
+     "status": "R",
+     "evidence": [
+      [
+       "scaling/rebase/RebaseOwnerFills.cpp",
+       453,
+       "const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::Acquir"
+      ]
+     ],
      "kind": "",
-     "note": "no production producer",
+     "note": "",
      "interim": ""
     }
    ]
@@ -548,12 +564,12 @@
      "evidence": [
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       804,
+       819,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ],
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       923,
+       943,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -675,7 +691,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       563,
+       580,
        "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
       ]
      ],
@@ -694,7 +710,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       612,
+       642,
        "const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);"
       ]
      ],
@@ -1457,7 +1473,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2459,
+       2464,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1476,12 +1492,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/CodingEvidence.cpp",
-       950,
+       976,
        "const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acqu"
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2481,
+       2486,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1500,7 +1516,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       291,
+       295,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],

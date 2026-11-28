@@ -121,6 +121,7 @@
     <ClInclude Include="RefreshKey.h" />
     <ClInclude Include="microsoft_directshow\DirectShowRatePolicy.h" />
     <ClInclude Include="..\VP-V\modules\scaling\rebase\KernelInverse.h" />
+    <ClInclude Include="..\VP-V\modules\scaling\rebase\RebaseOwnerFills.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\DolbyVisionTunnelGate.h" />
     <ClInclude Include="DolbyVisionTunnelPresentation.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\HdrInferenceSignalBuilder.h" />
@@ -231,6 +232,7 @@
     <ClCompile Include="..\VP-V\modules\input\source_analysis\SourceResolutionDetector.cpp" />
     <ClCompile Include="..\VP-V\modules\input\source_analysis\regions\CodingEvidence.cpp" />
     <ClCompile Include="..\VP-V\modules\scaling\rebase\KernelInverse.cpp" />
+    <ClCompile Include="..\VP-V\modules\scaling\rebase\RebaseOwnerFills.cpp" />
     <ClCompile Include="dv_loopback\DvLoopbackAnalyzer.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\RawCaptureRecorder.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\CTwoPlane420VideoFrameFormatter.cpp" />

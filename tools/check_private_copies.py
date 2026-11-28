@@ -184,6 +184,8 @@ def registration_owner_folders(root):
 
 # Rule b: product -> accessor regex (a consumer reads the product through one of these).
 ACCESSOR = {
+    "kP0RebaseDecision": r"Acquire\(\s*(VpSkeleton::)?kP0RebaseDecision|RebaseOwnerFills|DecisionOf",
+    "kP6EntranceAhead": r"Acquire\(\s*(VpSkeleton::)?kP6EntranceAhead|OwnedEntranceOf|RebaseOwnerFills",
     "kP10GrainSplit": r"Acquire\(\s*(VpSkeleton::)?kP10GrainSplit|GrainSplit::Gpu|\bgrain\.(Gpu|Cpu)\b|GrainPlane|GrainSplit::View|ViewGlsl|\bgrainSplit\b|\bparams\.grain\b",
     "kP11RegionBlockStats": r"RegionBlockStats|\bblockStats\b|\bregionBlock\w*",
     "kP12LightLevel": r"LightLevel|\blightLevel\b",
