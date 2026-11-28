@@ -287,6 +287,60 @@ namespace VideoProcessorTest
 			Assert::IsFalse(quantDisagreed, L"quantization-floor rounding wobble must not false-trigger disagreement");
 		}
 
+		TEST_METHOD(TheFitRefinementsLineShowsEverySwitchThatIsOn)
+		{
+			// H1 / H3: a fitter refinement that is on changes what the camera publishes, so it is never silent.
+			CameraLink::FitCounters c;
+			Assert::IsTrue(CameraLink::FitRefinementsLine(c, false, false, false, false).empty(), L"all off: no line");
+			c.shearStepBack.store(7);
+			const std::string g = CameraLink::FitRefinementsLine(c, true, false, false, false);
+			Assert::IsTrue(g.find("shear/dipole guard (7 fits stepped back") != std::string::npos, L"the guard with its step-back count");
+			const std::string all = CameraLink::FitRefinementsLine(c, true, true, true, true);
+			for (const char* part : { "shear/dipole guard", "water block exclusion", "dynamic-texture detector", "static-camera hypothesis" })
+				Assert::IsTrue(all.find(part) != std::string::npos, L"each refinement that is on is named");
+			Assert::IsTrue(all.back() != ';', L"no trailing separator");
+		}
+
+		TEST_METHOD(GrainyExactFitIsNotAPhotometricDisagreement)
+		{
+			// M1 (camera audit 2026-11-28): an EXACT model on a grainy pair (grain sigma ~4 codes per frame, the content mix's
+			// 24p film) must not be called a brightness-constancy failure. A real refine over the true translation measures the
+			// grain's own cost and robust sigma; the verdict sees them on the "already at the optimum" exit (FellBackNoImprovement).
+			// Before M1 the absolute 8 codes^2 floor flagged it (demoting the record to Ambiguous); now the cost is compared with the
+			// Huber knee cost at the refine's own sigma. Positive control: a structured residual above the knee cost still flags.
+			const int w = 480, h = 270;
+			const double s = 2.0, tx = 3.0, ty = -1.0;
+			const double grainAmp = 4.0 * std::sqrt(3.0);   // uniform +-amp: sigma = amp / sqrt(3) = 4 codes per frame
+			const std::vector<R3Scenes::Wave> waves = R3Scenes::MakeWaves(11, s, 90.0);
+			const std::vector<uint8_t> a = R3Scenes::To8(R3Scenes::RenderD(w, h, s, std::vector<R3Scenes::Layer>(1, R3Scenes::Shifted(waves, 0, 0)), 1.0, 0.0, 21, grainAmp));
+			const std::vector<uint8_t> b = R3Scenes::To8(R3Scenes::RenderD(w, h, s, std::vector<R3Scenes::Layer>(1, R3Scenes::Shifted(waves, tx, ty)), 1.0, 0.0, 22, grainAmp));
+			const Params exact = R3Scenes::Translation(tx, ty);
+			InlierMask none;
+			const RefineResult real = PhotometricRefine(exact, R3Scenes::View8(a, b, w, h, s), R3Scenes::Pic(static_cast<int>(w * s), static_cast<int>(h * s)), none);
+			Assert::IsTrue(real.status == RefineStatus::Refined || real.status == RefineStatus::FellBackNoImprovement, L"the refine ran on the grainy pair");
+			Assert::IsTrue(real.robustSigma > 4.0, L"the grain's temporal residual sigma is above 4 codes (two frames of sigma 4)");
+			Assert::IsTrue(real.residualBefore > kPhotometricBrightnessFloorCodes2, L"the grain alone costs more than the old absolute floor (8 codes^2)");
+			bool realDisagreed = true;
+			(void)PhotometricVerdict(exact, real, 0.25, &realDisagreed);
+			Assert::IsFalse(realDisagreed, L"the real refine of an exact grainy fit is not a disagreement");
+
+			RefineResult atOptimum = real;   // the exact fit's own exit when the refine finds nothing better
+			atOptimum.status = RefineStatus::FellBackNoImprovement;
+			atOptimum.model = exact;
+			atOptimum.correctionPx = 0.0;
+			atOptimum.residualAfter = real.residualBefore;
+			atOptimum.residualBefore = real.residualBefore;
+			bool optDisagreed = true;
+			(void)PhotometricVerdict(exact, atOptimum, 0.25, &optDisagreed);
+			Assert::IsFalse(optDisagreed, L"grain at the optimum is noise, not a brightness-constancy failure (M1)");
+
+			RefineResult structured = atOptimum;   // the same sigma, a cost well above the knee: structure the model leaves behind
+			structured.residualAfter = structured.residualBefore = 1.5 * kPhotometricKneeCostPerSigma2 * real.robustSigma * real.robustSigma;
+			bool structDisagreed = false;
+			(void)PhotometricVerdict(exact, structured, 0.25, &structDisagreed);
+			Assert::IsTrue(structDisagreed, L"a residual above the Huber knee cost at the refine's own sigma still flags");
+		}
+
 		TEST_METHOD(EachOutcomeHasItsCounterAndTheLineAndDecisionsShowThem)
 		{
 			using O = PhotometricOutcome;
