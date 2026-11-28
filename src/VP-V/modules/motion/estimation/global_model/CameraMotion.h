@@ -34,9 +34,6 @@ namespace CameraModel
 	constexpr uint8_t kVerdictStaticCamera = 2;   // Ambiguous because the static (identity) model explains the background as well as the fit (Config::staticCamera)
 	constexpr uint8_t kVerdictPhotometricDisagreement = 4;   // Ambiguous because R3 pixel-domain verification disagreed with the vector fit (CE-WATER-C3)
 	constexpr uint8_t kVerdictAnyDemotion = kVerdictDynamicTexture | kVerdictStaticCamera | kVerdictPhotometricDisagreement;
-	// Informational, NOT a demotion: the C4 shear/dipole guard (Config::shearDipoleGuard) stepped the model back to Similarity /
-	// Translation on this record (H1, camera audit 2026-11-28). Never part of kVerdictAnyDemotion.
-	constexpr uint8_t kVerdictShearStepBack = 8;
 
 	enum class ModelType : uint8_t { None, Translation, Similarity, Affine, Homography };
 
