@@ -272,7 +272,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
         led.renderAheadActive = RenderAheadActive() && renderAheadSchedule.Active();
         led.renderAheadNextVsyncSeconds = led.renderAheadActive ? renderAheadSchedule.NextVsync() : 0.0;
         led.sourceSequence = sourceSequence;
-        led.trustedPicture = &hdrTrustedPicture; led.dvMetadata = (!pipelineSlots.OriginalPathway() && convertedPayload) ? &convertedPayload->dolby : nullptr;
+        led.trustedPicture = &hdrTrustedPicture; led.dvMetadata = DvHostFidelity::EffectiveDvMetadataForStage(pipelineSlots.OriginalPathway(), dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr);
         led.subtitle = &subtitleBoxResult;
         led.sourceWidth = width;
         led.sourceHeight = height;
@@ -566,7 +566,7 @@ void LibplaceboVideoRenderer::Impl::CollectFrameHooks(pl_frame& baseTarget, pl_f
     }
     frameParams = renderParams;
     if (!pipelineSlots.OriginalPathway() && dvVpMapping && dvStage.HasAuthoritativeDvL1()) frameParams.peak_detect_params = nullptr;
-    else if (!pipelineSlots.OriginalPathway() && convertedPayload) dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, &convertedPayload->dolby, width, height, frameParams);
+    else if (const DolbyVisionTunnelFrameMetadata* l5Dm = DvHostFidelity::EffectiveDvMetadataForStage(pipelineSlots.OriginalPathway(), dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr)) dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, l5Dm, width, height, frameParams, &renderImage.crop);
     // CF1-FIN SHOULD B: saturation is replaced only while appearance is ACTIVE this frame. PostLoad forced the step off for a
     // configured appearance; a frame where the pass is not active (a calibration LUT before it) gets the user's saturation
     // back, and the Fallbacks row follows the frame. Never on the Original pathway (saturationReplaced is false there).
