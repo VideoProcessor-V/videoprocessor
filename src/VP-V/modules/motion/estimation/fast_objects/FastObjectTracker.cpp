@@ -124,6 +124,7 @@ namespace FastObjects
 		out.diag.scanSkippedDormant = d.scanSkippedDormant;
 		out.diag.usedCameraFallback = d.usedCameraFallback;
 		out.diag.sharedCameraUnusable = d.sharedCameraUnusable;
+		out.diag.usedNoiseStandIn = d.usedNoiseStandIn;
 		out.diag.detectionLagFrames = d.detectionLagFrames;
 		out.diag.noiseSigmaEst = d.noiseSigmaEst;
 		out.diag.clutterOverflowCount = totalClutterOverflows_;
@@ -362,6 +363,7 @@ namespace FastObjects
 			stageA.abstainReason |= AbstainReason::NoSharedNoise;
 			stageAOk = false;
 		}
+		stageA.usedNoiseStandIn = effResidual.grainVarMap == nullptr && effResidual.uniformGrainSigma < 0.0 && cfg.evaluationNoiseStandIn;
 		if (outStageA)
 			*outStageA = stageA;
 		return PostStageA(cfg, in, effResidual, stageA, stageAOk, activeTier, sharedUnusable, lag);
@@ -380,6 +382,7 @@ namespace FastObjects
 		rec.abstainReason = stageA.abstainReason;
 		rec.usedCameraFallback = stageA.usedCameraFallback;
 		rec.sharedCameraUnusable = sharedCameraUnusable;
+		rec.usedNoiseStandIn = stageAOk && stageA.usedNoiseStandIn;
 		rec.detectionLagFrames = lagFrames;
 		rec.noiseSigmaEst = stageA.noiseSigmaEst;
 		rec.valid = true;
@@ -675,7 +678,8 @@ namespace FastObjects
 		const Config& cfg,
 		const TrackerFrameInput& in,
 		const TrackerRefinePlanes* refinePlanes,
-		FastObjectTrackSet& outTrackSet)
+		FastObjectTrackSet& outTrackSet,
+		ResidualOutput* outStageA)
 	{
 		if (CheckFastOffGate(cfg, &outTrackSet))
 		{
@@ -684,7 +688,7 @@ namespace FastObjects
 		}
 		const bool havePrevious = hasLastPushedFrame_;
 		const uint64_t previous = lastPushedFrame_;
-		const bool pushed = PushFrame(cfg, in, nullptr);
+		const bool pushed = PushFrame(cfg, in, outStageA);
 
 		const bool causalStageA = in.residual.causalTwoBack;
 		if (causalStageA || !pushed)

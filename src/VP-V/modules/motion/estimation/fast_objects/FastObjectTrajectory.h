@@ -163,6 +163,55 @@ namespace FastObjects
 
 		// Diagnostic accessors (read-only).
 		const SessionBallPrior& Prior() const { return sessionPrior_; }
+		// Diagnostics only (truth-set harness): the live track records after the latest PushFrame.
+		struct DebugTrack
+		{
+			uint32_t id = 0;
+			bool confirmed = false;
+			int historyCount = 0;
+			uint32_t coastFrames = 0;
+			uint64_t lastFrame = 0;
+			float lastCx = 0.0f, lastCy = 0.0f, lastRadius = 0.0f, lastIntSnr = 0.0f;
+			uint8_t lastType = 0;
+			bool occludedByP8 = false;
+		};
+		uint32_t DebugTracks(DebugTrack* out, uint32_t cap) const
+		{
+			uint32_t n = 0;
+			for (uint32_t i = 0; i < kMaxTracksHardCap && n < cap; ++i)
+			{
+				const TrackRecord& t = tracks_[i];
+				if (!t.active || t.historyCount <= 0)
+					continue;
+				DebugTrack& d = out[n++];
+				const TrackPoint& p = t.history[t.historyCount - 1];
+				d.id = t.id;
+				d.confirmed = t.confirmed;
+				d.historyCount = t.historyCount;
+				d.coastFrames = t.coastFrames;
+				d.lastFrame = p.frameIndex;
+				d.lastCx = p.blob.cx;
+				d.lastCy = p.blob.cy;
+				d.lastRadius = p.blob.radiusPx;
+				d.lastIntSnr = p.blob.intSnr;
+				d.lastType = static_cast<uint8_t>(t.lastType);
+				d.occludedByP8 = t.occludedByP8;
+			}
+			return n;
+		}
+		uint32_t LastBirthsRefused() const { return lastBirthsRefused_; }
+		// Diagnostics only: (track, blob) pairs within 4 radii + 8 px of the prediction that a gate refused in the latest
+		// association (reason 1 polarity, 2 birth radius, 3 max jump, 4 long-jump SNR, 5 streak axis, 6 kinematic chi2,
+		// 7 flux, 8 radius).
+		struct DebugReject
+		{
+			uint32_t trackId = 0;
+			uint32_t blob = 0;
+			uint8_t reason = 0;
+			int history = 0;
+		};
+		static constexpr uint32_t kDebugRejectCap = 64;
+		uint32_t DebugRejects(const DebugReject** out) const { *out = debugRejects_; return debugRejectCount_; }
 		float HotspotHeatAt(float x, float y, const CameraModel::Rect& picture) const;
 
 	private:
@@ -245,6 +294,8 @@ namespace FastObjects
 		float hotspotHeat_[kHotspotGridCells];
 		SessionBallPrior sessionPrior_;
 		uint32_t lastHotspotSuppressed_ = 0;
-		uint32_t lastBirthsRefused_ = 0;   // births refused at the live-track cap in the latest frame
+		uint32_t lastBirthsRefused_ = 0;
+		DebugReject debugRejects_[kDebugRejectCap];
+		uint32_t debugRejectCount_ = 0;   // births refused at the live-track cap in the latest frame
 	};
 }

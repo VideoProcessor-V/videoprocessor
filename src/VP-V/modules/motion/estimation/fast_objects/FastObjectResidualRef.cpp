@@ -1201,6 +1201,7 @@ namespace FastObjects
 			baseDiffVarLuma = std::fmax(madDiffSigma * madDiffSigma, twoSigmaQ2);
 		}
 		out.noiseSigmaEst = static_cast<float>(std::sqrt(baseDiffVarLuma));
+		out.usedNoiseStandIn = needMadLuma;   // the private MAD floor ran (evaluation only: the tracker refuses it in production)
 
 		double baseDiffVarCb = baseDiffVarLuma;
 		double baseDiffVarCr = baseDiffVarLuma;

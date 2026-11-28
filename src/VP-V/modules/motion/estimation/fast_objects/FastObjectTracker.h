@@ -102,17 +102,21 @@ namespace FastObjects
 		// has its t+1 observation in the ring (look-ahead: Valid possible). outTrackSet.frameIndex names the resolved frame;
 		// refinePlanes must be the (t, t+1) planes of THAT frame. With causal Stage A (in.residual.causalTwoBack) it resolves
 		// in.frameIndex itself (tracks at most Predicted). The first frame has nothing to resolve: false, CausalNoLookAhead.
+		// outStageA (optional) receives the Stage A result of in.frameIndex (the PUSHED frame, not the resolved one).
 		bool ProcessFrame(
 			const Config& cfg,
 			const TrackerFrameInput& in,
 			const TrackerRefinePlanes* refinePlanes,
-			FastObjectTrackSet& outTrackSet);
+			FastObjectTrackSet& outTrackSet,
+			ResidualOutput* outStageA = nullptr);
 
 		// Read-only scheduler/diagnostic inspection.
 		SchedulerMode CurrentMode() const { return currentMode_; }
 		uint32_t QuietFrames() const { return quietFrames_; }
 		uint32_t TotalClutterOverflows() const { return totalClutterOverflows_; }
 		const TrajectoryTracker& Trajectory() const { return trajectory_; }
+		// Read-only Stage A scratch of the last CPU PushFrame (z map, sample mask, large-object blocks): diagnostics only.
+		const ResidualWorkspace& StageAWorkspace() const { return residualWs_; }
 		// The quiet-frame count that sends the scheduler to Dormant at pair duration dtSec (M4; 0 = never, dt unknown).
 		static uint32_t DormantIdleFramesFor(const Config& cfg, double dtSec);
 
@@ -128,6 +132,7 @@ namespace FastObjects
 			bool scanSkippedDormant = false;
 			bool usedCameraFallback = false;
 			bool sharedCameraUnusable = false;
+			bool usedNoiseStandIn = false;
 			bool repeatFrame = false;
 			uint32_t detectionLagFrames = 0;
 			float noiseSigmaEst = 0.0f;
