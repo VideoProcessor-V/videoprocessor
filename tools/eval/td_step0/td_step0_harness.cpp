@@ -1,0 +1,1473 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// TD v2 Step 0 measurement harness (design: gemini-handoff reviews\2026-11-28_td-step0-harness-design.md).
+// Standalone tool: links the production TD v2 headers UNCHANGED (TdV2ReferenceEngine, TdV2Chroma, TdV2FrameRole,
+// TdV2StandIns, GrainSplit), so every engine arm is the production CPU reference engine. Built by build_harness.cmd
+// (one translation unit, the v142 toolset and flags of the test project).
+//
+// Inputs: a key=value config written by run_harness.py from prep.py's labels (window, true peaks/refs) and frames.csv.
+// Reads D:\testclips strictly read-only via an ffmpeg rawvideo pipe; writes only per-cell statistics (no pixels).
+//
+// Pass 1: the production blind frame-role detector (AlignedSharpnessA2e, as TdV2RealClipEvalTests) over the decoded
+//         range -> blind peaks (+ the old harness's forced peak every kContractBackRefs frames).
+// Pass 2: per frame, shared inputs once (grain split, motion to each needed reference), then every selected arm:
+//         engine arms (production ProcessFrame with blind or TRUE references), oracle arms (c from the master),
+//         and the per-cell LS oracle. Window frames are scored per 16x16 cell.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <VP-V/modules/repair/grain_split/GrainSplit.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRole.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
+
+// GPU mode (production TdV2GpuEngine / TdV2ChromaGpuEngine through libplacebo on D3D11)
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_4.h>
+#include <libplacebo/d3d11.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <atomic>
+#include <mutex>
+#include <thread>
+
+using namespace TdV2;
+
+namespace
+{
+	using Clock = std::chrono::steady_clock;
+	double Secs(Clock::time_point a) { return std::chrono::duration<double>(Clock::now() - a).count(); }
+
+	// ------------------------------------------------------------------ config
+	struct KeyValues
+	{
+		std::map<std::string, std::string> kv;
+		bool Load(const std::string& path)
+		{
+			std::ifstream f(path);
+			if (!f.good()) return false;
+			std::string line;
+			while (std::getline(f, line))
+			{
+				if (!line.empty() && line.back() == '\r') line.pop_back();
+				if (line.empty() || line[0] == '#') continue;
+				const size_t eq = line.find('=');
+				if (eq == std::string::npos) continue;
+				kv[line.substr(0, eq)] = line.substr(eq + 1);
+			}
+			return true;
+		}
+		std::string S(const std::string& k, const std::string& d = "") const { auto it = kv.find(k); return it == kv.end() ? d : it->second; }
+		int I(const std::string& k, int d = 0) const { auto it = kv.find(k); return it == kv.end() ? d : std::atoi(it->second.c_str()); }
+		double D(const std::string& k, double d = 0.0) const { auto it = kv.find(k); return it == kv.end() ? d : std::atof(it->second.c_str()); }
+	};
+
+	std::vector<std::string> Split(const std::string& s, char sep)
+	{
+		std::vector<std::string> out;
+		std::stringstream ss(s);
+		std::string t;
+		while (std::getline(ss, t, sep)) if (!t.empty()) out.push_back(t);
+		return out;
+	}
+
+	// ------------------------------------------------------------------ decoding (ffmpeg pipe, full frame, 10-bit)
+	struct Raw10
+	{
+		std::vector<uint16_t> y, u, v;
+	};
+
+	class PipeDecoder
+	{
+	public:
+		~PipeDecoder() { Close(); }
+		bool Open(const std::string& ffmpeg, const std::string& path, bool av1, int w, int h)
+		{
+			w_ = w; h_ = h;
+			const std::string dec = av1 ? " -c:v libaom-av1" : "";
+			const std::string cmd = "\"\"" + ffmpeg + "\" -hide_banner -loglevel error -nostdin -threads 1" + dec + " -i \"" + path +
+				"\" -map 0:v:0 -fps_mode passthrough -pix_fmt yuv420p10le -f rawvideo -\"";
+			p_ = _popen(cmd.c_str(), "rb");
+			return p_ != nullptr;
+		}
+		bool Next(Raw10& r)
+		{
+			if (p_ == nullptr) return false;
+			const size_t ys = static_cast<size_t>(w_) * h_, cs = static_cast<size_t>(w_ / 2) * (h_ / 2);
+			r.y.resize(ys); r.u.resize(cs); r.v.resize(cs);
+			if (std::fread(r.y.data(), 2, ys, p_) != ys || std::fread(r.u.data(), 2, cs, p_) != cs || std::fread(r.v.data(), 2, cs, p_) != cs)
+				return false;
+			return true;
+		}
+		void Close() { if (p_ != nullptr) { _pclose(p_); p_ = nullptr; } }
+	private:
+		FILE* p_ = nullptr;
+		int w_ = 0, h_ = 0;
+	};
+
+	TdV2Plane ToPlane(const std::vector<uint16_t>& v, int w, int h)
+	{
+		TdV2Plane p(w, h, 0.0);
+		for (size_t i = 0; i < v.size(); ++i) p.v[i] = static_cast<double>(v[i] & 0x03FFu);
+		return p;
+	}
+
+	// ------------------------------------------------------------------ harness motion (identical to TdV2RealClipEvalTests)
+	double SampleBilinearClamped(const TdV2Plane& p, double x, double y)
+	{
+		const double cx = (std::max)(0.0, (std::min)(static_cast<double>(p.w - 1), x));
+		const double cy = (std::max)(0.0, (std::min)(static_cast<double>(p.h - 1), y));
+		const int x0 = static_cast<int>(std::floor(cx)), y0 = static_cast<int>(std::floor(cy));
+		const int x1 = (std::min)(p.w - 1, x0 + 1), y1 = (std::min)(p.h - 1, y0 + 1);
+		const double fx = cx - x0, fy = cy - y0;
+		const double v00 = p.at(x0, y0), v10 = p.at(x1, y0), v01 = p.at(x0, y1), v11 = p.at(x1, y1);
+		return (v00 + (v10 - v00) * fx) * (1.0 - fy) + (v01 + (v11 - v01) * fx) * fy;
+	}
+
+	void SearchSingleDirectionBlockMotion(const TdV2Plane& src, const TdV2Plane& ref, int cellPx, int searchRangePx,
+	                                      std::vector<double>& outVx, std::vector<double>& outVy)
+	{
+		const int cw = (src.w + cellPx - 1) / cellPx, ch = (src.h + cellPx - 1) / cellPx;
+		outVx.assign(static_cast<size_t>(cw) * ch, 0.0);
+		outVy.assign(static_cast<size_t>(cw) * ch, 0.0);
+		auto sadInt = [&](int x0, int y0, int x1, int y1, int dx, int dy)
+		{
+			double sad = 0.0;
+			for (int y = y0; y < y1; y += 2)
+			{
+				const int ry = (std::max)(0, (std::min)(ref.h - 1, y + dy));
+				for (int x = x0; x < x1; x += 2)
+				{
+					const int rx = (std::max)(0, (std::min)(ref.w - 1, x + dx));
+					sad += std::fabs(src.at(x, y) - ref.at(rx, ry));
+				}
+			}
+			return sad;
+		};
+		auto sadSub = [&](int x0, int y0, int x1, int y1, double vx, double vy)
+		{
+			double sad = 0.0;
+			for (int y = y0; y < y1; y += 2)
+				for (int x = x0; x < x1; x += 2)
+					sad += std::fabs(src.at(x, y) - SampleBilinearClamped(ref, x + vx, y + vy));
+			return sad;
+		};
+		for (int cy = 0; cy < ch; ++cy)
+		{
+			const int y0 = cy * cellPx, y1 = (std::min)(src.h, y0 + cellPx);
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				const int x0 = cx * cellPx, x1 = (std::min)(src.w, x0 + cellPx);
+				int bestDx = 0, bestDy = 0;
+				double best = sadInt(x0, y0, x1, y1, 0, 0);
+				for (int dy = -searchRangePx; dy <= searchRangePx; dy += 4)
+					for (int dx = -searchRangePx; dx <= searchRangePx; dx += 4)
+					{
+						const double s = sadInt(x0, y0, x1, y1, dx, dy);
+						if (s + 1e-6 < best) { best = s; bestDx = dx; bestDy = dy; }
+					}
+				if (cx > 0)
+				{
+					const int px = static_cast<int>(std::lround(outVx[static_cast<size_t>(cy) * cw + (cx - 1)]));
+					const int py = static_cast<int>(std::lround(outVy[static_cast<size_t>(cy) * cw + (cx - 1)]));
+					const double s = sadInt(x0, y0, x1, y1, px, py);
+					if (s + 1e-6 < best) { best = s; bestDx = px; bestDy = py; }
+				}
+				const int cDx = bestDx, cDy = bestDy;
+				for (int dy = cDy - 3; dy <= cDy + 3; ++dy)
+				{
+					if (std::abs(dy) > searchRangePx) continue;
+					for (int dx = cDx - 3; dx <= cDx + 3; ++dx)
+					{
+						if (std::abs(dx) > searchRangePx) continue;
+						const double s = sadInt(x0, y0, x1, y1, dx, dy);
+						if (s + 1e-6 < best) { best = s; bestDx = dx; bestDy = dy; }
+					}
+				}
+				double bvx = bestDx, bvy = bestDy, bsub = sadSub(x0, y0, x1, y1, bvx, bvy);
+				for (double step : { 0.5, 0.25 })
+				{
+					const double curX = bvx, curY = bvy;
+					for (int oy = -1; oy <= 1; ++oy)
+						for (int ox = -1; ox <= 1; ++ox)
+						{
+							if (ox == 0 && oy == 0) continue;
+							const double s = sadSub(x0, y0, x1, y1, curX + ox * step, curY + oy * step);
+							if (s + 1e-6 < bsub) { bsub = s; bvx = curX + ox * step; bvy = curY + oy * step; }
+						}
+				}
+				outVx[static_cast<size_t>(cy) * cw + cx] = bvx;
+				outVy[static_cast<size_t>(cy) * cw + cx] = bvy;
+			}
+		}
+	}
+
+	CellMotionField EstimateFbMotion(const TdV2Plane& cur, const TdV2Plane& ref, int cellPx, int searchRangePx)
+	{
+		const int cw = (cur.w + cellPx - 1) / cellPx, ch = (cur.h + cellPx - 1) / cellPx;
+		const size_t n = static_cast<size_t>(cw) * ch;
+		std::vector<double> fx, fy, bx, by;
+		SearchSingleDirectionBlockMotion(cur, ref, cellPx, searchRangePx, fx, fy);
+		SearchSingleDirectionBlockMotion(ref, cur, cellPx, searchRangePx, bx, by);
+		std::vector<double> sx = fx, sy = fy;
+		const double mx = RobustStats::Median(sx, RobustStats::MedianRule::MeanOfMiddle);
+		const double my = RobustStats::Median(sy, RobustStats::MedianRule::MeanOfMiddle);
+		const double camMag = std::hypot(mx, my);
+		CellMotionField mf;
+		mf.cellsW = cw; mf.cellsH = ch;
+		mf.vx = std::move(fx); mf.vy = std::move(fy);
+		mf.camVx.assign(n, mx); mf.camVy.assign(n, my);
+		mf.cls.assign(n, RegionMotionClass::Still);
+		mf.valid.assign(n, 1u);
+		mf.confidence.assign(n, 1.0);
+		mf.fbErrorPx.assign(n, 0.0);
+		for (int cy = 0; cy < ch; ++cy)
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				const size_t i = static_cast<size_t>(cy) * cw + cx;
+				const double rcx = (std::max)(0.0, (std::min)(static_cast<double>(cw - 1), cx + mf.vx[i] / cellPx));
+				const double rcy = (std::max)(0.0, (std::min)(static_cast<double>(ch - 1), cy + mf.vy[i] / cellPx));
+				const size_t r = static_cast<size_t>(std::lround(rcy)) * cw + static_cast<size_t>(std::lround(rcx));
+				const double fb = std::hypot(mf.vx[i] + bx[r], mf.vy[i] + by[r]);
+				mf.fbErrorPx[i] = fb;
+				mf.confidence[i] = RampMath::Clamp01(1.0 - 0.5 * fb);
+				const double obj = std::hypot(mf.vx[i] - mx, mf.vy[i] - my);
+				mf.cls[i] = (obj >= 0.5) ? RegionMotionClass::Object : (camMag >= 0.25 ? RegionMotionClass::Camera : RegionMotionClass::Still);
+			}
+		return mf;
+	}
+
+	// ------------------------------------------------------------------ per-frame data
+	struct FrameData
+	{
+		int idx = -1;
+		TdV2Plane recvY, recvCb, recvCr, clean;
+		std::vector<double> retGrain;     // per cell, as TdV2RealClipEvalTests
+		std::vector<uint16_t> mY, mU, mV; // master (window frames only; empty otherwise)
+		bool hasMaster = false;
+	};
+
+	std::vector<double> RetainedGrainVar(const GrainSplit::Split& sp, int w, int h, int cellPx)
+	{
+		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
+		std::vector<double> out(static_cast<size_t>(cw) * ch, 0.0);
+		for (int cy = 0; cy < ch; ++cy)
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				const int gx = (std::min)(sp.bw - 1, MapCellToGrainGrid(cx, cellPx, sp.B));
+				const int gy = (std::min)(sp.bh - 1, MapCellToGrainGrid(cy, cellPx, sp.B));
+				double s = 0.0; size_t c = 0;
+				for (int y = cy * cellPx; y < (std::min)(h, (cy + 1) * cellPx); ++y)
+					for (int x = cx * cellPx; x < (std::min)(w, (cx + 1) * cellPx); ++x) { const double f = sp.f.at(x, y); s += f * f; ++c; }
+				out[static_cast<size_t>(cy) * cw + cx] = sp.N[static_cast<size_t>(gy) * sp.bw + gx] * (c ? s / c : 0.0);
+			}
+		return out;
+	}
+
+	std::shared_ptr<FrameData> MakeFrame(int idx, const Raw10& r, int w, int h, int cellPx)
+	{
+		auto fd = std::make_shared<FrameData>();
+		fd->idx = idx;
+		fd->recvY = ToPlane(r.y, w, h);
+		fd->recvCb = ToPlane(r.u, w / 2, h / 2);
+		fd->recvCr = ToPlane(r.v, w / 2, h / 2);
+		GrainSplit::Params gp = GrainSplit::DefaultParams();
+		gp.sourceBits = 10;
+		GrainSplit::Plane g(w, h);
+		g.v = fd->recvY.v;
+		const GrainSplit::Split sp = GrainSplit::Compute(g, 1.0, cellPx, gp);
+		fd->clean = TdV2Plane(w, h);
+		fd->clean.v = sp.clean.v;
+		fd->retGrain = RetainedGrainVar(sp, w, h, cellPx);
+		return fd;
+	}
+
+	// ------------------------------------------------------------------ oracle family
+	struct OracleOpts
+	{
+		bool engineLike = true;  // pooled stats per cfg, motion/focus gates, kappa bound, Huber taper
+		bool useSplit = true;    // fuse the grain-free layer (TD design) vs the full received picture
+		double kappa = 3.0;
+	};
+
+	const TdV2Plane& BandOf(const ThreeBandPlanes& b, int i) { return i == 0 ? b.L : (i == 1 ? b.M : b.H); }
+
+	struct RefIn
+	{
+		const FrameData* fd = nullptr;
+		const CellMotionField* mf = nullptr;
+	};
+
+	// Convex per-band fusion with c from the master, 2-fold checkerboard cross-validated (fit on one half of each
+	// cell's pixels, apply on the other). Target per band = band(Y) - band(T) (includes the own-grain cross term).
+	TdV2Plane RunOracleConvex(const Config& cfg, const OracleOpts& o, const FrameData& cur, const TdV2Plane& masterY,
+	                          const std::vector<RefIn>& refsIn)
+	{
+		const int w = cur.recvY.w, h = cur.recvY.h, cellPx = kCanonicalBlockPx;
+		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
+		const size_t nCells = static_cast<size_t>(cw) * ch;
+		const ActiveRect active = ActiveRect::Full(w, h);
+		const TdV2Plane& X = o.useSplit ? cur.clean : cur.recvY;
+		struct R { TdV2Plane warped; ThreeBandPlanes bands; std::vector<uint8_t> valid; MotionGateResult gate; };
+		std::vector<R> refs;
+		for (const RefIn& ri : refsIn)
+		{
+			if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(cw, ch)) continue;
+			R r;
+			const TdV2Plane& src = o.useSplit ? ri.fd->clean : ri.fd->recvY;
+			WarpCleanReference(src, X, active, ri.mf->vx, ri.mf->vy, cw, ch, cellPx, r.warped, r.valid, nullptr,
+			                   &ri.mf->valid, &ri.mf->cls, nullptr, nullptr, cfg.enableSmoothWarpVectors);
+			r.bands = DecomposeActiveBands(r.warped, active, nullptr);
+			r.gate = EvaluateCameraRelativeMotionGate(*ri.mf, nullptr, cfg.enableHardFbOcclusionGate);
+			refs.push_back(std::move(r));
+		}
+		const int K = static_cast<int>(refs.size());
+		if (K == 0) return cur.recvY;
+		const ThreeBandPlanes xB = DecomposeActiveBands(X, active, nullptr);
+		const ThreeBandPlanes yB = o.useSplit ? DecomposeActiveBands(cur.recvY, active, nullptr) : xB;
+		const ThreeBandPlanes tB = DecomposeActiveBands(masterY, active, nullptr);
+		std::vector<FocusCellInfo> focus;
+		if (o.engineLike)
+		{
+			std::vector<ThreeBandPlanes> rb;
+			for (const auto& r : refs) rb.push_back(r.bands);
+			focus = EvaluateFocusGuardStandIn(xB, rb, active, cw, ch, cellPx, cfg.sourceBits, 1.0 / 12.0, nullptr, nullptr);
+		}
+		// per band, per fold (0 = A pixels, 1 = B pixels): weights fitted on that fold
+		std::array<std::array<std::array<std::vector<double>, kMaxBlendRefs>, 2>, 3> wFold;
+		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagC;
+		std::array<std::vector<double>, 3> ownU;
+		for (int b = 0; b < 3; ++b)
+		{
+			ownU[b].assign(nCells, 0.0);
+			for (int k = 0; k < K; ++k)
+			{
+				wFold[b][0][k].assign(nCells, 0.0);
+				wFold[b][1][k].assign(nCells, 0.0);
+				diagC[b][k].assign(nCells, 0.0);
+			}
+		}
+		// Per-cell, per-fold sufficient statistics first (one pass over the pixels), then pooling at cell level: identical
+		// sums to pooling the pixels directly, O(pixels) instead of O(pixels x pool area) (needed at 4K).
+		struct CellSums { double C[2][kMaxBlendRefs][kMaxBlendRefs]; double cv[2][kMaxBlendRefs]; double ee; size_t n[2]; };
+		std::vector<CellSums> sums(nCells);
+		for (int b = 0; b < 3; ++b)
+		{
+			const int poolR = o.engineLike ? cfg.PoolRadiusForBand(b) : 0;
+			const TdV2Plane& xb = BandOf(xB, b);
+			const TdV2Plane& yb = BandOf(yB, b);
+			const TdV2Plane& tb = BandOf(tB, b);
+			std::memset(sums.data(), 0, sums.size() * sizeof(CellSums));
+			for (int y = 0; y < h; ++y)
+			{
+				const int cy = y / cellPx;
+				for (int x = 0; x < w; ++x)
+				{
+					const size_t p = static_cast<size_t>(y) * w + x;
+					bool ok = true;
+					for (int k = 0; k < K; ++k) if (!refs[k].valid[p]) { ok = false; break; }
+					if (!ok) continue;
+					CellSums& s = sums[static_cast<size_t>(cy) * cw + x / cellPx];
+					const int fold = (((y >> 1) + (x >> 1)) & 1);
+					const double xv = xb.v[p];
+					const double e = yb.v[p] - tb.v[p];
+					double d[kMaxBlendRefs];
+					for (int k = 0; k < K; ++k) d[k] = xv - BandOf(refs[k].bands, b).v[p];
+					for (int i = 0; i < K; ++i)
+					{
+						s.cv[fold][i] += e * d[i];
+						for (int j = 0; j < K; ++j) s.C[fold][i][j] += d[i] * d[j];
+					}
+					s.ee += e * e;
+					++s.n[fold];
+				}
+			}
+			for (int cy = 0; cy < ch; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					const size_t ci = static_cast<size_t>(cy) * cw + cx;
+					if (o.engineLike && focus[ci].focusChange) continue;
+					double C[2][kMaxBlendRefs][kMaxBlendRefs] = {};
+					double cv[2][kMaxBlendRefs] = {};
+					double uSum = 0.0, cAll[kMaxBlendRefs][kMaxBlendRefs] = {};
+					size_t n[2] = { 0, 0 }, nAll = 0;
+					for (int py = (std::max)(0, cy - poolR); py <= (std::min)(ch - 1, cy + poolR); ++py)
+						for (int px = (std::max)(0, cx - poolR); px <= (std::min)(cw - 1, cx + poolR); ++px)
+						{
+							const size_t pi = static_cast<size_t>(py) * cw + px;
+							if (o.engineLike && focus[pi].focusChange) continue;
+							const CellSums& s = sums[pi];
+							for (int fold = 0; fold < 2; ++fold)
+							{
+								for (int i = 0; i < K; ++i)
+								{
+									cv[fold][i] += s.cv[fold][i];
+									for (int j = 0; j < K; ++j) { C[fold][i][j] += s.C[fold][i][j]; cAll[i][j] += s.C[fold][i][j]; }
+								}
+								n[fold] += s.n[fold];
+								nAll += s.n[fold];
+							}
+							uSum += s.ee;
+						}
+					if (nAll < 16u || n[0] < 8u || n[1] < 8u) continue;
+					for (int k = 0; k < K; ++k) diagC[b][k][ci] = cAll[k][k] / nAll;
+					ownU[b][ci] = uSum / nAll;
+					for (int fold = 0; fold < 2; ++fold)
+					{
+						double Cm[kMaxBlendRefs][kMaxBlendRefs] = {}, cm[kMaxBlendRefs] = {};
+						for (int i = 0; i < K; ++i)
+						{
+							cm[i] = cv[fold][i] / n[fold];
+							for (int j = 0; j < K; ++j) Cm[i][j] = C[fold][i][j] / n[fold];
+						}
+						const BlendSolveResult s = SolveConvexWeights(Cm, cm, K, kDefaultTraceRegScale, nullptr, SolverMode::ActiveSetExact);
+						if (s.nonFiniteClosed || s.singular) continue;
+						for (int k = 0; k < K; ++k)
+						{
+							const double g = o.engineLike ? ((b == 0) ? refs[k].gate.gateL[ci] : refs[k].gate.gateMH[ci]) : 1.0;
+							wFold[b][fold][k][ci] = s.weights[k] * g;
+						}
+					}
+				}
+		}
+		TdV2Plane out = cur.recvY;
+		for (int y = 0; y < h; ++y)
+		{
+			const int cy = (std::min)(ch - 1, y / cellPx);
+			for (int x = 0; x < w; ++x)
+			{
+				const int cx = (std::min)(cw - 1, x / cellPx);
+				const size_t ci = static_cast<size_t>(cy) * cw + cx;
+				const size_t p = static_cast<size_t>(y) * w + x;
+				const int applyFold = 1 - (((y >> 1) + (x >> 1)) & 1); // weights fitted on the OTHER fold
+				double sumDelta = 0.0, sumU = 0.0;
+				for (int b = 0; b < 3; ++b)
+				{
+					const TdV2Plane& xb = BandOf(xB, b);
+					double db = 0.0;
+					for (int k = 0; k < K; ++k)
+					{
+						if (!refs[k].valid[p]) continue;
+						const double diff = BandOf(refs[k].bands, b).v[p] - xb.v[p];
+						const double wEff = o.engineLike
+							? SpatialBilinearHuberWeight(wFold[b][applyFold][k].data(), diagC[b][k].data(), cw, ch, x, y, cellPx, diff)
+							: SpatialBilinearWeight(wFold[b][applyFold][k].data(), cw, ch, x, y, cellPx);
+						db += wEff * diff;
+					}
+					if (o.engineLike)
+					{
+						const double uB = (std::max)(0.0, ownU[b][ci]);
+						sumU += uB;
+						const double cap = o.kappa * std::sqrt(uB);
+						if (std::fabs(db) > cap) db = (db >= 0.0) ? cap : -cap;
+					}
+					sumDelta += db;
+				}
+				if (o.engineLike)
+				{
+					const double jc = o.kappa * std::sqrt(sumU);
+					if (std::fabs(sumDelta) > jc) sumDelta = (sumDelta >= 0.0) ? jc : -jc;
+				}
+				out.v[p] = cur.recvY.v[p] + sumDelta;
+			}
+		}
+		return out;
+	}
+
+	// Unconstrained per-cell least squares on [Y, y_p, y_n, 1] (full band, no split), 2-fold CV: the analogue of
+	// td-oracle2's MFonly_lscv (outside the convex S3 family: may scale Y, add a constant, extrapolate).
+	TdV2Plane RunLsOracleCv(const Config& cfg, const FrameData& cur, const TdV2Plane& masterY, const std::vector<RefIn>& refsIn)
+	{
+		const int w = cur.recvY.w, h = cur.recvY.h, cellPx = kCanonicalBlockPx;
+		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
+		const ActiveRect active = ActiveRect::Full(w, h);
+		std::vector<TdV2Plane> feats;
+		feats.push_back(cur.recvY);
+		for (const RefIn& ri : refsIn)
+		{
+			if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(cw, ch)) continue;
+			TdV2Plane warped; std::vector<uint8_t> valid;
+			WarpCleanReference(ri.fd->recvY, cur.recvY, active, ri.mf->vx, ri.mf->vy, cw, ch, cellPx, warped, valid, nullptr,
+			                   &ri.mf->valid, &ri.mf->cls, nullptr, nullptr, cfg.enableSmoothWarpVectors);
+			for (size_t p = 0; p < warped.v.size(); ++p) if (!valid[p]) warped.v[p] = cur.recvY.v[p];
+			feats.push_back(std::move(warped));
+		}
+		const int k = static_cast<int>(feats.size()) + 1; // + constant
+		if (k <= 2) return cur.recvY;
+		TdV2Plane out = cur.recvY;
+		std::vector<double> G(2 * k * k), bv(2 * k), coef(2 * k);
+		for (int cy = 0; cy < ch; ++cy)
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				std::fill(G.begin(), G.end(), 0.0);
+				std::fill(bv.begin(), bv.end(), 0.0);
+				const int x0 = cx * cellPx, x1 = (std::min)(w, x0 + cellPx), y0 = cy * cellPx, y1 = (std::min)(h, y0 + cellPx);
+				double f[kMaxBlendRefs + 2];
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+					{
+						const size_t p = static_cast<size_t>(y) * w + x;
+						const int fold = (((y >> 1) + (x >> 1)) & 1);
+						for (int i = 0; i < k - 1; ++i) f[i] = feats[i].v[p];
+						f[k - 1] = 1.0;
+						for (int i = 0; i < k; ++i)
+						{
+							bv[fold * k + i] += f[i] * masterY.v[p];
+							for (int j = 0; j < k; ++j) G[(fold * k + i) * k + j] += f[i] * f[j];
+						}
+					}
+				for (int fold = 0; fold < 2; ++fold)
+				{
+					// ridge 1e-3 * trace / k (as td-oracle2), Gaussian elimination with partial pivoting
+					double A[kMaxBlendRefs + 2][kMaxBlendRefs + 3];
+					double tr = 0.0;
+					for (int i = 0; i < k; ++i) tr += G[(fold * k + i) * k + i];
+					for (int i = 0; i < k; ++i)
+					{
+						for (int j = 0; j < k; ++j) A[i][j] = G[(fold * k + i) * k + j] + (i == j ? 1e-3 * tr / k : 0.0);
+						A[i][k] = bv[fold * k + i];
+					}
+					bool ok = true;
+					for (int c = 0; c < k && ok; ++c)
+					{
+						int piv = c;
+						for (int r = c + 1; r < k; ++r) if (std::fabs(A[r][c]) > std::fabs(A[piv][c])) piv = r;
+						if (std::fabs(A[piv][c]) < 1e-12) { ok = false; break; }
+						if (piv != c) for (int j = 0; j <= k; ++j) std::swap(A[c][j], A[piv][j]);
+						for (int r = 0; r < k; ++r)
+						{
+							if (r == c) continue;
+							const double m = A[r][c] / A[c][c];
+							for (int j = c; j <= k; ++j) A[r][j] -= m * A[c][j];
+						}
+					}
+					for (int i = 0; i < k; ++i) coef[fold * k + i] = ok ? A[i][k] / A[i][i] : (i == 0 ? 1.0 : 0.0);
+				}
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+					{
+						const size_t p = static_cast<size_t>(y) * w + x;
+						const int applyFold = 1 - (((y >> 1) + (x >> 1)) & 1);
+						double v = coef[applyFold * k + (k - 1)];
+						for (int i = 0; i < k - 1; ++i) v += coef[applyFold * k + i] * feats[i].v[p];
+						out.v[p] = v;
+					}
+			}
+		return out;
+	}
+
+	// Own-cell (1x1, no CV) oracle c per band/ref on the SAME warps the engine uses (Reference preset: clean layer,
+	// smooth warp vectors), for the per-cell blind-vs-oracle comparison. Also returns the harness own-cell C_kk for the
+	// equality self-check against the engine's exported own-cell C_kk.
+	void OwnCellOracleC(const Config& cfg, const FrameData& cur, const TdV2Plane& masterY, const std::vector<RefIn>& refsIn,
+	                    std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3>& cOr,
+	                    std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3>& ckk)
+	{
+		const int w = cur.recvY.w, h = cur.recvY.h, cellPx = kCanonicalBlockPx;
+		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
+		const size_t nCells = static_cast<size_t>(cw) * ch;
+		const ActiveRect active = ActiveRect::Full(w, h);
+		std::vector<ThreeBandPlanes> rb;
+		std::vector<std::vector<uint8_t>> rv;
+		for (const RefIn& ri : refsIn)
+		{
+			TdV2Plane warped; std::vector<uint8_t> valid;
+			WarpCleanReference(ri.fd->clean, cur.clean, active, ri.mf->vx, ri.mf->vy, cw, ch, cellPx, warped, valid, nullptr,
+			                   &ri.mf->valid, &ri.mf->cls, nullptr, nullptr, cfg.enableSmoothWarpVectors);
+			rb.push_back(DecomposeActiveBands(warped, active, nullptr));
+			rv.push_back(std::move(valid));
+		}
+		const int K = static_cast<int>(rb.size());
+		const ThreeBandPlanes xB = DecomposeActiveBands(cur.clean, active, nullptr);
+		const ThreeBandPlanes yB = DecomposeActiveBands(cur.recvY, active, nullptr);
+		const ThreeBandPlanes tB = DecomposeActiveBands(masterY, active, nullptr);
+		for (int b = 0; b < 3; ++b)
+			for (int k = 0; k < kMaxBlendRefs; ++k)
+			{
+				cOr[b][k].assign(nCells, std::numeric_limits<double>::quiet_NaN());
+				ckk[b][k].assign(nCells, std::numeric_limits<double>::quiet_NaN());
+			}
+		for (int b = 0; b < 3; ++b)
+			for (int cy = 0; cy < ch; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					double cs[kMaxBlendRefs] = {}, cc[kMaxBlendRefs] = {};
+					size_t n = 0;
+					for (int y = cy * cellPx; y < (std::min)(h, (cy + 1) * cellPx); ++y)
+						for (int x = cx * cellPx; x < (std::min)(w, (cx + 1) * cellPx); ++x)
+						{
+							const size_t p = static_cast<size_t>(y) * w + x;
+							bool ok = true;
+							for (int k = 0; k < K; ++k) if (!rv[k][p]) { ok = false; break; }
+							if (!ok) continue;
+							const double e = BandOf(yB, b).v[p] - BandOf(tB, b).v[p];
+							for (int k = 0; k < K; ++k)
+							{
+								const double d = BandOf(xB, b).v[p] - BandOf(rb[k], b).v[p];
+								cs[k] += d * e;
+								cc[k] += d * d;
+							}
+							++n;
+						}
+					if (n == 0) continue;
+					const size_t ci = static_cast<size_t>(cy) * cw + cx;
+					for (int k = 0; k < K; ++k) { cOr[b][k][ci] = cs[k] / n; ckk[b][k][ci] = cc[k] / n; }
+				}
+	}
+
+	// ------------------------------------------------------------------ box-style chroma upsample (owner 11-28)
+	// The source box upsamples coded 4:2:0 chroma before HDMI. Model: Catmull-Rom, MPEG-2 "left" siting (horizontally
+	// co-sited with even luma columns, vertically centred between luma rows). fmt 444 -> w x h; fmt 422 -> w/2 x h
+	// (vertical only, as the DV tunnel). Applied identically to the received, reference and master chroma.
+	double CatmullRom(double t, int i)
+	{
+		const double t2 = t * t, t3 = t2 * t;
+		switch (i)
+		{
+		case 0: return 0.5 * (-t3 + 2.0 * t2 - t);
+		case 1: return 0.5 * (3.0 * t3 - 5.0 * t2 + 2.0);
+		case 2: return 0.5 * (-3.0 * t3 + 4.0 * t2 + t);
+		default: return 0.5 * (t3 - t2);
+		}
+	}
+
+	TdV2Plane BoxUpsample(const TdV2Plane& c420, int lumaW, int lumaH, int fmt)
+	{
+		const int ow = (fmt == 444) ? lumaW : c420.w, oh = lumaH;
+		// vertical pass: rows at luma resolution, centred siting v = (y - 0.5) / 2
+		TdV2Plane vert(c420.w, oh, 0.0);
+		for (int y = 0; y < oh; ++y)
+		{
+			const double v = (y - 0.5) / 2.0;
+			const int j0 = static_cast<int>(std::floor(v));
+			const double t = v - j0;
+			for (int x = 0; x < c420.w; ++x)
+			{
+				double acc = 0.0;
+				for (int i = 0; i < 4; ++i) acc += CatmullRom(t, i) * c420.at(x, (std::max)(0, (std::min)(c420.h - 1, j0 - 1 + i)));
+				vert.v[static_cast<size_t>(y) * c420.w + x] = acc;
+			}
+		}
+		if (fmt != 444) return vert;
+		// horizontal pass: co-sited u = x / 2
+		TdV2Plane out(ow, oh, 0.0);
+		for (int y = 0; y < oh; ++y)
+			for (int x = 0; x < ow; ++x)
+			{
+				const double u = x / 2.0;
+				const int i0 = static_cast<int>(std::floor(u));
+				const double t = u - i0;
+				double acc = 0.0;
+				for (int i = 0; i < 4; ++i) acc += CatmullRom(t, i) * vert.at((std::max)(0, (std::min)(vert.w - 1, i0 - 1 + i)), y);
+				out.v[static_cast<size_t>(y) * ow + x] = acc;
+			}
+		return out;
+	}
+
+	// per 16x16 luma cell: Cb+Cr SSE of a delivered-format chroma pair vs the delivered-format truth
+	void ChromaCellSse(const TdV2Plane& cb, const TdV2Plane& cr, const TdV2Plane& tb, const TdV2Plane& tr, int lumaW, int lumaH,
+	                   std::vector<double>& sse)
+	{
+		const int cellPx = kCanonicalBlockPx, cw = (lumaW + cellPx - 1) / cellPx, ch = (lumaH + cellPx - 1) / cellPx;
+		const int sx = lumaW / cb.w, sy = lumaH / cb.h;
+		sse.assign(static_cast<size_t>(cw) * ch, 0.0);
+		for (int y = 0; y < cb.h; ++y)
+			for (int x = 0; x < cb.w; ++x)
+			{
+				const double eb = cb.at(x, y) - tb.at(x, y), er = cr.at(x, y) - tr.at(x, y);
+				sse[static_cast<size_t>((y * sy) / cellPx) * cw + (x * sx) / cellPx] += eb * eb + er * er;
+			}
+	}
+
+	// ------------------------------------------------------------------ scoring (per 16x16 cell)
+	// arm record per cell: sseY, meanErrY, sseC (Cb+Cr over the 8x8 chroma block), lapE (Laplacian energy of output)
+	void ScoreCells(const TdV2Plane& outY, const TdV2Plane& outCb, const TdV2Plane& outCr, const FrameData& cur, const TdV2Plane& mY,
+	                const TdV2Plane& mCb, const TdV2Plane& mCr, std::vector<float>& rec, bool withMasterLap)
+	{
+		const int w = outY.w, h = outY.h, cellPx = kCanonicalBlockPx;
+		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
+		const int F = withMasterLap ? 5 : 4;
+		rec.assign(static_cast<size_t>(cw) * ch * F, 0.0f);
+		auto lap = [&](const TdV2Plane& p, int x, int y)
+		{
+			const int xm = (std::max)(0, x - 1), xp = (std::min)(w - 1, x + 1), ym = (std::max)(0, y - 1), yp = (std::min)(h - 1, y + 1);
+			return 4.0 * p.at(x, y) - p.at(xm, y) - p.at(xp, y) - p.at(x, ym) - p.at(x, yp);
+		};
+		for (int cy = 0; cy < ch; ++cy)
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				double sse = 0.0, me = 0.0, le = 0.0, lm = 0.0, sc = 0.0;
+				size_t n = 0;
+				for (int y = cy * cellPx; y < (std::min)(h, (cy + 1) * cellPx); ++y)
+					for (int x = cx * cellPx; x < (std::min)(w, (cx + 1) * cellPx); ++x)
+					{
+						const double e = outY.at(x, y) - mY.at(x, y);
+						sse += e * e; me += e; ++n;
+						const double l = lap(outY, x, y); le += l * l;
+						if (withMasterLap) { const double l2 = lap(mY, x, y); lm += l2 * l2; }
+					}
+				for (int y = cy * cellPx / 2; y < (std::min)(h / 2, (cy + 1) * cellPx / 2); ++y)
+					for (int x = cx * cellPx / 2; x < (std::min)(w / 2, (cx + 1) * cellPx / 2); ++x)
+					{
+						const double eb = outCb.at(x, y) - mCb.at(x, y), er = outCr.at(x, y) - mCr.at(x, y);
+						sc += eb * eb + er * er;
+					}
+				const size_t o = (static_cast<size_t>(cy) * cw + cx) * F;
+				rec[o + 0] = static_cast<float>(sse);
+				rec[o + 1] = static_cast<float>(n ? me / n : 0.0);
+				rec[o + 2] = static_cast<float>(sc);
+				rec[o + 3] = static_cast<float>(le);
+				if (withMasterLap) rec[o + 4] = static_cast<float>(lm);
+			}
+		(void)cur;
+	}
+
+	// ------------------------------------------------------------------ GPU context (adapter: "nvidia" = hardware NVIDIA only, "warp")
+	struct GpuCtx
+	{
+		pl_log log = nullptr;
+		pl_d3d11 d3d11 = nullptr;
+		pl_gpu gpu = nullptr;
+		pl_dispatch dispatch = nullptr;
+		std::string adapter;
+		bool software = false;
+		bool Init(const std::string& mode)
+		{
+			pl_log_params lp = pl_log_default_params;
+			lp.log_level = PL_LOG_ERR;
+			lp.log_cb = pl_log_simple; // libplacebo errors (shader compile / dispatch) to stderr -> stdout.txt
+			log = pl_log_create(PL_API_VER, &lp);
+			pl_d3d11_params dp = pl_d3d11_default_params;
+			dp.min_feature_level = D3D_FEATURE_LEVEL_11_0;
+			IDXGIAdapter1* chosen = nullptr;
+			if (mode == "warp")
+			{
+				dp.force_software = true;
+				dp.allow_software = true;
+			}
+			else
+			{
+				IDXGIFactory1* f = nullptr;
+				if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f))) || f == nullptr) return false;
+				for (UINT i = 0;; ++i)
+				{
+					IDXGIAdapter1* c = nullptr;
+					if (f->EnumAdapters1(i, &c) == DXGI_ERROR_NOT_FOUND) break;
+					DXGI_ADAPTER_DESC1 d{};
+					if (SUCCEEDED(c->GetDesc1(&d)) && d.VendorId == 0x10DE && (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) { chosen = c; break; }
+					c->Release();
+				}
+				f->Release();
+				if (chosen == nullptr) return false;
+				dp.adapter = chosen;
+				dp.allow_software = false;
+			}
+			d3d11 = pl_d3d11_create(log, &dp);
+			if (chosen) chosen->Release();
+			if (d3d11 == nullptr) return false;
+			gpu = d3d11->gpu;
+			software = d3d11->software;
+			dispatch = pl_dispatch_create(log, gpu);
+			IDXGIDevice* dd = nullptr;
+			if (SUCCEEDED(d3d11->device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dd))) && dd)
+			{
+				IDXGIAdapter* ad = nullptr;
+				if (SUCCEEDED(dd->GetAdapter(&ad)) && ad)
+				{
+					DXGI_ADAPTER_DESC d{};
+					if (SUCCEEDED(ad->GetDesc(&d)))
+					{
+						char n[256] = {};
+						WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, n, sizeof(n) - 1, nullptr, nullptr);
+						adapter = n;
+					}
+					ad->Release();
+				}
+				dd->Release();
+			}
+			return dispatch != nullptr;
+		}
+		~GpuCtx()
+		{
+			if (dispatch) pl_dispatch_destroy(&dispatch);
+			if (d3d11) pl_d3d11_destroy(&d3d11);
+			if (log) pl_log_destroy(&log);
+		}
+	};
+
+	// ------------------------------------------------------------------ arms
+	enum class ArmKind { Engine, OracleConvex, OracleLs, Received };
+	struct Arm
+	{
+		std::string name;
+		ArmKind kind = ArmKind::Engine;
+		Config cfg;
+		bool trueRefs = false;
+		bool adjRefs = false;        // references = the adjacent frames t-1, t+1 (every frame processed)
+		bool chroma = false;
+		bool cdiag = false;
+		int boxFmt = 0;              // 0 = direct 4:2:0 delivery; 444 / 422 = box-upsampled delivery (chroma-only arm)
+		bool boxUnidentified = false; // box arm with the coded grid NOT identified (coarse-band chroma mode)
+		OracleOpts oo;
+		std::unique_ptr<TdV2ReferenceEngine> eng;
+		bool gpu = false;
+		std::unique_ptr<Gpu::TdV2GpuEngine> geng;
+		std::unique_ptr<Gpu::TdV2ChromaGpuEngine> gceng;
+		size_t gpuFailures = 0;
+		std::unique_ptr<TdV2ChromaEngine> ceng;
+		FILE* out = nullptr;
+		FILE* cdg = nullptr;
+		double secs = 0.0;
+		size_t processed = 0;
+	};
+
+	Config BaseCfg()
+	{
+		// identical to TdV2RealClipEvalTests makeBaseCfg (the Pass-3..5 "D1_D7 default")
+		Config c = MakePreset(Preset::Reference, Mode::On);
+		c.sourceBits = 10;
+		c.pixelBoundKappa = 1.0;
+		c.solverMode = SolverMode::ActiveSetExact;
+		c.qualitySignalMode = QualitySignalMode::AlignedSharpnessA2e;
+		c.enableA2eEmpiricalPrior = true;
+		c.enableBandDependentPool = true;
+		c.enableEmpiricalBayesShrinkage = true;
+		c.enableTwoFrameSameRoleStatsPool = false;
+		c.enableCarryForward = false;
+		c.enableAnchoredCarry = false;
+		c.enableSmoothWarpVectors = true;
+		c.enableHardFbOcclusionGate = true;
+		return c;
+	}
+
+	bool MakeArm(const std::string& spec, Arm& a)
+	{
+		// spec = name[+true][+chroma][+cdiag]
+		std::vector<std::string> parts = Split(spec, '+');
+		if (parts.empty()) return false;
+		a.name = spec;
+		const std::string n = parts[0];
+		for (size_t i = 1; i < parts.size(); ++i)
+		{
+			if (parts[i] == "true") a.trueRefs = true;
+			else if (parts[i] == "adj") a.adjRefs = true;
+			else if (parts[i] == "gpu") a.gpu = true;
+			else if (parts[i] == "box444") { a.boxFmt = 444; a.chroma = true; }
+			else if (parts[i] == "box444u") { a.boxFmt = 444; a.boxUnidentified = true; a.chroma = true; }
+			else if (parts[i] == "box422") { a.boxFmt = 422; a.chroma = true; }
+			else if (parts[i] == "chroma") a.chroma = true;
+			else if (parts[i] == "cdiag") a.cdiag = true;
+			else return false;
+		}
+		Config k2 = BaseCfg(); k2.pixelBoundKappa = 2.0;
+		Config k3 = BaseCfg(); k3.pixelBoundKappa = 3.0;
+		a.kind = ArmKind::Engine;
+		if (n == "Off") { a.cfg = MakePreset(Preset::Reference, Mode::Off); }
+		else if (n == "B1_default_k1") a.cfg = BaseCfg();
+		else if (n == "B2_default_k2") a.cfg = k2;
+		else if (n == "B3_default_k3") a.cfg = k3;
+		else if (n == "B4_A1_k2") { a.cfg = k2; a.cfg.estimator = VarianceEstimator::A1_ThreeCorneredHat; }
+		else if (n == "B5_A2e_k2") { a.cfg = k2; a.cfg.estimator = VarianceEstimator::A2_RoundingCells; }
+		else if (n == "B8_legacySolver_k2") { a.cfg = k2; a.cfg.solverMode = SolverMode::LegacyClipRescale; }
+		else if (n == "B9_1x1_k2") { a.cfg = k2; a.cfg.enableBandDependentPool = false; a.cfg.enableEmpiricalBayesShrinkage = false; a.cfg.momentPoolRadiusCells = 0; }
+		else if (n == "A_pool0_k2") { a.cfg = k2; a.cfg.enableBandDependentPool = false; a.cfg.momentPoolRadiusCells = 0; }
+		else if (n == "A_ebOff_k2") { a.cfg = k2; a.cfg.enableEmpiricalBayesShrinkage = false; }
+		else if (n == "A_bandDepOff_k2") { a.cfg = k2; a.cfg.enableBandDependentPool = false; }
+		else if (n == "B10_twoFrame_k2") { a.cfg = k2; a.cfg.enableTwoFrameSameRoleStatsPool = true; }
+		else if (n == "B11_anchored_k2") { a.cfg = k2; a.cfg.enableAnchoredCarry = true; }
+		else if (n == "B12_chromaReuse_k2") { a.cfg = k2; a.cfg.chromaReuseLumaWeights = true; a.chroma = true; }
+		else if (n == "B14_region_k1" || n == "B15_region_k2" || n == "B16_region_k3")
+		{
+			a.cfg = (n == "B14_region_k1") ? BaseCfg() : (n == "B15_region_k2" ? k2 : k3);
+			a.cfg.enableRegionTailoring = true; a.cfg.bokehMatchDelta = kBokehMatchDeltaNormal; a.cfg.enableRegionDeband = true;
+		}
+		else if (n == "B17_dpb_k2") { a.cfg = k2; a.cfg.enableAnchoredCarry = true; a.cfg.enableDpbDetailBankV2 = true; }
+		else if (n == "B18_rt_lm_k2")
+		{
+			a.cfg = MakePreset(Preset::RealTime, Mode::On); a.cfg.sourceBits = 10; a.cfg.pixelBoundKappa = 2.0; a.cfg.realTimeLmOnly = true;
+		}
+		else if (n == "OR_same") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ true, true, 3.0 }; }
+		else if (n == "OR_true") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ true, true, 3.0 }; a.trueRefs = true; }
+		else if (n == "OR_true_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.trueRefs = true; }
+		else if (n == "OR_true_nosplit") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, false, 3.0 }; a.trueRefs = true; }
+		else if (n == "LS_true_cv") { a.kind = ArmKind::OracleLs; a.cfg = k3; a.trueRefs = true; }
+		else if (n == "OR_blind_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; }
+		else if (n == "OR_adj_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.adjRefs = true; }
+		else if (n == "LS_adj_cv") { a.kind = ArmKind::OracleLs; a.cfg = k3; a.adjRefs = true; }
+		else return false;
+		return true;
+	}
+} // namespace
+
+int main(int argc, char** argv)
+{
+	if (argc < 2)
+	{
+		std::fprintf(stderr, "usage: td_step0_harness <harness.cfg>\n");
+		return 2;
+	}
+	KeyValues cfgKv;
+	if (!cfgKv.Load(argv[1])) { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
+	const std::string ffmpeg = cfgKv.S("ffmpeg", "D:\\tools\\ffmpeg\\bin\\ffmpeg.exe");
+	const std::string masterPath = cfgKv.S("master"), encPath = cfgKv.S("encoded"), outDir = cfgKv.S("out");
+	const bool av1 = cfgKv.I("codec_av1", 0) != 0, masterAv1 = cfgKv.I("master_av1", 0) != 0;
+	const int W = cfgKv.I("width"), H = cfgKv.I("height");
+	const double fps = cfgKv.D("fps", 24.0);
+	const int decodeFrom = cfgKv.I("decode_from"), engineFrom = cfgKv.I("engine_from");
+	const int winStart = cfgKv.I("window_start"), winLen = cfgKv.I("window_len");
+	const int winEnd = winStart + winLen;
+	const int cellPx = kCanonicalBlockPx;
+	const int cw = (W + cellPx - 1) / cellPx, ch = (H + cellPx - 1) / cellPx;
+	const size_t nCells = static_cast<size_t>(cw) * ch;
+	const int lastNeeded = winEnd - 1 + kContractAheadCeiling;
+	const std::vector<std::string> armSpecs = Split(cfgKv.S("arms"), ',');
+
+	// ---- frames.csv (labels from prep: true peaks / refs)
+	std::map<int, std::array<int, 3>> truth; // idx -> {truePeak, truePrev, trueNext}
+	{
+		std::ifstream f(cfgKv.S("frames_csv"));
+		std::string line;
+		std::getline(f, line);
+		while (std::getline(f, line))
+		{
+			auto c = Split(line, ',');
+			if (c.size() < 11) continue;
+			truth[std::atoi(c[0].c_str())] = { std::atoi(c[7].c_str()), std::atoi(c[8].c_str()), std::atoi(c[9].c_str()) };
+		}
+	}
+	auto isTruePeak = [&](int t) { auto it = truth.find(t); return it != truth.end() && it->second[0] != 0; };
+	auto truePrev = [&](int t) { auto it = truth.find(t); return it == truth.end() ? -1 : it->second[1]; };
+	auto trueNext = [&](int t) { auto it = truth.find(t); return it == truth.end() ? -1 : it->second[2]; };
+
+	std::FILE* logf = std::fopen((outDir + "\\harness.log").c_str(), "a");
+	std::mutex logMu;
+	auto LOG = [&](const char* fmt, auto... args)
+	{
+		std::lock_guard<std::mutex> lk(logMu);
+		char buf[1024];
+		std::snprintf(buf, sizeof(buf), fmt, args...);
+		std::fprintf(stdout, "%s\n", buf); std::fflush(stdout);
+		if (logf) { std::fprintf(logf, "%s\n", buf); std::fflush(logf); }
+	};
+	LOG("td_step0_harness: %s | %dx%d %.3f fps | decode_from %d engine_from %d window %d-%d | arms %s",
+	    encPath.c_str(), W, H, fps, decodeFrom, engineFrom, winStart, winEnd - 1, cfgKv.S("arms").c_str());
+
+	// ================================================================ PASS 1: blind roles (production detector)
+	const std::string rolesPath = outDir + "\\blind_roles.csv";
+	std::map<int, int> blindRole;   // idx -> QualityPattern::FrameRole as int
+	std::map<int, double> blindScore;
+	{
+		std::ifstream rf(rolesPath);
+		if (rf.good())
+		{
+			std::string line; std::getline(rf, line);
+			while (std::getline(rf, line)) { auto c = Split(line, ','); if (c.size() >= 3) { blindRole[std::atoi(c[0].c_str())] = std::atoi(c[1].c_str()); blindScore[std::atoi(c[0].c_str())] = std::atof(c[2].c_str()); } }
+			LOG("pass1: reused %s (%zu frames)", rolesPath.c_str(), blindRole.size());
+		}
+	}
+	if (blindRole.empty())
+	{
+		const auto t0 = Clock::now();
+		PipeDecoder dec;
+		if (!dec.Open(ffmpeg, encPath, av1, W, H)) { LOG("cannot open %s", encPath.c_str()); return 3; }
+		TdV2NonBlockStepEstimator nonBlockEst;
+		AlignedSharpnessTracker tracker;
+		TdV2FrameRoleDetector det(2);
+		std::map<int, QualityPattern::Record> recs;
+		auto record = [&](const FrameRoleDecision& d)
+		{
+			for (const auto& fl : d.flushedBeforeCut) if (fl.produced) recs[static_cast<int>(fl.record.seq)] = fl.record;
+			if (d.produced) recs[static_cast<int>(d.record.seq)] = d.record;
+		};
+		Raw10 raw;
+		std::vector<double> p1, p2; // raw luma of t-1, t-2
+		std::shared_ptr<FrameData> prev;
+		int t = 0;
+		while (t <= lastNeeded && dec.Next(raw))
+		{
+			if (t < decodeFrom) { ++t; continue; }
+			auto fd = MakeFrame(t, raw, W, H, cellPx);
+			const double* pp1 = p1.empty() ? nullptr : p1.data();
+			const double* pp2 = p2.empty() ? nullptr : p2.data();
+			const CodingGridSummary nb = nonBlockEst.MeasureWithOverlay(fd->recvY.v.data(), pp1, pp2, W, H, 10, nullptr, cellPx, nullptr);
+			AlignedSharpnessSummary as;
+			as.exactCopyFracPrev1 = nb.exactCopyFracPrev1;
+			as.exactCopyFracPrev2 = nb.exactCopyFracPrev2;
+			if (prev)
+			{
+				const CellMotionField mv = EstimateFbMotion(fd->clean, prev->clean, cellPx, 16);
+				TdV2Plane warped; std::vector<uint8_t> valid;
+				WarpCleanReference(prev->clean, fd->clean, ActiveRect::Full(W, H), mv.vx, mv.vy, cw, ch, cellPx, warped, valid,
+				                   nullptr, &mv.valid, &mv.cls, nullptr, nullptr, true);
+				const ThreeBandPlanes pb = DecomposeActiveBands(warped, ActiveRect::Full(W, H), nullptr);
+				const ThreeBandPlanes cb = DecomposeActiveBands(fd->clean, ActiveRect::Full(W, H), nullptr);
+				std::vector<double> cM(nCells, 0.0), cH(nCells, 0.0), pM(nCells, 0.0), pH(nCells, 0.0);
+				for (int cy = 0; cy < ch; ++cy)
+					for (int cx = 0; cx < cw; ++cx)
+					{
+						const size_t ci = static_cast<size_t>(cy) * cw + cx;
+						double a = 0, b = 0, c = 0, d = 0; size_t n = 0;
+						for (int y = cy * cellPx; y < (std::min)(H, (cy + 1) * cellPx); ++y)
+							for (int x = cx * cellPx; x < (std::min)(W, (cx + 1) * cellPx); ++x)
+							{
+								const size_t p = static_cast<size_t>(y) * W + x;
+								if (!valid[p]) continue;
+								a += cb.M.v[p] * cb.M.v[p]; b += cb.H.v[p] * cb.H.v[p];
+								c += pb.M.v[p] * pb.M.v[p]; d += pb.H.v[p] * pb.H.v[p]; ++n;
+							}
+						if (n) { cM[ci] = a / n; cH[ci] = b / n; pM[ci] = c / n; pH[ci] = d / n; }
+					}
+				std::vector<uint8_t> trust = mv.valid;
+				for (size_t i = 0; i < nCells; ++i) if (mv.fbErrorPx[i] > 1.0) trust[i] = 0u;
+				as = MeasureAlignedSharpnessFromCellEnergies(cM, cH, pM, pH, mv.vx, mv.vy, trust, nullptr, &fd->retGrain, 10,
+				                                             nb.exactCopyFracPrev1, nb.exactCopyFracPrev2);
+			}
+			const FrameRoleEvidence ev = tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(t), as, nullptr, false, false, 10);
+			record(det.PushAndClassify(ev));
+			p2 = p1; p1 = fd->recvY.v;
+			prev = fd;
+			++t;
+		}
+		for (const auto& d : det.FlushEndOfStream()) if (d.produced) recs[static_cast<int>(d.record.seq)] = d.record;
+		dec.Close();
+		std::FILE* rf = std::fopen(rolesPath.c_str(), "w");
+		std::fprintf(rf, "idx,role,score\n");
+		for (int i = decodeFrom; i < t; ++i)
+		{
+			const auto it = recs.find(i);
+			const int role = (it == recs.end()) ? static_cast<int>(QualityPattern::FrameRole::Unknown) : static_cast<int>(it->second.role);
+			const double score = (it == recs.end()) ? 0.0 : static_cast<double>(it->second.score);
+			blindRole[i] = role; blindScore[i] = score;
+			std::fprintf(rf, "%d,%d,%.6f\n", i, role, score);
+		}
+		std::fclose(rf);
+		LOG("pass1: blind roles for %d frames in %.1f s", t - decodeFrom, Secs(t0));
+	}
+	// blind peaks exactly as TdV2RealClipEvalTests: detector peaks, first frame seeded, forced peak every kContractBackRefs
+	std::map<int, bool> isBlindPeak;
+	{
+		int lastP = decodeFrom;
+		for (int t = decodeFrom; t <= lastNeeded; ++t)
+		{
+			bool pk = (t == decodeFrom) || (blindRole.count(t) && static_cast<QualityPattern::FrameRole>(blindRole[t]) == QualityPattern::FrameRole::Peak);
+			if (!pk && t - lastP >= kContractBackRefs) pk = true;
+			if (pk) lastP = t;
+			isBlindPeak[t] = pk;
+		}
+	}
+	auto blindPrev = [&](int t) { for (int j = t - 1; j >= decodeFrom; --j) if (isBlindPeak[j]) return j; return -1; };
+	auto blindNext = [&](int t) { for (int j = t + 1; j <= (std::min)(lastNeeded, t + kContractAheadCeiling); ++j) if (isBlindPeak[j]) return j; return -1; };
+	{
+		std::FILE* pf = std::fopen((outDir + "\\peaks.csv").c_str(), "w");
+		std::fprintf(pf, "idx,blind_peak,blind_prev,blind_next,true_peak,true_prev,true_next\n");
+		for (int t = decodeFrom; t <= lastNeeded; ++t)
+			std::fprintf(pf, "%d,%d,%d,%d,%d,%d,%d\n", t, isBlindPeak[t] ? 1 : 0, isBlindPeak[t] ? -1 : blindPrev(t), isBlindPeak[t] ? -1 : blindNext(t),
+			             isTruePeak(t) ? 1 : 0, truePrev(t), trueNext(t));
+		std::fclose(pf);
+	}
+
+	// ================================================================ PASS 2: arms
+	std::vector<std::unique_ptr<Arm>> arms;
+	std::unique_ptr<GpuCtx> G;
+	// one luma scratch arena per preset and one chroma arena, shared by the GPU arms (engines run one after another)
+	std::map<int, std::unique_ptr<VpSkeleton::PlTexBackend>> backends;
+	std::map<int, std::unique_ptr<VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>>> arenas;
+	auto arenaFor = [&](int key, const std::vector<VpSkeleton::ArenaRequest>& reqs) -> VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>*
+	{
+		auto it = arenas.find(key);
+		if (it != arenas.end()) return it->second.get();
+		backends[key] = std::make_unique<VpSkeleton::PlTexBackend>(G->gpu);
+		auto ar = std::make_unique<VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>>(*backends[key]);
+		if (!ar->Reserve(VpSkeleton::PlanArena(reqs, VpSkeleton::Tier::T2))) return nullptr;
+		auto* raw = ar.get();
+		arenas[key] = std::move(ar);
+		return raw;
+	};
+	for (const auto& s : armSpecs)
+	{
+		auto a = std::make_unique<Arm>();
+		if (!MakeArm(s, *a)) { LOG("unknown arm spec %s", s.c_str()); return 4; }
+		a->cfg.sourceHz = fps;
+		if (a->kind == ArmKind::Engine && a->gpu)
+		{
+			if (!G)
+			{
+				G = std::make_unique<GpuCtx>();
+				if (!G->Init(cfgKv.S("gpu", "nvidia"))) { LOG("GPU init failed (mode %s)", cfgKv.S("gpu", "nvidia").c_str()); return 5; }
+				LOG("GPU: %s%s", G->adapter.c_str(), G->software ? " (SOFTWARE/WARP)" : "");
+			}
+			a->geng = std::make_unique<Gpu::TdV2GpuEngine>(a->cfg);
+			if (a->chroma) a->gceng = std::make_unique<Gpu::TdV2ChromaGpuEngine>(a->cfg);
+		}
+		else if (a->kind == ArmKind::Engine)
+		{
+			a->eng = std::make_unique<TdV2ReferenceEngine>(a->cfg);
+			if (a->chroma) a->ceng = std::make_unique<TdV2ChromaEngine>(a->cfg);
+		}
+		a->out = std::fopen((outDir + "\\" + a->name + ".cells.f32").c_str(), "wb");
+		if (a->cdiag) a->cdg = std::fopen((outDir + "\\" + a->name + ".cdiag.f32").c_str(), "wb");
+		arms.push_back(std::move(a));
+	}
+	std::FILE* recvOut = std::fopen((outDir + "\\recv.cells.f32").c_str(), "wb");
+
+	PipeDecoder decR, decM;
+	if (!decR.Open(ffmpeg, encPath, av1, W, H) || !decM.Open(ffmpeg, masterPath, masterAv1, W, H)) { LOG("cannot open pipes"); return 3; }
+	std::map<int, std::shared_ptr<FrameData>> ring;
+	int nextDecode = 0;
+	Raw10 rawR, rawM;
+	auto ensure = [&](int upTo)
+	{
+		while (nextDecode <= upTo)
+		{
+			if (!decR.Next(rawR) || !decM.Next(rawM)) return false;
+			if (nextDecode >= decodeFrom - kContractBackRefs)
+			{
+				auto fd = MakeFrame(nextDecode, rawR, W, H, cellPx);
+				if (nextDecode >= winStart && nextDecode < winEnd) { fd->mY = rawM.y; fd->mU = rawM.u; fd->mV = rawM.v; fd->hasMaster = true; }
+				ring[nextDecode] = fd;
+			}
+			++nextDecode;
+		}
+		return true;
+	};
+	std::map<std::pair<int, int>, std::shared_ptr<CellMotionField>> mcache;
+	const int nThreads = (std::max)(1, cfgKv.I("threads", 1));
+	// run n independent tasks on nThreads threads (tasks must not share mutable state)
+	auto parallelFor = [&](int n, const std::function<void(int)>& fn)
+	{
+		if (nThreads <= 1 || n <= 1) { for (int i = 0; i < n; ++i) fn(i); return; }
+		std::atomic<int> next{ 0 };
+		std::vector<std::thread> th;
+		for (int k = 0; k < (std::min)(nThreads, n); ++k)
+			th.emplace_back([&]() { for (int i = next++; i < n; i = next++) fn(i); });
+		for (auto& x : th) x.join();
+	};
+	auto motionGet = [&](int t, int r) -> const CellMotionField*
+	{
+		if (r < 0) return nullptr;
+		auto it = mcache.find(std::make_pair(t, r));
+		return it == mcache.end() ? nullptr : it->second.get();
+	};
+	auto motion = [&](int t, int r) -> const CellMotionField*
+	{
+		if (r < 0 || !ring.count(r) || !ring.count(t)) return nullptr;
+		auto key = std::make_pair(t, r);
+		auto it = mcache.find(key);
+		if (it != mcache.end()) return it->second.get();
+		auto mf = std::make_shared<CellMotionField>(EstimateFbMotion(ring[t]->clean, ring[r]->clean, cellPx, 20));
+		mcache[key] = mf;
+		return mf.get();
+	};
+
+	double secShared = 0.0, secMotion = 0.0;
+	// CPU-vs-GPU cross-check: when arm "X" and "X+gpu" both run, compare their luma outputs per frame
+	std::map<std::string, TdV2Plane> lastOutByBase;
+	std::map<std::string, std::pair<double, double>> xcheck; // base -> (max abs diff, sum of per-frame mean abs diff)
+	std::map<std::string, int> xcheckN;
+	size_t cdiagMismatch = 0, cdiagChecked = 0;
+	double cdiagMaxRel = 0.0;
+	for (int t = engineFrom; t < winEnd; ++t)
+	{
+		const auto ts = Clock::now();
+		if (!ensure((std::min)(lastNeeded, t + kContractAheadCeiling))) { LOG("decode ended early at %d", nextDecode); break; }
+		for (auto it = ring.begin(); it != ring.end();) { if (it->first < t - kContractBackRefs - 1) it = ring.erase(it); else ++it; }
+		for (auto it = mcache.begin(); it != mcache.end();) { if (it->first.first < t) it = mcache.erase(it); else ++it; }
+		const FrameData& cur = *ring[t];
+		const bool inWin = (t >= winStart && t < winEnd);
+		TdV2Plane mY, mCb, mCr;
+		if (inWin) { mY = ToPlane(cur.mY, W, H); mCb = ToPlane(cur.mU, W / 2, H / 2); mCr = ToPlane(cur.mV, W / 2, H / 2); }
+		secShared += Secs(ts);
+		if (inWin)
+		{
+			std::vector<float> rec;
+			ScoreCells(cur.recvY, cur.recvCb, cur.recvCr, cur, mY, mCb, mCr, rec, true);
+			std::fwrite(rec.data(), sizeof(float), rec.size(), recvOut);
+		}
+		// reference sets per arm, then every needed motion field once, in parallel
+		struct ArmRefs { bool peak; int pr, nx; };
+		std::vector<ArmRefs> armRefs(arms.size());
+		std::set<std::pair<int, int>> needPairs;
+		for (size_t ai = 0; ai < arms.size(); ++ai)
+		{
+			const Arm& a = *arms[ai];
+			ArmRefs r;
+			r.peak = a.adjRefs ? false : (a.trueRefs ? isTruePeak(t) : isBlindPeak.at(t));
+			r.pr = a.adjRefs ? (t - 1 >= decodeFrom ? t - 1 : -1) : (a.trueRefs ? truePrev(t) : blindPrev(t));
+			r.nx = a.adjRefs ? (t + 1 <= lastNeeded ? t + 1 : -1) : (a.trueRefs ? trueNext(t) : blindNext(t));
+			armRefs[ai] = r;
+			if (!r.peak && r.pr >= 0) needPairs.insert({ t, r.pr });
+			if (!r.peak && r.nx >= 0) needPairs.insert({ t, r.nx });
+			if (r.peak && r.pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) needPairs.insert({ t, r.pr });
+		}
+		{
+			const auto tm = Clock::now();
+			std::vector<std::pair<int, int>> todo;
+			for (const auto& pq : needPairs) if (!mcache.count(pq) && ring.count(pq.second)) todo.push_back(pq);
+			std::vector<std::shared_ptr<CellMotionField>> res(todo.size());
+			parallelFor(static_cast<int>(todo.size()), [&](int i)
+			{
+				res[i] = std::make_shared<CellMotionField>(EstimateFbMotion(ring.at(todo[i].first)->clean, ring.at(todo[i].second)->clean, cellPx, 20));
+			});
+			for (size_t i = 0; i < todo.size(); ++i) mcache[todo[i]] = res[i];
+			secMotion += Secs(tm);
+		}
+		std::mutex xMu;
+		auto runArm = [&](size_t ai)
+		{
+			Arm& a = *arms[ai];
+			const auto ta = Clock::now();
+			const bool peak = armRefs[ai].peak;
+			const int pr = armRefs[ai].pr;
+			const int nx = armRefs[ai].nx;
+			const CellMotionField* pm = (!peak && pr >= 0) ? motionGet(t, pr) : nullptr;
+			const CellMotionField* nm = (!peak && nx >= 0) ? motionGet(t, nx) : nullptr;
+			const CellMotionField* anchorMv = (peak && pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) ? motionGet(t, pr) : nullptr;
+			TdV2Plane outY = cur.recvY, outCb = cur.recvCb, outCr = cur.recvCr;
+			if (a.kind == ArmKind::Engine && a.boxFmt != 0)
+			{
+				// chroma-only arm on box-upsampled delivery: luma untouched; chroma engine sees the delivered planes
+				const DeliveredChromaFormat df = (a.boxFmt == 444) ? DeliveredChromaFormat::Yuv444 : DeliveredChromaFormat::Yuv422;
+				auto boxed = [&](const TdV2Plane& p) { return BoxUpsample(p, W, H, a.boxFmt); };
+				TdV2Plane bCb = boxed(cur.recvCb), bCr = boxed(cur.recvCr), oCb = bCb, oCr = bCr;
+				TdV2Plane pCb, pCr, nCb, nCr;
+				if (!peak && (pm != nullptr || nm != nullptr))
+				{
+					ChromaProcessInput c;
+					c.seq = static_cast<uint64_t>(t); c.lumaW = W; c.lumaH = H;
+					c.deliveredFormat = df; c.codedSubsampling = ChromaSubsampling::Yuv420;
+					c.gridStatus = a.boxUnidentified ? ChromaGridStatus::Unidentified : ChromaGridStatus::Identified;
+					c.siting = SitingSpec::Left();
+					c.receivedY = cur.recvY; c.receivedCb = bCb; c.receivedCr = bCr;
+					c.frameRole = a.trueRefs ? QualityPattern::FrameRole::NonReference : static_cast<QualityPattern::FrameRole>(blindRole.count(t) ? blindRole.at(t) : 0);
+					if (pm != nullptr) { pCb = boxed(ring.at(pr)->recvCb); pCr = boxed(ring.at(pr)->recvCr); c.prevPeak.cleanCb = &pCb; c.prevPeak.cleanCr = &pCr; c.prevPeak.lumaMotion = pm; c.prevPeak.frameSpan = t - pr; }
+					if (nm != nullptr) { nCb = boxed(ring.at(nx)->recvCb); nCr = boxed(ring.at(nx)->recvCr); c.nextPeak.cleanCb = &nCb; c.nextPeak.cleanCr = &nCr; c.nextPeak.lumaMotion = nm; c.nextPeak.frameSpan = nx - t; }
+					if (a.gpu)
+					{
+						auto* car = arenaFor(2000 + a.boxFmt + (a.boxUnidentified ? 1 : 0),
+						                     Gpu::TdV2ChromaGpuEngine::ArenaRequestsForConfig(G->gpu, W, H, ChromaSubsampling::Yuv420, df, a.cfg, c.gridStatus));
+						const Gpu::ChromaGpuProcessResult cr = a.gceng->ProcessChromaPlanes(G->gpu, G->dispatch, c, car);
+						if (cr.succeeded) { oCb = cr.outputCb; oCr = cr.outputCr; }
+						else if (a.gpuFailures++ < 5) LOG("GPU box chroma arm %s frame %d failed: %s", a.name.c_str(), t, cr.lastError.c_str());
+					}
+					else
+					{
+						const ChromaProcessResult cr = a.ceng->ProcessFrame(c);
+						oCb = cr.outputCb; oCr = cr.outputCr;
+					}
+				}
+				if (inWin)
+				{
+					// record: [sseY(received), meanErrY(received), sseC_out(delivered), sseC_recv(delivered)]
+					const TdV2Plane tCb = boxed(mCb), tCr = boxed(mCr);
+					std::vector<double> so, sr;
+					ChromaCellSse(oCb, oCr, tCb, tCr, W, H, so);
+					ChromaCellSse(bCb, bCr, tCb, tCr, W, H, sr);
+					std::vector<float> rec;
+					ScoreCells(cur.recvY, cur.recvCb, cur.recvCr, cur, mY, mCb, mCr, rec, false);
+					for (size_t ci = 0; ci < nCells; ++ci) { rec[ci * 4 + 2] = static_cast<float>(so[ci]); rec[ci * 4 + 3] = static_cast<float>(sr[ci]); }
+					std::fwrite(rec.data(), sizeof(float), rec.size(), a.out);
+					if (!peak) ++a.processed;
+				}
+				a.secs += Secs(ta);
+				return;
+			}
+			if (a.kind == ArmKind::Engine)
+			{
+				FrameProcessInput in;
+				in.seq = static_cast<uint64_t>(t);
+				in.receivedY = cur.recvY;
+				in.hasCleanSplit = true;
+				in.cleanY = cur.clean;
+				in.retainedGrainVar = cur.retGrain;
+				in.frameRole = a.trueRefs ? (peak ? QualityPattern::FrameRole::Peak : QualityPattern::FrameRole::NonReference)
+				                          : static_cast<QualityPattern::FrameRole>(blindRole.count(t) ? blindRole.at(t) : 0);
+				in.isConfirmedPeak = peak;
+				in.exportCellDiagnostics = a.cdiag && inWin && !peak;
+				if (pm != nullptr)
+				{
+					in.prevPeak.cleanPlane = &ring.at(pr)->clean; in.prevPeak.motion = pm; in.prevPeak.frameSpan = t - pr;
+					if (a.cfg.enableAnchoredCarry) { in.hasAnchorComposedMotion = true; in.anchorComposedMotion = *pm; in.anchorFrameSpan = t - pr; }
+				}
+				else if (anchorMv != nullptr)
+				{
+					in.hasAnchorComposedMotion = true; in.anchorComposedMotion = *anchorMv; in.anchorFrameSpan = t - pr;
+					in.hasDirectPeakToPeakMotion = true; in.directPeakToPeakMotion = *anchorMv;
+				}
+				if (nm != nullptr) { in.nextPeak.cleanPlane = &ring.at(nx)->clean; in.nextPeak.motion = nm; in.nextPeak.frameSpan = nx - t; }
+				FrameProcessResult r;
+				if (a.gpu)
+				{
+					in.exportCellDiagnostics = false; // GPU per-cell c export = opt-track item 2 (not built yet)
+					auto* ar = arenaFor(static_cast<int>(a.cfg.preset) * 16 + (ShouldUseNorm16Bands(a.cfg) ? 1 : 0),
+					                    Gpu::TdV2GpuEngine::ArenaRequestsForConfig(G->gpu, W, H, a.cfg));
+					const Gpu::GpuProcessResult gr = a.geng->ProcessFrame(G->gpu, G->dispatch, in, ar);
+					if (!gr.succeeded) { if (a.gpuFailures++ < 5) LOG("GPU arm %s frame %d failed: %s", a.name.c_str(), t, gr.lastError.c_str()); }
+					else r.outputY = gr.outputY;
+					r.lumaActiveRefCount = 0;
+				}
+				else
+					r = a.eng->ProcessFrame(in);
+				if (!peak && !r.outputY.Empty()) outY = r.outputY;
+				if (!peak && (a.ceng || a.gceng))
+				{
+					ChromaProcessInput c;
+					c.seq = static_cast<uint64_t>(t); c.lumaW = W; c.lumaH = H;
+					c.deliveredFormat = DeliveredChromaFormat::Yuv420; c.codedSubsampling = ChromaSubsampling::Yuv420;
+					c.gridStatus = ChromaGridStatus::Identified;
+					c.receivedY = cur.recvY; c.receivedCb = cur.recvCb; c.receivedCr = cur.recvCr; c.frameRole = in.frameRole;
+					if (pm != nullptr) { c.prevPeak.cleanCb = &ring.at(pr)->recvCb; c.prevPeak.cleanCr = &ring.at(pr)->recvCr; c.prevPeak.lumaMotion = pm; c.prevPeak.frameSpan = t - pr; }
+					if (nm != nullptr) { c.nextPeak.cleanCb = &ring.at(nx)->recvCb; c.nextPeak.cleanCr = &ring.at(nx)->recvCr; c.nextPeak.lumaMotion = nm; c.nextPeak.frameSpan = nx - t; }
+					std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> lw;
+					if (a.cfg.chromaReuseLumaWeights && r.lumaActiveRefCount > 0)
+					{
+						for (int b = 0; b < 3; ++b) for (int k = 0; k < kMaxBlendRefs; ++k) lw[b][k] = r.lumaCellWeights[b][k];
+						c.lumaCellWeights = &lw; c.lumaRefRoles = r.lumaRefRoles;
+						c.lumaActiveRefCount = r.lumaActiveRefCount;
+					}
+					if (a.gpu)
+					{
+						auto* car = arenaFor(1000 + static_cast<int>(a.cfg.preset),
+						                     Gpu::TdV2ChromaGpuEngine::ArenaRequestsForConfig(G->gpu, W, H, ChromaSubsampling::Yuv420,
+						                                                                    DeliveredChromaFormat::Yuv420, a.cfg, ChromaGridStatus::Identified));
+						const Gpu::ChromaGpuProcessResult cr = a.gceng->ProcessChromaPlanes(G->gpu, G->dispatch, c, car);
+						if (cr.succeeded) { outCb = cr.outputCb; outCr = cr.outputCr; }
+						else if (a.gpuFailures++ < 5) LOG("GPU chroma arm %s frame %d failed: %s", a.name.c_str(), t, cr.lastError.c_str());
+					}
+					else
+					{
+						const ChromaProcessResult cr = a.ceng->ProcessFrame(c);
+						outCb = cr.outputCb; outCr = cr.outputCr;
+					}
+				}
+				if (in.exportCellDiagnostics && a.cdg != nullptr && pm != nullptr && nm != nullptr && r.lumaActiveRefCount >= 2)
+				{
+					// per-cell blind c vs own-cell oracle c on the same refs; slots mapped by RefRole
+					std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> cOr, ckk;
+					std::vector<RefIn> rin = { RefIn{ ring.at(pr).get(), pm }, RefIn{ ring.at(nx).get(), nm } };
+					OwnCellOracleC(a.cfg, cur, mY, rin, cOr, ckk);
+					int slot[2] = { -1, -1 };
+					for (int k = 0; k < r.lumaActiveRefCount && k < kMaxBlendRefs; ++k)
+					{
+						if (r.lumaRefRoles[k] == RefRole::PrevPeak && slot[0] < 0) slot[0] = k;
+						else if (r.lumaRefRoles[k] == RefRole::NextPeak && slot[1] < 0) slot[1] = k;
+					}
+					if (slot[0] >= 0 && slot[1] >= 0 && !r.diagCellC[0][0].empty())
+					{
+						const int32_t hdr[4] = { t, static_cast<int32_t>(nCells), 3, 2 };
+						std::fwrite(hdr, sizeof(int32_t), 4, a.cdg);
+						std::vector<float> buf(nCells * 4);
+						for (int b = 0; b < 3; ++b)
+							for (int k = 0; k < 2; ++k)
+							{
+								for (size_t ci = 0; ci < nCells; ++ci)
+								{
+									const double eb = r.diagCellC[b][slot[k]][ci], eo = r.diagOwnCkk[b][slot[k]][ci];
+									buf[ci * 4 + 0] = static_cast<float>(eb);
+									buf[ci * 4 + 1] = static_cast<float>(cOr[b][k][ci]);
+									buf[ci * 4 + 2] = static_cast<float>(eo);
+									buf[ci * 4 + 3] = static_cast<float>(ckk[b][k][ci]);
+									// self-check only where the engine's reference is active in this cell (inactive => engine C_kk = 0)
+									if (std::isfinite(eo) && eo > 0.0 && std::isfinite(ckk[b][k][ci]))
+									{
+										++cdiagChecked;
+										const double rel = std::fabs(eo - ckk[b][k][ci]) / (std::max)(1e-9, std::fabs(eo));
+										cdiagMaxRel = (std::max)(cdiagMaxRel, rel);
+										if (rel > 1e-6) ++cdiagMismatch;
+									}
+								}
+								std::fwrite(buf.data(), sizeof(float), buf.size(), a.cdg);
+							}
+					}
+				}
+			}
+			else if (!peak && (pm != nullptr || nm != nullptr))
+			{
+				std::vector<RefIn> rin;
+				if (pm != nullptr) rin.push_back(RefIn{ ring.at(pr).get(), pm });
+				if (nm != nullptr) rin.push_back(RefIn{ ring.at(nx).get(), nm });
+				if (inWin)
+				{
+					if (a.kind == ArmKind::OracleConvex) outY = RunOracleConvex(a.cfg, a.oo, cur, mY, rin);
+					else if (a.kind == ArmKind::OracleLs) outY = RunLsOracleCv(a.cfg, cur, mY, rin);
+				}
+			}
+			if (a.kind == ArmKind::Engine && !peak)
+			{
+				std::string base = a.name;
+				const size_t gp = base.find("+gpu");
+				if (gp != std::string::npos) base.erase(gp, 4);
+				std::lock_guard<std::mutex> lk(xMu);
+				auto it = lastOutByBase.find(base);
+				if (it == lastOutByBase.end()) lastOutByBase[base] = outY;
+				else
+				{
+					double mx = 0.0, sm = 0.0;
+					for (size_t i = 0; i < outY.v.size(); ++i) { const double d = std::fabs(outY.v[i] - it->second.v[i]); mx = (std::max)(mx, d); sm += d; }
+					auto& x = xcheck[base];
+					x.first = (std::max)(x.first, mx);
+					x.second += sm / static_cast<double>(outY.v.size());
+					++xcheckN[base];
+					lastOutByBase.erase(it);
+				}
+			}
+			if (inWin)
+			{
+				std::vector<float> rec;
+				ScoreCells(outY, outCb, outCr, cur, mY, mCb, mCr, rec, false);
+				std::fwrite(rec.data(), sizeof(float), rec.size(), a.out);
+				if (!peak) ++a.processed;
+			}
+			a.secs += Secs(ta);
+		};
+		std::vector<size_t> gpuArms, cpuArms;
+		for (size_t ai = 0; ai < arms.size(); ++ai) (arms[ai]->gpu ? gpuArms : cpuArms).push_back(ai);
+		std::thread gpuThread([&]() { for (size_t ai : gpuArms) runArm(ai); }); // GPU arms: one context, strictly sequential
+		parallelFor(static_cast<int>(cpuArms.size()), [&](int i) { runArm(cpuArms[i]); });
+		gpuThread.join();
+		if (((t - engineFrom) % 10) == 0 || t == winEnd - 1)
+		{
+			std::string line;
+			for (auto& ap : arms) { char b[96]; std::snprintf(b, sizeof(b), " %s=%.0fs", ap->name.c_str(), ap->secs); line += b; }
+			LOG("frame %d/%d shared %.0fs motion %.0fs |%s", t, winEnd - 1, secShared, secMotion, line.c_str());
+		}
+	}
+	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); }
+	std::fclose(recvOut);
+	decR.Close(); decM.Close();
+	{
+		std::FILE* rj = std::fopen((outDir + "\\run.txt").c_str(), "w");
+		std::fprintf(rj, "cells_w=%d\ncells_h=%d\nwindow_start=%d\nwindow_len=%d\nfields_arm=sseY,meanErrY,sseC,lapE\nfields_recv=sseY,meanErrY,sseC,lapE,lapE_master\n", cw, ch, winStart, winLen);
+		std::fprintf(rj, "cdiag_checked=%zu\ncdiag_mismatch=%zu\ncdiag_max_rel=%.3e\n", cdiagChecked, cdiagMismatch, cdiagMaxRel);
+		for (auto& ap : arms) std::fprintf(rj, "arm=%s secs=%.1f processed=%zu gpu_failures=%zu box=%d%s\n", ap->name.c_str(), ap->secs, ap->processed, ap->gpuFailures, ap->boxFmt, ap->boxUnidentified ? "u" : "");
+		for (auto& x : xcheck) std::fprintf(rj, "xcheck=%s frames=%d max_abs=%.6g mean_abs=%.6g\n", x.first.c_str(), xcheckN[x.first], x.second.first, x.second.second / (std::max)(1, xcheckN[x.first]));
+		if (G) std::fprintf(rj, "gpu_adapter=%s%s\n", G->adapter.c_str(), G->software ? " (software)" : "");
+		std::fclose(rj);
+	}
+	LOG("done. cdiag own-cell C_kk check: %zu values, %zu mismatches (max rel %.2e)", cdiagChecked, cdiagMismatch, cdiagMaxRel);
+	if (logf) std::fclose(logf);
+	return 0;
+}

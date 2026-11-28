@@ -1,0 +1,271 @@
+# Copyright(C) 2026 VP-V contributors
+# SPDX-License-Identifier: GPL-3.0-only
+"""TD v2 Step 0 report: per stream x arm x region class, from the harness per-cell dumps + prep labels.
+
+Run: python -I report.py <run_id> [stream ...] [--out file.md]
+Metrics (design note s6): region-masked dB gain per frame (10 log10 SSE_recv / SSE_out over the class cells), mean over
+true-valley frames (also all / starved frames); capture = gain / gain(OR_true); worsened (99c P6) = share of valid
+cells whose SSE rose > 10%; worst 5% (99c P2); 0.5-4 Hz flicker ratio of cell-mean error (99c P5); HF (Laplacian)
+energy ratio out/received and out/master; chroma (Cb+Cr) gain; per-cell blind-vs-oracle c statistics.
+"""
+import json
+import math
+import os
+import sys
+
+import numpy as np
+
+STREAMS = r"D:\testclips\td-step0\streams"
+RUNS = r"D:\testclips\td-step0\runs"
+CLASSES = ["all", "dark", "flat", "texture", "edge", "face", "moving", "still", "chroma_edge", "smooth_bright"]
+ORACLE = "OR_true"
+
+
+def kv(path):
+    d = {}
+    for line in open(path):
+        line = line.strip()
+        if "=" in line:
+            k, v = line.split("=", 1)
+            d.setdefault(k, []).append(v)
+    return d
+
+
+def load_stream(run_id, sid):
+    rd = os.path.join(RUNS, run_id, sid)
+    lab = json.load(open(os.path.join(STREAMS, sid, "labels.json")))
+    cfg = {k: v[0] for k, v in kv(os.path.join(rd, "harness.cfg")).items()}
+    start, n = int(cfg["window_start"]), int(cfg["window_len"])
+    cw, ch = lab["cells_w"], lab["cells_h"]
+    cls_all = np.fromfile(os.path.join(STREAMS, sid, "classes.u8"), np.uint8).reshape(-1, ch, cw)
+    cls = cls_all[:n]
+    frames = lab["frames"]
+    tp = np.array([bool(frames[start + i]["true_peak"]) for i in range(n)])
+    starved = np.array([bool(frames[start + i]["starved"]) for i in range(n)])
+    ftype = [frames[start + i]["type"] for i in range(n)]
+    rec = np.fromfile(os.path.join(rd, "recv.cells.f32"), np.float32)
+    nf = rec.size // (ch * cw * 5)
+    rec = rec[: nf * ch * cw * 5].reshape(nf, ch, cw, 5)
+    arms = {}
+    for fn in sorted(os.listdir(rd)):
+        if fn.endswith(".cells.f32") and fn != "recv.cells.f32":
+            a = np.fromfile(os.path.join(rd, fn), np.float32)
+            m = a.size // (ch * cw * 4)
+            arms[fn[:-len(".cells.f32")]] = a[: m * ch * cw * 4].reshape(m, ch, cw, 4)
+    nf = min([nf] + [v.shape[0] for v in arms.values()])
+    boxkind = {}
+    rp = os.path.join(rd, "run.txt")
+    if os.path.exists(rp):
+        for line in open(rp):
+            if line.startswith("arm=") and " box=" in line:
+                name = line.split()[0][4:]
+                bx = line.strip().split(" box=")[1]
+                if bx not in ("0", "0u"):
+                    boxkind[name] = bx
+    bits = lab["class_bits"]
+    masks = {}
+    for c in CLASSES:
+        if c == "all":
+            masks[c] = np.ones((nf, ch, cw), bool)
+        elif c == "still":
+            masks[c] = (cls[:nf] & bits["moving"]) == 0
+        else:
+            masks[c] = (cls[:nf] & bits[c]) > 0
+    return dict(lab=lab, cfg=cfg, rd=rd, start=start, nf=nf, boxkind=boxkind, rec=rec[:nf], arms={k: v[:nf] for k, v in arms.items()},
+                masks=masks, tp=tp[:nf], starved=starved[:nf], ftype=ftype[:nf], fps=float(cfg["fps"]))
+
+
+def masked_gain(sr, so, m, frames):
+    g = []
+    for i in frames:
+        a, b = sr[i][m[i]].sum(), so[i][m[i]].sum()
+        if a > 0 and b > 0 and m[i].sum() > 0:
+            g.append(10 * math.log10(a / b))
+    return (float(np.mean(g)), len(g)) if g else (float("nan"), 0)
+
+
+def flicker_ratio(rec_me, arm_me, fps):
+    T = rec_me.shape[0]
+    if T < 16:
+        return float("nan")
+    f = np.fft.rfftfreq(T, 1.0 / fps)
+    band = (f >= 0.5) & (f <= 4.0)
+    if not band.any():
+        return float("nan")
+    R = np.abs(np.fft.rfft(rec_me, axis=0)) ** 2
+    A = np.abs(np.fft.rfft(arm_me, axis=0)) ** 2
+    return float(A[band].sum() / max(R[band].sum(), 1e-12))
+
+
+def box_metrics(S, arm):
+    a, masks = S["arms"][arm], S["masks"]
+    valley = [i for i in range(S["nf"]) if not S["tp"][i]]
+    out = {}
+    out["dBc_box_all"], _ = masked_gain(a[..., 3], a[..., 2], masks["all"], valley)
+    for c in ("dark", "flat", "texture", "edge", "moving", "chroma_edge"):
+        out["dBc_box_" + c], _ = masked_gain(a[..., 3], a[..., 2], masks[c], valley)
+    return out
+
+
+def arm_metrics(S, arm):
+    rec, a, masks = S["rec"], S["arms"][arm], S["masks"]
+    nf = S["nf"]
+    valley = [i for i in range(nf) if not S["tp"][i]]
+    allf = list(range(nf))
+    starved = [i for i in valley if S["starved"][i]]
+    sr, so = rec[..., 0], a[..., 0]
+    out = {}
+    for c in CLASSES:
+        out["dB_" + c], out["n_" + c] = masked_gain(sr, so, masks[c], valley)
+    out["dB_allframes"], _ = masked_gain(sr, so, masks["all"], allf)
+    out["dB_starved"], out["n_starved"] = masked_gain(sr, so, masks["all"], starved)
+    out["area_" + "dark"] = float(masks["dark"].mean())
+    # chroma
+    out["dBc_all"], _ = masked_gain(rec[..., 2], a[..., 2], masks["all"], valley)
+    out["dBc_chroma_edge"], _ = masked_gain(rec[..., 2], a[..., 2], masks["chroma_edge"], valley)
+    # P6 worsened (cells, valley frames)
+    v = np.array(valley, int)
+    if v.size:
+        r, o = sr[v], so[v]
+        valid = r > 1e-6
+        out["worsened_pct"] = float(100.0 * ((o > 1.10 * r) & valid).sum() / max(valid.sum(), 1))
+        # P2 worst 5% cells by received error per frame
+        g = []
+        for i in valley:
+            flat = sr[i].ravel()
+            k = max(1, int(0.05 * flat.size))
+            idx = np.argpartition(flat, -k)[-k:]
+            g.append(10 * math.log10(flat[idx].sum() / max(so[i].ravel()[idx].sum(), 1e-12)))
+        out["dB_worst5"] = float(np.mean(g))
+        out["hf_out_recv"] = float(a[v][..., 3].sum() / max(rec[v][..., 3].sum(), 1e-12))
+        out["hf_out_master"] = float(a[v][..., 3].sum() / max(rec[v][..., 4].sum(), 1e-12))
+    out["flicker_ratio"] = flicker_ratio(rec[..., 1].reshape(nf, -1), a[..., 1].reshape(nf, -1), S["fps"])
+    return out
+
+
+def cdiag_stats(S, arm):
+    p = os.path.join(S["rd"], arm + ".cdiag.f32")
+    if not os.path.exists(p) or os.path.getsize(p) == 0:
+        return None
+    raw = np.fromfile(p, np.uint8)
+    off, res = 0, {b: dict(cb=[], co=[], ck=[]) for b in range(3)}
+    while off + 16 <= raw.size:
+        t, n, nb, nk = np.frombuffer(raw[off:off + 16].tobytes(), np.int32)
+        off += 16
+        blk = np.frombuffer(raw[off:off + nb * nk * n * 16].tobytes(), np.float32).reshape(nb, nk, n, 4)
+        off += nb * nk * n * 16
+        for b in range(nb):
+            for k in range(nk):
+                cb, co, ce, chh = blk[b, k, :, 0], blk[b, k, :, 1], blk[b, k, :, 2], blk[b, k, :, 3]
+                ok = np.isfinite(cb) & np.isfinite(co) & np.isfinite(ce) & (ce > 0)
+                res[b]["cb"].append(cb[ok]); res[b]["co"].append(co[ok]); res[b]["ck"].append(ce[ok])
+    out = {}
+    for b in range(3):
+        if not res[b]["cb"]:
+            continue
+        cb, co, ck = (np.concatenate(res[b][x]).astype(np.float64) for x in ("cb", "co", "ck"))
+        if cb.size < 10:
+            continue
+        rb = np.argsort(np.argsort(cb)); ro = np.argsort(np.argsort(co))
+        sp = float(np.corrcoef(rb, ro)[0, 1]) if cb.std() > 0 and co.std() > 0 else float("nan")
+        slope = float((cb * co).sum() / max((co * co).sum(), 1e-12))
+        pos = co > 0
+        miss = float(np.mean(cb[pos] <= 0)) if pos.any() else float("nan")
+        false_pos = float(np.mean(cb[~pos] > 0)) if (~pos).any() else float("nan")
+        wb = np.clip(cb / ck, 0, 1); wo = np.clip(co / ck, 0, 1)
+        out["band%d" % b] = dict(n=int(cb.size), spearman=sp, slope_blind_on_oracle=slope, oracle_pos_share=float(pos.mean()),
+                                 blind_zero_where_oracle_pos=miss, blind_pos_where_oracle_nonpos=false_pos,
+                                 w_blind_mean=float(wb.mean()), w_oracle_mean=float(wo.mean()), w_mad=float(np.abs(wb - wo).mean()))
+    return out
+
+
+def fmt(x, p="%+.3f"):
+    return "-" if x is None or (isinstance(x, float) and not math.isfinite(x)) else (p % x)
+
+
+def main():
+    args = sys.argv[1:]
+    outp = None
+    if "--out" in args:
+        i = args.index("--out"); outp = args[i + 1]; del args[i:i + 2]
+    run_id = args[0]
+    sids = args[1:] or sorted(d for d in os.listdir(os.path.join(RUNS, run_id)) if os.path.isdir(os.path.join(RUNS, run_id, d)))
+    lines, allrows = [], []
+    for sid in sids:
+        try:
+            S = load_stream(run_id, sid)
+        except Exception as e:  # noqa: BLE001
+            lines.append("\n### %s: not reportable (%s)\n" % (sid, e))
+            continue
+        lab = S["lab"]
+        run = kv(os.path.join(S["rd"], "run.txt")) if os.path.exists(os.path.join(S["rd"], "run.txt")) else {}
+        lines.append("\n### %s (%s; %s; set %s) - window %d-%d (%d scored, %d true valleys)\n" % (
+            sid, lab["codec"], lab["content"], lab["set"], S["start"], S["start"] + S["nf"] - 1, S["nf"], int((~S["tp"]).sum())))
+        if run:
+            lines.append("C_kk self-check: %s values, %s mismatches (max rel %s)\n" % (
+                run.get("cdiag_checked", ["-"])[0], run.get("cdiag_mismatch", ["-"])[0], run.get("cdiag_max_rel", ["-"])[0]))
+        mets = {arm: arm_metrics(S, arm) for arm in S["arms"] if arm not in S["boxkind"]}
+        orc = mets.get(ORACLE, {})
+        hdr = "| arm | valley dB | capture | dark | flat | texture | edge | moving | chroma-edge | worst5% | starved | worsened | flicker | HF out/recv | chroma dB |"
+        lines.append(hdr)
+        lines.append("|" + "---|" * (hdr.count("|") - 1))
+        area = {c: float(S["masks"][c].mean()) for c in CLASSES}
+        for arm, m in sorted(mets.items()):
+            cap = (m["dB_all"] / orc["dB_all"]) if orc and orc.get("dB_all", 0) and abs(orc["dB_all"]) >= 0.01 else float("nan")
+            lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                arm, fmt(m["dB_all"]), fmt(100 * cap, "%.0f%%"), fmt(m["dB_dark"]), fmt(m["dB_flat"]), fmt(m["dB_texture"]),
+                fmt(m["dB_edge"]), fmt(m["dB_moving"]), fmt(m["dB_chroma_edge"]), fmt(m.get("dB_worst5")), fmt(m["dB_starved"]),
+                fmt(m.get("worsened_pct"), "%.1f%%"), fmt(m["flicker_ratio"], "%.3f"), fmt(m.get("hf_out_recv"), "%.3f"), fmt(m["dBc_all"])))
+            row = dict(stream=sid, arm=arm, set=lab["set"], codec=lab["codec"], **m)
+            allrows.append(row)
+        if S["boxkind"]:
+            lines.append("\nchroma on BOX-UPSAMPLED delivery (Catmull-Rom, left siting; truth = master boxed the same way), Cb+Cr dB, true valleys:")
+            lines.append("| arm | delivered | all | dark | flat | texture | edge | moving | chroma-edge |")
+            lines.append("|---|---|---|---|---|---|---|---|---|")
+            for arm, bx in sorted(S["boxkind"].items()):
+                m = box_metrics(S, arm)
+                lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (arm, bx, fmt(m["dBc_box_all"]), fmt(m["dBc_box_dark"]), fmt(m["dBc_box_flat"]),
+                             fmt(m["dBc_box_texture"]), fmt(m["dBc_box_edge"]), fmt(m["dBc_box_moving"]), fmt(m["dBc_box_chroma_edge"])))
+                allrows.append(dict(stream=sid, arm=arm, set=lab["set"], codec=lab["codec"], box=bx, **m))
+        lines.append("\nclass area share: " + ", ".join("%s %.0f%%" % (c, 100 * area[c]) for c in CLASSES if c != "all") +
+                     ("" if lab.get("face_measured") else " (face NOT measured)"))
+        for arm in S["arms"]:
+            cs = cdiag_stats(S, arm)
+            if cs:
+                lines.append("\nper-cell c, %s (blind vs own-cell oracle c, same warps):" % arm)
+                for b, d in sorted(cs.items()):
+                    lines.append("- %s: n=%d spearman %.3f, slope %.3f, oracle c>0 in %.0f%%, blind=0 where oracle>0 %.0f%%, blind>0 where oracle<=0 %.0f%%, mean w blind %.3f vs oracle %.3f (MAD %.3f)" % (
+                        b, d["n"], d["spearman"], d["slope_blind_on_oracle"], 100 * d["oracle_pos_share"], 100 * d["blind_zero_where_oracle_pos"],
+                        100 * d["blind_pos_where_oracle_nonpos"], d["w_blind_mean"], d["w_oracle_mean"], d["w_mad"]))
+    # cross-stream headline: ceilings (oracle family) and current blind estimators, true-valley frames
+    heads = ["OR_true_ungated", "OR_adj_ungated", "OR_blind_ungated", "OR_same", "OR_true", "LS_adj_cv", "LS_true_cv",
+             "B1_default_k1", "B2_default_k2+chroma+cdiag", "B2_default_k2", "B9_1x1_k2", "B17_dpb_k2", "B18_rt_lm_k2",
+             "B2_default_k2+true", "B2_default_k2+adj"]
+    by = {}
+    for r in allrows:
+        by.setdefault(r["stream"], {})[r["arm"]] = r
+    present = [h for h in heads if any(h in v for v in by.values())]
+    if by and present:
+        summ = ["## Headline (valley dB, true valleys; region dB in the per-stream sections)", "",
+                "| stream | set | " + " | ".join(present) + " | chroma direct | chroma box444 |",
+                "|" + "---|" * (len(present) + 4)]
+        for sid, arms in by.items():
+            row = [sid, arms[next(iter(arms))].get("set", "-")]
+            for h in present:
+                row.append(fmt(arms[h]["dB_all"]) if h in arms and "dB_all" in arms[h] else "-")
+            cd = next((arms[a]["dBc_all"] for a in arms if "+chroma" in a and "dBc_all" in arms[a]), float("nan"))
+            cb = next((arms[a]["dBc_box_all"] for a in arms if "dBc_box_all" in arms[a] and arms[a].get("box") == "444"), float("nan"))
+            row += [fmt(cd), fmt(cb)]
+            summ.append("| " + " | ".join(row) + " |")
+        lines = summ + [""] + lines
+    text = "\n".join(lines)
+    print(text)
+    if outp:
+        with open(outp, "w") as f:
+            f.write(text + "\n")
+        with open(os.path.splitext(outp)[0] + ".json", "w") as f:
+            json.dump(allrows, f, indent=0)
+
+
+if __name__ == "__main__":
+    main()
