@@ -37,6 +37,8 @@
 
 #include "GlobalModelFit.h"
 #include "GlobalModelMeasurement.h"
+#include "PhotometricRefine.h"
+#include "PhotometricWiring.h"
 #include "ReferenceMatcher.h"
 
 using namespace CameraModel;
@@ -135,12 +137,14 @@ static double g_dt[4] = { -1, -1, -1, -1 };
 static double g_sc[3] = { -1, -1, -1 };
 static bool g_static = false;
 static bool g_waterExclude = false;
+static int g_c4Guard = -1;   // --c4-guard on|off: Config::shearDipoleGuard (-1 = Config default)
 
 static Config MakeConfig(bool phase1, bool twoLayer = false, bool dynTexture = false)
 {
 	Config c;
 	c.staticCamera = g_static;
 	c.waterBlockExclude = g_waterExclude;
+	if (g_c4Guard >= 0) c.shearDipoleGuard = g_c4Guard != 0;
 	if (g_sc[0] >= 0) c.staticCfg.minStaticShare = g_sc[0];
 	if (g_sc[1] >= 0) c.staticCfg.margin = g_sc[1];
 	if (g_sc[2] >= 0) c.staticCfg.ringFraction = g_sc[2];
@@ -159,10 +163,48 @@ static Config MakeConfig(bool phase1, bool twoLayer = false, bool dynTexture = f
 	return c;
 }
 
+
+// ---- luma (R3 in `fit --luma`, and the coded-picture truth of `truth`) ----
+// Raw luma of frame f of a 4:2:0 planar file with 16-bit LE samples (bitdepth-bit values).
+static bool ReadRawLuma(FILE* fp, int W, int H, int f, std::vector<uint16_t>& y)
+{
+	const long long frameBytes = (long long)W * H * 3;
+	if (_fseeki64(fp, frameBytes * f, SEEK_SET) != 0) return Fail("seek failed");
+	y.resize((size_t)W * H);
+	if (fread(y.data(), 2, y.size(), fp) != y.size()) return Fail("short read of frame " + std::to_string(f));
+	return true;
+}
+// The producer's HalfLuma8 form (s = 2, codeScale 1): 2x2 box mean of the source luma, rounded to 8-bit codes.
+static void HalfLuma8(const std::vector<uint16_t>& y, int W, int H, int bitdepth, std::vector<uint8_t>& out, int& hw, int& hh)
+{
+	hw = W / 2; hh = H / 2;
+	out.assign((size_t)hw * hh, 0);
+	const double scale = 1.0 / (4.0 * (double)(1 << (bitdepth - 8)));
+	for (int j = 0; j < hh; ++j)
+		for (int i = 0; i < hw; ++i)
+		{
+			const size_t o = (size_t)(2 * j) * W + 2 * i;
+			const double v = scale * ((double)y[o] + y[o + 1] + y[o + W] + y[o + W + 1]);
+			out[(size_t)j * hw + i] = (uint8_t)std::min(255.0, std::floor(v + 0.5));
+		}
+}
+// Exact 2x2 box SUM of the source luma (no rounding): codeScale 1 / (4 * 2^(bitdepth-8)) gives 8-bit-equivalent codes.
+static void HalfLumaSum16(const std::vector<uint16_t>& y, int W, int H, std::vector<uint16_t>& out, int& hw, int& hh)
+{
+	hw = W / 2; hh = H / 2;
+	out.assign((size_t)hw * hh, 0);
+	for (int j = 0; j < hh; ++j)
+		for (int i = 0; i < hw; ++i)
+		{
+			const size_t o = (size_t)(2 * j) * W + 2 * i;
+			out[(size_t)j * hw + i] = (uint16_t)(y[o] + y[o + 1] + y[o + W] + y[o + W + 1]);
+		}
+}
+
 struct Geometry { int W = 0, H = 0, block = 16, gridW = 0, gridH = 0; double fps = 0; };
 
 // One pair through a (stateful) fitter. The returned record holds its block data.
-static CameraMotion FitPair(Fitter& fit, const Reduced& F, const Reduced* B, const Geometry& g, uint64_t t)
+static CameraMotion FitPair(Fitter& fit, const Reduced& F, const Reduced* B, const Geometry& g, uint64_t t, PhotometricInput* photo = nullptr)
 {
 	PairInput in;
 	in.gridW = g.gridW; in.gridH = g.gridH; in.blockSize = g.block;
@@ -171,6 +213,7 @@ static CameraMotion FitPair(Fitter& fit, const Reduced& F, const Reduced* B, con
 	if (B) { in.bwdX = B->x.data(); in.bwdY = B->y.data(); in.bwdTrust = B->t.data(); }
 	in.pairSeconds = 1.0 / g.fps;
 	in.seq = t; in.pairFrom = t - 1; in.pairTo = t;
+	in.photometric = photo;
 	return fit.Fit(in);
 }
 
@@ -186,7 +229,7 @@ template <class T> static void Put(FILE* fp, T v) { fwrite(&v, sizeof(T), 1, fp)
 
 struct Args
 {
-	std::string mode, vec, ref, yuv, out, csv, dumpFlo;
+	std::string mode, vec, ref, yuv, out, csv, dumpFlo, luma, ta, tb;
 	int N = 0, W = 0, H = 0, block = 16, bitdepth = 10, start = 2, count = 40;
 	double fps = 0;
 	bool phase1 = false, twoLayer = false, dynTexture = false;
@@ -204,6 +247,10 @@ static bool Parse(int argc, char** argv, Args& a)
 		else if (s == "--ref") a.ref = next();
 		else if (s == "--yuv") a.yuv = next();
 		else if (s == "--out") a.out = next();
+		else if (s == "--luma") a.luma = next();
+		else if (s == "--ta") a.ta = next();
+		else if (s == "--tb") a.tb = next();
+		else if (s == "--c4-guard") { const std::string v = next(); g_c4Guard = v == "on" ? 1 : (v == "off" ? 0 : -1); }
 		else if (s == "--csv") a.csv = next();
 		else if (s == "--dump-flo") a.dumpFlo = next();
 		else if (s == "--frames") a.N = atoi(next());
@@ -250,16 +297,42 @@ static int RunFit(const Args& a)
 	{
 		csv = fopen(a.csv.c_str(), "wb");
 		if (!csv) { Fail("cannot write " + a.csv); return 2; }
-		fprintf(csv, "pair,valid,type,reason,confidence,samples,hypotheses,inlierShare,precision,coverage,temporal,conditioning,engineAgreement,inverse,ambiguity,logit,h0,h1,h2,h3,h4,h5,h6,h7,h8,labUnknown,labCamera,labObject,labOverlay,fitUs,layerFlags,layerRisk,border,continuity,haveObject,objId,objBlocks,objH2,objH5,dynShare,dynTemporal,dynSpatial,dynField,verdictFlags,staticRing,staticFit\n");
+		fprintf(csv, "pair,valid,type,reason,confidence,samples,hypotheses,inlierShare,precision,coverage,temporal,conditioning,engineAgreement,inverse,ambiguity,logit,h0,h1,h2,h3,h4,h5,h6,h7,h8,labUnknown,labCamera,labObject,labOverlay,fitUs,layerFlags,layerRisk,border,continuity,haveObject,objId,objBlocks,objH2,objH5,dynShare,dynTemporal,dynSpatial,dynField,verdictFlags,staticRing,staticFit,photoOutcome,photoStatus,photoCorrPx,photoResBefore,photoResAfter,photoSigma,photoPixels\n");
 	}
 	struct Rec { int valid, type; double conf, h[9]; std::vector<uint8_t> label; };
 	std::vector<Rec> recs;
+	// --luma: R3 runs as it ships (PairInput::photometric with the producer's HalfLuma8 pair, CPU reference = the GPU form's definition).
+	FILE* lumaFp = nullptr;
+	if (!a.luma.empty())
+	{
+		lumaFp = fopen(a.luma.c_str(), "rb");
+		if (!lumaFp) { if (csv) fclose(csv); Fail("cannot open " + a.luma); return 2; }
+	}
+	std::vector<uint16_t> rawPrev, rawCur;
+	std::vector<uint8_t> l8Prev, l8Cur;
+	int lw = 0, lh = 0;
 	for (int t = 1; t < a.N; ++t)
 	{
 		Reduced F, B;
 		if (!ReadPair(a.vec, t, g.gridW, g.gridH, g.block, F, B)) { if (csv) fclose(csv); return 2; }
+		PhotometricInput photo;
+		PhotometricInput* photoPtr = nullptr;
+		if (lumaFp)
+		{
+			if (!ReadRawLuma(lumaFp, a.W, a.H, t - 1, rawPrev) || !ReadRawLuma(lumaFp, a.W, a.H, t, rawCur)) { if (csv) fclose(csv); fclose(lumaFp); return 2; }
+			HalfLuma8(rawPrev, a.W, a.H, a.bitdepth, l8Prev, lw, lh);
+			HalfLuma8(rawCur, a.W, a.H, a.bitdepth, l8Cur, lw, lh);
+			photo.luma.from.data8 = l8Prev.data(); photo.luma.to.data8 = l8Cur.data();
+			photo.luma.from.width = photo.luma.to.width = lw;
+			photo.luma.from.height = photo.luma.to.height = lh;
+			photo.luma.from.stride = photo.luma.to.stride = lw;
+			photo.luma.sourcePxPerPixel = 2.0;
+			photo.luma.codeScale = 1.0;
+			photo.fromSeq = (uint64_t)(t - 1); photo.toSeq = (uint64_t)t;
+			photoPtr = &photo;
+		}
 		const auto tStart = std::chrono::steady_clock::now();
-		const CameraMotion m = FitPair(fit, F, &B, g, (uint64_t)t);
+		const CameraMotion m = FitPair(fit, F, &B, g, (uint64_t)t, photoPtr);
 		const double fitUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tStart).count();
 		Rec r; r.valid = m.valid ? 1 : 0; r.type = (int)m.params.type; r.conf = m.confidence;
 		memcpy(r.h, m.params.h, sizeof(r.h));
@@ -276,11 +349,15 @@ static int RunFit(const Args& a)
 			for (int i = 0; i < 9; ++i) fprintf(csv, ",%.9g", r.h[i]);
 			fprintf(csv, ",%.5f,%.5f,%.5f,%.5f", nl[0] / nb, nl[1] / nb, nl[2] / nb, nl[3] / nb);
 			const ObjectModel& ol = m.objectLayer;
-			fprintf(csv, ",%.1f,%u,%.4f,%.4f,%.4f,%d,%u,%u,%.6g,%.6g,%.4f,%.4f,%.4f,%.4f,%u,%.4f,%.4f\n", fitUs, (unsigned)m.layerFlags, m.layerRisk, s.border, s.continuity,
+			fprintf(csv, ",%.1f,%u,%.4f,%.4f,%.4f,%d,%u,%u,%.6g,%.6g,%.4f,%.4f,%.4f,%.4f,%u,%.4f,%.4f", fitUs, (unsigned)m.layerFlags, m.layerRisk, s.border, s.continuity,
 				m.haveObjectLayer ? 1 : 0, (unsigned)ol.id, ol.blocks, ol.h[2], ol.h[5], s.dynShare, s.dynTemporal, s.dynSpatial, s.dynField, (unsigned)m.verdictFlags, s.staticRing, s.staticFit);
+			// R3 columns (--luma; "not attempted" / SkippedNoLuma without it)
+			const RefineResult& pr = photo.result;
+			fprintf(csv, ",%s,%s,%.5f,%.5f,%.5f,%.5f,%u\n", PhotometricOutcomeText(photo.outcome), RefineStatusText(pr.status), pr.correctionPx, pr.residualBefore, pr.residualAfter, pr.robustSigma, pr.pixels);
 		}
 	}
 	if (csv) fclose(csv);
+	if (lumaFp) fclose(lumaFp);
 	FILE* fp = fopen(a.out.c_str(), "wb");
 	if (!fp) { Fail("cannot write " + a.out); return 2; }
 	fwrite("CAMF", 1, 4, fp);
@@ -475,12 +552,133 @@ static int RunMatch(const Args& a)
 	return 0;
 }
 
+// ---- truth: the CODED-PICTURE yardstick (B1, owner ruling 2026-11-21, lead20\verify-CE-c4.md (d)) ----
+// For each pair, the photometric alignment of the CODED luma pair of one tier, started from the MASTER truth (the master DIS
+// and master NVOF fits, each its own start), over the blocks BOTH master fits label camera. Independent of every candidate
+// (circularity guard: neither the start, the mask nor the pixels come from a candidate fit). Two stages: half size (2x2 exact
+// box sums, s = 2, basin 1.5 luma px = 3 source px) then full size (s = 1, basin 1 px) from the half-size answer. A start is
+// accepted when both stages end Refined or FellBackNoImprovement (the start already at the optimum); xcheck_real.py then
+// requires the two starts to agree (p90 <= 0.5 px over the mask, the master truth's own agreement rule).
+// Output: OUT_A.camf / OUT_B.camf (valid = accepted, h = coded truth from that start, label 1 = the mask) and OUT.csv.
+struct CamfRec { int valid = 0, type = 0; double conf = 0, h[9]; std::vector<uint8_t> label; };
+static bool ReadCamf(const std::string& path, int& gw, int& gh, double& blk, std::vector<CamfRec>& recs)
+{
+	FILE* fp = fopen(path.c_str(), "rb");
+	if (!fp) return Fail("cannot open " + path);
+	char mg[4]; int32_t n = 0, w = 0, h = 0;
+	if (fread(mg, 1, 4, fp) != 4 || memcmp(mg, "CAMF", 4) != 0 || fread(&n, 4, 1, fp) != 1 || fread(&w, 4, 1, fp) != 1 || fread(&h, 4, 1, fp) != 1 || fread(&blk, 8, 1, fp) != 1)
+	{ fclose(fp); return Fail("not a .camf: " + path); }
+	gw = w; gh = h;
+	recs.resize((size_t)n);
+	for (auto& r : recs)
+	{
+		int32_t v = 0, ty = 0;
+		r.label.resize((size_t)w * h);
+		if (fread(&v, 4, 1, fp) != 1 || fread(&ty, 4, 1, fp) != 1 || fread(&r.conf, 8, 1, fp) != 1 || fread(r.h, 8, 9, fp) != 9 || fread(r.label.data(), 1, r.label.size(), fp) != r.label.size())
+		{ fclose(fp); return Fail("truncated .camf: " + path); }
+		r.valid = v; r.type = ty;
+	}
+	fclose(fp);
+	return true;
+}
+
+static bool WriteCamf(const std::string& path, int gw, int gh, double blk, const std::vector<CamfRec>& recs)
+{
+	FILE* fp = fopen(path.c_str(), "wb");
+	if (!fp) return Fail("cannot write " + path);
+	fwrite("CAMF", 1, 4, fp);
+	Put<int32_t>(fp, (int32_t)recs.size()); Put<int32_t>(fp, gw); Put<int32_t>(fp, gh); Put<double>(fp, blk);
+	for (const auto& r : recs)
+	{
+		Put<int32_t>(fp, r.valid); Put<int32_t>(fp, r.type); Put<double>(fp, r.conf);
+		fwrite(r.h, sizeof(double), 9, fp);
+		fwrite(r.label.data(), 1, r.label.size(), fp);
+	}
+	return fclose(fp) == 0 || Fail("write failed: " + path);
+}
+
+static bool TruthAccepts(RefineStatus s) { return s == RefineStatus::Refined || s == RefineStatus::FellBackNoImprovement; }
+
+static int RunTruth(const Args& a)
+{
+	if (a.yuv.empty() || a.ta.empty() || a.tb.empty() || a.out.empty() || a.N < 2 || a.W <= 0 || a.H <= 0 || a.bitdepth < 8 || a.bitdepth > 16)
+	{
+		Fail("truth: need --yuv CODED --ta MASTER_DIS.camf --tb MASTER_NVOF.camf --out PREFIX --frames --w --h [--bitdepth 10]");
+		return 2;
+	}
+	int gwA, ghA, gwB, ghB; double blkA, blkB;
+	std::vector<CamfRec> A, B;
+	if (!ReadCamf(a.ta, gwA, ghA, blkA, A) || !ReadCamf(a.tb, gwB, ghB, blkB, B)) return 2;
+	if (gwA != gwB || ghA != ghB || blkA != blkB || A.size() != B.size()) { Fail("truth: the two master fits differ in grid or length"); return 2; }
+	FILE* yuv = fopen(a.yuv.c_str(), "rb");
+	if (!yuv) { Fail("cannot open " + a.yuv); return 2; }
+	FILE* csv = fopen((a.out + ".csv").c_str(), "wb");
+	if (!csv) { fclose(yuv); Fail("cannot write " + a.out + ".csv"); return 2; }
+	fprintf(csv, "pair,maskBlocks");
+	for (const char* k : { "A", "B" })
+		fprintf(csv, ",%s_st1,%s_st2,%s_corr1,%s_corr2,%s_res0,%s_res2,%s_sigma2,%s_iter2,%s_last2,%s_gain2,%s_px2", k, k, k, k, k, k, k, k, k, k, k);
+	fprintf(csv, "\n");
+	Rect pic; pic.left = 0; pic.top = 0; pic.right = a.W; pic.bottom = a.H;
+	const double codeHalf = 1.0 / (4.0 * (double)(1 << (a.bitdepth - 8)));
+	const double codeFull = 1.0 / (double)(1 << (a.bitdepth - 8));
+	RefineOptions o1; o1.targetPixels = 200000; o1.maxIterations = 10; o1.maxCorrectionLumaPx = 1.5;
+	RefineOptions o2; o2.targetPixels = 400000; o2.maxIterations = 10; o2.maxCorrectionLumaPx = 1.0;
+	std::vector<CamfRec> outA(A.size()), outB(A.size());
+	std::vector<uint16_t> r0, r1, h0, h1;
+	std::vector<uint8_t> mask((size_t)gwA * ghA);
+	for (size_t i = 0; i < A.size(); ++i)
+	{
+		int nm = 0;
+		for (size_t b = 0; b < mask.size(); ++b) { mask[b] = (A[i].label[b] == 1 && B[i].label[b] == 1) ? 1 : 0; nm += mask[b]; }
+		outA[i].label = mask; outB[i].label = mask;
+		memcpy(outA[i].h, A[i].h, sizeof(A[i].h)); memcpy(outB[i].h, B[i].h, sizeof(B[i].h));
+		outA[i].type = A[i].type; outB[i].type = B[i].type;
+		fprintf(csv, "%d,%d", (int)i + 1, nm);
+		const bool run = A[i].valid && B[i].valid && nm >= 50;
+		if (run && (!ReadRawLuma(yuv, a.W, a.H, (int)i, r0) || !ReadRawLuma(yuv, a.W, a.H, (int)i + 1, r1))) { fclose(csv); fclose(yuv); return 2; }
+		int hw = 0, hh = 0;
+		if (run) { HalfLumaSum16(r0, a.W, a.H, h0, hw, hh); HalfLumaSum16(r1, a.W, a.H, h1, hw, hh); }
+		InlierMask im; im.label = mask.data(); im.gridW = gwA; im.gridH = ghA; im.blockSize = blkA;
+		for (int k = 0; k < 2; ++k)
+		{
+			const CamfRec& st = k == 0 ? A[i] : B[i];
+			CamfRec& out = k == 0 ? outA[i] : outB[i];
+			if (!run) { fprintf(csv, ",-,-,0,0,0,0,0,0,0,1,0"); continue; }
+			Params p; p.type = (ModelType)st.type; memcpy(p.h, st.h, sizeof(p.h));
+			LumaPairView lv1;
+			lv1.from.data16 = h0.data(); lv1.to.data16 = h1.data();
+			lv1.from.width = lv1.to.width = hw; lv1.from.height = lv1.to.height = hh; lv1.from.stride = lv1.to.stride = hw;
+			lv1.sourcePxPerPixel = 2.0; lv1.codeScale = codeHalf;
+			const RefineResult s1 = PhotometricRefine(p, lv1, pic, im, o1);
+			RefineResult s2;
+			if (TruthAccepts(s1.status))
+			{
+				LumaPairView lv2;
+				lv2.from.data16 = r0.data(); lv2.to.data16 = r1.data();
+				lv2.from.width = lv2.to.width = a.W; lv2.from.height = lv2.to.height = a.H; lv2.from.stride = lv2.to.stride = a.W;
+				lv2.sourcePxPerPixel = 1.0; lv2.codeScale = codeFull;
+				s2 = PhotometricRefine(s1.model, lv2, pic, im, o2);
+			}
+			out.valid = TruthAccepts(s1.status) && TruthAccepts(s2.status) ? 1 : 0;
+			out.conf = 1.0;
+			if (out.valid) memcpy(out.h, s2.model.h, sizeof(out.h));
+			fprintf(csv, ",%s,%s,%.5f,%.5f,%.5f,%.5f,%.5f,%d,%.5f,%.5f,%u", RefineStatusText(s1.status), TruthAccepts(s1.status) ? RefineStatusText(s2.status) : "-",
+				s1.correctionPx, s2.correctionPx, s1.residualBefore, s2.residualAfter, s2.robustSigma, s2.iterations, s2.lastStepPx, s2.gain, s2.pixels);
+		}
+		fprintf(csv, "\n");
+		fflush(csv);
+	}
+	fclose(csv); fclose(yuv);
+	return WriteCamf(a.out + "_A.camf", gwA, ghA, blkA, outA) && WriteCamf(a.out + "_B.camf", gwA, ghA, blkA, outB) ? 0 : 2;
+}
+
 int main(int argc, char** argv)
 {
 	Args a;
 	if (!Parse(argc, argv, a)) return 2;
 	if (a.mode == "fit") return RunFit(a);
 	if (a.mode == "match") return RunMatch(a);
+	if (a.mode == "truth") return RunTruth(a);
 	Fail("unknown mode " + a.mode);
 	return 2;
 }
