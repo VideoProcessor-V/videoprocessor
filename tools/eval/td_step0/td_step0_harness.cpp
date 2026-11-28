@@ -208,7 +208,8 @@ namespace
 		bool useSplit = true;    // fuse the grain-free layer (TD design) vs the full received picture
 		double kappa = 3.0;
 		// engine-like parts (used only when engineLike): which of the engine's structures the oracle keeps
-		bool gate = true;   // camera-relative motion gate + focus guard
+		bool gate = true;   // camera-relative motion gate (speed ramps, FB occlusion, trajectory dilation)
+		bool focus = true;  // focus guard (rack-focus veto)
 		bool pool = true;   // per-band moment pooling radius of cfg
 		bool huber = true;  // bilinear per-corner Huber weight upsample (else per-cell constant weights)
 		bool bound = true;  // per-band + joint kappa * sqrt(U) bounds
@@ -382,7 +383,7 @@ namespace
 				for (int cx = 0; cx < cw; ++cx)
 				{
 					const size_t ci = static_cast<size_t>(cy) * cw + cx;
-					if (o.engineLike && o.gate && focus[ci].focusChange) continue;
+					if (o.engineLike && o.focus && focus[ci].focusChange) continue;
 					double C[2][kMaxBlendRefs][kMaxBlendRefs] = {};
 					double cv[2][kMaxBlendRefs] = {};
 					double uSum = 0.0, cAll[kMaxBlendRefs][kMaxBlendRefs] = {};
@@ -391,7 +392,7 @@ namespace
 						for (int px = (std::max)(0, cx - poolR); px <= (std::min)(cw - 1, cx + poolR); ++px)
 						{
 							const size_t pi = static_cast<size_t>(py) * cw + px;
-							if (o.engineLike && o.gate && focus[pi].focusChange) continue;
+							if (o.engineLike && o.focus && focus[pi].focusChange) continue;
 							const CellSums& s = sums[pi];
 							for (int fold = 0; fold < 2; ++fold)
 							{
@@ -1112,14 +1113,16 @@ namespace
 			OracleOpts o{ true, true, a.cfg.pixelBoundKappa };
 			if (n == "ORP_all") {}
 			else if (n == "ORP_none") o.engineLike = false;
-			else if (n == "ORP_noGate") o.gate = false;
+			else if (n == "ORP_noGate") { o.gate = false; o.focus = false; }
+			else if (n == "ORP_noMotionGate") o.gate = false;
+			else if (n == "ORP_noFocus") o.focus = false;
 			else if (n == "ORP_noPool") o.pool = false;
 			else if (n == "ORP_noHuber") o.huber = false;
 			else if (n == "ORP_noBound") o.bound = false;
 			else if (n == "ORP_gateOnly") { o.pool = false; o.huber = false; o.bound = false; }
-			else if (n == "ORP_poolOnly") { o.gate = false; o.huber = false; o.bound = false; }
-			else if (n == "ORP_huberOnly") { o.gate = false; o.pool = false; o.bound = false; }
-			else if (n == "ORP_boundOnly") { o.gate = false; o.pool = false; o.huber = false; }
+			else if (n == "ORP_poolOnly") { o.gate = false; o.focus = false; o.huber = false; o.bound = false; }
+			else if (n == "ORP_huberOnly") { o.gate = false; o.focus = false; o.pool = false; o.bound = false; }
+			else if (n == "ORP_boundOnly") { o.gate = false; o.focus = false; o.pool = false; o.huber = false; }
 			else return false;
 			a.oo = o;
 		}
@@ -1986,9 +1989,9 @@ int main(int argc, char** argv)
 			             ? (ap->refsAll ? "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAll-variant(refs Peak+Reference, confirmed Peak)"
 			                            : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift)")
 			             : "legacy(pre-11-28: forced peak every 8, anchor field == prev-peak field, kDrift 0, no U7, no prevPeak2)");
-			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f] cfg=[%s]\n",
+			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d focus=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f] cfg=[%s]\n",
 			             ap->name.c_str(), kind, ap->gpu ? "gpu_production_engine(ProcessFrame,cpu_staging)" : "cpu", ap->trueRefs ? "true_peaks" : (ap->adjRefs ? "adjacent" : "blind_peaks"),
-			             ap->chroma ? 1 : 0, ap->boxFmt, ap->oo.engineLike ? 1 : 0, ap->oo.gate ? 1 : 0, ap->oo.pool ? 1 : 0, ap->oo.huber ? 1 : 0, ap->oo.bound ? 1 : 0,
+			             ap->chroma ? 1 : 0, ap->boxFmt, ap->oo.engineLike ? 1 : 0, ap->oo.gate ? 1 : 0, ap->oo.focus ? 1 : 0, ap->oo.pool ? 1 : 0, ap->oo.huber ? 1 : 0, ap->oo.bound ? 1 : 0,
 			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ConfigDump(ap->cfg).c_str());
 		}
 		for (auto& x : xcheck) std::fprintf(rj, "xcheck=%s frames=%d max_abs=%.6g mean_abs=%.6g\n", x.first.c_str(), xcheckN[x.first], x.second.first, x.second.second / (std::max)(1, xcheckN[x.first]));
