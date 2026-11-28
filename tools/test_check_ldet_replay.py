@@ -97,9 +97,13 @@ class CheckLdetReplayTests(unittest.TestCase):
                 "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
                 "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
                 "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 0",
+                "== compute-once [default-chain] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
+                "gpu rules matched 84 (private 0), expected units missing: none",
                 "== compute-once real clip: presented yes, 18 report rows; "
                 "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 112 gaps 0 "
                 "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 112 gpu-private-rules-matched 0",
+                "== compute-once AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
+                "gpu rules matched 112 (private 0), expected units missing: none",
             ]
         )
         rc, out = self._run_on_content(log, suffix=".log", extra_args=["--json"])
@@ -200,6 +204,71 @@ class CheckLdetReplayTests(unittest.TestCase):
             trx_empty, suffix=".trx", extra_args=["--allow-skip"]
         )
         self.assertEqual(rc_empty, 1, "0 clips with no named SKIP marker MUST fail even with --allow-skip")
+
+    def test_negative_control_partial_skip_fails_without_allow_skip(self):
+        # H-01: 1 clean clip + 1 SKIP-NO-FOOTAGE MUST fail unless --allow-skip is explicitly passed.
+        stdout = "\n".join(
+            [
+                _clean_row("tos_24p_1080p_sdr"),
+                "SKIP-NO-FOOTAGE: LDETRealClipReplaySuite:tos_4k_24p_hdr10: clip missing",
+            ]
+        )
+        trx = _make_trx("LDETRealClipReplaySuite", "Passed", stdout)
+        rc_default, out_default = self._run_on_content(trx, suffix=".trx")
+        self.assertEqual(rc_default, 1, "partial SKIP-NO-FOOTAGE MUST fail without --allow-skip")
+        self.assertIn("SKIP-NO-FOOTAGE", out_default)
+
+        rc_allowed, out_allowed = self._run_on_content(
+            trx, suffix=".trx", extra_args=["--allow-skip"]
+        )
+        self.assertEqual(rc_allowed, 0, out_allowed)
+
+    def test_negative_control_omitted_missing_field_and_log_missing_units_fail_rc1(self):
+        # H-01: malformed == ldet-replay omitting `missing=` MUST fail closed.
+        truncated = (
+            "== ldet-replay clip=tos_24p_1080p_sdr source=tos_1920x800_24p dims=1920x1080 "
+            "rate=24000/1001 hdr=sdr presented=yes duplicates=0 gpu-unattributed=0 "
+            "gpu-passes=120 gaps=0 hidden-copies=0 gpu-hidden-copies=0 gpu-rules-matched=120"
+        )
+        rc_trunc, out_trunc = self._run_on_content(
+            _make_trx("LDETRealClipReplaySuite", "Passed", truncated), suffix=".trx"
+        )
+        self.assertEqual(rc_trunc, 1, f"omitted missing= MUST fail closed:\n{out_trunc}")
+
+        # H-01: ComputeOnceRealClipAcceptance .log with missing unit OR without expected-units-missing line MUST fail.
+        log_missing = "\n".join(
+            [
+                "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
+                "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
+                "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 0",
+                "== compute-once [default-chain] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
+                "gpu rules matched 84 (private 0), expected units missing: U6",
+            ]
+        )
+        rc_log_missing, _ = self._run_on_content(log_missing, suffix=".log")
+        self.assertEqual(rc_log_missing, 1, "compute-once log reporting missing U6 MUST fail")
+
+        log_no_missing_line = (
+            "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
+            "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
+            "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 0"
+        )
+        rc_log_trunc, _ = self._run_on_content(log_no_missing_line, suffix=".log")
+        self.assertEqual(rc_log_trunc, 1, "compute-once log omitting expected-units-missing line MUST fail closed")
+
+    def test_negative_control_trx_empty_outcome_and_zero_results_fail_rc1(self):
+        trx_empty_outcome = _make_trx("LDETRealClipReplaySuite", "", _clean_row("tos_24p_1080p_sdr"))
+        rc_empty_outcome, out_empty = self._run_on_content(trx_empty_outcome, suffix=".trx")
+        self.assertEqual(rc_empty_outcome, 1, f"empty TRX outcome MUST fail closed:\n{out_empty}")
+
+        trx_zero_results = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">\n'
+            "  <Results/>\n"
+            "</TestRun>\n"
+        )
+        rc_zero, out_zero = self._run_on_content(trx_zero_results, suffix=".trx")
+        self.assertEqual(rc_zero, 1, f"TRX with 0 UnitTestResult MUST fail closed:\n{out_zero}")
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -247,7 +248,7 @@ namespace SchedulerNeverDropsTestsNs
 				const double extrasCostMs = periodMs * 0.015;
 
 				const int healthyFrames = 24;
-				const int overloadFrames = static_cast<int>(std::ceil(8.0 * fc.hz));   // 8.0 s -> FillOff, TdStepDown, ExtrasStepDown
+				const int overloadFrames = static_cast<int>(std::ceil(7.8 * fc.hz));   // 7.8 s -> FillOff, TdStepDown, ExtrasStepDown (before CoreDeferred)
 				const int recoveryFrames = static_cast<int>(std::ceil(16.5 * fc.hz));  // 16.5 s -> 3 steps x 5.0 s back to None
 				const int totalFrames = healthyFrames + overloadFrames + recoveryFrames;
 
@@ -270,10 +271,10 @@ namespace SchedulerNeverDropsTestsNs
 					{
 						const double tOvSec = static_cast<double>(i - healthyFrames) / fc.hz;
 						if (tOvSec < 3.0)
-							baseCoreMs = periodMs * 0.925;   // > 0.90*P usable, 0.925+0.070 = 0.995*P < P (FillOff engages ~2.3-2.7 s)
+							baseCoreMs = periodMs * 0.925;   // > 0.90*P usable, 0.925+0.070 = 0.995*P < P (FillOff engages ~2.1-2.3 s)
 						else if (tOvSec < 5.2)
 							baseCoreMs = periodMs * 0.950;   // FillOff shed -> 0.990*P < P; unmanaged -> 1.020*P > P (DROP)
-						else if (tOvSec < 7.4)
+						else if (tOvSec < 7.2)
 							baseCoreMs = periodMs * 0.970;   // FillOff + TdStepDown -> 0.985*P < P; unmanaged -> 1.040*P > P (DROP)
 						else
 							baseCoreMs = periodMs * 0.985;   // FillOff + TdStepDown + ExtrasStepDown -> 0.985*P < P; unmanaged -> 1.055*P > P (DROP)
@@ -282,7 +283,14 @@ namespace SchedulerNeverDropsTestsNs
 					{
 						baseCoreMs = periodMs * 0.40;        // well below 0.81*P (u < 0.90) -> recovery
 					}
-					const uint64_t renderUs = static_cast<uint64_t>(std::llround(baseCoreMs * 1000.0));
+
+					// Closed-loop frame cost (M-01): active optional fill + TD tier are included in measured frame render time
+					// and presenter.newFrameCost, so shedding FillOff and TdStepDown directly lowers measured utilization.
+					const VpSkeleton::OverloadState* prevOv = sk.OverloadStateOf(host);
+					const double activeFillMs = (!prevOv || VpSkeleton::FillAllowed(*prevOv)) ? fillCostMs : 0.0;
+					const double activeTdMs = (!prevOv || prevOv->tdTier > 0) ? tdCostMs : 0.0;
+					const double closedLoopNewFrameMs = baseCoreMs + activeFillMs + activeTdMs;
+					const uint64_t renderUs = static_cast<uint64_t>(std::llround(closedLoopNewFrameMs * 1000.0));
 
 					RE::IngressContext ic;
 					ic.host = host;
@@ -328,12 +336,13 @@ namespace SchedulerNeverDropsTestsNs
 						while (lane->StepWorker(VpSkeleton::Backend::Cpu, 0) && ++workerSteps < 64) {}
 						Assert::IsTrue(workerSteps > 0, L"core P1/P4 worker jobs must execute at full format dims");
 
-						std::vector<std::string> summary;
+						std::vector<std::string> lines, fallbacks;
 						RE::Context sc; sc.host = host;
-						sk.OnStatus(sc, RE::StatusKind::Summary, summary, nullptr, nullptr);
-						Assert::IsFalse(HasSubstring(summary, "waiting: resync_event=on required"),
+						sk.OnStatus(sc, RE::StatusKind::Lines, lines, nullptr, nullptr);
+						sk.OnStatus(sc, RE::StatusKind::Fallbacks, fallbacks, nullptr, nullptr);
+						Assert::IsFalse(HasSubstring(lines, "waiting: resync_event=on required") || HasSubstring(fallbacks, "waiting: resync_event=on required"),
 							L"P-11 must eliminate waiting: resync_event=on required under default config");
-						Assert::IsFalse(HasSubstring(summary, "no source frames"),
+						Assert::IsFalse(HasSubstring(lines, "no source frames") || HasSubstring(fallbacks, "no source frames"),
 							L"P-11 must deliver source frames under default config");
 					}
 
@@ -345,7 +354,7 @@ namespace SchedulerNeverDropsTestsNs
 					Assert::IsFalse(sk.OnFrame(ac));
 
 					const double nowSec = static_cast<double>(clockUs) / 1e6;
-					presenter.newFrameCost.Add(nowSec, baseCoreMs);
+					presenter.newFrameCost.Add(nowSec, closedLoopNewFrameMs);
 					presenter.extraCostOwn.Add(nowSec, extrasCostMs);
 					presenter.estimateCost.Add(nowSec, periodMs * 0.005);
 
@@ -479,11 +488,11 @@ namespace SchedulerNeverDropsTestsNs
 				Assert::IsFalse(ResyncExtension::SealDemanded(host), L"Original pathway raises zero seal demand");
 				Assert::IsFalse(rend.resync.Driving(), L"Original pathway leaves resync off");
 
-				std::vector<std::string> summary, fallbacks;
+				std::vector<std::string> lines, fallbacks;
 				RE::Context sc; sc.host = host;
-				sk.OnStatus(sc, RE::StatusKind::Summary, summary, nullptr, nullptr);
+				sk.OnStatus(sc, RE::StatusKind::Lines, lines, nullptr, nullptr);
 				sk.OnStatus(sc, RE::StatusKind::Fallbacks, fallbacks, nullptr, nullptr);
-				Assert::AreEqual<size_t>(0u, summary.size(), L"Original pathway emits zero Summary lines");
+				Assert::AreEqual<size_t>(0u, lines.size(), L"Original pathway emits zero Status Lines");
 				Assert::AreEqual<size_t>(0u, fallbacks.size(), L"Original pathway emits zero Fallback lines");
 
 				// Case B: Live switch Original -> VP-V -> Original with real worker threads.
@@ -549,7 +558,7 @@ namespace SchedulerNeverDropsTestsNs
 			}
 		}
 
-		// W6-1: 10x rapid create/destroy with REAL worker threads running joins cleanly with zero leaks/faults.
+		// W6-1: 10x quiet + 10x under-load rapid create/destroy with REAL worker threads running joins cleanly (Rule 3).
 		BEGIN_TEST_METHOD_ATTRIBUTE(RapidCreateDestroyJoinsCleanlyTenTimes)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -558,7 +567,7 @@ namespace SchedulerNeverDropsTestsNs
 			const unsigned long long faultsBefore = SkeletonModule::ContainedFaults();
 			std::vector<uint16_t> luma(64u * 48u, 512u);
 
-			for (int cycle = 0; cycle < 10; ++cycle)
+			auto runCycle = [&](int cycle, bool underLoad)
 			{
 				TempCfg cfg("");
 				SkeletonModule sk(cfg.Loader());
@@ -567,10 +576,65 @@ namespace SchedulerNeverDropsTestsNs
 				const void* host = &rend;
 				HostTeardownGuard guard{ sk, { host } };
 
+				std::atomic<bool> stopLoad{ false };
+				std::atomic<uint64_t> loadSink{ 0 };
+				std::vector<std::thread> contenders;
+				struct ContenderJoinGuard
+				{
+					std::atomic<bool>& stop;
+					std::vector<std::thread>& threads;
+					~ContenderJoinGuard()
+					{
+						stop.store(true, std::memory_order_release);
+						for (std::thread& t : threads)
+							if (t.joinable())
+								t.join();
+					}
+				} contenderGuard{ stopLoad, contenders };
+
 				SendResyncSettings(resync, host, "off", 0);
 				SendLife(sk, host, RE::Lifecycle::GpuCreated);
 				SendLife(sk, host, RE::Lifecycle::SettingsApplied, 0);
 				SendFlush(resync, sk, host, static_cast<uint64_t>(cycle + 1));
+
+				if (underLoad)
+				{
+					// Background CPU contenders + concurrent any-thread Tap::Deliver / SceneOf / SealDemanded readers
+					// racing frame execution and GpuReleased teardown (joined before sk/rend destruct).
+					for (int w = 0; w < 2; ++w)
+					{
+						contenders.emplace_back([&stopLoad, &loadSink, w]()
+						{
+							uint64_t acc = static_cast<uint64_t>(w + 1);
+							while (!stopLoad.load(std::memory_order_acquire))
+							{
+								for (int k = 0; k < 256; ++k)
+									acc = acc * 6364136223846793005ull + 1442695040888963407ull;
+								std::this_thread::yield();
+							}
+							loadSink.fetch_add(acc, std::memory_order_relaxed);
+						});
+					}
+					contenders.emplace_back([&stopLoad, &sk, &luma, host]()
+					{
+						uint64_t s = 1u;
+						while (!stopLoad.load(std::memory_order_acquire))
+						{
+							SourceFrameView v;
+							v.seq = (s % 8u) + 1u;
+							v.luma = luma.data();
+							v.width = 64;
+							v.height = 48;
+							v.strideSamples = 64;
+							v.msbShift = 6;
+							Tap::Deliver(host, v);
+							(void)sk.SceneOf(host, v.seq);
+							(void)ResyncExtension::SealDemanded(host);
+							++s;
+							std::this_thread::yield();
+						}
+					});
+				}
 
 				for (int64_t seq = 1; seq <= 8; ++seq)
 				{
@@ -598,12 +662,27 @@ namespace SchedulerNeverDropsTestsNs
 
 				SendLife(sk, host, RE::Lifecycle::GpuReleased);
 				guard.hosts.clear();
+
+				// Join concurrent contenders before verifying post-teardown quiescent invariants and destructing sk/rend.
+				stopLoad.store(true, std::memory_order_release);
+				for (std::thread& t : contenders)
+					if (t.joinable())
+						t.join();
+				contenders.clear();
+
 				Assert::IsFalse(sk.WorkersRunning(host), L"GpuReleased must join all worker threads cleanly");
 				Assert::IsFalse(Tap::StoreDemanded(host), L"GpuReleased must withdraw store demand");
 				Assert::IsFalse(ResyncExtension::SealDemanded(host), L"GpuReleased must withdraw seal demand");
-			}
+			};
 
-			Assert::AreEqual(faultsBefore, SkeletonModule::ContainedFaults(), L"zero contained faults across 10 rapid create/destroy cycles");
+			// 10x quiet + 10x under concurrent CPU & any-thread reader load.
+			for (int cycle = 0; cycle < 10; ++cycle)
+				runCycle(cycle, false);
+			for (int cycle = 0; cycle < 10; ++cycle)
+				runCycle(10 + cycle, true);
+
+			Assert::AreEqual(faultsBefore, SkeletonModule::ContainedFaults(),
+				L"zero contained faults across 10x quiet + 10x under-load rapid create/destroy cycles");
 		}
 
 		// W6-1 / Wave 5 carry-forward L-03: Bundle rebuild on dimension change clears CodingEvidence::GpuRegistry

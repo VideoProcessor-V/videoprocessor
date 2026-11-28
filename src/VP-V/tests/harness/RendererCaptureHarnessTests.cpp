@@ -6103,10 +6103,9 @@ namespace Tests
 			// GpuAttribution::Global() at the start of each Run()) with the detectors on (VP_DEBUG_COMPUTE_ONCE=1, read
 			// by the renderer DLL's own copy of ComputeOnce.h when it first checks the flag: run this test in its own
 			// vstest process):
-			//   Leg 1 (default-chain, skipped in baseline mode): zero config overrides (true defaults: analysis_lane,
-			//     frame_analysis_store, and skeleton_gpu_gap are off per SkeletonSettings.h:8,13, VpFrameAnalysisHost.h:88);
-			//     verifies U8,U10 counted, zero duplicates/gaps/unattributed/gpu-hidden-copies, and zero unexpected CPU
-			//     hidden copies outside MotionAhead::Producer::LumaAtTarget's U3 fallback.
+			//   Leg 1 (default-chain, skipped in baseline mode): zero config overrides (W6-1 S-3a defaults:
+			//     analysis_lane=on with P-11 demand-raising frame_analysis_store + resync FrameSeal; skeleton_gpu_gap
+			//     stays off); verifies U3,U8,U10 counted with zero duplicates/gaps/unattributed/hidden-copies.
 			//   Leg 2 (lane-on): enables analysis_lane/frame_analysis_store/resync_event/skeleton_gpu_gap to exercise the
 			//     full shared lane (U3,U4,U6,U7,U8,U9,U10) with zero duplicates, zero gpu-unattributed, zero gaps, and zero
 			//     CPU/GPU hidden copies.
@@ -6227,14 +6226,13 @@ namespace Tests
 			};
 
 			// Leg 1 - True Default-Config Chain (zero overrides; skipped in baseline mode).
-			// analysis_lane, skeleton_gpu_gap (SkeletonSettings.h:8,13), and frame_analysis_store (VpFrameAnalysisHost.h:88)
-			// remain at their true defaults (off). U3 is served by the zero-wait no-lane (kP1HalfLuma, Cpu) owner fill
-			// (D3 / FIX3-D6: P1CpuFill), so U3, U8, and U10 all run with hidden == 0 unconditionally.
+			// Under W6-1 S-3a, analysis_lane defaults ON (SkeletonSettings.h:8) and P-11 demand-raises
+			// frame_analysis_store + ResyncExtension FrameSeal while skeleton_gpu_gap stays OFF (SkeletonSettings.h:13).
 			if (!baseline)
 			{
 				const RunResult rDefault = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "", false, &plan);
 				parseAndAssertLeg(rDefault, "default-chain", "U3,U8,U10",
-					"== compute-once [default-chain] expected units: U3,U8,U10 (true defaults: U3 served by no-lane P1CpuFill owner fill; analysis_lane/frame_analysis_store/skeleton_gpu_gap off)\n",
+					"== compute-once [default-chain] expected units: U3,U8,U10 (true defaults: analysis_lane=on via S-3a + P-11 demand-raising; skeleton_gpu_gap=off)\n",
 					false);
 			}
 

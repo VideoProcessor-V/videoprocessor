@@ -35,6 +35,9 @@ LDET_REPLAY_RE = re.compile(r"==\s*ldet-replay\s+(?P<fields>.+)$")
 COMPUTE_ONCE_LEG_RE = re.compile(
     r"==\s*compute-once\s+(?:\[(?P<tag>[^\]]+)\]\s+)?real clip:\s+presented\s+(?P<presented>yes|NO),\s+\d+\s+report rows;\s+(?P<summary>.+)$"
 )
+COMPUTE_ONCE_MISSING_RE = re.compile(
+    r"==\s*compute-once\s+(?:\[(?P<tag>[^\]]+)\]\s+)?(?:AFTER|BEFORE \(baseline\)):.*expected units missing:\s*(?P<missing>.+)$"
+)
 SUMMARY_FIELD_RE = re.compile(r"\b([a-z][a-z0-9-]*)\s+(-?\d+)\b")
 RAW_VIOLATION_PATTERNS = (
     ("duplicate", re.compile(r"Compute-once\s+DUPLICATE\b")),
@@ -110,7 +113,7 @@ def parse_text_lines(lines, source_name):
                     "hidden_copies": _to_int(kv.get("hidden-copies"), -1),
                     "gpu_hidden_copies": _to_int(kv.get("gpu-hidden-copies"), -1),
                     "gpu_rules_matched": _to_int(kv.get("gpu-rules-matched"), -1),
-                    "missing": kv.get("missing", "none"),
+                    "missing": kv.get("missing", "<missing-field>"),
                     "origin": source_name,
                 }
             )
@@ -137,10 +140,21 @@ def parse_text_lines(lines, source_name):
                     "hidden_copies": s.get("hidden-copies", -1),
                     "gpu_hidden_copies": s.get("gpu-hidden-copies", -1),
                     "gpu_rules_matched": s.get("gpu-rules-matched", -1),
-                    "missing": "none",
+                    "missing": "<missing-field>",
                     "origin": source_name,
                 }
             )
+            continue
+
+        mm = COMPUTE_ONCE_MISSING_RE.search(line)
+        if mm:
+            tag = mm.group("tag") or "lane-on"
+            target = f"compute-once:{tag}"
+            val = mm.group("missing").strip()
+            for entry in reversed(clips):
+                if entry["clip"] == target and entry["missing"] == "<missing-field>":
+                    entry["missing"] = val if val else "<missing-field>"
+                    break
 
     return clips, raw_violations, skip_markers
 
@@ -151,13 +165,15 @@ def parse_trx_file(path):
     root = tree.getroot()
     lines = []
     failed_tests = []
+    result_count = 0
 
     for elem in root.iter():
         tag = elem.tag.split("}", 1)[-1]
         if tag == "UnitTestResult":
+            result_count += 1
             name = elem.attrib.get("testName", "<unknown>")
-            outcome = elem.attrib.get("outcome", "")
-            if outcome and outcome.lower() != "passed":
+            outcome = elem.attrib.get("outcome", "").strip()
+            if outcome.lower() != "passed":
                 err_msg = ""
                 for child in elem.iter():
                     ctag = child.tag.split("}", 1)[-1]
@@ -165,12 +181,27 @@ def parse_trx_file(path):
                         err_msg = child.text.strip()
                         break
                 failed_tests.append(
-                    {"test": name, "outcome": outcome, "error": err_msg, "origin": path}
+                    {
+                        "test": name,
+                        "outcome": outcome if outcome else "<empty>",
+                        "error": err_msg,
+                        "origin": path,
+                    }
                 )
             for child in elem.iter():
                 ctag = child.tag.split("}", 1)[-1]
                 if ctag == "StdOut" and child.text:
                     lines.extend(child.text.splitlines())
+
+    if result_count == 0:
+        failed_tests.append(
+            {
+                "test": "<trx>",
+                "outcome": "Empty",
+                "error": "TRX contains 0 UnitTestResult elements",
+                "origin": path,
+            }
+        )
 
     return lines, failed_tests
 
@@ -231,20 +262,20 @@ def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_sk
             failures.append(
                 f"clip {name}: gpu-rules-matched={c['gpu_rules_matched']} (expected > 0)"
             )
-        if c["missing"] not in ("none", ""):
+        if c["missing"] != "none":
             failures.append(f"clip {name}: missing expected units ({c['missing']})")
 
-    if not clips:
-        if allow_skip and skip_markers:
-            pass
-        elif skip_markers:
-            markers = sorted({s["marker"] for s in skip_markers})
-            failures.append(
-                "0 clips executed (named skips observed: "
-                + ", ".join(markers)
-                + "; pass --allow-skip to permit skipped footage/hardware runs)"
-            )
-        else:
+    # H-01 fail-closed: ANY SKIP-NO-FOOTAGE / SKIP-NO-HARDWARE marker (full OR partial)
+    # fails unless --allow-skip was explicitly requested.
+    if skip_markers and not allow_skip:
+        markers = sorted({s["marker"] for s in skip_markers})
+        failures.append(
+            f"{len(skip_markers)} named skip marker(s) observed ({', '.join(markers)}) "
+            f"with {len(clips)} clip(s) executed; pass --allow-skip to permit skipped footage/hardware runs"
+        )
+
+    if not clips and not (allow_skip and skip_markers):
+        if not skip_markers:
             failures.append("0 clip replay summaries found and no named SKIP marker present")
 
     return failures
@@ -265,7 +296,7 @@ def render_markdown_table(clips, skip_markers, failures):
             and c["gpu_hidden_copies"] == 0
             and c["gpu_passes"] > 0
             and c["gpu_rules_matched"] > 0
-            and c["missing"] in ("none", "")
+            and c["missing"] == "none"
         )
         lines.append(
             f"| `{c['clip']}` | {c['dims']} | {c['rate']} | {c['hdr']} "

@@ -62,8 +62,10 @@ try {
 	} else {
 		Remove-Item Env:VP_LDET_CLIPS -ErrorAction SilentlyContinue
 	}
-	if ($RequireFootage) {
+	if ($RequireFootage -or (-not $AllowSkip)) {
 		$env:VP_TEST_REQUIRE_FOOTAGE = '1'
+	} else {
+		Remove-Item Env:VP_TEST_REQUIRE_FOOTAGE -ErrorAction SilentlyContinue
 	}
 
 	$vsArgs = @($dll, "/Tests:$tests", '/Logger:trx', "/ResultsDirectory:$ResultsDir")
