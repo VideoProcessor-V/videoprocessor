@@ -41,6 +41,40 @@
 #include <string>
 #include <vector>
 
+// R2-FIX-DVFID (WAIVER-DVFID-SWITCHES): every DV-FID behaviour is now behind its own switch, default off (owner rule
+// 115 COLOUR 23). These suites test the behaviours themselves, so they drive the production entry points with every
+// switch ON for a DV frame with DM (as the host does once the owner turns them on), and OFF for a frame without DM
+// (the host's Original pathway / dv_display_mapping=original). Before: PrepareDvFidelityFrame(img, dm, ext, dolby,
+// fresh, seq, renderer) with the behaviours unconditional. After: the same arguments through FrameInputs + switches.
+namespace DvFidLegacy
+{
+	inline DvHostFidelity::FrameInputs Inputs(const DolbyVisionTunnelFrameMetadata* dm, const DvFidelity::FrameExtension* ext,
+		bool dolbyStyleWanted, bool isFreshFrame, uint64_t sourceSequence, pl_renderer renderer)
+	{
+		DvHostFidelity::FrameInputs in;
+		in.dm = dm;
+		in.ext = ext;
+		in.switches = dm ? DvFidelity::AllSwitchesOn() : DvFidelity::Switches();
+		in.dolbyStyleWanted = dolbyStyleWanted;
+		in.isFreshFrame = isFreshFrame;
+		in.sourceSequence = sourceSequence;
+		in.processingRenderer = renderer;
+		return in;
+	}
+	inline void Frame(DvHostStage& stage, pl_frame& image, const DolbyVisionTunnelFrameMetadata* dm, const DvFidelity::FrameExtension* ext,
+		bool dolbyStyleWanted, bool isFreshFrame = true, uint64_t sourceSequence = 0, pl_renderer renderer = nullptr)
+	{
+		stage.PrepareDvFidelityFrame(image, Inputs(dm, ext, dolbyStyleWanted, isFreshFrame, sourceSequence, renderer));
+	}
+	inline void Host(DvHostFidelity::FrameState& st, pl_frame& image, const DolbyVisionTunnelFrameMetadata* dm, const DvFidelity::FrameExtension* ext,
+		bool dolbyStyleWanted, bool isFreshFrame, uint64_t sourceSequence, pl_renderer renderer)
+	{
+		DvHostFidelity::PrepareDvFidelityFrame(st, image, Inputs(dm, ext, dolbyStyleWanted, isFreshFrame, sourceSequence, renderer));
+	}
+	inline const DvFidelity::Switches* On() { static const DvFidelity::Switches on = DvFidelity::AllSwitchesOn(); return &on; }
+}
+
+
 namespace Tests
 {
 	namespace DvFidelityTier1Support
@@ -366,7 +400,7 @@ namespace Tests
 			Assert::AreEqual(0.0f, dvImg.color.hdr.scene_avg);
 			Assert::AreEqual(0.0f, dvImg.color.hdr.scene_max[0]);
 
-			stage.PrepareDvFidelityFrame(dvImg, &dmCut, &extCut, true, true, 100, nullptr);
+			DvFidLegacy::Frame(stage, dvImg, &dmCut, &extCut, true, true, 100, nullptr);
 			Assert::IsTrue(stage.HasAuthoritativeDvL1());
 			Assert::IsTrue(stage.LastFrameSceneRefresh());
 			Assert::AreEqual(static_cast<float>(dmCut.sceneMaxPq) / 4095.0f, dvImg.color.hdr.max_pq_y, 1e-6f);
@@ -387,13 +421,13 @@ namespace Tests
 			Assert::AreEqual(0.0f, cmp.film_strength, 0.0f);
 #endif
 			// Cadence repeat of sequence 100 must NOT report a second fresh scene refresh:
-			stage.PrepareDvFidelityFrame(dvImg, &dmCut, &extCut, true, false, 100, nullptr);
+			DvFidLegacy::Frame(stage, dvImg, &dmCut, &extCut, true, false, 100, nullptr);
 			Assert::IsFalse(stage.LastFrameSceneRefresh(), L"cadence repeat must not re-fire LastFrameSceneRefresh");
 
 			// Non-DV HDR10 frame restores baseline cleanly:
 			pl_frame hdr10Img = dvImg;
 			hdr10Img.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
-			stage.PrepareDvFidelityFrame(hdr10Img, nullptr, nullptr, false, true, 101, nullptr);
+			DvFidLegacy::Frame(stage, hdr10Img, nullptr, nullptr, false, true, 101, nullptr);
 			Assert::IsFalse(stage.HasAuthoritativeDvL1());
 			stage.PrepareToneAndTrims({ dolbyMode, false, curveName, emptyFolder, true, hdr10Img, target,
 				nullptr, 2.4, vstate, nullptr, 101, true, nullptr, nullptr }, cmp, tmpl, trimsWanted, trimsParams);
@@ -405,11 +439,11 @@ namespace Tests
 
 			// Original pathway frame (colourStageRuns = false, toneMappingMode = "libplacebo", dm = nullptr in PrepareDvFidelityFrame)
 			// must also leave all baseline fields untouched:
-			stage.PrepareDvFidelityFrame(dvImg, &dmCut, &extCut, true, true, 102, nullptr);
+			DvFidLegacy::Frame(stage, dvImg, &dmCut, &extCut, true, true, 102, nullptr);
 			stage.PrepareToneAndTrims({ dolbyMode, false, curveName, emptyFolder, true, dvImg, target,
 				&dmCut, 2.4, vstate, nullptr, 102, true, nullptr, &extCut }, cmp, tmpl, trimsWanted, trimsParams);
 			const std::string origMode = "libplacebo";
-			stage.PrepareDvFidelityFrame(dvImg, nullptr, nullptr, false, true, 103, nullptr);
+			DvFidLegacy::Frame(stage, dvImg, nullptr, nullptr, false, true, 103, nullptr);
 			stage.PrepareToneAndTrims({ origMode, false, curveName, emptyFolder, false, dvImg, target,
 				&dmCut, 2.4, vstate, nullptr, 103, false, nullptr, nullptr }, cmp, tmpl, trimsWanted, trimsParams);
 			Assert::IsFalse(stage.HasAuthoritativeDvL1(), L"Original pathway must clear authoritativeDvL1");
@@ -425,9 +459,12 @@ namespace Tests
 		TEST_METHOD(Tier1L9StandardAndCustomPrimariesDecodeAndRejectDegenerate)
 		{
 			using namespace DvFidelityTier1Support;
-			// All 5 standard CMv4.0 L9 indices (0..4) resolve to valid invertible primaries:
-			const double expectedRx[5] = { 0.680, 0.640, 0.708, 0.680, 0.680 };
-			const double expectedWx[5] = { 0.3127, 0.3127, 0.3127, 0.32168, 0.314 };
+			// All 5 standard CMv4.0 L9 indices (0..4) resolve to valid invertible primaries.
+			// WAIVER-DVFID-H2-L9TABLE: before (9062e1560, pinned the wrong table): rx { 0.680, 0.640, 0.708, 0.680, 0.680 },
+			// wx { 0.3127, 0.3127, 0.3127, 0.32168, 0.314 } (3 = P3-D60, 4 = P3-DCI). After: the public dovi_tool table
+			// (primaries.rs PREDEFINED_COLORSPACE_PRIMARIES, commit 614c816b): 3 = BT.601 NTSC / SMPTE-C, 4 = BT.601 PAL.
+			const double expectedRx[5] = { 0.68, 0.64, 0.708, 0.63, 0.64 };
+			const double expectedWx[5] = { 0.3127, 0.3127, 0.3127, 0.3127, 0.3127 };
 			for (uint8_t idx = 0; idx <= 4; ++idx)
 			{
 				DolbyVisionTunnelFrameMetadata md{};
@@ -443,7 +480,7 @@ namespace Tests
 				img.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
 				img.color = pl_color_space_hdr10;
 				DvHostFidelity::FrameState st{};
-				DvHostFidelity::PrepareDvFidelityFrame(st, img, &md, &ext, false, true, idx + 1, nullptr);
+				DvFidLegacy::Host(st, img, &md, &ext, false, true, idx + 1, nullptr);
 				Assert::IsTrue(pl_primaries_valid(&img.color.hdr.prim));
 				Assert::AreEqual(static_cast<float>(expectedRx[idx]), img.color.hdr.prim.red.x, 1e-5f);
 			}
@@ -460,7 +497,7 @@ namespace Tests
 			dm.ext.push_back(DvLoopback::Ext::L1(0, Pq12(1000.0), Pq12(120.0)));
 			dm.ext.push_back(DvLoopback::Ext::Raw(9, customL9));
 			VideoStateComPtr state = MakeTunnelState();
-			VpvDvTunnelSession session;
+			VpvDvTunnelSession session; session.ApplyFidelity(true);   // R2-FIX-DVFID L2: the sidecar is built only while a switch is on
 			std::mutex mtx;
 			DvLoopback::PacketHeader hdr{};
 			const std::vector<uint8_t> wire = PackTunnelR210(dm, hdr);
@@ -472,7 +509,7 @@ namespace Tests
 			dvImg.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
 			dvImg.color = pl_color_space_hdr10;
 			DvHostFidelity::FrameState st{};
-			DvHostFidelity::PrepareDvFidelityFrame(st, dvImg, &out.dolby, &out.dolbyFidelity, false, true, 1, nullptr);
+			DvFidLegacy::Host(st, dvImg, &out.dolby, &out.dolbyFidelity, false, true, 1, nullptr);
 			Assert::IsTrue(pl_primaries_valid(&dvImg.color.hdr.prim));
 			Assert::AreEqual(static_cast<float>(q15(0.692) / 32767.0), dvImg.color.hdr.prim.red.x, 1e-6f);
 			Assert::AreEqual(static_cast<float>(q15(0.750) / 32767.0), dvImg.color.hdr.prim.green.y, 1e-6f);
@@ -536,7 +573,7 @@ namespace Tests
 				pl_frame img{};
 				img.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
 				DvHostFidelity::FrameState st2{};
-				DvHostFidelity::PrepareDvFidelityFrame(st2, img, &md, &ext, false, true, 9, nullptr);
+				DvFidLegacy::Host(st2, img, &md, &ext, false, true, 9, nullptr);
 				Assert::AreEqual(0.0f, img.color.hdr.prim.red.x, 0.0f);
 			}
 		}
@@ -559,7 +596,8 @@ namespace Tests
 				{ 42,  108.0, 2112, GamutClass::DciP3  },
 				{ 27,  600.0, 2851, GamutClass::DciP3  },
 				{ 28,  600.0, 2851, GamutClass::Bt2020 },
-				{ 20, 1000.0, 3079, GamutClass::DciP3  },
+				{ 24,  300.0, Pq12(300.0), GamutClass::Unknown },   // WAIVER-DVFID-M4: before: { 20, 1000 nits, P3 } (not a preset);
+				{ 25,  300.0, Pq12(300.0), GamutClass::Unknown },   // after: dovi_tool level8.rs 24 | 25 => 300 nits (gamut unpublished)
 				{ 48, 1000.0, 3079, GamutClass::DciP3  },
 				{ 49, 1000.0, 3079, GamutClass::Bt2020 },
 				{ 37, 2000.0, 3388, GamutClass::DciP3  },
@@ -568,12 +606,12 @@ namespace Tests
 			for (const auto& row : table)
 			{
 				Assert::AreEqual(static_cast<int>(Pq12(row.nits)), row.pq);
-				Assert::AreEqual(row.pq, DvTrimSelection::PredefinedTargetMaxPq(row.id));
+				Assert::AreEqual(row.pq, DvTrimSelection::PredefinedTargetMaxPq(row.id, true));
 				Assert::IsTrue(DvTrimSelection::PredefinedTargetPrimaries(row.id) == row.gamut);
 			}
-			for (uint8_t undef : { uint8_t(0), uint8_t(2), uint8_t(15), uint8_t(77), uint8_t(255) })
+			for (uint8_t undef : { uint8_t(0), uint8_t(2), uint8_t(15), uint8_t(20), uint8_t(77), uint8_t(255) })
 			{
-				Assert::AreEqual(-1, DvTrimSelection::PredefinedTargetMaxPq(undef));
+				Assert::AreEqual(-1, DvTrimSelection::PredefinedTargetMaxPq(undef, true));
 				Assert::IsTrue(DvTrimSelection::PredefinedTargetPrimaries(undef) == GamutClass::Unknown);
 			}
 
@@ -585,7 +623,7 @@ namespace Tests
 				dm.sourceMaxPq = Pq12(4000.0);
 				dm.trims[dm.trimCount++] = MakeL8(21, 2048 + 600); // 48-nit cinema: slope = 1.1465
 				dm.trims[dm.trimCount++] = MakeL8(1, 2048 + 100);  // 100-nit SDR:   slope = 1.0244
-				const auto sel = DvTrimSelection::Select(dm, 70.0, GamutClass::DciP3);
+				const auto sel = DvTrimSelection::Select(dm, 70.0, GamutClass::DciP3, nullptr, DvFidLegacy::On());
 				Assert::IsTrue(sel.level == DvTrimSelection::Level::L8 && sel.apply);
 				Assert::IsTrue(sel.lowerIndex == 0 && sel.upperIndex == 1 && sel.weight > 0.25 && sel.weight < 0.75);
 
@@ -595,7 +633,7 @@ namespace Tests
 				dmPre.sourceMinPq = 62;
 				dmPre.sourceMaxPq = Pq12(4000.0);
 				dmPre.trims[dmPre.trimCount++] = MakeL8(1, 2048 + 100);
-				const auto preSel = DvTrimSelection::Select(dmPre, 70.0, GamutClass::DciP3);
+				const auto preSel = DvTrimSelection::Select(dmPre, 70.0, GamutClass::DciP3, nullptr, DvFidLegacy::On());
 				Assert::IsTrue(sel.params.base.slope - preSel.params.base.slope > 0.05,
 					L"negative control: dropping 48-nit ID 21 loses >0.05 slope lift on a 70-nit projector");
 			}
@@ -613,7 +651,7 @@ namespace Tests
 						2048, 2048, 2048, static_cast<uint16_t>(2048 + (i + 1) * 40), 2048));
 
 				VideoStateComPtr state = MakeTunnelState();
-				VpvDvTunnelSession session;
+				VpvDvTunnelSession session; session.ApplyFidelity(true);   // R2-FIX-DVFID L2: the sidecar is built only while a switch is on
 				std::mutex mtx;
 				DvLoopback::PacketHeader hdr{};
 				const std::vector<uint8_t> r210 = PackTunnelR210(dmWire, hdr);
@@ -625,8 +663,8 @@ namespace Tests
 				Assert::IsFalse(out.dolbyFidelity.l8TrimOverflow);
 
 				// Negative control: selecting without ext at 1500 nits misses truncated IDs 48/37 (unbracketed vs L2 or wrong bracket):
-				const auto truncatedSel = DvTrimSelection::Select(out.dolby, 1500.0, GamutClass::DciP3, nullptr);
-				const auto fullSel = DvTrimSelection::Select(out.dolby, 1500.0, GamutClass::DciP3, &out.dolbyFidelity);
+				const auto truncatedSel = DvTrimSelection::Select(out.dolby, 1500.0, GamutClass::DciP3, nullptr, DvFidLegacy::On());
+				const auto fullSel = DvTrimSelection::Select(out.dolby, 1500.0, GamutClass::DciP3, &out.dolbyFidelity, DvFidLegacy::On());
 				Assert::IsTrue(fullSel.level == DvTrimSelection::Level::L8 && fullSel.l8FromExtension);
 				Assert::IsTrue(fullSel.lowerIndex == 5 && fullSel.upperIndex == 7,
 					L"full L8 array brackets 1500 nits cleanly between ID 48 (1000n) and ID 37 (2000n)");
@@ -661,10 +699,10 @@ namespace Tests
 				ext.l8Trims[ext.l8TrimCount++] = p3Trim;
 				ext.l8Trims[ext.l8TrimCount++] = bt2020Trim;
 
-				const double exactNits = DvMath::NitsFromPq(DvTrimSelection::PredefinedTargetMaxPq(dc.p3Id) / 4095.0);
-				const auto selP3 = DvTrimSelection::Select(dm, exactNits, GamutClass::DciP3, &ext);
-				const auto sel2020 = DvTrimSelection::Select(dm, exactNits, GamutClass::Bt2020, &ext);
-				const auto sel709 = DvTrimSelection::Select(dm, exactNits, GamutClass::Bt709, &ext);
+				const double exactNits = DvMath::NitsFromPq(DvTrimSelection::PredefinedTargetMaxPq(dc.p3Id, true) / 4095.0);
+				const auto selP3 = DvTrimSelection::Select(dm, exactNits, GamutClass::DciP3, &ext, DvFidLegacy::On());
+				const auto sel2020 = DvTrimSelection::Select(dm, exactNits, GamutClass::Bt2020, &ext, DvFidLegacy::On());
+				const auto sel709 = DvTrimSelection::Select(dm, exactNits, GamutClass::Bt709, &ext, DvFidLegacy::On());
 
 				const auto wantP3 = DvTrimSelection::DecodeL8(p3Trim);
 				const auto want2020 = DvTrimSelection::DecodeL8(bt2020Trim);
@@ -854,7 +892,7 @@ namespace Tests
 				Assert::IsTrue(eff.avgPq >= eff.minPq && eff.avgPq <= eff.maxPq,
 					L"L1_eff must maintain minPq <= avgPq <= maxPq monotonicity");
 
-				const DvDolbyStyle::Curve c = DvDolbyStyle::ForDm(dm, 0.005, 100.0, &ext);
+				const DvDolbyStyle::Curve c = DvDolbyStyle::ForDm(dm, 0.005, 100.0, &ext, true);
 				double prev = -1.0;
 				for (int i = 0; i <= 512; ++i)
 				{
@@ -879,7 +917,7 @@ namespace Tests
 			Assert::AreEqual(DvMath::PqFromNits(0.05), boundedMin, 1e-12,
 				L"0.50-nit scene min must be capped at ITU-R BT.2035 0.05-nit ceiling");
 
-			const DvDolbyStyle::Curve safeCurve = DvDolbyStyle::ForDm(fogDm, 0.005, 100.0, nullptr);
+			const DvDolbyStyle::Curve safeCurve = DvDolbyStyle::ForDm(fogDm, 0.005, 100.0, nullptr, true);
 			const DvDolbyStyle::Curve unboundedNaive = DvDolbyStyle::Build(
 				fogDm.sceneMinPq / 4095.0, fogDm.sceneAvgPq / 4095.0, fogDm.sceneMaxPq / 4095.0,
 				DvMath::PqFromNits(0.005), DvMath::PqFromNits(100.0));
@@ -897,7 +935,7 @@ namespace Tests
 			dvImg.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
 			dvImg.color = pl_color_space_hdr10;
 			DvHostFidelity::FrameState st{};
-			DvHostFidelity::PrepareDvFidelityFrame(st, dvImg, &fogDm, nullptr, true, true, 1, nullptr);
+			DvFidLegacy::Host(st, dvImg, &fogDm, nullptr, true, true, 1, nullptr);
 			Assert::AreEqual(PL_COLOR_HDR_BLACK, dvImg.color.hdr.min_luma, 0.0f);
 			pl_color_space inferred = dvImg.color;
 			pl_color_space_infer(&inferred);
@@ -929,16 +967,17 @@ namespace Tests
 			Assert::AreEqual(0.0, preT1Clean.value, 0.0,
 				L"negative control: without ms_weight, clean UHD source zeroes contrast_recovery to 0.0");
 
-			// Active ms_weight scaling on the exact same clean UHD source:
+			// WAIVER-DVFID-H5: before (9062e1560): a valid ms_weight overrode the P14 need - clean UHD got
+			// configured x ms/2048 (1024 -> 0.15, 2048 -> 0.30, 4095 -> 0.60) and ms 0 reported needed == false. After (CF-1 P4
+			// kept, grain rule): the P14 need decides; ms_weight (dv_ms_weight on) may only LOWER the value on a source that
+			// needs recovery, capped at 1.0x; on a clean source every ms_weight leaves recovery off.
 			const auto ms0 = DmCurve::RecoveryFromNeed(noisyStream, configured, 0);
-			Assert::IsTrue(!ms0.needed && ms0.value == 0.0,
-				L"ms_weight == 0 explicitly turns contrast_recovery off even on noisy source");
-			const auto msHalf = DmCurve::RecoveryFromNeed(cleanUhd, configured, 1024);
-			Assert::AreEqual(0.15, msHalf.value, 1e-12);
-			const auto msNeutral = DmCurve::RecoveryFromNeed(cleanUhd, configured, 2048);
-			Assert::AreEqual(configured, msNeutral.value, 1e-12, L"ms_weight == 2048 -> 1.0x configured");
-			const auto msMax = DmCurve::RecoveryFromNeed(cleanUhd, configured, 4095);
-			Assert::AreEqual(configured * (4095.0 / 2048.0), msMax.value, 1e-12, L"ms_weight == 4095 -> 4095/2048x configured");
+			Assert::IsTrue(ms0.needed && ms0.value == 0.0, L"ms_weight == 0 lowers the noisy source's recovery to 0 (the need stays P14's)");
+			for (int ms : { 1024, 2048, 4095 })
+				Assert::AreEqual(0.0, DmCurve::RecoveryFromNeed(cleanUhd, configured, ms).value, 0.0, L"clean UHD: P14 says not needed, whatever ms_weight");
+			Assert::AreEqual(0.15, DmCurve::RecoveryFromNeed(noisyStream, configured, 1024).value, 1e-12);
+			Assert::AreEqual(configured, DmCurve::RecoveryFromNeed(noisyStream, configured, 2048).value, 1e-12, L"ms_weight == 2048 -> 1.0x configured");
+			Assert::AreEqual(configured, DmCurve::RecoveryFromNeed(noisyStream, configured, 4095).value, 1e-12, L"ms_weight == 4095: capped at 1.0x (never raised)");
 			const auto msNoisyFallback = DmCurve::RecoveryFromNeed(noisyStream, configured, -1);
 			Assert::AreEqual(configured, msNoisyFallback.value, 1e-12, L"sentinel -1 preserves P14 QualityView behavior");
 
@@ -955,9 +994,9 @@ namespace Tests
 			ext.l8Trims[ext.l8TrimCount++] = MakeL8(1, 2200, 2048, 2048, 2048, 2048, 4095);  // 100n: max ms_weight 4095
 			ext.l8Trims[ext.l8TrimCount++] = MakeL8(27, 2100, 2048, 2048, 2048, 2048, 2048); // 600n: neutral 2048
 
-			const auto selMid = DvTrimSelection::Select(dm, 300.0, DvFidelity::GamutClass::DciP3, &ext);
+			const auto selMid = DvTrimSelection::Select(dm, 300.0, DvFidelity::GamutClass::DciP3, &ext, DvFidLegacy::On());
 			Assert::IsTrue(selMid.msWeight > 2048 && selMid.msWeight < 4095, L"ms_weight interpolates smoothly between 100n and 600n");
-			const auto selFade = DvTrimSelection::Select(dm, 1500.0, DvFidelity::GamutClass::DciP3, &ext);
+			const auto selFade = DvTrimSelection::Select(dm, 1500.0, DvFidelity::GamutClass::DciP3, &ext, DvFidLegacy::On());
 			Assert::IsTrue(selFade.msWeight > 0 && selFade.msWeight < 2048, L"ms_weight fades smoothly toward 0 above highest trim");
 
 			FallbackRegistry reg;
@@ -972,27 +1011,29 @@ namespace Tests
 			target.color.transfer = PL_COLOR_TRC_PQ;
 			target.color.hdr.max_luma = 100.0f;
 
-			stage.PrepareDvFidelityFrame(dvImg, &dm, &ext, true, true, 1, nullptr);
+			DvFidLegacy::Frame(stage, dvImg, &dm, &ext, true, true, 1, nullptr);
 			CustomHookChain::TemplateValues tmpl;
 			bool trimsWanted = false;
 			DvHostStage::ParameterList trimsParams;
 			VideoState vstate;
 			const std::string dolbyMode = "dolby_style", libplaceboMode = "libplacebo", curve = "spline", folder;
 			stage.PrepareToneAndTrims({ dolbyMode, false, curve, folder, true, dvImg, target,
-				&dm, 2.4, vstate, nullptr, 1, true, &cleanUhd, &ext }, cmp, tmpl, trimsWanted, trimsParams);
-			Assert::AreEqual(static_cast<float>(0.30 * 4095.0 / 2048.0), cmp.contrast_recovery, 1e-5f,
-				L"DvHostStage applies proportional ms_weight contrast_recovery on clean UHD under dolby_style");
+				&dm, 2.4, vstate, nullptr, 1, true, &noisyStream, &ext }, cmp, tmpl, trimsWanted, trimsParams);
+			// WAIVER-DVFID-H5: before: clean UHD view -> 0.30 x 4095/2048. After: a noisy view (P14 needs recovery) and the
+			// trim's ms_weight (interpolated above 2048) capped at 1.0x -> the configured 0.30.
+			Assert::AreEqual(0.30f, cmp.contrast_recovery, 1e-5f,
+				L"DvHostStage: ms_weight never raises the P14 contrast_recovery under dolby_style");
 
 			// HDR10 non-DV frame restores exact configured 0.30f:
 			pl_frame hdr10Img = dvImg;
 			hdr10Img.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
-			stage.PrepareDvFidelityFrame(hdr10Img, nullptr, nullptr, false, true, 2, nullptr);
+			DvFidLegacy::Frame(stage, hdr10Img, nullptr, nullptr, false, true, 2, nullptr);
 			stage.PrepareToneAndTrims({ dolbyMode, false, curve, folder, true, hdr10Img, target,
 				nullptr, 2.4, vstate, nullptr, 2, true, &cleanUhd, nullptr }, cmp, tmpl, trimsWanted, trimsParams);
 			Assert::AreEqual(0.30f, cmp.contrast_recovery, 0.0f, L"HDR10 frame leaves configured contrast_recovery untouched");
 
 			// Default dv_tone_mapping = "libplacebo" leaves contrast_recovery untouched on DV too:
-			stage.PrepareDvFidelityFrame(dvImg, &dm, &ext, false, true, 3, nullptr);
+			DvFidLegacy::Frame(stage, dvImg, &dm, &ext, false, true, 3, nullptr);
 			stage.PrepareToneAndTrims({ libplaceboMode, false, curve, folder, true, dvImg, target,
 				&dm, 2.4, vstate, nullptr, 3, true, nullptr, &ext }, cmp, tmpl, trimsWanted, trimsParams);
 			Assert::AreEqual(0.30f, cmp.contrast_recovery, 0.0f);
@@ -1058,7 +1099,7 @@ namespace Tests
 			Assert::IsFalse(dvVpMapping, L"dv_display_mapping == original disables dvVpMapping");
 
 			// Mirror CoreSegments.inl gating (!OriginalPathway() && dvVpMapping):
-			stage.PrepareDvFidelityFrame(dvImg, nullptr, nullptr, false, true, 1, nullptr);
+			DvFidLegacy::Frame(stage, dvImg, nullptr, nullptr, false, true, 1, nullptr);
 			CustomHookChain::TemplateValues tmpl;
 			bool trimsWanted = false;
 			DvHostStage::ParameterList trimsParams;
@@ -1531,7 +1572,7 @@ namespace Tests
 				srcPost.color.transfer = PL_COLOR_TRC_PQ;
 				(void)DolbyVisionLuminancePolicy::ApplyWithSceneMin(dmDark, srcPost.color.hdr);
 
-				stage.PrepareDvFidelityFrame(srcPost, &dmDark, &extDark, true, true, 11, fixture.Renderer());
+				DvFidLegacy::Frame(stage, srcPost, &dmDark, &extDark, true, true, 11, fixture.Renderer());
 				pl_hdr_metadata afterFlush{};
 				Assert::IsFalse(fixture.DetectedHdrMetadata(afterFlush),
 					L"sceneRefreshFlag == 1 must flush stale 4000-nit detected peak immediately on frame 0");
@@ -1646,7 +1687,7 @@ namespace Tests
 				// Post-T1 (PrepareDvFidelityFrame populates hdr.prim = P3-D65 from L9):
 				pl_frame srcPost = srcPre;
 				DvHostFidelity::FrameState st{};
-				DvHostFidelity::PrepareDvFidelityFrame(st, srcPost, &dmL9, nullptr, true, true, 1, nullptr);
+				DvFidLegacy::Host(st, srcPost, &dmL9, nullptr, true, true, 1, nullptr);
 				const auto outPost = RenderGrid(fixture, srcPost, target, rp, texels, static_cast<int>(kN), 2);
 
 				for (size_t i = 0; i < kN; ++i)
@@ -1785,20 +1826,20 @@ namespace Tests
 						const double b[2] = { rawPrim.bx, rawPrim.by }, w[2] = { rawPrim.wx, rawPrim.wy };
 						DolbyVisionTrims::LuminanceWeights(r, g, b, w, sig.kr, sig.kg, sig.kb);
 						const auto ictcpSig = DvDolbyStyle::MakeSignal(sig, r, g, b, w);
-						DvDolbyStyle::ApplyPixelIctcp(cpuPx, DvTrimSelection::DecodeL8(authoredTrim), ictcpSig);
+						DvDolbyStyle::ApplyPixelIctcp(cpuPx, DvTrimSelection::DecodeL8(authoredTrim), ictcpSig, nullptr, true);
 						const double refNits[3] = {
 							DvMath::NitsFromPq(cpuPx[0]), DvMath::NitsFromPq(cpuPx[1]), DvMath::NitsFromPq(cpuPx[2])
 						};
 
 						// Post-T1 selection rendered on GPU:
-						const auto postSel = DvTrimSelection::Select(dmDual, peak, gamutClass, &extDual);
+						const auto postSel = DvTrimSelection::Select(dmDual, peak, gamutClass, &extDual, DvFidLegacy::On());
 						Assert::IsTrue(postSel.level == DvTrimSelection::Level::L8);
 						const auto gpuPost = renderWithParams(postSel.params);
 
 						// Pre-T1 L2 fallback (when >100n L8 IDs were unknown -> L2 won!):
 						DolbyVisionTunnelFrameMetadata dmPreOnly1 = dmDual;
 						dmPreOnly1.trimCount = 5; // 4 L2 + ID 1 only
-						const auto preL2Sel = DvTrimSelection::Select(dmPreOnly1, peak, gamutClass, nullptr);
+						const auto preL2Sel = DvTrimSelection::Select(dmPreOnly1, peak, gamutClass, nullptr, DvFidLegacy::On());
 						Assert::IsTrue(preL2Sel.level == DvTrimSelection::Level::L2);
 						const auto gpuPreL2 = renderWithParams(preL2Sel.params);
 
@@ -1885,7 +1926,7 @@ namespace Tests
 				srcPost.color.transfer = PL_COLOR_TRC_PQ;
 				(void)DolbyVisionLuminancePolicy::ApplyWithSceneMin(dmFog, srcPost.color.hdr);
 				DvHostFidelity::FrameState st{};
-				DvHostFidelity::PrepareDvFidelityFrame(st, srcPost, &dmFog, &extFog, true, true, 1, nullptr);
+				DvFidLegacy::Host(st, srcPost, &dmFog, &extFog, true, true, 1, nullptr);
 				cmp.metadata = PL_HDR_METADATA_CIE_Y;
 				const auto outPost = RenderGrid(fixture, srcPost, target, rp, fogGrid, 2, 2);
 
@@ -1896,14 +1937,14 @@ namespace Tests
 
 				// Pre-T1 L3-blind negative control (ignoring extFog L3 offsets):
 				pl_frame srcNoL3 = srcPost;
-				DvHostFidelity::PrepareDvFidelityFrame(st, srcNoL3, &dmFog, nullptr, true, true, 2, nullptr);
+				DvFidLegacy::Host(st, srcNoL3, &dmFog, nullptr, true, true, 2, nullptr);
 				const auto outNoL3 = RenderGrid(fixture, srcNoL3, target, rp, fogGrid, 2, 2);
 
 				// Uncrushed physical reference: same L1 + L3 scene max/avg with static master black (0.005 nits):
 				DolbyVisionTunnelFrameMetadata dmStaticBlack = dmFog;
 				dmStaticBlack.sceneMinPq = dmFog.sourceMinPq;
 				pl_frame srcIdeal = srcPost;
-				DvHostFidelity::PrepareDvFidelityFrame(st, srcIdeal, &dmStaticBlack, &extFog, true, true, 3, nullptr);
+				DvFidLegacy::Host(st, srcIdeal, &dmStaticBlack, &extFog, true, true, 3, nullptr);
 				const auto outIdeal = RenderGrid(fixture, srcIdeal, target, rp, fogGrid, 2, 2);
 
 				double idealVeil[3] = {}, postVeil[3] = {}, unbVeil[3] = {}, postMid[3] = {}, noL3Mid[3] = {};
@@ -1930,8 +1971,8 @@ namespace Tests
 				Assert::IsTrue(DeltaEItpInPrimaries(postVeil, idealVeil, p3Prim) < kOneJndDeltaEItp,
 					L"standard libplacebo-360 preserves 0.52-nit veil without black-point crush on GPU");
 				const auto effFog = DvSignalLevels::ComputeEffectiveL1(dmFog, &extFog);
-				const auto curveIdeal = DvDolbyStyle::ForDm(dmStaticBlack, 0.005, 100.0, &extFog);
-				const auto curvePost = DvDolbyStyle::ForDm(dmFog, 0.005, 100.0, &extFog);
+				const auto curveIdeal = DvDolbyStyle::ForDm(dmStaticBlack, 0.005, 100.0, &extFog, true);
+				const auto curvePost = DvDolbyStyle::ForDm(dmFog, 0.005, 100.0, &extFog, true);
 				const auto curveUnbounded = DvDolbyStyle::Build(
 					effFog.minPq / 4095.0, effFog.avgPq / 4095.0, effFog.maxPq / 4095.0,
 					DolbyVisionTrims::PqFromNits(0.005), DolbyVisionTrims::PqFromNits(100.0));
@@ -1986,7 +2027,7 @@ namespace Tests
 
 				FallbackRegistry reg;
 				DvHostStage stage(NoShaderLoader(), reg.Engage(), reg.Release());
-				stage.PrepareDvFidelityFrame(srcDetail, &dmDetail, &extDetail, true, true, 1, nullptr);
+				DvFidLegacy::Frame(stage, srcDetail, &dmDetail, &extDetail, true, true, 1, nullptr);
 
 				pl_color_map_params cmpMs = pl_color_map_default_params;
 				cmpMs.contrast_recovery = 0.35f;
@@ -2112,7 +2153,7 @@ namespace Tests
 			DvHostStage stage(NoShaderLoader(), reg.Engage(), reg.Release());
 			const bool dvVpMapping = stage.SyncContainer(true, "", "original");
 			Assert::IsFalse(dvVpMapping);
-			stage.PrepareDvFidelityFrame(origImg, nullptr, nullptr, false, true, 1, fixture.Renderer());
+			DvFidLegacy::Frame(stage, origImg, nullptr, nullptr, false, true, 1, fixture.Renderer());
 
 			CustomHookChain::TemplateValues tv;
 			OutputSegments::ColourFrame cf;
@@ -2147,7 +2188,7 @@ namespace Tests
 			pl_renderer_flush_cache(fixture.Renderer());
 			pl_frame vpvImg = billImg;
 			pl_color_map_params vpvCmp = pl_color_map_default_params;
-			stage.PrepareDvFidelityFrame(vpvImg, &dm, &ext, true, true, 2, fixture.Renderer());
+			DvFidLegacy::Frame(stage, vpvImg, &dm, &ext, true, true, 2, fixture.Renderer());
 			const std::string dolbyMode = "dolby_style";
 			stage.PrepareToneAndTrims({ dolbyMode, false, curve, folder, true, vpvImg, target,
 				&dm, 2.4, vstate, nullptr, 2, true, nullptr, &ext }, vpvCmp, tv, cf.dvTrims, cf.dv);

@@ -327,13 +327,13 @@ namespace Tests
 			}
 		}
 
-		// Audit 2026-10-24 (updated for T1.3 published CMv4.0 target table): L8 wins only when its known
-		// targets cover the display target at least as well as L2's: L8 at 100 nits (index 1) + L8 at
-		// undefined index 77 (no L10: unknown) and L2 at 100 / 600 / 1000 nits.
+		// Audit 2026-10-24: L8 wins only when its known targets cover the display target at least
+		// as well as L2's: L8 at 100 nits (index 1) + L8 at preset 28 (no L10: unknown) and L2 at
+		// 100 / 600 / 1000 nits.
 		TEST_METHOD(L8YieldsToL2WhenL2CoversTheTargetBetter)
 		{
 			using namespace DvL8Trims;
-			DolbyVisionTunnelFrameMetadata dm = Dm({ L8(1, 2300), L8(77, 2200), L2(Pq(100.0), 2400), L2(Pq(600.0), 2100),
+			DolbyVisionTunnelFrameMetadata dm = Dm({ L8(1, 2300), L8(28, 2200), L2(Pq(100.0), 2400), L2(Pq(600.0), 2100),
 				L2(Pq(1000.0), 2000) }, Pq(4000.0));
 			DvTrimSelection::Selection s = DvTrimSelection::Select(dm, 800.0);
 			Assert::IsTrue(s.level == DvTrimSelection::Level::L2 && s.l8CoveredWorse, L"800 nits: L2 brackets it, L8 does not");
@@ -349,13 +349,11 @@ namespace Tests
 			Assert::IsTrue(DolbyVisionTrims::PqFromNits(100.0) * 4095.0 <= 2081.0);
 			Assert::IsTrue(s.level == DvTrimSelection::Level::L8, L"100 nits: equal coverage, L8");
 			// With the second L8 target known (L10 at 600 nits), L8 brackets 300 nits as L2 does: L8.
-			AddL10(dm, 77, Pq(600.0));
+			AddL10(dm, 28, Pq(600.0));
 			s = DvTrimSelection::Select(dm, 300.0);
 			Assert::IsTrue(s.level == DvTrimSelection::Level::L8);
-			Assert::IsTrue(DvTrimSelection::PredefinedTargetMaxPq(1) == 2081 &&
-				DvTrimSelection::PredefinedTargetMaxPq(28) == static_cast<int>(Pq(600.0)) &&
-				DvTrimSelection::PredefinedTargetMaxPq(77) < 0,
-				L"CMv4.0 presets (1=100n, 28=600n) resolve from ST 2084; undefined index 77 stays unknown without L10");
+			Assert::IsTrue(DvTrimSelection::PredefinedTargetMaxPq(1) == 2081 && DvTrimSelection::PredefinedTargetMaxPq(28) < 0,
+				L"only index 1 is assumed (libdovi names presets 1,16,18,21,27,28,37,38,42,48,49 without luminances)");
 		}
 
 		TEST_METHOD(L8CodesDecodeLikeL2AndCorruptOnesAreRejected)
@@ -552,7 +550,7 @@ namespace Tests
 			const uint16_t pq600 = Pq(600.0);
 			const uint16_t pq4000 = Pq(4000.0);
 
-			// Case 1A: Bracketed L2 (L2 has 100-nit and 600-nit trims; L8 has resolved index 1 = 100 nits + unresolved index 77).
+			// Case 1A: Bracketed L2 (L2 has 100-nit and 600-nit trims; L8 has resolved index 1 = 100 nits + unresolved index 28).
 			// L8 wins at displayPq <= 2081, L2 wins at displayPq > 2081 -> exact crossover switchPq == 2081.0.
 			{
 				Trim l8_100 = L8(1, 2048 + 480, 2048 - 240, 2048 + 300, 2048 + 200, 2048 + 400);
@@ -563,7 +561,7 @@ namespace Tests
 				l8_100.saturationVector[0] = 180;
 				l8_100.hasHueVector = true;
 				l8_100.hueVector[2] = 90;
-				Trim l8_unres = L8(77, 2048 + 100, 2048);
+				Trim l8_unres = L8(28, 2048 + 100, 2048);
 				DolbyVisionTunnelFrameMetadata dm = Dm({
 					l8_100, l8_unres,
 					L2(pq100, 2048 - 360, 2048 + 160),
@@ -591,7 +589,7 @@ namespace Tests
 				Assert::AreEqual(0.0, atHi.params.midContrast, 1e-9, L"at hiL2 L8 midContrast delta fades to 0");
 			}
 
-			// Case 1B: Unbracketed L2 (!l2HasLow: L2 has ONLY 600-nit trim > l8MaxPq 2081; L8 has resolved index 1 + unresolved index 77).
+			// Case 1B: Unbracketed L2 (!l2HasLow: L2 has ONLY 600-nit trim > l8MaxPq 2081; L8 has resolved index 1 + unresolved index 28).
 			// Nearest-trim tiebreak switches at midpoint switchPq = 0.5 * (2081 + pq600), NOT at l8MaxPq!
 			{
 				Trim l8_100 = L8(1, 2048 + 500, 2048 - 200);
@@ -599,7 +597,7 @@ namespace Tests
 				l8_100.midContrast = 2048 + 400;
 				l8_100.clipTrim = 2048;
 				DolbyVisionTunnelFrameMetadata dm = Dm({
-					l8_100, L8(77, 2048 + 80, 2048),
+					l8_100, L8(28, 2048 + 80, 2048),
 					L2(pq600, 2048 - 300, 2048 + 120)
 				}, pq4000);
 
