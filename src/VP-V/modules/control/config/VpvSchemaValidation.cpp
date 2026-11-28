@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include <ConfigurationApplyPolicy.h>
+#include <DisplayRuleExpression.h>
 #include <RendererProfileConfig.h>
 #include <MainConfigSchema.h>
 #include <AmbientConfig.h>
@@ -10,7 +11,9 @@
 #include <ShortcutDefaults.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -249,5 +252,66 @@ namespace Vpv
 				return "Ambient";
 			return nullptr;
 		}
+	}
+}
+
+namespace DisplayRuleExpression
+{
+	// audit 2026-10-16: the one spelling of ${source_rate}, shared by every
+	// lookup (StateVariables, the madVR target-shader lookup and the VP
+	// renderer's legacy lookup).  It is the nominal whole-number rate rounded
+	// to the nearest integer: 59.94 -> 60, 29.97 -> 30, 23.976 -> 24, 50 -> 50.
+	// A missing, non-finite or non-positive rate reads as "0".
+	std::string NominalSourceRateText(double rateHz)
+	{
+		if (!std::isfinite(rateHz) || rateHz <= 0.0) return "0";
+		return std::to_string(static_cast<long long>(std::floor(rateHz + 0.5)));
+	}
+}
+
+namespace RendererProfileConfig
+{
+	// Hunt 2 (02-dv L6): the content classifier's own inputs. A profile whose when:
+	// rule reads `content` and sets one of them would change the class that selected it
+	// and loop with the hold time; the renderer ignores them there (cadence_class_fixes)
+	// and the configuration check warns.
+	bool IsContentClassifierInput(const std::string& key)
+	{
+		return key == "intent_content" || key == "source_class" || key == "dejudder_pulldown" ||
+			key == "cadence_class_fixes";
+	}
+
+	bool IsContentGated(const Profile& profile)
+	{
+		return !profile.when.empty() && profile.whenExpression.Variables().count("content") != 0;
+	}
+
+	// r6 fix 6 (queue item 24, owner approved): a [vprenderer.Default] section that the renderer did
+	// not apply is a silent surprise (minimal files without [general] or [vprenderer] are not read
+	// as a unified configuration, so every profile section is ignored).
+	std::string DefaultSectionNotAppliedWarning(const ConfigFile& config,
+		const std::set<std::string>& appliedSections, const std::string& activeProfiles)
+	{
+		const std::string section = ConfigFile::NormalizeName("vprenderer.Default");
+		if (!config.HasSection(section) || appliedSections.count(section) != 0)
+			return {};
+		(void)activeProfiles;
+		if (IsUnified(config))
+			return {};
+		const std::string why = "this file is not read as a unified configuration (no [vprenderer] or [general] section), "
+			"so profile sections are ignored; add [general] (or the [vprenderer] baseline) to use it";
+		return "WARNING: [vprenderer.Default] exists but is not applied: " + why;
+	}
+
+	// Hunt 2 (02-dv L6): warns for every content-gated profile that sets one of the
+	// classifier's own inputs (the renderer ignores them there).
+	void AppendContentGateWarnings(Model& model)
+	{
+		for (const auto& entry : model.profiles)
+			if (IsContentGated(entry.second))
+				for (const auto& setting : entry.second.settings)
+					if (IsContentClassifierInput(setting.first))
+						model.warnings.push_back("[profile " + entry.first + "] " + setting.first +
+							" is ignored: the profile's when= reads content, which this key changes");
 	}
 }

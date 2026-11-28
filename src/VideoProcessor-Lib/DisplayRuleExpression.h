@@ -134,19 +134,7 @@ namespace DisplayRuleExpression
 		catch (const std::exception&) { return false; }
 	}
 
-	// audit 2026-10-16: the one spelling of ${source_rate}, shared by every
-	// lookup (StateVariables, the madVR target-shader lookup and the VP
-	// renderer's legacy lookup).  It is the nominal whole-number rate rounded
-	// to the nearest integer: 59.94 -> 60, 29.97 -> 30, 23.976 -> 24, 50 -> 50.
-	// Previously the copies floored (59.94 -> 59; the madVR copy added 0.0001
-	// first), so `${source_rate} > 59` missed 59.94p and `== 23` matched
-	// 23.976p.  ${cadence} remains the exact rate for rules that need it.
-	// A missing, non-finite or non-positive rate reads as "0".
-	inline std::string NominalSourceRateText(double rateHz)
-	{
-		if (!std::isfinite(rateHz) || rateHz <= 0.0) return "0";
-		return std::to_string(static_cast<long long>(std::floor(rateHz + 0.5)));
-	}
+	std::string NominalSourceRateText(double);
 
 	inline bool ParseNumberOrRange(const std::string& text, double& minimum, double& maximum)
 	{
