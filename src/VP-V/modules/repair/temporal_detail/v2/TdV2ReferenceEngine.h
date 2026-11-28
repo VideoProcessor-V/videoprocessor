@@ -4436,17 +4436,21 @@ namespace TdV2
 					// Pass 5 (Lever 3): Temporal-coherent ownGrain overshoot de-duplication.
 					// Genuine random or leaked film grain has E[ownGrain * delta] <= 0 (so projScale == 0.0 bit-exact!).
 					// Only when single-frame GrainSplit over-stripped temporally-coherent valley detail into ownGrain
-					// (covGD > 0 and correlation exceeds 3-sigma rMin = min(0.5, 3/sqrt(N_eff_H))) do we subtract the
-					// statistically proven redundant positive projection along delta (never touching candClean/carryClean).
+					// (covGD > 0 and the correlation clears the 3-sigma null threshold rMin = 3/sqrt(N_eff_H), full strength
+					// at 6 sigma) do we subtract the statistically proven redundant positive projection along delta
+					// (never touching candClean/carryClean).
+					// Carbon Pass-5 HIGH-4: rMin is not capped. A cell whose 6-sigma end lies beyond |corr| <= 1
+					// (N_eff_H <= 4 * kHuberKneeSq, e.g. a partial active-rect border cell) lacks the samples for the test
+					// and abstains, so its own grain stays bit-exact.
 					if (splitActive && covGd > 0.0 && varD > kEngineNumFloor)
 					{
 						const double meanVarG = ownGrainEnergy * invC;
 						const double meanVarD = varD * invC;
 						const double meanCovGd = covGd * invC;
-						if (meanVarG > 2.0 * baseQuantVar && meanVarD > kEngineNumFloor)
+						const double nEffH = EffectiveSamplesForBand(2, static_cast<double>(cnt));
+						const double rMin = std::sqrt(kHuberKneeSq) / std::sqrt(nEffH);
+						if (meanVarG > 2.0 * baseQuantVar && meanVarD > kEngineNumFloor && 2.0 * rMin < 1.0)
 						{
-							const double nEffH = EffectiveSamplesForBand(2, static_cast<double>(cnt));
-							const double rMin = (std::min)(0.5, std::sqrt(kHuberKneeSq) / std::sqrt(nEffH));
 							const double corr = meanCovGd / std::sqrt(meanVarG * meanVarD);
 							const double cohGate = SmoothstepC1(rMin, 2.0 * rMin, corr);
 							const double projScale = (cohGate > 0.0) ? (RampMath::Clamp01(meanCovGd / meanVarD) * cohGate) : 0.0;
