@@ -226,11 +226,12 @@ if (blk.x < GS_BW && blk.y < GS_BH) {
 			// quantization rounding error: integral_{-0.5}^{+0.5} x^2 dx = 1/12) are excluded so flat-clipped blocks cannot
 			// collapse the boundary percentile toward zero. Exclusion is strictly by energy, NEVER by pixel code value
 			// (ADR-0002: grainy BTB/WTW blocks have q > 1/12 and remain included). Mirrors GrainSplit::GrainLevelTable.
-			const char* const LEVEL_HEADER = R"GLSL(
+			const char* const LEVEL_SHMEM_HEADER = R"GLSL(
 #define GS_KEYS 160
 shared uint s_hist[GS_LEVEL_BINS * GS_KEYS];
 shared uint s_n[GS_LEVEL_BINS];
-float gs_block_luma(ivec2 b)
+)GLSL";
+			const char* const LEVEL_LUMA_HEADER = R"GLSL(float gs_block_luma(ivec2 b)
 {
     ivec2 p = ivec2(clamp(b.x * GS_B + GS_B / 2, GS_AX0, GS_AX1 - 1), clamp(b.y * GS_B + GS_B / 2, GS_AY0, GS_AY1 - 1));
     vec2 h = (vec2(p) + vec2(0.5)) * 0.5 - vec2(0.5);
@@ -639,7 +640,7 @@ if (p.x < GS_W && p.y < GS_H) {
 		uint64_t FullShaderFingerprint()
 		{
 			uint64_t h = 14695981039346656037ull;
-			for (const char* body : { HALF_HEADER, HALF_BODY, DOWN_HEADER, DOWN_BODY, LOW_S_GLSL, STATS_HEADER, STATS_BODY, REDUCE_BODY, LEVEL_HEADER, LEVEL_BODY, NMIN_BODY, APPLY_HEADER, APPLY_BODY })
+			for (const char* body : { HALF_HEADER, HALF_BODY, DOWN_HEADER, DOWN_BODY, LOW_S_GLSL, STATS_HEADER, STATS_BODY, REDUCE_BODY, LEVEL_SHMEM_HEADER, LEVEL_LUMA_HEADER, LEVEL_BODY, NMIN_BODY, APPLY_HEADER, APPLY_BODY })
 				for (const char* c = body; *c; ++c)
 					if (*c != '\r')
 					{
@@ -979,7 +980,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			{
 				const pl_shader_desc d[3] = { Sampled("quiet", r.quiet), Sampled("low", r.low), VpvGpu::Storage("level_out", r.level) };
 				const size_t shmem = sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins));
-				if (!Pass(dispatch, "VideoProcessor grain split: noise level function", txt.geo + LEVEL_HEADER, LEVEL_BODY, d, 3, nullptr, 0, 1, 1, shmem, 16, 16,
+				if (!Pass(dispatch, "VideoProcessor grain split: noise level function", txt.geo + LEVEL_SHMEM_HEADER + LEVEL_LUMA_HEADER, LEVEL_BODY, d, 3, nullptr, 0, 1, 1, shmem, 16, 16,
 					options.timer))
 					return fail("grain split: noise level pass failed");
 				break;
@@ -987,8 +988,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			case 5:
 			{
 				const pl_shader_desc d[4] = { Sampled("quiet", r.quiet), Sampled("low", r.low), Sampled("level", r.level), VpvGpu::Storage("blocks_out", r.blocks) };
-				if (!Pass(dispatch, "VideoProcessor grain split: neighbourhood minimum", txt.geo + DefineInt("GS_NG", params.neighbourhood) + LEVEL_HEADER, NMIN_BODY, d, 4,
-					nullptr, 0, (bw + 15) / 16, (bh + 15) / 16, sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins)), 16, 16, options.timer))
+				if (!Pass(dispatch, "VideoProcessor grain split: neighbourhood minimum", txt.geo + DefineInt("GS_NG", params.neighbourhood) + LEVEL_LUMA_HEADER, NMIN_BODY, d, 4,
+					nullptr, 0, (bw + 15) / 16, (bh + 15) / 16, 0, 16, 16, options.timer))
 					return fail("grain split: minimum pass failed");
 				break;
 			}
