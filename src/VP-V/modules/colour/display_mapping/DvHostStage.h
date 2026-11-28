@@ -73,7 +73,7 @@ public:
 	void PrepareDvFidelityFrame(pl_frame& renderImage, const DvHostFidelity::FrameInputs& in)
 	{
 		m_fidelitySwitches = in.switches; DvHostFidelity::PrepareDvFidelityFrame(m_fidelityFrame, renderImage, in);   // VPV-FALLBACK DV metadata switches (M3)
-		if (m_fidelityFrame.heldByTemporal) m_engage("DV metadata switches", "held off: the temporal renderer (smooth motion / deinterlace) keeps the source metadata"); else m_release("DV metadata switches");
+		if (m_fidelityFrame.heldByTemporal) m_engage("DV metadata switches", "held off while the temporal renderer (smooth motion / deinterlace) runs: " + DvHostFidelity::HeldSwitches(m_fidelitySwitches)); else m_release("DV metadata switches");
 	}
 	void NoteL5Used(bool used) { m_fidelityFrame.l5Used = used; }
 	bool HasAuthoritativeDvL1() const { return m_fidelityFrame.authoritativeDvL1; }
