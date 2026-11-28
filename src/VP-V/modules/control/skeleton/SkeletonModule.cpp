@@ -2128,15 +2128,22 @@ namespace Vpv
 						{
 							if (const std::shared_ptr<Bundle> b = std::atomic_load(&s2->bundle))
 								b->lane.BindIndicator(ind);
-							// G0 S4: a new resync era is a discontinuity: the renderer's memo spots are released (Clear).
-							s2->resetSparePending.store(true, std::memory_order_release);
-							if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(host))
+							// G0 S4: a new resync era (era >= 2) is a discontinuity: the renderer's memo spots are released (Clear).
+							// Era 1 is the initial startup Indicator bind (for example when P-11 demand-raises the seal on frame 1 after
+							// ResyncExtension::OnFrame already ran), not a resync discontinuity; clearing on era 1 wipes valid frame-1
+							// cached products (such as P1 matcher pyramid keepFrames=1).
+							const VpSeal::FrameSeal* curSeal = Resync::ResyncExtension::SealFor(host);
+							if (!curSeal || curSeal->Eras() > 1u)
 							{
-								mhq->lastPresentedSeq.store(0, std::memory_order_release);
-								mhq->resetPresentLag.store(true, std::memory_order_release);
-								mhq->memo->Clear();
+								s2->resetSparePending.store(true, std::memory_order_release);
+								if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(host))
+								{
+									mhq->lastPresentedSeq.store(0, std::memory_order_release);
+									mhq->resetPresentLag.store(true, std::memory_order_release);
+									mhq->memo->Clear();
+								}
+								VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
 							}
-							VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
 						}
 					});
 					seal->Subscribe(kName, [weak](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t seq, VpIndicator::CounterMask changed) {
