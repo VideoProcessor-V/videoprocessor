@@ -510,6 +510,53 @@ namespace VideoProcessorTest
 				for (int i = 0; i < warmup; ++i) runOne(iter++, false);
 				for (int i = 0; i < steady; ++i) runOne(iter++, true);
 				flush("steady");
+
+				// The production pipelining (FastObjectGpu's 3-slot ring, audit L1): Submit frame i, Collect frame i - 2, then the
+				// tracker ingests frame i - 2 and resolves frame i - 3 (look-ahead). Per frame: the CPU time the render thread spends
+				// (submit + collect + extraction + Stage B + resolve); the GPU work overlaps the next frame.
+				{
+					FastObjects::FastObjectTracker asyncTracker;
+					std::vector<FastObjects::TrackerFrameInput> ring(3);
+					std::vector<double> submitMs, collectMs, cpuAsyncMs, totAsyncMs, gpuAsyncMs;
+					const int asyncN = steady + 2;
+					for (int i = 0; i < asyncN + warmup / 4; ++i)
+					{
+						const bool rec = i >= warmup / 4;
+						const int phase = i % (2 * span);
+						const int fi = 1 + (phase < span ? phase : (2 * span - 1 - phase));
+						FastObjects::TrackerFrameInput& in = ring[static_cast<size_t>(i % 3)];
+						in = FastObjectSynth::BuildTrackerFrameInput(seq, fi, false);
+						const uint64_t idx = static_cast<uint64_t>(iter + i);
+						in.frameIndex = idx;
+						in.timestampSec = static_cast<double>(idx) / 60.0;
+						in.dtFromPrevSec = 1.0 / 60.0;
+						const auto a0 = std::chrono::steady_clock::now();
+						Assert::IsTrue(gpu.Submit(ctx.Get(), cfg, gins[static_cast<size_t>(fi - 1)], idx));
+						const auto a1 = std::chrono::steady_clock::now();
+						if (i < 2)
+							continue;
+						Assert::IsTrue(gpu.Collect(ctx.Get(), true, *rb), L"the ring returns frame i - 2");
+						const auto a2 = std::chrono::steady_clock::now();
+						const FastObjects::TrackerFrameInput& old = ring[static_cast<size_t>((i - 2) % 3)];
+						asyncTracker.PushFrameFromGpu(cfg, old, *rb, idx, nullptr);
+						FastObjects::FastObjectTrackSet ts;
+						if (i > 2)
+							asyncTracker.ResolveAt(cfg, old.frameIndex - 1u, nullptr, ts);
+						const auto a3 = std::chrono::steady_clock::now();
+						if (!rec)
+							continue;
+						submitMs.push_back(std::chrono::duration<double, std::milli>(a1 - a0).count());
+						collectMs.push_back(std::chrono::duration<double, std::milli>(a2 - a1).count());
+						cpuAsyncMs.push_back(std::chrono::duration<double, std::milli>(a3 - a2).count());
+						totAsyncMs.push_back(std::chrono::duration<double, std::milli>(a3 - a0).count());
+						gpuAsyncMs.push_back(rb->timing.valid ? rb->timing.gpuMs : -1.0);
+					}
+					const struct { const char* m; std::vector<double>* v; } arows[5] = {
+						{ "async_submit", &submitMs }, { "async_collect_wait", &collectMs }, { "async_cpu_extract_stageB_resolve", &cpuAsyncMs },
+						{ "async_total_render_thread", &totAsyncMs }, { "async_gpu_timestamp", &gpuAsyncMs } };
+					for (const auto& row : arows)
+						csv << sc.name << ",steady_async," << row.m << ',' << FoPercentile(*row.v, 0.5) << ',' << FoPercentile(*row.v, 0.95) << ',' << row.v->size() << '\n';
+				}
 			}
 			csv.close();
 			Logger::WriteMessage(("FastObjectsWholePathCost: written to " + outPath + "\n").c_str());
