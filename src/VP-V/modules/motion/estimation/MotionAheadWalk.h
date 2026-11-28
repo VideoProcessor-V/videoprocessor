@@ -44,6 +44,7 @@
 
 namespace MotionAhead
 {
+	enum class P1GateAction : unsigned char { SubmitClean, Defer, SubmitBypass }; P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses, uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses);
 	namespace detail
 	{
 		template <class...> struct P1DeferVoid { using type = void; };
