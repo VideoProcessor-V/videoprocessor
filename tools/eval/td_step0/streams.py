@@ -6,6 +6,9 @@ TUNING = content that Passes 3-5 were tuned on (sol150, noct120, Meridian 20988-
 HELDOUT = content never used for tuning by anyone (estimator choices must be confirmed here).
 prio 1 = first results table; prio 2 = second wave.
 """
+import json
+import os
+
 OR2 = r"D:\testclips\td-oracle2"
 R3 = r"D:\testclips\round3"
 S0 = r"D:\testclips\td-step0"
@@ -78,3 +81,36 @@ STREAMS = {
 }
 
 STREAMS.update(STREAMS_4K)
+# The fixed-bitrate 4K encodes above (make_data_4k.py, stopped 11-28 16:45, inventory DUP-1) are kept as the
+# UNIFORM-BITRATE CONTROL (like make_streaming_encodes.py --uniform); only finished ones (.ok) are ever prepped.
+for _v in STREAMS_4K.values():
+    _v["tier"] = _v["tier"] + "_cbr_control"
+
+# 4K set from the streaming-realistic generator (tools/eval/make_streaming_encodes.py, per-shot VBR ladders):
+# the suite JSON IS the registry (a case is listed only once its encode is complete).
+SUITE_4K = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "suites", "td_step0_4k.json")
+_SUITE_SET = {"s0_" + k: v[0] for k, v in _M4.items()}
+_SUITE_CONTENT = {"s0_" + k: (v[1], v[2]) for k, v in _M4.items()}
+
+
+def suite_streams(path=SUITE_4K):
+    """{sid: stream dict} for the cases of the generator suite (sid = 'g4k_' + case id)."""
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf8") as f:
+        suite = json.load(f)
+    out = {}
+    for c in suite.get("cases", []):
+        st = c["streaming"]
+        clip = c["clip"]
+        content, dr = _SUITE_CONTENT.get(clip, (c.get("content_type", ""), ""))
+        out["g4k_" + c["id"]] = dict(
+            set=_SUITE_SET.get(clip, "heldout"), prio=1, tier="atv" if st["ladder"] == "uhd_atv" else "starved",
+            codec="%s %s %s per-shot VBR target %d kb/s (measured %.0f), %s" % (
+                st["preset"], st["ladder"], st["rung"], st["target_kbps"], st["measured_kbps"], dr),
+            content=content, master=c["master"]["path"], encoded=c["coded"]["path"], csv="", ready=True,
+            shots=st["shots"], target_kbps=st["target_kbps"])
+    return out
+
+
+STREAMS.update(suite_streams())

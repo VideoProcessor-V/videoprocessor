@@ -36,6 +36,8 @@ import av
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from streams import STREAMS  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "td-cli"))
+import td_flow  # noqa: E402  (tools/td-cli/td_flow.py: the repo's DIS optical-flow stand-in)
 
 cv2.setNumThreads(1)
 try:
@@ -155,18 +157,14 @@ def gauss(x, s):
     return cv2.GaussianBlur(x, (k, k), s, borderType=cv2.BORDER_REFLECT)
 
 
-_DIS = None
-
-
 def flow_back(Ycur, Yprev):
-    global _DIS
-    if _DIS is None:
-        _DIS = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    """Backward master flow for the 'moving' class: the repo's DIS stand-in (tools/td-cli/td_flow.py dense_flow,
+    MEDIUM preset) on half-resolution 8-bit luma, returned at full resolution (inventory DUP-3: no private copy)."""
     H, W = Ycur.shape
     to8 = lambda Y: np.clip(Y * 0.25, 0, 255).astype(np.uint8)
     a = cv2.resize(to8(Ycur), (W // 2, H // 2), interpolation=cv2.INTER_AREA)
     b = cv2.resize(to8(Yprev), (W // 2, H // 2), interpolation=cv2.INTER_AREA)
-    f = _DIS.calc(a, b, None)
+    f = td_flow.dense_flow(a, b).astype(np.float32)  # DIS returns float32; the float64 copy converts back exactly
     return cv2.resize(f, (W, H), interpolation=cv2.INTER_LINEAR) * 2.0
 
 
@@ -330,9 +328,17 @@ def prep_stream(sid, nwin, outroot):
         if q:
             qmed_t[t] = float(np.median(q))
     p10 = float(np.percentile([fi["psnr"] for fi in win], 10))
-    for fi in fr_info:
+    # streaming-generator streams: a frame in a shot the allocator gave <= 0.85 x the rung target is starved too
+    shot_kbps = [None] * nfr
+    for sh in st.get("shots", []):
+        for k in range(sh["start"], min(nfr, sh["start"] + sh["frames"])):
+            shot_kbps[k] = sh["kbps"]
+    for k, fi in enumerate(fr_info):
         qm = qmed_t.get(fi["type"])
-        fi["starved"] = bool((qm is not None and fi["qp"] is not None and fi["qp"] >= qm + 3) or fi["psnr"] <= p10)
+        starved_shot = shot_kbps[k] is not None and shot_kbps[k] <= 0.85 * st.get("target_kbps", 0)
+        fi["shot_kbps"] = shot_kbps[k]
+        fi["starved"] = bool((qm is not None and fi["qp"] is not None and fi["qp"] >= qm + 3) or fi["psnr"] <= p10
+                             or starved_shot)
     # pass B: classes from the master for window frames (cached per master + window)
     ck = os.path.join(CLASS_CACHE, "%s_%s__s%d_n%d_c%d_v%d" % (
         os.path.splitext(os.path.basename(st["master"]))[0], hashlib.sha1(st["master"].lower().encode()).hexdigest()[:8],
