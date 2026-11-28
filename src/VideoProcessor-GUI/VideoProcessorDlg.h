@@ -735,13 +735,12 @@ protected:
 	void ShowFallbackNotice(const std::string& id, const std::string& heading);
 	std::string m_intentLogKeys[4];             // the last logged state per function
 	void UpdateIntentInterpreter();
-	// Owner 2026-10-17: active_picture_lookahead_frames follows the queue unless set.
 	bool m_activePictureLookaheadLoggedConfigured = false;
 	size_t StartupActivePictureLookaheadFrames();
-	// Bug hunt 3 F2: the look-ahead is automatic (follows the queue), told to the renderer
-	// so the locked-film queue scaling takes no floor from it.
 	bool m_activePictureLookaheadAutomatic = true;
 	void ApplyStartupActivePictureLookahead();
+	void ApplyUnifiedQueueTargetAndLookahead(const UnifiedProfileRuntime::Snapshot& snapshot,
+		size_t queueCapacity, double sourceRateHz, bool capacityChanged, bool& policyChanged);
 	std::unique_ptr<ConfigFile> m_stagedConfiguration;
 	ConfigurationApplyPolicy::Action m_stagedConfigurationAction =
 		ConfigurationApplyPolicy::Action::SaveOnly;

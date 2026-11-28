@@ -40,5 +40,7 @@
     <ClCompile Include="..\VP-V\gui\VpvDialogConfig.cpp" />
     <ClCompile Include="..\VP-V\gui\VpvDisplaySession.cpp" />
     <ClCompile Include="..\VP-V\gui\VpvKeyOverrides.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvQueuePolicyBridge.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvShortcutHook.cpp" />
   </ItemGroup>
 </Project>
