@@ -201,6 +201,10 @@ namespace FastObjects
 			double fittedVelVarPx2PerSec2 = 0.0;
 			double fittedAccVarPx2PerSec4 = 0.0;
 			double fittedSpanSec = 0.0;
+			// M7-AUD-M1: Orthogonal Gram-Schmidt basis offsets on [-T, 0] for exact Gauss-Markov extrapolation variance.
+			double fittedTauMeanSec = 0.0;
+			double fittedQMeanSec2 = 0.0;
+			double fittedBetaQSec = 0.0;
 			bool occludedByP8 = false;
 			uint32_t occludedCoastFrames = 0;
 			uint64_t relockFrameIndex = 0;

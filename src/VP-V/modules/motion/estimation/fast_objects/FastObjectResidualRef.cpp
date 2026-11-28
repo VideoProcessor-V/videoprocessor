@@ -321,10 +321,18 @@ namespace FastObjects
 			guardBfsQueue.reserve(64);
 			guardCompIndices.reserve(64);
 		}
-		panCoarseA.reserve(160u * 96u);
-		panCoarseB.reserve(160u * 96u);
-		panMidA.reserve(320u * 192u);
-		panMidB.reserve(320u * 192u);
+		// M7-AUD-L3: Size pan scratch pyramids dynamically for up to full-res 4K (sourceScale = 1.0, midStride = 4/8).
+		const size_t panMidCap = std::max<size_t>(
+			320u * 192u,
+			static_cast<size_t>((width / 4) + 2) * static_cast<size_t>((height / 4) + 2));
+		const size_t panCoarseCap = std::max<size_t>(
+			160u * 96u,
+			static_cast<size_t>((width / 8) + 2) * static_cast<size_t>((height / 8) + 2));
+		panCoarseA.reserve(panCoarseCap);
+		panCoarseB.reserve(panCoarseCap);
+		panMidA.reserve(panMidCap);
+		panMidB.reserve(panMidCap);
+		panFineSamples.reserve(2048u);
 	}
 
 	namespace
@@ -463,67 +471,62 @@ namespace FastObjects
 			if (cw <= 2 * cBorderX + 4 || ch <= 2 * cBorderY + 4)
 				return false;
 
-			auto evalPlaneMad = [&](const float* pa, const float* pb, int pw, int ph, int bx, int by, int step, int dx, int dy) -> double
+			auto evalPlaneMad = [&](const float* pa, const float* pb, int pw, int ph, int bx, int by, int stepY, int dx, int dy) -> double
 			{
-				double sum = 0.0;
+				const int x0 = std::max(bx, -dx);
+				const int x1 = std::min(pw - bx, pw - dx);
+				if (x1 <= x0)
+					return 1e9;
+				const int y0 = std::max(by, -dy);
+				const int y1 = std::min(ph - by, ph - dy);
+				if (y1 <= y0)
+					return 1e9;
+				float sum = 0.0f;
 				int cnt = 0;
-				for (int y = by; y < ph - by; y += step)
+				for (int y = y0; y < y1; y += stepY)
 				{
-					const int ty = y + dy;
-					if (ty < 0 || ty >= ph) continue;
 					const float* ra = pa + static_cast<size_t>(y) * static_cast<size_t>(pw);
-					const float* rb = pb + static_cast<size_t>(ty) * static_cast<size_t>(pw);
-					for (int x = bx; x < pw - bx; x += step)
-					{
-						const int tx = x + dx;
-						if (tx < 0 || tx >= pw) continue;
-						sum += std::fabs(static_cast<double>(rb[tx]) - static_cast<double>(ra[x]));
-						++cnt;
-					}
+					const float* rb = pb + static_cast<size_t>(y + dy) * static_cast<size_t>(pw) + dx;
+					float rowSum = 0.0f;
+					for (int x = x0; x < x1; ++x)
+						rowSum += std::fabs(rb[x] - ra[x]);
+					sum += rowSum;
+					cnt += (x1 - x0);
 				}
-				return (cnt >= 32) ? (sum / static_cast<double>(cnt)) : 1e9;
+				return (cnt >= 32) ? (static_cast<double>(sum) / static_cast<double>(cnt)) : 1e9;
 			};
 
-			// Step 1: Coarse search (step-2 sweep keeping top 3 candidates, then +/-1 polish).
-			struct ShiftCand { int dx = 0; int dy = 0; double mad = 1e9; };
-			ShiftCand top[3];
-			const int cStep = (cw >= 80) ? 2 : 1;
-			for (int dy = -maxShiftY; dy <= maxShiftY; dy += 2)
+			// Step 1 (M7-AUD-M4): Exhaustive unit-step (dx += 1, dy += 1) coarse sweep so fine-grained
+			// textures lacking wide low-frequency stripes never skip their autocorrelation basin.
+			int bestCx = 0;
+			int bestCy = 0;
+			double bestCMad = 1e9;
+			const int cStepY = (ch >= 48) ? 2 : 1;
+			for (int dy = -maxShiftY; dy <= maxShiftY; ++dy)
 			{
-				for (int dx = -maxShiftX; dx <= maxShiftX; dx += 2)
+				for (int dx = -maxShiftX; dx <= maxShiftX; ++dx)
 				{
-					const double m = evalPlaneMad(ws.panCoarseA.data(), ws.panCoarseB.data(), cw, ch, cBorderX, cBorderY, cStep, dx, dy);
-					if (m < top[2].mad)
+					const double m = evalPlaneMad(ws.panCoarseA.data(), ws.panCoarseB.data(), cw, ch, cBorderX, cBorderY, cStepY, dx, dy);
+					if (m < bestCMad)
 					{
-						top[2] = { dx, dy, m };
-						if (top[2].mad < top[1].mad) std::swap(top[2], top[1]);
-						if (top[1].mad < top[0].mad) std::swap(top[1], top[0]);
+						bestCMad = m;
+						bestCx = dx;
+						bestCy = dy;
 					}
 				}
 			}
-			// Always include (0, 0) as a candidate.
+			// Full-density +/-1 polish around coarse winner when cStepY > 1.
+			if (cStepY > 1 && bestCMad < 1e8)
 			{
-				const double m0 = evalPlaneMad(ws.panCoarseA.data(), ws.panCoarseB.data(), cw, ch, cBorderX, cBorderY, cStep, 0, 0);
-				if (m0 < top[2].mad)
-				{
-					top[2] = { 0, 0, m0 };
-					if (top[2].mad < top[1].mad) std::swap(top[2], top[1]);
-					if (top[1].mad < top[0].mad) std::swap(top[1], top[0]);
-				}
-			}
-
-			int bestCx = top[0].dx;
-			int bestCy = top[0].dy;
-			double bestCMad = 1e9;
-			for (int t = 0; t < 3; ++t)
-			{
-				if (top[t].mad >= 1e8) continue;
+				const int cx0 = bestCx;
+				const int cy0 = bestCy;
+				bestCMad = 1e9;
 				for (int oy = -1; oy <= 1; ++oy)
 				{
 					for (int ox = -1; ox <= 1; ++ox)
 					{
-						const int dx = std::max(-maxShiftX, std::min(maxShiftX, top[t].dx + ox));
-						const int dy = std::max(-maxShiftY, std::min(maxShiftY, top[t].dy + oy));
+						const int dx = std::max(-maxShiftX, std::min(maxShiftX, cx0 + ox));
+						const int dy = std::max(-maxShiftY, std::min(maxShiftY, cy0 + oy));
 						const double m = evalPlaneMad(ws.panCoarseA.data(), ws.panCoarseB.data(), cw, ch, cBorderX, cBorderY, 1, dx, dy);
 						if (m < bestCMad)
 						{
@@ -534,6 +537,8 @@ namespace FastObjects
 					}
 				}
 			}
+			if (bestCMad >= 1e8)
+				return false;
 
 			// Step 2: Refine at mid level (+/-2 around 2 * bestC).
 			const int mBorderX = (maxShiftX + 1) * 2;
@@ -541,14 +546,14 @@ namespace FastObjects
 			int bestMx = bestCx * 2;
 			int bestMy = bestCy * 2;
 			double bestMMad = 1e9;
-			const int mStep = (mw >= 160) ? 2 : 1;
+			const int mStepY = (mh >= 96) ? 2 : 1;
 			for (int oy = -2; oy <= 2; ++oy)
 			{
 				for (int ox = -2; ox <= 2; ++ox)
 				{
 					const int dx = bestCx * 2 + ox;
 					const int dy = bestCy * 2 + oy;
-					const double m = evalPlaneMad(ws.panMidA.data(), ws.panMidB.data(), mw, mh, mBorderX, mBorderY, mStep, dx, dy);
+					const double m = evalPlaneMad(ws.panMidA.data(), ws.panMidB.data(), mw, mh, mBorderX, mBorderY, mStepY, dx, dy);
 					if (m < bestMMad)
 					{
 						bestMMad = m;
@@ -558,38 +563,161 @@ namespace FastObjects
 				}
 			}
 
-			// Step 3: Refine on full input plane (Level 0) with P8 overlay/water exclusion and strided ~1,200-sample grid.
+			// Step 3 (M8): Pre-gather unmasked stratified samples ONCE into L1-resident ws.panFineSamples
+			// while computing madSpatial & madGrad in the same pass (~50x faster than repeated full-plane sweeps).
 			const double invGuardBlock = (in.guardBlockSrcPx > 0.0) ? (1.0 / in.guardBlockSrcPx) : 0.0;
 			const int fBorderX = (maxShiftX + 1) * coarseStride + 2;
 			const int fBorderY = (maxShiftY + 1) * coarseStride + 2;
-			const int fStepX = std::max(2, (activeW - 2 * fBorderX) / 44);
-			const int fStepY = std::max(2, (activeH - 2 * fBorderY) / 28);
 			if (activeW <= 2 * fBorderX + 4 || activeH <= 2 * fBorderY + 4)
 				return false;
+			const int fStepX = std::max(2, (activeW - 2 * fBorderX) / 40);
+			const int fStepY = std::max(2, (activeH - 2 * fBorderY) / 26);
 
-			auto evalFineMad = [&](double dxF, double dyF) -> double
+			ws.panFineSamples.clear();
+			double sumA = 0.0;
+			double sumGrad = 0.0;
+			int minSx = w, maxSx = 0, minSy = h, maxSy = 0;
+			for (int y = yMin + fBorderY; y < yMax - fBorderY; y += fStepY)
 			{
-				double sum = 0.0;
-				int cnt = 0;
-				for (int y = yMin + fBorderY; y < yMax - fBorderY; y += fStepY)
+				const double sy = (static_cast<double>(y) + 0.5) * scale;
+				const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+				const size_t rowU = static_cast<size_t>(std::max(0, y - 1)) * static_cast<size_t>(w);
+				const size_t rowD = static_cast<size_t>(std::min(h - 1, y + 1)) * static_cast<size_t>(w);
+				for (int x = xMin + fBorderX; x < xMax - fBorderX; x += fStepX)
 				{
-					const double ty = static_cast<double>(y) + dyF;
-					if (ty < static_cast<double>(yMin) || ty > static_cast<double>(yMax - 1)) continue;
-					const double sy = (static_cast<double>(y) + 0.5) * scale;
-					for (int x = xMin + fBorderX; x < xMax - fBorderX; x += fStepX)
+					const double sx = (static_cast<double>(x) + 0.5) * scale;
+					if (IsPanBlockExcluded(in, sx, sy, invGuardBlock))
+						continue;
+					const float va = normFrom(fromPlane[row + static_cast<size_t>(x)]);
+					ws.panFineSamples.push_back(ResidualWorkspace::FinePanSample{ x, y, va });
+					sumA += static_cast<double>(va);
+					const float gx = 0.5f * std::fabs(normFrom(fromPlane[row + static_cast<size_t>(std::min(w - 1, x + 1))]) -
+						normFrom(fromPlane[row + static_cast<size_t>(std::max(0, x - 1))]));
+					const float gy = 0.5f * std::fabs(normFrom(fromPlane[rowD + static_cast<size_t>(x)]) -
+						normFrom(fromPlane[rowU + static_cast<size_t>(x)]));
+					sumGrad += std::hypot(static_cast<double>(gx), static_cast<double>(gy));
+					if (x < minSx) minSx = x;
+					if (x > maxSx) maxSx = x;
+					if (y < minSy) minSy = y;
+					if (y > maxSy) maxSy = y;
+				}
+			}
+			const int sampleCnt = static_cast<int>(ws.panFineSamples.size());
+			if (sampleCnt < 64)
+				return false;
+
+			const double meanA = sumA / static_cast<double>(sampleCnt);
+			const double madGrad = sumGrad / static_cast<double>(sampleCnt);
+			double sumDev = 0.0;
+			for (int i = 0; i < sampleCnt; ++i)
+				sumDev += std::fabs(static_cast<double>(ws.panFineSamples[static_cast<size_t>(i)].valA) - meanA);
+			const double madSpatial = sumDev / static_cast<double>(sampleCnt);
+
+			// Gate 1 (early-out before fine search): non-flat scene texture floor madSpatial > 4 * sigma_q.
+			if (!(madSpatial > 4.0 * quantSigma))
+				return false;
+
+			const bool applyFadeTo = (fadeTo && std::fabs(fadeGainTo) > 1e-6);
+			const float fadeToInv = applyFadeTo ? static_cast<float>(1.0 / fadeGainTo) : 1.0f;
+			const float fadeToOff = applyFadeTo ? static_cast<float>(fadeOffTo) : 0.0f;
+			const ResidualWorkspace::FinePanSample* samples = ws.panFineSamples.data();
+
+			// Fast L1-cached integer shift evaluator (zero floor, zero bilinear, zero guard lookup).
+			auto evalFineMadInt = [&](int dxI, int dyI) -> double
+			{
+				const bool allInBounds = (minSx + dxI >= xMin && maxSx + dxI < xMax &&
+					minSy + dyI >= yMin && maxSy + dyI < yMax);
+				float sum = 0.0f;
+				int cnt = 0;
+				if (allInBounds)
+				{
+					const ptrdiff_t deltaOff = static_cast<ptrdiff_t>(dyI) * static_cast<ptrdiff_t>(w) + static_cast<ptrdiff_t>(dxI);
+					if (!applyFadeTo)
 					{
-						const double tx = static_cast<double>(x) + dxF;
-						if (tx < static_cast<double>(xMin) || tx > static_cast<double>(xMax - 1)) continue;
-						const double sx = (static_cast<double>(x) + 0.5) * scale;
-						if (IsPanBlockExcluded(in, sx, sy, invGuardBlock))
+						for (int i = 0; i < sampleCnt; ++i)
+						{
+							const ptrdiff_t idx = static_cast<ptrdiff_t>(samples[i].y) * static_cast<ptrdiff_t>(w) + static_cast<ptrdiff_t>(samples[i].x) + deltaOff;
+							sum += std::fabs(toPlane[idx] - samples[i].valA);
+						}
+					}
+					else
+					{
+						for (int i = 0; i < sampleCnt; ++i)
+						{
+							const ptrdiff_t idx = static_cast<ptrdiff_t>(samples[i].y) * static_cast<ptrdiff_t>(w) + static_cast<ptrdiff_t>(samples[i].x) + deltaOff;
+							const float vb = (toPlane[idx] - fadeToOff) * fadeToInv;
+							sum += std::fabs(vb - samples[i].valA);
+						}
+					}
+					cnt = sampleCnt;
+				}
+				else
+				{
+					for (int i = 0; i < sampleCnt; ++i)
+					{
+						const int tx = samples[i].x + dxI;
+						const int ty = samples[i].y + dyI;
+						if (tx < xMin || tx >= xMax || ty < yMin || ty >= yMax)
 							continue;
-						const float va = normFrom(fromPlane[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)]);
-						const float vb = static_cast<float>(ApplyFadeNorm(BilinearSafe(toPlane, w, h, tx, ty), fadeTo, fadeGainTo, fadeOffTo));
-						sum += std::fabs(static_cast<double>(vb) - static_cast<double>(va));
+						float vb = toPlane[static_cast<size_t>(ty) * static_cast<size_t>(w) + static_cast<size_t>(tx)];
+						if (applyFadeTo)
+							vb = (vb - fadeToOff) * fadeToInv;
+						sum += std::fabs(vb - samples[i].valA);
 						++cnt;
 					}
 				}
-				return (cnt >= 64) ? (sum / static_cast<double>(cnt)) : 1e9;
+				return (cnt >= 64) ? (static_cast<double>(sum) / static_cast<double>(cnt)) : 1e9;
+			};
+
+			// Fast L1-cached fractional translation evaluator: pure translation shares constant (ix, iy, w00..w11) across all samples!
+			auto evalFineMad = [&](double dxF, double dyF) -> double
+			{
+				const int ix = static_cast<int>(std::floor(dxF));
+				const int iy = static_cast<int>(std::floor(dyF));
+				const float fx = static_cast<float>(dxF - static_cast<double>(ix));
+				const float fy = static_cast<float>(dyF - static_cast<double>(iy));
+				if (fx <= 1e-6f && fy <= 1e-6f)
+					return evalFineMadInt(ix, iy);
+				const float w00 = (1.0f - fx) * (1.0f - fy);
+				const float w01 = fx * (1.0f - fy);
+				const float w10 = (1.0f - fx) * fy;
+				const float w11 = fx * fy;
+				const bool allInBounds = (minSx + ix >= xMin && maxSx + ix + 1 < xMax &&
+					minSy + iy >= yMin && maxSy + iy + 1 < yMax);
+				float sum = 0.0f;
+				int cnt = 0;
+				if (allInBounds)
+				{
+					const ptrdiff_t deltaOff = static_cast<ptrdiff_t>(iy) * static_cast<ptrdiff_t>(w) + static_cast<ptrdiff_t>(ix);
+					for (int i = 0; i < sampleCnt; ++i)
+					{
+						const ptrdiff_t base = static_cast<ptrdiff_t>(samples[i].y) * static_cast<ptrdiff_t>(w) + static_cast<ptrdiff_t>(samples[i].x) + deltaOff;
+						float vb = w00 * toPlane[base] + w01 * toPlane[base + 1] +
+							w10 * toPlane[base + w] + w11 * toPlane[base + w + 1];
+						if (applyFadeTo)
+							vb = (vb - fadeToOff) * fadeToInv;
+						sum += std::fabs(vb - samples[i].valA);
+					}
+					cnt = sampleCnt;
+				}
+				else
+				{
+					for (int i = 0; i < sampleCnt; ++i)
+					{
+						const int tx = samples[i].x + ix;
+						const int ty = samples[i].y + iy;
+						if (tx < xMin || tx + 1 >= xMax || ty < yMin || ty + 1 >= yMax)
+							continue;
+						const size_t base = static_cast<size_t>(ty) * static_cast<size_t>(w) + static_cast<size_t>(tx);
+						float vb = w00 * toPlane[base] + w01 * toPlane[base + 1] +
+							w10 * toPlane[base + static_cast<size_t>(w)] + w11 * toPlane[base + static_cast<size_t>(w) + 1];
+						if (applyFadeTo)
+							vb = (vb - fadeToOff) * fadeToInv;
+						sum += std::fabs(vb - samples[i].valA);
+						++cnt;
+					}
+				}
+				return (cnt >= 64) ? (static_cast<double>(sum) / static_cast<double>(cnt)) : 1e9;
 			};
 
 			int bestFx = bestMx * midStride;
@@ -600,14 +728,14 @@ namespace FastObjects
 			{
 				const int cx0 = bestFx;
 				const int cy0 = bestFy;
-				const int rad = (step == 1) ? 2 : 2;
+				const int rad = (step == 1 && midStride >= 4) ? 1 : 2;
 				for (int oy = -rad; oy <= rad; ++oy)
 				{
 					for (int ox = -rad; ox <= rad; ++ox)
 					{
 						const int dx = cx0 + ox * step;
 						const int dy = cy0 + oy * step;
-						const double m = evalFineMad(static_cast<double>(dx), static_cast<double>(dy));
+						const double m = evalFineMadInt(dx, dy);
 						if (m < bestFMad)
 						{
 							bestFMad = m;
@@ -623,13 +751,13 @@ namespace FastObjects
 
 			// Parabolic sub-pixel polish (+/-0.5 input sample).
 			double subX = 0.0, subY = 0.0;
-			const double mL = evalFineMad(static_cast<double>(bestFx - 1), static_cast<double>(bestFy));
-			const double mR = evalFineMad(static_cast<double>(bestFx + 1), static_cast<double>(bestFy));
+			const double mL = evalFineMadInt(bestFx - 1, bestFy);
+			const double mR = evalFineMadInt(bestFx + 1, bestFy);
 			const double denomX = 2.0 * (mL - 2.0 * bestFMad + mR);
 			if (mL < 1e8 && mR < 1e8 && denomX > 1e-7)
 				subX = std::max(-0.5, std::min(0.5, (mL - mR) / denomX));
-			const double mU = evalFineMad(static_cast<double>(bestFx), static_cast<double>(bestFy - 1));
-			const double mD = evalFineMad(static_cast<double>(bestFx), static_cast<double>(bestFy + 1));
+			const double mU = evalFineMadInt(bestFx, bestFy - 1);
+			const double mD = evalFineMadInt(bestFx, bestFy + 1);
 			const double denomY = 2.0 * (mU - 2.0 * bestFMad + mD);
 			if (mU < 1e8 && mD < 1e8 && denomY > 1e-7)
 				subY = std::max(-0.5, std::min(0.5, (mU - mD) / denomY));
@@ -637,61 +765,21 @@ namespace FastObjects
 			const double dxFinal = static_cast<double>(bestFx) + subX;
 			const double dyFinal = static_cast<double>(bestFy) + subY;
 			const double madComp = std::fmin(bestFMad, evalFineMad(dxFinal, dyFinal));
-			const double madZero = evalFineMad(0.0, 0.0);
+			const double madZero = evalFineMadInt(0, 0);
 
-			// Compute spatial contrast (madSpatial) and mean gradient magnitude (madGrad) on the exact same unmasked grid.
-			double sumA = 0.0, sumGrad = 0.0;
-			int cntA = 0;
-			for (int y = yMin + fBorderY; y < yMax - fBorderY; y += fStepY)
-			{
-				const double sy = (static_cast<double>(y) + 0.5) * scale;
-				const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
-				for (int x = xMin + fBorderX; x < xMax - fBorderX; x += fStepX)
-				{
-					const double sx = (static_cast<double>(x) + 0.5) * scale;
-					if (IsPanBlockExcluded(in, sx, sy, invGuardBlock))
-						continue;
-					const float va = normFrom(fromPlane[row + x]);
-					sumA += static_cast<double>(va);
-					const float gx = 0.5f * std::fabs(normFrom(fromPlane[row + std::min(w - 1, x + 1)]) - normFrom(fromPlane[row + std::max(0, x - 1)]));
-					const float gy = 0.5f * std::fabs(normFrom(fromPlane[static_cast<size_t>(std::min(h - 1, y + 1)) * static_cast<size_t>(w) + x]) -
-						normFrom(fromPlane[static_cast<size_t>(std::max(0, y - 1)) * static_cast<size_t>(w) + x]));
-					sumGrad += std::hypot(static_cast<double>(gx), static_cast<double>(gy));
-					++cntA;
-				}
-			}
-			if (cntA < 64)
-				return false;
-			const double meanA = sumA / static_cast<double>(cntA);
-			const double madGrad = sumGrad / static_cast<double>(cntA);
-			double sumDev = 0.0;
-			for (int y = yMin + fBorderY; y < yMax - fBorderY; y += fStepY)
-			{
-				const double sy = (static_cast<double>(y) + 0.5) * scale;
-				const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
-				for (int x = xMin + fBorderX; x < xMax - fBorderX; x += fStepX)
-				{
-					const double sx = (static_cast<double>(x) + 0.5) * scale;
-					if (IsPanBlockExcluded(in, sx, sy, invGuardBlock))
-						continue;
-					sumDev += std::fabs(static_cast<double>(normFrom(fromPlane[row + x])) - meanA);
-				}
-			}
-			const double madSpatial = sumDev / static_cast<double>(cntA);
-
-			// Strict 4-part derived physics/statistics gate (vetoes waterfalls, heavy film grain, flat frames & crowd chaos!):
-			//  1) Non-flat scene texture floor: madSpatial > 4 * sigma_q.
-			if (!(madSpatial > 4.0 * quantSigma))
-				return false;
+			// Strict 4-part derived physics/statistics gate (vetoes waterfalls, heavy film grain, flat frames & static overrides!):
+			//  1) Non-flat scene texture floor (checked above): madSpatial > 4 * sigma_q.
 			//  2) Global background cancellation sharpness: madComp / madSpatial <= 1/4 (R^2 >= 15/16 = 0.9375).
 			outMadRatio = madComp / madSpatial;
 			if (!(outMadRatio <= 0.25))
 				return false;
-			//  3) Genuine pan gain: non-static shift (>= 1 sample) must cut error by >= 2x vs zero shift.
+			//  3) Genuine non-static whip-pan gain (P0 M8): require genuine camera motion (>= 1 working px = 2 src px @ P1)
+			//     cutting MAD by >= 2x vs static zero shift; never override P7 on static tripod scenes (waterfalls / grain).
 			const double shiftMag = std::hypot(dxFinal, dyFinal);
-			if (shiftMag >= 1.0 && !(madComp <= 0.5 * madZero))
+			if (!(shiftMag >= 1.0) || !(madComp <= 0.5 * madZero))
 				return false;
-			//  4) Peak uniqueness (aperture / flat-grain veto): minimum MAD on 8-direction ring at radius R >= 2 must exceed madComp / 0.85.
+			//  4) Peak uniqueness (aperture / flat-grain veto): minimum MAD on 8-direction ring at radius R >= 2 must exceed
+			//     madComp / (1 - 3/20) = madComp / 0.85 (elementary 15% trough depth to reject periodic/aperture valleys).
 			const double ringR = static_cast<double>(std::max(2, coarseStride / 2));
 			static const double kDirX[8] = { 1.0, -1.0, 0.0, 0.0, 0.70710678, -0.70710678, 0.70710678, -0.70710678 };
 			static const double kDirY[8] = { 0.0, 0.0, 1.0, -1.0, 0.70710678, 0.70710678, -0.70710678, -0.70710678 };
@@ -706,6 +794,8 @@ namespace FastObjects
 				return false;
 
 			// Derived Lucas-Kanade registration uncertainty sigma_H = (madComp / madGrad) * scale, floored at 0.5 working px.
+			// Cap at 5/2 = 2.5 working px (strictly below Stage A's kCellSizeHalfPx = 4 cell pitch so registration jitter
+			// never bleeds across adjacent 4x4 matched-filter cells; M7-AUD-L3).
 			const double lkSigmaSamples = madComp / std::fmax(madGrad, 1e-4);
 			if (lkSigmaSamples > 2.5)
 				return false;
@@ -724,7 +814,7 @@ namespace FastObjects
 		FastPanCameraFallbackResult& out)
 	{
 		out = FastPanCameraFallbackResult{};
-		if (!cfg.enableFastPanCameraFallback || in.sceneDiscontinuity)
+		if (!cfg.enableFastPanCameraFallback || in.sceneDiscontinuity || in.dynamicTextureVeto)
 			return false;
 		if (!in.lumaPrev || !in.lumaCur || !in.lumaNext || in.width < 32 || in.height < 24 || !(in.sourceScale > 0.0f))
 			return false;
@@ -765,7 +855,8 @@ namespace FastObjects
 			}
 		}
 
-		if (!in.camNextUsable)
+		// Short-circuit pair 2 when pair 1 already failed (saves 50% CPU on rejected dynamic/static scenes).
+		if (allUsable && !in.camNextUsable)
 		{
 			// Bidirectional: cur -> next; Causal two-back: lumaNext (Y_{t-2}) -> lumaPrev (Y_{t-1}).
 			const float* fromP = in.causalTwoBack ? in.lumaNext : in.lumaCur;

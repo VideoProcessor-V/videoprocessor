@@ -118,6 +118,7 @@ namespace FastObjects
 		uint32_t quietFrames_ = 0;
 		uint32_t dormantTick_ = 0;
 		uint32_t totalClutterOverflows_ = 0;
+		bool prevFrameWasOverflow_ = false; // M7-AUD-M3: cap cameraBridgeOnly strictly to 1 consecutive overflow frame
 
 		// Per-frame Stage A diagnostics ring (eliminates look-ahead diag skew across [t, t + W_a]).
 		StageADiagRecord stageARing_[kWindowRingCapacity];

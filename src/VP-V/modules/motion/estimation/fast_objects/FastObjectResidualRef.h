@@ -50,6 +50,9 @@ namespace FastObjects
 		// P4 active picture rectangle in source px (empty -> full frame [0, width*sourceScale) x [0, height*sourceScale)).
 		CameraModel::Rect picture;
 		bool sceneDiscontinuity = false; // P4 cut || flash
+		// Upstream P7 dynamic-texture veto (CameraModel::kVerdictDynamicTexture: waterfalls, heavy film grain, chaotic foliage).
+		// When true, M7-1/M8 2-DOF pan fallback abstains rather than overriding P7's intentional dynamic-texture rejection.
+		bool dynamicTextureVeto = false;
 		bool causalTwoBack = false;      // True when laneLead == 0 (triplet t-2, t-1, t)
 
 		// Optional P4 fade normalization: (sample - offset) / gain before differencing.
@@ -179,11 +182,18 @@ namespace FastObjects
 		bool cachedGuardHasExcluded = false;
 		bool cachedGuardHasWater = false;
 
-		// Pre-allocated coarse-pyramid scratch buffers for M7-1 2-DOF fast-pan camera fallback (zero steady-state allocs).
+		// Pre-allocated coarse-pyramid scratch buffers & L1-cached fine samples for M7-1/M8 2-DOF fast-pan fallback (zero steady-state allocs).
+		struct FinePanSample
+		{
+			int x = 0;
+			int y = 0;
+			float valA = 0.0f;
+		};
 		std::vector<float> panCoarseA;
 		std::vector<float> panCoarseB;
 		std::vector<float> panMidA;
 		std::vector<float> panMidB;
+		std::vector<FinePanSample> panFineSamples;
 
 		void Reserve(int width, int height, int guardGridW = 0, int guardGridH = 0);
 	};

@@ -31,6 +31,7 @@ namespace FastObjects
 		trajectory_.ResetScene();
 		quietFrames_ = 0;
 		dormantTick_ = 0;
+		prevFrameWasOverflow_ = false;
 		stageARingCount_ = 0;
 		for (int i = 0; i < kWindowRingCapacity; ++i)
 			stageARing_[i] = StageADiagRecord{};
@@ -174,6 +175,7 @@ namespace FastObjects
 				emptyObs.blobCount = 0;
 				emptyObs.causalMode = in.residual.causalTwoBack;
 				emptyObs.valid = true;
+				prevFrameWasOverflow_ = false;
 				trajectory_.PushFrame(cfg, emptyObs);
 				return true;
 			}
@@ -221,9 +223,12 @@ namespace FastObjects
 			rec.valid = true;
 			RecordStageADiag(rec);
 
-			// M7-2: Push camera-only bridge entry into Stage B ring so confirmed tracks keep homography
-			// composition intact across a single-frame clutter overflow spike and re-lock on t+1.
-			if (effResidual.camPrevUsable)
+			// M7-2 / M7-AUD-M3: Push camera-only bridge entry into Stage B ring strictly for a SINGLE
+			// consecutive clutterOverflow frame (!prevFrameWasOverflow_) so confirmed tracks bridge 1-frame
+			// clutter spikes without chaining unboundedly across sustained storms.
+			const bool allowSingleFrameBridge = effResidual.camPrevUsable && !prevFrameWasOverflow_;
+			prevFrameWasOverflow_ = true;
+			if (allowSingleFrameBridge)
 			{
 				FrameObservation bridgeObs;
 				bridgeObs.frameIndex = in.frameIndex;
@@ -251,6 +256,7 @@ namespace FastObjects
 		}
 		if (!stageAOk)
 		{
+			prevFrameWasOverflow_ = false;
 			StageADiagRecord rec;
 			rec.frameIndex = in.frameIndex;
 			rec.activeCells = stageA.activeCells;
@@ -262,6 +268,7 @@ namespace FastObjects
 			RecordStageADiag(rec);
 			return false;
 		}
+		prevFrameWasOverflow_ = false;
 
 		// Wake immediately from Dormant on the first active cell trigger!
 		if (stageA.activeCells > 0 || trajectory_.HasActiveOrCoastingTracks())
@@ -528,7 +535,9 @@ namespace FastObjects
 			{
 				outTrackSet.diag.activeCells = frameDiag->activeCells;
 				outTrackSet.diag.blobCount = frameDiag->blobCount;
+				outTrackSet.diag.droppedBlobs = frameDiag->droppedBlobs;
 				outTrackSet.diag.clutterOverflow = frameDiag->clutterOverflow;
+				outTrackSet.diag.usedCameraFallback = frameDiag->usedCameraFallback;
 				outTrackSet.diag.noiseSigmaEst = frameDiag->noiseSigmaEst;
 			}
 			outTrackSet.diag.clutterOverflowCount = totalClutterOverflows_;

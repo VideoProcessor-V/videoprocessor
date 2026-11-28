@@ -1621,6 +1621,8 @@ namespace FastObjects
 						continue;
 					++trk.coastFrames;
 					trk.coastElapsedSec += obs.dtFromPrevSec;
+					if (trk.occludedByP8)
+						++trk.occludedCoastFrames;
 				}
 				PruneExpiredTracks(cfg);
 			}
@@ -1751,6 +1753,9 @@ namespace FastObjects
 					? (meanVar / sumQPerp2)
 					: 0.0;
 				trk.fittedSpanSec = std::fmax(0.0, win[winCount - 1].tauSec - win[0].tauSec);
+				trk.fittedTauMeanSec = tauMean;
+				trk.fittedQMeanSec2 = qMean;
+				trk.fittedBetaQSec = betaQ;
 			}
 		}
 	}
@@ -1861,9 +1866,9 @@ namespace FastObjects
 			double rPred = trk.emaRadiusPx;
 
 			bool usedWlsCoastPred = false;
-			// M7-2: For confirmed coasting tracks, predict using the full-window WLS fitted kinematic state
-			// (far lower velocity variance and immune to 1-frame pre-occlusion jersey clipping vs 2-point diff).
-			if (trk.confirmed && trk.coastFrames > 0 && trk.hasFittedState)
+			// M7-2 / M7-AUD-L2: For confirmed coasting tracks (or 0-frame P8 jersey-edge grazes), predict using
+			// the clean open-air full-window WLS fitted kinematic state with exact orthogonal Gauss-Markov variance (M7-AUD-M1).
+			if (trk.confirmed && trk.hasFittedState && (trk.coastFrames > 0 || lastPt.blob.nearLargeObject))
 			{
 				const double dtFit = curObs.timestampSec - trk.fittedTimestampSec;
 				CameraModel::Params hFitToCur;
@@ -1895,9 +1900,13 @@ namespace FastObjects
 					const double procStd = hasAcc
 						? (0.5 * maneuverSigmaA * dt2)
 						: (0.5 * maneuverSigmaA * (dt2 + tSpan * dtFit + (tSpan * tSpan) / 6.0));
+					// M7-AUD-M1: Exact orthogonal Gram-Schmidt extrapolation variance evaluated at dtFit:
+					// u1 = dtFit - tauMean, u2 = 0.5*dtFit^2 - qMean - betaQ*u1 (exact Gauss-Markov for endpoint tau=0!).
+					const double u1 = dtFit - trk.fittedTauMeanSec;
+					const double u2 = 0.5 * dt2 - trk.fittedQMeanSec2 - trk.fittedBetaQSec * u1;
 					sVar = trk.fittedPosVarPx2 + camVarFit
-						+ trk.fittedVelVarPx2PerSec2 * dt2
-						+ 0.25 * trk.fittedAccVarPx2PerSec4 * dt2 * dt2
+						+ trk.fittedVelVarPx2PerSec2 * (u1 * u1)
+						+ (hasAcc ? (trk.fittedAccVarPx2PerSec4 * (u2 * u2)) : 0.0)
 						+ procStd * procStd;
 					isSeedSinglePoint = false;
 					usedWlsCoastPred = true;
@@ -2512,11 +2521,15 @@ namespace FastObjects
 				continue;
 
 			// Map track's window points within [target - W_b, target + W_a] into frame t's stabilized plane.
-			// M7-2: If a confirmed track just re-acquired after a P8 occlusion coast, allow extending the
-			// look-back span up to kWindowBackMax + kMaxOcclusionCoastFrames (capped by ring availability)
-			// so 1-frame Valid re-acquisition has >= 3 stabilized samples immediately.
+			// M7-2 / M7-AUD-M2: If a confirmed track just re-acquired after a P8 occlusion coast, keep the
+			// extended look-back span (kWindowBackMax + kMaxOcclusionCoastFrames, capped by ring availability)
+			// active across [relockFrameIndex, relockFrameIndex + 2] so causal Ballistic/LinearGlide tracks
+			// never blink out on relock + 1 while keeping kOcclusionRelock strictly on relockFrameIndex.
 			const bool isRelockAtTarget = (trk.confirmed && trk.hasRelockFrame && trk.relockFrameIndex == targetFrameIndex);
-			const uint64_t backSpan = isRelockAtTarget
+			const bool extendRelockWindow = (trk.confirmed && trk.hasRelockFrame &&
+				targetFrameIndex >= trk.relockFrameIndex &&
+				targetFrameIndex <= trk.relockFrameIndex + 2u);
+			const uint64_t backSpan = extendRelockWindow
 				? static_cast<uint64_t>(kWindowBackMax + static_cast<int>(kMaxOcclusionCoastFrames))
 				: static_cast<uint64_t>(kWindowBackMax);
 
