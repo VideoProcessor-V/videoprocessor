@@ -97,3 +97,23 @@ Capture procedure per switch (about 10 min per switch once the chain is set up; 
    --out <report>` for each folder; keep the switch only if Delta E ITP against LLDV drops on all three titles and no
    scene gets worse by more than 1 (the owner also views both renders blind, labelled A / B).
 6. Record the verdict in the owner question window; turning a switch on by default is a separate owner decision.
+
+Additions from the independent opus review (2026-11-28) - each one is part of the procedure, not optional:
+
+- **Smooth motion and deinterlace off** for every capture and every render. Bill's temporal renderer keeps its own
+  history of the picture metadata, so while it runs dv_l1_authority, dv_l1_cie_y, dv_l3_scene_min, dv_l9_primaries
+  and dv_scene_refresh_reset are held (no effect). Before scoring, check that the ingress line (Ctrl+I) shows
+  "DV metadata (under test): <switch>" and no "held off".
+- **Noise floor.** Render the tunnel recording twice with the switch off (or capture twice) and measure the off-vs-off
+  Delta E ITP. Keep a switch only if its gain against LLDV is larger than that noise, not merely "lower".
+- **Matched targets.** The LLDV target (EDID peak, minimum and primaries) must equal VP's mapping target; record both
+  in the report. A different target makes the curve difference swamp the metadata effect.
+- **Frame alignment.** The two recordings come from separate playbacks: match frames by a cut or the compare script's
+  content alignment, and say which. Exclude subtitles, menus and letterbox bars from the score.
+- **Random blind order.** Per title, a random A/B order that the owner does not see; "off" is always one of the two.
+- **Profile parity.** Render with the owner's live profile and tier (the VideoProcessor.cfg in use), not the harness
+  defaults.
+- **Dependent switches.** dv_l1_authority needs peak_detection on to mean anything; dv_l3_scene_min, dv_ms_weight and
+  dv_trims_tone_chroma need dv_tone_mapping dolby_style; judge dv_l1_cie_y after dv_l1_authority's verdict.
+- **Title choice.** For dv_l9_primaries at least one title with saturated P3 colours.
+- **Time.** About 20-30 min per switch for three titles (two GPU renders and a compare per title), not 10.
