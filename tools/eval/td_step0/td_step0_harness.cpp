@@ -25,6 +25,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
+#include <VP-V/modules/repair/temporal_detail/v2/tests/TdV2EvalCommon.h>
 #include <VP-V/modules/repair/temporal_detail/v2/tests/TdV2EvalInputs.h>
 #if defined(TD_HAS_OPT) && !defined(TD_HAS_FABLE)
 #define TD_HAS_FABLE 1
@@ -148,129 +149,12 @@ namespace
 	}
 
 	// ------------------------------------------------------------------ harness motion (identical to TdV2RealClipEvalTests)
-	double SampleBilinearClamped(const TdV2Plane& p, double x, double y)
+	// Block-motion stand-in: the ONE shared copy (v2/tests/TdV2EvalCommon.h, moved from TdV2RealClipEvalTests.cpp; DUP-4).
+	inline CellMotionField EstimateFbMotion(const TdV2Plane& cur, const TdV2Plane& ref, int cellPx, int searchRangePx)
 	{
-		const double cx = (std::max)(0.0, (std::min)(static_cast<double>(p.w - 1), x));
-		const double cy = (std::max)(0.0, (std::min)(static_cast<double>(p.h - 1), y));
-		const int x0 = static_cast<int>(std::floor(cx)), y0 = static_cast<int>(std::floor(cy));
-		const int x1 = (std::min)(p.w - 1, x0 + 1), y1 = (std::min)(p.h - 1, y0 + 1);
-		const double fx = cx - x0, fy = cy - y0;
-		const double v00 = p.at(x0, y0), v10 = p.at(x1, y0), v01 = p.at(x0, y1), v11 = p.at(x1, y1);
-		return (v00 + (v10 - v00) * fx) * (1.0 - fy) + (v01 + (v11 - v01) * fx) * fy;
+		return TdV2::EvalCommon::EstimateForwardBackwardMotionField(cur, ref, cellPx, searchRangePx);
 	}
-
-	void SearchSingleDirectionBlockMotion(const TdV2Plane& src, const TdV2Plane& ref, int cellPx, int searchRangePx,
-	                                      std::vector<double>& outVx, std::vector<double>& outVy)
-	{
-		const int cw = (src.w + cellPx - 1) / cellPx, ch = (src.h + cellPx - 1) / cellPx;
-		outVx.assign(static_cast<size_t>(cw) * ch, 0.0);
-		outVy.assign(static_cast<size_t>(cw) * ch, 0.0);
-		auto sadInt = [&](int x0, int y0, int x1, int y1, int dx, int dy)
-		{
-			double sad = 0.0;
-			for (int y = y0; y < y1; y += 2)
-			{
-				const int ry = (std::max)(0, (std::min)(ref.h - 1, y + dy));
-				for (int x = x0; x < x1; x += 2)
-				{
-					const int rx = (std::max)(0, (std::min)(ref.w - 1, x + dx));
-					sad += std::fabs(src.at(x, y) - ref.at(rx, ry));
-				}
-			}
-			return sad;
-		};
-		auto sadSub = [&](int x0, int y0, int x1, int y1, double vx, double vy)
-		{
-			double sad = 0.0;
-			for (int y = y0; y < y1; y += 2)
-				for (int x = x0; x < x1; x += 2)
-					sad += std::fabs(src.at(x, y) - SampleBilinearClamped(ref, x + vx, y + vy));
-			return sad;
-		};
-		for (int cy = 0; cy < ch; ++cy)
-		{
-			const int y0 = cy * cellPx, y1 = (std::min)(src.h, y0 + cellPx);
-			for (int cx = 0; cx < cw; ++cx)
-			{
-				const int x0 = cx * cellPx, x1 = (std::min)(src.w, x0 + cellPx);
-				int bestDx = 0, bestDy = 0;
-				double best = sadInt(x0, y0, x1, y1, 0, 0);
-				for (int dy = -searchRangePx; dy <= searchRangePx; dy += 4)
-					for (int dx = -searchRangePx; dx <= searchRangePx; dx += 4)
-					{
-						const double s = sadInt(x0, y0, x1, y1, dx, dy);
-						if (s + 1e-6 < best) { best = s; bestDx = dx; bestDy = dy; }
-					}
-				if (cx > 0)
-				{
-					const int px = static_cast<int>(std::lround(outVx[static_cast<size_t>(cy) * cw + (cx - 1)]));
-					const int py = static_cast<int>(std::lround(outVy[static_cast<size_t>(cy) * cw + (cx - 1)]));
-					const double s = sadInt(x0, y0, x1, y1, px, py);
-					if (s + 1e-6 < best) { best = s; bestDx = px; bestDy = py; }
-				}
-				const int cDx = bestDx, cDy = bestDy;
-				for (int dy = cDy - 3; dy <= cDy + 3; ++dy)
-				{
-					if (std::abs(dy) > searchRangePx) continue;
-					for (int dx = cDx - 3; dx <= cDx + 3; ++dx)
-					{
-						if (std::abs(dx) > searchRangePx) continue;
-						const double s = sadInt(x0, y0, x1, y1, dx, dy);
-						if (s + 1e-6 < best) { best = s; bestDx = dx; bestDy = dy; }
-					}
-				}
-				double bvx = bestDx, bvy = bestDy, bsub = sadSub(x0, y0, x1, y1, bvx, bvy);
-				for (double step : { 0.5, 0.25 })
-				{
-					const double curX = bvx, curY = bvy;
-					for (int oy = -1; oy <= 1; ++oy)
-						for (int ox = -1; ox <= 1; ++ox)
-						{
-							if (ox == 0 && oy == 0) continue;
-							const double s = sadSub(x0, y0, x1, y1, curX + ox * step, curY + oy * step);
-							if (s + 1e-6 < bsub) { bsub = s; bvx = curX + ox * step; bvy = curY + oy * step; }
-						}
-				}
-				outVx[static_cast<size_t>(cy) * cw + cx] = bvx;
-				outVy[static_cast<size_t>(cy) * cw + cx] = bvy;
-			}
-		}
-	}
-
-	CellMotionField EstimateFbMotion(const TdV2Plane& cur, const TdV2Plane& ref, int cellPx, int searchRangePx)
-	{
-		const int cw = (cur.w + cellPx - 1) / cellPx, ch = (cur.h + cellPx - 1) / cellPx;
-		const size_t n = static_cast<size_t>(cw) * ch;
-		std::vector<double> fx, fy, bx, by;
-		SearchSingleDirectionBlockMotion(cur, ref, cellPx, searchRangePx, fx, fy);
-		SearchSingleDirectionBlockMotion(ref, cur, cellPx, searchRangePx, bx, by);
-		std::vector<double> sx = fx, sy = fy;
-		const double mx = RobustStats::Median(sx, RobustStats::MedianRule::MeanOfMiddle);
-		const double my = RobustStats::Median(sy, RobustStats::MedianRule::MeanOfMiddle);
-		const double camMag = std::hypot(mx, my);
-		CellMotionField mf;
-		mf.cellsW = cw; mf.cellsH = ch;
-		mf.vx = std::move(fx); mf.vy = std::move(fy);
-		mf.camVx.assign(n, mx); mf.camVy.assign(n, my);
-		mf.cls.assign(n, RegionMotionClass::Still);
-		mf.valid.assign(n, 1u);
-		mf.confidence.assign(n, 1.0);
-		mf.fbErrorPx.assign(n, 0.0);
-		for (int cy = 0; cy < ch; ++cy)
-			for (int cx = 0; cx < cw; ++cx)
-			{
-				const size_t i = static_cast<size_t>(cy) * cw + cx;
-				const double rcx = (std::max)(0.0, (std::min)(static_cast<double>(cw - 1), cx + mf.vx[i] / cellPx));
-				const double rcy = (std::max)(0.0, (std::min)(static_cast<double>(ch - 1), cy + mf.vy[i] / cellPx));
-				const size_t r = static_cast<size_t>(std::lround(rcy)) * cw + static_cast<size_t>(std::lround(rcx));
-				const double fb = std::hypot(mf.vx[i] + bx[r], mf.vy[i] + by[r]);
-				mf.fbErrorPx[i] = fb;
-				mf.confidence[i] = RampMath::Clamp01(1.0 - 0.5 * fb);
-				const double obj = std::hypot(mf.vx[i] - mx, mf.vy[i] - my);
-				mf.cls[i] = (obj >= 0.5) ? RegionMotionClass::Object : (camMag >= 0.25 ? RegionMotionClass::Camera : RegionMotionClass::Still);
-			}
-		return mf;
-	}
+	using TdV2::EvalCommon::SampleBilinearClamped;
 
 	// ------------------------------------------------------------------ per-frame data
 	struct FrameData
