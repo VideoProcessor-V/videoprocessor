@@ -51,5 +51,8 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\core\SkeletonAcquire.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\core\FallbackCatalog.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
 </Project>

@@ -156,6 +156,9 @@
     <ClCompile Include="..\VP-V\core\FallbackStatus.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\VP-V\core\FallbackCatalog.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\output\presentation\RenderAheadPolicy.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -176,6 +179,9 @@
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\capture\CaptureDisplayFixes.cpp" />
     <ClCompile Include="..\VP-V\modules\input\queue_timing\QueueLookahead.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\PulldownDetector.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\queue_timing\VpFixedBudgetPolicy.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\CrashState.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\StateReport.cpp" />

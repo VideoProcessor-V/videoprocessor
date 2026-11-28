@@ -18,7 +18,7 @@ Header-only and pure: no Windows, C++14; no libplacebo except the two shared-uni
 | `DelayBudget.h` | The one user-set total delay: frames = floor((total - fixed) / period), the 4/3/2 ladder, padding (ADR-0020) |
 | `SlotTiming.h` | Per-slot GPU timing and the projected 3090 result (barrier B4) |
 | `FallbackStatus.h` | "Fallbacks engaged: (list) / none" (ADR-0001). Built on fix/r6-baseline and moved here |
-| `FallbackCatalog.h` | The "Fallbacks engaged" entries of the renderer's automatic downgrades (silent-fallbacks batch) |
+| `FallbackCatalog.h` / `FallbackCatalog.cpp` | The "Fallbacks engaged" entries of the renderer's automatic downgrades (silent-fallbacks batch); pure C++14 with builder bodies out-of-line in `FallbackCatalog.cpp` |
 | `ResyncCause.h` | Resync vocabulary: `Level`, `Cause` (with tokens and plain text), `RefusalReason` |
 | `Indicator.h` | The central Indicator: counters, stamps derived from a ring of events, readers (`Observe`); `LastCauseIn(counter, fromExclusive, toInclusive, cause, detail*)` returns the latest retained event's cause for an exact counter (false when none, or when the interval is older than the ring) |
 | `Ancestry.h` | Ancestor references, headers and the pure validator for derived products |

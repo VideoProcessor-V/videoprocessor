@@ -33,6 +33,7 @@ def _lib():
 L = _lib()
 BASELINE = "tools/fallback-coverage-baseline.json"
 CATALOG = "src/VP-V/core/FallbackCatalog.h"
+CATALOG_CPP = "src/VP-V/core/FallbackCatalog.cpp"
 PLAIN = "src/VP-V/core/FallbackPlainText.h"
 LOG_CALL = re.compile(r"\b(DebugLog::Log|Log|LogF|GLog|CaptureLog|Logged)\s*\(")
 FB_WORDS = re.compile(r"fall(?:s|ing)?\s*back|fallback|disabled|unavailable|degraded|capped|clamp|skipped", re.I)
@@ -99,11 +100,17 @@ def scan_text(rel, text):
 
 
 def catalog_ids(root):
-    try:
-        text = L.read(os.path.join(root, CATALOG))
-    except OSError:
+    texts = []
+    for rel in (CATALOG, CATALOG_CPP):
+        p = os.path.join(root, rel)
+        if os.path.isfile(p):
+            try:
+                texts.append(L.read(p))
+            except OSError:
+                raise RuntimeError("cannot read " + rel)
+    if not texts:
         raise RuntimeError("cannot read " + CATALOG)
-    return sorted(set(re.findall(r"\bEngaged\s*\(\s*\"([^\"]+)\"", L.strip_comments(text))))
+    return sorted(set(re.findall(r"\bEngaged\s*\(\s*\"([^\"]+)\"", L.strip_comments("\n".join(texts)))))
 
 
 def catalog_hits(root):
