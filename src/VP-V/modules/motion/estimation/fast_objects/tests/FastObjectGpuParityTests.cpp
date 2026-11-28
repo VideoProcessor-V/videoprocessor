@@ -4417,8 +4417,9 @@ namespace VideoProcessorTest
 				Config cfg;
 				cfg.enabled = true;
 				cfg.enableMaskedRefine = false;
+				cfg.evaluationCameraStandIn = true;   // audit H2: the 2-DOF search is an EVALUATION stand-in, opt-in only
 				Config optOutCfg = cfg;
-				optOutCfg.enableFastPanCameraFallback = false;
+				optOutCfg.evaluationCameraStandIn = false;
 
 				ResidualWorkspace fbWs;
 
@@ -4433,7 +4434,7 @@ namespace VideoProcessorTest
 
 					FastPanCameraFallbackResult optOutFb;
 					Assert::IsFalse(EstimateFastPanCameraFallback(optOutCfg, dropBi, fbWs, optOutFb),
-						L"Negative control: enableFastPanCameraFallback=false must abstain cleanly");
+						L"Negative control: evaluationCameraStandIn=false (the production default) must abstain cleanly");
 
 					FastPanCameraFallbackResult fbBi;
 					Assert::IsTrue(EstimateFastPanCameraFallback(cfg, dropBi, fbWs, fbBi),
@@ -4598,6 +4599,7 @@ namespace VideoProcessorTest
 				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
 				Config cfg;
 				cfg.enabled = true;
+				cfg.evaluationCameraStandIn = true;   // audit H2: the rejections under test are the stand-in's own
 				ResidualWorkspace ws;
 
 				auto verifyCleanRejection = [&](const std::vector<float>& yP, const std::vector<float>& yC,
@@ -4750,7 +4752,7 @@ namespace VideoProcessorTest
 			Config cfg;
 			cfg.enabled = true;
 			cfg.enableDormantScheduler = false;
-			cfg.enableFastPanCameraFallback = true;
+			cfg.evaluationCameraStandIn = true;   // audit H2: evaluation stand-in, opt-in only
 
 			// -----------------------------------------------------------------
 			// 1. P0 Static-Camera Waterfall/Cliffs Gate (shiftMag < 1.0 working px):
