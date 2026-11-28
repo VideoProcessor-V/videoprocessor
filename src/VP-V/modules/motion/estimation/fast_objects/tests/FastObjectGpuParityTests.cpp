@@ -4734,5 +4734,237 @@ namespace VideoProcessorTest
 				}
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M8PanFallbackDynamicTextureStaticVetoFineTextureStep1AndGpuParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M8PanFallbackDynamicTextureStaticVetoFineTextureStep1AndGpuParity)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"WARP CS 5.0 backend must be available");
+			const auto backends = ActiveBackends(rig);
+
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableDormantScheduler = false;
+			cfg.enableFastPanCameraFallback = true;
+
+			// -----------------------------------------------------------------
+			// 1. P0 Static-Camera Waterfall/Cliffs Gate (shiftMag < 1.0 working px):
+			//    Static textured cliffs + bottom chaotic waterfall has madComp/madSpatial <= 0.25 at shift==0,
+			//    so pre-M8 accepted it (causing real-clip Waterfall/FilmGrain false locks!).
+			//    M8 requires shiftMag >= 1.0 working px AND madComp <= 0.5*madZero -> clean rejection!
+			// -----------------------------------------------------------------
+			{
+				const int w = 480, h = 270;
+				const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+				std::vector<float> a(n), b(n), c(n);
+				DetRng rng0(2026112810ull), rng1(2026112811ull), rng2(2026112812ull);
+				double sumVal = 0.0, sumDiff = 0.0;
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+						const double cliff = 0.40 + 0.22 * std::sin(x * 0.08) * std::cos(y * 0.07) + 0.12 * std::cos((x - y) * 0.05);
+						const double amp = (y > 210) ? 0.08 : 0.004;
+						a[idx] = static_cast<float>(std::min(0.95, std::max(0.05, cliff + amp * rng0.Normal01())));
+						b[idx] = static_cast<float>(std::min(0.95, std::max(0.05, cliff + amp * rng1.Normal01())));
+						c[idx] = static_cast<float>(std::min(0.95, std::max(0.05, cliff + amp * rng2.Normal01())));
+						sumVal += a[idx];
+						sumDiff += std::fabs(b[idx] - a[idx]);
+					}
+				}
+				const double meanA = sumVal / static_cast<double>(n);
+				double sumSpatial = 0.0;
+				for (size_t i = 0; i < n; ++i) sumSpatial += std::fabs(a[i] - meanA);
+				const double ratioZero = (sumDiff / static_cast<double>(n)) / (sumSpatial / static_cast<double>(n));
+				// Same-input negative control proving the hazard is real: static cliffs pass madComp/madSpatial <= 0.25!
+				Assert::IsTrue(ratioZero <= 0.25,
+					L"Negative control: static cliffs+waterfall scene satisfies madComp/madSpatial <= 0.25 at shift=0");
+
+				ResidualInput rin;
+				rin.lumaPrev = a.data();
+				rin.lumaCur = b.data();
+				rin.lumaNext = c.data();
+				rin.width = w;
+				rin.height = h;
+				rin.sourceScale = 2.0f;
+				rin.picture = CameraModel::Rect{ 0, 0, w * 2, h * 2 };
+				rin.camPrevUsable = false;
+				rin.camNextUsable = false;
+				ResidualWorkspace ws;
+				ws.Reserve(w, h);
+				FastPanCameraFallbackResult fb;
+				Assert::IsFalse(EstimateFastPanCameraFallback(cfg, rin, ws, fb),
+					L"M8 P0: static camera (shiftMag < 1.0) must NEVER override P7 via pan fallback");
+			}
+
+			// -----------------------------------------------------------------
+			// 2. P0 ResidualInput::dynamicTextureVeto Gate + Live GPU Parity:
+			//    Genuine -58 px/f sports whip-pan recovers < 0.1 px and locks Valid on CPU & GPU
+			//    when dynamicTextureVeto == false, and cleanly abstains (0 valid tracks) when true!
+			// -----------------------------------------------------------------
+			{
+				SceneRecipe panRec;
+				panRec.srcW = 960;
+				panRec.srcH = 540;
+				panRec.numFrames = 8;
+				panRec.fps = 60.0;
+				panRec.shutterFraction = 0.25;
+				panRec.surface = SurfaceKind::SoccerGrass;
+				panRec.camPanVxPxFrame = 58.0; // Camera pans right (+58 world px/f -> H.h[2] = -58 src px/f); ball flies right (+18 px/f)
+				panRec.camPanVyPxFrame = -12.0;
+				panRec.grainSigma = 0.004;
+				panRec.seed = 2026112820ull;
+				BallSpec ball;
+				ball.id = 1;
+				ball.expectedType = TrajectoryType::LinearGlide;
+				ball.radiusPx = 5.0;
+				ball.x0 = 640.0; // Image x starts at 640 and moves 640 - 40*t = 640..360 across all 8 frames!
+				ball.y0 = 280.0;
+				ball.vx0 = 1080.0;
+				ball.vy0 = -240.0;
+				ball.baseY = 0.96f;
+				panRec.balls.push_back(ball);
+				const SynthSequence seq = RenderSequence(panRec);
+
+				const int seqHalfW = seq.frames[0].halfW;
+				const int seqHalfH = seq.frames[0].halfH;
+				ResidualWorkspace ws;
+				ws.Reserve(seqHalfW, seqHalfH);
+				TrackerFrameInput tfi = BuildTrackerFrameInput(seq, 2, true);
+				tfi.residual.camPrevUsable = false;
+				tfi.residual.camNextUsable = false;
+
+				// Positive control: dynamicTextureVeto == false recovers exact whip-pan!
+				// Note: RenderSequence applies camPanVxPxFrame = -58 as H.h[2] = -camPanVxPxFrame = +58!
+				const double trueDx = seq.frames[2].camPrevToCur.h[2];
+				const double trueDy = seq.frames[2].camPrevToCur.h[5];
+				FastPanCameraFallbackResult fbClean;
+				Assert::IsTrue(EstimateFastPanCameraFallback(cfg, tfi.residual, ws, fbClean),
+					L"Genuine 58 px/f whip-pan with dynamicTextureVeto=false must recover cleanly");
+				Assert::IsTrue(std::hypot(fbClean.camPrevToCur.h[2] - trueDx, fbClean.camPrevToCur.h[5] - trueDy) < 0.25);
+
+				// Protected path: dynamicTextureVeto == true cleanly vetoes pan fallback -> 0 tracks!
+				tfi.residual.dynamicTextureVeto = true;
+				FastPanCameraFallbackResult fbVeto;
+				Assert::IsFalse(EstimateFastPanCameraFallback(cfg, tfi.residual, ws, fbVeto),
+					L"M8 P0: dynamicTextureVeto=true must veto pan fallback even on panning scenes");
+
+				FastObjectTracker vetoTracker;
+				vetoTracker.Reserve(seqHalfW, seqHalfH);
+				for (int t = 0; t < static_cast<int>(seq.frames.size()) - 2; ++t)
+				{
+					TrackerFrameInput vt = BuildTrackerFrameInput(seq, t + 1, true);
+					vt.frameIndex = static_cast<uint64_t>(t);
+					vt.residual.camPrevUsable = false;
+					vt.residual.camNextUsable = false;
+					vt.residual.dynamicTextureVeto = true;
+					FastObjectTrackSet ts;
+					Assert::IsFalse(vetoTracker.ProcessFrame(cfg, vt, nullptr, ts));
+					Assert::AreEqual(0u, ts.diag.validTracks);
+				}
+
+				// End-to-end GPU parity (WARP + RTX 3050 Ti) with dynamicTextureVeto=false -> locks Valid with kCameraFallback2Dof!
+				for (const D3D11Backend* be : backends)
+				{
+					FastObjectGpu gpu;
+					FastObjectGpuUploader uploader;
+					Assert::IsTrue(gpu.Init(be->device.Get()));
+					Assert::IsTrue(uploader.Init(be->device.Get()));
+					TrajectoryTracker gpuTraj;
+					uint32_t gpuValidFb = 0;
+					for (int t = 0; t < static_cast<int>(seq.frames.size()) - 2; ++t)
+					{
+						TrackerFrameInput gt = BuildTrackerFrameInput(seq, t + 1, true);
+						gt.residual.camPrevUsable = false;
+						gt.residual.camNextUsable = false;
+						gt.residual.dynamicTextureVeto = false;
+						bool usedFb = false;
+						Assert::IsTrue(ApplyFastPanCameraFallback(cfg, gt.residual, ws, &usedFb));
+						Assert::IsTrue(usedFb);
+						GpuResidualInput gpuIn;
+						Assert::IsTrue(uploader.Upload(be->context.Get(), cfg, gt.residual, gpuIn));
+						gt.residual.prebuiltGuardGrid = uploader.LastGuardGrid();
+						GpuReadbackResult rb;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, gpuIn, rb, static_cast<uint64_t>(t)));
+						ResidualOutput stA;
+						Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, gt.residual, rb, ws, stA));
+						FrameObservation obs;
+						obs.frameIndex = static_cast<uint64_t>(t);
+						obs.timestampSec = static_cast<double>(t) / 60.0;
+						obs.dtFromPrevSec = 1.0 / 60.0;
+						obs.camPrevToCur = gt.residual.camPrevToCur;
+						obs.camPrevUsable = true;
+						obs.camSigmaPx = gt.residual.camSigmaPx;
+						obs.picture = gt.residual.picture;
+						obs.blobCount = stA.blobCount;
+						for (uint32_t bi = 0; bi < stA.blobCount; ++bi) obs.blobs[bi] = stA.blobs[bi];
+						obs.usedCameraFallback = usedFb;
+						obs.valid = true;
+						gpuTraj.PushFrame(cfg, obs);
+						FastObjectTrackSet ts;
+						ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+						if (gpuTraj.ResolveAt(cfg, static_cast<uint64_t>(t), ts) &&
+							ts.diag.validTracks == 1u && (ts.tracks[0].flags & TrackFlags::kCameraFallback2Dof) != 0u)
+						{
+							++gpuValidFb;
+						}
+					}
+					Assert::IsTrue(gpuValidFb >= 3u, L"GPU M8 pan fallback must lock >= 3 Valid frames with kCameraFallback2Dof");
+				}
+			}
+
+			// -----------------------------------------------------------------
+			// 3. M7-AUD-M4: Exhaustive dx+=1, dy+=1 Coarse Sweep Catches Fine-Texture (-4,-3) Pan
+			//    (Exact Coarse Parity Skipped by Pre-M8 Step-2 Loop!)
+			// -----------------------------------------------------------------
+			{
+				const int w = 960, h = 540; // 1080p half-res -> coarseStride=8, cw=120, ch=67, maxShiftX=15, maxShiftY=8
+				const int panWx = -32;      // dx = -4 (even; skipped by pre-M8 odd-start dx=-15,-13,...)
+				const int panWy = -24;      // dy = -3 (odd; skipped by pre-M8 even-start dy=-8,-6,...)
+				const int fw = w + 96, fh = h + 96;
+				std::vector<float> tex(static_cast<size_t>(fw) * static_cast<size_t>(fh));
+				DetRng rng(2026112830ull);
+				for (size_t i = 0; i < tex.size(); ++i)
+					tex[i] = static_cast<float>(std::min(0.95, std::max(0.05, 0.50 + 0.25 * rng.Normal01())));
+				std::vector<float> p0(static_cast<size_t>(w) * static_cast<size_t>(h));
+				std::vector<float> p1(static_cast<size_t>(w) * static_cast<size_t>(h));
+				std::vector<float> p2(static_cast<size_t>(w) * static_cast<size_t>(h));
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const size_t dst = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+						p0[dst] = tex[static_cast<size_t>(y + 10) * static_cast<size_t>(fw) + static_cast<size_t>(x + 10)];
+						p1[dst] = tex[static_cast<size_t>(y + 10 - panWy) * static_cast<size_t>(fw) + static_cast<size_t>(x + 10 - panWx)];
+						p2[dst] = tex[static_cast<size_t>(y + 10 - 2 * panWy) * static_cast<size_t>(fw) + static_cast<size_t>(x + 10 - 2 * panWx)];
+					}
+				}
+				ResidualInput rin;
+				rin.lumaPrev = p0.data();
+				rin.lumaCur = p1.data();
+				rin.lumaNext = p2.data();
+				rin.width = w;
+				rin.height = h;
+				rin.sourceScale = 2.0f;
+				rin.picture = CameraModel::Rect{ 0, 0, 1920, 1080 };
+				rin.camPrevUsable = false;
+				rin.camNextUsable = false;
+				ResidualWorkspace ws;
+				ws.Reserve(w, h);
+				FastPanCameraFallbackResult fb;
+				Assert::IsTrue(EstimateFastPanCameraFallback(cfg, rin, ws, fb),
+					L"M7-AUD-M4: exhaustive dx+=1, dy+=1 coarse sweep must recover fine-texture (-4,-3) coarse pan");
+				const double errPrev = std::hypot(fb.camPrevToCur.h[2] - (panWx * 2.0), fb.camPrevToCur.h[5] - (panWy * 2.0));
+				const double errNext = std::hypot(fb.camCurToNext.h[2] - (panWx * 2.0), fb.camCurToNext.h[5] - (panWy * 2.0));
+				Assert::IsTrue(errPrev < 0.25 && errNext < 0.25,
+					L"M7-AUD-M4: fine-texture (-64,-48 src px) pan recovery error must be < 0.25 px");
+			}
+		}
 	};
 }

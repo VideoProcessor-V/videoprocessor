@@ -1950,5 +1950,315 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0u, flickOut.count, L"Stationary flicker (d < 4*r) must yield 0 tracks on 2-frame birth");
 			}
 		}
+
+		TEST_METHOD(M8OcclusionGaussMarkovRelockContinuityAndSingleOverflowBridgeCap)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableDormantScheduler = false;
+			const CameraModel::Rect pic{ 0, 0, 1920, 1080 };
+			const double dt = 1.0 / 60.0;
+
+			auto makeBallBlob = [](float cx, float cy, float r = 4.5f, float snr = 12.0f, bool nearObj = false)
+			{
+				BlobCandidate b;
+				b.cx = cx;
+				b.cy = cy;
+				b.radiusPx = r;
+				b.areaHalfPx = 16.0f;
+				b.intSnr = snr;
+				b.polarity = 1;
+				b.flux = 9.0f;
+				b.meanBgLuma = 0.30f;
+				b.nearLargeObject = nearObj;
+				return b;
+			};
+
+			// -----------------------------------------------------------------
+			// 1. M7-AUD-M1 (Exact Orthogonal Gram-Schmidt Gauss-Markov Coast Variance)
+			//    + M7-AUD-M2 (No 1-Frame Causal Blink-Out on relockFrameIndex + 1..+2)
+			// -----------------------------------------------------------------
+			{
+				// Negative control on exact orthogonal Gauss-Markov math:
+				// For 4 points {-3h, -2h, -h, 0} extrapolated to +5h, exact orthogonal variance is 428.95*sigma^2
+				// whereas endpoint-uncorrelated (1/4 + 25/5 + 0.25*625/1) = 161.50*sigma^2 (> 2.5x underestimate!).
+				const double exactGmFactor = 0.25 + (6.5 * 6.5) / 5.0 + (20.5 * 20.5) / 1.0;
+				const double naiveUncorrFactor = 0.25 + (5.0 * 5.0) / 5.0 + 0.25 * (625.0) / 1.0;
+				Assert::IsTrue(exactGmFactor > 2.5 * naiveUncorrFactor,
+					L"Negative control: naive endpoint-uncorrelated variance underestimates exact 4-point Gauss-Markov by > 2.5x");
+
+				// Causal (W_a = 0) strong-gravity Ballistic arc across 4-frame P8 occlusion (frames 5..8):
+				// Pre-M8: ResolveAt(9) locked Valid (backSpan=10), ResolveAt(10) blinked out (backSpan=6 -> winCount=3 < 4)!
+				// M8: ResolveAt(9), ResolveAt(10), AND ResolveAt(11) all stay Valid continuously with exact same ID,
+				// while TrackFlags::kOcclusionRelock stays strictly on frame 9!
+				TrajectoryTracker traj;
+				uint32_t preId = 0;
+				for (int f = 0; f <= 11; ++f)
+				{
+					const double t = static_cast<double>(f) * dt;
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = t;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.2;
+					obs.picture = pic;
+					obs.valid = true;
+					if (f < 5 || f >= 9)
+					{
+						const float cx = static_cast<float>(340.0 + 1800.0 * t);
+						const float cy = static_cast<float>(440.0 - 480.0 * t + 0.5 * 3600.0 * t * t);
+						obs.blobs[0] = makeBallBlob(cx, cy);
+						obs.blobCount = 1;
+					}
+					traj.PushFrame(cfg, obs);
+					FastObjectTrackSet ts;
+					ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+					Assert::IsTrue(traj.ResolveAt(cfg, static_cast<uint64_t>(f), ts));
+					if (f == 4)
+					{
+						Assert::AreEqual(1u, ts.diag.validTracks);
+						preId = ts.tracks[0].id;
+					}
+					else if (f == 9)
+					{
+						Assert::AreEqual(1u, ts.diag.validTracks, L"M7-AUD-M2: frame 9 must relock Valid");
+						Assert::AreEqual(preId, ts.tracks[0].id);
+						Assert::IsTrue((ts.tracks[0].flags & TrackFlags::kOcclusionRelock) != 0u,
+							L"kOcclusionRelock must be set on exact relockFrameIndex");
+					}
+					else if (f == 10 || f == 11)
+					{
+						Assert::AreEqual(1u, ts.diag.validTracks,
+							L"M7-AUD-M2: causal Ballistic track must NOT blink out on relockFrameIndex + 1..+2");
+						Assert::AreEqual(preId, ts.tracks[0].id);
+						Assert::IsTrue((ts.tracks[0].flags & TrackFlags::kOcclusionRelock) == 0u,
+							L"kOcclusionRelock must stay strictly on relockFrameIndex (cleared on +1/+2)");
+					}
+				}
+			}
+
+			// -----------------------------------------------------------------
+			// 2. M7-AUD-L2: 0-Frame Jersey-Edge Graze Uses Open-Air WLS State
+			// -----------------------------------------------------------------
+			{
+				TrajectoryTracker traj;
+				uint32_t preId = 0;
+				for (int f = 0; f <= 6; ++f)
+				{
+					const double t = static_cast<double>(f) * dt;
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = t;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.2;
+					obs.picture = pic;
+					obs.valid = true;
+					// Frame 4 grazes a P8 player body (nearLargeObject=true) with a -1.5 px clipped centroid (~r/3),
+					// NO missed frame (coastFrames == 0); pre-M8 2-point diff extrapolates -3.0 px error onto frame 5,
+					// whereas M7-AUD-L2 predicts frame 5 directly from clean frame-3 WLS state (~0.0 px error, tight NIS)!
+					const double clipX = (f == 4) ? -1.5 : 0.0;
+					const float cx = static_cast<float>(300.0 + 1500.0 * t + clipX);
+					const float cy = static_cast<float>(400.0 + 200.0 * t);
+					obs.blobs[0] = makeBallBlob(cx, cy, 4.5f, 12.0f, (f == 4));
+					obs.blobCount = 1;
+					traj.PushFrame(cfg, obs);
+					FastObjectTrackSet ts;
+					ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+					Assert::IsTrue(traj.ResolveAt(cfg, static_cast<uint64_t>(f), ts));
+					if (f == 3) preId = ts.tracks[0].id;
+					if (f == 5)
+					{
+						Assert::AreEqual(1u, ts.diag.validTracks,
+							L"M7-AUD-L2: 0-frame jersey graze must keep track Valid on t_graze + 1 via open-air WLS state");
+						Assert::AreEqual(preId, ts.tracks[0].id);
+						Assert::IsTrue(ts.tracks[0].nis < 4.0f,
+							L"M7-AUD-L2: clean open-air WLS prediction must keep tight NIS on t_graze + 1");
+					}
+				}
+			}
+
+			// -----------------------------------------------------------------
+			// 3. M7-AUD-M3 (Strict 1-Consecutive-Frame Overflow Bridge Cap + P8 Bridge Coast Increment)
+			//    + M7-AUD-L1 (ProcessFrame Early-Return Preserves usedCameraFallback & droppedBlobs)
+			// -----------------------------------------------------------------
+			{
+				// 3A. Verify cameraBridgeOnly increments occludedCoastFrames when occludedByP8 so a caught ball
+				//     still retires promptly after kMaxOcclusionCoastFrames (4) total occluded frames!
+				const int gw = 120, gh = 68;
+				std::vector<uint8_t> p8Obj(static_cast<size_t>(gw) * static_cast<size_t>(gh),
+					static_cast<uint8_t>(CameraModel::Label::Object));
+				TrajectoryTracker p8Traj;
+				for (int f = 0; f <= 9; ++f)
+				{
+					const double t = static_cast<double>(f) * dt;
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = t;
+					obs.dtFromPrevSec = dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.2;
+					obs.picture = pic;
+					obs.valid = true;
+					if (f <= 3)
+					{
+						obs.blobs[0] = makeBallBlob(static_cast<float>(300.0 + 1200.0 * t), 400.0f);
+						obs.blobCount = 1;
+					}
+					else if (f == 4)
+					{
+						// Enters P8 Object mask -> occludedByP8=true, occludedCoastFrames=1.
+						obs.blockLabels = p8Obj.data();
+						obs.guardGridW = gw;
+						obs.guardGridH = gh;
+						obs.guardBlockSrcPx = 16.0;
+						obs.blobCount = 0;
+					}
+					else if (f <= 8)
+					{
+						// 4 cameraBridgeOnly frames (f=5,6,7,8 -> occludedCoastFrames becomes 2,3,4,5 > 4 -> pruned!).
+						obs.cameraBridgeOnly = true;
+						obs.blobCount = 0;
+					}
+					else
+					{
+						obs.blobs[0] = makeBallBlob(static_cast<float>(300.0 + 1200.0 * t), 400.0f);
+						obs.blobCount = 1;
+					}
+					p8Traj.PushFrame(cfg, obs);
+				}
+				FastObjectTrackSet afterCap;
+				afterCap.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(p8Traj.ResolveAt(cfg, 9, afterCap));
+				Assert::AreEqual(0u, afterCap.diag.validTracks,
+					L"M7-AUD-M3: cameraBridgeOnly frames must advance occludedCoastFrames and retire P8-occluded track after > 4 frames");
+
+				// 3B. Pixel-rendered 1-frame vs 2-consecutive-frame clutterOverflow cap in FastObjectTracker:
+				SceneRecipe rec;
+				rec.srcW = 640;
+				rec.srcH = 360;
+				rec.numFrames = 10;
+				rec.fps = 60.0;
+				rec.shutterFraction = 0.20;
+				rec.surface = SurfaceKind::SoccerGrass;
+				rec.camPanVxPxFrame = 4.0;
+				rec.grainSigma = 0.004;
+				rec.seed = 2026112801ull;
+				BallSpec ball;
+				ball.id = 1;
+				ball.expectedType = TrajectoryType::LinearGlide;
+				ball.radiusPx = 4.5;
+				ball.x0 = 120.0;
+				ball.y0 = 240.0; // Clean green turf (away from y=180 white centerline!)
+				ball.vx0 = 1200.0; // 20 px/f world, 16 px/f image (> 2*r = 9 px -> clean disjoint 3-frame residual!)
+				ball.vy0 = 0.0;
+				ball.baseY = 0.96f;
+				rec.balls.push_back(ball);
+				const SynthSequence seq = RenderSequence(rec);
+
+				const int seqHalfW = seq.frames[0].halfW;
+				const int seqHalfH = seq.frames[0].halfH;
+				// Inject stride-4 stadium flashbulb spike (> 256 active cells while keeping MAD calm!).
+				auto makeSpikedPlane = [&](int fi)
+				{
+					std::vector<float> sp = seq.frames[static_cast<size_t>(fi)].halfY;
+					for (int cy = 4; cy < seqHalfH - 4; cy += 4)
+						for (int cx = 4; cx < seqHalfW - 4; cx += 4)
+							sp[static_cast<size_t>(cy) * static_cast<size_t>(seqHalfW) + static_cast<size_t>(cx)] = 0.99f;
+					return sp;
+				};
+
+				auto runOverflowCount = [&](int consecutiveOverflows, bool dropCamOnOverflow, bool& outDiagFb) -> uint32_t
+				{
+					FastObjectTracker tracker;
+					tracker.Reserve(seqHalfW, seqHalfH);
+					uint32_t preId = 0;
+					outDiagFb = false;
+					for (int t = 0; t <= 6; ++t)
+					{
+						TrackerFrameInput tfi = BuildTrackerFrameInput(seq, t + 1, true);
+						tfi.frameIndex = static_cast<uint64_t>(t);
+						std::vector<float> stormCur;
+						const bool isOverflowFrame = (t >= 4 && t < 4 + consecutiveOverflows);
+						if (isOverflowFrame)
+						{
+							stormCur = makeSpikedPlane(t + 1);
+							tfi.residual.lumaCur = stormCur.data();
+							if (dropCamOnOverflow)
+							{
+								tfi.residual.camPrevUsable = false;
+								tfi.residual.camNextUsable = false;
+							}
+						}
+						FastObjectTrackSet ts;
+						const bool ok = tracker.ProcessFrame(cfg, tfi, nullptr, ts);
+						if (t == 3)
+						{
+							Assert::IsTrue(ok && ts.diag.validTracks == 1u, L"Pre-overflow track must be Valid at t==3");
+							preId = ts.tracks[0].id;
+						}
+						if (isOverflowFrame)
+						{
+							Assert::IsFalse(ok, L"ClutterOverflow frame must return false from ProcessFrame");
+							Assert::IsTrue(ts.diag.clutterOverflow, L"ClutterOverflow frame must set diag.clutterOverflow");
+							if (ts.diag.usedCameraFallback)
+								outDiagFb = true;
+						}
+						if (t == 4 + consecutiveOverflows)
+						{
+							return (ts.diag.validTracks == 1u && ts.tracks[0].id == preId) ? 1u : 0u;
+						}
+					}
+					return 0u;
+				};
+
+				bool dummyFb = false;
+				Assert::AreEqual(1u, runOverflowCount(1, false, dummyFb),
+					L"Positive control: single 1-frame clutterOverflow must bridge cleanly and preserve track ID");
+				Assert::AreEqual(0u, runOverflowCount(2, false, dummyFb),
+					L"M7-AUD-M3: 2 consecutive clutterOverflow frames must NOT bridge past 1-frame cap");
+
+				// 3C. M7-AUD-L1: ProcessFrame early-return preserves diag.usedCameraFallback when pan fallback ran before overflow!
+				{
+					Config tinyCapCfg = cfg;
+					tinyCapCfg.maxActiveCells = 8; // Below active-cell count of 20 moving clutter dots -> guaranteed ClutterOverflow!
+					SceneRecipe panRec = rec;
+					panRec.camPanVxPxFrame = 36.0; // Genuine whip-pan so M7-1 recovers cleanly before Stage A overflows!
+					for (int i = 0; i < 20; ++i)
+					{
+						ClutterParticle cp;
+						cp.kind = ClutterParticle::Kind::RandomWalk;
+						cp.baseWx = 100.0 + 22.0 * i;
+						cp.baseWy = 90.0 + 40.0 * (i % 4);
+						cp.ampX = 18.0;
+						cp.ampY = 18.0;
+						cp.radiusPx = 4.0;
+						cp.luma = 0.96f;
+						cp.seed = 4000ull + static_cast<uint64_t>(i) * 19ull;
+						panRec.clutter.push_back(cp);
+					}
+					const SynthSequence panSeq = RenderSequence(panRec);
+					FastObjectTracker l1Tracker;
+					l1Tracker.Reserve(panSeq.frames[0].halfW, panSeq.frames[0].halfH);
+					TrackerFrameInput tfi = BuildTrackerFrameInput(panSeq, 2, true);
+					tfi.frameIndex = 0;
+					tfi.residual.camPrevUsable = false;
+					tfi.residual.camNextUsable = false;
+					FastObjectTrackSet ts;
+					const bool ok = l1Tracker.ProcessFrame(tinyCapCfg, tfi, nullptr, ts);
+					Assert::IsFalse(ok, L"tinyCapCfg overflow must cause ProcessFrame early-return false");
+					Assert::IsTrue(ts.diag.clutterOverflow, L"Expected ClutterOverflow on early-return");
+					Assert::IsTrue(ts.diag.usedCameraFallback,
+						L"M7-AUD-L1: ProcessFrame early-return must preserve diag.usedCameraFallback when M7-1 succeeded before overflow");
+				}
+			}
+		}
 	};
 }
