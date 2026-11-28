@@ -598,7 +598,7 @@ bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(const Dejudder::Planes& 
 bool Vpv::HostAccess::ImplFn::EstimateAhead(LibplaceboVideoRenderer::Impl& self, uint64_t sourceSequence, uint64_t nextSourceSequence, bool renderedPath,
 	Vpv::Dejudder::FrameGpuTimingScope* timing, bool forEntranceOnce)
 {
-	Dejudder::AheadSchedule::Conditions c;
+	::Dejudder::AheadSchedule::Conditions c;
 	c.enabled = self.activeSettings.dejudderEstimateAhead;
 	c.renderedWarp = forEntranceOnce || (self.activeSettings.dejudderWarpRendered && renderedPath);
 	c.active = self.dejudder && self.dejudderReason == DejudderPolicy::Reason::Active &&
@@ -615,7 +615,7 @@ bool Vpv::HostAccess::ImplFn::EstimateAhead(LibplaceboVideoRenderer::Impl& self,
 		self.dejudderAheadPayload->contract.sampleRange == self.dejudderLayout.contract.sampleRange &&
 		self.dejudderAheadPayload->contract.colorDepth == self.dejudderLayout.contract.colorDepth &&
 		self.dejudderAheadPayload->contract.bitShift == self.dejudderLayout.contract.bitShift;
-	Dejudder::AheadSchedule::Steps steps;
+	::Dejudder::AheadSchedule::Steps steps;
 	steps.snapshot = [&self, timing]()
 	{
 		if (timing) timing->BeginStage(AlphaD3D11FrameGpuTimer::Stage::CoreRender);
@@ -627,7 +627,7 @@ bool Vpv::HostAccess::ImplFn::EstimateAhead(LibplaceboVideoRenderer::Impl& self,
 		self.dejudderAheadPayloadSequence); };
 	steps.estimate = [&self, timing, sourceSequence](uint64_t bSequence, uint64_t cSequence)
 	{
-		Dejudder::Planes b, c;
+		::Dejudder::Planes b, c;
 		b.luma = self.dejudderNextTextures[0];
 		b.chroma = self.dejudderLayout.rgb ? nullptr : self.dejudderNextTextures[1];
 		b.chromaShiftX = 1;

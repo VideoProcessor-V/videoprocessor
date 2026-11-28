@@ -12,7 +12,7 @@ struct Vpv::HostAccess::ImplFn
 	static bool UnpackDolbyVisionPayload(LibplaceboVideoRenderer::Impl& self, const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& payload, int width, int height, pl_tex (&planes)[2], bool sessionFallback);
 	static void DrainEntranceBeforeRender(LibplaceboVideoRenderer::Impl& self);
 	static bool EntranceOncePhasePicture(LibplaceboVideoRenderer::Impl& self, const pl_frame& source, uint64_t sequence, uint64_t nextSequence, const pl_frame* image, pl_frame& frame, const EntranceSegment::OwnedEntrance** heldA = nullptr);
-	static bool EntranceOnceExtra(LibplaceboVideoRenderer::Impl& self, const pl_frame& image, uint64_t sequence, uint64_t nextSequence, bool interpolating, const Dejudder::Planes& a, Dejudder::Planes& processedA, Dejudder::Planes& processedB, const pl_frame*& processedFrame);
+	static bool EntranceOnceExtra(LibplaceboVideoRenderer::Impl& self, const pl_frame& image, uint64_t sequence, uint64_t nextSequence, bool interpolating, const ::Dejudder::Planes& a, ::Dejudder::Planes& processedA, ::Dejudder::Planes& processedB, const pl_frame*& processedFrame);
 	static bool RenderCrossfadeMix(LibplaceboVideoRenderer::Impl& self, const pl_frame& from, const pl_frame& to, const pl_frame& destination, const pl_render_params& parameters, const pl_color_space* historyColor, double weight);
 	static bool RunVpPhaseInterpolation(LibplaceboVideoRenderer::Impl& self);
 	static bool VpTimelineWanted(const LibplaceboVideoRenderer::Impl& self);
@@ -32,12 +32,12 @@ using VpvImpl = Vpv::HostAccess::ImplFn;
 #include <VP-V/modules/motion/consumers/DejudderPolicyRunner.inl>   // M2 P5b-3: the de-judder policy (Impl members)
 #include <VP-V/modules/motion/consumers/PhaseTimeline.inl>   // M2 P5b-4: phase picture, timeline helpers, status, release (Impl members)
 #include <VP-V/modules/input/capture/CaptureImpl.inl>   // P10: the capture code (Impl members)
+#include <VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h>   // P11a-d: compiled in LedSdrLiftMethods.cpp (before CoreSegments.inl)
 #include <VP-V/segments/CoreSegments.inl>   // P4-2: UpdatePipelineSlots, OrderFrameSlotHooks (Impl members)
 #include <VP-V/segments/EntranceHostMembers.inl>   // P4-5: the entrance host B3 helpers, RenderCrossfadeMix, DrainEntranceBeforeRender (Impl members)
 #include <VP-V/segments/EntrancePlanner.inl>   // P4 e: the entrance planner (Impl member)
 #include <VP-V/modules/motion/consumers/IntentMotionMethods.h>   // P11a-f: compiled in IntentMotionMethods.cpp
 #include <VP-V/modules/drive/led_compensation/LedIntentMethods.h>   // P11a-f: compiled in LedIntentMethods.cpp
-#include <VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h>   // P11a-d: compiled in LedSdrLiftMethods.cpp
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>   // Package C 4: compiled in PresentationHostHelpers.cpp
 #include <VP-V/modules/control/skeleton/RendererHostHelpers.h>   // Package C 6: compiled in RendererHostHelpers.cpp
 

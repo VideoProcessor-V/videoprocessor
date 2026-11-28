@@ -196,6 +196,7 @@ bool RecoverDisplayTopologyStartupPolicy(
 	}
 	else if (decodeError.empty())
 	{
+		// VPV-FALLBACK display-topology-recovery: pre-renderer startup Win32 DisplayConfig recovery diagnostic, no live renderer FallbackStatus
 		DebugLog::Log(
 			"Display topology startup fallback: allow-changes failed windows_error=%ld",
 			result);
@@ -204,6 +205,7 @@ bool RecoverDisplayTopologyStartupPolicy(
 		if (result == ERROR_SUCCESS)
 			fallback = "extend";
 		else
+			// VPV-FALLBACK display-topology-recovery: pre-renderer startup Win32 DisplayConfig recovery diagnostic, no live renderer FallbackStatus
 			DebugLog::Log(
 				"Display topology startup fallback: extend failed windows_error=%ld",
 				result);
@@ -225,6 +227,7 @@ bool RecoverDisplayTopologyStartupPolicy(
 		error += "; " + decodeError;
 	if (!quarantineError.empty())
 		error += "; quarantine: " + quarantineError;
+	// VPV-FALLBACK display-topology-recovery: pre-renderer startup Win32 DisplayConfig recovery diagnostic, no live renderer FallbackStatus
 	DebugLog::Log(
 		"Display topology startup recovery: reason=%s exact=failed fallback=%s "
 		"quarantined=%d key=%s error=%s",

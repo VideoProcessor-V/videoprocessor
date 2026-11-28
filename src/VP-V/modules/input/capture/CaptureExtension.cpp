@@ -13,7 +13,9 @@
 #include <DebugLog.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace Vpv
 {
@@ -25,6 +27,32 @@ namespace Vpv
 			{
 				static Hub::HostSlots<HostEntry> slots;
 				return slots;
+			}
+
+			// H-01 (audit 2026-11-27): overflow hosts when the fixed 16-slot HostSlots table is full (CaptureUnbound).
+			// Capture routes (Convert/AfterPublish/SourceRing/SettingsApplied) remain OFF and CaptureUnbound stays
+			// visibly engaged, while GpuReleased (rebaseWarmup.Stop() before pl_cache_destroy) and Entrance
+			// (PlanMotionProducer) still run unconditionally so no background thread can UAF pl_cache.
+			struct OverflowTable
+			{
+				std::mutex mutex;
+				std::unordered_map<const void*, std::shared_ptr<ICaptureHost>> hosts;
+			};
+
+			OverflowTable& Overflow()
+			{
+				static OverflowTable table;
+				return table;
+			}
+
+			std::shared_ptr<ICaptureHost> FindOverflow(const void* host)
+			{
+				if (!host)
+					return {};
+				auto& table = Overflow();
+				std::lock_guard<std::mutex> lock(table.mutex);
+				const auto it = table.hosts.find(host);
+				return it == table.hosts.end() ? std::shared_ptr<ICaptureHost>() : it->second;
 			}
 		}
 
@@ -49,6 +77,16 @@ namespace Vpv
 			sink->SyncFallback(FallbackCatalog::CaptureUnbound(true));
 			DebugLog::Log("Capture extension: renderer %p not registered (slot table full or key in use); the capture "
 					"routes (capture_path gpu, native_rgb_ingest, dv_tunnel_gpu_unpack, early upload) are off for it", host);
+			if (!Slots().Find(host))
+			{
+				auto& table = Overflow();
+				std::lock_guard<std::mutex> lock(table.mutex);
+				if (table.hosts.find(host) == table.hosts.end())
+				{
+					table.hosts.emplace(host, std::shared_ptr<ICaptureHost>(std::move(entry->view)));
+					overflowRegistered_ = true;
+				}
+			}
 		}
 
 		HostBinding::~HostBinding()
@@ -66,6 +104,12 @@ namespace Vpv
 				VpSkeleton::SourceRingFeeds::Unregister(host_);
 				Slots().Remove(host_, true);
 			}   // the entry (and its adapter) dies when the last reader lets go
+			else if (overflowRegistered_)
+			{
+				auto& table = Overflow();
+				std::lock_guard<std::mutex> lock(table.mutex);
+				table.hosts.erase(host_);
+			}
 		}
 
 		std::shared_ptr<HostEntry> Find(const void* host)
@@ -83,12 +127,19 @@ namespace Vpv
 			if (f.kind != RE::Lifecycle::SettingsApplied && f.kind != RE::Lifecycle::GpuReleased)
 				return;
 			const std::shared_ptr<HostEntry> entry = Find(f.host);
-			if (!entry || !entry->view)
+			if (entry && entry->view)
+			{
+				if (f.kind == RE::Lifecycle::SettingsApplied)
+					entry->view->ApplySettings();
+				else
+					entry->view->ReleaseGpu();
 				return;
-			if (f.kind == RE::Lifecycle::SettingsApplied)
-				entry->view->ApplySettings();
-			else
-				entry->view->ReleaseGpu();
+			}
+			if (f.kind == RE::Lifecycle::GpuReleased)
+			{
+				if (const std::shared_ptr<ICaptureHost> overflow = FindOverflow(f.host))
+					overflow->ReleaseGpu();
+			}
 		}
 
 		bool CaptureExtension::OnConvertedFrame(RE::FrameContext& c, RE::ConvertContext& cc)
@@ -394,6 +445,10 @@ namespace Vpv
 				entry->sourceRing.ReleaseGraveyard();
 				if (entry->view)
 					entry->view->OnEntrance();
+			}
+			else if (const std::shared_ptr<ICaptureHost> overflow = FindOverflow(c.host))
+			{
+				overflow->OnEntrance();
 			}
 			return false;
 		}

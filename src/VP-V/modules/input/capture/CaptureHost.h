@@ -100,6 +100,7 @@ namespace Vpv
 		private:
 			const void* host_ = nullptr;
 			bool registered_ = false;
+			bool overflowRegistered_ = false;
 		};
 
 		// The registered adapter of `host` (null: none; the hook then leaves the host's own code to run).

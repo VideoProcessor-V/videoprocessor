@@ -16,7 +16,7 @@ namespace DirectShowRatePolicy
 			const double lead = (std::max)(1.0, std::ceil(kStartupLeadSeconds * fps - 1e-6));
 			frames = (std::max)(nominalTarget + 1, (std::min)(static_cast<size_t>(kStartupLeadFrames), static_cast<size_t>(lead)));
 		}
-		else if (fps < 30.0)
+		else if (fps < 30.0)   // GENERAL-REF: legacy !general_rate_fixes branch preserved verbatim from DirectShowRatePolicy.h
 		{
 			frames = (std::max)(static_cast<size_t>(kStartupLeadFrames), nominalTarget);
 		}

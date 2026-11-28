@@ -40,7 +40,7 @@ void Vpv::HostAccess::ImplFn::WarmIdleMotionEngine(LibplaceboVideoRenderer::Impl
 	self.motionEngineWarmPending = false;
 	self.vectorEngine.motionWarmSkipLogged = nullptr;
 	++self.vectorEngine.WorkCounters().warmUps;
-	Dejudder::Planes a;
+	::Dejudder::Planes a;
 	a.luma = self.textures[0];
 	a.chroma = self.textures[1];
 	a.chromaShiftX = 1;

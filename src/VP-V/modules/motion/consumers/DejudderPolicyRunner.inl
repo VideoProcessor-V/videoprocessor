@@ -368,7 +368,7 @@ void Vpv::HostAccess::ImplFn::LogDejudderAhead(LibplaceboVideoRenderer::Impl& se
 	if (self.dejudderPolicy.dejudderAheadLogTick != 0 && now - self.dejudderPolicy.dejudderAheadLogTick < 5000)
 		return;
 	self.dejudderPolicy.dejudderAheadLogTick = now;
-	using Reason = Dejudder::AheadSchedule::Reason;
+	using Reason = ::Dejudder::AheadSchedule::Reason;
 	DebugLog::Log("De-judder estimate ahead: %llu frames ahead, %llu before the frame (%llu estimated ahead for a "
 		"pair that did not come, %llu of them from an older epoch); not ahead: no frame after next %llu, source "
 		"warp %llu, other %llu; last: %s",
@@ -378,7 +378,7 @@ void Vpv::HostAccess::ImplFn::LogDejudderAhead(LibplaceboVideoRenderer::Impl& se
 			self.dejudderAhead.Count(Reason::Layout) + self.dejudderAhead.Count(Reason::SnapshotFailed) +
 			self.dejudderAhead.Count(Reason::UploadFailed) + self.dejudderAhead.Count(Reason::EstimateFailed) +
 			self.dejudderAhead.Count(Reason::NoNext) + self.dejudderAhead.Count(Reason::NotActive),
-		Dejudder::AheadSchedule::Name(self.dejudderAhead.LastReason()));
+		::Dejudder::AheadSchedule::Name(self.dejudderAhead.LastReason()));
 }
 
 void LibplaceboVideoRenderer::Impl::DejudderHold(const char* why)

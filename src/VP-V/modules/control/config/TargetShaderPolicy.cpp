@@ -10,6 +10,11 @@
 
 #include <string>
 
+namespace
+{
+	constexpr const char* CONFIG_SECTION = "shaders";
+}
+
 bool TargetShaderWhenDeclaresKeyPolicy(
 	const std::string& rawWhen,
 	const std::string& key,

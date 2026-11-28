@@ -42,6 +42,8 @@
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "dxgi.lib")
 
+bool TargetShaderWhenDeclaresKeyPolicy(const std::string&, const std::string&, bool&, std::string&);
+bool ReadTargetShaderCinemaOnlyPolicy(const ConfigFile&, const std::string&, bool&);
 
 namespace
 {
@@ -602,13 +604,10 @@ bool MatchesTargetShaderWhen(const std::string& rawWhen,
 }
 
 
-bool TargetShaderWhenDeclaresKeyPolicy(const std::string& rawWhen, const std::string& key, bool& declares, std::string& reason);
-bool ReadTargetShaderCinemaOnlyPolicy(const ConfigFile& config, const std::string& section, bool& cinemaOnly);
-
 bool TargetShaderWhenDeclaresKey(const std::string& rawWhen,
 	const std::string& key, bool& declares, std::string& reason)
 {
-	return TargetShaderWhenDeclaresKeyPolicy(rawWhen, key, declares, reason);
+	return ::TargetShaderWhenDeclaresKeyPolicy(rawWhen, key, declares, reason);
 }
 
 
@@ -1466,7 +1465,7 @@ ShaderRule LoadTargetRule(const ConfigFile& config, const std::string& name,
 	else if (backend == ShaderRendererBackend::LIBPLACEBO)
 	{
 		LoadShaderParameters(config, section, rule);
-		if (!ReadTargetShaderCinemaOnlyPolicy(config, section, rule.cinemaOnly))
+		if (!::ReadTargetShaderCinemaOnlyPolicy(config, section, rule.cinemaOnly))
 			rule.valid = false;
 	}
 	std::string stage = "pre_resize";

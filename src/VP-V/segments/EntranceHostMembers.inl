@@ -95,7 +95,7 @@ bool Vpv::HostAccess::ImplFn::EntranceOncePhasePicture(LibplaceboVideoRenderer::
 		self.entrance.OnceFallback("test: forced late fallback");
 		return false;
 	}
-	Dejudder::Planes a = self.vpPhaseA, b = self.vpPhaseA, out;
+	::Dejudder::Planes a = self.vpPhaseA, b = self.vpPhaseA, out;
 	a.luma = drawnA.planes[0].texture;
 	a.chroma = drawnA.planes[1].texture;
 	b.luma = drawnB.planes[0].texture;
@@ -124,7 +124,7 @@ bool Vpv::HostAccess::ImplFn::EntranceOncePhasePicture(LibplaceboVideoRenderer::
 }
 
 bool Vpv::HostAccess::ImplFn::EntranceOnceExtra(LibplaceboVideoRenderer::Impl& self, const pl_frame& image, uint64_t sequence, uint64_t nextSequence, bool interpolating,
-	const Dejudder::Planes& a, Dejudder::Planes& processedA, Dejudder::Planes& processedB, const pl_frame*& processedFrame)
+	const ::Dejudder::Planes& a, ::Dejudder::Planes& processedA, ::Dejudder::Planes& processedB, const pl_frame*& processedFrame)
 {
 	processedFrame = nullptr;
 	self.entrance.SetCurrentA(sequence);
@@ -202,6 +202,7 @@ bool Vpv::HostAccess::ImplFn::RenderCrossfadeMix(LibplaceboVideoRenderer::Impl& 
 		std::vector<const pl_hook*> mixed = self.crossfadeMixer.WithMix(parameters.hooks, parameters.num_hooks, late, weight);
 		// The mix is a texture-input PRE_OUTPUT hook: libplacebo 7.360 then drops the output
 		// encoding unless the repair runs first at OUTPUT (OutputEncodingRepair.h).
+		// VPV-FALLBACK crossfade-output-repair: OutputEncodingRepair::Needed query; disabled/failed hooks surface via ReportRenderErrors() and crossfadeMixer.Failures()
 		const pl_render_errors errors = pl_renderer_get_errors(self.renderer);
 		if (std::find(mixed.begin(), mixed.end(), self.outputEncodingRepair.Get()) == mixed.end() &&
 			OutputEncodingRepair::Needed(mixed, &errors, destination.lut ? destination.lut_type : PL_LUT_UNKNOWN))
