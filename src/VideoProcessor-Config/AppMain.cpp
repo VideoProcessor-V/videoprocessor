@@ -33,6 +33,12 @@
 #include <cstdint>
 #include <utility>
 
+namespace AppMainHelpers
+{
+    HWND FindExistingConfigurationWindow();
+    int ConfigureSandboxPreview(QApplication& app, const QString& configPath);
+}
+
 namespace
 {
 struct FoundTarget
@@ -276,12 +282,6 @@ bool ownerBelongsToProcess(quintptr owner, DWORD expectedProcessId)
     DWORD actualProcessId = 0;
     GetWindowThreadProcessId(ownerWindow, &actualProcessId);
     return actualProcessId == expectedProcessId;
-}
-
-namespace AppMainHelpers
-{
-    HWND FindExistingConfigurationWindow();
-    int ConfigureSandboxPreview(QApplication& app, const QString& configPath);
 }
 
 bool activateExistingWindow(quintptr owner, DWORD ownerProcessId)

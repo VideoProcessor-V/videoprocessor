@@ -1,8 +1,8 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-#include "ConfigEditorWindow.h"
-#include "ProfileListController.h"
+#include <VideoProcessor-Config/ConfigEditorWindow.h>
+#include <VideoProcessor-Config/ProfileListController.h>
 
 #include <RendererProfileConfig.h>
 
