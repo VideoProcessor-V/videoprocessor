@@ -1292,15 +1292,17 @@ namespace Tests
 				Assert::AreEqual(960, latchOff, L"negative control: without stepMark, stale 960x540 latch stays stuck");
 				Assert::AreEqual(uint64_t(0), cntOff.stepMark.immediateReleases);
 
-				// With stepMark ON: 2 post-t0 classical 1080p readings confirm step-up, void pre-t0 credit, and release immediately!
+				// SID fix H2 (E1c criterion 4): with stepMark ON the 2 post-t0 classical 1080p readings NO LONGER confirm (the
+				// classical-pair confirmation class failed E1c; closed gate); with flat chain lines nothing contradicts, so the
+				// latch is held exactly as with the mark off, and the ignored classical frames are counted.
 				int latchOn = -1;
 				C::EstimatorCounters cntOn;
 				runStepUp(true, latchOn, cntOn);
-				Assert::AreEqual(0, latchOn, L"confirmed step-up releases stale 960x540 latch immediately");
-				Assert::AreEqual(uint64_t(1), cntOn.stepMark.confirmedByClassical);
+				Assert::AreEqual(960, latchOn, L"gated: classical frames alone cannot release the latch after an ABR step");
+				Assert::AreEqual(uint64_t(0), cntOn.stepMark.confirmedByClassical);
 				Assert::AreEqual(uint64_t(0), cntOn.stepMark.confirmedByChain);
-				Assert::AreEqual(uint64_t(1), cntOn.stepMark.immediateReleases);
-				Assert::IsTrue(cntOn.jointLatch.releasesAbr >= 1);
+				Assert::AreEqual(uint64_t(0), cntOn.stepMark.immediateReleases);
+				Assert::IsTrue(cntOn.stepMark.classicalFramesIgnoredByGate >= 1, L"the refused classical confirmations are counted");
 			}
 
 			// (d) Unconfirmed ABR mark on steady native 4K stream times out cleanly with 0 false confirmations/entries!
@@ -1470,17 +1472,23 @@ namespace Tests
 					C::ChainEstimator est(cfg, clk.Fn());
 					est.SetSynchronous(true);
 					est.SetMode(C::EstimatorMode::On);
-					est.SetEvaluationObserver([&](const C::EvaluationDetail& d) { floorOn = d.axis[0].floorCodes; });
+					double appliedOn = 0.0;
+					est.SetEvaluationObserver([&](const C::EvaluationDetail& d) { floorOn = d.empiricalFloorCodes[0]; appliedOn = d.axis[0].floorCodes; });
 					Assert::IsTrue(est.SubmitLines(loopSnap));
 					Assert::IsTrue(floorOn > 0.95 && floorOn < 1.75, L"empirical floor measures true ~1.30 code noise on 8-in-10 link");
 					Assert::IsTrue(floorOn > 3.0 * floorOff, L"empirical floor beats hardcoded step-1 floor by > 3x");
+					// SID fix M7 (guardrail 1): no calibrated depth null for the Live statistic: the measured floor is held to shadow,
+					// the theoretical floor decides, and the hold is counted.
+					Assert::AreEqual(floorOff, appliedOn, 1e-12, L"gated: the theoretical floor still decides");
+					Assert::AreEqual(uint64_t(1), est.GetCounters().liveFloorHeldNoCalibratedNull);
 					Assert::AreEqual(uint64_t(1), est.GetCounters().empiricalFloorEvals);
 					Assert::AreEqual(uint64_t(0), est.GetCounters().empiricalFloorFallbacks);
 
 					// Visible fallback on completely constant clipped flat frame: empiricalFloorFallbacks MUST increment!
 					clk.Set(2000.0);
 					double floorFlat = 0.0;
-					est.SetEvaluationObserver([&](const C::EvaluationDetail& d) { floorFlat = d.axis[0].floorCodes; });
+					// SID fix M7: the measured (fallback) floor is the diagnostic value; the Live floor is held to shadow.
+					est.SetEvaluationObserver([&](const C::EvaluationDetail& d) { floorFlat = d.empiricalFloorCodes[0]; });
 					const C::LineSnapshot flatSnap = MakeFlatSnapshot(kUhdW, kUhdH, 512, 20, 2000000, false);
 					Assert::IsTrue(est.SubmitLines(flatSnap));
 					Assert::AreEqual(uint64_t(2), est.GetCounters().empiricalFloorEvals);
@@ -1630,8 +1638,12 @@ namespace Tests
 						static_cast<uint64_t>(10 + s), static_cast<int64_t>(s) * 1000000, 7201u + s, s == 10, 0.0, true, 0.50);
 					Assert::IsTrue(est.SubmitLines(up));
 				}
-				Assert::AreEqual(1920, est.StatusInput().latchNx, L"Phase 3: cleanly re-latches after OFF->ON toggle");
-				Assert::AreEqual(uint64_t(2), est.GetCounters().jointLatch.entriesJoint);
+				// SID fix H2: the runtime ON request is a product path and the E1c gate is closed: it is refused, counted and
+				// shown; the estimator stays cleanly unlatched (no stale state leaks from Phase 1).
+				Assert::IsFalse(est.GetJointLatchSettings().enabled, L"Phase 3: the runtime joint-latch ON request is held off by the E1c gate");
+				Assert::AreEqual(0, est.StatusInput().latchNx, L"Phase 3: no latch from a refused request");
+				Assert::AreEqual(uint64_t(1), est.GetCounters().gatedRuntimeRequests);
+				Assert::IsTrue(est.StatusLine().find("held off by measurement gate: joint latch") != std::string::npos);
 			}
 		}
 
@@ -2296,10 +2308,13 @@ namespace Tests
 							kUhdW, kUhdH, letterboxActive, 512, seq, evalTimeUs, false);
 						Assert::IsTrue(est.SubmitLines(lbFlat));
 					}
-					Assert::AreEqual(0, est.StatusInput().latchNx, L"letterbox step-up confirmed cleanly with active-dimension Ny=1608");
-					Assert::AreEqual(uint64_t(1), est.GetCounters().stepMark.confirmedByClassical);
+					// SID fix H2 (E1c criterion 4): the classical 2-frame streak no longer confirms (closed gate); with flat chain lines
+					// the latch is held and the ignored classical frames are counted.
+					Assert::AreEqual(960, est.StatusInput().latchNx, L"gated: classical frames alone do not confirm the letterbox step-up");
+					Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.confirmedByClassical);
 					Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.confirmedByChain);
-					Assert::AreEqual(uint64_t(1), est.GetCounters().stepMark.immediateReleases);
+					Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.immediateReleases);
+					Assert::IsTrue(est.GetCounters().stepMark.classicalFramesIgnoredByGate >= 1);
 				}
 
 				// In-test negative control (Rule 3): feeding the exact same letterboxed 0.5x0.5 active height (ny = 804)
@@ -3055,13 +3070,15 @@ namespace Tests
 						const C::LineSnapshot flatPost = MakeFlatSnapshot(kUhdW, kUhdH, 512, seq, tUs, false);
 						Assert::IsTrue(est.SubmitLines(flatPost));
 					}
+					// SID fix H2 (E1c criterion 4): the wiring still delivers the classical frames to the mark (counted), but the
+					// closed gate stops them from confirming: no ABR release from classical evidence.
 					const C::EstimatorCounters cntPos = est.GetCounters();
-					Assert::AreEqual(0, est.StatusInput().latchNx,
-						L"TEST-M1 negative control (a): real ChainEstimator releases immediately on 2 positive-detailAbove native frames");
-					Assert::IsTrue(cntPos.stepMark.confirmedByClassical >= 1,
-						L"TEST-M1: ChainEstimator wired cfr.positiveDetailAbove=true to confirm ABR mark");
-					Assert::IsTrue(cntPos.stepMark.immediateReleases >= 1);
-					Assert::IsTrue(cntPos.jointLatch.releasesAbr >= 1);
+					Assert::AreEqual(uint64_t(0), cntPos.stepMark.confirmedByClassical,
+						L"gated: positive-detailAbove classical frames never confirm the ABR mark");
+					Assert::IsTrue(cntPos.stepMark.classicalFramesIgnoredByGate >= 1,
+						L"TEST-M1: ChainEstimator wired cfr.positiveDetailAbove=true to the mark (counted by the gate)");
+					Assert::AreEqual(uint64_t(0), cntPos.stepMark.immediateReleases);
+					Assert::AreEqual(uint64_t(0), cntPos.jointLatch.releasesAbr);
 				}
 
 				// Also verify standalone ChainStepMark::OnClassicalFrame directly for unit isolation:
@@ -3084,11 +3101,13 @@ namespace Tests
 
 				C::StepMarkClassicalFrame f2 = f1;
 				f2.timeUs = 12 * 1000000;
+				// SID fix H2 (E1c criterion 4): classical frames never confirm while the E1c gate is closed.
 				const auto oPos = smDirect.OnClassicalFrame(f2, lctx);
-				Assert::IsTrue(oPos.action == C::StepMarkAction::ConfirmVoidAndRelease,
-					L"unit control: genuine positiveDetailAbove=true on 2 fresh frames confirms and releases promptly");
-				Assert::AreEqual(uint64_t(1), smDirect.Counters().confirmedByClassical);
-				Assert::AreEqual(uint64_t(1), smDirect.Counters().immediateReleases);
+				Assert::IsTrue(oPos.action == C::StepMarkAction::None,
+					L"unit control: gated, positiveDetailAbove=true on 2 fresh frames does not confirm");
+				Assert::AreEqual(uint64_t(0), smDirect.Counters().confirmedByClassical);
+				Assert::AreEqual(uint64_t(2), smDirect.Counters().classicalFramesIgnoredByGate);
+				Assert::AreEqual(uint64_t(0), smDirect.Counters().immediateReleases);
 			}
 
 			// Part B (H1): Single classical snapshot (same frameSeq / single SetClassicalFresh call) across 2+ chain evals
@@ -3138,6 +3157,7 @@ namespace Tests
 
 				// Same-input contrast control (b): now feed 2 genuinely DISTINCT frameSeqs (601, 602) across 2 flat evals -> DOES confirm!
 				const int64_t t1Us = static_cast<int64_t>(s) * 1000000;
+				const uint64_t ignoredBeforeB = est.GetCounters().stepMark.classicalFramesIgnoredByGate;
 				est.NoteAbrStepEvent(t1Us, +0.25, seq);
 				for (int k = 0; k < 2; ++k, ++s, ++seq)
 				{
@@ -3147,10 +3167,13 @@ namespace Tests
 					const C::LineSnapshot flatPost = MakeFlatSnapshot(kUhdW, kUhdH, 512, seq, tUs, false);
 					Assert::IsTrue(est.SubmitLines(flatPost));
 				}
-				Assert::AreEqual(0, est.StatusInput().latchNx,
-					L"contrast control (b): 2 distinct classical frameSeqs confirm and release immediately");
-				Assert::AreEqual(uint64_t(1), est.GetCounters().stepMark.confirmedByClassical);
-				Assert::AreEqual(uint64_t(1), est.GetCounters().stepMark.immediateReleases);
+				// SID fix H2 (E1c criterion 4): classical frames no longer confirm (closed gate). The de-duplication this control
+				// proves is still visible: the 2 DISTINCT frameSeqs reach the mark as 2 frames (counted by the gate).
+				Assert::AreEqual(960, est.StatusInput().latchNx, L"contrast control (b): gated, classical frames do not release");
+				Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.confirmedByClassical);
+				Assert::AreEqual(uint64_t(0), est.GetCounters().stepMark.immediateReleases);
+				Assert::AreEqual(ignoredBeforeB + 2u, est.GetCounters().stepMark.classicalFramesIgnoredByGate,
+					L"contrast control (b): 2 distinct classical frameSeqs reach the mark as 2 frames");
 
 				// TEST-L3: Legacy 7-arg SetClassicalFresh (frameSeq == 0) also deduplicates 1 snapshot across 2 evals
 				//          via updateGen (0 false confirmations), and confirms cleanly on 2 distinct 7-arg calls!
@@ -3191,7 +3214,8 @@ namespace Tests
 					Assert::AreEqual(uint64_t(0), lEst.GetCounters().stepMark.confirmedByClassical);
 					Assert::AreEqual(uint64_t(1), lEst.GetCounters().stepMark.unconfirmedTimeouts);
 
-					// 2 distinct legacy 7-arg calls across 2 flat evals -> confirms and releases immediately!
+					// 2 distinct legacy 7-arg calls across 2 flat evals reach the mark as 2 frames (SID fix H2: they no longer confirm).
+					const uint64_t lIgnoredBefore = lEst.GetCounters().stepMark.classicalFramesIgnoredByGate;
 					lEst.NoteAbrStepEvent(static_cast<int64_t>(ls) * 1000000, +0.25, lSeq);
 					for (int k = 0; k < 2; ++k, ++ls, ++lSeq)
 					{
@@ -3199,10 +3223,12 @@ namespace Tests
 						lEst.SetClassicalFresh(true, 0.5, 0.5, false);
 						Assert::IsTrue(lEst.SubmitLines(MakeFlatSnapshot(kUhdW, kUhdH, 512, lSeq, static_cast<int64_t>(ls) * 1000000, false)));
 					}
-					Assert::AreEqual(0, lEst.StatusInput().latchNx,
-						L"TEST-L3: 2 distinct legacy 7-arg SetClassicalFresh calls confirm and release immediately");
-					Assert::AreEqual(uint64_t(1), lEst.GetCounters().stepMark.confirmedByClassical);
-					Assert::AreEqual(uint64_t(1), lEst.GetCounters().stepMark.immediateReleases);
+					Assert::AreEqual(960, lEst.StatusInput().latchNx,
+						L"TEST-L3: gated, 2 distinct legacy 7-arg SetClassicalFresh calls do not release");
+					Assert::AreEqual(uint64_t(0), lEst.GetCounters().stepMark.confirmedByClassical);
+					Assert::AreEqual(uint64_t(0), lEst.GetCounters().stepMark.immediateReleases);
+					Assert::AreEqual(lIgnoredBefore + 2u, lEst.GetCounters().stepMark.classicalFramesIgnoredByGate,
+						L"TEST-L3: 2 distinct legacy calls reach the mark as 2 frames (updateGen de-duplication)");
 				}
 			}
 

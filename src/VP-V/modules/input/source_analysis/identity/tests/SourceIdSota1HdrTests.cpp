@@ -402,10 +402,14 @@ namespace Tests
 			thrPq.hdrLimitedRange = true;
 			const SR::FrameReading frDarkPq = SR::ReadFrame(darkVec, thrPq);
 			const SR::FrameReading frBrightPq = SR::ReadFrame(brightVec, thrPq);
-			Assert::IsTrue(frDarkPq.quantisationFloor < frDarkOff.quantisationFloor - 1.5,
+			// SID fix M7 (guardrail 1): the perceptual floor is computed into hdrPerceptualFloor; with no calibrated native null
+			// (Gates::kHdrPerceptualFloorNullCalibrated closed) the W1 quantisationFloor still decides.
+			Assert::IsTrue(frDarkPq.hdrPerceptualFloor < frDarkOff.quantisationFloor - 1.5,
 				L"HDR PQ dark-shadow tile must lower perceptual quantization floor well below uniform midtone floor");
-			Assert::IsTrue(frBrightPq.quantisationFloor > frBrightOff.quantisationFloor + 1.5,
+			Assert::IsTrue(frBrightPq.hdrPerceptualFloor > frBrightOff.quantisationFloor + 1.5,
 				L"HDR PQ highlight tile must raise perceptual quantization floor well above uniform midtone floor");
+			Assert::AreEqual(frDarkOff.quantisationFloor, frDarkPq.quantisationFloor, 0.0, L"gated: the W1 floor decides (dark)");
+			Assert::AreEqual(frBrightOff.quantisationFloor, frBrightPq.quantisationFloor, 0.0, L"gated: the W1 floor decides (bright)");
 		}
 
 		// 2. High-contrast 10-bit & 12-bit HDR10 PQ and HLG upscaled edges spanning dark toe to bright highlights:

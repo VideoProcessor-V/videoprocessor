@@ -577,7 +577,10 @@ namespace Tests
 			Assert::IsTrue(cntEwaOn.ewaJincVerifications >= 1u,
 				L"ChainEstimator::Deliver with ewaJinc.enabled=true must verify 2-D radial EWA-Jinc3 plane without requiring EvidenceLevel::Frames");
 			Assert::IsTrue((recEwaOn.measured[0].reasonBits & C::kReasonEwaJincVerified) != 0u);
-			Assert::IsTrue((recEwaOn.applied[0].reasonBits & C::kReasonEwaJincVerified) != 0u);
+			// SID fix L5: the applied geometry carries the bit only while it holds an upscaled latch (one frame never latches).
+			Assert::IsTrue(recEwaOn.applied[0].state != G::LatchState::Latched, L"fixture: one frame does not latch");
+			Assert::AreEqual(uint32_t(0), recEwaOn.applied[0].reasonBits & C::kReasonEwaJincVerified,
+				L"L5: an unlatched applied axis does not report ewa-jinc");
 
 			Assert::AreEqual(uint64_t(0), cntSepOn.ewaJincVerifications,
 				L"Trap (a): ChainEstimator must NOT set ewaJincVerifications on separable Lanczos3 2-D upscale");

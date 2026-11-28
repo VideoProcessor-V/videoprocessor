@@ -21,6 +21,7 @@
 //  13. P3TwoPassExactStagePreservesDippingCandidateRecall (SID-OPT Partition B)
 #include "pch.h"
 #include "CppUnitTest.h"
+#include <VP-V/modules/input/source_analysis/identity/chain/SidGates.h>
 
 #include "ChainEstimatorFixtures.h"
 #include "W1DescaleRef.h"
@@ -1365,11 +1366,15 @@ namespace Tests
 			// Naive Tracker (ditherFloorDetailAbove = false) FALSELY reverts the valid 1080p->4K lock!
 			Assert::AreEqual(1.0, naiveTracker.Ratio(), 1e-9,
 				L"negative control: naive Tracker (ditherFloorDetailAbove=false) falsely reverts valid 1080p->4K lock on soft TPDF frames");
-			// Protected Tracker (ditherFloorDetailAbove = true) HOLDS the valid 1080p->4K lock AND counts DitherFloorStarved!
-			Assert::IsTrue(std::fabs(protTracker.Ratio() - 0.5) < 0.05,
-				L"protected Tracker (ditherFloorDetailAbove=true) holds valid 1080p->4K lock on soft TPDF frames");
-			Assert::IsTrue(protTracker.DitherFloorStarved() >= 3ULL,
-				L"protected Tracker visibly counts dither-floor starved frames");
+			// SID fix M7 (guardrail 1): with no calibrated native null for the dither-floor statistic (Gates::
+			// kDitherFloorNullCalibrated closed) the switch only COUNTS the starved frames; they stay in the window, so the
+			// protected tracker behaves like the naive one until the null exists.
+			Assert::IsFalse(SourceIdentity::Chain::Gates::kDitherFloorNullCalibrated, L"no calibrated dither-floor null yet");
+			Assert::AreEqual(1.0, protTracker.Ratio(), 1e-9,
+				L"gated: the dither-floor statistic cannot hold a lock without its own calibrated native null");
+			// Counted while the tracker still questions the 0.5 lock; once the gated tracker reverts to native nothing is in question.
+			Assert::IsTrue(protTracker.DitherFloorStarved() >= 1ULL,
+				L"protected Tracker visibly counts dither-floor starved frames (would-be)");
 			Assert::AreEqual(0ULL, naiveTracker.DitherFloorStarved());
 
 			// Phase (b): Genuine native 4K tiles containing real high-frequency detail above 0.5 Nyquist
@@ -1689,15 +1694,18 @@ namespace Tests
 				Assert::IsTrue(dOff.axis[0].floorCodes < 0.35,
 					L"negative control: naive Off uses hardcoded ~0.289 floor (> 5x below true ~1.63 TPDF noise)");
 				Assert::IsTrue(dLv.empiricalFloorMode == C::EmpiricalFloorMode::Live);
-				Assert::IsTrue(dLv.axis[0].floorCodes > 1.2 && dLv.axis[0].floorCodes < 2.2,
-					L"Live mode adapts floorCodes upward to measured ~1.63 TPDF loop noise");
-				Assert::IsTrue(dLv.axis[0].floorCodes > 4.0 * dOff.axis[0].floorCodes,
-					L"Live floor exceeds naive hardcoded step-1 floor by > 4x");
+				// SID fix M7 (guardrail 1): no depth null table is CALIBRATED for the Live statistic, so the Live floor is MEASURED
+				// (empiricalFloorCodes) but held to shadow: the theoretical floor still decides (axis floorCodes), counted.
+				Assert::IsTrue(dLv.empiricalFloorCodes[0] > 1.2 && dLv.empiricalFloorCodes[0] < 2.2,
+					L"Live mode measures the ~1.63 TPDF loop noise");
+				Assert::IsTrue(dLv.empiricalFloorCodes[0] > 4.0 * dOff.axis[0].floorCodes,
+					L"the measured floor exceeds naive hardcoded step-1 floor by > 4x");
+				Assert::AreEqual(dOff.axis[0].floorCodes, dLv.axis[0].floorCodes, 1e-12, L"gated: Live is held to shadow without a calibrated null");
 				Assert::IsFalse(dLv.empiricalFloorFallback);
 
-				Assert::IsTrue(dPr.axis[0].floorCodes > 1.2 && dPr.axis[0].floorCodes < 2.2,
-					L"SetEightBitPromotion(true) adapts floorCodes upward to measured ~1.63 TPDF loop noise");
-				Assert::IsTrue(dPr.axis[0].floorCodes > 4.0 * dOff.axis[0].floorCodes);
+				Assert::IsTrue(dPr.empiricalFloorCodes[0] > 1.2 && dPr.empiricalFloorCodes[0] < 2.2,
+					L"SetEightBitPromotion(true) measures the ~1.63 TPDF loop noise");
+				Assert::IsTrue(dPr.axis[0].floorCodes < 0.35, L"gated: eightBitPromotion's placeholder depth null keeps the theoretical floor");
 			}
 
 			Assert::AreEqual(uint64_t(0), cntOff.empiricalFloorEvals);
@@ -1830,7 +1838,8 @@ namespace Tests
 				Assert::IsTrue(c3.empiricalFloorFallbacks >= 4);
 				Assert::IsTrue(lastDet.empiricalFloorValid[0] && lastDet.empiricalFloorCodes[0] > 1.2);
 				Assert::IsTrue(lastDet.empiricalFloorFallback);
-				Assert::IsTrue(lastDet.axis[0].floorCodes > 1.2, L"partial-axis preserves valid noisy X measurement");
+				// SID fix M7: the valid X measurement is kept (empiricalFloorCodes above) but held to shadow (no calibrated null).
+				Assert::IsTrue(lastDet.axis[0].floorCodes < 0.35, L"gated: partial-axis X measurement does not replace the theoretical floor");
 
 				// Healthy contrast (both axes noisy): zero new fallbacks!
 				clk.Set(4000.0);
@@ -4488,7 +4497,9 @@ namespace Tests
 			Assert::IsTrue(est.SubmitLines(loopSnap2));
 			Assert::IsTrue(det.empiricalFloorMode == C::EmpiricalFloorMode::Live,
 				L"L3: SetEdgeStatsSettings(es, false) must not silently clobber explicit Live mode");
-			Assert::IsTrue(det.axis[0].floorCodes > 0.95, L"Live adapts axis floorCodes to ~1.30 loop noise");
+			// SID fix M7: the explicit Live mode is preserved (above) and MEASURES ~1.30, held to shadow without a calibrated null.
+			Assert::IsTrue(det.empiricalFloorCodes[0] > 0.95, L"Live measures the ~1.30 loop noise");
+			Assert::IsTrue(det.axis[0].floorCodes < 0.35, L"gated: the theoretical floor decides");
 
 			// 3. Explicit Off mode cleanly disables empirical floor:
 			est.SetEmpiricalFloorMode(C::EmpiricalFloorMode::Off);
@@ -4503,7 +4514,8 @@ namespace Tests
 			Assert::IsTrue(est.SubmitLines(loopSnap4));
 			Assert::IsTrue(det.empiricalFloorMode == C::EmpiricalFloorMode::Live,
 				L"L3: SetEdgeStatsSettings(es, true) transitions cleanly to Live");
-			Assert::IsTrue(det.axis[0].floorCodes > 0.95);
+			Assert::IsTrue(det.empiricalFloorCodes[0] > 0.95);
+			Assert::IsTrue(det.axis[0].floorCodes < 0.35, L"gated: held to shadow (SID fix M7)");
 		}
 
 		// 19. Opus MED-1 (Red-First): Grainy native 10-bit and 12-bit streams (continuous codes, step == 1,

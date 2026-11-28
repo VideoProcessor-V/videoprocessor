@@ -1,0 +1,572 @@
+/*
+ * Copyright(C) 2026 VP-V contributors
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+// SID fix tests (2026-11-28, closes the Claude opus audit of gemini/source-id @ bdf62b58f). Every test drives production code:
+// ChainEstimator, ChainJointLatch, ChainStepMark, EvidenceLog, CaptureTrackerReferenceDetails, Pipeline, core/Radix2Fft.
+// Red-green: each test FAILS on the mutant build that keeps the new API but restores the audited behaviour (fix log, mutant run),
+// and passes at the fix tip.
+#include "pch.h"
+#include "CppUnitTest.h"
+
+#include "ChainEstimatorFixtures.h"
+
+#include <VP-V/core/Radix2Fft.h>
+#include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceIdPipeline.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainEvidenceLog.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainJointLatch.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/ChainStepMark.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/SidGates.h>
+#include <VP-V/modules/scaling/geometry/SourceGeometrySet.h>
+
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace Tests
+{
+	namespace SidFix
+	{
+		namespace C = SourceIdentity::Chain;
+		namespace G = SourceIdentity::Geometry;
+
+		constexpr int kW = 1920, kH = 1080;
+
+		inline C::JointLatchSettings JointOn()
+		{
+			C::JointLatchSettings s;
+			s.enabled = true;
+			return s;
+		}
+
+		inline int64_t Us(double sec) { return static_cast<int64_t>(sec * 1e6); }
+
+		// A joint-latch input at time t on a 1920x1080 raster (nothing proposed).
+		inline C::JointLatchInput In(double sec)
+		{
+			C::JointLatchInput in;
+			in.timeUs = Us(sec);
+			in.rasterW = kW;
+			in.rasterH = kH;
+			return in;
+		}
+
+		// Witness A reads 960x540 (a conventional pair), B has current-shot credit `credit` x c1 on that pair after `dwell` s.
+		inline void TwoWitness(C::JointLatchInput& in, double credit, double dwell)
+		{
+			in.classicalValid = true;
+			in.classicalNx = 960; in.classicalNxDenom = kW;
+			in.classicalNy = 540; in.classicalNyDenom = kH;
+			in.currentShotDwellSec = dwell;
+			in.currentShotCreditX = in.currentShotCreditY = credit * in.c1;
+			in.currentShotNewestCreditUs = in.timeUs;
+		}
+
+		// B alone holds a confident 960x540 pair over `shots` shots with LLR `llr` x c1.
+		inline void ChainPair(C::JointLatchInput& in, double llr, int shots)
+		{
+			in.haveChainPair = true;
+			in.chainNx = 960; in.chainNxDenom = kW;
+			in.chainNy = 540; in.chainNyDenom = kH;
+			in.chainLlrX = in.chainLlrY = llr * in.c1;
+			in.chainShots = shots;
+			in.chainInformative = true;
+		}
+
+		inline bool IsEntry(C::JointLatchEvent e) { return e == C::JointLatchEvent::EnteredChainAlone || e == C::JointLatchEvent::EnteredJoint; }
+
+		// ---- M4 reference: the private stage-layout FFT the shared unit replaced (verbatim arithmetic of the three copies) ----
+		inline void OldStageFft(std::vector<double>& re, std::vector<double>& im)
+		{
+			const size_t n = re.size();
+			std::vector<size_t> bitRev(n, 0u);
+			for (size_t i = 1, j = 0; i < n; ++i)
+			{
+				size_t bit = n >> 1;
+				for (; (j & bit) != 0u; bit >>= 1)
+					j ^= bit;
+				j ^= bit;
+				bitRev[i] = j;
+			}
+			std::vector<double> twRe(n - 1), twIm(n - 1);
+			const double kPi = 3.14159265358979323846;
+			for (size_t len = 2; len <= n; len <<= 1)
+			{
+				const size_t halfLen = len >> 1;
+				const size_t offset = halfLen - 1;
+				const double angStep = -2.0 * kPi / static_cast<double>(len);
+				for (size_t j = 0; j < halfLen; ++j)
+				{
+					const double ang = angStep * static_cast<double>(j);
+					twRe[offset + j] = std::cos(ang);
+					twIm[offset + j] = std::sin(ang);
+				}
+			}
+			for (size_t i = 1; i < n; ++i)
+			{
+				const size_t j = bitRev[i];
+				if (i < j)
+				{
+					std::swap(re[i], re[j]);
+					std::swap(im[i], im[j]);
+				}
+			}
+			for (size_t len = 2; len <= n; len <<= 1)
+			{
+				const size_t halfLen = len >> 1;
+				const size_t offset = halfLen - 1;
+				for (size_t start = 0; start < n; start += len)
+					for (size_t j = 0; j < halfLen; ++j)
+					{
+						const double wr = twRe[offset + j], wi = twIm[offset + j];
+						const size_t u = start + j, v = u + halfLen;
+						const double vr = re[v] * wr - im[v] * wi;
+						const double vi = re[v] * wi + im[v] * wr;
+						const double ur = re[u], ui = im[u];
+						re[u] = ur + vr; im[u] = ui + vi;
+						re[v] = ur - vr; im[v] = ui - vi;
+					}
+			}
+		}
+	}
+
+	using namespace SidFix;
+
+	TEST_CLASS(SidFixTests)
+	{
+	public:
+		// ---- H2: the joint latch is hard-disabled on every runtime path until E1c passes ---------------------------------------
+		TEST_METHOD(H2_JointLatchRuntimeSettersAreHeldOffByTheE1cGate)
+		{
+			using namespace SidFix;
+			Assert::IsFalse(C::Gates::kJointLatchE1cPassed, L"E1c has not passed: the gate is closed");
+			ChainFx::ManualClock clock;
+			C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
+			est.SetJointLatchSettings(JointOn());
+			Assert::IsFalse(est.GetJointLatchSettings().enabled, L"a runtime setter cannot switch the joint latch on");
+			Assert::AreEqual<uint64_t>(1, est.GetCounters().gatedRuntimeRequests, L"the refusal is counted");
+			Assert::IsTrue(est.StatusLine().find("held off by measurement gate: joint latch") != std::string::npos, L"and shown on the status line");
+			// The monitor's setter (the product path a Config key would use) goes through the same gate.
+			SourceResolutionMonitor::Monitor mon;
+			mon.SetChainJointLatch(JointOn());
+			Assert::IsFalse(mon.ChainEstimatorRef().GetJointLatchSettings().enabled, L"the monitor path is held off too");
+			// Construction settings are the offline-evaluation path: honoured, and labelled.
+			C::EstimatorSettings evalCfg;
+			evalCfg.jointLatch.enabled = true;
+			C::ChainEstimator evalEst(evalCfg, clock.Fn());
+			Assert::IsTrue(evalEst.StatusLine().find("EVALUATION ONLY") != std::string::npos, L"evaluation construction is visible");
+		}
+
+		// ---- H3: the SOTA detectors stay off on every runtime path ----------------------------------------------------------------
+		TEST_METHOD(H3_SotaRuntimeSettersAreHeldOff)
+		{
+			ChainFx::ManualClock clock;
+			C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
+			C::HdrNoiseSettings hdr; hdr.enabled = true;
+			C::NeuralSrSettings nsr; nsr.enabled = true;
+			C::InterlacedSettings intl; intl.enabled = true;
+			C::StaticPatchRankSettings rank; rank.enabled = true;
+			C::EwaJincSettings ewa; ewa.enabled = true;
+			est.SetHdrNoiseSettings(hdr);
+			est.SetNeuralSrSettings(nsr);
+			est.SetInterlacedSettings(intl);
+			est.SetStaticPatchRankSettings(rank);
+			est.SetEwaJincSettings(ewa);
+			Assert::AreEqual<uint64_t>(5, est.GetCounters().gatedRuntimeRequests, L"all five SOTA requests are refused and counted");
+			const std::string st = est.StatusLine();
+			Assert::IsTrue(st.find("SOTA #2 neural SR") != std::string::npos && st.find("SOTA #5 EWA-Jinc") != std::string::npos, L"and named");
+		}
+
+		// ---- H2 / E1c criterion (4): classical frames never confirm an ABR step mark -----------------------------------------------
+		TEST_METHOD(H2_StepMarkClassicalPairNeverConfirms)
+		{
+			C::StepMarkSettings s;
+			s.enabled = true;
+			s.classicalPairConfirm = true;   // even switched on, the closed E1c gate holds it
+			C::ChainStepMark sm(s);
+			C::StepMarkLatchContext ctx;
+			ctx.latched = true;
+			ctx.nx = 960; ctx.Nx = 1920; ctx.ny = 540; ctx.Ny = 1080;
+			sm.OnAbrStep(10000000, -0.25);
+			Assert::IsTrue(sm.IsPending());
+			for (int i = 0; i < 4; ++i)
+			{
+				C::StepMarkClassicalFrame f;
+				f.timeUs = 10000000 + 500000 * (i + 1);
+				f.informative = true;
+				f.hasPair = true;
+				f.nx = 480; f.Nx = 1920; f.ny = 270; f.Ny = 1080;   // another conventional size (1/4), fresh every frame
+				f.rasterW = 1920; f.rasterH = 1080;
+				const C::StepMarkOutput o = sm.OnClassicalFrame(f, ctx);
+				Assert::IsTrue(o.reason != C::StepMarkReason::ConfirmedByClassicalPair, L"the E1c quality-proxy class never confirms");
+				Assert::IsTrue(o.action == C::StepMarkAction::None, L"no void / release from classical frames");
+			}
+			Assert::AreEqual<uint64_t>(0, sm.Counters().confirmedByClassical);
+			Assert::AreEqual<uint64_t>(4, sm.Counters().classicalFramesIgnoredByGate, L"visibly counted");
+			// The chain-contradiction path (0 false confirmations in E1c) still confirms.
+			C::TentativeEvalRecord rec;
+			rec.timeUs = 12500000;
+			rec.chainContradicts = true;
+			const C::StepMarkOutput o = sm.OnChainEvaluation(rec, ctx);
+			Assert::IsTrue(o.reason == C::StepMarkReason::ConfirmedByChainContradiction);
+		}
+
+		// ---- H2 / E1c criterion (1) + L2: joint entry never uses pre-step or other-shot evidence --------------------------------
+		TEST_METHOD(H2_JointEntryRefusesPreStepAndOtherShotEvidence)
+		{
+			using namespace SidFix;
+			// (a) the E1c failure: the chain shot began (5 s) before an ABR mark (10 s); A is fresh (12 s).
+			{
+				C::ChainJointLatch jl(JointOn());
+				C::JointLatchInput in = In(12.0);
+				TwoWitness(in, 1.0, 7.0);
+				in.currentShotStartUs = Us(5.0);
+				in.lastAbrMarkUs = Us(10.0);
+				in.classicalTimeUs = Us(12.0);
+				const C::JointLatchOutput o = jl.Step(in);
+				Assert::IsFalse(o.latched, L"credit gathered across a step does not enter");
+				Assert::IsTrue(o.reason == C::JointLatchReason::PreStepEvidence);
+				Assert::AreEqual<uint64_t>(1, jl.Counters().preStepEvidenceRefused);
+			}
+			// (b) A's row predates the step although the shot started after it.
+			{
+				C::ChainJointLatch jl(JointOn());
+				C::JointLatchInput in = In(16.0);
+				TwoWitness(in, 1.0, 4.0);
+				in.currentShotStartUs = Us(12.0);
+				in.lastAbrMarkUs = Us(11.0);
+				in.classicalTimeUs = Us(10.5);
+				Assert::IsFalse(jl.Step(in).latched, L"A from before the step");
+			}
+			// (c) L2: A from the previous shot (no mark at all).
+			{
+				C::ChainJointLatch jl(JointOn());
+				C::JointLatchInput in = In(16.0);
+				TwoWitness(in, 1.0, 4.0);
+				in.currentShotStartUs = Us(12.0);
+				in.classicalTimeUs = Us(11.0);
+				Assert::IsFalse(jl.Step(in).latched, L"A straddles a cut");
+			}
+			// Control: all evidence after the mark and inside the shot enters.
+			{
+				C::ChainJointLatch jl(JointOn());
+				C::JointLatchInput in = In(16.0);
+				TwoWitness(in, 1.0, 4.0);
+				in.currentShotStartUs = Us(12.0);
+				in.lastAbrMarkUs = Us(11.0);
+				in.classicalTimeUs = Us(15.5);
+				const C::JointLatchOutput o = jl.Step(in);
+				Assert::IsTrue(o.latched && o.event == C::JointLatchEvent::EnteredJoint, L"the control enters: the refusals above are not vacuous");
+			}
+		}
+
+		// ---- M6: overlays and starvation releases keep the established-stream bar --------------------------------------------
+		TEST_METHOD(M6_MenuHoldAndStarvationKeepTheEarnedBar)
+		{
+			using namespace SidFix;
+			{
+				C::ChainJointLatch jl(JointOn());
+				for (int t = 0; t <= 200; ++t)
+					jl.Step(In(t));
+				const double c1 = In(0).c1;
+				Assert::AreEqual(2.0 * c1, jl.Bar(Us(200.0), c1), 1e-9, L"fixture: 200 s of stable stream earned the grown bar");
+				C::JointLatchInput menu = In(201.0);
+				menu.menuHold = true;
+				jl.Step(menu);
+				Assert::AreEqual(2.0 * c1, jl.Bar(Us(202.0), c1), 1e-9, L"a pause menu is not a material change: the bar is kept");
+				Assert::AreEqual(1.0, jl.JointFraction(Us(202.0)), 1e-9, L"and the joint fraction");
+			}
+			{
+				C::ChainJointLatch jl(JointOn());
+				C::JointLatchInput e = In(0.0);
+				ChainPair(e, 2.0, 2);
+				Assert::IsTrue(jl.Step(e).latched, L"fixture: chain-alone entry");
+				double releasedAt = -1.0;
+				C::JointLatchEvent cause = C::JointLatchEvent::None;
+				for (int t = 1; t <= 400 && releasedAt < 0; ++t)
+				{
+					C::JointLatchInput in = In(t);
+					in.shotBoundary = (t % 30) == 0;
+					const C::JointLatchOutput o = jl.Step(in);
+					if (C::JointLatchEventIsRelease(o.event))
+					{
+						releasedAt = t;
+						cause = o.event;
+					}
+				}
+				Assert::IsTrue(releasedAt > 0 && releasedAt <= 181.0, L"fixture: a starved latch releases within the 180 s guarantee");
+				Assert::IsTrue(cause != C::JointLatchEvent::ReleasedNative && cause != C::JointLatchEvent::ReleasedReset);
+				const double c1 = In(0).c1;
+				Assert::IsTrue(jl.Bar(Us(releasedAt + 1.0), c1) > 1.5 * c1, L"re-entry after a starvation release starts at the bar the stream earned");
+			}
+		}
+
+		// ---- M6: one simulated hour in each direction, driving ChainJointLatch::Step at a 1 s cadence ----------------------
+		TEST_METHOD(M6_OneHourAntiFlapBothDirections)
+		{
+			using namespace SidFix;
+			// (a) A stable NATIVE hour: every 300 s a pause menu (5 s), then a 20 s two-witness misreading burst (A reads 960x540,
+			// B has 0.6 c1 current-shot credit) plus a chain-alone burst (1.2 c1 over 2 shots). Nothing may enter.
+			{
+				C::ChainJointLatch jl(JointOn());
+				int entries = 0;
+				for (int t = 0; t < 3600; ++t)
+				{
+					C::JointLatchInput in = In(t);
+					in.shotBoundary = (t % 45) == 0;
+					const int phase = t % 300;
+					if (t >= 300 && phase >= 290)
+						in.menuHold = true;
+					else if (t >= 300 && phase < 20)
+					{
+						TwoWitness(in, 0.6, 5.0);
+						in.classicalTimeUs = in.timeUs;
+						in.currentShotStartUs = in.timeUs - Us(5.0);
+						ChainPair(in, 1.2, 2);
+					}
+					if (IsEntry(jl.Step(in).event))
+						++entries;
+				}
+				Assert::AreEqual(0, entries, L"an hour into a stable native stream, menus and short misreadings never latch it (OD 11-08 23:25)");
+			}
+			// (b) A true UPSCALE hour: fresh chain proof every 10 s; a pause menu (3 s) every 600 s. The latch drops only for the
+			// menus (R7) and resumes after each one; no other release, latched >= 99 % of the hour.
+			{
+				C::ChainJointLatch jl(JointOn());
+				C::JointLatchInput e = In(0.0);
+				ChainPair(e, 2.0, 2);
+				Assert::IsTrue(jl.Step(e).latched);
+				int releases = 0, menuReleases = 0, latchedSec = 0;
+				for (int t = 1; t < 3600; ++t)
+				{
+					C::JointLatchInput in = In(t);
+					in.shotBoundary = (t % 45) == 0;
+					in.chainInformative = true;
+					in.rawX = in.rawY = 0.1;
+					if (t % 10 == 0)
+					{
+						in.gainX = in.gainY = 0.3 * in.c1;
+						in.gainTimeX = in.gainTimeY = in.timeUs;
+					}
+					const int phase = t % 600;
+					if (t >= 600 && phase < 3)
+						in.menuHold = true;
+					else
+						ChainPair(in, 1.2, 2);   // the chain keeps reading the pair (below the grown bar, above the base bar)
+					const C::JointLatchOutput o = jl.Step(in);
+					if (C::JointLatchEventIsRelease(o.event))
+					{
+						++releases;
+						if (o.event == C::JointLatchEvent::ReleasedMenu)
+							++menuReleases;
+					}
+					if (o.latched)
+						++latchedSec;
+				}
+				Assert::AreEqual(menuReleases, releases, L"a true upscale releases only for the menus");
+				Assert::AreEqual(5, menuReleases);
+				Assert::IsTrue(latchedSec >= 3564, L"and stays latched >= 99 % of the hour (no flicker, OD 11-08 23:35)");
+				Assert::AreEqual<uint64_t>(5, jl.Counters().menuResumes, L"each menu is followed by a resume of the same pair");
+			}
+		}
+
+		// ---- M7: the Live empirical floor needs a calibrated null for its own statistic ---------------------------------------
+		TEST_METHOD(M7_LiveEmpiricalFloorIsHeldToShadowWithoutACalibratedNull)
+		{
+			auto run = [](C::EmpiricalFloorMode mode, uint64_t* held) {
+				C::EstimatorSettings s;
+				s.empiricalFloorMode = mode;
+				ChainFx::ManualClock clock;
+				C::ChainEstimator est(s, clock.Fn());
+				est.SetSynchronous(true);
+				est.SetMode(C::EstimatorMode::Shadow);
+				const ChainFx::Plane p = ChainFx::MakePlane(1920, 1080, 21, 4);   // an 8-bit ladder: the measured floor differs from theory
+				std::string trace;
+				for (int i = 0; i < 24; ++i)
+				{
+					const double t = 0.5 * i;
+					clock.Set(t * 1000.0);
+					ChainFx::Feed(est, p, static_cast<uint64_t>(i) + 1, t);
+					G::Record rec;
+					if (est.Held().ReadLatest(0, rec))
+					{
+						const G::Packed pk = G::Pack(rec);
+						trace.append(reinterpret_cast<const char*>(pk.bytes), G::kRecordBytesMax);
+					}
+				}
+				if (held)
+					*held = est.GetCounters().liveFloorHeldNoCalibratedNull;
+				est.Stop();
+				return trace;
+			};
+			uint64_t held = 0;
+			const std::string off = run(C::EmpiricalFloorMode::Off, nullptr);
+			const std::string live = run(C::EmpiricalFloorMode::Live, &held);
+			Assert::IsTrue(held > 0, L"the Live floor was measured and held (counted)");
+			Assert::IsTrue(off == live, L"without a calibrated null the Live floor cannot change a published record");
+		}
+
+		// ---- M5: candidate ratios come from the scaling module, never from a private list ----------------------------------
+		TEST_METHOD(M5_ReferenceRatiosComeOnlyFromTheScalingModule)
+		{
+			const SourceResolution::Tracker t, h, v;
+			const SourceResolutionMonitor::ClassicalRefDetailSnapshot snap =
+				SourceResolutionMonitor::CaptureTrackerReferenceDetails(t, h, v, 3840, 2160, false, nullptr);
+			Assert::IsTrue(!snap.entries.empty(), L"fixture: the published geometries give candidate ratios");
+			std::size_t count = 0;
+			const Scaling::GeometrySet::Geometry* geoms = Scaling::GeometrySet::Geometries(count);
+			for (const SourceResolutionMonitor::ClassicalRefDetailSnapshot::Entry& e : snap.entries)
+			{
+				bool published = false;
+				for (std::size_t gi = 0; gi < count && !published; ++gi)
+				{
+					double rx[2], ry[2];
+					const int forms = Scaling::GeometrySet::RatioForms(geoms[gi], 3840, 2160, rx, ry);
+					for (int f = 0; f < forms; ++f)
+						if (std::fabs(rx[f] - e.ratio) <= 1e-6 || std::fabs(ry[f] - e.ratio) <= 1e-6)
+							published = true;
+				}
+				Assert::IsTrue(published, (L"ratio not from Scaling::GeometrySet: " + std::to_wstring(e.ratio)).c_str());
+			}
+			const SourceResolutionMonitor::ClassicalRefDetailSnapshot none =
+				SourceResolutionMonitor::CaptureTrackerReferenceDetails(t, h, v, 0, 0, false, nullptr);
+			Assert::AreEqual<size_t>(0, none.entries.size(), L"no raster, no published geometries, no invented ratios");
+		}
+
+		// ---- M8: the classical-only refusal is posted once per episode, not on every evaluation -----------------------------
+		TEST_METHOD(M8_ClassicalOnlyRefusalNoticeIsPostedOnItsEdgeOnly)
+		{
+			C::EstimatorSettings cfg;
+			cfg.jointLatch.enabled = true;   // construction = the offline-evaluation path (SidGates.h)
+			ChainFx::ManualClock clock;
+			C::ChainEstimator est(cfg, clock.Fn());
+			est.SetSynchronous(true);
+			est.SetMode(C::EstimatorMode::On);
+			const ChainFx::Plane native = ChainFx::MakePlane(1920, 1080, 31, 1);   // the chain proposes no upscaled pair
+			for (int i = 0; i < 40; ++i)
+			{
+				const double t = 0.5 * i;
+				clock.Set(t * 1000.0);
+				est.SetClassicalFresh(true, 0.5, 0.5, false, false, false, false);   // A alone reads 960x540 on every frame
+				ChainFx::Feed(est, native, static_cast<uint64_t>(i) + 1, t);
+			}
+			Assert::IsTrue(est.GetCounters().jointLatch.wouldBeClassicalOnly >= 10, L"fixture: A alone proposed on many evaluations");
+			int classicalOnly = 0;
+			std::string text;
+			while (est.TakeNotice(text))
+				if (text.find("classical only") != std::string::npos)
+					++classicalOnly;
+			Assert::AreEqual(1, classicalOnly, L"one notice for the episode, not one per evaluation");
+		}
+
+		// ---- M8: the notice queue is bounded and coalesces repeats ---------------------------------------------------------
+		TEST_METHOD(M8_NoticeQueueIsBoundedAndCoalescesRepeats)
+		{
+			C::EvidenceLog log(C::EvidenceLogSettings(), nullptr, []() { return 0.0; }, []() { return std::string("20261128-000000"); });
+			for (int i = 0; i < 3600; ++i)
+				log.PostNotice("Source identity: would-be (classical only)");
+			std::string text;
+			int taken = 0;
+			while (log.TakeNotice(text))
+				++taken;
+			Assert::AreEqual(1, taken, L"an hour of the same refusal is one queued notice");
+			Assert::IsTrue(text.find("(x3600)") != std::string::npos, L"carrying its count");
+			for (int i = 0; i < 100; ++i)
+				log.PostNotice("Source identity: event " + std::to_string(i));
+			taken = 0;
+			std::string last;
+			while (log.TakeNotice(text))
+			{
+				++taken;
+				last = text;
+			}
+			Assert::IsTrue(taken <= 32, L"the queue is bounded");
+			Assert::IsTrue(last.find("older notices dropped") != std::string::npos, L"and the drops are visible");
+		}
+
+		// ---- M3: owner decision A (classical alone never switches) whenever the chain voter is wired -----------------------
+		TEST_METHOD(M3_ClassicalAloneCannotStepLowerWhileTheChainVoterIsWired)
+		{
+			auto run = [](bool wireChain) {
+				SourceIdentity::Pipeline p;
+				p.SetConsensusOn(true);
+				G::HeldState geo;   // wired but silent: the chain has no confident reading
+				if (wireChain)
+					p.SetGeometrySource(&geo);
+				SourceIdentity::Record r;
+				for (int i = 0; i < 80; ++i)
+				{
+					SourceIdentity::FrameInput in;
+					in.seq = static_cast<uint64_t>(i + 1);
+					in.timeUs = static_cast<int64_t>(i + 1) * 500000;
+					in.streamKey = 1;
+					in.deliveredRatio = 1.0;
+					in.apl = 0.4;
+					in.nativeHeight = 1080;
+					in.classical.reading = true;
+					in.classical.bitrateQuality = 0.95;
+					in.classical.kernel = -1;
+					in.classical.declaredRatio = i >= 20 ? 0.5 : 1.0;
+					in.classical.confidence = i >= 20 ? 0.9 : 0.0;
+					in.classical.axisRatioX = in.classical.axisRatioY = i >= 20 ? 0.5 : 1.0;
+					in.classical.axisConfidence = i >= 20 ? 0.9 : 0.0;
+					r = p.Push(in);
+				}
+				return r;
+			};
+			const SourceIdentity::Record alone = run(false);
+			Assert::IsTrue(alone.ratioH < 0.99f, L"control: with no chain voter the W1 classical-only consensus still re-bases");
+			const SourceIdentity::Record wired = run(true);
+			Assert::AreEqual(1.0f, wired.ratioH, L"with the chain voter wired, classical alone never steps the axis lower");
+			Assert::AreEqual(1.0f, wired.ratioV);
+		}
+
+		// ---- M4: one shared FFT unit, bit-identical to the copies it replaced ----------------------------------------------
+		TEST_METHOD(M4_SharedFftIsBitIdenticalToTheReplacedCopies)
+		{
+			namespace F = VpCore::Radix2Fft;
+			for (size_t n : { size_t(64), size_t(256), size_t(1024) })
+			{
+				std::vector<double> re(n), im(n, 0.0);
+				uint32_t x = 12345u + static_cast<uint32_t>(n);
+				for (size_t i = 0; i < n; ++i)
+				{
+					x = x * 1664525u + 1013904223u;
+					re[i] = static_cast<double>(x >> 8) / 16777216.0 - 0.5;
+				}
+				std::vector<double> oRe = re, oIm = im;
+				SidFix::OldStageFft(oRe, oIm);
+				F::Plan plan;
+				plan.Ensure(n);
+				std::vector<double> sRe = re, sIm = im;
+				plan.Forward(sRe.data(), sIm.data());
+				Assert::AreEqual(0, std::memcmp(oRe.data(), sRe.data(), n * sizeof(double)), L"forward re: bit-identical");
+				Assert::AreEqual(0, std::memcmp(oIm.data(), sIm.data(), n * sizeof(double)), L"forward im: bit-identical");
+				// Against the definition (naive DFT) and the inverse round trip.
+				const double kPi = 3.14159265358979323846;
+				for (size_t k = 0; k < n; k += n / 8)
+				{
+					double dr = 0.0, di = 0.0;
+					for (size_t i = 0; i < n; ++i)
+					{
+						dr += re[i] * std::cos(-2.0 * kPi * k * i / n);
+						di += re[i] * std::sin(-2.0 * kPi * k * i / n);
+					}
+					Assert::AreEqual(dr, sRe[k], 1e-9);
+					Assert::AreEqual(di, sIm[k], 1e-9);
+				}
+				plan.InverseScaled(sRe.data(), sIm.data());
+				for (size_t i = 0; i < n; ++i)
+				{
+					Assert::AreEqual(re[i], sRe[i], 1e-12);
+					Assert::AreEqual(0.0, sIm[i], 1e-12);
+				}
+			}
+		}
+	};
+}
