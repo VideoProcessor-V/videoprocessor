@@ -5,6 +5,7 @@
 // Pure C++14, deterministic: fixed loop orders, double sums, splitmix64, no clocks except the
 // injected Config::clock, no unordered containers, no threads.
 #include "GlobalModelFit.h"
+#include "CameraPrecision.h"
 #include "PhotometricVerdict.h"
 #include <VP-V/core/Ramp.h>
 #include <VP-V/core/RobustStats.h>
@@ -46,7 +47,7 @@ namespace CameraModel
 		// Camfix R2F: a vector rounded to a quantum q carries an error uniform over one quantum, whose standard deviation is
 		// q / sqrt(12). R2 used q itself as the sigma: a gate 3.5 x too wide, so movers one quantum off the camera joined its inliers and
 		// biased the winner (real set crowd, nvof: 0.4 % -> 2.6 % confident-wrong).
-		// QuantumSigma / PairPrecision: GlobalModelFit.h (shared unit U28, one copy).
+		// QuantumSigma / PairPrecision: CameraPrecision.h (shared unit U28, one copy).
 
 
 		// The usable, stratified sample set of one pair (picture-centred positions).

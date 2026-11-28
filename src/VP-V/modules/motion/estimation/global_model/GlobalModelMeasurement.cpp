@@ -10,6 +10,7 @@
 #include <cstdio>
 
 #include "GlobalModelGeometry.h"
+#include "CameraPrecision.h"
 
 namespace CameraModel
 {

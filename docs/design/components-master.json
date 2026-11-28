@@ -428,6 +428,7 @@
         "src/VP-V/modules/motion/estimation/R6PipelineOverlap.h",
         "src/VP-V/modules/motion/estimation/VectorEngineFallbackSync.h",
         "src/VP-V/modules/motion/estimation/global_model/CameraMotion.h",
+        "src/VP-V/modules/motion/estimation/global_model/CameraPrecision.h",
         "src/VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h",
         "src/VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.cpp",
         "src/VP-V/modules/motion/estimation/global_model/GlobalModelFit.h",
