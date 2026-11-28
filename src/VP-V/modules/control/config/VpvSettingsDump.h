@@ -314,7 +314,7 @@ inline void VpvDumpRendererSettings(const RendererSettings& s, std::ostream& o)
 	o << "edgeBlanking=" << s.edgeBlanking.left << ',' << s.edgeBlanking.top << ',' << s.edgeBlanking.right << ',' << s.edgeBlanking.bottom << "\n";
 	Put(o, "dvDisplayMapping", s.dvDisplayMapping);
 	Put(o, "dvPostDecodeDeband", s.dvPostDecodeDeband);
-	Put(o, "upscaleRoute", s.upscaleRoute);
+	Put(o, "upscaleRoute", s.upscaleRoute); Put(o, "upscaleRouteTarget", s.upscaleRouteTarget);
 	Put(o, "upscaleSharp", s.upscaleSharp);
 	Put(o, "upscaleSafe", s.upscaleSafe);
 	Put(o, "upscaleSharpAntiring", s.upscaleSharpAntiring);

@@ -9,6 +9,12 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
+#include <VP-V/core/Products.h>
+#include <VP-V/modules/motion/estimation/P3FieldFill.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
+#include <VP-V/modules/control/config/VpvRendererFields.h>
+#include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <DebugLog.h>
@@ -130,7 +136,114 @@ namespace EntranceSegment
 		uint64_t planKey = 0;
 		uint64_t failKey = 0;
 		std::string statusLogged;
+		// Audit 2026-11-28 H7: the live terms' inputs, the products read once per source frame, the validity verdict's history.
+		Segment::Route4kInputs inputs;
+		Route4k::Terms terms;
+		uint64_t termsSequence = 0;
+		bool haveTerms = false;
+		bool haveMotionSequence = false;
+		uint64_t motionSequenceSeen = 0;
+		uint64_t cutAskedSequence = 0;
+		std::string termNoteMain;
 	};
+
+	namespace
+	{
+		// Audit 2026-11-28 H7 (refs/123 N1.3: inputs only from shared products, each Acquired once per frame): the route's
+		// edge (kEdgeMap default variant), grain (kP10gGrainLevel) and motion (kP3AnalysisField + kRefinedField) inputs for
+		// source frame `seq`, with the same vector-validity verdict as the end placement (MotionDiscontinuity).
+		void GatherRoute4kTerms(Segment::Route4kInputs const& in, uint64_t seq, int deliveredW, int deliveredH,
+			Route4k::Terms& t, bool& haveMotionSequence, uint64_t& motionSequenceSeen, uint64_t& cutAskedSequence)
+		{
+			t = Route4k::Terms();
+			t.edgeLo = in.edgeLo; t.edgeHi = in.edgeHi;
+			t.grainLo = in.grainLo; t.grainHi = in.grainHi; t.grainFloor = in.grainFloor;
+			t.motionStrength = in.motionStrength; t.motionSpeedLo = in.motionSpeedLo; t.motionSpeedHi = in.motionSpeedHi;
+			t.motionFloor = in.motionFloor; t.motionSmoothMs = in.motionSmoothMs;
+			t.bitrate = static_cast<float>(in.bitrateScale);
+			t.frameSeconds = static_cast<float>(in.frameSeconds > 0.0 && std::isfinite(in.frameSeconds) ? in.frameSeconds : 0.0);
+			t.sequence = seq;
+			t.deliveredW = deliveredW;
+			t.deliveredH = deliveredH;
+			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
+			if (!fm.Valid())
+			{
+				t.edgeCause = t.grainCause = t.motionCause = "no skeleton memo for this renderer";
+				return;
+			}
+			const uint64_t s = seq != 0 ? seq : fm.seq;
+			{
+				const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kEdgeMap, s, VpSkeleton::AcquireForm::Gpu);
+				if (r.Ok() && r.gpu.Valid() && r.gpu.resource != nullptr)
+				{
+					t.edgeMap = static_cast<pl_tex>(r.gpu.resource);
+					t.edgePin = r.pin;
+				}
+				else
+					t.edgeCause = std::string("kEdgeMap ") + (r.Ok() ? "has no GPU texture" : VpSkeleton::Token(r.cause));
+			}
+			{
+				const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP10gGrainLevel, s, VpSkeleton::AcquireForm::Gpu);
+				if (r.Ok() && r.gpu.Valid() && r.gpu.resource != nullptr)
+				{
+					t.grainLevel = static_cast<pl_tex>(r.gpu.resource);
+					t.grainPin = r.pin;
+					if (const auto* gf = GrainSplit::LevelGpu::FactsOf(r))
+					{
+						if (gf->codeToEightBit > 0.0 && std::isfinite(gf->codeToEightBit))
+							t.grainCodeToEightBit = static_cast<float>(gf->codeToEightBit);
+						if (gf->blockPx > 0)
+							t.grainBlockPx = gf->blockPx;
+					}
+				}
+				else
+					t.grainCause = std::string("kP10gGrainLevel ") + (r.Ok() ? "has no GPU texture" : VpSkeleton::Token(r.cause));
+			}
+			if (!(t.motionStrength > 0.0f))
+				return;   // strength 0 = the standard blend: no motion read (zero cost)
+			bool live = false;
+			std::string why;
+			if (in.vectorsRun)
+			{
+				const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP3AnalysisField, s, VpSkeleton::AcquireForm::Gpu);
+				const VpMotion::VerifiedField* facts = VpMotion::P3FieldFactsOf(r);
+				if (r.Ok() && r.gpu.Valid() && r.gpu.resource != nullptr && facts && facts->trust)
+				{
+					t.field = static_cast<pl_tex>(r.gpu.resource);
+					t.frameTrust = facts->trust;
+					t.fieldPin = r.pin;
+					if (facts->blockSize > 0) t.fieldBlockPx = facts->blockSize;
+					if (facts->scaleToSourcePx > 0.0f && std::isfinite(facts->scaleToSourcePx)) t.fieldScaleToSourcePx = facts->scaleToSourcePx;
+					live = true;
+				}
+				else
+					why = std::string("kP3AnalysisField ") + (!r.Ok() ? VpSkeleton::Token(r.cause) :
+						(r.gpu.resource == nullptr ? "has no GPU texture" : "has no frame trust"));
+			}
+			const char* verdict = AdaptiveDownscaleStage::MotionDiscontinuity(in.vectorsRun, false, live, haveMotionSequence,
+				motionSequenceSeen, s);
+			haveMotionSequence = true;
+			motionSequenceSeen = s;
+			t.vectorsValid = verdict == nullptr;
+			if (verdict != nullptr)
+				t.motionCause = (std::string(verdict) == "no live estimate" && !why.empty()) ? why : std::string(verdict);
+			if (t.vectorsValid)
+			{
+				const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kRefinedField, s, VpSkeleton::AcquireForm::Gpu);
+				if (r.Ok() && r.gpu.Valid() && r.gpu.resource != nullptr)
+				{
+					t.refined = static_cast<pl_tex>(r.gpu.resource);
+					t.refinedPin = r.pin;
+				}
+				if (cutAskedSequence != s)
+				{
+					const AdaptiveDownscale::CutVerdict cv = AdaptiveDownscale::SceneCutSource()(cutAskedSequence, s);
+					t.cut = cv.state == AdaptiveDownscale::CutVerdict::State::Known && cv.cut;
+					cutAskedSequence = s;
+				}
+			}
+		}
+	}
 
 	Segment::Segment(Host& host, const Bindings& bindings)
 		: host(host), b(bindings), route4k(new Route4kState()),
@@ -170,8 +283,30 @@ namespace EntranceSegment
 			route4k.reset(new Route4kState());
 		Route4k::Config cfg;
 		cfg.mode = Route4k::ParseMode(mode);
-		(void)Route4k::ParseKernel(sharp, cfg.sharpFilter);
-		(void)Route4k::ParseKernel(safe, cfg.safeFilter);
+		// Audit 2026-11-28 M4: each branch from its own list (a sharp token as the alias-safe branch, or the reverse, keeps the
+		// role's default); the end placement applies the same rule (AdaptiveDownscaleStage ParseBranches).
+		{
+			ScalerKernels::Spec k;
+			if (Route4k::ParseKernel(sharp, k) && !ScalerKernels::IsAliasSafeKind(k)) cfg.sharpFilter = k;
+			if (Route4k::ParseKernel(safe, k) && ScalerKernels::IsAliasSafeKind(k)) cfg.safeFilter = k;
+		}
+		// Audit 2026-11-28 H3: the processing raster (upscale_route_target); an unknown value keeps the default 3840x2160 raster.
+		{
+			Route4k::Target target = Route4k::Target::Processing;
+			int rw = 3840, rh = 2160;
+			if (Route4k::ParseTarget(route4k->inputs.target, target, rw, rh))
+			{
+				cfg.target = target;
+				cfg.rasterW = rw;
+				cfg.rasterH = rh;
+			}
+			else
+			{
+				cfg.target = Route4k::Target::Processing;
+				(void)Route4k::ParseTarget("3840x2160", cfg.target, cfg.rasterW, cfg.rasterH);
+			}
+		}
+		cfg.wBase = static_cast<float>(std::isfinite(route4k->inputs.wBase) ? route4k->inputs.wBase : 1.0);
 		const double ar = std::isfinite(sharpAntiring) ? (std::max)(0.0, (std::min)(1.0, sharpAntiring)) : 0.5;
 		cfg.sharpAntiring = static_cast<float>(ar);
 		// W23-NX-S1-H3 / S5-L1: keep cfg.safeAntiring at Route4k::Config's default (0.5f); sharpAntiring is sharp-branch only.
@@ -209,7 +344,8 @@ namespace EntranceSegment
 			.Add(static_cast<int>(cfg.sharpFilter.kind)).Add(cfg.sharpFilter.radius)
 			.Add(static_cast<int>(cfg.safeFilter.kind)).Add(cfg.safeFilter.radius)
 			.Add(static_cast<double>(cfg.sharpAntiring))
-			.Add(cfg.preferFloat32 ? 1 : 0);
+			.Add(cfg.preferFloat32 ? 1 : 0)
+			.Add(static_cast<int>(cfg.target)).Add(cfg.rasterW).Add(cfg.rasterH);
 		const uint64_t planKey = pk.Value();
 		if (planKey != route4k->failKey)
 			route4k->mainFailed = false;
@@ -254,6 +390,45 @@ namespace EntranceSegment
 				route4k->fallbackEngaged = false;
 			}
 		}
+	}
+
+	void Segment::PlanRoute4k(const VpvRenderer::Fields& settings, const SourceResolutionMonitor::Monitor& monitor, bool vectorsRun,
+		double frameSeconds, int deliveredW, int deliveredH, const pl_rect2df& targetCrop, int targetTexW, int targetTexH,
+		bool temporal, const pl_rect2df& sourceCrop)
+	{
+		// Audit 2026-11-28 H3 / H7: the route's processing raster and the inputs of its live terms (the end placement's keys).
+		Route4kInputs ri;
+		ri.target = settings.upscaleRouteTarget;
+		ri.wBase = settings.adaptiveUpscaleWBase;
+		ri.edgeLo = settings.adaptive.edgeLo; ri.edgeHi = settings.adaptive.edgeHi;
+		ri.grainLo = settings.adaptive.grainLo; ri.grainHi = settings.adaptive.grainHi; ri.grainFloor = settings.adaptive.grainFloor;
+		ri.motionStrength = settings.adaptive.motionStrength; ri.motionSpeedLo = settings.adaptive.motionSpeedLo;
+		ri.motionSpeedHi = settings.adaptive.motionSpeedHi; ri.motionFloor = settings.adaptive.motionFloor;
+		ri.motionSmoothMs = settings.adaptive.motionSmoothMs;
+		ri.vectorsRun = vectorsRun;
+		ri.frameSeconds = frameSeconds;
+		if (settings.lowBitrateHandling != "off")
+		{
+			const SourceResolutionMonitor::Snapshot snap = monitor.Read();
+			double quality = snap.reading ? monitor.SharedQuality(snap, SourceIdentity::QualityConsumer::AdaptiveScaling) : 1.0;
+			if (settings.lowBitrateHandling == "on") quality = (std::min)(quality, 0.4);
+			ri.bitrateScale = AdaptiveDownscale::BitrateScale(quality, settings.ssimBitrateFloor);
+		}
+		SetRoute4kInputs(ri);
+		PlanRoute4k(settings.upscaleRoute, settings.upscaleSharp, settings.upscaleSafe, settings.upscaleSharpAntiring,
+			settings.fboFloat32, deliveredW, deliveredH, targetCrop, targetTexW, targetTexH, temporal, sourceCrop);
+	}
+
+	void Segment::SetRoute4kInputs(const Route4kInputs& inputs)
+	{
+		if (!route4k)
+			route4k.reset(new Route4kState());
+		route4k->inputs = inputs;
+	}
+
+	std::string Segment::Route4kTermNote() const
+	{
+		return route4k ? route4k->termNoteMain : std::string();
 	}
 
 	void Segment::ResetRoute4k()
@@ -1650,9 +1825,20 @@ namespace EntranceSegment
 			return;
 		}
 		const int slot = (run.path == Path::Main) ? 0 : (run.path == Path::Extra ? 1 : 2);
+		// H7: the live terms, read once per source frame (an extra or the crossfade's path of the same frame reuses them).
+		if (!route4k->haveTerms || route4k->termsSequence != run.sequence || run.sequence == 0)
+		{
+			GatherRoute4kTerms(route4k->inputs, run.sequence, delivW, delivH, route4k->terms, route4k->haveMotionSequence,
+				route4k->motionSequenceSeen, route4k->cutAskedSequence);
+			route4k->termsSequence = run.sequence;
+			route4k->haveTerms = true;
+		}
 		pl_frame routed{};
 		route4k->gpuAllocated = true;
-		const bool applied = route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot);
+		const bool applied = route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot,
+			route4k->terms);
+		if (run.path == Path::Main)
+			route4k->termNoteMain = route4k->mod.TermNote();
 		const FallbackCatalog::Decision fb = route4k->mod.Fallback();
 		if (applied)
 		{

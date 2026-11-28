@@ -183,8 +183,19 @@ namespace ChromaUpscale
 	}
 
 	// C: the local linear regression of one chroma channel on the luma at the sites, plus the neighbour range.
-	// T1#3 (W4-6.3): WGIF local 3x3 vs (2r+1)^2 variance regularization (Li et al. IEEE TIP 2015) and luma-edge-weighted
-	// (a, b) aggregation (Ochotorena & Yamashita IEEE TIP 2020).
+	// T1#3 (W4-6.3): WGIF-STYLE local 3x3 vs (2r+1)^2 variance regularization and luma-edge-weighted (a, b) aggregation
+	// (Ochotorena & Yamashita IEEE TIP 2020).
+	// DESIGN CHOICE, not the cited WGIF (audit 2026-11-28 M7; Li et al. IEEE TIP 2015): the paper's edge-aware weight is
+	//   Gamma = (sigma3^2 + eps1) x mean_over_IMAGE(1 / (sigma3^2 + eps1)),
+	// which needs a whole-picture reduction pass before the regression. VP-V normalises by the REGRESSION WINDOW's own luma
+	// variance instead, Gamma = (sigma3^2 + eps1) / (sigma_win^2 + eps1), bounded to [1 / (2r+1), 2r+1]: one local pass on the
+	// GPU (no global reduction, no read-back), and the same direction as the paper (Gamma > 1 where the 3x3 is busier than the
+	// window, e.g. a thin line or fine detail: a smaller regulariser, the detail is kept; Gamma ~ 1 on a plain step and on flat
+	// or uniformly textured windows; the paper's global mean makes every edge > 1 instead). eps1 =
+	// (0.001 L)^2 is the paper's own constant (L = the code range, the `peak - 1` the caller passes). rho2 uses each channel's
+	// own regulariser (Y: the edge-aware regEps; C: eps), i.e. the regression's explained-variance share. Pinned by
+	// ChromaCflTests.WgifVariantGammaIsLocalAndBounded. Whether this regression beats Catmull-Rom chroma at all is the M2a chroma
+	// measurement (refs/123 O5): the module stays unwired (no renderer call site) until that verdict.
 	struct Regression
 	{
 		Plane a, b;        // edge-weighted guided-filter averaged

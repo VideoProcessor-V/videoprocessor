@@ -26,9 +26,9 @@ namespace OriginalPathway
 		const char* slot;   // the slot whose VP additions it removes (slots.json id)
 	};
 
-	inline const std::array<Override, 81>& Overrides()
+	inline const std::array<Override, 82>& Overrides()
 	{
-		static const std::array<Override, 81> table = { {
+		static const std::array<Override, 82> table = { {
 			{ "capture_path", "standard", "input.capture" },
 			{ "capture_upload", "render", "input.capture" },
 			{ "native_rgb_ingest", "off", "input.capture" },
@@ -79,8 +79,8 @@ namespace OriginalPathway
 			{ "nls_sampling", "bilinear", "scaling.geometry" },
 			{ "adaptive_downscale", "off", "scaling.output" },
 			{ "adaptive_upscale", "off", "scaling.output" },
-			{ "upscale_route", "off", "scaling.route_4k" }, { "upscale_sharp_antiring", "0.5", "scaling.route_4k" },
-			{ "upscale_sharp", "lanczos3", "scaling.route_4k" }, { "upscale_safe", "hermite", "scaling.route_4k" },
+			{ "upscale_route", "off", "scaling.route_4k" }, { "upscale_sharp_antiring", "0.5", "scaling.output" }, { "upscale_route_target", "3840x2160", "scaling.route_4k" },
+			{ "upscale_sharp", "lanczos3", "scaling.output" }, { "upscale_safe", "hermite", "scaling.output" },
 			{ "ssim_bitrate_aware", "off", "scaling.output" },
 			{ "downscale_light", "linear", "scaling.output" },
 			{ "fbo_float32", "off", "scaling.output" },

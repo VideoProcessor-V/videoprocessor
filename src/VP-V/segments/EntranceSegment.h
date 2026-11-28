@@ -44,6 +44,8 @@
 // motion consumers that interpolate/warp the processed A and B (EntranceOncePhasePicture,
 // EntranceOnceExtra). They reach the segment through Host and ProcessedA/ProcessedB.
 namespace VpRebase { struct Decision; }
+namespace VpvRenderer { struct Fields; }
+namespace SourceResolutionMonitor { class Monitor; }
 
 namespace EntranceSegment
 {
@@ -264,6 +266,27 @@ namespace EntranceSegment
 		// the path being left at the factors faded from; false = its re-base failed (no fade).
 		bool Run(const Request& request, pl_frame& frame);
 		void PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe, double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop, int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop = {});
+		// Audit 2026-11-28 H3 / H7: the route's processing target and the inputs of its live blend terms (the same keys as the
+		// end placement), set by the planner before PlanRoute4k on every frame. Defaults: the pre-fix display-fit target is NOT
+		// the default; "3840x2160" is (upscale_route_target).
+		struct Route4kInputs
+		{
+			std::string target = "3840x2160";   // upscale_route_target: "WxH" processing raster or "display_fit"
+			double wBase = 1.0;                  // adaptive_upscale_w_base
+			float edgeLo = 8.0f, edgeHi = 40.0f, grainLo = 2.0f, grainHi = 8.0f, grainFloor = 0.4f;   // AdaptiveDownscale::Settings
+			float motionStrength = 0.0f, motionSpeedLo = 0.1f, motionSpeedHi = 0.4f, motionFloor = 0.0f, motionSmoothMs = 250.0f;
+			double bitrateScale = 1.0;           // AdaptiveDownscale::BitrateScale of the shared quality reading
+			bool vectorsRun = true;              // motion.estimation / vector_delivery on
+			double frameSeconds = 0.0;           // the source frame period (0 = unknown: the motion term is floored, visibly)
+		};
+		void SetRoute4kInputs(const Route4kInputs& inputs);
+		// The host's call (EntrancePlanner.inl): the inputs from the settings (+ the shared bitrate quality reading of `monitor`),
+		// then PlanRoute4k with the same keys. Defined in EntranceSegment.cpp.
+		void PlanRoute4k(const VpvRenderer::Fields& settings, const SourceResolutionMonitor::Monitor& monitor, bool vectorsRun,
+			double frameSeconds, int deliveredW, int deliveredH, const pl_rect2df& targetCrop, int targetTexW, int targetTexH,
+			bool temporal, const pl_rect2df& sourceCrop);
+		// The 4K route's term note of the last Main frame (tests, status): empty when every term was live.
+		std::string Route4kTermNote() const;
 		void ResetRoute4k();
 		double PostScalingFactorX() const;
 		double PostScalingFactorY() const;

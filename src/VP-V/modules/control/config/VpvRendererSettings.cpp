@@ -262,8 +262,9 @@ namespace VpvRendererSettings
 		readChoice("downscale_light", settings.downscaleLight, { "linear", "gamma" });
 		readChoice("upscale_light", settings.upscaleLight, { "linear", "gamma" });
 		readChoice("upscale_route", settings.upscaleRoute, { "off", "rebased_only", "always_4k" });
-		readChoice("upscale_sharp", settings.upscaleSharp, { "lanczos3", "ewa_lanczossharp", "catmull_rom", "lanczos2", "lanczos4", "bicubic" });
-		readChoice("upscale_safe", settings.upscaleSafe, { "hermite", "lanczos3", "catmull_rom", "ewa_lanczossharp", "bicubic", "bilinear" });
+		readChoice("upscale_sharp", settings.upscaleSharp, { "lanczos3", "lanczos2", "lanczos4", "ewa_lanczossharp" });
+		readChoice("upscale_safe", settings.upscaleSafe, { "hermite", "catmull_rom", "mitchell" });
+		readChoice("upscale_route_target", settings.upscaleRouteTarget, { "3840x2160", "display_fit" });
 		// Hunk B4 (saturation, de-judder, repair, intent, ... )
 		if (config.TryGetString(rule.section, "saturation", raw))
 		{
@@ -1092,6 +1093,17 @@ namespace VpvRendererSettings
 	Overrides PostLoad(VpvRenderer::Fields& settings, bool presentEveryVsyncRequested, const std::string* hostChromaUpscaler)
 	{
 		Overrides overrides;
+		// Audit 2026-11-28 B1: the hybrid's branch keys reach the module's settings (both placements read one set).
+		struct BranchSync
+		{
+			VpvRenderer::Fields& s;
+			~BranchSync()
+			{
+				s.adaptive.upscaleSharp = s.upscaleSharp;
+				s.adaptive.upscaleSafe = s.upscaleSafe;
+				s.adaptive.upscaleSharpAntiring = s.upscaleSharpAntiring;
+			}
+		} branchSync{ settings };
 		if (settings.pipelineOriginalPathway)
 		{
 			ApplyOriginal(settings);
@@ -1191,6 +1203,7 @@ namespace VpvRendererSettings
 		settings.upscaleRoute = "off";                     // key=upscale_route
 		settings.upscaleSharp = "lanczos3";                // key=upscale_sharp
 		settings.upscaleSafe = "hermite";                  // key=upscale_safe
+		settings.upscaleRouteTarget = "3840x2160";         // key=upscale_route_target
 		settings.upscaleSharpAntiring = 0.5;               // key=upscale_sharp_antiring
 		settings.ssimBitrateAware = false;                 // key=ssim_bitrate_aware
 		settings.downscaleLight = "linear";                // key=downscale_light
@@ -1418,6 +1431,7 @@ namespace VpvRendererSettings
 			<< settings.upscaleRoute << '|'
 			<< settings.upscaleSharp << '|'
 			<< settings.upscaleSafe << '|'
+			<< settings.upscaleRouteTarget << '|'
 			<< settings.upscaleSharpAntiring << '|'
 			<< settings.adaptiveDownscale << '|'
 			<< settings.adaptive.wBase << '|'
@@ -1522,6 +1536,7 @@ namespace VpvRendererSettings
 		currentTransport.upscaleRoute = next.upscaleRoute;
 		currentTransport.upscaleSharp = next.upscaleSharp;
 		currentTransport.upscaleSafe = next.upscaleSafe;
+		currentTransport.upscaleRouteTarget = next.upscaleRouteTarget;
 		currentTransport.upscaleSharpAntiring = next.upscaleSharpAntiring;
 		currentTransport.adaptive = next.adaptive;
 		currentTransport.debandGrain = next.debandGrain;
@@ -1804,6 +1819,7 @@ namespace VpvRendererSettings
 		changed(current.upscaleRoute != next.upscaleRoute, "upscale_route");
 		changed(current.upscaleSharp != next.upscaleSharp, "upscale_sharp");
 		changed(current.upscaleSafe != next.upscaleSafe, "upscale_safe");
+		changed(current.upscaleRouteTarget != next.upscaleRouteTarget, "upscale_route_target");
 		changed(current.upscaleSharpAntiring != next.upscaleSharpAntiring, "upscale_sharp_antiring");
 		changed(current.adaptiveUpscale != next.adaptiveUpscale ||
 			current.adaptiveUpscaleWBase != next.adaptiveUpscaleWBase ||
@@ -1951,6 +1967,7 @@ namespace VpvRendererSettings
 		<< "upscale_route=" << s.upscaleRoute << "\n"
 		<< "upscale_sharp=" << s.upscaleSharp << "\n"
 		<< "upscale_safe=" << s.upscaleSafe << "\n"
+		<< "upscale_route_target=" << s.upscaleRouteTarget << "\n"
 		<< "upscale_sharp_antiring=" << s.upscaleSharpAntiring << "\n"
 		<< "fbo_float32=" << s.fboFloat32 << "\n"
 		<< "matcher.matchTolerance=" << m.matchTolerance << "\n"

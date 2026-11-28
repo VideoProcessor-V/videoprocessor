@@ -35,8 +35,14 @@ namespace ScalerPass
 		constexpr int kWeightOne = 1 << kWeightBits;      // 16384
 		constexpr int kMaxFactor = 4;
 		constexpr int kMaxPhases = 4 * kMaxFactor;        // 16 (4f phases: shifts in quarter output pixels)
+		// Headroom (audit 2026-11-28 L5): the int32 accumulator of one pass holds at most sum(|w_q14|) x kContainerMax. For the
+		// 6-tap kernels (Lanczos-3 at its worst phase) the absolute tap sum stays below 1.7 x 16384, so the worst full-scale sum is
+		// below 1.83e9 against INT32_MAX 2.147e9 (about 15 % margin). Raising kMaxTaps (Lanczos-4 needs 8) adds negative lobes and
+		// shrinks that margin: re-derive this bound first, or move to a 64-bit accumulator. kHeadroomOk pins the 6-tap bound.
 		constexpr int kMaxTaps = 6;
 		constexpr int kContainerMax = 65535;
+		constexpr bool kHeadroomOk = 1.70 * 16384.0 * 65535.0 < 2147483647.0;
+		static_assert(kHeadroomOk, "ScalerPassFixed: int32 accumulator headroom for 6 taps (Lanczos-3) at full scale");
 
 		inline bool SupportedFactor(int f) { return f == 1 || f == 2 || f == 4; }
 

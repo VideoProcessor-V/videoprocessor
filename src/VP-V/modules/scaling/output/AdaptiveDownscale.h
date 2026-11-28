@@ -110,6 +110,12 @@ namespace AdaptiveDownscale
 		float motionSpeedHi = 0.4f;      // picture heights per second: the floor above
 		float motionFloor = 0.0f;        // the factor on fast / untrusted motion (0 = faithful only)
 		float motionSmoothMs = 250.0f;
+		// Audit 2026-11-28 B1 (refs/123 N1.2 / B3): the hybrid's two classical branches, one key set for both placements:
+		// upscale_sharp = the SHARP branch (the main scaler through the VP-V override of Bill's `upscaler`), upscale_safe = the
+		// ALIAS-SAFE ScalerPass, upscale_sharp_antiring = the sharp branch's anti-ringing. Filled by VpvRendererSettings.
+		std::string upscaleSharp = "lanczos3";
+		std::string upscaleSafe = "hermite";
+		double upscaleSharpAntiring = 0.5;
 	};
 
 	inline bool operator==(const Settings& a, const Settings& b)
@@ -122,7 +128,7 @@ namespace AdaptiveDownscale
 			a.residualGrainGuard == b.residualGrainGuard &&
 			a.float32Picture == b.float32Picture &&
 			a.motionStrength == b.motionStrength && a.motionSpeedLo == b.motionSpeedLo && a.motionSpeedHi == b.motionSpeedHi &&
-			a.motionFloor == b.motionFloor && a.motionSmoothMs == b.motionSmoothMs;
+			a.motionFloor == b.motionFloor && a.motionSmoothMs == b.motionSmoothMs && a.upscaleSharp == b.upscaleSharp && a.upscaleSafe == b.upscaleSafe && a.upscaleSharpAntiring == b.upscaleSharpAntiring;
 	}
 
 	// 8-3: the de-judder's field for the source frame being rendered.
@@ -165,7 +171,7 @@ namespace AdaptiveDownscale
 	enum class GrainSourceUse : uint8_t
 	{
 		NotSupplied,     // no valid GrainSource this frame: the private estimate
-		MeasureDomain,   // supplied, but the measure domain is linear / HDR, so P10 N (source codes) is not in the ramp's units
+		MeasureDomain,   // retired (audit 2026-11-28 H1): a linear / HDR measure domain is CONVERTED (HybridBlend::GrainDomainSlope), never refused
 		NoUsableBlock,   // bound, but the last read-back frame had no usable block (all vetoed or outside the crop)
 		Shared,          // the last read-back frame's energy came from P10 / P11
 		Pending,         // bound now, but no read-back yet of a frame that bound them (r2 NIT): the outcome is not known yet
@@ -184,6 +190,12 @@ namespace AdaptiveDownscale
 		std::shared_ptr<const void> pin; // M1#1: keeps Acquire(kP3AnalysisField) alive until the next frame / ClearMotion()
 		pl_tex cameraLabels = nullptr;   // T2#1: optional P8 camera labels (RGBA32F .a = label + 4*tinyMover, or R32F .r = label)
 		std::shared_ptr<const void> labelsPin; // keeps Acquire(kP8CameraLabels) alive until next frame / ClearMotion()
+		// Audit 2026-11-28 M1 (refs/123 N1.3): P3r (kRefinedField) per-block confidence, Acquired once per frame by the stage. RGBA32F per
+		// refinedBlockPx source block: x, y = vector, z = confidence 0..255, w = flags (FieldRefineGlsl.h). Null = not published: the
+		// motion term uses P3's own confidence alone, visibly (the stage's status line).
+		pl_tex refined = nullptr;
+		std::shared_ptr<const void> refinedPin;
+		int refinedBlockPx = 8;
 		float minTrustedShare = 0.25f; int fieldBlockPx = 16; float scaleToSourcePx = 1.0f;
 		pl_rect2df sourceCrop{};         // the source crop libplacebo scales, in the field's source pixels
 		NlsMaskMapping::Mapping nls{};   // NLS coordinate mapping when active (residual hold stays off under NLS)
@@ -224,6 +236,12 @@ namespace AdaptiveDownscale
 		const double lo = (std::max)(c - 1e-3, 0.0), hi = c + 1e-3;
 		return (GuardLinear(t, hi) - GuardLinear(t, lo)) / (hi - lo);
 	}
+
+	// Audit 2026-11-28 H1: d(reference code) / d(source code) at the pixel whose hooked-picture luma is `hookedLuma` (the CPU
+	// twin of HybridBlend::GrainDomainGlsl's hb_grain_slope). mode = MeasureDomain::mode: 0 = source codes (exactly 1); 1 = the
+	// hooked picture is linear light (its code is GuardCode of it); 2 = PQ / HLG codes (the hooked value is the code). The
+	// transfer is the source's (GuardTransfer of the hook's orig_color). Reuses GuardLinear / GuardCode (one transfer law).
+	float GrainDomainSlope(float mode, const GuardTransferParams& t, double hookedLuma);
 
 	inline double BitrateScale(double quality, double floor)
 	{
@@ -292,6 +310,9 @@ namespace AdaptiveDownscale
 	// blend writes the grain term into alpha for SSimSuperRes's final pass
 	// (its vp_grain_strength), which scales its correction by it and writes
 	// alpha back to 1.
+	// The default alias-safe branch kernel (upscale_safe = hermite until M2a picks; refs/123 N6): ScalerKernels::DefaultAliasSafe.
+	ScalerKernels::Spec DefaultAliasSafeFilter();
+
 	struct Upscale
 	{
 		bool on = false;            // this frame is an upscale handled by the module
@@ -306,6 +327,15 @@ namespace AdaptiveDownscale
 		// CF-2 B1 (N1.4): the vectors of this frame are absent or invalid (no live estimate, a resync, a drop, NLS, motion off):
 		// with adaptive_motion on, the motion term is motion_floor (the alias-safe lean), never the plain factor 1.
 		bool vectorsInvalid = false;
+		// Audit 2026-11-28 B1 (refs/123 N1.2): the ALIAS-SAFE branch is a soft, non-ringing ScalerPass of upscale_safe (Catmull-Rom,
+		// Mitchell or hermite) from the PRE_KERNEL picture; never the downscale's polar / Lanczos faithful branch. The one-axis form
+		// keeps the faithful 1-D Lanczos (doc 115 C32). The SHARP branch is libplacebo's main scaler, overridden from upscale_sharp
+		// by the stage (AdaptiveDownscaleStage::ApplyLight).
+		ScalerKernels::Spec safeFilter{ ScalerKernels::Kind::Hermite, 2, 0.0, 0.0 };   // == DefaultAliasSafeFilter()
+		float safeAntiring = 0.5f;
+		// The bitrate term b of HybridBlend::Weight (BitrateScale of the shared quality reading; 1 = clean), its own term since
+		// 2026-11-28 (it was folded into wBase; the product is the same).
+		float bitrate = 1.0f;
 	};
 
 	// CF-2 switch-over: kP10gGrainLevel (id 35, "grain.level") for the upscale form's grain term, acquired by the stage once per
@@ -386,6 +416,29 @@ namespace AdaptiveDownscale
 	// Whether the map was used on the last rendered frame (for the stats line).
 	enum class MapState { Off, NoField, Used };
 
+	// Audit 2026-11-28 H7 (refs/123 N1.2-N1.4: one law, the same terms at both placements; MEM vp-reuse-vectors-downstream): the
+	// motion-adapted factor map's law as ONE dispatch, used by this module's map (UpdateMotionMap) and by scaling/route_4k. Per
+	// field block once per source frame: target = floor + (1 - floor) x conf x (1 - max(shear ramp, pan ramp)), bilinear advection
+	// along the vector with the asymmetric attack / release one-pole; conf = P3 confidence x P3r confidence when `refined` is given.
+	struct MotionMapPass
+	{
+		pl_tex field = nullptr;          // P3 analysis field (vx, vy source px, confidence, error per block)
+		pl_tex frameTrust = nullptr;     // r = the trusted share
+		pl_tex state = nullptr;          // 1x1: a > 1.5 = a confirmed cut (reset)
+		pl_tex mapIn = nullptr;          // the previous map (same size as the field)
+		pl_tex mapOut = nullptr;         // the new map: r = factor, g = confidence
+		pl_tex refined = nullptr;        // optional P3r (RGBA32F: z = confidence 0..255)
+		int refinedBlockPx = 8;
+		float minTrustedShare = 0.25f;
+		bool first = true;               // no history: the target alone
+		float cropH = 1.0f;              // the source crop height (picture heights)
+		float frameSeconds = 0.0f;       // the source frame period (the caller's measured rate; 0 = unknown)
+		float speedLo = 0.1f, speedHi = 0.4f, motionFloor = 0.0f, smoothMs = 250.0f;
+		float fieldBlockPx = 16.0f, fieldVecScale = 1.0f;
+		pl_rect2df sourceCrop{};         // active crop in the field's source pixels (crop block bounds)
+	};
+	bool DispatchMotionMap(pl_dispatch dispatch, const MotionMapPass& pass);
+
 	class Module
 	{
 	public:
@@ -424,9 +477,13 @@ namespace AdaptiveDownscale
 		// CF-2 switch-over: per frame (the stage): the published grain level, or none (grain_floor on the upscale form).
 		void SetGrainLevel(const GrainLevelSource& value) { grainLevel = value; }
 		void ClearGrainLevel() { grainLevel = GrainLevelSource(); }
-		// The last blended frame read the published grain level / refused it on linear-HDR domain / used the motion floor (status, tests).
+		// The last blended frame read the published grain level / used the motion floor (status, tests).
 		bool PublishedGrainUsed() const { return publishedGrainUsed; }
-		bool PublishedGrainDomainRefused() const { return publishedGrainDomainRefused; }
+		// Audit 2026-11-28 H1: a linear / PQ / HLG measure domain is converted, never refused: the published level was
+		// converted from source codes to the threshold domain on the last blend (linear-hooked SDR, PQ, HLG).
+		bool PublishedGrainDomainConverted() const;
+		// Audit 2026-11-28 M1: the last blended frame's motion map multiplied P3r's confidence in (false: P3 confidence only).
+		bool RefinedConfidenceUsed() const;
 		bool MotionFloorUsed() const { return motionFloorUsed; }
 		// CF-2 FIX1 (gate M1): the cause of that floor (empty when it was not used).
 		const std::string& MotionFloorCauseText() const { return motionFloorCause; }
@@ -521,7 +578,8 @@ namespace AdaptiveDownscale
 		int upscaleRatio = 0;
 		GrainLevelSource grainLevel{};
 		bool publishedGrainUsed = false;
-		bool publishedGrainDomainRefused = false;   // M2: kP10gGrainLevel refused on linear/HDR measure domain (alias-safe lean)
+		float grainDomainMode = 0.0f;               // H1: the last blend's MeasureDomain mode (0 source codes, 1 linear, 2 PQ / HLG)
+		bool refinedConfidenceUsed = false;         // M1: P3r confidence multiplied into the last motion map
 		bool motionFloorUsed = false;
 		std::string motionFloorCause;
 		pl_tex edge = nullptr;

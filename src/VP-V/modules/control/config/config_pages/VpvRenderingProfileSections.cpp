@@ -2230,7 +2230,7 @@ namespace Vpv
             { "Grain start (codes)", "adaptive_grain_lo", 0.0, 64.0, "2", "Flat-area grain energy where the SSIM weight starts to drop." },
             { "Grain full (codes)", "adaptive_grain_hi", 0.0, 64.0, "8", "Grain energy at which the SSIM weight reaches the grain floor." },
             { "Grain floor (0 to 1)", "adaptive_grain_floor", 0.0, 1.0, "0.4", "The SSIM weight left on a heavily grained source." },
-            { "Grain smoothing (ms)", "adaptive_grain_smooth_ms", 0.0, 10000.0, "1000", "Time constant of the per-frame grain measure; a cut snaps it." },
+            { "Grain smoothing (ms) (not used)", "adaptive_grain_smooth_ms", 0.0, 10000.0, "1000", "Not used since G9 (audit 2026-11-28 M5): the grain term is the shared kP10gGrainLevel per block, with no per-frame smoothing of its own. Kept so a saved value round-trips; greyed." },
             { "Shadow bias (0 to 1)", "adaptive_grain_shadow_bias", 0.0, 1.0, "0.5", "Weights grain in the shadows more (the LED compensation lifts them)." } };
         std::vector<QWidget*> adaptiveRows;
         for (const AdaptiveField& field : adaptiveFields)
@@ -2240,6 +2240,13 @@ namespace Vpv
             edit->setValidator(new QDoubleValidator(field.lo, field.hi, 3, edit));
             edit->setPlaceholderText(QString::fromLatin1(field.placeholder));
             edit->setToolTip(QString::fromLatin1(field.tip));
+            // Audit 2026-11-28 M5: a retired key stays greyed (the grey survives the page's own enable lambdas: derivedSetting).
+            if (std::string(field.key) == "adaptive_grain_smooth_ms")
+            {
+                edit->setProperty("derivedSetting", true);
+                edit->setProperty("vpvRetiredKey", true);
+                edit->setEnabled(false);
+            }
         }
         auto* adaptiveChroma = addChoice(QStringLiteral("Blend chroma too"),
             QStringLiteral("adaptive_chroma_ssim"), { QStringLiteral("off"), QStringLiteral("on") });
@@ -2542,32 +2549,38 @@ namespace Vpv
             QStringLiteral("upscale_route"), { QStringLiteral("off"), QStringLiteral("rebased_only"), QStringLiteral("always_4k") });
         upscaleRoute->setItemText(upscaleRoute->findData(QStringLiteral("off")), QStringLiteral("Off"));
         upscaleRoute->setItemText(upscaleRoute->findData(QStringLiteral("rebased_only")), QStringLiteral("Rebased frames only"));
-        upscaleRoute->setItemText(upscaleRoute->findData(QStringLiteral("always_4k")), QStringLiteral("Always (when target exceeds input)"));
+        upscaleRoute->setItemText(upscaleRoute->findData(QStringLiteral("always_4k")), QStringLiteral("Always via the 4K processing raster"));
         upscaleRoute->setToolTip(QStringLiteral(
             "Pre-render 4K route upscaling (scaling.route_4k): off = bypassed straight to output scaling, "
-            "rebased_only = upscale only rebased frames, always_4k = upscale whenever target exceeds input."));
+            "rebased_only = re-based frames go back up to the processing raster on the coded grid, always_4k = every "
+            "smaller source goes up to the processing raster and the rest of the chain runs there (more GPU time)."));
+        auto* upscaleRouteTarget = addChoice(QStringLiteral("4K route target"),
+            QStringLiteral("upscale_route_target"), { QStringLiteral("3840x2160"), QStringLiteral("display_fit") });
+        upscaleRouteTarget->setItemText(upscaleRouteTarget->findData(QStringLiteral("3840x2160")), QStringLiteral("Processing raster 3840x2160"));
+        upscaleRouteTarget->setItemText(upscaleRouteTarget->findData(QStringLiteral("display_fit")),
+            QStringLiteral("Display fit (cheaper)"));
+        upscaleRouteTarget->setToolTip(QStringLiteral(
+            "Where the 4K route takes the picture: the 4K processing raster (the design: the rest of the chain at 4K, then "
+            "the output downscale), or the display-fit size (cheaper; the chain runs at the display size)."));
         auto* upscaleSharp = addChoice(QStringLiteral("Sharp upscaler branch"),
-            QStringLiteral("upscale_sharp"), { QStringLiteral("lanczos3"), QStringLiteral("ewa_lanczossharp"),
-            QStringLiteral("catmull_rom"), QStringLiteral("lanczos2"), QStringLiteral("lanczos4"), QStringLiteral("bicubic") });
+            QStringLiteral("upscale_sharp"), { QStringLiteral("lanczos3"), QStringLiteral("lanczos2"),
+            QStringLiteral("lanczos4"), QStringLiteral("ewa_lanczossharp") });
         upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("lanczos3")), QStringLiteral("Lanczos 3"));
-        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("ewa_lanczossharp")), QStringLiteral("EWA Lanczos Sharp"));
-        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("catmull_rom")), QStringLiteral("Catmull-Rom"));
         upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("lanczos2")), QStringLiteral("Lanczos 2"));
         upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("lanczos4")), QStringLiteral("Lanczos 4"));
-        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("bicubic")), QStringLiteral("Bicubic"));
+        upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("ewa_lanczossharp")), QStringLiteral("EWA Lanczos Sharp (polar control)"));
         upscaleSharp->setToolTip(QStringLiteral(
-            "Resampling kernel for the sharp branch of the 4K route hybrid upscaler (scaling.route_4k; default: lanczos3; active when Pre-render 4K route is not off)."));
+            "The sharp branch of the hybrid upscaler (default: lanczos3, separable). At the end of the chain it replaces "
+            "Bill's Upscaler while the hybrid upscale is on (his key is greyed with a pointer); at the 4K route it is a "
+            "VP-V scaler pass."));
         auto* upscaleSafe = addChoice(QStringLiteral("Alias-safe upscaler branch"),
-            QStringLiteral("upscale_safe"), { QStringLiteral("hermite"), QStringLiteral("lanczos3"),
-            QStringLiteral("catmull_rom"), QStringLiteral("ewa_lanczossharp"), QStringLiteral("bicubic"), QStringLiteral("bilinear") });
+            QStringLiteral("upscale_safe"), { QStringLiteral("hermite"), QStringLiteral("catmull_rom"), QStringLiteral("mitchell") });
         upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("hermite")), QStringLiteral("Hermite"));
-        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("lanczos3")), QStringLiteral("Lanczos 3"));
         upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("catmull_rom")), QStringLiteral("Catmull-Rom"));
-        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("ewa_lanczossharp")), QStringLiteral("EWA Lanczos Sharp"));
-        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("bicubic")), QStringLiteral("Bicubic"));
-        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("bilinear")), QStringLiteral("Bilinear"));
+        upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("mitchell")), QStringLiteral("Mitchell"));
         upscaleSafe->setToolTip(QStringLiteral(
-            "Resampling kernel for the alias-safe branch of the 4K route hybrid upscaler (scaling.route_4k; default: hermite; active when Pre-render 4K route is not off)."));
+            "The soft, non-ringing branch the hybrid leans on for motion, grain and coded noise (default: hermite). "
+            "Used at both placements (end of chain and 4K route)."));
         auto* upscaleSharpAntiring = addText(QStringLiteral("Sharp branch anti-ringing (0 to 1)"),
             QStringLiteral("upscale_sharp_antiring"));
         upscaleSharpAntiring->setValidator(new QDoubleValidator(0.0, 1.0, 2, upscaleSharpAntiring));

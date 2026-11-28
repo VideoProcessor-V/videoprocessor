@@ -27,7 +27,8 @@
     ],
     "upstream_modules": [
       "scaling.rebase",
-      "repair.texture_restore"
+      "repair.texture_restore",
+      "scaling.chroma_upscale"
     ]
   },
   "fallback_when_missing": "Off or failed -> libplacebo scales straight to output (FallbackCatalog::Engaged(\"4K route\", ...)).",

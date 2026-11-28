@@ -68,7 +68,8 @@ namespace PipelineSlots
 		case Id::RepairTextureRestore: c.needRes = inputRes; c.needsVectors = true; c.modifies = true; break;
 		case Id::ScalingRoute4k: c.needRes = inputRes; c.giveRes = Res::Processing; c.modifies = true; break;
 		case Id::ScalingRefine: c.needRes = Res::Processing; c.modifies = true; break;
-		case Id::ScalingChromaUpscale: c.needLayout = Layout::Subsampled; c.giveLayout = Layout::Full; c.modifies = true; break;
+		// Audit 2026-11-28 H2 (principles/scaling rule 2, doc 115 A13): chroma is rebuilt on the CODED grid, before the 4K route (which gives Processing).
+		case Id::ScalingChromaUpscale: c.needRes = inputRes; c.needLayout = Layout::Subsampled; c.giveLayout = Layout::Full; c.modifies = true; break;
 		case Id::MotionConsumers: c.needsVectors = true; c.modifies = true; c.movable = false; break;
 		case Id::ColourSdrToneShape: case Id::ColourAppearance: case Id::DriveLedMeasure:
 		case Id::DriveLedCompensation: case Id::DriveBlackLevel:
