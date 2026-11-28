@@ -221,6 +221,10 @@ namespace SourceIdentity
 			uint64_t p3ScreenOnlyCandidates = 0;     // M3: P3 two-pass screen-only candidates excluded from LLR
 			uint64_t edgeStatsNullTableAbstains = 0; // M4: edgeStats abstained on Placeholder / mismatched NullStatKind
 			uint64_t abrStepEventsEvicted = 0;       // L2: oldest abrStepEvents evicted at eventCap
+			// SID fix 2026-11-28 (SidGates.h): runtime requests refused by a closed measurement gate (H2 / H3), and evaluations whose
+			// S3 Live empirical floor was held to shadow because no calibrated depth null exists for it (M7).
+			uint64_t gatedRuntimeRequests = 0;
+			uint64_t liveFloorHeldNoCalibratedNull = 0;
 			// SOTA #1-#3 counters (zero while switches are OFF):
 			uint64_t hdrLinearizedEvals = 0;
 			uint64_t hdrDarkToeClamps = 0;

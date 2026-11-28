@@ -19,7 +19,7 @@
 //     residuals z_i = (y_i - (U z)_i) / sigma_Y(i) with E[mean(z_i^2) / dof] = 1.0 under pure quantization
 //     noise at any luminance profile.
 //
-// Rule 1 (Every constant derived from published standards, quantization physics, or existing contracts):
+// Rule 1 (SID fix L4: post-hoc rationales, NOT calibrations: tunables pending the real-video corpus; Every constant derived from published standards, quantization physics, or existing contracts):
 //   - SMPTE ST 2084 / ITU-R BT.2100 Table 4 exact rationals:
 //       m1 = 2610 / 16384, m2 = (2523 / 4096) * 128,
 //       c1 = 3424 / 4096, c2 = (2413 / 4096) * 32, c3 = (2392 / 4096) * 32.

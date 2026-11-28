@@ -23,7 +23,7 @@
 //   - Exact inner-box degrees of freedom dof = mean_{p in I}(1 - ||L^{-1} u_p||^2) eliminates
 //     perimeter-halo bias between radial and separable kernels on small 2-D patches.
 //
-// Rule 1: Every constant is derived from exact Bessel/spline math, existing Chain contract constants,
+// Rule 1 (SID fix L4: post-hoc rationales, NOT calibrations: tunables pending the real-video corpus): Every constant is derived from exact Bessel/spline math, existing Chain contract constants,
 //         or documented numerical singularity guards.
 // Rule 2: Zero static/thread_local mutable caches; all buffers live in caller-owned EwaJincWorkspace.
 // Rule 4: Zero silent fallbacks; every disabled/abstained/degraded outcome sets explicit verdict & reason.

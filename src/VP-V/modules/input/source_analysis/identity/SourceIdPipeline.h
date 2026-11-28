@@ -247,6 +247,10 @@ namespace SourceIdentity
 				consensus_.Submit(ChainVote(cr));
 			}
 
+			// SID fix M3 (owner decision A, OD 11-11 08:59 / 09:05, doc 115 row 8: classical alone never switches): whenever the chain
+			// voter is wired (two detectors exist), classical alone may not step an axis lower; the explicit setter can still force it
+			// on without a chain. With no chain voter the consensus keeps its W1 classical-only behaviour.
+			consensus_.SetBlockClassicalAloneEntry(s_.consensus.blockClassicalAloneEntry || geometry != nullptr);
 			DeferredIndicatorPort port;
 			const Result result = consensus_.Evaluate(in.seq, in.timeUs, &port);
 			latchedMask_ = static_cast<uint8_t>(latchedMask_ | result.changedMask);

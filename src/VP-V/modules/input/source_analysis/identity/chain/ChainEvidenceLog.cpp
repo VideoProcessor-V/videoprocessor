@@ -575,8 +575,25 @@ namespace SourceIdentity
 
 		void EvidenceLog::Notice(const std::string& text)
 		{
+			// SID fix M8: bounded (kMaxNotices) and coalescing: a repeat of the newest queued text is counted on it, and when the
+			// queue is full the oldest notice is dropped and the drop count is carried on the newest line (never silent).
 			std::lock_guard<std::mutex> g(pub_);
-			notices_.push_back(text);
+			if (!notices_.empty() && noticeBase_.back() == text)
+			{
+				++noticeRepeats_.back();
+				notices_.back() = text + " (x" + std::to_string(noticeRepeats_.back() + 1) + ")";
+				return;
+			}
+			if (notices_.size() >= kMaxNotices)
+			{
+				notices_.erase(notices_.begin());
+				noticeBase_.erase(noticeBase_.begin());
+				noticeRepeats_.erase(noticeRepeats_.begin());
+				++noticesDropped_;
+			}
+			notices_.push_back(noticesDropped_ != 0 ? text + " (" + std::to_string(noticesDropped_) + " older notices dropped)" : text);
+			noticeBase_.push_back(text);
+			noticeRepeats_.push_back(0);
 		}
 
 		void EvidenceLog::PostNotice(const std::string& text) { Notice(text); }
@@ -588,6 +605,8 @@ namespace SourceIdentity
 				return false;
 			text = notices_.front();
 			notices_.erase(notices_.begin());
+			noticeBase_.erase(noticeBase_.begin());
+			noticeRepeats_.erase(noticeRepeats_.begin());
 			return true;
 		}
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -305,6 +306,9 @@ namespace SourceResolution
 		// log10 of the rounding noise's power per bin (step^2 / 12) at the picture's effective bit
 		// depth (the signal's when unknown): the floor a native reading's detail must stand above.
 		double quantisationFloor = -7.1;
+		// SOTA #1 diagnostic (SID fix M7): the HDR perceptual floor log10 power when TileInput::hdrPerceptualNoiseFloor computed one
+		// (NaN = not computed). It replaces quantisationFloor only once Gates::kHdrPerceptualFloorNullCalibrated (closed).
+		double hdrPerceptualFloor = std::numeric_limits<double>::quiet_NaN();
 		// The informative tiles' mean pixel spread relative to the range above black (0 = unknown):
 		// the level-aware native test applies to dark / low-contrast frames only.
 		double contrast = 0.0;

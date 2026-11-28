@@ -2,11 +2,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// ChainJointLatch (SID Stage S1, Owner-approved OD-1 & OD-2, doc 100 s2.4, R1/M1/M2/H3):
+// ChainJointLatch (SID Stage S1, doc 100 s2.4, R1/M1/M2/H3):
 // Two-witness joint latch combining Classical (Witness A) and Chain (Witness B), plus R1 fundamental-harmonic
 // order selection.
 //
-// Policy contract (Owner-approved 2026-11-23):
+// PROVENANCE (SID fix M2, 2026-11-28): the Gemini SID work is owner-AUTHORISED work (owner OD 11-28), still GATED. OD-1 = owner
+// decision A (OD 11-11 08:59 / 09:05, doc 115 row 8: chain alone OR joint, classical alone never). OD-2 = decision G: doc 100:300-301
+// RECOMMENDS G1 and 102-strategy-tab:320 records "decision G / G2 unanswered", so G1 is the RECOMMENDED default pending the owner,
+// not an owner-approved choice. The latch is HARD-GATED off in the estimator until E1c passes (SidGates.h kJointLatchE1cPassed).
+//
+// SID fix H2 / E1c criterion (1): a joint entry may not use pre-step evidence: the classical A reading must be from the current chain
+// shot and no older than the latest ABR step mark, and the chain shot itself must have started at or after that mark (E1c's 3 failing
+// entries: sport60_k808 dip, nat30_nikon dip / up_res: late joint entries whose chain shot began before an unconfirmed mark and whose A
+// row predated the step).
+// SID fix M6: the established-stream prior (stableSinceUs_) is NOT reset by a menu / overlay hold or by a starvation / hard-bound /
+// ceiling release (none is a material change of the stream, OD 11-08 23:25); evidence-driven releases (native, sustained detail_above,
+// ABR step, reset) still reset it. After a menu release the latched pair may re-enter at the base bar (it was not disproved);
+// any other entry after a long stable stream faces the grown bar.
+//
+// Policy contract (recommended defaults; OD-1 = owner decision A):
 //   - Default OFF (JointLatchSettings::enabled = false): inert, visibly reports JointLatchReason::Disabled.
 //   - Entry Authority (OD-1, default EntryPolicy::ChainOrJoint):
 //       (a) Chain alone (full fallback when A is blind, e.g. HDMI loop): 2+ shots, conventional non-parked pair,
@@ -50,13 +64,13 @@ namespace SourceIdentity
 	{
 		enum class JointEntryPolicy : int
 		{
-			ChainOrJoint = 0, // Owner-approved OD-1 Option 1 (default): Chain-alone (2 shots) OR Joint (1 shot); classical-alone NEVER enters
+			ChainOrJoint = 0, // OD-1 Option 1 = owner decision A (default): Chain-alone (2 shots) OR Joint (1 shot); classical-alone NEVER enters
 			JointOnly = 1     // OD-1 Option 2 (eval option): Joint only; neither classical-alone nor chain-alone enters
 		};
 
 		enum class JointHoldPolicy : int
 		{
-			G1_ChainOnlyHardBound = 0, // Owner-approved OD-2 Option 1 (default): only Chain resets 120 s bound; guaranteed release <= 180 s
+			G1_ChainOnlyHardBound = 0, // OD-2 Option 1 (default; RECOMMENDED by doc 100, decision G pending the owner): only Chain resets 120 s bound; guaranteed release <= 180 s
 			G2_JointOncePerBound = 1   // OD-2 Option 2 (eval option): fresh joint re-proof may renew 120 s bound at most once per bound
 		};
 
@@ -100,6 +114,7 @@ namespace SourceIdentity
 			NonConventionalPair,        // R2: non-conventional or parked anamorphic geometry (e.g. 1440x1080, 1600x900)
 			HeldBackByBar,              // Evidence below entry/move bar
 			BlockedByStepMark,          // ChainStepMark pending: ENTER/MOVE frozen
+			PreStepEvidence,            // SID fix H2 / E1c (1): joint entry refused, A or the chain shot predates the latest ABR mark / shot
 			ClassicalVoided,            // M2: classical reading voided during menu/mixed/subtitle/fade
 			EnteredChainAlone,
 			EnteredJoint,
@@ -135,6 +150,7 @@ namespace SourceIdentity
 			case JointLatchReason::NonConventionalPair: return "held back (non-conventional or parked geometry)";
 			case JointLatchReason::HeldBackByBar: return "held back (below bar)";
 			case JointLatchReason::BlockedByStepMark: return "held back (ABR step mark pending)";
+			case JointLatchReason::PreStepEvidence: return "joint entry refused (pre-step evidence)";
 			case JointLatchReason::ClassicalVoided: return "classical reading voided (menu/mixed/subtitle/fade)";
 			case JointLatchReason::EnteredChainAlone: return "latched (chain alone)";
 			case JointLatchReason::EnteredJoint: return "latched (joint A+B)";
@@ -168,8 +184,8 @@ namespace SourceIdentity
 		struct JointLatchSettings
 		{
 			bool enabled = false;  // OFF by default (Stage S1 safe contract)
-			JointEntryPolicy entryPolicy = JointEntryPolicy::ChainOrJoint;      // Owner-approved OD-1 Option 1
-			JointHoldPolicy holdPolicy = JointHoldPolicy::G1_ChainOnlyHardBound; // Owner-approved OD-2 Option 1
+			JointEntryPolicy entryPolicy = JointEntryPolicy::ChainOrJoint;      // OD-1 Option 1 = owner decision A
+			JointHoldPolicy holdPolicy = JointHoldPolicy::G1_ChainOnlyHardBound; // OD-2 Option 1: recommended, decision G pending the owner
 
 			// Contract constants matching ChainLatch.h (E0/R5/N1/N2) and ChainEvidence.h (E2):
 			double confirmFraction = 0.25;      // of c1: fresh chain credit on both axes that re-confirms & resets 120 s bound
@@ -237,6 +253,11 @@ namespace SourceIdentity
 			int classicalNx = 0, classicalNxDenom = 0, classicalNy = 0, classicalNyDenom = 0;
 			bool classicalDetailAbove = false;   // M1: POSITIVE per-frame above-band spectral detail seen on this frame ONLY (never sticky tracker native!)
 			bool classicalNativeReading = false; // Informational only: classical reads native (>= 1.0); MUST NEVER trigger M1 ReleasedDetailAbove unless classicalDetailAbove == true
+
+			// SID fix H2 / E1c criterion (1) and audit L2: evidence times for the joint entry (-1 = unknown, no constraint).
+			int64_t classicalTimeUs = -1;        // source time of the frame the A reading comes from
+			int64_t currentShotStartUs = -1;     // source time the chain's current evidence shot started
+			int64_t lastAbrMarkUs = -1;          // t0 of the newest ABR step mark (confirmed, pending or cancelled)
 		};
 
 		struct JointLatchOutput
@@ -271,6 +292,8 @@ namespace SourceIdentity
 			uint64_t wouldBeClassicalOnly = 0;   // OD-1 visible counter for refused classical-alone proposals
 			uint64_t classicalVoided = 0;        // M2 visible counter
 			uint64_t blockedByStepMark = 0;
+			uint64_t preStepEvidenceRefused = 0;   // SID fix H2: joint entries refused for pre-step / other-shot evidence
+			uint64_t menuResumes = 0;              // SID fix M6: re-entries of the pair a menu released, at the base bar
 			uint64_t heldBack = 0;
 			uint64_t nonConventional = 0;
 			uint64_t detailAboveTransientIgnored = 0;
@@ -538,6 +561,7 @@ namespace SourceIdentity
 				}
 				started_ = false;
 				havePrev_ = false;
+				haveResume_ = false;
 				detailAboveActive_ = false;
 				detailAboveSinceUs_ = -1;
 				Fill(o);
@@ -601,6 +625,9 @@ namespace SourceIdentity
 				{
 					if (latched_)
 					{
+						// SID fix M6: remember the pair: it was not disproved, it may re-enter at the base bar after the menu.
+						haveResume_ = true;
+						rnx_ = lnx_; rNx_ = lNx_; rny_ = lny_; rNy_ = lNy_;
 						o.event = Release(JointLatchEvent::ReleasedMenu);
 						o.reason = JointLatchReason::ReleasedMenu;
 						o.reasonBits |= kReasonLatchRelease;
@@ -610,7 +637,7 @@ namespace SourceIdentity
 						// LOW-5: only report ClassicalVoided when a classical reading was actually voided.
 						o.reason = o.classicalVoided ? JointLatchReason::ClassicalVoided : JointLatchReason::MenuHoldActive;
 					}
-					stableSinceUs_ = t;
+					// SID fix M6: a menu / overlay is not a material change of the stream: the stability anchor is kept.
 					detailAboveActive_ = false;
 					detailAboveSinceUs_ = -1;
 					o.reasonBits |= kReasonMenuHold;
@@ -696,18 +723,34 @@ namespace SourceIdentity
 				const bool shotCreditFinite = std::isfinite(in.currentShotDwellSec) &&
 					std::isfinite(in.currentShotCreditX) && std::isfinite(in.currentShotCreditY) && std::isfinite(jNeed);
 
+				const bool resumeChain = !latched_ && haveResume_ && chainConv && PairsMatch(in.chainNx, in.chainNxDenom, in.chainNy,
+					in.chainNyDenom, rnx_, rNx_, rny_, rNy_);
+				const double chainBar = resumeChain ? in.c1 : bar;
 				const bool chainAloneEligible = (s_.entryPolicy == JointEntryPolicy::ChainOrJoint) &&
 					chainConv &&
 					!(!classicalVoid && in.classicalDetailAbove) &&
 					chainLlrFinite &&
 					in.chainShots >= s_.chainAloneMinShots &&
-					(std::min)(in.chainLlrX, in.chainLlrY) >= bar;
+					(std::min)(in.chainLlrX, in.chainLlrY) >= chainBar;
 
-				const bool jointEligible = classicalConv &&
+				// SID fix M6: the pair a menu released re-enters at the base bar (it was not disproved); everything else faces the
+				// bar the stream has earned.
+				const bool resumeJoint = !latched_ && haveResume_ && classicalConv && PairsMatch(in.classicalNx, in.classicalNxDenom,
+					in.classicalNy, in.classicalNyDenom, rnx_, rNx_, rny_, rNy_);
+				const double jointNeed = resumeJoint ? s_.jointFractionMin * in.c1 : jNeed;
+				// SID fix H2 / E1c (1) + L2: A must come from the chain's current shot and from after the newest ABR mark, and the
+				// chain shot must have started at or after that mark; otherwise the evidence straddles a step or a cut.
+				const bool aTimeKnown = in.classicalTimeUs >= 0;
+				const bool aInShot = !aTimeKnown || in.currentShotStartUs < 0 || in.classicalTimeUs >= in.currentShotStartUs;
+				const bool afterMark = in.lastAbrMarkUs < 0 ||
+					((!aTimeKnown || in.classicalTimeUs >= in.lastAbrMarkUs) && in.currentShotStartUs >= in.lastAbrMarkUs);
+				const bool preStepEvidence = !(aInShot && afterMark);
+				const bool jointEligibleRaw = classicalConv &&
 					!in.classicalDetailAbove &&
 					shotCreditFinite &&
 					in.currentShotDwellSec >= s_.minShotDwellSec &&
-					(std::min)(in.currentShotCreditX, in.currentShotCreditY) >= jNeed;
+					(std::min)(in.currentShotCreditX, in.currentShotCreditY) >= jointNeed;
+				const bool jointEligible = jointEligibleRaw && !preStepEvidence;
 
 				if (!latched_)
 				{
@@ -747,6 +790,9 @@ namespace SourceIdentity
 						o.entryPath = JointLatchEntryPath::ChainAlone;
 						o.reason = JointLatchReason::EnteredChainAlone;
 						++c_.entriesChainAlone;
+						if (resumeChain)
+							++c_.menuResumes;
+						haveResume_ = false;
 						stableSinceUs_ = t;
 						Anchor(t);
 					}
@@ -757,8 +803,18 @@ namespace SourceIdentity
 						o.entryPath = JointLatchEntryPath::Joint;
 						o.reason = JointLatchReason::EnteredJoint;
 						++c_.entriesJoint;
+						if (resumeJoint)
+							++c_.menuResumes;
+						haveResume_ = false;
 						stableSinceUs_ = t;
 						Anchor(t);
+					}
+					else if (jointEligibleRaw && preStepEvidence)
+					{
+						++c_.preStepEvidenceRefused;
+						o.heldBack = true;
+						o.reason = JointLatchReason::PreStepEvidence;
+						o.reasonBits |= kReasonLatchBar | kReasonAbrStep;
 					}
 					else if (classicalConv)
 					{
@@ -1095,7 +1151,19 @@ namespace SourceIdentity
 					default: break;
 					}
 				}
-				stableSinceUs_ = prevUs_;
+				// SID fix M6: only an evidence-driven release (the stream materially changed or disproved the latch) restarts the
+				// established-stream prior; starvation / hard bound / ceiling / menu keep the stability the stream had earned.
+				const bool evidenceDriven = cause == JointLatchEvent::ReleasedNative || cause == JointLatchEvent::ReleasedDetailAbove ||
+					cause == JointLatchEvent::ReleasedAbr || cause == JointLatchEvent::ReleasedReset;
+				if (evidenceDriven)
+				{
+					stableSinceUs_ = prevUs_;
+					haveResume_ = false;
+				}
+				else if (cause != JointLatchEvent::ReleasedMenu)
+				{
+					haveResume_ = false;   // a starved latch earns no resume privilege
+				}
 				return cause;
 			}
 
@@ -1128,6 +1196,8 @@ namespace SourceIdentity
 			int dwellExtra_ = 0;
 			bool detailAboveActive_ = false;
 			int64_t detailAboveSinceUs_ = -1;
+			bool haveResume_ = false;                       // SID fix M6: the pair a menu released
+			int rnx_ = 0, rNx_ = 1, rny_ = 0, rNy_ = 1;
 		};
 	}
 }

@@ -12,6 +12,7 @@
 #include <utility>
 #include <VP-V/core/RobustStats.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/HdrNoiseFloor.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/SidGates.h>
 
 namespace SourceResolution
 {
@@ -794,8 +795,14 @@ namespace SourceResolution
 				const double effMult = (codeStep > 0.0) ? (step / codeStep) : 1.0;
 				const double hdrStep = SourceIdentity::Chain::QuantStepNorm(t.hdrBitDepth, t.hdrLimitedRange) * effMult;
 				const double floorPower = (hdrStep * hdrStep / 12.0) * (stepRatio * stepRatio);
+				// SID fix M7 (guardrail 1): raising the floor moves readings towards "upscaled"; with no calibrated native null for
+				// this statistic it is recorded (hdrPerceptualFloor) and the W1 floor decides.
 				if (floorPower > 0.0 && std::isfinite(floorPower))
-					frame.quantisationFloor = std::log10(floorPower);
+				{
+					frame.hdrPerceptualFloor = std::log10(floorPower);
+					if (SourceIdentity::Chain::Gates::kHdrPerceptualFloorNullCalibrated)
+						frame.quantisationFloor = frame.hdrPerceptualFloor;
+				}
 			}
 		}
 		if (frame.informativeTiles == 0) { frame.contrast = 0.0; return frame; }
@@ -1717,9 +1724,14 @@ namespace SourceResolution
 				DitherAwareDetailAbove(frame, inQuestion, false, &dinfo, measuredFloor);
 				if (dinfo.valid && dinfo.atDitherFloor)
 				{
-					++starved;
+					// SID fix M7 (guardrail 1): dropping native-reading frames leaves upscaled readings to dominate the window; with no
+					// calibrated native null for this statistic the frame is only counted (DitherFloorStarved) and stays in the window.
 					++ditherFloorStarved;
-					return;
+					if (SourceIdentity::Chain::Gates::kDitherFloorNullCalibrated)
+					{
+						++starved;
+						return;
+					}
 				}
 			}
 			const double reference = inQuestion < 1.0 ? ReferenceDetail(inQuestion) : std::numeric_limits<double>::infinity();

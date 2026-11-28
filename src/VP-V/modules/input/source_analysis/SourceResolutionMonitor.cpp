@@ -2940,12 +2940,8 @@ if (tile < int(tiles) && g.y < ts) {
 		addRef(trackerH.Candidate());
 		addRef(trackerV.Ratio());
 		addRef(trackerV.Candidate());
-		static const double kStdRatios[] = {
-			0.25, 1.0 / 3.0, 0.375, 5.0 / 12.0, 4.0 / 9.0, 0.5,
-			5.0 / 9.0, 7.0 / 12.0, 2.0 / 3.0, 0.75, 5.0 / 6.0
-		};
-		for (double r : kStdRatios)
-			addRef(r);
+		// SID fix M5 (owner 11-08 22:40, doc 115 row 11, vp-general-not-fixed): the candidate ratios come from the SCALING module's
+		// published geometries on this raster (plus the trackers' own ratios above), never from a private list in source identity.
 		if (rasterW > 0 && rasterH > 0)
 		{
 			std::size_t gCount = 0;

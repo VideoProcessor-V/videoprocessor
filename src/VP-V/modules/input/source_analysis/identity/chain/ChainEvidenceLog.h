@@ -328,6 +328,10 @@ namespace SourceIdentity
 			mutable std::mutex pub_;
 			EvidenceStatus status_;
 			std::vector<std::string> notices_;
+			std::vector<std::string> noticeBase_;     // SID fix M8: the text of each queued notice before coalescing
+			std::vector<unsigned> noticeRepeats_;
+			unsigned long long noticesDropped_ = 0;
+			static const size_t kMaxNotices = 32;
 			std::string hotkeyWhy_;
 			bool hotkeyPending_ = false;
 		};

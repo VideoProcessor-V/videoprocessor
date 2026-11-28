@@ -8,7 +8,7 @@
 // compressed 8-bit 4:2:0 streams where single-frame analysis is buried under temporal noise, while
 // abstaining on native broadband streams and moving-camera shots. Zero pixel modification.
 //
-// Signal-processing physics & Rule 1 derivations (zero arbitrary constants):
+// Signal-processing physics & Rule 1 derivations (SID fix L4: post-hoc rationales, NOT calibrations: tunables pending the real-video corpus):
 //   1. Even-parity-aligned line-demeaned 8-pixel patches (u[i] = x[i] - lineMean, m = 8 taps):
 //        - Even-origin alignment (((origin + offset) & 1) == 0) ensures 2x upscaled patches enclose
 //          4 complete latent samples without splitting boundary samples, preserving Landau-Pollak

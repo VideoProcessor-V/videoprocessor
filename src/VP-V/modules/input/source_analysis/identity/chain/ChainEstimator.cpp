@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The chain estimator worker (see ChainEstimator.h). C++14. No Win32 here: the disk is behind the evidence log's IEvidenceFs.
 #include "ChainEstimator.h"
+#include "SidGates.h"
 
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/identity/SidDiagDump.h>
@@ -180,6 +181,39 @@ namespace SourceIdentity
 			// Pass-2 audit closure counters (M1, M3, M4, L2):
 			std::atomic<uint64_t> cClassicalFreshStaleDrops{ 0 }, cP3ScreenOnlyCandidates{ 0 },
 				cEdgeStatsNullTableAbstains{ 0 }, cAbrStepEventsEvicted{ 0 };
+			// SID fix 2026-11-28: measurement gates (SidGates.h). gatedRuntimeMask = features a runtime setter asked for and was refused;
+			// evaluationMask = gated features honoured because they came with the construction settings (offline evaluation only).
+			std::atomic<uint32_t> gatedRuntimeMask{ 0u };
+			std::atomic<uint64_t> cGatedRuntimeRequests{ 0 }, cLiveFloorHeldNoNull{ 0 };
+			uint32_t evaluationMask = 0u;
+			int64_t lastAbrMarkUs = -1;              // SID fix H2: t0 of the newest ABR step mark (joint entry pre-step guard)
+			bool lastClassicalOnlyBlocked = false;   // SID fix M8: the classical-only refusal notice is posted on its edge only
+			// SID fix H2 / H3: a runtime setter may not open a closed gate: the feature stays off, the refusal is counted and shown.
+			template <class S>
+			S GateRuntime(S settings, uint32_t bit)
+			{
+				if (settings.enabled && !Gates::Open(bit))
+				{
+					settings.enabled = false;
+					const uint32_t before = gatedRuntimeMask.fetch_or(bit, std::memory_order_acq_rel);
+					cGatedRuntimeRequests.fetch_add(1, std::memory_order_relaxed);
+					if ((before & bit) == 0u)
+						log.PostNotice("Source identity: " + Gates::Names(bit) + " requested but held off by its measurement gate");
+				}
+				return settings;
+			}
+			std::string GateNote() const
+			{
+				std::string t;
+				const uint32_t refused = gatedRuntimeMask.load(std::memory_order_acquire);
+				if (refused != 0u)
+					t += " | held off by measurement gate: " + Gates::Names(refused);
+				if (evaluationMask != 0u)
+					t += " | EVALUATION ONLY (construction settings): " + Gates::Names(evaluationMask);
+				if (cLiveFloorHeldNoNull.load(std::memory_order_relaxed) != 0u)
+					t += " | live empirical floor held to shadow: no calibrated null";
+				return t;
+			}
 			// SOTA #1-#3 counters (zero while switches are OFF):
 			std::atomic<uint64_t> cHdrLinearizedEvals{ 0 }, cHdrDarkToeClamps{ 0 };
 			std::atomic<uint64_t> cNeuralSrDetections{ 0 }, cNeuralSrAbstains{ 0 };
@@ -333,6 +367,17 @@ namespace SourceIdentity
 				wantStaticRankA.store(reqStaticPatchRank.enabled && !reqOriginal, std::memory_order_release);
 				if (cfg.hdrNoise.enabled)
 					cfg.verifier.hdrNoise = cfg.hdrNoise;
+				// SID fix: gated features that arrive with the construction settings are the offline-evaluation path (SidGates.h);
+				// they are honoured and shown as "EVALUATION ONLY".
+				const bool gatedOn[5] = { reqHdrNoise.enabled, reqNeuralSr.enabled, reqInterlaced.enabled, reqStaticPatchRank.enabled,
+					reqEwaJinc.enabled };
+				const uint32_t gatedBit[5] = { Gates::kGateHdrNoise, Gates::kGateNeuralSr, Gates::kGateInterlaced, Gates::kGateStaticPatchRank,
+					Gates::kGateEwaJinc };
+				if (reqJointLatch.enabled && !Gates::Open(Gates::kGateJointLatch))
+					evaluationMask |= Gates::kGateJointLatch;
+				for (int g = 0; g < 5; ++g)
+					if (gatedOn[g] && !Gates::Open(gatedBit[g]))
+						evaluationMask |= gatedBit[g];
 				safetyA.store(reqSafety || reqJointLatch.enabled, std::memory_order_release);
 				for (int a = 0; a < 2; ++a)
 				{
@@ -472,7 +517,7 @@ namespace SourceIdentity
 			{
 				{
 					std::lock_guard<std::mutex> lk(m);
-					reqJointLatch = s;
+					reqJointLatch = GateRuntime(s, Gates::kGateJointLatch);
 					safetyA.store(reqSafety || reqJointLatch.enabled, std::memory_order_release);
 					cfgDirty = true;
 					++runEpoch;
@@ -590,7 +635,7 @@ namespace SourceIdentity
 			{
 				{
 					std::lock_guard<std::mutex> lk(m);
-					reqHdrNoise = s;
+					reqHdrNoise = GateRuntime(s, Gates::kGateHdrNoise);
 					cfgDirty = true;
 					++runEpoch;
 				}
@@ -601,7 +646,7 @@ namespace SourceIdentity
 			{
 				{
 					std::lock_guard<std::mutex> lk(m);
-					reqNeuralSr = s;
+					reqNeuralSr = GateRuntime(s, Gates::kGateNeuralSr);
 					cfgDirty = true;
 					++runEpoch;
 				}
@@ -612,8 +657,8 @@ namespace SourceIdentity
 			{
 				{
 					std::lock_guard<std::mutex> lk(m);
-					reqInterlaced = s;
-					wantInterlacedA.store(s.enabled && !reqOriginal, std::memory_order_release);
+					reqInterlaced = GateRuntime(s, Gates::kGateInterlaced);
+					wantInterlacedA.store(reqInterlaced.enabled && !reqOriginal, std::memory_order_release);
 					cfgDirty = true;
 					++runEpoch;
 				}
@@ -624,8 +669,8 @@ namespace SourceIdentity
 			{
 				{
 					std::lock_guard<std::mutex> lk(m);
-					reqStaticPatchRank = s;
-					wantStaticRankA.store(s.enabled && !reqOriginal, std::memory_order_release);
+					reqStaticPatchRank = GateRuntime(s, Gates::kGateStaticPatchRank);
+					wantStaticRankA.store(reqStaticPatchRank.enabled && !reqOriginal, std::memory_order_release);
 					cfgDirty = true;
 					++runEpoch;
 				}
@@ -636,8 +681,8 @@ namespace SourceIdentity
 			{
 				{
 					std::lock_guard<std::mutex> lk(m);
-					reqEwaJinc = s;
-					wantEwaJincA.store(s.enabled && !reqOriginal, std::memory_order_release);
+					reqEwaJinc = GateRuntime(s, Gates::kGateEwaJinc);
+					wantEwaJincA.store(reqEwaJinc.enabled && !reqOriginal, std::memory_order_release);
 					cfgDirty = true;
 					++runEpoch;
 				}
@@ -2018,8 +2063,9 @@ namespace SourceIdentity
 					log.PostNotice(std::string("Source identity: joint latch ") + JointLatchReasonText(jlo.reason) + " at " + std::to_string(timeUs / 1000000) + " s");
 				else if (jlo.deferCancelled)
 					log.PostNotice(std::string("Source identity: joint latch ") + JointLatchReasonText(jlo.reason) + " at " + std::to_string(timeUs / 1000000) + " s");
-				else if (jlo.classicalOnlyBlocked)
+				else if (jlo.classicalOnlyBlocked && !lastClassicalOnlyBlocked)   // SID fix M8: on the edge only (once per episode)
 					log.PostNotice(std::string("Source identity: ") + JointLatchReasonText(jlo.reason) + " at " + std::to_string(timeUs / 1000000) + " s");
+				lastClassicalOnlyBlocked = jlo.classicalOnlyBlocked;
 			}
 
 			// Stage S2: R1 fundamental-harmonic order selection (SelectFundamentalHarmonic, ChainJointLatch.h) +
@@ -2053,6 +2099,12 @@ namespace SourceIdentity
 				stepMarkImmediateReleasePending = false;
 				jIn.shotBoundary = shotStartedNow;
 				jIn.chainNativeBoth = nat[0] && nat[1];
+				// SID fix H2 / E1c (1) + L2: the times the joint entry checks (A from the current shot and after the newest ABR mark).
+				if (lastAbrMarkUs > timeUs)
+					lastAbrMarkUs = -1;   // a backward seek: the mark belongs to another timeline
+				jIn.classicalTimeUs = (cf.valid && cf.timeUs >= 0) ? cf.timeUs : -1;
+				jIn.currentShotStartUs = haveShotStart ? shotStartUs : -1;
+				jIn.lastAbrMarkUs = lastAbrMarkUs;
 				jIn.chainInformative = (run[0].have && run[0].up.informative) || (run[1].have && run[1].up.informative);
 
 				// Fresh per-frame classical witness A (never sticky tracker state).
@@ -2550,7 +2602,11 @@ namespace SourceIdentity
 						stepMark.Reset(StepMarkReason::ResetOnCut);
 					}
 					for (size_t i = 0; i < abrStepsNow.size(); ++i)
+					{
 						stepMark.OnAbrStep(abrStepsNow[i].t0Us, abrStepsNow[i].ratioStep);
+						if (std::fabs(abrStepsNow[i].ratioStep) >= cfg.stepMark.minRatioStep && abrStepsNow[i].t0Us > lastAbrMarkUs)
+							lastAbrMarkUs = abrStepsNow[i].t0Us;   // SID fix H2: any mark (it may yet be cancelled)
+					}
 					// H1: deduplicate classical frames so one stale snapshot can never be counted as two consecutive frames.
 					const bool cfIsNew = cf.valid &&
 						((cf.frameSeq > 0 && cf.frameSeq != lastStepMarkClassicalSeq) ||
@@ -2656,6 +2712,7 @@ namespace SourceIdentity
 				double empFloor[2] = { 0.0, 0.0 };
 				bool empValid[2] = { false, false };
 				bool empFallback = false;
+				double liveFloorCandidate = -1.0;   // SID fix M7
 				bool haveDepthEmpFloor = false;
 				double empFloorForDepth = 0.0;
 				auto recordDepthFloor = [&](const EmpiricalFloorResult& ef, const EdgeStatsSettings& efCfg) {
@@ -2713,7 +2770,7 @@ namespace SourceIdentity
 					{
 						cEmpiricalFloorEvals.fetch_add(1, std::memory_order_relaxed);
 						if (effFloorMode == EmpiricalFloorMode::Live)
-							floorCodes = maxMeasuredFloor;
+							liveFloorCandidate = maxMeasuredFloor;   // SID fix M7: applied below only with a calibrated null
 						if (fallbackAxes > 0)
 						{
 							empFallback = true;
@@ -2764,6 +2821,16 @@ namespace SourceIdentity
 				}
 				if (evidence.Nulls().placeholder)
 					cPlaceholderNullTableEvals.fetch_add(1, std::memory_order_relaxed);
+				// SID fix M7 (guardrail 1, OD 11-08 23:25): the Live empirical floor changes the gate statistic, so it takes effect only
+				// with a depth null table CALIBRATED for this depth class (useDepthNullTables / eightBitPromotion); otherwise it is held
+				// to shadow (measured and logged, the theoretical floor decides) and the status line says so.
+				if (liveFloorCandidate >= 0.0)
+				{
+					if ((cfg.useDepthNullTables || cfg.eightBitPromotion) && nullCalibrated)
+						floorCodes = liveFloorCandidate;
+					else
+						cLiveFloorHeldNoNull.fetch_add(1, std::memory_order_relaxed);
+				}
 
 				diagExtra.empFloorMode = effFloorMode;
 				diagExtra.floorTheoretical = theoreticalFloorCodes;
@@ -3654,7 +3721,9 @@ namespace SourceIdentity
 					for (int a = 0; a < 2; ++a)
 					{
 						out[a].measured.reasonBits |= kReasonEwaJincVerified;
-						out[a].applied.reasonBits |= kReasonEwaJincVerified;
+						// SID fix L5: the applied geometry carries the bit only while it holds an upscaled latch it describes.
+						if (out[a].applied.state == Geometry::LatchState::Latched && out[a].applied.n < out[a].applied.N)
+							out[a].applied.reasonBits |= kReasonEwaJincVerified;
 					}
 				}
 
@@ -3876,6 +3945,8 @@ namespace SourceIdentity
 				c.p3ScreenOnlyCandidates = cP3ScreenOnlyCandidates.load(std::memory_order_relaxed);
 				c.edgeStatsNullTableAbstains = cEdgeStatsNullTableAbstains.load(std::memory_order_relaxed);
 				c.abrStepEventsEvicted = cAbrStepEventsEvicted.load(std::memory_order_relaxed);
+				c.gatedRuntimeRequests = cGatedRuntimeRequests.load(std::memory_order_relaxed);
+				c.liveFloorHeldNoCalibratedNull = cLiveFloorHeldNoNull.load(std::memory_order_relaxed);
 				c.hdrLinearizedEvals = cHdrLinearizedEvals.load(std::memory_order_relaxed);
 				c.hdrDarkToeClamps = cHdrDarkToeClamps.load(std::memory_order_relaxed);
 				c.neuralSrDetections = cNeuralSrDetections.load(std::memory_order_relaxed);
@@ -3973,7 +4044,7 @@ namespace SourceIdentity
 
 		const Geometry::HeldState& ChainEstimator::Held() const { return st_->held; }
 		ChainStatusInput ChainEstimator::StatusInput() const { return st_->StatusInput(); }
-		std::string ChainEstimator::StatusLine() const { return ChainStatusLine(st_->StatusInput()); }
+		std::string ChainEstimator::StatusLine() const { return ChainStatusLine(st_->StatusInput()) + st_->GateNote(); }
 		std::string ChainEstimator::DetailText() const { return ChainDetailText(st_->StatusInput()); }
 		std::string ChainEstimator::EvidenceStatusText() const { return st_->log.StatusText(); }
 		void ChainEstimator::SetSafetyRules(bool on) { st_->SetSafety(on); }

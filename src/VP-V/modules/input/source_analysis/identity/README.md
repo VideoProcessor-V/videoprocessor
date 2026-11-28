@@ -171,9 +171,31 @@ All Stage S2/S3 extensions default to OFF/Off so baseline W1 behaviour is preser
 | `empiricalFloorMode` | `Chain::EstimatorSettings::empiricalFloorMode` | enum (`Off`, `Shadow`, `Live`) | `Off` | Per-axis empirical noise-floor estimator (`EmpiricalFloor.h`); `Shadow` measures and dumps without altering decisions, `Live` feeds `max(theoretical, empirical)` with visible per-axis fallback counters. |
 | `eightBitPromotion` | `Chain::EstimatorSettings::eightBitPromotion` | bool | `false` | 8-bit promotion path (enables `edgeStats` and 8-bit stratified depth handling when calibrated tables are available). |
 | `useDepthNullTables` | `Chain::EstimatorSettings::useDepthNullTables` | bool | `false` | Strict bit-depth-stratified null table selection (`NullTables.h`: `N8` / `N10` / `N12`) with visible fallback to `PlaceholderFor(...)` when uncalibrated. |
-| `blockClassicalAloneEntry` | `SourceIdentity::Consensus::Settings::blockClassicalAloneEntry` | bool | `false` | OD-1 consensus gate preventing classical-only native->upscaled entry (or downward re-base) without a corroborating chain witness. |
+| `blockClassicalAloneEntry` | `SourceIdentity::Consensus::Settings::blockClassicalAloneEntry` | bool | `false` (forced on whenever the chain voter is wired, SID fix M3) | OD-1 / owner decision A consensus gate preventing classical-only native->upscaled entry (or downward re-base) without a corroborating chain witness. |
 | `ditherFloorDetailAbove` | `SourceResolution::Tracker::Settings::ditherFloorDetailAbove` | bool | `false` | Dither-floor-aware `DetailAbove` starvation guard (`SourceResolutionDetector.cpp`); uses `max(uniform floor, measured white TPDF tail floor)` rather than assuming TPDF unconditionally. |
 | `p3TwoPass` | `Chain::VerifyOptions::p3TwoPass` | bool | `false` | Two-pass exact verification (`DescaleVerifier.h`): coarse screen at `hw=0` followed by full expansion on dipping/protected candidates; unpromoted screen-only candidates are visibly tagged (`kReasonScreenOnly`). |
+
+### Measurement gates (SID fix 2026-11-28, `chain/SidGates.h`)
+
+Owner OD 11-12 18:09: the SID rules stay DEFAULT OFF until E1c passes or the loop proves them; OD 11-28: the Gemini SID work is
+owner-authorised and still gated. A gate is a compile-time constant that opens only by a reviewed code change citing the evidence.
+
+| Feature | Gate (closed) | While closed |
+|---|---|---|
+| `jointLatch` | `kJointLatchE1cPassed` (E1c failed criteria 1 and 4, `D:\testclips\sourceid\eval\e1c\results.md`) | runtime setters (`ChainEstimator::SetJointLatchSettings`, `Monitor::SetChainJointLatch`) refuse, count `gatedRuntimeRequests` and show "held off by measurement gate"; construction settings = offline evaluation, shown "EVALUATION ONLY" |
+| `stepMark.classicalPairConfirm` | `kStepMarkClassicalPairE1cPassed` (E1c criterion 4: the quality-proxy confirmation class) | never confirms, everywhere; counted `classicalFramesIgnoredByGate` |
+| SOTA #1-#5 (`hdrNoise`, `neuralSr`, `interlaced`, `staticPatchRank`, `ewaJinc`) | `kSotaOwnerKept` (frozen, measured, keep / prune = owner decision) | as `jointLatch` |
+| `ditherFloorDetailAbove` | `kDitherFloorNullCalibrated` (no native null for the statistic) | counted (`DitherFloorStarved`), frames stay in the window |
+| `hdrPerceptualNoiseFloor` | `kHdrPerceptualFloorNullCalibrated` | computed into `FrameReading::hdrPerceptualFloor`, the W1 floor decides |
+| `empiricalFloorMode = Live` / `eightBitPromotion` | a depth null table with `Calibrated` provenance for the active depth class | held to shadow (measured, logged; theoretical floor decides), counted `liveFloorHeldNoCalibratedNull`, status "live empirical floor held to shadow" |
+
+Other fix notes: `blockClassicalAloneEntry` is applied automatically whenever the chain voter is wired (owner decision A); the joint
+latch refuses pre-step / other-shot evidence (E1c criterion 1) and keeps the established-stream bar across menus and starvation releases
+(M6); notices are posted on their edge and the queue is bounded (32) and coalescing (M8); the four private FFTs are one shared unit
+(`core/Radix2Fft.h`, U27). Allocation note (L1): the "0 steady-state allocations" claim does not hold on the shadow path (a
+`DetailAboveSnapshot` per analysed frame plus both power spectra, the vectors of `CaptureTrackerReferenceDetails`, the per-call `re` /
+`im` of `ChainResidualSpectrum`); the cost is small and it is documented here rather than claimed away. The SOTA constants described as
+"Rule 1 derived" are post-hoc tunables pending the corpus (L4).
 
 ## Status and fallbacks
 

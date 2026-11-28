@@ -16,7 +16,12 @@
 //   2. CONFIRM WITHIN 2 EVALS: The pending mark is confirmed if either:
 //        - A post-t0 chain evaluation contradicts the pre-step / latched size (ConfirmedByChainContradiction), OR
 //        - `classicalConfirmFrames` (2) consecutive fresh informative classical frames read a different conventional
-//          size (ConfirmedByClassicalPair).
+//          size (ConfirmedByClassicalPair). SID fix H2 (2026-11-28): this path is the C++ form of E1c's quality-proxy
+//          confirmation, which FAILED E1c criterion (4) (47 false confirmations on 8-bit natives, 4 on static upscales, 2 of
+//          which released a correct latch; D:/testclips/sourceid/eval/e1c/results.md). It is behind its own switch
+//          (classicalPairConfirm, default false) AND the closed measurement gate Gates::kStepMarkClassicalPairE1cPassed:
+//          classical frames are counted (classicalFramesIgnoredByGate) but never confirm. Only the chain-contradiction path,
+//          which fired 0 false confirmations in E1c, confirms a mark.
 //   3. ACT BACKWARDS TO t0:
 //        - Confirmed + truth is LARGER than currently latched size on either axis (harmful direction: re-basing too
 //          low destroys real detail) -> ConfirmVoidAndRelease (immediate release, void all evidence/A readings < t0,
@@ -31,6 +36,7 @@
 // Every ignored, coalesced, timed-out, confirmed, or reset path sets an explicit StepMarkReason and counter (Rule 4).
 #include "ChainCommon.h"
 #include "ChainEvidence.h"
+#include "SidGates.h"
 
 #include <VP-V/modules/scaling/geometry/SourceGeometrySet.h>
 
@@ -116,6 +122,9 @@ namespace SourceIdentity
 			// Derived from minimal temporal persistence: 1 frame can be a transient/cut artifact; 2 consecutive
 			// fresh informative classical frames at a different conventional pair confirm a size step.
 			int classicalConfirmFrames = 2;
+			// SID fix H2: the classical-pair confirmation (E1c criterion 4 failure class). Takes effect only while ALSO
+			// Gates::kStepMarkClassicalPairE1cPassed (closed): no setting can turn it on.
+			bool classicalPairConfirm = false;
 			// Derived from Scaling::GeometrySet::kConventionTolerance (SourceGeometrySet.h:41): relative ratio
 			// tolerance distinguishing two conventional sizes.
 			double ratioChangeTolerance = Scaling::GeometrySet::kConventionTolerance;
@@ -182,6 +191,7 @@ namespace SourceIdentity
 			uint64_t rejectedInvalidInput = 0;
 			uint64_t confirmedByChain = 0;
 			uint64_t confirmedByClassical = 0;
+			uint64_t classicalFramesIgnoredByGate = 0;   // SID fix H2: fresh classical frames during a pending mark that may not confirm
 			uint64_t immediateReleases = 0;
 			uint64_t challengesOpened = 0;
 			uint64_t challengesCleared = 0;
@@ -211,6 +221,8 @@ namespace SourceIdentity
 			int64_t MarkTimeUs() const { return markTimeUs_; }
 			int PendingEvalCount() const { return pendingEvals_; }
 			const std::vector<TentativeEvalRecord>& PendingBucket() const { return bucket_; }
+			// SID fix H2: classical frames may confirm only with the switch on AND the E1c gate open (closed today).
+			bool ClassicalPairConfirmAllowed() const { return s_.classicalPairConfirm && Gates::kStepMarkClassicalPairE1cPassed; }
 
 			// Clean reset on scene cut or stream discontinuity (Rule 4: explicit reason & counter).
 			StepMarkOutput Reset(StepMarkReason reason = StepMarkReason::ResetDiscontinuity)
@@ -324,6 +336,17 @@ namespace SourceIdentity
 				{
 					o.state = state_;
 					o.reason = StepMarkReason::None;
+					return o;
+				}
+				if (!ClassicalPairConfirmAllowed())
+				{
+					// SID fix H2: the E1c criterion-4 failure class never confirms (visible counter); the mark keeps waiting
+					// for a chain contradiction or times out and merges its bucket back.
+					++c_.classicalFramesIgnoredByGate;
+					o.state = state_;
+					o.blocksEntryOrMove = true;
+					o.pullNextEval = true;
+					o.actionFromTimeUs = markTimeUs_;
 					return o;
 				}
 				if (f.timeUs < markTimeUs_)
