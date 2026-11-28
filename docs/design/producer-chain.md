@@ -18,11 +18,11 @@ Counts: R 23, X 7, N 9, NP 29.
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
 | **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:447 |
 |  |  |  | P3 | R | RebaseOwnerFills.cpp:465 |
-| **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>PairGlobalFill.h | P4 | X | outside-acquire: CameraExtension.cpp:163; CameraExtension.cpp:206; CameraExtension.cpp:223 |
-|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:241; CameraExtension.cpp:503; CameraExtension.cpp:658 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
+| **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>PairGlobalFill.h | P4 | X | outside-acquire: CameraExtension.cpp:167; CameraExtension.cpp:210; CameraExtension.cpp:227 |
+|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:245; CameraExtension.cpp:507; CameraExtension.cpp:673 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | X | partial: CameraLabelFill.cpp:106; CameraLabelFill.cpp:236 |
 |  |  |  | P7f | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:68 |
-| **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp<br>CameraSmoother.cpp | P7 lead2 | X | outside-acquire: CameraLinkCore.cpp:364; CameraLinkCore.cpp:496; CameraLinkCore.cpp:806 |
+| **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp<br>CameraSmoother.cpp | P7 lead2 | X | outside-acquire: CameraLinkCore.cpp:412; CameraLinkCore.cpp:544; CameraLinkCore.cpp:873 |
 | **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp<br>GrainSplitVariantOwner.h | P4 | R | SkeletonGpuDispatcher.cpp:819; SkeletonGpuDispatcher.cpp:943 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
 |  |  |  | P13 | R | GrainSplitVariantOwner.h:251; GrainSplitVariantOwner.h:295 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b |
 | **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h | P4 | N |  |
