@@ -69,14 +69,14 @@ namespace Vpv
 			VpSeal::FrameSeal seal;
 			VpDvResync::Reader dv;
 			size_t configuredCapacity = 0;   // queue capacity the Indicator ring was last sized for
-			VpResync::Shadow::Mode mode = VpResync::Shadow::Mode::Off;
+			VpResync::Shadow::Mode mode = VpResync::Shadow::Mode::Off, configuredMode = VpResync::Shadow::Mode::Off;
 			int motionAheadFrames = 0;
 			uint64_t lastSealedSeq = 0;
 			uint64_t lastInjectSeq = 0;
 			// W1-C2a A1: the "motion" provider. motionReadersOn = the era the motion readers were registered on (the vector engine's
 			// own readers); motionBound = the engine's validity is bound to it now (off unbinds; on again over the same era rebinds).
 			std::weak_ptr<VpIndicator::Indicator> motionReadersOn;
-			bool motionBound = false;
+			bool motionBound = false, originalPathway = false;
 
 			// Capture thread only (the pulldown runs in OnVideoFrame before the frame is queued).
 			VpResync::Drive::Cursor pulldownCursor;
@@ -96,7 +96,7 @@ namespace Vpv
 			// W1-C2a A1 (writer: the "motion" provider, render thread; readers: status). Eras that started with no vector engine for
 			// this host (motion stays unbound for that era: immediate epochs), and whether the current era is one of them.
 			std::atomic<unsigned long long> motionNoEngine{ 0 };
-			std::atomic<bool> motionNoEngineNow{ false };
+			std::atomic<bool> motionNoEngineNow{ false }, sealDemanded{ false };
 
 			// Source seconds of recently enqueued frames, by sequence (single writer: the ingress, under the
 			// renderer's queue mutex; reader: the render thread at the seal). A slot whose sequence does not
@@ -158,7 +158,7 @@ namespace Vpv
 			// For later extensions (via Query(kQueryId)): this renderer's state and its FrameSeal, to add
 			// providers / subscribers before frames flow (render thread). Null for an unknown host.
 			static HostResync* For(const void* host);
-			static VpSeal::FrameSeal* SealFor(const void* host);
+			static VpSeal::FrameSeal* SealFor(const void* host); static void SetSealDemand(const void* host, bool wanted); static bool SealDemanded(const void* host);
 			// True while the storm hold is in force for the frame last rendered by `host` (On only).
 			static bool StormHeld(const void* host);
 			// Bound hosts (tests / diagnostics) and bindings that found the slot table full.

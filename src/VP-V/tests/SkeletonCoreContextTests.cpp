@@ -40,7 +40,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <string>
@@ -57,6 +59,26 @@ namespace SkeletonCoreContextTestsNs
 	const char* const kGrainUnit = "repair/grain_split";              // P10's owner (ProductRows)
 	const char* const kRegionUnit = "input/source_analysis/regions";  // P11
 	const char* const kLaneUnit = "input/source_analysis/lane";       // P1 / P4
+
+	struct LaneOffCfg
+	{
+		std::string path;
+		LaneOffCfg()
+		{
+			static std::atomic<int> counter{ 0 };
+			char dir[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, dir);
+			path = std::string(dir) + "vp-core-lane-off-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(counter++) + ".cfg";
+			std::ofstream out(path, std::ios::binary | std::ios::trunc);
+			out << "[vpv.skeleton]\nanalysis_lane=off\n";
+		}
+		~LaneOffCfg() { std::remove(path.c_str()); }
+		Vpv::Skeleton::ConfigLoader Loader() const
+		{
+			const std::string p = path;
+			return [p](ConfigFile& c) { return c.Load(p, ConfigFile::ReadPolicy::Fresh); };
+		}
+	};
 
 	bool Has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
 
@@ -156,7 +178,8 @@ namespace SkeletonCoreContextTestsNs
 	public:
 		TEST_METHOD(MemoForServesOwnerFillsWithoutTheLaneAndSealsAtBegin)
 		{
-			Vpv::Skeleton::SkeletonModule sk([](ConfigFile&) { return false; });   // no file: analysis_lane off (defaults)
+			LaneOffCfg offCfg;
+			Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());   // explicit analysis_lane=off (no-lane memo path)
 			int host = 0;
 			Assert::IsTrue(sk.MemoOf(&host) == nullptr, L"no memo before anyone asks (off = zero cost)");
 			std::atomic<int> calls{ 0 };
@@ -211,7 +234,8 @@ namespace SkeletonCoreContextTestsNs
 
 		TEST_METHOD(NoMemoInTheOriginalPathway)
 		{
-			Vpv::Skeleton::SkeletonModule sk([](ConfigFile&) { return false; });
+			LaneOffCfg offCfg;
+			Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());
 			int host = 0;
 			Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
 			Assert::IsTrue(hub.NoteOriginalPathway(&host, true), L"pathway fact recorded");
@@ -1237,7 +1261,8 @@ namespace SkeletonCoreContextTestsNs
 	public:
 		TEST_METHOD(ConcurrentMemoCreationAndRegistration)
 		{
-			Vpv::Skeleton::SkeletonModule sk([](ConfigFile&) { return false; });
+			LaneOffCfg offCfg;
+			Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());
 			int hosts[8] = {};
 			std::atomic<int> calls{ 0 };
 			struct Reg { ProductId id; const char* unit; };
@@ -1309,8 +1334,9 @@ namespace SkeletonCoreContextTestsNs
 		// fill, released at the next seal); with a card that cannot hold it, it is Unavailable(no VRAM ledger grant), visible.
 		TEST_METHOD(ModuleGrantsTheNoLaneMemoAndRefusesVisibly)
 		{
+			LaneOffCfg offCfg;
 			for (int tightCard = 0; tightCard < 2; ++tightCard) {
-				Vpv::Skeleton::SkeletonModule sk([](ConfigFile&) { return false; });
+				Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());
 				CardProfile card;
 				card.vramBudgetBytes = tightCard ? (8ull << 20) : (1ull << 30);
 				card.vramUsageBytes = tightCard ? (7ull << 20) : 0;

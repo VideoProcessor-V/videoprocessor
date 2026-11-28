@@ -35,7 +35,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -54,6 +56,26 @@ namespace SkeletonAcquireTestsNs
 	const char* const kGrainUnit = "repair/grain_split";              // ProductRows: P10's owner
 	const char* const kRegionUnit = "input/source_analysis/regions";  // P11
 	const char* const kLaneUnit = "input/source_analysis/lane";       // P1 / P4
+
+	struct LaneOffCfg
+	{
+		std::string path;
+		LaneOffCfg()
+		{
+			static std::atomic<int> counter{ 0 };
+			char dir[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, dir);
+			path = std::string(dir) + "vp-acq-lane-off-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(counter++) + ".cfg";
+			std::ofstream out(path, std::ios::binary | std::ios::trunc);
+			out << "[vpv.skeleton]\nanalysis_lane=off\n";
+		}
+		~LaneOffCfg() { std::remove(path.c_str()); }
+		Vpv::Skeleton::ConfigLoader Loader() const
+		{
+			const std::string p = path;
+			return [p](ConfigFile& c) { return c.Load(p, ConfigFile::ReadPolicy::Fresh); };
+		}
+	};
 
 	bool Has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
 	bool AnyLine(const std::vector<std::string>& lines, const char* part)
@@ -631,7 +653,8 @@ namespace SkeletonAcquireTestsNs
 		{
 			namespace RE = RendererExtension;
 
-			Vpv::Skeleton::SkeletonModule sk([](ConfigFile&) { return false; });   // analysis_lane off (no-lane memo path)
+			LaneOffCfg offCfg;
+			Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());   // explicit analysis_lane=off (no-lane memo path)
 			CardProfile card;
 			card.vramBudgetBytes = 1ull << 30;
 			card.vramUsageBytes = 0;
@@ -793,7 +816,8 @@ namespace SkeletonAcquireTestsNs
 			} warp;
 			Assert::IsTrue(warp.Create(), L"failed to create WARP D3D11 / libplacebo device");
 
-			Vpv::Skeleton::SkeletonModule sk([](ConfigFile&) { return false; });   // no-lane memo, real QueryCard path
+			LaneOffCfg offCfg;
+			Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());   // explicit analysis_lane=off (no-lane memo, real QueryCard path)
 			int gpuCalls = 0;
 			Assert::IsTrue(
 				sk.RegisterOwnerFill(kP1HalfLuma, AcquireForm::Gpu, kLaneUnit, GpuFill(&gpuCalls, 1u << 16, 1u << 16))

@@ -3,7 +3,7 @@
 # Skeleton activation (`control.skeleton`)
 
 Switches the analysis lane (`core/AnalysisLane.h`) on through the VP-V hub, one lane per renderer, and (70b G5) hosts the render-thread
-GPU dispatcher for the GPU products P10 / P11 / P12. **Off by default**: with `[vpv.skeleton] analysis_lane = off` (and in the Original
+GPU dispatcher for the GPU products P10 / P11 / P12. **On by default** on the VP-V pathway (W6-1 S-3a): with `[vpv.skeleton] analysis_lane = off` (and in the Original
 pathway) there is no state, no thread, no source tap, no seal provider, no dispatcher and no status line; the renderer behaves byte for
 byte as before.
 
@@ -17,7 +17,7 @@ pathway = off), on the render thread. An invalid value keeps the default and is 
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `analysis_lane` | [vpv.skeleton] | enum | off, shadow, on | off | not in Config (cfg-only until the M2 Config page) | off (nothing built) | `analysis_lane` (reduced / forced live / at minimum), `skeleton_lane` (waiting for `resync_event=on` or `frame_analysis_store=on`), `skeleton_gpu_shadow` ("shadow: GPU products skipped"), `skeleton_gpu_device` ("GPU products: no render device"), Ctrl+I line, Ctrl+Alt+D | the lane plans its tiers by video memory (VramGovernor); shadow = CPU lane only, no GPU dispatcher; on + a render device = CPU and GPU products (see the shed order under Status and fallbacks) |
+| `analysis_lane` | [vpv.skeleton] | enum | off, shadow, on | on | not in Config (cfg-only until the M2 Config page) | off (nothing built) | `analysis_lane` (reduced / forced live / at minimum), `skeleton_lane` (waiting for `resync_event=on` or `frame_analysis_store=on`), `skeleton_gpu_shadow` ("shadow: GPU products skipped"), `skeleton_gpu_device` ("GPU products: no render device"), Ctrl+I line, Ctrl+Alt+D | the lane plans its tiers by video memory (VramGovernor); shadow = CPU lane only, no GPU dispatcher; on + a render device = CPU and GPU products (see the shed order under Status and fallbacks) |
 | `analysis_lane_chunk_us` | [vpv.skeleton] | int | 0..4000000 (0 = derived from the frame period) | 0 | not in Config (cfg-only until the M2 Config page) | n/a (VP-only) | invalid value: `skeleton_settings`, default kept | same on all |
 | `analysis_lane_deterministic` | [vpv.skeleton] | enum | auto, on, off | auto | not in Config (cfg-only until the M2 Config page) | n/a (VP-only) | `analysis_lane_determinism` when frames miss the bounded wait | same on all |
 | `analysis_lane_test_wait_ms` | [vpv.skeleton] | int | 0..4000000 | 0 | not in Config (cfg-only until the M2 Config page; test only) | n/a (VP-only) | invalid value: `skeleton_settings` | same on all |

@@ -368,9 +368,10 @@ namespace SkeletonModuleTestsNs
 		TEST_METHOD(DefaultsAreOff)
 		{
 			const Vpv::Skeleton::Settings s = ParseText("[general]\nx=1\n");
-			Assert::IsTrue(s.lane.mode == VpSkeleton::LaneSettings::Mode::Off);
+			Assert::IsTrue(s.lane.mode == VpSkeleton::LaneSettings::Mode::On);
 			Assert::IsTrue(s.camera == Vpv::Skeleton::CameraLinkMode::Off);
-			Assert::IsFalse(s.LaneWanted() || s.CameraWanted());
+			Assert::IsTrue(s.LaneWanted());
+			Assert::IsFalse(s.CameraWanted());
 			Assert::IsTrue(s.laneProblems.empty() && s.cameraProblems.empty());
 		}
 
@@ -390,7 +391,7 @@ namespace SkeletonModuleTestsNs
 		{
 			const Vpv::Skeleton::Settings s = ParseText("[vpv.skeleton]\nanalysis_lane=banana\nanalysis_lane_chunk_us=x\n"
 				"analysis_lane_deterministic=maybe\ncamera_link=sideways\n");
-			Assert::IsTrue(s.lane.mode == VpSkeleton::LaneSettings::Mode::Off);
+			Assert::IsTrue(s.lane.mode == VpSkeleton::LaneSettings::Mode::On);
 			Assert::AreEqual<uint32_t>(0, s.lane.chunkUs);
 			Assert::IsTrue(s.lane.deterministic == VpSkeleton::LaneSettings::Det::Auto);
 			Assert::IsTrue(s.camera == Vpv::Skeleton::CameraLinkMode::Off);
@@ -447,14 +448,15 @@ namespace SkeletonModuleTestsNs
 			const Vpv::Skeleton::Settings o = ParseText("[vpv]\npipeline_original_pathway=on\n[vpv.skeleton]\nanalysis_lane=on\nlane_tap_source=auto\n");
 			Assert::IsTrue(o.EffectiveTapSource() == Vpv::Skeleton::TapSourceMode::Cpu);
 			Assert::IsFalse(o.TapRingWanted());
-			const Vpv::Skeleton::Settings off = ParseText("[vpv.skeleton]\nlane_tap_source=auto\n");
+			const Vpv::Skeleton::Settings off = ParseText("[vpv.skeleton]\nanalysis_lane=off\nlane_tap_source=auto\n");
 			Assert::IsFalse(off.TapRingWanted(), L"lane off: no ring");
 		}
 
 		TEST_METHOD(AnUnreadableFileMeansDefaults)
 		{
 			const Vpv::Skeleton::Settings s = Vpv::Skeleton::Load([](ConfigFile&) { return false; });
-			Assert::IsFalse(s.LaneWanted() || s.CameraWanted());
+			Assert::IsTrue(s.LaneWanted());
+			Assert::IsFalse(s.CameraWanted());
 		}
 	};
 
@@ -463,7 +465,7 @@ namespace SkeletonModuleTestsNs
 	public:
 		TEST_METHOD(OffBuildsNothingAndShowsNothing)
 		{
-			Rig rig("[general]\nx=1\n");
+			Rig rig(Lane("off"));
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			rig.Life(RE::Lifecycle::SettingsApplied);
@@ -510,7 +512,7 @@ namespace SkeletonModuleTestsNs
 		// AlreadyRan); a renderer without an active lane (Off / Original) has no slot and the seam writes nothing.
 		TEST_METHOD(AfterPresentSeamDrivesTheSpareSlotOncePerSourceFrame)
 		{
-			Rig off("[general]\nx=1\n");
+			Rig off(Lane("off"));
 			off.Life(RE::Lifecycle::GpuCreated);
 			off.Life(RE::Lifecycle::SettingsApplied);
 			Assert::IsNull(off.sk.SpareOf(off.Host()), L"no lane, no slot");
@@ -560,12 +562,12 @@ namespace SkeletonModuleTestsNs
 
 		TEST_METHOD(AnInvalidKeyIsShownEvenWhileOff)
 		{
-			Rig rig(Lane("banana"));
+			Rig rig(Lane("off", "analysis_lane_chunk_us=banana\n"));
 			rig.Life(RE::Lifecycle::GpuCreated);
 			Assert::IsFalse(rig.sk.Active(rig.Host()));
 			Assert::IsFalse(rig.sk.TapRegistered(rig.Host()));
 			Assert::IsTrue(rig.Lines(RE::StatusKind::Lines).empty());
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "skeleton_settings: analysis_lane 'banana'"));
+			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "skeleton_settings: analysis_lane_chunk_us 'banana'"));
 		}
 
 		TEST_METHOD(WithoutADrivingResyncTheLaneWaitsVisibly)
@@ -3821,7 +3823,8 @@ namespace SkeletonModuleTestsNs
 			} vramGuard;
 
 			const unsigned long long faultsBefore = SkeletonModule::ContainedFaults();
-			SkeletonModule sk([](ConfigFile&) { return false; });   // analysis_lane off (no-lane memo path)
+			TempCfg offCfg(Lane("off"));
+			SkeletonModule sk(offCfg.Loader());   // analysis_lane off (no-lane memo path)
 			VpSkeleton::CardProfile ample;
 			ample.vramBudgetBytes = 1ull << 30;
 			ample.vramUsageBytes = 0;
@@ -6148,7 +6151,9 @@ namespace SkeletonModuleTestsNs
 				DemandOf(rig)->ClearExternalDemand(rig.Host(), &led);
 				rig.Frame(7);
 				Assert::IsNotNull(rig.sk.LaneOf(rig.Host()), L"withdrawn: the configured lane stays");
-				Assert::IsFalse(Tap::StoreDemanded(rig.Host()));
+				std::string demandWhy;
+				Assert::IsTrue(Tap::StoreDemanded(rig.Host(), &demandWhy) && demandWhy == "analysis_lane",
+					L"P-11: configured lane keeps store demand as analysis_lane after LED withdrawal");
 			}
 			{
 				Rig rig(Lane("shadow"));

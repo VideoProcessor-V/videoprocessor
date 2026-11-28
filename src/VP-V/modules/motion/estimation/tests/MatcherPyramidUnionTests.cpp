@@ -35,6 +35,8 @@
 #include <VP-V/core/hub/ExtensionHub.h>
 
 #include <atomic>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,6 +63,26 @@ namespace VideoProcessorTest
 			Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
 		};
 
+		struct LaneOffCfg
+		{
+			std::string path;
+			LaneOffCfg()
+			{
+				static std::atomic<int> counter{ 0 };
+				char dir[MAX_PATH] = {};
+				GetTempPathA(MAX_PATH, dir);
+				path = std::string(dir) + "vp-mp-lane-off-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(counter++) + ".cfg";
+				std::ofstream out(path, std::ios::binary | std::ios::trunc);
+				out << "[vpv.skeleton]\nanalysis_lane=off\n";
+			}
+			~LaneOffCfg() { std::remove(path.c_str()); }
+			Vpv::Skeleton::ConfigLoader Loader() const
+			{
+				const std::string p = path;
+				return [p](ConfigFile& c) { return c.Load(p, ConfigFile::ReadPolicy::Fresh); };
+			}
+		};
+
 		// One renderer driven through the resync extension (the seal) and the production skeleton module, which the HUB owns (the
 		// engine and the P1 module find the skeleton through the hub's query slot, as in production).
 		struct ModuleRig
@@ -69,7 +91,7 @@ namespace VideoProcessorTest
 			{
 				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
 				std::unique_ptr<Vpv::Skeleton::SkeletonModule> module(new Vpv::Skeleton::SkeletonModule(
-					[](ConfigFile&) { return false; }, [self]() { return self->base.load() + self->calls.fetch_add(1); }));
+					self->offCfg.Loader(), [self]() { return self->base.load() + self->calls.fetch_add(1); }));
 				Vpv::Skeleton::SkeletonModule& ref = *module;
 				Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(module));
 				Vpv::FrameAnalysis::RegisterP1GpuModule();   // after the skeleton, as HubBootstrap does
@@ -97,6 +119,7 @@ namespace VideoProcessorTest
 
 			std::atomic<uint64_t> base{ 1000 };
 			std::atomic<uint64_t> calls{ 0 };
+			LaneOffCfg offCfg;
 			Vpv::Skeleton::SkeletonModule& sk;
 			Vpv::Resync::ResyncExtension resync;
 			FakeRenderer r;

@@ -81,7 +81,7 @@ struct LaneSettings {
     enum class Mode : uint8_t { Off, Shadow, On };
     enum class Det : uint8_t { Auto, On, Off };
 
-    Mode mode = Mode::Off;
+    Mode mode = Mode::On;                    // W6-1 (S-3a): scheduler default ON on VP-V (Original stays Off via LaneWanted)
     uint32_t chunkUs = 0;                    // 0 = derived from the measured frame period
     Det deterministic = Det::Auto;           // Auto follows the host's deterministic run
     uint32_t testWaitUs = 0;                 // explicit bounded test wait for N1 (0 = none)
