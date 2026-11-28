@@ -254,6 +254,7 @@ namespace Vpv
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			if (!h)
 				return;
+			std::lock_guard<std::mutex> stateLock(h->stateMutex);
 			if (h->sealDemanded.load(std::memory_order_acquire) == wanted)
 			{
 				if (!wanted || h->shadow.Driving() || h->originalPathway || h->configuredMode != VpResync::Shadow::Mode::Off)
@@ -303,8 +304,9 @@ namespace Vpv
 			case RE::Lifecycle::SettingsApplied:
 			{
 				// subject = resync_event text, code = Original pathway, value = motion look-ahead frames.
-				// Render thread (settings apply), as Shadow::Configure requires.
+				// Serialised with off-thread SetSealDemand under stateMutex (M-01).
 				const char* raw = static_cast<const char*>(f.subject);
+				std::lock_guard<std::mutex> stateLock(h->stateMutex);
 				h->originalPathway = f.code != 0;
 				h->configuredMode = VpResync::ModeFromSetting(raw ? std::string(raw) : std::string(), h->originalPathway);
 				h->motionAheadFrames = static_cast<int>(f.value);
@@ -420,6 +422,7 @@ namespace Vpv
 					request.injected ? " (schedule)" : "", static_cast<unsigned long long>(seq));
 			}
 
+			std::lock_guard<std::mutex> stateLock(h->stateMutex);
 			if (!h->shadow.Driving())
 				return false;   // Shadow: nothing is sealed (as before)
 

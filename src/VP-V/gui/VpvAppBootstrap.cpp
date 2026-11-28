@@ -252,7 +252,7 @@ namespace AppBootstrap
 		bool booleanValue = false;
 		if (ReadBoolOption(pArgs, i, iNumOfArgs, L"/newlldv_sdr_veto", booleanValue))
 			dlg.EnableHdrInferenceSdrVeto(booleanValue);
-		if (wcscmp(pArgs[i], L"/hdr_inference") == 0 && (i + 1) < iNumOfArgs)
+		if (IsOption(pArgs[i], L"/hdr_inference") && (i + 1) < iNumOfArgs)
 		{
 			const auto cfg = HdrInferenceChoice::Load();
 			dlg.ApplyNewLldvHeuristicChoice(

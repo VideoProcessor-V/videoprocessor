@@ -77,6 +77,63 @@ namespace MotionAhead
 		template <class Engine>
 		void ResetP1DeferStreakImpl(Engine&, std::false_type) {}
 
+		template <class Engine, class = void> struct HasP1DeferCap : std::false_type {};
+		template <class Engine> struct HasP1DeferCap<Engine, typename P1DeferVoid<
+			decltype(std::declval<Engine&>().motionAheadP1WaitSeq),
+			decltype(std::declval<Engine&>().motionAheadP1WaitPasses),
+			decltype(std::declval<Engine&>().motionAheadP1BypassShown)>::type> : std::true_type {};
+
+		template <class Engine>
+		bool TryDeferP1Impl(Engine& engine, uint64_t seq, size_t maxPasses, unsigned long long& waitedPasses, std::true_type)
+		{
+			if (engine.motionAheadP1WaitSeq != seq)
+			{
+				engine.motionAheadP1WaitSeq = seq;
+				engine.motionAheadP1WaitPasses = 0;
+			}
+			if (engine.motionAheadP1WaitPasses < static_cast<unsigned long long>(maxPasses))
+			{
+				++engine.motionAheadP1WaitPasses;
+				waitedPasses = engine.motionAheadP1WaitPasses;
+				return true;
+			}
+			waitedPasses = engine.motionAheadP1WaitPasses;
+			engine.motionAheadP1WaitSeq = 0;
+			engine.motionAheadP1WaitPasses = 0;
+			return false;
+		}
+		template <class Engine>
+		bool TryDeferP1Impl(Engine&, uint64_t, size_t, unsigned long long& waitedPasses, std::false_type)
+		{
+			waitedPasses = 0;
+			return false;
+		}
+
+		template <class Engine>
+		void ClearP1WaitImpl(Engine& engine, std::true_type)
+		{
+			engine.motionAheadP1WaitSeq = 0;
+			engine.motionAheadP1WaitPasses = 0;
+		}
+		template <class Engine>
+		void ClearP1WaitImpl(Engine&, std::false_type) {}
+
+		template <class Impl>
+		void SyncP1DeferFallbackImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::true_type)
+		{
+			if (bypassed || impl.vectorEngine.motionAheadP1BypassShown)
+			{
+				impl.vectorEngine.motionAheadP1BypassShown = bypassed;
+				impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(bypassed, seq, passes));
+			}
+		}
+		template <class Impl>
+		void SyncP1DeferFallbackImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::false_type)
+		{
+			if (bypassed)
+				impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(true, seq, passes));
+		}
+
 		template <class Engine>
 		void NoteP1Deferred(Engine& engine, uint64_t seq)
 		{
@@ -86,6 +143,17 @@ namespace MotionAhead
 		void ResetP1DeferStreak(Engine& engine)
 		{
 			ResetP1DeferStreakImpl(engine, HasP1DeferCounters<Engine>());
+			ClearP1WaitImpl(engine, HasP1DeferCap<Engine>());
+		}
+		template <class Engine>
+		bool TryDeferP1(Engine& engine, uint64_t seq, size_t maxPasses, unsigned long long& waitedPasses)
+		{
+			return TryDeferP1Impl(engine, seq, maxPasses, waitedPasses, HasP1DeferCap<Engine>());
+		}
+		template <class Impl>
+		void SyncP1DeferFallback(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes)
+		{
+			SyncP1DeferFallbackImpl(impl, bypassed, seq, passes, HasP1DeferCap<decltype(impl.vectorEngine)>());
 		}
 	}
 
@@ -181,8 +249,9 @@ namespace MotionAhead
 			if (feed->Wanted())
 			{
 				VpSkeleton::AheadFrame frames[VpSkeleton::kMaxFeedFrames];
+				const size_t maxFeed = (!queue.empty() && queue.front().cadenceRepeat) ? queuedAhead : queuedAhead + 1;
 				size_t n = 0;
-				for (size_t index = 0; index < queue.size() && n < VpSkeleton::kMaxFeedFrames && n <= queuedAhead; ++index)
+				for (size_t index = 0; index < queue.size() && n < VpSkeleton::kMaxFeedFrames && n < maxFeed; ++index)
 				{
 					const auto& q = queue[index];
 					if (q.cadenceRepeat || !q.state) continue;
@@ -205,9 +274,10 @@ namespace MotionAhead
 		if (aheadDepth > 0)
 		{
 			const size_t depth = static_cast<size_t>(lead);
+			const size_t maxCollect = (!queue.empty() && queue.front().cadenceRepeat) ? depth : depth + 1;
 			const uint64_t last = aheadProducer->LastSubmitted();
 			size_t taken = 0;
-			for (size_t index = 0; index < queue.size() && taken <= depth; ++index)
+			for (size_t index = 0; index < queue.size() && taken < maxCollect; ++index)
 			{
 				const auto& q = queue[index];
 				if (q.cadenceRepeat || !q.state) continue;
@@ -304,9 +374,15 @@ namespace MotionAhead
 				const bool breakBefore = DejudderPolicy::MotionAheadBreakBefore(ahead.gapBefore, ahead.filmUpdate,
 					impl.activeSettings.timingContinuityFixes, aheadRateHz, aheadState.dolbyVisionTunnel,
 					havePrev, impl.vectorEngine.motionAheadPrev, aheadFrame, impl.activeSettings.motionHistoryFixes);
-				// When the skeleton analysis lane is active and holds shared P1 for this format, wait until P1 for
-				// this frame is published in the lane ring before submitting to the off-thread NVOF producer (like
-				// the conversion-ready check above), so LumaAtTarget reuses shared P1 instead of decoding privately.
+				// When the skeleton analysis lane is active and grants P1 a lane, wait up to the active lead passes
+				// for P1 to publish (Ring or Live) so LumaAtTarget reuses shared P1 instead of decoding privately.
+				// Never defer when P1 is not laned, already Ring/Live, or terminally absent (Abandoned/Rejected/Released);
+				// cap consecutive deferrals for any one sequence to the active lead and engage a visible fallback so a
+				// missing P1 never head-of-line blocks NVOF submission indefinitely (H-02).
+				const size_t maxP1DeferPasses = (std::max)(size_t{ 1 }, static_cast<size_t>(MotionAhead::LeadFor(
+					impl.vectorEngine.motionAheadDepth.load(std::memory_order_acquire), queuedAhead)));
+				bool p1DeferBypassed = false;
+				unsigned long long p1WaitedPasses = 0;
 				if (!VpFrameAnalysis::P1EngineViewDiffersFromProducer(prepared.source))
 				{
 					if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
@@ -316,17 +392,32 @@ namespace MotionAhead
 						{
 							if (const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP1HalfLuma))
 							{
-								const VpSkeleton::ReadInfo ri = set->Read(ahead.sourceSequence, true);
-								if (ri.kind != VpSkeleton::ReadInfo::Ring)
+								if (set->LaneGranted())
 								{
-									detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
-									break;
+									const VpSkeleton::ReadInfo ri = set->Read(ahead.sourceSequence, true);
+									if (ri.kind == VpSkeleton::ReadInfo::None)
+									{
+										const VpSkeleton::SlotState st = set->StateOf(ahead.sourceSequence);
+										const bool laneWillNotPublish =
+											st == VpSkeleton::SlotState::Abandoned ||
+											st == VpSkeleton::SlotState::Rejected ||
+											st == VpSkeleton::SlotState::RejectedLaneOwned ||
+											st == VpSkeleton::SlotState::Released ||
+											st == VpSkeleton::SlotState::ReleasedLaneOwned;
+										if (!laneWillNotPublish && detail::TryDeferP1(impl.vectorEngine, ahead.sourceSequence, maxP1DeferPasses, p1WaitedPasses))
+										{
+											detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
+											break;
+										}
+										p1DeferBypassed = true;
+									}
 								}
 							}
 						}
 					}
 				}
 				detail::ResetP1DeferStreak(impl.vectorEngine);
+				detail::SyncP1DeferFallback(impl, p1DeferBypassed, ahead.sourceSequence, p1WaitedPasses);
 				producer->Submit(ahead.sourceSequence, generation, prepared.source, breakBefore);
 				impl.vectorEngine.motionAheadPrevKnown = true;
 				impl.vectorEngine.motionAheadPrevGeneration = generation;

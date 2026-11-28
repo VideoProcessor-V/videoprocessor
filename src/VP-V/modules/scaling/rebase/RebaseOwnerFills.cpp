@@ -47,6 +47,7 @@ namespace VpRebase
 			struct RunnerEntry
 			{
 				EntranceAheadRunner runner;
+				EntranceSourceCheck eligible;
 				uint64_t stamp = 0;
 			};
 
@@ -239,7 +240,7 @@ namespace VpRebase
 			st.decisions.erase(host);
 		}
 
-		void SetEntranceRunner(const void* host, EntranceAheadRunner runner)
+		void SetEntranceRunner(const void* host, EntranceAheadRunner runner, EntranceSourceCheck eligible)
 		{
 			if (!host)
 				return;
@@ -254,6 +255,7 @@ namespace VpRebase
 				TrimOldestLocked(st.runners);
 			RunnerEntry& e = st.runners[host];
 			e.runner = std::move(runner);
+			e.eligible = std::move(eligible);
 			e.stamp = st.nextStamp++;
 		}
 
@@ -402,16 +404,26 @@ namespace VpRebase
 					return false;
 				}
 				EntranceAheadRunner runner;
+				EntranceSourceCheck eligible;
 				{
 					State& st = HubState();
 					std::lock_guard<std::mutex> lk(st.mutex);
 					const auto it = st.runners.find(req.host);
 					if (it != st.runners.end())
+					{
 						runner = it->second.runner;
+						eligible = it->second.eligible;
+					}
 				}
 				if (!runner)
 				{
 					out.declineReason = "p6: entrance runner not registered";
+					return false;
+				}
+				if (eligible && !eligible(req.seq, out.declineReason))
+				{
+					if (out.declineReason.empty())
+						out.declineReason = "p6: source planes not eligible for entrance ahead";
 					return false;
 				}
 

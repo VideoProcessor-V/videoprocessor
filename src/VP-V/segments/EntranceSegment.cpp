@@ -974,6 +974,25 @@ namespace EntranceSegment
 				out.ringGen = entranceRingGen ? entranceRingGen->load(std::memory_order_acquire) : 0u;
 				out.liveRingGen = entranceRingGen;
 				return out.outLumaTex != nullptr;
+			},
+			[hostPtr](uint64_t seq, std::string& declineReason) -> bool
+			{
+				const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> setB =
+					Vpv::Capture::SourcePlanes::Find(hostPtr, seq);
+				if (setB != nullptr)
+				{
+					if (setB->rgb)
+					{
+						declineReason = "p6: RGB source not supported for entrance ahead";
+						return false;
+					}
+					if (setB->planes < 2 || setB->tex[0] == nullptr || setB->tex[1] == nullptr)
+					{
+						declineReason = "p6: source has fewer than 2 planes";
+						return false;
+					}
+				}
+				return true;
 			});
 	}
 
@@ -993,8 +1012,10 @@ namespace EntranceSegment
 			++entranceOnceReused;
 			return hit;
 		}
+		const bool twoPlaneYuv = rawB.num_planes == 2 && rawB.planes[0].texture != nullptr
+			&& rawB.planes[1].texture != nullptr && rawB.repr.sys != PL_COLOR_SYSTEM_RGB;
 		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
-		VpSkeleton::SkeletonMemo* memo = (cf.Valid() && !b.slots->OriginalPathway())
+		VpSkeleton::SkeletonMemo* memo = (cf.Valid() && !b.slots->OriginalPathway() && twoPlaneYuv)
 			? Vpv::Skeleton::MemoForHost(cf.host, nextSequence).memo.get() : nullptr;
 		if (memo != nullptr)
 		{
@@ -1046,7 +1067,10 @@ namespace EntranceSegment
 			if (rP6.cause != VpSkeleton::AcquireCause::NoOwnerFill
 				&& rP6.cause != VpSkeleton::AcquireCause::NotPlannedAhead
 				&& rP6.cause != VpSkeleton::AcquireCause::NotQueued)
+			{
+				OnceFallback("P6 acquire: " + std::string(VpSkeleton::Token(rP6.cause)));
 				return nullptr;
+			}
 		}
 		return ComputeProcessedB(rawB, nextSequence, aSequence);
 	}
@@ -1162,12 +1186,12 @@ namespace EntranceSegment
 		SourceRebase::Module& sourceRebase = *b.sourceRebase;
 		if (run.path == Path::Main)
 		{
-			if (rebaseFactor() < 1.0 || rebaseFactorX() < 1.0)
+			if (run.factorY < 1.0 || run.factorX < 1.0)
 			{
 				const pl_dispatch dispatch = host.Dispatch();
 				pl_frame rebased{};
 				// The picture being drawn (a Stage B picture between frames, or A).
-				if (sourceRebase.Apply(host.Gpu(), dispatch, frame, rebaseFactorX(), rebaseFactor(), rebased, 0))
+				if (sourceRebase.Apply(host.Gpu(), dispatch, frame, run.factorX, run.factorY, rebased, 0))
 				{
 					frame = rebased;
 					if (sourceRebase.FormatNote() != rebaseFormatNoteLogged)
@@ -1187,7 +1211,7 @@ namespace EntranceSegment
 				if (run.aNeeded && run.aReady)
 				{
 					pl_frame rebasedA{};
-					run.aReady = sourceRebase.Apply(host.Gpu(), dispatch, run.aFrame, rebaseFactorX(), rebaseFactor(), rebasedA, 1);
+					run.aReady = sourceRebase.Apply(host.Gpu(), dispatch, run.aFrame, run.factorX, run.factorY, rebasedA, 1);
 					if (run.aReady) run.aFrame = rebasedA;
 				}
 			}
@@ -1202,11 +1226,11 @@ namespace EntranceSegment
 		if (run.path == Path::Extra)
 		{
 			// Stage 12: an extra shows the same re-based source as the main frame.
-			if (rebaseFactor() < 1.0 || rebaseFactorX() < 1.0)
+			if (run.factorY < 1.0 || run.factorX < 1.0)
 			{
 				const pl_dispatch dispatch = host.Dispatch();
 				pl_frame rebased{};
-				if (sourceRebase.Apply(host.Gpu(), dispatch, frame, rebaseFactorX(), rebaseFactor(), rebased, 1))
+				if (sourceRebase.Apply(host.Gpu(), dispatch, frame, run.factorX, run.factorY, rebased, 1))
 					frame = rebased;
 				else
 				{

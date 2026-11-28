@@ -80,6 +80,7 @@ namespace VpRebase
 		};
 
 		using EntranceAheadRunner = std::function<bool(const EntranceAheadRunRequest&, EntranceAheadRunResult&)>;
+		using EntranceSourceCheck = std::function<bool(uint64_t seq, std::string& declineReason)>;
 
 		// Pure serialization & non-mutating look-ahead preview helpers for kP0RebaseDecision.
 		void SerialiseDecision(const Decision& d, bool isPreview, std::vector<uint8_t>& out);
@@ -92,7 +93,7 @@ namespace VpRebase
 		bool HasDecision(const void* host);
 		void ClearDecision(const void* host);
 
-		void SetEntranceRunner(const void* host, EntranceAheadRunner runner);
+		void SetEntranceRunner(const void* host, EntranceAheadRunner runner, EntranceSourceCheck eligible = EntranceSourceCheck());
 		void ClearEntranceRunner(const void* host);
 		void SetEntranceAheadActive(const void* host, bool active);
 		bool IsEntranceAheadActive(const void* host);

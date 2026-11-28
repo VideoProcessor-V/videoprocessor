@@ -336,6 +336,15 @@ namespace FallbackCatalog
 		return Engaged("vector producer behind", buf);
 	}
 
+	Decision MotionAheadP1Deferral(bool bypassed, uint64_t seq, unsigned long long passes)
+	{
+		if (!bypassed)
+			return Released("motion ahead P1");
+		return Engaged("motion ahead P1", "NVOF look-ahead stopped waiting for shared P1 at frame " +
+			std::to_string(seq) + " after " + std::to_string(passes) +
+			" pass(es); submitting directly so ahead vectors do not stall");
+	}
+
 	Decision LookAheadFailures::Note(bool failed, const std::string& whatIn, unsigned releaseAfterGood)
 	{
 		if (failed)
