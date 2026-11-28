@@ -17,10 +17,10 @@ Strict gate (exits 1 on any violation):
   - Any clip with missing expected units (missing != none)
   - Any raw Compute-once DUPLICATE / gpu UNATTRIBUTED / HIDDEN-COPY / gap line
   - Zero executed clips (fails by default; passes only with --allow-skip AND a
-    named SKIP-NO-FOOTAGE or SKIP-NO-HARDWARE marker)
+    named SKIP-NO-FOOTAGE, SKIP-NO-HARDWARE, or SKIP-NO-GPU marker)
 
 Usage:
-  python -I tools/check_ldet_replay.py path/to/results.trx [--markdown] [--json] [--allow-skip]
+  python -I tools/check_ldet_replay.py path/to/results.trx [--markdown] [--json] [--allow-skip] [--expected-clips N]
 """
 
 import argparse
@@ -46,7 +46,7 @@ RAW_VIOLATION_PATTERNS = (
     ("gpu-hidden-copy", re.compile(r"Compute-once\s+gpu\s+HIDDEN-COPY\b")),
     ("gap", re.compile(r"Compute-once\s+gap\b")),
 )
-SKIP_MARKER_RE = re.compile(r"\b(SKIP-NO-FOOTAGE|SKIP-NO-HARDWARE)\b")
+SKIP_MARKER_RE = re.compile(r"\b(SKIP-NO-FOOTAGE|SKIP-NO-HARDWARE|SKIP-NO-GPU)\b")
 
 
 def _parse_kv_fields(text):
@@ -113,6 +113,7 @@ def parse_text_lines(lines, source_name):
                     "hidden_copies": _to_int(kv.get("hidden-copies"), -1),
                     "gpu_hidden_copies": _to_int(kv.get("gpu-hidden-copies"), -1),
                     "gpu_rules_matched": _to_int(kv.get("gpu-rules-matched"), -1),
+                    "expected": kv.get("expected", "<missing-field>"),
                     "missing": kv.get("missing", "<missing-field>"),
                     "origin": source_name,
                 }
@@ -140,6 +141,7 @@ def parse_text_lines(lines, source_name):
                     "hidden_copies": s.get("hidden-copies", -1),
                     "gpu_hidden_copies": s.get("gpu-hidden-copies", -1),
                     "gpu_rules_matched": s.get("gpu-rules-matched", -1),
+                    "expected": "acceptance",
                     "missing": "<missing-field>",
                     "origin": source_name,
                 }
@@ -223,7 +225,7 @@ def parse_input_file(path):
     return clips, raw_violations, skip_markers, failed_tests
 
 
-def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_skip=False):
+def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_skip=False, expected_clips=0):
     """Evaluate all L-DET replay invariants and return list of failure messages."""
     failures = []
 
@@ -262,11 +264,14 @@ def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_sk
             failures.append(
                 f"clip {name}: gpu-rules-matched={c['gpu_rules_matched']} (expected > 0)"
             )
+        expected_val = c.get("expected", "<missing-field>")
+        if expected_val in ("", "none", "<missing-field>"):
+            failures.append(f"clip {name}: expected units missing/empty ({expected_val})")
         if c["missing"] != "none":
             failures.append(f"clip {name}: missing expected units ({c['missing']})")
 
-    # H-01 fail-closed: ANY SKIP-NO-FOOTAGE / SKIP-NO-HARDWARE marker (full OR partial)
-    # fails unless --allow-skip was explicitly requested.
+    # H-01 / TEST-H-04 fail-closed: ANY SKIP-NO-FOOTAGE / SKIP-NO-HARDWARE / SKIP-NO-GPU marker
+    # (full OR partial) fails unless --allow-skip was explicitly requested.
     if skip_markers and not allow_skip:
         markers = sorted({s["marker"] for s in skip_markers})
         failures.append(
@@ -277,6 +282,12 @@ def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_sk
     if not clips and not (allow_skip and skip_markers):
         if not skip_markers:
             failures.append("0 clip replay summaries found and no named SKIP marker present")
+
+    if expected_clips > 0 and not (allow_skip and skip_markers):
+        if len(clips) < expected_clips:
+            failures.append(
+                f"executed {len(clips)} clip(s), expected at least {expected_clips}"
+            )
 
     return failures
 
@@ -296,6 +307,7 @@ def render_markdown_table(clips, skip_markers, failures):
             and c["gpu_hidden_copies"] == 0
             and c["gpu_passes"] > 0
             and c["gpu_rules_matched"] > 0
+            and c.get("expected", "<missing-field>") not in ("", "none", "<missing-field>")
             and c["missing"] == "none"
         )
         lines.append(
@@ -327,7 +339,13 @@ def main(argv=None):
     parser.add_argument(
         "--allow-skip",
         action="store_true",
-        help="Allow 0 executed clips when a named SKIP-NO-FOOTAGE/SKIP-NO-HARDWARE marker is present",
+        help="Allow 0 executed clips when a named SKIP-NO-FOOTAGE/SKIP-NO-HARDWARE/SKIP-NO-GPU marker is present",
+    )
+    parser.add_argument(
+        "--expected-clips",
+        type=int,
+        default=0,
+        help="Minimum number of executed clip rows required when not skipped (0 = >=1)",
     )
     args = parser.parse_args(argv)
 
@@ -347,7 +365,12 @@ def main(argv=None):
         all_failed.extend(failed)
 
     failures = evaluate_results(
-        all_clips, all_raw, all_skips, all_failed, allow_skip=args.allow_skip
+        all_clips,
+        all_raw,
+        all_skips,
+        all_failed,
+        allow_skip=args.allow_skip,
+        expected_clips=args.expected_clips,
     )
 
     if args.as_json:

@@ -52,6 +52,7 @@ def _clean_row(clip, dims="1920x1080", rate="24000/1001", hdr="sdr", **overrides
         "hidden-copies": "0",
         "gpu-hidden-copies": "0",
         "gpu-rules-matched": "120",
+        "expected": "U3,U6,U7,U10",
         "missing": "none",
     }
     vals.update({k: str(v) for k, v in overrides.items()})
@@ -269,6 +270,75 @@ class CheckLdetReplayTests(unittest.TestCase):
         )
         rc_zero, out_zero = self._run_on_content(trx_zero_results, suffix=".trx")
         self.assertEqual(rc_zero, 1, f"TRX with 0 UnitTestResult MUST fail closed:\n{out_zero}")
+
+    def test_skip_no_gpu_marker_requires_explicit_allow_skip(self):
+        # TEST-H-04: SKIP-NO-GPU (emitted by RequireHardwareOrSkip) must be recognized identically to SKIP-NO-HARDWARE.
+        trx_full_skip = _make_trx(
+            "LDETRealClipReplaySuite",
+            "Passed",
+            "SKIP-NO-GPU: LDETRealClipReplaySuite: no hardware GPU adapter",
+        )
+        rc_default, out_default = self._run_on_content(trx_full_skip, suffix=".trx")
+        self.assertEqual(rc_default, 1, "0-clip SKIP-NO-GPU MUST fail without --allow-skip")
+        self.assertIn("SKIP-NO-GPU", out_default)
+
+        rc_allowed, out_allowed = self._run_on_content(
+            trx_full_skip, suffix=".trx", extra_args=["--allow-skip", "--expected-clips", "5"]
+        )
+        self.assertEqual(rc_allowed, 0, out_allowed)
+
+        # Negative control: partial SKIP-NO-GPU alongside 1 clean clip MUST fail without --allow-skip.
+        partial_stdout = "\n".join(
+            [
+                _clean_row("tos_24p_1080p_sdr"),
+                "SKIP-NO-GPU: ComputeOnceRealClipAcceptance: adapter lost",
+            ]
+        )
+        trx_partial = _make_trx("LDETRealClipReplaySuite", "Passed", partial_stdout)
+        rc_partial, out_partial = self._run_on_content(trx_partial, suffix=".trx")
+        self.assertEqual(rc_partial, 1, "partial SKIP-NO-GPU MUST fail without --allow-skip")
+        self.assertIn("SKIP-NO-GPU", out_partial)
+
+    def test_expected_clips_gate_and_empty_expected_units_negative_controls(self):
+        # TEST-H-04: --expected-clips 5 fails when only 4 clips ran, passes when all 5 ran.
+        four_clips = "\n".join(
+            [
+                _clean_row("tos_24p_1080p_sdr"),
+                _clean_row("cosmos_24p_1080p_sdr"),
+                _clean_row("meridian_60p_1080p_sdr", rate="60000/1001"),
+                _clean_row("tos_32pulldown_5994p_sdr", rate="60000/1001"),
+            ]
+        )
+        trx_four = _make_trx("LDETRealClipReplaySuite", "Passed", four_clips)
+        rc_short, out_short = self._run_on_content(
+            trx_four, suffix=".trx", extra_args=["--expected-clips", "5"]
+        )
+        self.assertEqual(rc_short, 1, "4 clips MUST fail --expected-clips 5")
+        self.assertIn("expected at least 5", out_short)
+
+        five_clips = four_clips + "\n" + _clean_row("tos_4k_24p_hdr10", dims="3840x2160", hdr="pq1000")
+        trx_five = _make_trx("LDETRealClipReplaySuite", "Passed", five_clips)
+        rc_full, out_full = self._run_on_content(
+            trx_five, suffix=".trx", extra_args=["--expected-clips", "5"]
+        )
+        self.assertEqual(rc_full, 0, out_full)
+
+        # Negative control: expected=none or omitted expected= MUST fail closed (blocks VP_COMPUTE_ONCE_EXPECT=",").
+        trx_none_expected = _make_trx(
+            "LDETRealClipReplaySuite", "Passed", _clean_row("clip_empty", expected="none")
+        )
+        rc_none, out_none = self._run_on_content(trx_none_expected, suffix=".trx")
+        self.assertEqual(rc_none, 1, f"expected=none MUST fail closed:\n{out_none}")
+
+        omitted_expected = (
+            "== ldet-replay clip=tos_24p_1080p_sdr source=tos_1920x800_24p dims=1920x1080 "
+            "rate=24000/1001 hdr=sdr presented=yes duplicates=0 gpu-unattributed=0 "
+            "gpu-passes=120 gaps=0 hidden-copies=0 gpu-hidden-copies=0 gpu-rules-matched=120 missing=none"
+        )
+        rc_omit, out_omit = self._run_on_content(
+            _make_trx("LDETRealClipReplaySuite", "Passed", omitted_expected), suffix=".trx"
+        )
+        self.assertEqual(rc_omit, 1, f"omitted expected= MUST fail closed:\n{out_omit}")
 
 
 if __name__ == "__main__":

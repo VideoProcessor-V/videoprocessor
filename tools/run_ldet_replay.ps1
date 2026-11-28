@@ -9,7 +9,9 @@ param(
 	[string]$Repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path,
 	[string]$ResultsDir = '',
 	[string]$Clips = '',
+	[string]$Adapter = 'NVIDIA',
 	[string]$MarkdownOut = '',
+	[string]$VsTestExe = '',
 	[string]$PythonExe = 'C:\msys64\mingw64\bin\python.exe',
 	[switch]$IncludeAcceptance,
 	[switch]$RequireFootage,
@@ -18,15 +20,33 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$dll = Join-Path $Repo 'x64\Release\VideoProcessor-Test.dll'
-if (-not (Test-Path $dll)) {
-	Write-Error "Test DLL not found: $dll (build Release|x64 first)"
+$dllCandidates = @(
+	(Join-Path $Repo 'src\VideoProcessor-Test\x64\Release\VideoProcessor-Test.dll'),
+	(Join-Path $Repo 'x64\Release\VideoProcessor-Test.dll')
+)
+$dll = $dllCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $dll) {
+	Write-Error "Test DLL not found in: $($dllCandidates -join ', ') (build Release|x64 first)"
 	exit 1
 }
 
-$vstest = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe'
-if (-not (Test-Path $vstest)) {
-	Write-Error "vstest.console.exe not found at $vstest"
+$vstest = $VsTestExe
+if (-not $vstest) {
+	$defaultVsTest = 'C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe'
+	if (Test-Path $defaultVsTest) {
+		$vstest = $defaultVsTest
+	} else {
+		$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+		if (Test-Path $vswhere) {
+			$found = & $vswhere -latest -products * -find 'Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe' 2>$null | Select-Object -First 1
+			if ($found -and (Test-Path $found)) {
+				$vstest = $found
+			}
+		}
+	}
+}
+if (-not $vstest -or -not (Test-Path $vstest)) {
+	Write-Error "vstest.console.exe not found (pass -VsTestExe or install Visual Studio TestWindow)"
 	exit 1
 }
 
@@ -38,13 +58,21 @@ if (-not $ResultsDir) {
 	$ResultsDir = Join-Path $env:TEMP ('vp-ldet-replay-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
 New-Item -ItemType Directory -Force $ResultsDir | Out-Null
+$trxFileName = 'ldet-replay.trx'
+$trxPath = Join-Path $ResultsDir $trxFileName
+if (Test-Path $trxPath) {
+	Remove-Item -Force $trxPath
+}
 
 $savedEnv = @{
 	VP_TEST_GPU             = $env:VP_TEST_GPU
+	VP_TEST_ADAPTER         = $env:VP_TEST_ADAPTER
 	VP_TEST_REQUIRE_GPU     = $env:VP_TEST_REQUIRE_GPU
 	VP_DEBUG_COMPUTE_ONCE   = $env:VP_DEBUG_COMPUTE_ONCE
 	VP_LDET_CLIPS           = $env:VP_LDET_CLIPS
 	VP_TEST_REQUIRE_FOOTAGE = $env:VP_TEST_REQUIRE_FOOTAGE
+	VP_COMPUTE_ONCE_EXPECT  = $env:VP_COMPUTE_ONCE_EXPECT
+	VP_COMPUTE_ONCE_BASELINE = $env:VP_COMPUTE_ONCE_BASELINE
 }
 
 $tests = if ($IncludeAcceptance) {
@@ -55,8 +83,19 @@ $tests = if ($IncludeAcceptance) {
 
 try {
 	$env:VP_TEST_GPU = 'hardware'
-	$env:VP_TEST_REQUIRE_GPU = '1'
+	if ($Adapter) {
+		$env:VP_TEST_ADAPTER = $Adapter
+	} else {
+		Remove-Item Env:VP_TEST_ADAPTER -ErrorAction SilentlyContinue
+	}
+	if (-not $AllowSkip) {
+		$env:VP_TEST_REQUIRE_GPU = '1'
+	} else {
+		Remove-Item Env:VP_TEST_REQUIRE_GPU -ErrorAction SilentlyContinue
+	}
 	$env:VP_DEBUG_COMPUTE_ONCE = '1'
+	Remove-Item Env:VP_COMPUTE_ONCE_EXPECT -ErrorAction SilentlyContinue
+	Remove-Item Env:VP_COMPUTE_ONCE_BASELINE -ErrorAction SilentlyContinue
 	if ($Clips) {
 		$env:VP_LDET_CLIPS = $Clips
 	} else {
@@ -68,25 +107,27 @@ try {
 		Remove-Item Env:VP_TEST_REQUIRE_FOOTAGE -ErrorAction SilentlyContinue
 	}
 
-	$vsArgs = @($dll, "/Tests:$tests", '/Logger:trx', "/ResultsDirectory:$ResultsDir")
-	$proc = Start-Process -FilePath $vstest -ArgumentList $vsArgs -NoNewWindow -PassThru
+	$vsArgLine = "`"$dll`" `"/Tests:$tests`" `"/Logger:trx;LogFileName=$trxFileName`" `"/ResultsDirectory:$ResultsDir`""
+	$proc = Start-Process -FilePath $vstest -ArgumentList $vsArgLine -NoNewWindow -PassThru
 	if (-not $proc.WaitForExit($MaxMinutes * 60 * 1000)) {
-		Stop-Process -Id $proc.Id -Force
-		$proc.WaitForExit()
-		Write-Error "vstest exceeded $MaxMinutes minutes and was terminated"
+		& taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-Null
+		$proc.WaitForExit(5000) | Out-Null
+		Write-Error "vstest exceeded $MaxMinutes minutes and process tree was terminated"
 		exit 1
 	}
 
-	$trx = Get-ChildItem $ResultsDir -Filter *.trx | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-	if (-not $trx) {
-		Write-Error "No TRX file produced in $ResultsDir"
+	if (-not (Test-Path $trxPath)) {
+		Write-Error "Expected TRX file not produced: $trxPath"
 		exit 1
 	}
 
 	$checker = Join-Path $Repo 'tools\check_ldet_replay.py'
-	$pyArgs = @('-I', $checker, $trx.FullName, '--markdown')
+	$pyArgs = @('-I', $checker, $trxPath, '--markdown')
 	if ($AllowSkip) {
 		$pyArgs += '--allow-skip'
+	} elseif (-not $Clips) {
+		$expectedClips = if ($IncludeAcceptance) { '7' } else { '5' }
+		$pyArgs += @('--expected-clips', $expectedClips)
 	}
 
 	$output = & $PythonExe @pyArgs
