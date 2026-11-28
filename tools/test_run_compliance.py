@@ -11,10 +11,14 @@ RC = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(RC)
 
 
-def _tool(root, name, code):
-    os.makedirs(os.path.join(root, "tools"), exist_ok=True)
-    with open(os.path.join(root, "tools", name), "w", newline="\n") as fh:
-        fh.write("import sys\nprint('x')\nsys.exit(%d)\n" % code)
+def _tool(root, name, code, record_args=False):
+    path = os.path.join(root, "tools", name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    body = "import sys\nprint('x')\n"
+    if record_args:
+        body += "open(sys.argv[0] + '.args', 'w').write(' '.join(sys.argv[1:]))\n"
+    with open(path, "w", newline="\n") as fh:
+        fh.write(body + "sys.exit(%d)\n" % code)
 
 
 class RunComplianceTests(unittest.TestCase):
@@ -80,6 +84,76 @@ class RunComplianceTests(unittest.TestCase):
         finally:
             subprocess.run = real
         self.assertEqual(seen, [3600, 600])
+
+    def test_full_scan_lists_all_s4b_tools_and_doc124_map(self):
+        import contextlib
+        import io
+        expected_s4b = ("slot_matrix", "vpv_tiers", "dimensions", "pairwise", "seed_module_readmes", "record_hygiene")
+        for flag, present in (([], False), (["--full-scan"], True)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(RC.main(["--list"] + flag), 0)
+            for name in expected_s4b:
+                self.assertEqual(name in out.getvalue(), present, (flag, name))
+        tools_dir = os.path.dirname(os.path.abspath(__file__))
+        for name, script, _, _ in RC.FULL_SCAN_TOOLS:
+            if name == "record_hygiene":
+                continue
+            self.assertTrue(os.path.isfile(os.path.join(tools_dir, script)), f"full-scan tool '{name}' missing: {script}")
+        registered = {t[0] for t in RC.TOOLS + RC.FULL_SCAN_TOOLS}
+        pids = [row[0] for row in RC.DOC124_PRINCIPLE_MAP]
+        for expected_pid in ("A1", "A15", "B1", "B10", "C1", "C8", "D1", "D6", "E1", "E7", "F1", "F12", "G1", "G8", "H1", "H7"):
+            self.assertIn(expected_pid, pids)
+        for pid, _title, checkers in RC.DOC124_PRINCIPLE_MAP:
+            self.assertTrue(checkers, f"{pid} has no mapped checkers")
+            for c in checkers:
+                self.assertIn(c, registered, f"{pid} references unregistered checker {c}")
+
+    def test_full_scan_negative_control_failing_slot_matrix_exits_1(self):
+        with tempfile.TemporaryDirectory() as r:
+            for name, script, _, _ in RC.TOOLS + RC.FULL_SCAN_TOOLS:
+                if name == "record_hygiene":
+                    continue
+                _tool(r, script, 0, record_args=(name == "slot_matrix"))
+            rc_ok, text_ok = RC.run_all(r, full_scan=True)
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("doc 124 compliance summary (A1..H7):", text_ok)
+            self.assertIn("A9    PASS", text_ok)
+            self.assertIn("F4    SKIP (absent)", text_ok)
+            # slot_matrix does not take --root; verify --root was NOT injected.
+            with open(os.path.join(r, "tools", "vpv_tests", "slot_matrix.py.args"), encoding="utf-8") as fh:
+                sm_args = fh.read()
+            self.assertIn("--check", sm_args)
+            self.assertNotIn("--root", sm_args)
+            # Negative control: failing slot_matrix turns --full-scan exit code to 1 and marks A9/A10 FAIL.
+            _tool(r, "vpv_tests/slot_matrix.py", 1)
+            rc_fail, text_fail = RC.run_all(r, full_scan=True)
+            self.assertEqual(rc_fail, 1)
+            self.assertIn("-- slot_matrix", text_fail)
+            self.assertIn("A9    FAIL", text_fail)
+            self.assertIn("A10   FAIL", text_fail)
+            # Checker error (rc 2) propagates rc 2 and marks A9 ERROR.
+            _tool(r, "vpv_tests/slot_matrix.py", 2)
+            rc_err, text_err = RC.run_all(r, full_scan=True)
+            self.assertEqual(rc_err, 2)
+            self.assertIn("A9    ERROR", text_err)
+
+    def test_since_forwards_base_to_check_test_tamper_only_when_set(self):
+        tamper = [("test_tamper", "check_test_tamper.py", ["--strict"], False)]
+        with tempfile.TemporaryDirectory() as r:
+            _tool(r, "check_test_tamper.py", 0, record_args=True)
+            rc, _ = RC.run_all(r, tamper, since="d01f67e84")
+            self.assertEqual(rc, 0)
+            with open(os.path.join(r, "tools", "check_test_tamper.py.args"), encoding="utf-8") as fh:
+                with_since = fh.read()
+            self.assertIn("--base d01f67e84", with_since)
+            self.assertNotIn("--since", with_since)
+            rc, _ = RC.run_all(r, tamper, since=None)
+            self.assertEqual(rc, 0)
+            with open(os.path.join(r, "tools", "check_test_tamper.py.args"), encoding="utf-8") as fh:
+                without_since = fh.read()
+            self.assertNotIn("--base", without_since)
+            self.assertNotIn("--since", without_since)
 
 
 if __name__ == "__main__":
