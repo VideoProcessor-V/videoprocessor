@@ -2271,7 +2271,7 @@ namespace Vpv
 			return card;
 		}
 
-		// Camera K3 developer diagnostics card on Developer > Pipeline & Diagnostics: hosts the 18 [vpv.camera]
+		// Camera K3 developer diagnostics card on Developer > Pipeline & Diagnostics: hosts the 21 [vpv.camera]
 		// debug switches + status readout, greyed while Camera model (Motion > Main) or VP-V pathway is off.
 		CardBox MakeCameraDebugCard(const std::shared_ptr<State>& state, QVBoxLayout* parentLayout = nullptr)
 		{
@@ -2295,6 +2295,10 @@ namespace Vpv
 				{ "camera_use_deband", "Use in the debander (not yet wired)", "Key camera_use_deband. Not yet wired in downstream modules (disabled).", true },
 				{ "camera_use_filler", "Use in the occlusion filler (not yet wired)", "Key camera_use_filler. Not yet wired in downstream modules (disabled).", true },
 				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder.", false },
+				// Camera fix round 3: the fitter refinement keys (CameraSettings.h kCameraFitKeys), on this card like the other switches.
+				{ "camera_fit_water_exclude", "Fit: leave out water blocks", "Key camera_fit_water_exclude. Water-like blocks are left out of the camera fit. Measured: it costs usable fits on clips without water, so it is off.", false },
+				{ "camera_fit_dyn_texture", "Fit: dynamic-texture veto", "Key camera_fit_dyn_texture. A water-like whole-frame field is never a usable camera.", false },
+				{ "camera_fit_static_camera", "Fit: static-camera hypothesis", "Key camera_fit_static_camera. A static background that explains the picture border better demotes the fit.", false },
 			};
 			const QString camSection = QStringLiteral("vpv.camera");
 			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Camera diagnostics (experimental, developer)"),
