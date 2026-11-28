@@ -11,8 +11,10 @@ ladders and rules live in streaming_presets.py.  Deterministic: fixed threads, f
 Per case it writes, into --out (scratch, outside git, never committed; checks free space first):
   <clip>/<id>.mkv                the encode (concatenated shot segments)
   <clip>/<W>x<H>_master.mkv      FFV1 truth window (master scaled to the rung raster, centre crop)
-  <clip>/<id>_coded.mkv          FFV1 decode of the encode, the same crop
+  <clip>/<id>_coded.mkv          FFV1 decode of the encode, the same crop (not with --no-coded-ffv1: full-frame
+                                 runs read the encode itself, so the case's coded source IS <id>.mkv)
 and merges the case into the suite JSON (kind "ffmpeg" sources read by eval_harness.load_source).
+Extra sources (e.g. the TD Step-0 4K masters) come from --sources <json list of {id, ct, path, start, secs, note}>.
 
   python -I tools/eval/make_streaming_encodes.py --out D:/codex/videoprocessor/eval-scratch/streaming-suite/enc \
       --suite tools/eval/suites/streaming_hevc.json --preset hevc_gop2 --ladder hd [--only tos] \
@@ -50,6 +52,26 @@ SOURCES = [
     dict(id="grain35", ct="film24", path=r"D:\testclips\eval-2026-10-31\film_grain_24p\A_Married_Woman_Trailer_1964_35mm_Flat_Mono_UHD\A_Married_Woman_Trailer_1964_35mm_Flat_Mono_UHD.webm",
          start=30.0, secs=8.0, note="35mm trailer scan (heavy grain; already a VP9 encode, so a PROXY master)"),
 ]
+
+
+def load_sources(path, base=None):
+    """SOURCES plus the entries of a JSON list file (same keys: id, ct, path, start, secs, note); ids stay unique."""
+    out = list(SOURCES if base is None else base)
+    if not path:
+        return out
+    with open(path, "r", encoding="utf8") as f:
+        extra = json.load(f)
+    have = {x["id"] for x in out}
+    for e in extra:
+        miss = [k for k in ("id", "ct", "path", "start", "secs", "note") if k not in e]
+        if miss:
+            raise ValueError("source %r lacks %s" % (e.get("id"), ",".join(miss)))
+        if e["id"] in have:
+            raise ValueError("duplicate source id %r" % e["id"])
+        have.add(e["id"])
+        out.append(dict(id=e["id"], ct=e["ct"], path=e["path"], start=float(e["start"]), secs=float(e["secs"]),
+                        note=e["note"]))
+    return out
 
 
 def find_ffmpeg():
@@ -250,8 +272,14 @@ def build_clip(src, a, suite_cases, log=print):
         master = os.path.join(out_dir, "%dx%d_master.mkv" % (rung["w"], rung["h"]))
         if not os.path.exists(master):
             write_ffv1(win, (SCALE % (rung["w"], rung["h"])) + "," + crop_vf, master)
-        coded = os.path.join(out_dir, cid + "_coded.mkv")
-        types = frame_types(write_ffv1(enc, crop_vf, coded), n_frames)
+        if a.no_coded_ffv1:
+            # full raster: the encode is the coded source (no FFV1 copy); frame types from a null decode
+            coded = enc
+            types = frame_types(run([FFMPEG, "-hide_banner", "-i", enc, "-an", "-vf", "showinfo", "-f", "null", "-"]).stderr,
+                                n_frames)
+        else:
+            coded = os.path.join(out_dir, cid + "_coded.mkv")
+            types = frame_types(write_ffv1(enc, crop_vf, coded), n_frames)
         if count_frames(coded) != n_frames:
             raise RuntimeError("%s: decoded %d frames, expected %d" % (cid, count_frames(coded), n_frames))
         info = dict(preset=a.preset, ladder=a.ladder, rung=rung["name"], raster=[rung["w"], rung["h"]],
@@ -340,7 +368,7 @@ def merge_suite(path, name, description, cases):
         f.write("\n")
 
 
-def main(argv=None):
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--suite", required=True, help="suite JSON to create/merge into")
@@ -354,12 +382,22 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=5, help="parallel single-threaded encode processes")
     ap.add_argument("--keep-window", action="store_true", help="keep the lossless window master (default: delete at the end of the clip)")
     ap.add_argument("--name", default=None, help="suite name (default: file stem)")
+    ap.add_argument("--sources", default=None, help="JSON list of extra sources {id, ct, path, start, secs, note}")
+    ap.add_argument("--no-coded-ffv1", action="store_true",
+                    help="full-frame runs (--crop 0): do not write an FFV1 decode per encode; the coded source is the encode")
     a = ap.parse_args(argv)
     a.crop = None if a.crop in ("0", "") else tuple(int(v) for v in a.crop.lower().split("x"))
+    if a.no_coded_ffv1 and a.crop is not None:
+        ap.error("--no-coded-ffv1 needs --crop 0 (the coded source must be the full raster)")
+    return a
+
+
+def main(argv=None):
+    a = parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     ids = set(a.only.split(",")) if a.only else None
     cases = {}
-    for src in SOURCES:
+    for src in load_sources(a.sources):
         if ids is None or src["id"] in ids:
             build_clip(src, a, cases)
     name = a.name or os.path.splitext(os.path.basename(a.suite))[0]

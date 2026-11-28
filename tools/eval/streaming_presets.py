@@ -53,6 +53,8 @@ LADDERS = {
            ("720p_1500", 1280, 1500)],
     "uhd": [("2160p_16000", 3840, 16000), ("2160p_12000", 3840, 12000), ("2160p_8000", 3840, 8000),
             ("1080p_4500", 1920, 4500)],
+    # Apple-TV-like high-bandwidth 4K tier (owner 11-28: ~25 Mb/s; TD must be tuned for it too, not only starved rungs)
+    "uhd_atv": [("2160p_25000", 3840, 25000)],
 }
 
 # Per-shot VBR rule (relative to the rung's average bitrate R): shot rate r_i is proportional to
