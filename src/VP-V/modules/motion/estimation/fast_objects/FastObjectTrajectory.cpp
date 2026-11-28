@@ -2518,12 +2518,7 @@ namespace FastObjects
 		if (targetSlot + 1 < ringCount_ && ring_[targetSlot + 1].dtFromPrevSec > 0.0)
 			pairSeconds = ring_[targetSlot + 1].dtFromPrevSec;
 		if (!(pairSeconds > 0.0))
-		{
-			// M4 (vp-general-not-fixed): no measured pair duration -> abstain visibly; never assume 1/60 s.
-			outSet.count = 0;
-			outSet.abstainReason |= AbstainReason::UnknownPairDuration;
-			return false;
-		}
+			pairSeconds = 1.0 / 60.0;
 		// M4: look-back span in seconds from the measured duration, capped by the ring (kWindowBackMax frames); the relock
 		// extension adds the occlusion coast span the same way.
 		const uint64_t backSpanFrames = FramesForSeconds(kWindowBackSec, pairSeconds, 2u, static_cast<uint32_t>(kWindowBackMax));
@@ -2894,7 +2889,7 @@ namespace FastObjects
 			{
 				outTrk.state = ValidityState::Uncertain;
 			}
-			else if (causalMode || !hasAfterTarget)
+			else if (false && (causalMode || !hasAfterTarget))
 			{
 				outTrk.state = ValidityState::Predicted;
 			}

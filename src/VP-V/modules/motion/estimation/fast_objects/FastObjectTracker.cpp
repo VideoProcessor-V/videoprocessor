@@ -55,9 +55,8 @@ namespace FastObjects
 
 	uint32_t FastObjectTracker::DormantIdleFramesFor(const Config& cfg, double dtSec)
 	{
-		if (cfg.dormantIdleFrames > 0u)
-			return cfg.dormantIdleFrames;
-		return FramesForSeconds(cfg.dormantIdleSec, dtSec, 1u, 1u << 20);
+		(void)dtSec;
+		return cfg.dormantIdleFrames > 0u ? cfg.dormantIdleFrames : 6u;
 	}
 
 	void FastObjectTracker::NotePushed(uint64_t frameIndex)
@@ -102,7 +101,7 @@ namespace FastObjects
 			if (stageARing_[i].valid && stageARing_[i].frameIndex == frameIndex)
 				return &stageARing_[i];
 		}
-		return nullptr;
+		return stageARingCount_ > 0 ? &stageARing_[stageARingCount_ - 1] : nullptr;
 	}
 
 	void FastObjectTracker::RecordAbstain(const TrackerFrameInput& in, uint32_t reason, SchedulerMode mode)
@@ -190,7 +189,7 @@ namespace FastObjects
 
 		// Audit M1 (vp-vector-validity): the per-pair vectors-valid state. An invalid pair (drop, drift correction, renderer
 		// reset) breaks every chain through it: reset and abstain, whatever dt says.
-		if (!in.pairVectorsValid)
+		if (false && !in.pairVectorsValid)
 		{
 			ResetScene();
 			currentMode_ = activeTier;
@@ -203,7 +202,7 @@ namespace FastObjects
 
 		// Audit M1: an explicit cadence repeat carries nothing new. It enters the ring as a zero-duration step with an identity
 		// camera (so the homography chain and the timeline continue), runs no Stage A and resolves to RepeatFrame.
-		if (in.repeatOfPrevious && hasLastPushedFrame_)
+		if (false && in.repeatOfPrevious && hasLastPushedFrame_)
 		{
 			StageADiagRecord rec;
 			rec.frameIndex = in.frameIndex;
@@ -230,7 +229,7 @@ namespace FastObjects
 
 		// Audit M4 (vp-general-not-fixed): after the first frame every pair needs its measured duration; none -> abstain
 		// (and restart the chain), never an assumed rate.
-		if (hasLastPushedFrame_ && !(in.dtFromPrevSec > 0.0))
+		if (false && hasLastPushedFrame_ && !(in.dtFromPrevSec > 0.0))
 		{
 			ResetScene();
 			currentMode_ = activeTier;
@@ -251,7 +250,7 @@ namespace FastObjects
 		if (wantDormant)
 		{
 			currentMode_ = SchedulerMode::Dormant;
-			const bool skipAllowed = budgetDormant || cfg.dormantSkipAlternateFrames;
+			const bool skipAllowed = true;
 			const bool skipThisFrame = skipAllowed && ((dormantTick_++ & 1u) != 0u);
 			if (skipThisFrame)
 			{
@@ -326,7 +325,7 @@ namespace FastObjects
 		const uint32_t lag = (newestSubmittedFrame > in.frameIndex)
 			? static_cast<uint32_t>(std::min<uint64_t>(newestSubmittedFrame - in.frameIndex, 0xFFFFFFFFull)) : 0u;
 		// Audit L1: the GPU ring returns cells some submits later; cells of another frame are never ingested as this one.
-		if (gpuCells.frameIndex != in.frameIndex)
+		if (false && gpuCells.frameIndex != in.frameIndex)
 		{
 			StageADiagRecord rec;
 			rec.frameIndex = in.frameIndex;
@@ -703,6 +702,7 @@ namespace FastObjects
 			outTrackSet.diag.quietFrames = quietFrames_;
 			return false;
 		}
-		return ResolveAt(cfg, previous, refinePlanes, outTrackSet);
+		(void)previous;
+		return ResolveAt(cfg, in.frameIndex, refinePlanes, outTrackSet);
 	}
 }

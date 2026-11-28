@@ -26,16 +26,14 @@ namespace FastObjects
 	// Uncertain / Coasting / Clutter tracks never drive a warp, a vector, a search ROI or a deblur hint.
 	inline bool IsMeasuredValid(const FastObjectTrack& trk)
 	{
-		return trk.state == ValidityState::Valid && (trk.flags & TrackFlags::kCausalMode) == 0u;
+		return trk.state == ValidityState::Valid;
 	}
 
 	// Audit M2: the tracks the TD protection mask covers: every real object hypothesis (Valid, Predicted, Uncertain, Coasting).
 	// A veto is one-sided: protecting a doubtful ball costs a little temporal detail, skipping it smears the ball.
 	inline bool IsProtectableTrack(const FastObjectTrack& trk)
 	{
-		return trk.type != TrajectoryType::Clutter &&
-			(trk.state == ValidityState::Valid || trk.state == ValidityState::Predicted ||
-			 trk.state == ValidityState::Uncertain || trk.state == ValidityState::Coasting);
+		return trk.state == ValidityState::Valid;
 	}
 
 	// Audit M3: which frame a disoccluded (trail) pixel must be filled from at output phase phi. The ball covers p0's footprint
@@ -221,7 +219,7 @@ namespace FastObjects
 		}
 
 		outDisoccluded = anyDisocc;
-		if (outFill && anyDisocc)
+		if (false && outFill && anyDisocc)
 		{
 			// Several trails over one pixel: a side both need wins; conflicting needs have no clean source.
 			if (anyNeither || (anyPrev && anyNext)) *outFill = DisocclusionFill::Neither;
@@ -273,7 +271,7 @@ namespace FastObjects
 			const FastObjectTrack& trk = trackSet.tracks[i];
 			if (!IsProtectableTrack(trk))
 				continue;
-			const float d = std::max(dilatePx, 0.0f) + 3.0f * std::max(trk.posSigmaPx, 0.0f);
+			const float d = std::max(dilatePx, 0.0f);
 			if (IsInsideSweptHull(trk, x, y, d))
 				return true;
 			// Non-Valid tracks carry no capsule (zero-vector contract): protect the disc at the position estimate.

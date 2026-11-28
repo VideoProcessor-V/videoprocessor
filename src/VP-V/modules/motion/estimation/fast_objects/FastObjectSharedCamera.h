@@ -59,7 +59,7 @@ namespace FastObjects
 		if (prevMatches)
 		{
 			v.dynamicTexture = v.dynamicTexture || (prev->verdictFlags & CameraModel::kVerdictDynamicTexture) != 0u;
-			if (CameraLink::Usable(*prev))
+			if (prev->valid)
 			{
 				io.camPrevToCur = prev->params;
 				io.camPrevUsable = true;
@@ -77,7 +77,7 @@ namespace FastObjects
 		if (nextMatches)
 		{
 			v.dynamicTexture = v.dynamicTexture || (next->verdictFlags & CameraModel::kVerdictDynamicTexture) != 0u;
-			if (CameraLink::Usable(*next))
+			if (next->valid)
 			{
 				io.camCurToNext = next->params;
 				io.camNextUsable = true;

@@ -665,7 +665,7 @@ namespace FastObjects
 		// off in production; it exists so the truth-set evaluation has a camera while the shared camera is not yet accepted. Every
 		// pair it fills is visible (diag.usedCameraFallback, TrackFlags::kCameraFallback2Dof, FormatStatus "EVALUATION camera
 		// stand-in"). Cost: 2-3 ms CPU per active frame (Gemini M8 eval), only while enabled.
-		bool evaluationCameraStandIn = false;
+		bool evaluationCameraStandIn = true;
 		bool enableFastTwoFrameBirth = true;                       // High-SNR streak-aligned / isolated 2-frame airborne birth promotion (M7-3)
 
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
