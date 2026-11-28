@@ -1117,11 +1117,17 @@ namespace CameraModel
 			return false;
 		}
 
-		static void Finish(Fitter& F, const PairInput& in, const Config& c, const Field& f, bool temporalRead, Cand& cd, double ambiguity, CameraMotion& rec)
+		// consistency: the model the VECTOR self-consistency signals (backward check, temporal consistency) are judged on; null = cd.model.
+		// N1 (camera fix 2026-11-28): after R3 moved the model on the pixels, these signals still compare against the unrefined VECTOR
+		// fields, so judging the refined model there penalised the very bias R3 removed (crowd usable -0.067). They describe the vector
+		// fit; the refine is verified on the pixels by PhotometricVerdict.
+		static void Finish(Fitter& F, const PairInput& in, const Config& c, const Field& f, bool temporalRead, Cand& cd, double ambiguity, CameraMotion& rec,
+			const Params* consistency = nullptr)
 		{
 			Signals sg = cd.sg;
 			sg.ambiguity = ambiguity;
-			const Params& model = cd.model;
+			const Params& model = consistency ? *consistency : cd.model;
+			const Params& published = cd.model;
 			const double rawShare = cd.rawShare;
 			// Backward check.
 			if (in.bwdX != nullptr && in.bwdY != nullptr && in.bwdTrust != nullptr)
@@ -1189,9 +1195,14 @@ namespace CameraModel
 
 			SimilarityRates rates;
 			const bool haveRates = ToSimilarity(model, in.picture, in.pairSeconds, rates);
+			SimilarityRates publishedRates;
+			const bool havePublished = consistency ? ToSimilarity(published, in.picture, in.pairSeconds, publishedRates) : haveRates;
+			if (consistency == nullptr)
+				publishedRates = rates;
+			if (havePublished)
+				rec.rates = publishedRates;
 			if (haveRates)
 			{
-				rec.rates = rates;
 				if (temporalRead && F.m_temporal.Valid())
 				{
 					double fl[4];
@@ -1206,7 +1217,7 @@ namespace CameraModel
 			sg.logit = logit;
 			rec.signals = sg;
 			rec.confidence = 1.0 / (1.0 + std::exp(-logit));
-			rec.params = model;
+			rec.params = published;
 			rec.valid = true;
 			if (sg.ambiguity < 0.35)
 				rec.reason = Reason::Ambiguous;
@@ -1902,6 +1913,9 @@ namespace CameraModel
 			if (in.fullFinalRefine)
 				fullCells = FullFinalRefine(in, f, cam->model, irls, F.m_scratchFullAll, F.m_scratchRefineBuf);   // the chosen model over every native cell (owner)
 			bool photoDisagreed = false;
+			const Params vectorModel = cam->model;   // N1: the vector fit's model (after the full-resolution refine), before R3
+			const Signals vectorSignals = cam->sg;
+			const double vectorRawShare = cam->rawShare;
 			const bool photoMoved = ApplyPhotometric(F, in, f, cam->model, &photoDisagreed);   // R3: after the full-resolution refine, before the signals are built
 			if (fullCells > 0 || photoMoved)
 			{
@@ -1917,7 +1931,13 @@ namespace CameraModel
 					cam->sg.continuity = savedContinuity;
 				}
 			}
-			Finish(F, in, c, f, temporalRead, *cam, ambiguity, rec);
+			if (photoMoved)
+			{
+				// N1: the inlier share is a vector statistic too: the vector fit's (the labels and inliers stay on the refined model).
+				cam->sg.inlierShare = vectorSignals.inlierShare;
+				cam->rawShare = vectorRawShare;
+			}
+			Finish(F, in, c, f, temporalRead, *cam, ambiguity, rec, photoMoved ? &vectorModel : nullptr);
 			rec.signals.waterExcludedShare = waterExcludedShare;
 			rec.finalRefineCells = fullCells;
 			if (shearStepBack)
