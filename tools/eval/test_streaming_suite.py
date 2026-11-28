@@ -109,6 +109,12 @@ class Ladders(unittest.TestCase):
         for name, rungs in sp.LADDERS.items():
             self.assertEqual([k for _, _, k in rungs], sorted([k for _, _, k in rungs], reverse=True), name)
 
+    def test_uhd_atv_is_an_apple_tv_like_4k_rung(self):
+        r = sp.ladder_rungs("uhd_atv", 3840, 2160, 24.0)
+        self.assertEqual([(x["name"], x["w"], x["h"], x["kbps"]) for x in r], [("2160p_25000", 3840, 2160, 25000)])
+        self.assertGreater(sp.ladder_rungs("uhd_atv", 3840, 2160, 60.0)[0]["kbps"], 25000)
+        self.assertEqual(sp.ladder_rungs("uhd_atv", 1920, 1080, 24.0), [])  # never upscales a 1080p master
+
 
 class Shots(unittest.TestCase):
     LOG = ("[Parsed_showinfo_2 @ 0x1] n:   0 pts:  372 pts_time:3.1 pos: 1\n"
@@ -194,6 +200,36 @@ class GeneratorHelpers(unittest.TestCase):
 
     def test_sources_cover_the_content_types(self):
         self.assertEqual({s["ct"] for s in mse.SOURCES} >= {"film24", "dark", "sports50_60"}, True)
+
+    def test_extra_sources_are_appended_validated_and_unique(self):
+        d = tempfile.mkdtemp(prefix="vp_stream_src_")
+        try:
+            p = os.path.join(d, "src.json")
+            e = dict(id="x4k", ct="dark", path="D:/m/x.mkv", start=0, secs=5.0, note="test master")
+            with open(p, "w") as f:
+                json.dump([e], f)
+            got = mse.load_sources(p)
+            self.assertEqual([x["id"] for x in got], [x["id"] for x in mse.SOURCES] + ["x4k"])
+            self.assertEqual(got[-1]["secs"], 5.0)
+            self.assertEqual(mse.load_sources(None), list(mse.SOURCES))
+            with open(p, "w") as f:
+                json.dump([dict(e, id=mse.SOURCES[0]["id"])], f)
+            self.assertRaises(ValueError, mse.load_sources, p)
+            with open(p, "w") as f:
+                json.dump([{k: v for k, v in e.items() if k != "secs"}], f)
+            self.assertRaises(ValueError, mse.load_sources, p)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_no_coded_ffv1_requires_the_full_raster(self):
+        base = ["--out", "unused", "--suite", "unused.json"]
+        a = mse.parse_args(base + ["--crop", "0", "--no-coded-ffv1"])
+        self.assertTrue(a.no_coded_ffv1)
+        self.assertIsNone(a.crop)
+        self.assertFalse(mse.parse_args(base).no_coded_ffv1)        # default: the FFV1 decode is written as before
+        self.assertEqual(mse.parse_args(base).crop, mse.CROP_DEFAULT)
+        with self.assertRaises(SystemExit):                          # a cropped run must keep its FFV1 decode
+            mse.parse_args(base + ["--no-coded-ffv1"])
 
     def test_suite_merge_is_stable(self):
         p = os.path.join(tempfile.mkdtemp(prefix="vp_stream_"), "s.json")
