@@ -5,6 +5,8 @@
 // Pure C++14, deterministic, no threads, no unordered containers, no std distributions.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -62,6 +64,17 @@ namespace CameraModel
 		// belong to the caller and must outlive the Fit() call; the fit writes only outcome and result.
 		PhotometricInput* photometric = nullptr;
 	};
+
+	// The pair's vector precision (source px): THE one computation (shared unit U28 camera_pair_precision, camera fix round 3; the
+	// fitter, the GPU label constants, the dynamic-texture and static-camera detectors all call it). precisionPx when given, else a
+	// quarter pixel per 16-px block; an NVOF field (quantumPx > 0) never assumes less than its rounding error's sigma q / sqrt(12)
+	// (Camfix R2F: an error uniform over one quantum). The fitter may raise it further for the winner (Fitter::Run, R2).
+	inline double QuantumSigma(double quantumPx) { return quantumPx / std::sqrt(12.0); }
+	inline double PairPrecision(const PairInput& in)
+	{
+		const double base = in.precisionPx > 0 ? in.precisionPx : 0.25 * in.blockSize / 16.0;
+		return in.quantumPx > 0 ? (std::max)(base, QuantumSigma(in.quantumPx)) : base;
+	}
 
 	struct Config
 	{

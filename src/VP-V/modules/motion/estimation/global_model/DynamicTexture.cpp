@@ -27,10 +27,7 @@ namespace CameraModel
 		// when called directly (resolvedPrecPx <= 0), still honour the uniform quantization sigma q / sqrt(12).
 		inline double ResolvePrecision(const PairInput& in, double resolvedPrecPx)
 		{
-			if (resolvedPrecPx > 0.0)
-				return resolvedPrecPx;
-			const double base = in.precisionPx > 0.0 ? in.precisionPx : 0.25 * in.blockSize / 16.0;
-			return in.quantumPx > 0.0 ? std::max(base, in.quantumPx / std::sqrt(12.0)) : base;
+			return resolvedPrecPx > 0.0 ? resolvedPrecPx : PairPrecision(in);   // U28 (GlobalModelFit.h)
 		}
 
 		// Evaluates the symmetric discrete vector curvature norm |nabla^2 v| and its derived noise sigma at (bx, by).
