@@ -66,7 +66,7 @@ class CheckSharedUnitsTest(unittest.TestCase):
     def test_every_unit_registered(self):
         ids = [e["id"] for e in csu.REGISTRY]
         self.assertEqual(sorted(ids, key=lambda u: int(u[1:])),
-                         ["U%d" % i for i in range(1, 17)] + ["U18", "U19", "U20", "U21", "U22", "U23", "U24", "U25", "U26", "U27"])
+                         ["U%d" % i for i in range(1, 17)] + ["U18", "U19", "U20", "U21", "U22", "U23", "U24", "U25", "U26", "U27", "U28"])
         self.assertNotIn("U17", ids)   # U17 was never defined: reserved, unused (refs/126 s2)   # U21: SID source geometry; U22: SK-W must-land check 2 (one motion engine instance); U27: near-dup D5 bicubic
 
     def test_default_run_exits_zero_even_with_duplicates(self):
@@ -600,6 +600,25 @@ class BicubicNearDupD5Test(unittest.TestCase):
             self.assertNotEqual(role.get(1), "duplicate")
             self.assertNotEqual(role.get(2), "duplicate")
 
+
+    def test_u28_private_camera_precision_copies_flagged_owner_calls_consumers(self):
+        # Camera fix round 3: the pair precision (quarter px per 16-px block, NVOF floor q / sqrt(12)) has one owner.
+        with tempfile.TemporaryDirectory() as r:
+            _w(r, "src/VP-V/modules/motion/estimation/global_model/CameraMotion.h",
+               "inline double QuantumSigma(double q) { return q / std::sqrt(12.0); }\n")
+            f = "src/VP-V/modules/motion/estimation/global_model/DynamicTexture.cpp"
+            _w(r, f,
+               "double a = PairPrecision(in);\n"
+               "double b = NominalPrecisionPx(in.precisionPx, in.blockSize);\n"
+               "double c = in.quantumPx / std::sqrt(12.0);\n"
+               "double d = in.precisionPx > 0 ? in.precisionPx : 0.25 * in.blockSize / 16.0;\n")
+            u = _unit(csu.scan(r, baseline={"units": {}}), "U28")
+            role = {h["line"]: h["role"] for h in u["hits"]}
+            self.assertEqual(u["inside_owner"], 1)
+            self.assertEqual(role.get(3), "duplicate")
+            self.assertEqual(role.get(4), "duplicate")
+            self.assertNotIn(1, role)   # no signature: an owner call is not a hit at all
+            self.assertNotIn(2, role)
 
 if __name__ == "__main__":
     unittest.main()

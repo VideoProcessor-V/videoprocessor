@@ -232,6 +232,13 @@ REGISTRY = [
      "owning_unit": ["src/VP-V/modules/motion/estimation/composed/WarpSampler"],
      "signatures": _c(r"\bCatmullRom\w*\s*\(", r"\bKeysWeights\s*\(", r"\bvec4\s+rw_cubic\s*\("),
      "allow": _c(r"\bVpComposed::\w+", r"\bScalerKernels::CatmullRomTapWeights\b", r"WarpSampler\.h")},
+    # Camera fix round 3 (coordinator 11-28, owner one-computation rule): the camera pair's vector precision (a quarter px per 16-px
+    # block, NVOF rounding floor q / sqrt(12)) has ONE owner: CameraMotion.h NominalPrecisionPx / QuantumSigma, GlobalModelFit.h PairPrecision. Calls are consumers.
+    {"id": "U28", "name": "camera_pair_precision",
+     "owning_unit": ["src/VP-V/modules/motion/estimation/global_model/CameraMotion",
+                     "src/VP-V/modules/motion/estimation/global_model/GlobalModelFit"],
+     "signatures": _c(r"sqrt\(\s*12(\.0)?\s*\)", r"0\.25\s*\*\s*[\w.>-]*blockSize\s*/\s*16"),
+     "allow": _c(r"\bPairPrecision\s*\(", r"\bQuantumSigma\s*\(", r"\bNominalPrecisionPx\s*\(")},
 ]
 
 DECLARATION_PATHS = _c(
