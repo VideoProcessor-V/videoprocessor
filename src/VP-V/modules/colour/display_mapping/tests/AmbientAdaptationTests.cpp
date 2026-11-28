@@ -5,6 +5,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <VP-V/modules/colour/display_mapping/AmbientAdaptation.h>
+#include <VP-V/modules/colour/appearance/SdrAmbientLift.h>
 #include <IntentInterpreterSupport.h>
 #include <vprenderer/LibplaceboRenderParameters.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
@@ -291,9 +292,9 @@ namespace VideoProcessorTest
                 const double eff0 = AmbientSdr::EffectiveBlack(0.0, 200.0, owner);
                 Assert::IsTrue(SameBits(owner, eff0), L"strength 0: the owner's black exactly");
                 float c = 7.0f, b = 7.0f;
-                Assert::IsFalse(LibplaceboRenderParameters::SdrAmbientLift(owner, eff0, 100.0, PL_COLOR_TRC_BT_1886, c, b),
+                Assert::IsFalse(SdrAmbientLiftModule::SdrAmbientLift(owner, eff0, 100.0, PL_COLOR_TRC_BT_1886, c, b),
                     L"strength 0: no adjustment");
-                Assert::IsFalse(LibplaceboRenderParameters::SdrAmbientLift(owner, AmbientSdr::EffectiveBlack(1.0, 0.0, owner), 100.0,
+                Assert::IsFalse(SdrAmbientLiftModule::SdrAmbientLift(owner, AmbientSdr::EffectiveBlack(1.0, 0.0, owner), 100.0,
                     PL_COLOR_TRC_BT_1886, c, b), L"a dark room at strength 1: no adjustment");
             }
         }
@@ -307,7 +308,7 @@ namespace VideoProcessorTest
             const double eff1 = AmbientSdr::EffectiveBlack(1.0, 200.0, owner);
             Assert::IsTrue(eff1 > owner, L"(lit room: the effective black rose)");
             float c = 1.0f, b = 0.0f;
-            Assert::IsTrue(LibplaceboRenderParameters::SdrAmbientLift(owner, eff1, white, PL_COLOR_TRC_BT_1886, c, b));
+            Assert::IsTrue(SdrAmbientLiftModule::SdrAmbientLift(owner, eff1, white, PL_COLOR_TRC_BT_1886, c, b));
             Assert::IsTrue(c > 0.0f && c < 1.0f && b > 0.0f, L"a lift: contrast below 1, brightness above 0");
             Assert::AreEqual(1.0, double(c) + double(b), 1e-6, L"white fixed (s + o = 1)");
             const int codes[] = { 4, 16, 40, 64, 70, 80, 100, 128, 200, 300, 512, 700, 900, 940, 980, 1019 };
@@ -337,15 +338,15 @@ namespace VideoProcessorTest
             }
             // Pure power transfers follow their own exponent; piecewise / unknown ones are left alone.
             float c2 = 1.0f, b2 = 0.0f;
-            Assert::IsTrue(LibplaceboRenderParameters::SdrAmbientLift(owner, eff1, white, PL_COLOR_TRC_GAMMA22, c2, b2));
-            Assert::IsFalse(LibplaceboRenderParameters::SdrAmbientLift(owner, eff1, white, PL_COLOR_TRC_SRGB, c2, b2));
-            Assert::IsFalse(LibplaceboRenderParameters::SdrAmbientLift(owner, eff1, white, PL_COLOR_TRC_PQ, c2, b2));
+            Assert::IsTrue(SdrAmbientLiftModule::SdrAmbientLift(owner, eff1, white, PL_COLOR_TRC_GAMMA22, c2, b2));
+            Assert::IsFalse(SdrAmbientLiftModule::SdrAmbientLift(owner, eff1, white, PL_COLOR_TRC_SRGB, c2, b2));
+            Assert::IsFalse(SdrAmbientLiftModule::SdrAmbientLift(owner, eff1, white, PL_COLOR_TRC_PQ, c2, b2));
             // On top of an existing adjustment: RGB' = s (c RGB + b) + o.
             pl_color_adjustment adj = pl_color_adjustment_neutral;
             adj.saturation = 1.2f;
             adj.contrast = 1.1f;
             adj.brightness = 0.01f;
-            LibplaceboRenderParameters::ApplySdrAmbientLift(c, b, adj);
+            SdrAmbientLiftModule::ApplySdrAmbientLift(c, b, adj);
             Assert::AreEqual(1.1f * c, adj.contrast, 1e-6f);
             Assert::AreEqual(0.01f * c + b, adj.brightness, 1e-6f);
             Assert::AreEqual(1.2f, adj.saturation);
@@ -385,10 +386,10 @@ namespace VideoProcessorTest
                 pl_render_params p = plain;
                 pl_color_adjustment adj = pl_color_adjustment_neutral;
                 float c = 1.0f, b = 0.0f;
-                if (LibplaceboRenderParameters::SdrAmbientLift(owner, AmbientSdr::EffectiveBlack(strength, 200.0, owner), white,
+                if (SdrAmbientLiftModule::SdrAmbientLift(owner, AmbientSdr::EffectiveBlack(strength, 200.0, owner), white,
                     PL_COLOR_TRC_BT_1886, c, b))
                 {
-                    LibplaceboRenderParameters::ApplySdrAmbientLift(c, b, adj);
+                    SdrAmbientLiftModule::ApplySdrAmbientLift(c, b, adj);
                     p.color_adjustment = &adj;
                     c1 = c;
                     b1 = b;

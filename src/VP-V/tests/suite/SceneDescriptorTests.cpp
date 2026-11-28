@@ -5,6 +5,7 @@
 #include <MappingPolicy.h>
 #include <RendererProfileConfig.h>
 #include <vprenderer/DolbyVisionLuminancePolicy.h>
+#include <VP-V/modules/colour/display_mapping/DvSceneMinPolicy.h>
 #include <cmath>
 #include <string>
 #include <vector>

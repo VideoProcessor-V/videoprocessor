@@ -4,6 +4,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <vprenderer/DolbyVisionLuminancePolicy.h>
+#include <VP-V/modules/colour/display_mapping/DvSceneMinPolicy.h>
 #include <cstring>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;

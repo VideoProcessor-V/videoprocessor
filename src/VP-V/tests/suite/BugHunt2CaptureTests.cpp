@@ -5,6 +5,7 @@
 #include <microsoft_directshow/live_source_filter/ALiveSourceVideoOutputPin.h>
 #include <CaptureStatePolicy.h>
 #include <IntegerMath.h>
+#include <VP-V/core/SaturatingMulDiv.h>
 #include <TimingClock.h>
 #include <VideoTimingController.h>
 
