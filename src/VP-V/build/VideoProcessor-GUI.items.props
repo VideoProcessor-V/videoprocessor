@@ -36,5 +36,7 @@
     <ClCompile Include="..\VP-V\gui\VpvShutdownAndRetry.cpp" />
     <ClCompile Include="..\VP-V\gui\VpvRpcExtensions.cpp" />
     <ClCompile Include="..\VP-V\gui\VpvHdrInference.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvAppBootstrap.cpp" />
+    <ClCompile Include="..\VP-V\gui\VpvDisplaySession.cpp" />
   </ItemGroup>
 </Project>

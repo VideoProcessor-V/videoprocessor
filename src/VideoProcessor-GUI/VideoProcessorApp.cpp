@@ -8,7 +8,6 @@
 
 #include <pch.h>
 #include <VP-V/modules/control/diagnostics/CrashState.h>
-#include <VP-V/modules/input/signal/HdrInferenceChoice.h>   // F-8: [vpv] hdr_inference
 #include <UpdateLauncher.h>
 #include <ApplicationShutdownPolicy.h>
 
@@ -20,9 +19,7 @@
 #include <QueueConfiguration.h>
 #include <DisplayRuleExpression.h>
 #include <DisplayTopologySession.h>
-#include <CaptureDisplayFixes.h>
 #include <MainConfigSchema.h>
-#include <ConfigBoolSwitches.h>
 #include <UnifiedProfileRuntime.h>
 #include <StateVariables.h>
 #include <ApplicationInterface.h>
@@ -48,6 +45,26 @@ END_MESSAGE_MAP()
 
 
 CVideoProcessorApp videoProcessorApp;
+
+namespace AppBootstrap
+{
+	using TryGetConfigBoolFn = bool(*)(const ConfigFile&, std::initializer_list<const char*>, bool&);
+	std::wstring BuildCommandLineHelp(const wchar_t* baseHelp);
+	void AppendConfigBoolOption(std::vector<std::wstring>& arguments, const ConfigFile& config, const char* key, TryGetConfigBoolFn tryGetBool);
+	void LoadConfiguredQueueLatencyAndCapacity(const ConfigFile& config, const std::string& defaultQueueSection, bool hasDefaultQueue, std::vector<std::wstring>& arguments);
+	void AppendConfiguredHdrAndTunnelOptions(const ConfigFile& config, bool hasGeneralOrCommandLine, std::vector<std::wstring>& arguments);
+	bool RequiresExtraCommandLineValue(const wchar_t* argument);
+	bool IsExtraBooleanCommandLineOption(const wchar_t* argument);
+	void ValidateExtraCommandLineOption(const wchar_t* argument, const wchar_t* value);
+	void ApplyExtraCommandLineOption(CVideoProcessorDlg& dlg, const wchar_t* const* pArgs, int& i, int iNumOfArgs, int configuredArgCount);
+	std::string PrepareStartupCrashState(const wchar_t* versionDescribe, const wchar_t* versionBranch, const wchar_t* versionUrl, bool versionDirty);
+	void FinishStartupCrashState();
+	bool EvaluateDialogModalExit(CVideoProcessorDlg& dlg, INT_PTR modalResult);
+	void DestroyDialogBounded(CVideoProcessorApp& app, std::unique_ptr<CVideoProcessorDlg>& dialogOwner, CWnd*& mainWnd);
+	void StopStartupCrashState(bool crashStateClean);
+	bool LoadTargetOnlyDisplaySessionMode();
+	void RecoverDisplayTopologyAtStartup(const std::string& statePath);
+}
 
 namespace
 {
@@ -338,26 +355,7 @@ Options:
       If omitted or disabled, the legacy timestamp/delivery path is unchanged.
 
   /newlldv
-      Treat BT.2020 without an HDR flag as HDR (LLDV/HDR10): a BT.2020, 10/12-bit
-      signal without an HDR InfoFrame is treated as PQ after 1.5 s, with
-      [lldv.*] profile metadata.
-
-  /newlldv_sdr_veto
-      With /newlldv, return real SDR sent as BT.2020 to SDR from picture
-      statistics (at a cut, after SDR evidence in two shots). Default on;
-      /newlldv_sdr_veto false (or newlldv_sdr_veto: false) turns it off.
-
-  /hdr_inference <vp|original>
-      Which decision /newlldv uses: vp (default; VP's inference with its
-      bit-depth, DV-tunnel and settings gates and the SDR veto) or original
-      (Bill's candidate decision: BT.2020 + SDR + no InfoFrame, used while both
-      HDR modes are Follow input (LLDV)). Built from [vpv] hdr_inference; the
-      Original pathway always selects original.
-
-  /dv_tunnel_handoff
-      With the DV tunnel on, hand a signal that is not a tunnel (10-bit RGB,
-      or BT.2020 RGB without a tunnel header: LLDV / HDR10 as RGB) to the
-      normal path, where newlldv can infer PQ. Default on.
+      Enable the opt-in BT.2020 + SDR LLDV heuristic (requires both LLDV follow modes).
 
   /noui
       Hide the user interface; show video only.
@@ -671,24 +669,9 @@ bool TryGetFirstConfigBool(const ConfigFile& config, const std::initializer_list
 	return false;
 }
 
-// Bug hunt 3 (CFG1): the switch for a configured true, and "<switch> false"
-// for a configured false of a default-on key (ConfigBoolSwitches), so such a
-// key can be turned off from the configuration.
 void AppendConfigBoolOption(std::vector<std::wstring>& arguments, const ConfigFile& config, const char* key)
 {
-	const ConfigBoolSwitches::Option* option = ConfigBoolSwitches::Find(key);
-	if (!option)
-		throw std::logic_error(std::string("configuration boolean without a switch: ") + key);
-	bool enabled = false;
-	bool configured = false;
-	for (const char* name : option->keys)
-		if (name && TryGetFirstConfigBool(config, { name }, enabled))
-		{
-			configured = true;
-			break;
-		}
-	for (std::wstring& token : ConfigBoolSwitches::Tokens(*option, configured, enabled))
-		arguments.emplace_back(std::move(token));
+	AppBootstrap::AppendConfigBoolOption(arguments, config, key, &TryGetFirstConfigBool);
 }
 
 void AppendConfigStringOption(std::vector<std::wstring>& arguments, const ConfigFile& config, const std::initializer_list<const char*> keys, const wchar_t* commandLineSwitch)
@@ -770,16 +753,6 @@ std::vector<std::wstring> LoadConfiguredCommandLineArguments(
 			defaultQueueSection.c_str(), frames));
 	}
 
-	std::string targetLatencyMs;
-	if (tryGetDefaultQueueString("target_latency_ms", targetLatencyMs))
-	{
-		const int milliseconds = std::stoi(targetLatencyMs);
-		videoProcessorApp.SetQueueTargetLatencyMs(milliseconds);
-		DbgLog((LOG_TRACE, 1,
-			TEXT("VideoProcessor: Using [%S] target_latency_ms=%d (target_frames follows the source rate)"),
-			defaultQueueSection.c_str(), milliseconds));
-	}
-
 	std::string leadFrames;
 	const bool queueLeadConfigured = tryGetDefaultQueueString(
 		"lead_frames", leadFrames);
@@ -813,26 +786,11 @@ std::vector<std::wstring> LoadConfiguredCommandLineArguments(
 			frames));
 	}
 
-	// The default Queue profile owns the renderer hard capacity. The configured
-	// arguments precede the literal process command line, so a deliberate
-	// /queue_size always remains the highest-priority override.
-	// Hunt 3 (CFG9): [general] queue_size (validated, never read before) is a
-	// compatibility fallback after [command_line].
-	std::string queueSize, queueSizeSource;
-	if (QueueConfiguration::TryGetHardCapacityString(config, queueSize, queueSizeSource))
-	{
-		arguments.emplace_back(L"/queue_size");
-		arguments.emplace_back(StringToWideString(queueSize));
-		const bool legacyLocation = queueSizeSource == "command_line" || queueSizeSource == "general";
-		DbgLog((LOG_TRACE, 1,
-			TEXT("VideoProcessor: Renderer queue control selected: hard capacity=%S source=[%S] queue_size%S"),
-			queueSize.c_str(), queueSizeSource.c_str(), legacyLocation ? " compatibility fallback" : ""));
-		if (legacyLocation)
-			DebugLog::Log("queue_size %s read from the legacy [%s] section (Config moves it into [queue])",
-				queueSize.c_str(), queueSizeSource.c_str());
-	}
+	AppBootstrap::LoadConfiguredQueueLatencyAndCapacity(
+		config, defaultQueueSection, hasDefaultQueue, arguments);
 
-	if (config.HasSection("general") || config.HasSection("command_line"))
+	const bool hasGeneralOrCli = config.HasSection("general") || config.HasSection("command_line");
+	if (hasGeneralOrCli)
 	{
 	AppendConfigBoolOption(arguments, config, "fullscreen");
 	AppendConfigBoolOption(arguments, config, "windowedfullscreenmode");
@@ -859,15 +817,11 @@ std::vector<std::wstring> LoadConfiguredCommandLineArguments(
 	// renderer implementation details in the UI.
 	AppendConfigBoolOption(arguments, config, "scene_correction_basic");
 	AppendConfigBoolOption(arguments, config, "newlldv");
-	AppendConfigBoolOption(arguments, config, "newlldv_sdr_veto");
-	AppendConfigBoolOption(arguments, config, "dv_tunnel_handoff");
 	AppendConfigBoolOption(arguments, config, "dolby_vision_tunnel");
 	AppendConfigBoolOption(arguments, config, "noui");
 	AppendConfigBoolOption(arguments, config, "startminimized");
 	}
-	// F-8 ([vpv] hdr_inference; the Original pathway selects Bill's heuristic): HdrInferenceChoice.h.
-	arguments.emplace_back(L"/hdr_inference");
-	arguments.emplace_back(HdrInferenceChoice::FromConfig(config).effective == HdrInferenceChoice::Mode::Original ? L"original" : L"vp");
+	AppBootstrap::AppendConfiguredHdrAndTunnelOptions(config, hasGeneralOrCli, arguments);
 
 	// DirectShow timing/conversion controls are intentionally separated from
 	// general application startup choices in the VP-0079 layout.
@@ -948,29 +902,6 @@ std::wstring LoadConfiguredFullscreenMonitorName()
 
 	value = ConfigFile::Trim(value);
 	return value.empty() ? std::wstring() : StringToWideString(value);
-}
-
-bool LoadTargetOnlyDisplaySessionMode()
-{
-	ConfigFile config;
-	std::string value;
-	if (!config.Load())
-		return false;
-	// Restore switch (post-merge audit 2026-10-17): [general] capture_display_fixes,
-	// before the target-only session picks its mode (the dialog re-reads it on Apply).
-	bool captureDisplayFixes = true;
-	if (config.TryGetBool("general", "capture_display_fixes", captureDisplayFixes))
-		CaptureDisplayFixes::Set(captureDisplayFixes);
-	if (!config.TryGetString("general",
-		"fullscreen_monitor_session_mode", value))
-		return false;
-	value = ConfigFile::NormalizeName(value);
-	if (value.empty() || value == "existing")
-		return false;
-	if (value == "target-only")
-		return true;
-	throw std::runtime_error(
-		"Invalid fullscreen_monitor_session_mode: expected existing or target-only");
 }
 
 std::string CurrentStatePath()
@@ -1160,7 +1091,7 @@ bool RequiresCommandLineValue(const wchar_t* argument)
 		IsCommandLineOption(argument, L"/active_output_sweep_suite") ||
 		IsCommandLineOption(argument, L"/active_output_sweep_tests") ||
 		IsCommandLineOption(argument, L"/active_output_sweep_restart") ||
-		IsCommandLineOption(argument, L"/hdr_inference");
+		AppBootstrap::RequiresExtraCommandLineValue(argument);
 }
 
 bool HasCaseInsensitiveValue(const wchar_t* argument)
@@ -1191,12 +1122,11 @@ bool IsBooleanCommandLineOption(const wchar_t* argument)
 		IsCommandLineOption(argument, L"/disable_detection_features") ||
 		IsCommandLineOption(argument, L"/scene_correction_basic") ||
 		IsCommandLineOption(argument, L"/newlldv") ||
-		IsCommandLineOption(argument, L"/newlldv_sdr_veto") ||
-		IsCommandLineOption(argument, L"/dv_tunnel_handoff") ||
 		IsCommandLineOption(argument, L"/dolby_vision_tunnel") ||
 		IsCommandLineOption(argument, L"/startminimized") ||
 		IsCommandLineOption(argument, L"/active_output_sweep") ||
-		IsCommandLineOption(argument, L"/active_output_sweep_show_info");
+		IsCommandLineOption(argument, L"/active_output_sweep_show_info") ||
+		AppBootstrap::IsExtraBooleanCommandLineOption(argument);
 }
 
 void ValidateCommandLineArguments(const std::vector<const wchar_t*>& arguments)
@@ -1260,9 +1190,7 @@ void ValidateCommandLineArguments(const std::vector<const wchar_t*>& arguments)
 		if (IsCommandLineOption(argument, L"/queue_size") && !IsPositiveInteger(arguments[index + 1]))
 			throw std::runtime_error("Invalid /queue_size: expected a positive integer");
 
-		if (IsCommandLineOption(argument, L"/hdr_inference") &&
-			_wcsicmp(arguments[index + 1], L"vp") != 0 && _wcsicmp(arguments[index + 1], L"original") != 0)
-			throw std::runtime_error("Invalid /hdr_inference: expected vp or original");
+		AppBootstrap::ValidateExtraCommandLineOption(argument, arguments[index + 1]);
 
 		if (IsCommandLineOption(argument, L"/reset_after_render_restart_seconds") &&
 			!IsPositiveInteger(arguments[index + 1]))
@@ -1368,22 +1296,23 @@ void PrintCommandLineHelp()
 	if (output == INVALID_HANDLE_VALUE)
 		return;
 
+	const std::wstring helpText = AppBootstrap::BuildCommandLineHelp(COMMAND_LINE_HELP);
 	DWORD ignored = 0;
 	DWORD consoleMode = 0;
 	if (GetConsoleMode(output, &consoleMode))
 	{
 		const bool shellPromptAlreadyShown = ClearCurrentConsoleLine(output);
-		WriteConsoleW(output, COMMAND_LINE_HELP, static_cast<DWORD>(wcslen(COMMAND_LINE_HELP)), &ignored, nullptr);
+		WriteConsoleW(output, helpText.c_str(), static_cast<DWORD>(helpText.size()), &ignored, nullptr);
 		if (shellPromptAlreadyShown)
 			SendConsoleEnter();
 	}
 	else
 	{
-		const int bytesRequired = WideCharToMultiByte(CP_UTF8, 0, COMMAND_LINE_HELP, -1, nullptr, 0, nullptr, nullptr);
+		const int bytesRequired = WideCharToMultiByte(CP_UTF8, 0, helpText.c_str(), -1, nullptr, 0, nullptr, nullptr);
 		if (bytesRequired > 1)
 		{
 			std::vector<char> utf8(static_cast<size_t>(bytesRequired));
-			WideCharToMultiByte(CP_UTF8, 0, COMMAND_LINE_HELP, -1, utf8.data(), bytesRequired, nullptr, nullptr);
+			WideCharToMultiByte(CP_UTF8, 0, helpText.c_str(), -1, utf8.data(), bytesRequired, nullptr, nullptr);
 			WriteFile(output, utf8.data(), static_cast<DWORD>(bytesRequired - 1), &ignored, nullptr);
 		}
 	}
@@ -1486,50 +1415,16 @@ BOOL CVideoProcessorApp::InitInstance()
 		return FALSE;
 	}
 
-	if (DisplayTopologySession::HasPendingRecovery(m_displayRecoveryStatePath))
-	{
-		// audit 2026-10-16: an unrestorable saved topology (e.g. a display is
-		// gone) used to exit silently on every start. Fall back, quarantine
-		// the record and keep starting.
-		bool restored = false;
-		bool quarantined = false;
-		std::string error;
-		if (!DisplayTopologySession::RecoverPendingAtStartup(
-			m_displayRecoveryStatePath, "startup-recovery", restored,
-			quarantined, error))
-		{
-			DebugLog::Log(
-				"Startup display recovery failed: restored=%d quarantined=%d "
-				"error=%s action=continue-startup",
-				restored ? 1 : 0, quarantined ? 1 : 0, error.c_str());
-		}
-	}
+	AppBootstrap::RecoverDisplayTopologyAtStartup(m_displayRecoveryStatePath);
 
-	// Crash state (owner 2026-10-15): a run that ended without a clean exit
-	// left logs\crash-state-<pid>.txt (bug hunt 3, SH12: one per instance; a
-	// running instance's file is never taken); keep it as "crash state (N).txt"
-	// (newest 10), then keep a rolling state of this run until it exits cleanly.
 	bool crashStateClean = false;
 	{
-		char fullLog[MAX_PATH] = {};
-		const std::string logPath = DebugLog::GetLogFilePath();
-		std::string folder = GetFullPathNameA(logPath.c_str(), MAX_PATH, fullLog, nullptr) ? std::string(fullLog) : logPath;
-		folder = folder.substr(0, folder.find_last_of("\\/"));
-		for (const std::string& kept : CrashState::PreserveLeftover(folder))
-			DebugLog::Log("Crash state: the previous run did not exit cleanly; kept %s in %s", kept.c_str(), folder.c_str());
+		const std::string folder = AppBootstrap::PrepareStartupCrashState(VERSION_DESCRIBE, VERSION_BRANCH, VERSION_URL, VERSION_DIRTY != 0);
 		CrashState::Recorder& recorder = CrashState::Global();
-		char build[512];
-		snprintf(build, sizeof(build), "%ls (%ls, commit %ls%s)", VERSION_DESCRIBE, VERSION_BRANCH, VERSION_URL,
-			VERSION_DIRTY ? ", dirty" : "");
-		recorder.SetValue("build", build);
 		recorder.Start(folder, [] { return CrashState::RecentLines(5000, 300); });  // VPV-HOOK
-		recorder.InstallCrashHandler();
+		AppBootstrap::FinishStartupCrashState();
 	}
 
-	// Bug hunt 3 (SH3, 2026-10-18): the dialog is destroyed explicitly, under
-	// a bound, before the crash state is marked clean. As a local it used to
-	// be destroyed after CrashState::Stop(clean) and DEBUGLOG_SHUTDOWN, so a
-	// hang in its destructor left no crash state and no log.
 	std::unique_ptr<CVideoProcessorDlg> dialogOwner = std::make_unique<CVideoProcessorDlg>();
 	CVideoProcessorDlg& dlg = *dialogOwner;
 	m_pMainWnd = &dlg;
@@ -2126,22 +2021,12 @@ BOOL CVideoProcessorApp::InitInstance()
 				dlg.EnableNewLldvHeuristic(booleanValue);
 			}
 			if (ReadBooleanOption(pArgs.data(), i, iNumOfArgs,
-				L"/newlldv_sdr_veto", booleanValue))
-			{
-				dlg.EnableHdrInferenceSdrVeto(booleanValue);
-			}
-			if (wcscmp(pArgs[i], L"/hdr_inference") == 0 && (i + 1) < iNumOfArgs)   // F-8
-				dlg.SelectOriginalNewLldvHeuristic(_wcsicmp(pArgs[i + 1], L"original") == 0, HdrInferenceChoice::Load(), i > static_cast<int>(configuredArguments.size()));
-			if (ReadBooleanOption(pArgs.data(), i, iNumOfArgs,
 				L"/dolby_vision_tunnel", booleanValue))
 			{
 				dlg.EnableDolbyVisionTunnel(booleanValue);
 			}
-			if (ReadBooleanOption(pArgs.data(), i, iNumOfArgs,
-				L"/dv_tunnel_handoff", booleanValue))
-			{
-				dlg.EnableDolbyVisionTunnelHandoff(booleanValue);
-			}
+			AppBootstrap::ApplyExtraCommandLineOption(dlg, pArgs.data(), i, iNumOfArgs,
+				static_cast<int>(configuredArguments.size()));
 
 			if (wcscmp(pArgs[i], L"/lldv_max_cll") == 0 && (i + 1) < iNumOfArgs)
 			{
@@ -2239,7 +2124,7 @@ BOOL CVideoProcessorApp::InitInstance()
 		dlg.InterfaceMode(interfaceSelection.mode);
 
 		// Load first, as before: it also sets capture_display_fixes.
-		if (LoadTargetOnlyDisplaySessionMode() && dlg.StartsFullScreen())
+		if (AppBootstrap::LoadTargetOnlyDisplaySessionMode() && dlg.StartsFullScreen())
 			BeginTargetOnlyDisplaySession(dlg.FullscreenMonitorName(), "startup");
 
 		// High priority is a latency preference, not a startup requirement. Some
@@ -2255,30 +2140,7 @@ BOOL CVideoProcessorApp::InitInstance()
 
 		const INT_PTR modalResult = dlg.DoModal();
 		RestoreDisplayTopology("normal-exit");
-		// Bug hunt 2 (2026-10-17, M1): the dialog destructor used to wait
-		// without a bound for the retirement worker and the reset coordinator.
-		// A blocked one left a windowless process holding the COM port, the
-		// capture card and GPU memory, with the crash state deleted as clean.
-		// Bound the wait; if a worker is still blocked, force the exit (LED
-		// and topology restore, crash state kept, process terminated).
-		// Bug hunt 3 (SH3): this now covers every join the destructor did
-		// without a bound (liveness watchdog, unified action workers, a
-		// running RS-232 test as well).
-		if (!dlg.WaitForShutdownWorkers(ShutdownDeadline::WorkerQuiesceTimeoutMs))
-			dlg.ForceExitProcess("shutdown-workers-did-not-finish", "worker-join");
-		// audit 2026-10-16: only a genuine clean exit deletes the crash state.
-		// A FatalError ends the dialog through the ordinary close path, and
-		// DoModal returns -1/IDABORT when the dialog could not run at all.
-		crashStateClean = ShutdownDeadline::CrashStateClean(
-			dlg.FatalErrorRaised(), modalResult == -1 || modalResult == IDABORT,
-			false, true);
-		if (!crashStateClean)
-		{
-			DebugLog::Log(
-				"Crash state kept: dialog ended after fatal_error=%d modal_result=%lld",
-				dlg.FatalErrorRaised() ? 1 : 0,
-				static_cast<long long>(modalResult));
-		}
+		crashStateClean = AppBootstrap::EvaluateDialogModalExit(dlg, modalResult);
 		
 	}
 	catch (std::runtime_error& e)
@@ -2296,36 +2158,11 @@ BOOL CVideoProcessorApp::InitInstance()
 		delete[] wtext;
 	}
 
-	// Bug hunt 3 (SH3): destroy the dialog (capture release, member
-	// destructors) before the crash state is decided, under a guard: if the
-	// destruction does not finish in time the process ends with the crash
-	// state kept and the topology restored (bounded), like a forced exit.
-	{
-		ShutdownDeadline::ExitGuard guard(ShutdownDeadline::DialogDestroyTimeoutMs, [this]()
-		{
-			DebugLog::Log("Forced shutdown: reason=dialog-destroy-timeout blocking=dialog-destructor "
-				"timeout_ms=%u", ShutdownDeadline::DialogDestroyTimeoutMs);
-			try { CrashState::Global().SetValue("exit", "forced shutdown: dialog destructor did not finish"); }
-			catch (...) {}
-			RestoreDisplayTopologyBounded("forced-shutdown", ShutdownDeadline::TopologyLockTimeoutMs);
-			DebugLog::Log("Forced shutdown: terminating process exit_code=%u crash_state=kept",
-				ShutdownDeadline::ForcedExitCode);
-			CrashState::Global().Stop(false);
-			DEBUGLOG_SHUTDOWN();
-			TerminateProcess(GetCurrentProcess(), ShutdownDeadline::ForcedExitCode);
-		});
-		m_pMainWnd = nullptr;
-		dialogOwner.reset();
-		guard.Cancel();
-	}
+	AppBootstrap::DestroyDialogBounded(*this, dialogOwner, m_pMainWnd);
 
 	CoUninitialize();
 
-	// A normal exit deletes the rolling state; a fatal error keeps it for the
-	// next start. Bug hunt 3 (SH3): only now, after the teardown finished.
-	if (crashStateClean)
-		DebugLog::Log("Application teardown complete: crash state marked clean");
-	CrashState::Global().Stop(crashStateClean);
+	AppBootstrap::StopStartupCrashState(crashStateClean);
 
 	// Shutdown async debug logger
 	DEBUGLOG_SHUTDOWN();
@@ -2377,75 +2214,6 @@ int CVideoProcessorApp::ExitInstance()
 {
 	const int baseResult = CWinAppEx::ExitInstance();
 	return m_startupExitCode != 0 ? m_startupExitCode : baseResult;
-}
-
-
-bool CVideoProcessorApp::BeginTargetOnlyDisplaySession(const CString& target,
-	const char* reason)
-{
-	if (m_targetOnlyDisplaySessionActive || !LoadTargetOnlyDisplaySessionMode())
-		return false;
-	std::string error;
-	if (DisplayTopologySession::BeginTargetOnly(
-		static_cast<LPCTSTR>(target), m_displayRecoveryStatePath, error))
-	{
-		m_targetOnlyDisplaySessionActive = true;
-		DebugLog::Log("Target-only display session entered: reason=%s", reason);
-		return true;
-	}
-	DebugLog::Log("Target-only display session skipped: reason=%s %s; continuing with existing fullscreen fallback",
-		reason, error.c_str());
-	return false;
-}
-
-
-namespace
-{
-	// Bug hunt 2 (2026-10-17): the forced-exit watchdog may restore from its
-	// own thread. Bug hunt 3 (SH4): a timed mutex, so that path can give up.
-	std::timed_mutex& DisplayTopologyRestoreMutex()
-	{
-		static std::timed_mutex restoreMutex;
-		return restoreMutex;
-	}
-}
-
-bool CVideoProcessorApp::RestoreDisplayTopology(const char* reason)
-{
-	std::lock_guard<std::timed_mutex> lock(DisplayTopologyRestoreMutex());
-	return RestoreDisplayTopologyLocked(reason);
-}
-
-bool CVideoProcessorApp::RestoreDisplayTopologyBounded(const char* reason,
-	uint32_t lockTimeoutMs, bool* skipped)
-{
-	bool wasSkipped = false;
-	const bool restored = ShutdownDeadline::RunWithTimedLock(
-		DisplayTopologyRestoreMutex(), lockTimeoutMs,
-		[this, reason]() { return RestoreDisplayTopologyLocked(reason); }, wasSkipped);
-	if (wasSkipped)
-		DebugLog::Log("Display topology restore skipped: reason=%s another thread holds the restore "
-			"(timeout_ms=%u); the pending record stays for the next start", reason, lockTimeoutMs);
-	if (skipped)
-		*skipped = wasSkipped;
-	return restored;
-}
-
-bool CVideoProcessorApp::RestoreDisplayTopologyLocked(const char* reason)
-{
-	if (!m_targetOnlyDisplaySessionActive &&
-		!DisplayTopologySession::HasPendingRecovery(m_displayRecoveryStatePath))
-		return true;
-	bool restored = false;
-	std::string error;
-	const bool success = DisplayTopologySession::RestorePending(
-		m_displayRecoveryStatePath, reason, restored, error);
-	if (success)
-		m_targetOnlyDisplaySessionActive = false;
-	else
-		DebugLog::Log("Display topology restore remains pending: reason=%s error=%s",
-			reason, error.c_str());
-	return success;
 }
 
 // Function to check if a CString contains only numeric characters
