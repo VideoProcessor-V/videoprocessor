@@ -297,6 +297,8 @@ namespace FastObjects
 		// Audit H2: the camera is the shared product's. Unusable -> abstain visibly, unless the EVALUATION-ONLY stand-in is on
 		// (default OFF), which fills the pair and flags it (usedCameraFallback / kCameraFallback2Dof / FormatStatus).
 		ResidualInput effResidual = in.residual;
+		if (!(effResidual.dtFromPrevSec > 0.0))
+			effResidual.dtFromPrevSec = in.dtFromPrevSec;   // one measured duration for every stage
 		const bool sharedUnusable = !(effResidual.camPrevUsable && effResidual.camNextUsable);
 		bool usedCamFallback = false;
 		bool camReady = !sharedUnusable;

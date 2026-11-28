@@ -4887,6 +4887,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		outGpuIn.sceneDiscontinuity = cpuIn.sceneDiscontinuity;
 		outGpuIn.causalTwoBack = cpuIn.causalTwoBack;
 		outGpuIn.fadePrev = cpuIn.fadePrev;
+		outGpuIn.dtFromPrevSec = cpuIn.dtFromPrevSec;
 		outGpuIn.fadeGainPrev = cpuIn.fadeGainPrev;
 		outGpuIn.fadeOffsetPrev = cpuIn.fadeOffsetPrev;
 		outGpuIn.fadeNext = cpuIn.fadeNext;

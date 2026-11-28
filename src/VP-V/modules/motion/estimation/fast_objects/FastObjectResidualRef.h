@@ -54,6 +54,9 @@ namespace FastObjects
 		// When true, M7-1/M8 2-DOF pan fallback abstains rather than overriding P7's intentional dynamic-texture rejection.
 		bool dynamicTextureVeto = false;
 		bool causalTwoBack = false;      // True when laneLead == 0 (triplet t-2, t-1, t)
+		// Measured duration of pair (t-1, t) in seconds (PairTiming::Seconds; audit M4). The GPU steady-MAD refresh period in frames
+		// derives from it (FastObjectGpuUploader copies it); 0 = unknown -> no reuse. FastObjectTracker fills it from TrackerFrameInput.
+		double dtFromPrevSec = 0.0;
 
 		// Optional P4 fade normalization: (sample - offset) / gain before differencing.
 		bool fadePrev = false;
