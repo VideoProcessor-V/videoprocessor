@@ -12,6 +12,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
+#include <VP-V/modules/control/config/VpvStartupSchema.h>
 
 #include <atomic>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -63,6 +65,35 @@ namespace CameraSettingsTestsNs
 	TEST_CLASS(CameraSettingsTests)
 	{
 	public:
+		// Camera fix round 3: every on/off key the camera parses passes Config's schema validation (VpvSchemaValidation.cpp). The
+		// camera_fit_* keys were parsed and shown by the camera but refused by the schema as unknown, so a config setting one failed
+		// validation. Driven by the camera's own key lists, so a key added there and not to the schema fails here.
+		TEST_METHOD(EveryCameraKeyPassesTheConfigSchema)
+		{
+			std::vector<std::string> keys;
+			for (const char* k : kCameraKeys)
+				if (std::string(k) != "camera_model_overlay")   // a choice, checked below
+					keys.push_back(k);
+			for (const char* k : kCameraLinkKeys) keys.push_back(k);
+			for (const char* k : kCameraFitKeys) keys.push_back(k);
+			for (const std::string& k : keys)
+				for (const char* v : { "on", "off" })
+				{
+					TempCfg cfg("[vpv.camera]\n" + k + " = " + v + "\n");
+					ConfigFile c;
+					Assert::IsTrue(c.Load(cfg.path, ConfigFile::ReadPolicy::Fresh));
+					std::string error;
+					const bool ok = Vpv::Schema::ValidateExtraSections(c, error);
+					const std::wstring what(L"schema refuses " + std::wstring(k.begin(), k.end()) + L": " + std::wstring(error.begin(), error.end()));
+					Assert::IsTrue(ok, what.c_str());
+				}
+			TempCfg overlay("[vpv.camera]\ncamera_model_overlay = vectors\n");
+			ConfigFile c;
+			Assert::IsTrue(c.Load(overlay.path, ConfigFile::ReadPolicy::Fresh));
+			std::string error;
+			Assert::IsTrue(Vpv::Schema::ValidateExtraSections(c, error), L"camera_model_overlay = vectors");
+		}
+
 		TEST_METHOD(EveryDefaultIsOff)
 		{
 			const CameraSettings s;
