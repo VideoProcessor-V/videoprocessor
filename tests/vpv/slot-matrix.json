@@ -837,7 +837,8 @@
    "placeholder": [],
    "isolation": [
     "RenderAheadPolicy tests",
-    "AlphaPresentationTelemetry tests"
+    "AlphaPresentationTelemetry tests",
+    "PresenterExtensionTests (src/VP-V/modules/output/presentation/tests/, the seam handlers)"
    ],
    "contract": [
     "render-ahead at 24p fits 200 ms"
