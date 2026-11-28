@@ -198,6 +198,29 @@ namespace VideoProcessorTest
 					+ std::to_wstring(vectorOnly.signals.precision) + L")").c_str());
 		}
 
+		TEST_METHOD(TheVectorConsistencySignalsStayTheVectorFitsAfterARefine)
+		{
+			// N1 (camera fix 2026-11-28): the backward-check and inlier-share signals measure the VECTOR fields' self-consistency. Judged on
+			// the refined model against the unrefined (biased) vectors they fell, and real crowd pairs lost usable (0.898 -> 0.831 on the
+			// coded yardstick). They stay the vector fit's; the published model is the refined one.
+			const Frame hd{ 1920, 1080 };
+			const double tx = 6.0, ty = -2.0, bias = 0.6;
+			Field f(hd.Grid(), R3Scenes::Pic(hd.frameW, hd.frameH));
+			f.FromModel(CameraSynth::PanModel(tx + bias, ty), true);   // forward AND backward vectors carry the same bias
+			f.AddNoise(0.05, 4242);
+			const CameraMotion vectorOnly = FitOnce(f, nullptr);
+			Assert::IsTrue(vectorOnly.valid && vectorOnly.signals.haveBackward, L"premise: a vector fit with a backward check");
+			const LumaPair lp(hd, 2.0, tx, ty);
+			PhotometricInput photo;
+			photo.luma = lp.View();
+			const CameraMotion r = FitOnce(f, &photo);
+			Assert::IsTrue(photo.outcome == PhotometricOutcome::Refined, L"the refine is applied");
+			Assert::IsTrue(std::fabs(r.params.h[2] - tx) < 0.1, L"the record publishes the refined model");
+			Assert::AreEqual(vectorOnly.signals.inverse, r.signals.inverse, 1e-12, L"the backward check is the vector fit's");
+			Assert::AreEqual(vectorOnly.signals.inlierShare, r.signals.inlierShare, 1e-12, L"the inlier share is the vector fit's");
+			Assert::IsTrue(r.confidence >= 0.5 && ReasonUsable(r.reason), L"a verified refine does not cost the record its usability");
+		}
+
 		TEST_METHOD(AFallBackKeepsTheVectorModelAndTheRecord)
 		{
 			// The luma pair moves the OTHER way (a pan the vectors do not show): the verification refuses the warp,
