@@ -49,7 +49,6 @@
 #include <RendererQueueLaunchContractModel.h>
 #include <QueueProfileRestartPolicy.h>
 #include <QueueLatency.h>
-#include <RefreshKey.h>
 #include <EventActionLauncher.h>
 #include <UnifiedProfileRuntime.h>
 #include <VideoFrame.h>
@@ -588,23 +587,21 @@ protected:
 	HACCEL m_accelerator = nullptr;
 	std::vector<ACCEL> m_configuredAccelerators;
 	bool m_shortcutsForegroundOnly = false;
-	// Delta 6: [shortcuts] global_hotkeys. Bug hunt 3 (SH6): on marks every
-	// binding global; off (the default) - only the actions listed in
-	// [shortcuts] global_actions (none by default) act while another
-	// application has focus.
 	bool m_shortcutsGlobalHotkeys = false;
 	std::set<std::string> m_shortcutsGlobalActions;
-	// Delta 6: saved startup state for the stats overlay and the two queue
-	// checks ([general] stats_overlay, use_frame_queue, queue_auto_reset).
 	bool m_statsOverlayConfigured = false;
 	bool m_useFrameQueueConfigured = true;
 	bool m_queueAutoResetConfigured = true;
-	// Delta 6: what a key changed this session that differs from the saved
-	// settings, by name; shown on the stats overlay ("Key override").
 	std::map<std::string, CString> m_keyOverrides;
 	void NoteKeyOverride(const char* what, const CString& value);
 	void ToggleKeyOverride(const char* what, const CString& value);
 	CString KeyOverrideSummary() const;
+	void LoadStartupDialogSettings(const ConfigFile& config);
+	bool StageDelta6RuntimeSettings(const ConfigFile& config, std::string& error);
+	void PublishDelta6RuntimeSettings();
+	std::shared_ptr<void> PollDialogStatusAndRecordCrashState(double refreshRateHz);
+	void FillDialogCtrlIRows(std::vector<StatsExtraRow>& beforeShaders,
+		std::vector<StatsExtraRow>& afterList, const std::shared_ptr<void>& statusToken, bool alphaRenderer);
 	bool m_configurationEditorModal = false;
 	bool m_configurationEditorActivationPending = false;
 	bool m_configurationEditorFallbackLaunched = false;

@@ -42,16 +42,12 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
 #include <sstream>
 #include <thread>
 #include <ShortcutChord.h>
-#include <VP-V/modules/control/diagnostics/CrashState.h>
 #include <DiagnosticHistory.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
-#include <AmbientConfig.h>
 #include <VP-V/gui/VpStatusAdapter.h>   // VP-V: VP's Ctrl+I/crash-state/report lines and shortcuts (WP-11)
 #include "DialogExtension.h"   // VPV-HOOK
 #include <CaptureDeliveryHook.h>   // VPV-HOOK
 #include <QueueLookahead.h>
-#include <led/LedDriveConfig.h>
-#include <VP-V/modules/drive/projector_control/SerialPort.h>
 #include <vector>
 #include <regex>
 
@@ -85,7 +81,6 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
 #include <DisplayRefreshRateEstimator.h>
 #include <DisplayRefreshRatePolicy.h>
 #include <DisplayTopologySession.h>
-#include <CaptureDisplayFixes.h>
 #include <CaptureStatePolicy.h>
 #include <AnalysisFrame.h>
 #include <HdrInference.h>
@@ -230,61 +225,6 @@ bool ReadShortcutsForegroundOnly(const ConfigFile& config, bool& enabled,
 	if (config.TryGetBool("shortcuts", "foreground_only", enabled))
 		return true;
 	error = "unsupported value for shortcuts.foreground_only: " + raw;
-	return false;
-}
-
-bool ReadShortcutsGlobalHotkeys(const ConfigFile& config, bool& enabled,
-	std::string& error)
-{
-	enabled = false;
-	std::string raw;
-	if (!config.TryGetString("shortcuts", "global_hotkeys", raw))
-		return true;
-	if (config.TryGetBool("shortcuts", "global_hotkeys", enabled))
-		return true;
-	error = "unsupported value for shortcuts.global_hotkeys: " + raw;
-	return false;
-}
-
-// Bug hunt 3 (SH6): [shortcuts] global_actions - the [shortcuts] action keys
-// that act while another application has focus. Empty (none) by default.
-bool ReadShortcutsGlobalActions(const ConfigFile& config, std::set<std::string>& actions,
-	std::string& error)
-{
-	actions.clear();
-	std::string raw;
-	if (!config.TryGetString("shortcuts", "global_actions", raw))
-		return true;
-	std::string unknown;
-	if (!MainConfigSchema::ShortcutGlobalActionsValid(raw, unknown))
-	{
-		error = "unsupported action in shortcuts.global_actions: " + unknown;
-		return false;
-	}
-	std::istringstream stream(raw);
-	std::string item;
-	while (std::getline(stream, item, ','))
-	{
-		item = ConfigFile::NormalizeName(ConfigFile::Trim(item));
-		if (!item.empty())
-			actions.insert(item);
-	}
-	return true;
-}
-
-// Delta 6: a [general] Boolean with a default; an invalid value keeps the
-// default (logged by the caller through error).
-bool ReadGeneralBoolean(const ConfigFile& config, const char* key, bool fallback,
-	bool& value, std::string& error)
-{
-	value = fallback;
-	std::string raw;
-	if (!config.TryGetString("general", key, raw))
-		return true;
-	if (config.TryGetBool("general", key, value))
-		return true;
-	value = fallback;
-	error = std::string("unsupported value for general.") + key + ": " + raw;
 	return false;
 }
 
@@ -2350,9 +2290,6 @@ CVideoProcessorDlg::CVideoProcessorDlg():
 			DebugLog::Log("Profile change display retained default: %s",
 				profileDisplayError.c_str());
 		}
-		std::string stateReportError;
-		if (!StateReportSettings::Read(profileConfig, m_stateReportSettings, stateReportError))
-			DebugLog::Log("Problem report settings retained defaults: %s", stateReportError.c_str());
 		std::string shortcutPolicyError;
 		if (!ReadShortcutsForegroundOnly(profileConfig,
 			m_shortcutsForegroundOnly, shortcutPolicyError))
@@ -2361,39 +2298,7 @@ CVideoProcessorDlg::CVideoProcessorDlg():
 			DebugLog::Log("Shortcut focus policy retained default: %s",
 				shortcutPolicyError.c_str());
 		}
-		std::string delta6Error;
-		if (!ReadShortcutsGlobalHotkeys(profileConfig, m_shortcutsGlobalHotkeys, delta6Error))
-			DebugLog::Log("Shortcut global policy retained default: %s", delta6Error.c_str());
-		delta6Error.clear();
-		if (!ReadShortcutsGlobalActions(profileConfig, m_shortcutsGlobalActions, delta6Error))
-			DebugLog::Log("Shortcut global actions retained default (none): %s", delta6Error.c_str());
-		for (const auto& entry : { std::make_tuple("stats_overlay", false, &m_statsOverlayConfigured),
-			std::make_tuple("use_frame_queue", true, &m_useFrameQueueConfigured),
-			std::make_tuple("queue_auto_reset", true, &m_queueAutoResetConfigured) })
-		{
-			delta6Error.clear();
-			if (!ReadGeneralBoolean(profileConfig, std::get<0>(entry), std::get<1>(entry),
-				*std::get<2>(entry), delta6Error))
-				DebugLog::Log("Startup setting retained default: %s", delta6Error.c_str());
-		}
-		m_statsOverlayRequestedVisible = m_statsOverlayConfigured;
-		{
-			std::string ambientError;
-			if (!Ambient::Read(profileConfig, m_ambientConfigured, ambientError))
-				DebugLog::Log("Room lights retained defaults: %s", ambientError.c_str());
-			m_ambientState.Configure(m_ambientConfigured);
-			ConfigureAmbientSensor();
-			m_ambientValue = CurrentAmbientValue();
-			if (m_ambientConfigured.mode != Ambient::Mode::Off)
-				DebugLog::Log("Room lights: %s (%s)", m_ambientValue.c_str(), Ambient::Name(m_ambientConfigured.mode));
-		}
-		{
-			std::string configFolder = profileConfig.GetLoadedPath();
-			const size_t slash = configFolder.find_last_of("\\/");
-			configFolder = slash == std::string::npos ? std::string(".") : configFolder.substr(0, slash);
-			const std::string recovered = Calibration::RecoverInterruptedLedRun(configFolder, LedDrive::ReadProjectorConfig(profileConfig), LedDrive::ReadLedDriveConfig(profileConfig).ledCeiling, [] { return LedDrive::CreateWin32SerialPort(); });
-			if (!recovered.empty()) DebugLog::Log("%s", recovered.c_str());
-		}
+		LoadStartupDialogSettings(profileConfig);
 		std::string profileError;
 		if (!m_profileRuntime.Initialize(profileConfig,
 			GetUnifiedProfileSourceLookup(), profileError))
@@ -4487,25 +4392,7 @@ bool CVideoProcessorDlg::StageRuntimeSettings(
 	if (!ReadShortcutsForegroundOnly(config,
 		m_stagedRuntimeSettings.shortcutsForegroundOnly, error))
 		return false;
-	if (!StateReportSettings::Read(config, m_stagedRuntimeSettings.stateReport, error))
-		return false;
-	if (!ReadShortcutsGlobalHotkeys(config,
-		m_stagedRuntimeSettings.shortcutsGlobalHotkeys, error))
-		return false;
-	if (!ReadShortcutsGlobalActions(config,
-		m_stagedRuntimeSettings.shortcutsGlobalActions, error))
-		return false;
-	if (!ReadGeneralBoolean(config, "stats_overlay", false, m_stagedRuntimeSettings.statsOverlay, error) ||
-		!ReadGeneralBoolean(config, "use_frame_queue", true, m_stagedRuntimeSettings.useFrameQueue, error) ||
-		!ReadGeneralBoolean(config, "queue_auto_reset", true, m_stagedRuntimeSettings.queueAutoReset, error) ||
-		!ReadGeneralBoolean(config, "renderer_failure_keep_fullscreen", true,
-			m_stagedRuntimeSettings.rendererFailureKeepFullscreen, error) ||   // Bug hunt 2026-10-17
-		!ReadGeneralBoolean(config, "magewell_recover_faults", true,
-			m_stagedRuntimeSettings.magewellRecoverFaults, error) ||   // restore switch 2026-10-17
-		!ReadGeneralBoolean(config, "capture_display_fixes", true,
-			m_stagedRuntimeSettings.captureDisplayFixes, error))   // post-merge audit 2026-10-17
-		return false;
-	if (!Ambient::Read(config, m_stagedRuntimeSettings.ambient, error))
+	if (!StageDelta6RuntimeSettings(config, error))
 		return false;
 	if (getApplicationValue("capture_device", value))
 	{
@@ -4778,67 +4665,7 @@ void CVideoProcessorDlg::PublishStagedFullscreenMonitorSelection()
 
 void CVideoProcessorDlg::PublishStagedRuntimeSettings()
 {
-	// Delta 6: a saved value that changed takes effect now and ends any key
-	// override of it; an unchanged one leaves a live key override alone.
-	if (m_stagedRuntimeSettings.statsOverlay != m_statsOverlayConfigured)
-	{
-		m_statsOverlayConfigured = m_stagedRuntimeSettings.statsOverlay;
-		if (m_statsOverlay && m_statsOverlayRequestedVisible != m_statsOverlayConfigured)
-			OnCommandToggleStatsOverlay();
-		m_keyOverrides.erase("stats overlay");
-	}
-	if (m_stagedRuntimeSettings.useFrameQueue != m_useFrameQueueConfigured)
-	{
-		m_useFrameQueueConfigured = m_stagedRuntimeSettings.useFrameQueue;
-		if (m_rendererVideoFrameUseQeueueCheck.GetSafeHwnd() &&
-			(m_rendererVideoFrameUseQeueueCheck.GetCheck() == BST_CHECKED) != m_useFrameQueueConfigured)
-		{
-			m_rendererVideoFrameUseQeueueCheck.SetCheck(m_useFrameQueueConfigured ? BST_CHECKED : BST_UNCHECKED);
-			// As the check box's own handler: the renderer takes the queue mode
-			// when it restarts (audit delta6 item 1).
-			m_wantToRestartRenderer = true;
-			UpdateState();
-		}
-	}
-	// Stage 9: a changed [ambient] takes effect now and ends the room_lights
-	// key override.
-	if (!(m_stagedRuntimeSettings.ambient == m_ambientConfigured))
-	{
-		m_ambientConfigured = m_stagedRuntimeSettings.ambient;
-		m_ambientState.Configure(m_ambientConfigured);
-		ConfigureAmbientSensor();
-		m_ambientOverride = false;
-		m_keyOverrides.erase("room lights");
-		UpdateAmbient("ambient-settings");
-	}
-	if (m_stagedRuntimeSettings.queueAutoReset != m_queueAutoResetConfigured)
-	{
-		m_queueAutoResetConfigured = m_stagedRuntimeSettings.queueAutoReset;
-		if (m_rendererResetAutoCheck.GetSafeHwnd())
-			m_rendererResetAutoCheck.SetCheck(m_queueAutoResetConfigured ? BST_CHECKED : BST_UNCHECKED);
-	}
-	if (m_stagedConfiguration) { const auto hc = HdrInferenceChoice::FromConfig(*m_stagedConfiguration); SelectOriginalNewLldvHeuristic(hc.effective == HdrInferenceChoice::Mode::Original, hc); }
-	MagewellBackend::SetRecoverFaults(m_dvTunnelOriginalPathway ? false : m_stagedRuntimeSettings.magewellRecoverFaults);
-	// Restore switch (post-merge audit 2026-10-17): [general] capture_display_fixes.
-	if (CaptureDisplayFixes::Set(m_stagedRuntimeSettings.captureDisplayFixes))
-		DebugLog::Log("capture_display_fixes: %s (display mode ranking, DeckLink Rec.601 lines)",
-			m_stagedRuntimeSettings.captureDisplayFixes ? "on" : "off (the earlier behaviour)");
-	// Bug hunt 2026-10-17: [general] renderer_failure_keep_fullscreen.
-	if (m_stagedRuntimeSettings.rendererFailureKeepFullscreen !=
-		m_rendererFailureKeepFullscreen)
-	{
-		m_rendererFailureKeepFullscreen =
-			m_stagedRuntimeSettings.rendererFailureKeepFullscreen;
-		DebugLog::Log("Renderer failure policy: keep_fullscreen=%d retry=%s",
-			m_rendererFailureKeepFullscreen ? 1 : 0,
-			m_rendererFailureKeepFullscreen ? "2s,5s,10s,then-30s,at-most-10" : "manual");
-		if (!m_rendererFailureKeepFullscreen)
-			ResetRendererFailureRetry("policy-disabled");
-	}
-	// Applying settings replaces these session choices (survey: video
-	// conversion, the DirectShow transfer box and the capture device).
-	for (const char* replaced : { "video conversion", "transfer (DirectShow)", "capture device" })
-		m_keyOverrides.erase(replaced);
+	PublishDelta6RuntimeSettings();
 	const auto sessionPresentation =
 		ConfigurationLiveApply::PreserveSessionPresentation(
 			m_hideUI,
@@ -5461,92 +5288,6 @@ void CVideoProcessorDlg::EnableBoundedInvalidCaptureRecovery(bool enabled)
 	DebugLog::Log("Invalid capture recovery policy: mode=%s grace_ms=1500 "
 		"config=[general].bounded_invalid_capture_recovery startup_only=1",
 		enabled ? "bounded" : "legacy");
-}
-
-void CVideoProcessorDlg::EnableNewLldvHeuristic(bool enabled)
-{
-	m_useNewLldvHeuristic = enabled;
-	DebugLog::Log(
-		"newlldv: %s (an unflagged BT.2020 signal may be treated as PQ; hdr_inference selects VP's or Bill's decision)",
-		enabled ? "on" : "off");
-}
-
-void CVideoProcessorDlg::EnableHdrInferenceSdrVeto(bool enabled)
-{
-	m_hdrInferenceSdrVeto = enabled;
-	HdrInferenceOptions options = m_hdrInference.Options();
-	options.sdrVeto = enabled;
-	m_hdrInference.SetOptions(options);
-	DebugLog::Log("newlldv_sdr_veto: %s", enabled ? "on" : "off");
-}
-
-// F-8 (owner rule vp-either-or-overlaps): Bill's original newlldv heuristic or VP's inference,
-// one tracker option (HdrInferenceOptions::originalHeuristic).
-void CVideoProcessorDlg::SelectOriginalNewLldvHeuristic(bool original, const HdrInferenceChoice::Resolved& fromConfig, bool fromCli)
-{
-	if (fromCli) { m_hdrInferenceCliOverride = true; m_hdrInferenceCliOriginal = original; }
-	const bool eff = (m_hdrInferenceCliOverride && !fromConfig.originalPathway) ? m_hdrInferenceCliOriginal : original;
-	HdrInferenceOptions options = m_hdrInference.Options(); options.originalHeuristic = eff; m_hdrInference.SetOptions(options);
-	m_hdrInferenceProblem = fromConfig.problem;
-	m_dvTunnelOriginalPathway = fromConfig.originalPathway; if (m_dvTunnelOriginalPathway) MagewellBackend::SetRecoverFaults(false);
-	if (m_dvTunnelOriginalPathway)
-		DebugLog::Log("dv_tunnel_handoff: not used (the Original pathway keeps Bill's tunnel gate)");
-	DebugLog::Log("hdr_inference: %s", HdrInferenceChoice::StartupLine(eff, fromConfig).c_str());
-}
-
-// F-8: Bill's IsNewLldvModeSelected, restored for the USE of his candidate (original mode only).
-bool CVideoProcessorDlg::LldvModesSelected()
-{
-	if (m_hdrColorspaceCombo.GetCurSel() < 0 || m_hdrLuminanceCombo.GetCurSel() < 0)
-		return false;
-	return
-		static_cast<HdrColorspaceOptions>(m_hdrColorspaceCombo.GetItemData(m_hdrColorspaceCombo.GetCurSel())) ==
-			HdrColorspaceOptions::HDR_COLORSPACE_FOLLOW_INPUT_LLDV &&
-		static_cast<HdrLuminanceOptions>(m_hdrLuminanceCombo.GetItemData(m_hdrLuminanceCombo.GetCurSel())) ==
-			HdrLuminanceOptions::HDR_LUMINANCE_FOLLOW_INPUT_LLDV;
-}
-
-void CVideoProcessorDlg::EnableDolbyVisionTunnel(bool enabled)
-{
-	m_enableDolbyVisionTunnel = enabled;
-	DebugLog::Log("Dolby Vision RGB tunnel: enabled=%d", enabled ? 1 : 0);
-}
-
-// [general] dv_tunnel_handoff (DV input fixes 2026-10-18, default on).
-void CVideoProcessorDlg::EnableDolbyVisionTunnelHandoff(bool enabled)
-{
-	m_dvTunnelHandoffEnabled = enabled;
-	DebugLog::Log("dv_tunnel_handoff: %s", enabled ? "on" : "off");
-}
-
-// A profile whose DV mode is DV Tunneling owns the capture for the LLDV /
-// newlldv decisions - except a signal the hand-off proved is not a tunnel and,
-// with dv_tunnel_handoff on, a YCbCr capture (the tunnel is only ever RGB
-// 4:4:4; DV input fixes 2026-10-18).
-bool CVideoProcessorDlg::ProfileTunnelClaimsSignal() const
-{
-	if (m_profileDolbyVisionTunnelOverride != 1 || DvTunnelHandedOff())
-		return false;
-	const VideoState* state = m_captureDeviceVideoState;
-	return !(DvTunnelHandoffActive() && state &&
-		DolbyVisionTunnelImpossibleEncoding(state->videoFrameEncoding));
-}
-
-bool CVideoProcessorDlg::DvTunnelHandedOff() const
-{
-	return DvTunnelHandoffActive() && m_dvTunnelHandedOff &&
-		m_dvTunnelHandedOffGeneration ==
-			m_dvTunnelHandoffGeneration.load(std::memory_order_acquire);
-}
-
-void CVideoProcessorDlg::SetLldvMaxCll(double value)
-{
-	m_lldvMaxCllOverride = value;
-}
-
-void CVideoProcessorDlg::SetLldvMaxFall(double value)
-{
-	m_lldvMaxFallOverride = value;
 }
 
 void CVideoProcessorDlg::SetLldvMasteringMinLuminance(double value)
@@ -7898,49 +7639,6 @@ LRESULT CVideoProcessorDlg::OnMessageFullscreenHostResized(
 //
 
 
-void CVideoProcessorDlg::NoteKeyOverride(const char* what, const CString& value)
-{
-	m_keyOverrides[what] = value;
-}
-
-// A two-state toggle: the second press restores the state before the first,
-// so it ends the override instead of recording it again (audit delta6).
-void CVideoProcessorDlg::ToggleKeyOverride(const char* what, const CString& value)
-{
-	const auto found = m_keyOverrides.find(what);
-	if (found != m_keyOverrides.end())
-		m_keyOverrides.erase(found);
-	else
-		m_keyOverrides[what] = value;
-}
-
-// Delta 6: the overlay's "Key override" line: what a key changed this session
-// (until restart, a profile change or Config applying that setting), and the
-// profile groups a key holds against their rules.
-CString CVideoProcessorDlg::KeyOverrideSummary() const
-{
-	std::vector<CString> items;   // joined by VpvGui::KeyOverrideSummary (WP-11)
-	auto add = [&items](const CString& item) { items.push_back(item); };
-	if (m_profileRuntime.IsInitialized())
-	{
-		const auto snapshot = m_profileRuntime.GetSnapshot();
-		for (const std::string& group : m_profileRuntime.SessionOverrideGroups())
-		{
-			CString item(group.c_str());
-			if (snapshot)
-			{
-				const auto selected = snapshot->manualSelections.find(group);
-				if (selected != snapshot->manualSelections.end() && !selected->second.empty())
-					item += CString(TEXT(" ")) + CString(selected->second.front().c_str());
-			}
-			add(item);
-		}
-	}
-	for (const auto& entry : m_keyOverrides)
-		add(CString(entry.first.c_str()) + TEXT(" ") + entry.second);
-	return VpvGui::KeyOverrideSummary(items);
-}
-
 void CVideoProcessorDlg::OnCommandFullScreenToggle()
 {
 	const bool requested =
@@ -7983,25 +7681,6 @@ void CVideoProcessorDlg::OnCommandFullScreenToggle()
 				"exit" : "enter",
 		m_rendererFullscreenCheck.GetCheck() == BST_CHECKED ? 1 : 0);
 	OnBnClickedRendererFullScreenCheck();
-}
-
-
-bool CVideoProcessorDlg::FullscreenOutputHasFocus() const
-{
-	// Fullscreen is on and VP itself has the keyboard: its fullscreen host, a
-	// renderer window in it, or VP's own window (Windows may raise the
-	// topmost host without moving the foreground to it). Never another
-	// application.
-	if (!m_rendererFullscreenCheck.GetSafeHwnd() || !m_rendererFullscreenCheck.GetCheck() ||
-		!m_fullScreenVideoWindow)
-		return false;
-	const HWND host = m_fullScreenVideoWindow->GetHWND();
-	const HWND foreground = ::GetForegroundWindow();
-	if (!host || !::IsWindow(host) || !foreground)
-		return false;
-	DWORD foregroundProcessId = 0;
-	::GetWindowThreadProcessId(foreground, &foregroundProcessId);
-	return foregroundProcessId == ::GetCurrentProcessId();
 }
 
 
@@ -17586,53 +17265,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay()
 				static_cast<unsigned long>(m_processCpuUsage.Processors()));
 		}
 	}
-	// VP-V (WP-11): one poll of the renderer's VP lines for the crash state and the overlay.
-	const VpvGui::Snapshot vpStatus = VpvGui::Poll(m_videoRenderer.get());
-	const auto vpDialogLines = [this]
-	{
-		VpvGui::DialogLines lines;
-		lines.keyOverrides = KeyOverrideSummary();
-		lines.room = AmbientOverlayLine();
-		lines.content = ContentIntentLine();
-		lines.intent = m_intentStatus;
-		return lines;
-	};
-	// Crash state (owner 2026-10-15): the key facts of this moment, kept in
-	// the rolling state file whether or not the overlay is shown.
-	{
-		CrashState::Recorder& crashState = CrashState::Global();
-		if (m_captureDeviceVideoState && m_captureDeviceVideoState->displayMode)
-		{
-			const auto& mode = *m_captureDeviceVideoState->displayMode;
-			char source[256];
-			snprintf(source, sizeof(source), "%ux%u%s %.3f Hz, %s, %s, %s", mode.FrameWidth(), mode.FrameHeight(),
-				mode.IsInterlaced() ? "i" : "p", mode.RefreshRateHz(),
-				CStringA(ToString(m_captureDeviceVideoState->videoFrameEncoding)).GetString(),
-				CStringA(ToString(m_captureDeviceVideoState->eotf)).GetString(),
-				CStringA(ToString(m_captureDeviceVideoState->colorspace)).GetString());
-			crashState.SetValue("source", source);
-		}
-		else
-			crashState.SetValue("source", "no signal");
-		char display[64];
-		snprintf(display, sizeof(display), "%.3f Hz", activeTargetRefreshRate);
-		crashState.SetValue("display refresh", display);
-		RecordDiagnosticStats(m_captureDeviceVideoState && m_captureDeviceVideoState->displayMode ?
-			m_captureDeviceVideoState->displayMode->RefreshRateHz() : 0.0, activeTargetRefreshRate);
-		crashState.SetValue("renderer", !m_videoRenderer ? "none" :
-			(m_activeRendererIsDirectShow ? "DirectShow" : "VP Renderer"));
-		if (const auto snapshot = m_profileRuntime.GetSnapshot())
-		{
-			std::string profiles;
-			for (const auto& selection : RendererProfileConfig::FormatSelections(snapshot->effectiveSelections))
-				profiles += (profiles.empty() ? "" : ", ") + selection.first + "=" + selection.second;
-			crashState.SetValue("profiles", profiles.empty() ? std::string("(none)") : profiles);
-		}
-		// VP-V (WP-11): the renderer-owned keys ("-" for each without a renderer).
-		VpvGui::RecordCrashState(crashState, m_videoRenderer.get(), vpStatus,
-			m_videoRenderer ? ContentIntentLine() : CString(), m_intentStatus);
-		UpdateFallbacksStatus(VpvGui::FallbacksHeading(vpStatus));   // r6 fix 7
-	}
+	const auto dialogStatusToken = PollDialogStatusAndRecordCrashState(activeTargetRefreshRate);
 	// Preserve the requested visibility through renderer handoff. The next
 	// refresh submits to the native API once ready; never create a desktop OSD.
 	if (!m_statsOverlay || (!nativeOverlay && !nativeSweepBanner) || !m_lastStatsData)
@@ -17930,9 +17563,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay()
 				stats.sceneLastCorrectionSecondsFromDeadline,
 				stats.sceneLastCorrectionTick);
 		stats.activeShaderRule = m_videoRenderer->ActiveShaderRule();
-		// VP-V (WP-11): VP's Ctrl+I rows (src/VP-V/gui/VpStatusAdapter.h).
-		VpvGui::FillCtrlIRows(stats.extraRowsAfterShaderRule, stats.extraRowsAfterShaders, vpStatus,
-			vpDialogLines(), stats.isAlphaRenderer);
+		FillDialogCtrlIRows(stats.extraRowsAfterShaderRule, stats.extraRowsAfterShaders,
+			dialogStatusToken, stats.isAlphaRenderer);
 		stats.activeShaders = m_videoRenderer->ActiveShaders();
 	}
 	// These getters read renderer-owned cached telemetry even while a graph
