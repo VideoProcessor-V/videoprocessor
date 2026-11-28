@@ -298,7 +298,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(coarse.outcome == PhotometricOutcome::SkippedResolution, L"premise: it was the resolution skip");
 		}
 
-		TEST_METHOD(TheVerdictStubReturnsTheRefinedResultUnchanged)
+		TEST_METHOD(TheVerdictPassesAnAgreeingRefineAndDemotesAGeometricOrBrightnessDisagreement)
 		{
 			// 1. Agreeing sub-3-sigma refine (correctionPx = 0.3 <= 3 * 0.25 = 0.75): passes through unchanged.
 			const Params vecModel = R3Scenes::Translation(1.5, -0.5);
