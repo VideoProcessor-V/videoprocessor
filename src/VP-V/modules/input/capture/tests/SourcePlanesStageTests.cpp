@@ -19,6 +19,7 @@
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
+#include <VP-V/tests/SettingsTestSupport.h>
 
 #include <memory>
 #include <string>
@@ -295,6 +296,58 @@ namespace SourcePlanesStageTestsNs
 			SourceRingFeeds::Unregister(&host);
 			ring->SetWanted(false);
 			ring->ReleaseGraveyard();
+			SourcePlanes::Forget(&host);
+		}
+
+		// W5-SEAL-FIX (H-01): HubBootstrap registers SourcePlanesModule BEFORE SkeletonModule so Entrance offers the
+		// render frame before SkeletonModule::RunDeferredLive queries P13, preventing premature Entry::Declined latching.
+		TEST_METHOD(HubBootstrapOrdersSourcePlanesBeforeSkeletonEntranceWithoutDeclinedLatch)
+		{
+			// 1. Pin real HubBootstrap.cpp registration order: SourcePlanesModule strictly precedes SkeletonModule.
+			const std::string boot = SettingsTestSupport::ReadFile(
+				SettingsTestSupport::RepoRoot() + "src\\VP-V\\core\\hub\\HubBootstrap.cpp");
+			Assert::IsFalse(boot.empty(), L"HubBootstrap.cpp readable");
+			const size_t posPlanes = boot.find("Vpv::Capture::RegisterSourcePlanesModule();");
+			const size_t posSkel = boot.find("Vpv::Skeleton::RegisterSkeletonModule();");
+			Assert::IsTrue(posPlanes != std::string::npos && posSkel != std::string::npos && posPlanes < posSkel,
+				L"H-01: HubBootstrap must register SourcePlanesModule before SkeletonModule");
+
+			// 2. Runtime proof: offering frame N at Entrance BEFORE Acquire(kP13SourceRing, N) serves Case (i) with
+			//    canonical 12-bit sourceBits; negative control proves inverted order permanently latches Entry::Declined!
+			int host = 0;
+			pl_tex_t yTex{};
+			yTex.params.w = 1920;
+			yTex.params.h = 1080;
+			pl_frame f{};
+			f.num_planes = 1;
+			f.planes[0].texture = &yTex;
+			f.planes[0].components = 1;
+			f.repr.bits.color_depth = 12;
+			f.repr.bits.sample_depth = 16;
+			f.repr.bits.bit_shift = 4;
+
+			SkeletonMemo m;
+			m.SetHost(&host);
+			m.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
+				== SkeletonMemo::Registration::Registered);
+
+			// Positive control (correct Entrance order: OfferFrame -> Acquire): succeeds with canonical 12-bit sourceBits!
+			SourcePlanes::BeginFrame(&host);
+			Assert::IsTrue(SourcePlanes::OfferFrame(&host, 50u, 1, f));
+			const AcquireResult okRes = m.Acquire(kP13SourceRing, 50u, AcquireForm::Gpu);
+			Assert::IsTrue(okRes.Ok(), L"H-01: offering before Entrance Acquire succeeds on Case (i)");
+			Assert::AreEqual(12, SourcePlanes::SourceBitsOf(okRes), L"Case (i) carries canonical 12-bit sourceBits");
+
+			// Negative control (old inverted order: Acquire before OfferFrame): latches Entry::Declined even after OfferFrame!
+			SourcePlanes::BeginFrame(&host);
+			const AcquireResult earlyMiss = m.Acquire(kP13SourceRing, 51u, AcquireForm::Gpu);
+			Assert::IsTrue(earlyMiss.cause == AcquireCause::OwnerDeclined, L"negative control: pre-offer Acquire declines");
+			Assert::IsTrue(SourcePlanes::OfferFrame(&host, 51u, 1, f));
+			const AcquireResult latchedMiss = m.Acquire(kP13SourceRing, 51u, AcquireForm::Gpu);
+			Assert::IsTrue(latchedMiss.cause == AcquireCause::OwnerDeclined,
+				L"negative control: premature pre-offer Acquire latches Entry::Declined for remainder of frame");
+
 			SourcePlanes::Forget(&host);
 		}
 	};

@@ -10,6 +10,7 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/core/ProductGraph.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
@@ -1070,6 +1071,217 @@ namespace VideoProcessorTest
 			}
 
 			Vpv::Capture::SourcePlanes::Forget(&host);
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+		}
+
+		// W5-SEAL-FIX (H-01): SkeletonGpuDispatcher propagates canonical G8 sourceBits (8/12) from P13 GPU tap into
+		// RegionStatsKernel::Step -> CodingEvidence::GpuRegistry without SourcePlanes::OfferFrame or SetSourceBits(),
+		// and visibly counts/engages region_stats_source_bits fallback when canonical sourceBits is absent.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DispatcherPropagatesSourceBitsToFusedP16AndFlagsUnknownVisibly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DispatcherPropagatesSourceBitsToFusedP16AndFlagsUnknownVisibly)
+		{
+			Rig r;
+			r.Init();
+
+			int host = 0;
+			r.kernel->BindHost(&host);
+			Vpv::Capture::SourcePlanes::Forget(&host);
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+
+			uint64_t activeEpoch = 5u;
+			r.disp->SetEpochSource([&]() { return activeEpoch; });
+
+			// Create an R16 unorm P13 source texture matching kW x kH.
+			std::vector<uint16_t> p13Pixels(size_t(kW) * kH, uint16_t(400u << 6));
+			pl_tex_params p13Params{};
+			p13Params.w = kW;
+			p13Params.h = kH;
+			p13Params.format = PlTexBackend::FindFormat(r.fixture.Gpu(), TexFormat::R16);
+			p13Params.sampleable = true;
+			p13Params.initial_data = p13Pixels.data();
+			pl_tex p13Tex = pl_tex_create(r.fixture.Gpu(), &p13Params);
+			Assert::IsNotNull(p13Tex, L"P13 R16 test texture");
+
+			// Ahead-style P13 lookup with NO SourcePlanes::OfferFrame and default m_sourceBits == 10.
+			r.disp->SetP13Lookup([p13Tex](uint64_t seq, SkeletonGpuDispatcher::P13TapSource* out) -> bool {
+				if (!out || (seq != 1u && seq != 2u))
+					return false;
+				out->tex = p13Tex;
+				out->dvRaw = false;
+				if (seq == 1u)
+				{
+					out->sourceBits = 8u;
+					out->msbShift = 8u;
+				}
+				else
+				{
+					out->sourceBits = 12u;
+					out->msbShift = 4u;
+				}
+				return true;
+			});
+
+			const Node* node11 = r.graph.Find(kP11RegionBlockStats);
+			Assert::IsNotNull(node11);
+			VpSkeleton::Header hdr{};
+			const uint32_t missingAll = 0xFFFFFFFFu;
+
+			// 1. 8-bit P13 tap propagates sourceBits == 8 and epoch == 5 with zero fallback.
+			Assert::IsTrue(r.disp->DispatchLive(*node11, 1u, 0, hdr, missingAll), L"DispatchLive 8-bit P13 tap");
+			VpUnit::CodingEvidence::GpuBlockOutput out8;
+			Assert::IsTrue(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 1u, 5u, &out8),
+				L"8-bit fused P16 published under epoch 5");
+			Assert::AreEqual(8, out8.sourceBits, L"H-01: canonical 8-bit sourceBits propagated through dispatcher");
+			Assert::AreEqual(uint64_t(5), out8.epoch);
+			Assert::AreEqual(uint64_t(0), r.kernel->SourceBitsFallbacks());
+			Assert::IsFalse(r.kernel->SourceBitsDefaulted());
+
+			// 2. 12-bit P13 tap propagates sourceBits == 12 and epoch == 5 with zero fallback.
+			Assert::IsTrue(r.disp->DispatchLive(*node11, 2u, 0, hdr, missingAll), L"DispatchLive 12-bit P13 tap");
+			VpUnit::CodingEvidence::GpuBlockOutput out12;
+			Assert::IsTrue(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 2u, 5u, &out12),
+				L"12-bit fused P16 published under epoch 5");
+			Assert::AreEqual(12, out12.sourceBits, L"H-01: canonical 12-bit sourceBits propagated through dispatcher");
+			Assert::AreEqual(uint64_t(0), r.kernel->SourceBitsFallbacks());
+			Assert::IsFalse(r.kernel->SourceBitsDefaulted());
+
+			// 3. Negative control: CPU tap with unspecified sourceBits (0) & no SourcePlanes offer must visibly
+			//    engage region_stats_source_bits fallback and increment SourceBitsFallbacks() (Rule 4: never silent).
+			r.disp->SetP13Lookup({});
+			r.disp->SetLiveSourceForTesting([&](uint64_t seq, SourceFrameView* v) -> bool {
+				if (seq != 3u || !v)
+					return false;
+				*v = SourceFrameView();
+				v->seq = seq;
+				v->luma = r.frame.codes.data();
+				v->width = uint32_t(kW);
+				v->height = uint32_t(kH);
+				v->strideSamples = uint32_t(kW);
+				v->msbShift = 6;
+				v->sourceBits = 0;   // deliberately unknown
+				return true;
+			});
+			Assert::IsTrue(r.disp->DispatchLive(*node11, 3u, 0, hdr, missingAll), L"DispatchLive unknown-sourceBits negative control");
+			Assert::AreEqual(uint64_t(1), r.kernel->SourceBitsFallbacks(), L"Rule 4: missing canonical sourceBits counted");
+			Assert::IsTrue(r.kernel->SourceBitsDefaulted(), L"Rule 4: SourceBitsDefaulted latched true");
+			bool sbFallbackEngaged = false;
+			for (const FallbackCatalog::Decision& d : r.kernel->Fallbacks())
+				if (d.id == "region_stats_source_bits")
+					sbFallbackEngaged = d.engaged;
+			Assert::IsTrue(sbFallbackEngaged, L"Rule 4: region_stats_source_bits fallback visibly engaged");
+
+			out8 = VpUnit::CodingEvidence::GpuBlockOutput();
+			out12 = VpUnit::CodingEvidence::GpuBlockOutput();
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+			pl_tex_destroy(r.fixture.Gpu(), &p13Tex);
+		}
+
+		// W5-SEAL-FIX (H-02): seq % 9 jump evicts stale GpuRegistry seq; unpinned wrap reuses TexPair (0 churn) while
+		// externally pinned keepAlive moves TexPair to graveyard and allocates fresh textures without overwriting in-place;
+		// cross-epoch Find rejects stale entries and SkeletonModule::OnQueue(Discontinuity) clears the host registry.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P16RingSlotJumpEvictsOldSeqProtectsPinnedKeepAliveAndInvalidatesOnEpochAndQueue)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P16RingSlotJumpEvictsOldSeqProtectsPinnedKeepAliveAndInvalidatesOnEpochAndQueue)
+		{
+			Rig r;
+			r.Init();
+
+			int host = 0;
+			r.kernel->BindHost(&host);
+			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
+
+			std::vector<uint16_t> lumaA(size_t(kW) * kH, uint16_t(250u << 6));
+			std::vector<uint16_t> lumaB(size_t(kW) * kH, uint16_t(700u << 6));
+			auto makeTex = [&](const std::vector<uint16_t>& data) -> pl_tex {
+				pl_tex_params tp{};
+				tp.w = kW;
+				tp.h = kH;
+				tp.format = PlTexBackend::FindFormat(r.fixture.Gpu(), TexFormat::R16);
+				tp.sampleable = true;
+				tp.initial_data = data.data();
+				pl_tex tex = pl_tex_create(r.fixture.Gpu(), &tp);
+				Assert::IsNotNull(tex);
+				return tex;
+			};
+			pl_tex texA = makeTex(lumaA);
+			pl_tex texB = makeTex(lumaB);
+
+			auto runStep = [&](uint64_t seq, uint64_t epoch, pl_tex srcTex) {
+				VpLaneProducts::KernelContext kc;
+				kc.gpu = r.fixture.Gpu();
+				kc.dispatch = r.disp->Dispatcher();
+				kc.id = kP11RegionBlockStats;
+				kc.seq = seq;
+				kc.epoch = epoch;
+				kc.sourceBits = 10;
+				kc.dims = r.dims;
+				kc.live = true;
+				kc.extended = srcTex;
+				kc.picture = RegionEvidence::Rect{ 0, 0, kW, kH };
+				const VpLaneProducts::GpuProductTextures* t11 = r.disp->TexturesOf(kP11RegionBlockStats);
+				for (size_t t = 0; t < 6; ++t)
+					kc.out[t] = t11->Live(0, t);
+				kc.outCount = 6;
+				kc.inCount = 0;
+				Assert::IsTrue(r.kernel->Step(kc, 0), L"fused P11+P16 Step");
+			};
+
+			// (a) seq % 9 jump (1 -> 10 with < 9 publishes) must evict seq 1 from GpuRegistry.
+			runStep(1u, 7u, texA);
+			VpUnit::CodingEvidence::GpuBlockOutput out1;
+			Assert::IsTrue(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 1u, 7u, &out1));
+			out1 = VpUnit::CodingEvidence::GpuBlockOutput();   // release external pin before jump
+
+			runStep(10u, 7u, texA);
+			VpUnit::CodingEvidence::GpuBlockOutput stale1, out10;
+			Assert::IsFalse(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 1u, 7u, &stale1),
+				L"H-02: seq 10 landing on slots[1] must evict seq 1 from GpuRegistry");
+			Assert::IsTrue(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 10u, 7u, &out10));
+			void* const block10 = out10.blockTex;
+			void* const period10 = out10.periodTex;
+
+			// (b) Unpinned negative control: releasing out10 allows seq 19 (19 % 9 == 1) to reuse the same TexPair (0 churn).
+			out10 = VpUnit::CodingEvidence::GpuBlockOutput();
+			runStep(19u, 7u, texA);
+			VpUnit::CodingEvidence::GpuBlockOutput out19;
+			Assert::IsTrue(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 19u, 7u, &out19));
+			Assert::IsTrue(out19.blockTex == block10 && out19.periodTex == period10,
+				L"unpinned slot reuses TexPair with zero allocation churn");
+			const std::vector<float> snap19 = Download<float>(r.fixture.Gpu(), static_cast<pl_tex>(out19.blockTex), 4);
+
+			// (c) Pinned keepAlive guard: holding out19.keepAlive across seq 28 (28 % 9 == 1) MUST allocate fresh TexPair
+			//     and preserve out19's GPU texture contents intact (no in-place overwrite!).
+			runStep(28u, 7u, texB);
+			VpUnit::CodingEvidence::GpuBlockOutput out28;
+			Assert::IsTrue(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 28u, 7u, &out28));
+			Assert::IsTrue(out28.blockTex != out19.blockTex && out28.periodTex != out19.periodTex,
+				L"H-02: externally pinned keepAlive forces fresh TexPair allocation instead of in-place overwrite");
+			const std::vector<float> snap19After = Download<float>(r.fixture.Gpu(), static_cast<pl_tex>(out19.blockTex), 4);
+			Assert::IsTrue(snap19 == snap19After, L"H-02: pinned out19 GPU texture bytes remain bit-identical");
+
+			// (d) Cross-epoch rejection + SkeletonModule::OnQueue(Discontinuity) invalidation.
+			VpUnit::CodingEvidence::GpuBlockOutput probe;
+			Assert::IsTrue(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 28u, 7u, &probe));
+			Assert::IsFalse(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 28u, 8u, &probe),
+				L"H-02: GpuRegistry::Find rejects stale entry when epoch advances");
+
+			Vpv::Skeleton::SkeletonModule sk;
+			RendererExtension::QueueFacts qf{};
+			qf.host = &host;
+			qf.kind = RendererExtension::QueueEvent::Discontinuity;
+			sk.OnQueue(qf);
+			Assert::IsFalse(VpUnit::CodingEvidence::GpuRegistry::Instance().Find(&host, 28u, 7u, &probe),
+				L"H-02: SkeletonModule::OnQueue(Discontinuity) clears GpuRegistry for the host");
+
+			probe = VpUnit::CodingEvidence::GpuBlockOutput();
+			out19 = VpUnit::CodingEvidence::GpuBlockOutput();
+			out28 = VpUnit::CodingEvidence::GpuBlockOutput();
+			r.kernel->Release(r.fixture.Gpu());
+			pl_tex_destroy(r.fixture.Gpu(), &texB);
+			pl_tex_destroy(r.fixture.Gpu(), &texA);
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
 		}
 	};

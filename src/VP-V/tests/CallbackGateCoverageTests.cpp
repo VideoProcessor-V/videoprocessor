@@ -93,5 +93,19 @@ namespace VideoProcessorTest
 			Assert::AreEqual(size_t(4), resets, L"exact m_impl.reset sites: ~LibplaceboVideoRenderer, Build, Retire, FinalizeRetirementForShutdown");
 			Assert::IsTrue(lvr.find("m_impl.swap(") == std::string::npos, L"no untracked m_impl.swap site");
 		}
+
+		// W5-SEAL-FIX (L-01): Vpv::Renderer::~Renderer() drains m_ingressGate BEFORE resetting m_abiBridge.
+		TEST_METHOD(RendererDestructorDrainsIngressGateBeforeAbiBridgeReset)
+		{
+			const std::string vpvRenderer = SettingsTestSupport::ReadFile(
+				SettingsTestSupport::RepoRoot() + "src\\VP-V\\modules\\control\\renderer\\VpvRenderer.cpp");
+			Assert::IsFalse(vpvRenderer.empty(), L"VpvRenderer.cpp readable");
+			const size_t dtor = vpvRenderer.find("Renderer::~Renderer() noexcept");
+			Assert::IsTrue(dtor != std::string::npos);
+			const size_t close = vpvRenderer.find(".CloseAndDrain();", dtor);
+			const size_t bridge = vpvRenderer.find("m_abiBridge.reset();", dtor);
+			Assert::IsTrue(close != std::string::npos && bridge != std::string::npos && close < bridge,
+				L"L-01: ~Renderer() must call IngressGate.CloseAndDrain() before m_abiBridge.reset()");
+		}
 	};
 }

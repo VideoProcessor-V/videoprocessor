@@ -7,9 +7,19 @@
 // the host-bytes route; padded strides, odd and mid-group widths.
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/core/QueueWindow.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/SourceRingFeed.h>
+#include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
+#include <VP-V/modules/input/capture/CapturePayload.h>
+#include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/modules/input/capture/SourceUnpackGpu.h>
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <AnalysisLumaSource.h>
+#include <thread>
 
 namespace VideoProcessorTest
 {
@@ -605,6 +615,105 @@ namespace VideoProcessorTest
 
 			pl_tex_destroy(h.gpu, &callerDst);
 			pl_dispatch_destroy(&dispatch);
+		}
+
+		// W5-SEAL-FIX (M-01): full-range DV tunnel unpacked by Case (ii) Capture::FillSourcePlane produces studio-limited
+		// R16 samples (DV_FULL_BODY -> FullLumaToLimited12 << 4), so SourcePlaneSet reports PL_COLOR_LEVELS_LIMITED and
+		// fullRange == false (allowing SetP13Lookup GPU tap without CPU fallback).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvTunnelFullRangeFillSourcePlaneReportsLimitedLevelsAndFalseFullRange)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvTunnelFullRangeFillSourcePlaneReportsLimitedLevelsAndFalseFullRange)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP D3D11 + libplacebo test device");
+
+			const int w = 64, hgt = 32;
+			const size_t rowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::DvTunnel, w);
+			std::vector<uint8_t> raw(rowBytes * static_cast<size_t>(hgt), 0u);
+			for (int y = 0; y < hgt; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const uint32_t code = static_cast<uint32_t>(y * w + x) % 4096u;
+					const uint32_t word = ((code >> 4) << 10) | (code & 0xFu);   // R210 alignment 2
+					uint8_t* p = raw.data() + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4u;
+					p[0] = static_cast<uint8_t>((word >> 24) & 0xFFu);
+					p[1] = static_cast<uint8_t>((word >> 16) & 0xFFu);
+					p[2] = static_cast<uint8_t>((word >> 8) & 0xFFu);
+					p[3] = static_cast<uint8_t>(word & 0xFFu);
+				}
+
+			EarlyUpload early;
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 2), L"EarlyUpload::Open");
+			EarlyUpload::SlotHandle uploaded = early.Upload(raw.data(), rowBytes, hgt);
+			Assert::IsTrue(uploaded != nullptr, L"EarlyUpload::Upload");
+
+			int host = 0;
+			Vpv::Skeleton::OwnerGpuDevice ownerGpu(fixture.Gpu());
+			VpSkeleton::SkeletonMemo memo;
+			memo.SetHost(&host);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuDevice(&ownerGpu);
+			memo.SetGpuBudget(true, 16ull * 1024ull * 1024ull);
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			ring->SetWanted(true);
+			VpSkeleton::QueueWindowTerms terms;
+			terms.renderAhead = 1;
+			terms.history = 1;
+			terms.laneLead = 3;
+			terms.aheadNeed = 3;
+			terms.aheadNeedBy = "m01 test";
+			terms.wired = VpSkeleton::QueueWindowTerms::kRenderAhead | VpSkeleton::QueueWindowTerms::kHistory
+				| VpSkeleton::QueueWindowTerms::kLaneLead | VpSkeleton::QueueWindowTerms::kAheadNeed;
+			const VpSkeleton::QueueWindow win = VpSkeleton::DeriveWindow(terms, 10u, memo.Epoch());
+			ring->Board().Publish(win);
+			memo.SetWindow(win);
+			VpSkeleton::SourceRingFeeds::Register(&host, ring);
+
+			std::shared_ptr<EarlyUploadHandoff> handoff = std::make_shared<EarlyUploadHandoff>();
+			Assert::IsTrue(handoff->BeginUpload());
+			handoff->Finish(std::static_pointer_cast<void>(uploaded));
+			uploaded.reset();
+
+			std::shared_ptr<Vpv::Capture::PayloadExtension> payload = std::make_shared<Vpv::Capture::PayloadExtension>();
+			payload->earlyHandoff = handoff;
+			payload->rawEncoding = VideoFrameEncoding::R210;
+			payload->rawRowBytes = rowBytes;
+			payload->earlyHeight = hgt;
+			payload->dvTunnel = true;
+			payload->dvHighAligned = false;   // alignment 2
+			payload->fullRangeYuv = true;     // full-range DV tunnel input -> DV_FULL_BODY outputs studio-limited R16
+			VpSkeleton::AheadFrame af;
+			af.seq = 12u;
+			af.width = w;
+			af.height = hgt;
+			af.extension = std::static_pointer_cast<void>(payload);
+			ring->Update(&af, 1);
+			payload.reset();
+
+			const VpSkeleton::AcquireResult res = memo.Acquire(VpSkeleton::kP13SourceRing, 12u, VpSkeleton::AcquireForm::Gpu);
+			Assert::IsTrue(res.Ok(), (L"FillSourcePlane failed: " + std::wstring(memo.LastCause(VpSkeleton::kP13SourceRing).begin(),
+				memo.LastCause(VpSkeleton::kP13SourceRing).end())).c_str());
+			const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(res);
+			Assert::IsNotNull(facts);
+			Assert::AreEqual(12, facts->sourceBits, L"DV tunnel unpack keeps canonical 12-bit sourceBits");
+			Assert::IsTrue(facts->repr.levels == PL_COLOR_LEVELS_LIMITED,
+				L"M-01: DV_FULL_BODY outputs studio-limited R16 codes so repr.levels must be PL_COLOR_LEVELS_LIMITED");
+			Assert::IsFalse(facts->fullRange,
+				L"M-01: DV_FULL_BODY outputs limited-range codes so fullRange must be false (accepted by SetP13Lookup)");
+
+			VpSkeleton::SourceRingFeeds::Unregister(&host);
+			ring->SetWanted(false);
+			ring->ReleaseGraveyard();
+			memo.ReleaseGpuSpots();
+			ownerGpu.Release();
+			early.Close();
+			Vpv::Capture::SourcePlanes::Forget(&host);
 		}
 	};
 }
