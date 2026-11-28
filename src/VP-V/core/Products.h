@@ -739,7 +739,7 @@ inline Registry FirstProducts()
     // P4: source stats (cut/fade/flash, rect, histogram, grain); history = the stats window.
     // Field list (doc 51 section 3), system RAM, 8-16 KB: 1024-bin histogram (4 KB), APL/p1/p50/p99, peak (picture
     // only), LED 32x18 cells, HDR veto grid, cut/fade/flash event, Bill's active-picture rect, 8x8 grain summary.
-    ProductDecl p4 = Make(kP4SourceStats, "p4_source_stats", "source stats", Backend::Cpu, 1, Tier::T0, content,
+    ProductDecl p4 = Make(kP4SourceStats, "p4_source_stats", "source stats", Backend::Cpu, 1, Tier::T0, fullOnly,
                           Bit(kSettingsAnalysis));
     AddInput(p4, kP1HalfLuma, 0);
     // today's producer layout (VpLaneProducts::kStatsBytes; v2 adds the 32x18 cell means, 6472 bytes used); 16384 when SA3 adds the HDR grid
