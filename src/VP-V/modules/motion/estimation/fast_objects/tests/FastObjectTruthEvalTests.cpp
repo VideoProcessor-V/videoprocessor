@@ -16,13 +16,16 @@
 //    "shared+standin" (shared, the stand-in fills only the pairs the shared camera called unusable).
 //      VP_FASTOBJ_CLIP  the .y4m (required)        VP_FASTOBJ_OUT  the tracker CSV (required)
 //      VP_FASTOBJ_FRAMES  max frames (default all) VP_FASTOBJ_CAMERA  as above
-//    Luma only (chroma residual off): the y4m path has no shared P1 chroma product here; noted in the report.
+//    Chroma (VP_FASTOBJ_CHROMA, default 1, the production default): the y4m's 4:2:0 chroma as P1-like half-size planes.
 // 2. FastObjectsWholePathCost (H3): the composed GPU path cost per frame on the hardware adapter (FastObjectGpuUploader ->
 //    FastObjectGpu::RunSync -> PushFrameFromGpu -> ResolveAt) on synthetic 1080p60 and 2160p60 scenes. Cold window (first
 //    frames after an idle start) and steady window (after a sustained warm-up) are reported separately as median and p95,
 //    with the GPU timestamp time, the RunSync wall (dispatch + readback wait), the CPU extraction + Stage B time and the total.
-//    The upload is timed apart (in production P1 is already on the GPU). Clocks are logged OUTSIDE the test (nvidia-smi).
+//    The upload is timed apart (in production P1 is already on the GPU). Review MEDIUM-3: the clocks are sampled INSIDE the test
+//    and carried by every timed iteration; steady starts only once the clocks settle; each scene runs isolated and beside a
+//    render-like GPU load (the live player's load clocks); order 1080p, 2160p, 1080p again; per-iteration work in <out>.iter.csv.
 //      VP_FASTOBJ_BENCH_OUT  the cost CSV (required)  VP_FASTOBJ_BENCH_WARMUP / VP_FASTOBJ_BENCH_STEADY  iterations (200 / 300)
+//      VP_FASTOBJ_BENCH_SETTLE_CAP_S  the longest warm-up waiting for settled clocks (30 s)
 #include "pch.h"
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
@@ -39,12 +42,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -104,6 +109,26 @@ namespace
 			if (width <= 0 || height <= 0 || !chromaOk) { why = "needs 8-bit 4:2:0 (C420) with W and H"; return false; }
 			firstFrame = file.tellg();
 			frameBytes = static_cast<size_t>(width) * height * 3 / 2;
+			return true;
+		}
+		// The 4:2:0 chroma planes of frame `index` as P1-like half-size planes (W/2 x H/2, the half-luma grid), (c - 128) / 255.
+		bool Chroma(int index, std::vector<float>& cb, std::vector<float>& cr)
+		{
+			const size_t cw = static_cast<size_t>(width / 2), ch = static_cast<size_t>(height / 2);
+			std::vector<uint8_t> raw(cw * ch * 2);
+			const std::streamoff at = firstFrame + static_cast<std::streamoff>(index) * (static_cast<std::streamoff>(frameBytes) + 6);
+			file.clear();
+			file.seekg(at + 6 + static_cast<std::streamoff>(width) * height);
+			file.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+			if (!file)
+				return false;
+			cb.resize(cw * ch);
+			cr.resize(cw * ch);
+			for (size_t i = 0; i < cw * ch; ++i)
+			{
+				cb[i] = (raw[i] - 128.0f) / 255.0f;
+				cr[i] = (raw[cw * ch + i] - 128.0f) / 255.0f;
+			}
 			return true;
 		}
 		bool Luma(int index, std::vector<uint8_t>& out)
@@ -221,6 +246,155 @@ namespace
 		return rec;
 	}
 
+	// Review MEDIUM-3: the GPU clock state DURING the measured window, sampled inside the test (nvidia-smi on a thread, one query
+	// about every 150 ms), so each timed iteration carries its clock and P-state.
+	struct FoClockSample
+	{
+		double tSec = 0.0;
+		int clockMhz = -1, maxClockMhz = -1, pstate = -1, util = -1;
+	};
+
+	class FoClockSampler
+	{
+	public:
+		void Start()
+		{
+			stop_ = false;
+			t0_ = std::chrono::steady_clock::now();
+			thread_ = std::thread([this]() {
+				while (!stop_)
+				{
+					FoClockSample s;
+					FILE* p = _popen("nvidia-smi --query-gpu=clocks.gr,clocks.max.gr,pstate,utilization.gpu --format=csv,noheader,nounits", "r");
+					if (p)
+					{
+						char line[256] = {};
+						if (std::fgets(line, sizeof(line), p))
+						{
+							int c = -1, m = -1, ps = -1, u = -1;
+							if (sscanf_s(line, " %d , %d , P%d , %d", &c, &m, &ps, &u) == 4)
+							{
+								s.clockMhz = c;
+								s.maxClockMhz = m;
+								s.pstate = ps;
+								s.util = u;
+							}
+						}
+						_pclose(p);
+					}
+					s.tSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
+					{
+						std::lock_guard<std::mutex> lock(mutex_);
+						all_.push_back(s);
+					}
+					for (int i = 0; i < 15 && !stop_; ++i)
+						std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
+			});
+		}
+		void Stop()
+		{
+			stop_ = true;
+			if (thread_.joinable())
+				thread_.join();
+		}
+		FoClockSample Latest()
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			return all_.empty() ? FoClockSample() : all_.back();
+		}
+		// The last n samples agree: same P-state, graphics clock within tol of each other.
+		bool Settled(size_t n, double tol)
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (all_.size() < n)
+				return false;
+			int lo = 1 << 30, hi = -1, ps = all_.back().pstate;
+			for (size_t i = all_.size() - n; i < all_.size(); ++i)
+			{
+				if (all_[i].clockMhz < 0 || all_[i].pstate != ps)
+					return false;
+				lo = std::min(lo, all_[i].clockMhz);
+				hi = std::max(hi, all_[i].clockMhz);
+			}
+			return hi > 0 && (hi - lo) <= tol * hi;
+		}
+		size_t Count()
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			return all_.size();
+		}
+		std::vector<FoClockSample> All()
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			return all_;
+		}
+		double Now() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count(); }
+		~FoClockSampler() { Stop(); }
+
+	private:
+		std::thread thread_;
+		std::atomic<bool> stop_{ false };
+		std::mutex mutex_;
+		std::vector<FoClockSample> all_;
+		std::chrono::steady_clock::time_point t0_;
+	};
+
+	// A render-like GPU load on its own device (the live player's renderer keeps the GPU at load clocks; the add-on alone
+	// does not): back-to-back copies of a large texture, one event query per batch so the queue stays bounded.
+	class FoGpuLoad
+	{
+	public:
+		bool Start(int w, int h)
+		{
+			device_ = FoNvidiaDevice(&ctx_);
+			if (!device_)
+				return false;
+			D3D11_TEXTURE2D_DESC d{};
+			d.Width = static_cast<UINT>(w);
+			d.Height = static_cast<UINT>(h);
+			d.MipLevels = 1;
+			d.ArraySize = 1;
+			d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+			d.SampleDesc.Count = 1;
+			d.Usage = D3D11_USAGE_DEFAULT;
+			if (FAILED(device_->CreateTexture2D(&d, nullptr, a_.GetAddressOf())) || FAILED(device_->CreateTexture2D(&d, nullptr, b_.GetAddressOf())))
+				return false;
+			D3D11_QUERY_DESC q{ D3D11_QUERY_EVENT, 0 };
+			if (FAILED(device_->CreateQuery(&q, query_.GetAddressOf())))
+				return false;
+			stop_ = false;
+			thread_ = std::thread([this]() {
+				while (!stop_)
+				{
+					for (int i = 0; i < 8; ++i)
+						ctx_->CopyResource((i & 1) ? a_.Get() : b_.Get(), (i & 1) ? b_.Get() : a_.Get());
+					ctx_->End(query_.Get());
+					ctx_->Flush();
+					BOOL done = FALSE;
+					while (!stop_ && ctx_->GetData(query_.Get(), &done, sizeof(done), 0) != S_OK)
+						std::this_thread::yield();
+				}
+			});
+			return true;
+		}
+		void Stop()
+		{
+			stop_ = true;
+			if (thread_.joinable())
+				thread_.join();
+		}
+		~FoGpuLoad() { Stop(); }
+
+	private:
+		Microsoft::WRL::ComPtr<ID3D11Device> device_;
+		Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;
+		Microsoft::WRL::ComPtr<ID3D11Texture2D> a_, b_;
+		Microsoft::WRL::ComPtr<ID3D11Query> query_;
+		std::thread thread_;
+		std::atomic<bool> stop_{ false };
+	};
+
 	const char* FoState(FastObjects::ValidityState s)
 	{
 		switch (s)
@@ -243,6 +417,72 @@ namespace
 		case FastObjects::TrajectoryType::Clutter: return "Clutter";
 		default: return "Unknown";
 		}
+	}
+
+	// Per-stage diagnostics (VP_FASTOBJ_TRUTH): the truth CSV of the clip (frame,visible,x,y,radius,...; pixel-centre convention).
+	struct FoTruthRow
+	{
+		bool visible = false;
+		double x = 0.0, y = 0.0, r = 0.0;
+	};
+
+	std::vector<FoTruthRow> FoLoadTruth(const std::string& path)
+	{
+		std::vector<FoTruthRow> rows;
+		std::ifstream f(path);
+		std::string line;
+		std::getline(f, line);
+		while (std::getline(f, line))
+		{
+			std::vector<std::string> c;
+			std::stringstream ss(line);
+			std::string cell;
+			while (std::getline(ss, cell, ','))
+				c.push_back(cell);
+			if (c.size() < 5)
+				continue;
+			const int frame = std::atoi(c[0].c_str());
+			if (frame < 0)
+				continue;
+			if (static_cast<size_t>(frame) >= rows.size())
+				rows.resize(static_cast<size_t>(frame) + 1);
+			FoTruthRow& r = rows[static_cast<size_t>(frame)];
+			r.visible = std::atoi(c[1].c_str()) == 1 && !c[2].empty() && !c[3].empty();
+			if (r.visible)
+			{
+				// Pixel-centre convention -> the tracker's top-left edge convention (+0.5 px).
+				r.x = std::atof(c[2].c_str()) + 0.5;
+				r.y = std::atof(c[3].c_str()) + 0.5;
+				r.r = std::atof(c[4].c_str());
+			}
+		}
+		return rows;
+	}
+
+	// Displacement of point (x, y) (top-left source px) under homography p (picture-centred source px).
+	void FoCamDisp(const CameraModel::Params& p, const CameraModel::Rect& pic, double x, double y, double* dx, double* dy)
+	{
+		double ox = 0.0, oy = 0.0;
+		CameraModel::Apply(p, x - pic.CentreX(), y - pic.CentreY(), &ox, &oy);
+		*dx = ox + pic.CentreX() - x;
+		*dy = oy + pic.CentreY() - y;
+	}
+
+	// The forward engine vector (source px) of the 4x4 half-size cell containing source point (x, y); false outside the grid.
+	bool FoFlowAt(const MotionAhead::Flow& f, int srcW, double x, double y, bool forward, double* vx, double* vy)
+	{
+		const double toHalf = static_cast<double>(f.halfW) / static_cast<double>(srcW);
+		const int gx = static_cast<int>(std::floor(x * toHalf / NvOpticalFlow::Engine::Grid));
+		const int gy = static_cast<int>(std::floor(y * toHalf / NvOpticalFlow::Engine::Grid));
+		if (gx < 0 || gy < 0 || gx >= f.gridW || gy >= f.gridH)
+			return false;
+		const std::vector<int16_t>& v = forward ? f.forward : f.backward;
+		const size_t i = (static_cast<size_t>(gy) * f.gridW + gx) * 2;
+		if (i + 1 >= v.size())
+			return false;
+		*vx = v[i] / 32.0 / toHalf;
+		*vy = v[i + 1] / 32.0 / toHalf;
+		return true;
 	}
 
 	double FoPercentile(std::vector<double> v, double p)
@@ -294,7 +534,10 @@ namespace VideoProcessorTest
 			FastObjects::Config cfg;
 			cfg.enabled = true;
 			cfg.lumaBitDepth = 8;
-			cfg.enableChromaResidual = false;
+			// VP_FASTOBJ_CHROMA (default 1): the production default (Config::enableChromaResidual = true) with the y4m's own 4:2:0
+			// chroma as the P1-like half-size Cb/Cr planes; 0 = luma only (the eval1 / diag1 runs).
+			const bool useChroma = FoEnvInt("VP_FASTOBJ_CHROMA", 1) != 0;
+			cfg.enableChromaResidual = useChroma;
 			cfg.enableMaskedRefine = false;
 			cfg.evaluationCameraStandIn = useStandIn;
 			cfg.evaluationNoiseStandIn = true;   // no P10g producer in this harness: the MAD floor is the (evaluation-only) noise source
@@ -305,11 +548,34 @@ namespace VideoProcessorTest
 			Assert::IsTrue(static_cast<bool>(csv), L"cannot write the csv");
 			csv << "frame,processed,track_id,state,type,cx,cy,vx,vy,radius,confidence,flags,cam_usable\n";
 			std::ofstream meta(outPath + ".meta.csv", std::ios::trunc);
-			meta << "frame,cam_prev_usable,cam_next_usable,cam_reason_prev,cam_conf_prev,cam_sigma_px,labels,standin_used,abstain,stageA_ms,resolve_ms,blobs,active_cells\n";
+			// Review L-c: the camera columns are the PUSHED frame's (frame); the tracker diagnostics are the RESOLVED frame's.
+			meta << "frame,cam_prev_usable,cam_next_usable,cam_reason_prev,cam_conf_prev,cam_sigma_px,labels,standin_used,abstain,stageA_ms,resolve_ms,blobs,active_cells,resolved_frame\n";
+			// Per-stage diagnostics: every Stage A blob of every pushed frame, and (with VP_FASTOBJ_TRUTH) one row per frame with the
+			// truth ball's NVOF vector, shared and stand-in camera motion at the ball, the residual at the ball and the nearest blob.
+			const std::string truthPath = FoEnv("VP_FASTOBJ_TRUTH");
+			const std::vector<FoTruthRow> truth = truthPath.empty() ? std::vector<FoTruthRow>() : FoLoadTruth(truthPath);
+			std::ofstream blobsCsv(outPath + ".blobs.csv", std::ios::trunc);
+			blobsCsv << "frame,rank,cx,cy,radius,streak_len,peak_snr,int_snr,polarity,near_large,area_half,angle\n";
+			std::ofstream tracksCsv(outPath + ".live.csv", std::ios::trunc);
+			std::ofstream rejCsv(outPath + ".rej.csv", std::ios::trunc);
+			rejCsv << "frame,track,blob,reason,history\n";
+			tracksCsv << "frame,id,confirmed,history,coast,last_frame,cx,cy,radius,int_snr,type,occluded,births_refused\n";
+			std::ofstream stage;
+			if (!truth.empty())
+			{
+				stage.open(outPath + ".stage.csv", std::ios::trunc);
+				stage << "frame,tx,ty,tr,tnx,tny,tn_vis,sh_prev,sh_next,sh_dx,sh_dy,sh_sigma,si_ok,si_dx,si_dy,si_sigma,"
+					"flow_ok,flow_dx,flow_dy,flow_best_err,flow_med_dx,flow_med_dy,label,large_obj,excluded,"
+					"stageA_abstain,disc_samples,disc_valid,disc_max_absz,disc_seeds,disc_max_absres,noise_sigma,"
+					"blob_count,blob_dropped,nb_dist,nb_rank,nb_peak,nb_int,nb_radius,active_cells\n";
+			}
+			FastObjects::ResidualWorkspace diagWs;
+			FastObjects::Config standInCfg = cfg;
+			standInCfg.evaluationCameraStandIn = true;
 
 			const double dt = 1.0 / clip.fps;
 			std::vector<uint8_t> luma[3];
-			std::vector<float> half[3];
+			std::vector<float> half[3], cbH[3], crH[3];
 			std::shared_ptr<const CameraModel::CameraMotion> rec[3];   // rec[k] = pair (k-1 -> k) of the frame in that ring slot
 			std::vector<double> stageMs, resolveMs;
 			int pairsFitted = 0, pairsUsable = 0, framesWritten = 0;
@@ -321,8 +587,11 @@ namespace VideoProcessorTest
 				if (!clip.Luma(k, luma[slot]))
 					break;
 				FoHalf(luma[slot], W, H, half[slot]);
+				if (useChroma && !clip.Chroma(k, cbH[slot], crH[slot]))
+					break;
 				producer.Submit(static_cast<uint64_t>(k + 1), 1, FoSource(luma[slot], W, H));
 				rec[slot].reset();
+				MotionAhead::FlowPtr flowNow;   // pair (k-1 -> k) = (n -> n+1) of the tracker frame n = k - 1
 				if (k >= 1)
 				{
 					MotionAhead::FlowPtr flow;
@@ -332,6 +601,7 @@ namespace VideoProcessorTest
 						flow = producer.Take(static_cast<uint64_t>(k), static_cast<uint64_t>(k + 1));
 						if (!flow) std::this_thread::sleep_for(std::chrono::milliseconds(2));
 					}
+					flowNow = flow;
 					if (flow)
 					{
 						rec[slot] = FoFitPair(*flow, static_cast<uint64_t>(k - 1), static_cast<uint64_t>(k), W, H, dt, fitter, why);
@@ -354,6 +624,11 @@ namespace VideoProcessorTest
 				r.lumaPrev = half[sPrev].data();
 				r.lumaCur = half[sCur].data();
 				r.lumaNext = half[sNext].data();
+				if (useChroma)
+				{
+					r.cbPrev = cbH[sPrev].data(); r.cbCur = cbH[sCur].data(); r.cbNext = cbH[sNext].data();
+					r.crPrev = crH[sPrev].data(); r.crCur = crH[sCur].data(); r.crNext = crH[sNext].data();
+				}
 				r.width = W / 2;
 				r.height = H / 2;
 				r.sourceScale = 2.0f;
@@ -376,9 +651,147 @@ namespace VideoProcessorTest
 				}
 				FastObjects::FastObjectTrackSet ts;
 				const auto a0 = std::chrono::steady_clock::now();
-				tracker.ProcessFrame(cfg, in, nullptr, ts);
+				FastObjects::ResidualOutput stageA;
+				tracker.ProcessFrame(cfg, in, nullptr, ts, &stageA);
 				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count();
 				stageMs.push_back(ms);
+				{
+					FastObjects::TrajectoryTracker::DebugTrack dtr[FastObjects::kMaxTracksHardCap];
+					const uint32_t nt = tracker.Trajectory().DebugTracks(dtr, FastObjects::kMaxTracksHardCap);
+					const FastObjects::TrajectoryTracker::DebugReject* rj = nullptr;
+					const uint32_t nr = tracker.Trajectory().DebugRejects(&rj);
+					for (uint32_t i = 0; i < nr; ++i)
+						rejCsv << n << ',' << rj[i].trackId << ',' << rj[i].blob << ',' << static_cast<int>(rj[i].reason) << ',' << rj[i].history << '\n';
+					for (uint32_t i = 0; i < nt; ++i)
+						tracksCsv << n << ',' << dtr[i].id << ',' << (dtr[i].confirmed ? 1 : 0) << ',' << dtr[i].historyCount << ',' << dtr[i].coastFrames << ','
+							<< dtr[i].lastFrame << ',' << dtr[i].lastCx << ',' << dtr[i].lastCy << ',' << dtr[i].lastRadius << ',' << dtr[i].lastIntSnr << ','
+							<< static_cast<int>(dtr[i].lastType) << ',' << (dtr[i].occludedByP8 ? 1 : 0) << ',' << tracker.Trajectory().LastBirthsRefused() << '\n';
+				}
+				for (uint32_t i = 0; i < stageA.blobCount; ++i)
+				{
+					const FastObjects::BlobCandidate& b = stageA.blobs[i];
+					blobsCsv << n << ',' << i << ',' << b.cx << ',' << b.cy << ',' << b.radiusPx << ',' << b.streakLenPx << ',' << b.peakSnr << ','
+						<< b.intSnr << ',' << static_cast<int>(b.polarity) << ',' << (b.nearLargeObject ? 1 : 0) << ',' << b.areaHalfPx << ',' << b.streakAngleRad << '\n';
+				}
+				if (stage.is_open() && static_cast<size_t>(n) < truth.size() && truth[static_cast<size_t>(n)].visible)
+				{
+					const FoTruthRow& t = truth[static_cast<size_t>(n)];
+					const bool tnVis = static_cast<size_t>(n + 1) < truth.size() && truth[static_cast<size_t>(n + 1)].visible;
+					const FoTruthRow tn = tnVis ? truth[static_cast<size_t>(n + 1)] : FoTruthRow();
+					CameraModel::Rect pic = r.picture;
+					pic.left = 0;
+					pic.top = 0;
+					double shDx = 0.0, shDy = 0.0;
+					if (r.camNextUsable)
+						FoCamDisp(r.camCurToNext, pic, t.x, t.y, &shDx, &shDy);
+					// The evaluation stand-in, run on the same triplet as if the shared camera had nothing (both pairs).
+					FastObjects::ResidualInput si = r;
+					si.camPrevUsable = false;
+					si.camNextUsable = false;
+					si.camSigmaPx = 0.0;
+					si.dynamicTextureVeto = false;
+					FastObjects::FastPanCameraFallbackResult fb;
+					const bool siOk = FastObjects::EstimateFastPanCameraFallback(standInCfg, si, diagWs, fb) && fb.nextRecovered;
+					double siDx = 0.0, siDy = 0.0;
+					if (siOk)
+						FoCamDisp(fb.camCurToNext, pic, t.x, t.y, &siDx, &siDy);
+					// NVOF at the ball: the forward vector of its cell, the best cell within r + one cell of the truth displacement,
+					// and the field median (the dominant, camera motion).
+					double fDx = 0.0, fDy = 0.0, bestErr = -1.0, medDx = 0.0, medDy = 0.0;
+					bool fOk = false;
+					if (flowNow)
+					{
+						const MotionAhead::Flow& fl = *flowNow;
+						fOk = FoFlowAt(fl, W, t.x, t.y, true, &fDx, &fDy);
+						const double toSrc = static_cast<double>(W) / fl.halfW;
+						const double cellSrc = NvOpticalFlow::Engine::Grid * toSrc;
+						if (tnVis)
+						{
+							const double dX = tn.x - t.x, dY = tn.y - t.y, reach = t.r + cellSrc;
+							for (double oy = -reach; oy <= reach; oy += cellSrc * 0.5)
+								for (double ox = -reach; ox <= reach; ox += cellSrc * 0.5)
+								{
+									double vx = 0.0, vy = 0.0;
+									if (ox * ox + oy * oy > reach * reach || !FoFlowAt(fl, W, t.x + ox, t.y + oy, true, &vx, &vy))
+										continue;
+									const double e = std::hypot(vx - dX, vy - dY);
+									if (bestErr < 0.0 || e < bestErr)
+										bestErr = e;
+								}
+						}
+						std::vector<double> xs, ys;
+						for (size_t i = 0; i + 1 < fl.forward.size(); i += 2)
+						{
+							xs.push_back(fl.forward[i] / 32.0 * toSrc);
+							ys.push_back(fl.forward[i + 1] / 32.0 * toSrc);
+						}
+						medDx = FoPercentile(xs, 0.5);
+						medDy = FoPercentile(ys, 0.5);
+					}
+					// Labels at the ball's block, and the Stage A large-object mask built from them.
+					int label = -1, largeObj = -1, excluded = -1;
+					const FastObjects::ResidualWorkspace& tw = tracker.StageAWorkspace();
+					if (r.blockLabels && r.guardBlockSrcPx > 0.0)
+					{
+						const int bx = static_cast<int>(t.x / r.guardBlockSrcPx), by = static_cast<int>(t.y / r.guardBlockSrcPx);
+						if (bx >= 0 && by >= 0 && bx < r.guardGridW && by < r.guardGridH)
+						{
+							const size_t gi = static_cast<size_t>(by) * r.guardGridW + bx;
+							label = r.blockLabels[gi];
+							excluded = r.blockExcluded ? r.blockExcluded[gi] : 0;
+							largeObj = gi < tw.largeObjectBlocks.size() ? tw.largeObjectBlocks[gi] : 0;
+						}
+					}
+					// The residual inside the ball's disc (radius max(r, one working sample)) on frame n's Stage A scratch.
+					// sampleMask bit 0 = valid sample, bit 1 = seed (FastObjectResidualRef.cpp kSampleValid / kSampleSeed).
+					int discN = 0, discValid = 0, discSeeds = 0;
+					double discMaxZ = 0.0, discMaxRes = 0.0;
+					const bool wsFresh = tw.zMapY.size() == static_cast<size_t>(r.width) * r.height && tw.sampleMask.size() == tw.zMapY.size();
+					if (wsFresh)
+					{
+						const double R = std::max(t.r, static_cast<double>(r.sourceScale));
+						for (int hy = static_cast<int>((t.y - R) / r.sourceScale) - 1; hy <= static_cast<int>((t.y + R) / r.sourceScale) + 1; ++hy)
+							for (int hx = static_cast<int>((t.x - R) / r.sourceScale) - 1; hx <= static_cast<int>((t.x + R) / r.sourceScale) + 1; ++hx)
+							{
+								if (hx < 0 || hy < 0 || hx >= r.width || hy >= r.height)
+									continue;
+								const double sx = (hx + 0.5) * r.sourceScale, sy = (hy + 0.5) * r.sourceScale;
+								if (std::hypot(sx - t.x, sy - t.y) > R)
+									continue;
+								const size_t i = static_cast<size_t>(hy) * r.width + hx;
+								++discN;
+								if ((tw.sampleMask[i] & 1u) == 0)
+									continue;
+								++discValid;
+								if ((tw.sampleMask[i] & 2u) != 0)
+									++discSeeds;
+								discMaxZ = std::max(discMaxZ, static_cast<double>(std::fabs(tw.zMapY[i])));
+								discMaxRes = std::max(discMaxRes, static_cast<double>(std::fabs(tw.signedResY[i])));
+							}
+					}
+					double nbDist = -1.0, nbPeak = 0.0, nbInt = 0.0, nbRad = 0.0;
+					int nbRank = -1;
+					for (uint32_t i = 0; i < stageA.blobCount; ++i)
+					{
+						const double d = std::hypot(stageA.blobs[i].cx - t.x, stageA.blobs[i].cy - t.y);
+						if (nbDist < 0.0 || d < nbDist)
+						{
+							nbDist = d;
+							nbRank = static_cast<int>(i);
+							nbPeak = stageA.blobs[i].peakSnr;
+							nbInt = stageA.blobs[i].intSnr;
+							nbRad = stageA.blobs[i].radiusPx;
+						}
+					}
+					stage << n << ',' << t.x << ',' << t.y << ',' << t.r << ',' << tn.x << ',' << tn.y << ',' << (tnVis ? 1 : 0) << ','
+						<< (r.camPrevUsable ? 1 : 0) << ',' << (r.camNextUsable ? 1 : 0) << ',' << shDx << ',' << shDy << ',' << r.camSigmaPx << ','
+						<< (siOk ? 1 : 0) << ',' << siDx << ',' << siDy << ',' << fb.camSigmaPx << ','
+						<< (fOk ? 1 : 0) << ',' << fDx << ',' << fDy << ',' << bestErr << ',' << medDx << ',' << medDy << ','
+						<< label << ',' << largeObj << ',' << excluded << ','
+						<< stageA.abstainReason << ',' << discN << ',' << discValid << ',' << discMaxZ << ',' << discSeeds << ',' << discMaxRes << ','
+						<< stageA.noiseSigmaEst << ',' << stageA.blobCount << ',' << stageA.droppedBlobs << ',' << nbDist << ',' << nbRank << ','
+						<< nbPeak << ',' << nbInt << ',' << nbRad << ',' << stageA.activeCells << '\n';
+				}
 				if (!ts.hasFrame)
 					continue;
 				const uint64_t f = ts.frameIndex;
@@ -395,7 +808,7 @@ namespace VideoProcessorTest
 					<< (pr ? CameraModel::ReasonTextOf(pr->reason, pr->verdictFlags) : "none") << ',' << (pr ? pr->confidence : 0.0) << ','
 					<< r.camSigmaPx << ',' << (r.blockLabels ? 1 : 0) << ','
 					<< (ts.diag.usedCameraFallback ? 1 : 0) << ',' << ts.abstainReason << ',' << ms << ",0," << ts.diag.blobCount << ','
-					<< ts.diag.activeCells << '\n';
+					<< ts.diag.activeCells << ',' << f << '\n';
 				++framesWritten;
 			}
 			producer.Stop();
@@ -423,16 +836,30 @@ namespace VideoProcessorTest
 			Microsoft::WRL::ComPtr<ID3D11Device> device = FoNvidiaDevice(&ctx);
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "FastObjectsWholePathCost", device != nullptr, "no NVIDIA adapter"))
 				return;
+			// Review MEDIUM-3: (1) every timed iteration carries the GPU clock / P-state sampled DURING the window (in-test sampler);
+			// (2) the steady window starts only after the clocks have SETTLED (same P-state, clock within 3 % over the last 5 samples,
+			// at least `warmup` iterations, at most `settleCapSec`); (3) each scene runs twice, alone ("isolated") and beside a
+			// render-like GPU load that holds the load clocks as the live player does ("loaded"); (4) the scene order is
+			// 1080p, 2160p, 1080p again, so an order effect shows; (5) per-iteration rows (active cells, overflow, MAD reuse, blobs,
+			// GPU time, clock) go to <out>.iter.csv, so a cost difference can be traced to the work done.
 			const int warmup = FoEnvInt("VP_FASTOBJ_BENCH_WARMUP", 200), steady = FoEnvInt("VP_FASTOBJ_BENCH_STEADY", 300);
+			const double settleCapSec = FoEnvInt("VP_FASTOBJ_BENCH_SETTLE_CAP_S", 30);
 			const int coldN = 20;
 			std::ofstream csv(outPath, std::ios::trunc);
 			Assert::IsTrue(static_cast<bool>(csv), L"cannot write the csv");
-			csv << "scene,window,metric,median_ms,p95_ms,n\n";
+			csv << "scene,load,window,metric,median_ms,p95_ms,n,clock_median_mhz,clock_min_mhz,pstate_mode,settled\n";
+			std::ofstream iterCsv(outPath + ".iter.csv", std::ios::trunc);
+			iterCsv << "scene,load,window,iter,t_s,gpu_ms,runsync_ms,cpu_ms,total_ms,active_cells,cell_count,overflow,mad_reused,abstain,blobs,clock_mhz,pstate,util\n";
+			FoClockSampler clocks;
+			clocks.Start();
 
 			struct Scene { const char* name; int w, h; };
-			const Scene scenes[2] = { { "1080p60", 1920, 1080 }, { "2160p60", 3840, 2160 } };
+			const Scene scenes[3] = { { "1080p60", 1920, 1080 }, { "2160p60", 3840, 2160 }, { "1080p60-repeat", 1920, 1080 } };
+			for (int loaded = 0; loaded < 2; ++loaded)
 			for (const Scene& sc : scenes)
 			{
+				const char* loadName = loaded ? "loaded" : "isolated";
+				FoGpuLoad load;
 				FastObjectSynth::SceneRecipe r;
 				r.srcW = sc.w; r.srcH = sc.h; r.numFrames = 12; r.fps = 60.0; r.shutterFraction = 0.25;
 				r.surface = FastObjectSynth::SurfaceKind::SoccerGrass; r.camPanVxPxFrame = 6.0 * sc.w / 1920.0; r.grainSigma = 0.004;
@@ -451,7 +878,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(gpu.Init(device.Get(), &why));
 				gpu.EnableTiming(true);
 				// The planes are uploaded ONCE per rendered frame (in production P1 already lives on the GPU): the timed loop is the
-				// GPU pass + readback + CPU extraction + Stage B only, back to back, so the GPU is kept busy as in the live player.
+				// GPU pass + readback + CPU extraction + Stage B only, back to back.
 				const int span = static_cast<int>(seq.frames.size()) - 2;
 				std::vector<std::unique_ptr<FastObjects::FastObjectGpuUploader>> ups;
 				std::vector<FastObjects::GpuResidualInput> gins(static_cast<size_t>(span));
@@ -469,7 +896,9 @@ namespace VideoProcessorTest
 				FastObjects::FastObjectTracker tracker;
 				std::unique_ptr<FastObjects::GpuReadbackResult> rb(new FastObjects::GpuReadbackResult());
 
-				std::vector<double> upMs, gpuMs, syncMs, cpuMs, totMs;
+				struct Win { std::vector<double> up, gpu, sync, cpu, tot, clk; std::vector<int> ps; };
+				Win win;
+				const char* winName = "cold";
 				auto runOne = [&](int iter, bool record) {
 					// Ping-pong through the rendered frames so the content stays a continuous trajectory.
 					const int phase = iter % (2 * span);
@@ -479,37 +908,75 @@ namespace VideoProcessorTest
 					in.timestampSec = iter / 60.0;
 					in.dtFromPrevSec = 1.0 / 60.0;
 					const FastObjects::GpuResidualInput& gin = gins[static_cast<size_t>(fi - 1)];
-					const auto u0 = std::chrono::steady_clock::now();
-					const auto s0 = u0;
+					const auto s0 = std::chrono::steady_clock::now();
 					Assert::IsTrue(gpu.RunSync(ctx.Get(), cfg, gin, *rb, in.frameIndex));
 					const auto c0 = std::chrono::steady_clock::now();
-					tracker.PushFrameFromGpu(cfg, in, *rb, in.frameIndex, nullptr);
+					FastObjects::ResidualOutput stageA;
+					tracker.PushFrameFromGpu(cfg, in, *rb, in.frameIndex, &stageA);
 					FastObjects::FastObjectTrackSet ts;
 					if (iter > 0)
 						tracker.ResolveAt(cfg, in.frameIndex - 1u, nullptr, ts);
 					const auto c1 = std::chrono::steady_clock::now();
 					if (!record) return;
-					upMs.push_back(uploadOnceMs[static_cast<size_t>(fi - 1)]);
-					syncMs.push_back(std::chrono::duration<double, std::milli>(c0 - s0).count());
-					cpuMs.push_back(std::chrono::duration<double, std::milli>(c1 - c0).count());
-					totMs.push_back(std::chrono::duration<double, std::milli>(c1 - s0).count());
-					gpuMs.push_back(rb->timing.valid ? rb->timing.gpuMs : -1.0);
+					const FoClockSample cs = clocks.Latest();
+					const double g = rb->timing.valid ? rb->timing.gpuMs : -1.0;
+					const double syncMs = std::chrono::duration<double, std::milli>(c0 - s0).count();
+					const double cpuMs = std::chrono::duration<double, std::milli>(c1 - c0).count();
+					const double totMs = std::chrono::duration<double, std::milli>(c1 - s0).count();
+					win.up.push_back(uploadOnceMs[static_cast<size_t>(fi - 1)]);
+					win.gpu.push_back(g);
+					win.sync.push_back(syncMs);
+					win.cpu.push_back(cpuMs);
+					win.tot.push_back(totMs);
+					win.clk.push_back(cs.clockMhz);
+					win.ps.push_back(cs.pstate);
+					iterCsv << sc.name << ',' << loadName << ',' << winName << ',' << iter << ',' << clocks.Now() << ',' << g << ',' << syncMs << ','
+						<< cpuMs << ',' << totMs << ',' << rb->totalActiveCells << ',' << rb->cellCount << ',' << (rb->clutterOverflow ? 1 : 0) << ','
+						<< (rb->madReusedFromPrev ? 1 : 0) << ',' << rb->abstainReason << ',' << stageA.blobCount << ',' << cs.clockMhz << ','
+						<< cs.pstate << ',' << cs.util << '\n';
 				};
-				auto flush = [&](const char* window) {
+				bool settledFlag = false;
+				auto flush = [&]() {
+					int psMode = -1;
+					{
+						int counts[16] = {};
+						for (int ps : win.ps) if (ps >= 0 && ps < 16) ++counts[ps];
+						int best = 0;
+						for (int i = 0; i < 16; ++i) if (counts[i] > best) { best = counts[i]; psMode = i; }
+					}
+					double clkMin = 1e9;
+					for (double c : win.clk) if (c >= 0.0) clkMin = std::min(clkMin, c);
 					const struct { const char* m; std::vector<double>* v; } rows[5] = {
-						{ "upload_test_only", &upMs }, { "gpu_timestamp", &gpuMs }, { "runsync_wall", &syncMs },
-						{ "cpu_extract_stageB_resolve", &cpuMs }, { "total_excl_upload", &totMs } };
+						{ "upload_test_only", &win.up }, { "gpu_timestamp", &win.gpu }, { "runsync_wall", &win.sync },
+						{ "cpu_extract_stageB_resolve", &win.cpu }, { "total_excl_upload", &win.tot } };
 					for (const auto& row : rows)
-						csv << sc.name << ',' << window << ',' << row.m << ',' << FoPercentile(*row.v, 0.5) << ',' << FoPercentile(*row.v, 0.95) << ',' << row.v->size() << '\n';
-					upMs.clear(); gpuMs.clear(); syncMs.clear(); cpuMs.clear(); totMs.clear();
+						csv << sc.name << ',' << loadName << ',' << winName << ',' << row.m << ',' << FoPercentile(*row.v, 0.5) << ','
+							<< FoPercentile(*row.v, 0.95) << ',' << row.v->size() << ',' << FoPercentile(win.clk, 0.5) << ','
+							<< (clkMin < 1e9 ? clkMin : -1.0) << ",P" << psMode << ',' << (settledFlag ? 1 : 0) << '\n';
+					win = Win();
 				};
 				int iter = 0;
-				std::this_thread::sleep_for(std::chrono::seconds(3));   // let the clocks drop: the COLD window starts from idle
+				if (loaded)
+					Assert::IsTrue(load.Start(3840, 2160), L"the render-like load started");
+				else
+					std::this_thread::sleep_for(std::chrono::seconds(3));   // let the clocks drop: the COLD window starts from idle
+				winName = "cold";
 				for (int i = 0; i < coldN; ++i) runOne(iter++, true);
-				flush("cold");
-				for (int i = 0; i < warmup; ++i) runOne(iter++, false);
+				flush();
+				// Warm-up until the clocks settle (at least `warmup` iterations; at most settleCapSec: then steady is marked unsettled).
+				const double settleStart = clocks.Now();
+				const size_t samplesAtStart = clocks.Count();
+				for (int i = 0;; ++i)
+				{
+					runOne(iter++, false);
+					if (i + 1 < warmup)
+						continue;
+					if (clocks.Count() >= samplesAtStart + 5 && clocks.Settled(5, 0.03)) { settledFlag = true; break; }
+					if (clocks.Now() - settleStart > settleCapSec) break;
+				}
+				winName = "steady";
 				for (int i = 0; i < steady; ++i) runOne(iter++, true);
-				flush("steady");
+				flush();
 
 				// The production pipelining (FastObjectGpu's 3-slot ring, audit L1): Submit frame i, Collect frame i - 2, then the
 				// tracker ingests frame i - 2 and resolves frame i - 3 (look-ahead). Per frame: the CPU time the render thread spends
@@ -517,7 +984,7 @@ namespace VideoProcessorTest
 				{
 					FastObjects::FastObjectTracker asyncTracker;
 					std::vector<FastObjects::TrackerFrameInput> ring(3);
-					std::vector<double> submitMs, collectMs, cpuAsyncMs, totAsyncMs, gpuAsyncMs;
+					std::vector<double> submitMs, collectMs, cpuAsyncMs, totAsyncMs, gpuAsyncMs, clk;
 					const int asyncN = steady + 2;
 					for (int i = 0; i < asyncN + warmup / 4; ++i)
 					{
@@ -550,13 +1017,23 @@ namespace VideoProcessorTest
 						cpuAsyncMs.push_back(std::chrono::duration<double, std::milli>(a3 - a2).count());
 						totAsyncMs.push_back(std::chrono::duration<double, std::milli>(a3 - a0).count());
 						gpuAsyncMs.push_back(rb->timing.valid ? rb->timing.gpuMs : -1.0);
+						clk.push_back(clocks.Latest().clockMhz);
 					}
 					const struct { const char* m; std::vector<double>* v; } arows[5] = {
 						{ "async_submit", &submitMs }, { "async_collect_wait", &collectMs }, { "async_cpu_extract_stageB_resolve", &cpuAsyncMs },
 						{ "async_total_render_thread", &totAsyncMs }, { "async_gpu_timestamp", &gpuAsyncMs } };
 					for (const auto& row : arows)
-						csv << sc.name << ",steady_async," << row.m << ',' << FoPercentile(*row.v, 0.5) << ',' << FoPercentile(*row.v, 0.95) << ',' << row.v->size() << '\n';
+						csv << sc.name << ',' << loadName << ",steady_async," << row.m << ',' << FoPercentile(*row.v, 0.5) << ',' << FoPercentile(*row.v, 0.95)
+							<< ',' << row.v->size() << ',' << FoPercentile(clk, 0.5) << ",-1,P-1," << (settledFlag ? 1 : 0) << '\n';
 				}
+				load.Stop();
+			}
+			clocks.Stop();
+			{
+				std::ofstream cl(outPath + ".clocks.csv", std::ios::trunc);
+				cl << "t_s,clock_mhz,max_clock_mhz,pstate,util\n";
+				for (const FoClockSample& c : clocks.All())
+					cl << c.tSec << ',' << c.clockMhz << ',' << c.maxClockMhz << ",P" << c.pstate << ',' << c.util << '\n';
 			}
 			csv.close();
 			Logger::WriteMessage(("FastObjectsWholePathCost: written to " + outPath + "\n").c_str());

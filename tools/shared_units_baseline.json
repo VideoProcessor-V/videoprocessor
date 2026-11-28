@@ -97,10 +97,70 @@
      "reason": "CF-2 M1: comment/struct documenting kP10gGrainLevel consumer seam (not a private grain estimate; WAIVER-CF2-M1-U1)"
     },
     {
-     "file": "src/VP-V/modules/motion/estimation/fast_objects/",
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.cpp",
      "pattern": "noiseSigma(Cb|Cr)?Est",
      "kind": "false_positive",
-     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise)"
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.h",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.h",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectResidualTests.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectTruthEvalTests.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectFallbacks.h",
+     "pattern": "no private noise estimate|grain / noise product|noise level is not available|test-only noise estimate",
+     "kind": "false_positive",
+     "reason": "FastObjects review MEDIUM-2 (work lane 2026-11-28): plain-language fallback catalog text naming the missing shared P10g grain product and the evaluation-only noise stand-in; no estimate is computed here"
     }
    ]
   },
@@ -715,10 +775,46 @@
      "reason": "WAIVER-X5DUP-FP-ANCHORS: call site binding the scene-product reader to the module; no judgement"
     },
     {
-     "file": "src/VP-V/modules/motion/estimation/fast_objects/",
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.cpp",
      "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
      "kind": "false_positive",
-     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here"
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.cpp",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.h",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectResidualTests.cpp",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
     }
    ],
    "waiver": "WAIVER-JOB1-U7 EXPIRED at B6: the X2 copies are removed (L-B6), U7 measures 0 and the baseline is lowered 6 -> 0 (WAIVER-LB6-U7, gate C3)"
@@ -956,10 +1052,46 @@
    "name": "lighting_fit",
    "known_false_positive": [
     {
-     "file": "src/VP-V/modules/motion/estimation/fast_objects/",
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectRefineRef.cpp",
      "pattern": "[Zz]ncc|ZNCC",
      "kind": "false_positive",
-     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit)"
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectRefineRef.h",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.cpp",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.h",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectRefineTests.cpp",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
     }
    ],
    "blocking": true,
@@ -1030,10 +1162,40 @@
      "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [definition]"
     },
     {
-     "file": "src/VP-V/modules/motion/estimation/fast_objects/",
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.cpp",
      "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
      "kind": "false_positive",
-     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain"
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.cpp",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectTruthEvalTests.cpp",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
     }
    ],
    "blocking": true,
