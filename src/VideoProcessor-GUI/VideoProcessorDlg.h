@@ -417,45 +417,25 @@ protected:
 	bool m_lldvProfileApplyPending = false;
 	bool m_newLldvCandidateActive = false;
 	bool m_newLldvCandidateConfirmed = false;
-	// Owner decision 2026-10-17: newlldv infers PQ for BT.2020, 10/12-bit,
-	// no-HDR-InfoFrame signals (LLDV and HDR10 with the flag dropped), with a
-	// picture-statistics SDR veto ([general] newlldv_sdr_veto, default on).
 	HdrInferenceTracker m_hdrInference;
 	bool m_hdrInferenceSdrVeto = true;
-	std::string m_hdrInferenceProblem;   // F-8: an unreadable [vpv] hdr_inference (shown with the EOTF)
+	std::string m_hdrInferenceProblem;
 	BitDepth m_captureInputBitDepth = BitDepth::UNKNOWN;
 	bool m_hdrInferredApplied = false;
 	std::string m_lastHdrInferenceEligibilityLog;
 	uint64_t m_hdrVetoUnsupportedLoggedGeneration = 0;
-	// The capture thread measures pictures only while this is set; the
-	// generation discards results from an earlier measuring period.
 	std::atomic<bool> m_hdrVetoMeasure{ false };
 	std::atomic<uint64_t> m_hdrVetoGeneration{ 0 };
-	// Veto measurement cadence, cut detector and the switch on the cut frame
-	// (bug hunt 3 C2): armed by the UI thread, used by the capture thread.
 	HdrVetoCaptureGate m_hdrVetoGate;
-	// Capture-thread-only sample grid.
 	std::vector<uint16_t> m_hdrVetoGrid;
-	// DV input fixes 2026-10-18 ([general] dv_tunnel_handoff, default on):
-	// with the tunnel gate open, the capture thread's probe
-	// (DolbyVisionTunnelHandoff.h) hands a signal that is not a tunnel to the
-	// normal path, and takes it back on a CRC-valid header. The generation
-	// counts material capture states (capture thread); a hand-off belongs to
-	// the generation it was decided in.
 	bool m_dvTunnelHandoffEnabled = true;
-	// W4 #4 either/or: the Original pathway uses Bill's tunnel gate exactly (no hand-off probe,
-	// no YCbCr decline); set from the configuration at start-up (SelectOriginalNewLldvHeuristic).
 	bool m_dvTunnelOriginalPathway = false; bool m_hdrInferenceCliOverride = false; bool m_hdrInferenceCliOriginal = false;
 	bool DvTunnelHandoffActive() const { return m_dvTunnelHandoffEnabled && !m_dvTunnelOriginalPathway; }
 	bool m_dvTunnelHandedOff = false;
 	uint64_t m_dvTunnelHandedOffGeneration = 0;
 	std::atomic<bool> m_dvTunnelHandoffProbe{ false };
 	std::atomic<uint64_t> m_dvTunnelHandoffGeneration{ 1 };
-	// Set by the capture thread when a tunnel header arrives on a handed-off
-	// signal: frames are held back from the renderer (the normal path would
-	// show packed pixels) until the UI has pushed the tunnel state again.
 	std::atomic<bool> m_dvTunnelTakeBackPending{ false };
-	// Capture-thread-only probe state.
 	DolbyVisionTunnelHandoffProbe m_dvTunnelHandoffCaptureProbe;
 	uint64_t m_dvTunnelHandoffCaptureGeneration = 0;
 	bool m_dvTunnelHandoffCaptureActive = false;
@@ -464,9 +444,20 @@ protected:
 	std::string m_dvTunnelHandoffReason;
 	bool DvTunnelHandedOff() const;
 	bool ProfileTunnelClaimsSignal() const;
-	// BuildHdrVetoSdrState: BuildPushVideoState computes the vetoed state only.
 	bool m_hdrVetoPreviewing = false;
 	VideoStateComPtr m_hdrVetoPreview;
+	bool HandleCapturePreRenderGuards(IVideoRenderer* renderer, bool probeTunnel,
+		const VideoStateComPtr& tunnelState, uint64_t tunnelGen, bool& probedOut,
+		bool measureVeto, const VideoStateComPtr& vetoState, uint64_t& vetoGenOut,
+		bool& vetoBeforeOut, VideoFrame& frame);
+	void HandleCapturePostRenderHooks(bool probeTunnel, bool probedOut,
+		const VideoStateComPtr& tunnelState, uint64_t tunnelGen, bool measureVeto,
+		bool vetoBefore, const VideoStateComPtr& vetoState, uint64_t vetoGen, VideoFrame& frame);
+	void LogLldvDecisionAndRecordNote(bool isLldv, bool isLegacyLldv, bool hasVertex2Hdr,
+		bool hasRawHdr, bool tunnelSwitchOn, const std::string& rawEotf, const std::string& rawColorspace);
+	void ApplyLldvStaticMetadataToState(HDRData& hdrData);
+	void EvaluateAndApplyDolbyVisionTunnel(VideoState& videoState, bool tunnelSwitchOn, bool isLibplacebo);
+	void UpdateHdrInferredTransitionState(bool inferred, const std::string& rawEotf, const std::string& rawColorspace);
 	int m_lldvChangeRestartDelaySeconds = -1;
 	bool m_lldvRestartPending = false;
 
