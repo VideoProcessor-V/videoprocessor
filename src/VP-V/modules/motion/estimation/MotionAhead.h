@@ -236,4 +236,6 @@ namespace MotionAhead
 	{
 		return deadline.time_since_epoch().count() != 0 && now > deadline;
 	}
+
+	enum class P1GateAction : unsigned char { SubmitClean, Defer, SubmitBypass }; P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses, uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses);
 }

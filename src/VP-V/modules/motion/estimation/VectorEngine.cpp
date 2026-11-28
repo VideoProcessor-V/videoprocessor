@@ -2260,3 +2260,57 @@ namespace VpMotion
 		onDemandSetting_.store(static_cast<unsigned char>(s), std::memory_order_release);
 	}
 }
+
+namespace MotionAhead
+{
+	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
+		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses)
+	{
+		if (outWaitedPasses)
+			*outWaitedPasses = 0;
+		if (engineViewDiffers)
+			return P1GateAction::SubmitClean;
+		Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+		if (!demand)
+			return P1GateAction::SubmitClean;
+		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
+		if (!lease.Valid() || lease.table == nullptr)
+			return P1GateAction::SubmitClean;
+		const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP1HalfLuma);
+		if (!set || !set->LaneGranted())
+			return P1GateAction::SubmitClean;
+		const VpSkeleton::ReadInfo ri = set->Read(seq, true);
+		if (ri.kind != VpSkeleton::ReadInfo::None)
+			return P1GateAction::SubmitClean;
+		const VpSkeleton::SlotState st = set->StateOf(seq);
+		const bool laneWillNotPublish =
+			st == VpSkeleton::SlotState::Abandoned ||
+			st == VpSkeleton::SlotState::Rejected ||
+			st == VpSkeleton::SlotState::RejectedLaneOwned ||
+			st == VpSkeleton::SlotState::Released ||
+			st == VpSkeleton::SlotState::ReleasedLaneOwned;
+		if (laneWillNotPublish || !waitSeq || !waitPasses)
+		{
+			if (waitSeq) *waitSeq = 0;
+			if (waitPasses) *waitPasses = 0;
+			return P1GateAction::SubmitBypass;
+		}
+		if (*waitSeq != seq)
+		{
+			*waitSeq = seq;
+			*waitPasses = 0;
+		}
+		if (*waitPasses < static_cast<unsigned long long>(maxPasses))
+		{
+			++(*waitPasses);
+			if (outWaitedPasses)
+				*outWaitedPasses = *waitPasses;
+			return P1GateAction::Defer;
+		}
+		if (outWaitedPasses)
+			*outWaitedPasses = *waitPasses;
+		*waitSeq = 0;
+		*waitPasses = 0;
+		return P1GateAction::SubmitBypass;
+	}
+}

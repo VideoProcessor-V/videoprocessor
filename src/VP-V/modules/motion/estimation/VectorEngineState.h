@@ -212,10 +212,7 @@ namespace VpMotion
 		std::atomic<uint64_t> motionAheadP1LastDeferredSeq{ 0 };
 		std::atomic<unsigned long long> motionAheadP1DeferStreak{ 0 };
 		std::atomic<unsigned long long> motionAheadP1DeferMaxStreak{ 0 };
-		// Render-loop thread only: per-sequence P1 deferral wait counter & visible fallback latch (H-02).
-		uint64_t motionAheadP1WaitSeq = 0;
-		unsigned long long motionAheadP1WaitPasses = 0;
-		bool motionAheadP1BypassShown = false;
+		uint64_t motionAheadP1WaitSeq = 0; unsigned long long motionAheadP1WaitPasses = 0; bool motionAheadP1BypassShown = false; // H-02 render-loop P1 deferral state
 		// The render loop's hand-off of frames to the producer (render loop thread writes).
 		std::atomic<double> motionHandoffMaxMs{ 0.0 }, motionHandoffTotalMs{ 0.0 };
 		std::atomic<unsigned long long> motionHandoffCount{ 0 };

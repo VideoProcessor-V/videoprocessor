@@ -420,25 +420,14 @@ template <class Pass>
 inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bufs, uint64_t seq, Pass&& pass)
 {
     const PublishedSlotView v0 = set.PublishedViewOf(seq);
-    if (!v0.present || v0.index < 0)
+    const bool isLane = v0.present && UsesLaneHeader(v0.state);
+    const bool isLive = v0.present && UsesLiveHeader(v0.state);
+    if ((!isLane && !isLive) || v0.index < 0 || static_cast<uint16_t>(v0.index) >= (isLane ? set.Ring() : set.LivePool()))
         return PublishedRead::Absent;
-    const bool isLane = UsesLaneHeader(v0.state);
-    const bool isLive = UsesLiveHeader(v0.state);
-    if (isLane) {
-        if (static_cast<uint16_t>(v0.index) >= set.Ring())
-            return PublishedRead::Absent;
-        pass(bufs.Ring(size_t(v0.index)), bufs.Bytes());
-    } else if (isLive) {
-        if (static_cast<uint16_t>(v0.index) >= set.LivePool())
-            return PublishedRead::Absent;
-        pass(bufs.Live(size_t(v0.index)), bufs.Bytes());
-    } else {
-        return PublishedRead::Absent;
-    }
+    pass(isLane ? bufs.Ring(size_t(v0.index)) : bufs.Live(size_t(v0.index)), bufs.Bytes());
     std::atomic_thread_fence(std::memory_order_acquire);
     const PublishedSlotView v1 = set.PublishedViewOf(seq);
-    const bool sameKind = isLane ? UsesLaneHeader(v1.state) : UsesLiveHeader(v1.state);
-    const bool same = v1.present && sameKind
+    const bool same = v1.present && (isLane ? UsesLaneHeader(v1.state) : UsesLiveHeader(v1.state))
                       && v1.index == v0.index && v1.seq == seq && v1.gen == v0.gen && v1.cgen == v0.cgen;
     return same ? PublishedRead::Copied : PublishedRead::Recycled;
 }

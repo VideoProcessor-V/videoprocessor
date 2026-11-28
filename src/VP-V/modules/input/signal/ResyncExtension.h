@@ -107,11 +107,8 @@ namespace Vpv
 			void NoteSourceSeconds(uint64_t seq, double seconds);
 			double SourceSecondsOf(uint64_t seq) const;
 
-			// Serialises mode/configuration transitions across render thread and off-thread SetSealDemand (M-01).
-			mutable std::mutex stateMutex;
-
-			// The render-thread status cache (seal / metrics / DV reader text), read by the GUI thread.
-			mutable std::mutex statusMutex;
+			// The render-thread status cache (seal / metrics / DV reader text), read by the GUI thread; stateMutex serialises mode transitions (M-01).
+			mutable std::mutex stateMutex, statusMutex;
 			std::string driveStatus;
 		};
 

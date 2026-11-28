@@ -150,8 +150,7 @@ namespace FallbackCatalog
 	Decision NvofSessions(int mostOnOneGpu, unsigned long long violations);
 	Decision MotionLookaheadCapped(bool capped, int cap, int asked = 0);
 	Decision VectorProducer(bool wanted, bool recovering, unsigned stops, const std::string& error = std::string());
-	Decision VectorProducerBehind(bool wanted, bool behind, double serviceMs, double periodMs, unsigned long long lateSkips = 0);
-	Decision MotionAheadP1Deferral(bool bypassed, uint64_t seq = 0, unsigned long long passes = 0);
+	Decision VectorProducerBehind(bool wanted, bool behind, double serviceMs, double periodMs, unsigned long long lateSkips = 0); Decision MotionAheadP1Deferral(bool bypassed, uint64_t seq = 0, unsigned long long passes = 0);
 
 	// ---- look-ahead workers (bug hunt 31 H3) ----------------------------------------------------
 	struct LookAheadFailures
