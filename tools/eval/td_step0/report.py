@@ -67,6 +67,44 @@ def arm_config_lines(run):
     return out
 
 
+def role_lines(S, lab):
+    """Role precision / recall vs the true peaks and reference availability per role source (blind_roles.csv of the run)."""
+    path = os.path.join(S["rd"], "blind_roles.csv")
+    if not os.path.exists(path):
+        return []
+    roles = {}
+    for i, line in enumerate(open(path)):
+        if i == 0:
+            continue
+        c = line.strip().split(",")
+        if len(c) >= 2:
+            roles[int(c[0])] = int(c[1])
+    frames = lab["frames"]
+    start, n = S["start"], S["nf"]
+    true_pk = lambda t: 0 <= t < len(frames) and bool(frames[t]["true_peak"])
+    blind_pk = lambda t: roles.get(t, 0) == 1
+    ref_pk = lambda t: roles.get(t, 0) in (1, 2)
+    out = []
+    win = range(start, start + n)
+    for name, pk in (("blind Peak roles (P0)", blind_pk), ("blind Peak + Reference roles (refsAll)", ref_pk), ("true peaks (oracle roles)", true_pk)):
+        sel = [t for t in win if pk(t)]
+        tp_ = sum(1 for t in sel if true_pk(t))
+        tot_true = sum(1 for t in win if true_pk(t))
+        two = one = none = 0
+        for t in win:
+            if pk(t):
+                continue
+            a = any(pk(j) for j in range(t - 1, t - 9, -1))
+            b = any(pk(j) for j in range(t + 1, t + 7))
+            two += a and b
+            one += (a != b)
+            none += not (a or b)
+        out.append("%s: %d marked, precision %s, recall %s vs true peaks; non-marked frames: two-sided %d, one-sided %d, no reference %d" % (
+            name, len(sel), ("%.0f%%" % (100.0 * tp_ / len(sel))) if sel else "-", ("%.0f%%" % (100.0 * tp_ / tot_true)) if tot_true else "-",
+            two, one, none))
+    return out
+
+
 def load_stream(run_id, sid):
     rd = os.path.join(RUNS, run_id, sid)
     lab = json.load(open(os.path.join(STREAMS, sid, "labels.json")))
@@ -294,6 +332,10 @@ def main():
         if gl:
             lines.append("\ngating evidence (oracle SSE reduction concentration, true valleys):")
             lines += ["- " + g for g in gl]
+        rl = role_lines(S, lab)
+        if rl:
+            lines.append("\nrole detection (window frames; production detector Peak roles without forced peaks vs true peaks):")
+            lines += ["- " + x for x in rl]
         lines.append("\nclass area share: " + ", ".join("%s %.0f%%" % (c, 100 * area[c]) for c in CLASSES if c != "all") +
                      ("" if lab.get("face_measured") else " (face NOT measured)"))
         for arm in S["arms"]:
