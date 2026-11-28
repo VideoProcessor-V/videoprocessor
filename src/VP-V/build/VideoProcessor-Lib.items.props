@@ -267,7 +267,6 @@
     <ClCompile Include="..\VP-V\modules\input\source_analysis\SourceResolutionDetector.cpp" />
     <ClCompile Include="..\VP-V\modules\input\source_analysis\regions\CodingEvidence.cpp" />
     <ClCompile Include="..\VP-V\modules\scaling\rebase\KernelInverse.cpp" />
-    <ClCompile Include="..\VP-V\modules\scaling\rebase\RebaseOwnerFills.cpp" />
     <ClCompile Include="dv_loopback\DvLoopbackAnalyzer.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\RawCaptureRecorder.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\CTwoPlane420VideoFrameFormatter.cpp" />

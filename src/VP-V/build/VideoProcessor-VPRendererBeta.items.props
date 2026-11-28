@@ -70,6 +70,7 @@
     <ClCompile Include="..\VP-V\segments\OutputSegmentsMerge.cpp" />
     <ClCompile Include="..\VP-V\segments\OutputSegments.cpp" />
     <ClCompile Include="..\VP-V\segments\EntranceSegment.cpp" />
+    <ClCompile Include="..\VP-V\modules\scaling\rebase\RebaseOwnerFills.cpp" />
     <ClCompile Include="..\VP-V\core\SegmentRunner.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
