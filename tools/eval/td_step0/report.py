@@ -242,6 +242,8 @@ def cdiag_stats(S, arm):
     while off + 16 <= raw.size:
         t, n, nb, nk = np.frombuffer(raw[off:off + 16].tobytes(), np.int32)
         off += 16
+        if off + nb * nk * n * 16 > raw.size:
+            break  # a record still being written (run in progress)
         blk = np.frombuffer(raw[off:off + nb * nk * n * 16].tobytes(), np.float32).reshape(nb, nk, n, 4)
         off += nb * nk * n * 16
         for b in range(nb):
