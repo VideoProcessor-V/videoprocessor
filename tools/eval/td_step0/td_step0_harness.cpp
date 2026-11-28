@@ -910,6 +910,17 @@ namespace
 		{
 			a.cfg = MakePreset(Preset::RealTime, Mode::On); a.cfg.sourceBits = 10; a.cfg.pixelBoundKappa = 2.0; a.cfg.realTimeLmOnly = true;
 		}
+#ifdef TD_HAS_FABLE
+		// Fable's antisymmetric band-energy estimator (rulings s5; opt track r2/td-opt), 1x1 statistics, three forms
+		else if (n == "F_anti_k2" || n == "F_full_k2" || n == "F_min_k2" || n == "F_anti_k1" || n == "F_anti_k3")
+		{
+			a.cfg = (n == "F_anti_k1") ? BaseCfg() : (n == "F_anti_k3" ? k3 : k2);
+			a.cfg.blindEstimatorMode = BlindEstimatorMode::FableEnergy;
+			a.cfg.fableForm = (n == "F_full_k2") ? FableForm::Full : (n == "F_min_k2" ? FableForm::MinGuarded : FableForm::Antisymmetric);
+			a.cfg.enableBandDependentPool = false;
+			a.cfg.momentPoolRadiusCells = 0;
+		}
+#endif
 		else if (n == "OR_same") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ true, true, 3.0 }; }
 		else if (n == "OR_true") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ true, true, 3.0 }; a.trueRefs = true; }
 		else if (n == "OR_true_ungated") { a.kind = ArmKind::OracleConvex; a.cfg = k3; a.oo = OracleOpts{ false, true, 3.0 }; a.trueRefs = true; }

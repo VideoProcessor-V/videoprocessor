@@ -140,6 +140,19 @@ def arm_metrics(S, arm):
         out["hf_out_recv"] = float(a[v][..., 3].sum() / max(rec[v][..., 3].sum(), 1e-12))
         out["hf_out_master"] = float(a[v][..., 3].sum() / max(rec[v][..., 4].sum(), 1e-12))
     out["flicker_ratio"] = flicker_ratio(rec[..., 1].reshape(nf, -1), a[..., 1].reshape(nf, -1), S["fps"])
+    # Gating evidence (Q-F): how concentrated is the SSE reduction over (cell, valley frame) pairs?
+    if v.size:
+        red = np.maximum(sr[v] - so[v], 0.0).ravel()
+        tot = red.sum()
+        if tot > 0:
+            srt = np.sort(red)[::-1]
+            cum = np.cumsum(srt) / tot
+            n = srt.size
+            out["gate_share_cells_for_90pct"] = float(np.searchsorted(cum, 0.90) + 1) / n
+            out["gate_share_cells_for_50pct"] = float(np.searchsorted(cum, 0.50) + 1) / n
+            # "dormant" = cells whose own SSE reduction is under 1% of their received SSE
+            r = sr[v].ravel()
+            out["gate_dormant_share"] = float(np.mean(red < 0.01 * np.maximum(r, 1e-9)))
     return out
 
 
@@ -149,6 +162,9 @@ def cdiag_stats(S, arm):
         return None
     raw = np.fromfile(p, np.uint8)
     off, res = 0, {b: dict(cb=[], co=[], ck=[]) for b in range(3)}
+    cw, ch = S["lab"]["cells_w"], S["lab"]["cells_h"]
+    cidx = np.arange(cw * ch)
+    interior = ((cidx % cw) > 0) & ((cidx % cw) < cw - 1) & ((cidx // cw) > 0) & ((cidx // cw) < ch - 1)
     while off + 16 <= raw.size:
         t, n, nb, nk = np.frombuffer(raw[off:off + 16].tobytes(), np.int32)
         off += 16
@@ -157,7 +173,9 @@ def cdiag_stats(S, arm):
         for b in range(nb):
             for k in range(nk):
                 cb, co, ce, chh = blk[b, k, :, 0], blk[b, k, :, 1], blk[b, k, :, 2], blk[b, k, :, 3]
-                ok = np.isfinite(cb) & np.isfinite(co) & np.isfinite(ce) & (ce > 0)
+                # interior cells only: the frame-border ring is warped differently by the engine (own C_kk self-check:
+                # 395 of 407 mismatching cells on the smoke run were border cells); ce > 0 = reference active in the engine
+                ok = np.isfinite(cb) & np.isfinite(co) & np.isfinite(ce) & (ce > 0) & interior
                 res[b]["cb"].append(cb[ok]); res[b]["co"].append(co[ok]); res[b]["ck"].append(ce[ok])
     out = {}
     for b in range(3):
@@ -227,6 +245,14 @@ def main():
                 lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (arm, bx, fmt(m["dBc_box_all"]), fmt(m["dBc_box_dark"]), fmt(m["dBc_box_flat"]),
                              fmt(m["dBc_box_texture"]), fmt(m["dBc_box_edge"]), fmt(m["dBc_box_moving"]), fmt(m["dBc_box_chroma_edge"])))
                 allrows.append(dict(stream=sid, arm=arm, set=lab["set"], codec=lab["codec"], box=bx, **m))
+        gl = []
+        for arm, m in sorted(mets.items()):
+            if "gate_share_cells_for_90pct" in m and arm.startswith(("OR_", "LS_")):
+                gl.append("%s: 90%% of the SSE reduction in %.0f%% of cell-frames, 50%% in %.0f%%; dormant (< 1%% of own SSE) %.0f%%" % (
+                    arm, 100 * m["gate_share_cells_for_90pct"], 100 * m["gate_share_cells_for_50pct"], 100 * m["gate_dormant_share"]))
+        if gl:
+            lines.append("\ngating evidence (oracle SSE reduction concentration, true valleys):")
+            lines += ["- " + g for g in gl]
         lines.append("\nclass area share: " + ", ".join("%s %.0f%%" % (c, 100 * area[c]) for c in CLASSES if c != "all") +
                      ("" if lab.get("face_measured") else " (face NOT measured)"))
         for arm in S["arms"]:
