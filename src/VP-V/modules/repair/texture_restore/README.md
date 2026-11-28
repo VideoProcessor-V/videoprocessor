@@ -183,7 +183,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 ## Settings
 
 - Keys: `texture_restore`, `texture_restore_cap`, `detail_pulse_stabilise`, `detail_pulse_cap`, `detail_pulse_fast`, `cut_soft_reset`.
-- Tiers: Upper only (after the efficiency pass).
+- Tiers: none. Both stages are off in every Repair tier (Classic, Low, Mid) from 2026-11-11 (owner decision, doc 91:111); on only by explicit choice of the key.
 - VP-V page, Repair tab: tiers Classic / Low / Mid; tier keys `deband_vp`, `detail_pulse_stabilise`, `texture_restore`.
 - Listed under the tier: `detail_pulse_fast`, `cut_soft_reset`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#4-repair](../../../../../docs/settings/VP-settings-reference.md#4-repair).

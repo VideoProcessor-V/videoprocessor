@@ -701,7 +701,7 @@
         "cut_soft_reset"
       ],
       "planned_keys": [],
-      "tiers": "Upper only (after the efficiency pass)",
+      "tiers": "none. Both stages are off in every Repair tier (Classic, Low, Mid) from 2026-11-11 (owner decision, doc 91:111); on only by explicit choice of the key",
       "fallback": {
         "entry": "Texture restore: inactive (<reason>)",
         "behaviour": "Failure renders without it (already counted in the status)."
@@ -1933,11 +1933,10 @@
         "dithering",
         "dither_vectors",
         "dither_grain_tolerance_scale",
-        "output_segments_merged"
-      ],
-      "planned_keys": [
+        "output_segments_merged",
         "dither_need"
       ],
+      "planned_keys": [],
       "tiers": "Classic libplacebo dither; Low..Upper sigma-delta",
       "fallback": {
         "entry": "Dither: libplacebo (sigma-delta dropped: <reason>)",
@@ -2009,7 +2008,8 @@
         "placeholder": null,
         "isolation": [
           "RenderAheadPolicy tests",
-          "AlphaPresentationTelemetry tests"
+          "AlphaPresentationTelemetry tests",
+          "PresenterExtensionTests (src/VP-V/modules/output/presentation/tests/, the seam handlers)"
         ],
         "contract": [
           "render-ahead at 24p fits 200 ms"
