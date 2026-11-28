@@ -427,7 +427,9 @@ namespace NetRunnerTestsNs
 		{
 			RefCase c;
 			std::string skip, err;
-			if (!LoadCase("round1/D_hybrid_refine", c, &skip) && !LoadCase("smoke/D_hybrid_refine", c, &skip)) { Log("SKIPPED: " + skip); return; }
+			const bool loaded = LoadCase("round1/D_hybrid_refine", c, &skip) || LoadCase("smoke/D_hybrid_refine", c, &skip);
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "PostKernelHookEntryRunsD", loaded, skip))
+				return;
 			NetGpu g;
 			pl_tex out = nullptr, src = nullptr;
 			for (size_t k = 0; k < c.desc["bindings"].items.size(); ++k)
@@ -598,7 +600,9 @@ namespace NetRunnerTestsNs
 				return;
 			RefCase c;
 			std::string skip, err;
-			if (!LoadCase("round1/D_hybrid_refine", c, &skip) && !LoadCase("smoke/D_hybrid_refine", c, &skip)) { Log("SKIPPED: " + skip); return; }
+			const bool loaded = LoadCase("round1/D_hybrid_refine", c, &skip) || LoadCase("smoke/D_hybrid_refine", c, &skip);
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "FusedTimingVsExportedPasses", loaded, skip))
+				return;
 			NetGpu g;
 			const int ow = 2560, oh = 1600, sw = 3840, sh = 2160;
 			CpuTexture out(ow, oh, 1), src(sw, sh, 1);

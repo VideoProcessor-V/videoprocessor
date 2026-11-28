@@ -3226,5 +3226,63 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(reg.Level() == reg.MaxLevel(), L"restored one step after two windows without the feed");
 			Assert::IsTrue(reg.Notice().empty());
 		}
+
+		// W6-1 (26d6ead42 / TEST-H-02): ahead-published single-frame kP4SourceStats seals Accepted across a
+		// kContinuity advance (backlog flush / drift drop) with zero live recompute, while same-input negative
+		// controls prove (a) temporal kP2VectorPair still rejects with StampMismatch on the exact same kContinuity
+		// advance, and (b) kP4SourceStats still rejects with StampMismatch on a kFull advance.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P4SourceStatsAcceptsAcrossContinuityAdvanceWhileP2AndFullReject)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P4SourceStatsAcceptsAcrossContinuityAdvanceWhileP2AndFullReject)
+		{
+			Rig r;
+			r.gs.laneLead = 2;
+			r.Configure(LaneSettings::Mode::On, false);
+			r.lane.OnSourceFrame(r.View(0));
+			r.lane.OnSourceFrame(r.View(1));
+			r.lane.OnSourceFrame(r.View(2));
+
+			// Prime frame 0 cleanly so frame 1 has its lag-1 P1 ancestor for P2.
+			for (int i = 0; i < 400; ++i) {
+				const bool c = r.lane.StepWorker(Backend::Cpu, 1000);
+				const bool o = r.lane.StepWorker(Backend::OpticalFlow, 1000);
+				if (!c && !o) break;
+			}
+			const std::vector<ProductFrameResult> res0 = r.Begin(0);
+			Assert::IsTrue(Rig::Res(res0, kP4SourceStats).seal.reason == SealReason::Accepted, L"frame 0 P4 ahead");
+			r.lane.OnFrameRetired(0, 0);
+
+			// Ahead-publish frame 1 (both P4 and P2) and frame 2 (P4) BEFORE advancing the Indicator.
+			for (int i = 0; i < 400; ++i) {
+				const bool c = r.lane.StepWorker(Backend::Cpu, 1000);
+				const bool o = r.lane.StepWorker(Backend::OpticalFlow, 1000);
+				if (!c && !o) break;
+			}
+			const std::shared_ptr<LaneState> st = r.lane.State();
+			Assert::IsTrue(st->table->Find(kP4SourceStats)->StateOf(1) == SlotState::Published, L"frame 1 P4 published ahead");
+			Assert::IsTrue(st->table->Find(kP2VectorPair)->StateOf(1) == SlotState::Published, L"frame 1 P2 published ahead");
+			Assert::IsTrue(st->table->Find(kP4SourceStats)->StateOf(2) == SlotState::Published, L"frame 2 P4 published ahead");
+
+			// 1. Advance kContinuity at seq 1: P4 (fullOnly) MUST seal Accepted with zero live recompute;
+			//    same-input negative control: P2 (kFull | kContinuity) MUST reject with StampMismatch.
+			r.ind.Advance(VpIndicator::kContinuity, Cause::GapOther, 1);
+			const std::vector<ProductFrameResult> res1 = r.Begin(1);
+			const ProductFrameResult p4At1 = Rig::Res(res1, kP4SourceStats);
+			const ProductFrameResult p2At1 = Rig::Res(res1, kP2VectorPair);
+			Assert::IsTrue(p4At1.seal.reason == SealReason::Accepted && !p4At1.liveFilled,
+				L"P4 single-frame stats must seal Accepted across kContinuity without live recompute");
+			Assert::IsTrue(p2At1.seal.reason == SealReason::StampMismatch,
+				L"negative control: temporal P2 pair must reject with StampMismatch on the exact same kContinuity advance");
+			r.lane.OnFrameRetired(1, 0);
+
+			// 2. Negative control: kFull advance at seq 2 MUST still reject ahead-published P4 with StampMismatch.
+			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 2);
+			const std::vector<ProductFrameResult> res2 = r.Begin(2);
+			const ProductFrameResult p4At2 = Rig::Res(res2, kP4SourceStats);
+			Assert::IsTrue(p4At2.seal.reason == SealReason::StampMismatch,
+				L"negative control: kFull advance must still reject ahead-published P4 with StampMismatch");
+			r.lane.OnFrameRetired(2, 0);
+		}
 	};
 }

@@ -99,6 +99,15 @@ namespace ProductCatalogTestsNs
 					Assert::AreEqual(ofa == 0, g.Has(kP2mMatcherPair));
 					Assert::AreEqual(lane >= 2, g.Has(kP9CameraSmoothed));
 				}
+			// W6-1 (26d6ead42 / TEST-H-02): single-frame P4 source stats depend only on kFull (invariant to kContinuity),
+			// whereas temporal pair products (P2/P2m/P3) retain content = kFull | kContinuity.
+			Assert::AreEqual(VpIndicator::Bit(VpIndicator::kFull), reg.Get(kP4SourceStats).reads,
+				L"kP4SourceStats reads mask must be fullOnly (Bit(kFull))");
+			const VpIndicator::CounterMask contentMask = VpIndicator::Bit(VpIndicator::kFull) | VpIndicator::Bit(VpIndicator::kContinuity);
+			Assert::AreEqual(contentMask, reg.Get(kP2VectorPair).reads,
+				L"negative control: temporal kP2VectorPair must still require kFull | kContinuity");
+			Assert::AreEqual(contentMask, reg.Get(kP3AnalysisField).reads,
+				L"negative control: temporal kP3AnalysisField must still require kFull | kContinuity");
 		}
 
 		TEST_METHOD(ConsumersAreUniqueAndEachDeclaresAnExistingFallback)

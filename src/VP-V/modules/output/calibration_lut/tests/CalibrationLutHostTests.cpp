@@ -10,6 +10,7 @@
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 #if defined(_WIN64)
 #include <VP-V/modules/drive/led_compensation/LedRawTransfer.h>
+#include <VP-V/modules/output/calibration_lut/CalibrationLutHost.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
 #include <VP-V/modules/output/calibration_lut/calibration/HdrVerify.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
@@ -601,8 +602,9 @@ namespace CalibrationLutHostTests
 			pl_log_destroy(&log);
 		}
 
-		// W6-3b (CALIB-TONECURVE-HDR-LEG): hardware-free verification of the PQ/HDR10 tone-curve
-		// sampling + PatternOutputInfo reporting + HdrVerify::ChooseToneCurve contract.
+		// W6-3b (CALIB-TONECURVE-HDR-LEG / TEST-H-03): hardware-free verification driving the real
+		// CalibrationLutHost::Adapter PQ tone-curve reporting path (NoteVideoTarget -> NoteToneCurve ->
+		// PublishOutputFacts -> FillOutputInfo) + cache invalidation + SDR leak negative control + HdrVerify.
 		BEGIN_TEST_METHOD_ATTRIBUTE(SyntheticPqToneCurveReportingMatchesHdrVerifyContract)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -614,94 +616,89 @@ namespace CalibrationLutHostTests
 			pl_color_space dst = pl_color_space_hdr10;
 			dst.hdr.max_luma = 300.0f;
 			dst.hdr.min_luma = 0.005f;
+			dst.hdr.max_cll = 1000.0f;
+			dst.hdr.max_fall = 250.0f;
 			pl_color_space dstSame = pl_color_space_hdr10;
 			dstSame.hdr.max_luma = 1000.0f;
 			dstSame.hdr.min_luma = 0.005f;
 
-			// 1. Active PQ tone mapping (1000 nits -> 300 nits): strictly rising source nits,
-			// monotonic output nits bounded by target peak, and non-empty function name.
-			const LedDrive::ToneCurveSamples mapped =
-				LedDrive::SampleToneCurve(src, dst, &pl_color_map_default_params);
-			Assert::AreEqual(64, mapped.count);
-			Assert::IsTrue(mapped.active, L"1000-nit source to 300-nit PQ target must activate tone mapping");
-			Assert::IsNotNull(mapped.function);
-			Assert::IsTrue(mapped.function[0] != '\0', L"active PQ tone map must report a function name");
-			Assert::IsTrue(std::fabs(mapped.sourcePeak - 1000.0f) < 1.0f);
-			Assert::IsTrue(std::fabs(mapped.targetPeak - 300.0f) < 1.0f);
-			for (int i = 1; i < mapped.count; ++i)
+			CalibrationLutHost::Adapter adapter;
+			CalibrationLutHost::OutputFacts facts;
+			facts.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+			facts.displayBitDepth = "10";
+			facts.limitedRange = true;
+			facts.bt2020 = true;
+			facts.refreshHz = 60.0;
+			facts.available = true;
+
+			// 1. Active PQ tone mapping (1000 nits -> 300 nits) through real CalibrationLutHost::Adapter.
+			adapter.NoteVideoTarget(PL_COLOR_TRC_PQ);
+			adapter.NoteToneCurve(src, dst, &pl_color_map_default_params);
+			adapter.PublishOutputFacts(facts);
+
+			Calibration::PatternOutputInfo info;
+			Assert::IsTrue(adapter.FillOutputInfo(info, true), L"Adapter::FillOutputInfo must report available PQ output");
+			Assert::IsTrue(info.transfer == Calibration::SignalTransfer::Pq);
+			Assert::AreEqual(64u, info.toneCurveCount, L"Adapter must publish all 64 PQ tone-curve samples");
+			Assert::IsTrue(info.toneMappingActive, L"1000-nit source to 300-nit PQ target must activate tone mapping");
+			Assert::IsTrue(info.toneFunction[0] != '\0', L"active PQ tone map must report a function name");
+			Assert::IsTrue(std::fabs(info.sourcePeakNits - 1000.0f) < 1.0f);
+			Assert::IsTrue(std::fabs(info.targetPeakNits - 300.0f) < 1.0f);
+			Assert::IsTrue(std::fabs(info.sentMaxLuma - 300.0f) < 1.0f, L"Adapter must publish target sentMaxLuma");
+			Assert::IsTrue(std::fabs(info.sentMinLuma - 0.005f) < 1e-4f, L"Adapter must publish target sentMinLuma");
+			Assert::IsTrue(std::fabs(info.sentMaxCll - 1000.0f) < 1.0f, L"Adapter must publish target sentMaxCll");
+			Assert::IsTrue(std::fabs(info.sentMaxFall - 250.0f) < 1.0f, L"Adapter must publish target sentMaxFall");
+			for (uint32_t i = 1; i < info.toneCurveCount; ++i)
 			{
-				Assert::IsTrue(mapped.sourceNits[i] > mapped.sourceNits[i - 1],
+				Assert::IsTrue(info.toneCurveSourceNits[i] > info.toneCurveSourceNits[i - 1],
 					L"PQ sample source nits must strictly increase");
-				Assert::IsTrue(mapped.outputNits[i] >= mapped.outputNits[i - 1],
+				Assert::IsTrue(info.toneCurveOutputNits[i] >= info.toneCurveOutputNits[i - 1],
 					L"PQ sample output nits must be monotonic");
-				Assert::IsTrue(mapped.outputNits[i] <= mapped.targetPeak * 1.01f + 0.01f,
+				Assert::IsTrue(info.toneCurveOutputNits[i] <= info.targetPeakNits * 1.01f + 0.01f,
 					L"PQ sample output nits must remain bounded by target peak");
 			}
-			Assert::IsTrue(mapped.outputNits[mapped.count - 1] < mapped.sourceNits[mapped.count - 1] * 0.5f,
+			Assert::IsTrue(info.toneCurveOutputNits[info.toneCurveCount - 1] < info.toneCurveSourceNits[info.toneCurveCount - 1] * 0.5f,
 				L"1000->300 nit tone map must compress highlight peak below half of source peak");
-
-			// Mirror CalibrationLutHost::Adapter::FillOutputInfo into PatternOutputInfo and feed HdrVerify.
-			Calibration::PatternOutputInfo info;
-			info.available = true;
-			info.transfer = Calibration::SignalTransfer::Pq;
-			info.bt2020 = true;
-			info.containerBits = 10;
-			info.codeBits = 10;
-			const uint32_t n = (std::min)(static_cast<uint32_t>(mapped.count),
-				Calibration::PatternOutputInfo::ToneCurveMax);
-			info.toneCurveCount = n;
-			for (uint32_t i = 0; i < n; ++i)
-			{
-				info.toneCurveSourceNits[i] = mapped.sourceNits[i];
-				info.toneCurveOutputNits[i] = mapped.outputNits[i];
-			}
-			info.sourcePeakNits = mapped.sourcePeak;
-			info.targetPeakNits = mapped.targetPeak;
-			info.targetBlackNits = mapped.targetBlack;
-			info.toneMappingActive = mapped.active;
-			strncpy_s(info.toneFunction, sizeof(info.toneFunction), mapped.function, _TRUNCATE);
-			info.sentMaxLuma = dst.hdr.max_luma;
-			info.sentMinLuma = dst.hdr.min_luma;
 
 			Calibration::CalibrationSettings settings;
 			settings.hdrVerifyToneCurve = "vp";
 			const Calibration::ToneCurve chosen = Calibration::ChooseToneCurve(info, settings, 0.0);
 			Assert::IsTrue(chosen.kind == Calibration::ToneCurve::Kind::Samples,
-				L"HdrVerify must consume VP's reported PQ samples when tone mapping is active");
+				L"HdrVerify must consume Adapter's reported PQ samples when tone mapping is active");
 			Assert::IsTrue(chosen.Map(1000.0) <= 305.0 && chosen.Map(1000.0) > 150.0,
 				L"ChooseToneCurve highlight mapping must track the 300-nit target shoulder");
 
-			// 2. Negative control: matched PQ peaks (1000 -> 1000) must report a no-op identity curve
-			// and produce a distinct RawTransferSignature so NoteToneCurve invalidates its cache.
-			const LedDrive::ToneCurveSamples passthrough =
-				LedDrive::SampleToneCurve(src, dstSame, &pl_color_map_default_params);
-			Assert::AreEqual(64, passthrough.count);
-			Assert::IsFalse(passthrough.active, L"matched 1000->1000 PQ peaks must report active == false");
-			for (int i = 0; i < passthrough.count; ++i)
-			{
-				Assert::IsTrue(std::fabs(passthrough.outputNits[i] - passthrough.sourceNits[i]) < 1e-3f,
-					L"no-op PQ curve must preserve source nits identically");
-			}
+			// 2. Cache invalidation + negative control: changing target peak to 1000 -> 1000 invalidates
+			// Adapter::toneSignature and reports an inactive identity curve with updated sentMaxLuma.
 			Assert::AreNotEqual(
 				LedDrive::RawTransferSignature(src, dst, &pl_color_map_default_params),
 				LedDrive::RawTransferSignature(src, dstSame, &pl_color_map_default_params),
 				L"RawTransferSignature must change when target peak changes");
-
-			Calibration::PatternOutputInfo noopInfo = info;
-			noopInfo.targetPeakNits = passthrough.targetPeak;
-			noopInfo.toneMappingActive = passthrough.active;
-			for (uint32_t i = 0; i < n; ++i)
+			adapter.NoteToneCurve(src, dstSame, &pl_color_map_default_params);
+			Calibration::PatternOutputInfo noopInfo;
+			Assert::IsTrue(adapter.FillOutputInfo(noopInfo, true));
+			Assert::AreEqual(64u, noopInfo.toneCurveCount);
+			Assert::IsFalse(noopInfo.toneMappingActive, L"matched 1000->1000 PQ peaks must invalidate cache and report active == false");
+			Assert::IsTrue(std::fabs(noopInfo.targetPeakNits - 1000.0f) < 1.0f);
+			Assert::IsTrue(std::fabs(noopInfo.sentMaxLuma - 1000.0f) < 1.0f);
+			for (uint32_t i = 0; i < noopInfo.toneCurveCount; ++i)
 			{
-				noopInfo.toneCurveSourceNits[i] = passthrough.sourceNits[i];
-				noopInfo.toneCurveOutputNits[i] = passthrough.outputNits[i];
+				Assert::IsTrue(std::fabs(noopInfo.toneCurveOutputNits[i] - noopInfo.toneCurveSourceNits[i]) < 1e-3f,
+					L"no-op PQ curve must preserve source nits identically");
 			}
 			Assert::IsTrue(Calibration::ChooseToneCurve(noopInfo, settings, 0.0).kind == Calibration::ToneCurve::Kind::Identity,
 				L"HdrVerify must treat inactive no-op PQ curve as Identity");
 
-			// 3. Negative control: SDR output reports 0 PQ tone curve samples.
+			// 3. Negative control: switching the SAME adapter to SDR output must NOT leak cached PQ samples.
+			adapter.NoteVideoTarget(PL_COLOR_TRC_BT_1886);
+			facts.bt2020 = false;
+			adapter.PublishOutputFacts(facts);
 			Calibration::PatternOutputInfo sdrInfo;
-			sdrInfo.transfer = Calibration::SignalTransfer::Sdr;
-			Assert::AreEqual(0u, sdrInfo.toneCurveCount);
+			Assert::IsTrue(adapter.FillOutputInfo(sdrInfo, true));
+			Assert::IsTrue(sdrInfo.transfer == Calibration::SignalTransfer::Sdr);
+			Assert::AreEqual(0u, sdrInfo.toneCurveCount,
+				L"Adapter must not leak cached PQ tone-curve samples onto SDR output");
+			Assert::IsFalse(sdrInfo.toneMappingActive);
 		}
 #endif
 	};

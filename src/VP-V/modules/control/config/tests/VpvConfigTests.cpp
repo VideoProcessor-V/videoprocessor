@@ -6996,7 +6996,8 @@ namespace
 				!hasUnmergedTdOrSidSegment(QStringLiteral("vpv.repair.cut_soft_reset")),
 				"W6-4a Q-1 negative control: multi-segment widget scanner must catch nested TD/SID tokens");
 			auto* vpvRoot = control<QWidget>(window, Vpv::ObjectName("section"));
-			for (QWidget* w : vpvRoot->findChildren<QWidget*>())
+			(void)vpvRoot;
+			for (QWidget* w : window.findChildren<QWidget*>())
 			{
 				const QString name = w->objectName();
 				if (name.isEmpty()) continue;

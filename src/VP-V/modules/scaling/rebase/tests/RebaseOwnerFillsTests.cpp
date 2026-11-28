@@ -54,11 +54,12 @@ namespace VideoProcessorTest
 			pl_gpu gpu = nullptr;
 			pl_dispatch dispatch = nullptr;
 			int stageRuns = 0;
+			std::vector<std::pair<std::string, std::string>> engagedFallbacks;
 
 			WarpEntranceHost(pl_gpu g, pl_dispatch d) : gpu(g), dispatch(d) {}
 			pl_gpu Gpu() const override { return gpu; }
 			pl_dispatch Dispatch() override { return dispatch; }
-			void EngageFallback(const std::string&, const std::string&) override {}
+			void EngageFallback(const std::string& id, const std::string& text) override { engagedFallbacks.emplace_back(id, text); }
 			void ReleaseFallback(const std::string&) override {}
 			bool FieldAhead(uint64_t, uint64_t, std::string& why) override { why = "not estimated"; return false; }
 			Field FieldOf(uint64_t) const override { return Field(); }
@@ -149,6 +150,19 @@ namespace VideoProcessorTest
 			const AcquireResult rStale = freshMemo.Acquire(kP0RebaseDecision, 9, AcquireForm::Cpu);
 			Assert::IsTrue(rStale.cause == AcquireCause::OwnerDeclined
 				&& HasText(freshMemo.LastCause(kP0RebaseDecision), "p0: rebase decision sequence behind current frame"));
+			SkeletonMemo nonMutateMemo;
+			nonMutateMemo.SetHost(&host);
+			nonMutateMemo.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(nonMutateMemo.RegisterOwnerFill(kP0RebaseDecision, AcquireForm::Cpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP0OwnerFill()) == SkeletonMemo::Registration::Registered);
+			const AcquireResult rCheck10 = nonMutateMemo.Acquire(kP0RebaseDecision, 10, AcquireForm::Cpu);
+			Assert::IsTrue(rCheck10.Ok(), L"TEST-L-03: seq 10 must remain readable after N+1/N+4 preview fills");
+			VpRebase::Decision outCheck10{};
+			bool previewCheck10 = true;
+			Assert::IsTrue(VpRebase::OwnerFills::DecisionOf(rCheck10, outCheck10, &previewCheck10));
+			Assert::IsFalse(previewCheck10, L"TEST-L-03: seq 10 must not be flagged as preview");
+			Assert::AreEqual(0.25, outCheck10.axis[VpRebase::kH].weight, 1e-9,
+				L"TEST-L-03: preview fills must not mutate host's stored seq-10 weight");
 			VpRebase::OwnerFills::ClearDecision(&host);
 			Assert::IsFalse(VpRebase::OwnerFills::HasDecision(&host));
 		}
@@ -649,6 +663,197 @@ namespace VideoProcessorTest
 				L"B-04: startup warm-up bypass must be counted visibly (never silent)");
 			Assert::IsTrue(memo->Decisions().empty(),
 				L"B-04: startup warm-up must NEVER poison SkeletonMemo Decisions() with NotQueued/NotPlannedAhead");
+
+			seg.ReleaseDevice(gpu);
+			sourceRebase.Release(gpu);
+			pl_tex_destroy(gpu, &rawLuma);
+			pl_tex_destroy(gpu, &rawChroma);
+			pl_dispatch_destroy(&dispatch);
+		}
+
+		// W6-SEAL (PROD-H-01 & PROD-M-02): Segment::Rebase must render frame B at B's kP0RebaseDecision
+		// factors (NOT frame A's live rebaseFactor/rebaseFactorX); RGB/1-plane inputs must not poison
+		// kP13SourceRing; and ProcessedB must call OnceFallback visibly on P6 OwnerDeclined.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P6RebaseUsesAheadP0FactorsAndGuardsRgbAndVisibleDecline)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P6RebaseUsesAheadP0FactorsAndGuardsRgbAndVisibleDecline)
+		{
+			struct LiveMemoDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* targetHost = nullptr;
+				std::shared_ptr<SkeletonMemo> memo;
+				const char* Name() const override { return "test.p6_h01_m02"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&, const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (h == targetHost && memo) { fm.memo = memo; fm.seq = seq; }
+					return fm;
+				}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP libplacebo test device required");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const int W = 128, H = 128;
+			std::vector<uint16_t> lumaData(size_t(W) * H, static_cast<uint16_t>(400u << 6));
+			std::vector<uint16_t> chromaData(size_t(W / 2) * (H / 2) * 2u, static_cast<uint16_t>(512u << 6));
+			pl_tex_params lp{};
+			lp.w = W; lp.h = H; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = lumaData.data();
+			pl_tex_params cp{};
+			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
+			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			Assert::IsTrue(rawLuma != nullptr && rawChroma != nullptr);
+
+			pl_frame rawB{};
+			rawB.num_planes = 2;
+			rawB.planes[0].texture = rawLuma; rawB.planes[0].components = 1; rawB.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			rawB.planes[1].texture = rawChroma; rawB.planes[1].components = 2;
+			rawB.planes[1].component_mapping[0] = PL_CHANNEL_CB; rawB.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			rawB.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			rawB.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			rawB.repr.bits.color_depth = 10;
+			rawB.repr.bits.sample_depth = 16;
+			rawB.color = pl_color_space_bt709;
+			rawB.crop = { 0.0f, 0.0f, float(W), float(H) };
+			pl_frame_set_chroma_location(&rawB, PL_CHROMA_CENTER);
+
+			int hostTag = 0;
+			const RebaseOwnerCleanupGuard guard(&hostTag);
+			std::shared_ptr<SkeletonMemo> memo = std::make_shared<SkeletonMemo>();
+			memo->SetHost(&hostTag);
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->SetGpuDispatcherPresent(false);
+			memo->SetGpuBudget(false, 0);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill()) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP0RebaseDecision, AcquireForm::Cpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP0OwnerFill()) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP6EntranceAhead, AcquireForm::Gpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP6OwnerFill()) == SkeletonMemo::Registration::Registered);
+
+			LiveMemoDemand* hubMod = new LiveMemoDemand();
+			hubMod->targetHost = &hostTag;
+			hubMod->memo = memo;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(hubMod));
+			struct LiveScopeGuard
+			{
+				const void* host;
+				explicit LiveScopeGuard(const void* h) : host(h) {}
+				~LiveScopeGuard()
+				{
+					Vpv::Hub::ForgetCurrentFrame(host);
+					Vpv::Hub::ResetThisThreadFrameForTesting();
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			} scopeGuard(&hostTag);
+
+			WarpEntranceHost segHost(gpu, dispatch);
+			SourceRebase::Module sourceRebase;
+			PipelineSlots::Registry slots;
+			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
+			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
+			bool entranceOnce = true;
+			// Frame A's live rebase factors are 0.5 (64x64).
+			double factor = 0.5, factorX = 0.5, fromFactor = 1.0, fromFactorX = 1.0, debandThreshold = 0.0;
+			VpDebander::Params debandParams{};
+			DetailPulse::Params pulseParams{};
+			TextureRestore::Params restoreParams{};
+			bool pulseRuns = false, restoreRuns = false;
+			std::string pulseInactive, restoreInactive;
+			uint64_t pulseAhead = 0;
+			EntranceSegment::Bindings bind{};
+			bind.sourceRebase = &sourceRebase;
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnce;
+			bind.rebaseFactor = &factor;
+			bind.rebaseFactorX = &factorX;
+			bind.rebaseFromFactor = &fromFactor;
+			bind.rebaseFromFactorX = &fromFactorX;
+			bind.debandThreshold = &debandThreshold;
+			bind.vpDebandParams = &debandParams;
+			bind.detailPulseParams = &pulseParams;
+			bind.textureRestoreParams = &restoreParams;
+			bind.detailPulseRuns = &pulseRuns;
+			bind.textureRestoreRuns = &restoreRuns;
+			bind.detailPulseInactive = &pulseInactive;
+			bind.textureRestoreInactive = &restoreInactive;
+			bind.detailPulseAheadSequence = &pulseAhead;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			seg.BindHost(&hostTag);
+
+			std::vector<VpSkeleton::AheadDemand> demands;
+			for (const SkeletonMemo::AheadDemand& d : memo->ActiveAheadDemands())
+			{
+				VpSkeleton::AheadDemand ad;
+				ad.need = d.depth;
+				ad.consumer = d.by ? d.by : "entrance";
+				demands.push_back(ad);
+			}
+			QueueWindowTerms steady{};
+			steady.laneLead = 1;
+			steady.wired = QueueWindowTerms::kLaneLead | QueueWindowTerms::kHistory;
+			SetAheadConsumers(steady, demands);
+			memo->SetWindow(DeriveWindow(steady, 51, memo->Epoch()));
+			memo->OnSeal(51);
+
+			// 1. PROD-H-01: publish frame B (seq 52) P0 decision at 0.75 (96x96) while Frame A's live
+			//    factors remain 0.5 (64x64). Acquire(kP6EntranceAhead, 52) MUST scale B to 96x96, NOT 64x64!
+			EntranceSegment::OfferBPlanes(&hostTag, 52, 1, rawB);
+			EntranceSegment::PublishSteadyP0Decision(&hostTag, 51, 0.75, 0.75, -1);
+			const AcquireResult rB = memo->Acquire(kP6EntranceAhead, 52, AcquireForm::Gpu);
+			Assert::IsTrue(rB.Ok(), L"PROD-H-01: P6 Acquire at B's P0 factor must succeed");
+			Assert::AreEqual(uint32_t(96), rB.gpu.width, L"PROD-H-01: P6 must scale at B's P0 factorX (0.75 -> 96), not A's live 0.5 (64)");
+			Assert::AreEqual(uint32_t(96), rB.gpu.height, L"PROD-H-01: P6 must scale at B's P0 factorY (0.75 -> 96), not A's live 0.5 (64)");
+
+			// 2. PROD-M-02a: RGB / 1-plane source offered in SourcePlanes declines P6 cleanly BEFORE
+			//    acquiring kP13SourceRing, so kP13SourceRing LastCause stays empty (zero P13 poisoning!).
+			Vpv::Capture::SourcePlaneSet rgbSet;
+			rgbSet.seq = 53;
+			rgbSet.planes = 1;
+			rgbSet.tex[0] = rawLuma;
+			rgbSet.rgb = true;
+			Vpv::Capture::SourcePlanes::Offer(&hostTag, rgbSet);
+			memo->SetWindow(DeriveWindow(steady, 52, memo->Epoch()));
+			memo->OnSeal(52);
+			const AcquireResult rRgb = memo->Acquire(kP6EntranceAhead, 53, AcquireForm::Gpu);
+			Assert::IsFalse(rRgb.Ok());
+			Assert::IsTrue(HasText(memo->LastCause(kP6EntranceAhead), "p6: RGB source"),
+				L"PROD-M-02: P6 must decline RGB source explicitly");
+			Assert::IsTrue(memo->LastCause(kP13SourceRing).empty(),
+				L"PROD-M-02: RGB source decline must NEVER poison kP13SourceRing LastCause");
+
+			// 3. PROD-M-02b: ProcessedB on P6 OwnerDeclined (missing P0 decision) must engage OnceFallback visibly.
+			EntranceSegment::ClearP0Decision(&hostTag);
+			RendererExtension::FrameContext fc{};
+			fc.host = &hostTag;
+			fc.phase = RendererExtension::FramePhase::Entrance;
+			fc.seq = 53;
+			fc.nextSeq = 54;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			memo->SetWindow(DeriveWindow(steady, 53, memo->Epoch()));
+			memo->OnSeal(53);
+			segHost.engagedFallbacks.clear();
+			const EntranceSegment::OwnedEntrance* pbDeclined = seg.ProcessedB(rawB, 54, 53);
+			Assert::IsNull(pbDeclined, L"ProcessedB returns nullptr when P6 OwnerDeclined");
+			bool sawP6Fallback = false;
+			for (const auto& fb : segHost.engagedFallbacks)
+				if (fb.first == "entrance once" && fb.second.find("P6 acquire: owner fill declined") != std::string::npos)
+					sawP6Fallback = true;
+			Assert::IsTrue(sawP6Fallback, L"PROD-M-02: ProcessedB must engage visible OnceFallback on P6 OwnerDeclined");
 
 			seg.ReleaseDevice(gpu);
 			sourceRebase.Release(gpu);

@@ -6462,15 +6462,21 @@ namespace Tests
 				const std::string expect = RealClip::Env("VP_COMPUTE_ONCE_EXPECT").empty()
 					? std::string(c.expectUnits) : RealClip::Env("VP_COMPUTE_ONCE_EXPECT");
 				std::string missing;
+				std::string checkedList;
+				size_t checkedUnits = 0;
 				for (size_t at = 0; at <= expect.size();)
 				{
 					size_t end = expect.find(',', at);
 					if (end == std::string::npos)
 						end = expect.size();
-					const std::string unit = expect.substr(at, end - at);
+					std::string unit = expect.substr(at, end - at);
 					at = end + 1;
-					if (unit.empty())
+					const size_t first = unit.find_first_not_of(" \t\r\n");
+					if (first == std::string::npos)
 						continue;
+					unit = unit.substr(first, unit.find_last_not_of(" \t\r\n") - first + 1);
+					++checkedUnits;
+					checkedList += (checkedList.empty() ? "" : ",") + unit;
 					bool seen = false;
 					for (size_t i = from; i < r.log.size() && !seen; ++i)
 						seen = r.log[i].find("Compute-once unit " + unit + " variant ") != std::string::npos;
@@ -6492,10 +6498,12 @@ namespace Tests
 					+ " hidden-copies=" + std::to_string(hidden)
 					+ " gpu-hidden-copies=" + std::to_string(gpuHidden)
 					+ " gpu-rules-matched=" + std::to_string(rulesMatched)
+					+ " expected=" + (checkedList.empty() ? std::string("none") : checkedList)
 					+ " missing=" + (missing.empty() ? std::string("none") : missing) + "\n").c_str());
 
 				const std::string tagStr = std::string("[") + c.name + "] ";
 				const std::wstring wTag(tagStr.begin(), tagStr.end());
+				Assert::IsTrue(checkedUnits > 0u, (wTag + L"VP_COMPUTE_ONCE_EXPECT produced 0 valid expected units").c_str());
 				Assert::IsTrue(r.presented, (wTag + L"clip must present frames").c_str());
 				Assert::IsFalse(summary.empty(), (wTag + L"missing Compute-once summary in log").c_str());
 				Assert::IsTrue(passes > 0, (wTag + L"GPU attribution must see >0 passes").c_str());
@@ -8021,6 +8029,9 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("CalibrationToneCurveReportedWithTheOutput_HdrLeg")) return;
+			// Request a 1000-nit PQ HDR10 source on an on-screen window so an HDR-enabled display
+			// produces a genuine PL_COLOR_TRC_PQ target and exercises Adapter::NoteToneCurve/FillOutputInfo.
+			g_harnessPqSourceNits = 1000.0;
 			Calibration::PatternOutputInfo info;
 			bool read = false;
 			FramePlan plan;
@@ -8028,7 +8039,7 @@ namespace Tests
 			{
 				if (!read && t >= 1.5) read = VpvCalls::GetCalibrationOutput(&renderer, info);
 			};
-			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, std::string(), false, &plan);
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, std::string(), true, &plan);
 			Assert::IsTrue(r.presented, r.Tail().c_str());
 			Assert::IsTrue(read, L"GetCalibrationOutput reports the output");
 			if (info.transfer != Calibration::SignalTransfer::Pq)

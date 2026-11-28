@@ -619,5 +619,17 @@ namespace FallbackCatalogTest
 			Assert::IsFalse(plain.empty(), L"FallbackPlainText must define a plain sentence for occlusion mask");
 			Assert::IsTrue(plain.find("occlusion mask") != std::string::npos);
 		}
+
+		// W6-SEAL (PROD-H-02): MotionAheadP1Deferral catalog decision has stable id and clear reason.
+		TEST_METHOD(MotionAheadP1DeferralRowHasStableIdAndText)
+		{
+			const Decision on = MotionAheadP1Deferral(true, 42u, 4ull);
+			Assert::AreEqual(std::string("motion ahead P1"), on.id);
+			Assert::IsTrue(on.engaged);
+			Assert::IsTrue(Has(on, "42") && Has(on, "4"));
+			const Decision off = MotionAheadP1Deferral(false, 42u, 4ull);
+			Assert::AreEqual(std::string("motion ahead P1"), off.id);
+			Assert::IsFalse(off.engaged);
+		}
 	};
 }

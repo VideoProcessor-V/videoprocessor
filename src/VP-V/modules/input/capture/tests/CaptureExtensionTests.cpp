@@ -26,7 +26,7 @@ namespace VideoProcessorTest
 
 		struct Counts
 		{
-			int settings = 0, release = 0, convert = 0, publish = 0;
+			int settings = 0, release = 0, convert = 0, publish = 0, entrance = 0;
 			std::vector<FallbackCatalog::Decision> fallbacks;
 		};
 
@@ -36,6 +36,7 @@ namespace VideoProcessorTest
 			FakeHost(Counts& c, bool handles) : c_(c), handles_(handles) {}
 			void ApplySettings() override { ++c_.settings; }
 			void ReleaseGpu() override { ++c_.release; }
+			void OnEntrance() override { ++c_.entrance; }
 			bool Convert(RE::ConvertContext&) override { ++c_.convert; return handles_; }
 			void AfterPublish(RE::PublishView&) override { ++c_.publish; }
 			void SyncFallback(const FallbackCatalog::Decision& d) override { c_.fallbacks.push_back(d); }
@@ -137,6 +138,8 @@ namespace VideoProcessorTest
 				Assert::IsFalse(module.OnConvertedFrame(cB, cc), L"B's route declined: B's host formatter runs");
 				RE::PublishView pv;
 				module.OnAfterPublish(cA, pv);
+				cA.phase = RE::FramePhase::Entrance;
+				Assert::IsFalse(module.OnFrame(cA), L"Entrance phase observes without taking over");
 
 				RE::LifecycleFacts f;
 				f.host = &keyB;
@@ -147,14 +150,17 @@ namespace VideoProcessorTest
 				f.kind = RE::Lifecycle::GpuCreated;   // not served
 				module.OnLifecycle(f);
 
-				Assert::AreEqual(1, a.convert); Assert::AreEqual(1, a.publish); Assert::AreEqual(0, a.settings); Assert::AreEqual(0, a.release);
-				Assert::AreEqual(1, b.convert); Assert::AreEqual(0, b.publish); Assert::AreEqual(1, b.settings); Assert::AreEqual(1, b.release);
+				Assert::AreEqual(1, a.convert); Assert::AreEqual(1, a.publish); Assert::AreEqual(0, a.settings); Assert::AreEqual(0, a.release); Assert::AreEqual(1, a.entrance);
+				Assert::AreEqual(1, b.convert); Assert::AreEqual(0, b.publish); Assert::AreEqual(1, b.settings); Assert::AreEqual(1, b.release); Assert::AreEqual(0, b.entrance);
 			}
 			Assert::AreEqual(before, Vpv::Capture::BoundHosts(), L"both bindings removed with their members");
 			RE::FrameContext cA = ContextFor(&keyA);
 			RE::ConvertContext cc;
 			Assert::IsFalse(module.OnConvertedFrame(cA, cc), L"a removed renderer is never reached again");
+			cA.phase = RE::FramePhase::Entrance;
+			Assert::IsFalse(module.OnFrame(cA));
 			Assert::AreEqual(1, a.convert);
+			Assert::AreEqual(1, a.entrance);
 		}
 
 		TEST_METHOD(ARetiredRendererNeverReachesItsReplacement)
@@ -203,7 +209,36 @@ namespace VideoProcessorTest
 			Assert::AreEqual<size_t>(1, counts[failed].fallbacks.size());
 			Assert::IsTrue(counts[failed].fallbacks[0].engaged);
 			Assert::AreEqual(std::string("capture extension"), counts[failed].fallbacks[0].id);
+
+			// TEST-M-01: OverflowTable still delivers OnFrame(Entrance) + OnLifecycle(GpuReleased) to the 17th
+			// unbound host (preventing rebaseWarmup UAF), while keeping capture routes off (negative control).
+			Vpv::Capture::CaptureExtension module;
+			RE::FrameContext overflowFc = ContextFor(&keys[failed]);
+			overflowFc.phase = RE::FramePhase::Entrance;
+			Assert::IsFalse(module.OnFrame(overflowFc));
+			RE::LifecycleFacts overflowLife;
+			overflowLife.host = &keys[failed];
+			overflowLife.kind = RE::Lifecycle::GpuReleased;
+			module.OnLifecycle(overflowLife);
+			// Negative controls: SettingsApplied & Convert must stay inert on the overflow host.
+			overflowLife.kind = RE::Lifecycle::SettingsApplied;
+			module.OnLifecycle(overflowLife);
+			RE::ConvertContext overflowCc;
+			Assert::IsFalse(module.OnConvertedFrame(overflowFc, overflowCc),
+				L"overflow host must keep capture conversion route off");
+			Assert::AreEqual(1, counts[failed].entrance, L"overflow host receives OnEntrance()");
+			Assert::AreEqual(1, counts[failed].release, L"overflow host receives ReleaseGpu()");
+			Assert::AreEqual(0, counts[failed].settings, L"negative control: overflow host must not receive ApplySettings()");
+			Assert::AreEqual(0, counts[failed].convert, L"negative control: overflow host must not receive Convert()");
+
 			bindings.clear();
+			// Post-teardown negative control: ~HostBinding() erased the overflow entry; no further calls reach it.
+			Assert::IsFalse(module.OnFrame(overflowFc));
+			overflowLife.kind = RE::Lifecycle::GpuReleased;
+			module.OnLifecycle(overflowLife);
+			Assert::AreEqual(1, counts[failed].entrance, L"erased overflow host must receive 0 calls after teardown");
+			Assert::AreEqual(1, counts[failed].release, L"erased overflow host must receive 0 calls after teardown");
+
 			int again = 0;
 			Counts c;
 			Vpv::Capture::HostBinding fresh(&again, std::unique_ptr<Vpv::Capture::ICaptureHost>(new FakeHost(c, true)));

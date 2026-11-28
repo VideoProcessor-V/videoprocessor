@@ -783,5 +783,127 @@ namespace SchedulerNeverDropsTestsNs
 			Assert::IsTrue(reg.Find(hostB, 2u, 1u, &probe),
 				L"K#9 isolation: hostA Bundle rebuild must never clear hostB GpuRegistry entries");
 		}
+
+		// W6-1 (821a54b8d / TEST-H-01): FrameSeal Era 1 (initial provider bind) MUST preserve frame-1
+		// SkeletonMemo entries (keepFrames >= 1) and CodingEvidence::GpuRegistry entries, whereas Era >= 2
+		// (a genuine resync Indicator era transition) MUST clear both for that host while leaving a second host untouched.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FrameSealEra1PreservesMemoAndGpuRegistryWhileEra2ClearsHost)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FrameSealEra1PreservesMemoAndGpuRegistryWhileEra2ClearsHost)
+		{
+			uint64_t clockUs = 1000000ull;
+			TempCfg cfg("");
+			SkeletonModule sk(cfg.Loader(), [&clockUs]() { return clockUs; });
+			sk.SetWorkerThreadsForTesting(false);
+			ResyncExtension resync;
+			FakeRenderer rendA, rendB;
+			const void* hostA = &rendA;
+			const void* hostB = &rendB;
+			HostTeardownGuard guard{ sk, { hostA, hostB } };
+
+			struct RegistryCleanup
+			{
+				const void* a;
+				const void* b;
+				~RegistryCleanup()
+				{
+					VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(a);
+					VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(b);
+				}
+			} regGuard{ hostA, hostB };
+
+			SendResyncSettings(resync, hostA, "off", 0);
+			SendLife(sk, hostA, RE::Lifecycle::GpuCreated);
+			SendLife(sk, hostA, RE::Lifecycle::SettingsApplied, 0);
+			SendFlush(resync, sk, hostA, 1);
+
+			// Before the first resync.OnFrame(Begin), FrameSeal has not yet sealed Era 1 (Eras() == 0).
+			VpSeal::FrameSeal* sealA = ResyncExtension::SealFor(hostA);
+			Assert::IsNotNull(sealA, L"hostA FrameSeal must exist");
+			Assert::AreEqual(0u, sealA->Eras(), L"precondition: Era 1 has not sealed yet");
+
+			// Populate hostA's SkeletonMemo (with keepFrames >= 1) AND GpuRegistry for hostA & hostB BEFORE Era 1 seals.
+			const Vpv::Skeleton::FrameMemo fmA = sk.MemoFor(hostA, 1u);
+			Assert::IsTrue(fmA.Valid(), L"hostA SkeletonMemo must be ready");
+			int p0Fills = 0;
+			VpSkeleton::OwnerFill fill;
+			fill.historyFrames = 2;
+			fill.fill = [&p0Fills](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool
+			{
+				++p0Fills;
+				out.bytes = { 0x11, 0x22, 0x33, 0x44 };
+				return true;
+			};
+			Assert::IsTrue(fmA.memo->RegisterOwnerFill(VpSkeleton::kP0RebaseDecision, VpSkeleton::AcquireForm::Cpu,
+				"scaling/rebase", fill) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			VpSkeleton::QueueWindow w;
+			w.back = 2;
+			w.ahead = 1;
+			w.current = 1;
+			fmA.memo->SetWindow(w);
+			const VpSkeleton::AcquireResult fill1 = fmA.memo->Acquire(VpSkeleton::kP0RebaseDecision, 1u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(fill1.Ok() && fill1.status == VpSkeleton::AcquireStatus::FilledAtRead);
+			Assert::AreEqual(1, p0Fills);
+
+			VpUnit::CodingEvidence::GpuBlockOutput sentinelA;
+			sentinelA.blockTex = reinterpret_cast<void*>(uintptr_t(0x4444));
+			sentinelA.periodTex = reinterpret_cast<void*>(uintptr_t(0x5555));
+			sentinelA.seq = 1u;
+			sentinelA.epoch = 1u;
+			sentinelA.width = 64u;
+			sentinelA.height = 48u;
+			VpUnit::CodingEvidence::GpuBlockOutput sentinelB = sentinelA;
+			sentinelB.blockTex = reinterpret_cast<void*>(uintptr_t(0x6666));
+			auto& reg = VpUnit::CodingEvidence::GpuRegistry::Instance();
+			reg.Publish(hostA, sentinelA);
+			reg.Publish(hostB, sentinelB);
+			VpUnit::CodingEvidence::GpuBlockOutput probe;
+			Assert::IsTrue(reg.Find(hostA, 1u, 1u, &probe));
+			Assert::IsTrue(reg.Find(hostB, 1u, 1u, &probe));
+
+			// 1. Seal Era 1 on frame 2: FrameSeal invokes providers with Eras() == 1.
+			//    Both SkeletonMemo entry (seq 1) and hostA GpuRegistry entry MUST survive Era 1!
+			std::vector<uint16_t> luma(64u * 48u, 512u);
+			SourceFrameView sv;
+			sv.seq = 2u; sv.luma = luma.data(); sv.width = 64u; sv.height = 48u; sv.strideSamples = 64u; sv.msbShift = 6;
+			Tap::Deliver(hostA, sv);
+			RE::FrameContext bc;
+			bc.host = hostA;
+			bc.phase = RE::FramePhase::Begin;
+			bc.seq = 2;
+			resync.OnFrame(bc);
+			Assert::AreEqual(1u, sealA->Eras(), L"first FrameSeal::Seal must advance to Era 1");
+			const VpSkeleton::AcquireResult afterEra1 = fmA.memo->Acquire(VpSkeleton::kP0RebaseDecision, 1u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(afterEra1.Ok() && afterEra1.status == VpSkeleton::AcquireStatus::Reused,
+				L"821a54b8d: Era 1 provider bind must preserve frame-1 SkeletonMemo entry");
+			Assert::AreEqual(1, p0Fills, L"Era 1 must not trigger a second fill");
+			Assert::IsTrue(reg.Find(hostA, 1u, 1u, &probe),
+				L"821a54b8d: Era 1 provider bind must preserve hostA CodingEvidence::GpuRegistry entry");
+			Assert::IsTrue(reg.Find(hostB, 1u, 1u, &probe));
+
+			// 2. Negative control (Era 2 true discontinuity): grow queue capacity so VpResync::Shadow builds a
+			//    brand-new Indicator era; FrameSeal::Seal invokes providers with Eras() == 2 (> 1u), which MUST
+			//    clear BOTH SkeletonMemo and CodingEvidence::GpuRegistry for hostA while leaving hostB untouched!
+			RE::QueueFacts growFlush;
+			growFlush.host = hostA;
+			growFlush.kind = RE::QueueEvent::Flush;
+			growFlush.generation = 2;
+			growFlush.frames = 128;
+			growFlush.text = "era2-test";
+			resync.OnQueue(growFlush);
+
+			bc.seq = 3;
+			resync.OnFrame(bc);
+			Assert::AreEqual(2u, sealA->Eras(), L"new Indicator era must advance FrameSeal to Era 2");
+			Assert::IsFalse(reg.Find(hostA, 1u, 1u, &probe),
+				L"negative control: Era 2 discontinuity MUST clear hostA CodingEvidence::GpuRegistry");
+			Assert::IsTrue(reg.Find(hostB, 1u, 1u, &probe),
+				L"negative control: Era 2 discontinuity on hostA must leave hostB GpuRegistry untouched");
+			const VpSkeleton::AcquireResult afterEra2 = fmA.memo->Acquire(VpSkeleton::kP0RebaseDecision, 1u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(afterEra2.Ok() && afterEra2.status == VpSkeleton::AcquireStatus::FilledAtRead,
+				L"negative control: Era 2 discontinuity MUST clear hostA SkeletonMemo so seq 1 is no longer Reused");
+			Assert::AreEqual(2, p0Fills, L"negative control: seq 1 must refill after Era 2 cleared SkeletonMemo");
+		}
 	};
 }
