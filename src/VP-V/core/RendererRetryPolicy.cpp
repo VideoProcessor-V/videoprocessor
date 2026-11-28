@@ -3,6 +3,10 @@
 
 #include <VP-V/gui/RendererRetryPolicy.h>
 
+const uint32_t RendererFailureRetryMaxAttempts = 10u;
+const uint32_t ShutdownBlockedRetirementDeadlineMs = 10000u;
+const uint32_t ShutdownLedRestoreTimeoutMs = 3000u;
+
 uint32_t RendererFailureRetryDelayMs(uint32_t attempt)
 {
 	return attempt == 0 ? 2000u :
