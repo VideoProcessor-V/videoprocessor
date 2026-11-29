@@ -2506,6 +2506,8 @@ namespace TdV2
 				acSparsityPi0 = RampMath::Clamp01(sig.acSparsityPi0);
 			if (sig.hasBidirAsymmetry && std::isfinite(sig.bidirAsymmetryRatio))
 				bidirAsymmetryRatio = RampMath::Clamp01(sig.bidirAsymmetryRatio);
+			if (sig.hasSkipGrainFreeze && std::isfinite(sig.skipGrainFreezeFrac))
+				skipGrainFreezeFrac = RampMath::Clamp01(sig.skipGrainFreezeFrac);
 		}
 
 		void ApplyGpuForensicSummary(const ForensicPeakV2Config& cfg, double innovationWindowMedian = 0.0)
@@ -2694,12 +2696,14 @@ namespace TdV2
 			, forensicCfg_(forensicCfg)
 		{
 			cadenceLock_.Configure(forensicCfg_);
+			twoSidedLock_.Configure(forensicCfg_);
 		}
 
 		void SetForensicConfig(const ForensicPeakV2Config& cfg)
 		{
 			forensicCfg_ = cfg;
 			cadenceLock_.Configure(forensicCfg_);
+			twoSidedLock_.Configure(forensicCfg_);
 		}
 		const ForensicPeakV2Config& ForensicConfig() const { return forensicCfg_; }
 		const ForensicGopCadenceLock& CadenceLock() const { return cadenceLock_; }
@@ -2737,6 +2741,7 @@ namespace TdV2
 			}
 			window_.clear();
 			cadenceLock_.ResetAll();
+			twoSidedLock_.ResetAll();
 			innovationHistory_.clear();
 			hasEmittedSeq_ = false;
 			lastEmittedSeq_ = 0;
@@ -2811,6 +2816,7 @@ namespace TdV2
 				}
 				window_.clear();
 				cadenceLock_.OnResync();
+				twoSidedLock_.OnResync();
 				innovationHistory_.clear();
 				const bool emitNow = (leadFrames_ == 0);
 				WindowEntry entry{};
@@ -2822,6 +2828,7 @@ namespace TdV2
 					if (ev.isPulldownRepeat || IsExactCopy(ev, cf))
 					{
 						cadenceLock_.OnPulldownRepeat();
+						twoSidedLock_.OnPulldownRepeat();
 					}
 					else
 					{
@@ -2829,6 +2836,11 @@ namespace TdV2
 						bool wasSeed = false;
 						const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
 						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
+						if (PhaseCorrectCues())
+						{
+							bool seed2 = false;
+							twoSidedLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, seed2, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
+						}
 						entry.hasUniqueIdx = true;
 						entry.isPostCutIFrameSeed = false; // NEVER seed on resync/seek
 					}
@@ -2866,6 +2878,7 @@ namespace TdV2
 				}
 				window_.clear();
 				cadenceLock_.OnHardCut();
+				twoSidedLock_.OnHardCut();
 				innovationHistory_.clear();
 
 				const bool emitNow = (leadFrames_ == 0);
@@ -2878,6 +2891,7 @@ namespace TdV2
 					if (ev.isPulldownRepeat || IsExactCopy(ev, cf))
 					{
 						cadenceLock_.OnPulldownRepeat();
+						twoSidedLock_.OnPulldownRepeat();
 					}
 					else
 					{
@@ -2885,6 +2899,11 @@ namespace TdV2
 						bool wasSeed = false;
 						const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
 						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
+						if (PhaseCorrectCues())
+						{
+							bool seed2 = false;
+							twoSidedLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, seed2, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
+						}
 						entry.hasUniqueIdx = true;
 						entry.isPostCutIFrameSeed = wasSeed;
 					}
@@ -2917,13 +2936,17 @@ namespace TdV2
 			{
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::FlashFrameAbstained, "P4 flash abstained in TdV2FrameRoleDetector");
+				FlushPendingLockSample(nullptr);
 				cadenceLock_.OnFlash();
+				twoSidedLock_.OnFlash();
 			}
 			else if (ev.isFade)
 			{
 				if (forensicCfg_.enableForensicGopPeakV2 && standIns != nullptr)
 					standIns->Engage(StandInKind::CadenceSuspendedFade, "U7 fade suspended forensic cadence lock");
+				FlushPendingLockSample(nullptr);
 				cadenceLock_.OnFade();
+				twoSidedLock_.OnFade();
 			}
 			else
 			{
@@ -2931,6 +2954,7 @@ namespace TdV2
 				if (ev.isPulldownRepeat || IsExactCopy(ev, copyFlags))
 				{
 					cadenceLock_.OnPulldownRepeat();
+					twoSidedLock_.OnPulldownRepeat();
 				}
 				else if (forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock)
 				{
@@ -2940,6 +2964,12 @@ namespace TdV2
 					newEntry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
 					newEntry.hasUniqueIdx = true;
 					newEntry.isPostCutIFrameSeed = wasSeed;
+					if (PhaseCorrectCues())
+					{
+						// The previous unique frame's two-sided sample is complete now; this frame's waits for its successor.
+						FlushPendingLockSample(&ev);
+						newEntry.lockPending = true;
+					}
 				}
 			}
 
@@ -3053,6 +3083,7 @@ namespace TdV2
 			uint64_t uniqueIdx = 0;
 			bool hasUniqueIdx = false;
 			bool isPostCutIFrameSeed = false;
+			bool lockPending = false; // TD-ROLES phase-correct cues: lock sample waits for the successor
 		};
 
 		void RecordInnovationSample(const FrameRoleEvidence& e)
@@ -3092,6 +3123,125 @@ namespace TdV2
 				return RampMath::Clamp01(e.gpuForensicSummary.acSparsityPi0);
 			return -1.0;
 		}
+
+		bool PhaseCorrectCues() const
+		{
+			return forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock && forensicCfg_.enablePhaseCorrectTemporalCues;
+		}
+
+		double FreezeFracOf(const FrameRoleEvidence& e) const
+		{
+			if (std::isfinite(e.skipGrainFreezeFrac) && e.skipGrainFreezeFrac >= 0.0)
+				return e.skipGrainFreezeFrac;
+			if (e.gpuForensicSummary.valid && std::isfinite(e.gpuForensicSummary.skipGrainFreezeFrac) && e.gpuForensicSummary.skipGrainFreezeFrac >= 0.0)
+				return RampMath::Clamp01(e.gpuForensicSummary.skipGrainFreezeFrac);
+			return -1.0;
+		}
+
+		double RawInnovationOf(const FrameRoleEvidence& e) const
+		{
+			if (std::isfinite(e.rawInnovationRatio) && e.rawInnovationRatio >= 0.0)
+				return e.rawInnovationRatio;
+			if (e.gpuForensicSummary.valid && std::isfinite(e.gpuForensicSummary.innovationResetRatio) && e.gpuForensicSummary.innovationResetRatio >= 0.0)
+				return e.gpuForensicSummary.innovationResetRatio;
+			return -1.0;
+		}
+
+		// TD-ROLES phase-correct score of `e` given its successor `next` (enablePhaseCorrectTemporalCues): the composite
+		// with the grain-freeze cue (1 - freeze) and the innovation cue replaced by min(cue(t), cue(t + 1)), each change
+		// divided by the composite's cue count. Without a usable successor or cue it is EffectiveScore(e).
+		double TwoSidedScore(const FrameRoleEvidence& e, const FrameRoleEvidence& next) const
+		{
+			const double base = EffectiveScore(e);
+			const int cues = e.forensicActiveCueCount;
+			if (!e.hasForensicScore || cues <= 0)
+				return base;
+			double delta = 0.0;
+			if (forensicCfg_.enableSkipGrainFreeze)
+			{
+				const double f0 = FreezeFracOf(e);
+				const double f1 = FreezeFracOf(next);
+				if (f0 >= 0.0 && f1 >= 0.0)
+				{
+					const double cue0 = RampMath::Clamp01(1.0 - f0);
+					const double cue1 = (std::min)(cue0, RampMath::Clamp01(1.0 - f1));
+					delta += cue1 - cue0;
+				}
+			}
+			if (forensicCfg_.enableInnovationBidir)
+			{
+				const double r0 = RawInnovationOf(e);
+				const double r1 = RawInnovationOf(next);
+				if (r0 >= 0.0 && r1 >= 0.0)
+				{
+					// The innovation cue EffectiveScore used (median-normalised when it could be), then the same with
+					// the two-sided ratio min(r(t), r(t + 1)).
+					const double innovMed = CurrentInnovationMedian();
+					const bool normalised = innovMed > kRoleNumFloor && r0 > 0.0;
+					const double med = normalised ? innovMed : 0.0;
+					const double cue0 = NormalizeInnovationCue(r0, med);
+					const double cue1 = NormalizeInnovationCue((std::min)(r0, r1), med);
+					delta += cue1 - cue0;
+				}
+			}
+			return RampMath::Clamp01(base + delta / static_cast<double>(cues));
+		}
+
+		// Index of the next unique frame after window index i (skipping fades, flashes and copies), or SIZE_MAX when
+		// none is in the window or a cut / resync lies between.
+		size_t NextUniqueIndex(size_t i) const
+		{
+			for (size_t j = i + 1; j < window_.size(); ++j)
+			{
+				const FrameRoleEvidence& we = window_[j].ev;
+				if (we.isCut || we.isResyncOrDiscontinuity)
+					return SIZE_MAX;
+				uint8_t cf = 0;
+				if (we.isFade || we.isFlash || we.isPulldownRepeat || IsExactCopy(we, cf))
+					continue;
+				return j;
+			}
+			return SIZE_MAX;
+		}
+
+		// The score the window ranking and the target record use: EffectiveScore, or its phase-correct two-sided form.
+		double ScoreAt(size_t i) const
+		{
+			const FrameRoleEvidence& e = window_[i].ev;
+			if (!PhaseCorrectCues() || cadenceLock_.IsLocked() || twoSidedLock_.IsLocked())
+				return EffectiveScore(e);
+			const size_t j = NextUniqueIndex(i);
+			return (j == SIZE_MAX) ? EffectiveScore(e) : TwoSidedScore(e, window_[j].ev);
+		}
+
+		// Push the pending (lockPending) window entry's sample into the two-sided lock: two-sided against `next` when
+		// given, else one-sided. The entry's unique index comes from the primary lock (same order, same events).
+		void FlushPendingLockSample(const FrameRoleEvidence* next)
+		{
+			if (!PhaseCorrectCues())
+				return;
+			for (size_t i = window_.size(); i-- > 0;)
+			{
+				WindowEntry& we = window_[i];
+				if (!we.lockPending)
+					continue;
+				we.lockPending = false;
+				bool wasSeed = false;
+				const double alignedSc = we.ev.hasAlignedSharpness ? we.ev.alignedSharpnessScore : -1.0;
+				const double sc = (next != nullptr) ? TwoSidedScore(we.ev, *next) : EffectiveScore(we.ev);
+				twoSidedLock_.PushUniqueFrame(sc, we.ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(we.ev), LockBidir(we.ev));
+				return;
+			}
+		}
+
+		// The two-sided lock is used when it is held and separates the cadence better than the one-sided lock.
+		bool UseTwoSidedLock() const
+		{
+			return PhaseCorrectCues() && twoSidedLock_.IsLocked() &&
+			       (!cadenceLock_.IsLocked() || twoSidedLock_.LockSeparationZ() > cadenceLock_.LockSeparationZ());
+		}
+
+		const ForensicGopCadenceLock& ActiveLock() const { return UseTwoSidedLock() ? twoSidedLock_ : cadenceLock_; }
 
 		// TD-ROLES: the bidirectional-asymmetry sample for the lock (-1 = none), from the evidence or the GPU hook.
 		double LockBidir(const FrameRoleEvidence& e) const
@@ -3138,10 +3288,11 @@ namespace TdV2
 		{
 			if (forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock)
 			{
-				dec.cadenceLocked = cadenceLock_.IsLocked();
-				dec.lockedGopPeriod = cadenceLock_.LockedPeriod();
-				dec.lockedGopPhase = cadenceLock_.LockedPhase();
-				dec.lockedSecondaryPhase = cadenceLock_.SecondaryPhase();
+				const ForensicGopCadenceLock& lk = ActiveLock();
+				dec.cadenceLocked = lk.IsLocked();
+				dec.lockedGopPeriod = lk.LockedPeriod();
+				dec.lockedGopPhase = lk.LockedPhase();
+				dec.lockedSecondaryPhase = lk.SecondaryPhase();
 			}
 		}
 
@@ -3210,7 +3361,7 @@ namespace TdV2
 			r.seq = target.seq;
 			r.leadUsed = leadUsed;
 			r.causal = (leadUsed == 0) ? 1u : 0u;
-			const double tScore = EffectiveScore(target);
+			const double tScore = ScoreAt(targetIdx);
 			r.score = static_cast<float>(tScore);
 			r.stepMean = ToQ88(target.stepMean);
 			r.stepP90 = ToQ88(target.stepP90);
@@ -3284,7 +3435,7 @@ namespace TdV2
 				uint8_t cf = 0;
 				if (i != targetIdx && (we.isPulldownRepeat || IsExactCopy(we, cf)))
 					continue;
-				const double sc = EffectiveScore(we);
+				const double sc = ScoreAt(i);
 				uniqueScores.push_back(sc);
 				if (i < targetIdx)
 				{
@@ -3417,10 +3568,10 @@ namespace TdV2
 			// dropped and the AlignedSharpness veto below does not apply (the lock's own intrinsic tests confirmed the phase).
 			const bool onLockedPeakPhase = forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
 			                             forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx &&
-			                             cadenceLock_.LockPeakMean() >= 0.0 && cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx);
+			                             ActiveLock().LockPeakMean() >= 0.0 && ActiveLock().IsPeakPhase(targetEntry.uniqueIdx);
 			if (!isPeak && !isValley &&
 			    forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
-			    targetEntry.hasUniqueIdx && cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx) &&
+			    targetEntry.hasUniqueIdx && ActiveLock().IsPeakPhase(targetEntry.uniqueIdx) &&
 			    (tScore >= medScore - quantScoreFloor || onLockedPeakPhase))
 			{
 				isPeak = true;
@@ -3462,10 +3613,10 @@ namespace TdV2
 			// of that phase) is demoted to Reference. Cadence-phase Peaks and cue-strong off-cadence Peaks are kept
 			// (x265 adaptive B placement: a real off-cadence P keeps its Peak).
 			if (isPeak && !dec.cadencePromotedPeak && forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
-			    forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx && cadenceLock_.IsLocked() &&
-			    cadenceLock_.LockPeakMean() >= 0.0 && !cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx))
+			    forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx && ActiveLock().IsLocked() &&
+			    ActiveLock().LockPeakMean() >= 0.0 && !ActiveLock().IsPeakPhase(targetEntry.uniqueIdx))
 			{
-				const double strongFloor = cadenceLock_.LockPeakMean() - cadenceLock_.LockPeakSd();
+				const double strongFloor = ActiveLock().LockPeakMean() - ActiveLock().LockPeakSd();
 				if (tScore < strongFloor)
 				{
 					isPeak = false;
@@ -3500,6 +3651,8 @@ namespace TdV2
 		uint8_t leadFrames_ = kMaxLeadFrames;
 		ForensicPeakV2Config forensicCfg_{};
 		ForensicGopCadenceLock cadenceLock_{};
+		// TD-ROLES phase-correct cues: the same lock fed with the two-sided samples (idle unless the field is on).
+		ForensicGopCadenceLock twoSidedLock_{};
 		std::deque<double> innovationHistory_;
 		std::deque<WindowEntry> window_;
 		std::array<uint64_t, static_cast<size_t>(AbstainReason::Count)> abstainCounts_{};
