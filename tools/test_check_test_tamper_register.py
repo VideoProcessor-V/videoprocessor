@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -27,6 +28,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REAL_BASE = getattr(T, "LEGACY_BASE", "fc757b1bc985d8ddde84a31b970ef41c60dff705")
 REAL_TIP = getattr(T, "LEGACY_TIP", "57f9a545acec61dc501b1b905d4780afa2b43b1b")
 REG = "docs/audit/waiver-register.json"
+AUTO = object()
 
 
 def committed_register():
@@ -54,6 +56,7 @@ class RegisterRepo(unittest.TestCase):
         self._saved = (getattr(T, "LEGACY_BASE", None), getattr(T, "LEGACY_TIP", None))
         self.r = tempfile.mkdtemp()
         self.gate = tempfile.mkdtemp()
+        self.grants = {}
         self._g("init", "-q")
         os.makedirs(os.path.join(self.r, "tools"))
         os.makedirs(os.path.join(self.r, "docs", "audit"))
@@ -97,10 +100,32 @@ class RegisterRepo(unittest.TestCase):
         return {"id": wid, "grantor": grantor, "date": "2026-11-29", "reason": "test", "finding": "test",
                 "grant_record": "waiver-grants/%s.md" % wid, "status": "granted"}
 
-    def _grant(self, wid, body=None):
+    def _grant(self, wid, body=None, commits=AUTO):
+        """Record a grant file; _run writes it. commits: AUTO = a "Commits:" line listing every commit whose trailer names
+        wid at run time (the coordinator lists the commits it reviewed), a list of shas, or None for no Commits line."""
+        self.grants[wid] = (body if body is not None else "GRANT %s\nGrantor: coordinator (test), 2026-11-29\nBasis: test\n" % wid,
+                            commits)
+        self._write_grants()
+
+    def _trailer_commits(self, wid):
+        raw = self._g("log", "--all", "--format=%H%x1f%B%x1e")
+        out = []
+        for chunk in raw.split("\x1e"):
+            chunk = chunk.strip("\n")
+            if chunk:
+                sha, body = chunk.split("\x1f", 1)
+                if re.search(r"^" + re.escape(wid) + r"(\s*:.*)?\s*$", body, re.M):
+                    out.append(sha)
+        return out
+
+    def _write_grants(self):
         os.makedirs(os.path.join(self.gate, "waiver-grants"), exist_ok=True)
-        with open(os.path.join(self.gate, "waiver-grants", wid + ".md"), "w") as fh:
-            fh.write(body if body is not None else "GRANT %s\nGrantor: coordinator (test), 2026-11-29\nBasis: test\n" % wid)
+        for wid, (body, commits) in self.grants.items():
+            if commits is AUTO:
+                commits = self._trailer_commits(wid)
+            text = body if commits is None else body + "Commits: %s\n" % ", ".join(commits)
+            with open(os.path.join(self.gate, "waiver-grants", wid + ".md"), "w") as fh:
+                fh.write(text)
 
     def _write_register(self):
         with open(os.path.join(self.r, REG), "w", newline="\n") as fh:
@@ -115,8 +140,9 @@ class RegisterRepo(unittest.TestCase):
         self._write("tools/check_a.py", "x=%s\n" % value)
         return self._commit(msg)
 
-    def _run(self, rng=None, strict=True):
-        argv = ["--root", self.r, "--range", rng or (self.land + "..HEAD"), "--gate-root", self.gate] + (["--strict"] if strict else [])
+    def _run(self, rng=None, strict=True, gate=None):
+        self._write_grants()
+        argv = ["--root", self.r, "--range", rng or (self.land + "..HEAD"), "--gate-root", gate or self.gate] + (["--strict"] if strict else [])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = T.main(argv)
@@ -193,13 +219,100 @@ class RedAtBaseTests(RegisterRepo):
 
     def test_late_waiver_counts_only_from_a_resolving_commit(self):
         bad = self._edit("unwaived checker edit", 3)
-        self._commit("late\n\nWAIVER-LATE-X: not registered\nWaives: " + bad[:9], allow_empty=True)
+        late = self._commit("late\n\nWAIVER-LATE-X: not registered\nWaives: " + bad[:9], allow_empty=True)
         self.assertEqual(self._run()[0], 1)
         self._register_commit(self._granted("WAIVER-LATE-X"))
-        self._grant("WAIVER-LATE-X")
+        self._grant("WAIVER-LATE-X", commits=[late, bad])  # the grant names the waiving AND the waived commit
         rc, out = self._run()
         self.assertEqual(rc, 0, out)
         self.assertIn("late 1", out)
+
+
+class AuditRound1Tests(RegisterRepo):
+    """B1 audit round 1 (11-29): grants are bound to the commits they name; revocations and refusals fail closed; the
+    gate root lies outside the repository; legacy shas lie inside W2-W6; duplicate JSON keys are refused."""
+
+    def test_granted_id_copied_onto_an_unlisted_commit_is_flagged(self):
+        self._register_commit(self._granted("WAIVER-G"))
+        first = self._edit("granted change\n\nWAIVER-G: reviewed", 3)
+        self._grant("WAIVER-G", commits=[first])
+        self.assertEqual(self._run()[0], 0)
+        self._edit("unrelated change\n\nWAIVER-G: copied", 4)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Commits: line does not list", out)
+
+    def test_waives_line_pointing_at_an_unlisted_commit_is_flagged(self):
+        self._register_commit(self._granted("WAIVER-G"))
+        bad = self._edit("unwaived checker edit", 3)
+        late = self._commit("late\n\nWAIVER-G: reviewed\nWaives: " + bad[:9], allow_empty=True)
+        self._grant("WAIVER-G", commits=[late])  # the waiving commit is granted, the waived one is not named
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("waiving commit's grant Commits: line does not", out)
+        self._grant("WAIVER-G", commits=[late, bad])
+        self.assertEqual(self._run()[0], 0)
+
+    def test_commits_line_forms(self):
+        self._register_commit(self._granted("WAIVER-G"))
+        sha = self._edit("granted change\n\nWAIVER-G: reviewed", 3)
+        for commits, want in (([sha[:9]], 0), ([sha], 0), ([sha[:8]], 1), (["0123456789"], 1), (None, 1),
+                              (["%s, %s" % (sha[:12], self.land)], 0), (["zzzzzzzzz"], 1)):
+            self._grant("WAIVER-G", commits=commits)
+            rc, out = self._run()
+            self.assertEqual(rc, want, (commits, out))
+
+    def test_revocation_and_refusal_lines_fail_closed(self):
+        self._register_commit(self._granted("WAIVER-G"))
+        self._edit("granted change\n\nWAIVER-G: reviewed", 3)
+        base = "GRANT WAIVER-G\nGrantor: coordinator\n"
+        for line in ("Revoked WAIVER-G", "  REVOKED by the coordinator", "**REVOKED**", "- REVOKED WAIVER-G", "# REVOKED",
+                     "Status: REVOKED", "**Status:** revoked 11-29", "> REVOKED", "REJECTED", "NOT GRANTED", "Denied WAIVER-G"):
+            self._grant("WAIVER-G", base + line + "\n")
+            rc, out = self._run()
+            self.assertEqual(rc, 1, line)
+        for line in ("Basis: The revoked M1M2 grant has no entry.", "REVOKED WAIVER-OTHER", "Note: REVOKED elsewhere"):
+            self._grant("WAIVER-G", base + line + "\n")
+            self.assertEqual(self._run()[0], 0, line)
+
+    def test_refusal_wording_on_the_grant_line_is_not_a_grant(self):
+        self._register_commit(self._granted("WAIVER-G"))
+        self._edit("granted change\n\nWAIVER-G: reviewed", 3)
+        for first in ("REJECTED: GRANT WAIVER-G", "Don't GRANT WAIVER-G", "Never GRANT WAIVER-G", "GRANT WAIVER-G? Declined.",
+                      "Requested: GRANT WAIVER-G"):
+            self._grant("WAIVER-G", first + "\nGrantor: coordinator\n")
+            self.assertEqual(self._run()[0], 1, first)
+        for grantor in ("Grantor: coder\nGrantor: coordinator", "Grantor: coordinator to decide; draft by coder"):
+            self._grant("WAIVER-G", "GRANT WAIVER-G\n" + grantor + "\n")
+            self.assertEqual(self._run()[0], 1, grantor)
+
+    def test_gate_root_inside_the_repository_is_an_error(self):
+        self._register_commit(self._granted("WAIVER-G"))
+        self._edit("granted change\n\nWAIVER-G: reviewed", 3)
+        inside = os.path.join(self.r, "gate")
+        os.makedirs(os.path.join(inside, "waiver-grants"))
+        with open(os.path.join(inside, "waiver-grants", "WAIVER-G.md"), "w") as fh:
+            fh.write("GRANT WAIVER-G\nGrantor: coordinator\nCommits: %s\n" % self._g("rev-parse", "HEAD").strip())
+        rc, out = self._run(gate=inside)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("inside the repository", out)
+        self.assertEqual(self._run(gate=self.r)[0], 2)
+
+    def test_legacy_sha_outside_w2_w6_is_an_error(self):
+        late = self._edit("post-landing change\n\nWAIVER-OLD: smuggled", 3)
+        self.entries[0]["commits"][late] = "legacy - triaged (MECHANICAL)"
+        self._register_commit()
+        rc, out = self._run()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("outside", out)
+
+    def test_duplicate_json_keys_are_an_error(self):
+        with open(os.path.join(self.r, REG), "w", newline="\n") as fh:
+            fh.write('{"legacy_range": {"base": "%s", "tip": "%s"}, "entries": [{"id": "WAIVER-T-REG", "grantor": "coordinator",'
+                     ' "date": "2026-11-29", "reason": "r", "finding": "f", "grant_record": "waiver-grants/WAIVER-T-REG.md",'
+                     ' "status": "requested", "status": "granted"}]}' % (self.base, self.tip))
+        self._commit("dup keys\n\nWAIVER-T-REG: x")
+        self.assertEqual(self._run()[0], 2)
 
 
 class PassingTests(RegisterRepo):
@@ -214,7 +327,7 @@ class PassingTests(RegisterRepo):
 
     def test_owner_grant_and_grant_with_conditions_waive(self):
         self._register_commit(self._granted("WAIVER-OWN", grantor="owner"))
-        self._grant("WAIVER-OWN", "GRANT-WITH-CONDITIONS WAIVER-OWN\nGrantor: owner, 2026-11-29\n")
+        self._grant("WAIVER-OWN", "GRANT-WITH-CONDITIONS WAIVER-OWN\nGrantor: owner, 2026-11-29\n")  # + Commits (AUTO)
         self._edit("checker edit\n\nWAIVER-OWN: owner granted", 3)
         self.assertEqual(self._run()[0], 0)
 
@@ -231,7 +344,8 @@ class PassingTests(RegisterRepo):
         self.assertEqual(self._run()[0], 2)
 
 
-# Verbatim copies (hermetic fixtures, no skip) of two real gate-root files, taken 2026-11-29 ~08:50.
+# Verbatim copies (hermetic fixtures, no skip) of two real gate-root files, taken 2026-11-29 ~08:50. The tests append the
+# "Commits:" line (AUTO) that the coordinator adds to every grant file after B1 audit round 1.
 # Source: <gate root>/waiver-grants/WAIVER-B1-REGISTER.md (a valid grant whose Basis mentions "revoked" in prose).
 REAL_B1_REGISTER_GRANT = (
     "GRANT WAIVER-B1-REGISTER\n"
@@ -272,7 +386,7 @@ class RevokedAnchorTests(RegisterRepo):
         self._edit("checker edit\n\nWAIVER-DVFID-REVIEW-M1M2: revoked", 3)
         rc, out = self._run()
         self.assertEqual(rc, 1, out)
-        self.assertIn("REVOKED verdict line", out)
+        self.assertIn("REVOKED line", out)
         # only the anchored id line, without the dated prose-start line, still revokes
         self._grant("WAIVER-DVFID-REVIEW-M1M2", REAL_M1M2_REVOKED.replace("REVOKED 2026-11-29", "Revoked on 2026-11-29"))
         self.assertEqual(self._run()[0], 1)
