@@ -1185,7 +1185,8 @@ inline void AppendGrainLevelProduct(std::vector<ProductDecl>& decls)
     PadReservedUntil(decls, kP10gGrainLevel);
     decls.push_back(p);
     PadReservedUntil(decls, kCameraFitField);
-    AppendCameraFitFieldProduct(decls); AppendFaceMaskProduct(decls);   // + face.mask id 37 (out of line)
+    AppendCameraFitFieldProduct(decls);
+    AppendFaceMaskProduct(decls);   // face.mask id 37 (defined out of line, FaceMaskCatalog.cpp)
     PadReservedUntil(decls, kSkeletonProductEnd);
 }
 

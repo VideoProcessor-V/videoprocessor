@@ -121,7 +121,7 @@ inline const std::vector<ServiceProductRow>& ServiceProductRows()
 }
 
 // face.mask (id 37, brief C): its owner row, reader rows and unwired rows are defined out of line by the owning unit
-// (input/source_analysis/face/FaceMaskCatalog.cpp) and joined on the existing lines below (hook-lines tu rule, coordinator 11-29).
+// (input/source_analysis/face/FaceMaskCatalog.cpp) and called from ProductRows, ConsumerRows and UnwiredConsumers below.
 std::vector<ProductRow> WithFaceMaskRow(std::vector<ProductRow> rows);
 inline const std::vector<ProductRow>& ProductRows()
 {
@@ -424,7 +424,8 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
                             { kEdgeMap, kP11RegionBlockStats, kP2VectorPair, kP7CameraFit }, own, "product.focus_map"));
         r.push_back(MakeRow(31, "temporal detail (focus map)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 24,
                             { kFocusMap }, own, "product.focus_map"));
-        r.back().family = "temporal detail"; AppendFaceMaskConsumerRows(r);   // + face.mask readers, rows 32-36 (out of line)
+        r.back().family = "temporal detail";
+        AppendFaceMaskConsumerRows(r);   // face.mask readers, rows 32-36 (defined out of line, FaceMaskCatalog.cpp)
         // VectorDemand consumers: ids and reads from VectorDemandProducts.h
         for (int i = 0; i < VectorDemand::kConsumerCount; ++i) {
             const VectorDemand::Consumer c = VectorDemand::ConsumerAt(i);
