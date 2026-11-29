@@ -2579,7 +2579,7 @@ namespace Vpv
         upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("catmull_rom")), QStringLiteral("Catmull-Rom"));
         upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("mitchell")), QStringLiteral("Mitchell"));
         upscaleSafe->setToolTip(QStringLiteral(
-            "The soft, non-ringing branch the hybrid leans on for motion, grain and coded noise (default: hermite). "
+            "The soft, non-ringing branch the hybrid leans on for motion, grain and coded noise (default: catmull_rom). "
             "Used at both placements (end of chain and 4K route)."));
         auto* upscaleSharpAntiring = addText(QStringLiteral("Sharp branch anti-ringing (0 to 1)"),
             QStringLiteral("upscale_sharp_antiring"));

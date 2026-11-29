@@ -83,7 +83,7 @@
     "upscale_route": "off",
     "upscale_route_target": "3840x2160",
     "upscale_sharp": "lanczos3",
-    "upscale_safe": "hermite",
+    "upscale_safe": "catmull_rom",
     "adaptive_grain_map": "on",
     "ssim_bitrate_aware": "on",
     "ssim_residual_stabilise": "on",

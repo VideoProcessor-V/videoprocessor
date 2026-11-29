@@ -1296,7 +1296,7 @@
           "adaptive_downscale": "off",
           "adaptive_upscale": "off",
           "upscale_sharp": "lanczos3",
-          "upscale_safe": "hermite",
+          "upscale_safe": "catmull_rom",
           "upscale_sharp_antiring": "0.5",
           "ssim_bitrate_aware": "off",
           "downscale_light": "linear",

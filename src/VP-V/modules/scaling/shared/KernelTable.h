@@ -127,7 +127,7 @@ namespace ScalerKernels
 	// hermite. The sharp kernels (Lanczos, ewa_lanczossharp) are not.
 	bool IsAliasSafeKind(const Spec& s);
 
-	constexpr const char* kDefaultAliasSafeToken = "hermite";   // THE soft default token (opus review M-2): every holder reads it
+	constexpr const char* kDefaultAliasSafeToken = "catmull_rom";   // THE soft default (M-2; owner OD 11-29 ~09:00 Catmull-Rom)
 	Spec DefaultAliasSafe();   // = ParseToken(kDefaultAliasSafeToken), both placements (ScalerPass.cpp)
 
 	// (ParseToken / IsAliasSafeKind / DefaultAliasSafe are defined in ScalerPass.cpp: no function body here compiles in a
