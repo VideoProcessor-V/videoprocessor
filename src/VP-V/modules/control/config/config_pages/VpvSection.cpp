@@ -481,6 +481,38 @@ namespace Vpv
 			return text;
 		}
 
+		// Plain words for the Temporal detail v2 choice tokens (TD-SET-2; the Config rule: no raw config token is shown). The
+		// stored value stays the token; any other underscored token is shown with spaces.
+		QString PlainChoiceWords(const std::string& key, const QString& token)
+		{
+			if (key.rfind("td_", 0) == 0)
+			{
+				static const struct { const char* token; const char* shown; } kTd[] = {
+					{ "active_set", "Exact solver (active set)" },
+					{ "legacy_clip", "Legacy clip and rescale" },
+					{ "aligned_a2e", "Motion-aligned sharpness (A2e)" },
+					{ "non_block_step", "Grid-free step" },
+					{ "legacy_block_8px", "Legacy 8-px block cue" },
+					{ "band_shrink", "Pooled by band, with shrinkage" },
+					{ "two_frame_same_role", "Also two frames of the same role" },
+					{ "legacy_1x1", "One cell only (legacy)" },
+					{ "independent", "Independent" },
+					{ "reuse_luma", "Reuse the brightness weights" },
+					{ "current", "Current" },
+					{ "fable_anti", "Fable band energy (antisymmetric)" },
+					{ "fable_full", "Fable band energy (full)" },
+					{ "fable_min", "Fable band energy (min-guarded)" },
+					{ "untouched", "Untouched" },
+					{ "low_band_only", "Coarse band only" },
+				};
+				for (const auto& e : kTd)
+					if (token == QLatin1String(e.token)) return QString::fromLatin1(e.shown);
+			}
+			QString shown = token;
+			shown.replace(QLatin1Char('_'), QLatin1Char(' '));
+			return shown;
+		}
+
 		// A VP-V toggle: a choice with "Not set (default: ...)" first; it writes the key in the profile.
 		void AddToggleRow(const std::shared_ptr<State>& state, const QString& unitId, const Toggle& toggle, QFormLayout* form)
 		{
@@ -491,13 +523,14 @@ namespace Vpv
 			const Retirement* retiring = table.FindRetirement(toggle.key, "vprenderer");
 			const QString label = retiring ? QStringLiteral("%1 (%2)").arg(Q(toggle.label), RetirementCaption(*retiring)) : Q(toggle.label);
 			combo->setAccessibleName(label);
-			const QString shownDefault = std::string(toggle.key) == "fbo_float32" ? QStringLiteral("on") : Q(table.Default(toggle.key));
+			const QString shownDefault = PlainChoiceWords(toggle.key,
+				std::string(toggle.key) == "fbo_float32" ? QStringLiteral("on") : Q(table.Default(toggle.key)));
 			// One style for an empty value, as Config's own controls show it (usability audit 2026-10-24).
 			combo->addItem(QStringLiteral("Default: %1").arg(shownDefault.left(1).toUpper() + shownDefault.mid(1)), QString());
 			for (const char* v : toggle.values)
 			{
 				// Plain words where a value is jargon (usability audit 2026-10-24); the key's value stays.
-				QString shown = Q(v);
+				QString shown = PlainChoiceWords(toggle.key, Q(v));
 				if (std::string(toggle.key) == "fbo_float32")
 					shown = std::string(v) == "auto" ? QStringLiteral("On (full precision)") : std::string(v) == "on" ?
 						QStringLiteral("On (always)") : QStringLiteral("Off (saves GPU time)");
