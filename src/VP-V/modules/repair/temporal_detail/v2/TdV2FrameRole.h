@@ -1025,6 +1025,8 @@ namespace TdV2
 		//    other period / phase, or to no lock). 0 = off (the winner of each recompute is adopted at once).
 		int cadenceLockHysteresis = 0;
 		// 3. History length of the lock in unique frames (past only, no latency). Clamped to [32, 128]; 32 = Pass 4.
+		//    The clamp is silent here; the later Config / VP-V key must reject an out-of-range value visibly (no silent
+		//    fallbacks), not rely on this clamp.
 		//    64 = 4 full cycles of the longest candidate period (16), 128 = 8 cycles (the measured operating point);
 		//    56 bytes per sample (128 -> 7 KiB per stream).
 		int cadenceHistorySamples = 32;
@@ -1032,13 +1034,14 @@ namespace TdV2
 		//    - a frame on a locked peak phase (primary or secondary) that is not a valley is a Peak (no window-median
 		//      condition), and the AlignedSharpness veto (a lagging running-sum trend signal) does not remove it;
 		//    - a window Peak off the locked peak phases is demoted to Reference unless it is cue-strong (its score reaches
-		//      the locked primary phase's mean minus one SD). Cue-strong off-cadence peaks are never demoted.
+		//      the locked primary phase's mean minus one SD) or the demotion would cost reference coverage (no Peak decided
+		//      within kContractBackRefs before it, or no stronger locked-phase frame in the look-ahead window).
 		bool enableCadencePeakArbitration = false;
 		// 5. IDR without a cut: a frame whose clean innovation resets (ratio to the window median >=
 		//    kIdrInnovationResetFactor) and that is the window's top score is seeded as a Peak, like the U7 post-cut
 		//    seed, without clearing or re-anchoring the lock history.
 		bool enableInnovationResetSeed = false;
-		// 6. Phase-correct temporal cues (lead >= 1): grain-freeze and clean innovation difference frame t against t-1,
+		// 6. Phase-correct temporal cues (lead 2): grain-freeze and clean innovation difference frame t against t-1,
 		//    so on x265 they fire on the frame AFTER a peak as strongly as on the peak (the "one frame late" marks). The
 		//    two-sided form is min(cue(t), cue(t + 1)), from the look-ahead frame already in the window: a peak is fresh
 		//    against t-1 AND its successor is fresh against it; the frame after a peak fails the second test. It is used
@@ -1046,7 +1049,10 @@ namespace TdV2
 		//    two-sided lead exceeds the Peak's one-sided lead by a margin. The count of Peaks, and so the reference
 		//    coverage, is kept; the window ranking and the cadence lock keep the one-sided score (on AV1 hierarchies the
 		//    cue is not late and a two-sided ranking or lock blurs the base layer, measured). The cue computation itself
-		//    (CPU and the GPU summary hook) is unchanged.
+		//    (CPU and the GPU summary hook) is unchanged. The relocation needs the full lead (2): the predecessor's decision
+		//    is held one push until the successor's final decision exists (one extra frame of output delay), and a Peak
+		//    moves only between those two final decisions, so no Peak is added, lost or demoted. At lead < 2 the option is
+		//    inert; the later Config / VP-V key must show that state visibly.
 		bool enablePhaseCorrectTemporalCues = false;
 
 		static ForensicPeakV2Config FromConfig(const Config& cfg)
@@ -1758,7 +1764,8 @@ namespace TdV2
 			if (a == nullptr || b == nullptr || !(b->score > a->score))
 				return;
 			std::swap(a->score, b->score);
-			RecomputeLock(sourceBits);
+			// Not a new decision: it neither counts toward hysteresis nor toward HeldDecisions (N3).
+			RecomputeLock(sourceBits, /*countsAsDecision=*/false);
 		}
 
 		bool IsLocked() const { return lockedPeriod_ > 0 && lockedPhase_ >= 0; }
@@ -1825,7 +1832,7 @@ namespace TdV2
 			bool hasBidir = false;
 		};
 
-		void RecomputeLock(int /*sourceBits*/)
+		void RecomputeLock(int /*sourceBits*/, bool countsAsDecision = true)
 		{
 			// H3 fix: Cadence scores are already bit-depth scale-invariant dimensionless values in [0, 1].
 			// Use a bit-depth-independent unitless floor (half-LSB of a 10-bit normalized score = 1 / 2048)
@@ -2102,19 +2109,23 @@ namespace TdV2
 				}
 			}
 
-			AdoptOrHold(bestPeriod, bestPhase, bestSecondaryPhase, bestZ, cand);
+			AdoptOrHold(bestPeriod, bestPhase, bestSecondaryPhase, bestZ, cand, countsAsDecision);
 		}
 
-		// TD-ROLES harmonic-family selection over the separating candidates:
-		// 1. family: among the candidates that pass the peak / aligned gates, the one whose phase-mean model fits the
-		//    score history best by BIC (n ln(SS / n) + P ln n, SS = within-phase sum of squares). A period that does not
-		//    fold the true cadence (6 or 12 over a true 8) fits worse than the true period's family; ties go to the
-		//    smaller period. The family must separate (z >= 2) unless a refinement of it is taken (step 2);
-		// 2. refinement: a multiple Q = kP (gated, z may be < 2) replaces P when one of Q's phases inside P's peak phase
-		//    is significantly (kHarmonicRefineZ) above its siblings in that fold on the composite, the intrinsic cues or
-		//    the bidirectional asymmetry (rank z), with none contradicting: P's peak phase then merges a true peak with
-		//    frames that only look fresh on the temporal-difference cues. A multiple whose extra phases look alike
-		//    (16 over a true 8) never wins. Repeated up the chain (2 -> 4 -> 8).
+		// TD-ROLES harmonic-family selection:
+		// 1. family: the separating candidate (z >= kMinLockSeparationZ, peak / aligned gates passed) whose phase-mean
+		//    model fits the score history best by BIC (n ln(SS / n) + P ln n, SS = within-phase sum of squares). A period
+		//    that does not fold the true cadence (6 or 12 over a true 8) fits worse than the true period's family; ties go
+		//    to the smaller period. Only separating candidates compete: a gated but non-separating period (a short period
+		//    whose phase means differ by noise, e.g. 2 on a dark period-5 stream) can have the lower BIC when one phase in
+		//    five carries the cadence, and must not veto the separating period (measured: noct300 x265_low, history 128,
+		//    the lock was lost on 119 of 150 recomputes to a non-separating 2). No separating candidate = no lock;
+		// 2. refinement: a multiple Q = kP of the family (gated, its own z may be < 2: a fake secondary phase in its
+		//    "other" set dilutes it) replaces P when one of Q's phases inside P's peak phase is significantly
+		//    (kHarmonicRefineZ) above its siblings in that fold on the composite, the intrinsic cues or the bidirectional
+		//    asymmetry (rank z), with none contradicting: P's peak phase then merges a true peak with frames that only look
+		//    fresh on the temporal-difference cues. A multiple whose extra phases look alike (16 over a true 8) never wins.
+		//    Repeated up the chain (2 -> 4 -> 8). A refinement always starts from a separating family.
 		// Returns the winning period (0 = no lock) and its phase / secondary / statistics in `out`.
 		int SelectHarmonicWinner(const LockCandidate* cand, LockCandidate& out) const
 		{
@@ -2122,7 +2133,7 @@ namespace TdV2
 			double bestCost = 0.0;
 			for (int qi = 0; qi < kNumCandidatePeriods; ++qi)
 			{
-				if (!cand[qi].evaluated)
+				if (!cand[qi].separates)
 					continue;
 				const double cost = PhaseModelBic(kCandidatePeriods[qi]);
 				if (best < 0 || cost < bestCost)
@@ -2133,9 +2144,7 @@ namespace TdV2
 			}
 			if (best < 0)
 				return 0;
-			const int family = best;
 			LockCandidate cur = cand[best];
-			bool refinedFromSeparating = false;
 			for (int qi = best + 1; qi < kNumCandidatePeriods; ++qi)
 			{
 				if (!cand[qi].evaluated)
@@ -2190,12 +2199,7 @@ namespace TdV2
 				}
 				cur = next;
 				best = qi;
-				refinedFromSeparating = refinedFromSeparating || cand[family].separates;
 			}
-			// The family itself must separate (z >= kMinLockSeparationZ), or the winner must refine a separating family:
-			// a best-fitting period that does not separate means no lock (never a worse-fitting period that separates).
-			if (!(cand[family].separates || refinedFromSeparating))
-				return 0;
 			out = cur;
 			return kCandidatePeriods[best];
 		}
@@ -2339,37 +2343,45 @@ namespace TdV2
 
 		// Adopt this recompute's winner, or (hysteresis_ > 0) hold the current lock until it has lost hysteresis_
 		// consecutive recomputes (to any other period / phase, or to no lock); then adopt the latest winner.
-		// hysteresis_ == 0: the Pass-4 assignment.
-		void AdoptOrHold(int period, int phase, int secondary, double z, const LockCandidate* cand)
+		// hysteresis_ == 0: the Pass-4 assignment. A recompute that is not a new decision (countsAsDecision false: the
+		// item-6 sample swap) adopts or holds the same way but counts toward neither the hysteresis nor HeldDecisions.
+		void AdoptOrHold(int period, int phase, int secondary, double z, const LockCandidate* cand, bool countsAsDecision)
 		{
 			const bool held = lockedPeriod_ > 0 && lockedPhase_ >= 0;
 			if (hysteresis_ > 0 && held && !(period == lockedPeriod_ && phase == lockedPhase_))
 			{
 				// Count consecutive recomputes the held lock lost, whichever challenger won each of them (a flickering
 				// set of challengers must not keep a stale lock forever, nor flip it on one noisy recompute).
-				pendingPeriod_ = period;
-				pendingPhase_ = phase;
-				++pendingCount_;
+				if (countsAsDecision)
+					++pendingCount_;
 				if (pendingCount_ < hysteresis_)
 				{
-					// Hold: refresh the held lock's secondary phase and statistics while it still separates.
+					// Hold. The held lock keeps its phase; its secondary phase, z and statistics are refreshed from this
+					// recompute. When the held (period, phase) no longer separates, its statistics are cleared (no cadence
+					// arbitration on a stale lock) and its z is the current one (0 when it was not even evaluated).
+					secondaryPhase_ = -1;
+					lockSeparationZ_ = 0.0;
+					lockPeakMean_ = -1.0;
+					lockValleyMean_ = -1.0;
+					lockPeakSd_ = 0.0;
 					for (int pi = 0; pi < kNumCandidatePeriods; ++pi)
 					{
 						if (kCandidatePeriods[pi] == lockedPeriod_ && cand[pi].evaluated && cand[pi].phase == lockedPhase_)
 						{
 							secondaryPhase_ = cand[pi].secondary;
 							lockSeparationZ_ = cand[pi].z;
-							SetLockStats(cand[pi]);
+							if (cand[pi].separates)
+								SetLockStats(cand[pi]);
 						}
 					}
-					++heldDecisions_;
+					if (countsAsDecision)
+						++heldDecisions_;
 					return;
 				}
 			}
-			pendingPeriod_ = 0;
-			pendingPhase_ = -1;
 			pendingCount_ = 0;
-			heldDecisions_ = (period > 0 && period == lockedPeriod_ && phase == lockedPhase_) ? heldDecisions_ + 1 : 0;
+			const bool same = period > 0 && period == lockedPeriod_ && phase == lockedPhase_;
+			heldDecisions_ = same ? heldDecisions_ + (countsAsDecision ? 1u : 0u) : 0u;
 			lockedPeriod_ = period;
 			lockedPhase_ = phase;
 			secondaryPhase_ = secondary;
@@ -2391,8 +2403,6 @@ namespace TdV2
 
 		void ClearLockState()
 		{
-			pendingPeriod_ = 0;
-			pendingPhase_ = -1;
 			pendingCount_ = 0;
 			heldDecisions_ = 0;
 			lockPeakMean_ = -1.0;
@@ -2405,9 +2415,7 @@ namespace TdV2
 		bool harmonic_ = false;
 		int hysteresis_ = 0;
 		size_t historyCap_ = kMaxHistorySamples;
-		int pendingPeriod_ = 0;
-		int pendingPhase_ = -1;
-		int pendingCount_ = 0;
+		int pendingCount_ = 0;         // consecutive recomputes the held lock has lost (hysteresis)
 		uint64_t heldDecisions_ = 0;   // consecutive recomputes the current (period, phase) has been held
 		double lockPeakMean_ = -1.0;   // mean score of the locked primary phase (-1 = no lock statistics)
 		double lockValleyMean_ = -1.0; // mean score of the locked valley phases (excluding the secondary phase)
@@ -2735,6 +2743,8 @@ namespace TdV2
 		void SetLeadFrames(uint8_t leadFrames, std::vector<FrameRoleDecision>* flushedOut = nullptr)
 		{
 			leadFrames_ = leadFrames > kMaxLeadFrames ? kMaxLeadFrames : leadFrames;
+			if (flushedOut != nullptr)
+				ReleaseHeldDecision(*flushedOut);
 			if (flushedOut != nullptr && window_.size() > static_cast<size_t>(leadFrames_))
 			{
 				const size_t flushEnd = window_.size() - static_cast<size_t>(leadFrames_);
@@ -2763,6 +2773,11 @@ namespace TdV2
 				if (!entry.emitted)
 					++droppedCount_;
 			}
+			if (hasHeldDecision_)
+				++droppedCount_; // TD-ROLES item 6: a decision held for its successor is dropped like a buffered frame
+			hasHeldDecision_ = false;
+			heldDecision_ = FrameRoleDecision{};
+			hasLastPeakSeq_ = false;
 			window_.clear();
 			cadenceLock_.ResetAll();
 			innovationHistory_.clear();
@@ -2803,6 +2818,7 @@ namespace TdV2
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::NonFiniteClosure, "TdV2FrameRoleDetector non-finite or invalid sourceBits");
 				std::vector<FrameRoleDecision> pendingFlushed;
+				ReleaseHeldDecision(pendingFlushed);
 				for (size_t i = 0; i < window_.size(); ++i)
 				{
 					if (window_[i].emitted)
@@ -2825,6 +2841,7 @@ namespace TdV2
 			if (ev.isResyncOrDiscontinuity)
 			{
 				std::vector<FrameRoleDecision> flushed;
+				ReleaseHeldDecision(flushed);
 				for (size_t i = 0; i < window_.size(); ++i)
 				{
 					if (window_[i].emitted)
@@ -2839,6 +2856,7 @@ namespace TdV2
 				}
 				window_.clear();
 				cadenceLock_.OnResync();
+				hasLastPeakSeq_ = false;
 				innovationHistory_.clear();
 				const bool emitNow = (leadFrames_ == 0);
 				WindowEntry entry{};
@@ -2880,6 +2898,7 @@ namespace TdV2
 			if (ev.isCut)
 			{
 				std::vector<FrameRoleDecision> flushed;
+				ReleaseHeldDecision(flushed);
 				for (size_t i = 0; i < window_.size(); ++i)
 				{
 					if (window_[i].emitted)
@@ -2894,6 +2913,7 @@ namespace TdV2
 				}
 				window_.clear();
 				cadenceLock_.OnHardCut();
+				hasLastPeakSeq_ = false;
 				innovationHistory_.clear();
 
 				const bool emitNow = (leadFrames_ == 0);
@@ -2991,6 +3011,17 @@ namespace TdV2
 			// Flush any stranded earlier un-emitted frames (e.g., after SetLeadFrames(higher -> lower) without flushedOut)
 			// in sequence order before classifying targetIdx so pending records are never stranded or dropped on eviction.
 			std::vector<FrameRoleDecision> pendingFlushed;
+			const bool hadStranded = [&]()
+			{
+				for (size_t i = 0; i < targetIdx; ++i)
+					if (!window_[i].emitted)
+						return true;
+				return false;
+			}();
+			// TD-ROLES item 6: a held decision precedes every frame still in the window; it is released now unless its
+			// successor (this push's target) follows it directly.
+			if (!LateRelocationActive() || hadStranded)
+				ReleaseHeldDecision(pendingFlushed);
 			for (size_t i = 0; i < targetIdx; ++i)
 			{
 				if (window_[i].emitted)
@@ -3014,8 +3045,35 @@ namespace TdV2
 			FrameRoleDecision outDec = ClassifyTarget(targetIdx, window_[targetIdx].ev);
 			if (outDec.produced)
 				window_[targetIdx].emitted = true;
-			outDec.flushedBeforeCut = std::move(pendingFlushed);
-			return outDec;
+			if (!LateRelocationActive() || !outDec.produced)
+			{
+				if (hasHeldDecision_)
+					ReleaseHeldDecision(pendingFlushed); // (only when this target was not produced)
+				outDec.flushedBeforeCut = std::move(pendingFlushed);
+				return outDec;
+			}
+			// TD-ROLES item 6 (enablePhaseCorrectTemporalCues, lead 2): the held predecessor's decision and this target's
+			// FINAL decision (window test, cadence promotion, AlignedSharpness veto, cadence demotion all applied) are
+			// both known now; a late Peak moves between them, then the predecessor is emitted and this target is held.
+			FrameRoleDecision ret;
+			if (hasHeldDecision_)
+			{
+				RelocateLatePeak(heldDecision_, outDec, targetIdx);
+				ret = std::move(heldDecision_);
+				hasHeldDecision_ = false;
+			}
+			else
+			{
+				// Nothing held yet (first target after a start, cut, resync or flush): no record this push.
+				ret.record.unit = QualityPattern::kUnitVersion;
+				ret.record.seq = outDec.record.seq;
+				ret.produced = false;
+			}
+			ret.flushedBeforeCut = std::move(pendingFlushed);
+			heldDecision_ = std::move(outDec);
+			heldDecision_.flushedBeforeCut.clear();
+			hasHeldDecision_ = true;
+			return ret;
 		}
 
 		// Flush ALL remaining un-emitted buffered frames at stream end in sequence order (each with its available
@@ -3025,6 +3083,7 @@ namespace TdV2
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::P15FramePattern, "end-of-stream provisional flush");
 			std::vector<FrameRoleDecision> out;
+			ReleaseHeldDecision(out);
 			for (size_t i = 0; i < window_.size(); ++i)
 			{
 				if (window_[i].emitted)
@@ -3050,6 +3109,7 @@ namespace TdV2
 				return Abstain(dec, AbstainReason::InsufficientWindow, 0, 0, /*emitRecord=*/false);
 			const size_t idx = window_.size() - 1;
 			std::vector<FrameRoleDecision> pendingFlushed;
+			ReleaseHeldDecision(pendingFlushed);
 			for (size_t i = 0; i < idx; ++i)
 			{
 				if (window_[i].emitted)
@@ -3081,7 +3141,6 @@ namespace TdV2
 			uint64_t uniqueIdx = 0;
 			bool hasUniqueIdx = false;
 			bool isPostCutIFrameSeed = false;
-			bool peakRelocatedAway = false; // TD-ROLES item 6: its predecessor took this frame's late Peak
 		};
 
 		void RecordInnovationSample(const FrameRoleEvidence& e)
@@ -3127,6 +3186,64 @@ namespace TdV2
 			return forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enablePhaseCorrectTemporalCues;
 		}
 
+		// TD-ROLES item 6: late-Peak relocation runs at the full lead only (the successor's own window test needs its
+		// successor). At lead < 2 it is inert (ForensicPeakV2Config item 6 states it; the Config key must show it).
+		bool LateRelocationActive() const
+		{
+			return PhaseCorrectCues() && leadFrames_ >= kMaxLeadFrames;
+		}
+
+		// Append the decision held for its successor (if any) to `out`: it precedes every frame still in the window.
+		void ReleaseHeldDecision(std::vector<FrameRoleDecision>& out)
+		{
+			if (!hasHeldDecision_)
+				return;
+			out.push_back(std::move(heldDecision_));
+			heldDecision_ = FrameRoleDecision{};
+			hasHeldDecision_ = false;
+		}
+
+		// TD-ROLES item 6, late-Peak relocation (enablePhaseCorrectTemporalCues): `succ` (window index succIdx) is a
+		// FINAL window Peak (P15 test, AlignedSharpness veto and cadence demotion applied; not a cadence promotion, not a
+		// seed) and `pred`, its unique predecessor, a final non-Peak of the full window test. When the predecessor is
+		// stronger on the phase-correct two-sided score by more than the successor's one-sided lead plus the successor's
+		// window margin (the temporal cues fired one frame late), the Peak moves to the predecessor. Exactly one Peak
+		// moves, so a relocation never adds or loses a Peak. The moved Peak is exempt from the cadence demotion by
+		// construction (the predecessor's decision is complete): the relocation itself is evidence that the locked phase
+		// is late, and the lock learns the corrected phase from the swapped composite samples.
+		void RelocateLatePeak(FrameRoleDecision& pred, FrameRoleDecision& succ, size_t succIdx)
+		{
+			const uint8_t kPeak = static_cast<uint8_t>(QualityPattern::FrameRole::Peak);
+			const uint8_t kRef = static_cast<uint8_t>(QualityPattern::FrameRole::Reference);
+			const uint8_t kNonRef = static_cast<uint8_t>(QualityPattern::FrameRole::NonReference);
+			if (!pred.produced || pred.abstain != AbstainReason::None || !(pred.record.role == kRef || pred.record.role == kNonRef) ||
+			    pred.postCutIFrameSeeded || pred.innovationResetSeeded || pred.cadenceDemotedPeak)
+				return;
+			if (!succ.produced || succ.abstain != AbstainReason::None || succ.record.role != kPeak || succ.cadencePromotedPeak ||
+			    succ.postCutIFrameSeeded || succ.innovationResetSeeded || !(lastWindowMargin_ >= 0.0))
+				return;
+			const size_t pIdx = PrevUniqueIndex(succIdx);
+			if (pIdx == SIZE_MAX || window_[pIdx].ev.seq != pred.record.seq || NextUniqueIndex(succIdx) == SIZE_MAX)
+				return;
+			const double sPred = ScoreAt(pIdx);
+			const double sSucc = ScoreAt(succIdx);
+			const bool twoSidedLate = TwoSidedAt(pIdx) - TwoSidedAt(succIdx) > (sSucc - sPred) + lastWindowMargin_;
+			if (!twoSidedLate)
+				return;
+			pred.record.role = kPeak;
+			pred.record.peakValley = static_cast<uint8_t>(QualityPattern::PeakValley::Peak);
+			pred.latePeakRelocated = true;
+			lastPeakSeq_ = pred.record.seq; // the successor's Peak moved
+			succ.record.role = kRef;
+			succ.record.peakValley = static_cast<uint8_t>(QualityPattern::PeakValley::None);
+			succ.latePeakRelocated = true;
+			if (window_[pIdx].hasUniqueIdx && window_[succIdx].hasUniqueIdx)
+			{
+				cadenceLock_.SwapCompositeSamples(window_[pIdx].uniqueIdx, window_[succIdx].uniqueIdx, window_[succIdx].ev.sourceBits);
+				StampCadenceTelemetry(succ); // N3: the successor's telemetry reflects the recomputed lock
+			}
+		}
+
 		double FreezeFracOf(const FrameRoleEvidence& e) const
 		{
 			if (std::isfinite(e.skipGrainFreezeFrac) && e.skipGrainFreezeFrac >= 0.0)
@@ -3151,8 +3268,14 @@ namespace TdV2
 		double TwoSidedScore(const FrameRoleEvidence& e, const FrameRoleEvidence& next) const
 		{
 			const double base = EffectiveScore(e);
-			const int cues = e.forensicActiveCueCount;
-			if (!e.hasForensicScore || cues <= 0)
+			// The composite's cue count: the evidence's own composite, else the GPU summary hook's (the composite
+			// EffectiveScore read from it, same configuration and innovation median).
+			const bool cpuComposite = e.hasForensicScore && std::isfinite(e.forensicPeakScore);
+			const bool hookComposite = !cpuComposite && e.gpuForensicSummary.valid;
+			const double innovMedian = CurrentInnovationMedian();
+			const int cues = cpuComposite ? e.forensicActiveCueCount
+			                              : (hookComposite ? e.gpuForensicSummary.ToSignals(forensicCfg_, innovMedian).activeCueCount : 0);
+			if (cues <= 0)
 				return base;
 			double delta = 0.0;
 			if (forensicCfg_.enableSkipGrainFreeze)
@@ -3172,17 +3295,27 @@ namespace TdV2
 				const double r1 = RawInnovationOf(next);
 				if (r0 >= 0.0 && r1 >= 0.0)
 				{
-					// The innovation cue EffectiveScore used (median-normalised when it could be), then the same with
-					// the two-sided ratio min(r(t), r(t + 1)).
-					const double innovMed = CurrentInnovationMedian();
-					const bool normalised = innovMed > kRoleNumFloor && r0 > 0.0;
-					const double med = normalised ? innovMed : 0.0;
+					// The innovation cue EffectiveScore used (CPU composite: median-normalised when it could be; hook:
+					// always with the window median, as ToSignals forms it), then the same with the two-sided ratio
+					// min(r(t), r(t + 1)).
+					const bool normalised = hookComposite || (innovMedian > kRoleNumFloor && r0 > 0.0);
+					const double med = normalised ? innovMedian : 0.0;
 					const double cue0 = NormalizeInnovationCue(r0, med);
 					const double cue1 = NormalizeInnovationCue((std::min)(r0, r1), med);
 					delta += cue1 - cue0;
 				}
 			}
 			return RampMath::Clamp01(base + delta / static_cast<double>(cues));
+		}
+
+		// TD-ROLES cadence arbitration: a later unique frame already in the window (before any cut / resync) lies on a
+		// locked peak phase and scores above `score`.
+		bool LockedPeakAhead(size_t i, double score) const
+		{
+			for (size_t j = NextUniqueIndex(i); j != SIZE_MAX; j = NextUniqueIndex(j))
+				if (window_[j].hasUniqueIdx && cadenceLock_.IsPeakPhase(window_[j].uniqueIdx) && ScoreAt(j) > score)
+					return true;
+			return false;
 		}
 
 		// Index of the next unique frame after window index i (skipping fades, flashes and copies), or SIZE_MAX when
@@ -3230,18 +3363,6 @@ namespace TdV2
 			}
 			return SIZE_MAX;
 		}
-
-		// Window entry i is a one-sided local peak: above both unique neighbours by `margin` (the window test's form).
-		bool OneSidedLocalPeakAt(size_t i, double margin) const
-		{
-			const size_t a = PrevUniqueIndex(i);
-			const size_t b = NextUniqueIndex(i);
-			if (a == SIZE_MAX || b == SIZE_MAX)
-				return false;
-			const double si = ScoreAt(i);
-			return si > ScoreAt(a) + margin && si > ScoreAt(b) + margin;
-		}
-
 
 		// TD-ROLES: the bidirectional-asymmetry sample for the lock (-1 = none), from the evidence or the GPU hook.
 		double LockBidir(const FrameRoleEvidence& e) const
@@ -3348,13 +3469,30 @@ namespace TdV2
 			return ClassifyTargetWithLead(targetIdx, target, leadFrames_, false);
 		}
 
+		// Every classification goes through here: it records the latest decided Peak (cadence arbitration's back cover).
 		FrameRoleDecision ClassifyTargetWithLead(
 			size_t targetIdx,
 			const FrameRoleEvidence& target,
 			uint8_t leadUsed,
 			bool forceProvisional = false)
 		{
+			FrameRoleDecision d = ClassifyTargetWithLeadImpl(targetIdx, target, leadUsed, forceProvisional);
+			if (d.produced && d.record.role == static_cast<uint8_t>(QualityPattern::FrameRole::Peak))
+			{
+				lastPeakSeq_ = d.record.seq;
+				hasLastPeakSeq_ = true;
+			}
+			return d;
+		}
+
+		FrameRoleDecision ClassifyTargetWithLeadImpl(
+			size_t targetIdx,
+			const FrameRoleEvidence& target,
+			uint8_t leadUsed,
+			bool forceProvisional)
+		{
 			FrameRoleDecision dec;
+			lastWindowMargin_ = -1.0;
 			QualityPattern::Record& r = dec.record;
 			r.unit = QualityPattern::kUnitVersion;
 			r.seq = target.seq;
@@ -3473,11 +3611,13 @@ namespace TdV2
 			// resets (every cell recoded: ratio >= kIdrInnovationResetFactor x the window median, where the median-
 			// normalised cue is saturated, tanh(3) > 0.995) and it is the window's top score: seed it as a Peak, like the
 			// post-cut seed, without touching the lock history.
-			if (forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableInnovationResetSeed && betterCount == 0 &&
-			    std::isfinite(target.rawInnovationRatio) && target.rawInnovationRatio > 0.0)
+			// The innovation is read through RawInnovationOf (the evidence's own cue, else the GPU summary hook's), like
+			// every other TD-ROLES feature.
+			const double targetInnov = RawInnovationOf(target);
+			if (forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableInnovationResetSeed && betterCount == 0 && targetInnov > 0.0)
 			{
 				const double innovMed = CurrentInnovationMedian();
-				if (innovMed > kRoleNumFloor && target.rawInnovationRatio >= kIdrInnovationResetFactor * innovMed)
+				if (innovMed > kRoleNumFloor && targetInnov >= kIdrInnovationResetFactor * innovMed)
 				{
 					r.role = static_cast<uint8_t>(QualityPattern::FrameRole::Peak);
 					r.peakValley = static_cast<uint8_t>(QualityPattern::PeakValley::Peak);
@@ -3523,6 +3663,7 @@ namespace TdV2
 			const double robustSigma = (std::max)(madSigma, (std::max)(iqrSigma, rangeSigma));
 			const double windowStdErr = robustSigma / std::sqrt(static_cast<double>(uniqueScores.size()));
 			const double margin = (std::max)(0.5 * windowStdErr, quantScoreFloor);
+			lastWindowMargin_ = margin;
 
 			bool isPeak = false;
 			bool isValley = false;
@@ -3607,48 +3748,25 @@ namespace TdV2
 				}
 			}
 
-			// TD-ROLES item 6, late-Peak relocation (enablePhaseCorrectTemporalCues, default OFF): a one-sided Peak whose
-			// predecessor is stronger on the two-sided score (the temporal cues fired on the frame after the true peak) moves
-			// to that predecessor. The number of Peaks, and so the reference coverage, is kept; only their phase changes.
-			if (PhaseCorrectCues())
-			{
-				// One decision, taken on the predecessor (it has the successor's both neighbours in the window); the
-				// successor's own decision honours it, so exactly one Peak moves.
-				if (window_[targetIdx].peakRelocatedAway)
-				{
-					if (isPeak)
-						dec.latePeakRelocated = true;
-					isPeak = false;
-					dec.cadencePromotedPeak = false;
-				}
-				else if (!isPeak)
-				{
-					const size_t nIdx = NextUniqueIndex(targetIdx);
-					// A late doublet: the successor's one-sided lead is smaller than its two-sided deficit (the two forms
-					// summed favour the predecessor by more than a margin).
-					if (nIdx != SIZE_MAX && OneSidedLocalPeakAt(nIdx, margin) &&
-					    TwoSidedAt(targetIdx) - TwoSidedAt(nIdx) > (ScoreAt(nIdx) - tScore) + margin)
-					{
-						isPeak = true;
-						isValley = false;
-						dec.latePeakRelocated = true;
-						window_[nIdx].peakRelocatedAway = true;
-						if (targetEntry.hasUniqueIdx && window_[nIdx].hasUniqueIdx)
-							cadenceLock_.SwapCompositeSamples(targetEntry.uniqueIdx, window_[nIdx].uniqueIdx, target.sourceBits);
-					}
-				}
-			}
-
 			// TD-ROLES cadence arbitration, demotion (default OFF): while a lock with statistics is held, a window Peak that is
-			// not on a locked peak phase and is not cue-strong (score below the locked primary phase's mean minus one SD
-			// of that phase) is demoted to Reference. Cadence-phase Peaks and cue-strong off-cadence Peaks are kept
-			// (x265 adaptive B placement: a real off-cadence P keeps its Peak).
+			// not on a locked peak phase, is not cue-strong (score below the locked primary phase's mean minus one SD of
+			// that phase) and whose neighbours keep a reference on both sides (a Peak was decided <= kContractBackRefs
+			// frames before it, and a stronger frame on a locked peak phase is already in the look-ahead window,
+			// LockedPeakAhead) is demoted to Reference. A lock holds at most two peak phases; a long period can carry more
+			// peaks than that (x265 adaptive B: 0 / 3 / 7 / 11 of 16, mer_storm x265_low), and a demotion must never
+			// leave frames without a reference or one-sided (measured: mer_storm and elf_food x265_low).
+			// Cadence-phase Peaks, cue-strong off-cadence Peaks (x265 adaptive B placement: a real off-cadence P keeps its
+			// Peak) and off-cadence Peaks the cadence cannot replace (a demotion would leave frames without a reference
+			// or one-sided) are kept. A Peak relocated by item 6 is never demoted (it is decided after this,
+			// RelocateLatePeak).
 			if (isPeak && !dec.cadencePromotedPeak && forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
 			    forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx && cadenceLock_.IsLocked() &&
 			    cadenceLock_.LockPeakMean() >= 0.0 && !cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx))
 			{
 				const double strongFloor = cadenceLock_.LockPeakMean() - cadenceLock_.LockPeakSd();
-				if (tScore < strongFloor)
+				const bool backCovered = hasLastPeakSeq_ && target.seq > lastPeakSeq_ &&
+				                         target.seq - lastPeakSeq_ <= static_cast<uint64_t>(kContractBackRefs);
+				if (tScore < strongFloor && backCovered && LockedPeakAhead(targetIdx, tScore))
 				{
 					isPeak = false;
 					dec.cadenceDemotedPeak = true;
@@ -3682,6 +3800,13 @@ namespace TdV2
 		uint8_t leadFrames_ = kMaxLeadFrames;
 		ForensicPeakV2Config forensicCfg_{};
 		ForensicGopCadenceLock cadenceLock_{};
+		// TD-ROLES item 6: the previous target's decision, held one push until its successor's final decision exists.
+		bool hasHeldDecision_ = false;
+		FrameRoleDecision heldDecision_{};
+		double lastWindowMargin_ = -1.0; // the window-test margin of the latest classified target (-1 = none)
+		// TD-ROLES cadence arbitration: seq of the latest decided Peak (cleared at a cut / resync / Reset).
+		bool hasLastPeakSeq_ = false;
+		uint64_t lastPeakSeq_ = 0;
 		std::deque<double> innovationHistory_;
 		std::deque<WindowEntry> window_;
 		std::array<uint64_t, static_cast<size_t>(AbstainReason::Count)> abstainCounts_{};
