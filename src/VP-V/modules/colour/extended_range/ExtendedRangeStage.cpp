@@ -138,7 +138,7 @@ namespace ExtendedRangeStage
 				if (now >= costNextSeconds)   // the readout is formatted at most once a second
 				{
 					costNextSeconds = now + 1.0;
-					costText = MeasuredCost(*timers);
+					costText.clear();   // MUTATION (A2 proof): the measured cost is dropped
 				}
 				line = "kept (" + (costText.empty() ? std::string("cost not measured yet") : costText) + ")";
 			}
