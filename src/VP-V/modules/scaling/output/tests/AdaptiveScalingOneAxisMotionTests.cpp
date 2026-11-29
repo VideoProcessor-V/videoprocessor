@@ -429,7 +429,7 @@ namespace VideoProcessorTest
 			// amplification allowed) but each kernel's ANALYTIC passband bound, computed below from the kernel definition
 			// (the same taps ScalerReference::Taps uses), so it follows the default alias-safe kernel; and the exact mix law
 			// (the blend's grain is w x sharp grain + (1 - w) x alias-safe grain, linear per pixel) is asserted again.
-			// S7 per ratio (lead 11-29): 2x, 1.5 and 1.333 (the FL35 1080 -> 1440 fit), each bound derived at its own ratio.
+			// S7 per ratio (lead 11-29): 2x, 1.5 and 1.333 (the 1080 -> 1440 display fit), each bound derived at its own ratio.
 			using namespace HybridBlend;
 			const int sw = 48, sh = 48;
 			float wMin = 1.0f, wMax = 0.0f;
@@ -493,7 +493,7 @@ namespace VideoProcessorTest
 			// mean over the window's output texels of |sum_t tap_t e^{i w (x_t + 0.5 - pos)}|^2 per axis; separable). It is an UPPER
 			// limit: the largest per-mode amplitude gain over the grain's modes; any weighted mix of modes, and (by convexity of
 			// |w a + (1 - w) b|^2) any blend of two kernels, stays at or below max(bound_sharp, bound_safe). Model check (scratch
-			// D:\codex\reviews-scratch\w6-fix\c2\s7_ratio_model.py): Lanczos-3 bound 1.0040 / 1.0038 / 1.0039 (measured 1.0016 /
+			// the C2 fix log scratch model s7_ratio_model.py): Lanczos-3 bound 1.0040 / 1.0038 / 1.0039 (measured 1.0016 /
 			// 1.0015 / 1.0015), Catmull-Rom 0.9999 (0.9982-0.9983), hermite 0.9910-0.9914 (0.9706-0.9717) at 2x / 1.5 / 1.333.
 			auto passbandBound = [&](const ScalerKernels::Spec& spec) {
 				double b = 0.0;
@@ -585,14 +585,16 @@ namespace VideoProcessorTest
 									}
 								const double retention = std::sqrt(blendEnergy / gtEnergy);
 								const double expected = std::sqrt(mixEnergy / gtEnergy);
+								const std::wstring set = grainBand ? L" [grain-band set]" : L" [low set]";
+								Assert::IsTrue(retention <= maxRet, (std::wstring(b.name) + set + L" grain retention " + std::to_wstring(retention) +
+									L" above the analytic passband bound " + std::to_wstring(maxRet) + L" at " + std::to_wstring(ow) + L"/48, w=" +
+									std::to_wstring(w)).c_str());
+								Assert::IsTrue(grainBand || retention >= b.minRet, (std::wstring(b.name) + set + L" grain retention " +
+									std::to_wstring(retention) + L" below " + std::to_wstring(b.minRet) + L" at w=" + std::to_wstring(w)).c_str());
 								// 1e-3: the pre-e52e607db mix-law tolerance; float32 BlendLuma rounding is about 1e-5 of the grain here.
-								Assert::IsTrue(std::fabs(retention - expected) <= 1.0e-3, (std::wstring(b.name) + L" retention " +
+								Assert::IsTrue(std::fabs(retention - expected) <= 1.0e-3, (std::wstring(b.name) + set + L" retention " +
 									std::to_wstring(retention) + L" != weighted branch mix " + std::to_wstring(expected) + L" at w " +
 									std::to_wstring(w)).c_str());
-								Assert::IsTrue((grainBand || retention >= b.minRet) && retention <= maxRet,
-									(std::wstring(b.name) + L" real-kernel grain retention out of [" + std::to_wstring(b.minRet) + L", " +
-										std::to_wstring(maxRet) + L" (analytic passband bound at " + std::to_wstring(ow) + L"/48)]: " +
-										std::to_wstring(retention) + L" at w=" + std::to_wstring(w)).c_str());
 							}
 				}
 			}
