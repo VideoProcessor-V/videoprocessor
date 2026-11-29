@@ -1006,6 +1006,13 @@ namespace TdV2
 		size_t fastObjectMaskedCells = 0;
 		// TD-OPT-1 telemetry: true when this frame's blind c came from the Fable band-energy estimator.
 		bool fableEnergyEstimatorActive = false;
+		// TD pkg B telemetry (always filled when the engine runs): per-cell bokeh H confidence in [0, 1] (1 = H allowed,
+		// 0 = H vetoed + Layer-4 add-back skipped), the cells whose H the L+M bokeh rule skipped from a focus confidence
+		// (P11 or the stand-in feed; explicit bokeh cells are NOT included: chroma governs them by its BokehMode) for
+		// ChromaProcessInput::bokehFineSkipCells, and the cells the focus stand-in feed supplied.
+		std::vector<double> bokehFocusConf;
+		std::vector<uint8_t> bokehFineSkipCells;
+		size_t focusStandInFeedCells = 0;
 
 		// Step-0 harness diagnostics, filled only when FrameProcessInput::exportCellDiagnostics (else empty):
 		// [band][ref slot][cell] final blind c_k handed to the solver, and the own-cell (1x1) C_kk; NaN = not solved.

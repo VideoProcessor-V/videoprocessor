@@ -1919,6 +1919,10 @@ namespace TdV2
 		// - explicitDefocusedCells != 0: hard-vetoes coded chroma M & H always; L band allowed ONLY under BokehMode::LowBandCellOnly.
 		const std::vector<uint8_t>* explicitFocusChangeCells = nullptr;
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr;
+		// TD pkg B: optional luma L+M bokeh H-skip cells (cellsW * cellsH; FrameProcessResult::bokehFineSkipCells).
+		// Under the L+M bokeh rule (skipFineBandInBokeh or LowMidCellOnly) non-zero cells keep L + M and veto H
+		// (Layer-4 add-back skipped), exactly as the luma did; chroma runs no second focus detector for this.
+		const std::vector<uint8_t>* bokehFineSkipCells = nullptr;
 
 		// Optional P10g spectral grain PSD shape multipliers (SOTA #6; default 1.0 = white-noise identity).
 		PsdShape psdShape;

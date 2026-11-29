@@ -4077,7 +4077,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		ChromaGpuRefInput nextPeak;
 
 		// Optional pre-packed GPU motion, cell prior, and Pass-1 face mask (ZERO CPU upload when provided!).
-		// cellPriorTex: cw x ch RG32F or RGBA32F (retainedGrainVarCb, focusBits[bit0=rackFocus,bit1=bokeh],
+		// cellPriorTex: cw x ch RG32F or RGBA32F (retainedGrainVarCb, focusBits[bit0=rackFocus,bit1=bokeh,bit2=L+M bokeh H skip],
 		//               optional .z = cellStepScale [default 1.0], optional .w = retainedGrainVarCr [default .x]).
 		pl_tex motionVecTex = nullptr;
 		pl_tex motionMetaTex = nullptr;
@@ -4091,6 +4091,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		std::vector<double> cellStepScale;
 		const std::vector<uint8_t>* explicitFocusChangeCells = nullptr;
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr;
+		const std::vector<uint8_t>* bokehFineSkipCells = nullptr; // TD pkg B: luma L+M bokeh H-skip cells (cellPriorTex focusBits bit2)
 		const std::vector<uint8_t>* faceMask = nullptr;
 		const std::vector<uint8_t>* fastObjectMask = nullptr; // Pass 4 optional per-cell (cw * ch) hard-0 fast-object veto hook
 
@@ -6673,6 +6674,7 @@ float td_huber_taper(float diffSq, float diagC)
 			gIn.cellStepScale = in.cellStepScale;
 			gIn.explicitFocusChangeCells = in.explicitFocusChangeCells;
 			gIn.explicitDefocusedCells = in.explicitDefocusedCells;
+			gIn.bokehFineSkipCells = in.bokehFineSkipCells;
 			gIn.faceMask = in.faceMask;
 			gIn.fastObjectMask = in.fastObjectMask;
 			gIn.anchorFrameSpan = in.anchorFrameSpan;

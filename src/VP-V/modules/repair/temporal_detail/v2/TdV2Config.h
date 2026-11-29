@@ -9,7 +9,7 @@
 //   - mode = Mode::Off (OFF by default; Original pathway forces Mode::Off)
 //   - residualMode = ResidualMode::Cell (STRICT selectable per Owner Q1)
 //   - estimator = VarianceEstimator::A3_ConservativeMin (A1/A2/A3 selectable per refs/111 s3)
-//   - bokehMode = BokehMode::Untouched (L-band bokeh study mode selectable per Owner Q4)
+//   - bokehMode = BokehMode::Untouched (L-band / L+M bokeh modes selectable per Owner Q4 / 11-28)
 //
 // Every default parameter is derived from signal physics, codec geometry, or existing VP-V contracts
 // (Rule 1: zero arbitrary constants). Header-only, C++14/17, no Windows headers.
@@ -213,17 +213,28 @@ namespace TdV2
 		return p == Preset::RealTime ? "realtime" : "reference";
 	}
 
-	// Focus Rule bokeh policy (Owner Q4: M/H are ALWAYS off in defocused regions; L-band bokeh cleanup is study-selectable).
+	// Focus Rule bokeh policy for explicitly flagged bokeh cells (explicitDefocusedCells):
+	// Owner Q4 (11-23) Untouched / LowBandCellOnly; owner 11-27 / 11-28 "low and mid band recovery rather than high band
+	// recovery ... excluding grain and preventing detail creation" -> LowMidCellOnly (L + M, never H, no Layer-4 add-back).
 	enum class BokehMode : uint8_t
 	{
 		Untouched = 0,        // Defocused regions untouched on all bands (L, M, H)
-		LowBandCellOnly = 1   // Matched-focus bokeh allows L-band quantization-cell repair only; M/H remain 0
+		LowBandCellOnly = 1,  // Matched-focus bokeh allows L-band quantization-cell repair only; M/H remain 0
+		LowMidCellOnly = 2    // Bokeh keeps L and M; H stays 0 and the Layer-4 fine add-back is skipped (as skipFineBandInBokeh)
 	};
 
 	inline const char* BokehModeToken(BokehMode b)
 	{
-		return b == BokehMode::LowBandCellOnly ? "l-band-cell-only" : "untouched";
+		return b == BokehMode::LowMidCellOnly ? "lm-band-cell-only"
+			: (b == BokehMode::LowBandCellOnly ? "l-band-cell-only" : "untouched");
 	}
+
+	// L + M bokeh rule active (skipFineBandInBokeh, or LowMidCellOnly which implies it): H vetoed where the bokeh
+	// confidence is 0, H weights scaled by it, Layer-4 fine add-back skipped there.
+	struct Config;
+	inline bool BokehFineRuleActive(const Config& cfg);
+	// Matched-focus mode (bokehMatchDelta > 0) keeps M on out-of-focus current cells (H vetoed only).
+	inline bool BokehMatchKeepsMid(const Config& cfg);
 
 	// Named RealTime shortcut ledger entry (99 s2B: every difference between Reference and RealTime is named & audited).
 	struct ShortcutEntry
@@ -438,6 +449,19 @@ namespace TdV2
 		bool realTimeLmOnly = false;
 		bool enableTrajectoryMotionDilation = true;
 
+		// TD v2 package B (2026-11-28, design note C1-C3; all default = today's behaviour):
+		//   - enableFocusStandInFeed (default false): when ON, a cell with no valid P11 focus confidence feeds the
+		//     skipFineBandInBokeh rule from the engine's own physics focus stand-in (EvaluateCellRegionDescriptors
+		//     focusConf on the EvaluateFocusGuardStandIn ratios; same Smoothstep(0.15, 0.25) ramp as P11). Visible as
+		//     StandInKind::FocusStandInFeed; replaced by the kFocusMap adapter after the W6 rebase.
+		//   - bokehMatchKeepsMid (default false): with bokehMatchDelta > 0 and skipFineBandInBokeh, an out-of-focus current
+		//     cell keeps M (H vetoed, Layer-4 add-back skipped) instead of L only. BokehMode::LowMidCellOnly implies it.
+		//   - enableChromaRackFocusFallback (default true): chroma's own CHR-MEDIUM-3 rack-focus veto on coded Cb/Cr when
+		//     no explicitFocusChangeCells is supplied (CPU + GPU). false = no chroma-side rack-focus veto.
+		bool enableFocusStandInFeed = false;
+		bool bokehMatchKeepsMid = false;
+		bool enableChromaRackFocusFallback = true;
+
 		// Pass 5 (Lever 2): Active-cell surviving-corner Huber weight renormalization (default OFF so
 		// legacy spatial bilinear stays bit-identical for SOTA-4/SOTA-8; enabled in MakeRealTime4k60Preset).
 		bool enableActiveCornerHuberRenorm = false;
@@ -448,6 +472,16 @@ namespace TdV2
 		bool IsEnabled() const { return mode != Mode::Off; }
 		bool ModifiesPixels() const { return mode == Mode::On; }
 	};
+
+	inline bool BokehFineRuleActive(const Config& cfg)
+	{
+		return cfg.skipFineBandInBokeh || cfg.bokehMode == BokehMode::LowMidCellOnly;
+	}
+
+	inline bool BokehMatchKeepsMid(const Config& cfg)
+	{
+		return cfg.bokehMode == BokehMode::LowMidCellOnly || (cfg.bokehMatchKeepsMid && cfg.skipFineBandInBokeh);
+	}
 
 	// Exact guard for SC-06 16-bit normalized integer RealTime bands (NEVER activates in Reference or sourceBits > 12).
 	inline bool ShouldUseNorm16Bands(const Config& cfg)

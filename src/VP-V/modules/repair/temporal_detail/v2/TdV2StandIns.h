@@ -72,6 +72,7 @@ namespace TdV2
 		FableChromaLumaWeights,         // TD-OPT-1: chroma reuses the luma weights under the Fable estimator
 		FableChromaLumaWeightsMissing,  // TD-OPT-1: Fable estimator selected but no luma weights supplied -> chroma held
 		FableChromaCoarseCurrent,       // TD-OPT-1: Fable estimator on an unidentified chroma grid -> coarse band keeps its estimator
+		FocusStandInFeed,               // TD pkg B: engine's own focus stand-in feeds the L+M bokeh rule (no P11 / kFocusMap)
 		Count
 	};
 
@@ -189,7 +190,9 @@ namespace TdV2
 			{ StandInKind::FableChromaLumaWeightsMissing, "td.opt.fable_chroma_held",
 			  "chroma held at received (Fable estimator needs the luma weights)", "Luma weights passed to the chroma engine" },
 			{ StandInKind::FableChromaCoarseCurrent, "td.opt.fable_chroma_coarse_current",
-			  "chroma coarse band (grid not identified): current estimator (luma weights apply on the coded grid only)", "Identified coded chroma grid (TD-CG / SID-F)" }
+			  "chroma coarse band (grid not identified): current estimator (luma weights apply on the coded grid only)", "Identified coded chroma grid (TD-CG / SID-F)" },
+			{ StandInKind::FocusStandInFeed, "td.standin.focus_feed",
+			  "bokeh focus: TD's own focus ratio stands in for P11 (L+M rule, H off where defocused)", "kFocusMap (id 32) defocus via the TD adapter" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))
