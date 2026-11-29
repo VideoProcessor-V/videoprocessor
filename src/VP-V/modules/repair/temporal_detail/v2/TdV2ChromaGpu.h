@@ -4282,6 +4282,20 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		const RefRole* lumaRefRoles = nullptr;
 		int lumaActiveRefCount = 0;
 		QualityPattern::FrameRole frameRole = QualityPattern::FrameRole::Unknown;
+
+		// TD K item 7 (lead 6 decision 1: GPU = CPU): read only with chromaRefSelectorPolicy == SameAsLuma and a luma policy
+		// other than Peaks. Pre-packed motion keeps fixed slots (prev 0, next 1); other selected refs need CPU motion.
+		ChromaGpuRefInput prevPeak2;
+		ChromaGpuRefInput nextPeak2;
+		struct ChromaGpuNeighbourInput
+		{
+			ChromaGpuRefInput ref;
+			RefSide side = RefSide::Past;
+			RefKind kind = RefKind::Neighbour;
+			bool crossesCut = false;
+		};
+		std::vector<ChromaGpuNeighbourInput> neighbours;
+		int usableLeadE = -1;
 	};
 
 	struct ChromaGpuOutput
@@ -5138,13 +5152,81 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					out.pulldownRepeatSkipped = true;
 				if (!effectiveCut && !fableChromaHeld)
 				{
-					// TD K item 7: the chroma selector (SameAsLuma) runs on the CPU chroma engine; the GPU chroma engine keeps the
-					// peaks and says so visibly (open item: GPU chroma candidates beyond prev / next peak).
-					if (cfg_.chromaRefSelectorPolicy == ChromaRefSelectorPolicy::SameAsLuma &&
-					    cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && standIns != nullptr)
-						standIns->Engage(StandInKind::RefSelectorCandidateSkipped, "chroma GPU: luma selector not on the GPU chroma engine; peaks used");
-					tryAddRef(in.prevPeak, 0, 0);
-					tryAddRef(in.nextPeak, 1, 1);
+					// TD K item 7: chroma takes the luma selector (SameAsLuma; 1:1 TdV2ChromaEngine, GPU cap kMaxChromaGpuRefs) or
+					// today's peaks (default, byte-identical).
+					const bool chromaSelectorGpu = cfg_.chromaRefSelectorPolicy == ChromaRefSelectorPolicy::SameAsLuma &&
+						cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && cfg_.refSelectorPolicy < RefSelectorPolicy::Count;
+					if (!chromaSelectorGpu)
+					{
+						tryAddRef(in.prevPeak, 0, 0);
+						tryAddRef(in.nextPeak, 1, 1);
+					}
+					else
+					{
+						if (standIns != nullptr)
+							standIns->Engage(StandInKind::RefSelectorActive, "chroma: same selector as luma");
+						std::vector<RefCandidate> cands;
+						std::vector<const ChromaGpuRefInput*> candRef;
+						auto addCand = [&](const ChromaGpuRefInput& r, int source, RefRole role, RefSide side, RefKind kind, bool cut)
+						{
+							RefCandidate c;
+							c.present = (r.cleanUvTex != nullptr);
+							c.role = role;
+							c.side = side;
+							c.kind = kind;
+							c.span = r.frameSpan < 1 ? 1 : r.frameSpan;
+							c.crossesCut = cut;
+							c.isSelf = c.present && (r.cleanUvTex == in.receivedTex || r.cleanUvTex == in.cleanUvTex);
+							c.identity = r.cleanUvTex;
+							c.source = source;
+							cands.push_back(c);
+							candRef.push_back(&r);
+						};
+						addCand(in.prevPeak, kRefSourcePrevPeak, RefRole::PrevPeak, RefSide::Past, RefKind::Peak, false);
+						addCand(in.nextPeak, kRefSourceNextPeak, RefRole::NextPeak, RefSide::Future, RefKind::Peak, false);
+						addCand(in.prevPeak2, kRefSourcePrevPeak2, RefRole::PrevPeak2, RefSide::Past, RefKind::Peak, false);
+						addCand(in.nextPeak2, kRefSourceNextPeak2, RefRole::NextPeak2, RefSide::Future, RefKind::Peak, false);
+						for (size_t i = 0; i < in.neighbours.size(); ++i)
+						{
+							const ChromaGpuInput::ChromaGpuNeighbourInput& nb = in.neighbours[i];
+							addCand(nb.ref, kRefSourceNeighbour0 + static_cast<int>(i),
+								nb.side == RefSide::Past ? RefRole::PastNeighbour : RefRole::FutureNeighbour, nb.side, nb.kind, nb.crossesCut);
+						}
+						const RefSelection sel = SelectReferences(cfg_.refSelectorPolicy, cands,
+							MakeRefSelectorLimits(cfg_, in.usableLeadE, kMaxChromaGpuRefs));
+						if (sel.SkippedVisible() > 0 && standIns != nullptr)
+							standIns->Engage(StandInKind::RefSelectorCandidateSkipped, (std::string("chroma ") + sel.firstReason).c_str());
+						for (int si = 0; si < sel.count; ++si)
+						{
+							const int ci = sel.pick[static_cast<size_t>(si)];
+							const RefCandidate& c = cands[static_cast<size_t>(ci)];
+							int slot = -1;
+							if (hasPrepackedMotion)
+							{
+								slot = (c.source == kRefSourcePrevPeak) ? 0 : ((c.source == kRefSourceNextPeak) ? 1 : -1);
+								if (slot < 0)
+								{
+									++out.motionStandInRefs;
+									if (standIns != nullptr)
+										standIns->Engage(StandInKind::MotionFieldStandIn, "TdV2ChromaGpuEngine pre-packed motion has no fixed slot for this selected ref; skipped");
+									continue;
+								}
+							}
+							else
+							{
+								for (int cand = 0; cand < kMaxChromaGpuRefs && slot < 0; ++cand)
+								{
+									bool used = false;
+									for (const auto& rs : refSpecs)
+										if (rs.motionSlot == cand) { used = true; break; }
+									if (!used) slot = cand;
+								}
+								if (slot < 0)
+									continue;
+							}
+							tryAddRef(*candRef[static_cast<size_t>(ci)], slot, static_cast<int>(c.role));
+						}
+					}
 					// H2: Wire persistent GPU chroma anchor bank cleanly into refSpecs (RefRole::PrevPeak2) BEFORE any snapshot overwrite!
 					const int maxChAnchorAge = cfg_.maxDpbBankAgeFrames > 0 ? cfg_.maxDpbBankAgeFrames : 4 * kContractBackRefs;
 					if (cfg_.enableDpbDetailBankV2 && cfg_.enableAnchoredCarry &&
@@ -5721,9 +5803,21 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uRefSlot0 = (K > 0) ? static_cast<float>(refSpecs[0].motionSlot) : 0.0f;
 			const float uRefSlot1 = (K > 1) ? static_cast<float>(refSpecs[1].motionSlot) : 1.0f;
 			const float uRefSlot2 = (K > 2) ? static_cast<float>(refSpecs[2].motionSlot) : 2.0f;
-			const float uRefRole0 = (K > 0) ? static_cast<float>(refSpecs[0].refRole) : 0.0f;
-			const float uRefRole1 = (K > 1) ? static_cast<float>(refSpecs[1].refRole) : 1.0f;
-			const float uRefRole2 = (K > 2) ? static_cast<float>(refSpecs[2].refRole) : 2.0f;
+			// TD K: role + 16 * span when a role outside 0..3 is in the set (td_ref_span; today's roles stay plain).
+			bool chromaRoleSpan = false;
+			for (const auto& rs : refSpecs)
+				if (rs.refRole > static_cast<int>(RefRole::Carry)) chromaRoleSpan = true;
+			auto encRole = [&](int k) -> float
+			{
+				const int role = refSpecs[static_cast<size_t>(k)].refRole;
+				if (!chromaRoleSpan)
+					return static_cast<float>(role);
+				const int sp = refSpecs[static_cast<size_t>(k)].frameSpan;
+				return static_cast<float>(role + 16 * (sp < 1 ? 1 : (sp > 255 ? 255 : sp)));
+			};
+			const float uRefRole0 = (K > 0) ? encRole(0) : 0.0f;
+			const float uRefRole1 = (K > 1) ? encRole(1) : 1.0f;
+			const float uRefRole2 = (K > 2) ? encRole(2) : 2.0f;
 			const float uExact0 = (K > 0 && refSpecs[0].isExactCopy) ? 1.0f : 0.0f;
 			const float uExact1 = (K > 1 && refSpecs[1].isExactCopy) ? 1.0f : 0.0f;
 			const float uExact2 = (K > 2 && refSpecs[2].isExactCopy) ? 1.0f : 0.0f;
@@ -5858,8 +5952,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					for (int k = 0; k < K; ++k)
 					{
 						const int rInt = refSpecs[static_cast<size_t>(k)].refRole;
-						const RefRole cRole = (rInt == 0) ? RefRole::PrevPeak
-							: ((rInt == 1) ? RefRole::NextPeak : ((rInt == 2) ? RefRole::PrevPeak2 : RefRole::Carry));
+						const RefRole cRole = (rInt >= 0 && rInt <= static_cast<int>(RefRole::FutureNeighbour)) ? static_cast<RefRole>(rInt) : RefRole::Carry; // TD K: 0..6 exact
 						if (in.lumaRefRoles[k] != cRole)
 						{
 							canReuseLumaMg = false;
@@ -6179,8 +6272,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				{
 					// PROD-GPU-BUG-3: Canonical RefRole (0=PrevPeak, 1=NextPeak, 2=PrevPeak2, 3=Carry).
 					const int rInt = refSpecs[static_cast<size_t>(k)].refRole;
-					const RefRole cRole = (rInt == 0) ? RefRole::PrevPeak
-						: ((rInt == 1) ? RefRole::NextPeak : ((rInt == 2) ? RefRole::PrevPeak2 : RefRole::Carry));
+					const RefRole cRole = (rInt >= 0 && rInt <= static_cast<int>(RefRole::FutureNeighbour)) ? static_cast<RefRole>(rInt) : RefRole::Carry; // TD K: 0..6 exact
 					if (in.lumaRefRoles != nullptr && in.lumaActiveRefCount > 0)
 					{
 						for (int lk = 0; lk < lumaK; ++lk)
@@ -7019,11 +7111,56 @@ float td_huber_taper(float diffSq, float diagC)
 
 			pl_tex tmpPrevTex = nullptr;
 			pl_tex tmpNextTex = nullptr;
+			std::vector<pl_tex> tmpExtraTex; // TD K: prevPeak2 / nextPeak2 / neighbours for the chroma selector
 			auto cleanupTempRefs = [&]()
 			{
 				if (tmpPrevTex) pl_tex_destroy(gpu, &tmpPrevTex);
 				if (tmpNextTex) pl_tex_destroy(gpu, &tmpNextTex);
+				for (pl_tex& t : tmpExtraTex)
+					if (t) pl_tex_destroy(gpu, &t);
+				tmpExtraTex.clear();
 			};
+			const bool chromaSelectorUpload = cfg_.chromaRefSelectorPolicy == ChromaRefSelectorPolicy::SameAsLuma &&
+				cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && cfg_.refSelectorPolicy < RefSelectorPolicy::Count;
+			auto copyRefMeta = [](ChromaGpuRefInput& dst, const ChromaReferenceInput& src, pl_tex tex)
+			{
+				dst.cleanUvTex = tex;
+				dst.lumaMotion = src.lumaMotion;
+				dst.isExactCopyOfCurrent = src.isExactCopyOfCurrent;
+				dst.cameraHomography = src.ResolvedCameraHomography();
+				dst.hasCameraHomography = src.HasCameraHomography();
+				dst.frameSpan = src.frameSpan;
+			};
+			auto uploadExtra = [&](ChromaGpuRefInput& dst, const ChromaReferenceInput& src) -> bool
+			{
+				if (src.cleanCb == nullptr || src.cleanCr == nullptr)
+					return true;
+				tmpExtraTex.push_back(nullptr);
+				if (!uploadUvPair(tmpExtraTex.back(), *src.cleanCb, *src.cleanCr))
+					return false;
+				copyRefMeta(dst, src, tmpExtraTex.back());
+				return true;
+			};
+			if (chromaSelectorUpload)
+			{
+				bool okExtra = uploadExtra(gIn.prevPeak2, in.prevPeak2) && uploadExtra(gIn.nextPeak2, in.nextPeak2);
+				gIn.neighbours.clear();
+				for (size_t i = 0; okExtra && i < in.neighbours.size(); ++i)
+				{
+					ChromaGpuInput::ChromaGpuNeighbourInput nb;
+					nb.side = in.neighbours[i].side;
+					nb.kind = in.neighbours[i].kind;
+					nb.crossesCut = in.neighbours[i].crossesCut;
+					okExtra = uploadExtra(nb.ref, in.neighbours[i].ref);
+					gIn.neighbours.push_back(nb);
+				}
+				gIn.usableLeadE = in.usableLeadE;
+				if (!okExtra)
+				{
+					cleanupTempRefs();
+					return failRes("TdV2ChromaGpuEngine::ProcessChromaPlanes selector reference upload failed", StandInKind::GpuDispatchFailed);
+				}
+			}
 
 			if (in.prevPeak.cleanCb != nullptr && in.prevPeak.cleanCr != nullptr)
 			{

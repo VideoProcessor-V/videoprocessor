@@ -78,6 +78,7 @@ namespace TdV2
 		RefSelectorCandidateSkipped,    // TD K: a wanted reference was missing / beyond reach / beyond lead E / across a cut / self
 		BandRefCountActive,             // TD K: per-band reference count or the neighbours-off-H rule masks slots on a band
 		PeakTargetFrame,                // TD K: a Peak frame is processed as a TD target (processPeakFrames)
+		AlignedSharpnessNoPastPeak,     // TD K: a selector policy left no past peak slot -> aligned sharpness not measured
 		Count
 	};
 
@@ -207,7 +208,9 @@ namespace TdV2
 			{ StandInKind::BandRefCountActive, "td.refsel.band_count",
 			  "references: per-band count active (some bands use fewer references; neighbours may be kept off the fine band)", "All references on every band" },
 			{ StandInKind::PeakTargetFrame, "td.refsel.peak_target",
-			  "peak frame processed as a target with its own neighbours (never itself)", "Peak frames pass through" }
+			  "peak frame processed as a target with its own neighbours (never itself)", "Peak frames pass through" },
+			{ StandInKind::AlignedSharpnessNoPastPeak, "td.refsel.no_past_peak",
+			  "aligned sharpness not measured: the reference set has no past peak", "A past peak (prev peak, or a past neighbour that is a peak)" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))

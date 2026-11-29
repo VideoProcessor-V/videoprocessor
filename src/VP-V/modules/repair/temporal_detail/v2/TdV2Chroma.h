@@ -3127,6 +3127,7 @@ namespace TdV2
 				bool isExactCopy = false;
 				bool isCfl = false;
 				bool isAnchorDerived = false;
+				int span = 1; // TD K: frame span (generalised A1 partner)
 			};
 			std::vector<WarpedChromaRef> refs;
 			refs.reserve(kMaxBlendRefs);
@@ -3208,6 +3209,7 @@ namespace TdV2
 
 				WarpedChromaRef wr;
 				wr.role = refRole;
+				wr.span = rIn.frameSpan < 1 ? 1 : rIn.frameSpan;
 				wr.isExactCopy = rIn.isExactCopyOfCurrent;
 				wr.motionVx = useMf->vx;
 				wr.motionVy = useMf->vy;
@@ -4189,6 +4191,23 @@ namespace TdV2
 									const int k = activeIdx[ai];
 									int partner = -1;
 									const bool selfAnchor = refs[static_cast<size_t>(k)].isAnchorDerived;
+									// TD K: with a role outside today's four in the active set, the generalised role rule (the same
+									// as the luma engines and the GPU chroma shader); otherwise today's index rule exactly.
+									bool chromaNewRole = false;
+									for (int q = 0; q < activeK; ++q)
+										if (!IsLegacyRefRole(refs[static_cast<size_t>(activeIdx[q])].role)) chromaNewRole = true;
+									if (chromaNewRole)
+									{
+										RefRole qr[kMaxBlendRefs] = {};
+										int qs[kMaxBlendRefs] = {};
+										for (int q = 0; q < activeK && q < kMaxBlendRefs; ++q)
+										{
+											qr[q] = refs[static_cast<size_t>(activeIdx[q])].role;
+											qs[q] = refs[static_cast<size_t>(activeIdx[q])].span;
+										}
+										partner = GeneralA1Partner(qr, qs, activeK, ai, (1 << activeK) - 1);
+									}
+									else
 									for (int cand = activeK - 1; cand >= 0; --cand)
 									{
 										if (cand == ai) continue;

@@ -1086,6 +1086,7 @@ namespace TdV2
 		bool peakTargetFrame = false;         // processPeakFrames: this Peak frame was processed as a target
 		size_t peakTargetRefCount = 0;        // references used on that peak frame
 		size_t bandMaskedRefSlots = 0;        // (slot, band) pairs masked by bandRefCount / neighboursOffHBand
+		bool alignedSharpnessFromNeighbourPeak = false; // aligned sharpness measured on a past neighbour of kind Peak
 		size_t guardViolationCells = 0;       // Layer-4 TdGuardPort interventions
 		size_t focusVetoCells = 0;            // Focus-change cells vetoed (M/H)
 		size_t nonFiniteCells = 0;            // Unique cells closed to zero on non-finite input
@@ -1733,6 +1734,7 @@ namespace TdV2
 				Homography3x3 cameraHomography;
 				const std::vector<double>* focusConfidence = nullptr;
 				int frameSpan = 1;
+				RefKind kind = RefKind::Peak; // TD K: peak / any-type neighbour / carry (a neighbour frame may itself be a peak)
 			};
 			std::vector<RefSpec> refSpecs;
 			refSpecs.reserve(kMaxBlendRefs);
@@ -1768,6 +1770,7 @@ namespace TdV2
 					return false;
 				}
 				refSpecs.push_back(RefSpec{ refClean, mf, exactCopy, role, camH, focusConf, frameSpan });
+				refSpecs.back().kind = RefRoleKind(role);
 				return true;
 			};
 
@@ -1976,6 +1979,7 @@ namespace TdV2
 						{
 							if (slot < kMaxBlendRefs)
 								res.selectorSpans[slot] = c.span;
+							refSpecs.back().kind = (c.kind == RefKind::Peak) ? RefKind::Peak : RefRoleKind(c.role);
 							++res.selectorPicked;
 						}
 					}
@@ -2149,6 +2153,7 @@ namespace TdV2
 				bool isExactCopy = false;
 				RefRole role = RefRole::PrevPeak;
 				int span = 1; // TD K: frame span (generalised A1 partner: same side further / nearer)
+				RefKind kind = RefKind::Peak;
 			};
 			std::vector<WarpedRef> refs;
 			refs.reserve(refSpecs.size());
@@ -2160,6 +2165,7 @@ namespace TdV2
 				wr.isExactCopy = spec.isExactCopy;
 				wr.role = spec.role;
 				wr.span = spec.frameSpan < 1 ? 1 : spec.frameSpan;
+				wr.kind = spec.kind;
 				wr.motionVx = spec.motion->vx;
 				wr.motionVy = spec.motion->vy;
 				const WarpDiagnostics wDiag = WarpCleanReference(
@@ -2960,6 +2966,24 @@ namespace TdV2
 					prevRefIdx = k;
 					break;
 				}
+			}
+			// TD K (lead 6 decision 2): a selector policy without a PrevPeak slot measures the aligned sharpness against the
+			// nearest past slot of kind Peak (e.g. a t-1 neighbour that is a peak); with none it is not measured, visibly.
+			if (prevRefIdx < 0 && cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && K > 0)
+			{
+				int bestSpan = 0x7fffffff;
+				for (int k = 0; k < K; ++k)
+				{
+					const WarpedRef& wk = refs[static_cast<size_t>(k)];
+					if (wk.kind == RefKind::Peak && RefRoleSide(wk.role) == RefSide::Past && wk.span < bestSpan)
+					{
+						bestSpan = wk.span;
+						prevRefIdx = k;
+					}
+				}
+				res.alignedSharpnessFromNeighbourPeak = (prevRefIdx >= 0);
+				if (prevRefIdx < 0 && standIns != nullptr)
+					standIns->Engage(StandInKind::AlignedSharpnessNoPastPeak, "TdV2ReferenceEngine: no past peak slot; aligned sharpness not measured");
 			}
 
 			std::array<std::array<std::vector<double>, kA2eActivityClasses>, 3> a2eSamples;
