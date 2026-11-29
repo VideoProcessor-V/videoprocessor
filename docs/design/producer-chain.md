@@ -59,8 +59,8 @@ Counts: R 23, X 7, N 9, NP 29.
 |  |  |  | P13 | R | GrainLevelGpu.h:229 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp | P7 | N |  |
 |  |  |  | P4 | N |  |
-| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2483 |
-|  |  |  | P11 | R | CodingEvidence.cpp:976; SkeletonModule.cpp:2505 |
+| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2488 |
+|  |  |  | P11 | R | CodingEvidence.cpp:976; SkeletonModule.cpp:2510 |
 |  |  |  | P13 | R | SkeletonModule.cpp:295 |
 | **P15** quality_pattern (variants, short-queue P15c) | L-B5 | - | P16 lead1,lead2 | NP | no production producer |
 |  |  |  | P15 lag1 | NP | no production producer |
