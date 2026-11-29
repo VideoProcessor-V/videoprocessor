@@ -1933,6 +1933,20 @@ namespace TdV2
 		const std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3>* lumaCellDiagC = nullptr;
 		const RefRole* lumaRefRoles = nullptr;
 		int lumaActiveRefCount = 0;
+
+		// TD K item 7 (read only with Config::chromaRefSelectorPolicy == SameAsLuma and a luma policy other than Peaks): the
+		// same candidates as FrameProcessInput, on the chroma planes, with the LUMA motion of each candidate.
+		ChromaReferenceInput prevPeak2;
+		ChromaReferenceInput nextPeak2;
+		struct ChromaNeighbourInput
+		{
+			ChromaReferenceInput ref;
+			RefSide side = RefSide::Past;
+			RefKind kind = RefKind::Neighbour;
+			bool crossesCut = false;
+		};
+		std::vector<ChromaNeighbourInput> neighbours;
+		int usableLeadE = -1;
 	};
 
 	struct ChromaProcessResult
@@ -3225,8 +3239,54 @@ namespace TdV2
 				refs.push_back(std::move(wr));
 			};
 
-			tryAddPeakRef(in.prevPeak, RefRole::PrevPeak);
-			tryAddPeakRef(in.nextPeak, RefRole::NextPeak);
+			// TD K item 7: chroma takes the luma selector (SameAsLuma) or today's peaks (default, byte-identical).
+			const bool chromaSelector = cfg_.chromaRefSelectorPolicy == ChromaRefSelectorPolicy::SameAsLuma &&
+				cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && cfg_.refSelectorPolicy < RefSelectorPolicy::Count;
+			if (!chromaSelector)
+			{
+				tryAddPeakRef(in.prevPeak, RefRole::PrevPeak);
+				tryAddPeakRef(in.nextPeak, RefRole::NextPeak);
+			}
+			else
+			{
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::RefSelectorActive, "chroma: same selector as luma");
+				std::vector<RefCandidate> cands;
+				std::vector<const ChromaReferenceInput*> candRef;
+				auto addCand = [&](const ChromaReferenceInput& r, int source, RefRole role, RefSide side, RefKind kind, bool cut)
+				{
+					RefCandidate c;
+					c.present = (r.cleanCb != nullptr && r.cleanCr != nullptr);
+					c.role = role;
+					c.side = side;
+					c.kind = kind;
+					c.span = r.frameSpan < 1 ? 1 : r.frameSpan;
+					c.crossesCut = cut;
+					c.isSelf = c.present && (r.cleanCb == &in.receivedCb || r.cleanCb == &in.cleanCb);
+					c.identity = r.cleanCb;
+					c.source = source;
+					cands.push_back(c);
+					candRef.push_back(&r);
+				};
+				addCand(in.prevPeak, kRefSourcePrevPeak, RefRole::PrevPeak, RefSide::Past, RefKind::Peak, false);
+				addCand(in.nextPeak, kRefSourceNextPeak, RefRole::NextPeak, RefSide::Future, RefKind::Peak, false);
+				addCand(in.prevPeak2, kRefSourcePrevPeak2, RefRole::PrevPeak2, RefSide::Past, RefKind::Peak, false);
+				addCand(in.nextPeak2, kRefSourceNextPeak2, RefRole::NextPeak2, RefSide::Future, RefKind::Peak, false);
+				for (size_t i = 0; i < in.neighbours.size(); ++i)
+				{
+					const ChromaProcessInput::ChromaNeighbourInput& nb = in.neighbours[i];
+					addCand(nb.ref, kRefSourceNeighbour0 + static_cast<int>(i),
+						nb.side == RefSide::Past ? RefRole::PastNeighbour : RefRole::FutureNeighbour, nb.side, nb.kind, nb.crossesCut);
+				}
+				const RefSelection sel = SelectReferences(cfg_.refSelectorPolicy, cands, MakeRefSelectorLimits(cfg_, in.usableLeadE, kMaxBlendRefs));
+				if (sel.SkippedVisible() > 0 && standIns != nullptr)
+					standIns->Engage(StandInKind::RefSelectorCandidateSkipped, (std::string("chroma ") + sel.firstReason).c_str());
+				for (int si = 0; si < sel.count; ++si)
+				{
+					const int ci = sel.pick[static_cast<size_t>(si)];
+					tryAddPeakRef(*candRef[static_cast<size_t>(ci)], cands[static_cast<size_t>(ci)].role);
+				}
+			}
 
 			// CHR-HIGH-4 (Owner D2): Gate 4:4:4 anchor canvas ref strictly on cfg_.enableAnchoredCarry && in.enableAnchorCanvasRef!
 			const bool allowAnchorCanvasRef = cfg_.enableAnchoredCarry && in.enableAnchorCanvasRef;

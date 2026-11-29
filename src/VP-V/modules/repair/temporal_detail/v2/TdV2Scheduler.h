@@ -292,10 +292,14 @@ namespace TdV2
 		std::string statusNote;
 	};
 
-	inline LeadLadderState EvaluateLeadLadder(int rawLeadE, StandInRegistry* standIns = nullptr)
+	// TD K item 5: targetDepth = the look-ahead option (Config::lookAheadDepth 4 | 6; default the design point 4 = today).
+	// 6 is a request inside kAheadCeiling, never a new cap; E between the design point and the target is "reduced" (visible).
+	inline LeadLadderState EvaluateLeadLadder(int rawLeadE, StandInRegistry* standIns = nullptr,
+	                                          int targetDepth = VpMotion::LaneAhead::kDepthTarget)
 	{
 		const int ceiling = static_cast<int>(VpSkeleton::kAheadCeiling);
-		const int target = VpMotion::LaneAhead::kDepthTarget; // 4
+		const int design = VpMotion::LaneAhead::kDepthTarget; // 4
+		const int target = (std::max)(design, (std::min)(ceiling, targetDepth));
 		const int e = (std::max)(0, (std::min)(ceiling, rawLeadE));
 
 		LeadLadderState st;
@@ -308,6 +312,16 @@ namespace TdV2
 			st.anchorPreShowNarrow = false;
 			st.reduced = false;
 			st.statusNote = "E=" + std::to_string(e) + "/" + std::to_string(target) + ": full look-ahead";
+		}
+		else if (e >= design)
+		{
+			// Extended option requested (target 6) but the queue gives the design depth only.
+			st.nextPeak = true;
+			st.p15Lead2 = true;
+			st.anchorPreShow = true;
+			st.anchorPreShowNarrow = false;
+			st.reduced = true;
+			st.statusNote = "E=" + std::to_string(e) + "/" + std::to_string(target) + ": design look-ahead (extended depth not reached)";
 		}
 		else if (e == 3)
 		{
@@ -355,6 +369,15 @@ namespace TdV2
 				standIns->Clear(StandInKind::LeadReduced);
 		}
 		return st;
+	}
+
+	// TD K item 5: the look-ahead option onto the motion lane's ahead request, the EXISTING way (LaneAheadPolicy.h):
+	// requestedDepth = the option and the design lead 2 + anchorSlots = the option, so DepthMax() holds it to kAheadCeilingLead.
+	inline void ApplyLookAheadDepthToLaneRequest(int lookAheadDepth, VpMotion::LaneAhead::Input& io)
+	{
+		const int d = NormalizeLookAheadDepth(lookAheadDepth);
+		io.requestedDepth = d;
+		io.anchorSlots = d - 2;
 	}
 
 	// ---- 4. Step-Down Tier Ladder & Owner Q7b Overload Order ----

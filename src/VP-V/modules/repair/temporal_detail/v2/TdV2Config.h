@@ -109,8 +109,71 @@ namespace TdV2
 		PrevPeak = 0,
 		NextPeak = 1,
 		PrevPeak2 = 2,
-		Carry = 3
+		Carry = 3,
+		// TD K (reference selector, 2026-11-29): APPENDED roles (0..3 keep their numbers on CPU, GPU uniforms and chroma).
+		NextPeak2 = 4,        // second future peak (Peaks4 / Mix4)
+		PastNeighbour = 5,    // any-type neighbour before the target (t-1, t-2)
+		FutureNeighbour = 6   // any-type neighbour after the target (t+1, t+2)
 	};
+
+	// TD K: a reference's side (past / future of the target) and kind (peak / any-type neighbour / carry).
+	enum class RefSide : uint8_t { Past = 0, Future = 1 };
+	enum class RefKind : uint8_t { Peak = 0, Neighbour = 1, Carry = 2 };
+
+	inline RefSide RefRoleSide(RefRole r)
+	{
+		return (r == RefRole::NextPeak || r == RefRole::NextPeak2 || r == RefRole::FutureNeighbour) ? RefSide::Future : RefSide::Past;
+	}
+	inline RefKind RefRoleKind(RefRole r)
+	{
+		if (r == RefRole::Carry)
+			return RefKind::Carry;
+		return (r == RefRole::PastNeighbour || r == RefRole::FutureNeighbour) ? RefKind::Neighbour : RefKind::Peak;
+	}
+	// Today's four roles (the fixed A1 partner table applies when every role involved is one of these).
+	inline bool IsLegacyRefRole(RefRole r)
+	{
+		return static_cast<uint8_t>(r) <= static_cast<uint8_t>(RefRole::Carry);
+	}
+
+	// TD K: which references fill the <= 4 blend slots (design: K-td-reference-selector.md s1; the Step-0 harness sets rsK4a4,
+	// rsAdj2, rsMix3, rsMix4, rsAdj4). Peaks = today (byte-identical P0). Every other policy reads maxBackRefs / maxAheadRefs /
+	// aheadCeiling and the lead E; Peaks does not (today's reach, P0 byte-identical; design note C19 is wired for the new policies).
+	enum class RefSelectorPolicy : uint8_t
+	{
+		Peaks = 0,        // today: prevPeak, nextPeak, prevPeak2 (+ anchored carry / carry)
+		Peaks4 = 1,       // prev peak, prev peak 2, next peak, next peak 2
+		Neighbours2 = 2,  // t-1, t+1 (any frame type)
+		Mix3 = 3,         // t-1, t+1, next peak (else prev peak); filled to 3 with t+2, t-2
+		Mix4 = 4,         // t-1, t+1, prev peak, next peak; filled to 4 with t+2, t-2 after de-duplication
+		Adj4 = 5,         // t-2, t-1, t+1, t+2
+		Count
+	};
+
+	inline const char* RefSelectorPolicyToken(RefSelectorPolicy p)
+	{
+		switch (p)
+		{
+		case RefSelectorPolicy::Peaks: return "peaks";
+		case RefSelectorPolicy::Peaks4: return "peaks4";
+		case RefSelectorPolicy::Neighbours2: return "neighbours2";
+		case RefSelectorPolicy::Mix3: return "mix3";
+		case RefSelectorPolicy::Mix4: return "mix4";
+		case RefSelectorPolicy::Adj4: return "adj4";
+		default: return "peaks";
+		}
+	}
+
+	// TD K item 7: chroma takes the luma selector or keeps today's peaks (default) so the lead can measure chroma separately.
+	enum class ChromaRefSelectorPolicy : uint8_t { Peaks = 0, SameAsLuma = 1 };
+
+	// TD K item 5 (owner decision 11-29): look-ahead depth option 4 | 6 frames; 6 is a request inside kContractAheadCeiling.
+	constexpr int kLookAheadDepthDesign = 4;
+	constexpr int kLookAheadDepthExtended = 6;
+	inline int NormalizeLookAheadDepth(int d)
+	{
+		return d >= kLookAheadDepthExtended ? kLookAheadDepthExtended : kLookAheadDepthDesign;
+	}
 
 	// Blind error-covariance estimator for c_j (refs/111 s3.2-3.4): the ONE selector of the blind c estimator.
 	//   - A1 / A2 / A3: the stacked estimators (A3 = min(A1, A2), default), with the A2e frame prior, EB shrinkage,
@@ -296,6 +359,20 @@ namespace TdV2
 		int maxBackRefs = kContractBackRefs;
 		int maxAheadRefs = kContractAheadRefs;
 		int aheadCeiling = kContractAheadCeiling;
+
+		// TD K reference selector (2026-11-29; all defaults = today's behaviour, P0 byte-identical):
+		//   - refSelectorPolicy: which references fill the <= 4 blend slots (RefSelectorPolicy above; default Peaks = today).
+		//   - bandRefCount[L, M, H]: band b uses only the FIRST bandRefCount[b] slots of the selector's order (default 4 = all).
+		//   - neighboursOffHBand: any-type neighbours (RefKind::Neighbour) never enter the H band (gk = 0 on H); peaks may.
+		//   - processPeakFrames: a Peak frame is a TD target with its own references (never itself); default OFF (pass-through).
+		//   - lookAheadDepth: 4 (design) | 6 (owner option); ApplyLookAheadDepth() maps it onto maxAheadRefs (<= aheadCeiling).
+		//   - chromaRefSelectorPolicy: chroma takes the luma selector (SameAsLuma) or today's peaks (default).
+		RefSelectorPolicy refSelectorPolicy = RefSelectorPolicy::Peaks;
+		int bandRefCount[3] = { 4, 4, 4 };
+		bool neighboursOffHBand = false;
+		bool processPeakFrames = false;
+		int lookAheadDepth = kLookAheadDepthDesign;
+		ChromaRefSelectorPolicy chromaRefSelectorPolicy = ChromaRefSelectorPolicy::Peaks;
 
 		// Dual-source fusion & carry controls (TD-U5 / Owner D2):
 		// - enableCarryForward (legacy chained carry): DEFAULT OFF per Owner Decision #3 & D2.

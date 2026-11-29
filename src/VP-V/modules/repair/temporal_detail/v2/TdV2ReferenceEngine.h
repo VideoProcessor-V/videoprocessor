@@ -27,6 +27,7 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2BlendMath.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRole.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2RefSelector.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
 
 #include <algorithm>
@@ -954,6 +955,10 @@ namespace TdV2
 		const std::vector<double>* focusConfidence = nullptr; // Optional Stage A4-1 per-cell P11 focus confidence in [0, 1]
 		int frameSpan = 1;                         // Pass 4: signed/unsigned frame separation |Delta t| for per-frame speed normalization (default 1)
 		bool hasCameraHomography = false;          // Pass 4: explicit flag alias (active whenever hasCameraHomography || cameraHomography.valid)
+		// TD K: the reference's source sequence (kUnknownRefSeq = not supplied). A reference whose sourceSeq equals the target's
+		// seq is the frame itself and is never used (peak targets, visible RefSelectorCandidateSkipped).
+		uint64_t sourceSeq = kUnknownRefSeq;
+		static constexpr uint64_t kUnknownRefSeq = ~static_cast<uint64_t>(0);
 
 		bool HasCameraHomography() const { return cameraHomography.valid || hasCameraHomography; }
 		Homography3x3 ResolvedCameraHomography() const
@@ -1044,6 +1049,23 @@ namespace TdV2
 		// Step-0 measurement harness only (tools/eval/td_step0): export the per-cell blind c and own-cell C_kk into
 		// FrameProcessResult::diagCellC / diagOwnCkk. Write-only diagnostics: the output is bit-identical either way.
 		bool exportCellDiagnostics = false;
+
+		// TD K reference selector inputs (read only by RefSelectorPolicy != Peaks; Peaks = today's prevPeak / nextPeak / prevPeak2):
+		//   nextPeak2  : the second future peak (Peaks4).
+		//   neighbours : an ordered list of any-type frames (t-1, t+1, t-2, t+2 ...), each with its own clean plane, motion
+		//                (current -> neighbour), frameSpan, side, kind (Peak when that frame is a peak) and cut flag.
+		//   usableLeadE: the scheduler's lead E (EvaluateLeadLadder); a future candidate beyond E is skipped visibly. < 0 = not
+		//                supplied (the ahead reach still applies).
+		ReferenceInput nextPeak2;
+		struct NeighbourInput
+		{
+			ReferenceInput ref;
+			RefSide side = RefSide::Past;
+			RefKind kind = RefKind::Neighbour;
+			bool crossesCut = false;
+		};
+		std::vector<NeighbourInput> neighbours;
+		int usableLeadE = -1;
 	};
 
 	struct FrameProcessResult
@@ -1054,6 +1076,16 @@ namespace TdV2
 		int cellsW = 0;
 		int cellsH = 0;
 		size_t activeRefCount = 0;            // Number of references fused (peaks + carry)
+		// TD K reference selector diagnostics (zero / Peaks at the defaults):
+		RefSelectorPolicy refSelectorPolicy = RefSelectorPolicy::Peaks;
+		int selectorWanted = 0;               // wants evaluated by the policy
+		int selectorPicked = 0;               // references the policy placed in the slots
+		std::array<int, static_cast<size_t>(RefSkipReason::Count)> selectorSkipped = {}; // per RefSkipReason
+		int selectorSpans[kMaxBlendRefs] = {}; // frame span per slot (slot order = nearer first)
+		size_t selfRefsRejected = 0;          // references rejected because they are the target frame itself
+		bool peakTargetFrame = false;         // processPeakFrames: this Peak frame was processed as a target
+		size_t peakTargetRefCount = 0;        // references used on that peak frame
+		size_t bandMaskedRefSlots = 0;        // (slot, band) pairs masked by bandRefCount / neighboursOffHBand
 		size_t guardViolationCells = 0;       // Layer-4 TdGuardPort interventions
 		size_t focusVetoCells = 0;            // Focus-change cells vetoed (M/H)
 		size_t nonFiniteCells = 0;            // Unique cells closed to zero on non-finite input
@@ -1818,8 +1850,17 @@ namespace TdV2
 				activeTileFrac = static_cast<double>(activeCells) / static_cast<double>(numCells);
 			}
 			const bool a2eWarm = a2eHistory_.HasValidHistory() || in.hasStepPrior;
+			// TD K item 4: with processPeakFrames a Peak frame is a TD target (its own references, never itself): the role-adaptive
+			// K=0 peak pass-through does not apply to it (it is capped like any non-reference target).
+			const bool isPeakFrame = in.isConfirmedPeak || in.frameRole == QualityPattern::FrameRole::Peak;
+			const bool peakTarget = cfg_.processPeakFrames && isPeakFrame;
+			res.peakTargetFrame = peakTarget;
+			if (peakTarget && standIns != nullptr)
+				standIns->Engage(StandInKind::PeakTargetFrame, "TdV2ReferenceEngine peak frame processed as a target");
 			const AdaptiveKDecision adaptiveK = ResolveAdaptiveKCap(
-				cfg_, w, h, static_cast<int>(in.frameRole), in.isConfirmedPeak, activeTileFrac, coverageAdaptiveState_, a2eWarm);
+				cfg_, w, h,
+				peakTarget ? static_cast<int>(QualityPattern::FrameRole::NonReference) : static_cast<int>(in.frameRole),
+				peakTarget ? false : in.isConfirmedPeak, activeTileFrac, coverageAdaptiveState_, a2eWarm);
 			res.activeTileFraction = adaptiveK.activeTileFraction;
 			res.effectiveKCap = adaptiveK.maxExternalRefs;
 			res.auto4k60SingleRefActive = adaptiveK.auto4k60Active;
@@ -1852,14 +1893,93 @@ namespace TdV2
 					standIns->Engage(StandInKind::FableEnergyEstimatorActive, FableFormToken(cfg_.fableForm));
 			}
 
+			// TD K: a reference that is the target frame itself (sequence or plane identity) is never used (peak targets).
+			auto isSelfRef = [&](const ReferenceInput& r) -> bool
+			{
+				return (r.sourceSeq != ReferenceInput::kUnknownRefSeq && r.sourceSeq == in.seq) ||
+				       (r.cleanPlane != nullptr && (r.cleanPlane == &in.receivedY || r.cleanPlane == &in.cleanY));
+			};
+			auto rejectSelf = [&](const ReferenceInput& r, const char* what) -> bool
+			{
+				if (r.cleanPlane == nullptr || !isSelfRef(r))
+					return false;
+				++res.selfRefsRejected;
+				++res.selectorSkipped[static_cast<size_t>(RefSkipReason::Self)];
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::RefSelectorCandidateSkipped, what);
+				return true;
+			};
+			res.refSelectorPolicy = cfg_.refSelectorPolicy;
+			if (cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && standIns != nullptr)
+				standIns->Engage(StandInKind::RefSelectorActive, RefSelectorPolicyToken(cfg_.refSelectorPolicy));
+
 			if (!effectiveCut && adaptiveK.maxExternalRefs > 0)
 			{
-				if (in.prevPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs)
+				if (cfg_.refSelectorPolicy == RefSelectorPolicy::Peaks || cfg_.refSelectorPolicy >= RefSelectorPolicy::Count)
+				{
+				// Today's path (P0 byte-identical): prevPeak, nextPeak, prevPeak2 under the adaptive K cap.
+				if (in.prevPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs && !rejectSelf(in.prevPeak, "prev peak: the frame itself"))
 					tryAddRefSpec(in.prevPeak.cleanPlane, in.prevPeak.motion, in.prevPeak.isExactCopyOfCurrent, RefRole::PrevPeak, in.prevPeak.ResolvedCameraHomography(), in.prevPeak.focusConfidence, in.prevPeak.frameSpan);
-				if (in.nextPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs)
+				if (in.nextPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs && !rejectSelf(in.nextPeak, "next peak: the frame itself"))
 					tryAddRefSpec(in.nextPeak.cleanPlane, in.nextPeak.motion, in.nextPeak.isExactCopyOfCurrent, RefRole::NextPeak, in.nextPeak.ResolvedCameraHomography(), in.nextPeak.focusConfidence, in.nextPeak.frameSpan);
-				if (in.prevPeak2.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs)
+				if (in.prevPeak2.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveK.maxExternalRefs && !rejectSelf(in.prevPeak2, "prev peak 2: the frame itself"))
 					tryAddRefSpec(in.prevPeak2.cleanPlane, in.prevPeak2.motion, in.prevPeak2.isExactCopyOfCurrent, RefRole::PrevPeak2, in.prevPeak2.ResolvedCameraHomography(), in.prevPeak2.focusConfidence, in.prevPeak2.frameSpan);
+				}
+				else
+				{
+					// TD K selector: candidates -> SelectReferences (TdV2RefSelector.h) -> the same tryAddRefSpec, slot order
+					// nearer first. K cap = kMaxBlendRefs unless a Pass 3A adaptive cap is active (then its value).
+					std::vector<RefCandidate> cands;
+					std::vector<const ReferenceInput*> candRef;
+					auto addCand = [&](const ReferenceInput& r, int source, RefRole role, RefSide side, RefKind kind, bool cut)
+					{
+						RefCandidate c;
+						c.present = (r.cleanPlane != nullptr);
+						c.role = role;
+						c.side = side;
+						c.kind = kind;
+						c.span = r.frameSpan < 1 ? 1 : r.frameSpan;
+						c.crossesCut = cut;
+						c.isSelf = c.present && isSelfRef(r);
+						c.identity = r.cleanPlane;
+						c.source = source;
+						cands.push_back(c);
+						candRef.push_back(&r);
+					};
+					addCand(in.prevPeak, kRefSourcePrevPeak, RefRole::PrevPeak, RefSide::Past, RefKind::Peak, false);
+					addCand(in.nextPeak, kRefSourceNextPeak, RefRole::NextPeak, RefSide::Future, RefKind::Peak, false);
+					addCand(in.prevPeak2, kRefSourcePrevPeak2, RefRole::PrevPeak2, RefSide::Past, RefKind::Peak, false);
+					addCand(in.nextPeak2, kRefSourceNextPeak2, RefRole::NextPeak2, RefSide::Future, RefKind::Peak, false);
+					for (size_t i = 0; i < in.neighbours.size(); ++i)
+					{
+						const FrameProcessInput::NeighbourInput& nb = in.neighbours[i];
+						addCand(nb.ref, kRefSourceNeighbour0 + static_cast<int>(i),
+							nb.side == RefSide::Past ? RefRole::PastNeighbour : RefRole::FutureNeighbour, nb.side, nb.kind, nb.crossesCut);
+					}
+					const bool anyAdaptiveCap = adaptiveK.auto4k60Active || adaptiveK.roleAdaptiveReduced || adaptiveK.coverageAdaptiveCapped;
+					const int kCap = anyAdaptiveCap ? adaptiveK.maxExternalRefs : kMaxBlendRefs;
+					const RefSelection sel = SelectReferences(cfg_.refSelectorPolicy, cands,
+						MakeRefSelectorLimits(cfg_, in.usableLeadE, kCap));
+					res.selectorWanted = sel.wanted;
+					for (size_t r = 0; r < sel.skipped.size(); ++r)
+						res.selectorSkipped[r] += sel.skipped[r];
+					res.selfRefsRejected += static_cast<size_t>(sel.skipped[static_cast<size_t>(RefSkipReason::Self)]);
+					if (sel.SkippedVisible() > 0 && standIns != nullptr)
+						standIns->Engage(StandInKind::RefSelectorCandidateSkipped, sel.firstReason.c_str());
+					for (int s = 0; s < sel.count; ++s)
+					{
+						const int ci = sel.pick[static_cast<size_t>(s)];
+						const RefCandidate& c = cands[static_cast<size_t>(ci)];
+						const ReferenceInput& r = *candRef[static_cast<size_t>(ci)];
+						const int slot = static_cast<int>(refSpecs.size());
+						if (tryAddRefSpec(r.cleanPlane, r.motion, r.isExactCopyOfCurrent, c.role, r.ResolvedCameraHomography(), r.focusConfidence, c.span))
+						{
+							if (slot < kMaxBlendRefs)
+								res.selectorSpans[slot] = c.span;
+							++res.selectorPicked;
+						}
+					}
+				}
 				// TD-U5 (H-4 / Owner D2 / UPG-HIGH-1 / RED-BUG-7a): Single-resample anchored carry from last confirmed peak
 				// along composed vector, treated as a second past peak (PrevPeak2) for A1 (NEVER chained resample).
 				// RED-BUG-7a: Detect same-GOP duplicate peak across the ENTIRE GOP span (age >= 1, not just age <= 1!)
@@ -1919,6 +2039,8 @@ namespace TdV2
 			}
 
 			res.activeRefCount = refSpecs.size();
+			if (peakTarget)
+				res.peakTargetRefCount = refSpecs.size();
 			if (refSpecs.empty())
 			{
 				// First frame / cut frame / all refs skipped: seed carry (and anchor if confirmed peak); output stays receivedY.
@@ -2026,6 +2148,7 @@ namespace TdV2
 				std::vector<double> motionVy;
 				bool isExactCopy = false;
 				RefRole role = RefRole::PrevPeak;
+				int span = 1; // TD K: frame span (generalised A1 partner: same side further / nearer)
 			};
 			std::vector<WarpedRef> refs;
 			refs.reserve(refSpecs.size());
@@ -2036,6 +2159,7 @@ namespace TdV2
 				WarpedRef wr;
 				wr.isExactCopy = spec.isExactCopy;
 				wr.role = spec.role;
+				wr.span = spec.frameSpan < 1 ? 1 : spec.frameSpan;
 				wr.motionVx = spec.motion->vx;
 				wr.motionVy = spec.motion->vy;
 				const WarpDiagnostics wDiag = WarpCleanReference(
@@ -2379,7 +2503,34 @@ namespace TdV2
 				a2Stats.valid ? a2Stats.totalVar : 0.0,
 				in.explicitFocusChangeCells, standIns, in.explicitDefocusedCells, &cellStepScales);
 
+			static_assert(kMaxBlendRefs == kRefSelectorMaxSlots, "TD K selector slots == blend slots");
 			const int K = static_cast<int>(refs.size());
+			// TD K item 3: per-band reference count + neighbours-off-H (default: every slot on every band = today). A masked
+			// (slot, band) has its band gate zeroed (gk = 0), the same mechanism the anchored carry uses per cell above, so
+			// every downstream consumer (masks, statistics, solve, bounds) sees the slot as absent on that band.
+			if (BandRefMaskingActive(cfg_, K))
+			{
+				RefRole slotRoles[kMaxBlendRefs] = {};
+				for (int k = 0; k < K && k < kMaxBlendRefs; ++k)
+					slotRoles[k] = refs[static_cast<size_t>(k)].role;
+				bool anyMasked = false;
+				for (int b = 0; b < 3; ++b)
+				{
+					const int allowed = BandAllowedSlotMask(cfg_, b, slotRoles, K);
+					for (int k = 0; k < K; ++k)
+					{
+						if ((allowed & (1 << k)) != 0)
+							continue;
+						MotionGateResult& mg = refs[static_cast<size_t>(k)].motionGate;
+						std::vector<double>& g = (b == 0) ? mg.gateL : ((b == 1) ? mg.gateMH : mg.gateH);
+						std::fill(g.begin(), g.end(), 0.0);
+						++res.bandMaskedRefSlots;
+						anyMasked = true;
+					}
+				}
+				if (anyMasked && standIns != nullptr)
+					standIns->Engage(StandInKind::BandRefCountActive, "TdV2ReferenceEngine per-band reference count / neighbours off H");
+			}
 			std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> cellW;
 			std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> cellDiagC;
 			std::array<std::vector<double>, 3> cellOwnErrU;
@@ -2436,6 +2587,23 @@ namespace TdV2
 			// Role-based independent A1 instrument partner lookup strictly within an active reference bitmask (H1 parity!).
 			auto findIndependentA1PartnerMasked = [&](int k, int activeMask) -> int
 			{
+				// TD K item 2: a role outside today's four (next peak 2, any-type neighbours) -> the generalised rule
+				// (TdV2RefSelector.h GeneralA1Partner); today's roles keep today's fixed table below exactly.
+				bool legacyRoles = IsLegacyRefRole(refs[k].role);
+				for (int j = 0; j < K && legacyRoles; ++j)
+					if (j != k && (activeMask & (1 << j)) != 0 && !IsLegacyRefRole(refs[j].role))
+						legacyRoles = false;
+				if (!legacyRoles)
+				{
+					RefRole gr[kMaxBlendRefs] = {};
+					int gs[kMaxBlendRefs] = {};
+					for (int j = 0; j < K && j < kMaxBlendRefs; ++j)
+					{
+						gr[j] = refs[static_cast<size_t>(j)].role;
+						gs[j] = refs[static_cast<size_t>(j)].span;
+					}
+					return GeneralA1Partner(gr, gs, (std::min)(K, static_cast<int>(kMaxBlendRefs)), k, activeMask);
+				}
 				const RefRole myRole = refs[k].role;
 				int primary = -1;
 				int secondary = -1;

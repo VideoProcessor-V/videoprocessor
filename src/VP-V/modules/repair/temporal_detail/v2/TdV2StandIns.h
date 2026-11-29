@@ -74,6 +74,10 @@ namespace TdV2
 		FableChromaCoarseCurrent,       // TD-OPT-1: Fable estimator on an unidentified chroma grid -> coarse band keeps its estimator
 		FocusStandInFeed,               // TD pkg B: engine's own focus stand-in feeds the L+M bokeh rule (no P11 / kFocusMap)
 		AnchorHomographyChainAbsent,    // TD-ANCHOR-H (audit MEDIUM-1): live anchor wants H but no valid P7 step chain -> vectors
+		RefSelectorActive,              // TD K: a non-default reference selector policy fills the slots (status names it)
+		RefSelectorCandidateSkipped,    // TD K: a wanted reference was missing / beyond reach / beyond lead E / across a cut / self
+		BandRefCountActive,             // TD K: per-band reference count or the neighbours-off-H rule masks slots on a band
+		PeakTargetFrame,                // TD K: a Peak frame is processed as a TD target (processPeakFrames)
 		Count
 	};
 
@@ -195,7 +199,15 @@ namespace TdV2
 			{ StandInKind::FocusStandInFeed, "td.standin.focus_feed",
 			  "bokeh focus: TD's own focus ratio stands in for P11 (L+M rule, H off where defocused)", "kFocusMap (id 32) defocus via the TD adapter" },
 			{ StandInKind::AnchorHomographyChainAbsent, "td.dpb.anchor_no_step_chain",
-			  "anchor: no P7 step chain - camera cells on vectors", "P7 step homography (stepCameraHomography) on every unique frame since the re-anchor" }
+			  "anchor: no P7 step chain - camera cells on vectors", "P7 step homography (stepCameraHomography) on every unique frame since the re-anchor" },
+			{ StandInKind::RefSelectorActive, "td.refsel.policy",
+			  "references: selector policy other than peaks (named on the status line)", "Peaks (prev peak, next peak, prev peak 2)" },
+			{ StandInKind::RefSelectorCandidateSkipped, "td.refsel.skipped",
+			  "references: a wanted reference was skipped (missing, beyond reach or lead, across a cut, or the frame itself)", "Every wanted reference supplied within reach" },
+			{ StandInKind::BandRefCountActive, "td.refsel.band_count",
+			  "references: per-band count active (some bands use fewer references; neighbours may be kept off the fine band)", "All references on every band" },
+			{ StandInKind::PeakTargetFrame, "td.refsel.peak_target",
+			  "peak frame processed as a target with its own neighbours (never itself)", "Peak frames pass through" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))
