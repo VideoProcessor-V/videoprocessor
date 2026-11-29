@@ -1879,6 +1879,37 @@ namespace VideoProcessorTest
 				LogF((std::string("N = ") + names[k] + ": %.0f pixels on a new rail; worst excess over the control %.4f codes at block (%.0f, %.0f)").c_str(),
 					static_cast<double>(railHits), excess, static_cast<double>(exX), static_cast<double>(exY));
 				Assert::IsTrue(railHits == 0, Wide(std::string("N = ") + names[k] + ": no pixel anywhere goes wrong (no output on a rail its input is not on)").c_str());
+				// W6 fix B2 (waiver-full part 01 item 2, cddc39314; TD lead 6 cleared 11-29): where a closed block may change the picture
+				// at all, DERIVED from kTransferBody's support. A pixel p reads exactly its four nearest blocks (g = (p + 0.5) / B - 0.5,
+				// nb = floor(g) + {0, 1}), and the renormalisation (beta = min(1, budget / amp), the pixel cap on P = pred / wpix) runs
+				// over those four only. So with the guard off a pixel whose four blocks exclude the planted block (x outside
+				// [16 (bx - 1) + 8, 16 (bx + 1) + 8), likewise y) is bit-exact the control, on every frame; the renormalised rise is
+				// confined to the planted block and the halves of its 8 neighbours next to it. With the guard on, its add-back pools
+				// 3 x 3 tile sums and reads them bilinearly, so the support widens by one block on each side (a 5 x 5 window).
+				// Anything outside these supports (a NaN / inf that leaks into a frame-wide sum, a global renormalisation) fails.
+				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false);
+				int outsideNoGuard = 0, outsideGuard = 0, insideChanged = 0;
+				double worstInsideRise = 0.0;
+				for (size_t t = 0; t < planted.size(); ++t)
+					for (int y = 0; y < kH; ++y)
+						for (int x = 0; x < kW; ++x)
+						{
+							const bool inBilinear = x >= 16 * (bestX - 1) + 8 && x < 16 * (bestX + 1) + 8 && y >= 16 * (bestY - 1) + 8 && y < 16 * (bestY + 1) + 8;
+							const bool inGuardWindow = x / 16 >= bestX - 2 && x / 16 <= bestX + 2 && y / 16 >= bestY - 2 && y / 16 <= bestY + 2;
+							const double dNoGuard = plantedNoGuard[t].at(x, y) - controlNoGuard[t].at(x, y);
+							if (!inBilinear && dNoGuard != 0.0) ++outsideNoGuard;
+							if (inBilinear && dNoGuard != 0.0) ++insideChanged;
+							if (!inGuardWindow && planted[t].at(x, y) != control[t].at(x, y)) ++outsideGuard;
+							if (inBilinear)
+								worstInsideRise = (std::max)(worstInsideRise,
+									std::fabs(plantedNoGuard[t].at(x, y) - frames[t].at(x, y)) - std::fabs(controlNoGuard[t].at(x, y) - frames[t].at(x, y)));
+						}
+				LogF((std::string("N = ") + names[k] + ": guard off, %.0f pixels changed outside the bilinear support (%.0f inside, worst rise %.4f codes); "
+					"guard on, %.0f changed outside the 5 x 5 window").c_str(), static_cast<double>(outsideNoGuard), static_cast<double>(insideChanged),
+					worstInsideRise, static_cast<double>(outsideGuard));
+				Assert::IsTrue(insideChanged > 0, Wide(std::string("N = ") + names[k] + ": non-vacuity: closing the block changes its bilinear support").c_str());
+				Assert::AreEqual(0, outsideNoGuard, Wide(std::string("N = ") + names[k] + ": guard off, the closed block changes nothing outside its four-block bilinear support").c_str());
+				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": guard on, the closed block changes nothing outside the guard's 5 x 5 block window").c_str());
 			}
 		}
 
