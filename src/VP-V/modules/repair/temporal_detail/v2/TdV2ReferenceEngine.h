@@ -2512,7 +2512,10 @@ namespace TdV2
 			// H1/H3 + Pass 4: Pre-evaluate focus descriptors, continuous bokeh H-gate focusConf, and per-band active/EB masks ONCE!
 			const double regionGainMD3 = gains.mid + gains.d3;
 			std::vector<double> cellRegFocusConf(numCells, 1.0);
-			std::vector<double> cellBokehFocusConf(numCells, 1.0);
+			// TD pkg J (L3): the per-cell bokeh H confidence lives in the result (FrameProcessResult::bokehFocusConf) directly,
+			// no per-frame numCells copy.
+			std::vector<double>& cellBokehFocusConf = res.bokehFocusConf;
+			cellBokehFocusConf.assign(numCells, 1.0);
 			std::vector<uint8_t> cellRegCurOutOfFocus(numCells, 0u);
 			std::vector<uint8_t> cellRegNonFinite(numCells, 0u);
 			std::vector<std::array<double, kMaxBlendRefs>> cellRegFocusDelta(numCells, { 0.0, 0.0, 0.0 });
@@ -2528,6 +2531,34 @@ namespace TdV2
 			const int oofMinVetoBand = matchKeepsMid ? 2 : 1;
 			size_t focusFeedUsedCells = 0;
 			res.focusStandInFeedCells = 0;
+			// TD pkg J (M3): ONE CellRegionInputs builder for the region features and the focus stand-in feed (rule 24: the
+			// feed used to copy this fill field by field). External P11 is added by the region path only.
+			auto makeCellRegionInputs = [&](const FocusCellInfo& fi, double csSq) -> CellRegionInputs
+			{
+				CellRegionInputs r;
+				r.curFDebiased = fi.curFDebiased;
+				r.curEnergy = fi.curEnergy;
+				r.curM2 = fi.curM2;
+				r.quantMidRmsBound = fi.quantMidRmsBound;
+				r.refCount = K;
+				for (int k = 0; k < K; ++k)
+				{
+					r.refFDebiased[k] = fi.refFDebiased[k];
+					r.refEnergy[k] = fi.refEnergy[k];
+					r.refM2[k] = fi.refM2[k];
+				}
+				r.cellStepScaleSq = csSq;
+				r.effNoiseVar = regionEffNoiseVar;
+				r.baseQuantVar = baseQuantVar;
+				r.fDefocus = regionFDefocus;
+				r.fSharp = regionFSharp;
+				r.gainMid = gains.mid;
+				r.gainFine = gains.fine;
+				r.gainD3 = gains.d3;
+				r.isExplicitBokeh = fi.isExplicitBokeh;
+				r.opticalIsDefocused = fi.isDefocused;
+				return r;
+			};
 			for (size_t cIdx = 0; cIdx < numCells; ++cIdx)
 			{
 				const FocusCellInfo& fi = focusCells[cIdx];
@@ -2539,17 +2570,9 @@ namespace TdV2
 				const double csSq = cs * cs;
 				if (anyRegionFeature)
 				{
-					CellRegionInputs ri;
-					ri.curFDebiased = fi.curFDebiased;
-					ri.curEnergy = fi.curEnergy;
-					ri.curM2 = fi.curM2;
-					ri.quantMidRmsBound = fi.quantMidRmsBound;
-					ri.refCount = K;
+					CellRegionInputs ri = makeCellRegionInputs(fi, csSq);
 					for (int k = 0; k < K; ++k)
 					{
-						ri.refFDebiased[k] = fi.refFDebiased[k];
-						ri.refEnergy[k] = fi.refEnergy[k];
-						ri.refM2[k] = fi.refM2[k];
 						if (refSpecs[k].focusConfidence != nullptr && cIdx < refSpecs[k].focusConfidence->size())
 						{
 							const double rv = (*refSpecs[k].focusConfidence)[cIdx];
@@ -2577,16 +2600,6 @@ namespace TdV2
 								standIns->Engage(StandInKind::NonFiniteClosure, "non-finite cur P11 focusConfidence");
 						}
 					}
-					ri.cellStepScaleSq = csSq;
-					ri.effNoiseVar = regionEffNoiseVar;
-					ri.baseQuantVar = baseQuantVar;
-					ri.fDefocus = regionFDefocus;
-					ri.fSharp = regionFSharp;
-					ri.gainMid = gains.mid;
-					ri.gainFine = gains.fine;
-					ri.gainD3 = gains.d3;
-					ri.isExplicitBokeh = fi.isExplicitBokeh;
-					ri.opticalIsDefocused = fi.isDefocused;
 					const CellRegionDescriptors rd = EvaluateCellRegionDescriptors(ri);
 					fConf = rd.focusConf;
 					curOOF = rd.curIsOutOfFocus;
@@ -2633,28 +2646,9 @@ namespace TdV2
 						double standInFocus = fConf;
 						if (!anyRegionFeature)
 						{
-							CellRegionInputs fri;
-							fri.curFDebiased = fi.curFDebiased;
-							fri.curEnergy = fi.curEnergy;
-							fri.curM2 = fi.curM2;
-							fri.quantMidRmsBound = fi.quantMidRmsBound;
-							fri.refCount = K;
-							for (int k = 0; k < K; ++k)
-							{
-								fri.refFDebiased[k] = fi.refFDebiased[k];
-								fri.refEnergy[k] = fi.refEnergy[k];
-								fri.refM2[k] = fi.refM2[k];
-							}
-							fri.cellStepScaleSq = csSq;
-							fri.effNoiseVar = regionEffNoiseVar;
-							fri.baseQuantVar = baseQuantVar;
-							fri.fDefocus = regionFDefocus;
-							fri.fSharp = regionFSharp;
-							fri.gainMid = gains.mid;
-							fri.gainFine = gains.fine;
-							fri.gainD3 = gains.d3;
-							fri.opticalIsDefocused = fi.isDefocused;
-							standInFocus = EvaluateCellRegionDescriptors(fri).focusConf;
+							// Same inputs as the region features, without external P11 (none for this cell); isExplicitBokeh is
+							// false here (explicit bokeh took the bokehConf = 0 branch above).
+							standInFocus = EvaluateCellRegionDescriptors(makeCellRegionInputs(fi, csSq)).focusConf;
 						}
 						bokehConf = SmoothstepC1(0.15, 0.25, RampMath::Clamp01(standInFocus));
 						++focusFeedUsedCells;
@@ -2721,7 +2715,6 @@ namespace TdV2
 
 			if (focusFeedUsedCells > 0 && standIns != nullptr)
 				standIns->Engage(StandInKind::FocusStandInFeed, "TdV2ReferenceEngine: no P11 focus; own focus ratio feeds the L+M bokeh rule");
-			res.bokehFocusConf = cellBokehFocusConf;
 			res.bokehFineSkipCells.assign(numCells, 0u);
 			if (bokehFineRule)
 				for (size_t cIdx = 0; cIdx < numCells; ++cIdx)

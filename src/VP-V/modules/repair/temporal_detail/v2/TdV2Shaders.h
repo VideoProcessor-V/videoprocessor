@@ -1880,6 +1880,21 @@ shared float td_p2a_sh[1950];
 shared uint td_p2a_m[64];
 shared float td_p2a_meta[4];
 
+// TD pkg J (M3, rule 24): ONE focus-confidence law for both Pass 2A branches (the region-aux branch and the non-region focus
+// stand-in feed), 1:1 with the CPU EvaluateCellRegionDescriptors focusConf (TdV2BlendMath.h):
+// - td_focus_energy_conf: the focus ratio, gated by the cell's structure energy (flat cells count as in focus);
+// - td_focus_within_quant: a sharper reference whose M deficit stays within the lawful quantisation blur raises the current
+//   focus to its value (the caller applies its own "no external focus / not defocused" preconditions).
+float td_focus_energy_conf(float curEnergy, float regStructFloor, float rawCurF)
+{
+    float eConf = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, curEnergy);
+    return 1.0 - eConf * (1.0 - rawCurF);
+}
+bool td_focus_within_quant(float fR, float fCur, float refM2, float curMidRms, float quantMidRmsBound)
+{
+    return quantMidRmsBound > TD_NUM_FLOOR && fR > fCur && (sqrt(max(0.0, refM2)) - curMidRms) <= quantMidRmsBound;
+}
+
 void td_welford_add(inout float n, inout vec3 mu, inout vec4 sA, inout vec2 sB, vec3 x)
 {
     float nNew = n + 1.0;
@@ -2459,10 +2474,7 @@ if (tid == 0)
     else if (isDefocused)
         regFocusConf = 0.0;
     else
-    {
-        float eConf = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, curEnergy);
-        regFocusConf = 1.0 - eConf * (1.0 - rawCurF);
-    }
+        regFocusConf = td_focus_energy_conf(curEnergy, regStructFloor, rawCurF);
     bool regCurOutOfFocus = isDefocused || (!hasExtCurF && opticalDefoc) || (regFocusConf < 0.5);
     float fCurBase = hasExtCurF ? clamp(extF.x, 0.0, 1.0) : rawCurF;
     float quantProtFocus = regFocusConf;
@@ -2483,9 +2495,8 @@ if (tid == 0)
         {
             float pC = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, max(curEnergy, rEk));
             float fR = hR ? clamp(extRk, 0.0, 1.0) : td_smoothstep_c1(TD_F_DEFOCUS, TD_F_SHARP, rFDk);
-            bool withinQ = (!hasExtCurF && !hR && quantMidRmsBound > TD_NUM_FLOOR &&
-                            !isDefocused && !opticalDefoc && fR > fCurBase &&
-                            (sqrt(max(0.0, rM2k)) - curMidRms) <= quantMidRmsBound);
+            bool withinQ = (!hasExtCurF && !hR && !isDefocused && !opticalDefoc &&
+                            td_focus_within_quant(fR, fCurBase, rM2k, curMidRms, quantMidRmsBound));
             if (withinQ)
             {
                 fdVal = 0.0;
@@ -2591,8 +2602,7 @@ if (tid == 0)
     // within lawful quantisation blur), through the same P11 ramp.
     if (!p2aHasCurFocus)
     {
-        float sfEConf = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, curEnergy);
-        float sfConf = 1.0 - sfEConf * (1.0 - rawCurF);
+        float sfConf = td_focus_energy_conf(curEnergy, regStructFloor, rawCurF);
         if (!opticalDefoc)
         {
             float sfProt = sfConf;
@@ -2601,7 +2611,7 @@ if (tid == 0)
                 float rFDk = (kk == 0) ? rFDeb0 : ((kk == 1) ? rFDeb1 : rFDeb2);
                 float rM2k = (kk == 0) ? rM2_0 : ((kk == 1) ? rM2_1 : rM2_2);
                 float fR = td_smoothstep_c1(TD_F_DEFOCUS, TD_F_SHARP, rFDk);
-                if (quantMidRmsBound > TD_NUM_FLOOR && fR > rawCurF && (sqrt(max(0.0, rM2k)) - curMidRms) <= quantMidRmsBound)
+                if (td_focus_within_quant(fR, rawCurF, rM2k, curMidRms, quantMidRmsBound))
                     sfProt = max(sfProt, fR);
             }
             sfConf = sfProt;
