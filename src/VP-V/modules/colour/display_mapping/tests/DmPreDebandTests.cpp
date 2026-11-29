@@ -92,106 +92,124 @@ namespace VideoProcessorTest
 		}
 
 		// W6 fix B2 (triage S6, 0b52acb73 loosened 1e-5 -> 1e-4 without a derivation): a DERIVED per-pixel bound for the RGB-mode chroma
-		// drift, by running (Wilkinson) error analysis of the shader's exact operation sequence (vp_dm_pre_deband.glsl
-		// dm_rgb_pq_to_ictcp, then dm_ictcp_to_rgb_pq on (I_out, Ct, Cp)), followed by the CPU's double-precision measurement
-		// (Bt2020PqRgbToIctcp of the output, treated as exact: it propagates the error, adds none). Each value carries |error| e:
-		//   fp32 add / sub / multiply / divide: e_out = first-order propagated e + u |v|, u = 2^-24 (round to nearest); a decimal
-		//   constant that is not dyadic adds u |v| for its own rounding;
-		//   log2(x) (the HLSL lowering of pow is exp2(y * log2 x)): e = e_x / (x ln 2) + t max(1, |log2 x|);
-		//   exp2(z): e = 2^z (e_z ln 2 + t); t = kTransUlp ULP = kTransUlp * 2^-23, kTransUlp = 2 (the 2-4 ULP per pow stage this test
-		//   quoted for D3D11/FXC, i.e. 2 ULP each for log2 and exp2);
-		//   the output store into the RGBA32F target rounds once more (u |v|).
-		// The drift a pixel may show is the propagated e of its Ct / Cp. Nothing in it comes from a measurement. The worst measured drift
-		// and the worst bound are logged.
-		struct ErrVal { double v = 0.0, e = 0.0; };
+		// drift by first-order error analysis of the shader's exact operation sequence (vp_dm_pre_deband.glsl dm_rgb_pq_to_ictcp, then
+		// dm_ictcp_to_rgb_pq on (I_out, Ct, Cp), then the RGBA32F store), measured by the CPU's exact double-precision chain
+		// (Bt2020PqRgbToIctcp of the output). Every fp32 rounding is an independent event eps_i in [-1, 1] times its own size:
+		//   add / sub / multiply / divide: u |v|, u = 2^-24 (round to nearest); a non-dyadic constant: u |c x| more;
+		//   log2 (pow lowers to exp2(y log2 x)): t max(1, |log2 x|) absolute; exp2: t |v| relative; t = kTransUlp x 2^-23,
+		//   kTransUlp = 4 (2^-21 relative: the 21-bit accuracy D3D10+ requires of exp2 / log2; the upper end of the 2-4 ULP this test
+		//   quoted for D3D11 / FXC). When the pipeline re-encodes the picture around the hook (detected: an active = 0 RGB pass-through
+		//   that is not bit-exact), each input channel first carries one fp32 PQ decode + encode (the same operation model).
+		// Each value carries its sensitivity to every event (forward-mode, signed), so the inverse matrices of the round trip cancel
+		// as they do in the arithmetic; the bound is sum_i |d Ct / d eps_i| (likewise Cp). Nothing in it comes from a measurement.
+		// Magnitude (why it is far above the old 1e-5): the PQ encode multiplies a relative error of linear light by up to
+		// m1 m2 = 0.1593 x 78.84 = 12.6 and the ICtCp rows sum |c| to 6.65 (Ct) / 8.76 (Cp), so a few 2^-23 in a decoded value become
+		// ~1e-4..1e-3 of Ct / Cp; WARP measures 4.7e-4 (and the 1e-4 bar of 0b52acb73 already failed on WARP at 57f9a545a).
+		struct ErrVal { double v = 0.0; std::vector<double> g; };   // value, and d value / d eps_i for each rounding event i
 		struct ErrModel { double u = 0.0, t = 0.0; };
-		constexpr double kTransUlp = 2.0;
+		constexpr double kTransUlp = 4.0;
 		constexpr ErrModel kGpuFp32{ 1.0 / 16777216.0, kTransUlp / 8388608.0 };
 		constexpr ErrModel kExact{ 0.0, 0.0 };
 
-		inline ErrVal EAdd(const ErrModel& m, ErrVal a, ErrVal b) { const double v = a.v + b.v; return { v, a.e + b.e + m.u * std::fabs(v) }; }
-		inline ErrVal ESub(const ErrModel& m, ErrVal a, ErrVal b) { const double v = a.v - b.v; return { v, a.e + b.e + m.u * std::fabs(v) }; }
-		// a * c with c a constant (dyadic: exact in fp32; otherwise rounded once).
-		inline ErrVal EMulC(const ErrModel& m, ErrVal a, double c, bool dyadic)
+		struct EEvents { size_t n = 0; };
+		inline ErrVal ENew(EEvents& ev, double v, const ErrVal* a, double ca, const ErrVal* b, double cb, double event)
+		{
+			ErrVal r;
+			r.v = v;
+			r.g.assign(ev.n + (event != 0.0 ? 1u : 0u), 0.0);
+			if (a) for (size_t i = 0; i < a->g.size(); ++i) r.g[i] += ca * a->g[i];
+			if (b) for (size_t i = 0; i < b->g.size(); ++i) r.g[i] += cb * b->g[i];
+			if (event != 0.0) r.g[ev.n++] = event;
+			return r;
+		}
+		inline ErrVal EAdd(EEvents& ev, const ErrModel& m, const ErrVal& a, const ErrVal& b) { const double v = a.v + b.v; return ENew(ev, v, &a, 1.0, &b, 1.0, m.u * std::fabs(v)); }
+		inline ErrVal ESub(EEvents& ev, const ErrModel& m, const ErrVal& a, const ErrVal& b) { const double v = a.v - b.v; return ENew(ev, v, &a, 1.0, &b, -1.0, m.u * std::fabs(v)); }
+		// a * c with c a constant (dyadic: exact in fp32; otherwise its own rounding adds u |v|).
+		inline ErrVal EMulC(EEvents& ev, const ErrModel& m, const ErrVal& a, double c, bool dyadic)
 		{
 			const double v = a.v * c;
-			return { v, std::fabs(c) * a.e + m.u * std::fabs(v) * (dyadic ? 1.0 : 2.0) };
+			return ENew(ev, v, &a, c, nullptr, 0.0, m.u * std::fabs(v) * (dyadic ? 1.0 : 2.0));
 		}
-		inline ErrVal EConst(const ErrModel& m, double c, bool dyadic) { return { c, dyadic ? 0.0 : m.u * std::fabs(c) }; }
-		inline ErrVal EDiv(const ErrModel& m, ErrVal a, ErrVal b)
+		inline ErrVal EConst(double c) { return { c, {} }; }   // the shader's constants here are dyadic (exact in fp32)
+		inline ErrVal EDiv(EEvents& ev, const ErrModel& m, const ErrVal& a, const ErrVal& b)
 		{
 			const double v = a.v / b.v;
-			return { v, (a.e + std::fabs(v) * b.e) / std::fabs(b.v) + m.u * std::fabs(v) };
+			return ENew(ev, v, &a, 1.0 / b.v, &b, -v / b.v, m.u * std::fabs(v));
 		}
-		inline ErrVal EPow(const ErrModel& m, ErrVal x, double y, bool yDyadic)
+		inline ErrVal EPow(EEvents& ev, const ErrModel& m, const ErrVal& x, double y, bool yDyadic)
 		{
 			const double l = std::log2(x.v);
-			const ErrVal lg{ l, x.e / (std::fabs(x.v) * std::log(2.0)) + m.t * (std::max)(1.0, std::fabs(l)) };
-			const ErrVal z = EMulC(m, lg, y, yDyadic);
+			const ErrVal lg = ENew(ev, l, &x, 1.0 / (x.v * std::log(2.0)), nullptr, 0.0, m.t * (std::max)(1.0, std::fabs(l)));
+			const ErrVal z = EMulC(ev, m, lg, y, yDyadic);
 			const double v = std::exp2(z.v);
-			return { v, v * (z.e * std::log(2.0) + m.t) };
+			return ENew(ev, v, &z, v * std::log(2.0), nullptr, 0.0, m.t * std::fabs(v));
 		}
 		// ST 2084 with the shader's constants and operation order (in-range branch; the test pixels are strictly inside (0, 1)).
 		constexpr double kPqM1 = 2610.0 / 16384.0, kPqM2 = 2523.0 / 4096.0 * 128.0;
 		constexpr double kPqC1 = 3424.0 / 4096.0, kPqC2 = 2413.0 / 4096.0 * 32.0, kPqC3 = 2392.0 / 4096.0 * 32.0;
-		inline ErrVal EPqToLin(const ErrModel& m, ErrVal a)
+		inline ErrVal EPqToLin(EEvents& ev, const ErrModel& m, const ErrVal& a)
 		{
-			const ErrVal e = EPow(m, a, 1.0 / kPqM2, false);
-			const ErrVal num = ESub(m, e, EConst(m, kPqC1, true));
-			const ErrVal den = ESub(m, EConst(m, kPqC2, true), EMulC(m, e, kPqC3, true));
-			return EPow(m, EDiv(m, num, den), 1.0 / kPqM1, false);
+			const ErrVal e = EPow(ev, m, a, 1.0 / kPqM2, false);
+			const ErrVal num = ESub(ev, m, e, EConst(kPqC1));
+			const ErrVal den = ESub(ev, m, EConst(kPqC2), EMulC(ev, m, e, kPqC3, true));
+			return EPow(ev, m, EDiv(ev, m, num, den), 1.0 / kPqM1, false);
 		}
-		inline ErrVal ELinToPq(const ErrModel& m, ErrVal l)
+		inline ErrVal ELinToPq(EEvents& ev, const ErrModel& m, const ErrVal& l)
 		{
-			const ErrVal p = EPow(m, l, kPqM1, true);
-			const ErrVal num = EAdd(m, EConst(m, kPqC1, true), EMulC(m, p, kPqC2, true));
-			const ErrVal den = EAdd(m, EConst(m, 1.0, true), EMulC(m, p, kPqC3, true));
-			return EPow(m, EDiv(m, num, den), kPqM2, true);
+			const ErrVal p = EPow(ev, m, l, kPqM1, true);
+			const ErrVal num = EAdd(ev, m, EConst(kPqC1), EMulC(ev, m, p, kPqC2, true));
+			const ErrVal den = EAdd(ev, m, EConst(1.0), EMulC(ev, m, p, kPqC3, true));
+			return EPow(ev, m, EDiv(ev, m, num, den), kPqM2, true);
 		}
 		// One matrix row: sum_k c_k x_k / scale (the shader's integer rows / 4096 or its decimal dot products).
-		inline ErrVal ERow(const ErrModel& m, const double c[3], const ErrVal x[3], double scale, bool dyadic)
+		inline ErrVal ERow(EEvents& ev, const ErrModel& m, const double c[3], const ErrVal x[3], double scale, bool dyadic)
 		{
-			ErrVal s = EMulC(m, x[0], c[0], dyadic);
-			s = EAdd(m, s, EMulC(m, x[1], c[1], dyadic));
-			s = EAdd(m, s, EMulC(m, x[2], c[2], dyadic));
-			return scale == 1.0 ? s : EMulC(m, s, 1.0 / scale, true);
+			ErrVal s = EMulC(ev, m, x[0], c[0], dyadic);
+			s = EAdd(ev, m, s, EMulC(ev, m, x[1], c[1], dyadic));
+			s = EAdd(ev, m, s, EMulC(ev, m, x[2], c[2], dyadic));
+			return scale == 1.0 ? s : EMulC(ev, m, s, 1.0 / scale, true);
 		}
-		inline void ERgbToIctcp(const ErrModel& m, const ErrVal rgb[3], ErrVal ictcp[3])
+		inline void ERgbToIctcp(EEvents& ev, const ErrModel& m, const ErrVal rgb[3], ErrVal ictcp[3])
 		{
 			static const double kToLms[3][3] = { { 1688.0, 2146.0, 262.0 }, { 683.0, 2951.0, 462.0 }, { 99.0, 309.0, 3688.0 } };
 			static const double kToIctcp[3][3] = { { 2048.0, 2048.0, 0.0 }, { 6610.0, -13613.0, 7003.0 }, { 17933.0, -17390.0, -543.0 } };
-			const ErrVal lin[3] = { EPqToLin(m, rgb[0]), EPqToLin(m, rgb[1]), EPqToLin(m, rgb[2]) };
+			const ErrVal lin[3] = { EPqToLin(ev, m, rgb[0]), EPqToLin(ev, m, rgb[1]), EPqToLin(ev, m, rgb[2]) };
 			ErrVal lms[3], lmsPq[3];
-			for (int r = 0; r < 3; ++r) lms[r] = ERow(m, kToLms[r], lin, 4096.0, true);
-			for (int r = 0; r < 3; ++r) lmsPq[r] = ELinToPq(m, lms[r]);
-			for (int r = 0; r < 3; ++r) ictcp[r] = ERow(m, kToIctcp[r], lmsPq, 4096.0, true);
+			for (int r = 0; r < 3; ++r) lms[r] = ERow(ev, m, kToLms[r], lin, 4096.0, true);
+			for (int r = 0; r < 3; ++r) lmsPq[r] = ELinToPq(ev, m, lms[r]);
+			for (int r = 0; r < 3; ++r) ictcp[r] = ERow(ev, m, kToIctcp[r], lmsPq, 4096.0, true);
 		}
-		inline void EIctcpToRgb(const ErrModel& m, const ErrVal ictcp[3], ErrVal rgb[3])
+		inline void EIctcpToRgb(EEvents& ev, const ErrModel& m, const ErrVal ictcp[3], ErrVal rgb[3])
 		{
 			static const double kToLms[3][3] = { { 1.0, 0.0086090370, 0.1110296250 }, { 1.0, -0.0086090370, -0.1110296250 },
 				{ 1.0, 0.5600313357, -0.3206271750 } };
 			static const double kToRgb[3][3] = { { 3.4366066943, -2.5064521187, 0.0698454243 },
 				{ -0.7913295556, 1.9836004518, -0.1922708962 }, { -0.0259498997, -0.0989137147, 1.1248636144 } };
 			ErrVal lmsPq[3], lms[3], lin[3];
-			for (int r = 0; r < 3; ++r) lmsPq[r] = ERow(m, kToLms[r], ictcp, 1.0, false);
-			for (int r = 0; r < 3; ++r) lms[r] = EPqToLin(m, lmsPq[r]);
-			for (int r = 0; r < 3; ++r) lin[r] = ERow(m, kToRgb[r], lms, 1.0, false);
-			for (int r = 0; r < 3; ++r) rgb[r] = ELinToPq(m, lin[r]);
+			for (int r = 0; r < 3; ++r) lmsPq[r] = ERow(ev, m, kToLms[r], ictcp, 1.0, false);
+			for (int r = 0; r < 3; ++r) lms[r] = EPqToLin(ev, m, lmsPq[r]);
+			for (int r = 0; r < 3; ++r) lin[r] = ERow(ev, m, kToRgb[r], lms, 1.0, false);
+			for (int r = 0; r < 3; ++r) rgb[r] = ELinToPq(ev, m, lin[r]);
 		}
+		inline double EBound(const ErrVal& x) { double s = 0.0; for (double g : x.g) s += std::fabs(g); return s; }
 		// The bound on |Ct_out - Ct_in| and |Cp_out - Cp_in| of one RGB-mode pixel: rgbIn is the fp32 input (exact), iOut the debanded
-		// intensity the shader wrote (its own mix rounding: 3 u |I|).
-		inline std::array<double, 2> RgbModeChromaDriftBound(const double rgbIn[3], double iOut)
+		// intensity the shader wrote (its own mix: one rounding event of 3 u |I|).
+		inline std::array<double, 2> RgbModeChromaDriftBound(const double rgbIn[3], double iOut, bool pipelineRoundTrip)
 		{
-			const ErrVal in[3] = { { rgbIn[0], 0.0 }, { rgbIn[1], 0.0 }, { rgbIn[2], 0.0 } };
+			EEvents ev;
+			ErrVal in[3] = { { rgbIn[0], {} }, { rgbIn[1], {} }, { rgbIn[2], {} } };
+			if (pipelineRoundTrip)
+				for (ErrVal& c : in) c = ELinToPq(ev, kGpuFp32, EPqToLin(ev, kGpuFp32, c));
 			ErrVal fwd[3];
-			ERgbToIctcp(kGpuFp32, in, fwd);
-			const ErrVal back[3] = { { iOut, 3.0 * kGpuFp32.u * std::fabs(iOut) }, fwd[1], fwd[2] };
+			ERgbToIctcp(ev, kGpuFp32, in, fwd);
+			const ErrVal iv{ iOut, {} };
+			const ErrVal back[3] = { ENew(ev, iOut, &iv, 1.0, nullptr, 0.0, 3.0 * kGpuFp32.u * std::fabs(iOut)), fwd[1], fwd[2] };
 			ErrVal out[3];
-			EIctcpToRgb(kGpuFp32, back, out);
-			for (ErrVal& o : out) o.e += kGpuFp32.u * std::fabs(o.v);   // the RGBA32F store
+			EIctcpToRgb(ev, kGpuFp32, back, out);
+			for (ErrVal& o : out) o = ENew(ev, o.v, &o, 1.0, nullptr, 0.0, kGpuFp32.u * std::fabs(o.v));   // the RGBA32F store
 			ErrVal measured[3];
-			ERgbToIctcp(kExact, out, measured);
-			return { { measured[1].e, measured[2].e } };
+			ERgbToIctcp(ev, kExact, out, measured);
+			return { { EBound(measured[1]), EBound(measured[2]) } };
 		}
 
 		// RAII guards for libplacebo textures, parsed hooks, and log capture so assertions never leak device state.
@@ -1033,6 +1051,23 @@ namespace VideoProcessorTest
 					}
 				}
 
+				// W6 fix B2: does the pipeline re-encode the picture around the hook? An active = 0 RGB pass-through answers it: the
+				// shader then returns its input, so any difference is the pipeline's (it decides the bound's input model below).
+				BindPreDebandUniforms(debandHook.hook, false, kThrNorm, kRadius, true, false);
+				const std::vector<float> rgbPass = RenderRgba32fWithHook(
+					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+				size_t passChanged = 0;
+				float passWorst = 0.0f;
+				for (size_t i = 0; i + 3 < rgbIn.size(); i += 4)
+					for (size_t c = 0; c < 3; ++c)
+					{
+						const float d = std::fabs(rgbPass[i + c] - rgbIn[i + c]);
+						if (d != 0.0f) ++passChanged;
+						passWorst = (std::max)(passWorst, d);
+					}
+				const bool pipelineRoundTrip = passChanged > 0;
+				Logger::WriteMessage((L"RGB-mode active = 0 pass-through: " + std::to_wstring(passChanged) + L" channel values changed, worst " +
+					std::to_wstring(passWorst) + (pipelineRoundTrip ? L" (bound models the pipeline's PQ round trip)\n" : L" (bit-exact: shader-only bound)\n")).c_str());
 				BindPreDebandUniforms(debandHook.hook, true, kThrNorm, kRadius, true, false);
 				const std::vector<float> rgbOut = RenderRgba32fWithHook(
 					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
@@ -1061,7 +1096,7 @@ namespace VideoProcessorTest
 						maxDiffCtRgb = (std::max)(maxDiffCtRgb, std::fabs(outIctcp[1] - inIctcp[1]));
 						maxDiffCpRgb = (std::max)(maxDiffCpRgb, std::fabs(outIctcp[2] - inIctcp[2]));
 						// W6 fix B2: the per-pixel derived bound (RgbModeChromaDriftBound above).
-						const std::array<double, 2> bound = RgbModeChromaDriftBound(inPx, outIctcp[0]);
+						const std::array<double, 2> bound = RgbModeChromaDriftBound(inPx, outIctcp[0], pipelineRoundTrip);
 						maxBoundCt = (std::max)(maxBoundCt, bound[0]);
 						maxBoundCp = (std::max)(maxBoundCp, bound[1]);
 						const double ratio = (std::max)(std::fabs(outIctcp[1] - inIctcp[1]) / bound[0], std::fabs(outIctcp[2] - inIctcp[2]) / bound[1]);
