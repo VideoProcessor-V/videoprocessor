@@ -411,7 +411,7 @@ namespace Vpv
 			hold->facts.tex[0] = static_cast<pl_tex>(ownedTex.resource);
 			hold->facts.components[0] = 1;
 			hold->facts.sourceBits = sourceBits;
-			hold->facts.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			hold->facts.repr.sys = entry.bt2020 ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709;
 			hold->facts.repr.levels = outputFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
 			hold->facts.repr.bits.color_depth = sourceBits;
 			hold->facts.repr.bits.sample_depth = 16;

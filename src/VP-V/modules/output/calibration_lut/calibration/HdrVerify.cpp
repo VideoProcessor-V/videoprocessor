@@ -302,8 +302,8 @@ namespace Calibration
 	{
 		if (format.transfer != SignalTransfer::Pq)
 		{
-			error = "The HDR verify needs VP's output in HDR (PQ). Play an HDR source with VP's HDR output on, then run "
-				"it again (VP's output is " + FormatName() + ").";
+			error = "The HDR verify needs VP's output in HDR (PQ), which is not yet supported by the renderer's "
+				"SDR-only DXGI output policy (VP's output is " + FormatName() + ").";
 			return false;
 		}
 		return true;

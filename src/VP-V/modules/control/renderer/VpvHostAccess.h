@@ -147,11 +147,12 @@ namespace Vpv
 		static double DispatchAfterPresent(const void* host, bool originalPathway, uint64_t sourceSequence, uint64_t frameGeneration,
 			RendererExtension::AfterPresentKind kind, RenderAhead::Presenter& presenter, bool rendered, bool submitted, bool cadenceRepeat,
 			bool extrasSpentTime, int64_t swapEndQpc, bool targetTimingKnown, double hostTargetLeadMs, bool openLoop,
-			double now, double renderMs, double captureRateHz) noexcept
+			double now, double renderMs, double captureRateHz, pl_swapchain swapchain = nullptr, IDXGISwapChain* native = nullptr) noexcept
 		{
 			if (originalPathway) return hostTargetLeadMs;
 			RendererExtension::PresentContext pc;
 			pc.kind = kind; pc.cadenceRepeat = cadenceRepeat; pc.presenter = &presenter;
+			pc.swapchain = swapchain; pc.native = native;
 			pc.rendered = rendered; pc.submitted = submitted; pc.extrasSpentTime = extrasSpentTime;
 			pc.swapEndQpc = swapEndQpc; pc.targetTimingKnown = targetTimingKnown; pc.hostTargetLeadMs = hostTargetLeadMs;
 			pc.openLoop = openLoop; pc.now = now; pc.renderMs = renderMs;

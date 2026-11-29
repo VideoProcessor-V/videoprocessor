@@ -61,6 +61,19 @@ namespace Vpv
 			RenderAhead::Presenter* p = pc.presenter;
 			if (!p || p->originalPathway)
 				return;
+			static const int64_t qpcHz = []() { LARGE_INTEGER hz; hz.QuadPart = 0; QueryPerformanceFrequency(&hz); return static_cast<int64_t>(hz.QuadPart); }();
+			const std::shared_ptr<PresentEnd> end = EndFor(c.host, true);
+			bool havePresentId = false;
+			uint32_t presentId = 0;
+			if (pc.native && pc.submitted && !pc.extrasSpentTime)
+			{
+				UINT id = 0;
+				if (SUCCEEDED(pc.native->GetLastPresentCount(&id)))
+				{
+					havePresentId = true;
+					presentId = static_cast<uint32_t>(id);
+				}
+			}
 			RenderAhead::AfterPresentFacts f;
 			// The host's extras branch ran only for AfterLastExtra (rendered && submitted && de-judder active && extras
 			// allowed, the condition the host and the B3-Z call share); NoExtras is the B3-Z spare's name for the host's
@@ -75,17 +88,67 @@ namespace Vpv
 			f.hostTargetLeadMs = pc.hostTargetLeadMs;
 			f.openLoop = pc.openLoop;
 			f.now = pc.now;
+			// P6-S4-MATCHED (Slice 5 HIGH-02 / Slice 6 HIGH-01): on the Plain path at matched rates
+			// (maxExtras == 0), plan and commit frame N+1 so Schedule continuity, targetLeadMs, open-loop
+			// estimatedLeadMs, and the B3-Z post-present slot stay alive across consecutive frames.
+			if (f.kind == RenderAhead::AfterPresentKind::Plain && pc.rendered && pc.submitted && !p->committed &&
+				p->Active(p->matchedRate.enabled) && p->matchedRate.sourceHz > 0.0 && p->matchedRate.displayHz > 0.0)
+			{
+				RenderAhead::MatchedRateInput in;
+				in.renderAheadOn = p->matchedRate.enabled;
+				in.sourcePeriod = 1.0 / p->matchedRate.sourceHz;
+				in.displayPeriod = 1.0 / p->matchedRate.displayHz;
+				in.mainPresentId = havePresentId ? presentId : 0;
+				if (pc.swapEndQpc > 0 && qpcHz > 0)
+				{
+					const double swapEndSec = static_cast<double>(pc.swapEndQpc) / static_cast<double>(qpcHz);
+					in.swapEndSeconds = swapEndSec;
+					in.now = (pc.now > 0.0 && std::abs(pc.now - swapEndSec) < 1.0) ? pc.now : swapEndSec;
+					if (end && end->lastSyncQpc > 0)
+					{
+						const double gridSec = static_cast<double>(end->lastSyncQpc) / static_cast<double>(qpcHz);
+						if (std::abs(gridSec - in.now) < 60.0)
+							in.gridVsync = gridSec;
+					}
+				}
+				else
+				{
+					in.now = pc.now;
+				}
+				const RenderAhead::MatchedRatePlan plan = RenderAhead::PlanMatchedRate(*p, in);
+				if (plan.valid && RenderAhead::CommitMatchedRate(*p, plan, in))
+				{
+					f.matchedRatePlan = true;
+					p->matchedRate.active = true;
+					p->matchedRate.releaseAt = plan.releaseAt;
+					p->matchedRate.postPresentSlotSeconds = plan.postPresentSlotSeconds;
+				}
+				else
+				{
+					p->matchedRate.active = false;
+					p->matchedRate.releaseAt = 0.0;
+					p->matchedRate.postPresentSlotSeconds = 0.0;
+				}
+			}
+			else if (f.kind == RenderAhead::AfterPresentKind::Plain)
+			{
+				p->matchedRate.active = false;
+				p->matchedRate.releaseAt = 0.0;
+				p->matchedRate.postPresentSlotSeconds = 0.0;
+			}
 			const RenderAhead::AfterPresentResult r = RenderAhead::PresenterAfterPresent(*p, f, pc.native);
 			pc.outcome.committed = r.committed;
 			pc.outcome.targetLeadMs = r.targetLeadMs;
 			pc.outcome.raiseTargetLead = r.raised;
 			pc.outcome.estimatedLeadMs = r.estimatedLeadMs;
-			if (const std::shared_ptr<PresentEnd> end = EndFor(c.host, true))
+			if (end)
 			{
+				if (r.statistics.available && r.statistics.syncQpc > 0)
+					end->lastSyncQpc = r.statistics.syncQpc;
 				end->qpc.store(pc.swapEndQpc, std::memory_order_relaxed);
 				end->extrasSpentTime.store(pc.extrasSpentTime, std::memory_order_relaxed);
 				end->valid.store(true, std::memory_order_release);
-				ObservePresentVsync(*end, pc, r);
+				ObservePresentVsync(*end, pc, r, havePresentId, presentId);
 			}
 		}
 
@@ -94,17 +157,13 @@ namespace Vpv
 		// GetLastPresentCount, the id of the present just made, to pair its swap end with the statistics' PresentCount.
 		// An extras frame's last present is an extra, not the main one, so its lead is not recorded (the hold still is).
 		void PresenterExtension::ObservePresentVsync(PresentEnd& end, const RE::PresentContext& pc,
-			const RenderAhead::AfterPresentResult& r)
+			const RenderAhead::AfterPresentResult& r, bool havePresentId, uint32_t presentId)
 		{
 			static const int64_t qpcHz = []() { LARGE_INTEGER hz; hz.QuadPart = 0; QueryPerformanceFrequency(&hz); return static_cast<int64_t>(hz.QuadPart); }();
 			if (qpcHz <= 0)
 				return;
-			if (pc.native && pc.submitted && !pc.extrasSpentTime)   // a present that was not made keeps the previous id: not noted again
-			{
-				UINT id = 0;
-				if (SUCCEEDED(pc.native->GetLastPresentCount(&id)))
-					end.vsync.NoteSubmitted(static_cast<uint32_t>(id), pc.swapEndQpc);
-			}
+			if (havePresentId)   // a present that was not made keeps the previous id: not noted again
+				end.vsync.NoteSubmitted(presentId, pc.swapEndQpc);
 			PresentVsyncSample s;
 			s.read = r.statistics.read;
 			s.available = r.statistics.available;

@@ -45,6 +45,7 @@ namespace Vpv
 				std::atomic<int64_t> qpc{ 0 };            // the main present's end (swapEndQpc of the last R12)
 				std::atomic<bool> extrasSpentTime{ false };   // that frame's extras presented and spent time after it
 				std::atomic<bool> valid{ false };         // set by R12, cleared by R11 (a new frame) and at release
+				int64_t lastSyncQpc = 0;                  // latest DXGI SyncQPCTime on this host (render thread only; matched-rate vsync grid)
 				PresentVsyncHistogram vsync;              // CG-PVH: the present-vs-vsync histogram (render thread only; log-only)
 			};
 
@@ -59,7 +60,7 @@ namespace Vpv
 
 		private:
 			std::shared_ptr<PresentEnd> EndFor(const void* host, bool create);
-			static void ObservePresentVsync(PresentEnd& end, const RendererExtension::PresentContext& pc, const RenderAhead::AfterPresentResult& r);
+			static void ObservePresentVsync(PresentEnd& end, const RendererExtension::PresentContext& pc, const RenderAhead::AfterPresentResult& r, bool havePresentId, uint32_t presentId);
 			Hub::HostSlots<PresentEnd> ends_;
 		};
 

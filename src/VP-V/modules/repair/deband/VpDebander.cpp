@@ -990,7 +990,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					auto tryAcquireP10 = [&](VpSkeleton::ProductId grainProd, const VpSkeleton::VariantKey& gKey, int comp,
 						const char* prodName, VpSkeleton::AcquireResult& slotRes, const GrainSplit::Gpu::Frame*& outFrame, float& outCu) -> bool {
 						slotRes = params.memo->Acquire(grainProd, params.sequence, VpSkeleton::AcquireForm::Gpu, gKey);
-						if (slotRes.Ok() && slotRes.gpu.textureSet == nullptr && slotRes.gpu.resource != nullptr)
+						if (slotRes.Ok() && slotRes.gpu.resource != nullptr)
 						{
 							const GrainSplit::Gpu::Frame* candidate = GrainSplit::Gpu::FrameOf(slotRes);
 							const GrainSplit::Gpu::FitResult fit = GrainSplit::Gpu::CheckFit(

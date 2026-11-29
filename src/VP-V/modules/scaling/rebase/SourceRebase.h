@@ -69,6 +69,7 @@ namespace SourceRebase
 		// axis by its own factor (1 = untouched). Both below 1: the polar filter as
 		// before; one axis only: a 1D (orthogonal) Lanczos along that axis alone.
 		bool Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, double factorX, double factorY, pl_frame& out, int slot = 0);
+		bool ApplyWithKernel(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, double factorX, double factorY, int kernelOverride, pl_frame& out, int slot = 0) { const int saved = kernel; kernel = kernelOverride; const bool ok = Apply(gpu, dispatch, source, factorX, factorY, out, slot); kernel = saved; return ok; }
 		void Release(pl_gpu gpu);
 		// Kernel-matched re-base (docs/VP-stage12-build-plan.md): the identified player
 		// kernel (KernelInverse candidate index, -1 = none). With one, the luma plane of an

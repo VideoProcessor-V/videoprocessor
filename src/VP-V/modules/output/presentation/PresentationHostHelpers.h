@@ -17,6 +17,7 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <vprenderer/AlphaD3D11FrameGpuTimer.h>
 #include <vprenderer/AlphaPresentationTelemetry.h>
+#include <vprenderer/RendererExtension.h>
 
 #include <windows.h>
 #include <dxgi.h>
@@ -150,5 +151,11 @@ namespace Vpv
 
 		VpRepeatReuse::VpContext BuildRepeatReuseContext(const RepeatReuseHost& h,
 			const pl_frame& image, const pl_frame& target);
+
+		double DispatchAfterPresentWithSwapchain(const void* host, bool originalPathway, uint64_t sourceSequence,
+			uint64_t frameGeneration, RendererExtension::AfterPresentKind kind, RenderAhead::Presenter& presenter,
+			pl_swapchain swapchain, bool renderAheadOn, double sourceHz, double displayHz, double measuredDisplayHz,
+			bool rendered, bool submitted, bool cadenceRepeat, bool extrasSpentTime, int64_t swapEndQpc,
+			bool targetTimingKnown, double hostTargetLeadMs, double renderMs, double captureRateHz);
 	}
 }

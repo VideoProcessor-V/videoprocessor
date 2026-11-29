@@ -86,6 +86,7 @@ namespace Vpv
 			const std::string& detailPulseLogged;
 			bool textureRestoreRuns = false;
 			const std::string& textureRestoreLogged;
+			const std::string& textureRestoreFallback;
 			std::mutex& shaderStatusMutex;
 			std::vector<std::string>& activeCustomShaders;
 		};

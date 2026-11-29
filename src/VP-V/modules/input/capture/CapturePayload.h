@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 
 class VideoFrame;
 class EarlyUploadHandoff;
@@ -57,7 +58,17 @@ namespace Vpv
 			// H-02 / G5: sample range of the raw capture / DV tunnel frame (true = VideoFrameSampleRange::FULL),
 			// propagated into SourceRing::Entry so queued P13 GPU unpack honors Cause::FullRangeYuv and DV_FULL_BODY.
 			bool rawFullRange = false;
+			bool rawBt2020 = false;
 		};
+
+		inline int EncodeSourceRangeOverride(const std::string& sourceRange) noexcept
+		{
+			return sourceRange == "full" ? 2 : sourceRange == "limited" ? 1 : 0;
+		}
+		inline bool ResolveRawFullRange(bool contractFull, int rangeOverride) noexcept
+		{
+			return rangeOverride == 2 ? true : rangeOverride == 1 ? false : contractFull;
+		}
 
 		// The slot's content (null: none).
 		inline const PayloadExtension* ExtensionOf(const std::shared_ptr<void>& slot)

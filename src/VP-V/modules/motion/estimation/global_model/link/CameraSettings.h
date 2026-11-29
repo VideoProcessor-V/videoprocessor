@@ -58,6 +58,8 @@ namespace Vpv
 		{
 			bool grain = false, detail = false, dither = false, deband = false, filler = false, dejudder = false;
 			bool Any() const { return grain || detail || dither || deband || filler || dejudder; }
+			// SLICE7-H-01: only consumers actually wired downstream may trigger P8 GPU label work.
+			bool WiredAny() const { return dejudder; }
 			bool operator==(const UseSwitches& o) const
 			{
 				return grain == o.grain && detail == o.detail && dither == o.dither && deband == o.deband &&

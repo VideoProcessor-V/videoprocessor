@@ -768,7 +768,8 @@ namespace Vpv
 			const bool guideRequested = fitWanted && cam.Measurement().Any();
 			const bool guideWanted = guideRequested && !guidanceLocked_;   // unlocked: the d = 0 rule and the governor apply (the lock is a test seam)
 			st->guideLocked = guideRequested && guidanceLocked_;
-			const bool labelsWanted = fitWanted && (cam.Overlay() != OverlayMode::Off || cam.Use().Any() || cam.LabelsGpu());
+			// Labels are built only when a wired consumer, overlay, or explicit GPU labels switch asks for them (SLICE7-H-01).
+			const bool labelsWanted = fitWanted && (cam.Overlay() != OverlayMode::Off || cam.Use().WiredAny() || cam.LabelsGpu());
 			// Audit F2: a deterministic run takes ONE path, the seed fit through the lag bridge. The flag is the lane's
 			// (analysis_lane_deterministic = on; auto follows the host's deterministic run, which the skeleton passes as false): then no ahead
 			// fit and no skeleton demand. Shown, never silent.

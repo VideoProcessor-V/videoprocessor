@@ -112,7 +112,7 @@ namespace EntranceSegment
 		bool aNeeded = false;      // A goes through the stages alongside (hold / history)
 		bool aReady = true;
 		pl_frame aFrame{};
-		bool ready = true, debandRan = false, debandRanA = false;   // CrossfadeFrom ready; W23-C2-S4-H1 stage > 0 flags
+		bool ready = true, debandRan = false, debandRanA = false, hasKernelOverride = false; int kernelOverride = -1;   // CrossfadeFrom ready; W23-C2-S4-H1 stage > 0 flags; W6-CARBON HIGH-01 kernel override
 	};
 
 	// B3: a processed picture as the ring's OWN copy.
@@ -301,7 +301,8 @@ namespace EntranceSegment
 		bool StatelessNow() const;
 		uint64_t EpochFor(const pl_frame& source, bool withGeneration = true) const;
 		uint64_t RingKey(const pl_frame& raw) const;
-		uint64_t RingKeyFor(const pl_frame& raw, double fx, double fy) const;
+		uint64_t RingKeyFor(const pl_frame& raw, double fx, double fy, int kernel = -2) const;
+		bool CrossfadeRebaseActive() const { return (b.rebaseFromFactor && *b.rebaseFromFactor < 1.0) || (b.rebaseFromFactorX && *b.rebaseFromFactorX < 1.0); }
 		void NoteStatefulRun(uint64_t sequence);
 		bool CopyEntrance(const pl_frame& in, OwnedEntrance& out);
 		bool StoreOwned(uint64_t sequence, uint64_t key, Role role, const pl_frame& raw, const pl_frame& result);
@@ -309,7 +310,7 @@ namespace EntranceSegment
 		const OwnedEntrance* ComputeProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence,
 			const VpRebase::Decision* p0Decision = nullptr, const std::function<void*(uint64_t)>* acquireP3 = nullptr);
 		const OwnedEntrance* ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key,
-			double fx, double fy, const std::function<void*(uint64_t)>* acquireP3 = nullptr);
+			double fx, double fy, bool hasKernelOverride = false, int kernelOverride = -1, const std::function<void*(uint64_t)>* acquireP3 = nullptr);
 		void Rebase(StageRun& run, pl_frame& frame);
 		void Deband(StageRun& run, pl_frame& frame);
 		void Detail(StageRun& run, pl_frame& frame);

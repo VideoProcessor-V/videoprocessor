@@ -1511,9 +1511,9 @@ namespace Vpv
 					"Default 1.0: the full adaptation. 0 leaves the picture unchanged; values between blend the adaptation in." },
 				{ "appearance_screen_white_nits", "Screen white", 1.0, 1000.0, 1, 1.0, 48.0, " nits",
 					"Default 48 nits: the luminance of the screen white the picture is adapted to. Used as given until the measured switch in Advanced is on." },
-				// Q2-B3 (scaling.output): sharp-branch anti-ringing for the hybrid upscaler.
+				// Q2-B3 / Slice 3 HIGH-03 (scaling.route_4k): sharp-branch anti-ringing for the 4K route hybrid upscaler.
 				{ "upscale_sharp_antiring", "Sharp branch anti-ringing", 0.0, 1.0, 2, 0.05, 0.5, nullptr,
-					"Default 0.5: anti-ringing strength for the sharp upscaler branch (0 = off, 1 = full clamp)." },
+					"Default 0.5: anti-ringing strength for the 4K route sharp upscaler branch (0 = off, 1 = full clamp; active when 4K route pre-render upscale is on)." },
 			};
 			for (const NumberRowSpec& r : kNumberRows)
 				if (std::string(r.key) == key) return &r;
@@ -2132,8 +2132,8 @@ namespace Vpv
 				}
 				}
 			}
-			// Draft card (e.g. repeat_render_reuse): reserved, not wired in renderer, not a live control.
-			if (spec.id && (std::string(spec.id) == "draft" || std::string(spec.id) == "output_draft"))
+			// Draft card: reserved, not wired in renderer, not a live control (SLICE7-M-01: repeat_render_reuse is now live under output_reuse).
+			if (spec.id && std::string(spec.id) == "draft")
 			{
 				card.body->setEnabled(false);
 				card.body->setToolTip(QStringLiteral("Draft, no effect yet: reserved switch, not yet wired in the renderer."));
@@ -2275,25 +2275,26 @@ namespace Vpv
 		// debug switches + status readout, greyed while Camera model (Motion > Main) or VP-V pathway is off.
 		CardBox MakeCameraDebugCard(const std::shared_ptr<State>& state, QVBoxLayout* parentLayout = nullptr)
 		{
-			struct Box { const char* key; const char* label; const char* tip; };
+			struct Box { const char* key; const char* label; const char* tip; bool unwired; };
 			static const Box kBoxes[] = {
-				{ "camera_labels_gpu", "Compute the labels on the GPU", "Key camera_labels_gpu. The per-block camera / object labels are computed on the GPU instead of uploaded from the fit." },
-				{ "camera_meas_model_global", "Measurement: the model as the global candidate", "Key camera_meas_model_global. The camera model replaces the separate global search (D1)." },
-				{ "camera_meas_guided_candidate", "Measurement: the model's prediction as a candidate", "Key camera_meas_guided_candidate. Adds the model's per-block prediction to the candidates only." },
-				{ "camera_meas_narrow_window", "Measurement: narrow the search around the prediction", "Key camera_meas_narrow_window. Camera blocks are searched in a small window around the prediction; a failed check searches in full." },
-				{ "camera_meas_e1_skip", "Measurement: skip the second sweep where the model agrees", "Key camera_meas_e1_skip." },
-				{ "camera_meas_static_gate", "Measurement: static blocks from the model", "Key camera_meas_static_gate. Zero motion with high confidence is taken from the model." },
-				{ "camera_meas_cut_skip", "Measurement: no search across a cut", "Key camera_meas_cut_skip." },
-				{ "camera_meas_fade_normalised", "Measurement: gain-corrected cost in a fade", "Key camera_meas_fade_normalised." },
-				{ "camera_meas_flash_bridge", "Measurement: bridge a flash frame", "Key camera_meas_flash_bridge." },
-				{ "camera_meas_temporal_seed", "Measurement: seed from the previous vector", "Key camera_meas_temporal_seed." },
-				{ "camera_meas_tiny_mover_roi", "Measurement: finer grid for tiny movers", "Key camera_meas_tiny_mover_roi." },
-				{ "camera_use_grain", "Use in the grain map", "Key camera_use_grain." },
-				{ "camera_use_detail", "Use in the detail steps", "Key camera_use_detail." },
-				{ "camera_use_dither", "Use in the dither vectors", "Key camera_use_dither." },
-				{ "camera_use_deband", "Use in the debander", "Key camera_use_deband." },
-				{ "camera_use_filler", "Use in the occlusion filler", "Key camera_use_filler." },
-				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder." },
+				{ "camera_labels_gpu", "Compute the labels on the GPU", "Key camera_labels_gpu. The per-block camera / object labels are computed on the GPU instead of uploaded from the fit.", false },
+				{ "camera_meas_model_global", "Measurement: the model as the global candidate", "Key camera_meas_model_global. The camera model replaces the separate global search (D1).", false },
+				{ "camera_meas_guided_candidate", "Measurement: the model's prediction as a candidate", "Key camera_meas_guided_candidate. Adds the model's per-block prediction to the candidates only.", false },
+				{ "camera_meas_narrow_window", "Measurement: narrow the search around the prediction", "Key camera_meas_narrow_window. Camera blocks are searched in a small window around the prediction; a failed check searches in full.", false },
+				{ "camera_meas_e1_skip", "Measurement: skip the second sweep where the model agrees", "Key camera_meas_e1_skip.", false },
+				{ "camera_meas_static_gate", "Measurement: static blocks from the model", "Key camera_meas_static_gate. Zero motion with high confidence is taken from the model.", false },
+				{ "camera_meas_cut_skip", "Measurement: no search across a cut", "Key camera_meas_cut_skip.", false },
+				{ "camera_meas_fade_normalised", "Measurement: gain-corrected cost in a fade", "Key camera_meas_fade_normalised.", false },
+				{ "camera_meas_flash_bridge", "Measurement: bridge a flash frame", "Key camera_meas_flash_bridge.", false },
+				{ "camera_meas_temporal_seed", "Measurement: seed from the previous vector", "Key camera_meas_temporal_seed.", false },
+				{ "camera_meas_tiny_mover_roi", "Measurement: finer grid for tiny movers", "Key camera_meas_tiny_mover_roi.", false },
+				// SLICE7-H-01: downstream consumers for these 5 switches are not yet wired; keep disabled in UI.
+				{ "camera_use_grain", "Use in the grain map (not yet wired)", "Key camera_use_grain. Not yet wired in downstream modules (disabled).", true },
+				{ "camera_use_detail", "Use in the detail steps (not yet wired)", "Key camera_use_detail. Not yet wired in downstream modules (disabled).", true },
+				{ "camera_use_dither", "Use in the dither vectors (not yet wired)", "Key camera_use_dither. Not yet wired in downstream modules (disabled).", true },
+				{ "camera_use_deband", "Use in the debander (not yet wired)", "Key camera_use_deband. Not yet wired in downstream modules (disabled).", true },
+				{ "camera_use_filler", "Use in the occlusion filler (not yet wired)", "Key camera_use_filler. Not yet wired in downstream modules (disabled).", true },
+				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder.", false },
 			};
 			const QString camSection = QStringLiteral("vpv.camera");
 			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Camera diagnostics (experimental, developer)"),
@@ -2373,12 +2374,22 @@ namespace Vpv
 					SetGreyReason(overlay, reason);
 				}
 				const int prefix = ObjectName(QStringLiteral("camera.")).size();
-				for (QCheckBox* box : boxes)
+				const QString unwiredReason = QStringLiteral("Greyed: not yet wired in downstream modules.");
+				for (size_t i = 0; i < boxes.size(); ++i)
 				{
+					QCheckBox* box = boxes[i];
 					const QSignalBlocker blocker(box);
 					box->setChecked(isOn(get(camSection, box->objectName().mid(prefix))));
-					box->setEnabled(enabled);
-					SetGreyReason(box, reason);
+					if (kBoxes[i].unwired)
+					{
+						box->setEnabled(false);
+						SetGreyReason(box, unwiredReason);
+					}
+					else
+					{
+						box->setEnabled(enabled);
+						SetGreyReason(box, reason);
+					}
 				}
 			});
 			return card;

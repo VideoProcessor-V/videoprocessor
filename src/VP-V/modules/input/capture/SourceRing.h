@@ -73,6 +73,7 @@ namespace Vpv
 				bool dvTunnel = false;                  // the raw frame is a Dolby Vision tunnel picture
 				bool dvHighAligned = false;             // ... with RGB8 in the high eight bits of the channels
 				bool fullRange = false;                 // H-02: raw / DV tunnel sample range (true = FULL)
+				bool bt2020 = false;                    // Slice 6 HIGH-03: source colour system (true = BT.2020_NC)
 			};
 
 			// Decodes one walk frame (the capture payload lives in the opaque extension slot).
@@ -92,6 +93,7 @@ namespace Vpv
 				e.dvTunnel = p->dvTunnelRaw;
 				e.dvHighAligned = p->dvTunnelHighAligned;
 				e.fullRange = p->rawFullRange;
+				e.bt2020 = p->rawBt2020;
 			}
 
 			struct Stats

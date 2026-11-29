@@ -768,6 +768,8 @@ namespace RenderAhead
 		unsigned long long openLoopFrames = 0, lateByPresent = 0;
 		unsigned long long flushReanchors = 0;   // new anchors after a backlog flush
 		bool openLoopLate = false;       // seen on the last frame's extras: the gate's lateness for this one
+		// P6-S4-MATCHED: host-supplied matched-rate (maxExtras == 0) context + latest committed B3-Z slot.
+		struct MatchedRateState { bool enabled = false, active = false; double sourceHz = 0.0, displayHz = 0.0, releaseAt = 0.0, postPresentSlotSeconds = 0.0; } matchedRate;
 
 		// The chain ends (a frame not queued by the plan): the next present is not
 		// predicted. The queue credit is latched (bug hunt 05 M4): a single break keeps
@@ -778,6 +780,9 @@ namespace RenderAhead
 			schedule.Break();
 			mainInterval = 1;
 			targetLeadMs = 0.0;
+			matchedRate.active = false;
+			matchedRate.releaseAt = 0.0;
+			matchedRate.postPresentSlotSeconds = 0.0;
 			creditFrames.store(credit.Break(now), std::memory_order_release);
 			estimatedLeadMs.store(0.0, std::memory_order_relaxed);
 		}

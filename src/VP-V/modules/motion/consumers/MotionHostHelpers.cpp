@@ -499,5 +499,94 @@ namespace Vpv
 				static_cast<unsigned long long>(sourceSequence), static_cast<unsigned long long>(nextSourceSequence),
 				vpOutputPhase, vectors ? 1 : 0, differing, da.size(), ok ? "" : " (readback failed)", trusted, blocks, meanLen, maxLen, gx, gy);
 		}
+
+		std::string FormatDejudderStatus(const DejudderStatusHost& h)
+		{
+			std::string text;
+			const bool on = h.activeSettings.dejudderStrength > 0.0 || h.activeSettings.dejudderStrengthEven > 0.0 ||
+				h.activeSettings.occlusionMask || h.activeSettings.interpolation != InterpolationPolicy::Mode::Off;
+			if (on)
+			{
+				char line[260];
+				const Vpv::Dejudder::DejudderExtraStats& st = h.dejudderExtras.dejudderExtraStats;
+				char dither[64] = "";
+				if (st.ditherMsExternal > 0.0 || st.ditherMsOwn > 0.0)
+					std::snprintf(dither, sizeof(dither), ", dither %.2f ms (%s)",
+						st.ditherLastExternal ? st.ditherMsExternal : st.ditherMsOwn,
+						st.ditherLastExternal ? "de-judder vectors" : "own search");
+				if (h.activeSettings.interpolation != InterpolationPolicy::Mode::Off && !h.interpolating &&
+					h.dejudderReason != DejudderPolicy::Reason::Active)
+					std::snprintf(line, sizeof(line), "interpolation: %s", InterpolationPolicy::Name(h.interpReason));
+				else if (h.dejudderReason != DejudderPolicy::Reason::Active)
+					std::snprintf(line, sizeof(line), "%s", DejudderPolicy::Name(h.dejudderReason));
+				else if (h.interpolating && h.vpTimelineActive)
+					std::snprintf(line, sizeof(line), "interpolating per refresh (%s), ratio %.3f, %llu pictures, %llu held, %llu frames skipped, "
+						"%llu gap pairs, %llu restarts", InterpolationPolicy::Name(h.activeSettings.interpolationFallback),
+						h.interpRatio, h.vpPhasePictures, h.vpHeldPictures, h.vpSkippedFrames, h.vpGapPairs, h.vpTimelineRestarts);
+				else if (h.interpolating)
+					std::snprintf(line, sizeof(line), "interpolating (%s), ratio %.3f, +%d pictures %.1f ms, late %llu, full %llu, held %llu%s",
+						InterpolationPolicy::Name(h.activeSettings.interpolationFallback), st.cadenceRatio, st.lastExtrasPerFrame,
+						st.lastMs, st.late + st.nextFrameLate, st.swapchainFull, st.holds, dither);
+				else if (!h.dejudderExtrasAllowed)
+					std::snprintf(line, sizeof(line), "mask only (cadence %.2f)", st.cadenceRatio);
+				else
+					std::snprintf(line, sizeof(line), "s=%.2f, cadence %.2f, +%d extras %.1f ms, late %llu, full %llu, held %llu%s",
+						h.activeSettings.dejudderStrength, st.cadenceRatio, st.lastExtrasPerFrame, st.lastMs,
+						st.late + st.nextFrameLate, st.swapchainFull, st.holds, dither);
+				text = line;
+				if (h.activeSettings.dejudderEstimateAhead && h.dejudderAhead.Hits() + h.dejudderAhead.Sequential() > 0)
+				{
+					char ahead[128];
+					std::snprintf(ahead, sizeof(ahead), ", ahead %.0f%%%s%s", 100.0 * static_cast<double>(h.dejudderAhead.Hits()) /
+						static_cast<double>(h.dejudderAhead.Hits() + h.dejudderAhead.Sequential()),
+						h.dejudderAhead.LastReason() != ::Dejudder::AheadSchedule::Reason::Ahead ? " (last: " : "",
+						h.dejudderAhead.LastReason() != ::Dejudder::AheadSchedule::Reason::Ahead ?
+							(std::string(::Dejudder::AheadSchedule::Name(h.dejudderAhead.LastReason())) + ")").c_str() : "");
+					text += ahead;
+				}
+				if (h.renderAheadActive && h.raFrames > 0)
+				{
+					char ahead[160];
+					std::snprintf(ahead, sizeof(ahead), ", render-ahead lead %.1f ms, late %llu, dropped %llu, gate level %d",
+						h.raLead * 1000.0, h.raLate, h.raDropped, h.raGateLevel);
+					text += ahead;
+				}
+				if (h.dejudderExtras.ditherVectorsNextUsed > 0)
+				{
+					char next[64];
+					std::snprintf(next, sizeof(next), ", dither new-frame vectors %llu",
+						static_cast<unsigned long long>(h.dejudderExtras.ditherVectorsNextUsed));
+					text += next;
+				}
+				AppendDejudderStatusExtras(text, h.activeSettings.dejudderPulldown, h.pulldownCadence, h.pulldownFilmHz,
+					h.pulldownSkipped, h.activeSettings.occlusionMask, h.maskUsedTick, h.now, h.maskState, h.cameraBindings);
+				if (!h.motionSourceLogged.empty())
+					text += ", motion: " + h.motionSourceLogged;
+				const std::string onDemandSegment = h.vectorEngine.OnDemandStatusSegment();
+				if (!onDemandSegment.empty())
+					text += ", " + onDemandSegment;
+			}
+			if (h.activeSettings.vectorDemand)
+			{
+				const std::string vectorLine = VectorDemand::StatusLine(h.vectorDemand);
+				if (!vectorLine.empty())
+					text += (text.empty() ? std::string() : std::string("; ")) + vectorLine;
+			}
+			else
+			{
+				if (!h.activeSettings.pipelineOriginalPathway && h.motionVectorsRun)
+				{
+					const std::string offLine = VectorDemand::OffLine(h.vectorDemand);
+					if (!offLine.empty())
+						text += (text.empty() ? std::string() : std::string("; ")) + offLine;
+				}
+				if (!h.activeSettings.engineOffForced.empty())
+					text += (text.empty() ? std::string() : std::string("; ")) + h.activeSettings.engineOffForced;
+			}
+			const std::string producerSegment = h.vectorEngine.ProducerStatusSegment();
+			if (!producerSegment.empty())
+				text += (text.empty() ? std::string() : std::string("; ")) + producerSegment;
+			return text;
+		}
 	}
 }

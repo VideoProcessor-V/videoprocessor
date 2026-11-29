@@ -19,12 +19,17 @@
 // read by the conversion and render threads, as before.
 void LibplaceboVideoRenderer::Impl::CaptureApplySettings()
 {
-	captureGpuWanted.store(activeSettings.capturePath == "gpu", std::memory_order_release);
+	const bool captureGpu = activeSettings.capturePath == "gpu";
+	captureGpuWanted.store(captureGpu, std::memory_order_release);
 	rgbGpuWanted.store(activeSettings.nativeRgbIngest, std::memory_order_release);
 	dvGpuWanted.store(activeSettings.dvTunnelGpuUnpack, std::memory_order_release);
 	earlyWanted.store(activeSettings.captureUpload == "early", std::memory_order_release);
 	earlyAuto.store(activeSettings.captureUpload == "auto", std::memory_order_release);   // live too (audit 2026-10-16)
 	earlyEfficiency.store(activeSettings.efficiencyFixes, std::memory_order_release);   // modularity 2026-10-25
+	vpv.capture.sourceRangeOverride.store(Vpv::Capture::EncodeSourceRangeOverride(activeSettings.sourceRange), std::memory_order_release);
+	if (!captureGpu) { captureGpuFailed.store(false, std::memory_order_release); captureGpuLogged = false; ReleaseFallback("capture GPU unpack"); }
+	if (!activeSettings.nativeRgbIngest) { rgbGpuFailed.store(false, std::memory_order_release); rgbGpuLogged = false; ReleaseFallback("native RGB GPU unpack"); }
+	if (!activeSettings.dvTunnelGpuUnpack) { dvGpuFailed.store(false, std::memory_order_release); ReleaseFallback("Dolby Vision GPU unpack"); }
 	dvUnpack.Tunnel().ApplySettings(activeSettings.dvTunnelFixes, formatterMutex);   // OQ1(a): VP-V DV reader fixes switch
 }
 
@@ -41,8 +46,9 @@ void LibplaceboVideoRenderer::Impl::CaptureReleaseGpu()
 				rgbUnpack.reset();       // the same for the RGB unpack, and its planes
 				dvUnpack.Reset();        // and the Dolby Vision tunnel unpack
 				dvUnpack.Tunnel().Reset(formatterMutex);
-				dvGpuFailed.store(false, std::memory_order_release);   // a new device may unpack again
-				ReleaseFallback("Dolby Vision GPU unpack");
+				captureGpuFailed.store(false, std::memory_order_release); captureGpuLogged = false; ReleaseFallback("capture GPU unpack");
+				rgbGpuFailed.store(false, std::memory_order_release); rgbGpuLogged = false; ReleaseFallback("native RGB GPU unpack");
+				dvGpuFailed.store(false, std::memory_order_release); ReleaseFallback("Dolby Vision GPU unpack");   // a new device may unpack again
 				pl_tex_destroy(d3d11->gpu, &rgbIngestLuma);
 				if (earlyUpload->IsOpen())
 				{
@@ -188,7 +194,9 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 				}
 				else
 					raw->contract = GpuCaptureUnpack::Contract(state->videoFrameEncoding);
-				capture->rawFullRange = raw->contract.sampleRange == VideoFrameSampleRange::FULL;
+				capture->rawFullRange = Vpv::Capture::ResolveRawFullRange(raw->contract.sampleRange == VideoFrameSampleRange::FULL,
+					vpv.capture.sourceRangeOverride.load(std::memory_order_acquire));
+				capture->rawBt2020 = state->colorspace == ColorSpace::BT_2020;
 				raw->extension = std::move(capture);
 				converted = raw;
 			}
@@ -211,6 +219,7 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 					capture->dvTunnelRaw = true;
 					capture->dvTunnelHighAligned = out.highAligned;
 					capture->rawFullRange = out.contract.sampleRange == VideoFrameSampleRange::FULL;
+					capture->rawBt2020 = true;
 					raw->extension = std::move(capture);
 					converted = raw;
 				}

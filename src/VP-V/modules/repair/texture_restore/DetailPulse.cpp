@@ -2,6 +2,7 @@
 #include "DetailPulse.h"
 
 #include <vprenderer/GrainPreserve.h>
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
@@ -1039,15 +1040,7 @@ for (int q = 0; q < 4; q++) {
 			return d;
 		}
 
-		pl_fmt StorableLike(pl_gpu gpu, pl_fmt like)
-		{
-			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
-			// At least 16 bits (as VpDebander's): the stabilised detail is finer than an 8-bit code.
-			if (like && (like->caps & caps) == caps && like->component_depth[0] >= 16) return like;
-			const int n = like ? like->num_components : 1;
-			pl_fmt f = pl_find_fmt(gpu, PL_FMT_UNORM, n, 16, 16, caps);
-			return f ? f : pl_find_fmt(gpu, PL_FMT_FLOAT, n, 16, 16, caps);
-		}
+		pl_fmt StorableLike(pl_gpu gpu, pl_fmt like) { return VpvGpu::StorableLike(gpu, like); }
 
 		// 32-bit float, `components` or the next wider: the low band in codes needs fp32 (fp16
 		// would round it by a quarter of a 10-bit code), and the ring is read-write.
@@ -1437,6 +1430,11 @@ for (int q = 0; q < 4; q++) {
 			if (c.pict)
 			{
 				why = "cropped active-picture border (P11 spans frame rect)";
+				return false;
+			}
+			if (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0))
+			{
+				why = "input plane rescaled relative to native P11 grid (ScalingRebase active)";
 				return false;
 			}
 			if (params.memo == nullptr || seq == 0u)

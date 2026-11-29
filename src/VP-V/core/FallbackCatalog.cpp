@@ -883,7 +883,7 @@ namespace FallbackCatalog
 		static const ProductEntry kEntries[] = {
 			{ "product.unit_version", "a shared product was made by another unit version: the reader runs its own reduced form" },
 			{ "product.detail_pulse", "detail pulse measures its own bands and tiles (shared split / block statistics unavailable)" },
-			{ "product.texture_restore", "texture restore measures its own bands and noise (shared split / block statistics unavailable)" },
+			{ "product.texture_restore", "texture restore: inactive (neutral gain; shared P11 unavailable)" },
 			{ "product.debander", "debander uses its own half split and tensor (shared split / block statistics unavailable)" },
 			{ "product.adaptive_downscale", "adaptive downscale computes its own edge, grain and cut terms (shared products unavailable)" },
 			{ "product.sigma_delta", "output dither runs its own vector search (shared analysis field unavailable)" },

@@ -156,102 +156,15 @@ void LibplaceboVideoRenderer::Impl::PublishDejudderStatus(bool force)
 	if (!force && dejudderStatusTick != 0 && now - dejudderStatusTick < 500)
 		return;
 	dejudderStatusTick = now;
-	std::string text;
-	const bool on = activeSettings.dejudderStrength > 0.0 || activeSettings.dejudderStrengthEven > 0.0 ||
-		activeSettings.occlusionMask || activeSettings.interpolation != InterpolationPolicy::Mode::Off;
-	if (on)
-	{
-		char line[260];
-		const Vpv::Dejudder::DejudderExtraStats& st = dejudderExtras.dejudderExtraStats;
-		// R1: the sigma-delta's GPU time per extra, in the mode in use.
-		char dither[64] = "";
-		if (st.ditherMsExternal > 0.0 || st.ditherMsOwn > 0.0)
-			std::snprintf(dither, sizeof(dither), ", dither %.2f ms (%s)",
-				st.ditherLastExternal ? st.ditherMsExternal : st.ditherMsOwn,
-				st.ditherLastExternal ? "de-judder vectors" : "own search");
-		if (activeSettings.interpolation != InterpolationPolicy::Mode::Off && !interpolating &&
-			dejudderReason != DejudderPolicy::Reason::Active)
-			std::snprintf(line, sizeof(line), "interpolation: %s", InterpolationPolicy::Name(dejudderPolicy.interpolationDecision.reason));
-		else if (dejudderReason != DejudderPolicy::Reason::Active)
-			std::snprintf(line, sizeof(line), "%s", DejudderPolicy::Name(dejudderReason));
-		else if (interpolating && vpTimelineActive)
-			std::snprintf(line, sizeof(line), "interpolating per refresh (%s), ratio %.3f, %llu pictures, %llu held, %llu frames skipped, "
-				"%llu gap pairs, %llu restarts", InterpolationPolicy::Name(activeSettings.interpolationFallback),
-				dejudderPolicy.interpolationDecision.ratio, vpPhasePictures, vpHeldPictures, vpSkippedFrames, vpGapPairs, dejudderPolicy.vpTimeline.Restarts());
-		else if (interpolating)
-			std::snprintf(line, sizeof(line), "interpolating (%s), ratio %.3f, +%d pictures %.1f ms, late %llu, full %llu, held %llu%s",
-				InterpolationPolicy::Name(activeSettings.interpolationFallback), st.cadenceRatio, st.lastExtrasPerFrame,
-				st.lastMs, st.late + st.nextFrameLate, st.swapchainFull, st.holds, dither);
-		else if (!dejudderExtrasAllowed)
-			std::snprintf(line, sizeof(line), "mask only (cadence %.2f)", st.cadenceRatio);
-		else
-			std::snprintf(line, sizeof(line), "s=%.2f, cadence %.2f, +%d extras %.1f ms, late %llu, full %llu, held %llu%s",
-				activeSettings.dejudderStrength, st.cadenceRatio, st.lastExtrasPerFrame, st.lastMs,
-				st.late + st.nextFrameLate, st.swapchainFull, st.holds, dither);
-		text = line;
-		// Estimate ahead: the share of the matcher runs done in an extra's
-		// spare time instead of before the frame's own render.
-		if (activeSettings.dejudderEstimateAhead && dejudderAhead.Hits() + dejudderAhead.Sequential() > 0)
-		{
-			char ahead[128];
-			std::snprintf(ahead, sizeof(ahead), ", ahead %.0f%%%s%s", 100.0 * static_cast<double>(dejudderAhead.Hits()) /
-				static_cast<double>(dejudderAhead.Hits() + dejudderAhead.Sequential()),
-				dejudderAhead.LastReason() != Dejudder::AheadSchedule::Reason::Ahead ? " (last: " : "",
-				dejudderAhead.LastReason() != Dejudder::AheadSchedule::Reason::Ahead ?
-					(std::string(Dejudder::AheadSchedule::Name(dejudderAhead.LastReason())) + ")").c_str() : "");
-			text += ahead;
-		}
-		// Render-ahead: queued, its lead, late frames and the gate's level.
-		if (RenderAheadActive() && renderAheadPresenter.frames > 0)
-		{
-			char ahead[160];
-			std::snprintf(ahead, sizeof(ahead), ", render-ahead lead %.1f ms, late %llu, dropped %llu, gate level %d",
-				renderAheadPresenter.lead * 1000.0, renderAheadPresenter.late, renderAheadPresenter.dropped, renderAheadPresenter.gate.Level());
-			text += ahead;
-		}
-		// Efficiency: new frames whose sigma-delta took the de-judder's
-		// vectors (its own search skipped).
-		if (dejudderExtras.ditherVectorsNextUsed > 0)
-		{
-			char next[64];
-			std::snprintf(next, sizeof(next), ", dither new-frame vectors %llu",
-				static_cast<unsigned long long>(dejudderExtras.ditherVectorsNextUsed));
-			text += next;
-		}
-		Vpv::MotionHost::AppendDejudderStatusExtras(text, activeSettings.dejudderPulldown, static_cast<uint32_t>(pulldownCadence), pulldownFilmHz, static_cast<unsigned long long>(pulldownSkipped), activeSettings.occlusionMask, static_cast<uint64_t>(dejudderMaskUsedTick), static_cast<uint64_t>(now), dejudderMaskState, dejudderPolicy.cameraBindings);
-		// Planner 2026-10-16: the motion source on the stats line (NVIDIA optical-flow engine,
-		// Turing or later, driver 528+; without it the block searches, as before).
-		if (!motionSourceLogged.empty())
-			text += ", motion: " + motionSourceLogged;
-		// W2-C5b: the on-demand path's counters while it runs (empty with off / auto: nothing issued).
-		const std::string onDemandSegment = vectorEngine.OnDemandStatusSegment();
-		if (!onDemandSegment.empty())
-			text += ", " + onDemandSegment;
-	}
-	if (activeSettings.vectorDemand)
-	{
-		const std::string vectorLine = VectorDemand::StatusLine(vectorDemand);
-		if (!vectorLine.empty())
-			text += (text.empty() ? std::string() : std::string("; ")) + vectorLine;
-	}
-	else
-	{
-		// Batch B (plan-motion-engine-switch.md (b), Q2): the engine OFF by the setting is a status line, never a "Fallbacks engaged" entry
-		// (a user's choice), and never shown on the Original pathway (it IS Bill's, the engine off there) or with the motion slots off
-		// (CoreSegments shows those). What the user had on that this forced off (Q3) follows.
-		if (!activeSettings.pipelineOriginalPathway && MotionVectorsRun())
-		{
-			const std::string offLine = VectorDemand::OffLine(vectorDemand);
-			if (!offLine.empty())
-				text += (text.empty() ? std::string() : std::string("; ")) + offLine;
-		}
-		if (!activeSettings.engineOffForced.empty())
-			text += (text.empty() ? std::string() : std::string("; ")) + activeSettings.engineOffForced;
-	}
-	// S2PH1-S3B C4: the look-ahead producer's engine-luma ring misses (never log-only; empty with none).
-	const std::string producerSegment = vectorEngine.ProducerStatusSegment();
-	if (!producerSegment.empty())
-		text += (text.empty() ? std::string() : std::string("; ")) + producerSegment;
+	Vpv::MotionHost::DejudderStatusHost h{ activeSettings, dejudderExtras, dejudderAhead, vectorEngine, vectorDemand,
+		dejudderPolicy.cameraBindings, dejudderReason, dejudderPolicy.interpolationDecision.reason,
+		dejudderPolicy.interpolationDecision.ratio, interpolating, vpTimelineActive, dejudderExtrasAllowed,
+		RenderAheadActive(), MotionVectorsRun(), vpPhasePictures, vpHeldPictures, vpSkippedFrames, vpGapPairs,
+		dejudderPolicy.vpTimeline.Restarts(), renderAheadPresenter.frames, renderAheadPresenter.late,
+		renderAheadPresenter.dropped, renderAheadPresenter.lead, renderAheadPresenter.gate.Level(),
+		static_cast<uint32_t>(pulldownCadence), pulldownFilmHz, static_cast<unsigned long long>(pulldownSkipped),
+		static_cast<uint64_t>(dejudderMaskUsedTick), static_cast<uint64_t>(now), dejudderMaskState, motionSourceLogged };
+	std::string text = Vpv::MotionHost::FormatDejudderStatus(h);
 	// W2-C8: where the sigma-delta's vectors came from (DitherVectorSource.h); the held entries age out here too.
 	if (VpMotion::DitherVectors::Tracker* ditherVectors = VpMotion::DitherVectors::Registry::Find(this))
 	{

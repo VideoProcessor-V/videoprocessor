@@ -128,6 +128,32 @@ namespace Vpv
 			unsigned long long pulldownSkipped, bool occlusionMask, uint64_t maskUsedTick, uint64_t now,
 			const std::string& maskState, const VpMotion::DejudderCameraState& cameraBindings);
 
+		struct DejudderStatusHost
+		{
+			const VpvRenderer::Fields& activeSettings;
+			const Dejudder::ExtrasState& dejudderExtras;
+			const ::Dejudder::AheadSchedule& dejudderAhead;
+			const VpMotion::VectorEngine& vectorEngine;
+			const VectorDemand::Decision& vectorDemand;
+			const VpMotion::DejudderCameraState& cameraBindings;
+			DejudderPolicy::Reason dejudderReason = DejudderPolicy::Reason::Off;
+			InterpolationPolicy::Reason interpReason = InterpolationPolicy::Reason::Off;
+			double interpRatio = 0.0;
+			bool interpolating = false, vpTimelineActive = false, dejudderExtrasAllowed = false;
+			bool renderAheadActive = false, motionVectorsRun = false;
+			unsigned long long vpPhasePictures = 0, vpHeldPictures = 0, vpSkippedFrames = 0, vpGapPairs = 0, vpTimelineRestarts = 0;
+			unsigned long long raFrames = 0, raLate = 0, raDropped = 0;
+			double raLead = 0.0;
+			int raGateLevel = 0;
+			uint32_t pulldownCadence = 0;
+			double pulldownFilmHz = 0.0;
+			unsigned long long pulldownSkipped = 0;
+			uint64_t maskUsedTick = 0, now = 0;
+			const std::string& maskState;
+			const std::string& motionSourceLogged;
+		};
+		std::string FormatDejudderStatus(const DejudderStatusHost& h);
+
 		// POD1-H1: compiled helper for Stage B RunVpPhaseInterpolation wiring live SkeletonMemo + kBandMemo fallback status + camera P7/P8/P9.
 		bool RunVpPhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,

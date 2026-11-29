@@ -164,7 +164,9 @@ namespace Vpv
 			if (h.detailPulseRuns && !h.detailPulseLogged.empty())
 				descriptions.push_back(h.detailPulseLogged);
 			if (h.textureRestoreRuns && !h.textureRestoreLogged.empty())
-				descriptions.push_back(h.textureRestoreLogged);
+				descriptions.push_back(h.textureRestoreFallback.empty()
+					? h.textureRestoreLogged
+					: ("Texture restore: inactive (neutral gain; shared P11 unavailable: " + h.textureRestoreFallback + ")"));
 			std::lock_guard<std::mutex> guard(h.shaderStatusMutex);
 			h.activeCustomShaders = descriptions;
 		}

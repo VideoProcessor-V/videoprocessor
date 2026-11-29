@@ -246,7 +246,8 @@ namespace EntranceSegment
 		}
 		else
 		{
-			ReleaseRoute4kGpu();
+			if (!CrossfadeRebaseActive())
+				ReleaseRoute4kGpu();
 			if (route4k->fallbackEngaged)
 			{
 				host.ReleaseFallback("4K route");
@@ -519,8 +520,8 @@ namespace EntranceSegment
 		// B3 switched off live: the ring's textures go (render thread).
 		if (!Once() && entranceRingBytesLogged > 0 && host.Gpu())
 			ReleaseRing(host.Gpu());
-		// W23-NX-S1-H2: free Route4k VRAM immediately on the render thread when disabled or bypassed.
-		if (route4k && route4k->gpuAllocated && (!route4k->hasPlan || !route4k->planned.shouldRun || !slots().Runs(Id::ScalingRoute4k)) && host.Gpu())
+		// W23-NX-S1-H2 + W6-CARBON HIGH-02: free Route4k VRAM immediately when disabled/bypassed, except during an active rebase crossfade.
+		if (route4k && route4k->gpuAllocated && !CrossfadeRebaseActive() && (!route4k->hasPlan || !route4k->planned.shouldRun || !slots().Runs(Id::ScalingRoute4k)) && host.Gpu())
 			ReleaseRoute4kGpu();
 		// B3: a picture drawn as itself is A's processed picture, kept (owned) in the ring.
 		const bool once = cacheable && Once();
@@ -645,11 +646,13 @@ namespace EntranceSegment
 	// apply invalidates the ring (Invalidate).
 	uint64_t Segment::RingKey(const pl_frame& raw) const
 	{
-		return RingKeyFor(raw, rebaseFactorX(), rebaseFactor());
+		const int kern = b.sourceRebase ? b.sourceRebase->Kernel() : -1;
+		return RingKeyFor(raw, rebaseFactorX(), rebaseFactor(), kern);
 	}
 
-	uint64_t Segment::RingKeyFor(const pl_frame& raw, double fx, double fy) const
+	uint64_t Segment::RingKeyFor(const pl_frame& raw, double fx, double fy, int kernel) const
 	{
+		const int effectiveKernel = (kernel == -2) ? (b.sourceRebase ? b.sourceRebase->Kernel() : -1) : kernel;
 		EntranceEpoch::Key key;
 		key.Add(0x5354415445ull);
 		// The planes' layout, the codes' meaning and the crop (what the stages read); the per-frame
@@ -671,7 +674,7 @@ namespace EntranceSegment
 		// start-up crop hold releasing must re-process a repeated frame (2026-10-24, still-frame
 		// identity with B3 on vs off). Only the per-frame HDR metadata stays out.
 		key.Add(raw.crop.x0).Add(raw.crop.y0).Add(raw.crop.x1).Add(raw.crop.y1);
-		key.Add(fy).Add(fx);
+		key.Add(fy).Add(fx).Add(effectiveKernel);
 		for (Id id : slots().ActiveEntrance())
 			key.Add(static_cast<int>(id));
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
@@ -1005,18 +1008,32 @@ namespace EntranceSegment
 			OnceFallback("no next frame known");
 			return nullptr;
 		}
-		const uint64_t key = RingKey(rawB);
+		const bool twoPlaneYuv = rawB.num_planes == 2 && rawB.planes[0].texture != nullptr
+			&& rawB.planes[1].texture != nullptr && rawB.repr.sys != PL_COLOR_SYSTEM_RGB;
+		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+		VpSkeleton::SkeletonMemo* memo = (cf.Valid() && !b.slots->OriginalPathway() && twoPlaneYuv)
+			? Vpv::Skeleton::MemoForHost(cf.host, nextSequence).memo.get() : nullptr;
+		// W6-CARBON HIGH-01: acquire ahead kP0RebaseDecision(nextSequence) BEFORE computing RingKey so cache lookups
+		// and fallback paths honor B's own (fx, fy, kernel) instead of Frame A's live rebase settings.
+		VpRebase::Decision p0Dec{};
+		bool haveP0 = false;
+		if (memo != nullptr && memo->WouldAdmitAhead(VpSkeleton::kP0RebaseDecision, nextSequence))
+		{
+			const VpSkeleton::AcquireResult rP0 = memo->Acquire(VpSkeleton::kP0RebaseDecision, nextSequence, VpSkeleton::AcquireForm::Cpu);
+			if (rP0.Ok() && VpRebase::OwnerFills::DecisionOf(rP0, p0Dec))
+				haveP0 = true;
+		}
+		const VpRebase::Decision* p0Ptr = haveP0 ? &p0Dec : nullptr;
+		const double fx = p0Ptr ? p0Ptr->axis[VpRebase::kH].factor : rebaseFactorX();
+		const double fy = p0Ptr ? p0Ptr->axis[VpRebase::kV].factor : rebaseFactor();
+		const int kern = p0Ptr ? p0Ptr->kernel : (b.sourceRebase ? b.sourceRebase->Kernel() : -1);
+		const uint64_t key = RingKeyFor(rawB, fx, fy, kern);
 		// B already processed as its own A (ahead, or stateless).
 		if (const OwnedEntrance* hit = entranceRing.Find(nextSequence, key, Role::A))
 		{
 			++entranceOnceReused;
 			return hit;
 		}
-		const bool twoPlaneYuv = rawB.num_planes == 2 && rawB.planes[0].texture != nullptr
-			&& rawB.planes[1].texture != nullptr && rawB.repr.sys != PL_COLOR_SYSTEM_RGB;
-		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
-		VpSkeleton::SkeletonMemo* memo = (cf.Valid() && !b.slots->OriginalPathway() && twoPlaneYuv)
-			? Vpv::Skeleton::MemoForHost(cf.host, nextSequence).memo.get() : nullptr;
 		if (memo != nullptr)
 		{
 			BindHost(cf.host);
@@ -1032,7 +1049,7 @@ namespace EntranceSegment
 				if (++entranceP6WarmupBypasses == 1)
 					DebugLog::Log("Entrance once (P6): queue window warm-up not yet admitting ahead frame %llu; computing in-place until lead settles",
 						static_cast<unsigned long long>(nextSequence));
-				return ComputeProcessedB(rawB, nextSequence, aSequence);
+				return ComputeProcessedB(rawB, nextSequence, aSequence, p0Ptr);
 			}
 
 			struct ActiveRawBScope
@@ -1061,7 +1078,7 @@ namespace EntranceSegment
 				// mid-frame after P6 was memoized, so recompute safely rather than dereferencing a stale entry.
 				if (const OwnedEntrance* owned = static_cast<const OwnedEntrance*>(VpRebase::OwnerFills::OwnedEntranceOf(rP6)))
 					return owned;
-				return ComputeProcessedB(rawB, nextSequence, aSequence);
+				return ComputeProcessedB(rawB, nextSequence, aSequence, p0Ptr);
 			}
 			// Standalone / un-windowed path: fall back directly to ComputeProcessedB only when the memo has no P6 fill or has not planned N+1 ahead.
 			if (rP6.cause != VpSkeleton::AcquireCause::NoOwnerFill
@@ -1072,7 +1089,7 @@ namespace EntranceSegment
 				return nullptr;
 			}
 		}
-		return ComputeProcessedB(rawB, nextSequence, aSequence);
+		return ComputeProcessedB(rawB, nextSequence, aSequence, p0Ptr);
 	}
 
 	const OwnedEntrance* Segment::ComputeProcessedB(const pl_frame& rawB, uint64_t nextSequence, uint64_t aSequence,
@@ -1080,7 +1097,9 @@ namespace EntranceSegment
 	{
 		const double fx = p0Decision ? p0Decision->axis[VpRebase::kH].factor : rebaseFactorX();
 		const double fy = p0Decision ? p0Decision->axis[VpRebase::kV].factor : rebaseFactor();
-		const uint64_t key = RingKeyFor(rawB, fx, fy);
+		const bool hasKernel = p0Decision != nullptr;
+		const int kern = hasKernel ? p0Decision->kernel : (b.sourceRebase ? b.sourceRebase->Kernel() : -1);
+		const uint64_t key = RingKeyFor(rawB, fx, fy, kern);
 		if (const OwnedEntrance* hit = entranceRing.Find(nextSequence, key, Role::A))
 		{
 			++entranceOnceReused;
@@ -1096,7 +1115,7 @@ namespace EntranceSegment
 			std::string why;
 			if (host.FieldAhead(aSequence, nextSequence, why))
 			{
-				const OwnedEntrance* bA = ProcessBAsA(rawB, nextSequence, key, fx, fy, acquireP3);
+				const OwnedEntrance* bA = ProcessBAsA(rawB, nextSequence, key, fx, fy, hasKernel, kern, acquireP3);
 				if (bA)
 					entranceOnceBAsAFor = aSequence;
 				return bA;
@@ -1115,6 +1134,8 @@ namespace EntranceSegment
 		run.path = Path::Extra;
 		run.factorX = fx;
 		run.factorY = fy;
+		run.hasKernelOverride = hasKernel;
+		run.kernelOverride = kern;
 		run.sequence = aSequence;   // the detail stages apply A's decision (a repeat, never advancing)
 		pl_frame frame = rawB;
 		RunStages(run, frame);      // moves entranceGeneration: the plain cache is not reused after it
@@ -1129,7 +1150,7 @@ namespace EntranceSegment
 	// parameters (the readings stay A's: a one-frame lag of the bitrate/level readings), the hold
 	// and the history advanced on B once. Kept as B's A in the ring.
 	const OwnedEntrance* Segment::ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key,
-		double fx, double fy, const std::function<void*(uint64_t)>* acquireP3)
+		double fx, double fy, bool hasKernelOverride, int kernelOverride, const std::function<void*(uint64_t)>* acquireP3)
 	{
 		VpDebander::Params& vpDebandParams = *b.vpDebandParams;
 		DetailPulse::Params& detailPulseParams = *b.detailPulseParams;
@@ -1146,6 +1167,28 @@ namespace EntranceSegment
 		}
 		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
 		VpSkeleton::SkeletonMemo* bMemo = cf.Valid() ? Vpv::Skeleton::MemoForHost(cf.host, bSequence).memo.get() : nullptr;
+		// W6-CARBON HIGH-01: rescale stateful repair parameters to B's own rebase (fx, fy) and restart plane-sized
+		// temporal histories when B's factors diverge from A's so motion vectors and histories match B's plane size.
+		const bool factorDiverged = (fx != rebaseFactorX() || fy != rebaseFactor());
+		if (factorDiverged)
+		{
+			const int rawH = (rawB.num_planes > 0 && rawB.planes[0].texture) ? rawB.planes[0].texture->params.h : 0;
+			const double safeFx = fx > 0.0 ? fx : 1.0;
+			const double safeFy = fy > 0.0 ? fy : 1.0;
+			const double planeLines = rawH > 0 ? static_cast<double>(rawH) * safeFy : detailPulseParams.planeLines;
+			if (planeLines > 0.0)
+			{
+				vpDebandParams.radiusScale = planeLines / 1080.0;
+				detailPulseParams.planeLines = planeLines;
+				textureRestoreParams.planeLines = planeLines;
+			}
+			detailPulseParams.fieldScale = 1.0 / safeFy;
+			detailPulseParams.fieldScaleX = 1.0 / safeFx;
+			textureRestoreParams.fieldScale = 1.0 / safeFy;
+			textureRestoreParams.fieldScaleX = 1.0 / safeFx;
+			if (b.detailPulse) b.detailPulse->Forget();
+			if (b.textureRestore) b.textureRestore->Forget();
+		}
 		vpDebandParams.field = bField.field;
 		vpDebandParams.grainError = bField.grainError;
 		vpDebandParams.sequence = bSequence;
@@ -1160,6 +1203,8 @@ namespace EntranceSegment
 		run.path = Path::Main;
 		run.factorX = fx;
 		run.factorY = fy;
+		run.hasKernelOverride = hasKernelOverride;
+		run.kernelOverride = kernelOverride;
 		run.sequence = bSequence;
 		run.source = &rawB;
 		run.nextSequence = 0;   // the detail look-ahead (optional) is not taken ahead
@@ -1184,6 +1229,11 @@ namespace EntranceSegment
 	void Segment::Rebase(StageRun& run, pl_frame& frame)
 	{
 		SourceRebase::Module& sourceRebase = *b.sourceRebase;
+		auto applyRebase = [&](pl_gpu gpu, pl_dispatch dispatch, const pl_frame& src, pl_frame& dst, int slot) {
+			return run.hasKernelOverride
+				? sourceRebase.ApplyWithKernel(gpu, dispatch, src, run.factorX, run.factorY, run.kernelOverride, dst, slot)
+				: sourceRebase.Apply(gpu, dispatch, src, run.factorX, run.factorY, dst, slot);
+		};
 		if (run.path == Path::Main)
 		{
 			if (run.factorY < 1.0 || run.factorX < 1.0)
@@ -1191,7 +1241,7 @@ namespace EntranceSegment
 				const pl_dispatch dispatch = host.Dispatch();
 				pl_frame rebased{};
 				// The picture being drawn (a Stage B picture between frames, or A).
-				if (sourceRebase.Apply(host.Gpu(), dispatch, frame, run.factorX, run.factorY, rebased, 0))
+				if (applyRebase(host.Gpu(), dispatch, frame, rebased, 0))
 				{
 					frame = rebased;
 					if (sourceRebase.FormatNote() != rebaseFormatNoteLogged)
@@ -1211,7 +1261,7 @@ namespace EntranceSegment
 				if (run.aNeeded && run.aReady)
 				{
 					pl_frame rebasedA{};
-					run.aReady = sourceRebase.Apply(host.Gpu(), dispatch, run.aFrame, run.factorX, run.factorY, rebasedA, 1);
+					run.aReady = applyRebase(host.Gpu(), dispatch, run.aFrame, rebasedA, 1);
 					if (run.aReady) run.aFrame = rebasedA;
 				}
 			}
@@ -1230,7 +1280,7 @@ namespace EntranceSegment
 			{
 				const pl_dispatch dispatch = host.Dispatch();
 				pl_frame rebased{};
-				if (sourceRebase.Apply(host.Gpu(), dispatch, frame, run.factorX, run.factorY, rebased, 1))
+				if (applyRebase(host.Gpu(), dispatch, frame, rebased, 1))
 					frame = rebased;
 				else
 				{
@@ -1246,8 +1296,7 @@ namespace EntranceSegment
 		{
 			const pl_dispatch dispatch = host.Dispatch();
 			pl_frame rebasedFrom{};
-			run.ready = sourceRebase.Apply(host.Gpu(), dispatch, frame, run.factorX, run.factorY, rebasedFrom,
-				SourceRebase::Module::kSlotCrossfade);
+			run.ready = applyRebase(host.Gpu(), dispatch, frame, rebasedFrom, SourceRebase::Module::kSlotCrossfade);
 			if (run.ready) frame = rebasedFrom;
 		}
 	}
@@ -1422,6 +1471,7 @@ namespace EntranceSegment
 			}
 			return;
 		}
+		const bool rebased = (run.factorX < 1.0 || run.factorY < 1.0);
 		if (run.path == Path::Extra)
 		{
 			// An extra shows its source frame's decision (a repeat of the sequence the history
@@ -1432,7 +1482,7 @@ namespace EntranceSegment
 				detailPulse.HistorySequence() == run.sequence && run.sequence != 0)
 			{
 				pl_frame pulsed{};
-				if (detailPulse.Apply(gpu, dispatch, frame, detailPulseParams, pulsed, run.debandRan))
+				if (detailPulse.Apply(gpu, dispatch, frame, detailPulseParams, pulsed, run.debandRan || rebased))
 				{
 					frame = pulsed;
 					pulseRanExtra = true;
@@ -1444,7 +1494,7 @@ namespace EntranceSegment
 				textureRestore.HistorySequence() == run.sequence && run.sequence != 0)
 			{
 				pl_frame restored{};
-				if (textureRestore.Apply(gpu, dispatch, frame, textureRestoreParams, restored, run.debandRan || pulseRanExtra))
+				if (textureRestore.Apply(gpu, dispatch, frame, textureRestoreParams, restored, run.debandRan || rebased || pulseRanExtra))
 					frame = restored;
 				else
 					syncRestoreFail();   // W23-IR-L2: never swallow Extra failure
@@ -1454,6 +1504,7 @@ namespace EntranceSegment
 		// Main. A Stage B picture between frames takes its frame's decision as a repeat (no
 		// refresh-to-refresh detail flicker). The history advances once per source frame on A
 		// itself (processed by the stages before this one, as drawn): A's first draw.
+		bool pulseAFailed = false, restoreAFailed = false;
 		if (run.phasePicture && !run.cadenceRepeat && run.aNeeded && run.aReady &&
 			((detailPulseRuns() && detailPulse.HistorySequence() != run.sequence) ||
 			 (textureRestoreRuns() && textureRestore.HistorySequence() != run.sequence)))
@@ -1463,24 +1514,35 @@ namespace EntranceSegment
 			if (detailPulseRuns())
 			{
 				pl_frame pulsedA{};
-				if (detailPulse.Apply(gpu, dispatch, aFrame, detailPulseParams, pulsedA, run.debandRanA))
+				if (detailPulse.Apply(gpu, dispatch, aFrame, detailPulseParams, pulsedA, run.debandRanA || rebased))
 				{
 					aFrame = pulsedA;
 					pulseRanA = true;
+				}
+				else
+				{
+					syncPulseFail();
+					run.aReady = false;
+					pulseAFailed = true;
 				}
 			}
 			if (textureRestoreRuns())
 			{
 				pl_frame restoredA{};
-				(void)textureRestore.Apply(gpu, dispatch, aFrame, textureRestoreParams, restoredA, run.debandRanA || pulseRanA);
+				if (!textureRestore.Apply(gpu, dispatch, aFrame, textureRestoreParams, restoredA, run.debandRanA || rebased || pulseRanA))
+				{
+					syncRestoreFail();
+					run.aReady = false;
+					restoreAFailed = true;
+				}
 			}
 		}
 		bool pulseRanMain = false;
-		if (detailPulseRuns())
+		if (detailPulseRuns() && !pulseAFailed)
 		{
 			DetailLookAhead(run);
 			pl_frame pulsed{};
-			if (detailPulse.Apply(gpu, dispatch, frame, detailPulseParams, pulsed, run.debandRan))
+			if (detailPulse.Apply(gpu, dispatch, frame, detailPulseParams, pulsed, run.debandRan || rebased))
 			{
 				frame = pulsed;
 				pulseRanMain = true;
@@ -1505,16 +1567,16 @@ namespace EntranceSegment
 				host.ReleaseFallback("product.detail_pulse");
 			}
 		}
-		else
+		else if (!detailPulseRuns())
 		{
 			host.ReleaseFallback("detail pulse");
 			host.ReleaseFallback("detail pulse scene judge");
 			host.ReleaseFallback("product.detail_pulse");
 		}
-		if (textureRestoreRuns())
+		if (textureRestoreRuns() && !restoreAFailed)
 		{
 			pl_frame restored{};
-			if (textureRestore.Apply(gpu, dispatch, frame, textureRestoreParams, restored, run.debandRan || pulseRanMain))
+			if (textureRestore.Apply(gpu, dispatch, frame, textureRestoreParams, restored, run.debandRan || rebased || pulseRanMain))
 			{
 				frame = restored;
 				b.textureRestoreInactive->clear();
@@ -1538,7 +1600,7 @@ namespace EntranceSegment
 				host.ReleaseFallback("product.texture_restore");
 			}
 		}
-		else
+		else if (!textureRestoreRuns())
 		{
 			host.ReleaseFallback("texture restore");
 			host.ReleaseFallback("texture restore scene judge");
@@ -1577,7 +1639,8 @@ namespace EntranceSegment
 		{
 			if (run.path == Path::Main)
 			{
-				ReleaseRoute4kGpu();
+				if (!CrossfadeRebaseActive())
+					ReleaseRoute4kGpu();
 				if (route4k->fallbackEngaged)
 				{
 					host.ReleaseFallback("4K route");
@@ -1602,7 +1665,12 @@ namespace EntranceSegment
 			route4k->planned.shouldRun = false;
 			route4k->postFactorX = run.factorX;
 			route4k->postFactorY = run.factorY;
-			ReleaseRoute4kGpu();
+			if (!CrossfadeRebaseActive())
+				ReleaseRoute4kGpu();
+		}
+		else if (run.path == Path::CrossfadeFrom)
+		{
+			run.ready = false;
 		}
 		if (fb.engaged)
 		{

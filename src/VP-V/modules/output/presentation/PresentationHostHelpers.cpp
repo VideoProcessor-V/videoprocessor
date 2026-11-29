@@ -6,6 +6,7 @@
 #include <DebugLog.h>
 #include <DisplayRefreshRatePolicy.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
+#include <VP-V/modules/control/renderer/VpvHostAccess.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/output/presentation/RepeatReuseRegistryKey.h>
 
@@ -333,6 +334,26 @@ namespace Vpv
 			c.exclude[c.excludeCount++] = h.ledMeasurementHook;
 			c.exclude[c.excludeCount++] = h.cache ? h.cache->Hook() : nullptr;
 			return c;
+		}
+
+		double DispatchAfterPresentWithSwapchain(const void* host, bool originalPathway, uint64_t sourceSequence,
+			uint64_t frameGeneration, RendererExtension::AfterPresentKind kind, RenderAhead::Presenter& presenter,
+			pl_swapchain swapchain, bool renderAheadOn, double sourceHz, double displayHz, double measuredDisplayHz,
+			bool rendered, bool submitted, bool cadenceRepeat, bool extrasSpentTime, int64_t swapEndQpc,
+			bool targetTimingKnown, double hostTargetLeadMs, double renderMs, double captureRateHz)
+		{
+			if (originalPathway)
+				return hostTargetLeadMs;
+			presenter.matchedRate.enabled = renderAheadOn;
+			presenter.matchedRate.sourceHz = sourceHz;
+			presenter.matchedRate.displayHz = displayHz > 0.0 ? displayHz :
+				(measuredDisplayHz > 0.0 ? measuredDisplayHz : presenter.displayRate.hz);
+			CComPtr<IDXGISwapChain> native;
+			if (swapchain)
+				native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+			return Vpv::HostAccess::DispatchAfterPresent(host, false, sourceSequence, frameGeneration, kind, presenter,
+				rendered, submitted, cadenceRepeat, extrasSpentTime, swapEndQpc, targetTimingKnown, hostTargetLeadMs,
+				presenter.displayRate.openLoop, RenderAheadNow(), renderMs, captureRateHz, swapchain, native.p);
 		}
 	}
 }

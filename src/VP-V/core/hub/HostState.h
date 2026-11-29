@@ -40,6 +40,8 @@
 #include <VP-V/modules/input/source_analysis/SourceAnalysisState.h>
 #include <VP-V/modules/motion/consumers/IntentMotionState.h>
 
+#include <atomic>
+
 namespace Vpv
 {
 	struct HostState
@@ -66,6 +68,12 @@ namespace Vpv
 		// input\source_analysis (s2.6)
 		using SourceAnalysis = SourceAnalysisState;   // P11a-f: s2.6 the srcres latch monitor (SourceAnalysisState.h)
 
+		// input\capture: thread-safe live settings shared between settings thread and conversion thread.
+		struct Capture
+		{
+			std::atomic<int> sourceRangeOverride{ 0 };   // 0 = auto, 1 = limited, 2 = full
+		};
+
 		// control\diagnostics (s2.3)
 		struct Status
 		{
@@ -75,6 +83,7 @@ namespace Vpv
 		Led led;
 		Calibration calibration;
 		SourceAnalysis sourceAnalysis;
+		Capture capture;
 		Status status;
 	};
 }

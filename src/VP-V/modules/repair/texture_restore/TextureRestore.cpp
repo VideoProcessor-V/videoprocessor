@@ -1,6 +1,7 @@
 #include <pch.h>
 #include "TextureRestore.h"
 
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
@@ -243,132 +244,7 @@ if (t.x < ts.x && t.y < ts.y) {
 }
 )GLSL";
 
-		// Visible fallback band-energy pass when kP11RegionBlockStats is unavailable/mismatched (Rule 4).
-		const char* const BAND_FALLBACK_HEADER = R"GLSL(
-#define CH 16
-#define AP (CH + 2 * R1)
-#define SB (TPX / 4)
-shared float s_y[AP * AP];
-shared float s_h[AP * CH];
-shared vec4 s_px[CH * CH];
-shared float s_pc[CH * CH];
-shared vec4 s_sub[16];
-shared float s_subc[16];
-shared float s_cnt[16];
-float quiet_mean(float e[16])
-{
-    bool taken[16];
-    for (int i = 0; i < 16; i++) taken[i] = false;
-    float sum = 0.0;
-    float k = 0.0;
-    for (int pick = 0; pick < QUIET; pick++) {
-        int best = -1;
-        for (int i = 0; i < 16; i++)
-            if (!taken[i] && e[i] >= 0.0 && (best < 0 || e[i] < e[best])) best = i;
-        if (best < 0) break;
-        taken[best] = true;
-        sum += e[best];
-        k += 1.0;
-    }
-    return k > 0.0 ? sum / k : 0.0;
-}
-)GLSL";
-		const char* const BAND_FALLBACK_BODY = R"GLSL(
-ivec2 tile = ivec2(gl_WorkGroupID.xy);
-uint li = gl_LocalInvocationIndex;
-ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-ivec2 sz = textureSize(src, 0);
-ivec2 hi = sz - ivec2(1);
-ivec2 torg = tile * TPX;
-if (li < 16u) { s_sub[li] = vec4(0.0); s_subc[li] = 0.0; s_cnt[li] = 0.0; }
-for (int cy = 0; cy < TPX; cy += CH) {
-    for (int cx = 0; cx < TPX; cx += CH) {
-        ivec2 org = torg + ivec2(cx, cy);
-        barrier();
-        for (uint i = li; i < uint(AP * AP); i += 256u)
-            s_y[i] = tr_finite(texelFetch(src, clamp(org - ivec2(R1) + ivec2(int(i % uint(AP)), int(i / uint(AP))), PIC_LO(hi), PIC_HI(hi)), 0).r);
-        barrier();
-        for (uint i = li; i < uint(AP * CH); i += 256u) {
-            int r = int(i / uint(CH)), c = int(i % uint(CH));
-            float acc = 0.0;
-            for (int k = -R1; k <= R1; k++) acc += w1(k) * s_y[r * AP + c + R1 + k];
-            s_h[i] = acc;
-        }
-        barrier();
-        {
-            ivec2 p = org + lid;
-            float g1 = 0.0;
-            for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_h[(lid.y + R1 + k) * CH + lid.x];
-            float y = s_y[(lid.y + R1) * AP + lid.x + R1];
-            vec2 l = low_at(p);
-            float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y;
-            bool inside = p.x < sz.x && p.y < sz.y && cx + lid.x < TPX && cy + lid.y < TPX && PIC_IN(p);
-            s_px[li] = inside ? vec4(d1 * d1, d2 * d2, d3 * d3, l.x) : vec4(-1.0);
-            float chg = 0.0;
-#ifdef PREV
-            vec2 pp = vec2(p) + vec2(0.5);
-#ifdef FIELD
-            pp -= vec_at(pp);
-#endif
-            float dc = l.x - low_prev_at(pp);
-            chg = dc * dc;
-#endif
-            s_pc[li] = chg;
-        }
-        barrier();
-        if (li < 16u) {
-            int sx = int(li % 4u), sy = int(li / 4u);
-            int x0 = max(sx * SB, cx), x1 = min(sx * SB + SB, cx + CH);
-            int y0 = max(sy * SB, cy), y1 = min(sy * SB + SB, cy + CH);
-            vec4 acc = s_sub[li];
-            float accc = s_subc[li];
-            float n = s_cnt[li];
-            for (int yy = y0; yy < y1; yy++)
-                for (int xx = x0; xx < x1; xx++) {
-                    int k = (yy - cy) * CH + (xx - cx);
-                    vec4 v = s_px[k];
-                    if (v.x >= 0.0) { acc += v; accc += s_pc[k]; n += 1.0; }
-                }
-            s_sub[li] = acc;
-            s_subc[li] = accc;
-            s_cnt[li] = n;
-        }
-    }
-}
-barrier();
-if (li == 0u) {
-    vec4 tot = vec4(0.0);
-    float totc = 0.0;
-    float n = 0.0;
-    float e1[16];
-    float e2[16];
-    for (int i = 0; i < 16; i++) {
-        tot += s_sub[i];
-        totc += s_subc[i];
-        n += s_cnt[i];
-        e1[i] = s_cnt[i] > 0.0 ? s_sub[i].x / s_cnt[i] : -1.0;
-        e2[i] = s_cnt[i] > 0.0 ? s_sub[i].y / s_cnt[i] : -1.0;
-    }
-    if (n <= 0.0) {
-        // W23-IR-H1: tile wholly outside active picture (black bar) -> sentinel -1.0 so GRAIN_BODY & REF_BODY skip it.
-        imageStore(stats_a, tile, vec4(0.0));
-        imageStore(stats_b, tile, vec4(-1.0, -1.0, 0.0, 0.0));
-    } else {
-        imageStore(stats_a, tile, tot / n);
-        imageStore(stats_b, tile, vec4(quiet_mean(e1), quiet_mean(e2), totc / n, 1.0));
-    }
-}
-)GLSL";
-
-		// W4-4 (U1 cleanup): retired private GRAIN_BODY neighbourhood-minimum estimator. When shared P11 re_s4.w is
-		// absent, emit the neutral sentinel (-1) so REF_BODY holds unit gain (1, 1, 1, 0) visibly without running a
-		// private backup grain estimator; default output when P11 re_s4 is present stays 100% bit-identical.
-		const char* const GRAIN_ABSENT_BODY = R"GLSL(
-ivec2 t = ivec2(gl_GlobalInvocationID.xy);
-ivec2 ts = imageSize(grain_out);
-if (t.x < ts.x && t.y < ts.y)
-    imageStore(grain_out, t, vec4(-1.0, -1.0, 0.0, 0.0));
-)GLSL";
+		// W6-CARBON BLOCKER-01: BAND_FALLBACK_HEADER/BODY and GRAIN_ABSENT_BODY removed; Apply gates off early before any GPU pass when shared P11 (with re_s4) is unavailable.
 
 		// The previous frame's position of a tile's content (FIELD: the de-judder's vector at the
 		// tile centre, native px; false = an untrusted block) and bilinear reads of tile grids.
@@ -596,15 +472,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			return nullptr;
 		}
 
-		pl_fmt StorableLike(pl_gpu gpu, pl_fmt like)
-		{
-			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
-			// At least 16 bits: the restored detail is finer than an 8-bit code.
-			if (like && (like->caps & caps) == caps && like->component_depth[0] >= 16) return like;
-			const int n = like ? like->num_components : 1;
-			pl_fmt f = pl_find_fmt(gpu, PL_FMT_UNORM, n, 16, 16, caps);
-			return f ? f : pl_find_fmt(gpu, PL_FMT_FLOAT, n, 16, 16, caps);
-		}
+		pl_fmt StorableLike(pl_gpu gpu, pl_fmt like) { return VpvGpu::StorableLike(gpu, like); }
 
 		pl_shader_desc Sampled(const char* name, pl_tex tex)
 		{
@@ -717,6 +585,11 @@ if (p.x < sz.x && p.y < sz.y) {
 				why = "input plane modified by upstream entrance stage (pipelineStage > 0)";
 				return false;
 			}
+			if (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0))
+			{
+				why = "input plane rescaled relative to native P11 grid (ScalingRebase active)";
+				return false;
+			}
 			int picBounds[4] = {};
 			if (PictureBounds(params.picture, w, h, picBounds))
 			{
@@ -793,7 +666,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		pl_tex out = nullptr, half = nullptr, tmp = nullptr, low[2] = {};
 		pl_tex lowRepeat = nullptr;                                    // a repeat's own low bands (F7)
 		pl_tex fOut = nullptr, fHalf = nullptr, fTmp = nullptr, fLow = nullptr;   // ApplyForeign's
-		pl_tex statsA = nullptr, statsB = nullptr, grain = nullptr, ref[2] = {}, gains = nullptr;
+		pl_tex statsA = nullptr, grain = nullptr, ref[2] = {}, gains = nullptr;
 		int cur = 0;                // low / ref of the last frame that advanced
 		bool have = false, forget = false;
 		uint64_t sequence = 0;
@@ -826,7 +699,7 @@ if (p.x < sz.x && p.y < sz.y) {
 	{
 		if (impl && gpu)
 		{
-			for (pl_tex* t : { &impl->out, &impl->half, &impl->tmp, &impl->low[0], &impl->low[1], &impl->statsA, &impl->statsB,
+			for (pl_tex* t : { &impl->out, &impl->half, &impl->tmp, &impl->low[0], &impl->low[1], &impl->statsA,
 				&impl->grain, &impl->ref[0], &impl->ref[1], &impl->gains,
 				&impl->lowRepeat, &impl->fOut, &impl->fHalf, &impl->fTmp, &impl->fLow })
 				if (*t) pl_tex_destroy(gpu, t);
@@ -999,6 +872,23 @@ if (p.x < sz.x && p.y < sz.y) {
 		const bool sameSize = m.have && w == m.w && h == m.h && T == m.tile;
 		const bool repeat = sameSize && !m.forget && params.sequence != 0 && params.sequence == m.sequence;
 		const bool restartAll = !repeat && (!m.have || !sameSize || m.forget || params.sequence == 0 || params.sequence != m.sequence + 1);
+		// W6-CARBON BLOCKER-01: acquire shared P11 (with re_s4) BEFORE allocating any textures or dispatching any GPU passes.
+		// When shared P11 is unavailable/declined, gate off cleanly (0 GPU passes, preserve m.have/ref state across transient misses).
+		VpSkeleton::AcquireResult memoP11;
+		VpLaneProducts::P11BandTextures p11Tex;
+		int p11Block = 0;
+		std::string p11Why;
+		if (!repeat)
+		{
+			const bool useP11 = TryAcquireP11Bands(params, w, h, upstreamModified, memoP11, p11Tex, p11Block, p11Why);
+			if (!useP11 || p11Tex.s4 == nullptr)
+			{
+				++p11EnergyFallbacks;
+				lastP11EnergyFallback = useP11 ? "P11 re_s4 absent: inactive (neutral gain; shared P11 unavailable)" : p11Why;
+				result = source;
+				return true;
+			}
+		}
 		const int hw = (w + 1) / 2, hh = (h + 1) / 2;
 		const pl_fmt f4 = FloatFormat(gpu, 4), f2 = FloatFormat(gpu, 2), f1 = FloatFormat(gpu, 1);
 		auto fail = [&](const char* what) {
@@ -1036,7 +926,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			halfTex = m.half;
 			tmpTex = m.tmp;
 		}
-		if (!Ensure(gpu, m.statsA, tw, th, f4) || !Ensure(gpu, m.statsB, tw, th, f4) ||
+		if (!Ensure(gpu, m.statsA, tw, th, f4) ||
 			!Ensure(gpu, m.grain, tw, th, f4) || !Ensure(gpu, m.ref[0], tw, th, f4) || !Ensure(gpu, m.ref[1], tw, th, f4) ||
 			!Ensure(gpu, m.gains, tw, th, f4))
 			return fail("no float texture for the tile statistics");
@@ -1135,19 +1025,11 @@ if (p.x < sz.x && p.y < sz.y) {
 			const std::string fieldDef = useField ? "#define FIELD 1\n" : "";
 			const std::string lowDef = "#define LOWN " + Num(kLowChangeNoise) + "\n";
 
-			// 4-5: Band energies from shared P11 (kP11RegionBlockStats: re_s2 = (e1, e2, e3, off_lap), re_s4.w = N),
-			// or visible fallback pass when P11 is unavailable/declined/mismatched (15c C3b, Rule 4).
-			VpSkeleton::AcquireResult memoP11;
-			VpLaneProducts::P11BandTextures p11Tex;
-			int p11Block = 0;
-			std::string p11Why;
-			const bool useP11 = TryAcquireP11Bands(params, w, h, upstreamModified, memoP11, p11Tex, p11Block, p11Why);
-			bool needGrainPass = true;
-			if (useP11)
+			// 4-5: Band energies and grain level N from shared P11 (kP11RegionBlockStats: re_s2 + re_s4),
+			// pre-validated before any GPU pass at Apply entry (W6-CARBON BLOCKER-01).
 			{
 				++p11EnergyHits;
 				lastP11EnergyFallback.clear();
-				const bool haveS4 = p11Tex.s4 != nullptr;
 				const int planeSz[2] = { w, h };
 				const int p11Grid[2] = { p11Tex.s2->params.w, p11Tex.s2->params.h };
 				const double codeStep = cu * std::pow(2.0, params.colorDepth - 10);
@@ -1155,14 +1037,14 @@ if (p.x < sz.x && p.y < sz.y) {
 				float n1Share = 0.0f, n2Share = 0.0f;
 				BandWhiteShares(scale, n1Share, n2Share);
 				const std::string header = tileDef + fieldDef + (restartAll ? "" : "#define PREV 1\n")
-					+ (haveS4 ? "#define HAVE_P11_S4 1\n" : "") + picDef + LOW_PREV_FIELD_GLSL;
+					+ "#define HAVE_P11_S4 1\n" + picDef + LOW_PREV_FIELD_GLSL;
 				pl_shader_desc d[7];
 				int nd = 0;
 				d[nd++] = Sampled("p11_s2", p11Tex.s2);
 				d[nd++] = Sampled("low", low);
 				d[nd++] = Storage("stats_a", m.statsA);
-				d[nd++] = Storage(haveS4 ? "grain_out" : "stats_b", haveS4 ? m.grain : m.statsB);
-				if (haveS4) d[nd++] = Sampled("p11_s4", p11Tex.s4);
+				d[nd++] = Storage("grain_out", m.grain);
+				d[nd++] = Sampled("p11_s4", p11Tex.s4);
 				if (!restartAll) d[nd++] = Sampled("low_prev", m.low[m.cur]);
 				if (useField) d[nd++] = Sampled("field", params.field);
 				pl_shader_var v[7];
@@ -1171,51 +1053,12 @@ if (p.x < sz.x && p.y < sz.y) {
 				v[nv++] = { pl_var_ivec2("p11_grid"), p11Grid, true };
 				v[nv++] = { pl_var_int("p11_block"), &p11Block, true };
 				v[nv++] = { pl_var_float("p11_e_scale"), &p11EScale, true };
-				if (haveS4)
-				{
-					v[nv++] = { pl_var_float("n1_share"), &n1Share, true };
-					v[nv++] = { pl_var_float("n2_share"), &n2Share, true };
-				}
+				v[nv++] = { pl_var_float("n1_share"), &n1Share, true };
+				v[nv++] = { pl_var_float("n2_share"), &n2Share, true };
 				if (useField) v[nv++] = { pl_var_vec2("to_field"), toField, true };
 				if (!Pass(dispatch, "VideoProcessor texture restore: P11 band energies", header, P11_INGEST_BODY, d, nd, v, nv,
 					(tw + 15) / 16, (th + 15) / 16, 0))
 					return fail("the P11 band energy pass failed");
-				needGrainPass = !haveS4;
-			}
-			else
-			{
-				++p11EnergyFallbacks;
-				lastP11EnergyFallback = p11Why;
-				const std::string header = tileDef + fieldDef + (restartAll ? "" : "#define PREV 1\n") + "#define QUIET " +
-					std::to_string(kQuietSubBlocks) + "\n" + picDef + FINITE_GLSL + w1 + LOW_AT_GLSL + LOW_PREV_FIELD_GLSL + BAND_FALLBACK_HEADER;
-				const int ap = 16 + 2 * r1;
-				const size_t shmem = sizeof(float) * (ap * ap + ap * 16 + 256 * 4 + 256 + 16 * 4 + 16 + 16);
-				pl_shader_desc d[6];
-				int nd = 0;
-				d[nd++] = Sampled("src", luma);
-				d[nd++] = Sampled("low", low);
-				d[nd++] = Storage("stats_a", m.statsA);
-				d[nd++] = Storage("stats_b", m.statsB);
-				if (!restartAll) d[nd++] = Sampled("low_prev", m.low[m.cur]);
-				if (useField) d[nd++] = Sampled("field", params.field);
-				pl_shader_var v[1];
-				int nv = 0;
-				if (useField) v[nv++] = { pl_var_vec2("to_field"), toField, true };
-				if (!Pass(dispatch, "VideoProcessor texture restore: band energy fallback", header, BAND_FALLBACK_BODY, d, nd, v, nv, tw, th, shmem))
-					return fail("the statistics pass failed");
-			}
-			// 5: W4-4 (U1 cleanup): when P11 re_s4.w is absent, never run a private backup estimator;
-			// emit neutral unit-gain tiles visibly (default output with P11 re_s4 present is bit-identical).
-			if (needGrainPass)
-			{
-				if (useP11)
-				{
-					++p11EnergyFallbacks;
-					lastP11EnergyFallback = "P11 re_s4 absent: neutral unit-gain fallback";
-				}
-				const pl_shader_desc d[1] = { Storage("grain_out", m.grain) };
-				if (!Pass(dispatch, "VideoProcessor texture restore: neutral fallback", std::string(), GRAIN_ABSENT_BODY, d, 1, nullptr, 0, (tw + 15) / 16, (th + 15) / 16, 0))
-					return fail("the neutral fallback pass failed");
 			}
 			// 6: REF (restart_all passed directly as a uniform; legacy 1x1 FRAME pass retired).
 			{
