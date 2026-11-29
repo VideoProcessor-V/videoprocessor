@@ -398,6 +398,58 @@ namespace VideoProcessorTest
 			Assert::IsTrue(HardwarePrerequisites::Required(HP::Projector));
 		}
 
+		// W6 fix B2 (S2, tests-tools M4): the HDR PQ calibration leg's prerequisite (Kind::PqOutput, SKIP-NO-PQ-OUTPUT) is armed by
+		// VP_TEST_REQUIRE_HARDWARE=1, which the chain gate sets, so an SDR-only output fails the leg there (listed as the known failure
+		// S5-HIGH-01) instead of passing silently. The peripheral variables do not arm it, and it does not arm the peripherals.
+		TEST_METHOD(PqOutputPrerequisiteFailsUnderTheHardwareGate)
+		{
+			using HP = HardwarePrerequisites::Kind;
+			Assert::AreEqual(std::string("SKIP-NO-PQ-OUTPUT"), std::string(HardwarePrerequisites::KindMarker(HP::PqOutput)));
+			Assert::AreEqual(std::string("VP_TEST_REQUIRE_HARDWARE"), std::string(HardwarePrerequisites::KindEnvName(HP::PqOutput)));
+
+			struct EnvGuard
+			{
+				const char* name;
+				bool had = false;
+				std::string saved;
+				explicit EnvGuard(const char* n) : name(n)
+				{
+					char* v = nullptr;
+					size_t sz = 0;
+					if (_dupenv_s(&v, &sz, name) == 0 && v) { had = true; saved = v; }
+					std::free(v);
+					_putenv_s(name, "");
+				}
+				~EnvGuard() { _putenv_s(name, had ? saved.c_str() : ""); }
+				void Set(const char* v) { _putenv_s(name, v); }
+			};
+
+			EnvGuard all("VP_TEST_REQUIRE_ALL");
+			EnvGuard hw("VP_TEST_REQUIRE_HARDWARE");
+			EnvGuard gpu("VP_TEST_REQUIRE_GPU");
+			EnvGuard meter("VP_TEST_REQUIRE_METER");
+			EnvGuard proj("VP_TEST_REQUIRE_PROJECTOR");
+
+			Assert::IsFalse(HardwarePrerequisites::Required(HP::PqOutput), L"an ordinary run only logs SKIP-NO-PQ-OUTPUT");
+			Assert::IsTrue(HardwarePrerequisites::RequireOrSkip(HP::PqOutput, "PqOutputPrerequisiteFailsUnderTheHardwareGate", true, "met"),
+				L"a PQ output runs the leg");
+			Assert::IsFalse(HardwarePrerequisites::RequireOrSkip(HP::PqOutput, "PqOutputPrerequisiteFailsUnderTheHardwareGate", false,
+				"CPU proof: not PQ"), L"an SDR output skips the leg on an ordinary run");
+			hw.Set("1");
+			Assert::IsTrue(HardwarePrerequisites::Required(HP::PqOutput), L"the chain gate's VP_TEST_REQUIRE_HARDWARE=1 arms Kind::PqOutput");
+			Assert::IsFalse(HardwarePrerequisites::Required(HP::Meter), L"and still not the optional meter");
+			hw.Set("");
+			gpu.Set("1");
+			meter.Set("1");
+			proj.Set("1");
+			Assert::IsFalse(HardwarePrerequisites::Required(HP::PqOutput), L"VP_TEST_REQUIRE_GPU / METER / PROJECTOR do not arm it");
+			gpu.Set("");
+			meter.Set("");
+			proj.Set("");
+			all.Set("1");
+			Assert::IsTrue(HardwarePrerequisites::Required(HP::PqOutput), L"VP_TEST_REQUIRE_ALL=1 arms it");
+		}
+
 		// GEM-196: SpotreadMeter::Read() while in State::WaitingPrompt must loop
 		// iteratively over NeedsCalibration / CalibrationComplete under one shared
 		// readTimeoutSeconds deadline (never recursing and resetting the deadline),

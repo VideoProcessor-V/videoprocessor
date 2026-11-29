@@ -49,6 +49,7 @@ namespace HardwarePrerequisites
 		case Kind::ParkedNets: return EnvIsOne("VP_TEST_REQUIRE_NETS");
 		case Kind::Baseline:
 		case Kind::BaselineIncompatible: return EnvIsOne("VP_TEST_REQUIRE_HARDWARE");
+		case Kind::PqOutput: return EnvIsOne("VP_TEST_REQUIRE_HARDWARE");
 		}
 		return false;
 	}
@@ -67,6 +68,7 @@ namespace HardwarePrerequisites
 		case Kind::ParkedNets: return "SKIP-PARKED-NETS"; // owner-parked neural-net tests; check_trx_coverage counts it as not executed
 		case Kind::Baseline: return "SKIP-NO-BASELINE"; // run_chain_gate.ps1 lists it under $gpuEvidence (fails the gate)
 		case Kind::BaselineIncompatible: return "SKIP-INCOMPATIBLE-BASELINE"; // likewise
+		case Kind::PqOutput: return "SKIP-NO-PQ-OUTPUT"; // fails under VP_TEST_REQUIRE_HARDWARE; the gate lists the leg as a known failure
 		}
 		return "SKIP";
 	}
@@ -85,6 +87,7 @@ namespace HardwarePrerequisites
 		case Kind::ParkedNets: return "VP_TEST_REQUIRE_NETS";
 		case Kind::Baseline:
 		case Kind::BaselineIncompatible: return "VP_TEST_REQUIRE_HARDWARE";
+		case Kind::PqOutput: return "VP_TEST_REQUIRE_HARDWARE";
 		}
 		return "VP_TEST_REQUIRE_ALL";
 	}

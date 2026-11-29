@@ -21,7 +21,10 @@ namespace HardwarePrerequisites
 	// Baseline / BaselineIncompatible (W6 fix A1): a reference renderer DLL that an identity test compares against is
 	// missing (SKIP-NO-BASELINE) or cannot be driven by this build's plugin API (SKIP-INCOMPATIBLE-BASELINE). Both are
 	// armed by VP_TEST_REQUIRE_HARDWARE=1 (the chain gate), unlike Corpus, which means an optional input is absent.
-	enum class Kind { Hardware, Gpu, Meter, Projector, Footage, Corpus, Bench, ParkedNets, Baseline, BaselineIncompatible };
+	// PqOutput (W6 fix B2, S2 / tests-tools M4): the renderer's output is not a PQ (HDR10) target, so a PQ leg cannot reach its
+	// subject (SKIP-NO-PQ-OUTPUT). Armed by VP_TEST_REQUIRE_HARDWARE=1 (the chain gate), where the failing leg is a listed known
+	// failure tied to its finding (run_chain_gate.ps1 $knownFailures), never a silent pass.
+	enum class Kind { Hardware, Gpu, Meter, Projector, Footage, Corpus, Bench, ParkedNets, Baseline, BaselineIncompatible, PqOutput };
 
 	// The sustained 4K60 converter budgets are set for the machines VP runs on (the laptop
 	// has 16 logical processors, the cinema PC more); below this count the CPU class cannot
