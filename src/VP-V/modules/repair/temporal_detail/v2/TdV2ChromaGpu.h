@@ -4281,6 +4281,9 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		const std::vector<uint8_t>* explicitFocusChangeCells = nullptr;
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr;
 		const std::vector<uint8_t>* bokehFineSkipCells = nullptr; // TD pkg B: luma L+M bokeh H-skip cells (cellPriorTex focusBits bit2)
+		// TD pkg J (M2): the luma's per-cell bokeh H confidence (texture 2*cw x ch RGBA32F .w at cw + cx, or vector). SCAFFOLD.
+		pl_tex lumaBokehFocusConfTex = nullptr;
+		const std::vector<double>* lumaBokehFocusConf = nullptr;
 		const std::vector<uint8_t>* faceMask = nullptr;
 		const std::vector<uint8_t>* fastObjectMask = nullptr; // Pass 4 optional per-cell (cw * ch) hard-0 fast-object veto hook
 
@@ -6937,6 +6940,7 @@ float td_huber_taper(float diffSq, float diagC)
 			pl_tex cellWeights = nullptr;    // GpuFrameOutput::lumaCellWeightsTex (3*cw x ch RGBA32F)
 			pl_tex cellDiagC = nullptr;      // GpuFrameOutput::lumaCellDiagCTex (3*cw x ch RGBA32F)
 			pl_tex cellDiagFlags = nullptr;  // GpuFrameOutput::lumaCellDiagFlagsTex (cw x ch RGBA32F)
+			pl_tex bokehFocusConf = nullptr; // TD pkg J: GpuFrameOutput::lumaBokehFocusConfTex (2*cw x ch RGBA32F, .w at cw + cx)
 		};
 
 		// WARP-testable CPU-plane wrapper routing strictly through ProcessChromaGpu (for direct parity testing!).

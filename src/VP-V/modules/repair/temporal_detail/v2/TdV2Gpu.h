@@ -79,6 +79,10 @@ namespace Gpu
 		// cell-diagnostic readback, cell_diag_flags.x == 1). TD pkg G2: EMPTY on the zero-copy path (no readback): hand the
 		// chroma engine GpuFrameOutput::lumaCellDiagFlagsTex instead.
 		std::vector<uint8_t> focusChangeCells;
+		// TD pkg J (M2 / M5) SCAFFOLD: GPU twins of FrameProcessResult::bokehFocusConf / focusStandInFeedCells (not filled yet).
+		std::vector<double> bokehFocusConf;
+		size_t focusStandInFeedCells = 0;
+		size_t focusStandInFeedUsedCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
 		size_t a2InvalidCells = 0;
@@ -275,6 +279,8 @@ namespace Gpu
 		// TD pkg G2: filled by ProcessFrameGpu with the per-cell diag flags it wrote (diagFlagsTex, else the engine's persistent
 		// copy; cw x ch RGBA32F, .x == 1 = luma focus change) for ChromaGpuInput::lumaCellDiagFlagsTex (no readback).
 		pl_tex lumaCellDiagFlagsTex = nullptr;
+		// TD pkg J (M2) SCAFFOLD: the luma's per-cell bokeh H confidence texture (not filled yet).
+		pl_tex lumaBokehFocusConfTex = nullptr;
 
 		// When true, reads back tiny cell-grid diagnostics to populate counters, tdMaps, and StandInRegistry.
 		// When false (zero-copy realtime render loop), performs ZERO GPU->CPU downloads!
@@ -287,6 +293,8 @@ namespace Gpu
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
 		size_t focusVetoCells = 0;
+		size_t focusStandInFeedCells = 0;        // TD pkg J (M5) SCAFFOLD
+		size_t focusStandInFeedUsedCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
 		size_t a2InvalidCells = 0;

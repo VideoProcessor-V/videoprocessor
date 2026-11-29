@@ -76,6 +76,7 @@ namespace TdV2
 		AnchorHomographyChainAbsent,    // TD-ANCHOR-H (audit MEDIUM-1): live anchor wants H but no valid P7 step chain -> vectors
 		ChromaFocusMapAbsent,           // TD pkg G2: focus-change map empty / wrong size (or luma map absent) -> chroma own detector
 		ChromaFocusOwnDetectorOff,      // TD pkg G2: chroma rack focus on the luma cells only (FollowLuma or lean luma reuse)
+		ChromaBokehConfInvalid,         // TD pkg J (M2): luma bokeh focus confidence given but wrong size -> binary skip cells only
 		Count
 	};
 
@@ -201,7 +202,9 @@ namespace TdV2
 			{ StandInKind::ChromaFocusMapAbsent, "td.chroma.focus_map_absent",
 			  "chroma rack focus: focus-change map missing or wrong size (chroma's own detector used)", "A cell-grid focus-change map (explicit, or the luma engine's cells / texture)" },
 			{ StandInKind::ChromaFocusOwnDetectorOff, "td.chroma.focus_own_off",
-			  "chroma rack focus: luma cells only (chroma's own detector off; colour-only focus changes not seen)", "Chroma own rack-focus detector (chromaFocusChangeSource Own / LumaOrChroma)" }
+			  "chroma rack focus: luma cells only (chroma's own detector off; colour-only focus changes not seen)", "Chroma own rack-focus detector (chromaFocusChangeSource Own / LumaOrChroma)" },
+			{ StandInKind::ChromaBokehConfInvalid, "td.chroma.bokeh_conf_invalid",
+			  "chroma bokeh: luma focus confidence wrong size (graded H law off; binary skip cells only)", "The luma engine's per-cell bokehFocusConf (vector or GPU texture) on the chroma cell grid" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))

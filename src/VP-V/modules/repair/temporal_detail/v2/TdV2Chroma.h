@@ -1923,6 +1923,11 @@ namespace TdV2
 		// Under the L+M bokeh rule (skipFineBandInBokeh or LowMidCellOnly) non-zero cells keep L + M and veto H
 		// (Layer-4 add-back skipped), exactly as the luma did; chroma runs no second focus detector for this.
 		const std::vector<uint8_t>* bokehFineSkipCells = nullptr;
+		// TD pkg J (M2): optional luma per-cell bokeh H confidence (cellsW * cellsH; FrameProcessResult / GpuProcessResult::
+		// bokehFocusConf). SCAFFOLD: not read yet.
+		const std::vector<double>* lumaBokehFocusConf = nullptr;
+		// TD pkg J (M2) diagnostics: fill ChromaProcessResult::hWeightSumCb / Cr (final per-cell H weight sums). Off = empty.
+		bool exportHWeightSums = false;
 		// TD pkg G2: optional luma focus-change cells (cellsW * cellsH; FrameProcessResult / GpuProcessResult::focusChangeCells),
 		// read under Config::chromaFocusChangeSource LumaOrChroma / FollowLuma and lean luma reuse. Separate from
 		// explicitFocusChangeCells (a caller / master map that replaces detection). Empty or wrong size = no map (visible).
@@ -1995,6 +2000,9 @@ namespace TdV2
 		// and whether the chroma's own D3 detector ran this frame.
 		std::vector<uint8_t> focusChangeCells;
 		bool ownFocusDetectorRan = false;
+		// TD pkg J (M2) diagnostics (ChromaProcessInput::exportHWeightSums): final per-cell H-band weight sums, Cb / Cr.
+		std::vector<double> hWeightSumCb;
+		std::vector<double> hWeightSumCr;
 	};
 
 	// ---- TD pkg G2: one focus-change source plan for BOTH chroma engines (CPU TdV2ChromaEngine, GPU TdV2ChromaGpuEngine) ----
@@ -4688,6 +4696,16 @@ namespace TdV2
 							}
 						}
 					}
+				}
+
+				// TD pkg J (M2) diagnostics: the final per-cell H weight sum of this channel (opt-in, tests / harness).
+				if (in.exportHWeightSums)
+				{
+					std::vector<double>& hw = isCb ? res.hWeightSumCb : res.hWeightSumCr;
+					hw.assign(numCells, 0.0);
+					for (int k = 0; k < K; ++k)
+						for (size_t ci = 0; ci < numCells; ++ci)
+							hw[ci] += cellW[2][k][ci];
 				}
 
 				// Q5(b) integration: exclude crushed-black zero-energy flat blocks strictly by measured fine-band
