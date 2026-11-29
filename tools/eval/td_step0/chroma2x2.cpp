@@ -21,7 +21,7 @@
 //
 // Build against an r2/fix-scaler export (its src first on the include path): build_chroma2x2.cmd <export root> <out dir>.
 // Usage: chroma2x2.exe <cfg>   (key=value lines: ffmpeg, truth, master, master_av1, width, height, window_start, window_len,
-//        out, arms (dump names), cflr_arms, shift_x, shift_y, threads)
+//        out, arms (dump names), cflr_arms, recv_arm (default Off+c2x2), shift_x, shift_y, threads)
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCfl.h>
 
 #include <windows.h>
@@ -232,6 +232,7 @@ int main(int argc, char** argv)
 	const int W = kv.I("width", 1920), H = kv.I("height", 1080), ws = kv.I("window_start", 120), wl = kv.I("window_len", 120);
 	const double sx = kv.D("shift_x", 0.0), sy = kv.D("shift_y", 0.0);
 	const std::vector<std::string> arms = SplitList(kv.S("arms")), cflrArms = SplitList(kv.S("cflr_arms"));
+	const std::string recvArm = kv.S("recv_arm", "Off+c2x2");   // the dump whose luma is the RECEIVED luma (cflr guide)
 	const int cw = (W + kCellPx - 1) / kCellPx, ch = (H + kCellPx - 1) / kCellPx;
 	const std::string dumps = out + "\\c2x2";
 	std::FILE* logf = std::fopen((dumps + "\\chroma2x2.log").c_str(), "a");
@@ -286,7 +287,7 @@ int main(int argc, char** argv)
 		{
 			Job j; j.name = a;
 			if (!ReadDump(dumps + "\\" + a + "\\" + std::to_string(t) + ".bin", j.kind, j.y, j.cb, j.cr)) { LOG("frame %d: no dump for %s", t, a.c_str()); continue; }
-			if (a == "Off") recvY = j.y;
+			if (a == recvArm) recvY = j.y;
 			j.cflr = std::find(cflrArms.begin(), cflrArms.end(), a) != cflrArms.end();
 			jobs.push_back(std::move(j));
 		}
