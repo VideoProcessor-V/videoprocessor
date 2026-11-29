@@ -173,84 +173,16 @@ namespace TdV2GpuWarpNs
 		return std::nearbyint(v / step) * step;
 	}
 
-	// Exact SC-05 half-res L-band operator (2x2 area downsample -> HalfSigma(kSigmaBase) separable Gaussian -> bilinear upsample,
-	// mirroring kPass1HalfH/kPass1HalfV/td_sample_half_ld3 in TdV2Shaders.h) to derive SC-05 transfer error bounds from physics.
+	// SC-05 half-res L-band operator for the H7a / H7b transfer bounds. TD pkg G2 (audit L2): the production CPU twin of the GPU
+	// compact split (TdV2ReferenceEngine.h HalfResLowBandSplit) instead of a test-side copy of it.
 	static TdV2Plane ComputeSc05HalfResLBand(const TdV2Plane& src, const ActiveRect& active)
 	{
-		const int w = src.w;
-		const int h = src.h;
-		TdV2Plane out(w, h, 0.0);
-		const ActiveRect ar = active.ClampedTo(w, h);
+		TdV2Plane outL(src.w, src.h, 0.0), outD3(src.w, src.h, 0.0);
+		const ActiveRect ar = active.ClampedTo(src.w, src.h);
 		if (ar.Empty())
-			return out;
-		const int wHalf = (w + 1) / 2;
-		const int hHalf = (h + 1) / 2;
-		const int hax0 = (std::max)(0, (std::min)(wHalf, ar.x0 / 2));
-		const int hay0 = (std::max)(0, (std::min)(hHalf, ar.y0 / 2));
-		const int hax1 = (std::max)(hax0, (std::min)(wHalf, (ar.x1 + 1) / 2));
-		const int hay1 = (std::max)(hay0, (std::min)(hHalf, (ar.y1 + 1) / 2));
-		if (hax1 <= hax0 || hay1 <= hay0)
-			return out;
-
-		auto clampInt = [](int v, int lo, int hi) { return (std::max)(lo, (std::min)(hi, v)); };
-		TdV2Plane halfIn(wHalf, hHalf, 0.0);
-		for (int hy = hay0; hy < hay1; ++hy)
-		{
-			const int sy0 = clampInt(2 * hy,     ar.y0, ar.y1 - 1);
-			const int sy1 = clampInt(2 * hy + 1, ar.y0, ar.y1 - 1);
-			for (int hx = hax0; hx < hax1; ++hx)
-			{
-				const int sx0 = clampInt(2 * hx,     ar.x0, ar.x1 - 1);
-				const int sx1 = clampInt(2 * hx + 1, ar.x0, ar.x1 - 1);
-				halfIn.at(hx, hy) = 0.25 * (src.at(sx0, sy0) + src.at(sx1, sy0) + src.at(sx0, sy1) + src.at(sx1, sy1));
-			}
-		}
-
-		const double hsBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
-		const auto taps = VpUnit::BandFromBase::Taps<double>(hsBase, 3.0, true, 0.0);
-		const int rad = static_cast<int>(taps.size() / 2);
-
-		TdV2Plane halfTmp(wHalf, hHalf, 0.0);
-		for (int hy = hay0; hy < hay1; ++hy)
-		{
-			for (int hx = hax0; hx < hax1; ++hx)
-			{
-				double acc = 0.0;
-				for (int k = -rad; k <= rad; ++k)
-					acc += taps[static_cast<size_t>(k + rad)] * halfIn.at(clampInt(hx + k, hax0, hax1 - 1), hy);
-				halfTmp.at(hx, hy) = acc;
-			}
-		}
-		TdV2Plane halfL(wHalf, hHalf, 0.0);
-		for (int hy = hay0; hy < hay1; ++hy)
-		{
-			for (int hx = hax0; hx < hax1; ++hx)
-			{
-				double acc = 0.0;
-				for (int k = -rad; k <= rad; ++k)
-					acc += taps[static_cast<size_t>(k + rad)] * halfTmp.at(hx, clampInt(hy + k, hay0, hay1 - 1));
-				halfL.at(hx, hy) = acc;
-			}
-		}
-
-		for (int y = ar.y0; y < ar.y1; ++y)
-		{
-			const double uy = (std::max)(static_cast<double>(hay0), (std::min)(static_cast<double>(hay1 - 1), (static_cast<double>(y) + 0.5) * 0.5 - 0.5));
-			const int iy0 = clampInt(static_cast<int>(std::floor(uy)), hay0, hay1 - 1);
-			const int iy1 = clampInt(iy0 + 1, hay0, hay1 - 1);
-			const double fy = uy - static_cast<double>(iy0);
-			for (int x = ar.x0; x < ar.x1; ++x)
-			{
-				const double ux = (std::max)(static_cast<double>(hax0), (std::min)(static_cast<double>(hax1 - 1), (static_cast<double>(x) + 0.5) * 0.5 - 0.5));
-				const int ix0 = clampInt(static_cast<int>(std::floor(ux)), hax0, hax1 - 1);
-				const int ix1 = clampInt(ix0 + 1, hax0, hax1 - 1);
-				const double fx = ux - static_cast<double>(ix0);
-				const double v00 = halfL.at(ix0, iy0), v10 = halfL.at(ix1, iy0);
-				const double v01 = halfL.at(ix0, iy1), v11 = halfL.at(ix1, iy1);
-				out.at(x, y) = (v00 + (v10 - v00) * fx) * (1.0 - fy) + (v01 + (v11 - v01) * fx) * fy;
-			}
-		}
-		return out;
+			return outL;
+		HalfResLowBandSplit(src, ar, outL, outD3);
+		return outL;
 	}
 
 	// ---- Synthetic Physics Scene Generators (10-bit code domain) ----

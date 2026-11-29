@@ -792,6 +792,15 @@ namespace TdV2
 	//     or explicit focus-change flag, so static smooth curved skies & ramps are NEVER falsely vetoed.
 	//   - Matched-focus optical bokeh (`isExplicitBokeh`): supplied strictly by upstream kFocusMap id 32
 	//     (`explicitDefocusedCells`, Plan s1.4 L140) and governed by `cfg_.bokehMode`.
+	// TD pkg G2 (M1): optional per-cell pixel sets for EvaluateFocusGuardStandIn on a grid whose pixels do not tile the cells
+	// as cellPx x cellPx squares (coded chroma: the siting-aware coded -> luma-cell rule). Cell column cx owns the plane
+	// columns [x0[cx], x1[cx]) and cell row cy the rows [y0[cy], y1[cy]) (both clamped to the active rect); an empty range
+	// is a cell with no pixels. Null = the square cellPx grid (every luma caller).
+	struct FocusCellPixelRanges
+	{
+		std::vector<int> x0, x1, y0, y1;
+	};
+
 	inline std::vector<FocusCellInfo> EvaluateFocusGuardStandIn(
 		const ThreeBandPlanes& curBands,
 		const std::vector<ThreeBandPlanes>& refBands,
@@ -804,7 +813,8 @@ namespace TdV2
 		const std::vector<uint8_t>* explicitFocusChangeCells,
 		StandInRegistry* standIns,
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr,
-		const std::vector<double>* cellStepScales = nullptr)
+		const std::vector<double>* cellStepScales = nullptr,
+		const FocusCellPixelRanges* cellPixelRanges = nullptr)
 	{
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::FocusMapK32);
@@ -834,10 +844,13 @@ namespace TdV2
 
 		auto cellFocusRatio = [&](const ThreeBandPlanes& b, int cx, int cy, double& outTotalEnergy, double& outM2) -> double
 		{
-			const int x0 = (std::max)(ar.x0, cx * cellPx);
-			const int y0 = (std::max)(ar.y0, cy * cellPx);
-			const int x1 = (std::min)(ar.x1, (cx + 1) * cellPx);
-			const int y1 = (std::min)(ar.y1, (cy + 1) * cellPx);
+			// TD pkg G2 (M1): an explicit per-cell pixel set (coded chroma) replaces the square cellPx grid when supplied.
+			const FocusCellPixelRanges* pr = cellPixelRanges;
+			const size_t rx = static_cast<size_t>(cx), ry = static_cast<size_t>(cy);
+			const int x0 = (std::max)(ar.x0, pr ? (rx < pr->x0.size() ? pr->x0[rx] : 0) : cx * cellPx);
+			const int y0 = (std::max)(ar.y0, pr ? (ry < pr->y0.size() ? pr->y0[ry] : 0) : cy * cellPx);
+			const int x1 = (std::min)(ar.x1, pr ? (rx < pr->x1.size() ? pr->x1[rx] : 0) : (cx + 1) * cellPx);
+			const int y1 = (std::min)(ar.y1, pr ? (ry < pr->y1.size() ? pr->y1[ry] : 0) : (cy + 1) * cellPx);
 			double e2 = 0.0, e3 = 0.0;
 			size_t cnt = 0;
 			for (int y = y0; y < y1; ++y)
@@ -1107,8 +1120,8 @@ namespace TdV2
 		std::vector<uint8_t> bokehFineSkipCells;
 		size_t focusStandInFeedCells = 0;
 		// TD pkg G (CHR-MEDIUM-3 option b): per-cell luma rack-focus change (FocusCellInfo::focusChange, incl. an explicit
-		// luma map), always filled when the engine runs. With Config::chromaFollowsLumaFocusChange the caller passes it as
-		// ChromaProcessInput / ChromaGpuInput::explicitFocusChangeCells (then neither chroma engine runs its own detector).
+		// luma map), always filled when the engine runs. Under Config::chromaFocusChangeSource LumaOrChroma / FollowLuma
+		// (and lean luma reuse) the caller passes it as ChromaProcessInput / ChromaGpuInput::lumaFocusChangeCells (TD pkg G2).
 		std::vector<uint8_t> focusChangeCells;
 
 		// Step-0 harness diagnostics, filled only when FrameProcessInput::exportCellDiagnostics (else empty):
