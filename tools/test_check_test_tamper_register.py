@@ -1,0 +1,274 @@
+# Copyright(C) 2026 VP-V contributors
+# SPDX-License-Identifier: GPL-3.0-only
+"""B1 waiver register tests for tools/check_test_tamper.py (TEAM-RULES "Waivers", owner 11-29).
+
+Derived bar: the rule itself. A trailer waives only through a register entry read from the range tip plus a grant file
+waiver-grants/<ID>.md that holds "GRANT <ID>" and "Grantor: <grantor>". A legacy W2-W6 id waives only the shas it lists, and
+pre-register history (ancestors of LEGACY_BASE) keeps the old trailer rule. Every expected rc below follows from that rule,
+not from a measured run. The red cases (unregistered, no grant file, grant naming another id, legacy reuse, working-tree
+register, side-branch trailer) are rc 0 at 57f9a545a, where a trailer alone waives, and rc 1 here.
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+
+_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_test_tamper.py")
+_s = importlib.util.spec_from_file_location("check_test_tamper", _p)
+T = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(T)
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REAL_BASE = getattr(T, "LEGACY_BASE", "fc757b1bc985d8ddde84a31b970ef41c60dff705")
+REAL_TIP = getattr(T, "LEGACY_TIP", "57f9a545acec61dc501b1b905d4780afa2b43b1b")
+REG = "docs/audit/waiver-register.json"
+
+
+def committed_register():
+    """The register as committed at HEAD of this repository (the checker reads the tip commit, never the working tree)."""
+    text = subprocess.run(["git", "-C", REPO, "show", "HEAD:" + REG], capture_output=True, text=True, encoding="utf-8",
+                          check=True).stdout
+    return T.parse_register(text)
+
+
+def _rmtree(d):
+    def fix(func, path, _):
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    if "onexc" in shutil.rmtree.__code__.co_varnames:
+        shutil.rmtree(d, onexc=fix)
+    else:
+        shutil.rmtree(d, onerror=fix)
+
+
+class RegisterRepo(unittest.TestCase):
+    """A synthetic repository: c0 (root) - B (the synthetic LEGACY_BASE) - L1 (W2-W6 legacy commit, trailer WAIVER-OLD) -
+    P (the synthetic LEGACY_TIP); later commits are "after the landing" of the register."""
+
+    def setUp(self):
+        self._saved = (getattr(T, "LEGACY_BASE", None), getattr(T, "LEGACY_TIP", None))
+        self.r = tempfile.mkdtemp()
+        self.gate = tempfile.mkdtemp()
+        self._g("init", "-q")
+        os.makedirs(os.path.join(self.r, "tools"))
+        os.makedirs(os.path.join(self.r, "docs", "audit"))
+        self._write("tools/check_a.py", "x=0\n")
+        self.c0 = self._commit("root")
+        self._write("tools/check_a.py", "x=1\n")
+        self.base = self._commit("base (pre-register)\n\nWAIVER-PRE: old rule")
+        self._write("tools/check_a.py", "x=2\n")
+        self.l1 = self._commit("legacy W2-W6 edit\n\nWAIVER-OLD: legacy trailer")
+        self.tip = self._commit("seal", allow_empty=True)
+        T.LEGACY_BASE, T.LEGACY_TIP = self.base, self.tip
+        self.entries = [self._legacy("WAIVER-OLD", [self.l1]), self._granted("WAIVER-T-REG")]
+        self._grant("WAIVER-T-REG")
+        self._write_register()
+        self.land = self._commit("land register\n\nWAIVER-T-REG: test register commit")
+
+    def tearDown(self):
+        T.LEGACY_BASE, T.LEGACY_TIP = self._saved
+        for d in (self.r, self.gate):
+            _rmtree(d)
+
+    # helpers
+    def _g(self, *a):
+        return subprocess.run(["git", "-C", self.r, "-c", "user.name=t", "-c", "user.email=t@t"] + list(a),
+                              check=True, capture_output=True, text=True).stdout
+
+    def _write(self, rel, text):
+        with open(os.path.join(self.r, rel), "w", newline="\n") as fh:
+            fh.write(text)
+
+    def _commit(self, msg, allow_empty=False):
+        self._g("add", "-A")
+        self._g("commit", "-qm", msg, *(["--allow-empty"] if allow_empty else []))
+        return self._g("rev-parse", "HEAD").strip()
+
+    def _legacy(self, wid, shas, status="legacy - triaged (MECHANICAL)"):
+        return {"id": wid, "grantor": None, "date": "2026-11-20", "reason": "pre-register W2-W6", "finding": "triage",
+                "grant_record": None, "status": status, "commits": {s: status for s in shas}}
+
+    def _granted(self, wid, grantor="coordinator"):
+        return {"id": wid, "grantor": grantor, "date": "2026-11-29", "reason": "test", "finding": "test",
+                "grant_record": "waiver-grants/%s.md" % wid, "status": "granted"}
+
+    def _grant(self, wid, body=None):
+        os.makedirs(os.path.join(self.gate, "waiver-grants"), exist_ok=True)
+        with open(os.path.join(self.gate, "waiver-grants", wid + ".md"), "w") as fh:
+            fh.write(body if body is not None else "GRANT %s\nGrantor: coordinator (test), 2026-11-29\nBasis: test\n" % wid)
+
+    def _write_register(self):
+        with open(os.path.join(self.r, REG), "w", newline="\n") as fh:
+            json.dump({"legacy_range": {"base": self.base, "tip": self.tip}, "entries": self.entries}, fh, indent=1)
+
+    def _register_commit(self, *extra):
+        self.entries += list(extra)
+        self._write_register()
+        return self._commit("register entries\n\nWAIVER-T-REG: test register commit")
+
+    def _edit(self, msg, value):
+        self._write("tools/check_a.py", "x=%s\n" % value)
+        return self._commit(msg)
+
+    def _run(self, rng=None, strict=True):
+        argv = ["--root", self.r, "--range", rng or (self.land + "..HEAD"), "--gate-root", self.gate] + (["--strict"] if strict else [])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = T.main(argv)
+        return rc, buf.getvalue()
+
+
+class RedAtBaseTests(RegisterRepo):
+    """Each case is waived by its trailer alone at 57f9a545a (rc 0) and must stay flagged now (rc 1)."""
+
+    def test_unregistered_trailer_after_landing_is_flagged(self):
+        self._edit("checker edit\n\nWAIVER-NEW: self-issued", 3)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNREGISTERED", out)
+        self.assertIn("WAIVER-NEW has no register entry", out)
+        self.assertIn("unregistered 1", out)
+
+    def test_registered_entry_without_grant_file_is_flagged(self):
+        self._register_commit(self._granted("WAIVER-NOFILE"))
+        self._edit("checker edit\n\nWAIVER-NOFILE: entry only", 3)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("gate file not found", out)
+
+    def test_grant_file_that_does_not_name_the_id_is_flagged(self):
+        self._register_commit(self._granted("WAIVER-X"))
+        for body in ("GRANT WAIVER-OTHER\nGrantor: coordinator\n",   # another id
+                     "GRANT WAIVER-X-2\nGrantor: coordinator\n",     # a longer id is not this id
+                     "WAIVER-X looks fine\nGrantor: coordinator\n",  # no GRANT verdict
+                     "GRANT WAIVER-X\n",                             # no Grantor line
+                     "GRANT WAIVER-X\nGrantor: owner\n",             # entry says coordinator
+                     "GRANT WAIVER-X\nGrantor: coordinator\nREVOKED 2026-11-29 by the coordinator\n",
+                     "GRANT WAIVER-X pending\nGrantor: coordinator\n"):
+            self._grant("WAIVER-X", body)
+            if not self._g("log", "-1", "--format=%s").startswith("checker edit X"):
+                self._edit("checker edit X\n\nWAIVER-X: needs a grant", 3)
+            rc, out = self._run()
+            self.assertEqual(rc, 1, body)
+            self.assertIn("UNREGISTERED", out, body)
+
+    def test_legacy_id_reused_after_landing_is_flagged(self):
+        self._edit("reuses an old id\n\nWAIVER-OLD: copied from W2-W6", 3)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("legacy W2-W6 id reused outside its listed commits", out)
+
+    def test_register_edit_in_the_working_tree_only_waives_nothing(self):
+        self._edit("checker edit\n\nWAIVER-WT: granted only in the working tree", 3)
+        self._grant("WAIVER-WT")
+        self.entries.append(self._granted("WAIVER-WT"))
+        self._write_register()  # never committed
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("WAIVER-WT has no register entry", out)
+
+    def test_side_branch_commit_not_under_the_legacy_base_needs_a_grant(self):
+        # A TD-style lane that forked before LEGACY_BASE: its commits are not ancestors of LEGACY_BASE, so the old rule
+        # does not apply to them; a trailer alone is flagged, and a granted entry + grant file waives.
+        self._g("checkout", "-q", "-b", "td", self.c0)
+        self._write("tools/check_td.py", "x=td\n")
+        side = self._commit("td lane edit\n\nWAIVER-TD-LANE: trailer only")
+        self._g("checkout", "-q", "-")
+        self._g("merge", "-q", "--no-ff", "-m", "merge td", "td")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("WAIVER-TD-LANE has no register entry", out)
+        self._register_commit(self._granted("WAIVER-TD-LANE"))
+        self._grant("WAIVER-TD-LANE")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("register-waived 2", out)  # the td commit and the register commit
+        self.assertIn("unregistered 0", out)
+        self.assertNotIn(side, self._g("rev-list", self.base))
+
+    def test_late_waiver_counts_only_from_a_resolving_commit(self):
+        bad = self._edit("unwaived checker edit", 3)
+        self._commit("late\n\nWAIVER-LATE-X: not registered\nWaives: " + bad[:9], allow_empty=True)
+        self.assertEqual(self._run()[0], 1)
+        self._register_commit(self._granted("WAIVER-LATE-X"))
+        self._grant("WAIVER-LATE-X")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("late 1", out)
+
+
+class PassingTests(RegisterRepo):
+    def test_valid_grant_waives(self):
+        self._register_commit(self._granted("WAIVER-OK"))
+        self._grant("WAIVER-OK")
+        self._edit("checker edit\n\nWAIVER-OK: granted", 3)
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("register-waived 2", out)  # the register commit and the edit
+        self.assertIn("unregistered 0", out)
+
+    def test_owner_grant_and_grant_with_conditions_waive(self):
+        self._register_commit(self._granted("WAIVER-OWN", grantor="owner"))
+        self._grant("WAIVER-OWN", "GRANT-WITH-CONDITIONS WAIVER-OWN\nGrantor: owner, 2026-11-29\n")
+        self._edit("checker edit\n\nWAIVER-OWN: owner granted", 3)
+        self.assertEqual(self._run()[0], 0)
+
+    def test_legacy_commits_inside_w2_w6_pass_and_pre_register_keeps_the_trailer_rule(self):
+        rc, out = self._run(rng=self.c0 + "..HEAD")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("legacy 1", out)
+        self.assertIn("pre-register trailer 1", out)
+
+    def test_malformed_register_is_an_error(self):
+        self.entries.append(dict(self._granted("WAIVER-T-REG")))  # duplicate id
+        self._write_register()
+        self._commit("dup\n\nWAIVER-T-REG: x")
+        self.assertEqual(self._run()[0], 2)
+
+
+class CommittedRegisterTests(unittest.TestCase):
+    """The register committed in this repository covers every W2-W6 trailer exactly (generated, never hand-typed)."""
+
+    def test_every_w2_w6_trailer_resolves_as_legacy_and_nothing_else(self):
+        reg = committed_register()
+        raw = subprocess.run(["git", "-C", REPO, "log", "--format=%H%x1f%B%x1e", REAL_BASE + ".." + REAL_TIP],
+                             capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        listed = {s for e in reg.values() if T.is_legacy_status(e["status"]) for s in e["commits"]}
+        seen = set()
+        for chunk in raw.split("\x1e"):
+            chunk = chunk.strip("\n")
+            if not chunk:
+                continue
+            sha, body = chunk.split("\x1f", 1)
+            ids = T.waiver_ids(body)
+            if ids:
+                seen.add(sha)
+                self.assertEqual(T.resolve_waivers(ids, sha, reg, "/nonexistent", False), ("legacy", []), sha)
+        self.assertEqual(listed, seen)
+        self.assertEqual(len(seen), 456)  # full waiver check: 480 commits = 456 trailer commits + 24 prose-only mentions
+
+    def test_suspicious_commits_carry_their_fix_package(self):
+        reg = committed_register()
+        st = {s[:9]: v for e in reg.values() if "commits" in e for s, v in e["commits"].items()}
+        want = {"e52e607db": "A4 (S1), B2 (S3b), C2 (S7)", "198d16625": "A4", "d479cf77b": "B2", "eab9e033b": "B2",
+                "0b52acb73": "B2", "a3334e50d": "B2", "c16bab58a": "A4", "4418e5201": "A4", "91c2478b4": "A4",
+                "34237c285": "B2", "ebdf01ea0": "B2", "e69297000": "B2", "36b519dcf": "B2", "ce118a926": "B2",
+                "cddc39314": "B2", "85ef8450e": "B2", "85a52da63": "B2", "988e6e6ea": "B4", "f559c4dbf": "B3"}
+        for sha, pkg in want.items():
+            self.assertTrue(st[sha].startswith("suspicious - fix in " + pkg), (sha, st[sha]))
+        self.assertEqual(sum(1 for v in st.values() if v.startswith("suspicious")), len(want))
+        self.assertEqual(st["13ab2c4a3"], "legacy - triaged; exemptions removed in B3")
+        self.assertEqual(st["ef14c46fe"], "legacy - triaged (restored at the tip)")
+
+    def test_revoked_grant_has_no_granted_entry(self):
+        reg = committed_register()
+        self.assertNotIn("WAIVER-DVFID-REVIEW-M1M2", reg)
+
+
+if __name__ == "__main__":
+    unittest.main()
