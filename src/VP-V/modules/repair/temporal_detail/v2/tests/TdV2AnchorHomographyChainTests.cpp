@@ -457,7 +457,11 @@ namespace TdV2AnchorHomographyChainNs
 				Assert::AreEqual(static_cast<uint64_t>(2), absentHits(), L"t=4: AnchorHomographyChainAbsent counted per frame");
 			}
 			// t = 5: confirmed peak with a live chain -> re-anchor, Identity; t = 6: composed from the new anchor.
-			(void)eng.ProcessFrame(FrameInput(s, 5, true, true, 0), &reg);
+			// The peak at t = 5 still uses the old anchor (broken chain, vectors) before it re-anchors: counted once more.
+			const FrameProcessResult r5 = eng.ProcessFrame(FrameInput(s, 5, true, true, 0), &reg);
+			Assert::IsTrue(r5.anchoredCarryUsed && !r5.dpbHomographyUsed, L"t=5: the old anchor must serve on the vectors");
+			const uint64_t hitsAfterReanchor = 3u;
+			Assert::AreEqual(hitsAfterReanchor, absentHits(), L"t=5: the old anchor serves on the vectors (counted) before the re-anchor");
 			Assert::IsTrue(eng.HasAnchor() && IsTranslationX(eng.AnchorHomography(), 0.0),
 				Msg("t=5: the re-anchor restarts the chain at Identity (valid=%d)", eng.AnchorHomography().valid ? 1 : 0).c_str());
 			{
@@ -465,7 +469,7 @@ namespace TdV2AnchorHomographyChainNs
 				Assert::IsTrue(IsTranslationX(eng.AnchorHomography(), -kShiftPx),
 					Msg("t=6: H composed from the new anchor (valid=%d h[2]=%.4f)", eng.AnchorHomography().valid ? 1 : 0, eng.AnchorHomography().h[2]).c_str());
 				Assert::IsTrue(r.anchoredCarryUsed && r.dpbHomographyUsed, L"t=6: the anchor must use the restarted chain");
-				Assert::AreEqual(static_cast<uint64_t>(2), absentHits(), L"t=6: the restarted chain must not engage AnchorHomographyChainAbsent");
+				Assert::AreEqual(hitsAfterReanchor, absentHits(), L"t=6: the restarted chain must not engage AnchorHomographyChainAbsent");
 			}
 		}
 
