@@ -190,6 +190,9 @@ namespace Vpv
 			// Generations are per lane (a new source size builds a new lane and restarts them): take a fresh lease per use, never install
 			// one across a rebuild with LaneLeaseNewer. Default: empty (an implementer without lanes).
 			virtual VpSkeleton::LaneLease LeaseFor(const void* /*host*/, VpSkeleton::ProductId /*product*/) { return VpSkeleton::LaneLease(); }
+			// True while the analysis lane is active/wanted for `host` (even before Frame 1's Begin builds its first SlotTable).
+			// Used by MotionAhead's P1 deferral gate to defer startup frames instead of prematurely running private U3 before Configure.
+			virtual bool LaneExpected(const void* /*host*/) const { return false; }
 			// L-CORE deliverables 1-2: the renderer's memo for frame `seq` (any thread). It exists with or without the analysis lane;
 			// never in the Original pathway. nextSeq / haveNext are filled from the hub's current frame when `seq` is the frame the
 			// renderer is rendering. Default: empty (an implementer without a memo).

@@ -2293,21 +2293,30 @@ namespace MotionAhead
 		if (!demand)
 			return P1GateAction::SubmitClean;
 		const VpSkeleton::LaneLease lease = demand->LeaseFor(host, VpSkeleton::kP1HalfLuma);
+		bool laneWillNotPublish = false;
 		if (!lease.Valid() || lease.table == nullptr)
-			return P1GateAction::SubmitClean;
-		const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP1HalfLuma);
-		if (!set || !set->LaneGranted())
-			return P1GateAction::SubmitClean;
-		const VpSkeleton::ReadInfo ri = set->Read(seq, true);
-		if (ri.kind != VpSkeleton::ReadInfo::None)
-			return P1GateAction::SubmitClean;
-		const VpSkeleton::SlotState st = set->StateOf(seq);
-		const bool laneWillNotPublish =
-			st == VpSkeleton::SlotState::Abandoned ||
-			st == VpSkeleton::SlotState::Rejected ||
-			st == VpSkeleton::SlotState::RejectedLaneOwned ||
-			st == VpSkeleton::SlotState::Released ||
-			st == VpSkeleton::SlotState::ReleasedLaneOwned;
+		{
+			if (!demand->LaneExpected(host))
+				return P1GateAction::SubmitClean;
+			// Analysis lane is active for this host and awaiting its first Begin/Configure:
+			// defer up to maxPasses instead of submitting before P1's SlotTable exists.
+		}
+		else
+		{
+			const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP1HalfLuma);
+			if (!set || !set->LaneGranted())
+				return P1GateAction::SubmitClean;
+			const VpSkeleton::ReadInfo ri = set->Read(seq, true);
+			if (ri.kind != VpSkeleton::ReadInfo::None)
+				return P1GateAction::SubmitClean;
+			const VpSkeleton::SlotState st = set->StateOf(seq);
+			laneWillNotPublish =
+				st == VpSkeleton::SlotState::Abandoned ||
+				st == VpSkeleton::SlotState::Rejected ||
+				st == VpSkeleton::SlotState::RejectedLaneOwned ||
+				st == VpSkeleton::SlotState::Released ||
+				st == VpSkeleton::SlotState::ReleasedLaneOwned;
+		}
 		if (laneWillNotPublish || !waitSeq || !waitPasses)
 		{
 			if (waitSeq && *waitSeq == seq) { *waitSeq = 0; if (waitPasses) *waitPasses = 0; }
