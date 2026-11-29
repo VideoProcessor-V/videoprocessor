@@ -63,7 +63,7 @@ namespace SchedulerNeverDropsTestsNs
 	using VpSkeleton::SourceFrameView;
 
 	// OD 11-29 (1): analysis_lane is off by default; these tests exercise the lane, so each states analysis_lane=on.
-	const char* const kLaneOn = "[vpv.skeleton]\nanalysis_lane=on\n";
+	const char* const kLaneOn = "";   // MUTATION (A2 proof): the fixture no longer states analysis_lane=on
 
 	struct TempCfg
 	{
@@ -194,7 +194,7 @@ namespace SchedulerNeverDropsTestsNs
 
 				// OD 11-29 (1): analysis_lane is off by default, so the lane is switched on explicitly; still NO
 				// resync_event=on and NO frame_analysis_store=on (P-11 raises both demands from the lane alone).
-				TempCfg cfg("[vpv.skeleton]\nanalysis_lane=on\n");
+				TempCfg cfg(kLaneOn);
 				SkeletonModule sk(cfg.Loader(), [&clockUs]() { return clockUs; });
 				VpSkeleton::CardProfile card;   // unit test has no render device: supply a card profile with room for the lane (cf. SkeletonModuleTests)
 				card.vramBudgetBytes = 1ull << 30;
