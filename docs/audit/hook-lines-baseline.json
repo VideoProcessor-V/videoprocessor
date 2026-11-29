@@ -4,13 +4,13 @@
  "metric": "H2",
  "tu_measure": 4,
  "base_ref": "a591ad3b5",
- "measured_at": "a3334e50d (working tree)",
- "total": 11650,
+ "measured_at": "dd724fec9 (working tree)",
+ "total": 11642,
  "totals": {
-  "production": 7164,
+  "production": 7156,
   "tests": 4429,
   "project": 57,
-  "renderer_information": 3103
+  "renderer_information": 3095
  },
  "files": {
   "src/VideoProcessor-BetaTests/BetaParametersTests.cpp": 7,
@@ -119,7 +119,7 @@
   "src/VideoProcessor-Lib/vprenderer/LibplaceboRenderParameters.cpp": 44,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboRenderParameters.h": 9,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboRendererPluginApi.h": 13,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 2799,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 2791,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 189,
   "src/VideoProcessor-Lib/vprenderer/NlsHookRecovery.h": 44,
   "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 17,
@@ -194,7 +194,7 @@
   "src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp": 97,
   "src/VideoProcessor-Lib/vprenderer/BufferedPictureExpansion.cpp": 94,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 123,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 46268,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 46260,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 2566,
   "src/VideoProcessor-Test/ConfigFileTests.cpp": 546,
   "src/VideoProcessor-Test/DolbyVisionTunnelFormatterTests.cpp": 456,

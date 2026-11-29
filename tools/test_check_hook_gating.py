@@ -815,6 +815,61 @@ class UntaggedVpReferenceTest(unittest.TestCase):
         finally:
             chg.ALLOW_UNTAGGED_REFS = old
 
+    # W6 fix A3 (owner OD 11-29 ~10:45): named exceptions that expire at the re-graft round (section D).
+    def _regraft_entry(self, text, matches=1, expires="regraft-D"):
+        return {"file": BILL, "text": text, "matches": matches, "id": "A3-TEST", "expires": expires,
+                "reason": "WAIVER-TEST for this test. Expires at the re-graft round (section D)."}
+
+    def test_regraft_entry_is_honoured_until_the_marker_lands_then_fails(self):
+        old = chg.ALLOW_UNTAGGED_REFS
+        try:
+            chg.ALLOW_UNTAGGED_REFS = [self._regraft_entry("		mon.SetNovelMode(2);")]
+            rc, out = self._added("mon.SetNovelMode(2);")
+            self.assertEqual(rc, 0, out)                           # before the re-graft: honoured
+            _w(self.root, chg.REGRAFT_MARKER, '{"landed": "test"}')
+            self._git("add", "-A")
+            self._git("commit", "-q", "-m", "regraft landed")
+            rc, out = self._cli("--rev", "HEAD", "--since", self.base)
+            self.assertEqual(rc, 1, out)                           # marker present + entry present = FAIL
+            self.assertIn("FAIL (REGRAFT_EXPIRY): EXPIRED allow-list untagged ref [0] A3-TEST", out)
+        finally:
+            chg.ALLOW_UNTAGGED_REFS = old
+
+    def test_regraft_entry_with_an_unknown_expiry_fails(self):
+        old = chg.ALLOW_UNTAGGED_REFS
+        try:
+            chg.ALLOW_UNTAGGED_REFS = [self._regraft_entry("		mon.SetNovelMode(2);", expires="someday")]
+            rc, out = self._added("mon.SetNovelMode(2);")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("unknown expiry 'someday'", out)
+        finally:
+            chg.ALLOW_UNTAGGED_REFS = old
+
+    def test_regraft_entry_matches_its_exact_text_and_count_only(self):
+        old = chg.ALLOW_UNTAGGED_REFS
+        try:
+            for name, lines, matches, rc_want, flagged in (
+                    ("two identical lines, matches 2", ("mon.SetNovelMode(2);", "mon.SetNovelMode(2);"), 2, 0, 0),
+                    ("one line where two are expected", ("mon.SetNovelMode(2);",), 2, 1, 1),
+                    ("changed line no longer matches", ("mon.SetNovelMode(5);",), 1, 1, 1)):
+                with self.subTest(name):
+                    chg.ALLOW_UNTAGGED_REFS = [self._regraft_entry("		mon.SetNovelMode(2);", matches)]
+                    rc, out = self._added(*lines)
+                    self.assertEqual(rc, rc_want, out)
+                    self.assertIn("%d new untagged VP-V references" % flagged, out)
+                self.tearDown()
+                self.setUp()
+        finally:
+            chg.ALLOW_UNTAGGED_REFS = old
+
+    def test_a3_exceptions_are_named_expiring_and_documented(self):
+        rows = [e for e in chg.ALLOW_UNTAGGED_REFS if e.get("id", "").startswith("A3-")]
+        self.assertEqual(14, len(rows))                            # derived: 22 flagged - R1 (1) - R2 (6) = 15 lines, G2/G3 share one text
+        self.assertEqual(15, sum(e.get("matches", 1) for e in rows))
+        for e in rows:
+            self.assertEqual("regraft-D", e["expires"], e["id"])
+            self.assertTrue(e.get("revert_breaks"), e["id"])
+
     def test_red_a_symbol_keyed_allow_site_never_approves_a_hook_statement(self):
         entry = {"file": BILL, "pattern": r"\bdetailPulse\b", "symbol": "detailPulse",
                  "reason": "name collision granted by the coordinator; applies to the symbol report only. Proof: this test."}

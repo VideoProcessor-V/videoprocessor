@@ -139,7 +139,7 @@
   "src/VideoProcessor-Lib/vprenderer/LibplaceboRenderParameters.cpp": 44,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboRenderParameters.h": 9,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboRendererPluginApi.h": 13,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 2799,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 2791,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 189,
   "src/VideoProcessor-Lib/vprenderer/NlsHookRecovery.h": 44,
   "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 17,
