@@ -4918,7 +4918,7 @@ namespace Tests
 			const std::string originalAllOn = render("dv_display_mapping original + every switch on", "dv_display_mapping: original\n" + allOn);
 			// Review M-2: a trims-bearing stream (L2 and L8 index 1 at 100 nits, the L8 with saturation and hue vectors) so the
 			// changed DV trims.glsl runs on the default path. Its default hash is compared with the base build's
-			// (VP_TEST_DVFID_BASE_TRIMS_HASH, from the same test run on e52e607db with VP_TEST_DVFID_HASH_ONLY=1).
+			// (VP_TEST_DVFID_BASE_TRIMS_HASH, from the same test run on the base build, 57f9a545a, with VP_TEST_DVFID_HASH_ONLY=1).
 			DvLoopback::DmFields dmTrims = dm;
 			const uint8_t sat[6] = { 150, 110, 128, 140, 100, 128 }, hue[6] = { 140, 128, 118, 128, 135, 128 };
 			dmTrims.ext.push_back(DvLoopback::Ext::L2(pq12(100.0), 2300, 1800, 2200, 2048, 2400, 2048));
@@ -4933,19 +4933,31 @@ namespace Tests
 			const std::string trimsHue = render("trims stream, dv_trims_ictcp_hue on", "dv_trims_ictcp_hue: on\n");
 			Logger::WriteMessage(("DVFID-TRIMS-HASH " + trimsDefaults + "\n").c_str());
 			auto env = [](const char* name) { char* v = nullptr; size_t n = 0; std::string out; if (_dupenv_s(&v, &n, name) == 0 && v) out = v; std::free(v); return out; };
+			// Base-hash producer run (the base build, where the switch keys do not exist): the hash above is the product. It is
+			// never a pass: the marker is classified by tools/run_chain_gate.ps1 (GPU evidence missing) and the test fails.
 			if (env("VP_TEST_DVFID_HASH_ONLY") == "1")
-				return;   // base-build run: the hashes are logged for the tip's comparison, the switch keys do not exist there
+			{
+				Logger::WriteMessage("SKIP-NO-BASELINE DvFidelityDefaultsRenderTheBaseTunnelPicture: VP_TEST_DVFID_HASH_ONLY base-hash producer run, assertions not evaluated\n");
+				Assert::Fail(L"VP_TEST_DVFID_HASH_ONLY=1: base-hash producer run (DVFID-TRIMS-HASH logged); never a pass of this test");
+			}
 			Assert::AreEqual(original, defaults,
 				L"defaults must render the base's DV-tunnel picture (the same codes as dv_display_mapping original for a stream without trims)");
 			Assert::AreNotEqual(defaults, switchesOn, L"positive control: the DV metadata switches reach the picture");
 			Assert::AreEqual(original, originalAllOn, L"dv_display_mapping original: the switches do nothing (M-1)");
 			Assert::AreNotEqual(trimsDefaults, trimsOff, L"the trims shader runs on the trims stream (M-2)");
 			Assert::AreNotEqual(trimsDefaults, trimsHue, L"positive control: dv_trims_ictcp_hue reaches the trims shader");
+			// M-2: the base build's trims hash (c1-dvfid-gpu.ps1 produces it on the base build and passes it in). Missing = no
+			// evidence: it fails under VP_TEST_REQUIRE_GPU=1 (the gate / staged GPU run) and is a SKIP-NO-BASELINE marker
+			// (which run_chain_gate.ps1 fails) otherwise; never a silent pass.
 			const std::string baseTrims = env("VP_TEST_DVFID_BASE_TRIMS_HASH");
-			if (!baseTrims.empty())
-				Assert::AreEqual(baseTrims, trimsDefaults, L"trims stream, defaults: the same codes as the base build (M-2)");
-			else
-				Logger::WriteMessage("DVFID-TRIMS-HASH: no VP_TEST_DVFID_BASE_TRIMS_HASH given: base comparison NOT RUN\n");
+			if (baseTrims.empty())
+			{
+				Logger::WriteMessage("SKIP-NO-BASELINE DvFidelityDefaultsRenderTheBaseTunnelPicture: no VP_TEST_DVFID_BASE_TRIMS_HASH (M-2 base comparison not evaluated)\n");
+				if (env("VP_TEST_REQUIRE_GPU") == "1")
+					Assert::Fail(L"M-2: VP_TEST_DVFID_BASE_TRIMS_HASH missing under VP_TEST_REQUIRE_GPU=1 (the base trims hash is required evidence)");
+				return;
+			}
+			Assert::AreEqual(baseTrims, trimsDefaults, L"trims stream, defaults: the same codes as the base build (M-2)");
 		}
 
 		// LLDV-vs-tunnel check (2026-10-17), GPU, opt-in: renders frames of a
