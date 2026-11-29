@@ -4886,6 +4886,9 @@ for (int b = 0; b < 3; ++b)
             float cA2 = min(rawA2, C[k][k]);
             float cA1 = cA2;
             float betaBiPred = 0.0;
+            // TD-OPTFIX-C: this ref's pre-shrink c clipped to [0, upperCap] (CPU cIvClipped), set in the partner block. The
+            // initial value is a no-op for min(cA1, .): betaBiPred > 0 is only set inside that block, but never abstain silently.
+            float cOwnClipped = 3.0e38;
             if (partner >= 0)
             {
                 float subBias = useSubpixelH
@@ -4939,6 +4942,7 @@ for (int b = 0; b < 3; ++b)
                     cRaw = 0.0;
                     upperCap = 0.0;
                 }
+                cOwnClipped = clamp(cRaw, 0.0, upperCap);
                 if (enableEbShrink && !exactCopy && ebValid)
                 {
                     float seSq = td_sampling_var_cross_moment(C[k][k], C[partner][partner], C[k][partner], nEff);
@@ -4946,7 +4950,7 @@ for (int b = 0; b < 3; ++b)
                 }
                 else
                 {
-                    cA1 = clamp(cRaw, 0.0, upperCap);
+                    cA1 = cOwnClipped;
                 }
             }
             else if (estMode != 1)
@@ -4958,7 +4962,9 @@ for (int b = 0; b < 3; ++b)
                 cA1 = 0.0;
                 betaBiPred = 0.0;
             }
-            cVec[k] = exactCopy ? 0.0 : td_select_blind_c_bipred(estMode, cA1, cA2, betaBiPred);
+            // TD-OPTFIX-C (Lever-1 candidate C): bi-pred lift toward the OWN-cell c, never the EB prior (beta == 0: unchanged).
+            float cA1Lift = (betaBiPred > 0.0) ? min(cA1, cOwnClipped) : cA1;
+            cVec[k] = exactCopy ? 0.0 : td_select_blind_c_bipred(estMode, cA1Lift, cA2, betaBiPred);
             if (!exactCopy && partner < 0 && estMode != 1)
             {
                 for (int j = 0; j < K; ++j)

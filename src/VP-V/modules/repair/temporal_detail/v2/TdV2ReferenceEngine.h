@@ -3927,7 +3927,11 @@ namespace TdV2
 							if (!refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierM[k])
 								cA1 = 0.0;
 							const double effBetaBiPred = (refs[k].isExactCopy || refBlurrierM[k]) ? 0.0 : cm.cIvBetaBiPred[k];
-							cVec[k] = SelectBlindCWithBiPred(cfg_.estimator, cA1, cA2, effBetaBiPred);
+							// TD-OPTFIX-C (Lever-1 candidate C): when bi-prediction is active, the lift targets this reference's OWN-cell
+							// c (cIvClipped: the pre-shrink c clipped to [0, upperCap]), never the EB prior pooled over references.
+							// beta == 0 (single ref, no partner, exact copy, blurrier ref) leaves cA1 untouched.
+							const double cA1Lift = (effBetaBiPred > 0.0 && cm.cIvClipped[k] < cA1) ? cm.cIvClipped[k] : cA1;
+							cVec[k] = SelectBlindCWithBiPred(cfg_.estimator, cA1Lift, cA2, effBetaBiPred);
 							if (refs[k].isExactCopy)
 								cVec[k] = 0.0;
 						}

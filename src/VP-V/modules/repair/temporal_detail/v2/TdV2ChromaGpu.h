@@ -2817,6 +2817,9 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 cA2 = min(cA2, C[k][k]);
                 float cA1 = cA2;
                 float betaBiPred = 0.0;
+                // TD-OPTFIX-C: this ref's pre-shrink c clipped to [0, upperCap] (CPU cIvClipped), set in the partner block. The
+                // initial value is a no-op for min(cA1, .): betaBiPred > 0 is only set inside that block, but never abstain silently.
+                float cOwnClipped = 3.0e38;
                 if (partner >= 0)
                 {
                     float cRawBase = C[k][partner] - gTerm;
@@ -2869,6 +2872,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         cRaw = 0.0;
                         upperCap = 0.0;
                     }
+                    cOwnClipped = clamp(cRaw, 0.0, upperCap);
                     if (ebValid && !exactCopy)
                     {
                         float seSq = td_sampling_var_cross_moment(C[k][k], C[partner][partner], C[k][partner], nEff);
@@ -2876,7 +2880,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     }
                     else
                     {
-                        cA1 = clamp(cRaw, 0.0, upperCap);
+                        cA1 = cOwnClipped;
                     }
                 }
                 else
@@ -2901,7 +2905,9 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     cA1 = 0.0;
                     betaBiPred = 0.0;
                 }
-                cVec[k] = exactCopy ? 0.0 : td_select_blind_c_bipred(estMode, cA1, cA2, betaBiPred);
+                // TD-OPTFIX-C (Lever-1 candidate C): bi-pred lift toward the OWN-cell c, never the EB prior (beta == 0: unchanged).
+                float cA1Lift = (betaBiPred > 0.0) ? min(cA1, cOwnClipped) : cA1;
+                cVec[k] = exactCopy ? 0.0 : td_select_blind_c_bipred(estMode, cA1Lift, cA2, betaBiPred);
             }
 
             if (u_use_empirical_u > 0.5 && (coarseOnly || ebHasA2e))

@@ -4463,7 +4463,9 @@ namespace TdV2
 								if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierM[k])
 									cA1 = 0.0;
 								const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || refBlurrierM[k]) ? 0.0 : cm.cIvBetaBiPred[ai];
-								cVec[ai] = SelectBlindCWithBiPred(cfg_.estimator, cA1, cA2, effBetaCh);
+								// TD-OPTFIX-C (Lever-1 candidate C): bi-pred lift toward the OWN-cell c (pre-shrink, clipped), as luma.
+								const double cA1Lift = (effBetaCh > 0.0 && cm.cIvClipped[ai] < cA1) ? cm.cIvClipped[ai] : cA1;
+								cVec[ai] = SelectBlindCWithBiPred(cfg_.estimator, cA1Lift, cA2, effBetaCh);
 								if (refs[static_cast<size_t>(k)].isExactCopy)
 									cVec[ai] = 0.0;
 							}
