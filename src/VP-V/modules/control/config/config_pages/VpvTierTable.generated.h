@@ -263,8 +263,8 @@ namespace Vpv
                 u.toggles.push_back({ "adaptive_upscale", "Grain-aware upscale for small sources", { "on", "off" }, "scaling.output" });
                 u.toggles.push_back({ "upscale_route", "4K route pre-render upscale", { "off", "rebased_only", "always_4k" }, "scaling.route_4k" });
                 u.toggles.push_back({ "upscale_route_target", "4K route target", { "3840x2160", "display_fit" }, "scaling.route_4k" });
-                u.toggles.push_back({ "upscale_sharp", "Hybrid upscaler: sharp branch filter", { "lanczos3", "lanczos2", "lanczos4", "ewa_lanczossharp" }, "scaling.route_4k" });
-                u.toggles.push_back({ "upscale_safe", "Hybrid upscaler: alias-safe branch filter", { "hermite", "catmull_rom", "mitchell" }, "scaling.route_4k" });
+                u.toggles.push_back({ "upscale_sharp", "Hybrid upscaler: sharp branch filter", { "lanczos3", "lanczos2", "lanczos4", "ewa_lanczossharp" }, "scaling.output" });
+                u.toggles.push_back({ "upscale_safe", "Hybrid upscaler: alias-safe branch filter", { "hermite", "catmull_rom", "mitchell" }, "scaling.output" });
                 u.toggles.push_back({ "source_resolution_frame_bound", "Re-base: decide on a fixed frame delay", { "on", "off" }, "input.source_analysis" });
                 u.planned.push_back({ "refine_net", "4K refine net", "scaling.refine" });
                 u.planned.push_back({ "hybrid_refine_d", "Extra detail-recovery step under the hybrid scaler", "scaling.output" });

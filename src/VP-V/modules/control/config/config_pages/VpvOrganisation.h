@@ -185,11 +185,12 @@ namespace Vpv
 				{ K::Row, "adaptive_motion" }, { K::Row, "adaptive_motion_speed_lo" },
 				{ K::Row, "adaptive_motion_speed_hi" }, { K::Row, "adaptive_motion_floor" },
 				{ K::Row, "adaptive_motion_smooth_ms" } } },
-			{ "scaling", "upscale_branches", "4K route hybrid upscaler branches",
-				"Kernel choices and anti-ringing for the sharp and alias-safe branches of the 4K route upscaler (scaling.route_4k). Used only while 4K route pre-render upscale is on.", true, false, {
+			// refs/123 N1.2 (design wins over Gemini 11-29 s3): the END hybrid's branch keys, also the 4K route's; usable while either runs.
+			{ "scaling", "upscale_branches", "Hybrid upscaler branches",
+				"Kernel choices and anti-ringing for the sharp and alias-safe branches of the hybrid upscaler, at the end of the chain (adaptive upscale) and at the 4K route. Used while either is on.", true, false, {
 				{ K::Toggle, "upscale_sharp" }, { K::Toggle, "upscale_safe" },
 				{ K::Number, "upscale_sharp_antiring" } },
-				{ L::Feature, "4K route pre-render upscale", "upscale_route", nullptr, "off", "off" } },
+				{ L::Feature, "the hybrid upscale (adaptive upscale or the 4K route)", "adaptive_upscale|upscale_route", nullptr, "off", "off" } },
 			{ "scaling", "steadiness", "Scaler steadiness (expert)",
 				"Keeps the SSIM and sharp upscaler branches' added detail steady along motion. Normal viewing never needs these.", true, false, {
 				{ K::Toggle, "ssim_residual_stabilise" }, { K::Toggle, "sharp_residual_stabilise" },

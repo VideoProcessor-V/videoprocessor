@@ -2586,7 +2586,8 @@ namespace Vpv
         upscaleSharpAntiring->setValidator(new QDoubleValidator(0.0, 1.0, 2, upscaleSharpAntiring));
         upscaleSharpAntiring->setPlaceholderText(QStringLiteral("0.5"));
         upscaleSharpAntiring->setToolTip(QStringLiteral(
-            "Anti-ringing clamp strength for the 4K route sharp upscaler branch (scaling.route_4k; default 0.5; 0 = off, 1 = full clamp; active when Pre-render 4K route is not off)."));
+            "Anti-ringing clamp strength for the sharp branch of the hybrid upscaler, at both placements (default 0.5; "
+            "0 = off, 1 = full clamp; used while adaptive upscale or the 4K route is on)."));
         MarkGpuCost(form, upscaleOn, 2);
         {
             auto greyUpscale = [upscaleOn, upscaleWBase, upscaleSuperres, upscaleLight,
@@ -2599,13 +2600,16 @@ namespace Vpv
                     row->setProperty("greyedOff", !on);
                     row->setEnabled(on);
                 }
+                // refs/123 N1.2 (opus review H-3b): the branch keys drive BOTH placements, so they are greyed only
+                // while the 4K route is off AND the adaptive (end) upscale is off.
                 const QString routeVal = effectiveChoiceValue(upscaleRoute);
                 const bool routeOn = !routeVal.isEmpty() && routeVal != QStringLiteral("off");
+                const bool branchesUsed = routeOn || on;
                 for (QWidget* row : { static_cast<QWidget*>(upscaleSharp), static_cast<QWidget*>(upscaleSafe),
                         static_cast<QWidget*>(upscaleSharpAntiring) })
                 {
-                    row->setProperty("greyedOff", !routeOn);
-                    row->setEnabled(routeOn);
+                    row->setProperty("greyedOff", !branchesUsed);
+                    row->setEnabled(branchesUsed);
                 }
             };
             QObject::connect(upscaleOn, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [greyUpscale](int) { greyUpscale(); });

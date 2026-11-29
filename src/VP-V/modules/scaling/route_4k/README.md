@@ -72,10 +72,10 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 ## Settings
 
-- Keys: `upscale_route`, `upscale_sharp`, `upscale_safe`, `upscale_sharp_antiring`.
+- Keys: `upscale_route`.
 - Tiers: off by default across tiers (rebased_only / always_4k opt-in until M4 sweep).
 - VP-V page, Scaling tab: tiers Classic / Low / Mid; tier keys `adaptive_downscale`, `adaptive_w_base`, `source_resolution`.
-- Listed under the tier: `upscale_route`, `upscale_sharp`, `upscale_safe`.
+- Listed under the tier: `upscale_route`, `upscale_route_target`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#5-scaling](../../../../../docs/settings/VP-settings-reference.md#5-scaling).
 - Fallback entry ("Fallbacks engaged"): `4K route: off (<reason>)`.
 
