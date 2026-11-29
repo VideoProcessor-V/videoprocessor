@@ -751,9 +751,16 @@ namespace TdV2
 	//   reference       E_ref = (n_seam_h * E_h + n_seam_v * E_v) / (n_seam_h + n_seam_v): each seam step is compared
 	//                   with interior steps of the SAME direction, so a ramp that continues across the edge at the
 	//                   interior slope scores exactly 0.5.
-	//   index           S = E_seam / (E_seam + E_ref) in [0, 1]; 1 = a hard step with flat cells, 0.5 = the edge step
-	//                   is no larger than the inside steps (a C0 linear ramp), -> 0 for a C1 ramp (its edge step is
-	//                   second order in 1 / cellPx). S = 0 when E_seam + E_ref <= kMetricNumFloor (a flat delta).
+	//   index           S = E_seam / (E_seam + E_ref) in [0, 1]. S = 0 when E_seam + E_ref <= kMetricNumFloor (a flat
+	//                   delta). Anchors on PIECEWISE-SMOOTH FIXTURES ONLY: 1 = a hard step with flat cells, 0.5 = the
+	//                   edge step is no larger than the inside steps (a C0 linear ramp), -> 0 for a C1 ramp (its edge
+	//                   step is second order in 1 / cellPx).
+	//   use             a SAME-CONTENT A/B measure only (opus audit MEDIUM-1): compare a feathered veto with a hard veto
+	//                   on the SAME delta. On a textured delta the interior steps carry the texture, so even a hard cut
+	//                   scores well below 1: for i.i.d. texture of variance s^2 on a DC offset m, E_seam ~ s^2 + m^2 and
+	//                   E_ref ~ 2 s^2, so S ~ (s^2 + m^2) / (3 s^2 + m^2) (audit simulations: white noise sigma 3 ~0.42,
+	//                   DC 2 plus noise ~0.47; the textured test fixture, 32 seam pairs, gives 0.51). Never compare S
+	//                   with an absolute threshold.
 	//   measured        false ("not measured", S = 0) when no seam pair exists (no vetoed cell next to an active one).
 	//   valid           false on bad sizes / pointers, a non-finite delta, or a negative / non-finite weight
 	//                   (fail closed with a count, Rule 4).
