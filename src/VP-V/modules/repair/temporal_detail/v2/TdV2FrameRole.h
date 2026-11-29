@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <utility>
 #include <vector>
 
 namespace TdV2
@@ -1040,12 +1041,12 @@ namespace TdV2
 		// 6. Phase-correct temporal cues (lead >= 1): grain-freeze and clean innovation difference frame t against t-1,
 		//    so on x265 they fire on the frame AFTER a peak as strongly as on the peak (the "one frame late" marks). The
 		//    two-sided form is min(cue(t), cue(t + 1)), from the look-ahead frame already in the window: a peak is fresh
-		//    against t-1 AND its successor is fresh against it; the frame after a peak fails the second test. On AV1
-		//    hierarchies the cue is not late and the two-sided form only blurs the base layer, so the form is a model
-		//    choice: a second cadence lock runs on the two-sided samples (each pushed when its successor arrives), and
-		//    per decision the lock that separates the cadence better is used, with the matching cue form for the
-		//    window scores; with neither lock held the window uses the two-sided form. The cue computation itself (CPU
-		//    and the GPU summary hook) is unchanged.
+		//    against t-1 AND its successor is fresh against it; the frame after a peak fails the second test. It is used
+		//    only to relocate a late Peak: a one-sided window Peak moves to its predecessor when the predecessor's
+		//    two-sided lead exceeds the Peak's one-sided lead by a margin. The count of Peaks, and so the reference
+		//    coverage, is kept; the window ranking and the cadence lock keep the one-sided score (on AV1 hierarchies the
+		//    cue is not late and a two-sided ranking or lock blurs the base layer, measured). The cue computation itself
+		//    (CPU and the GPU summary hook) is unchanged.
 		bool enablePhaseCorrectTemporalCues = false;
 
 		static ForensicPeakV2Config FromConfig(const Config& cfg)
@@ -1738,6 +1739,26 @@ namespace TdV2
 				RecomputeLock(sourceBits);
 			}
 			return assignedIdx;
+		}
+
+		// TD-ROLES item 6: a late Peak was relocated from unique frame `lateIdx` to its predecessor `peakIdx`: swap their
+		// composite samples (the temporal cues fired one frame late; the on-time cues stay) and recompute the lock, so the
+		// lock learns the corrected phase. No-op when either sample is not in the history.
+		void SwapCompositeSamples(uint64_t peakIdx, uint64_t lateIdx, int sourceBits)
+		{
+			CadenceSample* a = nullptr;
+			CadenceSample* b = nullptr;
+			for (auto& smp : samples_)
+			{
+				if (smp.uniqueIdx == peakIdx)
+					a = &smp;
+				else if (smp.uniqueIdx == lateIdx)
+					b = &smp;
+			}
+			if (a == nullptr || b == nullptr || !(b->score > a->score))
+				return;
+			std::swap(a->score, b->score);
+			RecomputeLock(sourceBits);
 		}
 
 		bool IsLocked() const { return lockedPeriod_ > 0 && lockedPhase_ >= 0; }
@@ -2683,6 +2704,8 @@ namespace TdV2
 		// TD-ROLES (default-inert): a window Peak demoted off the locked cadence; an IDR seeded by the innovation reset.
 		bool cadenceDemotedPeak = false;
 		bool innovationResetSeeded = false;
+		// TD-ROLES item 6 (default-inert): a one-sided Peak moved to its predecessor (true on both frames involved).
+		bool latePeakRelocated = false;
 	};
 
 	class TdV2FrameRoleDetector
@@ -2699,14 +2722,12 @@ namespace TdV2
 			, forensicCfg_(forensicCfg)
 		{
 			cadenceLock_.Configure(forensicCfg_);
-			twoSidedLock_.Configure(forensicCfg_);
 		}
 
 		void SetForensicConfig(const ForensicPeakV2Config& cfg)
 		{
 			forensicCfg_ = cfg;
 			cadenceLock_.Configure(forensicCfg_);
-			twoSidedLock_.Configure(forensicCfg_);
 		}
 		const ForensicPeakV2Config& ForensicConfig() const { return forensicCfg_; }
 		const ForensicGopCadenceLock& CadenceLock() const { return cadenceLock_; }
@@ -2744,7 +2765,6 @@ namespace TdV2
 			}
 			window_.clear();
 			cadenceLock_.ResetAll();
-			twoSidedLock_.ResetAll();
 			innovationHistory_.clear();
 			hasEmittedSeq_ = false;
 			lastEmittedSeq_ = 0;
@@ -2819,7 +2839,6 @@ namespace TdV2
 				}
 				window_.clear();
 				cadenceLock_.OnResync();
-				twoSidedLock_.OnResync();
 				innovationHistory_.clear();
 				const bool emitNow = (leadFrames_ == 0);
 				WindowEntry entry{};
@@ -2831,7 +2850,6 @@ namespace TdV2
 					if (ev.isPulldownRepeat || IsExactCopy(ev, cf))
 					{
 						cadenceLock_.OnPulldownRepeat();
-						twoSidedLock_.OnPulldownRepeat();
 					}
 					else
 					{
@@ -2839,11 +2857,6 @@ namespace TdV2
 						bool wasSeed = false;
 						const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
 						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
-						if (PhaseCorrectCues())
-						{
-							bool seed2 = false;
-							twoSidedLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, seed2, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
-						}
 						entry.hasUniqueIdx = true;
 						entry.isPostCutIFrameSeed = false; // NEVER seed on resync/seek
 					}
@@ -2881,7 +2894,6 @@ namespace TdV2
 				}
 				window_.clear();
 				cadenceLock_.OnHardCut();
-				twoSidedLock_.OnHardCut();
 				innovationHistory_.clear();
 
 				const bool emitNow = (leadFrames_ == 0);
@@ -2894,7 +2906,6 @@ namespace TdV2
 					if (ev.isPulldownRepeat || IsExactCopy(ev, cf))
 					{
 						cadenceLock_.OnPulldownRepeat();
-						twoSidedLock_.OnPulldownRepeat();
 					}
 					else
 					{
@@ -2902,11 +2913,6 @@ namespace TdV2
 						bool wasSeed = false;
 						const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
 						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
-						if (PhaseCorrectCues())
-						{
-							bool seed2 = false;
-							twoSidedLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, seed2, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
-						}
 						entry.hasUniqueIdx = true;
 						entry.isPostCutIFrameSeed = wasSeed;
 					}
@@ -2939,17 +2945,13 @@ namespace TdV2
 			{
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::FlashFrameAbstained, "P4 flash abstained in TdV2FrameRoleDetector");
-				FlushPendingLockSample(nullptr);
 				cadenceLock_.OnFlash();
-				twoSidedLock_.OnFlash();
 			}
 			else if (ev.isFade)
 			{
 				if (forensicCfg_.enableForensicGopPeakV2 && standIns != nullptr)
 					standIns->Engage(StandInKind::CadenceSuspendedFade, "U7 fade suspended forensic cadence lock");
-				FlushPendingLockSample(nullptr);
 				cadenceLock_.OnFade();
-				twoSidedLock_.OnFade();
 			}
 			else
 			{
@@ -2957,7 +2959,6 @@ namespace TdV2
 				if (ev.isPulldownRepeat || IsExactCopy(ev, copyFlags))
 				{
 					cadenceLock_.OnPulldownRepeat();
-					twoSidedLock_.OnPulldownRepeat();
 				}
 				else if (forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock)
 				{
@@ -2967,12 +2968,6 @@ namespace TdV2
 					newEntry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
 					newEntry.hasUniqueIdx = true;
 					newEntry.isPostCutIFrameSeed = wasSeed;
-					if (PhaseCorrectCues())
-					{
-						// The previous unique frame's two-sided sample is complete now; this frame's waits for its successor.
-						FlushPendingLockSample(&ev);
-						newEntry.lockPending = true;
-					}
 				}
 			}
 
@@ -3086,7 +3081,7 @@ namespace TdV2
 			uint64_t uniqueIdx = 0;
 			bool hasUniqueIdx = false;
 			bool isPostCutIFrameSeed = false;
-			bool lockPending = false; // TD-ROLES phase-correct cues: lock sample waits for the successor
+			bool peakRelocatedAway = false; // TD-ROLES item 6: its predecessor took this frame's late Peak
 		};
 
 		void RecordInnovationSample(const FrameRoleEvidence& e)
@@ -3129,7 +3124,7 @@ namespace TdV2
 
 		bool PhaseCorrectCues() const
 		{
-			return forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock && forensicCfg_.enablePhaseCorrectTemporalCues;
+			return forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enablePhaseCorrectTemporalCues;
 		}
 
 		double FreezeFracOf(const FrameRoleEvidence& e) const
@@ -3207,44 +3202,46 @@ namespace TdV2
 			return SIZE_MAX;
 		}
 
-		// The score the window ranking and the target record use: EffectiveScore, or its phase-correct two-sided form.
+		// The score the window ranking and the target record use (one-sided EffectiveScore; the phase-correct form only
+		// relocates late Peaks, so the number of Peaks and the reference coverage stay those of the window test).
 		double ScoreAt(size_t i) const
 		{
-			const FrameRoleEvidence& e = window_[i].ev;
-			if (!PhaseCorrectCues() || cadenceLock_.IsLocked() || twoSidedLock_.IsLocked())
-				return EffectiveScore(e);
+			return EffectiveScore(window_[i].ev);
+		}
+
+		// Phase-correct two-sided score of window entry i (EffectiveScore when it has no successor in the window).
+		double TwoSidedAt(size_t i) const
+		{
 			const size_t j = NextUniqueIndex(i);
-			return (j == SIZE_MAX) ? EffectiveScore(e) : TwoSidedScore(e, window_[j].ev);
+			return (j == SIZE_MAX) ? EffectiveScore(window_[i].ev) : TwoSidedScore(window_[i].ev, window_[j].ev);
 		}
 
-		// Push the pending (lockPending) window entry's sample into the two-sided lock: two-sided against `next` when
-		// given, else one-sided. The entry's unique index comes from the primary lock (same order, same events).
-		void FlushPendingLockSample(const FrameRoleEvidence* next)
+		size_t PrevUniqueIndex(size_t i) const
 		{
-			if (!PhaseCorrectCues())
-				return;
-			for (size_t i = window_.size(); i-- > 0;)
+			if (window_[i].ev.isCut || window_[i].ev.isResyncOrDiscontinuity)
+				return SIZE_MAX;
+			for (size_t j = i; j-- > 0;)
 			{
-				WindowEntry& we = window_[i];
-				if (!we.lockPending)
+				const FrameRoleEvidence& we = window_[j].ev;
+				uint8_t cf = 0;
+				if (we.isFade || we.isFlash || we.isPulldownRepeat || IsExactCopy(we, cf))
 					continue;
-				we.lockPending = false;
-				bool wasSeed = false;
-				const double alignedSc = we.ev.hasAlignedSharpness ? we.ev.alignedSharpnessScore : -1.0;
-				const double sc = (next != nullptr) ? TwoSidedScore(we.ev, *next) : EffectiveScore(we.ev);
-				twoSidedLock_.PushUniqueFrame(sc, we.ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(we.ev), LockBidir(we.ev));
-				return;
+				return j;
 			}
+			return SIZE_MAX;
 		}
 
-		// The two-sided lock is used when it is held and separates the cadence better than the one-sided lock.
-		bool UseTwoSidedLock() const
+		// Window entry i is a one-sided local peak: above both unique neighbours by `margin` (the window test's form).
+		bool OneSidedLocalPeakAt(size_t i, double margin) const
 		{
-			return PhaseCorrectCues() && twoSidedLock_.IsLocked() &&
-			       (!cadenceLock_.IsLocked() || twoSidedLock_.LockSeparationZ() > cadenceLock_.LockSeparationZ());
+			const size_t a = PrevUniqueIndex(i);
+			const size_t b = NextUniqueIndex(i);
+			if (a == SIZE_MAX || b == SIZE_MAX)
+				return false;
+			const double si = ScoreAt(i);
+			return si > ScoreAt(a) + margin && si > ScoreAt(b) + margin;
 		}
 
-		const ForensicGopCadenceLock& ActiveLock() const { return UseTwoSidedLock() ? twoSidedLock_ : cadenceLock_; }
 
 		// TD-ROLES: the bidirectional-asymmetry sample for the lock (-1 = none), from the evidence or the GPU hook.
 		double LockBidir(const FrameRoleEvidence& e) const
@@ -3291,11 +3288,10 @@ namespace TdV2
 		{
 			if (forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock)
 			{
-				const ForensicGopCadenceLock& lk = ActiveLock();
-				dec.cadenceLocked = lk.IsLocked();
-				dec.lockedGopPeriod = lk.LockedPeriod();
-				dec.lockedGopPhase = lk.LockedPhase();
-				dec.lockedSecondaryPhase = lk.SecondaryPhase();
+				dec.cadenceLocked = cadenceLock_.IsLocked();
+				dec.lockedGopPeriod = cadenceLock_.LockedPeriod();
+				dec.lockedGopPhase = cadenceLock_.LockedPhase();
+				dec.lockedSecondaryPhase = cadenceLock_.SecondaryPhase();
 			}
 		}
 
@@ -3571,10 +3567,10 @@ namespace TdV2
 			// dropped and the AlignedSharpness veto below does not apply (the lock's own intrinsic tests confirmed the phase).
 			const bool onLockedPeakPhase = forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
 			                             forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx &&
-			                             ActiveLock().LockPeakMean() >= 0.0 && ActiveLock().IsPeakPhase(targetEntry.uniqueIdx);
+			                             cadenceLock_.LockPeakMean() >= 0.0 && cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx);
 			if (!isPeak && !isValley &&
 			    forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
-			    targetEntry.hasUniqueIdx && ActiveLock().IsPeakPhase(targetEntry.uniqueIdx) &&
+			    targetEntry.hasUniqueIdx && cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx) &&
 			    (tScore >= medScore - quantScoreFloor || onLockedPeakPhase))
 			{
 				isPeak = true;
@@ -3611,15 +3607,47 @@ namespace TdV2
 				}
 			}
 
+			// TD-ROLES item 6, late-Peak relocation (enablePhaseCorrectTemporalCues, default OFF): a one-sided Peak whose
+			// predecessor is stronger on the two-sided score (the temporal cues fired on the frame after the true peak) moves
+			// to that predecessor. The number of Peaks, and so the reference coverage, is kept; only their phase changes.
+			if (PhaseCorrectCues())
+			{
+				// One decision, taken on the predecessor (it has the successor's both neighbours in the window); the
+				// successor's own decision honours it, so exactly one Peak moves.
+				if (window_[targetIdx].peakRelocatedAway)
+				{
+					if (isPeak)
+						dec.latePeakRelocated = true;
+					isPeak = false;
+					dec.cadencePromotedPeak = false;
+				}
+				else if (!isPeak)
+				{
+					const size_t nIdx = NextUniqueIndex(targetIdx);
+					// A late doublet: the successor's one-sided lead is smaller than its two-sided deficit (the two forms
+					// summed favour the predecessor by more than a margin).
+					if (nIdx != SIZE_MAX && OneSidedLocalPeakAt(nIdx, margin) &&
+					    TwoSidedAt(targetIdx) - TwoSidedAt(nIdx) > (ScoreAt(nIdx) - tScore) + margin)
+					{
+						isPeak = true;
+						isValley = false;
+						dec.latePeakRelocated = true;
+						window_[nIdx].peakRelocatedAway = true;
+						if (targetEntry.hasUniqueIdx && window_[nIdx].hasUniqueIdx)
+							cadenceLock_.SwapCompositeSamples(targetEntry.uniqueIdx, window_[nIdx].uniqueIdx, target.sourceBits);
+					}
+				}
+			}
+
 			// TD-ROLES cadence arbitration, demotion (default OFF): while a lock with statistics is held, a window Peak that is
 			// not on a locked peak phase and is not cue-strong (score below the locked primary phase's mean minus one SD
 			// of that phase) is demoted to Reference. Cadence-phase Peaks and cue-strong off-cadence Peaks are kept
 			// (x265 adaptive B placement: a real off-cadence P keeps its Peak).
 			if (isPeak && !dec.cadencePromotedPeak && forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
-			    forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx && ActiveLock().IsLocked() &&
-			    ActiveLock().LockPeakMean() >= 0.0 && !ActiveLock().IsPeakPhase(targetEntry.uniqueIdx))
+			    forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx && cadenceLock_.IsLocked() &&
+			    cadenceLock_.LockPeakMean() >= 0.0 && !cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx))
 			{
-				const double strongFloor = ActiveLock().LockPeakMean() - ActiveLock().LockPeakSd();
+				const double strongFloor = cadenceLock_.LockPeakMean() - cadenceLock_.LockPeakSd();
 				if (tScore < strongFloor)
 				{
 					isPeak = false;
@@ -3654,8 +3682,6 @@ namespace TdV2
 		uint8_t leadFrames_ = kMaxLeadFrames;
 		ForensicPeakV2Config forensicCfg_{};
 		ForensicGopCadenceLock cadenceLock_{};
-		// TD-ROLES phase-correct cues: the same lock fed with the two-sided samples (idle unless the field is on).
-		ForensicGopCadenceLock twoSidedLock_{};
 		std::deque<double> innovationHistory_;
 		std::deque<WindowEntry> window_;
 		std::array<uint64_t, static_cast<size_t>(AbstainReason::Count)> abstainCounts_{};
