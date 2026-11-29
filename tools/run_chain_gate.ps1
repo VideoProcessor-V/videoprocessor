@@ -66,6 +66,7 @@ param(
     [switch]$Footage,            # also run the Footage category with VP_TEST_REQUIRE_FOOTAGE=1 (a missing clip fails)
     [switch]$Corpus,             # also run the Corpus category with VP_TEST_REQUIRE_CORPUS=1 (a missing corpus fails)
     [switch]$Bench,              # also run the Bench category opted in (VP_TEST_BENCH=1) with VP_TEST_REQUIRE_BENCH=1
+    [switch]$Calibration,        # also run MeterHardware + ProjectorHardware with VP_TEST_REQUIRE_METER=1 / VP_TEST_REQUIRE_PROJECTOR=1 (W6 fix B2: a missing meter or projector fails)
     [switch]$NoHarness,          # skip the generated hardware set (harness and the other GpuHardware/GpuOnScreen tests)
     [switch]$GpuWarp,            # also run every GpuWarp test (manifest set) on the hardware GPU (VP_TEST_GPU=hardware)
     [switch]$PrintFilter,        # print the /TestCaseFilter and exit (no run, no power or vstest checks)
@@ -96,6 +97,9 @@ if ($Footage) { $dedicatedJobs += 'Footage' }
 if ($Corpus) { $dedicatedJobs += 'Corpus' }
 if ($Bench) { $dedicatedJobs += 'Bench' }
 foreach ($job in $dedicatedJobs) { $clauses += Get-VpTestFilter -Kind gpu -Categories $job }
+# W6 fix B2 (waiver-full part 02 item 6, 36b519dcf): the real meter / projector tests (Kind::Meter / Kind::Projector) run only here,
+# with their REQUIRE variables set, so a missing or broken spotread / projector path fails instead of skip-passing.
+if ($Calibration) { $clauses += Get-VpTestFilter -Kind gpu -Categories MeterHardware, ProjectorHardware }
 foreach ($name in ($Names -split '\|')) { if ($name) { $clauses += "FullyQualifiedName~$name" } }
 if ($clauses.Count -eq 0) { throw "nothing selected" }
 $filter = $clauses -join '|'
@@ -143,7 +147,7 @@ if (-not $vstest) { throw "vstest.console.exe not found" }
 $trx = Join-Path $OutDir "chain-gate.trx"
 Remove-Item $trx -ErrorAction SilentlyContinue
 $saved = @{}
-foreach ($k in "VP_TEST_GPU", "VP_TEST_ADAPTER", "VP_TEST_REQUIRE_GPU", "VP_TEST_REQUIRE_HARDWARE", "VP_TEST_HARNESS_ONSCREEN", "VP_TEST_HARNESS_FULLSCREEN", "VP_DELAY_GATE_STRICT", "VP_TEST_BASELINE_RENDERER_DLL", "VP_TEST_BILL_RENDERER_DLL", "VP_TEST_FILTER_CLIP", "VP_TEST_REQUIRE_FOOTAGE", "VP_TEST_REQUIRE_CORPUS", "VP_TEST_REQUIRE_BENCH", "VP_TEST_BENCH", "VP_MV_BENCH_ONDEMAND_FRAMES", "VP_TEST_LED_CORRELATION") {
+foreach ($k in "VP_TEST_GPU", "VP_TEST_ADAPTER", "VP_TEST_REQUIRE_GPU", "VP_TEST_REQUIRE_HARDWARE", "VP_TEST_HARNESS_ONSCREEN", "VP_TEST_HARNESS_FULLSCREEN", "VP_DELAY_GATE_STRICT", "VP_TEST_BASELINE_RENDERER_DLL", "VP_TEST_BILL_RENDERER_DLL", "VP_TEST_FILTER_CLIP", "VP_TEST_REQUIRE_FOOTAGE", "VP_TEST_REQUIRE_CORPUS", "VP_TEST_REQUIRE_BENCH", "VP_TEST_BENCH", "VP_TEST_REQUIRE_METER", "VP_TEST_REQUIRE_PROJECTOR", "VP_MV_BENCH_ONDEMAND_FRAMES", "VP_TEST_LED_CORRELATION") {
     $saved[$k] = [Environment]::GetEnvironmentVariable($k)
 }
 # WARNING when the primary display is not on the render adapter: timing tests are then invalid (2026-11-01:
@@ -194,6 +198,7 @@ foreach ($job in $dedicatedJobs) {
 # TQ-X2 dedicated lane defaults (saved/restored above; never override caller-supplied env):
 # - Bench: OnDemandServedShareAndStallPerMode requires VP_MV_BENCH_ONDEMAND_FRAMES > 0 (16 frames = 2^4 sample window).
 # - Footage: enable LedScriptCorrelationTests when VP_TEST_REAL_FOOTAGE is supplied.
+if ($Calibration) { $env:VP_TEST_REQUIRE_METER = "1"; $env:VP_TEST_REQUIRE_PROJECTOR = "1" }
 if ($Bench -and -not $env:VP_MV_BENCH_ONDEMAND_FRAMES) { $env:VP_MV_BENCH_ONDEMAND_FRAMES = "16" }
 if ($Footage -and $env:VP_TEST_REAL_FOOTAGE -and -not $env:VP_TEST_LED_CORRELATION) { $env:VP_TEST_LED_CORRELATION = "1" }
 if ($OnScreen) { $env:VP_TEST_HARNESS_ONSCREEN = "1" }
@@ -228,6 +233,9 @@ $referenceDlls | ForEach-Object { $_ }
 # Remove an entry when its fix lands; never add one to get past a new failure.
 # (CalibrationPatternsAreExactCodesInTheBackbuffer left the list 2026-11-07: passed 10/10 on 2026-11-01.)
 $knownFailures = [ordered]@{
+    # W6 fix B2 (S2, tests-tools M4): Kind::PqOutput fails under VP_TEST_REQUIRE_HARDWARE=1 on an SDR output. Known red, owner-visible:
+    # S5-HIGH-01 (deferred) keeps the output policy SDR-only, so the PQ leg cannot reach its subject. Remove when S5-HIGH-01 lands.
+    "CalibrationToneCurveReportedWithTheOutput_HdrLeg" = "S5-HIGH-01 (deferred): LibplaceboOutputPolicy is SDR-only, the PQ tone-curve leg is unreachable (KNOWN RED)"
 }
 $failed = @($results | Where-Object { $_.outcome -ne "Passed" })
 $known = @($failed | Where-Object { $knownFailures.Contains([string]$_.testName) })
@@ -263,7 +271,7 @@ $markers | ForEach-Object { "  marker: $_" }
 # A skipped GPU-required test passes natively (CppUnitTest has no Inconclusive), so the gate fails on every marker that means
 # GPU evidence was not produced: no GPU/hardware, no baseline renderer (identity-vs-baseline tests), incompatible baseline, no
 # original shader/motion engine/filter clip, and "SKIPPED" lines that name the GPU switch or timer queries.
-$gpuEvidence = @("SKIP-NO-GPU *", "SKIP-NO-HARDWARE *", "SKIP-NO-BASELINE *", "SKIP-INCOMPATIBLE-BASELINE *", "SKIP-NO-ORIGINAL *", "SKIP-NO-ENGINE *", "SKIP-NO-CLIP *",
+$gpuEvidence = @("SKIP-NO-GPU *", "SKIP-NO-HARDWARE *", "SKIP-NO-BASELINE *", "SKIP-INCOMPATIBLE-BASELINE *", "SKIP-NO-PQ-OUTPUT *", "SKIP-NO-ORIGINAL *", "SKIP-NO-ENGINE *", "SKIP-NO-CLIP *",
     "SKIPPED*VP_TEST_GPU*", "SKIPPED*timer quer*")
 $noGpu = @($markers | Where-Object { $m = $_; @($gpuEvidence | Where-Object { $m -like $_ }).Count -gt 0 })
 $noGpu | ForEach-Object { "  GPU evidence missing (skipped, fails the gate): $_" }
@@ -272,7 +280,7 @@ $noGpu | ForEach-Object { "  GPU evidence missing (skipped, fails the gate): $_"
 # absent; fails under VP_TEST_REQUIRE_SPEEDUP=1) were unclassified (listed, not failed) and are labelled here, unchanged in effect.
 # tools/test_run_chain_gate_markers.py fails when a marker a test can emit is in neither list.
 $notRunKinds = @("SKIP-NO-CORPUS *", "SKIP-NO-FOOTAGE *", "SKIP-NO-LOOPBACK *", "SKIP-NO-RECORDINGS *", "SKIP-NO-METER *", "SKIP-NO-PROJECTOR *",
-    "SKIP-READBACK *", "SKIP-PQ-OUTPUT *", "SKIP-OPT-IN *", "SKIP-NO-DISPLAY-TIMING *", "SKIP-FORK-ONLY-PL0004 *", "SKIP-PARKED-NETS *",
+    "SKIP-READBACK *", "SKIP-OPT-IN *", "SKIP-NO-DISPLAY-TIMING *", "SKIP-FORK-ONLY-PL0004 *", "SKIP-PARKED-NETS *",
     "SKIP-NO-BEFORE *", "SKIPPED*")
 $markers | Where-Object { $m = $_; $noGpu -notcontains $m } | ForEach-Object {
     $isNotRun = @($notRunKinds | Where-Object { $m -like $_ }).Count -gt 0
@@ -283,6 +291,7 @@ $markers | Where-Object { $m = $_; $noGpu -notcontains $m } | ForEach-Object {
 $dedicatedMarkers = @{ Footage = "SKIP-NO-FOOTAGE *"; Corpus = "SKIP-NO-CORPUS *"; Bench = "SKIP-OPT-IN *" }
 $noDedicated = @()
 foreach ($job in $dedicatedJobs) { $pat = $dedicatedMarkers[$job]; $noDedicated += @($markers | Where-Object { $_ -like $pat }) }
+if ($Calibration) { $noDedicated += @($markers | Where-Object { $_ -like "SKIP-NO-METER *" -or $_ -like "SKIP-NO-PROJECTOR *" }) }
 $noDedicated | ForEach-Object { "  dedicated job evidence missing (skipped, fails the gate): $_" }
 $noTiming = @()
 if ($onScreenRequested) {
