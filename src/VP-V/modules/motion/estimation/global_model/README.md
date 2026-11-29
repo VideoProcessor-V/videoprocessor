@@ -211,7 +211,7 @@ departs from the winner's by more than the winner's own threshold there (a near-
 the NVOF quantum separation still applies. The exclusive ratio uses the shipped scale (`ratio / 0.5`) and the shipped gate
 (`kAmbiguousGate`, 0.35): only a rival that makes the record Ambiguous lowers the ambiguity, so the graded logistic input is
 otherwise the shipped signal and the test only demotes. No new constant. Cost: one pass over the samples per competitor
-hypothesis (24 at most). The model is unchanged (confidence and reason only). Tests: `TwoLayersSharingTheInlierBandAreAmbiguous`,
+hypothesis (24 at most). The model is unchanged (confidence and reason only). Tests: `TwoLayersSharingTheInlierBandReportTheLargerLayer` (its off case),
 `ExclusiveDominanceOnlyDemotes`, `OneNoisyMotionIsNoRival`; `camera_eval fit --no-exclusive-dominance` = the shipped test alone.
 
 ### Separated layers before a band-sharing rival demotes (camera fix round 4, 2026-11-28; `Config::exclusiveLayerSplit`, default true)
@@ -228,8 +228,24 @@ A tie or a larger rival stays Ambiguous, as in round 3. Unlike round 3 this can 
 demoted. Measured (round 4, FIX log): crowd 0.879 -> 0.884, sol 0.783 -> 0.804, tos 0.984, boat 0.317 unchanged, coded wrong 0 on
 every clip. Boat stays at 0.317 because, separated rigidly, the static sign is the LARGER layer on the cadence phases 1 and 2;
 the round-2 records there were a homography bending from the trees into the sign. Tests:
-`ASmallerSeparatedLayerKeepsTheCameraWithoutTheBend`, `ComparableSeparatedLayersStayAmbiguous`; `camera_eval fit
+`ASmallerSeparatedLayerKeepsTheCameraWithoutTheBend`, `ComparableSeparatedLayersReportTheLargerLayer` (its off case); `camera_eval fit
 --no-layer-split` = round 3.
+
+### The larger of two similar layers is the camera (camera fix round 5, owner 2026-11-29 option (c); `Config::layerChoiceBySize`, default true)
+Rule: when the winner and a band-sharing rival separate into two distinct, spatially coherent rigid layers and the winner is not
+significantly larger, the layer with more separated support is the camera and the other is reported as the object layer; layers
+that do not separate, a layer that is not coherent, or an exact tie stay Ambiguous. "Similar" = `z < layerSplitSigmas` (round 4's
+binomial margin; a significantly larger rival is included). "Coherent" = over the 4-neighbour sample-cell pairs that touch the
+layer, the same-layer share beats a random assignment of the same counts by `z >= layerSplitSigmas` (`LayerCoherenceZ`). The camera
+is the chosen layer refitted on its own samples (the winner's type for the winner's layer, the rival's rigid type otherwise); the
+other layer is `CameraMotion::objectLayer` (id continuity shared with K10a, `SetObjectLayer`) and `verdictFlags & kVerdictLargerLayer`
+(informative, not a demotion; defined in GlobalModelFit.h). Far-apart layers (no band sharing) are unchanged: the shipped overlap
+test keeps them Ambiguous. Neither-layer guard: a winner that bends between two layers one band apart can hold both as inliers and
+is within one band of each, so the resolvability rule never counted a rival (round 4: a confident 0.70 px camera beside a 1.5 px
+move on a 55 % static field). Rivals are also seeded from the winner's outer band (residual above half its threshold); when only
+such a raw rival would demote, the split alone decides (layers that merge leave the record untouched). Tests:
+`TheLargerOfTwoSimilarLayersIsTheCamera`, `AUsableCameraIsAlwaysOneOfTheTwoLayers`, `AScatteredRivalIsNotALayer`; `camera_eval fit
+--no-size-choice` = round 4. Camera default stays OFF.
 
 Measured with `tools/camera_eval` (`run_eval.py --match`; usable = valid and confidence >= 0.5; real truth = master
 DIS/NVOF fits that agree, region metric described in `tools/camera_eval/xcheck_real.py`):
@@ -428,6 +444,7 @@ The fitter's own options are `Config` fields set by the tests and `tools/camera_
 | `Config::exclusiveDominance` (internal; no key) | internal | bool | false, true | true | none (internal) | not built | a two-motion record is `Ambiguous` ("no dominant camera motion") in the camera status text; never usable | same on every tier |
 | `Config::exclusiveLayerSplit` (internal; no key) | internal | bool | false, true | true | none (internal) | not built | a record whose separated rival is not significantly smaller stays `Ambiguous` ("no dominant camera motion"); never usable | same on every tier |
 | `Config::layerSplitSigmas` (internal; no key) | internal | double | > 0 | 2.0 | none (internal) | not built | as `exclusiveLayerSplit` | same on every tier |
+| `Config::layerChoiceBySize` (internal; no key) | internal | bool | false, true | true | none (internal) | not built | a band-sharing pair of similar coherent layers reports the larger as the camera (flag kVerdictLargerLayer, objectLayer = the other); false = round 4 (Ambiguous) | same on every tier |
 | `Config::dynTexture` (internal; no key) | internal | bool | false, true | false | none (internal) | not built | `Ambiguous` with the dynamic-texture reason text; never usable (visible fallback) | same on every tier |
 | `Config::staticCamera` (internal; no key) | internal | bool | false, true | false | none (internal) | not built | `Ambiguous` with the static-background reason text (foreground object); never usable (visible fallback) | same on every tier |
 | `Config::staticCfg.minStaticShare` | internal | float | 0..1 | 0.4 | none (internal) | not built | none | same on every tier |
