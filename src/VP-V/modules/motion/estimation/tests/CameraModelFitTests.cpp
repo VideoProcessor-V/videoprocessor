@@ -497,6 +497,64 @@ namespace VideoProcessorTest
 				}
 		}
 
+		// Camera fix round 5 (owner 2026-11-29 ~09:00, option (c); Config::layerChoiceBySize): a static region LARGER than the
+		// 1.5 + 1.5 px move beside it is the camera, and the move is reported as the object layer. Round 4 left these fields
+		// Ambiguous (the winner's layer was not significantly larger), or worse, kept a bent camera between the layers.
+		TEST_METHOD(TheLargerOfTwoSimilarLayersIsTheCamera)
+		{
+			for (const double share : { 0.55, 0.60, 0.65 })
+			{
+				const Field f = StaticBesideMove(share, 0.15);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				const std::string what = Fmt("static (larger) beside a 1.5 px move", r) + " share=" + std::to_string(share);
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, what);
+				Require(std::fabs(r.params.h[2]) < 0.05 && std::fabs(r.params.h[5]) < 0.05, "the static layer is the camera: " + what);
+				Require((r.verdictFlags & kVerdictLargerLayer) != 0 && (r.verdictFlags & kVerdictAnyDemotion) == 0, "flagged, not demoted: " + what);
+				Require(r.haveObjectLayer && r.objectLayer.id != 0 && r.objectLayer.blocks > 0, "the move is the object layer: " + what);
+				Require(std::fabs(r.objectLayer.h[2] - 1.5) < 0.1 && std::fabs(r.objectLayer.h[5] - 1.5) < 0.1,
+					"the object layer is the move: " + what + " obj=" + std::to_string(r.objectLayer.h[2]) + "," + std::to_string(r.objectLayer.h[5]));
+			}
+		}
+
+		// The "neither layer" guard (round 5 acceptance): on every static share beside the 1.5 + 1.5 px move, a usable record's
+		// camera is ONE of the two layers (within 0.1 px of 0 or of 1.5 / 1.5), never a compromise between them. Round 4 kept a
+		// confident 0.70 / 0.70 px camera on a 55 % static field (the winner bent across both layers and held them as inliers).
+		TEST_METHOD(AUsableCameraIsAlwaysOneOfTheTwoLayers)
+		{
+			for (const double share : { 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70 })
+				for (const double noise : { 0.15, 0.25 })
+				{
+					const Field f = StaticBesideMove(share, noise);
+					Fitter fitter;
+					const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+					if (!(r.valid && r.confidence >= 0.5))
+						continue;
+					const bool isStatic = std::fabs(r.params.h[2]) < 0.1 && std::fabs(r.params.h[5]) < 0.1;
+					const bool isMove = std::fabs(r.params.h[2] - 1.5) < 0.1 && std::fabs(r.params.h[5] - 1.5) < 0.1;
+					Require(isStatic || isMove, Fmt("usable camera matches neither layer", r) + " share=" + std::to_string(share) +
+						" noise=" + std::to_string(noise));
+				}
+		}
+
+		// Coherence: a static rival SCATTERED over 45 % of the picture (2x2-block patches at random) is not a layer, so the size
+		// rule never makes it the camera; the record stays not usable as before.
+		TEST_METHOD(AScatteredRivalIsNotALayer)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(1.5, 1.5));
+			SplitMix64 rng(91);
+			for (int y = 0; y + 1 < f.gridH; y += 2)
+				for (int x = 0; x + 1 < f.gridW; x += 2)
+					if (rng.Unit() < 0.45)
+						f.AddObject(x, y, 2, 2, 0, 0);
+			f.AddNoise(0.15, 92);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+			Require((r.verdictFlags & kVerdictLargerLayer) == 0 && !(r.valid && r.confidence >= 0.5 && std::fabs(r.params.h[2]) < 0.1),
+				Fmt("scattered static 45 %", r));
+		}
+
 		// No rival from noise: one motion with vector noise up to the inlier band stays a confident camera with the test on
 		// (a near-copy of the winner that splits the noise departs by less than the winner's band and is never counted).
 		TEST_METHOD(OneNoisyMotionIsNoRival)
