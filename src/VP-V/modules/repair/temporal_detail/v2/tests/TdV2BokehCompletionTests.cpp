@@ -510,10 +510,10 @@ namespace TdV2BokehCompletionNs
 		return m;
 	}
 
-	// CPU vs GPU chroma: coded deltas within kParityTol everywhere; delivered output within kParityTol outside
-	// `deliveredExcl`. The delivered CHR-MEDIUM-2 upsample at explicit-bokeh pixels is implemented differently by the
-	// two engines (CPU: L-only / L+M plane upsample; GPU: bilinear instead of Catmull-Rom across the boundary) and
-	// already differs for LowBandCellOnly on a 4:2:0 -> 4:2:2 fixture, so those pixels are reported, not asserted.
+	// CPU vs GPU chroma: coded deltas and the delivered output within kParityTol everywhere. TD pkg J (item 5, M1
+	// follow-up): since package G's CHR-MEDIUM-2 fix (the GPU samples the low-only / L+M delta plane at explicit-bokeh
+	// pixels, r2/td-parity 9e0c31231) the delivered parity INSIDE the bokeh rect (`deliveredExcl`) is asserted too, for
+	// LowBandCellOnly and LowMidCellOnly; it is also logged separately.
 	static void ChromaParity(WarpContext& ctx, const Config& cfg, const ChromaProcessInput& in,
 	                         const ChromaProcessResult& cpu, const char* tag, const ActiveRect* deliveredExcl = nullptr)
 	{
@@ -530,8 +530,14 @@ namespace TdV2BokehCompletionNs
 		Assert::IsTrue(dCb <= kParityTol && dCr <= kParityTol,
 			(std::wstring(t.begin(), t.end()) + Msg(": chroma |GPU-CPU| Cb %.6f Cr %.6f", dCb, dCr)).c_str());
 		if (deliveredExcl != nullptr)
-			Logger::WriteMessage((t + ": delivered |GPU-CPU| inside the bokeh rect (CHR-MEDIUM-2, reported) " +
-				std::to_string(MaxAbsDiff(cpu.outputCb, gr.outputCb))).c_str());
+		{
+			const double iCb = MaxAbsDiff(cpu.outputCb, gr.outputCb);
+			const double iCr = MaxAbsDiff(cpu.outputCr, gr.outputCr);
+			Logger::WriteMessage((t + ": delivered |GPU-CPU| incl. the bokeh rect (CHR-MEDIUM-2) Cb " + std::to_string(iCb) +
+				" Cr " + std::to_string(iCr)).c_str());
+			Assert::IsTrue(iCb <= kParityTol && iCr <= kParityTol,
+				(std::wstring(t.begin(), t.end()) + Msg(": delivered |GPU-CPU| inside the bokeh rect Cb %.6f Cr %.6f", iCb, iCr)).c_str());
+		}
 		Assert::AreEqual(cpu.focusVetoCells, gr.focusVetoCells,
 			(std::wstring(t.begin(), t.end()) + L": chroma focusVetoCells CPU/GPU mismatch").c_str());
 	}
