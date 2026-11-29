@@ -48,3 +48,9 @@ edited, deleted or weakened test, checker or baseline needs a register entry in
 owner. Coders request waivers through their lead and never grant them. Each test
 change needs a derived bar and a mutation proof. The process is in
 `docs/audit/waiver-register.md`, and `tools/check_test_tamper.py` enforces it.
+
+Merge commits are checked too (fix lead 2 ruling, 11-29). The checker judges each merge after
+57f9a545a by its own change (`git show --remerge-diff`). A resolution that drops a test line from the
+integration branch (the first parent) is flagged, even when it takes the merged package's exact text:
+a dropped test needs its own waiver, listed on the merge sha. A resolution that keeps the first parent's
+text, or keeps both sides, is not flagged. Self-tests cover both directions.
