@@ -81,4 +81,30 @@ namespace ScalerReference
 			return ResampleAxis(ResampleAxis(in, false, 0.0, in.h, dstH, spec, phaseY), true, 0.0, in.w, dstW, spec, phaseX);
 		return ResampleAxis(ResampleAxis(in, true, 0.0, in.w, dstW, spec, phaseX), false, 0.0, in.h, dstH, spec, phaseY);
 	}
+
+	// Waiver triage S7 (C2, 11-29): the analytic energy gain of one axis of a 2x upscale with these taps for a source cosine of
+	// frequency `omega` (rad / source px). Output texel i sits at source position (i + 0.5) / 2 (phases 0.25 / 0.75); the
+	// cosine leaves it as Re(e^{i theta} P(omega)), P = sum_t tap_t e^{i omega (x_t + 0.5 - pos)}, so the energy gain is the
+	// mean of |P|^2 over the two phases. A 2-D separable mode's amplitude gain is sqrt(gain_x x gain_y). The test bounds
+	// (grain retention ceilings) are computed from this, so they follow the kernel definition, never a literal.
+	inline double PassbandEnergy2x(const ScalerKernels::Spec& spec, double omega)
+	{
+		double e = 0.0;
+		for (int i : { 40, 41 })   // two adjacent output texels: source positions 20.25 and 20.75 (interior, both phases)
+		{
+			std::vector<double> taps;
+			int first = 0;
+			Taps(spec, 0.0, 0.5, i, taps, first);
+			const double pos = (i + 0.5) * 0.5;
+			double re = 0.0, im = 0.0;
+			for (size_t t = 0; t < taps.size(); ++t)
+			{
+				const double d = first + static_cast<int>(t) + 0.5 - pos;
+				re += taps[t] * std::cos(omega * d);
+				im += taps[t] * std::sin(omega * d);
+			}
+			e += 0.5 * (re * re + im * im);
+		}
+		return e;
+	}
 }

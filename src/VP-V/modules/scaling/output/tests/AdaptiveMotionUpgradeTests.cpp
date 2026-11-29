@@ -28,6 +28,7 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
+#include <VP-V/modules/scaling/shared/ScalerReference.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 
 #include <algorithm>
@@ -2823,11 +2824,15 @@ namespace VideoProcessorTest
 					return 512.0f / 1023.0f + 0.06f * std::sin(x * 0.45f) * std::cos(y * 0.41f);   // texture
 				};
 
+				// Waiver triage S7 (C2, 11-29; Gemini 11-29 follow-up): maxRetention is no longer 1.05 / 1.10 (up to 10 % grain
+				// amplification) but the ANALYTIC passband bound of the two branches, computed after the modes below from the kernel
+				// definitions (ScalerReference::PassbandEnergy2x): the sharp branch = Lanczos-3 x this test's passband sharpening
+				// hook, the alias-safe branch = the product default ScalerKernels::DefaultAliasSafe() (Catmull-Rom).
 				struct BandSpec { const wchar_t* name; int x0; int x1; double minRetention; double maxRetention; };
-				const BandSpec bands[3] = {
-					{ L"flat", 16, ow / 3 - 16, 0.95, 1.05 },
-					{ L"dark-flat", ow / 3 + 16, 2 * ow / 3 - 16, 0.95, 1.05 },
-					{ L"texture", 2 * ow / 3 + 16, ow - 16, 0.90, 1.10 }
+				BandSpec bands[3] = {
+					{ L"flat", 16, ow / 3 - 16, 0.95, 0.0 },
+					{ L"dark-flat", ow / 3 + 16, 2 * ow / 3 - 16, 0.95, 0.0 },
+					{ L"texture", 2 * ow / 3 + 16, ow - 16, 0.90, 0.0 }
 				};
 
 				// (a) Primary two-sided ground-truth retention test across motionStrength in {0.0, 0.35, 0.70, 1.0}.
@@ -2862,6 +2867,30 @@ namespace VideoProcessorTest
 						modes[m].wy = 6.28318530717958647692 * static_cast<double>(my) / 48.0;
 						for (int f = 0; f < 3; ++f)
 							modes[m].ph[f] = 6.28318530717958647692 * nextU01();
+					}
+					// S7: the analytic ceiling. Per mode, the sharp branch's amplitude gain is Lanczos-3's 2x passband gain times the
+					// hook's response c + 0.25 (c - blur4) at the output frequencies (w / 2): 1 + 0.25 (1 - (cos(wx/2) + cos(wy/2)) / 2);
+					// the alias-safe branch's is the default kernel's passband gain (<= 1). Any blend, held or not, of the two (a convex
+					// mix per pixel) stays at or below the larger bound over the modes.
+					{
+						ScalerKernels::Spec lanczos3;
+						lanczos3.kind = ScalerKernels::Kind::Lanczos;
+						lanczos3.radius = 3;
+						const ScalerKernels::Spec safeDefault = ScalerKernels::DefaultAliasSafe();
+						double bound = 0.0;
+						for (const Harmonic& mo : modes)
+						{
+							const double hook = 1.0 + 0.25 * (1.0 - 0.5 * (std::cos(0.5 * mo.wx) + std::cos(0.5 * mo.wy)));
+							const double sharpGain = hook * std::sqrt(ScalerReference::PassbandEnergy2x(lanczos3, mo.wx) *
+								ScalerReference::PassbandEnergy2x(lanczos3, mo.wy));
+							const double safeGain = std::sqrt(ScalerReference::PassbandEnergy2x(safeDefault, mo.wx) *
+								ScalerReference::PassbandEnergy2x(safeDefault, mo.wy));
+							bound = (std::max)(bound, (std::max)(sharpGain, safeGain));
+						}
+						Assert::IsTrue(bound > 1.0 && bound < 1.05, (L"S7 analytic ceiling (sharp hook x Lanczos-3 ripple): " +
+							std::to_wstring(bound)).c_str());
+						for (BandSpec& b : bands)
+							b.maxRetention = bound;
 					}
 					const double targetSigma = 8.0 / 1023.0;
 					// Analytical RMS of sum_{m=0..31} cos(wx*u + wy*v + ph) is sqrt(32 / 2) = 4.0 -> scale by targetSigma / 4.0.

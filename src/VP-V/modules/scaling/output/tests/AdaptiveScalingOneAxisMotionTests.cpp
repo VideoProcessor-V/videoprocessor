@@ -424,8 +424,11 @@ namespace VideoProcessorTest
 			// (Lanczos(3) sharp vs Hermite & CatmullRom alias-safe via ScalerReference::Resample, zero invented
 			// safeGain literals!) across flat, dark-flat, and texture zones and across BOTH static (m = 1.0)
 			// and fast-motion / missing-vector (m = motionFloor, m = 0.0) weights. Verify two-sided ground-truth
-			// retention ([0.95, 1.05] on flat/dark-flat, [0.90, 1.10] on texture) against analytical 2x Nyquist
-			// ground truth, plus a box-blur grain-wiping negative control.
+			// retention against analytical 2x Nyquist ground truth, plus a box-blur grain-wiping negative control.
+			// Waiver triage S7 (C2, 11-29; Gemini 11-29 follow-up): the upper bound is no longer 1.05 / 1.10 (10 % grain
+			// amplification allowed) but each kernel's ANALYTIC passband bound, computed below from the kernel definition
+			// (the same taps ScalerReference::Taps uses), so it follows the default alias-safe kernel; and the exact mix law
+			// (the blend's grain is w x sharp grain + (1 - w) x alias-safe grain, linear per pixel) is asserted again.
 			using namespace HybridBlend;
 			const int sw = 48, sh = 48, ow = 96, oh = 96;
 
@@ -464,22 +467,44 @@ namespace VideoProcessorTest
 			ScalerKernels::Spec sharpSpec;
 			sharpSpec.kind = ScalerKernels::Kind::Lanczos;
 			sharpSpec.radius = 3;
-			ScalerKernels::Spec safeSpecs[2] = {};
+			ScalerKernels::Spec safeSpecs[3] = {};
 			safeSpecs[0].kind = ScalerKernels::Kind::Hermite;
 			safeSpecs[0].radius = 2;
 			safeSpecs[1].kind = ScalerKernels::Kind::CatmullRom;
 			safeSpecs[1].radius = 2;
+			safeSpecs[2] = ScalerKernels::DefaultAliasSafe();   // the product default (Catmull-Rom, OD 11-29 ~09:00)
 
-			struct Band { const wchar_t* name; double base; double texture; double minRet; double maxRet; };
+			// S7: the analytic passband bound of a kernel at this 2x upscale. A source cosine of frequency w (rad / source px)
+			// leaves output phase d (the two 2x phases: output centre at source position frac 0.25 / 0.75) as
+			// Re(e^{i...} P_d(w)), P_d(w) = sum_t tap_t e^{i w (x_t + 0.5 - pos)}; its energy gain is mean_d |P_d|^2 per axis
+			// (separable: the product of the two axes). The bound is the largest per-mode amplitude gain over the grain's
+			// modes: any weighted mix of modes, and (by convexity of |w a + (1 - w) b|^2) any blend of two kernels, stays
+			// at or below max(bound_sharp, bound_safe). Model check (scratch D:\codex\reviews-scratch\w6-fix\c2\s7_model.py):
+			// bounds Lanczos-3 1.0040, Catmull-Rom 0.9999, hermite 0.9910; measured retentions 1.0016 / 0.9982 / 0.9706.
+			auto passbandBound = [&](const ScalerKernels::Spec& spec) {
+				double b = 0.0;
+				for (const Harmonic& mo : modes)
+					b = (std::max)(b, std::sqrt(ScalerReference::PassbandEnergy2x(spec, mo.wx) * ScalerReference::PassbandEnergy2x(spec, mo.wy)));
+				return b;
+			};
+			const double sharpBound = passbandBound(sharpSpec);
+			Assert::IsTrue(sharpBound > 1.0 && sharpBound < 1.02, (L"Lanczos-3 passband ripple is at most about 1-2 % (Gemini 11-29): " +
+				std::to_wstring(sharpBound)).c_str());
+
+			struct Band { const wchar_t* name; double base; double texture; double minRet; };
 			const Band bands[] = {
-				{ L"flat", 512.0 / 1023.0, 0.0, 0.95, 1.05 },
-				{ L"dark flat", 80.0 / 1023.0, 0.0, 0.95, 1.05 },
-				{ L"texture", 512.0 / 1023.0, 0.06, 0.90, 1.10 }
+				{ L"flat", 512.0 / 1023.0, 0.0, 0.95 },
+				{ L"dark flat", 80.0 / 1023.0, 0.0, 0.95 },
+				{ L"texture", 512.0 / 1023.0, 0.06, 0.90 }
 			};
 
 			float wMin = 1.0f, wMax = 0.0f;
 			for (const ScalerKernels::Spec& safeSpec : safeSpecs)
 			{
+				const double safeBound = passbandBound(safeSpec);
+				Assert::IsTrue(safeBound <= 1.0 + 1e-9, (L"an alias-safe kernel's passband gain is <= 1 (Gemini 11-29): " +
+					std::to_wstring(safeBound)).c_str());
+				const double maxRet = (std::max)(sharpBound, safeBound);   // the analytic ceiling of every blend of the two
 				for (const Band& b : bands)
 				{
 					ScalerReference::Image cleanSrc(sw, sh), noisySrc(sw, sh);
@@ -523,7 +548,7 @@ namespace VideoProcessorTest
 								wMin = (std::min)(wMin, w);
 								wMax = (std::max)(wMax, w);
 
-								double blendEnergy = 0.0;
+								double blendEnergy = 0.0, mixEnergy = 0.0;
 								for (int qy = 8; qy < oh - 8; ++qy)
 									for (int qx = 8; qx < ow - 8; ++qx)
 									{
@@ -535,10 +560,20 @@ namespace VideoProcessorTest
 											static_cast<float>(safeClean.at(qx, qy)), w);
 										const double gOut = static_cast<double>(outNoisy) - static_cast<double>(outClean);
 										blendEnergy += gOut * gOut;
+										// The exact mix law (restored, S7): the branches' own grain mixed by the law's weight.
+										const double gMix = w * (sharpNoisy.at(qx, qy) - sharpClean.at(qx, qy)) +
+											(1.0 - w) * (safeNoisy.at(qx, qy) - safeClean.at(qx, qy));
+										mixEnergy += gMix * gMix;
 									}
 								const double retention = std::sqrt(blendEnergy / gtEnergy);
-								Assert::IsTrue(retention >= b.minRet && retention <= b.maxRet,
-									(std::wstring(b.name) + L" real-kernel two-sided grain retention out of bounds: " +
+								const double expected = std::sqrt(mixEnergy / gtEnergy);
+								// 1e-3: the pre-e52e607db mix-law tolerance; float32 BlendLuma rounding is about 1e-5 of the grain here.
+								Assert::IsTrue(std::fabs(retention - expected) <= 1.0e-3, (std::wstring(b.name) + L" retention " +
+									std::to_wstring(retention) + L" != weighted branch mix " + std::to_wstring(expected) + L" at w " +
+									std::to_wstring(w)).c_str());
+								Assert::IsTrue(retention >= b.minRet && retention <= maxRet,
+									(std::wstring(b.name) + L" real-kernel grain retention out of [" + std::to_wstring(b.minRet) + L", " +
+										std::to_wstring(maxRet) + L" (analytic passband bound)]: " +
 										std::to_wstring(retention) + L" at w=" + std::to_wstring(w)).c_str());
 							}
 				}
