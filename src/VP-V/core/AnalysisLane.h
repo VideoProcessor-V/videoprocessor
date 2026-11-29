@@ -377,6 +377,83 @@ struct LaneNodeInfo {
     std::string name;
 };
 
+struct CarriedCpuEntry {
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
+    VpIndicator::Stamp honoured;
+    VpIndicator::CounterMask carryMask = 0;
+};
+
+class CarriedCpuCache {
+public:
+    void Put(ProductId id, uint64_t seq, std::shared_ptr<const std::vector<uint8_t>> bytes,
+             const VpIndicator::Stamp& honoured, VpIndicator::CounterMask carryMask)
+    {
+        if (!bytes || bytes->empty())
+            return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        map_[std::make_pair(id, seq)] = CarriedCpuEntry{ std::move(bytes), honoured, carryMask };
+    }
+
+    std::shared_ptr<const std::vector<uint8_t>> Find(ProductId id, uint64_t seq, size_t expectedBytes,
+                                                     const VpIndicator::Indicator* ind = nullptr) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = map_.find(std::make_pair(id, seq));
+        if (it == map_.end() || !it->second.bytes || it->second.bytes->size() != expectedBytes)
+            return std::shared_ptr<const std::vector<uint8_t>>();
+        if (ind != nullptr && !VpIndicator::SameFor(it->second.honoured, ind->StampOf(seq), it->second.carryMask))
+            return std::shared_ptr<const std::vector<uint8_t>>();
+        return it->second.bytes;
+    }
+
+    bool Copy(ProductId id, uint64_t seq, size_t expectedBytes, std::vector<uint8_t>* out,
+              const VpIndicator::Indicator* ind = nullptr) const
+    {
+        if (out == nullptr || expectedBytes == 0)
+            return false;
+        const std::shared_ptr<const std::vector<uint8_t>> b = Find(id, seq, expectedBytes, ind);
+        if (!b)
+            return false;
+        out->assign(b->begin(), b->end());
+        return true;
+    }
+
+    bool CopyTo(ProductId id, uint64_t seq, uint8_t* dst, size_t n,
+                const VpIndicator::Indicator* ind = nullptr) const
+    {
+        if (dst == nullptr || n == 0)
+            return false;
+        const std::shared_ptr<const std::vector<uint8_t>> b = Find(id, seq, n, ind);
+        if (!b)
+            return false;
+        std::copy_n(b->data(), n, dst);
+        return true;
+    }
+
+    void Clear()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        map_.clear();
+    }
+
+    template <class KeepFn>
+    void Prune(uint64_t sealedSeq, KeepFn keepOf)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = map_.begin(); it != map_.end();) {
+            const uint64_t keep = keepOf(it->first.first);
+            if (it->first.second + keep < sealedSeq)
+                it = map_.erase(it);
+            else
+                ++it;
+        }
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::map<std::pair<ProductId, uint64_t>, CarriedCpuEntry> map_;
+};
+
 struct LaneState {
     // Keeps the Indicator this state's runner reads alive (declared first: destroyed last). Null when the
     // lane was built on a raw pointer (tests).
@@ -871,6 +948,8 @@ public:
         const int idx = st->IndexOf(id);
         if (idx < 0 || !st->bufs[size_t(idx)] || n != st->bufs[size_t(idx)]->Bytes())
             return false;
+        if (CopyCarriedCpu(id, seq, dst, n))
+            return true;
         const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the owner form's frame (req.seq)
         const bool ok = RunCpuLive(*st, st->graph.nodes[size_t(idx)], seq, 0u, dst, n, inputOf);
         if (ok)
@@ -1035,6 +1114,8 @@ public:
         const bool mayCarryCpu = cur && (reasons & ~kCarryReasons) == 0u;
         if (mayCarryCpu)
             CarryCpuFrom(*cur, *st, fromSeq);
+        else if (carried_)
+            carried_->Clear();
         NotifyNewest(*st);
         std::atomic_store(&state_, st);
         st->runner->SetAsyncCpuWorkers(workersRunning_.load(std::memory_order_acquire) != 0);
@@ -1147,7 +1228,7 @@ public:
         totalAhead_ += lastAhead_;
         totalInRender_ += lastInRender_;
         totalDeclined_ += lastDeclined_;
-        PruneCarriedCpu(seq);
+        PruneCarriedCpu(seq, *st);
         return res;
     }
 
@@ -1347,8 +1428,19 @@ public:
         // it with the one law the seal accepts. The render frame and older frames stay sealed-only (a lagged seal is not bypassed).
         const bool ahead = haveRenderSeq_ && seq > renderSeq_ && st->graph.nodes[size_t(idx)].backend == Backend::Cpu;
         out.info = st->table->At(size_t(idx)).Read(seq, ahead);
-        if (out.info.kind == ReadInfo::None)
+        if (out.info.kind == ReadInfo::None) {
+            const CpuBuffers* b = st->bufs[size_t(idx)].get();
+            if (b != nullptr && carried_) {
+                const std::shared_ptr<const std::vector<uint8_t>> carried =
+                    carried_->Find(id, seq, b->Bytes(), ind_);
+                if (carried) {
+                    out.state = ProductRead::Live;
+                    out.cpu = carried->data();
+                    out.cpuBytes = carried->size();
+                }
+            }
             return out;
+        }
         out.state = out.info.kind == ReadInfo::Ring ? ProductRead::Ring : ProductRead::Live;
         const CpuBuffers* b = st->bufs[size_t(idx)].get();
         if (b != nullptr) {
@@ -1386,8 +1478,20 @@ public:
         AncestorRef ref{};
         int liveIndex = -1;
         SlotSet& set = st->table->At(size_t(idx));
-        if (!set.PinRef(seq, &ref, &liveIndex, !ahead))
-            return res;   // PinRef failed -> ProductRead::None (never hand out an unpinned slot pointer)
+        if (!set.PinRef(seq, &ref, &liveIndex, !ahead)) {
+            const CpuBuffers* b = st->bufs[size_t(idx)].get();
+            if (b != nullptr && carried_) {
+                const std::shared_ptr<const std::vector<uint8_t>> carried =
+                    carried_->Find(id, seq, b->Bytes(), ind_);
+                if (carried) {
+                    res.read.state = ProductRead::Live;
+                    res.read.cpu = carried->data();
+                    res.read.cpuBytes = carried->size();
+                    res.pin = carried;
+                }
+            }
+            return res;   // PinRef failed and no carried entry -> ProductRead::None (never hand out an unpinned slot pointer)
+        }
         struct SlotPinGuard {
             std::shared_ptr<LaneState> state;
             size_t tableIndex = 0;
@@ -1615,6 +1719,7 @@ public:
         return l;
     }
     const Regulator& GetRegulator() const { return regulator_; }
+    std::shared_ptr<const CarriedCpuCache> CarriedCpu() const { return carried_; }
     uint32_t ChunkCapUs() const { return chunkCapUs_.load(std::memory_order_relaxed); }
     bool Deterministic() const { return det_; }
     uint64_t MissedBounds() const { return missedBounds_; }
@@ -1864,10 +1969,8 @@ private:
         lateRingPos_ = 0;
         lateRingSum_ = 0;
         lead_ = LeadState::Ok;
-        {
-            std::lock_guard<std::mutex> lock(carriedMutex_);
-            carriedCpu_.clear();
-        }
+        if (carried_)
+            carried_->Clear();
     }
 
     // Pure causal lane-owned CPU products whose law inputs are invariant across non-discontinuity reconfigures
@@ -1904,11 +2007,12 @@ private:
     }
 
     // Wait-free carry of already-published pure causal CPU products across a non-discontinuity reconfigure
-    // (queue / card / consumer / history / VRAM plan) so the replacement lane state reuses them instead of
-    // recomputing the same frame a second time.
-    void CarryCpuFrom(const LaneState& oldSt, const LaneState& newSt, uint64_t fromSeq)
+    // (queue / card / consumer / history / VRAM plan): directly publishes in-ring frames >= fromSeq into the
+    // replacement SlotTable before the atomic state swap (zero off-thread P1 gap), and caches beyond-ring
+    // overflow and recent history (< fromSeq) in carried_ for off-thread copyPublished / render-thread Acquire.
+    void CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64_t fromSeq)
     {
-        if (!oldSt.table || !newSt.table)
+        if (!oldSt.table || !newSt.table || !carried_)
             return;
         std::vector<uint8_t> tmp;
         for (size_t ci = 0; ci < oldSt.table->Count(); ++ci) {
@@ -1918,51 +2022,80 @@ private:
             const int ni = newSt.IndexOf(cn.id);
             if (ni < 0 || !newSt.bufs[size_t(ni)] || newSt.bufs[size_t(ni)]->Bytes() != oldSt.bufs[ci]->Bytes())
                 continue;
+            const Node& nn = newSt.table->NodeAt(size_t(ni));
+            SlotSet& newSet = newSt.table->At(size_t(ni));
             // kGraph was just advanced by GraphOwner::Update for this non-discontinuity rebuild; check every other
             // honoured counter (kFull, kContinuity, kSettings*, era, ancient) so a discontinuity never leaks stale bytes.
             const VpIndicator::CounterMask carryMask = cn.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+            const uint64_t keepHistory = std::max<uint64_t>(uint64_t(nn.history) + uint64_t(newSt.graph.maxSealLag), 1u);
             const SlotSet& cset = oldSt.table->At(ci);
             for (uint16_t k = 0; k < cset.Ring(); ++k) {
                 const VpAncestry::SlotView v = cset.ViewAt(k);
-                if (!v.present || !(v.lanePublished || v.valid) || v.seq < fromSeq)
+                if (!v.present || !(v.lanePublished || v.valid))
+                    continue;
+                if (v.seq < fromSeq && v.seq + keepHistory < fromSeq)
                     continue;
                 const ReadInfo ri = cset.Read(v.seq, true);
+                const VpIndicator::Stamp curStamp = ind_ != nullptr ? ind_->StampOf(v.seq) : VpIndicator::Stamp();
                 if (ri.header == nullptr
-                    || (ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, ind_->StampOf(v.seq), carryMask)))
+                    || (ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, curStamp, carryMask)))
                     continue;
                 tmp.clear();
                 const PublishedRead pr = ReadPublishedBytes(cset, *oldSt.bufs[ci], v.seq, [&tmp](const uint8_t* p, size_t n) {
                     tmp.assign(p, p + n);
                 });
-                if (pr == PublishedRead::Copied && tmp.size() == oldSt.bufs[ci]->Bytes()) {
-                    std::lock_guard<std::mutex> lock(carriedMutex_);
-                    carriedCpu_[std::make_pair(cn.id, v.seq)] = tmp;
+                if (pr != PublishedRead::Copied || tmp.size() != oldSt.bufs[ci]->Bytes())
+                    continue;
+                bool publishedInNew = false;
+                if (v.seq >= fromSeq) {
+                    Header scratch;
+                    LaneInputs pins;
+                    const bool ancestorsOk = nn.inputCount == 0
+                        || newSt.table->LaneAncestors(nn.id, v.seq, scratch, pins, /*countWaits=*/false);
+                    if (ancestorsOk) {
+                        LaneTicket t;
+                        const ClaimResult cr = newSet.Claim(v.seq, Provenance::AheadLane, ~uint64_t(0), &t);
+                        if (cr == ClaimResult::Claimed) {
+                            if (newSet.Writable(t) && newSet.StartWriting(t)) {
+                                Header& hdr = newSet.LaneHeader(t);
+                                hdr.ancestors = scratch.ancestors;
+                                hdr.ancestorCount = scratch.ancestorCount;
+                                hdr.chainReduced = scratch.chainReduced;
+                                hdr.reads = nn.reads;
+                                hdr.honoured = curStamp;
+                                hdr.costUs = 0;
+                                std::copy_n(tmp.data(), tmp.size(), newSt.bufs[size_t(ni)]->Ring(size_t(t.slot)));
+                                publishedInNew = newSet.Publish(t) == PublishResult::Published;
+                            } else {
+                                newSet.Unclaim(t);
+                            }
+                        } else if (cr == ClaimResult::Stale) {
+                            publishedInNew = HasContent(newSet.StateOf(v.seq));
+                        }
+                        pins.Unpin();
+                    }
                 }
+                if (!publishedInNew)
+                    carried_->Put(cn.id, v.seq, std::make_shared<const std::vector<uint8_t>>(tmp), curStamp, carryMask);
             }
         }
     }
 
     bool CopyCarriedCpu(ProductId id, uint64_t seq, uint8_t* dst, size_t n)
     {
-        if (dst == nullptr || n == 0)
-            return false;
-        std::lock_guard<std::mutex> lock(carriedMutex_);
-        const auto it = carriedCpu_.find(std::make_pair(id, seq));
-        if (it == carriedCpu_.end() || it->second.size() != n)
-            return false;
-        std::copy_n(it->second.data(), n, dst);
-        return true;
+        return carried_ && carried_->CopyTo(id, seq, dst, n, ind_);
     }
 
-    void PruneCarriedCpu(uint64_t sealedSeq)
+    void PruneCarriedCpu(uint64_t sealedSeq, const LaneState& st)
     {
-        std::lock_guard<std::mutex> lock(carriedMutex_);
-        for (auto it = carriedCpu_.begin(); it != carriedCpu_.end();) {
-            if (it->first.second <= sealedSeq)
-                it = carriedCpu_.erase(it);
-            else
-                ++it;
-        }
+        if (!carried_ || !st.table)
+            return;
+        carried_->Prune(sealedSeq, [&st](ProductId id) -> uint64_t {
+            const int idx = st.IndexOf(id);
+            if (idx < 0)
+                return 0u;
+            return std::max<uint64_t>(uint64_t(st.table->NodeAt(size_t(idx)).history) + uint64_t(st.graph.maxSealLag), 1u);
+        });
     }
 
     void NotifyNewest(LaneState& st)
@@ -2448,8 +2581,7 @@ private:
     std::atomic<uint64_t> wake_{ 0 };
     std::mutex wakeMutex_;
     std::condition_variable wakeCv_;
-    std::mutex carriedMutex_;
-    std::map<std::pair<ProductId, uint64_t>, std::vector<uint8_t>> carriedCpu_;
+    std::shared_ptr<CarriedCpuCache> carried_ = std::make_shared<CarriedCpuCache>();
 };
 
 // ---------------------------------------------------------------------------------------------

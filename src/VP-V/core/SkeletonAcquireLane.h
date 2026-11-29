@@ -126,36 +126,38 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
         return out;
     };
     const LaneLeaseOf leases = leaseOf ? leaseOf : LaneLeaseOf([l](ProductId id) { return l->Lease(id); });
-    src.copyPublished = [leases](ProductId id, uint64_t seq, std::vector<uint8_t>* copy) {
+    const std::shared_ptr<const CarriedCpuCache> carried = lane.CarriedCpu();
+    src.copyPublished = [leases, carried](ProductId id, uint64_t seq, std::vector<uint8_t>* copy) {
         const LaneLease lease = leases(id);
         if (!lease.Valid() || lease.table->Find(id) == nullptr)
             return LaneSlotSource::State::NotLaneProduct;
         if (lease.bytes == nullptr || copy == nullptr)
             return LaneSlotSource::State::Absent;   // not a CPU product of the lane
-        PublishedRead pr = ReadPublishedBytes(lease, id, seq, lease.bytes->Bytes(), [copy](const uint8_t* bytes, size_t n) {
-            copy->assign(bytes, bytes + n);
-        });
-        if (pr == PublishedRead::Recycled) {
+        PublishedRead pr = PublishedRead::Absent;
+        for (int attempt = 0; attempt < 3; ++attempt) {
             copy->clear();
             pr = ReadPublishedBytes(lease, id, seq, lease.bytes->Bytes(), [copy](const uint8_t* bytes, size_t n) {
                 copy->assign(bytes, bytes + n);
             });
+            if (pr != PublishedRead::Recycled)
+                break;
         }
-        if (pr != PublishedRead::Copied) {
-            copy->clear();
-            if (const SlotSet* set = lease.table->Find(id)) {
-                const SlotWord w = set->WordFor(seq);
-                const uint64_t mine = seq + set->Ring();
-                const bool gone = w.seq > mine || (w.seq == mine && (w.state == SlotState::Empty
-                    || w.state == SlotState::Released || w.state == SlotState::ReleasedLaneOwned
-                    || w.state == SlotState::Abandoned || w.state == SlotState::Rejected
-                    || w.state == SlotState::RejectedLaneOwned));
-                if (gone)
-                    return LaneSlotSource::State::Released;
-            }
-            return LaneSlotSource::State::Absent;
+        if (pr == PublishedRead::Copied)
+            return LaneSlotSource::State::Present;
+        copy->clear();
+        if (carried && carried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
+            return LaneSlotSource::State::Present;
+        if (const SlotSet* set = lease.table->Find(id)) {
+            const SlotWord w = set->WordFor(seq);
+            const uint64_t mine = seq + set->Ring();
+            const bool gone = w.seq > mine || (w.seq == mine && (w.state == SlotState::Empty
+                || w.state == SlotState::Released || w.state == SlotState::ReleasedLaneOwned
+                || w.state == SlotState::Abandoned || w.state == SlotState::Rejected
+                || w.state == SlotState::RejectedLaneOwned));
+            if (gone)
+                return LaneSlotSource::State::Released;
         }
-        return LaneSlotSource::State::Present;
+        return LaneSlotSource::State::Absent;
     };
 
     std::map<std::pair<ProductId, AcquireForm>, OwnerFill> fills;

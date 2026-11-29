@@ -410,12 +410,11 @@ namespace Vpv
 				}
 				// L-CORE: the memo is the renderer's (it outlives this lane); off the render thread the lane's CPU products are read through
 				// `leaseOf` (the host's CURRENT bundle, held for the call: never this object after it ended).
-				// GF-P1 AHEAD-DECL call site (GF-P2b): the consumers are not known before the first Configure, so this first bind carries none;
-				// BindConsumers (after every Configure) rebinds with the configured list whenever the lane fills' ahead depths it gives move.
-				boundGpuHandleOf = gpuHandleOf;
-				boundLeaseOf = leaseOf;
-				boundMatchesVariant = matchesVariant;
-				VpSkeleton::BindLaneToMemo(lane, *memo, gpuHandleOf, std::move(leaseOf), std::vector<VpSkeleton::ConsumerDecl>(), matchesVariant);
+				// Defer BindLaneToMemo until Begin() finishes Configure + publishes st.bundle (BindConsumers), so an off-thread
+				// reader (MotionAhead::Producer) never observes memo->LaneBound() == true while st.bundle is null / unconfigured.
+				boundGpuHandleOf = std::move(gpuHandleOf);
+				boundLeaseOf = std::move(leaseOf);
+				boundMatchesVariant = std::move(matchesVariant);
 				// L-FOCUS: the owner fill of kFocusMap (input/source_analysis/focus_map); the frame size is the lane graph's. The memo is the
 				// renderer's and outlives this bundle, so a rebuilt bundle REPLACES the previous bundle's fill (explicit replacement on a graph
 				// rebuild; a plain register would be refused as AlreadyRegistered and keep the old frame size). The result is kept and shown
@@ -783,7 +782,13 @@ namespace Vpv
 						VpLaneProducts::kStatsBytes, [out, &decoded](const auto* bytes, size_t n) {   // the P4 stats record's bytes (not a pixel buffer)
 							decoded = VpLaneProducts::ReadSourceStats(bytes, n, out);
 						});
-					return pr == VpSkeleton::PublishedRead::Copied && decoded;
+					if (pr == VpSkeleton::PublishedRead::Copied && decoded)
+						return true;
+					std::array<uint8_t, VpLaneProducts::kStatsBytes> carried{};
+					const auto carriedCache = b.lane.CarriedCpu();
+					return carriedCache && carriedCache->CopyTo(VpSkeleton::kP4SourceStats, seq,
+						carried.data(), carried.size(), lease.indicator)
+						&& VpLaneProducts::ReadSourceStats(carried.data(), carried.size(), out);
 				}
 				const AnalysisLane::ProductRead r = b.lane.ReadOf(VpSkeleton::kP4SourceStats, seq);
 				if (r.cpu != nullptr)
@@ -4330,6 +4335,13 @@ namespace Vpv
 				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 					startWorkers_ ? (seq + 1u) : seq);
 				b->lane.SetExternalProducts(outside);
+				if (rebuild)
+				{
+					// Published after the graph is configured and BEFORE BindConsumers binds the lane to memo,
+					// so off-thread Acquire never sees LaneBound() == true with a null/unconfigured bundle.
+					std::atomic_store(&st.bundle, b);
+					DrainPending(st, *b);
+				}
 				{
 					// W4-1 / AG-code (Lead 13 ruling): name the admitted optional-fill products in the current graph for FillOff
 					// (JobClass::Fill && jobbed only — never Core, Derived, or Slice/td.*).
@@ -4404,12 +4416,6 @@ namespace Vpv
 				b->configuredMemoNeed = memoNeed;
 				b->framesSinceConfigure = 0;
 				++st.configures;
-			}
-			if (rebuild)
-			{
-				// Published after the graph is configured: a source frame arriving meanwhile waits in `pending`.
-				std::atomic_store(&st.bundle, b);
-				DrainPending(st, *b);
 			}
 			++b->framesSinceConfigure;
 			if (startWorkers_ && !b->threads.Running())
