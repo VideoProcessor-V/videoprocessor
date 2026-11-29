@@ -32,6 +32,8 @@ void AppendFaceMaskProduct(std::vector<ProductDecl>& decls)
     decls.push_back(p);
 }
 
+namespace Catalog {
+
 // The owner row: the unit's version is FaceMask::kUnitVersion (a law / layout change bumps it, and readers built against another
 // number engage the visible unit-version fallback).
 std::vector<ProductRow> WithFaceMaskRow(std::vector<ProductRow> rows)
@@ -70,4 +72,5 @@ std::vector<UnwiredConsumer> WithFaceMaskUnwired(std::vector<UnwiredConsumer> ro
     return rows;
 }
 
+} // namespace Catalog
 } // namespace VpSkeleton
