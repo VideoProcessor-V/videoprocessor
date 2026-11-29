@@ -35,6 +35,7 @@ namespace StatusExtension
 			lines.dejudder = snapshot.vp.dejudder.text;
 		lines.resync = snapshot.vp.resync.text;
 		lines.appearance = snapshot.vp.appearance.text;   // CF-1 FIX1 SHOULD 5
+		lines.btbWtw = snapshot.vp.btbWtw.text;           // A2: BTB/WTW with its cost (OD 11-11 15:09)
 		lines.fallbacks = snapshot.vp.fallbacks.text;
 		return VpStatusText::BuildCtrlIRows(lines);
 	}

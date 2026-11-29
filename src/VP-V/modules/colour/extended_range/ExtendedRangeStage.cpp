@@ -2,6 +2,12 @@
 #include "ExtendedRangeStage.h"
 
 #include <DebugLog.h>
+#include <vprenderer/PassTimerHook.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <limits>
+#include <sstream>
 
 // WP-13: moved from LibplaceboVideoRenderer.cpp (RenderLocked's Stage 10 block, the hook-failure
 // scan after the render). Statement order and log text unchanged.
@@ -70,7 +76,86 @@ namespace ExtendedRangeStage
 			scannedLutSignature = 0;
 		}
 		decision = extended;
+		PublishStatus(frame.preserve);
 		return relabelled;
+	}
+
+	namespace
+	{
+		// The measured GPU cost of colour.extended_range from the renderer's ONE pass timer (PassTimerHook, sampled 1 in
+		// N refreshes): the sum of the mean ms of every timed GPU pass whose libplacebo description carries a
+		// "VP extended range:" shader (the same attribution rule as GpuAttribution's extended_range owner). The timer's
+		// own readout is the only public view of its statistics, so its rows are read back. Empty = no sample yet.
+		std::string MeasuredCost(const PassTimerHook::Hook& timers)
+		{
+			const uint32_t everyN = timers.sampler.EveryN();
+			std::istringstream rows(timers.acc.Readout(everyN, std::numeric_limits<size_t>::max()));
+			std::string row;
+			double totalMs = 0.0;
+			int passes = 0;
+			bool gpuSection = false;
+			while (std::getline(rows, row))
+			{
+				if (row.rfind("  GPU pass total", 0) == 0) { gpuSection = true; continue; }
+				if (row.rfind("  ", 0) == 0 && row.rfind("    ", 0) != 0) { gpuSection = false; continue; }   // next kind
+				if (!gpuSection || row.find("VP extended range:") == std::string::npos)
+					continue;
+				char* end = nullptr;
+				const double meanMs = std::strtod(row.c_str(), &end);
+				if (end != row.c_str() && meanMs > 0.0) { totalMs += meanMs; ++passes; }
+			}
+			if (passes == 0)
+				return std::string();
+			char text[160];
+			std::snprintf(text, sizeof(text), "GPU %.3f ms avg per timed frame over %d pass%s, 1 in %u sampled", totalMs, passes,
+				passes == 1 ? "" : "es", everyN ? everyN : 1);
+			return text;
+		}
+	}
+
+	void Stage::PublishStatus(bool preserve)
+	{
+		const PassTimerHook::Hook* timers = nullptr;
+		{
+			std::lock_guard<std::mutex> guard(shownMutex);
+			timers = statusTimers;
+		}
+		if (timers == nullptr)
+			return;   // nobody asked for Ctrl+I yet: no work per frame
+		std::string line;
+		if (preserve)   // off only on the Original pathway (ApplyOriginal): silent there
+		{
+			const FallbackCatalog::Decision clip = Fallback(true);
+			if (!slotRuns)
+				line = "off (colour.extended_range switched off in pipeline_slots_off)";
+			else if (clip.engaged)
+				line = clip.reason;
+			else if (!decision.Active())
+				line = std::string("not needed: ") + ExtendedRange::Describe(decision);
+			else
+			{
+				const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+				if (now >= costNextSeconds)   // the readout is formatted at most once a second
+				{
+					costNextSeconds = now + 1.0;
+					costText = MeasuredCost(*timers);
+				}
+				line = "kept (" + (costText.empty() ? std::string("cost not measured yet") : costText) + ")";
+			}
+		}
+		if (line != published)
+		{
+			published = line;
+			std::lock_guard<std::mutex> guard(shownMutex);
+			shown = line;
+		}
+	}
+
+	std::string Stage::StatusShown(const PassTimerHook::Hook* timers)
+	{
+		std::lock_guard<std::mutex> guard(shownMutex);
+		statusTimers = timers;
+		return shown;
 	}
 
 	void Stage::NoteDisabledHooks(const uint64_t* disabled, int count)

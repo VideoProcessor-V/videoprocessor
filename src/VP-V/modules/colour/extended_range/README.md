@@ -79,6 +79,7 @@ Per renderer profile (display-rule overrides: `[vprenderer.Default]` and matchin
 
 - `BTB/WTW` under "Fallbacks engaged" (ADR-0001/0002) when preserve is on and libplacebo disabled a carry hook (latched until restart), a late restore met libplacebo's frame mix, or libplacebo's smooth motion clips BTB on mixed refreshes. Wording: `FallbackCatalog::BtbWtw`. The renderer call site is WP-4's (`silent-fallbacks-callsites.patch`); after the WP-13 rebase it reads `extendedRange.Fallback(...)`. On a base without WP-4 these cases reach only the log.
 - Design exclusions (HDR mapped, output primaries, unsupported LUT, ...) are not downgrades: log/status only.
+- Ctrl+I `BTB/WTW:` row (A2, OD 11-11 15:09), VP-V pathway only (empty on Original): `kept (GPU <x> ms avg per timed frame over <n> passes, 1 in <N> sampled)`, `kept (cost not measured yet)`, `not needed: <reason>`, `off (... pipeline_slots_off)` or the clipped text of the Fallbacks entry. `Stage::StatusShown` (status thread) stores the renderer's pass-timer pointer and returns the line `Stage::PublishStatus` (render thread, end of `Prepare`) last built; the cost is the renderer's one pass timer (PassTimerHook) summed over the passes carrying a `VP extended range:` shader (GpuAttribution's rule), read at most once a second; never an estimate. Owner approval of the +5 LVR TU lines: OD 11-29 ~10:20.
 
 ### What it needs to be lifted
 
