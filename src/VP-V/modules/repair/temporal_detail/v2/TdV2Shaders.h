@@ -5253,7 +5253,7 @@ imageStore(td_maps, ivec2(cell.x, cell.y), slice0);
 imageStore(td_maps, ivec2(cell.x, TD_CH + cell.y), slice1);
 imageStore(td_maps, ivec2(cell.x, 2 * TD_CH + cell.y), slice2);
 imageStore(cell_diag_flags, cell, vec4(
-    (focusChange || isDefocused) ? 1.0 : 0.0,
+    focusChange ? 1.0 : (isDefocused ? 2.0 : 0.0),   // TD pkg G: 1 = focus change, 2 = defocused only (> 0.5 = veto)
     cellNonFinite ? 1.0 : 0.0,
     cellSingular ? 1.0 : 0.0,
     (cellSingleRefA2 ? 1.0 : 0.0) + (cellDpbVoterVetoed ? 2.0 : 0.0)));
@@ -7635,6 +7635,18 @@ if (tid == 0)
 	// diagFlags bitmask: bit 0 (1) = non-finite/overflow closed, bit 1 (2) = border-bilinear fallback.
 	// Active rects & identity-grid switch passed via VpvGpu::Var float UBOs (zero recompiles on aspect changes).
 	constexpr const char* kPassChromaDeltaHeader = R"GLSL(
+// CHR-MEDIUM-2 (CPU TdV2ChromaEngine definition): at explicit-bokeh pixels the delivered delta is the SAME sited upsample
+// (identity / Catmull-Rom / border bilinear) of the coded low-only delta (L, + M under LowMidCellOnly), so adjacent sharp
+// cells' M/H (H) coded deltas never bleed into bokeh cells while their smooth L (L + M) does, exactly as on the CPU.
+vec2 td_fetch_coded_delta(ivec2 q, bool lowOnly)
+{
+#if defined(TD_CHROMA_APPLY_LOW_DELTA) && TD_CHROMA_APPLY_LOW_DELTA
+    if (lowOnly)
+        return texelFetch(coded_delta_low, q, 0).xy;
+#endif
+    return texelFetch(coded_delta, q, 0).xy;
+}
+
 vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
 {
     diagFlags = 0;
@@ -7648,8 +7660,8 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
     if (u_all_zero_delta > 0.5)
         return vec2(0.0);
 
-#if defined(TD_CHROMA_APPLY_HAS_VETO) && TD_CHROMA_APPLY_HAS_VETO
     bool vDefocLowOnly = false;
+#if defined(TD_CHROMA_APPLY_HAS_VETO) && TD_CHROMA_APPLY_HAS_VETO
     if (u_has_face_mask > 0.5 || u_has_cell_prior > 0.5)
     {
         float vlx = (float(dp.x) + 0.5) * float(TD_DSUB_X) - 0.5 + u_dshift_x;
@@ -7674,7 +7686,7 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
 
     if (u_identity_grid > 0.5)
     {
-        vec2 d = texelFetch(coded_delta, dp, 0).xy;
+        vec2 d = td_fetch_coded_delta(dp, vDefocLowOnly);
         if (td_is_bad(d.x)) { d.x = 0.0; diagFlags |= 1; }
         if (td_is_bad(d.y)) { d.y = 0.0; diagFlags |= 1; }
         return d;
@@ -7696,72 +7708,6 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
 
     vec2 outD = vec2(0.0);
     bool useCatmull = (cxLocal >= 1.0 && cyLocal >= 1.0 && cxLocal < float(cAw) - 2.0 && cyLocal < float(cAh) - 2.0);
-#if defined(TD_CHROMA_APPLY_HAS_VETO) && TD_CHROMA_APPLY_HAS_VETO
-    // CHR-MEDIUM-2: Under BokehMode::LowBandCellOnly (LowMidCellOnly), never let Catmull-Rom/bilinear upsample taps
-    // pull M/H (H) coded deltas from adjacent sharp cells 1-2 px across a bokeh boundary.
-    if (vDefocLowOnly)
-    {
-        bool allDefoc = false;
-        if (useCatmull)
-        {
-            allDefoc = true;
-            ivec2 bi0 = ivec2(floor(vec2(cxLocal, cyLocal)));
-            for (int j = 0; j < 4 && allDefoc; ++j)
-            {
-                for (int i = 0; i < 4; ++i)
-                {
-                    ivec2 gq = ivec2(cax0 + bi0.x - 1 + i, cay0 + bi0.y - 1 + j);
-                    float tlx = (float(gq.x) + 0.5) * float(TD_CSUB_X) - 0.5 + u_cshift_x;
-                    float tly = (float(gq.y) + 0.5) * float(TD_CSUB_Y) - 0.5 + u_cshift_y;
-                    int tcx = clamp(max(0, int(floor(tlx))) / TD_CELL_PX, 0, TD_CW - 1);
-                    int tcy = clamp(max(0, int(floor(tly))) / TD_CELL_PX, 0, TD_CH - 1);
-                    int tBits = int(round(texelFetch(cell_prior, ivec2(tcx, tcy), 0).y));
-                    if ((tBits & 2) == 0 || (tBits & 1) != 0)
-                    {
-                        allDefoc = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!allDefoc)
-        {
-            vec2 cl = clamp(vec2(cxLocal, cyLocal), vec2(0.0), vec2(float(cAw - 1), float(cAh - 1)));
-            ivec2 i0 = ivec2(floor(cl));
-            ivec2 i1 = min(ivec2(cAw - 1, cAh - 1), i0 + ivec2(1));
-            vec2 f = cl - vec2(i0);
-            ivec2 pts[4];
-            pts[0] = ivec2(cax0 + i0.x, cay0 + i0.y);
-            pts[1] = ivec2(cax0 + i1.x, cay0 + i0.y);
-            pts[2] = ivec2(cax0 + i0.x, cay0 + i1.y);
-            pts[3] = ivec2(cax0 + i1.x, cay0 + i1.y);
-            float bw[4];
-            bw[0] = (1.0 - f.x) * (1.0 - f.y);
-            bw[1] = f.x * (1.0 - f.y);
-            bw[2] = (1.0 - f.x) * f.y;
-            bw[3] = f.x * f.y;
-            vec2 sumD = vec2(0.0);
-            float sumW = 0.0;
-            for (int t = 0; t < 4; ++t)
-            {
-                float tlx = (float(pts[t].x) + 0.5) * float(TD_CSUB_X) - 0.5 + u_cshift_x;
-                float tly = (float(pts[t].y) + 0.5) * float(TD_CSUB_Y) - 0.5 + u_cshift_y;
-                int tcx = clamp(max(0, int(floor(tlx))) / TD_CELL_PX, 0, TD_CW - 1);
-                int tcy = clamp(max(0, int(floor(tly))) / TD_CELL_PX, 0, TD_CH - 1);
-                int tBits = int(round(texelFetch(cell_prior, ivec2(tcx, tcy), 0).y));
-                if ((tBits & 2) != 0 && (tBits & 1) == 0)
-                {
-                    sumD += bw[t] * texelFetch(coded_delta, pts[t], 0).xy;
-                    sumW += bw[t];
-                }
-            }
-            outD = (sumW > TD_NUM_FLOOR) ? (sumD / sumW) : vec2(0.0);
-            if (td_is_bad(outD.x)) { outD.x = 0.0; diagFlags |= 1; }
-            if (td_is_bad(outD.y)) { outD.y = 0.0; diagFlags |= 1; }
-            return outD;
-        }
-    }
-#endif
     if (useCatmull)
     {
         ivec2 i0 = ivec2(floor(vec2(cxLocal, cyLocal)));
@@ -7774,7 +7720,7 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
             for (int i = 0; i < 4; ++i)
             {
                 ivec2 gq = ivec2(cax0 + i0.x - 1 + i, cay0 + i0.y - 1 + j);
-                row += wx[i] * texelFetch(coded_delta, gq, 0).xy;
+                row += wx[i] * td_fetch_coded_delta(gq, vDefocLowOnly);
             }
             acc += wy[j] * row;
         }
@@ -7787,10 +7733,10 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
         ivec2 i0 = ivec2(floor(cl));
         ivec2 i1 = min(ivec2(cAw - 1, cAh - 1), i0 + ivec2(1));
         vec2 f = cl - vec2(i0);
-        vec2 v00 = texelFetch(coded_delta, ivec2(cax0 + i0.x, cay0 + i0.y), 0).xy;
-        vec2 v10 = texelFetch(coded_delta, ivec2(cax0 + i1.x, cay0 + i0.y), 0).xy;
-        vec2 v01 = texelFetch(coded_delta, ivec2(cax0 + i0.x, cay0 + i1.y), 0).xy;
-        vec2 v11 = texelFetch(coded_delta, ivec2(cax0 + i1.x, cay0 + i1.y), 0).xy;
+        vec2 v00 = td_fetch_coded_delta(ivec2(cax0 + i0.x, cay0 + i0.y), vDefocLowOnly);
+        vec2 v10 = td_fetch_coded_delta(ivec2(cax0 + i1.x, cay0 + i0.y), vDefocLowOnly);
+        vec2 v01 = td_fetch_coded_delta(ivec2(cax0 + i0.x, cay0 + i1.y), vDefocLowOnly);
+        vec2 v11 = td_fetch_coded_delta(ivec2(cax0 + i1.x, cay0 + i1.y), vDefocLowOnly);
         vec2 top = v00 + (v10 - v00) * f.x;
         vec2 bot = v01 + (v11 - v01) * f.x;
         outD = top * (1.0 - f.y) + bot * f.y;

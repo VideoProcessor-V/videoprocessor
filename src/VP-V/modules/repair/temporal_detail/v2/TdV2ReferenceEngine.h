@@ -366,11 +366,85 @@ namespace TdV2
 		TdV2Plane D3;  // L - G(6.0) clean (for focus E2/(E2+E3) stand-in)
 	};
 
-	// `halfResLowBandSplit` (SC-05, HalfResLowBandSplitActive): scaffold, not read yet.
+	// SC-05 CPU twin of the GPU compact RealTime (L, D3) split (TdV2Shaders.h kPass1HalfH / kPass1HalfV / kPass1Half2D +
+	// td_sample_half_ld3): 2x2 area reduction clamped to the active rect, U2 HalfSigma(kSigmaBase) / HalfSigma(kSigmaLow)
+	// separable taps with replicate edges inside the half-res active rect, D3_half = L_half - G_half(kSigmaLow), then bilinear
+	// reconstruction at (p + 0.5) / 2 - 0.5 clamped to the half-res active rect. Writes L and D3 inside `ar` only.
+	inline void HalfResLowBandSplit(const TdV2Plane& clean, const ActiveRect& ar, TdV2Plane& outL, TdV2Plane& outD3)
+	{
+		const int w = clean.w;
+		const int h = clean.h;
+		const int wHalf = (w + 1) / 2;
+		const int hHalf = (h + 1) / 2;
+		const int hax0 = (std::max)(0, (std::min)(wHalf, ar.x0 / 2));
+		const int hay0 = (std::max)(0, (std::min)(hHalf, ar.y0 / 2));
+		const int hax1 = (std::max)(hax0, (std::min)(wHalf, (ar.x1 + 1) / 2));
+		const int hay1 = (std::max)(hay0, (std::min)(hHalf, (ar.y1 + 1) / 2));
+		if (hax1 <= hax0 || hay1 <= hay0)
+			return;
+		const int hw = hax1 - hax0;
+		const int hh = hay1 - hay0;
+		auto clampInt = [](int v, int lo, int hi) { return (std::max)(lo, (std::min)(hi, v)); };
+
+		std::vector<double> area(static_cast<size_t>(hw) * static_cast<size_t>(hh), 0.0);
+		for (int y = 0; y < hh; ++y)
+		{
+			const int hy = hay0 + y;
+			const int sy0 = clampInt(2 * hy, ar.y0, ar.y1 - 1);
+			const int sy1 = clampInt(2 * hy + 1, ar.y0, ar.y1 - 1);
+			for (int x = 0; x < hw; ++x)
+			{
+				const int hx = hax0 + x;
+				const int sx0 = clampInt(2 * hx, ar.x0, ar.x1 - 1);
+				const int sx1 = clampInt(2 * hx + 1, ar.x0, ar.x1 - 1);
+				area[static_cast<size_t>(y) * hw + x] =
+					(clean.at(sx0, sy0) + clean.at(sx1, sy0) + clean.at(sx0, sy1) + clean.at(sx1, sy1)) / 4.0;
+			}
+		}
+
+		const auto tapsHBase = VpUnit::BandFromBase::Taps<double>(
+			VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase), 3.0, true, 0.0);
+		const auto tapsHLow = VpUnit::BandFromBase::Taps<double>(
+			VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaLow), 3.0, true, 0.0);
+		std::vector<double> gBase, gLow;
+		VpUnit::BandFromBase::BlurTaps(area, gBase, hw, hh, tapsHBase, VpUnit::BandFromBase::EdgeMode::Replicate);
+		VpUnit::BandFromBase::BlurTaps(area, gLow, hw, hh, tapsHLow, VpUnit::BandFromBase::EdgeMode::Replicate);
+
+		for (int y = ar.y0; y < ar.y1; ++y)
+		{
+			const double uy = (std::max)(static_cast<double>(hay0),
+				(std::min)(static_cast<double>(hay1 - 1), (static_cast<double>(y) - 0.5) / 2.0));
+			const int iy0 = clampInt(static_cast<int>(std::floor(uy)), hay0, hay1 - 1);
+			const int iy1 = (std::min)(hay1 - 1, iy0 + 1);
+			const double fy = uy - static_cast<double>(iy0);
+			for (int x = ar.x0; x < ar.x1; ++x)
+			{
+				const double ux = (std::max)(static_cast<double>(hax0),
+					(std::min)(static_cast<double>(hax1 - 1), (static_cast<double>(x) - 0.5) / 2.0));
+				const int ix0 = clampInt(static_cast<int>(std::floor(ux)), hax0, hax1 - 1);
+				const int ix1 = (std::min)(hax1 - 1, ix0 + 1);
+				const double fx = ux - static_cast<double>(ix0);
+				const size_t i00 = static_cast<size_t>(iy0 - hay0) * hw + (ix0 - hax0);
+				const size_t i10 = static_cast<size_t>(iy0 - hay0) * hw + (ix1 - hax0);
+				const size_t i01 = static_cast<size_t>(iy1 - hay0) * hw + (ix0 - hax0);
+				const size_t i11 = static_cast<size_t>(iy1 - hay0) * hw + (ix1 - hax0);
+				auto bilerp = [&](const std::vector<double>& base, const std::vector<double>* low) -> double
+				{
+					auto v = [&](size_t i) { return low != nullptr ? (base[i] - (*low)[i]) : base[i]; };
+					const double top = v(i00) + (v(i10) - v(i00)) * fx;
+					const double bot = v(i01) + (v(i11) - v(i01)) * fx;
+					return top * (1.0 - fy) + bot * fy;
+				};
+				outL.at(x, y) = bilerp(gBase, nullptr);
+				outD3.at(x, y) = bilerp(gBase, &gLow);
+			}
+		}
+	}
+
+	// `halfResLowBandSplit` (SC-05, HalfResLowBandSplitActive): L and D3 from the half-res twin above, M = G(kSigmaFine) - L.
 	inline ThreeBandPlanes DecomposeActiveBands(const TdV2Plane& clean, const ActiveRect& active, StandInRegistry* standIns = nullptr,
 	                                            bool halfResLowBandSplit = false)
 	{
-		(void)halfResLowBandSplit;
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::BandMemoW2);
 
@@ -397,6 +471,22 @@ namespace TdV2
 
 		std::vector<double> gFine, gBase, gLow;
 		VpUnit::BandFromBase::BlurTaps(sub, gFine, aw, ah, tapsFine, VpUnit::BandFromBase::EdgeMode::Replicate);
+		if (halfResLowBandSplit)
+		{
+			HalfResLowBandSplit(clean, ar, out.L, out.D3);
+			for (int y = 0; y < ah; ++y)
+			{
+				for (int x = 0; x < aw; ++x)
+				{
+					const size_t si = static_cast<size_t>(y) * aw + x;
+					const int gx = ar.x0 + x;
+					const int gy = ar.y0 + y;
+					out.M.at(gx, gy) = gFine[si] - out.L.at(gx, gy);
+					out.H.at(gx, gy) = sub[si] - gFine[si];
+				}
+			}
+			return out;
+		}
 		VpUnit::BandFromBase::BlurTaps(sub, gBase, aw, ah, tapsBase, VpUnit::BandFromBase::EdgeMode::Replicate);
 		VpUnit::BandFromBase::BlurTaps(sub, gLow,  aw, ah, tapsLow,  VpUnit::BandFromBase::EdgeMode::Replicate);
 
@@ -1919,7 +2009,7 @@ namespace TdV2
 			}
 
 			// Decompose current frame's grain-free clean into L, M, H, D3 via U2 BandFromBase.
-			const ThreeBandPlanes curBands = DecomposeActiveBands(curClean, active, standIns);
+			const ThreeBandPlanes curBands = DecomposeActiveBands(curClean, active, standIns, HalfResLowBandSplitActive(cfg_));
 
 			struct WarpedRef
 			{
@@ -1965,7 +2055,7 @@ namespace TdV2
 						}
 					}
 				}
-				wr.bands = DecomposeActiveBands(wr.clean, active, standIns);
+				wr.bands = DecomposeActiveBands(wr.clean, active, standIns, HalfResLowBandSplitActive(cfg_));
 				wr.motionGate = EvaluateCameraRelativeMotionGate(
 					*spec.motion, standIns, cfg_.enableHardFbOcclusionGate, spec.frameSpan,
 					in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
@@ -2684,6 +2774,7 @@ namespace TdV2
 				cellRefFineE[k].assign(numCells, 0.0);
 			}
 			std::vector<uint8_t> cellFocusFlagged(numCells, 0u);
+			res.focusChangeCells.assign(numCells, 0u);
 			std::array<std::vector<CellBandMoments>, 3> cellMoments;
 			for (int b = 0; b < 3; ++b)
 				cellMoments[b].resize(numCells);
@@ -2774,6 +2865,8 @@ namespace TdV2
 				{
 					const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 					const FocusCellInfo& fInfo = focusCells[cIdx];
+					if (fInfo.focusChange)
+						res.focusChangeCells[cIdx] = 1u;
 					if (fInfo.focusChange || fInfo.isExplicitBokeh)
 					{
 						++res.focusVetoCells;

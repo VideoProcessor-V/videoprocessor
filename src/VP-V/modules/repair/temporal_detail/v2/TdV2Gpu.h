@@ -835,11 +835,17 @@ namespace Gpu
 			return Detail::BuildArenaRequests(w, h, cellPx, preset, effNorm16);
 		}
 
+		// SC-05: the preset whose band storage the engine allocates for `cfg` (compact only when the half-res split is active).
+		static Preset BandStoragePreset(const Config& cfg)
+		{
+			return HalfResLowBandSplitActive(cfg) ? Preset::RealTime : Preset::Reference;
+		}
+
 		// Config-aware ScratchArena requests (automatically selects SC-06 RG16 norm16 RealTime bands when enabled & sourceBits <= 12).
 		static std::vector<VpSkeleton::ArenaRequest> ArenaRequestsForConfig(
 			pl_gpu gpu, int w, int h, const Config& cfg)
 		{
-			return ArenaRequests(gpu, w, h, cfg.cellPx, cfg.preset, ShouldUseNorm16Bands(cfg));
+			return ArenaRequests(gpu, w, h, cfg.cellPx, BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg));
 		}
 
 		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth Ã¢â‚¬â€ zero drift!).
@@ -855,7 +861,7 @@ namespace Gpu
 
 		static uint64_t EstimatedScratchVramBytesForConfig(int w, int h, const Config& cfg)
 		{
-			return EstimatedScratchVramBytes(w, h, cfg.cellPx, cfg.preset, ShouldUseNorm16Bands(cfg));
+			return EstimatedScratchVramBytes(w, h, cfg.cellPx, BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg));
 		}
 
 		// Exact worst-case persistent VRAM bytes for all 6 cached chroma textures allocated by ApplyChromaDeltaGpu
@@ -1042,7 +1048,7 @@ namespace Gpu
 			bool includeRealTimeInternalOutputs = false, bool includeCpuStagingInputs = false)
 		{
 			return MakeVramUserFor(
-				lumaW, lumaH, deliv, coded, cfg.cellPx, cfg.preset,
+				lumaW, lumaH, deliv, coded, cfg.cellPx, BandStoragePreset(cfg),
 				includeRealTimeInternalOutputs, includeCpuStagingInputs,
 				cfg.enableTwoFrameSameRoleStatsPool,
 				cfg.enableAnchoredCarry,
@@ -1378,7 +1384,7 @@ namespace Gpu
 				const int wHalfCheck = (w + 1) / 2;
 				const int hHalfCheck = (h + 1) / 2;
 				const bool dimFull = (mp.w == w && mp.h == h);
-				const bool dimHalf = (cfg_.preset == Preset::RealTime && mp.w == wHalfCheck && mp.h == hHalfCheck);
+				const bool dimHalf = (HalfResLowBandSplitActive(cfg_) && mp.w == wHalfCheck && mp.h == hHalfCheck);
 				if (!fmtOk || !(dimFull || dimHalf))
 				{
 					out.externalBandMemoRejected = true;
@@ -1386,7 +1392,7 @@ namespace Gpu
 						standIns->Engage(StandInKind::BandMemoW2, "TdV2GpuEngine::ProcessFrameGpu curLowBandTex invalid dimensions or format");
 					return failVisible("TdV2GpuEngine::ProcessFrameGpu curLowBandTex invalid dimensions or format (expected sampleable float w x h, or wHalf x hHalf in RealTime)", StandInKind::GpuDispatchFailed);
 				}
-				if (cfg_.preset == Preset::RealTime && !dimHalf)
+				if (HalfResLowBandSplitActive(cfg_) && !dimHalf)
 				{
 					// TD-AUDIT-M1: RealTime compact half-res bands require wHalf x hHalf curLowBandTex (HalfSigma(2.5));
 					// bypass mismatched full-res w x h memo cleanly to native half-res runBandDecomp with visible BandMemoW2!
@@ -2795,6 +2801,7 @@ namespace Gpu
 			res.dispatchCount = oc.dispatches;
 			res.guardViolationCells = oc.guardViolationCells;
 			res.focusVetoCells = oc.focusVetoCells;
+			res.focusChangeCells = std::move(oc.focusChangeCells);
 			res.faceMaskedCells = oc.faceMaskedCells;
 			res.nonFiniteCells = oc.nonFiniteCells;
 			res.singularCells = oc.singularCells;
@@ -3281,6 +3288,7 @@ namespace Gpu
 			int dispatches = 0;
 			size_t guardViolationCells = 0;
 			size_t focusVetoCells = 0;
+			std::vector<uint8_t> focusChangeCells;
 			size_t faceMaskedCells = 0;
 			size_t nonFiniteCells = 0;
 			size_t singularCells = 0;
@@ -3371,7 +3379,8 @@ namespace Gpu
 			const int hHalf = (h + 1) / 2;
 			const size_t numCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
 			const int K = static_cast<int>(refSpecs.size());
-			const bool compactBands = (cfg_.preset == Preset::RealTime);
+			// SC-05: compact (half-res L, D3) bands exactly when the Config says so (the CPU engine reads the same helper).
+			const bool compactBands = HalfResLowBandSplitActive(cfg_);
 
 			auto resetCarryIfActive = [&]()
 			{
@@ -6055,6 +6064,7 @@ namespace Gpu
 
 			// Read back tiny cell-grid diagnostics & U19 TdMaps.
 			oc.tdMaps.resize(numCells);
+			oc.focusChangeCells.assign(numCells, 0u);
 			std::vector<float> mapsBuf(numCells * 3u * 4u, 0.0f);
 			std::vector<float> diagBuf(numCells * 4u, 0.0f);
 			std::vector<float> guardBuf(numCells * 2u, 0.0f);
@@ -6090,6 +6100,9 @@ namespace Gpu
 
 					if (diagBuf[cIdx * 4u + 0u] > 0.5f)
 						++oc.focusVetoCells;
+					// cell_diag_flags.x: 1 = focus change, 2 = defocused only (both > 0.5 = focus veto, unchanged).
+					if (diagBuf[cIdx * 4u + 0u] > 0.5f && diagBuf[cIdx * 4u + 0u] < 1.5f)
+						oc.focusChangeCells[cIdx] = 1u;
 					const bool cellDiagNonFinite = (diagBuf[cIdx * 4u + 1u] > 0.5f);
 					if (diagBuf[cIdx * 4u + 2u] > 0.5f)
 						++oc.singularCells;
