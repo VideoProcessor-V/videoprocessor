@@ -451,6 +451,52 @@ namespace VideoProcessorTest
 			Require(on.confidence < 0.5, Fmt("on: demoted", on));
 		}
 
+		// Camera fix round 4 (owner 2026-11-28 ~20:00; Config::exclusiveLayerSplit). A static region beside a 1.5 + 1.5 px move
+		// at 30 pairs/s, the static share given. Without a split the winner bends from the move into the static region (a
+		// 30 % static share gives a model of about 1.33 / 1.09 px instead of 1.5 / 1.5).
+		static Field StaticBesideMove(double staticShare, double noise)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(1.5, 1.5));
+			const int w = static_cast<int>(staticShare * f.gridW);
+			f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+			f.AddNoise(noise, 77);
+			return f;
+		}
+
+		// Round 3 demoted every band-sharing rival with about a third of the winner's exclusive support, so a static region of
+		// 30-35 % beside the camera's move cost the record. Separated, the move is significantly the larger layer: the record
+		// keeps its camera, and the camera is the move itself (the bend into the static region removed).
+		TEST_METHOD(ASmallerSeparatedLayerKeepsTheCameraWithoutTheBend)
+		{
+			for (const double share : { 0.30, 0.35 })
+			{
+				const Field f = StaticBesideMove(share, 0.15);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				const std::string what = Fmt("static beside a 1.5 px move", r) + " share=" + std::to_string(share);
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, what);
+				Require(std::fabs(r.params.h[2] - 1.5) < 0.05 && std::fabs(r.params.h[5] - 1.5) < 0.05, "the move itself: " + what);
+			}
+		}
+
+		// Two layers of comparable size stay Ambiguous with the split: 40-45 % static beside the move. The split's decision
+		// layers are rigid (the rival's type), so a winner that bends from one layer into the other cannot claim both layers'
+		// samples and pass as the larger layer (a bending decision layer kept 45 % / noise 0.25 as a confident 0.69 / 0.74 px
+		// camera, between the true 0 and 1.5 px).
+		TEST_METHOD(ComparableSeparatedLayersStayAmbiguous)
+		{
+			for (const double share : { 0.40, 0.45 })
+				for (const double noise : { 0.15, 0.25 })
+				{
+					const Field f = StaticBesideMove(share, noise);
+					Fitter fitter;
+					const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+					Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5,
+						Fmt("static beside a 1.5 px move", r) + " share=" + std::to_string(share) + " noise=" + std::to_string(noise));
+				}
+		}
+
 		// No rival from noise: one motion with vector noise up to the inlier band stays a confident camera with the test on
 		// (a near-copy of the winner that splits the noise departs by less than the winner's band and is never counted).
 		TEST_METHOD(OneNoisyMotionIsNoRival)
