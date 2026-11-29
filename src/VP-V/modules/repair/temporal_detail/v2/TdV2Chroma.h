@@ -1916,7 +1916,7 @@ namespace TdV2
 
 		// Optional luma-parity rack-focus & matched-focus optical bokeh cell masks (cellsW * cellsH, LOW-3):
 		// - explicitFocusChangeCells != 0: hard-vetoes ALL coded chroma bands (L, M, H -> delta == 0).
-		// - explicitDefocusedCells != 0: hard-vetoes coded chroma M & H always; L band allowed ONLY under BokehMode::LowBandCellOnly.
+		// - explicitDefocusedCells != 0: Untouched vetoes L/M/H; LowBandCellOnly keeps L; LowMidCellOnly keeps L + M (H always 0).
 		const std::vector<uint8_t>* explicitFocusChangeCells = nullptr;
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr;
 		// TD pkg B: optional luma L+M bokeh H-skip cells (cellsW * cellsH; FrameProcessResult::bokehFineSkipCells).
@@ -2310,7 +2310,7 @@ namespace TdV2
 			// Rack-focus & optical bokeh hard-veto parity with luma TdV2ReferenceEngine (LOW-3, Owner Q4, & CHR-MEDIUM-3):
 			// - autoFocusChangeCells: populated in Branch B when explicitFocusChangeCells == nullptr via standalone band-energy focus shift!
 			// - focusChangeCell != 0: vetoes ALL bands (L, M, H -> delta == 0).
-			// - explicitDefocusedCells != 0: vetoes M & H always; L band allowed ONLY under BokehMode::LowBandCellOnly.
+			// - explicitDefocusedCells != 0: H always vetoed; M only under LowMidCellOnly; L under LowBand / LowMid.
 			std::vector<uint8_t> autoFocusChangeCells;
 			auto isFocusChangeCell = [&](size_t cellIdx) -> bool
 			{
@@ -2325,16 +2325,28 @@ namespace TdV2
 				       cellIdx < in.explicitDefocusedCells->size() &&
 				       (*in.explicitDefocusedCells)[cellIdx] != 0u;
 			};
+			// TD pkg B: the luma's L+M bokeh H-skip cells (L + M kept, H vetoed, Layer-4 add-back skipped) under the L+M rule.
+			const bool bokehFineRule = BokehFineRuleActive(cfg_);
+			auto isBokehSkipFineCell = [&](size_t cellIdx) -> bool
+			{
+				return bokehFineRule && in.bokehFineSkipCells != nullptr &&
+				       cellIdx < in.bokehFineSkipCells->size() &&
+				       (*in.bokehFineSkipCells)[cellIdx] != 0u;
+			};
 			auto isFocusVetoedBand = [&](size_t cellIdx, int bandIdx) -> bool
 			{
 				if (isFocusChangeCell(cellIdx))
 					return true;
 				if (isDefocusedCell(cellIdx))
 				{
-					if (bandIdx >= 1)
+					if (bandIdx >= 2)
 						return true;
-					return cfg_.bokehMode != BokehMode::LowBandCellOnly;
+					if (bandIdx == 1)
+						return cfg_.bokehMode != BokehMode::LowMidCellOnly;
+					return cfg_.bokehMode == BokehMode::Untouched;
 				}
+				if (bandIdx == 2 && isBokehSkipFineCell(cellIdx))
+					return true;
 				return false;
 			};
 			for (size_t ci = 0; ci < numCells; ++ci)
@@ -3372,7 +3384,7 @@ namespace TdV2
 
 			// CHR-MEDIUM-3: Standalone chroma rack-focus fallback when explicitFocusChangeCells == nullptr!
 			// Uses shared EvaluateFocusGuardStandIn band-energy focus shift on coded Cb & Cr (zero magic numbers).
-			if (in.explicitFocusChangeCells == nullptr && !refs.empty())
+			if (in.explicitFocusChangeCells == nullptr && !refs.empty() && cfg_.enableChromaRackFocusFallback)
 			{
 				const int cCellPx = (std::max)(1, cellPx / (std::max)(cSubX, cSubY));
 				std::vector<ThreeBandPlanes> refCbList, refCrList;
@@ -4725,6 +4737,8 @@ namespace TdV2
 							}
 							if (b == 0)
 								outCodedDeltaLow.at(x, y) = (bandDelta == 0.0) ? 0.0 : bandDelta;
+							else if (b == 1 && cfg_.bokehMode == BokehMode::LowMidCellOnly && bandDelta != 0.0)
+								outCodedDeltaLow.at(x, y) += bandDelta;
 							totalDelta += bandDelta;
 						}
 						if (!inFull8x8Block && cfg_.enableJointCrossBandBound && std::fabs(totalDelta) > 0.0)
@@ -4792,7 +4806,7 @@ namespace TdV2
 										const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 										const size_t bCellIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 										if (isFaceMaskedCell(bCellIdx) || isFocusChangeCell(bCellIdx) || isBadStepScaleCell(bCellIdx) ||
-										    (isDefocusedCell(bCellIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
+										    (isDefocusedCell(bCellIdx) && cfg_.bokehMode == BokehMode::Untouched))
 										{
 											outCodedDelta.at(bx + i, by + j) = 0.0;
 											continue;
@@ -4863,7 +4877,7 @@ namespace TdV2
 
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 						if (isFaceMaskedCell(cIdx) || isFocusChangeCell(cIdx) ||
-						    (isDefocusedCell(cIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
+						    (isDefocusedCell(cIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly) || isBokehSkipFineCell(cIdx))
 							continue;
 						double ownGrainE = 0.0, ownGrainFineE = 0.0, inFineE = 0.0, outFineE = 0.0;
 						double inCovOwn = 0.0, outCovOwn = 0.0;
@@ -4937,7 +4951,7 @@ namespace TdV2
 							const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 							const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 							if (isFaceMaskedCell(cIdx) || isFocusChangeCell(cIdx) ||
-							    (isDefocusedCell(cIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
+							    (isDefocusedCell(cIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly) || isBokehSkipFineCell(cIdx))
 								continue;
 							const double frac = cfg_.enableSmoothLayer4Guard
 								? SpatialBilinearWeight(cellAddBackFrac.data(), res.cellsW, res.cellsH, lx, ly, cellPx)
@@ -4977,10 +4991,10 @@ namespace TdV2
 			res.deliveredDeltaCr = UpsampleDeltaToDelivered(
 				res.codedDeltaCr, lumaW, lumaH, in.codedSubsampling, in.deliveredFormat, in.siting, lumaActive, standIns);
 
-			// CHR-MEDIUM-2: Under BokehMode::LowBandCellOnly, upsample L-only delta for defocused pixels so adjacent
-			// sharp cells' 4-tap Catmull-Rom M/H coded deltas NEVER bleed 1-2 px into bokeh cells!
+			// CHR-MEDIUM-2: Under BokehMode::LowBandCellOnly (LowMidCellOnly), upsample the L-only (L + M) delta for defocused
+			// pixels so adjacent sharp cells' 4-tap Catmull-Rom M/H (H) coded deltas NEVER bleed 1-2 px into bokeh cells!
 			bool anyDefocusedCells = false;
-			if (cfg_.bokehMode == BokehMode::LowBandCellOnly && in.explicitDefocusedCells != nullptr)
+			if (cfg_.bokehMode != BokehMode::Untouched && in.explicitDefocusedCells != nullptr)
 			{
 				for (size_t ci = 0; ci < numCells && ci < in.explicitDefocusedCells->size(); ++ci)
 					if ((*in.explicitDefocusedCells)[ci] != 0u) { anyDefocusedCells = true; break; }
@@ -5008,7 +5022,7 @@ namespace TdV2
 						const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 						const size_t dCellIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 						if (isFaceMaskedCell(dCellIdx) || isFocusChangeCell(dCellIdx) ||
-						    (isDefocusedCell(dCellIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
+						    (isDefocusedCell(dCellIdx) && cfg_.bokehMode == BokehMode::Untouched))
 						{
 							res.deliveredDeltaCb.at(x, y) = 0.0;
 							res.deliveredDeltaCr.at(x, y) = 0.0;

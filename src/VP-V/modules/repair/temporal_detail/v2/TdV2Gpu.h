@@ -3781,7 +3781,8 @@ namespace Gpu
 				standIns->Engage(StandInKind::FastObjectMaskActive, "TdV2GpuEngine fast-object mask hard-zeroed moving subject cells");
 			const float uHasFastObjMask = hasFastObjMask ? 1.0f : 0.0f;
 			const float uEnableTrajDilation = cfg_.enableTrajectoryMotionDilation ? 1.0f : 0.0f;
-			const float uSkipFineInBokeh = cfg_.skipFineBandInBokeh ? 1.0f : 0.0f;
+			// TD pkg B: the L+M bokeh rule (skipFineBandInBokeh, or LowMidCellOnly which implies it).
+			const float uSkipFineInBokeh = BokehFineRuleActive(cfg_) ? 1.0f : 0.0f;
 			const float uRealTimeLmOnly = cfg_.realTimeLmOnly ? 1.0f : 0.0f;
 			oc.realTimeLmOnlyActive = cfg_.realTimeLmOnly;
 			if (cfg_.realTimeLmOnly && standIns != nullptr)
@@ -3824,7 +3825,7 @@ namespace Gpu
 					return failCore("TdV2GpuEngine cellRegionAuxTex_ allocation failed", StandInKind::GpuDispatchFailed);
 				}
 			}
-			if (anyRegionFeature || cfg_.skipFineBandInBokeh)
+			if (anyRegionFeature || BokehFineRuleActive(cfg_))
 			{
 				bool anyCpuRefFocus = false;
 				if (anyRegionFeature)
@@ -3915,6 +3916,23 @@ namespace Gpu
 				}
 			}
 			const float uHasRegionFocus = hasRegionFocus ? 1.0f : 0.0f;
+			// TD pkg B (C1): focus stand-in feed for cells without P11 (1:1 TdV2ReferenceEngine). Visible whenever a cell can
+			// lack P11: no caller focus texture and no CPU P11 vector holding a value >= 0 for every cell.
+			const bool focusStandInFeed = cfg_.enableFocusStandInFeed;
+			if (focusStandInFeed && standIns != nullptr && p.regionFocusTex == nullptr)
+			{
+				bool allCellsP11 = (p.p11FocusConfidence != nullptr && p.p11FocusConfidence->size() >= numCells);
+				for (size_t ci = 0; allCellsP11 && ci < numCells; ++ci)
+				{
+					const double cv = (*p.p11FocusConfidence)[ci];
+					if (!(cv >= 0.0))
+						allCellsP11 = false;
+				}
+				if (!allCellsP11)
+					standIns->Engage(StandInKind::FocusStandInFeed, "TdV2GpuEngine: no P11 focus; own focus ratio feeds the L+M bokeh rule");
+			}
+			// TD pkg B (C2): matched-focus L+M mode keeps M on out-of-focus current cells.
+			const bool matchKeepsMid = (effBokehMatchDelta > 0.0) && BokehMatchKeepsMid(cfg_);
 			const float uHasRegionPriors = hasRegionPriors ? 1.0f : 0.0f;
 			const float uHasEdgeMapPlane = hasEdgeMapPlane ? 1.0f : 0.0f;
 			const float uHasEdgeMapCells = hasEdgeMapCells ? 1.0f : 0.0f;
@@ -3998,7 +4016,9 @@ namespace Gpu
 			const float uExactCopy2 = (K > 2 && refSpecs[2].isExactCopy) ? 1.0f : 0.0f;
 			const float uHasCleanSplit = p.hasCleanSplit ? 1.0f : 0.0f;
 			const float uShadowMode = cfg_.ModifiesPixels() ? 0.0f : 1.0f;
-			const float uBokehMode = (cfg_.bokehMode == BokehMode::LowBandCellOnly) ? 1.0f : 0.0f;
+			// u_bokeh_mode: 0 Untouched, 1 LowBandCellOnly, 2 LowMidCellOnly (> 0.5 keeps L, > 1.5 keeps M).
+			const float uBokehMode = (cfg_.bokehMode == BokehMode::LowMidCellOnly) ? 2.0f
+				: ((cfg_.bokehMode == BokehMode::LowBandCellOnly) ? 1.0f : 0.0f);
 			const float uEnableHuber = cfg_.enablePerCornerHuber ? 1.0f : 0.0f;
 			const float uEnableSubpixelHDebias = cfg_.enableSubpixelHAttenuationDebias ? 1.0f : 0.0f;
 			const float uEnableEdgeAwareUpsample = cfg_.enableEdgeAwareWeightUpsample ? 1.0f : 0.0f;
@@ -4838,6 +4858,8 @@ namespace Gpu
 				p2aHdr += VpvGpu::DefineInt("TD_NEED_LUMA_STATS", (cfg_.enableEdgeAwareWeightUpsample || cfg_.enableRegionTailoring || cfg_.enableRegionDeband) ? 1 : 0);
 				p2aHdr += VpvGpu::DefineInt("TD_NEED_REGION_AUX", anyRegionFeature ? 1 : 0);
 				p2aHdr += VpvGpu::DefineInt("TD_HAS_EXT_FOCUS", (!anyRegionFeature && hasRegionFocus) ? 1 : 0);
+				p2aHdr += VpvGpu::DefineInt("TD_FOCUS_STANDIN_FEED", focusStandInFeed ? 1 : 0);
+				p2aHdr += VpvGpu::DefineInt("TD_BOKEH_KEEP_MID", matchKeepsMid ? 1 : 0);
 				p2aHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				p2aHdr += VpvGpu::Define("TD_GAIN_D3", gains.d3);
 				p2aHdr += VpvGpu::Define("TD_F_SHARP", fSharp);
@@ -5032,6 +5054,7 @@ namespace Gpu
 			{
 				std::string p2bSharedHdr = staticGeom;
 				p2bSharedHdr += VpvGpu::DefineInt("TD_NEED_REGION_AUX", anyRegionFeature ? 1 : 0);
+				p2bSharedHdr += VpvGpu::DefineInt("TD_P2B_OOF_MIN_VETO_BAND", matchKeepsMid ? 2 : 1);
 				p2bSharedHdr += VpvGpu::DefineInt("TD_FABLE_ENERGY", fableMode ? 1 : 0);
 				p2bSharedHdr += VpvGpu::DefineInt("TD_EXPORT_CELL_DIAG", p.exportCellDiag ? 1 : 0);
 				p2bSharedHdr += VpvGpu::Define("TD_GAIN_LOW", gains.low);

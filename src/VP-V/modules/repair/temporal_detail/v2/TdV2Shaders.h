@@ -2507,10 +2507,22 @@ if (tid == 0)
     else if (hasExtCurF)
         bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF.x, 0.0, 1.0));
     else
+#if TD_FOCUS_STANDIN_FEED
+        bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(regFocusConf, 0.0, 1.0)); // TD pkg B C1: stand-in feed
+#else
         bokehFocusConf = 1.0;
+#endif
+#if TD_BOKEH_KEEP_MID
+    if (regCurOutOfFocus)
+        bokehFocusConf = 0.0; // TD pkg B C2: matched-focus L+M mode -> M kept, H follows the bokeh H rule
+    bool keepMidOof = true;
+#else
+    bool keepMidOof = false;
+#endif
     float bmd = max(0.0, u_bokeh_match_delta);
     bool vetoL = (bmd > 0.0) ? explicitFocusChange : (focusChange || (isDefocused && !(u_bokeh_mode > 0.5)));
-    bool vetoMH = (bmd > 0.0) ? (explicitFocusChange || regCurOutOfFocus) : (focusChange || isDefocused);
+    bool vetoMH = (bmd > 0.0) ? (explicitFocusChange || (regCurOutOfFocus && !keepMidOof))
+                              : (focusChange || (isDefocused && !(u_bokeh_mode > 1.5)));
     bool vetoH = vetoMH || rtLmOnly || (u_skip_fine_in_bokeh > 0.5 && bokehFocusConf <= TD_NUM_FLOOR);
     int effMaskL = 0, effMaskMH = 0, effMaskH = 0, ebMaskL = 0, ebMaskMH = 0, ebMaskH = 0;
     if (!isFace && !regFocusBad)
@@ -2547,6 +2559,7 @@ if (tid == 0)
     td_p2a_m[3] = uint(effMaskH);
     uint hasBorderBadBit = ((t10 > 0.5) || (totBadMask != 0u)) ? 64u : 0u;
 #else
+    bool p2aHasCurFocus = true;
     if (isDefocused)
         bokehFocusConf = 0.0;
 #if TD_HAS_EXT_FOCUS
@@ -2561,11 +2574,41 @@ if (tid == 0)
         else if (extF0 >= 0.0)
             bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF0, 0.0, 1.0));
         else
+        {
             bokehFocusConf = 1.0;
+            p2aHasCurFocus = false;
+        }
     }
 #endif
     else
+    {
         bokehFocusConf = 1.0;
+        p2aHasCurFocus = false;
+    }
+#if TD_FOCUS_STANDIN_FEED
+    // TD pkg B C1: no P11 for this cell -> the physics focus stand-in, 1:1 with the CPU's EvaluateCellRegionDescriptors
+    // focusConf without external maps (energy-gated focus ratio, raised to a sharper peak's value when the M deficit is
+    // within lawful quantisation blur), through the same P11 ramp.
+    if (!p2aHasCurFocus)
+    {
+        float sfEConf = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, curEnergy);
+        float sfConf = 1.0 - sfEConf * (1.0 - rawCurF);
+        if (!opticalDefoc)
+        {
+            float sfProt = sfConf;
+            for (int kk = 0; kk < K; ++kk)
+            {
+                float rFDk = (kk == 0) ? rFDeb0 : ((kk == 1) ? rFDeb1 : rFDeb2);
+                float rM2k = (kk == 0) ? rM2_0 : ((kk == 1) ? rM2_1 : rM2_2);
+                float fR = td_smoothstep_c1(TD_F_DEFOCUS, TD_F_SHARP, rFDk);
+                if (quantMidRmsBound > TD_NUM_FLOOR && fR > rawCurF && (sqrt(max(0.0, rM2k)) - curMidRms) <= quantMidRmsBound)
+                    sfProt = max(sfProt, fR);
+            }
+            sfConf = sfProt;
+        }
+        bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(sfConf, 0.0, 1.0));
+    }
+#endif
     uint hasBorderBadBit = 0u;
 #endif
     focusFlags += (bokehFocusConf <= TD_NUM_FLOOR) ? 64.0 : 0.0;
@@ -2757,7 +2800,7 @@ if (tid < 3)
     bool cellBokehSkipH = (cellMaskFlags & 16u) != 0u;
     bool bokehAllowL = (u_bokeh_mode > 0.5);
     bool skipHByBokeh = (u_skip_fine_in_bokeh > 0.5) && cellBokehSkipH;
-    bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL)) ||
+    bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
                        ((rtLmOnly || skipHByBokeh) && b == 2);
     float fMaskL = float(cellGateMaskL);
     float fMaskMH = float(cellGateMaskMH);
@@ -3551,7 +3594,7 @@ for (int bOrd = 0; bOrd < 3; ++bOrd)
     int centerEbMask = (b == 0) ? regEbMaskL : ((b == 1) ? regEbMaskMH : regEbMaskH);
     bool focusSkipEb = (centerMask == 0);
 #else
-    bool focusSkipEb = focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
+    bool focusSkipEb = focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
                        (b == 2 && u_skip_fine_in_bokeh > 0.5 && bokehFocusConf <= TD_NUM_FLOOR);
 #endif
     if (!cellNonFin && !isFace && !focusSkipEb)
@@ -4459,7 +4502,7 @@ for (int b = 0; b < 3; ++b)
 #if TD_NEED_REGION_AUX
     int centerMask = (b == 0) ? regEffMaskL : ((b == 1) ? regEffMaskMH : regEffMaskH);
 #else
-    bool focusVetoB = focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
+    bool focusVetoB = focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
                       (b == 2 && u_skip_fine_in_bokeh > 0.5 && bokehFocusConf <= TD_NUM_FLOOR);
     int centerMask = 0;
     if (!focusVetoB)
@@ -4741,7 +4784,7 @@ for (int b = 0; b < 3; ++b)
             }
             if (bokehMatchDelta > 0.0)
             {
-                if (expFocusChange || (regCurOutOfFocus && b >= 1))
+                if (expFocusChange || (regCurOutOfFocus && b >= TD_P2B_OOF_MIN_VETO_BAND))
                 {
                     mGate = 0.0;
                 }
@@ -5012,8 +5055,8 @@ for (int b = 0; b < 3; ++b)
         {
             // Focus & Bokeh Rule (H8 & Q4) + Stage A4-1 continuous per-region modulation & L-band debanding (H2/M2).
             bool bandFocusVeto = (bokehMatchDelta > 0.0)
-                ? (expFocusChange || (regCurOutOfFocus && b >= 1))
-                : (focusChange || (isDefocused && (b >= 1 || !bokehAllowL)));
+                ? (expFocusChange || (regCurOutOfFocus && b >= TD_P2B_OOF_MIN_VETO_BAND))
+                : (focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)));
             float focusGate = bandFocusVeto ? 0.0 : 1.0;
             float regGain = (b == 0) ? regBandGain0 : ((b == 1) ? regBandGain1 : regBandGain2);
             float bokehFineGain = (b == 2 && u_skip_fine_in_bokeh > 0.5 && !enableRegionTailoring) ? bokehFocusConf : 1.0;
@@ -7654,8 +7697,8 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
     vec2 outD = vec2(0.0);
     bool useCatmull = (cxLocal >= 1.0 && cyLocal >= 1.0 && cxLocal < float(cAw) - 2.0 && cyLocal < float(cAh) - 2.0);
 #if defined(TD_CHROMA_APPLY_HAS_VETO) && TD_CHROMA_APPLY_HAS_VETO
-    // CHR-MEDIUM-2: Under BokehMode::LowBandCellOnly, never let Catmull-Rom/bilinear upsample taps
-    // pull M/H coded deltas from adjacent sharp cells 1-2 px across a bokeh boundary.
+    // CHR-MEDIUM-2: Under BokehMode::LowBandCellOnly (LowMidCellOnly), never let Catmull-Rom/bilinear upsample taps
+    // pull M/H (H) coded deltas from adjacent sharp cells 1-2 px across a bokeh boundary.
     if (vDefocLowOnly)
     {
         bool allDefoc = false;

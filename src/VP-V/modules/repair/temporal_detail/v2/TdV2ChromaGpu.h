@@ -1203,6 +1203,8 @@ bool needProjIr = (u_has_clean_split < 0.5) && (u_coarse_only < 0.5) && !realTim
 int expFocusBits = int(round(texelFetch(cell_prior, cell, 0).y));
 bool cellFocusChange = ((expFocusBits & 1) != 0);
 bool cellIsDefocused = ((expFocusBits & 2) != 0);
+bool cellSkipH = ((expFocusBits & 4) != 0);                 // TD pkg B: luma L+M bokeh H-skip cell
+int bokehMinVetoB = (u_bokeh_mode > 1.5) ? 2 : 1;           // LowMidCellOnly keeps M on explicit bokeh
 bool cellIsFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 
 int cellGateMaskL = 0;
@@ -1644,7 +1646,7 @@ if (canCacheSingle)
     {
         int s = lx;
         int b = s % 3;
-        bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL)) || (realTimeLmOnly && b == 2);
+        bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= bokehMinVetoB || !bokehAllowL)) || ((realTimeLmOnly || cellSkipH) && b == 2);
         float rN = 0.0; vec3 rMu = vec3(0.0); vec4 rSA = vec4(0.0); vec2 rSB = vec2(0.0);
         if (!skipMoments)
         {
@@ -1675,7 +1677,7 @@ if (ly == 0 && lx < 6)
     int s = lx;
     int chIdx = s / 3;
     int b = s - chIdx * 3;
-    bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL)) || (realTimeLmOnly && b == 2);
+    bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= bokehMinVetoB || !bokehAllowL)) || ((realTimeLmOnly || cellSkipH) && b == 2);
     float tN = 0.0; vec3 tMu = vec3(0.0); vec4 tSA = vec4(0.0); vec2 tSB = vec2(0.0);
     if (!skipMoments)
     {
@@ -1719,7 +1721,7 @@ if (ly == 0 && lx < 6)
 }
 
 // Phase 3: Unsplit H-band Projection-IR stats (0 barriers when skipped!).
-bool skipProjIr = cellIsFace || cellFocusChange || cellIsDefocused || !needProjIr;
+bool skipProjIr = cellIsFace || cellFocusChange || cellIsDefocused || cellSkipH || !needProjIr;
 if (skipProjIr)
 {
     if (tid == 0)
@@ -1875,6 +1877,8 @@ vec4 pT = texelFetch(cell_prior, cell, 0);
 int fBits = int(round(pT.y));
 bool focusChange = ((fBits & 1) != 0) || (texelFetch(cell_own_grain, cell, 0).w > 0.5);
 bool isDefoc = ((fBits & 2) != 0);
+bool skipH = ((fBits & 4) != 0);
+int bokehMinVetoB = (u_bokeh_mode > 1.5) ? 2 : 1;
 
 // PROD-GPU-BUG-19: Exclude invalid-step-scale / bad-motion-gate cells from EB/A2e prior prep;
 // sanitize NaN/+Inf/negative retained grain to 0.0 without skipping the cell (1:1 with CPU TdV2ReferenceEngine.h:1866-1882).
@@ -1919,7 +1923,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
     {
         int b = (bOrd == 0) ? 1 : ((bOrd == 1) ? 2 : 0);
         vec4 outRec = vec4(0.0);
-        if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= 1 || !bokehAllowL)) && !(coarseOnly && b >= 1) && !(u_realtime_lm_only > 0.5 && b == 2))
+        if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= bokehMinVetoB || !bokehAllowL)) && !(coarseOnly && b >= 1) && !((u_realtime_lm_only > 0.5 || skipH) && b == 2))
         {
             int centerMask = 0;
             for (int kk = 0; kk < K; ++kk)
@@ -2389,6 +2393,8 @@ vec4 priorTexel = texelFetch(cell_prior, cell, 0);
 int expFocusBits = int(round(priorTexel.y));
 bool focusChange = ((expFocusBits & 1) != 0) || (texelFetch(cell_own_grain, cell, 0).w > 0.5);
 bool isDefocused = ((expFocusBits & 2) != 0);
+bool cellSkipH = ((expFocusBits & 4) != 0);
+int bokehMinVetoB = (u_bokeh_mode > 1.5) ? 2 : 1;
 bool isFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 
 bool cellNonFinite = false;
@@ -2798,8 +2804,8 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 else if (status == 1) cellSingular = true;
                 else
                 {
-                    bool bandVeto = focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
-                                    (coarseOnly && b >= 1);
+                    bool bandVeto = focusChange || (isDefocused && (b >= bokehMinVetoB || !bokehAllowL)) ||
+                                    (coarseOnly && b >= 1) || (cellSkipH && b == 2);
                     float focusGate = bandVeto ? 0.0 : 1.0;
                     float wFinal[3];
                     wFinal[0] = 0.0; wFinal[1] = 0.0; wFinal[2] = 0.0;
@@ -2883,8 +2889,8 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         }
         for (int b = 0; b < 3; ++b)
         {
-            bool bandVeto = isFace || focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
-                            (coarseOnly && b >= 1) || (realTimeLmOnly && b == 2);
+            bool bandVeto = isFace || focusChange || (isDefocused && (b >= bokehMinVetoB || !bokehAllowL)) ||
+                            (coarseOnly && b >= 1) || ((realTimeLmOnly || cellSkipH) && b == 2);
             float bSum = bandW[b].x + bandW[b].y + bandW[b].z;
             int activeMask = 0;
             if (!bandVeto && bSum > 0.0)
@@ -3102,7 +3108,9 @@ int expFocusBits = int(round(priorT.y));
 float diagCb0W = useCache ? td_c3_cd_cb[ciOwn].w : texelFetch(cell_diag_cb, ivec2(cx, cy), 0).w;
 bool cellFocusVeto = ((expFocusBits & 1) != 0) || (!leanLumaReuse && (diagCb0W < -0.5));
 bool cellDefoc = ((expFocusBits & 2) != 0);
+bool cellSkipH = ((expFocusBits & 4) != 0);
 bool bokehAllowL = (u_bokeh_mode > 0.5);
+int bokehMinVetoB = (u_bokeh_mode > 1.5) ? 2 : 1;
 
 // Fetch cur and valid ref bands ONCE per pixel into pure VGPRs (eliminates 2x cur_mh/ref_mh fetches & local arrays!).
 uint packedFl = uint(round(texelFetch(ref_flags, p, 0).x * 65535.0));
@@ -3140,7 +3148,7 @@ for (int b = 0; b < 3; ++b)
 {
     if (realTimeLmOnly && b == 2)
         continue;
-    if (reuseLumaW && (cellFocusVeto || (cellDefoc && (b >= 1 || !bokehAllowL))))
+    if (reuseLumaW && (cellFocusVeto || (cellDefoc && (b >= bokehMinVetoB || !bokehAllowL)) || (cellSkipH && b == 2)))
         continue;
     vec2 curB = (b == 0) ? curL : ((b == 1) ? curMH.xy : curMH.zw);
     vec2 r0B  = (b == 0) ? refL0 : ((b == 1) ? refMH0.xy : refMH0.zw);
@@ -3284,6 +3292,7 @@ bool leanLumaReuse = (u_lean_luma_reuse > 0.5);
 bool allBandVeto = ((expFocusBits & 1) != 0) || (!leanLumaReuse && (texelFetch(cell_own_grain, cell, 0).w > 0.5)) || (((expFocusBits & 2) != 0) && !bokehAllowL);
 bool cellIsFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 bool cellVetoed = cellIsFace || allBandVeto;
+bool cellGuardSkip = (((expFocusBits & 2) != 0) && (u_bokeh_mode > 1.5)) || ((expFocusBits & 4) != 0); // TD pkg B
 
 // Exact siting cell bounding box (8x8 on 4:2:0 -> subX=1, subY=1; 8x16 on 4:2:2; 16x16 on 4:4:4).
 int cellStartX = (cell.x == 0) ? 0 : max(0, int(floor(td_luma_to_coded_x(float(cell.x * TD_CELL_PX)))));
@@ -3533,7 +3542,7 @@ if (tid == 0)
     vec2 addBack = vec2(0.0);
     ivec2 gFlags = ivec2(0);
 
-    if (!cellVetoed && totCnt > 0.5)
+    if (!cellVetoed && !cellGuardSkip && totCnt > 0.5)
     {
         float invC = 1.0 / totCnt;
         vec2 retG = vec2(
@@ -3761,6 +3770,7 @@ if (cellVetoed)
     imageStore(out_coded_delta, p, vec4(0.0));
     return;
 }
+bool cellGuardSkip = (((expFocusBits & 2) != 0) && (u_bokeh_mode > 1.5)) || ((expFocusBits & 4) != 0); // TD pkg B
 
 float gx = (lx + 0.5) / float(TD_CELL_PX) - 0.5;
 float gy = (ly + 0.5) / float(TD_CELL_PX) - 0.5;
@@ -3793,7 +3803,8 @@ if (td_is_bad(outD.x)) outD.x = 0.0;
 if (td_is_bad(outD.y)) outD.y = 0.0;
 if (td_is_bad(fineDiff.x)) fineDiff.x = 0.0;
 if (td_is_bad(fineDiff.y)) fineDiff.y = 0.0;
-outD += addBack * fineDiff;
+if (!cellGuardSkip)
+    outD += addBack * fineDiff;
 if (u_fade_keep < 1.0) outD *= u_fade_keep;
 imageStore(out_coded_delta, p, vec4(outD, 0.0, 0.0));
 )GLSL";
@@ -5002,7 +5013,9 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			const ActiveRect cActive = ChromaDetail::ToSubsampledActiveRect(lumaActive, in.lumaW, in.lumaH, cSubX, cSubY, cW, cH);
 			const ActiveRect dActive = ChromaDetail::ToSubsampledActiveRect(lumaActive, in.lumaW, in.lumaH, dSubX, dSubY, dW, dH);
 
-			const float uBokehMode = (cfg_.bokehMode == BokehMode::LowBandCellOnly) ? 1.0f : 0.0f;
+			// u_bokeh_mode: 0 Untouched, 1 LowBandCellOnly, 2 LowMidCellOnly (> 0.5 keeps L, > 1.5 keeps M).
+			const float uBokehMode = (cfg_.bokehMode == BokehMode::LowMidCellOnly) ? 2.0f
+				: ((cfg_.bokehMode == BokehMode::LowBandCellOnly) ? 1.0f : 0.0f);
 			const float uCAx0 = static_cast<float>(cActive.x0), uCAy0 = static_cast<float>(cActive.y0);
 			const float uCAx1 = static_cast<float>(cActive.x1), uCAy1 = static_cast<float>(cActive.y1);
 			const float uDAx0 = static_cast<float>(dActive.x0), uDAy0 = static_cast<float>(dActive.y0);
@@ -5449,6 +5462,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 							expFc += 1.0f;
 						if (in.explicitDefocusedCells != nullptr && cIdx < in.explicitDefocusedCells->size() && (*in.explicitDefocusedCells)[cIdx] != 0u)
 							expFc += 2.0f;
+						// TD pkg B: luma L+M bokeh H-skip cell (bit 2), only under the L+M rule (1:1 TdV2ChromaEngine).
+						if (BokehFineRuleActive(cfg_) && in.bokehFineSkipCells != nullptr && cIdx < in.bokehFineSkipCells->size() &&
+						    (*in.bokehFineSkipCells)[cIdx] != 0u)
+							expFc += 4.0f;
 						float sScale = 1.0f;
 						if (cIdx < in.cellStepScale.size())
 							sScale = static_cast<float>(in.cellStepScale[cIdx]);
@@ -5980,7 +5997,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const double fShiftDeltaCh = fSharpCh - fDefocusCh;
 			const float uStepNoiseVarCh = static_cast<float>(stepNoiseVarCh);
 			const float uStructureFloorCh = static_cast<float>(structureFloorCh);
-			const float uHasExplicitFocus = (in.explicitFocusChangeCells != nullptr) ? 1.0f : 0.0f;
+			// CHR-MEDIUM-3 runs only without an explicit focus-change map and while Config::enableChromaRackFocusFallback.
+			const float uHasExplicitFocus = (in.explicitFocusChangeCells != nullptr || !cfg_.enableChromaRackFocusFallback) ? 1.0f : 0.0f;
 			const float uActivityTexFloor = static_cast<float>(2.0 * (gains.mid + gains.fine) * baseQuantVarCh);
 			const float uPoolRL = static_cast<float>(cfg_.PoolRadiusForBand(0));
 			const float uPoolRM = static_cast<float>(cfg_.PoolRadiusForBand(1));

@@ -2407,6 +2407,12 @@ namespace TdV2
 			std::vector<int> cellEbMaskL(numCells, 0);
 			std::vector<int> cellEbMaskMH(numCells, 0);
 			std::vector<int> cellEbMaskH(numCells, 0);
+			// TD pkg B: L+M bokeh rule (skipFineBandInBokeh or LowMidCellOnly), matched-focus keep-M, focus stand-in feed.
+			const bool bokehFineRule = BokehFineRuleActive(cfg_);
+			const bool matchKeepsMid = (effBokehMatchDelta > 0.0) && BokehMatchKeepsMid(cfg_);
+			const int oofMinVetoBand = matchKeepsMid ? 2 : 1;
+			size_t focusFeedUsedCells = 0;
+			res.focusStandInFeedCells = 0;
 			for (size_t cIdx = 0; cIdx < numCells; ++cIdx)
 			{
 				const FocusCellInfo& fi = focusCells[cIdx];
@@ -2492,12 +2498,58 @@ namespace TdV2
 				{
 					bokehConf = 0.0;
 				}
-				else if (in.p11FocusConfidence != nullptr && cIdx < in.p11FocusConfidence->size())
+				else
 				{
-					const double cv = (*in.p11FocusConfidence)[cIdx];
-					if (std::isfinite(cv) && cv >= 0.0)
-						bokehConf = SmoothstepC1(0.15, 0.25, RampMath::Clamp01(cv));
+					bool hasCurP11 = false;
+					if (in.p11FocusConfidence != nullptr && cIdx < in.p11FocusConfidence->size())
+					{
+						const double cv = (*in.p11FocusConfidence)[cIdx];
+						if (std::isfinite(cv) && cv >= 0.0)
+						{
+							bokehConf = SmoothstepC1(0.15, 0.25, RampMath::Clamp01(cv));
+							hasCurP11 = true;
+						}
+					}
+					// TD pkg B (C1): no P11 for this cell -> the engine's own physics focus stand-in (the SAME
+					// EvaluateCellRegionDescriptors focusConf the region features use, on EvaluateFocusGuardStandIn's ratios)
+					// through the SAME P11 ramp. With a region feature active that descriptor is fConf already.
+					if (!hasCurP11 && cfg_.enableFocusStandInFeed)
+					{
+						double standInFocus = fConf;
+						if (!anyRegionFeature)
+						{
+							CellRegionInputs fri;
+							fri.curFDebiased = fi.curFDebiased;
+							fri.curEnergy = fi.curEnergy;
+							fri.curM2 = fi.curM2;
+							fri.quantMidRmsBound = fi.quantMidRmsBound;
+							fri.refCount = K;
+							for (int k = 0; k < K; ++k)
+							{
+								fri.refFDebiased[k] = fi.refFDebiased[k];
+								fri.refEnergy[k] = fi.refEnergy[k];
+								fri.refM2[k] = fi.refM2[k];
+							}
+							fri.cellStepScaleSq = csSq;
+							fri.effNoiseVar = regionEffNoiseVar;
+							fri.baseQuantVar = baseQuantVar;
+							fri.fDefocus = regionFDefocus;
+							fri.fSharp = regionFSharp;
+							fri.gainMid = gains.mid;
+							fri.gainFine = gains.fine;
+							fri.gainD3 = gains.d3;
+							fri.opticalIsDefocused = fi.isDefocused;
+							standInFocus = EvaluateCellRegionDescriptors(fri).focusConf;
+						}
+						bokehConf = SmoothstepC1(0.15, 0.25, RampMath::Clamp01(standInFocus));
+						++focusFeedUsedCells;
+						if (bokehConf < 1.0)
+							++res.focusStandInFeedCells;
+					}
 				}
+				// TD pkg B (C2): matched-focus L+M mode -> an out-of-focus current cell keeps M; its H follows the bokeh H rule.
+				if (matchKeepsMid && curOOF)
+					bokehConf = 0.0;
 				cellRegFocusConf[cIdx] = fConf;
 				cellBokehFocusConf[cIdx] = bokehConf;
 				cellRegCurOutOfFocus[cIdx] = curOOF ? 1u : 0u;
@@ -2511,11 +2563,11 @@ namespace TdV2
 
 				const bool vetoL = (effBokehMatchDelta > 0.0)
 					? fi.explicitFocusChange
-					: (fi.focusChange || (fi.isExplicitBokeh && cfg_.bokehMode != BokehMode::LowBandCellOnly));
+					: (fi.focusChange || (fi.isExplicitBokeh && cfg_.bokehMode == BokehMode::Untouched));
 				const bool vetoM = (effBokehMatchDelta > 0.0)
-					? (fi.explicitFocusChange || curOOF)
-					: (fi.focusChange || fi.isExplicitBokeh);
-				const bool vetoH = vetoM || cfg_.realTimeLmOnly || (cfg_.skipFineBandInBokeh && bokehConf <= kEngineNumFloor);
+					? (fi.explicitFocusChange || (curOOF && !matchKeepsMid))
+					: (fi.focusChange || (fi.isExplicitBokeh && cfg_.bokehMode != BokehMode::LowMidCellOnly));
+				const bool vetoH = vetoM || cfg_.realTimeLmOnly || (bokehFineRule && bokehConf <= kEngineNumFloor);
 
 				int mL = 0, mM = 0, mH = 0, eL = 0, eM = 0, eH = 0;
 				for (int k = 0; k < K; ++k)
@@ -2552,6 +2604,15 @@ namespace TdV2
 				cellEbMaskH[cIdx] = eH;
 			}
 
+			if (focusFeedUsedCells > 0 && standIns != nullptr)
+				standIns->Engage(StandInKind::FocusStandInFeed, "TdV2ReferenceEngine: no P11 focus; own focus ratio feeds the L+M bokeh rule");
+			res.bokehFocusConf = cellBokehFocusConf;
+			res.bokehFineSkipCells.assign(numCells, 0u);
+			if (bokehFineRule)
+				for (size_t cIdx = 0; cIdx < numCells; ++cIdx)
+					if (!focusCells[cIdx].isExplicitBokeh && cellBokehFocusConf[cIdx] <= kEngineNumFloor)
+						res.bokehFineSkipCells[cIdx] = 1u;
+
 			auto isFocusVetoedBand = [&](size_t cellIndex, int bandIdx) -> bool
 			{
 				if (cfg_.realTimeLmOnly && bandIdx == 2)
@@ -2561,7 +2622,7 @@ namespace TdV2
 				{
 					if (fi.explicitFocusChange)
 						return true;
-					if (cellRegCurOutOfFocus[cellIndex] != 0u && bandIdx >= 1)
+					if (cellRegCurOutOfFocus[cellIndex] != 0u && bandIdx >= oofMinVetoBand)
 						return true;
 					return false;
 				}
@@ -2569,11 +2630,13 @@ namespace TdV2
 					return true;
 				if (fi.isExplicitBokeh)
 				{
-					if (bandIdx >= 1)
+					if (bandIdx >= 2)
 						return true;
-					return cfg_.bokehMode != BokehMode::LowBandCellOnly;
+					if (bandIdx == 1)
+						return cfg_.bokehMode != BokehMode::LowMidCellOnly;
+					return cfg_.bokehMode == BokehMode::Untouched;
 				}
-				if (bandIdx == 2 && cfg_.skipFineBandInBokeh && cellBokehFocusConf[cellIndex] <= kEngineNumFloor)
+				if (bandIdx == 2 && bokehFineRule && cellBokehFocusConf[cellIndex] <= kEngineNumFloor)
 					return true;
 				return false;
 			};
@@ -3614,7 +3677,7 @@ namespace TdV2
 							}
 							if (effBokehMatchDelta > 0.0)
 							{
-								if (focusCells[cIdx].explicitFocusChange || (regDesc.curIsOutOfFocus && b >= 1))
+								if (focusCells[cIdx].explicitFocusChange || (regDesc.curIsOutOfFocus && b >= oofMinVetoBand))
 								{
 									gVal = 0.0;
 								}
@@ -3825,7 +3888,7 @@ namespace TdV2
 						// Apply Owner Focus Rule & BokehMode (Plan s1.4 L135-L143 & H8) + Stage A4-1 continuous region modulation
 						// + Pass 4 continuous C^1 bokeh H-band gate (skipFineBandInBokeh).
 						const double focusGate = isFocusVetoedBand(cIdx, b) ? 0.0 : 1.0;
-						const double bokehFineGain = (b == 2 && cfg_.skipFineBandInBokeh && !cfg_.enableRegionTailoring)
+						const double bokehFineGain = (b == 2 && bokehFineRule && !cfg_.enableRegionTailoring)
 							? cellBokehFocusConf[cIdx]
 							: 1.0;
 
@@ -4476,7 +4539,7 @@ namespace TdV2
 					const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 					if (isFaceMaskedCell(cIdx))
 						continue;
-					if (cfg_.skipFineBandInBokeh && cellBokehFocusConf[cIdx] <= kEngineNumFloor)
+					if (bokehFineRule && cellBokehFocusConf[cIdx] <= kEngineNumFloor)
 						continue;
 
 					double ownGrainEnergy = 0.0;
