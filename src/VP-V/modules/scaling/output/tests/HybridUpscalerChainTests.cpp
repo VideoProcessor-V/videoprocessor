@@ -30,6 +30,7 @@
 #include <libplacebo/filters.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -116,6 +117,12 @@ namespace VideoProcessorTest
 			struct Fixture { std::string name, kase, codec, file, truth; int bits = 0, w = 0, h = 0, outW = 0, outH = 0, btb = 0, wtw = 0; };
 			const std::string dir = VpTestEnv("VP_TEST_SCALER_CODED_DIR");
 			const std::string safeOverride = VpTestEnv("VP_TEST_SCALER_SAFE");
+			// Measurement knobs (M2a; unset = the product defaults): VP_TEST_SCALER_GRAIN_FLOOR (1 = the grain term never leans
+			// safe: owner decision 2 option b), VP_TEST_SCALER_WBASE (0 = the alias-safe branch alone), VP_TEST_SCALER_CODED_DUMP
+			// (a folder: each fixture's hybrid and sharp-alone luma as 16-bit gray, for the scratch edge / aliasing analysis).
+			const std::string floorOverride = VpTestEnv("VP_TEST_SCALER_GRAIN_FLOOR");
+			const std::string wBaseOverride = VpTestEnv("VP_TEST_SCALER_WBASE");
+			const std::string dumpDir = VpTestEnv("VP_TEST_SCALER_CODED_DUMP");
 			std::vector<Fixture> fixtures;
 			if (!dir.empty())
 			{
@@ -202,9 +209,11 @@ namespace VideoProcessorTest
 					AdaptiveDownscale::Settings st;   // the production defaults
 					// VP_TEST_SCALER_SAFE: an alias-safe candidate to measure (M2a); unset = the product default (upscale_safe).
 					if (!safeOverride.empty()) st.upscaleSafe = safeOverride;
+					if (!floorOverride.empty()) st.grainFloor = static_cast<float>(std::atof(floorOverride.c_str()));
 					AdaptiveDownscaleStage::Frame f;
 					f.adaptive = &st;
 					f.adaptiveUpscale = hybrid;
+					if (!wBaseOverride.empty()) f.upscaleWBase = std::atof(wBaseOverride.c_str());
 					f.lowBitrateOff = true;
 					f.fboFloat32 = 1;
 					f.sourceSequence = 1;
@@ -271,6 +280,18 @@ namespace VideoProcessorTest
 				};
 				const std::vector<double> hyb = render(true), ref = render(false);
 				const int W = fx.outW, H = fx.outH;
+				if (!dumpDir.empty())
+				{
+					auto dump = [&](const std::vector<double>& v, const char* arm) {
+						std::vector<uint16_t> q(v.size());
+						for (size_t i = 0; i < v.size(); ++i)
+							q[i] = static_cast<uint16_t>(std::lround((std::max)(0.0, (std::min)(1.0, v[i])) * 65535.0));
+						std::ofstream ofs(dumpDir + "/" + fx.name + "_" + fx.kase + "_" + fx.codec + "_" + arm + ".gray16", std::ios::binary | std::ios::trunc);
+						ofs.write(reinterpret_cast<const char*>(q.data()), static_cast<std::streamsize>(q.size() * 2));
+					};
+					dump(hyb, "hyb");
+					dump(ref, "ref");
+				}
 				const double sx = static_cast<double>(fx.w) / W, syy = static_cast<double>(fx.h) / H;
 				const int r = (std::max)(2, static_cast<int>(std::lround(3.0 / (std::min)(sx, syy))));
 				const std::vector<double> m = box(ref, W, H, r);
@@ -489,7 +510,7 @@ namespace VideoProcessorTest
 					for (int x = 16; x < ow - 16; ++x)
 					{
 						const size_t i = (static_cast<size_t>(y) * ow + x) * 4 + 1;
-						worst = (std::max)(worst, std::fabs((b[i] - a[i]) - delta));
+						worst = (std::max)(worst, static_cast<double>(std::fabs((b[i] - a[i]) - delta)));
 					}
 				return worst * 4095.0;
 			};
@@ -508,12 +529,14 @@ namespace VideoProcessorTest
 		}
 
 		// Audit 2026-11-28 H5 (refs/123 N5 / M3; MEM vp-gpu-timing-clocks): the END placement's GPU cost on the real adapter,
-		// from libplacebo's own per-pass timers (pl_render_params.info_callback: the PassTimers form), 1080p -> 2160p (x2) and
+		// as wall time per frame (render + pl_gpu_finish; libplacebo per-pass timers printed as information), 1080p -> 2160p (x2) and
 		// -> 2560x1440 (a 16:10 display fit, x1.33), plus the 4K route's passes (pl_dispatch_callback on its dispatch). Arms:
 		//   bill     = Bill's default upscaler (ewa_lanczossharp polar), no hooks
 		//   sharp    = the sharp branch alone (separable lanczos3, antiring 0.5)
 		//   hybrid   = the full end placement (sharp main scaler + measure + alias-safe hermite ScalerPass + blend; edge map, grain)
 		//   hybridM  = hybrid with the motion term (strength 1, a synthetic trusted field: the motion-map pass)
+		//   hybridCR = hybrid with the Catmull-Rom alias-safe branch (owner decision 2 option a)
+		// Each arm reports the steady median / p90 (after 60 warm-up frames) and the cold median (the first 10 frames) apart.
 		// Opt-in (VP_TEST_BENCH=1, VP_TEST_GPU=hardware): a measurement, report only; the clocks / pstate are logged by the run
 		// script around it (nvidia-smi). Output lines "SCALER-BENCH <arm> <out> median_ms=<..> p90_ms=<..>" and the per-pass
 		// medians; optional CSV at VP_TEST_SCALER_BENCH_OUT.
@@ -565,18 +588,22 @@ namespace VideoProcessorTest
 			pl_tex trustTex = pl_tex_create(gpu, &tpp);
 			Assert::IsTrue(levelTex && fieldTex && trustTex);
 
-			struct PassAcc { std::map<std::string, std::vector<double>> byPass; std::vector<double> frame; double current = 0.0; };
+			struct PassAcc { std::map<std::string, std::vector<double>> byPass; std::vector<double> frame, cold; double current = 0.0; };
 			auto collect = [](void* priv, const pl_render_info* info) {
 				PassAcc* a = static_cast<PassAcc*>(priv);
 				if (!info || !info->pass) return;
-				const double ms = static_cast<double>(info->pass->last) * 1e-6;
-				a->current += ms;
+				const double ms = static_cast<double>(info->pass->average) * 1e-6;   // information only (asynchronous timer queries)
 				const char* d = info->pass->shader && info->pass->shader->description ? info->pass->shader->description : "pass";
 				a->byPass[d].push_back(ms);
 			};
 			auto median = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
 			auto p90 = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[(v.size() * 9) / 10]; };
-			std::string csv = "arm,out,median_ms,p90_ms\n";
+			// The frame figure is WALL time per frame (pl_render_image + pl_gpu_finish, steady_clock): libplacebo's
+			// per-pass timers are asynchronous query results (a stale or repeated value per pass), so they are printed per pass
+			// as information only. The finish per frame adds one small sync bubble to every arm alike.
+			// The pattern of colour/sdr_tone_shape/tests/ColourShaderGpuTiming.cpp (steady_clock around render + finish).
+			auto nowMs = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+			std::string csv = "arm,out,median_ms,p90_ms,cold_median_ms\n";
 			const int warm = 60, frames = 240;
 			const struct { int w, h; const char* name; } outs[] = { { 3840, 2160, "2160p" }, { 2560, 1440, "1440p(16:10 fit)" } };
 			for (const auto& o : outs)
@@ -585,14 +612,15 @@ namespace VideoProcessorTest
 				tp.w = o.w; tp.h = o.h; tp.format = target16; tp.renderable = true;
 				pl_tex target = pl_tex_create(gpu, &tp);
 				Assert::IsNotNull(target);
-				for (int arm = 0; arm < 4; ++arm)
+				for (int arm = 0; arm < 5; ++arm)
 				{
-					const char* armName = arm == 0 ? "bill" : arm == 1 ? "sharp" : arm == 2 ? "hybrid" : "hybridM";
+					const char* armName = arm == 0 ? "bill" : arm == 1 ? "sharp" : arm == 2 ? "hybrid" : arm == 3 ? "hybridM" : "hybridCR";
 					AdaptiveDownscale::Module module;
 					AdaptiveDownscale::Settings st;
 					st.float32Picture = true;
 					st.cnnResidualStabilise = false;
 					if (arm == 3) st.motionStrength = 1.0f;
+					if (arm == 4) st.upscaleSafe = "catmull_rom";   // the M2a alias-safe candidate (owner decision 2 option a)
 					PassAcc acc;
 					pl_filter_config sharpCfg = ScalerPass::FilterConfig(Route4k::DefaultSharpFilter());
 					sharpCfg.antiring = 0.5f;
@@ -631,20 +659,24 @@ namespace VideoProcessorTest
 						params.num_hooks = static_cast<int>(hooks.size());
 						params.info_callback = collect;
 						params.info_priv = &acc;
-						acc.current = 0.0;
+						const double t0 = nowMs();
 						Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
-						pl_gpu_flush(gpu);
+						pl_gpu_finish(gpu);
+						acc.current = nowMs() - t0;
 						if (f >= warm)
 							acc.frame.push_back(acc.current);
+						else if (f < 10)
+							acc.cold.push_back(acc.current);   // cold: the first frames (clocks still ramping)
 					}
 					pl_gpu_finish(gpu);
 					if (arm >= 2)
 						Assert::IsTrue(module.Active() && module.Failures() == 0, L"the hybrid ran on every frame");
 					char line[256];
-					std::snprintf(line, sizeof line, "SCALER-BENCH %s %s median_ms=%.3f p90_ms=%.3f\n", armName, o.name,
-						median(acc.frame), p90(acc.frame));
+					std::snprintf(line, sizeof line, "SCALER-BENCH %s %s median_ms=%.3f p90_ms=%.3f cold_median_ms=%.3f\n", armName, o.name,
+						median(acc.frame), p90(acc.frame), median(acc.cold));
 					Logger::WriteMessage(line);
-					csv += std::string(armName) + "," + o.name + "," + std::to_string(median(acc.frame)) + "," + std::to_string(p90(acc.frame)) + "\n";
+					csv += std::string(armName) + "," + o.name + "," + std::to_string(median(acc.frame)) + "," + std::to_string(p90(acc.frame)) + "," +
+						std::to_string(median(acc.cold)) + "\n";
 					for (const auto& kv : acc.byPass)
 					{
 						std::snprintf(line, sizeof line, "SCALER-BENCH   %s %s pass '%s' median_ms=%.3f (n=%zu)\n", armName, o.name,
@@ -687,25 +719,26 @@ namespace VideoProcessorTest
 				struct DispAcc { double current = 0.0; std::map<std::string, std::vector<double>> byPass; } dacc;
 				pl_dispatch_callback(dp, &dacc, [](void* priv, const pl_dispatch_info* info) {
 					DispAcc* a = static_cast<DispAcc*>(priv);
-					const double ms = static_cast<double>(info->last) * 1e-6;
-					a->current += ms;
+					const double ms = static_cast<double>(info->average) * 1e-6;   // information only
 					a->byPass[info->shader && info->shader->description ? info->shader->description : "pass"].push_back(ms);
 				});
 				Route4k::Module mod;
-				std::vector<double> frameMs;
+				std::vector<double> frameMs, coldMs;
 				for (int i = 0; i < warm + frames; ++i)
 				{
 					pl_frame routed{};
-					dacc.current = 0.0;
+					const double t0 = nowMs();
 					Assert::IsTrue(mod.Apply(gpu, dp, f, plan, rc, routed, 0, terms), L"route ran");
-					pl_gpu_flush(gpu);
+					pl_gpu_finish(gpu);
+					dacc.current = nowMs() - t0;
 					if (i >= warm) frameMs.push_back(dacc.current);
+					else if (i < 10) coldMs.push_back(dacc.current);
 				}
 				pl_gpu_finish(gpu);
 				char line[256];
-				std::snprintf(line, sizeof line, "SCALER-BENCH route4k 1080p->2160p median_ms=%.3f p90_ms=%.3f\n", median(frameMs), p90(frameMs));
+				std::snprintf(line, sizeof line, "SCALER-BENCH route4k 1080p->2160p median_ms=%.3f p90_ms=%.3f cold_median_ms=%.3f\n", median(frameMs), p90(frameMs), median(coldMs));
 				Logger::WriteMessage(line);
-				csv += "route4k,2160p," + std::to_string(median(frameMs)) + "," + std::to_string(p90(frameMs)) + "\n";
+				csv += "route4k,2160p," + std::to_string(median(frameMs)) + "," + std::to_string(p90(frameMs)) + "," + std::to_string(median(coldMs)) + "\n";
 				for (const auto& kv : dacc.byPass)
 				{
 					std::snprintf(line, sizeof line, "SCALER-BENCH   route4k pass '%s' median_ms=%.3f (n=%zu)\n", kv.first.c_str(), median(kv.second), kv.second.size());
