@@ -243,7 +243,7 @@ ALLOW_UNTAGGED_REFS = [
     {"file": _LVR, "text": '\t\t\t\t\t\t\t\t\t\tm_impl->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);', "reason": _A1C_WAIVER},
     # W6 fix A3 (owner OD 11-29 ~10:45): named temporary exceptions that EXPIRE at the re-graft round (section D): the
     # checker fails while docs/audit/regraft-landed.json exists and any "regraft-D" entry remains (REGRAFT_EXPIRY). Rows:
-    # D:/codex/vp-handover/w6-review/fix/regraft-exceptions.md. "matches" = the exact number of added lines with this text.
+    # the W6 fix round's regraft-exceptions register (package A3). "matches" = the exact number of added lines with this text.
     {"file": 'src/VideoProcessor-Config/ConfigEditorWindow.cpp', "text": '    if (const char* vpvCat = Vpv::ApplyPolicy::EffectCategory(normalized)) return QString::fromLatin1(vpvCat);', "matches": 1, "id": 'A3-G1', "expires": "regraft-D",
      "reason": _A3_REGRAFT + "the pending-changes summary names VP-V's own sections; for Bill's sections Bill's lines answer",
      "revert_breaks": "VP-V sections would be listed under Bill's fallback label in the pending-changes summary (cosmetic)"},

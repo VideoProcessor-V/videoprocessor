@@ -187,7 +187,7 @@ namespace VideoProcessorTest
 	public:
 		// W6 fix A3 R2 (owner OD 11-29 ~10:45): the 15 VP-V releases, moved out of RetireOutput, keep their own order
 		// (line 6395, rebaseDispatch, included). Derived bar: the list at 57f9a545a, verbatim. No device: nothing runs.
-		TEST_METHOD(VpGpuReleasesKeepTheirOrder)
+		TEST_METHOD(VpDeviceReleasesKeepTheirOrder)
 		{
 			FakeImpl impl;
 			Vpv::Capture::MakeCaptureHost(impl)->ReleaseGpu();
