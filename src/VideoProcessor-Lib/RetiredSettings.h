@@ -32,7 +32,7 @@ namespace RetiredSettings
 	}
 
 	// A2 (owner 2026-11-29): VP-V's own retired profile keys, the same Key rows read by the same callers (the VP-V schema
-	// hook and VpvRendererSettings' retired-key log). Defined out of line in VP-V/modules/control/config/VpvRendererSettings.cpp,
+	// hook and VpvRendererSettings' retired-key log). Defined out of line in VP-V/modules/control/config/VpvRetiredKeys.cpp,
 	// so the VP-V table compiles only in VP-V code (Bill's translation units see this declaration alone).
 	const Key* FindVpvKey(const std::string& key);
 
