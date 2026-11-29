@@ -468,6 +468,7 @@ namespace TdV2
 		bool wiredToLiveRenderer = false; // Honest default: library ready, not wired to live renderer yet (Wave 4-6 hookup)
 		bool transformIdentified8x8 = false; // True only on identified 8x8 AVC/MPEG transform with real encoder prediction
 		bool hasCodecModelPb = false;        // True only when real Field B CodecModel prediction P_B is available
+		bool codingGridSourceP16 = false;    // TD-SET-3 (audit LOW-4): a P16 ICodingGridSource is supplied to the D1 step estimator
 		TdTier tier = TdTier::Full;
 		int usableLeadE = VpMotion::LaneAhead::kDepthTarget;
 		bool lateCarried = false;
