@@ -1037,6 +1037,16 @@ namespace TdV2
 		//    kIdrInnovationResetFactor) and that is the window's top score is seeded as a Peak, like the U7 post-cut
 		//    seed, without clearing or re-anchoring the lock history.
 		bool enableInnovationResetSeed = false;
+		// 6. Phase-correct temporal cues (lead >= 1): grain-freeze and clean innovation difference frame t against t-1,
+		//    so on x265 they fire on the frame AFTER a peak as strongly as on the peak (the "one frame late" marks). The
+		//    two-sided form is min(cue(t), cue(t + 1)), from the look-ahead frame already in the window: a peak is fresh
+		//    against t-1 AND its successor is fresh against it; the frame after a peak fails the second test. On AV1
+		//    hierarchies the cue is not late and the two-sided form only blurs the base layer, so the form is a model
+		//    choice: a second cadence lock runs on the two-sided samples (each pushed when its successor arrives), and
+		//    per decision the lock that separates the cadence better is used, with the matching cue form for the
+		//    window scores; with neither lock held the window uses the two-sided form. The cue computation itself (CPU
+		//    and the GPU summary hook) is unchanged.
+		bool enablePhaseCorrectTemporalCues = false;
 
 		static ForensicPeakV2Config FromConfig(const Config& cfg)
 		{
@@ -2478,6 +2488,8 @@ namespace TdV2
 		double acSparsityPi0 = -1.0;
 		// TD-ROLES: the raw bidirectional-asymmetry cue in [0, 1] (-1 = absent), for the lock's harmonic refinement only.
 		double bidirAsymmetryRatio = -1.0;
+		// TD-ROLES: the raw grain-freeze fraction in [0, 1] (-1 = absent), for the phase-correct two-sided cue.
+		double skipGrainFreezeFrac = -1.0;
 		GpuForensicSummaryHook gpuForensicSummary{}; // L1: optional zero-copy GPU forensic summary + P10g grid hook
 		int sourceBits = 10;
 
