@@ -91,6 +91,109 @@ namespace VideoProcessorTest
 				rgbPq[c] = DvMath::PqFromNits(lin[c] * 10000.0);
 		}
 
+		// W6 fix B2 (triage S6, 0b52acb73 loosened 1e-5 -> 1e-4 without a derivation): a DERIVED per-pixel bound for the RGB-mode chroma
+		// drift, by running (Wilkinson) error analysis of the shader's exact operation sequence (vp_dm_pre_deband.glsl
+		// dm_rgb_pq_to_ictcp, then dm_ictcp_to_rgb_pq on (I_out, Ct, Cp)), followed by the CPU's double-precision measurement
+		// (Bt2020PqRgbToIctcp of the output, treated as exact: it propagates the error, adds none). Each value carries |error| e:
+		//   fp32 add / sub / multiply / divide: e_out = first-order propagated e + u |v|, u = 2^-24 (round to nearest); a decimal
+		//   constant that is not dyadic adds u |v| for its own rounding;
+		//   log2(x) (the HLSL lowering of pow is exp2(y * log2 x)): e = e_x / (x ln 2) + t max(1, |log2 x|);
+		//   exp2(z): e = 2^z (e_z ln 2 + t); t = kTransUlp ULP = kTransUlp * 2^-23, kTransUlp = 2 (the 2-4 ULP per pow stage this test
+		//   quoted for D3D11/FXC, i.e. 2 ULP each for log2 and exp2);
+		//   the output store into the RGBA32F target rounds once more (u |v|).
+		// The drift a pixel may show is the propagated e of its Ct / Cp. Nothing in it comes from a measurement. The worst measured drift
+		// and the worst bound are logged.
+		struct ErrVal { double v = 0.0, e = 0.0; };
+		struct ErrModel { double u = 0.0, t = 0.0; };
+		constexpr double kTransUlp = 2.0;
+		constexpr ErrModel kGpuFp32{ 1.0 / 16777216.0, kTransUlp / 8388608.0 };
+		constexpr ErrModel kExact{ 0.0, 0.0 };
+
+		inline ErrVal EAdd(const ErrModel& m, ErrVal a, ErrVal b) { const double v = a.v + b.v; return { v, a.e + b.e + m.u * std::fabs(v) }; }
+		inline ErrVal ESub(const ErrModel& m, ErrVal a, ErrVal b) { const double v = a.v - b.v; return { v, a.e + b.e + m.u * std::fabs(v) }; }
+		// a * c with c a constant (dyadic: exact in fp32; otherwise rounded once).
+		inline ErrVal EMulC(const ErrModel& m, ErrVal a, double c, bool dyadic)
+		{
+			const double v = a.v * c;
+			return { v, std::fabs(c) * a.e + m.u * std::fabs(v) * (dyadic ? 1.0 : 2.0) };
+		}
+		inline ErrVal EConst(const ErrModel& m, double c, bool dyadic) { return { c, dyadic ? 0.0 : m.u * std::fabs(c) }; }
+		inline ErrVal EDiv(const ErrModel& m, ErrVal a, ErrVal b)
+		{
+			const double v = a.v / b.v;
+			return { v, (a.e + std::fabs(v) * b.e) / std::fabs(b.v) + m.u * std::fabs(v) };
+		}
+		inline ErrVal EPow(const ErrModel& m, ErrVal x, double y, bool yDyadic)
+		{
+			const double l = std::log2(x.v);
+			const ErrVal lg{ l, x.e / (std::fabs(x.v) * std::log(2.0)) + m.t * (std::max)(1.0, std::fabs(l)) };
+			const ErrVal z = EMulC(m, lg, y, yDyadic);
+			const double v = std::exp2(z.v);
+			return { v, v * (z.e * std::log(2.0) + m.t) };
+		}
+		// ST 2084 with the shader's constants and operation order (in-range branch; the test pixels are strictly inside (0, 1)).
+		constexpr double kPqM1 = 2610.0 / 16384.0, kPqM2 = 2523.0 / 4096.0 * 128.0;
+		constexpr double kPqC1 = 3424.0 / 4096.0, kPqC2 = 2413.0 / 4096.0 * 32.0, kPqC3 = 2392.0 / 4096.0 * 32.0;
+		inline ErrVal EPqToLin(const ErrModel& m, ErrVal a)
+		{
+			const ErrVal e = EPow(m, a, 1.0 / kPqM2, false);
+			const ErrVal num = ESub(m, e, EConst(m, kPqC1, true));
+			const ErrVal den = ESub(m, EConst(m, kPqC2, true), EMulC(m, e, kPqC3, true));
+			return EPow(m, EDiv(m, num, den), 1.0 / kPqM1, false);
+		}
+		inline ErrVal ELinToPq(const ErrModel& m, ErrVal l)
+		{
+			const ErrVal p = EPow(m, l, kPqM1, true);
+			const ErrVal num = EAdd(m, EConst(m, kPqC1, true), EMulC(m, p, kPqC2, true));
+			const ErrVal den = EAdd(m, EConst(m, 1.0, true), EMulC(m, p, kPqC3, true));
+			return EPow(m, EDiv(m, num, den), kPqM2, true);
+		}
+		// One matrix row: sum_k c_k x_k / scale (the shader's integer rows / 4096 or its decimal dot products).
+		inline ErrVal ERow(const ErrModel& m, const double c[3], const ErrVal x[3], double scale, bool dyadic)
+		{
+			ErrVal s = EMulC(m, x[0], c[0], dyadic);
+			s = EAdd(m, s, EMulC(m, x[1], c[1], dyadic));
+			s = EAdd(m, s, EMulC(m, x[2], c[2], dyadic));
+			return scale == 1.0 ? s : EMulC(m, s, 1.0 / scale, true);
+		}
+		inline void ERgbToIctcp(const ErrModel& m, const ErrVal rgb[3], ErrVal ictcp[3])
+		{
+			static const double kToLms[3][3] = { { 1688.0, 2146.0, 262.0 }, { 683.0, 2951.0, 462.0 }, { 99.0, 309.0, 3688.0 } };
+			static const double kToIctcp[3][3] = { { 2048.0, 2048.0, 0.0 }, { 6610.0, -13613.0, 7003.0 }, { 17933.0, -17390.0, -543.0 } };
+			const ErrVal lin[3] = { EPqToLin(m, rgb[0]), EPqToLin(m, rgb[1]), EPqToLin(m, rgb[2]) };
+			ErrVal lms[3], lmsPq[3];
+			for (int r = 0; r < 3; ++r) lms[r] = ERow(m, kToLms[r], lin, 4096.0, true);
+			for (int r = 0; r < 3; ++r) lmsPq[r] = ELinToPq(m, lms[r]);
+			for (int r = 0; r < 3; ++r) ictcp[r] = ERow(m, kToIctcp[r], lmsPq, 4096.0, true);
+		}
+		inline void EIctcpToRgb(const ErrModel& m, const ErrVal ictcp[3], ErrVal rgb[3])
+		{
+			static const double kToLms[3][3] = { { 1.0, 0.0086090370, 0.1110296250 }, { 1.0, -0.0086090370, -0.1110296250 },
+				{ 1.0, 0.5600313357, -0.3206271750 } };
+			static const double kToRgb[3][3] = { { 3.4366066943, -2.5064521187, 0.0698454243 },
+				{ -0.7913295556, 1.9836004518, -0.1922708962 }, { -0.0259498997, -0.0989137147, 1.1248636144 } };
+			ErrVal lmsPq[3], lms[3], lin[3];
+			for (int r = 0; r < 3; ++r) lmsPq[r] = ERow(m, kToLms[r], ictcp, 1.0, false);
+			for (int r = 0; r < 3; ++r) lms[r] = EPqToLin(m, lmsPq[r]);
+			for (int r = 0; r < 3; ++r) lin[r] = ERow(m, kToRgb[r], lms, 1.0, false);
+			for (int r = 0; r < 3; ++r) rgb[r] = ELinToPq(m, lin[r]);
+		}
+		// The bound on |Ct_out - Ct_in| and |Cp_out - Cp_in| of one RGB-mode pixel: rgbIn is the fp32 input (exact), iOut the debanded
+		// intensity the shader wrote (its own mix rounding: 3 u |I|).
+		inline std::array<double, 2> RgbModeChromaDriftBound(const double rgbIn[3], double iOut)
+		{
+			const ErrVal in[3] = { { rgbIn[0], 0.0 }, { rgbIn[1], 0.0 }, { rgbIn[2], 0.0 } };
+			ErrVal fwd[3];
+			ERgbToIctcp(kGpuFp32, in, fwd);
+			const ErrVal back[3] = { { iOut, 3.0 * kGpuFp32.u * std::fabs(iOut) }, fwd[1], fwd[2] };
+			ErrVal out[3];
+			EIctcpToRgb(kGpuFp32, back, out);
+			for (ErrVal& o : out) o.e += kGpuFp32.u * std::fabs(o.v);   // the RGBA32F store
+			ErrVal measured[3];
+			ERgbToIctcp(kExact, out, measured);
+			return { { measured[1].e, measured[2].e } };
+		}
+
 		// RAII guards for libplacebo textures, parsed hooks, and log capture so assertions never leak device state.
 		struct ScopedTex
 		{
@@ -785,7 +888,7 @@ namespace VideoProcessorTest
 		}
 
 		// CF-DV P5 GPU invariant: vp_dm_pre_deband.glsl smooths banded intensity I while leaving
-		// Ct and Cp BIT-FOR-BIT UNTOUCHED in ICtCp mode (and preserved within < 1e-4 in BT.2020 PQ
+		// Ct and Cp BIT-FOR-BIT UNTOUCHED in ICtCp mode (and preserved within a derived per-pixel fp32 bound in BT.2020 PQ
 		// RGB mode). Negative control: dm_deband_active = 0.0 is byte-identical pass-through.
 		BEGIN_TEST_METHOD_ATTRIBUTE(PreDebandModifiesIntensityOnlyAndLeavesCtCpUntouched)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
@@ -906,7 +1009,7 @@ namespace VideoProcessorTest
 			// Sub-test B: BT.2020 PQ RGB input mode (dm_deband_ictcp_input = 0.0).
 			// Synthesize an in-gamut BT.2020 PQ RGB banded frame with sharp chroma quadrant steps,
 			// run vp_dm_pre_deband.glsl, convert back to ICtCp via independent DvMath matrices, and
-			// verify I is smoothed while Ct/Cp stay preserved (< 1e-4).
+			// verify I is smoothed while Ct/Cp stay preserved (within the derived per-pixel fp32 bound).
 			{
 				std::vector<float> rgbIn(static_cast<size_t>(kW) * kH * 4u, 1.0f);
 				for (int y = 0; y < kH; ++y)
@@ -940,6 +1043,8 @@ namespace VideoProcessorTest
 				double maxDiffIRgb = 0.0;
 				double maxDiffCtRgb = 0.0;
 				double maxDiffCpRgb = 0.0;
+				double maxBoundCt = 0.0, maxBoundCp = 0.0, worstRatio = 0.0;
+				int overBound = 0, worstX = -1, worstY = -1;
 				int rgbInteriorCount = 0;
 				for (int y = 0; y < kH; ++y)
 				{
@@ -955,6 +1060,13 @@ namespace VideoProcessorTest
 
 						maxDiffCtRgb = (std::max)(maxDiffCtRgb, std::fabs(outIctcp[1] - inIctcp[1]));
 						maxDiffCpRgb = (std::max)(maxDiffCpRgb, std::fabs(outIctcp[2] - inIctcp[2]));
+						// W6 fix B2: the per-pixel derived bound (RgbModeChromaDriftBound above).
+						const std::array<double, 2> bound = RgbModeChromaDriftBound(inPx, outIctcp[0]);
+						maxBoundCt = (std::max)(maxBoundCt, bound[0]);
+						maxBoundCp = (std::max)(maxBoundCp, bound[1]);
+						const double ratio = (std::max)(std::fabs(outIctcp[1] - inIctcp[1]) / bound[0], std::fabs(outIctcp[2] - inIctcp[2]) / bound[1]);
+						if (ratio > 1.0) ++overBound;
+						if (ratio > worstRatio) { worstRatio = ratio; worstX = x; worstY = y; }
 
 						if (x >= kMargin && x < kW - kMargin && y >= kMargin && y < kH - kMargin)
 						{
@@ -975,18 +1087,20 @@ namespace VideoProcessorTest
 						std::to_wstring(debandedMaeRgb * kCode12Max) + L" codes)").c_str());
 				Assert::IsTrue(maxDiffIRgb > 2.0 / kCode12Max,
 					L"RGB mode deband must actively smooth I > 2 codes");
-				// Rule 1 derivation: D3D11/FXC lowers float32 pow(x, y) to exp2(y * log2(x)) (~2-4 ULP per EOTF/OETF stage).
-				// Through the BT.2100 RGB<->LMS<->ICtCp roundtrip, the combined matrix L1 norm (6.02 * 8.76 ~= 52.7)
-				// amplifies fp32 pow() rounding to ~1e-5..3e-5; 1e-4 bounds the full fp32 roundtrip error while staying
-				// 100x tighter than the 0.01 naive RGB blur negative control.
-				constexpr double kRgbModeChromaTol = 1e-4;
-				Assert::IsTrue(maxDiffCtRgb < kRgbModeChromaTol,
-					(L"RGB mode drifted Ct beyond 1e-4: " + std::to_wstring(maxDiffCtRgb)).c_str());
-				Assert::IsTrue(maxDiffCpRgb < kRgbModeChromaTol,
-					(L"RGB mode drifted Cp beyond 1e-4: " + std::to_wstring(maxDiffCpRgb)).c_str());
+				// W6 fix B2 (triage S6): every pixel's Ct / Cp drift stays inside its DERIVED fp32 bound (RgbModeChromaDriftBound:
+				// running error analysis of the shader's operation sequence, kTransUlp ULP per log2 / exp2), replacing the fitted
+				// global 1e-4 (0b52acb73; it was 1e-5 before). Measured worst drift and worst bound are logged.
+				const std::wstring chromaReport = L"RGB-mode chroma drift: measured max Ct " + std::to_wstring(maxDiffCtRgb) + L", Cp " +
+					std::to_wstring(maxDiffCpRgb) + L"; derived bound max Ct " + std::to_wstring(maxBoundCt) + L", Cp " +
+					std::to_wstring(maxBoundCp) + L"; worst drift/bound " + std::to_wstring(worstRatio) + L" at (" +
+					std::to_wstring(worstX) + L", " + std::to_wstring(worstY) + L"); pixels over their bound " + std::to_wstring(overBound);
+				Logger::WriteMessage((chromaReport + L"\n").c_str());
+				Assert::AreEqual(0, overBound, (L"RGB mode drifted Ct / Cp beyond the derived fp32 bound: " + chromaReport).c_str());
+				Assert::IsTrue(maxBoundCt < 0.01 && maxBoundCp < 0.01,
+					(L"the derived bound stays far below the 0.01 naive RGB blur negative control: " + chromaReport).c_str());
 
 				// Negative control on the exact same RGB frame: naive RGB-channel blur across the chroma step
-				// boundary at x = kW / 2 corrupts Ct by > 0.01 (> 100x the 1e-4 bound).
+				// boundary at x = kW / 2 corrupts Ct by > 0.01 (far above the derived per-pixel bound).
 				const size_t leftIdx = (static_cast<size_t>(kH / 4) * kW + static_cast<size_t>(kW / 2 - 4)) * 4u;
 				const size_t rightIdx = (static_cast<size_t>(kH / 4) * kW + static_cast<size_t>(kW / 2 + 4)) * 4u;
 				const double naiveAvgRgb[3] = {
