@@ -1691,7 +1691,9 @@ namespace CameraModel
 				// Camera fix round 5 (Config::layerChoiceBySize): a winner that BENDS between two layers about one band apart can hold
 				// both as inliers (a static 55-70 % beside a 1.5 px move gave a confident 0.7 px camera that is neither layer), leaving
 				// no non-inliers to seed a competitor. The exclusive test then also runs on rivals seeded from the winner's OUTER band
-				// (samples whose residual exceeds half of their own threshold), with the same minimal solvers.
+				// (samples whose residual exceeds half of their own threshold), with the same minimal solvers. Only for a winner that
+				// IS such a compromise: its typical (median) inlier sits in that outer band. A winner that fits its inliers (one motion,
+				// parallax included: median inlier well inside half the band) gets no band rivals, so one-motion records are unchanged.
 				const bool bandRivals = c.layerChoiceBySize && c.exclusiveDominance;
 				if (c.exclusiveDominance && (searchCompetitor || bandRivals))
 				{
@@ -1707,7 +1709,10 @@ namespace CameraModel
 						tA2[i] = Threshold2(f, pm2);
 					}
 					if (!searchCompetitor)
-						cands.clear();   // the shipped competitor test did not run: only the band rivals below are judged
+						cands.clear();   // the shipped competitor test did not run
+					// Round 5: the band rivals are kept apart from the shipped hypotheses. They never count through the resolvability
+					// rule (one-motion records, parallax included, keep round 4's verdict); they only feed the bend check below.
+					std::vector<Params> bandCands;
 					if (bandRivals)
 					{
 						std::vector<int> outer;
@@ -1731,7 +1736,7 @@ namespace CameraModel
 								{
 									p.type = ty;
 									if (!IsDegenerate(p, f.pic))
-										cands.push_back(p);
+										bandCands.push_back(p);
 								}
 							}
 						}
@@ -1785,10 +1790,23 @@ namespace CameraModel
 							xPr = cands[k];
 						}
 					}
+					for (size_t k = 0; k < bandCands.size(); ++k)
+					{
+						int a = 0, raw = 0;
+						exclusive(bandCands[k], &a, &raw);
+						if (raw > xBr)
+						{
+							xBr = raw;
+							xAr = a;
+							xPr = bandCands[k];
+						}
+					}
 					// Round 5 (layerChoiceBySize): a winner that bends between two layers is within one band of BOTH, so neither layer
 					// departs from it by more than its band and the resolvability rule above never counts a rival. Then the largest
-					// raw exclusive rival goes to the layer split, and only the split decides: two distinct separated layers are judged
-					// as below; layers that merge (one noisy motion) leave the record untouched.
+					// raw exclusive rival goes to the layer split, and only the split decides: the record is a bend only when the
+					// winner departs, on EACH separated layer, from that layer's own model by more than its band (the resolvability
+					// rule, applied to the separated layers instead of the raw rival: the winner is a model of neither layer). One
+					// motion split by noise or by parallax (the winner models both parts) leaves the record untouched.
 					bool bendOnly = false;
 					auto demotes = [](int b, int a) { return b > 0 && 1.0 - RampMath::Clamp01<double>((a > 0 ? static_cast<double>(b) / a : 1.0) / 0.5) < kAmbiguousGate; };
 					if (bandRivals && c.exclusiveLayerSplit && xBr > xB && demotes(xBr, xAr) && !demotes(xB, xA))
@@ -1880,8 +1898,26 @@ namespace CameraModel
 							}
 							const double z = (na + nb) > 0 ? (na - nb) / std::sqrt(static_cast<double>(na + nb)) : 0.0;
 							const bool distinct = MaxCornerDifference(la, lb, f.pic) * f.diag > f.absThr;
-							if (bendOnly && !(ok && distinct))
-								demote = false;   // round 5: the raw rival is the winner's own noise (the layers merge): no rival
+							if (bendOnly)
+							{
+								// the winner's mean departure from each separated layer over that layer's samples, against its band there
+								auto departs = [&](const Params& layer, const std::vector<Sample>& ss) {
+									double dep = 0, band = 0;
+									const bool affL = AffineRow(layer), affW = AffineRow(cdA.model);
+									for (const Sample& q : ss)
+									{
+										double lx, ly, wx, wy, r2, pm2;
+										Disp(layer, affL, q.x, q.y, &lx, &ly);
+										Disp(cdA.model, affW, q.x, q.y, &wx, &wy);
+										dep += std::hypot(lx - wx, ly - wy);
+										ResidualSq(cdA.model, affW, q, &r2, &pm2);
+										band += std::sqrt(Threshold2(f, pm2));
+									}
+									return !ss.empty() && dep > band;
+								};
+								if (!(ok && distinct && departs(la, sa) && departs(lb, sb)))
+									demote = false;   // round 5: not a bend (noise or parallax of one motion): no rival
+							}
 							Params pub = cdA.model;
 							if (ok && distinct && z >= c.layerSplitSigmas && Refine(f, sa, pub, std::max(1, irls), &F.m_scratchRefineBuf)
 								&& !IsDegenerate(pub, f.pic))
