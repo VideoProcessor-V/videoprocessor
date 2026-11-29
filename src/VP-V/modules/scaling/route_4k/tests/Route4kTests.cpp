@@ -1438,6 +1438,15 @@ namespace Route4kTestsNs
 			const std::string glsl = HybridBlend::WeightGlsl();
 			Assert::IsTrue(glsl.find("float hb_weight(float w_base, float e, float g, float m, float b)") != std::string::npos);
 			Assert::IsTrue(glsl.find("1.0 - (1.0 - hb_unit(e)) * (1.0 - hb_unit(g))") != std::string::npos);
+			// Waiver check 11-29 U25: ONE edge-ramp law for both placements (HybridBlend::EdgeTermGlsl / EdgeTerm), defined for
+			// lo >= hi (a step at hi) where the GLSL built-in smoothstep is undefined.
+			Assert::AreEqual(0.0f, HybridBlend::EdgeTerm(8.0f, 8.0f, 40.0f), 1e-7f);
+			Assert::AreEqual(0.5f, HybridBlend::EdgeTerm(24.0f, 8.0f, 40.0f), 1e-7f, L"smoothstep midpoint");
+			Assert::AreEqual(1.0f, HybridBlend::EdgeTerm(40.0f, 8.0f, 40.0f), 1e-7f);
+			Assert::AreEqual(0.0f, HybridBlend::EdgeTerm(9.0f, 10.0f, 10.0f), 0.0f, L"lo == hi: a step at hi (below)");
+			Assert::AreEqual(1.0f, HybridBlend::EdgeTerm(10.0f, 10.0f, 10.0f), 0.0f, L"lo == hi: a step at hi (at)");
+			const std::string edgeGlsl = HybridBlend::EdgeTermGlsl();
+			Assert::IsTrue(edgeGlsl.find("(lo < hi) ? smoothstep(lo, hi, grad) : step(hi, grad)") != std::string::npos);
 		}
 
 		// H1: the grain measure is converted from source codes to the thresholds' reference domain, never refused: slope 1 for

@@ -93,7 +93,7 @@ if (p.x < sz.x && p.y < sz.y) {
         ivec2 esz = textureSize(edge_map, 0);
         ivec2 ep = clamp(ivec2(floor(u * vec2(esz))), ivec2(0), esz - ivec2(1));
         float grad = 0.25 * texelFetch(edge_map, ep, 0).r * edge_code_scale * slope;
-        e = smoothstep(edge_lo, edge_hi, grad);
+        e = hb_edge_term(grad, edge_lo, edge_hi);   // HybridBlend::EdgeTermGlsl (U25: one law with the end placement)
     }
 #endif
     float g = grain_floor;
@@ -880,7 +880,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 			if (motionFloor)
 				vars.push_back({ pl_var_float("motion_floor_value"), &motionFloorValue, true });
-			const std::string header = std::string(HybridBlend::WeightGlsl()) + VpMeasure::TransferGlsl("gd") + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainTermGlsl() +
+			const std::string header = std::string(HybridBlend::WeightGlsl()) + HybridBlend::EdgeTermGlsl() + VpMeasure::TransferGlsl("gd") + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainTermGlsl() +
 				(edgeAvailable ? "#define RT_EDGE 1\n" : "") + (useGrain ? "#define RT_GRAIN 1\n" : "") +
 				(useMotion ? "#define RT_MOTION 1\n" : "") + (motionFloor ? "#define RT_MOTION_FLOOR 1\n" : "");
 			if (!RunCompute(dispatch, "VideoProcessor 4K route: hybrid luma blend", header.c_str(), HYBRID_BLEND_BODY,

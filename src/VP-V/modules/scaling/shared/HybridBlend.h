@@ -110,6 +110,26 @@ namespace HybridBlend
 			"}\n";
 	}
 
+	// ---- Edge term (waiver check 11-29 U25: ONE edge-ramp law for both placements) -------------------------------------------
+	// e = smoothstep(edge_lo, edge_hi, grad) over the shared kEdgeMap gradient (8-bit reference codes). GLSL smoothstep is
+	// undefined for lo >= hi: then the ramp is a step at hi (e = 1 at or above it). The CPU twin is EdgeTerm below.
+	inline const char* EdgeTermGlsl()
+	{
+		return R"GLSL(float hb_edge_term(float grad, float lo, float hi)
+{
+    return (lo < hi) ? smoothstep(lo, hi, grad) : step(hi, grad);
+}
+)GLSL";
+	}
+
+	inline float EdgeTerm(float grad, float lo, float hi)
+	{
+		if (!(lo < hi))
+			return grad >= hi ? 1.0f : 0.0f;
+		const float t = (std::min)(1.0f, (std::max)(0.0f, (grad - lo) / (hi - lo)));
+		return t * t * (3.0f - 2.0f * t);
+	}
+
 	// ---- Grain domain (audit H1) -------------------------------------------------------------------------------------------
 	// d(reference code) / d(source code) at a pixel: the CPU law is AdaptiveDownscale::GrainDomainSlope (it reuses GuardLinear /
 	// GuardCode, the one transfer law); the GLSL twin below calls gd_lin / gd_code from VpMeasure::TransferGlsl("gd"), which a

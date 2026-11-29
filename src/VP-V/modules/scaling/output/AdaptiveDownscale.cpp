@@ -41,7 +41,7 @@ if (q.x < int(region.x) && q.y < int(region.y)) {
     ivec2 p = ivec2(origin) + q;
     ivec2 lim = textureSize(em, 0) - ivec2(1);
     float grad = 0.25 * texelFetch(em, clamp(p, ivec2(0), lim), 0).x;
-    imageStore(edge_out, q, vec4(smoothstep(edge_lo, edge_hi, grad)));
+    imageStore(edge_out, q, vec4(hb_edge_term(grad, edge_lo, edge_hi)));   // HybridBlend::EdgeTermGlsl (U25: one law)
 }
 )GLSL";
 
@@ -1002,7 +1002,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 					{ pl_var_float("edge_lo"), &settings.edgeLo, true },
 					{ pl_var_float("edge_hi"), &settings.edgeHi, true } };
 				if (!Compute(p->dispatch, upscale.on ? "VideoProcessor adaptive upscale: edge" : "VideoProcessor adaptive downscale: edge",
-					nullptr, MEASURE_EDGE_ONLY_BODY, d, 2, v, 4, gx, gy))
+					HybridBlend::EdgeTermGlsl(), MEASURE_EDGE_ONLY_BODY, d, 2, v, 4, gx, gy))
 				{
 					++failures;
 					return unchanged;
