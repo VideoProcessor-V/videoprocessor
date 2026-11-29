@@ -203,17 +203,21 @@ namespace VideoProcessorTest
 				tp.w = fx.outW; tp.h = fx.outH; tp.format = rgba32f; tp.renderable = true; tp.host_readable = true;
 				pl_tex target = pl_tex_create(gpu, &tp);
 				Assert::IsTrue(src && level && target);
-				auto render = [&](bool hybrid) {
+				// sharpControl: the hybrid stage with w = 1 everywhere (grain_floor 1 -> g = 1 -> eg = 1; w_base 1; motion strength 0;
+				// bitrate off): by the law exactly the sharp branch, but through the SAME hooked intermediates as the hybrid.
+				auto render = [&](bool hybrid, bool sharpControl = false) {
 					AdaptiveDownscale::Module mod;
 					AdaptiveDownscaleStage::Stage stage{ mod };
 					AdaptiveDownscale::Settings st;   // the production defaults
 					// VP_TEST_SCALER_SAFE: an alias-safe candidate to measure (M2a); unset = the product default (upscale_safe).
 					if (!safeOverride.empty()) st.upscaleSafe = safeOverride;
 					if (!floorOverride.empty()) st.grainFloor = static_cast<float>(std::atof(floorOverride.c_str()));
+					if (sharpControl) st.grainFloor = 1.0f;
 					AdaptiveDownscaleStage::Frame f;
 					f.adaptive = &st;
 					f.adaptiveUpscale = hybrid;
 					if (!wBaseOverride.empty()) f.upscaleWBase = std::atof(wBaseOverride.c_str());
+					if (sharpControl) f.upscaleWBase = 1.0;
 					f.lowBitrateOff = true;
 					f.fboFloat32 = 1;
 					f.sourceSequence = 1;
@@ -278,7 +282,25 @@ namespace VideoProcessorTest
 					for (size_t i = 0; i < luma.size(); ++i) luma[i] = o[i * 4 + 1];
 					return luma;
 				};
-				const std::vector<double> hyb = render(true), ref = render(false);
+				// The grain / ringing / PSNR reference is the sharp branch through the hybrid's own intermediates (sharpControl). On
+				// stable libplacebo-360 (this test DLL, no PL_RENDER_PARAMS_FBO_FLOAT32) the hooked picture is an rgba16f FBO: the plain
+				// hook-free sharp pass differs from it by up to one binary16 ULP (measured 2^-11 on every fixture, 2026-11-28 floor1
+				// arm), and on clean flats that rounding noise alone read as "grain retention" 1.02-1.11 (the sintel / merdark x265 rows
+				// of the b4 and b7 runs were this artifact, identical for hermite, Catmull-Rom and w = 1). The control is checked
+				// against the plain sharp pass within that ULP, so it cannot drift from "the standard single pass".
+				const std::vector<double> hyb = render(true), plain = render(false), ref = render(true, true);
+				{
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+					const double controlTol = 2e-4;
+#else
+					const double controlTol = 1.0 / 1024.0;
+#endif
+					double worst = 0.0;
+					for (size_t i = 0; i < ref.size(); ++i) worst = (std::max)(worst, std::fabs(ref[i] - plain[i]));
+					if (!(worst <= controlTol))
+						failures.push_back(fx.name + " " + fx.kase + " " + fx.codec + ": sharp control drifts from the plain sharp pass (" +
+							std::to_string(worst) + ")");
+				}
 				const int W = fx.outW, H = fx.outH;
 				if (!dumpDir.empty())
 				{
@@ -523,8 +545,18 @@ namespace VideoProcessorTest
 			std::snprintf(line, sizeof line, "12-bit ramp: hybrid precision %.3f LSB (8-bit control %.3f LSB); shape vs analytic: hybrid %.3f LSB, sharp alone %.3f LSB\n",
 				hybridLin, eightLin, analytic(h0), analytic(s0));
 			Logger::WriteMessage(line);
-			Assert::IsTrue(hybridLin <= 1.0, L"the hybrid keeps 12-bit precision (offset linearity within 1 LSB)");
-			Assert::IsTrue(eightLin > 1.0, L"negative control: an 8-bit step in the chain breaks the bound");
+			// Beta libplacebo (rgba32f FBOs, the production renderer): within 1 LSB. Stable libplacebo-360 (this test DLL, no
+			// PL_RENDER_PARAMS_FBO_FLOAT32): the hybrid path has TWO rgba16f intermediates (the main scaler's hooked picture and
+			// the blend output); each rounds by <= 1/2 binary16 ULP, so the offset difference of two renders is <= 2 ULP =
+			// 2 x 2^-11 = 4 12-bit LSB in [0.5, 1) (the precedent of AdaptiveMotionUpgradeTests.cpp: 2 LSB for one stage). The
+			// 8-bit control (> 16 LSB) still fails it; the 12-bit-within-1-LSB claim itself needs the Beta build.
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			const double precisionLsb = 1.0;
+#else
+			const double precisionLsb = 4.0;
+#endif
+			Assert::IsTrue(hybridLin <= precisionLsb, L"the hybrid keeps the intermediates' precision (offset linearity)");
+			Assert::IsTrue(eightLin > precisionLsb, L"negative control: an 8-bit step in the chain breaks the bound");
 			for (pl_tex* t : { &src, &srcd, &target, &target8 }) pl_tex_destroy(gpu, t);
 		}
 
@@ -620,7 +652,7 @@ namespace VideoProcessorTest
 					st.float32Picture = true;
 					st.cnnResidualStabilise = false;
 					if (arm == 3) st.motionStrength = 1.0f;
-					if (arm == 4) st.upscaleSafe = "catmull_rom";   // the M2a alias-safe candidate (owner decision 2 option a)
+					if (arm == 4) st.upscaleSafe = "catmull_rom";   // the M2a alias-safe candidate (owner decision 2 option a); see safeFilter below
 					PassAcc acc;
 					pl_filter_config sharpCfg = ScalerPass::FilterConfig(Route4k::DefaultSharpFilter());
 					sharpCfg.antiring = 0.5f;
@@ -632,6 +664,9 @@ namespace VideoProcessorTest
 							module.SetFrame(st, static_cast<uint64_t>(f + 1), 1.0f / 24.0f);
 							AdaptiveDownscale::Upscale up;
 							up.on = true; up.wBase = 1.0f; up.nativeWidth = static_cast<float>(sw); up.nativeHeight = static_cast<float>(sh);
+							// The module is driven directly here (no Stage), so the alias-safe kernel goes into Upscale::safeFilter (the stage
+							// sets it from upscale_safe); st.upscaleSafe alone does not reach the module (b7 bench: hybridCR ran hermite).
+							if (arm == 4) Assert::IsTrue(ScalerKernels::ParseToken("catmull_rom", up.safeFilter), L"catmull_rom parses");
 							module.SetUpscale(up);
 							AdaptiveDownscale::GrainLevelSource gl;
 							gl.level = levelTex; gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
