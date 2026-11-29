@@ -34,7 +34,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace TdV2
@@ -67,10 +69,11 @@ namespace TdV2
 	//   - Sharp edge (sigmaPsf = 0.0):       F ~= 0.3078
 	//   - Defocused (sigmaPsf = kSigmaBase): F ~= 0.1170
 	//   - Focus-shift drop (sharp -> defocus): F(0) - F(kSigmaBase) ~= 0.1908
-	inline double AnalyticalEdgeFocusRatio(double sigmaPsf)
+	// TD package BO: sigmaBase = the measuring split's L/M crossover (TdBandSigmaBase; default the U2 value).
+	inline double AnalyticalEdgeFocusRatio(double sigmaPsf, double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 	{
 		const double a2 = std::hypot(VpUnit::BandFromBase::kSigmaFine, sigmaPsf);
-		const double b2 = std::hypot(VpUnit::BandFromBase::kSigmaBase, sigmaPsf);
+		const double b2 = std::hypot(sigmaBase, sigmaPsf);
 		const double b3 = std::hypot(VpUnit::BandFromBase::kSigmaLow,  sigmaPsf);
 		const double e2 = StepEdgeBandEnergy(a2, b2);
 		const double e3 = StepEdgeBandEnergy(b2, b3);
@@ -370,7 +373,9 @@ namespace TdV2
 	// td_sample_half_ld3): 2x2 area reduction clamped to the active rect, U2 HalfSigma(kSigmaBase) / HalfSigma(kSigmaLow)
 	// separable taps with replicate edges inside the half-res active rect, D3_half = L_half - G_half(kSigmaLow), then bilinear
 	// reconstruction at (p + 0.5) / 2 - 0.5 clamped to the half-res active rect. Writes L and D3 inside `ar` only.
-	inline void HalfResLowBandSplit(const TdV2Plane& clean, const ActiveRect& ar, TdV2Plane& outL, TdV2Plane& outD3)
+	// TD package BO: sigmaBase = the L/M crossover (TdBandSigmaBase; default the U2 kSigmaBase).
+	inline void HalfResLowBandSplit(const TdV2Plane& clean, const ActiveRect& ar, TdV2Plane& outL, TdV2Plane& outD3,
+	                                double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 	{
 		const int w = clean.w;
 		const int h = clean.h;
@@ -403,7 +408,7 @@ namespace TdV2
 		}
 
 		const auto tapsHBase = VpUnit::BandFromBase::Taps<double>(
-			VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase), 3.0, true, 0.0);
+			VpUnit::BandFromBase::HalfSigma(sigmaBase), 3.0, true, 0.0);
 		const auto tapsHLow = VpUnit::BandFromBase::Taps<double>(
 			VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaLow), 3.0, true, 0.0);
 		std::vector<double> gBase, gLow;
@@ -442,8 +447,11 @@ namespace TdV2
 	}
 
 	// `halfResLowBandSplit` (SC-05, HalfResLowBandSplitActive): L and D3 from the half-res twin above, M = G(kSigmaFine) - L.
+	// TD package BO: sigmaBase = the TD-local L/M crossover (TdBandSigmaBase / TdChromaBandSigmaBase), built with the U2
+	// unit's own Taps / BlurTaps; the default is the U2 kSigmaBase (bit-identical). M/H (kSigmaFine) and kSigmaLow stay U2.
 	inline ThreeBandPlanes DecomposeActiveBands(const TdV2Plane& clean, const ActiveRect& active, StandInRegistry* standIns = nullptr,
-	                                            bool halfResLowBandSplit = false)
+	                                            bool halfResLowBandSplit = false,
+	                                            double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 	{
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::BandMemoW2);
@@ -466,14 +474,14 @@ namespace TdV2
 				sub[static_cast<size_t>(y) * aw + x] = clean.at(ar.x0 + x, ar.y0 + y);
 
 		const auto tapsFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
-		const auto tapsBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+		const auto tapsBase = VpUnit::BandFromBase::Taps<double>(sigmaBase, 3.0, true, 0.0);
 		const auto tapsLow  = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaLow,  3.0, true, 0.0);
 
 		std::vector<double> gFine, gBase, gLow;
 		VpUnit::BandFromBase::BlurTaps(sub, gFine, aw, ah, tapsFine, VpUnit::BandFromBase::EdgeMode::Replicate);
 		if (halfResLowBandSplit)
 		{
-			HalfResLowBandSplit(clean, ar, out.L, out.D3);
+			HalfResLowBandSplit(clean, ar, out.L, out.D3, sigmaBase);
 			for (int y = 0; y < ah; ++y)
 			{
 				for (int x = 0; x < aw; ++x)
@@ -507,6 +515,94 @@ namespace TdV2
 			}
 		}
 		return out;
+	}
+
+	// ---- TD package BO: per-cell H permission of the band options (hAboveGrainK, darkLmOnlyPct) ----
+	// One mask per frame, shared by every reference: bit 1 = dark L + M cell (received mean luma below the nominal-range
+	// threshold), bit 2 = H below k x grain (mean over the cell of (current grain-free H)^2 <= k x the cell's retained grain
+	// variance, the P10g grain LEVEL input). Pixels = the cell inside the active rect (the curHVar pixel set). A cell with a
+	// non-zero mask gets its H motion gate set to 0 for every reference (the Step-0 harness's +hg / +lmDark rule); Layer 4 is
+	// unchanged. GPU twin: TdV2Shaders.h kPassBandOptCells (cw x ch R32F, the same bits).
+	struct BandOptionCells
+	{
+		std::vector<uint8_t> hOff;   // per cell: 0 = H allowed, bit 1 dark, bit 2 below grain
+		size_t darkCells = 0;
+		size_t belowGrainCells = 0;
+		size_t hOffCells = 0;
+	};
+
+	inline BandOptionCells EvaluateBandOptionCells(const Config& cfg, const TdV2Plane& receivedY, const TdV2Plane& curH,
+	                                               const ActiveRect& active, int cellsW, int cellsH, int cellPx,
+	                                               const std::vector<double>& retainedGrainVar, int grainCellPx, int grainW)
+	{
+		BandOptionCells out;
+		const size_t numCells = static_cast<size_t>((std::max)(0, cellsW)) * static_cast<size_t>((std::max)(0, cellsH));
+		out.hOff.assign(numCells, 0u);
+		if (!BandCellRulesActive(cfg) || numCells == 0 || receivedY.Empty() || curH.Empty())
+			return out;
+		const ActiveRect ar = active.ClampedTo(receivedY.w, receivedY.h);
+		const bool dark = DarkLmOnlyActive(cfg);
+		const bool hg = HAboveGrainActive(cfg);
+		const double darkThr = DarkLmOnlyThresholdCode(cfg);
+		for (int cy = 0; cy < cellsH; ++cy)
+		{
+			for (int cx = 0; cx < cellsW; ++cx)
+			{
+				const size_t cIdx = static_cast<size_t>(cy) * cellsW + cx;
+				const int x0 = (std::max)(ar.x0, cx * cellPx);
+				const int y0 = (std::max)(ar.y0, cy * cellPx);
+				const int x1 = (std::min)(ar.x1, (cx + 1) * cellPx);
+				const int y1 = (std::min)(ar.y1, (cy + 1) * cellPx);
+				double sumY = 0.0, sumH2 = 0.0;
+				size_t n = 0;
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+					{
+						sumY += receivedY.at(x, y);
+						const double hv = curH.at(x, y);
+						sumH2 += hv * hv;
+						++n;
+					}
+				uint8_t m = 0u;
+				if (dark && n > 0 && sumY / static_cast<double>(n) < darkThr)
+				{
+					m |= 1u;
+					++out.darkCells;
+				}
+				if (hg)
+				{
+					double g = 0.0;
+					if (!retainedGrainVar.empty() && grainCellPx > 0)
+					{
+						const int gcx = MapCellToGrainGrid(cx, cellPx, grainCellPx);
+						const int gcy = MapCellToGrainGrid(cy, cellPx, grainCellPx);
+						const size_t gIdx = static_cast<size_t>(gcy) * static_cast<size_t>(grainW) + static_cast<size_t>(gcx);
+						if (gIdx < retainedGrainVar.size() && std::isfinite(retainedGrainVar[gIdx]) && retainedGrainVar[gIdx] >= 0.0)
+							g = retainedGrainVar[gIdx];
+					}
+					const bool above = n > 0 && sumH2 / static_cast<double>(n) > cfg.hAboveGrainK * g;
+					if (!above)
+					{
+						m |= 2u;
+						++out.belowGrainCells;
+					}
+				}
+				out.hOff[cIdx] = m;
+				if (m != 0u)
+					++out.hOffCells;
+			}
+		}
+		return out;
+	}
+
+	// Status line of the band options (StandInKind::BandOptionsActive detail): the effective values.
+	inline std::string BandOptionsStatusDetail(const Config& cfg)
+	{
+		char buf[192];
+		std::snprintf(buf, sizeof(buf), "bands: L/M %.2f px (chroma %.2f px), H above %.3g x grain, dark L+M below %.3g %%",
+		              TdBandSigmaBase(cfg), TdChromaBandSigmaBase(cfg),
+		              HAboveGrainActive(cfg) ? cfg.hAboveGrainK : 0.0, DarkLmOnlyActive(cfg) ? cfg.darkLmOnlyPct : 0.0);
+		return std::string(buf);
 	}
 
 	struct CellMotionField
@@ -804,7 +900,8 @@ namespace TdV2
 		const std::vector<uint8_t>* explicitFocusChangeCells,
 		StandInRegistry* standIns,
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr,
-		const std::vector<double>* cellStepScales = nullptr)
+		const std::vector<double>* cellStepScales = nullptr,
+		double sigmaBase = VpUnit::BandFromBase::kSigmaBase)   // TD package BO: the measuring split's L/M crossover
 	{
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::FocusMapK32);
@@ -814,20 +911,22 @@ namespace TdV2
 		// Map full-spectrum noise variance into the exact (M + D3) band-energy domain via BandFromBase's
 		// 2D white-noise transfer gain gainMD3 = ||M||_2^2 + ||D3||_2^2 (~= 0.05589), floored by the exact
 		// bit-depth-scaled 1-LSB uniform quantization noise variance (DepthScale(sourceBits)^2 / 12), at 0-dB SNR (2 * N).
-		const BandWhiteNoiseGains focusGains = ComputeBandWhiteNoiseGains();
+		const BandWhiteNoiseGains focusGains = ComputeBandWhiteNoiseGains(sigmaBase);
 		const double gainMD3 = focusGains.mid + focusGains.d3;
 		const double depthScale = DepthScale(sourceBits);
 		const double baseQuantVar = (kDefaultStepPriorLsb * depthScale * kDefaultStepPriorLsb * depthScale) / 12.0;
 		const double stepNoiseVar = (std::max)(0.0, stepTotalVar);
 		const double effNoiseVar = (std::max)(baseQuantVar, stepNoiseVar);
 		const double structureFloor = 2.0 * gainMD3 * effNoiseVar;
-		const double fSharp = AnalyticalEdgeFocusRatio(0.0);
-		const double fDefocus = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
+		// TD package BO: the measuring bands follow the crossover; the defocus PSF reference (sigmaPsf = kSigmaBase) stays the
+		// U2 value (a physical definition of "defocused", not a band of the split).
+		const double fSharp = AnalyticalEdgeFocusRatio(0.0, sigmaBase);
+		const double fDefocus = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase, sigmaBase);
 		const double fShiftDelta = fSharp - fDefocus;
 		// Exact M-band passband supremum ||H_M||_inf (matches a2BandPeakSq[1] and ApplyTransformUnknownBound 1:1).
 		const double s1SqF = VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine;
-		const double s2SqF = VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase;
-		const double wStarSqF = (2.0 * std::log(VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2SqF - s1SqF);
+		const double s2SqF = sigmaBase * sigmaBase;
+		const double wStarSqF = (2.0 * std::log(sigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2SqF - s1SqF);
 		const double hmPeakF = std::exp(-(s1SqF * wStarSqF) / 2.0) - std::exp(-(s2SqF * wStarSqF) / 2.0);
 
 		const ActiveRect ar = active.ClampedTo(curBands.M.w, curBands.M.h);
@@ -1097,6 +1196,12 @@ namespace TdV2
 		// Pass 4 telemetry (Rule 4 visible off-state / mask observability):
 		bool realTimeLmOnlyActive = false;
 		size_t fastObjectMaskedCells = 0;
+		// TD package BO telemetry: per-cell H-off mask of the band options (empty when hAboveGrainK and darkLmOnlyPct are
+		// off; bit 1 dark, bit 2 below grain) -> ChromaProcessInput::bandOptionHOffCells; and the counts.
+		std::vector<uint8_t> bandOptionHOffCells;
+		size_t bandOptionDarkCells = 0;
+		size_t bandOptionBelowGrainCells = 0;
+		bool bandOptionsActive = false;
 		// TD-OPT-1 telemetry: true when this frame's blind c came from the Fable band-energy estimator.
 		bool fableEnergyEstimatorActive = false;
 		// TD pkg B telemetry (always filled when the engine runs): per-cell bokeh H confidence in [0, 1] (1 = H allowed,
@@ -2014,7 +2119,25 @@ namespace TdV2
 			}
 
 			// Decompose current frame's grain-free clean into L, M, H, D3 via U2 BandFromBase.
-			const ThreeBandPlanes curBands = DecomposeActiveBands(curClean, active, standIns, HalfResLowBandSplitActive(cfg_));
+			// TD package BO: the TD-local L/M crossover (the U2 kSigmaBase unless tdBandSigmaBase is set) for the split and
+			// every crossover derivation below (band gains, focus law, L-band effective sample count).
+			const double bandSigmaBase = TdBandSigmaBase(cfg_);
+			const ThreeBandPlanes curBands = DecomposeActiveBands(curClean, active, standIns, HalfResLowBandSplitActive(cfg_), bandSigmaBase);
+			BandOptionCells bandOpt;
+			if (BandOptionsRequested(cfg_))
+			{
+				res.bandOptionsActive = true;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::BandOptionsActive, BandOptionsStatusDetail(cfg_).c_str());
+			}
+			if (BandCellRulesActive(cfg_))
+			{
+				bandOpt = EvaluateBandOptionCells(cfg_, in.receivedY, curBands.H, active, res.cellsW, res.cellsH, cellPx,
+				                                  in.retainedGrainVar, grainCellPx, (w + grainCellPx - 1) / grainCellPx);
+				res.bandOptionHOffCells = bandOpt.hOff;
+				res.bandOptionDarkCells = bandOpt.darkCells;
+				res.bandOptionBelowGrainCells = bandOpt.belowGrainCells;
+			}
 
 			struct WarpedRef
 			{
@@ -2060,10 +2183,14 @@ namespace TdV2
 						}
 					}
 				}
-				wr.bands = DecomposeActiveBands(wr.clean, active, standIns, HalfResLowBandSplitActive(cfg_));
+				wr.bands = DecomposeActiveBands(wr.clean, active, standIns, HalfResLowBandSplitActive(cfg_), bandSigmaBase);
 				wr.motionGate = EvaluateCameraRelativeMotionGate(
 					*spec.motion, standIns, cfg_.enableHardFbOcclusionGate, spec.frameSpan,
 					in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
+				// TD package BO: the band options' per-cell H permission (one mask for every reference).
+				for (size_t ci = 0; ci < bandOpt.hOff.size() && ci < wr.motionGate.gateH.size(); ++ci)
+					if (bandOpt.hOff[ci] != 0u)
+						wr.motionGate.gateH[ci] = 0.0;
 				if (wr.motionGate.fastObjectMaskedCells > res.fastObjectMaskedCells)
 					res.fastObjectMaskedCells = wr.motionGate.fastObjectMaskedCells;
 				if (wr.motionGate.nonFiniteCells > 0)
@@ -2093,7 +2220,7 @@ namespace TdV2
 
 			// Exact derived 2D separable white-noise transfer gains from U2 BandFromBase kernel taps (HIGH-1 + TD-U3/H-1:
 			// exact band shares ||H_b||_2^2; the old filter-peak 1.0 full-variance amplification is removed).
-			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
+			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains(bandSigmaBase);
 			const double bandTransfer[3] = { gains.low, gains.mid, gains.fine };
 
 			// Resolve per-cell AQ/PQ step scale upfront so FocusGuard, A2, pixel bounds, and 8x8 POCS share identical scales.
@@ -2377,7 +2504,7 @@ namespace TdV2
 			const auto focusCells = EvaluateFocusGuardStandIn(
 				curBands, refBandList, active, res.cellsW, res.cellsH, cellPx, cfg_.sourceBits,
 				a2Stats.valid ? a2Stats.totalVar : 0.0,
-				in.explicitFocusChangeCells, standIns, in.explicitDefocusedCells, &cellStepScales);
+				in.explicitFocusChangeCells, standIns, in.explicitDefocusedCells, &cellStepScales, bandSigmaBase);
 
 			const int K = static_cast<int>(refs.size());
 			std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> cellW;
@@ -2493,8 +2620,8 @@ namespace TdV2
 			const double baseQuantVar = (depthScale * depthScale) / 12.0;
 			const double activityTexFloor = 2.0 * (gains.mid + gains.fine) * baseQuantVar;
 			const double regionEffNoiseVar = (std::max)(baseQuantVar, a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0);
-			const double regionFSharp = AnalyticalEdgeFocusRatio(0.0);
-			const double regionFDefocus = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
+			const double regionFSharp = AnalyticalEdgeFocusRatio(0.0, bandSigmaBase);
+			const double regionFDefocus = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase, bandSigmaBase);
 
 			// H1/H3 + Pass 4: Pre-evaluate focus descriptors, continuous bokeh H-gate focusConf, and per-band active/EB masks ONCE!
 			const double regionGainMD3 = gains.mid + gains.d3;
@@ -3225,7 +3352,7 @@ namespace TdV2
 								}
 								const double grainTerm = (std::max)(0.0, effRetainedGrainVar2a) * bandTransfer[b] * (std::max)(0.0, psdScale);
 								const double rawIv = cm.C[k][partner] - grainTerm - (std::max)(0.0, subpixelBias);
-								const double nEff = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount));
+								const double nEff = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount), bandSigmaBase);
 								// Pass 4 Fix 1: Orthogonal Bi-Prediction Residual U_perp^clean + Asymmetric Parseval Clean-Energy Deficit.
 								// Gated by M-band structural phase alignment ComputeBiPredRefAlignGate so opposite-sign warp /
 								// disocclusion misalignment (which also gives C_{k,p} < 0) NEVER triggers false bi-prediction!
@@ -3458,7 +3585,7 @@ namespace TdV2
 							for (int k = 0; k < K; ++k)
 								cellDiagC[b][k][ci] = (std::min)(cellDiagC[b][k][ci], cm.C[k][k]);
 							cm.sampleCount = cm.sampleCount + pm.sampleCount;
-							const double nEffMerged = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount));
+							const double nEffMerged = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount), bandSigmaBase);
 							const int ciMask = (b == 0) ? cellEffMaskL[ci] : ((b == 1) ? cellEffMaskMH[ci] : cellEffMaskH[ci]);
 							bool cellContributed = false;
 							for (int k = 0; k < K; ++k)
@@ -3824,7 +3951,7 @@ namespace TdV2
 							{
 								// TD-OPT-1 FableEnergy: c from the own-cell band energies of this cell, band and reference
 								// (exact copy c = 0; margin from N_eff of the own-cell pixels; 0 <= c <= C_kk own-cell).
-								const double nEffFable = EffectiveSamplesForBand(b, static_cast<double>(cm.ownSampleCount));
+								const double nEffFable = EffectiveSamplesForBand(b, static_cast<double>(cm.ownSampleCount), bandSigmaBase);
 								cVec[k] = (refs[k].isExactCopy || !cm.fableValid || cm.ownSampleCount == 0)
 									? 0.0
 									: EstimateFableEnergyC(cfg_.fableForm, cm.fableEx, cm.fableEy[k], cm.fableM[k],

@@ -170,10 +170,12 @@ vec2 td_sample_half_ld3(sampler2D halfTex, ivec2 p, ivec4 halfActive)
 )GLSL";
 
 	// Build exact CPU-supplied U2 VpUnit::BandFromBase tap arrays for full-res Reference L/M/H/D3 decomposition.
-	inline std::string BuildBandTapsHeader()
+	// TD package BO: sigmaBase = the TD-local L/M crossover (TdBandSigmaBase; default the U2 kSigmaBase). The band passes size
+	// their LDS by TD_RAD_LOW, and BandCrossoverOptionValid keeps sigmaBase <= kSigmaLow, so TD_RAD_BASE <= TD_RAD_LOW holds.
+	inline std::string BuildBandTapsHeader(double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 	{
 		const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
-		const auto tBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+		const auto tBase = VpUnit::BandFromBase::Taps<double>(sigmaBase, 3.0, true, 0.0);
 		const auto tLow  = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaLow,  3.0, true, 0.0);
 		const int rFine = static_cast<int>(tFine.size() / 2);
 		const int rBase = static_cast<int>(tBase.size() / 2);
@@ -193,9 +195,9 @@ vec2 td_sample_half_ld3(sampler2D halfTex, ivec2 p, ivec4 halfActive)
 	}
 
 	// Build exact CPU-supplied U2 VpUnit::BandFromBase half-resolution tap arrays for compact RealTime (L, D3).
-	inline std::string BuildHalfBandTapsHeader()
+	inline std::string BuildHalfBandTapsHeader(double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 	{
-		const double hsBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
+		const double hsBase = VpUnit::BandFromBase::HalfSigma(sigmaBase);
 		const double hsLow  = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaLow);
 		const auto tHBase = VpUnit::BandFromBase::Taps<double>(hsBase, 3.0, true, 0.0);
 		const auto tHLow  = VpUnit::BandFromBase::Taps<double>(hsLow,  3.0, true, 0.0);
@@ -517,6 +519,11 @@ float reliability = selfConf * selfFbGate;
 float gateL = ((selfCls == TD_CLS_OBJECT) ? speedGateLM : 1.0) * reliability;
 float gateMH = ((selfCls == TD_CLS_DYN_TEX) ? 0.0 : speedGateLM) * reliability;
 float gateH = ((selfCls == TD_CLS_DYN_TEX) ? 0.0 : speedGateH) * reliability;
+#if defined(TD_BAND_OPT_CELLS) && TD_BAND_OPT_CELLS
+// TD package BO: the band options' per-cell H permission (1:1 TdV2ReferenceEngine EvaluateBandOptionCells -> gateH = 0).
+if (texelFetch(band_opt_cell, ivec2(cx, cy), 0).x > 0.5)
+    gateH = 0.0;
+#endif
 imageStore(motion_gate, gid, vec4(gateL, gateMH, 0.0, gateH));
 )GLSL";
 
@@ -525,6 +532,93 @@ imageStore(motion_gate, gid, vec4(gateL, gateMH, 0.0, gateH));
 	// Inputs: ref_clean (w x h R32F), cur_clean (w x h R32F), motion_vec (3*cw x ch RGBA32F), ref_flags_in (w x h R16).
 	// Outputs: warped_val (w x h R32F), ref_flags_out (w x h R16, bits [3*k .. 3*k+2]: 1=valid, 2=borderBilin, 4=nonFinite).
 	// Note: cur_clean is fetched ONLY on slow paths (bar pixel, non-finite MV, or non-finite ref tap).
+	// ---- TD package BO: band-option cell pass (GPU twin of TdV2ReferenceEngine EvaluateBandOptionCells) ----
+	// Dispatch: TD_CW x TD_CH workgroups of 16 x 16, one cell each (sub-tiles of 16 x 16 when TD_CELL_PX > 16).
+	// Per pixel of the cell inside the active rect: H = clean - G(kSigmaFine) clean (U2 fine taps, rows across then columns
+	// down, edges replicated inside the active rect = DecomposeActiveBands' H), and the RECEIVED luma. Writes band_opt_cell
+	// (cw x ch R32F): 0 = H allowed, + 1 dark (received mean < u_dark_thr), + 2 below grain (mean H^2 <= u_hg_k x cell_prior.x).
+	// Inputs: src_clean, rec_y, cell_prior. Requires BuildFineTapHeader + kCoreHelpers.
+	constexpr const char* kPassBandOptCellsHeader = R"GLSL(
+#define TD_BO_T (16 + 2 * TD_RAD_FINE)
+shared float td_bo_tile[TD_BO_T * TD_BO_T];
+shared float td_bo_hz[TD_BO_T * 16];
+shared vec3 td_bo_red[256];
+)GLSL";
+
+	constexpr const char* kPassBandOptCells = R"GLSL(
+ivec2 cell = ivec2(gl_WorkGroupID.xy);
+if (cell.x >= TD_CW || cell.y >= TD_CH)
+    return;
+int lx = int(gl_LocalInvocationID.x);
+int ly = int(gl_LocalInvocationID.y);
+int tid = ly * 16 + lx;
+int ax0 = int(round(u_ax0)), ay0 = int(round(u_ay0));
+int ax1 = int(round(u_ax1)), ay1 = int(round(u_ay1));
+ivec2 lo = ivec2(ax0, ay0);
+ivec2 hi = max(lo, ivec2(ax1 - 1, ay1 - 1));
+const int subN = (TD_CELL_PX + 15) / 16;
+vec3 acc = vec3(0.0);
+for (int sy = 0; sy < subN; ++sy)
+{
+    for (int sx = 0; sx < subN; ++sx)
+    {
+        ivec2 org = cell * TD_CELL_PX + ivec2(sx * 16, sy * 16);
+        barrier();
+        for (int i = tid; i < TD_BO_T * TD_BO_T; i += 256)
+        {
+            ivec2 q = clamp(org + ivec2(i % TD_BO_T, i / TD_BO_T) - ivec2(TD_RAD_FINE), lo, hi);
+            td_bo_tile[i] = texelFetch(src_clean, q, 0).x;
+        }
+        barrier();
+        for (int i = tid; i < TD_BO_T * 16; i += 256)
+        {
+            int ty = i / 16;
+            int tx = i % 16;
+            float a = 0.0;
+            for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
+                a += TD_TAP_FINE[k + TD_RAD_FINE] * td_bo_tile[ty * TD_BO_T + tx + TD_RAD_FINE + k];
+            td_bo_hz[i] = a;
+        }
+        barrier();
+        float g = 0.0;
+        for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
+            g += TD_TAP_FINE[k + TD_RAD_FINE] * td_bo_hz[(ly + TD_RAD_FINE + k) * 16 + lx];
+        float hv = td_bo_tile[(ly + TD_RAD_FINE) * TD_BO_T + lx + TD_RAD_FINE] - g;
+        int dx = sx * 16 + lx;
+        int dy = sy * 16 + ly;
+        ivec2 p = org + ivec2(lx, ly);
+        if (dx < TD_CELL_PX && dy < TD_CELL_PX && p.x >= ax0 && p.x < ax1 && p.y >= ay0 && p.y < ay1)
+            acc += vec3(texelFetch(rec_y, p, 0).x, hv * hv, 1.0);
+    }
+}
+barrier();
+td_bo_red[tid] = acc;
+barrier();
+for (int s = 128; s > 0; s >>= 1)
+{
+    if (tid < s)
+        td_bo_red[tid] += td_bo_red[tid + s];
+    barrier();
+}
+if (tid == 0)
+{
+    vec3 t = td_bo_red[0];
+    float m = 0.0;
+#if TD_BO_DARK
+    if (t.z > 0.5 && t.x / t.z < u_dark_thr)
+        m += 1.0;
+#endif
+#if TD_BO_HG
+    float gv = texelFetch(cell_prior, cell, 0).x;
+    if (td_is_bad(gv) || gv < 0.0)
+        gv = 0.0;
+    if (!(t.z > 0.5 && t.y / t.z > u_hg_k * gv))
+        m += 2.0;
+#endif
+    imageStore(band_opt_cell, cell, vec4(m, 0.0, 0.0, 0.0));
+}
+)GLSL";
+
 	constexpr const char* kPass1WarpHeader = R"GLSL(
 shared float td_sh_w[24][24];
 shared uint td_sh_bad[24][24];
@@ -3135,11 +3229,14 @@ float td_est_c_a1(float crossPN, float cPP, float cNN, float retGVar, float band
 }
 
 // TD-U4 (H-3): Derived effective independent samples & Empirical-Bayes shrinkage helpers (1:1 CPU parity).
+#ifndef TD_NEFF_SIGMA_L
+#define TD_NEFF_SIGMA_L 2.5
+#endif
 float td_effective_samples_for_band(int b, float sampleCountPx)
 {
     if (td_is_bad(sampleCountPx) || sampleCountPx <= 0.0)
         return 1.0;
-    float sigma = (b == 0) ? 2.5 : ((b == 1) ? 1.0 : 0.5);
+    float sigma = (b == 0) ? TD_NEFF_SIGMA_L : ((b == 1) ? 1.0 : 0.5); // TD package BO: sigma_L = the TD L/M crossover
     float corrArea = 6.283185307179586 * sigma * sigma;
     return max(1.0, sampleCountPx / corrArea);
 }

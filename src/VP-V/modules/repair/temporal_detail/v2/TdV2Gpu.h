@@ -108,6 +108,13 @@ namespace Gpu
 		bool fadeFrozenBank = false;             // s3.5: U7 fade froze bank updates
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped age/bank advance
 		bool realTimeLmOnlyActive = false;       // Pass 4: RealTime L+M-only tier active (H-band untouched)
+		// TD package BO (1:1 FrameProcessResult): band-option per-cell H-off mask (empty when the cell rules are off; bit 1
+		// dark, bit 2 below grain; -> ChromaProcessInput::bandOptionHOffCells), its counts, and the visible states.
+		std::vector<uint8_t> bandOptionHOffCells;
+		size_t bandOptionDarkCells = 0;
+		size_t bandOptionBelowGrainCells = 0;
+		bool bandOptionsActive = false;
+		bool bandMemoCrossoverMismatch = false;  // kBandMemo supplied but not used (TD L/M crossover is not U2)
 		size_t fastObjectMaskedCells = 0;        // Pass 4: fast-object mask hard-zeroed cells
 		bool fableEnergyEstimatorActive = false; // TD-OPT-1: blind c came from the Fable band-energy estimator this frame
 		// TD-OPT-2 Step-0 harness diagnostics (filled only when FrameProcessInput::exportCellDiagnostics, else empty), with the
@@ -316,6 +323,13 @@ namespace Gpu
 		bool fadeFrozenBank = false;             // s3.5: U7 fade froze bank updates
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped age/bank advance
 		bool realTimeLmOnlyActive = false;       // Pass 4: RealTime L+M-only tier active (H-band untouched)
+		// TD package BO (1:1 FrameProcessResult): band-option per-cell H-off mask (empty when the cell rules are off; bit 1
+		// dark, bit 2 below grain; -> ChromaProcessInput::bandOptionHOffCells), its counts, and the visible states.
+		std::vector<uint8_t> bandOptionHOffCells;
+		size_t bandOptionDarkCells = 0;
+		size_t bandOptionBelowGrainCells = 0;
+		bool bandOptionsActive = false;
+		bool bandMemoCrossoverMismatch = false;  // kBandMemo supplied but not used (TD L/M crossover is not U2)
 		size_t fastObjectMaskedCells = 0;        // Pass 4: fast-object mask hard-zeroed cells
 		bool fableEnergyEstimatorActive = false; // TD-OPT-1: blind c came from the Fable band-energy estimator this frame
 		bool succeeded = false;
@@ -759,7 +773,7 @@ namespace Gpu
 				DestroyPrivateScratch(gpu);
 				for (pl_tex* t : {
 					&inRecYTex_, &inCleanYTex_, &inRefCleanTex_, &inCodecModelPbTex_,
-					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
+					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_, &bandOptCellTex_,
 					&inAnchorCompMvTex_, &inDirectP2pMvTex_,
 					&inRegionFocusTex_, &inRegionPriorsTex_, &inEdgeMapTex_, &cellRegionAuxTex_, &cellRefBandEnergyTex_, &bandRingFiniteTex_,
 					&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
@@ -788,7 +802,7 @@ namespace Gpu
 					&dummySampledTex_[0], &dummySampledTex_[1], &dummySampledTex_[2], &dummySampledTex_[3],
 					&carryCleanTex_, &anchorCleanTex_, &anchorBarredTex_[0], &anchorBarredTex_[1], &anchorPrecTex_[0], &anchorPrecTex_[1], &cellDriftTex_,
 					&inRecYTex_, &inCleanYTex_, &inRefCleanTex_, &inCodecModelPbTex_,
-					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
+					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_, &bandOptCellTex_,
 					&inAnchorCompMvTex_, &inDirectP2pMvTex_,
 					&inRegionFocusTex_, &inRegionPriorsTex_, &inEdgeMapTex_, &cellRegionAuxTex_, &cellRefBandEnergyTex_, &bandRingFiniteTex_,
 					&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
@@ -929,7 +943,8 @@ namespace Gpu
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
 			bool useNorm16Bands = false,
-			bool includeFastObjectMask = false)
+			bool includeFastObjectMask = false,
+			bool includeBandOptionCells = false)
 		{
 			if (w <= 0 || h <= 0)
 				return 0;
@@ -957,6 +972,8 @@ namespace Gpu
 			total += 1u * cells * bR32;             // inFaceMaskTex_
 			if (includeFastObjectMask)
 				total += 1u * cells * bR32;         // inFastObjectMaskTex_ (B3: lazily allocated only when fastObjectMask non-zero!)
+			if (includeBandOptionCells)
+				total += 1u * cells * bR32;         // bandOptCellTex_ (TD package BO: lazily allocated only when hAboveGrainK / darkLmOnlyPct are on)
 			total += 2u * cells * bRGBA32;          // cellRefBandEnergyTex_ (2*cw x ch RGBA32F for Pass 4 Parseval deficit + bokehFocusConf)
 			total += 3u * bR32;                     // bandRingFiniteTex_ (3x1 R32F = 12 B, allocated alongside cellRefBandEnergyTex_)
 			total += 6u * bRGBA32;                  // ebPriorTex_ (3x2 RGBA32F = 96 B)
@@ -1138,7 +1155,7 @@ namespace Gpu
 			for (pl_tex t : {
 				carryCleanTex_, anchorCleanTex_, anchorBarredTex_[0], anchorBarredTex_[1], anchorPrecTex_[0], anchorPrecTex_[1], cellDriftTex_,
 				inRecYTex_, inCleanYTex_, inRefCleanTex_, inCodecModelPbTex_,
-				inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
+				inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_, bandOptCellTex_,
 				inAnchorCompMvTex_, inDirectP2pMvTex_,
 				inRegionFocusTex_, inRegionPriorsTex_, inEdgeMapTex_, cellRegionAuxTex_, cellRefBandEnergyTex_, bandRingFiniteTex_,
 				outYTex_, outCleanTex_, outDeltaTex_, outTdMapsTex_,
@@ -2114,6 +2131,11 @@ namespace Gpu
 			out.dpbKalmanUpdatedCells = oc.dpbKalmanUpdatedCells;
 			out.fadeFrozenBank = out.fadeFrozenBank || oc.fadeFrozenBank;
 			out.realTimeLmOnlyActive = oc.realTimeLmOnlyActive;
+			out.bandOptionHOffCells = std::move(oc.bandOptionHOffCells);
+			out.bandOptionDarkCells = oc.bandOptionDarkCells;
+			out.bandOptionBelowGrainCells = oc.bandOptionBelowGrainCells;
+			out.bandOptionsActive = oc.bandOptionsActive;
+			out.bandMemoCrossoverMismatch = oc.bandMemoCrossoverMismatch;
 			out.fastObjectMaskedCells = oc.fastObjectMaskedCells;
 			out.lumaActiveRefCount = lastLumaActiveRefCount_;
 			for (int i = 0; i < 3; ++i)
@@ -2826,6 +2848,11 @@ namespace Gpu
 			res.dpbKalmanUpdatedCells = oc.dpbKalmanUpdatedCells;
 			res.fadeFrozenBank = res.fadeFrozenBank || oc.fadeFrozenBank;
 			res.realTimeLmOnlyActive = oc.realTimeLmOnlyActive;
+			res.bandOptionHOffCells = std::move(oc.bandOptionHOffCells);
+			res.bandOptionDarkCells = oc.bandOptionDarkCells;
+			res.bandOptionBelowGrainCells = oc.bandOptionBelowGrainCells;
+			res.bandOptionsActive = oc.bandOptionsActive;
+			res.bandMemoCrossoverMismatch = oc.bandMemoCrossoverMismatch;
 			res.fastObjectMaskedCells = oc.fastObjectMaskedCells;
 			res.tdMaps = std::move(oc.tdMaps);
 
@@ -3320,6 +3347,11 @@ namespace Gpu
 			bool realTimeLmOnlyActive = false;
 			bool fableEnergyEstimatorActive = false;
 			size_t fastObjectMaskedCells = 0;
+			std::vector<uint8_t> bandOptionHOffCells;   // TD package BO
+			size_t bandOptionDarkCells = 0;
+			size_t bandOptionBelowGrainCells = 0;
+			bool bandOptionsActive = false;
+			bool bandMemoCrossoverMismatch = false;
 			std::vector<TdMapsView::Block> tdMaps;
 			// TD-OPT-2: host-side copies of the exported per-cell c / own-cell C_kk (exportCellDiagnostics only).
 			std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> diagCellC;
@@ -3966,19 +3998,21 @@ namespace Gpu
 			const double effPhi = p.a2.effPhi;
 			const bool validPhi = std::isfinite(effPhi) && effPhi > 0.0 && effPhi < 1.0;
 			const RoundingCellStats& a2Stats = p.a2.stats;
-			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
+			// TD package BO: the TD-local L/M crossover (U2 kSigmaBase unless tdBandSigmaBase is set; 1:1 TdV2ReferenceEngine).
+			const double bandSigmaBase = TdBandSigmaBase(cfg_);
+			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains(bandSigmaBase);
 			const double gainMD3 = gains.mid + gains.d3;
 			const double depthScale = DepthScale(cfg_.sourceBits);
 			const double baseQuantVar = (depthScale * depthScale) / 12.0;
 			const double stepNoiseVar = a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0;
 			const double effNoiseVar = (std::max)(baseQuantVar, stepNoiseVar);
 			const double structureFloor = 2.0 * gainMD3 * effNoiseVar;
-			const double fSharp = AnalyticalEdgeFocusRatio(0.0);
-			const double fDefocus = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
+			const double fSharp = AnalyticalEdgeFocusRatio(0.0, bandSigmaBase);
+			const double fDefocus = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase, bandSigmaBase);
 			const double fShiftDelta = fSharp - fDefocus;
 			const double s1SqF = VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine;
-			const double s2SqF = VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase;
-			const double wStarSqF = (2.0 * std::log(VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2SqF - s1SqF);
+			const double s2SqF = bandSigmaBase * bandSigmaBase;
+			const double wStarSqF = (2.0 * std::log(bandSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2SqF - s1SqF);
 			const double hmPeakF = std::exp(-(s1SqF * wStarSqF) / 2.0) - std::exp(-(s2SqF * wStarSqF) / 2.0);
 
 			// Active rect & half-res active rect UBOs (zero recompiles on aspect-ratio/bar changes!).
@@ -4086,6 +4120,65 @@ namespace Gpu
 			const int cellGx8 = Detail::GroupsFor(cw, 8);
 			const int cellGy8 = Detail::GroupsFor(ch, 8);
 
+			// ---- PASS 1-BO (TD package BO): band-option H-off cells (hAboveGrainK / darkLmOnlyPct), read by the motion gate ----
+			if (BandOptionsRequested(cfg_))
+			{
+				oc.bandOptionsActive = true;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::BandOptionsActive, ("TdV2GpuEngine " + BandOptionsStatusDetail(cfg_)).c_str());
+			}
+			const bool bandCellRules = BandCellRulesActive(cfg_);
+			if (bandCellRules)
+			{
+				if (!Detail::EnsureTex(gpu, bandOptCellTex_, cw, ch, fmtR32, true, true, false, true))
+				{
+					resetCarryIfActive();
+					return failCore("TdV2GpuEngine bandOptCellTex alloc failed", StandInKind::GpuDispatchFailed);
+				}
+				const float uDarkThr = DarkLmOnlyActive(cfg_) ? static_cast<float>(DarkLmOnlyThresholdCode(cfg_)) : 0.0f;
+				const float uHgK = HAboveGrainActive(cfg_) ? static_cast<float>(cfg_.hAboveGrainK) : 0.0f;
+				std::string boHdr = staticGeom;
+				boHdr += VpvGpu::DefineInt("TD_BO_DARK", DarkLmOnlyActive(cfg_) ? 1 : 0);
+				boHdr += VpvGpu::DefineInt("TD_BO_HG", HAboveGrainActive(cfg_) ? 1 : 0);
+				boHdr += Shaders::BuildFineTapHeader();
+				boHdr += Shaders::kCoreHelpers;
+				boHdr += Shaders::kPassBandOptCellsHeader;
+				pl_shader_desc dbo[4] = {
+					VpvGpu::Sampled("src_clean", p.curCleanTex),
+					VpvGpu::Sampled("rec_y", p.recYTex),
+					VpvGpu::Sampled("cell_prior", cellPriorTex),
+					VpvGpu::Storage("band_opt_cell", bandOptCellTex_)
+				};
+				pl_shader_var vbo[6] = {
+					VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
+					VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
+					VpvGpu::Var("u_dark_thr", &uDarkThr), VpvGpu::Var("u_hg_k", &uHgK)
+				};
+				const int rFineBo = VpUnit::BandFromBase::BandRadius(VpUnit::BandFromBase::kSigmaFine);
+				const size_t boT = static_cast<size_t>(16 + 2 * rFineBo);
+				const size_t shmemBo = (boT * boT + boT * 16u + 256u * 3u) * sizeof(float);
+				if (!runPass("td_v2_p1_band_opt_cells", boHdr, Shaders::kPassBandOptCells, dbo, 4, vbo, 6, cw, ch, 16, 16, shmemBo))
+				{
+					resetCarryIfActive();
+					return failCore("td_v2_p1_band_opt_cells dispatch failed", StandInKind::GpuDispatchFailed);
+				}
+				std::vector<float> boBuf(static_cast<size_t>(cw) * static_cast<size_t>(ch), 0.0f);
+				if (!Detail::DownloadFloats(gpu, bandOptCellTex_, boBuf.data()))
+				{
+					resetCarryIfActive();
+					return failCore("TdV2GpuEngine bandOptCellTex download failed", StandInKind::GpuDispatchFailed);
+				}
+				oc.bandOptionHOffCells.assign(boBuf.size(), 0u);
+				for (size_t ci = 0; ci < boBuf.size(); ++ci)
+				{
+					const float mv = boBuf[ci];
+					const unsigned m = (std::isfinite(mv) && mv > 0.5f) ? static_cast<unsigned>(mv + 0.5f) : 0u;
+					oc.bandOptionHOffCells[ci] = static_cast<uint8_t>(m & 3u);
+					if ((m & 1u) != 0u) ++oc.bandOptionDarkCells;
+					if ((m & 2u) != 0u) ++oc.bandOptionBelowGrainCells;
+				}
+			}
+
 			// ---- PASS 1A: Camera-Relative Motion Gate + C^1 Trajectory Silhouette Dilation + C^1 FB Occlusion Gate (Pass 4) ----
 			{
 				const float uFrameSpan0 = static_cast<float>((K > 0) ? NormalizeFrameSpan(refSpecs[0].frameSpan) : 1);
@@ -4101,13 +4194,16 @@ namespace Gpu
 				hdr += VpvGpu::Define("TD_FAST_CUTOFF", kFastObjectCutoffPx);
 				hdr += VpvGpu::Define("TD_FAST_FINE_CUTOFF", kFastFineCutoffPx);
 				hdr += VpvGpu::Define("TD_HARD_FB_OCCLUSION_PX", kHardFbOcclusionPx);
+				if (bandCellRules)
+					hdr += VpvGpu::DefineInt("TD_BAND_OPT_CELLS", 1);
 				hdr += Shaders::kCoreHelpers;
 				hdr += Shaders::kPass1MotionGateHeader;
-				pl_shader_desc d[4] = {
+				pl_shader_desc d[5] = {
 					VpvGpu::Sampled("motion_vec", motionVecTex),
 					VpvGpu::Sampled("motion_meta", motionMetaTex),
 					VpvGpu::Sampled("fast_object_mask", fastObjBind),
-					VpvGpu::Storage("motion_gate", sc.motionGate)
+					VpvGpu::Storage("motion_gate", sc.motionGate),
+					VpvGpu::Sampled("band_opt_cell", bandOptCellTex_)
 				};
 				pl_shader_var v[12] = {
 					VpvGpu::Var("u_k", &uK),
@@ -4123,7 +4219,7 @@ namespace Gpu
 					VpvGpu::Var("u_enable_traj_dilation", &uEnableTrajDilation),
 					VpvGpu::Var("u_has_fast_obj_mask", &uHasFastObjMask)
 				};
-				if (!runPass("td_v2_p1_motion_gate", hdr, Shaders::kPass1MotionGate, d, 4, v, 12,
+				if (!runPass("td_v2_p1_motion_gate", hdr, Shaders::kPass1MotionGate, d, bandCellRules ? 5 : 4, v, 12,
 				             Detail::GroupsFor(K * cw, 16), Detail::GroupsFor(ch, 16), 16, 16))
 				{
 					resetCarryIfActive();
@@ -4165,12 +4261,12 @@ namespace Gpu
 			}
 			const std::string phaseADefine = phaseAEarlyOut ? VpvGpu::DefineInt("TD_PHASE_A_EARLY_OUT", 1) : std::string();
 
-			const std::string refBandHdrH = compactBands ? std::string() : (staticGeom + Shaders::BuildBandTapsHeader() + Shaders::kCoreHelpers + Shaders::kPass1BandHHeader);
+			const std::string refBandHdrH = compactBands ? std::string() : (staticGeom + Shaders::BuildBandTapsHeader(bandSigmaBase) + Shaders::kCoreHelpers + Shaders::kPass1BandHHeader);
 			const std::string refBandHdrHTrack = compactBands ? std::string() : (VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) + refBandHdrH);
-			const std::string refBandHdrV = compactBands ? std::string() : (staticGeom + Shaders::BuildBandTapsHeader() + Shaders::kPass1BandVHeader);
+			const std::string refBandHdrV = compactBands ? std::string() : (staticGeom + Shaders::BuildBandTapsHeader(bandSigmaBase) + Shaders::kPass1BandVHeader);
 			const std::string rtCurFineHdr = compactBands ? (staticGeom + norm16Defines + phaseADefine + Shaders::BuildFineTapHeader() + Shaders::kCoreHelpers + Shaders::kPass1FullMHHeader) : std::string();
 			const std::string rtCurFineHdrTrack = compactBands ? (VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) + rtCurFineHdr) : std::string();
-			const std::string rtHalf2DHdr = compactBands ? (staticGeom + norm16Defines + phaseADefine + Shaders::BuildHalfBandTapsHeader() + Shaders::kCoreHelpers + Shaders::kPass1Half2DHeader) : std::string();
+			const std::string rtHalf2DHdr = compactBands ? (staticGeom + norm16Defines + phaseADefine + Shaders::BuildHalfBandTapsHeader(bandSigmaBase) + Shaders::kCoreHelpers + Shaders::kPass1Half2DHeader) : std::string();
 
 			const size_t shmemBandH = static_cast<size_t>(16 * (16 + 2 * rLow)) * sizeof(float);
 			const size_t shmemBandV = static_cast<size_t>((16 + 2 * rLow) * 16) * 4u * sizeof(float);
@@ -4280,7 +4376,7 @@ namespace Gpu
 				Detail::EnsureTex(gpu, bandRingFiniteTex_, 3, 1, fmtR32, true, true, true, false);
 				for (BandRingSlot& s : bandRing_)
 				{
-					if (s.valid && (s.w != w || s.h != h || s.compact != compactBands || s.norm16 != useNorm16Bands ||
+					if (s.valid && (s.w != w || s.h != h || s.compact != compactBands || s.norm16 != useNorm16Bands || s.sigmaBase != bandSigmaBase ||
 					                s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1))
 					{
 						s.valid = false;
@@ -4353,6 +4449,7 @@ namespace Gpu
 				slot.active = ar;
 				slot.compact = compactBands;
 				slot.norm16 = useNorm16Bands;
+				slot.sigmaBase = bandSigmaBase;
 				slot.lruTick = ++bandRingTick_;
 				return pick;
 			};
@@ -4364,7 +4461,16 @@ namespace Gpu
 			// Decompose current frame grain-free clean into curBands.
 			// SOTA #10 (kBandMemo): when caller supplies a valid precomputed low band L = G(kSigmaBase),
 			// skip the current-frame coarse low-band H+V blur passes in ONE single fused shader pass!
-			if (p.curLowBandTex != nullptr)
+			// TD package BO: the memo is a U2 product (L = G(kSigmaBase)); with a TD-local crossover it is not used (visible
+			// BandMemoCrossoverMismatch) and the engine computes its own current-frame low band.
+			const bool memoCrossoverMismatch = (p.curLowBandTex != nullptr) && BandCrossoverOptionActive(cfg_);
+			if (memoCrossoverMismatch)
+			{
+				oc.bandMemoCrossoverMismatch = true;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::BandMemoCrossoverMismatch, "TdV2GpuEngine kBandMemo bypassed: TD L/M crossover is not U2");
+			}
+			if (p.curLowBandTex != nullptr && !memoCrossoverMismatch)
 			{
 				const bool memoIsHalf = (p.curLowBandTex->params.w == wHalf && p.curLowBandTex->params.h == hHalf &&
 				                         (wHalf != w || hHalf != h));
@@ -4872,7 +4978,7 @@ namespace Gpu
 				{
 					p2aHdr += VpvGpu::DefineInt("TD_FABLE_FORM", static_cast<int>(cfg_.fableForm));
 					p2aHdr += VpvGpu::Define("TD_FABLE_Z", ForensicGopCadenceLock::kMinLockSeparationZ);
-					p2aHdr += VpvGpu::Define("TD_FABLE_CORR_AREA_L", EffectiveSampleCorrAreaForBand(0));
+					p2aHdr += VpvGpu::Define("TD_FABLE_CORR_AREA_L", EffectiveSampleCorrAreaForBand(0, bandSigmaBase));
 					p2aHdr += VpvGpu::Define("TD_FABLE_CORR_AREA_M", EffectiveSampleCorrAreaForBand(1));
 					p2aHdr += VpvGpu::Define("TD_FABLE_CORR_AREA_H", EffectiveSampleCorrAreaForBand(2));
 					p2aHdr += VpvGpu::Define("TD_GAIN_LOW", gains.low);
@@ -4996,8 +5102,8 @@ namespace Gpu
 
 			// Exact Parseval passband supremum ||H_M||_inf^2 for A2 rounding-cell upper bound & transform-unknown bound (mirrors TdV2ReferenceEngine.h 1:1).
 			const double s1Sq = VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine;
-			const double s2Sq = VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase;
-			const double wStarSq = (2.0 * std::log(VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2Sq - s1Sq);
+			const double s2Sq = bandSigmaBase * bandSigmaBase;
+			const double wStarSq = (2.0 * std::log(bandSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2Sq - s1Sq);
 			const double midPassbandPeak = std::exp(-0.5 * s1Sq * wStarSq) - std::exp(-0.5 * s2Sq * wStarSq);
 			const double a2PeakMidSq = midPassbandPeak * midPassbandPeak;
 
@@ -5101,6 +5207,8 @@ namespace Gpu
 				p2bSharedHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVar);
 				p2bSharedHdr += Shaders::BuildFineTapHeader();
 				p2bSharedHdr += Shaders::kCoreHelpers;
+				if (BandCrossoverOptionActive(cfg_))
+					p2bSharedHdr += VpvGpu::Define("TD_NEFF_SIGMA_L", bandSigmaBase); // TD package BO (EffectiveSampleCorrAreaForBand)
 				p2bSharedHdr += Shaders::kPass2MergeSolveHeader;
 
 				// TD-OPT-1: the A2e prior / EB passes are bypassed by the FableEnergy estimator (eb_prior stays invalid).
@@ -6520,6 +6628,7 @@ float td_fine_hp_warp_gain(vec2 mv)
 			ActiveRect active;
 			bool compact = false;
 			bool norm16 = false;
+			double sigmaBase = VpUnit::BandFromBase::kSigmaBase;   // TD package BO: the L/M crossover the slot was split at
 			uint64_t lruTick = 0;
 			pl_tex fullTex = nullptr;
 			pl_tex mhTex = nullptr;
@@ -6565,6 +6674,7 @@ float td_fine_hp_warp_gain(vec2 mv)
 		pl_tex inCellPriorTex_ = nullptr;
 		pl_tex inFaceMaskTex_ = nullptr;
 		pl_tex inFastObjectMaskTex_ = nullptr;
+		pl_tex bandOptCellTex_ = nullptr;      // TD package BO: cw x ch R32F band-option H-off cells (lazily, only when the rules are on)
 		pl_tex inAnchorCompMvTex_ = nullptr;
 		pl_tex inDirectP2pMvTex_ = nullptr;
 		pl_tex inRegionFocusTex_ = nullptr;

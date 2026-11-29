@@ -35,6 +35,41 @@ namespace TdV2
 	//   y_1 = prev peak, y_2 = next peak, y_3 = recurrent carry-forward, y_4 = optional long-reach I-anchor.
 	constexpr int kMaxBlendRefs = 4;
 
+	// TD package BO: the L/M crossover of a TD split (the U2 kSigmaBase unless a finite value above the M/H crossover
+	// kSigmaFine and at most the low sigma kSigmaLow is configured; anything else falls back to U2, visibly via BandOptionsActive).
+	inline bool BandCrossoverOptionValid(double s)
+	{
+		return std::isfinite(s) && s > VpUnit::BandFromBase::kSigmaFine && s <= VpUnit::BandFromBase::kSigmaLow;
+	}
+	inline double TdBandSigmaBase(const Config& cfg)
+	{
+		return BandCrossoverOptionValid(cfg.tdBandSigmaBase) ? cfg.tdBandSigmaBase : VpUnit::BandFromBase::kSigmaBase;
+	}
+	inline double TdChromaBandSigmaBase(const Config& cfg)
+	{
+		return BandCrossoverOptionValid(cfg.tdChromaBandSigmaBase) ? cfg.tdChromaBandSigmaBase : VpUnit::BandFromBase::kSigmaBase;
+	}
+	inline bool BandCrossoverOptionActive(const Config& cfg) { return TdBandSigmaBase(cfg) != VpUnit::BandFromBase::kSigmaBase; }
+	inline bool ChromaBandCrossoverOptionActive(const Config& cfg) { return TdChromaBandSigmaBase(cfg) != VpUnit::BandFromBase::kSigmaBase; }
+	inline bool HAboveGrainActive(const Config& cfg) { return std::isfinite(cfg.hAboveGrainK) && cfg.hAboveGrainK > 0.0; }
+	inline bool DarkLmOnlyActive(const Config& cfg) { return std::isfinite(cfg.darkLmOnlyPct) && cfg.darkLmOnlyPct > 0.0; }
+	inline bool BandCellRulesActive(const Config& cfg) { return HAboveGrainActive(cfg) || DarkLmOnlyActive(cfg); }
+	// Any band option field set (also an invalid one, which falls back to U2): the status token names the effective values.
+	inline bool BandOptionsRequested(const Config& cfg)
+	{
+		return cfg.tdBandSigmaBase != 0.0 || cfg.tdChromaBandSigmaBase != 0.0 || cfg.hAboveGrainK != 0.0 || cfg.darkLmOnlyPct != 0.0;
+	}
+	// Received-mean threshold of the dark L + M rule in code units at sourceBits: nominal (narrow) video range derived from
+	// the bit depth (10-bit: 64 + pct % x 876, the harness's +lmDark rule). -inf when the rule is off.
+	inline double DarkLmOnlyThresholdCode(const Config& cfg)
+	{
+		if (!DarkLmOnlyActive(cfg) || cfg.sourceBits < 8 || cfg.sourceBits > 24)
+			return -std::numeric_limits<double>::infinity();
+		const double unit = std::ldexp(1.0, cfg.sourceBits - 8);
+		return 16.0 * unit + (cfg.darkLmOnlyPct / 100.0) * 219.0 * unit;
+	}
+
+
 	// ---- Rule-1 Derived Mathematical & Physical Constants ----
 
 	// Huber pixel outlier knee: r = d^2 / C_kk > 3^2 = 9 (standard 3-sigma Gaussian tail P(|z| > 3) = 0.27%, refs/111:255).
@@ -79,10 +114,11 @@ namespace TdV2
 		double originFine = 0.0; // 1 - g1(0)^2 ~= 0.8408
 	};
 
-	inline BandWhiteNoiseGains ComputeBandWhiteNoiseGains()
+	// TD package BO: sigmaBase = the TD-local L/M crossover (TdBandSigmaBase / TdChromaBandSigmaBase; default the U2 value).
+	inline BandWhiteNoiseGains ComputeBandWhiteNoiseGains(double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 	{
 		const auto g1 = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
-		const auto g2 = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+		const auto g2 = VpUnit::BandFromBase::Taps<double>(sigmaBase, 3.0, true, 0.0);
 		const auto g3 = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaLow,  3.0, true, 0.0);
 		const int r1 = static_cast<int>(g1.size() / 2);
 		const int r2 = static_cast<int>(g2.size() / 2);
@@ -894,19 +930,19 @@ namespace TdV2
 	//   sigma_H = 0.5 px (Nyquist half-pixel correlation floor) -> 2*pi*(0.5)^2 = pi/2 (~163/cell)
 	// Correlation area 2 pi sigma_b^2 (px^2) of one effectively independent sample of band b (shared by the CPU engines and,
 	// as host-computed shader defines, by the GPU passes that need it).
-	inline double EffectiveSampleCorrAreaForBand(int band)
+	inline double EffectiveSampleCorrAreaForBand(int band, double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 	{
 		const double sigma = (band == 0)
-			? VpUnit::BandFromBase::kSigmaBase
+			? sigmaBase
 			: ((band == 1) ? VpUnit::BandFromBase::kSigmaFine : 0.5);
 		return 2.0 * kDctPi * sigma * sigma;
 	}
 
-	inline double EffectiveSamplesForBand(int band, double sampleCountPx)
+	inline double EffectiveSamplesForBand(int band, double sampleCountPx, double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 	{
 		if (!std::isfinite(sampleCountPx) || sampleCountPx <= 0.0)
 			return 1.0;
-		const double corrArea = EffectiveSampleCorrAreaForBand(band);
+		const double corrArea = EffectiveSampleCorrAreaForBand(band, sigmaBase);
 		const double nEff = sampleCountPx / corrArea;
 		return (std::isfinite(nEff) && nEff > 1.0) ? nEff : 1.0;
 	}

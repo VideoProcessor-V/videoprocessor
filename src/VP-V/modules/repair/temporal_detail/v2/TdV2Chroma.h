@@ -1923,6 +1923,9 @@ namespace TdV2
 		// Under the L+M bokeh rule (skipFineBandInBokeh or LowMidCellOnly) non-zero cells keep L + M and veto H
 		// (Layer-4 add-back skipped), exactly as the luma did; chroma runs no second focus detector for this.
 		const std::vector<uint8_t>* bokehFineSkipCells = nullptr;
+		// TD package BO: optional luma band-option H-off cells (cellsW * cellsH; FrameProcessResult / GpuProcessResult
+		// ::bandOptionHOffCells): non-zero cells keep L + M and veto H (Layer 4 unchanged), exactly as the luma did.
+		const std::vector<uint8_t>* bandOptionHOffCells = nullptr;
 
 		// Optional P10g spectral grain PSD shape multipliers (SOTA #6; default 1.0 = white-noise identity).
 		PsdShape psdShape;
@@ -2019,6 +2022,8 @@ namespace TdV2
 		{
 			ChromaProcessResult res;
 			const bool isRgb = (in.deliveredFormat == DeliveredChromaFormat::Rgb444);
+			// TD package BO: the chroma's own TD-local L/M crossover (independent of the luma field; U2 unless set).
+			const double chBandSigmaBase = TdChromaBandSigmaBase(cfg_);
 
 			// Initialize passthrough outputs immediately so every early return / Off / Shadow / outside ActiveRect is bit-exact!
 			if (isRgb)
@@ -2346,6 +2351,10 @@ namespace TdV2
 					return cfg_.bokehMode == BokehMode::Untouched;
 				}
 				if (bandIdx == 2 && isBokehSkipFineCell(cellIdx))
+					return true;
+				// TD package BO: the luma's band-option H-off cells (H vetoed; Layer 4 unchanged).
+				if (bandIdx == 2 && in.bandOptionHOffCells != nullptr && cellIdx < in.bandOptionHOffCells->size() &&
+				    (*in.bandOptionHOffCells)[cellIdx] != 0u)
 					return true;
 				return false;
 			};
@@ -3094,8 +3103,8 @@ namespace TdV2
 			}
 
 			// B3: Decompose current grain-free coded Cb/Cr into L, M, H via shared U2 BandFromBase.
-			const ThreeBandPlanes curBandsCb = DecomposeActiveBands(codedCleanCb, codedActive, standIns);
-			const ThreeBandPlanes curBandsCr = DecomposeActiveBands(codedCleanCr, codedActive, standIns);
+			const ThreeBandPlanes curBandsCb = DecomposeActiveBands(codedCleanCb, codedActive, standIns, false, chBandSigmaBase);
+			const ThreeBandPlanes curBandsCr = DecomposeActiveBands(codedCleanCr, codedActive, standIns, false, chBandSigmaBase);
 
 			// B4: Assemble up to kMaxBlendRefs (4) grain-free coded references:
 			//   prevPeak, nextPeak, 4:4:4 anchor canvas, carried CfL (H5).
@@ -3216,8 +3225,8 @@ namespace TdV2
 				wr.validPx.resize(validCb.size(), 0u);
 				for (size_t i = 0; i < validCb.size(); ++i)
 					wr.validPx[i] = (validCb[i] != 0u && validCr[i] != 0u) ? 1u : 0u;
-				wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
-				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
+				wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns, false, chBandSigmaBase);
+				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns, false, chBandSigmaBase);
 				wr.motionGate = EvaluateCameraRelativeMotionGate(
 					*useMf, standIns, cfg_.enableHardFbOcclusionGate,
 					rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
@@ -3272,15 +3281,15 @@ namespace TdV2
 						&codedCleanCb, &codedCleanCr, &gapFilled))
 				{
 					res.canvasGapFilledPixels += gapFilled;
-					wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
-					wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
+					wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns, false, chBandSigmaBase);
+					wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns, false, chBandSigmaBase);
 					wr.motionGate = EvaluateCameraRelativeMotionGate(
 						*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
 						in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
 					mergeMotionNonFinite(wr.motionGate);
 
 					// CHR-HIGH-4: Per-cell held-out structure check on anchor canvas (mid-band NCC + coarse-band mean diff).
-					const BandWhiteNoiseGains hGains = ComputeBandWhiteNoiseGains();
+					const BandWhiteNoiseGains hGains = ComputeBandWhiteNoiseGains(chBandSigmaBase);
 					const double dScaleH = DepthScale(cfg_.sourceBits);
 					const double bQuantH = (dScaleH * dScaleH) / 12.0;
 					const double midFloorH = 2.0 * hGains.mid * bQuantH;
@@ -3370,8 +3379,8 @@ namespace TdV2
 						wr.cleanCb, wr.cleanCr, wr.validPx, standIns,
 						&codedCleanCb, &codedCleanCr))
 				{
-					wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
-					wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
+					wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns, false, chBandSigmaBase);
+					wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns, false, chBandSigmaBase);
 					wr.motionGate = EvaluateCameraRelativeMotionGate(
 						*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
 						in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
@@ -3397,10 +3406,10 @@ namespace TdV2
 				}
 				const auto fcCb = EvaluateFocusGuardStandIn(
 					curBandsCb, refCbList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
-					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
+					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales, chBandSigmaBase);
 				const auto fcCr = EvaluateFocusGuardStandIn(
 					curBandsCr, refCrList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
-					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
+					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales, chBandSigmaBase);
 				autoFocusChangeCells.assign(numCells, 0u);
 				size_t newlyVetoed = 0;
 				for (size_t ci = 0; ci < numCells; ++ci)
@@ -3423,6 +3432,9 @@ namespace TdV2
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::RealTimeLmOnlyActive, "chroma RealTime L+M-only tier active (H-band untouched)");
 			}
+			// TD package BO: visible chroma band options (own crossover, or the luma's band-option H-off cells).
+			if (standIns != nullptr && (ChromaBandCrossoverOptionActive(cfg_) || (in.bandOptionHOffCells != nullptr && !in.bandOptionHOffCells->empty())))
+				standIns->Engage(StandInKind::BandOptionsActive, (std::string("chroma ") + BandOptionsStatusDetail(cfg_)).c_str());
 			if (in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
 			{
 				size_t fmCount = 0;
@@ -3599,7 +3611,7 @@ namespace TdV2
 
 			// B6: Per-band fusion on coded Cb and coded Cr independently using shared TdV2BlendMath + Layer-4 TdGuardPort.
 			// TD-U3 (H-1): exact bandTransfer[b] = ||H_b||_2^2 (filter-peak 1.0 full-variance amplification removed).
-			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
+			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains(chBandSigmaBase);
 			const double bandTransfer[3] = { gains.low, gains.mid, gains.fine };
 
 			auto bandPlaneOf = [](const ThreeBandPlanes& bp, int b) -> const TdV2Plane&
@@ -4122,7 +4134,7 @@ namespace TdV2
 									return (mx > kEngineNumFloor) && ((ckk + cjj - 2.0 * ckj) <= (collinearFloorC + 1e-6 * mx));
 								};
 								const double psdScale = in.psdShape.ForBand(b);
-								const double nEff = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount));
+								const double nEff = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount), chBandSigmaBase);
 								bool contributed = false;
 								for (int ai = 0; ai < activeK; ++ai)
 								{

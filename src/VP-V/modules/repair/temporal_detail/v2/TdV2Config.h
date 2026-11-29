@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace TdV2
 {
@@ -471,6 +472,22 @@ namespace TdV2
 		// explicitFocusChangeCells (only while enableChromaRackFocusFallback), so chroma runs no second focus detector.
 		// Read by callers (test fixtures, the Step-0 harness; production: the slot-90 integration after W6).
 		bool chromaFollowsLumaFocusChange = false;
+
+		// TD package BO (2026-11-29, design note s2.1, results note s3.8 / s3.12): TD-LOCAL band options. The shared U2 table
+		// (VpUnit::BandFromBase kSigmaFine / kSigmaBase / kSigmaLow) stays as it is; all default OFF (= today's behaviour).
+		//   - tdBandSigmaBase: the L/M crossover of the TD LUMA split in px (0 = the U2 kSigmaBase 2.5; measured candidate 3.5),
+		//     built with the U2 unit's own Taps / BlurTaps. Every TD luma derivation of the crossover follows it (TdBandSigmaBase).
+		//   - tdChromaBandSigmaBase: the same for the coded-grid CHROMA split, independent of the luma field (0 = U2).
+		//   - hAboveGrainK: the H band is allowed on a cell only when the cell's mean (current grain-free H)^2 exceeds
+		//     k x the cell's retained grain variance (the P10g grain LEVEL input); 0 = off (measured candidate 8).
+		//   - darkLmOnlyPct: L + M only (H gate 0) on cells whose RECEIVED mean luma is below this share (%) of the nominal
+		//     video range (black 16 x 2^(bits-8), span 219 x 2^(bits-8)); 0 = off (measured candidate 15).
+		// Both cell rules zero the per-cell H motion gate (CPU gateH, GPU motion_gate.w) like the Step-0 harness; Layer 4 stays.
+		// Chroma follows the luma's cell rules through FrameProcessResult::bandOptionHOffCells (ChromaProcessInput).
+		double tdBandSigmaBase = 0.0;
+		double tdChromaBandSigmaBase = 0.0;
+		double hAboveGrainK = 0.0;
+		double darkLmOnlyPct = 0.0;
 
 		// Pass 5 (Lever 2): Active-cell surviving-corner Huber weight renormalization (default OFF so
 		// legacy spatial bilinear stays bit-identical for SOTA-4/SOTA-8; enabled in MakeRealTime4k60Preset).

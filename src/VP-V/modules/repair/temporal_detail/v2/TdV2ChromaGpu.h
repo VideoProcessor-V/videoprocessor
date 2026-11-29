@@ -46,10 +46,11 @@ namespace Gpu
 	namespace ChromaShaders
 	{
 		// Exact U2 BandFromBase L/M/H tap arrays for coded-grid chroma (sigmaFine = 1.0, sigmaBase = 2.5).
-		inline std::string BuildChromaBandTapsHeader()
+		// TD package BO: sigmaBase = the chroma's TD-local L/M crossover (TdChromaBandSigmaBase; default the U2 kSigmaBase).
+		inline std::string BuildChromaBandTapsHeader(double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 		{
 			const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
-			const auto tBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+			const auto tBase = VpUnit::BandFromBase::Taps<double>(sigmaBase, 3.0, true, 0.0);
 			const int rFine = static_cast<int>(tFine.size() / 2);
 			const int rBase = static_cast<int>(tBase.size() / 2);
 
@@ -64,9 +65,9 @@ namespace Gpu
 		}
 
 		// Pass 3A (SC-07): Exact U2 BandFromBase HalfSigma(kSigmaBase) taps for half-res RealTime Chroma L band (M & H stay 100% full coded res!).
-		inline std::string BuildChromaHalfBaseTapHeader()
+		inline std::string BuildChromaHalfBaseTapHeader(double sigmaBase = VpUnit::BandFromBase::kSigmaBase)
 		{
-			const double hsBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
+			const double hsBase = VpUnit::BandFromBase::HalfSigma(sigmaBase);
 			const auto tHBase = VpUnit::BandFromBase::Taps<double>(hsBase, 3.0, true, 0.0);
 			const int rHBase = static_cast<int>(tHBase.size() / 2);
 			std::string s;
@@ -1318,7 +1319,7 @@ bool needProjIr = (u_has_clean_split < 0.5) && (u_coarse_only < 0.5) && !realTim
 int expFocusBits = int(round(texelFetch(cell_prior, cell, 0).y));
 bool cellFocusChange = ((expFocusBits & 1) != 0);
 bool cellIsDefocused = ((expFocusBits & 2) != 0);
-bool cellSkipH = ((expFocusBits & 4) != 0);                 // TD pkg B: luma L+M bokeh H-skip cell
+bool cellSkipH = ((expFocusBits & 4) != 0) || ((expFocusBits & 8) != 0); // TD pkg B bokeh H-skip / pkg BO band-option H-off
 int bokehMinVetoB = (u_bokeh_mode > 1.5) ? 2 : 1;           // LowMidCellOnly keeps M on explicit bokeh
 bool cellIsFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 
@@ -2516,7 +2517,7 @@ vec4 priorTexel = texelFetch(cell_prior, cell, 0);
 int expFocusBits = int(round(priorTexel.y));
 bool focusChange = ((expFocusBits & 1) != 0) || (texelFetch(cell_own_grain, cell, 0).w > 0.5);
 bool isDefocused = ((expFocusBits & 2) != 0);
-bool cellSkipH = ((expFocusBits & 4) != 0);
+bool cellSkipH = ((expFocusBits & 4) != 0) || ((expFocusBits & 8) != 0); // + TD pkg BO band-option H-off (bit 3)
 int bokehMinVetoB = (u_bokeh_mode > 1.5) ? 2 : 1;
 bool isFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 
@@ -3245,7 +3246,7 @@ int expFocusBits = int(round(priorT.y));
 float diagCb0W = useCache ? td_c3_cd_cb[ciOwn].w : texelFetch(cell_diag_cb, ivec2(cx, cy), 0).w;
 bool cellFocusVeto = ((expFocusBits & 1) != 0) || (!leanLumaReuse && (diagCb0W < -0.5));
 bool cellDefoc = ((expFocusBits & 2) != 0);
-bool cellSkipH = ((expFocusBits & 4) != 0);
+bool cellSkipH = ((expFocusBits & 4) != 0) || ((expFocusBits & 8) != 0); // + TD pkg BO band-option H-off (bit 3)
 bool bokehAllowL = (u_bokeh_mode > 0.5);
 int bokehMinVetoB = (u_bokeh_mode > 1.5) ? 2 : 1;
 
@@ -4252,6 +4253,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		const std::vector<uint8_t>* explicitFocusChangeCells = nullptr;
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr;
 		const std::vector<uint8_t>* bokehFineSkipCells = nullptr; // TD pkg B: luma L+M bokeh H-skip cells (cellPriorTex focusBits bit2)
+		const std::vector<uint8_t>* bandOptionHOffCells = nullptr; // TD pkg BO: luma band-option H-off cells (cellPriorTex focusBits bit3)
 		const std::vector<uint8_t>* faceMask = nullptr;
 		const std::vector<uint8_t>* fastObjectMask = nullptr; // Pass 4 optional per-cell (cw * ch) hard-0 fast-object veto hook
 
@@ -5627,6 +5629,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 						if (BokehFineRuleActive(cfg_) && in.bokehFineSkipCells != nullptr && cIdx < in.bokehFineSkipCells->size() &&
 						    (*in.bokehFineSkipCells)[cIdx] != 0u)
 							expFc += 4.0f;
+						// TD pkg BO: luma band-option H-off cell (bit 3; 1:1 TdV2ChromaEngine isFocusVetoedBand band 2).
+						if (in.bandOptionHOffCells != nullptr && cIdx < in.bandOptionHOffCells->size() && (*in.bandOptionHOffCells)[cIdx] != 0u)
+							expFc += 8.0f;
 						float sScale = 1.0f;
 						if (cIdx < in.cellStepScale.size())
 							sScale = static_cast<float>(in.cellStepScale[cIdx]);
@@ -5704,10 +5709,14 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			if (realTimeLmOnly && standIns != nullptr)
 				standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2ChromaGpuEngine realTimeLmOnly L+M tier active (H untouched, Layer-4 skipped)");
 
-			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
+			// TD package BO: the chroma's own TD-local L/M crossover (1:1 TdV2ChromaEngine chBandSigmaBase; U2 unless set).
+			const double chBandSigmaBase = TdChromaBandSigmaBase(cfg_);
+			if (standIns != nullptr && (ChromaBandCrossoverOptionActive(cfg_) || (in.bandOptionHOffCells != nullptr && !in.bandOptionHOffCells->empty())))
+				standIns->Engage(StandInKind::BandOptionsActive, ("TdV2ChromaGpuEngine chroma " + BandOptionsStatusDetail(cfg_)).c_str());
+			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains(chBandSigmaBase);
 			const double s1Sq = VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine;
-			const double s2Sq = VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase;
-			const double wStarSq = (2.0 * std::log(VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2Sq - s1Sq);
+			const double s2Sq = chBandSigmaBase * chBandSigmaBase;
+			const double wStarSq = (2.0 * std::log(chBandSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2Sq - s1Sq);
 			const double midPeak = std::exp(-(s1Sq * wStarSq) / 2.0) - std::exp(-(s2Sq * wStarSq) / 2.0);
 			const double a2PeakMidSq = midPeak * midPeak;
 
@@ -5912,9 +5921,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			// ---- PASS C1B/C1C Helper: Packed Separable L/M/H Band Split (or SC-07 Half-Res L + Full-Res M/H, or Branch-A Coarse-Only) ----
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::BandMemoW2);
-			const int rBase = VpUnit::BandFromBase::BandRadius(VpUnit::BandFromBase::kSigmaBase);
+			const int rBase = VpUnit::BandFromBase::BandRadius(chBandSigmaBase);
 			const int rFine = VpUnit::BandFromBase::BandRadius(VpUnit::BandFromBase::kSigmaFine);
-			const double hsChBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
+			const double hsChBase = VpUnit::BandFromBase::HalfSigma(chBandSigmaBase);
 			const int rChHBase = VpUnit::BandFromBase::Radius(hsChBase, 3.0, true, 0.0);
 			const double coarseSigmaX = kUnidentifiedChromaSigmaLumaPx / static_cast<double>(cSubX);
 			const double coarseSigmaY = kUnidentifiedChromaSigmaLumaPx / static_cast<double>(cSubY);
@@ -5940,11 +5949,11 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uCoarseRadX = static_cast<float>(coarseRadX);
 			const float uCoarseRadY = static_cast<float>(coarseRadY);
 			const std::string cCoarseHdr = coarseOnly ? (chromaGeom + Shaders::kCoreHelpers) : std::string();
-			const std::string cBandTaps = coarseOnly ? std::string() : ChromaShaders::BuildChromaBandTapsHeader();
+			const std::string cBandTaps = coarseOnly ? std::string() : ChromaShaders::BuildChromaBandTapsHeader(chBandSigmaBase);
 			const std::string cBandHdrH = (coarseOnly || halfChromaL) ? std::string() : (chromaGeom + chOpt3Defines + cBandTaps + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaBandHHeader);
 			const std::string cBandHdrV = (coarseOnly || halfChromaL) ? std::string() : (chromaGeom + chOpt3Defines + cBandTaps + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaBandVHeader);
 			const std::string cFineDownHdr = halfChromaL ? (chromaGeom + chOpt3Defines + Shaders::BuildFineTapHeader() + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaFineDownHeader) : std::string();
-			const std::string cHalfL2DHdr = halfChromaL ? (chromaGeom + chOpt3Defines + ChromaShaders::BuildChromaHalfBaseTapHeader() + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaHalfL2DHeader) : std::string();
+			const std::string cHalfL2DHdr = halfChromaL ? (chromaGeom + chOpt3Defines + ChromaShaders::BuildChromaHalfBaseTapHeader(chBandSigmaBase) + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaHalfL2DHeader) : std::string();
 			const size_t shBandH = static_cast<size_t>(16 * (16 + 2 * rBase)) * 2u * sizeof(float);
 			const size_t shBandV = static_cast<size_t>((16 + 2 * rBase) * 16) * 4u * sizeof(float);
 			const size_t chFineTile = static_cast<size_t>(16 + 2 * rFine);
@@ -6206,8 +6215,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const double effNoiseVarCh = (std::max)(baseQuantVarCh, stepNoiseVarCh);
 			const double gainMD3Ch = gains.mid + gains.d3;
 			const double structureFloorCh = 2.0 * gainMD3Ch * effNoiseVarCh;
-			const double fSharpCh = AnalyticalEdgeFocusRatio(0.0);
-			const double fDefocusCh = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
+			const double fSharpCh = AnalyticalEdgeFocusRatio(0.0, chBandSigmaBase);
+			const double fDefocusCh = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase, chBandSigmaBase);
 			const double fShiftDeltaCh = fSharpCh - fDefocusCh;
 			const float uStepNoiseVarCh = static_cast<float>(stepNoiseVarCh);
 			const float uStructureFloorCh = static_cast<float>(structureFloorCh);
@@ -6312,6 +6321,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2ebPrepHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
 				c2ebPrepHdr += Shaders::BuildFineTapHeader();
 				c2ebPrepHdr += Shaders::kCoreHelpers;
+				if (ChromaBandCrossoverOptionActive(cfg_))
+					c2ebPrepHdr += VpvGpu::Define("TD_NEFF_SIGMA_L", chBandSigmaBase); // TD package BO
 				c2ebPrepHdr += Shaders::kPass2MergeSolveHeader;
 				c2ebPrepHdr += ChromaShaders::kChromaProjIrHelpers;
 
@@ -6501,6 +6512,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2bHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
 				c2bHdr += Shaders::BuildFineTapHeader();
 				c2bHdr += Shaders::kCoreHelpers;
+				if (ChromaBandCrossoverOptionActive(cfg_))
+					c2bHdr += VpvGpu::Define("TD_NEFF_SIGMA_L", chBandSigmaBase); // TD package BO
 				c2bHdr += Shaders::kPass2MergeSolveHeader;
 				c2bHdr += Shaders::BuildPass2SolverHeader();
 				c2bHdr += ChromaShaders::kChromaProjIrHelpers;
@@ -6922,6 +6935,7 @@ float td_huber_taper(float diffSq, float diagC)
 			gIn.explicitFocusChangeCells = in.explicitFocusChangeCells;
 			gIn.explicitDefocusedCells = in.explicitDefocusedCells;
 			gIn.bokehFineSkipCells = in.bokehFineSkipCells;
+			gIn.bandOptionHOffCells = in.bandOptionHOffCells;
 			gIn.faceMask = in.faceMask;
 			gIn.fastObjectMask = in.fastObjectMask;
 			gIn.anchorFrameSpan = in.anchorFrameSpan;

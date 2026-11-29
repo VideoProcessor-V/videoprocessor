@@ -74,6 +74,8 @@ namespace TdV2
 		FableChromaCoarseCurrent,       // TD-OPT-1: Fable estimator on an unidentified chroma grid -> coarse band keeps its estimator
 		FocusStandInFeed,               // TD pkg B: engine's own focus stand-in feeds the L+M bokeh rule (no P11 / kFocusMap)
 		AnchorHomographyChainAbsent,    // TD-ANCHOR-H (audit MEDIUM-1): live anchor wants H but no valid P7 step chain -> vectors
+		BandOptionsActive,              // TD pkg BO: TD-local band options on (L/M crossover, H above k x grain, dark L+M only)
+		BandMemoCrossoverMismatch,      // TD pkg BO: kBandMemo (a U2 product) not used because the TD L/M crossover is not U2
 		Count
 	};
 
@@ -195,7 +197,11 @@ namespace TdV2
 			{ StandInKind::FocusStandInFeed, "td.standin.focus_feed",
 			  "bokeh focus: TD's own focus ratio stands in for P11 (L+M rule, H off where defocused)", "kFocusMap (id 32) defocus via the TD adapter" },
 			{ StandInKind::AnchorHomographyChainAbsent, "td.dpb.anchor_no_step_chain",
-			  "anchor: no P7 step chain - camera cells on vectors", "P7 step homography (stepCameraHomography) on every unique frame since the re-anchor" }
+			  "anchor: no P7 step chain - camera cells on vectors", "P7 step homography (stepCameraHomography) on every unique frame since the re-anchor" },
+			{ StandInKind::BandOptionsActive, "td.bands.options",
+			  "bands: TD-local band options active (L/M crossover / H above grain / dark L+M only)", "U2 band table, all bands on every cell" },
+			{ StandInKind::BandMemoCrossoverMismatch, "td.bands.memo_crossover",
+			  "band memo not used: TD L/M crossover is not the U2 value (own current-frame low band computed)", "kBandMemo at the U2 crossover" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))
