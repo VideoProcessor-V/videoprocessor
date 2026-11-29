@@ -1205,6 +1205,11 @@ namespace
 		else if (m == "keepMid") c.bokehMatchKeepsMid = true;                    // with +bokehMatch: out-of-focus cell keeps M
 		else if (m == "noChromaRackFb") { c.enableChromaRackFocusFallback = false; a.chroma = true; } // CHR-MEDIUM-3 off
 #endif
+#ifdef TD_HAS_PARITY
+		// package G (r2/td-parity 9e0c31231): SC-05 CPU twin switch and the luma-to-chroma focus-change handoff
+		else if (m == "noHalfResSplit") c.enableHalfResLowBandSplit = false;  // CPU RealTime splits L / D3 at full resolution (pre-G)
+		else if (m == "chromaFollowsLuma") { c.chromaFollowsLumaFocusChange = true; a.chroma = true; } // CHR-MEDIUM-3 (b)
+#endif
 		else return false;
 		return true;
 	}
