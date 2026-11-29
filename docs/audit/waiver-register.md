@@ -64,7 +64,16 @@ A trailer that fails these conditions leaves the commit flagged as **unregistere
 - a grant that does not list the commit;
 - a legacy id reused on a later commit.
 
-A `Waives: <sha>` follow-up counts only when the waiving commit's own trailers pass, and the waived sha is on that grant's Commits line. The ledger (`docs/audit/waiver-ledger.json`, with sha-bound gate records) keeps working as before.
+A `Waives: <sha>` follow-up counts only when the waiving commit's own trailers pass, and the waived sha is on that grant's Commits line.
+
+The ledger (`docs/audit/waiver-ledger.json`, with sha-bound gate records) still waives pre-register commits. For any later commit, its `waiver_id` must also resolve through the register for that commit, the same rule as a trailer (TEAM-RULES:83).
+
+**Merge commits.** We land packages with `git merge --no-ff`, so a merge can carry its own changes in a conflict resolution, or in an "evil merge" edit.
+- Every merge after 57f9a545a is judged by `git log --remerge-diff`: only what the merge changed against git's automatic re-merge counts.
+- Conflict markers are not counted. A clean merge, or a resolution that keeps both sides, has no changes.
+- A resolution that drops one side's test lines, or edits a guarded file, is flagged. It needs a granted waiver whose Commits line lists the merge sha.
+
+**Conditional grants.** The checker treats GRANT-WITH-CONDITIONS like GRANT. The fix lead tracks each grant's conditions on the merge checklist at every merge; an open condition blocks that merge.
 
 Grant files are valid at once for every branch. A TD lane can get its grant files now and add the entries when it carries this register.
 

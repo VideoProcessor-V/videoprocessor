@@ -62,6 +62,11 @@ BOOTSTRAP = [
                "Grantor line; gate root outside the repo; legacy shas inside W2-W6; duplicate JSON keys refused"},
     {"id": "WAIVER-B1-AUDIT1-TESTS", "date": "2026-11-29", "finding": "B1 audit round 1: B-1, H-1, M-1, M-2, M-3, L-4",
      "reason": "B1: audit round 1 red/green tests; test grant files carry Commits: lines"},
+    {"id": "WAIVER-B1-AUDIT1B", "date": "2026-11-29", "finding": "B1 audit round 1: L-2, L-3 (doc), L-5, L-6a",
+     "reason": "B1: summary line split by waiver kind; post-register ledger waivers need a register entry; merge commits scanned "
+               "by their remerge diff"},
+    {"id": "WAIVER-B1-AUDIT1B-TESTS", "date": "2026-11-29", "finding": "B1 audit round 1: L-2, L-5, L-6a",
+     "reason": "B1: round 1b tests (summary split, ledger rule, clean / evil / conflict merges) and two summary-line assertions"},
 ]
 PART_ROW_RX = re.compile(r"^\|\s*(\d+)\s*\|\s*([0-9a-f]{7,12})(?:\s*\(merge\))?\s*\|\s*([^|]+?)\s*\|")
 

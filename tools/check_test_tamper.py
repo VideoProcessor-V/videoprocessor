@@ -4,8 +4,10 @@
 
 Usage: python -I tools/check_test_tamper.py [--strict] [--range A..B | --base REF] [--root PATH] [--json]
 
-Walks every non-merge commit in a range (default merge-base(HEAD, base ref)..HEAD) and flags each
-commit that touches a guarded file class WITHOUT a WAIVER-<ID> trailer line in its message:
+Walks every non-merge commit in a range (default merge-base(HEAD, base ref)..HEAD), plus every merge commit that is not
+an ancestor of 57f9a545a (LEGACY_TIP) judged by its `--remerge-diff` (only what the merge itself changed against git's
+automatic re-merge counts; conflict markers are not content, a clean merge has no changes), and flags each commit that
+touches a guarded file class WITHOUT a waiver (see WAIVER REGISTER below):
 
   test       src/**/tests/**, *Tests.cpp, *Test.cpp, tools/**/test_*.py
              (a test-ADDING-only change passes with a note: only added lines, no removed/edited line)
@@ -48,6 +50,9 @@ A trailer with no entry, an entry with no valid grant file, a grant that does no
 outside its commits does not waive: the commit stays flagged as "unregistered". The summary prints register-waived,
 legacy, late, pre-register and unregistered counts. A "Waives: <sha>" late waiver counts only when the waiving commit's own
 trailers resolve, and, from a register-waived commit, only when the waived sha is also on its grant's Commits: line.
+After the register's landing a ledger waiver also needs its waiver_id to resolve through the register for that commit
+(TEAM-RULES:83); pre-register ledger entries keep the old rule. The first summary line splits waivers into register,
+legacy, late, trailer (pre-register) and ledger.
 """
 import argparse
 import fnmatch
@@ -233,6 +238,71 @@ def _range_commits(root, rng):
         body = parts[2]
         out.append((sha, msg, _parse_raw_and_patch(body)))
     return out
+
+
+CONFLICT_MARKER_RX = re.compile(r"^(?:<{7}|={7}|>{7}|\|{7})(?:\s|$)")
+
+
+def _parse_remerge_patch(text):
+    """[{path, status, added, removed}] from a merge's `--remerge-diff` patch: the difference between git's automatic
+    re-merge (with conflict markers) and the committed result, i.e. the merge's OWN changes. Conflict marker lines are not
+    content and are dropped; a dropped side of a conflict shows as removed lines, an edit during resolution as both."""
+    files, cur, in_hunk = [], None, False
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(.*) b/(.*)$", line)
+            cur = {"path": m.group(2) if m else line[11:], "status": "M", "added": [], "removed": []}
+            files.append(cur)
+            in_hunk = False
+            continue
+        if cur is None:
+            continue
+        if not in_hunk:
+            if line.startswith("new file mode"):
+                cur["status"] = "A"
+            elif line.startswith("deleted file mode"):
+                cur["status"] = "D"
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            if not CONFLICT_MARKER_RX.match(line[1:]):
+                cur["added"].append(line[1:])
+        elif line.startswith("-") and not line.startswith("---"):
+            if not CONFLICT_MARKER_RX.match(line[1:]):
+                cur["removed"].append(line[1:])
+    return [f for f in files if f["added"] or f["removed"] or f["status"] in ("A", "D")]
+
+
+def _merge_commits(root, rng):
+    """[(sha, message, files)] for every merge commit in `rng` that is NOT an ancestor of LEGACY_TIP (merges are scanned
+    from the register's landing onwards; W2-W6 and earlier merges were reviewed by the full waiver check), with files =
+    the merge's own changes by `git log --remerge-diff`. A clean merge has none."""
+    sep = "\x1e__VPV_TAMPER_COMMIT__\x1e"
+    fsep = "\x1f__VPV_TAMPER_FIELD__\x1f"
+    extra = []
+    try:
+        git(root, "cat-file", "-e", LEGACY_TIP + "^{commit}")
+        extra = ["^" + LEGACY_TIP]
+    except RuntimeError:
+        pass
+    raw = git(root, "-c", "core.quotepath=false", "log", "--merges", "--reverse", "--no-renames", "--no-ext-diff",
+              "--remerge-diff", "-p", "-U0", "--format=%s%%H%s%%B%s" % (sep, fsep, fsep), rng, *extra)
+    out = []
+    for chunk in raw.split(sep):
+        parts = chunk.split(fsep, 2) if chunk else []
+        if len(parts) == 3:
+            out.append((parts[0].strip(), parts[1], _parse_remerge_patch(parts[2])))
+    return out
+
+
+def _all_range_commits(root, rng):
+    """Non-merge commits (full diff) and post-landing merges (remerge diff), in rev-list order."""
+    commits = _range_commits(root, rng) + _merge_commits(root, rng)
+    order = {s: i for i, s in enumerate(git(root, "rev-list", "--reverse", rng).split())}
+    return sorted(commits, key=lambda c: order.get(c[0], len(order)))
 
 
 def default_range(root, base):
@@ -675,7 +745,7 @@ def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill
     check_gate_root_outside(root, gate_root)
     bill_tree = load_bill_tree(root, bill_ref, explicit=bill_ref_explicit)
     results = []
-    commits = _range_commits(root, rng)
+    commits = _all_range_commits(root, rng)
     pre = pre_register_commits(root)
     if register is not None:
         check_legacy_shas_in_range(root, register)
@@ -719,6 +789,12 @@ def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill
             ent = ledger_entry(ledger, sha)
             if ent is not None:
                 ok, why = gate_check(gate_root, ent.get("gate_record"), sha)
+                if ok and sha not in pre:
+                    # B1 audit L-5: after the register landed, a ledger waiver also needs its waiver id to resolve through the
+                    # register (a granted entry whose grant lists this commit, or a legacy entry listing it): TEAM-RULES:83
+                    lkind, lprob = resolve_waivers([ent.get("waiver_id") or "WAIVER-?"], sha, register, gate_root, False, grants)
+                    if lkind is None:
+                        ok, why = False, "post-register ledger entry needs a register entry: " + "; ".join(lprob)
                 if ok:
                     notes.append("ledger-waived %s: gate record %s" % (ent.get("waiver_id", "?"), ent["gate_record"]))
                     viol, waived, ledger_waived = [], True, True
@@ -983,9 +1059,10 @@ def main(argv=None):
                           "bill_files": bill_inventory, "results": res}, indent=1))
     else:
         nled = sum(1 for r in res if r["ledger_waived"])
-        print("test tamper: range %s, %d commit(s), %d flagged, %d waived (%d by trailer), ledger-waived %d" % (
-            rng, len(res), len(bad), sum(1 for r in res if r["waived"]), sum(1 for r in res if r["waived"] and not r["ledger_waived"]), nled))
         nby = lambda k: sum(1 for r in res if r["waived_by"] == k)
+        print("test tamper: range %s, %d commit(s), %d flagged, %d waived (register %d, legacy %d, late %d, trailer %d, ledger %d),"
+              " ledger-waived %d" % (rng, len(res), len(bad), sum(1 for r in res if r["waived"]), nby("register"), nby("legacy"),
+                                     nby("late"), nby("trailer"), nled, nled))
         print("waiver register %s at tip: register-waived %d, legacy %d, late %d, pre-register trailer %d, unregistered %d" % (
             "present" if register is not None else "ABSENT", nby("register"), nby("legacy"), nby("late"), nby("trailer"),
             sum(1 for r in res if r["unregistered"])))
