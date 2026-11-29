@@ -847,5 +847,54 @@ namespace LookAheadWalkTest
 				L"neither Abandoned 12 nor timed-out Writing 13 submitted private U3 decode");
 			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"));
 		}
+
+		// W6-CARBON-FIX-C: when the analysis lane is active/starting up (LaneExpected==true) before Frame 1's Begin
+		// creates the SlotTable (!LeaseFor().Valid()), EvaluateP1Gate MUST defer (bounded by maxPasses -> SkipBypass)
+		// instead of returning SubmitClean prematurely into private U3; negative control: LaneExpected==false submits immediately.
+		TEST_METHOD(P1GateDefersBeforeFirstLeaseWhenLaneExpectedAndSubmitsWhenOff)
+		{
+			struct StartupDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* host = nullptr;
+				bool expected = true;
+				const char* Name() const override { return "test.p1_startup_lane_expected"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				bool LaneExpected(const void* h) const override { return h == host && expected; }
+			};
+
+			int hostTag = 0;
+			StartupDemand* mod = new StartupDemand();
+			mod->host = &hostTag;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
+			struct HubResetGuard { ~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+			uint64_t waitSeq = 0;
+			unsigned long long waitPasses = 0, outWaited = 0;
+			const size_t maxPasses = 3;
+			for (size_t p = 1; p <= maxPasses; ++p)
+			{
+				const auto act = MotionAhead::EvaluateP1Gate(&hostTag, 1ull, false, maxPasses, &waitSeq, &waitPasses, &outWaited);
+				Assert::IsTrue(act == MotionAhead::P1GateAction::Defer,
+					L"active lane awaiting initial Configure must defer frame 1 instead of premature SubmitClean");
+				Assert::AreEqual<unsigned long long>(p, outWaited);
+			}
+			const auto bypass = MotionAhead::EvaluateP1Gate(&hostTag, 1ull, false, maxPasses, &waitSeq, &waitPasses, &outWaited);
+			Assert::IsTrue(bypass == MotionAhead::P1GateAction::SkipBypass,
+				L"bounded startup deferral must transition to SkipBypass after maxPasses (never infinite stall)");
+
+			// Negative control: analysis_lane=off / Original pathway (LaneExpected == false) submits immediately.
+			mod->expected = false;
+			waitSeq = 0; waitPasses = 0; outWaited = 0;
+			const auto offAct = MotionAhead::EvaluateP1Gate(&hostTag, 1ull, false, maxPasses, &waitSeq, &waitPasses, &outWaited);
+			Assert::IsTrue(offAct == MotionAhead::P1GateAction::SubmitClean,
+				L"negative control: LaneExpected==false must return SubmitClean immediately");
+		}
 	};
 }
