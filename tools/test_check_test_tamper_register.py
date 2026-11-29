@@ -548,6 +548,30 @@ class PlantedMarkerTests(RegisterRepo):
         self.assertEqual(rc, 1, out)
         self.assertIn("FLAG %s" % merge[:9], out)
 
+    def test_kept_conflict_with_the_re_merge_labels_is_flagged_by_the_kept_marker_rule_alone(self):
+        # The committed result keeps the conflict with exactly the labels git's re-merge writes, so the remerge diff is
+        # EMPTY: only the kept-marker rule (a result with more marker-like lines than either parent) can flag it.
+        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(2b);"], ["CHECK(1);", "CHECK(2);", "CHECK(2a);"])
+        subprocess.run(["git", "-C", self.r, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-commit",
+                        "side"], capture_output=True, text=True)
+        merge = self._commit("commit the conflict as is")
+        rd = self._g("-c", "merge.conflictStyle=merge", "show", "--remerge-diff", "-U0", "--format=", merge)
+        labels = {l[1:8]: l[1:] for l in rd.splitlines() if l[:1] == "-" and l[1:8] in ("<" * 7, ">" * 7)}
+        self.assertEqual(sorted(labels), ["<" * 7, ">" * 7], rd)
+        path = os.path.join(self.r, self.TEST)
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        text = "".join((labels[l[:7]] + "\n") if l[:7] in labels else l + "\n" for l in text.splitlines())
+        self._write(self.TEST, text)
+        self._g("add", "-A")
+        self._g("commit", "-q", "--amend", "--no-edit")
+        merge = self._g("rev-parse", "HEAD").strip()
+        rd = self._g("-c", "merge.conflictStyle=merge", "show", "--remerge-diff", "-U0", "--format=", merge)
+        self.assertFalse([l for l in rd.splitlines() if l.startswith("@@ ")], rd)  # no hunk: the merge's own change is empty (headers only)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG %s" % merge[:9], out)
+
     def test_clean_merge_of_a_file_with_marker_like_text_is_not_flagged(self):
         base = ("CHECK(1);", "CHECK(2);", "=======")
         self._branch_pair(list(base) + ["CHECK(3);"], ["CHECK(0);"] + list(base), base_lines=base)
