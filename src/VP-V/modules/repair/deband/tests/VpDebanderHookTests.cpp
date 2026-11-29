@@ -11,6 +11,8 @@
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+#include <VP-V/modules/repair/deband/tests/A5DebandBench.h>
+#include <VP-V/tests/support/RealClipLibrary.h>
 #include <vprenderer/GrainPreserve.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -2967,6 +2969,436 @@ if (p.x < sz.x && p.y < sz.y) {
 				L"HIGH-01: VpDebander must accept LaneSlot kP10GrainSplit with non-null textureSet");
 			Assert::AreEqual(0ull, mod.GrainGuardFallbacks(),
 				L"HIGH-01: LaneSlot kP10GrainSplit must incur zero fallbacks");
+		}
+	};
+
+	// A5 (W6 fix round, repair HIGH-1 + OD 11-29 (2)): the debander's before/after record. See A5DebandBench.h.
+	TEST_CLASS(A5DebandBeforeAfterTests)
+	{
+	public:
+		// CPU: the W6 debander's own low band (SplitLowBand, used when P10 is absent) is the fc757b1bc law. Its key is
+		// BandMemo Law::Low at kSigmaLow x scale, Replicate edge (VpDebander.cpp SplitLowBand); fc757b1bc emitted
+		// GrainPreserve::LowWeightsGlsl(kSplitSigma x scale). Same sigma, same radius and the same float32 constants in
+		// the emitted GLSL, for every plane scale GrainScale gives (1080..4320 lines). Negative control: a 0.1 % sigma
+		// change is detected by the same comparison (the comparison is not vacuous).
+		TEST_METHOD(A5DebandOwnLowBandEmitsTheW1Weights)
+		{
+			Assert::AreEqual(GrainPreserve::kSplitSigma, VpUnit::BandFromBase::kSigmaLow, L"kSigmaLow == kSplitSigma (6 px)");
+			auto numbers = [](const std::string& glsl, const std::string& after) {
+				std::vector<float> v;
+				const size_t at = glsl.find(after);
+				if (at == std::string::npos) return v;
+				const size_t open = glsl.find('(', glsl.find("](", at) + 1);
+				const size_t close = glsl.find(')', open);
+				std::stringstream ss(glsl.substr(open + 1, close - open - 1));
+				std::string tok;
+				while (std::getline(ss, tok, ','))
+					v.push_back(std::stof(tok));
+				return v;
+			};
+			auto w6Key = [](double scale, double sigmaFactor) {
+				VpUnit::BandMemo::BandKey key;
+				key.resolution = VpUnit::BandMemo::Stage::Half;
+				key.plane = 0;
+				key.sigmaPx = VpUnit::BandFromBase::kSigmaLow * scale * sigmaFactor;
+				key.law = VpUnit::BandMemo::Law::Low;
+				key.edge = VpUnit::BandFromBase::EdgeMode::Replicate;
+				return key;
+			};
+			int checked = 0;
+			for (double lines : { 480.0, 1080.0, 2160.0, 2880.0, 4320.0 })
+			{
+				const double scale = GrainPreserve::GrainScale(lines);
+				const std::vector<float> w1 = numbers(GrainPreserve::LowWeightsGlsl(GrainPreserve::kSplitSigma * scale), "float gp_w");
+				const std::vector<float> w6 = numbers(VpUnit::BandMemo::GlslOf(w6Key(scale, 1.0)), "vpu_band_from_base_tab");
+				Assert::IsTrue(!w1.empty() && w1.size() % 2 == 1, L"the W1 weights parse");
+				Assert::AreEqual(w1.size(), w6.size(), L"same radius as W1");
+				for (size_t i = 0; i < w1.size(); ++i)
+					Assert::IsTrue(std::memcmp(&w1[i], &w6[i], sizeof(float)) == 0, L"bit-identical float32 tap");
+				const std::vector<float> off = numbers(VpUnit::BandMemo::GlslOf(w6Key(scale, 1.001)), "vpu_band_from_base_tab");
+				bool differs = off.size() != w1.size();
+				for (size_t i = 0; !differs && i < w1.size(); ++i)
+					differs = std::memcmp(&w1[i], &off[i], sizeof(float)) != 0;
+				Assert::IsTrue(differs, L"negative control: a 0.1 % sigma change is detected");
+				++checked;
+			}
+			Logger::WriteMessage(("A5 own low band = W1 law: " + std::to_string(checked) + " scales, taps bit-identical\n").c_str());
+		}
+
+		// GPU (WARP by default): the W6 debander with no memo (arm L0, the accepted "before") against the fc757b1bc law
+		// (A5Fc757Oracle) on fixed frames at the operating geometry (1920x1080 v210 entrance planes). Asserts the low band is
+		// bit-identical (the law under test) and the final output within one 16-bit container LSB (1/64 code) in the
+		// interior: the only differences in the final pass are the ring mean's fp32 association (<= 1 ulp before the
+		// output's 16-bit quantisation) and the active-rect clamps, which act only within the tap reach of the frame edge.
+		// Reports max / mean |diff| in codes for the interior and the edge band (lead condition 11-29 (1)).
+		BEGIN_TEST_METHOD_ATTRIBUTE(A5DebandOwnPathAgainstTheW1Law)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(A5DebandOwnPathAgainstTheW1Law)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create succeeded");
+			const int W = 1920, H = 1080;
+			// Fixed frame: 4-code 8-bit-like bands (sky), a dark gradient, film-like grain (2 codes), a hard edge and
+			// black letterbox bars (rows < 140 and >= 940), all deterministic.
+			A5Bench::Frame f;
+			f.w = W; f.h = H;
+			f.y.resize(static_cast<size_t>(W) * H);
+			f.cb.resize(static_cast<size_t>(W / 2) * H);
+			f.cr.resize(static_cast<size_t>(W / 2) * H);
+			std::mt19937 rng(52911u);
+			std::normal_distribution<double> grain(0.0, 2.0);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					double v = 64.0;
+					if (y >= 140 && y < 940)
+					{
+						if (x < 640) v = 300.0 + 4.0 * std::floor(x / 24.0);
+						else if (x < 1280) v = 90.0 + 0.05 * (x - 640) + grain(rng);
+						else v = (x < 1600 ? 420.0 : 520.0) + grain(rng);
+					}
+					f.y[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((std::min)(1019.0, (std::max)(4.0, std::round(v))));
+				}
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W / 2; ++x)
+				{
+					const bool pic = y >= 140 && y < 940;
+					const double cb = pic ? 480.0 + 4.0 * std::floor(x / 12.0) * (x < 320 ? 1.0 : 0.0) + (x >= 320 ? grain(rng) + 500.0 - 480.0 : 0.0) : 512.0;
+					const double cr = pic ? 530.0 + (x >= 640 ? 40.0 : 0.0) + grain(rng) : 512.0;
+					f.cb[static_cast<size_t>(y) * (W / 2) + x] = static_cast<uint16_t>((std::min)(1019.0, (std::max)(4.0, std::round(cb))));
+					f.cr[static_cast<size_t>(y) * (W / 2) + x] = static_cast<uint16_t>((std::min)(1019.0, (std::max)(4.0, std::round(cr))));
+				}
+			A5Bench::Planes planes;
+			std::string error;
+			Assert::IsTrue(A5Bench::Upload(gpu, f, planes, error), ExtendedRangeGpuProbe::ToWide(error).c_str());
+			const int edgeBand = 48;   // the tap reach: ring radius 16 + along 16 taps x 2 px + bilinear
+			std::string report;
+			for (double thr : { 6.0, 12.0 })
+			{
+				A5Fc757Oracle::Oracle oracle;
+				VpDebander::Module mod;
+				VpDebander::Params p;
+				p.thresholdCodes = thr;
+				p.colorDepth = 10;
+				p.radiusScale = 1.0;
+				p.sequence = 0;
+				p.memo = nullptr;
+				pl_frame out{};
+				Assert::IsTrue(oracle.Apply(gpu, dispatch, planes.frame, thr, 10, 1.0), ExtendedRangeGpuProbe::ToWide(oracle.error).c_str());
+				Assert::IsTrue(mod.Apply(gpu, dispatch, planes.frame, p, out, 1), ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
+				for (int plane = 0; plane < 2; ++plane)
+				{
+					std::vector<float> a, b;
+					int ca = 0, cb = 0;
+					// The low band: the law under test.
+					Assert::IsNotNull(mod.SplitLowTextureForTest(1, plane), L"L0 used its own low band");
+					Assert::IsTrue(A5Bench::Download(gpu, dispatch, oracle.low[plane], a, ca) &&
+						A5Bench::Download(gpu, dispatch, mod.SplitLowTextureForTest(1, plane), b, cb), L"low bands read back");
+					Assert::AreEqual(a.size(), b.size(), L"same low-band size");
+					size_t lowDiff = 0;
+					const size_t lowCount = a.size();
+					for (size_t i = 0; i < a.size(); ++i)
+						if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) ++lowDiff;
+					// The final output, in codes (code = normalised x 65535 / 64).
+					Assert::IsTrue(A5Bench::Download(gpu, dispatch, oracle.out[plane], a, ca) &&
+						A5Bench::Download(gpu, dispatch, out.planes[plane].texture, b, cb), L"outputs read back");
+					const int pw = out.planes[plane].texture->params.w, ph = out.planes[plane].texture->params.h;
+					const int band = plane == 0 ? edgeBand : edgeBand / 2;
+					double maxIn = 0.0, sumIn = 0.0, maxEdge = 0.0, sumEdge = 0.0;
+					size_t nIn = 0, nEdge = 0;
+					for (int y = 0; y < ph; ++y)
+						for (int x = 0; x < pw; ++x)
+							for (int c = 0; c < ca; ++c)
+							{
+								const size_t i = (static_cast<size_t>(y) * pw + x) * ca + c;
+								const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])) * 65535.0 / 64.0;
+								const bool edge = x < band || y < edgeBand || x >= pw - band || y >= ph - edgeBand;
+								if (edge) { maxEdge = (std::max)(maxEdge, d); sumEdge += d; ++nEdge; }
+								else { maxIn = (std::max)(maxIn, d); sumIn += d; ++nIn; }
+							}
+					char line[320];
+					std::snprintf(line, sizeof(line),
+						"A5 L0 vs W1 law, thr %.0f, plane %d: low band %zu differing texels of %zu; output interior max %.5f mean %.7f codes; edge band (%d px) max %.5f mean %.7f codes\n",
+						thr, plane, lowDiff, lowCount, maxIn, nIn ? sumIn / nIn : 0.0, band, maxEdge, nEdge ? sumEdge / nEdge : 0.0);
+					report += line;
+					Logger::WriteMessage(line);
+					Assert::AreEqual(size_t(0), lowDiff, L"the own low band is bit-identical to the W1 law");
+					Assert::IsTrue(maxIn <= 1.0 / 64.0 + 1e-9, L"interior output within one 16-bit container LSB of the W1 law");
+				}
+				oracle.Release(gpu);
+				mod.Release(gpu);
+			}
+			pl_dispatch_destroy(&dispatch);
+		}
+
+		// Bench (opt-in VP_TEST_BENCH=1, job VP_A5_JOB=<job.txt> from tools/eval/a5_deband_eval.py prep): the arms of
+		// A5DebandBench.h on one clip window. Writes readings.tsv, runs.tsv, outputs.tsv and the output planes of the
+		// written frames to <dir>\out. Asserts only that every arm is what it claims (L2 read P10/P10c + P11 on both
+		// planes, L1 read P11 and no P10, L0 / W1 no memo) and that no Apply failed; the picture metrics are computed by
+		// tools/eval/a5_deband_eval.py metrics.
+		BEGIN_TEST_METHOD_ATTRIBUTE(A5DebandEvalBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(A5DebandEvalBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "A5DebandEvalBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
+			const std::string jobPath = RealClip::Env("VP_A5_JOB");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, "A5DebandEvalBench",
+				!jobPath.empty(), "set VP_A5_JOB to a job.txt from tools/eval/a5_deband_eval.py prep"))
+				return;
+			const A5Bench::Job job = A5Bench::ReadJob(jobPath);
+			Assert::IsTrue(job.ok, ExtendedRangeGpuProbe::ToWide(job.error).c_str());
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create succeeded");
+			const int W = job.width, H = job.height, depth = 10;
+			const std::string outDir = job.dir + "\\out";
+			CreateDirectoryA(outDir.c_str(), nullptr);
+			std::ofstream readings(job.dir + "\\readings.tsv"), runs(job.dir + "\\runs.tsv"), outputs(job.dir + "\\outputs.tsv");
+			readings << "frame\tt\treading\teffective_bits\tquality\tthr_low\tthr_mid\n";
+			runs << "frame\tinput\tarm\tthr\tidle\tms_first\tms_second\tguard_hits\tguard_fallbacks\tjnd_hits\tjnd_fallbacks\tband_memo_fallbacks\tnote\n";
+			outputs << "file\tframe\tinput\tarm\ty_format\tuv_format\n";
+			// The settings of every arm (lead condition 11-29 (2)): the shipped tier presets and defaults they stand for.
+			{
+				std::ofstream s(job.dir + "\\settings.txt");
+				s << "commit_base 57f9a545a\nclip " << job.clip << "\nraster " << W << "x" << H << " v210-entrance r16+rg16 4:2:2 10-bit<<6 BT.709 limited, crop none\n"
+				  << "deband_vp_grain_guard on (split), deband_vp_exclusive on, low_bitrate_handling auto, source_coding_fixes on, deband_grain off\n"
+				  << "Low = deband_vp auto (thr = Strength(monitor)), Mid = deband_vp on (thr = max(auto, 6)); hold off (no field), slot 1\n"
+				  << "LP = pl_deband_default_params iterations " << pl_deband_default_params.iterations << " threshold " << pl_deband_default_params.threshold
+				  << " radius " << pl_deband_default_params.radius << " grain 0 (deband auto / deband_strength default)\n"
+				  << "P11/P12 = CPU twins (RegionEvidence::ComputeFrame, LightLevel::Blocks::Compute, default SDR LUT); P10/P10c = GrainSplit::Gpu::VariantOwner owner fill\n"
+				  << "timing = wall clock around Apply between pl_gpu_finish fences; L1/L2 second = repeat Apply on the same sequence (P10 served from the memo)\n";
+			}
+			// The monitor: preroll (luma only) then the window, a submit every 0.5 s of source time (SourceIdStreamingEvalTests).
+			SourceResolutionMonitor::Monitor monitor;
+			double lastSubmit = -1e9;
+			uint64_t monSeq = 0;
+			{
+				std::ifstream pre(job.dir + "\\preroll.y", std::ios::binary);
+				std::vector<uint16_t> y(static_cast<size_t>(W) * H);
+				for (int k = 0; k < job.prerollFrames && pre.read(reinterpret_cast<char*>(y.data()), static_cast<std::streamsize>(y.size() * 2)); ++k)
+				{
+					const double t = k * job.prerollStep;
+					A5Bench::FeedMonitor(monitor, y, W, H, t, ++monSeq);
+					lastSubmit = t;
+				}
+			}
+			const double t0 = job.prerollFrames * job.prerollStep;
+			LightLevel::Context lightContext;
+			if (job.pq) lightContext.kind = LightLevel::Context::HdrPassthrough;   // HDR10 source, PQ display passthrough
+			const LightLevel::Lut lut = LightLevel::Build(LightLevel::Settings(), lightContext);
+			enum Arm { W1Low, L0Low, L1Low, L2Low, W1Mid, L0Mid, L1Mid, L2Mid, LP, LPL2Low, kArms };
+			const char* armName[kArms] = { "W1low", "L0low", "L1low", "L2low", "W1mid", "L0mid", "L1mid", "L2mid", "LP", "LPL2low" };
+			VpDebander::Module mods[kArms];
+			A5Fc757Oracle::Oracle oracles[kArms];
+			std::ifstream clean(job.dir + "\\clean.yuv", std::ios::binary);
+			std::ifstream probeA(job.dir + "\\probeA.yuv", std::ios::binary), probeB(job.dir + "\\probeB.yuv", std::ios::binary);
+			Assert::IsTrue(clean.good() && probeA.good() && probeB.good(), L"clean.yuv / probeA.yuv / probeB.yuv present");
+			A5Bench::LightProducts timingLight;
+			bool haveTimingLight = false;
+			A5Bench::LightProducts lightPer[3];
+			bool lightFirst[3] = { true, true, true };
+			int failures = 0;
+			std::string error;
+			for (int i = 0; i < job.frames; ++i)
+			{
+				A5Bench::Frame cleanFrame;
+				Assert::IsTrue(A5Bench::ReadFrame(clean, W, H, cleanFrame), L"clean frame read");
+				const double t = t0 + i / job.fps;
+				if (t - lastSubmit >= 0.5 - 1e-9) { A5Bench::FeedMonitor(monitor, cleanFrame.y, W, H, t, ++monSeq); lastSubmit = t; }
+				const A5Bench::Reading rd = A5Bench::ReadThreshold(monitor, depth);
+				readings << i << '\t' << t << '\t' << (rd.reading ? 1 : 0) << '\t' << rd.effectiveBits << '\t' << rd.quality << '\t' << rd.low << '\t' << rd.mid << '\n';
+				const bool written = std::find(job.written.begin(), job.written.end(), i) != job.written.end();
+				if (i < job.timedFrom && !written)
+					continue;
+				std::vector<std::pair<std::string, A5Bench::Frame>> inputs;
+				inputs.emplace_back("clean", std::move(cleanFrame));
+				if (written)
+				{
+					A5Bench::Frame a, b;
+					Assert::IsTrue(A5Bench::ReadFrame(probeA, W, H, a) && A5Bench::ReadFrame(probeB, W, H, b), L"probe frames read");
+					inputs.emplace_back("A", std::move(a));
+					inputs.emplace_back("B", std::move(b));
+				}
+				for (size_t in = 0; in < inputs.size(); ++in)
+				{
+					A5Bench::Planes planes;
+					Assert::IsTrue(A5Bench::Upload(gpu, inputs[in].second, planes, error), ExtendedRangeGpuProbe::ToWide(error).c_str());
+					// P11 / P12: their own for written frames (per input: the lane sees the input it is given); timed-only frames
+					// reuse the first timed frame's (content-independent cost).
+					A5Bench::LightProducts* light = nullptr;
+					if (written)
+					{
+						Assert::IsTrue(A5Bench::MakeLightProducts(gpu, inputs[in].second, lut, lightFirst[in], lightPer[in], error, job.pq), ExtendedRangeGpuProbe::ToWide(error).c_str());
+						lightFirst[in] = false;
+						light = &lightPer[in];
+					}
+					else
+					{
+						if (!haveTimingLight)
+						{
+							Assert::IsTrue(A5Bench::MakeLightProducts(gpu, inputs[in].second, lut, true, timingLight, error, job.pq), ExtendedRangeGpuProbe::ToWide(error).c_str());
+							haveTimingLight = true;
+						}
+						light = &timingLight;
+					}
+					const uint64_t seq = 1000u + static_cast<uint64_t>(i) * 4u + in;
+					pl_frame results[kArms]{};
+					std::vector<A5Bench::Tex> lpOut(4);   // LP planes 0/1, LPL2low planes 0/1
+					for (int arm = 0; arm < kArms; ++arm)
+					{
+						const bool mid = arm >= W1Mid && arm <= L2Mid;
+						const double thr = arm == LP ? 0.0 : (mid ? rd.mid : rd.low);
+						const bool idle = arm != LP && !(thr > 0.0);
+						double msFirst = -1.0, msSecond = -1.0;
+						unsigned long long gh = 0, gf = 0, jh = 0, jf = 0, bf = 0;
+						std::string note;
+						auto now = [] { return std::chrono::high_resolution_clock::now(); };
+						auto ms = [](std::chrono::high_resolution_clock::time_point a, std::chrono::high_resolution_clock::time_point b) {
+							return std::chrono::duration<double, std::milli>(b - a).count(); };
+						if (arm == LP || arm == LPL2Low)
+						{
+							const pl_frame& src = arm == LP ? planes.frame : (results[L2Low].num_planes > 0 ? results[L2Low] : planes.frame);
+							pl_gpu_finish(gpu);
+							const auto a = now();
+							const bool ok = A5Bench::LibplaceboDeband(gpu, dispatch, src.planes[0].texture, 1, lpOut[arm == LP ? 0 : 2]) &&
+								A5Bench::LibplaceboDeband(gpu, dispatch, src.planes[1].texture, 2, lpOut[arm == LP ? 1 : 3]);
+							pl_gpu_finish(gpu);
+							msFirst = ms(a, now());
+							if (!ok) { ++failures; note = "libplacebo deband failed"; }
+							else
+							{
+								results[arm] = planes.frame;
+								results[arm].planes[0].texture = lpOut[arm == LP ? 0 : 2].tex;
+								results[arm].planes[1].texture = lpOut[arm == LP ? 1 : 3].tex;
+							}
+						}
+						else if (idle)
+						{
+							results[arm] = planes.frame;   // deband_vp auto idle: the frame passes unchanged
+							note = "idle (threshold 0)";
+						}
+						else if (arm == W1Low || arm == W1Mid)
+						{
+							pl_gpu_finish(gpu);
+							const auto a = now();
+							const bool ok = oracles[arm].Apply(gpu, dispatch, planes.frame, thr, depth, H / 1080.0);
+							pl_gpu_finish(gpu);
+							msFirst = ms(a, now());
+							if (!ok) { ++failures; note = oracles[arm].error; }
+							else
+							{
+								results[arm] = planes.frame;
+								results[arm].planes[0].texture = oracles[arm].out[0];
+								results[arm].planes[1].texture = oracles[arm].out[1];
+							}
+						}
+						else
+						{
+							VpDebander::Module& mod = mods[arm];
+							const bool withMemo = arm == L1Low || arm == L2Low || arm == L1Mid || arm == L2Mid;
+							const bool withP10 = arm == L2Low || arm == L2Mid;
+							std::unique_ptr<A5Bench::Rig> rig;
+							if (withMemo)
+							{
+								rig.reset(new A5Bench::Rig(gpu));
+								Assert::IsTrue(A5Bench::SetupRig(*rig, planes, seq, withP10, light->p11.tex, light->p12.tex, error), ExtendedRangeGpuProbe::ToWide(error).c_str());
+							}
+							VpDebander::Params p;
+							p.thresholdCodes = thr;
+							p.colorDepth = depth;
+							p.radiusScale = H / 1080.0;   // nativeHeight x rebaseFactor / 1080 (EntrancePlanner.inl:273), no re-base
+							p.sequence = withMemo ? seq : 0;
+							p.memo = withMemo ? &rig->memo : nullptr;
+							const unsigned long long g0 = mod.GrainGuardHits(), f0 = mod.GrainGuardFallbacks(), j0 = mod.JndHits(), jf0 = mod.JndFallbacks(), b0 = mod.BandMemoFallbacks();
+							pl_gpu_finish(gpu);
+							auto a = now();
+							bool ok = mod.Apply(gpu, dispatch, planes.frame, p, results[arm], 1);
+							pl_gpu_finish(gpu);
+							msFirst = ms(a, now());
+							gh = mod.GrainGuardHits() - g0; gf = mod.GrainGuardFallbacks() - f0; jh = mod.JndHits() - j0; jf = mod.JndFallbacks() - jf0; bf = mod.BandMemoFallbacks() - b0;
+							if (ok && withMemo)
+							{
+								a = now();
+								ok = mod.Apply(gpu, dispatch, planes.frame, p, results[arm], 1);
+								pl_gpu_finish(gpu);
+								msSecond = ms(a, now());
+							}
+							if (!ok) { ++failures; note = mod.LastError(); results[arm] = pl_frame{}; }
+							else
+							{
+								note = mod.LastGrainGuardFallback();
+								// Each arm is what it claims.
+								if (withP10)
+									Assert::AreEqual(2ull, gh, (std::wstring(L"L2 read P10/P10c + P11 on both planes: ") + ExtendedRangeGpuProbe::ToWide(note)).c_str());
+								else
+									Assert::AreEqual(0ull, gh, L"L0 / L1 never read P10");
+								if (withMemo)
+									Assert::IsNotNull(rig.get(), L"memo arm has its rig");
+							}
+							// Outputs of written frames are downloaded before the rig (and its P13 views) go.
+							if (ok && written)
+							{
+								const std::string file = std::string(armName[arm]) + "__" + inputs[in].first + "__" + std::to_string(i) + ".raw";
+								std::ofstream o(outDir + "\\" + file, std::ios::binary);
+								std::vector<float> v;
+								int comps = 0;
+								std::string yf, uvf;
+								Assert::IsTrue(A5Bench::Download(gpu, dispatch, results[arm].planes[0].texture, v, comps), L"Y read back");
+								yf = A5Bench::WritePlane(o, results[arm].planes[0].texture, v);
+								Assert::IsTrue(A5Bench::Download(gpu, dispatch, results[arm].planes[1].texture, v, comps), L"CbCr read back");
+								uvf = A5Bench::WritePlane(o, results[arm].planes[1].texture, v);
+								outputs << file << '\t' << i << '\t' << inputs[in].first << '\t' << armName[arm] << '\t' << yf << '\t' << uvf << '\n';
+							}
+						}
+						// Written outputs of the non-module arms (W1, LP, LPL2, idle).
+						const bool moduleArm = !(arm == LP || arm == LPL2Low || arm == W1Low || arm == W1Mid) && !idle;
+						if (written && !moduleArm && results[arm].num_planes > 0)
+						{
+							const std::string file = std::string(armName[arm]) + "__" + inputs[in].first + "__" + std::to_string(i) + ".raw";
+							std::ofstream o(outDir + "\\" + file, std::ios::binary);
+							std::vector<float> v;
+							int comps = 0;
+							Assert::IsTrue(A5Bench::Download(gpu, dispatch, results[arm].planes[0].texture, v, comps), L"Y read back");
+							const std::string yf = A5Bench::WritePlane(o, results[arm].planes[0].texture, v);
+							Assert::IsTrue(A5Bench::Download(gpu, dispatch, results[arm].planes[1].texture, v, comps), L"CbCr read back");
+							const std::string uvf = A5Bench::WritePlane(o, results[arm].planes[1].texture, v);
+							outputs << file << '\t' << i << '\t' << inputs[in].first << '\t' << armName[arm] << '\t' << yf << '\t' << uvf << '\n';
+						}
+						// The banding stream (owner 11-29: banding on every frame where auto is idle): luma of the clean input's
+						// timed frames for L0low / L2low / LP / LPL2low (an idle arm is the input itself: not written).
+						if (!written && in == 0 && !idle && results[arm].num_planes > 0 &&
+							(arm == L0Low || arm == L2Low || arm == LP || arm == LPL2Low))
+						{
+							const std::string file = std::string(armName[arm]) + "__clean__" + std::to_string(i) + ".y";
+							std::ofstream o(outDir + "\\" + file, std::ios::binary);
+							std::vector<float> v;
+							int comps = 0;
+							Assert::IsTrue(A5Bench::Download(gpu, dispatch, results[arm].planes[0].texture, v, comps), L"Y read back");
+							const std::string yf = A5Bench::WritePlane(o, results[arm].planes[0].texture, v);
+							outputs << file << '\t' << i << "\tclean\t" << armName[arm] << '\t' << yf << "\tnone\n";
+						}
+						std::replace(note.begin(), note.end(), '\t', ' ');
+						std::replace(note.begin(), note.end(), '\n', ' ');
+						runs << i << '\t' << inputs[in].first << '\t' << armName[arm] << '\t' << thr << '\t' << (idle ? 1 : 0) << '\t' << msFirst << '\t' << msSecond
+							<< '\t' << gh << '\t' << gf << '\t' << jh << '\t' << jf << '\t' << bf << '\t' << note << '\n';
+					}
+					// L2low's output textures belong to mods[L2Low] and stay valid until its next Apply (LPL2low read them above).
+				}
+				runs.flush(); readings.flush(); outputs.flush();
+			}
+			for (int arm = 0; arm < kArms; ++arm) { mods[arm].Release(gpu); oracles[arm].Release(gpu); }
+			pl_dispatch_destroy(&dispatch);
+			Logger::WriteMessage(("A5 bench " + job.clip + ": done, failures " + std::to_string(failures) + "\n").c_str());
+			Assert::AreEqual(0, failures, L"no Apply failed");
 		}
 	};
 }
