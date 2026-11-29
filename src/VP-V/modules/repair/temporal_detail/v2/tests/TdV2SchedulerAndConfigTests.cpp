@@ -36,7 +36,9 @@
 #include <VP-V/core/Products.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/modules/control/config/VpvTdV2Settings.h>
 #include <VP-V/modules/control/config/config_pages/VpvOrganisation.h>
+#include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductContracts.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
@@ -1045,6 +1047,124 @@ namespace TdV2SchedulerConfigNs
 		// 4. Owner Q7a Late-Frame Carry Policy (Up to 2 Frames, Decay 2/3 -> 1/3 -> 0,
 		//    Warped & Cell-Bounded, Overlay/Bars 0.0, Never L3 Clamp, Resets on Cut)
 		// =========================================================================
+		// TD-SET-3 (audit 2026-11-29 MEDIUM-3): the Config editor validator (VpvSchemaKeys.h, included inside Bill's
+		// RendererProfileConfig namespace and text-scanned, so it keeps its own literals) must accept exactly what the module
+		// parser TdV2::ParseTdV2Settings accepts, key by key, for every key of the one mapping table (VpvTdV2Settings::Fields).
+		// Candidate values: every value the parser names in its diagnostics, every quoted literal of the validator's TD block,
+		// host-normalisation forms (case, spaces, leading '/' or '-') and kappa range probes.
+		TEST_METHOD(SchemaKeysTdListsEqualTheModuleParserKeyByKey)
+		{
+			using V = RendererProfileConfig::ProfileSchemaHooks::Verdict;
+			auto W = [](const std::string& m) { return std::wstring(m.begin(), m.end()); };
+			std::vector<std::string> pool = { "", "bogus", "1", "1.0", "3", "3.0", "0.99", "3.01", "2.5", "-2", " 2.5 ", "abc", "1x" };
+			size_t n = 0;
+			const VpvTdV2Settings::FieldRef* refs = VpvTdV2Settings::Fields(n);
+			for (size_t i = 0; i < n; ++i)
+			{
+				TdV2RuntimeSettings s;
+				std::string problem;
+				ParseTdV2Settings(refs[i].key, "\x01invalid", s, problem);
+				const size_t a = problem.find("(expected ");
+				const size_t b = problem.rfind(')');
+				if (a == std::string::npos || b == std::string::npos || b <= a) continue;
+				std::string list = problem.substr(a + 10, b - a - 10);
+				size_t p = 0;
+				while (p <= list.size())
+				{
+					const size_t q = list.find('|', p);
+					const std::string v = list.substr(p, q == std::string::npos ? std::string::npos : q - p);
+					if (v.find(' ') == std::string::npos) pool.push_back(v);
+					if (q == std::string::npos) break;
+					p = q + 1;
+				}
+			}
+			std::string ownLiterals;
+			{
+				const std::string src = ReadWholeTextFile(RepoRootFromFile() + "src\\VP-V\\modules\\control\\config\\VpvSchemaKeys.h");
+				const size_t a = src.find("Temporal Detail v2");
+				const size_t b = src.find("cnn_residual_stabilise", a);
+				Assert::IsTrue(a != std::string::npos && b != std::string::npos, L"validator TD block not found");
+				const std::string block = src.substr(a, b - a);
+				size_t p = 0;
+				while ((p = block.find('"', p)) != std::string::npos)
+				{
+					const size_t q = block.find('"', p + 1);
+					if (q == std::string::npos) break;
+					const std::string literal = block.substr(p + 1, q - p - 1);
+					pool.push_back(literal);
+					// One source of truth (rule 24): the validator names only the keys; its value lists come from the
+					// shared choice header (TdV2SettingChoices.h), never from literals of its own.
+					if (literal != "temporal_detail" && literal.rfind("td_", 0) != 0) ownLiterals += " '" + literal + "'";
+					p = q + 1;
+				}
+			}
+			const size_t base = pool.size();
+			for (size_t i = 0; i < base; ++i)
+			{
+				const std::string& v = pool[i];
+				if (v.empty()) continue;
+				std::string up = v;
+				for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+				pool.push_back(up);
+				pool.push_back("  " + v + " ");
+				pool.push_back("-" + v);
+				pool.push_back("/" + v);
+			}
+			int checked = 0;
+			for (size_t i = 0; i < n; ++i)
+			{
+				const std::string key = refs[i].key;
+				Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::Detail::Input(key, pool[1]) != V::NotMine,
+					W("validator does not know " + key).c_str());
+				for (const std::string& v : pool)
+				{
+					TdV2RuntimeSettings s;
+					std::string problem;
+					const bool parser = ParseTdV2Settings(key, v, s, problem);
+					const bool editor = RendererProfileConfig::ProfileSchemaHooks::Detail::Input(key, v) == V::Valid;
+					Assert::IsTrue(parser == editor,
+						W(key + "='" + v + "': module parser " + (parser ? "accepts" : "rejects") + ", Config editor validator " +
+						  (editor ? "accepts" : "rejects")).c_str());
+					++checked;
+				}
+			}
+			Assert::IsTrue(n >= 25 && checked > 1000, W("too few comparisons: " + std::to_string(checked) + " over " + std::to_string(n) + " keys").c_str());
+
+			// The VP-V page's copy (the tier table's toggle values, generated from docs/design/vpv-tiers.json): every TD key
+			// has a toggle, every value it offers parses, and for a choice key it offers every value the parser accepts.
+			int toggles = 0;
+			for (size_t i = 0; i < n; ++i)
+			{
+				const std::string key = refs[i].key;
+				const Vpv::Toggle* toggle = nullptr;
+				for (const Vpv::Unit& u : Vpv::TierTable().units)
+					for (const Vpv::Toggle& t : u.toggles)
+						if (key == t.key) toggle = &t;
+				Assert::IsNotNull(toggle, W("no VP-V page toggle for " + key).c_str());
+				++toggles;
+				std::vector<std::string> offered;
+				for (const char* v : toggle->values)
+				{
+					TdV2RuntimeSettings s;
+					std::string problem;
+					Assert::IsTrue(ParseTdV2Settings(key, v, s, problem), W("the page offers " + key + "='" + v + "', the parser rejects it").c_str());
+					offered.push_back(v);
+				}
+				if (key == "td_limit_kappa") continue;   // a number: the page offers steps of the range
+				for (const std::string& v : pool)
+				{
+					if (v.empty() || v != TdV2::Detail::NormalizeSettingToken(v) || v[0] == '-' || v[0] == '/') continue;
+					TdV2RuntimeSettings s;
+					std::string problem;
+					if (ParseTdV2Settings(key, v, s, problem))
+						Assert::IsTrue(std::find(offered.begin(), offered.end(), v) != offered.end(),
+							W("the parser accepts " + key + "='" + v + "', the VP-V page does not offer it").c_str());
+				}
+			}
+			Assert::AreEqual(static_cast<int>(n), toggles);
+			Assert::IsTrue(ownLiterals.empty(), W("the validator's TD block keeps its own value lists:" + ownLiterals).c_str());
+		}
+
 		TEST_METHOD(LateCarryPolicyQ7aCarriesUpTo2FramesNeverL3ClampAndResetsOnCut)
 		{
 			const int w = 64;

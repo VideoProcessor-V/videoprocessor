@@ -16,10 +16,15 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/control/config/VpvTdV2Settings.h>
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
+
+#include <ConfigFile.h>
 
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <vector>
@@ -270,6 +275,87 @@ namespace VpvTdV2SettingsNs
 			Assert::IsTrue(VpvTdV2Settings::Assign(f, *VpvTdV2Settings::Find("td_overlay"), "motion", problem));
 			Assert::IsTrue(FirstDifferentMember(VpvTdV2Settings::ToTdV2Config(f, false), before).empty(),
 				L"td_overlay must not move any Config member");
+		}
+
+		// TD-SET-3 (audit 2026-11-29 LOW-4): with a P16 coding-grid source the D1 estimator choice (non_block_step /
+		// legacy_block_8px) is overridden (TdV2QualitySignal.h: the source measures, both modes identical); the status says so.
+		TEST_METHOD(TdV2SettingsStatusSaysP16OverridesTheD1Estimator)
+		{
+			using namespace VpvTdV2SettingsNs;
+			TdCtrlIStatusInput in;
+			in.settings.mode = Mode::On;
+			for (QualitySignalMode q : { QualitySignalMode::NonBlockPictureStep, QualitySignalMode::LegacyBlockEdge8px })
+			{
+				in.settings.qualitySignalMode = q;
+				in.codingGridSourceP16 = true;
+				const std::string line = FormatTdCtrlIStatus(in);
+				const std::string want = std::string("quality signal: P16 coding grid (overrides ") + QualitySignalModeToken(q) + ")";
+				Assert::IsTrue(line.find(want) != std::string::npos, Msg("P16 override not named: %s", line.c_str()).c_str());
+				in.codingGridSourceP16 = false;
+				Assert::IsTrue(FormatTdCtrlIStatus(in).find("P16") == std::string::npos, L"no P16 source: no override text");
+			}
+			// aligned_a2e never reads the coding grid source: no override text even with P16 present.
+			in.settings.qualitySignalMode = QualitySignalMode::AlignedSharpnessA2e;
+			in.codingGridSourceP16 = true;
+			Assert::IsTrue(FormatTdCtrlIStatus(in).find("P16") == std::string::npos, L"aligned_a2e: P16 does not apply");
+		}
+
+		// TD-SET-3 (audit LOW-5): values are normalised exactly as the host's ConfigFile::NormalizeName (trim, lower case, leading
+		// '/' and '-' dropped) for every choice key, as before TD-SET-1 and as the Config editor validator does; td_limit_kappa
+		// is only trimmed (a leading '-' stays a negative number and is rejected).
+		TEST_METHOD(TdV2SettingsValueNormalisationMatchesTheHost)
+		{
+			using namespace VpvTdV2SettingsNs;
+			struct Ok { const char* key; const char* raw; const char* stored; };
+			const Ok ok[] = { { "td_solver", "-legacy_clip", "legacy_clip" }, { "td_lm_only", "/ON", "on" },
+			                  { "td_bokeh_mode", " --Low_Band_Only ", "low_band_only" }, { "temporal_detail", "-shadow", "shadow" } };
+			for (const Ok& o : ok)
+			{
+				VpvRenderer::Fields f;
+				std::string problem;
+				Assert::IsTrue(VpvTdV2Settings::Assign(f, *VpvTdV2Settings::Find(o.key), o.raw, problem),
+					Msg("%s='%s' must be accepted as the host accepts it (%s)", o.key, o.raw, problem.c_str()).c_str());
+				Assert::IsTrue(VpvTdV2Settings::ValueOf(f, *VpvTdV2Settings::Find(o.key)) == o.stored,
+					Msg("%s='%s' must be stored as '%s'", o.key, o.raw, o.stored).c_str());
+			}
+			VpvRenderer::Fields f;
+			std::string problem;
+			Assert::IsFalse(VpvTdV2Settings::Assign(f, *VpvTdV2Settings::Find("td_limit_kappa"), "-2", problem), L"kappa -2 is negative: rejected");
+			Assert::IsTrue(VpvTdV2Settings::Assign(f, *VpvTdV2Settings::Find("td_limit_kappa"), " 2.5 ", problem) && f.tdLimitKappa == 2.5,
+				L"kappa is trimmed");
+		}
+
+		// TD-SET-3 (audit LOW-5): the display-rule reader loop itself (VpvRendererSettings::ReadProfile): valid td_* values of a
+		// profile section reach the fields through the one parser; an invalid value keeps the base setting.
+		TEST_METHOD(TdV2SettingsDisplayRuleReaderUsesTheOneParser)
+		{
+			using namespace VpvTdV2SettingsNs;
+			const std::string path = (std::filesystem::temp_directory_path() / "vp_td_set3_reader.cfg").string();
+			{
+				std::ofstream out(path, std::ios::binary | std::ios::trunc);
+				out << "[vprenderer]\n"
+				    << "[vprenderer.tdtest]\n"
+				    << "temporal_detail: On\n"
+				    << "td_solver: -Legacy_Clip\n"
+				    << "td_limit_kappa:  2.5 \n"
+				    << "td_lm_only: on\n"
+				    << "td_bokeh_mode: rainbow\n"
+				    << "td_blind_estimator: fable_min\n";
+			}
+			ConfigFile config;
+			Assert::IsTrue(config.Load(path, ConfigFile::ReadPolicy::Fresh), L"test config loads");
+			VpvRenderer::Fields f;
+			VpvRendererSettings::ReadProfile(config, "vprenderer.tdtest", "tdtest", false, f);
+			std::remove(path.c_str());
+			Assert::IsTrue(f.temporalDetail == "on" && f.tdSolver == "legacy_clip" && f.tdLimitKappa == 2.5 && f.tdLmOnly == "on" &&
+			               f.tdBlindEstimator == "fable_min",
+				Msg("valid values must reach the fields (td=%s solver=%s kappa=%g lm=%s est=%s)", f.temporalDetail.c_str(), f.tdSolver.c_str(),
+				    f.tdLimitKappa, f.tdLmOnly.c_str(), f.tdBlindEstimator.c_str()).c_str());
+			Assert::IsTrue(f.tdBokehMode == "untouched", L"an invalid value keeps the base setting");
+			const Config cfg = VpvTdV2Settings::ToTdV2Config(f, false);
+			Assert::IsTrue(cfg.mode == Mode::On && cfg.solverMode == SolverMode::LegacyClipRescale && cfg.realTimeLmOnly &&
+			               cfg.estimator == VarianceEstimator::FableEnergy && cfg.fableForm == FableForm::MinGuarded,
+				L"the profile reaches the engine Config");
 		}
 	};
 }
