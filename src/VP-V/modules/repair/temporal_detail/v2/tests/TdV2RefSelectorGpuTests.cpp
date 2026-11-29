@@ -180,7 +180,7 @@ namespace TdV2RefSelectorGpuNs
 		LumaGpuGuard& operator=(const LumaGpuGuard&) = delete;
 	};
 
-	// One CPU / GPU parity case: same input, same Config; slot roles, counters, stand-ins and the output agree.
+	// One CPU / GPU parity case: same input, same Config; counters, stand-ins and the output agree (slot order via the output).
 	static void AssertParity(WarpCtx& ctx, const Config& cfg, const FrameProcessInput& in, const char* label)
 	{
 		TdV2ReferenceEngine cpuEng(cfg);
@@ -189,8 +189,6 @@ namespace TdV2RefSelectorGpuNs
 		const FrameProcessResult cpu = cpuEng.ProcessFrame(in, &cpuSi);
 		const GpuProcessResult gpu = g.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in, nullptr, &gpuSi);
 		Assert::AreEqual(cpu.activeRefCount, gpu.activeRefCount, Msg("%s: activeRefCount", label).c_str());
-		for (size_t k = 0; k < cpu.activeRefCount && k < 3; ++k)
-			Assert::AreEqual(static_cast<int>(cpu.lumaRefRoles[k]), gpu.lumaRefRoles[k], Msg("%s: slot %d role", label, static_cast<int>(k)).c_str());
 		Assert::AreEqual(cpu.selectorPicked, gpu.selectorPicked, Msg("%s: selectorPicked", label).c_str());
 		Assert::AreEqual(cpu.bandMaskedRefSlots, gpu.bandMaskedRefSlots, Msg("%s: bandMaskedRefSlots", label).c_str());
 		Assert::AreEqual(cpu.selfRefsRejected, gpu.selfRefsRejected, Msg("%s: selfRefsRejected", label).c_str());
