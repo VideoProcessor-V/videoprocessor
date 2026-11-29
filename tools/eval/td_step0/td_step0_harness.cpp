@@ -107,6 +107,20 @@ namespace
 		return out;
 	}
 
+	// a CSV row with its empty fields kept (frames.csv: AV1 rows have an empty qp column)
+	std::vector<std::string> SplitCsvRow(const std::string& s)
+	{
+		std::vector<std::string> out;
+		std::string t;
+		for (char ch : s)
+		{
+			if (ch == ',') { out.push_back(t); t.clear(); }
+			else if (ch != '\r' && ch != '\n') t.push_back(ch);
+		}
+		out.push_back(t);
+		return out;
+	}
+
 	// ------------------------------------------------------------------ decoding (ffmpeg pipe, full frame, 10-bit)
 	struct Raw10
 	{
@@ -313,8 +327,13 @@ namespace
 		for (const RefIn& ri : refsIn)
 		{
 			if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(cw, ch)) continue;
+			// the engine's gate call with the engine's arguments: frame span |t - ref| (speed per frame), no fast-object mask
+			// (none supplied to the engine either), the arm's trajectory-dilation switch, canonical cells
+			const int span = std::abs(cur.idx - ri.fd->idx);
 			refs.emplace_back(CachedLumaWarp(cache, cfg, cur, ri, o.useSplit),
-			                  o.engineLike ? EvaluateCameraRelativeMotionGate(*ri.mf, nullptr, cfg.enableHardFbOcclusionGate) : MotionGateResult{});
+			                  o.engineLike ? EvaluateCameraRelativeMotionGate(*ri.mf, nullptr, cfg.enableHardFbOcclusionGate, span, nullptr,
+			                                                                  cfg.enableTrajectoryMotionDilation, cellPx)
+			                               : MotionGateResult{});
 		}
 		const int K = static_cast<int>(refs.size());
 		if (K == 0) return cur.recvY;
@@ -411,22 +430,32 @@ namespace
 					if (nAll < 16u || n[0] < 8u || n[1] < 8u) continue;
 					for (int k = 0; k < K; ++k) diagC[b][k][ci] = cAll[k][k] / nAll;
 					ownU[b][ci] = uSum / nAll;
+					// the engine's order (RE effRefGate / subMap / wFinal): per band its own gate (L: gateL, M: gateMH, H: gateH);
+					// references gated to 0 here leave the QP, the survivors are solved, then scaled by their gate
+					double gk[kMaxBlendRefs] = {};
+					int sub[kMaxBlendRefs] = {};
+					int subK = 0;
+					for (int k = 0; k < K; ++k)
+					{
+						double g = (o.engineLike && o.gate)
+							? ((b == 0) ? refs[k].gate.gateL[ci] : ((b == 1) ? refs[k].gate.gateMH[ci] : refs[k].gate.gateH[ci]))
+							: 1.0;
+						if (o.lmDefocus && b == 2 && o.defocusMask != nullptr && ci < o.defocusMask->size() && (*o.defocusMask)[ci]) g = 0.0;
+						gk[k] = g;
+						if (g > 0.0) sub[subK++] = k;
+					}
+					if (subK == 0) continue;
 					for (int fold = 0; fold < 2; ++fold)
 					{
 						double Cm[kMaxBlendRefs][kMaxBlendRefs] = {}, cm[kMaxBlendRefs] = {};
-						for (int i = 0; i < K; ++i)
+						for (int i = 0; i < subK; ++i)
 						{
-							cm[i] = cv[fold][i] / n[fold];
-							for (int j = 0; j < K; ++j) Cm[i][j] = C[fold][i][j] / n[fold];
+							cm[i] = cv[fold][sub[i]] / n[fold];
+							for (int j = 0; j < subK; ++j) Cm[i][j] = C[fold][sub[i]][sub[j]] / n[fold];
 						}
-						const BlendSolveResult s = SolveConvexWeights(Cm, cm, K, kDefaultTraceRegScale, nullptr, SolverMode::ActiveSetExact);
+						const BlendSolveResult s = SolveConvexWeights(Cm, cm, subK, kDefaultTraceRegScale, nullptr, SolverMode::ActiveSetExact);
 						if (s.nonFiniteClosed || s.singular) continue;
-						for (int k = 0; k < K; ++k)
-						{
-							double g = (o.engineLike && o.gate) ? ((b == 0) ? refs[k].gate.gateL[ci] : refs[k].gate.gateMH[ci]) : 1.0;
-							if (o.lmDefocus && b == 2 && o.defocusMask != nullptr && ci < o.defocusMask->size() && (*o.defocusMask)[ci]) g = 0.0;
-							wFold[b][fold][k][ci] = s.weights[k] * g;
-						}
+						for (int i = 0; i < subK; ++i) wFold[b][fold][sub[i]][ci] = s.weights[i] * gk[sub[i]];
 					}
 				}
 		}
@@ -731,7 +760,7 @@ namespace
 		}
 	}
 
-	TdV2Plane BoxUpsample(const TdV2Plane& c420, int lumaW, int lumaH, int fmt)
+	TdV2Plane BoxUpsample(const TdV2Plane& c420, int lumaW, int lumaH, int fmt, bool centreH = false)
 	{
 		const int ow = (fmt == 444) ? lumaW : c420.w, oh = lumaH;
 		// vertical pass: rows at luma resolution, centred siting v = (y - 0.5) / 2
@@ -754,7 +783,7 @@ namespace
 		for (int y = 0; y < oh; ++y)
 			for (int x = 0; x < ow; ++x)
 			{
-				const double u = x / 2.0;
+				const double u = centreH ? (x - 0.5) / 2.0 : x / 2.0;
 				const int i0 = static_cast<int>(std::floor(u));
 				const double t = u - i0;
 				double acc = 0.0;
@@ -777,6 +806,23 @@ namespace
 				const double eb = cb.at(x, y) - tb.at(x, y), er = cr.at(x, y) - tr.at(x, y);
 				sse[static_cast<size_t>((y * sy) / cellPx) * cw + (x * sx) / cellPx] += eb * eb + er * er;
 			}
+	}
+
+	// chroma 2x2 dump: header {W, H, cw, ch, kind}, then Y (W x H), Cb, Cr (cw x ch) as float32 codes
+	void DumpC2x2(const std::string& dir, int t, int kind, const TdV2Plane& y, const TdV2Plane& cb, const TdV2Plane& cr)
+	{
+		std::FILE* f = std::fopen((dir + "\\" + std::to_string(t) + ".bin").c_str(), "wb");
+		if (f == nullptr) return;
+		const int32_t hdr[5] = { y.w, y.h, cb.w, cb.h, kind };
+		std::fwrite(hdr, sizeof(int32_t), 5, f);
+		std::vector<float> buf;
+		for (const TdV2Plane* p : { &y, &cb, &cr })
+		{
+			buf.resize(p->v.size());
+			for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<float>(p->v[i]);
+			std::fwrite(buf.data(), sizeof(float), buf.size(), f);
+		}
+		std::fclose(f);
 	}
 
 	// ------------------------------------------------------------------ scoring (per 16x16 cell)
@@ -916,6 +962,8 @@ namespace
 		bool chromaOracle = false;   // oracle arms: also run the chroma ceiling (Cb, Cr)        // references = the adjacent frames t-1, t+1 (every frame processed)
 		bool chroma = false;
 		bool cdiag = false;
+		bool c2x2 = false;   // dump output planes per window frame for the chroma 2x2 (TD chroma x chroma upscale)
+		bool ctr = false;    // centre chroma siting for the TD chroma inputs and the set-top-box upsample model
 		int boxFmt = 0;              // 0 = direct 4:2:0 delivery; 444 / 422 = box-upsampled delivery (chroma-only arm)
 		bool boxUnidentified = false; // box arm with the coded grid NOT identified (coarse-band chroma mode)
 		OracleOpts oo;
@@ -1035,6 +1083,7 @@ namespace
 		else if (m == "focusTrue") a.focusMap = 2;
 		else if (m == "bokehMatch") c.bokehMatchDelta = kBokehMatchDeltaNormal;
 		else if (m == "lmDefocus") a.oo.lmDefocus = true;
+		else if (m == "blindRefs") a.trueRefs = false; // ORP_* oracle on the detector's roles (intended inputs) instead of true peaks
 #ifdef TD_HAS_FABLE
 		else if (m == "fable" || m == "fableFull" || m == "fableMin")
 		{
@@ -1064,6 +1113,8 @@ namespace
 			else if (parts[i] == "box422") { a.boxFmt = 422; a.chroma = true; }
 			else if (parts[i] == "chroma") a.chroma = true;
 			else if (parts[i] == "cdiag") a.cdiag = true;
+			else if (parts[i] == "c2x2") a.c2x2 = true;
+			else if (parts[i] == "ctr") a.ctr = true;
 			else mods.push_back(parts[i]);  // config modifiers, applied after the base arm (below)
 		}
 		Config k2 = BaseCfg(); k2.pixelBoundKappa = 2.0;
@@ -1176,7 +1227,7 @@ int main(int argc, char** argv)
 		std::getline(f, line);
 		while (std::getline(f, line))
 		{
-			auto c = Split(line, ',');
+			auto c = SplitCsvRow(line);
 			if (c.size() < 11) continue;
 			truth[std::atoi(c[0].c_str())] = { std::atoi(c[7].c_str()), std::atoi(c[8].c_str()), std::atoi(c[9].c_str()) };
 			frameType[std::atoi(c[0].c_str())] = c[2].empty() ? '?' : c[2][0];
@@ -1478,6 +1529,11 @@ int main(int argc, char** argv)
 		}
 		a->out = std::fopen((outDir + "\\" + a->name + ".cells.f32").c_str(), "wb");
 		if (a->cdiag) a->cdg = std::fopen((outDir + "\\" + a->name + ".cdiag.f32").c_str(), "wb");
+		if (a->c2x2)
+		{
+			CreateDirectoryA((outDir + "\\c2x2").c_str(), nullptr);
+			CreateDirectoryA((outDir + "\\c2x2\\" + a->name).c_str(), nullptr);
+		}
 		arms.push_back(std::move(a));
 	}
 	std::FILE* recvOut = std::fopen((outDir + "\\recv.cells.f32").c_str(), "wb");
@@ -1771,7 +1827,7 @@ int main(int argc, char** argv)
 			{
 				// chroma-only arm on box-upsampled delivery: luma untouched; chroma engine sees the delivered planes
 				const DeliveredChromaFormat df = (a.boxFmt == 444) ? DeliveredChromaFormat::Yuv444 : DeliveredChromaFormat::Yuv422;
-				auto boxed = [&](const TdV2Plane& p) { return BoxUpsample(p, W, H, a.boxFmt); };
+				auto boxed = [&](const TdV2Plane& p) { return BoxUpsample(p, W, H, a.boxFmt, a.ctr); };
 				TdV2Plane bCb = boxed(cur.recvCb), bCr = boxed(cur.recvCr), oCb = bCb, oCr = bCr;
 				TdV2Plane pCb, pCr, nCb, nCr;
 				if (!peak && (pm != nullptr || nm != nullptr))
@@ -1780,7 +1836,7 @@ int main(int argc, char** argv)
 					c.seq = static_cast<uint64_t>(t); c.lumaW = W; c.lumaH = H;
 					c.deliveredFormat = df; c.codedSubsampling = ChromaSubsampling::Yuv420;
 					c.gridStatus = a.boxUnidentified ? ChromaGridStatus::Unidentified : ChromaGridStatus::Identified;
-					c.siting = SitingSpec::Left();
+					c.siting = a.ctr ? SitingSpec::Center() : SitingSpec::Left();
 					c.receivedY = cur.recvY; c.receivedCb = bCb; c.receivedCr = bCr;
 					c.frameRole = a.trueRefs ? QualityPattern::FrameRole::NonReference : static_cast<QualityPattern::FrameRole>(blindRole.count(t) ? blindRole.at(t) : 0);
 					if (pm != nullptr) { pCb = boxed(ring.at(pr)->recvCb); pCr = boxed(ring.at(pr)->recvCr); c.prevPeak.cleanCb = &pCb; c.prevPeak.cleanCr = &pCr; c.prevPeak.lumaMotion = pm; c.prevPeak.frameSpan = t - pr; }
@@ -1799,6 +1855,7 @@ int main(int argc, char** argv)
 						oCb = cr.outputCb; oCr = cr.outputCr;
 					}
 				}
+				if (inWin && a.c2x2) DumpC2x2(outDir + "\\c2x2\\" + a.name, t, 1, cur.recvY, oCb, oCr);
 				if (inWin)
 				{
 					// record: [sseY(received), meanErrY(received), sseC_out(delivered), sseC_recv(delivered)]
@@ -1910,6 +1967,7 @@ int main(int argc, char** argv)
 					c.seq = static_cast<uint64_t>(t); c.lumaW = W; c.lumaH = H;
 					c.deliveredFormat = DeliveredChromaFormat::Yuv420; c.codedSubsampling = ChromaSubsampling::Yuv420;
 					c.gridStatus = ChromaGridStatus::Identified;
+					if (a.ctr) c.siting = SitingSpec::Center();
 					c.receivedY = cur.recvY; c.receivedCb = cur.recvCb; c.receivedCr = cur.recvCr; c.frameRole = in.frameRole;
 					if (pm != nullptr) { c.prevPeak.cleanCb = &ring.at(pr)->recvCb; c.prevPeak.cleanCr = &ring.at(pr)->recvCr; c.prevPeak.lumaMotion = pm; c.prevPeak.frameSpan = t - pr; }
 					if (nm != nullptr) { c.nextPeak.cleanCb = &ring.at(nx)->recvCb; c.nextPeak.cleanCr = &ring.at(nx)->recvCr; c.nextPeak.lumaMotion = nm; c.nextPeak.frameSpan = nx - t; }
@@ -2015,6 +2073,7 @@ int main(int argc, char** argv)
 				ScoreCells(outY, outCb, outCr, cur, mY, mCb, mCr, rec, false);
 				std::fwrite(rec.data(), sizeof(float), rec.size(), a.out);
 				if (!peak) ++a.processed;
+				if (a.c2x2) DumpC2x2(outDir + "\\c2x2\\" + a.name, t, 0, outY, outCb, outCr);
 			}
 			a.secs += Secs(ta);
 		};

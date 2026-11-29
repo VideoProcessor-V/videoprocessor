@@ -7,9 +7,12 @@ Arms are looked up across the listed runs of the SAME stream and window (report.
 masks and valley frames). Every component is a difference of two measured arms; a missing arm leaves its line '-'.
   total      = OR_true_ungated - P0_prod                   (perfect c, true peaks, no engine structure  vs  shipping blind)
   structure  = OR_true_ungated - ORP_all                   (the engine's gates / pooling / Huber / bounds with perfect c)
-    gate / pool / Huber / bound: ORP_noX - ORP_all          (what leaving ONE part out recovers)
+    gate / pool / Huber / bound: ORP_noX - ORP_all          (what leaving ONE part out recovers; the gate split into the
+                                                            motion gate and FocusGuard; engine-order oracle since bin21:
+                                                            span-normalised gate, gateH on H, gated-out refs leave the QP)
   c estimate = ORP_all - P0_prod+true                       (oracle vs blind c, same true references, same structure)
   roles      = P0_prod+true - P0_prod                       (true vs detected references, blind c)
+               ORP_none - ORP_none+blindRefs               (the same at the ceiling: perfect c, no structure)
   refsAll    = P0_prod+refsAll - P0_prod                    (Reference-role frames also used as references)
   carry      = P0_prod+anchored(+refsAll) - its base;  P0_prod+true+anchored - P0_prod+true
   camera     = P0_prod - P0_prod+noCamH
@@ -46,12 +49,16 @@ def main():
     rows = [
         ("total (ceiling - shipping blind)", "OR_true_ungated", "P0_prod"),
         ("structure (perfect c)", "OR_true_ungated", "ORP_all"),
-        ("  gate left out", "ORP_noGate", "ORP_all"),
+        ("  gate left out (motion gate + FocusGuard)", "ORP_noGate", "ORP_all"),
+        ("    motion gate left out", "ORP_noMotionGate", "ORP_all"),
+        ("    FocusGuard left out", "ORP_noFocus", "ORP_all"),
         ("  pooling left out", "ORP_noPool", "ORP_all"),
         ("  Huber upsample left out", "ORP_noHuber", "ORP_all"),
         ("  bounds left out", "ORP_noBound", "ORP_all"),
         ("c estimate (same refs, same structure)", "ORP_all", "P0_prod+true"),
         ("roles (true vs detected refs, blind c)", "P0_prod+true", "P0_prod"),
+        ("roles at the ceiling (true vs detected refs, perfect c, no structure)", "ORP_none", "ORP_none+blindRefs"),
+        ("Reference roles at the ceiling (detected Peak+Reference vs Peak)", "ORP_none+blindRefs+refsAll", "ORP_none+blindRefs"),
         ("refsAll variant", "P0_prod+refsAll", "P0_prod"),
         ("carry (refsAll base)", "P0_prod+anchored+refsAll", "P0_prod+refsAll"),
         ("carry (true roles)", "P0_prod+true+anchored", "P0_prod+true"),
