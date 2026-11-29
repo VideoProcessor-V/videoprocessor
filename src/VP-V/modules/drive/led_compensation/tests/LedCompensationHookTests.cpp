@@ -222,7 +222,16 @@ namespace VideoProcessorTest
 
 			const size_t quarter = 16;           // r = 16/63 of full scale
 			const size_t kneeProbe = 55;         // r = 55/63 (~0.87): gain 1.25 pushes above 1.0 -> soft knee < 255
-			auto softKneeRef = [](double v, double gain, double knee) {
+			// OWNER 11-29 ~10:00 option 2 (A4): the knee width the shader uses at gain g (knee_at): min(knee, a (g - 1)),
+			// a = 1 / (ln(knee / eps) - 1), eps = one 10-bit limited code below white in the gain domain.
+			auto kneeAt = [](double g, double kn, double domain, double e) {
+				if (!(kn > 1e-4)) return kn;
+				const double eps = domain > 0.5 ? 1.0 - std::pow(1.0 - 1.0 / 876.0, e) : 1.0 / 876.0;
+				const double l = std::log(kn / eps) - 1.0;
+				return std::min(kn, (l > 1e-3 ? 1.0 / l : 1e9) * (g - 1.0));
+			};
+			auto softKneeRef = [&kneeAt](double v, double gain, double kneeSetting) {
+				const double knee = kneeAt(gain, kneeSetting, 0.0, 2.2);
 				const double x = v * gain;
 				const double t = 1.0 - knee;
 				const double out = x < t ? x : t + knee * (1.0 - std::exp(-(x - t) / knee));
@@ -371,7 +380,8 @@ namespace VideoProcessorTest
 			// leave the hook exact under boost and any gain; intermediate WTW (990) smoothly blends from compensated
 			// white (940) to 1019 so white (1,1,1) is C0-continuous without a step cliff, staying strictly monotonic.
 			set(1.0, 1.0);
-			const int idleWtw = code(signal(1019.0)), idleWtw2 = code(signal(990.0)), idleBtb = code(signal(40.0));
+			const int idleWtw = code(signal(1019.0)), idleWtw2 = code(signal(990.0)), idleBtb = code(signal(40.0)),
+				idleWtw941 = code(signal(941.0));
 			Assert::IsTrue(idleWtw > code(signal(940.0)), L"the idle hook does not keep whiter than white");
 			for (const double domain : { 1.0, 0.0 })
 			{
@@ -403,10 +413,12 @@ namespace VideoProcessorTest
 							std::to_wstring(w989) + L" -> " + std::to_wstring(w990) + L" -> " + std::to_wstring(w991)).c_str());
 					if (g > 1.0)
 					{
-						// Derived expected value for g > 1.0: soft_knee(g, 0.08) at p = 1.0 reaches >= 0.9993 (<= 0.61 code below 1.0)
-						// and f == 1.0 preserves the full +50-code WTW excursion (990 - 940), pinning w990 to idleWtw2 within 1 code.
-						Assert::AreEqual(static_cast<double>(idleWtw2), static_cast<double>(w990), 1.0,
+						// A4 (colour HIGH-1; OD 2026-11-21 14:38): true WTW is exact at every gain > 1, so 941 and 990 keep
+						// their idle codes exactly (was: 990 within 1 code of idle, W23-C2-S3-H1).
+						Assert::AreEqual(idleWtw2, w990,
 							(L"WTW 990 expected idleWtw2 (" + std::to_wstring(idleWtw2) + L") at gain>1, got " + std::to_wstring(w990)).c_str());
+						Assert::AreEqual(idleWtw941, w941,
+							(L"WTW 941 expected its idle code (" + std::to_wstring(idleWtw941) + L") at gain>1, got " + std::to_wstring(w941)).c_str());
 					}
 					else
 					{
@@ -576,15 +588,26 @@ namespace VideoProcessorTest
 			};
 			// CPU mirror of the shader's curve on one value (boost, gain in its domain, knee; no toe, no lift).
 			auto spow = [](double v, double e) { return (v < 0.0 ? -1.0 : 1.0) * std::pow(std::abs(v), e); };
-			auto curve = [&spow, knee, eotf](double v, double gain, double b, double domain)
+			// OWNER 11-29 ~10:00 option 2 (A4): the knee width the shader uses at gain g (knee_at): min(knee, a (g - 1)),
+			// a = 1 / (ln(knee / eps) - 1), eps = one 10-bit limited code below white in the gain domain.
+			auto kneeAt = [](double g, double kn, double domain, double e) {
+				if (!(kn > 1e-4)) return kn;
+				const double eps = domain > 0.5 ? 1.0 - std::pow(1.0 - 1.0 / 876.0, e) : 1.0 / 876.0;
+				const double l = std::log(kn / eps) - 1.0;
+				return std::min(kn, (l > 1e-3 ? 1.0 / l : 1e9) * (g - 1.0));
+			};
+			auto curve = [&spow, &kneeAt, knee, eotf](double v, double gain, double b, double domain)
 			{
 				v = spow(v, b);
 				if (gain == 1.0)
 					return v;
 				double x = domain > 0.5 ? spow(v, eotf) : v;
 				x *= gain;
-				if (gain > 1.0 && x >= 1.0 - knee)
-					x = 1.0 - knee + knee * (1.0 - std::exp(-(x - (1.0 - knee)) / knee));
+				const double kk = kneeAt(gain, knee, domain, eotf);
+				if (gain > 1.0 && !(kk > 1e-4))
+					x = std::min(x, 1.0);
+				else if (gain > 1.0 && x >= 1.0 - kk)
+					x = 1.0 - kk + kk * (1.0 - std::exp(-(x - (1.0 - kk)) / kk));
 				return domain > 0.5 ? spow(x, 1.0 / eotf) : x;
 			};
 			auto luma = [](const Rgb& c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
@@ -686,8 +709,9 @@ namespace VideoProcessorTest
 					return o;
 				if (y > 1.0 || allAbove)
 				{
-					if (gain == 1.0)
-						return { curve(1.0, 1.0, b, domain) + (o[0] - 1.0), curve(1.0, 1.0, b, domain) + (o[1] - 1.0), curve(1.0, 1.0, b, domain) + (o[2] - 1.0) };
+					// A4 (colour HIGH-1; OD 2026-11-21 14:38): true WTW is the input at every gain >= 1.
+					if (gain >= 1.0)
+						return o;
 					// W23-C2-S3-H1 + W23-FINAL-SEAL-FIX (bff541a87, 3e47d6376): p = (1,1,1), Hermite u = clamp((max(o)-1)/(highest-1), 0, 1).
 					const double lowest = -60.0 / 876.0, highest = 955.0 / 876.0;
 					const double over = std::max(0.0, std::max(o[0], std::max(o[1], o[2])) - 1.0);
@@ -886,6 +910,41 @@ namespace VideoProcessorTest
 				}
 			}
 			Logger::WriteMessage((L"GEM-W1-LED hook-input capture: " + exactText + L"\n").c_str());
+			// A4 (4418e5201): an end-to-end WTW/BTB probe through the production render path (pl_render_image with
+			// the encoding repair and the LED hook, float target), next to the direct-dispatch lattice. Through this
+			// chain the greys 990 / 1019 must stay above white and 40 below black at idle (no [0, 1] clamp around the
+			// hook), and at gains 1.3 / 2.5 (both domains, boost on) they must leave exactly as at idle.
+			{
+				set(1.0, 1.0, 1.0);
+				const Rgb whiteIdle = renderFloat(Rgb{ 1.0, 1.0, 1.0 }), blackIdle = renderFloat(Rgb{ 0.0, 0.0, 0.0 });
+				const double probeCodes[] = { 40.0, 990.0, 1019.0 };
+				Rgb probeIdle[3];
+				for (int i = 0; i < 3; ++i)
+				{
+					const double v = (probeCodes[i] - 64.0) / 876.0;
+					probeIdle[i] = renderFloat(Rgb{ v, v, v });
+				}
+				Assert::IsTrue(probeIdle[1][0] > whiteIdle[0] && probeIdle[2][0] > probeIdle[1][0] && probeIdle[0][0] < blackIdle[0],
+					(L"A4 render-path probe: the chain clamps BTB/WTW at idle: 40 -> " + std::to_wstring(probeIdle[0][0]) +
+						L", 990 -> " + std::to_wstring(probeIdle[1][0]) + L", 1019 -> " + std::to_wstring(probeIdle[2][0]) +
+						L", white " + std::to_wstring(whiteIdle[0]) + L", black " + std::to_wstring(blackIdle[0])).c_str());
+				for (const double domain : { 1.0, 0.0 })
+					for (const double g : { 1.3, 2.5 })
+					{
+						set(g, boost, domain);
+						for (int i = 0; i < 3; ++i)
+						{
+							const double v = (probeCodes[i] - 64.0) / 876.0;
+							const Rgb got = renderFloat(Rgb{ v, v, v });
+							for (int k = 0; k < 3; ++k)
+								Assert::IsTrue(got[k] == probeIdle[i][k],
+									(L"A4 render-path probe: code " + std::to_wstring(probeCodes[i]) + L" channel " + std::to_wstring(k) +
+										L" left as " + std::to_wstring(got[k]) + L" against idle " + std::to_wstring(probeIdle[i][k]) +
+										L" at gain " + std::to_wstring(g) + L", domain " + std::to_wstring(static_cast<int>(domain))).c_str());
+						}
+					}
+				set(1.0, 1.0, 1.0);
+			}
 			int residualChecked = 0, residualNearWhite = 0;   // no exemption path exists: every case is asserted
 			double worstExactResidual = 0.0;
 			std::wstring exactWorstText;
@@ -991,7 +1050,8 @@ namespace VideoProcessorTest
 				for (const Codes& c : extended)
 				{
 					const Codes out = render(toSignal(c));
-					if (c[0] == 941 && c[1] == 941 && c[2] == 941)
+					// A4: at gain >= 1 grey 941 is true WTW and must equal its idle code exactly (the else branch).
+					if (c[0] == 941 && c[1] == 941 && c[2] == 941 && s.gain < 1.0)
 					{
 						// W23-C2-S3-H1 (bff541a87): (941,941,941) anchors at p=(1,1,1) with zero boundary tangent (s'(0)=0):
 						// 1/876 input excursion + UNORM10/FP16 quantisation derives monotonic 0..2 code step (matching greyGpu <= 2)
@@ -1285,13 +1345,20 @@ namespace VideoProcessorTest
 				const double factorGpu = std::ceil(bs.factorModel * fp16TwoUlpRatio * 100.0) / 100.0;
 				if (maxModel + 1e-9 < minimumModel || maxGpu + 1e-9 < minimumGpu)
 					problems += L"gain < 1 achieved below proven minimum" + where;
-				if (maxModel > bs.factorModel * minimumModel)
-					problems += L"gain < 1 path max model step " + std::to_wstring(maxModel) + L" beyond " +
-						std::to_wstring(bs.factorModel) + L"x proven minimum " + std::to_wstring(minimumModel) + where;
-				if (maxGpu > factorGpu * minimumGpu + 2.0)
-					problems += L"gain < 1 path max GPU step " + std::to_wstring(maxGpu) + L" beyond " +
-						std::to_wstring(factorGpu) + L"x GPU proven minimum + 2 (" +
-						std::to_wstring(minimumGpu) + L")" + where;
+				// A4 (waiver check 91c2478b4): ABSOLUTE per-step limits, derived from the owner's gain < 1 law (OD 2026-11-21
+				// 14:44 "no step", 22:48 smoothing), not from measured factors. Every 1-code (1/876) step anywhere on the path
+				// moves out = (c0 + (1 - c0) s(u)) x G by at most the law's own Lipschitz constant: max s' = 3/2 over the
+				// Hermite span (highest - 1), G <= highest, slope of the identity part <= 1, i.e. pathStepBound codes (the
+				// same product rule as the luma-1 crossing below); the GPU adds at most one code of 10-bit rounding at each end.
+				// Mutation proof: a 10-code bump on in-range-luma near-white colours (LED-mut-bump.glsl) must fail here.
+				const double pathStepBound = (1.0 - curve(1.0, g, 1.0, domain)) * (1.5 / (955.0 / 876.0 - 1.0)) * (955.0 / 876.0) + 1.0;
+				if (maxModel > pathStepBound)
+					problems += L"gain < 1 path max model step " + std::to_wstring(maxModel) + L" beyond the law bound " +
+						std::to_wstring(pathStepBound) + L" (proven minimum " + std::to_wstring(minimumModel) + L")" + where;
+				if (maxGpu > std::ceil(pathStepBound) + 1.0)
+					problems += L"gain < 1 path max GPU step " + std::to_wstring(maxGpu) + L" beyond the law bound " +
+						std::to_wstring(std::ceil(pathStepBound) + 1.0) + L" (GPU proven minimum " + std::to_wstring(minimumGpu) + L")" + where;
+				(void)factorGpu;
 				// W23-C2-S3-H1 eliminated the ~351-code cliff on neutral white 940->941 (greyModel <= 2.0, greyGpu <= 2).
 				// Along the 1-code (1/876) chromatic G step crossing y = 1.0, F(G) = (c0 + (1 - c0) * s(u)) * G has exact
 				// product-rule Lipschitz upper bound crossBoundCodes = (1 - c0) * (1.5 / (highest - 1)) * highest + 1.0
@@ -1640,14 +1707,25 @@ namespace VideoProcessorTest
 			using Rgb = std::array<double, 3>;
 			const double eotf = 2.2, knee = 0.08;
 			auto spow = [](double v, double e) { return (v < 0.0 ? -1.0 : 1.0) * std::pow(std::abs(v), e); };
+			// OWNER 11-29 ~10:00 option 2 (A4): the knee width the shader uses at gain g (knee_at): min(knee, a (g - 1)),
+			// a = 1 / (ln(knee / eps) - 1), eps = one 10-bit limited code below white in the gain domain.
+			auto kneeAt = [](double g, double kn, double domain, double e) {
+				if (!(kn > 1e-4)) return kn;
+				const double eps = domain > 0.5 ? 1.0 - std::pow(1.0 - 1.0 / 876.0, e) : 1.0 / 876.0;
+				const double l = std::log(kn / eps) - 1.0;
+				return std::min(kn, (l > 1e-3 ? 1.0 / l : 1e9) * (g - 1.0));
+			};
 			auto curve = [&](double v, double g, double b, double domain)
 			{
 				v = spow(v, b);
 				if (g == 1.0) return v;
 				double x = domain > 0.5 ? spow(v, eotf) : v;
 				x *= g;
-				if (g > 1.0 && x >= 1.0 - knee)
-					x = 1.0 - knee + knee * (1.0 - std::exp(-(x - (1.0 - knee)) / knee));
+				const double kk = kneeAt(g, knee, domain, eotf);
+				if (g > 1.0 && !(kk > 1e-4))
+					x = std::min(x, 1.0);
+				else if (g > 1.0 && x >= 1.0 - kk)
+					x = 1.0 - kk + kk * (1.0 - std::exp(-(x - (1.0 - kk)) / kk));
 				return domain > 0.5 ? spow(x, 1.0 / eotf) : x;
 			};
 			auto luma = [](const Rgb& c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
@@ -1661,6 +1739,32 @@ namespace VideoProcessorTest
 				const double d = std::fmod(std::abs(hueDegrees(a) - hueDegrees(b)), 360.0);
 				return std::min(d, 360.0 - d);
 			};
+			// The owner's gain < 1 true-WTW law (OD 2026-11-21 14:44 "follow compensated white; no step", 22:48 LED-up
+			// smoothing; the law at 57f9a545a, kept exactly by A4): p = white, s = the C1 Hermite of
+			// u = (max(o) - 1) / (ceiling - 1) (1 within one binary16 ULP of the ceiling, so code 1019 stays exact),
+			// c = mix(C(1), 1, s), the excursion (o - 1) scaled by f = c, then shortened by one factor k only as far as
+			// keeps every channel inside the encodable range (codes 4..1019).
+			auto wtwFollowWhite = [&](const Rgb& o, double g, double b, double domain) -> Rgb
+			{
+				const double highest = 955.0 / 876.0, lowest = -60.0 / 876.0;
+				const double over = std::max(0.0, std::max(o[0], std::max(o[1], o[2])) - 1.0);
+				const double u = std::min(std::max(over / (highest - 1.0), 0.0), 1.0);
+				const double s = (over >= (highest - 1.0) - (1.0 / 1024.0)) ? 1.0 : (u * u * (3.0 - 2.0 * u));
+				const double c = curve(1.0, g, b, domain) * (1.0 - s) + s;
+				double k = 1.0;
+				for (int j = 0; j < 3; ++j)
+				{
+					const double e = (o[j] - 1.0) * c;
+					if (e > 1e-6) k = std::min(k, (highest - c) / e);
+					if (e < -1e-6) k = std::min(k, (c - lowest) / -e);
+				}
+				k = std::min(std::max(k, 0.0), 1.0);
+				return { c + k * (o[0] - 1.0) * c, c + k * (o[1] - 1.0) * c, c + k * (o[2] - 1.0) * c };
+			};
+			// Derived tolerance for that law on the FP32 GPU: the law is the in-range curve at white (its FP32 parity bar
+			// is Invariant 1's 2e-5) plus an affine excursion scaled by it (|o - 1| <= 0.09, so <= 0.09 x 2e-5 more), plus
+			// a few FP32 ulps of the affine arithmetic (< 1e-6): 2e-5 x 1.09 + 1e-6 = 2.28e-5, rounded up to 2.3e-5.
+			const double kWtwLawTol = 2.3e-5;
 			auto setParams = [&](double g, double b, double domain)
 			{
 				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "boost", b));
@@ -1776,7 +1880,7 @@ namespace VideoProcessorTest
 			}
 
 			// Invariants 1, 2, 5 across the full 42,875-colour lattice at gain < 1, gain == 1, gain > 1 (both domains).
-			double worstInRange = 0.0, worstWtwBtb = 0.0, worstHue = 0.0;
+			double worstInRange = 0.0, worstWtwBtb = 0.0, worstHue = 0.0, worstBtbExact = 0.0, worstWtwExact = 0.0, worstWtwLaw = 0.0;
 			int inRangeCount = 0, wtwBtbCount = 0, hueCheckedCount = 0;
 			for (const double domain : { 0.0, 1.0 })
 				for (const double g : { 0.6, 0.8, 1.0, 1.3 })
@@ -1802,46 +1906,26 @@ namespace VideoProcessorTest
 						}
 						else if (!(y > 0.0) || allBelow)
 						{
+							// True BTB: the input bit for bit at every gain (OD 2026-11-21 14:38).
 							++wtwBtbCount;
 							for (int k = 0; k < 3; ++k)
-								worstWtwBtb = std::max(worstWtwBtb, std::abs(got[k] - o[k]));
+								worstBtbExact = std::max(worstBtbExact, std::abs(got[k] - o[k]));
 						}
 						else if (y > 1.0 || allAbove)
 						{
 							++wtwBtbCount;
-							// S4-H1 model-free physical invariants (no verbatim copy of GLSL's Hermite or 1/1024 snap):
-							// (a) exact identity at gain == 1.0 or at/above extended_ceiling (955/876);
-							// (b) zero hue twist (<= 0.05 deg) on chromatic WTW and exact neutrality on grey WTW;
-							// (c) every channel stays strictly inside the physical convex hull between the white-edge tangent
-							//     continuation (clamped to [extended_floor, extended_ceiling]) and raw WTW identity o[k].
-							const double highest = 955.0 / 876.0;
-							const double lowest = -60.0 / 876.0;
-							const double maxO = std::max(o[0], std::max(o[1], o[2]));
-							if (g == 1.0 || maxO >= highest - 1e-6)
+							// A4 (colour HIGH-1, triage S1): restores the exactness that e52e607db relaxed to a "physical bound".
+							// gain >= 1: the input bit for bit (the hook returns `original`); gain < 1: the follow-white law.
+							if (g >= 1.0)
 							{
 								for (int k = 0; k < 3; ++k)
-									worstWtwBtb = std::max(worstWtwBtb, std::abs(got[k] - o[k]));
+									worstWtwExact = std::max(worstWtwExact, std::abs(got[k] - o[k]));
 							}
 							else
 							{
-								const double c0 = curve(1.0, g, 1.0, domain);
-								const double f0 = g < 1.0 ? c0 : 1.0;
-								double kClamp = 1.0;
+								const Rgb want = wtwFollowWhite(o, g, 1.0, domain);
 								for (int k = 0; k < 3; ++k)
-								{
-									const double e0 = (o[k] - 1.0) * f0;
-									if (e0 > 1e-6) kClamp = std::min(kClamp, (highest - c0) / e0);
-									if (e0 < -1e-6) kClamp = std::min(kClamp, (c0 - lowest) / (-e0));
-								}
-								kClamp = std::min(std::max(kClamp, 0.0), 1.0);
-								for (int k = 0; k < 3; ++k)
-								{
-									const double edgeCont = c0 + kClamp * (o[k] - 1.0) * f0;
-									const double lo = std::min(edgeCont, o[k]);
-									const double hi = std::max(edgeCont, o[k]);
-									if (got[k] < lo) worstWtwBtb = std::max(worstWtwBtb, lo - got[k]);
-									if (got[k] > hi) worstWtwBtb = std::max(worstWtwBtb, got[k] - hi);
-								}
+									worstWtwLaw = std::max(worstWtwLaw, std::abs(got[k] - want[k]));
 								const double chroma = std::max({ std::abs(o[0] - y), std::abs(o[1] - y), std::abs(o[2] - y) });
 								if (chroma >= 0.02)
 									worstHue = std::max(worstHue, hueError(o, got));
@@ -1867,8 +1951,156 @@ namespace VideoProcessorTest
 					L" (want 216000), wtwBtb=" + std::to_wstring(wtwBtbCount) +
 					L" (want 5176), hueChecked=" + std::to_wstring(hueCheckedCount) + L" (want 91368)").c_str());
 			Assert::IsTrue(worstInRange <= 2e-5, (L"Invariant 1 failed: in-range diff " + std::to_wstring(worstInRange)).c_str());
-			Assert::IsTrue(worstWtwBtb <= 1e-5, (L"Invariant 2 failed: true WTW/BTB physical bound diff " + std::to_wstring(worstWtwBtb)).c_str());
+			// Invariant 2 (A4, colour HIGH-1 / triage S1, OD 2026-11-21 14:38 / 14:44 / 22:48): true BTB exact at every
+			// gain; true WTW exact at every gain >= 1; true WTW at gain < 1 on the Hermite follow-white law.
+			Assert::IsTrue(worstBtbExact == 0.0, (L"Invariant 2 failed: true BTB not bit-exact, diff " + std::to_wstring(worstBtbExact)).c_str());
+			Assert::IsTrue(worstWtwExact == 0.0, (L"Invariant 2 failed: true WTW at gain >= 1 not bit-exact, diff " + std::to_wstring(worstWtwExact)).c_str());
+			Assert::IsTrue(worstWtwLaw <= kWtwLawTol, (L"Invariant 2 failed: true WTW at gain < 1 off the follow-white law by " +
+				std::to_wstring(worstWtwLaw) + L" > " + std::to_wstring(kWtwLawTol)).c_str());
+			Assert::IsTrue(worstWtwBtb <= 1e-5, (L"Invariant 2 failed: grey WTW at gain < 1 not neutral, diff " + std::to_wstring(worstWtwBtb)).c_str());
 			Assert::IsTrue(worstHue <= 0.5, (L"Invariant 5 failed: worst hue error " + std::to_wstring(worstHue) + L" deg > 0.5 deg").c_str());
+			// A4 owner table (OWNER 11-29 ~10:00, option 2): near-white greys 900/920/930/940/941 (10-bit limited) at gains
+			// 1, 1.0001, 1.01 .. 1.08, compensate domain with the production eotf 2.41 and knee 0.08, logged in codes; each
+			// must match the CPU law (curve at eotf 2.41, wtw exact) within 0.05 code.
+			{
+				std::wstring table = L"A4 owner table (WARP, codes 900/920/930/940/941):";
+				double worstTable = 0.0;
+				for (const double g : { 1.0, 1.0001, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 1.07, 1.08 })
+				{
+					setParams(g, 1.0, 1.0);
+					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "compensation_eotf", 2.41));
+					const int tableCodes[] = { 900, 920, 930, 940, 941 };
+					std::vector<float> in;
+					for (const int c : tableCodes)
+						for (int k = 0; k < 4; ++k)
+							in.push_back(k < 3 ? static_cast<float>((c - 64.0) / 876.0) : 1.0f);
+					const std::vector<float> out = renderBatch(5, 1, in);
+					table += L" g " + std::to_wstring(g) + L":";
+					for (int i = 0; i < 5; ++i)
+					{
+						const double vin = in[static_cast<size_t>(i) * 4];
+						double want = vin;
+						if (vin <= 1.0 && g != 1.0)
+						{
+							double x = std::pow(vin, 2.41) * g;
+							const double kk = kneeAt(g, knee, 1.0, 2.41);
+							x = !(kk > 1e-4) ? std::min(x, 1.0) : (x >= 1.0 - kk ? 1.0 - kk + kk * (1.0 - std::exp(-(x - (1.0 - kk)) / kk)) : x);
+							want = std::pow(x, 1.0 / 2.41);
+						}
+						worstTable = std::max(worstTable, 876.0 * std::abs(out[static_cast<size_t>(i) * 4] - want));
+						table += L" " + std::to_wstring(64.0 + 876.0 * out[static_cast<size_t>(i) * 4]);
+					}
+					table += L";";
+				}
+				Logger::WriteMessage((table + L"\n").c_str());
+				Assert::IsTrue(worstTable <= 0.05, (L"A4 owner table: GPU off the CPU law by " + std::to_wstring(worstTable) + L" codes").c_str());
+			}
+
+			// A4 knee onset (for LedController.cpp's highlight cap, which tests against the fixed 1 - knee): the shader's
+			// knee width knee_at(g) never exceeds the configured knee, so nothing below 1 - knee (in the gain domain, after
+			// the gain) is ever compressed, at any gain. Grey inputs placed 1e-3 below 1 - knee after the gain must leave
+			// as the plain gain (curve without knee) within the Invariant 1 bar (2e-5).
+			{
+				double worstOnset = 0.0;
+				for (const double domain : { 0.0, 1.0 })
+					for (const double g : { 1.0001, 1.01, 1.02, 1.05, 1.1, 1.19, 1.3, 2.0, 4.0 })
+					{
+						setParams(g, 1.0, domain);
+						const double xOut = 1.0 - knee - 1e-3;
+						const double v = domain > 0.5 ? std::pow(xOut / g, 1.0 / eotf) : xOut / g;
+						const std::vector<float> in = { static_cast<float>(v), static_cast<float>(v), static_cast<float>(v), 1.0f };
+						const std::vector<float> out = renderBatch(1, 1, in);
+						const double vf = static_cast<float>(v);
+						const double plain = domain > 0.5 ? std::pow(std::pow(vf, eotf) * g, 1.0 / eotf) : vf * g;
+						worstOnset = std::max(worstOnset, std::abs(out[0] - plain));
+					}
+				Assert::IsTrue(worstOnset <= 2e-5, (L"A4 knee onset: a value below 1 - knee was compressed (" +
+					std::to_wstring(worstOnset) + L"); LedController's fixed 1 - knee threshold would no longer be safe").c_str());
+			}
+
+			// A4 code lattice (colour HIGH-1, triage S1; OD 2026-11-21 14:38 / 14:44 / 22:48). Limited-range codes at
+			// 10 bits and their 8- and 12-bit equivalents, every triple of them (greys included), gains 0.8 .. 16 (the
+			// //!PARAM maximum) in both domains, boost off and on. Every true BTB pixel (luma <= 0 or all channels
+			// below black) leaves the hook bit for bit at every gain; every true WTW pixel (luma > 1 or all channels
+			// above white) leaves it bit for bit at every gain >= 1; below gain 1 it follows the compensated white
+			// (wtwFollowWhite) within kWtwLawTol.
+			{
+				struct Depth { const wchar_t* name; double black, range; std::vector<int> codes; };
+				const Depth depths[] = {
+					{ L"10-bit", 64.0, 876.0, { 0, 4, 63, 64, 940, 941, 945, 960, 1019, 1023 } },
+					{ L"8-bit", 16.0, 219.0, { 0, 1, 15, 16, 235, 236, 237, 240, 254, 255 } },
+					{ L"12-bit", 256.0, 3504.0, { 0, 16, 252, 256, 3760, 3764, 3780, 3840, 4076, 4092 } } };
+				const double latticeGains[] = { 0.8, 0.95, 1.0, 1.0001, 1.02, 1.05, 1.2, 1.5, 2.0, 16.0 };
+				double worstCodeBtb = 0.0, worstCodeWtw = 0.0, worstCodeLaw = 0.0;
+				int codeBtb = 0, codeWtwExact = 0, codeWtwLaw = 0;
+				std::wstring codeWorst;
+				for (const Depth& d : depths)
+				{
+					std::vector<Rgb> px;
+					for (int r : d.codes) for (int gc : d.codes) for (int bc : d.codes)
+						px.push_back({ (r - d.black) / d.range, (gc - d.black) / d.range, (bc - d.black) / d.range });
+					const int w = 40, h = static_cast<int>((px.size() + w - 1) / w);
+					std::vector<float> rgba(static_cast<size_t>(w) * h * 4, 0.0f);
+					for (size_t i = 0; i < px.size(); ++i)
+					{
+						for (int k = 0; k < 3; ++k)
+							rgba[i * 4 + k] = static_cast<float>(px[i][k]);
+						rgba[i * 4 + 3] = 1.0f;
+					}
+					for (const double b : { 1.0, 2.2 / 2.4 })
+						for (const double domain : { 0.0, 1.0 })
+							for (const double g : latticeGains)
+							{
+								setParams(g, b, domain);
+								const std::vector<float> out = renderBatch(w, h, rgba);
+								for (size_t i = 0; i < px.size(); ++i)
+								{
+									const Rgb o = { rgba[i * 4 + 0], rgba[i * 4 + 1], rgba[i * 4 + 2] };
+									const Rgb got = { out[i * 4 + 0], out[i * 4 + 1], out[i * 4 + 2] };
+									const double y = luma(o);
+									const bool allBelow = o[0] < 0.0 && o[1] < 0.0 && o[2] < 0.0;
+									const bool anyAbove = o[0] > 1.0 || o[1] > 1.0 || o[2] > 1.0;
+									const bool allAbove = o[0] > 1.0 && o[1] > 1.0 && o[2] > 1.0;
+									const bool anyBelow = o[0] < 0.0 || o[1] < 0.0 || o[2] < 0.0;
+									double diff = 0.0;
+									const std::wstring where = std::wstring(d.name) + L" (" + std::to_wstring(o[0]) + L", " +
+										std::to_wstring(o[1]) + L", " + std::to_wstring(o[2]) + L") gain " + std::to_wstring(g) +
+										L" boost " + std::to_wstring(b) + L" domain " + std::to_wstring(static_cast<int>(domain));
+									if (anyBelow && (!(y > 0.0) || allBelow))
+									{
+										++codeBtb;
+										for (int k = 0; k < 3; ++k) diff = std::max(diff, std::abs(got[k] - o[k]));
+										if (diff > worstCodeBtb) { worstCodeBtb = diff; codeWorst = L"BTB " + where; }
+									}
+									else if (anyAbove && (y > 1.0 || allAbove))
+									{
+										if (g >= 1.0)
+										{
+											++codeWtwExact;
+											for (int k = 0; k < 3; ++k) diff = std::max(diff, std::abs(got[k] - o[k]));
+											if (diff > worstCodeWtw) { worstCodeWtw = diff; codeWorst = L"WTW " + where; }
+										}
+										else
+										{
+											++codeWtwLaw;
+											const Rgb want = wtwFollowWhite(o, g, b, domain);
+											for (int k = 0; k < 3; ++k) diff = std::max(diff, std::abs(got[k] - want[k]));
+											worstCodeLaw = std::max(worstCodeLaw, diff);
+										}
+									}
+								}
+							}
+				}
+				Logger::WriteMessage((L"A4 code lattice: true BTB " + std::to_wstring(codeBtb) + L" worst " + std::to_wstring(worstCodeBtb) +
+					L", true WTW gain >= 1 " + std::to_wstring(codeWtwExact) + L" worst " + std::to_wstring(worstCodeWtw) +
+					L", true WTW gain < 1 " + std::to_wstring(codeWtwLaw) + L" worst law diff " + std::to_wstring(worstCodeLaw) + L"\n").c_str());
+				Assert::IsTrue(codeBtb > 0 && codeWtwExact > 0 && codeWtwLaw > 0, L"A4 code lattice: a class is empty");
+				Assert::IsTrue(worstCodeBtb == 0.0 && worstCodeWtw == 0.0,
+					(L"A4 code lattice: true BTB/WTW not bit-exact (worst BTB " + std::to_wstring(worstCodeBtb) + L", WTW " +
+						std::to_wstring(worstCodeWtw) + L" at " + codeWorst + L")").c_str());
+				Assert::IsTrue(worstCodeLaw <= kWtwLawTol,
+					(L"A4 code lattice: true WTW at gain < 1 off the follow-white law by " + std::to_wstring(worstCodeLaw)).c_str());
+			}
 
 			// S4-H1 Model-Free 1,024-Sample GPU Differential & Boundary Sweep across [0.996, highest + 0.004]:
 			// Verifies C0 continuity across 1.0 and extended_ceiling (including the 1/1024 snap), C1 tangent matching at 1.0+,
@@ -1925,6 +2157,26 @@ namespace VideoProcessorTest
 						}
 						Assert::IsTrue(snapCount >= 4 && ceilCount >= 32, L"S4-H1 sweep: snap and ceiling bands must be populated");
 						const double c0Sweep = curve(1.0, g, 1.0, domain);
+						if (g > 1.0)
+						{
+							// A4 (colour HIGH-1; OD 2026-11-21 14:38 / 14:42): at gain > 1 every x > 1 is true WTW and leaves the hook
+							// bit for bit, x itself (no ceiling clamp, as at gain == 1), while x <= 1 keeps the in-range curve. The only
+							// step is therefore at x = 1: the gap 1 - C(1) the rule implies, plus at most one sample of slope <= 1 (dx)
+							// and the FP32 parity bar (2e-5). The interior is the identity (its d2 is checked below).
+							double maxWtwIdentityErr = 0.0;
+							for (int i = 0; i < kSweepN; ++i)
+								if (sweepRgba[static_cast<size_t>(i) * 4u] > 1.0f)
+									maxWtwIdentityErr = std::max(maxWtwIdentityErr, std::abs(static_cast<double>(sweepOut[static_cast<size_t>(i) * 4u]) -
+										static_cast<double>(sweepRgba[static_cast<size_t>(i) * 4u])));
+							Assert::IsTrue(maxWtwIdentityErr == 0.0,
+								(L"A4 sweep: true WTW at gain > 1 not bit-exact (" + std::to_wstring(maxWtwIdentityErr) + L")").c_str());
+							const double maxGap = (1.0 - c0Sweep) + dx + 2e-5;
+							Assert::IsTrue(maxAdjStep <= maxGap,
+								(L"A4 sweep: step at white > 1 - C(1) + dx (" + std::to_wstring(maxAdjStep) + L" > " + std::to_wstring(maxGap) + L")").c_str());
+							Assert::IsTrue(maxInteriorD2 <= 5e-5,
+								(L"S4-H1 sweep: interior curvature kink |d2y| > 5e-5 (" + std::to_wstring(maxInteriorD2) + L")").c_str());
+							continue;
+						}
 						const double maxStep = (std::abs(1.0 - c0Sweep) * (1.5 / (highest - 1.0)) * highest + 1.0) * dx + 1.8e-4;
 						Assert::IsTrue(maxAdjStep <= maxStep,
 							(L"S4-H1 sweep: C0 step cliff > " + std::to_wstring(maxStep) + L" (" + std::to_wstring(maxAdjStep) + L")").c_str());
@@ -1969,7 +2221,8 @@ namespace VideoProcessorTest
 			// (both boost off and boost on, both domains). With knee = 0.0 (disabling the g > 1 soft_knee highlight
 			// rolloff, which intentionally activates at g > 1 and leaves min(x, 1.0) continuous at g == 1.0), this
 			// directly pins GEM-LED-UP-SMOOTH's eff_gain / f branch switch to <= 5e-4 across all 42,875 colours.
-			double worstGainJump = 0.0;
+			// A4 (c16bab58a): the same crossing is also measured with the PRODUCTION knee 0.08 (4b below).
+			double worstGainJump = 0.0, worstGainJumpKnee = 0.0, lawGainJumpKnee = 0.0;
 			for (const double b : { 1.0, 2.2 / 2.4 })
 				for (const double domain : { 0.0, 1.0 })
 				{
@@ -1979,14 +2232,37 @@ namespace VideoProcessorTest
 					setParams(1.0 + 1e-4, b, domain);
 					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "knee", 0.0));
 					const std::vector<float> above = renderBatch(kTexW, kTexH, latticeRgba);
+					setParams(1.0 - 1e-4, b, domain);
+					const std::vector<float> belowKnee = renderBatch(kTexW, kTexH, latticeRgba);
+					setParams(1.0 + 1e-4, b, domain);
+					const std::vector<float> aboveKnee = renderBatch(kTexW, kTexH, latticeRgba);
 					for (int i = 0; i < kTotal; ++i)
+					{
+						const Rgb o = latticeRgb[i];
+						const bool inRange = o[0] >= 0.0 && o[0] <= 1.0 && o[1] >= 0.0 && o[1] <= 1.0 && o[2] >= 0.0 && o[2] <= 1.0;
 						for (int k = 0; k < 3; ++k)
+						{
+							const size_t at = static_cast<size_t>(i) * 4 + k;
 							worstGainJump = std::max(worstGainJump,
-								std::abs(static_cast<double>(above[static_cast<size_t>(i) * 4 + k]) -
-									static_cast<double>(below[static_cast<size_t>(i) * 4 + k])));
+								std::abs(static_cast<double>(above[at]) - static_cast<double>(below[at])));
+							worstGainJumpKnee = std::max(worstGainJumpKnee,
+								std::abs(static_cast<double>(aboveKnee[at]) - static_cast<double>(belowKnee[at])));
+							if (inRange)
+								lawGainJumpKnee = std::max(lawGainJumpKnee,
+									std::abs(curve(o[k], 1.0 + 1e-4, b, domain) - curve(o[k], 1.0 - 1e-4, b, domain)));
+						}
+					}
 				}
 			Assert::IsTrue(worstGainJump <= 5e-4,
 				(L"Invariant 4 failed: gain 1-eps -> 1+eps pulse " + std::to_wstring(worstGainJump) + L" > 5e-4").c_str());
+			// Invariant 4b (A4, waiver check c16bab58a; OWNER 11-29 ~10:00 option 2): the same crossing with the
+			// PRODUCTION knee 0.08. The knee now engages continuously (knee_at), so the bar is the knee-0 bar above,
+			// 5e-4 (0.44 code), with no exception. At 57f9a545a the knee engaged at once: 10.7 codes at white (red).
+			Logger::WriteMessage((L"A4 Invariant 4b: gain 1-eps -> 1+eps with knee 0.08: GPU " + std::to_wstring(worstGainJumpKnee) +
+				L", CPU knee law " + std::to_wstring(lawGainJumpKnee) + L" (codes x876: " + std::to_wstring(876.0 * worstGainJumpKnee) + L")\n").c_str());
+			Assert::IsTrue(worstGainJumpKnee <= 5e-4 && lawGainJumpKnee <= 5e-4,
+				(L"Invariant 4b failed: gain 1-eps -> 1+eps with the production knee 0.08 steps by " + std::to_wstring(worstGainJumpKnee) +
+					L" (CPU knee law " + std::to_wstring(lawGainJumpKnee) + L") > 5e-4").c_str());
 
 			// Invariant 3 + In-Test Negative Control: fine +-1 code (1/876) contour crossings across BOTH y = 1.0
 			// and max(o) = 1.0 for 3,932 saturated hue pairs rendered directly through the real GPU shader at gain = 0.6!
