@@ -758,6 +758,7 @@ namespace Gpu
 		void Release(pl_gpu gpu)
 		{
 			ResetCarry(gpu);
+			lastLumaDiagFlagsTex_ = nullptr;
 			if (gpu != nullptr)
 			{
 				DestroyPrivateScratch(gpu);
@@ -1165,7 +1166,9 @@ namespace Gpu
 		pl_tex LastLumaCellWeightsTex() const { return outLumaCellWeightsTex_; }
 		pl_tex LastLumaCellDiagCTex() const { return outLumaCellDiagCTex_; }
 		pl_tex LastLumaMotionGateTex() const { return outLumaMotionGateTex_; }
-		pl_tex LastLumaCellDiagFlagsTex() const { return outDiagFlagsTex_; } // TD pkg G2 (engine copy; null until a frame ran)
+		// TD pkg G2 (audit SHOULD-1): the diag flags written by the LAST frame (caller-supplied diagFlagsTex or the engine copy);
+		// null when that frame abstained (resync, flash, seed, failure), so a caller can never hand stale luma cells to chroma.
+		pl_tex LastLumaCellDiagFlagsTex() const { return lastLumaDiagFlagsTex_; }
 		int LastLumaActiveRefCount() const { return lastLumaActiveRefCount_; }
 		int LastLumaRefRole(int slot) const { return (slot >= 0 && slot < 3) ? lastLumaRefRoles_[slot] : -1; }
 
@@ -1243,6 +1246,7 @@ namespace Gpu
 			out.usedExternalBandMemo = false;
 			out.externalBandMemoRejected = false;
 			out.lumaCellDiagFlagsTex = nullptr;     // TD pkg G2: set only when this frame's diag flags were written
+			lastLumaDiagFlagsTex_ = nullptr;
 			out.succeeded = false;
 			out.lastError.clear();
 			out.tdMaps.clear();
@@ -2136,6 +2140,7 @@ namespace Gpu
 			// TD pkg G2 (H1 a): the per-cell diag flags this frame wrote (.x == 1 = luma focus change), GPU-resident, for
 			// ChromaGpuInput::lumaCellDiagFlagsTex; no readback (the zero-copy path has no CPU focusChangeCells).
 			out.lumaCellDiagFlagsTex = (out.diagFlagsTex != nullptr) ? out.diagFlagsTex : outDiagFlagsTex_;
+			lastLumaDiagFlagsTex_ = out.lumaCellDiagFlagsTex;
 			if (out.readbackCellDiagnostics)
 				out.tdMaps = std::move(oc.tdMaps);
 			out.succeeded = true;
@@ -2155,6 +2160,7 @@ namespace Gpu
 			lastDispatchCount_ = 0;
 			scratchShort_ = false;
 			lastError_.clear();
+			lastLumaDiagFlagsTex_ = nullptr;        // TD pkg G2: set below only when the core wrote this frame's flags
 
 			const int w = in.receivedY.w;
 			const int h = in.receivedY.h;
@@ -2865,6 +2871,7 @@ namespace Gpu
 			if (anyBoundEngaged && standIns != nullptr)
 				standIns->Engage(StandInKind::TransformUnknownBound);
 
+			lastLumaDiagFlagsTex_ = outDiagFlagsTex_; // TD pkg G2: the core wrote this frame's flags (p.outDiagFlagsTex)
 			res.succeeded = true;
 			return res;
 		}
@@ -6585,6 +6592,7 @@ float td_fine_hp_warp_gain(vec2 mv)
 		pl_tex outDeltaTex_ = nullptr;
 		pl_tex outTdMapsTex_ = nullptr;
 		pl_tex outDiagFlagsTex_ = nullptr;
+		pl_tex lastLumaDiagFlagsTex_ = nullptr;  // TD pkg G2: this frame's written diag flags (null after an abstain)
 		pl_tex outGuardCellTex_ = nullptr;
 		pl_tex outWarpDiagTex_ = nullptr;
 		pl_tex outLumaCellWeightsTex_ = nullptr;

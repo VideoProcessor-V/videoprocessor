@@ -6092,7 +6092,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const ChromaFocusPlan focusPlan = ResolveChromaFocusPlan(
 				cfg_, coarseOnly, in.explicitFocusChangeCells != nullptr, explicitFocusValidGpu, lumaFocusValidGpu, leanFocusReuseGpu);
 			EngageChromaFocusPlanStandIns(focusPlan, leanFocusReuseGpu, K > 0, standIns);
-			if (in.lumaCellDiagFlagsTex != nullptr && !lumaFocusTexValid && standIns != nullptr)
+			// TD pkg G2 (audit SHOULD-2): only when the plan wants the luma cells (as the CPU, which has no texture input).
+			if (in.lumaCellDiagFlagsTex != nullptr && !lumaFocusTexValid && standIns != nullptr &&
+			    focusPlan.source != ChromaFocusChangeSource::Own && !focusPlan.useExplicit)
 				standIns->Engage(StandInKind::ChromaFocusMapAbsent, "TdV2ChromaGpuEngine lumaCellDiagFlagsTex wrong size or not sampleable");
 			if (focusPlan.useLuma)
 			{
