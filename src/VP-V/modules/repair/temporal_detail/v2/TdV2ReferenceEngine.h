@@ -844,10 +844,13 @@ namespace TdV2
 
 		auto cellFocusRatio = [&](const ThreeBandPlanes& b, int cx, int cy, double& outTotalEnergy, double& outM2) -> double
 		{
-			const int x0 = (std::max)(ar.x0, cx * cellPx);
-			const int y0 = (std::max)(ar.y0, cy * cellPx);
-			const int x1 = (std::min)(ar.x1, (cx + 1) * cellPx);
-			const int y1 = (std::min)(ar.y1, (cy + 1) * cellPx);
+			// TD pkg G2 (M1): an explicit per-cell pixel set (coded chroma) replaces the square cellPx grid when supplied.
+			const FocusCellPixelRanges* pr = cellPixelRanges;
+			const size_t rx = static_cast<size_t>(cx), ry = static_cast<size_t>(cy);
+			const int x0 = (std::max)(ar.x0, pr ? (rx < pr->x0.size() ? pr->x0[rx] : 0) : cx * cellPx);
+			const int y0 = (std::max)(ar.y0, pr ? (ry < pr->y0.size() ? pr->y0[ry] : 0) : cy * cellPx);
+			const int x1 = (std::min)(ar.x1, pr ? (rx < pr->x1.size() ? pr->x1[rx] : 0) : (cx + 1) * cellPx);
+			const int y1 = (std::min)(ar.y1, pr ? (ry < pr->y1.size() ? pr->y1[ry] : 0) : (cy + 1) * cellPx);
 			double e2 = 0.0, e3 = 0.0;
 			size_t cnt = 0;
 			for (int y = y0; y < y1; ++y)
@@ -1117,8 +1120,8 @@ namespace TdV2
 		std::vector<uint8_t> bokehFineSkipCells;
 		size_t focusStandInFeedCells = 0;
 		// TD pkg G (CHR-MEDIUM-3 option b): per-cell luma rack-focus change (FocusCellInfo::focusChange, incl. an explicit
-		// luma map), always filled when the engine runs. With Config::chromaFollowsLumaFocusChange the caller passes it as
-		// ChromaProcessInput / ChromaGpuInput::explicitFocusChangeCells (then neither chroma engine runs its own detector).
+		// luma map), always filled when the engine runs. Under Config::chromaFocusChangeSource LumaOrChroma / FollowLuma
+		// (and lean luma reuse) the caller passes it as ChromaProcessInput / ChromaGpuInput::lumaFocusChangeCells (TD pkg G2).
 		std::vector<uint8_t> focusChangeCells;
 
 		// Step-0 harness diagnostics, filled only when FrameProcessInput::exportCellDiagnostics (else empty):

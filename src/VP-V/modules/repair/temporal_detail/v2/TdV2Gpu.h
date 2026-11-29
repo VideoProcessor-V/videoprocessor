@@ -76,7 +76,8 @@ namespace Gpu
 		size_t guardViolationCells = 0;
 		size_t focusVetoCells = 0;
 		// TD pkg G: GPU twin of FrameProcessResult::focusChangeCells (per-cell luma rack-focus change; filled from the
-		// cell-diagnostic readback, cell_diag_flags.x == 1).
+		// cell-diagnostic readback, cell_diag_flags.x == 1). TD pkg G2: EMPTY on the zero-copy path (no readback): hand the
+		// chroma engine GpuFrameOutput::lumaCellDiagFlagsTex instead.
 		std::vector<uint8_t> focusChangeCells;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -1241,6 +1242,7 @@ namespace Gpu
 			out.scratchShort = false;
 			out.usedExternalBandMemo = false;
 			out.externalBandMemoRejected = false;
+			out.lumaCellDiagFlagsTex = nullptr;     // TD pkg G2: set only when this frame's diag flags were written
 			out.succeeded = false;
 			out.lastError.clear();
 			out.tdMaps.clear();
@@ -1389,7 +1391,17 @@ namespace Gpu
 				const int hHalfCheck = (h + 1) / 2;
 				const bool dimFull = (mp.w == w && mp.h == h);
 				const bool dimHalf = (HalfResLowBandSplitActive(cfg_) && mp.w == wHalfCheck && mp.h == hHalfCheck);
-				if (!fmtOk || !(dimFull || dimHalf))
+				// TD pkg G2 (M6): RealTime with the SC-05 field off runs full-res bands; a wHalf x hHalf memo is then a
+				// mismatch to bypass (visible BandMemoW2), symmetric with the full-res memo in compact mode below.
+				const bool dimHalfFieldOff = (cfg_.preset == Preset::RealTime && !HalfResLowBandSplitActive(cfg_) &&
+				                              mp.w == wHalfCheck && mp.h == hHalfCheck && !dimFull);
+				if (fmtOk && dimHalfFieldOff)
+				{
+					effCurLowBandTex = nullptr;
+					if (standIns != nullptr)
+						standIns->Engage(StandInKind::BandMemoW2, "TdV2GpuEngine::ProcessFrameGpu half-res curLowBandTex bypassed (RealTime, enableHalfResLowBandSplit false: full-res bands)");
+				}
+				else if (!fmtOk || !(dimFull || dimHalf))
 				{
 					out.externalBandMemoRejected = true;
 					if (standIns != nullptr)
@@ -2121,6 +2133,9 @@ namespace Gpu
 				out.lumaCellDiagCTex = outLumaCellDiagCTex_;
 			if (out.lumaMotionGateTex == nullptr && outLumaMotionGateTex_ != nullptr)
 				out.lumaMotionGateTex = outLumaMotionGateTex_;
+			// TD pkg G2 (H1 a): the per-cell diag flags this frame wrote (.x == 1 = luma focus change), GPU-resident, for
+			// ChromaGpuInput::lumaCellDiagFlagsTex; no readback (the zero-copy path has no CPU focusChangeCells).
+			out.lumaCellDiagFlagsTex = (out.diagFlagsTex != nullptr) ? out.diagFlagsTex : outDiagFlagsTex_;
 			if (out.readbackCellDiagnostics)
 				out.tdMaps = std::move(oc.tdMaps);
 			out.succeeded = true;

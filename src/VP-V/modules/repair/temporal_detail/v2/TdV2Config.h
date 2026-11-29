@@ -475,17 +475,18 @@ namespace TdV2
 		//     StandInKind::FocusStandInFeed; replaced by the kFocusMap adapter after the W6 rebase.
 		//   - bokehMatchKeepsMid (default false): with bokehMatchDelta > 0 and skipFineBandInBokeh, an out-of-focus current
 		//     cell keeps M (H vetoed, Layer-4 add-back skipped) instead of L only. BokehMode::LowMidCellOnly implies it.
-		//   - enableChromaRackFocusFallback (default true): chroma's own CHR-MEDIUM-3 rack-focus veto on coded Cb/Cr when
-		//     no explicitFocusChangeCells is supplied (CPU + GPU). false = no chroma-side rack-focus veto.
+		//   - enableChromaRackFocusFallback (default true): the chroma-side rack-focus veto on coded Cb/Cr when no valid
+		//     explicitFocusChangeCells map is supplied (CPU + GPU); its cells come from chromaFocusChangeSource (TD pkg G2:
+		//     the chroma's own CHR-MEDIUM-3 D3 detector, the luma focus-change cells, or both). false = no chroma-side veto.
 		bool enableFocusStandInFeed = false;
 		bool bokehMatchKeepsMid = false;
 		bool enableChromaRackFocusFallback = true;
-		// TD package G (CHR-MEDIUM-3 option b, default false = today's behaviour): the CALLER passes the luma engine's per-cell
-		// rack-focus change (FrameProcessResult / GpuProcessResult::focusChangeCells) to the chroma engines as
-		// explicitFocusChangeCells (only while enableChromaRackFocusFallback), so chroma runs no second focus detector.
-		// Read by callers (test fixtures, the Step-0 harness; production: the slot-90 integration after W6).
-		bool chromaFollowsLumaFocusChange = false;
-		ChromaFocusChangeSource chromaFocusChangeSource = ChromaFocusChangeSource::Own; // TD pkg G2 (see the enum)
+		// TD package G2 (replaces G's chromaFollowsLumaFocusChange; read by BOTH chroma engines): Own (default) /
+		// LumaOrChroma / FollowLuma, see the enum. The luma cells reach the chroma engines through their own inputs
+		// (CPU ChromaProcessInput::lumaFocusChangeCells; GPU ChromaGpuInput::lumaCellDiagFlagsTex = GpuFrameOutput::
+		// lumaCellDiagFlagsTex, no readback, or its CPU fallback vector), never through explicitFocusChangeCells.
+		// Production call site: the slot-90 integration after W6. The lead re-decides the default after measurement.
+		ChromaFocusChangeSource chromaFocusChangeSource = ChromaFocusChangeSource::Own;
 
 		// Pass 5 (Lever 2): Active-cell surviving-corner Huber weight renormalization (default OFF so
 		// legacy spatial bilinear stays bit-identical for SOTA-4/SOTA-8; enabled in MakeRealTime4k60Preset).

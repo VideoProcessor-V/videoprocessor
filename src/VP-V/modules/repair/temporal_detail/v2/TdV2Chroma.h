@@ -1926,7 +1926,8 @@ namespace TdV2
 		// TD pkg G2: optional luma focus-change cells (cellsW * cellsH; FrameProcessResult / GpuProcessResult::focusChangeCells),
 		// read under Config::chromaFocusChangeSource LumaOrChroma / FollowLuma and lean luma reuse. Separate from
 		// explicitFocusChangeCells (a caller / master map that replaces detection). Empty or wrong size = no map (visible).
-		const std::vector<uint8_t>* lumaFocusChangeCells = nullptr;
+		const std::vector<uint8_t>* // per-cell flags (cellsW * cellsH), not a sample buffer
+			lumaFocusChangeCells = nullptr;
 
 		// Optional P10g spectral grain PSD shape multipliers (SOTA #6; default 1.0 = white-noise identity).
 		PsdShape psdShape;
@@ -1995,6 +1996,86 @@ namespace TdV2
 		std::vector<uint8_t> focusChangeCells;
 		bool ownFocusDetectorRan = false;
 	};
+
+	// ---- TD pkg G2: one focus-change source plan for BOTH chroma engines (CPU TdV2ChromaEngine, GPU TdV2ChromaGpuEngine) ----
+	// A map is valid only when it covers the cell grid exactly (vector size == cells, texture cw x ch); an empty or
+	// wrong-size map is "no map" (never a silent "no change"). A valid explicit map replaces detection in every mode.
+	// Otherwise, while enableChromaRackFocusFallback (identified grid only), Config::chromaFocusChangeSource picks the cells;
+	// lean luma reuse (chroma takes the luma weights AND enableLeanChromaLumaReuse) runs FollowLuma (no D3 passes: what lean
+	// reuse is for; the luma veto also reaches chroma through the reused weights).
+	struct ChromaFocusPlan
+	{
+		bool useExplicit = false;   // the explicit map is the focus-change map
+		bool useLuma = false;       // OR the luma focus-change cells in
+		bool runOwn = false;        // run the chroma D3 detector (when refs exist)
+		bool explicitInvalid = false;
+		bool lumaMissing = false;   // the mode needs the luma cells and none valid were given
+		bool ownOff = false;        // FollowLuma (selected or lean) with the own detector off
+		ChromaFocusChangeSource source = ChromaFocusChangeSource::Own;
+	};
+
+	inline ChromaFocusPlan ResolveChromaFocusPlan(const Config& cfg, bool coarseOnly, bool explicitPresent, bool explicitValid,
+	                                              bool lumaValid, bool leanReuse)
+	{
+		ChromaFocusPlan p;
+		p.explicitInvalid = explicitPresent && !explicitValid;
+		if (explicitValid)
+		{
+			p.useExplicit = true;
+			return p;
+		}
+		if (coarseOnly || !cfg.enableChromaRackFocusFallback)
+			return p;
+		p.source = leanReuse ? ChromaFocusChangeSource::FollowLuma : cfg.chromaFocusChangeSource;
+		const bool wantLuma = p.source != ChromaFocusChangeSource::Own;
+		p.useLuma = wantLuma && lumaValid;
+		p.lumaMissing = wantLuma && !lumaValid;
+		p.runOwn = (p.source != ChromaFocusChangeSource::FollowLuma) || (p.lumaMissing && !leanReuse);
+		p.ownOff = !p.runOwn;
+		return p;
+	}
+
+	// Engages the plan's visible stand-ins (both engines call this with the same plan).
+	inline void EngageChromaFocusPlanStandIns(const ChromaFocusPlan& p, bool leanReuse, bool hasRefs, StandInRegistry* standIns)
+	{
+		if (standIns == nullptr)
+			return;
+		if (p.explicitInvalid)
+			standIns->Engage(StandInKind::ChromaFocusMapAbsent, "explicitFocusChangeCells empty or wrong size: treated as no map");
+		if (p.lumaMissing)
+			standIns->Engage(StandInKind::ChromaFocusMapAbsent, leanReuse
+				? "lean luma reuse: no valid luma focus-change map (luma veto through the reused weights only)"
+				: "luma focus-change map missing, empty or wrong size: chroma own detector runs");
+		if (p.ownOff && hasRefs)
+			standIns->Engage(StandInKind::ChromaFocusOwnDetectorOff, leanReuse
+				? "lean luma reuse: chroma rack focus follows the luma (own D3 detector off)"
+				: "chromaFocusChangeSource FollowLuma: own D3 detector off");
+	}
+
+	// TD pkg G2 (M1): the coded-pixel ranges of every luma cell column / row by the siting rule used everywhere else
+	// (cell = clamp(max(0, floor(CodedToLuma(c))) / cellPx); the GPU td_coded_to_luma_cell), for EvaluateFocusGuardStandIn.
+	inline FocusCellPixelRanges CodedFocusCellPixelRanges(const SitingSpec& siting, int cW, int cH, int cSubX, int cSubY,
+	                                                      int cellsW, int cellsH, int cellPx)
+	{
+		FocusCellPixelRanges r;
+		auto build = [&](int n, int cells, bool isX, std::vector<int>& lo, std::vector<int>& hi)
+		{
+			lo.assign(static_cast<size_t>((std::max)(0, cells)), 0);
+			hi.assign(static_cast<size_t>((std::max)(0, cells)), 0);
+			for (int c = 0; c < n; ++c)
+			{
+				const double l = isX ? siting.CodedToLumaX(static_cast<double>(c), cSubX) : siting.CodedToLumaY(static_cast<double>(c), cSubY);
+				const int cell = (std::max)(0, (std::min)(cells - 1, (std::max)(0, static_cast<int>(std::floor(l))) / cellPx));
+				const size_t ci = static_cast<size_t>(cell);
+				if (hi[ci] <= lo[ci])
+					lo[ci] = c;
+				hi[ci] = c + 1;
+			}
+		};
+		build(cW, cellsW, true, r.x0, r.x1);
+		build(cH, cellsH, false, r.y0, r.y1);
+		return r;
+	}
 
 	// ---- Stage TD-S4 Coded-Grid Chroma Recovery Engine ----
 	class TdV2ChromaEngine
@@ -2319,11 +2400,25 @@ namespace TdV2
 			// - autoFocusChangeCells: populated in Branch B when explicitFocusChangeCells == nullptr via standalone band-energy focus shift!
 			// - focusChangeCell != 0: vetoes ALL bands (L, M, H -> delta == 0).
 			// - explicitDefocusedCells != 0: H always vetoed; M only under LowMidCellOnly; L under LowBand / LowMid.
+			// TD pkg G2: one focus-source plan (ResolveChromaFocusPlan, shared with the GPU engine); a valid explicit map
+			// replaces detection, an invalid one is "no map"; the luma cells are OR-ed in under LumaOrChroma / FollowLuma / lean.
+			const bool explicitFocusValid = in.explicitFocusChangeCells != nullptr && in.explicitFocusChangeCells->size() == numCells;
+			const bool lumaFocusValid = in.lumaFocusChangeCells != nullptr && in.lumaFocusChangeCells->size() == numCells;
+			const bool coarseOnlyFocus = (in.gridStatus == ChromaGridStatus::Unidentified);
+			const bool leanFocusReuse = !coarseOnlyFocus && cfg_.ChromaReusesLumaWeights() && cfg_.enableLeanChromaLumaReuse &&
+				in.lumaCellWeights != nullptr;
+			const ChromaFocusPlan focusPlan = ResolveChromaFocusPlan(
+				cfg_, coarseOnlyFocus, in.explicitFocusChangeCells != nullptr, explicitFocusValid, lumaFocusValid, leanFocusReuse);
 			std::vector<uint8_t> autoFocusChangeCells;
+			auto isLumaFocusCell = [&](size_t cellIdx) -> bool
+			{
+				return focusPlan.useLuma && (*in.lumaFocusChangeCells)[cellIdx] != 0u;
+			};
 			auto isFocusChangeCell = [&](size_t cellIdx) -> bool
 			{
-				if (in.explicitFocusChangeCells != nullptr && cellIdx < in.explicitFocusChangeCells->size() &&
-				    (*in.explicitFocusChangeCells)[cellIdx] != 0u)
+				if (focusPlan.useExplicit)
+					return (*in.explicitFocusChangeCells)[cellIdx] != 0u;
+				if (isLumaFocusCell(cellIdx))
 					return true;
 				return cellIdx < autoFocusChangeCells.size() && autoFocusChangeCells[cellIdx] != 0u;
 			};
@@ -2357,10 +2452,13 @@ namespace TdV2
 					return true;
 				return false;
 			};
+			res.focusChangeCells.assign(numCells, 0u);
 			for (size_t ci = 0; ci < numCells; ++ci)
 			{
 				if (isFocusChangeCell(ci) || isDefocusedCell(ci))
 					++res.focusVetoCells;
+				if (isFocusChangeCell(ci))
+					res.focusChangeCells[ci] = 1u;
 			}
 
 			// CHR-HIGH-2: Per-cell AQ step scale (1:1 parity with GPU chroma; gated behind cfg_.enableAqStepScaling per M-6).
@@ -3390,11 +3488,15 @@ namespace TdV2
 				}
 			}
 
-			// CHR-MEDIUM-3: Standalone chroma rack-focus fallback when explicitFocusChangeCells == nullptr!
-			// Uses shared EvaluateFocusGuardStandIn band-energy focus shift on coded Cb & Cr (zero magic numbers).
-			if (in.explicitFocusChangeCells == nullptr && !refs.empty() && cfg_.enableChromaRackFocusFallback)
+			// CHR-MEDIUM-3: Standalone chroma rack-focus fallback (no valid explicit map; TD pkg G2 focus plan).
+			// Uses shared EvaluateFocusGuardStandIn band-energy focus shift on coded Cb & Cr (zero magic numbers), on the
+			// siting-aware coded pixel set of every luma cell (TD pkg G2 M1; the GPU kPassChromaFocusD3Energy / C2A set).
+			EngageChromaFocusPlanStandIns(focusPlan, leanFocusReuse, !refs.empty(), standIns);
+			if (focusPlan.runOwn && !refs.empty())
 			{
-				const int cCellPx = (std::max)(1, cellPx / (std::max)(cSubX, cSubY));
+				res.ownFocusDetectorRan = true;
+				const FocusCellPixelRanges codedCellRanges = CodedFocusCellPixelRanges(
+					in.siting, cW, cH, cSubX, cSubY, res.cellsW, res.cellsH, cellPx);
 				std::vector<ThreeBandPlanes> refCbList, refCrList;
 				refCbList.reserve(refs.size());
 				refCrList.reserve(refs.size());
@@ -3404,11 +3506,13 @@ namespace TdV2
 					refCrList.push_back(wr.bandsCr);
 				}
 				const auto fcCb = EvaluateFocusGuardStandIn(
-					curBandsCb, refCbList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
-					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
+					curBandsCb, refCbList, codedActive, res.cellsW, res.cellsH, cellPx, cfg_.sourceBits,
+					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales,
+					&codedCellRanges);
 				const auto fcCr = EvaluateFocusGuardStandIn(
-					curBandsCr, refCrList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
-					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
+					curBandsCr, refCrList, codedActive, res.cellsW, res.cellsH, cellPx, cfg_.sourceBits,
+					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales,
+					&codedCellRanges);
 				autoFocusChangeCells.assign(numCells, 0u);
 				size_t newlyVetoed = 0;
 				for (size_t ci = 0; ci < numCells; ++ci)
@@ -3417,8 +3521,9 @@ namespace TdV2
 					if (det)
 					{
 						autoFocusChangeCells[ci] = 1u;
-						if (!isDefocusedCell(ci))
+						if (!isDefocusedCell(ci) && !isLumaFocusCell(ci))
 							++newlyVetoed;
+						res.focusChangeCells[ci] = 1u;
 					}
 				}
 				res.focusVetoCells += newlyVetoed;

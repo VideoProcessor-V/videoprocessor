@@ -1192,6 +1192,7 @@ imageStore(d3_tmp, p, vec4(acc, 0.0, 0.0));
 		constexpr const char* kPassChromaFocusD3EnergyHeader = R"GLSL(
 shared vec2 td_fd3_acc[64];
 shared float td_fd3_cnt[64];
+shared vec2 td_fd3_bad[64];
 )GLSL";
 
 		constexpr const char* kPassChromaFocusD3Energy = R"GLSL(
@@ -1226,6 +1227,7 @@ ivec4 cHalfActive = ivec4(int(round(u_chax0)), int(round(u_chay0)), int(round(u_
 
 vec2 acc = vec2(0.0);
 float cnt = 0.0;
+vec2 bad = vec2(0.0);
 for (int sy = 0; sy < subY; ++sy)
 {
     for (int sx = 0; sx < subX; ++sx)
@@ -1243,8 +1245,10 @@ for (int sy = 0; sy < subY; ++sy)
                 for (int k = -TD_RAD_FLOW; k <= TD_RAD_FLOW; ++k)
                     g += TD_TAP_FLOW[k + TD_RAD_FLOW] * texelFetch(d3_tmp, ivec2(px, clamp(py + k, cay0, cay1 - 1)), 0).xy;
                 vec2 d = td_ch_fetch_l(band_l, p, cHalfActive) - g;
-                if (!td_is_bad(d.x) && !td_is_bad(d.y))
-                    acc += d * d;
+                // TD pkg G2 (L4): a non-finite D3 makes that channel's cell energy non-finite on the CPU (the cell then
+                // cannot flag); the GPU marks it (bad) and writes -1, which C2A reads as "this channel abstains".
+                if (td_is_bad(d.x)) bad.x = 1.0; else acc.x += d.x * d.x;
+                if (td_is_bad(d.y)) bad.y = 1.0; else acc.y += d.y * d.y;
                 cnt += 1.0;
             }
         }
@@ -1252,6 +1256,7 @@ for (int sy = 0; sy < subY; ++sy)
 }
 td_fd3_acc[tid] = acc;
 td_fd3_cnt[tid] = cnt;
+td_fd3_bad[tid] = bad;
 memoryBarrierShared();
 barrier();
 for (int s = 32; s > 0; s >>= 1)
@@ -1260,6 +1265,7 @@ for (int s = 32; s > 0; s >>= 1)
     {
         td_fd3_acc[tid] += td_fd3_acc[tid + s];
         td_fd3_cnt[tid] += td_fd3_cnt[tid + s];
+        td_fd3_bad[tid] = max(td_fd3_bad[tid], td_fd3_bad[tid + s]);
     }
     memoryBarrierShared();
     barrier();
@@ -1268,6 +1274,8 @@ if (tid == 0)
 {
     float n = td_fd3_cnt[0];
     vec2 e = (n > 0.5) ? (td_fd3_acc[0] / n) : vec2(0.0);
+    if (td_fd3_bad[0].x > 0.5) e.x = -1.0;
+    if (td_fd3_bad[0].y > 0.5) e.y = -1.0;
     imageStore(d3_energy, ivec2(int(round(u_slot)) * TD_CW + cell.x, cell.y), vec4(e, 0.0, 0.0));
 }
 )GLSL";
@@ -1729,6 +1737,8 @@ if (tid == 0)
                 float cE3 = (c == 0) ? cE3v.x : cE3v.y;
                 float rM2 = (c == 0) ? rM2v.x : rM2v.y;
                 float rE3 = (c == 0) ? rE3v.x : rE3v.y;
+                if (cE3 < 0.0 || rE3 < 0.0)
+                    continue;   // TD pkg G2 (L4): non-finite D3 in this channel's cell (CPU: the cell cannot flag)
                 float cEn = cM2 + cE3; float rEn = rM2 + rE3;
                 float cF = (cEn > TD_NUM_FLOOR) ? (cM2 / (cEn + TD_NUM_FLOOR)) : 1.0;
                 float rF = (rEn > TD_NUM_FLOOR) ? (rM2 / (rEn + TD_NUM_FLOOR)) : 1.0;
@@ -3036,7 +3046,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
 if (chIdx == 0)
 {
     imageStore(cell_diag_flags, cell, vec4(
-        (focusChange || isDefocused) ? 1.0 : 0.0,
+        focusChange ? 1.0 : (isDefocused ? 2.0 : 0.0),   // TD pkg G2: 1 = focus change, 2 = defocused only (> 0.5 = veto)
         cellNonFinite ? 1.0 : 0.0,
         cellSingular ? 1.0 : 0.0,
         cellSingleRefA2 ? 1.0 : 0.0));
@@ -3131,8 +3141,10 @@ bool leanLumaReuse = (u_lean_luma_reuse > 0.5);
     if (cax1E <= cax0E || cay1E <= cay0E || (baseX + 15 < cax0E) || (baseX >= cax1E) || (baseY + 15 < cay0E) || (baseY >= cay1E))
     {
         if (p.x < TD_CH_W && p.y < TD_CH_H)
+        {
             imageStore(coded_delta_raw, p, vec4(0.0));
-        TD_CH_STORE_LOW(p, vec2(0.0));
+            TD_CH_STORE_LOW(p, vec2(0.0));   // TD pkg G2 (L1): inside the same coded-grid guard
+        }
         return;
     }
 }
@@ -4016,12 +4028,29 @@ for (int sy = 0; sy < subY; ++sy)
 )GLSL";
 
 		// ---- CHR-HIGH-3: Zero cell diagnostics cleanly when reuseLumaWeightsGpu skips Pass C2A/C2B ----
+		// TD pkg G2: .x keeps the cell prior's focus bits (1 = focus change, 2 = defocused only, as C2B writes them), so the
+		// lean path reports the same focus-veto counters and mask as the CPU engine.
 		constexpr const char* kPassChromaZeroDiag = R"GLSL(
 ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
 if (cell.x >= TD_CW || cell.y >= TD_CH)
     return;
-imageStore(cell_diag_flags, cell, vec4(0.0));
+int zdBits = int(round(texelFetch(cell_prior, cell, 0).y));
+imageStore(cell_diag_flags, cell, vec4(((zdBits & 1) != 0) ? 1.0 : (((zdBits & 2) != 0) ? 2.0 : 0.0), 0.0, 0.0, 0.0));
 imageStore(warp_diag, cell, vec4(0.0));
+)GLSL";
+
+		// ---- TD pkg G2 (H1 a): OR the luma focus-change cells (luma cell_diag_flags.x == 1, a GPU texture: no readback) into
+		// the cell prior's focus bit 0, which every chroma focus consumer reads (C2A, C2EB, C2B, C3, apply). One cw x ch pass.
+		constexpr const char* kPassChromaFocusPriorMerge = R"GLSL(
+ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+if (cell.x >= TD_CW || cell.y >= TD_CH)
+    return;
+vec4 pr = texelFetch(cell_prior, cell, 0);
+float lf = texelFetch(luma_focus, cell, 0).x;
+int bits = int(round(pr.y));
+if (lf > 0.5 && lf < 1.5)
+    bits |= 1;
+imageStore(merged_prior, cell, vec4(pr.x, float(bits), pr.z, pr.w));
 )GLSL";
 
 		// ---- Pillar-2 Speedup #2 + BLOCKER-2: 100% GPU-Resident 32-Slot Chroma Rolling-Median A2ePriorHistory ----
@@ -4277,7 +4306,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		// lumaCellDiagFlagsTex), read under chromaFocusChangeSource LumaOrChroma / FollowLuma and lean reuse with no readback.
 		// When null, the CPU fallback vector lumaFocusChangeCells is uploaded instead. Wrong size / empty = no map (visible).
 		pl_tex lumaCellDiagFlagsTex = nullptr;
-		const std::vector<uint8_t>* lumaFocusChangeCells = nullptr;
+		const std::vector<uint8_t>* // per-cell flags (cellsW * cellsH), not a sample buffer
+			lumaFocusChangeCells = nullptr;
 		const RefRole* lumaRefRoles = nullptr;
 		int lumaActiveRefCount = 0;
 		QualityPattern::FrameRole frameRole = QualityPattern::FrameRole::Unknown;
@@ -4610,7 +4640,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 					&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &ebPriorTex_, &ebPriorRawTex_,
-					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_, &chLowDeltaTex_, &chD3EnergyTex_ })
+					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_, &chLowDeltaTex_, &chD3EnergyTex_,
+					&chFocusPriorTex_, &inLumaFocusTex_ })
 				{
 					if (*t != nullptr)
 						pl_tex_destroy(gpu, t);
@@ -4629,7 +4660,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 					&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &ebPriorTex_, &ebPriorRawTex_,
-					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_, &chLowDeltaTex_, &chD3EnergyTex_ })
+					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_, &chLowDeltaTex_, &chD3EnergyTex_,
+					&chFocusPriorTex_, &inLumaFocusTex_ })
 				{
 					*t = nullptr;
 				}
@@ -4644,7 +4676,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 				outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
 				outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, ebPriorTex_, ebPriorRawTex_,
-				chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_, chLowDeltaTex_, chD3EnergyTex_ })
+				chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_, chLowDeltaTex_, chD3EnergyTex_,
+				chFocusPriorTex_, inLumaFocusTex_ })
 			{
 				total += VpSkeleton::TexBytesOf(t);
 			}
@@ -4701,6 +4734,12 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				total += cPx * bRG32;                        // chLowDeltaTex_ (CHR-MEDIUM-2 coded low-only delta, explicit bokeh modes)
 			if (!leanSkipC2 && !coarseOnly && cfg.enableChromaRackFocusFallback)
 				total += static_cast<uint64_t>(1 + kMaxChromaGpuRefs) * cells * bRG32; // chD3EnergyTex_ (CHR-MEDIUM-3, only while no explicit map)
+			const bool lumaFocusCells = !coarseOnly && cfg.enableChromaRackFocusFallback &&
+				(leanSkipC2 || cfg.chromaFocusChangeSource != ChromaFocusChangeSource::Own);
+			if (lumaFocusCells)
+				total += cells * bRGBA32;                    // chFocusPriorTex_ (TD pkg G2 luma focus cells merged into the prior)
+			if (lumaFocusCells && includeCpuStaging)
+				total += cells * bRGBA32;                    // inLumaFocusTex_ (CPU-staged luma focus cells)
 			if (includeDiagnosticReadback)
 				total += cells * (bRG32 + 2u * bRGBA32);     // outWarpDiagTex_, outDiagFlagsTex_, outGuardCellTex_
 			if (includeCpuStaging)
@@ -5592,6 +5631,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uMotionMetaHasFb = (motionMetaComps >= 4) ? 1.0f : 0.0f;
 			const float uEnableHardFbGate = cfg_.enableHardFbOcclusionGate ? 1.0f : 0.0f;
 
+			const bool explicitFocusValidGpu = in.explicitFocusChangeCells != nullptr && in.explicitFocusChangeCells->size() == numCells;
 			pl_tex cellPriorTex = in.cellPriorTex;
 			if (!cellPriorTex)
 			{
@@ -5622,7 +5662,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 							else oob = true;
 						}
 						float expFc = 0.0f;
-						if (in.explicitFocusChangeCells != nullptr && cIdx < in.explicitFocusChangeCells->size() && (*in.explicitFocusChangeCells)[cIdx] != 0u)
+						// TD pkg G2: only a valid (full-size) explicit map is applied; an empty / wrong-size one is "no map".
+						if (explicitFocusValidGpu && (*in.explicitFocusChangeCells)[cIdx] != 0u)
 							expFc += 1.0f;
 						if (in.explicitDefocusedCells != nullptr && cIdx < in.explicitDefocusedCells->size() && (*in.explicitDefocusedCells)[cIdx] != 0u)
 							expFc += 2.0f;
@@ -6040,13 +6081,52 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				cfg_.enableLeanChromaLumaReuse &&
 				in.lumaCellDiagCTex != nullptr &&
 				in.lumaCellDiagCTex->params.w == 3 * cw && in.lumaCellDiagCTex->params.h == ch;
+
+			// TD pkg G2: the focus-change source plan shared with the CPU engine (ResolveChromaFocusPlan). The luma cells come
+			// from the luma engine's diag-flags texture (zero-copy) or, when it is null, from the CPU vector (uploaded).
+			const bool lumaFocusTexValid = in.lumaCellDiagFlagsTex != nullptr && in.lumaCellDiagFlagsTex->params.sampleable &&
+				in.lumaCellDiagFlagsTex->params.w == cw && in.lumaCellDiagFlagsTex->params.h == ch;
+			const bool lumaFocusVecValid = in.lumaFocusChangeCells != nullptr && in.lumaFocusChangeCells->size() == numCells;
+			const bool lumaFocusValidGpu = lumaFocusTexValid || (in.lumaCellDiagFlagsTex == nullptr && lumaFocusVecValid);
+			const bool leanFocusReuseGpu = reuseLumaWeightsGpu && cfg_.enableLeanChromaLumaReuse;
+			const ChromaFocusPlan focusPlan = ResolveChromaFocusPlan(
+				cfg_, coarseOnly, in.explicitFocusChangeCells != nullptr, explicitFocusValidGpu, lumaFocusValidGpu, leanFocusReuseGpu);
+			EngageChromaFocusPlanStandIns(focusPlan, leanFocusReuseGpu, K > 0, standIns);
+			if (in.lumaCellDiagFlagsTex != nullptr && !lumaFocusTexValid && standIns != nullptr)
+				standIns->Engage(StandInKind::ChromaFocusMapAbsent, "TdV2ChromaGpuEngine lumaCellDiagFlagsTex wrong size or not sampleable");
+			if (focusPlan.useLuma)
+			{
+				pl_tex lumaFocusTex = in.lumaCellDiagFlagsTex;
+				if (!lumaFocusTexValid)
+				{
+					if (!Detail::EnsureTex(gpu, inLumaFocusTex_, cw, ch, fmtRGBA32, true, false, true, false))
+						return failVisible("TdV2ChromaGpuEngine lumaFocusChangeCells staging alloc failed", StandInKind::GpuDispatchFailed);
+					std::vector<float> lfBuf(numCells * 4u, 0.0f);
+					for (size_t i = 0; i < numCells; ++i)
+						lfBuf[i * 4u] = (*in.lumaFocusChangeCells)[i] != 0u ? 1.0f : 0.0f;
+					if (!Detail::UploadFloats(gpu, inLumaFocusTex_, lfBuf.data()))
+						return failVisible("TdV2ChromaGpuEngine lumaFocusChangeCells upload failed", StandInKind::GpuDispatchFailed);
+					lumaFocusTex = inLumaFocusTex_;
+				}
+				if (!Detail::EnsureTex(gpu, chFocusPriorTex_, cw, ch, fmtRGBA32, true, true, false, false))
+					return failVisible("TdV2ChromaGpuEngine chFocusPriorTex alloc failed", StandInKind::GpuDispatchFailed);
+				pl_shader_desc dfm[3] = {
+					VpvGpu::Sampled("cell_prior", cellPriorTex),
+					VpvGpu::Sampled("luma_focus", lumaFocusTex),
+					VpvGpu::Storage("merged_prior", chFocusPriorTex_)
+				};
+				if (!runPass("td_v2_c1_focus_prior_merge", chromaGeom, ChromaShaders::kPassChromaFocusPriorMerge, dfm, 3, nullptr, 0,
+				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+					return failVisible("td_v2_c1_focus_prior_merge dispatch failed", StandInKind::GpuDispatchFailed);
+				cellPriorTex = chFocusPriorTex_; // priorComps / uPriorHas* stay those of the caller's prior (copied verbatim)
+			}
 			// CHR-MEDIUM-3 (CPU EvaluateFocusGuardStandIn definition): the chroma rack-focus fallback's E3 is the cell mean of
 			// D3^2, D3 = L - G(kSigmaLow) of the coded plane (exact U2 taps, replicate inside the coded active rect), for the
 			// current plane and every warped reference. Runs ONLY when the fallback runs (no explicit focus-change map,
 			// enableChromaRackFocusFallback, identified grid, C2A not skipped by the lean luma reuse); sc.codedDeltaRaw (dead
 			// until C3) holds the horizontal G(kSigmaLow); chD3EnergyTex_ ((1 + kMaxChromaGpuRefs) * cw x ch RG32F) the means.
-			const bool focusD3Active = !coarseOnly && K > 0 && !leanLumaReuseGpu &&
-				in.explicitFocusChangeCells == nullptr && cfg_.enableChromaRackFocusFallback;
+			const bool focusD3Active = !coarseOnly && K > 0 && !leanLumaReuseGpu && focusPlan.runOwn;
+			out.ownFocusDetectorRan = focusD3Active;
 			if (focusD3Active &&
 			    !Detail::EnsureTex(gpu, chD3EnergyTex_, (1 + kMaxChromaGpuRefs) * cw, ch, fmtRG32, true, true, false, false))
 				return failVisible("TdV2ChromaGpuEngine chD3EnergyTex alloc failed", StandInKind::GpuDispatchFailed);
@@ -6084,7 +6164,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Sampled("band_l", bandL),
 					VpvGpu::Storage("d3_energy", chD3EnergyTex_)
 				};
-				const size_t shE = 64u * 3u * sizeof(float);
+				const size_t shE = 64u * 5u * sizeof(float);
 				return runPass("td_v2_c1_focus_d3_energy", cFocusEHdr, ChromaShaders::kPassChromaFocusD3Energy, de, 3, ve, 11, cw, ch, 8, 8, shE);
 			};
 
@@ -6215,7 +6295,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uStepNoiseVarCh = static_cast<float>(stepNoiseVarCh);
 			const float uStructureFloorCh = static_cast<float>(structureFloorCh);
 			// CHR-MEDIUM-3 runs only without an explicit focus-change map and while Config::enableChromaRackFocusFallback.
-			const float uHasExplicitFocus = (in.explicitFocusChangeCells != nullptr || !cfg_.enableChromaRackFocusFallback) ? 1.0f : 0.0f;
+			// TD pkg G2: "explicit" = no own detection (a valid explicit map, FollowLuma / lean, the switch off).
+			const float uHasExplicitFocus = focusPlan.runOwn ? 0.0f : 1.0f;
 			const float uActivityTexFloor = static_cast<float>(2.0 * (gains.mid + gains.fine) * baseQuantVarCh);
 			const float uPoolRL = static_cast<float>(cfg_.PoolRadiusForBand(0));
 			const float uPoolRM = static_cast<float>(cfg_.PoolRadiusForBand(1));
@@ -6565,11 +6646,12 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			} // end if (!leanLumaReuseGpu)
 			else if (out.readbackCellDiagnostics)
 			{
-				pl_shader_desc dzd[2] = {
+				pl_shader_desc dzd[3] = {
 					VpvGpu::Storage("cell_diag_flags", dstDiagFlags),
-					VpvGpu::Storage("warp_diag", dstWarpDiag)
+					VpvGpu::Storage("warp_diag", dstWarpDiag),
+					VpvGpu::Sampled("cell_prior", cellPriorTex)
 				};
-				if (!runPass("td_v2_c2_zero_diag", chromaGeom, ChromaShaders::kPassChromaZeroDiag, dzd, 2, nullptr, 0,
+				if (!runPass("td_v2_c2_zero_diag", chromaGeom, ChromaShaders::kPassChromaZeroDiag, dzd, 3, nullptr, 0,
 				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
 					return failVisible("td_v2_c2_zero_diag dispatch failed", StandInKind::GpuDispatchFailed);
 			}
@@ -6782,9 +6864,11 @@ float td_huber_taper(float diffSq, float diagC)
 				{
 					return failVisible("TdV2ChromaGpuEngine diagnostic download failed", StandInKind::GpuDispatchFailed);
 				}
+				out.focusChangeCells.assign(numCells, 0u);
 				for (size_t i = 0; i < numCells; ++i)
 				{
 					if (diagBuf[i * 4u + 0u] > 0.5f) ++out.focusVetoCells;
+					if (diagBuf[i * 4u + 0u] > 0.5f && diagBuf[i * 4u + 0u] < 1.5f) out.focusChangeCells[i] = 1u;
 					const bool nfDiag = diagBuf[i * 4u + 1u] > 0.5f;
 					if (diagBuf[i * 4u + 2u] > 0.5f) ++out.singularCells;
 					if (diagBuf[i * 4u + 3u] > 0.5f) ++out.singleRefA2Cells;
@@ -7377,6 +7461,8 @@ float td_huber_taper(float diffSq, float diagC)
 		pl_tex chProjIrTex_ = nullptr;
 		pl_tex chRefEnergyTex_ = nullptr;
 		pl_tex chD3EnergyTex_ = nullptr;        // CHR-MEDIUM-3: (1 + kMaxChromaGpuRefs) * cw x ch RG32F cell mean D3^2 (fallback runs only)
+		pl_tex chFocusPriorTex_ = nullptr;      // TD pkg G2: cw x ch RGBA32F cell prior with the luma focus cells OR-ed into bit 0
+		pl_tex inLumaFocusTex_ = nullptr;       // TD pkg G2: cw x ch RGBA32F CPU-staged lumaFocusChangeCells (no texture supplied)
 		pl_tex chLowDeltaTex_ = nullptr;        // CHR-MEDIUM-2: cW x cH RG32F coded low-only delta (bokehMode != Untouched only)
 		pl_tex inLumaCellWeightsTex_ = nullptr;
 
