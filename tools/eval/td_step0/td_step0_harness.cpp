@@ -265,8 +265,97 @@ namespace
 		// +kb<L><M><H> (TD lead 6, 11-29, owner hypothesis "L / M are safer at K 2 than H"): per-band reference count = the FIRST
 		// k references of the arm's set on that band (0 = band off; e.g. kb221 = K2 on L / M, K1 on H; kb220 = H off). -1 = all.
 		int bandK[3] = { -1, -1, -1 };
+		// TD-GA (coder GA, 11-29, design item 1): motion-gate relaxation on BLIND alignment evidence (engine-like oracle only).
+		// Per reference k, cell, band b the engine gate g is lifted toward its reliability-only value gRel (confidence x F/B ramp:
+		// what the gate is at zero camera-relative speed) by an evidence weight e in [0, 1]:  g' = g + (gRel - g) x e.
+		//   +grF<p>  : e_F = 1 - Smoothstep(p / 2, p, fbErrorPx)              (forward/backward consistency of the cell's vector)
+		//   +grR<k>  : e_R = 1 - Smoothstep(k, 2 k, C_kk,b / N_b)             (own-cell band residual of the warped reference vs
+		//              N_b = the frame-level noise floor of that reference and band: the median own-cell C_kk,b over the cells the
+		//              engine gate passes fully (g >= 0.99) - the residual an ALIGNED pair shows on this frame; blind, no master)
+		//   both     : e = e_F x e_R (+grF<p>+grR<k>);  +grOr: e = max(e_F, e_R).   +grBand<mask>: relax only bands in mask (bit 0 L).
+		double grFbPx = 0.0;
+		double grResK = 0.0;
+		bool grAbsOnly = false; // +grRa<k>: absolute floor N_b only (bin1 form); +grR<k> (bin2+): max(N_b, m_b x E_x,cell)
+		bool grOr = false;
+		int grBandMask = 7;
+		// +calC<file> (TD-GA, design item 3): c = r_hat x C_kk (pooled, per fold) instead of the master's c; r_hat from a calibrated
+		// map of BLIND statistics only (CalModel below; fitted on another clip by tools\eval\td_step0\ga_calib.py).
+		int calModel = -1;
+		// +fdump: per cell / band / reference feature rows (blind statistics + the oracle c) for the calibration fit (no pixels).
+		std::FILE* fdump = nullptr;
 		bool CustomSplit() const { return sigmaFine > 0.0 || sigmaBase > 0.0; }
 	};
+
+	// ------------------------------------------------------------------ TD-GA calibrated import amount (design item 3)
+	// Blind features of one (cell, band, reference k) from the POOLED statistics the solve uses (both folds; no master):
+	//   C_kk, the partner's C_jj and C_kj (partner = the active reference most correlated with k; none with one reference),
+	//   E_x / E_k = band energies of the current clean band and of the warped reference over the same pixels, G = the cell's
+	//   retained grain variance (the P10g stand-in), the camera-relative speed per frame and the F/B error of k's vector.
+	// The SAME function feeds the dump (+fdump, fitted offline by ga_calib.py) and the calibrated arm (+calC): bit-identical features.
+	constexpr int kGaNumFeat = 11;
+	inline std::array<double, kGaNumFeat> GaFeatures(double ckk, double cjj, double ckj, bool partner, double ex, double ek, double g,
+	                                                 double speed, double fb)
+	{
+		const double eps = 1e-2;
+		const double kk = (std::max)(0.0, ckk) + eps, jj = (std::max)(0.0, cjj) + eps;
+		std::array<double, kGaNumFeat> f{};
+		f[0] = 1.0;
+		f[1] = std::log(kk / ((std::max)(0.0, ex) + eps));                   // normalised residual (1 - NCC-like)
+		f[2] = partner ? ckj / std::sqrt(kk * jj) : 0.0;                      // partner correlation (three-cornered hat sign)
+		f[3] = partner ? std::log(jj / kk) : 0.0;                             // partner residual relative to k's
+		f[4] = std::log(((std::max)(0.0, g) + eps) / kk);                     // grain relative to the residual
+		f[5] = std::log(((std::max)(0.0, ek) + eps) / ((std::max)(0.0, ex) + eps)); // reference sharper than the current frame?
+		f[6] = partner ? 1.0 : 0.0;
+		f[7] = partner ? (std::max)(0.0, ckj) / kk : 0.0;                     // A1-implied weight C_kj+ / C_kk
+		f[8] = (std::min)(4.0, (std::max)(0.0, speed));
+		f[9] = (std::min)(2.0, (std::max)(0.0, fb));
+		f[10] = std::log(kk);                                                 // absolute residual level
+		return f;
+	}
+	// Single-index monotone map per band: idx = beta . f, r = piecewise-linear isotonic table (knots ascending), clipped to [0, 1].
+	struct GaCalModel
+	{
+		std::string path;
+		std::array<std::array<double, kGaNumFeat>, 3> beta{};
+		std::array<std::vector<double>, 3> kx, ky;
+		bool Load(const std::string& p)
+		{
+			path = p;
+			std::ifstream f(p);
+			if (!f) return false;
+			for (int b = 0; b < 3; ++b)
+			{
+				int band = -1, nf = 0, nk = 0;
+				if (!(f >> band >> nf) || band != b || nf != kGaNumFeat) return false;
+				for (int i = 0; i < nf; ++i) if (!(f >> beta[b][i])) return false;
+				if (!(f >> nk) || nk < 2) return false;
+				kx[b].resize(nk); ky[b].resize(nk);
+				for (int i = 0; i < nk; ++i) if (!(f >> kx[b][i])) return false;
+				for (int i = 0; i < nk; ++i) if (!(f >> ky[b][i])) return false;
+			}
+			return true;
+		}
+		double R(int b, const std::array<double, kGaNumFeat>& fe) const
+		{
+			double idx = 0.0;
+			for (int i = 0; i < kGaNumFeat; ++i) idx += beta[b][i] * fe[i];
+			const auto& x = kx[b]; const auto& y = ky[b];
+			double r;
+			if (!std::isfinite(idx)) r = 0.0;
+			else if (idx <= x.front()) r = y.front();
+			else if (idx >= x.back()) r = y.back();
+			else
+			{
+				const size_t j = static_cast<size_t>(std::upper_bound(x.begin(), x.end(), idx) - x.begin());
+				const double t = (idx - x[j - 1]) / (std::max)(1e-12, x[j] - x[j - 1]);
+				r = y[j - 1] + t * (y[j] - y[j - 1]);
+			}
+			return (std::min)(1.0, (std::max)(0.0, r));
+		}
+	};
+	std::vector<GaCalModel> g_gaCal;
+	std::string g_gaCalDir = "D:\\codex\\reviews-scratch\\r2-td-gate\\cal"; // overridden by the run config key cal_dir
+	std::mutex g_gaDumpMu;
 
 	// The U2 L / M / H split with explicit crossovers (the same Taps(sigma, 3.0, true, 0), Replicate edges and band
 	// algebra as DecomposeActiveBands on the full active rect; D3 is not built: the band-sweep oracles are ungated).
@@ -408,6 +497,35 @@ namespace
 		const int K = static_cast<int>(refs.size());
 		if (K == 0) return cur.recvY;
 		(void)X;
+		// TD-GA: per reference, per motion cell: the reliability-only gate (zero-speed value), the F/B error and the speed per frame
+		const bool gaRelax = o.engineLike && o.gate && (o.grFbPx > 0.0 || o.grResK > 0.0);
+		const bool gaFeat = o.engineLike && (o.fdump != nullptr || o.calModel >= 0);
+		std::vector<std::vector<double>> gaRel, gaFb, gaSpd;
+		if (gaRelax || gaFeat)
+		{
+			int kk = 0;
+			for (const RefIn& ri : refsIn)
+			{
+				if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(mcw, mch)) continue;
+				const CellMotionField& mf = *ri.mf;
+				const size_t nm = static_cast<size_t>(mcw) * mch;
+				const double invSpan = 1.0 / static_cast<double>(NormalizeFrameSpan(std::abs(cur.idx - ri.fd->idx)));
+				gaRel.emplace_back(nm, 0.0); gaFb.emplace_back(nm, 0.0); gaSpd.emplace_back(nm, 0.0);
+				for (size_t i = 0; i < nm; ++i)
+				{
+					const double fb = mf.fbErrorPx.empty() ? 0.0 : mf.fbErrorPx[i];
+					const double conf = mf.confidence.empty() ? 1.0 : RampMath::Clamp01(mf.confidence[i]);
+					const double fbG = cfg.enableHardFbOcclusionGate ? 1.0 - RampMath::Smoothstep(kStillObjectSpeedPx, kHardFbOcclusionPx, fb) : 1.0;
+					const bool ok = mf.valid[i] && std::isfinite(fb) && std::isfinite(conf) && mf.cls[i] != RegionMotionClass::Overlay;
+					gaRel[kk][i] = ok ? conf * fbG : 0.0;
+					gaFb[kk][i] = std::isfinite(fb) ? fb : 1e9;
+					gaSpd[kk][i] = std::hypot(mf.vx[i] - mf.camVx[i], mf.vy[i] - mf.camVy[i]) * invSpan;
+				}
+				++kk;
+			}
+		}
+		const GaCalModel* gaCal = (o.calModel >= 0 && o.calModel < static_cast<int>(g_gaCal.size())) ? &g_gaCal[o.calModel] : nullptr;
+		std::vector<float> gaRows;
 		const auto xBp = custom ? std::make_shared<const ThreeBandPlanes>(DecomposeBandsSigma(o.useSplit ? cur.clean : cur.recvY, o.sigmaFine, o.sigmaBase))
 		                        : cache.Bands(cur.idx, o.useSplit ? 0 : 1, o.useSplit ? cur.clean : cur.recvY);
 		const auto yBp = custom ? std::make_shared<const ThreeBandPlanes>(DecomposeBandsSigma(cur.recvY, o.sigmaFine, o.sigmaBase)) : cache.Bands(cur.idx, 1, cur.recvY);
@@ -469,7 +587,7 @@ namespace
 		}
 		// Per-cell, per-fold sufficient statistics first (one pass over the pixels), then pooling at cell level: identical
 		// sums to pooling the pixels directly, O(pixels) instead of O(pixels x pool area) (needed at 4K).
-		struct CellSums { double C[2][kMaxBlendRefs][kMaxBlendRefs]; double cv[2][kMaxBlendRefs]; double ee; size_t n[2]; };
+		struct CellSums { double C[2][kMaxBlendRefs][kMaxBlendRefs]; double cv[2][kMaxBlendRefs]; double ee; size_t n[2]; double xx, sx; double rr[kMaxBlendRefs], sr[kMaxBlendRefs]; };
 		std::vector<CellSums> sums(nCells);
 		for (int b = 0; b < 3; ++b)
 		{
@@ -492,16 +610,61 @@ namespace
 					const double xv = xb.v[p];
 					const double e = yb.v[p] - tb.v[p];
 					double d[kMaxBlendRefs];
-					for (int k = 0; k < K; ++k) d[k] = xv - BandOf(refs[k].bands, b).v[p];
+					for (int k = 0; k < K; ++k) { const double rv = BandOf(refs[k].bands, b).v[p]; d[k] = xv - rv; s.rr[k] += rv * rv; s.sr[k] += rv; }
 					for (int i = 0; i < K; ++i)
 					{
 						s.cv[fold][i] += e * d[i];
 						for (int j = 0; j < K; ++j) s.C[fold][i][j] += d[i] * d[j];
 					}
 					s.ee += e * e;
+					s.xx += xv * xv;
+					s.sx += xv;
 					++s.n[fold];
 				}
 			}
+			// TD-GA: own-cell (1 x 1, both folds) residual C_kk,b per reference and the frame-level aligned-pair noise floor N_b
+			const auto ownCkk = [&](size_t ci, int k) -> double
+			{
+				const CellSums& s = sums[ci];
+				const size_t nn = s.n[0] + s.n[1];
+				return nn ? (s.C[0][k][k] + s.C[1][k][k]) / static_cast<double>(nn) : -1.0;
+			};
+			// own-cell (both folds) centred energy of the current clean band
+			const auto ownEx = [&](size_t ci) -> double
+			{
+				const CellSums& s = sums[ci];
+				const double nn = static_cast<double>(s.n[0] + s.n[1]);
+				return nn > 0.0 ? (std::max)(0.0, s.xx / nn - (s.sx / nn) * (s.sx / nn)) : 0.0;
+			};
+			// Expected ALIGNED residual of cell ci for reference k (bin2+): max(N_b, m_b x E_x,cell): an absolute floor N_b (median
+			// own C_kk of the fully-gated cells) and a texture-relative floor m_b (median own C_kk / E_x over the same cells: coding error
+			// grows with the content). +grRa<k> keeps the absolute floor only (bin1's +grR form).
+			double gaNoise[kMaxBlendRefs] = {}, gaNoiseRel[kMaxBlendRefs] = {};
+			if (gaRelax || gaFeat)
+			{
+				for (int k = 0; k < K; ++k)
+				{
+					std::vector<double> full, still, fullRel, stillRel;
+					for (size_t ci = 0; ci < nCells; ++ci)
+					{
+						if (sums[ci].n[0] + sums[ci].n[1] < 16u) continue;
+						const double c = ownCkk(ci, k);
+						const double rel = c / (ownEx(ci) + 1e-2);
+						const double g = (b == 0) ? refs[k].gate.gateL[ci] : ((b == 1) ? refs[k].gate.gateMH[ci] : refs[k].gate.gateH[ci]);
+						if (g >= 0.99) { full.push_back(c); fullRel.push_back(rel); }
+						if (gaFb[k][ci] <= kStillObjectSpeedPx) { still.push_back(c); stillRel.push_back(rel); }
+					}
+					const bool useFull = full.size() >= 32u;
+					std::vector<double>& use = useFull ? full : still;
+					std::vector<double>& useRel = useFull ? fullRel : stillRel;
+					gaNoise[k] = use.size() >= 32u ? ComputeActiveA2ePriorQ3(use) : 0.0; // median-first over the positive samples
+					gaNoiseRel[k] = useRel.size() >= 32u ? ComputeActiveA2ePriorQ3(useRel) : 0.0;
+				}
+			}
+			const auto expectedResidual = [&](size_t ci, int k) -> double
+			{
+				return o.grAbsOnly ? gaNoise[k] : (std::max)(gaNoise[k], gaNoiseRel[k] * ownEx(ci));
+			};
 			for (int cy = 0; cy < ch; ++cy)
 				for (int cx = 0; cx < cw; ++cx)
 				{
@@ -510,6 +673,7 @@ namespace
 					double C[2][kMaxBlendRefs][kMaxBlendRefs] = {};
 					double cv[2][kMaxBlendRefs] = {};
 					double uSum = 0.0, cAll[kMaxBlendRefs][kMaxBlendRefs] = {};
+					double pxx = 0.0, psx = 0.0, prr[kMaxBlendRefs] = {}, psr[kMaxBlendRefs] = {};
 					size_t n[2] = { 0, 0 }, nAll = 0;
 					for (int py = (std::max)(0, cy - poolR); py <= (std::min)(ch - 1, cy + poolR); ++py)
 						for (int px = (std::max)(0, cx - poolR); px <= (std::min)(cw - 1, cx + poolR); ++px)
@@ -529,13 +693,15 @@ namespace
 								nAll += s.n[fold];
 							}
 							uSum += s.ee;
+							pxx += s.xx; psx += s.sx;
+							for (int k = 0; k < K; ++k) { prr[k] += s.rr[k]; psr[k] += s.sr[k]; }
 						}
 					if (nAll < 16u || n[0] < 8u || n[1] < 8u) continue;
 					for (int k = 0; k < K; ++k) diagC[b][k][ci] = cAll[k][k] / nAll;
 					ownU[b][ci] = uSum / nAll;
 					// the engine's order (RE effRefGate / subMap / wFinal): per band its own gate (L: gateL, M: gateMH, H: gateH);
 					// references gated to 0 here leave the QP, the survivors are solved, then scaled by their gate
-					double gk[kMaxBlendRefs] = {};
+					double gk[kMaxBlendRefs] = {}, gEng[kMaxBlendRefs] = {};
 					int sub[kMaxBlendRefs] = {};
 					int subK = 0;
 					for (int k = 0; k < K; ++k)
@@ -543,6 +709,22 @@ namespace
 						double g = (o.engineLike && o.gate)
 							? ((b == 0) ? refs[k].gate.gateL[ci] : ((b == 1) ? refs[k].gate.gateMH[ci] : refs[k].gate.gateH[ci]))
 							: 1.0;
+						gEng[k] = g;
+						if (gaRelax && (o.grBandMask & (1 << b)) != 0 && gaRel[k][ci] > g)
+						{
+							const double eF = (o.grFbPx > 0.0) ? 1.0 - RampMath::Smoothstep(0.5 * o.grFbPx, o.grFbPx, gaFb[k][ci]) : -1.0;
+							double eR = -1.0;
+							if (o.grResK > 0.0)
+							{
+								const double nExp = expectedResidual(ci, k);
+								const double q = (nExp > 0.0) ? ownCkk(ci, k) / nExp : 1e9;
+								eR = 1.0 - RampMath::Smoothstep(o.grResK, 2.0 * o.grResK, q);
+							}
+							double e;
+							if (eF >= 0.0 && eR >= 0.0) e = o.grOr ? (std::max)(eF, eR) : eF * eR;
+							else e = (eF >= 0.0) ? eF : eR;
+							g = g + (gaRel[k][ci] - g) * RampMath::Clamp01(e);
+						}
 						if (o.lmDefocus && b == 2 && o.defocusMask != nullptr && ci < o.defocusMask->size() && (*o.defocusMask)[ci]) g = 0.0;
 						if ((o.bandMask & (1 << b)) == 0) g = 0.0;
 						if (o.bandK[b] >= 0 && k >= o.bandK[b]) g = 0.0; // +kb: per-band K (first k references of the set)
@@ -550,6 +732,40 @@ namespace
 						if (b == 2 && o.lmDarkPct > 0.0 && darkCell[ci]) g = 0.0;
 						gk[k] = g;
 						if (g > 0.0) sub[subK++] = k;
+					}
+					// TD-GA blind features (pooled, both folds) for the dump and the calibrated amount
+					double rHat[kMaxBlendRefs] = {};
+					if (gaFeat)
+					{
+						const double inv = 1.0 / static_cast<double>(nAll);
+						const double ex = (std::max)(0.0, pxx * inv - (psx * inv) * (psx * inv));
+						const double gcell = ci < cur.retGrain.size() ? cur.retGrain[ci] : 0.0;
+						for (int k = 0; k < K; ++k)
+						{
+							const double ckk = cAll[k][k] * inv;
+							int pj = -1; double best = -1e300;
+							for (int j = 0; j < K; ++j)
+							{
+								if (j == k || !(gk[j] > 0.0)) continue;
+								const double rho = cAll[k][j] / std::sqrt((cAll[k][k] + 1e-9) * (cAll[j][j] + 1e-9));
+								if (rho > best) { best = rho; pj = j; }
+							}
+							const double cjj = pj >= 0 ? cAll[pj][pj] * inv : 0.0, ckj = pj >= 0 ? cAll[k][pj] * inv : 0.0;
+							const double ek = (std::max)(0.0, prr[k] * inv - (psr[k] * inv) * (psr[k] * inv));
+							const auto fe = GaFeatures(ckk, cjj, ckj, pj >= 0, ex, ek, gcell, gaSpd[k][ci], gaFb[k][ci]);
+							if (gaCal != nullptr) rHat[k] = gaCal->R(b, fe);
+							if (o.fdump != nullptr && cur.hasMaster)
+							{
+								const float row[] = { static_cast<float>(cur.idx), static_cast<float>(ci), static_cast<float>(b), static_cast<float>(k),
+								                      static_cast<float>(gEng[k]), static_cast<float>(gk[k]), static_cast<float>(gaRel[k][ci]),
+								                      static_cast<float>(ownCkk(ci, k)), static_cast<float>(expectedResidual(ci, k)),
+								                      static_cast<float>((cv[0][k] + cv[1][k]) * inv), static_cast<float>(ckk), static_cast<float>(cjj),
+								                      static_cast<float>(ckj), static_cast<float>(pj >= 0 ? 1 : 0), static_cast<float>(ex), static_cast<float>(ek),
+								                      static_cast<float>(gcell), static_cast<float>(gaSpd[k][ci]), static_cast<float>(gaFb[k][ci]),
+								                      static_cast<float>(nAll) };
+								gaRows.insert(gaRows.end(), row, row + sizeof(row) / sizeof(row[0]));
+							}
+						}
 					}
 					if (subK == 0) continue;
 					for (int fold = 0; fold < 2; ++fold)
@@ -560,6 +776,8 @@ namespace
 							cm[i] = cv[fold][sub[i]] / n[fold];
 							for (int j = 0; j < subK; ++j) Cm[i][j] = C[fold][sub[i]][sub[j]] / n[fold];
 						}
+						if (gaCal != nullptr)
+							for (int i = 0; i < subK; ++i) cm[i] = rHat[sub[i]] * Cm[i][i]; // TD-GA +calC: blind calibrated amount
 						if (o.blindC)
 						{
 							if (subK < 2) continue; // no partner: the three-cornered hat has no estimate (abstain)
@@ -584,6 +802,13 @@ namespace
 						for (int i = 0; i < subK; ++i) wFold[b][fold][sub[i]][ci] = s.weights[i] * gk[sub[i]];
 					}
 				}
+		}
+		if (o.fdump != nullptr && !gaRows.empty())
+		{
+			// 20 floats per row: t, cell, band, ref, engine gate, used gate, reliability-only gate, own C_kk, expected aligned residual (bin1: N_b), oracle c,
+			// pooled C_kk, C_jj, C_kj, partner, E_x, E_k, grain, speed / frame, F/B px, pooled pixel count
+			std::lock_guard<std::mutex> lk(g_gaDumpMu);
+			std::fwrite(gaRows.data(), sizeof(float), gaRows.size(), o.fdump);
 		}
 		TdV2Plane out = cur.recvY;
 		for (int y = 0; y < h; ++y)
@@ -1138,6 +1363,7 @@ namespace
 		bool chromaOracle = false;   // oracle arms: also run the chroma ceiling (Cb, Cr)        // references = the adjacent frames t-1, t+1 (every frame processed)
 		bool chroma = false;
 		bool cdiag = false;
+		bool gaDump = false; // TD-GA +fdump (oracle arms): <arm>.feat.f32
 		bool c2x2 = false;   // dump output planes per window frame for the chroma 2x2 (TD chroma x chroma upscale)
 		bool gt = false;     // dump the output luma of the grain regions per window frame (band / grain sweep)
 		std::FILE* gtf = nullptr;
@@ -1295,6 +1521,21 @@ namespace
 		else if (m == "blindC") a.oo.blindC = true; // oracle arms: c from the received statistics only (no master)
 		else if (m == "eqSplit") a.oo.eqSplit = true; // oracle arms: equal weights across the active references (import amount only)
 		else if (m == "l4") a.oo.l4 = true; // oracle arms: the engine's Layer-4 grain rule on the oracle output (checked in MakeArm)
+		// TD-GA (design items 1 + 3): gate relaxation on blind alignment evidence, the calibrated amount, the feature dump
+		else if (m.size() > 3 && m.rfind("grF", 0) == 0) a.oo.grFbPx = std::atof(m.c_str() + 3);
+		else if (m.size() > 4 && m.rfind("grRa", 0) == 0) { a.oo.grResK = std::atof(m.c_str() + 4); a.oo.grAbsOnly = true; }
+		else if (m.size() > 3 && m.rfind("grR", 0) == 0) a.oo.grResK = std::atof(m.c_str() + 3);
+		else if (m == "grOr") a.oo.grOr = true;
+		else if (m.size() > 6 && m.rfind("grBand", 0) == 0) a.oo.grBandMask = std::atoi(m.c_str() + 6);
+		else if (m.size() > 4 && m.rfind("calC", 0) == 0)
+		{
+			GaCalModel cm;
+			const std::string path = g_gaCalDir + "\\" + m.substr(4) + ".txt";
+			if (!cm.Load(path)) { std::fprintf(stderr, "calC: cannot load %s\n", path.c_str()); return false; }
+			g_gaCal.push_back(cm);
+			a.oo.calModel = static_cast<int>(g_gaCal.size()) - 1;
+		}
+		else if (m == "fdump") a.gaDump = true;
 		else if (m == "gt") a.gt = true; // dump the output luma of the grain tiles (<out>\grain_regions.txt) per window frame
 #ifdef TD_HAS_FABLE
 		else if (m == "fable" || m == "fableFull" || m == "fableMin")
@@ -1417,7 +1658,8 @@ namespace
 			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
 		}
 		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit || a.oo.lmDarkPct > 0.0 || a.oo.blindC ||
-		                   a.oo.bandK[0] >= 0 || a.oo.bandK[1] >= 0 || a.oo.bandK[2] >= 0 || a.oo.ringR > 0;
+		                   a.oo.bandK[0] >= 0 || a.oo.bandK[1] >= 0 || a.oo.bandK[2] >= 0 || a.oo.ringR > 0 ||
+		                   a.oo.grFbPx > 0.0 || a.oo.grResK > 0.0 || a.oo.calModel >= 0 || a.gaDump;
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
 		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
 		// ceiling robustness: reference sets / all frames on the intended oracle (ORP_*) only; finer weight cells on the
@@ -1462,6 +1704,7 @@ int main(int argc, char** argv)
 	const size_t nCells = static_cast<size_t>(cw) * ch;
 	const int lastNeeded = winEnd - 1 + kContractAheadCeiling;
 	const std::vector<std::string> armSpecs = Split(cfgKv.S("arms"), ',');
+	g_gaCalDir = cfgKv.S("cal_dir", g_gaCalDir); // TD-GA +calC<tag>: <cal_dir>\<tag>.txt
 
 	// ---- frames.csv (labels from prep: true peaks / refs)
 	std::map<int, std::array<int, 3>> truth; // idx -> {truePeak, truePrev, trueNext}
@@ -1881,6 +2124,7 @@ int main(int argc, char** argv)
 		}
 		a->out = std::fopen((outDir + "\\" + a->name + ".cells.f32").c_str(), "wb");
 		if (a->cdiag) a->cdg = std::fopen((outDir + "\\" + a->name + ".cdiag.f32").c_str(), "wb");
+		if (a->gaDump) a->oo.fdump = std::fopen((outDir + "\\" + a->name + ".feat.f32").c_str(), "wb");
 		if (a->refSet != 0) a->oxLog = std::fopen((outDir + "\\" + a->name + ".refs.csv").c_str(), "w");
 		if (a->c2x2)
 		{
@@ -2626,7 +2870,7 @@ int main(int argc, char** argv)
 			LOG("frame %d/%d shared %.0fs motion %.0fs |%s", t, winEnd - 1, secShared, secMotion, line.c_str());
 		}
 	}
-	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); if (ap->gtf) std::fclose(ap->gtf); if (ap->oxLog) std::fclose(ap->oxLog); }
+	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); if (ap->gtf) std::fclose(ap->gtf); if (ap->oxLog) std::fclose(ap->oxLog); if (ap->oo.fdump) std::fclose(ap->oo.fdump); }
 	if (gtMaster) std::fclose(gtMaster);
 	if (gtRecv) std::fclose(gtRecv);
 	if (defocusOut != nullptr)
@@ -2659,11 +2903,13 @@ int main(int argc, char** argv)
 			             ? (ap->refsAll ? (ap->refsAllTargets ? "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAllT-variant(refs Peak+Reference, Reference frames stay targets, confirmed Peak)" : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAll-variant(refs Peak+Reference, confirmed Peak)")
 			                            : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift)")
 			             : "legacy(pre-11-28: forced peak every 8, anchor field == prev-peak field, kDrift 0, no U7, no prevPeak2)");
-			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d focus=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f xf=%.2f xb=%.2f bands=%d hg=%.2f kb=%d,%d,%d ring=%d loco=%d] cfg=[%s]\n",
+			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d focus=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f xf=%.2f xb=%.2f bands=%d hg=%.2f kb=%d,%d,%d ring=%d loco=%d grF=%.3f grR=%.3f grOr=%d grBand=%d calC=%s fdump=%d] cfg=[%s]\n",
 			             ap->name.c_str(), kind, ap->gpu ? "gpu_production_engine(ProcessFrame,cpu_staging)" : "cpu", ap->trueRefs ? "true_peaks" : (ap->adjRefs ? "adjacent" : "blind_peaks"),
 			             ap->chroma ? 1 : 0, ap->boxFmt, ap->oo.engineLike ? 1 : 0, ap->oo.gate ? 1 : 0, ap->oo.focus ? 1 : 0, ap->oo.pool ? 1 : 0, ap->oo.huber ? 1 : 0, ap->oo.bound ? 1 : 0,
 			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ap->oo.sigmaFine, ap->oo.sigmaBase, ap->oo.bandMask, ap->oo.hGrainK,
-			             ap->oo.bandK[0], ap->oo.bandK[1], ap->oo.bandK[2], ap->oo.ringR, ap->oo.loco ? 1 : 0, ConfigDump(ap->cfg).c_str());
+			             ap->oo.bandK[0], ap->oo.bandK[1], ap->oo.bandK[2], ap->oo.ringR, ap->oo.loco ? 1 : 0,
+			             ap->oo.grFbPx, ap->oo.grResK, ap->oo.grOr ? 1 : 0, ap->oo.grBandMask,
+			             ap->oo.calModel >= 0 ? g_gaCal[ap->oo.calModel].path.c_str() : "-", ap->gaDump ? 1 : 0, ConfigDump(ap->cfg).c_str());
 		}
 		for (auto& x : xcheck) std::fprintf(rj, "xcheck=%s frames=%d max_abs=%.6g mean_abs=%.6g\n", x.first.c_str(), xcheckN[x.first], x.second.first, x.second.second / (std::max)(1, xcheckN[x.first]));
 		std::fprintf(rj, "camera=fits %zu valid %zu (shared CameraModel::Fitter on the harness pairs; P7 step + reference homographies: %s)%s\n",
