@@ -271,6 +271,9 @@ namespace Gpu
 		pl_tex lumaCellWeightsTex = nullptr;     // Optional (or populated from engine persistent copy): 3*cw x ch RGBA32F for Plan 6.6 chroma reuse_luma
 		pl_tex lumaCellDiagCTex = nullptr;       // Optional Pass 3A lean chroma reuse: 3*cw x ch RGBA32F
 		pl_tex lumaMotionGateTex = nullptr;      // Optional Pass 3A shared motion gate: 3*cw x ch RGBA32F
+		// TD pkg G2: filled by ProcessFrameGpu with the per-cell diag flags it wrote (diagFlagsTex, else the engine's persistent
+		// copy; cw x ch RGBA32F, .x == 1 = luma focus change) for ChromaGpuInput::lumaCellDiagFlagsTex (no readback).
+		pl_tex lumaCellDiagFlagsTex = nullptr;
 
 		// When true, reads back tiny cell-grid diagnostics to populate counters, tdMaps, and StandInRegistry.
 		// When false (zero-copy realtime render loop), performs ZERO GPU->CPU downloads!
@@ -1161,6 +1164,7 @@ namespace Gpu
 		pl_tex LastLumaCellWeightsTex() const { return outLumaCellWeightsTex_; }
 		pl_tex LastLumaCellDiagCTex() const { return outLumaCellDiagCTex_; }
 		pl_tex LastLumaMotionGateTex() const { return outLumaMotionGateTex_; }
+		pl_tex LastLumaCellDiagFlagsTex() const { return outDiagFlagsTex_; } // TD pkg G2 (engine copy; null until a frame ran)
 		int LastLumaActiveRefCount() const { return lastLumaActiveRefCount_; }
 		int LastLumaRefRole(int slot) const { return (slot >= 0 && slot < 3) ? lastLumaRefRoles_[slot] : -1; }
 

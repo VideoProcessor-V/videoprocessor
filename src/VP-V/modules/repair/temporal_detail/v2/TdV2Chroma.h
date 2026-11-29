@@ -1923,6 +1923,10 @@ namespace TdV2
 		// Under the L+M bokeh rule (skipFineBandInBokeh or LowMidCellOnly) non-zero cells keep L + M and veto H
 		// (Layer-4 add-back skipped), exactly as the luma did; chroma runs no second focus detector for this.
 		const std::vector<uint8_t>* bokehFineSkipCells = nullptr;
+		// TD pkg G2: optional luma focus-change cells (cellsW * cellsH; FrameProcessResult / GpuProcessResult::focusChangeCells),
+		// read under Config::chromaFocusChangeSource LumaOrChroma / FollowLuma and lean luma reuse. Separate from
+		// explicitFocusChangeCells (a caller / master map that replaces detection). Empty or wrong size = no map (visible).
+		const std::vector<uint8_t>* lumaFocusChangeCells = nullptr;
 
 		// Optional P10g spectral grain PSD shape multipliers (SOTA #6; default 1.0 = white-noise identity).
 		PsdShape psdShape;
@@ -1986,6 +1990,10 @@ namespace TdV2
 		// without luma weights the chroma is held at received (both visible as stand-ins).
 		bool fableLumaWeightsUsed = false;
 		bool fableChromaHeld = false;
+		// TD pkg G2: the effective per-cell rack-focus change (explicit, luma and own detector, as applied; cellsW * cellsH)
+		// and whether the chroma's own D3 detector ran this frame.
+		std::vector<uint8_t> focusChangeCells;
+		bool ownFocusDetectorRan = false;
 	};
 
 	// ---- Stage TD-S4 Coded-Grid Chroma Recovery Engine ----

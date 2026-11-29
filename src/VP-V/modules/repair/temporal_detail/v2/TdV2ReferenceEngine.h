@@ -792,6 +792,15 @@ namespace TdV2
 	//     or explicit focus-change flag, so static smooth curved skies & ramps are NEVER falsely vetoed.
 	//   - Matched-focus optical bokeh (`isExplicitBokeh`): supplied strictly by upstream kFocusMap id 32
 	//     (`explicitDefocusedCells`, Plan s1.4 L140) and governed by `cfg_.bokehMode`.
+	// TD pkg G2 (M1): optional per-cell pixel sets for EvaluateFocusGuardStandIn on a grid whose pixels do not tile the cells
+	// as cellPx x cellPx squares (coded chroma: the siting-aware coded -> luma-cell rule). Cell column cx owns the plane
+	// columns [x0[cx], x1[cx]) and cell row cy the rows [y0[cy], y1[cy]) (both clamped to the active rect); an empty range
+	// is a cell with no pixels. Null = the square cellPx grid (every luma caller).
+	struct FocusCellPixelRanges
+	{
+		std::vector<int> x0, x1, y0, y1;
+	};
+
 	inline std::vector<FocusCellInfo> EvaluateFocusGuardStandIn(
 		const ThreeBandPlanes& curBands,
 		const std::vector<ThreeBandPlanes>& refBands,
@@ -804,7 +813,8 @@ namespace TdV2
 		const std::vector<uint8_t>* explicitFocusChangeCells,
 		StandInRegistry* standIns,
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr,
-		const std::vector<double>* cellStepScales = nullptr)
+		const std::vector<double>* cellStepScales = nullptr,
+		const FocusCellPixelRanges* cellPixelRanges = nullptr)
 	{
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::FocusMapK32);

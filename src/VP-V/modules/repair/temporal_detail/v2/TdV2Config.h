@@ -223,6 +223,20 @@ namespace TdV2
 		LowMidCellOnly = 2    // Bokeh keeps L and M; H stays 0 and the Layer-4 fine add-back is skipped (as skipFineBandInBokeh)
 	};
 
+	// TD package G2 (item 4): where the chroma engines' rack-focus veto (enableChromaRackFocusFallback) takes its cells from
+	// when no valid explicitFocusChangeCells map is supplied (a valid explicit map replaces detection in every mode):
+	//   Own          = the chroma D3 detector on coded Cb/Cr alone (default; the behaviour before G2).
+	//   LumaOrChroma = the chroma D3 detector AND the luma engine's focus-change cells (veto where either flags).
+	//   FollowLuma   = the luma focus-change cells only, no chroma D3 passes (the speed option; a colour-only rack focus with
+	//                  static luma is NOT detected - visible as StandInKind::ChromaFocusOwnDetectorOff).
+	// Lean luma reuse (ChromaReusesLumaWeights && enableLeanChromaLumaReuse) runs FollowLuma on both engines.
+	enum class ChromaFocusChangeSource : uint8_t
+	{
+		Own = 0,
+		LumaOrChroma = 1,
+		FollowLuma = 2
+	};
+
 	inline const char* BokehModeToken(BokehMode b)
 	{
 		return b == BokehMode::LowMidCellOnly ? "lm-band-cell-only"
@@ -471,6 +485,7 @@ namespace TdV2
 		// explicitFocusChangeCells (only while enableChromaRackFocusFallback), so chroma runs no second focus detector.
 		// Read by callers (test fixtures, the Step-0 harness; production: the slot-90 integration after W6).
 		bool chromaFollowsLumaFocusChange = false;
+		ChromaFocusChangeSource chromaFocusChangeSource = ChromaFocusChangeSource::Own; // TD pkg G2 (see the enum)
 
 		// Pass 5 (Lever 2): Active-cell surviving-corner Huber weight renormalization (default OFF so
 		// legacy spatial bilinear stays bit-identical for SOTA-4/SOTA-8; enabled in MakeRealTime4k60Preset).

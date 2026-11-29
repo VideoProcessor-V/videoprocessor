@@ -4273,6 +4273,11 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		pl_tex lumaCellWeightsTex = nullptr;
 		pl_tex lumaCellDiagCTex = nullptr;
 		pl_tex lumaMotionGateTex = nullptr;
+		// TD pkg G2: the luma engine's per-cell diag flags (cw x ch RGBA32F, .x == 1 = luma focus change; GpuFrameOutput::
+		// lumaCellDiagFlagsTex), read under chromaFocusChangeSource LumaOrChroma / FollowLuma and lean reuse with no readback.
+		// When null, the CPU fallback vector lumaFocusChangeCells is uploaded instead. Wrong size / empty = no map (visible).
+		pl_tex lumaCellDiagFlagsTex = nullptr;
+		const std::vector<uint8_t>* lumaFocusChangeCells = nullptr;
 		const RefRole* lumaRefRoles = nullptr;
 		int lumaActiveRefCount = 0;
 		QualityPattern::FrameRole frameRole = QualityPattern::FrameRole::Unknown;
@@ -4323,6 +4328,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
 		bool fableLumaWeightsUsed = false;       // TD-OPT-1: Fable estimator -> chroma took the luma weights
 		bool fableChromaHeld = false;            // TD-OPT-1: Fable estimator without luma weights -> chroma held at received
+		std::vector<uint8_t> focusChangeCells;   // TD pkg G2: effective per-cell rack-focus change (diag readback only)
+		bool ownFocusDetectorRan = false;        // TD pkg G2: the chroma D3 detector passes ran this frame
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;
@@ -4370,6 +4377,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
 		bool fableLumaWeightsUsed = false;       // TD-OPT-1: Fable estimator -> chroma took the luma weights
 		bool fableChromaHeld = false;            // TD-OPT-1: Fable estimator without luma weights -> chroma held at received
+		std::vector<uint8_t> focusChangeCells;   // TD pkg G2: effective per-cell rack-focus change (diag readback only)
+		bool ownFocusDetectorRan = false;        // TD pkg G2: the chroma D3 detector passes ran this frame
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;
@@ -6831,13 +6840,23 @@ float td_huber_taper(float diffSq, float diagC)
 			return true;
 		}
 
+		// TD pkg G2: optional GPU-resident luma products for the CPU-plane wrapper (the zero-copy hand-off under test):
+		// when set they replace the CPU vectors (lumaCellWeights upload, lumaFocusChangeCells).
+		struct LumaHandOffTextures
+		{
+			pl_tex cellWeights = nullptr;    // GpuFrameOutput::lumaCellWeightsTex (3*cw x ch RGBA32F)
+			pl_tex cellDiagC = nullptr;      // GpuFrameOutput::lumaCellDiagCTex (3*cw x ch RGBA32F)
+			pl_tex cellDiagFlags = nullptr;  // GpuFrameOutput::lumaCellDiagFlagsTex (cw x ch RGBA32F)
+		};
+
 		// WARP-testable CPU-plane wrapper routing strictly through ProcessChromaGpu (for direct parity testing!).
 		ChromaGpuProcessResult ProcessChromaPlanes(
 			pl_gpu gpu,
 			pl_dispatch dispatch,
 			const ChromaProcessInput& in,
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena,
-			StandInRegistry* standIns = nullptr)
+			StandInRegistry* standIns = nullptr,
+			const LumaHandOffTextures* lumaTex = nullptr)
 		{
 			ChromaGpuProcessResult res;
 			const bool isRgb = (in.deliveredFormat == DeliveredChromaFormat::Rgb444);
@@ -6934,9 +6953,17 @@ float td_huber_taper(float diffSq, float diagC)
 			gIn.lumaRefRoles = in.lumaRefRoles;
 			gIn.lumaActiveRefCount = in.lumaActiveRefCount;
 			gIn.frameRole = in.frameRole;
+			gIn.lumaFocusChangeCells = in.lumaFocusChangeCells;
+			if (lumaTex != nullptr)
+			{
+				gIn.lumaCellDiagCTex = lumaTex->cellDiagC;
+				gIn.lumaCellDiagFlagsTex = lumaTex->cellDiagFlags;
+			}
 
 			// RED-BUG-6: Upload CPU lumaCellWeights into persistent inLumaCellWeightsTex_ (3*cw x ch RGBA32F) when supplied!
-			if (cfg_.ChromaReusesLumaWeights() && in.lumaCellWeights != nullptr)
+			if (lumaTex != nullptr && lumaTex->cellWeights != nullptr)
+				gIn.lumaCellWeightsTex = lumaTex->cellWeights;
+			else if (cfg_.ChromaReusesLumaWeights() && in.lumaCellWeights != nullptr)
 			{
 				const int cellPxUpload = cfg_.cellPx > 0 ? cfg_.cellPx : kCanonicalBlockPx;
 				const int uCw = (in.lumaW + cellPxUpload - 1) / cellPxUpload;
@@ -7098,6 +7125,8 @@ float td_huber_taper(float diffSq, float diagC)
 			res.pulldownRepeatSkipped = gOut.pulldownRepeatSkipped;
 			res.realTimeLmOnlyActive = gOut.realTimeLmOnlyActive;
 			res.fastObjectMaskedCells = gOut.fastObjectMaskedCells;
+			res.focusChangeCells = gOut.focusChangeCells;
+			res.ownFocusDetectorRan = gOut.ownFocusDetectorRan;
 			res.scratchShort = gOut.scratchShort;
 			res.lastError = gOut.lastError;
 			if (!ok)
