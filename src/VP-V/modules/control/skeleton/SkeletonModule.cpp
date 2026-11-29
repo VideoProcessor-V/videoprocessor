@@ -4332,6 +4332,10 @@ namespace Vpv
 				// either way built with the measured source period and the queue frames: the record histories
 				// (quality_pattern, td.trail_summary) are max(floor seconds, queue x period).
 				b->registry = Bundle::MakeRegistry(b->wiring, st.periodMs, VpSkeleton::QueueFrames(gs), b->dims);
+				// Stop lane workers before Configure so no CPU worker job is mid-write on the old state
+				// while CarryCpuFrom snapshots published slots (restarted below if startWorkers_).
+				if (b->threads.Running())
+					b->threads.Stop();
 				b->lane.Configure(st.settings.lane, b->registry, consumers, gs, card, tier, seq, false,
 					startWorkers_ ? (seq + 1u) : seq);
 				b->lane.SetExternalProducts(outside);

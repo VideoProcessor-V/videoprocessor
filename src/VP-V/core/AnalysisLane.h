@@ -950,6 +950,26 @@ public:
             return false;
         if (CopyCarriedCpu(id, seq, dst, n))
             return true;
+        const Node& node = st->graph.nodes[size_t(idx)];
+        if (node.sealLag == 0 && !node.orderedChain) {
+            SlotSet& set = st->table->At(size_t(idx));
+            if (st->runner && set.StateOf(seq) == SlotState::Writing)
+                st->runner->TakeOverCpuInFlight(id, seq);
+            const ReadInfo ri = set.Read(seq, /*allowPublished=*/true);
+            if (ri.header != nullptr
+                && (ind_ == nullptr || VpIndicator::SameFor(ri.header->honoured, ind_->StampOf(seq), node.reads))) {
+                bool copied = false;
+                const PublishedRead pr = ReadPublishedBytes(set, *st->bufs[size_t(idx)], seq,
+                    [dst, n, &copied](const uint8_t* p, size_t bytes) {
+                        if (bytes == n) {
+                            std::copy_n(p, n, dst);
+                            copied = true;
+                        }
+                    });
+                if (pr == PublishedRead::Copied && copied)
+                    return true;
+            }
+        }
         const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the owner form's frame (req.seq)
         const bool ok = RunCpuLive(*st, st->graph.nodes[size_t(idx)], seq, 0u, dst, n, inputOf);
         if (ok)
@@ -2029,6 +2049,13 @@ private:
             const VpIndicator::CounterMask carryMask = cn.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
             const uint64_t keepHistory = std::max<uint64_t>(uint64_t(nn.history) + uint64_t(newSt.graph.maxSealLag), 1u);
             const SlotSet& cset = oldSt.table->At(ci);
+            if (oldSt.runner) {
+                for (uint16_t k = 0; k < cset.Ring(); ++k) {
+                    const VpAncestry::SlotView v = cset.ViewAt(k);
+                    if (v.present && !v.lanePublished && !v.valid && cset.StateOf(v.seq) == SlotState::Writing)
+                        oldSt.runner->TakeOverCpuInFlight(cn.id, v.seq);
+                }
+            }
             for (uint16_t k = 0; k < cset.Ring(); ++k) {
                 const VpAncestry::SlotView v = cset.ViewAt(k);
                 if (!v.present || !(v.lanePublished || v.valid))
