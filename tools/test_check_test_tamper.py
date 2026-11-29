@@ -143,9 +143,26 @@ class JudgeTests(unittest.TestCase):
 
 
 class GitTests(unittest.TestCase):
+    """Trailer, late-waiver, ledger and Bill-file rules on PRE-REGISTER history: every synthetic commit is made an ancestor
+    of LEGACY_BASE (the brief keeps today's rule there, B1). The register rule for later commits is covered by
+    test_check_test_tamper_register.py."""
+
     def _g(self, root, *a):
         subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t"] + list(a),
                        check=True, capture_output=True)
+
+    @contextlib.contextmanager
+    def _pre_register(self, root):
+        saved = getattr(T, "LEGACY_BASE", None)
+        T.LEGACY_BASE = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        try:
+            yield
+        finally:
+            T.LEGACY_BASE = saved
+
+    def _main(self, argv):
+        with self._pre_register(argv[argv.index("--root") + 1]):
+            return T.main(argv)
 
     def test_range_scan(self):
         with tempfile.TemporaryDirectory() as r:
@@ -160,10 +177,11 @@ class GitTests(unittest.TestCase):
             self._g(r, "commit", "-qam", "bad")
             open(p, "w").write("x=3\n")
             self._g(r, "commit", "-qam", "ok\n\nWAIVER-T9: why")
-            res = T.scan(r, base + "..HEAD")
+            with self._pre_register(r):
+                res = T.scan(r, base + "..HEAD")
             self.assertEqual([bool(x["violations"]) for x in res], [True, False])
-            self.assertEqual(T.main(["--root", r, "--range", base + "..HEAD", "--strict"]), 1)
-            self.assertEqual(T.main(["--root", r, "--range", "nonsense..HEAD", "--strict"]), 2)
+            self.assertEqual(self._main(["--root", r, "--range", base + "..HEAD", "--strict"]), 1)
+            self.assertEqual(self._main(["--root", r, "--range", "nonsense..HEAD", "--strict"]), 2)
 
     def test_follow_up_waives_an_earlier_commit_without_history_rewrite(self):
         with tempfile.TemporaryDirectory() as r:
@@ -178,12 +196,12 @@ class GitTests(unittest.TestCase):
             self._g(r, "commit", "-qam", "bad")
             bad = subprocess.run(["git", "-C", r, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
             rng = base + "..HEAD"
-            self.assertEqual(T.main(["--root", r, "--range", rng, "--strict"]), 1)
+            self.assertEqual(self._main(["--root", r, "--range", rng, "--strict"]), 1)
             self._g(r, "commit", "--allow-empty", "-qm", "late waiver\n\nWAIVER-T9: why\nWaives: " + bad[:9])
-            self.assertEqual(T.main(["--root", r, "--range", rng, "--strict"]), 0)
+            self.assertEqual(self._main(["--root", r, "--range", rng, "--strict"]), 0)
             # a Waives: line without a WAIVER trailer, or naming another commit, waives nothing
             self._g(r, "commit", "--allow-empty", "-qm", "noise\n\nWaives: " + bad[:9])
-            self.assertEqual(T.main(["--root", r, "--range", rng, "--strict"]), 0)
+            self.assertEqual(self._main(["--root", r, "--range", rng, "--strict"]), 0)
             self.assertEqual(T.late_waivers(["x\nWaives: abcdef1"]), set())
 
     def _bad_repo(self, r):
@@ -216,7 +234,7 @@ class GitTests(unittest.TestCase):
     def _run(self, argv):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = T.main(argv)
+            rc = self._main(argv)
         return rc, buf.getvalue()
 
     def test_ledger_waives_only_with_an_existing_gate_record(self):
@@ -234,7 +252,7 @@ class GitTests(unittest.TestCase):
             rc, out = self._run(argv)
             self.assertEqual(rc, 0)
             self.assertIn("ledger-waived 1", out)
-            self.assertIn("(1 by trailer)", out)  # the ledger commit itself carries a trailer
+            self.assertIn("trailer 1, ledger 1)", out)  # the ledger commit itself carries a trailer (B1 audit L-2 split)
             self.assertEqual(self._run(["--root", r, "--range", rng, "--gate-root", gate, "--json"])[0], 0)
 
     def test_ledger_entry_without_gate_record_or_for_another_sha_waives_nothing(self):
@@ -348,7 +366,7 @@ class GitTests(unittest.TestCase):
             self._g(r, "commit", "-qam", "ok\n\nWAIVER-T9: why")
             rc, out = self._run(["--root", r, "--range", rng, "--strict"])
             self.assertEqual(rc, 1)
-            self.assertIn("1 waived (1 by trailer), ledger-waived 0", out)
+            self.assertIn("1 waived (register 0, legacy 0, late 0, trailer 1, ledger 0), ledger-waived 0", out)
 
     def test_unreadable_ledger_is_an_error_and_the_ledger_file_is_guarded(self):
         with tempfile.TemporaryDirectory() as r:

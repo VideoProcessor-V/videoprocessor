@@ -38,3 +38,19 @@ Overnight run:
 Without `-Gpu`, `VP_COMBO_GPU=0`. With `-Gpu` the script refuses on battery and
 sets `VP_TEST_ADAPTER=NVIDIA`. The C++ `CombinationRunner` reads `VP_COMBO_FILE`
 and appends failing lines plus ` # reason` to `VP_COMBO_LOG`.
+
+Test changes and waivers:
+
+A WAIVER trailer alone waives NOTHING (TEAM-RULES "Waivers", owner 11-29). An
+edited, deleted or weakened test, checker or baseline needs a register entry in
+`docs/audit/waiver-register.json` plus a grant file
+`<gate root>/waiver-grants/<ID>.md` (the coordinator's handover folder) written by the coordinator or the
+owner. Coders request waivers through their lead and never grant them. Each test
+change needs a derived bar and a mutation proof. The process is in
+`docs/audit/waiver-register.md`, and `tools/check_test_tamper.py` enforces it.
+
+Merge commits are checked too (fix lead 2 ruling, 11-29). The checker judges each merge after
+57f9a545a by its own change (`git show --remerge-diff`). A resolution that drops a test line from the
+integration branch (the first parent) is flagged, even when it takes the merged package's exact text:
+a dropped test needs its own waiver, listed on the merge sha. A resolution that keeps the first parent's
+text, or keeps both sides, is not flagged. Self-tests cover both directions.
