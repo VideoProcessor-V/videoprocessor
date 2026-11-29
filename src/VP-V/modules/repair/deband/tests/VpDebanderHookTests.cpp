@@ -13,6 +13,9 @@
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/deband/tests/A5DebandBench.h>
 #include <VP-V/tests/support/RealClipLibrary.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
+#include <VP-V/modules/control/skeleton/PlTexBackend.h>
+#include <chrono>
 #include <vprenderer/GrainPreserve.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -3428,6 +3431,150 @@ if (p.x < sz.x && p.y < sz.y) {
 			pl_dispatch_destroy(&dispatch);
 			Logger::WriteMessage(("A5 bench " + job.clip + ": done, failures " + std::to_string(failures) + "\n").c_str());
 			Assert::AreEqual(0, failures, L"no Apply failed");
+		}
+
+		// Bench (opt-in VP_TEST_BENCH=1; coordinator 11-29): the shared grain split (P10, the analysis lane's GrainSplitKernel)
+		// per STAGE, steady-clock GPU ms (one pl_timer per stage), at 1080p and 4K, Compact (production grain_split_storage) and
+		// Full storage. Rebuilt from the 11-11 scratch instrument (r2-char-tools CharP10TimingTests, never committed): same
+		// kernel, same synthetic ramp + noise plane, same tap law (code << 6); this one times each of the seven Splitter steps and
+		// the extend pass separately, and the tap upload by wall clock. Warm-up VP_P10_WARMUP_S (default 20 s) before timing;
+		// VP_P10_FRAMES (default 120) timed frames; VP_P10_OUT the log (default p10-stages.log). The GPU script logs clocks /
+		// pstate and CPU load meanwhile (the 11-11 numbers were CPU-contended).
+		BEGIN_TEST_METHOD_ATTRIBUTE(A5GrainSplitStageTimingBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(A5GrainSplitStageTimingBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "A5GrainSplitStageTimingBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
+			const std::string outEnv = RealClip::Env("VP_P10_OUT"), framesEnv = RealClip::Env("VP_P10_FRAMES"), warmEnv = RealClip::Env("VP_P10_WARMUP_S");
+			const std::string outPath = outEnv.empty() ? std::string("p10-stages.log") : outEnv;
+			const int frames = framesEnv.empty() ? 120 : (std::max)(10, std::atoi(framesEnv.c_str()));
+			const double warm = warmEnv.empty() ? 20.0 : std::atof(warmEnv.c_str());
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			std::ofstream out(outPath, std::ios::trunc);
+			const char* stageName[7] = { "half", "low_down", "stats", "reduce", "level", "nmin", "wiener" };
+			auto makeTex = [&](VpSkeleton::TexFormat f, int w, int h) {
+				pl_tex_params tp{};
+				tp.w = w; tp.h = h; tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, f);
+				tp.sampleable = true; tp.storable = true; tp.host_writable = true;
+				Assert::IsNotNull(tp.format, L"no texture format");
+				pl_tex t = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(t, L"cannot create the texture");
+				return t;
+			};
+			auto stats = [](std::vector<double> v, double& median, double& mean, double& p95) {
+				std::sort(v.begin(), v.end());
+				double s = 0; for (double x : v) s += x;
+				mean = v.empty() ? 0.0 : s / double(v.size());
+				median = v.empty() ? 0.0 : v[v.size() / 2];
+				p95 = v.empty() ? 0.0 : v[(std::min)(v.size() - 1, size_t(double(v.size()) * 0.95))];
+			};
+			const int sizes[2][2] = { { 1920, 1080 }, { 3840, 2160 } };
+			for (const auto& sz : sizes)
+			{
+				const int w = sz[0], h = sz[1];
+				const VpSkeleton::Dims dims{ uint32_t(w), uint32_t(h) };
+				std::vector<uint16_t> codes(size_t(w) * h);
+				uint32_t seed = 7u;
+				for (size_t i = 0; i < codes.size(); ++i)
+				{
+					seed = seed * 1664525u + 1013904223u;
+					codes[i] = uint16_t(200 + (int(i % size_t(w)) * 600) / w + int((seed >> 8) % 41u) - 20);
+				}
+				VpSkeleton::SourceFrameView view;
+				view.seq = 1; view.luma = codes.data(); view.width = uint32_t(w); view.height = uint32_t(h); view.strideSamples = uint32_t(w); view.msbShift = 6;
+				pl_tex tap = makeTex(VpSkeleton::TexFormat::R16, w, h);
+				pl_tex extended = makeTex(VpSkeleton::TexFormat::R16, w, h);
+				RegionEvidence::Rect picture;
+				picture.left = 0; picture.top = 0; picture.right = w; picture.bottom = h;
+				std::vector<uint16_t> scratch;
+				for (GrainSplit::Storage storage : { GrainSplit::Storage::Compact, GrainSplit::Storage::Full })
+				{
+					VpLaneProducts::GrainSplitKernel kernel(storage);
+					Assert::IsTrue(kernel.Prepare(gpu, dispatch, dims), L"kernel prepare");
+					const VpSkeleton::ProductTexLayout layout = kernel.Layout(dims);
+					std::vector<pl_tex> outs;
+					for (const VpSkeleton::TexTerm& t : layout.terms)
+					{
+						const uint32_t tw = t.absW ? t.absW : (dims.width + (1u << t.shift) - 1u) >> t.shift;
+						const uint32_t th = t.absH ? t.absH : (dims.height + (1u << t.shift) - 1u) >> t.shift;
+						outs.push_back(makeTex(t.fmt, int(tw), int(th)));
+					}
+					const uint32_t steps = kernel.Steps(dims);
+					std::vector<pl_timer> stageTimer(steps + 1);
+					for (pl_timer& t : stageTimer) t = pl_timer_create(gpu);
+					VpLaneProducts::KernelContext c;
+					c.gpu = gpu; c.dispatch = dispatch; c.id = VpSkeleton::kP10GrainSplit; c.dims = dims; c.extended = extended; c.tap = tap;
+					c.picture = picture; c.live = true;
+					for (size_t i = 0; i < outs.size() && i < c.out.size(); ++i) c.out[i] = outs[i];
+					c.outCount = outs.size();
+					std::vector<std::vector<double>> stageMs(steps + 1);
+					std::vector<double> totalMs, uploadMs, wallMs;
+					const auto warmStart = std::chrono::steady_clock::now();
+					int warmFrames = 0;
+					for (int f = 0;; ++f)
+					{
+						const bool warming = std::chrono::duration<double>(std::chrono::steady_clock::now() - warmStart).count() < warm;
+						if (!warming && int(totalMs.size()) >= frames) break;
+						c.seq = uint64_t(f + 10);
+						view.seq = c.seq;
+						const auto t0 = std::chrono::steady_clock::now();
+						Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, tap, view, 0, uint32_t(h), scratch), L"tap upload");
+						pl_gpu_finish(gpu);
+						const auto t1 = std::chrono::steady_clock::now();
+						Assert::IsTrue(VpLaneProducts::ExtendTap(dispatch, tap, extended, picture, stageTimer[steps]), L"extend pass");
+						for (uint32_t s2 = 0; s2 < steps; ++s2)
+						{
+							c.timer = stageTimer[s2];
+							Assert::IsTrue(kernel.Step(c, s2), ExtendedRangeGpuProbe::ToWide(kernel.LastError()).c_str());
+						}
+						pl_gpu_finish(gpu);
+						const auto t2 = std::chrono::steady_clock::now();
+						double tot = 0.0;
+						std::vector<double> per(steps + 1, 0.0);
+						for (uint32_t s2 = 0; s2 <= steps; ++s2)
+						{
+							uint64_t ns, sum = 0;
+							while ((ns = pl_timer_query(gpu, stageTimer[s2])) != 0) sum += ns;
+							per[s2] = double(sum) / 1.0e6;
+							tot += per[s2];
+						}
+						if (warming) { ++warmFrames; continue; }
+						for (uint32_t s2 = 0; s2 <= steps; ++s2) stageMs[s2].push_back(per[s2]);
+						totalMs.push_back(tot);
+						uploadMs.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+						wallMs.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
+					}
+					const char* st = storage == GrainSplit::Storage::Full ? "Full" : "Compact";
+					double md = 0, mn = 0, p9 = 0;
+					for (uint32_t s2 = 0; s2 <= steps; ++s2)
+					{
+						stats(stageMs[s2], md, mn, p9);
+						const std::string name = s2 == steps ? std::string("extend") : (std::to_string(s2) + "_" + (s2 < 7 ? stageName[s2] : "step"));
+						out << "STAGE " << w << "x" << h << " storage=" << st << " stage=" << name << " gpu_ms median=" << md << " mean=" << mn << " p95=" << p9 << "\n";
+					}
+					stats(totalMs, md, mn, p9);
+					out << "TOTAL " << w << "x" << h << " storage=" << st << " frames=" << totalMs.size() << " warmup_frames=" << warmFrames
+						<< " gpu_ms(extend + " << steps << " steps) median=" << md << " mean=" << mn << " p95=" << p9;
+					stats(wallMs, md, mn, p9);
+					out << " wall_ms(extend + steps + finish) median=" << md << " p95=" << p9;
+					stats(uploadMs, md, mn, p9);
+					out << " tap_upload_wall_ms median=" << md << " p95=" << p9 << "\n";
+					out.flush();
+					for (pl_timer& t : stageTimer) pl_timer_destroy(gpu, &t);
+					for (pl_tex& t : outs) pl_tex_destroy(gpu, &t);
+					kernel.Release(gpu);
+				}
+				pl_tex_destroy(gpu, &tap);
+				pl_tex_destroy(gpu, &extended);
+			}
+			pl_dispatch_destroy(&dispatch);
+			Logger::WriteMessage(("A5 P10 stage timing written to " + outPath + "\n").c_str());
 		}
 	};
 }

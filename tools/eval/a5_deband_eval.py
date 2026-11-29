@@ -32,8 +32,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import eval_metrics as em  # noqa: E402
 import nr_metrics as nr  # noqa: E402
+import eval_io as eio  # noqa: E402
 
-FFMPEG = r"D:\tools\ffmpeg\bin\ffmpeg.exe"
+FFMPEG = os.environ.get("VP_EVAL_FFMPEG") or eio.DEFAULT_FFMPEG   # the harness default (eval_io)
 BD = 10
 PROBE_RMS = 2.0          # probe grain, 10-bit codes RMS: film-like (0.7 px), the 1-3 code range of real grain
 PROBE_SEEDS = (101, 202)  # the seeds the harness tools use (cr_grainsafe_eval, adaptive_mosquito)
