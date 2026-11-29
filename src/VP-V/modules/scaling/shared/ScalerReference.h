@@ -82,20 +82,23 @@ namespace ScalerReference
 		return ResampleAxis(ResampleAxis(in, true, 0.0, in.w, dstW, spec, phaseX), false, 0.0, in.h, dstH, spec, phaseY);
 	}
 
-	// Waiver triage S7 (C2, 11-29): the analytic energy gain of one axis of a 2x upscale with these taps for a source cosine of
-	// frequency `omega` (rad / source px). Output texel i sits at source position (i + 0.5) / 2 (phases 0.25 / 0.75); the
-	// cosine leaves it as Re(e^{i theta} P(omega)), P = sum_t tap_t e^{i omega (x_t + 0.5 - pos)}, so the energy gain is the
-	// mean of |P|^2 over the two phases. A 2-D separable mode's amplitude gain is sqrt(gain_x x gain_y). The test bounds
-	// (grain retention ceilings) are computed from this, so they follow the kernel definition, never a literal.
-	inline double PassbandEnergy2x(const ScalerKernels::Spec& spec, double omega)
+	// Waiver triage S7 (C2, 11-29): the analytic energy gain of one axis of a resample srcSize -> dstSize with these taps for a
+	// source cosine of frequency `omega` (rad / source px), over output texels [i0, i1) (the window a test measures, so the
+	// phase distribution is exactly that window's). Output texel i sits at source position (i + 0.5) x srcSize / dstSize; the
+	// cosine leaves it as Re(e^{i theta} P_i(omega)), P_i = sum_t tap_t e^{i omega (x_t + 0.5 - pos)}, so the energy gain is
+	// the mean of |P_i|^2 over the window. A 2-D separable mode's amplitude gain is sqrt(gain_x x gain_y). Test bounds (grain
+	// retention ceilings) are computed from this at the test's own ratio, so they follow the kernel definition and the ratio.
+	inline double PassbandEnergy(const ScalerKernels::Spec& spec, double omega, int srcSize, int dstSize, int i0, int i1)
 	{
+		const double ratio = static_cast<double>(srcSize) / dstSize;
 		double e = 0.0;
-		for (int i : { 40, 41 })   // two adjacent output texels: source positions 20.25 and 20.75 (interior, both phases)
+		int n = 0;
+		for (int i = i0; i < i1; ++i, ++n)
 		{
 			std::vector<double> taps;
 			int first = 0;
-			Taps(spec, 0.0, 0.5, i, taps, first);
-			const double pos = (i + 0.5) * 0.5;
+			Taps(spec, 0.0, ratio, i, taps, first);
+			const double pos = (i + 0.5) * ratio;
 			double re = 0.0, im = 0.0;
 			for (size_t t = 0; t < taps.size(); ++t)
 			{
@@ -103,8 +106,14 @@ namespace ScalerReference
 				re += taps[t] * std::cos(omega * d);
 				im += taps[t] * std::sin(omega * d);
 			}
-			e += 0.5 * (re * re + im * im);
+			e += re * re + im * im;
 		}
-		return e;
+		return n > 0 ? e / n : 0.0;
+	}
+
+	// The 2x form (both phases 0.25 / 0.75): two adjacent interior output texels.
+	inline double PassbandEnergy2x(const ScalerKernels::Spec& spec, double omega)
+	{
+		return PassbandEnergy(spec, omega, 1, 2, 40, 42);
 	}
 }

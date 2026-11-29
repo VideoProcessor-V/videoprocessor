@@ -429,8 +429,14 @@ namespace VideoProcessorTest
 			// amplification allowed) but each kernel's ANALYTIC passband bound, computed below from the kernel definition
 			// (the same taps ScalerReference::Taps uses), so it follows the default alias-safe kernel; and the exact mix law
 			// (the blend's grain is w x sharp grain + (1 - w) x alias-safe grain, linear per pixel) is asserted again.
+			// S7 per ratio (lead 11-29): 2x, 1.5 and 1.333 (the FL35 1080 -> 1440 fit), each bound derived at its own ratio.
 			using namespace HybridBlend;
-			const int sw = 48, sh = 48, ow = 96, oh = 96;
+			const int sw = 48, sh = 48;
+			float wMin = 1.0f, wMax = 0.0f;
+			for (const int ow : { 96, 72, 64 })
+			{
+			const int oh = ow;
+			const double toSrc = static_cast<double>(sw) / ow;   // output texel centre -> source position
 
 			struct Harmonic { double wx; double wy; double ph; };
 			Harmonic modes[16] = {};
@@ -458,7 +464,7 @@ namespace VideoProcessorTest
 			for (int qy = 8; qy < oh - 8; ++qy)
 				for (int qx = 8; qx < ow - 8; ++qx)
 				{
-					const double g = evalGrain((qx + 0.5) * 0.5, (qy + 0.5) * 0.5);
+					const double g = evalGrain((qx + 0.5) * toSrc, (qy + 0.5) * toSrc);
 					gtGrain2x.at(qx, qy) = g;
 					gtEnergy += g * g;
 				}
@@ -474,17 +480,17 @@ namespace VideoProcessorTest
 			safeSpecs[1].radius = 2;
 			safeSpecs[2] = ScalerKernels::DefaultAliasSafe();   // the product default (Catmull-Rom, OD 11-29 ~09:00)
 
-			// S7: the analytic passband bound of a kernel at this 2x upscale. A source cosine of frequency w (rad / source px)
-			// leaves output phase d (the two 2x phases: output centre at source position frac 0.25 / 0.75) as
-			// Re(e^{i...} P_d(w)), P_d(w) = sum_t tap_t e^{i w (x_t + 0.5 - pos)}; its energy gain is mean_d |P_d|^2 per axis
-			// (separable: the product of the two axes). The bound is the largest per-mode amplitude gain over the grain's
-			// modes: any weighted mix of modes, and (by convexity of |w a + (1 - w) b|^2) any blend of two kernels, stays
-			// at or below max(bound_sharp, bound_safe). Model check (scratch D:\codex\reviews-scratch\w6-fix\c2\s7_model.py):
-			// bounds Lanczos-3 1.0040, Catmull-Rom 0.9999, hermite 0.9910; measured retentions 1.0016 / 0.9982 / 0.9706.
+			// S7: the analytic passband bound of a kernel at THIS ratio over the measured window (ScalerReference::PassbandEnergy:
+			// mean over the window's output texels of |sum_t tap_t e^{i w (x_t + 0.5 - pos)}|^2 per axis; separable). It is an UPPER
+			// limit: the largest per-mode amplitude gain over the grain's modes; any weighted mix of modes, and (by convexity of
+			// |w a + (1 - w) b|^2) any blend of two kernels, stays at or below max(bound_sharp, bound_safe). Model check (scratch
+			// D:\codex\reviews-scratch\w6-fix\c2\s7_ratio_model.py): Lanczos-3 bound 1.0040 / 1.0038 / 1.0039 (measured 1.0016 /
+			// 1.0015 / 1.0015), Catmull-Rom 0.9999 (0.9982-0.9983), hermite 0.9910-0.9914 (0.9706-0.9717) at 2x / 1.5 / 1.333.
 			auto passbandBound = [&](const ScalerKernels::Spec& spec) {
 				double b = 0.0;
 				for (const Harmonic& mo : modes)
-					b = (std::max)(b, std::sqrt(ScalerReference::PassbandEnergy2x(spec, mo.wx) * ScalerReference::PassbandEnergy2x(spec, mo.wy)));
+					b = (std::max)(b, std::sqrt(ScalerReference::PassbandEnergy(spec, mo.wx, sw, ow, 8, ow - 8) *
+						ScalerReference::PassbandEnergy(spec, mo.wy, sh, oh, 8, oh - 8)));
 				return b;
 			};
 			const double sharpBound = passbandBound(sharpSpec);
@@ -498,7 +504,6 @@ namespace VideoProcessorTest
 				{ L"texture", 512.0 / 1023.0, 0.06, 0.90 }
 			};
 
-			float wMin = 1.0f, wMax = 0.0f;
 			for (const ScalerKernels::Spec& safeSpec : safeSpecs)
 			{
 				const double safeBound = passbandBound(safeSpec);
@@ -573,11 +578,12 @@ namespace VideoProcessorTest
 									std::to_wstring(w)).c_str());
 								Assert::IsTrue(retention >= b.minRet && retention <= maxRet,
 									(std::wstring(b.name) + L" real-kernel grain retention out of [" + std::to_wstring(b.minRet) + L", " +
-										std::to_wstring(maxRet) + L" (analytic passband bound)]: " +
+										std::to_wstring(maxRet) + L" (analytic passband bound at " + std::to_wstring(ow) + L"/48)]: " +
 										std::to_wstring(retention) + L" at w=" + std::to_wstring(w)).c_str());
 							}
 				}
 			}
+			}   // ratio
 			Assert::AreEqual(0.0f, wMin, L"the grid reaches w = 0 (the alias-safe branch alone)");
 			Assert::AreEqual(1.0f, wMax, L"the grid reaches w = 1 (the sharp branch alone)");
 		}
