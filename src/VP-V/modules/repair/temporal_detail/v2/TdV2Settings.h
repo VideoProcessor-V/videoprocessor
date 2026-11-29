@@ -15,7 +15,9 @@
 //   - temporal_detail = off (default) | shadow | on
 //   - td_mode         = cell (default) | strict
 //   - td_preset       = realtime (default, harness-only) | reference
-//   - td_overlay      = off (default) | weights | maps | focus | motion
+//   - td_overlay      = off (default) | weights | maps | focus | motion  (reserved: no Config field, no effect yet)
+//   - TD-SET-2 (package A, 2026-11-28): td_dpb_detail_bank, td_huber_renorm, td_trajectory_dilation, td_bokeh_mode,
+//     td_skip_fine_band_in_bokeh, td_lm_only map existing Config fields; every default = the Config default (P0 unchanged).
 //
 // Header-only, C++14/17, no Windows headers.
 #pragma once
@@ -110,6 +112,13 @@ namespace TdV2
 		bool regionTailoring = false;      // Stage A4-1: continuous smoothstep region modulation + Pass 3A edge-aware blending
 		double bokehMatchDelta = 0.0;      // Stage A4-1: matched-focus bokeh gating tolerance (0.0 = off, else 0.125/0.25/0.375)
 		bool regionDeband = false;         // Stage A4-1: direct L-band region-aware debanding + td.maps guidance
+		// TD-SET-2 (package A): keys for existing Config fields, defaults = the Config defaults (shipping point P0).
+		bool dpbDetailBank = false;        // td_dpb_detail_bank -> enableDpbDetailBankV2 (used only with anchored carry)
+		bool huberRenorm = false;          // td_huber_renorm -> enableActiveCornerHuberRenorm
+		bool trajectoryDilation = true;    // td_trajectory_dilation -> enableTrajectoryMotionDilation
+		BokehMode bokehMode = BokehMode::Untouched; // td_bokeh_mode = untouched | low_band_only -> bokehMode
+		bool skipFineBandInBokeh = true;   // td_skip_fine_band_in_bokeh -> skipFineBandInBokeh
+		bool lmOnly = false;               // td_lm_only -> realTimeLmOnly
 	};
 
 	namespace Detail
@@ -251,6 +260,18 @@ namespace TdV2
 		if (k == "td_neighborhood_clamp") return parseOnOff("td_neighborhood_clamp", settings.neighborhoodClamp);
 		if (k == "td_region_tailoring") return parseOnOff("td_region_tailoring", settings.regionTailoring);
 		if (k == "td_region_deband") return parseOnOff("td_region_deband", settings.regionDeband);
+		if (k == "td_dpb_detail_bank") return parseOnOff("td_dpb_detail_bank", settings.dpbDetailBank);
+		if (k == "td_huber_renorm") return parseOnOff("td_huber_renorm", settings.huberRenorm);
+		if (k == "td_trajectory_dilation") return parseOnOff("td_trajectory_dilation", settings.trajectoryDilation);
+		if (k == "td_skip_fine_band_in_bokeh") return parseOnOff("td_skip_fine_band_in_bokeh", settings.skipFineBandInBokeh);
+		if (k == "td_lm_only") return parseOnOff("td_lm_only", settings.lmOnly);
+		if (k == "td_bokeh_mode")
+		{
+			if (v == "untouched") { settings.bokehMode = BokehMode::Untouched; return true; }
+			if (v == "low_band_only") { settings.bokehMode = BokehMode::LowBandCellOnly; return true; }
+			problem = "invalid td_bokeh_mode value '" + value + "' (expected untouched|low_band_only)";
+			return false;
+		}
 		if (k == "td_bokeh_match_delta")
 		{
 			if (v == "off") { settings.bokehMatchDelta = 0.0; return true; }
@@ -301,6 +322,12 @@ namespace TdV2
 		cfg.enableRegionTailoring = s.regionTailoring;
 		cfg.bokehMatchDelta = ClampBokehMatchDelta(s.bokehMatchDelta);
 		cfg.enableRegionDeband = s.regionDeband;
+		cfg.enableDpbDetailBankV2 = s.dpbDetailBank;
+		cfg.enableActiveCornerHuberRenorm = s.huberRenorm;
+		cfg.enableTrajectoryMotionDilation = s.trajectoryDilation;
+		cfg.bokehMode = s.bokehMode;
+		cfg.skipFineBandInBokeh = s.skipFineBandInBokeh;
+		cfg.realTimeLmOnly = s.lmOnly;
 		if (originalPathway)
 			ApplyOriginalPathwayOverride(cfg);
 		return cfg;
@@ -487,7 +514,7 @@ namespace TdV2
 		else
 			line += ", estimator=current";
 		if (in.settings.overlay != OverlayMode::Off)
-			line += ", overlay=" + std::string(OverlayModeToken(in.settings.overlay));
+			line += ", overlay=" + std::string(OverlayModeToken(in.settings.overlay)) + " (reserved, no effect)"; // no overlay consumer exists (TD-SET-2)
 		line += ", tier=" + std::string(TdTierName(in.tier));
 		line += ", lead E=" + std::to_string(clampedE) + "/" + std::to_string(target);
 

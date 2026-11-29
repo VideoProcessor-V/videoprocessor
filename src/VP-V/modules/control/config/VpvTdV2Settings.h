@@ -50,6 +50,14 @@ namespace VpvTdV2Settings
 			{ "td_region_tailoring", &F::tdRegionTailoring, nullptr },
 			{ "td_bokeh_match_delta", &F::tdBokehMatchDelta, nullptr },
 			{ "td_region_deband", &F::tdRegionDeband, nullptr },
+			// TD-SET-2 (package A, settings completion; td_preset stays harness-only, plan 99 TD-12)
+			{ "td_blind_estimator", &F::tdBlindEstimator, nullptr },
+			{ "td_dpb_detail_bank", &F::tdDpbDetailBank, nullptr },
+			{ "td_huber_renorm", &F::tdHuberRenorm, nullptr },
+			{ "td_trajectory_dilation", &F::tdTrajectoryDilation, nullptr },
+			{ "td_bokeh_mode", &F::tdBokehMode, nullptr },
+			{ "td_skip_fine_band_in_bokeh", &F::tdSkipFineBandInBokeh, nullptr },
+			{ "td_lm_only", &F::tdLmOnly, nullptr },
 		};
 		count = sizeof(kFields) / sizeof(kFields[0]);
 		return kFields;

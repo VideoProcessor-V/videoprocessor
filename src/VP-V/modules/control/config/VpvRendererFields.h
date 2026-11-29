@@ -177,6 +177,14 @@ namespace VpvRenderer
 		std::string tdRegionTailoring = "off";
 		std::string tdBokehMatchDelta = "off";
 		std::string tdRegionDeband = "off";
+		// TD-SET-2 (package A): the Fable estimator switch and keys for existing engine fields (defaults = P0).
+		std::string tdBlindEstimator = "current";
+		std::string tdDpbDetailBank = "off";
+		std::string tdHuberRenorm = "off";
+		std::string tdTrajectoryDilation = "on";
+		std::string tdBokehMode = "untouched";
+		std::string tdSkipFineBandInBokeh = "on";
+		std::string tdLmOnly = "off";
 		// Delta 15 S8-2: the SSIM weight (and the CNN's, 2c) lowered at a low
 		// bitrate quality, down to the floor; the faithful anti-ringing raised.
 		bool ssimBitrateAware = true;

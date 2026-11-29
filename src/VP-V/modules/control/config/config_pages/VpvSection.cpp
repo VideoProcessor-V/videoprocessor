@@ -529,7 +529,8 @@ namespace Vpv
 						"(\"limit: cell (AVC 8x8)\"). On HEVC/AV1 or unknown transforms this switch shows \"inactive: transform unknown\" "
 						"and the statistical kappa limit governs instead.\n\n");
 				if (k == "td_overlay")
-					return QStringLiteral("Default off. Diagnostic overlay planned for Wave 4-6 hookup showing blend weights, td.maps fields, focus vetoes, or motion gates.\n\n");
+					return QStringLiteral("Default off. Diagnostic overlay planned for Wave 4-6 hookup showing blend weights, td.maps fields, focus vetoes, or motion gates. "
+						"Reserved, no effect: no Config field or overlay consumer exists yet (the status line says so).\n\n");
 				if (k == "td_solver")
 					return QStringLiteral("Default active_set (exact constrained QP solver over subsets, w_k >= 0, sum w_k <= 1). legacy_clip retains the old clip-then-rescale solver for ablation.\n\n");
 				if (k == "td_quality_signal")
@@ -558,6 +559,20 @@ namespace Vpv
 					return QStringLiteral("Default off. Matched-focus bokeh tailoring tolerance on |focus_ref - focus_cur| in [0, 1] focus space (off | 0.125 | 0.25 | 0.375): vetoes high-band import on rack-focus mismatch while allowing clean L-band stabilization on matched out-of-focus depth (Stage A4-1).\n\n");
 				if (k == "td_region_deband")
 					return QStringLiteral("Default off. Direct L-band region-aware temporal debanding on flat/shallow-gradient regions bounded by the quantization step, publishing coordination guidance to td.maps for downstream debanders (Stage A4-1).\n\n");
+				if (k == "td_blind_estimator")
+					return QStringLiteral("Default current (the preset's stacked estimator, A3). fable_anti / fable_full / fable_min select the Fable band-energy blind estimator (1x1 own cell; chroma uses the luma weights) in that form; the status line names the active estimator (TD-OPT-1).\n\n");
+				if (k == "td_dpb_detail_bank")
+					return QStringLiteral("Default off. Upgrades anchored carry into the shot-scoped encoder-DPB keyframe detail bank (Pass 3C: composed camera homography, grain-free Kalman accumulation, L-band agreement voter, 3x3 envelope clamp). Used only while td_anchored_carry is on; not measured at the shipping point yet.\n\n");
+				if (k == "td_huber_renorm")
+					return QStringLiteral("Default off. Renormalises the per-corner Huber weights over the surviving active corners in the weight upsample (Pass 5 lever 2; part of the 4K60 preset, which no caller builds). Not measured at the shipping point yet.\n\n");
+				if (k == "td_trajectory_dilation")
+					return QStringLiteral("Default on. Speed-scaled, trajectory-aligned silhouette dilation of the motion gate (Pass 4); off restores the isotropic 3x3 dilation for ablation.\n\n");
+				if (k == "td_bokeh_mode")
+					return QStringLiteral("Default untouched (defocused regions untouched on all bands). low_band_only allows L-band quantization-cell repair on matched-focus bokeh with M and H kept at 0 (Owner Q4 study mode).\n\n");
+				if (k == "td_skip_fine_band_in_bokeh")
+					return QStringLiteral("Default on. Forces the H-band weight to 0 (and skips the Layer-4 fine add-back) on cells a focus input marks defocused, while L and M may repair (Pass 4). Inert without a focus input today.\n\n");
+				if (k == "td_lm_only")
+					return QStringLiteral("Default off. Optional L + M only tier: leaves the H band bit-exact untouched and skips the Layer-4 grain guard (SC-11). Not measured at the shipping point yet.\n\n");
 				return QString();
 			};
 			const QString what = toggleHelp(toggle.key);

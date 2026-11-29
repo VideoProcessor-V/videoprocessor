@@ -528,22 +528,29 @@ inline bool IsVpvOnlyKey(const QString& key)
         "target_transfer",
         "target_white_percent",
         "td_anchored_carry",
+        "td_blind_estimator",
         "td_bokeh_match_delta",
+        "td_bokeh_mode",
         "td_chroma_weights",
+        "td_dpb_detail_bank",
         "td_edge_upsample",
         "td_hard_fb_gate",
+        "td_huber_renorm",
         "td_limit_kappa",
+        "td_lm_only",
         "td_mode",
         "td_neighborhood_clamp",
         "td_overlay",
         "td_quality_signal",
         "td_region_deband",
         "td_region_tailoring",
+        "td_skip_fine_band_in_bokeh",
         "td_smooth_grain_guard",
         "td_smooth_warp",
         "td_solver",
         "td_stats_pooling",
         "td_subpixel_debias",
+        "td_trajectory_dilation",
         "temporal_detail",
         "temporal_dither",
         "temporal_dither_refresh",
@@ -716,6 +723,13 @@ inline bool VpvRenderingDefault(const QString& key, QString& out)
     if (key == QStringLiteral("td_region_tailoring")) { out = QStringLiteral("off"); return true; }      // Stage A4-1
     if (key == QStringLiteral("td_bokeh_match_delta")) { out = QStringLiteral("off"); return true; }     // Stage A4-1
     if (key == QStringLiteral("td_region_deband")) { out = QStringLiteral("off"); return true; }         // Stage A4-1
+    if (key == QStringLiteral("td_blind_estimator")) { out = QStringLiteral("current"); return true; }   // TD-SET-2
+    if (key == QStringLiteral("td_dpb_detail_bank")) { out = QStringLiteral("off"); return true; }   // TD-SET-2
+    if (key == QStringLiteral("td_huber_renorm")) { out = QStringLiteral("off"); return true; }   // TD-SET-2
+    if (key == QStringLiteral("td_trajectory_dilation")) { out = QStringLiteral("on"); return true; }   // TD-SET-2
+    if (key == QStringLiteral("td_bokeh_mode")) { out = QStringLiteral("untouched"); return true; }   // TD-SET-2
+    if (key == QStringLiteral("td_skip_fine_band_in_bokeh")) { out = QStringLiteral("on"); return true; }   // TD-SET-2
+    if (key == QStringLiteral("td_lm_only")) { out = QStringLiteral("off"); return true; }   // TD-SET-2
         // The renderer's own defaults (LibplaceboVideoRenderer.cpp's
         // settings, AdaptiveDownscale.h), so an unset choice says what
         // it really is (audit 2026-10-14c: these all showed "Auto").

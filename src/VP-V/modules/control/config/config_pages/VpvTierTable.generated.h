@@ -82,6 +82,13 @@ namespace Vpv
             t.defaults.push_back({ "td_region_tailoring", "off" });
             t.defaults.push_back({ "td_bokeh_match_delta", "off" });
             t.defaults.push_back({ "td_region_deband", "off" });
+            t.defaults.push_back({ "td_blind_estimator", "current" });
+            t.defaults.push_back({ "td_dpb_detail_bank", "off" });
+            t.defaults.push_back({ "td_huber_renorm", "off" });
+            t.defaults.push_back({ "td_trajectory_dilation", "on" });
+            t.defaults.push_back({ "td_bokeh_mode", "untouched" });
+            t.defaults.push_back({ "td_skip_fine_band_in_bokeh", "on" });
+            t.defaults.push_back({ "td_lm_only", "off" });
             t.slotList.push_back({ "input.capture", "Capture", "input", "built", 10, "capture GPU unpack: CPU formatters for the session: <error> | native RGB GPU unpack: CPU conversion to 10-bit 4:2:0 for the session: <error> | early upload: the render upload (<error>)" });
             t.slotList.push_back({ "input.signal", "Signal", "input", "built", 20, "Dolby Vision GPU unpack: CPU unpack for the session: <error> | DV metadata: <held | static>" });
             t.slotList.push_back({ "input.queue_timing", "Queue + timing", "input", "built", 30, "look-ahead: <n> of 4 queued frames (delay budget <ms>); delay budget: <why the total is not exact>" });
@@ -245,6 +252,13 @@ namespace Vpv
                 u.toggles.push_back({ "td_region_tailoring", "Continuous per-region smoothstep & edge-aware blending (A4-1)", { "off", "on" }, "repair.encoding" });
                 u.toggles.push_back({ "td_bokeh_match_delta", "Matched-focus bokeh tolerance |dfocus| (A4-1)", { "off", "0.125", "0.25", "0.375" }, "repair.encoding" });
                 u.toggles.push_back({ "td_region_deband", "Direct L-band region-aware debanding -> td.maps (A4-1)", { "off", "on" }, "repair.encoding" });
+                u.toggles.push_back({ "td_blind_estimator", "Temporal detail: blind estimator (current / Fable forms)", { "current", "fable_anti", "fable_full", "fable_min" }, "repair.encoding" });
+                u.toggles.push_back({ "td_dpb_detail_bank", "Temporal detail: DPB keyframe detail bank (needs anchored carry)", { "off", "on" }, "repair.encoding" });
+                u.toggles.push_back({ "td_huber_renorm", "Temporal detail: active-corner Huber renormalisation", { "off", "on" }, "repair.encoding" });
+                u.toggles.push_back({ "td_trajectory_dilation", "Temporal detail: trajectory-aligned motion dilation", { "on", "off" }, "repair.encoding" });
+                u.toggles.push_back({ "td_bokeh_mode", "Temporal detail: bokeh policy (untouched / L-band only)", { "untouched", "low_band_only" }, "repair.encoding" });
+                u.toggles.push_back({ "td_skip_fine_band_in_bokeh", "Temporal detail: no fine band in bokeh", { "on", "off" }, "repair.encoding" });
+                u.toggles.push_back({ "td_lm_only", "Temporal detail: L + M only (H untouched)", { "off", "on" }, "repair.encoding" });
                 u.planned.push_back({ "encoding_repair", "Encoding repair (net A or VP restore)", "repair.encoding" });
                 t.units.push_back(u);
             }

@@ -103,7 +103,14 @@
     "td_neighborhood_clamp": "off",
     "td_region_tailoring": "off",
     "td_bokeh_match_delta": "off",
-    "td_region_deband": "off"
+    "td_region_deband": "off",
+    "td_blind_estimator": "current",
+    "td_dpb_detail_bank": "off",
+    "td_huber_renorm": "off",
+    "td_trajectory_dilation": "on",
+    "td_bokeh_mode": "untouched",
+    "td_skip_fine_band_in_bokeh": "on",
+    "td_lm_only": "off"
   },
   "units": [
     {
@@ -598,6 +605,71 @@
         {
           "key": "td_region_deband",
           "label": "Direct L-band region-aware debanding -> td.maps (A4-1)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_blind_estimator",
+          "label": "Temporal detail: blind estimator (current / Fable forms)",
+          "values": [
+            "current",
+            "fable_anti",
+            "fable_full",
+            "fable_min"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_dpb_detail_bank",
+          "label": "Temporal detail: DPB keyframe detail bank (needs anchored carry)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_huber_renorm",
+          "label": "Temporal detail: active-corner Huber renormalisation",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_trajectory_dilation",
+          "label": "Temporal detail: trajectory-aligned motion dilation",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_bokeh_mode",
+          "label": "Temporal detail: bokeh policy (untouched / L-band only)",
+          "values": [
+            "untouched",
+            "low_band_only"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_skip_fine_band_in_bokeh",
+          "label": "Temporal detail: no fine band in bokeh",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_lm_only",
+          "label": "Temporal detail: L + M only (H untouched)",
           "values": [
             "off",
             "on"

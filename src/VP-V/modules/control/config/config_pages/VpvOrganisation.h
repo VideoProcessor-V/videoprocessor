@@ -162,7 +162,10 @@ namespace Vpv
 				{ K::Toggle, "td_anchored_carry" }, { K::Toggle, "td_smooth_warp" }, { K::Toggle, "td_hard_fb_gate" },
 				{ K::Toggle, "td_chroma_weights" }, { K::Toggle, "td_smooth_grain_guard" }, { K::Toggle, "td_subpixel_debias" },
 				{ K::Toggle, "td_edge_upsample" }, { K::Toggle, "td_neighborhood_clamp" },
-				{ K::Toggle, "td_region_tailoring" }, { K::Toggle, "td_bokeh_match_delta" }, { K::Toggle, "td_region_deband" } },
+				{ K::Toggle, "td_region_tailoring" }, { K::Toggle, "td_bokeh_match_delta" }, { K::Toggle, "td_region_deband" },
+				{ K::Toggle, "td_blind_estimator" }, { K::Toggle, "td_dpb_detail_bank" }, { K::Toggle, "td_huber_renorm" },
+				{ K::Toggle, "td_trajectory_dilation" }, { K::Toggle, "td_bokeh_mode" }, { K::Toggle, "td_skip_fine_band_in_bokeh" },
+				{ K::Toggle, "td_lm_only" } },
 				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off" } },
 
 			// ---- Scaling ----

@@ -1129,6 +1129,13 @@ namespace VpvRendererSettings
 		settings.tdRegionTailoring = "off";
 		settings.tdBokehMatchDelta = "off";
 		settings.tdRegionDeband = "off";
+		settings.tdBlindEstimator = "current";
+		settings.tdDpbDetailBank = "off";
+		settings.tdHuberRenorm = "off";
+		settings.tdTrajectoryDilation = "on";
+		settings.tdBokehMode = "untouched";
+		settings.tdSkipFineBandInBokeh = "on";
+		settings.tdLmOnly = "off";
 	}
 
 	// deband_vp_exclusive: see LibplaceboDebandYieldsToVp in the host (settings = the host's settings struct).
@@ -1336,7 +1343,14 @@ namespace VpvRendererSettings
 			<< settings.tdNeighborhoodClamp << '|'
 			<< settings.tdRegionTailoring << '|'
 			<< settings.tdBokehMatchDelta << '|'
-			<< settings.tdRegionDeband << '|';
+			<< settings.tdRegionDeband << '|'
+			<< settings.tdBlindEstimator << '|'
+			<< settings.tdDpbDetailBank << '|'
+			<< settings.tdHuberRenorm << '|'
+			<< settings.tdTrajectoryDilation << '|'
+			<< settings.tdBokehMode << '|'
+			<< settings.tdSkipFineBandInBokeh << '|'
+			<< settings.tdLmOnly << '|';
 		if (includeLive)
 		{
 			// Planner Q4: the applied profiles' raw values (structural: any key, present or
@@ -1434,6 +1448,13 @@ namespace VpvRendererSettings
 		currentTransport.tdRegionTailoring = next.tdRegionTailoring;
 		currentTransport.tdBokehMatchDelta = next.tdBokehMatchDelta;
 		currentTransport.tdRegionDeband = next.tdRegionDeband;
+		currentTransport.tdBlindEstimator = next.tdBlindEstimator;
+		currentTransport.tdDpbDetailBank = next.tdDpbDetailBank;
+		currentTransport.tdHuberRenorm = next.tdHuberRenorm;
+		currentTransport.tdTrajectoryDilation = next.tdTrajectoryDilation;
+		currentTransport.tdBokehMode = next.tdBokehMode;
+		currentTransport.tdSkipFineBandInBokeh = next.tdSkipFineBandInBokeh;
+		currentTransport.tdLmOnly = next.tdLmOnly;
 	}
 
 	// Names of the VP-V settings that differ (appended after the host's own; the order differs from the old interleaved one).
@@ -1470,6 +1491,13 @@ namespace VpvRendererSettings
 		changed(current.tdRegionTailoring != next.tdRegionTailoring, "td_region_tailoring");
 		changed(current.tdBokehMatchDelta != next.tdBokehMatchDelta, "td_bokeh_match_delta");
 		changed(current.tdRegionDeband != next.tdRegionDeband, "td_region_deband");
+		changed(current.tdBlindEstimator != next.tdBlindEstimator, "td_blind_estimator");
+		changed(current.tdDpbDetailBank != next.tdDpbDetailBank, "td_dpb_detail_bank");
+		changed(current.tdHuberRenorm != next.tdHuberRenorm, "td_huber_renorm");
+		changed(current.tdTrajectoryDilation != next.tdTrajectoryDilation, "td_trajectory_dilation");
+		changed(current.tdBokehMode != next.tdBokehMode, "td_bokeh_mode");
+		changed(current.tdSkipFineBandInBokeh != next.tdSkipFineBandInBokeh, "td_skip_fine_band_in_bokeh");
+		changed(current.tdLmOnly != next.tdLmOnly, "td_lm_only");
 		changed(current.pipelineOriginalPathway != next.pipelineOriginalPathway, "pipeline_original_pathway");
 		changed(current.pipelineOrder != next.pipelineOrder, "pipeline_order");
 		changed(current.pipelineSlotsOff != next.pipelineSlotsOff, "pipeline_slots_off");
@@ -1786,7 +1814,14 @@ namespace VpvRendererSettings
 		<< "td_neighborhood_clamp=" << s.tdNeighborhoodClamp << "\n"
 		<< "td_region_tailoring=" << s.tdRegionTailoring << "\n"
 		<< "td_bokeh_match_delta=" << s.tdBokehMatchDelta << "\n"
-		<< "td_region_deband=" << s.tdRegionDeband << "\n";
+		<< "td_region_deband=" << s.tdRegionDeband << "\n"
+		<< "td_blind_estimator=" << s.tdBlindEstimator << "\n"
+		<< "td_dpb_detail_bank=" << s.tdDpbDetailBank << "\n"
+		<< "td_huber_renorm=" << s.tdHuberRenorm << "\n"
+		<< "td_trajectory_dilation=" << s.tdTrajectoryDilation << "\n"
+		<< "td_bokeh_mode=" << s.tdBokehMode << "\n"
+		<< "td_skip_fine_band_in_bokeh=" << s.tdSkipFineBandInBokeh << "\n"
+		<< "td_lm_only=" << s.tdLmOnly << "\n";
 		return o.str();
 	}
 

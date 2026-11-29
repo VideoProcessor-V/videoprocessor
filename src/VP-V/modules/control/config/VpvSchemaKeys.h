@@ -139,6 +139,12 @@ namespace ProfileSchemaHooks
 				return V(IsChoice(value, { "on", "off" }));
 			if (key == "td_bokeh_match_delta")
 				return V(IsChoice(value, { "off", "0.125", "0.25", "0.375" }));
+			// TD-SET-2 (package A): the same lists as the module parser (TdV2::ParseTdV2Settings, TdV2Settings.h).
+			if (key == "td_blind_estimator") return V(IsChoice(value, { "current", "fable_anti", "fable_full", "fable_min" }));
+			if (key == "td_bokeh_mode") return V(IsChoice(value, { "untouched", "low_band_only" }));
+			if (key == "td_dpb_detail_bank" || key == "td_huber_renorm" || key == "td_trajectory_dilation" ||
+				key == "td_skip_fine_band_in_bokeh" || key == "td_lm_only")
+				return V(IsChoice(value, { "on", "off" }));
 			if (key == "cnn_residual_stabilise" || key == "ssim_residual_stabilise" || key == "ssim_bitrate_aware") return V(IsChoice(value, { "on", "off" }));
 			if (key == "ssim_bitrate_floor") return V(IsNumberInRange(value, 0.0, 1.0));
 			// docs/VP-nvof-ahead.md (owner 2026-10-16): optical-flow frames ahead, 0..4 (whole frames).
