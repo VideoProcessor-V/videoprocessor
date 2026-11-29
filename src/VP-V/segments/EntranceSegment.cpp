@@ -138,9 +138,11 @@ namespace EntranceSegment
 		std::string statusLogged;
 		// Audit 2026-11-28 H7: the live terms' inputs, the products read once per source frame, the validity verdict's history.
 		Segment::Route4kInputs inputs;
-		Route4k::Terms terms;
-		uint64_t termsSequence = 0;
-		bool haveTerms = false;
+		// Opus review 2026-11-29 H-1: the terms are the PICTURE's (its own source frame), two entries so a draw's A and its
+		// ahead B (W6 P6 entrance-ahead: ProcessBAsA / the stateless ComputeProcessedB) never share or re-gather them.
+		Route4k::Terms terms[2];
+		Route4k::TermsCache termsCache;
+		uint64_t pictureSequence = 0;   // set by ComputeProcessedB while a stateless B runs with A's run.sequence
 		bool haveMotionSequence = false;
 		uint64_t motionSequenceSeen = 0;
 		uint64_t cutAskedSequence = 0;
@@ -152,6 +154,10 @@ namespace EntranceSegment
 		// Audit 2026-11-28 H7 (refs/123 N1.3: inputs only from shared products, each Acquired once per frame): the route's
 		// edge (kEdgeMap default variant), grain (kP10gGrainLevel) and motion (kP3AnalysisField + kRefinedField) inputs for
 		// source frame `seq`, with the same vector-validity verdict as the end placement (MotionDiscontinuity).
+		// Opus review 2026-11-29 H-1: `seq` is the source frame of the PICTURE the route processes. On W6's entrance-ahead paths
+		// that is the draw's next frame (B), so the products come from B's own memo (MemoForHost(host, B), the memo the other
+		// stages of ProcessBAsA read), never the drawn frame's. The vector-validity history advances only on the drawn frame;
+		// an ahead picture is judged by the drawn frame's verdict and must be its next frame (RouteTermsMotionVerdict).
 		void GatherRoute4kTerms(Segment::Route4kInputs const& in, uint64_t seq, int deliveredW, int deliveredH,
 			Route4k::Terms& t, bool& haveMotionSequence, uint64_t& motionSequenceSeen, uint64_t& cutAskedSequence)
 		{
@@ -165,10 +171,13 @@ namespace EntranceSegment
 			t.sequence = seq;
 			t.deliveredW = deliveredW;
 			t.deliveredH = deliveredH;
-			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
+			const Vpv::Skeleton::FrameMemo drawn = Vpv::Skeleton::CurrentFrameMemo();
+			const bool ahead = drawn.Valid() && seq != 0 && seq != drawn.seq;
+			const Vpv::Skeleton::FrameMemo fm = ahead ? Vpv::Skeleton::MemoForHost(drawn.host, seq) : drawn;
 			if (!fm.Valid())
 			{
-				t.edgeCause = t.grainCause = t.motionCause = "no skeleton memo for this renderer";
+				t.edgeCause = t.grainCause = t.motionCause = ahead ? "no skeleton memo for the ahead picture" :
+					"no skeleton memo for this renderer";
 				return;
 			}
 			const uint64_t s = seq != 0 ? seq : fm.seq;
@@ -220,10 +229,8 @@ namespace EntranceSegment
 					why = std::string("kP3AnalysisField ") + (!r.Ok() ? VpSkeleton::Token(r.cause) :
 						(r.gpu.resource == nullptr ? "has no GPU texture" : "has no frame trust"));
 			}
-			const char* verdict = AdaptiveDownscaleStage::MotionDiscontinuity(in.vectorsRun, false, live, haveMotionSequence,
-				motionSequenceSeen, s);
-			haveMotionSequence = true;
-			motionSequenceSeen = s;
+			const char* verdict = Route4k::TermsMotionVerdict(in.vectorsRun, live, ahead, drawn.seq, s, haveMotionSequence,
+				motionSequenceSeen);
 			t.vectorsValid = verdict == nullptr;
 			if (verdict != nullptr)
 				t.motionCause = (std::string(verdict) == "no live estimate" && !why.empty()) ? why : std::string(verdict);
@@ -235,7 +242,13 @@ namespace EntranceSegment
 					t.refined = static_cast<pl_tex>(r.gpu.resource);
 					t.refinedPin = r.pin;
 				}
-				if (cutAskedSequence != s)
+				if (ahead)
+				{
+					// The cut between the drawn frame and its ahead picture; the drawn frame's history is not advanced.
+					const AdaptiveDownscale::CutVerdict cv = AdaptiveDownscale::SceneCutSource()(drawn.seq, s);
+					t.cut = cv.state == AdaptiveDownscale::CutVerdict::State::Known && cv.cut;
+				}
+				else if (cutAskedSequence != s)
 				{
 					const AdaptiveDownscale::CutVerdict cv = AdaptiveDownscale::SceneCutSource()(cutAskedSequence, s);
 					t.cut = cv.state == AdaptiveDownscale::CutVerdict::State::Known && cv.cut;
@@ -272,6 +285,10 @@ namespace EntranceSegment
 			route4k->gpuAllocated = false;
 		}
 		route4k->statusLogged.clear();
+		// Opus review H-1 / s4: the released GPU drops the cached terms' product pins too (re-gathered on the next run).
+		route4k->terms[0] = Route4k::Terms();
+		route4k->terms[1] = Route4k::Terms();
+		route4k->termsCache.Clear();
 		++entranceGeneration;
 	}
 
@@ -1313,6 +1330,13 @@ namespace EntranceSegment
 		run.kernelOverride = kern;
 		run.sequence = aSequence;   // the detail stages apply A's decision (a repeat, never advancing)
 		pl_frame frame = rawB;
+		// Opus review H-1: the route's terms are B's own (its frame's products), not A's; restored after the run.
+		struct PictureSeqScope
+		{
+			uint64_t* slot; uint64_t prev;
+			PictureSeqScope(uint64_t* s, uint64_t v) : slot(s), prev(s ? *s : 0) { if (slot) *slot = v; }
+			~PictureSeqScope() { if (slot) *slot = prev; }
+		} pictureScope(route4k ? &route4k->pictureSequence : nullptr, nextSequence);
 		RunStages(run, frame);      // moves entranceGeneration: the plain cache is not reused after it
 		++entranceOnceB;
 		LogCounters();
@@ -1826,17 +1850,17 @@ namespace EntranceSegment
 		}
 		const int slot = (run.path == Path::Main) ? 0 : (run.path == Path::Extra ? 1 : 2);
 		// H7: the live terms, read once per source frame (an extra or the crossfade's path of the same frame reuses them).
-		if (!route4k->haveTerms || route4k->termsSequence != run.sequence || run.sequence == 0)
-		{
-			GatherRoute4kTerms(route4k->inputs, run.sequence, delivW, delivH, route4k->terms, route4k->haveMotionSequence,
+		// Opus review H-1: keyed by the PICTURE's own frame (the stateless B carries A's run.sequence), two entries (A and B).
+		const uint64_t pictureSeq = Route4k::TermsPictureSequence(run.sequence, route4k->pictureSequence);
+		bool gather = true;
+		const int te = Route4k::TermsEntryFor(route4k->termsCache, pictureSeq, gather);
+		if (gather)
+			GatherRoute4kTerms(route4k->inputs, pictureSeq, delivW, delivH, route4k->terms[te], route4k->haveMotionSequence,
 				route4k->motionSequenceSeen, route4k->cutAskedSequence);
-			route4k->termsSequence = run.sequence;
-			route4k->haveTerms = true;
-		}
 		pl_frame routed{};
 		route4k->gpuAllocated = true;
 		const bool applied = route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot,
-			route4k->terms);
+			route4k->terms[te]);
 		if (run.path == Path::Main)
 			route4k->termNoteMain = route4k->mod.TermNote();
 		const FallbackCatalog::Decision fb = route4k->mod.Fallback();

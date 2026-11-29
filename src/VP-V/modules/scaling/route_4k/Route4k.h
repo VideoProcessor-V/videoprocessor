@@ -100,6 +100,26 @@ namespace Route4k
 	// Parses the value into `target`, `w`, `h` (w = h = 0 for display_fit). False (outputs untouched) on anything else.
 	bool ParseTarget(const std::string& value, Target& target, int& w, int& h);
 
+	// Opus review 2026-11-29 H-1 (W6 entrance-ahead paths): the route's terms belong to the PICTURE it processes.
+	// TermsPictureSequence: the picture's source frame - the stateless B run keeps A's run.sequence for the detail stages
+	// (a repeat of A's decision), so the segment names B's own frame in `pictureOverride` (0 = none: run.sequence).
+	uint64_t TermsPictureSequence(uint64_t runSequence, uint64_t pictureOverride);
+	// A two-entry cache of per-picture terms (a draw's A and its ahead B). Returns the entry for `pictureSequence`; `gather`
+	// true = that entry must be (re)gathered (a miss replaces the empty or the older entry). Sequence 0 always gathers.
+	struct TermsCache
+	{
+		uint64_t sequence[2] = { 0, 0 };
+		bool have[2] = { false, false };
+		void Clear() { sequence[0] = sequence[1] = 0; have[0] = have[1] = false; }
+	};
+	int TermsEntryFor(TermsCache& cache, uint64_t pictureSequence, bool& gather);
+	// The vector-validity verdict for the picture's motion term, with the end placement's law
+	// (AdaptiveDownscaleStage::MotionDiscontinuity). The drawn frame (ahead == false) advances the history; an ahead picture
+	// (the draw's B, read from its own memo) is judged by the drawn frame's chain and must be the drawn frame's next frame;
+	// it never advances the history. nullptr = valid; otherwise the visible cause.
+	const char* TermsMotionVerdict(bool vectorsRun, bool live, bool ahead, uint64_t drawnSequence, uint64_t pictureSequence,
+		bool& haveLast, uint64_t& lastSequence);
+
 	struct Config
 	{
 		Mode mode = Mode::Off;

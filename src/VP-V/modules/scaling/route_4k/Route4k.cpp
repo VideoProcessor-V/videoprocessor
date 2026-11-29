@@ -5,6 +5,7 @@
 #include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
 #include <VP-V/modules/input/source_analysis/regions/MeasureDomainGlsl.h>
 
 #include <libplacebo/shaders/custom.h>
@@ -281,6 +282,46 @@ if (p.x < sz.x && p.y < sz.y) {
 	bool ParseKernel(const std::string& token, ScalerKernels::Spec& out)
 	{
 		return ScalerKernels::ParseToken(token, out);
+	}
+
+	uint64_t TermsPictureSequence(uint64_t runSequence, uint64_t pictureOverride)
+	{
+		return pictureOverride != 0 ? pictureOverride : runSequence;
+	}
+
+	int TermsEntryFor(TermsCache& cache, uint64_t pictureSequence, bool& gather)
+	{
+		gather = true;
+		if (pictureSequence != 0)
+			for (int i = 0; i < 2; ++i)
+				if (cache.have[i] && cache.sequence[i] == pictureSequence)
+				{
+					gather = false;
+					return i;
+				}
+		int e = !cache.have[0] ? 0 : (!cache.have[1] ? 1 : (cache.sequence[0] <= cache.sequence[1] ? 0 : 1));
+		cache.sequence[e] = pictureSequence;
+		cache.have[e] = pictureSequence != 0;
+		return e;
+	}
+
+	const char* TermsMotionVerdict(bool vectorsRun, bool live, bool ahead, uint64_t drawnSequence, uint64_t pictureSequence,
+		bool& haveLast, uint64_t& lastSequence)
+	{
+		if (!ahead)
+		{
+			const char* why = AdaptiveDownscaleStage::MotionDiscontinuity(vectorsRun, false, live, haveLast, lastSequence,
+				pictureSequence);
+			haveLast = true;
+			lastSequence = pictureSequence;
+			return why;
+		}
+		// The drawn frame's chain (read only; equal to the last gathered = the drawn frame already judged), then B = drawn + 1.
+		const char* why = AdaptiveDownscaleStage::MotionDiscontinuity(vectorsRun, false, live, haveLast, lastSequence,
+			drawnSequence);
+		if (why == nullptr && pictureSequence != drawnSequence + 1)
+			why = "ahead picture is not the next source frame";
+		return why;
 	}
 
 	bool ParseTarget(const std::string& value, Target& target, int& w, int& h)
