@@ -1,0 +1,4 @@
+{
+ "since": "fc757b1bc",
+ "why": "W1 as landed: the range every default compliance run checks (W6 review 11-29, package A3; the W6 seal used an ad-hoc --since d01f67e84)"
+}
