@@ -255,6 +255,16 @@ namespace
 		// +wc<n> (TD lead 5, 11-29, ceiling robustness c): the oracle's WEIGHT cells are n x n px (4 / 8 / 16) instead of the
 		// 16-px motion cells; the warp keeps the 16-px vectors. 0 = 16. ORP_none (unstructured) only.
 		int wCellPx = 0;
+		// +pool3 / +loco (TD lead 6, 11-29, fitting-optimism check of the master-informed weights): the per-cell statistics of
+		// the solve are pooled over the 3 x 3 cells around the cell (+pool3, centre included) or over its 8 neighbours only
+		// (+loco, leave-one-cell-out: the cell's own pixels never enter its own weights). The 2 x 2-block folds already
+		// cross-fit the H band, but L / M are spatially correlated across folds; +loco vs +pool3 is the optimism, ORP_none vs
+		// +pool3 the locality. With engineLike the radius is max(the engine's band radius, 1).
+		int ringR = 0;
+		bool loco = false;
+		// +kb<L><M><H> (TD lead 6, 11-29, owner hypothesis "L / M are safer at K 2 than H"): per-band reference count = the FIRST
+		// k references of the arm's set on that band (0 = band off; e.g. kb221 = K2 on L / M, K1 on H; kb220 = H off). -1 = all.
+		int bandK[3] = { -1, -1, -1 };
 		bool CustomSplit() const { return sigmaFine > 0.0 || sigmaBase > 0.0; }
 	};
 
@@ -463,7 +473,7 @@ namespace
 		std::vector<CellSums> sums(nCells);
 		for (int b = 0; b < 3; ++b)
 		{
-			const int poolR = (o.engineLike && o.pool) ? cfg.PoolRadiusForBand(b) : 0;
+			const int poolR = (std::max)((o.engineLike && o.pool) ? cfg.PoolRadiusForBand(b) : 0, o.ringR);
 			const TdV2Plane& xb = BandOf(xB, b);
 			const TdV2Plane& yb = BandOf(yB, b);
 			const TdV2Plane& tb = BandOf(tB, b);
@@ -505,6 +515,7 @@ namespace
 						for (int px = (std::max)(0, cx - poolR); px <= (std::min)(cw - 1, cx + poolR); ++px)
 						{
 							const size_t pi = static_cast<size_t>(py) * cw + px;
+							if (o.loco && pi == ci) continue; // +loco: leave the cell's own pixels out of its weights
 							if (o.engineLike && o.focus && focus[pi].focusChange) continue;
 							const CellSums& s = sums[pi];
 							for (int fold = 0; fold < 2; ++fold)
@@ -534,6 +545,7 @@ namespace
 							: 1.0;
 						if (o.lmDefocus && b == 2 && o.defocusMask != nullptr && ci < o.defocusMask->size() && (*o.defocusMask)[ci]) g = 0.0;
 						if ((o.bandMask & (1 << b)) == 0) g = 0.0;
+						if (o.bandK[b] >= 0 && k >= o.bandK[b]) g = 0.0; // +kb: per-band K (first k references of the set)
 						if (b == 2 && o.hGrainK > 0.0 && !hAboveGrain[ci]) g = 0.0;
 						if (b == 2 && o.lmDarkPct > 0.0 && darkCell[ci]) g = 0.0;
 						gk[k] = g;
@@ -1112,6 +1124,11 @@ namespace
 		//  13 rsCarryBest {the recent window frame (t-8..t-1) with the best received PSNR vs its master, composed}
 		//  14 rsFwd {next confirmed peak <= t+4, direct}       15 rsBlendCarry {prev, next, last confirmed peak composed}
 		//  16 rsBlendBest {prev, next, best recent frame composed}
+		//  17 rsMix4 {t-1, t+1, prev peak, next peak <= t+4} any frame (filled to 4 with t+2, t-2 after de-duplication; peaks are
+		//     TD targets too)      18 rsMix3 {t-1, t+1, next peak <= t+4 (else prev peak)} (filled to 3 the same way)
+		//  (TD lead 6, 11-29: the selector candidates of the next build item inside the engine's 4 slots, K 3 / 4 tiers)
+		//  19 rsNear2 {prev peak, next peak <= t+4} ordered NEARER FIRST (tie: prev) = rsA4 reordered, so +kb<..1> keeps the nearer
+		//  peak on a K1 band. Order matters only for +kb (per-band K = the FIRST k references of the set).
 		// "peaks" follow the arm's roles (true peaks by default, +blindRefs = the detector's, +refsAll adds Reference roles).
 		// +allF (d): peak frames are TD targets too (their references exclude themselves); the report scores all window frames.
 		int refSet = 0;
@@ -1241,13 +1258,20 @@ namespace
 		else if (m.rfind("rs", 0) == 0 && m.size() > 2 && std::isupper(static_cast<unsigned char>(m[2])))
 		{
 			static const char* kSets[] = { "", "rsP1", "rsN1", "rsP2", "rsP4", "rsA4", "rsK4", "rsK4a4", "rsN2a4", "rsAdj4", "rsAdj2",
-			                               "rsCarry", "rsCarryD", "rsCarryBest", "rsFwd", "rsBlendCarry", "rsBlendBest" };
+			                               "rsCarry", "rsCarryD", "rsCarryBest", "rsFwd", "rsBlendCarry", "rsBlendBest", "rsMix4", "rsMix3", "rsNear2" };
 			int found = 0;
 			for (int i = 1; i < static_cast<int>(sizeof(kSets) / sizeof(kSets[0])); ++i) if (m == kSets[i]) found = i;
 			if (found == 0) return false;
 			a.refSet = found;
 		}
 		else if (m == "allF") a.allFrames = true;
+		else if (m.size() == 5 && m.rfind("kb", 0) == 0 && std::isdigit(static_cast<unsigned char>(m[2])) && std::isdigit(static_cast<unsigned char>(m[3])) &&
+		         std::isdigit(static_cast<unsigned char>(m[4])))
+		{
+			for (int b = 0; b < 3; ++b) a.oo.bandK[b] = m[2 + b] - '0'; // oracle arms: per-band K (L, M, H)
+		}
+		else if (m == "pool3") a.oo.ringR = 1;                      // oracle arms: 3 x 3-cell statistics (centre included)
+		else if (m == "loco") { a.oo.ringR = 1; a.oo.loco = true; } // oracle arms: leave-one-cell-out (8 neighbours only)
 		else if (m.rfind("wc", 0) == 0 && m.size() > 2 && std::isdigit(static_cast<unsigned char>(m[2]))) a.oo.wCellPx = std::atoi(m.c_str() + 2);
 		else if (m == "refsAll") a.refsAll = true;
 		else if (m == "refsAllT") { a.refsAll = true; a.refsAllTargets = true; }
@@ -1392,7 +1416,8 @@ namespace
 			if (!ApplyConfigModifier(m, a)) return false;
 			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
 		}
-		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit || a.oo.lmDarkPct > 0.0 || a.oo.blindC;
+		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit || a.oo.lmDarkPct > 0.0 || a.oo.blindC ||
+		                   a.oo.bandK[0] >= 0 || a.oo.bandK[1] >= 0 || a.oo.bandK[2] >= 0 || a.oo.ringR > 0;
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
 		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
 		// ceiling robustness: reference sets / all frames on the intended oracle (ORP_*) only; finer weight cells on the
@@ -2087,7 +2112,7 @@ int main(int argc, char** argv)
 				{
 					// ceiling-robustness reference sets (oracle only): ox = (frame, composed field?)
 					const int S = a.refSet;
-					const bool anyFrame = (S == 9 || S == 10);
+					const bool anyFrame = (S == 9 || S == 10 || S == 17 || S == 18);
 					if (anyFrame) r.peak = false;
 					auto nextR = [&](int from, int reach) -> int
 					{
@@ -2147,6 +2172,22 @@ int main(int argc, char** argv)
 					case 14: add(fwdA, false); break;
 					case 15: add(p1, false); add(n6, false); add(lcA, true); break;
 					case 16: add(p1, false); add(n6, false); add(best, true); break;
+					case 17: case 18:
+					{
+						// rsMix4 / rsMix3 (lead 6): adjacent any-type neighbours first, then the peaks, filled with t+2, t-2
+						const size_t want = (S == 17) ? 4u : 3u;
+						auto adj = [&](int d) -> int { const int f = t + d; return (f >= decodeFrom && f <= lastNeeded && !cutBetween((std::min)(f, t), (std::max)(f, t))) ? f : -1; };
+						auto addW = [&](int f) { if (r.ox.size() < want) add(f, false); };
+						addW(adj(-1)); addW(adj(1));
+						if (S == 17) { addW(p1); addW(n4); }
+						else addW(n4 >= 0 ? n4 : p1);
+						addW(adj(2)); addW(adj(-2));
+					}
+					break;
+					case 19:
+						if (p1 >= 0 && n4 >= 0 && (n4 - t) < (t - p1)) { add(n4, false); add(p1, false); }
+						else { add(p1, false); add(n4, false); }
+						break;
 					default: break;
 					}
 					if (r.ox.size() > static_cast<size_t>(kMaxBlendRefs)) r.ox.resize(kMaxBlendRefs);
@@ -2618,10 +2659,11 @@ int main(int argc, char** argv)
 			             ? (ap->refsAll ? (ap->refsAllTargets ? "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAllT-variant(refs Peak+Reference, Reference frames stay targets, confirmed Peak)" : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAll-variant(refs Peak+Reference, confirmed Peak)")
 			                            : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift)")
 			             : "legacy(pre-11-28: forced peak every 8, anchor field == prev-peak field, kDrift 0, no U7, no prevPeak2)");
-			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d focus=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f xf=%.2f xb=%.2f bands=%d hg=%.2f] cfg=[%s]\n",
+			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d focus=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f xf=%.2f xb=%.2f bands=%d hg=%.2f kb=%d,%d,%d ring=%d loco=%d] cfg=[%s]\n",
 			             ap->name.c_str(), kind, ap->gpu ? "gpu_production_engine(ProcessFrame,cpu_staging)" : "cpu", ap->trueRefs ? "true_peaks" : (ap->adjRefs ? "adjacent" : "blind_peaks"),
 			             ap->chroma ? 1 : 0, ap->boxFmt, ap->oo.engineLike ? 1 : 0, ap->oo.gate ? 1 : 0, ap->oo.focus ? 1 : 0, ap->oo.pool ? 1 : 0, ap->oo.huber ? 1 : 0, ap->oo.bound ? 1 : 0,
-			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ap->oo.sigmaFine, ap->oo.sigmaBase, ap->oo.bandMask, ap->oo.hGrainK, ConfigDump(ap->cfg).c_str());
+			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ap->oo.sigmaFine, ap->oo.sigmaBase, ap->oo.bandMask, ap->oo.hGrainK,
+			             ap->oo.bandK[0], ap->oo.bandK[1], ap->oo.bandK[2], ap->oo.ringR, ap->oo.loco ? 1 : 0, ConfigDump(ap->cfg).c_str());
 		}
 		for (auto& x : xcheck) std::fprintf(rj, "xcheck=%s frames=%d max_abs=%.6g mean_abs=%.6g\n", x.first.c_str(), xcheckN[x.first], x.second.first, x.second.second / (std::max)(1, xcheckN[x.first]));
 		std::fprintf(rj, "camera=fits %zu valid %zu (shared CameraModel::Fitter on the harness pairs; P7 step + reference homographies: %s)%s\n",
