@@ -458,6 +458,34 @@ namespace SkeletonModuleTestsNs
 			Assert::IsTrue(s.LaneWanted());
 			Assert::IsFalse(s.CameraWanted());
 		}
+
+		// A2 / OD 11-29 (1), restoring OD 11-11: analysis_lane is OFF by default until camera acceptance, on the
+		// VP-V pathway and on the Original pathway; only an explicit analysis_lane=on (VP-V) turns it on.
+		TEST_METHOD(AnalysisLaneDefaultIsOffOnBothPathways)
+		{
+			Assert::IsTrue(VpSkeleton::LaneSettings().mode == VpSkeleton::LaneSettings::Mode::Off, L"LaneSettings default Off");
+			const Vpv::Skeleton::Settings vpv = ParseText("[general]\nx=1\n");
+			Assert::IsTrue(vpv.lane.mode == VpSkeleton::LaneSettings::Mode::Off, L"VP-V pathway: analysis_lane default off");
+			Assert::IsFalse(vpv.LaneWanted(), L"VP-V pathway: no lane without analysis_lane=on");
+			const Vpv::Skeleton::Settings unreadable = Vpv::Skeleton::Load([](ConfigFile&) { return false; });
+			Assert::IsFalse(unreadable.LaneWanted(), L"unreadable file: defaults, lane off");
+			const Vpv::Skeleton::Settings original = ParseText("[vpv]\npipeline_original_pathway=on\n");
+			Assert::IsTrue(original.lane.mode == VpSkeleton::LaneSettings::Mode::Off, L"Original pathway: analysis_lane default off");
+			Assert::IsFalse(original.LaneWanted(), L"Original pathway: no lane");
+			const Vpv::Skeleton::Settings on = ParseText("[vpv.skeleton]\nanalysis_lane=on\n");
+			Assert::IsTrue(on.lane.mode == VpSkeleton::LaneSettings::Mode::On && on.LaneWanted(), L"explicit on still turns the lane on");
+		}
+
+		// A2 / OD 11-29 (1): a renderer started from an empty configuration builds no lane and raises no store demand.
+		TEST_METHOD(AnEmptyConfigurationBuildsNoLane)
+		{
+			Rig rig("[general]\nx=1\n");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			rig.Life(RE::Lifecycle::SettingsApplied);
+			Assert::IsFalse(rig.sk.Active(rig.Host()), L"default: lane not active");
+			Assert::AreEqual<size_t>(0, rig.sk.HostStates(), L"default: no per-renderer lane state");
+			Assert::IsFalse(Tap::StoreDemanded(rig.Host()), L"default: no frame-analysis store demand");
+		}
 	};
 
 	TEST_CLASS(SkeletonModuleTests)
