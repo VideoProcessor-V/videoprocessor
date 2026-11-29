@@ -25,6 +25,21 @@ A flagged commit is also waived when the ledger docs/audit/waiver-ledger.json AS
 gate_record file, inside --gate-root / VP_GATE_ROOT (no absolute path, no ".."), is non-empty and has a verdict line with
 GRANT or GRANT-WITH-CONDITIONS naming the first 9 characters of the sha. The summary prints "ledger-waived N" apart from
 trailer waivers. A missing, null, empty or non-naming gate record waives nothing. --ledger FILE is for non-strict runs only.
+
+WAIVER REGISTER (B1, TEAM-RULES "Waivers", owner 11-29). A WAIVER trailer alone waives NOTHING. Only commits that are
+ancestors of fc757b1bc (LEGACY_BASE, before W2) keep the old rule (trailer or ledger). For every other commit, every
+WAIVER-<ID> trailer it carries must resolve through docs/audit/waiver-register.json AS COMMITTED AT THE RANGE TIP (never the
+working tree; parsed strictly, a malformed register is rc 2):
+  granted  an entry with status "granted", grantor "coordinator" or "owner", and a grant file waiver-grants/<ID>.md inside the
+           gate root that is non-empty, holds a "GRANT <ID>" (or GRANT-WITH-CONDITIONS <ID>) line with no negative word, a
+           "Grantor: <grantor>" line naming the entry's grantor, and no REVOKED line. Only the coordinator or the owner writes
+           grant files; coders request a waiver (docs/audit/waiver-register.md) and never grant one.
+  legacy   a pre-register W2-W6 entry ("legacy - ..." or "suspicious - fix in ..."), generated from git log by
+           tools/gen_waiver_register_legacy.py; it waives only the W2-W6 commits (fc757b1bc..57f9a545a) it lists by sha, never
+           a later commit that reuses the id.
+A trailer with no entry, an entry with no valid grant file, or a legacy id reused outside its commits does not waive: the
+commit stays flagged as "unregistered". The summary prints register-waived, legacy, unregistered and pre-register counts.
+A "Waives: <sha>" late waiver counts only when the waiving commit's own trailers resolve under the same rule.
 """
 import argparse
 import fnmatch
@@ -36,12 +51,12 @@ import sys
 
 WAIVER_RX = re.compile(r"^WAIVER-[A-Za-z0-9_.\-]+(\s*:.*)?\s*$", re.M)
 CHECKER_GLOBS = ["tools/check_*.py", "tools/run_compliance.py", "tools/compliance_lib.py", "tools/ctlscan.py",
-                 "tools/test_ctlscan.py", "tools/test_check_test_tamper.py",
+                 "tools/test_ctlscan.py", "tools/test_check_test_tamper.py", "tools/test_check_test_tamper_*.py",
                  "tools/vp_footprint.py", "tools/vpv_tests/pairwise.py"]
 PY_TEST_RX = re.compile(r"^tools/(?:.+/)?test_[^/]+\.py$")
 PY_SELFTEST_RX = re.compile(r"\bassert\b|\bassert[A-Z]\w*\s*\(|\bselftest\b")
 BASELINE_GLOBS = ["tools/*baseline*.json", "docs/audit/*baseline*.json", "docs/audit/*budget*.json",
-                  "tools/*budget*.json", "docs/audit/waiver-ledger.json",
+                  "tools/*budget*.json", "docs/audit/waiver-ledger.json", "docs/audit/waiver-register.json",
                   # HOOKGATE-CHECKER-HOLES (4): the hook approvals and the hook-site manifest admit Bill-file sites
                   # exactly like a budget does, so adding to either needs a WAIVER trailer too
                   "docs/audit/hook-approvals.json", "docs/audit/hook-sites.json"]
@@ -49,6 +64,13 @@ BASELINE_GLOBS = ["tools/*baseline*.json", "docs/audit/*baseline*.json", "docs/a
 # ledger-waived only if its sha is listed AND its gate_record file exists under the gate root (VP_GATE_ROOT or --gate-root).
 LEDGER_PATH = "docs/audit/waiver-ledger.json"
 DEFAULT_GATE_ROOT = "D:/codex/vp-handover"
+# B1 waiver register (TEAM-RULES "Waivers", owner 11-29). Commits that are ancestors of LEGACY_BASE keep the old trailer rule;
+# LEGACY_BASE..LEGACY_TIP (W2-W6) are covered by sha-bound legacy entries; every other commit needs a granted entry + grant file.
+REGISTER_PATH = "docs/audit/waiver-register.json"
+LEGACY_BASE = "fc757b1bc985d8ddde84a31b970ef41c60dff705"
+LEGACY_TIP = "57f9a545acec61dc501b1b905d4780afa2b43b1b"
+GRANT_DIR = "waiver-grants"
+GRANTORS = ("coordinator", "owner")
 # GATE-BILLFILE-CHECK: Bill baseline ref (upstream commit outside src/VP-V/).
 DEFAULT_BILL_REF = "a591ad3b5"
 BILL_TEST_PREFIXES = ("src/VideoProcessor-Test/", "src/VideoProcessor-ConfigTests/", "src/VideoProcessor-BetaTests/")
@@ -288,14 +310,15 @@ def ledger_entry(ledger, sha):
     return None
 
 
-def gate_check(gate_root, record, sha):
-    """(ok, why). The record must stay inside gate_root, be a non-empty file, and hold a verdict line (GRANT or
-    GRANT-WITH-CONDITIONS, and no negative word such as DENY, DENIED, REFUSE, HOLD, PENDING, WITHDRAWN, NO-GRANT or NOT GRANTED, case-insensitive) that names at least the first 9 characters of sha. An existing file alone waives nothing."""
+def read_gate_file(gate_root, record):
+    """(text, why): the text of a gate or grant record that stays inside gate_root (no absolute path, no "..", no escape
+    after realpath) and is a non-empty file; (None, why) otherwise. Shared by the ledger gate_check and the register
+    grant_check, so both proofs use one path rule."""
     if not record:
-        return False, "no gate_record"
+        return None, "no gate_record"
     parts = re.split(r"[\\/]+", record)
     if os.path.isabs(record) or record[:1] in "/\\" or re.match(r"^[A-Za-z]:", record) or ".." in parts:
-        return False, "gate_record escapes the gate root"
+        return None, "gate_record escapes the gate root"
     root_real = os.path.realpath(gate_root)
     full = os.path.realpath(os.path.join(root_real, record))
     try:
@@ -303,22 +326,192 @@ def gate_check(gate_root, record, sha):
     except ValueError:
         inside = False
     if not inside:
-        return False, "gate_record escapes the gate root"
+        return None, "gate_record escapes the gate root"
     if not os.path.isfile(full):
-        return False, "gate file not found"
+        return None, "gate file not found"
     try:
         with open(full, "rb") as fh:
             text = fh.read(4 * 1024 * 1024).decode("utf-8", "replace")
     except OSError as e:
-        return False, "gate file unreadable: %s" % e
+        return None, "gate file unreadable: %s" % e
     if not text.strip():
-        return False, "gate file is empty"
+        return None, "gate file is empty"
+    return text, ""
+
+
+def gate_check(gate_root, record, sha):
+    """(ok, why). The record must stay inside gate_root, be a non-empty file, and hold a verdict line (GRANT or
+    GRANT-WITH-CONDITIONS, and no negative word such as DENY, DENIED, REFUSE, HOLD, PENDING, WITHDRAWN, NO-GRANT or NOT GRANTED, case-insensitive) that names at least the first 9 characters of sha. An existing file alone waives nothing."""
+    text, why = read_gate_file(gate_root, record)
+    if text is None:
+        return False, why
     key = sha[:9].lower()
     for line in text.splitlines():
         low = line.lower()
         if key in low and VERDICT_RX.search(line) and not NEGATIVE_RX.search(line):
             return True, ""
     return False, "gate file has no GRANT verdict line naming %s" % key
+
+
+WAIVER_ID_RX = re.compile(r"^(WAIVER-[A-Za-z0-9_.\-]+)(?:\s*:.*)?\s*$", re.M)  # the WAIVER_RX trailer form, id captured
+REGISTER_ID_RX = re.compile(r"^WAIVER-[A-Za-z0-9_.\-]+$")
+DATE_RX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+LEGACY_STATUS_RX = re.compile(r"^(?:legacy - |suspicious - fix in )\S")
+OTHER_STATUSES = ("requested", "revoked")  # known values that never waive
+REGISTER_FIELDS = ("id", "grantor", "date", "reason", "finding", "grant_record", "status")
+REVOKED_RX = re.compile(r"\bREVOKED\b", re.I)
+GRANTOR_LINE_RX = re.compile(r"^\s*Grantor:\s*([A-Za-z]+)", re.I | re.M)
+
+
+def waiver_ids(message):
+    """The WAIVER-<ID> ids of a message's trailer lines (same form as has_waiver), in order, without repeats."""
+    out = []
+    for m in WAIVER_ID_RX.finditer(message):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def is_legacy_status(status):
+    return isinstance(status, str) and bool(LEGACY_STATUS_RX.match(status))
+
+
+def parse_register(text):
+    """{id: entry} of a register text ({"legacy_range": {"base", "tip"}, "entries": [...]}), in the ledger's strict style:
+    every field present, unique ids, known grantor and status values, legacy_range equal to LEGACY_BASE / LEGACY_TIP.
+    granted: grantor coordinator|owner, date YYYY-MM-DD, non-empty reason and finding, grant_record exactly
+    waiver-grants/<id>.md, no commits list. legacy ("legacy - ..." / "suspicious - fix in ..."): grantor null, grant_record
+    null, a non-empty "commits" object {40-hex sha: legacy status}. requested / revoked: known, never waive.
+    Anything else raises RuntimeError (rc 2); nothing is silently dropped."""
+    try:
+        doc = json.loads(text.lstrip(chr(0xFEFF)))
+        entries = doc["entries"]
+        lr = doc["legacy_range"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise RuntimeError("cannot read %s: %s" % (REGISTER_PATH, e))
+    if not isinstance(lr, dict) or lr.get("base") != LEGACY_BASE or lr.get("tip") != LEGACY_TIP:
+        raise RuntimeError("%s: legacy_range must be {base: %s, tip: %s}" % (REGISTER_PATH, LEGACY_BASE, LEGACY_TIP))
+    if not isinstance(entries, list):
+        raise RuntimeError("%s: entries is not a list" % REGISTER_PATH)
+    reg = {}
+    for i, e in enumerate(entries):
+        def bad(why):
+            raise RuntimeError("%s: entry %d (%r) %s" % (REGISTER_PATH, i, e.get("id") if isinstance(e, dict) else e, why))
+        if not isinstance(e, dict):
+            bad("is not an object")
+        missing = [k for k in REGISTER_FIELDS if k not in e]
+        if missing:
+            bad("lacks " + ", ".join(missing))
+        wid, status = e["id"], e["status"]
+        if not isinstance(wid, str) or not REGISTER_ID_RX.match(wid):
+            bad("id is not WAIVER-<letters, digits, '-', '_', '.'>")
+        if wid in reg:
+            bad("duplicate id")
+        if not isinstance(e["date"], str) or not DATE_RX.match(e["date"]):
+            bad("date is not YYYY-MM-DD")
+        for k in ("reason", "finding"):
+            if not isinstance(e[k], str) or not e[k].strip():
+                bad("%s is empty" % k)
+        if status == "granted":
+            if e["grantor"] not in GRANTORS:
+                bad("grantor must be one of %s" % ", ".join(GRANTORS))
+            if e["grant_record"] != "%s/%s.md" % (GRANT_DIR, wid):
+                bad("grant_record must be %s/%s.md" % (GRANT_DIR, wid))
+            if "commits" in e:
+                bad("a granted entry carries no commits list")
+        elif is_legacy_status(status):
+            if e["grantor"] is not None or e["grant_record"] is not None:
+                bad("a legacy entry has grantor null and grant_record null")
+            commits = e.get("commits")
+            if not isinstance(commits, dict) or not commits:
+                bad("a legacy entry needs a non-empty commits object")
+            for sha, st in commits.items():
+                if not LEDGER_SHA_RX.match(sha) or not is_legacy_status(st):
+                    bad("commit %r / status %r is not a 40-hex sha with a legacy status" % (sha, st))
+        elif status in OTHER_STATUSES:
+            if e["grantor"] is not None and e["grantor"] not in GRANTORS:
+                bad("grantor must be null or one of %s" % ", ".join(GRANTORS))
+        else:
+            bad("unknown status %r" % (status,))
+        reg[wid] = e
+    return reg
+
+
+def load_register(root, tip="HEAD"):
+    """The register AS COMMITTED AT THE RANGE TIP (git show <tip>:docs/audit/waiver-register.json), never the working
+    tree, so an uncommitted edit waives nothing. None when that commit has no register: then no trailer on a commit outside
+    the pre-register history can waive."""
+    try:
+        git(root, "cat-file", "-e", "%s:%s" % (tip, REGISTER_PATH))
+    except RuntimeError:
+        return None
+    return parse_register(git(root, "show", "%s:%s" % (tip, REGISTER_PATH)))
+
+
+def grant_check(gate_root, entry):
+    """(ok, why) for a granted register entry: its grant file waiver-grants/<id>.md stays inside the gate root, is
+    non-empty, has a "GRANT <id>" (or "GRANT-WITH-CONDITIONS <id>") line with no negative word, a "Grantor: <grantor>" line
+    naming the entry's grantor, and no REVOKED line. A .REVOKED file is never a grant."""
+    wid = entry["id"]
+    record = entry.get("grant_record") or ""
+    if ".revoked" in record.lower():
+        return False, "grant file is revoked"
+    text, why = read_gate_file(gate_root, record)
+    if text is None:
+        return False, why
+    if REVOKED_RX.search(text):
+        return False, "grant file says REVOKED"
+    line_rx = re.compile(r"\bGRANT(?:-WITH-CONDITIONS)?\s+" + re.escape(wid) + r"(?![A-Za-z0-9_.\-])")
+    if not any(line_rx.search(l) and not NEGATIVE_RX.search(l) for l in text.splitlines()):
+        return False, "grant file has no 'GRANT %s' line" % wid
+    if entry.get("grantor") not in [g.lower() for g in GRANTOR_LINE_RX.findall(text)]:
+        return False, "grant file has no 'Grantor: %s' line" % entry.get("grantor")
+    return True, ""
+
+
+def resolve_waivers(ids, sha, register, gate_root, pre_register):
+    """(kind, problems) for one commit's trailer ids. kind: "trailer" (a pre-register commit: old rule), "register" (every
+    id valid, at least one granted), "legacy" (every id is a legacy entry that lists this sha), or None (waives nothing;
+    problems says why)."""
+    if not ids:
+        return None, []
+    if pre_register:
+        return "trailer", []
+    if register is None:
+        return None, ["%s: no %s at the range tip" % (", ".join(ids), REGISTER_PATH)]
+    problems, kinds = [], set()
+    for wid in ids:
+        e = register.get(wid)
+        if e is None:
+            problems.append("%s has no register entry" % wid)
+        elif e["status"] == "granted":
+            ok, why = grant_check(gate_root, e)
+            if ok:
+                kinds.add("register")
+            else:
+                problems.append("%s: %s (%s)" % (wid, why, e["grant_record"]))
+        elif is_legacy_status(e["status"]):
+            if sha in e["commits"]:
+                kinds.add("legacy")
+            else:
+                problems.append("%s is a legacy W2-W6 id reused outside its listed commits" % wid)
+        else:
+            problems.append("%s has status %r, which does not waive" % (wid, e["status"]))
+    if problems:
+        return None, problems
+    return ("register" if "register" in kinds else "legacy"), []
+
+
+def pre_register_commits(root):
+    """Full shas of LEGACY_BASE and its ancestors: the only commits that keep the old trailer rule. Empty when the
+    repository does not hold LEGACY_BASE (then every commit is under the register rule)."""
+    try:
+        return set(git(root, "rev-list", LEGACY_BASE).split())
+    except RuntimeError:
+        return set()
+
+
+_REGISTER_AT_TIP = object()
 
 
 def load_bill_tree(root, bill_ref=DEFAULT_BILL_REF, explicit=False):
@@ -335,18 +528,31 @@ def load_bill_tree(root, bill_ref=DEFAULT_BILL_REF, explicit=False):
     return {p for p in raw.splitlines() if p and not p.startswith("src/VP-V/")}
 
 
-def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill_ref_explicit=False):
+def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill_ref_explicit=False, register=_REGISTER_AT_TIP):
     ledger = ledger or []
     gate_root = gate_root or os.environ.get("VP_GATE_ROOT") or DEFAULT_GATE_ROOT
+    if register is _REGISTER_AT_TIP:
+        register = load_register(root, tip_of(rng))
     bill_tree = load_bill_tree(root, bill_ref, explicit=bill_ref_explicit)
     results = []
     commits = _range_commits(root, rng)
-    late = late_waivers(msg for _, msg, _ in commits)
+    pre = pre_register_commits(root)
+    resolved = {sha: resolve_waivers(waiver_ids(msg), sha, register, gate_root, sha in pre) for sha, msg, _ in commits}
+    # B1: a "Waives:" line counts only from a commit whose own trailers resolve under the register rule
+    late = late_waivers(msg for sha, msg, _ in commits if resolved[sha][0])
     for sha, msg, files in commits:
-        if any(sha.startswith(w) for w in late) and not has_waiver(msg):
-            msg += "\nWAIVER-LATE: waived by a later 'Waives:' commit"
+        kind, problems = resolved[sha]
+        if kind is None and any(sha.startswith(w) for w in late):
+            kind = "late"
         bill_touched = [{"status": f["status"], "path": f["path"]} for f in files if f["path"] in bill_tree]
-        viol, notes, waived = judge(files, msg, bill_files=bill_tree)
+        viol, notes, _ = judge(files, "", bill_files=bill_tree)
+        waived = False
+        if viol and kind:
+            notes.append("WAIVER present (%s): %d guarded change(s) waived by %s" % (
+                kind, len(viol), ", ".join(waiver_ids(msg)) if kind != "late" else "a later Waives: commit"))
+            viol, waived = [], True
+        elif viol and problems:
+            notes.append("UNREGISTERED waiver, still flagged: " + "; ".join(problems))
         subject = msg.strip().splitlines()[0][:80] if msg.strip() else ""
         ledger_waived = False
         if viol:
@@ -359,7 +565,8 @@ def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill
                 else:
                     notes.append("ledger entry %s has MISSING gate record %r (%s): still flagged" % (ent.get("waiver_id", "?"), ent.get("gate_record"), why))
         results.append({"sha": sha[:9], "subject": subject, "violations": viol, "notes": notes, "waived": waived,
-                        "ledger_waived": ledger_waived, "bill_files": bill_touched})
+                        "ledger_waived": ledger_waived, "waived_by": "ledger" if ledger_waived else (kind if waived else None),
+                        "unregistered": bool(viol and problems), "bill_files": bill_touched})
     return results
 
 
@@ -380,6 +587,7 @@ def selftest_failures():
         "tools/vp_footprint.py": "checker", "tools/vpv_tests/pairwise.py": "checker",
         "tools/x-baseline.json": "baseline", "docs/audit/a-baseline.json": "baseline", "docs/audit/b-budget.json": "baseline",
         "tools/timing-budget.json": "baseline", "docs/audit/waiver-ledger.json": "baseline",
+        "docs/audit/waiver-register.json": "baseline", "tools/test_check_test_tamper_register.py": "checker",
         "src/VP-V/m/tests/FooTests.cpp": "test", "src/VideoProcessor-Test/Bar.cpp": "test", "src/x/BazTest.cpp": "test",
         "tools/looprig/test_looprig.py": "test", "tools/eval/test_light_eval.py": "test",
         "src/VP-V/core/X.h": "other", "docs/readme.md": "other"}
@@ -476,6 +684,46 @@ def selftest_failures():
         check("a line without GRANT waives nothing", gate_check(root, "g/novert.md", sha)[0] is False)
         for esc in ("../x.md", "g/../../x.md", "/abs.md", "C:/abs.md", "\\abs.md"):
             check("gate_record escape refused: " + esc, gate_check(root, esc, sha) == (False, "gate_record escapes the gate root"))
+        # B1 waiver register
+        check("waiver_ids reads trailer ids only", waiver_ids("s\n\nsee WAIVER-NO here\nWAIVER-A1: x\nWAIVER-B.2\nWAIVER-A1: y\n") == ["WAIVER-A1", "WAIVER-B.2"])
+        lr = {"base": LEGACY_BASE, "tip": LEGACY_TIP}
+        g_ent = {"id": "WAIVER-G", "grantor": "coordinator", "date": "2026-11-29", "reason": "r", "finding": "f",
+                 "grant_record": "waiver-grants/WAIVER-G.md", "status": "granted"}
+        l_ent = {"id": "WAIVER-L", "grantor": None, "date": "2026-11-20", "reason": "r", "finding": "f", "grant_record": None,
+                 "status": "legacy - triaged (MECHANICAL)", "commits": {sha: "legacy - triaged (MECHANICAL)"}}
+        reg = parse_register(json.dumps({"legacy_range": lr, "entries": [g_ent, l_ent]}))
+        check("a valid register parses", sorted(reg) == ["WAIVER-G", "WAIVER-L"])
+        for label, ents, rng_ in (("duplicate id", [g_ent, g_ent], lr), ("unknown grantor", [dict(g_ent, grantor="coder")], lr),
+                                  ("grant_record not waiver-grants/<id>.md", [dict(g_ent, grant_record="x/WAIVER-G.md")], lr),
+                                  ("missing field", [{k: v for k, v in g_ent.items() if k != "finding"}], lr),
+                                  ("unknown status", [dict(g_ent, status="ok")], lr), ("bad date", [dict(g_ent, date="11-29")], lr),
+                                  ("legacy with grantor", [dict(l_ent, grantor="owner")], lr),
+                                  ("legacy without commits", [{k: v for k, v in l_ent.items() if k != "commits"}], lr),
+                                  ("legacy short sha", [dict(l_ent, commits={"abc": "legacy - x"})], lr),
+                                  ("moved legacy range", [g_ent], {"base": LEGACY_TIP, "tip": LEGACY_TIP})):
+            try:
+                parse_register(json.dumps({"legacy_range": rng_, "entries": ents}))
+                check("register rejects: " + label, False)
+            except RuntimeError:
+                pass
+        put("waiver-grants/WAIVER-G.md", "GRANT WAIVER-G\nGrantor: coordinator (Claude Code), 2026-11-29\n")
+        check("a valid grant file grants", grant_check(root, reg["WAIVER-G"]) == (True, ""))
+        check("a register-granted trailer waives", resolve_waivers(["WAIVER-G"], "b" * 40, reg, root, False)[0] == "register")
+        check("a legacy id waives its listed sha", resolve_waivers(["WAIVER-L"], sha, reg, root, False)[0] == "legacy")
+        check("a legacy id reused elsewhere waives nothing", resolve_waivers(["WAIVER-L"], "b" * 40, reg, root, False)[0] is None)
+        check("an unregistered trailer waives nothing", resolve_waivers(["WAIVER-X"], "b" * 40, reg, root, False)[0] is None)
+        check("one bad id spoils the commit", resolve_waivers(["WAIVER-G", "WAIVER-X"], "b" * 40, reg, root, False)[0] is None)
+        check("no register waives nothing", resolve_waivers(["WAIVER-G"], "b" * 40, None, root, False)[0] is None)
+        check("a pre-register commit keeps the trailer rule", resolve_waivers(["WAIVER-X"], "b" * 40, None, root, True)[0] == "trailer")
+        for label, body in (("no GRANT line", "Grantor: coordinator\nlooks fine WAIVER-G\n"),
+                            ("GRANT for a longer id", "GRANT WAIVER-G-2\nGrantor: coordinator\n"),
+                            ("no Grantor line", "GRANT WAIVER-G\n"), ("another grantor", "GRANT WAIVER-G\nGrantor: owner\n"),
+                            ("REVOKED", "GRANT WAIVER-G\nGrantor: coordinator\nREVOKED 2026-11-29\n"),
+                            ("negative word", "GRANT WAIVER-G pending\nGrantor: coordinator\n"), ("empty", "  \n")):
+            put("waiver-grants/WAIVER-G.md", body)
+            check("grant refused: " + label, grant_check(root, reg["WAIVER-G"])[0] is False)
+        os.remove(os.path.join(root, "waiver-grants", "WAIVER-G.md"))
+        check("a missing grant file grants nothing", grant_check(root, reg["WAIVER-G"]) == (False, "gate file not found"))
     finally:
         shutil.rmtree(root, True)
     return failed
@@ -506,8 +754,9 @@ def main(argv=None):
                 raise RuntimeError("--ledger is refused under --strict: the ledger is read from the range tip commit")
             print("ledger: %s (NOT the committed ledger)" % a.ledger)
         bill_ref = DEFAULT_BILL_REF if a.bill_ref is None else a.bill_ref
+        register = load_register(a.root, tip_of(rng))
         res = scan(a.root, rng, load_ledger(a.root, tip_of(rng), a.ledger), a.gate_root,
-                   bill_ref=bill_ref, bill_ref_explicit=a.bill_ref is not None)
+                   bill_ref=bill_ref, bill_ref_explicit=a.bill_ref is not None, register=register)
     except RuntimeError as e:
         print("check_test_tamper: error: %s" % e)
         return 2
@@ -521,6 +770,10 @@ def main(argv=None):
         nled = sum(1 for r in res if r["ledger_waived"])
         print("test tamper: range %s, %d commit(s), %d flagged, %d waived (%d by trailer), ledger-waived %d" % (
             rng, len(res), len(bad), sum(1 for r in res if r["waived"]), sum(1 for r in res if r["waived"] and not r["ledger_waived"]), nled))
+        nby = lambda k: sum(1 for r in res if r["waived_by"] == k)
+        print("waiver register %s at tip: register-waived %d, legacy %d, late %d, pre-register trailer %d, unregistered %d" % (
+            "present" if register is not None else "ABSENT", nby("register"), nby("legacy"), nby("late"), nby("trailer"),
+            sum(1 for r in res if r["unregistered"])))
         print("bill-files in range: %d" % len(bill_inventory))
         for bf in bill_inventory:
             print("  bill-file %s %s %s" % (bf["sha"], bf["status"], bf["path"]))
@@ -530,7 +783,11 @@ def main(argv=None):
             for cls, path, why in r["violations"]:
                 print("  FLAG %s %s [%s] %s: %s" % (r["sha"], r["subject"], cls, path, why))
         if bad:
-            print("FAIL: add a WAIVER-<ID>: <why> trailer (separately gated) or revert the change (owner rule 19).")
+            print("FAIL: revert the change or request a waiver (owner rule 19). A WAIVER trailer alone waives NOTHING. Every new"
+                  " waiver needs (1) an entry in %s (grantor coordinator or owner, date, reason, finding, status \"granted\")"
+                  " AND (2) a grant file D:\\codex\\vp-handover\\waiver-grants\\<ID>.md containing \"GRANT <ID>\", written only"
+                  " by the coordinator or the owner. Coders request a waiver; they never grant one (docs/audit/waiver-register.md)."
+                  % REGISTER_PATH)
     return 1 if (bad and a.strict) else 0
 
 
