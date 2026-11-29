@@ -32,7 +32,8 @@ WAIVER-<ID> trailer it carries must resolve through docs/audit/waiver-register.j
 working tree; parsed strictly, a malformed register is rc 2):
   granted  an entry with status "granted", grantor "coordinator" or "owner", and a grant file waiver-grants/<ID>.md inside the
            gate root that is non-empty, holds a "GRANT <ID>" (or GRANT-WITH-CONDITIONS <ID>) line with no negative word, a
-           "Grantor: <grantor>" line naming the entry's grantor, and no REVOKED line. Only the coordinator or the owner writes
+           "Grantor: <grantor>" line naming the entry's grantor, and no REVOKED verdict line (upper case at a line start, for
+           this id or no id; prose never counts). Only the coordinator or the owner writes
            grant files; coders request a waiver (docs/audit/waiver-register.md) and never grant one.
   legacy   a pre-register W2-W6 entry ("legacy - ..." or "suspicious - fix in ..."), generated from git log by
            tools/gen_waiver_register_legacy.py; it waives only the W2-W6 commits (fc757b1bc..57f9a545a) it lists by sha, never
@@ -359,8 +360,14 @@ DATE_RX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 LEGACY_STATUS_RX = re.compile(r"^(?:legacy - |suspicious - fix in )\S")
 OTHER_STATUSES = ("requested", "revoked")  # known values that never waive
 REGISTER_FIELDS = ("id", "grantor", "date", "reason", "finding", "grant_record", "status")
-REVOKED_RX = re.compile(r"\bREVOKED\b", re.I)
 GRANTOR_LINE_RX = re.compile(r"^\s*Grantor:\s*([A-Za-z]+)", re.I | re.M)
+
+
+def revoked_rx(wid):
+    """A revocation is a VERDICT line only: "REVOKED" in upper case at the start of a line, followed by this id or by no id
+    at all (e.g. "REVOKED 2026-11-29 by the coordinator"). Prose that mentions a revocation ("The revoked M1M2 grant has no
+    entry") never counts, and a "REVOKED WAIVER-OTHER" line revokes only that other id."""
+    return re.compile(r"^REVOKED(?:\s+" + re.escape(wid) + r"(?![A-Za-z0-9_.\-])|(?!\s+WAIVER-)\b)", re.M)
 
 
 def waiver_ids(message):
@@ -451,7 +458,7 @@ def load_register(root, tip="HEAD"):
 def grant_check(gate_root, entry):
     """(ok, why) for a granted register entry: its grant file waiver-grants/<id>.md stays inside the gate root, is
     non-empty, has a "GRANT <id>" (or "GRANT-WITH-CONDITIONS <id>") line with no negative word, a "Grantor: <grantor>" line
-    naming the entry's grantor, and no REVOKED line. A .REVOKED file is never a grant."""
+    naming the entry's grantor, and no REVOKED verdict line (revoked_rx). A .REVOKED file is never a grant."""
     wid = entry["id"]
     record = entry.get("grant_record") or ""
     if ".revoked" in record.lower():
@@ -459,8 +466,8 @@ def grant_check(gate_root, entry):
     text, why = read_gate_file(gate_root, record)
     if text is None:
         return False, why
-    if REVOKED_RX.search(text):
-        return False, "grant file says REVOKED"
+    if revoked_rx(wid).search(text):
+        return False, "grant file has a REVOKED verdict line"
     line_rx = re.compile(r"\bGRANT(?:-WITH-CONDITIONS)?\s+" + re.escape(wid) + r"(?![A-Za-z0-9_.\-])")
     if not any(line_rx.search(l) and not NEGATIVE_RX.search(l) for l in text.splitlines()):
         return False, "grant file has no 'GRANT %s' line" % wid
@@ -722,6 +729,13 @@ def selftest_failures():
                             ("negative word", "GRANT WAIVER-G pending\nGrantor: coordinator\n"), ("empty", "  \n")):
             put("waiver-grants/WAIVER-G.md", body)
             check("grant refused: " + label, grant_check(root, reg["WAIVER-G"])[0] is False)
+        put("waiver-grants/WAIVER-G.md", "GRANT WAIVER-G\nGrantor: coordinator\nREVOKED WAIVER-G\n")
+        check("grant refused: REVOKED <id> line", grant_check(root, reg["WAIVER-G"])[0] is False)
+        for label, body in (("prose mentioning revoked", "GRANT WAIVER-G\nGrantor: coordinator\nBasis: The revoked M1M2 grant has no entry.\n"),
+                            ("REVOKED for another id", "GRANT WAIVER-G\nGrantor: coordinator\nREVOKED WAIVER-G-OLD\n"),
+                            ("REVOKED mid-line", "GRANT WAIVER-G\nGrantor: coordinator\nNote: an earlier REVOKED entry was replaced\n")):
+            put("waiver-grants/WAIVER-G.md", body)
+            check("grant kept: " + label, grant_check(root, reg["WAIVER-G"]) == (True, ""))
         os.remove(os.path.join(root, "waiver-grants", "WAIVER-G.md"))
         check("a missing grant file grants nothing", grant_check(root, reg["WAIVER-G"]) == (False, "gate file not found"))
     finally:
@@ -785,9 +799,9 @@ def main(argv=None):
         if bad:
             print("FAIL: revert the change or request a waiver (owner rule 19). A WAIVER trailer alone waives NOTHING. Every new"
                   " waiver needs (1) an entry in %s (grantor coordinator or owner, date, reason, finding, status \"granted\")"
-                  " AND (2) a grant file D:\\codex\\vp-handover\\waiver-grants\\<ID>.md containing \"GRANT <ID>\", written only"
+                  " AND (2) a grant file <gate root>/waiver-grants/<ID>.md (VP_GATE_ROOT, default %s) containing \"GRANT <ID>\", written only"
                   " by the coordinator or the owner. Coders request a waiver; they never grant one (docs/audit/waiver-register.md)."
-                  % REGISTER_PATH)
+                  % (REGISTER_PATH, DEFAULT_GATE_ROOT))
     return 1 if (bad and a.strict) else 0
 
 

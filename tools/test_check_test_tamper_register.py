@@ -231,6 +231,53 @@ class PassingTests(RegisterRepo):
         self.assertEqual(self._run()[0], 2)
 
 
+# Verbatim copies (hermetic fixtures, no skip) of two real gate-root files, taken 2026-11-29 ~08:50.
+# Source: <gate root>/waiver-grants/WAIVER-B1-REGISTER.md (a valid grant whose Basis mentions "revoked" in prose).
+REAL_B1_REGISTER_GRANT = (
+    "GRANT WAIVER-B1-REGISTER\n"
+    "Grantor: coordinator\n"
+    "Date: 2026-11-29\n"
+    "Basis: reviewed 65a2341ea. It adds the waiver register, the checker rule (TEAM-RULES waiver rule), the legacy generator"
+    " and docs. Re-ran by the fix lead: 14/14 pass. All 367 previously waived W2-W6 commits are still waived and none is"
+    " flagged. The revoked M1M2 grant has no entry. Package audit to re-check.\n")
+# Source: <gate root>/waiver-grants/WAIVER-DVFID-REVIEW-M1M2.REVOKED.md (revoked; written here as <ID>.md so the
+# REVOKED verdict line, not the missing-file path, is what refuses it).
+REAL_M1M2_REVOKED = (
+    "GRANT WAIVER-DVFID-REVIEW-M1M2\n"
+    "Grantor: coordinator (Claude Code), 2026-11-29\n"
+    "Basis: Replayed from the R2-FIX-DVFID round. Waiver reviewed by the independent opus review 2026-11-28"
+    " (reviews\\2026-11-28_dv-fidelity-FIX-opus-review.md: READY for verification) and granted by the coordinator on 11-28"
+    " (DarkScene: coordinator ruling, stale test from 0fd081fdb). The change is unchanged by the rebase.\n"
+    "\n"
+    "REVOKED 2026-11-29 by the coordinator, after grant-audit.md found it INVALID: the commit post-dates the 11-28 review,"
+    " adds a silent VP_TEST_DVFID_HASH_ONLY early return with no SKIP marker, and the M-2 base-hash check only logs NOT RUN."
+    " Fix it in C1 before re-requesting.\n"
+    "REVOKED WAIVER-DVFID-REVIEW-M1M2\n")
+
+
+class RevokedAnchorTests(RegisterRepo):
+    """A revocation is an anchored REVOKED verdict line; prose mentioning a revocation never revokes (fix lead 11-29)."""
+
+    def test_real_grant_mentioning_revoked_in_prose_stays_valid(self):
+        self._register_commit(self._granted("WAIVER-B1-REGISTER"))
+        self._grant("WAIVER-B1-REGISTER", REAL_B1_REGISTER_GRANT)
+        self._edit("checker edit\n\nWAIVER-B1-REGISTER: granted", 3)
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("unregistered 0", out)
+
+    def test_real_revoked_grant_is_refused_by_its_revoked_line(self):
+        self._register_commit(self._granted("WAIVER-DVFID-REVIEW-M1M2"))
+        self._grant("WAIVER-DVFID-REVIEW-M1M2", REAL_M1M2_REVOKED)
+        self._edit("checker edit\n\nWAIVER-DVFID-REVIEW-M1M2: revoked", 3)
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("REVOKED verdict line", out)
+        # only the anchored id line, without the dated prose-start line, still revokes
+        self._grant("WAIVER-DVFID-REVIEW-M1M2", REAL_M1M2_REVOKED.replace("REVOKED 2026-11-29", "Revoked on 2026-11-29"))
+        self.assertEqual(self._run()[0], 1)
+
+
 class CommittedRegisterTests(unittest.TestCase):
     """The register committed in this repository covers every W2-W6 trailer exactly (generated, never hand-typed)."""
 

@@ -44,7 +44,7 @@ Test changes and waivers:
 A WAIVER trailer alone waives NOTHING (TEAM-RULES "Waivers", owner 11-29). An
 edited, deleted or weakened test, checker or baseline needs a register entry in
 `docs/audit/waiver-register.json` plus a grant file
-`D:\codex\vp-handover\waiver-grants\<ID>.md` written by the coordinator or the
+`<gate root>/waiver-grants/<ID>.md` (the coordinator's handover folder) written by the coordinator or the
 owner. Coders request waivers through their lead and never grant them. Each test
 change needs a derived bar and a mutation proof. The process is in
 `docs/audit/waiver-register.md`, and `tools/check_test_tamper.py` enforces it.

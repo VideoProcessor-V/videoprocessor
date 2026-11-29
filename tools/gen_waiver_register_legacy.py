@@ -7,11 +7,11 @@ Usage: python -I tools/gen_waiver_register_legacy.py [--root PATH] [--out FILE] 
 Legacy entries (grandfathering): every WAIVER-<ID> trailer (the check_test_tamper trailer form) on a commit in
 fc757b1bc..57f9a545a (W2-W6), read from git log, never typed by hand. One entry per id; "commits" maps each full sha that
 carries the id to that commit's status, taken from the full waiver check (w6-review\\waiver-full-part-00..03.md, every
-commit read) and the triage heuristic classes (D:\\codex\\reviews-scratch\\waiver-triage\\classes.json):
+commit read) and the triage heuristic classes (<work root>/reviews-scratch/waiver-triage/classes.json):
   "suspicious - fix in <package>"   SUSPICIOUS commits, package from the B1 brief / fix lead (SUSPICIOUS_FIX below)
   "legacy - triaged (<class>; heuristic <class>)"  every other commit
   "legacy - under triage"           a commit neither source classifies (none at generation time)
-Granted entries: one per grant file D:\\codex\\vp-handover\\waiver-grants\\<ID>.md (never a .REVOKED file), id, grantor and
+Granted entries: one per grant file <gate root>/waiver-grants/<ID>.md (never a .REVOKED file), id, grantor and
 date read from its "GRANT <ID>" and "Grantor:" lines; plus the BOOTSTRAP ids, whose grant files the coordinator writes after
 reviewing the commits that carry them. The output is validated with check_test_tamper.parse_register (one parser).
 --check exits 1 when the committed file differs from a fresh generation. --table prints the SUSPICIOUS table.
@@ -29,9 +29,10 @@ _s = importlib.util.spec_from_file_location("check_test_tamper", _p)
 T = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(T)
 
-DEFAULT_PARTS = ["D:/codex/vp-handover/w6-review/waiver-full-part-%02d.md" % n for n in range(4)]
-DEFAULT_CLASSES = "D:/codex/reviews-scratch/waiver-triage/classes.json"
-DEFAULT_GRANTS = "D:/codex/vp-handover/" + T.GRANT_DIR
+GATE_ROOT = os.environ.get("VP_GATE_ROOT") or T.DEFAULT_GATE_ROOT  # the handover folder (gate root)
+DEFAULT_PARTS = [os.path.join(GATE_ROOT, "w6-review", "waiver-full-part-%02d.md" % n) for n in range(4)]
+DEFAULT_CLASSES = os.path.join(os.path.dirname(GATE_ROOT), "reviews-scratch", "waiver-triage", "classes.json")
+DEFAULT_GRANTS = os.path.join(GATE_ROOT, T.GRANT_DIR)
 LEGACY_REASON = "pre-register W2-W6; triage w6-review\\waiver-triage.md"
 
 # SUSPICIOUS commits of the triage and the full check -> the fix package (B1 brief "Triage statuses" and "Full waiver check
@@ -54,6 +55,8 @@ BOOTSTRAP = [
      "reason": "B1: adds the waiver register, its generator and docs, and makes check_test_tamper require a register entry plus a grant file"},
     {"id": "WAIVER-B1-TESTS", "date": "2026-11-29", "finding": "grant-audit.md (register missing); tests-tools H3",
      "reason": "B1: register red/green tests; existing trailer-waives tests moved to the pre-register rule they still cover"},
+    {"id": "WAIVER-B1-REVOKE-ANCHOR", "date": "2026-11-29", "finding": "fix lead 11-29: prose 'revoked' in a grant Basis revoked the grant",
+     "reason": "B1: a revocation counts only as an anchored REVOKED verdict line (this id or no id), never prose; generator reads a Date: line"},
 ]
 PART_ROW_RX = re.compile(r"^\|\s*(\d+)\s*\|\s*([0-9a-f]{7,12})(?:\s*\(merge\))?\s*\|\s*([^|]+?)\s*\|")
 
@@ -123,6 +126,12 @@ def commit_status(sha, full, heur):
     return "legacy - triaged (%s)" % "; ".join(parts)
 
 
+def generic(text):
+    """Grant prose copied into the public register: private drive paths become <gate root> / <work root> (N5 hygiene)."""
+    text = re.sub(r"\b[A-Za-z]:[\\/]+codex[\\/]+vp-handover", "<gate root>", text)
+    return re.sub(r"\b[A-Za-z]:[\\/]+codex", "<work root>", text)
+
+
 def grant_entries(grants_dir):
     """(entries, revoked ids) from the grant files; the file must name its own id in a GRANT line."""
     entries, revoked = [], []
@@ -137,14 +146,16 @@ def grant_entries(grants_dir):
             text = fh.read()
         if not re.search(r"\bGRANT(?:-WITH-CONDITIONS)?\s+" + re.escape(wid) + r"(?![A-Za-z0-9_.\-])", text):
             raise SystemExit("grant file %s has no GRANT %s line" % (name, wid))
-        gm = re.search(r"^\s*Grantor:\s*([A-Za-z]+)[^\n]*?(\d{4}-\d{2}-\d{2})", text, re.M)
-        if not gm or gm.group(1).lower() not in T.GRANTORS:
-            raise SystemExit("grant file %s has no 'Grantor: coordinator|owner ..., YYYY-MM-DD' line" % name)
+        gm = re.search(r"^\s*Grantor:\s*([A-Za-z]+)[^\n]*$", text, re.M)
+        dm = re.search(r"(\d{4}-\d{2}-\d{2})", gm.group(0)) if gm else None
+        dm = dm or re.search(r"^\s*Date:\s*(\d{4}-\d{2}-\d{2})", text, re.M)
+        if not gm or gm.group(1).lower() not in T.GRANTORS or not dm:
+            raise SystemExit("grant file %s needs 'Grantor: coordinator|owner' and a YYYY-MM-DD date (Grantor or Date line)" % name)
         basis = re.search(r"^\s*Basis:\s*(.+)$", text, re.M)
         finding = re.search(r"^\s*Findings?:\s*(.+)$", text, re.M)
-        entries.append({"id": wid, "grantor": gm.group(1).lower(), "date": gm.group(2),
-                        "reason": basis.group(1).strip() if basis else "see %s/%s.md" % (T.GRANT_DIR, wid),
-                        "finding": finding.group(1).strip() if finding else "see %s/%s.md (Basis)" % (T.GRANT_DIR, wid),
+        entries.append({"id": wid, "grantor": gm.group(1).lower(), "date": dm.group(1),
+                        "reason": generic(basis.group(1).strip()) if basis else "see %s/%s.md" % (T.GRANT_DIR, wid),
+                        "finding": generic(finding.group(1).strip()) if finding else "see %s/%s.md (Basis)" % (T.GRANT_DIR, wid),
                         "grant_record": "%s/%s.md" % (T.GRANT_DIR, wid), "status": "granted"})
     return entries, revoked
 
@@ -180,7 +191,7 @@ def build(root, parts, classes_path, grants_dir):
     if clash:
         raise SystemExit("granted ids that are also W2-W6 legacy ids: %s" % ", ".join(clash))
     doc = {"note": ("Waiver register (B1, TEAM-RULES 'Waivers', owner 11-29). A WAIVER trailer alone waives nothing. "
-                    "check_test_tamper reads this file from the range TIP commit. granted: grant file D:/codex/vp-handover/"
+                    "check_test_tamper reads this file from the range TIP commit. granted: grant file <gate root>/"
                     "waiver-grants/<ID>.md written by the coordinator or the owner. legacy: W2-W6 trailers, waive only the "
                     "listed shas. Generated by tools/gen_waiver_register_legacy.py; process in docs/audit/waiver-register.md."),
            "legacy_range": {"base": T.LEGACY_BASE, "tip": T.LEGACY_TIP},

@@ -5,7 +5,7 @@ Copyright(C) 2026 VP-V contributors. SPDX-License-Identifier: GPL-3.0-only.
 **The rule (TEAM-RULES "Waivers", owner 11-29).** A WAIVER trailer alone waives NOTHING. Every new waiver needs two things:
 
 1. An entry in `docs/audit/waiver-register.json`: grantor coordinator or owner, date, reason, finding, status "granted".
-2. A grant file `D:\codex\vp-handover\waiver-grants\<ID>.md` containing "GRANT <ID>". Only the coordinator or the owner writes it.
+2. A grant file `<gate root>/waiver-grants/<ID>.md` (the coordinator's handover folder; VP_GATE_ROOT, or the checker's DEFAULT_GATE_ROOT) containing "GRANT <ID>". Only the coordinator or the owner writes it.
 
 Coders request a waiver; they never grant one.
 
