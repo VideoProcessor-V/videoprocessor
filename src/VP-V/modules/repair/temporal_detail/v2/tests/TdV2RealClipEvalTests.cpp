@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -503,7 +504,8 @@ namespace TdV2RealClipEvalNs
 
 	// P5 0.5-4.0 Hz temporal DFT energy of 16x16 cell-mean luminance residuals relative to master: the ONE
 	// implementation, TdV2::ComputeFlickerBandEnergyOfPlanes (TdV2Metrics.h, DUP-5; identity golden in
-	// TdV2MetricsFlickerSeamTests.cpp). The T < 8 floor is this caller's own rule; invalid -> 0.0 as before.
+	// TdV2MetricsFlickerSeamTests.cpp). The T < 8 floor is this caller's own rule (0.0 as before); a non-finite input
+	// is NOT folded into 0.0 (no silent fallbacks, audit LOW-1): it returns NaN and logs the count.
 	static double ComputeFlickerBandEnergy05To4Hz(
 		const std::vector<TdV2Plane>& planes,
 		const std::vector<DecodedYuv420Frame10>& masters,
@@ -521,6 +523,14 @@ namespace TdV2RealClipEvalNs
 		}
 		const FlickerBandReport rep = ComputeFlickerBandEnergyOfPlanes(
 			planePtrs.data(), masterPtrs.data(), T, planes[0].w, planes[0].h, cellPx, fps);
+		if (!rep.valid && rep.nonFiniteCount > 0)
+		{
+			char msg[160];
+			std::snprintf(msg, sizeof(msg), "P5 flicker: %zu non-finite cell-mean value(s); energy reported as NaN\n",
+				rep.nonFiniteCount);
+			Logger::WriteMessage(msg);
+			return std::numeric_limits<double>::quiet_NaN();
+		}
 		return rep.valid ? rep.energy : 0.0;
 	}
 
@@ -1515,7 +1525,10 @@ public:
 				}
 
 				const double outFlickerE = ComputeFlickerBandEnergy05To4Hz(outYFrames, masterFrames, cs.fps, cellPx);
-				const double p5Ratio = (recFlickerE > 1e-12) ? (outFlickerE / recFlickerE) : 1.0;
+				// NaN (non-finite input, LOW-1) propagates instead of becoming the 1.0 "no received flicker" default.
+				const double p5Ratio = (std::isnan(recFlickerE) || std::isnan(outFlickerE))
+					? std::numeric_limits<double>::quiet_NaN()
+					: ((recFlickerE > 1e-12) ? (outFlickerE / recFlickerE) : 1.0);
 
 				char line[512];
 				std::snprintf(

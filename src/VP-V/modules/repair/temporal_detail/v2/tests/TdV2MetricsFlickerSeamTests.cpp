@@ -8,8 +8,7 @@
 // r2/td-opt 6e4ad2c0a (TdV2RealClipEvalTests.cpp ComputeFlickerBandEnergy05To4Hz and the TdV2UpgradeCpuTests.cpp
 // compute05To4HzEnergy lambda) on the fixed synthetic inputs built here (scratch generator, x64 cl /O2 /fp:precise,
 // recorded in C:\dev\gemini-handoff\reviews\2026-11-28_td-metrics-coder-log.md). The ME fold reproduced every value
-// bit for bit there; the assertion here allows at most 1 ulp (brief: "bit for bit or to the last ulp") and logs the
-// ulp distance so a non-zero distance is visible.
+// bit for bit there and in the test DLL; the assertion requires 0 ulp (audit LOW-2) and logs the distance.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -85,7 +84,7 @@ namespace Tests
 			std::snprintf(buf, sizeof(buf), "%s golden=%a me=%a ulp=%llu bins=%zu cells=%zu\n", name, golden, r.energy,
 				static_cast<unsigned long long>(ulps), r.binCount, r.cellCount);
 			Logger::WriteMessage(buf);
-			Assert::IsTrue(ulps <= 1u, std::wstring(buf, buf + std::strlen(buf)).c_str());
+			Assert::IsTrue(ulps == 0u, std::wstring(buf, buf + std::strlen(buf)).c_str());
 		}
 
 		// A delta plane over a cw x ch cell grid of cellPx cells with cell column 0 vetoed; `profile(j)` gives the delta
@@ -220,6 +219,43 @@ namespace Tests
 				// S ~ 0.5 / cp^2 ~ 0.002 at cp = 16; 0.01 leaves a 5x margin and is 50x below the C0 control.
 				Assert::IsTrue(r1.seamIndex < 0.01, WFmt("C1 ramp index %.6g must be < 0.01", r1.seamIndex).c_str());
 				Assert::AreEqual(r0.seamPairCount, r1.seamPairCount);
+			}
+
+			// Audit MEDIUM-1: S is a same-content A/B measure. On a textured delta (DC 2 + fixed-seed uniform white noise,
+			// sigma 3) the ranking hard veto > C0 ramp > C1 feather must hold, while the hard cut itself lands well below 1
+			// (expectation (s^2 + m^2) / (3 s^2 + m^2) = 13 / 31 ~ 0.42; 32 seam pairs give ~0.51 here). The (0.25, 0.75)
+			// window is that expectation with room for the sampling spread of 32 pairs; it pins "not 1", not a threshold.
+			TEST_METHOD(SeamTexturedDeltaRanksHardOverC0OverC1AndHardCutIsWellBelowOne)
+			{
+				constexpr int cw = 4, ch = 2, cp = 16, w = cw * cp, h = ch * cp;
+				const std::vector<double> wt = VetoColumnZero(cw, ch);
+				uint32_t rng = 77u;
+				std::vector<double> tex(static_cast<size_t>(w) * h);
+				for (double& v : tex)
+					v = 2.0 + (static_cast<double>(LcgNext(rng) >> 8) / 16777216.0 - 0.5) * 2.0 * 3.0 * std::sqrt(3.0);
+				auto run = [&](int mode)
+				{
+					std::vector<double> d(tex.size(), 0.0); // vetoed column stays 0
+					for (int y = 0; y < h; ++y)
+						for (int x = cp; x < w; ++x)
+						{
+							const int j = x - cp;
+							double g = 1.0;
+							if (x < 2 * cp)
+								g = (mode == 0) ? 1.0 : (mode == 1 ? (j + 1.0) / cp : RampMath::Smoothstep(0.0, 1.0, (j + 0.5) / cp));
+							d[static_cast<size_t>(y) * w + x] = g * tex[static_cast<size_t>(y) * w + x];
+						}
+					return EvaluateVetoSeams(d.data(), w, h, wt.data(), cp);
+				};
+				const VetoSeamReport hard = run(0), c0 = run(1), c1 = run(2);
+				char buf[200];
+				std::snprintf(buf, sizeof(buf), "textured seam index hard=%.6f C0=%.6f C1=%.6g\n", hard.seamIndex, c0.seamIndex, c1.seamIndex);
+				Logger::WriteMessage(buf);
+				Assert::IsTrue(hard.valid && hard.measured && c0.valid && c0.measured && c1.valid && c1.measured);
+				Assert::IsTrue(hard.seamIndex > c0.seamIndex && c0.seamIndex > c1.seamIndex,
+					std::wstring(buf, buf + std::strlen(buf)).c_str());
+				Assert::IsTrue(hard.seamIndex > 0.25 && hard.seamIndex < 0.75,
+					WFmt("textured hard cut S=%.6f must sit well below 1 (A/B-only metric)", hard.seamIndex).c_str());
 			}
 
 			TEST_METHOD(SeamFlatDeltaGivesZero)
