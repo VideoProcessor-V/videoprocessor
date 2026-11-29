@@ -252,7 +252,7 @@ class GitTests(unittest.TestCase):
             rc, out = self._run(argv)
             self.assertEqual(rc, 0)
             self.assertIn("ledger-waived 1", out)
-            self.assertIn("(1 by trailer)", out)  # the ledger commit itself carries a trailer
+            self.assertIn("trailer 1, ledger 1)", out)  # the ledger commit itself carries a trailer (B1 audit L-2 split)
             self.assertEqual(self._run(["--root", r, "--range", rng, "--gate-root", gate, "--json"])[0], 0)
 
     def test_ledger_entry_without_gate_record_or_for_another_sha_waives_nothing(self):
@@ -366,7 +366,7 @@ class GitTests(unittest.TestCase):
             self._g(r, "commit", "-qam", "ok\n\nWAIVER-T9: why")
             rc, out = self._run(["--root", r, "--range", rng, "--strict"])
             self.assertEqual(rc, 1)
-            self.assertIn("1 waived (1 by trailer), ledger-waived 0", out)
+            self.assertIn("1 waived (register 0, legacy 0, late 0, trailer 1, ledger 0), ledger-waived 0", out)
 
     def test_unreadable_ledger_is_an_error_and_the_ledger_file_is_guarded(self):
         with tempfile.TemporaryDirectory() as r:
