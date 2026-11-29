@@ -579,6 +579,45 @@ namespace VideoProcessorTest
 				Fmt("scattered static 45 %", r));
 		}
 
+		// The coherence rule itself (lead condition, 11-29: the test above stays green with the check removed, because the shipped
+		// overlap test already demotes those fields). Here the two layers are only 0.8 + 0.8 px apart, so they share the winner's
+		// band and the record reaches the round-5 size choice. The SAME 55 % static share is given twice: as one region (coherent:
+		// the larger layer must be the camera) and as 4x4-block patches placed at random (the null hypothesis of the coherence
+		// z, i.e. no spatial structure: it must never be chosen as the camera). Bar = the rule: a layer is a candidate only when
+		// it is coherent; a random layout is the case that rule exists to refuse. Mutation: the coherence check bypassed makes the
+		// scattered layout a confident, flagged static camera on seeds 91 and 99 (rm5\synth\scat2, 11-29).
+		TEST_METHOD(OnlyACoherentLayerCanBeTheLargerLayerCamera)
+		{
+			for (const uint64_t seed : { 91ull, 93ull, 95ull, 97ull, 99ull, 101ull })
+			{
+				const std::string at = " seed=" + std::to_string(seed);
+				{
+					Field f(Grid4K());
+					f.FromModel(PanModel(0.8, 0.8));
+					SplitMix64 rng(seed);
+					for (int y = 0; y + 3 < f.gridH; y += 4)
+						for (int x = 0; x + 3 < f.gridW; x += 4)
+							if (rng.Unit() < 0.55)
+								f.AddObject(x, y, 4, 4, 0, 0);
+					f.AddNoise(0.15, 92);
+					Fitter fitter;
+					const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+					Require((r.verdictFlags & kVerdictLargerLayer) == 0 && !(r.valid && r.confidence >= 0.5), Fmt("scattered static 55 %", r) + at);
+				}
+				{
+					Field f(Grid4K());
+					f.FromModel(PanModel(0.8, 0.8));
+					const int w = static_cast<int>(0.55 * f.gridW);
+					f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+					f.AddNoise(0.15, 92);
+					Fitter fitter;
+					const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+					Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && (r.verdictFlags & kVerdictLargerLayer) != 0 &&
+						std::fabs(r.params.h[2]) < 0.05 && std::fabs(r.params.h[5]) < 0.05, Fmt("coherent static 55 %", r) + at);
+				}
+			}
+		}
+
 		// No rival from noise: one motion with vector noise up to the inlier band stays a confident camera with the test on
 		// (a near-copy of the winner that splits the noise departs by less than the winner's band and is never counted).
 		TEST_METHOD(OneNoisyMotionIsNoRival)
