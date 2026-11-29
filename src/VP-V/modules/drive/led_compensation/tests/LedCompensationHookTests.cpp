@@ -1349,15 +1349,18 @@ namespace VideoProcessorTest
 				// 14:44 "no step", 22:48 smoothing), not from measured factors. Every 1-code (1/876) step anywhere on the path
 				// moves out = (c0 + (1 - c0) s(u)) x G by at most the law's own Lipschitz constant: max s' = 3/2 over the
 				// Hermite span (highest - 1), G <= highest, slope of the identity part <= 1, i.e. pathStepBound codes (the
-				// same product rule as the luma-1 crossing below); the GPU adds at most one code of 10-bit rounding at each end.
+				// same product rule as the luma-1 crossing below). The GPU sees each 1-code input step through the FP16
+				// pre-hook FBO, which can widen it to 2 binary16 ULPs (fp16TwoUlpRatio = 219/128, derived above), and adds
+				// at most one code of 10-bit rounding: GPU bar = ceil(pathStepBound x fp16TwoUlpRatio) + 1.
 				// Mutation proof: a 10-code bump on in-range-luma near-white colours (LED-mut-bump.glsl) must fail here.
 				const double pathStepBound = (1.0 - curve(1.0, g, 1.0, domain)) * (1.5 / (955.0 / 876.0 - 1.0)) * (955.0 / 876.0) + 1.0;
 				if (maxModel > pathStepBound)
 					problems += L"gain < 1 path max model step " + std::to_wstring(maxModel) + L" beyond the law bound " +
 						std::to_wstring(pathStepBound) + L" (proven minimum " + std::to_wstring(minimumModel) + L")" + where;
-				if (maxGpu > std::ceil(pathStepBound) + 1.0)
+				const double pathGpuBound = std::ceil(pathStepBound * fp16TwoUlpRatio) + 1.0;
+				if (maxGpu > pathGpuBound)
 					problems += L"gain < 1 path max GPU step " + std::to_wstring(maxGpu) + L" beyond the law bound " +
-						std::to_wstring(std::ceil(pathStepBound) + 1.0) + L" (GPU proven minimum " + std::to_wstring(minimumGpu) + L")" + where;
+						std::to_wstring(pathGpuBound) + L" (GPU proven minimum " + std::to_wstring(minimumGpu) + L")" + where;
 				(void)factorGpu;
 				// W23-C2-S3-H1 eliminated the ~351-code cliff on neutral white 940->941 (greyModel <= 2.0, greyGpu <= 2).
 				// Along the 1-code (1/876) chromatic G step crossing y = 1.0, F(G) = (c0 + (1 - c0) * s(u)) * G has exact
