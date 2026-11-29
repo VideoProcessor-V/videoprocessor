@@ -1273,6 +1273,10 @@ namespace
 		else if (m == "pool3") a.oo.ringR = 1;                      // oracle arms: 3 x 3-cell statistics (centre included)
 		else if (m == "loco") { a.oo.ringR = 1; a.oo.loco = true; } // oracle arms: leave-one-cell-out (8 neighbours only)
 		else if (m.rfind("wc", 0) == 0 && m.size() > 2 && std::isdigit(static_cast<unsigned char>(m[2]))) a.oo.wCellPx = std::atoi(m.c_str() + 2);
+		// +nosplit (TD lead 6, 11-29, owner hypothesis "drop the grain split + add-back if gating alone keeps grain"): the oracle fuses
+		// the full RECEIVED picture instead of the grain-free layer (no grain split, no add-back). The per-cell grain level the +hg /
+		// +lmDark gates read still comes from the split's noise field: a stand-in for a grain-LEVEL product without the clean layer.
+		else if (m == "nosplit") a.oo.useSplit = false;
 		else if (m == "refsAll") a.refsAll = true;
 		else if (m == "refsAllT") { a.refsAll = true; a.refsAllTargets = true; }
 		else if (m == "noCamH") a.noCamH = true;
@@ -1417,7 +1421,8 @@ namespace
 			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
 		}
 		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit || a.oo.lmDarkPct > 0.0 || a.oo.blindC ||
-		                   a.oo.bandK[0] >= 0 || a.oo.bandK[1] >= 0 || a.oo.bandK[2] >= 0 || a.oo.ringR > 0;
+		                   a.oo.bandK[0] >= 0 || a.oo.bandK[1] >= 0 || a.oo.bandK[2] >= 0 || a.oo.ringR > 0 ||
+		                   !a.oo.useSplit; // +nosplit: oracle arms only (an engine arm would ignore it silently)
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
 		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
 		// ceiling robustness: reference sets / all frames on the intended oracle (ORP_*) only; finer weight cells on the
