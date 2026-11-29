@@ -234,20 +234,25 @@ namespace SkeletonCoreContextTestsNs
 
 		TEST_METHOD(NoMemoInTheOriginalPathway)
 		{
+			auto verifyOriginalHasNoMemo = [](const Vpv::Skeleton::ConfigLoader& loader) {
+				Vpv::Skeleton::SkeletonModule sk(loader);
+				int host = 0;
+				Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
+				Assert::IsTrue(hub.NoteOriginalPathway(&host, true), L"pathway fact recorded");
+				Assert::IsFalse(sk.MemoFor(&host, 1).Valid(), L"Original == Bill: no memo");
+				Assert::IsTrue(sk.MemoOf(&host) == nullptr, L"nothing made");
+				hub.NoteOriginalPathway(&host, false);
+				Assert::IsTrue(sk.MemoFor(&host, 1).Valid(), L"VP-V pathway: the memo");
+				RE::LifecycleFacts rel;
+				rel.host = &host;
+				rel.kind = RE::Lifecycle::Shutdown;
+				hub.OnLifecycle(rel);   // drops the pathway fact (the hub's bookkeeping)
+				sk.OnLifecycle(rel);
+			};
+			// Both explicit analysis_lane=off AND shipping default analysis_lane=on (Slice 1 LOW-1).
 			LaneOffCfg offCfg;
-			Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());
-			int host = 0;
-			Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
-			Assert::IsTrue(hub.NoteOriginalPathway(&host, true), L"pathway fact recorded");
-			Assert::IsFalse(sk.MemoFor(&host, 1).Valid(), L"Original == Bill: no memo");
-			Assert::IsTrue(sk.MemoOf(&host) == nullptr, L"nothing made");
-			hub.NoteOriginalPathway(&host, false);
-			Assert::IsTrue(sk.MemoFor(&host, 1).Valid(), L"VP-V pathway: the memo");
-			RE::LifecycleFacts rel;
-			rel.host = &host;
-			rel.kind = RE::Lifecycle::Shutdown;
-			hub.OnLifecycle(rel);   // drops the pathway fact (the hub's bookkeeping)
-			sk.OnLifecycle(rel);
+			verifyOriginalHasNoMemo(offCfg.Loader());
+			verifyOriginalHasNoMemo([](ConfigFile&) { return false; });
 		}
 
 		TEST_METHOD(LaneBindingIsByTokenAndModuleFillsStay)

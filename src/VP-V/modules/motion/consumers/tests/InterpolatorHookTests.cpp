@@ -1343,7 +1343,7 @@ namespace VideoProcessorTest
 				std::unique_ptr<Interpolator::FrameInterpolator> hostInterp(
 					new Interpolator::FrameInterpolator(fixture.Log(), gpu, true));
 				Dejudder::Planes outFallback{};
-				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(hostInterp, fixture.Log(), gpu, activeSettings,
+				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(&fakeHost, hostInterp, fixture.Log(), gpu, activeSettings,
 					planesA.planes, planesB.planes, InterpolatorMotion(field), 0.5f, outFallback, vectorEngine, extras, 1000u, syncFb),
 					InterpolatorError(*hostInterp, log).c_str());
 				const std::vector<uint16_t> fbLuma = DownloadPlane(gpu, outFallback.luma);
@@ -1356,7 +1356,7 @@ namespace VideoProcessorTest
 				// for seqA & seqB, chroma uses PrepareFallbackLow without clobbering luma status, and product.interpolator releases.
 				demand->serveMemo = true;
 				Dejudder::Planes outMemo{};
-				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(hostInterp, fixture.Log(), gpu, activeSettings,
+				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(&fakeHost, hostInterp, fixture.Log(), gpu, activeSettings,
 					planesA.planes, planesB.planes, InterpolatorMotion(field), 0.5f, outMemo, vectorEngine, extras, 1016u, syncFb),
 					InterpolatorError(*hostInterp, log).c_str());
 				const std::vector<uint16_t> memoLuma = DownloadPlane(gpu, outMemo.luma);
@@ -1373,7 +1373,7 @@ namespace VideoProcessorTest
 				extras.vpPhaseSeqA = seqPartialA;
 				extras.vpPhaseSeqB = seqDeclinedB;
 				Dejudder::Planes outDeclined{};
-				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(hostInterp, fixture.Log(), gpu, activeSettings,
+				Assert::IsTrue(Vpv::MotionHost::RunVpPhaseInterpolationHost(&fakeHost, hostInterp, fixture.Log(), gpu, activeSettings,
 					planesA.planes, planesB.planes, InterpolatorMotion(field), 0.5f, outDeclined, vectorEngine, extras, 1032u, syncFb));
 				Assert::AreEqual(3ull, hostInterp->BandMemoHits(), L"partial-pair decline still hits kBandMemo on seq 302");
 				Assert::AreEqual(3ull, hostInterp->BandMemoFallbacks(), L"partial-pair decline increments BandMemoFallbacks on seq 303");

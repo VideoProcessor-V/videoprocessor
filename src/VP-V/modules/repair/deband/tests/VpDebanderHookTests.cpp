@@ -2838,5 +2838,110 @@ if (p.x < sz.x && p.y < sz.y) {
 
 			pl_dispatch_destroy(&dispatch);
 		}
+
+		// Slice 4 HIGH-01: shipping-default LaneSlot kP10GrainSplit carries a non-null textureSet
+		// (SkeletonAcquireLane Compact layout). VpDebander::Module::Apply must accept it via
+		// GrainSplit::Gpu::FrameOf(slotRes) with zero fallbacks.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LaneSlotP10GrainSplitWithNonNullTextureSetIsAccepted)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LaneSlotP10GrainSplitWithNonNullTextureSetIsAccepted)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+			struct DispatchCleanup { pl_dispatch d; ~DispatchCleanup() { if (d) pl_dispatch_destroy(&d); } } dispCleanup{ dispatch };
+			struct TexGuard {
+				pl_gpu gpu; pl_tex tex;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+			struct MemoGpuGuard {
+				Vpv::Skeleton::OwnerGpuDevice ownerDev;
+				VpSkeleton::SkeletonMemo memo;
+				explicit MemoGpuGuard(pl_gpu g) : ownerDev(g) {}
+				~MemoGpuGuard() { memo.ReleaseGpuSpots(); ownerDev.Release(); }
+			};
+
+			const int W = 64, H = 64;
+			std::vector<uint16_t> srcData(static_cast<size_t>(W) * H);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					srcData[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((400 + (x / 16) * 4) << 6);
+
+			pl_tex_params sp{};
+			sp.w = W; sp.h = H; sp.format = pl_find_named_fmt(gpu, "r16"); sp.sampleable = true; sp.initial_data = srcData.data();
+			TexGuard srcGuard(gpu, pl_tex_create(gpu, &sp));
+			Assert::IsNotNull(srcGuard.tex);
+
+			// Compute real Compact GrainSplit::Gpu::Frame on WARP and expose it through a LaneSlot
+			// (non-null textureSet, exact shipping SkeletonAcquireLane Compact layout).
+			pl_frame f{};
+			f.num_planes = 1;
+			f.planes[0].texture = srcGuard.tex;
+			f.planes[0].components = 1;
+			f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			f.repr.bits.sample_depth = 16;
+			f.repr.bits.color_depth = 10;
+			f.repr.bits.bit_shift = 6;
+			f.color = pl_color_space_bt709;
+
+			GrainSplit::Gpu::Splitter splitter;
+			struct SplitCleanup { pl_gpu g; GrainSplit::Gpu::Splitter& s; ~SplitCleanup() { s.Release(g); } } splitCleanup{ gpu, splitter };
+			GrainSplit::Gpu::Options sopt;
+			sopt.seq = 201u;
+			sopt.storage = GrainSplit::Storage::Compact;
+			const double cu = VpvGpu::CodeUnit(srcGuard.tex, f.repr.bits, 10);
+			Assert::IsTrue(splitter.Compute(gpu, dispatch, srcGuard.tex, 0, cu, 1.0, GrainSplit::Gpu::BlockFor(1.0),
+				GrainSplit::Params{}, sopt), L"real Compact GrainSplit::Gpu::Splitter::Compute must succeed");
+			auto p10Frame = std::make_shared<GrainSplit::Gpu::Frame>(splitter.Out());
+			int fakeTextureSetTag = 0x5107;
+
+			MemoGpuGuard gpuMemo(gpu);
+			int hostTag = 0;
+			gpuMemo.memo.SetHost(&hostTag);
+			gpuMemo.memo.SetRenderThread(std::this_thread::get_id());
+			gpuMemo.memo.SetGpuDispatcherPresent(true);
+			gpuMemo.memo.SetGpuBudget(true, uint64_t(1) << 28);
+			gpuMemo.memo.SetGpuDevice(&gpuMemo.ownerDev);
+
+			VpSkeleton::OwnerFill p10Fill;
+			p10Fill.view = true;
+			p10Fill.frameScoped = true;
+			p10Fill.fill = [p10Frame, &fakeTextureSetTag, W, H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				out.gpu.resource = static_cast<void*>(p10Frame.get());
+				out.gpu.textureSet = &fakeTextureSetTag;   // non-null LaneSlot Compact textureSet!
+				out.gpu.keepAlive = p10Frame;
+				out.gpu.width = static_cast<uint32_t>(W);
+				out.gpu.height = static_cast<uint32_t>(H);
+				return true;
+			};
+			using Reg = VpSkeleton::SkeletonMemo::Registration;
+			Assert::IsTrue(gpuMemo.memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(p10Fill)) == Reg::Registered);
+
+			VpDebander::Params params;
+			params.thresholdCodes = 6.0;
+			params.colorDepth = 10;
+			params.radiusScale = 1.0;
+			params.grainGuard = true;
+			params.grainSplit = true;
+			params.sequence = 201u;
+			params.memo = &gpuMemo.memo;
+
+			VpDebander::Module mod;
+			struct ModCleanup { pl_gpu g; VpDebander::Module& m; ~ModCleanup() { m.Release(g); } } modCleanup{ gpu, mod };
+			pl_frame out{};
+			Assert::IsTrue(mod.Apply(gpu, dispatch, f, params, out),
+				ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
+			Assert::AreEqual(1ull, mod.GrainGuardHits(),
+				L"HIGH-01: VpDebander must accept LaneSlot kP10GrainSplit with non-null textureSet");
+			Assert::AreEqual(0ull, mod.GrainGuardFallbacks(),
+				L"HIGH-01: LaneSlot kP10GrainSplit must incur zero fallbacks");
+		}
 	};
 }

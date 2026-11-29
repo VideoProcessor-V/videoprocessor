@@ -9,6 +9,8 @@
 #include "CppUnitTest.h"
 
 // RenderAheadPolicy.h before PresenterAfterPresent.h (windows.h min/max macros), as in PresenterExtensionTests.cpp.
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/renderer/VpvHostAccess.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/modules/output/presentation/PresentVsyncHistogram.h>
 #include <VP-V/modules/output/presentation/PresenterAfterPresent.h>
@@ -503,6 +505,55 @@ namespace VpvTests
 			Assert::AreEqual(3u, raises, L"the raise branch was reached");
 			Assert::AreEqual(1u, estimates, L"the open-loop estimate branch was reached");
 			Assert::IsTrue(chain.reads > 0, L"side B really read statistics");
+		}
+
+		// Slice 5 HIGH-03: Vpv::HostAccess::DispatchAfterPresent forwards native IDXGISwapChain*
+		// through ExtensionHub -> PresenterExtension::OnAfterPresent so swapchain statistics &
+		// PresentVsyncHistogram actually populate (and nullptr negative control reports "no stats").
+		TEST_METHOD(DispatchAfterPresentForwardsNativeSwapchainToPresenterHistogram)
+		{
+			struct HubForwarder final : public RE::IRendererExtension
+			{
+				bool OnFrame(RE::FrameContext& c) override { return Vpv::Hub::ExtensionHub::Instance().OnFrame(c); }
+				void OnLifecycle(RE::LifecycleFacts& f) override { Vpv::Hub::ExtensionHub::Instance().OnLifecycle(f); }
+			};
+			RendererExtension::ResetForTesting();
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			RendererExtension::Register(std::unique_ptr<RE::IRendererExtension>(new HubForwarder()));
+			auto* extPtr = new PresenterExtension();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(extPtr));
+			struct HubResetGuard { ~HubResetGuard() { RendererExtension::ResetForTesting(); Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+			RenderAhead::Presenter p;
+			FakeChain chain;
+			int host = 0;
+			LARGE_INTEGER hz{};
+			QueryPerformanceFrequency(&hz);
+			const int64_t period = static_cast<int64_t>(static_cast<double>(hz.QuadPart) / 60.0);
+			for (uint32_t i = 1; i <= 25; ++i)
+			{
+				chain.presentCount = i;
+				chain.presentRefreshCount = 100 + i;
+				chain.syncRefreshCount = 101 + i;
+				chain.syncQpc = 1000000 + static_cast<LONGLONG>(101 + i) * period;
+				const int64_t swapEndQpc = 1000000 + static_cast<LONGLONG>(100 + i) * period - period;
+				(void)Vpv::HostAccess::DispatchAfterPresent(&host, false, i, 1, RE::AfterPresentKind::NoExtras, p,
+					true, true, false, false, swapEndQpc, false, 0.0, false, 1.0 + 0.0167 * i, 2.0, 60.0,
+					nullptr, &chain);
+			}
+			Assert::IsTrue(chain.reads >= 25, L"HIGH-03: DispatchAfterPresent must forward pc.native to ReadPresentStatistics");
+			const std::shared_ptr<PresenterExtension::PresentEnd> end = extPtr->PresentEndOf(&host);
+			Assert::IsTrue(end != nullptr && end->vsync.Displayed() > 0u,
+				L"HIGH-03: forwarded swapchain must populate PresentVsyncHistogram::Displayed()");
+
+			// Negative control: nullptr swapchain reports "no stats" and never fakes displayed frames.
+			int nullHost = 0;
+			RenderAhead::Presenter pNull;
+			(void)Vpv::HostAccess::DispatchAfterPresent(&nullHost, false, 1, 1, RE::AfterPresentKind::NoExtras, pNull,
+				true, true, false, false, 1000000, false, 0.0, false, 1.0, 2.0, 60.0, nullptr, nullptr);
+			const std::shared_ptr<PresenterExtension::PresentEnd> nullEnd = extPtr->PresentEndOf(&nullHost);
+			Assert::IsTrue(nullEnd != nullptr && nullEnd->vsync.Displayed() == 0u);
+			Assert::IsTrue(nullEnd->vsync.Line(hz.QuadPart).find("no stats") != std::string::npos);
 		}
 	};
 }

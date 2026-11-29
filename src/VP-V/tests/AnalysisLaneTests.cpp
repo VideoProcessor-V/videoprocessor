@@ -3487,21 +3487,110 @@ namespace AnalysisLaneTestsNs
 			Assert::AreEqual(p4Before, p4LiveCalls.load(),
 				L"unsealed Published P4(1) must not be recomputed by ComputeCpuOwnerForm (duplicate U6/lane:5)");
 
-			// Negative control on an unsealed Published slot: advance kFull at seq=3 (> LastSealed=2) so
-			// Published P4(3)'s honoured stamp is stale. ComputeCpuOwnerForm must NOT reuse the stale
-			// Published slot and must recompute via RunCpuLive.
+			// Negative control on an unsealed Published slot (Slice 1 HIGH-2): advance kFull at seq=3 (> LastSealed=2)
+			// and deliver DISTINCT pixels for frame 3. Acquire(kP4SourceStats, 3, Cpu) through the REAL SkeletonMemo
+			// seam must NOT reuse the stale Published P4(3) bytes and must reflect the new post-kFull pixels!
+			std::vector<uint8_t> oldP4At3;
+			{
+				const LaneLease lease = r.lane.Lease(kP4SourceStats);
+				Assert::IsTrue(lease.Valid() && lease.bytes != nullptr);
+				Assert::IsTrue(ReadPublishedBytes(lease, kP4SourceStats, 3, lease.bytes->Bytes(),
+					[&oldP4At3](const uint8_t* p, size_t n) { oldP4At3.assign(p, p + n); }) == PublishedRead::Copied);
+			}
 			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 3);
-			std::vector<uint8_t> recomputed(truthP4At1.size(), 0);
-			std::vector<uint8_t> scratchP1(r.lane.CpuBytesOf(kP1HalfLuma), 0);
-			const bool ok = r.lane.ComputeCpuOwnerForm(kP4SourceStats, 3, recomputed.data(), recomputed.size(),
-				[&](ProductId id, uint64_t seq, size_t n) -> const uint8_t* {
-					return (id == kP1HalfLuma && n == scratchP1.size()
-						&& r.lane.ComputeCpuOwnerForm(id, seq, scratchP1.data(), scratchP1.size()))
-						? scratchP1.data() : nullptr;
-				});
-			Assert::IsTrue(ok, L"negative control: stale Published slot falls back to RunCpuLive");
-			Assert::IsTrue(p4LiveCalls.load() > p4Before,
+			std::vector<uint16_t> brightLuma(size_t(kW) * size_t(kH), uint16_t(900u << 6));
+			SourceFrameView brightView;
+			brightView.seq = 3;
+			brightView.luma = brightLuma.data();
+			brightView.width = kW;
+			brightView.height = kH;
+			brightView.strideSamples = kW;
+			brightView.msbShift = 6;
+			r.lane.OnSourceFrame(brightView);
+
+			const uint64_t p4BeforeStale = p4LiveCalls.load();
+			const AcquireResult freshP4At3 = memo.Acquire(kP4SourceStats, 3, AcquireForm::Cpu);
+			Assert::IsTrue(freshP4At3.Ok() && freshP4At3.cpu != nullptr && freshP4At3.cpuBytes == oldP4At3.size(),
+				L"negative control: stale Published P4(3) after kFull must fall back to live compute through SkeletonMemo");
+			Assert::IsTrue(p4LiveCalls.load() > p4BeforeStale,
 				L"negative control: stale Published P4(3) after kFull must recompute, never reuse stale bytes");
+			Assert::IsTrue(std::memcmp(freshP4At3.cpu, oldP4At3.data(), oldP4At3.size()) != 0,
+				L"negative control: recomputed P4(3) must reflect the new post-kFull pixels, not stale Published bytes");
+		}
+
+		// 36. Slice 1 HIGH-1 + HIGH-3: ComputeCpuOwnerForm pins SourceFrameView::keepAlive across off-render-seq
+		//     compute (surviving concurrent LaneSourceRing eviction), and SetOptionalFillsAllowed(false) suppresses
+		//     optional Fill-class lane/memo work while preserving core products.
+		TEST_METHOD(ComputeCpuOwnerFormPinsSourceKeepAliveAndOptionalFillGateSuppressesAheadFill)
+		{
+			Rig r;
+			r.consumers.clear();
+			r.consumers.push_back(Consumer(1, { kP1HalfLuma, kP4SourceStats }));
+			r.Register();
+			std::atomic<bool> sawPinnedKeepAlive{ false };
+			std::atomic<bool> evictedDuringCompute{ false };
+			r.lane.RegisterCpuLiveCompute(kP1HalfLuma,
+				[&](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+					if (v == nullptr || v->luma == nullptr)
+						return false;
+					if (v->seq == 3)
+					{
+						sawPinnedKeepAlive.store(v->keepAlive != nullptr, std::memory_order_release);
+						// Evict seq 3 from LaneSourceRing mid-compute: keepAlive must keep backing memory valid.
+						for (uint64_t evict = 40; evict < 80; ++evict)
+							r.lane.OnSourceFrame(r.View(evict));
+						evictedDuringCompute.store(true, std::memory_order_release);
+					}
+					return VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+				});
+			r.lane.RegisterCpuLiveCompute(kP4SourceStats,
+				[](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
+					return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], Dims{ kW, kH }, dst, n);
+				});
+			r.lane.SetOptionalFillProducts({ kP4SourceStats });
+			r.lane.SetOptionalFillsAllowed(false);
+
+			Assert::AreEqual(uint32_t(kRebuildFirst), r.Configure(LaneSettings::Mode::On, false, 1));
+			auto backing = std::make_shared<std::vector<uint16_t>>(size_t(kW) * size_t(kH), uint16_t(600u << 6));
+			SourceFrameView pinned;
+			pinned.seq = 3;
+			pinned.luma = backing->data();
+			pinned.width = kW;
+			pinned.height = kH;
+			pinned.strideSamples = kW;
+			pinned.msbShift = 6;
+			pinned.keepAlive = backing;
+			r.lane.OnSourceFrame(r.View(1));
+			r.lane.OnSourceFrame(r.View(2));
+			r.lane.OnSourceFrame(pinned);
+			backing.reset();   // only LaneSourceRing / keepAlive pin owns the buffer now
+
+			// Optional Fill gate OFF: ahead pump computes core P1 but skips optional Fill-class P4.
+			r.Pump();
+			const std::shared_ptr<LaneState> st = r.lane.State();
+			const SlotSet& p1Set = st->table->At(size_t(st->IndexOf(kP1HalfLuma)));
+			const SlotSet& p4Set = st->table->At(size_t(st->IndexOf(kP4SourceStats)));
+			Assert::IsTrue(p1Set.StateOf(2) == SlotState::Published, L"core P1 still publishes when optional fills are shed");
+			Assert::IsFalse(p4Set.StateOf(2) == SlotState::Published, L"optional Fill-class P4 must be suppressed when FillAllowed == false");
+			const AnalysisLane::AheadRunResult shedRes = r.lane.RunAheadNow(kP4SourceStats, 2);
+			Assert::IsTrue(shedRes.kind == AnalysisLane::AheadRun::Declined, L"RunAheadNow must decline optional Fill when FillAllowed == false");
+			Assert::IsFalse(shedRes.ownerMayFill, L"optional Fill gate must block owner fallback fill when shed");
+
+			// Positive control: re-enabling optional fills restores P4 ahead publication on seq 4.
+			r.lane.SetOptionalFillsAllowed(true);
+			r.lane.OnSourceFrame(r.View(4));
+			r.Pump();
+			Assert::IsTrue(p4Set.StateOf(4) == SlotState::Published, L"positive control: restoring FillAllowed re-enables optional P4 fill");
+
+			// HIGH-1 keepAlive pin check: renderSeq_ = 1, ComputeCpuOwnerForm on off-render seq 3 with kFull forcing live compute.
+			(void)r.Begin(1);
+			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 3);
+			std::vector<uint8_t> dst(r.lane.CpuBytesOf(kP1HalfLuma), 0);
+			Assert::IsTrue(r.lane.ComputeCpuOwnerForm(kP1HalfLuma, 3, dst.data(), dst.size()),
+				L"ComputeCpuOwnerForm must succeed while pinning keepAlive across concurrent ring eviction");
+			Assert::IsTrue(sawPinnedKeepAlive.load(std::memory_order_acquire),
+				L"HIGH-1: ComputeCpuOwnerForm must pin SourceFrameView::keepAlive for seq != renderSeq_");
+			Assert::IsTrue(evictedDuringCompute.load(std::memory_order_acquire));
 		}
 	};
 }

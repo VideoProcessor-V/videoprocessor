@@ -414,5 +414,97 @@ namespace VideoProcessorTest
 					L"VpvDumpRendererSettings must emit exact edited vpvSkeletonSnapshot");
 			}
 		}
+
+		// Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02: CopyLive must copy EVERY non-restart
+		// field hashed by Fingerprint(..., false) so LiveProfileSettingsCompatible agrees 100% with
+		// Vpv::ApplyPolicy::IsVpvRestartKey (and every one of the 7 restart keys must remain incompatible).
+		TEST_METHOD(CopyLiveMatchesFingerprintForAllLiveSafeFieldsAndRejectsSevenRestartKeys)
+		{
+			VpvRenderer::Fields base;
+			(void)VpvRendererSettings::PostLoad(base, false);
+
+			VpvRenderer::Fields liveEdited = base;
+			liveEdited.dejudderLandingCheck = !base.dejudderLandingCheck;
+			liveEdited.dejudderPulldown = !base.dejudderPulldown;
+			liveEdited.nativeRgbIngest = !base.nativeRgbIngest;
+			liveEdited.dvTunnelGpuUnpack = !base.dvTunnelGpuUnpack;
+			liveEdited.dvTrims = !base.dvTrims;
+			liveEdited.dvTunnelFixes = !base.dvTunnelFixes;
+			liveEdited.sourceRange = "full";
+			liveEdited.sourceResolution = "auto";
+			liveEdited.dvToneMapping = "vp";
+			liveEdited.dvDisplayMapping = "on";
+			liveEdited.dvPostDecodeDeband = "on";
+			liveEdited.dvCompareCaptureFolder = "C:\\temp\\dv";
+			liveEdited.sourceResolutionAutoMinConfidence = 0.88;
+			liveEdited.sourceResolutionEvidenceShots = 5;
+			liveEdited.sourceResolutionEvidenceSeconds = 4.5;
+			liveEdited.debandVp = "medium";
+			liveEdited.lowBitrateHandling = "on";
+			liveEdited.pipelineSlotsOff = "repair.deband";
+			liveEdited.calibrationLutStage = "vp";
+			liveEdited.calibrationLutStageConfigured = "vp";
+			liveEdited.ditherNeed = "on";
+			liveEdited.hdrInference = "on";
+			liveEdited.ssimBitrateAware = !base.ssimBitrateAware;
+			liveEdited.ssimBitrateFloor = 0.42f;
+			liveEdited.motionAheadFrames = 3;
+			liveEdited.opticalFlow = !base.opticalFlow;
+			liveEdited.opticalFlowGlobal = !base.opticalFlowGlobal;
+			liveEdited.opticalFlowGlobalFallback = !base.opticalFlowGlobalFallback;
+			liveEdited.opticalFlowCostTrust = !base.opticalFlowCostTrust;
+			liveEdited.opticalFlowFbCheck = !base.opticalFlowFbCheck;
+			liveEdited.opticalFlowOnDemand = "on";
+			liveEdited.debandVpGrainGuard = !base.debandVpGrainGuard;
+			liveEdited.debandVpGrainSplit = !base.debandVpGrainSplit;
+			liveEdited.detailPulseStabilise = !base.detailPulseStabilise;
+			liveEdited.detailPulseCap = 1.75;
+			liveEdited.detailPulseFast = !base.detailPulseFast;
+			liveEdited.textureRestore = !base.textureRestore;
+			liveEdited.textureRestoreCap = 2.25;
+			liveEdited.cutSoftReset = !base.cutSoftReset;
+			liveEdited.interpolation = InterpolationPolicy::Mode::Always;
+			liveEdited.intentContent = !base.intentContent;
+			liveEdited.ambientAdapt = !base.ambientAdapt;
+			liveEdited.appearance = !base.appearance;
+			liveEdited.temporalDither = "auto";
+			liveEdited.rebaseKernelMatch = !base.rebaseKernelMatch;
+			liveEdited.pulldownFixes = !base.pulldownFixes;
+			liveEdited.timingContinuityFixes = !base.timingContinuityFixes;
+			liveEdited.cadenceClassFixes = !base.cadenceClassFixes;
+			liveEdited.motionHistoryFixes = !base.motionHistoryFixes;
+			liveEdited.vectorDemand = !base.vectorDemand;
+			liveEdited.queueTimingFixes = !base.queueTimingFixes;
+			liveEdited.generalRateFixes = !base.generalRateFixes;
+			liveEdited.efficiencyFixes = !base.efficiencyFixes;
+			liveEdited.renderAhead = !base.renderAhead;
+			liveEdited.dejudderGate = "strict";
+			liveEdited.renderAheadUtilisation = 0.72;
+			liveEdited.renderAheadQueueCredit = !base.renderAheadQueueCredit;
+
+			VpvRenderer::Fields copied = base;
+			VpvRendererSettings::CopyLive(copied, liveEdited);
+			Assert::AreEqual(VpvRendererSettings::Fingerprint(liveEdited, false),
+				VpvRendererSettings::Fingerprint(copied, false),
+				L"Every live-safe field hashed in Fingerprint(..., false) must be copied by CopyLive");
+
+			// Negative control: each of the 7 IsVpvRestartKey fields MUST NOT be copied by CopyLive.
+			auto checkRestartKeyNotCopied = [&](const char* name, std::function<void(VpvRenderer::Fields&)> mutate) {
+				VpvRenderer::Fields rNext = base;
+				mutate(rNext);
+				VpvRenderer::Fields rCopy = base;
+				VpvRendererSettings::CopyLive(rCopy, rNext);
+				Assert::AreNotEqual(VpvRendererSettings::Fingerprint(rNext, false),
+					VpvRendererSettings::Fingerprint(rCopy, false),
+					(std::wstring(L"Restart key must remain outside CopyLive: ") + std::wstring(name, name + std::strlen(name))).c_str());
+			};
+			checkRestartKeyNotCopied("pipeline_original_pathway", [](VpvRenderer::Fields& f) { f.pipelineOriginalPathway = !f.pipelineOriginalPathway; });
+			checkRestartKeyNotCopied("pipeline_order", [](VpvRenderer::Fields& f) { f.pipelineOrder = "scaling.rebase"; });
+			checkRestartKeyNotCopied("pipeline_entrance_once", [](VpvRenderer::Fields& f) { f.pipelineEntranceOnce = !f.pipelineEntranceOnce; });
+			checkRestartKeyNotCopied("output_segments_merged", [](VpvRenderer::Fields& f) { f.outputSegmentsMerged = !f.outputSegmentsMerged; });
+			checkRestartKeyNotCopied("frame_analysis_store", [](VpvRenderer::Fields& f) { f.frameAnalysisStore = !f.frameAnalysisStore; });
+			checkRestartKeyNotCopied("resync_event", [](VpvRenderer::Fields& f) { f.resyncEvent = "on"; });
+			checkRestartKeyNotCopied("entrance_gpu_drain", [](VpvRenderer::Fields& f) { f.entranceGpuDrain = "finish"; });
+		}
 	};
 }

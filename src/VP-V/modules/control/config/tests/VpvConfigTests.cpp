@@ -511,12 +511,22 @@ namespace
 			require(!overlay->isEnabled(), "the overlay is greyed while the camera model is off");
 			model->setChecked(true);
 			QCoreApplication::processEvents();
+			auto isUnwiredCameraUse = [](const char* key) {
+				const std::string k(key);
+				return k == "camera_use_grain" || k == "camera_use_detail" || k == "camera_use_dither" ||
+					k == "camera_use_deband" || k == "camera_use_filler";
+			};
 			for (const char* key : kBoolKeys)
-				require(control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->isEnabled(),
-					(std::string("usable once the camera model is on: ") + key).c_str());
+			{
+				auto* box = control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)));
+				if (isUnwiredCameraUse(key))
+					require(!box->isEnabled(), (std::string("SLICE7-H-01: unwired camera consumer stays disabled: ") + key).c_str());
+				else
+					require(box->isEnabled(), (std::string("usable once the camera model is on: ") + key).c_str());
+			}
 			require(overlay->isEnabled() && overlay->count() == 4 && overlay->itemData(3).toString() == QStringLiteral("vectors"),
 				"the overlay offers off, labels, residual and vectors");
-			for (const char* key : { "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate", "camera_use_dejudder", "camera_use_grain" })
+			for (const char* key : { "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate", "camera_use_dejudder" })
 				control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->setChecked(true);
 			overlay->setCurrentIndex(2);
 			save(window);
@@ -525,7 +535,7 @@ namespace
 		std::string v;
 		require(config.Load(path.toStdString()), "reload");
 		const char* const kSet[] = { "camera_model", "camera_labels_gpu", "camera_meas_guided_candidate", "camera_meas_static_gate",
-			"camera_use_dejudder", "camera_use_grain" };
+			"camera_use_dejudder" };
 		for (const char* key : kSet)
 			require(config.TryGetString("vpv.camera", key, v) && v == "on", (std::string("stored in [vpv.camera]: ") + key).c_str());
 		require(config.TryGetString("vpv.camera", "camera_model_overlay", v) && v == "residual", "the overlay is stored as residual");
@@ -544,8 +554,8 @@ namespace
 			require(read.meas.guidedCandidate && read.meas.staticGate && !read.meas.modelGlobal && !read.meas.narrowWindow &&
 				!read.meas.e1Skip && !read.meas.cutSkip && !read.meas.fadeNormalised && !read.meas.flashBridge &&
 				!read.meas.temporalSeed && !read.meas.tinyMoverRoi, "the parser reads exactly the two measurement switches the page set");
-			require(read.use.dejudder && read.use.grain && !read.use.detail && !read.use.dither && !read.use.deband && !read.use.filler,
-				"the parser reads exactly the two consumers the page set");
+			require(read.use.dejudder && !read.use.grain && !read.use.detail && !read.use.dither && !read.use.deband && !read.use.filler,
+				"the parser reads exactly the wired consumer the page set (unwired consumers stay off)");
 			require(read.problems.empty() && read.unknownKeys.empty(), "the parser finds nothing invalid or unknown in the saved section");
 			std::set<std::string> cardKeys = { "camera_model", "camera_model_overlay" };
 			for (const char* key : kBoolKeys) cardKeys.insert(key);
@@ -2362,11 +2372,10 @@ namespace
 		auto* allRawGroup = window.findChild<QWidget*>(QStringLiteral("rendererSection.allRawGroup"));
 		require(allRawGroup && allRawGroup->isHidden(),
 			"allRawGroup auto-hides once repeat_render_reuse is placed");
-		auto* draftBody = control<QWidget>(window, Vpv::ObjectName("developer.card.output_draft.body"));
+		auto* reuseBody = control<QWidget>(window, Vpv::ObjectName("developer.card.output_reuse.body"));
 		auto* reuse = control<QComboBox>(window, QStringLiteral("config.vprenderer.repeat_render_reuse"));
-		require(draftBody->isAncestorOf(reuse) && !draftBody->isEnabled() &&
-			draftBody->toolTip().contains(QStringLiteral("Draft, no effect yet")),
-			"repeat_render_reuse is placed under Developer > Draft (disabled, not a live control)");
+		require(reuseBody->isAncestorOf(reuse) && reuseBody->isEnabled() && reuse->isEnabled(),
+			"SLICE7-M-01: repeat_render_reuse is wired and enabled under Developer > Output reuse");
 
 		// GEM-048 + 223: click every <a href> link in vpv.<unit>.more and verify target page/tab.
 		const QRegularExpression hrefRe(QStringLiteral("href=\"([^\"]+)\""));
@@ -5570,8 +5579,8 @@ namespace
 		auto* motionInternalsCard = control<QWidget>(window, Vpv::ObjectName("developer.card.motion_internals"));
 		auto* scalingInternalsCard = control<QWidget>(window, Vpv::ObjectName("developer.card.scaling_internals"));
 		auto* inputDiagCard = control<QWidget>(window, Vpv::ObjectName("developer.card.input_diagnostics"));
-		auto* outputDraftCard = control<QWidget>(window, Vpv::ObjectName("developer.card.output_draft"));
-		auto* outputDraftBody = control<QWidget>(window, Vpv::ObjectName("developer.card.output_draft.body"));
+		auto* outputReuseCard = control<QWidget>(window, Vpv::ObjectName("developer.card.output_reuse"));
+		auto* outputReuseBody = control<QWidget>(window, Vpv::ObjectName("developer.card.output_reuse.body"));
 		auto* captureFixesCard = control<QWidget>(window, Vpv::ObjectName("input.card.capture_fixes"));
 		auto* repairPlannedCard = control<QWidget>(window, Vpv::ObjectName("repair.card.planned"));
 		auto* repairStagesCard = control<QWidget>(window, Vpv::ObjectName("repair.card.stages"));
@@ -5591,10 +5600,9 @@ namespace
 			inputDiagCard->isAncestorOf(control<QWidget>(window, QStringLiteral("config.vprenderer.intent_display"))),
 			"Unit 3: vpv.developer.card.input_diagnostics must hold config.vprenderer.intent_display");
 		auto* repeatReuse = control<QComboBox>(window, QStringLiteral("config.vprenderer.repeat_render_reuse"));
-		require(devTab->isAncestorOf(outputDraftCard) && outputDraftBody->isAncestorOf(repeatReuse) &&
-			!outputDraftBody->isEnabled() && !repeatReuse->isEnabled() &&
-			outputDraftBody->toolTip().contains(QStringLiteral("Draft, no effect yet")),
-			"Unit 3: vpv.developer.card.output_draft must hold repeat_render_reuse disabled with 'Draft, no effect yet'");
+		require(devTab->isAncestorOf(outputReuseCard) && outputReuseBody->isAncestorOf(repeatReuse) &&
+			outputReuseBody->isEnabled() && repeatReuse->isEnabled(),
+			"SLICE7-M-01: vpv.developer.card.output_reuse must hold live-wired repeat_render_reuse enabled");
 		require(devTab->isAncestorOf(captureFixesCard) &&
 			captureFixesCard->isAncestorOf(control<QWidget>(window, QStringLiteral("config.general.capture_display_fixes"))),
 			"Unit 3: vpv.input.card.capture_fixes (capture_display_fixes) must live inside vpv.developer");
@@ -7003,6 +7011,23 @@ namespace
 				if (name.isEmpty()) continue;
 				require(!hasUnmergedTdOrSidSegment(name),
 					("W6-4a Q-1: dead TD/SID widget exposed in VP-V UI: " + S(name)).c_str());
+			}
+			// SLICE7-H-01: generalize Rule Q-1 check to unwired camera_use_* checkboxes (must stay disabled
+			// even when camera_model is turned on, while wired camera_use_dejudder enables cleanly).
+			{
+				auto* camModel = control<QCheckBox>(window, Vpv::ObjectName("camera.camera_model"));
+				camModel->setChecked(true);
+				QCoreApplication::processEvents();
+				for (const char* unwiredKey : { "camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler" })
+				{
+					auto* cb = control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(unwiredKey)));
+					require(!cb->isEnabled() && cb->toolTip().contains(QStringLiteral("not yet wired"), Qt::CaseInsensitive),
+						(std::string("SLICE7-H-01: unwired camera consumer must remain disabled with honest tooltip: ") + unwiredKey).c_str());
+				}
+				require(control<QCheckBox>(window, Vpv::ObjectName("camera.camera_use_dejudder"))->isEnabled(),
+					"SLICE7-H-01 positive control: wired camera_use_dejudder must be enabled when camera_model is on");
+				camModel->setChecked(false);
+				QCoreApplication::processEvents();
 			}
 
 			// 3. analysis_lane default ON + unified OverloadArbiter + explicit 'off' override round-trip.

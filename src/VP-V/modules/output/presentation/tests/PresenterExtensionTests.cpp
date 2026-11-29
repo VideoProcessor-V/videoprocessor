@@ -10,6 +10,8 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/FallbackStatus.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/renderer/VpvHostAccess.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/modules/output/presentation/PresenterExtension.h>
 #include <VP-V/modules/output/presentation/PresenterAfterPresent.h>
@@ -1095,6 +1097,88 @@ namespace VpvTests
 				Assert::AreEqual<size_t>(7, d.raisedQueueFrames, L"RaiseQueue must cap raisedQueueFrames at queueCapacity=7");
 				const std::string floorWhy = Presenter::FloorReport(d, p.floorPolicy);
 				Assert::IsTrue(floorWhy.find("raises the queue above the desired 6 frames") != std::string::npos);
+			}
+		}
+
+		// Slice 5 HIGH-02 & Slice 6 HIGH-01: real PresenterExtension::OnPlanPresent / OnAfterPresent
+		// (NOT hand-setting AfterPresentFacts::matchedRatePlan) keeps matched-rate Schedule alive,
+		// computes non-zero B3-Z postPresentSlotSeconds, raises targetLeadMs / open-loop estimatedLeadMs,
+		// and breaks cleanly on non-matched cadence, render_ahead off, or Original pathway.
+		TEST_METHOD(PresenterExtensionMaintainsMatchedRateChainEndToEndThroughOnAfterPresent)
+		{
+			PresenterExtension ext;
+			Presenter p;
+			int host = 0;
+			const double pd = 1.0 / 24.0;
+			p.matchedRate.enabled = true;
+			p.matchedRate.sourceHz = 24.0;
+			p.matchedRate.displayHz = 24.0;
+
+			double t = 100.0;
+			for (int frame = 1; frame <= 5; ++frame)
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, frame);
+				RE::PresentPlan plan;
+				plan.presenter = &p;
+				Assert::IsTrue(ext.OnPlanPresent(cPlan, plan));
+				Assert::AreEqual<uint32_t>(1u, plan.interval);
+				Assert::IsFalse(p.committed, L"BeginFrame clears committed before OnAfterPresent");
+
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, frame);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.kind = RE::AfterPresentKind::NoExtras;   // matches LvrHostAccess::AfterPresentFor at matched rate
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.targetTimingKnown = true;
+				pc.hostTargetLeadMs = 0.0;
+				pc.openLoop = false;
+				pc.now = t + 0.1 * pd;
+				ext.OnAfterPresent(cAfter, pc);
+
+				Assert::IsTrue(pc.outcome.committed, L"OnAfterPresent must commit matched-rate plan");
+				Assert::IsTrue(p.schedule.Active(), L"Schedule must stay active across matched-rate frames (no Break)");
+				Assert::IsTrue(p.matchedRate.active, L"matchedRate.active reflects live matched-rate chain");
+				Assert::IsTrue(p.matchedRate.postPresentSlotSeconds > 0.0, L"B3-Z postPresentSlotSeconds must be > 0");
+				t += pd;
+			}
+			Assert::AreEqual(5ull, p.frames);
+			Assert::AreEqual(1ull, p.restarts, L"only cold-start anchors once; frames 2..5 stay chained");
+
+			// Negative control 1: non-matched cadence (24@60, maxExtras > 0) on Plain path breaks the chain.
+			p.matchedRate.sourceHz = 24.0;
+			p.matchedRate.displayHz = 60.0;
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, 6);
+				RE::PresentPlan plan; plan.presenter = &p;
+				ext.OnPlanPresent(cPlan, plan);
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, 6);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true; pc.submitted = true; pc.now = t;
+				ext.OnAfterPresent(cAfter, pc);
+				Assert::IsFalse(pc.outcome.committed);
+				Assert::IsFalse(p.schedule.Active(), L"negative control: non-matched cadence must break Plain chain");
+				Assert::IsFalse(p.matchedRate.active);
+			}
+
+			// Negative control 2: render_ahead off breaks / does not commit matched-rate chain.
+			p.matchedRate.enabled = false;
+			p.matchedRate.sourceHz = 24.0;
+			p.matchedRate.displayHz = 24.0;
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, 7);
+				RE::PresentPlan plan; plan.presenter = &p;
+				ext.OnPlanPresent(cPlan, plan);
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, 7);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true; pc.submitted = true; pc.now = t + pd;
+				ext.OnAfterPresent(cAfter, pc);
+				Assert::IsFalse(pc.outcome.committed);
+				Assert::IsFalse(p.schedule.Active(), L"negative control: render_ahead off must not activate schedule");
 			}
 		}
 	};

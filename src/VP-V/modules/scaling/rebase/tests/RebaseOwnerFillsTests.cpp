@@ -855,6 +855,23 @@ namespace VideoProcessorTest
 					sawP6Fallback = true;
 			Assert::IsTrue(sawP6Fallback, L"PROD-M-02: ProcessedB must engage visible OnceFallback on P6 OwnerDeclined");
 
+			// 4. Slice 3 HIGH-01 (post-OnSeal ProcessedB with P0 decision + kernel override):
+			//    After OnSeal(55), seq 56 P0 decision carries factor 0.75 & kernel=1 while Frame A's live
+			//    factors remain 0.5. ProcessedB must acquire P0 BEFORE RingKeyFor and produce 96x96 output!
+			EntranceSegment::OfferBPlanes(&hostTag, 56, 1, rawB);
+			EntranceSegment::PublishSteadyP0Decision(&hostTag, 55, 0.75, 0.75, 1);
+			fc.seq = 55;
+			fc.nextSeq = 56;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			memo->SetWindow(DeriveWindow(steady, 55, memo->Epoch()));
+			memo->OnSeal(55);
+			const EntranceSegment::OwnedEntrance* pbPostSeal = seg.ProcessedB(rawB, 56, 55);
+			Assert::IsNotNull(pbPostSeal, L"Slice 3 HIGH-01: post-OnSeal ProcessedB must succeed with P0 decision");
+			Assert::IsNotNull(pbPostSeal->tex[0]);
+			Assert::AreEqual(96, pbPostSeal->tex[0]->params.w, L"Slice 3 HIGH-01: ProcessedB must use P0 factorX (0.75 -> 96)");
+			Assert::AreEqual(96, pbPostSeal->tex[0]->params.h, L"Slice 3 HIGH-01: ProcessedB must use P0 factorY (0.75 -> 96)");
+			Assert::AreEqual(sourceRebase.Kernel(), -1, L"SourceRebase::ApplyWithKernel must restore caller kernel after per-call override");
+
 			seg.ReleaseDevice(gpu);
 			sourceRebase.Release(gpu);
 			pl_tex_destroy(gpu, &rawLuma);

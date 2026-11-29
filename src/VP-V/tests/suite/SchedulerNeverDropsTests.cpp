@@ -506,7 +506,8 @@ namespace SchedulerNeverDropsTestsNs
 				Assert::IsTrue(sk.Active(host), L"switching to VP-V activates default-ON lane");
 				Assert::IsTrue(Tap::StoreDemanded(host), L"VP-V raises store demand");
 				Assert::IsTrue(ResyncExtension::SealDemanded(host), L"VP-V raises seal demand");
-				Assert::IsTrue(rend.resync.Driving(), L"VP-V drives FrameSeal");
+				Assert::IsTrue(ResyncExtension::LookupFor(host) && ResyncExtension::LookupFor(host)->Sealing(), L"VP-V seals FrameSeal for analysis_lane");
+				Assert::IsFalse(rend.resync.Driving(), L"BLK-01: resync_event=off must NOT drive resync readers");
 
 				RE::IngressContext ic;
 				ic.host = host; ic.seq = 2; ic.queueGeneration = 1; ic.stateKey = 0x1000; ic.formatKey = 7;
@@ -559,6 +560,7 @@ namespace SchedulerNeverDropsTestsNs
 				SendLife(skOn, host, RE::Lifecycle::GpuCreated);
 				SendLife(skOn, host, RE::Lifecycle::SettingsApplied, 0);
 				Assert::IsTrue(ResyncExtension::SealDemanded(host));
+				Assert::IsTrue(ResyncExtension::LookupFor(host) && ResyncExtension::LookupFor(host)->Sealing(), L"BLK-01: resync_event=shadow seals for shipping analysis_lane=on");
 				Assert::IsFalse(rend.resync.Driving(), L"explicit resync_event=shadow must NOT be silently forced to On");
 			}
 		}

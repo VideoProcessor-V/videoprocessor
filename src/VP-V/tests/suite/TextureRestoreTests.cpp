@@ -2618,6 +2618,81 @@ namespace TextureRestoreTestsNs
 			Assert::IsTrue(MaxAbsDiff(outFullA, outNull) > 1.0,
 				L"negative control: P11 re_s4 restoration diverges by >1.0 code from absent-P11 neutral fallback on the exact same input");
 		}
+
+		// Slice 4 BLOCKER-01 & HIGH-02: early P11 gate takes 0 GPU passes (returns source untouched and
+		// preserves primed temporal history across transient P11 unavailability), and rejects unscaled
+		// P11 reuse when params.fieldScale != 1.0 (rebased frame).
+		BEGIN_TEST_METHOD_ATTRIBUTE(EarlyP11GatePreservesHistoryZeroPassesAndRejectsScaledFrame)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EarlyP11GatePreservesHistoryZeroPassesAndRejectsScaledFrame)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+			std::mt19937 rng(404u);
+			const Image scene = Scene(kW, kH, rng, 18.0);
+			const Image in0 = Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, false, rng)), 4.0));
+			const Image in1 = Quantised(Dctq(Sum(scene, Grain(kW, kH, 1.5 * kCode8, false, rng)), 26.0));
+
+			P11MemoRig p11Rig(gpu);
+			TextureRestore::Module mod;
+			struct ModCleanup { pl_gpu g; TextureRestore::Module& m; ~ModCleanup() { m.Release(g); } } modCleanup{ gpu, mod };
+
+			pl_tex t0 = UploadLuma(gpu, in0);
+			pl_tex t1 = UploadLuma(gpu, in1);
+			Assert::IsTrue(t0 != nullptr && t1 != nullptr);
+
+			// Frame 1: prime temporal reference with valid P11.
+			p11Rig.Offer(1001u, in0, true);
+			TextureRestore::Params p = Frame(1001u, 2.0);
+			p.sceneReader = &NoCutReader;
+			p.memo = &p11Rig.memo;
+			pl_frame out1{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, LumaFrame(t0), p, out1));
+			Assert::AreEqual(1ull, mod.P11EnergyHits());
+
+			// Frame 2: transient P11 miss (memo = nullptr) must early-gate with 0 passes (out2 == source)
+			// and NOT destroy frame 1's primed reference history!
+			TextureRestore::Params pMiss = Frame(1002u, 2.0);
+			pMiss.sceneReader = &NoCutReader;
+			pMiss.memo = nullptr;
+			pl_frame src2 = LumaFrame(t1);
+			pl_frame out2{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src2, pMiss, out2));
+			Assert::IsTrue(out2.planes[0].texture == src2.planes[0].texture,
+				L"BLOCKER-01: early P11 gate must return source untouched with 0 GPU passes");
+			Assert::AreEqual(1ull, mod.P11EnergyFallbacks());
+			Assert::AreEqual(std::string("no skeleton memo bound"), mod.LastP11EnergyFallback());
+
+			// Frame 3: rebased/scaled frame (fieldScale = 0.5) must reject source-res P11 visibly (Slice 4 HIGH-02).
+			p11Rig.Offer(1003u, in1, true);
+			TextureRestore::Params pRebased = Frame(1003u, 2.0);
+			pRebased.sceneReader = &NoCutReader;
+			pRebased.memo = &p11Rig.memo;
+			pRebased.fieldScale = 0.5;
+			pRebased.fieldScaleX = 0.5;
+			pl_frame src3 = LumaFrame(t1);
+			pl_frame out3{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src3, pRebased, out3));
+			Assert::IsTrue(out3.planes[0].texture == src3.planes[0].texture,
+				L"HIGH-02: rebased frame must decline unscaled P11 cleanly");
+			Assert::AreEqual(2ull, mod.P11EnergyFallbacks());
+			Assert::IsTrue(mod.LastP11EnergyFallback().find("rebased/scaled") != std::string::npos);
+
+			// Frame 4: valid P11 returns on unscaled frame -> preserved history from frame 1 restores immediately!
+			p11Rig.Offer(1004u, in1, true);
+			TextureRestore::Params pRestore = Frame(1004u, 2.0);
+			pRestore.sceneReader = &NoCutReader;
+			pRestore.memo = &p11Rig.memo;
+			pl_frame out4{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, LumaFrame(t1), pRestore, out4));
+			Assert::AreEqual(2ull, mod.P11EnergyHits());
+			Assert::IsTrue(out4.planes[0].texture != t1, L"preserved history restores actively once P11 returns");
+
+			pl_tex_destroy(gpu, &t0);
+			pl_tex_destroy(gpu, &t1);
+		}
 	};
 }
 

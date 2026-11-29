@@ -179,6 +179,7 @@ namespace LookAheadWalkTest
 				uint64_t motionAheadP1WaitSeq = 0;
 				unsigned long long motionAheadP1WaitPasses = 0;
 				bool motionAheadP1BypassShown = false;
+				uint64_t motionAheadLastBypassedSeq = 0;
 			} vectorEngine;
 			template <class... A> static Prepared PrepareFrameAnalysis(A&&...) { Prepared p; p.source = ValidLuma(); return p; }
 		};
@@ -749,6 +750,102 @@ namespace LookAheadWalkTest
 			Assert::AreEqual(16ull, impl.vectorEngine.motionProducer->lastSubmittedSeq.load(), L"only Published seq 16 is submitted (Abandoned seq 15 skipped)");
 			Assert::AreEqual(defBefore15, impl.vectorEngine.motionAheadP1Deferred.load(), L"Abandoned slot must not waste deferral passes");
 			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"), L"skipping Abandoned P1 must engage visible fallback");
+		}
+
+		// Slice 2 HIGH-01: CollectQueueAhead skips <= max(LastSubmitted, LastBypassedSeq) so a bypassed tail frame
+		// is never re-collected in a tight loop, and SkipBypass does NOT reset the P1 deferral streak before Defer.
+		TEST_METHOD(CollectQueueAheadSkipsLastBypassedSeqAndSkipBypassPreservesDeferStreak)
+		{
+			struct LeaseDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* host = nullptr;
+				VpSkeleton::LaneLease lease;
+				const char* Name() const override { return "test.p1_bypass_loop_demand"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				VpSkeleton::LaneLease LeaseFor(const void* h, VpSkeleton::ProductId id) override
+				{
+					return (h == host && id == VpSkeleton::kP1HalfLuma) ? lease : VpSkeleton::LaneLease();
+				}
+			};
+
+			VpSkeleton::Graph g;
+			VpSkeleton::Node n;
+			n.id = VpSkeleton::kP1HalfLuma;
+			n.backend = VpSkeleton::Backend::Cpu;
+			n.ring = 16;
+			n.livePool = 2;
+			n.bufferBytes = 16;
+			g.nodes.push_back(n);
+			g.valid = true;
+
+			auto table = std::make_shared<VpSkeleton::SlotTable>(g);
+			auto bufs = std::make_shared<VpSkeleton::CpuBuffers>(n);
+			VpSkeleton::SlotSet* set = table->Find(VpSkeleton::kP1HalfLuma);
+			Assert::IsNotNull(set);
+			set->SeedFrom(10);
+
+			P1WalkImpl impl;
+			impl.vectorEngine.motionProducer = std::make_shared<FakeProducer>();
+			const std::atomic<double> rate{ 24.0 };
+			const FakeClock clock;
+
+			LeaseDemand* mod = new LeaseDemand();
+			mod->host = &impl;
+			mod->lease.hold = table;
+			mod->lease.table = table.get();
+			mod->lease.bytes = bufs.get();
+			mod->lease.generation = 1;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
+			struct HubResetGuard { ~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+			// Case 1: {Abandoned 12, Writing 13} — seq 12 SkipBypass must NOT reset streak/waitPasses while seq 13 defers.
+			VpSkeleton::LaneTicket t12, t13;
+			Assert::IsTrue(set->Claim(12, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t12) == VpSkeleton::ClaimResult::Claimed);
+			Assert::IsTrue(set->StartWriting(t12));
+			Assert::IsTrue(set->Abandon(t12, 0, ~uint64_t(0)));
+			Assert::IsTrue(set->Claim(13, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t13) == VpSkeleton::ClaimResult::Claimed);
+			Assert::IsTrue(set->StartWriting(t13));
+
+			std::vector<FakeQueued> queue;
+			for (uint64_t s : { 12ull, 13ull })
+			{
+				FakeQueued q = OneFrame();
+				q.sourceSequence = s;
+				queue.push_back(q);
+			}
+			const unsigned long long cap = static_cast<unsigned long long>(MotionAhead::LeadCapTracker::kLeadCapRun);
+			for (unsigned long long pass = 1; pass <= cap + 2; ++pass)
+			{
+				std::vector<FakeQueued> collected;
+				MotionAhead::CollectQueueAhead(&impl, queue, collected);
+				if (pass == 1)
+					Assert::AreEqual<size_t>(2u, collected.size(), L"first pass collects both 12 and 13");
+				else if (pass <= cap + 1)
+				{
+					Assert::AreEqual<size_t>(1u, collected.size(), L"CollectQueueAhead must not re-collect already bypassed seq 12");
+					Assert::AreEqual(13ull, collected[0].sourceSequence);
+				}
+				else
+				{
+					Assert::AreEqual<size_t>(0u, collected.size(), L"after seq 13 bypasses at cap+1, tail {Writing 13} is not re-collected");
+				}
+				MotionAhead::AheadView<P1WalkImpl, FakeQueued, FakeClock> view{ impl, collected, &clock, rate };
+				MotionAhead::RunQueueWalk(view);
+			}
+			Assert::AreEqual(13ull, impl.vectorEngine.motionAheadLastBypassedSeq,
+				L"monotonic LastBypassedSeq advances to 13 and stops infinite re-collection of bypassed tail");
+			Assert::AreEqual(cap, impl.vectorEngine.motionAheadP1Deferred.load(),
+				L"seq 13 defers exactly kLeadCapRun passes (never reset to 0 by prior SkipBypass)");
+			Assert::AreEqual(0ull, impl.vectorEngine.motionProducer->submitted.load(),
+				L"neither Abandoned 12 nor timed-out Writing 13 submitted private U3 decode");
+			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"));
 		}
 	};
 }

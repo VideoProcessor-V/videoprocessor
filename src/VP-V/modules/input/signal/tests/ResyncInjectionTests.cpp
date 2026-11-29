@@ -741,16 +741,51 @@ namespace Tests
 			Assert::IsTrue(VpMotion::VectorEngine::ResyncBoundFor(&rig.r), L"on again rebinds at the next frame");
 		}
 
-		// MUST 1 (a): the skeleton lane (resync on: the lane needs the shared seal; off has no lane).
+		// MUST 1 (a): the skeleton lane (BLK-01 / S-3a: analysis_lane=on seals cleanly under resync_event=off and
+		// resync_event=shadow WITHOUT promoting Driving() / ResyncDrive; explicit analysis_lane=off has no lane).
 		TEST_METHOD(LaneFullPutsTheRegulatorAtT0AndRefusesTheAheadProduct) { LaneRun(Kind::Full); }
 		TEST_METHOD(LaneSeekPutsTheRegulatorAtT0AndRefusesTheAheadProduct) { LaneRun(Kind::Seek); }
 		TEST_METHOD(LaneGapKeepsTheRegulatorAndTheProduct) { LaneRun(Kind::Gap); }
 		TEST_METHOD(LaneOffHasNoLane)
 		{
-			LaneRig rig("off");
-			rig.Frame(1);
-			rig.Frame(2);
-			Assert::IsNull(rig.Lane(), L"no lane without the shared seal");
+			// Shipping S-3a + BLK-01: analysis_lane=on + resync_event=off seals the lane without Driving() resync readers.
+			{
+				LaneRig rig("off");
+				rig.Frame(1);
+				rig.Frame(2);
+				Assert::IsNotNull(rig.Lane(), L"S-3a / BLK-01: analysis_lane=on seals cleanly even under resync_event=off");
+				Assert::IsTrue(Vpv::Resync::ResyncExtension::LookupFor(&rig.r) && Vpv::Resync::ResyncExtension::LookupFor(&rig.r)->Sealing());
+				Assert::IsFalse(rig.r.resync.Driving(), L"BLK-01: resync_event=off must NOT drive resync readers");
+				Assert::IsFalse(VpMotion::VectorEngine::ResyncBoundFor(&rig.r), L"BLK-01: off must not bind VectorEngine resync");
+				Assert::IsFalse(Vpv::Resync::PulldownResyncStep(&rig.r, false).driving, L"BLK-01: off must not drive pulldown resync");
+			}
+			// Explicit resync_event=shadow + analysis_lane=on also seals cleanly without Driving().
+			{
+				LaneRig rig("shadow");
+				rig.Frame(1);
+				rig.Frame(2);
+				Assert::IsNotNull(rig.Lane(), L"BLK-01: analysis_lane=on must NOT stall under resync_event=shadow");
+				Assert::IsTrue(Vpv::Resync::ResyncExtension::LookupFor(&rig.r) && Vpv::Resync::ResyncExtension::LookupFor(&rig.r)->Sealing());
+				Assert::IsFalse(rig.r.resync.Driving(), L"BLK-01: shadow must not drive resync readers");
+			}
+			// Negative control: analysis_lane=off + resync_event=off creates no lane and raises no seal demand.
+			{
+				TempCfg offCfg("[vpv.skeleton]\nanalysis_lane=off\n");
+				Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());
+				Vpv::Resync::ResyncExtension resync;
+				FakeRenderer r;
+				RE::LifecycleFacts sf; sf.host = &r; sf.kind = RE::Lifecycle::SettingsApplied; sf.subject = "off"; sf.code = 0;
+				resync.OnLifecycle(sf);
+				RE::LifecycleFacts gc; gc.host = &r; gc.kind = RE::Lifecycle::GpuCreated;
+				sk.OnLifecycle(gc);
+				RE::FrameContext bc; bc.host = &r; bc.phase = RE::FramePhase::Begin; bc.seq = 1;
+				resync.OnFrame(bc);
+				sk.OnFrame(bc);
+				Assert::IsNull(sk.LaneOf(&r), L"negative control: analysis_lane=off + resync_event=off has no lane");
+				Assert::IsFalse(Vpv::Resync::ResyncExtension::LookupFor(&r) && Vpv::Resync::ResyncExtension::LookupFor(&r)->Sealing());
+				RE::LifecycleFacts gr; gr.host = &r; gr.kind = RE::Lifecycle::GpuReleased;
+				sk.OnLifecycle(gr);
+			}
 		}
 
 		// MUST 1 (b): the camera fit's P2 provenance (StaleP2).

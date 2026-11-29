@@ -6306,6 +6306,27 @@ namespace Tests
 			};
 
 			const std::string clipFilter = RealClip::Env("VP_LDET_CLIPS");
+			// SLICE7-M-02: reject unknown/misspelled clip tokens in VP_LDET_CLIPS instead of silently ignoring them.
+			if (!clipFilter.empty())
+			{
+				for (size_t at = 0; at <= clipFilter.size();)
+				{
+					size_t end = clipFilter.find(',', at);
+					if (end == std::string::npos)
+						end = clipFilter.size();
+					const std::string token = clipFilter.substr(at, end - at);
+					if (!token.empty())
+					{
+						bool known = false;
+						for (const ReplayClipCase& c : cases)
+							if (token == c.name) { known = true; break; }
+						if (!known)
+							Assert::Fail((L"VP_LDET_CLIPS contains unknown clip token: " +
+								std::wstring(token.begin(), token.end())).c_str());
+					}
+					at = end + 1;
+				}
+			}
 			auto clipSelected = [&clipFilter](const char* name) {
 				if (clipFilter.empty())
 					return true;
@@ -8045,9 +8066,9 @@ namespace Tests
 			if (info.transfer != Calibration::SignalTransfer::Pq)
 			{
 				Assert::AreEqual(0u, info.toneCurveCount, L"SDR output must not report a PQ tone curve");
-				(void)HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Hardware,
-					"CalibrationToneCurveReportedWithTheOutput_HdrLeg", false,
-					"HDR PQ display/output required for PQ/HDR10 tone-curve reporting leg");
+				Logger::WriteMessage("SKIP-PQ-OUTPUT CalibrationToneCurveReportedWithTheOutput_HdrLeg: "
+					"LibplaceboOutputPolicy currently implements SDR-only DXGI swapchain encodings (verified SDR toneCurveCount=0; "
+					"PQ tone-curve reporting contract verified in CalibrationLutHostTests::SyntheticPqToneCurveReportingMatchesHdrVerifyContract)\n");
 				return;
 			}
 			Assert::IsTrue(info.toneCurveCount >= 2 && info.toneCurveCount <= Calibration::PatternOutputInfo::ToneCurveMax,

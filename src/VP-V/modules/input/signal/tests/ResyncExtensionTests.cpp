@@ -15,8 +15,10 @@
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <vprenderer/AlphaQueuePolicy.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -363,6 +365,99 @@ namespace Tests
 				std::string reply;
 				Apply(ext, &r, "off");
 				Assert::IsTrue(ext.OnCommand(c, "resync", "inject full", reply));
+			}
+
+			// Slice 6 BLK-01: Sealing() separates FrameSeal demand from Driving() across off/shadow/on,
+			// keeping PulldownResyncStep / StormHold / Driving strictly OFF until configuredMode == On and
+			// disclosing "(seal raised by analysis_lane)" on status lines.
+			TEST_METHOD(SealDemandSeparatesSealingFromDrivingAcrossOffShadowOn)
+			{
+				ResyncExtension ext;
+				FakeRenderer r;
+				auto sealing = [&]() { auto h = ResyncExtension::LookupFor(&r); return h && h->Sealing(); };
+				Apply(ext, &r, "off");
+				Assert::IsFalse(sealing());
+				Assert::IsFalse(r.resync.Driving());
+
+				ResyncExtension::SetSealDemand(&r, true);
+				Begin(ext, &r, 1);
+				Assert::IsTrue(sealing(), L"seal demand enables Sealing under resync_event=off");
+				Assert::IsFalse(r.resync.Driving(), L"BLK-01: seal demand must NOT promote Driving under resync_event=off");
+				Assert::IsFalse(Vpv::Resync::PulldownResyncStep(&r, false).driving);
+				const std::vector<std::string> offLines = StatusLines(ext, &r, RE::StatusKind::Lines);
+				Assert::IsFalse(offLines.empty());
+				Assert::IsTrue(offLines[0].find("(seal raised by analysis_lane)") != std::string::npos,
+					L"BLK-01: status must disclose (seal raised by analysis_lane)");
+
+				Apply(ext, &r, "shadow");
+				Begin(ext, &r, 2);
+				Assert::IsTrue(sealing(), L"BLK-01: resync_event=shadow keeps Sealing active");
+				Assert::IsFalse(r.resync.Driving(), L"BLK-01: resync_event=shadow must NOT drive");
+				const std::vector<std::string> shadowLines = StatusLines(ext, &r, RE::StatusKind::Lines);
+				Assert::IsFalse(shadowLines.empty());
+				Assert::IsTrue(shadowLines[0].find("(seal raised by analysis_lane)") != std::string::npos);
+
+				Apply(ext, &r, "on");
+				Begin(ext, &r, 3);
+				Assert::IsTrue(sealing());
+				Assert::IsTrue(r.resync.Driving(), L"explicit resync_event=on drives resync readers");
+				Assert::IsTrue(Vpv::Resync::PulldownResyncStep(&r, false).driving);
+
+				ResyncExtension::SetSealDemand(&r, false);
+				Apply(ext, &r, "off");
+				Begin(ext, &r, 4);
+				Assert::IsFalse(sealing());
+				Assert::IsFalse(r.resync.Driving());
+			}
+
+			// Slice 6 MED-01 (Rule 3): 10x quiet + 10x under-load concurrent SetSealDemand vs render-thread
+			// OnFrame(Begin) + OnIngress + Take must never race or fault.
+			TEST_METHOD(ConcurrentSetSealDemandAndFrameBeginRaceFreeQuietAndUnderLoad)
+			{
+				const unsigned long long faultsBefore = ResyncExtension::ContainedFaults(nullptr);
+				for (int pass = 0; pass < 20; ++pass)
+				{
+					const bool underLoad = pass >= 10;
+					ResyncExtension ext;
+					FakeRenderer r;
+					Apply(ext, &r, "off");
+					std::atomic<bool> stop{ false };
+					std::atomic<uint64_t> sink{ 0 };
+					std::vector<std::thread> loadThreads;
+					if (underLoad)
+					{
+						for (int t = 0; t < 2; ++t)
+							loadThreads.emplace_back([&]() {
+								uint64_t x = 1;
+								while (!stop.load(std::memory_order_acquire))
+									x = x * 6364136223846793005ull + 1ull;
+								sink.fetch_add(x, std::memory_order_relaxed);
+							});
+					}
+					std::thread demandThread([&]() {
+						for (int i = 0; i < 200; ++i)
+							ResyncExtension::SetSealDemand(&r, (i & 1) == 0);
+					});
+					std::thread ingressThread([&]() {
+						for (int64_t s = 1; s <= 200; ++s)
+						{
+							RE::IngressContext ic = Frame(&r, s);
+							ext.OnIngress(ic);
+						}
+					});
+					for (int64_t s = 1; s <= 200; ++s)
+					{
+						Begin(ext, &r, s);
+						if (r.resync.Driving())
+							(void)r.resyncDrive.Take(VpResync::Reader::SceneDetector);
+					}
+					demandThread.join();
+					ingressThread.join();
+					stop.store(true, std::memory_order_release);
+					for (std::thread& lt : loadThreads) lt.join();
+					Assert::AreEqual(0ull, ResyncExtension::ContainedFaults(&r));
+				}
+				Assert::AreEqual(faultsBefore, ResyncExtension::ContainedFaults(nullptr));
 			}
 		};
 	}
