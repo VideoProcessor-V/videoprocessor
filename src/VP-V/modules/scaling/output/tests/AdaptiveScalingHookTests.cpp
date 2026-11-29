@@ -389,7 +389,7 @@ namespace VideoProcessorTest
 			ScopedModule& operator=(const ScopedModule&) = delete;
 		};
 	}
-
+
 	inline ScalerKernels::Spec Route4kFaithfulLanczos() { ScalerKernels::Spec k; k.kind = ScalerKernels::Kind::Lanczos; k.radius = 3; k.B = 0.0; k.C = 0.0; return k; }
 
 	TEST_CLASS(AdaptiveScalingHookTests)
@@ -4320,7 +4320,15 @@ if (q.x < size.x && q.y < size.y) {
 				L"one-axis upscale must not dispatch any edge/measure/state/grain/motion pass");
 
 			const float faithfulDiff = maxRgbAbsDiff(oneAxisPx, faithfulOnlyPx);
-			Assert::IsTrue(faithfulDiff <= 2e-4f,
+			// Stable libplacebo-360 (this test DLL; no PL_RENDER_PARAMS_FBO_FLOAT32): the hooked POST_KERNEL picture is an rgba16f
+			// FBO, so the module path carries binary16 rounding the hook-free reference does not (1-ULP = 1/1024 in [1, 2), the
+			// precedent of AdaptiveMotionUpgradeTests.cpp BTB/WTW excursion). Beta libplacebo (rgba32f FBOs) keeps the 2e-4 bound.
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			const float faithfulTol = 2e-4f;
+#else
+			const float faithfulTol = 1.0f / 1024.0f;
+#endif
+			Assert::IsTrue(faithfulDiff <= faithfulTol,
 				(L"one-axis upscale output must match faithful branch within <= 1e-5, got " +
 					std::to_wstring(faithfulDiff)).c_str());
 			const float vsBilinearDiff = maxRgbAbsDiff(oneAxisPx, bilinearOnlyPx);
@@ -4752,6 +4760,18 @@ if (q.x < size.x && q.y < size.y) {
 				"vec4 hook() { return HOOKED_tex((floor(HOOKED_pos * HOOKED_size) + 0.5) / HOOKED_size); }\n";
 			const pl_hook* cnn = pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1);
 			Assert::IsNotNull(cnn, L"stand-in CNN doubler hook must parse");
+			// Audit 2026-11-28 B1: the alias-safe branch is now soft (hermite) and, from the same nearest-doubled picture, differs
+			// from the doubler + main scaler by less than the 0.05 this test needs to tell the branches apart. A POSTKERNEL marker
+			// (user hook, so it runs before the module's Blend and after its PRE_KERNEL Measure) lifts the SHARP branch only by a
+			// luma-neutral +0.125 on R, G and B: the branches then differ by construction, and w = 0 still gives the alias-safe
+			// branch exactly (the blend moves every channel by the same luma difference).
+			static const char sharpMarkText[] =
+				"//!HOOK POSTKERNEL\n"
+				"//!BIND HOOKED\n"
+				"//!DESC test sharp-branch marker\n"
+				"vec4 hook() { return HOOKED_tex(HOOKED_pos) + vec4(0.125, 0.125, 0.125, 0.0); }\n";
+			const pl_hook* sharpMark = pl_mpv_user_shader_parse(gpu, sharpMarkText, sizeof(sharpMarkText) - 1);
+			Assert::IsNotNull(sharpMark, L"sharp-branch marker hook must parse");
 
 			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
 			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
@@ -4828,7 +4848,7 @@ if (q.x < size.x && q.y < size.y) {
 				return m;
 			};
 
-			const std::vector<float> cnnRef = renderF32({ cnn });
+			const std::vector<float> cnnRef = renderF32({ cnn, sharpMark });
 			const std::vector<float> faithfulRef = renderF32({}, &hermiteSafe);
 			Assert::IsTrue(maxRgbDiffRegion(cnnRef, faithfulRef, 8, 8, ow - 8, oh - 8) > 0.05f,
 				L"precondition: CNN doubler and faithful scaler must clearly differ");
@@ -4864,7 +4884,7 @@ if (q.x < size.x && q.y < size.y) {
 				gl.level = nanTex;
 				gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
 				mod->SetGrainLevel(gl);
-				const std::vector<float> out = renderF32({ mod->Measure(), cnn, mod->Blend() });
+				const std::vector<float> out = renderF32({ mod->Measure(), cnn, sharpMark, mod->Blend() });
 				for (float v : out)
 					Assert::IsTrue(std::isfinite(v), L"BLEND_BODY NaN/+Inf guard must never emit non-finite pixels");
 				// Left interior (NaN blocks) -> faithfulRef (grain_floor = 0); right-top (+Inf) -> faithfulRef;
@@ -4921,7 +4941,7 @@ if (q.x < size.x && q.y < size.y) {
 				double weight = 1.0;
 				bool grainWanted = false, noSsim = false;
 				AdaptiveDownscaleStage::SharedState shared{ weight, grainWanted, noSsim };
-				std::vector<const pl_hook*> hooks = { cnn };
+				std::vector<const pl_hook*> hooks = { cnn, sharpMark };
 				stage.Register(f, host, shared, hooks);
 				return renderF32(hooks);
 			};
@@ -5031,6 +5051,7 @@ if (q.x < size.x && q.y < size.y) {
 			pl_tex_destroy(gpu, &fieldTex);
 			pl_tex_destroy(gpu, &cleanGrainTex);
 			pl_mpv_user_shader_destroy(&cnn);
+			pl_mpv_user_shader_destroy(&sharpMark);
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");

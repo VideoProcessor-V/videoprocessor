@@ -1679,7 +1679,15 @@ namespace VideoProcessorTest
 					maxVsCatmull = (std::max)(maxVsCatmull, std::fabs(static_cast<double>(hermite[i + 1]) - catmull[i + 1]));
 					maxVsLanczos = (std::max)(maxVsLanczos, std::fabs(static_cast<double>(hermite[i + 1]) - refLanczos[i + 1]));
 				}
-			Assert::IsTrue(maxErr < 2e-4, (L"w = 0: the output IS ScalerPass(upscale_safe), maxErr=" + std::to_wstring(maxErr)).c_str());
+			// Stable libplacebo-360 (this test DLL; no PL_RENDER_PARAMS_FBO_FLOAT32): the hooked POST_KERNEL picture is an rgba16f
+			// FBO, so the module path carries binary16 rounding the hook-free reference does not (1-ULP = 1/1024 in [1, 2), the
+			// precedent of AdaptiveMotionUpgradeTests.cpp BTB/WTW excursion). Beta libplacebo (rgba32f FBOs) keeps the 2e-4 bound.
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			const double safeTol = 2e-4;
+#else
+			const double safeTol = 1.0 / 1024.0;
+#endif
+			Assert::IsTrue(maxErr < safeTol, (L"w = 0: the output IS ScalerPass(upscale_safe), maxErr=" + std::to_wstring(maxErr)).c_str());
 			Assert::IsTrue(maxVsCatmull > 2e-3, L"changing upscale_safe changes the end placement's output");
 			Assert::IsTrue(maxVsLanczos > 2e-3, L"the alias-safe branch is not a sharp Lanczos pass");
 		}
