@@ -28,6 +28,7 @@
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
 #include <VP-V/segments/OutputSegments.h>
 #include <VideoProcessor-Lib/vprenderer/DolbyVisionLuminancePolicy.h>
+#include <VP-V/modules/colour/display_mapping/DvSceneMinPolicy.h>   // W6-7A-4: ApplyWithSceneMin moved here
 #include <dv_loopback/DvLoopbackHarness.h>
 
 #include <algorithm>

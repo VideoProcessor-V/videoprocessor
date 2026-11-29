@@ -897,8 +897,8 @@ namespace Tests
 			AppearanceStage::Inputs app8004 = appD65;
 			app8004.l11Whitepoint = analyzed.dolby.l11Whitepoint; // 4 -> 8004 K
 
-			const AppearanceStage::Decision decD65 = stage.PrepareAppearance(appD65, tmpl, 0, false);
-			const AppearanceStage::Decision dec8004 = stage.PrepareAppearance(app8004, tmpl, 0, false);
+			const AppearanceStage::Decision decD65 = stage.PrepareAppearance(appD65, tmpl, 0, nullptr, false);
+			const AppearanceStage::Decision dec8004 = stage.PrepareAppearance(app8004, tmpl, 0, nullptr, false);
 			Assert::IsTrue(decD65.active && dec8004.active);
 			Assert::IsTrue(decD65.status.find("L11 whitepoint") == std::string::npos,
 				L"wp == 0 D65 control must not report custom L11 whitepoint");
@@ -914,8 +914,8 @@ namespace Tests
 			AppearanceStage::Inputs appBaseNoL11 = appD65;
 			appBaseNoL11.honourL11 = false;
 			appBaseNoL11.l11ReferenceMode = false;
-			const auto decIgnored = stage.PrepareAppearance(appIgnored, tmpl, 0, false);
-			const auto decBaseNoL11 = stage.PrepareAppearance(appBaseNoL11, tmpl, 0, false);
+			const auto decIgnored = stage.PrepareAppearance(appIgnored, tmpl, 0, nullptr, false);
+			const auto decBaseNoL11 = stage.PrepareAppearance(appBaseNoL11, tmpl, 0, nullptr, false);
 			Assert::AreEqual(decBaseNoL11.uniforms.reference.dc[2], decIgnored.uniforms.reference.dc[2], 1e-6f,
 				L"negative control: appearance_honour_l11 = false must ignore L11 whitepoint");
 
@@ -1814,8 +1814,8 @@ namespace Tests
 				AppearanceStage::Inputs inD65 = in8004;
 				inD65.l11Whitepoint = 0; // D65 control
 
-				const auto dec8004 = stage.PrepareAppearance(in8004, tv, 0, false);
-				const auto decD65 = stage.PrepareAppearance(inD65, tv, 0, false);
+				const auto dec8004 = stage.PrepareAppearance(in8004, tv, 0, nullptr, false);
+				const auto decD65 = stage.PrepareAppearance(inD65, tv, 0, nullptr, false);
 
 				const double midPq16 = RoundToFp16(DvMath::PqFromNits(48.0));
 				const double midPatchNits[3] = { DvMath::NitsFromPq(midPq16), DvMath::NitsFromPq(midPq16), DvMath::NitsFromPq(midPq16) };
