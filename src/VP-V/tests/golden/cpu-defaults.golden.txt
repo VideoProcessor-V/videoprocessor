@@ -3606,7 +3606,6 @@ capture_path=gpu
 capture_upload=auto
 native_rgb_ingest=on
 dv_tunnel_gpu_unpack=on
-preserve_extended_range=on
 sdr_tone_shape=off
 source_range=auto
 dv_display_mapping=vp
