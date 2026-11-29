@@ -1627,7 +1627,10 @@ namespace TdV2
 		{
 			harmonic_ = cfg.enableHarmonicPeriodResolution;
 			hysteresis_ = (std::max)(0, cfg.cadenceLockHysteresis);
+			// The documented range of a default-OFF configuration field (ForensicPeakV2Config item 3), not a runtime
+			// downgrade: the Config / VP-V key that sets it (later step) validates the same range visibly.
 			const int h = (std::max)(static_cast<int>(kMaxHistorySamples),
+			                         // VPV-FALLBACK kMaxConfigurableHistorySamples: not a fallback (configuration range)
 			                         (std::min)(cfg.cadenceHistorySamples, static_cast<int>(kMaxConfigurableHistorySamples)));
 			historyCap_ = static_cast<size_t>(h);
 			while (samples_.size() > historyCap_)
