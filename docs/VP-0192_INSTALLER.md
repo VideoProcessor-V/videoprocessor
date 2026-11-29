@@ -198,6 +198,38 @@ not publish or deploy.
   builder refuses a root without Include\LibMWCapture\MWCapture.h. Example:
   `-MagewellSdkRoot E:\codex	ools\MagewellCaptureSDK-3.3.1.1596\SDKv3`.
 
+### Detector runtime and models beside the exe (W6 fix B13, 2026-11-29)
+
+The subtitle detector and the face.mask producer load ONNX Runtime and their
+models from the VideoProcessor.exe directory. The release root therefore carries:
+
+- `onnxruntime.dll` (Microsoft ONNX Runtime with the built-in DirectML execution
+  provider) and `DirectML.dll` (Microsoft.AI.DirectML redistributable), both from
+  the tracked `3rdparty/onnxruntime_directml/x64`, never from Windows/System32.
+  ONNX Runtime delay-loads DirectML.dll from the application directory, so a
+  package without it would silently use whatever copy Windows provides.
+  `onnxruntime_providers_shared.dll` is not shipped: ONNX Runtime loads it only for
+  shared-library execution providers (CUDA, TensorRT, OpenVINO), which VP never uses.
+- `LICENSE-onnxruntime.txt`, `ThirdPartyNotices-onnxruntime.txt`,
+  `LICENSE-DirectML.txt` and `ThirdPartyNotices-DirectML.txt`.
+- `subtitle_text_detection.onnx` with `LICENSE-PP-OCRv3.txt` (tracked in `models/`).
+- `face_detection_yunet_2026may.onnx` with `LICENSE-YuNet.txt`. The YuNet model is
+  packaged, never committed: pass `-FaceModelRoot <dir>` or set
+  `VP_FACE_MODEL_DIR` to a directory outside the repository. package_release.ps1
+  refuses to run without it and names the variable.
+
+`packaging/release-manifest.json` records a sha256 for each DLL and model, and its
+`thirdPartyRuntime` section gives each DLL's version floor and the floor's source
+(ONNX Runtime 1.24.0.0: VP requests ORT API version 24; DirectML 1.15.4.0: the
+tested redistributable paired with that build). package_release.ps1 verifies the
+staged layout, and build_installer.ps1 re-verifies the payload and the portable
+export. The check covers presence, the manifest hash, x64, the version floor, a valid
+Microsoft Authenticode signature and dependency closure over the import and
+delay-import tables. Each import must be staged beside the DLL, be a VC runtime
+name covered by the app-local runtime, or match a declared system import.
+Tests: `tools/test_runtime_packaging_onnx.ps1` and
+`tools/test_face_model_packaging.ps1 -FaceModelRoot <dir>`.
+
 ## Qualification matrix
 
 Run real installers on disposable Windows without Visual Studio.

@@ -174,6 +174,15 @@ if ($shaderDestinations.Count -ne 16 -or
     }).Count -ne 0) {
     throw 'The release must contain exactly one sixteen-file shader tree at the application root.'
 }
+# W6 fix B13: the subtitle and face detectors load ONNX Runtime, DirectML and their models
+# from the exe directory, so all of them (with their licences) sit at the release root.
+foreach ($required in $script:VpDetectorRuntimeFiles) {
+    if (-not $expected.Contains($required)) { throw "Missing required detector runtime file beside the exe: $required" }
+}
+$thirdPartyPaths = @($manifest.thirdPartyRuntime.files | ForEach-Object { ([string]$_.path).Replace('/', '\') })
+if (($thirdPartyPaths -join '|') -ne 'onnxruntime.dll|DirectML.dll') {
+    throw 'The release manifest thirdPartyRuntime must list onnxruntime.dll and DirectML.dll.'
+}
 
 Write-Host "Microsoft x64 runtime minimum: $($runtimeRequirement.minimumVersion); installer: $($runtimeRequirement.installerVersion)"
 Write-Host "VP release manifest: $($expected.Count) immutable/generated files"
@@ -242,5 +251,7 @@ foreach ($relativeDirectory in $expectedDirectories) {
 }
 
 Assert-VpFaceModelStaged -StageRoot $StageRoot -Manifest $manifest
+Assert-VpStagedHashes -StageRoot $StageRoot -Manifest $manifest
+Assert-VpThirdPartyRuntime -StageRoot $StageRoot -Manifest $manifest
 Write-Host "Release staged and verified: $($actual.Count) files"
 Write-Host 'Active configuration was not read or modified; only VideoProcessor.cfg.example was staged.'

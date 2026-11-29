@@ -77,6 +77,13 @@ try {
     & (Join-Path $PSScriptRoot 'package_release.ps1') -VcRedistPath $VcRedistPath -FaceModelRoot $FaceModelRoot
     $payload = Join-Path $artifactRoot 'release\VideoProcessor'
     $localRuntime = & (Join-Path $PSScriptRoot 'stage_app_local_runtime.ps1') -PayloadRoot $payload -RuntimeDirectories $RuntimeDirectories
+    # W6 fix B13: re-verify ONNX Runtime / DirectML (hash, x64, floor, Microsoft signature,
+    # dependency closure) and the hashed models in the payload after the app-local VC runtime is staged.
+    . (Join-Path $root 'packaging\prerequisites\runtime-common.ps1')
+    . (Join-Path $PSScriptRoot 'runtime_packaging.ps1')
+    $releaseManifest = Get-Content -LiteralPath (Join-Path $root 'packaging\release-manifest.json') -Raw | ConvertFrom-Json
+    Assert-VpStagedHashes -StageRoot $payload -Manifest $releaseManifest
+    Assert-VpThirdPartyRuntime -StageRoot $payload -Manifest $releaseManifest
     # The updater is managed .NET Framework code using Windows' existing runtime.
     # Stage it after native dependency closure, so it is not treated as a VC binary.
     $updaterPath = Join-Path $payload 'VideoProcessorUpdate.exe'
@@ -177,6 +184,11 @@ try {
             $sample = Join-Path $root 'VideoProcessor.cfg'
             Copy-Item -LiteralPath $sample -Destination (Join-Path $portable 'VideoProcessor.cfg.example')
             $portableManifest.files += [pscustomobject]@{path='VideoProcessor.cfg.example';policy='seed';sha256=(Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash}
+        }
+        if ($Flavor -eq 'full') {
+            # W6 fix B13: the portable export carries the same verified detector runtime and models.
+            Assert-VpStagedHashes -StageRoot $portable -Manifest $releaseManifest
+            Assert-VpThirdPartyRuntime -StageRoot $portable -Manifest $releaseManifest
         }
         $portableManifest.cleanupFiles = @($portableManifest.cleanupFiles | Where-Object { $_.path -notin $portableManifest.files.path })
         $portableManifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $portable 'INSTALL-MANIFEST.json') -Encoding UTF8
