@@ -110,7 +110,16 @@ namespace VideoProcessorTest
 				const uint64_t submittedAtStop = counters.submitted.load();
 				const uint64_t resetGenAtStop = producer.ResetGen();
 				for (int i = 5; i <= 7; ++i)
-					Assert::IsFalse(worker.Submit(CameraLinkTest::PanJob(static_cast<uint64_t>(i), 5.0)), L"Submit after Stop is refused");
+				{
+					// W6 fix B2 (waiver-full part 01 item 5): restored from 3b's dropped duplicate (ea769e53d, lost in the 85a52da63
+					// merge): a refused Submit keeps no copy of the job, so its field copy dies with the caller's.
+					CameraLink::CameraFitJob refused = CameraLinkTest::PanJob(static_cast<uint64_t>(i), 5.0);
+					Assert::IsTrue(static_cast<bool>(refused.field), L"precondition: the job carries a field copy");
+					const std::weak_ptr<const CameraLink::FieldCopy> weakField = refused.field;
+					Assert::IsFalse(worker.Submit(refused), L"Submit after Stop is refused");
+					refused.field.reset();
+					Assert::IsTrue(weakField.expired(), L"a refused Submit does not retain the job's field copy");
+				}
 				Assert::IsTrue(producer.ResetGen() != resetGenAtStop, L"a refusal requests a fitter reset: a restarted worker never seeds across the hole");
 				Assert::AreEqual(uint64_t(3), counters.refusedAfterStop.load(), L"every refused submit is counted");
 				Assert::AreEqual(submittedAtStop, static_cast<uint64_t>(counters.submitted.load()), L"a refused submit is not counted as submitted");
