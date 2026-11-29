@@ -916,19 +916,10 @@ public:
 				on.enableFocusStandInFeed = true;
 				const FrameProcessResult cpu = TdV2ReferenceEngine(on).ProcessFrame(f.in);
 				StandInRegistry gsi;
-				// RealTime: the GPU's SC-05 half-res L split already differs from the CPU engine on this fixture with the feed
-				// OFF (0.47 codes); the feed must add no divergence (and keep kBandMask exact).
-				double tol = kParityTol;
-				if (pr == Preset::RealTime)
-				{
-					Config offRt = on;
-					offRt.enableFocusStandInFeed = false;
-					const FrameProcessResult cOff = TdV2ReferenceEngine(offRt).ProcessFrame(f.in);
-					LumaGpu gOff(ctx.gpu, offRt);
-					const GpuProcessResult gO = gOff.eng.ProcessFrame(ctx.gpu, ctx.dispatch, f.in, nullptr, nullptr);
-					tol = MaxAbsDiff(cOff.outputY, gO.outputY) + kParityTol;
-					Logger::WriteMessage(("feed-rt baseline |GPU-CPU| (feed off) " + std::to_string(tol - kParityTol)).c_str());
-				}
+				// RealTime: since TD package G the CPU engine twins the GPU SC-05 half-res (L, D3) split (Config::
+				// enableHalfResLowBandSplit, both engines), so the feed fixture holds the 1e-3 twin tolerance in RealTime too
+				// (TD pkg G2, audit L2: the old 0.47-code feed-off baseline allowance is gone).
+				const double tol = kParityTol;
 				const GpuProcessResult g = LumaParity(ctx, on, f.in, cpu, pr == Preset::Reference ? "feed-ref" : "feed-rt", &gsi, tol);
 				Assert::IsTrue(gsi.IsActive(StandInKind::FocusStandInFeed), L"GPU must engage FocusStandInFeed");
 				size_t hOff = 0;

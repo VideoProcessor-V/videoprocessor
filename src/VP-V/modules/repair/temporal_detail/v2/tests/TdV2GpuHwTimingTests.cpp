@@ -15,6 +15,8 @@
 //       * `Preset::RealTime` and `Preset::Reference` for `K = 1, 2, 3`
 //       * Chroma `4:2:0` and `4:2:2`
 //       * Plan `6.6` `chromaReuseLumaWeights` OFF vs ON (ABAB interleaved repeats)
+//       * TD pkg G2: chroma rack-focus source at 4K RealTime K=2 4:2:0 (Own / fallback off / FollowLuma, ABCABC) with the
+//         per-pass timestamps of td_v2_c1_focus_low_h / td_v2_c1_focus_d3_energy / td_v2_c1_focus_prior_merge
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -683,6 +685,98 @@ public:
 					resName, fmtLabel, dispOn, kOn.p50, kOn.p95, wOn.p50, wOn.p95, cArenaMib, cPersOn);
 				chromaLog << r1 << r2;
 
+
+				// TD pkg G2 (item 9, M5 cost instrument): chroma rack-focus source at 4K RealTime K = 2, 4:2:0, interleaved
+				// A B C A B C: Own (the D3 passes td_v2_c1_focus_low_h / td_v2_c1_focus_d3_energy on), fallback off, FollowLuma
+				// (luma diag-flags texture hand-off + td_v2_c1_focus_prior_merge, no D3). Per-pass D3D11 timestamps listed.
+				if (w == 3840 && delivFmt == DeliveredChromaFormat::Yuv420)
+				{
+					Config cfgOwn = MakePreset(Preset::RealTime, Mode::On);
+					Config cfgOff = cfgOwn;
+					cfgOff.enableChromaRackFocusFallback = false;
+					Config cfgFl = cfgOwn;
+					cfgFl.chromaFocusChangeSource = ChromaFocusChangeSource::FollowLuma;
+					const Config* cfgs[3] = { &cfgOwn, &cfgOff, &cfgFl };
+					const char* names[3] = { "Own (D3 on)", "fallback off", "FollowLuma (texture)" };
+					pl_tex lumaFlags = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cw, ch, false, 207u);
+					TdV2ChromaGpuEngine e0(cfgOwn), e1(cfgOff), e2(cfgFl);
+					TdV2ChromaGpuEngine* engs[3] = { &e0, &e1, &e2 };
+					DispatchPassCollector colls[3];
+					std::vector<double> kern[3], wall[3];
+					int disp[3] = { 0, 0, 0 };
+					const int blkTimed = (std::max)(20, nTimed / 2);
+					for (int blk = 0; blk < 6; ++blk)
+					{
+						const int m = blk % 3;
+						pl_dispatch_callback(ctx.dispatch, &colls[m], &DispatchPassCollector::Callback);
+						const int warm = (blk < 3) ? nWarmup : 4;
+						for (int f = -warm; f < blkTimed; ++f)
+						{
+							ChromaGpuInput cIn{};
+							cIn.seq = static_cast<uint64_t>(9000 + blk * 1000 + f + warm + 1);
+							cIn.lumaW = w; cIn.lumaH = h;
+							cIn.deliveredFormat = delivFmt;
+							cIn.codedSubsampling = codedSub;
+							cIn.gridStatus = ChromaGridStatus::Identified;
+							cIn.receivedTex = recUv;
+							cIn.cleanUvTex = cleanUv;
+							cIn.hasCleanSplit = true;
+							cIn.prevPeak.cleanUvTex = prevUv;
+							cIn.nextPeak.cleanUvTex = nextUv;
+							cIn.motionVecTex = mvTex;
+							cIn.motionMetaTex = mmTex;
+							cIn.cellPriorTex = cpTex;
+							if (m == 2)
+								cIn.lumaCellDiagFlagsTex = lumaFlags;
+							ChromaGpuOutput cOut{};
+							cOut.outCodedDeltaTex = outCodedDelta;
+							cOut.outDeliveredUvTex = outDelivUv;
+							cOut.readbackCellDiagnostics = false;
+							pl_dispatch_reset_frame(ctx.dispatch);
+							pl_gpu_finish(ctx.gpu);
+							colls[m].BeginFrame(f >= 0);
+							const auto t0 = std::chrono::steady_clock::now();
+							const bool ok = engs[m]->ProcessChromaGpu(ctx.gpu, ctx.dispatch, cIn, cOut, &cArena);
+							pl_gpu_finish(ctx.gpu);
+							const double wMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+							colls[m].EndFrame();
+							Assert::IsTrue(ok && cOut.succeeded, L"G2 focus-source bench: ProcessChromaGpu failed");
+							disp[m] = cOut.dispatchCount;
+							if (f >= 0)
+							{
+								kern[m].push_back(colls[m].frameKernelSumMs);
+								wall[m].push_back(wMs);
+							}
+						}
+					}
+					pl_dispatch_callback(ctx.dispatch, &collector, &DispatchPassCollector::Callback);
+					chromaLog << "\n### 3b. Chroma rack-focus source (TD pkg G2) at 3840x2160 RealTime K=2 4:2:0 (ABCABC)\n"
+					          << "| Source | Dispatches | KernelSum p50 (ms) | KernelSum p95 (ms) | SyncedWall p50 (ms) | SyncedWall p95 (ms) |\n"
+					          << "|---|---:|---:|---:|---:|---:|\n";
+					std::ostringstream focusPasses;
+					focusPasses << "\n| Source | Focus pass slot | Pass p50 (ms) | Pass p95 (ms) |\n|---|---|---:|---:|\n";
+					for (int m = 0; m < 3; ++m)
+					{
+						const PercentilePair kp = ComputePercentiles(kern[m]), wp = ComputePercentiles(wall[m]);
+						char row[256];
+						std::snprintf(row, sizeof(row), "| %s | %d | %.3f | %.3f | %.3f | %.3f |\n",
+							names[m], disp[m], kp.p50, kp.p95, wp.p50, wp.p95);
+						chromaLog << row;
+						for (size_t sIdx = 0; sIdx < colls[m].slotNames.size() && sIdx < colls[m].perSlotSamplesMs.size(); ++sIdx)
+						{
+							if (colls[m].slotNames[sIdx].find("focus") == std::string::npos)
+								continue;
+							const PercentilePair sp = ComputePercentiles(colls[m].perSlotSamplesMs[sIdx]);
+							char pRow[256];
+							std::snprintf(pRow, sizeof(pRow), "| %s | %s | %.3f | %.3f |\n", names[m], colls[m].slotNames[sIdx].c_str(), sp.p50, sp.p95);
+							focusPasses << pRow;
+						}
+					}
+					chromaLog << focusPasses.str();
+					for (TdV2ChromaGpuEngine* e : engs)
+						e->Release(ctx.gpu);
+					pl_tex_destroy(ctx.gpu, &lumaFlags);
+				}
 				engOff.Release(ctx.gpu);
 				engOn.Release(ctx.gpu);
 				cArena.Release();

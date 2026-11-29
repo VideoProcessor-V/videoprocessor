@@ -8,8 +8,8 @@
 //   (b) Chroma CHR-MEDIUM-2: the delivered delta at explicit-bokeh pixels is the sited upsample of the coded low-only
 //       delta (the CPU definition) on the GPU too: LowBandCellOnly and LowMidCellOnly, 4:2:0 -> 4:2:2 and 4:2:0 -> 4:4:4.
 //   (c) Chroma CHR-MEDIUM-3 rack-focus fallback: identical flagged-cell masks on CPU and GPU (rack fixture; a static
-//       scene flags none): with chromaFollowsLumaFocusChange false via the GPU D3 twin of the CPU E3 (cell mean of
-//       D3^2), and with it true via the luma-to-chroma handoff (both chroma masks equal the luma focus-change mask).
+//       scene flags none): with chromaFocusChangeSource Own via the GPU D3 twin of the CPU E3 (cell mean of
+//       D3^2), and with FollowLuma via the luma-to-chroma handoff (both chroma masks equal the luma focus-change mask).
 //   (d) Reference CPU output and both GPU presets at their preset values are byte-identical to the base 169665880
 //       (digests quantised to 1e-6 codes, taken on the inert scaffold).
 //   (e) The ShortcutLedger SC-05 entry names the field and says both engines honour it.
@@ -952,8 +952,8 @@ public:
 		}
 	}
 
-	// (c, option b) Config::chromaFollowsLumaFocusChange: the caller hands the luma focus-change cells to both chroma
-	// engines as explicitFocusChangeCells; the CPU and GPU chroma masks equal the luma mask (no chroma-side detector).
+	// (c, option b; TD pkg G2: Config::chromaFocusChangeSource FollowLuma replaces G's bool) the caller hands the luma
+	// focus-change cells to both chroma engines as lumaFocusChangeCells; the CPU and GPU chroma masks equal the luma mask.
 	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG_Warp_ChromaFollowsLumaFocusChange)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 	END_TEST_METHOD_ATTRIBUTE()
@@ -961,7 +961,7 @@ public:
 	{
 		using namespace TdV2CpuGpuParityNs;
 		WarpContext ctx;
-		Assert::IsFalse(Config{}.chromaFollowsLumaFocusChange, L"chromaFollowsLumaFocusChange must default to false");
+		Assert::IsTrue(Config{}.chromaFocusChangeSource == ChromaFocusChangeSource::Own, L"chromaFocusChangeSource must default to Own");
 		LumaRackFixture lf;
 		const Config lc = MakePreset(Preset::Reference, Mode::On);
 		const FrameProcessResult lcpu = TdV2ReferenceEngine(lc).ProcessFrame(lf.in);
@@ -976,14 +976,11 @@ public:
 
 		RackChromaFixture cf(false);
 		Config c = ChromaCfg();
-		c.chromaFollowsLumaFocusChange = true;
-		// The caller contract (test fixture = caller): pass the luma cells only while the fallback switch is on.
+		c.chromaFocusChangeSource = ChromaFocusChangeSource::FollowLuma;
 		ChromaProcessInput cin = cf.in;
-		if (c.chromaFollowsLumaFocusChange && c.enableChromaRackFocusFallback)
-			cin.explicitFocusChangeCells = &lcpu.focusChangeCells;
+		cin.lumaFocusChangeCells = &lcpu.focusChangeCells;
 		ChromaProcessInput gin = cf.in;
-		if (c.chromaFollowsLumaFocusChange && c.enableChromaRackFocusFallback)
-			gin.explicitFocusChangeCells = &lgpu.focusChangeCells;
+		gin.lumaFocusChangeCells = &lgpu.focusChangeCells;
 		const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(cin, nullptr);
 		const ChromaGpuProcessResult gr = RunChromaGpu(ctx, c, gin);
 		const std::string mc = MaskString(ZeroDeltaCells(cpu.codedDeltaCb, cpu.codedDeltaCr, cf.cw, cf.ch, 8));
