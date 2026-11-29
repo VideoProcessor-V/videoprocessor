@@ -6827,6 +6827,50 @@ namespace
 		}
 	}
 
+	// C2 / opus review 2026-11-29 H-3 (refs/123 N1.2; design wins over Gemini 11-29 s3): upscale_sharp, upscale_safe and
+	// upscale_sharp_antiring are the END hybrid's branch keys too. With adaptive_upscale on and upscale_route off they must
+	// stay usable (W6 greyed them whenever the route was off: red at 57f9a545a); greyed only when BOTH are off.
+	void testHybridBranchKeysLiveWhileEitherPlacementRuns()
+	{
+		struct Case { const char* body; bool usable; const char* what; };
+		const Case cases[] = {
+			{ "[vprenderer]
+adaptive_upscale: on
+upscale_route: off
+", true, "adaptive_upscale on, route off" },
+			{ "[vprenderer]
+adaptive_upscale: off
+upscale_route: rebased_only
+", true, "adaptive_upscale off, route on" },
+			{ "[vprenderer]
+adaptive_upscale: off
+upscale_route: off
+", false, "both off" },
+		};
+		for (const Case& c : cases)
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir, c.body);
+			ConfigEditorWindow window(path, 0, true);
+			QCoreApplication::processEvents();
+			for (const char* key : { "upscale_sharp", "upscale_safe" })
+			{
+				auto* toggle = control<QWidget>(window, Vpv::ObjectName(QStringLiteral("scaling.") + QString::fromLatin1(key)));
+				require(toggle->isEnabled() == c.usable,
+					(std::string("H-3 (") + c.what + "): VP-V " + key + (c.usable ? " must be usable" : " must be greyed")).c_str());
+				if (!c.usable)
+					require(toggle->toolTip().startsWith(QStringLiteral("Used only when")),
+						(std::string("H-3 (") + c.what + "): greyed " + key + " says why: " + toggle->toolTip().toStdString()).c_str());
+			}
+			for (const char* key : { "upscale_sharp", "upscale_safe", "upscale_sharp_antiring" })
+			{
+				auto* row = control<QWidget>(window, QStringLiteral("config.vprenderer.") + QString::fromLatin1(key));
+				require(row->property("greyedOff").toBool() == !c.usable,
+					(std::string("H-3 (") + c.what + "): profile row " + key + (c.usable ? " must not be greyedOff" : " must be greyedOff")).c_str());
+			}
+		}
+	}
+
 	void testW5Aa3ConfigFormApiDocumentNullBeforeLoadLiveAfterAndSafeOnClose()
 	{
 		// 1. Minimal ConfigFormApi fake without overriding document(): defaults to nullptr (mutable + const).
@@ -7203,6 +7247,7 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: Q2-B3 sharp_residual_stabilise load-time migration, precedence, and backup", testSharpResidualStabiliseLoadMigration);
 	failures += run("VP-V: W23-CFG developer camera/skeleton controls, link warning, legacy Original greying, and inherited warp", testW23CfgDeveloperCameraSkeletonAndInheritedWarp);
 	failures += run("VP-V: W5-1a AA#3 ConfigFormApi::document() null before load, live after load, and safe after close", testW5Aa3ConfigFormApiDocumentNullBeforeLoadLiveAfterAndSafeOnClose);
+	failures += run("VP-V: C2 H-3 hybrid branch keys live while adaptive upscale or the 4K route runs", testHybridBranchKeysLiveWhileEitherPlacementRuns);
 	failures += run("VP-V: W6-4a Core Settings UI polish, W4-6 defaults/statuses, and Rule Q-1 zero dead TD/SID controls", testW64aCoreSettingsUiPolishAndRuleQ1ZeroDeadControls);
 	return failures;
 }

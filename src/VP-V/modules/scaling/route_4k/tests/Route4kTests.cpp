@@ -1503,6 +1503,67 @@ namespace Route4kTestsNs
 			Assert::IsTrue(Route4k::ChromaFilter().kind == ScalerKernels::Kind::CatmullRom, L"H2: route chroma = Catmull-Rom");
 		}
 
+		// Opus review 2026-11-29 H-1 (W6 entrance-ahead paths, EntranceSegment.cpp Route4k / GatherRoute4kTerms): the route's
+		// edge / grain / motion terms are the PICTURE's. Frame N draws A = N and processes B = N + 1 ahead; the stateless B run
+		// carries A's run.sequence. The terms of N and N + 1 differ, so the route must key them by the picture: B uses N + 1's,
+		// A keeps N's, an interleaved A / B / A never re-gathers, and only the drawn frame advances the vector-validity history.
+		// Before the fix one entry was keyed by run.sequence (the stateless B reused A's terms) and ProcessBAsA acquired N + 1
+		// from N's memo; these seams did not exist, so the red is a mutation run (C2 log): TermsPictureSequence returning
+		// runSequence, a one-entry cache, or an ahead picture advancing the history each turn this red.
+		BEGIN_TEST_METHOD_ATTRIBUTE(RouteTermsBelongToThePictureOnTheAheadPaths)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RouteTermsBelongToThePictureOnTheAheadPaths)
+		{
+			const uint64_t N = 40;
+			// The stateless B (ComputeProcessedB: run.sequence = A's N, the picture is N + 1) and the main paths.
+			Assert::AreEqual(N + 1, Route4k::TermsPictureSequence(N, N + 1), L"stateless B: the route's picture is B (N + 1), not A");
+			Assert::AreEqual(N, Route4k::TermsPictureSequence(N, 0), L"no override: the run's own frame");
+			Assert::AreEqual(N + 1, Route4k::TermsPictureSequence(N + 1, 0), L"ProcessBAsA: run.sequence is B's own frame");
+
+			// Per-picture terms: A (N) gathered, then B (N + 1) gathered into the OTHER entry, then A again hits N's entry.
+			Route4k::TermsCache cache;
+			bool gather = false;
+			const int eA = Route4k::TermsEntryFor(cache, N, gather);
+			Assert::IsTrue(gather, L"A's terms gathered once");
+			const int eB = Route4k::TermsEntryFor(cache, N + 1, gather);
+			Assert::IsTrue(gather, L"B's terms are its own gather (N + 1's products), never A's cached terms");
+			Assert::AreNotEqual(eA, eB, L"A and B keep separate entries");
+			Assert::AreEqual(eA, Route4k::TermsEntryFor(cache, N, gather), L"A again: N's entry");
+			Assert::IsFalse(gather, L"an extra / crossfade re-render of A reuses N's terms (no re-gather)");
+			Assert::AreEqual(eB, Route4k::TermsEntryFor(cache, N + 1, gather), L"B again: N + 1's entry");
+			Assert::IsFalse(gather);
+			// Next draw: A = N + 1 (B's own entry), B = N + 2 replaces the oldest (N).
+			Assert::AreEqual(eB, Route4k::TermsEntryFor(cache, N + 1, gather));
+			Assert::IsFalse(gather, L"the next draw's A is the previous ahead B: its terms already belong to it");
+			Assert::AreEqual(eA, Route4k::TermsEntryFor(cache, N + 2, gather), L"the oldest entry (N) is the one replaced");
+			Assert::IsTrue(gather);
+			Route4k::TermsEntryFor(cache, 0, gather);
+			Assert::IsTrue(gather, L"sequence 0 (unknown) always gathers");
+			cache.Clear();
+			Route4k::TermsEntryFor(cache, N, gather);
+			Assert::IsTrue(gather, L"Clear (GPU release) drops every cached picture");
+
+			// Vector validity: the drawn frame advances the history; the ahead B reads the drawn frame's chain, never advances it.
+			bool haveLast = true;
+			uint64_t last = N - 1;
+			Assert::IsNull(Route4k::TermsMotionVerdict(true, true, true, N, N + 1, haveLast, last),
+				L"B judged ahead, before A: valid (the chain into N is continuous)");
+			Assert::AreEqual(N - 1, last, L"an ahead picture never advances the history");
+			Assert::IsNull(Route4k::TermsMotionVerdict(true, true, false, N, N, haveLast, last), L"A after its ahead B: no false resync");
+			Assert::AreEqual(N, last, L"the drawn frame advances the history");
+			Assert::IsNull(Route4k::TermsMotionVerdict(true, true, true, N, N + 1, haveLast, last), L"B judged after A: valid");
+			Assert::AreEqual(N, last);
+			Assert::IsNotNull(Route4k::TermsMotionVerdict(true, true, true, N, N + 2, haveLast, last),
+				L"an ahead picture that is not the next frame is invalid, visibly");
+			Assert::IsNotNull(Route4k::TermsMotionVerdict(true, false, true, N, N + 1, haveLast, last),
+				L"no live estimate for B: invalid (the motion floor), visibly");
+			Assert::IsNotNull(Route4k::TermsMotionVerdict(false, true, true, N, N + 1, haveLast, last), L"vectors off");
+			bool h2 = true; uint64_t l2 = N - 3;
+			Assert::IsNotNull(Route4k::TermsMotionVerdict(true, true, true, N, N + 1, h2, l2),
+				L"a drop before the drawn frame invalidates its ahead B too");
+		}
+
 		// H3: the route's processing target is the processing raster fitted to the delivered raster (never the display size),
 		// derived per frame (no fixed ratio); display_fit is the selectable cheaper variant (the old behaviour).
 		BEGIN_TEST_METHOD_ATTRIBUTE(RouteTargetsTheProcessingRasterNotTheDisplay)

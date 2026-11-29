@@ -958,6 +958,47 @@ namespace VideoProcessorTest
 			Assert::IsTrue(def.adaptive.cnnResidualStabilise, L"M4 default: cnnResidualStabilise == true");
 		}
 
+		// Opus review 2026-11-29 M-2 (rule 24) + owner OD 11-29 ~09:00: ONE soft-default definition, Catmull-Rom, read by every
+		// placement. Before 3faede13f there were three code owners (ScalerPass.cpp DefaultAliasSafe, Route4k.h DefaultSafeFilter,
+		// the AdaptiveDownscale.h literal) and no token; observed red at 3faede13f (one definition, still hermite): the pins fail.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SoftDefaultIsCatmullRomAndOneTokenForEveryPlacement)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SoftDefaultIsCatmullRomAndOneTokenForEveryPlacement)
+		{
+			const ScalerKernels::Spec d = ScalerKernels::DefaultAliasSafe();
+			Assert::IsTrue(d.kind == ScalerKernels::Kind::CatmullRom && d.radius == 2 && std::fabs(d.B) < 1e-12 &&
+				std::fabs(d.C - 0.5) < 1e-12, L"the soft default is Catmull-Rom (bicubic B = 0, C = 0.5; owner OD 11-29 ~09:00)");
+			Assert::AreEqual(std::string("catmull_rom"), std::string(ScalerKernels::kDefaultAliasSafeToken));
+			ScalerKernels::Spec parsed;
+			Assert::IsTrue(ScalerKernels::ParseToken(ScalerKernels::kDefaultAliasSafeToken, parsed), L"the token is a table token");
+			auto same = [](const ScalerKernels::Spec& a, const ScalerKernels::Spec& b) {
+				return a.kind == b.kind && a.radius == b.radius && a.B == b.B && a.C == b.C;
+			};
+			Assert::IsTrue(same(parsed, d), L"DefaultAliasSafe() == ParseToken(kDefaultAliasSafeToken)");
+			// Every placement and every settings holder resolves the same token.
+			Assert::IsTrue(same(Route4k::Config().safeFilter, d), L"the 4K route's default alias-safe branch");
+			Assert::IsTrue(same(Route4k::DefaultSafeFilter(), d), L"Route4k::DefaultSafeFilter");
+			Assert::IsTrue(same(AdaptiveDownscale::Upscale().safeFilter, d), L"the end placement's default alias-safe branch");
+			Assert::IsTrue(same(AdaptiveDownscale::DefaultAliasSafeFilter(), d), L"AdaptiveDownscale::DefaultAliasSafeFilter");
+			Assert::AreEqual(std::string(ScalerKernels::kDefaultAliasSafeToken), AdaptiveDownscale::Settings().upscaleSafe,
+				L"AdaptiveDownscale::Settings default token");
+			const VpvRenderer::Fields def{};
+			Assert::AreEqual(std::string(ScalerKernels::kDefaultAliasSafeToken), def.upscaleSafe, L"VpvRenderer::Fields default token");
+			VpvRenderer::Fields orig{};
+			orig.pipelineOriginalPathway = true;
+			VpvRendererSettings::PostLoad(orig, false, nullptr);
+			Assert::AreEqual(std::string(ScalerKernels::kDefaultAliasSafeToken), orig.upscaleSafe, L"the Original-pathway value");
+			Assert::IsFalse(orig.adaptiveUpscale, L"Original keeps the hybrid off");
+			for (const auto& entry : OriginalPathway::Overrides())
+				if (std::strcmp(entry.key, "upscale_safe") == 0)
+					Assert::AreEqual(std::string(ScalerKernels::kDefaultAliasSafeToken), std::string(entry.value),
+						L"the OriginalPathway table row");
+			// Unchanged by decision: the hybrid stays off at both placements.
+			Assert::IsFalse(def.adaptiveUpscale, L"adaptive_upscale default OFF");
+			Assert::AreEqual(std::string("off"), def.upscaleRoute, L"upscale_route default off");
+		}
+
 		TEST_METHOD(B3RendererSettingsLifecycleOriginalResetAndDelta)
 		{
 			using namespace HybridUpscalerChainDetail;

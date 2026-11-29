@@ -481,6 +481,16 @@ namespace VideoProcessorTest
 			liveEdited.dejudderGate = "strict";
 			liveEdited.renderAheadUtilisation = 0.72;
 			liveEdited.renderAheadQueueCredit = !base.renderAheadQueueCredit;
+			// C2 (Gemini 11-29 s3 invariant): every scaler key the rebase moved or added stays in 1:1 CopyLive / Fingerprint parity.
+			liveEdited.adaptiveUpscale = !base.adaptiveUpscale;
+			liveEdited.adaptiveUpscaleWBase = 0.6;
+			liveEdited.adaptiveUpscaleSuperresScale = !base.adaptiveUpscaleSuperresScale;
+			liveEdited.upscaleLight = "gamma";
+			liveEdited.upscaleRoute = "rebased_only";
+			liveEdited.upscaleRouteTarget = "display_fit";
+			liveEdited.upscaleSharp = "lanczos4";
+			liveEdited.upscaleSafe = "mitchell";
+			liveEdited.upscaleSharpAntiring = 0.3;
 
 			VpvRenderer::Fields copied = base;
 			VpvRendererSettings::CopyLive(copied, liveEdited);
