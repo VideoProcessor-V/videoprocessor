@@ -286,6 +286,9 @@ namespace
 	{
 		const FrameData* fd = nullptr;
 		const CellMotionField* mf = nullptr;
+		// TD lead 5 (11-29): the warp cache is keyed by (t, reference, kind); a reference warped with a DIFFERENT field (the U14
+		// composed field of +rsCarry*) must not share the direct-field entry: fieldTag 1 = composed (cache kind + 16).
+		int fieldTag = 0;
 	};
 
 	// Per-frame cache shared by the oracle arms (several arms use the same references): warped references with their
@@ -345,7 +348,7 @@ namespace
 	{
 		const int cellPx = kCanonicalBlockPx;
 		const int cw = (cur.recvY.w + cellPx - 1) / cellPx, ch = (cur.recvY.h + cellPx - 1) / cellPx;
-		return cache.Warp(cur.idx, ri.fd->idx, (clean ? 0 : 1) + (cfg.enableSmoothWarpVectors ? 8 : 0), [&](WarpOut& o)
+		return cache.Warp(cur.idx, ri.fd->idx, (clean ? 0 : 1) + (cfg.enableSmoothWarpVectors ? 8 : 0) + 16 * ri.fieldTag, [&](WarpOut& o)
 		{
 			const ActiveRect active = ActiveRect::Full(cur.recvY.w, cur.recvY.h);
 			WarpCleanReference(clean ? ri.fd->clean : ri.fd->recvY, clean ? cur.clean : cur.recvY, active, ri.mf->vx, ri.mf->vy, cw, ch, cellPx,
@@ -671,7 +674,7 @@ namespace
 			for (const RefIn& ri : refsIn)
 			{
 				if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(cw, ch)) continue;
-				refs.emplace_back(cache.Warp(cur.idx, ri.fd->idx, 2 + plane + (cfg.enableSmoothWarpVectors ? 8 : 0), [&](WarpOut& o)
+				refs.emplace_back(cache.Warp(cur.idx, ri.fd->idx, 2 + plane + (cfg.enableSmoothWarpVectors ? 8 : 0) + 16 * ri.fieldTag, [&](WarpOut& o)
 				{
 					std::vector<double> hx(ri.mf->vx.size()), hy(ri.mf->vy.size());
 					for (size_t i = 0; i < hx.size(); ++i) { hx[i] = 0.5 * ri.mf->vx[i]; hy[i] = 0.5 * ri.mf->vy[i]; }
@@ -2517,7 +2520,7 @@ int main(int argc, char** argv)
 						if (e.second) { const auto itc = composedByOffset.find(t - e.first); if (itc != composedByOffset.end()) mf = &itc->second; else ++a.nOxComposedMissing; }
 						else mf = motionGet(t, e.first);
 						if (mf == nullptr || !ring.count(e.first)) continue;
-						rin.push_back(RefIn{ ring.at(e.first).get(), mf });
+						rin.push_back(RefIn{ ring.at(e.first).get(), mf, e.second ? 1 : 0 });
 						row += "," + std::to_string(e.first) + (e.second ? ":c" : ":d");
 					}
 					if (inWin)
