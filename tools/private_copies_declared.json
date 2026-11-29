@@ -1,0 +1,61 @@
+{
+ "note": "Rule t of tools/check_private_copies.py (W6 fix B2, coordinator 11-29): VP-V test functions that are deliberate copies of a Bill test helper. Each entry needs a ruling (decision). An undeclared copy fails --strict; never add an entry to make the checker pass.",
+ "declared": [
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "readBytes",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:402 readBytes",
+   "branch": "r2/w6-fix-a2-defaults (W6 fix A2)",
+   "reason": "A2's tests moved out of Bill's ConfigEditorWindowTests.cpp as a pure move; the helper is copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "requireControl",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:438 requireControl",
+   "branch": "r2/w6-fix-a2-defaults (W6 fix A2)",
+   "reason": "A2's tests moved out of Bill's ConfigEditorWindowTests.cpp as a pure move; the helper is copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "selectData",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:446 selectData",
+   "branch": "r2/w6-fix-a2-defaults (W6 fix A2)",
+   "reason": "A2's tests moved out of Bill's ConfigEditorWindowTests.cpp as a pure move; the helper is copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "RendererValidatedKeys",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:11099 RendererValidatedKeys",
+   "branch": "r2/td-settings (TD A2; VpvConfigTests.cpp:1911 there)",
+   "reason": "TD A2's coverage test needs Bill's renderer-validated key list; copied because Bill's own tests still use the original (recorded in the file's header comment, :1895 on that branch)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "CoverageSource",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:11129 CoverageSource",
+   "branch": "r2/td-settings (TD A2; VpvConfigTests.cpp:1941 there; a struct, so rule t's function matcher reports the entry as not found)",
+   "reason": "TD A2's coverage test needs Bill's coverage source table; copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "CoverageSources",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:11130 CoverageSources",
+   "branch": "r2/td-settings (TD A2; VpvConfigTests.cpp:1942 there)",
+   "reason": "TD A2's coverage test needs Bill's coverage source table; copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "CoverageAllowList",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:11172 CoverageAllowList",
+   "branch": "r2/td-settings (TD A2; VpvConfigTests.cpp:1984 there)",
+   "reason": "TD A2's coverage test needs Bill's coverage allow-list; copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  }
+ ]
+}
