@@ -546,6 +546,47 @@ public:
 		Assert::AreEqual(1, rA.selectorSkipped[static_cast<size_t>(RefSkipReason::Self)]);
 	}
 
+	TEST_METHOD(RefSelEngine_AlignedSharpness_NearestPastPeakElseVisible)
+	{
+		using namespace TdV2RefSelectorNs;
+		const Scene sc;
+		Config cfg = SceneConfig();
+		cfg.refSelectorPolicy = RefSelectorPolicy::Neighbours2;
+		{
+			// t-1 and t+1 are B frames: no past peak slot -> aligned sharpness not measured, visibly.
+			FrameProcessInput in = SceneInput(sc);
+			AddNb(in, sc.refA, sc.still, RefSide::Past, 1);
+			AddNb(in, sc.refB, sc.still, RefSide::Future, 1);
+			TdV2ReferenceEngine e(cfg);
+			StandInRegistry si;
+			const FrameProcessResult r = e.ProcessFrame(in, &si);
+			Assert::AreEqual(static_cast<size_t>(2), r.activeRefCount);
+			Assert::IsFalse(r.alignedSharpnessFromNeighbourPeak);
+			Assert::IsTrue(si.IsActive(StandInKind::AlignedSharpnessNoPastPeak), L"no past peak: visible");
+		}
+		{
+			// t-1 is itself a peak: the measurement uses it.
+			FrameProcessInput in = SceneInput(sc);
+			AddNb(in, sc.refA, sc.still, RefSide::Past, 1);
+			in.neighbours.back().kind = RefKind::Peak;
+			AddNb(in, sc.refB, sc.still, RefSide::Future, 1);
+			TdV2ReferenceEngine e(cfg);
+			StandInRegistry si;
+			const FrameProcessResult r = e.ProcessFrame(in, &si);
+			Assert::IsTrue(r.alignedSharpnessFromNeighbourPeak, L"nearest past slot of kind Peak");
+			Assert::IsFalse(si.IsActive(StandInKind::AlignedSharpnessNoPastPeak));
+		}
+		{
+			// Peaks policy: today's behaviour (no new stand-in without a prev peak).
+			FrameProcessInput in = SceneInput(sc);
+			SetRef(in.nextPeak, sc.refB, sc.still, 1);
+			TdV2ReferenceEngine e(SceneConfig());
+			StandInRegistry si;
+			e.ProcessFrame(in, &si);
+			Assert::IsFalse(si.IsActive(StandInKind::AlignedSharpnessNoPastPeak), L"Peaks: unchanged");
+		}
+	}
+
 	TEST_METHOD(RefSelEngine_Peaks4_FourSlotsAndGeneralPartner)
 	{
 		using namespace TdV2RefSelectorNs;

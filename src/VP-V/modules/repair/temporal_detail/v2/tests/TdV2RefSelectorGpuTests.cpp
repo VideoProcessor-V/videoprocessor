@@ -16,6 +16,7 @@
 #include <libplacebo/log.h>
 
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2RefSelector.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
@@ -46,6 +47,48 @@ namespace TdV2RefSelectorGpuNs
 	constexpr int kCw = kW / kCellPx;
 	constexpr int kCh = kH / kCellPx;
 	constexpr double kLumaParityTol = 1e-3; // the TD v2 luma CPU/GPU parity contract (TdV2GpuWarpTests)
+	constexpr double kChromaParityTol = 1e-2; // the TD v2 chroma CPU/GPU parity contract (TdV2FableEstimatorTests)
+
+	// Chroma scene: 4:2:0 coded = delivered; quantised valley, low-error neighbours t-1, t+1, t+2 with still luma motion.
+	struct ChromaScene
+	{
+		TdV2Plane valCb = Noisy(kW / 2, kH / 2, 11u, 3.0, 16.0, 512.0);
+		TdV2Plane valCr = Noisy(kW / 2, kH / 2, 12u, 3.0, 16.0, 500.0);
+		TdV2Plane rCb[3] = { Noisy(kW / 2, kH / 2, 13u, 0.5, 0.0, 512.0), Noisy(kW / 2, kH / 2, 14u, 0.5, 0.0, 512.0), Noisy(kW / 2, kH / 2, 17u, 0.5, 0.0, 512.0) };
+		TdV2Plane rCr[3] = { Noisy(kW / 2, kH / 2, 15u, 0.5, 0.0, 500.0), Noisy(kW / 2, kH / 2, 16u, 0.5, 0.0, 500.0), Noisy(kW / 2, kH / 2, 18u, 0.5, 0.0, 500.0) };
+		CellMotionField still = CellMotionField::Uniform(kCw, kCh, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+	};
+
+	static ChromaProcessInput ChromaInput(const ChromaScene& sc, int nNeighbours)
+	{
+		ChromaProcessInput in;
+		in.seq = 10u;
+		in.deliveredFormat = DeliveredChromaFormat::Yuv420;
+		in.codedSubsampling = ChromaSubsampling::Yuv420;
+		in.gridStatus = ChromaGridStatus::Identified;
+		in.lumaW = kW;
+		in.lumaH = kH;
+		in.receivedCb = sc.valCb;
+		in.receivedCr = sc.valCr;
+		in.hasCleanSplit = true;
+		in.cleanCb = sc.valCb;
+		in.cleanCr = sc.valCr;
+		in.hasStepPrior = true;
+		in.estimatedStepDelta = 16.0;
+		const RefSide sides[3] = { RefSide::Past, RefSide::Future, RefSide::Future };
+		const int spans[3] = { 1, 1, 2 };
+		for (int i = 0; i < nNeighbours && i < 3; ++i)
+		{
+			ChromaProcessInput::ChromaNeighbourInput nb;
+			nb.ref.cleanCb = &sc.rCb[i];
+			nb.ref.cleanCr = &sc.rCr[i];
+			nb.ref.lumaMotion = &sc.still;
+			nb.ref.frameSpan = spans[i];
+			nb.side = sides[i];
+			in.neighbours.push_back(nb);
+		}
+		return in;
+	}
 
 	static std::wstring Msg(const char* fmt, ...)
 	{
@@ -328,6 +371,40 @@ public:
 		const GpuProcessResult r1 = g1.engine.ProcessFrame(ctx.gpu, ctx.dispatch, ext, nullptr, nullptr);
 		Assert::IsTrue(r0.outputY.v == r1.outputY.v, L"GPU Peaks: the new inputs are not read (byte-identical)");
 		AssertParity(ctx, cfg, ext, "Peaks defaults");
+	}
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(RefSelChromaGpu_SameAsLumaMatchesCpu)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(RefSelChromaGpu_SameAsLumaMatchesCpu)
+	{
+		using namespace TdV2RefSelectorGpuNs;
+		WarpCtx ctx;
+		const ChromaScene sc;
+		struct Case { RefSelectorPolicy policy; int n; const char* label; };
+		const Case cases[] = { { RefSelectorPolicy::Neighbours2, 2, "chroma Neighbours2 K2" }, { RefSelectorPolicy::Adj4, 3, "chroma Adj4 K3" } };
+		for (const Case& cs : cases)
+		{
+			Config cfg = SceneConfig();
+			cfg.refSelectorPolicy = cs.policy;
+			cfg.chromaRefSelectorPolicy = ChromaRefSelectorPolicy::SameAsLuma;
+			const ChromaProcessInput in = ChromaInput(sc, cs.n);
+			TdV2ChromaEngine cpuEng(cfg);
+			StandInRegistry cpuSi, gpuSi;
+			const ChromaProcessResult cpu = cpuEng.ProcessFrame(in, &cpuSi);
+			TdV2ChromaGpuEngine gpuEng(cfg);
+			const ChromaGpuProcessResult gpu = gpuEng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, in, nullptr, &gpuSi);
+			gpuEng.Release(ctx.gpu);
+			Assert::IsTrue(gpu.succeeded, Msg("%s: GPU chroma failed", cs.label).c_str());
+			Assert::AreEqual(cpu.activeRefCount, gpu.activeRefCount, Msg("%s: activeRefCount", cs.label).c_str());
+			Assert::AreEqual(static_cast<size_t>(cs.n), cpu.activeRefCount, Msg("%s: the selected neighbours", cs.label).c_str());
+			for (StandInKind kind : { StandInKind::RefSelectorActive, StandInKind::RefSelectorCandidateSkipped })
+				Assert::AreEqual(cpuSi.IsActive(kind), gpuSi.IsActive(kind), Msg("%s: stand-in %d parity", cs.label, static_cast<int>(kind)).c_str());
+			const double dCb = MaxAbsDiff(cpu.codedDeltaCb, gpu.codedDeltaCb);
+			const double dCr = MaxAbsDiff(cpu.codedDeltaCr, gpu.codedDeltaCr);
+			Assert::IsTrue(dCb <= kChromaParityTol && dCr <= kChromaParityTol,
+				Msg("%s: coded delta |GPU-CPU| Cb %.6f Cr %.6f (tol %.0e)", cs.label, dCb, dCr, kChromaParityTol).c_str());
+		}
 	}
 
 	TEST_METHOD(RefSelChroma_SameAsLumaTakesTheLumaSelector)
