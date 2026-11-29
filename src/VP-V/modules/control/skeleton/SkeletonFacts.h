@@ -182,8 +182,7 @@ namespace Vpv
 			// is never changed. An empty consumer list raises nothing (no consumer, nothing on). Any thread.
 			// Default (an implementer without lanes): the plain declaration.
 			virtual void SetRaisingExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
-				const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& /*reason*/)
-			{ SetExternalDemand(host, owner, consumers, publishedOutside); }
+				const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& /*reason*/) { SetExternalDemand(host, owner, consumers, publishedOutside); }
 			// The CURRENT lease of the host's lane for `product` (AnalysisLane::Lease: the product's bytes ring added), for a component that
 			// publishes a product it declared publishedOutside (the camera's on-time P7). Any thread. EMPTY (no table) when the host has no
 			// lane (analysis_lane off, no source yet) or the graph does not hold the product: the caller uses its own path, visibly.
