@@ -6103,9 +6103,10 @@ namespace Tests
 			// GpuAttribution::Global() at the start of each Run()) with the detectors on (VP_DEBUG_COMPUTE_ONCE=1, read
 			// by the renderer DLL's own copy of ComputeOnce.h when it first checks the flag: run this test in its own
 			// vstest process):
-			//   Leg 1 (default-chain, skipped in baseline mode): zero config overrides (W6-1 S-3a defaults:
-			//     analysis_lane=on with P-11 demand-raising frame_analysis_store + resync FrameSeal; skeleton_gpu_gap
-			//     stays off); verifies U3,U8,U10 counted with zero duplicates/gaps/unattributed/hidden-copies.
+			//   Leg 1 (default-chain, skipped in baseline mode): only analysis_lane=on (OD 11-29 (1): the lane is off by
+			//     default until camera acceptance, so the S-3a lane chain is stated explicitly; P-11 demand-raises
+			//     frame_analysis_store + resync FrameSeal; skeleton_gpu_gap stays off); verifies U3,U8,U10 counted with
+			//     zero duplicates/gaps/unattributed/hidden-copies.
 			//   Leg 2 (lane-on): enables analysis_lane/frame_analysis_store/resync_event/skeleton_gpu_gap to exercise the
 			//     full shared lane (U3,U4,U6,U7,U8,U9,U10) with zero duplicates, zero gpu-unattributed, zero gaps, and zero
 			//     CPU/GPU hidden copies.
@@ -6225,14 +6226,14 @@ namespace Tests
 				Assert::AreEqual(0LL, gpuHidden, (wTagPrefix + L"GPU hidden copies of shared units: see the gpu HIDDEN-COPY lines").c_str());
 			};
 
-			// Leg 1 - True Default-Config Chain (zero overrides; skipped in baseline mode).
-			// Under W6-1 S-3a, analysis_lane defaults ON (SkeletonSettings.h:8) and P-11 demand-raises
-			// frame_analysis_store + ResyncExtension FrameSeal while skeleton_gpu_gap stays OFF (SkeletonSettings.h:13).
+			// Leg 1 - S-3a lane chain over the defaults (skipped in baseline mode). OD 11-29 (1): analysis_lane is OFF by
+			// default until camera acceptance, so this leg states analysis_lane=on (its only override); P-11 then
+			// demand-raises frame_analysis_store + ResyncExtension FrameSeal while skeleton_gpu_gap stays OFF.
 			if (!baseline)
 			{
-				const RunResult rDefault = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "", false, &plan);
+				const RunResult rDefault = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "[vpv.skeleton]\nanalysis_lane: on\n", false, &plan);
 				parseAndAssertLeg(rDefault, "default-chain", "U3,U8,U10",
-					"== compute-once [default-chain] expected units: U3,U8,U10 (true defaults: analysis_lane=on via S-3a + P-11 demand-raising; skeleton_gpu_gap=off)\n",
+					"== compute-once [default-chain] expected units: U3,U8,U10 (defaults + analysis_lane=on (OD 11-29 (1)) via S-3a + P-11 demand-raising; skeleton_gpu_gap=off)\n",
 					false);
 			}
 
