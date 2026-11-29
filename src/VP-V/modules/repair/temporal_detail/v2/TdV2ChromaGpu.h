@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Temporal Detail v2 â€” SOTA #3: Fused RG32F GPU Coded-Grid Chroma Fusion Compute Pipeline
+// Temporal Detail v2 — SOTA #3: Fused RG32F GPU Coded-Grid Chroma Fusion Compute Pipeline
 // Modular header (zero bloat in TdV2Gpu.h) operating on packed RG32F (Cb, Cr) at the exact coded
 // chroma grid (cW x cH):
 //   - 4:2:0 coded -> 1/2 x 1/2 = 1/4 luma pixels (~0.3 ms on RTX 3090, ~0.8 ms on RTX 3050 Ti)
@@ -4280,7 +4280,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 
 	struct ChromaGpuOutput
 	{
-		// Signed coded-grid chroma delta output (cW x cH RG32F, storable â€” required when Mode != Off).
+		// Signed coded-grid chroma delta output (cW x cH RG32F, storable — required when Mode != Off).
 		pl_tex outCodedDeltaTex = nullptr;
 
 		// Optional zero-copy delivered apply outputs (ZERO CPU roundtrip in live playback!):
@@ -4543,7 +4543,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				pushOrMergeReq(ucHalfW, ucHalfH, lFmt, 5u);
 			else
 				pushOrMergeReq(ucW, ucH, lFmt, 4u);
-			// Coded-grid RGBA32F (5 â€” dead bandTmpCr eliminated, freeing 33-133 MiB!): curMH, refMH[0..2], bandTmpCb
+			// Coded-grid RGBA32F (5 — dead bandTmpCr eliminated, freeing 33-133 MiB!): curMH, refMH[0..2], bandTmpCb
 			pushOrMergeReq(ucW, ucH, VpSkeleton::TexFormat::RGBA32F, 5u);
 			// Coded-grid R16 (2): refFlags[0..1]
 			pushOrMergeReq(ucW, ucH, VpSkeleton::TexFormat::R16, 2u);
@@ -5176,7 +5176,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			const float uKb = static_cast<float>(in.matrix.kb);
 			const float uMidCodeAnchor = static_cast<float>(std::ldexp(1.0, cfg_.sourceBits - 1));
 
-			// H2 + HIGH-2: Persistent GPU chroma anchor snapshot helper â€” allows post-cut frame 0 I-frame seeding
+			// H2 + HIGH-2: Persistent GPU chroma anchor snapshot helper — allows post-cut frame 0 I-frame seeding
 			// (effFadeKeep > 0.0 && !isFadeActive) and supports BOTH cW x cH AND dW x dH cleanUvTex (reducing on-the-fly if needed)!
 			auto updateChromaAnchor = [&](int& dispCount, pl_tex snapshotSrcTex) -> bool
 			{

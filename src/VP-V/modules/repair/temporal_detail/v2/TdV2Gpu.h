@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Temporal Detail v2 Ã¢â‚¬â€ Stage TD-S5 + TD-S5-OPT (2026-11-23_TD-consolidated-plan.md s3.2 TD-S5):
+// Temporal Detail v2 — Stage TD-S5 + TD-S5-OPT (2026-11-23_TD-consolidated-plan.md s3.2 TD-S5):
 // Optimized libplacebo Compute Dispatch Wrapper & WARP-Testable GPU Engine:
 //   - Mirrors TdV2ReferenceEngine (TD-S3), TdV2BlendMath (TD-S1), and TdV2Chroma apply (TD-S4)
 //     across 4 optimized compute stages ("td_v2_p1_*", "td_v2_p2a_*", "td_v2_p2b_*", "td_v2_p3_*", "td_v2_p4_*")
@@ -10,7 +10,7 @@
 //       1. LDS-tiled single-loop separable blurs (kPass1BandH / kPass1BandV, FP32)
 //       2. 2-stage coalesced LDS cell reduction + fused Focus Guard (kPass2CellStats -> kPass2MergeAndSolve, Chan-Pebay merge, FP32)
 //       3. Compact Preset::RealTime band storage (SC-05 trade-off: half-res 2x2 area-reduced FP32 RG32F (L,D3) via U2 HalfSigma
-//          + full-res FP32 RG32F (M,H); ALL band storage & moment inputs stay strictly FP32 per plan L60 Ã¢â‚¬â€ never FP16!
+//          + full-res FP32 RG32F (M,H); ALL band storage & moment inputs stay strictly FP32 per plan L60 — never FP16!
 //          Preset::Reference retains full-res RGBA32F parity <= 1e-3 10-bit codes)
 //       4. Single-dispatch fused Pass 4 (kPass4FusedApplyGuard: 5 dispatches -> 1, eliminates ownGrain/candOut/guardFine scratch;
 //          Mode::Shadow skips out_y imageStore completely)
@@ -22,9 +22,9 @@
 //   - Shared ScratchArena (kArenaScope = 0x0402, kArenaOwner = "temporal_detail_v2", Tier::T1):
 //     acquires ALL per-frame intermediate GPU scratch textures via RAII ArenaScopeGuard.
 //     Any arena shortage fails visibly (scratchShort = true, StandInKind::GpuScratchShortage,
-//     carry reset, succeeded = false Ã¢â‚¬â€ ZERO silent fallback to private textures!).
+//     carry reset, succeeded = false — ZERO silent fallback to private textures!).
 //   - VRAM governor declaration via MakeVramUser() under VpSkeleton::kUserTemporalDetail.
-//   - Persistent GPU carryCleanTex_ (strictly grain-free Ã¢â‚¬â€ NEVER receives Layer-4 add-back),
+//   - Persistent GPU carryCleanTex_ (strictly grain-free — NEVER receives Layer-4 add-back),
 //     reset cleanly on cut / span-invalid / resolution change / scratch shortage / Release(gpu).
 //
 // Header-only, C++14/17, no Windows headers.
@@ -850,7 +850,7 @@ namespace Gpu
 			return ArenaRequests(gpu, w, h, cfg.cellPx, BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg));
 		}
 
-		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth Ã¢â‚¬â€ zero drift!).
+		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth — zero drift!).
 		static uint64_t EstimatedScratchVramBytes(
 			int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
 			bool useNorm16Bands = false)
@@ -916,7 +916,7 @@ namespace Gpu
 		// Persistent TD-owned VRAM bytes at w x h (persistent carryCleanTex_ + all 8 persistent cell-grid IO/output
 		// textures + Reference CPU staging/readback or RealTime fallback internal outputs + optional cached chroma).
 		// Strictly excludes ArenaRequests scratch textures (budgeted separately under kUserScratchArena /
-		// kUserScratchArenaExtra Ã¢â‚¬â€ zero double-counting!).
+		// kUserScratchArenaExtra — zero double-counting!).
 		// Note (LOW-1): Preset::RealTime targets zero-copy ProcessFrameGpu; callers invoking CPU-staging ProcessFrame
 		// under Preset::RealTime pass includeCpuStagingInputs = true to budget engine-owned in*Tex_ staging planes too.
 		static uint64_t EstimatedPersistentVramBytes(
@@ -5500,7 +5500,7 @@ namespace Gpu
 
 			// ---- PASS 3A: Spatial-Only Weight Interpolation + 3-Sigma Huber Taper + Honest Output Limit (TD-U3) ----
 			// Hardware-profiled RTX 3050 Ti optimal: separate p3_blend_bound (2,468 B default-OFF LDS = 100% SM occupancy!)
-			// + p4_fused_apply_guard (6,856 B LDS when sameCleanRec = 4 WGs/SM!) Ã¢â‚¬â€ zero 22x22 halo blend duplication!
+			// + p4_fused_apply_guard (6,856 B LDS when sameCleanRec = 4 WGs/SM!) — zero 22x22 halo blend duplication!
 			const bool runSmoothGuard = cfg_.enableSmoothLayer4Guard && cfg_.ModifiesPixels() && !cfg_.realTimeLmOnly;
 			{
 				const bool enableDpbEnvClamp = cfg_.enableDpbDetailBankV2 && cfg_.enableDpbNeighborhoodEnvelopeClamp;
