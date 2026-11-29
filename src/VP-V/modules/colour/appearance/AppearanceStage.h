@@ -171,7 +171,7 @@ namespace AppearanceStage
 		p.push_back({ "apx_gamma", in.outputGamma });
 		p.push_back({ "apx_trc_kind", static_cast<double>(in.transferKind) });
 		p.push_back({ "apx_trc_param", in.transferParam });
-		p.push_back({ "apx_knee", std::min(0.5, std::max(0.0, in.toeKnee)) });   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
+		p.push_back({ "apx_knee", (std::min)(0.5, (std::max)(0.0, in.toeKnee)) });   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
 		for (int i = 0; i < 9; ++i)
 			p.push_back({ mat[i], in.rgbToXyz[i] });
 		// NIT 1: the inverse is published so the shader does not invert per pixel. Singular: the BT.709 inverse.
