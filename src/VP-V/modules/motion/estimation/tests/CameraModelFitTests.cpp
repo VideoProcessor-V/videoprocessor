@@ -1955,8 +1955,13 @@ namespace VideoProcessorTest
 				objUs[kIters / 2], objUs[(kIters * 95) / 100],
 				static_cast<unsigned long long>(corpusHash));
 			Logger::WriteMessage(report);
-			// Baseline corpus digest derived from untouched 69c96794a BEFORE MC-CPU-CAMERA production changes.
-			const uint64_t kExpectedCorpusHash = 0x683d01c44f33adb6ull;
+			// Baseline corpus digest derived from untouched 69c96794a BEFORE MC-CPU-CAMERA production changes (0x683d01c44f33adb6).
+			// Re-pinned in camera fix round 4 (WAIVER-CAM-MCCPU-REPIN): 8cab54c80 (W23-A3 CE-WATER) is the only commit since the pin
+			// that changes this corpus (bisected over the 73 fitter commits). Every decision is identical (valid, reason, verdict flags,
+			// model type and parameters, final-refine cells, objects); the digest moved because that commit computes the new C4 signal
+			// dynSpatial (hashed here, 0 before it existed) and its temporal floor moves three water-field and three mover confidences
+			// by at most 0.0011, none across a verdict line. Evidence: camera fix FIX log, round 4.
+			const uint64_t kExpectedCorpusHash = 0x0d193db237fb5659ull;
 			Assert::AreEqual(kExpectedCorpusHash, corpusHash, L"MC-CPU-CAMERA frozen corpus decision/record bit-equality regression");
 		}
 	};
