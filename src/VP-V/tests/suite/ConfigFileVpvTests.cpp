@@ -396,7 +396,7 @@ namespace VideoProcessorTest
         // their replacements, and every other key is untouched.
         TEST_METHOD(RetiredRendererSettingsMigrate)
         {
-            for (const char* key : { "fix_scene_cooldown", "dejudder_picture_area", "dither_vectors_new_frame" })
+            for (const char* key : { "fix_scene_cooldown", "dejudder_picture_area", "dither_vectors_new_frame", "preserve_extended_range" })
                 Assert::IsNotNull(RetiredSettings::FindKey(key), std::wstring(key, key + strlen(key)).c_str());
             for (const char* key : { "native_rgb_ingest", "capture_path", "optical_flow", "dejudder_warp_stage" })
                 Assert::IsNull(RetiredSettings::FindKey(key), std::wstring(key, key + strlen(key)).c_str());
@@ -1115,8 +1115,9 @@ namespace VideoProcessorTest
                 Case{ "adaptive_upscale", "on", true }, Case{ "adaptive_upscale", "auto", false },
                 Case{ "adaptive_upscale_w_base", "0.8", true }, Case{ "adaptive_upscale_w_base", "1.5", false },
                 Case{ "adaptive_upscale_superres_scale", "off", true },
+                // A2 (OD 11-15 12:20): retired - any value loads (RetiredSettings.h), BTB/WTW always kept on VP-V.
                 Case{ "preserve_extended_range", "on", true }, Case{ "preserve_extended_range", "off", true },
-                Case{ "preserve_extended_range", "auto", false },
+                Case{ "preserve_extended_range", "auto", true },
                 Case{ "sdr_tone_shape", "knee", true }, Case{ "sdr_tone_shape", "on", false },
                 Case{ "sdr_white_headroom", "0.15", true }, Case{ "sdr_white_headroom", "0.6", false },
                 Case{ "sdr_knee_start", "0.8", true }, Case{ "sdr_knee_start", "0.3", false },
