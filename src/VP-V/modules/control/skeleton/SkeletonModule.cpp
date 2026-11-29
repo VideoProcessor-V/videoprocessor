@@ -2068,7 +2068,7 @@ namespace Vpv
 			const uint64_t raiseVer = raiseVersion_.load(std::memory_order_acquire);
 			const bool raiseBlocked = s.originalPathway || originalNow || RecordedPathway(host) == 1;
 			if (raiseBlocked)
-				s.originalPathway = true;   // W6-1 (S-3a): Original stays off across GpuCreated/Reconcile even with analysis_lane default On
+				s.originalPathway = true;   // W6-1 (S-3a): Original stays off across GpuCreated/Reconcile even with analysis_lane=on
 			const std::string raise = raiseBlocked ? std::string() : RaiseReasonOf(host);
 			const bool raisedWantsGpu = !raiseBlocked && RaisingWantsGpuOf(host);
 			std::string laneRaise;
