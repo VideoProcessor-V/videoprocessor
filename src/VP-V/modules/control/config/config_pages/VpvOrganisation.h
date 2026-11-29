@@ -199,7 +199,8 @@ namespace Vpv
 			{ "colour", "dv", "Display mapping", "How Dolby Vision pictures are mapped to your display. VP's mapping is an approximation of Dolby's, not certified; Original uses libplacebo's own mapping.", false, false, {
 				{ K::Toggle, "dv_display_mapping" }, { K::Toggle, "dv_trims" }, { K::Row, "dv_tone_mapping" }, { K::Row, "dv_post_decode_deband" } } },
 			{ "colour", "range", "Range and precision", "Keeps every value the source carries.", false, false, {
-				{ K::Toggle, "preserve_extended_range" }, { K::Elsewhere, "fbo_float32" },
+				{ K::Note, "Below-black and above-white (BTB/WTW) are always kept on the VP-V pathway (no off switch; cost +, under "
+					"0.5 ms at the 4K30 reference). A clipped frame is listed under Fallbacks engaged." }, { K::Elsewhere, "fbo_float32" },
 				{ K::Note, "Full precision (32-bit float intermediates) is chosen once for every tier, on the Overview tab." } } },
 			{ "colour", "sdr", "SDR tone shape", "A gentle highlight knee for SDR sources.", false, false, {
 				{ K::Toggle, "sdr_tone_shape" } } },

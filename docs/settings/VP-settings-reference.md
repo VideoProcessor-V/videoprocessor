@@ -340,7 +340,7 @@ kept (owner rule). Stage 13 appearance is planned.*
 
 | Key | What it does | Why it exists | Default |
 |---|---|---|---|
-| `preserve_extended_range` | Keeps SDR detail below video black and above video white through scaling and colour conversion. | Upstream libplacebo clips it; the owner requires both kept in all cases. | on |
+| `preserve_extended_range` | RETIRED (owner 2026-11-15): below-black and above-white are always kept on the VP-V pathway; an old file's value loads and is ignored. | Upstream libplacebo clips it; the owner requires both kept in all cases, with no off switch. | always kept |
 | `extended_range_more_cases` (under test) | The same for BT.1886/sRGB curves, wide-gamut SDR, a LUT and HDR. | Covers the remaining paths. | on |
 | `sdr_tone_shape` | SDR on an SDR projector: highlights roll off softly toward peak (the shape tone-mapped HDR has). Nothing is created above the master's white. | SDR highlights clip harshly on a projector. | off |
 | `sdr_white_headroom`, `sdr_knee_start`, `sdr_knee_strength`, `sdr_contrast_recovery` | Where reference white sits below peak, and the knee's shape. | Tunes the tone shape. | 0 / 0.80 / 0.5 / auto |

@@ -46,7 +46,6 @@ namespace Vpv
             t.defaults.push_back({ "capture_upload", "auto" });
             t.defaults.push_back({ "native_rgb_ingest", "on" });
             t.defaults.push_back({ "dv_tunnel_gpu_unpack", "on" });
-            t.defaults.push_back({ "preserve_extended_range", "on" });
             t.defaults.push_back({ "sdr_tone_shape", "off" });
             t.defaults.push_back({ "source_range", "auto" });
             t.defaults.push_back({ "dv_display_mapping", "vp" });
@@ -282,7 +281,6 @@ namespace Vpv
                 u.slotIds.push_back("colour.dm_trims");
                 u.toggles.push_back({ "dv_display_mapping", "Dolby Vision display mapping", { "vp", "original" }, "colour.dm_curve" });
                 u.toggles.push_back({ "dv_trims", "Dolby-style trims for your display (approximation)", { "on", "off" }, "colour.dm_trims" });
-                u.toggles.push_back({ "preserve_extended_range", "Keep below-black and above-white (SDR)", { "on", "off" }, "colour.extended_range" });
                 u.toggles.push_back({ "sdr_tone_shape", "SDR tone shape", { "off", "knee" }, "colour.sdr_tone_shape" });
                 u.toggles.push_back({ "fbo_float32", "Full precision for every tier (32-bit float intermediates)", { "auto", "on", "off" }, "colour.tone_gamut" });
                 u.toggles.push_back({ "ambient_adapt", "Room-light adaptation (experimental)", { "on", "off" }, "colour.appearance" });

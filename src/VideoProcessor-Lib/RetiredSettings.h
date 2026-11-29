@@ -25,6 +25,7 @@ namespace RetiredSettings
 			{ "dejudder_picture_area", "the matcher's statistics always cover the picture only (black bars held)" },
 			{ "dither_vectors_new_frame", "a new frame's dither always takes the de-judder's motion when it is valid "
 				"(its own search otherwise)" },
+			{ "preserve_extended_range", "BTB/WTW are always kept on the VP-V pathway (owner 2026-11-15 12:20: no off switch)" },
 		};
 		for (const Key& entry : keys)
 			if (key == entry.key) return &entry;

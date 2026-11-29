@@ -2665,17 +2665,8 @@ namespace Vpv
         debandGrain->setToolTip(QStringLiteral(
             "Off (default): libplacebo's debanding adds no synthetic grain - VP's dither does that job and the "
             "film's own grain is left as it is. On: libplacebo's grain is added as before 2026-10-17."));
-        auto* extendedRange = addChoice(QStringLiteral("Keep below-black and above-white (SDR)"),
-            QStringLiteral("preserve_extended_range"), { QStringLiteral("on"), QStringLiteral("off") });
-        extendedRange->setToolTip(QStringLiteral(
-            "Keeps SDR picture detail below video black and above video white through scaling and "
-            "the colour conversion, which otherwise clip it. Needs pure-power gammas (1.8 to 2.8) on "
-            "the source and the output, a BT.709 source and no calibration LUT; it turns itself off "
-            "otherwise and for HDR. On by default (owner: keep below-black and above-white). To reach the "
-            "projector they also need limited output range (Color profile: output range limited, with output "
-            "gamma 2.4). Off: libplacebo's standard path (clips them). Works with deinterlacing; libplacebo smooth motion "
-            "clips below-black on blended refreshes (libplacebo limitation) - VP's own motion engine keeps both."));
-        MarkGpuCost(form, extendedRange, 1);
+        // A2 (OD 11-15 12:20, OD 11-11 15:09): "Keep below-black and above-white" (preserve_extended_range) is retired:
+        // BTB/WTW are always kept on the VP-V pathway, shown in Ctrl+I with its cost; old files load (RetiredSettings.h).
         auto* extendedMore = addChoice(QStringLiteral("Below-black / above-white: also BT.1886, sRGB, wide-gamut SDR, LUT, HDR"),
             QStringLiteral("extended_range_more_cases"), { QStringLiteral("on"), QStringLiteral("off") });
         extendedMore->setToolTip(QStringLiteral(

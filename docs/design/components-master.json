@@ -1341,8 +1341,7 @@
         },
         "tools": [],
         "config_keys": [
-          "extended_range_more_cases",
-          "preserve_extended_range"
+          "extended_range_more_cases"
         ],
         "upstream_modules": [
           "colour.tone_gamut"

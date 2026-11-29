@@ -12,9 +12,9 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 49 |
-| Documented rows | 413 |
-| VP-V keys in code (outside Bill's schema lists) | 408 |
-| of which documented | 408 |
+| Documented rows | 412 |
+| VP-V keys in code (outside Bill's schema lists) | 407 |
+| of which documented | 407 |
 | of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
@@ -54,7 +54,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Colour | `colour.dm_pre` | built | [README](../../src/VP-V/modules/colour/dm_pre/README.md) | 1 | 1 | 1/1 |
 | Colour | `colour.tone_gamut` | built | [README](../../src/VP-V/modules/colour/tone_gamut/README.md) | 1 | 5 | 0/5 |
 | Colour | `colour.dm_curve` | built | [README](../../src/VP-V/modules/colour/dm_curve/README.md) | 1 | 2 | 1/2 |
-| Colour | `colour.extended_range` | built | [README](../../src/VP-V/modules/colour/extended_range/README.md) | 2 | 2 | 2/2 |
+| Colour | `colour.extended_range` | built | [README](../../src/VP-V/modules/colour/extended_range/README.md) | 1 | 1 | 1/1 |
 | Colour | `colour.display_mapping` | draft | [README](../../src/VP-V/modules/colour/display_mapping/README.md) | 0 | 0 | 0/0 |
 | Colour | `colour.sdr_tone_shape` | built | [README](../../src/VP-V/modules/colour/sdr_tone_shape/README.md) | 7 | 5 | 5/5 |
 | Colour | `colour.dm_trims` | built | [README](../../src/VP-V/modules/colour/dm_trims/README.md) | 0 | 2 | 0/2 |
@@ -324,7 +324,6 @@ Modules: `colour.dm_pre`, `colour.tone_gamut`, `colour.dm_curve`, `colour.extend
 | `dv_tone_mapping` | `colour.sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | enum | libplacebo, dolby_style | libplacebo | libplacebo | VP-V > Colour > Main > Display mapping | Original pathway sets `libplacebo` (ADR-0019) | Dolby Vision tone mapping: libplacebo's curve, or dolby_style (approximate: a Dolby-style curve from the scene metadata with the trims in ICtCp; not certified) | same on all (not tiered) |
 | `dv_trims` | `colour.sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | 1 | VP-V > Colour > Main > Display mapping | Original pathway sets `off` (ADR-0019) | VP applies the Dolby Vision L2 trims for the display's peak after libplacebo's tone mapping (shaders\DV trims.glsl; a non-certified reimplementation). status line: DV tone mapping: <why>: bt2390[ + trims] | same on all (not tiered) |
 | `extended_range_more_cases` | `colour.extended_range` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | `on` |  | VP-V > Proposed retirement > Proven fixes (all on by default); built beside Bill's Processing rows; moved to Proven fixes | n/a (VP-only) | fix under test, proposed for retirement (group A); `off` = the Stage 10 eligibility; the Original pathway sets it `off` | same on all (not tiered) |
-| `preserve_extended_range` | `colour.extended_range` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | `on` | on | VP-V > Colour > Main > Range and precision; also VP Renderer > Rendering > Processing (upstream copy greyed while VP-V is on) | n/a (VP-only): libplacebo's standard path clips below-black and above-white | `BTB/WTW: clipped (<reason>)` (FallbackCatalog::BtbWtw); the Original pathway sets it `off` | same on all (not tiered) |
 | `saturation` | `colour.tone_gamut` | profile ([vprenderer.Default] and matching profiles) | int | -100 - 100 | 0 |  | VP Renderer > Rendering > Tone mapping: Saturation (-100 to +100) | n/a (VP-only): unchanged by the Original pathway | Profile saturation adjustment in percent (0 = none) | same on all (not tiered) |
 | `sdr_contrast_recovery` | `colour.sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | string | auto, off, or a number 0.0 - 2.0 | auto |  | VP-V > Colour > Advanced > SDR tone shape: values | n/a (VP-only): unchanged by the Original pathway | Contrast recovery used with the SDR tone shape: auto follows the profile's (libplacebo's) value | same on all (not tiered) |
 | `sdr_knee_start` | `colour.sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | float | 0.5 - 0.99 | 0.80 | 0.8 | VP-V > Colour > Advanced > SDR tone shape: values | n/a (VP-only): unchanged by the Original pathway | Where the highlight knee starts (share of the encoded range) | same on all (not tiered) |

@@ -68,7 +68,6 @@
     "capture_upload": "auto",
     "native_rgb_ingest": "on",
     "dv_tunnel_gpu_unpack": "on",
-    "preserve_extended_range": "on",
     "sdr_tone_shape": "off",
     "source_range": "auto",
     "dv_display_mapping": "vp",
@@ -662,15 +661,6 @@
             "off"
           ],
           "slot": "colour.dm_trims"
-        },
-        {
-          "key": "preserve_extended_range",
-          "label": "Keep below-black and above-white (SDR)",
-          "values": [
-            "on",
-            "off"
-          ],
-          "slot": "colour.extended_range"
         },
         {
           "key": "sdr_tone_shape",

@@ -18,7 +18,6 @@ Keep below-black and above-white codes through every conversion (owner rule: bot
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `preserve_extended_range` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | `on` | VP-V > Colour > Main > Range and precision; also VP Renderer > Rendering > Processing (upstream copy greyed while VP-V is on) | n/a (VP-only): libplacebo's standard path clips below-black and above-white | `BTB/WTW: clipped (<reason>)` (FallbackCatalog::BtbWtw); the Original pathway sets it `off` | same on all (not tiered) |
 | `extended_range_more_cases` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | `on` | VP-V > Proposed retirement > Proven fixes (all on by default); built beside Bill's Processing rows; moved to Proven fixes | n/a (VP-only) | fix under test, proposed for retirement (group A); `off` = the Stage 10 eligibility; the Original pathway sets it `off` | same on all (not tiered) |
 
 ## Fallbacks
@@ -72,7 +71,7 @@ Render thread only (decision, hooks, textures). No locks.
 
 Per renderer profile (display-rule overrides: `[vprenderer.Default]` and matching `[vprenderer.<name>]`):
 
-- `preserve_extended_range`: `on` / `off`, default `on` (owner: BTB and WTW kept in all cases). The Original pathway sets it `off`.
+- `preserve_extended_range` is RETIRED (A2; OD 11-15 12:20 "switch REMOVED (BTB/WTW always preserved)", OD 11-11 15:09 "status line with its cost, no viewer off switch"): BTB/WTW are always kept on the VP-V pathway (`VpvRenderer::Fields::preserveExtendedRange` stays `true`). An old file's value loads with any value, does nothing, and is logged once (`RetiredSettings.h`). The Original pathway keeps its internal `off` (`core/OriginalPathway.h`, `ApplyOriginal`), Bill-identical.
 - `extended_range_more_cases`: `on` / `off`, default `on`: the carry also for BT.1886/sRGB, SDR in other primaries, around a calibration LUT and for HDR passed through unmapped (`off` = the Stage 10 eligibility).
 - Not a key: peak detection (`renderParams.peak_detect_params`) makes HDR dynamic tone mapping a refusal (`HdrMapped`).
 
@@ -119,10 +118,10 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 ## Settings
 
-- Keys: `preserve_extended_range`, `extended_range_more_cases`.
+- Keys: `extended_range_more_cases` (`preserve_extended_range` is retired: BTB/WTW always kept on VP-V).
 - Tiers: always on.
 - VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
-- Listed under the tier: `preserve_extended_range`.
+- Listed under the tier: none (no viewer switch; the Range and precision card states it is always kept).
 - Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
 - Fallback entry ("Fallbacks engaged"): `BTB/WTW: clipped (<reason>)`.
 
