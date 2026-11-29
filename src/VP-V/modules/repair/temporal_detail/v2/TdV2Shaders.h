@@ -2054,7 +2054,7 @@ if (K > 2 && !(2 == ancIdx && cellAncBarred)) { vec4 mg = texelFetch(motion_gate
 
 // Pass 3A Phase A zero-loss cell early-out (BLOCKER-C FXC cs_5_0 X3663 safe!):
 // ONLY pure-uniform `earlyBar` (gl_WorkGroupID + cbuffer only) returns early before barrier().
-// Texel-dependent `earlyFace || earlyNoGate` skips all LDS loads & pixel loops via `phaseASkipCell`
+// Texel-dependent `earlyFace` skips the reference LDS loads & reference pixel fetches via `phaseASkipCell` (pkg E C22)
 // while keeping every GroupMemoryBarrierWithGroupSync() strictly unconditional!
 bool phaseASkipCell = false;
 #if defined(TD_PHASE_A_EARLY_OUT) && TD_PHASE_A_EARLY_OUT
@@ -2082,15 +2082,18 @@ bool phaseASkipCell = false;
         }
         return;
     }
+    // TD pkg E (C22): a face cell skips only the REFERENCE fetches; its current-frame band statistics still run, because
+    // td.maps publishes them for every cell (F4 real detail, F6 own grain: the CPU fills them for face cells too). A cell with
+    // no passing motion gate is NOT skipped any more: its reference band energies feed the focus guard and the published
+    // focus-change cells exactly as on the CPU (the gated Welford adds do not run for it either way, so nothing else changes).
     bool earlyFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
-    bool earlyNoGate = (cellGateMaskL == 0 && cellGateMaskMH == 0 && cellGateMaskH == 0 && (TD_NEED_LUMA_STATS == 0) && (TD_NEED_REGION_AUX == 0));
-    phaseASkipCell = earlyFace || earlyNoGate;
+    phaseASkipCell = earlyFace;
 }
 #endif
 
 #if TD_COMPACT_BANDS && (TD_CELL_PX == 16)
 bool ldsHalfOk = (hBase.x <= hHi.x && hBase.x + 9 >= hLo.x && hBase.y <= hHi.y && hBase.y + 9 >= hLo.y);
-if (!phaseASkipCell && ldsHalfOk)
+if (ldsHalfOk)
 {
     for (int idx = tid; idx < 100; idx += 64)
     {
@@ -2100,6 +2103,7 @@ if (!phaseASkipCell && ldsHalfOk)
         vec2 cLd = td_unpack_band_ld3(texelFetch(cur_bands_ld3, hq, 0).xy);
         td_p2a_sh[idx] = cLd.x;
         td_p2a_sh[400 + idx] = cLd.y;
+        if (phaseASkipCell) continue; // TD pkg E (C22): face cells load the current bands only
         if (K > 0) { vec2 r0 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_0, hq, 0).xy); td_p2a_sh[100 + idx] = r0.x; td_p2a_sh[500 + idx] = r0.y; }
         if (K > 1) { vec2 r1 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_1, hq, 0).xy); td_p2a_sh[200 + idx] = r1.x; td_p2a_sh[600 + idx] = r1.y; }
         if (K > 2) { vec2 r2 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_2, hq, 0).xy); td_p2a_sh[300 + idx] = r2.x; td_p2a_sh[700 + idx] = r2.y; }
@@ -2129,7 +2133,6 @@ float fxx0 = 0.0, fxx1 = 0.0, fxx2 = 0.0;
 vec3 fxd0 = vec3(0.0), fxd1 = vec3(0.0), fxd2 = vec3(0.0);
 #endif
 
-if (!phaseASkipCell)
 for (int oy = ly; oy < TD_CELL_PX; oy += 4)
 {
     int py = cell.y * TD_CELL_PX + oy;
@@ -2169,6 +2172,7 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
             float cv = texelFetch(cur_clean, p, 0).x;
             if (!td_is_bad(rv) && !td_is_bad(cv)) { float og = rv - cv; curOg2 += og * og; }
         }
+        if (phaseASkipCell) continue; // TD pkg E (C22): face cell: current-frame statistics only (td.maps F4 / F6)
 
         uint packedFl = uint(round(texelFetch(ref_flags, p, 0).x * 65535.0));
         if ((packedFl & 512u) != 0u) badMask |= 16u;
@@ -2886,7 +2890,7 @@ if (tid < 3)
 	// Dispatch: ceil(TD_CW / 8) x ceil(TD_CH / 8), group 8x8.
 	// Inputs: cell_stats, cell_focus, motion_gate, cell_prior.
 	// Outputs: cell_weights (3*cw x ch RGBA32F), cell_diag_c (3*cw x ch RGBA32F),
-	//          td_maps (cw x 3*ch RGBA32F), cell_diag_flags (cw x ch RGBA32F).
+	//          td_maps (cw x 3*ch, the td.maps contract 3 x RGBA16F), cell_diag_flags (cw x ch RGBA32F).
 	constexpr const char* kPass2MergeSolveHeader = R"GLSL(
 #ifndef TD_FABLE_ENERGY
 #define TD_FABLE_ENERGY 0
@@ -5240,14 +5244,16 @@ bandW[2].w = bandU[1];
 for (int b = 0; b < 3; ++b)
     imageStore(cell_weights, ivec2(b * TD_CW + cell.x, cell.y), bandW[b]);
 
-// Populate U19 TdMapsView 12 channels across 3 RGBA32F slices (plane p at y = p * TD_CH + cell.y).
+// Populate U19 TdMapsView 12 channels across 3 slices of the td.maps contract texture (3 x RGBA16F, plane p at y = p * TD_CH + cell.y).
+// TD pkg E (C21): F3 (residual energy, codes^2) saturates at the half maximum 65504 codes^2 (about 443 codes residual RMS) instead
+// of overflowing to +inf; the counter summary counts the saturated cells (tdMapsResidualSaturatedCells). Units unchanged.
 // UPG-BLKR-3: Write real measured kDrift from cell_drift texture into slice2.z (no longer hardcoded 0.0!).
 float measuredDriftPx = (u_has_cell_drift > 0.5) ? max(0.0, texelFetch(cell_drift, cell, 0).x) : 0.0;
 vec4 slice0 = vec4(
     (activeBandBits != 0) ? 1.0 : 0.0,
     clamp(cellWeightSumAll / 3.0, 0.0, 1.0),
     clamp(midWeightSum, 0.0, 1.0),
-    cellResEnergy / 3.0);
+    min(cellResEnergy / 3.0, 65504.0));
 vec4 slice1 = vec4(
     spatialDetailRms,
     stabilityOut,
@@ -7571,11 +7577,11 @@ if (tid == 0)
 	// Output: counter_summary (3 x 1 RGBA32F):
 	//   texel (0,0): [focusVetoes, nonFiniteCells, guardAddBacks, cellsLimited]
 	//   texel (1,0): [singularCells, singleRefA2Cells, faceMaskedCells, borderBilinearPx]
-	//   texel (2,0): [activeValidCells (td_maps kValidity > 0.5), 0, 0, 0]
+	//   texel (2,0): [activeValidCells (td_maps kValidity > 0.5), residualSaturatedCells (td_maps F3 >= 65504, C21), 0, 0]
 	constexpr const char* kPassCounterSummaryReduceHeader = R"GLSL(
 shared vec4 td_csum0[256];
 shared vec4 td_csum1[256];
-shared float td_csum2[256];
+shared vec2 td_csum2[256];
 )GLSL";
 
 	constexpr const char* kPassCounterSummaryReduce = R"GLSL(
@@ -7584,7 +7590,7 @@ int totalCells = TD_CW * TD_CH;
 
 vec4 a0 = vec4(0.0);
 vec4 a1 = vec4(0.0);
-float a2 = 0.0;
+vec2 a2 = vec2(0.0);
 for (int idx = tid; idx < totalCells; idx += 256)
 {
     int cx = idx % TD_CW;
@@ -7594,7 +7600,9 @@ for (int idx = tid; idx < totalCells; idx += 256)
     vec2 gc = texelFetch(guard_cell, cell, 0).xy;
     vec2 wd = texelFetch(warp_diag, cell, 0).xy;
     float isFace = (texelFetch(cell_focus, cell, 0).w > 0.5) ? 1.0 : 0.0;
-    float isValid = (texelFetch(td_maps, cell, 0).x > 0.5) ? 1.0 : 0.0;
+    vec4 tdMaps0 = texelFetch(td_maps, cell, 0);
+    float isValid = (tdMaps0.x > 0.5) ? 1.0 : 0.0;
+    float isResSat = (tdMaps0.w >= 65504.0) ? 1.0 : 0.0;
 
     int gFlags = int(round(gc.y));
     bool nonFin = (df.y > 0.5) || (wd.y > 0.5) || ((gFlags & 4) != 0);
@@ -7610,7 +7618,7 @@ for (int idx = tid; idx < totalCells; idx += 256)
     a1.y += ((int(round(df.w)) & 1) != 0) ? 1.0 : 0.0;
     a1.z += isFace;
     a1.w += max(0.0, wd.x);
-    a2 += isValid;
+    a2 += vec2(isValid, isResSat);
 }
 
 td_csum0[tid] = a0;
@@ -7633,7 +7641,7 @@ if (tid == 0)
 {
     imageStore(counter_summary, ivec2(0, 0), td_csum0[0]);
     imageStore(counter_summary, ivec2(1, 0), td_csum1[0]);
-    imageStore(counter_summary, ivec2(2, 0), vec4(td_csum2[0], 0.0, 0.0, 0.0));
+    imageStore(counter_summary, ivec2(2, 0), vec4(td_csum2[0], 0.0, 0.0));
 }
 )GLSL";
 

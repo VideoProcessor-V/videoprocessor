@@ -237,24 +237,10 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			return total;
 		}
 
-		static VpSkeleton::VramUser MakeVramUser(int w, int h, int cellPx = kCanonicalBlockPx)
-		{
-			VpSkeleton::VramUser u;
-			u.id = VpSkeleton::kUserTemporalDetail;
-			u.name = VpSkeleton::VramUserName(VpSkeleton::kUserTemporalDetail);
-			u.tier = VpSkeleton::Tier::T1;
-			u.shedOrder = 0;
-			u.lossless = false;
-			const uint64_t bytes = EstimatedPersistentVramBytes(w, h, cellPx);
-			u.levels.push_back(bytes);
-			u.levelText.push_back(nullptr);
-			if (bytes > 0)
-			{
-				u.levels.push_back(0);
-				u.levelText.push_back("late carry off (GPU memory shed)");
-			}
-			return u;
-		}
+		// TD pkg E (C20): the late carry declares NO governor user of its own (its former MakeVramUser reused the engine's id
+		// kUserTemporalDetail: a second declaration of one owner overwrote the first, two owners were merged and the late carry
+		// could not be shed alone). Its bytes are the first shed step of the one TD user: pass
+		// EstimatedPersistentVramBytes(w, h, cellPx) as `lateCarryBytes` to TdV2GpuEngine::MakeVramUser / MakeVramUserFor(Config).
 
 		void Reset(pl_gpu gpu = nullptr)
 		{

@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,13 @@ namespace Gpu
 
 	// Maximum simultaneous references fused on GPU: prevPeak, nextPeak, recurrent carryClean.
 	constexpr int kMaxGpuRefs = 3;
+
+	// TD pkg E (C21): the td.maps texture format of the product contract (core\Products.h kTdMaps, TdMapsView.h: per 16 px block
+	// 3 x RGBA16F = 12 named fields, 24 B), on every path that allocates, zeroes, validates or budgets td.maps. Per-block metadata
+	// read through TdMapsView, never picture samples (the picture planes stay FP32). F3 (residual energy, codes^2) saturates at
+	// kTdMapsHalfMax = 65504 codes^2 (about 443 codes residual RMS); saturated cells are counted (tdMapsResidualSaturatedCells).
+	constexpr VpSkeleton::TexFormat kTdMapsTexFormat = VpSkeleton::TexFormat::RGBA16F;  // PRECISION-OK 119#TDMAPS: td.maps contract format (Products.h kTdMaps), per-block metadata, not picture samples
+	constexpr float kTdMapsHalfMax = 65504.0f;
 
 	// ---- GPU Frame Process Result (extends FrameProcessResult with GPU dispatch/arena/error status) ----
 	struct GpuProcessResult
@@ -81,6 +89,7 @@ namespace Gpu
 		std::vector<uint8_t> focusChangeCells;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
+		size_t tdMapsResidualSaturatedCells = 0; // TD pkg E (C21): cells whose td.maps F3 saturated at kTdMapsHalfMax (RGBA16F)
 		size_t a2InvalidCells = 0;
 		size_t singularCells = 0;
 		size_t singleRefA2Cells = 0;
@@ -101,6 +110,8 @@ namespace Gpu
 		bool usedNorm16Bands = false;            // Pass 3A SC-06: true when RG16 normalized integer bands were used
 		uint64_t bandRingHits = 0;               // Pass 3A: 3-frame band ring cache hits this frame
 		uint64_t bandRingMisses = 0;             // Pass 3A: 3-frame band ring cache misses this frame
+		uint64_t bandRingServedRefs = 0;         // TD pkg E (C22): references the band ring served (identity warp: exact)
+		uint64_t bandRingWarpFallbackRefs = 0;   // TD pkg E (C22): ring-keyed references that moved: warp -> split instead (visible count)
 		size_t voterCarryVetoCells = 0;          // Pass 3C Layer 1: L-band 2-vs-1 voter vetoed cells
 		size_t dpbKalmanUpdatedCells = 0;        // Pass 3C: progressive Kalman updated bank cells
 		bool dpbHomographyUsed = false;          // Pass 3C: single-resample composed H_{key->t} active
@@ -265,7 +276,7 @@ namespace Gpu
 		pl_tex outputYTex = nullptr;             // w x h R32F (storable)
 		pl_tex outputCleanTex = nullptr;         // Optional: w x h R32F (storable)
 		pl_tex tdDeltaTex = nullptr;             // Optional: w x h RG32F (storable)
-		pl_tex tdMapsTex = nullptr;              // Optional: cw x 3*ch RGBA32F (storable)
+		pl_tex tdMapsTex = nullptr;              // Optional: cw x 3*ch kTdMapsTexFormat (the contract RGBA16F; storable); another format is rejected visibly
 		pl_tex diagFlagsTex = nullptr;           // Optional: cw x ch RGBA32F (storable)
 		pl_tex guardCellTex = nullptr;           // Optional: cw x ch RG32F (storable)
 		pl_tex warpDiagTex = nullptr;            // Optional: cw x ch RG32F (storable)
@@ -289,6 +300,7 @@ namespace Gpu
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
+		size_t tdMapsResidualSaturatedCells = 0; // TD pkg E (C21): cells whose td.maps F3 saturated at kTdMapsHalfMax (RGBA16F)
 		size_t a2InvalidCells = 0;
 		size_t singularCells = 0;
 		size_t singleRefA2Cells = 0;
@@ -312,6 +324,8 @@ namespace Gpu
 		bool usedNorm16Bands = false;            // Pass 3A SC-06: true when RG16 normalized integer bands were used
 		uint64_t bandRingHits = 0;               // Pass 3A: 3-frame band ring cache hits this frame
 		uint64_t bandRingMisses = 0;             // Pass 3A: 3-frame band ring cache misses this frame
+		uint64_t bandRingServedRefs = 0;         // TD pkg E (C22): references the band ring served (identity warp: exact)
+		uint64_t bandRingWarpFallbackRefs = 0;   // TD pkg E (C22): ring-keyed references that moved: warp -> split instead (visible count)
 		size_t voterCarryVetoCells = 0;          // Pass 3C Layer 1: L-band 2-vs-1 voter vetoed cells
 		size_t dpbKalmanUpdatedCells = 0;        // Pass 3C: progressive Kalman updated bank cells
 		bool dpbHomographyUsed = false;          // Pass 3C: single-resample composed H_{key->t} active
@@ -449,6 +463,57 @@ namespace Gpu
 			tp.tex = tex;
 			tp.ptr = outData;
 			return pl_tex_download(gpu, &tp);
+		}
+
+		// TD pkg E (C21): IEEE half <-> float for the td.maps texture (kTdMapsTexFormat), bit-exact round trip of every half.
+		inline float HalfBitsToFloat(uint16_t hb)
+		{
+			const uint32_t sign = static_cast<uint32_t>(hb & 0x8000u) << 16;
+			uint32_t exp = (hb >> 10) & 0x1Fu;
+			uint32_t man = hb & 0x3FFu;
+			uint32_t bits;
+			if (exp == 0u)
+			{
+				if (man == 0u)
+					bits = sign;
+				else
+				{
+					int e = -1;
+					do { man <<= 1; ++e; } while ((man & 0x400u) == 0u);
+					bits = sign | (static_cast<uint32_t>(127 - 15 - e) << 23) | ((man & 0x3FFu) << 13);
+				}
+			}
+			else if (exp == 0x1Fu)
+				bits = sign | 0x7F800000u | (man << 13);
+			else
+				bits = sign | ((exp + (127u - 15u)) << 23) | (man << 13);
+			float f;
+			std::memcpy(&f, &bits, sizeof(f));
+			return f;
+		}
+
+		// True when `tex` has the td.maps contract format (kTdMapsTexFormat).
+		inline bool IsTdMapsFormat(pl_tex tex)
+		{
+			VpSkeleton::TexFormat f{};
+			return tex != nullptr && VpSkeleton::PlTexBackend::FormatOf(tex->params.format, &f) && f == kTdMapsTexFormat;
+		}
+
+		// Downloads a td.maps texture (kTdMapsTexFormat, 4 halves per texel) into floats (4 per texel).
+		inline bool DownloadTdMapsFloats(pl_gpu gpu, pl_tex tex, float* outData)
+		{
+			if (!gpu || !tex || !outData || !IsTdMapsFormat(tex))
+				return false;
+			const size_t n = static_cast<size_t>(tex->params.w) * static_cast<size_t>(tex->params.h) * 4u;
+			std::vector<uint16_t> hb(n, 0u);
+			pl_tex_transfer_params tp{};
+			tp.tex = tex;
+			tp.ptr = hb.data();
+			if (!pl_tex_download(gpu, &tp))
+				return false;
+			for (size_t i = 0; i < n; ++i)
+				outData[i] = HalfBitsToFloat(hb[i]);
+			return true;
 		}
 
 		inline bool UploadPlaneR32F(pl_gpu gpu, pl_tex tex, const TdV2Plane& plane)
@@ -955,7 +1020,7 @@ namespace Gpu
 			total += 1u * px * bR32;
 			// Core persistent cell-grid IO/output textures + compact EB prior (3x2) & live counter summary (2x1) (UPG-MED-3):
 			total += (3u * cells) * (2u * bRGBA32); // inMotionVecTex_, inMotionMetaTex_
-			total += (3u * cells) * bRGBA32;        // outTdMapsTex_
+			total += (3u * cells) * VpSkeleton::BytesPerTexel(kTdMapsTexFormat); // outTdMapsTex_ (C21: 24 B per block, contract)
 			total += 2u * cells * bRGBA32;          // outDiagFlagsTex_, inCellPriorTex_
 			total += 2u * cells * bRG32;            // outGuardCellTex_, outWarpDiagTex_
 			total += 1u * cells * bR32;             // inFaceMaskTex_
@@ -999,6 +1064,33 @@ namespace Gpu
 			return total;
 		}
 
+		// TD pkg E (C20): the ONE kUserTemporalDetail governor user carries every TD v2 GPU memory block as a stepped level, so no
+		// second user can declare the same id (VramUsers keys entries by (owner, id): a second declaration of one owner overwrote
+		// the first, two owners were merged level by level and the late carry could never be shed alone). `lateCarryBytes` = the
+		// host-owned TdV2GpuLateCarryController's EstimatedPersistentVramBytes when the late carry runs (0 = not running).
+		// Shedding order (level 0 = full need, each step sheds one block): 1. late carry, 2. GPU chroma, 3. luma (TD off).
+		static void AppendShedLevels(VpSkeleton::VramUser& u, uint64_t lumaBytes, uint64_t chromaBytes, uint64_t lateCarryBytes)
+		{
+			const bool lc = lateCarryBytes > 0;
+			u.levels.push_back(lumaBytes + chromaBytes + lateCarryBytes);
+			u.levelText.push_back(nullptr);
+			if (lc)
+			{
+				u.levels.push_back(lumaBytes + chromaBytes);
+				u.levelText.push_back("late carry off (GPU memory shed)");
+			}
+			if (chromaBytes > 0 && lumaBytes > 0)
+			{
+				u.levels.push_back(lumaBytes);
+				u.levelText.push_back(lc ? "luma only, late carry off (GPU chroma shed)" : "luma only (GPU chroma shed)");
+			}
+			if (lumaBytes + chromaBytes > 0)
+			{
+				u.levels.push_back(0);
+				u.levelText.push_back("off (GPU memory shed)");
+			}
+		}
+
 		// Format-aware VRAM governor user declaration budgeting the active chroma delivery/coded format + optional DPB/ring/pool features honestly (HIGH-4).
 		static VpSkeleton::VramUser MakeVramUserFor(
 			int lumaW, int lumaH, DeliveredChromaFormat deliv, ChromaSubsampling coded,
@@ -1009,7 +1101,8 @@ namespace Gpu
 			bool includeLumaWeightsExport = false,
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
-			bool useNorm16Bands = false)
+			bool useNorm16Bands = false,
+			uint64_t lateCarryBytes = 0)
 		{
 			VpSkeleton::VramUser u;
 			u.id = VpSkeleton::kUserTemporalDetail;
@@ -1022,28 +1115,7 @@ namespace Gpu
 				includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
 				includeRegionStagingInputs, includeBandRing, useNorm16Bands);
 			const uint64_t chromaBytes = EstimatedChromaVramBytesFor(lumaW, lumaH, deliv, coded);
-			if (chromaBytes > 0)
-			{
-				u.levels.push_back(lumaBytes + chromaBytes);
-				u.levelText.push_back(nullptr);
-				if (lumaBytes > 0)
-				{
-					u.levels.push_back(lumaBytes);
-					u.levelText.push_back("luma only (GPU chroma shed)");
-				}
-				u.levels.push_back(0);
-				u.levelText.push_back("off (GPU memory shed)");
-			}
-			else
-			{
-				u.levels.push_back(lumaBytes);
-				u.levelText.push_back(nullptr);
-				if (lumaBytes > 0)
-				{
-					u.levels.push_back(0);
-					u.levelText.push_back("off (GPU memory shed)");
-				}
-			}
+			AppendShedLevels(u, lumaBytes, chromaBytes, lateCarryBytes);
 			return u;
 		}
 
@@ -1051,7 +1123,8 @@ namespace Gpu
 		static VpSkeleton::VramUser MakeVramUserForConfig(
 			int lumaW, int lumaH, DeliveredChromaFormat deliv, ChromaSubsampling coded,
 			const Config& cfg,
-			bool includeRealTimeInternalOutputs = false, bool includeCpuStagingInputs = false)
+			bool includeRealTimeInternalOutputs = false, bool includeCpuStagingInputs = false,
+			uint64_t lateCarryBytes = 0)
 		{
 			return MakeVramUserFor(
 				lumaW, lumaH, deliv, coded, cfg.cellPx, BandStoragePreset(cfg),
@@ -1061,7 +1134,8 @@ namespace Gpu
 				cfg.ChromaReusesLumaWeights(),
 				cfg.enableRegionTailoring || cfg.enableRegionDeband,
 				cfg.enableBandRingCache,
-				ShouldUseNorm16Bands(cfg));
+				ShouldUseNorm16Bands(cfg),
+				lateCarryBytes);
 		}
 
 		// Exact total VRAM working-set estimate in bytes at w x h (persistent TD textures + arena scratch textures).
@@ -1097,7 +1171,8 @@ namespace Gpu
 			bool includeLumaWeightsExport = false,
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
-			bool useNorm16Bands = false)
+			bool useNorm16Bands = false,
+			uint64_t lateCarryBytes = 0)
 		{
 			VpSkeleton::VramUser u;
 			u.id = VpSkeleton::kUserTemporalDetail;
@@ -1110,28 +1185,7 @@ namespace Gpu
 				includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
 				includeRegionStagingInputs, includeBandRing, useNorm16Bands);
 			const uint64_t chromaBytes = includeChroma ? EstimatedChromaVramBytes(w, h) : 0;
-			if (includeChroma && chromaBytes > 0)
-			{
-				u.levels.push_back(lumaBytes + chromaBytes);
-				u.levelText.push_back(nullptr);
-				if (lumaBytes > 0)
-				{
-					u.levels.push_back(lumaBytes);
-					u.levelText.push_back("luma only (GPU chroma shed)");
-				}
-				u.levels.push_back(0);
-				u.levelText.push_back("off (GPU memory shed)");
-			}
-			else
-			{
-				u.levels.push_back(lumaBytes);
-				u.levelText.push_back(nullptr);
-				if (lumaBytes > 0)
-				{
-					u.levels.push_back(0);
-					u.levelText.push_back("off (GPU memory shed)");
-				}
-			}
+			AppendShedLevels(u, lumaBytes, chromaBytes, lateCarryBytes);
 			return u;
 		}
 
@@ -1445,6 +1499,12 @@ namespace Gpu
 			{
 				return failVisible("TdV2GpuEngine::ProcessFrameGpu output texture dimension mismatch", StandInKind::GpuDispatchFailed);
 			}
+			// TD pkg E (C21): a caller td.maps target must have the contract format (3 x RGBA16F per block); another format is
+			// rejected visibly, never converted or written in a format its readers do not expect.
+			if (out.tdMapsTex != nullptr && !Detail::IsTdMapsFormat(out.tdMapsTex))
+			{
+				return failVisible("TdV2GpuEngine::ProcessFrameGpu tdMapsTex format mismatch (expected the td.maps contract format kTdMapsTexFormat, Products.h kTdMaps)", StandInKind::GpuDispatchFailed);
+			}
 
 			bool fadeNonFinite = false;
 			const double effFadeKeep = ResolveFadeKeep(in.fadeKeep, fadeNonFinite);
@@ -1463,6 +1523,7 @@ namespace Gpu
 			{
 				const pl_fmt fmtRG32Z = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 				const pl_fmt fmtRGBA32Z = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
+				const pl_fmt fmtMapsZ = VpSkeleton::PlTexBackend::FindFormat(gpu, kTdMapsTexFormat);
 				int nDisp = 0;
 				const bool copyClean = (out.outputCleanTex != nullptr);
 				const bool copyOutY = cfg_.ModifiesPixels() && (out.outputYTex != nullptr);
@@ -1495,13 +1556,13 @@ namespace Gpu
 				const bool zeroDiag = (out.diagFlagsTex != nullptr);
 				const bool zeroGuard = (out.guardCellTex != nullptr);
 				const bool zeroWarp = (out.warpDiagTex != nullptr);
-				if ((zeroMaps || zeroDiag || zeroGuard || zeroWarp) && fmtRG32Z && fmtRGBA32Z)
+				if ((zeroMaps || zeroDiag || zeroGuard || zeroWarp) && fmtRG32Z && fmtRGBA32Z && fmtMapsZ)
 				{
 					pl_tex dMaps = zeroMaps ? out.tdMapsTex : outTdMapsTex_;
 					pl_tex dDiag = zeroDiag ? out.diagFlagsTex : outDiagFlagsTex_;
 					pl_tex dGuard = zeroGuard ? out.guardCellTex : outGuardCellTex_;
 					pl_tex dWarp = zeroWarp ? out.warpDiagTex : outWarpDiagTex_;
-					if (!dMaps && !Detail::EnsureTex(gpu, outTdMapsTex_, out.cellsW, 3 * out.cellsH, fmtRGBA32Z, true, true, false, true))
+					if (!dMaps && !Detail::EnsureTex(gpu, outTdMapsTex_, out.cellsW, 3 * out.cellsH, fmtMapsZ, true, true, false, true))
 						return failVisible("TdV2GpuEngine resync/flash tdMaps alloc failed", StandInKind::GpuDispatchFailed);
 					if (!dMaps) dMaps = outTdMapsTex_;
 					if (!dDiag && !Detail::EnsureTex(gpu, outDiagFlagsTex_, out.cellsW, out.cellsH, fmtRGBA32Z, true, true, false, true))
@@ -1889,7 +1950,8 @@ namespace Gpu
 					pl_tex dstDiag = zeroDiag ? out.diagFlagsTex : outDiagFlagsTex_;
 					pl_tex dstGuard = zeroGuard ? out.guardCellTex : outGuardCellTex_;
 					pl_tex dstWarp = zeroWarpDiag ? out.warpDiagTex : outWarpDiagTex_;
-					if (!dstMaps && !Detail::EnsureTex(gpu, outTdMapsTex_, out.cellsW, 3 * out.cellsH, fmtRGBA32, true, true, false, true))
+					if (!dstMaps && !Detail::EnsureTex(gpu, outTdMapsTex_, out.cellsW, 3 * out.cellsH,
+					                                    VpSkeleton::PlTexBackend::FindFormat(gpu, kTdMapsTexFormat), true, true, false, true))
 						return failVisible("TdV2GpuEngine::ProcessFrameGpu seed tdMaps target alloc failed", StandInKind::GpuDispatchFailed);
 					if (!dstMaps) dstMaps = outTdMapsTex_;
 					if (!dstDiag && !Detail::EnsureTex(gpu, outDiagFlagsTex_, out.cellsW, out.cellsH, fmtRGBA32, true, true, false, true))
@@ -2117,6 +2179,7 @@ namespace Gpu
 			out.focusVetoCells = oc.focusVetoCells;
 			out.faceMaskedCells = oc.faceMaskedCells;
 			out.nonFiniteCells += oc.nonFiniteCells;
+			out.tdMapsResidualSaturatedCells = oc.tdMapsResidualSaturatedCells;
 			out.singularCells = oc.singularCells;
 			out.singleRefA2Cells = oc.singleRefA2Cells;
 			out.borderBilinearPixels = oc.borderBilinearPixels;
@@ -2126,6 +2189,8 @@ namespace Gpu
 			out.usedNorm16Bands = oc.usedNorm16Bands;
 			out.bandRingHits = oc.bandRingHits;
 			out.bandRingMisses = oc.bandRingMisses;
+			out.bandRingServedRefs = oc.bandRingServedRefs;
+			out.bandRingWarpFallbackRefs = oc.bandRingWarpFallbackRefs;
 			out.voterCarryVetoCells = oc.voterCarryVetoCells;
 			out.dpbKalmanUpdatedCells = oc.dpbKalmanUpdatedCells;
 			out.fadeFrozenBank = out.fadeFrozenBank || oc.fadeFrozenBank;
@@ -2755,7 +2820,8 @@ namespace Gpu
 			if (!Detail::EnsureTex(gpu, outYTex_, w, h, fmtR32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outCleanTex_, w, h, fmtR32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outDeltaTex_, w, h, fmtRG32, true, true, false, true) ||
-			    !Detail::EnsureTex(gpu, outTdMapsTex_, res.cellsW, 3 * res.cellsH, fmtRGBA32, true, true, false, true) ||
+			    !Detail::EnsureTex(gpu, outTdMapsTex_, res.cellsW, 3 * res.cellsH,
+			                       VpSkeleton::PlTexBackend::FindFormat(gpu, kTdMapsTexFormat), true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outDiagFlagsTex_, res.cellsW, res.cellsH, fmtRGBA32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outGuardCellTex_, res.cellsW, res.cellsH, fmtRG32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outWarpDiagTex_, res.cellsW, res.cellsH, fmtRG32, true, true, false, true))
@@ -2835,12 +2901,15 @@ namespace Gpu
 			res.focusChangeCells = std::move(oc.focusChangeCells);
 			res.faceMaskedCells = oc.faceMaskedCells;
 			res.nonFiniteCells = oc.nonFiniteCells;
+			res.tdMapsResidualSaturatedCells = oc.tdMapsResidualSaturatedCells;
 			res.singularCells = oc.singularCells;
 			res.singleRefA2Cells = oc.singleRefA2Cells;
 			res.borderBilinearPixels = oc.borderBilinearPixels;
 			res.usedNorm16Bands = oc.usedNorm16Bands;
 			res.bandRingHits = oc.bandRingHits;
 			res.bandRingMisses = oc.bandRingMisses;
+			res.bandRingServedRefs = oc.bandRingServedRefs;
+			res.bandRingWarpFallbackRefs = oc.bandRingWarpFallbackRefs;
 			res.voterCarryVetoCells = oc.voterCarryVetoCells;
 			res.dpbKalmanUpdatedCells = oc.dpbKalmanUpdatedCells;
 			res.fadeFrozenBank = res.fadeFrozenBank || oc.fadeFrozenBank;
@@ -3253,6 +3322,21 @@ namespace Gpu
 			const std::vector<double>* focusConfidence = nullptr;
 		};
 
+		// TD pkg E (C22): true when warping this reference is the identity, so the band ring's decompose -> warp equals the
+		// reference warp -> decompose exactly. Needs the CPU motion field (engine-packed motion texture): caller-packed GPU motion
+		// cannot be inspected here, so it never takes the ring.
+		static bool RingWarpIsIdentity(const ActiveRefSpec& r, int cw, int ch, bool motionPackedFromCpu, const ActiveRect& ar, int w, int h)
+		{
+			if (!motionPackedFromCpu || r.cameraHomography.valid || !r.motion.IsWellFormed(cw, ch))
+				return false;
+			if (ar.x0 != 0 || ar.y0 != 0 || ar.x1 != w || ar.y1 != h)
+				return false; // a partial active rect clamps the split at its edges: only the full frame is exact
+			for (size_t i = 0; i < r.motion.vx.size(); ++i)
+				if (r.motion.valid[i] != 0u && (r.motion.vx[i] != 0.0 || r.motion.vy[i] != 0.0))
+					return false;
+			return true;
+		}
+
 		struct CoreDispatchParams
 		{
 			uint64_t seq = 0;
@@ -3322,6 +3406,7 @@ namespace Gpu
 			std::vector<uint8_t> focusChangeCells;
 			size_t faceMaskedCells = 0;
 			size_t nonFiniteCells = 0;
+			size_t tdMapsResidualSaturatedCells = 0; // TD pkg E (C21): cells whose td.maps F3 saturated at kTdMapsHalfMax (RGBA16F)
 			size_t singularCells = 0;
 			size_t singleRefA2Cells = 0;
 			size_t borderBilinearPixels = 0;
@@ -3333,6 +3418,8 @@ namespace Gpu
 			bool usedNorm16Bands = false;
 			uint64_t bandRingHits = 0;
 			uint64_t bandRingMisses = 0;
+			uint64_t bandRingServedRefs = 0;
+			uint64_t bandRingWarpFallbackRefs = 0;
 			size_t voterCarryVetoCells = 0;
 			size_t dpbKalmanUpdatedCells = 0;
 			bool fadeFrozenBank = false;
@@ -3570,7 +3657,8 @@ namespace Gpu
 			pl_tex dstTdMaps = p.outTdMapsTex;
 			if (!dstTdMaps)
 			{
-				if (!Detail::EnsureTex(gpu, outTdMapsTex_, cw, 3 * ch, fmtRGBA32, true, true, false, p.readbackCellDiag))
+				if (!Detail::EnsureTex(gpu, outTdMapsTex_, cw, 3 * ch, VpSkeleton::PlTexBackend::FindFormat(gpu, kTdMapsTexFormat),
+				                       true, true, false, p.readbackCellDiag))
 				{
 					resetCarryIfActive();
 					return failCore("TdV2GpuEngine outTdMapsTex_ alloc failed", StandInKind::GpuDispatchFailed);
@@ -4549,8 +4637,18 @@ namespace Gpu
 				};
 
 				// B2 + BLOCKER-1 + Speedup #3: Pre-warp 3-frame decoded-frame band ring cache (skipped when cleanSeq == kInvalidBandRingSeq!).
-				if (bandRingActive && !rSpec.useGpuCarry && rSpec.cleanSeq != kInvalidBandRingSeq &&
-				    refSrcTex != nullptr && refSrcTex != inRefCleanTex_)
+				// TD pkg E (C22): the ring splits a reference once UNWARPED and then warps its bands (decompose -> warp); the CPU
+				// engine and every other path warp the clean plane and then split it (warp -> decompose). The two agree only when
+				// the warp is the identity (no motion on any cell, no homography): elsewhere they differ at borders, at the
+				// cell-constant motion seams and under the bilinear warp (measured on WARP at the 4K60 preset: Y up to 5 codes,
+				// td.maps F3 up to 58 codes^2, F11 bits). The ring therefore serves a reference only where it is exact; a moving
+				// reference takes the warp -> split path (the current frame's own split cache is unwarped and stays exact).
+				const bool ringCandidate = bandRingActive && !rSpec.useGpuCarry && rSpec.cleanSeq != kInvalidBandRingSeq &&
+				                           refSrcTex != nullptr && refSrcTex != inRefCleanTex_;
+				const bool ringExact = ringCandidate && RingWarpIsIdentity(rSpec, cw, ch, motionVecTex == inMotionVecTex_, ar, w, h);
+				if (ringCandidate)
+					++(ringExact ? oc.bandRingServedRefs : oc.bandRingWarpFallbackRefs);
+				if (ringExact)
 				{
 					int rSlot = findBandRingSlot(refSrcTex, rSpec.cleanSeq);
 					if (rSlot >= 0)
@@ -5965,7 +6063,7 @@ namespace Gpu
 						VpvGpu::Sampled("td_maps", dstTdMaps),
 						VpvGpu::Storage("counter_summary", counterSummaryTex_[writeCsumSlot])
 					};
-					const size_t shmemCs = (256u * 9u) * sizeof(float);
+					const size_t shmemCs = (256u * 10u) * sizeof(float); // C21: td_csum2 is vec2 (valid, F3-saturated)
 					if (runPass("td_v2_p5_counter_summary", csumHdr, Shaders::kPassCounterSummaryReduce,
 					            dcs, 6, nullptr, 0, 1, 1, 16, 16, shmemCs))
 					{
@@ -5991,6 +6089,7 @@ namespace Gpu
 							oc.faceMaskedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[6])));
 							oc.borderBilinearPixels = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[7])));
 							const size_t activeValidCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[8])));
+							oc.tdMapsResidualSaturatedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[9])));
 							summaryRead = true;
 							if (numCells > 0)
 							{
@@ -6100,7 +6199,7 @@ namespace Gpu
 			std::vector<float> diagBuf(numCells * 4u, 0.0f);
 			std::vector<float> guardBuf(numCells * 2u, 0.0f);
 			std::vector<float> warpDiagBuf(numCells * 2u, 0.0f);
-			if (!Detail::DownloadFloats(gpu, dstTdMaps, mapsBuf.data()) ||
+			if (!Detail::DownloadTdMapsFloats(gpu, dstTdMaps, mapsBuf.data()) ||
 			    !Detail::DownloadFloats(gpu, dstDiagFlags, diagBuf.data()) ||
 			    !Detail::DownloadFloats(gpu, dstGuardCell, guardBuf.data()) ||
 			    !Detail::DownloadFloats(gpu, dstWarpDiag, warpDiagBuf.data()))
@@ -6128,6 +6227,8 @@ namespace Gpu
 					oc.tdMaps[cIdx] = TdMapsView::Unpack(packed);
 					if (oc.tdMaps[cIdx].f[TdMapsView::kValidity] > 0.5f)
 						++activeTdMapCells;
+					if (oc.tdMaps[cIdx].f[TdMapsView::kResidual] >= kTdMapsHalfMax)
+						++oc.tdMapsResidualSaturatedCells;
 
 					if (diagBuf[cIdx * 4u + 0u] > 0.5f)
 						++oc.focusVetoCells;
