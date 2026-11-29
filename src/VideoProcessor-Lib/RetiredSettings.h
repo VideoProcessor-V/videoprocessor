@@ -25,12 +25,16 @@ namespace RetiredSettings
 			{ "dejudder_picture_area", "the matcher's statistics always cover the picture only (black bars held)" },
 			{ "dither_vectors_new_frame", "a new frame's dither always takes the de-judder's motion when it is valid "
 				"(its own search otherwise)" },
-			{ "preserve_extended_range", "BTB/WTW are always kept on the VP-V pathway (owner 2026-11-15 12:20: no off switch)" },
 		};
 		for (const Key& entry : keys)
 			if (key == entry.key) return &entry;
 		return nullptr;
 	}
+
+	// A2 (owner 2026-11-29): VP-V's own retired profile keys, the same Key rows read by the same callers (the VP-V schema
+	// hook and VpvRendererSettings' retired-key log). Defined out of line in VP-V/modules/control/config/VpvRendererSettings.cpp,
+	// so the VP-V table compiles only in VP-V code (Bill's translation units see this declaration alone).
+	const Key* FindVpvKey(const std::string& key);
 
 	struct Value
 	{

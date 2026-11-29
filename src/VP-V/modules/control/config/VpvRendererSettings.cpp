@@ -108,7 +108,10 @@ namespace
 		for (const auto& value : values)
 		{
 			std::string note;
-			if (const RetiredSettings::Key* key = RetiredSettings::FindKey(value.first))
+			const RetiredSettings::Key* key = RetiredSettings::FindKey(value.first);
+			if (key == nullptr)
+				key = RetiredSettings::FindVpvKey(value.first);   // A2: VP-V's own retired keys, the same mechanism
+			if (key != nullptr)
 				note = RetiredSettings::KeyNote(section, *key);
 			else if (const RetiredSettings::Value* retired = RetiredSettings::FindValue(value.first, value.second))
 				note = RetiredSettings::ValueNote(section, *retired);
@@ -117,6 +120,21 @@ namespace
 			if (logged.insert(note).second)
 				DebugLog::Log("profile settings: %s", note.c_str());
 		}
+	}
+}
+
+namespace RetiredSettings
+{
+	// A2 (OD 11-15 12:20 "preserve_extended_range switch REMOVED"; OD 11-21 09:24 retired keys load, do nothing): the VP-V
+	// retired renderer-profile keys (RetiredSettings.h declares FindVpvKey; its own FindKey keeps the 2026-10-17 rows).
+	const Key* FindVpvKey(const std::string& key)
+	{
+		static const Key keys[] = {
+			{ "preserve_extended_range", "BTB/WTW are always kept on the VP-V pathway (owner 2026-11-15 12:20: no off switch)" },
+		};
+		for (const Key& entry : keys)
+			if (key == entry.key) return &entry;
+		return nullptr;
 	}
 }
 

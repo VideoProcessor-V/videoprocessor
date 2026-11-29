@@ -49,7 +49,7 @@ namespace ProfileSchemaHooks
 		inline Verdict Input(const std::string& key, const std::string& value)
 		{
 			// Pruning 2026-10-17: a retired key loads with any value and is ignored (logged by the renderer).
-			if (RetiredSettings::FindKey(key)) return Verdict::Valid;
+			if (RetiredSettings::FindKey(key) || RetiredSettings::FindVpvKey(key)) return Verdict::Valid;
 			if (key == "saturation")
 			{
 				int parsed = 0; return V(ParseInteger(value, -100, 100, parsed));
