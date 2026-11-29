@@ -4,8 +4,13 @@
 
 Usage: python -I tools/check_test_tamper.py [--strict] [--range A..B | --base REF] [--root PATH] [--json]
 
-Walks every non-merge commit in a range (default merge-base(HEAD, base ref)..HEAD) and flags each
-commit that touches a guarded file class WITHOUT a WAIVER-<ID> trailer line in its message:
+Walks every non-merge commit in a range (default merge-base(HEAD, base ref)..HEAD), plus every merge commit that is not
+an ancestor of 57f9a545a (LEGACY_TIP), and flags each commit that touches a guarded file class WITHOUT a waiver (see WAIVER
+REGISTER below). A two-parent merge is judged by its OWN change: `git show --remerge-diff` against git's automatic re-merge.
+Conflict marker lines, the diff3 base section and the discarded SECOND-parent side of a conflict are not the merge's change
+(choosing the first parent's text loses nothing on the integration line). First-parent lines lost in the resolution, edits
+outside a conflict and every added line are. A file equal to its first-parent blob is unchanged. An octopus merge is judged
+by its whole diff against the first parent (fail closed). The classes:
 
   test       src/**/tests/**, *Tests.cpp, *Test.cpp, tools/**/test_*.py
              (a test-ADDING-only change passes with a note: only added lines, no removed/edited line)
@@ -36,10 +41,12 @@ working tree; parsed strictly, a malformed register is rc 2):
              - a FIRST "Grantor:" line that is exactly coordinator|owner (then end of line, "(" or ",");
              - one or more "Commits: <sha>[, <sha>...]" lines (full sha, or a unique prefix of at least 9 hex
                characters) that LIST THIS COMMIT: a grant covers only the commits it names;
-             - no revocation or refusal line for the id: REVOKED / REJECTED / NOT GRANTED / DENIED / REFUSED / DECLINED /
-               WITHDRAWN, any case, at a line start after optional whitespace, "-", "*", "#", ">", "**", "__" markers and an
-               optional "Status:" / "Verdict:" label (a mid-sentence mention never counts; a line naming only other WAIVER
-               ids concerns those ids).
+             - no revocation or refusal line: REVOKED / SUPERSEDED / RESCINDED / CANCELLED / VOID / RETRACTED /
+               REJECTED / NOT GRANTED / DENIED / REFUSED / DECLINED / WITHDRAWN, any case, as the first word of a line or
+               of a table cell, after optional (Unicode) whitespace, markdown markers (- * # > + | [ ] ( ) { } _ ~ or
+               "1.") and up to two "<label>:" / "<date>:" / "<label> =" labels. Such a line revokes THIS file's grant
+               whatever ids it names (B1 audit r2 MUST-2: "REVOKED: superseded by WAIVER-X" revokes). A mid-sentence
+               mention never counts.
            Only the coordinator or the owner writes grant files; coders request a waiver (docs/audit/waiver-register.md).
   legacy   a pre-register W2-W6 entry ("legacy - ..." or "suspicious - fix in ..."), generated from git log by
            tools/gen_waiver_register_legacy.py; it waives only the W2-W6 commits it lists by sha, never a later commit that
@@ -47,7 +54,17 @@ working tree; parsed strictly, a malformed register is rc 2):
 A trailer with no entry, an entry with no valid grant file, a grant that does not list the commit, or a legacy id reused
 outside its commits does not waive: the commit stays flagged as "unregistered". The summary prints register-waived,
 legacy, late, pre-register and unregistered counts. A "Waives: <sha>" late waiver counts only when the waiving commit's own
-trailers resolve, and, from a register-waived commit, only when the waived sha is also on its grant's Commits: line.
+trailers resolve, and, from a register-waived commit, only when the waived sha is also on its grant's Commits: line. A
+Waives: line of a legacy (W2-W6) or pre-register commit may waive only an ancestor of LEGACY_TIP, never a later commit
+(B1 audit r2 MUST-1: a ground sha prefix must not pick up an old Waives: line).
+After the register's landing (any commit that is not an ancestor of LEGACY_TIP) a ledger waiver also needs its waiver_id
+to resolve through the register for that commit (TEAM-RULES:83, B1 audit L-5).
+REGISTER vs GRANT FOLDER (B1 audit r2 q5): with a register at the range tip, every grant file <gate root>/waiver-grants/
+<ID>.md (not .REVOKED) must have a "granted" entry, and every "granted" entry needs a grant file that is a valid grant
+(GRANT line, first Grantor line, Commits form, no revocation line). Each mismatch is a "FAIL register" line (rc 1 under
+--strict) naming the id and the fix: a register commit under WAIVER-REGISTER-<pkg>
+(python -I tools/gen_waiver_register_legacy.py, then --check).
+The first summary line splits waivers: register, legacy, late, trailer (pre-register), ledger.
 """
 import argparse
 import fnmatch
@@ -235,6 +252,120 @@ def _range_commits(root, rng):
     return out
 
 
+CONFLICT_MARKERS = ((re.compile(r"^<{7}(?:\s|$)"), ("none",), "ours"), (re.compile(r"^\|{7}(?:\s|$)"), ("ours",), "base"),
+                    (re.compile(r"^={7}(?:\s|$)"), ("ours", "base"), "theirs"), (re.compile(r"^>{7}(?:\s|$)"), ("theirs",), "none"))
+
+
+def _parse_remerge_patch(text):
+    """[{path, status, added, removed}] of a two-parent merge's OWN change, from `git show --remerge-diff -p -U0` output:
+    the diff between git's automatic re-merge (conflict markers included) and the committed result. Walking the removed
+    lines in old-file order, the removed marker lines tell where each removed line sat: outside a conflict, on the first
+    parent's side ("ours"), in the diff3 base section, or on the second parent's side ("theirs"). Marker, base-section and
+    theirs-side lines are not the merge's change: dropping the second parent's side keeps the integration line as it was.
+    Ours-side lines lost, lines removed outside a conflict and every added line count. A marker sequence out of order, or
+    a conflict left open at the end of the file, counts every removed line (fail closed)."""
+    files = []
+    cur, in_hunk = None, False
+
+    def close(f):
+        if f is not None and (f["_bad"] or f["_state"] != "none"):
+            f["removed"].extend(f["_side"])
+            f["_side"] = []
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            close(cur)
+            m = re.match(r"^diff --git a/(.*) b/(.*)$", line)
+            cur = {"path": m.group(2) if m else line[len("diff --git "):], "status": "M", "added": [], "removed": [],
+                   "_side": [], "_state": "none", "_bad": False}
+            files.append(cur)
+            in_hunk = False
+            continue
+        if cur is None:
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            if line.startswith("new file mode"):
+                cur["status"] = "A"
+            elif line.startswith("deleted file mode"):
+                cur["status"] = "D"
+            continue
+        if line.startswith("+"):
+            cur["added"].append(line[1:])
+        elif line.startswith("-"):
+            body = line[1:]
+            for rx, before, after in CONFLICT_MARKERS:
+                if rx.match(body):
+                    if cur["_state"] in before:
+                        cur["_state"] = after
+                    else:
+                        cur["_bad"] = True
+                        cur["removed"].append(body)
+                    break
+            else:
+                (cur["removed"] if cur["_state"] in ("none", "ours") else cur["_side"]).append(body)
+    close(cur)
+    out = []
+    for f in files:
+        if f["added"] or f["removed"] or f["status"] in ("A", "D"):
+            out.append({k: f[k] for k in ("path", "status", "added", "removed")})
+    return out
+
+
+def _blobs(root, commit, paths):
+    """{path: blob sha} of the listed paths in commit (absent paths are missing)."""
+    if not paths:
+        return {}
+    raw = git(root, "-c", "core.quotepath=false", "ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths)
+    out = {}
+    for rec in raw.split("\0"):
+        if "\t" in rec:
+            meta, p = rec.split("\t", 1)
+            out[p] = meta.split()[2]
+    return out
+
+
+def _merge_commits(root, rng):
+    """[(sha, message, files)] for every merge commit in rng that is not an ancestor of LEGACY_TIP (merges of W2-W6 and
+    earlier were read by the full waiver check). files: the merge's own change (_parse_remerge_patch), minus any file whose
+    merge blob equals its first-parent blob (the integration line is unchanged there). An octopus merge: the whole diff
+    against its first parent (fail closed)."""
+    extra = []
+    try:
+        git(root, "cat-file", "-e", LEGACY_TIP + "^{commit}")
+        extra = ["^" + LEGACY_TIP]
+    except RuntimeError:
+        pass
+    raw = git(root, "log", "--merges", "--format=%H%x1f%P%x1f%B%x1e", rng, *extra)
+    out = []
+    for chunk in raw.split("\x1e"):
+        chunk = chunk.lstrip("\n")
+        if not chunk.strip():
+            continue
+        sha, parents, msg = chunk.split("\x1f", 2)
+        sha, parents = sha.strip(), parents.split()
+        if len(parents) == 2:
+            text = git(root, "-c", "core.quotepath=false", "-c", "merge.conflictStyle=merge", "show", "--remerge-diff", "-p",
+                       "-U0", "--no-renames", "--no-ext-diff", "--format=", sha)
+            files = _parse_remerge_patch(text)
+            paths = [f["path"] for f in files]
+            mine, first = _blobs(root, sha, paths), _blobs(root, parents[0], paths)
+            files = [f for f in files if mine.get(f["path"]) != first.get(f["path"])]
+        else:
+            files = _parse_raw_and_patch(git(root, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--raw", "-p",
+                                             "-U0", "--no-renames", "--no-ext-diff", "-r", parents[0], sha))
+        out.append((sha, msg, files))
+    return out
+
+
+def _all_range_commits(root, rng):
+    """Non-merge commits plus the merges of _merge_commits, in rev-list (oldest first) order."""
+    commits = _range_commits(root, rng) + _merge_commits(root, rng)
+    order = {s: i for i, s in enumerate(git(root, "rev-list", "--reverse", rng).split())}
+    return sorted(commits, key=lambda c: order.get(c[0], len(order)))
+
+
 def default_range(root, base):
     cands = [base] if base else ["staging/batch1", "origin/staging/batch1", "integ/batch1", "origin/v1.4.00-beta"]
     for c in cands:
@@ -339,7 +470,7 @@ def read_gate_file(gate_root, record):
         return None, "gate file not found"
     try:
         with open(full, "rb") as fh:
-            text = fh.read(4 * 1024 * 1024).decode("utf-8", "replace")
+            text = fh.read(4 * 1024 * 1024).decode("utf-8-sig", "replace")
     except OSError as e:
         return None, "gate file unreadable: %s" % e
     if not text.strip():
@@ -369,26 +500,32 @@ OTHER_STATUSES = ("requested", "revoked")  # known values that never waive
 REGISTER_FIELDS = ("id", "grantor", "date", "reason", "finding", "grant_record", "status")
 # Grant file grammar (B1 audit round 1). The verdict is a whole line "GRANT <ID>" (or "GRANT-WITH-CONDITIONS <ID>"); the
 # FIRST "Grantor:" line names coordinator|owner; one or more "Commits: <sha>[, <sha>...]" lines list every commit the grant
-# covers (full sha, or a unique prefix of at least 9 hex characters). A revocation or refusal line fails the grant closed:
-# case-insensitive, at the start of a line after optional whitespace, list/heading/quote/bold markers and an optional
-# "Status:" / "Verdict:" / "Decision:" label. A mention mid-sentence ("The revoked M1M2 grant has no entry") never counts,
-# and a line that names only other WAIVER ids concerns those ids.
-_MARK = r"(?:[-*#>+]+|__|\d+[.)])"
-_LEAD = r"^[ \t]*(?:" + _MARK + r"[ \t]*)*(?:(?:Status|Verdict|Decision)[ \t]*:[ \t]*(?:" + _MARK + r"[ \t]*)*)?"
-REVOKE_LINE_RX = re.compile(_LEAD + r"REVOKED(?![A-Za-z0-9])", re.I)
-REFUSE_LINE_RX = re.compile(_LEAD + r"(?:REJECTED|NOT[ \t]+GRANTED|DENIED|REFUSED|DECLINED|WITHDRAWN)(?![A-Za-z0-9])", re.I)
+# covers (full sha, or a unique prefix of at least 9 hex characters). A revocation or refusal line fails the grant closed
+# (B1 audit r2 MUST-2, S-1): case-insensitive, as the first word of a line or of a markdown table cell, after optional
+# Unicode whitespace / BOM, markdown markers and up to two labels ("Status:", "Note:", "Update 11-30:", "2026-11-30:",
+# "Status ="). It revokes this file's grant WHATEVER ids the line names ("REVOKED: superseded by WAIVER-X"). A mention
+# mid-sentence ("The revoked M1M2 grant has no entry") never counts.
+_PRE = r"(?:[-*#>+|\[\](){}_~\s\ufeff]|\d+[.)])*"  # one flat class: no nested quantifier, no backtracking blow-up
+_LABEL = r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}[-/]\d{1,2}|[A-Za-z][A-Za-z0-9 .\-/]{0,40})\s*[:=]"
+_LEAD = r"^" + _PRE + r"(?:" + _LABEL + _PRE + r"){0,2}"
+REVOKE_LINE_RX = re.compile(_LEAD + r"(?:REVOKED|SUPERSEDED|RESCINDED|CANCELL?ED|VOID(?:ED)?|RETRACTED)(?![A-Za-z0-9])", re.I)
+REFUSE_LINE_RX = re.compile(_LEAD + r"(?:REJECTED|NOT\s+GRANTED|DENIED|REFUSED|DECLINED|WITHDRAWN)(?![A-Za-z0-9])", re.I)
 GRANTOR_FIRST_RX = re.compile(r"^[ \t]*Grantor:[ \t]*(.*)$", re.I | re.M)
 GRANTOR_VALUE_RX = re.compile(r"^(coordinator|owner)[ \t]*(?:$|[(,])", re.I)
 COMMITS_LINE_RX = re.compile(r"^[ \t]*Commits:[ \t]*(.*)$", re.I | re.M)
 COMMIT_TOKEN_RX = re.compile(r"^[0-9a-fA-F]{9,40}$")
 COMMITS_FORMAT = "Commits: <sha>[, <sha>...] (full sha, or a unique prefix of at least 9 hex characters; one or more lines)"
-WAIVER_TOKEN_RX = re.compile(r"WAIVER-[A-Za-z0-9_.\-]*[A-Za-z0-9_]")
 
 
-def _concerns(line, wid):
-    """True when a verdict line concerns wid: it names wid, or names no WAIVER id at all."""
-    ids = WAIVER_TOKEN_RX.findall(line)
-    return not ids or wid in ids
+def verdict_line_kind(line):
+    """"revoke", "refuse" or None for one grant-file line: the verdict word starts the line, or one of its "|" table
+    cells, after the _LEAD markers and labels."""
+    for part in [line] + (line.split("|") if "|" in line else []):
+        if REVOKE_LINE_RX.match(part):
+            return "revoke"
+        if REFUSE_LINE_RX.match(part):
+            return "refuse"
+    return None
 
 
 def grant_problem(text, entry):
@@ -397,9 +534,10 @@ def grant_problem(text, entry):
     wid = entry["id"]
     lines = text.splitlines()
     for l in lines:
-        if REVOKE_LINE_RX.match(l) and _concerns(l, wid):
+        kind = verdict_line_kind(l)
+        if kind == "revoke":
             return "grant file has a REVOKED line: %r" % l.strip()[:80]
-        if REFUSE_LINE_RX.match(l) and _concerns(l, wid):
+        if kind == "refuse":
             return "grant file has a refusal line: %r" % l.strip()[:80]
     verdict = re.compile(r"^[ \t]*GRANT(?:-WITH-CONDITIONS)?[ \t]+" + re.escape(wid) + r"[ \t]*$")
     if not any(verdict.match(l) for l in lines):
@@ -650,6 +788,48 @@ def check_legacy_shas_in_range(root, register):
             REGISTER_PATH, len(outside), LEGACY_BASE[:9], LEGACY_TIP[:9], ", ".join(s[:9] for s in outside[:5])))
 
 
+def legacy_tip_commits(root, pre):
+    """Full shas of LEGACY_TIP and its ancestors (W2-W6 and older): the only targets a legacy or pre-register Waives: line
+    may waive (MUST-1), and the commits that keep the pre-register ledger rule (L-5). `pre` when LEGACY_TIP is absent."""
+    try:
+        return set(git(root, "rev-list", LEGACY_TIP).split())
+    except RuntimeError:
+        return set(pre)
+
+
+REGISTER_FIX = ("add it in a register commit under WAIVER-REGISTER-<pkg> (python -I tools/gen_waiver_register_legacy.py, "
+                "then --check; docs/audit/waiver-register.md)")
+
+
+def register_folder_problems(register, gate_root):
+    """B1 audit r2 q5: [why] for every mismatch between the register at the range tip and the grant folder
+    <gate root>/waiver-grants: a grant file (not .REVOKED) with no "granted" entry, or a "granted" entry whose grant file
+    is missing or not a valid grant (grammar only: GRANT line, first Grantor line, Commits token form, no revocation
+    line; whether a listed sha resolves is judged where it waives). [] when there is no register at the tip."""
+    if register is None:
+        return []
+    probs = []
+    gdir = os.path.join(gate_root, GRANT_DIR)
+    names = sorted(os.listdir(gdir)) if os.path.isdir(gdir) else []
+    for n in names:
+        wid = n[:-3] if n.lower().endswith(".md") else None
+        if not wid or ".revoked" in n.lower() or not REGISTER_ID_RX.match(wid):
+            continue
+        e = register.get(wid)
+        if e is None:
+            probs.append("grant file %s/%s has no register entry: %s" % (GRANT_DIR, n, REGISTER_FIX))
+        elif e["status"] != "granted":
+            probs.append("grant file %s/%s exists but its register entry has status %r: %s" % (GRANT_DIR, n, e["status"], REGISTER_FIX))
+    form = GrantCache(gate_root, lambda t: t)  # token form only
+    for wid in sorted(register):
+        e = register[wid]
+        if e["status"] == "granted":
+            c, why = form.commits(e)
+            if c is None:
+                probs.append("register entry %s is granted but %s is not a valid grant: %s" % (wid, e["grant_record"], why))
+    return probs
+
+
 _REGISTER_AT_TIP = object()
 
 
@@ -675,20 +855,21 @@ def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill
     check_gate_root_outside(root, gate_root)
     bill_tree = load_bill_tree(root, bill_ref, explicit=bill_ref_explicit)
     results = []
-    commits = _range_commits(root, rng)
+    commits = _all_range_commits(root, rng)
     pre = pre_register_commits(root)
+    legacy_all = legacy_tip_commits(root, pre)
     if register is not None:
         check_legacy_shas_in_range(root, register)
     grants = GrantCache(gate_root, git_resolver(root))
     resolved = {sha: resolve_waivers(waiver_ids(msg), sha, register, gate_root, sha in pre, grants) for sha, msg, _ in commits}
     # B1: a "Waives:" line counts only from a commit whose own trailers resolve. From a register-waived commit, the waived
     # sha must ALSO be on the Commits: line of every granted id that commit carries (a grant covers only what it names).
-    late = []  # (prefix, allowed full shas or None for any)
+    # MUST-1: a Waives: line of a legacy (W2-W6) or pre-register commit may waive only an ancestor of LEGACY_TIP.
+    late = []  # (prefix, allowed full shas, source kind)
     for sha, msg, _ in commits:
         kind = resolved[sha][0]
         if not kind or not has_waiver(msg):
             continue
-        allowed = None
         if kind == "register":
             allowed = None
             for wid in waiver_ids(msg):
@@ -697,13 +878,20 @@ def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill
                     c = grants.commits(e)[0] or set()
                     allowed = c if allowed is None else (allowed & c)
             allowed = allowed or set()
-        late.extend((p, allowed) for p in WAIVES_RX.findall(msg))
+        else:
+            allowed = legacy_all
+        late.extend((p, allowed, kind) for p in WAIVES_RX.findall(msg))
     for sha, msg, files in commits:
         kind, problems = resolved[sha]
-        if kind is None and any(sha.startswith(p) and (allowed is None or sha in allowed) for p, allowed in late):
+        named = [(allowed, src) for p, allowed, src in late if sha.startswith(p)]
+        if kind is None and any(sha in allowed for allowed, _ in named):
             kind = "late"
-        elif kind is None and any(sha.startswith(p) for p, _ in late):
-            problems = problems + ["a later Waives: line names %s, but the waiving commit's grant Commits: line does not" % sha[:9]]
+        elif kind is None and named:
+            if any(src == "register" for _, src in named):
+                problems = problems + ["a later Waives: line names %s, but the waiving commit's grant Commits: line does not" % sha[:9]]
+            if any(src != "register" for _, src in named):
+                problems = problems + ["a legacy or pre-register Waives: line names %s, but such a line may waive only an "
+                                       "ancestor of %s (W2-W6 or older)" % (sha[:9], LEGACY_TIP[:9])]
         bill_touched = [{"status": f["status"], "path": f["path"]} for f in files if f["path"] in bill_tree]
         viol, notes, _ = judge(files, "", bill_files=bill_tree)
         waived = False
@@ -719,6 +907,12 @@ def scan(root, rng, ledger=None, gate_root=None, bill_ref=DEFAULT_BILL_REF, bill
             ent = ledger_entry(ledger, sha)
             if ent is not None:
                 ok, why = gate_check(gate_root, ent.get("gate_record"), sha)
+                if ok and sha not in legacy_all:
+                    # B1 audit L-5: after the register's landing a ledger waiver also needs its waiver id to resolve through
+                    # the register for this commit (a granted entry whose grant lists it), the same rule as a trailer.
+                    lkind, lprob = resolve_waivers([ent.get("waiver_id") or "WAIVER-?"], sha, register, gate_root, False, grants)
+                    if lkind is None:
+                        ok, why = False, "post-register ledger entry needs a register entry: " + "; ".join(lprob)
                 if ok:
                     notes.append("ledger-waived %s: gate record %s" % (ent.get("waiver_id", "?"), ent["gate_record"]))
                     viol, waived, ledger_waived = [], True, True
@@ -912,15 +1106,69 @@ def selftest_failures():
         for line in ("REVOKED 2026-11-29", "REVOKED WAIVER-G", "Revoked WAIVER-G", "  REVOKED by the coordinator", "**REVOKED**",
                      "- REVOKED WAIVER-G", "# REVOKED", "Status: REVOKED", "**Status:** revoked", "> REVOKED", "__REVOKED__",
                      "1. REVOKED", "Verdict: Revoked", "REJECTED", "NOT GRANTED", "- **Denied** 11-29", "Status: refused",
-                     "Declined WAIVER-G", "Withdrawn"):
+                     "Declined WAIVER-G", "Withdrawn",
+                     # B1 audit r2 MUST-2: a revocation naming another (successor) id still revokes this grant
+                     "REVOKED: superseded by WAIVER-G-V2", "REVOKED (see WAIVER-B1-AUDIT1)", "Revoked - replaced by WAIVER-G2 11-30",
+                     "REVOKED WAIVER-G-OLD", "- DENIED WAIVER-OTHER",
+                     # S-1: markdown, labels, Unicode whitespace, synonyms
+                     "[REVOKED]", "| REVOKED |", "| WAIVER-G | REVOKED |", "_Revoked_", "Note: REVOKED", "Update 11-30: REVOKED",
+                     "2026-11-30: REVOKED", "Status = revoked", "\u00a0REVOKED", "\u3000REVOKED", "SUPERSEDED by WAIVER-G2",
+                     "Rescinded 11-30", "CANCELLED", "Canceled", "VOID", "Retracted"):
             put("waiver-grants/WAIVER-G.md", head + good + line + "\n")
             check("grant refused by line %r" % line, grant_check(root, reg["WAIVER-G"], other)[0] is False)
+        put("waiver-grants/WAIVER-G.md", "\ufeffREVOKED\n" + head + good)
+        check("grant refused by a REVOKED first line after a BOM", grant_check(root, reg["WAIVER-G"], other)[0] is False)
+        put("waiver-grants/WAIVER-G.md", "\ufeff" + head + good)
+        check("a BOM before the GRANT line is still a grant", grant_check(root, reg["WAIVER-G"], other) == (True, ""))
         for label, line in (("prose mentioning revoked", "Basis: The revoked M1M2 grant has no entry."),
-                            ("REVOKED for another id", "REVOKED WAIVER-G-OLD"), ("refusal for another id", "- DENIED WAIVER-OTHER"),
                             ("REVOKED mid-line", "Note: an earlier REVOKED entry was replaced"),
-                            ("prose word starting a line", "Revokedness is not a word we use")):
+                            ("prose word starting a line", "Revokedness is not a word we use"),
+                            ("a verb, not a verdict", "Supersedes WAIVER-G-OLD (reviewed again)"),
+                            ("a markdown rule", "-" * 400), ("a long marker run", "|" * 300 + " x")):
             put("waiver-grants/WAIVER-G.md", head + good + line + "\n")
             check("grant kept: " + label, grant_check(root, reg["WAIVER-G"], other) == (True, ""))
+        # register vs grant folder (q5)
+        put("waiver-grants/WAIVER-G.md", head + good)
+        check("folder cross-check: a valid grant with an entry is clean", register_folder_problems(reg, root) == [])
+        put("waiver-grants/WAIVER-ORPHAN.md", "GRANT WAIVER-ORPHAN\nGrantor: coordinator\nCommits: %s\n" % other)
+        put("waiver-grants/WAIVER-OLD.REVOKED.md", "GRANT WAIVER-OLD\nREVOKED WAIVER-OLD\n")
+        probs = register_folder_problems(reg, root)
+        check("folder cross-check: a grant file with no entry fails, a .REVOKED file does not",
+              len(probs) == 1 and "WAIVER-ORPHAN.md has no register entry" in probs[0] and "WAIVER-REGISTER-" in probs[0])
+        os.remove(os.path.join(root, "waiver-grants", "WAIVER-ORPHAN.md"))
+        put("waiver-grants/WAIVER-G.md", head + good + "REVOKED\n")
+        probs = register_folder_problems(reg, root)
+        check("folder cross-check: a granted entry with a revoked grant fails", len(probs) == 1 and "WAIVER-G is granted" in probs[0])
+        check("folder cross-check: no register, no check", register_folder_problems(None, root) == [])
+        put("waiver-grants/WAIVER-G.md", head + good)
+        # merge commits: the remerge-diff parser (L-6a)
+        hdr = "diff --git a/t/FooTests.cpp b/t/FooTests.cpp\nindex 1..2 100644\n--- a/t/FooTests.cpp\n+++ b/t/FooTests.cpp\n"
+        ours = hdr + "@@ -3 +2,0 @@\n-<<<<<<< 1111111 (main)\n@@ -5,3 +3,0 @@\n-=======\n-CHECK(2a);\n->>>>>>> 2222222 (side)\n"
+        theirs = hdr + "@@ -3,3 +2,0 @@\n-<<<<<<< 1111111 (main)\n-CHECK(2b);\n-=======\n@@ -7 +4,0 @@\n->>>>>>> 2222222 (side)\n"
+        diff3 = hdr + ("@@ -3 +2,0 @@\n-<<<<<<< a\n@@ -5,4 +3,0 @@\n-||||||| base\n-CHECK(old);\n-=======\n-CHECK(2a);\n"
+                       "@@ -9 +4,0 @@\n->>>>>>> b\n")
+        union = hdr + "@@ -3 +2,0 @@\n-<<<<<<< a\n@@ -5 +3,0 @@\n-=======\n@@ -7 +4,0 @@\n->>>>>>> b\n"
+        evil = hdr + "@@ -2 +1,0 @@\n-CHECK(2);\n"
+        edit = hdr + "@@ -3,4 +2,0 @@\n-<<<<<<< a\n-=======\n-CHECK(2a);\n->>>>>>> b\n@@ -2 +2 @@\n+CHECK(9);\n"
+        broken = hdr + "@@ -3,3 +2,0 @@\n-=======\n-CHECK(2a);\n->>>>>>> b\n"
+        opened = hdr + "@@ -3,2 +2,0 @@\n-<<<<<<< a\n-CHECK(2b);\n"
+        added = ("diff --git a/tools/check_new.py b/tools/check_new.py\nnew file mode 100644\nindex 0..1\n--- /dev/null\n"
+                 "+++ b/tools/check_new.py\n@@ -0,0 +1 @@\n+x = 1\n")
+        gone = ("diff --git a/t/FooTests.cpp b/t/FooTests.cpp\ndeleted file mode 100644\nindex 1..0\n--- a/t/FooTests.cpp\n"
+                "+++ /dev/null\n@@ -1 +0,0 @@\n--- a comment line starting with dashes\n")
+        P = _parse_remerge_patch
+        check("remerge: a conflict resolved to the first parent's text is no change", P(ours) == [])
+        check("remerge: a conflict resolved to the second parent's text loses the first parent's lines",
+              [f["removed"] for f in P(theirs)] == [["CHECK(2b);"]])
+        check("remerge: the diff3 base section is not content", P(diff3) == [])
+        check("remerge: a union resolution is no change", P(union) == [])
+        check("remerge: a line removed outside a conflict counts", [f["removed"] for f in P(evil)] == [["CHECK(2);"]])
+        check("remerge: an added line counts", [(f["added"], f["removed"]) for f in P(edit)] == [(["CHECK(9);"], [])])
+        check("remerge: markers out of order count every line", len(P(broken)[0]["removed"]) == 3 and "CHECK(2a);" in P(broken)[0]["removed"])
+        check("remerge: a conflict left open counts its lines", P(opened)[0]["removed"] == ["CHECK(2b);"])
+        check("remerge: a file added in the resolution", [(f["path"], f["status"], f["added"]) for f in P(added)] == [("tools/check_new.py", "A", ["x = 1"])])
+        check("remerge: a file deleted in the resolution", [(f["status"], f["removed"]) for f in P(gone)] == [("D", ["-- a comment line starting with dashes"])])
+        check("remerge: a judged evil merge is flagged", [v[0] for v in judge(P(evil), "m")[0]] == ["test"])
         os.remove(os.path.join(root, "waiver-grants", "WAIVER-G.md"))
         check("a missing grant file grants nothing", grant_check(root, reg["WAIVER-G"], other) == (False, "gate file not found"))
         try:
@@ -972,6 +1220,7 @@ def main(argv=None):
         register = load_register(a.root, tip_of(rng))
         res = scan(a.root, rng, load_ledger(a.root, tip_of(rng), a.ledger), a.gate_root,
                    bill_ref=bill_ref, bill_ref_explicit=a.bill_ref is not None, register=register)
+        reg_probs = register_folder_problems(register, a.gate_root or os.environ.get("VP_GATE_ROOT") or DEFAULT_GATE_ROOT)
     except RuntimeError as e:
         print("check_test_tamper: error: %s" % e)
         return 2
@@ -979,13 +1228,14 @@ def main(argv=None):
     bill_inventory = [{"sha": r["sha"], "status": bf["status"], "path": bf["path"]}
                       for r in res for bf in r.get("bill_files", [])]
     if a.json:
-        print(json.dumps({"range": rng, "commits": len(res), "flagged": len(bad),
+        print(json.dumps({"range": rng, "commits": len(res), "flagged": len(bad), "register_problems": reg_probs,
                           "bill_files": bill_inventory, "results": res}, indent=1))
     else:
         nled = sum(1 for r in res if r["ledger_waived"])
-        print("test tamper: range %s, %d commit(s), %d flagged, %d waived (%d by trailer), ledger-waived %d" % (
-            rng, len(res), len(bad), sum(1 for r in res if r["waived"]), sum(1 for r in res if r["waived"] and not r["ledger_waived"]), nled))
         nby = lambda k: sum(1 for r in res if r["waived_by"] == k)
+        print("test tamper: range %s, %d commit(s), %d flagged, %d waived (register %d, legacy %d, late %d, trailer %d, ledger %d),"
+              " ledger-waived %d" % (rng, len(res), len(bad), sum(1 for r in res if r["waived"]), nby("register"), nby("legacy"),
+                                     nby("late"), nby("trailer"), nled, nled))
         print("waiver register %s at tip: register-waived %d, legacy %d, late %d, pre-register trailer %d, unregistered %d" % (
             "present" if register is not None else "ABSENT", nby("register"), nby("legacy"), nby("late"), nby("trailer"),
             sum(1 for r in res if r["unregistered"])))
@@ -997,14 +1247,17 @@ def main(argv=None):
                 print("  note %s %s" % (r["sha"], n))
             for cls, path, why in r["violations"]:
                 print("  FLAG %s %s [%s] %s: %s" % (r["sha"], r["subject"], cls, path, why))
-        if bad:
+        print("register vs grant folder: %d problem(s)" % len(reg_probs))
+        for p in reg_probs:
+            print("  FAIL register: " + p)
+        if bad or reg_probs:
             print("FAIL: revert the change or request a waiver (owner rule 19). A WAIVER trailer alone waives NOTHING. Every new"
                   " waiver needs (1) an entry in %s (grantor coordinator or owner, date, reason, finding, status \"granted\")"
                   " AND (2) a grant file <gate root>/waiver-grants/<ID>.md (VP_GATE_ROOT, default %s) containing \"GRANT <ID>\", written only"
                   " by the coordinator or the owner, with a line \"%s\" that lists this commit."
                   " Coders request a waiver; they never grant one (docs/audit/waiver-register.md)."
                   % (REGISTER_PATH, DEFAULT_GATE_ROOT, COMMITS_FORMAT))
-    return 1 if (bad and a.strict) else 0
+    return 1 if ((bad or reg_probs) and a.strict) else 0
 
 
 if __name__ == "__main__":

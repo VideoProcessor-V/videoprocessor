@@ -32,17 +32,18 @@ Coders request a waiver; they never grant one.
    - A `Waives: <sha>` follow-up counts only when the waived sha is also listed.
    - After a rebase or cherry-pick, add the new shas to the Commits line.
    - A grant with no Commits line waives nothing.
-   - To revoke, add a line such as `REVOKED <ID> <date> <why>`, or rename the file to `<ID>.REVOKED.md`.
-     - Any case counts.
-     - It may follow `-`, `*`, `#`, `>`, `**` or a `Status:` label.
-     - Refusal lines (`REJECTED`, `NOT GRANTED`, `DENIED`, `REFUSED`, `DECLINED`, `WITHDRAWN`) count the same way.
-     - A mention mid-sentence does not count.
+   - **To revoke, rename the file to `<ID>.REVOKED.md`.** A revocation line in the file is the second safeguard:
+     - a line such as `REVOKED <ID> <date> <why>`, in any case;
+     - the verdict word may follow markdown markers (`-` `*` `#` `>` `+` `|` `[` `(` `_` `~`, `1.`), Unicode spaces, and up to two labels such as `Status:`, `Note:`, `Update 11-30:`, `2026-11-30:` or `Status =`; it may also start a table cell;
+     - revocation words: `REVOKED`, `SUPERSEDED`, `RESCINDED`, `CANCELLED`, `VOID`, `RETRACTED`; refusal words: `REJECTED`, `NOT GRANTED`, `DENIED`, `REFUSED`, `DECLINED`, `WITHDRAWN`;
+     - such a line revokes the grant of the file it is in, **whatever ids it names**: `REVOKED: superseded by WAIVER-X` revokes this grant;
+     - a mention mid-sentence does not count, so write the verdict word first.
 4. **Only then does the register entry go in.** The entry is added in the package (or at merge, by the lead):
    ```json
    {"id": "WAIVER-<ID>", "grantor": "coordinator", "date": "YYYY-MM-DD", "reason": "...", "finding": "...",
     "grant_record": "waiver-grants/WAIVER-<ID>.md", "status": "granted"}
    ```
-   To add entries for every grant file that exists, run `python -I tools/gen_waiver_register_legacy.py`. It regenerates the file, then `--check` confirms it is current. The register edit is itself a guarded change, so the commit carries a granted trailer.
+   To add entries for every grant file that exists, run `python -I tools/gen_waiver_register_legacy.py`. It regenerates the file, then `--check` confirms it is current. The register edit is itself a guarded change, so the commit carries a granted trailer: per merge, a register commit under `WAIVER-REGISTER-<pkg>`.
 
 ## What the checker accepts
 
@@ -64,11 +65,25 @@ A trailer that fails these conditions leaves the commit flagged as **unregistere
 - a grant that does not list the commit;
 - a legacy id reused on a later commit.
 
-A `Waives: <sha>` follow-up counts only when the waiving commit's own trailers pass, and the waived sha is on that grant's Commits line. The ledger (`docs/audit/waiver-ledger.json`, with sha-bound gate records) keeps working as before.
+A `Waives: <sha>` follow-up counts only when the waiving commit's own trailers pass, and the waived sha is on that grant's Commits line. A `Waives:` line in a W2-W6 or pre-register commit may waive only a commit of W2-W6 or older (an ancestor of 57f9a545a), never a later one.
 
-Grant files are valid at once for every branch. A TD lane can get its grant files now and add the entries when it carries this register.
+The ledger (`docs/audit/waiver-ledger.json`, with sha-bound gate records) still waives W2-W6 and older commits. For any later commit, its `waiver_id` must also resolve through the register for that commit, the same rule as a trailer (TEAM-RULES:83).
 
-The summary line prints: register-waived, legacy, late, pre-register trailer and unregistered.
+**Merge commits.** We land packages with `git merge --no-ff`, so a merge can carry its own change in a conflict resolution or an "evil merge" edit.
+- Every merge after 57f9a545a is judged by `git show --remerge-diff`: only what the merge changed against git's automatic re-merge counts.
+- Not counted: conflict markers, the diff3 base section, and the discarded side of the second parent (the merged branch). A clean merge, a union resolution, or a conflict resolved to the first parent's text has no change.
+- Counted: first-parent (integration-line) lines lost in the resolution, so a conflict resolved to the merged branch's text that drops an integration-line test line is flagged; lines removed outside a conflict; every added line.
+- A flagged merge needs a granted waiver whose Commits line lists the merge sha. An octopus merge is judged by its whole diff against the first parent.
+
+**Register and grant folder must agree.** When the range tip carries the register, the checker compares it with `<gate root>/waiver-grants`:
+- a grant file (not `.REVOKED`) with no "granted" entry is a `FAIL register` line;
+- a "granted" entry whose grant file is missing or not a valid grant is a `FAIL register` line.
+
+Both make `--strict` exit 1. The fix is a register commit under `WAIVER-REGISTER-<pkg>`, normally made by the lead at merge. So a grant file waives on a branch only once that branch's register has the entry; a branch without the register waives nothing after fc757b1bc.
+
+**Conditional grants.** The checker treats GRANT-WITH-CONDITIONS like GRANT. The fix lead tracks each grant's conditions on the merge checklist at every merge; an open condition blocks that merge.
+
+The first summary line splits waivers: register, legacy, late, trailer (pre-register) and ledger. The second prints register-waived, legacy, late, pre-register trailer and unregistered.
 
 ## Legacy statuses
 

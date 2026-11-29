@@ -60,6 +60,24 @@
    "status": "granted"
   },
   {
+   "id": "WAIVER-A3-COMPLIANCE-BASELINE",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "read the diff (tools/run_compliance.py, compliance-baseline.json, test_run_compliance.py). STRICTER: a range run now takes an explicit, committed range and exits 2 on a missing/malformed baseline (no silent range); --full-scan unchanged. Red at 57f9a545a runner (2 fail + 1 error), green at tip 13/13 (coder-reported; the package audit re-checks). The record commit sha is added here when it exists.",
+   "finding": "see waiver-grants/WAIVER-A3-COMPLIANCE-BASELINE.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-A3-COMPLIANCE-BASELINE.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-A3-REGRAFT-EXCEPTIONS",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "owner OD 11-29 (~10:22 by date; the commit cites \"~10:45\", a clock-drift label for the same ruling). Read the diff: 14 named ALLOW_UNTAGGED_REFS entries (G1-G5, R3, R4, R5/R6), each with exact text, match count, reason, revert_breaks and \"expires\": \"regraft-D\"; the checker fails once docs/audit/regraft-landed.json exists while any remains; self-tests added. Hook-lines baseline/budget only go DOWN (H2 2799 -> 2791). No hook-site raise. Rows mirrored in w6-review\\fix\\regraft-exceptions.md (linked from 102b).",
+   "finding": "see waiver-grants/WAIVER-A3-REGRAFT-EXCEPTIONS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-A3-REGRAFT-EXCEPTIONS.md",
+   "status": "granted"
+  },
+  {
    "id": "WAIVER-B1-AUDIT1",
    "date": "2026-11-29",
    "finding": "B1 audit round 1: B-1, H-1, M-1, M-2, M-3, L-1, L-4",
@@ -75,6 +93,24 @@
    "reason": "B1: audit round 1 red/green tests; test grant files carry Commits: lines",
    "grantor": "coordinator",
    "grant_record": "waiver-grants/WAIVER-B1-AUDIT1-TESTS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-B1-AUDIT2",
+   "date": "2026-11-29",
+   "finding": "B1 audit round 2: MUST-1, MUST-2, S-1, q5 (S-3); round 1 L-2, L-5, L-6a",
+   "reason": "B1: legacy Waives: lines waive only W2-W6 or older; any revocation line revokes; register vs grant folder cross-check; merges judged by their remerge diff; ledger waivers need the register; summary split",
+   "grantor": "coordinator",
+   "grant_record": "waiver-grants/WAIVER-B1-AUDIT2.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-B1-AUDIT2-TESTS",
+   "date": "2026-11-29",
+   "finding": "B1 audit round 2: MUST-1, MUST-2, S-1, q5 (S-3); round 1 L-2, L-5, L-6a",
+   "reason": "B1: audit round 2 red/green tests; other-id and labelled revocations now revoke; summary split",
+   "grantor": "coordinator",
+   "grant_record": "waiver-grants/WAIVER-B1-AUDIT2-TESTS.md",
    "status": "granted"
   },
   {
@@ -102,6 +138,33 @@
    "reason": "reviewed 45c852dab. 14 new register tests: 7 fail at 57f9a545a and pass at the tip. The 8 adapted GitTests keep the same assertions, with expected values unchanged (5 assertEqual removed and 5 identical ones added via _main, which builds commits under the legacy base). Mutation proof M1-M5 is in <work root>/reviews-scratch/w6-fix/b1-mutations/ (all red).",
    "finding": "see waiver-grants/WAIVER-B1-TESTS.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-B1-TESTS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-C2-CR-DEFAULT",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the diff: default-pin tests move hermite -> catmull_rom per owner OD 11-29 ~09:00; the non-default load/retain/preserve tests use mitchell instead of catmull_rom (same assertion strength); Original-pathway reset expectation follows the new default. Mechanical per an owner ruling.",
+   "finding": "see waiver-grants/WAIVER-C2-CR-DEFAULT.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-C2-CR-DEFAULT.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-C2-H2-CODED-RANGE",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the diff: the coded-footage test is tagged LIMITED range and checks the worst value per band against derived bars halfway between each patch code and the nominal clamp limit (BTB < bar, WTW > bar), scaler review H-2. Stricter (it now detects a clamp).",
+   "finding": "see waiver-grants/WAIVER-C2-H2-CODED-RANGE.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-C2-H2-CODED-RANGE.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-C2-LF-RENORM",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "verified `git show --ignore-cr-at-eol b5074e6f4` is EMPTY: line endings only (CRLF -> LF) in AdaptiveScalingHookTests.cpp, scaler review M-6. No content change. The record commit is added here when it exists.",
+   "finding": "see waiver-grants/WAIVER-C2-LF-RENORM.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-C2-LF-RENORM.md",
    "status": "granted"
   },
   {
@@ -231,12 +294,129 @@
    "status": "granted"
   },
   {
+   "id": "WAIVER-SCALER-FIX-CODED-CONTROL",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): GRANT.",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-CODED-CONTROL.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-CODED-CONTROL.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-H2",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): JUSTIFIED/STRICTER on reading every test hunk (replayed from the 11-28 scaler fix branch onto W6).",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-H2.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-H2.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-H3",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): JUSTIFIED/STRICTER on reading every test hunk (replayed from the 11-28 scaler fix branch onto W6).",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-H3.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-H3.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-H4",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): JUSTIFIED/STRICTER on reading every test hunk (replayed from the 11-28 scaler fix branch onto W6).",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-H4.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-H4.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-H5-BENCH",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): GRANT.",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-H5-BENCH.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-H5-BENCH.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-M1",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): JUSTIFIED/STRICTER on reading every test hunk (replayed from the 11-28 scaler fix branch onto W6).",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-M1.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-M1.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-M4",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): JUSTIFIED/STRICTER on reading every test hunk (replayed from the 11-28 scaler fix branch onto W6).",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-M4.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-M4.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-RAMP-COMPILE",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): GRANT.",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-RAMP-COMPILE.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-RAMP-COMPILE.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-RATCHET",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): GRANT; confirmed ceilings only lowered. Re-measured on the merged tree at landing.",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-RATCHET.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-RATCHET.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-U1",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): GRANT.",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-U1.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-U1.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-SCALER-FIX-U7",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus waiver check (w6-review\\fix\\audits\\C2-waiver-check.md): GRANT.",
+   "finding": "see waiver-grants/WAIVER-SCALER-FIX-U7.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-SCALER-FIX-U7.md",
+   "status": "granted"
+  },
+  {
    "id": "WAIVER-TD-SET-3-COVERAGE",
    "grantor": "coordinator",
    "date": "2026-11-29",
    "reason": "80b79ff1e changes coverage in the VP-V file VpvConfigTests.cpp, after the pure move a868aaa67 (check_pure_move 0 mismatches). Bill's file only loses lines (0 insertions / 64 deletions against the base), per the owner's 11:00 ruling. A tier-table toggle counts as coverage only when it is that unit's bound toggle. Every previously required key is still required, and two in-test negative cases (no control; unbound decoy) stay uncovered. Note: the copied helpers are recorded in A2's log; check_private_copies skips tests folders, so follow-up B2/B3 should extend the checker to cover them.",
    "finding": "see waiver-grants/WAIVER-TD-SET-3-COVERAGE.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-TD-SET-3-COVERAGE.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-TD-SET-3-MOVE",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "owner 11-29 ~11:00 ruling (move VP-V tests out of Bill's test files as pure moves). Verified: all 64 lines removed from ConfigEditorWindowTests.cpp reappear in VpvConfigTests.cpp (0 missing); same pattern as WAIVER-A2-CEW-MOVE.",
+   "finding": "see waiver-grants/WAIVER-TD-SET-3-MOVE.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-TD-SET-3-MOVE.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-TD-SET-3-REVERT",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "exact revert of acf4d0cdb in Bill's ConfigEditorWindowTests.cpp; verified git diff acf4d0cdb~1..5ee2e48b4 on that file is empty. Restores Bill's bytes; weakens nothing.",
+   "finding": "see waiver-grants/WAIVER-TD-SET-3-REVERT.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-TD-SET-3-REVERT.md",
    "status": "granted"
   },
   {
@@ -264,6 +444,96 @@
    "reason": "reviewed the diff. The test change is stricter or additive: the identity tests now FAIL on a missing or incompatible baseline instead of skip-passing, prerequisite kinds are only appended, and the README change is wording only. No hash or comparison assertion is weakened. Mutation proof in w6-review/fix\\logs\\A1-log.md (M1-M5 red); the C++ red/green comes from build turn a1-tip-turn.ps1.",
    "finding": "tests-tools H1, bill-extraction H1/H2, tests-tools L5/N5.",
    "grant_record": "waiver-grants/WAIVER-W6FIX-A1-README.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-A4-EXACT",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the test diff: the old 'physical bound' lattice (<= 1e-5) is replaced by BIT-EXACT true BTB and true WTW at every gain >= 1 (worst diff == 0.0) across a code lattice, a follow-white law below gain 1 within a derived tolerance, a knee-onset check, the boost-1 crossing <= 5e-4, absolute per-step limits (91c2478b4), the owner near-white table GPU vs CPU law <= 0.05 code, and a WTW/BTB probe through the real render path. Stricter. Owner rulings OD 11-21 14:38/14:44 and 11-29 option 2. Prod change 2988c3a6f carries no waiver (production code). Record-commit shas are added when they exist.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-A4-EXACT.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-A4-EXACT.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-A4-KNEE",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the test diff: the old 'physical bound' lattice (<= 1e-5) is replaced by BIT-EXACT true BTB and true WTW at every gain >= 1 (worst diff == 0.0) across a code lattice, a follow-white law below gain 1 within a derived tolerance, a knee-onset check, the boost-1 crossing <= 5e-4, absolute per-step limits (91c2478b4), the owner near-white table GPU vs CPU law <= 0.05 code, and a WTW/BTB probe through the real render path. Stricter. Owner rulings OD 11-21 14:38/14:44 and 11-29 option 2. Prod change 2988c3a6f carries no waiver (production code). Record-commit shas are added when they exist.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-A4-KNEE.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-A4-KNEE.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-A4-PATHBOUND",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the test diff: the old 'physical bound' lattice (<= 1e-5) is replaced by BIT-EXACT true BTB and true WTW at every gain >= 1 (worst diff == 0.0) across a code lattice, a follow-white law below gain 1 within a derived tolerance, a knee-onset check, the boost-1 crossing <= 5e-4, absolute per-step limits (91c2478b4), the owner near-white table GPU vs CPU law <= 0.05 code, and a WTW/BTB probe through the real render path. Stricter. Owner rulings OD 11-21 14:38/14:44 and 11-29 option 2. Prod change 2988c3a6f carries no waiver (production code). Record-commit shas are added when they exist.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-A4-PATHBOUND.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-A4-PATHBOUND.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-B2-CAMFIT",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the diff: restores the dropped check (ea769e53d lost in merge 85a52da63) that a refused Submit after Stop retains no field copy (weak_ptr expires). Stricter.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-B2-CAMFIT.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-B2-CAMFIT.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-B2-KIND",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the diff: Kind::PqOutput appended (marker SKIP-NO-PQ-OUTPUT), armed only by VP_TEST_REQUIRE_HARDWARE, with a CPU env-guard proof incl. negative controls (meter/projector not armed). Additive, stricter.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-B2-KIND.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-B2-KIND.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-B2-RULE-T",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the declared-copies file and rule summary: new checker rule t (VP-V test helpers copying a Bill test helper) with private_copies_declared.json; each entry carries origin, reason and a decision citing the owner's 11-29 no-Bill-edit ruling. Covers also B2's follow-up fold/declare commit once its sha is added here (coordinator ruling 11-29 ~10:27: fold the 20 VP-V-internal duplicates into shared VP-V support headers, declare the 45 single copies).",
+   "finding": "see waiver-grants/WAIVER-W6FIX-B2-RULE-T.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-B2-RULE-T.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-B2-S2",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the diff: the HDR PQ leg's bare SKIP log becomes RequireOrSkip(Kind::PqOutput); under the chain gate an SDR output FAILS (listed known failure S5-HIGH-01). Stricter (triage S2, tests-tools M4).",
+   "finding": "see waiver-grants/WAIVER-W6FIX-B2-S2.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-B2-S2.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-B2-S5",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the diff: wholly-WTW excess check goes from a fixed 2e-3 to GPU-vs-GPU one storage half-ULP per output (fp16: 2^-11 in [1,2)), plus an exact CPU law (1e-9) and an analytic peak-white case. Stricter.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-B2-S5.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-B2-S5.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-B2-S6",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the diff: the fitted 1e-4 RGB-mode Ct/Cp tolerance (0b52acb73 had loosened 1e-5 -> 1e-4 underived) is replaced by a per-pixel fp32 error-propagation bound (2 ULP per transcendental, matrix rows, PQ EOTF/OETF). CONDITIONAL: before merge (a) the mutation proof (an injected chroma drift above the bound turns red) exists with TRX, and (b) the logged worst per-pixel bound is reported; if any pixel's bound exceeds 1e-5 the report explains why the derivation needs it. The package audit checks both.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-B2-S6.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-B2-S6.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-B2-SPEEDUP",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "Read the diff: SpeedupGating() = REQUIRE_SPEEDUP or RequireHardware(), so a missing BEFORE number fails the chain gate again (as before 85ef8450e); CPU env-guard test with negative controls. Stricter.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-B2-SPEEDUP.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-B2-SPEEDUP.md",
    "status": "granted"
   },
   {
