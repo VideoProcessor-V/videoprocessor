@@ -3202,6 +3202,35 @@ if (p.x < sz.x && p.y < sz.y) {
 			std::ifstream clean(job.dir + "\\clean.yuv", std::ios::binary);
 			std::ifstream probeA(job.dir + "\\probeA.yuv", std::ios::binary), probeB(job.dir + "\\probeB.yuv", std::ios::binary);
 			Assert::IsTrue(clean.good() && probeA.good() && probeB.good(), L"clean.yuv / probeA.yuv / probeB.yuv present");
+			// GPU warm-up to load clocks before anything is timed (inventory rule: steady clocks): VP_A5_WARMUP_S seconds
+			// (default 20; 0 on WARP) of the debander on the first frame; the script logs clocks / pstate meanwhile.
+			{
+				const std::string ws = RealClip::Env("VP_A5_WARMUP_S");
+				const double warm = ws.empty() ? 20.0 : std::atof(ws.c_str());
+				std::ifstream first(job.dir + "\\clean.yuv", std::ios::binary);
+				A5Bench::Frame f0;
+				A5Bench::Planes p0;
+				std::string warmError;
+				if (warm > 0.0 && A5Bench::ReadFrame(first, W, H, f0) && A5Bench::Upload(gpu, f0, p0, warmError))
+				{
+					VpDebander::Module warmMod;
+					VpDebander::Params wp;
+					wp.thresholdCodes = 6.0;
+					wp.colorDepth = depth;
+					wp.radiusScale = H / 1080.0;
+					pl_frame wout{};
+					const auto start = std::chrono::steady_clock::now();
+					int n = 0;
+					while (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < warm)
+					{
+						warmMod.Apply(gpu, dispatch, p0.frame, wp, wout, 1);
+						if (++n % 8 == 0) pl_gpu_finish(gpu);
+					}
+					pl_gpu_finish(gpu);
+					warmMod.Release(gpu);
+					Logger::WriteMessage(("A5 bench warm-up: " + std::to_string(n) + " passes\n").c_str());
+				}
+			}
 			A5Bench::LightProducts timingLight;
 			bool haveTimingLight = false;
 			A5Bench::LightProducts lightPer[3];
