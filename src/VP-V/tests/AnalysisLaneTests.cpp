@@ -14,6 +14,7 @@
 // test bounded.
 
 #include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/SkeletonAcquireLane.h>
 #include <VP-V/core/FrameSeal.h>
 #include <VP-V/core/FramesInFlight.h>
 #include <VP-V/modules/drive/led_compensation/LedResyncPolicy.h>
@@ -3283,6 +3284,134 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(p4At2.seal.reason == SealReason::StampMismatch,
 				L"negative control: kFull advance must still reject ahead-published P4 with StampMismatch");
 			r.lane.OnFrameRetired(2, 0);
+		}
+
+		// W6-SEAL: non-discontinuity Configure rebuild (kRebuildQueue / kRebuildConsumers) must directly carry
+		// already-published P1/P4 frames into the replacement state so:
+		//   (a) an off-render-thread Acquire (MotionAhead::Producer worker) never hits State::Absent -> WrongThread
+		//       (which forced a 1-frame private U3 HIDDEN-COPY across gen=1 -> gen=2 rebuilds),
+		//   (b) render-thread Acquire of P4(fromSeq - 1) immediately after OnRenderStart(fromSeq) reuses carried
+		//       bytes with zero duplicate P1/P4 recomputation, and
+		//   (c) same-input negative control: a discontinuity rebuild (kRebuildFull) clears carried bytes and
+		//       never serves stale pre-discontinuity data.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReconfigureCarriesPublishedP1AndHistoryP4WithoutOffThreadMissOrRecompute)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReconfigureCarriesPublishedP1AndHistoryP4WithoutOffThreadMissOrRecompute)
+		{
+			Rig r(32);
+			// Declare P4 consumer lag 4 (matching SkeletonModule's kScenePrimeFrames history retention).
+			ConsumerDecl sceneConsumer;
+			sceneConsumer.id = 1;
+			sceneConsumer.name = "test.scene";
+			AddConsume(sceneConsumer, kP1HalfLuma, uint8_t(0));
+			AddConsume(sceneConsumer, kP4SourceStats, uint8_t(4));
+			r.consumers = { sceneConsumer };
+			r.gs.laneLead = 5;
+			r.gs.queueDepth = 8;
+
+			std::atomic<uint64_t> p1LiveCalls{ 0 };
+			std::atomic<uint64_t> p4LiveCalls{ 0 };
+			r.Register();
+			r.lane.RegisterCpuLiveCompute(kP1HalfLuma,
+				[&p1LiveCalls](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+					p1LiveCalls.fetch_add(1, std::memory_order_relaxed);
+					return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+				});
+			r.lane.RegisterCpuLiveCompute(kP4SourceStats,
+				[&p4LiveCalls](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
+					p4LiveCalls.fetch_add(1, std::memory_order_relaxed);
+					return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], Dims{ kW, kH }, dst, n);
+				});
+
+			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			BindLaneToMemo(r.lane, memo, LaneGpuHandleOf(),
+				[&r](ProductId id) { return r.lane.Lease(id); });
+
+			// Initial Configure (gen=1) from seq=1, feed frames 1..6 and pump workers so P1 & P4 publish ahead.
+			Assert::AreEqual(uint32_t(kRebuildFirst), r.Configure(LaneSettings::Mode::On, false, 1));
+			for (uint64_t s = 1; s <= 6; ++s)
+				r.lane.OnSourceFrame(r.View(s));
+			r.Pump();
+
+			// Seal frame 1 (now Sealed in gen=1); snapshot ground-truth bytes for P4(1), P1(3), P1(5).
+			const std::vector<ProductFrameResult> res1 = r.Begin(1);
+			Assert::IsTrue(Rig::Res(res1, kP1HalfLuma).seal.reason == SealReason::Accepted);
+			Assert::IsTrue(Rig::Res(res1, kP4SourceStats).seal.reason == SealReason::Accepted);
+			const auto copySlot = [&](ProductId id, uint64_t seq) {
+				std::vector<uint8_t> bytes;
+				const LaneLease lease = r.lane.Lease(id);
+				Assert::IsTrue(lease.Valid() && lease.bytes != nullptr);
+				const PublishedRead pr = ReadPublishedBytes(lease, id, seq, lease.bytes->Bytes(),
+					[&bytes](const uint8_t* p, size_t n) { bytes.assign(p, p + n); });
+				Assert::IsTrue(pr == PublishedRead::Copied && !bytes.empty());
+				return bytes;
+			};
+			const std::vector<uint8_t> truthP4At1 = copySlot(kP4SourceStats, 1);
+			const std::vector<uint8_t> truthP1At3 = copySlot(kP1HalfLuma, 3);
+			const std::vector<uint8_t> truthP1At5 = copySlot(kP1HalfLuma, 5);
+			const uint64_t gen1 = r.lane.Generation();
+
+			// Trigger non-discontinuity Configure rebuild (kRebuildQueue, shrinking laneLead 5 -> 1) at fromSeq=2.
+			// Do NOT pump workers yet: reproduces the exact live race window right after Configure swaps state_.
+			r.gs.laneLead = 1;
+			const uint32_t rebuildReasons = r.Configure(LaneSettings::Mode::On, false, 2);
+			Assert::IsTrue((rebuildReasons & kRebuildQueue) != 0u, L"laneLead shrink triggers kRebuildQueue");
+			Assert::IsTrue(r.lane.Generation() > gen1, L"Configure produced replacement LaneState generation");
+
+			// (a) Off-render-thread Acquire (MotionAhead::Producer worker thread) for BOTH in-ring seq=3 and
+			//     overflow seq=5 (beyond the shrunken gen=2 ring) must succeed immediately with exact bytes.
+			AcquireResult workerR3, workerR5;
+			std::vector<uint8_t> gotP1At3, gotP1At5;
+			std::thread producerWorker([&]() {
+				workerR3 = memo.Acquire(kP1HalfLuma, 3, AcquireForm::Cpu);
+				if (workerR3.Ok() && workerR3.cpu != nullptr)
+					gotP1At3.assign(workerR3.cpu, workerR3.cpu + workerR3.cpuBytes);
+				workerR5 = memo.Acquire(kP1HalfLuma, 5, AcquireForm::Cpu);
+				if (workerR5.Ok() && workerR5.cpu != nullptr)
+					gotP1At5.assign(workerR5.cpu, workerR5.cpu + workerR5.cpuBytes);
+			});
+			producerWorker.join();
+
+			Assert::IsTrue(workerR3.Ok() && workerR3.source == AcquireSource::LaneSlot,
+				L"off-thread P1(3) across gen1->gen2 rebuild must reuse carried lane slot (not WrongThread / private U3)");
+			Assert::IsTrue(gotP1At3 == truthP1At3, L"carried P1(3) bytes must be bit-identical to gen=1");
+			Assert::IsTrue(workerR5.Ok() && workerR5.source == AcquireSource::LaneSlot,
+				L"off-thread P1(5) beyond shrunken gen=2 ring must reuse carried bytes (not WrongThread / private U3)");
+			Assert::IsTrue(gotP1At5 == truthP1At5, L"carried P1(5) bytes must be bit-identical to gen=1");
+
+			// (b) Render-thread seal of fromSeq=2 + immediate Acquire of history P4(1) (SceneFactsFor(2) pattern)
+			//     must incur ZERO duplicate live/owner recomputes of P1 or P4.
+			const uint64_t p1LiveBefore = p1LiveCalls.load();
+			const uint64_t p4LiveBefore = p4LiveCalls.load();
+			const std::vector<ProductFrameResult> res2 = r.Begin(2);
+			Assert::IsTrue(Rig::Res(res2, kP1HalfLuma).seal.reason == SealReason::Accepted && !Rig::Res(res2, kP1HalfLuma).liveFilled,
+				L"carried P1(2) must seal Accepted with zero live fill");
+			Assert::IsTrue(Rig::Res(res2, kP4SourceStats).seal.reason == SealReason::Accepted && !Rig::Res(res2, kP4SourceStats).liveFilled,
+				L"carried P4(2) must seal Accepted with zero live fill");
+
+			const AcquireResult prevP4 = memo.Acquire(kP4SourceStats, 1, AcquireForm::Cpu);
+			Assert::IsTrue(prevP4.Ok() && prevP4.source == AcquireSource::LaneSlot,
+				L"P4(1) history read after OnRenderStart(2) must reuse carried bytes without owner recompute");
+			Assert::AreEqual(truthP4At1.size(), prevP4.cpuBytes);
+			Assert::IsTrue(std::memcmp(prevP4.cpu, truthP4At1.data(), truthP4At1.size()) == 0,
+				L"carried P4(1) bytes must be bit-identical to gen=1");
+			Assert::AreEqual(p1LiveBefore, p1LiveCalls.load(), L"zero duplicate P1 recomputes across reconfigure");
+			Assert::AreEqual(p4LiveBefore, p4LiveCalls.load(), L"zero duplicate P4 recomputes across reconfigure");
+
+			// (c) Same-input negative control: discontinuity rebuild (kFull -> kRebuildFull) MUST clear carried
+			//     bytes and NEVER serve pre-discontinuity P1(3) off-thread.
+			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 3);
+			const uint32_t discReasons = r.Configure(LaneSettings::Mode::On, false, 3);
+			Assert::IsTrue((discReasons & kRebuildFull) != 0u, L"kFull triggers discontinuity rebuild");
+			AcquireResult staleOffThread;
+			std::thread staleWorker([&]() {
+				staleOffThread = memo.Acquire(kP1HalfLuma, 3, AcquireForm::Cpu);
+			});
+			staleWorker.join();
+			Assert::IsFalse(staleOffThread.Ok(),
+				L"negative control: discontinuity rebuild (kRebuildFull) must NOT serve stale pre-discontinuity P1(3)");
 		}
 	};
 }
