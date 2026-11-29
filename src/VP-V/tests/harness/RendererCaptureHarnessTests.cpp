@@ -1683,15 +1683,14 @@ namespace Tests
 			// VP_TEST_BASELINE_RENDERER_DLL names that build's VideoProcessorVPRenderer.dll; the same
 			// still picture is rendered by both DLLs and the rendered-output captures' raw R10 hashes
 			// compared (dither and deband off, so the picture is deterministic).
+			// W6 fix A1: a missing or incompatible baseline logs SKIP-NO-BASELINE / SKIP-INCOMPATIBLE-BASELINE (the chain gate
+			// fails on both) and fails under VP_TEST_REQUIRE_HARDWARE=1, as at W1.
+			// VP_TEST_BASELINE_CONFIGS=extraction (W6 extraction identity, bill-extraction H2; refs/108 s5.2) adds the VP-V
+			// pathway configurations below to each case; without it the test is unchanged.
 			if (!RequireHardwareOrSkip("ByteIdenticalToTheR6BaselineWithThePlaceholdersOff")) return;
-			char* value = nullptr;
-			size_t length = 0;
-			const std::string baseline = _dupenv_s(&value, &length, "VP_TEST_BASELINE_RENDERER_DLL") == 0 && value ? value : "";
-			std::free(value);
-			const bool haveBaseline = !baseline.empty() && GetFileAttributesA(baseline.c_str()) != INVALID_FILE_ATTRIBUTES;
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
-				"ByteIdenticalToTheR6BaselineWithThePlaceholdersOff", haveBaseline,
-				"set VP_TEST_BASELINE_RENDERER_DLL to the r6 baseline VideoProcessorVPRenderer.dll"))
+			std::string baseline;
+			if (!HardwarePrerequisites::BaselineRendererOrSkip("ByteIdenticalToTheR6BaselineWithThePlaceholdersOff",
+				"VP_TEST_BASELINE_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, baseline))
 				return;
 			wchar_t tempPath[MAX_PATH] = {};
 			GetTempPathW(MAX_PATH, tempPath);
@@ -1727,6 +1726,41 @@ namespace Tests
 						failures += std::string(c.name) + ": the output (B3 default) differs from the r6 baseline; ";
 					if (a0 != b)
 						failures += std::string(c.name) + ": the output (B3 off) differs from the r6 baseline; ";
+				}
+				// The extraction configurations, each written explicitly for both DLLs (the before DLL's own defaults differ:
+				// analysis_lane was off at W5). (a) the 57f9a545a shipping defaults (lane on, as sealed); (a0) lane off (the W5
+				// default and A2's restored one); (b) render_ahead with the queue credit and the de-judder (the refs/108 s5.2
+				// profile); (c) lane + resync_event on; (d) the Original pathway. A mismatch re-runs ours once and reports
+				// whether ours is self-consistent, so a nondeterministic configuration is told apart from a changed one.
+				if (HarnessEnvText("VP_TEST_BASELINE_CONFIGS") != "extraction")
+					continue;
+				struct Config { const char* name; const char* text; };
+				static const Config kExtraction[] = {
+					{ "(a) shipping defaults, analysis_lane on", "[vpv.skeleton]\nanalysis_lane: on\n" },
+					{ "(a0) analysis_lane off", "[vpv.skeleton]\nanalysis_lane: off\n" },
+					{ "(b) render_ahead on", "render_ahead: on\nrender_ahead_queue_credit: on\ndejudder_strength: 0.25\n[vpv.skeleton]\nanalysis_lane: on\n" },
+					{ "(c) analysis_lane + resync_event on", "[vpv]\nresync_event: on\n[vpv.skeleton]\nanalysis_lane: on\n" },
+					{ "(d) original pathway", "[vpv]\npipeline_original_pathway: on\n" } };
+				for (const Config& k : kExtraction)
+				{
+					const std::string text = extra + k.text;
+					g_harnessRendererDll.clear();
+					const std::string after = CaptureHash(Run(c.encoding, c.path, 3.5, c.film, text, false, &plan));
+					g_harnessRendererDll = baseline;
+					const std::string before = CaptureHash(Run(c.encoding, c.path, 3.5, c.film, text, false, &plan));
+					g_harnessRendererDll.clear();
+					const std::string label = std::string(c.name) + " " + k.name;
+					Logger::WriteMessage(("== extraction " + label + ": after " + after + ", before " + before + "\n").c_str());
+					if (after.empty() || before.empty())
+						failures += label + ": a capture is missing; ";
+					else if (after != before)
+					{
+						const std::string again = CaptureHash(Run(c.encoding, c.path, 3.5, c.film, text, false, &plan));
+						Logger::WriteMessage(("   mismatch: ours again " + again +
+							(again == after ? " (ours self-consistent)" : " (ours NOT self-consistent)") + "\n").c_str());
+						failures += label + ": the output differs from the baseline" +
+							(again == after ? std::string() : std::string(" (ours not self-consistent)")) + "; ";
+					}
 				}
 			}
 			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
@@ -1790,28 +1824,12 @@ namespace Tests
 			// The harness drives the renderer through this build's plugin ABI, so only a Bill build
 			// with the SAME API version can be driven (the forks number their versions independently).
 			if (!RequireHardwareOrSkip("OriginalPathwayByteIdenticalToBill")) return;
-			const std::string bill = HarnessEnvText("VP_TEST_BILL_RENDERER_DLL");
-			const bool haveBill = !bill.empty() && GetFileAttributesA(bill.c_str()) != INVALID_FILE_ATTRIBUTES;
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
-				"OriginalPathwayByteIdenticalToBill", haveBill,
-				"set VP_TEST_BILL_RENDERER_DLL to Bill's VideoProcessorVPRenderer.dll"))
+			// W6 fix A1: a missing or incompatible Bill DLL logs SKIP-NO-BASELINE / SKIP-INCOMPATIBLE-BASELINE (the chain gate
+			// fails on both) and fails under VP_TEST_REQUIRE_HARDWARE=1, as at W1.
+			std::string bill;
+			if (!HardwarePrerequisites::BaselineRendererOrSkip("OriginalPathwayByteIdenticalToBill",
+				"VP_TEST_BILL_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, bill))
 				return;
-			{
-				uint32_t billApi = 0;
-				HMODULE probe = LoadLibraryExA(bill.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-				if (probe)
-				{
-					const auto getApi = reinterpret_cast<VideoProcessorLibplaceboGetApiVersionFn>(
-						GetProcAddress(probe, "VideoProcessorLibplaceboGetApiVersion"));
-					if (getApi) billApi = getApi();
-					FreeLibrary(probe);
-				}
-				if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
-					"OriginalPathwayByteIdenticalToBill", billApi == VP_LIBPLACEBO_PLUGIN_API_VERSION,
-					"incompatible baseline DLL (renderer API " + std::to_string(billApi) + ", harness " +
-					std::to_string(VP_LIBPLACEBO_PLUGIN_API_VERSION) + ")"))
-					return;
-			}
 			// A mismatch is allowed ONLY for a registered fix. Every entry needs a divergence-register id
 			// registered by the owner (testCase is "<case name> vs bill"); the list is empty on purpose.
 			// Never add an entry without that id.
