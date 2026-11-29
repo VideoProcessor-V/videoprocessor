@@ -27,7 +27,7 @@ namespace Vpv
             t.defaults.push_back({ "dejudder_estimate_ahead", "on" });
             t.defaults.push_back({ "dejudder_strength", "0" });
             t.defaults.push_back({ "dejudder_strength_even", "0" });
-            t.defaults.push_back({ "render_ahead", "off" });
+            t.defaults.push_back({ "render_ahead", "on" });
             t.defaults.push_back({ "dither_vectors", "auto" });
             t.defaults.push_back({ "deband_vp", "off" });
             t.defaults.push_back({ "deband_vp_grain_guard", "on" });
@@ -174,7 +174,7 @@ namespace Vpv
                 u.toggles.push_back({ "dejudder_estimate_ahead", "Estimate motion ahead", { "on", "off" }, "motion.estimation" });
                 u.toggles.push_back({ "vector_demand", "Motion engine", { "on", "off" }, "motion.estimation" });
                 u.toggles.push_back({ "dither_vectors", "Dither reuses the de-judder's motion", { "auto", "own" }, "motion.consumers" });
-                u.toggles.push_back({ "render_ahead", "De-judder: render ahead (default off, under test)", { "off", "on" }, "output.presentation" });
+                u.toggles.push_back({ "render_ahead", "De-judder: render ahead (default on)", { "off", "on" }, "output.presentation" });
                 u.toggles.push_back({ "interpolation_fallback", "Where motion is not trusted: hold or blend", { "hold", "blend" }, "motion.consumers" });
                 u.toggles.push_back({ "intent_motion", "Ease the de-judder per shot (only ever lower)", { "on", "off" }, "motion.consumers" });
                 u.toggles.push_back({ "optical_flow_on_demand", "Optical flow on demand (when look-ahead misses)", { "auto", "on", "off" }, "motion.estimation" });

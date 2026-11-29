@@ -49,7 +49,7 @@
     "dejudder_estimate_ahead": "on",
     "dejudder_strength": "0",
     "dejudder_strength_even": "0",
-    "render_ahead": "off",
+    "render_ahead": "on",
     "dither_vectors": "auto",
     "deband_vp": "off",
     "deband_vp_grain_guard": "on",
@@ -289,7 +289,7 @@
         },
         {
           "key": "render_ahead",
-          "label": "De-judder: render ahead (default off, under test)",
+          "label": "De-judder: render ahead (default on)",
           "values": [
             "off",
             "on"

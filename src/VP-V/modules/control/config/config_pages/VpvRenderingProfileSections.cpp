@@ -1412,11 +1412,11 @@ namespace Vpv
             "while the de-judder runs), and the look-ahead measures a queued frame's picture area only while the LED "
             "or content recognition still needs that frame. Off: the earlier behaviour."));
         // Render-ahead (docs/VP-render-ahead-design.md, owner 2026-10-17): processing follows the
-        // source frame rate, not the display refresh. Off by default until the on-screen runs pass.
-        auto* renderAhead = addChoice(QStringLiteral("De-judder: render ahead (default off, under test)"), QStringLiteral("render_ahead"),
+        // source frame rate, not the display refresh. Default on on VP-V profiles (Original stays off).
+        auto* renderAhead = addChoice(QStringLiteral("De-judder: render ahead (default on)"), QStringLiteral("render_ahead"),
             { QStringLiteral("off"), QStringLiteral("on") });
         renderAhead->setToolTip(QStringLiteral(
-            "Under test (default off). On: a frame's de-judder in-between pictures are queued straight after the frame, "
+            "Default on. On: a frame's de-judder in-between pictures are queued straight after the frame, "
             "without waiting for each refresh, so the next frame starts rendering at once. The GPU then has a whole "
             "source frame's time (41.7 ms at 24p) for a frame and its in-betweens, instead of one refresh (16.7 ms at "
             "60 Hz): processing follows the source frame rate, not the display's. Cost: about the in-betweens' span " // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)

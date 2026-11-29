@@ -103,7 +103,7 @@ namespace Vpv
 				{ K::Toggle, "interpolation_fill_gaps" }, { K::Toggle, "interpolation" }, { K::Toggle, "interpolation_fallback" } },
 				{ L::Feature, "the motion engine", "vector_demand", nullptr, "off", "on",
 					{ "interpolation_fill_gaps", "interpolation", "interpolation_fallback" } } },
-			{ "motion", "render_ahead", "Render ahead (under test)", "Default off. Draws de-judder frames early to absorb timing hiccups.", false, false, {
+			{ "motion", "render_ahead", "Render ahead", "Default on. Draws de-judder frames early to absorb timing hiccups.", false, false, {
 				{ K::Toggle, "render_ahead" } },
 				{ L::Feature, "the motion engine", "vector_demand", nullptr, "off", "on", { "render_ahead" } } },
 			{ "motion", "easing", "Per-shot easing", "Lowers the de-judder on shots that need less (never raises it).", false, false, {

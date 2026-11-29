@@ -396,7 +396,7 @@ namespace VpvRenderer
 		// dejudder_gate: auto (period with render_ahead, else refresh) | period | refresh;
 		// render_ahead_utilisation: the GPU share of a source period the gate budgets;
 		// render_ahead_queue_credit: the queue target gives back the planned lead.
-		bool renderAhead = false;
+		bool renderAhead = true;
 		std::string dejudderGate = "auto";
 		double renderAheadUtilisation = 0.85;
 		bool renderAheadQueueCredit = false;
