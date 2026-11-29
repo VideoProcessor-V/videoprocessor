@@ -953,7 +953,7 @@ namespace TextureRestoreTestsNs
 		for (size_t i = 0; i < data.size(); ++i)
 			data[i] = static_cast<uint16_t>((std::min)(1023L, (std::max)(0L, std::lround(y.v[i]))) << 6);
 		pl_tex_params p{};
-		p.w = y.w; p.h = y.h; p.format = pl_find_named_fmt(gpu, "r16"); p.sampleable = true; p.initial_data = data.data();
+		p.w = y.w; p.h = y.h; p.format = pl_find_named_fmt(gpu, "r16"); p.sampleable = true; p.blit_src = true; p.initial_data = data.data();
 		return pl_tex_create(gpu, &p);
 	}
 
@@ -1637,11 +1637,15 @@ namespace TextureRestoreTestsNs
 			pl_gpu gpu = dev.Gpu();
 			std::mt19937 rng(77u);
 			const Image scene = Scene(kW, kH, rng);
-			pl_tex tex = UploadLuma(gpu, Quantised(Dctq(scene, 4.0)));
+			const Image qImg = Quantised(Dctq(scene, 4.0));
+			pl_tex tex = UploadLuma(gpu, qImg);
+			P11MemoRig p11Rig(gpu);
 			TextureRestore::Module module;
 			for (uint64_t sequence = 1; sequence <= 2; ++sequence)
 			{
+				p11Rig.Offer(sequence, qImg);
 				TextureRestore::Params p = Frame(sequence);
+				p.memo = &p11Rig.memo;
 				p.sceneReader = &MissingReader;   // no scene record
 				pl_frame out{};
 				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
@@ -1663,12 +1667,16 @@ namespace TextureRestoreTestsNs
 			pl_gpu gpu = dev.Gpu();
 			std::mt19937 rng(77u);
 			const Image scene = Scene(kW, kH, rng);
-			pl_tex tex = UploadLuma(gpu, Quantised(Dctq(scene, 4.0)));
+			const Image qImg = Quantised(Dctq(scene, 4.0));
+			pl_tex tex = UploadLuma(gpu, qImg);
+			P11MemoRig p11Rig(gpu);
 			TextureRestore::Module module;
 			const uint64_t sequences[3] = { 1, 2, 9 };   // the last one is not the next frame: it restarts on its own
 			for (int k = 0; k < 3; ++k)
 			{
+				p11Rig.Offer(sequences[k], qImg);
 				TextureRestore::Params p = Frame(sequences[k]);
+				p.memo = &p11Rig.memo;
 				p.sceneReader = &MissingReader;   // no scene record
 				pl_frame out{};
 				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
@@ -1884,6 +1892,9 @@ namespace TextureRestoreTestsNs
 			const Image in = Quantised(Dctq(Sum(a, Grain(kW, kH, 1.5 * kCode8, true, rng)), 24.0));
 			pl_tex tex = UploadLuma(gpu, in);
 			Assert::IsNotNull(tex);
+			P11MemoRig p11Rig(gpu);
+			p11Rig.Offer(1400u, in);
+			p11Rig.Offer(1402u, in);
 			const auto requests = TextureRestore::ArenaRequests(gpu, kW, kH);
 			Assert::IsFalse(requests.empty(), L"the float formats map to arena formats");
 			for (int tierCase = 0; tierCase < 2; ++tierCase)
@@ -1897,6 +1908,7 @@ namespace TextureRestoreTestsNs
 					arena.Reserve(VpSkeleton::PlanArena(requests, VpSkeleton::Tier::T0));
 				TextureRestore::Module module;
 				TextureRestore::Params p = Frame(1400);
+				p.memo = &p11Rig.memo;
 				p.arena = &arena;
 				pl_frame out{};
 				arena.BeginFrame();
@@ -1926,6 +1938,7 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(requests, VpSkeleton::Tier::T2)), L"arena reserve");
 				Assert::IsFalse(arena.FrameDecision().engaged, L"released after BeginFrame");
 				TextureRestore::Params p2 = Frame(1402);
+				p2.memo = &p11Rig.memo;
 				p2.arena = &arena;
 				pl_frame out2{};
 				Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p2, out2), Wide(module.LastError()).c_str());
@@ -1934,6 +1947,7 @@ namespace TextureRestoreTestsNs
 				const Image got = Download(gpu, out2.planes[0].texture);
 				TextureRestore::Module fresh;
 				TextureRestore::Params pf = Frame(1402);
+				pf.memo = &p11Rig.memo;
 				pl_frame outF{};
 				Assert::IsTrue(fresh.Apply(gpu, dev.dispatch, LumaFrame(tex), pf, outF), Wide(fresh.LastError()).c_str());
 				const Image want = Download(gpu, outF.planes[0].texture);
@@ -2678,7 +2692,7 @@ namespace TextureRestoreTestsNs
 			Assert::IsTrue(out3.planes[0].texture == src3.planes[0].texture,
 				L"HIGH-02: rebased frame must decline unscaled P11 cleanly");
 			Assert::AreEqual(2ull, mod.P11EnergyFallbacks());
-			Assert::IsTrue(mod.LastP11EnergyFallback().find("rebased/scaled") != std::string::npos);
+			Assert::IsTrue(mod.LastP11EnergyFallback().find("rescaled") != std::string::npos);
 
 			// Frame 4: valid P11 returns on unscaled frame -> preserved history from frame 1 restores immediately!
 			p11Rig.Offer(1004u, in1, true);

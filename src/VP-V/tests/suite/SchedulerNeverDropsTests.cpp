@@ -217,7 +217,9 @@ namespace SchedulerNeverDropsTestsNs
 				Assert::IsTrue(Tap::StoreDemanded(host, &storeReason), L"P-11: default ON raises source store demand");
 				Assert::AreEqual(std::string("analysis_lane"), storeReason);
 				Assert::IsTrue(ResyncExtension::SealDemanded(host), L"P-11: default ON raises ResyncExtension seal demand");
-				Assert::IsTrue(rend.resync.Driving(), L"P-11: ResyncExtension drives FrameSeal without resync_event=on cfg");
+				const auto resyncState = ResyncExtension::LookupFor(host);
+				Assert::IsTrue(resyncState != nullptr && resyncState->Sealing(), L"P-11 / BLK-01: ResyncExtension seals FrameSeal without resync_event=on cfg");
+				Assert::IsFalse(rend.resync.Driving(), L"BLK-01: seal demand must NOT drive ResyncDrive readers while resync_event=off");
 
 				// Single-frame luma buffer at the real format dimensions (1080p or 4K), 10-bit studio gradient.
 				std::vector<uint16_t> luma(size_t(fc.width) * size_t(fc.height), 512u);

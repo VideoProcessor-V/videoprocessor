@@ -572,17 +572,49 @@ namespace SkeletonModuleTestsNs
 
 		TEST_METHOD(WithoutADrivingResyncTheLaneWaitsVisibly)
 		{
-			Rig rig(Lane("on"));
-			rig.ResyncApply("shadow");
-			rig.Life(RE::Lifecycle::GpuCreated);
-			Assert::IsTrue(rig.sk.Active(rig.Host()));
-			Assert::IsTrue(rig.sk.TapRegistered(rig.Host()));
-			for (int64_t s = 1; s <= 3; ++s)
-				rig.Frame(s);
-			Assert::IsNull(rig.sk.LaneOf(rig.Host()), L"no lane without the shared seal");
-			Assert::IsFalse(rig.sk.WorkersRunning(rig.Host()), L"no thread");
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "skeleton_lane: waiting: resync_event=on required (one shared seal)"));
-			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), "skeleton=analysis lane on: waiting"));
+			// Without a shared FrameSeal provider registered on the host, the lane waits visibly with zero workers.
+			{
+				TempCfg cfg(Lane("on"));
+				SkeletonModule sk(cfg.Loader(), []() { return uint64_t(1000); });
+				int unboundHost = 0;
+				RE::LifecycleFacts lc;
+				lc.host = &unboundHost;
+				lc.kind = RE::Lifecycle::GpuCreated;
+				sk.OnLifecycle(lc);
+				Assert::IsTrue(sk.Active(&unboundHost));
+				Assert::IsTrue(sk.TapRegistered(&unboundHost));
+				for (int64_t s = 1; s <= 3; ++s)
+				{
+					RE::FrameContext fc;
+					fc.host = &unboundHost;
+					fc.phase = RE::FramePhase::Begin;
+					fc.seq = s;
+					sk.OnFrame(fc);
+				}
+				Assert::IsNull(sk.LaneOf(&unboundHost), L"no lane without a shared seal provider");
+				Assert::IsFalse(sk.WorkersRunning(&unboundHost), L"no thread");
+				std::vector<std::string> fb, lines;
+				RE::Context sc; sc.host = &unboundHost;
+				sk.OnStatus(sc, RE::StatusKind::Fallbacks, fb, nullptr, nullptr);
+				sk.OnStatus(sc, RE::StatusKind::Lines, lines, nullptr, nullptr);
+				Assert::IsTrue(Has(fb, "skeleton_lane: waiting: shared FrameSeal unavailable"));
+				Assert::IsTrue(Has(lines, "skeleton=analysis lane on: waiting"));
+				lc.kind = RE::Lifecycle::GpuReleased;
+				sk.OnLifecycle(lc);
+			}
+			// W6-CARBON BLK-01: with resync_event=shadow and analysis_lane=on, ResyncExtension seals the lane
+			// (Sealing() == true) while keeping Driving() strictly false (no ResyncDrive activation).
+			{
+				Rig rig(Lane("on"));
+				rig.ResyncApply("shadow");
+				rig.Life(RE::Lifecycle::GpuCreated);
+				Assert::IsTrue(rig.sk.Active(rig.Host()));
+				for (int64_t s = 1; s <= 3; ++s)
+					rig.Frame(s);
+				const auto rs = ResyncExtension::LookupFor(rig.Host());
+				Assert::IsTrue(rs != nullptr && rs->Sealing(), L"BLK-01: shadow + analysis_lane=on raises FrameSeal");
+				Assert::IsFalse(rig.r.resync.Driving(), L"BLK-01: shadow + analysis_lane=on must NOT drive ResyncDrive");
+			}
 		}
 
 		// P13-DECL: the reserve rows come from the planning size, so a status refresh with no bundle and no lane still prints them.

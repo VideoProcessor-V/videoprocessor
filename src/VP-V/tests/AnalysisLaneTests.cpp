@@ -3567,6 +3567,7 @@ namespace AnalysisLaneTestsNs
 
 			// Optional Fill gate OFF: ahead pump computes core P1 but skips optional Fill-class P4.
 			r.Pump();
+			(void)r.Begin(1);   // seal renderSeq_ = 1 so seq 2 is genuinely ahead for RunAheadNow
 			const std::shared_ptr<LaneState> st = r.lane.State();
 			const SlotSet& p1Set = st->table->At(size_t(st->IndexOf(kP1HalfLuma)));
 			const SlotSet& p4Set = st->table->At(size_t(st->IndexOf(kP4SourceStats)));
@@ -3583,7 +3584,6 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(p4Set.StateOf(4) == SlotState::Published, L"positive control: restoring FillAllowed re-enables optional P4 fill");
 
 			// HIGH-1 keepAlive pin check: renderSeq_ = 1, ComputeCpuOwnerForm on off-render seq 3 with kFull forcing live compute.
-			(void)r.Begin(1);
 			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 3);
 			std::vector<uint8_t> dst(r.lane.CpuBytesOf(kP1HalfLuma), 0);
 			Assert::IsTrue(r.lane.ComputeCpuOwnerForm(kP1HalfLuma, 3, dst.data(), dst.size()),

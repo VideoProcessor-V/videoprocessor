@@ -2912,6 +2912,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			VpSkeleton::OwnerFill p10Fill;
 			p10Fill.view = true;
 			p10Fill.frameScoped = true;
+			p10Fill.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
 			p10Fill.fill = [p10Frame, &fakeTextureSetTag, W, H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
 				out.gpu.resource = static_cast<void*>(p10Frame.get());
 				out.gpu.textureSet = &fakeTextureSetTag;   // non-null LaneSlot Compact textureSet!
@@ -2923,6 +2924,30 @@ if (p.x < sz.x && p.y < sz.y) {
 			using Reg = VpSkeleton::SkeletonMemo::Registration;
 			Assert::IsTrue(gpuMemo.memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
 				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(p10Fill)) == Reg::Registered);
+
+			// Register matching kP11RegionBlockStats structure tensor (re_s1) so both P10 (LaneSlot Compact) and P11 satisfy GrainGuardHits.
+			const RegionEvidence::Grid p11Grid = RegionEvidence::MakeGrid(W, H, RegionEvidence::BlockSizeFor(H));
+			std::vector<float> s1Data(static_cast<size_t>(p11Grid.gw) * static_cast<size_t>(p11Grid.gh) * 4u, 0.0f);
+			pl_tex_params s1p{};
+			s1p.w = p11Grid.gw;
+			s1p.h = p11Grid.gh;
+			s1p.format = pl_find_named_fmt(gpu, "rgba32f");
+			s1p.sampleable = true;
+			s1p.initial_data = s1Data.data();
+			TexGuard s1Guard(gpu, pl_tex_create(gpu, &s1p));
+			Assert::IsNotNull(s1Guard.tex);
+			VpSkeleton::OwnerFill p11Fill;
+			p11Fill.view = true;
+			p11Fill.frameScoped = true;
+			p11Fill.fill = [tex = s1Guard.tex, gw = p11Grid.gw, gh = p11Grid.gh](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(tex));
+				out.gpu.view = const_cast<void*>(static_cast<const void*>(tex));
+				out.gpu.width = static_cast<uint32_t>(gw);
+				out.gpu.height = static_cast<uint32_t>(gh);
+				return true;
+			};
+			Assert::IsTrue(gpuMemo.memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(p11Fill)) == Reg::Registered);
 
 			VpDebander::Params params;
 			params.thresholdCodes = 6.0;
