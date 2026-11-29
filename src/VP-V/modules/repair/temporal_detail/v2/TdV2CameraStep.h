@@ -13,10 +13,12 @@
 // The centre is the record's own picture rect (the frame its Params were fitted in); the caller's active rect stands in
 // only when the record carries no picture rect. Both are invalid (so TD's camera cells use the vectors) when the record is
 // not valid, the model type is None, or the Params are singular / non-finite.
-// Header-only, C++14/17.
+// Header-only, C++14/17; StepHomographyFromCamera calls the shared CameraModel::Invert, so a TU that calls it links
+// global_model\GlobalModelGeometry.cpp (the test project and the Step-0 harness TD_HAS_OPT build already do).
 #pragma once
 
 #include <VP-V/modules/motion/estimation/global_model/CameraMotion.h>
+#include <VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2BlendMath.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
 
@@ -81,13 +83,13 @@ namespace TdV2
 		double det = 0.0;
 		if (!CameraStepDetail::UsableParams(cm, p, det))
 			return Homography3x3{};
-		// inverse(Params) by the adjugate (row-major).
-		const double inv[9] = {
-			(p[4] * p[8] - p[5] * p[7]) / det, -(p[1] * p[8] - p[2] * p[7]) / det, (p[1] * p[5] - p[2] * p[4]) / det,
-			-(p[3] * p[8] - p[5] * p[6]) / det, (p[0] * p[8] - p[2] * p[6]) / det, -(p[0] * p[5] - p[2] * p[3]) / det,
-			(p[3] * p[7] - p[4] * p[6]) / det, -(p[0] * p[7] - p[1] * p[6]) / det, (p[0] * p[4] - p[1] * p[3]) / det
-		};
-		return CameraStepDetail::ConjugateByPictureCentre(inv, cm, active);
+		// inverse(Params) by the shared camera unit (rule 24; audit LOW-2): CameraModel::Invert (GlobalModelGeometry.cpp),
+		// linked wherever this adapter is used (VideoProcessor-Test; the Step-0 harness's TD_HAS_OPT build).
+		bool invOk = false;
+		const CameraModel::Params inv = CameraModel::Invert(cm.params, &invOk);
+		if (!invOk)
+			return Homography3x3{};
+		return CameraStepDetail::ConjugateByPictureCentre(inv.h, cm, active);
 	}
 
 	// H_{N-1 -> N}, the record's own direction, from the record of the pair (N-1, N) (e.g. cur -> next for the pair
