@@ -151,7 +151,7 @@ namespace DvDolbyStyle
 			c.c2 = (effTMax - tMin) / (sMax - sMin);
 			c.c1 = tMin - c.c2 * sMin;
 		}
-		c.identity = false;
+		c.identity = false; c.c1 += 1e-3;   // C1 MUTANT (red evidence only): breaks the lifted-black anchor Map(sMin) == tMin
 		return c;
 	}
 

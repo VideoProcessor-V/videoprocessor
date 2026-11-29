@@ -73,7 +73,7 @@ public:
 	void PrepareDvFidelityFrame(pl_frame& renderImage, const DvHostFidelity::FrameInputs& in)
 	{
 		m_fidelitySwitches = in.switches; DvHostFidelity::PrepareDvFidelityFrame(m_fidelityFrame, renderImage, in);   // VPV-FALLBACK DV metadata switches (M3)
-		if (m_fidelityFrame.heldByTemporal) m_engage("DV metadata switches", "held off while the temporal renderer (smooth motion / deinterlace) runs: " + DvHostFidelity::HeldSwitches(m_fidelitySwitches)); else m_release("DV metadata switches");
+		if (m_fidelityFrame.heldByTemporal) m_engage("DV metadata switches", "held off: the temporal renderer (smooth motion / deinterlace) keeps the source metadata"); else m_release("DV metadata switches");
 	}
 	void NoteL5Used(bool used) { m_fidelityFrame.l5Used = used; }
 	bool HasAuthoritativeDvL1() const { return m_fidelityFrame.authoritativeDvL1; }
@@ -322,6 +322,9 @@ public:
 		DvTrimSelection::Selection preSelection;
 		const bool hasPreSelection = dvTonePicture && (m_toneDolbyRunning || f.trims);
 		if (hasPreSelection) preSelection = DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches);
+		// C1 MUTANT (red evidence only, never merged): H1 order broken, the film_strength rule runs before the P4 recovery.
+		const bool dvL1Valid = dvTonePicture && f.colourStageRuns && !m_fidelityFrame.heldByTemporal && DvSignalLevels::ComputeEffectiveL1(*f.dm, m_fidelitySwitches.l3SceneMin ? f.dvFidelity : nullptr).valid;
+		DvHostFidelity::ApplyColorMapSwitch(m_fidelitySwitch, colorMapParams, m_fidelitySwitches.l1CieY && dvL1Valid, m_fidelitySwitches.l1Authority && m_toneDolbyRunning && !m_fidelityFrame.heldByTemporal);
 		// CF-1 P4 (DmCurve.h) + T1.5: LUT size from interpolation measurement and contrast recovery from ms_weight / P14 need.
 		{
 			DmCurve::LutChoice lutChoice;
@@ -350,8 +353,6 @@ public:
 			if (!m_lutStatus.empty()) m_engage("DV tone LUT", m_lutStatus); else m_release("DV tone LUT");
 		}
 		// T1.1: CIE_Y on valid L1 (dv_l1_cie_y); beta dolby_style + dv_l1_authority: dynamic_target / film_strength. Off / held = configured.
-		const bool dvL1Valid = dvTonePicture && f.colourStageRuns && !m_fidelityFrame.heldByTemporal && DvSignalLevels::ComputeEffectiveL1(*f.dm, m_fidelitySwitches.l3SceneMin ? f.dvFidelity : nullptr).valid;
-		DvHostFidelity::ApplyColorMapSwitch(m_fidelitySwitch, colorMapParams, m_fidelitySwitches.l1CieY && dvL1Valid, m_fidelitySwitches.l1Authority && m_toneDolbyRunning && !m_fidelityFrame.heldByTemporal);
 		if (!dvToneFallback.empty()) m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims)); else m_release("DV tone mapping");
 		const bool dvToneL1Missing = m_toneDolbyRunning && !(renderImage.color.hdr.max_pq_y > 0.0f && renderImage.color.hdr.avg_pq_y > 0.0f);
 		if (dvToneL1Missing) m_engage("DV tone mapping scene values", "L1 missing: the Dolby-style curve uses mid-range scene values"); else m_release("DV tone mapping scene values");

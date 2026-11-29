@@ -31,7 +31,7 @@ void LibplaceboVideoRenderer::Impl::CaptureApplySettings()
 	if (!activeSettings.nativeRgbIngest) { rgbGpuFailed.store(false, std::memory_order_release); rgbGpuLogged = false; ReleaseFallback("native RGB GPU unpack"); }
 	if (!activeSettings.dvTunnelGpuUnpack) { dvGpuFailed.store(false, std::memory_order_release); ReleaseFallback("Dolby Vision GPU unpack"); }
 	dvUnpack.Tunnel().ApplySettings(activeSettings.dvTunnelFixes, formatterMutex);   // OQ1(a): VP-V DV reader fixes switch
-	dvUnpack.Tunnel().ApplyFidelity(!activeSettings.pipelineOriginalPathway && activeSettings.dvDisplayMapping != "original" && activeSettings.dvFidelity.Any());   // R2-FIX-DVFID L2 / review L-1
+	dvUnpack.Tunnel().ApplyFidelity(!activeSettings.pipelineOriginalPathway && activeSettings.dvFidelity.Any());   // R2-FIX-DVFID L2
 }
 
 // Item d (P10-2): the capture unpackers, the RGB luma and the early-upload pool at the renderer's GPU release.

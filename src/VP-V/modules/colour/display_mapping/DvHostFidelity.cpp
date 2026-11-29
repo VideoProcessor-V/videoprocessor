@@ -53,8 +53,7 @@ namespace DvHostFidelity
 		const bool sceneMin = sw.l3SceneMin && in.dolbyStyleWanted;
 		// R2-FIX-DVFID H1: with every switch off nothing here touches the picture (the base's renderImage).
 		const bool anyWrite = sw.l1Authority || sw.l9Primaries || sw.sceneRefreshReset || sceneMin;
-		// Review M-3: the switches the temporal hold applies to are exactly these plus dv_l1_cie_y (HeldSwitches).
-		if (!(anyWrite || sw.l1CieY) || renderImage.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION || !dm || !dm->valid)
+		if (!anyWrite || renderImage.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION || !dm || !dm->valid)
 		{
 			st.hasSceneRefreshSequence = false;
 			return;
@@ -322,19 +321,6 @@ namespace DvHostFidelity
 			pl_renderer_flush_cache(processingRenderer);
 	}
 
-	// Review M-3: the switches the temporal hold really holds (they write the picture's metadata or the colour map, which
-	// Bill's TemporalRenderer history does not see); every other switch keeps acting under smooth motion / deinterlace.
-	std::string HeldSwitches(const DvFidelity::Switches& sw)
-	{
-		std::string t;
-		const std::pair<bool, const char*> held[] = { { sw.l1Authority, "dv_l1_authority" }, { sw.l1CieY, "dv_l1_cie_y" },
-			{ sw.l3SceneMin, "dv_l3_scene_min" }, { sw.l9Primaries, "dv_l9_primaries" }, { sw.sceneRefreshReset, "dv_scene_refresh_reset" } };
-		for (const auto& h : held)
-			if (h.first)
-				t += (t.empty() ? "" : ", ") + std::string(h.second);
-		return t;
-	}
-
 	std::string StatusText(const DvFidelity::Switches& sw, const FrameState& st, const ColorMapSwitchState& cm)
 	{
 		if (!sw.Any())
@@ -351,7 +337,7 @@ namespace DvHostFidelity
 			t += keys[i].key;
 		}
 		if (st.heldByTemporal)
-			t += "; held off while the temporal renderer (smooth motion / deinterlace) runs: " + HeldSwitches(sw);
+			t += "; held off: the temporal renderer (smooth motion / deinterlace) keeps the source metadata";
 		if (sw.l1Authority && st.authoritativeDvL1)
 			t += "; L1 replaces peak detection";
 		if (sw.l9Primaries && st.l9Applied)
