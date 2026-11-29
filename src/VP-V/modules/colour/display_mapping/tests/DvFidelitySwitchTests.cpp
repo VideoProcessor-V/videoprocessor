@@ -12,7 +12,9 @@
 #include <ConfigFile.h>
 #include <MainConfigSchema.h>
 #include <VP-V/core/OriginalPathway.h>
+#include <VP-V/modules/colour/display_mapping/DmCurve.h>
 #include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
+#include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <VP-V/modules/colour/display_mapping/DvTrimSelection.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
@@ -20,6 +22,7 @@
 #include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 #include <VP-V/modules/input/signal/DvTunnelMetadataExtension.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
 #include <dv_loopback/DvLoopbackHarness.h>
 
 #include <cmath>
@@ -27,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -298,6 +302,124 @@ namespace Tests
 		}
 		// L1 (audit): the shader's DV_ICTCP_PHI literal is pinned to the CPU derivation (DvFidelity::IctcpPrimaryAnglesDeg),
 		// so the GPU path of dv_trims_ictcp_hue cannot drift from the CPU reference. Read from the repository's shader.
+		// R2-FIX-DVFID-W6 (colour-output-drive.md MEDIUM-3): the H1 restore order (5dd07ece3) pinned THROUGH DvHostStage.
+		// PrepareToneAndTrims must set the P4 contrast recovery (m_mapSwitch) BEFORE DvHostFidelity::ApplyColorMapSwitch
+		// reads it for the beta film_strength rule (recovery > 0 keeps the configured film_strength, 0 zeroes it). Swapping the
+		// two makes frame 2 see frame 1's recovery and frame 3 see frame 2's: both beta assertions below then fail.
+		// With every switch off the stage must leave film_strength / dynamic_target / metadata as configured and give the W6
+		// P14 recovery (RecoveryFromNeed without ms_weight). film_strength exists only in libplacebo-388: the order assertions
+		// run in VideoProcessor-TestBeta.dll (VPTestLibplacebo=beta); the standard DLL checks the recovery sequence only.
+		TEST_METHOD(DvHostStageKeepsTheH1RestoreOrder)
+		{
+			using Trim = DolbyVisionTunnelFrameMetadata::Trim;
+			struct Registry
+			{
+				std::map<std::string, std::string> engaged;
+				DvHostStage::Engage Engage() { return [this](const char* id, const std::string& r) { engaged[id] = r; }; }
+				DvHostStage::Release Release() { return [this](const char* id) { engaged.erase(id); }; }
+			};
+			const CustomHookChain::Loader noShaders{
+				[](const std::string&, std::string&, std::string& reason) { reason = "not loaded"; return false; },
+				[](const std::string&) -> const pl_hook* { return nullptr; },
+				[](const pl_hook*& h) { h = nullptr; } };
+			auto l8 = [](int16_t ms) { Trim t; t.level = 8; t.targetDisplayIndex = 1; t.slope = t.offset = t.power = 2048; t.chromaWeight = t.saturationGain = 2048; t.msWeight = ms; return t; };
+			SourceIdentity::ClassicalQuality snap{};
+			snap.reading = true;
+			snap.bitrateQuality = 0.20;   // a source that needs contrast recovery (P14)
+			const SourceIdentity::QualityView noisy = SourceIdentity::View(nullptr, snap, false, 0);
+			const float configured = 0.30f;
+			const double w6Recovery = DmCurve::RecoveryFromNeed(noisy, configured).value;
+			Assert::IsTrue(w6Recovery > 0.0, L"fixture: the P14 need asks for recovery");
+
+			DolbyVisionTunnelFrameMetadata dm{};
+			dm.valid = true;
+			dm.sourceMinPq = 62;
+			dm.sourceMaxPq = DvFidelitySwitchSupport::Pq12(4000.0);
+			dm.hasSceneMetadata = true;
+			dm.sceneMinPq = 62;
+			dm.sceneAvgPq = DvFidelitySwitchSupport::Pq12(100.0);
+			dm.sceneMaxPq = DvFidelitySwitchSupport::Pq12(3000.0);
+			DvFidelity::FrameExtension msNeutral{}, msZero{};
+			msNeutral.l8Trims[msNeutral.l8TrimCount++] = l8(2048);   // 1.0x: recovery stays the P14 need
+			msZero.l8Trims[msZero.l8TrimCount++] = l8(0);           // 0x: recovery 0
+			pl_frame image{};
+			image.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+			image.color = pl_color_space_hdr10;
+			pl_frame target{};
+			target.color.primaries = PL_COLOR_PRIM_DISPLAY_P3;
+			target.color.transfer = PL_COLOR_TRC_PQ;
+			target.color.hdr.max_luma = 100.0f;
+			CustomHookChain::TemplateValues tmpl;
+			bool trimsWanted = false;
+			DvHostStage::ParameterList trimsParams;
+			VideoState vstate;
+			const std::string dolby = "dolby_style", curve = "spline", folder;
+
+			auto run = [&](DvHostStage& stage, pl_color_map_params& cmp, const DvFidelity::Switches& sw, const DvFidelity::FrameExtension* ext, uint64_t seq)
+			{
+				DvHostFidelity::FrameInputs in;
+				in.dm = &dm; in.ext = ext; in.switches = sw; in.dolbyStyleWanted = true; in.isFreshFrame = true; in.sourceSequence = seq;
+				stage.PrepareDvFidelityFrame(image, in);
+				stage.PrepareToneAndTrims({ dolby, false, curve, folder, true, image, target, &dm, 2.4, vstate, nullptr, seq, true, &noisy, ext },
+					cmp, tmpl, trimsWanted, trimsParams);
+			};
+			auto configuredParams = [&]() {
+				pl_color_map_params cmp = pl_color_map_default_params;
+				cmp.metadata = PL_HDR_METADATA_HDR10;
+				cmp.contrast_recovery = configured;
+#if defined(VP_LIBPLACEBO_BETA)
+				cmp.dynamic_target = true;
+				cmp.film_strength = 0.38f;
+#endif
+				return cmp;
+			};
+
+			// 1. Switches on (dv_ms_weight + dv_l1_authority): recovery > 0 -> 0 -> > 0; film_strength must follow THIS frame's recovery.
+			{
+				Registry reg;
+				DvHostStage stage(noShaders, reg.Engage(), reg.Release());
+				pl_color_map_params cmp = configuredParams();
+				const DvFidelity::Switches on = DvFidelity::AllSwitchesOn();
+				run(stage, cmp, on, &msNeutral, 1);
+				Assert::AreEqual(w6Recovery, static_cast<double>(cmp.contrast_recovery), 1e-6, L"frame 1: ms_weight 1.0x keeps the P14 recovery");
+				Assert::IsTrue(cmp.metadata == PL_HDR_METADATA_CIE_Y, L"frame 1: dv_l1_cie_y applied by the stage");
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::IsFalse(cmp.dynamic_target, L"frame 1: dynamic_target off under dolby_style + dv_l1_authority");
+				Assert::AreEqual(0.38f, cmp.film_strength, 1e-6f, L"frame 1: recovery > 0 keeps the configured film_strength");
+#endif
+				run(stage, cmp, on, &msZero, 2);
+				Assert::AreEqual(0.0f, cmp.contrast_recovery, 0.0f, L"frame 2: ms_weight 0 lowers the recovery to 0");
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::AreEqual(0.0f, cmp.film_strength, 0.0f, L"frame 2 (H1 order): the film_strength rule saw THIS frame's recovery 0 (not frame 1's)");
+#endif
+				run(stage, cmp, on, &msNeutral, 3);
+				Assert::AreEqual(w6Recovery, static_cast<double>(cmp.contrast_recovery), 1e-6, L"frame 3: recovery back");
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::AreEqual(0.38f, cmp.film_strength, 1e-6f, L"frame 3 (H1 order): film_strength restored from THIS frame's recovery (not frame 2's 0)");
+#endif
+			}
+			// 2. Switches off: W6's behaviour (P14 recovery, no ms_weight; libplacebo's metadata / dynamic_target / film_strength untouched).
+			{
+				Registry reg;
+				DvHostStage stage(noShaders, reg.Engage(), reg.Release());
+				pl_color_map_params cmp = configuredParams();
+				const DvFidelity::FrameExtension* exts[3] = { &msNeutral, &msZero, &msNeutral };
+				for (uint64_t k = 0; k < 3; ++k)
+				{
+					run(stage, cmp, DvFidelity::Switches(), exts[k], 10 + k);
+					Assert::AreEqual(w6Recovery, static_cast<double>(cmp.contrast_recovery), 1e-6, L"switches off: the W6 P14 recovery (ms_weight ignored)");
+					Assert::IsTrue(cmp.metadata == PL_HDR_METADATA_HDR10, L"switches off: metadata as configured");
+#if defined(VP_LIBPLACEBO_BETA)
+					Assert::IsTrue(cmp.dynamic_target, L"switches off: dynamic_target as configured");
+					Assert::AreEqual(0.38f, cmp.film_strength, 0.0f, L"switches off: film_strength as configured");
+#endif
+				}
+			}
+#if !defined(VP_LIBPLACEBO_BETA)
+			Logger::WriteMessage("DvHostStageKeepsTheH1RestoreOrder: film_strength order assertions run in VideoProcessor-TestBeta.dll only (libplacebo-388)");
+#endif
+		}
+
 		TEST_METHOD(ShaderIctcpAnglesArePinnedToTheCpuDerivation)
 		{
 			std::string path = __FILE__;
