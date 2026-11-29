@@ -3,9 +3,13 @@
 """Launch the Step-0 harness for one stream (BelowNormal, single thread).
 
 Run: python -I run_harness.py <stream_id> <run_id> <arms|@set> [--frames N] [--exe path] [--wait] [--role-source S]
+                               [--runs dir] [--no-resume]
 (S = aligned (default) | forensic_v2 | forensic_v2_nolock: the pass-1 role detector; harness bin23+)
 Reads D:\\testclips\\td-step0\\streams\\<sid>\\labels.json (prep.py), writes <runs>\\<run_id>\\<sid>\\harness.cfg and starts
 td_step0_harness.exe on it. Arm sets: @first (first results table), @tuning (adds the Pass-5 DPB / real-time arms).
+Resume (brief HC, harness with checkpoint support): when <out>\\checkpoint.txt exists and run.txt does not, the harness gets
+--resume and skips the frames already written (it starts fresh, logged, if harness.cfg, the arm list, the exe or the cached
+inputs changed); --no-resume forces a fresh start. --runs overrides the runs root (tests).
 """
 import json
 import os
@@ -40,13 +44,19 @@ def main():
     if "--wait" in a:
         a.remove("--wait"); wait = True
     role_source = None
+    runs = RUNS
+    if "--runs" in a:
+        i = a.index("--runs"); runs = a[i + 1]; del a[i:i + 2]
+    resume = True
+    if "--no-resume" in a:
+        a.remove("--no-resume"); resume = False
     if "--role-source" in a:
         i = a.index("--role-source"); role_source = a[i + 1]; del a[i:i + 2]
     sid, run_id, arms = a[0], a[1], a[2]
     if arms.startswith("@"):
         arms = SETS[arms[1:]]
     lab = json.load(open(os.path.join(STREAMS, sid, "labels.json")))
-    out = os.path.join(RUNS, run_id, sid)
+    out = os.path.join(runs, run_id, sid)
     os.makedirs(out, exist_ok=True)
     win = frames or lab["window_len"]
     start = lab["window_start"]
@@ -64,10 +74,12 @@ def main():
     with open(os.path.join(out, "harness.cfg"), "w") as f:
         for k, v in cfg.items():
             f.write("%s=%s\n" % (k, v))
+    cmd = [exe, os.path.join(out, "harness.cfg")]
+    if resume and os.path.exists(os.path.join(out, "checkpoint.txt")) and not os.path.exists(os.path.join(out, "run.txt")):
+        cmd.append("--resume")
     log = open(os.path.join(out, "stdout.txt"), "a")
-    p = subprocess.Popen([exe, os.path.join(out, "harness.cfg")], stdout=log, stderr=subprocess.STDOUT,
-                         creationflags=0x00004000)
-    print("started pid %d -> %s" % (p.pid, out), flush=True)
+    p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=0x00004000)
+    print("started pid %d%s -> %s" % (p.pid, " (--resume)" if "--resume" in cmd else "", out), flush=True)
     if wait:
         p.wait()
         print("exit", p.returncode)

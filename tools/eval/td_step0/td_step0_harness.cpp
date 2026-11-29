@@ -64,6 +64,8 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <filesystem>
+#include <io.h>
 #include <mutex>
 #include <thread>
 
@@ -1443,15 +1445,115 @@ namespace
 		}
 		return true;
 	}
+
+	// ------------------------------------------------------------------ checkpoint / resume (brief HC, 11-29)
+	// <out>\checkpoint.txt, rewritten atomically (tmp + MoveFileEx) after every completed window frame: the input hash, the
+	// last completed frame t, every output file's byte size at that frame and the run.txt counters at that frame. On
+	// `--resume` with a matching hash the harness truncates each output to its recorded size, appends, and replays the
+	// frames <= t with every output discarded: ENGINE arms (CPU / GPU / box chroma: carry, anchors, temporal state) run
+	// from engine_from as before; ORACLE arms (OracleConvex / OracleLs: per-frame functions of the frame's inputs and the
+	// frame's own SharedCache, no state across frames) are skipped. Shared state (U14 composer, camera fitter, adjacent
+	// pair cache) sees the same calls as an uninterrupted run, so every output is byte-identical.
+	struct ArmCounters
+	{
+		double secs = 0.0;
+		size_t v[13] = {};
+	};
+	struct Checkpoint
+	{
+		std::string hash;
+		int t = -1;
+		std::map<std::string, long long> sizes;  // output path relative to <out> -> bytes
+		std::vector<std::pair<std::string, ArmCounters>> arms;
+		size_t cdiagChecked = 0, cdiagMismatch = 0, camFits = 0, camValid = 0;
+		double cdiagMaxRel = 0.0;
+		std::map<std::string, std::pair<double, double>> xcheck;
+		std::map<std::string, int> xcheckN;
+	};
+	ArmCounters CountersOf(const Arm& a)
+	{
+		ArmCounters c;
+		c.secs = a.secs;
+		const size_t v[13] = { a.processed, a.nAnchorUsed, a.nDriftBarredCells, a.nHeldOutRejectCells, a.nDriftReduced, a.nPrevPeak2,
+		                       a.nDirectField, a.nCutFrames, a.nComposedField, a.nOxFrames, a.nOxRefs, a.nOxComposedMissing, a.gpuFailures };
+		std::memcpy(c.v, v, sizeof(v));
+		return c;
+	}
+	void RestoreCounters(Arm& a, const ArmCounters& c)
+	{
+		a.secs = c.secs;
+		size_t* p[13] = { &a.processed, &a.nAnchorUsed, &a.nDriftBarredCells, &a.nHeldOutRejectCells, &a.nDriftReduced, &a.nPrevPeak2,
+		                  &a.nDirectField, &a.nCutFrames, &a.nComposedField, &a.nOxFrames, &a.nOxRefs, &a.nOxComposedMissing, &a.gpuFailures };
+		for (int i = 0; i < 13; ++i) *p[i] = c.v[i];
+	}
+	// FNV-1a 64 over a file's bytes (tag and length mixed in; a missing file hashes as "absent")
+	void HashFile(uint64_t& h, const std::string& tag, const std::string& path)
+	{
+		auto mix = [&](const void* d, size_t n) { const unsigned char* b = static_cast<const unsigned char*>(d); for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } };
+		mix(tag.data(), tag.size());
+		std::ifstream f(path, std::ios::binary);
+		if (!f.good()) { mix("absent", 6); return; }
+		std::vector<char> buf(1 << 20);
+		uint64_t len = 0;
+		while (f)
+		{
+			f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+			const size_t n = static_cast<size_t>(f.gcount());
+			mix(buf.data(), n);
+			len += n;
+		}
+		mix(&len, sizeof(len));
+	}
+	bool ReadCheckpoint(const std::string& path, Checkpoint& ck)
+	{
+		std::ifstream f(path);
+		std::string line;
+		if (!std::getline(f, line) || line != "td_step0_checkpoint 1") return false;
+		bool end = false;
+		while (std::getline(f, line))
+		{
+			if (line == "end") { end = true; break; }
+			const size_t eq = line.find('=');
+			if (eq == std::string::npos) return false;
+			const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+			const std::vector<std::string> c = Split(v, '\t');
+			if (k == "hash") ck.hash = v;
+			else if (k == "t") ck.t = std::atoi(v.c_str());
+			else if (k == "file" && c.size() == 2) ck.sizes[c[1]] = std::atoll(c[0].c_str());
+			else if (k == "arm" && c.size() == 15)
+			{
+				ArmCounters a;
+				a.secs = std::strtod(c[1].c_str(), nullptr);
+				for (int i = 0; i < 13; ++i) a.v[i] = static_cast<size_t>(std::strtoull(c[2 + i].c_str(), nullptr, 10));
+				ck.arms.push_back({ c[0], a });
+			}
+			else if (k == "glob" && c.size() == 5)
+			{
+				ck.cdiagChecked = static_cast<size_t>(std::strtoull(c[0].c_str(), nullptr, 10));
+				ck.cdiagMismatch = static_cast<size_t>(std::strtoull(c[1].c_str(), nullptr, 10));
+				ck.cdiagMaxRel = std::strtod(c[2].c_str(), nullptr);
+				ck.camFits = static_cast<size_t>(std::strtoull(c[3].c_str(), nullptr, 10));
+				ck.camValid = static_cast<size_t>(std::strtoull(c[4].c_str(), nullptr, 10));
+			}
+			else if (k == "xcheck" && c.size() == 4)
+			{
+				ck.xcheck[c[0]] = { std::strtod(c[1].c_str(), nullptr), std::strtod(c[2].c_str(), nullptr) };
+				ck.xcheckN[c[0]] = std::atoi(c[3].c_str());
+			}
+			else return false;
+		}
+		return end && !ck.hash.empty() && ck.t >= 0;
+	}
 } // namespace
 
 int main(int argc, char** argv)
 {
 	if (argc < 2)
 	{
-		std::fprintf(stderr, "usage: td_step0_harness <harness.cfg>\n");
+		std::fprintf(stderr, "usage: td_step0_harness <harness.cfg> [--resume]\n");
 		return 2;
 	}
+	const bool resumeAsked = argc >= 3 && std::string(argv[2]) == "--resume";
 	KeyValues cfgKv;
 	if (!cfgKv.Load(argv[1])) { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
 	const std::string ffmpeg = cfgKv.S("ffmpeg", "D:\\tools\\ffmpeg\\bin\\ffmpeg.exe");
@@ -1884,9 +1986,7 @@ int main(int argc, char** argv)
 			a->eng = std::make_unique<TdV2ReferenceEngine>(a->cfg);
 			if (a->chroma) a->ceng = std::make_unique<TdV2ChromaEngine>(a->cfg);
 		}
-		a->out = std::fopen((outDir + "\\" + a->name + ".cells.f32").c_str(), "wb");
-		if (a->cdiag) a->cdg = std::fopen((outDir + "\\" + a->name + ".cdiag.f32").c_str(), "wb");
-		if (a->refSet != 0) a->oxLog = std::fopen((outDir + "\\" + a->name + ".refs.csv").c_str(), "w");
+		// the arm's output streams are opened below (fresh, or truncated + appended on a resume)
 		if (a->c2x2)
 		{
 			CreateDirectoryA((outDir + "\\c2x2").c_str(), nullptr);
@@ -1895,7 +1995,6 @@ int main(int argc, char** argv)
 		if (a->gt)
 		{
 			CreateDirectoryA((outDir + "\\grain").c_str(), nullptr);
-			a->gtf = std::fopen((outDir + "\\grain\\" + a->name + ".f32").c_str(), "wb");
 		}
 		arms.push_back(std::move(a));
 	}
@@ -1919,11 +2018,90 @@ int main(int argc, char** argv)
 				if (is >> r[0] >> r[1] >> r[2] >> r[3] && r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0 && r[0] + r[2] <= H && r[1] + r[3] <= W) gtRegions.push_back(r);
 			}
 			if (gtRegions.empty()) { LOG("+gt arms need %s\\grain_regions.txt (grain_tiles.py)", outDir.c_str()); return 2; }
-			gtMaster = std::fopen((outDir + "\\grain\\master.f32").c_str(), "wb");
-			gtRecv = std::fopen((outDir + "\\grain\\recv.f32").c_str(), "wb");
 			LOG("grain regions: %zu", gtRegions.size());
 		}
 	}
+	// ---- output streams + checkpoint (brief HC): every per-frame output file, relative to <out>
+	struct OutSpec { std::string rel; bool text; std::FILE** fp; };
+	std::vector<OutSpec> outSpecs;
+	std::FILE* recvOut = nullptr;
+	outSpecs.push_back({ "recv.cells.f32", false, &recvOut });
+	for (auto& ap : arms)
+	{
+		outSpecs.push_back({ ap->name + ".cells.f32", false, &ap->out });
+		if (ap->cdiag) outSpecs.push_back({ ap->name + ".cdiag.f32", false, &ap->cdg });
+		if (ap->refSet != 0) outSpecs.push_back({ ap->name + ".refs.csv", true, &ap->oxLog });
+		if (ap->gt) outSpecs.push_back({ "grain\\" + ap->name + ".f32", false, &ap->gtf });
+	}
+	if (!gtRegions.empty())
+	{
+		outSpecs.push_back({ "grain\\master.f32", false, &gtMaster });
+		outSpecs.push_back({ "grain\\recv.f32", false, &gtRecv });
+	}
+	const std::string ckPath = outDir + "\\checkpoint.txt";
+	std::string runHash;
+	{
+		// the inputs that decide every output: harness.cfg (arm list included), this exe, frames.csv, the cached pass-0 / pass-1
+		// results and the grain regions
+		uint64_t h = 1469598103934665603ull;
+		char exePath[MAX_PATH] = {};
+		GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+		HashFile(h, "cfg", argv[1]);
+		HashFile(h, "exe", exePath);
+		HashFile(h, "frames", cfgKv.S("frames_csv"));
+		HashFile(h, "cuts", outDir + "\\cuts.csv");
+		HashFile(h, "roles", rolesPath);
+		HashFile(h, "regions", outDir + "\\grain_regions.txt");
+		char hb[32];
+		std::snprintf(hb, sizeof(hb), "%016llx", static_cast<unsigned long long>(h));
+		runHash = hb;
+	}
+	Checkpoint ck;
+	int resumeT = -1; // frames <= resumeT are replayed with every output discarded
+	if (resumeAsked)
+	{
+		std::string why;
+		if (!ReadCheckpoint(ckPath, ck)) why = "no complete checkpoint.txt";
+		else if (ck.hash != runHash) why = "hash mismatch (checkpoint " + ck.hash + ", this run " + runHash + ": harness.cfg / arms / exe / inputs changed)";
+		else if (ck.t < winStart || ck.t >= winEnd) why = "checkpoint frame " + std::to_string(ck.t) + " outside the window";
+		else if (ck.arms.size() != arms.size()) why = "arm count differs";
+		else if (ck.sizes.size() != outSpecs.size()) why = "output file set differs";
+		for (size_t i = 0; why.empty() && i < arms.size(); ++i) if (ck.arms[i].first != arms[i]->name) why = "arm " + std::to_string(i) + " differs";
+		for (const auto& os : outSpecs)
+		{
+			if (!why.empty()) break;
+			const auto it = ck.sizes.find(os.rel);
+			std::error_code ec;
+			const auto have = std::filesystem::file_size(outDir + "\\" + os.rel, ec);
+			if (it == ck.sizes.end()) why = os.rel + " not in the checkpoint";
+			else if (ec || static_cast<long long>(have) < it->second) why = os.rel + " shorter than its checkpoint size";
+		}
+		if (why.empty()) resumeT = ck.t;
+		else LOG("checkpoint: --resume refused (%s): FRESH START", why.c_str());
+	}
+	for (const auto& os : outSpecs)
+	{
+		const std::string p = outDir + "\\" + os.rel;
+		if (resumeT >= 0)
+		{
+			std::error_code ec;
+			std::filesystem::resize_file(p, static_cast<uintmax_t>(ck.sizes.at(os.rel)), ec);
+			if (ec) { LOG("checkpoint: cannot truncate %s (%s)", p.c_str(), ec.message().c_str()); return 6; }
+			*os.fp = std::fopen(p.c_str(), os.text ? "a" : "ab");
+		}
+		else *os.fp = std::fopen(p.c_str(), os.text ? "w" : "wb");
+		if (*os.fp == nullptr) { LOG("cannot open %s", p.c_str()); return 6; }
+	}
+	if (resumeT >= 0)
+	{
+		std::string skipped, replayed;
+		for (const auto& ap : arms) (ap->kind == ArmKind::Engine ? replayed : skipped) += " " + ap->name;
+		LOG("checkpoint: RESUME after frame %d (hash %s): %zu outputs truncated to their checkpoint sizes; frames %d-%d replayed with outputs discarded",
+		    resumeT, runHash.c_str(), outSpecs.size(), engineFrom, resumeT);
+		LOG("checkpoint: replayed from engine_from (stateful engine arms):%s", replayed.empty() ? " none" : replayed.c_str());
+		LOG("checkpoint: skipped up to frame %d (stateless oracle arms):%s", resumeT, skipped.empty() ? " none" : skipped.c_str());
+	}
+	else LOG("checkpoint: fresh run (hash %s)", runHash.c_str());
 	auto dumpRegions = [&](std::FILE* f, const TdV2Plane& p)
 	{
 		if (f == nullptr) return;
@@ -1936,7 +2114,6 @@ int main(int argc, char** argv)
 				std::fwrite(row.data(), sizeof(float), row.size(), f);
 			}
 	};
-	std::FILE* recvOut = std::fopen((outDir + "\\recv.cells.f32").c_str(), "wb");
 
 	PipeDecoder decR, decM;
 	if (!decR.Open(ffmpeg, encPath, av1, W, H) || !decM.Open(ffmpeg, masterPath, masterAv1, W, H)) { LOG("cannot open pipes"); return 3; }
@@ -2064,11 +2241,14 @@ int main(int argc, char** argv)
 		if (cuts.CutAt(static_cast<uint64_t>(t))) composer->Invalidate(); // an epoch cause: no chain across a cut
 		const FrameData& cur = *ring[t];
 		const bool inWin = (t >= winStart && t < winEnd);
+		const bool replay = t <= resumeT;    // resume: frame already in the outputs (replayed for state, nothing written)
+		const bool emit = inWin && !replay; // this frame's outputs are written
+		auto armRuns = [&](const Arm& a) { return !replay || a.kind == ArmKind::Engine; }; // oracle arms are stateless: skipped in replay
 		TdV2Plane mY, mCb, mCr;
 		if (inWin) { mY = ToPlane(cur.mY, W, H); mCb = ToPlane(cur.mU, W / 2, H / 2); mCr = ToPlane(cur.mV, W / 2, H / 2); }
-		if (inWin) { dumpRegions(gtMaster, mY); dumpRegions(gtRecv, cur.recvY); }
+		if (emit) { dumpRegions(gtMaster, mY); dumpRegions(gtRecv, cur.recvY); }
 		secShared += Secs(ts);
-		if (inWin)
+		if (emit)
 		{
 			std::vector<float> rec;
 			ScoreCells(cur.recvY, cur.recvCb, cur.recvCr, cur, mY, mCb, mCr, rec, true);
@@ -2206,20 +2386,23 @@ int main(int argc, char** argv)
 				r.confirmed = r.peak;
 			}
 			armRefs[ai] = r;
-			if (!r.peak && r.pr >= 0) needPairs.insert({ t, r.pr });
-			if (!r.peak && r.nx >= 0) needPairs.insert({ t, r.nx });
-			if (!r.peak && r.pr2 >= 0) needPairs.insert({ t, r.pr2 });
-			if (!a.intended && r.peak && r.pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) needPairs.insert({ t, r.pr });
+			// resume replay: a skipped arm's direct pairs are not computed (per-frame pure fields, mcache is dropped every
+			// frame); its U14 chains still are, so the stateful composer sees exactly the uninterrupted run's calls
+			const bool runs = armRuns(a);
+			if (runs && !r.peak && r.pr >= 0) needPairs.insert({ t, r.pr });
+			if (runs && !r.peak && r.nx >= 0) needPairs.insert({ t, r.nx });
+			if (runs && !r.peak && r.pr2 >= 0) needPairs.insert({ t, r.pr2 });
+			if (runs && !a.intended && r.peak && r.pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) needPairs.insert({ t, r.pr });
 			if (!r.peak)
 				for (const auto& e : r.ox)
 				{
 					if (e.second) needChains.insert(t - e.first);
-					else needPairs.insert({ t, e.first });
+					else if (runs) needPairs.insert({ t, e.first });
 				}
 			if (a.intended && r.lc >= 0)
 			{
 				needChains.insert(t - r.lc);
-				if (r.confirmed) needPairs.insert({ t, r.lc }); // the DIRECT field for kDrift
+				if (runs && r.confirmed) needPairs.insert({ t, r.lc }); // the DIRECT field for kDrift
 			}
 		}
 		{
@@ -2369,8 +2552,8 @@ int main(int argc, char** argv)
 						oCb = cr.outputCb; oCr = cr.outputCr;
 					}
 				}
-				if (inWin && a.c2x2) DumpC2x2(outDir + "\\c2x2\\" + a.name, t, 1, cur.recvY, oCb, oCr);
-				if (inWin)
+				if (emit && a.c2x2) DumpC2x2(outDir + "\\c2x2\\" + a.name, t, 1, cur.recvY, oCb, oCr);
+				if (emit)
 				{
 					// record: [sseY(received), meanErrY(received), sseC_out(delivered), sseC_recv(delivered)]
 					const TdV2Plane tCb = boxed(mCb), tCr = boxed(mCr);
@@ -2512,7 +2695,7 @@ int main(int argc, char** argv)
 						outCb = cr.outputCb; outCr = cr.outputCr;
 					}
 				}
-				if (in.exportCellDiagnostics && a.cdg != nullptr && pm != nullptr && nm != nullptr && r.lumaActiveRefCount >= 2)
+				if (emit && in.exportCellDiagnostics && a.cdg != nullptr && pm != nullptr && nm != nullptr && r.lumaActiveRefCount >= 2)
 				{
 					// per-cell blind c vs own-cell oracle c on the same refs; slots mapped by RefRole
 					std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> cOr, ckk;
@@ -2608,7 +2791,7 @@ int main(int argc, char** argv)
 					lastOutByBase.erase(it);
 				}
 			}
-			if (inWin)
+			if (emit)
 			{
 				std::vector<float> rec;
 				ScoreCells(outY, outCb, outCr, cur, mY, mCb, mCr, rec, false);
@@ -2620,7 +2803,7 @@ int main(int argc, char** argv)
 			a.secs += Secs(ta);
 		};
 		std::vector<size_t> gpuArms, cpuArms;
-		for (size_t ai = 0; ai < arms.size(); ++ai) (arms[ai]->gpu ? gpuArms : cpuArms).push_back(ai);
+		for (size_t ai = 0; ai < arms.size(); ++ai) if (armRuns(*arms[ai])) (arms[ai]->gpu ? gpuArms : cpuArms).push_back(ai);
 		std::thread gpuThread([&]() { for (size_t ai : gpuArms) runArm(ai); }); // GPU arms: one context, strictly sequential
 		parallelFor(static_cast<int>(cpuArms.size()), [&](int i) { runArm(cpuArms[i]); });
 		gpuThread.join();
@@ -2628,7 +2811,49 @@ int main(int argc, char** argv)
 		{
 			std::string line;
 			for (auto& ap : arms) { char b[96]; std::snprintf(b, sizeof(b), " %s=%.0fs", ap->name.c_str(), ap->secs); line += b; }
-			LOG("frame %d/%d shared %.0fs motion %.0fs |%s", t, winEnd - 1, secShared, secMotion, line.c_str());
+			LOG("frame %d/%d shared %.0fs motion %.0fs |%s%s", t, winEnd - 1, secShared, secMotion, line.c_str(), replay ? " (resume replay)" : "");
+		}
+		if (replay && t == resumeT)
+		{
+			// the end of the replay: every run.txt counter back to its value at the checkpoint (skipped arms and the
+			// discarded-output paths did not count); stateful arms' replayed counters are overwritten with the same values
+			for (size_t ai = 0; ai < arms.size(); ++ai) RestoreCounters(*arms[ai], ck.arms[ai].second);
+			cdiagChecked = ck.cdiagChecked; cdiagMismatch = ck.cdiagMismatch; cdiagMaxRel = ck.cdiagMaxRel;
+			camFits = ck.camFits; camValid = ck.camValid;
+			xcheck = ck.xcheck; xcheckN = ck.xcheckN;
+			LOG("checkpoint: replay reached frame %d, counters restored; writing from frame %d", t, t + 1);
+		}
+		if (emit)
+		{
+			// checkpoint after every completed window frame: flush, record sizes, tmp + atomic rename
+			const std::string tmp = ckPath + ".tmp";
+			std::FILE* cf = std::fopen(tmp.c_str(), "w");
+			bool ok = cf != nullptr;
+			if (ok)
+			{
+				std::fprintf(cf, "td_step0_checkpoint 1\nhash=%s\nt=%d\n", runHash.c_str(), t);
+				for (const auto& os : outSpecs)
+				{
+					std::fflush(*os.fp);
+					const long long sz = _filelengthi64(_fileno(*os.fp));
+					if (sz < 0) ok = false;
+					std::fprintf(cf, "file=%lld\t%s\n", sz, os.rel.c_str());
+				}
+				for (const auto& ap : arms)
+				{
+					const ArmCounters c = CountersOf(*ap);
+					std::fprintf(cf, "arm=%s\t%a", ap->name.c_str(), c.secs);
+					for (int i = 0; i < 13; ++i) std::fprintf(cf, "\t%zu", c.v[i]);
+					std::fprintf(cf, "\n");
+				}
+				std::fprintf(cf, "glob=%zu\t%zu\t%a\t%zu\t%zu\n", cdiagChecked, cdiagMismatch, cdiagMaxRel, camFits, camValid);
+				for (const auto& x : xcheck) std::fprintf(cf, "xcheck=%s\t%a\t%a\t%d\n", x.first.c_str(), x.second.first, x.second.second, xcheckN[x.first]);
+				std::fprintf(cf, "end\n");
+				ok = (std::fflush(cf) == 0) && ok;
+				ok = (std::fclose(cf) == 0) && ok;
+			}
+			if (!ok || !MoveFileExA(tmp.c_str(), ckPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+				LOG("checkpoint: write failed at frame %d (the previous checkpoint stays)", t);
 		}
 	}
 	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); if (ap->gtf) std::fclose(ap->gtf); if (ap->oxLog) std::fclose(ap->oxLog); }
@@ -2687,6 +2912,7 @@ int main(int argc, char** argv)
 		if (G) std::fprintf(rj, "gpu_adapter=%s%s\n", G->adapter.c_str(), G->software ? " (software)" : "");
 		std::fclose(rj);
 	}
+	DeleteFileA(ckPath.c_str()); // run.txt marks the stream complete; the checkpoint has done its job
 	LOG("done. cdiag own-cell C_kk check: %zu values, %zu mismatches (max rel %.2e)", cdiagChecked, cdiagMismatch, cdiagMaxRel);
 	if (logf) std::fclose(logf);
 	return 0;
