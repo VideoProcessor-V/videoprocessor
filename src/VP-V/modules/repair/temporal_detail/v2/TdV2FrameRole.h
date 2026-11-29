@@ -33,6 +33,10 @@ namespace TdV2
 	// Strictly numerical floor for ratio/variance denominators (Rule 1).
 	constexpr double kRoleNumFloor = 1e-9;
 
+	// TD-ROLES IDR seed: clean-innovation ratio to its window median at which the median-normalised innovation cue
+	// saturates (ratio / median - 1 = 3, tanh(3) > 0.995): every cell of the frame was recoded (an IDR / closed-GOP start).
+	constexpr double kIdrInnovationResetFactor = 4.0;
+
 	// Exact-copy cell threshold: half an integer code step at the frame's source bit depth
 	// (exact rounding limit of integer-quantized identical frames: |a - b| <= 0.5 * DepthScale).
 	constexpr double kExactCopyHalfStep10Bit = 0.5;
@@ -1584,17 +1588,45 @@ namespace TdV2
 	// Pass 3B + Pass 4 Fix 3: General Mini-GOP ({2, 3, 4, 5, 6, 8, 12, 16} unique frames) phase-folded rhythm lock
 	// with 2-tier peak support (primary + secondary peak phase for asymmetric e.g. 3+5 GOPs),
 	// AlignedSharpness precision gating, U7 post-cut I-frame seeding, and full s3.5 cut/fade/flash/resync/repeat contract.
+	// TD-ROLES: the candidate set stays the code's {2, 3, 4, 5, 6, 8, 12, 16}, not the handover's {4, 5, 8, 16} (s1.5):
+	// 2 and 4 are the steps of the harmonic chain (2 -> 4 -> 8) and real short mini-GOPs (x264 / x265 with 1-3 B-frames),
+	// 3 / 6 / 12 are 2-B GOPs; with the harmonic resolution a period that does not fold the true cadence loses on BIC.
 	class ForensicGopCadenceLock
 	{
 	public:
 		static constexpr int kNumCandidatePeriods = 8;
 		static constexpr int kCandidatePeriods[kNumCandidatePeriods] = { 2, 3, 4, 5, 6, 8, 12, 16 };
 		static constexpr size_t kMaxHistorySamples = 32; // >= 2 full cycles of longest period (16)
+		// Upper clamp of the configurable lock history (8 cycles of the longest period).
+		static constexpr size_t kMaxConfigurableHistorySamples = 128;
 		// 2-sigma statistical separation between peak phase mean and non-peak phase mean (95% confidence).
+		// Shared with the Fable estimator's margin z (TdV2ReferenceEngine.h, TdV2Gpu.h TD_FABLE_Z): never change it here.
 		static constexpr double kMinLockSeparationZ = 2.0;
+		// TD-ROLES lock-local thresholds (brief F: the lock's own constants, so Fable stays byte-identical).
+		// Harmonic refinement: kP's peak phase must exceed the other sub-phases of P's peak phase on at least one of the
+		// three evidence types by the one-sided 2.5 % / 3 Bonferroni quantile (z = 2.394, 95 % two-sided family-wise).
+		static constexpr double kHarmonicRefineZ = 2.394;
+		// Secondary phase: the intrinsic cues must agree with it at 1 sigma (one-sided 84 %); the composite still needs
+		// kMinLockSeparationZ. Rejects the frame after a P (temporal-difference cues fresh, quantiser not finer).
+		static constexpr double kSecondaryIntrinsicZ = 1.0;
+		// Harmonic refinement: no evidence type may contradict it at 1 sigma.
+		static constexpr double kRefineContradictZ = 1.0;
+
+		// TD-ROLES: lock options from ForensicPeakV2Config (defaults = the Pass-4 lock).
+		void Configure(const ForensicPeakV2Config& cfg)
+		{
+			harmonic_ = cfg.enableHarmonicPeriodResolution;
+			hysteresis_ = (std::max)(0, cfg.cadenceLockHysteresis);
+			const int h = (std::max)(static_cast<int>(kMaxHistorySamples),
+			                         (std::min)(cfg.cadenceHistorySamples, static_cast<int>(kMaxConfigurableHistorySamples)));
+			historyCap_ = static_cast<size_t>(h);
+			while (samples_.size() > historyCap_)
+				samples_.pop_front();
+		}
 
 		void ResetAll()
 		{
+			ClearLockState();
 			samples_.clear();
 			uniqueFrameIndex_ = 0;
 			lockedPeriod_ = 0;
@@ -1614,6 +1646,7 @@ namespace TdV2
 		// and seed frame 0 post-cut as a high-prior new-shot I-frame anchor.
 		void OnHardCut()
 		{
+			ClearLockState();
 			samples_.clear();
 			uniqueFrameIndex_ = 0;
 			lockedPeriod_ = 0;
@@ -1628,6 +1661,7 @@ namespace TdV2
 		// s3.5 Resync / Discontinuity / Seek: cold-start wipe WITHOUT blindly seeding frame 0 as an I-frame!
 		void OnResync()
 		{
+			ClearLockState();
 			samples_.clear();
 			uniqueFrameIndex_ = 0;
 			lockedPeriod_ = 0;
@@ -1662,7 +1696,8 @@ namespace TdV2
 
 		// Push a unique non-fade, non-flash, non-repeat frame score (and optional AlignedSharpness score in [0, 1]
 		// for precision-gated cadence lock) and return its assigned unique source-frame index.
-		uint64_t PushUniqueFrame(double score, int sourceBits, bool& outWasPostCutSeed, double alignedSharpness = -1.0)
+		uint64_t PushUniqueFrame(double score, int sourceBits, bool& outWasPostCutSeed, double alignedSharpness = -1.0,
+		                         double acSparsityPi0 = -1.0, double bidirAsymmetry = -1.0)
 		{
 			fadeSuspended_ = false;
 			const uint64_t assignedIdx = uniqueFrameIndex_;
@@ -1673,13 +1708,19 @@ namespace TdV2
 			if (std::isfinite(score))
 			{
 				const bool hasAligned = std::isfinite(alignedSharpness) && alignedSharpness >= 0.0;
+				const bool hasSparsity = std::isfinite(acSparsityPi0) && acSparsityPi0 >= 0.0;
+				const bool hasBidir = std::isfinite(bidirAsymmetry) && bidirAsymmetry >= 0.0;
 				samples_.push_back(CadenceSample{
 					assignedIdx,
 					RampMath::Clamp01(score),
 					hasAligned ? RampMath::Clamp01(alignedSharpness) : 0.0,
-					hasAligned
+					hasAligned,
+					hasSparsity ? RampMath::Clamp01(1.0 - acSparsityPi0) : 0.0,
+					hasSparsity,
+					hasBidir ? RampMath::Clamp01(bidirAsymmetry) : 0.0,
+					hasBidir
 				});
-				if (samples_.size() > kMaxHistorySamples)
+				if (samples_.size() > historyCap_)
 					samples_.pop_front();
 				RecomputeLock(sourceBits);
 			}
@@ -1691,11 +1732,11 @@ namespace TdV2
 		int LockedPhase() const { return lockedPhase_; }
 		int SecondaryPhase() const { return secondaryPhase_; }
 		double LockSeparationZ() const { return lockSeparationZ_; }
-		// TD-ROLES: lock statistics for cadence arbitration (valid when LockPeakMean() >= 0). Not computed yet.
-		double LockPeakMean() const { return -1.0; }
-		double LockValleyMean() const { return -1.0; }
-		double LockPeakSd() const { return 0.0; }
-		uint64_t HeldDecisions() const { return 0; }
+		// TD-ROLES: lock statistics for cadence arbitration (valid when LockPeakMean() >= 0).
+		double LockPeakMean() const { return lockPeakMean_; }
+		double LockValleyMean() const { return lockValleyMean_; }
+		double LockPeakSd() const { return lockPeakSd_; }
+		uint64_t HeldDecisions() const { return heldDecisions_; }
 		bool IsFadeSuspended() const { return fadeSuspended_; }
 		uint64_t UniqueFrameIndex() const { return uniqueFrameIndex_; }
 
@@ -1704,6 +1745,11 @@ namespace TdV2
 			if (!IsLocked() || secondaryPhase_ < 0)
 				return false;
 			return static_cast<int>(uniqueIdx % static_cast<uint64_t>(lockedPeriod_)) == secondaryPhase_;
+		}
+
+		bool IsPrimaryPeakPhase(uint64_t uniqueIdx) const
+		{
+			return IsLocked() && static_cast<int>(uniqueIdx % static_cast<uint64_t>(lockedPeriod_)) == lockedPhase_;
 		}
 
 		bool IsPeakPhase(uint64_t uniqueIdx) const
@@ -1721,12 +1767,28 @@ namespace TdV2
 		uint64_t PulldownRepeatSkipCount() const { return pulldownRepeatSkipCount_; }
 
 	private:
+		struct LockCandidate
+		{
+			bool separates = false;
+			bool evaluated = false; // passed the peak / aligned gates (z may be below kMinLockSeparationZ)
+			int phase = -1;
+			int secondary = -1;
+			double z = 0.0;
+			double peakMean = 0.0;
+			double valleyMean = 0.0;
+			double peakSd = 0.0;
+		};
+
 		struct CadenceSample
 		{
 			uint64_t uniqueIdx = 0;
 			double score = 0.0;
 			double alignedScore = 0.0;
 			bool hasAligned = false;
+			double sparsityScore = 0.0; // TD-ROLES: 1 - acSparsityPi0 (intrinsic; higher = finer quantiser)
+			bool hasSparsity = false;
+			double bidirScore = 0.0;    // TD-ROLES: bidirectional asymmetry ratio (temporal; harmonic refinement only)
+			bool hasBidir = false;
 		};
 
 		void RecomputeLock(int /*sourceBits*/)
@@ -1741,6 +1803,8 @@ namespace TdV2
 			int bestPhase = -1;
 			int bestSecondaryPhase = -1;
 			double bestZ = 0.0;
+			// TD-ROLES: per-candidate results for the harmonic-family selection and the lock statistics.
+			LockCandidate cand[kNumCandidatePeriods] = {};
 
 			for (int pi = 0; pi < kNumCandidatePeriods; ++pi)
 			{
@@ -1776,7 +1840,10 @@ namespace TdV2
 					if (cntPhase[ph] >= 2)
 					{
 						const double m = sumPhase[ph] / static_cast<double>(cntPhase[ph]);
-						if (m > peakMean)
+						// TD-ROLES (harmonic_ only): skip a phase the intrinsic cues significantly contradict (an AV1
+						// layer-1 frame whose composite ties the base frame's), so the period keeps its true peak phase.
+						if (m > peakMean &&
+						    (!harmonic_ || IntrinsicZ(P, 1u << ph, AllPhases(P) & ~(1u << ph)) > -kMinLockSeparationZ))
 						{
 							peakMean = m;
 							peakPh = ph;
@@ -1810,7 +1877,15 @@ namespace TdV2
 				// require AlignedSharpness agreement (peak phase strictly sharper than non-peak phases)
 				// before locking onto (P, peakPh) so spurious motion rhythms never falsely lock!
 				const bool enforceAlignedGate = (totalAligned >= 2 * P) && (cntAligned[peakPh] >= 2) && (alignedOtherCnt >= 2);
-				if (enforceAlignedGate)
+				if (harmonic_)
+				{
+					// TD-ROLES: the intrinsic cues (aligned sharpness, AC sparsity) must not significantly contradict the
+					// peak phase. The Pass-4 mean test below flips at random where aligned sharpness carries no cadence
+					// (AV1 hierarchies); a spurious motion rhythm whose spike is clearly blurrier is still rejected.
+					if (IntrinsicZ(P, 1u << peakPh, AllPhases(P) & ~(1u << peakPh)) <= -kMinLockSeparationZ)
+						continue;
+				}
+				else if (enforceAlignedGate)
 				{
 					const double alignedPeakMean = sumAligned[peakPh] / static_cast<double>(cntAligned[peakPh]);
 					const double alignedOtherMean = alignedOtherSum / static_cast<double>(alignedOtherCnt);
@@ -1844,85 +1919,127 @@ namespace TdV2
 				// from valley mean to primary peak mean, so mild RefB elevation on standard P=4 pyramids is never promoted),
 				// and evaluate primary separation against the true valley set (L1: prevents secondary peak from penalizing P=8).
 				int secPh = -1;
-				if (P >= 6 && (bestPeriod == 0 || (P % bestPeriod) != 0))
+				double valleyMean = otherMean;
+				if (P >= 6 && (harmonic_ || bestPeriod == 0 || (P % bestPeriod) != 0))
 				{
-					int candSec = -1;
-					double candSecMean = -1.0;
-					for (int ph = 0; ph < P; ++ph)
+					// TD-ROLES (harmonic_ only): when the strongest remaining phase fails a test (e.g. the frame after a P,
+					// whose temporal-difference cues fire but whose aligned sharpness is not above the valley), try the next
+					// strongest phase. One attempt (the Pass-4 search) when harmonic_ is off.
+					bool secTried[16] = {};
+					const int secAttempts = harmonic_ ? (P - 1) : 1;
+					for (int attempt = 0; attempt < secAttempts && secPh < 0; ++attempt)
 					{
-						if (ph != peakPh && cntPhase[ph] >= 2)
-						{
-							const double m = sumPhase[ph] / static_cast<double>(cntPhase[ph]);
-							if (m > candSecMean)
-							{
-								candSecMean = m;
-								candSec = ph;
-							}
-						}
-					}
-					if (candSec >= 0)
-					{
-						double valSum = 0.0;
-						int valCnt = 0;
-						double alignedValSum = 0.0;
-						int alignedValCnt = 0;
+						int candSec = -1;
+						double candSecMean = -1.0;
 						for (int ph = 0; ph < P; ++ph)
 						{
-							if (ph != peakPh && ph != candSec)
+							if (ph != peakPh && !secTried[ph] && cntPhase[ph] >= 2)
 							{
-								valSum += sumPhase[ph];
-								valCnt += cntPhase[ph];
-								alignedValSum += sumAligned[ph];
-								alignedValCnt += cntAligned[ph];
+								const double m = sumPhase[ph] / static_cast<double>(cntPhase[ph]);
+								if (m > candSecMean)
+								{
+									candSecMean = m;
+									candSec = ph;
+								}
 							}
 						}
-						if (valCnt >= 2)
+						if (candSec < 0)
+							break;
+						secTried[candSec] = true;
+						if (candSec >= 0)
 						{
-							const double valMean = valSum / static_cast<double>(valCnt);
-							bool secAlignedOk = true;
-							if (enforceAlignedGate && cntAligned[candSec] >= 2 && alignedValCnt >= 2)
+							double valSum = 0.0;
+							int valCnt = 0;
+							double alignedValSum = 0.0;
+							int alignedValCnt = 0;
+							for (int ph = 0; ph < P; ++ph)
 							{
-								const double aSec = sumAligned[candSec] / static_cast<double>(cntAligned[candSec]);
-								const double aVal = alignedValSum / static_cast<double>(alignedValCnt);
-								secAlignedOk = (aSec > aVal + quantFloor);
-							}
-							if (secAlignedOk && candSecMean > valMean + quantFloor &&
-							    (candSecMean - valMean) >= 0.5 * (peakMean - valMean))
-							{
-								double ssSec = 0.0, ssVal = 0.0;
-								for (const auto& s : samples_)
+								if (ph != peakPh && ph != candSec)
 								{
-									const int ph = static_cast<int>(s.uniqueIdx % static_cast<uint64_t>(P));
-									if (ph == candSec)
-									{
-										const double d = s.score - candSecMean;
-										ssSec += d * d;
-									}
-									else if (ph != peakPh)
-									{
-										const double d = s.score - valMean;
-										ssVal += d * d;
-									}
+									valSum += sumPhase[ph];
+									valCnt += cntPhase[ph];
+									alignedValSum += sumAligned[ph];
+									alignedValCnt += cntAligned[ph];
 								}
-								const double varSec = (cntPhase[candSec] > 1) ? (ssSec / static_cast<double>(cntPhase[candSec] - 1)) : 0.0;
-								const double varVal = (valCnt > 1) ? (ssVal / static_cast<double>(valCnt - 1)) : 0.0;
-								const double seSec = std::sqrt(varSec / static_cast<double>(cntPhase[candSec]) + varVal / static_cast<double>(valCnt));
-								const double zSec = (candSecMean - valMean) / (std::max)(seSec, quantFloor);
-								if (zSec >= kMinLockSeparationZ)
+							}
+							if (valCnt >= 2)
+							{
+								const double valMean = valSum / static_cast<double>(valCnt);
+								bool secAlignedOk = true;
+								if (harmonic_)
 								{
-									secPh = candSec;
-									const double seVal = std::sqrt(varPeak / static_cast<double>(cntPhase[peakPh]) + varVal / static_cast<double>(valCnt));
-									const double zVsVal = (peakMean - valMean) / (std::max)(seVal, quantFloor);
-									if (zVsVal > z)
-										z = zVsVal;
+									const uint32_t valMask = AllPhases(P) & ~(1u << peakPh) & ~(1u << candSec);
+									secAlignedOk = IntrinsicZ(P, 1u << candSec, valMask) >= kSecondaryIntrinsicZ;
+								}
+								else if (enforceAlignedGate && cntAligned[candSec] >= 2 && alignedValCnt >= 2)
+								{
+									const double aSec = sumAligned[candSec] / static_cast<double>(cntAligned[candSec]);
+									const double aVal = alignedValSum / static_cast<double>(alignedValCnt);
+									secAlignedOk = (aSec > aVal + quantFloor);
+								}
+								if (secAlignedOk && candSecMean > valMean + quantFloor &&
+								    (candSecMean - valMean) >= 0.5 * (peakMean - valMean))
+								{
+									double ssSec = 0.0, ssVal = 0.0;
+									for (const auto& s : samples_)
+									{
+										const int ph = static_cast<int>(s.uniqueIdx % static_cast<uint64_t>(P));
+										if (ph == candSec)
+										{
+											const double d = s.score - candSecMean;
+											ssSec += d * d;
+										}
+										else if (ph != peakPh)
+										{
+											const double d = s.score - valMean;
+											ssVal += d * d;
+										}
+									}
+									const double varSec = (cntPhase[candSec] > 1) ? (ssSec / static_cast<double>(cntPhase[candSec] - 1)) : 0.0;
+									const double varVal = (valCnt > 1) ? (ssVal / static_cast<double>(valCnt - 1)) : 0.0;
+									const double seSec = std::sqrt(varSec / static_cast<double>(cntPhase[candSec]) + varVal / static_cast<double>(valCnt));
+									const double zSec = (candSecMean - valMean) / (std::max)(seSec, quantFloor);
+									if (zSec >= kMinLockSeparationZ)
+									{
+										secPh = candSec;
+										valleyMean = valMean;
+										const double seVal = std::sqrt(varPeak / static_cast<double>(cntPhase[peakPh]) + varVal / static_cast<double>(valCnt));
+										const double zVsVal = (peakMean - valMean) / (std::max)(seVal, quantFloor);
+										if (zVsVal > z)
+											z = zVsVal;
+									}
 								}
 							}
 						}
 					}
 				}
 
+				if (harmonic_ && z < kMinLockSeparationZ)
+				{
+					// Recorded for the harmonic refinement only: a multiple of a separating period whose own z is diluted
+					// by a fake secondary phase in its "other" set.
+					LockCandidate& c = cand[pi];
+					c.evaluated = true;
+					c.phase = peakPh;
+					c.secondary = secPh;
+					c.z = z;
+					c.peakMean = peakMean;
+					c.valleyMean = valleyMean;
+					c.peakSd = std::sqrt((std::max)(0.0, varPeak));
+				}
 				if (z >= kMinLockSeparationZ)
 				{
+					LockCandidate& c = cand[pi];
+					c.separates = true;
+					c.evaluated = true;
+					c.phase = peakPh;
+					c.secondary = secPh;
+					c.z = z;
+					c.peakMean = peakMean;
+					c.valleyMean = valleyMean;
+					c.peakSd = std::sqrt((std::max)(0.0, varPeak));
+					if (harmonic_)
+						continue;
 
 					// Prefer smallest fundamental period unless a longer period beats it by > 1 sigma.
 					if (bestPeriod == 0 || z > bestZ + 1.0)
@@ -1935,13 +2052,332 @@ namespace TdV2
 				}
 			}
 
-			lockedPeriod_ = bestPeriod;
-			lockedPhase_ = bestPhase;
-			secondaryPhase_ = bestSecondaryPhase;
-			lockSeparationZ_ = bestZ;
+			if (harmonic_)
+			{
+				LockCandidate win;
+				const int wp = SelectHarmonicWinner(cand, win);
+				if (wp > 0)
+				{
+					bestPeriod = wp;
+					bestPhase = win.phase;
+					bestSecondaryPhase = win.secondary;
+					bestZ = win.z;
+					for (int pi = 0; pi < kNumCandidatePeriods; ++pi)
+						if (kCandidatePeriods[pi] == wp)
+							cand[pi] = win; // the refined phase and its statistics feed AdoptOrHold
+				}
+			}
+
+			AdoptOrHold(bestPeriod, bestPhase, bestSecondaryPhase, bestZ, cand);
+		}
+
+		// TD-ROLES harmonic-family selection over the separating candidates:
+		// 1. family: among the candidates that pass the peak / aligned gates, the one whose phase-mean model fits the
+		//    score history best by BIC (n ln(SS / n) + P ln n, SS = within-phase sum of squares). A period that does not
+		//    fold the true cadence (6 or 12 over a true 8) fits worse than the true period's family; ties go to the
+		//    smaller period. The family must separate (z >= 2) unless a refinement of it is taken (step 2);
+		// 2. refinement: a multiple Q = kP (gated, z may be < 2) replaces P when one of Q's phases inside P's peak phase
+		//    is significantly (kHarmonicRefineZ) above its siblings in that fold on the composite, the intrinsic cues or
+		//    the bidirectional asymmetry (rank z), with none contradicting: P's peak phase then merges a true peak with
+		//    frames that only look fresh on the temporal-difference cues. A multiple whose extra phases look alike
+		//    (16 over a true 8) never wins. Repeated up the chain (2 -> 4 -> 8).
+		// Returns the winning period (0 = no lock) and its phase / secondary / statistics in `out`.
+		int SelectHarmonicWinner(const LockCandidate* cand, LockCandidate& out) const
+		{
+			int best = -1;
+			double bestCost = 0.0;
+			for (int qi = 0; qi < kNumCandidatePeriods; ++qi)
+			{
+				if (!cand[qi].evaluated)
+					continue;
+				const double cost = PhaseModelBic(kCandidatePeriods[qi]);
+				if (best < 0 || cost < bestCost)
+				{
+					best = qi;
+					bestCost = cost;
+				}
+			}
+			if (best < 0)
+				return 0;
+			const int family = best;
+			LockCandidate cur = cand[best];
+			bool refinedFromSeparating = false;
+			for (int qi = best + 1; qi < kNumCandidatePeriods; ++qi)
+			{
+				if (!cand[qi].evaluated)
+					continue;
+				const int P = kCandidatePeriods[best];
+				const int Q = kCandidatePeriods[qi];
+				if ((Q % P) != 0)
+					continue;
+				// Every phase of Q inside P's peak phase is a refinement candidate; the one with the strongest combined
+				// evidence over its siblings in that fold wins.
+				int bestPh = -1;
+				double bestEvidence = 0.0;
+				for (int ph = 0; ph < Q; ++ph)
+				{
+					const int fold = ph % P;
+					if (fold != cur.phase && !(cur.secondary >= 0 && fold == cur.secondary))
+						continue;
+					uint32_t subMask = 0;
+					for (int o = 0; o < Q; ++o)
+						if (o != ph && (o % P) == fold)
+							subMask |= 1u << o;
+					// Evidence types: composite, intrinsic (aligned + AC sparsity, Stouffer), bidirectional asymmetry, each
+					// a rank (Mann-Whitney) z so one keyframe or one outlier on either side cannot split a true 8 into 16.
+					// One must reach kHarmonicRefineZ (Bonferroni over the 3 types) and none may contradict
+					// (<= -kRefineContradictZ).
+					const uint32_t phMask = 1u << ph;
+					const double zc = RankZ(kCueComposite, Q, phMask, subMask);
+					const double zi = (RankZ(kCueAligned, Q, phMask, subMask) + RankZ(kCueSparsity, Q, phMask, subMask)) /
+					                  std::sqrt(2.0);
+					const double zb = RankZ(kCueBidir, Q, phMask, subMask);
+					const double zMax = (std::max)(zc, (std::max)(zi, zb));
+					const double zMin = (std::min)(zc, (std::min)(zi, zb));
+					if (zMax < kHarmonicRefineZ || zMin <= -kRefineContradictZ)
+						continue;
+					const double evidence = zc + zi + zb;
+					if (fold != cur.phase)
+						continue; // a refinement of the secondary phase alone keeps P's primary: not a new period
+					if (bestPh < 0 || evidence > bestEvidence)
+					{
+						bestPh = ph;
+						bestEvidence = evidence;
+					}
+				}
+				if (bestPh < 0)
+					continue;
+				LockCandidate next = cand[qi];
+				if (next.phase != bestPh)
+				{
+					next.phase = bestPh;
+					next.secondary = (cand[qi].secondary == bestPh) ? cand[qi].phase : cand[qi].secondary;
+					PhaseStats(Q, bestPh, next.secondary, next.peakMean, next.peakSd, next.valleyMean);
+				}
+				cur = next;
+				best = qi;
+				refinedFromSeparating = refinedFromSeparating || cand[family].separates;
+			}
+			// The family itself must separate (z >= kMinLockSeparationZ), or the winner must refine a separating family:
+			// a best-fitting period that does not separate means no lock (never a worse-fitting period that separates).
+			if (!(cand[family].separates || refinedFromSeparating))
+				return 0;
+			out = cur;
+			return kCandidatePeriods[best];
+		}
+
+		enum LockCue : int { kCueComposite = 0, kCueAligned = 1, kCueSparsity = 2, kCueBidir = 3 };
+
+		// Mann-Whitney rank z (normal approximation, ties counted half) of phase set A over phase set B of period P on
+		// one lock cue; 0 when either side has < 2 samples. Robust to single outliers on either side.
+		double RankZ(LockCue cue, int P, uint32_t maskA, uint32_t maskB) const
+		{
+			double a[kMaxConfigurableHistorySamples];
+			double b[kMaxConfigurableHistorySamples];
+			int na = 0, nb = 0;
+			for (const auto& smp : samples_)
+			{
+				bool has = true;
+				double v = smp.score;
+				if (cue == kCueAligned) { has = smp.hasAligned; v = smp.alignedScore; }
+				else if (cue == kCueSparsity) { has = smp.hasSparsity; v = smp.sparsityScore; }
+				else if (cue == kCueBidir) { has = smp.hasBidir; v = smp.bidirScore; }
+				if (!has)
+					continue;
+				const uint32_t bit = 1u << static_cast<int>(smp.uniqueIdx % static_cast<uint64_t>(P));
+				if ((maskA & bit) && na < static_cast<int>(kMaxConfigurableHistorySamples))
+					a[na++] = v;
+				else if ((maskB & bit) && nb < static_cast<int>(kMaxConfigurableHistorySamples))
+					b[nb++] = v;
+			}
+			if (na < 2 || nb < 2)
+				return 0.0;
+			double u = 0.0;
+			for (int i = 0; i < na; ++i)
+				for (int k = 0; k < nb; ++k)
+					u += (a[i] > b[k]) ? 1.0 : ((a[i] == b[k]) ? 0.5 : 0.0);
+			const double n1 = na, n2 = nb;
+			const double sd = std::sqrt(n1 * n2 * (n1 + n2 + 1.0) / 12.0);
+			return (u - 0.5 * n1 * n2) / sd;
+		}
+
+		// Mean / SD of phase ph of period Q and the mean of its valley (phases other than ph and sec).
+		void PhaseStats(int Q, int ph, int sec, double& mean, double& sd, double& valleyMean) const
+		{
+			double s1 = 0.0, s2 = 0.0, v1 = 0.0;
+			int n = 0, m = 0;
+			for (const auto& smp : samples_)
+			{
+				const int q = static_cast<int>(smp.uniqueIdx % static_cast<uint64_t>(Q));
+				if (q == ph)
+				{
+					s1 += smp.score;
+					s2 += smp.score * smp.score;
+					++n;
+				}
+				else if (q != sec)
+				{
+					v1 += smp.score;
+					++m;
+				}
+			}
+			mean = n > 0 ? s1 / n : 0.0;
+			sd = n > 1 ? std::sqrt((std::max)(0.0, (s2 - n * mean * mean) / (n - 1))) : 0.0;
+			valleyMean = m > 0 ? v1 / m : 0.0;
+		}
+
+		// Bayesian information criterion of the P-phase-means model of the score history (lower = better). BIC, not AIC:
+		// overlapping period models (12 over a true 8) must not win on noise (AIC let them through in the synthetic fixtures).
+		double PhaseModelBic(int P) const
+		{
+			constexpr double kCadenceScoreFloor = 1.0 / 2048.0;
+			double sum[16] = {};
+			double sumSq[16] = {};
+			int cnt[16] = {};
+			for (const auto& smp : samples_)
+			{
+				const int ph = static_cast<int>(smp.uniqueIdx % static_cast<uint64_t>(P));
+				sum[ph] += smp.score;
+				sumSq[ph] += smp.score * smp.score;
+				++cnt[ph];
+			}
+			double ss = 0.0;
+			for (int ph = 0; ph < P; ++ph)
+				if (cnt[ph] > 0)
+					ss += (std::max)(0.0, sumSq[ph] - sum[ph] * sum[ph] / cnt[ph]);
+			const double n = static_cast<double>(samples_.size());
+			const double floorSs = n * kCadenceScoreFloor * kCadenceScoreFloor;
+			return n * std::log((std::max)(ss, floorSs) / n) + std::log(n) * P;
+		}
+
+		static uint32_t AllPhases(int P) { return (P >= 32) ? 0xFFFFFFFFu : ((1u << P) - 1u); }
+
+		// TD-ROLES intrinsic-cue z of phase set A over phase set B (period P): Welch z of the aligned-sharpness and of
+		// the AC-sparsity samples, combined by Stouffer (sum / sqrt(k)) over the cues with >= 2 samples on each side.
+		// 0 when no intrinsic cue is available (neither agreement nor disagreement).
+		double IntrinsicZ(int P, uint32_t maskA, uint32_t maskB) const
+		{
+			return CueZ(0, 2, P, maskA, maskB);
+		}
+
+		// Stouffer combination of the Welch z of the cues [cue0, cue1) (0 aligned, 1 AC sparsity).
+		double CueZ(int cue0, int cue1, int P, uint32_t maskA, uint32_t maskB) const
+		{
+			constexpr double kCadenceScoreFloor = 1.0 / 2048.0;
+			double zSum = 0.0;
+			int k = 0;
+			for (int cue = cue0; cue < cue1; ++cue)
+			{
+				double a1 = 0.0, a2 = 0.0, b1 = 0.0, b2 = 0.0;
+				int na = 0, nb = 0;
+				for (const auto& smp : samples_)
+				{
+					const bool has = (cue == 0) ? smp.hasAligned : ((cue == 1) ? smp.hasSparsity : smp.hasBidir);
+					if (!has)
+						continue;
+					const double v = (cue == 0) ? smp.alignedScore : ((cue == 1) ? smp.sparsityScore : smp.bidirScore);
+					const uint32_t bit = 1u << static_cast<int>(smp.uniqueIdx % static_cast<uint64_t>(P));
+					if (maskA & bit)
+					{
+						a1 += v;
+						a2 += v * v;
+						++na;
+					}
+					else if (maskB & bit)
+					{
+						b1 += v;
+						b2 += v * v;
+						++nb;
+					}
+				}
+				if (na < 2 || nb < 2)
+					continue;
+				const double ma = a1 / na;
+				const double mb = b1 / nb;
+				const double va = (std::max)(0.0, (a2 - na * ma * ma) / (na - 1));
+				const double vb = (std::max)(0.0, (b2 - nb * mb * mb) / (nb - 1));
+				const double se = std::sqrt(va / na + vb / nb);
+				zSum += (ma - mb) / (std::max)(se, kCadenceScoreFloor);
+				++k;
+			}
+			return k > 0 ? zSum / std::sqrt(static_cast<double>(k)) : 0.0;
+		}
+
+		// Adopt this recompute's winner, or (hysteresis_ > 0) hold the current lock until it has lost hysteresis_
+		// consecutive recomputes (to any other period / phase, or to no lock); then adopt the latest winner.
+		// hysteresis_ == 0: the Pass-4 assignment.
+		void AdoptOrHold(int period, int phase, int secondary, double z, const LockCandidate* cand)
+		{
+			const bool held = lockedPeriod_ > 0 && lockedPhase_ >= 0;
+			if (hysteresis_ > 0 && held && !(period == lockedPeriod_ && phase == lockedPhase_))
+			{
+				// Count consecutive recomputes the held lock lost, whichever challenger won each of them (a flickering
+				// set of challengers must not keep a stale lock forever, nor flip it on one noisy recompute).
+				pendingPeriod_ = period;
+				pendingPhase_ = phase;
+				++pendingCount_;
+				if (pendingCount_ < hysteresis_)
+				{
+					// Hold: refresh the held lock's secondary phase and statistics while it still separates.
+					for (int pi = 0; pi < kNumCandidatePeriods; ++pi)
+					{
+						if (kCandidatePeriods[pi] == lockedPeriod_ && cand[pi].evaluated && cand[pi].phase == lockedPhase_)
+						{
+							secondaryPhase_ = cand[pi].secondary;
+							lockSeparationZ_ = cand[pi].z;
+							SetLockStats(cand[pi]);
+						}
+					}
+					++heldDecisions_;
+					return;
+				}
+			}
+			pendingPeriod_ = 0;
+			pendingPhase_ = -1;
+			pendingCount_ = 0;
+			heldDecisions_ = (period > 0 && period == lockedPeriod_ && phase == lockedPhase_) ? heldDecisions_ + 1 : 0;
+			lockedPeriod_ = period;
+			lockedPhase_ = phase;
+			secondaryPhase_ = secondary;
+			lockSeparationZ_ = z;
+			lockPeakMean_ = -1.0;
+			lockValleyMean_ = -1.0;
+			lockPeakSd_ = 0.0;
+			for (int pi = 0; pi < kNumCandidatePeriods; ++pi)
+				if (period > 0 && kCandidatePeriods[pi] == period && cand[pi].evaluated && cand[pi].phase == phase)
+					SetLockStats(cand[pi]);
+		}
+
+		void SetLockStats(const LockCandidate& c)
+		{
+			lockPeakMean_ = c.peakMean;
+			lockValleyMean_ = c.valleyMean;
+			lockPeakSd_ = c.peakSd;
+		}
+
+		void ClearLockState()
+		{
+			pendingPeriod_ = 0;
+			pendingPhase_ = -1;
+			pendingCount_ = 0;
+			heldDecisions_ = 0;
+			lockPeakMean_ = -1.0;
+			lockValleyMean_ = -1.0;
+			lockPeakSd_ = 0.0;
 		}
 
 		std::deque<CadenceSample> samples_;
+		// TD-ROLES options (Configure) and hysteresis / lock statistics state.
+		bool harmonic_ = false;
+		int hysteresis_ = 0;
+		size_t historyCap_ = kMaxHistorySamples;
+		int pendingPeriod_ = 0;
+		int pendingPhase_ = -1;
+		int pendingCount_ = 0;
+		uint64_t heldDecisions_ = 0;   // consecutive recomputes the current (period, phase) has been held
+		double lockPeakMean_ = -1.0;   // mean score of the locked primary phase (-1 = no lock statistics)
+		double lockValleyMean_ = -1.0; // mean score of the locked valley phases (excluding the secondary phase)
+		double lockPeakSd_ = 0.0;      // sample SD of the locked primary phase
 		uint64_t uniqueFrameIndex_ = 0;
 		int lockedPeriod_ = 0;
 		int lockedPhase_ = -1;
@@ -2054,6 +2490,10 @@ namespace TdV2
 			forensicActiveCueCount = sig.activeCueCount;
 			if (sig.hasInnovation && std::isfinite(sig.innovationResetRatio) && sig.innovationResetRatio >= 0.0)
 				rawInnovationRatio = sig.innovationResetRatio;
+			if (sig.hasAcSparsity && std::isfinite(sig.acSparsityPi0))
+				acSparsityPi0 = RampMath::Clamp01(sig.acSparsityPi0);
+			if (sig.hasBidirAsymmetry && std::isfinite(sig.bidirAsymmetryRatio))
+				bidirAsymmetryRatio = RampMath::Clamp01(sig.bidirAsymmetryRatio);
 		}
 
 		void ApplyGpuForensicSummary(const ForensicPeakV2Config& cfg, double innovationWindowMedian = 0.0)
@@ -2241,9 +2681,14 @@ namespace TdV2
 			: leadFrames_(leadFrames > kMaxLeadFrames ? kMaxLeadFrames : leadFrames)
 			, forensicCfg_(forensicCfg)
 		{
+			cadenceLock_.Configure(forensicCfg_);
 		}
 
-		void SetForensicConfig(const ForensicPeakV2Config& cfg) { forensicCfg_ = cfg; }
+		void SetForensicConfig(const ForensicPeakV2Config& cfg)
+		{
+			forensicCfg_ = cfg;
+			cadenceLock_.Configure(forensicCfg_);
+		}
 		const ForensicPeakV2Config& ForensicConfig() const { return forensicCfg_; }
 		const ForensicGopCadenceLock& CadenceLock() const { return cadenceLock_; }
 
@@ -2371,7 +2816,7 @@ namespace TdV2
 						RecordInnovationSample(ev);
 						bool wasSeed = false;
 						const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
-						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc);
+						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
 						entry.hasUniqueIdx = true;
 						entry.isPostCutIFrameSeed = false; // NEVER seed on resync/seek
 					}
@@ -2427,7 +2872,7 @@ namespace TdV2
 						RecordInnovationSample(ev);
 						bool wasSeed = false;
 						const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
-						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc);
+						entry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
 						entry.hasUniqueIdx = true;
 						entry.isPostCutIFrameSeed = wasSeed;
 					}
@@ -2480,7 +2925,7 @@ namespace TdV2
 					RecordInnovationSample(ev);
 					bool wasSeed = false;
 					const double alignedSc = ev.hasAlignedSharpness ? ev.alignedSharpnessScore : -1.0;
-					newEntry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc);
+					newEntry.uniqueIdx = cadenceLock_.PushUniqueFrame(EffectiveScore(ev), ev.sourceBits, wasSeed, alignedSc, LockSparsityPi0(ev), LockBidir(ev));
 					newEntry.hasUniqueIdx = true;
 					newEntry.isPostCutIFrameSeed = wasSeed;
 				}
@@ -2621,6 +3066,31 @@ namespace TdV2
 			std::vector<double> tmp(innovationHistory_.begin(), innovationHistory_.end());
 			const double med = RobustStats::Median(tmp, RobustStats::MedianRule::MeanOfMiddle);
 			return (std::isfinite(med) && med > kRoleNumFloor) ? med : 0.0;
+		}
+
+		// TD-ROLES: the AC-sparsity sample the cadence lock's intrinsic tests read (-1 = none): the evidence's own cue,
+		// else the GPU summary hook's (same cue, same gating as ToSignals).
+		double LockSparsityPi0(const FrameRoleEvidence& e) const
+		{
+			if (!forensicCfg_.enableForensicGopPeakV2 || !forensicCfg_.enableAcSparsity)
+				return -1.0;
+			if (std::isfinite(e.acSparsityPi0) && e.acSparsityPi0 >= 0.0)
+				return e.acSparsityPi0;
+			if (e.gpuForensicSummary.valid && std::isfinite(e.gpuForensicSummary.acSparsityPi0) && e.gpuForensicSummary.acSparsityPi0 >= 0.0)
+				return RampMath::Clamp01(e.gpuForensicSummary.acSparsityPi0);
+			return -1.0;
+		}
+
+		// TD-ROLES: the bidirectional-asymmetry sample for the lock (-1 = none), from the evidence or the GPU hook.
+		double LockBidir(const FrameRoleEvidence& e) const
+		{
+			if (!forensicCfg_.enableForensicGopPeakV2 || !forensicCfg_.enableInnovationBidir)
+				return -1.0;
+			if (std::isfinite(e.bidirAsymmetryRatio) && e.bidirAsymmetryRatio >= 0.0)
+				return e.bidirAsymmetryRatio;
+			if (e.gpuForensicSummary.valid && std::isfinite(e.gpuForensicSummary.bidirAsymmetryRatio) && e.gpuForensicSummary.bidirAsymmetryRatio >= 0.0)
+				return RampMath::Clamp01(e.gpuForensicSummary.bidirAsymmetryRatio);
+			return -1.0;
 		}
 
 		double EffectiveScore(const FrameRoleEvidence& e) const
@@ -2837,6 +3307,28 @@ namespace TdV2
 			r.windowFrames = static_cast<uint16_t>(uniqueScores.size());
 			r.validityBits |= QualityPattern::kValidRank;
 
+			// TD-ROLES IDR seed (default OFF): a closed-GOP IDR without a scene cut is invisible to U7. Its clean innovation
+			// resets (every cell recoded: ratio >= kIdrInnovationResetFactor x the window median, where the median-
+			// normalised cue is saturated, tanh(3) > 0.995) and it is the window's top score: seed it as a Peak, like the
+			// post-cut seed, without touching the lock history.
+			if (forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableInnovationResetSeed && betterCount == 0 &&
+			    std::isfinite(target.rawInnovationRatio) && target.rawInnovationRatio > 0.0)
+			{
+				const double innovMed = CurrentInnovationMedian();
+				if (innovMed > kRoleNumFloor && target.rawInnovationRatio >= kIdrInnovationResetFactor * innovMed)
+				{
+					r.role = static_cast<uint8_t>(QualityPattern::FrameRole::Peak);
+					r.peakValley = static_cast<uint8_t>(QualityPattern::PeakValley::Peak);
+					r.validityBits |= QualityPattern::kValidRole;
+					dec.abstain = AbstainReason::None;
+					dec.produced = true;
+					dec.innovationResetSeeded = true;
+					hasEmittedSeq_ = true;
+					lastEmittedSeq_ = target.seq;
+					return dec;
+				}
+			}
+
 			// Normalized quantization floor on dimensionless [0, 1] qualityScore:
 			// exact half-LSB rounding resolution of a [0, 1] signal quantized to `sourceBits` integer codes
 			// (PeakCodeForBits = 2^bits - 1; 0.5 / peakCode ~= 4.89e-4 at 10-bit). Fail closed on invalid sourceBits.
@@ -2909,10 +3401,15 @@ namespace TdV2
 			// Pass 3B Mini-GOP (4/8/16) cadence lock promotion: when cadence is statistically locked (>= 2 sigma)
 			// and this frame lands on the locked peak phase WITHOUT contradicting the window median (not a valley),
 			// recover peaks whose single-frame contrast fell slightly below the sliding-window margin.
+			// TD-ROLES cadence arbitration (default OFF): on a locked peak phase (primary or secondary) the median condition is
+			// dropped and the AlignedSharpness veto below does not apply (the lock's own intrinsic tests confirmed the phase).
+			const bool onLockedPeakPhase = forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
+			                             forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx &&
+			                             cadenceLock_.LockPeakMean() >= 0.0 && cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx);
 			if (!isPeak && !isValley &&
 			    forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
 			    targetEntry.hasUniqueIdx && cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx) &&
-			    tScore >= medScore - quantScoreFloor)
+			    (tScore >= medScore - quantScoreFloor || onLockedPeakPhase))
 			{
 				isPeak = true;
 				dec.cadencePromotedPeak = true;
@@ -2921,7 +3418,7 @@ namespace TdV2
 			// Pass 5 (Lever 4): AlignedSharpness precision gate on individual ForensicPeakV2 peak promotions.
 			// When alignedSharpnessScore is available for the sliding window, block false peak promotion on
 			// motion/grain-spiked valleys that are strictly blurrier than the window's aligned-sharpness median.
-			if (isPeak && forensicCfg_.enableForensicGopPeakV2 &&
+			if (isPeak && forensicCfg_.enableForensicGopPeakV2 && !onLockedPeakPhase &&
 			    target.hasAlignedSharpness && std::isfinite(target.alignedSharpnessScore))
 			{
 				std::vector<double> alignedScores;
@@ -2945,6 +3442,22 @@ namespace TdV2
 						isPeak = false;
 						dec.cadencePromotedPeak = false;
 					}
+				}
+			}
+
+			// TD-ROLES cadence arbitration, demotion (default OFF): while a lock with statistics is held, a window Peak that is
+			// not on a locked peak phase and is not cue-strong (score below the locked primary phase's mean minus one SD
+			// of that phase) is demoted to Reference. Cadence-phase Peaks and cue-strong off-cadence Peaks are kept
+			// (x265 adaptive B placement: a real off-cadence P keeps its Peak).
+			if (isPeak && !dec.cadencePromotedPeak && forensicCfg_.enableForensicGopPeakV2 && forensicCfg_.enableCadenceLock &&
+			    forensicCfg_.enableCadencePeakArbitration && targetEntry.hasUniqueIdx && cadenceLock_.IsLocked() &&
+			    cadenceLock_.LockPeakMean() >= 0.0 && !cadenceLock_.IsPeakPhase(targetEntry.uniqueIdx))
+			{
+				const double strongFloor = cadenceLock_.LockPeakMean() - cadenceLock_.LockPeakSd();
+				if (tScore < strongFloor)
+				{
+					isPeak = false;
+					dec.cadenceDemotedPeak = true;
 				}
 			}
 
