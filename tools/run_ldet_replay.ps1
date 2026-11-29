@@ -125,10 +125,14 @@ try {
 	$pyArgs = @('-I', $checker, $trxPath, '--markdown')
 	if ($AllowSkip) {
 		$pyArgs += '--allow-skip'
-	} elseif (-not $Clips) {
-		$expectedClips = if ($IncludeAcceptance) { '7' } else { '5' }
-		$pyArgs += @('--expected-clips', $expectedClips)
 	}
+	$clipCount = if ($Clips) {
+		@($Clips.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }).Count
+	} else {
+		5
+	}
+	$expectedClips = $clipCount + $(if ($IncludeAcceptance) { 2 } else { 0 })
+	$pyArgs += @('--expected-clips', "$expectedClips")
 
 	$output = & $PythonExe @pyArgs
 	$rc = $LASTEXITCODE

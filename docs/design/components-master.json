@@ -880,7 +880,10 @@
         },
         "tools": [],
         "config_keys": [
-          "upscale_route"
+          "upscale_route",
+          "upscale_safe",
+          "upscale_sharp",
+          "upscale_sharp_antiring"
         ],
         "upstream_modules": [
           "scaling.rebase",
@@ -1243,10 +1246,7 @@
           "ssim_bitrate_aware",
           "ssim_bitrate_floor",
           "ssim_residual_stabilise",
-          "upscale_light",
-          "upscale_safe",
-          "upscale_sharp",
-          "upscale_sharp_antiring"
+          "upscale_light"
         ],
         "upstream_modules": [
           "scaling.chroma_upscale",

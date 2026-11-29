@@ -589,7 +589,7 @@
             "lanczos4",
             "bicubic"
           ],
-          "slot": "scaling.output"
+          "slot": "scaling.route_4k"
         },
         {
           "key": "upscale_safe",
@@ -602,7 +602,7 @@
             "bicubic",
             "bilinear"
           ],
-          "slot": "scaling.output"
+          "slot": "scaling.route_4k"
         },
         {
           "key": "source_resolution_frame_bound",

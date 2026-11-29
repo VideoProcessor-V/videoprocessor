@@ -19,7 +19,7 @@ Counts: R 23, X 7, N 9, NP 29.
 | **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:447 |
 |  |  |  | P3 | R | RebaseOwnerFills.cpp:465 |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>PairGlobalFill.h | P4 | X | outside-acquire: CameraExtension.cpp:163; CameraExtension.cpp:206; CameraExtension.cpp:223 |
-|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:241; CameraExtension.cpp:478; CameraExtension.cpp:633 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
+|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:241; CameraExtension.cpp:503; CameraExtension.cpp:658 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | X | partial: CameraLabelFill.cpp:106; CameraLabelFill.cpp:236 |
 |  |  |  | P7f | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:68 |
 | **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp<br>CameraSmoother.cpp | P7 lead2 | X | outside-acquire: CameraLinkCore.cpp:364; CameraLinkCore.cpp:496; CameraLinkCore.cpp:806 |
@@ -59,8 +59,8 @@ Counts: R 23, X 7, N 9, NP 29.
 |  |  |  | P13 | R | GrainLevelGpu.h:229 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp | P7 | N |  |
 |  |  |  | P4 | N |  |
-| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2488 |
-|  |  |  | P11 | R | CodingEvidence.cpp:976; SkeletonModule.cpp:2510 |
+| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2506 |
+|  |  |  | P11 | R | CodingEvidence.cpp:976; SkeletonModule.cpp:2528 |
 |  |  |  | P13 | R | SkeletonModule.cpp:295 |
 | **P15** quality_pattern (variants, short-queue P15c) | L-B5 | - | P16 lead1,lead2 | NP | no production producer |
 |  |  |  | P15 lag1 | NP | no production producer |

@@ -283,11 +283,15 @@ def evaluate_results(clips, raw_violations, skip_markers, failed_tests, allow_sk
         if not skip_markers:
             failures.append("0 clip replay summaries found and no named SKIP marker present")
 
-    if expected_clips > 0 and not (allow_skip and skip_markers):
-        if len(clips) < expected_clips:
-            failures.append(
-                f"executed {len(clips)} clip(s), expected at least {expected_clips}"
-            )
+    if expected_clips > 0:
+        if allow_skip and skip_markers and len(clips) == 0:
+            pass  # Full-suite hardware/footage skip explicitly allowed via --allow-skip.
+        else:
+            accounted = len(clips) + (len(skip_markers) if allow_skip else 0)
+            if accounted < expected_clips:
+                failures.append(
+                    f"executed {len(clips)} clip(s) (accounted {accounted}), expected at least {expected_clips}"
+                )
 
     return failures
 

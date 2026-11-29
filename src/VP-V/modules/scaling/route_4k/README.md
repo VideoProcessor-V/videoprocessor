@@ -21,8 +21,11 @@ When `upscale_route` is `off` (default), the slot runs zero GPU passes and zero 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
 | `upscale_route` | profile ([vprenderer.Default] and matching profiles) | enum | off, rebased_only, always_4k | off | VP-V > Scaling > Main > Grain-aware upscale | Original pathway sets `off` (ADR-0019) | Controls pre-render 4K route upscaling: `off` bypasses with zero GPU passes (byte-identical); `rebased_only` upscales only frames that were rebased; `always_4k` upscales whenever derived processing target exceeds input. On GPU failure engages `4K route: off (<reason>)` | same on all (not tiered; conservative off default) |
+| `upscale_safe` | profile ([vprenderer.Default] and matching profiles) | enum | hermite, lanczos3, catmull_rom, ewa_lanczossharp, bicubic, bilinear | hermite | VP-V > Scaling > Advanced > 4K route hybrid upscaler branches | Original pathway sets `hermite` (ADR-0019) | Alias-safe branch resampling kernel of the 4K route hybrid upscaler (drawn from `ScalerKernels::Table()`; active when `upscale_route != off`) | same on all (not tiered) |
+| `upscale_sharp` | profile ([vprenderer.Default] and matching profiles) | enum | lanczos3, ewa_lanczossharp, catmull_rom, lanczos2, lanczos4, bicubic | lanczos3 | VP-V > Scaling > Advanced > 4K route hybrid upscaler branches | Original pathway sets `lanczos3` (ADR-0019) | Sharp branch resampling kernel of the 4K route hybrid upscaler (drawn from `ScalerKernels::Table()`; active when `upscale_route != off`) | same on all (not tiered) |
+| `upscale_sharp_antiring` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 0.5 | VP-V > Scaling > Advanced > 4K route hybrid upscaler branches | Original pathway sets `0.5` (ADR-0019) | Anti-ringing clamp strength for the sharp 4K route upscaler branch (`0.0` = off, `1.0` = full clamp; active when `upscale_route != off`) | same on all (not tiered) |
 
-- Existing keys: `upscale_route`
+- Existing keys: `upscale_route`, `upscale_sharp`, `upscale_safe`, `upscale_sharp_antiring`
 - Planned keys: (none)
 - Tiers: off by default across tiers (`rebased_only` / `always_4k` opt-in)
 
@@ -67,10 +70,10 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 ## Settings
 
-- Keys: `upscale_route`.
+- Keys: `upscale_route`, `upscale_sharp`, `upscale_safe`, `upscale_sharp_antiring`.
 - Tiers: off by default across tiers (rebased_only / always_4k opt-in until M4 sweep).
 - VP-V page, Scaling tab: tiers Classic / Low / Mid; tier keys `adaptive_downscale`, `adaptive_w_base`, `source_resolution`.
-- Listed under the tier: `upscale_route`.
+- Listed under the tier: `upscale_route`, `upscale_sharp`, `upscale_safe`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#5-scaling](../../../../../docs/settings/VP-settings-reference.md#5-scaling).
 - Fallback entry ("Fallbacks engaged"): `4K route: off (<reason>)`.
 

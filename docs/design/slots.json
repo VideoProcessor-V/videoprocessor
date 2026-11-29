@@ -760,7 +760,10 @@
         "lookahead": "none"
       },
       "settings_keys": [
-        "upscale_route"
+        "upscale_route",
+        "upscale_sharp",
+        "upscale_safe",
+        "upscale_sharp_antiring"
       ],
       "planned_keys": [],
       "tiers": "off by default across tiers (rebased_only / always_4k opt-in until M4 sweep)",
@@ -799,7 +802,10 @@
       "original_pathway": {
         "mode": "off",
         "settings": {
-          "upscale_route": "off"
+          "upscale_route": "off",
+          "upscale_sharp": "lanczos3",
+          "upscale_safe": "hermite",
+          "upscale_sharp_antiring": "0.5"
         }
       },
       "zone": "front_end",
@@ -1236,9 +1242,6 @@
         "adaptive_upscale",
         "adaptive_upscale_w_base",
         "adaptive_upscale_superres_scale",
-        "upscale_sharp",
-        "upscale_safe",
-        "upscale_sharp_antiring",
         "downscale_light",
         "upscale_light",
         "ssim_bitrate_aware",
@@ -1294,9 +1297,6 @@
         "settings": {
           "adaptive_downscale": "off",
           "adaptive_upscale": "off",
-          "upscale_sharp": "lanczos3",
-          "upscale_safe": "hermite",
-          "upscale_sharp_antiring": "0.5",
           "ssim_bitrate_aware": "off",
           "downscale_light": "linear",
           "fbo_float32": "off",

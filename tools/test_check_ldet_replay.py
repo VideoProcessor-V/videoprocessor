@@ -340,6 +340,39 @@ class CheckLdetReplayTests(unittest.TestCase):
         )
         self.assertEqual(rc_omit, 1, f"omitted expected= MUST fail closed:\n{out_omit}")
 
+    def test_partial_vanish_under_allow_skip_fails_expected_clips(self):
+        # SLICE7-M-02: under --allow-skip --expected-clips 5, 1 executed clip + 1 SKIP marker
+        # leaves 3 clips unaccounted (accounted 2 < 5) and MUST fail instead of bypassing the gate.
+        partial_vanish = "\n".join(
+            [
+                _clean_row("tos_24p_1080p_sdr"),
+                "SKIP-NO-FOOTAGE: cosmos_24p_1080p_sdr: clip missing",
+            ]
+        )
+        trx_vanish = _make_trx("LDETRealClipReplaySuite", "Passed", partial_vanish)
+        rc_vanish, out_vanish = self._run_on_content(
+            trx_vanish, suffix=".trx", extra_args=["--allow-skip", "--expected-clips", "5"]
+        )
+        self.assertEqual(rc_vanish, 1, f"1 clip + 1 skip MUST fail --expected-clips 5:\n{out_vanish}")
+        self.assertIn("accounted 2", out_vanish)
+        self.assertIn("expected at least 5", out_vanish)
+
+        # Positive control: 4 executed clips + 1 SKIP marker = 5 accounted passes under --allow-skip.
+        four_plus_skip = "\n".join(
+            [
+                _clean_row("tos_24p_1080p_sdr"),
+                _clean_row("cosmos_24p_1080p_sdr"),
+                _clean_row("meridian_60p_1080p_sdr", rate="60000/1001"),
+                _clean_row("tos_32pulldown_5994p_sdr", rate="60000/1001"),
+                "SKIP-NO-FOOTAGE: tos_4k_24p_hdr10: clip missing",
+            ]
+        )
+        trx_ok = _make_trx("LDETRealClipReplaySuite", "Passed", four_plus_skip)
+        rc_ok, out_ok = self._run_on_content(
+            trx_ok, suffix=".trx", extra_args=["--allow-skip", "--expected-clips", "5"]
+        )
+        self.assertEqual(rc_ok, 0, f"4 clips + 1 skip MUST pass --allow-skip --expected-clips 5:\n{out_ok}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
