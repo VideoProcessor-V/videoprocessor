@@ -1,0 +1,74 @@
+[
+ {
+  "id": "s0_crowd_run",
+  "ct": "sports50_60",
+  "path": "D:/testclips/td-step0-4k/masters/crowd_run.mkv",
+  "start": 0.0,
+  "secs": 6.0,
+  "note": "TD Step-0 4K FFV1 master: crowd_run 2160p50 (dense texture, fast motion); 300 frames @ 50.000 fps"
+ },
+ {
+  "id": "s0_park_joy",
+  "ct": "sports50_60",
+  "path": "D:/testclips/td-step0-4k/masters/park_joy.mkv",
+  "start": 0.0,
+  "secs": 6.0,
+  "note": "TD Step-0 4K FFV1 master: park_joy 2160p50 (foliage texture, pan); 300 frames @ 50.000 fps"
+ },
+ {
+  "id": "s0_jockey",
+  "ct": "sports50_60",
+  "path": "D:/testclips/td-step0-4k/masters/jockey.mkv",
+  "start": 0.0,
+  "secs": 5.0,
+  "note": "TD Step-0 4K FFV1 master: UVG Jockey 2160p (120p source taken at 60p; fast motion); 300 frames @ 60.000 fps"
+ },
+ {
+  "id": "s0_yacht",
+  "ct": "sports50_60",
+  "path": "D:/testclips/td-step0-4k/masters/yacht.mkv",
+  "start": 0.0,
+  "secs": 5.0,
+  "note": "TD Step-0 4K FFV1 master: UVG YachtRide 2160p (120p at 60p; water); 300 frames @ 60.000 fps"
+ },
+ {
+  "id": "s0_mer_dark4k",
+  "ct": "dark",
+  "path": "D:/testclips/td-step0-4k/masters/mer_dark4k.mkv",
+  "start": 0.0,
+  "secs": 5.005,
+  "note": "TD Step-0 4K FFV1 master: Meridian dark low-key 4K (Netflix AOM QP15 proxy master); 300 frames @ 59.940 fps"
+ },
+ {
+  "id": "s0_mer_smoke4k",
+  "ct": "dark",
+  "path": "D:/testclips/td-step0-4k/masters/mer_smoke4k.mkv",
+  "start": 0.0,
+  "secs": 5.005,
+  "note": "TD Step-0 4K FFV1 master: Meridian smoke + face + dark 4K (AOM QP15 proxy); 300 frames @ 59.940 fps"
+ },
+ {
+  "id": "s0_spk_sparks4k",
+  "ct": "dark",
+  "path": "D:/testclips/td-step0-4k/masters/spk_sparks4k.mkv",
+  "start": 0.0,
+  "secs": 5.005,
+  "note": "TD Step-0 4K FFV1 master: Sparks 4K (AOM QP15 proxy, sparks / dark); 300 frames @ 59.940 fps"
+ },
+ {
+  "id": "s0_noct_hdr",
+  "ct": "film24",
+  "path": "D:/testclips/td-step0-4k/masters/noct_hdr.mkv",
+  "start": 0.0,
+  "secs": 5.0,
+  "note": "TD Step-0 4K FFV1 master: Nocturne HDR10 film grain 60p (PQ code values); 300 frames @ 60.000 fps"
+ },
+ {
+  "id": "s0_sol_hdr",
+  "ct": "film24",
+  "path": "D:/testclips/td-step0-4k/masters/sol_hdr.mkv",
+  "start": 0.0,
+  "secs": 10.0,
+  "note": "TD Step-0 4K FFV1 master: Sol Levante HDR10 24p (animation, PQ code values); 240 frames @ 24.000 fps"
+ }
+]
