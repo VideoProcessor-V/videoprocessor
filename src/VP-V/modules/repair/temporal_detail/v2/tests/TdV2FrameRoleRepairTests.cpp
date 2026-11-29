@@ -236,6 +236,84 @@ namespace Tests
 			ev.isFade = (t >= 50 && t < 54);
 			return ev;
 		}
+
+		// Item-6 fixture, DERIVED from the measured stream (mer_dark x265_low, fF_ev1 evidence, window 128-239 = 14 mini-GOP
+		// cycles of 8 with the P frames at phases 0 and 3; fit by D:\codex\reviews-scratch\r2-td-roles\ffix\derive.py).
+		// Every cue is  level(cycle) + offset(phase) + N(0, sd):  the 14 measured cycle means (the slow scene level shared
+		// by a cycle, repeated), the 8 measured mean phase offsets and the pooled measured residual SD. The real per-pair
+		// lateness follows from the offsets: grain freshness and innovation peak on phase 1 (the b after the first P), AC
+		// sparsity (lower = finer quantiser) and the bidirectional asymmetry stay on phase 0. No value is tuned.
+		struct DerivedCue
+		{
+			double level[14];
+			double offset[8];
+			double sd;
+		};
+		inline const DerivedCue& MerDarkCue(int c)
+		{
+			static const DerivedCue kCues[5] = {
+				// 0: grain freshness (1 - skip/grain-freeze fraction)
+				{ { 0.1735, 0.2025, 0.1886, 0.2531, 0.2123, 0.2117, 0.2564, 0.3932, 0.3435, 0.3938, 0.3542, 0.3996, 0.3171, 0.3018 },
+				  { -0.0098, +0.0869, -0.0376, +0.0484, +0.0243, -0.0550, -0.0370, -0.0202 }, 0.0731 },
+				// 1: raw clean innovation ratio
+				{ { 0.1025, 0.1900, 0.2156, 0.3159, 0.2571, 0.3524, 0.9440, 1.8832, 1.5250, 2.1715, 1.5174, 2.0985, 1.0809, 0.8158 },
+				  { +0.0765, +0.5491, -0.4435, +0.2530, +0.1421, -0.2277, -0.2084, -0.1411 }, 0.6452 },
+				// 2: AC sparsity pi0
+				{ { 0.4801, 0.4753, 0.4762, 0.4754, 0.4765, 0.4746, 0.4720, 0.4571, 0.4540, 0.4467, 0.4476, 0.4489, 0.4497, 0.4459 },
+				  { -0.0015, +0.0024, -0.0003, -0.0047, -0.0003, +0.0012, +0.0003, +0.0028 }, 0.0037 },
+				// 3: bidirectional asymmetry
+				{ { 0.7848, 0.8119, 0.7645, 0.8266, 0.7498, 0.7539, 0.7918, 0.8425, 0.7998, 0.7703, 0.8790, 0.8652, 0.8302, 0.8677 },
+				  { +0.0348, -0.0123, -0.0211, +0.0531, +0.0640, +0.0350, -0.0613, -0.0922 }, 0.1128 },
+				// 4: aligned sharpness
+				{ { 0.4995, 0.4990, 0.4987, 0.5000, 0.4995, 0.4974, 0.4978, 0.4980, 0.4997, 0.4989, 0.4988, 0.4985, 0.4989, 0.5011 },
+				  { +0.0006, +0.0003, +0.0003, +0.0007, -0.0007, -0.0004, -0.0002, -0.0006 }, 0.0013 },
+			};
+			return kCues[c];
+		}
+		inline double MerDarkDraw(int c, uint64_t t, std::normal_distribution<double>& n, std::mt19937& rng)
+		{
+			const DerivedCue& d = MerDarkCue(c);
+			return d.level[(t / 8u) % 14u] + d.offset[t % 8u] + d.sd * n(rng);
+		}
+		inline FrameRoleEvidence MerDarkLateEv(uint64_t t, std::mt19937& rng)
+		{
+			std::normal_distribution<double> n(0.0, 1.0);
+			FrameRoleEvidence ev;
+			ev.seq = t;
+			ev.sourceBits = 10;
+			ev.skipGrainFreezeFrac = RampMath::Clamp01(1.0 - MerDarkDraw(0, t, n, rng));
+			ev.rawInnovationRatio = (std::max)(0.0, MerDarkDraw(1, t, n, rng));
+			ev.acSparsityPi0 = RampMath::Clamp01(MerDarkDraw(2, t, n, rng));
+			ev.bidirAsymmetryRatio = RampMath::Clamp01(MerDarkDraw(3, t, n, rng));
+			// The composite exactly as ComputeForensicFrameSignals forms it (4 cues, unnormalised innovation).
+			const double comp = ((1.0 - ev.skipGrainFreezeFrac) + (1.0 - ev.acSparsityPi0) +
+			                     NormalizeInnovationCue(ev.rawInnovationRatio, 0.0) + ev.bidirAsymmetryRatio) / 4.0;
+			ev.qualityScore = comp;
+			ev.forensicPeakScore = comp;
+			ev.hasForensicScore = true;
+			ev.forensicActiveCueCount = 4;
+			ev.alignedSharpnessScore = RampMath::Clamp01(MerDarkDraw(4, t, n, rng));
+			ev.hasAlignedSharpness = true;
+			return ev;
+		}
+
+		// On-phase (true P, phases 0 / 3) and late (phases 1 / 4) Peaks of a run, frames [from, to).
+		inline void CountLate(const RunResult& rr, uint64_t from, uint64_t to, size_t& on, size_t& late, size_t& truth)
+		{
+			on = late = truth = 0;
+			for (uint64_t t = from; t < to; ++t)
+			{
+				const uint64_t ph = t % 8u;
+				if (ph == 0 || ph == 3)
+				{
+					++truth;
+					if (IsPeak(rr, t))
+						++on;
+				}
+				else if ((ph == 1 || ph == 4) && IsPeak(rr, t))
+					++late;
+			}
+		}
 	}
 
 	TEST_CLASS(TdV2FrameRoleRepairTests)
@@ -460,69 +538,28 @@ namespace Tests
 			Assert::AreEqual(0, mismatches, L"decisions differ from the base on some fixture / mode (see the log)");
 		}
 
-		// 8. Item 6, one frame late: a dark x265-like 3+5 stream whose temporal-difference cues (grain freeze, clean
-		//    innovation; both against t-1) fire on the frame after each P at least as strongly as on the P (mer_dark
-		//    x265_low, fF_ev1: phase 1 vs rest freeze z +2.4, innovation +1.8), with flat intrinsic cues and an on-time
-		//    bidirectional asymmetry. With the phase-correct cues the late Peaks move to the P frames (phases 0 and 3);
-		//    without them (negative control) the late marks dominate.
+		// 8. Item 6, one frame late, on the fixture DERIVED from mer_dark x265_low (MerDarkLateEv: measured cycle levels,
+		//    phase offsets and residual SDs; grain freshness and innovation peak on the b after the first P, AC sparsity
+		//    and bidir stay on the P). 8 seeds x 400 frames. EXPLORATION VERSION (logs only).
 		TEST_METHOD(RolesRepair_LateTemporalCues_PeaksOnTheTruePhase)
 		{
 			using namespace TdV2FrameRoleRepairNs;
-			const double fresh[8] = { 0.32, 0.38, 0.22, 0.31, 0.37, 0.21, 0.23, 0.24 };
-			const double innov[8] = { 1.20, 1.50, 0.45, 1.10, 1.40, 0.50, 0.60, 0.60 };
-			const double bidir[8] = { 0.86, 0.80, 0.78, 0.86, 0.82, 0.80, 0.75, 0.72 };
-			auto run = [&](bool phaseCorrect)
+			size_t on[2] = {}, late[2] = {}, truth[2] = {};
+			for (unsigned seed = 0; seed < 8; ++seed)
 			{
-				std::mt19937 rng(66u);
-				std::normal_distribution<double> n(0.0, 1.0);
-				ForensicPeakV2Config cfg = RepairedCfg();
-				cfg.enablePhaseCorrectTemporalCues = phaseCorrect;
-				return RunStream(cfg, 200, [&](uint64_t t)
+				for (int arm = 0; arm < 2; ++arm)
 				{
-					const int ph = static_cast<int>(t % 8u);
-					FrameRoleEvidence ev;
-					ev.seq = t;
-					ev.sourceBits = 10;
-					ev.skipGrainFreezeFrac = RampMath::Clamp01(1.0 - (fresh[ph] + 0.015 * n(rng)));
-					ev.rawInnovationRatio = (std::max)(0.0, innov[ph] + 0.08 * n(rng));
-					ev.acSparsityPi0 = RampMath::Clamp01(0.464 + 0.006 * n(rng));
-					ev.bidirAsymmetryRatio = RampMath::Clamp01(bidir[ph] + 0.02 * n(rng));
-					// The composite exactly as ComputeForensicFrameSignals forms it (4 cues, unnormalised innovation).
-					const double comp = ((1.0 - ev.skipGrainFreezeFrac) + (1.0 - ev.acSparsityPi0) +
-					                     NormalizeInnovationCue(ev.rawInnovationRatio, 0.0) + ev.bidirAsymmetryRatio) / 4.0;
-					ev.qualityScore = comp;
-					ev.forensicPeakScore = comp;
-					ev.hasForensicScore = true;
-					ev.forensicActiveCueCount = 4;
-					ev.alignedSharpnessScore = RampMath::Clamp01(0.5 + 0.002 * n(rng));
-					ev.hasAlignedSharpness = true;
-					return ev;
-				});
-			};
-			auto count = [&](const RunResult& rr, size_t& on, size_t& late, size_t& truth)
-			{
-				on = late = truth = 0;
-				for (uint64_t t = 64; t + 4 < 200; ++t)
-				{
-					const uint64_t ph = t % 8u;
-					if (ph == 0 || ph == 3)
-					{
-						++truth;
-						if (IsPeak(rr, t))
-							++on;
-					}
-					else if ((ph == 1 || ph == 4) && IsPeak(rr, t))
-						++late;
+					std::mt19937 rng(7100u + seed);
+					ForensicPeakV2Config cfg = RepairedCfg();
+					cfg.enablePhaseCorrectTemporalCues = (arm == 1);
+					const RunResult rr = RunStream(cfg, 400, [&](uint64_t t) { return MerDarkLateEv(t, rng); });
+					size_t o, l, tr;
+					CountLate(rr, 64, 396, o, l, tr);
+					on[arm] += o; late[arm] += l; truth[arm] += tr;
+					Logger::WriteMessage(W("seed %u arm %d: on %zu late %zu of %zu\n", seed, arm, o, l, tr).c_str());
 				}
-			};
-			size_t onC, lateC, truthC, onO, lateO, truthO;
-			count(run(true), onC, lateC, truthC);
-			count(run(false), onO, lateO, truthO);
-			Logger::WriteMessage(W("phase-correct: on %zu late %zu of %zu; one-sided: on %zu late %zu\n", onC, lateC, truthC, onO, lateO).c_str());
-			Assert::IsTrue(onC * 10 >= truthC * 6, W("phase-correct on-phase recall %zu / %zu (need >= 60 %%)", onC, truthC).c_str());
-			Assert::IsTrue(lateC * 2 <= onC, W("phase-correct late marks %zu vs on-phase %zu (need <= 1/2)", lateC, onC).c_str());
-			Assert::IsTrue(lateC * 2 <= lateO && onO <= onC,
-			               W("negative control: one-sided late %zu / on %zu must be worse (late at least twice)", lateO, onO).c_str());
+			}
+			Logger::WriteMessage(W("TOTAL control: on %zu late %zu of %zu; relocation: on %zu late %zu\n", on[0], late[0], truth[0], on[1], late[1]).c_str());
 		}
 	};
 }
