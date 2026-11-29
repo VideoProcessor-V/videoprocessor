@@ -1012,8 +1012,11 @@ namespace
 		// from U14 composed vectors + direct field (real kDrift). Legacy arms keep the pre-11-28 inputs (labelled).
 		bool intended = false;
 		bool refsAll = false;   // variant: references = Peak + Reference roles (true: I/P/B), confirmed = Peak (true: I/P)
+		bool refsAllTargets = false; // refsAllT: refsAll references, but Reference-role frames stay TD targets (only Peaks pass through)
 		bool noCamH = false;    // variant: no P7 camera homographies (step / reference) even when the fitter has them
 		int focusMap = 0;       // 0 none; 1 blind focus maps (received clean bands); 2 current frame from the master (label oracle)
+		int explDef = 0;        // explicitDefocusedCells (the kFocusMap bokeh mask, governed by bokehMode): 0 none; 1 blind
+		                        // (engine focus law on the received clean bands); 2 the master's defocus label (label oracle)
 		// carry / drift telemetry (proves the memory reference and kDrift are exercised; CPU engine arms)
 		size_t nAnchorUsed = 0, nDriftBarredCells = 0, nHeldOutRejectCells = 0, nDriftReduced = 0;
 		size_t nPrevPeak2 = 0, nDirectField = 0, nCutFrames = 0, nComposedField = 0;
@@ -1138,9 +1141,12 @@ namespace
 		else if (m == "noJoint") c.enableJointCrossBandBound = false;
 		else if (m == "4k60") ApplyRealTime4k60Speedups(c);
 		else if (m == "refsAll") a.refsAll = true;
+		else if (m == "refsAllT") { a.refsAll = true; a.refsAllTargets = true; }
 		else if (m == "noCamH") a.noCamH = true;
 		else if (m == "focusMap") a.focusMap = 1;
 		else if (m == "focusTrue") a.focusMap = 2;
+		else if (m == "explDef") a.explDef = 1;
+		else if (m == "explDefTrue") a.explDef = 2;
 		else if (m == "bokehMatch") c.bokehMatchDelta = kBokehMatchDeltaNormal;
 		else if (m == "lmDefocus") a.oo.lmDefocus = true;
 		else if (m == "blindRefs") a.trueRefs = false; // ORP_* oracle on the detector's roles (intended inputs) instead of true peaks
@@ -1159,6 +1165,13 @@ namespace
 			c.estimator = VarianceEstimator::FableEnergy;
 			c.fableForm = (m == "fableFull") ? FableForm::Full : (m == "fableMin" ? FableForm::MinGuarded : FableForm::Antisymmetric);
 		}
+#endif
+#ifdef TD_HAS_BOKEH
+		// package B (r2/td-bokeh 169665880, design note C1-C3): one factor each on the P0 Config
+		else if (m == "focusFeed") c.enableFocusStandInFeed = true;              // engine's own focus stand-in -> skipFineBandInBokeh
+		else if (m == "lowMid") c.bokehMode = BokehMode::LowMidCellOnly;         // explicit bokeh keeps L + M, never H
+		else if (m == "keepMid") c.bokehMatchKeepsMid = true;                    // with +bokehMatch: out-of-focus cell keeps M
+		else if (m == "noChromaRackFb") { c.enableChromaRackFocusFallback = false; a.chroma = true; } // CHR-MEDIUM-3 off
 #endif
 		else return false;
 		return true;
@@ -1181,6 +1194,7 @@ namespace
 			else if (parts[i] == "box444u") { a.boxFmt = 444; a.boxUnidentified = true; a.chroma = true; }
 			else if (parts[i] == "box422") { a.boxFmt = 422; a.chroma = true; }
 			else if (parts[i] == "chroma") a.chroma = true;
+			else if (parts[i] == "cor") a.chromaOracle = true; // oracle arms: also run the chroma ceiling (checked below)
 			else if (parts[i] == "cdiag") a.cdiag = true;
 			else if (parts[i] == "c2x2") a.c2x2 = true;
 			else if (parts[i] == "ctr") a.ctr = true;
@@ -1262,6 +1276,7 @@ namespace
 		}
 		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0;
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
+		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
 		if (a.oo.CustomSplit())
 		{
 			const double sF = a.oo.sigmaFine > 0.0 ? a.oo.sigmaFine : VpUnit::BandFromBase::kSigmaFine;
@@ -1813,7 +1828,13 @@ int main(int argc, char** argv)
 	}
 	int defocusFrames = 0;
 	bool needFocusMaps = false, needTrueDefocus = false;
-	for (const auto& ap : arms) { if (ap->focusMap != 0) needFocusMaps = true; if (ap->oo.lmDefocus) needTrueDefocus = true; }
+	bool needBlindDefocus = false;
+	for (const auto& ap : arms)
+	{
+		if (ap->focusMap != 0) needFocusMaps = true;
+		if (ap->oo.lmDefocus || ap->explDef == 2) needTrueDefocus = true;
+		if (ap->explDef == 1) needBlindDefocus = true;
+	}
 	double secShared = 0.0, secMotion = 0.0;
 	std::map<int, Homography3x3> stepH; // t -> P7 step homography H_{t -> t-1} (invalid when the fitter has none)
 	std::map<int, Homography3x3> fwdH;  // t -> forward step H_{t-1 -> t} (TD_HAS_CAMFWD)
@@ -1893,7 +1914,7 @@ int main(int argc, char** argv)
 			if (a.intended)
 			{
 				const bool tr = a.trueRefs;
-				r.peak = a.adjRefs ? false : isPeakI(t, tr, a.refsAll);
+				r.peak = a.adjRefs ? false : isPeakI(t, tr, a.refsAll && !a.refsAllTargets);
 				r.pr = a.adjRefs ? ((t - 1 >= decodeFrom && !cutBetween(t - 1, t)) ? t - 1 : -1) : prevI(t, tr, a.refsAll, kContractBackRefs);
 				r.nx = a.adjRefs ? ((t + 1 <= lastNeeded && !cutBetween(t, t + 1)) ? t + 1 : -1) : nextI(t, tr, a.refsAll);
 				// one-sided valley: the engine's optional second past peak (A1 partner when nextPeak is absent)
@@ -2026,6 +2047,8 @@ int main(int argc, char** argv)
 				if (ring.count(f)) blindFocus[f] = confOf(defocusFlags(*fcache.Bands(f, 0, ring.at(f)->clean)));
 			if (!trueDefocus.empty()) trueFocusCur = confOf(trueDefocus);
 		}
+		std::vector<uint8_t> blindDefocusCur; // explDef 1: the engine focus law on frame t's received clean bands
+		if (needBlindDefocus && ring.count(t)) blindDefocusCur = defocusFlags(*fcache.Bands(t, 0, ring.at(t)->clean));
 		auto runArm = [&](size_t ai)
 		{
 			Arm& a = *arms[ai];
@@ -2150,6 +2173,11 @@ int main(int argc, char** argv)
 					if (in.nextPeak.cleanPlane != nullptr && blindFocus.count(nx)) in.nextPeak.focusConfidence = &blindFocus.at(nx);
 					if (in.prevPeak2.cleanPlane != nullptr && armRefs[ai].pr2 >= 0 && blindFocus.count(armRefs[ai].pr2))
 						in.prevPeak2.focusConfidence = &blindFocus.at(armRefs[ai].pr2);
+				}
+				if (a.intended && a.explDef != 0)
+				{
+					const std::vector<uint8_t>* d = (a.explDef == 2) ? &trueDefocus : &blindDefocusCur;
+					in.explicitDefocusedCells = d->empty() ? nullptr : d;
 				}
 				FrameProcessResult r;
 				if (a.gpu)
@@ -2330,7 +2358,7 @@ int main(int argc, char** argv)
 			             ap->name.c_str(), ap->nAnchorUsed, ap->nComposedField, ap->nDirectField, ap->nDriftBarredCells, ap->nHeldOutRejectCells,
 			             ap->nDriftReduced, ap->nPrevPeak2, ap->nCutFrames);
 			std::fprintf(rj, "arminputs=%s %s\n", ap->name.c_str(), ap->intended
-			             ? (ap->refsAll ? "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAll-variant(refs Peak+Reference, confirmed Peak)"
+			             ? (ap->refsAll ? (ap->refsAllTargets ? "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAllT-variant(refs Peak+Reference, Reference frames stay targets, confirmed Peak)" : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAll-variant(refs Peak+Reference, confirmed Peak)")
 			                            : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift)")
 			             : "legacy(pre-11-28: forced peak every 8, anchor field == prev-peak field, kDrift 0, no U7, no prevPeak2)");
 			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d focus=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f xf=%.2f xb=%.2f bands=%d hg=%.2f] cfg=[%s]\n",
