@@ -433,7 +433,15 @@ namespace VideoProcessorTest
 			using namespace HybridBlend;
 			const int sw = 48, sh = 48;
 			float wMin = 1.0f, wMax = 0.0f;
+			// S7 band (lead 11-29): the repo's ONE grain band is the detail band D = Y - G(sigma_base) Y, sigma_base = 2.5 px
+			// (repair/grain_split/shared/BandFromBase.h:76 kSigmaBase, GrainSplit.h:12 / :74): a high-pass with its half-power
+			// point at w = sqrt(2 ln 2) / 2.5 = 0.150 pi, open to Nyquist. Two mode sets: the LOW set (w 0.083-0.208 pi, the
+			// two-sided ground-truth check: lower bars 0.95 / 0.90 plus the wipe control) and the GRAIN-BAND set (w 0.167, 0.458,
+			// 0.667, 0.875 pi: inside D, covering Lanczos-3's ripple peak, about 1.4 % per axis near 0.45 pi; s7_curve.py),
+			// where the analytic upper bound and the mix law are asserted (an alias-safe kernel keeps less of D by design, so
+			// no lower bar there).
 			for (const int ow : { 96, 72, 64 })
+			for (const bool grainBand : { false, true })
 			{
 			const int oh = ow;
 			const double toSrc = static_cast<double>(sw) / ow;   // output texel centre -> source position
@@ -444,8 +452,9 @@ namespace VideoProcessorTest
 			for (int k = 0; k < 16; ++k)
 			{
 				rng = rng * 1664525u + 1013904223u;
-				const int mx = 2 + (k % 4);        // [2..5] cycles / 48 px -> omega in [0.083*pi, 0.208*pi]
-				const int my = 2 + ((k / 4) % 4);
+				static const int kBandCycles[4] = { 4, 11, 16, 21 };   // cycles / 48 px -> 0.167, 0.458, 0.667, 0.875 pi
+				const int mx = grainBand ? kBandCycles[k % 4] : 2 + (k % 4);        // low set: [2..5] cycles -> [0.083, 0.208] pi
+				const int my = grainBand ? kBandCycles[(k / 4) % 4] : 2 + ((k / 4) % 4);
 				modes[k].wx = 6.28318530717958647692 * static_cast<double>(mx) / static_cast<double>(sw);
 				modes[k].wy = 6.28318530717958647692 * static_cast<double>(my) / static_cast<double>(sh);
 				modes[k].ph = 6.28318530717958647692 * ((static_cast<double>(rng >> 8) + 0.5) / 16777216.0);
@@ -494,7 +503,8 @@ namespace VideoProcessorTest
 				return b;
 			};
 			const double sharpBound = passbandBound(sharpSpec);
-			Assert::IsTrue(sharpBound > 1.0 && sharpBound < 1.02, (L"Lanczos-3 passband ripple is at most about 1-2 % (Gemini 11-29): " +
+			// Lanczos-3's ripple (Gemini 11-29: about 1-2 %): per axis at most 1.0140 (0.45 pi), so a 2-D mode at most 1.0140^2.
+			Assert::IsTrue(sharpBound > 1.0 && sharpBound < 1.0140 * 1.0140 + 1e-3, (L"Lanczos-3 passband ripple: " +
 				std::to_wstring(sharpBound)).c_str());
 
 			struct Band { const wchar_t* name; double base; double texture; double minRet; };
@@ -526,6 +536,8 @@ namespace VideoProcessorTest
 					const ScalerReference::Image safeClean = ScalerReference::Resample(cleanSrc, ow, oh, safeSpec);
 					const ScalerReference::Image safeNoisy = ScalerReference::Resample(noisySrc, ow, oh, safeSpec);
 
+					if (!grainBand)
+					{
 					// Negative control: heavy 11x11 spatial box wipe on the noisy source fails two-sided retention (< 0.60 < minRet - 0.15).
 					double wipedEnergy = 0.0;
 					for (int qy = 8; qy < oh - 8; ++qy)
@@ -540,6 +552,7 @@ namespace VideoProcessorTest
 						}
 					Assert::IsTrue(std::sqrt(wipedEnergy / gtEnergy) < b.minRet - 0.15,
 						L"negative control: spatial grain wipe must fail ground-truth retention lower bound");
+					}
 
 					for (int ei = 0; ei <= 4; ++ei)
 						for (int gi = 0; gi <= 4; ++gi)
@@ -576,14 +589,14 @@ namespace VideoProcessorTest
 								Assert::IsTrue(std::fabs(retention - expected) <= 1.0e-3, (std::wstring(b.name) + L" retention " +
 									std::to_wstring(retention) + L" != weighted branch mix " + std::to_wstring(expected) + L" at w " +
 									std::to_wstring(w)).c_str());
-								Assert::IsTrue(retention >= b.minRet && retention <= maxRet,
+								Assert::IsTrue((grainBand || retention >= b.minRet) && retention <= maxRet,
 									(std::wstring(b.name) + L" real-kernel grain retention out of [" + std::to_wstring(b.minRet) + L", " +
 										std::to_wstring(maxRet) + L" (analytic passband bound at " + std::to_wstring(ow) + L"/48)]: " +
 										std::to_wstring(retention) + L" at w=" + std::to_wstring(w)).c_str());
 							}
 				}
 			}
-			}   // ratio
+			}   // ratio x mode set
 			Assert::AreEqual(0.0f, wMin, L"the grid reaches w = 0 (the alias-safe branch alone)");
 			Assert::AreEqual(1.0f, wMax, L"the grid reaches w = 1 (the sharp branch alone)");
 		}
