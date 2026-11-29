@@ -574,6 +574,10 @@ namespace LedDrive
 		// The LED's share of full light, by flux (flux_table), not by level.
 		const double fraction = flux.Flux(level) / flux.Flux(ceiling);
 		// Would it reach the knee once compensated for the current LED level?
+		// The shader's knee width is knee_at(g) = min(knee, a (g - 1)) <= knee (OWNER 11-29 ~10:00, option 2), so
+		// its onset 1 - knee_at(g) is never below 1 - knee: this fixed threshold flags a highlight at or before the
+		// shader compresses it, for every gain (safe upper bound). Pinned by the "A4 knee onset" check in
+		// LedCompensationHookTests::LedCompensationUpSmooth41kSyntheticLattice.
 		const bool exceeds = highlightLinear / fraction > 1.0 - knee;
 		// Engage within ~100 ms of a sustained highlight, relax over
 		// highlight_release_ms: continuous, never a threshold to toggle.
