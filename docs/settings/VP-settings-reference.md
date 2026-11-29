@@ -274,6 +274,40 @@ then breathing reduction and texture restore. Grain is never removed or averaged
 |---|---|---|---|---|
 | `cut_soft_reset` | When the scene judge is very sure a frame is a near-cut that is not a confirmed cut (a high bar), detail pulse and texture restore shrink their history instead of carrying the old scene's detail. Below the bar nothing happens. A confirmed cut still starts over and a fade still shrinks the history either way. Off: "soft reset: off" on their status lines. | Owner 2026-11-15: partial reset only at high confidence; mid-scene firing would be worse than the vectors' own quick recovery. The bar is provisional until the D8 truth run. The scene detector itself stays automatic with no setting (owner 2026-11-15 12:20). | on | none |
 
+### 4.5 Temporal detail v2 (VP-V > Repair > Main > Temporal detail; tuning on Advanced)
+*Blends each starved in-between frame with its better-coded neighbours, inside the encoder's own error
+limit, so banding and keyframe pulsing calm down while the film's grain stays its own. Library ready:
+these keys are stored and checked today, but the live renderer does not run TD v2 yet. The Original
+pathway forces it off. Every tuning switch below is used only while `temporal_detail` is shadow or on.*
+
+| Key | What it does | Why it exists | Default | Cost |
+|---|---|---|---|---|
+| `temporal_detail` | Off, shadow (measure and report only) or on. | The master switch. | off | moderate when on |
+| `td_limit_kappa` | How far a pixel may move when the codec's transform is unknown, as a multiple of the measured coding error (1.0-3.0). | 1.0 never goes beyond what the encoder itself could have thrown away. | 1.0 | none |
+| `td_mode` | Cell or strict limit; used only on an identified 8x8 AVC/MPEG transform. | The exact limit where the codec is known. | cell | none |
+| `td_overlay` | A diagnostic picture of weights, maps, focus or motion. Reserved: it has no effect yet, and the status line says so. | For tuning, once TD is wired. | off | none |
+| `td_solver` | The exact constrained blend solver, or the old clip-and-rescale one (comparison only). | Proves the exact solver's gain. | active_set | none |
+| `td_quality_signal` | How a frame's own coding error is judged (motion-aligned sharpness, grid-free step, or the old 8-px cue). | Picks the better-coded neighbours. | aligned_a2e | low |
+| `td_stats_pooling` | How many neighbouring cells the statistics borrow from. | Steadier estimates on small cells. | band_shrink | low |
+| `td_blind_estimator` | The coding-error estimator: the current one, or the Fable band-energy forms (anti, full, min). The status line names the one in use. | An alternative estimator under measurement. | current | low |
+| `td_anchored_carry` | Carries detail from the last confirmed keyframe, checked cell by cell. | Longer memory on still pictures. | off | low |
+| `td_dpb_detail_bank` | Upgrades anchored carry into a keyframe detail bank over the whole shot (needs `td_anchored_carry`). | Even longer memory, not yet measured. | off | moderate |
+| `td_smooth_warp` | Smooth motion between cell centres when neighbours are moved into place. | No seams at cell edges. | on | low |
+| `td_hard_fb_gate` | Drops a neighbour where forward and backward motion disagree by more than 1 px. | Never blends a wrongly placed neighbour. | on | none |
+| `td_trajectory_dilation` | Widens the motion guard along the direction of movement instead of equally all round. | No halos beside moving objects. | on | none |
+| `td_chroma_weights` | Colour solves its own weights, or reuses the brightness weights (speed comparison). | A laptop budget option. | independent | saves time |
+| `td_smooth_grain_guard` | Smooths the grain guard across cell borders. | No 16-px steps in grain. | on | tiny |
+| `td_lm_only` | Repairs only the coarse and middle bands and leaves the finest band exactly as received. | The strictest grain-safe tier, not yet measured. | off | saves time |
+| `td_subpixel_debias` | Corrects the fine-band loss of sub-pixel moves in the statistics. | A measurement refinement. | off | tiny |
+| `td_edge_upsample` | Keeps blend weights from bleeding across strong edges. | Cleaner edges. | off | low |
+| `td_huber_renorm` | Re-balances the weight upsample over the corners that survive. | Part of the 4K60 speed set, not yet measured alone. | off | none |
+| `td_neighborhood_clamp` | A soft 3x3 limit on what a neighbour may add. | A safety limit on fine bands. | off | low |
+| `td_region_tailoring` | Adjusts each band smoothly by region (focus, texture, edges, grain). | Region-aware repair. | off | low |
+| `td_bokeh_mode` | Defocused areas left untouched, or only their coarse band repaired. | The owner's bokeh study option. | untouched | none |
+| `td_skip_fine_band_in_bokeh` | No finest-band import on cells a focus input marks defocused. | Never sharpens bokeh beyond the master. | on | none |
+| `td_bokeh_match_delta` | How closely a neighbour's focus must match before it is used in defocused areas. | Rack-focus safety. | off | none |
+| `td_region_deband` | Coarse-band temporal debanding on flat areas, within the coding error. | Banding in skies and walls. | off | low |
+
 ---
 
 ## 5. Scaling
