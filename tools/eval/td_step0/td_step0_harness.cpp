@@ -1409,7 +1409,20 @@ int main(int argc, char** argv)
 		forensicCfg.enableForensicGopPeakV2 = true;
 		forensicCfg.enableCadenceLock = (roleSource == "forensic_v2");
 	}
-	else if (roleSource != "aligned") { LOG("unknown role_source '%s' (aligned | forensic_v2 | forensic_v2_nolock)", roleSource.c_str()); return 2; }
+#ifdef TD_HAS_ROLES
+	// coder F's repair (r2/td-roles c030687c6) at its recommended point: harmonic period resolution, 128-sample lock
+	// history, cadence peak arbitration, phase-correct temporal cues (late-Peak relocation); IDR seed and hysteresis off
+	else if (roleSource == "forensic_v2_rep")
+	{
+		forensicCfg.enableForensicGopPeakV2 = true;
+		forensicCfg.enableCadenceLock = true;
+		forensicCfg.enableHarmonicPeriodResolution = true;
+		forensicCfg.cadenceHistorySamples = 128;
+		forensicCfg.enableCadencePeakArbitration = true;
+		forensicCfg.enablePhaseCorrectTemporalCues = true;
+	}
+#endif
+	else if (roleSource != "aligned") { LOG("unknown role_source '%s' (aligned | forensic_v2 | forensic_v2_nolock | forensic_v2_rep with TD_HAS_ROLES)", roleSource.c_str()); return 2; }
 	const bool forensic = forensicCfg.enableForensicGopPeakV2;
 	const std::string roleSrcPath = outDir + "\\blind_roles.src";
 	{
