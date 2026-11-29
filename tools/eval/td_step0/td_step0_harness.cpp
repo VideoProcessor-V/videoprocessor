@@ -242,6 +242,9 @@ namespace
 		// the strict target = the RECEIVED fine band of each 16-px cell (the engine's !splitActive form) and a hard per-cell
 		// add-back of frac x (H_in - H_out) on the U2 H band. Lead 3, 11-29: the faithful ceiling under the engine's own guard.
 		bool l4 = false;
+		// +eqSplit (TD lead 4, 11-29, design item 3): the per-cell, per-band weights are constrained EQUAL across the active references
+		// (w = sum(c) / sum(C), clipped to [0, 1 / K]): the share of the ceiling that needs only the import AMOUNT, not which reference.
+		bool eqSplit = false;
 		bool CustomSplit() const { return sigmaFine > 0.0 || sigmaBase > 0.0; }
 	};
 
@@ -514,6 +517,15 @@ namespace
 						{
 							cm[i] = cv[fold][sub[i]] / n[fold];
 							for (int j = 0; j < subK; ++j) Cm[i][j] = C[fold][sub[i]][sub[j]] / n[fold];
+						}
+						if (o.eqSplit)
+						{
+							double sc = 0.0, sC = 0.0;
+							for (int i = 0; i < subK; ++i) { sc += cm[i]; for (int j = 0; j < subK; ++j) sC += Cm[i][j]; }
+							if (!(sC > 0.0) || !std::isfinite(sc)) continue;
+							const double wq = (std::min)(1.0 / subK, (std::max)(0.0, sc / sC));
+							for (int i = 0; i < subK; ++i) wFold[b][fold][sub[i]][ci] = wq * gk[sub[i]];
+							continue;
 						}
 						const BlendSolveResult s = SolveConvexWeights(Cm, cm, subK, kDefaultTraceRegScale, nullptr, SolverMode::ActiveSetExact);
 						if (s.nonFiniteClosed || s.singular) continue;
@@ -1189,6 +1201,7 @@ namespace
 		else if (m == "bLM") a.oo.bandMask = 3;
 		else if (m == "bLMH") a.oo.bandMask = 7;
 		else if (m.size() > 2 && m.rfind("hg", 0) == 0) a.oo.hGrainK = std::atof(m.c_str() + 2);
+		else if (m == "eqSplit") a.oo.eqSplit = true; // oracle arms: equal weights across the active references (import amount only)
 		else if (m == "l4") a.oo.l4 = true; // oracle arms: the engine's Layer-4 grain rule on the oracle output (checked in MakeArm)
 		else if (m == "gt") a.gt = true; // dump the output luma of the grain tiles (<out>\grain_regions.txt) per window frame
 #ifdef TD_HAS_FABLE
@@ -1311,7 +1324,7 @@ namespace
 			if (!ApplyConfigModifier(m, a)) return false;
 			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
 		}
-		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4;
+		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit;
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
 		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
 		if (a.oo.CustomSplit())
