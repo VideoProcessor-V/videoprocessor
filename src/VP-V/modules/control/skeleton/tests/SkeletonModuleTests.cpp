@@ -3246,7 +3246,7 @@ namespace SkeletonModuleTestsNs
 
 		// GF-P2b E2 (test first): on a fresh renderer the order GpuCreated (the device attaches) -> SettingsApplied (the store registers, the
 		// tap generation moves) -> Begin must leave the memo its device. The dead-renderer branch of Reconcile used to detach it.
-		TEST_METHOD(AStoreRegisteringAfterGpuCreatedDoesNotDetachTheNewRenderersDevice)
+		TEST_METHOD(AStoreRegisteringAfterDeviceCreatedDoesNotDetachTheNewRenderersDevice)
 		{
 			Rig rig(Lane("on"));
 			pl_gpu_t fakeGpu{};
@@ -3276,7 +3276,7 @@ namespace SkeletonModuleTestsNs
 		// CURRENT pl_gpu. A device not on it cannot be set up without a seam (every GpuCreated attaches its own pl_gpu as the current one), so
 		// the reachable counterpart is pinned: after GpuReleased the renderer has no device and no current pl_gpu, a store registering and a
 		// Begin make a new memo WITHOUT a device (nothing is resurrected), and a later GpuCreated attaches one.
-		TEST_METHOD(AStoreRegisteringAfterGpuReleasedDoesNotResurrectADevice)
+		TEST_METHOD(AStoreRegisteringAfterDeviceReleasedDoesNotResurrectADevice)
 		{
 			Rig rig(Lane("on"));
 			pl_gpu_t fakeGpu{};
@@ -3301,7 +3301,7 @@ namespace SkeletonModuleTestsNs
 		// GF-P2b E2 design behaviour (99ade1854): a renderer that died WITHOUT GpuReleased leaves its device on the host's current pl_gpu; the
 		// dead-renderer Reconcile cannot tell it from a new renderer's, so it is kept until the next GpuCreated, which abandons it and
 		// attaches the new renderer's own device.
-		TEST_METHOD(ADeadRenderersStaleDeviceIsKeptUntilTheNextGpuCreated)
+		TEST_METHOD(ADeadRenderersStaleDeviceIsKeptUntilTheNextDeviceCreated)
 		{
 			Rig rig(Lane("on"));
 			pl_gpu_t staleGpu{}, newGpu{};

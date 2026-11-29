@@ -1417,7 +1417,7 @@ namespace VideoProcessorTest
 				L"With a deeper queue (Stage 5) the same cut is seen 8 frames ahead");
 		}
 
-		TEST_METHOD(RawFramesAreMeasuredThroughTheTransferLikeTheGpuPass)
+		TEST_METHOD(RawFramesAreMeasuredThroughTheTransferLikeTheShaderPass)
 		{
 			// A UYVY frame at luma code 126 (10-bit 504), with a bright square.
 			const int width = 96, height = 54;

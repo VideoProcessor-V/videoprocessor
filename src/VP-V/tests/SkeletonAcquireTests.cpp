@@ -368,7 +368,7 @@ namespace SkeletonAcquireTestsNs
 		}
 
 		// 3b. GPU budget (reserved before the fill), ledger grant, and the fence-aware retire of a GPU spot under a read.
-		TEST_METHOD(GpuBudgetGrantAndFenceRetire)
+		TEST_METHOD(DeviceBudgetGrantAndFenceRetire)
 		{
 			SkeletonMemo m;
 			m.SetNames(nullptr);

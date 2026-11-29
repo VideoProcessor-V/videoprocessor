@@ -724,7 +724,7 @@ namespace PipelineSkeletonTestsNs
 				Assert::IsTrue(keys.count(key) == 1, W(std::string(key) + " is not in the Original pathway").c_str());
 		}
 
-		TEST_METHOD(EntranceGpuDrainOnceAfterTheLastEntranceRun)
+		TEST_METHOD(EntranceDeviceDrainOnceAfterTheLastEntranceRun)
 		{
 			// entrance_gpu_drain (scaling.rebase): one drain before a render, after the last entrance
 			// run; nothing without an entrance run, when off, or with the slot not running; finish and

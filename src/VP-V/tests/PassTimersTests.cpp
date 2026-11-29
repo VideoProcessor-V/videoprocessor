@@ -27,7 +27,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(s.Take(7) && s.EveryN() == 1);
 		}
 
-		TEST_METHOD(UnreadGpuTimersAreNotSamples)
+		TEST_METHOD(UnreadDeviceTimersAreNotSamples)
 		{
 			PassTimers::Accumulator a;
 			a.AddGpuPassNs("VP extended range: clipped picture + remainder", 0);   // not read back yet

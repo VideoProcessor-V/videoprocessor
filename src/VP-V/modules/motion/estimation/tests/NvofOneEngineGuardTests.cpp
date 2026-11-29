@@ -28,7 +28,7 @@ namespace VideoProcessorTest
 	TEST_CLASS(NvofOneEngineGuardTests)
 	{
 	public:
-		TEST_METHOD(SessionTableCountsPerGpuAndFlagsASecondEngine)
+		TEST_METHOD(SessionTableCountsPerAdapterAndFlagsASecondEngine)
 		{
 			using NvOpticalFlow::Sessions;
 			using NvOpticalFlow::SessionKind;

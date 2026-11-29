@@ -713,7 +713,7 @@ namespace NetRunnerTestsNs
 		}
 
 		// ------------------------------------------------------------ RGB
-		TEST_METHOD(RgbLumaDeltaKeepsChromaAndMatchesTheGpuPass)
+		TEST_METHOD(RgbLumaDeltaKeepsChromaAndMatchesTheShaderPass)
 		{
 			const int w = 5, h = 3;
 			std::vector<float> rgba(static_cast<size_t>(w) * h * 4), before(static_cast<size_t>(w) * h), after(before.size());

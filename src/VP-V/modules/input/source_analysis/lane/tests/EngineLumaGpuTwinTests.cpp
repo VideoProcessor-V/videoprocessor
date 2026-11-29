@@ -345,7 +345,7 @@ namespace VideoProcessorTest
 	TEST_CLASS(EngineLumaTwinRuleTests)
 	{
 	public:
-		TEST_METHOD(GpuTwinFormatRuleAndFallbackCounters)
+		TEST_METHOD(TwinFormatRuleAndFallbackCounters)
 		{
 			// O2 / C9, the rule in the unit: only limited-range P010 / P210 / v210 / UYVY / HDYC; RGB, DV, the SDR
 			// tunnel and full range are refused with their cause.

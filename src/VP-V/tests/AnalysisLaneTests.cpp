@@ -1036,7 +1036,7 @@ namespace AnalysisLaneTestsNs
 
 		// 18. M3: a GPU-compute job's chunk is predicted by its device cost: a 3 ms job at a 1 ms cap is
 		// split, each chunk predicted <= the cap, and a 0.5 ms gap runs none of it.
-		TEST_METHOD(GpuChunkPredictionKeepsSmallGapsEmpty)
+		TEST_METHOD(DeviceChunkPredictionKeepsSmallGapsEmpty)
 		{
 			Rig r;
 			r.consumers.clear();

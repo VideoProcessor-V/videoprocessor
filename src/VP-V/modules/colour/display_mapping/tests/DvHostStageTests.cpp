@@ -830,7 +830,7 @@ namespace Tests
 			Logger::WriteMessage((std::string(line) + "\n").c_str());
 		}
 
-		TEST_METHOD(GpuUnpackSessionLogsOnceAndSwitchesTheSessionToTheCpuOnce)
+		TEST_METHOD(ShaderUnpackSessionLogsOnceAndSwitchesTheSessionToTheCpuOnce)
 		{
 			DvGpuUnpackSession session;
 			std::atomic<bool> failed{ false };

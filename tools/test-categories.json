@@ -362,87 +362,10 @@
   },
   {
    "kind": "method",
-   "value": "SkeletonAcquireTests::GpuBudgetGrantAndFenceRetire",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/SkeletonAcquireTests.cpp",
-   "note": "Name mentions the GPU; the body is hardware-free (a fake dispatcher, a fake ledger grant and a fake fence; no device). Reviewed 2026-11-14 (G0 audit S7)."
-  },
-  {
-   "kind": "method",
-   "value": "SkeletonModuleTests::AStoreRegisteringAfterGpuCreatedDoesNotDetachTheNewRenderersDevice",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/control/skeleton/tests/SkeletonModuleTests.cpp",
-   "note": "GpuCreated carries a fake, zero-filled pl_gpu_t (never used for a texture or a pass); with analysis_lane=on a SkeletonGpuDispatcher is constructed (pl_dispatch_create stores the pointers, no GPU work runs); no device needed, identical on every lane. CPU (reviewed, GF-P2b E2)."
-  },
-  {
-   "kind": "method",
-   "value": "SkeletonModuleTests::AStoreRegisteringAfterGpuReleasedDoesNotResurrectADevice",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/control/skeleton/tests/SkeletonModuleTests.cpp",
-   "note": "GpuCreated carries a fake, zero-filled pl_gpu_t (never used for a texture or a pass); with analysis_lane=on a SkeletonGpuDispatcher is constructed (pl_dispatch_create stores the pointers, no GPU work runs); no device needed, identical on every lane. CPU (reviewed, GF-P2b E2)."
-  },
-  {
-   "kind": "method",
-   "value": "SkeletonModuleTests::ADeadRenderersStaleDeviceIsKeptUntilTheNextGpuCreated",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/control/skeleton/tests/SkeletonModuleTests.cpp",
-   "note": "GpuCreated carries two distinct fake, zero-filled pl_gpu_t objects (never used for a texture or a pass); with analysis_lane=on a SkeletonGpuDispatcher is constructed (pl_dispatch_create stores the pointers, no GPU work runs); no device needed, identical on every lane. CPU (reviewed, GF-P2b E2)."
-  },
-  {
-   "kind": "method",
-   "value": "LedDriveDelta1Tests::RawFramesAreMeasuredThroughTheTransferLikeTheGpuPass",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/suite/LedDriveDelta1Tests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
-  },
-  {
-   "kind": "method",
-   "value": "DvHostStageTests::GpuUnpackSessionLogsOnceAndSwitchesTheSessionToTheCpuOnce",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/colour/display_mapping/tests/DvHostStageTests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
-  },
-  {
-   "kind": "method",
-   "value": "NetRunnerTests::RgbLumaDeltaKeepsChromaAndMatchesTheGpuPass",
-   "category": "Cpu",
-   "file": "src/VP-V/nets/tests/NetRunnerTests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
-  },
-  {
-   "kind": "method",
-   "value": "OutputGlueStagesTests::AdaptiveGpuFailureIsHeldThenReleased",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/OutputGlueStagesTests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
-  },
-  {
-   "kind": "method",
-   "value": "PassTimersTests::UnreadGpuTimersAreNotSamples",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/PassTimersTests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
-  },
-  {
-   "kind": "method",
-   "value": "PipelineSkeletonTests::EntranceGpuDrainOnceAfterTheLastEntranceRun",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/PipelineSkeletonTests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
-  },
-  {
-   "kind": "method",
    "value": "DiagnosticsAdapterTests::TestAdapterMatchSelectsAndLogs",
    "category": "Cpu",
    "file": "src/VP-V/modules/control/diagnostics/tests/DiagnosticsAdapterTests.cpp",
    "note": "Enumerates DXGI adapters only; renders nothing (reviewed)."
-  },
-  {
-   "kind": "method",
-   "value": "FallbackCatalogTests::MotionConsumerGpuFailuresAreVisibleWhileRecent",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/FallbackCatalogTests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (MotionConsumerFailures catalog logic, reviewed)."
   },
   {
    "kind": "methodPrefix",
@@ -607,34 +530,6 @@
   },
   {
    "kind": "method",
-   "value": "AnalysisLaneTests::GpuChunkPredictionKeepsSmallGapsEmpty",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/AnalysisLaneTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: runs against FakeDispatcher, no device is created."
-  },
-  {
-   "kind": "method",
-   "value": "LaneProductsTests::ChunkPlanAndGpuComputeJob",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/LaneProductsTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: runs against FakeDispatcher, no device is created."
-  },
-  {
-   "kind": "method",
-   "value": "LaneProductsTests::GpuJobPredictsChunkCost",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/LaneProductsTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: runs against FakeDispatcher, no device is created."
-  },
-  {
-   "kind": "method",
-   "value": "LaneProductsTests::GpuJobCancelEndsTheJob",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/LaneProductsTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: runs against FakeDispatcher, no device is created."
-  },
-  {
-   "kind": "method",
    "value": "DisplayRasterInfoTests::GpuScalingAndDrawingTagsRepresentDistinctStages",
    "category": "Cpu",
    "file": "src/VideoProcessor-Test/DisplayRasterInfoTests.cpp",
@@ -684,24 +579,10 @@
   },
   {
    "kind": "method",
-   "value": "NvofOneEngineGuardTests::SessionTableCountsPerGpuAndFlagsASecondEngine",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/motion/estimation/tests/NvofOneEngineGuardTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (session table with synthetic ids)."
-  },
-  {
-   "kind": "method",
    "value": "DitherNeedTests::StateTrackerDecidesResetOffAndMissingWithoutPlanes",
    "category": "Cpu",
    "file": "src/VP-V/modules/output/dither/tests/SigmaDeltaHookTests.cpp",
    "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (pure state tracker)."
-  },
-  {
-   "kind": "method",
-   "value": "EngineLumaTwinRuleTests::GpuTwinFormatRuleAndFallbackCounters",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/EngineLumaGpuTwinTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (format rule and counters only)."
   },
   {
    "kind": "method",

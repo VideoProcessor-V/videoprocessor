@@ -268,7 +268,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(dNoGrain.reason.find("no grain level") != std::string::npos);
 		}
 
-		TEST_METHOD(AdaptiveGpuFailureIsHeldThenReleased)
+		TEST_METHOD(AdaptiveDeviceFailureIsHeldThenReleased)
 		{
 			// Audit M-2: a one-off GPU failure stays listed for kFailureHoldMs, then is released.
 			AdaptiveFixture x;
