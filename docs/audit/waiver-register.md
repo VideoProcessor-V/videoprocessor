@@ -5,7 +5,7 @@ Copyright(C) 2026 VP-V contributors. SPDX-License-Identifier: GPL-3.0-only.
 **The rule (TEAM-RULES "Waivers", owner 11-29).** A WAIVER trailer alone waives NOTHING. Every new waiver needs two things:
 
 1. An entry in `docs/audit/waiver-register.json`: grantor coordinator or owner, date, reason, finding, status "granted".
-2. A grant file `<gate root>/waiver-grants/<ID>.md` (the coordinator's handover folder; VP_GATE_ROOT, or the checker's DEFAULT_GATE_ROOT) containing "GRANT <ID>". Only the coordinator or the owner writes it.
+2. A grant file `<gate root>/waiver-grants/<ID>.md` containing "GRANT <ID>" and a `Commits:` line that lists every commit it covers. The gate root is the coordinator's handover folder (VP_GATE_ROOT, or the checker's DEFAULT_GATE_ROOT); it must lie outside the repository. Only the coordinator or the owner writes the grant file.
 
 Coders request a waiver; they never grant one.
 
@@ -20,12 +20,23 @@ Coders request a waiver; they never grant one.
    - for a test change, the DERIVED bar: where the threshold or expected value comes from (a decision, a measurement or a derivation, never "it passes now");
    - the MUTATION proof: a deliberate break of the code under test turns the test red, with the TRX or output path.
 2. **The lead asks the coordinator,** with the same facts.
-3. **The coordinator (or the owner) reviews the commit and writes the grant file** `waiver-grants/<ID>.md`. Its first lines are:
+3. **The coordinator (or the owner) reviews the commit and writes the grant file** `waiver-grants/<ID>.md`:
    ```
-   GRANT <ID>                 (or GRANT-WITH-CONDITIONS <ID>)
-   Grantor: coordinator (...), YYYY-MM-DD     (or: Grantor: owner ...)
+   GRANT <ID>                 (or GRANT-WITH-CONDITIONS <ID>; the whole line, nothing else on it)
+   Grantor: coordinator (...), YYYY-MM-DD     (or: Grantor: owner ...; the FIRST Grantor: line counts)
+   Commits: <sha>[, <sha>...]
    Basis: <what was reviewed and why it is granted>
    ```
+   - **Commits line format:** `Commits: <sha>[, <sha>...]`. Each sha is a full sha, or a prefix of at least 9 hex characters that names exactly one commit in the repository. Separate shas with commas or spaces. Use more than one `Commits:` line if you like; they add up.
+   - The grant waives **only** the commits it lists. Copying the trailer onto another commit waives nothing.
+   - A `Waives: <sha>` follow-up counts only when the waived sha is also listed.
+   - After a rebase or cherry-pick, add the new shas to the Commits line.
+   - A grant with no Commits line waives nothing.
+   - To revoke, add a line such as `REVOKED <ID> <date> <why>`, or rename the file to `<ID>.REVOKED.md`.
+     - Any case counts.
+     - It may follow `-`, `*`, `#`, `>`, `**` or a `Status:` label.
+     - Refusal lines (`REJECTED`, `NOT GRANTED`, `DENIED`, `REFUSED`, `DECLINED`, `WITHDRAWN`) count the same way.
+     - A mention mid-sentence does not count.
 4. **Only then does the register entry go in.** The entry is added in the package (or at merge, by the lead):
    ```json
    {"id": "WAIVER-<ID>", "grantor": "coordinator", "date": "YYYY-MM-DD", "reason": "...", "finding": "...",
@@ -35,21 +46,25 @@ Coders request a waiver; they never grant one.
 
 ## What the checker accepts
 
-The register is read **from the range tip commit**, never from the working tree. A malformed register is rc 2: a duplicate id, a missing field, an unknown grantor or status, or a moved legacy range.
+The register is read **from the range tip commit**, never from the working tree. These are rc 2:
+- a malformed register: a duplicate id or JSON key, a missing field, an unknown grantor or status, or a moved legacy range;
+- a legacy sha outside fc757b1bc..57f9a545a;
+- a gate root inside the repository.
 
 | Commit | Waived when |
 |---|---|
 | An ancestor of fc757b1bc (before W2) | Old rule: the trailer or the ledger. |
 | In fc757b1bc..57f9a545a (W2-W6) | Every trailer id is a legacy entry that lists this commit's sha. These entries are generated from git log, with the statuses from waiver-triage.md and the full waiver check. |
-| Any other commit, including lanes on other branches such as TD | Every trailer id is a "granted" entry, and its grant file meets all of these conditions: <ul><li>It is inside the gate root and non-empty.</li><li>It has a `GRANT <ID>` line with no negative word.</li><li>It has a `Grantor: <grantor>` line.</li><li>It has no REVOKED line, and it is not a `.REVOKED` file.</li></ul> |
+| Any other commit, including lanes on other branches such as TD | Every trailer id is a "granted" entry, and its grant file meets all of these conditions: <ul><li>It is in the gate root and non-empty.</li><li>It has a whole `GRANT <ID>` line.</li><li>Its first `Grantor:` line is the entry's grantor.</li><li>Its `Commits:` line lists this commit.</li><li>It has no revocation or refusal line, and it is not a `.REVOKED` file.</li></ul> |
 
 A trailer that fails these conditions leaves the commit flagged as **unregistered**:
 - a trailer without an entry;
 - an entry without its grant file;
 - a grant for another id;
+- a grant that does not list the commit;
 - a legacy id reused on a later commit.
 
-A `Waives: <sha>` follow-up counts only when the waiving commit's own trailers pass. The ledger (`docs/audit/waiver-ledger.json`, with sha-bound gate records) keeps working as before.
+A `Waives: <sha>` follow-up counts only when the waiving commit's own trailers pass, and the waived sha is on that grant's Commits line. The ledger (`docs/audit/waiver-ledger.json`, with sha-bound gate records) keeps working as before.
 
 Grant files are valid at once for every branch. A TD lane can get its grant files now and add the entries when it carries this register.
 

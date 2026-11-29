@@ -57,6 +57,11 @@ BOOTSTRAP = [
      "reason": "B1: register red/green tests; existing trailer-waives tests moved to the pre-register rule they still cover"},
     {"id": "WAIVER-B1-REVOKE-ANCHOR", "date": "2026-11-29", "finding": "fix lead 11-29: prose 'revoked' in a grant Basis revoked the grant",
      "reason": "B1: a revocation counts only as an anchored REVOKED verdict line (this id or no id), never prose; generator reads a Date: line"},
+    {"id": "WAIVER-B1-AUDIT1", "date": "2026-11-29", "finding": "B1 audit round 1: B-1, H-1, M-1, M-2, M-3, L-1, L-4",
+     "reason": "B1: grants bound to their Commits: line (incl. Waives:); revocation/refusal lines fail closed; whole GRANT line and first "
+               "Grantor line; gate root outside the repo; legacy shas inside W2-W6; duplicate JSON keys refused"},
+    {"id": "WAIVER-B1-AUDIT1-TESTS", "date": "2026-11-29", "finding": "B1 audit round 1: B-1, H-1, M-1, M-2, M-3, L-4",
+     "reason": "B1: audit round 1 red/green tests; test grant files carry Commits: lines"},
 ]
 PART_ROW_RX = re.compile(r"^\|\s*(\d+)\s*\|\s*([0-9a-f]{7,12})(?:\s*\(merge\))?\s*\|\s*([^|]+?)\s*\|")
 
