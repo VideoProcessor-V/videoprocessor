@@ -92,5 +92,5 @@ committed, never built inside a source tree you are working in, and never deploy
 **Bill build note.** The harness drives a renderer DLL through this build's plugin ABI, so only a build with the same
 `VP_LIBPLACEBO_PLUGIN_API_VERSION` can be compared (the test reads the DLL's `VideoProcessorLibplaceboGetApiVersion`
 first). Bill's `v1.4.02-beta` tip a591ad3b5 has API 34, equal to this build's, so the comparison runs (recipe and hashes:
-`D:\codex\baselines\bill-a591ad3b5\README.txt`). Bill's config schema has no `capture_path` or `$source_rate`, so both
+`bill-a591ad3b5\README.txt` in the local baselines folder). Bill's config schema has no `capture_path` or `$source_rate`, so both
 sides render with a plain configuration (no input-profile section, no `capture_path`).

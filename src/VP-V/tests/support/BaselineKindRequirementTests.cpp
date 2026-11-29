@@ -92,7 +92,10 @@ namespace Tests
 			Assert::IsFalse(HardwarePrerequisites::BaselineRendererProblem(kProbeEnv, 34, path, kind).empty());
 			Assert::IsTrue(kind == HP::Baseline, L"unset variable -> Kind::Baseline");
 			// A path that does not exist: Kind::Baseline.
-			probe.Set("D:\\no-such-folder-a1\\VideoProcessorVPRenderer.dll");
+			char temp[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, temp);
+			const std::string missing = std::string(temp) + "no-such-folder-a1\\VideoProcessorVPRenderer.dll";
+			probe.Set(missing.c_str());
 			kind = HP::Hardware;
 			Assert::IsFalse(HardwarePrerequisites::BaselineRendererProblem(kProbeEnv, 34, path, kind).empty());
 			Assert::IsTrue(kind == HP::Baseline, L"missing file -> Kind::Baseline");
