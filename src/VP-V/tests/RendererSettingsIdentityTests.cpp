@@ -178,6 +178,21 @@ namespace RendererSettingsIdentityTest
 	TEST_CLASS(RendererSettingsIdentityTests)
 	{
 	public:
+		// W6 fix A3 R1: the edge-blank terms moved from the host's viewport terms into the VP-V fingerprint seam
+		// (VpvRendererSettings::Fingerprint, includeLive). Derived bar: the host had them only under
+		// includeViewportSettings, so an edge-blank change must split the LIVE fingerprint and leave the RESTART one.
+		TEST_METHOD(EdgeBlankingIsALiveFingerprintTermOnly)
+		{
+			DumpRenderer renderer;
+			Assert::IsTrue(renderer.Ready(), L"the renderer DLL and its settings dump export");
+			const std::string plain = renderer.Evaluate("[vprenderer]\nblank_left: 0\n");
+			const std::string blanked = renderer.Evaluate("[vprenderer]\nblank_left: 48\n");
+			Assert::IsFalse(plain.empty() || blanked.empty(), L"both configurations load");
+			const Parsed a = Parse(plain), b = Parse(blanked);
+			Assert::IsTrue(a.live != b.live, L"blank_left changes the live fingerprint");
+			Assert::IsTrue(a.restart == b.restart, L"blank_left does not change the restart fingerprint");
+		}
+
 		TEST_METHOD(SettingsDumpAndFingerprintPartitionMatchTheGolden)
 		{
 			DumpRenderer renderer;
