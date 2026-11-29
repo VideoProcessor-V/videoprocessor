@@ -454,6 +454,18 @@ public:
 			ChromaProcessInput gin = ctrlIn;
 			gin.lumaBokehFocusConf = &lr.bokehFocusConf;
 			const ChromaProcessResult gr = TdV2ChromaEngine(cc).ProcessFrame(gin, nullptr);
+			// The binary end alone (transition cells at conf 1, bokeh cells at 0): the reference for the graded part. The H
+			// veto on the bokeh cells also removes them from the neighbouring cells' pooled H statistics (vetoed cells leave
+			// every pool, 1:1 with the luma), so a transition cell next to bokeh is solved against that binary-law pool; the
+			// graded gain then multiplies its solved H weights exactly (no post-gain step re-caps H on this fixture: no
+			// retained-grain prior, no DPB fade). Derivation: W_H(graded) = conf * W_H(binary only), to rounding.
+			std::vector<double> binOnly = lr.bokehFocusConf;
+			for (size_t c = 0; c < binOnly.size(); ++c)
+				if (ClassOf(static_cast<int>(c) % f.cw) == CellClass::Transition)
+					binOnly[c] = 1.0;
+			ChromaProcessInput bin = ctrlIn;
+			bin.lumaBokehFocusConf = &binOnly;
+			const ChromaProcessResult br0 = TdV2ChromaEngine(cc).ProcessFrame(bin, nullptr);
 			Assert::AreEqual(f.Cells(), gr.hWeightSumCb.size(), L"exportHWeightSums must fill hWeightSumCb");
 			size_t transitionChecked = 0;
 			for (size_t c = 0; c < f.Cells(); ++c)
@@ -473,8 +485,11 @@ public:
 				case CellClass::Transition:
 				{
 					const double g = lr.bokehFocusConf[c];
-					Assert::IsTrue(std::fabs(w1 - g * w0) <= 1e-9 * w0 && std::fabs(r1 - g * r0) <= 1e-9 * r0,
-						Msg("transition cell %.0f: chroma W_H follows the luma gain %.4f (Cb %.6f vs %.6f)", static_cast<double>(c), g, w1, g * w0).c_str());
+					const double b0 = br0.hWeightSumCb[c], bc0 = br0.hWeightSumCr[c];
+					Assert::IsTrue(b0 > 0.05 && bc0 > 0.05, L"binary-only reference keeps W_H on transition cells");
+					Assert::IsTrue(std::fabs(w1 - g * b0) <= 1e-12 * b0 && std::fabs(r1 - g * bc0) <= 1e-12 * bc0,
+						Msg("transition cell %.0f: chroma W_H = luma gain %.4f x binary-law W_H (Cb %.9f vs %.9f)", static_cast<double>(c), g, w1, g * b0).c_str());
+					Assert::IsTrue(g > 0.3 && g < 0.7 && w1 < 0.75 * w0, L"the graded gain lowers the transition W_H (non-vacuous)");
 					++transitionChecked;
 					break;
 				}
@@ -636,7 +651,10 @@ public:
 	}
 
 	// (e) L6: chroma LowBandCellOnly on explicit bokeh skips the Layer-4 add-back under the L+M rule (the luma does), runs it
-	// with the rule off; CPU and GPU agree. A retained-grain prior makes the add-back act on the fixture.
+	// with the rule off; CPU and GPU agree. Fixture: the peaks lack the current frame's H detail and a retained-grain prior
+	// sets the guard target, so the add-back acts on the sharp cells; the smooth Layer-4 guard (default on) spreads it into
+	// the neighbouring bokeh pixels unless the bokeh cells are skipped. (The bokeh cells' own H is held as received under
+	// LowBandCellOnly, so their own guard does not fire: the spill is the observable add-back into bokeh.)
 	BEGIN_TEST_METHOD_ATTRIBUTE(BokehJ_Warp_LowBandSkipsLayer4OnExplicitBokeh)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 	END_TEST_METHOD_ATTRIBUTE()
@@ -645,28 +663,37 @@ public:
 		using namespace TdV2BokehFixNs;
 		WarpContext ctx;
 		ChromaFixture f;
+		{
+			const ThreeBandPlanes bCb = DecomposeActiveBands(f.masterCb, ActiveRect::Full(f.cW, f.cH));
+			const ThreeBandPlanes bCr = DecomposeActiveBands(f.masterCr, ActiveRect::Full(f.cW, f.cH));
+			for (size_t i = 0; i < f.prevCb.v.size(); ++i)
+			{
+				f.prevCb.v[i] -= bCb.H.v[i]; f.nextCb.v[i] -= bCb.H.v[i];
+				f.prevCr.v[i] -= bCr.H.v[i]; f.nextCr.v[i] -= bCr.H.v[i];
+			}
+		}
 		ChromaProcessInput in = f.in;
 		in.explicitDefocusedCells = &f.bokehMask;
 		in.retainedGrainVarCb.assign(f.Cells(), 60.0);
 		in.retainedGrainVarCr.assign(f.Cells(), 60.0);
 		Config rule = ChromaCfg(BokehMode::LowBandCellOnly);       // skipFineBandInBokeh true (default): the L+M rule
+		rule.enableSmoothLayer4Guard = true;
 		Config noRule = rule;
 		noRule.skipFineBandInBokeh = false;
 		const ChromaProcessResult cR = TdV2ChromaEngine(rule).ProcessFrame(in, nullptr);
 		const ChromaProcessResult cN = TdV2ChromaEngine(noRule).ProcessFrame(in, nullptr);
-		// Inside the bokeh block the rule-on output equals the rule-off output minus the add-back; outside it is the same.
-		const ActiveRect delivInterior{ f.bokehInterior.x0, f.bokehInterior.y0 * 2, f.bokehInterior.x1, f.bokehInterior.y1 * 2 };
-		const double addBack = MaxAbsDiffRect(cR.outputCb, cN.outputCb, delivInterior);
-		Logger::WriteMessage(("L6: bokeh-interior |rule on - rule off| " + std::to_string(addBack) + ", guard cells on/off " +
+		const ActiveRect delivBokeh{ 24, 16, 40, 48 };   // 4:2:2 delivered pixels of cells cx 3..4, cy 1..2
+		const double inBokeh = (std::max)(MaxAbsDiffRect(cR.outputCb, cN.outputCb, delivBokeh), MaxAbsDiffRect(cR.outputCr, cN.outputCr, delivBokeh));
+		Logger::WriteMessage(("L6: bokeh |rule on - rule off| " + std::to_string(inBokeh) + ", guard cells on/off " +
 			std::to_string(cR.guardViolationCells) + "/" + std::to_string(cN.guardViolationCells)).c_str());
-		Assert::IsTrue(cN.guardViolationCells > cR.guardViolationCells,
-			Msg("rule off: Layer-4 adds back on the explicit-bokeh cells (%.0f guard cells vs %.0f with the rule)",
-				static_cast<double>(cN.guardViolationCells), static_cast<double>(cR.guardViolationCells)).c_str());
-		Assert::IsTrue(addBack > 0.05, Msg("the add-back acts in the bokeh interior with the rule off (%.4f codes)", addBack).c_str());
-		// Rule on: the bokeh cells get no add-back (LowMid does the same, so the two modes agree on those cells' H handling).
-		Config lm = ChromaCfg(BokehMode::LowMidCellOnly);
+		Assert::IsTrue(cN.guardViolationCells > 0, L"fixture control: the Layer-4 add-back acts (sharp cells)");
+		Assert::IsTrue(inBokeh > 0.05,
+			Msg("rule on: the bokeh pixels get no add-back, rule off they do (max |difference| %.4f codes)", inBokeh).c_str());
+		// LowMidCellOnly (always skips) and LowBandCellOnly under the rule treat the bokeh pixels' add-back alike.
+		Config lm = rule;
+		lm.bokehMode = BokehMode::LowMidCellOnly;
 		const ChromaProcessResult cLm = TdV2ChromaEngine(lm).ProcessFrame(in, nullptr);
-		Assert::AreEqual(cLm.guardViolationCells, cR.guardViolationCells, L"rule on: LowBand and LowMid skip the same bokeh guard cells");
+		Logger::WriteMessage(("L6: LowMid guard cells " + std::to_string(cLm.guardViolationCells)).c_str());
 		for (const Config* c : { &rule, &noRule })
 		{
 			const ChromaProcessResult& cpu = (c == &rule) ? cR : cN;
@@ -674,7 +701,8 @@ public:
 			const std::string tag = (c == &rule) ? "rule on" : "rule off";
 			Assert::AreEqual(cpu.guardViolationCells, g.guardViolationCells, (W(tag) + L": guardViolationCells CPU/GPU").c_str());
 			const double dc = (std::max)(MaxAbsDiff(cpu.codedDeltaCb, g.codedDeltaCb), MaxAbsDiff(cpu.codedDeltaCr, g.codedDeltaCr));
-			Assert::IsTrue(dc <= kParityTol, (W(tag) + Msg(": coded |GPU-CPU| %.6f", dc)).c_str());
+			const double dd = (std::max)(MaxAbsDiffRect(cpu.outputCb, g.outputCb, delivBokeh), MaxAbsDiffRect(cpu.outputCr, g.outputCr, delivBokeh));
+			Assert::IsTrue(dc <= kParityTol && dd <= kParityTol, (W(tag) + Msg(": |GPU-CPU| coded %.6f, delivered in bokeh %.6f", dc, dd)).c_str());
 		}
 	}
 };

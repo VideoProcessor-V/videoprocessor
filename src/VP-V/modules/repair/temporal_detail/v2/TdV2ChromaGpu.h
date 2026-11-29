@@ -2508,6 +2508,9 @@ if (tid == 0)
 		// PROD-GPU-PERF-16: Parallelize chIdx across gl_GlobalInvocationID.y (2*TD_CH rows) so FXC cs_5_0
 		// compiles 1 channel loop (3 bands) instead of 2x3 = 6 unrolled Cholesky solvers (~15x faster FXC compile!).
 		constexpr const char* kPassChromaMergeSolvePart1 = R"GLSL(
+#ifndef TD_CH_BOKEH_GAIN
+#define TD_CH_BOKEH_GAIN 0
+#endif
 int chIdx = int(gl_GlobalInvocationID.y) / TD_CH;
 ivec2 cell = ivec2(int(gl_GlobalInvocationID.x), int(gl_GlobalInvocationID.y) % TD_CH);
 if (chIdx >= 2 || cell.x >= TD_CW || cell.y >= TD_CH)
@@ -2946,6 +2949,15 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     bool bandVeto = focusChange || (isDefocused && (b >= bokehMinVetoB || !bokehAllowL)) ||
                                     (coarseOnly && b >= 1) || (cellSkipH && b == 2);
                     float focusGate = bandVeto ? 0.0 : 1.0;
+#if TD_CH_BOKEH_GAIN
+                    // TD pkg J (M2): the luma's graded bokeh H gain (ChromaBokehHGain; luma cell_ref_energy .w at (cw + cx)).
+                    if (b == 2)
+                    {
+                        float lbConf = texelFetch(luma_bokeh_conf, ivec2(TD_CW + cell.x, cell.y), 0).w;
+                        if (lbConf > TD_NUM_FLOOR)
+                            focusGate *= min(1.0, lbConf);
+                    }
+#endif
                     float wFinal[3];
                     wFinal[0] = 0.0; wFinal[1] = 0.0; wFinal[2] = 0.0;
                     for (int k = 0; k < K; ++k)
@@ -3453,7 +3465,7 @@ bool leanLumaReuse = (u_lean_luma_reuse > 0.5);
 bool allBandVeto = ((expFocusBits & 1) != 0) || (!leanLumaReuse && (texelFetch(cell_own_grain, cell, 0).w > 0.5)) || (((expFocusBits & 2) != 0) && !bokehAllowL);
 bool cellIsFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 bool cellVetoed = cellIsFace || allBandVeto;
-bool cellGuardSkip = (((expFocusBits & 2) != 0) && (u_bokeh_mode > 1.5)) || ((expFocusBits & 4) != 0); // TD pkg B
+bool cellGuardSkip = (((expFocusBits & 2) != 0) && (u_bokeh_mode > 1.5 || TD_CH_GUARD_SKIP_DEFOC_LB != 0)) || ((expFocusBits & 4) != 0); // TD pkg B + J (L6)
 
 // Exact siting cell bounding box (8x8 on 4:2:0 -> subX=1, subY=1; 8x16 on 4:2:2; 16x16 on 4:4:4).
 int cellStartX = (cell.x == 0) ? 0 : max(0, int(floor(td_luma_to_coded_x(float(cell.x * TD_CELL_PX)))));
@@ -3931,7 +3943,7 @@ if (cellVetoed)
     imageStore(out_coded_delta, p, vec4(0.0));
     return;
 }
-bool cellGuardSkip = (((expFocusBits & 2) != 0) && (u_bokeh_mode > 1.5)) || ((expFocusBits & 4) != 0); // TD pkg B
+bool cellGuardSkip = (((expFocusBits & 2) != 0) && (u_bokeh_mode > 1.5 || TD_CH_GUARD_SKIP_DEFOC_LB != 0)) || ((expFocusBits & 4) != 0); // TD pkg B + J (L6)
 
 float gx = (lx + 0.5) / float(TD_CELL_PX) - 0.5;
 float gy = (ly + 0.5) / float(TD_CELL_PX) - 0.5;
@@ -4056,6 +4068,21 @@ float lf = texelFetch(luma_focus, cell, 0).x;
 int bits = int(round(pr.y));
 if (lf > 0.5 && lf < 1.5)
     bits |= 1;
+imageStore(merged_prior, cell, vec4(pr.x, float(bits), pr.z, pr.w));
+)GLSL";
+
+		// ---- TD pkg J (M2): the binary end of the luma's bokeh H law (ChromaBokehSkipH): OR focus bit 2 (H vetoed, Layer-4
+		// skipped) into the cell prior where the luma's bokeh confidence (luma cell_ref_energy .w at (cw + cx)) is <= floor.
+		// Runs only under the L+M rule with a luma confidence; every chroma consumer of bit 2 then follows it. One cw x ch pass.
+		constexpr const char* kPassChromaBokehPriorMerge = R"GLSL(
+ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+if (cell.x >= TD_CW || cell.y >= TD_CH)
+    return;
+vec4 pr = texelFetch(cell_prior, cell, 0);
+float lbConf = texelFetch(luma_bokeh_conf, ivec2(TD_CW + cell.x, cell.y), 0).w;
+int bits = int(round(pr.y));
+if (!(lbConf > TD_NUM_FLOOR))
+    bits |= 4;
 imageStore(merged_prior, cell, vec4(pr.x, float(bits), pr.z, pr.w));
 )GLSL";
 
@@ -4281,7 +4308,11 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		const std::vector<uint8_t>* explicitFocusChangeCells = nullptr;
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr;
 		const std::vector<uint8_t>* bokehFineSkipCells = nullptr; // TD pkg B: luma L+M bokeh H-skip cells (cellPriorTex focusBits bit2)
-		// TD pkg J (M2): the luma's per-cell bokeh H confidence (texture 2*cw x ch RGBA32F .w at cw + cx, or vector). SCAFFOLD.
+		// TD pkg J (M2): the luma's per-cell bokeh H confidence. When valid it REPLACES bokehFineSkipCells (ChromaBokehSkipH /
+		// ChromaBokehHGain, the same law as TdV2ChromaEngine): GPU-resident lumaBokehFocusConfTex (GpuFrameOutput::
+		// lumaBokehFocusConfTex: 2*cw x ch RGBA32F, conf = .w at (cw + cx, cy)), else the CPU vector (cw * ch; FrameProcessResult /
+		// GpuProcessResult::bokehFocusConf), uploaded. A texture of the wrong size / a vector of the wrong size = visible
+		// (ChromaBokehConfInvalid) and the skip cells (if any) are used.
 		pl_tex lumaBokehFocusConfTex = nullptr;
 		const std::vector<double>* lumaBokehFocusConf = nullptr;
 		const std::vector<uint8_t>* faceMask = nullptr;
@@ -4650,7 +4681,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &ebPriorTex_, &ebPriorRawTex_,
 					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_, &chLowDeltaTex_, &chD3EnergyTex_,
-					&chFocusPriorTex_, &inLumaFocusTex_ })
+					&chFocusPriorTex_, &inLumaFocusTex_, &chBokehPriorTex_, &inLumaBokehConfTex_ })
 				{
 					if (*t != nullptr)
 						pl_tex_destroy(gpu, t);
@@ -4670,7 +4701,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 					&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &ebPriorTex_, &ebPriorRawTex_,
 					&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_, &chLowDeltaTex_, &chD3EnergyTex_,
-					&chFocusPriorTex_, &inLumaFocusTex_ })
+					&chFocusPriorTex_, &inLumaFocusTex_, &chBokehPriorTex_, &inLumaBokehConfTex_ })
 				{
 					*t = nullptr;
 				}
@@ -4686,7 +4717,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
 				outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, ebPriorTex_, ebPriorRawTex_,
 				chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_, chLowDeltaTex_, chD3EnergyTex_,
-				chFocusPriorTex_, inLumaFocusTex_ })
+				chFocusPriorTex_, inLumaFocusTex_, chBokehPriorTex_, inLumaBokehConfTex_ })
 			{
 				total += VpSkeleton::TexBytesOf(t);
 			}
@@ -4701,7 +4732,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			bool includeCpuStaging = false,
 			bool includeDiagnosticReadback = false,
 			ChromaGridStatus gridStatus = ChromaGridStatus::Identified,
-			bool includeFastObjectMask = false)
+			bool includeFastObjectMask = false,
+			bool includeLumaBokehConf = false)   // TD pkg J: a luma bokeh confidence is handed over (texture or vector)
 		{
 			if (lumaW <= 0 || lumaH <= 0)
 				return 0;
@@ -4749,6 +4781,10 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				total += cells * bRGBA32;                    // chFocusPriorTex_ (TD pkg G2 luma focus cells merged into the prior)
 			if (lumaFocusCells && includeCpuStaging)
 				total += cells * bRGBA32;                    // inLumaFocusTex_ (CPU-staged luma focus cells)
+			if (includeLumaBokehConf && BokehFineRuleActive(cfg))
+				total += cells * bRGBA32;                    // chBokehPriorTex_ (TD pkg J luma bokeh skip cells merged into the prior)
+			if (includeLumaBokehConf && BokehFineRuleActive(cfg) && includeCpuStaging)
+				total += 2u * cells * bRGBA32;               // inLumaBokehConfTex_ (CPU-staged luma bokeh confidence)
 			if (includeDiagnosticReadback)
 				total += cells * (bRG32 + 2u * bRGBA32);     // outWarpDiagTex_, outDiagFlagsTex_, outGuardCellTex_
 			if (includeCpuStaging)
@@ -6129,6 +6165,46 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					return failVisible("td_v2_c1_focus_prior_merge dispatch failed", StandInKind::GpuDispatchFailed);
 				cellPriorTex = chFocusPriorTex_; // priorComps / uPriorHas* stay those of the caller's prior (copied verbatim)
 			}
+			// TD pkg J (M2): the luma's bokeh H law, 1:1 TdV2ChromaEngine (ChromaBokehSkipH / ChromaBokehHGain). The luma
+			// confidence comes from the luma engine's cell_ref_energy texture (zero-copy) or, when it is null, the CPU vector
+			// (uploaded into the same layout). Its conf <= floor end ORs focus bit 2 into the prior (one pass); its graded part
+			// scales the C2B H weights (TD_CH_BOKEH_GAIN), except on the luma-weight reuse paths (the reused weights carry it).
+			const bool lumaBokehTexValid = in.lumaBokehFocusConfTex != nullptr && in.lumaBokehFocusConfTex->params.sampleable &&
+				in.lumaBokehFocusConfTex->params.w == 2 * cw && in.lumaBokehFocusConfTex->params.h == ch;
+			const bool lumaBokehVecValid = in.lumaBokehFocusConf != nullptr && in.lumaBokehFocusConf->size() == numCells;
+			if (standIns != nullptr && ((in.lumaBokehFocusConfTex != nullptr && !lumaBokehTexValid) ||
+			                            (in.lumaBokehFocusConfTex == nullptr && in.lumaBokehFocusConf != nullptr && !lumaBokehVecValid)))
+				standIns->Engage(StandInKind::ChromaBokehConfInvalid, "TdV2ChromaGpuEngine lumaBokehFocusConf(Tex) wrong size or not sampleable");
+			pl_tex lumaBokehConfTex = nullptr;
+			if (BokehFineRuleActive(cfg_) && (lumaBokehTexValid || (in.lumaBokehFocusConfTex == nullptr && lumaBokehVecValid)))
+			{
+				lumaBokehConfTex = in.lumaBokehFocusConfTex;
+				if (!lumaBokehTexValid)
+				{
+					if (!Detail::EnsureTex(gpu, inLumaBokehConfTex_, 2 * cw, ch, fmtRGBA32, true, false, true, false))
+						return failVisible("TdV2ChromaGpuEngine lumaBokehFocusConf staging alloc failed", StandInKind::GpuDispatchFailed);
+					std::vector<float> lbBuf(numCells * 2u * 4u, 0.0f);
+					for (int cy = 0; cy < ch; ++cy)
+						for (int cx = 0; cx < cw; ++cx)
+							lbBuf[(static_cast<size_t>(cy) * (2u * static_cast<size_t>(cw)) + static_cast<size_t>(cw + cx)) * 4u + 3u] =
+								static_cast<float>((*in.lumaBokehFocusConf)[static_cast<size_t>(cy) * cw + cx]);
+					if (!Detail::UploadFloats(gpu, inLumaBokehConfTex_, lbBuf.data()))
+						return failVisible("TdV2ChromaGpuEngine lumaBokehFocusConf upload failed", StandInKind::GpuDispatchFailed);
+					lumaBokehConfTex = inLumaBokehConfTex_;
+				}
+				if (!Detail::EnsureTex(gpu, chBokehPriorTex_, cw, ch, fmtRGBA32, true, true, false, false))
+					return failVisible("TdV2ChromaGpuEngine chBokehPriorTex alloc failed", StandInKind::GpuDispatchFailed);
+				pl_shader_desc dbm[3] = {
+					VpvGpu::Sampled("cell_prior", cellPriorTex),
+					VpvGpu::Sampled("luma_bokeh_conf", lumaBokehConfTex),
+					VpvGpu::Storage("merged_prior", chBokehPriorTex_)
+				};
+				if (!runPass("td_v2_c1_bokeh_prior_merge", chromaGeom, ChromaShaders::kPassChromaBokehPriorMerge, dbm, 3, nullptr, 0,
+				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
+					return failVisible("td_v2_c1_bokeh_prior_merge dispatch failed", StandInKind::GpuDispatchFailed);
+				cellPriorTex = chBokehPriorTex_; // priorComps / uPriorHas* stay those of the caller's prior (copied verbatim)
+			}
+			const bool chBokehGainGpu = (lumaBokehConfTex != nullptr) && !cfg_.enableRegionTailoring && !reuseLumaWeightsGpu;
 			// CHR-MEDIUM-3 (CPU EvaluateFocusGuardStandIn definition): the chroma rack-focus fallback's E3 is the cell mean of
 			// D3^2, D3 = L - G(kSigmaLow) of the coded plane (exact U2 taps, replicate inside the coded active rect), for the
 			// current plane and every warped reference. Runs ONLY when the fallback runs (no explicit focus-change map,
@@ -6592,6 +6668,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2bHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
 				c2bHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
 				c2bHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
+				if (chBokehGainGpu)
+					c2bHdr += VpvGpu::DefineInt("TD_CH_BOKEH_GAIN", 1); // TD pkg J (M2)
 				c2bHdr += Shaders::BuildFineTapHeader();
 				c2bHdr += Shaders::kCoreHelpers;
 				c2bHdr += Shaders::kPass2MergeSolveHeader;
@@ -6600,7 +6678,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 
 				float uSolverMode = (cfg_.solverMode == SolverMode::LegacyClipRescale) ? 1.0f : 0.0f;
 
-				pl_shader_desc d2b[15] = {
+				pl_shader_desc d2b[16] = {
 					VpvGpu::Sampled("cell_stats_cb", sc.statsCb),
 					VpvGpu::Sampled("cell_stats_cr", sc.statsCr),
 					VpvGpu::Sampled("motion_gate", activeMotionGateTex),
@@ -6617,6 +6695,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Storage("cell_diag_cr", sc.diagCr),
 					VpvGpu::Storage("cell_diag_flags", dstDiagFlags)
 				};
+				int nD2b = 15;
+				if (chBokehGainGpu)
+					d2b[nD2b++] = VpvGpu::Sampled("luma_bokeh_conf", lumaBokehConfTex); // TD pkg J (M2): SRV #11 (<= 16 CS 5.0)
 				const float uEnableDpbBankV2 = cfg_.enableDpbDetailBankV2 ? 1.0f : 0.0f;
 				pl_shader_var v2b[36] = {
 					VpvGpu::Var("u_k", &uK),
@@ -6646,7 +6727,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
 				const std::string c2bBody = ChromaShaders::BuildPassChromaMergeSolveBody();
-				if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, 15, v2b, 36,
+				if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, nD2b, v2b, 36,
 				             Detail::GroupsFor(cw, 8), Detail::GroupsFor(2 * ch, 8), 8, 8))
 				{
 					return failVisible("td_v2_c2b_merge_solve dispatch failed", StandInKind::GpuDispatchFailed);
@@ -6788,6 +6869,9 @@ float td_huber_taper(float diffSq, float diagC)
 				const size_t shC4 = ((sameCleanRec ? 2u : 3u) * fineTile * fineTile +
 				                     (sameCleanRec ? 2u : 3u) * fineTile * 8u +
 				                     (sameCleanRec ? 64u : 128u) + 2u) * 2u * sizeof(float);
+				// TD pkg J (L6): LowBandCellOnly skips the Layer-4 add-back on explicit-defocus cells under the L+M rule
+				// (IsChromaGuardSkipDefocused, 1:1 TdV2ChromaEngine); LowMidCellOnly already does (u_bokeh_mode > 1.5).
+				const bool chGuardSkipDefocLb = (cfg_.bokehMode == BokehMode::LowBandCellOnly) && IsChromaGuardSkipDefocused(cfg_);
 				std::string c4Hdr = chromaGeom;
 				c4Hdr += VpvGpu::DefineInt("TD_SAME_CLEAN_REC", sameCleanRec ? 1 : 0);
 				c4Hdr += Shaders::BuildFineTapHeader();
@@ -6796,6 +6880,7 @@ float td_huber_taper(float diffSq, float diagC)
 				c4Hdr += Shaders::kCoreHelpers;
 				c4Hdr += ChromaShaders::kSitedCoordHelpers;
 				c4Hdr += ChromaShaders::kPassChromaGuardHeader;
+				c4Hdr += VpvGpu::DefineInt("TD_CH_GUARD_SKIP_DEFOC_LB", chGuardSkipDefocLb ? 1 : 0); // TD pkg J (L6)
 
 				// Use sc.bandTmpCb (dead after C1) as dummy face_mask so Pass C4/C4B NEVER alias sc.warpedUv!
 				pl_tex c4FaceBind = hasFaceMask ? faceMaskTex : sc.bandTmpCb;
@@ -6828,7 +6913,8 @@ float td_huber_taper(float diffSq, float diagC)
 
 				if (smoothGuard)
 				{
-					const std::string c4bHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers;
+					const std::string c4bHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers +
+						VpvGpu::DefineInt("TD_CH_GUARD_SKIP_DEFOC_LB", chGuardSkipDefocLb ? 1 : 0); // TD pkg J (L6)
 					pl_shader_desc d4b[7] = {
 						VpvGpu::Sampled("coded_delta_raw", sc.codedDeltaRaw),
 						VpvGpu::Sampled("fine_diff", sc.warpedUv),
@@ -7029,6 +7115,7 @@ float td_huber_taper(float diffSq, float diagC)
 			gIn.explicitFocusChangeCells = in.explicitFocusChangeCells;
 			gIn.explicitDefocusedCells = in.explicitDefocusedCells;
 			gIn.bokehFineSkipCells = in.bokehFineSkipCells;
+			gIn.lumaBokehFocusConf = in.lumaBokehFocusConf;
 			gIn.faceMask = in.faceMask;
 			gIn.fastObjectMask = in.fastObjectMask;
 			gIn.anchorFrameSpan = in.anchorFrameSpan;
@@ -7052,6 +7139,7 @@ float td_huber_taper(float diffSq, float diagC)
 			{
 				gIn.lumaCellDiagCTex = lumaTex->cellDiagC;
 				gIn.lumaCellDiagFlagsTex = lumaTex->cellDiagFlags;
+				gIn.lumaBokehFocusConfTex = lumaTex->bokehFocusConf;
 			}
 
 			// RED-BUG-6: Upload CPU lumaCellWeights into persistent inLumaCellWeightsTex_ (3*cw x ch RGBA32F) when supplied!
@@ -7473,6 +7561,8 @@ float td_huber_taper(float diffSq, float diagC)
 		pl_tex chD3EnergyTex_ = nullptr;        // CHR-MEDIUM-3: (1 + kMaxChromaGpuRefs) * cw x ch RG32F cell mean D3^2 (fallback runs only)
 		pl_tex chFocusPriorTex_ = nullptr;      // TD pkg G2: cw x ch RGBA32F cell prior with the luma focus cells OR-ed into bit 0
 		pl_tex inLumaFocusTex_ = nullptr;       // TD pkg G2: cw x ch RGBA32F CPU-staged lumaFocusChangeCells (no texture supplied)
+		pl_tex chBokehPriorTex_ = nullptr;      // TD pkg J: cw x ch RGBA32F cell prior with the luma bokeh skip cells OR-ed into bit 2
+		pl_tex inLumaBokehConfTex_ = nullptr;   // TD pkg J: 2*cw x ch RGBA32F CPU-staged lumaBokehFocusConf (.w at cw + cx)
 		pl_tex chLowDeltaTex_ = nullptr;        // CHR-MEDIUM-2: cW x cH RG32F coded low-only delta (bokehMode != Untouched only)
 		pl_tex inLumaCellWeightsTex_ = nullptr;
 
