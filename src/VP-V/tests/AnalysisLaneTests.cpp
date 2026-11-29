@@ -3413,5 +3413,95 @@ namespace AnalysisLaneTestsNs
 			Assert::IsFalse(staleOffThread.Ok(),
 				L"negative control: discontinuity rebuild (kRebuildFull) must NOT serve stale pre-discontinuity P1(3)");
 		}
+
+		// W6-SEAL-FIX-8: when an earlier frame (seq - 1) was ahead-published into the lane's SlotTable
+		// (SlotState::Published) and never rendered/sealed (e.g. queue skip before OnRenderStart(seq)),
+		// SceneFactsFor(seq) -> Acquire(kP4SourceStats, seq - 1) falls through ReadAndPinOf (!ahead) to
+		// ComputeCpuOwnerForm. ComputeCpuOwnerForm must reuse the valid stamp-matching Published slot
+		// (zero duplicate U3/U6/lane:1/lane:5 compute), while rejecting any Published slot whose stamp
+		// no longer matches the Indicator (same-input negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeCpuOwnerFormReusesUnsealedPublishedSkippedFrameAndRejectsStaleStamp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ComputeCpuOwnerFormReusesUnsealedPublishedSkippedFrameAndRejectsStaleStamp)
+		{
+			Rig r(32);
+			ConsumerDecl sceneConsumer;
+			sceneConsumer.id = 1;
+			sceneConsumer.name = "test.scene";
+			AddConsume(sceneConsumer, kP1HalfLuma, uint8_t(0));
+			AddConsume(sceneConsumer, kP4SourceStats, uint8_t(2));
+			r.consumers = { sceneConsumer };
+			r.gs.laneLead = 3;
+			r.gs.queueDepth = 6;
+
+			std::atomic<uint64_t> p1LiveCalls{ 0 };
+			std::atomic<uint64_t> p4LiveCalls{ 0 };
+			r.Register();
+			r.lane.RegisterCpuLiveCompute(kP1HalfLuma,
+				[&p1LiveCalls](const Node&, const SourceFrameView* v, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+					p1LiveCalls.fetch_add(1, std::memory_order_relaxed);
+					return v != nullptr && VpLaneProducts::ComputeHalfLuma(*v, dst, n);
+				});
+			r.lane.RegisterCpuLiveCompute(kP4SourceStats,
+				[&p4LiveCalls](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
+					p4LiveCalls.fetch_add(1, std::memory_order_relaxed);
+					return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], Dims{ kW, kH }, dst, n);
+				});
+
+			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			BindLaneToMemo(r.lane, memo, LaneGpuHandleOf(),
+				[&r](ProductId id) { return r.lane.Lease(id); });
+
+			Assert::AreEqual(uint32_t(kRebuildFirst), r.Configure(LaneSettings::Mode::On, false, 1));
+			for (uint64_t s = 1; s <= 3; ++s)
+				r.lane.OnSourceFrame(r.View(s));
+			r.Pump();
+
+			std::vector<uint8_t> truthP4At1;
+			{
+				const LaneLease lease = r.lane.Lease(kP4SourceStats);
+				Assert::IsTrue(lease.Valid() && lease.bytes != nullptr);
+				const PublishedRead pr = ReadPublishedBytes(lease, kP4SourceStats, 1, lease.bytes->Bytes(),
+					[&truthP4At1](const uint8_t* p, size_t n) { truthP4At1.assign(p, p + n); });
+				Assert::IsTrue(pr == PublishedRead::Copied && !truthP4At1.empty());
+			}
+
+			// Skip frame 1 (never sealed -> stays SlotState::Published) and seal frame 2 (renderSeq_ = 2).
+			const std::vector<ProductFrameResult> res2 = r.Begin(2);
+			Assert::IsTrue(Rig::Res(res2, kP1HalfLuma).seal.reason == SealReason::Accepted);
+			Assert::IsTrue(Rig::Res(res2, kP4SourceStats).seal.reason == SealReason::Accepted);
+
+			// Exact SceneFactsFor(2) -> Acquire(kP4SourceStats, 1) pattern: must reuse Published P4(1)
+			// with ZERO duplicate P1 or P4 live recomputes.
+			const uint64_t p1Before = p1LiveCalls.load();
+			const uint64_t p4Before = p4LiveCalls.load();
+			const AcquireResult prevP4 = memo.Acquire(kP4SourceStats, 1, AcquireForm::Cpu);
+			Assert::IsTrue(prevP4.Ok() && prevP4.cpu != nullptr);
+			Assert::AreEqual(truthP4At1.size(), prevP4.cpuBytes);
+			Assert::IsTrue(std::memcmp(prevP4.cpu, truthP4At1.data(), truthP4At1.size()) == 0,
+				L"reused Published P4(1) bytes must be bit-identical");
+			Assert::AreEqual(p1Before, p1LiveCalls.load(),
+				L"unsealed Published P1(1) must not be recomputed by ComputeCpuOwnerForm (duplicate U3/lane:1)");
+			Assert::AreEqual(p4Before, p4LiveCalls.load(),
+				L"unsealed Published P4(1) must not be recomputed by ComputeCpuOwnerForm (duplicate U6/lane:5)");
+
+			// Negative control on an unsealed Published slot: advance kFull at seq=3 (> LastSealed=2) so
+			// Published P4(3)'s honoured stamp is stale. ComputeCpuOwnerForm must NOT reuse the stale
+			// Published slot and must recompute via RunCpuLive.
+			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 3);
+			std::vector<uint8_t> recomputed(truthP4At1.size(), 0);
+			std::vector<uint8_t> scratchP1(r.lane.CpuBytesOf(kP1HalfLuma), 0);
+			const bool ok = r.lane.ComputeCpuOwnerForm(kP4SourceStats, 3, recomputed.data(), recomputed.size(),
+				[&](ProductId id, uint64_t seq, size_t n) -> const uint8_t* {
+					return (id == kP1HalfLuma && n == scratchP1.size()
+						&& r.lane.ComputeCpuOwnerForm(id, seq, scratchP1.data(), scratchP1.size()))
+						? scratchP1.data() : nullptr;
+				});
+			Assert::IsTrue(ok, L"negative control: stale Published slot falls back to RunCpuLive");
+			Assert::IsTrue(p4LiveCalls.load() > p4Before,
+				L"negative control: stale Published P4(3) after kFull must recompute, never reuse stale bytes");
+		}
 	};
 }
