@@ -21,7 +21,8 @@
 //      least VP_TEST_SPEEDUP_MIN_PCT percent (default 3, the plan's threshold) below the BEFORE number and FAILS otherwise.
 //   3. The floor is max(MIN_PCT, 2 x the run-to-run spread measured in the same run (3 samples)). Without a BEFORE number a row logs
 //      SKIP-NO-BEFORE <test> <key> (a plain gpu=yes sweep neither fails spuriously nor passes silently) and FAILS under
-//      VP_TEST_REQUIRE_SPEEDUP=1 (the train gate variable), which also FAILS a run left in record mode. VP_TEST_REQUIRE_GPU keeps its
+//      VP_TEST_REQUIRE_SPEEDUP=1 (the train gate variable) or VP_TEST_REQUIRE_HARDWARE=1 (the chain gate; W6 fix B2), which also FAIL
+//      a run left in record mode. VP_TEST_REQUIRE_GPU keeps its
 //      hardware-gate meaning. Keys: dvtrims_l2_pass_ms, dvtrims_ictcp_pass_ms, toneshape_headroom_pass_ms.
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
@@ -159,6 +160,15 @@ namespace VideoProcessorTest
 			return costs;
 		}
 
+		// W6 fix B2 (waiver-full part 01 item 3, 85ef8450e): a speed-up row is GATING under VP_TEST_REQUIRE_SPEEDUP=1 (the train variable)
+		// and under VP_TEST_REQUIRE_HARDWARE=1 / VP_TEST_REQUIRE_ALL=1 (the chain gate, which runs these rows in its Bench job). Before
+		// 85ef8450e a missing BEFORE number failed the hardware gate (RequireOrSkip(Kind::Gpu)); since then only REQUIRE_SPEEDUP, which no
+		// gate sets, made it fail, so a gate run passed a speed-up claim that was never measured against a BEFORE.
+		inline bool SpeedupGating()
+		{
+			return HardwarePrerequisites::EnvIsOne("VP_TEST_REQUIRE_SPEEDUP") || HardwarePrerequisites::RequireHardware();
+		}
+
 		// Record mode logs the number and its spread for the BEFORE run (and FAILS under VP_TEST_REQUIRE_SPEEDUP=1: a gating run must
 		// not be left in record mode). Otherwise the measured pass cost (median of the three samples) must be at least
 		// max(VP_TEST_SPEEDUP_MIN_PCT (default 3), 2 x the measured spread) percent below the recorded BEFORE number. Without a BEFORE
@@ -170,7 +180,7 @@ namespace VideoProcessorTest
 			std::sort(costs.begin(), costs.end());
 			const double after = costs[costs.size() / 2];
 			const double spreadPercent = after > 0.0 ? (costs.back() - costs.front()) / after * 100.0 : 0.0;
-			const bool gating = HardwarePrerequisites::EnvIsOne("VP_TEST_REQUIRE_SPEEDUP");
+			const bool gating = SpeedupGating();
 			if (HardwarePrerequisites::EnvIsOne("VP_TEST_SPEEDUP_RECORD"))
 			{
 				std::snprintf(line, sizeof line, "SPEEDUP-RECORD %s=%.4f\nSPEEDUP-RECORD-SPREAD %s=%.2f %%\n", key.c_str(), after, key.c_str(), spreadPercent);
@@ -184,7 +194,7 @@ namespace VideoProcessorTest
 				std::snprintf(line, sizeof line, "SKIP-NO-BEFORE %s %s: no BEFORE number (VP_TEST_BEFORE_<KEY> or VP_TEST_SPEEDUP_BEFORE_FILE); measured pass cost %.4f ms, spread %.2f %%\n",
 					test, key.c_str(), after, spreadPercent);
 				Logger::WriteMessage(line);
-				Assert::IsFalse(gating, (std::wstring(L"SKIP-NO-BEFORE under VP_TEST_REQUIRE_SPEEDUP=1: no BEFORE number for ") + std::wstring(key.begin(), key.end())).c_str());
+				Assert::IsFalse(gating, (std::wstring(L"SKIP-NO-BEFORE under VP_TEST_REQUIRE_SPEEDUP=1 or VP_TEST_REQUIRE_HARDWARE=1: no BEFORE number for ") + std::wstring(key.begin(), key.end())).c_str());
 				return;
 			}
 			Assert::IsTrue(before > 0.0, (std::wstring(L"the BEFORE number is positive: ") + std::wstring(key.begin(), key.end())).c_str());
@@ -262,6 +272,50 @@ namespace VideoProcessorTest
 			Assert::IsTrue(changed * 4 > before.size(), (std::wstring(what) + L": the hook changed the picture").c_str());
 		}
 	}
+
+	// W6 fix B2: CPU proof of the gating decision (no device): a missing BEFORE number fails the chain gate (VP_TEST_REQUIRE_HARDWARE=1)
+	// as well as a train gate (VP_TEST_REQUIRE_SPEEDUP=1), and only skips on an ordinary run.
+	TEST_CLASS(ColourSpeedupGateTests)
+	{
+	public:
+		TEST_METHOD(MissingBeforeFailsUnderTheHardwareGate)
+		{
+			struct EnvGuard
+			{
+				const char* name;
+				bool had = false;
+				std::string saved;
+				explicit EnvGuard(const char* n) : name(n)
+				{
+					char* v = nullptr;
+					size_t sz = 0;
+					if (_dupenv_s(&v, &sz, name) == 0 && v) { had = true; saved = v; }
+					std::free(v);
+					_putenv_s(name, "");
+				}
+				~EnvGuard() { _putenv_s(name, had ? saved.c_str() : ""); }
+				void Set(const char* v) { _putenv_s(name, v); }
+			};
+			EnvGuard all("VP_TEST_REQUIRE_ALL");
+			EnvGuard hw("VP_TEST_REQUIRE_HARDWARE");
+			EnvGuard speed("VP_TEST_REQUIRE_SPEEDUP");
+			EnvGuard gpu("VP_TEST_REQUIRE_GPU");
+			EnvGuard bench("VP_TEST_REQUIRE_BENCH");
+			Assert::IsFalse(SpeedupGating(), L"an ordinary run logs SKIP-NO-BEFORE and does not fail");
+			hw.Set("1");
+			Assert::IsTrue(SpeedupGating(), L"the chain gate (VP_TEST_REQUIRE_HARDWARE=1) fails a row without a BEFORE number");
+			hw.Set("");
+			speed.Set("1");
+			Assert::IsTrue(SpeedupGating(), L"the train gate (VP_TEST_REQUIRE_SPEEDUP=1) fails it");
+			speed.Set("");
+			all.Set("1");
+			Assert::IsTrue(SpeedupGating(), L"VP_TEST_REQUIRE_ALL=1 fails it");
+			all.Set("");
+			gpu.Set("1");
+			bench.Set("1");
+			Assert::IsFalse(SpeedupGating(), L"negative control: VP_TEST_REQUIRE_GPU / BENCH alone keep their own meaning");
+		}
+	};
 
 	TEST_CLASS(ColourShaderGpuTiming)
 	{
