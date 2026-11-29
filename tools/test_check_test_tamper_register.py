@@ -344,6 +344,97 @@ class PassingTests(RegisterRepo):
         self.assertEqual(self._run()[0], 2)
 
 
+class AuditRound1bTests(RegisterRepo):
+    """B1 audit round 1b (fix lead 11-29): L-2 summary split, L-5 ledger needs a register entry after the landing, L-6a
+    merge commits scanned by their remerge diff (the merge's own changes)."""
+
+    TEST = "src/VP-V/tests/FooTests.cpp"
+
+    def _test_file(self, lines):
+        os.makedirs(os.path.join(self.r, "src", "VP-V", "tests"), exist_ok=True)
+        self._write(self.TEST, "".join(l + "\n" for l in lines))
+
+    def test_first_summary_line_splits_waivers_by_kind(self):
+        self._register_commit(self._granted("WAIVER-OK"))
+        self._grant("WAIVER-OK")
+        self._edit("checker edit\n\nWAIVER-OK: granted", 3)
+        rc, out = self._run(rng=self.c0 + "..HEAD")
+        self.assertEqual(rc, 0, out)
+        # c0..HEAD: base (pre-register trailer), l1 (legacy), land + register commit + edit (register); seal is clean
+        self.assertIn("5 waived (register 3, legacy 1, late 0, trailer 1, ledger 0)", out.splitlines()[0])
+
+    def test_post_register_ledger_waiver_needs_a_register_entry(self):
+        bad = self._edit("unwaived checker edit (gated in a ledger)", 3)
+        with open(os.path.join(self.gate, "gate-led.md"), "w") as fh:
+            fh.write("sha: %s verdict: GRANT\n" % bad)
+        with open(os.path.join(self.r, "docs", "audit", "waiver-ledger.json"), "w") as fh:
+            json.dump({"entries": [{"sha": bad, "waiver_id": "WAIVER-LED", "gate_record": "gate-led.md"}]}, fh)
+        self._commit("ledger\n\nWAIVER-T-REG: ledger commit")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("post-register ledger entry needs a register entry", out)
+        self._register_commit(self._granted("WAIVER-LED"))
+        self._grant("WAIVER-LED", commits=[bad])
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ledger 1)", out)
+
+    def _branch_pair(self, main_lines, side_lines, base_lines=("CHECK(1);", "CHECK(2);")):
+        self._test_file(list(base_lines))
+        self._commit("test base\n\nWAIVER-T-REG: add test file")
+        self._g("checkout", "-q", "-B", "side")
+        self._test_file(side_lines)
+        self._commit("side edit (add-only)")
+        self._g("checkout", "-q", "-")
+        self._test_file(main_lines)
+        self._commit("main edit (add-only)")
+
+    def test_clean_merge_is_not_flagged(self):
+        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(3);"], ["CHECK(0);", "CHECK(1);", "CHECK(2);"])
+        self._g("merge", "-q", "--no-ff", "-m", "clean merge", "side")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+
+    def test_evil_merge_that_edits_a_guarded_test_is_flagged(self):
+        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(3);"], ["CHECK(0);", "CHECK(1);", "CHECK(2);"])
+        self._g("merge", "-q", "--no-ff", "--no-commit", "side")
+        self._test_file(["CHECK(0);", "CHECK(1);", "CHECK(3);"])  # drops CHECK(2) during the "merge"
+        merge = self._commit("evil merge")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG %s" % merge[:9], out)
+        self.assertIn(self.TEST, out)
+
+    def _conflict_merge(self, resolution):
+        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(2b);"], ["CHECK(1);", "CHECK(2);", "CHECK(2a);"])
+        r = subprocess.run(["git", "-C", self.r, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff",
+                            "side"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0, "expected a conflict")
+        self._test_file(resolution)
+        return self._commit("resolve conflict")
+
+    def test_conflict_resolution_as_a_union_is_not_flagged(self):
+        self._conflict_merge(["CHECK(1);", "CHECK(2);", "CHECK(2b);", "CHECK(2a);"])
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+
+    def test_conflict_resolution_that_drops_a_side_is_flagged(self):
+        merge = self._conflict_merge(["CHECK(1);", "CHECK(2);", "CHECK(2b);"])
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG %s" % merge[:9], out)
+
+    def test_granted_merge_waives_its_own_resolution(self):
+        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(3);"], ["CHECK(0);", "CHECK(1);", "CHECK(2);"])
+        self._register_commit(self._granted("WAIVER-MERGE"))
+        self._g("merge", "-q", "--no-ff", "--no-commit", "side")
+        self._test_file(["CHECK(0);", "CHECK(1);", "CHECK(3);"])
+        self._commit("reviewed merge\n\nWAIVER-MERGE: resolution drops CHECK(2), granted")
+        self._grant("WAIVER-MERGE")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+
+
 # Verbatim copies (hermetic fixtures, no skip) of two real gate-root files, taken 2026-11-29 ~08:50. The tests append the
 # "Commits:" line (AUTO) that the coordinator adds to every grant file after B1 audit round 1.
 # Source: <gate root>/waiver-grants/WAIVER-B1-REGISTER.md (a valid grant whose Basis mentions "revoked" in prose).
