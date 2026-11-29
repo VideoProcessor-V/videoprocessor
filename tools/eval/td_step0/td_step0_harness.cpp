@@ -245,6 +245,9 @@ namespace
 		// +eqSplit (TD lead 4, 11-29, design item 3): the per-cell, per-band weights are constrained EQUAL across the active references
 		// (w = sum(c) / sum(C), clipped to [0, 1 / K]): the share of the ceiling that needs only the import AMOUNT, not which reference.
 		bool eqSplit = false;
+		// +lmDark<p> (TD lead 4, 11-29, band answer): H weight 0 on cells whose RECEIVED mean luma is below 64 + p% x 876 codes
+		// (10-bit nominal range): L + M only in the dark, where the P10g stand-in under-reads grain (bs3 / bs6). 0 = off.
+		double lmDarkPct = 0.0;
 		bool CustomSplit() const { return sigmaFine > 0.0 || sigmaBase > 0.0; }
 	};
 
@@ -412,6 +415,20 @@ namespace
 			}
 		}
 		// band sweep: H allowed only where the current grain-free H energy exceeds hGrainK x the cell's retained grain variance
+		std::vector<uint8_t> darkCell;
+		if (o.lmDarkPct > 0.0)
+		{
+			darkCell.assign(nCells, 0u);
+			const double thr = 64.0 + o.lmDarkPct * 0.01 * 876.0;
+			for (int cy = 0; cy < ch; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					double sm = 0.0; size_t n = 0;
+					for (int y = cy * cellPx; y < (std::min)(h, (cy + 1) * cellPx); ++y)
+						for (int x = cx * cellPx; x < (std::min)(w, (cx + 1) * cellPx); ++x) { sm += cur.recvY.v[static_cast<size_t>(y) * w + x]; ++n; }
+					darkCell[static_cast<size_t>(cy) * cw + cx] = (n > 0 && sm / n < thr) ? 1u : 0u;
+				}
+		}
 		std::vector<uint8_t> hAboveGrain;
 		if (o.hGrainK > 0.0)
 		{
@@ -506,6 +523,7 @@ namespace
 						if (o.lmDefocus && b == 2 && o.defocusMask != nullptr && ci < o.defocusMask->size() && (*o.defocusMask)[ci]) g = 0.0;
 						if ((o.bandMask & (1 << b)) == 0) g = 0.0;
 						if (b == 2 && o.hGrainK > 0.0 && !hAboveGrain[ci]) g = 0.0;
+						if (b == 2 && o.lmDarkPct > 0.0 && darkCell[ci]) g = 0.0;
 						gk[k] = g;
 						if (g > 0.0) sub[subK++] = k;
 					}
@@ -1201,6 +1219,7 @@ namespace
 		else if (m == "bLM") a.oo.bandMask = 3;
 		else if (m == "bLMH") a.oo.bandMask = 7;
 		else if (m.size() > 2 && m.rfind("hg", 0) == 0) a.oo.hGrainK = std::atof(m.c_str() + 2);
+		else if (m.size() > 6 && m.rfind("lmDark", 0) == 0) a.oo.lmDarkPct = std::atof(m.c_str() + 6); // H off on dark cells (received mean < p % of range)
 		else if (m == "eqSplit") a.oo.eqSplit = true; // oracle arms: equal weights across the active references (import amount only)
 		else if (m == "l4") a.oo.l4 = true; // oracle arms: the engine's Layer-4 grain rule on the oracle output (checked in MakeArm)
 		else if (m == "gt") a.gt = true; // dump the output luma of the grain tiles (<out>\grain_regions.txt) per window frame
@@ -1324,7 +1343,7 @@ namespace
 			if (!ApplyConfigModifier(m, a)) return false;
 			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
 		}
-		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit;
+		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit || a.oo.lmDarkPct > 0.0;
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
 		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
 		if (a.oo.CustomSplit())
