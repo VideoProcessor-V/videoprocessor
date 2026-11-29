@@ -5091,29 +5091,6 @@ namespace Tests
 			return bad;
 		}
 
-		// CPU only: the settings check against the 2026-10-24 captures (abridged). The split Dolby-style
-		// job rendered bt2390 at the 203-nit sRGB default: all four requested settings are flagged.
-		TEST_METHOD(DvSynthSettingsCheckFlagsDroppedSettings)
-		{
-			const std::string job = "dv_tunnel_gpu_unpack: on\ndv_trims: off\n[vprenderer.Default]\ntone_mapping: bt2390\n"
-				"dv_tone_mapping: dolby_style\npeak_detection: off\nsdr_target_nits: 100\noutput_gamma: 2.2\ntarget_primaries: p3_d65\n";
-			const std::string dropped = "{\n  \"ingress\": \"Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack); DV trims: off; DV tone mapping: libplacebo (bt2390)\",\n"
-				"  \"actual_pixel_transfer\": \"sRGB\",\n  \"target_primaries\": \"Rec.709\",\n  \"target_nits\": 203,\n  \"black_nits\": 0\n}";
-			const std::string bad = DvSynthSettingsMismatch(job, dropped);
-			for (const char* key : { "[dv_tone_mapping", "[sdr_target_nits", "[target_primaries", "[output_gamma" })
-				Assert::IsTrue(bad.find(key) != std::string::npos, (L"flagged: " + std::wstring(key, key + std::strlen(key))).c_str());
-			const std::string applied = "{\n  \"ingress\": \"Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack); DV trims: off; DV tone mapping: Dolby-style (approx.)\",\n"
-				"  \"actual_pixel_transfer\": \"Pure Gamma 2.2\",\n  \"target_primaries\": \"P3-D65\",\n  \"target_nits\": 100,\n  \"black_nits\": 0\n}";
-			Assert::AreEqual(std::string(), DvSynthSettingsMismatch(job, applied), L"applied settings: no mismatch");
-			// A Dolby-style request that fell back to bt2390 is flagged; keys a job does not set are not checked.
-			const std::string fellBack = "{\"ingress\": \"...; DV tone mapping: bt2390 + trims (Dolby-style could not run: a calibration LUT is active)\"}";
-			Assert::IsFalse(DvSynthSettingsMismatch("dv_tone_mapping: dolby_style\n", fellBack).empty());
-			Assert::AreEqual(std::string(), DvSynthSettingsMismatch("[vprenderer.Default]\ndithering: off\n", dropped));
-			// BT2020 requested, "BT.2020" reported; target 1000 with a 2.2 output.
-			Assert::AreEqual(std::string(), DvSynthSettingsMismatch("sdr_target_nits: 1000\noutput_gamma: 2.2\ntarget_primaries: BT2020\n",
-				"{\"actual_pixel_transfer\": \"Pure Gamma 2.2\", \"target_primaries\": \"BT.2020\", \"target_nits\": 1000}"));
-		}
-
 		// Mean green code over a rectangle of a capture.
 		static double DvSynthMean(const std::vector<int>& codes, int w, int x0, int y0, int x1, int y1, int channel = 1)
 		{
@@ -8723,6 +8700,40 @@ namespace Tests
 			Assert::IsTrue(sourceNamedWithout, (L"the source consumers are named as without vectors under smooth motion (no starter)\n" + r.Tail()).c_str());
 			Assert::IsTrue(r.Logged("output dither without vectors") || r.fallbacksStatus.find("output dither") != std::string::npos,
 				(L"output dither is named as without vectors\n" + r.Tail() + HarnessWide(r.fallbacksStatus)).c_str());
+		}
+	};
+
+	// CPU only (B3, OD 11-07 "rename the tests"): moved unchanged from RendererCaptureHarnessTests, whose name or manifest entry marks it GPU.
+	TEST_CLASS(DvSynthSettingsCheckTests)
+	{
+	public:
+		// The settings check the harness class owns (one implementation; this class only forwards to it).
+		static std::string DvSynthSettingsMismatch(const std::string& settings, const std::string& capture)
+		{
+			return RendererCaptureHarnessTests::DvSynthSettingsMismatch(settings, capture);
+		}
+
+		// CPU only: the settings check against the 2026-10-24 captures (abridged). The split Dolby-style
+		// job rendered bt2390 at the 203-nit sRGB default: all four requested settings are flagged.
+		TEST_METHOD(DvSynthSettingsCheckFlagsDroppedSettings)
+		{
+			const std::string job = "dv_tunnel_gpu_unpack: on\ndv_trims: off\n[vprenderer.Default]\ntone_mapping: bt2390\n"
+				"dv_tone_mapping: dolby_style\npeak_detection: off\nsdr_target_nits: 100\noutput_gamma: 2.2\ntarget_primaries: p3_d65\n";
+			const std::string dropped = "{\n  \"ingress\": \"Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack); DV trims: off; DV tone mapping: libplacebo (bt2390)\",\n"
+				"  \"actual_pixel_transfer\": \"sRGB\",\n  \"target_primaries\": \"Rec.709\",\n  \"target_nits\": 203,\n  \"black_nits\": 0\n}";
+			const std::string bad = DvSynthSettingsMismatch(job, dropped);
+			for (const char* key : { "[dv_tone_mapping", "[sdr_target_nits", "[target_primaries", "[output_gamma" })
+				Assert::IsTrue(bad.find(key) != std::string::npos, (L"flagged: " + std::wstring(key, key + std::strlen(key))).c_str());
+			const std::string applied = "{\n  \"ingress\": \"Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack); DV trims: off; DV tone mapping: Dolby-style (approx.)\",\n"
+				"  \"actual_pixel_transfer\": \"Pure Gamma 2.2\",\n  \"target_primaries\": \"P3-D65\",\n  \"target_nits\": 100,\n  \"black_nits\": 0\n}";
+			Assert::AreEqual(std::string(), DvSynthSettingsMismatch(job, applied), L"applied settings: no mismatch");
+			// A Dolby-style request that fell back to bt2390 is flagged; keys a job does not set are not checked.
+			const std::string fellBack = "{\"ingress\": \"...; DV tone mapping: bt2390 + trims (Dolby-style could not run: a calibration LUT is active)\"}";
+			Assert::IsFalse(DvSynthSettingsMismatch("dv_tone_mapping: dolby_style\n", fellBack).empty());
+			Assert::AreEqual(std::string(), DvSynthSettingsMismatch("[vprenderer.Default]\ndithering: off\n", dropped));
+			// BT2020 requested, "BT.2020" reported; target 1000 with a 2.2 output.
+			Assert::AreEqual(std::string(), DvSynthSettingsMismatch("sdr_target_nits: 1000\noutput_gamma: 2.2\ntarget_primaries: BT2020\n",
+				"{\"actual_pixel_transfer\": \"Pure Gamma 2.2\", \"target_primaries\": \"BT.2020\", \"target_nits\": 1000}"));
 		}
 	};
 }

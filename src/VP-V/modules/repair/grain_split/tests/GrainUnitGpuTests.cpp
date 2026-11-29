@@ -264,25 +264,6 @@ namespace GrainUnitGpuTestsNs
 			pl_tex_destroy(gpu, &plane);
 		}
 
-		TEST_METHOD(GrainUnitPinsTheFullShaderBodies)
-		{
-			// The pass texts (v3: half, down, low_s, stats, minimum, apply) hash to the pinned value, so the path cannot change
-			// silently: an intended change bumps kUnitVersion AND this pin.
-			// WAIVER-P10V3-01 (approved v3 law, refs/116): old pin 0x41cef8707edf809d (v2 pre-SA2 rows/columns/quiet/minimum/Wiener
-			// text) -> new 0x8949becef0aab5c9 = FNV-1a 64 of the ten v3 GLSL literals (carriage returns skipped), recomputed offline.
-			// WAIVER-P10V4-01 (refs/116b, unit 4: LEVEL pass, NLF cap, depth scale): 0x8949becef0aab5c9 -> 0x7fe213d86466cc12, recomputed offline.
-			// WAIVER-P10V5-01 (refs/127 A1, unit 5: STATS per 16x16 chunk + REDUCE): 0x7fe213d86466cc12 -> 0xf33e0215cda77a66, recomputed offline.
-			// WAIVER-GS-155 (L#3, commit 6bfb1d462: LEVEL_BODY boundary-bin zero-energy exclusion q <= 1/12 code^2, BTB/WTW preserved): 0xf33e0215cda77a66 -> 0x63b5ed5b2aa6ca3b, recomputed offline.
-			// WAIVER-W23-P2M9 (POD2-M9: LEVEL_BODY midtone NaN/+Inf histogram guard across all bins): 0x63b5ed5b2aa6ca3b -> 0x25867c1fa10f515b, recomputed offline.
-			// WAIVER-W23-P2M9-NAN-BITS (commit 19d10c929: STATS integer bounds + REDUCE/LEVEL IEEE-754 exponent bit-check for NaN/Inf immune to FXC fast-math): 0x25867c1fa10f515b -> 0xc36376ebb10388d7.
-			// WAIVER-W23-POSTSEAL-REDTEAM (POD2-H1 432818710 crop border clamp + neutral-chroma bin exclusion, W23-NEON-B1/M2 3ad95bc94 LOW_S_GLSL LDS OOB clamp + active-border bar blocks): 0xc36376ebb10388d7 -> 0xf87972fcfd6ff22c.
-			Assert::AreEqual(uint64_t(0xf87972fcfd6ff22cull), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts match post-seal POD2-H1 + W23-NEON-B1/M2 text");
-			const std::string full = GrainSplit::Gpu::ViewGlsl(Storage::Full, kCu10in16);
-			const std::string compact = GrainSplit::Gpu::ViewGlsl(Storage::Compact, kCu10in16);
-			const std::string define = "#define GS_UNIT_VERSION " + std::to_string(GrainSplit::kUnitVersion);
-			Assert::IsTrue(full.find(define) != std::string::npos && compact.find(define) != std::string::npos, L"the GLSL embeds the unit version");
-		}
-
 		BEGIN_TEST_METHOD_ATTRIBUTE(GrainUnitCompactIsRefusedAbove12Bits)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -1473,6 +1454,30 @@ namespace GrainUnitGpuTestsNs
 				device.FlushReleases();
 				Assert::AreEqual(uint64_t(2), device.GetStats().live, L"planar Cr spot retains strictly 2 live textures");
 			}
+		}
+	};
+
+	// CPU only (B3, OD 11-07 "rename the tests"): moved unchanged from GrainUnitGpuTests, whose name or manifest entry marks it GPU.
+	TEST_CLASS(GrainUnitTextPinTests)
+	{
+	public:
+		TEST_METHOD(GrainUnitPinsTheFullShaderBodies)
+		{
+			// The pass texts (v3: half, down, low_s, stats, minimum, apply) hash to the pinned value, so the path cannot change
+			// silently: an intended change bumps kUnitVersion AND this pin.
+			// WAIVER-P10V3-01 (approved v3 law, refs/116): old pin 0x41cef8707edf809d (v2 pre-SA2 rows/columns/quiet/minimum/Wiener
+			// text) -> new 0x8949becef0aab5c9 = FNV-1a 64 of the ten v3 GLSL literals (carriage returns skipped), recomputed offline.
+			// WAIVER-P10V4-01 (refs/116b, unit 4: LEVEL pass, NLF cap, depth scale): 0x8949becef0aab5c9 -> 0x7fe213d86466cc12, recomputed offline.
+			// WAIVER-P10V5-01 (refs/127 A1, unit 5: STATS per 16x16 chunk + REDUCE): 0x7fe213d86466cc12 -> 0xf33e0215cda77a66, recomputed offline.
+			// WAIVER-GS-155 (L#3, commit 6bfb1d462: LEVEL_BODY boundary-bin zero-energy exclusion q <= 1/12 code^2, BTB/WTW preserved): 0xf33e0215cda77a66 -> 0x63b5ed5b2aa6ca3b, recomputed offline.
+			// WAIVER-W23-P2M9 (POD2-M9: LEVEL_BODY midtone NaN/+Inf histogram guard across all bins): 0x63b5ed5b2aa6ca3b -> 0x25867c1fa10f515b, recomputed offline.
+			// WAIVER-W23-P2M9-NAN-BITS (commit 19d10c929: STATS integer bounds + REDUCE/LEVEL IEEE-754 exponent bit-check for NaN/Inf immune to FXC fast-math): 0x25867c1fa10f515b -> 0xc36376ebb10388d7.
+			// WAIVER-W23-POSTSEAL-REDTEAM (POD2-H1 432818710 crop border clamp + neutral-chroma bin exclusion, W23-NEON-B1/M2 3ad95bc94 LOW_S_GLSL LDS OOB clamp + active-border bar blocks): 0xc36376ebb10388d7 -> 0xf87972fcfd6ff22c.
+			Assert::AreEqual(uint64_t(0xf87972fcfd6ff22cull), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts match post-seal POD2-H1 + W23-NEON-B1/M2 text");
+			const std::string full = GrainSplit::Gpu::ViewGlsl(Storage::Full, kCu10in16);
+			const std::string compact = GrainSplit::Gpu::ViewGlsl(Storage::Compact, kCu10in16);
+			const std::string define = "#define GS_UNIT_VERSION " + std::to_string(GrainSplit::kUnitVersion);
+			Assert::IsTrue(full.find(define) != std::string::npos && compact.find(define) != std::string::npos, L"the GLSL embeds the unit version");
 		}
 	};
 }

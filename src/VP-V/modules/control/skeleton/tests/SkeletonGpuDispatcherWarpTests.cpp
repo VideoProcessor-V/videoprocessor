@@ -367,30 +367,6 @@ namespace VideoProcessorTest
 				Assert::IsTrue(lane[i * 4] == float(codes[i]), L"lane output = the codes (full picture: extend is identity)");
 		}
 
-		// CPU only: the cost record adds every pass of a frame (P10 = five passes), keeps the worst pass and the worst frame, and the
-		// status text is empty until a frame has been timed.
-		TEST_METHOD(ProductCostAddsEveryPassOfAFrame)
-		{
-			Vpv::Skeleton::GpuProductCost cost;
-			Assert::IsTrue(Vpv::Skeleton::FormatCostLine("P10 grain split", cost).empty(), L"no line before the first timed frame");
-			for (int f = 0; f < 4; ++f)
-			{
-				cost.NoteFrameDone();
-				// five passes of 1.0, 0.5, 0.5, 0.5 and 0.5 ms (one of them 2.0 ms in frame 2)
-				cost.NoteResult(f == 2 ? 2000000u : 1000000u);
-				for (int p = 0; p < 4; ++p)
-					cost.NoteResult(500000u);
-				cost.NotePoll();
-			}
-			Assert::IsTrue(cost.frames == 4 && cost.timedFrames == 4 && cost.results == 20, L"counts written");
-			Assert::IsTrue(cost.totalNs == 3u * 3000000u + 4000000u, L"sums every pass, not the last one");
-			Assert::IsTrue(cost.maxPassNs == 2000000u, L"worst single pass");
-			Assert::IsTrue(std::fabs(cost.MeanFrameMs() - 13.0 / 4.0) < 1.0e-9, L"mean ms per frame over all passes");
-			Assert::IsTrue(std::fabs(cost.MaxPassMs() - 2.0) < 1.0e-9, L"worst pass ms");
-			const std::string line = Vpv::Skeleton::FormatCostLine("P10 grain split", cost);
-			Assert::IsTrue(line.find("P10 grain split") != std::string::npos && line.find("3.25 ms/frame") != std::string::npos, L"status text");
-		}
-
 		// K#12 (SK-VRAM PERF-6, GEM-179): when oldJobsJoined == true, Configure destroys old product textures BEFORE
 		// allocating replacements so peak VRAM stays <= max(old, new) with zero graveyard; negative control
 		// (oldJobsJoined == false) queues the old set in the graveyard and peaks at old + new.
@@ -878,6 +854,35 @@ namespace VideoProcessorTest
 				scope.memo.UnbindLane(&disp);
 				disp.Release();
 			}
+		}
+	};
+
+	// CPU only (B3, OD 11-07 "rename the tests"): moved unchanged from SkeletonGpuDispatcherWarpTests, whose name or manifest entry marks it GPU.
+	TEST_CLASS(SkeletonDispatcherCostTests)
+	{
+	public:
+		// CPU only: the cost record adds every pass of a frame (P10 = five passes), keeps the worst pass and the worst frame, and the
+		// status text is empty until a frame has been timed.
+		TEST_METHOD(ProductCostAddsEveryPassOfAFrame)
+		{
+			Vpv::Skeleton::GpuProductCost cost;
+			Assert::IsTrue(Vpv::Skeleton::FormatCostLine("P10 grain split", cost).empty(), L"no line before the first timed frame");
+			for (int f = 0; f < 4; ++f)
+			{
+				cost.NoteFrameDone();
+				// five passes of 1.0, 0.5, 0.5, 0.5 and 0.5 ms (one of them 2.0 ms in frame 2)
+				cost.NoteResult(f == 2 ? 2000000u : 1000000u);
+				for (int p = 0; p < 4; ++p)
+					cost.NoteResult(500000u);
+				cost.NotePoll();
+			}
+			Assert::IsTrue(cost.frames == 4 && cost.timedFrames == 4 && cost.results == 20, L"counts written");
+			Assert::IsTrue(cost.totalNs == 3u * 3000000u + 4000000u, L"sums every pass, not the last one");
+			Assert::IsTrue(cost.maxPassNs == 2000000u, L"worst single pass");
+			Assert::IsTrue(std::fabs(cost.MeanFrameMs() - 13.0 / 4.0) < 1.0e-9, L"mean ms per frame over all passes");
+			Assert::IsTrue(std::fabs(cost.MaxPassMs() - 2.0) < 1.0e-9, L"worst pass ms");
+			const std::string line = Vpv::Skeleton::FormatCostLine("P10 grain split", cost);
+			Assert::IsTrue(line.find("P10 grain split") != std::string::npos && line.find("3.25 ms/frame") != std::string::npos, L"status text");
 		}
 	};
 }

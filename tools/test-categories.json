@@ -599,13 +599,6 @@
    "note": "UpstreamStale: Bill's test, unmodified; fails on Bill's tip a591ad3b exactly as here; passes at 2abdf66e^, fails from Bill's 2abdf66e (2026-10-30, RecoverFlatBarLowContrastPicture, his Eternals fix). Not a VP-V divergence (P010/P210/V210, Unknown range: DIV-AN-01 does not apply). Bill COST REGRESSION, not stale: raw evidence is still PROVISIONAL (no new crop) but the failed recovery attempt's samples are charged to the evidence (raw luma 11,808 -> 50,977, chroma 1,088 -> 40,257), so result.samples 96,352 -> 174,690 exceeds the test's 150,000 budget. Report to Bill as a cost regression; remove when fixed upstream."
   },
   {
-   "kind": "method",
-   "value": "GrainSplitV3GpuTests::V3P11RegionFlagsAgree",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/repair/grain_split/tests/GrainSplitV3GpuTests.cpp",
-   "note": "CPU-only comparison of GrainSplit::ComputeV2 and GrainSplit::Compute into the CPU region path (reviewed)."
-  },
-  {
    "kind": "class",
    "value": "GrainSplitV3GpuTests",
    "category": "GpuWarp",
@@ -858,13 +851,6 @@
    "note": "CT-H1: TargetLutGpuFixture inside class Harness; WARP unless VP_TEST_GPU=hardware."
   },
   {
-   "kind": "method",
-   "value": "GrainUnitGpuTests::GrainUnitPinsTheFullShaderBodies",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/repair/grain_split/tests/GrainUnitGpuTests.cpp",
-   "note": "CT-H1: CPU-only shader text pin test inside GrainUnitGpuTests (no GPU device created)."
-  },
-  {
    "kind": "class",
    "value": "GrainUnitGpuTests",
    "category": "GpuWarp",
@@ -884,13 +870,6 @@
    "category": "GpuWarp",
    "file": "src/VideoProcessor-Test/MotionRendererTests.cpp",
    "note": "CT-H1: Bill's file, left untouched; GpuFixture creates a libplacebo D3D11 device with allow_software=true."
-  },
-  {
-   "kind": "method",
-   "value": "RendererCaptureHarnessTests::DvSynthSettingsCheckFlagsDroppedSettings",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
-   "note": "CT-H1: CPU-only settings check inside RendererCaptureHarnessTests (no GPU device created)."
   },
   {
    "kind": "method",
@@ -921,13 +900,6 @@
    "note": "CT-L1: matches Category=GpuOnScreen attribute on this method inside GpuHardware class."
   },
   {
-   "kind": "method",
-   "value": "SkeletonGpuDispatcherWarpTests::ProductCostAddsEveryPassOfAFrame",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/control/skeleton/tests/SkeletonGpuDispatcherWarpTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU cost-record formatting test."
-  },
-  {
    "kind": "class",
    "value": "SkeletonGpuStatusTexts",
    "category": "Cpu",
@@ -940,27 +912,6 @@
    "category": "Cpu",
    "file": "src/VP-V/modules/input/source_analysis/lane/tests/LaneGpuGrainKernelWarpTests.cpp",
    "note": "Reviewed false positive of class-name GPU heuristic: pure CPU working-set byte arithmetic."
-  },
-  {
-   "kind": "method",
-   "value": "LaneGpuLightKernelWarpTests::BeginGateTruthTable",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/LaneGpuLightKernelWarpTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU LightLevelBeginGate truth table."
-  },
-  {
-   "kind": "method",
-   "value": "LaneGpuLightKernelWarpTests::GateMappingReadsPendingAsNotMade",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/LaneGpuLightKernelWarpTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU gate-mapping test."
-  },
-  {
-   "kind": "method",
-   "value": "LaneGpuLightKernelWarpTests::PendingReadAsNoneIsCountedAndShown",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/LaneGpuLightKernelWarpTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU status/counter test."
   },
   {
    "kind": "class",

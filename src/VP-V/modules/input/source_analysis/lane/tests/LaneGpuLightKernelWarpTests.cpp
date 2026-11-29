@@ -593,6 +593,29 @@ namespace VideoProcessorTest
 			Assert::IsFalse(Find(r.kernel->Fallbacks(), "light_level_frame").engaged, L"frame-level released");
 		}
 
+		// (e) The pass GLSL is pinned (FNV-1a 64 over header, newline, body). pinned from the first WARP run; re-pin deliberately
+		// (the value is logged).
+		BEGIN_TEST_METHOD_ATTRIBUTE(PassFingerprintIsPinned)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PassFingerprintIsPinned)
+		{
+			constexpr uint64_t kPinned = 0x4A15A7D450CAEE18ull;
+			const uint64_t fp = LightLevelKernel::PassFingerprint();
+			char msg[120];
+			snprintf(msg, sizeof(msg), "P12_KERNEL_FINGERPRINT 0x%016llXull\n", static_cast<unsigned long long>(fp));
+			Logger::WriteMessage(msg);
+			Assert::IsTrue(LightLevelKernel::HeaderGlsl().find("light_level_lut_fetch") != std::string::npos, L"the header carries the LUT fetch");
+			Assert::IsTrue(LightLevelKernel::BodyGlsl().find("ll_prev") != std::string::npos &&
+				LightLevelKernel::BodyGlsl().find("ll_out") != std::string::npos, L"the body reads the previous frame and writes the block");
+			Assert::IsTrue(kPinned == 0ull || fp == kPinned, L"the P12 pass GLSL changed: re-pin deliberately");
+		}
+	};
+
+	// CPU only (B3, OD 11-07 "rename the tests"): moved unchanged from LaneGpuLightKernelWarpTests, whose name or manifest entry marks it GPU.
+	TEST_CLASS(LaneLightGateTests)
+	{
+	public:
 		// (d) The begin gate truth table (CPU only).
 		TEST_METHOD(BeginGateTruthTable)
 		{
@@ -665,24 +688,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(d.id == "skeleton_gpu_light_pending", L"the id the status lists");
 			Assert::IsTrue(d.reason.find("light level: pending (G6 not wired)") == 0, L"the text names G6");
 			Assert::IsTrue(d.reason.find("2 time(s)") != std::string::npos, L"the count is shown");
-		}
-
-		// (e) The pass GLSL is pinned (FNV-1a 64 over header, newline, body). pinned from the first WARP run; re-pin deliberately
-		// (the value is logged).
-		BEGIN_TEST_METHOD_ATTRIBUTE(PassFingerprintIsPinned)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(PassFingerprintIsPinned)
-		{
-			constexpr uint64_t kPinned = 0x4A15A7D450CAEE18ull;
-			const uint64_t fp = LightLevelKernel::PassFingerprint();
-			char msg[120];
-			snprintf(msg, sizeof(msg), "P12_KERNEL_FINGERPRINT 0x%016llXull\n", static_cast<unsigned long long>(fp));
-			Logger::WriteMessage(msg);
-			Assert::IsTrue(LightLevelKernel::HeaderGlsl().find("light_level_lut_fetch") != std::string::npos, L"the header carries the LUT fetch");
-			Assert::IsTrue(LightLevelKernel::BodyGlsl().find("ll_prev") != std::string::npos &&
-				LightLevelKernel::BodyGlsl().find("ll_out") != std::string::npos, L"the body reads the previous frame and writes the block");
-			Assert::IsTrue(kPinned == 0ull || fp == kPinned, L"the P12 pass GLSL changed: re-pin deliberately");
 		}
 	};
 }
