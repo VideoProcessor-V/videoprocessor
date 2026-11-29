@@ -72,6 +72,15 @@ namespace Gpu
 		int cellsW = 0;
 		int cellsH = 0;
 		size_t activeRefCount = 0;
+		// TD K reference selector diagnostics (mirror FrameProcessResult; zero / Peaks at the defaults):
+		RefSelectorPolicy refSelectorPolicy = RefSelectorPolicy::Peaks;
+		int selectorWanted = 0;
+		int selectorPicked = 0;
+		std::array<int, static_cast<size_t>(RefSkipReason::Count)> selectorSkipped = {};
+		size_t selfRefsRejected = 0;
+		bool peakTargetFrame = false;
+		size_t peakTargetRefCount = 0;
+		size_t bandMaskedRefSlots = 0;
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
 		size_t focusVetoCells = 0;
@@ -255,6 +264,20 @@ namespace Gpu
 		// TD-OPT-2 Step-0 harness only (mirrors FrameProcessInput::exportCellDiagnostics): read back the per-cell final blind c
 		// and own-cell C_kk into GpuFrameOutput::diagCellC / diagOwnCkk. Off = no extra pass, write, texture or readback.
 		bool exportCellDiagnostics = false;
+
+		// TD K reference selector inputs (mirror FrameProcessInput; read only by RefSelectorPolicy != Peaks). With pre-packed
+		// motion textures only prev peak (slot 0) and next peak (slot 1) have a fixed motion slot: every other selected
+		// candidate is skipped visibly (MotionFieldStandIn), as prevPeak2 is today.
+		GpuReferenceInput nextPeak2;
+		struct GpuNeighbourInput
+		{
+			GpuReferenceInput ref;
+			RefSide side = RefSide::Past;
+			RefKind kind = RefKind::Neighbour;
+			bool crossesCut = false;
+		};
+		std::vector<GpuNeighbourInput> neighbours;
+		int usableLeadE = -1;
 	};
 
 	struct GpuFrameOutput
@@ -280,6 +303,15 @@ namespace Gpu
 		int cellsW = 0;
 		int cellsH = 0;
 		size_t activeRefCount = 0;
+		// TD K reference selector diagnostics (mirror FrameProcessResult; zero / Peaks at the defaults):
+		RefSelectorPolicy refSelectorPolicy = RefSelectorPolicy::Peaks;
+		int selectorWanted = 0;
+		int selectorPicked = 0;
+		std::array<int, static_cast<size_t>(RefSkipReason::Count)> selectorSkipped = {};
+		size_t selfRefsRejected = 0;
+		bool peakTargetFrame = false;
+		size_t peakTargetRefCount = 0;
+		size_t bandMaskedRefSlots = 0;
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
 		size_t focusVetoCells = 0;
@@ -1729,8 +1761,15 @@ namespace Gpu
 					activeTileFracGpu = (std::min)(activeTileFracGpu, lastActiveCellFraction_);
 			}
 			const bool a2eWarmGpu = a2eHistory_.HasValidHistory() || gpuEbHistoryWarm_ || in.hasStepPrior;
+			// TD K item 4 (1:1 TdV2ReferenceEngine): a peak target is capped like a non-reference target, never K=0.
+			const bool peakTargetGpu = cfg_.processPeakFrames && (in.isConfirmedPeak || in.frameRole == QualityPattern::FrameRole::Peak);
+			out.peakTargetFrame = peakTargetGpu;
+			if (peakTargetGpu && standIns != nullptr)
+				standIns->Engage(StandInKind::PeakTargetFrame, "TdV2GpuEngine peak frame processed as a target");
 			const AdaptiveKDecision adaptiveKGpu = ResolveAdaptiveKCap(
-				cfg_, w, h, static_cast<int>(in.frameRole), in.isConfirmedPeak, activeTileFracGpu, coverageAdaptiveState_, a2eWarmGpu);
+				cfg_, w, h,
+				peakTargetGpu ? static_cast<int>(QualityPattern::FrameRole::NonReference) : static_cast<int>(in.frameRole),
+				peakTargetGpu ? false : in.isConfirmedPeak, activeTileFracGpu, coverageAdaptiveState_, a2eWarmGpu);
 			out.activeTileFraction = adaptiveKGpu.activeTileFraction;
 			out.effectiveKCap = adaptiveKGpu.maxExternalRefs;
 			out.auto4k60SingleRefActive = adaptiveKGpu.auto4k60Active;
@@ -1747,13 +1786,101 @@ namespace Gpu
 					standIns->Engage(StandInKind::CoverageAdaptiveKCapped, "active-tile coverage hysteresis K=2->1 cap");
 			}
 
+			// TD K: a reference that is the target frame itself (sequence or texture identity) is never used.
+			auto isSelfGpuRef = [&](const GpuReferenceInput& r) -> bool
+			{
+				return (r.cleanSeq != kInvalidBandRingSeq && r.cleanSeq == in.seq) ||
+				       (r.cleanTex != nullptr && (r.cleanTex == in.receivedYTex || r.cleanTex == in.cleanYTex));
+			};
+			auto rejectSelfGpu = [&](const GpuReferenceInput& r, const char* what) -> bool
+			{
+				if (r.cleanTex == nullptr || !isSelfGpuRef(r))
+					return false;
+				++out.selfRefsRejected;
+				++out.selectorSkipped[static_cast<size_t>(RefSkipReason::Self)];
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::RefSelectorCandidateSkipped, what);
+				return true;
+			};
+			const bool selectorGpu = cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && cfg_.refSelectorPolicy < RefSelectorPolicy::Count;
+			out.refSelectorPolicy = cfg_.refSelectorPolicy;
+			if (cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && standIns != nullptr)
+				standIns->Engage(StandInKind::RefSelectorActive, RefSelectorPolicyToken(cfg_.refSelectorPolicy));
+
+			if (!effectiveCut && adaptiveKGpu.maxExternalRefs > 0 && selectorGpu)
+			{
+				// TD K selector (TdV2RefSelector.h, 1:1 with TdV2ReferenceEngine), GPU slot cap kMaxGpuRefs (K <= 3).
+				std::vector<RefCandidate> cands;
+				std::vector<const GpuReferenceInput*> candRef;
+				auto addCand = [&](const GpuReferenceInput& r, int source, RefRole role, RefSide side, RefKind kind, bool cut)
+				{
+					RefCandidate c;
+					c.present = (r.cleanTex != nullptr);
+					c.role = role;
+					c.side = side;
+					c.kind = kind;
+					c.span = r.frameSpan < 1 ? 1 : r.frameSpan;
+					c.crossesCut = cut;
+					c.isSelf = c.present && isSelfGpuRef(r);
+					c.identity = r.cleanTex;
+					c.source = source;
+					cands.push_back(c);
+					candRef.push_back(&r);
+				};
+				addCand(in.prevPeak, kRefSourcePrevPeak, RefRole::PrevPeak, RefSide::Past, RefKind::Peak, false);
+				addCand(in.nextPeak, kRefSourceNextPeak, RefRole::NextPeak, RefSide::Future, RefKind::Peak, false);
+				addCand(in.prevPeak2, kRefSourcePrevPeak2, RefRole::PrevPeak2, RefSide::Past, RefKind::Peak, false);
+				addCand(in.nextPeak2, kRefSourceNextPeak2, RefRole::NextPeak2, RefSide::Future, RefKind::Peak, false);
+				for (size_t i = 0; i < in.neighbours.size(); ++i)
+				{
+					const GpuFrameInput::GpuNeighbourInput& nb = in.neighbours[i];
+					addCand(nb.ref, kRefSourceNeighbour0 + static_cast<int>(i),
+						nb.side == RefSide::Past ? RefRole::PastNeighbour : RefRole::FutureNeighbour, nb.side, nb.kind, nb.crossesCut);
+				}
+				const bool anyCap = adaptiveKGpu.auto4k60Active || adaptiveKGpu.roleAdaptiveReduced || adaptiveKGpu.coverageAdaptiveCapped;
+				const int kCap = (std::min)(anyCap ? adaptiveKGpu.maxExternalRefs : kMaxBlendRefs, kMaxGpuRefs);
+				const RefSelection sel = SelectReferences(cfg_.refSelectorPolicy, cands, MakeRefSelectorLimits(cfg_, in.usableLeadE, kCap));
+				out.selectorWanted = sel.wanted;
+				for (size_t r = 0; r < sel.skipped.size(); ++r)
+					out.selectorSkipped[r] += sel.skipped[r];
+				out.selfRefsRejected += static_cast<size_t>(sel.skipped[static_cast<size_t>(RefSkipReason::Self)]);
+				if (sel.SkippedVisible() > 0 && standIns != nullptr)
+					standIns->Engage(StandInKind::RefSelectorCandidateSkipped, sel.firstReason.c_str());
+				if (!anyCap && sel.skipped[static_cast<size_t>(RefSkipReason::SlotsFull)] > 0 && standIns != nullptr)
+					standIns->Engage(StandInKind::TierSteppedDown, "TdV2GpuEngine 3-ref slot cap: 4th selected ref omitted");
+				for (int si = 0; si < sel.count; ++si)
+				{
+					const int ci = sel.pick[static_cast<size_t>(si)];
+					const RefCandidate& c = cands[static_cast<size_t>(ci)];
+					const GpuReferenceInput& r = *candRef[static_cast<size_t>(ci)];
+					int slot = -1;
+					if (hasPrepackedMotion)
+					{
+						// H5 fixed-slot contract: only prev peak (0) and next peak (1) have a pre-packed motion slot.
+						slot = (c.source == kRefSourcePrevPeak) ? 0 : ((c.source == kRefSourceNextPeak) ? 1 : -1);
+						if (slot < 0)
+						{
+							++out.motionStandInRefs;
+							if (standIns != nullptr)
+								standIns->Engage(StandInKind::MotionFieldStandIn, "ProcessFrameGpu pre-packed motionVecTex has no fixed slot for this selected ref; skipped");
+							continue;
+						}
+					}
+					else
+					{
+						slot = pickUnusedSlot(0, 1, 2);
+					}
+					if (tryAddGpuRef(r.cleanTex, false, slot, static_cast<int>(c.role), r.motion, r.isExactCopyOfCurrent, r.ResolvedCameraHomography(), r.focusConfidence, r.cleanSeq, c.span))
+						++out.selectorPicked;
+				}
+			}
 			if (!effectiveCut && adaptiveKGpu.maxExternalRefs > 0)
 			{
-				if (in.prevPeak.cleanTex != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKGpu.maxExternalRefs)
+				if (!selectorGpu && in.prevPeak.cleanTex != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKGpu.maxExternalRefs && !rejectSelfGpu(in.prevPeak, "prev peak: the frame itself"))
 					tryAddGpuRef(in.prevPeak.cleanTex, false, 0, 0, in.prevPeak.motion, in.prevPeak.isExactCopyOfCurrent, in.prevPeak.ResolvedCameraHomography(), in.prevPeak.focusConfidence, in.prevPeak.cleanSeq, in.prevPeak.frameSpan);
-				if (in.nextPeak.cleanTex != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKGpu.maxExternalRefs)
+				if (!selectorGpu && in.nextPeak.cleanTex != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKGpu.maxExternalRefs && !rejectSelfGpu(in.nextPeak, "next peak: the frame itself"))
 					tryAddGpuRef(in.nextPeak.cleanTex, false, 1, 1, in.nextPeak.motion, in.nextPeak.isExactCopyOfCurrent, in.nextPeak.ResolvedCameraHomography(), in.nextPeak.focusConfidence, in.nextPeak.cleanSeq, in.nextPeak.frameSpan);
-				if (in.prevPeak2.cleanTex != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKGpu.maxExternalRefs)
+				if (!selectorGpu && in.prevPeak2.cleanTex != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKGpu.maxExternalRefs && !rejectSelfGpu(in.prevPeak2, "prev peak 2: the frame itself"))
 				{
 					if (hasPrepackedMotion)
 					{
@@ -1807,6 +1934,8 @@ namespace Gpu
 			}
 
 			out.activeRefCount = refSpecs.size();
+			if (peakTargetGpu)
+				out.peakTargetRefCount = refSpecs.size();
 
 			// Shared zero-copy passthrough helper for seed/cut (no refs) and invalid A2 step-prior early closure:
 			// copies curClean into carryCleanTex_ + caller output targets and zeroes cell targets cleanly (ZERO ScratchArena).
@@ -2063,6 +2192,8 @@ namespace Gpu
 			p.stepCameraHomography = in.stepCameraHomography;
 			p.isPulldownRepeat = in.isPulldownRepeat;
 			p.anchoredCarryRefIdx = anchoredCarryRefIdx;
+			// TD K item 3 (1:1 TdV2ReferenceEngine): per-band slot mask for Pass 1 (gk = 0 on masked (slot, band)).
+			p.bandSlotMask = BandSlotMaskFor(refSpecs, out.bandMaskedRefSlots, standIns);
 			p.hasAnchorComposedMotion = in.hasAnchorComposedMotion;
 			p.anchorComposedMotion = in.hasAnchorComposedMotion ? &in.anchorComposedMotion : nullptr;
 			p.hasDirectPeakToPeakMotion = in.hasDirectPeakToPeakMotion;
@@ -2465,8 +2596,15 @@ namespace Gpu
 				activeTileFracCpu = static_cast<double>(actC) / static_cast<double>(numCells);
 			}
 			const bool a2eWarmCpu = a2eHistory_.HasValidHistory() || in.hasStepPrior;
+			// TD K item 4 (1:1 TdV2ReferenceEngine): a peak target is capped like a non-reference target, never K=0.
+			const bool peakTargetCpu = cfg_.processPeakFrames && (in.isConfirmedPeak || in.frameRole == QualityPattern::FrameRole::Peak);
+			res.peakTargetFrame = peakTargetCpu;
+			if (peakTargetCpu && standIns != nullptr)
+				standIns->Engage(StandInKind::PeakTargetFrame, "TdV2GpuEngine peak frame processed as a target");
 			const AdaptiveKDecision adaptiveKCpu = ResolveAdaptiveKCap(
-				cfg_, w, h, static_cast<int>(in.frameRole), in.isConfirmedPeak, activeTileFracCpu, coverageAdaptiveState_, a2eWarmCpu);
+				cfg_, w, h,
+				peakTargetCpu ? static_cast<int>(QualityPattern::FrameRole::NonReference) : static_cast<int>(in.frameRole),
+				peakTargetCpu ? false : in.isConfirmedPeak, activeTileFracCpu, coverageAdaptiveState_, a2eWarmCpu);
 			res.activeTileFraction = adaptiveKCpu.activeTileFraction;
 			res.effectiveKCap = adaptiveKCpu.maxExternalRefs;
 			res.auto4k60SingleRefActive = adaptiveKCpu.auto4k60Active;
@@ -2483,13 +2621,85 @@ namespace Gpu
 					standIns->Engage(StandInKind::CoverageAdaptiveKCapped, "active-tile coverage hysteresis K=2->1 cap");
 			}
 
+			// TD K: a reference that is the target frame itself (sequence or plane identity) is never used (1:1 CPU engine).
+			auto isSelfCpuRef = [&](const ReferenceInput& r) -> bool
+			{
+				return (r.sourceSeq != ReferenceInput::kUnknownRefSeq && r.sourceSeq == in.seq) ||
+				       (r.cleanPlane != nullptr && (r.cleanPlane == &in.receivedY || r.cleanPlane == &in.cleanY));
+			};
+			auto rejectSelfCpu = [&](const ReferenceInput& r, const char* what) -> bool
+			{
+				if (r.cleanPlane == nullptr || !isSelfCpuRef(r))
+					return false;
+				++res.selfRefsRejected;
+				++res.selectorSkipped[static_cast<size_t>(RefSkipReason::Self)];
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::RefSelectorCandidateSkipped, what);
+				return true;
+			};
+			const bool selectorCpu = cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && cfg_.refSelectorPolicy < RefSelectorPolicy::Count;
+			res.refSelectorPolicy = cfg_.refSelectorPolicy;
+			if (cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && standIns != nullptr)
+				standIns->Engage(StandInKind::RefSelectorActive, RefSelectorPolicyToken(cfg_.refSelectorPolicy));
+
+			if (!effectiveCut && adaptiveKCpu.maxExternalRefs > 0 && selectorCpu)
+			{
+				// TD K selector (TdV2RefSelector.h, 1:1 with TdV2ReferenceEngine), GPU slot cap kMaxGpuRefs (K <= 3).
+				std::vector<RefCandidate> cands;
+				std::vector<const ReferenceInput*> candRef;
+				auto addCand = [&](const ReferenceInput& r, int source, RefRole role, RefSide side, RefKind kind, bool cut)
+				{
+					RefCandidate c;
+					c.present = (r.cleanPlane != nullptr);
+					c.role = role;
+					c.side = side;
+					c.kind = kind;
+					c.span = r.frameSpan < 1 ? 1 : r.frameSpan;
+					c.crossesCut = cut;
+					c.isSelf = c.present && isSelfCpuRef(r);
+					c.identity = r.cleanPlane;
+					c.source = source;
+					cands.push_back(c);
+					candRef.push_back(&r);
+				};
+				addCand(in.prevPeak, kRefSourcePrevPeak, RefRole::PrevPeak, RefSide::Past, RefKind::Peak, false);
+				addCand(in.nextPeak, kRefSourceNextPeak, RefRole::NextPeak, RefSide::Future, RefKind::Peak, false);
+				addCand(in.prevPeak2, kRefSourcePrevPeak2, RefRole::PrevPeak2, RefSide::Past, RefKind::Peak, false);
+				addCand(in.nextPeak2, kRefSourceNextPeak2, RefRole::NextPeak2, RefSide::Future, RefKind::Peak, false);
+				for (size_t i = 0; i < in.neighbours.size(); ++i)
+				{
+					const FrameProcessInput::NeighbourInput& nb = in.neighbours[i];
+					addCand(nb.ref, kRefSourceNeighbour0 + static_cast<int>(i),
+						nb.side == RefSide::Past ? RefRole::PastNeighbour : RefRole::FutureNeighbour, nb.side, nb.kind, nb.crossesCut);
+				}
+				const bool anyCap = adaptiveKCpu.auto4k60Active || adaptiveKCpu.roleAdaptiveReduced || adaptiveKCpu.coverageAdaptiveCapped;
+				const int kCap = (std::min)(anyCap ? adaptiveKCpu.maxExternalRefs : kMaxBlendRefs, kMaxGpuRefs);
+				const RefSelection sel = SelectReferences(cfg_.refSelectorPolicy, cands, MakeRefSelectorLimits(cfg_, in.usableLeadE, kCap));
+				res.selectorWanted = sel.wanted;
+				for (size_t r = 0; r < sel.skipped.size(); ++r)
+					res.selectorSkipped[r] += sel.skipped[r];
+				res.selfRefsRejected += static_cast<size_t>(sel.skipped[static_cast<size_t>(RefSkipReason::Self)]);
+				if (sel.SkippedVisible() > 0 && standIns != nullptr)
+					standIns->Engage(StandInKind::RefSelectorCandidateSkipped, sel.firstReason.c_str());
+				if (!anyCap && sel.skipped[static_cast<size_t>(RefSkipReason::SlotsFull)] > 0 && standIns != nullptr)
+					standIns->Engage(StandInKind::TierSteppedDown, "TdV2GpuEngine 3-ref slot cap: 4th selected ref omitted");
+				for (int si = 0; si < sel.count; ++si)
+				{
+					const int ci = sel.pick[static_cast<size_t>(si)];
+					const RefCandidate& c = cands[static_cast<size_t>(ci)];
+					const ReferenceInput& r = *candRef[static_cast<size_t>(ci)];
+					const int slot = pickUnusedSlot(0, 1, 2);
+					if (tryAddRefSpec(r.cleanPlane, false, slot, static_cast<int>(c.role), r.motion, r.isExactCopyOfCurrent, r.ResolvedCameraHomography(), nullptr, r.focusConfidence, c.span))
+						++res.selectorPicked;
+				}
+			}
 			if (!effectiveCut && adaptiveKCpu.maxExternalRefs > 0)
 			{
-				if (in.prevPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKCpu.maxExternalRefs)
+				if (!selectorCpu && in.prevPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKCpu.maxExternalRefs && !rejectSelfCpu(in.prevPeak, "prev peak: the frame itself"))
 					tryAddRefSpec(in.prevPeak.cleanPlane, false, 0, 0, in.prevPeak.motion, in.prevPeak.isExactCopyOfCurrent, in.prevPeak.ResolvedCameraHomography(), nullptr, in.prevPeak.focusConfidence, in.prevPeak.frameSpan);
-				if (in.nextPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKCpu.maxExternalRefs)
+				if (!selectorCpu && in.nextPeak.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKCpu.maxExternalRefs && !rejectSelfCpu(in.nextPeak, "next peak: the frame itself"))
 					tryAddRefSpec(in.nextPeak.cleanPlane, false, 1, 1, in.nextPeak.motion, in.nextPeak.isExactCopyOfCurrent, in.nextPeak.ResolvedCameraHomography(), nullptr, in.nextPeak.focusConfidence, in.nextPeak.frameSpan);
-				if (in.prevPeak2.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKCpu.maxExternalRefs)
+				if (!selectorCpu && in.prevPeak2.cleanPlane != nullptr && static_cast<int>(refSpecs.size()) < adaptiveKCpu.maxExternalRefs && !rejectSelfCpu(in.prevPeak2, "prev peak 2: the frame itself"))
 				{
 					const int p2Slot = pickUnusedSlot(1, 2, 0);
 					tryAddRefSpec(in.prevPeak2.cleanPlane, false, p2Slot, static_cast<int>(RefRole::PrevPeak2), in.prevPeak2.motion, in.prevPeak2.isExactCopyOfCurrent, in.prevPeak2.ResolvedCameraHomography(), nullptr, in.prevPeak2.focusConfidence, in.prevPeak2.frameSpan);
@@ -2533,6 +2743,8 @@ namespace Gpu
 			const std::vector<uint8_t>* effFaceMask = (faceMaskOverride != nullptr) ? faceMaskOverride : Detail::TryGetFaceMask(in);
 
 			res.activeRefCount = refSpecs.size();
+			if (peakTargetCpu)
+				res.peakTargetRefCount = refSpecs.size();
 
 			// First frame / cut frame with no references: seed ONLY carryCleanTex_ directly (0 dispatches, 0 scratch).
 			// MEDIUM-1: Never overwrite carryCleanTex_ on a 3:2 pulldown repeat!
@@ -2780,6 +2992,8 @@ namespace Gpu
 			p.stepCameraHomography = in.stepCameraHomography;
 			p.isPulldownRepeat = in.isPulldownRepeat;
 			p.anchoredCarryRefIdx = anchoredCarryRefIdx;
+			// TD K item 3 (1:1 TdV2ReferenceEngine): per-band slot mask for Pass 1 (gk = 0 on masked (slot, band)).
+			p.bandSlotMask = BandSlotMaskFor(refSpecs, res.bandMaskedRefSlots, standIns);
 			p.hasAnchorComposedMotion = in.hasAnchorComposedMotion;
 			p.anchorComposedMotion = in.hasAnchorComposedMotion ? &in.anchorComposedMotion : nullptr;
 			p.hasDirectPeakToPeakMotion = in.hasDirectPeakToPeakMotion;
@@ -3234,6 +3448,50 @@ namespace Gpu
 			const std::vector<double>* focusConfidence = nullptr;
 		};
 
+		// TD K helpers (role + span uniform encoding for the generalised A1 partner).
+		static bool AnyNonLegacyRole(const std::vector<ActiveRefSpec>& specs)
+		{
+			for (const ActiveRefSpec& sp : specs)
+				if (sp.refRole > static_cast<int>(RefRole::Carry))
+					return true;
+			return false;
+		}
+		int BandSlotMaskFor(const std::vector<ActiveRefSpec>& specs, size_t& maskedCount, StandInRegistry* standIns) const
+		{
+			const int K = static_cast<int>(specs.size());
+			if (!BandRefMaskingActive(cfg_, K))
+				return 511;
+			RefRole roles[kMaxGpuRefs] = {};
+			for (int k = 0; k < K && k < kMaxGpuRefs; ++k)
+				roles[k] = static_cast<RefRole>(specs[static_cast<size_t>(k)].refRole);
+			int mask = 0;
+			bool anyMasked = false;
+			for (int b = 0; b < 3; ++b)
+			{
+				const int allowed = BandAllowedSlotMask(cfg_, b, roles, (std::min)(K, kMaxGpuRefs));
+				for (int k = 0; k < kMaxGpuRefs; ++k)
+				{
+					if (k >= K || (allowed & (1 << k)) != 0)
+						mask |= (1 << (3 * b + k));
+					else
+					{
+						++maskedCount;
+						anyMasked = true;
+					}
+				}
+			}
+			if (anyMasked && standIns != nullptr)
+				standIns->Engage(StandInKind::BandRefCountActive, "TdV2GpuEngine per-band reference count / neighbours off H");
+			return mask;
+		}
+		static float EncodeRoleUniform(int role, int frameSpan, bool withSpan)
+		{
+			if (!withSpan)
+				return static_cast<float>(role);
+			const int span = frameSpan < 1 ? 1 : (frameSpan > 255 ? 255 : frameSpan);
+			return static_cast<float>(role + 16 * span);
+		}
+
 		struct CoreDispatchParams
 		{
 			uint64_t seq = 0;
@@ -3277,6 +3535,7 @@ namespace Gpu
 			Homography3x3 stepCameraHomography{};   // TD-ANCHOR-H: this frame's P7 step (a re-anchor keeps the chain only when valid)
 			bool isPulldownRepeat = false;
 			int anchoredCarryRefIdx = -1;
+			int bandSlotMask = 511;               // TD K item 3: bits 0-2 L, 3-5 M, 6-8 H per slot (511 = today)
 			bool hasAnchorComposedMotion = false;
 			const CellMotionField* anchorComposedMotion = nullptr;
 			bool hasDirectPeakToPeakMotion = false;
@@ -4032,9 +4291,12 @@ namespace Gpu
 			const float uRefMotionSlot0 = (K > 0) ? static_cast<float>(refSpecs[0].motionSlot) : 0.0f;
 			const float uRefMotionSlot1 = (K > 1) ? static_cast<float>(refSpecs[1].motionSlot) : 0.0f;
 			const float uRefMotionSlot2 = (K > 2) ? static_cast<float>(refSpecs[2].motionSlot) : 2.0f;
-			const float uRefRole0 = (K > 0) ? static_cast<float>(refSpecs[0].refRole) : 0.0f;
-			const float uRefRole1 = (K > 1) ? static_cast<float>(refSpecs[1].refRole) : 1.0f;
-			const float uRefRole2 = (K > 2) ? static_cast<float>(refSpecs[2].refRole) : 2.0f;
+			// TD K: with a role outside 0..3 in the set, each role carries its frame span (role + 16 * span) for the generalised
+			// A1 partner (td_ref_span); today's roles stay plain (byte-identical uniforms).
+			const bool encodeRoleSpan = AnyNonLegacyRole(refSpecs);
+			const float uRefRole0 = (K > 0) ? EncodeRoleUniform(refSpecs[0].refRole, refSpecs[0].frameSpan, encodeRoleSpan) : 0.0f;
+			const float uRefRole1 = (K > 1) ? EncodeRoleUniform(refSpecs[1].refRole, refSpecs[1].frameSpan, encodeRoleSpan) : 1.0f;
+			const float uRefRole2 = (K > 2) ? EncodeRoleUniform(refSpecs[2].refRole, refSpecs[2].frameSpan, encodeRoleSpan) : 2.0f;
 			const float uExactCopy0 = (K > 0 && refSpecs[0].isExactCopy) ? 1.0f : 0.0f;
 			const float uExactCopy1 = (K > 1 && refSpecs[1].isExactCopy) ? 1.0f : 0.0f;
 			const float uExactCopy2 = (K > 2 && refSpecs[2].isExactCopy) ? 1.0f : 0.0f;
@@ -4109,8 +4371,10 @@ namespace Gpu
 					VpvGpu::Sampled("fast_object_mask", fastObjBind),
 					VpvGpu::Storage("motion_gate", sc.motionGate)
 				};
-				pl_shader_var v[12] = {
+				const float uBandSlotMask = static_cast<float>(p.bandSlotMask);
+				pl_shader_var v[13] = {
 					VpvGpu::Var("u_k", &uK),
+					VpvGpu::Var("u_band_slot_mask", &uBandSlotMask),
 					VpvGpu::Var("u_ref_motion_slot_0", &uRefMotionSlot0),
 					VpvGpu::Var("u_ref_motion_slot_1", &uRefMotionSlot1),
 					VpvGpu::Var("u_ref_motion_slot_2", &uRefMotionSlot2),
@@ -4123,7 +4387,7 @@ namespace Gpu
 					VpvGpu::Var("u_enable_traj_dilation", &uEnableTrajDilation),
 					VpvGpu::Var("u_has_fast_obj_mask", &uHasFastObjMask)
 				};
-				if (!runPass("td_v2_p1_motion_gate", hdr, Shaders::kPass1MotionGate, d, 4, v, 12,
+				if (!runPass("td_v2_p1_motion_gate", hdr, Shaders::kPass1MotionGate, d, 4, v, 13,
 				             Detail::GroupsFor(K * cw, 16), Detail::GroupsFor(ch, 16), 16, 16))
 				{
 					resetCarryIfActive();
@@ -6011,8 +6275,26 @@ namespace Gpu
 						bool anyRefLacksA1Partner = (K == 1);
 						if (!anyRefLacksA1Partner)
 						{
+							const bool generalPartner = AnyNonLegacyRole(refSpecs);
+							RefRole gRoles[kMaxGpuRefs] = {};
+							int gSpans[kMaxGpuRefs] = {};
+							for (int j = 0; j < K && j < kMaxGpuRefs; ++j)
+							{
+								gRoles[j] = static_cast<RefRole>(refSpecs[static_cast<size_t>(j)].refRole);
+								gSpans[j] = refSpecs[static_cast<size_t>(j)].frameSpan;
+							}
 							for (int k = 0; k < K; ++k)
 							{
+								if (generalPartner)
+								{
+									// TD K: the generalised rule (TdV2RefSelector.h), as td_general_a1_partner in Pass 2B.
+									if (GeneralA1Partner(gRoles, gSpans, (std::min)(K, kMaxGpuRefs), k, (1 << K) - 1) < 0)
+									{
+										anyRefLacksA1Partner = true;
+										break;
+									}
+									continue;
+								}
 								const int myRole = refSpecs[static_cast<size_t>(k)].refRole;
 								bool foundPartner = false;
 								for (int j = 0; j < K; ++j)

@@ -5138,6 +5138,11 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					out.pulldownRepeatSkipped = true;
 				if (!effectiveCut && !fableChromaHeld)
 				{
+					// TD K item 7: the chroma selector (SameAsLuma) runs on the CPU chroma engine; the GPU chroma engine keeps the
+					// peaks and says so visibly (open item: GPU chroma candidates beyond prev / next peak).
+					if (cfg_.chromaRefSelectorPolicy == ChromaRefSelectorPolicy::SameAsLuma &&
+					    cfg_.refSelectorPolicy != RefSelectorPolicy::Peaks && standIns != nullptr)
+						standIns->Engage(StandInKind::RefSelectorCandidateSkipped, "chroma GPU: luma selector not on the GPU chroma engine; peaks used");
 					tryAddRef(in.prevPeak, 0, 0);
 					tryAddRef(in.nextPeak, 1, 1);
 					// H2: Wire persistent GPU chroma anchor bank cleanly into refSpecs (RefRole::PrevPeak2) BEFORE any snapshot overwrite!
@@ -5888,8 +5893,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Sampled("fast_object_mask", fastObjBind),
 					VpvGpu::Storage("motion_gate", sc.motionGate)
 				};
-				pl_shader_var vmg[12] = {
+				const float uBandSlotMaskC = 511.0f; // TD K: chroma keeps every slot on every band (luma-only per-band count)
+				pl_shader_var vmg[13] = {
 					VpvGpu::Var("u_k", &uK),
+					VpvGpu::Var("u_band_slot_mask", &uBandSlotMaskC),
 					VpvGpu::Var("u_ref_motion_slot_0", &uRefSlot0),
 					VpvGpu::Var("u_ref_motion_slot_1", &uRefSlot1),
 					VpvGpu::Var("u_ref_motion_slot_2", &uRefSlot2),
@@ -5902,7 +5909,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_enable_traj_dilation", &uEnableTrajDilation),
 					VpvGpu::Var("u_has_fast_obj_mask", &uHasFastObjMask)
 				};
-				if (!runPass("td_v2_c1_motion_gate", mgHdr, Shaders::kPass1MotionGate, dmg, 4, vmg, 12,
+				if (!runPass("td_v2_c1_motion_gate", mgHdr, Shaders::kPass1MotionGate, dmg, 4, vmg, 13,
 				             Detail::GroupsFor(K * cw, 16), Detail::GroupsFor(ch, 16), 16, 16))
 				{
 					return failVisible("td_v2_c1_motion_gate dispatch failed", StandInKind::GpuDispatchFailed);

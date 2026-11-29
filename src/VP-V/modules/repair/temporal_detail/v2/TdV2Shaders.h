@@ -517,6 +517,11 @@ float reliability = selfConf * selfFbGate;
 float gateL = ((selfCls == TD_CLS_OBJECT) ? speedGateLM : 1.0) * reliability;
 float gateMH = ((selfCls == TD_CLS_DYN_TEX) ? 0.0 : speedGateLM) * reliability;
 float gateH = ((selfCls == TD_CLS_DYN_TEX) ? 0.0 : speedGateH) * reliability;
+// TD K item 3: per-band slot mask (bits 0-2 L, 3-5 M, 6-8 H for slot rk; 511 = every slot on every band = today).
+int bandSlotMask = int(round(u_band_slot_mask));
+if (((bandSlotMask >> rk) & 1) == 0) gateL = 0.0;
+if (((bandSlotMask >> (3 + rk)) & 1) == 0) gateMH = 0.0;
+if (((bandSlotMask >> (6 + rk)) & 1) == 0) gateH = 0.0;
 imageStore(motion_gate, gid, vec4(gateL, gateMH, 0.0, gateH));
 )GLSL";
 
@@ -2920,11 +2925,18 @@ bool td_is_exact_copy(int k)
     return u_exact_copy_2 > 0.5;
 }
 
+// TD K: u_ref_role_k = role (0..6) + 16 * frameSpan when a role outside 0..3 is in the set (else the plain role, today).
 int td_ref_role(int k)
 {
-    if (k == 0) return int(round(u_ref_role_0));
-    if (k == 1) return int(round(u_ref_role_1));
-    return int(round(u_ref_role_2));
+    if (k == 0) return int(round(u_ref_role_0)) & 15;
+    if (k == 1) return int(round(u_ref_role_1)) & 15;
+    return int(round(u_ref_role_2)) & 15;
+}
+
+int td_ref_span(int k)
+{
+    float u = (k == 0) ? u_ref_role_0 : ((k == 1) ? u_ref_role_1 : u_ref_role_2);
+    return max(1, int(round(u)) >> 4);
 }
 
 int td_p2b_motion_slot(int rk)
@@ -2996,8 +3008,53 @@ float td_subpixel_h_atten_bias(vec2 mvP, vec2 mvQ, float curHVar, float grainHVa
 // Canonical RefRole numbering matching TdV2Config.h: 0=PrevPeak, 1=NextPeak, 2=PrevPeak2, 3=Carry.
 // Carry (role == 3) NEVER instruments another reference in A1 (shares recursive past error).
 // Any reference cleared in activeMask (motionGate <= 0, drift-barred, or held-out-rejected) is strictly excluded.
+// TD K item 2 (mirrors TdV2RefSelector.h GeneralA1Partner): opposite side first, then the same side further, then nearer;
+// peaks before any-type neighbours; Carry (3) never a partner; a Carry target takes the future side only.
+int td_role_side(int r)
+{
+    return (r == 1 || r == 4 || r == 6) ? 1 : 0;
+}
+
+int td_general_a1_partner(int K, int k, int activeMask)
+{
+    int my = td_ref_role(k);
+    int mySide = td_role_side(my);
+    int mySpan = td_ref_span(k);
+    int best = -1;
+    int bestKey = 2147483647;
+    for (int j = 0; j < K; ++j)
+    {
+        if (j == k || (activeMask & (1 << j)) == 0) continue;
+        int o = td_ref_role(j);
+        if (o == 3) continue;
+        int oSide = td_role_side(o);
+        int oSpan = td_ref_span(j);
+        int tier = 2;
+        if (my == 3)
+        {
+            if (oSide != 1) continue;
+            tier = 0;
+        }
+        else if (oSide != mySide) tier = 0;
+        else if (oSpan > mySpan) tier = 1;
+        int kindRank = (o == 5 || o == 6) ? 1 : 0;
+        int key = tier * 100000 + kindRank * 10000 + min(oSpan, 9999);
+        if (key < bestKey)
+        {
+            bestKey = key;
+            best = j;
+        }
+    }
+    return best;
+}
+
 int td_find_independent_a1_partner_masked(int K, int k, int activeMask)
 {
+    bool legacyRoles = td_ref_role(k) <= 3;
+    for (int j = 0; j < K; ++j)
+        if (j != k && (activeMask & (1 << j)) != 0 && td_ref_role(j) > 3) legacyRoles = false;
+    if (!legacyRoles)
+        return td_general_a1_partner(K, k, activeMask);
     int myRole = td_ref_role(k);
     int primary = -1;
     int secondary = -1;
