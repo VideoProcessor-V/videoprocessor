@@ -2018,6 +2018,7 @@ namespace VideoProcessorTest
 			// 4. Kernel fits on a 1080 Catmull-Rom upscale coded q3 (not identified in the scenario).
 			const int cat = AddUpscale(st, c.yacht, 80, 0.5, kCatmull, 3.0);
 			const int cat0 = AddUpscale(st, c.yacht, 80, 0.5, kCatmull, 0.0);
+			int cat0Accepted = 0;   // W6 fix B2 (waiver-full part 00 item 1, ce118a926): non-vacuity of the accepted-fit rule
 			for (const int id : { cat, cat0 })
 			{
 				int base = 0;
@@ -2036,11 +2037,19 @@ namespace VideoProcessorTest
 						fit.bestResidual, fit.secondResidual, KernelInverse::Accept(fit, KernelInverse::FloorCodes(10, 10)) ? 1 : 0, KernelInverse::FloorCodes(10, 10), res.c_str());
 					Logger::WriteMessage(line);
 					Assert::IsTrue(fit.residuals.size() == KernelInverse::Candidates().size(), L"a kernel fit reports one residual per candidate");
+					// Restored (72e5ff074, dropped by ce118a926): best <= runner-up holds on every fit, ties included.
+					Assert::IsTrue(fit.best >= 0 && fit.bestResidual <= fit.secondResidual, L"a kernel fit names a best candidate no worse than the runner-up");
 					// Kernels may tie at the floor (soft pictures), so an unaccepted fit says nothing; an accepted one names Catmull-Rom.
 					if (KernelInverse::Accept(fit, KernelInverse::FloorCodes(10, 10)))
+					{
 						Assert::AreEqual(KernelInverse::Find("bicubic C0.5 (Catmull-Rom)"), fit.best, L"an accepted fit of a Catmull-Rom upscale names Catmull-Rom");
+						if (id == cat0) ++cat0Accepted;
+					}
 				}
 			}
+			// The uncoded Catmull-Rom upscale is the one the fit must identify: at least one of its tiles is accepted (as Catmull-Rom,
+			// above), so the accepted-fit rule is never vacuous.
+			Assert::IsTrue(cat0Accepted >= 1, L"at least one uncoded Catmull-Rom tile fit is accepted (the kernel inverse identifies it)");
 		}
 
 
