@@ -25,7 +25,7 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace VideoProcessorTest
 {
-	TEST_CLASS(P1GpuFillTests)
+	TEST_CLASS(P1FillLawTests)
 	{
 	public:
 		TEST_METHOD(Unorm16KernelEqualsTheCpuLawAtEveryBitDepth)

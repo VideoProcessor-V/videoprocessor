@@ -194,7 +194,7 @@ All new GPU hardware tests use `HardwarePrerequisites::RequireOrSkip(Kind::Gpu)`
    - `OutputFinishSegment::RunDitherNeedGpu` declares VRAM to `VramUsers` (`kUserDitherNeed`) and withdraws it on `ReleaseGpu`.
 3. **Stale / absent product & automatic recovery** (`DitherNeedSeamTests` + `DitherNeedWarpTests`):
    - Missing P10, missing P11, missing P12 LUT, stale product (`age > kMaxProductAgeSeconds`), mismatched grid, degenerate crop, and unsupported domain each produce `Unavailable`, engage `FallbackCatalog::DitherNeed` with the exact missing-bit text, increment `framesUnavailable` (and `framesStale` when stale), leave `BlockPass::Current() == nullptr` and `HookGuard` unbound, and recover automatically with `decision.reset == true` on the next valid frame.
-4. **G6 Entrance live-fill & GPU demand raise** (`SkeletonModuleTests` + `AnalysisLaneGpuHookTests`):
+4. **G6 Entrance live-fill & GPU demand raise** (`SkeletonModuleTests` + `AnalysisLaneDispatchHookTests`):
    - `OnFrame(FramePhase::Entrance)` invokes `RunDeferredLive(seq)` on the dispatcher, increments `DeferredTotals().run`, and releases `SkeletonGpuLive`.
    - Raising external demand consuming `{ kP10GrainSplit, kP11RegionBlockStats, kP12LightLevel }` creates `SkeletonGpuDispatcher` even when `analysis_lane = off`, whereas LED-only P4 raising demand creates no dispatcher, and `ClearExternalDemand` tears it down cleanly.
    - `LightPrevStateOf(Pending, /*g6LiveDriven=*/true) == LightPrevState::Pending` while legacy non-G6 mode stays `None`.
@@ -211,7 +211,7 @@ All new GPU hardware tests use `HardwarePrerequisites::RequireOrSkip(Kind::Gpu)`
 | `DitherNeedWarpTests` | `modules/output/dither/tests/SigmaDeltaHookTests.cpp` | 11 | >= 13 | >= +2 | CPU (WARP) & `-GpuWarp` |
 | `SigmaDeltaHookTests` | `modules/output/dither/tests/SigmaDeltaHookTests.cpp` | 15 | 15 | 0 | CPU (WARP) & `-GpuWarp` |
 | `SkeletonModuleTests` | `modules/control/skeleton/tests/SkeletonModuleTests.cpp` | existing | existing + >= 2 | >= +2 | CPU |
-| `AnalysisLaneGpuHookTests` | `tests/AnalysisLaneGpuHookTests.cpp` | existing | existing + >= 1 | >= +1 | CPU |
+| `AnalysisLaneDispatchHookTests` | `tests/AnalysisLaneGpuHookTests.cpp` | existing | existing + >= 1 | >= +1 | CPU |
 | `VpvConfigTests` | `modules/control/config/tests/VpvConfigTests.cpp` | existing | existing | 0 | CPU (ConfigTests) |
 | `BetaGpuTests` | `tests/beta_gpu/BetaGpuTests.cpp` | 1 suite (`RunBetaSuite`) | 1 suite (incl. case `(g)`) | 0 | Beta host (377) |
 

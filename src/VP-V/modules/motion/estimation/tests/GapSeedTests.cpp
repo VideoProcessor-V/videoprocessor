@@ -51,10 +51,7 @@ namespace VideoProcessorTest
 
 		// W23-Audit-Fix1 HIGH-1 / G6: Pure-CPU dispatch contract for ExecutePairGlobalGpu with gapSeedCheckTex
 		// (runs D1 first, then conditional gs_check mux).
-		BEGIN_TEST_METHOD_ATTRIBUTE(GapSeedGpuMuxHasZeroBlockingReadbackAndConditionalDispatches)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GapSeedGpuMuxHasZeroBlockingReadbackAndConditionalDispatches)
+		TEST_METHOD(GapSeedDeviceMuxHasZeroBlockingReadbackAndConditionalDispatches)
 		{
 			static const unsigned char kSent[16] = {};
 			pl_tex outVec[2] = { reinterpret_cast<pl_tex>(&kSent[1]), reinterpret_cast<pl_tex>(&kSent[2]) };

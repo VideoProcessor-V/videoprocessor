@@ -239,10 +239,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(size_t(0), caches.HostCountForTesting());
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(GpuSupportsFloat32FboCachesPerLifecycleAndResetsOnRecreateAndSameAddressReuse)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GpuSupportsFloat32FboCachesPerLifecycleAndResetsOnRecreateAndSameAddressReuse)
+		TEST_METHOD(DeviceSupportsFloat32FboCachesPerLifecycleAndResetsOnRecreateAndSameAddressReuse)
 		{
 			CachesResetGuard cacheGuard;
 			g_f32ProbeCalls.store(0, std::memory_order_relaxed);

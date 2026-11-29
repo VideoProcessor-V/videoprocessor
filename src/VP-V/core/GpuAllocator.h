@@ -345,7 +345,7 @@ struct ProductTexLayout {
     //   * an absolute term is at most the declared grid of its shift in EACH axis (absW <= ceil(w / 2^s) and
     //     absH <= ceil(h / 2^s), not only in total bytes): the declaration is the upper bound the governor plans with.
     // fixedBytes of a declaration with an absolute-grid layout are not compared (P12's 16 KB LUT is a texture the kernel holds itself);
-    // the governor still counts them: its ledger is BytesOf(decl.size) per buffer (GpuAllocatorTests::P12FixedBytesAreStillInTheGovernorLedger).
+    // the governor still counts them: its ledger is BytesOf(decl.size) per buffer (VramAllocatorLedgerTests::P12FixedBytesAreStillInTheGovernorLedger).
     bool MatchesDecl(const ProductDecl& decl, Dims d) const
     {
         bool hasAbs = false;

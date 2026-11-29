@@ -184,7 +184,7 @@ Bill's own newlldv heuristic; the settings readers in VP-V's config (WP-18).
 **Test it standalone** (CPU):
 
 ```
-vstest.console.exe x64\Release\VideoProcessor-Test.dll /Platform:x64 /Logger:trx /Tests:HdrInferenceTests,DvIncomingHdrModeTests,DvTunnelHandoffTests,DvTunnelLoopbackTests,DolbyVisionTunnelGpuUnpackReferenceTests,DvSignalL8HoldTests,DvSyntheticCorpusTests,DvHostStageTests
+vstest.console.exe x64\Release\VideoProcessor-Test.dll /Platform:x64 /Logger:trx /Tests:HdrInferenceTests,DvIncomingHdrModeTests,DvTunnelHandoffTests,DvTunnelLoopbackTests,DolbyVisionTunnelUnpackReferenceTests,DvSignalL8HoldTests,DvSyntheticCorpusTests,DvHostStageTests
 ```
 
 GPU (not run by agents): `GpuDolbyVisionUnpack*` in `LibplaceboLutParserTests`, the DV autotest /

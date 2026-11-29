@@ -160,10 +160,7 @@ namespace Route4kTestsNs
 				L"S3-B2: graduated Status::Built scaling.route_4k slot must be wired in EntranceSegment (not a no-op Placeholder)");
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(OffSlotOffOriginalByteIdenticalAndZeroGpuCost)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(OffSlotOffOriginalByteIdenticalAndZeroGpuCost)
+		TEST_METHOD(OffSlotOffOriginalByteIdenticalAndZeroDeviceCost)
 		{
 			Route4k::Config cfg;
 			cfg.mode = Route4k::Mode::Off;

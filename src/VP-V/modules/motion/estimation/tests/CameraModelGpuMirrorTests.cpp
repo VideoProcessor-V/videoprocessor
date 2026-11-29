@@ -24,7 +24,7 @@ namespace VideoProcessorTest
 	using namespace CameraSynth;
 	using namespace CameraGpuSupport;
 
-	TEST_CLASS(CameraModelGpuMirrorTests)
+	TEST_CLASS(CameraModelLabelMirrorTests)
 	{
 	public:
 		TEST_METHOD(MirrorMatchesTheCpuLabelsOnEverySyntheticCase)

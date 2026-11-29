@@ -21,7 +21,7 @@
 //   3. RapidCreateDestroyJoinsCleanlyTenTimes:
 //      10x rapid SkeletonModule create -> real worker threads active -> frames -> GpuReleased -> destroy
 //      with zero hangs, zero contained faults, and clean demand withdrawal.
-//   4. BundleRebuildClearsCodingEvidenceGpuRegistryL03:
+//   4. BundleRebuildClearsCodingEvidenceDeviceRegistryL03:
 //      Verifies Wave 5 carry-forward L-03: dimension-driven Bundle rebuild calls CodingEvidence::GpuRegistry::ClearHost
 //      for the rebuilt host while preserving another host's entries (K#9 isolation).
 // CPU only; every test method tagged Category = Cpu.
@@ -696,10 +696,7 @@ namespace SchedulerNeverDropsTestsNs
 
 		// W6-1 / Wave 5 carry-forward L-03: Bundle rebuild on dimension change clears CodingEvidence::GpuRegistry
 		// for that host (matching resync-era ClearHost) while leaving another host's entries untouched.
-		BEGIN_TEST_METHOD_ATTRIBUTE(BundleRebuildClearsCodingEvidenceGpuRegistryL03)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(BundleRebuildClearsCodingEvidenceGpuRegistryL03)
+		TEST_METHOD(BundleRebuildClearsCodingEvidenceDeviceRegistryL03)
 		{
 			uint64_t clockUs = 1000000ull;
 			TempCfg cfg("");
@@ -791,10 +788,7 @@ namespace SchedulerNeverDropsTestsNs
 		// W6-1 (821a54b8d / TEST-H-01): FrameSeal Era 1 (initial provider bind) MUST preserve frame-1
 		// SkeletonMemo entries (keepFrames >= 1) and CodingEvidence::GpuRegistry entries, whereas Era >= 2
 		// (a genuine resync Indicator era transition) MUST clear both for that host while leaving a second host untouched.
-		BEGIN_TEST_METHOD_ATTRIBUTE(FrameSealEra1PreservesMemoAndGpuRegistryWhileEra2ClearsHost)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(FrameSealEra1PreservesMemoAndGpuRegistryWhileEra2ClearsHost)
+		TEST_METHOD(FrameSealEra1PreservesMemoAndDeviceRegistryWhileEra2ClearsHost)
 		{
 			uint64_t clockUs = 1000000ull;
 			TempCfg cfg("");

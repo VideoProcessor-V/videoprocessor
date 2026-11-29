@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // L-B4 (BBP-B B4): the matcher pyramid variant of kP1HalfLuma (lane/P1GpuFill.h). CPU only.
-//   P1GpuPyramidTextPinTests    the level bodies the owner fill runs are the former matcher text, byte for byte: the 2x2 body is
+//   P1PyramidTextPinTests    the level bodies the owner fill runs are the former matcher text, byte for byte: the 2x2 body is
 //                               the old DejudderWarp.cpp DOWNSAMPLE_BODY (ab32bc33b, 897 bytes, sha256 e667dd5f6236df2c...) with
 //                               exactly its two fade blocks removed, and both bodies are pinned by length + FNV-1a 64.
-//   P1GpuPyramidVariantTests    the key { codeUnit 8, scale 1..6 } is canonical and the only pyramid spelling; R16F storage only
+//   P1PyramidVariantTests    the key { codeUnit 8, scale 1..6 } is canonical and the only pyramid spelling; R16F storage only
 //                               for that variant; a Float16 PRECISION request is still refused; level sizes = the matcher's own.
 // No CPU emulation of the 4x4 law exists (P1GpuFill.h emulates only the canonical 2x2 Unorm16 / Float32 forms), so the 4x4
 // levels' values are proven by the GPU identity classes (HalfLumaPassesIdentityGpuTests, MatcherPyramidGpuIdentityTests).
@@ -81,7 +81,7 @@ if (p.x < size.x && p.y < size.y) {
 		}
 	}
 
-	TEST_CLASS(P1GpuPyramidTextPinTests)
+	TEST_CLASS(P1PyramidTextPinTests)
 	{
 	public:
 		TEST_METHOD(TheHalfBodyIsTheFormerMatcherBodyWithoutItsFadeBlocks)
@@ -117,7 +117,7 @@ if (p.x < size.x && p.y < size.y) {
 		}
 	};
 
-	TEST_CLASS(P1GpuPyramidVariantTests)
+	TEST_CLASS(P1PyramidVariantTests)
 	{
 	public:
 		TEST_METHOD(TheKeyIsCanonicalAndTheOnlySpellingOfALevel)

@@ -1311,7 +1311,7 @@ namespace SkeletonCoreContextTestsNs
 		}
 	};
 
-	TEST_CLASS(MemoGpuGrantWithoutLaneTests)
+	TEST_CLASS(MemoVramGrantWithoutLaneTests)
 	{
 	public:
 		TEST_METHOD(PlanGrantsOrRefusesByTheLedgerRule)

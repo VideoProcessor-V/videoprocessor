@@ -282,7 +282,7 @@ namespace VideoProcessorTest
 
 	// 70b: the private working memory the governor does not see (CPU only; no device). v3 (refs/116): two half-size rg32f planes
 	// plus the block grid, the same for both layouts; the lane form doubles it (a second Splitter), the live set is always counted.
-	TEST_CLASS(LaneGpuGrainPrivateBytesTests)
+	TEST_CLASS(LaneGrainPrivateBytesTests)
 	{
 	public:
 		TEST_METHOD(WorkingSetsAreCountedPerSplitter)

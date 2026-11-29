@@ -73,7 +73,7 @@
     "Tests::DolbyVisionLuminancePolicyTests::*":  0,
     "Tests::DolbyVisionTrimsTests::*":  0,
     "Tests::DolbyVisionTunnelFormatterTests::*":  0.025,
-    "Tests::DolbyVisionTunnelGpuUnpackReferenceTests::*":  0.174,
+    "Tests::DolbyVisionTunnelUnpackReferenceTests::*":  0.174,
     "Tests::EotfTransitionStabilizerTests::*":  0,
     "Tests::EpochBoundedQueueTests::*":  0,
     "Tests::FitLookaheadDiagnosticTests::*":  0.005,

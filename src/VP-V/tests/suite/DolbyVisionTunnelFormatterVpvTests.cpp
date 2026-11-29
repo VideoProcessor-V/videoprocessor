@@ -1162,7 +1162,7 @@ namespace Tests
     // dv_tunnel_gpu_unpack (2026-10-16): the GPU path's two halves. The CPU keeps
     // the DM packet (AnalyzeFrame); the shader (transcribed in
     // DolbyVisionTunnelUnpackReference) must write exactly the CPU's planes.
-    TEST_CLASS(DolbyVisionTunnelGpuUnpackReferenceTests)
+    TEST_CLASS(DolbyVisionTunnelUnpackReferenceTests)
     {
     public:
         TEST_METHOD(ShaderFetchAndStoreRoundTripsAreExact)

@@ -1828,10 +1828,7 @@ namespace SkeletonAcquireTestsNs
 		//  - POD1-H3: BumpEpoch / Clear / backward sequence restart reset presented_ so QueueWindow never collapses.
 		//  - POD1-H6: G2(b) Entry::Ready cache hit calls Served(id) so stale LastCause clears cleanly.
 		//  - POD1-M2: stale GPU entries evicted across BumpEpoch defer destruction via retired_ while readFence > completed.
-		BEGIN_TEST_METHOD_ATTRIBUTE(SkeletonMemoRestartResetCacheHitServedAndStaleGpuFenceRetire)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(SkeletonMemoRestartResetCacheHitServedAndStaleGpuFenceRetire)
+		TEST_METHOD(SkeletonMemoRestartResetCacheHitServedAndStaleFenceRetire)
 		{
 			// 1. POD1-H6: G2(b) cache hit clears stale LastCause (negative control: before hit, LastCause is non-empty).
 			{

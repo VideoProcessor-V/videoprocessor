@@ -163,7 +163,7 @@ namespace AnalysisLaneGpuHookTestsNs
 		}
 	};
 
-	TEST_CLASS(AnalysisLaneGpuHookTests)
+	TEST_CLASS(AnalysisLaneDispatchHookTests)
 	{
 	public:
 		// The tap form: P10 / P11 read the analysis luma, not the source ring (P13); everything else is kept.

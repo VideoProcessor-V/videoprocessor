@@ -5824,7 +5824,7 @@ namespace SkeletonModuleTestsNs
 		}
 	};
 
-	TEST_CLASS(SkeletonGpuStatusTexts)
+	TEST_CLASS(SkeletonStatusTexts)
 	{
 	public:
 		TEST_METHOD(TheDispatcherStatusTextsAreTheAgreedOnes)
@@ -6209,10 +6209,7 @@ namespace SkeletonModuleTestsNs
 		// W23-4p (G-T1): a raising consumer that needs GPU products (P10/P11/P12, e.g. dither_need) demands GPU
 		// dispatch even when analysis_lane=off (visibly reporting skeleton_gpu_device without a pl_gpu and adding
 		// P10/P11/P12 to the graph), while LED-only P4 raising demand keeps zero GPU demand (in-test negative control).
-		BEGIN_TEST_METHOD_ATTRIBUTE(GpuRaisingConsumerDemandsGpuWhileLedOnlyDoesNot)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GpuRaisingConsumerDemandsGpuWhileLedOnlyDoesNot)
+		TEST_METHOD(DeviceRaisingConsumerDemandsDeviceWhileLedOnlyDoesNot)
 		{
 			auto gpuConsumers = []()
 			{
@@ -6275,10 +6272,7 @@ namespace SkeletonModuleTestsNs
 		}
 
 		// W23-4p: ReadDitherNeedGpuInputs without a live GPU dispatcher / Entrance fill returns a clean empty snapshot.
-		BEGIN_TEST_METHOD_ATTRIBUTE(ReadDitherNeedGpuInputsWithoutDeviceReturnsEmptyCleanly)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(ReadDitherNeedGpuInputsWithoutDeviceReturnsEmptyCleanly)
+		TEST_METHOD(ReadDitherNeedInputsWithoutDeviceReturnsEmptyCleanly)
 		{
 			Rig rig(Lane("on"));
 			rig.ResyncApply("on");
