@@ -19,6 +19,11 @@
 
 namespace CameraModel
 {
+	// Camera fix round 5 (Config::layerChoiceBySize): CameraMotion::verdictFlags bit of a record whose camera is the larger of two
+	// similar-size coherent layers (the other is its objectLayer). Informative, NOT a demotion (not in kVerdictAnyDemotion). Defined
+	// here, not in CameraMotion.h, so no Bill TU grows.
+	constexpr uint8_t kVerdictLargerLayer = 8;
+
 	// Microsecond clock injected by the caller (null = no deadline enforcement).
 	using Clock = int64_t(*)();
 
@@ -130,6 +135,13 @@ namespace CameraModel
 		// false = round 3 (every counted rival demotes).
 		bool exclusiveLayerSplit = true;
 		double layerSplitSigmas = 2.0;
+		// Camera fix round 5 (owner 2026-11-29 ~09:00, option (c)): when the split above leaves no significantly larger winner
+		// (z < layerSplitSigmas: similar sizes, or a larger rival) and both separated layers are spatially coherent (the same-layer
+		// share of their neighbouring sample cells beats a random assignment of the same counts by z >= layerSplitSigmas), the layer
+		// with more separated support is the camera (refitted on its own samples) and the other is reported as the object layer
+		// (CameraMotion::objectLayer, verdictFlags & kVerdictLargerLayer). An exact tie, a non-coherent layer or layers that do not
+		// separate stay Ambiguous. false = round 4.
+		bool layerChoiceBySize = true;
 		// Two-layer foreground fix (K10a). false = records are byte-identical to the single-layer fitter (every
 		// two-layer path sits behind this). true: the best competing motion is kept as a second layer; the camera
 		// layer is the one with the best support x continuity x border evidence x area history; a foreground that
@@ -235,6 +247,7 @@ namespace CameraModel
 		std::vector<int> m_scratchBlk;
 		std::vector<double> m_scratchDomR2, m_scratchDomT2;   // round 3: winner residual / threshold per sample (exclusiveDominance)
 		std::vector<Sample> m_scratchSplitA, m_scratchSplitB;   // round 4: the two separated layers' samples (exclusiveLayerSplit)
+		std::vector<int8_t> m_scratchSplitLab, m_scratchCellLab;   // round 5: per-sample layer (0 / 1 / -1) and its cell grid (layerChoiceBySize)
 		std::vector<uint8_t> m_scratchExcluded, m_scratchZero;
 		friend struct Impl;
 	};

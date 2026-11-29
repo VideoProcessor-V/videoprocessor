@@ -899,6 +899,96 @@ namespace CameraModel
 			uint8_t objId = 0;
 			uint8_t nextId = 1;
 		};
+
+		// The record's object layer from one layer model (K10a two-layer and the round-5 size choice share it): params, support count
+		// and centre, and the persistent id (kept when the layer continues the previous pair's object layer, time-scaled, within
+		// 5 precisions + a quarter of its own motion at the corners; else the next id).
+		void SetObjectLayer(const TwoLayerState& st, const PairInput& in, const Field& f, const Params& p, int count, double cx, double cy,
+			ObjectModel& objLayer, TlNext& tl)
+		{
+			objLayer.type = p.type;
+			for (int k = 0; k < 9; ++k)
+				objLayer.h[k] = p.h[k];
+			objLayer.blocks = static_cast<uint32_t>(count);
+			objLayer.cx = cx;
+			objLayer.cy = cy;
+			bool cont = false;
+			if (st.haveObj && st.objSeconds > 0)
+			{
+				const Params pr = TimeScale(st.obj, in.pairSeconds / st.objSeconds, in.picture);
+				const double hw = 0.5 * in.picture.Width(), hh = 0.5 * in.picture.Height();
+				const double cxs[4] = { -hw, hw, hw, -hw }, cys[4] = { -hh, -hh, hh, hh };
+				double pmax = 0;
+				for (int k = 0; k < 4; ++k)
+				{
+					double dx, dy;
+					Displacement(pr, cxs[k], cys[k], &dx, &dy);
+					pmax = std::max(pmax, std::hypot(dx, dy));
+				}
+				const double d = MaxCornerDifference(p, pr, f.pic) * f.diag;
+				cont = d <= 5.0 * f.prec + 0.25 * pmax;
+			}
+			if (cont)
+				objLayer.id = st.objId;
+			else
+			{
+				objLayer.id = st.nextId;
+				tl.nextId = st.nextId >= 255 ? 1 : static_cast<uint8_t>(st.nextId + 1);
+			}
+			tl.haveObj = true;
+			tl.obj = p;
+			tl.objId = objLayer.id;
+		}
+
+		// Camera fix round 5 (Config::layerChoiceBySize): spatial coherence of separated layer L (lab per sample: 0 / 1, -1 = neither),
+		// on the stratified sample cells (one sample per cell). Over the 4-neighbour cell pairs in which a cell of L meets another
+		// assigned cell, the share that is also L, against the share a random assignment of the same counts gives ((nL - 1) / (N - 1)),
+		// as a binomial z. A scattered layer scores about 0; a region scores many sigmas. `cell` is scratch.
+		double LayerCoherenceZ(const Field& f, const std::vector<int8_t>& lab, int L, std::vector<int8_t>& cell)
+		{
+			const int cxN = std::max(1, f.cellsX), cyN = std::max(1, f.cellsY);
+			cell.assign(static_cast<size_t>(cxN) * cyN, -1);
+			const double W = f.pic.Width(), H = f.pic.Height();
+			const double cw = W / cxN, ch = H / cyN;
+			int N = 0, nL = 0;
+			for (size_t i = 0; i < f.s.size() && i < lab.size(); ++i)
+			{
+				if (lab[i] < 0)
+					continue;
+				const int x = std::min(std::max(static_cast<int>(std::floor((f.s[i].x + 0.5 * W) / cw)), 0), cxN - 1);
+				const int y = std::min(std::max(static_cast<int>(std::floor((f.s[i].y + 0.5 * H) / ch)), 0), cyN - 1);
+				int8_t& c = cell[static_cast<size_t>(y) * cxN + x];
+				if (c < 0)
+				{
+					++N;
+					if (lab[i] == L)
+						++nL;
+				}
+				c = lab[i];
+			}
+			if (N < 2 || nL < 2 || nL >= N)
+				return 0.0;
+			const double p = static_cast<double>(nL - 1) / (N - 1);
+			double m = 0, k = 0;
+			auto pairOf = [&](int8_t a, int8_t b)
+			{
+				if (a < 0 || b < 0)
+					return;
+				if (a == L) { m += 1; if (b == L) k += 1; }
+				if (b == L) { m += 1; if (a == L) k += 1; }
+			};
+			for (int y = 0; y < cyN; ++y)
+				for (int x = 0; x < cxN; ++x)
+				{
+					const int8_t a = cell[static_cast<size_t>(y) * cxN + x];
+					if (x + 1 < cxN)
+						pairOf(a, cell[static_cast<size_t>(y) * cxN + x + 1]);
+					if (y + 1 < cyN)
+						pairOf(a, cell[static_cast<size_t>(y + 1) * cxN + x]);
+				}
+			const double var = m * p * (1.0 - p);
+			return var > 0 ? (k - m * p) / std::sqrt(var) : 0.0;
+		}
 	}
 
 	struct Fitter::Impl
@@ -1445,6 +1535,10 @@ namespace CameraModel
 			double ambA = 1.0;
 			Params splitCamera;                 // round 4: the camera's own layer after the two-layer split (exclusiveLayerSplit)
 			bool haveSplitCamera = false;
+			bool sizeChoice = false;            // round 5: the camera is the larger of two similar coherent layers (layerChoiceBySize)
+			Params sizeObj;                     // round 5: the other layer (the record's object layer)
+			int sizeObjCount = 0;
+			double sizeObjCx = 0, sizeObjCy = 0;
 			int bestSup = 0;
 			Params bestP;
 			bool haveBest = false;
@@ -1594,7 +1688,12 @@ namespace CameraModel
 				// its displacement departs from the winner's by more than the winner's own threshold there (so a near-copy of
 				// the winner that splits the noise is never a rival). The ratio exclusive-competitor / exclusive-winner then
 				// uses the shipped scale and gate. The lower ambiguity wins: this can only demote.
-				if (c.exclusiveDominance && searchCompetitor && !cands.empty())
+				// Camera fix round 5 (Config::layerChoiceBySize): a winner that BENDS between two layers about one band apart can hold
+				// both as inliers (a static 55-70 % beside a 1.5 px move gave a confident 0.7 px camera that is neither layer), leaving
+				// no non-inliers to seed a competitor. The exclusive test then also runs on rivals seeded from the winner's OUTER band
+				// (samples whose residual exceeds half of their own threshold), with the same minimal solvers.
+				const bool bandRivals = c.layerChoiceBySize && c.exclusiveDominance;
+				if (c.exclusiveDominance && (searchCompetitor || bandRivals))
 				{
 					std::vector<double>& rA2 = F.m_scratchDomR2;
 					std::vector<double>& tA2 = F.m_scratchDomT2;
@@ -1607,8 +1706,39 @@ namespace CameraModel
 						ResidualSq(cdA.model, aAff, f.s[i], &rA2[i], &pm2);
 						tA2[i] = Threshold2(f, pm2);
 					}
+					if (!searchCompetitor)
+						cands.clear();   // the shipped competitor test did not run: only the band rivals below are judged
+					if (bandRivals)
+					{
+						std::vector<int> outer;
+						for (size_t i = 0; i < f.s.size(); ++i)
+							if (inl[i] && rA2[i] > 0.25 * tA2[i])
+								outer.push_back(static_cast<int>(i));
+						if (outer.size() >= 2)
+						{
+							SplitMix64 r3(seed ^ 0x5A5A5A5AC0FFEE11ull);
+							for (int k = 0; k < 24; ++k)
+							{
+								const ModelType ty = (k & 1) ? ModelType::Similarity : ModelType::Translation;
+								if (ty > maxModel)
+									continue;
+								const int kk = MinimalCount(ty);
+								Sample ms[2];
+								ms[0] = f.s[static_cast<size_t>(outer[r3.Below(static_cast<uint32_t>(outer.size()))])];
+								ms[1] = f.s[static_cast<size_t>(outer[r3.Below(static_cast<uint32_t>(outer.size()))])];
+								Params p;
+								if (SolveMinimal(ty, ms, kk, p))
+								{
+									p.type = ty;
+									if (!IsDegenerate(p, f.pic))
+										cands.push_back(p);
+								}
+							}
+						}
+					}
 					// Exclusive support of p (0 when p is not a resolvable motion) and the winner's remaining inliers.
-					auto exclusive = [&](const Params& p, int* exA) -> int
+					// rawB (round 5, may be null): the exclusive count before the resolvability rule.
+					auto exclusive = [&](const Params& p, int* exA, int* rawB = nullptr) -> int
 					{
 						int b = 0, a = 0;
 						double depart = 0, band = 0;
@@ -1630,25 +1760,48 @@ namespace CameraModel
 								++a;
 						}
 						*exA = a;
+						if (rawB != nullptr)
+							*rawB = separated(p) ? b : 0;
 						return (b > 0 && depart > band && separated(p)) ? b : 0;
 					};
 					int xB = 0, xA = 0;
 					Params xP;
+					int xBr = 0, xAr = 0;   // round 5: the largest exclusive support before the resolvability rule
+					Params xPr;
 					for (size_t k = 0; k < cands.size(); ++k)
 					{
-						int a = 0;
-						const int b = exclusive(cands[k], &a);
+						int a = 0, raw = 0;
+						const int b = exclusive(cands[k], &a, &raw);
 						if (b > xB)
 						{
 							xB = b;
 							xA = a;
 							xP = cands[k];
 						}
+						if (raw > xBr)
+						{
+							xBr = raw;
+							xAr = a;
+							xPr = cands[k];
+						}
+					}
+					// Round 5 (layerChoiceBySize): a winner that bends between two layers is within one band of BOTH, so neither layer
+					// departs from it by more than its band and the resolvability rule above never counts a rival. Then the largest
+					// raw exclusive rival goes to the layer split, and only the split decides: two distinct separated layers are judged
+					// as below; layers that merge (one noisy motion) leave the record untouched.
+					bool bendOnly = false;
+					auto demotes = [](int b, int a) { return b > 0 && 1.0 - RampMath::Clamp01<double>((a > 0 ? static_cast<double>(b) / a : 1.0) / 0.5) < kAmbiguousGate; };
+					if (bandRivals && c.exclusiveLayerSplit && xBr > xB && demotes(xBr, xAr) && !demotes(xB, xA))
+					{
+						xB = xBr;
+						xA = xAr;
+						xP = xPr;
+						bendOnly = true;
 					}
 					if (xB > 0)
 					{
 						Params q = xP;
-						if (Refine(f, f.s, q, 2))
+						if (!bendOnly && Refine(f, f.s, q, 2))
 						{
 							int a = 0;
 							const int b = exclusive(q, &a);
@@ -1684,6 +1837,8 @@ namespace CameraModel
 							bool ok = true;
 							std::vector<Sample>& sa = F.m_scratchSplitA;
 							std::vector<Sample>& sb = F.m_scratchSplitB;
+							std::vector<int8_t>& lab = F.m_scratchSplitLab;   // round 5: the final pass's layer per sample
+							lab.assign(f.s.size(), -1);
 							for (int pass = 0; pass < 3 && ok; ++pass)
 							{
 								sa.clear();
@@ -1695,10 +1850,17 @@ namespace CameraModel
 									ResidualSq(la, affA, f.s[i], &ra2, &pa2);
 									ResidualSq(lb, affB, f.s[i], &rb2, &pb2);
 									const bool inA = ra2 <= Threshold2(f, pa2), inB = rb2 <= Threshold2(f, pb2);
+									lab[i] = -1;
 									if (inB && (!inA || rb2 < ra2))
+									{
 										sb.push_back(f.s[i]);
+										lab[i] = 1;
+									}
 									else if (inA)
+									{
 										sa.push_back(f.s[i]);
+										lab[i] = 0;
+									}
 								}
 								na = static_cast<int>(sa.size());
 								nb = static_cast<int>(sb.size());
@@ -1718,6 +1880,8 @@ namespace CameraModel
 							}
 							const double z = (na + nb) > 0 ? (na - nb) / std::sqrt(static_cast<double>(na + nb)) : 0.0;
 							const bool distinct = MaxCornerDifference(la, lb, f.pic) * f.diag > f.absThr;
+							if (bendOnly && !(ok && distinct))
+								demote = false;   // round 5: the raw rival is the winner's own noise (the layers merge): no rival
 							Params pub = cdA.model;
 							if (ok && distinct && z >= c.layerSplitSigmas && Refine(f, sa, pub, std::max(1, irls), &F.m_scratchRefineBuf)
 								&& !IsDegenerate(pub, f.pic))
@@ -1725,6 +1889,37 @@ namespace CameraModel
 								demote = false;
 								splitCamera = pub;         // the camera's own layer, without the rival's samples
 								haveSplitCamera = true;
+							}
+							else if (ok && distinct && c.layerChoiceBySize && na != nb
+								&& LayerCoherenceZ(f, lab, 0, F.m_scratchCellLab) >= c.layerSplitSigmas
+								&& LayerCoherenceZ(f, lab, 1, F.m_scratchCellLab) >= c.layerSplitSigmas)
+							{
+								// Camera fix round 5 (owner option (c), Config::layerChoiceBySize): no significantly larger winner, two
+								// coherent rigid layers: the larger is the camera (refitted on its own samples; the winner's type when it is
+								// the winner's layer, else the rival's rigid type), the other is the object layer.
+								const bool winnerLarger = na > nb;
+								Params cam = winnerLarger ? cdA.model : lb;
+								const std::vector<Sample>& own = winnerLarger ? sa : sb;
+								const std::vector<Sample>& other = winnerLarger ? sb : sa;
+								if (Refine(f, own, cam, std::max(1, irls), &F.m_scratchRefineBuf) && !IsDegenerate(cam, f.pic))
+								{
+									demote = false;
+									splitCamera = cam;
+									haveSplitCamera = true;
+									sizeChoice = true;
+									sizeObj = winnerLarger ? lb : la;
+									Refine(f, other, sizeObj, std::max(1, irls), &F.m_scratchRefineBuf);   // on its own final samples
+									sizeObjCount = static_cast<int>(other.size());
+									double sw = 0;
+									for (const Sample& s : other)
+									{
+										sw += s.w;
+										sizeObjCx += s.w * s.x;
+										sizeObjCy += s.w * s.y;
+									}
+									sizeObjCx = sw > 0 ? sizeObjCx / sw : 0.0;
+									sizeObjCy = sw > 0 ? sizeObjCy / sw : 0.0;
+								}
 							}
 						}
 						if (demote)
@@ -1745,6 +1940,13 @@ namespace CameraModel
 			double layerRisk = 0;
 			bool haveObj = false;
 			ObjectModel objLayer;
+			if (sizeChoice && !c.twoLayer)
+			{
+				// Round 5: the smaller layer is the record's object layer (with K10a on, its own layer choice publishes the object layer).
+				tl.nextId = F.m_tl.nextId;
+				SetObjectLayer(F.m_tl, in, f, sizeObj, sizeObjCount, sizeObjCx, sizeObjCy, objLayer, tl);
+				haveObj = true;
+			}
 			if (c.twoLayer)
 			{
 				flags = 1;
@@ -1941,38 +2143,7 @@ namespace CameraModel
 							mx += f.s[i].w * f.s[i].x;
 							my += f.s[i].w * f.s[i].y;
 						}
-					objLayer.type = ob->p.type;
-					for (int k = 0; k < 9; ++k)
-						objLayer.h[k] = ob->p.h[k];
-					objLayer.blocks = static_cast<uint32_t>(ob->count);
-					objLayer.cx = sw > 0 ? mx / sw : 0.0;
-					objLayer.cy = sw > 0 ? my / sw : 0.0;
-					bool cont = false;
-					if (st.haveObj && st.objSeconds > 0)
-					{
-						const Params pr = TimeScale(st.obj, in.pairSeconds / st.objSeconds, in.picture);
-						const double hw = 0.5 * in.picture.Width(), hh = 0.5 * in.picture.Height();
-						const double cxs[4] = { -hw, hw, hw, -hw }, cys[4] = { -hh, -hh, hh, hh };
-						double pmax = 0;
-						for (int k = 0; k < 4; ++k)
-						{
-							double dx, dy;
-							Displacement(pr, cxs[k], cys[k], &dx, &dy);
-							pmax = std::max(pmax, std::hypot(dx, dy));
-						}
-						const double d = MaxCornerDifference(ob->p, pr, f.pic) * f.diag;
-						cont = d <= 5.0 * f.prec + 0.25 * pmax;
-					}
-					if (cont)
-						objLayer.id = st.objId;
-					else
-					{
-						objLayer.id = st.nextId;
-						tl.nextId = st.nextId >= 255 ? 1 : static_cast<uint8_t>(st.nextId + 1);
-					}
-					tl.haveObj = true;
-					tl.obj = ob->p;
-					tl.objId = objLayer.id;
+					SetObjectLayer(st, in, f, ob->p, ob->count, sw > 0 ? mx / sw : 0.0, sw > 0 ? my / sw : 0.0, objLayer, tl);
 				}
 			}
 			uint32_t fullCells = 0;
@@ -2020,6 +2191,16 @@ namespace CameraModel
 				if (tlOut != nullptr)
 					*tlOut = tl;
 			}
+			else if (sizeChoice)
+			{
+				rec.haveObjectLayer = haveObj;
+				if (haveObj)
+					rec.objectLayer = objLayer;
+				if (tlOut != nullptr)
+					*tlOut = tl;   // only the object-layer id state (Fitter::Fit, layerChoiceBySize)
+			}
+			if (sizeChoice)
+				rec.verdictFlags |= kVerdictLargerLayer;
 
 			CM_PROF_MARK(6);
 			// SHOULD-2 (Gemini audit): the dynamic-texture / static-camera / photometric / water-support verdicts are known BEFORE
@@ -2552,6 +2733,18 @@ namespace CameraModel
 			}
 			if (m_config.twoLayer)
 				Impl::ApplyTl(*this, in, fit, tlNext);
+			else if (fit.valid && tlNext.haveObj)
+			{
+				// Round 5 (layerChoiceBySize): the object layer's id continues across pairs like K10a's (the rest of the two-layer
+				// state is K10a's own and stays untouched).
+				m_tl.haveObj = true;
+				m_tl.obj = tlNext.obj;
+				m_tl.objSeconds = in.pairSeconds;
+				m_tl.objId = tlNext.objId;
+				m_tl.nextId = tlNext.nextId;
+			}
+			else
+				m_tl.haveObj = false;
 			fit.inFade = in.fade;
 			finish(fit);
 			return fit;
