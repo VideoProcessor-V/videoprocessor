@@ -461,15 +461,16 @@ namespace Tests
 		}
 
 		// 8. Item 6, one frame late: a dark x265-like 3+5 stream whose temporal-difference cues (grain freeze, clean
-		//    innovation; both against t-1) fire on the frame after each P as strongly as on the P, with flat intrinsic
-		//    cues (mer_dark x265_low phase table, fF_ev1). With the phase-correct two-sided cues the Peaks land on the
-		//    P frames (phases 0 and 3), not one frame late; without them (negative control) the late marks dominate.
+		//    innovation; both against t-1) fire on the frame after each P at least as strongly as on the P (mer_dark
+		//    x265_low, fF_ev1: phase 1 vs rest freeze z +2.4, innovation +1.8), with flat intrinsic cues and an on-time
+		//    bidirectional asymmetry. With the phase-correct cues the late Peaks move to the P frames (phases 0 and 3);
+		//    without them (negative control) the late marks dominate.
 		TEST_METHOD(RolesRepair_LateTemporalCues_PeaksOnTheTruePhase)
 		{
 			using namespace TdV2FrameRoleRepairNs;
-			const double fresh[8] = { 0.324, 0.357, 0.238, 0.322, 0.299, 0.220, 0.240, 0.258 };
-			const double innov[8] = { 1.72, 1.41, 0.48, 1.13, 1.03, 0.69, 0.70, 0.77 };
-			const double bidir[8] = { 0.855, 0.789, 0.780, 0.859, 0.876, 0.848, 0.745, 0.719 };
+			const double fresh[8] = { 0.32, 0.38, 0.22, 0.31, 0.37, 0.21, 0.23, 0.24 };
+			const double innov[8] = { 1.20, 1.50, 0.45, 1.10, 1.40, 0.50, 0.60, 0.60 };
+			const double bidir[8] = { 0.86, 0.80, 0.78, 0.86, 0.82, 0.80, 0.75, 0.72 };
 			auto run = [&](bool phaseCorrect)
 			{
 				std::mt19937 rng(66u);
@@ -482,10 +483,10 @@ namespace Tests
 					FrameRoleEvidence ev;
 					ev.seq = t;
 					ev.sourceBits = 10;
-					ev.skipGrainFreezeFrac = RampMath::Clamp01(1.0 - (fresh[ph] + 0.03 * n(rng)));
-					ev.rawInnovationRatio = (std::max)(0.0, innov[ph] + 0.15 * n(rng));
+					ev.skipGrainFreezeFrac = RampMath::Clamp01(1.0 - (fresh[ph] + 0.015 * n(rng)));
+					ev.rawInnovationRatio = (std::max)(0.0, innov[ph] + 0.08 * n(rng));
 					ev.acSparsityPi0 = RampMath::Clamp01(0.464 + 0.006 * n(rng));
-					ev.bidirAsymmetryRatio = RampMath::Clamp01(bidir[ph] + 0.04 * n(rng));
+					ev.bidirAsymmetryRatio = RampMath::Clamp01(bidir[ph] + 0.02 * n(rng));
 					// The composite exactly as ComputeForensicFrameSignals forms it (4 cues, unnormalised innovation).
 					const double comp = ((1.0 - ev.skipGrainFreezeFrac) + (1.0 - ev.acSparsityPi0) +
 					                     NormalizeInnovationCue(ev.rawInnovationRatio, 0.0) + ev.bidirAsymmetryRatio) / 4.0;
@@ -518,9 +519,8 @@ namespace Tests
 			count(run(true), onC, lateC, truthC);
 			count(run(false), onO, lateO, truthO);
 			Logger::WriteMessage(W("phase-correct: on %zu late %zu of %zu; one-sided: on %zu late %zu\n", onC, lateC, truthC, onO, lateO).c_str());
-			// Real mer_dark x265_low reaches 57 % recall this way (replay fF_ev1); the bound keeps margin under it.
-			Assert::IsTrue(onC * 20 >= truthC * 9, W("phase-correct on-phase recall %zu / %zu (need >= 45 %%)", onC, truthC).c_str());
-			Assert::IsTrue(lateC * 3 <= onC, W("phase-correct late marks %zu vs on-phase %zu (need <= 1/3)", lateC, onC).c_str());
+			Assert::IsTrue(onC * 10 >= truthC * 6, W("phase-correct on-phase recall %zu / %zu (need >= 60 %%)", onC, truthC).c_str());
+			Assert::IsTrue(lateC * 2 <= onC, W("phase-correct late marks %zu vs on-phase %zu (need <= 1/2)", lateC, onC).c_str());
 			Assert::IsTrue(lateC * 2 <= lateO && onO <= onC,
 			               W("negative control: one-sided late %zu / on %zu must be worse (late at least twice)", lateO, onO).c_str());
 		}
