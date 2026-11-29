@@ -4839,6 +4839,127 @@ namespace Tests
 			}
 		}
 
+		// R2-FIX-DVFID H1 / H4 (audit 2026-11-28): with the DEFAULT settings the DV-tunnel picture is the base's. Real path:
+		// the shipped renderer DLL, a real ETSI tunnel stream (the independent dv_loopback packer) carrying L1 (under-
+		// reported max, so peak detection matters), L3, L5 (letterbox), L9 (index 0 = P3-D65, the commonest value in the
+		// public dovi_tool CM v4.0 fixtures), L254 and scene_refresh_flag = 1, saturated chroma bands, peak detection on.
+		// The stream has no L2/L8 trims, so in the base the default (dv_display_mapping vp) and dv_display_mapping
+		// original render the same codes; every DV-FID behaviour of 9062e1560 (peak detection removed, CIE_Y forced,
+		// L9 hdr.prim, L1 scene stats, L5 crop, cache flush) acted on the default only and broke that equality (RED on
+		// 9062e1560). Positive control: with every DV metadata switch on, the picture changes (the stimulus reaches
+		// the behaviours; the test is not vacuous).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvFidelityDefaultsRenderTheBaseTunnelPicture)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvFidelityDefaultsRenderTheBaseTunnelPicture)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("DvFidelityDefaultsRenderTheBaseTunnelPicture")) return;
+			const uint32_t w = 1920, h = 1080;
+			g_harnessWidth = static_cast<int>(w);
+			g_harnessHeight = static_cast<int>(h);
+			DvLoopback::IptPicture picture;
+			picture.Resize(w, h);
+			for (uint32_t y = 0; y < h; ++y)
+				for (uint32_t x = 0; x < w; ++x)
+				{
+					const size_t p = static_cast<size_t>(y) * w + x;
+					picture.i[p] = static_cast<uint16_t>(300 + (x * 2900) / w);   // up to ~1500+ nits: above the L1 max
+					const int band = static_cast<int>(y * 7 / h);                // band 0 neutral, 1-6 six hues
+					if (band > 0)
+					{
+						const double a = (band - 1) * 1.0471975511965976;
+						picture.Chroma(p) = static_cast<uint16_t>(2048 + std::lround(((x & 1) ? std::sin(a) : std::cos(a)) * 700.0));
+					}
+				}
+			auto pq12 = [](double nits) { return static_cast<uint16_t>(std::lround(std::pow((0.8359375 + 18.8515625 * std::pow(nits / 10000.0, 0.1593017578125)) /
+				(1.0 + 18.6875 * std::pow(nits / 10000.0, 0.1593017578125)), 78.84375) * 4095.0)); };
+			DvLoopback::DmFields dm = DvLoopback::DmFields::Ipt();
+			dm.sceneRefresh = 1;
+			dm.ext.push_back(DvLoopback::Ext::L1(62, pq12(600.0), pq12(80.0)));
+			dm.ext.push_back(DvLoopback::Ext::Raw(3, { 0x08, 0x00, 0x08, 0x60, 0x08, 0x10 }));   // L3 offsets 0 / +96 / +16
+			dm.ext.push_back(DvLoopback::Ext::L5(0, 0, 132, 132));
+			dm.ext.push_back(DvLoopback::Ext::Raw(9, { 0 }));            // L9 source primaries index 0 (P3-D65)
+			dm.ext.push_back(DvLoopback::Ext::Raw(254, { 0, 2 }));       // L254 dm_mode 0, dm_version_index 2
+			DvLoopback::PacketHeader header;
+			header.currentId = header.affectedId = 1;
+			std::vector<uint8_t> rgb;
+			Assert::IsTrue(DvLoopback::BuildTunnelRgb8(picture, dm, header, rgb));
+			DvLoopback::ContainerOptions container;
+			container.rowBytes = ((w + 63) / 64) * 256;
+			std::vector<BYTE> bytes;
+			DvLoopback::WrapRgb8(rgb, w, h, container, bytes);
+			g_harnessDvFrames = { bytes };
+			g_harnessDolbyVision = true;
+			const std::wstring shots = HarnessTempFolder(L"vp-dv-fidelity-defaults");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan still;
+			still.rateNumerator = 24000;
+			still.captureAtSeconds = 2.5;
+			still.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			const std::string base = "[vprenderer.Default]\ndithering: off\ndeband: off\npeak_detection: on\n";
+			const std::string allOn = "dv_l1_authority: on\ndv_l1_cie_y: on\ndv_l3_scene_min: on\ndv_l9_primaries: on\n"
+				"dv_scene_refresh_reset: on\ndv_l5_bounds: on\ndv_ms_weight: on\ndv_l8_targets: on\ndv_l8_gamut_match: on\n"
+				"dv_l254_trim_level: on\ndv_trims_ictcp_hue: on\ndv_trims_tone_chroma: on\ndv_l11_whitepoint: on\ndv_resync_relatch: on\n";
+			auto render = [&](const std::string& name, const std::string& extra)
+			{
+				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 3.5, true, base + extra, false, &still);
+				Assert::IsTrue(r.presented, (HarnessWide(name + ": frames presented\n") + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("CRC-validated r210 RGB8 alignment"), HarnessWide(name + ": DV lock").c_str());
+				const std::string hash = CaptureHash(r);
+				Assert::IsFalse(hash.empty(), (HarnessWide(name + ": capture written\n") + r.Tail()).c_str());
+				Logger::WriteMessage((name + ": " + hash + "\n").c_str());
+				return hash;
+			};
+			const std::string defaults = render("defaults", "");
+			const std::string original = render("dv_display_mapping original", "dv_display_mapping: original\n");
+			const std::string switchesOn = render("every DV metadata switch on", allOn);
+			// Review M-1: dv_display_mapping original keeps every switch off even when they are set (the dvVpMapping gate).
+			const std::string originalAllOn = render("dv_display_mapping original + every switch on", "dv_display_mapping: original\n" + allOn);
+			// Review M-2: a trims-bearing stream (L2 and L8 index 1 at 100 nits, the L8 with saturation and hue vectors) so the
+			// changed DV trims.glsl runs on the default path. Its default hash is compared with the base build's
+			// (VP_TEST_DVFID_BASE_TRIMS_HASH, from the same test run on the base build, 57f9a545a, with VP_TEST_DVFID_HASH_ONLY=1).
+			DvLoopback::DmFields dmTrims = dm;
+			const uint8_t sat[6] = { 150, 110, 128, 140, 100, 128 }, hue[6] = { 140, 128, 118, 128, 135, 128 };
+			dmTrims.ext.push_back(DvLoopback::Ext::L2(pq12(100.0), 2300, 1800, 2200, 2048, 2400, 2048));
+			dmTrims.ext.push_back(DvLoopback::Ext::L8(1, 2300, 1900, 2150, 2200, 2350, 2048, 3, 2200, 2100, sat, hue));
+			std::vector<uint8_t> rgbTrims;
+			Assert::IsTrue(DvLoopback::BuildTunnelRgb8(picture, dmTrims, header, rgbTrims));
+			std::vector<BYTE> bytesTrims;
+			DvLoopback::WrapRgb8(rgbTrims, w, h, container, bytesTrims);
+			g_harnessDvFrames = { bytesTrims };
+			const std::string trimsDefaults = render("trims stream, defaults", "");
+			const std::string trimsOff = render("trims stream, dv_trims off", "dv_trims: off\n");
+			const std::string trimsHue = render("trims stream, dv_trims_ictcp_hue on", "dv_trims_ictcp_hue: on\n");
+			Logger::WriteMessage(("DVFID-TRIMS-HASH " + trimsDefaults + "\n").c_str());
+			auto env = [](const char* name) { char* v = nullptr; size_t n = 0; std::string out; if (_dupenv_s(&v, &n, name) == 0 && v) out = v; std::free(v); return out; };
+			// Base-hash producer run (the base build, where the switch keys do not exist): the hash above is the product. It is
+			// never a pass: the marker is classified by tools/run_chain_gate.ps1 (GPU evidence missing) and the test fails.
+			if (env("VP_TEST_DVFID_HASH_ONLY") == "1")
+			{
+				Logger::WriteMessage("SKIP-NO-BASELINE DvFidelityDefaultsRenderTheBaseTunnelPicture: VP_TEST_DVFID_HASH_ONLY base-hash producer run, assertions not evaluated\n");
+				Assert::Fail(L"VP_TEST_DVFID_HASH_ONLY=1: base-hash producer run (DVFID-TRIMS-HASH logged); never a pass of this test");
+			}
+			Assert::AreEqual(original, defaults,
+				L"defaults must render the base's DV-tunnel picture (the same codes as dv_display_mapping original for a stream without trims)");
+			Assert::AreNotEqual(defaults, switchesOn, L"positive control: the DV metadata switches reach the picture");
+			Assert::AreEqual(original, originalAllOn, L"dv_display_mapping original: the switches do nothing (M-1)");
+			Assert::AreNotEqual(trimsDefaults, trimsOff, L"the trims shader runs on the trims stream (M-2)");
+			Assert::AreNotEqual(trimsDefaults, trimsHue, L"positive control: dv_trims_ictcp_hue reaches the trims shader");
+			// M-2: the base build's trims hash (c1-dvfid-gpu.ps1 produces it on the base build and passes it in). Missing = no
+			// evidence: it fails under VP_TEST_REQUIRE_GPU=1 (the gate / staged GPU run) and is a SKIP-NO-BASELINE marker
+			// (which run_chain_gate.ps1 fails) otherwise; never a silent pass.
+			const std::string baseTrims = env("VP_TEST_DVFID_BASE_TRIMS_HASH");
+			if (baseTrims.empty())
+			{
+				Logger::WriteMessage("SKIP-NO-BASELINE DvFidelityDefaultsRenderTheBaseTunnelPicture: no VP_TEST_DVFID_BASE_TRIMS_HASH (M-2 base comparison not evaluated)\n");
+				if (env("VP_TEST_REQUIRE_GPU") == "1")
+					Assert::Fail(L"M-2: VP_TEST_DVFID_BASE_TRIMS_HASH missing under VP_TEST_REQUIRE_GPU=1 (the base trims hash is required evidence)");
+				return;
+			}
+			Assert::AreEqual(baseTrims, trimsDefaults, L"trims stream, defaults: the same codes as the base build (M-2)");
+		}
+
 		// LLDV-vs-tunnel check (2026-10-17), GPU, opt-in: renders frames of a
 		// recorded DV tunnel corpus through VP to the LLDV EDID's target, one
 		// still capture per frame, for tools/dv_compare/dv_lldv_vs_tunnel.py
