@@ -122,6 +122,14 @@ namespace CameraModel
 		// there); the ambiguity is the lower of the two tests (demote, never promote). No new constant: the
 		// threshold, the ratio scale and the gate are the existing ones. false = the shipped test alone.
 		bool exclusiveDominance = true;
+		// Camera fix round 4 (owner 2026-11-28 ~20:00: round 3 rejected too many good boat pairs). Before a band-sharing
+		// rival demotes the record, the two motions are separated (each sample either explains goes to the closer one, both
+		// refitted on their own samples, three assignment passes). The record keeps a camera when the winner's separated
+		// layer holds significantly more samples than the rival's (z = (nA - nB) / sqrt(nA + nB) >= layerSplitSigmas); the
+		// camera is that layer refitted without the rival's samples. A tie or a larger rival stays Ambiguous.
+		// false = round 3 (every counted rival demotes).
+		bool exclusiveLayerSplit = true;
+		double layerSplitSigmas = 2.0;
 		// Two-layer foreground fix (K10a). false = records are byte-identical to the single-layer fitter (every
 		// two-layer path sits behind this). true: the best competing motion is kept as a second layer; the camera
 		// layer is the one with the best support x continuity x border evidence x area history; a foreground that
@@ -226,6 +234,7 @@ namespace CameraModel
 		std::vector<Sample> m_scratchFullAll, m_scratchRefineBuf;
 		std::vector<int> m_scratchBlk;
 		std::vector<double> m_scratchDomR2, m_scratchDomT2;   // round 3: winner residual / threshold per sample (exclusiveDominance)
+		std::vector<Sample> m_scratchSplitA, m_scratchSplitB;   // round 4: the two separated layers' samples (exclusiveLayerSplit)
 		std::vector<uint8_t> m_scratchExcluded, m_scratchZero;
 		friend struct Impl;
 	};
