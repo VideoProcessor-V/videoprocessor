@@ -502,7 +502,7 @@ public:
 			// only the binary end (full-bokeh H 0, transition unchanged).
 			Config ct = cc;
 			ct.enableRegionTailoring = true;
-			const ChromaProcessResult tc = TdV2ChromaEngine(ct).ProcessFrame(ctrlIn, nullptr);
+			const ChromaProcessResult tb = TdV2ChromaEngine(ct).ProcessFrame(bin, nullptr);
 			const ChromaProcessResult tg = TdV2ChromaEngine(ct).ProcessFrame(gin, nullptr);
 			for (size_t c = 0; c < f.Cells(); ++c)
 			{
@@ -510,7 +510,7 @@ public:
 				if (k == CellClass::Bokeh)
 					Assert::AreEqual(0.0, tg.hWeightSumCb[c], 0.0, L"region tailoring: full-bokeh chroma W_H still 0");
 				else
-					Assert::AreEqual(tc.hWeightSumCb[c], tg.hWeightSumCb[c], 0.0, L"region tailoring: no graded chroma H gain (luma condition)");
+					Assert::AreEqual(tb.hWeightSumCb[c], tg.hWeightSumCb[c], 0.0, L"region tailoring: no graded chroma H gain (= binary law only)");
 			}
 
 			// Wrong size: visible, and the chroma output equals the no-conf output.
@@ -651,10 +651,11 @@ public:
 	}
 
 	// (e) L6: chroma LowBandCellOnly on explicit bokeh skips the Layer-4 add-back under the L+M rule (the luma does), runs it
-	// with the rule off; CPU and GPU agree. Fixture: the peaks lack the current frame's H detail and a retained-grain prior
-	// sets the guard target, so the add-back acts on the sharp cells; the smooth Layer-4 guard (default on) spreads it into
-	// the neighbouring bokeh pixels unless the bokeh cells are skipped. (The bokeh cells' own H is held as received under
-	// LowBandCellOnly, so their own guard does not fire: the spill is the observable add-back into bokeh.)
+	// with the rule off; CPU and GPU agree. Fixture: no clean split and a grainy received frame, so the H blend toward the
+	// grain-free peaks removes received fine energy on the sharp cells and Layer-4 adds it back there; the smooth Layer-4
+	// guard (default on) spreads that add-back into the neighbouring bokeh pixels unless the bokeh cells are skipped. (The
+	// bokeh cells' own H is held as received under LowBandCellOnly, so their own guard does not fire: the spill is the
+	// observable add-back into bokeh.)
 	BEGIN_TEST_METHOD_ATTRIBUTE(BokehJ_Warp_LowBandSkipsLayer4OnExplicitBokeh)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 	END_TEST_METHOD_ATTRIBUTE()
@@ -663,19 +664,11 @@ public:
 		using namespace TdV2BokehFixNs;
 		WarpContext ctx;
 		ChromaFixture f;
-		{
-			const ThreeBandPlanes bCb = DecomposeActiveBands(f.masterCb, ActiveRect::Full(f.cW, f.cH));
-			const ThreeBandPlanes bCr = DecomposeActiveBands(f.masterCr, ActiveRect::Full(f.cW, f.cH));
-			for (size_t i = 0; i < f.prevCb.v.size(); ++i)
-			{
-				f.prevCb.v[i] -= bCb.H.v[i]; f.nextCb.v[i] -= bCb.H.v[i];
-				f.prevCr.v[i] -= bCr.H.v[i]; f.nextCr.v[i] -= bCr.H.v[i];
-			}
-		}
 		ChromaProcessInput in = f.in;
+		in.hasCleanSplit = false;
+		in.receivedCb = AddUniformNoise(in.receivedCb, 6.0, 7401u);
+		in.receivedCr = AddUniformNoise(in.receivedCr, 6.0, 7402u);
 		in.explicitDefocusedCells = &f.bokehMask;
-		in.retainedGrainVarCb.assign(f.Cells(), 60.0);
-		in.retainedGrainVarCr.assign(f.Cells(), 60.0);
 		Config rule = ChromaCfg(BokehMode::LowBandCellOnly);       // skipFineBandInBokeh true (default): the L+M rule
 		rule.enableSmoothLayer4Guard = true;
 		Config noRule = rule;
