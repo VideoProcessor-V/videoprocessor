@@ -248,6 +248,10 @@ namespace
 		// +lmDark<p> (TD lead 4, 11-29, band answer): H weight 0 on cells whose RECEIVED mean luma is below 64 + p% x 876 codes
 		// (10-bit nominal range): L + M only in the dark, where the P10g stand-in under-reads grain (bs3 / bs6). 0 = off.
 		double lmDarkPct = 0.0;
+		// +blindC (TD lead 4, 11-29, design item 3): c from the RECEIVED statistics only (three-cornered hat: c_i = mean over the
+		// other active references j of E[d_i d_j] = the current frame's own error variance when errors are independent, >= 0),
+		// no master. With +eqSplit it is a blind import-AMOUNT estimator. Same cells, folds and solver as the oracle.
+		bool blindC = false;
 		bool CustomSplit() const { return sigmaFine > 0.0 || sigmaBase > 0.0; }
 	};
 
@@ -535,6 +539,16 @@ namespace
 						{
 							cm[i] = cv[fold][sub[i]] / n[fold];
 							for (int j = 0; j < subK; ++j) Cm[i][j] = C[fold][sub[i]][sub[j]] / n[fold];
+						}
+						if (o.blindC)
+						{
+							if (subK < 2) continue; // no partner: the three-cornered hat has no estimate (abstain)
+							for (int i = 0; i < subK; ++i)
+							{
+								double acc = 0.0;
+								for (int j = 0; j < subK; ++j) if (j != i) acc += Cm[i][j];
+								cm[i] = (std::max)(0.0, acc / (subK - 1));
+							}
 						}
 						if (o.eqSplit)
 						{
@@ -1220,6 +1234,7 @@ namespace
 		else if (m == "bLMH") a.oo.bandMask = 7;
 		else if (m.size() > 2 && m.rfind("hg", 0) == 0) a.oo.hGrainK = std::atof(m.c_str() + 2);
 		else if (m.size() > 6 && m.rfind("lmDark", 0) == 0) a.oo.lmDarkPct = std::atof(m.c_str() + 6); // H off on dark cells (received mean < p % of range)
+		else if (m == "blindC") a.oo.blindC = true; // oracle arms: c from the received statistics only (no master)
 		else if (m == "eqSplit") a.oo.eqSplit = true; // oracle arms: equal weights across the active references (import amount only)
 		else if (m == "l4") a.oo.l4 = true; // oracle arms: the engine's Layer-4 grain rule on the oracle output (checked in MakeArm)
 		else if (m == "gt") a.gt = true; // dump the output luma of the grain tiles (<out>\grain_regions.txt) per window frame
@@ -1343,7 +1358,7 @@ namespace
 			if (!ApplyConfigModifier(m, a)) return false;
 			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
 		}
-		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit || a.oo.lmDarkPct > 0.0;
+		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit || a.oo.lmDarkPct > 0.0 || a.oo.blindC;
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
 		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
 		if (a.oo.CustomSplit())
