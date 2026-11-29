@@ -86,6 +86,7 @@ def cmd_prep(a):
     os.makedirs(a.out, exist_ok=True)
     fb = w * h * 4
     clean, n = decode(a.src, a.ss, a.frames, w, h)
+    clean = np.clip(np.frombuffer(clean, "<u2"), 4, 1019).astype("<u2").tobytes()   # v210 carries 4..1019 only
     open(os.path.join(a.out, "clean.yuv"), "wb").write(clean)
     written = sorted(int(v) for v in a.written.split(","))
     with open(os.path.join(a.out, "probeA.yuv"), "wb") as fa, open(os.path.join(a.out, "probeB.yuv"), "wb") as fbb:
@@ -103,7 +104,7 @@ def cmd_prep(a):
         pre, pn = decode(a.src, pss, pre_n, w, h, fps_filter="fps=%g" % (1.0 / step))
         with open(os.path.join(a.out, "preroll.y"), "wb") as f:
             for i in range(pn):
-                f.write(pre[i * fb:i * fb + w * h * 2])
+                f.write(np.clip(np.frombuffer(pre[i * fb:i * fb + w * h * 2], "<u2"), 4, 1019).astype("<u2").tobytes())
     else:
         pn = 0
         open(os.path.join(a.out, "preroll.y"), "wb").close()
