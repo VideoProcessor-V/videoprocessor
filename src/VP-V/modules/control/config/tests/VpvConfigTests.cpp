@@ -6982,8 +6982,8 @@ namespace
 					require(!isUnmergedTdOrSidKey(QString::fromLatin1(item.id)),
 						(std::string("W6-4a Q-1: dead TD/SID item in Organisation(): ") + item.id).c_str());
 
-		require(Vpv::SameValue(table.Default("render_ahead"), "off") && Vpv::SameValue(table.Default("interpolation"), "off"),
-			"W6-4a: render_ahead and interpolation must stay default off in TierTable");
+		require(Vpv::SameValue(table.Default("render_ahead"), "on") && Vpv::SameValue(table.Default("interpolation"), "off"),
+			"S3F-RA-DEFAULT: render_ahead is default on and interpolation stays default off in TierTable");
 
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir, "[general]\nfullscreen: false\n[vprenderer]\nvector_demand: on\n");
@@ -7093,11 +7093,11 @@ namespace
 				camAhead->text().contains(QStringLiteral("default off"), Qt::CaseInsensitive),
 				"W6-4a: camera_ahead_fit must label experimental and default off");
 
-			// 7. render_ahead clearly labelled default OFF.
+			// 7. render_ahead clearly labelled default ON (S3F-RA-DEFAULT side branch).
 			auto* renderAhead = control<QComboBox>(window, Vpv::ObjectName("motion.render_ahead"));
-			require(renderAhead->accessibleName().contains(QStringLiteral("default off"), Qt::CaseInsensitive) &&
-				renderAhead->toolTip().contains(QStringLiteral("Default off"), Qt::CaseInsensitive),
-				("W6-4a: render_ahead must clearly label default off, got: " + S(renderAhead->accessibleName())).c_str());
+			require(renderAhead->accessibleName().contains(QStringLiteral("default on"), Qt::CaseInsensitive) &&
+				renderAhead->toolTip().contains(QStringLiteral("Default on"), Qt::CaseInsensitive),
+				("S3F-RA-DEFAULT: render_ahead must clearly label default on, got: " + S(renderAhead->accessibleName())).c_str());
 
 			// 8. Q-9 interpolation: always copy accurate for 24/25/29.97/30p -> 60/120 Hz.
 			auto* vpvInterp = control<QComboBox>(window, Vpv::ObjectName("motion.interpolation"));
