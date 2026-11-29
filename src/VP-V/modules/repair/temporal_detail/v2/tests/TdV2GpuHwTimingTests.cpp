@@ -13,6 +13,9 @@
 //     `pl_gpu_finish`-bracketed frame GPU ms (p50 / p95 over 20 warmup + 200 timed frames, ABAB repeats)
 //     plus actual ScratchArena + persistent + DXGI process VRAM at 1920x1080 and 3840x2160 across:
 //       * `Preset::RealTime` and `Preset::Reference` for `K = 1, 2, 3`
+//       * TD K (2026-11-29): DISTINCT reference textures per slot (K3 distinct = prev, next, prev 2 on CPU motion fields, beside
+//         the K3 anchored-carry arm), the per-pass breakdown at EVERY arm, the per-band count arms bandRefCount 221 / 211 at
+//         K2, and a K4 row (the GPU holds 3 slots: K4 needs the bindings sub-item, see the K coder log)
 //       * Chroma `4:2:0` and `4:2:2`
 //       * Plan `6.6` `chromaReuseLumaWeights` OFF vs ON (ABAB interleaved repeats)
 #ifndef NOMINMAX
@@ -429,14 +432,14 @@ public:
 			nTimed);
 		outLog << hdrLine;
 
-		outLog << "\n### 1. Luma Zero-Copy GPU Timings (1080p & 4K, RealTime vs Reference, K = 1, 2, 3)\n"
-		       << "| Resolution | Preset | K | Dispatches | KernelSum p50 (ms) | KernelSum p95 (ms) | SyncedWall p50 (ms) | SyncedWall p95 (ms) | Arena MiB | Persist MiB | DXGI Process MiB |\n"
+		outLog << "\n### 1. Luma Zero-Copy GPU Timings (1080p & 4K, RealTime vs Reference, K = 1, 2, 3; TD K arms)\n"
+		       << "| Resolution | Preset | Arm | Dispatches | KernelSum p50 (ms) | KernelSum p95 (ms) | SyncedWall p50 (ms) | SyncedWall p95 (ms) | Arena MiB | Persist MiB | DXGI Process MiB |\n"
 		       << "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
 
 		std::ostringstream passBreakdownLog;
-		passBreakdownLog << "\n### 2. Representative 4K Per-Pass D3D11 Timestamp Breakdown (K=2)\n"
-		                 << "| Preset | Pass Slot | Pass p50 (ms) | Pass p95 (ms) |\n"
-		                 << "|---|---|---:|---:|\n";
+		passBreakdownLog << "\n### 2. 4K Per-Pass D3D11 Timestamp Breakdown (every arm)\n"
+		                 << "| Preset | Arm | Pass Slot | Pass p50 (ms) | Pass p95 (ms) |\n"
+		                 << "|---|---|---|---:|---:|\n";
 
 		std::ostringstream chromaLog;
 		chromaLog << "\n### 3. Chroma GPU Timings & Plan 6.6 `chromaReuseLumaWeights` ABAB Comparison (1080p & 4K)\n"
@@ -457,6 +460,8 @@ public:
 			pl_tex cleanY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 102u);
 			pl_tex prevPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 103u);
 			pl_tex nextPeakY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 104u);
+			pl_tex prevPeak2Y = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, false, 111u); // TD K: distinct 3rd
+			const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 			pl_tex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 105u);
 			pl_tex outClean = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 106u);
 			pl_tex outDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, w, h, true, 107u);
@@ -474,15 +479,28 @@ public:
 				const auto plan = VpSkeleton::PlanArena(reqs, VpSkeleton::Tier::T2);
 				Assert::IsTrue(arena.Reserve(plan), L"Failed to allocate luma ScratchArena on NVIDIA GPU");
 
-				for (int K : { 1, 2, 3 })
+				// TD K arms: label, K, anchored carry (K3 legacy arm), distinct CPU-motion 3rd ref, bandRefCount L / M / H.
+				struct BenchArm { const char* label; int K; bool carry; bool distinct3; int kb[3]; };
+				const BenchArm arms[] = {
+					{ "K1", 1, false, false, { 4, 4, 4 } },
+					{ "K2", 2, false, false, { 4, 4, 4 } },
+					{ "K3 carry", 3, true, false, { 4, 4, 4 } },
+					{ "K3 distinct", 3, false, true, { 4, 4, 4 } },
+					{ "K2 kb221", 2, false, false, { 2, 2, 1 } },
+					{ "K2 kb211", 2, false, false, { 2, 1, 1 } },
+				};
+				for (const BenchArm& arm : arms)
 				{
+					const int K = arm.K;
 					Config cfg = MakePreset(preset, Mode::On);
-					cfg.enableAnchoredCarry = (K == 3);
+					cfg.enableAnchoredCarry = arm.carry;
 					cfg.chromaReuseLumaWeights = true;
+					for (int b = 0; b < 3; ++b)
+						cfg.bandRefCount[b] = arm.kb[b];
 					TdV2GpuEngine eng(cfg);
 
-					// Seed confirmed peak anchor at seq=0 and advance to age 2 when K == 3 so anchored carry serves slot 2.
-					if (K == 3)
+					// Seed confirmed peak anchor at seq=0 and advance to age 2 for the carry arm so anchored carry serves slot 2.
+					if (arm.carry)
 					{
 						GpuFrameInput seedIn{};
 						seedIn.seq = 0; seedIn.w = w; seedIn.h = h;
@@ -517,10 +535,23 @@ public:
 						gIn.prevPeak.cleanTex = prevPeakY;
 						if (K >= 2)
 							gIn.nextPeak.cleanTex = nextPeakY;
-						gIn.motionVecTex = mvTex;
-						gIn.motionMetaTex = mmTex;
-						gIn.cellPriorTex = cpTex;
-						gIn.hasAnchorComposedMotion = (K == 3);
+						if (arm.distinct3)
+						{
+							// Distinct 3rd texture: prevPeak2 has no pre-packed slot, so this arm uploads CPU motion fields
+							// (the upload is outside the kernel sum; the wall time includes it).
+							gIn.prevPeak2.cleanTex = prevPeak2Y;
+							gIn.prevPeak.motion = &stillMf;
+							gIn.nextPeak.motion = &stillMf;
+							gIn.prevPeak2.motion = &stillMf;
+							gIn.cellPriorTex = cpTex;
+						}
+						else
+						{
+							gIn.motionVecTex = mvTex;
+							gIn.motionMetaTex = mmTex;
+							gIn.cellPriorTex = cpTex;
+						}
+						gIn.hasAnchorComposedMotion = arm.carry;
 						gIn.frameRole = QualityPattern::FrameRole::NonReference;
 
 						GpuFrameOutput gOut{};
@@ -557,24 +588,30 @@ public:
 					char row[384];
 					std::snprintf(
 						row, sizeof(row),
-						"| %s | %s | %d | %d | %.3f | %.3f | %.3f | %.3f | %.2f | %.2f | %.1f |\n",
-						resName, PresetToken(preset), K, dispatchesObserved,
+						"| %s | %s | %s | %d | %.3f | %.3f | %.3f | %.3f | %.2f | %.2f | %.1f |\n",
+						resName, PresetToken(preset), arm.label, dispatchesObserved,
 						kp.p50, kp.p95, wp.p50, wp.p95, arenaMib, persistMib, dxgiMib);
 					outLog << row;
 
-					if (w == 3840 && K == 2)
+					if (w == 3840)
 					{
 						for (size_t s = 0; s < collector.slotNames.size() && s < collector.perSlotSamplesMs.size(); ++s)
 						{
 							const PercentilePair sp = ComputePercentiles(collector.perSlotSamplesMs[s]);
-							char pRow[256];
-							std::snprintf(pRow, sizeof(pRow), "| %s | %s | %.3f | %.3f |\n",
-								PresetToken(preset), collector.slotNames[s].c_str(), sp.p50, sp.p95);
+							char pRow[288];
+							std::snprintf(pRow, sizeof(pRow), "| %s | %s | %s | %.3f | %.3f |\n",
+								PresetToken(preset), arm.label, collector.slotNames[s].c_str(), sp.p50, sp.p95);
 							passBreakdownLog << pRow;
 						}
 					}
 
 					eng.Release(ctx.gpu);
+				}
+				{
+					char k4Row[256];
+					std::snprintf(k4Row, sizeof(k4Row), "| %s | %s | K4 | - | not on the GPU (kMaxGpuRefs 3; p2a_cell_stats / c3_blend_bound bindings) | | | | | | |\n",
+						resName, PresetToken(preset));
+					outLog << k4Row;
 				}
 				arena.Release();
 			}
@@ -690,7 +727,7 @@ public:
 					pl_tex_destroy(ctx.gpu, t);
 			}
 
-			for (pl_tex* t : { &recY, &cleanY, &prevPeakY, &nextPeakY, &outY, &outClean, &outDelta, &outMaps, &outLw, &outDiagC, &mvTex, &mmTex, &cpTex })
+			for (pl_tex* t : { &recY, &cleanY, &prevPeakY, &nextPeakY, &prevPeak2Y, &outY, &outClean, &outDelta, &outMaps, &outLw, &outDiagC, &mvTex, &mmTex, &cpTex })
 				pl_tex_destroy(ctx.gpu, t);
 		}
 
