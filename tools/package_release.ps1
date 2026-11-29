@@ -3,6 +3,8 @@ param(
     [string]$BuildRoot,
     [string]$StageRoot,
     [string]$VcRedistPath = $env:VP_VC_REDIST_X64,
+    # owner 2026-11-29: the face.mask model (YuNet) is packaged from a configured directory, never committed.
+    [string]$FaceModelRoot = $env:VP_FACE_MODEL_DIR,
     [switch]$DryRun
 )
 
@@ -34,6 +36,7 @@ if (-not $VcRedistPath -or -not (Test-Path -LiteralPath $VcRedistPath -PathType 
 $VcRedistPath = [IO.Path]::GetFullPath($VcRedistPath)
 . (Join-Path $repositoryRoot 'packaging\prerequisites\runtime-common.ps1')
 . (Join-Path $PSScriptRoot 'runtime_packaging.ps1')
+. (Join-Path $PSScriptRoot 'face_model_packaging.ps1')
 
 $manifestPath = Join-Path $repositoryRoot 'packaging\release-manifest.json'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -48,7 +51,9 @@ $sourceRoots = @{
     libplaceboBeta = Join-Path $repositoryRoot '3rdparty\libplacebo-beta'
     nvapi = Join-Path $repositoryRoot '3rdparty\nvapi'
     vcRedist = Split-Path -Parent $VcRedistPath
+    faceModel = Resolve-VpFaceModelRoot -FaceModelRoot $FaceModelRoot -RepositoryRoot $repositoryRoot
 }
+Assert-VpManifestSourceHashes -Manifest $manifest -SourceRoots $sourceRoots
 $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $expectedDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($entry in @($manifest.directories)) {
@@ -236,5 +241,6 @@ foreach ($relativeDirectory in $expectedDirectories) {
     }
 }
 
+Assert-VpFaceModelStaged -StageRoot $StageRoot -Manifest $manifest
 Write-Host "Release staged and verified: $($actual.Count) files"
 Write-Host 'Active configuration was not read or modified; only VideoProcessor.cfg.example was staged.'

@@ -13,7 +13,10 @@ param(
     [switch]$NoUpdater,
     # audit 2026-10-16: optional official MWCapture SDK root, passed to MSBuild as
     # /p:MagewellSdkRoot=... for isolated worktrees (AGENTS.md "Local x64 Release builds").
-    [string]$MagewellSdkRoot
+    [string]$MagewellSdkRoot,
+    # owner 2026-11-29: directory holding face_detection_yunet_2026may.onnx + LICENSE-YuNet.txt (outside the repository);
+    # package_release.ps1 copies both beside the exe and verifies the manifest's sha256.
+    [string]$FaceModelRoot = $env:VP_FACE_MODEL_DIR
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -71,7 +74,7 @@ try {
     if ($afterBuild.build -ne $identity.build -or $afterBuild.fingerprint -ne $identity.fingerprint) {
         throw 'Sources changed during the build.'
     }
-    & (Join-Path $PSScriptRoot 'package_release.ps1') -VcRedistPath $VcRedistPath
+    & (Join-Path $PSScriptRoot 'package_release.ps1') -VcRedistPath $VcRedistPath -FaceModelRoot $FaceModelRoot
     $payload = Join-Path $artifactRoot 'release\VideoProcessor'
     $localRuntime = & (Join-Path $PSScriptRoot 'stage_app_local_runtime.ps1') -PayloadRoot $payload -RuntimeDirectories $RuntimeDirectories
     # The updater is managed .NET Framework code using Windows' existing runtime.
