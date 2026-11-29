@@ -229,7 +229,39 @@ namespace
 		bool bound = true;  // per-band + joint kappa * sqrt(U) bounds
 		bool lmDefocus = false;                        // H band weight 0 on the true defocus cells (L + M only there)
 		const std::vector<uint8_t>* defocusMask = nullptr; // per-cell true defocus label of the current frame (set per frame)
+		// Band sweep (owner 11-28 late: "an L/M/H threshold that recovers most of the gain and protects grain"), oracle only:
+		//   sigmaFine / sigmaBase = the M/H and L/M crossovers of the U2 split (0 = the U2 table, kSigmaFine 1.0 / kSigmaBase
+		//   2.5), built with the U2 unit's own Taps / BlurTaps exactly as DecomposeActiveBands; bandMask = bands allowed
+		//   (bit 0 L, 1 M, 2 H); hGrainK > 0 = H allowed only on cells whose grain-free H energy exceeds hGrainK x the
+		//   cell's retained grain variance (the P10g stand-in the engine gets).
+		double sigmaFine = 0.0;
+		double sigmaBase = 0.0;
+		int bandMask = 7;
+		double hGrainK = 0.0;
+		bool CustomSplit() const { return sigmaFine > 0.0 || sigmaBase > 0.0; }
 	};
+
+	// The U2 L / M / H split with explicit crossovers (the same Taps(sigma, 3.0, true, 0), Replicate edges and band
+	// algebra as DecomposeActiveBands on the full active rect; D3 is not built: the band-sweep oracles are ungated).
+	ThreeBandPlanes DecomposeBandsSigma(const TdV2Plane& p, double sigmaFine, double sigmaBase)
+	{
+		const double sF = sigmaFine > 0.0 ? sigmaFine : VpUnit::BandFromBase::kSigmaFine;
+		const double sB = sigmaBase > 0.0 ? sigmaBase : VpUnit::BandFromBase::kSigmaBase;
+		ThreeBandPlanes out;
+		out.L = TdV2Plane(p.w, p.h, 0.0); out.M = TdV2Plane(p.w, p.h, 0.0); out.H = TdV2Plane(p.w, p.h, 0.0); out.D3 = TdV2Plane(p.w, p.h, 0.0);
+		const auto tF = VpUnit::BandFromBase::Taps<double>(sF, 3.0, true, 0.0);
+		const auto tB = VpUnit::BandFromBase::Taps<double>(sB, 3.0, true, 0.0);
+		std::vector<double> gF, gB;
+		VpUnit::BandFromBase::BlurTaps(p.v, gF, p.w, p.h, tF, VpUnit::BandFromBase::EdgeMode::Replicate);
+		VpUnit::BandFromBase::BlurTaps(p.v, gB, p.w, p.h, tB, VpUnit::BandFromBase::EdgeMode::Replicate);
+		for (size_t i = 0; i < p.v.size(); ++i)
+		{
+			out.L.v[i] = gB[i];
+			out.M.v[i] = gF[i] - gB[i];
+			out.H.v[i] = p.v[i] - gF[i];
+		}
+		return out;
+	}
 
 	const TdV2Plane& BandOf(const ThreeBandPlanes& b, int i) { return i == 0 ? b.L : (i == 1 ? b.M : b.H); }
 
@@ -315,13 +347,16 @@ namespace
 		const size_t nCells = static_cast<size_t>(cw) * ch;
 		const ActiveRect active = ActiveRect::Full(w, h);
 		const TdV2Plane& X = o.useSplit ? cur.clean : cur.recvY;
+		const bool custom = o.CustomSplit();
 		struct R
 		{
 			std::shared_ptr<const WarpOut> keep;
+			std::shared_ptr<const ThreeBandPlanes> own; // band-sweep split of the warped reference (else the cached U2 split)
 			const ThreeBandPlanes& bands;
 			const std::vector<uint8_t>& valid;
 			MotionGateResult gate;
-			R(std::shared_ptr<const WarpOut> k, MotionGateResult g) : keep(std::move(k)), bands(keep->bands), valid(keep->valid), gate(std::move(g)) {}
+			R(std::shared_ptr<const WarpOut> k, std::shared_ptr<const ThreeBandPlanes> ob, MotionGateResult g)
+				: keep(std::move(k)), own(std::move(ob)), bands(own ? *own : keep->bands), valid(keep->valid), gate(std::move(g)) {}
 		};
 		std::vector<R> refs;
 		for (const RefIn& ri : refsIn)
@@ -330,7 +365,10 @@ namespace
 			// the engine's gate call with the engine's arguments: frame span |t - ref| (speed per frame), no fast-object mask
 			// (none supplied to the engine either), the arm's trajectory-dilation switch, canonical cells
 			const int span = std::abs(cur.idx - ri.fd->idx);
-			refs.emplace_back(CachedLumaWarp(cache, cfg, cur, ri, o.useSplit),
+			auto wk = CachedLumaWarp(cache, cfg, cur, ri, o.useSplit);
+			std::shared_ptr<const ThreeBandPlanes> ob;
+			if (custom) ob = std::make_shared<ThreeBandPlanes>(DecomposeBandsSigma(wk->warped, o.sigmaFine, o.sigmaBase));
+			refs.emplace_back(std::move(wk), std::move(ob),
 			                  o.engineLike ? EvaluateCameraRelativeMotionGate(*ri.mf, nullptr, cfg.enableHardFbOcclusionGate, span, nullptr,
 			                                                                  cfg.enableTrajectoryMotionDilation, cellPx)
 			                               : MotionGateResult{});
@@ -338,9 +376,10 @@ namespace
 		const int K = static_cast<int>(refs.size());
 		if (K == 0) return cur.recvY;
 		(void)X;
-		const auto xBp = cache.Bands(cur.idx, o.useSplit ? 0 : 1, o.useSplit ? cur.clean : cur.recvY);
-		const auto yBp = cache.Bands(cur.idx, 1, cur.recvY);
-		const auto tBp = cache.Bands(cur.idx, 2, masterY);
+		const auto xBp = custom ? std::make_shared<const ThreeBandPlanes>(DecomposeBandsSigma(o.useSplit ? cur.clean : cur.recvY, o.sigmaFine, o.sigmaBase))
+		                        : cache.Bands(cur.idx, o.useSplit ? 0 : 1, o.useSplit ? cur.clean : cur.recvY);
+		const auto yBp = custom ? std::make_shared<const ThreeBandPlanes>(DecomposeBandsSigma(cur.recvY, o.sigmaFine, o.sigmaBase)) : cache.Bands(cur.idx, 1, cur.recvY);
+		const auto tBp = custom ? std::make_shared<const ThreeBandPlanes>(DecomposeBandsSigma(masterY, o.sigmaFine, o.sigmaBase)) : cache.Bands(cur.idx, 2, masterY);
 		const ThreeBandPlanes& xB = *xBp;
 		const ThreeBandPlanes& yB = *yBp;
 		const ThreeBandPlanes& tB = *tBp;
@@ -364,6 +403,23 @@ namespace
 				wFold[b][1][k].assign(nCells, 0.0);
 				diagC[b][k].assign(nCells, 0.0);
 			}
+		}
+		// band sweep: H allowed only where the current grain-free H energy exceeds hGrainK x the cell's retained grain variance
+		std::vector<uint8_t> hAboveGrain;
+		if (o.hGrainK > 0.0)
+		{
+			hAboveGrain.assign(nCells, 0u);
+			const TdV2Plane& xh = xB.H;
+			for (int cy = 0; cy < ch; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					double e = 0.0; size_t n = 0;
+					for (int y = cy * cellPx; y < (std::min)(h, (cy + 1) * cellPx); ++y)
+						for (int x = cx * cellPx; x < (std::min)(w, (cx + 1) * cellPx); ++x) { const double v = xh.v[static_cast<size_t>(y) * w + x]; e += v * v; ++n; }
+					const size_t ci = static_cast<size_t>(cy) * cw + cx;
+					const double g = ci < cur.retGrain.size() ? cur.retGrain[ci] : 0.0;
+					hAboveGrain[ci] = (n > 0 && e / n > o.hGrainK * g) ? 1u : 0u;
+				}
 		}
 		// Per-cell, per-fold sufficient statistics first (one pass over the pixels), then pooling at cell level: identical
 		// sums to pooling the pixels directly, O(pixels) instead of O(pixels x pool area) (needed at 4K).
@@ -441,6 +497,8 @@ namespace
 							? ((b == 0) ? refs[k].gate.gateL[ci] : ((b == 1) ? refs[k].gate.gateMH[ci] : refs[k].gate.gateH[ci]))
 							: 1.0;
 						if (o.lmDefocus && b == 2 && o.defocusMask != nullptr && ci < o.defocusMask->size() && (*o.defocusMask)[ci]) g = 0.0;
+						if ((o.bandMask & (1 << b)) == 0) g = 0.0;
+						if (b == 2 && o.hGrainK > 0.0 && !hAboveGrain[ci]) g = 0.0;
 						gk[k] = g;
 						if (g > 0.0) sub[subK++] = k;
 					}
@@ -963,6 +1021,8 @@ namespace
 		bool chroma = false;
 		bool cdiag = false;
 		bool c2x2 = false;   // dump output planes per window frame for the chroma 2x2 (TD chroma x chroma upscale)
+		bool gt = false;     // dump the output luma of the grain regions per window frame (band / grain sweep)
+		std::FILE* gtf = nullptr;
 		bool ctr = false;    // centre chroma siting for the TD chroma inputs and the set-top-box upsample model
 		int boxFmt = 0;              // 0 = direct 4:2:0 delivery; 444 / 422 = box-upsampled delivery (chroma-only arm)
 		bool boxUnidentified = false; // box arm with the coded grid NOT identified (coarse-band chroma mode)
@@ -1084,6 +1144,15 @@ namespace
 		else if (m == "bokehMatch") c.bokehMatchDelta = kBokehMatchDeltaNormal;
 		else if (m == "lmDefocus") a.oo.lmDefocus = true;
 		else if (m == "blindRefs") a.trueRefs = false; // ORP_* oracle on the detector's roles (intended inputs) instead of true peaks
+		// band sweep (oracle arms only; checked in MakeArm): xf<sigma> M/H crossover, xb<sigma> L/M crossover, bL / bLM / bLMH
+		// band permission, hg<k> H only above k x the cell's retained grain variance
+		else if (m.size() > 2 && m.rfind("xf", 0) == 0) a.oo.sigmaFine = std::atof(m.c_str() + 2);
+		else if (m.size() > 2 && m.rfind("xb", 0) == 0) a.oo.sigmaBase = std::atof(m.c_str() + 2);
+		else if (m == "bL") a.oo.bandMask = 1;
+		else if (m == "bLM") a.oo.bandMask = 3;
+		else if (m == "bLMH") a.oo.bandMask = 7;
+		else if (m.size() > 2 && m.rfind("hg", 0) == 0) a.oo.hGrainK = std::atof(m.c_str() + 2);
+		else if (m == "gt") a.gt = true; // dump the output luma of the grain tiles (<out>\grain_regions.txt) per window frame
 #ifdef TD_HAS_FABLE
 		else if (m == "fable" || m == "fableFull" || m == "fableMin")
 		{
@@ -1190,6 +1259,14 @@ namespace
 		{
 			if (!ApplyConfigModifier(m, a)) return false;
 			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
+		}
+		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0;
+		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
+		if (a.oo.CustomSplit())
+		{
+			const double sF = a.oo.sigmaFine > 0.0 ? a.oo.sigmaFine : VpUnit::BandFromBase::kSigmaFine;
+			const double sB = a.oo.sigmaBase > 0.0 ? a.oo.sigmaBase : VpUnit::BandFromBase::kSigmaBase;
+			if (!(sF > 0.0 && sB > sF)) return false;
 		}
 		return true;
 	}
@@ -1628,8 +1705,50 @@ int main(int argc, char** argv)
 			CreateDirectoryA((outDir + "\\c2x2").c_str(), nullptr);
 			CreateDirectoryA((outDir + "\\c2x2\\" + a->name).c_str(), nullptr);
 		}
+		if (a->gt)
+		{
+			CreateDirectoryA((outDir + "\\grain").c_str(), nullptr);
+			a->gtf = std::fopen((outDir + "\\grain\\" + a->name + ".f32").c_str(), "wb");
+		}
 		arms.push_back(std::move(a));
 	}
+	// grain regions (band / grain sweep): rectangles "y0 x0 h w" chosen by grain_tiles.py from the master with the
+	// tools/eval eval_metrics flat-tile rule (plus a lowpass margin); per window frame the master, the received picture and
+	// every +gt arm's output luma are written region by region, row-major float32 (no full frames)
+	std::vector<std::array<int, 4>> gtRegions;
+	std::FILE* gtMaster = nullptr;
+	std::FILE* gtRecv = nullptr;
+	{
+		bool anyGt = false;
+		for (const auto& ap : arms) anyGt = anyGt || ap->gt;
+		if (anyGt)
+		{
+			std::ifstream rf(outDir + "\\grain_regions.txt");
+			std::string line;
+			while (std::getline(rf, line))
+			{
+				std::istringstream is(line);
+				std::array<int, 4> r{};
+				if (is >> r[0] >> r[1] >> r[2] >> r[3] && r[0] >= 0 && r[1] >= 0 && r[2] > 0 && r[3] > 0 && r[0] + r[2] <= H && r[1] + r[3] <= W) gtRegions.push_back(r);
+			}
+			if (gtRegions.empty()) { LOG("+gt arms need %s\\grain_regions.txt (grain_tiles.py)", outDir.c_str()); return 2; }
+			gtMaster = std::fopen((outDir + "\\grain\\master.f32").c_str(), "wb");
+			gtRecv = std::fopen((outDir + "\\grain\\recv.f32").c_str(), "wb");
+			LOG("grain regions: %zu", gtRegions.size());
+		}
+	}
+	auto dumpRegions = [&](std::FILE* f, const TdV2Plane& p)
+	{
+		if (f == nullptr) return;
+		std::vector<float> row;
+		for (const auto& r : gtRegions)
+			for (int y = r[0]; y < r[0] + r[2]; ++y)
+			{
+				row.resize(static_cast<size_t>(r[3]));
+				for (int x = 0; x < r[3]; ++x) row[static_cast<size_t>(x)] = static_cast<float>(p.at(r[1] + x, y));
+				std::fwrite(row.data(), sizeof(float), row.size(), f);
+			}
+	};
 	std::FILE* recvOut = std::fopen((outDir + "\\recv.cells.f32").c_str(), "wb");
 
 	PipeDecoder decR, decM;
@@ -1754,6 +1873,7 @@ int main(int argc, char** argv)
 		const bool inWin = (t >= winStart && t < winEnd);
 		TdV2Plane mY, mCb, mCr;
 		if (inWin) { mY = ToPlane(cur.mY, W, H); mCb = ToPlane(cur.mU, W / 2, H / 2); mCr = ToPlane(cur.mV, W / 2, H / 2); }
+		if (inWin) { dumpRegions(gtMaster, mY); dumpRegions(gtRecv, cur.recvY); }
 		secShared += Secs(ts);
 		if (inWin)
 		{
@@ -2168,6 +2288,7 @@ int main(int argc, char** argv)
 				std::fwrite(rec.data(), sizeof(float), rec.size(), a.out);
 				if (!peak) ++a.processed;
 				if (a.c2x2) DumpC2x2(outDir + "\\c2x2\\" + a.name, t, 0, outY, outCb, outCr);
+				if (a.gt) dumpRegions(a.gtf, outY);
 			}
 			a.secs += Secs(ta);
 		};
@@ -2183,7 +2304,9 @@ int main(int argc, char** argv)
 			LOG("frame %d/%d shared %.0fs motion %.0fs |%s", t, winEnd - 1, secShared, secMotion, line.c_str());
 		}
 	}
-	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); }
+	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); if (ap->gtf) std::fclose(ap->gtf); }
+	if (gtMaster) std::fclose(gtMaster);
+	if (gtRecv) std::fclose(gtRecv);
 	if (defocusOut != nullptr)
 	{
 		std::fclose(defocusOut);
@@ -2210,10 +2333,10 @@ int main(int argc, char** argv)
 			             ? (ap->refsAll ? "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift) refsAll-variant(refs Peak+Reference, confirmed Peak)"
 			                            : "intended(U7 cuts, no forced peaks, prevPeak2, U14 anchor + direct kDrift)")
 			             : "legacy(pre-11-28: forced peak every 8, anchor field == prev-peak field, kDrift 0, no U7, no prevPeak2)");
-			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d focus=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f] cfg=[%s]\n",
+			std::fprintf(rj, "armcfg=%s kind=%s path=%s refs=%s chroma=%d box=%d oracle=[engineLike=%d gate=%d focus=%d pool=%d huber=%d bound=%d split=%d kappa=%.2f xf=%.2f xb=%.2f bands=%d hg=%.2f] cfg=[%s]\n",
 			             ap->name.c_str(), kind, ap->gpu ? "gpu_production_engine(ProcessFrame,cpu_staging)" : "cpu", ap->trueRefs ? "true_peaks" : (ap->adjRefs ? "adjacent" : "blind_peaks"),
 			             ap->chroma ? 1 : 0, ap->boxFmt, ap->oo.engineLike ? 1 : 0, ap->oo.gate ? 1 : 0, ap->oo.focus ? 1 : 0, ap->oo.pool ? 1 : 0, ap->oo.huber ? 1 : 0, ap->oo.bound ? 1 : 0,
-			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ConfigDump(ap->cfg).c_str());
+			             ap->oo.useSplit ? 1 : 0, ap->oo.kappa, ap->oo.sigmaFine, ap->oo.sigmaBase, ap->oo.bandMask, ap->oo.hGrainK, ConfigDump(ap->cfg).c_str());
 		}
 		for (auto& x : xcheck) std::fprintf(rj, "xcheck=%s frames=%d max_abs=%.6g mean_abs=%.6g\n", x.first.c_str(), xcheckN[x.first], x.second.first, x.second.second / (std::max)(1, xcheckN[x.first]));
 		std::fprintf(rj, "camera=fits %zu valid %zu (shared CameraModel::Fitter on the harness pairs; P7 step + reference homographies: %s)%s\n",
