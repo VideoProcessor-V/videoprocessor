@@ -396,8 +396,11 @@ namespace VideoProcessorTest
         // their replacements, and every other key is untouched.
         TEST_METHOD(RetiredRendererSettingsMigrate)
         {
-            for (const char* key : { "fix_scene_cooldown", "dejudder_picture_area", "dither_vectors_new_frame", "preserve_extended_range" })
+            for (const char* key : { "fix_scene_cooldown", "dejudder_picture_area", "dither_vectors_new_frame" })
                 Assert::IsNotNull(RetiredSettings::FindKey(key), std::wstring(key, key + strlen(key)).c_str());
+            // A2: VP-V's own retired profile key (RetiredSettings::FindVpvKey, defined in VpvRendererSettings.cpp).
+            Assert::IsNotNull(RetiredSettings::FindVpvKey("preserve_extended_range"), L"preserve_extended_range is a VP-V retired key");
+            Assert::IsNull(RetiredSettings::FindVpvKey("extended_range_more_cases"), L"extended_range_more_cases is live");
             for (const char* key : { "native_rgb_ingest", "capture_path", "optical_flow", "dejudder_warp_stage" })
                 Assert::IsNull(RetiredSettings::FindKey(key), std::wstring(key, key + strlen(key)).c_str());
             Assert::AreEqual(std::string("auto"), RetiredSettings::Migrate("adaptive_faithful", "Polar"));
