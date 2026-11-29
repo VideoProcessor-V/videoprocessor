@@ -1371,7 +1371,7 @@ namespace
 				<< settings.scopeSubtitleEngageDriftMs << '|'
 				<< settings.scopeSubtitleReleaseDriftMs << '|'
 				<< settings.scopeSubtitlePaddingPixels << '|'
-				<< settings.scopeSubtitleTargetBufferPixels << '|' << settings.edgeBlanking.left << '|' << settings.edgeBlanking.top << '|' << settings.edgeBlanking.right << '|' << settings.edgeBlanking.bottom << '|';
+				<< settings.scopeSubtitleTargetBufferPixels << '|';
 		}
 		stream
 			<< settings.calibrationLutEnabled << '|'
