@@ -6,6 +6,10 @@
 // One case per key: a non-default value stored through Assign() changes the engine Config (td_overlay: the runtime
 // overlay, it has no Config field); default fields give exactly BuildTdV2Config(TdV2RuntimeSettings{}); invalid values are
 // rejected with the parser's diagnostic and leave the field untouched; the Original pathway forces TD off.
+// TD-SET-2 (package A, settings completion): td_blind_estimator and six keys for existing Config fields (td_dpb_detail_bank,
+// td_huber_renorm, td_trajectory_dilation, td_bokeh_mode, td_skip_fine_band_in_bokeh, td_lm_only) reach the engine through the
+// same table; the default profile with temporal_detail = on is the shipping point P0 member for member; td_overlay is
+// reserved (no Config field) and says so in the status line.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -55,7 +59,40 @@ namespace VpvTdV2SettingsNs
 		       a.enableSubpixelHAttenuationDebias == b.enableSubpixelHAttenuationDebias &&
 		       a.enableEdgeAwareWeightUpsample == b.enableEdgeAwareWeightUpsample &&
 		       a.enableNeighborhoodSoftClamp == b.enableNeighborhoodSoftClamp && a.enableRegionTailoring == b.enableRegionTailoring &&
-		       a.bokehMatchDelta == b.bokehMatchDelta && a.enableRegionDeband == b.enableRegionDeband;
+		       a.bokehMatchDelta == b.bokehMatchDelta && a.enableRegionDeband == b.enableRegionDeband &&
+		       a.enableDpbDetailBankV2 == b.enableDpbDetailBankV2 &&
+		       a.enableActiveCornerHuberRenorm == b.enableActiveCornerHuberRenorm &&
+		       a.enableTrajectoryMotionDilation == b.enableTrajectoryMotionDilation && a.bokehMode == b.bokehMode &&
+		       a.skipFineBandInBokeh == b.skipFineBandInBokeh && a.realTimeLmOnly == b.realTimeLmOnly;
+	}
+
+	// Every member of TdV2::Config (TdV2Config.h, 65 members at 6e4ad2c0a), compared one by one; returns the first that differs
+	// ("" when all are equal). The P0 test compares the settings path against the shipping point with it.
+	static std::string FirstDifferentMember(const Config& a, const Config& b)
+	{
+#define TD_SET_CMP(m) if (!(a.m == b.m)) return #m
+		TD_SET_CMP(mode); TD_SET_CMP(residualMode); TD_SET_CMP(estimator); TD_SET_CMP(fableForm); TD_SET_CMP(solverMode);
+		TD_SET_CMP(qualitySignalMode); TD_SET_CMP(enableA2eEmpiricalPrior); TD_SET_CMP(preset); TD_SET_CMP(bokehMode);
+		TD_SET_CMP(pixelBoundKappa); TD_SET_CMP(enableJointCrossBandBound); TD_SET_CMP(enableAqStepScaling); TD_SET_CMP(sourceBits);
+		TD_SET_CMP(cellPx); TD_SET_CMP(grainCellPx); TD_SET_CMP(maxBackRefs); TD_SET_CMP(maxAheadRefs); TD_SET_CMP(aheadCeiling);
+		TD_SET_CMP(enableCarryForward); TD_SET_CMP(enableAnchoredCarry); TD_SET_CMP(maxAnchorAgeFrames); TD_SET_CMP(enableLongAnchor);
+		TD_SET_CMP(enableSmoothWarpVectors); TD_SET_CMP(enableHardFbOcclusionGate); TD_SET_CMP(chromaReuseLumaWeights);
+		TD_SET_CMP(enableSmoothLayer4Guard); TD_SET_CMP(enableGpuCounterSummary); TD_SET_CMP(momentPoolRadiusCells);
+		TD_SET_CMP(cellProjIterations); TD_SET_CMP(enableBandDependentPool); TD_SET_CMP(enableEmpiricalBayesShrinkage);
+		TD_SET_CMP(enableTwoFrameSameRoleStatsPool); TD_SET_CMP(enablePerCornerHuber); TD_SET_CMP(enableSubpixelHAttenuationDebias);
+		TD_SET_CMP(enableEdgeAwareWeightUpsample); TD_SET_CMP(enableNeighborhoodSoftClamp); TD_SET_CMP(enableRegionTailoring);
+		TD_SET_CMP(bokehMatchDelta); TD_SET_CMP(enableRegionDeband); TD_SET_CMP(enableNorm16RealTimeBands);
+		TD_SET_CMP(enableHalfResChromaL); TD_SET_CMP(enablePhaseATileEarlyOut); TD_SET_CMP(enableBandRingCache);
+		TD_SET_CMP(enableLeanChromaLumaReuse); TD_SET_CMP(enableCheckerboardCellStats); TD_SET_CMP(enableBilinearHardwareWarp);
+		TD_SET_CMP(enableAuto4k60SingleRef); TD_SET_CMP(enableRoleAdaptiveK); TD_SET_CMP(enableCoverageAdaptiveK);
+		TD_SET_CMP(enableForensicGopPeakV2); TD_SET_CMP(enablePeakV2SkipGrainFreeze); TD_SET_CMP(enablePeakV2AcSparsity);
+		TD_SET_CMP(enablePeakV2InnovationBidir); TD_SET_CMP(enablePeakV2CadenceLock); TD_SET_CMP(enableDpbDetailBankV2);
+		TD_SET_CMP(enableDpbHomographyTracking); TD_SET_CMP(enableDpbKalmanAccum); TD_SET_CMP(enableDpbAgreementVoter);
+		TD_SET_CMP(enableDpbNeighborhoodEnvelopeClamp); TD_SET_CMP(maxDpbBankAgeFrames); TD_SET_CMP(skipFineBandInBokeh);
+		TD_SET_CMP(realTimeLmOnly); TD_SET_CMP(enableTrajectoryMotionDilation); TD_SET_CMP(enableActiveCornerHuberRenorm);
+		TD_SET_CMP(sourceHz);
+#undef TD_SET_CMP
+		return std::string();
 	}
 
 	struct KeyCase
@@ -88,6 +125,15 @@ namespace VpvTdV2SettingsNs
 			{ "td_region_tailoring", "on", [](const TdV2RuntimeSettings&, const Config& c) { return c.enableRegionTailoring; } },
 			{ "td_bokeh_match_delta", "0.25", [](const TdV2RuntimeSettings&, const Config& c) { return c.bokehMatchDelta == kBokehMatchDeltaNormal; } },
 			{ "td_region_deband", "on", [](const TdV2RuntimeSettings&, const Config& c) { return c.enableRegionDeband; } },
+			// TD-SET-2: the Fable estimator switch (parsed by the module since TD-OPT-1) and six keys for existing Config fields.
+			{ "td_blind_estimator", "fable_full", [](const TdV2RuntimeSettings&, const Config& c)
+				{ return c.estimator == VarianceEstimator::FableEnergy && c.fableForm == FableForm::Full; } },
+			{ "td_dpb_detail_bank", "on", [](const TdV2RuntimeSettings&, const Config& c) { return c.enableDpbDetailBankV2; } },
+			{ "td_huber_renorm", "on", [](const TdV2RuntimeSettings&, const Config& c) { return c.enableActiveCornerHuberRenorm; } },
+			{ "td_trajectory_dilation", "off", [](const TdV2RuntimeSettings&, const Config& c) { return !c.enableTrajectoryMotionDilation; } },
+			{ "td_bokeh_mode", "low_band_only", [](const TdV2RuntimeSettings&, const Config& c) { return c.bokehMode == BokehMode::LowBandCellOnly; } },
+			{ "td_skip_fine_band_in_bokeh", "off", [](const TdV2RuntimeSettings&, const Config& c) { return !c.skipFineBandInBokeh; } },
+			{ "td_lm_only", "on", [](const TdV2RuntimeSettings&, const Config& c) { return c.realTimeLmOnly; } },
 		};
 	}
 }
@@ -135,9 +181,14 @@ namespace VpvTdV2SettingsNs
 			struct Bad { const char* key; const char* value; };
 			const Bad bad[] = { { "temporal_detail", "maybe" }, { "td_limit_kappa", "3.5" }, { "td_limit_kappa", "2x" },
 			                    { "td_solver", "qp" }, { "td_stats_pooling", "pool" }, { "td_bokeh_match_delta", "0.2" },
-			                    { "td_anchored_carry", "yes" } };
+			                    { "td_anchored_carry", "yes" },
+			                    // TD-SET-2 keys
+			                    { "td_blind_estimator", "fable" }, { "td_dpb_detail_bank", "1" }, { "td_huber_renorm", "true" },
+			                    { "td_trajectory_dilation", "auto" }, { "td_bokeh_mode", "l+m" },
+			                    { "td_skip_fine_band_in_bokeh", "yes" }, { "td_lm_only", "lm" } };
 			for (const Bad& b : bad)
 			{
+				Assert::IsNotNull(VpvTdV2Settings::Find(b.key), Msg("key %s is not mapped", b.key).c_str());
 				VpvRenderer::Fields f;
 				const VpvRenderer::Fields before = f;
 				std::string problem;
@@ -165,6 +216,60 @@ namespace VpvTdV2SettingsNs
 			Assert::IsTrue(VpvTdV2Settings::Assign(f, *VpvTdV2Settings::Find("temporal_detail"), "on", problem), L"temporal_detail=on");
 			Assert::IsTrue(VpvTdV2Settings::ToTdV2Config(f, false).mode == Mode::On, L"VP-V pathway: TD on");
 			Assert::IsTrue(VpvTdV2Settings::ToTdV2Config(f, true).mode == Mode::Off, L"Original pathway: TD off");
+		}
+
+		// TD-SET-2: the default profile with temporal_detail = on is the shipping point P0 (map s1.3): MakePreset(RealTime, On)
+		// with the struct defaults, every one of Config's members equal; the six newly keyed fields hold today's values.
+		TEST_METHOD(TdV2SettingsDefaultProfileIsTheShippingPointP0)
+		{
+			using namespace VpvTdV2SettingsNs;
+			VpvRenderer::Fields f;
+			std::string problem;
+			Assert::IsTrue(VpvTdV2Settings::Assign(f, *VpvTdV2Settings::Find("temporal_detail"), "on", problem), L"temporal_detail=on");
+			std::string mapProblems;
+			const Config p0 = VpvTdV2Settings::ToTdV2Config(f, false, &mapProblems);
+			Assert::IsTrue(mapProblems.empty(), Msg("default fields: mapping problems: %s", mapProblems.c_str()).c_str());
+			const std::string diff = FirstDifferentMember(p0, MakePreset(Preset::RealTime, Mode::On));
+			Assert::IsTrue(diff.empty(), Msg("default profile differs from P0 = MakePreset(RealTime, On) in member %s", diff.c_str()).c_str());
+			Assert::IsTrue(p0.preset == Preset::RealTime && p0.estimator == VarianceEstimator::A3_ConservativeMin &&
+			               !p0.enableDpbDetailBankV2 && !p0.enableActiveCornerHuberRenorm && p0.enableTrajectoryMotionDilation &&
+			               p0.bokehMode == BokehMode::Untouched && p0.skipFineBandInBokeh && !p0.realTimeLmOnly,
+				L"P0 literal values: RealTime, A3, DPB off, renorm off, trajectory dilation on, bokeh untouched, skip H in bokeh on, L+M only off");
+			// The seven TD-SET-2 keys are mapped, and every key set explicitly to its stored default gives the same P0.
+			for (const char* k : { "td_blind_estimator", "td_dpb_detail_bank", "td_huber_renorm", "td_trajectory_dilation",
+			                       "td_bokeh_mode", "td_skip_fine_band_in_bokeh", "td_lm_only" })
+				Assert::IsNotNull(VpvTdV2Settings::Find(k), Msg("key %s is not mapped", k).c_str());
+			size_t n = 0;
+			const VpvTdV2Settings::FieldRef* refs = VpvTdV2Settings::Fields(n);
+			VpvRenderer::Fields g;
+			for (size_t i = 0; i < n; ++i)
+			{
+				const std::string v = std::string(refs[i].key) == "temporal_detail" ? std::string("on") : VpvTdV2Settings::ValueOf(VpvRenderer::Fields{}, refs[i]);
+				Assert::IsTrue(VpvTdV2Settings::Assign(g, refs[i], v, problem), Msg("%s=%s (its default) must be accepted (%s)", refs[i].key, v.c_str(), problem.c_str()).c_str());
+			}
+			const std::string diff2 = FirstDifferentMember(VpvTdV2Settings::ToTdV2Config(g, false), p0);
+			Assert::IsTrue(diff2.empty(), Msg("explicit defaults differ from P0 in member %s", diff2.c_str()).c_str());
+		}
+
+		// TD-SET-2: td_overlay has no Config field (no overlay consumer exists); the key is reserved and its status says so.
+		TEST_METHOD(TdV2SettingsOverlayIsReservedVisibly)
+		{
+			using namespace VpvTdV2SettingsNs;
+			TdCtrlIStatusInput in;
+			in.settings.mode = Mode::On;
+			in.settings.overlay = OverlayMode::Maps;
+			const std::string line = FormatTdCtrlIStatus(in);
+			Assert::IsTrue(line.find("overlay=maps (reserved, no effect)") != std::string::npos,
+				Msg("status must mark the overlay reserved: %s", line.c_str()).c_str());
+			in.settings.overlay = OverlayMode::Off;
+			Assert::IsTrue(FormatTdCtrlIStatus(in).find("overlay") == std::string::npos, L"overlay off: no overlay text");
+			VpvRenderer::Fields f;
+			std::string problem;
+			Assert::IsTrue(VpvTdV2Settings::Assign(f, *VpvTdV2Settings::Find("temporal_detail"), "on", problem));
+			const Config before = VpvTdV2Settings::ToTdV2Config(f, false);
+			Assert::IsTrue(VpvTdV2Settings::Assign(f, *VpvTdV2Settings::Find("td_overlay"), "motion", problem));
+			Assert::IsTrue(FirstDifferentMember(VpvTdV2Settings::ToTdV2Config(f, false), before).empty(),
+				L"td_overlay must not move any Config member");
 		}
 	};
 }
