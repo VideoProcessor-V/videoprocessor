@@ -2292,7 +2292,7 @@ namespace
 			{ "optical_flow_on_demand", fields.opticalFlowOnDemand },
 			{ "deband_vp", fields.debandVp },
 			{ "source_resolution", fields.sourceResolution },
-			{ "preserve_extended_range", fields.preserveExtendedRange ? "on" : "off" },
+			// A2 (OD 11-15 12:20): preserve_extended_range is retired (no Config default, no validator; RetiredSettings::FindVpvKey).
 			{ "downscale_light", fields.downscaleLight },
 			{ "upscale_light", fields.upscaleLight },
 			{ "detail_pulse_stabilise", fields.detailPulseStabilise ? "on" : "off" },
