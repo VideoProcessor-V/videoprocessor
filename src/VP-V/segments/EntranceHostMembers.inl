@@ -101,13 +101,10 @@ bool Vpv::HostAccess::ImplFn::EntranceOncePhasePicture(LibplaceboVideoRenderer::
 	a.chroma = drawnA.planes[1].texture;
 	b.luma = drawnB.planes[0].texture;
 	b.chroma = drawnB.planes[1].texture;
-	if (!self.frameInterpolator)
-		self.frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(self.log, self.d3d11->gpu);
-	self.frameInterpolator->SetGrain(self.activeSettings.interpolationGrain);
-	// W23-IR-H4: processed S1 planes intentionally differ from raw P13 luma; keep "product.interpolator" and
-	// "motion consumers" fallbacks synced on every EntranceOnce call (never leaving stale entries stuck).
-	const bool ran = self.frameInterpolator->Run(a, b, self.vpPhaseMotion, self.vpPhaseT, self.activeSettings.interpolationFallback, out,
-		self.vpPhaseA.luma->params.w, self.vpPhaseA.luma->params.h);
+	// W23-IR-H4 + W6-CARBON HIGH-03: processed S1 planes with camera P7/P8/P9 homography & labels (gated on camera_use_dejudder).
+	const bool ran = Vpv::MotionHost::RunEntranceOncePhaseInterpolationHost(&self, self.frameInterpolator, self.log, self.d3d11->gpu,
+		self.activeSettings, a, b, self.vpPhaseMotion, self.vpPhaseT, out, self.vpPhaseA.luma->params.w, self.vpPhaseA.luma->params.h,
+		self.vectorEngine, sequence, nextSequence);
 	self.SyncFallback(self.dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), ran ? nullptr : "interpolation failed"));
 	self.SyncFallback(FallbackCatalog::Released("product.interpolator"));
 	if (!ran)

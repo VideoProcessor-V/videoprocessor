@@ -35,7 +35,8 @@ void LibplaceboVideoRenderer::Impl::UpdatePipelineSlots(const RendererSettings& 
 	{
 		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { VpvImpl::LogVpTimeline(*this, what); });
 		motionAheadFailures = FallbackCatalog::MotionAheadWorker();
-		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage", "calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.detail_pulse", "product.texture_restore", "queue analysis floor" }) ReleaseFallback(id);
+		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage", "calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.detail_pulse", "product.texture_restore", "queue analysis floor", "motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
+		vectorEngine.motionAheadP1BypassShown = false; vectorEngine.motionAheadP1WaitSeq = 0; vectorEngine.motionAheadP1WaitPasses = 0; vectorEngine.motionAheadLastBypassedSeq = 0; vectorEngine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
 		vpPhasePlanesValid = false;
 		const VpRebaseWarmup::Controller::Outcome warm = rebaseWarmup.EnterOriginalPathway();
 		if (warm.fallbackChanged) SyncFallback(warm.fallback);
@@ -47,6 +48,7 @@ void LibplaceboVideoRenderer::Impl::UpdatePipelineSlots(const RendererSettings& 
 	if (vpv.sourceAnalysis.sourceMonitor.SetGeometryDetect(settings.sourceGeometryDetect)) SyncFallback(vpv.sourceAnalysis.sourceMonitor.GeometryDetectFallback());
 	if (settings.sourceResolution != "auto") { SyncFallback(FallbackCatalog::SourceResolutionHeld(std::string())); vpv.sourceAnalysis.sourceMonitor.ForgetConventionHold(); sourceAheadFailures = FallbackCatalog::SourceResolutionWorker(); ReleaseFallback("source-resolution worker"); }
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, this, nullptr, nullptr, settings.resyncEvent.c_str(), nullptr, settings.pipelineOriginalPathway ? 1 : 0, nullptr, static_cast<double>(settings.motionAheadFrames)); // VPV-HOOK
+	Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, settings.pipelineOriginalPathway);
 	Vpv::Segments::CoreSegmentCaches::Instance().RefreshTraceFlag(this, &ReadHookListTraceEnv);
 	entrance.Invalidate();
 	if (!settings.pipelineEntranceOnce || settings.pipelineOriginalPathway)

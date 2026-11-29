@@ -118,19 +118,28 @@ namespace Vpv
 
 		void BuildSigmaDeltaVectorsWithoutExtras(DitherVectorsHost& h, uint64_t sourceSequence, uint64_t nextSourceSequence);
 
-		void PrepareDejudderCamera(VpMotion::DejudderCameraState& bindings, const void* host, uint64_t sourceSequence, float phaseT); bool RunFrameInterpolationWithMemo(Interpolator::FrameInterpolator& frameInterpolator, const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion, float t, InterpolationPolicy::Fallback fallbackMode, ::Dejudder::Planes& out, VpSkeleton::SkeletonMemo* memo, uint64_t seqA, uint64_t seqB, const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
+		void PrepareDejudderCamera(VpMotion::DejudderCameraState& bindings, const void* host, uint64_t sourceSequence, float phaseT);
+		void SyncDejudderCameraSettings(VpMotion::DejudderCameraState& bindings, const void* host, bool originalPathway);
+		bool CameraUseDejudderEnabled(const void* host);
+		void AcquireCameraHomographyAndLabels(const void* host, VpSkeleton::SkeletonMemo* memo, uint64_t pairFrom, uint64_t pairTo, int estW, int estH, float homographyOut[9], bool& hasHomography, VpSkeleton::AcquireResult& labelsPinOut, pl_tex& labelsOut);
+		bool RunFrameInterpolationWithMemo(Interpolator::FrameInterpolator& frameInterpolator, const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion, float t, InterpolationPolicy::Fallback fallbackMode, ::Dejudder::Planes& out, VpSkeleton::SkeletonMemo* memo, uint64_t seqA, uint64_t seqB, const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
 
 		void AppendDejudderStatusExtras(std::string& text, bool pulldown, uint32_t pulldownCadence, double pulldownFilmHz,
 			unsigned long long pulldownSkipped, bool occlusionMask, uint64_t maskUsedTick, uint64_t now,
 			const std::string& maskState, const VpMotion::DejudderCameraState& cameraBindings);
 
-		// POD1-H1: compiled helper for Stage B RunVpPhaseInterpolation wiring live SkeletonMemo + kBandMemo fallback status.
-		bool RunVpPhaseInterpolationHost(std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
+		// POD1-H1: compiled helper for Stage B RunVpPhaseInterpolation wiring live SkeletonMemo + kBandMemo fallback status + camera P7/P8/P9.
+		bool RunVpPhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
 			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
 			float t, ::Dejudder::Planes& out, VpMotion::VectorEngine& vectorEngine,
 			Dejudder::ExtrasState& dejudderExtras, uint64_t nowTickMs,
 			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
+		bool RunEntranceOncePhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
+			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
+			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
+			float t, ::Dejudder::Planes& out, int estW, int estH, VpMotion::VectorEngine& vectorEngine,
+			uint64_t seqA, uint64_t seqB);
 		void SyncEstimatorFallbacks(const ::Dejudder::MotionWarp& dejudder,
 			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
 		void LogDebugPhaseAb(pl_gpu gpu, pl_dispatch dispatch, pl_tex aLuma, pl_tex bLuma, pl_tex motionField,

@@ -90,14 +90,20 @@ namespace Vpv
 				return kind == "minor" || kind == "full";
 			}
 
-			// P-11 (S-3a): apply effective resync mode from configuredMode, originalPathway, and lane sealDemanded.
-			// Never flips any [vpv] config key: when resync_event is configured off (default) and the VP-V analysis lane demands
-			// the shared FrameSeal, raise effective mode to On; explicit resync_event=shadow stays Shadow; Original stays Off.
+			// W6-CARBON BLK-01 / P-11 (S-3a): apply effective resync mode from configuredMode, originalPathway, and lane sealDemanded.
+			// Render-thread only (called under stateMutex from OnLifecycle / OnFrame / render-thread Reconcile).
+			// Separates Driving() (strictly configuredMode == Mode::On && !originalPathway) from Sealing() (Driving() ||
+			// (!originalPathway && sealDemanded)). Under resync_event=off or shadow with sealDemanded, shadow runs in Mode::Shadow
+			// so Ingress/Indicator tracking and lane FrameSeal stay active while ResyncDrive, Pulldown, StormHold, and VectorEngine
+			// resync binding remain strictly OFF until resync_event=on.
 			void ApplyResyncMode(HostResync& h)
 			{
-				const VpResync::Shadow::Mode effective = (!h.originalPathway && h.configuredMode == VpResync::Shadow::Mode::Off && h.sealDemanded.load(std::memory_order_acquire))
+				const bool wantDriving = !h.originalPathway && h.configuredMode == VpResync::Shadow::Mode::On;
+				const bool wantShadow = !h.originalPathway
+					&& (h.configuredMode == VpResync::Shadow::Mode::Shadow || h.sealDemanded.load(std::memory_order_acquire));
+				const VpResync::Shadow::Mode effective = wantDriving
 					? VpResync::Shadow::Mode::On
-					: (h.originalPathway ? VpResync::Shadow::Mode::Off : h.configuredMode);
+					: (wantShadow ? VpResync::Shadow::Mode::Shadow : VpResync::Shadow::Mode::Off);
 				h.mode = effective;
 				size_t capacity = h.queueCapacity.load(std::memory_order_acquire);
 				if (capacity == 0)
@@ -106,12 +112,32 @@ namespace Vpv
 				h.shadow.SetLogger([](const std::string& text) { DebugLog::Log("%s", text.c_str()); });
 				// Frames in flight: queue capacity + motion look-ahead + render-ahead 2 + this frame (as before).
 				h.shadow.Configure(h.mode, FramesInFlight(capacity, static_cast<size_t>((std::max)(0, h.motionAheadFrames)), 0, 2, 0));
-				if (!h.shadow.Driving())
+				if (h.shadow.Driving())
+				{
+					// If entering Driving() while FrameSeal already holds this Indicator from seal-only mode,
+					// register resync-drive / dv / motion readers on it now (a fresh Indicator triggers providers at next Seal).
+					if (const std::shared_ptr<VpIndicator::Indicator> ind = h.shadow.GetIndicator())
+					{
+						if (h.seal.Current() == ind)
+						{
+							h.drive.RegisterOn(ind);
+							h.dv.RegisterOn(ind);
+							if (!h.motionBound)
+							{
+								h.motionBound = VpMotion::VectorEngine::RegisterResyncFor(h.host, ind);
+								if (h.motionBound)
+									h.motionReadersOn = ind;
+							}
+						}
+					}
+				}
+				else
 				{
 					h.drive.Detach();   // R3: the readers' pending changes are dropped when not `on`
 					if (h.motionBound)   // W1-C2a A1: off again: the motion epoch is immediate again (never deferred to a seal that will not come)
 						VpMotion::VectorEngine::BindResyncFor(h.host, nullptr);
 					h.motionBound = false;
+					h.stormHeld.store(false, std::memory_order_release);
 				}
 			}
 		}
@@ -130,14 +156,18 @@ namespace Vpv
 			metrics.AddReader(VpDvResync::Reader::kName);
 
 			// The one seal (G3): providers in order, then subscribers in order. Render thread only.
-			seal.AddProvider("resync-drive", [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { drive.RegisterOn(ind); });
-			seal.AddProvider(VpDvResync::Reader::kName, [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { dv.RegisterOn(ind); });
+			// W6-CARBON BLK-01: resync-drive / dv-metadata / motion providers & subscribers stay strictly gated on shadow.Driving()
+			// so seal-only mode (analysis_lane demand under resync_event=off|shadow) seals the lane without activating ResyncDrive.
+			seal.AddProvider("resync-drive", [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { if (shadow.Driving()) drive.RegisterOn(ind); });
+			seal.AddProvider(VpDvResync::Reader::kName, [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { if (shadow.Driving()) dv.RegisterOn(ind); });
 			// W1-C2a A1 (doc 88 gap 1): motion joins the coordinator. The engine's MotionValidity::State is bound to this era's
 			// Indicator and its motion readers registered (RegisterOn, shared_ptr form): pairs spanning a FULL are refused by
-			// PairValidAt and the deferred causes move the epoch at the seal. Runs only inside Seal, i.e. only while `on`.
+			// PairValidAt and the deferred causes move the epoch at the seal. Runs only inside Seal while Driving() (`on`).
 			// SetVectorsRequired stays false: no vector consumer reports OnVectorsValid yet.
 			seal.AddProvider("motion", [this](const std::shared_ptr<VpIndicator::Indicator>& ind)
 				{
+					if (!shadow.Driving())
+						return;
 					motionBound = VpMotion::VectorEngine::RegisterResyncFor(host, ind) && ind != nullptr;
 					if (motionBound)
 						motionReadersOn = ind;
@@ -149,13 +179,18 @@ namespace Vpv
 					motionNoEngineNow.store(!motionBound, std::memory_order_relaxed);
 				});
 			seal.Subscribe("resync-drive", [this](const std::shared_ptr<VpIndicator::Indicator>& ind, uint64_t seq, VpIndicator::CounterMask changed)
-				{ drive.OnObserved(ind, seq, changed); });
+				{ if (shadow.Driving()) drive.OnObserved(ind, seq, changed); });
 			// The DV reader acts inside the seal, before the FULL is known to the metrics: its acts are
 			// replayed by the metrics subscriber after the event is recorded.
 			auto acts = std::make_shared<std::vector<std::pair<std::string, uint64_t>>>();
 			dv.SetActObserver([acts](const char* name, uint64_t seq) { acts->emplace_back(name ? name : "", seq); });
 			seal.Subscribe("event-metrics", [this, acts](const std::shared_ptr<VpIndicator::Indicator>& ind, uint64_t seq, VpIndicator::CounterMask changed)
 				{
+					if (!shadow.Driving())
+					{
+						acts->clear();
+						return;
+					}
 					if (ind && (changed & VpIndicator::Bit(VpIndicator::kFull)) != 0)
 					{
 						VpResync::Cause cause = VpResync::Cause::None;
@@ -243,25 +278,33 @@ namespace Vpv
 			return SnapshotFor(host).get();
 		}
 
+		std::shared_ptr<HostResync> ResyncExtension::LookupFor(const void* host)
+		{
+			return SnapshotFor(host);
+		}
+
 		VpSeal::FrameSeal* ResyncExtension::SealFor(const void* host)
 		{
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			return h ? &h->seal : nullptr;
 		}
 
-		void ResyncExtension::SetSealDemand(const void* host, bool wanted)
+		void ResyncExtension::SetSealDemand(const void* host, bool wanted, bool applyOnRenderThread)
 		{
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
 			if (!h)
 				return;
-			std::lock_guard<std::mutex> stateLock(h->stateMutex);
-			if (h->sealDemanded.load(std::memory_order_acquire) == wanted)
-			{
-				if (!wanted || h->shadow.Driving() || h->originalPathway || h->configuredMode != VpResync::Shadow::Mode::Off)
-					return;
-			}
+			// W6-CARBON MED-01: off-thread callers only record the atomic demand + modeDirty flag so
+			// Shadow::Configure / drive.Detach never race render-thread readers; render-thread callers
+			// (OnLifecycle / OnFrame / render-thread Reconcile) apply immediately under stateMutex.
 			h->sealDemanded.store(wanted, std::memory_order_release);
-			ApplyResyncMode(*h);
+			h->modeDirty.store(true, std::memory_order_release);
+			if (applyOnRenderThread)
+			{
+				std::lock_guard<std::mutex> stateLock(h->stateMutex);
+				if (h->modeDirty.exchange(false, std::memory_order_acq_rel))
+					ApplyResyncMode(*h);
+			}
 		}
 
 		bool ResyncExtension::SealDemanded(const void* host)
@@ -310,6 +353,7 @@ namespace Vpv
 				h->originalPathway = f.code != 0;
 				h->configuredMode = VpResync::ModeFromSetting(raw ? std::string(raw) : std::string(), h->originalPathway);
 				h->motionAheadFrames = static_cast<int>(f.value);
+				h->modeDirty.store(false, std::memory_order_release);
 				ApplyResyncMode(*h);
 				break;
 			}
@@ -399,7 +443,12 @@ namespace Vpv
 			if (c.phase != RE::FramePhase::Begin)
 				return false;
 			const std::shared_ptr<HostResync> h = SnapshotFor(c.host);
-			if (!h || !h->shadow.Active())
+			if (!h)
+				return false;
+			std::lock_guard<std::mutex> stateLock(h->stateMutex);
+			if (h->modeDirty.exchange(false, std::memory_order_acq_rel))
+				ApplyResyncMode(*h);
+			if (!h->shadow.Active())
 				return false;
 			const uint64_t seq = c.seq > 0 ? static_cast<uint64_t>(c.seq) : 0;
 
@@ -422,9 +471,8 @@ namespace Vpv
 					request.injected ? " (schedule)" : "", static_cast<unsigned long long>(seq));
 			}
 
-			std::lock_guard<std::mutex> stateLock(h->stateMutex);
-			if (!h->shadow.Driving())
-				return false;   // Shadow: nothing is sealed (as before)
+			if (!h->Sealing())
+				return false;   // Off / Shadow without lane seal demand: nothing is sealed
 
 			// G5: the queue reported a capacity other than the ring was sized for: resize here, on the
 			// render thread (Configure keeps the Indicator unless the ring must grow).
@@ -435,9 +483,10 @@ namespace Vpv
 				h->shadow.Configure(h->mode, FramesInFlight(capacity, static_cast<size_t>((std::max)(0, h->motionAheadFrames)), 0, 2, 0));
 			}
 
+			const bool driving = h->shadow.Driving();
 			// W1-C2a A1: `on` again over the era the motion readers were registered on (FrameSeal runs providers only on a new era):
 			// bind the engine's validity again. A new era binds in the provider.
-			if (!h->motionBound)
+			if (driving && !h->motionBound)
 			{
 				const std::shared_ptr<VpIndicator::Indicator> readersOn = h->motionReadersOn.lock();
 				if (readersOn && readersOn == h->seal.Current() && readersOn == h->shadow.GetIndicator())
@@ -455,11 +504,11 @@ namespace Vpv
 			if (h->shadow.StormSourceTime() && source >= 0.0)
 				h->shadow.AdvanceStormClock(source);
 			const double renderSeconds = h->shadow.StormSourceTime() ? h->lastSealedSourceSeconds.load(std::memory_order_relaxed) : SteadySeconds();
-			h->stormHeld.store(h->shadow.StormHold(renderSeconds), std::memory_order_release);
+			h->stormHeld.store(driving && h->shadow.StormHold(renderSeconds), std::memory_order_release);
 			const std::shared_ptr<VpIndicator::Indicator>& current = h->seal.Current();
 			h->sealLateProviders.store(h->seal.LateProviders(), std::memory_order_relaxed);
 			h->sealRejectedReaders.store(current ? current->RejectedReaders() : 0u, std::memory_order_relaxed);
-			if (h->seal.Eras() != erasBefore || h->seal.Seals() % kStatusEvery == 1)
+			if (driving && (h->seal.Eras() != erasBefore || h->seal.Seals() % kStatusEvery == 1))
 				RefreshDriveStatus(*h);
 			return false;   // observation only: never a take-over
 		}
@@ -501,7 +550,11 @@ namespace Vpv
 			{
 				std::string status, events;
 				if (h->shadow.StatusLine(status, SteadySeconds()))   // false in Off: no row anywhere
+				{
+					if (!h->shadow.Driving() && h->Sealing())
+						status += " (seal raised by analysis_lane)";
 					lines.push_back(std::string(kStatusLineKey) + "=" + status);
+				}
 				if (h->shadow.EventLines(events))
 				{
 					if (h->shadow.Driving())

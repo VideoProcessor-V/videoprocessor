@@ -52,6 +52,7 @@ namespace Vpv
 		public:
 			static constexpr const char* kName = "camera";
 			static constexpr const char* kLineKey = "camera";
+			static constexpr const char* kQueryId = "vpv.camera.extension.v1";
 			static constexpr const char* kReportLine =
 				"camera: report mode; fit idle (no vector engine yet, P5a pending); guided matching (K4) off";
 			// The standing status while the lag bridge carries the fit (camera-live step 2, until SK-W2): the Ctrl+I line "camera: <text>" and
@@ -71,6 +72,7 @@ namespace Vpv
 			bool OnFrame(RE::FrameContext&) override;
 			void OnStatus(const RE::Context&, RE::StatusKind, std::vector<std::string>&, const char*, const char*) override;
 			bool OnCommand(const RE::Context&, const char*, const char*, std::string&) override;
+			void* Query(const char* iid) override;
 
 			// Diagnostics and tests.
 			bool Active(const void* host) const;                    // report mode is on for this renderer
@@ -111,6 +113,7 @@ namespace Vpv
 			Skeleton::ConfigLoader loader_;
 			EngineDirectoryProvider engines_;
 			Hub::HostSlots<CameraHostState> hosts_;
+			std::shared_ptr<void> linkDirectory_;
 			bool guidanceLocked_ = false;   // unlocked (see above); true only through the test seam
 		};
 

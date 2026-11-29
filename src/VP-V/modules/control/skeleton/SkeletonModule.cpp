@@ -777,18 +777,35 @@ namespace Vpv
 					const VpSkeleton::LaneLease lease = b.lane.Lease(VpSkeleton::kP4SourceStats);
 					if (!lease.Valid() || lease.bytes == nullptr || lease.bytes->Bytes() != VpLaneProducts::kStatsBytes)
 						return false;
-					bool decoded = false;
-					const VpSkeleton::PublishedRead pr = VpSkeleton::ReadPublishedBytes(lease, VpSkeleton::kP4SourceStats, seq,
-						VpLaneProducts::kStatsBytes, [out, &decoded](const auto* bytes, size_t n) {   // the P4 stats record's bytes (not a pixel buffer)
-							decoded = VpLaneProducts::ReadSourceStats(bytes, n, out);
-						});
-					if (pr == VpSkeleton::PublishedRead::Copied && decoded)
-						return true;
+					// W6-CARBON MED-2: retry up to 3 times on PublishedRead::Recycled into a stack temporary so *out
+					// is never clobbered with torn bytes across concurrent ring recycle.
+					for (int attempt = 0; attempt < 3; ++attempt)
+					{
+						VpLaneProducts::SourceStatsRecord tmp{};
+						bool decoded = false;
+						const VpSkeleton::PublishedRead pr = VpSkeleton::ReadPublishedBytes(lease, VpSkeleton::kP4SourceStats, seq,
+							VpLaneProducts::kStatsBytes, [&tmp, &decoded](const auto* bytes, size_t n) {   // the P4 stats record's bytes (not a pixel buffer)
+								decoded = VpLaneProducts::ReadSourceStats(bytes, n, &tmp);
+							});
+						if (pr == VpSkeleton::PublishedRead::Copied && decoded)
+						{
+							*out = tmp;
+							return true;
+						}
+						if (pr != VpSkeleton::PublishedRead::Recycled)
+							break;
+					}
 					std::array<uint8_t, VpLaneProducts::kStatsBytes> carried{};
 					const auto carriedCache = b.lane.CarriedCpu();
-					return carriedCache && carriedCache->CopyTo(VpSkeleton::kP4SourceStats, seq,
+					VpLaneProducts::SourceStatsRecord tmp{};
+					if (carriedCache && carriedCache->CopyTo(VpSkeleton::kP4SourceStats, seq,
 						carried.data(), carried.size(), lease.indicator)
-						&& VpLaneProducts::ReadSourceStats(carried.data(), carried.size(), out);
+						&& VpLaneProducts::ReadSourceStats(carried.data(), carried.size(), &tmp))
+					{
+						*out = tmp;
+						return true;
+					}
+					return false;
 				}
 				const AnalysisLane::ProductRead r = b.lane.ReadOf(VpSkeleton::kP4SourceStats, seq);
 				if (r.cpu != nullptr)
@@ -1989,7 +2006,7 @@ namespace Vpv
 		}
 
 		// Reads the settings and brings this renderer's state in line: build, update or tear down.
-		void SkeletonModule::Reconcile(const void* host, int originalFlag)
+		void SkeletonModule::Reconcile(const void* host, int originalFlag, bool onRenderThread)
 		{
 			Settings s = Skeleton::Load(loader_);
 			if (originalFlag >= 0)
@@ -2066,7 +2083,7 @@ namespace Vpv
 			const bool laneActive = !raiseBlocked && s.LaneWanted();
 			const std::string storeReason = !raise.empty() ? raise : (laneActive ? std::string("analysis_lane") : std::string());
 			VpFrameAnalysis::SourceFrameTap::SetStoreDemand(host, laneActive, storeReason);
-			Resync::ResyncExtension::SetSealDemand(host, laneActive);
+			Resync::ResyncExtension::SetSealDemand(host, laneActive, onRenderThread);
 			NoteRaiseApplied(host, raiseVer, raise, raisedWantsGpu);
 			if (!s.LaneWanted())
 			{
@@ -2124,8 +2141,9 @@ namespace Vpv
 			// The shared seal: hooked once per renderer (a FrameSeal cannot drop a provider or subscriber).
 			if (!st->sealHooked)
 			{
-				if (VpSeal::FrameSeal* seal = Resync::ResyncExtension::SealFor(host))
+				if (const std::shared_ptr<Resync::HostResync> hr = Resync::ResyncExtension::LookupFor(host))
 				{
+					VpSeal::FrameSeal* seal = &hr->seal;
 					const std::weak_ptr<HostState> weak = st;
 					st->sealLateHook = seal->Seals() > 0;   // added after the first frame: bound at the next era
 					seal->AddProvider(kName, [weak, this, host](const std::shared_ptr<VpIndicator::Indicator>& ind) {
@@ -2137,8 +2155,8 @@ namespace Vpv
 							// Era 1 is the initial startup Indicator bind (for example when P-11 demand-raises the seal on frame 1 after
 							// ResyncExtension::OnFrame already ran), not a resync discontinuity; clearing on era 1 wipes valid frame-1
 							// cached products (such as P1 matcher pyramid keepFrames=1).
-							const VpSeal::FrameSeal* curSeal = Resync::ResyncExtension::SealFor(host);
-							if (!curSeal || curSeal->Eras() > 1u)
+							const std::shared_ptr<Resync::HostResync> curHr = Resync::ResyncExtension::LookupFor(host);
+							if (!curHr || curHr->seal.Eras() > 1u)
 							{
 								s2->resetSparePending.store(true, std::memory_order_release);
 								if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(host))
@@ -3998,6 +4016,8 @@ namespace Vpv
 				std::string notice;
 				if (st->overload.TakeFillNotice(&notice))
 					st->lastOverloadFillNotice = notice;
+				if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))
+					b->lane.SetOptionalFillsAllowed(VpSkeleton::FillAllowed(ov));
 				if (p.presenter != nullptr)
 					p.presenter->SyncOverloadState(true, VpSkeleton::ExtrasAllowed(ov));
 			}
@@ -4029,22 +4049,28 @@ namespace Vpv
 			st.lastBeginUs = now;
 			++st.frames;
 
-			Resync::HostResync* resync = Resync::ResyncExtension::For(st.host);
+			const std::shared_ptr<Resync::HostResync> resync = Resync::ResyncExtension::LookupFor(st.host);
 			VpSeal::FrameSeal* seal = resync ? &resync->seal : nullptr;
-			if (!resync || !resync->shadow.Driving())
+			if (!resync || !resync->Sealing())
 			{
-				st.waiting = "waiting: resync_event=on required (one shared seal)";
+				if (std::atomic_load(&st.bundle))
+					StopBundle(st);
+				st.waiting = "waiting: shared FrameSeal unavailable";
 				Refresh(st);
 				return;
 			}
 			if (!st.sealHooked)
 			{
+				if (std::atomic_load(&st.bundle))
+					StopBundle(st);
 				st.waiting = "waiting: the shared seal was not available when the lane was switched on (switch the lane on again)";
 				Refresh(st);
 				return;
 			}
 			if (!seal->Current())
 			{
+				if (std::atomic_load(&st.bundle))
+					StopBundle(st);
 				st.waiting = "waiting: no Indicator sealed yet";
 				Refresh(st);
 				return;
@@ -4052,6 +4078,8 @@ namespace Vpv
 			const Dims dims{ st.srcW.load(std::memory_order_relaxed), st.srcH.load(std::memory_order_relaxed) };
 			if (dims.width == 0 || dims.height == 0)
 			{
+				if (std::atomic_load(&st.bundle))
+					StopBundle(st);
 				const uint64_t skipped = VpFrameAnalysis::SourceFrameTap::Skipped(st.host);
 				st.waiting = skipped != 0 ?
 					"waiting: source frames arrive but their luma could not be decoded (" + std::to_string(skipped) + " frame(s))" :
@@ -4347,9 +4375,10 @@ namespace Vpv
 					DrainPending(st, *b);
 				}
 				{
-					// W4-1 / AG-code (Lead 13 ruling): name the admitted optional-fill products in the current graph for FillOff
-					// (JobClass::Fill && jobbed only — never Core, Derived, or Slice/td.*).
+					// W4-1 / AG-code (Lead 13 ruling) + W6-CARBON HIGH-3: name the admitted optional-fill products in the current graph for FillOff
+					// (JobClass::Fill && jobbed only — never Core, Derived, or Slice/td.*) and wire them into AnalysisLane so FillOff sheds them.
 					std::vector<const char*> fillNames;
+					std::vector<VpSkeleton::ProductId> fillIds;
 					const VpSkeleton::Admission::AdmissionFacts fillFacts;
 					if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
 						if (ls->graph.valid)
@@ -4358,12 +4387,15 @@ namespace Vpv
 								const VpSkeleton::StaticClass sc = VpSkeleton::Admission::ClassOf(n.id, fillFacts);
 								if (sc.classed && sc.jobbed && sc.cls == VpSkeleton::JobClass::Fill && b->registry.Has(n.id))
 								{
+									fillIds.push_back(n.id);
 									const char* nm = b->registry.Get(n.id).name;
 									if (nm != nullptr && nm[0] != '\0')
 										fillNames.push_back(nm);
 								}
 							}
 					st.overload.SetOptionalFills(fillNames.empty() ? nullptr : fillNames.data(), fillNames.size());
+					b->lane.SetOptionalFillProducts(std::move(fillIds));
+					b->lane.SetOptionalFillsAllowed(VpSkeleton::FillAllowed(st.overload.State()));
 				}
 				// GF-P2b (gate G6 C2): the lane fills take the configured consumers' declared ahead depths (rebound when they move: also after
 				// an extMoved Configure whose only change is a depth, which keeps the graph).

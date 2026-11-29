@@ -337,6 +337,31 @@ namespace Vpv
 			return st && st->core ? st->builtStore : nullptr;
 		}
 
+		void* CameraExtension::Query(const char* iid)
+		{
+			if (!iid)
+				return nullptr;
+			if (std::strcmp(iid, kQueryId) == 0)
+				return this;
+			if (std::strcmp(iid, CameraLink::kCameraDirectoryQueryId) == 0)
+			{
+				struct LinkDirectory final : CameraLink::ICameraLinkDirectory
+				{
+					const CameraExtension* ext = nullptr;
+					explicit LinkDirectory(const CameraExtension* e) : ext(e) {}
+					CameraLink::ICameraLink* LinkFor(const void* host) const override
+					{
+						CameraLink::CameraLinkCore* core = ext ? ext->CoreOf(host) : nullptr;
+						return core ? core->Link() : nullptr;
+					}
+				};
+				if (!linkDirectory_)
+					linkDirectory_ = std::make_shared<LinkDirectory>(this);
+				return linkDirectory_.get();
+			}
+			return nullptr;
+		}
+
 		CameraSettings CameraExtension::CameraSettingsOf(const void* host) const
 		{
 			const std::shared_ptr<CameraHostState> st = hosts_.Find(host);

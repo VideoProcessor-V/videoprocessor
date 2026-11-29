@@ -78,10 +78,21 @@ namespace MotionAhead
 		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine&, uint64_t seq, bool d, size_t m, unsigned long long& w, std::false_type) { return EvaluateP1Gate(h, seq, d, m, nullptr, nullptr, &w); }
 		template <class Engine> void ClearP1WaitImpl(Engine& e, std::true_type) { e.motionAheadP1WaitSeq = 0; e.motionAheadP1WaitPasses = 0; }
 		template <class Engine> void ClearP1WaitImpl(Engine&, std::false_type) {}
+		template <class Engine, class = void> struct HasP1LastBypassed : std::false_type {};
+		template <class Engine> struct HasP1LastBypassed<Engine, typename P1DeferVoid<decltype(std::declval<Engine&>().motionAheadLastBypassedSeq)>::type> : std::true_type {};
+		template <class Engine> uint64_t LastBypassedSeqImpl(const Engine& e, std::true_type) { return e.motionAheadLastBypassedSeq; }
+		template <class Engine> uint64_t LastBypassedSeqImpl(const Engine&, std::false_type) { return 0; }
+		template <class Engine> void NoteP1BypassedSeqImpl(Engine& e, uint64_t seq, std::true_type) { if (seq > e.motionAheadLastBypassedSeq) e.motionAheadLastBypassedSeq = seq; }
+		template <class Engine> void NoteP1BypassedSeqImpl(Engine&, uint64_t, std::false_type) {}
+		template <class Engine> void ClearP1BypassedSeqImpl(Engine& e, std::true_type) { e.motionAheadLastBypassedSeq = 0; }
+		template <class Engine> void ClearP1BypassedSeqImpl(Engine&, std::false_type) {}
 		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::true_type) { if (bypassed || impl.vectorEngine.motionAheadP1BypassShown) { impl.vectorEngine.motionAheadP1BypassShown = bypassed; impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(bypassed, seq, passes)); } }
 		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::false_type) { if (bypassed) impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(true, seq, passes)); }
 		template <class Engine> void NoteP1Deferred(Engine& e, uint64_t seq) { NoteP1DeferredImpl(e, seq, HasP1DeferCounters<Engine>()); }
 		template <class Engine> void ResetP1DeferStreak(Engine& e) { ResetP1DeferStreakImpl(e, HasP1DeferCounters<Engine>()); ClearP1WaitImpl(e, HasP1DeferCap<Engine>()); }
+		template <class Engine> uint64_t LastBypassedSeq(const Engine& e) { return LastBypassedSeqImpl(e, HasP1LastBypassed<Engine>()); }
+		template <class Engine> void NoteP1BypassedSeq(Engine& e, uint64_t seq) { NoteP1BypassedSeqImpl(e, seq, HasP1LastBypassed<Engine>()); }
+		template <class Engine> void ClearP1BypassedSeq(Engine& e) { ClearP1BypassedSeqImpl(e, HasP1LastBypassed<Engine>()); }
 		template <class Engine> P1GateAction RunP1Gate(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w) { return RunP1GateImpl(h, e, seq, d, m, w, HasP1DeferCap<Engine>()); }
 		template <class Impl> void SyncP1DeferFallback(Impl& impl, bool b, uint64_t seq, unsigned long long p) { SyncP1BypassImpl(impl, b, seq, p, HasP1DeferCap<decltype(impl.vectorEngine)>()); }
 	}
@@ -204,7 +215,7 @@ namespace MotionAhead
 		{
 			const size_t depth = static_cast<size_t>(lead);
 			const size_t maxCollect = (!queue.empty() && queue.front().cadenceRepeat) ? depth : depth + 1;
-			const uint64_t last = aheadProducer->LastSubmitted();
+			const uint64_t last = (std::max)(aheadProducer->LastSubmitted(), detail::LastBypassedSeq(impl->vectorEngine));
 			size_t taken = 0;
 			for (size_t index = 0; index < queue.size() && taken < maxCollect; ++index)
 			{
@@ -247,11 +258,18 @@ namespace MotionAhead
 				(queuedAhead == 0 || generation != impl.vectorEngine.motionAheadEngagedGeneration))
 			{
 				impl.vectorEngine.motionAheadEngaged = false;
+				detail::ResetP1DeferStreak(impl.vectorEngine);
+				detail::ClearP1BypassedSeq(impl.vectorEngine);
 				DebugLog::Log("Motion ahead: waiting for %zu frames queued ahead (%s)", engageAhead,
 					queuedAhead == 0 ? "the queue holds none" : "the sequence broke: skip, seek or reset");
 			}
 			else if (!impl.vectorEngine.motionAheadEngaged && queuedAhead >= engageAhead)
 			{
+				if (generation != impl.vectorEngine.motionAheadEngagedGeneration)
+				{
+					detail::ResetP1DeferStreak(impl.vectorEngine);
+					detail::ClearP1BypassedSeq(impl.vectorEngine);
+				}
 				impl.vectorEngine.motionAheadEngaged = true;
 				impl.vectorEngine.motionAheadEngagedGeneration = generation;
 				DebugLog::Log("Motion ahead: engaged (%zu frames queued ahead, lead %d%s)", queuedAhead,
@@ -310,8 +328,8 @@ namespace MotionAhead
 				const P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
 					VpFrameAnalysis::P1EngineViewDiffersFromProducer(prepared.source), maxP1DeferPasses, p1WaitedPasses);
 				if (p1Action == P1GateAction::Defer) { detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence); break; }
+				if (p1Action == P1GateAction::SkipBypass) { detail::NoteP1BypassedSeq(impl.vectorEngine, ahead.sourceSequence); p1Bypassed = true; p1BypassSeq = ahead.sourceSequence; p1BypassPasses = p1WaitedPasses; continue; }
 				detail::ResetP1DeferStreak(impl.vectorEngine);
-				if (p1Action == P1GateAction::SkipBypass) { p1Bypassed = true; p1BypassSeq = ahead.sourceSequence; p1BypassPasses = p1WaitedPasses; continue; }
 				producer->Submit(ahead.sourceSequence, generation, prepared.source, breakBefore);
 				p1Submitted = true;
 				impl.vectorEngine.motionAheadPrevKnown = true;

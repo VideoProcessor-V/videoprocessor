@@ -16,7 +16,7 @@
 
 bool Vpv::HostAccess::ImplFn::RunVpPhaseInterpolation(LibplaceboVideoRenderer::Impl& self)
 {
-	return Vpv::MotionHost::RunVpPhaseInterpolationHost(self.frameInterpolator, self.log, self.d3d11->gpu, self.activeSettings, self.vpPhaseA, self.vpPhaseB, self.vpPhaseMotion, self.vpPhaseT, self.vpPhasePlanes, self.vectorEngine, self.dejudderExtras, GetTickCount64(), [&self](const FallbackCatalog::Decision& d) { self.SyncFallback(d); });
+	return Vpv::MotionHost::RunVpPhaseInterpolationHost(&self, self.frameInterpolator, self.log, self.d3d11->gpu, self.activeSettings, self.vpPhaseA, self.vpPhaseB, self.vpPhaseMotion, self.vpPhaseT, self.vpPhasePlanes, self.vectorEngine, self.dejudderExtras, GetTickCount64(), [&self](const FallbackCatalog::Decision& d) { self.SyncFallback(d); });
 }
 
 double LibplaceboVideoRenderer::Impl::TimelineDisplayHz() const
@@ -55,7 +55,7 @@ void LibplaceboVideoRenderer::Impl::PrepareVpPhasePicture(uint64_t sourceSequenc
 	Dejudder::Planes b = a;
 	b.luma = dejudderNextTextures[0];
 	b.chroma = dejudderNextTextures[1];
-	Interpolator::Motion motion;
+	Interpolator::Motion motion; motion.softOcclusion = true;
 	// B3 (i): after B's field was estimated ahead, A's (A, B) inputs are the snapshot.
 	const bool snapshot = !DejudderLiveFieldFor(sourceSequence) && EntranceOnce() && EntranceOnceSnapshotFor(sourceSequence);
 	// WIP DEBUG (near-black residual, 2026-10-24): VP_DEBUG_PHASE_NOVECTORS=1 forces the no-vector path.
@@ -274,8 +274,8 @@ void LibplaceboVideoRenderer::Impl::ReleaseDejudder()
 	dejudder.reset();
 	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserMotionMatcher);   // W2-C1 C1-3: the matcher's memory is freed
 	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserInterpolator);    // W23-IR-H5
-	SyncFallback(FallbackCatalog::Released("product.motion_warp"));   // GF-P4 S4: no matcher, no own pyramid (the row goes with it)
-	SyncFallback(FallbackCatalog::Released("product.interpolator"));  // W23-IR-H4: no interpolator -> clear stale product row
+	SyncFallback(FallbackCatalog::Released("product.motion_warp")); SyncFallback(FallbackCatalog::Released("motion.u7_scene")); SyncFallback(FallbackCatalog::Released("motion.pair_global_unavailable"));
+	SyncFallback(FallbackCatalog::Released("product.interpolator")); Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, true);
 	dejudderLiveFieldFrom = 0;
 	motionSegment.Retract(VpMotion::Direction::Forward);
 	vectorEstimate.dejudderMotionSourceKey = -1;
@@ -404,7 +404,7 @@ MotionConfig::Settings LibplaceboVideoRenderer::Impl::ResolveMotionEngine(bool c
 	MotionConfig::Settings motionSettings=activeSettings.motion;
 	{
 	    const auto engine=DejudderPolicy::ResolveEngine(motionSettings.engine,
-	        DejudderPolicy::Configured(activeSettings.dejudderStrength,activeSettings.dejudderStrengthEven),
+	        DejudderPolicy::Configured(activeSettings.dejudderStrength,activeSettings.dejudderStrengthEven)||activeSettings.interpolation!=InterpolationPolicy::Mode::Off,
 	        motionSettings.smoothMotion!="off");
 	    const bool smooth=engine==DejudderPolicy::MotionEngine::SmoothMotion;
 	    if(!smooth)motionSettings.smoothMotion="off";

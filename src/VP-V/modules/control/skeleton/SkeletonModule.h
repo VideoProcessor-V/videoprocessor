@@ -317,7 +317,7 @@ namespace Vpv
 
 		private:
 			std::atomic<bool> regulatorGate_{ false };   // B4 S2: false = RegulatorGate::Observe (default)
-			void Reconcile(const void* host, int originalFlag);
+			void Reconcile(const void* host, int originalFlag, bool onRenderThread = true);
 			void Teardown(const std::shared_ptr<HostState>& st, bool releaseSlot, bool gpuAlive = true);
 			size_t EraseExternal(const void* host);   // every external-demand entry of `host` (returns how many)
 			void Begin(HostState& st, int64_t seq);

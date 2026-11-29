@@ -490,6 +490,15 @@ namespace VpMotion
 				motionProducerBehindShown = false;
 				host.SyncFallback(FallbackCatalog::VectorProducerBehind(false, false, 0.0, 0.0));
 			}
+			motionAheadP1WaitSeq = 0;
+			motionAheadP1WaitPasses = 0;
+			motionAheadLastBypassedSeq = 0;
+			motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
+			if (motionAheadP1BypassShown)   // W6-CARBON MED-02: never outlive vector_demand=off
+			{
+				motionAheadP1BypassShown = false;
+				host.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
+			}
 			return;
 		}
 		// What decides the output dither's want, logged when it changes (a dither that runs but is not served
@@ -554,6 +563,15 @@ namespace VpMotion
 		{
 			vectorProducerFirstSubmit = 0;
 			vectorProducerSkipSustained = false;
+			motionAheadP1WaitSeq = 0;
+			motionAheadP1WaitPasses = 0;
+			motionAheadLastBypassedSeq = 0;
+			motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
+			if (motionAheadP1BypassShown)   // W6-CARBON MED-02: release when producer stops or becomes inactive
+			{
+				motionAheadP1BypassShown = false;
+				host.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(false, 0, 0));
+			}
 		}
 		// Slice 16 D1: sustained late > 0 with service EMA > measured period is visible (synced on change only,
 		// outside VectorEngineFallbackSync so its exact 5-entry group count stays unchanged).

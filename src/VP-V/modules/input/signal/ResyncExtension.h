@@ -96,7 +96,12 @@ namespace Vpv
 			// W1-C2a A1 (writer: the "motion" provider, render thread; readers: status). Eras that started with no vector engine for
 			// this host (motion stays unbound for that era: immediate epochs), and whether the current era is one of them.
 			std::atomic<unsigned long long> motionNoEngine{ 0 };
-			std::atomic<bool> motionNoEngineNow{ false }, sealDemanded{ false };
+			std::atomic<bool> motionNoEngineNow{ false }, sealDemanded{ false }, modeDirty{ false };
+
+			// W6-CARBON BLK-01: Sealing() is true whenever the shared FrameSeal must run for the host
+			// (either Driving() under resync_event=on, OR non-Original analysis_lane seal demand under off/shadow).
+			// Driving() remains strictly shadow.Driving() (configuredMode == Mode::On && !originalPathway).
+			bool Sealing() const { return shadow.Driving() || (!originalPathway && sealDemanded.load(std::memory_order_acquire)); }
 
 			// Source seconds of recently enqueued frames, by sequence (single writer: the ingress, under the
 			// renderer's queue mutex; reader: the render thread at the seal). A slot whose sequence does not
@@ -158,7 +163,10 @@ namespace Vpv
 			// For later extensions (via Query(kQueryId)): this renderer's state and its FrameSeal, to add
 			// providers / subscribers before frames flow (render thread). Null for an unknown host.
 			static HostResync* For(const void* host);
-			static VpSeal::FrameSeal* SealFor(const void* host); static void SetSealDemand(const void* host, bool wanted); static bool SealDemanded(const void* host);
+			static std::shared_ptr<HostResync> LookupFor(const void* host);
+			static VpSeal::FrameSeal* SealFor(const void* host);
+			static void SetSealDemand(const void* host, bool wanted, bool applyOnRenderThread = false);
+			static bool SealDemanded(const void* host);
 			// True while the storm hold is in force for the frame last rendered by `host` (On only).
 			static bool StormHeld(const void* host);
 			// Bound hosts (tests / diagnostics) and bindings that found the slot table full.

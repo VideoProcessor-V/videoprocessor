@@ -254,7 +254,7 @@ void LibplaceboVideoRenderer::Impl::RunDejudderPolicy(const DejudderEstimateCall
 		// GF-P4 S4: the settled-off branch (de-judder off, 60p / video rate, smooth motion, low latency, native RGB, Original): no estimate
 		// runs, so the matcher builds no pyramid of its own. Its row (synced only in RunDejudderEstimate) is released here, never left
 		// engaged. A transient NoEstimate (cadence repeat, the same frame) keeps the row as the last estimate set it.
-		if (outcome == VpMotion::DecisionOutcome::ReleaseBranch) SyncFallback(FallbackCatalog::Released("product.motion_warp"));
+		if (outcome == VpMotion::DecisionOutcome::ReleaseBranch) { SyncFallback(FallbackCatalog::Released("product.motion_warp")); SyncFallback(FallbackCatalog::Released("motion.u7_scene")); SyncFallback(FallbackCatalog::Released("motion.pair_global_unavailable")); }
 		if (outcome == VpMotion::DecisionOutcome::ReleaseBranch && dejudder)
 		{
 			Vpv::Dejudder::ReleaseIdleConsumers(this, d3d11 ? d3d11->gpu : nullptr, dejudderExtras, frameInterpolator,

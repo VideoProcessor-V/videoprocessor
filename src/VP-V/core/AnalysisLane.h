@@ -779,6 +779,10 @@ public:
             out.why = "before the lane's first frame";
             return out;
         }
+        if (!optionalFillsAllowed_.load(std::memory_order_acquire) && IsOptionalFill(id)) {
+            out.why = "shed by OverloadArbiter (FillOff)";
+            return out;
+        }
         SlotSet& set = st->table->At(size_t(idx));
         // The inputs are pinned BEFORE the claim (a claim abandoned for a missing input would leave the frame Stale for the worker).
         Header scratch;
@@ -811,6 +815,27 @@ public:
                 return out;
             }
         }
+        // Slice 1 HIGH-2: reject any pinned unsealed Published input whose honoured stamp no longer matches Indicator::StampOf(aseq).
+        if (ind_ != nullptr) {
+            for (size_t k = 0; k < n.inputCount; ++k) {
+                const InputRef& in = n.inputs[k];
+                uint64_t aseq = 0;
+                const int inIdx = st->IndexOf(in.product);
+                if (inIdx < 0 || !InputSeq(in, seq, &aseq))
+                    continue;
+                const SlotSet& inSet = st->table->At(size_t(inIdx));
+                if (inSet.StateOf(aseq) == SlotState::Published) {
+                    const ReadInfo inRi = inSet.Read(aseq, true);
+                    if (inRi.header == nullptr
+                        || !VpIndicator::SameFor(inRi.header->honoured, ind_->StampOf(aseq), st->graph.nodes[size_t(inIdx)].reads)) {
+                        pins.Unpin();
+                        out.why = "an input stamp is stale";
+                        out.ownerMayFill = true;
+                        return out;
+                    }
+                }
+            }
+        }
         LaneTicket t;
         const ClaimResult cr = set.Claim(seq, Provenance::AheadLane, ~uint64_t(0), &t);
         if (cr == ClaimResult::TooEarly || cr == ClaimResult::ReleasePending || cr == ClaimResult::OutOfRange) {
@@ -830,6 +855,14 @@ public:
                 return out;
             }
             if (HasContent(ss)) {
+                if (ss == SlotState::Published && ind_ != nullptr) {
+                    const ReadInfo ri = set.Read(seq, true);
+                    if (ri.header == nullptr || !VpIndicator::SameFor(ri.header->honoured, ind_->StampOf(seq), n.reads)) {
+                        out.why = "published slot stamp is stale";
+                        out.ownerMayFill = true;
+                        return out;
+                    }
+                }
                 out.kind = AheadRun::Ran;   // already made (worker or an earlier call): reused
                 out.why = "already in its slot";
                 ++aheadAlreadyMade_;
@@ -862,7 +895,7 @@ public:
         const size_t bytes = st->bufs[size_t(idx)]->Bytes();
         const uint64_t t0 = nowUs_ ? nowUs_() : 0u;
         const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the ahead job's frame
-        const bool ok = RunCpuLive(*st, n, seq, 0u, dst, bytes, InputResolver(), true);
+        const bool ok = RunCpuLive(*st, n, seq, 0u, dst, bytes, InputResolver(), /*allowPublishedInputs=*/true, /*pinSourceKeepAlive=*/true);
         const uint64_t t1 = nowUs_ ? nowUs_() : t0;
         if (!ok) {
             const bool held = st->ring->Find(seq, nullptr);
@@ -971,11 +1004,27 @@ public:
             }
         }
         const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the owner form's frame (req.seq)
-        const bool ok = RunCpuLive(*st, st->graph.nodes[size_t(idx)], seq, 0u, dst, n, inputOf);
+        const bool pinSourceKeepAlive = !haveRenderSeq_ || seq != renderSeq_;
+        const bool ok = RunCpuLive(*st, st->graph.nodes[size_t(idx)], seq, 0u, dst, n, inputOf,
+                                   /*allowPublishedInputs=*/false, pinSourceKeepAlive);
         if (ok)
             VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the Acquire CPU owner form (recorded only when computed)
         return ok;
     }
+    // W6-CARBON HIGH-3: OverloadArbiter FillOff shedding of optional Fill-class products (render thread).
+    void SetOptionalFillProducts(std::vector<ProductId> ids)
+    {
+        optionalFillIds_ = std::move(ids);
+        if (renderState_)
+            ApplyRegulator(*renderState_);
+    }
+    void SetOptionalFillsAllowed(bool allowed)
+    {
+        const bool prev = optionalFillsAllowed_.exchange(allowed, std::memory_order_acq_rel);
+        if (prev != allowed && renderState_)
+            ApplyRegulator(*renderState_);
+    }
+    bool OptionalFillsAllowed() const { return optionalFillsAllowed_.load(std::memory_order_acquire); }
     // SK-W stage D: products whose frames are PUBLISHED by a producer outside the lane (the vector engine feed for P2m / P3, the camera
     // fit worker for P7 ...): the lane never makes them, so the seal's live fill declines them (counted, shown) instead of recording a GPU
     // fill nothing can run. A frame the outside producer published in time is sealed like any lane result. Render thread.
@@ -1448,6 +1497,11 @@ public:
         // it with the one law the seal accepts. The render frame and older frames stay sealed-only (a lagged seal is not bypassed).
         const bool ahead = haveRenderSeq_ && seq > renderSeq_ && st->graph.nodes[size_t(idx)].backend == Backend::Cpu;
         out.info = st->table->At(size_t(idx)).Read(seq, ahead);
+        if (ahead && out.info.kind == ReadInfo::Ring && out.info.header != nullptr
+            && st->table->At(size_t(idx)).StateOf(seq) == SlotState::Published
+            && ind_ != nullptr && !VpIndicator::SameFor(out.info.header->honoured, ind_->StampOf(seq), st->graph.nodes[size_t(idx)].reads)) {
+            out.info = ReadInfo();
+        }
         if (out.info.kind == ReadInfo::None) {
             const CpuBuffers* b = st->bufs[size_t(idx)].get();
             if (b != nullptr && carried_) {
@@ -1532,6 +1586,22 @@ public:
 
         // Slot is now pinned: populate ReadInfo & CPU pointer strictly from the pinned slot (liveIndex vs ref.slotIndex).
         const ReadInfo ri = set.Read(seq, ahead);
+        if (ahead && liveIndex < 0 && ri.header != nullptr && set.StateOf(seq) == SlotState::Published
+            && ind_ != nullptr && !VpIndicator::SameFor(ri.header->honoured, ind_->StampOf(seq), st->graph.nodes[size_t(idx)].reads)) {
+            res = PinnedProductRead();
+            const CpuBuffers* b = st->bufs[size_t(idx)].get();
+            if (b != nullptr && carried_) {
+                const std::shared_ptr<const std::vector<uint8_t>> carried =
+                    carried_->Find(id, seq, b->Bytes(), ind_);
+                if (carried) {
+                    res.read.state = ProductRead::Live;
+                    res.read.cpu = carried->data();
+                    res.read.cpuBytes = carried->size();
+                    res.pin = carried;
+                }
+            }
+            return res;
+        }
         if (liveIndex >= 0) {
             res.read.state = ProductRead::Live;
             res.read.info.kind = ReadInfo::Live;
@@ -2338,16 +2408,28 @@ private:
         return true;
     }
 
+    bool IsOptionalFill(ProductId id) const
+    {
+        for (ProductId f : optionalFillIds_)
+            if (f == id)
+                return true;
+        return false;
+    }
+
     // The regulator's states onto the runner and the slots: a product moved into the render or dropped
     // has no lane (its misses are expected, not counted); forced live stays laned.
+    // W6-CARBON HIGH-3: when OverloadArbiter enters FillOff (!optionalFillsAllowed_), optional Fill-class
+    // products are also stripped of lane grants so ahead jobs stop immediately.
     void ApplyRegulator(LaneState& st)
     {
+        const bool fillsAllowed = optionalFillsAllowed_.load(std::memory_order_acquire);
         for (size_t i = 0; i < st.graph.nodes.size(); ++i) {
             const Node& n = st.graph.nodes[i];
             if (n.backend == Backend::RenderOnly)
                 continue;
             const ProductState ps = regulator_.StateOf(n.id);
-            const bool laned = st.plan.Laned(n.id) && st.runner->HasProducer(n.id)
+            const bool shedOptional = !fillsAllowed && IsOptionalFill(n.id);
+            const bool laned = !shedOptional && st.plan.Laned(n.id) && st.runner->HasProducer(n.id)
                                && (ps == ProductState::Laned || ps == ProductState::ForcedLive);
             st.runner->SetLaned(n.id, laned);
             st.table->At(i).SetLaneGranted(laned);
@@ -2357,8 +2439,10 @@ private:
     // The ONE CPU live law (seal live fill and Acquire's owner fill): the registered compute of node `n` for frame `seq` with its
     // inputs read from the slots (a lead reads the published result); an input bit set in `missing` stays null, an input the
     // slots do not hold is asked of `inputOf` when given (Acquire chain). Render thread.
+    // Slice 1 HIGH-1: allowPublishedInputs and pinSourceKeepAlive are separate so ComputeCpuOwnerForm pins keepAlive on any
+    // non-render frame (!haveRenderSeq_ || seq != renderSeq_) without weakening sealed-only input rules.
     bool RunCpuLive(const LaneState& st, const Node& n, uint64_t seq, uint32_t missing, uint8_t* dst, size_t bytes,
-                    const InputResolver& inputOf, bool holdSource = false) const
+                    const InputResolver& inputOf, bool allowPublishedInputs = false, bool pinSourceKeepAlive = false) const
     {
         const auto it = cpuLive_.find(n.id);
         if (it == cpuLive_.end())
@@ -2371,7 +2455,7 @@ private:
             uint64_t aseq = 0;
             if (j < 0 || !st.bufs[size_t(j)] || !InputSeq(n.inputs[k], seq, &aseq))
                 continue;
-            const ReadInfo ri = st.table->At(size_t(j)).Read(aseq, n.inputs[k].lead > 0 || holdSource);   // a lead reads the published result; so does an AHEAD run (holdSource): its lag-0 input is Published, not yet Sealed (GEM SK-LANE-AHEAD)
+            const ReadInfo ri = st.table->At(size_t(j)).Read(aseq, n.inputs[k].lead > 0 || allowPublishedInputs);   // a lead reads the published result; so does an AHEAD run (allowPublishedInputs): its lag-0 input is Published, not yet Sealed (GEM SK-LANE-AHEAD)
             if (ri.kind == ReadInfo::Ring)
                 in[k] = st.bufs[size_t(j)]->Ring(size_t(ri.index));
             else if (ri.kind == ReadInfo::Live)
@@ -2380,10 +2464,10 @@ private:
                 in[k] = inputOf(n.inputs[k].product, aseq, st.bufs[size_t(j)]->Bytes());
         }
         SourceFrameView view;
-        // holdSource (RunAheadNow, a frame AHEAD of the render frame the render does not hold): the copy under the ring's lock carries the
-        // keepAlive, so a drop of the frame mid-compute cannot free the planes (QKP audit MUST-1). Else the lock-free copy of the frame
-        // the render holds (no keepAlive).
-        const bool haveView = holdSource ? st.ring->Find(seq, &view) : st.ring->TryGet(seq, &view);
+        // pinSourceKeepAlive (RunAheadNow or any non-render-frame ComputeCpuOwnerForm): the copy under the ring's lock carries the
+        // keepAlive, so a concurrent drop/eviction of the frame mid-compute cannot free the planes (QKP audit MUST-1 / Slice 1 HIGH-1).
+        // Else (sealed current render frame) the lock-free copy of the frame the render holds (no keepAlive).
+        const bool haveView = pinSourceKeepAlive ? st.ring->Find(seq, &view) : st.ring->TryGet(seq, &view);
         return it->second(n, haveView ? &view : nullptr, in, dst, bytes);
     }
 
@@ -2609,6 +2693,8 @@ private:
     std::mutex wakeMutex_;
     std::condition_variable wakeCv_;
     std::shared_ptr<CarriedCpuCache> carried_ = std::make_shared<CarriedCpuCache>();
+    std::vector<ProductId> optionalFillIds_;
+    std::atomic<bool> optionalFillsAllowed_{ true };
 };
 
 // ---------------------------------------------------------------------------------------------

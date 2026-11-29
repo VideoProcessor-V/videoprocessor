@@ -11,12 +11,16 @@
 #include <VP-V/modules/input/signal/ResyncCallSites.h>
 #include <VP-V/modules/motion/consumers/DejudderHistory.h>
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraAccessor.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraExtension.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/output/dither/DitherSlot.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/sampling.h>
 
@@ -245,6 +249,84 @@ namespace Vpv
 			bindings.Prepare(camLink, sourceSequence, static_cast<double>(phaseT));
 		}
 
+		bool CameraUseDejudderEnabled(const void* host)
+		{
+			if (!host)
+				return false;
+			const auto* camExt = static_cast<const Vpv::Camera::CameraExtension*>(
+				Vpv::Hub::ExtensionHub::Instance().Query(Vpv::Camera::CameraExtension::kQueryId));
+			if (!camExt)
+				return false;
+			return camExt->CameraSettingsOf(host).Effective().Use().dejudder;
+		}
+
+		void SyncDejudderCameraSettings(VpMotion::DejudderCameraState& bindings, const void* host, bool originalPathway)
+		{
+			const bool enable = !originalPathway && CameraUseDejudderEnabled(host);
+			if (bindings.config.enabled != enable)
+			{
+				bindings.config.enabled = enable;
+				if (!enable)
+					bindings.Reset();
+			}
+		}
+
+		void AcquireCameraHomographyAndLabels(const void* host, VpSkeleton::SkeletonMemo* memo, uint64_t pairFrom, uint64_t pairTo,
+			int estW, int estH, float homographyOut[9], bool& hasHomography,
+			VpSkeleton::AcquireResult& labelsPinOut, pl_tex& labelsOut)
+		{
+			hasHomography = false;
+			labelsOut = nullptr;
+			labelsPinOut = VpSkeleton::AcquireResult();
+			if (!CameraUseDejudderEnabled(host) || !memo || pairTo == 0 || estW <= 0 || estH <= 0)
+				return;
+			VpSkeleton::AcquireResult cam = memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
+			if (!cam.Ok() || !cam.cpu || cam.cpuBytes == 0)
+				cam = memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
+			if (cam.Ok() && cam.cpu && cam.cpuBytes > 0)
+			{
+				const double minConfidence = CameraModel::PolicyFor(CameraModel::Consumer::DejudderWarp).floor;
+				CameraModel::CameraMotion rec;
+				if (CameraLink::DecodeRecordPod(cam.cpu, cam.cpuBytes, rec) &&
+					rec.valid && CameraModel::ReasonUsable(rec.reason) &&
+					std::isfinite(rec.confidence) && rec.confidence >= minConfidence &&
+					((rec.pairFrom == 0 && rec.pairTo == 0 && rec.seq == pairTo) ||
+						(rec.pairFrom == pairFrom && rec.pairTo == pairTo)))
+				{
+					const CameraModel::Params& p = (rec.smoothed && rec.smoothedParams.type != CameraModel::ModelType::None)
+						? rec.smoothedParams : rec.params;
+					if (p.type != CameraModel::ModelType::None)
+					{
+						const double cx = !rec.picture.Empty() ? rec.picture.CentreX() : 0.5 * static_cast<double>(estW);
+						const double cy = !rec.picture.Empty() ? rec.picture.CentreY() : 0.5 * static_cast<double>(estH);
+						const double* h = p.h;
+						const double a0 = h[0], a1 = h[1], a2 = h[2] - h[0] * cx - h[1] * cy;
+						const double b0 = h[3], b1 = h[4], b2 = h[5] - h[3] * cx - h[4] * cy;
+						const double c0 = h[6], c1 = h[7], c2 = h[8] - h[6] * cx - h[7] * cy;
+						const double pix[9] = {
+							a0 + cx * c0, a1 + cx * c1, a2 + cx * c2,
+							b0 + cy * c0, b1 + cy * c1, b2 + cy * c2,
+							c0,           c1,           c2
+						};
+						bool finite = true;
+						for (int i = 0; i < 9; ++i)
+						{
+							homographyOut[i] = static_cast<float>(pix[i]);
+							if (!std::isfinite(homographyOut[i]))
+								finite = false;
+						}
+						hasHomography = finite;
+					}
+				}
+			}
+			VpSkeleton::AcquireResult lbl = memo->Acquire(VpSkeleton::kP8CameraLabels, pairTo, VpSkeleton::AcquireForm::Gpu);
+			if (lbl.Ok() && lbl.gpu.resource != nullptr)
+			{
+				labelsOut = static_cast<pl_tex>(lbl.gpu.resource);
+				labelsPinOut = std::move(lbl);
+			}
+		}
+
 		void AppendDejudderStatusExtras(std::string& text, bool pulldown, uint32_t pulldownCadence, double pulldownFilmHz,
 			unsigned long long pulldownSkipped, bool occlusionMask, uint64_t maskUsedTick, uint64_t now,
 			const std::string& maskState, const VpMotion::DejudderCameraState& cameraBindings)
@@ -287,7 +369,7 @@ namespace Vpv
 			return ran;
 		}
 
-		bool RunVpPhaseInterpolationHost(std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
+		bool RunVpPhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
 			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
 			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
 			float t, ::Dejudder::Planes& out, VpMotion::VectorEngine& vectorEngine,
@@ -298,7 +380,13 @@ namespace Vpv
 				frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, gpu);
 			frameInterpolator->SetGrain(activeSettings.interpolationGrain);
 			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(dejudderExtras.vpPhaseSeqA);
-			const bool ran = RunFrameInterpolationWithMemo(*frameInterpolator, a, b, motion, t,
+			Interpolator::Motion localMotion = motion;
+			VpSkeleton::AcquireResult labelsPin;
+			const int estW = a.luma ? a.luma->params.w : (localMotion.field ? localMotion.field->params.w * 16 : 0);
+			const int estH = a.luma ? a.luma->params.h : (localMotion.field ? localMotion.field->params.h * 16 : 0);
+			AcquireCameraHomographyAndLabels(host, memo.get(), dejudderExtras.vpPhaseSeqA, dejudderExtras.vpPhaseSeqB,
+				estW, estH, localMotion.homography, localMotion.hasHomography, labelsPin, localMotion.cameraLabels);
+			const bool ran = RunFrameInterpolationWithMemo(*frameInterpolator, a, b, localMotion, t,
 				activeSettings.interpolationFallback, out, memo.get(), dejudderExtras.vpPhaseSeqA, dejudderExtras.vpPhaseSeqB,
 				syncFallback);
 			if (syncFallback)
@@ -311,6 +399,23 @@ namespace Vpv
 				return false;
 			}
 			return true;
+		}
+
+		bool RunEntranceOncePhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,
+			pl_log log, pl_gpu gpu, const VpvRenderer::Fields& activeSettings,
+			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
+			float t, ::Dejudder::Planes& out, int estW, int estH, VpMotion::VectorEngine& vectorEngine,
+			uint64_t seqA, uint64_t seqB)
+		{
+			if (!frameInterpolator)
+				frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, gpu);
+			frameInterpolator->SetGrain(activeSettings.interpolationGrain);
+			Interpolator::Motion localMotion = motion;
+			VpSkeleton::AcquireResult labelsPin;
+			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(seqA);
+			AcquireCameraHomographyAndLabels(host, memo.get(), seqA, seqB,
+				estW, estH, localMotion.homography, localMotion.hasHomography, labelsPin, localMotion.cameraLabels);
+			return frameInterpolator->Run(a, b, localMotion, t, activeSettings.interpolationFallback, out, estW, estH);
 		}
 
 		void SyncEstimatorFallbacks(const ::Dejudder::MotionWarp& dejudder,

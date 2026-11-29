@@ -4273,7 +4273,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		bool u7Known = false;
 		bool u7Cut = false;
 		bool u7Fade = false;
-		if (!(outerOfLowRes && settings.lowResAll))
+		if (!warmUpEstimate && !(outerOfLowRes && settings.lowResAll))
 		{
 			const char* why = nullptr;
 			if (sceneVerdictReader != nullptr && skeletonSeq != 0)
