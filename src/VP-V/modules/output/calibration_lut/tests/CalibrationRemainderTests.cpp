@@ -32,6 +32,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <VP-V/tests/support/VpvTestText.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace Calibration;
@@ -126,11 +127,7 @@ namespace
 		return s.str();
 	}
 
-	void WriteFile(const std::string& path, const std::string& text)
-	{
-		std::ofstream file(path, std::ios::binary | std::ios::trunc);
-		file << text;
-	}
+	using VpvTestSupport::WriteFile;   // W6 fix B2: the one VP-V copy (tests/support/VpvTestText.h)
 
 	std::string TempFolder(const std::string& name)
 	{

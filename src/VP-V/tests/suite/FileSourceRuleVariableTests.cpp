@@ -14,6 +14,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <VP-V/tests/support/VpvTestText.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -36,7 +37,7 @@ namespace Tests
 			~SourceRuleTempConfig() { DeleteFileA(path.c_str()); }
 		};
 
-		std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
+		using VpvTestSupport::Wide;   // W6 fix B2: the one VP-V copy (tests/support/VpvTestText.h)
 
 		bool ReadModel(const char* text, RendererProfileConfig::Model& model, std::string& error)
 		{

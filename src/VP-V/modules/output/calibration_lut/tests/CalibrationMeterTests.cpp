@@ -18,6 +18,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <VP-V/tests/support/VpvTestText.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace Calibration;
@@ -72,7 +73,7 @@ namespace
 		return folder;
 	}
 
-	std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
+	using VpvTestSupport::Wide;   // W6 fix B2: the one VP-V copy (tests/support/VpvTestText.h)
 
 	struct FakeRun
 	{

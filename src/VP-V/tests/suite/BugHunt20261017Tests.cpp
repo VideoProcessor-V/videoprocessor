@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <VP-V/tests/support/VpvTestText.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -21,7 +22,7 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 // Rates are swept or derived, never a fixed list (owner [[vp-general-not-fixed]]).
 namespace BugHunt20261017Test
 {
-	static std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
+	using VpvTestSupport::Wide;   // W6 fix B2: the one VP-V copy (tests/support/VpvTestText.h)
 
 	TEST_CLASS(CaptureTimestampGapTests)
 	{

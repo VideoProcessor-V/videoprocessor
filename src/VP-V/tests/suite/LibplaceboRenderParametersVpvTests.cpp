@@ -16,16 +16,14 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <VP-V/tests/support/VpvTestText.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace LibplaceboRenderParameters;
 
 namespace
 {
-	std::wstring Wide(const std::string& text)
-	{
-		return std::wstring(text.begin(), text.end());
-	}
+	using VpvTestSupport::Wide;   // W6 fix B2: the one VP-V copy (tests/support/VpvTestText.h)
 
 	template<typename T>
 	const T* NativeData(const char* exportName)
