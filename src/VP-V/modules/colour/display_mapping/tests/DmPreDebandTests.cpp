@@ -1177,12 +1177,21 @@ namespace VideoProcessorTest
 				BindPreDebandUniforms(debandHook.hook, false, kThrNorm, kRadius, true, false);
 				const std::vector<float> rgbOff = RenderRgba32fWithHook(
 					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+				// W6 fix B2 (S6): byte-identical to the input AS STORED. With the rgba16f intermediate detected above (input16) the
+				// pass-through is the input rounded to binary16 (round to nearest even), exactly; otherwise the input itself.
+				auto stored = [input16](float v) -> float {
+					if (!input16 || v == 0.0f) return v;
+					int e = 0;
+					std::frexp(std::fabs(v), &e);
+					const double spacing = std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
+					return static_cast<float>(std::nearbyint(static_cast<double>(v) / spacing) * spacing);
+				};
 				float maxRgbOffDiff = 0.0f;
 				for (size_t i = 0; i + 3 < rgbIn.size(); i += 4)
 					for (int c = 0; c < 3; ++c)
 						maxRgbOffDiff = (std::max)(maxRgbOffDiff,
-							std::fabs(rgbOff[i + static_cast<size_t>(c)] - rgbIn[i + static_cast<size_t>(c)]));
-				Assert::AreEqual(0.0f, maxRgbOffDiff, 0.0f, L"Negative control: RGB mode active=0 must be byte-identical");
+							std::fabs(rgbOff[i + static_cast<size_t>(c)] - stored(rgbIn[i + static_cast<size_t>(c)])));
+				Assert::AreEqual(0.0f, maxRgbOffDiff, 0.0f, L"Negative control: RGB mode active=0 must be byte-identical to the input as stored");
 			}
 
 			fixture.CaptureLog(nullptr);
