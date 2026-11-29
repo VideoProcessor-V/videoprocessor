@@ -173,8 +173,9 @@ namespace VideoProcessorTest
 		TEST_METHOD(ModelInputIsAreaAveragedStudioLumaPaddedToMultiplesOf32)
 		{
 			FaceMask::ModelInput m;
-			std::vector<uint16_t> luma(size_t(1920) * 1080, uint16_t(502));   // 10-bit code 502 = gray 127.5
-			Assert::IsTrue(FaceMask::BuildModelInput(luma.data(), 1920, 1080, 1920, 6, 640, m));
+			FaceFixture::Plane flat; flat.width = 1920; flat.height = 1080;
+			flat.codes = std::make_shared<std::vector<uint16_t>>(size_t(1920) * 1080, uint16_t(502));   // 10-bit code 502 = gray 127.5
+			Assert::IsTrue(FaceMask::BuildModelInput(flat.View(1), 640, m));
 			Assert::AreEqual(640, m.width); Assert::AreEqual(384, m.height); Assert::AreEqual(360, m.usedHeight);
 			const size_t plane = size_t(640) * 384;
 			Assert::AreEqual(size_t(3) * plane, m.planes.size());
@@ -182,10 +183,11 @@ namespace VideoProcessorTest
 			Assert::AreEqual(127.5f, m.planes[plane + 5], 0.01f, L"G = B");
 			Assert::AreEqual(127.5f, m.planes[2 * plane + 5], 0.01f, L"R = B");
 			Assert::AreEqual(0.0f, m.planes[size_t(370) * 640 + 10], L"padding rows are black");
-			std::vector<uint16_t> clip(size_t(64) * 64, uint16_t(1019));   // above 940 clips to 255, below 64 to 0
-			Assert::IsTrue(FaceMask::BuildModelInput(clip.data(), 64, 64, 64, 6, 640, m));
+			FaceFixture::Plane clip; clip.width = 64; clip.height = 64;
+			clip.codes = std::make_shared<std::vector<uint16_t>>(size_t(64) * 64, uint16_t(1019));   // above 940 clips to 255
+			Assert::IsTrue(FaceMask::BuildModelInput(clip.View(1), 640, m));
 			Assert::AreEqual(64, m.width); Assert::AreEqual(255.0f, m.planes[0]);
-			Assert::IsFalse(FaceMask::BuildModelInput(nullptr, 64, 64, 64, 6, 640, m));
+			Assert::IsFalse(FaceMask::BuildModelInput(VpSkeleton::SourceFrameView(), 640, m), L"an invalid view is refused");
 		}
 
 		TEST_METHOD(DecodeFollowsTheYuNetLawAndNmsKeepsOneBoxPerFace)

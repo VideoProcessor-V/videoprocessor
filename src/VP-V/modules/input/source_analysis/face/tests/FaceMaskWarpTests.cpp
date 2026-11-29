@@ -41,7 +41,7 @@ namespace VideoProcessorTest
 		{
 			Run r;
 			FaceMask::ModelInput in;
-			Assert::IsTrue(FaceMask::BuildModelInput(plane.codes->data(), plane.width, plane.height, plane.width, 6, 640, in));
+			Assert::IsTrue(FaceMask::BuildModelInput(plane.View(1), 640, in));
 			Assert::IsTrue(d.RunRaw(in, r.raw), W("run: " + d.LastError()).c_str());
 			Assert::IsTrue(FaceMask::DecodeYuNet(r.raw.View(), r.raw.modelW, r.raw.modelH, FaceMask::DecodeParams(), r.faces));
 			FaceMask::MapToSource(r.faces, in, plane.width, plane.height);
