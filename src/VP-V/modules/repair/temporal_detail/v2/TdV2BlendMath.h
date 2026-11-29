@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace TdV2
@@ -68,7 +69,6 @@ namespace TdV2
 		const double unit = std::ldexp(1.0, cfg.sourceBits - 8);
 		return 16.0 * unit + (cfg.darkLmOnlyPct / 100.0) * 219.0 * unit;
 	}
-
 
 	// ---- Rule-1 Derived Mathematical & Physical Constants ----
 
