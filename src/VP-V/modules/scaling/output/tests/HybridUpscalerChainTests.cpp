@@ -296,7 +296,13 @@ namespace VideoProcessorTest
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
 					const double controlTol = 2e-4;
 #else
-					const double controlTol = 1.0 / 1024.0;
+					// FP16-BOUNDS (waiver check 11-29): one binary16 ULP at the plain pass's largest value (+2^-20). With the LIMITED tag
+					// the above-white patch decodes above 1, so the ULP there is 2^-10; on pictures below 1 it is 2^-11.
+					double vMax = 0.0;
+					for (double v : plain) vMax = (std::max)(vMax, std::fabs(v));
+					int e2 = 0;
+					std::frexp(vMax, &e2);
+					const double controlTol = std::ldexp(1.0, e2 - 11) + std::ldexp(1.0, -20);
 #endif
 					double worst = 0.0;
 					for (size_t i = 0; i < ref.size(); ++i) worst = (std::max)(worst, std::fabs(ref[i] - plain[i]));

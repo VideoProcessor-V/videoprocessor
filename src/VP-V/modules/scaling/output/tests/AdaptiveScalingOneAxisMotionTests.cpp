@@ -442,7 +442,7 @@ namespace VideoProcessorTest
 			// 0.667, 0.875 pi: inside D, covering Lanczos-3's ripple peak, about 1.4 % per axis near 0.45 pi; s7_curve.py),
 			// where the analytic upper bound and the mix law are asserted (an alias-safe kernel keeps less of D by design, so
 			// no lower bar there).
-			for (const int ow : { 96, 72, 64 })
+			for (const int ow : { 96, 72, 64, 144 })
 			for (const bool grainBand : { false, true })
 			{
 			const int oh = ow;
@@ -1298,7 +1298,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(active && ratio == 1, L"one-axis: the module ran on the source picture");
 			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the two-axis form's alias-safe branch is the soft ScalerPass (hermite) now,
 			// while the one-axis form stays the faithful 1-D Lanczos (doc 115 C32): one-axis is the same picture whatever w_base,
-			// and it is NOT the two-axis alias-safe (hermite) picture.
+			// and it is NOT the two-axis alias-safe (default catmull_rom) picture.
 			const auto oneAxisW0 = run(w, h * 3 / 2, 0.0f, static_cast<float>(w), true, active, ratio);
 			const auto aliasSafeOnly = run(w, h * 3 / 2, 0.0f, static_cast<float>(w), false, active, ratio);
 			const auto sharpBlend = run(w, h * 3 / 2, 1.0f, static_cast<float>(w), false, active, ratio);

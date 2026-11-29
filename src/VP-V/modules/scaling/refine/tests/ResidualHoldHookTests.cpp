@@ -55,7 +55,7 @@ namespace VideoProcessorTest
 					[f](int x, int y) { return static_cast<uint16_t>((DejudderTexture(x, y) * 7 + DejudderTexture(x, y, 1000u + static_cast<unsigned>(f))) / 8); },
 					[](int, int, int) { return static_cast<uint16_t>(32768); });
 			};
-			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the upscale form's alias-safe branch is the soft ScalerPass (hermite); the
+			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the upscale form's alias-safe branch is the soft ScalerPass (default catmull_rom); the
 			// residual the hold keeps is measured against that branch, so the "faithful" reference renders with the same kernel.
 			const pl_filter_config hermiteSafe = ScalerPass::FilterConfig(AdaptiveDownscale::DefaultAliasSafeFilter());
 			auto render = [&](const DejudderFrame& frame, std::vector<const pl_hook*> hooks, const pl_filter_config* scaler = &pl_filter_ewa_lanczossharp) {

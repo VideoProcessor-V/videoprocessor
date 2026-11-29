@@ -962,7 +962,10 @@ namespace Route4kTestsNs
 				maxErr = (std::max)(maxErr, std::fabs(out[i] - want));
 				maxVsSharp = (std::max)(maxVsSharp, std::fabs(out[i] - sharpOut[i]));
 			}
-			Assert::IsTrue(maxErr <= 2e-4f,
+			// H7 (waiver check 11-29): the original 1e-5 again (the route textures are float32; w from the constructed terms is exact
+			// to ~1e-6, so the blend's per-pixel error is ~1e-6 x |safe - sharp|); the measured value is logged for the record.
+			Logger::WriteMessage((L"route live-terms maxErr " + std::to_wstring(maxErr) + L"\n").c_str());
+			Assert::IsTrue(maxErr <= 1e-5f,
 				(L"GPU route blend must match HybridBlend::Weight(w_base, e, g, m, b) per pixel, maxErr=" + std::to_wstring(maxErr)).c_str());
 			Assert::IsTrue(maxVsSharp > 0.02f, L"negative control: the live terms move the output away from the sharp branch");
 			// Polarity (H4): a clean edge (e = 1) lifts the grain lean: w = w_base x b exactly.
@@ -976,7 +979,9 @@ namespace Route4kTestsNs
 			float maxEdgeErr = 0.0f;
 			for (size_t i = 0; i < edgeOut.size(); ++i)
 				maxEdgeErr = (std::max)(maxEdgeErr, std::fabs(edgeOut[i] - HybridBlend::BlendLuma(sharpOut[i], safeOut[i], wEdge)));
-			Assert::IsTrue(maxEdgeErr <= 2e-4f,
+			Logger::WriteMessage((L"route clean-edge maxErr " + std::to_wstring(maxEdgeErr) + L"
+").c_str());
+			Assert::IsTrue(maxEdgeErr <= 1e-5f,   // the same derivation as the live-terms case above
 				(L"H4: a clean edge leans sharp (grain lean lifted), maxErr=" + std::to_wstring(maxEdgeErr)).c_str());
 		}
 
@@ -1499,7 +1504,7 @@ namespace Route4kTestsNs
 			Route4k::Config dc;
 			Assert::IsTrue(ScalerKernels::IsAliasSafeKind(dc.safeFilter) && !ScalerKernels::IsAliasSafeKind(dc.sharpFilter));
 			Assert::IsTrue(ScalerKernels::IsAliasSafeKind(AdaptiveDownscale::DefaultAliasSafeFilter()),
-				L"the end placement's default alias-safe branch is soft (hermite), not the polar faithful branch");
+				L"the end placement's default alias-safe branch is soft (catmull_rom), not the polar faithful branch");
 			Assert::IsTrue(Route4k::ChromaFilter().kind == ScalerKernels::Kind::CatmullRom, L"H2: route chroma = Catmull-Rom");
 		}
 

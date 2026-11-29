@@ -882,7 +882,7 @@ namespace VideoProcessorTest
 			const int ow = width * 3 / 2, oh = height * 3 / 2;   // 1.5x: the doubler runs (2x > 1.3x)
 			const std::vector<uint16_t> cnnBranch = render(ow, oh, { cnn }, &pl_filter_ewa_lanczossharp);
 			// Audit 2026-11-28 B1 (WAIVER-SCALER-FIX-B1): the upscale form's alias-safe branch is the soft ScalerPass of upscale_safe
-			// (hermite by default), so its independent reference is the main scaler with that exact kernel (was ewa_lanczossharp).
+			// (the default alias-safe kernel, catmull_rom), so its independent reference is the main scaler with that exact kernel (was ewa_lanczossharp).
 			const pl_filter_config hermiteSafeRef = ScalerPass::FilterConfig(AdaptiveDownscale::DefaultAliasSafeFilter());
 			const std::vector<uint16_t> faithfulRef = render(ow, oh, {}, &hermiteSafeRef);
 			const std::vector<uint16_t> ewaRef = render(ow, oh, {}, &pl_filter_ewa_lanczossharp);
@@ -1441,7 +1441,9 @@ namespace VideoProcessorTest
 				float grainScale = 0.0f;
 				AdaptiveDownscale::GrainSourceUse use = AdaptiveDownscale::GrainSourceUse::NotSupplied;
 				bool fromShared = false;
-				bool domainRefused = false;
+				bool domainConverted = false;
+				double dsRms = 0.0;      // rms of the SSIM - faithful branch difference the scale is regressed on (H1 tolerance)
+				double outMax = 0.0;     // the largest blended value (its binary16 ULP bounds the per-pixel rounding)
 			};
 
 			Result Measure(pl_tex probe, const AdaptiveDownscale::Settings& st, bool gammaLight,
@@ -1492,10 +1494,12 @@ namespace VideoProcessorTest
 					}
 				Assert::IsTrue(den > 1e-4, L"probe texture must separate SSIM and faithful branches");
 				Result r;
+				r.dsRms = std::sqrt(den / static_cast<double>((x1 - x0) * (y1 - y0)));
+				for (float v : outPx) r.outMax = (std::max)(r.outMax, static_cast<double>(std::fabs(v)));
 				r.grainScale = static_cast<float>(num / den);
 				r.use = module.LastGrainSourceUse();
 				r.fromShared = module.PublishedGrainUsed();
-				r.domainRefused = module.PublishedGrainDomainConverted();   // audit 2026-11-28 H1: converted, never refused
+				r.domainConverted = module.PublishedGrainDomainConverted();   // audit 2026-11-28 H1: converted, never refused
 				module.Release();
 				Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"no hook was disabled");
 				return r;
@@ -1527,14 +1531,14 @@ namespace VideoProcessorTest
 
 			// NotSupplied: no kP10gGrainLevel bound -> leans on grain_floor visibly.
 			const GrainRig::Result absent = rig.Measure(probe, st, true, nullptr);
-			Assert::IsTrue(absent.use == GrainSourceUse::NotSupplied && !absent.fromShared && !absent.domainRefused,
+			Assert::IsTrue(absent.use == GrainSourceUse::NotSupplied && !absent.fromShared && !absent.domainConverted,
 				L"unbound kP10gGrainLevel: NotSupplied");
 			Assert::AreEqual(st.grainFloor, absent.grainScale, 1e-3f, L"unbound kP10gGrainLevel leans to grain_floor");
 
 			// Shared: valid kP10gGrainLevel in SDR gamma code domain.
 			const GrainRig::Result sharedClean = rig.Measure(probe, st, true, &clean);
 			const GrainRig::Result sharedMid = rig.Measure(probe, st, true, &good);
-			Assert::IsTrue(sharedClean.use == GrainSourceUse::Shared && sharedClean.fromShared && !sharedClean.domainRefused,
+			Assert::IsTrue(sharedClean.use == GrainSourceUse::Shared && sharedClean.fromShared && !sharedClean.domainConverted,
 				L"valid kP10gGrainLevel in gamma domain: Shared");
 			Assert::AreEqual(1.0f, sharedClean.grainScale, 1e-3f, L"clean N_b=0 produces grainScale == 1.0");
 			Assert::IsTrue(sharedMid.grainScale > st.grainFloor + 0.05f && sharedMid.grainScale < 0.95f,
@@ -1544,12 +1548,33 @@ namespace VideoProcessorTest
 			// light) is CONVERTED to the thresholds' domain and used (it was refused, leaning to grain_floor everywhere): clean
 			// N_b = 0 gives grainScale 1, the mid reading an intermediate scale, as in the gamma domain.
 			const GrainRig::Result linear = rig.Measure(probe, st, false, &clean);
-			Assert::IsTrue(linear.use == GrainSourceUse::Shared && linear.fromShared && linear.domainRefused,
+			Assert::IsTrue(linear.use == GrainSourceUse::Shared && linear.fromShared && linear.domainConverted,
 				L"valid kP10gGrainLevel in linear domain: Shared and converted");
 			Assert::AreEqual(1.0f, linear.grainScale, 1e-3f, L"clean N_b = 0 on a linear picture: grainScale 1 (not grain_floor)");
 			const GrainRig::Result linearMid = rig.Measure(probe, st, false, &good);
 			Assert::IsTrue(linearMid.grainScale > st.grainFloor + 0.05f && linearMid.grainScale < 0.95f,
 				L"mid-ramp N_b on a linear picture: an adapting grain term");
+			// H1 VALUE (waiver check 11-29): the same source grain level on a linear-hooked gamma-2.2 picture, converted to the
+			// thresholds' reference domain, must give the SAME grain term as the gamma-domain picture, not just "an intermediate
+			// one". Derived tolerance = conversion + measurement:
+			//  - conversion: the CPU twin's slope is 1 within 2e-3 over source codes 0.05..0.9 (GrainDomainSlopeConverts...; the
+			//    probe spans 83..173 / 255); the ramp's steepest slope is (1 - floor) x 1.5 / (hi - lo) per energy unit, so the scale
+			//    moves by at most that x E x 2e-3 (E = the energy the gamma case saw, EnergyOfScale);
+			//  - measurement: each scale is a regression on the branch difference; one binary16 ULP of the blended value per pixel
+			//    (this DLL's rgba16f FBO) shifts it by at most ULP / rms(branch difference), once per measurement.
+			{
+				auto fp16Ulp = [](double v) { int e = 0; std::frexp(v, &e); return std::ldexp(1.0, e - 11); };
+				const double e = EnergyOfScale(sharedMid.grainScale, st);
+				const double conv = (1.0 - st.grainFloor) * 1.5 / (st.grainHi - st.grainLo) * e * 2e-3;
+				const double meas = fp16Ulp(sharedMid.outMax) / sharedMid.dsRms + fp16Ulp(linearMid.outMax) / linearMid.dsRms;
+				const double tol = conv + meas;
+				Logger::WriteMessage((L"H1 value: gamma " + std::to_wstring(sharedMid.grainScale) + L" linear " +
+					std::to_wstring(linearMid.grainScale) + L" tol " + std::to_wstring(tol) + L"\n").c_str());
+				Assert::IsTrue(std::fabs(static_cast<double>(linearMid.grainScale) - sharedMid.grainScale) <= tol,
+					(L"H1: the converted grain term on a linear picture equals the gamma-domain term (same source N_b): gamma " +
+						std::to_wstring(sharedMid.grainScale) + L", linear " + std::to_wstring(linearMid.grainScale) + L", tol " +
+						std::to_wstring(tol)).c_str());
+			}
 		}
 
 		TEST_METHOD(AdaptiveGrainSourceNonFiniteBlocksAreVetoed)
@@ -4321,15 +4346,21 @@ if (q.x < size.x && q.y < size.y) {
 
 			const float faithfulDiff = maxRgbAbsDiff(oneAxisPx, faithfulOnlyPx);
 			// Stable libplacebo-360 (this test DLL; no PL_RENDER_PARAMS_FBO_FLOAT32): the hooked POST_KERNEL picture is an rgba16f
-			// FBO, so the module path carries binary16 rounding the hook-free reference does not (1-ULP = 1/1024 in [1, 2), the
-			// precedent of AdaptiveMotionUpgradeTests.cpp BTB/WTW excursion). Beta libplacebo (rgba32f FBOs) keeps the 2e-4 bound.
+			// FBO, so the module path carries binary16 rounding the hook-free reference does not. FP16-BOUNDS (waiver check 11-29):
+			// one binary16 ULP at the reference's largest value plus 2^-20 (the reference's float32 rounding). B1 (waiver check):
+			// Beta libplacebo (rgba32f FBOs) is held to the ORIGINAL 1e-5 again (the 2e-4 widening had no derivation).
+			// binary16 ULP at |v| (frexp: v = m 2^e, m in [0.5, 1) -> ULP = 2^(e - 11)): 2^-11 in [0.5, 1), 2^-10 in [1, 2).
+			auto fp16Ulp = [](double v) { int e = 0; std::frexp(v, &e); return std::ldexp(1.0, e - 11); };
+			float faithfulMax = 0.0f;
+			for (float v : faithfulOnlyPx) faithfulMax = (std::max)(faithfulMax, std::fabs(v));
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
-			const float faithfulTol = 2e-4f;
+			const float faithfulTol = 1e-5f;
 #else
-			const float faithfulTol = 1.0f / 1024.0f;
+			const float faithfulTol = static_cast<float>(fp16Ulp(faithfulMax) + std::ldexp(1.0, -20));
 #endif
+			Logger::WriteMessage((L"one-axis faithfulDiff " + std::to_wstring(faithfulDiff) + L" tol " + std::to_wstring(faithfulTol) + L"\n").c_str());
 			Assert::IsTrue(faithfulDiff <= faithfulTol,
-				(L"one-axis upscale output must match faithful branch within <= 1e-5, got " +
+				(L"one-axis upscale output must match the faithful branch within " + std::to_wstring(faithfulTol) + L", got " +
 					std::to_wstring(faithfulDiff)).c_str());
 			const float vsBilinearDiff = maxRgbAbsDiff(oneAxisPx, bilinearOnlyPx);
 			Assert::IsTrue(vsBilinearDiff > 0.01f,
@@ -4760,7 +4791,7 @@ if (q.x < size.x && q.y < size.y) {
 				"vec4 hook() { return HOOKED_tex((floor(HOOKED_pos * HOOKED_size) + 0.5) / HOOKED_size); }\n";
 			const pl_hook* cnn = pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1);
 			Assert::IsNotNull(cnn, L"stand-in CNN doubler hook must parse");
-			// Audit 2026-11-28 B1: the alias-safe branch is now soft (hermite) and, from the same nearest-doubled picture, differs
+			// Audit 2026-11-28 B1: the alias-safe branch is now soft (the default, catmull_rom) and, from the same nearest-doubled picture, differs
 			// from the doubler + main scaler by less than the 0.05 this test needs to tell the branches apart. A POSTKERNEL marker
 			// (user hook, so it runs before the module's Blend and after its PRE_KERNEL Measure) lifts the SHARP branch only by a
 			// luma-neutral +0.125 on R, G and B: the branches then differ by construction, and w = 0 still gives the alias-safe

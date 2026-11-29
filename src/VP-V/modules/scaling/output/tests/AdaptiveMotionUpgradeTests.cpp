@@ -1671,23 +1671,28 @@ namespace VideoProcessorTest
 			const std::vector<float> catmull = runSafe("catmull_rom");
 			const std::vector<float> refHermite = independent("hermite");
 			const std::vector<float> refLanczos = independent("lanczos3");
-			double maxErr = 0.0, maxVsCatmull = 0.0, maxVsLanczos = 0.0;
+			double maxErr = 0.0, maxVsCatmull = 0.0, maxVsLanczos = 0.0, vMax = 0.0;
 			for (int y = 8; y < oh - 8; ++y)
 				for (int x = 8; x < ow - 8; ++x)
 				{
 					const size_t i = (static_cast<size_t>(y) * ow + x) * 4;
+					vMax = (std::max)(vMax, std::fabs(static_cast<double>(refHermite[i + 1])));
 					maxErr = (std::max)(maxErr, std::fabs(static_cast<double>(hermite[i + 1]) - refHermite[i + 1]));
 					maxVsCatmull = (std::max)(maxVsCatmull, std::fabs(static_cast<double>(hermite[i + 1]) - catmull[i + 1]));
 					maxVsLanczos = (std::max)(maxVsLanczos, std::fabs(static_cast<double>(hermite[i + 1]) - refLanczos[i + 1]));
 				}
 			// Stable libplacebo-360 (this test DLL; no PL_RENDER_PARAMS_FBO_FLOAT32): the hooked POST_KERNEL picture is an rgba16f
-			// FBO, so the module path carries binary16 rounding the hook-free reference does not (1-ULP = 1/1024 in [1, 2), the
-			// precedent of AdaptiveMotionUpgradeTests.cpp BTB/WTW excursion). Beta libplacebo (rgba32f FBOs) keeps the 2e-4 bound.
+			// FBO, so the module path carries binary16 rounding the hook-free reference does not. FP16-BOUNDS (waiver check 11-29):
+			// the bound is one binary16 ULP at the reference's largest value (these pixels lie in [0.1, 0.9]: 2^-11), plus 2^-20 for
+			// the reference's own float32 rounding. Beta libplacebo (rgba32f FBOs) keeps the 2e-4 bound.
+			// binary16 ULP at |v| (frexp: v = m 2^e, m in [0.5, 1) -> ULP = 2^(e - 11)): 2^-11 in [0.5, 1), 2^-10 in [1, 2).
+			auto fp16Ulp = [](double v) { int e = 0; std::frexp(v, &e); return std::ldexp(1.0, e - 11); };
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
 			const double safeTol = 2e-4;
 #else
-			const double safeTol = 1.0 / 1024.0;
+			const double safeTol = fp16Ulp(vMax) + std::ldexp(1.0, -20);
 #endif
+			Logger::WriteMessage((L"EndPlacement w=0 maxErr " + std::to_wstring(maxErr) + L" tol " + std::to_wstring(safeTol) + L"\n").c_str());
 			Assert::IsTrue(maxErr < safeTol, (L"w = 0: the output IS ScalerPass(upscale_safe), maxErr=" + std::to_wstring(maxErr)).c_str());
 			Assert::IsTrue(maxVsCatmull > 2e-3, L"changing upscale_safe changes the end placement's output");
 			Assert::IsTrue(maxVsLanczos > 2e-3, L"the alias-safe branch is not a sharp Lanczos pass");
