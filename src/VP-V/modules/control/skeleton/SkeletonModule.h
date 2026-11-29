@@ -320,6 +320,7 @@ namespace Vpv
 			std::atomic<bool> regulatorGate_{ false };   // B4 S2: false = RegulatorGate::Observe (default)
 			void Reconcile(const void* host, int originalFlag, bool onRenderThread = true);
 			void Teardown(const std::shared_ptr<HostState>& st, bool releaseSlot, bool gpuAlive = true);
+			void ApplyFace(HostState& st, bool wanted);   // brief C: face.mask producer / tap sink / owner fill (SkeletonModule.cpp)
 			size_t EraseExternal(const void* host);   // every external-demand entry of `host` (returns how many)
 			void Begin(HostState& st, int64_t seq);
 			void AfterRender(HostState& st, int64_t seq, bool retireSourceFrame = true, bool retireOnly = false, uint64_t releaseFenceValue = 0, bool runPostSubmitGap = true, bool secondaryDraw = false);

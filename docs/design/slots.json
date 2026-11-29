@@ -267,7 +267,8 @@
         "subtitle_reposition",
         "subtitle_type",
         "source_coding_fixes",
-        "frame_analysis_store"
+        "frame_analysis_store",
+        "face_detect"
       ],
       "planned_keys": [
         "label_detector",

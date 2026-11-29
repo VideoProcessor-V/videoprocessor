@@ -103,10 +103,13 @@ enum : ProductId {
                           // (grain_split/GrainLevelGpu.h); first reader the CF hybrid upscaler (replaces its interim ReadGrain seam)
     // Id 36 (CP-A1-D4-CAMLABEL-FIELDCOPY, renumbered 35 -> 36 per lead20/compose-CE-p7f-renumber.md): the P7 fit field, published WITH P7 by the camera worker and read by P8.
     kCameraFitField = 36, // 36 p7f_camera_fit_field (CPU, declared lane product; the field the P7 record was fitted from)
-    kSkeletonProductEnd = 37
+    // Id 37 (brief C, owner 2026-11-28 19:45 / ~20:50; L-CORE approval coordinator 11-29 10:25, append-only): the shared face product.
+    kFaceMask = 37,       // 37 face.mask: per-16-px-cell face confidence u8 + quarter-res soft mask, lag 0, owner input/source_analysis/face
+    kSkeletonProductEnd = 38
 };
-static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1 && kCameraFitField == kP10gGrainLevel + 1 && kSkeletonProductEnd == kCameraFitField + 1,
-              "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, End 37");
+static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1 && kCameraFitField == kP10gGrainLevel + 1 &&
+                  kFaceMask == kCameraFitField + 1 && kSkeletonProductEnd == kFaceMask + 1,
+              "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, 37 face.mask, End 38");
 
 // Ids of the fixed table whose product has not landed: the registry has an ABSENT slot there (a default ProductDecl with id kNoProduct: no
 // token, no inputs, no reader row, no catalog row), so ids stay indexes and Size() == kSkeletonProductEnd. Registry::Validate accepts an
@@ -1154,6 +1157,22 @@ inline void AppendEdgeMapProduct(std::vector<ProductDecl>& decls) {
     AppendRoomLightProduct(decls); PadReservedUntil(decls, kP10gGrainLevel);
 }
 
+// face.mask (fixed id 37; brief C, owner 2026-11-28; unit input/source_analysis/face, FaceMask.h is the contract): per source frame,
+// lag 0, made ONCE on the decoded source (the SourceFrameTap luma the lane reads; before the repairs) by the unit's YuNet detector
+// (ONNX Runtime DirectML) and published as a CPU record: a fixed part (header + up to 32 boxes, FaceMask::kFixedBytes = 656 B), one
+// u8 confidence per 16-px cell (0 = no face .. 255 = face) and one u8 per 4-px texel of the soft feathering mask. The producer is
+// the owner fill (no lane job; class Derived, reader-driven like P10g); face_detect = off (default) registers nothing: no product,
+// no cost. Absence is visible ("product.face_mask", "Faces: not detected (<reason>)"). Readers (declared, each wired later with its
+// own switch): TD v2 luma + chroma, the scaler, sharpening, dither. refRenderMs 0: the inference runs on the unit's worker, not in the
+// render (its measured cost is on the status line).
+inline void AppendFaceMaskProduct(std::vector<ProductDecl>& decls) {
+    using detail::AddTerm; using detail::Make; using namespace VpIndicator;
+    ProductDecl p = Make(kFaceMask, "face.mask", "face mask", Backend::Cpu, 0, Tier::T1, Bit(kFull) | Bit(kContinuity), Bit(kSettingsAnalysis));
+    p.sourceFrame = true; p.residency = Residency::SystemRam; p.size.fixedBytes = 16u + 32u * 20u;   // = FaceMask::kFixedBytes (tests pin it)
+    AddTerm(p, 4, 1); AddTerm(p, 2, 1);   // u8 confidence per 16-px cell; u8 soft mask per 4-px texel. refRenderMs 0: not in the render
+    PadReservedUntil(decls, kFaceMask); decls.push_back(p);
+}
+
 // grain.level (P10g, fixed id 35; refs/120 T3, coreplan-C10-15b-PC-grain.md:19): the per-block grain level of the source luma, one
 // RGBA32F texel per 16-px block (shift 4) = {N_b noise variance in codes^2, temporal gate g, retained share f'^2 * N_b, lag-1 correlation}.
 // A per-frame GPU memo filled by the owner fill (grain_split/GrainLevelGpu.h) from the P10 grain split it acquires (variant form); the
@@ -1179,6 +1198,7 @@ inline void AppendGrainLevelProduct(std::vector<ProductDecl>& decls)
     decls.push_back(p);
     PadReservedUntil(decls, kCameraFitField);
     AppendCameraFitFieldProduct(decls);
+    AppendFaceMaskProduct(decls);
     PadReservedUntil(decls, kSkeletonProductEnd);
 }
 
@@ -1457,7 +1477,7 @@ inline Registry SkeletonProducts(bool compactGrain, bool compactChroma, double s
     AppendSourceGeometryProduct(d);   // wave S2: P14g, appended after the doc 72 list
     AppendBandMemoProduct(d);         // C8 slice 8: fixed id 30, after source_geometry (U2 band memo)
     AppendEdgeMapProduct(d);          // L-B5 / rule 3: fixed id 31; pads reserved ids 32..34
-    AppendGrainLevelProduct(d);       // P10g T3: fixed id 35 + camera fit field id 36 (Size() == kSkeletonProductEnd)
+    AppendGrainLevelProduct(d);       // P10g T3: fixed id 35 + camera fit field id 36 + face.mask id 37 (Size() == kSkeletonProductEnd)
     return Registry(std::move(d));
 }
 inline Registry SkeletonProducts(bool compactGrain = false) { return SkeletonProducts(compactGrain, compactGrain); }

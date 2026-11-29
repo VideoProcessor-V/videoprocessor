@@ -2926,8 +2926,22 @@ namespace Vpv
 				state->RefreshAll();
 			});
 
+			// brief C: [vpv.skeleton] face_detect (default off): the shared face.mask product (YuNet on DirectML). Off removes the key.
+			auto* faceDetect = new QCheckBox(QStringLiteral("Face detection (shared face mask, default off)"));
+			faceDetect->setObjectName(ObjectName(QStringLiteral("expert.face_detect")));
+			faceDetect->setToolTip(QStringLiteral("Key face_detect ([vpv.skeleton]). Off by default until measured. On: faces are detected once per source "
+				"frame (YuNet, DirectML) and published as the shared face mask for the readers that ask for it. Needs the analysis lane. "
+				"When faces cannot be detected, the status shows \"Faces: not detected (<reason>)\"."));
+			form->addRow(QStringLiteral("Face detection"), faceDetect);
+			QObject::connect(faceDetect, &QCheckBox::toggled, faceDetect, [state, skelSection](bool on)
+			{
+				if (state->refreshing || !state->host.setValue) return;
+				state->host.setValue(skelSection, QStringLiteral("face_detect"), on ? QStringLiteral("on") : QString());
+				state->RefreshAll();
+			});
+
 			state->refreshers.push_back([entranceOnce, merged, drain, analysis, resync, hdrInference, order, slotsOff,
-				analysisLane, cameraLink, cameraAheadFit, section, skelSection, camSection](const std::shared_ptr<State>& state)
+				analysisLane, cameraLink, cameraAheadFit, faceDetect, section, skelSection, camSection](const std::shared_ptr<State>& state)
 			{
 				const auto get = [&](const char* key) { return state->host.value ? state->host.value(section, QString::fromLatin1(key)).trimmed() : QString(); };
 				const auto getSec = [&](const QString& sec, const char* key) { return state->host.value ? state->host.value(sec, QString::fromLatin1(key)).trimmed() : QString(); };
@@ -2992,6 +3006,12 @@ namespace Vpv
 					cameraAheadFit->setChecked(getSec(camSection, "camera_ahead_fit").compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0);
 					cameraAheadFit->setEnabled(!original);
 					SetGreyReason(cameraAheadFit, origTip);
+				}
+				{
+					const QSignalBlocker blocker(faceDetect);
+					faceDetect->setChecked(getSec(skelSection, "face_detect").compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0);
+					faceDetect->setEnabled(!original);
+					SetGreyReason(faceDetect, origTip);
 				}
 				if (!order->hasFocus()) order->setText(get("pipeline_order"));
 				order->setEnabled(!original);

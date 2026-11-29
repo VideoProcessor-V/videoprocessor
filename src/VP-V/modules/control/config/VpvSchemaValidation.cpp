@@ -152,6 +152,14 @@ namespace Vpv
 							return false;
 						}
 					}
+					else if (k == "face_detect")   // brief C: the shared face.mask product (default off)
+					{
+						if (norm != "off" && norm != "on")
+						{
+							error = "[vpv.skeleton] invalid face_detect '" + value.second + "'";
+							return false;
+						}
+					}
 					else
 					{
 						error = "[vpv.skeleton] unknown key '" + k + "'";
