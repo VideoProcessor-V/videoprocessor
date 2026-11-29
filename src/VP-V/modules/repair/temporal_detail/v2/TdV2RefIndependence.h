@@ -32,19 +32,113 @@ namespace TdV2
 {
 	namespace RefIndependence
 	{
-		// INERT interface (TD-ROLES2 step 4 scaffold): the declarations the selector will call; every score abstains (0 / empty)
-		// until the blind score lands.
+		// How hat_j pools G_jk over the other candidates k. Mean: the classic hat. Median: robust to one partner whose error is
+		// shared with j (adjacent B-frames predicted from the same references).
 		enum class HatPool { Mean = 0, Median = 1 };
+
+		// One band of one cell: n x n Gram of the candidates' differences (row-major), the cell's pixel count.
 		struct CellGram
 		{
-			const double* G = nullptr;
+			const double* G = nullptr; // sums (not means) of d_j d_k over the cell's pixels, n x n row-major
 			int n = 0;
 			double pixels = 0.0;
 		};
+
+		// Minimum pixels per cell for a cell to vote (the engine's oracle floor: 16 px).
 		constexpr double kMinCellPixels = 16.0;
-		inline double HatC(const CellGram&, int, HatPool) { return 0.0; }
-		inline double SingleGain(const CellGram&, int, HatPool) { return 0.0; }
-		inline double SubsetGain(const CellGram&, const int*, int, HatPool) { return 0.0; }
-		inline std::vector<int> GreedyOrder(const std::vector<CellGram>&, int, int, HatPool, std::vector<double>* = nullptr) { return {}; }
+
+		// hat_j of one cell (a mean value, >= 0), or 0 when no partner is available.
+		inline double HatC(const CellGram& g, int j, HatPool pool)
+		{
+			if (g.n < 2 || g.G == nullptr || !(g.pixels > 0.0)) return 0.0;
+			double v[kMaxBlendRefs * 4];
+			int m = 0;
+			std::vector<double> big;
+			double* buf = v;
+			if (g.n - 1 > static_cast<int>(sizeof(v) / sizeof(v[0]))) { big.resize(static_cast<size_t>(g.n)); buf = big.data(); }
+			for (int k = 0; k < g.n; ++k) if (k != j) buf[m++] = g.G[static_cast<size_t>(j) * g.n + k] / g.pixels;
+			double h = 0.0;
+			if (pool == HatPool::Median)
+			{
+				std::nth_element(buf, buf + m / 2, buf + m);
+				h = buf[m / 2];
+				if ((m & 1) == 0)
+				{
+					const double hi = h;
+					const double lo = *std::max_element(buf, buf + m / 2);
+					h = 0.5 * (lo + hi);
+				}
+			}
+			else
+			{
+				for (int q = 0; q < m; ++q) h += buf[q];
+				h /= m;
+			}
+			return (std::isfinite(h) && h > 0.0) ? h : 0.0;
+		}
+
+		// Blind single-candidate gain of one cell, in squared code units x pixels (the SSE reduction the hat predicts).
+		inline double SingleGain(const CellGram& g, int j, HatPool pool)
+		{
+			if (g.pixels < kMinCellPixels) return 0.0;
+			const double gjj = g.G[static_cast<size_t>(j) * g.n + j] / g.pixels;
+			const double c = HatC(g, j, pool);
+			if (!(gjj > 0.0) || !(c > 0.0)) return 0.0;
+			const double w = (std::min)(1.0, c / gjj);
+			return (2.0 * w * c - w * w * gjj) * g.pixels;
+		}
+
+		// Blind gain of a subset S (indices into the candidates, |S| <= kMaxBlendRefs) on one cell: the engine's convex solve with
+		// c = hat (computed over ALL candidates, not only S, so a subset's partners still inform its c).
+		inline double SubsetGain(const CellGram& g, const int* S, int k, HatPool pool)
+		{
+			if (g.pixels < kMinCellPixels || k <= 0 || k > kMaxBlendRefs) return 0.0;
+			double Cm[kMaxBlendRefs][kMaxBlendRefs] = {}, cm[kMaxBlendRefs] = {};
+			for (int i = 0; i < k; ++i)
+			{
+				cm[i] = HatC(g, S[i], pool);
+				for (int q = 0; q < k; ++q) Cm[i][q] = g.G[static_cast<size_t>(S[i]) * g.n + S[q]] / g.pixels;
+			}
+			const BlendSolveResult r = SolveConvexWeights(Cm, cm, k, kDefaultTraceRegScale, nullptr, SolverMode::ActiveSetExact);
+			if (r.nonFiniteClosed || r.singular) return 0.0;
+			double lin = 0.0, quad = 0.0;
+			for (int i = 0; i < k; ++i)
+			{
+				lin += r.weights[i] * cm[i];
+				for (int q = 0; q < k; ++q) quad += r.weights[i] * Cm[i][q] * r.weights[q];
+			}
+			const double gain = (2.0 * lin - quad) * g.pixels;
+			return std::isfinite(gain) ? gain : 0.0;
+		}
+
+		// Greedy blind order of up to kMax candidates over a set of cells (every band's cells in one list). Returns the chosen
+		// candidate indices in order; stops early when no candidate adds a positive blind gain.
+		inline std::vector<int> GreedyOrder(const std::vector<CellGram>& cells, int nCand, int kMax, HatPool pool,
+		                                    std::vector<double>* stepGain = nullptr)
+		{
+			std::vector<int> S;
+			kMax = (std::min)(kMax, (std::min)(nCand, static_cast<int>(kMaxBlendRefs)));
+			double prev = 0.0;
+			for (int step = 0; step < kMax; ++step)
+			{
+				int best = -1;
+				double bestG = prev;
+				for (int c = 0; c < nCand; ++c)
+				{
+					if (std::find(S.begin(), S.end(), c) != S.end()) continue;
+					int T[kMaxBlendRefs];
+					for (size_t i = 0; i < S.size(); ++i) T[i] = S[i];
+					T[S.size()] = c;
+					double g = 0.0;
+					for (const CellGram& cg : cells) g += SubsetGain(cg, T, static_cast<int>(S.size()) + 1, pool);
+					if (g > bestG) { bestG = g; best = c; }
+				}
+				if (best < 0) break;
+				S.push_back(best);
+				prev = bestG;
+				if (stepGain != nullptr) stepGain->push_back(bestG);
+			}
+			return S;
+		}
 	} // namespace RefIndependence
 } // namespace TdV2
