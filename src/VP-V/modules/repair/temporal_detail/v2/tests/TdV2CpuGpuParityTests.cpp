@@ -14,6 +14,10 @@
 //       (digests quantised to 1e-6 codes, taken on the inert scaffold).
 //   (e) The ShortcutLedger SC-05 entry names the field and says both engines honour it.
 // Synthetic fixtures only; every positive claim has a same-input negative control.
+// TD package G2 (ParityG2_*): siting-aware chroma rack-focus cells (coded 4:2:0 L / C, 4:2:2, 4:4:4); delivered bokeh parity
+// for identity, RGB and coded 4:2:2; the zero-copy luma -> chroma focus hand-off (texture, no readback); "no map" guards;
+// Config::chromaFocusChangeSource (Own / LumaOrChroma / FollowLuma) on colour-only, luma-only and joint fixtures; lean reuse
+// parity; the SC-05 field-off band-memo bypass.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -505,6 +509,306 @@ namespace TdV2CpuGpuParityNs
 			*cpuOut = cpu;
 		return dY;
 	}
+
+	// ======== TD package G2 (chroma rack-focus geometry, luma hand-off, focus-change source) ========
+	enum class G2Kind { Degraded, Rack, Static, Flat };
+
+	// Coded-grid chroma fixture on the 128x64 luma grid (cells 8 x 4) for any coded subsampling, siting and delivery.
+	//   Degraded: the bokeh fixture (cur = 0.25 L + 0.15 M + 0.10 H of the master; sharp peaks).
+	//   Rack:     cur = master, optically blurred (sigma 3 coded px) on the coded pixels of the luma cells cx 1..2, cy 1..2.
+	//   Static:   cur = master (negative control).   Flat: master = 512 everywhere (no chroma detail at all).
+	struct G2ChromaFixture
+	{
+		int lumaW = 128, lumaH = 64, cw = 8, ch = 4, cW = 64, cH = 32;
+		ChromaSubsampling coded = ChromaSubsampling::Yuv420;
+		DeliveredChromaFormat deliv = DeliveredChromaFormat::Yuv422;
+		SitingSpec siting = SitingSpec::Left();
+		TdV2Plane masterCb, masterCr, curCb, curCr, prevCb, prevCr, nextCb, nextCr, lumaY;
+		CellMotionField still;
+		std::vector<uint8_t> bokehMask, noFocusChange;
+		ChromaProcessInput in;
+
+		G2ChromaFixture(ChromaSubsampling c, DeliveredChromaFormat d, SitingSpec s, G2Kind kind) : coded(c), deliv(d), siting(s)
+		{
+			cW = lumaW / SubsampleX(coded);
+			cH = lumaH / SubsampleY(coded);
+			masterCb = TdV2Plane(cW, cH, 512.0);
+			masterCr = TdV2Plane(cW, cH, 512.0);
+			if (kind != G2Kind::Flat)
+				for (int y = 0; y < cH; ++y)
+					for (int x = 0; x < cW; ++x)
+					{
+						const double l = 28.0 * std::sin(2.0 * kPi * x / 28.0 + 0.3) * std::cos(2.0 * kPi * y / 22.0);
+						const double m = 18.0 * std::sin(2.0 * kPi * (x / 5.5 + y / 6.5) + 0.8);
+						const double hh = 15.0 * std::cos(2.0 * kPi * (x / 2.4 - y / 2.7) + 1.2);
+						masterCb.at(x, y) = 512.0 + l + m + hh;
+						masterCr.at(x, y) = 512.0 - 0.85 * l + 0.9 * m - hh;
+					}
+			curCb = masterCb;
+			curCr = masterCr;
+			if (kind == G2Kind::Degraded)
+			{
+				const ThreeBandPlanes bCb = DecomposeActiveBands(masterCb, ActiveRect::Full(cW, cH));
+				const ThreeBandPlanes bCr = DecomposeActiveBands(masterCr, ActiveRect::Full(cW, cH));
+				for (size_t i = 0; i < masterCb.v.size(); ++i)
+				{
+					curCb.v[i] = 512.0 + 0.25 * (bCb.L.v[i] - 512.0) + 0.15 * bCb.M.v[i] + 0.10 * bCb.H.v[i];
+					curCr.v[i] = 512.0 + 0.25 * (bCr.L.v[i] - 512.0) + 0.15 * bCr.M.v[i] + 0.10 * bCr.H.v[i];
+				}
+			}
+			else if (kind == G2Kind::Rack)
+			{
+				const TdV2Plane bCb = GaussianBlur(masterCb, 3.0);
+				const TdV2Plane bCr = GaussianBlur(masterCr, 3.0);
+				for (int y = 16 / SubsampleY(coded); y < 48 / SubsampleY(coded); ++y)
+					for (int x = 16 / SubsampleX(coded); x < 48 / SubsampleX(coded); ++x)
+					{
+						curCb.at(x, y) = bCb.at(x, y);
+						curCr.at(x, y) = bCr.at(x, y);
+					}
+			}
+			prevCb = masterCb; prevCr = masterCr; nextCb = masterCb; nextCr = masterCr;
+			{
+				std::mt19937 r1(7031u), r2(7032u);
+				std::normal_distribution<double> nd(0.0, 0.35);
+				for (size_t i = 0; i < prevCb.v.size(); ++i)
+				{
+					prevCb.v[i] += nd(r1); prevCr.v[i] += nd(r1);
+					nextCb.v[i] += nd(r2); nextCr.v[i] += nd(r2);
+				}
+			}
+			lumaY = TdV2Plane(lumaW, lumaH, 0.0);
+			for (int y = 0; y < lumaH; ++y)
+				for (int x = 0; x < lumaW; ++x)
+					lumaY.at(x, y) = 500.0 + 40.0 * std::sin(2.0 * kPi * x / 37.0) * std::cos(2.0 * kPi * y / 29.0);
+			still = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			const size_t n = static_cast<size_t>(cw * ch);
+			bokehMask.assign(n, 0u);
+			noFocusChange.assign(n, 0u);
+			bokehMask[static_cast<size_t>(1 * cw + 3)] = 1u;
+			bokehMask[static_cast<size_t>(1 * cw + 4)] = 1u;
+			bokehMask[static_cast<size_t>(2 * cw + 3)] = 1u;
+			bokehMask[static_cast<size_t>(2 * cw + 4)] = 1u;
+			Rebuild();
+			in.estimatedStepDelta = (kind == G2Kind::Degraded) ? 40.0 : 4.0;
+		}
+		G2ChromaFixture(const G2ChromaFixture&) = delete;
+		G2ChromaFixture& operator=(const G2ChromaFixture&) = delete;
+
+		void Rebuild()
+		{
+			const ActiveRect lumaFull = ActiveRect::Full(lumaW, lumaH);
+			in = ChromaProcessInput{};
+			in.seq = 50;
+			in.lumaW = lumaW;
+			in.lumaH = lumaH;
+			in.gridStatus = ChromaGridStatus::Identified;
+			in.codedSubsampling = coded;
+			in.deliveredFormat = deliv;
+			in.siting = siting;
+			in.activeRect = lumaFull;
+			if (deliv == DeliveredChromaFormat::Rgb444)
+			{
+				const TdV2Plane d444Cb = UpsampleDeltaToDelivered(curCb, lumaW, lumaH, coded, DeliveredChromaFormat::Yuv444, siting, lumaFull, nullptr);
+				const TdV2Plane d444Cr = UpsampleDeltaToDelivered(curCr, lumaW, lumaH, coded, DeliveredChromaFormat::Yuv444, siting, lumaFull, nullptr);
+				const YCbCrMatrixSpec mat = YCbCrMatrixSpec::Bt709();
+				const double kR = 2.0 * (1.0 - mat.kr);
+				const double kB = 2.0 * (1.0 - mat.kb);
+				in.receivedR = TdV2Plane(lumaW, lumaH, 0.0);
+				in.receivedG = TdV2Plane(lumaW, lumaH, 0.0);
+				in.receivedB = TdV2Plane(lumaW, lumaH, 0.0);
+				for (size_t i = 0; i < lumaY.v.size(); ++i)
+				{
+					const double yv = lumaY.v[i];
+					const double cb0 = d444Cb.v[i] - 512.0;
+					const double cr0 = d444Cr.v[i] - 512.0;
+					in.receivedR.v[i] = yv + kR * cr0;
+					in.receivedB.v[i] = yv + kB * cb0;
+					in.receivedG.v[i] = yv - (mat.kr * kR / mat.kg) * cr0 - (mat.kb * kB / mat.kg) * cb0;
+				}
+			}
+			else
+			{
+				in.receivedY = lumaY;
+				in.receivedCb = UpsampleDeltaToDelivered(curCb, lumaW, lumaH, coded, deliv, siting, lumaFull, nullptr);
+				in.receivedCr = UpsampleDeltaToDelivered(curCr, lumaW, lumaH, coded, deliv, siting, lumaFull, nullptr);
+			}
+			in.hasCleanSplit = true;
+			in.cleanCb = curCb;
+			in.cleanCr = curCr;
+			in.prevPeak.cleanCb = &prevCb;
+			in.prevPeak.cleanCr = &prevCr;
+			in.prevPeak.lumaMotion = &still;
+			in.nextPeak.cleanCb = &nextCb;
+			in.nextPeak.cleanCr = &nextCr;
+			in.nextPeak.lumaMotion = &still;
+			in.hasStepPrior = true;
+			in.estimatedStepDelta = 40.0;
+			in.deadZonePhi = kDeadZonePhiInter;
+			in.zeroCoeffFraction = 0.35;
+		}
+
+		ActiveRect BokehDeliveredRect() const
+		{
+			const int sx = DeliveredSubsampleX(deliv);
+			const int sy = DeliveredSubsampleY(deliv);
+			return ActiveRect{ 48 / sx, 16 / sy, 80 / sx, 48 / sy };
+		}
+	};
+
+	// The luma cell of every coded pixel by the siting rule (CH :5014, CG td_coded_to_luma_cell); a cell is "zero" when the
+	// coded Cb and Cr deltas are exactly zero on every pixel it owns (a rack-focus veto zeroes every band of the cell).
+	static std::vector<int> ZeroDeltaCellsSited(const TdV2Plane& dCb, const TdV2Plane& dCr, int cw, int ch, int cellPx,
+	                                            const SitingSpec& s, int subX, int subY)
+	{
+		std::vector<int> m(static_cast<size_t>(cw * ch), 1);
+		for (int y = 0; y < dCb.h; ++y)
+		{
+			const int cy = (std::max)(0, (std::min)(ch - 1, (std::max)(0, static_cast<int>(std::floor(s.CodedToLumaY(y, subY)))) / cellPx));
+			for (int x = 0; x < dCb.w; ++x)
+			{
+				const int cx = (std::max)(0, (std::min)(cw - 1, (std::max)(0, static_cast<int>(std::floor(s.CodedToLumaX(x, subX)))) / cellPx));
+				if (dCb.at(x, y) != 0.0 || dCr.at(x, y) != 0.0)
+					m[static_cast<size_t>(cy * cw + cx)] = 0;
+			}
+		}
+		return m;
+	}
+
+	static size_t CountOnes(const std::vector<uint8_t>& m)
+	{
+		size_t n = 0;
+		for (uint8_t v : m) n += v != 0u ? 1u : 0u;
+		return n;
+	}
+
+	static std::string MaskOf(const std::vector<uint8_t>& m) { return MaskString(ToIntMask(m)); }
+
+	// Luma fixture on the 128x64 grid: sharp checker scene; `rack` blurs (sigma 3) the luma cells cx 1..2, cy 1..2 in the
+	// current frame while both peaks stay sharp.
+	struct G2LumaFixture
+	{
+		int w = 128, h = 64, cw = 8, ch = 4;
+		TdV2Plane cur, prev, next;
+		CellMotionField still;
+		FrameProcessInput in;
+		explicit G2LumaFixture(bool rack)
+		{
+			const TdV2Plane sharp = SharpCheckerScene(w, h);
+			cur = sharp;
+			if (rack)
+			{
+				const TdV2Plane blurred = GaussianBlur(sharp, 3.0);
+				for (int y = 16; y < 48; ++y)
+					for (int x = 16; x < 48; ++x)
+						cur.at(x, y) = blurred.at(x, y);
+			}
+			cur = AddUniformNoise(cur, 1.0, 9101u);
+			prev = AddUniformNoise(sharp, 1.0, 9102u);
+			next = AddUniformNoise(sharp, 1.0, 9103u);
+			still = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			in.seq = 1u;
+			in.receivedY = cur;
+			in.hasCleanSplit = true;
+			in.cleanY = cur;
+			in.hasStepPrior = true;
+			in.estimatedStepDelta = 4.0;
+			in.prevPeak.cleanPlane = &prev;
+			in.prevPeak.motion = &still;
+			in.nextPeak.cleanPlane = &next;
+			in.nextPeak.motion = &still;
+		}
+		G2LumaFixture(const G2LumaFixture&) = delete;
+		G2LumaFixture& operator=(const G2LumaFixture&) = delete;
+	};
+
+	static pl_tex G2PlaneTex(pl_gpu gpu, const TdV2Plane& p, bool storable)
+	{
+		pl_tex_params tp{};
+		tp.w = p.w;
+		tp.h = p.h;
+		tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
+		tp.sampleable = true;
+		tp.storable = storable;
+		tp.host_writable = true;
+		tp.host_readable = true;
+		pl_tex t = pl_tex_create(gpu, &tp);
+		Assert::IsNotNull(t, L"G2: pl_tex_create failed");
+		std::vector<float> buf(p.v.size());
+		for (size_t i = 0; i < p.v.size(); ++i) buf[i] = static_cast<float>(p.v[i]);
+		pl_tex_transfer_params x{};
+		x.tex = t;
+		x.ptr = buf.data();
+		Assert::IsTrue(pl_tex_upload(gpu, &x), L"G2: pl_tex_upload failed");
+		return t;
+	}
+
+	// The zero-copy luma path (ProcessFrameGpu, readbackCellDiagnostics false = the production 4K path). The engine stays
+	// alive so its hand-off textures (lumaCellDiagFlagsTex, weights, diagC) can feed the chroma engine on the same GPU.
+	struct G2LumaZeroCopy
+	{
+		pl_gpu gpu = nullptr;
+		TdV2GpuEngine eng;
+		pl_tex rec = nullptr, prev = nullptr, next = nullptr, outY = nullptr, memo = nullptr;
+		GpuFrameOutput out;
+		TdV2Plane outputY;
+		bool ok = false;
+		G2LumaZeroCopy(WarpContext& ctx, const Config& cfg, const FrameProcessInput& fin, StandInRegistry* st = nullptr,
+		               const TdV2Plane* memoPlane = nullptr, bool readback = false)
+			: gpu(ctx.gpu), eng(cfg)
+		{
+			const int w = fin.cleanY.w, h = fin.cleanY.h;
+			rec = G2PlaneTex(gpu, fin.cleanY, false);
+			prev = G2PlaneTex(gpu, *fin.prevPeak.cleanPlane, false);
+			next = G2PlaneTex(gpu, *fin.nextPeak.cleanPlane, false);
+			outY = G2PlaneTex(gpu, TdV2Plane(w, h, 0.0), true);
+			if (memoPlane != nullptr)
+				memo = G2PlaneTex(gpu, *memoPlane, false);
+			GpuFrameInput gIn;
+			gIn.seq = fin.seq;
+			gIn.w = w;
+			gIn.h = h;
+			gIn.receivedYTex = rec;
+			gIn.cleanYTex = rec;
+			gIn.hasCleanSplit = true;
+			gIn.hasStepPrior = fin.hasStepPrior;
+			gIn.estimatedStepDelta = fin.estimatedStepDelta;
+			gIn.prevPeak.cleanTex = prev;
+			gIn.prevPeak.motion = fin.prevPeak.motion;
+			gIn.nextPeak.cleanTex = next;
+			gIn.nextPeak.motion = fin.nextPeak.motion;
+			gIn.curLowBandTex = memo;
+			out = GpuFrameOutput{};
+			out.outputYTex = outY;
+			out.readbackCellDiagnostics = readback;
+			ok = eng.ProcessFrameGpu(gpu, ctx.dispatch, gIn, out, nullptr, st) && out.succeeded;
+			if (ok)
+				ok = Detail::DownloadPlaneR32F(gpu, outY, w, h, outputY);
+		}
+		~G2LumaZeroCopy()
+		{
+			eng.Release(gpu);
+			for (pl_tex* t : { &rec, &prev, &next, &outY, &memo })
+				if (*t != nullptr) pl_tex_destroy(gpu, t);
+		}
+		G2LumaZeroCopy(const G2LumaZeroCopy&) = delete;
+		G2LumaZeroCopy& operator=(const G2LumaZeroCopy&) = delete;
+	};
+
+	static ChromaGpuProcessResult RunChromaGpuG2(WarpContext& ctx, const Config& cfg, const ChromaProcessInput& in,
+	                                           StandInRegistry* st, const TdV2ChromaGpuEngine::LumaHandOffTextures* lt)
+	{
+		TdV2ChromaGpuEngine eng(cfg);
+		ChromaGpuProcessResult gr = eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, in, nullptr, st, lt);
+		eng.Release(ctx.gpu);
+		Assert::IsTrue(gr.succeeded, L"G2: GPU chroma failed");
+		return gr;
+	}
+
+	static const char* SourceName(ChromaFocusChangeSource s)
+	{
+		return s == ChromaFocusChangeSource::Own ? "Own" : (s == ChromaFocusChangeSource::LumaOrChroma ? "LumaOrChroma" : "FollowLuma");
+	}
 }
 
 TEST_CLASS(TdV2CpuGpuParityTests)
@@ -754,6 +1058,416 @@ public:
 			L"SC-05 must say both engines honour the field");
 		Assert::IsFalse(sc05->activeInReference);
 		Assert::IsTrue(sc05->activeInRealTime);
+	}
+
+	// ======== TD package G2 ========
+
+	// (G2-1, M1) Chroma rack-focus cells use the siting-aware coded -> luma-cell rule on BOTH engines: identical masks for
+	// coded 4:2:0 (Left, Center), 4:2:2 and 4:4:4, rack and static fixtures; the CPU never flags outside the blurred cells.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_ChromaRackGeometryAllSubsamplings)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_ChromaRackGeometryAllSubsamplings)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		struct Case { const char* name; ChromaSubsampling coded; DeliveredChromaFormat deliv; SitingSpec siting; };
+		const Case cases[] = {
+			{ "420L", ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv422, SitingSpec::Left() },
+			{ "420C", ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv422, SitingSpec::Center() },
+			{ "422L", ChromaSubsampling::Yuv422, DeliveredChromaFormat::Yuv422, SitingSpec::Left() },
+			{ "444", ChromaSubsampling::Yuv444, DeliveredChromaFormat::Yuv444, SitingSpec::Left() } };
+		struct FieldCheck { std::string tag, zeroMask; ChromaProcessResult cpu; ChromaGpuProcessResult gpu; int cells; };
+		std::vector<FieldCheck> fieldChecks;
+		for (const Case& cs : cases)
+		{
+			for (int s = 0; s < 2; ++s)
+			{
+				G2ChromaFixture f(cs.coded, cs.deliv, cs.siting, s == 0 ? G2Kind::Rack : G2Kind::Static);
+				const Config c = ChromaCfg();
+				const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(f.in, nullptr);
+				const ChromaGpuProcessResult gr = RunChromaGpu(ctx, c, f.in);
+				const int sx = SubsampleX(cs.coded), sy = SubsampleY(cs.coded);
+				const std::string mc = MaskString(ZeroDeltaCellsSited(cpu.codedDeltaCb, cpu.codedDeltaCr, f.cw, f.ch, 16, cs.siting, sx, sy));
+				const std::string mg = MaskString(ZeroDeltaCellsSited(gr.codedDeltaCb, gr.codedDeltaCr, f.cw, f.ch, 16, cs.siting, sx, sy));
+				const std::string tag = std::string(cs.name) + (s == 0 ? " rack" : " static");
+				Logger::WriteMessage((tag + ": CPU " + mc + " (" + std::to_string(cpu.focusVetoCells) + ") GPU " + mg + " (" +
+					std::to_string(gr.focusVetoCells) + ") effective CPU " + MaskOf(cpu.focusChangeCells) + " GPU " +
+					MaskOf(gr.focusChangeCells)).c_str());
+				Assert::AreEqual(mc, mg, (W(tag) + L": zero-delta cell mask CPU/GPU mismatch").c_str());
+				Assert::AreEqual(cpu.focusVetoCells, gr.focusVetoCells, (W(tag) + L": focusVetoCells CPU/GPU mismatch").c_str());
+				if (s == 0)
+				{
+					Assert::IsTrue(cpu.focusVetoCells > 0, (W(tag) + L": the rack fixture must flag at least one cell").c_str());
+					for (int cy = 0; cy < f.ch; ++cy)
+						for (int cx = 0; cx < f.cw; ++cx)
+							if (mc[static_cast<size_t>(cy * f.cw + cx)] == '1' && cpu.focusVetoCells > 0)
+								Assert::IsTrue(cx >= 1 && cx <= 2 && cy >= 1 && cy <= 2,
+									(W(tag) + Msg(": CPU flags cell (%.0f, %.0f) outside the blurred cells", cx, cy)).c_str());
+				}
+				else
+				{
+					Assert::AreEqual(static_cast<size_t>(0), cpu.focusVetoCells, (W(tag) + L": a static scene flags no cell").c_str());
+				}
+				fieldChecks.push_back({ tag, mc, cpu, gr, f.cw * f.ch });
+			}
+		}
+		// The effective mask (new result field) is reported by both engines, equal, and is the vetoed cell set.
+		for (const FieldCheck& fc : fieldChecks)
+		{
+			const std::wstring tag = W(fc.tag);
+			Assert::AreEqual(static_cast<size_t>(fc.cells), fc.cpu.focusChangeCells.size(), (tag + L": CPU focusChangeCells size").c_str());
+			Assert::AreEqual(MaskOf(fc.cpu.focusChangeCells), MaskOf(fc.gpu.focusChangeCells), (tag + L": effective mask CPU/GPU").c_str());
+			Assert::AreEqual(fc.cpu.focusVetoCells, CountOnes(fc.cpu.focusChangeCells), (tag + L": effective mask count").c_str());
+			for (size_t i = 0; i < fc.cpu.focusChangeCells.size(); ++i)
+				if (fc.cpu.focusChangeCells[i] != 0u)
+					Assert::AreEqual('1', fc.zeroMask[i], (tag + L": a flagged cell must have a zero coded delta").c_str());
+		}
+	}
+
+	// (G2-2, M2 / CHR-MEDIUM-2) Delivered parity at explicit-bokeh pixels for the remaining shader paths: 4:2:0 -> 4:2:0
+	// identity, RGB delivery (kPassChromaApplyRgb) and a coded 4:2:2 source (4:2:2 identity and 4:4:4), both bokeh modes.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_ChromaBokehIdentityRgbCoded422)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_ChromaBokehIdentityRgbCoded422)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		struct Case { const char* name; ChromaSubsampling coded; DeliveredChromaFormat deliv; };
+		const Case cases[] = {
+			{ "420->420", ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420 },
+			{ "420->RGB", ChromaSubsampling::Yuv420, DeliveredChromaFormat::Rgb444 },
+			{ "422->422", ChromaSubsampling::Yuv422, DeliveredChromaFormat::Yuv422 },
+			{ "422->444", ChromaSubsampling::Yuv422, DeliveredChromaFormat::Yuv444 } };
+		for (const Case& cs : cases)
+		{
+			G2ChromaFixture f(cs.coded, cs.deliv, SitingSpec::Left(), G2Kind::Degraded);
+			ChromaProcessInput masked = f.in;
+			masked.explicitFocusChangeCells = &f.noFocusChange;
+			masked.explicitDefocusedCells = &f.bokehMask;
+			const ActiveRect br = f.BokehDeliveredRect();
+			const bool rgb = cs.deliv == DeliveredChromaFormat::Rgb444;
+			for (BokehMode mode : { BokehMode::LowBandCellOnly, BokehMode::LowMidCellOnly })
+			{
+				Config c = ChromaCfg();
+				c.bokehMode = mode;
+				const std::string tag = std::string(cs.name) + (mode == BokehMode::LowBandCellOnly ? " LowBand" : " LowMid");
+				const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(masked, nullptr);
+				const ChromaGpuProcessResult gr = RunChromaGpu(ctx, c, masked);
+				const double cd = (std::max)(MaxAbsDiff(cpu.codedDeltaCb, gr.codedDeltaCb), MaxAbsDiff(cpu.codedDeltaCr, gr.codedDeltaCr));
+				double bd = 0.0, ad = 0.0, inRect = 0.0;
+				if (rgb)
+				{
+					for (const auto& pr : { std::make_pair(&cpu.outputR, &gr.outputR), std::make_pair(&cpu.outputG, &gr.outputG), std::make_pair(&cpu.outputB, &gr.outputB) })
+					{
+						bd = (std::max)(bd, MaxAbsDiffRect(*pr.first, *pr.second, br));
+						ad = (std::max)(ad, MaxAbsDiff(*pr.first, *pr.second));
+					}
+					for (int y = br.y0; y < br.y1; ++y)
+						for (int x = br.x0; x < br.x1; ++x)
+							inRect = (std::max)(inRect, std::fabs(cpu.outputR.at(x, y) - masked.receivedR.at(x, y)));
+				}
+				else
+				{
+					bd = (std::max)(MaxAbsDiffRect(cpu.outputCb, gr.outputCb, br), MaxAbsDiffRect(cpu.outputCr, gr.outputCr, br));
+					ad = (std::max)(MaxAbsDiff(cpu.outputCb, gr.outputCb), MaxAbsDiff(cpu.outputCr, gr.outputCr));
+					for (int y = br.y0; y < br.y1; ++y)
+						for (int x = br.x0; x < br.x1; ++x)
+							inRect = (std::max)(inRect, std::fabs(cpu.outputCb.at(x, y) - masked.receivedCb.at(x, y)));
+				}
+				Logger::WriteMessage((tag + ": coded " + std::to_string(cd) + " bokeh-rect delivered " + std::to_string(bd) +
+					" all delivered " + std::to_string(ad) + " bokeh repair " + std::to_string(inRect)).c_str());
+				Assert::IsTrue(cd <= kParityTol, (W(tag) + Msg(": coded |GPU-CPU| %.6f", cd)).c_str());
+				Assert::IsTrue(bd <= kParityTol, (W(tag) + Msg(": bokeh delivered |GPU-CPU| %.6f", bd)).c_str());
+				Assert::IsTrue(ad <= kParityTol, (W(tag) + Msg(": delivered |GPU-CPU| %.6f", ad)).c_str());
+				Assert::IsTrue(inRect > 0.05, (W(tag) + Msg(": bokeh rect delta %.6f is vacuous", inRect)).c_str());
+			}
+		}
+	}
+
+	// (G2-3, H1 a) The luma focus-change cells reach the chroma engine on the GPU as a texture with no readback: the
+	// zero-copy luma path exports lumaCellDiagFlagsTex, and chroma FollowLuma masks from it equal the readback path (the
+	// CPU vector from the diag readback) and the CPU engines (= the luma mask).
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_LumaFocusHandOffZeroCopy)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_LumaFocusHandOffZeroCopy)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		G2LumaFixture lf(true);
+		const Config lc = MakePreset(Preset::Reference, Mode::On);
+		const FrameProcessResult lcpu = TdV2ReferenceEngine(lc).ProcessFrame(lf.in);
+		const GpuProcessResult lgpu = RunLumaGpu(ctx, lc, lf.in);
+		const std::string lumaMask = MaskOf(lcpu.focusChangeCells);
+		Assert::AreEqual(lumaMask, MaskOf(lgpu.focusChangeCells), L"luma focus-change mask CPU/GPU (readback)");
+		Assert::IsTrue(CountOnes(lcpu.focusChangeCells) > 0, L"the luma rack fixture must flag at least one cell");
+		G2LumaZeroCopy zc(ctx, lc, lf.in);
+		Assert::IsTrue(zc.ok, L"zero-copy luma ProcessFrameGpu failed");
+		Assert::IsNotNull(zc.out.lumaCellDiagFlagsTex, L"zero-copy luma must export lumaCellDiagFlagsTex (H1: no readback hand-off)");
+		Assert::AreEqual(lf.cw, zc.out.lumaCellDiagFlagsTex->params.w, L"lumaCellDiagFlagsTex width = cellsW");
+		Assert::AreEqual(lf.ch, zc.out.lumaCellDiagFlagsTex->params.h, L"lumaCellDiagFlagsTex height = cellsH");
+
+		G2ChromaFixture cf(ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv422, SitingSpec::Left(), G2Kind::Static);
+		Config c = ChromaCfg();
+		c.chromaFocusChangeSource = ChromaFocusChangeSource::FollowLuma;
+		ChromaProcessInput cin = cf.in;
+		cin.lumaFocusChangeCells = &lcpu.focusChangeCells;
+		const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(cin, nullptr);
+		ChromaProcessInput rin = cf.in;
+		rin.lumaFocusChangeCells = &lgpu.focusChangeCells;
+		const ChromaGpuProcessResult gRead = RunChromaGpuG2(ctx, c, rin, nullptr, nullptr);
+		TdV2ChromaGpuEngine::LumaHandOffTextures lt;
+		lt.cellDiagFlags = zc.out.lumaCellDiagFlagsTex;
+		const ChromaGpuProcessResult gZero = RunChromaGpuG2(ctx, c, cf.in, nullptr, &lt);
+		Logger::WriteMessage(("hand-off: luma " + lumaMask + " CPU " + MaskOf(cpu.focusChangeCells) + " GPU readback " +
+			MaskOf(gRead.focusChangeCells) + " GPU zero-copy " + MaskOf(gZero.focusChangeCells)).c_str());
+		Assert::AreEqual(lumaMask, MaskOf(cpu.focusChangeCells), L"CPU chroma FollowLuma mask = luma mask");
+		Assert::AreEqual(lumaMask, MaskOf(gRead.focusChangeCells), L"GPU chroma FollowLuma (readback vector) mask = luma mask");
+		Assert::AreEqual(lumaMask, MaskOf(gZero.focusChangeCells), L"GPU chroma FollowLuma (zero-copy texture) mask = luma mask");
+		Assert::AreEqual(MaskString(ZeroDeltaCellsSited(gRead.codedDeltaCb, gRead.codedDeltaCr, cf.cw, cf.ch, 16, cf.siting, 2, 2)),
+			MaskString(ZeroDeltaCellsSited(gZero.codedDeltaCb, gZero.codedDeltaCr, cf.cw, cf.ch, 16, cf.siting, 2, 2)),
+			L"zero-copy and readback chroma deltas veto the same cells");
+		Assert::IsTrue(MaxAbsDiff(gRead.codedDeltaCb, gZero.codedDeltaCb) == 0.0 && MaxAbsDiff(gRead.codedDeltaCr, gZero.codedDeltaCr) == 0.0,
+			L"zero-copy and readback hand-offs must give identical chroma deltas");
+		Assert::IsFalse(cpu.ownFocusDetectorRan || gRead.ownFocusDetectorRan || gZero.ownFocusDetectorRan, L"FollowLuma runs no chroma D3 detector");
+	}
+
+	// (G2-4, H1 b) "No map" guards on both engines: an empty or wrong-size explicit map, or a missing / empty / wrong-size
+	// luma map (vector or texture) where the mode needs one, runs the chroma's own detector and engages a visible stand-in.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_FocusMapGuards)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_FocusMapGuards)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		G2ChromaFixture f(ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv422, SitingSpec::Left(), G2Kind::Rack);
+		const Config own = ChromaCfg();
+		const ChromaProcessResult ref = TdV2ChromaEngine(own).ProcessFrame(f.in, nullptr);
+		const std::string ownMask = MaskOf(ref.focusChangeCells);
+		Assert::IsTrue(ref.focusVetoCells > 0, L"guards: the own detector must flag the rack fixture");
+		const std::vector<uint8_t> empty;
+		const std::vector<uint8_t> shortMap(static_cast<size_t>(f.cw * f.ch - 1), 1u);
+		struct Case { const char* name; ChromaFocusChangeSource src; const std::vector<uint8_t>* expl; const std::vector<uint8_t>* luma; bool needsLuma; };
+		const Case cases[] = {
+			{ "explicit empty", ChromaFocusChangeSource::Own, &empty, nullptr, false },
+			{ "explicit short", ChromaFocusChangeSource::Own, &shortMap, nullptr, false },
+			{ "FollowLuma no luma", ChromaFocusChangeSource::FollowLuma, nullptr, nullptr, true },
+			{ "FollowLuma luma empty", ChromaFocusChangeSource::FollowLuma, nullptr, &empty, true },
+			{ "FollowLuma luma short", ChromaFocusChangeSource::FollowLuma, nullptr, &shortMap, true },
+			{ "LumaOrChroma luma empty", ChromaFocusChangeSource::LumaOrChroma, nullptr, &empty, true } };
+		for (const Case& cs : cases)
+		{
+			Config c = own;
+			c.chromaFocusChangeSource = cs.src;
+			ChromaProcessInput in = f.in;
+			in.explicitFocusChangeCells = cs.expl;
+			in.lumaFocusChangeCells = cs.luma;
+			StandInRegistry sc, sg;
+			const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(in, &sc);
+			const ChromaGpuProcessResult gr = RunChromaGpuG2(ctx, c, in, &sg, nullptr);
+			const std::string tag = cs.name;
+			Logger::WriteMessage((tag + ": CPU " + MaskOf(cpu.focusChangeCells) + " (" + std::to_string(cpu.focusVetoCells) + ") GPU " +
+				MaskOf(gr.focusChangeCells) + " (" + std::to_string(gr.focusVetoCells) + ") own " + ownMask).c_str());
+			Assert::AreEqual(ref.focusVetoCells, cpu.focusVetoCells, (W(tag) + L": CPU flagged-cell count must equal its own detector").c_str());
+			Assert::AreEqual(ref.focusVetoCells, gr.focusVetoCells, (W(tag) + L": GPU flagged-cell count must equal the own detector").c_str());
+			Assert::AreEqual(ownMask, MaskOf(cpu.focusChangeCells), (W(tag) + L": CPU must fall back to its own detector").c_str());
+			Assert::AreEqual(ownMask, MaskOf(gr.focusChangeCells), (W(tag) + L": GPU must fall back to its own detector").c_str());
+			Assert::IsTrue(cpu.ownFocusDetectorRan && gr.ownFocusDetectorRan, (W(tag) + L": own detector must run on both").c_str());
+			Assert::IsTrue(sc.IsActive(StandInKind::ChromaFocusMapAbsent), (W(tag) + L": CPU stand-in ChromaFocusMapAbsent").c_str());
+			Assert::IsTrue(sg.IsActive(StandInKind::ChromaFocusMapAbsent), (W(tag) + L": GPU stand-in ChromaFocusMapAbsent").c_str());
+		}
+		// A wrong-size luma texture is "no map" too (zero-copy guard).
+		{
+			Config c = own;
+			c.chromaFocusChangeSource = ChromaFocusChangeSource::FollowLuma;
+			pl_tex bad = G2PlaneTex(ctx.gpu, TdV2Plane(f.cw + 1, f.ch, 1.0), false);
+			TdV2ChromaGpuEngine::LumaHandOffTextures lt;
+			lt.cellDiagFlags = bad;
+			StandInRegistry sg;
+			const ChromaGpuProcessResult gr = RunChromaGpuG2(ctx, c, f.in, &sg, &lt);
+			pl_tex_destroy(ctx.gpu, &bad);
+			Assert::AreEqual(ref.focusVetoCells, gr.focusVetoCells, L"wrong-size luma texture: GPU flagged-cell count = own detector");
+			Assert::AreEqual(ownMask, MaskOf(gr.focusChangeCells), L"wrong-size luma texture: GPU own detector");
+			Assert::IsTrue(sg.IsActive(StandInKind::ChromaFocusMapAbsent), L"wrong-size luma texture: stand-in");
+		}
+		// Control: a valid map engages no ChromaFocusMapAbsent.
+		{
+			StandInRegistry sc;
+			ChromaProcessInput in = f.in;
+			in.explicitFocusChangeCells = &f.noFocusChange;
+			const ChromaProcessResult cpu = TdV2ChromaEngine(own).ProcessFrame(in, &sc);
+			Assert::IsFalse(sc.IsActive(StandInKind::ChromaFocusMapAbsent), L"valid explicit map: no stand-in");
+			Assert::AreEqual(static_cast<size_t>(0), cpu.focusVetoCells, L"valid all-zero explicit map replaces detection");
+		}
+	}
+
+	// (G2-5, items 4 + 5) Config::chromaFocusChangeSource on the three rack fixtures and a static control: identical CPU /
+	// GPU (readback and zero-copy) masks in every case and mode; Own and LumaOrChroma flag the colour-only change, FollowLuma
+	// does NOT (asserted: the known limit of the speed option); LumaOrChroma and FollowLuma flag the luma-only change;
+	// all modes flag the joint change; the static control flags nothing.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_FocusChangeSourceModes)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_FocusChangeSourceModes)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		Assert::IsTrue(Config{}.chromaFocusChangeSource == ChromaFocusChangeSource::Own, L"chromaFocusChangeSource must default to Own");
+		struct Fx { const char* name; bool lumaRack; G2Kind chroma; bool expOwn, expLoc, expFl; };
+		const Fx fixtures[] = {
+			{ "(i) colour-only", false, G2Kind::Rack, true, true, false },
+			{ "(ii) luma-only", true, G2Kind::Flat, false, true, true },
+			{ "(iii) joint", true, G2Kind::Rack, true, true, true },
+			{ "static", false, G2Kind::Static, false, false, false } };
+		const Config lc = MakePreset(Preset::Reference, Mode::On);
+		struct Res { std::string tag; ChromaFocusChangeSource src; std::vector<uint8_t> luma; ChromaProcessResult cpu; ChromaGpuProcessResult gRead, gZero; };
+		std::vector<Res> all;
+		for (const Fx& fx : fixtures)
+		{
+			G2LumaFixture lf(fx.lumaRack);
+			const FrameProcessResult lcpu = TdV2ReferenceEngine(lc).ProcessFrame(lf.in);
+			const GpuProcessResult lgpu = RunLumaGpu(ctx, lc, lf.in);
+			Assert::AreEqual(MaskOf(lcpu.focusChangeCells), MaskOf(lgpu.focusChangeCells), (W(fx.name) + L": luma mask CPU/GPU").c_str());
+			G2LumaZeroCopy zc(ctx, lc, lf.in);
+			Assert::IsTrue(zc.ok, L"zero-copy luma failed");
+			G2ChromaFixture cf(ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv422, SitingSpec::Left(), fx.chroma);
+			for (ChromaFocusChangeSource src : { ChromaFocusChangeSource::Own, ChromaFocusChangeSource::LumaOrChroma, ChromaFocusChangeSource::FollowLuma })
+			{
+				Config c = ChromaCfg();
+				c.chromaFocusChangeSource = src;
+				ChromaProcessInput cin = cf.in;
+				cin.lumaFocusChangeCells = &lcpu.focusChangeCells;
+				const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(cin, nullptr);
+				ChromaProcessInput rin = cf.in;
+				rin.lumaFocusChangeCells = &lgpu.focusChangeCells;
+				const ChromaGpuProcessResult gRead = RunChromaGpuG2(ctx, c, rin, nullptr, nullptr);
+				TdV2ChromaGpuEngine::LumaHandOffTextures lt;
+				lt.cellDiagFlags = zc.out.lumaCellDiagFlagsTex;
+				const ChromaGpuProcessResult gZero = RunChromaGpuG2(ctx, c, cf.in, nullptr, &lt);
+				const std::string tag = std::string(fx.name) + " " + SourceName(src);
+				Logger::WriteMessage((tag + ": luma " + MaskOf(lcpu.focusChangeCells) + " CPU " + MaskOf(cpu.focusChangeCells) +
+					" GPU readback " + MaskOf(gRead.focusChangeCells) + " GPU zero-copy " + MaskOf(gZero.focusChangeCells)).c_str());
+				// Behaviour on the existing counters first (CPU / GPU paths and the expected flagging per mode).
+				Assert::AreEqual(cpu.focusVetoCells, gRead.focusVetoCells, (W(tag) + L": focusVetoCells CPU / GPU readback").c_str());
+				Assert::AreEqual(cpu.focusVetoCells, gZero.focusVetoCells, (W(tag) + L": focusVetoCells CPU / GPU zero-copy").c_str());
+				const bool expect = src == ChromaFocusChangeSource::Own ? fx.expOwn : (src == ChromaFocusChangeSource::LumaOrChroma ? fx.expLoc : fx.expFl);
+				if (expect)
+					Assert::IsTrue(cpu.focusVetoCells > 0, (W(tag) + L": must flag at least one cell").c_str());
+				else
+					Assert::AreEqual(static_cast<size_t>(0), cpu.focusVetoCells, (W(tag) + L": must flag no cell").c_str());
+				all.push_back({ tag, src, lcpu.focusChangeCells, cpu, gRead, gZero });
+			}
+		}
+		// Then the per-cell masks and the detector flag (TD pkg G2 result fields).
+		for (const Res& r : all)
+		{
+			const std::wstring tag = W(r.tag);
+			Assert::AreEqual(r.luma.size(), r.cpu.focusChangeCells.size(), (tag + L": CPU mask size").c_str());
+			Assert::AreEqual(MaskOf(r.cpu.focusChangeCells), MaskOf(r.gRead.focusChangeCells), (tag + L": CPU / GPU readback mask").c_str());
+			Assert::AreEqual(MaskOf(r.cpu.focusChangeCells), MaskOf(r.gZero.focusChangeCells), (tag + L": CPU / GPU zero-copy mask").c_str());
+			Assert::AreEqual(r.cpu.focusVetoCells, CountOnes(r.cpu.focusChangeCells), (tag + L": mask count").c_str());
+			const bool d3Expected = r.src != ChromaFocusChangeSource::FollowLuma;
+			Assert::AreEqual(d3Expected, r.cpu.ownFocusDetectorRan, (tag + L": CPU own detector ran").c_str());
+			Assert::AreEqual(d3Expected, r.gZero.ownFocusDetectorRan, (tag + L": GPU own detector ran").c_str());
+			if (r.src == ChromaFocusChangeSource::LumaOrChroma)
+				for (size_t i = 0; i < r.luma.size(); ++i)
+					if (r.luma[i] != 0u)
+						Assert::IsTrue(r.cpu.focusChangeCells[i] != 0u, (tag + L": LumaOrChroma must contain every luma cell").c_str());
+		}
+	}
+
+	// (G2-6, M5 second part) Lean luma reuse (chromaReuseLumaWeights + enableLeanChromaLumaReuse): CPU and GPU identical,
+	// the luma veto applied (FollowLuma, no D3 passes) and visible (ChromaFocusOwnDetectorOff) on both engines.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_LeanReuseFollowsLumaBothEngines)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_LeanReuseFollowsLumaBothEngines)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		Config lc = MakePreset(Preset::Reference, Mode::On);
+		lc.chromaReuseLumaWeights = true;
+		lc.enableLeanChromaLumaReuse = true;
+		Config c = ChromaCfg();
+		c.chromaReuseLumaWeights = true;
+		c.enableLeanChromaLumaReuse = true;
+		for (int fx = 0; fx < 2; ++fx)
+		{
+			const bool colourOnly = fx == 0;
+			const std::string tag = colourOnly ? "lean (i) colour-only" : "lean (iii) joint";
+			G2LumaFixture lf(!colourOnly);
+			const FrameProcessResult lcpu = TdV2ReferenceEngine(lc).ProcessFrame(lf.in);
+			TdV2GpuEngine leng(lc);
+			const GpuProcessResult lgpu = leng.ProcessFrame(ctx.gpu, ctx.dispatch, lf.in, nullptr, nullptr);
+			Assert::IsTrue(lgpu.succeeded, L"lean: luma GPU failed");
+			G2ChromaFixture cf(ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv422, SitingSpec::Left(), G2Kind::Rack);
+			ChromaProcessInput cin = cf.in;
+			cin.lumaCellWeights = &lcpu.lumaCellWeights;
+			cin.lumaRefRoles = lcpu.lumaRefRoles;
+			cin.lumaActiveRefCount = lcpu.lumaActiveRefCount;
+			cin.lumaFocusChangeCells = &lcpu.focusChangeCells;
+			StandInRegistry sc, sg;
+			const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(cin, &sc);
+			ChromaProcessInput gin = cf.in;
+			gin.lumaRefRoles = lcpu.lumaRefRoles;
+			gin.lumaActiveRefCount = lcpu.lumaActiveRefCount;
+			TdV2ChromaGpuEngine::LumaHandOffTextures lt;
+			lt.cellWeights = leng.LastLumaCellWeightsTex();
+			lt.cellDiagC = leng.LastLumaCellDiagCTex();
+			lt.cellDiagFlags = leng.LastLumaCellDiagFlagsTex();
+			const ChromaGpuProcessResult gr = RunChromaGpuG2(ctx, c, gin, &sg, &lt);
+			leng.Release(ctx.gpu);
+			Logger::WriteMessage((tag + ": luma " + MaskOf(lcpu.focusChangeCells) + " CPU " + MaskOf(cpu.focusChangeCells) + " (" +
+				std::to_string(cpu.focusVetoCells) + ") GPU " + MaskOf(gr.focusChangeCells) + " (" + std::to_string(gr.focusVetoCells) +
+				") GPU lean " + std::to_string(gr.usedLeanLumaReuse)).c_str());
+			Assert::IsTrue(gr.usedLeanLumaReuse, (W(tag) + L": precondition - the GPU must take the lean path").c_str());
+			Assert::AreEqual(MaskOf(cpu.focusChangeCells), MaskOf(gr.focusChangeCells), (W(tag) + L": lean mask CPU / GPU").c_str());
+			Assert::AreEqual(cpu.focusVetoCells, gr.focusVetoCells, (W(tag) + L": lean focusVetoCells CPU / GPU").c_str());
+			Assert::AreEqual(MaskOf(lcpu.focusChangeCells), MaskOf(cpu.focusChangeCells), (W(tag) + L": lean chroma follows the luma cells").c_str());
+			Assert::IsFalse(cpu.ownFocusDetectorRan || gr.ownFocusDetectorRan, (W(tag) + L": lean runs no chroma D3 detector").c_str());
+			Assert::IsTrue(sc.IsActive(StandInKind::ChromaFocusOwnDetectorOff), (W(tag) + L": CPU stand-in ChromaFocusOwnDetectorOff").c_str());
+			Assert::IsTrue(sg.IsActive(StandInKind::ChromaFocusOwnDetectorOff), (W(tag) + L": GPU stand-in ChromaFocusOwnDetectorOff").c_str());
+			if (!colourOnly)
+				Assert::IsTrue(CountOnes(cpu.focusChangeCells) > 0, (W(tag) + L": the joint rack must be vetoed under lean").c_str());
+			else
+				Assert::AreEqual(static_cast<size_t>(0), CountOnes(cpu.focusChangeCells), (W(tag) + L": colour-only is not seen under lean (known limit)").c_str());
+		}
+	}
+
+	// (G2-7, M6) SC-05 field off in RealTime + a half-res band memo bypasses the memo (native bands, visible BandMemoW2)
+	// instead of failing the frame; the opposite mismatch (field on + a full-res memo) bypasses as before.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_BandMemoMismatchBypassBothDirections)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_BandMemoMismatchBypassBothDirections)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		FeedFixture f;
+		const TdV2Plane memoFull = DecomposeActiveBands(f.valley, ActiveRect::Full(f.w, f.h)).L;
+		TdV2Plane memoHalf((f.w + 1) / 2, (f.h + 1) / 2, 0.0);
+		for (int y = 0; y < memoHalf.h; ++y)
+			for (int x = 0; x < memoHalf.w; ++x)
+				memoHalf.at(x, y) = memoFull.at((std::min)(f.w - 1, 2 * x), (std::min)(f.h - 1, 2 * y));
+		for (int dir = 0; dir < 2; ++dir)
+		{
+			Config c = MakePreset(Preset::RealTime, Mode::On);
+			c.enableHalfResLowBandSplit = (dir == 1);
+			const TdV2Plane& memo = (dir == 0) ? memoHalf : memoFull;
+			const std::string tag = dir == 0 ? "field off + half memo" : "field on + full memo";
+			G2LumaZeroCopy base(ctx, c, f.in);
+			Assert::IsTrue(base.ok, (W(tag) + L": baseline failed").c_str());
+			StandInRegistry st;
+			G2LumaZeroCopy withMemo(ctx, c, f.in, &st, &memo);
+			Assert::IsTrue(withMemo.ok, (W(tag) + L": a mismatched memo must be bypassed, not fail the frame").c_str());
+			Assert::IsFalse(withMemo.out.usedExternalBandMemo, (W(tag) + L": the mismatched memo must not be used").c_str());
+			Assert::IsTrue(st.IsActive(StandInKind::BandMemoW2), (W(tag) + L": visible BandMemoW2").c_str());
+			const double d = MaxAbsDiff(base.outputY, withMemo.outputY);
+			Assert::IsTrue(d == 0.0, (W(tag) + Msg(": bypass output must equal the native bands (%.6g)", d)).c_str());
+		}
 	}
 };
 }
