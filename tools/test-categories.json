@@ -698,7 +698,7 @@
   },
   {
    "kind": "method",
-   "value": "EngineLumaGpuTwinTests::GpuTwinFormatRuleAndFallbackCounters",
+   "value": "EngineLumaTwinRuleTests::GpuTwinFormatRuleAndFallbackCounters",
    "category": "Cpu",
    "file": "src/VP-V/modules/input/source_analysis/lane/tests/EngineLumaGpuTwinTests.cpp",
    "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (format rule and counters only)."
