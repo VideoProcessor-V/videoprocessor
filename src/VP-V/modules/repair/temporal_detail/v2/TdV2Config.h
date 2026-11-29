@@ -223,6 +223,20 @@ namespace TdV2
 		LowMidCellOnly = 2    // Bokeh keeps L and M; H stays 0 and the Layer-4 fine add-back is skipped (as skipFineBandInBokeh)
 	};
 
+	// TD package G2 (item 4): where the chroma engines' rack-focus veto (enableChromaRackFocusFallback) takes its cells from
+	// when no valid explicitFocusChangeCells map is supplied (a valid explicit map replaces detection in every mode):
+	//   Own          = the chroma D3 detector on coded Cb/Cr alone (default; the behaviour before G2).
+	//   LumaOrChroma = the chroma D3 detector AND the luma engine's focus-change cells (veto where either flags).
+	//   FollowLuma   = the luma focus-change cells only, no chroma D3 passes (the speed option; a colour-only rack focus with
+	//                  static luma is NOT detected - visible as StandInKind::ChromaFocusOwnDetectorOff).
+	// Lean luma reuse (ChromaReusesLumaWeights && enableLeanChromaLumaReuse) runs FollowLuma on both engines.
+	enum class ChromaFocusChangeSource : uint8_t
+	{
+		Own = 0,
+		LumaOrChroma = 1,
+		FollowLuma = 2
+	};
+
 	inline const char* BokehModeToken(BokehMode b)
 	{
 		return b == BokehMode::LowMidCellOnly ? "lm-band-cell-only"
@@ -461,16 +475,18 @@ namespace TdV2
 		//     StandInKind::FocusStandInFeed; replaced by the kFocusMap adapter after the W6 rebase.
 		//   - bokehMatchKeepsMid (default false): with bokehMatchDelta > 0 and skipFineBandInBokeh, an out-of-focus current
 		//     cell keeps M (H vetoed, Layer-4 add-back skipped) instead of L only. BokehMode::LowMidCellOnly implies it.
-		//   - enableChromaRackFocusFallback (default true): chroma's own CHR-MEDIUM-3 rack-focus veto on coded Cb/Cr when
-		//     no explicitFocusChangeCells is supplied (CPU + GPU). false = no chroma-side rack-focus veto.
+		//   - enableChromaRackFocusFallback (default true): the chroma-side rack-focus veto on coded Cb/Cr when no valid
+		//     explicitFocusChangeCells map is supplied (CPU + GPU); its cells come from chromaFocusChangeSource (TD pkg G2:
+		//     the chroma's own CHR-MEDIUM-3 D3 detector, the luma focus-change cells, or both). false = no chroma-side veto.
 		bool enableFocusStandInFeed = false;
 		bool bokehMatchKeepsMid = false;
 		bool enableChromaRackFocusFallback = true;
-		// TD package G (CHR-MEDIUM-3 option b, default false = today's behaviour): the CALLER passes the luma engine's per-cell
-		// rack-focus change (FrameProcessResult / GpuProcessResult::focusChangeCells) to the chroma engines as
-		// explicitFocusChangeCells (only while enableChromaRackFocusFallback), so chroma runs no second focus detector.
-		// Read by callers (test fixtures, the Step-0 harness; production: the slot-90 integration after W6).
-		bool chromaFollowsLumaFocusChange = false;
+		// TD package G2 (replaces G's chromaFollowsLumaFocusChange; read by BOTH chroma engines): Own (default) /
+		// LumaOrChroma / FollowLuma, see the enum. The luma cells reach the chroma engines through their own inputs
+		// (CPU ChromaProcessInput::lumaFocusChangeCells; GPU ChromaGpuInput::lumaCellDiagFlagsTex = GpuFrameOutput::
+		// lumaCellDiagFlagsTex, no readback, or its CPU fallback vector), never through explicitFocusChangeCells.
+		// Production call site: the slot-90 integration after W6. The lead re-decides the default after measurement.
+		ChromaFocusChangeSource chromaFocusChangeSource = ChromaFocusChangeSource::Own;
 
 		// Pass 5 (Lever 2): Active-cell surviving-corner Huber weight renormalization (default OFF so
 		// legacy spatial bilinear stays bit-identical for SOTA-4/SOTA-8; enabled in MakeRealTime4k60Preset).

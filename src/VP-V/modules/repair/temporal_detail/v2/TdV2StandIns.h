@@ -74,6 +74,8 @@ namespace TdV2
 		FableChromaCoarseCurrent,       // TD-OPT-1: Fable estimator on an unidentified chroma grid -> coarse band keeps its estimator
 		FocusStandInFeed,               // TD pkg B: engine's own focus stand-in feeds the L+M bokeh rule (no P11 / kFocusMap)
 		AnchorHomographyChainAbsent,    // TD-ANCHOR-H (audit MEDIUM-1): live anchor wants H but no valid P7 step chain -> vectors
+		ChromaFocusMapAbsent,           // TD pkg G2: focus-change map empty / wrong size (or luma map absent) -> chroma own detector
+		ChromaFocusOwnDetectorOff,      // TD pkg G2: chroma rack focus on the luma cells only (FollowLuma or lean luma reuse)
 		Count
 	};
 
@@ -195,7 +197,11 @@ namespace TdV2
 			{ StandInKind::FocusStandInFeed, "td.standin.focus_feed",
 			  "bokeh focus: TD's own focus ratio stands in for P11 (L+M rule, H off where defocused)", "kFocusMap (id 32) defocus via the TD adapter" },
 			{ StandInKind::AnchorHomographyChainAbsent, "td.dpb.anchor_no_step_chain",
-			  "anchor: no P7 step chain - camera cells on vectors", "P7 step homography (stepCameraHomography) on every unique frame since the re-anchor" }
+			  "anchor: no P7 step chain - camera cells on vectors", "P7 step homography (stepCameraHomography) on every unique frame since the re-anchor" },
+			{ StandInKind::ChromaFocusMapAbsent, "td.chroma.focus_map_absent",
+			  "chroma rack focus: focus-change map missing or wrong size (chroma's own detector used)", "A cell-grid focus-change map (explicit, or the luma engine's cells / texture)" },
+			{ StandInKind::ChromaFocusOwnDetectorOff, "td.chroma.focus_own_off",
+			  "chroma rack focus: luma cells only (chroma's own detector off; colour-only focus changes not seen)", "Chroma own rack-focus detector (chromaFocusChangeSource Own / LumaOrChroma)" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))

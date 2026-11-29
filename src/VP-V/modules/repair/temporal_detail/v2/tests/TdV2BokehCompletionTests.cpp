@@ -878,9 +878,12 @@ public:
 		}
 
 		// Digests recorded on the inert scaffold (behaviour of 6e4ad2c0a); see the RED commit message.
+		// TD package G: the three P0 (RealTime) luma digests 0, 2, 6 re-recorded at 9e0c31231, where the CPU engine twins
+		// the GPU SC-05 half-res (L, D3) split (Config::enableHalfResLowBandSplit, lead-accepted CPU RealTime change);
+		// every Reference and chroma digest is unchanged.
 		static const uint64_t kBase[] = {
-			0x29683f6d51567082ull, 0xcecd441d3c7680a7ull, 0x24bb047ab95fa146ull, 0x24bb047ab95fa146ull,
-			0x2e83d817e93d576bull, 0x2e83d817e93d576bull, 0x2e83d817e93d576bull, 0x8934187d0295d4d2ull,
+			0x3d7bd518f890c30aull, 0xcecd441d3c7680a7ull, 0xdcb7a020015e54d2ull, 0x24bb047ab95fa146ull,
+			0x2e83d817e93d576bull, 0x2e83d817e93d576bull, 0xca4b97aebbcf3ac9ull, 0x8934187d0295d4d2ull,
 			0x7d43fd847fb13a9full, 0x1e403edbcd276e87ull, 0xc808b38ffed645e6ull, 0xfb94189aa8564e10ull
 		};
 		Assert::AreEqual(sizeof(kBase) / sizeof(kBase[0]), d.size());
@@ -913,19 +916,10 @@ public:
 				on.enableFocusStandInFeed = true;
 				const FrameProcessResult cpu = TdV2ReferenceEngine(on).ProcessFrame(f.in);
 				StandInRegistry gsi;
-				// RealTime: the GPU's SC-05 half-res L split already differs from the CPU engine on this fixture with the feed
-				// OFF (0.47 codes); the feed must add no divergence (and keep kBandMask exact).
-				double tol = kParityTol;
-				if (pr == Preset::RealTime)
-				{
-					Config offRt = on;
-					offRt.enableFocusStandInFeed = false;
-					const FrameProcessResult cOff = TdV2ReferenceEngine(offRt).ProcessFrame(f.in);
-					LumaGpu gOff(ctx.gpu, offRt);
-					const GpuProcessResult gO = gOff.eng.ProcessFrame(ctx.gpu, ctx.dispatch, f.in, nullptr, nullptr);
-					tol = MaxAbsDiff(cOff.outputY, gO.outputY) + kParityTol;
-					Logger::WriteMessage(("feed-rt baseline |GPU-CPU| (feed off) " + std::to_string(tol - kParityTol)).c_str());
-				}
+				// RealTime: since TD package G the CPU engine twins the GPU SC-05 half-res (L, D3) split (Config::
+				// enableHalfResLowBandSplit, both engines), so the feed fixture holds the 1e-3 twin tolerance in RealTime too
+				// (TD pkg G2, audit L2: the old 0.47-code feed-off baseline allowance is gone).
+				const double tol = kParityTol;
 				const GpuProcessResult g = LumaParity(ctx, on, f.in, cpu, pr == Preset::Reference ? "feed-ref" : "feed-rt", &gsi, tol);
 				Assert::IsTrue(gsi.IsActive(StandInKind::FocusStandInFeed), L"GPU must engage FocusStandInFeed");
 				size_t hOff = 0;
