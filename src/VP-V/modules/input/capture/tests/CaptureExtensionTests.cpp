@@ -7,7 +7,9 @@
 #include "CppUnitTest.h"
 #include <VP-V/modules/input/capture/CaptureExtension.h>
 #include <VP-V/modules/input/capture/CaptureHost.h>
+#include <libplacebo/gpu.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <stdexcept>
@@ -100,11 +102,133 @@ namespace VideoProcessorTest
 			void AfterPublish(RE::PublishView&) override {}
 			void SyncFallback(const FallbackCatalog::Decision&) override {}
 		};
-	}
 
+		// W6 fix A3 R2: a fake renderer Impl for the GpuReleased path (CaptureImplHost::ReleaseGpu -> CaptureReleaseGpu, then
+		// the moved VP-V releases). Every release records its name, in call order.
+		struct ReleaseLog { std::vector<std::string> calls; };
+		struct FakeDispatch { int unused = 0; };
+		void pl_dispatch_destroy(FakeDispatch** d) { (*d)->unused = 1; *d = nullptr; }   // found by ADL from CaptureImplHost::ReleaseGpu
+		struct FakeGpuOwner
+		{
+			ReleaseLog* log = nullptr; const char* name = "";
+			void Release() { log->calls.push_back(name); }
+			void Release(pl_gpu) { log->calls.push_back(name); }
+			void ReleaseDevice(pl_gpu) { log->calls.push_back(name); }
+			void ReleaseGpu(pl_gpu) { log->calls.push_back(name); }
+		};
+		struct FakeD3d { pl_gpu gpu = nullptr; };
+		struct FakeImpl
+		{
+			ReleaseLog log;
+			FakeD3d device;
+			FakeD3d* d3d11 = &device;
+			FakeDispatch dispatchObject;
+			FakeDispatch* rebaseDispatch = &dispatchObject;
+			FakeGpuOwner motionEngineBudgetAdapter{ &log, "motionEngineBudgetAdapter" }, adaptiveDownscale{ &log, "adaptiveDownscale" },
+				sourceRebase{ &log, "sourceRebase" }, debander{ &log, "debander" }, detailPulse{ &log, "detailPulse" },
+				textureRestore{ &log, "textureRestore" }, entrance{ &log, "entrance" }, crossfadeMixer{ &log, "crossfadeMixer" },
+				entranceSpans{ &log, "entranceSpans" }, extendedRangeHooks{ &log, "extendedRangeHooks" },
+				calibrationHost{ &log, "calibrationHost" }, outputFinish{ &log, "outputFinish" };
+			struct { struct { FakeGpuOwner sourceMonitor; } sourceAnalysis; } vpv{ { { &log, "sourceMonitor" } } };
+			void ReleaseDejudder() { log.calls.push_back("ReleaseDejudder"); }
+			void CaptureReleaseGpu() { log.calls.push_back("CaptureReleaseGpu"); }
+			void CaptureApplySettings() { log.calls.push_back("CaptureApplySettings"); }
+			bool CaptureConvert(RE::ConvertContext&) { return false; }
+			void CaptureAfterPublish(RE::PublishView&) {}
+			void SyncFallback(const FallbackCatalog::Decision&) {}
+			bool dispatchDestroyed() const { return rebaseDispatch == nullptr; }
+		};
+		// The order RetireOutput listed them in at 57f9a545a (LibplaceboVideoRenderer.cpp 6391-6397, line 6395 = rebaseDispatch).
+		const std::vector<std::string> kVpReleaseOrder = { "ReleaseDejudder", "motionEngineBudgetAdapter", "adaptiveDownscale",
+			"sourceRebase", "sourceMonitor", "debander", "detailPulse", "textureRestore", "entrance", "crossfadeMixer", "entranceSpans",
+			"rebaseDispatch", "extendedRangeHooks", "calibrationHost", "outputFinish" };
+		std::vector<std::string> WithDispatch(const FakeImpl& impl)
+		{
+			// pl_dispatch_destroy is not a member: its place in the order is where rebaseDispatch became null.
+			std::vector<std::string> calls = impl.log.calls;
+			if (impl.dispatchDestroyed())
+			{
+				auto at = std::find(calls.begin(), calls.end(), std::string("extendedRangeHooks"));
+				calls.insert(at, "rebaseDispatch");
+			}
+			return calls;
+		}
+
+		// The hub with lifecycle forwarding (production's forwarder passes every hook to the hub).
+		struct LifecycleHubScope
+		{
+			struct Fwd : RE::IRendererExtension
+			{
+				void OnLifecycle(RE::LifecycleFacts& f) override { Vpv::Hub::ExtensionHub::Instance().OnLifecycle(f); }
+			};
+			LifecycleHubScope()
+			{
+				RE::ResetForTesting();
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				RE::Register(std::unique_ptr<RE::IRendererExtension>(new Fwd()));
+				Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(new Vpv::Capture::CaptureExtension()));
+			}
+			~LifecycleHubScope()
+			{
+				RE::ResetForTesting();
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			}
+		};
+	}
+}
+
+// CaptureImplHost<FakeImpl>::OnEntrance instantiates PlanMotionProducer, whose body lives in the renderer's TU.
+template<> void Vpv::HostAccess::PlanMotionProducer<VideoProcessorTest::FakeImpl>(VideoProcessorTest::FakeImpl&) {}
+
+namespace VideoProcessorTest
+{
 	TEST_CLASS(CaptureExtensionTests)
 	{
 	public:
+		// W6 fix A3 R2 (owner OD 11-29 ~10:45): the 15 VP-V releases, moved out of RetireOutput, keep their own order
+		// (line 6395, rebaseDispatch, included). Derived bar: the list at 57f9a545a, verbatim. No device: nothing runs.
+		TEST_METHOD(VpGpuReleasesKeepTheirOrder)
+		{
+			FakeImpl impl;
+			Vpv::Capture::MakeCaptureHost(impl)->ReleaseGpu();
+			std::vector<std::string> got = WithDispatch(impl);
+			Assert::AreEqual(std::string("CaptureReleaseGpu"), got.front(), L"capture's own release first");
+			got.erase(got.begin());
+			Assert::AreEqual(kVpReleaseOrder.size(), got.size(), L"fifteen releases");
+			for (size_t k = 0; k < got.size(); ++k)
+				Assert::AreEqual(kVpReleaseOrder[k], got[k], (L"release " + std::to_wstring(k)).c_str());
+			FakeImpl none;
+			none.d3d11 = nullptr;
+			Vpv::Capture::MakeCaptureHost(none)->ReleaseGpu();
+			Assert::IsTrue(none.log.calls.size() == 1 && none.log.calls[0] == "CaptureReleaseGpu" && !none.dispatchDestroyed(), L"without a device only capture's own release runs (RetireOutput's if (d3d11))");
+		}
+
+		// W6 fix A3 R2: teardown after a live pathway switch, in BOTH directions: the renderer's existing GpuReleased notice
+		// reaches the capture binding, which releases capture's own GPU items, then the 15 VP-V releases in order. The
+		// release runs in Original exactly as in VP-V (it is not gated off: a VP-V -> Original switch can leave GPU memory).
+		TEST_METHOD(TeardownAfterALivePathwaySwitchReleasesInBothPathways)
+		{
+			for (int endOriginal = 0; endOriginal < 2; ++endOriginal)
+			{
+				FakeImpl impl;
+				{
+					LifecycleHubScope hub;
+					Vpv::Capture::HostBinding bind(&impl, Vpv::Capture::MakeCaptureHost(impl));
+					Assert::IsTrue(bind.Registered());
+					RE::NotifyLifecycle(RE::Lifecycle::SettingsApplied, &impl, nullptr, nullptr, nullptr, nullptr, endOriginal ? 0 : 1);
+					RE::NotifyLifecycle(RE::Lifecycle::SettingsApplied, &impl, nullptr, nullptr, nullptr, nullptr, endOriginal ? 1 : 0);   // the live switch
+					Assert::AreEqual(endOriginal != 0, Vpv::Hub::ExtensionHub::Instance().OriginalPathway(&impl), L"the switch was recorded");
+					impl.log.calls.clear();
+					RE::NotifyLifecycle(RE::Lifecycle::GpuReleased, &impl);   // RetireOutput's notice (LibplaceboVideoRenderer.cpp)
+				}
+				std::vector<std::string> expected = { "CaptureReleaseGpu" };
+				expected.insert(expected.end(), kVpReleaseOrder.begin(), kVpReleaseOrder.end());
+				const std::vector<std::string> got = WithDispatch(impl);
+				Assert::AreEqual(expected.size(), got.size(), endOriginal ? L"Original: all releases ran" : L"VP-V: all releases ran");
+				for (size_t k = 0; k < got.size(); ++k)
+					Assert::AreEqual(expected[k], got[k], (std::wstring(endOriginal ? L"Original " : L"VP-V ") + std::to_wstring(k)).c_str());
+			}
+		}
 		TEST_METHOD(NoRegisteredRendererLeavesTheHostCode)
 		{
 			Vpv::Capture::CaptureExtension module;
