@@ -107,8 +107,7 @@ enum : ProductId {
     kFaceMask = 37,       // 37 face.mask: per-16-px-cell face confidence u8 + quarter-res soft mask, lag 0, owner input/source_analysis/face
     kSkeletonProductEnd = 38
 };
-static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1 && kCameraFitField == kP10gGrainLevel + 1 &&
-                  kFaceMask == kCameraFitField + 1 && kSkeletonProductEnd == kFaceMask + 1,
+static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1 && kCameraFitField == kP10gGrainLevel + 1 && kFaceMask == kCameraFitField + 1 && kSkeletonProductEnd == kFaceMask + 1,
               "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, 37 face.mask, End 38");
 
 // Ids of the fixed table whose product has not landed: the registry has an ABSENT slot there (a default ProductDecl with id kNoProduct: no
@@ -1157,21 +1156,10 @@ inline void AppendEdgeMapProduct(std::vector<ProductDecl>& decls) {
     AppendRoomLightProduct(decls); PadReservedUntil(decls, kP10gGrainLevel);
 }
 
-// face.mask (fixed id 37; brief C, owner 2026-11-28; unit input/source_analysis/face, FaceMask.h is the contract): per source frame,
-// lag 0, made ONCE on the decoded source (the SourceFrameTap luma the lane reads; before the repairs) by the unit's YuNet detector
-// (ONNX Runtime DirectML) and published as a CPU record: a fixed part (header + up to 32 boxes, FaceMask::kFixedBytes = 656 B), one
-// u8 confidence per 16-px cell (0 = no face .. 255 = face) and one u8 per 4-px texel of the soft feathering mask. The producer is
-// the owner fill (no lane job; class Derived, reader-driven like P10g); face_detect = off (default) registers nothing: no product,
-// no cost. Absence is visible ("product.face_mask", "Faces: not detected (<reason>)"). Readers (declared, each wired later with its
-// own switch): TD v2 luma + chroma, the scaler, sharpening, dither. refRenderMs 0: the inference runs on the unit's worker, not in the
-// render (its measured cost is on the status line).
-inline void AppendFaceMaskProduct(std::vector<ProductDecl>& decls) {
-    using detail::AddTerm; using detail::Make; using namespace VpIndicator;
-    ProductDecl p = Make(kFaceMask, "face.mask", "face mask", Backend::Cpu, 0, Tier::T1, Bit(kFull) | Bit(kContinuity), Bit(kSettingsAnalysis));
-    p.sourceFrame = true; p.residency = Residency::SystemRam; p.size.fixedBytes = 16u + 32u * 20u;   // = FaceMask::kFixedBytes (tests pin it)
-    AddTerm(p, 4, 1); AddTerm(p, 2, 1);   // u8 confidence per 16-px cell; u8 soft mask per 4-px texel. refRenderMs 0: not in the render
-    PadReservedUntil(decls, kFaceMask); decls.push_back(p);
-}
+// face.mask (fixed id 37; brief C): DECLARED here, DEFINED out of line by its owning unit (input/source_analysis/face/FaceMaskCatalog.cpp,
+// with its catalog rows) so no face line compiles in a Bill TU that includes this header (hook-lines tu rule; coordinator 11-29).
+// Per frame, lag 0, a CPU record: FaceMask::kFixedBytes + u8 per 16-px cell + u8 per 4-px soft texel (FaceMask.h is the contract).
+void AppendFaceMaskProduct(std::vector<ProductDecl>& decls);
 
 // grain.level (P10g, fixed id 35; refs/120 T3, coreplan-C10-15b-PC-grain.md:19): the per-block grain level of the source luma, one
 // RGBA32F texel per 16-px block (shift 4) = {N_b noise variance in codes^2, temporal gate g, retained share f'^2 * N_b, lag-1 correlation}.
@@ -1197,8 +1185,7 @@ inline void AppendGrainLevelProduct(std::vector<ProductDecl>& decls)
     PadReservedUntil(decls, kP10gGrainLevel);
     decls.push_back(p);
     PadReservedUntil(decls, kCameraFitField);
-    AppendCameraFitFieldProduct(decls);
-    AppendFaceMaskProduct(decls);
+    AppendCameraFitFieldProduct(decls); AppendFaceMaskProduct(decls);   // + face.mask id 37 (out of line)
     PadReservedUntil(decls, kSkeletonProductEnd);
 }
 

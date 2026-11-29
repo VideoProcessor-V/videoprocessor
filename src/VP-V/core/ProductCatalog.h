@@ -95,7 +95,6 @@ constexpr uint32_t kExpectedQualityPatternUnit = 1;
 constexpr uint32_t kExpectedFieldRefineUnit = 1;
 constexpr uint32_t kExpectedTdMapsViewUnit = 1;
 constexpr uint32_t kExpectedRoomLightUnit = 1;   // CF-1 CAM-2: room_light held state (LED intent publishes, appearance reads)
-constexpr uint32_t kExpectedFaceMaskUnit = 1;    // face.mask (id 37, brief C): input/source_analysis/face/FaceMask.h kUnitVersion
 
 // Doc 83 MV4: SERVICE products. The long-pair field is not a per-frame ring product (its pair distance is the measured GOP length and the
 // service is asynchronous), so it has no id in the per-frame registry (adding one would move kSkeletonProductEnd and the live-fill owner
@@ -121,9 +120,12 @@ inline const std::vector<ServiceProductRow>& ServiceProductRows()
     return rows;
 }
 
+// face.mask (id 37, brief C): its owner row, reader rows and unwired rows are defined out of line by the owning unit
+// (input/source_analysis/face/FaceMaskCatalog.cpp) and joined on the existing lines below (hook-lines tu rule, coordinator 11-29).
+std::vector<ProductRow> WithFaceMaskRow(std::vector<ProductRow> rows);
 inline const std::vector<ProductRow>& ProductRows()
 {
-    static const std::vector<ProductRow> rows = {
+    static const std::vector<ProductRow> rows = WithFaceMaskRow({
         { kP0RebaseDecision, "scaling/rebase", kExpectedRebaseUnit, "rebase decision owner fill (Acquire)" },
         { kP1HalfLuma, "input/source_analysis/lane", kExpectedHalfLumaUnit, "HalfLumaProducer" },
         { kP2VectorPair, "motion/estimation", kExpectedVectorUnit, "NVOF producer (MotionAheadProducer)" },
@@ -173,12 +175,11 @@ inline const std::vector<ProductRow>& ProductRows()
         // P10g (T3): an owner fill from the acquired P10 variant; no lane job. Single-frame law (= the unit-4 law) until the temporal passes
         // are costed (GrainLevel.h), shown as the Fallbacks line "grain_level_temporal".
         { kP10gGrainLevel, "repair/grain_split", kExpectedGrainSplitUnit, "grain level pass (per-frame memo, owner fill; single-frame law until the temporal passes are costed); first reader: hybrid upscaler" },
-        { kFaceMask, "input/source_analysis/face", kExpectedFaceMaskUnit, "" },
         // CF-1 CAM-2: room_light is HELD STATE (no lane producer, no live fill, no RegisterOwnerFill anywhere). The folder below owns the RECORD (layout
         // and unit version: colour/appearance/RoomLight.h); the single WRITER is the LED intent's ambient filter (drive/led_compensation/LedIntentState.h),
         // published from control/diagnostics/StatusMethods.inl; the reader is the appearance stage at lag 1 (CF-1 FIX1 MUST 7: checked, kept; SHOULD 6: its catalog reader row is MakeRow 28).
         { kRoomLight, "colour/appearance", kExpectedRoomLightUnit, "" },
-    };
+    });
     return rows;
 }
 
@@ -293,6 +294,7 @@ inline Placement PlacementOf(CameraLink::CameraConsumer c)
 
 // Every consumer, in a fixed order: the module consumers of doc 51 section 1, then the VectorDemand consumers and the
 // camera consumers (their declarations are reused, so their ids and reads agree with the module builders).
+void AppendFaceMaskConsumerRows(std::vector<ConsumerRow>& r);   // face.mask (brief C): the five declared readers (FaceMaskCatalog.cpp)
 inline const std::vector<ConsumerRow>& ConsumerRows()
 {
     static const std::vector<ConsumerRow> rows = [] {
@@ -422,12 +424,7 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
                             { kEdgeMap, kP11RegionBlockStats, kP2VectorPair, kP7CameraFit }, own, "product.focus_map"));
         r.push_back(MakeRow(31, "temporal detail (focus map)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 24,
                             { kFocusMap }, own, "product.focus_map"));
-        r.back().family = "temporal detail";
-        r.push_back(MakeRow(32, "temporal detail luma (face mask)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 25, { kFaceMask }, own, "product.face_mask")); r.back().family = "temporal detail";
-        r.push_back(MakeRow(33, "temporal detail chroma (face mask)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 26, { kFaceMask }, own, "product.face_mask")); r.back().family = "temporal detail";
-        r.push_back(MakeRow(34, "scaler (face mask: no stretch / NLS warping, sharpening limits)", "VP-V/modules/scaling/output", PathwayUnit::Scaling, 22, { kFaceMask }, own, "product.face_mask"));
-        r.push_back(MakeRow(35, "sharpening (face mask: the sharp upscaler residual)", "VP-V/modules/scaling/output", PathwayUnit::Scaling, 23, { kFaceMask }, own, "product.face_mask"));
-        r.push_back(MakeRow(36, "dither (face mask: no patterning on skin)", "VP-V/modules/output/dither", PathwayUnit::Output, 17, { kFaceMask }, own, "product.face_mask"));
+        r.back().family = "temporal detail"; AppendFaceMaskConsumerRows(r);   // + face.mask readers, rows 32-36 (out of line)
         // VectorDemand consumers: ids and reads from VectorDemandProducts.h
         for (int i = 0; i < VectorDemand::kConsumerCount; ++i) {
             const VectorDemand::Consumer c = VectorDemand::ConsumerAt(i);
@@ -705,9 +702,10 @@ struct UnwiredConsumer {
     const char* note;
 };
 
+std::vector<UnwiredConsumer> WithFaceMaskUnwired(std::vector<UnwiredConsumer> rows);   // face.mask readers, declared only (FaceMaskCatalog.cpp)
 inline const std::vector<UnwiredConsumer>& UnwiredConsumers()
 {
-    static const std::vector<UnwiredConsumer> rows = {
+    static const std::vector<UnwiredConsumer> rows = WithFaceMaskUnwired({
         { uint16_t(kCatalogConsumerIdBase + 10), "TD", "no renderer call site" },
         { uint16_t(VectorDemand::kConsumerIdBase + int(VectorDemand::Consumer::TemporalDetail)), "TD", "no renderer call site" },
         { uint16_t(CameraLink::kCameraConsumerIdBase + int(CameraLink::CameraConsumer::TemporalDetail)), "TD", "no renderer call site" },
@@ -716,12 +714,7 @@ inline const std::vector<UnwiredConsumer>& UnwiredConsumers()
         { uint16_t(kCatalogConsumerIdBase + 26), "TD", "no renderer call site" },
         // L-FOCUS: the temporal-detail focus read path (row 31) is DECLARED ONLY. Wiring waits for the owner's focus rule review.
         { uint16_t(kCatalogConsumerIdBase + 31), "TD focus rule", "no renderer call site (declared read path only)" },
-        { uint16_t(kCatalogConsumerIdBase + 32), "TD face (luma)", "no renderer call site (declared read path only; waits for the TD v2 rebase on W6)" },
-        { uint16_t(kCatalogConsumerIdBase + 33), "TD face (chroma)", "no renderer call site (declared read path only; waits for the TD v2 rebase on W6)" },
-        { uint16_t(kCatalogConsumerIdBase + 34), "scaler face", "no renderer call site (declared read path only)" },
-        { uint16_t(kCatalogConsumerIdBase + 35), "sharpening face", "no renderer call site (declared read path only)" },
-        { uint16_t(kCatalogConsumerIdBase + 36), "dither face", "no renderer call site (declared read path only)" },
-    };
+    });
     return rows;
 }
 
