@@ -15,6 +15,11 @@
 #include <VP-V/core/ProductGraph.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+#include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <vprenderer/GrainPreserve.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/gpu.h>
@@ -22,7 +27,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -80,6 +87,8 @@ namespace GrainSplitV3CostBenchNs
 		v.strideSamples = static_cast<uint32_t>(w); v.msbShift = 6;
 		return v;
 	}
+
+	std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
 	double Ms(std::chrono::steady_clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 
@@ -234,6 +243,135 @@ public:
 						Fmt(" mean %.4f p95 %.4f max %.4f; dispatcher LastPassMs %.4f", st.mean, st.p95, st.peak, disp.LastPassMs(kP10GrainSplit)));
 				}
 				disp.Release();
+			}
+			pl_tex_destroy(gpu, &plane);
+		}
+		pl_dispatch_destroy(&dispatch);
+	}
+
+	// B12 step 1 (W6 fix, 11-29; LOGS ONLY, no assertion on time): the cost of the grain split made by the VARIANT OWNER at the
+	// debander's key (GrainSplitVariantOwner.h Fill; VpDebander.cpp splitScale = GrainPreserve::GrainScale(plane lines), which is
+	// 1.0 up to 2160 lines, so B = BlockFor(1.0) = 16), Full storage, per pass with one pl_timer per Splitter step, for the luma
+	// plane and the two v210 4:2:2 chroma components (one RG16 plane, components 0 and 1, isChroma). At 4K the lane slot runs the
+	// split at B 32 / scale 2.0 (V3PassCosts above), so this cost comes ON TOP of the lane's when both run (A5 11-29, B7 M-5).
+	// Also the context entry (Splitter::Compute(OwnerGpuContext&): every texture allocated per fill, as production) wall per fill.
+	// Steady clocks: VP_P10_WARMUP_S seconds of warm-up per arm (default 20), VP_P10_FRAMES timed frames (default 120).
+	BEGIN_TEST_METHOD_ATTRIBUTE(B12OwnerFillCosts)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B12OwnerFillCosts)
+	{
+		using namespace GrainSplitV3CostBenchNs;
+		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "B12OwnerFillCosts",
+			ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
+			return;
+		auto envNum = [](const char* name, double def) {
+			char* v = nullptr; size_t n = 0;
+			double r = def;
+			if (_dupenv_s(&v, &n, name) == 0 && v != nullptr) { if (*v) r = std::atof(v); std::free(v); }
+			return r;
+		};
+		const double warmS = envNum("VP_P10_WARMUP_S", 20.0);
+		const int timed = (std::max)(1, static_cast<int>(envNum("VP_P10_FRAMES", kTimed)));
+		TargetLutGpuFixture fixture;
+		Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = fixture.Gpu();
+		pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+		Assert::IsNotNull(dispatch, L"dispatch");
+		const GrainSplit::Params law = GrainSplit::DefaultParams();   // sourceBits 10: the bench planes are 10-bit codes
+		const double scale = GrainPreserve::GrainScale(2160.0);       // the debander's scale at <= 2160 lines
+		const int B = GrainSplit::Gpu::BlockFor(scale);
+		constexpr int kSteps = static_cast<int>(GrainSplit::Gpu::Splitter::StepCount());
+		static const char* kPassName[kSteps] = { "HALF+across", "DOWN", "STATS", "REDUCE", "LEVEL", "NMIN", "APPLY" };
+		LogLine(Fmt("B12 owner fill law: scale %.3f B %.0f, warm-up %.0f s, %.0f timed frames", scale, B, warmS, timed));
+
+		struct Arm { int w, h; bool chroma; int component; const char* name; };
+		const Arm arms[] = {
+			{ 3840, 2160, false, 0, "4K luma" }, { 1920, 2160, true, 0, "4K Cb (4:2:2)" }, { 1920, 2160, true, 1, "4K Cr (4:2:2)" },
+			{ 1920, 1080, false, 0, "1080p luma" }, { 960, 1080, true, 0, "1080p Cb (4:2:2)" }, { 960, 1080, true, 1, "1080p Cr (4:2:2)" } };
+		for (const Arm& a : arms)
+		{
+			const std::vector<uint16_t> codes = MakeCodes(a.w * (a.chroma ? 2 : 1), a.h, 11u + static_cast<uint32_t>(a.component));
+			pl_tex plane = MakeTex(gpu, a.chroma ? TexFormat::RG16 : TexFormat::R16, a.w, a.h, true);
+			std::vector<uint16_t> shifted(codes.size());
+			for (size_t i = 0; i < codes.size(); ++i) shifted[i] = static_cast<uint16_t>(codes[i] << 6);   // 10-bit in 16 (msbShift 6)
+			pl_tex_transfer_params tr{};
+			tr.tex = plane; tr.ptr = shifted.data(); tr.row_pitch = static_cast<size_t>(a.w) * (a.chroma ? 4u : 2u);
+			Assert::IsTrue(pl_tex_upload(gpu, &tr), L"plane upload");
+			pl_gpu_finish(gpu);
+			const double cu = 64.0 / 65535.0;   // one 10-bit code in a 16-bit unorm sample with msbShift 6
+			GrainSplit::Gpu::Options o;
+			o.storage = Storage::Full;
+			o.isChroma = a.chroma;
+			pl_timer timers[kSteps] = {};
+			for (int s = 0; s < kSteps; ++s) timers[s] = pl_timer_create(gpu);
+			GrainSplit::Gpu::Splitter splitter;
+			std::vector<double> perPass[kSteps], total, wall;
+			const auto warmStart = std::chrono::steady_clock::now();
+			for (uint64_t f = 0;; ++f)
+			{
+				const bool warming = std::chrono::duration<double>(std::chrono::steady_clock::now() - warmStart).count() < warmS;
+				if (!warming && static_cast<int>(total.size()) >= timed) break;
+				o.seq = f + 1;
+				const auto t0 = std::chrono::steady_clock::now();
+				for (int s = 0; s < kSteps; ++s)
+				{
+					o.timer = timers[s];
+					Assert::IsTrue(splitter.Step(gpu, dispatch, plane, a.component, cu, scale, B, law, o, static_cast<uint32_t>(s)),
+						Wide(splitter.LastError()).c_str());
+				}
+				pl_gpu_finish(gpu);
+				const double wms = Ms(std::chrono::steady_clock::now() - t0);
+				double passMs[kSteps] = {}, sumMs = 0;
+				for (int s = 0; s < kSteps; ++s)
+				{
+					uint64_t ns, sum = 0;
+					while ((ns = pl_timer_query(gpu, timers[s])) != 0) sum += ns;
+					passMs[s] = static_cast<double>(sum) / 1.0e6;
+					sumMs += passMs[s];
+				}
+				if (!warming)
+				{
+					for (int s = 0; s < kSteps; ++s) perPass[s].push_back(passMs[s]);
+					total.push_back(sumMs);
+					wall.push_back(wms);
+				}
+			}
+			const std::string tag = std::string("B12 owner fill ") + a.name + Fmt(" %.0fx%.0f B %.0f Full", a.w, a.h, B);
+			for (int s = 0; s < kSteps; ++s)
+			{
+				const Stat st = StatOf(perPass[s]);
+				LogLine(tag + " pass " + std::to_string(s) + " " + kPassName[s] + Fmt(": gpu ms mean %.4f p95 %.4f max %.4f", st.mean, st.p95, st.peak));
+			}
+			const Stat tt = StatOf(total), ww = StatOf(wall);
+			Assert::IsTrue(std::isfinite(tt.mean) && tt.mean > 0.0, L"GPU total mean ms must be finite and positive");
+			LogLine(tag + Fmt(" TOTAL (%.0f frames): gpu ms mean %.4f p95 %.4f max %.4f", timed, tt.mean, tt.p95, tt.peak) +
+				Fmt("; wall ms (7 steps + finish) mean %.4f p95 %.4f max %.4f", ww.mean, ww.p95, ww.peak));
+			for (int s = 0; s < kSteps; ++s) pl_timer_destroy(gpu, &timers[s]);
+			splitter.Release(gpu);
+
+			// The production entry: Compute through a fill's GPU context (seven textures allocated per fill), wall per fill.
+			{
+				Vpv::Skeleton::OwnerGpuDevice device(gpu);
+				const GrainSplit::Gpu::ContextShapes shapes = GrainSplit::Gpu::ContextShapesOf(a.w, a.h, B, law);
+				std::vector<double> ctxWall;
+				for (int f = -kWarm; f < timed; ++f)
+				{
+					const auto t0 = std::chrono::steady_clock::now();
+					{
+						VpSkeleton::OwnerGpuContext ctx(&device, shapes.Bytes());
+						GrainSplit::Gpu::Splitter cs;
+						GrainSplit::Gpu::ContextHold hold;
+						Assert::IsTrue(cs.Compute(ctx, plane, a.component, cu, scale, B, law, static_cast<uint64_t>(f + kWarm + 1), hold,
+							0, 0, 0, 0, a.chroma), Wide(cs.LastError()).c_str());
+						pl_gpu_finish(gpu);
+					}
+					device.FlushReleases();
+					if (f >= 0) ctxWall.push_back(Ms(std::chrono::steady_clock::now() - t0));
+				}
+				const Stat cw = StatOf(ctxWall);
+				LogLine(tag + Fmt(" context entry (allocate + 7 passes + finish): wall ms mean %.4f p95 %.4f max %.4f", cw.mean, cw.p95, cw.peak));
+				device.Release();
 			}
 			pl_tex_destroy(gpu, &plane);
 		}
