@@ -62,6 +62,9 @@ namespace SchedulerNeverDropsTestsNs
 	using Vpv::Skeleton::SkeletonModule;
 	using VpSkeleton::SourceFrameView;
 
+	// OD 11-29 (1): analysis_lane is off by default; these tests exercise the lane, so each states analysis_lane=on.
+	const char* const kLaneOn = "[vpv.skeleton]\nanalysis_lane=on\n";
+
 	struct TempCfg
 	{
 		std::string path;
@@ -189,8 +192,9 @@ namespace SchedulerNeverDropsTestsNs
 				const uint64_t periodUs = static_cast<uint64_t>(std::llround(periodMs * 1000.0));
 				uint64_t clockUs = 1000000ull;
 
-				// True default config: NO analysis_lane=on, NO resync_event=on, NO frame_analysis_store=on.
-				TempCfg cfg("");
+				// OD 11-29 (1): analysis_lane is off by default, so the lane is switched on explicitly; still NO
+				// resync_event=on and NO frame_analysis_store=on (P-11 raises both demands from the lane alone).
+				TempCfg cfg("[vpv.skeleton]\nanalysis_lane=on\n");
 				SkeletonModule sk(cfg.Loader(), [&clockUs]() { return clockUs; });
 				VpSkeleton::CardProfile card;   // unit test has no render device: supply a card profile with room for the lane (cf. SkeletonModuleTests)
 				card.vramBudgetBytes = 1ull << 30;
@@ -456,17 +460,17 @@ namespace SchedulerNeverDropsTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OriginalPathwayStartsZeroThreadsAndZeroDemand)
 		{
-			// Verify hard default boundaries on Settings (analysis_lane=On; camera_link=Off; skeleton_gpu_gap=Off).
+			// Verify hard default boundaries on Settings (analysis_lane=Off per OD 11-29 (1); camera_link=Off; skeleton_gpu_gap=Off).
 			{
 				const Vpv::Skeleton::Settings defaults;
-				Assert::IsTrue(defaults.lane.mode == VpSkeleton::LaneSettings::Mode::On, L"S-3a: analysis_lane defaults ON");
+				Assert::IsTrue(defaults.lane.mode == VpSkeleton::LaneSettings::Mode::Off, L"OD 11-29 (1): analysis_lane defaults OFF");
 				Assert::IsTrue(defaults.camera == Vpv::Skeleton::CameraLinkMode::Off, L"hard boundary: camera_link stays OFF");
 				Assert::IsTrue(defaults.gpuGap == Vpv::Skeleton::GpuGapMode::Off, L"hard boundary: skeleton_gpu_gap stays OFF");
 			}
 
 			// Case A: SettingsApplied(code=1 Original) BEFORE GpuCreated (regression pin for raiseBlocked).
 			{
-				TempCfg cfg("");
+				TempCfg cfg(kLaneOn);
 				SkeletonModule sk(cfg.Loader());
 				ResyncExtension resync;
 				FakeRenderer rend;
@@ -551,7 +555,7 @@ namespace SchedulerNeverDropsTestsNs
 				Assert::IsFalse(rend.resync.Driving());
 			}
 			{
-				TempCfg onCfg("");
+				TempCfg onCfg(kLaneOn);
 				SkeletonModule skOn(onCfg.Loader());
 				ResyncExtension resync;
 				FakeRenderer rend;
@@ -578,7 +582,7 @@ namespace SchedulerNeverDropsTestsNs
 
 			auto runCycle = [&](int cycle, bool underLoad)
 			{
-				TempCfg cfg("");
+				TempCfg cfg(kLaneOn);
 				SkeletonModule sk(cfg.Loader());
 				ResyncExtension resync;
 				FakeRenderer rend;
@@ -702,7 +706,7 @@ namespace SchedulerNeverDropsTestsNs
 		TEST_METHOD(BundleRebuildClearsCodingEvidenceGpuRegistryL03)
 		{
 			uint64_t clockUs = 1000000ull;
-			TempCfg cfg("");
+			TempCfg cfg(kLaneOn);
 			SkeletonModule sk(cfg.Loader(), [&clockUs]() { return clockUs; });
 			sk.SetWorkerThreadsForTesting(false);
 			ResyncExtension resync;
@@ -797,7 +801,7 @@ namespace SchedulerNeverDropsTestsNs
 		TEST_METHOD(FrameSealEra1PreservesMemoAndGpuRegistryWhileEra2ClearsHost)
 		{
 			uint64_t clockUs = 1000000ull;
-			TempCfg cfg("");
+			TempCfg cfg(kLaneOn);
 			SkeletonModule sk(cfg.Loader(), [&clockUs]() { return clockUs; });
 			sk.SetWorkerThreadsForTesting(false);
 			ResyncExtension resync;

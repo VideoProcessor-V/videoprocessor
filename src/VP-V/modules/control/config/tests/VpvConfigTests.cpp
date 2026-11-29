@@ -2275,10 +2275,10 @@ namespace
 		Vpv::Skeleton::Settings origSkel{};
 		origSkel.originalPathway = true;
 		const Vpv::Camera::CameraSettings camDefaults{};
-		require(skelDefaults.lane.mode == VpSkeleton::LaneSettings::Mode::On && skelDefaults.LaneWanted() &&
+		require(skelDefaults.lane.mode == VpSkeleton::LaneSettings::Mode::Off && !skelDefaults.LaneWanted() &&
 			!origSkel.LaneWanted() &&
 			skelDefaults.camera == Vpv::Skeleton::CameraLinkMode::Off && !skelDefaults.CameraWanted(),
-			"Vpv::Skeleton::Settings defaults must enable analysis_lane ON (off on Original pathway) while keeping camera_link OFF");
+			"Vpv::Skeleton::Settings defaults must keep analysis_lane OFF (OD 11-29 (1); off on Original pathway) and camera_link OFF");
 		require(!camDefaults.model && !camDefaults.aheadFit && !camDefaults.AnySet(),
 			"Vpv::Camera::CameraSettings defaults must keep camera_model and camera_ahead_fit OFF");
 		const std::vector<std::pair<const char*, std::string>> expected = {
@@ -7030,31 +7030,31 @@ namespace
 				QCoreApplication::processEvents();
 			}
 
-			// 3. analysis_lane default ON + unified OverloadArbiter + explicit 'off' override round-trip.
+			// 3. analysis_lane default OFF (OD 11-29 (1)) + explicit 'on' (unified OverloadArbiter) round-trip.
 			auto* analysisLane = control<QComboBox>(window, Vpv::ObjectName("expert.analysis_lane"));
 			require(analysisLane->currentIndex() == 0 && analysisLane->currentData().toString().isEmpty(),
 				"W6-4a: expert.analysis_lane starts on default unset index 0");
-			require(analysisLane->itemText(0).contains(QStringLiteral("On (default"), Qt::CaseInsensitive) &&
-				analysisLane->itemText(0).contains(QStringLiteral("OverloadArbiter")),
-				("W6-4a: expert.analysis_lane default item must reflect On + OverloadArbiter, got: " + S(analysisLane->itemText(0))).c_str());
+			require(analysisLane->itemText(0).contains(QStringLiteral("Off (default"), Qt::CaseInsensitive),
+				("OD 11-29 (1): expert.analysis_lane default item must read Off (default), got: " + S(analysisLane->itemText(0))).c_str());
 			require(analysisLane->toolTip().contains(QStringLiteral("OverloadArbiter")) &&
 				analysisLane->toolTip().contains(QStringLiteral("Original pathway")),
 				"W6-4a: expert.analysis_lane tooltip must document OverloadArbiter and Original pathway");
-			const int laneOffIdx = analysisLane->findData(QStringLiteral("off"));
-			require(laneOffIdx > 0, "W6-4a: expert.analysis_lane must offer an explicit 'off' choice");
+			const int laneOnIdx = analysisLane->findData(QStringLiteral("on"));
+			require(laneOnIdx > 0 && analysisLane->itemText(laneOnIdx).contains(QStringLiteral("OverloadArbiter")),
+				"OD 11-29 (1): expert.analysis_lane must offer an explicit 'on' choice (OverloadArbiter)");
 
-			// 4. Overview Live Pipeline Status reflects live analysis_lane (OverloadArbiter) & 12-bit scene detection.
+			// 4. Overview Live Pipeline Status reflects live analysis_lane (Off by default) & 12-bit scene detection.
 			auto* pathwayStatus = control<QLabel>(window, Vpv::ObjectName("overview.status.pathway"));
-			require(pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")) &&
+			require(pathwayStatus->text().contains(QStringLiteral("Analysis lane <b>Off</b>")) &&
+				!pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")) &&
 				pathwayStatus->text().contains(QStringLiteral("12-bit active")),
-				("W6-4a: Overview status must show OverloadArbiter and 12-bit scene detection on VP-V, got: " + S(pathwayStatus->text())).c_str());
+				("OD 11-29 (1): Overview status must show the lane Off by default and 12-bit scene detection on VP-V, got: " + S(pathwayStatus->text())).c_str());
 
-			// Negative control: switching analysis_lane -> off updates Overview status away from OverloadArbiter.
-			analysisLane->setCurrentIndex(laneOffIdx);
+			// Positive control: switching analysis_lane -> on updates Overview status to OverloadArbiter.
+			analysisLane->setCurrentIndex(laneOnIdx);
 			QCoreApplication::processEvents();
-			require(!pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")) &&
-				pathwayStatus->text().contains(QStringLiteral("Analysis lane <b>Off</b>")),
-				("W6-4a negative control: setting analysis_lane=off must reflect Off on Overview status, got: " + S(pathwayStatus->text())).c_str());
+			require(pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")),
+				("W6-4a positive control: setting analysis_lane=on must reflect On (OverloadArbiter) on Overview status, got: " + S(pathwayStatus->text())).c_str());
 
 			// Negative control: switching to Original pathway shows Off (Original pathway) for both.
 			auto* pathway = control<QComboBox>(window, Vpv::ObjectName("pathway"));
@@ -7113,22 +7113,22 @@ namespace
 				interpAlwaysRadio->toolTip().contains(QStringLiteral("24/25/29.97/30p")), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
 				"W6-4a: interpolation combo and Always radio tooltips must document Q-9 24/25/29.97/30p");
 
-			// Persist explicit analysis_lane = off and verify clean reload.
+			// Persist explicit analysis_lane = on and verify clean reload.
 			save(window);
 		}
 		{
 			ConfigFile saved;
 			std::string v;
-			require(saved.Load(path.toStdString()), "W6-4a: reload saved explicit analysis_lane=off");
-			require(saved.TryGetString("vpv.skeleton", "analysis_lane", v) && v == "off",
-				"W6-4a: explicit analysis_lane=off must save to [vpv.skeleton]");
+			require(saved.Load(path.toStdString()), "W6-4a: reload saved explicit analysis_lane=on");
+			require(saved.TryGetString("vpv.skeleton", "analysis_lane", v) && v == "on",
+				"W6-4a: explicit analysis_lane=on must save to [vpv.skeleton]");
 			requireVpReads(path);
 
 			ConfigEditorWindow reopened(path, 0, true);
 			QCoreApplication::processEvents();
 			auto* reopenedLane = control<QComboBox>(reopened, Vpv::ObjectName("expert.analysis_lane"));
-			require(reopenedLane->currentData().toString() == QStringLiteral("off"),
-				"W6-4a: explicit analysis_lane=off must reload cleanly into expert.analysis_lane");
+			require(reopenedLane->currentData().toString() == QStringLiteral("on"),
+				"W6-4a: explicit analysis_lane=on must reload cleanly into expert.analysis_lane");
 		}
 	}
 }

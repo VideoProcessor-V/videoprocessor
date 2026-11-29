@@ -381,7 +381,7 @@ namespace AnalysisLaneTestsNs
 		TEST_METHOD(ParseKeys)
 		{
 			LaneSettings s;
-			Assert::IsTrue(s.mode == LaneSettings::Mode::On && s.chunkUs == 0 && s.testWaitUs == 0, L"defaults (W6-1 S-3a: analysis_lane default on)");
+			Assert::IsTrue(s.mode == LaneSettings::Mode::Off && s.chunkUs == 0 && s.testWaitUs == 0, L"defaults (OD 11-29 (1): analysis_lane default off)");
 			Assert::IsTrue(s.deterministic == LaneSettings::Det::Auto && s.walk == VpLaneProducts::WalkSource::Original, L"defaults 2");
 			Assert::IsTrue(s.Parse("analysis_lane", "shadow") && s.mode == LaneSettings::Mode::Shadow, L"shadow");
 			Assert::IsTrue(s.Parse("analysis_lane", "ON") && s.mode == LaneSettings::Mode::On, L"on, case-insensitive");

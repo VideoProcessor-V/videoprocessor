@@ -368,10 +368,9 @@ namespace SkeletonModuleTestsNs
 		TEST_METHOD(DefaultsAreOff)
 		{
 			const Vpv::Skeleton::Settings s = ParseText("[general]\nx=1\n");
-			Assert::IsTrue(s.lane.mode == VpSkeleton::LaneSettings::Mode::On);
+			Assert::IsTrue(s.lane.mode == VpSkeleton::LaneSettings::Mode::Off);
 			Assert::IsTrue(s.camera == Vpv::Skeleton::CameraLinkMode::Off);
-			Assert::IsTrue(s.LaneWanted());
-			Assert::IsFalse(s.CameraWanted());
+			Assert::IsFalse(s.LaneWanted() || s.CameraWanted());
 			Assert::IsTrue(s.laneProblems.empty() && s.cameraProblems.empty());
 		}
 
@@ -391,7 +390,7 @@ namespace SkeletonModuleTestsNs
 		{
 			const Vpv::Skeleton::Settings s = ParseText("[vpv.skeleton]\nanalysis_lane=banana\nanalysis_lane_chunk_us=x\n"
 				"analysis_lane_deterministic=maybe\ncamera_link=sideways\n");
-			Assert::IsTrue(s.lane.mode == VpSkeleton::LaneSettings::Mode::On);
+			Assert::IsTrue(s.lane.mode == VpSkeleton::LaneSettings::Mode::Off);
 			Assert::AreEqual<uint32_t>(0, s.lane.chunkUs);
 			Assert::IsTrue(s.lane.deterministic == VpSkeleton::LaneSettings::Det::Auto);
 			Assert::IsTrue(s.camera == Vpv::Skeleton::CameraLinkMode::Off);
@@ -455,8 +454,7 @@ namespace SkeletonModuleTestsNs
 		TEST_METHOD(AnUnreadableFileMeansDefaults)
 		{
 			const Vpv::Skeleton::Settings s = Vpv::Skeleton::Load([](ConfigFile&) { return false; });
-			Assert::IsTrue(s.LaneWanted());
-			Assert::IsFalse(s.CameraWanted());
+			Assert::IsFalse(s.LaneWanted() || s.CameraWanted());
 		}
 
 		// A2 / OD 11-29 (1), restoring OD 11-11: analysis_lane is OFF by default until camera acceptance, on the
