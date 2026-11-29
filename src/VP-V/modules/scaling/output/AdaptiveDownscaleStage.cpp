@@ -183,8 +183,8 @@ namespace AdaptiveDownscaleStage
 			{
 				safe = AdaptiveDownscale::DefaultAliasSafeFilter();
 				note += std::string(note.empty() ? "" : "; ") + "upscale_safe '" + a.upscaleSafe +
-					"' is not an alias-safe kernel: hermite used";
-				safeName = "hermite";
+					"' is not an alias-safe kernel: " + ScalerKernels::kDefaultAliasSafeToken + " used";
+				safeName = ScalerKernels::kDefaultAliasSafeToken;
 			}
 		}
 

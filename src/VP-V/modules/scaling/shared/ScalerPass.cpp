@@ -45,13 +45,13 @@ namespace ScalerKernels
 			(s.kind == Kind::Bicubic && std::fabs(s.B - 1.0 / 3.0) < 1e-9 && std::fabs(s.C - 1.0 / 3.0) < 1e-9);
 	}
 
+	// Opus review 2026-11-29 M-2 (rule 24): the ONE definition of the soft default; the route (Route4k::DefaultSafeFilter), the end
+	// placement (AdaptiveDownscale::Upscale::safeFilter, DefaultAliasSafeFilter) and the settings defaults all read it.
 	Spec DefaultAliasSafe()
 	{
 		Spec s;
-		s.kind = Kind::Hermite;
-		s.radius = 2;
-		s.B = 0.0;
-		s.C = 0.0;
+		const bool parsed = ParseToken(kDefaultAliasSafeToken, s);
+		(void)parsed;   // a table token by construction (ScalerSoftDefaultIsOneTokenForEveryPlacement)
 		return s;
 	}
 }

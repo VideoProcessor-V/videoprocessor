@@ -82,15 +82,7 @@ namespace Route4k
 		return s;
 	}
 
-	inline ScalerKernels::Spec DefaultSafeFilter()
-	{
-		ScalerKernels::Spec s;
-		s.kind = ScalerKernels::Kind::Hermite;
-		s.radius = 2;
-		s.B = 0.0;
-		s.C = 0.0;
-		return s;
-	}
+	inline ScalerKernels::Spec DefaultSafeFilter() { return ScalerKernels::DefaultAliasSafe(); }   // the one soft default (M-2)
 
 	// The N6 standard chroma kernel (Catmull-Rom) for the route's subsampled planes (audit H2).
 	inline ScalerKernels::Spec ChromaFilter()

@@ -1202,7 +1202,7 @@ namespace VpvRendererSettings
 		settings.adaptiveUpscale = false;                  // key=adaptive_upscale
 		settings.upscaleRoute = "off";                     // key=upscale_route
 		settings.upscaleSharp = "lanczos3";                // key=upscale_sharp
-		settings.upscaleSafe = "hermite";                  // key=upscale_safe
+		settings.upscaleSafe = ScalerKernels::kDefaultAliasSafeToken;   // key=upscale_safe (the one soft default; the hybrid is off here)
 		settings.upscaleRouteTarget = "3840x2160";         // key=upscale_route_target
 		settings.upscaleSharpAntiring = 0.5;               // key=upscale_sharp_antiring
 		settings.ssimBitrateAware = false;                 // key=ssim_bitrate_aware

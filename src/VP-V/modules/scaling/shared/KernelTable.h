@@ -127,8 +127,8 @@ namespace ScalerKernels
 	// hermite. The sharp kernels (Lanczos, ewa_lanczossharp) are not.
 	bool IsAliasSafeKind(const Spec& s);
 
-	// The default alias-safe branch kernel (upscale_safe = hermite until M2a picks; refs/123 N6), both placements.
-	Spec DefaultAliasSafe();
+	constexpr const char* kDefaultAliasSafeToken = "hermite";   // THE soft default token (opus review M-2): every holder reads it
+	Spec DefaultAliasSafe();   // = ParseToken(kDefaultAliasSafeToken), both placements (ScalerPass.cpp)
 
 	// (ParseToken / IsAliasSafeKind / DefaultAliasSafe are defined in ScalerPass.cpp: no function body here compiles in a
 	// Bill translation unit, tools/check_hook_gating.py tu.)

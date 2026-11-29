@@ -114,7 +114,7 @@ namespace AdaptiveDownscale
 		// upscale_sharp = the SHARP branch (the main scaler through the VP-V override of Bill's `upscaler`), upscale_safe = the
 		// ALIAS-SAFE ScalerPass, upscale_sharp_antiring = the sharp branch's anti-ringing. Filled by VpvRendererSettings.
 		std::string upscaleSharp = "lanczos3";
-		std::string upscaleSafe = "hermite";
+		std::string upscaleSafe = ScalerKernels::kDefaultAliasSafeToken;
 		double upscaleSharpAntiring = 0.5;
 	};
 
@@ -310,7 +310,7 @@ namespace AdaptiveDownscale
 	// blend writes the grain term into alpha for SSimSuperRes's final pass
 	// (its vp_grain_strength), which scales its correction by it and writes
 	// alpha back to 1.
-	// The default alias-safe branch kernel (upscale_safe = hermite until M2a picks; refs/123 N6): ScalerKernels::DefaultAliasSafe.
+	// The default alias-safe branch kernel: ScalerKernels::DefaultAliasSafe (the one soft default, opus review M-2).
 	ScalerKernels::Spec DefaultAliasSafeFilter();
 
 	struct Upscale
@@ -331,7 +331,7 @@ namespace AdaptiveDownscale
 		// Mitchell or hermite) from the PRE_KERNEL picture; never the downscale's polar / Lanczos faithful branch. The one-axis form
 		// keeps the faithful 1-D Lanczos (doc 115 C32). The SHARP branch is libplacebo's main scaler, overridden from upscale_sharp
 		// by the stage (AdaptiveDownscaleStage::ApplyLight).
-		ScalerKernels::Spec safeFilter{ ScalerKernels::Kind::Hermite, 2, 0.0, 0.0 };   // == DefaultAliasSafeFilter()
+		ScalerKernels::Spec safeFilter = ScalerKernels::DefaultAliasSafe();   // the one soft default (M-2)
 		float safeAntiring = 0.5f;
 		// The bitrate term b of HybridBlend::Weight (BitrateScale of the shared quality reading; 1 = clean), its own term since
 		// 2026-11-28 (it was folded into wBase; the product is the same).
