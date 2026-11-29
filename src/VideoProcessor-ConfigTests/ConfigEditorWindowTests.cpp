@@ -15,7 +15,6 @@ int RunLedDrivePageTests(const std::function<int(const char*, const std::functio
     const std::function<void(bool, const char*)>& require, const std::function<void(ConfigEditorWindow&)>& save);   // VPV-HOOK
 int WriteConfigIdentity(const QString& outPath, const QStringList& extraFiles);   // VPV-HOOK identity kit (ConfigIdentityDump.cpp)
 #include <VP-V/config/VpvConfigProviders.h>   // VPV-HOOK
-#include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>   // VPV-HOOK: the coverage scan's VP-V row binding
 #include "../VideoProcessor-Config/ToneChartPanel.h"
 #include <QElapsedTimer>
 #include <QImage>
@@ -11316,66 +11315,23 @@ void testEverySchemaKeyHasAConfigControl()
     require(RendererValidatedKeys().size() > 100, "the renderer validators' keys were not found");
     const std::map<std::string, const char*>& allowList = CoverageAllowList();
 
-    // VPV-HOOK (TD-SET-3, rule 32): VP-V settings live on VP-V's master page, never on Bill's pages, so a VP-V-only
-    // renderer key has no "config.vprenderer.<key>" control. A VP-V page row "vpv.<unit>.<key>" covers it only when
-    // it IS that unit's tier-table toggle (Vpv::TierTable(): the row AddToggleRow binds to <key> of the picked
-    // [vprenderer.*] profile): a combo whose items are exactly "Default" (no value) then the toggle's values, in
-    // order. Name similarity alone never counts; a key with neither control still fails below.
-    auto vpvBoundToggle = [&window](const std::string& key) -> bool
-    {
-        for (const Vpv::Unit& unit : Vpv::TierTable().units)
-            for (const Vpv::Toggle& toggle : unit.toggles)
-            {
-                if (key != toggle.key) continue;
-                auto* combo = window.findChild<QComboBox*>(QStringLiteral("vpv.%1.%2")
-                    .arg(QString::fromLatin1(unit.id), QString::fromLatin1(toggle.key)));
-                if (!combo || combo->count() != static_cast<int>(toggle.values.size()) + 1 ||
-                    !combo->itemData(0).toString().isEmpty())
-                    continue;
-                bool same = true;
-                for (size_t i = 0; i < toggle.values.size(); ++i)
-                    same = same && combo->itemData(static_cast<int>(i) + 1).toString() == QString::fromLatin1(toggle.values[i]);
-                if (same) return true;
-            }
-        return false;
-    };
-    auto isCovered = [&](const CoverageSource& source, const std::string& key, std::string& elsewhere) -> bool
-    {
-        const auto found = controlSections.find(key);
-        bool covered = false;
-        if (found != controlSections.end())
-            for (const std::string& section : found->second)
-            {
-                bool inSource = false;
-                for (const std::string& prefix : source.sections)
-                    if (section == prefix || section.rfind(prefix + ".", 0) == 0) inSource = true;
-                if (inSource) covered = true;
-                else elsewhere += (elsewhere.empty() ? "" : ",") + section;
-            }
-        const bool rendererProfile = std::find(source.sections.begin(), source.sections.end(), "vprenderer") != source.sections.end();
-        return covered || (rendererProfile && vpvBoundToggle(key));
-    };
-    // Negative cases: the mapping is no weaker than before. A key with no control, and a decoy named like a VP-V row
-    // but bound to no tier-table toggle, both stay uncovered.
-    {
-        const CoverageSource probe{ "renderer", { "vprenderer" }, {} };
-        std::string ignored;
-        require(!isCovered(probe, "td_no_such_setting", ignored), "coverage scan: a key with no control counted as covered");
-        auto* decoy = new QComboBox(&window);
-        decoy->setObjectName(QStringLiteral("vpv.repair.td_decoy_setting"));
-        decoy->addItem(QStringLiteral("Default"), QString());
-        require(!isCovered(probe, "td_decoy_setting", ignored), "coverage scan: a vpv.* name with no tier-table binding counted as covered");
-        delete decoy;
-        require(vpvBoundToggle("td_solver"), "coverage scan: the bound Temporal detail toggle vpv.repair.td_solver was not found");
-    }
-
     std::set<std::string> usedAllowList;
     std::vector<std::string> missing;
     for (const CoverageSource& source : sources)
         for (const std::string& key : source.keys)
         {
+            const auto found = controlSections.find(key);
+            bool covered = false;
             std::string elsewhere;
-            const bool covered = isCovered(source, key, elsewhere);
+            if (found != controlSections.end())
+                for (const std::string& section : found->second)
+                {
+                    bool inSource = false;
+                    for (const std::string& prefix : source.sections)
+                        if (section == prefix || section.rfind(prefix + ".", 0) == 0) inSource = true;
+                    if (inSource) covered = true;
+                    else elsewhere += (elsewhere.empty() ? "" : ",") + section;
+                }
             const std::string id = std::string(source.name) + ":" + key;
             if (allowList.count(id)) { usedAllowList.insert(id); continue; }
             if (!covered)
