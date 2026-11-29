@@ -238,6 +238,10 @@ namespace
 		double sigmaBase = 0.0;
 		int bandMask = 7;
 		double hGrainK = 0.0;
+		// +l4: the engine's Layer-4 output grain rule on the oracle output (TdGuardPort::Evaluate, the shared 0.98 RMS bar), with
+		// the strict target = the RECEIVED fine band of each 16-px cell (the engine's !splitActive form) and a hard per-cell
+		// add-back of frac x (H_in - H_out) on the U2 H band. Lead 3, 11-29: the faithful ceiling under the engine's own guard.
+		bool l4 = false;
 		bool CustomSplit() const { return sigmaFine > 0.0 || sigmaBase > 0.0; }
 	};
 
@@ -557,6 +561,33 @@ namespace
 				}
 				out.v[p] = cur.recvY.v[p] + sumDelta;
 			}
+		}
+		if (o.l4)
+		{
+			const ActiveRect full = ActiveRect::Full(w, h);
+			const auto inB = cache.Bands(cur.idx, 1, cur.recvY);
+			const ThreeBandPlanes outB = DecomposeActiveBands(out, full, nullptr);
+			for (int cy = 0; cy < ch; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					const int x0 = cx * cellPx, x1 = (std::min)(w, x0 + cellPx), y0 = cy * cellPx, y1 = (std::min)(h, y0 + cellPx);
+					double inE = 0.0, outE = 0.0; size_t n = 0;
+					for (int y = y0; y < y1; ++y)
+						for (int x = x0; x < x1; ++x)
+						{
+							const size_t p = static_cast<size_t>(y) * w + x;
+							inE += inB->H.v[p] * inB->H.v[p]; outE += outB.H.v[p] * outB.H.v[p]; ++n;
+						}
+					if (n == 0) continue;
+					const TdGuardPort::Decision d = TdGuardPort::Evaluate(inE / n, outE / n, nullptr);
+					if (!d.violated || d.addBackFraction <= 0.0) continue;
+					for (int y = y0; y < y1; ++y)
+						for (int x = x0; x < x1; ++x)
+						{
+							const size_t p = static_cast<size_t>(y) * w + x;
+							out.v[p] += d.addBackFraction * (inB->H.v[p] - outB.H.v[p]);
+						}
+				}
 		}
 		return out;
 	}
@@ -1158,6 +1189,7 @@ namespace
 		else if (m == "bLM") a.oo.bandMask = 3;
 		else if (m == "bLMH") a.oo.bandMask = 7;
 		else if (m.size() > 2 && m.rfind("hg", 0) == 0) a.oo.hGrainK = std::atof(m.c_str() + 2);
+		else if (m == "l4") a.oo.l4 = true; // oracle arms: the engine's Layer-4 grain rule on the oracle output (checked in MakeArm)
 		else if (m == "gt") a.gt = true; // dump the output luma of the grain tiles (<out>\grain_regions.txt) per window frame
 #ifdef TD_HAS_FABLE
 		else if (m == "fable" || m == "fableFull" || m == "fableMin")
@@ -1274,7 +1306,7 @@ namespace
 			if (!ApplyConfigModifier(m, a)) return false;
 			if (a.kind == ArmKind::OracleConvex && (m == "k2" || m == "k3")) a.oo.kappa = a.cfg.pixelBoundKappa;
 		}
-		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0;
+		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4;
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
 		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
 		if (a.oo.CustomSplit())
