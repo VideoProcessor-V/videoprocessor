@@ -1007,6 +1007,33 @@ namespace TdV2
 		bool enableInnovationBidir = true;
 		bool enableCadenceLock = true;
 
+		// TD-ROLES (brief F) lock repairs. Every field at its default reproduces the Pass-4 lock and detector
+		// byte for byte; the Config / VP-V key comes later through TdV2Config.h.
+		// 1. Harmonic-family resolution (ForensicGopCadenceLock::SelectHarmonicWinner): the period family is the
+		//    best-fitting phase-mean model (BIC), refined to a multiple kP only when kP's peak phase is significantly
+		//    above the other phases that P's peak phase folds together (a base layer every 8 with a layer-1 frame at 4
+		//    locks 8, not 4 or 2; 16 over a true 8 never wins). The lock's gates also read the intrinsic cues (aligned
+		//    sharpness, AC sparsity): a phase they contradict is never a peak or secondary phase (the frame after a P,
+		//    an AV1 layer-1 frame), and every P >= 6 searches its secondary phase (3+5 inside 8).
+		bool enableHarmonicPeriodResolution = false;
+		// 2. Hysteresis: the held lock is replaced only after it has lost this many consecutive recomputes (to any
+		//    other period / phase, or to no lock). 0 = off (the winner of each recompute is adopted at once).
+		int cadenceLockHysteresis = 0;
+		// 3. History length of the lock in unique frames (past only, no latency). Clamped to [32, 128]; 32 = Pass 4.
+		//    64 = 4 full cycles of the longest candidate period (16), 128 = 8 cycles (the measured operating point);
+		//    56 bytes per sample (128 -> 7 KiB per stream).
+		int cadenceHistorySamples = 32;
+		// 4. Cadence arbitration of window Peaks while a lock with statistics is held (TdV2FrameRoleDetector):
+		//    - a frame on a locked peak phase (primary or secondary) that is not a valley is a Peak (no window-median
+		//      condition), and the AlignedSharpness veto (a lagging running-sum trend signal) does not remove it;
+		//    - a window Peak off the locked peak phases is demoted to Reference unless it is cue-strong (its score reaches
+		//      the locked primary phase's mean minus one SD). Cue-strong off-cadence peaks are never demoted.
+		bool enableCadencePeakArbitration = false;
+		// 5. IDR without a cut: a frame whose clean innovation resets (ratio to the window median >=
+		//    kIdrInnovationResetFactor) and that is the window's top score is seeded as a Peak, like the U7 post-cut
+		//    seed, without clearing or re-anchoring the lock history.
+		bool enableInnovationResetSeed = false;
+
 		static ForensicPeakV2Config FromConfig(const Config& cfg)
 		{
 			ForensicPeakV2Config c;
@@ -1664,6 +1691,11 @@ namespace TdV2
 		int LockedPhase() const { return lockedPhase_; }
 		int SecondaryPhase() const { return secondaryPhase_; }
 		double LockSeparationZ() const { return lockSeparationZ_; }
+		// TD-ROLES: lock statistics for cadence arbitration (valid when LockPeakMean() >= 0). Not computed yet.
+		double LockPeakMean() const { return -1.0; }
+		double LockValleyMean() const { return -1.0; }
+		double LockPeakSd() const { return 0.0; }
+		uint64_t HeldDecisions() const { return 0; }
 		bool IsFadeSuspended() const { return fadeSuspended_; }
 		uint64_t UniqueFrameIndex() const { return uniqueFrameIndex_; }
 
@@ -2005,6 +2037,11 @@ namespace TdV2
 		int forensicActiveCueCount = 0;
 		double alignedSharpnessScore = -1.0;
 		bool hasAlignedSharpness = false;
+		// TD-ROLES: the raw AC-sparsity cue pi0 in [0, 1] (-1 = absent), kept for the cadence lock's intrinsic-cue tests.
+		// Set by ApplyForensicSignals (CPU cues or the GPU summary hook); never changes the composite score.
+		double acSparsityPi0 = -1.0;
+		// TD-ROLES: the raw bidirectional-asymmetry cue in [0, 1] (-1 = absent), for the lock's harmonic refinement only.
+		double bidirAsymmetryRatio = -1.0;
 		GpuForensicSummaryHook gpuForensicSummary{}; // L1: optional zero-copy GPU forensic summary + P10g grid hook
 		int sourceBits = 10;
 
@@ -2186,6 +2223,9 @@ namespace TdV2
 		int lockedSecondaryPhase = -1;
 		bool postCutIFrameSeeded = false;
 		bool cadencePromotedPeak = false;
+		// TD-ROLES (default-inert): a window Peak demoted off the locked cadence; an IDR seeded by the innovation reset.
+		bool cadenceDemotedPeak = false;
+		bool innovationResetSeeded = false;
 	};
 
 	class TdV2FrameRoleDetector
