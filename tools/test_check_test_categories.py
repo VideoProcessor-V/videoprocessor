@@ -120,5 +120,67 @@ class MostSpecificEntryWins(unittest.TestCase):
         self.assertEqual(L.best_entry(entries, "KindTests", "TheTest")["value"], "TheTe")
         self.assertEqual(L.best_entry(entries, "KindTests", "Other")["value"], "KindTests")
         self.assertIsNone(L.best_entry(entries, "Unrelated", "Other"))
+
+
+class GpuPatternsReadCodeOfTheMethodOnly(unittest.TestCase):
+    """B3 11-29: a GPU pattern counts only in code (and literals) of the method's own body. Before, the body ran to the
+    next test macro over unblanked text, so the next test's header comment or a namespace-level GPU helper after the
+    class marked a CPU method as a GPU test (three self-issued Cpu rows: AmbientSdrLift, CrossfadeMix, DitherNeed)."""
+
+    SRC = r"""
+TEST_CLASS(PlainTests)
+{
+public:
+	TEST_METHOD(CpuBeforeAComment)
+	{
+		int braces = 0; { ++braces; }   // a nested block, and a "}" in a string: "}"
+	}
+	// ---- GPU (WARP unless VP_TEST_GPU=hardware): the next test renders on a TestDeviceParams device ----
+	TEST_METHOD(CpuLastInTheClass)
+	{
+		Assert::IsTrue(true);
+	}
+};
+namespace
+{
+	void Helper() { TargetLutGpuFixture fixture; }
+}
+TEST_CLASS(OtherTests)
+{
+public:
+	TEST_METHOD(ReadsTheEnvironment)
+	{
+		const char* v = std::getenv("VP_TEST_GPU");
+	}
+	TEST_METHOD(MakesADevice)
+	{
+		pl_d3d11_create(log, &params);
+	}
+	/* VP_TEST_GPU in a block comment between bodies: not code */
+	TEST_METHOD(CpuWithABlockComment)
+	{
+		/* TestDeviceParams */ int x = 0;
+	}
+};
+"""
+
+    def scan(self):
+        return {t["method"]: t["gpu"] for t in L.scan_text(self.SRC)}
+
+    def test_a_comment_after_the_body_does_not_make_the_method_gpu(self):
+        self.assertFalse(self.scan()["CpuBeforeAComment"])
+
+    def test_a_helper_after_the_class_does_not_make_the_last_method_gpu(self):
+        self.assertFalse(self.scan()["CpuLastInTheClass"])
+
+    def test_a_comment_inside_the_body_is_not_code(self):
+        self.assertFalse(self.scan()["CpuWithABlockComment"])
+
+    def test_negative_controls_code_and_literals_still_count(self):
+        got = self.scan()
+        self.assertTrue(got["ReadsTheEnvironment"], "a string literal naming VP_TEST_GPU is GPU use")
+        self.assertTrue(got["MakesADevice"], "a device call in the body is GPU use")
+
+
 if __name__ == "__main__":
     unittest.main()

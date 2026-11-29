@@ -108,12 +108,15 @@ def _split_args(text, start):
     return None
 
 
-def blank_comments_and_strings(text):
+def blank_comments_and_strings(text, keep_strings=False):
     """text with every // and /* */ comment and every string / character literal (incl. raw R"d(...)d")
-    blanked to spaces, same length and line breaks. Used only to FIND test macros (TEST_CLASS, TEST_METHOD,
+    blanked to spaces, same length and line breaks. Used to FIND test macros (TEST_CLASS, TEST_METHOD,
     BEGIN_TEST_METHOD_ATTRIBUTE, wrapper calls), so a comment such as "D8_ROW_METHOD(Foo, ...)" or a string
-    holding "TEST_METHOD(X)" adds no phantom test; attribute values and GPU patterns are still read from the
-    unblanked text. A ' between digits (C++14 digit separator, 1'000) is not a literal."""
+    holding "TEST_METHOD(X)" adds no phantom test; attribute values are still read from the unblanked text.
+    keep_strings=True blanks the comments only (literals are still parsed, so a // inside a string is no comment):
+    the GPU patterns are read from that text, so getenv("VP_TEST_GPU") counts but a comment naming VP_TEST_GPU
+    does not (B3 11-29: a comment heading the NEXT test used to mark the method before it as a GPU test).
+    A ' between digits (C++14 digit separator, 1'000) is not a literal."""
     out = list(text)
     n, i = len(text), 0
 
@@ -145,7 +148,8 @@ def blank_comments_and_strings(text):
                 while j < n and text[j] != '"' and text[j] != '\n':
                     j += 2 if text[j] == '\\' else 1
                 j = min(j + 1, n)
-            blank(i - 1 if raw else i, j)
+            if not keep_strings:
+                blank(i - 1 if raw else i, j)
             i = j
         elif ch == "'":
             k = i - 1
@@ -158,7 +162,8 @@ def blank_comments_and_strings(text):
             while j < n and text[j] != "'" and text[j] != '\n':
                 j += 2 if text[j] == '\\' else 1
             j = min(j + 1, n)
-            blank(i, j)
+            if not keep_strings:
+                blank(i, j)
             i = j
         else:
             i += 1
@@ -187,10 +192,30 @@ def strip_defines(text):
     return ''.join(out), wrappers
 
 
+def _method_end(code, pos, end):
+    """End of a TEST_METHOD(Name) { ... } body: one past its matching '}', found in code (comments and literals blanked,
+    so their braces do not count). Code after the body (a namespace-level helper, the next test's header comment) is not
+    the method's (B3 11-29). Falls back to end (the next test macro) when no body brace follows the macro or none closes."""
+    m = re.compile(r'TEST_METHOD\s*\(\s*\w+\s*\)\s*\{').match(code, pos)
+    if not m:
+        return end
+    depth = 0
+    for k in range(m.end() - 1, len(code)):
+        c = code[k]
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return k + 1
+    return end
+
+
 def scan_text(text, path='<text>'):
     """scan_file on source text (see scan_file)."""
     text, wrappers = strip_defines(text)
     code = blank_comments_and_strings(text)   # macro search only: comments and literals add no test
+    gtext = blank_comments_and_strings(text, keep_strings=True)   # GPU patterns: code and literals, never a comment
     events = []  # (pos, kind, name, wrapper spec or None)
     for m in CLASS_RE.finditer(code):
         events.append((m.start(), 'class', m.group(1), None))
@@ -219,7 +244,7 @@ def scan_text(text, path='<text>'):
                 if events[j][1] in ('begin', 'method', 'class'):
                     pre_end = events[j][0]
                     break
-            cls_gpu = name_says_gpu(cls) or bool(GPU_PATTERNS.search(text[pos:pre_end]))
+            cls_gpu = name_says_gpu(cls) or bool(GPU_PATTERNS.search(gtext[pos:pre_end]))
         elif kind == 'begin':
             cat = CAT_RE.search(text, pos, end)
             if cat:
@@ -228,7 +253,7 @@ def scan_text(text, path='<text>'):
             if PLACEHOLDER_RE.match(name):
                 raise ScanError(f'{path}: test method name {name!r} is an ALL-CAPS placeholder (a macro parameter?): '
                                 'a Name~ clause on it would match every test whose name contains it, in any case')
-            body = text[pos:end]
+            body = gtext[pos:_method_end(code, pos, end) if spec is None else end]
             category = spec[1] if spec is not None and spec[1] else attrs.get(name)
             gpu = cls_gpu or bool(GPU_PATTERNS.search(body)) or name_says_gpu(name) or bool(spec is not None and spec[2])
             out.append({'cls': cls, 'method': name, 'category': category, 'gpu': gpu, 'pos': pos})

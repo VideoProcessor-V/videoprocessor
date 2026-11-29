@@ -348,24 +348,10 @@
   },
   {
    "kind": "method",
-   "value": "AmbientSdrLiftTests::AmbientSdrLiftReachesTheCodes",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/colour/display_mapping/tests/AmbientAdaptationTests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
-  },
-  {
-   "kind": "method",
-   "value": "CrossfadeMixTests::CrossfadeFromPathTakesThePictureHooksOnly",
-   "category": "Cpu",
-   "file": "src/VP-V/tests/suite/CrossfadeMixTests.cpp",
-   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
-  },
-  {
-   "kind": "method",
    "value": "DiagnosticsAdapterTests::TestAdapterMatchSelectsAndLogs",
    "category": "Cpu",
    "file": "src/VP-V/modules/control/diagnostics/tests/DiagnosticsAdapterTests.cpp",
-   "note": "Enumerates DXGI adapters only; renders nothing (reviewed)."
+   "note": "Kept exempt, and kept named for what it tests (B3 11-29 review). It needs the adapter list: it reads the first DXGI adapter's description, puts it in VP_TEST_ADAPTER and checks that VpDiagnostics::TestAdapterFromEnvironment picks that same adapter and logs it once. It makes no device and renders nothing, and the WARP adapter (Microsoft Basic Render Driver) always enumerates, so it is safe in the CPU lane. The scanner flags it only because the body calls CreateDXGIFactory1."
   },
   {
    "kind": "methodPrefix",
@@ -576,13 +562,6 @@
    "category": "Cpu",
    "file": "src/VideoProcessor-Test/TemporalPresentationLedgerTests.cpp",
    "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (ledger bookkeeping only)."
-  },
-  {
-   "kind": "method",
-   "value": "DitherNeedTests::StateTrackerDecidesResetOffAndMissingWithoutPlanes",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/output/dither/tests/SigmaDeltaHookTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (pure state tracker)."
   },
   {
    "kind": "method",
