@@ -18,6 +18,8 @@
 // "Faces: not detected (<reason>)", the Ctrl+I / Config status line, and the reader's own "without face protection" note).
 // A frame where the detector RAN and found nothing is NOT an absence: it is a valid product with zero cells (flag kDetectorRan).
 
+#include <VP-V/core/LaneInterfaces.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -97,7 +99,7 @@ namespace FaceMask
 	};
 
 	// ---- network input (CPU reference of the resize; the same buffer feeds the CPU and the DirectML session) ---------------
-	// The network input: the source luma, studio-range analysis codes (SourceFrameView: raw << msbShift = 16-bit), mapped to
+	// The network input: the source luma, studio-range analysis codes (SourceFrameView::MsbAlign = 16-bit), mapped to
 	// 0..255 gray and replicated into the three BGR planes (the subtitle-detector precedent; YuNet's scores on gray-replicated
 	// luma were measured equal to colour within 0.02 on the procedural fixtures, log 10:0x). Area-averaged to the model width
 	// (a multiple of 32, at most maxModelWidth), the height kept to the aspect and padded with black to a multiple of 32.
@@ -126,11 +128,14 @@ namespace FaceMask
 		return true;
 	}
 
-	// `luma` rows of `stride` samples; a sample's 16-bit value is (raw << msbShift). Studio range: 10-bit code 64 -> 0, 940 -> 255.
-	inline bool BuildModelInput(const uint16_t* luma, int srcW, int srcH, int stride, int msbShift, int maxModelWidth, ModelInput& m)
+	// The source view's samples through THE MSB-align law (SourceFrameView::MsbAlign, doc 91 D5; no private shift). Studio range:
+	// 10-bit code 64 -> 0, 940 -> 255.
+	inline bool BuildModelInput(const VpSkeleton::SourceFrameView& v, int maxModelWidth, ModelInput& m)
 	{
-		if (!luma || stride < srcW || !PlanModelInput(srcW, srcH, maxModelWidth, m))
+		const int srcW = int(v.width), srcH = int(v.height), stride = int(v.strideSamples);
+		if (!v.Valid() || !PlanModelInput(srcW, srcH, maxModelWidth, m))
 			return false;
+		const uint16_t* luma = v.luma;
 		const size_t plane = size_t(m.width) * size_t(m.height);
 		m.planes.assign(plane * 3, 0.0f);
 		const double sx = double(srcW) / double(m.width);
@@ -151,7 +156,7 @@ namespace FaceMask
 				{
 					const uint16_t* row = luma + size_t(yy) * size_t(stride);
 					for (int xx = x0; xx < x1; ++xx)
-						sum += uint32_t(row[xx]) << msbShift;
+						sum += v.MsbAlign(row[xx]);
 				}
 				const double v16 = double(sum) / double((x1 - x0) * (y1 - y0));
 				const double code10 = v16 / 64.0;

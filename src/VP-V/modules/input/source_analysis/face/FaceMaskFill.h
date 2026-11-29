@@ -184,7 +184,7 @@ namespace FaceMask
 					ModelInput in;
 					std::vector<Box> faces;
 					bool truncated = false;
-					if (!BuildModelInput(v.luma, r.width, r.height, int(v.strideSamples), int(v.msbShift), cfg_.maxModelWidth, in))
+					if (!BuildModelInput(v, cfg_.maxModelWidth, in))
 						r.absence = Absence::BadGeometry;
 					else if (!det_.Detect(in, r.width, r.height, faces, &truncated))
 					{
