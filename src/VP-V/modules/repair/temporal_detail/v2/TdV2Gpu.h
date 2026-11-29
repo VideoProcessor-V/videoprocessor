@@ -79,8 +79,12 @@ namespace Gpu
 		// cell-diagnostic readback, cell_diag_flags.x == 1). TD pkg G2: EMPTY on the zero-copy path (no readback): hand the
 		// chroma engine GpuFrameOutput::lumaCellDiagFlagsTex instead.
 		std::vector<uint8_t> focusChangeCells;
-		// TD pkg J (M2 / M5) SCAFFOLD: GPU twins of FrameProcessResult::bokehFocusConf / focusStandInFeedCells (not filled yet).
+		// TD pkg J (M2): GPU twin of FrameProcessResult::bokehFocusConf (per-cell bokeh H confidence, cell_ref_energy .w), filled
+		// on the cell-diagnostic readback path; EMPTY on the zero-copy path: hand the chroma engine
+		// GpuFrameOutput::lumaBokehFocusConfTex instead.
 		std::vector<double> bokehFocusConf;
+		// TD pkg J (M5): GPU twin of FrameProcessResult::focusStandInFeedCells (cells the focus stand-in feed supplied with a
+		// conf < 1) and the cells it supplied at all (the FocusStandInFeed engage count).
 		size_t focusStandInFeedCells = 0;
 		size_t focusStandInFeedUsedCells = 0;
 		size_t faceMaskedCells = 0;
@@ -279,7 +283,9 @@ namespace Gpu
 		// TD pkg G2: filled by ProcessFrameGpu with the per-cell diag flags it wrote (diagFlagsTex, else the engine's persistent
 		// copy; cw x ch RGBA32F, .x == 1 = luma focus change) for ChromaGpuInput::lumaCellDiagFlagsTex (no readback).
 		pl_tex lumaCellDiagFlagsTex = nullptr;
-		// TD pkg J (M2) SCAFFOLD: the luma's per-cell bokeh H confidence texture (not filled yet).
+		// TD pkg J (M2): filled by ProcessFrameGpu with the engine's cell_ref_energy texture when this frame's Pass 2A wrote it
+		// (2*cw x ch RGBA32F; the per-cell bokeh H confidence is .w at (cw + cx, cy)), for ChromaGpuInput::
+		// lumaBokehFocusConfTex (no readback). Null when Pass 2A did not run this frame.
 		pl_tex lumaBokehFocusConfTex = nullptr;
 
 		// When true, reads back tiny cell-grid diagnostics to populate counters, tdMaps, and StandInRegistry.
@@ -293,7 +299,7 @@ namespace Gpu
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
 		size_t focusVetoCells = 0;
-		size_t focusStandInFeedCells = 0;        // TD pkg J (M5) SCAFFOLD
+		size_t focusStandInFeedCells = 0;        // TD pkg J (M5): see GpuProcessResult (live summary or readback; 0 when unread)
 		size_t focusStandInFeedUsedCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -1240,6 +1246,8 @@ namespace Gpu
 			out.dispatchCount = 0;
 			out.guardViolationCells = 0;
 			out.focusVetoCells = 0;
+			out.focusStandInFeedCells = 0;
+			out.focusStandInFeedUsedCells = 0;
 			out.faceMaskedCells = 0;
 			out.nonFiniteCells = 0;
 			out.a2InvalidCells = 0;
@@ -1253,6 +1261,7 @@ namespace Gpu
 			out.usedExternalBandMemo = false;
 			out.externalBandMemoRejected = false;
 			out.lumaCellDiagFlagsTex = nullptr;     // TD pkg G2: set only when this frame's diag flags were written
+			out.lumaBokehFocusConfTex = nullptr;    // TD pkg J: set only when this frame's Pass 2A wrote the bokeh conf
 			out.succeeded = false;
 			out.lastError.clear();
 			out.tdMaps.clear();
@@ -2123,6 +2132,8 @@ namespace Gpu
 			out.dispatchCount = oc.dispatches;
 			out.guardViolationCells = oc.guardViolationCells;
 			out.focusVetoCells = oc.focusVetoCells;
+			out.focusStandInFeedCells = oc.focusStandInFeedCells;
+			out.focusStandInFeedUsedCells = oc.focusStandInFeedUsedCells;
 			out.faceMaskedCells = oc.faceMaskedCells;
 			out.nonFiniteCells += oc.nonFiniteCells;
 			out.singularCells = oc.singularCells;
@@ -2151,6 +2162,8 @@ namespace Gpu
 			// TD pkg G2 (H1 a): the per-cell diag flags this frame wrote (.x == 1 = luma focus change), GPU-resident, for
 			// ChromaGpuInput::lumaCellDiagFlagsTex; no readback (the zero-copy path has no CPU focusChangeCells).
 			out.lumaCellDiagFlagsTex = (out.diagFlagsTex != nullptr) ? out.diagFlagsTex : outDiagFlagsTex_;
+			// TD pkg J (M2): the per-cell bokeh H confidence this frame's Pass 2A wrote, GPU-resident (no readback).
+			out.lumaBokehFocusConfTex = oc.bokehConfWritten ? cellRefBandEnergyTex_ : nullptr;
 			if (out.readbackCellDiagnostics)
 				out.tdMaps = std::move(oc.tdMaps);
 			out.succeeded = true;
@@ -2841,6 +2854,9 @@ namespace Gpu
 			res.guardViolationCells = oc.guardViolationCells;
 			res.focusVetoCells = oc.focusVetoCells;
 			res.focusChangeCells = std::move(oc.focusChangeCells);
+			res.bokehFocusConf = std::move(oc.bokehFocusConf);
+			res.focusStandInFeedCells = oc.focusStandInFeedCells;
+			res.focusStandInFeedUsedCells = oc.focusStandInFeedUsedCells;
 			res.faceMaskedCells = oc.faceMaskedCells;
 			res.nonFiniteCells = oc.nonFiniteCells;
 			res.singularCells = oc.singularCells;
@@ -3328,6 +3344,10 @@ namespace Gpu
 			size_t guardViolationCells = 0;
 			size_t focusVetoCells = 0;
 			std::vector<uint8_t> focusChangeCells;
+			std::vector<double> bokehFocusConf;      // TD pkg J (M2): readback path only
+			bool bokehConfWritten = false;           // TD pkg J (M2): Pass 2A wrote cell_ref_energy this frame
+			size_t focusStandInFeedCells = 0;        // TD pkg J (M5)
+			size_t focusStandInFeedUsedCells = 0;
 			size_t faceMaskedCells = 0;
 			size_t nonFiniteCells = 0;
 			size_t singularCells = 0;
@@ -3844,7 +3864,8 @@ namespace Gpu
 			if (fableMode && standIns != nullptr)
 				standIns->Engage(StandInKind::FableEnergyEstimatorActive, FableFormToken(cfg_.fableForm));
 
-			if (!Detail::EnsureTex(gpu, cellRefBandEnergyTex_, 2 * cw, ch, fmtRGBA32, true, true, false, false) ||
+			// TD pkg J (M2): host-readable for the readback path's GpuProcessResult::bokehFocusConf (2*cw x ch, small).
+			if (!Detail::EnsureTex(gpu, cellRefBandEnergyTex_, 2 * cw, ch, fmtRGBA32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, bandRingFiniteTex_, 3, 1, fmtR32, true, true, true, false) ||
 			    !EnsureDummySampledTex(gpu, fmtRGBA32))
 			{
@@ -5019,6 +5040,7 @@ namespace Gpu
 					resetCarryIfActive();
 					return failCore("td_v2_p2a_cell_stats dispatch failed", StandInKind::GpuDispatchFailed);
 				}
+				oc.bokehConfWritten = true;
 			}
 
 			// Exact Parseval passband supremum ||H_M||_inf^2 for A2 rounding-cell upper bound & transform-unknown bound (mirrors TdV2ReferenceEngine.h 1:1).
@@ -5952,6 +5974,21 @@ namespace Gpu
 			oc.dispatches = dispatches;
 			lastDispatchCount_ = dispatches;
 
+			// TD pkg J (M5): the focus stand-in feed with a caller focus texture: which cells hold a P11 value is known only on
+			// the GPU, so the engage follows the GPU's own per-cell count (cell_focus.x bit 128, counter summary texel (2,0).y).
+			// When no count could be read this frame (summary off / first async frame) it engages conservatively and says so.
+			// Without a caller texture the host-side check above already decided (exact on the host vector).
+			bool feedCountRead = false;
+			auto engageFeedFromCount = [&]()
+			{
+				if (!focusStandInFeed || standIns == nullptr || p.regionFocusTex == nullptr)
+					return;
+				if (!feedCountRead)
+					standIns->Engage(StandInKind::FocusStandInFeed, "TdV2GpuEngine: caller focus texture, feed count unavailable this frame (conservative)");
+				else if (oc.focusStandInFeedUsedCells > 0)
+					standIns->Engage(StandInKind::FocusStandInFeed, "TdV2GpuEngine: caller focus texture holds derived (< 0) cells; own focus ratio feeds the L+M bokeh rule");
+			};
+
 			if (!p.readbackCellDiag)
 			{
 				// Fable M-9 + Speedup #2 + HIGH-3: Compact 3-texel (12-float = 48-byte) live GPU counter summary readback!
@@ -5973,7 +6010,7 @@ namespace Gpu
 						VpvGpu::Sampled("td_maps", dstTdMaps),
 						VpvGpu::Storage("counter_summary", counterSummaryTex_[writeCsumSlot])
 					};
-					const size_t shmemCs = (256u * 9u) * sizeof(float);
+					const size_t shmemCs = (256u * 11u) * sizeof(float);
 					if (runPass("td_v2_p5_counter_summary", csumHdr, Shaders::kPassCounterSummaryReduce,
 					            dcs, 6, nullptr, 0, 1, 1, 16, 16, shmemCs))
 					{
@@ -5999,6 +6036,9 @@ namespace Gpu
 							oc.faceMaskedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[6])));
 							oc.borderBilinearPixels = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[7])));
 							const size_t activeValidCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[8])));
+							oc.focusStandInFeedUsedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[9])));
+							oc.focusStandInFeedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[10])));
+							feedCountRead = true;
 							summaryRead = true;
 							if (numCells > 0)
 							{
@@ -6098,7 +6138,50 @@ namespace Gpu
 				}
 				if (!summaryRead)
 					oc.faceMaskedCells = cpuFaceMaskedCount;
+				engageFeedFromCount();
 				return true;
+			}
+
+			// TD pkg J (M5 / M2) readback path: the exact feed counts (the counter summary, run synchronously in slot 0 only
+			// while the feed is on; the async slot pairing restarts) and the per-cell bokeh H confidence (cell_ref_energy .w).
+			if (focusStandInFeed && Detail::EnsureTex(gpu, counterSummaryTex_[0], 3, 1, fmtRGBA32, true, true, false, true))
+			{
+				const std::string csumHdr = staticGeom + Shaders::kPassCounterSummaryReduceHeader;
+				pl_shader_desc dcs[6] = {
+					VpvGpu::Sampled("cell_diag_flags", dstDiagFlags),
+					VpvGpu::Sampled("guard_cell", dstGuardCell),
+					VpvGpu::Sampled("warp_diag", dstWarpDiag),
+					VpvGpu::Sampled("cell_focus", sc.cellFocus),
+					VpvGpu::Sampled("td_maps", dstTdMaps),
+					VpvGpu::Storage("counter_summary", counterSummaryTex_[0])
+				};
+				float sBuf[12] = {};
+				csumPrevReady_ = false;
+				if (runPass("td_v2_p5_counter_summary", csumHdr, Shaders::kPassCounterSummaryReduce,
+				            dcs, 6, nullptr, 0, 1, 1, 16, 16, (256u * 11u) * sizeof(float)) &&
+				    Detail::DownloadFloats(gpu, counterSummaryTex_[0], sBuf))
+				{
+					oc.dispatches = dispatches;
+					lastDispatchCount_ = dispatches;
+					oc.focusStandInFeedUsedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[9])));
+					oc.focusStandInFeedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[10])));
+					feedCountRead = true;
+				}
+			}
+			engageFeedFromCount();
+			if (oc.bokehConfWritten)
+			{
+				std::vector<float> refEBuf(numCells * 2u * 4u, 0.0f);
+				if (!Detail::DownloadFloats(gpu, cellRefBandEnergyTex_, refEBuf.data()))
+				{
+					resetCarryIfActive();
+					return failCore("TdV2GpuEngine bokehFocusConf download failed", StandInKind::GpuDispatchFailed);
+				}
+				oc.bokehFocusConf.assign(numCells, 1.0);
+				for (int cy = 0; cy < ch; ++cy)
+					for (int cx = 0; cx < cw; ++cx)
+						oc.bokehFocusConf[static_cast<size_t>(cy) * cw + cx] =
+							static_cast<double>(refEBuf[(static_cast<size_t>(cy) * (2u * static_cast<size_t>(cw)) + static_cast<size_t>(cw + cx)) * 4u + 3u]);
 			}
 
 			// Read back tiny cell-grid diagnostics & U19 TdMaps.

@@ -2518,11 +2518,15 @@ if (tid == 0)
     else if (hasExtCurF)
         bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF.x, 0.0, 1.0));
     else
+    {
 #if TD_FOCUS_STANDIN_FEED
         bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(regFocusConf, 0.0, 1.0)); // TD pkg B C1: stand-in feed
+        // TD pkg J (M5): cell_focus.x bit 128 = the feed supplied this cell, bit 256 = with conf < 1 (counted, CPU twin).
+        focusFlags += 128.0 + ((bokehFocusConf < 1.0) ? 256.0 : 0.0);
 #else
         bokehFocusConf = 1.0;
 #endif
+    }
 #if TD_BOKEH_KEEP_MID
     if (regCurOutOfFocus)
         bokehFocusConf = 0.0; // TD pkg B C2: matched-focus L+M mode -> M kept, H follows the bokeh H rule
@@ -2617,6 +2621,8 @@ if (tid == 0)
             sfConf = sfProt;
         }
         bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(sfConf, 0.0, 1.0));
+        // TD pkg J (M5): cell_focus.x bit 128 = the feed supplied this cell, bit 256 = with conf < 1 (counted, CPU twin).
+        focusFlags += 128.0 + ((bokehFocusConf < 1.0) ? 256.0 : 0.0);
     }
 #endif
     uint hasBorderBadBit = 0u;
@@ -7581,11 +7587,12 @@ if (tid == 0)
 	// Output: counter_summary (3 x 1 RGBA32F):
 	//   texel (0,0): [focusVetoes, nonFiniteCells, guardAddBacks, cellsLimited]
 	//   texel (1,0): [singularCells, singleRefA2Cells, faceMaskedCells, borderBilinearPx]
-	//   texel (2,0): [activeValidCells (td_maps kValidity > 0.5), 0, 0, 0]
+	//   texel (2,0): [activeValidCells (td_maps kValidity > 0.5), focusStandInFeedUsedCells, focusStandInFeedCells (conf < 1), 0]
+	//   (TD pkg J M5: cell_focus.x bits 128 / 256)
 	constexpr const char* kPassCounterSummaryReduceHeader = R"GLSL(
 shared vec4 td_csum0[256];
 shared vec4 td_csum1[256];
-shared float td_csum2[256];
+shared vec3 td_csum2[256];
 )GLSL";
 
 	constexpr const char* kPassCounterSummaryReduce = R"GLSL(
@@ -7594,7 +7601,7 @@ int totalCells = TD_CW * TD_CH;
 
 vec4 a0 = vec4(0.0);
 vec4 a1 = vec4(0.0);
-float a2 = 0.0;
+vec3 a2 = vec3(0.0);
 for (int idx = tid; idx < totalCells; idx += 256)
 {
     int cx = idx % TD_CW;
@@ -7603,8 +7610,10 @@ for (int idx = tid; idx < totalCells; idx += 256)
     vec4 df = texelFetch(cell_diag_flags, cell, 0);
     vec2 gc = texelFetch(guard_cell, cell, 0).xy;
     vec2 wd = texelFetch(warp_diag, cell, 0).xy;
-    float isFace = (texelFetch(cell_focus, cell, 0).w > 0.5) ? 1.0 : 0.0;
+    vec4 cfT = texelFetch(cell_focus, cell, 0);
+    float isFace = (cfT.w > 0.5) ? 1.0 : 0.0;
     float isValid = (texelFetch(td_maps, cell, 0).x > 0.5) ? 1.0 : 0.0;
+    int cfBits = int(round(cfT.x));
 
     int gFlags = int(round(gc.y));
     bool nonFin = (df.y > 0.5) || (wd.y > 0.5) || ((gFlags & 4) != 0);
@@ -7620,7 +7629,7 @@ for (int idx = tid; idx < totalCells; idx += 256)
     a1.y += ((int(round(df.w)) & 1) != 0) ? 1.0 : 0.0;
     a1.z += isFace;
     a1.w += max(0.0, wd.x);
-    a2 += isValid;
+    a2 += vec3(isValid, ((cfBits & 128) != 0) ? 1.0 : 0.0, ((cfBits & 256) != 0) ? 1.0 : 0.0);
 }
 
 td_csum0[tid] = a0;
@@ -7643,7 +7652,7 @@ if (tid == 0)
 {
     imageStore(counter_summary, ivec2(0, 0), td_csum0[0]);
     imageStore(counter_summary, ivec2(1, 0), td_csum1[0]);
-    imageStore(counter_summary, ivec2(2, 0), vec4(td_csum2[0], 0.0, 0.0, 0.0));
+    imageStore(counter_summary, ivec2(2, 0), vec4(td_csum2[0], 0.0));
 }
 )GLSL";
 

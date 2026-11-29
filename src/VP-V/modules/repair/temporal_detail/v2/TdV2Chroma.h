@@ -1924,7 +1924,8 @@ namespace TdV2
 		// (Layer-4 add-back skipped), exactly as the luma did; chroma runs no second focus detector for this.
 		const std::vector<uint8_t>* bokehFineSkipCells = nullptr;
 		// TD pkg J (M2): optional luma per-cell bokeh H confidence (cellsW * cellsH; FrameProcessResult / GpuProcessResult::
-		// bokehFocusConf). SCAFFOLD: not read yet.
+		// bokehFocusConf). When valid it REPLACES bokehFineSkipCells: chroma takes the luma's whole graded law (ChromaBokehHGain /
+		// ChromaBokehSkipH); the skip cells are only its conf <= floor end. Wrong size = visible (ChromaBokehConfInvalid).
 		const std::vector<double>* lumaBokehFocusConf = nullptr;
 		// TD pkg J (M2) diagnostics: fill ChromaProcessResult::hWeightSumCb / Cr (final per-cell H weight sums). Off = empty.
 		bool exportHWeightSums = false;
@@ -2058,6 +2059,37 @@ namespace TdV2
 			standIns->Engage(StandInKind::ChromaFocusOwnDetectorOff, leanReuse
 				? "lean luma reuse: chroma rack focus follows the luma (own D3 detector off)"
 				: "chromaFocusChangeSource FollowLuma: own D3 detector off");
+	}
+
+	// TD pkg J (M2): the luma's bokeh H law, applied to chroma (ONE law; TdV2ReferenceEngine ProcessFrame: the H mask veto and
+	// Layer-4 skip at conf <= floor, the graded `bokehFineGain` on the H weights). Both engines call these.
+	// - Only under the L+M bokeh rule (BokehFineRuleActive), like the luma.
+	// - conf <= floor (or non-finite): H vetoed and Layer-4 add-back skipped. This is the binary end of the law: the luma's
+	//   bokehFineSkipCells, plus explicit-bokeh cells (the luma's conf is 0 there too; chroma's own BokehMode vetoes their H in
+	//   every mode, and the Layer-4 skip matches the luma, see L6 in IsChromaGuardSkipDefocused).
+	// - floor < conf < 1: H weights scaled by conf, only when region tailoring is off. That condition is the luma's own
+	//   (`!cfg_.enableRegionTailoring` at the bokehFineGain site), mirrored exactly: with tailoring on the luma modulates H by
+	//   regionBandGain instead and chroma has no region tailoring, so chroma keeps the binary end only.
+	// - The luma-weight reuse paths do NOT apply the gain again: the reused luma weights already carry it.
+	inline bool ChromaBokehSkipH(const Config& cfg, double lumaConf)
+	{
+		return BokehFineRuleActive(cfg) && !(lumaConf > kEngineNumFloor);
+	}
+	inline double ChromaBokehHGain(const Config& cfg, double lumaConf)
+	{
+		if (!BokehFineRuleActive(cfg) || cfg.enableRegionTailoring || !(lumaConf > kEngineNumFloor))
+			return 1.0;
+		return (std::min)(1.0, lumaConf);
+	}
+	// TD pkg J (L6): chroma Layer-4 add-back on an explicit-defocus cell. Aligned with the luma (which skips Layer-4 on every
+	// conf <= floor cell, explicit bokeh included, under the L+M rule). H is vetoed on these cells, so the received H is kept
+	// as is; the add-back would ADD fine-band energy (synthesised to the guard's target) into a defocused area, which the L+M
+	// rule forbids ("H untouched in bokeh"). Nothing chroma-specific justifies the difference (the chroma L-band blend and
+	// ProjIR act on these cells exactly as the luma's do). Untouched / LowMidCellOnly always skipped it; LowBandCellOnly now
+	// skips it under the L+M rule too, and still runs it with the rule off (skipFineBandInBokeh false), exactly like the luma.
+	inline bool IsChromaGuardSkipDefocused(const Config& cfg)
+	{
+		return cfg.bokehMode != BokehMode::LowBandCellOnly || BokehFineRuleActive(cfg);
 	}
 
 	// TD pkg G2 (M1): the coded-pixel ranges of every luma cell column / row by the siting rule used everywhere else
@@ -2438,11 +2470,22 @@ namespace TdV2
 			};
 			// TD pkg B: the luma's L+M bokeh H-skip cells (L + M kept, H vetoed, Layer-4 add-back skipped) under the L+M rule.
 			const bool bokehFineRule = BokehFineRuleActive(cfg_);
+			// TD pkg J (M2): with the luma's per-cell bokeh confidence, chroma takes the luma's whole graded H law
+			// (ChromaBokehSkipH / ChromaBokehHGain); the skip-cell vector is used only without it.
+			const bool lumaBokehConfValid = in.lumaBokehFocusConf != nullptr && in.lumaBokehFocusConf->size() == numCells;
+			if (in.lumaBokehFocusConf != nullptr && !lumaBokehConfValid && standIns != nullptr)
+				standIns->Engage(StandInKind::ChromaBokehConfInvalid, "TdV2ChromaEngine lumaBokehFocusConf wrong size");
 			auto isBokehSkipFineCell = [&](size_t cellIdx) -> bool
 			{
+				if (lumaBokehConfValid)
+					return ChromaBokehSkipH(cfg_, (*in.lumaBokehFocusConf)[cellIdx]);
 				return bokehFineRule && in.bokehFineSkipCells != nullptr &&
 				       cellIdx < in.bokehFineSkipCells->size() &&
 				       (*in.bokehFineSkipCells)[cellIdx] != 0u;
+			};
+			auto bokehHGainOf = [&](size_t cellIdx) -> double
+			{
+				return lumaBokehConfValid ? ChromaBokehHGain(cfg_, (*in.lumaBokehFocusConf)[cellIdx]) : 1.0;
 			};
 			auto isFocusVetoedBand = [&](size_t cellIdx, int bandIdx) -> bool
 			{
@@ -4616,6 +4659,8 @@ namespace TdV2
 								if (solved.singular) { singularCellFlag[cIdx] = 1u; continue; }
 
 								const double focusGate = isFocusVetoedBand(cIdx, b) ? 0.0 : 1.0;
+								// TD pkg J (M2): the luma's graded bokeh H gain (1 everywhere without the luma conf).
+								const double bokehHGain = (b == 2) ? bokehHGainOf(cIdx) : 1.0;
 								for (int ai = 0; ai < cm.activeK; ++ai)
 								{
 									const int k = cm.activeIdx[ai];
@@ -4623,7 +4668,7 @@ namespace TdV2
 									const double mGate = (b == 0)
 										? wr.motionGate.gateL[cIdx]
 										: ((b == 1) ? wr.motionGate.gateMH[cIdx] : wr.motionGate.gateH[cIdx]);
-									cellW[b][k][cIdx] = solved.weights[ai] * mGate * focusGate;
+									cellW[b][k][cIdx] = solved.weights[ai] * mGate * focusGate * bokehHGain;
 								}
 							}
 						}
@@ -5010,7 +5055,7 @@ namespace TdV2
 
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 						if (isFaceMaskedCell(cIdx) || isFocusChangeCell(cIdx) ||
-						    (isDefocusedCell(cIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly) || isBokehSkipFineCell(cIdx))
+						    (isDefocusedCell(cIdx) && IsChromaGuardSkipDefocused(cfg_)) || isBokehSkipFineCell(cIdx))
 							continue;
 						double ownGrainE = 0.0, ownGrainFineE = 0.0, inFineE = 0.0, outFineE = 0.0;
 						double inCovOwn = 0.0, outCovOwn = 0.0;
@@ -5084,7 +5129,7 @@ namespace TdV2
 							const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 							const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 							if (isFaceMaskedCell(cIdx) || isFocusChangeCell(cIdx) ||
-							    (isDefocusedCell(cIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly) || isBokehSkipFineCell(cIdx))
+							    (isDefocusedCell(cIdx) && IsChromaGuardSkipDefocused(cfg_)) || isBokehSkipFineCell(cIdx))
 								continue;
 							const double frac = cfg_.enableSmoothLayer4Guard
 								? SpatialBilinearWeight(cellAddBackFrac.data(), res.cellsW, res.cellsH, lx, ly, cellPx)
