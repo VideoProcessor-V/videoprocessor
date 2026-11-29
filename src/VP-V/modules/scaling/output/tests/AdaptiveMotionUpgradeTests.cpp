@@ -2871,7 +2871,8 @@ namespace VideoProcessorTest
 					// S7: the analytic ceiling. Per mode, the sharp branch's amplitude gain is Lanczos-3's 2x passband gain times the
 					// hook's response c + 0.25 (c - blur4) at the output frequencies (w / 2): 1 + 0.25 (1 - (cos(wx/2) + cos(wy/2)) / 2);
 					// the alias-safe branch's is the default kernel's passband gain (<= 1). Any blend, held or not, of the two (a convex
-					// mix per pixel) stays at or below the larger bound over the modes.
+					// mix per pixel with a constant w) stays at or below the larger bound over the modes; here w varies per pixel (grain
+					// and motion terms), so the bound is approximate - the margin over the measured retention covers it (waiver check 11-29).
 					{
 						ScalerKernels::Spec lanczos3;
 						lanczos3.kind = ScalerKernels::Kind::Lanczos;

@@ -433,6 +433,8 @@ namespace VideoProcessorTest
 			using namespace HybridBlend;
 			const int sw = 48, sh = 48;
 			float wMin = 1.0f, wMax = 0.0f;
+			std::vector<std::wstring> failures;   // per mode set, asserted at the end (a mutant shows every set it reddens)
+			size_t exactChecks[2] = { 0, 0 };
 			// S7 band (lead 11-29): the repo's ONE grain band is the detail band D = Y - G(sigma_base) Y, sigma_base = 2.5 px
 			// (repair/grain_split/shared/BandFromBase.h:76 kSigmaBase, GrainSplit.h:12 / :74): a high-pass with its half-power
 			// point at w = sqrt(2 ln 2) / 2.5 = 0.150 pi, open to Nyquist. Two mode sets: the LOW set (w 0.083-0.208 pi, the
@@ -482,12 +484,13 @@ namespace VideoProcessorTest
 			ScalerKernels::Spec sharpSpec;
 			sharpSpec.kind = ScalerKernels::Kind::Lanczos;
 			sharpSpec.radius = 3;
-			ScalerKernels::Spec safeSpecs[3] = {};
+			ScalerKernels::Spec safeSpecs[4] = {};
 			safeSpecs[0].kind = ScalerKernels::Kind::Hermite;
 			safeSpecs[0].radius = 2;
 			safeSpecs[1].kind = ScalerKernels::Kind::CatmullRom;
 			safeSpecs[1].radius = 2;
 			safeSpecs[2] = ScalerKernels::DefaultAliasSafe();   // the product default (Catmull-Rom, OD 11-29 ~09:00)
+			Assert::IsTrue(ScalerKernels::ParseToken("mitchell", safeSpecs[3]), L"mitchell is an upscale_safe token");
 
 			// S7: the analytic passband bound of a kernel at THIS ratio over the measured window (ScalerReference::PassbandEnergy:
 			// mean over the window's output texels of |sum_t tap_t e^{i w (x_t + 0.5 - pos)}|^2 per axis; separable). It is an UPPER
@@ -502,6 +505,71 @@ namespace VideoProcessorTest
 						ScalerReference::PassbandEnergy(spec, mo.wy, sh, oh, 8, oh - 8)));
 				return b;
 			};
+			// S7 exact response (fix lead 2 / coordinator 11-29): the kernel's analytic output for the grain, from the ORACLE taps. A
+			// separable mode amp cos(wx X + wy Y + ph) leaves output texel (qx, qy) as
+			//   amp Re(e^{i ph} A_x(qx) A_y(qy)),  A(q) = sum_t tap_t e^{i w (x_t + 0.5)}   (x_t the tap's source index)
+			// exactly (linearity; the window's taps never reach a clamped border index - asserted), so the expected grain image
+			// of a kernel is the sum over modes, and a blend's expected grain is w x sharp + (1 - w) x safe of those images.
+			// The oracle kernels are the textbook closed forms re-typed here, independent of KernelTable.h's Weight(): Lanczos-r
+			// sinc(x) sinc(x / r), Mitchell-Netravali cubic (B, C) (Catmull-Rom 0 / 0.5, hermite 0 / 0, Mitchell 1/3 / 1/3), support
+			// r or 2, taps normalised per output texel (the scalers' rule). A defect in the table's weights (a band removed, e.g. a
+			// B-spline in place of Catmull-Rom, or amplified) makes the measured grain differ from this response: red.
+			auto oracleWeight = [](const ScalerKernels::Spec& spec, double x) {
+				const double ax = std::fabs(x);
+				if (spec.kind == ScalerKernels::Kind::Lanczos)
+				{
+					const double r = spec.radius, pi = 3.14159265358979323846;
+					if (ax >= r) return 0.0;
+					if (ax < 1e-12) return 1.0;
+					return (std::sin(pi * ax) / (pi * ax)) * (std::sin(pi * ax / r) / (pi * ax / r));
+				}
+				double B = spec.B, C = spec.C;
+				if (spec.kind == ScalerKernels::Kind::Hermite) { B = 0.0; C = 0.0; }
+				if (spec.kind == ScalerKernels::Kind::CatmullRom) { B = 0.0; C = 0.5; }
+				if (ax < 1.0) return ((12.0 - 9.0 * B - 6.0 * C) * ax * ax * ax + (-18.0 + 12.0 * B + 6.0 * C) * ax * ax + (6.0 - 2.0 * B)) / 6.0;
+				if (ax < 2.0) return ((-B - 6.0 * C) * ax * ax * ax + (6.0 * B + 30.0 * C) * ax * ax + (-12.0 * B - 48.0 * C) * ax + (8.0 * B + 24.0 * C)) / 6.0;
+				return 0.0;
+			};
+			auto analyticGrain = [&](const ScalerKernels::Spec& spec) {
+				ScalerReference::Image g(ow, oh);
+				auto axis = [&](double omega, int src, int dst, std::vector<double>& re, std::vector<double>& im) {
+					re.assign(static_cast<size_t>(dst), 0.0); im.assign(static_cast<size_t>(dst), 0.0);
+					for (int q = 8; q < dst - 8; ++q)
+					{
+						const double pos = (q + 0.5) * static_cast<double>(src) / dst;   // upscale: support not stretched
+						const double R = spec.kind == ScalerKernels::Kind::Lanczos ? static_cast<double>(spec.radius) : 2.0;
+						const int first = static_cast<int>(std::ceil(pos - R - 0.5)), last = static_cast<int>(std::floor(pos + R - 0.5));
+						std::vector<double> taps;
+						double sum = 0.0;
+						for (int x = first; x <= last; ++x) { taps.push_back(oracleWeight(spec, x + 0.5 - pos)); sum += taps.back(); }
+						for (double& tw : taps) tw /= sum;
+						Assert::IsTrue(first >= 0 && first + static_cast<int>(taps.size()) <= src,
+							L"S7 exact response: the measured window's taps stay inside the source (no clamped border tap)");
+						for (size_t t = 0; t < taps.size(); ++t)
+						{
+							const double x = first + static_cast<int>(t) + 0.5;
+							re[static_cast<size_t>(q)] += taps[t] * std::cos(omega * x);
+							im[static_cast<size_t>(q)] += taps[t] * std::sin(omega * x);
+						}
+					}
+				};
+				std::vector<double> xr, xi, yr, yi;
+				for (const Harmonic& mo : modes)
+				{
+					axis(mo.wx, sw, ow, xr, xi);
+					axis(mo.wy, sh, oh, yr, yi);
+					const double c = std::cos(mo.ph), sn = std::sin(mo.ph);
+					for (int qy = 8; qy < oh - 8; ++qy)
+						for (int qx = 8; qx < ow - 8; ++qx)
+						{
+							// Re(e^{i ph} (xr + i xi)(yr + i yi))
+							const double pr = xr[qx] * yr[qy] - xi[qx] * yi[qy], pi = xr[qx] * yi[qy] + xi[qx] * yr[qy];
+							g.at(qx, qy) += ampScale * (c * pr - sn * pi);
+						}
+				}
+				return g;
+			};
+			const ScalerReference::Image sharpExact = analyticGrain(sharpSpec);
 			const double sharpBound = passbandBound(sharpSpec);
 			// Lanczos-3's ripple (Gemini 11-29: about 1-2 %): per axis at most 1.0140 (0.45 pi), so a 2-D mode at most 1.0140^2.
 			Assert::IsTrue(sharpBound > 1.0 && sharpBound < 1.0140 * 1.0140 + 1e-3, (L"Lanczos-3 passband ripple: " +
@@ -520,6 +588,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(safeBound <= 1.0 + 1e-9, (L"an alias-safe kernel's passband gain is <= 1 (Gemini 11-29): " +
 					std::to_wstring(safeBound)).c_str());
 				const double maxRet = (std::max)(sharpBound, safeBound);   // the analytic ceiling of every blend of the two
+				const ScalerReference::Image safeExact = analyticGrain(safeSpec);
 				for (const Band& b : bands)
 				{
 					ScalerReference::Image cleanSrc(sw, sh), noisySrc(sw, sh);
@@ -536,9 +605,10 @@ namespace VideoProcessorTest
 					const ScalerReference::Image safeClean = ScalerReference::Resample(cleanSrc, ow, oh, safeSpec);
 					const ScalerReference::Image safeNoisy = ScalerReference::Resample(noisySrc, ow, oh, safeSpec);
 
-					if (!grainBand)
 					{
-					// Negative control: heavy 11x11 spatial box wipe on the noisy source fails two-sided retention (< 0.60 < minRet - 0.15).
+					// Negative control, BOTH sets: a heavy 11x11 spatial box wipe of the alias-safe branch's grain. Low set: it falls below
+					// minRet - 0.15. Grain-band set (waiver check 11-29 (c)): it falls below the alias-safe kernel's own analytic retention
+					// minus 0.15, so the set's LOWER side (the two-sided exact check: measured >= analytic - tol) catches averaging away.
 					double wipedEnergy = 0.0;
 					for (int qy = 8; qy < oh - 8; ++qy)
 						for (int qx = 8; qx < ow - 8; ++qx)
@@ -550,8 +620,14 @@ namespace VideoProcessorTest
 							boxDiff /= 121.0;
 							wipedEnergy += boxDiff * boxDiff;
 						}
-					Assert::IsTrue(std::sqrt(wipedEnergy / gtEnergy) < b.minRet - 0.15,
-						L"negative control: spatial grain wipe must fail ground-truth retention lower bound");
+					double safeExactEnergy = 0.0;
+					for (int qy = 8; qy < oh - 8; ++qy)
+						for (int qx = 8; qx < ow - 8; ++qx)
+							safeExactEnergy += safeExact.at(qx, qy) * safeExact.at(qx, qy);
+					const double lowerRef = grainBand ? std::sqrt(safeExactEnergy / gtEnergy) : b.minRet;
+					Assert::IsTrue(std::sqrt(wipedEnergy / gtEnergy) < lowerRef - 0.15,
+						grainBand ? L"negative control [grain-band set]: a spatial grain wipe must fall below the analytic lower side"
+							: L"negative control [low set]: spatial grain wipe must fail ground-truth retention lower bound");
 					}
 
 					for (int ei = 0; ei <= 4; ++ei)
@@ -566,7 +642,7 @@ namespace VideoProcessorTest
 								wMin = (std::min)(wMin, w);
 								wMax = (std::max)(wMax, w);
 
-								double blendEnergy = 0.0, mixEnergy = 0.0;
+								double blendEnergy = 0.0, mixEnergy = 0.0, exactEnergy = 0.0, vMax = 0.0;
 								for (int qy = 8; qy < oh - 8; ++qy)
 									for (int qx = 8; qx < ow - 8; ++qx)
 									{
@@ -582,23 +658,54 @@ namespace VideoProcessorTest
 										const double gMix = w * (sharpNoisy.at(qx, qy) - sharpClean.at(qx, qy)) +
 											(1.0 - w) * (safeNoisy.at(qx, qy) - safeClean.at(qx, qy));
 										mixEnergy += gMix * gMix;
+										const double gExact = w * sharpExact.at(qx, qy) + (1.0 - w) * safeExact.at(qx, qy);
+										exactEnergy += gExact * gExact;
+										vMax = (std::max)(vMax, (std::max)((std::max)(std::fabs(sharpNoisy.at(qx, qy)), std::fabs(safeNoisy.at(qx, qy))),
+											(std::max)(std::fabs(sharpClean.at(qx, qy)), std::fabs(safeClean.at(qx, qy)))));
 									}
 								const double retention = std::sqrt(blendEnergy / gtEnergy);
 								const double expected = std::sqrt(mixEnergy / gtEnergy);
 								const std::wstring set = grainBand ? L" [grain-band set]" : L" [low set]";
-								Assert::IsTrue(retention <= maxRet, (std::wstring(b.name) + set + L" grain retention " + std::to_wstring(retention) +
-									L" above the analytic passband bound " + std::to_wstring(maxRet) + L" at " + std::to_wstring(ow) + L"/48, w=" +
-									std::to_wstring(w)).c_str());
-								Assert::IsTrue(grainBand || retention >= b.minRet, (std::wstring(b.name) + set + L" grain retention " +
-									std::to_wstring(retention) + L" below " + std::to_wstring(b.minRet) + L" at w=" + std::to_wstring(w)).c_str());
+								const std::wstring where = L" at " + std::to_wstring(ow) + L"/48, w=" + std::to_wstring(w);
+								// Two-sided EXACT check (fix lead 2, 11-29): measured == the kernels' analytic response. Derived tolerance:
+								// the measured path rounds to float32 (4 input casts, 3 BlendLuma operations and 1 output rounding per picture,
+								// two pictures: at most 16 roundings of 2^-24 x vMax per pixel); the analytic and the double resample agree to
+								// ~1e-15, and the window has no clamped tap, so there is no windowing error. A per-pixel error e changes the
+								// retention by at most rms(e) / rms(ground-truth grain) = 16 x 2^-24 x vMax / sigmaGrain (sigma = the grain's
+								// own RMS, 4 / 1023): about 1.2e-4 here. Any grain gain change >= that, in either direction, is red.
+								const double exactRet = std::sqrt(exactEnergy / gtEnergy);
+								const double exactTol = 16.0 * std::ldexp(1.0, -24) * vMax / sigmaGrain;
+								++exactChecks[grainBand ? 1 : 0];
+								if (!(std::fabs(retention - exactRet) <= exactTol))
+									failures.push_back(std::wstring(b.name) + set + L" retention " + std::to_wstring(retention) +
+										L" != the kernels' analytic response " + std::to_wstring(exactRet) + L" (tol " + std::to_wstring(exactTol) + L")" + where);
+								if (!(retention <= maxRet))
+									failures.push_back(std::wstring(b.name) + set + L" grain retention " + std::to_wstring(retention) +
+										L" above the analytic passband bound " + std::to_wstring(maxRet) + where);
+								if (!(grainBand || retention >= b.minRet))
+									failures.push_back(std::wstring(b.name) + set + L" grain retention " + std::to_wstring(retention) +
+										L" below " + std::to_wstring(b.minRet) + where);
 								// 1e-3: the pre-e52e607db mix-law tolerance; float32 BlendLuma rounding is about 1e-5 of the grain here.
-								Assert::IsTrue(std::fabs(retention - expected) <= 1.0e-3, (std::wstring(b.name) + set + L" retention " +
-									std::to_wstring(retention) + L" != weighted branch mix " + std::to_wstring(expected) + L" at w " +
-									std::to_wstring(w)).c_str());
+								if (!(std::fabs(retention - expected) <= 1.0e-3))
+									failures.push_back(std::wstring(b.name) + set + L" retention " + std::to_wstring(retention) +
+										L" != weighted branch mix " + std::to_wstring(expected) + where);
 							}
 				}
 			}
 			}   // ratio x mode set
+			Assert::IsTrue(exactChecks[0] > 0 && exactChecks[1] > 0, L"the exact check ran for both mode sets");
+			{
+				size_t perSet[2] = { 0, 0 };
+				std::wstring all;
+				for (const std::wstring& f : failures)
+				{
+					++perSet[f.find(L"[grain-band set]") != std::wstring::npos ? 1 : 0];
+					if (all.size() < 3000) all += f + L"\n";
+				}
+				Logger::WriteMessage((L"S7 failures: low set " + std::to_wstring(perSet[0]) + L", grain-band set " +
+					std::to_wstring(perSet[1]) + L"\n" + all).c_str());
+				Assert::IsTrue(failures.empty(), all.c_str());
+			}
 			Assert::AreEqual(0.0f, wMin, L"the grid reaches w = 0 (the alias-safe branch alone)");
 			Assert::AreEqual(1.0f, wMax, L"the grid reaches w = 1 (the sharp branch alone)");
 		}
