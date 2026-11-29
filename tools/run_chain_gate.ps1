@@ -27,11 +27,11 @@ Reference renderers (W6 fix A1, tests-tools H1): the two identity tests compare 
 it is missing or has another plugin API (SKIP-NO-BASELINE / SKIP-INCOMPATIBLE-BASELINE are GPU evidence missing; the tests
 also fail under VP_TEST_REQUIRE_HARDWARE=1, which the gate sets):
   - OriginalPathwayByteIdenticalToBill: -BillRendererDll -> VP_TEST_BILL_RENDERER_DLL, default Bill's v1.4.02 build
-    D:\codex\baselines\bill-a591ad3b5\vprenderer\VideoProcessorVPRenderer.dll (README.txt there).
+    (a591ad3b5) in the local baselines folder (bill-a591ad3b5\vprenderer; README.txt there).
   - ByteIdenticalToTheR6BaselineWithThePlaceholdersOff: -BaselineRendererDll -> VP_TEST_BASELINE_RENDERER_DLL, default the
-    W5 tip d01f67e84 build D:\codex\videoprocessor\r2-w6-before\x64\Release\vprenderer\VideoProcessorVPRenderer.dll
-    (D:\codex\baselines\w5-d01f67e84\README.txt). Pass the current "before" build when a train changes the VP-V output on
-    purpose. An empty value or a missing file leaves the variable unset, so the test fails.
+    W5 tip d01f67e84 renderer build (r2-w6-before worktree; baselines folder w5-d01f67e84\README.txt records its sha256).
+    Pass the current "before" build when a train changes the VP-V output on purpose. An empty value or a missing file
+    leaves the variable unset, so the test fails. The exact default paths are the parameter defaults below.
   The summary prints each reference DLL's path and sha256.
 
 Dedicated jobs (TQ-X2): the Footage, Corpus and Bench test categories are in no other lane (not the CPU run,
@@ -75,9 +75,11 @@ param(
     [string]$OutDir = (Join-Path ([System.IO.Path]::GetTempPath()) "vp-chain-gate"),
     # The reference build's renderer DLL for ByteIdenticalToTheR6BaselineWithThePlaceholdersOff (VP_TEST_BASELINE_RENDERER_DLL);
     # missing or empty: the test reports SKIP-NO-BASELINE and fails (W6 fix A1).
-    [string]$BaselineRendererDll = "D:\codex\videoprocessor\r2-w6-before\x64\Release\vprenderer\VideoProcessorVPRenderer.dll",
+    # PUBLIC-HYGIENE-OK owner's local reference-build location, the gate's documented default (W6 fix A1 brief)
+    [string]$BaselineRendererDll ="D:\codex\videoprocessor\r2-w6-before\x64\Release\vprenderer\VideoProcessorVPRenderer.dll",
     # Bill's renderer DLL for OriginalPathwayByteIdenticalToBill (VP_TEST_BILL_RENDERER_DLL); missing or empty: fails likewise.
-    [string]$BillRendererDll = "D:\codex\baselines\bill-a591ad3b5\vprenderer\VideoProcessorVPRenderer.dll",
+    # PUBLIC-HYGIENE-OK owner's local reference-build location, the gate's documented default (W6 fix A1 brief)
+    [string]$BillRendererDll ="D:\codex\baselines\bill-a591ad3b5\vprenderer\VideoProcessorVPRenderer.dll",
     [switch]$LoopTier,           # after the gate, also run the loop tier (tools/looprig/run_loop_tier.ps1) when a rig is present; no rig = SKIP-NO-RIG, not a failure
     [string]$LoopTierMode = "1080p60",
     [switch]$LenientDelay        # the delay gate reports instead of failing (VP_DELAY_GATE_STRICT off)

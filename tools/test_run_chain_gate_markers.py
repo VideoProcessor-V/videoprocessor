@@ -25,6 +25,7 @@ GATE = os.path.join(_dir, "run_chain_gate.ps1")
 PREREQ = os.path.join(ROOT, "src", "VP-V", "tests", "support", "HardwarePrerequisites.cpp")
 HARNESS = os.path.join(ROOT, "src", "VP-V", "tests", "harness", "RendererCaptureHarnessTests.cpp")
 IDENTITY_TESTS = ("OriginalPathwayByteIdenticalToBill", "ByteIdenticalToTheR6BaselineWithThePlaceholdersOff")
+# PUBLIC-HYGIENE-OK the gate's documented default for Bill's reference build (W6 fix A1 brief)
 BILL_DEFAULT = r"D:\codex\baselines\bill-a591ad3b5\vprenderer\VideoProcessorVPRenderer.dll"
 
 
