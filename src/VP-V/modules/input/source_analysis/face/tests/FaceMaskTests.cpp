@@ -132,6 +132,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(FaceMaskIsDerivedNotJobbedOwnedByTheFaceUnitAndHasFiveDeclaredReaders)
 		{
 			using namespace VpSkeleton;
+			using namespace VpSkeleton::Catalog;
 			const StaticClass c = StaticClassOf(kFaceMask);
 			Assert::IsTrue(c.classed && c.cls == JobClass::Derived && !c.jobbed, L"Derived, not jobbed (owner fill, reader-driven)");
 			const ProductRow* row = RowOf(kFaceMask);
