@@ -1744,7 +1744,7 @@ namespace TdV2
 	// step composes (H_{cur->anchor} = H_{prev->anchor} * H_{cur->prev}) or starts the chain when the anchor is the previous
 	// unique frame; a missing step breaks the chain until the next re-anchor, so a stale H is never used. An invalid H
 	// makes the anchor's camera cells use the vectors (dpbHomographyUsed stays false). CPU engine and both GPU paths share
-	// these two functions.
+	// these two functions and BreakAnchorHomographyOnFlash below.
 	inline Homography3x3 AnchorHomographyAtReanchor(const Homography3x3& stepAtReanchor)
 	{
 		return stepAtReanchor.valid ? Homography3x3::Identity(true) : Homography3x3{};
@@ -1771,6 +1771,19 @@ namespace TdV2
 			return false;
 		}
 		return true;
+	}
+
+	// TD-ANCHOR-H, audit HIGH-1 (2026-11-29): a P4 flash frame with a live anchor BREAKS the chain (invalidate, not compose).
+	// The flash frame is abstained (not measured, not a reference), and both P7 steps that straddle it - H_{f -> f-1} (flash
+	// vs pre-flash) and H_{f+1 -> f} (post-flash vs flash) - are fitted across a photometric break, so neither is a
+	// trustworthy camera measurement. Skipping the flash's step instead left H_{f-1 -> anchor} valid and the next frame
+	// composed it with H_{f+1 -> f}, missing H_{f -> f-1} (a stale H). Invalid, the chain stays broken until the next
+	// re-anchor (AdvanceAnchorHomography keeps an invalid H invalid when the anchor is not the previous unique frame), and
+	// the anchor's camera cells use the vectors, visibly (StandInKind::AnchorHomographyChainAbsent at the consumer).
+	// CPU engine and both GPU paths call this from their flash path.
+	inline void BreakAnchorHomographyOnFlash(Homography3x3& h)
+	{
+		h = Homography3x3{};
 	}
 
 	// ---- Stage A4-1: Continuous C^1 Hermite Smoothstep & Per-Region Descriptor Math (Rule 1) ----

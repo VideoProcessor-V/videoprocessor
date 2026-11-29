@@ -1608,6 +1608,8 @@ namespace TdV2
 				++flashAbstainCount_;
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2ReferenceEngine P4 flash abstained (K=0, bank preserved)");
+				if (hasAnchor_)
+					BreakAnchorHomographyOnFlash(anchorHomography_); // TD-ANCHOR-H HIGH-1: invalidate (see TdV2BlendMath.h)
 				if (hasAnchor_ && !in.isPulldownRepeat)
 					++anchorAgeFrames_;
 				hasLastSeq_ = true;
@@ -1904,6 +1906,9 @@ namespace TdV2
 						res.carryUsed = true;
 						if (ancCamH.valid)
 							res.dpbHomographyUsed = true;
+						else if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && standIns != nullptr)
+							standIns->Engage(StandInKind::AnchorHomographyChainAbsent,
+								"TdV2ReferenceEngine anchor H invalid (no / broken P7 step chain): camera cells on the vectors"); // audit MEDIUM-1
 					}
 				}
 				else if (cfg_.enableCarryForward && hasCarry_ && carryClean_.w == w && carryClean_.h == h)

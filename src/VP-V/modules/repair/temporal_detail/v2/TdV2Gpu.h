@@ -1543,6 +1543,8 @@ namespace Gpu
 				out.flashAbstained = true;
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2GpuEngine::ProcessFrameGpu P4 flash abstained (K=0, bank preserved)");
+				if (hasAnchor_)
+					BreakAnchorHomographyOnFlash(anchorHomography_); // TD-ANCHOR-H HIGH-1: invalidate (see TdV2BlendMath.h)
 				if (hasAnchor_ && !in.isPulldownRepeat)
 					++anchorAgeFrames_;
 				hasLastSeq_ = true;
@@ -1791,6 +1793,9 @@ namespace Gpu
 						out.carryUsed = true;
 						if (ancCamH.valid)
 							out.dpbHomographyUsed = true;
+						else if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && standIns != nullptr)
+							standIns->Engage(StandInKind::AnchorHomographyChainAbsent,
+								"TdV2GpuEngine::ProcessFrameGpu anchor H invalid (no / broken P7 step chain): camera cells on the vectors"); // audit MEDIUM-1
 					}
 				}
 				else if (cfg_.enableCarryForward && hasCarry_ && carryW_ == w && carryH_ == h)
@@ -2233,6 +2238,8 @@ namespace Gpu
 				res.flashAbstained = true;
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2GpuEngine P4 flash abstained (K=0, bank preserved)");
+				if (hasAnchor_)
+					BreakAnchorHomographyOnFlash(anchorHomography_); // TD-ANCHOR-H HIGH-1: invalidate (see TdV2BlendMath.h)
 				if (hasAnchor_ && !in.isPulldownRepeat)
 					++anchorAgeFrames_;
 				hasLastSeq_ = true;
@@ -2510,6 +2517,9 @@ namespace Gpu
 						res.carryUsed = true;
 						if (ancCamH.valid)
 							res.dpbHomographyUsed = true;
+						else if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && standIns != nullptr)
+							standIns->Engage(StandInKind::AnchorHomographyChainAbsent,
+								"TdV2GpuEngine anchor H invalid (no / broken P7 step chain): camera cells on the vectors"); // audit MEDIUM-1
 					}
 				}
 				else if (cfg_.enableCarryForward && hasCarry_ && carryW_ == w && carryH_ == h)
