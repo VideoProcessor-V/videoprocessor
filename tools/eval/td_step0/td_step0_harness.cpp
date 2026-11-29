@@ -252,6 +252,9 @@ namespace
 		// other active references j of E[d_i d_j] = the current frame's own error variance when errors are independent, >= 0),
 		// no master. With +eqSplit it is a blind import-AMOUNT estimator. Same cells, folds and solver as the oracle.
 		bool blindC = false;
+		// +wc<n> (TD lead 5, 11-29, ceiling robustness c): the oracle's WEIGHT cells are n x n px (4 / 8 / 16) instead of the
+		// 16-px motion cells; the warp keeps the 16-px vectors. 0 = 16. ORP_none (unstructured) only.
+		int wCellPx = 0;
 		bool CustomSplit() const { return sigmaFine > 0.0 || sigmaBase > 0.0; }
 	};
 
@@ -356,8 +359,10 @@ namespace
 	TdV2Plane RunOracleConvex(const Config& cfg, const OracleOpts& o, const FrameData& cur, const TdV2Plane& masterY,
 	                          const std::vector<RefIn>& refsIn, SharedCache& cache)
 	{
-		const int w = cur.recvY.w, h = cur.recvY.h, cellPx = kCanonicalBlockPx;
+		const int w = cur.recvY.w, h = cur.recvY.h;
+		const int cellPx = (o.wCellPx > 0 && !o.engineLike) ? o.wCellPx : kCanonicalBlockPx; // weight cells (+wc<n>)
 		const int cw = (w + cellPx - 1) / cellPx, ch = (h + cellPx - 1) / cellPx;
+		const int mcw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx, mch = (h + kCanonicalBlockPx - 1) / kCanonicalBlockPx; // motion cells
 		const size_t nCells = static_cast<size_t>(cw) * ch;
 		const ActiveRect active = ActiveRect::Full(w, h);
 		const TdV2Plane& X = o.useSplit ? cur.clean : cur.recvY;
@@ -375,7 +380,7 @@ namespace
 		std::vector<R> refs;
 		for (const RefIn& ri : refsIn)
 		{
-			if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(cw, ch)) continue;
+			if (ri.fd == nullptr || ri.mf == nullptr || !ri.mf->IsWellFormed(mcw, mch)) continue;
 			// the engine's gate call with the engine's arguments: frame span |t - ref| (speed per frame), no fast-object mask
 			// (none supplied to the engine either), the arm's trajectory-dilation switch, canonical cells
 			const int span = std::abs(cur.idx - ri.fd->idx);
@@ -1095,6 +1100,21 @@ namespace
 		// carry / drift telemetry (proves the memory reference and kDrift are exercised; CPU engine arms)
 		size_t nAnchorUsed = 0, nDriftBarredCells = 0, nHeldOutRejectCells = 0, nDriftReduced = 0;
 		size_t nPrevPeak2 = 0, nDirectField = 0, nCutFrames = 0, nComposedField = 0;
+		// ceiling robustness (TD lead 5, 11-29; coordinator a / b / d / f): +rs<set> = the oracle's reference SET (ORP_* only):
+		//   1 rsP1 {prev}            2 rsN1 {next}             3 rsP2 {prev, prev2}        4 rsP4 {prev .. prev4} (reach 8 back)
+		//   5 rsA4 {prev, next <= t+4 (the 4-ahead queue)}     6 rsK4 {prev, prev2, next, next2} (ahead reach 6)
+		//   7 rsK4a4 = rsK4 with the ahead reach 4             8 rsN2a4 {next, next2} (forward only, <= t+4)
+		//   9 rsAdj4 {t-2, t-1, t+1, t+2} any frame (peaks are TD targets too)              10 rsAdj2 {t-1, t+1} any frame
+		//  11 rsCarry {last confirmed peak, U14 COMPOSED field}  12 rsCarryD {last confirmed peak, DIRECT field}
+		//  13 rsCarryBest {the recent window frame (t-8..t-1) with the best received PSNR vs its master, composed}
+		//  14 rsFwd {next confirmed peak <= t+4, direct}       15 rsBlendCarry {prev, next, last confirmed peak composed}
+		//  16 rsBlendBest {prev, next, best recent frame composed}
+		// "peaks" follow the arm's roles (true peaks by default, +blindRefs = the detector's, +refsAll adds Reference roles).
+		// +allF (d): peak frames are TD targets too (their references exclude themselves); the report scores all window frames.
+		int refSet = 0;
+		bool allFrames = false;
+		size_t nOxFrames = 0, nOxRefs = 0, nOxComposedMissing = 0;
+		std::FILE* oxLog = nullptr; // <arm>.refs.csv: t, K, ref:composed ... (frames since the anchor for the carry analysis)
 		bool chromaOracle = false;   // oracle arms: also run the chroma ceiling (Cb, Cr)        // references = the adjacent frames t-1, t+1 (every frame processed)
 		bool chroma = false;
 		bool cdiag = false;
@@ -1215,6 +1235,17 @@ namespace
 		else if (m == "subpix") c.enableSubpixelHAttenuationDebias = true;
 		else if (m == "noJoint") c.enableJointCrossBandBound = false;
 		else if (m == "4k60") ApplyRealTime4k60Speedups(c);
+		else if (m.rfind("rs", 0) == 0 && m.size() > 2 && std::isupper(static_cast<unsigned char>(m[2])))
+		{
+			static const char* kSets[] = { "", "rsP1", "rsN1", "rsP2", "rsP4", "rsA4", "rsK4", "rsK4a4", "rsN2a4", "rsAdj4", "rsAdj2",
+			                               "rsCarry", "rsCarryD", "rsCarryBest", "rsFwd", "rsBlendCarry", "rsBlendBest" };
+			int found = 0;
+			for (int i = 1; i < static_cast<int>(sizeof(kSets) / sizeof(kSets[0])); ++i) if (m == kSets[i]) found = i;
+			if (found == 0) return false;
+			a.refSet = found;
+		}
+		else if (m == "allF") a.allFrames = true;
+		else if (m.rfind("wc", 0) == 0 && m.size() > 2 && std::isdigit(static_cast<unsigned char>(m[2]))) a.oo.wCellPx = std::atoi(m.c_str() + 2);
 		else if (m == "refsAll") a.refsAll = true;
 		else if (m == "refsAllT") { a.refsAll = true; a.refsAllTargets = true; }
 		else if (m == "noCamH") a.noCamH = true;
@@ -1361,6 +1392,16 @@ namespace
 		const bool sweep = a.oo.CustomSplit() || a.oo.bandMask != 7 || a.oo.hGrainK > 0.0 || a.oo.l4 || a.oo.eqSplit || a.oo.lmDarkPct > 0.0 || a.oo.blindC;
 		if (sweep && a.kind != ArmKind::OracleConvex) return false; // the engine's split is the U2 table: oracle arms only
 		if (a.chromaOracle && a.kind != ArmKind::OracleConvex) return false; // +cor: oracle arms only
+		// ceiling robustness: reference sets / all frames on the intended oracle (ORP_*) only; finer weight cells on the
+		// UNSTRUCTURED ceiling only (ORP_none: no gates / pools, whose 16-px statistics would not match) and not with the
+		// per-cell band rules that read 16-px cell state (hg / lmDark / l4)
+		if ((a.refSet != 0 || a.allFrames) && !(a.kind == ArmKind::OracleConvex && a.intended)) return false;
+		if (a.oo.wCellPx != 0)
+		{
+			if (!(a.kind == ArmKind::OracleConvex && !a.oo.engineLike)) return false;
+			if (a.oo.wCellPx != 4 && a.oo.wCellPx != 8 && a.oo.wCellPx != 16) return false;
+			if (a.oo.hGrainK > 0.0 || a.oo.lmDarkPct > 0.0 || a.oo.l4) return false;
+		}
 		if (a.oo.CustomSplit())
 		{
 			const double sF = a.oo.sigmaFine > 0.0 ? a.oo.sigmaFine : VpUnit::BandFromBase::kSigmaFine;
@@ -1812,6 +1853,7 @@ int main(int argc, char** argv)
 		}
 		a->out = std::fopen((outDir + "\\" + a->name + ".cells.f32").c_str(), "wb");
 		if (a->cdiag) a->cdg = std::fopen((outDir + "\\" + a->name + ".cdiag.f32").c_str(), "wb");
+		if (a->refSet != 0) a->oxLog = std::fopen((outDir + "\\" + a->name + ".refs.csv").c_str(), "w");
 		if (a->c2x2)
 		{
 			CreateDirectoryA((outDir + "\\c2x2").c_str(), nullptr);
@@ -2000,7 +2042,21 @@ int main(int argc, char** argv)
 			std::fwrite(rec.data(), sizeof(float), rec.size(), recvOut);
 		}
 		// reference sets per arm, then every needed motion field once, in parallel
-		struct ArmRefs { bool peak = false; int pr = -1, nx = -1, pr2 = -1, lc = -1; bool confirmed = false; };
+		// rsCarryBest / rsBlendBest: the received frame's own quality vs its master (window frames only; -SSE, higher = better)
+		std::map<int, double> psnrCache;
+		auto recvPsnr = [&](int j) -> double
+		{
+			const auto itR = ring.find(j);
+			if (itR == ring.end() || !itR->second->hasMaster) return -1e300;
+			const auto itC = psnrCache.find(j);
+			if (itC != psnrCache.end()) return itC->second;
+			const FrameData& f = *itR->second;
+			double s = 0.0;
+			const size_t n = (std::min)(f.recvY.v.size(), f.mY.size());
+			for (size_t i = 0; i < n; ++i) { const double d = f.recvY.v[i] - static_cast<double>(f.mY[i]); s += d * d; }
+			return psnrCache[j] = -s;
+		};
+		struct ArmRefs { bool peak = false; int pr = -1, nx = -1, pr2 = -1, lc = -1; bool confirmed = false; std::vector<std::pair<int, bool>> ox; };
 		std::vector<ArmRefs> armRefs(arms.size());
 		std::set<std::pair<int, int>> needPairs;
 		std::set<int> needChains; // anchor offsets t - lc to compose through U14
@@ -2023,6 +2079,75 @@ int main(int argc, char** argv)
 				r.confirmed = !a.adjRefs && isConfirmedI(t, tr, a.refsAll);
 				if (a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry)
 					r.lc = lastConfirmedI(t, tr, a.refsAll, a.cfg.maxAnchorAgeFrames);
+				if (a.allFrames) r.peak = false; // +allF: peak frames are TD targets too (prev / next exclude the frame itself)
+				if (a.refSet != 0)
+				{
+					// ceiling-robustness reference sets (oracle only): ox = (frame, composed field?)
+					const int S = a.refSet;
+					const bool anyFrame = (S == 9 || S == 10);
+					if (anyFrame) r.peak = false;
+					auto nextR = [&](int from, int reach) -> int
+					{
+						for (int j = from + 1; j <= (std::min)(lastNeeded, t + reach); ++j)
+						{
+							if (cuts.CutAt(static_cast<uint64_t>(j))) return -1;
+							if (isPeakI(j, tr, a.refsAll)) return j;
+						}
+						return -1;
+					};
+					auto prevR = [&](int from) -> int
+					{
+						for (int j = from - 1; j >= (std::max)(decodeFrom, t - kContractBackRefs); --j)
+						{
+							if (cuts.CutAt(static_cast<uint64_t>(j + 1))) return -1;
+							if (isPeakI(j, tr, a.refsAll)) return j;
+						}
+						return -1;
+					};
+					auto add = [&](int f, bool comp) { if (f >= 0 && f != t) for (const auto& e : r.ox) if (e.first == f && e.second == comp) return; if (f >= 0 && f != t) r.ox.push_back({ f, comp }); };
+					const int p1 = prevR(t), p2 = p1 >= 0 ? prevR(p1) : -1;
+					const int n6 = nextR(t, kContractAheadCeiling), n4 = nextR(t, 4);
+					const int n6b = n6 >= 0 ? nextR(n6, kContractAheadCeiling) : -1, n4b = n4 >= 0 ? nextR(n4, 4) : -1;
+					const int lcA = lastConfirmedI(t, tr, a.refsAll, a.cfg.maxAnchorAgeFrames);
+					int best = -1;
+					if (S == 13 || S == 16)
+					{
+						double bestPsnr = -1e30;
+						for (int j = t - 1; j >= (std::max)(decodeFrom, t - kContractBackRefs); --j)
+						{
+							if (cuts.CutAt(static_cast<uint64_t>(j + 1))) break;
+							const double q = recvPsnr(j);
+							if (q > bestPsnr) { bestPsnr = q; best = j; }
+						}
+					}
+					int fwdA = -1;
+					for (int j = t + 1; S == 14 && j <= (std::min)(lastNeeded, t + 4); ++j)
+					{
+						if (cuts.CutAt(static_cast<uint64_t>(j))) break;
+						if (isConfirmedI(j, tr, a.refsAll)) { fwdA = j; break; }
+					}
+					switch (S)
+					{
+					case 1: add(p1, false); break;
+					case 2: add(n6, false); break;
+					case 3: add(p1, false); add(p2, false); break;
+					case 4: { int p = p1; for (int i = 0; i < 4 && p >= 0; ++i) { add(p, false); p = prevR(p); } } break;
+					case 5: add(p1, false); add(n4, false); break;
+					case 6: add(p1, false); add(p2, false); add(n6, false); add(n6b, false); break;
+					case 7: add(p1, false); add(p2, false); add(n4, false); add(n4b, false); break;
+					case 8: add(n4, false); add(n4b, false); break;
+					case 9: for (int d : { -2, -1, 1, 2 }) { const int f = t + d; if (f >= decodeFrom && f <= lastNeeded && !cutBetween((std::min)(f, t), (std::max)(f, t))) add(f, false); } break;
+					case 10: for (int d : { -1, 1 }) { const int f = t + d; if (f >= decodeFrom && f <= lastNeeded && !cutBetween((std::min)(f, t), (std::max)(f, t))) add(f, false); } break;
+					case 11: add(lcA, true); break;
+					case 12: add(lcA, false); break;
+					case 13: add(best, true); break;
+					case 14: add(fwdA, false); break;
+					case 15: add(p1, false); add(n6, false); add(lcA, true); break;
+					case 16: add(p1, false); add(n6, false); add(best, true); break;
+					default: break;
+					}
+					if (r.ox.size() > static_cast<size_t>(kMaxBlendRefs)) r.ox.resize(kMaxBlendRefs);
+				}
 			}
 			else
 			{
@@ -2036,6 +2161,12 @@ int main(int argc, char** argv)
 			if (!r.peak && r.nx >= 0) needPairs.insert({ t, r.nx });
 			if (!r.peak && r.pr2 >= 0) needPairs.insert({ t, r.pr2 });
 			if (!a.intended && r.peak && r.pr >= 0 && a.kind == ArmKind::Engine && a.cfg.enableAnchoredCarry) needPairs.insert({ t, r.pr });
+			if (!r.peak)
+				for (const auto& e : r.ox)
+				{
+					if (e.second) needChains.insert(t - e.first);
+					else needPairs.insert({ t, e.first });
+				}
 			if (a.intended && r.lc >= 0)
 			{
 				needChains.insert(t - r.lc);
@@ -2373,12 +2504,34 @@ int main(int argc, char** argv)
 					}
 				}
 			}
-			else if (!peak && (pm != nullptr || nm != nullptr))
+			else if (!peak && (a.refSet != 0 || pm != nullptr || nm != nullptr))
 			{
 				std::vector<RefIn> rin;
-				if (pm != nullptr) rin.push_back(RefIn{ ring.at(pr).get(), pm });
-				if (nm != nullptr) rin.push_back(RefIn{ ring.at(nx).get(), nm });
-				if (inWin)
+				if (a.refSet != 0)
+				{
+					// ceiling robustness: the arm's reference SET (direct harness fields, or the U14 composed field to the anchor)
+					std::string row = std::to_string(t);
+					for (const auto& e : armRefs[ai].ox)
+					{
+						const CellMotionField* mf = nullptr;
+						if (e.second) { const auto itc = composedByOffset.find(t - e.first); if (itc != composedByOffset.end()) mf = &itc->second; else ++a.nOxComposedMissing; }
+						else mf = motionGet(t, e.first);
+						if (mf == nullptr || !ring.count(e.first)) continue;
+						rin.push_back(RefIn{ ring.at(e.first).get(), mf });
+						row += "," + std::to_string(e.first) + (e.second ? ":c" : ":d");
+					}
+					if (inWin)
+					{
+						++a.nOxFrames; a.nOxRefs += rin.size();
+						if (a.oxLog != nullptr) std::fprintf(a.oxLog, "%s\n", row.c_str());
+					}
+				}
+				else
+				{
+					if (pm != nullptr) rin.push_back(RefIn{ ring.at(pr).get(), pm });
+					if (nm != nullptr) rin.push_back(RefIn{ ring.at(nx).get(), nm });
+				}
+				if (inWin && !rin.empty())
 				{
 					OracleOpts oo = a.oo;
 					oo.defocusMask = trueDefocus.empty() ? nullptr : &trueDefocus;
@@ -2429,7 +2582,7 @@ int main(int argc, char** argv)
 			LOG("frame %d/%d shared %.0fs motion %.0fs |%s", t, winEnd - 1, secShared, secMotion, line.c_str());
 		}
 	}
-	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); if (ap->gtf) std::fclose(ap->gtf); }
+	for (auto& ap : arms) { if (ap->out) std::fclose(ap->out); if (ap->cdg) std::fclose(ap->cdg); if (ap->gtf) std::fclose(ap->gtf); if (ap->oxLog) std::fclose(ap->oxLog); }
 	if (gtMaster) std::fclose(gtMaster);
 	if (gtRecv) std::fclose(gtRecv);
 	if (defocusOut != nullptr)
@@ -2447,6 +2600,10 @@ int main(int argc, char** argv)
 		std::fprintf(rj, "cells_w=%d\ncells_h=%d\nwindow_start=%d\nwindow_len=%d\nfields_arm=sseY,meanErrY,sseC,lapE\nfields_recv=sseY,meanErrY,sseC,lapE,lapE_master\n", cw, ch, winStart, winLen);
 		std::fprintf(rj, "cdiag_checked=%zu\ncdiag_mismatch=%zu\ncdiag_max_rel=%.3e\n", cdiagChecked, cdiagMismatch, cdiagMaxRel);
 		for (auto& ap : arms) std::fprintf(rj, "arm=%s secs=%.1f processed=%zu gpu_failures=%zu box=%d%s\n", ap->name.c_str(), ap->secs, ap->processed, ap->gpuFailures, ap->boxFmt, ap->boxUnidentified ? "u" : "");
+		for (auto& ap : arms)
+			if (ap->refSet != 0)
+				std::fprintf(rj, "oxstats %s window_frames_with_refs=%zu mean_K=%.2f composed_missing=%zu all_frames=%d\n", ap->name.c_str(), ap->nOxFrames,
+				             ap->nOxFrames ? static_cast<double>(ap->nOxRefs) / ap->nOxFrames : 0.0, ap->nOxComposedMissing, ap->allFrames ? 1 : 0);
 		// the configuration next to every number (owner rule 11-28): full engine Config per arm, oracle parts, refs, path
 		for (auto& ap : arms)
 		{
