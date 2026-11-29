@@ -249,7 +249,10 @@ namespace VideoProcessorTest
 					stage.Register(f, host, { weight, grainWanted, noSsim }, hooks);
 					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
-					image.repr.levels = out.repr.levels = PL_COLOR_LEVELS_FULL;
+					// Opus review 2026-11-29 H-2: the fixtures hold the Y plane's RAW codes (code / (2^bits - 1)), so the picture is
+					// LIMITED range: the below-black patch (32 / 1023) decodes below 0 and the above-white patch (1000 / 1023) above 1,
+					// where a clamp would act. Tagged FULL (before) both patches sat inside [0, 1] and no clip could show.
+					image.repr.levels = out.repr.levels = PL_COLOR_LEVELS_LIMITED;
 					image.color.transfer = out.color.transfer = PL_COLOR_TRC_BT_1886;
 					pl_render_params params = pl_render_default_params;
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
@@ -369,9 +372,20 @@ namespace VideoProcessorTest
 					}
 				ringH /= (std::max)(ringN, static_cast<size_t>(1));
 				ringR /= (std::max)(ringN, static_cast<size_t>(1));
-				// BTB / WTW patches (source 64x64 at the top corners; their centres scaled to the output).
-				const int bx = static_cast<int>(32 / sx), by = static_cast<int>(32 / syy), wx = static_cast<int>((fx.w - 32) / sx);
-				const double btb = hyb[static_cast<size_t>(by) * W + bx], wtw = hyb[static_cast<size_t>(by) * W + wx];
+				// BTB / WTW patches (source 64x64 at the top corners). Opus review H-2: the WORST output pixel over a band across the
+				// whole patch interior (source 4..60 px: every pixel at least 4 source px from the patch edge, outside the support of
+				// every branch kernel at ratio >= 1), not one centre pixel that any normalised kernel reproduces.
+				double btb = 0.0, wtw = 1.0e9;
+				{
+					const int y0 = static_cast<int>(std::ceil(4.0 / syy)), y1 = static_cast<int>(std::floor(60.0 / syy));
+					const int bx0 = static_cast<int>(std::ceil(4.0 / sx)), bx1 = static_cast<int>(std::floor(60.0 / sx));
+					const int wx0 = static_cast<int>(std::ceil((fx.w - 60.0) / sx)), wx1 = static_cast<int>(std::floor((fx.w - 4.0) / sx));
+					for (int yy = y0; yy < y1; ++yy)
+					{
+						for (int x = bx0; x < bx1; ++x) btb = (std::max)(btb, hyb[static_cast<size_t>(yy) * W + x]);
+						for (int x = wx0; x < wx1; ++x) wtw = (std::min)(wtw, hyb[static_cast<size_t>(yy) * W + x]);
+					}
+				}
 				// PSNR against the 4K master where the output is its raster.
 				double psnrH = 0.0, psnrR = 0.0;
 				if (fx.truth != "-")
@@ -407,8 +421,13 @@ namespace VideoProcessorTest
 				for (int z = 0; z < 3; ++z)
 					if (ret[z] >= 0.0 && (ret[z] < lo[z] || ret[z] > hi[z]))
 						failures.push_back(id + ": grain " + zn[z] + " " + std::to_string(ret[z]));
-				if (!(btb * 1023.0 < 64.0)) failures.push_back(id + ": BTB lost (" + std::to_string(btb * 1023.0) + ")");
-				if (!(wtw * 1023.0 > 940.0)) failures.push_back(id + ": WTW lost (" + std::to_string(wtw * 1023.0) + ")");
+				// Derived bars (10-bit-equivalent codes): halfway between the patch's own code and the nominal limit a clamp would
+				// write (black 16/255, white 235/255 of 1023 = 64.2 / 942.7). Patches: 10-bit 32 / 1000, 8-bit 8 / 250 (32.1 / 1003).
+				const double top = static_cast<double>((1 << fx.bits) - 1);
+				const double patchB = fx.btb * 1023.0 / top, patchW = fx.wtw * 1023.0 / top;
+				const double barB = 0.5 * (patchB + 16.0 / 255.0 * 1023.0), barW = 0.5 * (patchW + 235.0 / 255.0 * 1023.0);
+				if (!(btb * 1023.0 < barB)) failures.push_back(id + ": BTB lost (worst " + std::to_string(btb * 1023.0) + " >= " + std::to_string(barB) + ")");
+				if (!(wtw * 1023.0 > barW)) failures.push_back(id + ": WTW lost (worst " + std::to_string(wtw * 1023.0) + " <= " + std::to_string(barW) + ")");
 				if (ringH > ringR * 1.02 + 1e-6) failures.push_back(id + ": ringing above the sharp pass");
 				pl_tex_destroy(gpu, &src);
 				pl_tex_destroy(gpu, &level);
