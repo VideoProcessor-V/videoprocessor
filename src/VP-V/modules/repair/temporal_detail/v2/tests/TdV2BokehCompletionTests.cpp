@@ -878,9 +878,12 @@ public:
 		}
 
 		// Digests recorded on the inert scaffold (behaviour of 6e4ad2c0a); see the RED commit message.
+		// TD package G: the three P0 (RealTime) luma digests 0, 2, 6 re-recorded at 9e0c31231, where the CPU engine twins
+		// the GPU SC-05 half-res (L, D3) split (Config::enableHalfResLowBandSplit, lead-accepted CPU RealTime change);
+		// every Reference and chroma digest is unchanged.
 		static const uint64_t kBase[] = {
-			0x29683f6d51567082ull, 0xcecd441d3c7680a7ull, 0x24bb047ab95fa146ull, 0x24bb047ab95fa146ull,
-			0x2e83d817e93d576bull, 0x2e83d817e93d576bull, 0x2e83d817e93d576bull, 0x8934187d0295d4d2ull,
+			0x3d7bd518f890c30aull, 0xcecd441d3c7680a7ull, 0xdcb7a020015e54d2ull, 0x24bb047ab95fa146ull,
+			0x2e83d817e93d576bull, 0x2e83d817e93d576bull, 0xca4b97aebbcf3ac9ull, 0x8934187d0295d4d2ull,
 			0x7d43fd847fb13a9full, 0x1e403edbcd276e87ull, 0xc808b38ffed645e6ull, 0xfb94189aa8564e10ull
 		};
 		Assert::AreEqual(sizeof(kBase) / sizeof(kBase[0]), d.size());
