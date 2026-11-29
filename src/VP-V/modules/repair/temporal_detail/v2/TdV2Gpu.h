@@ -75,6 +75,9 @@ namespace Gpu
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
 		size_t focusVetoCells = 0;
+		// TD pkg G: GPU twin of FrameProcessResult::focusChangeCells (per-cell luma rack-focus change; filled from the
+		// cell-diagnostic readback, cell_diag_flags.x == 1).
+		std::vector<uint8_t> focusChangeCells;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
 		size_t a2InvalidCells = 0;

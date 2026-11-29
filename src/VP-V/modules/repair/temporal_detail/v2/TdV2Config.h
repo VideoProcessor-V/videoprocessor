@@ -398,6 +398,11 @@ namespace TdV2
 		//   - enableAuto4k60SingleRef (SC-10a): automatic K=2 -> K=1 cap when w*h >= 3840*2160 && sourceHz >= 50 Hz.
 		//   - enableRoleAdaptiveK (SC-10b): K=0 clean confirmed peak, K=1 shallow dip (Reference), K=2 deep valley (NonReference).
 		//   - enableCoverageAdaptiveK (SC-10c): activeTileFraction with [0.75, 0.625] hysteresis capping K=2 -> K=1 visibly.
+		// SC-05 (TD package G): half-res (L, D3) band split in RealTime: 2x2 area reduction, U2 HalfSigma(kSigmaBase) /
+		// HalfSigma(kSigmaLow) separable taps at half resolution, bilinear reconstruction; M = G(kSigmaFine) - L and H stay
+		// full resolution. ONE field read by both engines (HalfResLowBandSplitActive): the CPU reference engine twins the GPU
+		// compact path. Default true = the GPU behaviour of every RealTime config before the field existed; Reference never splits.
+		bool enableHalfResLowBandSplit = true;
 		bool enableNorm16RealTimeBands = false;
 		bool enableHalfResChromaL = false;
 		bool enablePhaseATileEarlyOut = false;
@@ -461,6 +466,11 @@ namespace TdV2
 		bool enableFocusStandInFeed = false;
 		bool bokehMatchKeepsMid = false;
 		bool enableChromaRackFocusFallback = true;
+		// TD package G (CHR-MEDIUM-3 option b, default false = today's behaviour): the CALLER passes the luma engine's per-cell
+		// rack-focus change (FrameProcessResult / GpuProcessResult::focusChangeCells) to the chroma engines as
+		// explicitFocusChangeCells (only while enableChromaRackFocusFallback), so chroma runs no second focus detector.
+		// Read by callers (test fixtures, the Step-0 harness; production: the slot-90 integration after W6).
+		bool chromaFollowsLumaFocusChange = false;
 
 		// Pass 5 (Lever 2): Active-cell surviving-corner Huber weight renormalization (default OFF so
 		// legacy spatial bilinear stays bit-identical for SOTA-4/SOTA-8; enabled in MakeRealTime4k60Preset).
@@ -481,6 +491,12 @@ namespace TdV2
 	inline bool BokehMatchKeepsMid(const Config& cfg)
 	{
 		return cfg.bokehMode == BokehMode::LowMidCellOnly || (cfg.bokehMatchKeepsMid && cfg.skipFineBandInBokeh);
+	}
+
+	// SC-05: the half-res (L, D3) band split runs only in RealTime with enableHalfResLowBandSplit (both CPU and GPU engines).
+	inline bool HalfResLowBandSplitActive(const Config& cfg)
+	{
+		return cfg.preset == Preset::RealTime && cfg.enableHalfResLowBandSplit;
 	}
 
 	// Exact guard for SC-06 16-bit normalized integer RealTime bands (NEVER activates in Reference or sourceBits > 12).
@@ -627,12 +643,14 @@ namespace TdV2
 			cfg.momentPoolRadiusCells = 1;  // 3x3 pooling (SC-01 off)
 			cfg.enableLongAnchor = true;    // SC-02 off (still gated by drift stand-in availability)
 			cfg.cellProjIterations = 2;     // SC-03 off
+			cfg.enableHalfResLowBandSplit = false; // SC-05 off
 		}
 		else
 		{
 			cfg.momentPoolRadiusCells = 0;  // 1x1 pooling (SC-01 active)
 			cfg.enableLongAnchor = false;   // SC-02 active
 			cfg.cellProjIterations = 1;     // SC-03 active
+			cfg.enableHalfResLowBandSplit = true; // SC-05 active (both engines)
 			cfg.enableCheckerboardCellStats = false;
 		}
 		return cfg;

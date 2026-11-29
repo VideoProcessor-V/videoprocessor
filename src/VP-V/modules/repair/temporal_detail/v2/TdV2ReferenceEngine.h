@@ -366,8 +366,11 @@ namespace TdV2
 		TdV2Plane D3;  // L - G(6.0) clean (for focus E2/(E2+E3) stand-in)
 	};
 
-	inline ThreeBandPlanes DecomposeActiveBands(const TdV2Plane& clean, const ActiveRect& active, StandInRegistry* standIns = nullptr)
+	// `halfResLowBandSplit` (SC-05, HalfResLowBandSplitActive): scaffold, not read yet.
+	inline ThreeBandPlanes DecomposeActiveBands(const TdV2Plane& clean, const ActiveRect& active, StandInRegistry* standIns = nullptr,
+	                                            bool halfResLowBandSplit = false)
 	{
+		(void)halfResLowBandSplit;
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::BandMemoW2);
 
@@ -1013,6 +1016,10 @@ namespace TdV2
 		std::vector<double> bokehFocusConf;
 		std::vector<uint8_t> bokehFineSkipCells;
 		size_t focusStandInFeedCells = 0;
+		// TD pkg G (CHR-MEDIUM-3 option b): per-cell luma rack-focus change (FocusCellInfo::focusChange, incl. an explicit
+		// luma map), always filled when the engine runs. With Config::chromaFollowsLumaFocusChange the caller passes it as
+		// ChromaProcessInput / ChromaGpuInput::explicitFocusChangeCells (then neither chroma engine runs its own detector).
+		std::vector<uint8_t> focusChangeCells;
 
 		// Step-0 harness diagnostics, filled only when FrameProcessInput::exportCellDiagnostics (else empty):
 		// [band][ref slot][cell] final blind c_k handed to the solver, and the own-cell (1x1) C_kk; NaN = not solved.
