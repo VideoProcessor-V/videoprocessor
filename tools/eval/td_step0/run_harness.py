@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Launch the Step-0 harness for one stream (BelowNormal, single thread).
 
-Run: python -I run_harness.py <stream_id> <run_id> <arms|@set> [--frames N] [--exe path] [--wait]
+Run: python -I run_harness.py <stream_id> <run_id> <arms|@set> [--frames N] [--exe path] [--wait] [--role-source S]
+(S = aligned (default) | forensic_v2 | forensic_v2_nolock: the pass-1 role detector; harness bin23+)
 Reads D:\\testclips\\td-step0\\streams\\<sid>\\labels.json (prep.py), writes <runs>\\<run_id>\\<sid>\\harness.cfg and starts
 td_step0_harness.exe on it. Arm sets: @first (first results table), @tuning (adds the Pass-5 DPB / real-time arms).
 """
@@ -38,6 +39,9 @@ def main():
         i = a.index("--warmup"); warm = int(a[i + 1]); del a[i:i + 2]
     if "--wait" in a:
         a.remove("--wait"); wait = True
+    role_source = None
+    if "--role-source" in a:
+        i = a.index("--role-source"); role_source = a[i + 1]; del a[i:i + 2]
     sid, run_id, arms = a[0], a[1], a[2]
     if arms.startswith("@"):
         arms = SETS[arms[1:]]
@@ -55,6 +59,8 @@ def main():
         "frames_csv": os.path.join(STREAMS, sid, "frames.csv"), "arms": arms,
         "out": out, "gpu": gpu, "threads": threads,
     }
+    if role_source:
+        cfg["role_source"] = role_source
     with open(os.path.join(out, "harness.cfg"), "w") as f:
         for k, v in cfg.items():
             f.write("%s=%s\n" % (k, v))

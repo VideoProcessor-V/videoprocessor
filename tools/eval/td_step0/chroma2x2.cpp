@@ -21,7 +21,8 @@
 //
 // Build against an r2/fix-scaler export (its src first on the include path): build_chroma2x2.cmd <export root> <out dir>.
 // Usage: chroma2x2.exe <cfg>   (key=value lines: ffmpeg, truth, master, master_av1, width, height, window_start, window_len,
-//        out, arms (dump names), cflr_arms, recv_arm (default Off+c2x2), shift_x, shift_y, threads)
+//        out, arms (dump names), cflr_arms, recv_arm (default Off+c2x2), shift_x, shift_y, threads, follow (1 = wait for a
+//        harness that is still writing the dumps))
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCfl.h>
 
 #include <windows.h>
@@ -277,6 +278,21 @@ int main(int argc, char** argv)
 			std::vector<float> tr;
 			TruthStats(tcb, tcr, cw, ch, tr);
 			std::fwrite(tr.data(), sizeof(float), tr.size(), truthOut);
+		}
+		// follow a harness that is still writing: frame t's dumps are complete once every arm has t + 1, or the run ended
+		if (kv.I("follow", 0) != 0)
+		{
+			auto exists = [](const std::string& f) { return GetFileAttributesA(f.c_str()) != INVALID_FILE_ATTRIBUTES; };
+			const auto w0 = GetTickCount64();
+			for (;;)
+			{
+				if (exists(out + "\\run.txt")) break;
+				bool all = true;
+				for (const std::string& a : arms) all = all && exists(dumps + "\\" + a + "\\" + std::to_string(t + 1) + ".bin");
+				if (all) break;
+				if (GetTickCount64() - w0 > 4ull * 3600ull * 1000ull) { LOG("frame %d: gave up waiting for the harness", t); break; }
+				Sleep(5000);
+			}
 		}
 		// jobs: (name, kind, Y, Cb, Cr, guide for cflr)
 		struct Job { std::string name; int kind = 0; Plane y, cb, cr; bool cflr = false; };

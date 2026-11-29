@@ -1305,8 +1305,26 @@ int main(int argc, char** argv)
 	const std::string rolesPath = outDir + "\\blind_roles.csv";
 	std::map<int, int> blindRole;   // idx -> QualityPattern::FrameRole as int
 	std::map<int, double> blindScore;
+	// Role source (TD lead 11-28 late, brief F prerequisite): aligned = the production AlignedSharpness detector (default,
+	// unchanged); forensic_v2 = the same TdV2FrameRoleDetector with the Pass-3B ForensicPeakV2 cues and the cadence lock
+	// (FR ForensicPeakV2Config; Config enableForensicGopPeakV2 / enablePeakV2CadenceLock, OFF in every preset, no VP-V key);
+	// forensic_v2_nolock = the cues without the lock. The cues get the warped t-1 (raw + clean) and the warped t+1 (clean)
+	// through the harness motion stand-in; no reference across a U7 cut. The source is recorded next to the roles file.
+	const std::string roleSource = cfgKv.S("role_source", "aligned");
+	ForensicPeakV2Config forensicCfg;
+	if (roleSource == "forensic_v2" || roleSource == "forensic_v2_nolock")
+	{
+		forensicCfg.enableForensicGopPeakV2 = true;
+		forensicCfg.enableCadenceLock = (roleSource == "forensic_v2");
+	}
+	else if (roleSource != "aligned") { LOG("unknown role_source '%s' (aligned | forensic_v2 | forensic_v2_nolock)", roleSource.c_str()); return 2; }
+	const bool forensic = forensicCfg.enableForensicGopPeakV2;
+	const std::string roleSrcPath = outDir + "\\blind_roles.src";
 	{
 		std::ifstream rf(rolesPath);
+		std::string had = "aligned";
+		{ std::ifstream sf(roleSrcPath); if (sf.good()) std::getline(sf, had); }
+		if (rf.good() && had != roleSource) { LOG("pass1: %s was made with role_source %s, this run asks for %s: remove it or use another run folder", rolesPath.c_str(), had.c_str(), roleSource.c_str()); return 2; }
 		if (rf.good())
 		{
 			std::string line; std::getline(rf, line);
@@ -1321,19 +1339,72 @@ int main(int argc, char** argv)
 		if (!dec.Open(ffmpeg, encPath, av1, W, H)) { LOG("cannot open %s", encPath.c_str()); return 3; }
 		TdV2NonBlockStepEstimator nonBlockEst;
 		AlignedSharpnessTracker tracker;
-		TdV2FrameRoleDetector det(2);
+		TdV2FrameRoleDetector det(2, forensicCfg);
 		std::map<int, QualityPattern::Record> recs;
+		int nCadenceLocked = 0, nCadencePromoted = 0, nPostCutSeeded = 0, nForensicValid = 0;
+		std::map<int, int> lockedPeriods;
 		auto record = [&](const FrameRoleDecision& d)
 		{
 			for (const auto& fl : d.flushedBeforeCut) if (fl.produced) recs[static_cast<int>(fl.record.seq)] = fl.record;
 			if (d.produced) recs[static_cast<int>(d.record.seq)] = d.record;
+			if (d.cadenceLocked) { ++nCadenceLocked; ++lockedPeriods[d.lockedGopPeriod]; }
+			if (d.cadencePromotedPeak) ++nCadencePromoted;
+			if (d.postCutIFrameSeeded) ++nPostCutSeeded;
 		};
 		// Heavy per-frame work (grain split, motion t -> t-1, warp, bands, cell energies) runs in parallel batches;
 		// the stateful parts (non-block summary, sharpness tracker, role detector) stay strictly sequential.
-		struct P1 { std::shared_ptr<FrameData> fd; bool hasPrev = false; CellMotionField mv; std::vector<double> cM, cH, pM, pH; std::vector<uint8_t> trust; };
+		struct P1 { std::shared_ptr<FrameData> fd; bool hasPrev = false; CellMotionField mv; std::vector<double> cM, cH, pM, pH; std::vector<uint8_t> trust; ForensicFrameSignals fs; };
 		const int B = (std::max)(1, nThreads * 2);
 		std::vector<double> p1, p2; // raw luma of t-1, t-2
 		std::shared_ptr<FrameData> prev;
+		// forensic_v2: frame t's cues need t+1, so the last frame of a batch waits for the next batch (pending)
+		std::unique_ptr<P1> pending;
+		std::shared_ptr<FrameData> pendingPrev;
+		auto computeForensic = [&](P1& b, const FrameData* pv, const FrameData* nx)
+		{
+			const FrameData& fd = *b.fd;
+			const bool prevOk = pv != nullptr && b.hasPrev && !cuts.CutAt(static_cast<uint64_t>(fd.idx));
+			const bool nextOk = nx != nullptr && !cuts.CutAt(static_cast<uint64_t>(nx->idx));
+			TdV2Plane pwRaw, pwClean, nwClean;
+			std::vector<uint8_t> v1, v2, v3;
+			if (prevOk)
+			{
+				WarpCleanReference(pv->recvY, fd.recvY, ActiveRect::Full(W, H), b.mv.vx, b.mv.vy, cw, ch, cellPx, pwRaw, v1,
+				                   nullptr, &b.mv.valid, &b.mv.cls, nullptr, nullptr, true);
+				WarpCleanReference(pv->clean, fd.clean, ActiveRect::Full(W, H), b.mv.vx, b.mv.vy, cw, ch, cellPx, pwClean, v2,
+				                   nullptr, &b.mv.valid, &b.mv.cls, nullptr, nullptr, true);
+			}
+			if (nextOk)
+			{
+				const CellMotionField mn = EstimateFbMotion(fd.clean, nx->clean, cellPx, 16);
+				WarpCleanReference(nx->clean, fd.clean, ActiveRect::Full(W, H), mn.vx, mn.vy, cw, ch, cellPx, nwClean, v3,
+				                   nullptr, &mn.valid, &mn.cls, nullptr, nullptr, true);
+			}
+			b.fs = ComputeForensicFrameSignals(forensicCfg, fd.recvY.v.data(), prevOk ? pwRaw.v.data() : nullptr, fd.clean.v.data(),
+			                                   prevOk ? pwClean.v.data() : nullptr, nextOk ? nwClean.v.data() : nullptr, W, H,
+			                                   fd.retGrain.data(), 0.0, cellPx, 10);
+		};
+		auto pushOne = [&](P1& b) // the sequential, stateful part, strictly in display order
+		{
+			const double* pp1 = p1.empty() ? nullptr : p1.data();
+			const double* pp2 = p2.empty() ? nullptr : p2.data();
+			const CodingGridSummary nb = nonBlockEst.MeasureWithOverlay(b.fd->recvY.v.data(), pp1, pp2, W, H, 10, nullptr, cellPx, nullptr);
+			AlignedSharpnessSummary as;
+			as.exactCopyFracPrev1 = nb.exactCopyFracPrev1;
+			as.exactCopyFracPrev2 = nb.exactCopyFracPrev2;
+			if (b.hasPrev)
+				as = MeasureAlignedSharpnessFromCellEnergies(b.cM, b.cH, b.pM, b.pH, b.mv.vx, b.mv.vy, b.trust, nullptr, &b.fd->retGrain, 10,
+				                                             nb.exactCopyFracPrev1, nb.exactCopyFracPrev2);
+			FrameRoleEvidence ev = tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(b.fd->idx), as, nullptr,
+			                                                        cuts.CutAt(static_cast<uint64_t>(b.fd->idx)), false, 10);
+			if (forensic)
+			{
+				ev.ApplyForensicSignals(b.fs);
+				if (b.fs.valid) ++nForensicValid;
+			}
+			record(det.PushAndClassify(ev));
+			p2 = p1; p1 = b.fd->recvY.v;
+		};
 		int t = 0;
 		bool eof = false;
 		while (!eof && t <= lastNeeded)
@@ -1383,24 +1454,39 @@ int main(int argc, char** argv)
 				b.trust = b.mv.valid;
 				for (size_t k = 0; k < nCells; ++k) if (b.mv.fbErrorPx[k] > 1.0) b.trust[k] = 0u;
 			});
+			const bool lastBatch = eof || t > lastNeeded;
+			if (forensic)
+			{
+				struct FJ { P1* b; const FrameData* pv; const FrameData* nx; };
+				std::vector<FJ> jobs;
+				if (pending) jobs.push_back({ pending.get(), pendingPrev.get(), batch[0].fd.get() });
+				for (int i = 0; i < n; ++i)
+				{
+					if (i + 1 == n && !lastBatch) continue; // its t+1 comes with the next batch
+					jobs.push_back({ &batch[i], (i == 0) ? prev.get() : batch[i - 1].fd.get(), (i + 1 < n) ? batch[i + 1].fd.get() : nullptr });
+				}
+				parallelFor(static_cast<int>(jobs.size()), [&](int j) { computeForensic(*jobs[j].b, jobs[j].pv, jobs[j].nx); });
+			}
+			if (pending) { pushOne(*pending); pending.reset(); pendingPrev.reset(); }
+			const std::shared_ptr<FrameData> lastFd = batch[n - 1].fd;
 			for (int i = 0; i < n; ++i)
 			{
-				P1& b = batch[i];
-				const double* pp1 = p1.empty() ? nullptr : p1.data();
-				const double* pp2 = p2.empty() ? nullptr : p2.data();
-				const CodingGridSummary nb = nonBlockEst.MeasureWithOverlay(b.fd->recvY.v.data(), pp1, pp2, W, H, 10, nullptr, cellPx, nullptr);
-				AlignedSharpnessSummary as;
-				as.exactCopyFracPrev1 = nb.exactCopyFracPrev1;
-				as.exactCopyFracPrev2 = nb.exactCopyFracPrev2;
-				if (b.hasPrev)
-					as = MeasureAlignedSharpnessFromCellEnergies(b.cM, b.cH, b.pM, b.pH, b.mv.vx, b.mv.vy, b.trust, nullptr, &b.fd->retGrain, 10,
-					                                             nb.exactCopyFracPrev1, nb.exactCopyFracPrev2);
-				const FrameRoleEvidence ev = tracker.PushPairAndBuildEvidence(static_cast<uint64_t>(idxs[i]), as, nullptr,
-				                                                              cuts.CutAt(static_cast<uint64_t>(idxs[i])), false, 10);
-				record(det.PushAndClassify(ev));
-				p2 = p1; p1 = b.fd->recvY.v;
+				if (forensic && i + 1 == n && !lastBatch)
+				{
+					pendingPrev = (i == 0) ? prev : batch[i - 1].fd;
+					pending = std::make_unique<P1>(std::move(batch[i]));
+					break;
+				}
+				pushOne(batch[i]);
 			}
-			prev = batch[n - 1].fd;
+			prev = lastFd;
+		}
+		if (pending)
+		{
+			// the stream ended at a batch boundary: the pending frame has no t+1
+			computeForensic(*pending, pendingPrev.get(), nullptr);
+			pushOne(*pending);
+			pending.reset();
 		}
 		for (const auto& d : det.FlushEndOfStream()) if (d.produced) recs[static_cast<int>(d.record.seq)] = d.record;
 		dec.Close();
@@ -1415,7 +1501,15 @@ int main(int argc, char** argv)
 			std::fprintf(rf, "%d,%d,%.6f\n", i, role, score);
 		}
 		std::fclose(rf);
-		LOG("pass1: blind roles for %d frames in %.1f s", t - decodeFrom, Secs(t0));
+		if (std::FILE* sf = std::fopen(roleSrcPath.c_str(), "w")) { std::fprintf(sf, "%s\n", roleSource.c_str()); std::fclose(sf); }
+		LOG("pass1: blind roles for %d frames in %.1f s (role_source %s)", t - decodeFrom, Secs(t0), roleSource.c_str());
+		if (forensic)
+		{
+			std::string per;
+			for (const auto& kv : lockedPeriods) per += " " + std::to_string(kv.first) + ":" + std::to_string(kv.second);
+			LOG("pass1: forensic cues valid on %d frames; cadence locked on %d decisions (period:count%s); %d cadence-promoted peaks; %d post-cut I-frame seeds",
+			    nForensicValid, nCadenceLocked, per.empty() ? " none" : per.c_str(), nCadencePromoted, nPostCutSeeded);
+		}
 	}
 	// blind peaks exactly as TdV2RealClipEvalTests: detector peaks, first frame seeded, forced peak every kContractBackRefs
 	std::map<int, bool> isBlindPeak;

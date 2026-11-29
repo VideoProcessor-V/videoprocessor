@@ -82,6 +82,53 @@ def main():
         masks["fine_colour"] = rms >= 1.0
     frames = lab["frames"]
     valley = np.array([not frames[start + i]["true_peak"] for i in range(nf)], bool)
+    # steady state only (owner 11-28): skip the first --warmup window frames (default 8). The harness already decodes from
+    # decode_from (role detector history) and runs the engine from engine_from; the window opens on a closed-GOP IDR whose
+    # first frames are near-copies of it, so references are re-established there.
+    warm = int(sys.argv[sys.argv.index("--warmup") + 1]) if "--warmup" in sys.argv else 8
+    steady = np.arange(nf) >= warm
+    # references per scored frame, by the harness's reference rules (prev peak within 8 back, next within 6 ahead, no cut)
+    roles = {}
+    rp = os.path.join(rd, "blind_roles.csv")
+    if os.path.exists(rp):
+        for i, line in enumerate(open(rp)):
+            c = line.strip().split(",")
+            if i and len(c) >= 2:
+                roles[int(c[0])] = int(c[1])
+    cuts = set()
+    cp = os.path.join(rd, "cuts.csv")
+    if os.path.exists(cp):
+        for i, line in enumerate(open(cp)):
+            c = line.strip().split(",")
+            if i and len(c) >= 2 and c[1].strip() not in ("0", ""):
+                cuts.add(int(c[0]))
+    def refcount(t, pk):
+        if pk(t):
+            return -1                                   # a peak itself: not a TD target
+        a = b = 0
+        for j in range(t - 1, t - 9, -1):
+            if j + 1 in cuts:
+                break
+            if pk(j):
+                a = 1
+                break
+        for j in range(t + 1, t + 7):
+            if j in cuts:
+                break
+            if pk(j):
+                b = 1
+                break
+        return a + b
+    blind_pk = lambda t: roles.get(t, 0) == 1
+    true_pk = lambda t: 0 <= t < len(frames) and bool(frames[t]["true_peak"])
+    kinfo = []
+    for name, pk in (("TD at P0 (detector Peak roles)", blind_pk), ("TD oracle (true peaks)", true_pk)):
+        ks = [refcount(start + i, pk) for i in range(nf) if steady[i]]
+        tgt = [k for k in ks if k >= 0]
+        kinfo.append("%s: %d target frames, K > 0 on %d (two-sided %d, one-sided %d), K = 0 on %d; %d peak frames passed through" % (
+            name, len(tgt), sum(1 for k in tgt if k > 0), sum(1 for k in tgt if k == 2), sum(1 for k in tgt if k == 1),
+            sum(1 for k in tgt if k == 0), sum(1 for k in ks if k < 0)))
+    valley = valley & steady
 
     def E(key, m, sel):
         a = S[key][sel]
@@ -117,6 +164,9 @@ def main():
     out.append("## Chroma 2x2: %s / %s, window %d-%d (%d frames, %d true valleys); error power vs the genuine 4:4:4 truth" % (
         run, sid, start, start + nf - 1, nf, int(valley.sum())))
     out.append("class shares: " + ", ".join("%s %.0f%%" % (c, 100.0 * masks[c].mean()) for c in CLASSES if c in masks))
+    out.append("steady state: the first %d window frames (%d-%d) are excluded as warm-up; scored %d frames, %d of them true valleys" % (
+        warm, start, start + warm - 1, int(steady.sum()), int(valley.sum())))
+    out.extend("references on the scored frames - " + k for k in kinfo)
     grids = []
     o, t, q = names["off"], names["td"], names["orc"]
     if all(k in S for k in (o + ".plain", o + ".cfl", t + ".plain", t + ".cfl")):
@@ -132,7 +182,7 @@ def main():
         grids.append(("set-top-box 4:4:4 delivery, P0 (neither = as delivered; upscaler = 2x2 re-base + CfL)", ob + ".deliv", tb + ".deliv", ob + ".cfl", tb + ".cfl"))
     if all(k in S for k in (ob + ".plain", tb + ".plain", ob + ".cfl", tb + ".cfl")):
         grids.append(("set-top-box 4:4:4 delivery, P0, after the re-base (neither = re-base + Catmull-Rom)", ob + ".plain", tb + ".plain", ob + ".cfl", tb + ".cfl"))
-    for sel_name, sel in (("valleys", valley), ("all window frames", np.ones(nf, bool))):
+    for sel_name, sel in (("steady-state true valleys", valley), ("all steady-state frames", steady)):
         for title, kN, kT, kU, kB in grids:
             out.append("\n### %s - %s" % (title, sel_name))
             out.append("| class | PSNR neither | TD only | upscaler only | both | dE TD | dE upscaler | dE both | interaction I (% of dE TD + dE up) | verdict |")
