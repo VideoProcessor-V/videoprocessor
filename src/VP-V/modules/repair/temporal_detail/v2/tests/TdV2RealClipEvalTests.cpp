@@ -501,7 +501,9 @@ namespace TdV2RealClipEvalNs
 		return mask;
 	}
 
-	// Compute P5 0.5-4.0 Hz temporal DFT energy of 16x16 cell-mean luminance residuals relative to master.
+	// P5 0.5-4.0 Hz temporal DFT energy of 16x16 cell-mean luminance residuals relative to master: the ONE
+	// implementation, TdV2::ComputeFlickerBandEnergyOfPlanes (TdV2Metrics.h, DUP-5; identity golden in
+	// TdV2MetricsFlickerSeamTests.cpp). The T < 8 floor is this caller's own rule; invalid -> 0.0 as before.
 	static double ComputeFlickerBandEnergy05To4Hz(
 		const std::vector<TdV2Plane>& planes,
 		const std::vector<DecodedYuv420Frame10>& masters,
@@ -511,62 +513,15 @@ namespace TdV2RealClipEvalNs
 		const size_t T = planes.size();
 		if (T < 8u || masters.size() < T || fps <= 0.0)
 			return 0.0;
-		const int w = planes[0].w;
-		const int h = planes[0].h;
-		const int cw = (w + cellPx - 1) / cellPx;
-		const int ch = (h + cellPx - 1) / cellPx;
-		const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
-
-		std::vector<double> cellSeries(T * nCells, 0.0);
+		std::vector<const double*> planePtrs(T), masterPtrs(T);
 		for (size_t t = 0; t < T; ++t)
 		{
-			for (int cy = 0; cy < ch; ++cy)
-			{
-				const int y0 = cy * cellPx;
-				const int y1 = (std::min)(h, y0 + cellPx);
-				for (int cx = 0; cx < cw; ++cx)
-				{
-					const int x0 = cx * cellPx;
-					const int x1 = (std::min)(w, x0 + cellPx);
-					double sumDiff = 0.0;
-					size_t cnt = 0;
-					for (int y = y0; y < y1; ++y)
-					{
-						for (int x = x0; x < x1; ++x)
-						{
-							sumDiff += (planes[t].at(x, y) - masters[t].y.at(x, y));
-							++cnt;
-						}
-					}
-					cellSeries[t * nCells + static_cast<size_t>(cy) * cw + cx] =
-						cnt > 0 ? (sumDiff / static_cast<double>(cnt)) : 0.0;
-				}
-			}
+			planePtrs[t] = planes[t].v.data();
+			masterPtrs[t] = masters[t].y.v.data();
 		}
-
-		double totalPower = 0.0;
-		size_t activeBins = 0;
-		for (size_t k = 1; k <= T / 2; ++k)
-		{
-			const double freqHz = (static_cast<double>(k) * fps) / static_cast<double>(T);
-			if (freqHz < 0.5 - 1e-6 || freqHz > 4.0 + 1e-6)
-				continue;
-			++activeBins;
-			for (size_t c = 0; c < nCells; ++c)
-			{
-				double re = 0.0;
-				double im = 0.0;
-				for (size_t t = 0; t < T; ++t)
-				{
-					const double ang = (2.0 * kEvalPi * static_cast<double>(k * t)) / static_cast<double>(T);
-					const double v = cellSeries[t * nCells + c];
-					re += v * std::cos(ang);
-					im -= v * std::sin(ang);
-				}
-				totalPower += (re * re + im * im) / static_cast<double>(T * T);
-			}
-		}
-		return (activeBins > 0 && nCells > 0) ? (totalPower / static_cast<double>(nCells)) : 0.0;
+		const FlickerBandReport rep = ComputeFlickerBandEnergyOfPlanes(
+			planePtrs.data(), masterPtrs.data(), T, planes[0].w, planes[0].h, cellPx, fps);
+		return rep.valid ? rep.energy : 0.0;
 	}
 
 	// Oracle A4 upper-bound reference arm: uses the exact production BandFromBase split, bicubic warp,
