@@ -69,6 +69,15 @@
    "status": "granted"
   },
   {
+   "id": "WAIVER-A3-COMPLIANCE-FIXES",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "read the diff: 2 lines. A CPU-only test renamed VpGpuReleasesKeepTheirOrder -> VpDeviceReleasesKeepTheirOrder (rename rule, no assertion change) and one checker comment loses a drive path (public hygiene). 8bf2814d2 is the empty record commit (Waives: ad7b97c11). No check, threshold or assertion changes.",
+   "finding": "see waiver-grants/WAIVER-A3-COMPLIANCE-FIXES.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-A3-COMPLIANCE-FIXES.md",
+   "status": "granted"
+  },
+  {
    "id": "WAIVER-A3-REGRAFT-EXCEPTIONS",
    "grantor": "coordinator",
    "date": "2026-11-29",
@@ -111,6 +120,24 @@
    "reason": "B1: audit round 2 red/green tests; other-id and labelled revocations now revoke; summary split",
    "grantor": "coordinator",
    "grant_record": "waiver-grants/WAIVER-B1-AUDIT2-TESTS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-B1-AUDIT3",
+   "date": "2026-11-29",
+   "finding": "B1 audit round 3: MUST-3 (planted conflict markers)",
+   "reason": "B1: merged paths holding marker-like lines are judged fail closed; a kept conflict is flagged",
+   "grantor": "coordinator",
+   "grant_record": "waiver-grants/WAIVER-B1-AUDIT3.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-B1-AUDIT3-TESTS",
+   "date": "2026-11-29",
+   "finding": "B1 audit round 3: MUST-3 (planted conflict markers)",
+   "reason": "B1: audit round 3 red/green tests (planted markers, kept conflict, clean-merge control)",
+   "grantor": "coordinator",
+   "grant_record": "waiver-grants/WAIVER-B1-AUDIT3-TESTS.md",
    "status": "granted"
   },
   {
@@ -282,6 +309,24 @@
    "reason": "Reviewed 9cdd502b9: a mechanical rebase adaptation. A gpu argument is added to 6 PrepareAppearance calls (W6 changed the signature), plus one include for the moved ApplyWithSceneMin. No assertion changed.",
    "finding": "see waiver-grants/WAIVER-DVFID-W6-ADAPT.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-DVFID-W6-ADAPT.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-FACE-PINS",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "read the diff (4 files, +4/-3): two literal kSkeletonProductEnd re-pins 37 -> 38 (SourceGeometryProductTests, TdProductsTests), one ProductCatalogTests expectation row { kFaceMask, \"temporal detail\" } (exemption count stays 7), one SchedulerS2 case kFaceMask = Derived. No id renumbered; the owner-approved face.mask append (L-CORE approval 11-29). CONDITION: the SourceGeometryProductTests message string still says \"End 37\"; correct it in a NEW commit carrying this same id (add its sha here) before merge.",
+   "finding": "see waiver-grants/WAIVER-FACE-PINS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-FACE-PINS.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-FACE-TU",
+   "grantor": "owner",
+   "date": "2026-11-29",
+   "reason": "OWNER approved +2 counted lines in the LibplaceboVideoRenderer.cpp TU for the approved face.mask product: the AppendFaceMaskProduct call (Products.h) and the AppendFaceMaskConsumerRows call (ProductCatalog.h), plus the listed uncounted in-place edits (see OD log 11-29). TU ceiling 43469 -> 43471, combined 46268 -> 46270. No line-joining allowed (the earlier joined form was undone in ce2335a50). Any further growth needs a new owner OK. Add the commit that raises the checker ceiling to this Commits line when it exists.",
+   "finding": "see waiver-grants/WAIVER-FACE-TU.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-FACE-TU.md",
    "status": "granted"
   },
   {

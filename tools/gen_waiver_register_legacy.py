@@ -69,6 +69,10 @@ BOOTSTRAP = [
     {"id": "WAIVER-B1-AUDIT2-TESTS", "date": "2026-11-29",
      "finding": "B1 audit round 2: MUST-1, MUST-2, S-1, q5 (S-3); round 1 L-2, L-5, L-6a",
      "reason": "B1: audit round 2 red/green tests; other-id and labelled revocations now revoke; summary split"},
+    {"id": "WAIVER-B1-AUDIT3", "date": "2026-11-29", "finding": "B1 audit round 3: MUST-3 (planted conflict markers)",
+     "reason": "B1: merged paths holding marker-like lines are judged fail closed; a kept conflict is flagged"},
+    {"id": "WAIVER-B1-AUDIT3-TESTS", "date": "2026-11-29", "finding": "B1 audit round 3: MUST-3 (planted conflict markers)",
+     "reason": "B1: audit round 3 red/green tests (planted markers, kept conflict, clean-merge control)"},
 ]
 PART_ROW_RX = re.compile(r"^\|\s*(\d+)\s*\|\s*([0-9a-f]{7,12})(?:\s*\(merge\))?\s*\|\s*([^|]+?)\s*\|")
 
