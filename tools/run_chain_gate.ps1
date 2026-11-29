@@ -21,6 +21,19 @@ real GPU (-GpuWarp here).
   run_chain_gate.ps1 -OnScreen                        # + the opt-in on-screen tests, windowed
   run_chain_gate.ps1 -OnScreen -Fullscreen both       # windowed, then fullscreen (reported apart)
 
+  run_chain_gate.ps1 -BillRendererDll <dll> -BaselineRendererDll <dll>   # other reference renderers (defaults below)
+
+Reference renderers (W6 fix A1, tests-tools H1): the two identity tests compare against a reference DLL and FAIL the gate when
+it is missing or has another plugin API (SKIP-NO-BASELINE / SKIP-INCOMPATIBLE-BASELINE are GPU evidence missing; the tests
+also fail under VP_TEST_REQUIRE_HARDWARE=1, which the gate sets):
+  - OriginalPathwayByteIdenticalToBill: -BillRendererDll -> VP_TEST_BILL_RENDERER_DLL, default Bill's v1.4.02 build
+    D:\codex\baselines\bill-a591ad3b5\vprenderer\VideoProcessorVPRenderer.dll (README.txt there).
+  - ByteIdenticalToTheR6BaselineWithThePlaceholdersOff: -BaselineRendererDll -> VP_TEST_BASELINE_RENDERER_DLL, default the
+    W5 tip d01f67e84 build D:\codex\videoprocessor\r2-w6-before\x64\Release\vprenderer\VideoProcessorVPRenderer.dll
+    (D:\codex\baselines\w5-d01f67e84\README.txt). Pass the current "before" build when a train changes the VP-V output on
+    purpose. An empty value or a missing file leaves the variable unset, so the test fails.
+  The summary prints each reference DLL's path and sha256.
+
 Dedicated jobs (TQ-X2): the Footage, Corpus and Bench test categories are in no other lane (not the CPU run,
 not the default GPU set, not WARP). -Footage / -Corpus / -Bench add that category's tests and set its environment from
 tools/gen_test_filters.py --job-env (VP_TEST_REQUIRE_FOOTAGE=1, VP_TEST_REQUIRE_CORPUS=1, VP_TEST_BENCH=1 plus
@@ -60,9 +73,11 @@ param(
     [string]$Fullscreen = "",   # VP_TEST_HARNESS_FULLSCREEN for the on-screen tests: 0, 1 or both
     [string]$Adapter = "NVIDIA",
     [string]$OutDir = (Join-Path ([System.IO.Path]::GetTempPath()) "vp-chain-gate"),
-    # The pre-skeleton build's renderer DLL for the byte-identity test (skeleton lead 2026-10-24);
-    # empty: the test reports SKIP-NO-BASELINE.
-    [string]$BaselineRendererDll = "",
+    # The reference build's renderer DLL for ByteIdenticalToTheR6BaselineWithThePlaceholdersOff (VP_TEST_BASELINE_RENDERER_DLL);
+    # missing or empty: the test reports SKIP-NO-BASELINE and fails (W6 fix A1).
+    [string]$BaselineRendererDll = "D:\codex\videoprocessor\r2-w6-before\x64\Release\vprenderer\VideoProcessorVPRenderer.dll",
+    # Bill's renderer DLL for OriginalPathwayByteIdenticalToBill (VP_TEST_BILL_RENDERER_DLL); missing or empty: fails likewise.
+    [string]$BillRendererDll = "D:\codex\baselines\bill-a591ad3b5\vprenderer\VideoProcessorVPRenderer.dll",
     [switch]$LoopTier,           # after the gate, also run the loop tier (tools/looprig/run_loop_tier.ps1) when a rig is present; no rig = SKIP-NO-RIG, not a failure
     [string]$LoopTierMode = "1080p60",
     [switch]$LenientDelay        # the delay gate reports instead of failing (VP_DELAY_GATE_STRICT off)
@@ -126,7 +141,7 @@ if (-not $vstest) { throw "vstest.console.exe not found" }
 $trx = Join-Path $OutDir "chain-gate.trx"
 Remove-Item $trx -ErrorAction SilentlyContinue
 $saved = @{}
-foreach ($k in "VP_TEST_GPU", "VP_TEST_ADAPTER", "VP_TEST_REQUIRE_GPU", "VP_TEST_REQUIRE_HARDWARE", "VP_TEST_HARNESS_ONSCREEN", "VP_TEST_HARNESS_FULLSCREEN", "VP_DELAY_GATE_STRICT", "VP_TEST_BASELINE_RENDERER_DLL", "VP_TEST_FILTER_CLIP", "VP_TEST_REQUIRE_FOOTAGE", "VP_TEST_REQUIRE_CORPUS", "VP_TEST_REQUIRE_BENCH", "VP_TEST_BENCH", "VP_MV_BENCH_ONDEMAND_FRAMES", "VP_TEST_LED_CORRELATION") {
+foreach ($k in "VP_TEST_GPU", "VP_TEST_ADAPTER", "VP_TEST_REQUIRE_GPU", "VP_TEST_REQUIRE_HARDWARE", "VP_TEST_HARNESS_ONSCREEN", "VP_TEST_HARNESS_FULLSCREEN", "VP_DELAY_GATE_STRICT", "VP_TEST_BASELINE_RENDERER_DLL", "VP_TEST_BILL_RENDERER_DLL", "VP_TEST_FILTER_CLIP", "VP_TEST_REQUIRE_FOOTAGE", "VP_TEST_REQUIRE_CORPUS", "VP_TEST_REQUIRE_BENCH", "VP_TEST_BENCH", "VP_MV_BENCH_ONDEMAND_FRAMES", "VP_TEST_LED_CORRELATION") {
     $saved[$k] = [Environment]::GetEnvironmentVariable($k)
 }
 # WARNING when the primary display is not on the render adapter: timing tests are then invalid (2026-11-01:
@@ -147,9 +162,21 @@ catch { "WARNING: could not determine which adapter drives the primary display (
 $onScreenRequested = $OnScreen -or $env:VP_TEST_HARNESS_ONSCREEN -eq "1"
 $env:VP_TEST_GPU = "hardware"; $env:VP_TEST_ADAPTER = $Adapter; $env:VP_TEST_REQUIRE_GPU = "1"
 # The delay gate is strict (owner 2026-10-24: the same total at every rate, render_ahead off);
-# the byte-identity test runs against the baseline build when one is given.
+# the identity tests run against the reference builds below (a missing one fails its test).
 if (-not $LenientDelay) { $env:VP_DELAY_GATE_STRICT = "1" }
-if ($BaselineRendererDll) { $env:VP_TEST_BASELINE_RENDERER_DLL = (Resolve-Path $BaselineRendererDll).Path }
+# Reference renderers (W6 fix A1): set when the file exists, else left unset (the identity test then fails); path + sha256 printed.
+$referenceDlls = @()
+foreach ($ref in @(@("VP_TEST_BASELINE_RENDERER_DLL", $BaselineRendererDll, "baseline"), @("VP_TEST_BILL_RENDERER_DLL", $BillRendererDll, "Bill"))) {
+    [Environment]::SetEnvironmentVariable($ref[0], $null)
+    if ($ref[1] -and (Test-Path -LiteralPath $ref[1] -PathType Leaf)) {
+        $full = (Resolve-Path -LiteralPath $ref[1]).Path
+        [Environment]::SetEnvironmentVariable($ref[0], $full)
+        $referenceDlls += "Chain gate: $($ref[2]) renderer $($ref[0])=$full sha256 $((Get-FileHash -Algorithm SHA256 -LiteralPath $full).Hash.ToLowerInvariant())"
+    } else {
+        $referenceDlls += "Chain gate: $($ref[2]) renderer MISSING ($($ref[0]) unset; given '$($ref[1])'): its identity test fails"
+    }
+}
+$referenceDlls | ForEach-Object { $_ }
 # Fail closed on the owner's machine: a test whose hardware precondition (desktop size, CPU class,
 # hardware D3D11 renderer) is missing fails instead of logging SKIP-NO-HARDWARE.
 $env:VP_TEST_REQUIRE_HARDWARE = "1"
@@ -192,6 +219,7 @@ if (-not (Test-Path $trx)) { "Chain gate: no TRX written"; exit 1 }
 $results = @($x.TestRun.Results.UnitTestResult)
 $byOutcome = $results | Group-Object outcome | ForEach-Object { "$($_.Name) $($_.Count)" }
 "Chain gate: $($results.Count) results: $($byOutcome -join ', ')"
+$referenceDlls | ForEach-Object { $_ }
 # r6 fix 8 (2026-10-24): KNOWN FAILURES, an explicit allow-list with the reason, so any NEW failure
 # stands out. A listed test that fails is reported as KNOWN and does not fail the gate; a listed test
 # that passes is reported so it can be removed from the list. Everything else fails the gate as before.
@@ -238,8 +266,12 @@ $gpuEvidence = @("SKIP-NO-GPU *", "SKIP-NO-HARDWARE *", "SKIP-NO-BASELINE *", "S
 $noGpu = @($markers | Where-Object { $m = $_; @($gpuEvidence | Where-Object { $m -like $_ }).Count -gt 0 })
 $noGpu | ForEach-Object { "  GPU evidence missing (skipped, fails the gate): $_" }
 # Inputs the rig may lack, display-limited checks and opt-ins: listed as not run, not failed. Anything else is listed too.
+# W6 fix A1: SKIP-FORK-ONLY-PL0004 (Beta-host evidence), SKIP-PARKED-NETS (owner-parked) and SKIP-NO-BEFORE (timing reference
+# absent; fails under VP_TEST_REQUIRE_SPEEDUP=1) were unclassified (listed, not failed) and are labelled here, unchanged in effect.
+# tools/test_run_chain_gate_markers.py fails when a marker a test can emit is in neither list.
 $notRunKinds = @("SKIP-NO-CORPUS *", "SKIP-NO-FOOTAGE *", "SKIP-NO-LOOPBACK *", "SKIP-NO-RECORDINGS *", "SKIP-NO-METER *", "SKIP-NO-PROJECTOR *",
-    "SKIP-READBACK *", "SKIP-PQ-OUTPUT *", "SKIP-OPT-IN *", "SKIP-NO-DISPLAY-TIMING *", "SKIPPED*")
+    "SKIP-READBACK *", "SKIP-PQ-OUTPUT *", "SKIP-OPT-IN *", "SKIP-NO-DISPLAY-TIMING *", "SKIP-FORK-ONLY-PL0004 *", "SKIP-PARKED-NETS *",
+    "SKIP-NO-BEFORE *", "SKIPPED*")
 $markers | Where-Object { $m = $_; $noGpu -notcontains $m } | ForEach-Object {
     $isNotRun = @($notRunKinds | Where-Object { $m -like $_ }).Count -gt 0
     if ($isNotRun) { "  evidence not run (input absent / display or opt-in limited): $m" } else { "  unclassified skip marker (not run, review): $m" }
