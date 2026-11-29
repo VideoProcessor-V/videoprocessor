@@ -6237,6 +6237,10 @@ namespace Tests
 			//   U3 half_luma_downsample - the motion producer acquires kP1HalfLuma; with no lane it is served by the zero-wait
 			//       no-lane P1CpuFill owner fill (HubBootstrap.cpp:69 RegisterP1CpuModule; counted at LaneCpuProducts.h:100).
 			// The same set the zero-override leg asserted before W6-1 made the lane default on (e7d39d29e).
+			// Profile/tier: the VP-V pathway with NO tier selected - the harness file holds only persist_profile_selection and the
+			// [vprenderer.input.low_latency] rule profile (capture_path), so every other key is the renderer's built-in default
+			// (cpu-defaults.golden case "empty": optical_flow=on), which is what a fresh install ships; the optical_flow=off rows
+			// of that golden are the Original pathway and the Classic / Low tiers, which a user must choose.
 			if (!baseline)
 			{
 				const RunResult rShipping = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "", false, &plan);
