@@ -64,8 +64,8 @@ Check with `ffprobe` (a "DOVI configuration record" side data line) or MediaInfo
 ## DV metadata fidelity switches: the owner's A/B (R2-FIX-DVFID, 2026-11-28)
 
 Evidence status (searched 2026-11-28): this machine holds NO captured Dolby Vision tunnel or LLDV picture of a
-real title. D:\testclips\dv holds the public dovi_tool test RPUs (metadata only, Dolby-authored CM v2.9 / v4.0 XML
-converted to RPU; no pictures) and D:\codex\dv-synth-* holds VP's own synthetic corpora. The "JND before / after"
+real title. The local test-clip folder holds the public dovi_tool test RPUs (metadata only, Dolby-authored CM v2.9 / v4.0 XML
+converted to RPU; no pictures) and the dv-synth-* work folders hold VP's own synthetic corpora. The "JND before / after"
 figures in the DV-FID Tier 1/2 suites therefore measure VP against VP's own model of Dolby's mapping
 (model-consistency checks), not fidelity to Dolby. What the public RPUs do show (all frames of the 37 fixtures):
 L9 source_primary_index 0 (P3-D65) in 1,064 frames, 2 (BT.2020) in 2, custom (255) in 24, never 3-8; L8 targets 1, 48,

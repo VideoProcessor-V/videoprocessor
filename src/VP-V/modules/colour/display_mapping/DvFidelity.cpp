@@ -71,7 +71,7 @@ namespace DvFidelity
 
 	// R2-FIX-DVFID H2: the CM v4.0 predefined colour-space primaries (L9 source_primary_index, L10 target_primary_index),
 	// exactly the public reference quietvoid/dovi_tool dolby_vision/src/rpu/extension_metadata/primaries.rs
-	// PREDEFINED_COLORSPACE_PRIMARIES (commit 614c816b6446dcd1dbaf433403d499a6026fbb5a, the pin of D:\testclips\dv).
+	// PREDEFINED_COLORSPACE_PRIMARIES (commit 614c816b6446dcd1dbaf433403d499a6026fbb5a, the pin of the local dovi_tool RPU test fixtures).
 	// Order per row: red x/y, green x/y, blue x/y, white x/y. Indices 6-8 have imaginary primaries (a y <= 0 or an x of 0):
 	// they are kept as published; ValidPrimaries / pl_primaries_valid reject them, so they never reach hdr.prim.
 	bool PredefinedSourcePrimaries(uint8_t index, RawPrimaries& out)
