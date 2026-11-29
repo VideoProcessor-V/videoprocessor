@@ -73,6 +73,7 @@ namespace TdV2
 		FableChromaLumaWeightsMissing,  // TD-OPT-1: Fable estimator selected but no luma weights supplied -> chroma held
 		FableChromaCoarseCurrent,       // TD-OPT-1: Fable estimator on an unidentified chroma grid -> coarse band keeps its estimator
 		FocusStandInFeed,               // TD pkg B: engine's own focus stand-in feeds the L+M bokeh rule (no P11 / kFocusMap)
+		AnchorHomographyChainAbsent,    // TD-ANCHOR-H (audit MEDIUM-1): live anchor wants H but no valid P7 step chain -> vectors
 		Count
 	};
 
@@ -192,7 +193,9 @@ namespace TdV2
 			{ StandInKind::FableChromaCoarseCurrent, "td.opt.fable_chroma_coarse_current",
 			  "chroma coarse band (grid not identified): current estimator (luma weights apply on the coded grid only)", "Identified coded chroma grid (TD-CG / SID-F)" },
 			{ StandInKind::FocusStandInFeed, "td.standin.focus_feed",
-			  "bokeh focus: TD's own focus ratio stands in for P11 (L+M rule, H off where defocused)", "kFocusMap (id 32) defocus via the TD adapter" }
+			  "bokeh focus: TD's own focus ratio stands in for P11 (L+M rule, H off where defocused)", "kFocusMap (id 32) defocus via the TD adapter" },
+			{ StandInKind::AnchorHomographyChainAbsent, "td.dpb.anchor_no_step_chain",
+			  "anchor: no P7 step chain - camera cells on vectors", "P7 step homography (stepCameraHomography) on every unique frame since the re-anchor" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))

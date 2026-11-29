@@ -809,6 +809,8 @@ namespace Gpu
 		}
 
 		bool HasCarry() const { return hasCarry_; }
+		bool HasAnchor() const { return hasAnchor_; }
+		const Homography3x3& AnchorHomography() const { return anchorHomography_; } // TD-ANCHOR-H (mirrors the CPU engine)
 		const std::string& LastError() const { return lastError_; }
 		uint64_t Failures() const { return failures_; }
 		int LastDispatchCount() const { return lastDispatchCount_; }
