@@ -25,6 +25,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -325,6 +326,11 @@ namespace VideoProcessorTest
 				}
 				else
 				{
+					// W6 fix B2 (waiver-full part 02 item 5): no tested M is displayable (with D < 1 the M = 0 axis at J ~ 100 is
+					// equi-energy E, itself outside the display). The reference then shows the colour as the display itself
+					// would: each channel clipped to the display range [0, upper]. This branch is NOT the oracle for the guard:
+					// the analytic peak-white case in SdrDimAdaptationNeutralGreysVeilAndBtbWtwMatchCpuReference checks the GPU
+					// output against the hand value (1, 1, 1), independently of this formula.
 					const bool origFinite = std::isfinite(outLin[0]) && std::isfinite(outLin[1]) && std::isfinite(outLin[2]);
 					const std::array<double, 3>& src = origFinite ? outLin : bisected;
 					for (int c = 0; c < 3; ++c)
@@ -737,16 +743,64 @@ namespace VideoProcessorTest
 			const std::array<double, 3> refWholeWtw = CpuReferenceAppearancePixel(
 				in, d, { { pixels[idxWholeWtw][0], pixels[idxWholeWtw][1], pixels[idxWholeWtw][2] } });
 			const std::array<double, 3> refWhite = CpuReferenceAppearancePixel(in, d, { { 1.0, 1.0, 1.0 } });
+			// W6 fix B2 (triage S5; eab9e033b moved the WTW excess check from == input within 1e-5 to the CPU reference within 2e-3).
+			// The wholly-WTW pixel is the adapted white (the in-range part (1,1,1) runs the same shader arithmetic as the grey 1.0
+			// pixel of this strip) plus its exact excess, so the excess is checked GPU against GPU, which removes the CAM16 chain
+			// error, and its only error is the storage of the two outputs. DERIVED bar: one half-ULP of the storage format at each
+			// value. The format is read from the pixels themselves: if every output of the strip is exactly representable in
+			// binary16, the PRE_OUTPUT intermediate was rgba16f (half-ULP 2^-11 in [1, 2), 2^-12 in [0.5, 1)); otherwise rgba32f
+			// (half-ULP 2^-24 |v|, plus 2^-24 |v| for the shader's own add). The CPU-reference form of the same law is exact in double.
+			const size_t idxWhite = idxGreyBegin + 5;   // the grey 1.0 pixel
+			auto fp16Exact = [](float v) -> bool {
+				const float a = std::fabs(v);
+				if (a == 0.0f) return true;
+				int e = 0;
+				std::frexp(a, &e);   // a in [2^(e-1), 2^e)
+				const double spacing = std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
+				const double q = static_cast<double>(a) / spacing;
+				return q == std::floor(q);
+			};
+			bool storedAsFp16 = true;
+			for (const auto& px : gpu)
+				for (int c = 0; c < 3; ++c)
+					storedAsFp16 = storedAsFp16 && fp16Exact(px[c]);
+			auto halfUlp = [storedAsFp16](double v) -> double {
+				const double a = std::fabs(v);
+				if (!storedAsFp16) return 2.0 * std::ldexp(a, -24);
+				int e = 0;
+				std::frexp(a, &e);
+				return 0.5 * std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
+			};
 			for (int c = 0; c < 3; ++c)
 			{
 				Assert::AreEqual(static_cast<double>(pixels[idxWholeBtb][c]), static_cast<double>(gpu[idxWholeBtb][c]), 1e-5,
 					L"Wholly-BTB pixel must pass through unchanged");
 				Assert::AreEqual(refWholeWtw[c], static_cast<double>(gpu[idxWholeWtw][c]), 2e-3,
-					L"W23-NEON-H3: Wholly-WTW pixel must match adapted (1,1,1) + excess CPU reference");
-				Assert::AreEqual(static_cast<double>(pixels[idxWholeWtw][c]) - 1.0,
-					static_cast<double>(gpu[idxWholeWtw][c]) - refWhite[c], 2e-3,
-					L"W23-NEON-H3: Wholly-WTW pixel must preserve exact WTW excess over adapted white");
+					L"W23-NEON-H3: Wholly-WTW pixel must match adapted (1,1,1) + excess CPU reference (the stage's GPU-vs-CPU parity bar)");
+				const double excess = static_cast<double>(pixels[idxWholeWtw][c]) - 1.0;
+				Assert::AreEqual(excess, refWholeWtw[c] - refWhite[c], 1e-9,
+					L"CPU reference form: the wholly-WTW pixel is the adapted white plus its exact excess");
+				const double gpuExcess = static_cast<double>(gpu[idxWholeWtw][c]) - static_cast<double>(gpu[idxWhite][c]);
+				const double bar = halfUlp(gpu[idxWholeWtw][c]) + halfUlp(gpu[idxWhite][c]);
+				char line[220];
+				std::snprintf(line, sizeof line, "S5 WTW excess ch %d: GPU %.9f, expected %.9f, |diff| %.3g, derived bar %.3g (%s storage)\n",
+					c, gpuExcess, excess, std::fabs(gpuExcess - excess), bar, storedAsFp16 ? "binary16" : "binary32");
+				Logger::WriteMessage(line);
+				Assert::IsTrue(std::fabs(gpuExcess - excess) <= bar,
+					L"W23-NEON-H3: Wholly-WTW pixel must preserve its exact WTW excess over the adapted white (one storage half-ULP each)");
 			}
+			// W6 fix B2 (waiver-full part 02 item 5, e69297000): an ANALYTIC peak-white case, independent of the CPU reference's
+			// no-in-range-M fallback (which follows the display-clip rule; see CpuReferenceAppearancePixel). The reference white is
+			// shown as the screen white: code (1, 1, 1) leaves the stage as (1, 1, 1) within the stage's parity bar, and neutral within
+			// the achromatic bar of block 1. A guard that collapses near-white onto equi-energy E (the 916894755 defect: about
+			// [1.020, 0.994, 0.989], a 2.6 % red cast) or clips it away fails here.
+			for (int c = 0; c < 3; ++c)
+			{
+				Assert::AreEqual(1.0, static_cast<double>(gpu[idxWhite][c]), 2e-3, L"analytic peak white: code (1,1,1) stays (1,1,1)");
+				Assert::AreEqual(1.0, refWhite[c], 2e-3, L"analytic peak white: the CPU reference agrees with the hand value");
+			}
+			Assert::IsTrue(std::fabs(gpu[idxWhite][0] - gpu[idxWhite][1]) < 1e-3f && std::fabs(gpu[idxWhite][1] - gpu[idxWhite][2]) < 1e-3f,
+				L"analytic peak white stays neutral (no equi-energy cast)");
 
 			// 5. Single-channel WTW and single-channel BTB preserve exact excess while adapting in-range channels identically.
 			Assert::AreEqual(0.0625, static_cast<double>(gpu[idxSingleWtw][0] - gpu[idxSingleWtwBase][0]), 2e-3,
