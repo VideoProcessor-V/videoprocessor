@@ -214,6 +214,23 @@ otherwise the shipped signal and the test only demotes. No new constant. Cost: o
 hypothesis (24 at most). The model is unchanged (confidence and reason only). Tests: `TwoLayersSharingTheInlierBandAreAmbiguous`,
 `ExclusiveDominanceOnlyDemotes`, `OneNoisyMotionIsNoRival`; `camera_eval fit --no-exclusive-dominance` = the shipped test alone.
 
+### Separated layers before a band-sharing rival demotes (camera fix round 4, 2026-11-28; `Config::exclusiveLayerSplit`, default true)
+Round 3 demoted every record whose band-sharing rival held about a third of the winner's exclusive support; the owner did not
+accept the boat cost (usable 0.606 -> 0.317). Two motions about one band apart also pull the winner between them: a model that
+bends from one layer into the other (synthetic 30 % static beside a 1.5 px pan: 1.33 / 1.09 px), so the exclusive split
+measures the bend as well as the rival. Before such a rival demotes, the two motions are SEPARATED: every sample either model
+explains goes to the closer one, each is refitted on its own samples (the same IRLS refine), three assignment passes. Both
+decision layers take the rival's model type (translation or similarity), so neither can bend into the other. The record keeps a
+camera only when the winner's separated layer holds significantly more samples than the rival's
+(`z = (nA - nB) / sqrt(nA + nB) >= Config::layerSplitSigmas`, 2) and the two layers stay more than one inlier band apart; the
+published camera is then the winner's own model type refitted on its own layer's samples (the bend removed: 1.50 / 1.49 px).
+A tie or a larger rival stays Ambiguous, as in round 3. Unlike round 3 this can change the model, but only on records round 3
+demoted. Measured (round 4, FIX log): crowd 0.879 -> 0.884, sol 0.783 -> 0.804, tos 0.984, boat 0.317 unchanged, coded wrong 0 on
+every clip. Boat stays at 0.317 because, separated rigidly, the static sign is the LARGER layer on the cadence phases 1 and 2;
+the round-2 records there were a homography bending from the trees into the sign. Tests:
+`ASmallerSeparatedLayerKeepsTheCameraWithoutTheBend`, `ComparableSeparatedLayersStayAmbiguous`; `camera_eval fit
+--no-layer-split` = round 3.
+
 Measured with `tools/camera_eval` (`run_eval.py --match`; usable = valid and confidence >= 0.5; real truth = master
 DIS/NVOF fits that agree, region metric described in `tools/camera_eval/xcheck_real.py`):
 
@@ -409,6 +426,8 @@ The fitter's own options are `Config` fields set by the tests and `tools/camera_
 | `camera_link` (see `link/README.md`) | `[vpv.skeleton]` | choice | off, report | off | none yet (master VP-V page, Pipeline) | off | `camera_link` entry (cannot report); status line | none |
 | `Config::twoLayer` (internal; no key) | internal | bool | false, true | false | none (internal) | not built | foreground-suspect records are `Ambiguous` (`ForegroundSuspect`) in the camera status text; never usable | same on every tier |
 | `Config::exclusiveDominance` (internal; no key) | internal | bool | false, true | true | none (internal) | not built | a two-motion record is `Ambiguous` ("no dominant camera motion") in the camera status text; never usable | same on every tier |
+| `Config::exclusiveLayerSplit` (internal; no key) | internal | bool | false, true | true | none (internal) | not built | a record whose separated rival is not significantly smaller stays `Ambiguous` ("no dominant camera motion"); never usable | same on every tier |
+| `Config::layerSplitSigmas` (internal; no key) | internal | double | > 0 | 2.0 | none (internal) | not built | as `exclusiveLayerSplit` | same on every tier |
 | `Config::dynTexture` (internal; no key) | internal | bool | false, true | false | none (internal) | not built | `Ambiguous` with the dynamic-texture reason text; never usable (visible fallback) | same on every tier |
 | `Config::staticCamera` (internal; no key) | internal | bool | false, true | false | none (internal) | not built | `Ambiguous` with the static-background reason text (foreground object); never usable (visible fallback) | same on every tier |
 | `Config::staticCfg.minStaticShare` | internal | float | 0..1 | 0.4 | none (internal) | not built | none | same on every tier |

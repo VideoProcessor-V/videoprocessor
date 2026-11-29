@@ -1443,6 +1443,8 @@ namespace CameraModel
 			const double inlierMass = cdA.inlierMass;
 			CM_PROF_MARK(3);
 			double ambA = 1.0;
+			Params splitCamera;                 // round 4: the camera's own layer after the two-layer split (exclusiveLayerSplit)
+			bool haveSplitCamera = false;
 			int bestSup = 0;
 			Params bestP;
 			bool haveBest = false;
@@ -1654,17 +1656,84 @@ namespace CameraModel
 							{
 								xB = b;
 								xA = a;
+								xP = q;
 							}
 						}
 						// A verdict, not a new graded input: only a rival that makes the record Ambiguous lowers the ambiguity
 						// (the logistic keeps the shipped signal otherwise, so a weak rival does not shave a clear camera).
 						const double xRatio = xA > 0 ? static_cast<double>(xB) / xA : 1.0;
 						const double xAmb = 1.0 - RampMath::Clamp01<double>(xRatio / 0.5);
-						if (xAmb < kAmbiguousGate)
+						bool demote = xAmb < kAmbiguousGate;
+						// Camera fix round 4 (owner 2026-11-28 ~20:00, Config::exclusiveLayerSplit): judge the two motions as
+						// SEPARATED layers before demoting. Two motions about one inlier band apart pull the winner between them
+						// (a model that bends from one to the other; on a synthetic 45/55 static/pan field it fits neither), so
+						// the exclusive split above measures the bend as well as the rival. Here every sample either model
+						// explains goes to the closer one, each model is refitted on its own samples (the same IRLS refine),
+						// and the assignment is repeated with the refitted pair. The record keeps a camera only when the
+						// winner's separated layer is significantly larger than the rival's (binomial margin over the samples
+						// the two layers hold, Config::layerSplitSigmas); the camera is then that layer, refitted on its own
+						// samples (the bend removed). A tie or a larger rival stays Ambiguous, as in round 3.
+						if (demote && c.exclusiveLayerSplit)
+						{
+							// The decision layers both take the rival's model type (a translation or similarity: the competitor
+							// hypotheses' types), so neither can bend across the other; the published camera is the winner's own
+							// type refitted on its final samples.
+							const ModelType ty = xP.type;
+							Params la = cdA.model, lb = xP;
+							int na = 0, nb = 0;
+							bool ok = true;
+							std::vector<Sample>& sa = F.m_scratchSplitA;
+							std::vector<Sample>& sb = F.m_scratchSplitB;
+							for (int pass = 0; pass < 3 && ok; ++pass)
+							{
+								sa.clear();
+								sb.clear();
+								const bool affA = AffineRow(la), affB = AffineRow(lb);
+								for (size_t i = 0; i < f.s.size(); ++i)
+								{
+									double ra2, pa2, rb2, pb2;
+									ResidualSq(la, affA, f.s[i], &ra2, &pa2);
+									ResidualSq(lb, affB, f.s[i], &rb2, &pb2);
+									const bool inA = ra2 <= Threshold2(f, pa2), inB = rb2 <= Threshold2(f, pb2);
+									if (inB && (!inA || rb2 < ra2))
+										sb.push_back(f.s[i]);
+									else if (inA)
+										sa.push_back(f.s[i]);
+								}
+								na = static_cast<int>(sa.size());
+								nb = static_cast<int>(sb.size());
+								if (pass == 2)
+									break;
+								Params ra;
+								ok = na >= MinimalCount(ty) && nb >= MinimalCount(ty) && FitWeighted(ty, sa.data(), na, f.halfDiag, ra);
+								if (!ok)
+									break;
+								ra.type = ty;
+								Refine(f, sa, ra, std::max(1, irls), &F.m_scratchRefineBuf);
+								Params rb = lb;
+								Refine(f, sb, rb, std::max(1, irls), &F.m_scratchRefineBuf);
+								ok = !IsDegenerate(ra, f.pic) && !IsDegenerate(rb, f.pic);
+								la = ra;
+								lb = rb;
+							}
+							const double z = (na + nb) > 0 ? (na - nb) / std::sqrt(static_cast<double>(na + nb)) : 0.0;
+							const bool distinct = MaxCornerDifference(la, lb, f.pic) * f.diag > f.absThr;
+							Params pub = cdA.model;
+							if (ok && distinct && z >= c.layerSplitSigmas && Refine(f, sa, pub, std::max(1, irls), &F.m_scratchRefineBuf)
+								&& !IsDegenerate(pub, f.pic))
+							{
+								demote = false;
+								splitCamera = pub;         // the camera's own layer, without the rival's samples
+								haveSplitCamera = true;
+							}
+						}
+						if (demote)
 							ambA = std::min(ambA, xAmb);
 					}
 				}
 			}
+			if (haveSplitCamera)
+				BuildCand(f, c, in, cellsTotal, splitCamera, cdA);
 
 			CM_PROF_MARK(4);
 
