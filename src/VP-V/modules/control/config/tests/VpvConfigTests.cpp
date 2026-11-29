@@ -7257,10 +7257,10 @@ void testDejudderBoxPresetsAndMask()
     QCoreApplication::processEvents();
     require(slider->value() == 2 && strength->text() == "0.25" && object->text() == "0.5" && name->text().startsWith("Cinema"),
         "Default did not restore Cinema");
-    // Natural saved, with the mask and the extended range.
+    // Natural saved, with the mask. A2 (OD 11-15 12:20): the BTB/WTW switch is retired - no control, so nothing saves it.
     slider->setValue(3);
     selectData(requireControl<QComboBox>(window, "config.vprenderer.occlusion_mask"), "on");
-    selectData(requireControl<QComboBox>(window, "config.vprenderer.preserve_extended_range"), "on");
+    require(window.findChild<QComboBox*>("config.vprenderer.preserve_extended_range") == nullptr, "The retired BTB/WTW switch still has a control");
     QCoreApplication::processEvents();
     auto* apply = requireControl<QPushButton>(window, "applyConfiguration");
     require(apply->isEnabled(), "Motion edits did not enable Apply");
@@ -7269,8 +7269,9 @@ void testDejudderBoxPresetsAndMask()
     const QByteArray saved = readBytes(path);
     for (const char* expected : { "dejudder_strength: 0.4", "dejudder_strength_even: 0.5", "dejudder_even_rates: whole_and_1001",
         "dejudder_object_strength: 0.7", "dejudder_motion_rolloff: on", "dejudder_roll_floor: 0.5", "occlusion_mask: on",
-        "preserve_extended_range: on", "dejudder_strength: 0.3" })
+        "dejudder_strength: 0.3" })
         require(saved.contains(expected), (QByteArray("Motion setting not saved: ") + expected).constData());
+    require(!saved.contains("preserve_extended_range"), "The retired preserve_extended_range key was written");
     // Reopened: the slider reads the saved fields back as Natural.
     ConfigEditorWindow reopened(path, 0, true);
     auto* profiles2 = requireControl<QListWidget>(reopened, "config.vprenderer.profiles");
