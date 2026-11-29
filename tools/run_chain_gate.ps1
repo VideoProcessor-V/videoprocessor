@@ -236,6 +236,9 @@ $knownFailures = [ordered]@{
     # W6 fix B2 (S2, tests-tools M4): Kind::PqOutput fails under VP_TEST_REQUIRE_HARDWARE=1 on an SDR output. Known red, owner-visible:
     # S5-HIGH-01 (deferred) keeps the output policy SDR-only, so the PQ leg cannot reach its subject. Remove when S5-HIGH-01 lands.
     "CalibrationToneCurveReportedWithTheOutput_HdrLeg" = "S5-HIGH-01 (deferred): LibplaceboOutputPolicy is SDR-only, the PQ tone-curve leg is unreachable (KNOWN RED)"
+    # W6 fix B2 production findings (owner 11-29: merge with both RED and tracked; bars unchanged). 102b rows, owners C2 and the TD lead.
+    "AdaptiveDownscaleWeightMapIsTheSameInBothLightDomains" = "W6B2-SCALE-LIGHTDOMAIN (owner C2): linear and gamma light build different per-pixel weight maps at edges (worst 0.047 vs derived bar 0.0076) (KNOWN RED)"
+    "TemporalDetailGpuNonFiniteGrainLevelClosesTheBlock" = "W6B2-TD-NONFINITE-SPREAD (owner TD lead): a non-finite grain level in one block changes pixels outside its derived support (KNOWN RED)"
 }
 $failed = @($results | Where-Object { $_.outcome -ne "Passed" })
 $known = @($failed | Where-Object { $knownFailures.Contains([string]$_.testName) })
