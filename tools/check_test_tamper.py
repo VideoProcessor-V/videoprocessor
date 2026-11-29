@@ -252,18 +252,22 @@ def _range_commits(root, rng):
     return out
 
 
-CONFLICT_MARKERS = ((re.compile(r"^<{7}(?:\s|$)"), ("none",), "ours"), (re.compile(r"^\|{7}(?:\s|$)"), ("ours",), "base"),
+# B1 audit r3 MUST-3: the merge is re-merged with merge.conflictStyle=merge, so a real "|||||||" line never appears: one is
+# treated as out of order (fail closed: every removed line of the file counts).
+CONFLICT_MARKERS = ((re.compile(r"^<{7}(?:\s|$)"), ("none",), "ours"), (re.compile(r"^\|{7}(?:\s|$)"), (), "base"),
                     (re.compile(r"^={7}(?:\s|$)"), ("ours", "base"), "theirs"), (re.compile(r"^>{7}(?:\s|$)"), ("theirs",), "none"))
 
 
-def _parse_remerge_patch(text):
+def _parse_remerge_patch(text, suspect=()):
     """[{path, status, added, removed}] of a two-parent merge's OWN change, from `git show --remerge-diff -p -U0` output:
     the diff between git's automatic re-merge (conflict markers included) and the committed result. Walking the removed
     lines in old-file order, the removed marker lines tell where each removed line sat: outside a conflict, on the first
     parent's side ("ours"), in the diff3 base section, or on the second parent's side ("theirs"). Marker, base-section and
     theirs-side lines are not the merge's change: dropping the second parent's side keeps the integration line as it was.
     Ours-side lines lost, lines removed outside a conflict and every added line count. A marker sequence out of order, or
-    a conflict left open at the end of the file, counts every removed line (fail closed)."""
+    a conflict left open at the end of the file, counts every removed line (fail closed). So does every path in `suspect`:
+    files whose parent or merge blobs hold marker-like lines, which a committed file could plant to fake a conflict side
+    (B1 audit r3 MUST-3)."""
     files = []
     cur, in_hunk = None, False
 
@@ -277,6 +281,7 @@ def _parse_remerge_patch(text):
             m = re.match(r"^diff --git a/(.*) b/(.*)$", line)
             cur = {"path": m.group(2) if m else line[len("diff --git "):], "status": "M", "added": [], "removed": [],
                    "_side": [], "_state": "none", "_bad": False}
+            cur["_bad"] = cur["path"] in suspect
             files.append(cur)
             in_hunk = False
             continue
@@ -295,6 +300,9 @@ def _parse_remerge_patch(text):
             cur["added"].append(line[1:])
         elif line.startswith("-"):
             body = line[1:]
+            if cur["path"] in suspect:
+                cur["removed"].append(body)
+                continue
             for rx, before, after in CONFLICT_MARKERS:
                 if rx.match(body):
                     if cur["_state"] in before:
@@ -311,6 +319,49 @@ def _parse_remerge_patch(text):
         if f["added"] or f["removed"] or f["status"] in ("A", "D"):
             out.append({k: f[k] for k in ("path", "status", "added", "removed")})
     return out
+
+
+MARKER_LIKE_GIT_RX = r"^(<<<<<<<|=======|>>>>>>>|[|]{7})([[:space:]]|$)"
+
+
+def _remerge_paths(text):
+    return [m.group(1) for m in re.finditer(r"^diff --git a/.* b/(.*)$", text, re.M)]
+
+
+def _marker_like_paths(root, commits, paths):
+    """{(commit, path)} for each listed path that holds a conflict-marker-like line in one of the commits (git grep)."""
+    if not paths:
+        return set()
+    r = subprocess.run(["git", "-C", root, "-c", "core.quotepath=false", "grep", "-l", "-I", "-E", "-e", MARKER_LIKE_GIT_RX]
+                       + list(commits) + ["--"] + list(paths), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode not in (0, 1):
+        raise RuntimeError("git grep for conflict markers: %s" % r.stderr.strip()[:200])
+    out = set()
+    for line in r.stdout.splitlines():
+        c, _, p = line.partition(":")
+        out.add((c, p))
+    return out
+
+
+KEPT_MARKER = "<conflict-marker-like line in the merge result>"
+MARKER_LIKE_RX = re.compile(r"^(?:<{7}|={7}|>{7}|\|{7})(?:\s|$)")
+
+
+def _new_marker_lines(root, sha, parents, path):
+    """True when the merge result of path holds a marker-like line more often than either parent does (a kept conflict;
+    text both parents already had is not one)."""
+    def counts(c):
+        try:
+            text = git(root, "show", "%s:%s" % (c, path))
+        except RuntimeError:
+            return {}
+        out = {}
+        for l in text.splitlines():
+            if MARKER_LIKE_RX.match(l):
+                out[l.rstrip()] = out.get(l.rstrip(), 0) + 1
+        return out
+    mine, a, b = counts(sha), counts(parents[0]), counts(parents[1])
+    return any(n > max(a.get(l, 0), b.get(l, 0)) for l, n in mine.items())
 
 
 def _blobs(root, commit, paths):
@@ -348,7 +399,18 @@ def _merge_commits(root, rng):
         if len(parents) == 2:
             text = git(root, "-c", "core.quotepath=false", "-c", "merge.conflictStyle=merge", "show", "--remerge-diff", "-p",
                        "-U0", "--no-renames", "--no-ext-diff", "--format=", sha)
-            files = _parse_remerge_patch(text)
+            # MUST-3: a path whose first-parent, second-parent or merge blob holds a marker-like line is judged fail closed
+            # (every removed line counts), and a merge result that keeps one is flagged as an edit.
+            changed = set(_remerge_paths(text)) | set(git(root, "-c", "core.quotepath=false", "diff-tree", "--no-commit-id",
+                                                          "--name-only", "-r", "--no-renames", parents[0], sha).splitlines())
+            marked = _marker_like_paths(root, [parents[0], parents[1], sha], sorted(changed))
+            files = _parse_remerge_patch(text, {p for _, p in marked})
+            for p in sorted(p for c, p in marked if c == sha and _new_marker_lines(root, sha, parents, p)):
+                f = next((x for x in files if x["path"] == p), None)
+                if f is None:
+                    f = {"path": p, "status": "M", "added": [], "removed": []}
+                    files.append(f)
+                f["removed"].append(KEPT_MARKER)
             paths = [f["path"] for f in files]
             mine, first = _blobs(root, sha, paths), _blobs(root, parents[0], paths)
             files = [f for f in files if mine.get(f["path"]) != first.get(f["path"])]
@@ -1160,7 +1222,8 @@ def selftest_failures():
         check("remerge: a conflict resolved to the first parent's text is no change", P(ours) == [])
         check("remerge: a conflict resolved to the second parent's text loses the first parent's lines",
               [f["removed"] for f in P(theirs)] == [["CHECK(2b);"]])
-        check("remerge: the diff3 base section is not content", P(diff3) == [])
+        check("remerge: a |||||| line (never real under conflictStyle=merge) counts every line", "CHECK(2a);" in P(diff3)[0]["removed"])
+        check("remerge: a suspect path counts the second parent's dropped side", P(ours, {"t/FooTests.cpp"})[0]["removed"][1:3] == ["=======", "CHECK(2a);"])
         check("remerge: a union resolution is no change", P(union) == [])
         check("remerge: a line removed outside a conflict counts", [f["removed"] for f in P(evil)] == [["CHECK(2);"]])
         check("remerge: an added line counts", [(f["added"], f["removed"]) for f in P(edit)] == [(["CHECK(9);"], [])])
