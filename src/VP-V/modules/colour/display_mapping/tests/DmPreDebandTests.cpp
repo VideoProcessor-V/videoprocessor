@@ -98,8 +98,10 @@ namespace VideoProcessorTest
 		//   add / sub / multiply / divide: u |v|, u = 2^-24 (round to nearest); a non-dyadic constant: u |c x| more;
 		//   log2 (pow lowers to exp2(y log2 x)): t max(1, |log2 x|) absolute; exp2: t |v| relative; t = kTransUlp x 2^-23,
 		//   kTransUlp = 4 (2^-21 relative: the 21-bit accuracy D3D10+ requires of exp2 / log2; the upper end of the 2-4 ULP this test
-		//   quoted for D3D11 / FXC). When the pipeline re-encodes the picture around the hook (detected: an active = 0 RGB pass-through
-		//   that is not bit-exact), each input channel first carries one fp32 PQ decode + encode (the same operation model).
+		//   quoted for D3D11 / FXC). Storage around the hook is read from the pictures themselves: when the active = 0 RGB pass-through
+		//   (the shader returns its input) is not bit-exact and every value of it is exactly representable in binary16, the picture
+		//   reaches the hook through an rgba16f intermediate, so each input channel carries one binary16 rounding (half-ULP at its
+		//   value); likewise the output store is a binary16 rounding when every output value is binary16-exact, else fp32 (u |v|).
 		// Each value carries its sensitivity to every event (forward-mode, signed), so the inverse matrices of the round trip cancel
 		// as they do in the arithmetic; the bound is sum_i |d Ct / d eps_i| (likewise Cp). Nothing in it comes from a measurement.
 		// Magnitude (why it is far above the old 1e-5): the PQ encode multiplies a relative error of linear light by up to
@@ -194,19 +196,33 @@ namespace VideoProcessorTest
 		inline double EBound(const ErrVal& x) { double s = 0.0; for (double g : x.g) s += std::fabs(g); return s; }
 		// The bound on |Ct_out - Ct_in| and |Cp_out - Cp_in| of one RGB-mode pixel: rgbIn is the fp32 input (exact), iOut the debanded
 		// intensity the shader wrote (its own mix: one rounding event of 3 u |I|).
-		inline std::array<double, 2> RgbModeChromaDriftBound(const double rgbIn[3], double iOut, bool pipelineRoundTrip)
+		inline double HalfUlpBinary16(double v)
+		{
+			int e = 0;
+			std::frexp((std::max)(std::fabs(v), 1e-30), &e);   // |v| in [2^(e-1), 2^e)
+			return 0.5 * std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
+		}
+		inline bool Binary16Exact(float v)
+		{
+			if (v == 0.0f) return true;
+			int e = 0;
+			std::frexp(std::fabs(v), &e);
+			const double q = static_cast<double>(std::fabs(v)) / std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
+			return q == std::floor(q);
+		}
+		inline std::array<double, 2> RgbModeChromaDriftBound(const double rgbIn[3], double iOut, bool input16, bool output16)
 		{
 			EEvents ev;
 			ErrVal in[3] = { { rgbIn[0], {} }, { rgbIn[1], {} }, { rgbIn[2], {} } };
-			if (pipelineRoundTrip)
-				for (ErrVal& c : in) c = ELinToPq(ev, kGpuFp32, EPqToLin(ev, kGpuFp32, c));
+			if (input16)
+				for (ErrVal& c : in) c = ENew(ev, c.v, &c, 1.0, nullptr, 0.0, HalfUlpBinary16(c.v));
 			ErrVal fwd[3];
 			ERgbToIctcp(ev, kGpuFp32, in, fwd);
 			const ErrVal iv{ iOut, {} };
 			const ErrVal back[3] = { ENew(ev, iOut, &iv, 1.0, nullptr, 0.0, 3.0 * kGpuFp32.u * std::fabs(iOut)), fwd[1], fwd[2] };
 			ErrVal out[3];
 			EIctcpToRgb(ev, kGpuFp32, back, out);
-			for (ErrVal& o : out) o = ENew(ev, o.v, &o, 1.0, nullptr, 0.0, kGpuFp32.u * std::fabs(o.v));   // the RGBA32F store
+			for (ErrVal& o : out) o = ENew(ev, o.v, &o, 1.0, nullptr, 0.0, output16 ? HalfUlpBinary16(o.v) : kGpuFp32.u * std::fabs(o.v));   // the store
 			ErrVal measured[3];
 			ERgbToIctcp(ev, kExact, out, measured);
 			return { { EBound(measured[1]), EBound(measured[2]) } };
@@ -1058,20 +1074,27 @@ namespace VideoProcessorTest
 					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
 				size_t passChanged = 0;
 				float passWorst = 0.0f;
+				bool pass16 = true;
 				for (size_t i = 0; i + 3 < rgbIn.size(); i += 4)
 					for (size_t c = 0; c < 3; ++c)
 					{
 						const float d = std::fabs(rgbPass[i + c] - rgbIn[i + c]);
 						if (d != 0.0f) ++passChanged;
 						passWorst = (std::max)(passWorst, d);
+						pass16 = pass16 && Binary16Exact(rgbPass[i + c]);
 					}
-				const bool pipelineRoundTrip = passChanged > 0;
+				const bool input16 = passChanged > 0 && pass16;
 				Logger::WriteMessage((L"RGB-mode active = 0 pass-through: " + std::to_wstring(passChanged) + L" channel values changed, worst " +
-					std::to_wstring(passWorst) + (pipelineRoundTrip ? L" (bound models the pipeline's PQ round trip)\n" : L" (bit-exact: shader-only bound)\n")).c_str());
+					std::to_wstring(passWorst) + (input16 ? L" (all binary16-exact: rgba16f storage before the hook)\n" :
+					passChanged > 0 ? L" (changed but not binary16: storage unmodelled, bound is the shader-only one)\n" : L" (bit-exact)\n")).c_str());
 				BindPreDebandUniforms(debandHook.hook, true, kThrNorm, kRadius, true, false);
 				const std::vector<float> rgbOut = RenderRgba32fWithHook(
 					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
 				AssertAllRgbFinite(rgbOut, L"RGB mode active deband");
+				bool output16 = true;
+				for (size_t i = 0; i + 3 < rgbOut.size(); i += 4)
+					for (size_t c = 0; c < 3; ++c)
+						output16 = output16 && Binary16Exact(rgbOut[i + c]);
 
 				double bandedMaeRgb = 0.0;
 				double debandedMaeRgb = 0.0;
@@ -1096,7 +1119,7 @@ namespace VideoProcessorTest
 						maxDiffCtRgb = (std::max)(maxDiffCtRgb, std::fabs(outIctcp[1] - inIctcp[1]));
 						maxDiffCpRgb = (std::max)(maxDiffCpRgb, std::fabs(outIctcp[2] - inIctcp[2]));
 						// W6 fix B2: the per-pixel derived bound (RgbModeChromaDriftBound above).
-						const std::array<double, 2> bound = RgbModeChromaDriftBound(inPx, outIctcp[0], pipelineRoundTrip);
+						const std::array<double, 2> bound = RgbModeChromaDriftBound(inPx, outIctcp[0], input16, output16);
 						maxBoundCt = (std::max)(maxBoundCt, bound[0]);
 						maxBoundCp = (std::max)(maxBoundCp, bound[1]);
 						const double ratio = (std::max)(std::fabs(outIctcp[1] - inIctcp[1]) / bound[0], std::fabs(outIctcp[2] - inIctcp[2]) / bound[1]);
