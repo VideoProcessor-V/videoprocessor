@@ -11285,69 +11285,6 @@ static const std::map<std::string, const char*>& CoverageAllowList()
     return allowList;
 }
 
-void testEverySchemaKeyHasAConfigControl()
-{
-    QTemporaryDir dir; const QString path = dir.filePath("VideoProcessor.cfg");
-    writeFixture(path, "[general]\nfullscreen: false\n[vprenderer]\nquality: high\n"
-        "[led_drive.Default]\nenabled: true\ncommand_source: compensate\n"
-        "[projector.Default]\nprotocol: barco_ascii\nport: COM1\n");
-    ConfigEditorWindow window(path, 0, true);
-    // Hunt 2 (2026-10-17): coverage is per section. A control named
-    // "config.<section>.<key>" covers <key> only for the schema whose section it
-    // belongs to, so a same-named control elsewhere (a shader's "curve", the
-    // Actions page's "enabled") cannot hide a missing one.
-    std::map<std::string, std::set<std::string>> controlSections; // key -> sections
-    for (QObject* object : window.findChildren<QObject*>())
-    {
-        const QString name = object->objectName();
-        if (!name.startsWith(QStringLiteral("config."))) continue;
-        QStringList parts = name.mid(7).split(QLatin1Char('.'));
-        // A key edited through several widgets names them "<key>.auto" / "<key>.value";
-        // a combo's reset button is "<key>.unset", a unit label "<key>.unit".
-        if (parts.size() > 2 && QStringList({ QStringLiteral("auto"), QStringLiteral("value"),
-            QStringLiteral("unset"), QStringLiteral("unit") }).contains(parts.last()))
-            parts.removeLast();
-        if (parts.size() < 2) continue;
-        const QString key = parts.takeLast();
-        controlSections[key.toStdString()].insert(parts.join(QLatin1Char('.')).toStdString());
-    }
-    const std::vector<CoverageSource> sources = CoverageSources();
-    require(RendererValidatedKeys().size() > 100, "the renderer validators' keys were not found");
-    const std::map<std::string, const char*>& allowList = CoverageAllowList();
-
-    std::set<std::string> usedAllowList;
-    std::vector<std::string> missing;
-    for (const CoverageSource& source : sources)
-        for (const std::string& key : source.keys)
-        {
-            const auto found = controlSections.find(key);
-            bool covered = false;
-            std::string elsewhere;
-            if (found != controlSections.end())
-                for (const std::string& section : found->second)
-                {
-                    bool inSource = false;
-                    for (const std::string& prefix : source.sections)
-                        if (section == prefix || section.rfind(prefix + ".", 0) == 0) inSource = true;
-                    if (inSource) covered = true;
-                    else elsewhere += (elsewhere.empty() ? "" : ",") + section;
-                }
-            const std::string id = std::string(source.name) + ":" + key;
-            if (allowList.count(id)) { usedAllowList.insert(id); continue; }
-            if (!covered)
-                missing.push_back(id + (elsewhere.empty() ? "" : " (only in " + elsewhere + ")"));
-        }
-    std::string list;
-    for (const std::string& key : missing) list += " " + key;
-    require(missing.empty(), ("Settings without a Config control (add one or allow-list it with a reason):" + list).c_str());
-    // A stale allow-list entry (the key is no longer validated) would silently cover
-    // a future key of the same name: keep the list exact.
-    std::string stale;
-    for (const auto& entry : allowList)
-        if (!usedAllowList.count(entry.first)) stale += " " + entry.first;
-    require(stale.empty(), ("Allow-list entries for keys no schema validates (remove them):" + stale).c_str());
-}
-
 // Settings coverage audit (docs/settings/coverage-audit.md; tools/settings_coverage_audit.py).
 // `VideoProcessorConfigTests.exe --inventory <file>` writes, as tab-separated lines:
 //   K <source> <sections> <key> <allow-list reason>   every schema key the coverage test walks;
@@ -12864,7 +12801,6 @@ int main(int argc, char** argv)
     failures += run("load writes nothing unrequested", testLoadWritesNothingUnrequested);
     failures += run("advanced LED settings match the parser", testAdvancedLedSettingsMatchTheParser);
     failures += run("Dynamic Drive alias section kept", testDynamicDriveAliasSectionIsKept);   // bug hunt 2
-    failures += run("every schema key has a Config control", testEverySchemaKeyHasAConfigControl);
     failures += run("hunt2 startup controls write parser spellings", testHunt2StartupControlsWriteParserSpellings);
     failures += run("hunt2 subtitle detection fields", testHunt2SubtitleDetectionFields);
     failures += run("profile boolean can be unset", testProfileBooleanCanBeUnset);

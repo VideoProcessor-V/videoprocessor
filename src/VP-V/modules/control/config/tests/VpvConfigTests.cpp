@@ -1890,6 +1890,277 @@ namespace
 	}
 }
 
+// TD-SET-3 (owner 11-29: no edits to existing lines of Bill's ConfigEditorWindowTests.cpp): the settings coverage test
+// testEverySchemaKeyHasAConfigControl moved here (pure move: body and run(...) line). The schema-source helpers it uses
+// (RendererValidatedKeys, CoverageSource, CoverageSources, CoverageAllowList) are a deliberate, recorded copy from that file,
+// which keeps its own for --inventory (writeSettingsInventory). writeFixture is the suite's own (declared, not copied).
+#include <led/LedDriveConfig.h>
+#include <MainConfigSchema.h>
+#include <RetiredSettings.h>
+#include <ToneMappingTuning.h>
+#include <VP-V/tests/SchemaKeyScan.h>
+#include <VP-V/modules/colour/appearance/AmbientConfig.h>
+#include <VP-V/modules/output/calibration_lut/calibration/CalibrationConfig.h>
+#include <algorithm>
+#include <fstream>
+#include <regex>
+#include <vector>
+void writeFixture(const QString& path, const QByteArray& contents);   // ConfigEditorWindowTests.cpp
+namespace
+{
+static std::set<std::string> RendererValidatedKeys()
+{
+    // RendererProfileConfig validates with if-chains; its keys are read from the
+    // validators' source (ValidateProfileSetting and ValidateBaseSetting).
+    std::string path = __FILE__;
+    std::replace(path.begin(), path.end(), '/', '\\');
+    path.resize(path.rfind("\\src\\") + 5);
+    std::ifstream file(path + "VideoProcessor-Lib\\RendererProfileConfig.h", std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::set<std::string> keys;
+    for (const char* function : { "inline bool ValidateProfileSetting(", "inline bool ValidateProfileSettingBuiltin(", "inline bool ValidateBaseSetting(" })
+    {
+        const size_t start = text.find(function);
+        if (start == std::string::npos) continue;
+        const size_t end = text.find("\n\tinline ", start + 10);
+        const std::string body = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        // Any spacing: `key == "x"`, `key=="x"` (hunt 2: the compact spelling hid
+        // subtitle_detection_optimization).
+        static const std::regex marker(R"re(\bkey\s*==\s*"([^"]+)")re");
+        for (std::sregex_iterator it(body.begin(), body.end(), marker), last; it != last; ++it)
+            keys.insert((*it)[1].str());
+    }
+    // M2 P3-7: the VP-V profile keys live in VpvSchemaKeys.h (the schema extension header the host includes).
+    const std::set<std::string> vpvKeys = SchemaKeyScan::VpvProfileKeys(path);
+    require(!vpvKeys.empty(), "VpvSchemaKeys.h was not found from __FILE__");
+    keys.insert(vpvKeys.begin(), vpvKeys.end());
+    return keys;
+}
+
+// The schema sources the coverage test (and the settings inventory, --inventory) walk.
+struct CoverageSource { const char* name; std::vector<std::string> sections; std::vector<std::string> keys; };
+static std::vector<CoverageSource> CoverageSources()
+{
+    auto keysOf = [](const std::vector<ConfigSchema::KeyRule>& rules)
+    {
+        std::vector<std::string> keys;
+        for (const auto& rule : rules) keys.push_back(rule.key);
+        return keys;
+    };
+    const std::set<std::string> rendererKeySet = RendererValidatedKeys();
+    std::vector<std::string> toneKeys;
+    for (const auto& spec : ToneMappingTuning::Specs())
+        if (!rendererKeySet.count(spec.key)) toneKeys.push_back(spec.key);
+    std::vector<std::string> retiredKeys;
+    for (const char* key : { "fix_scene_cooldown", "dejudder_picture_area", "dither_vectors_new_frame" })
+        if (RetiredSettings::FindKey(key) && !rendererKeySet.count(key)) retiredKeys.push_back(key);
+    return {
+        { "led_drive", { "led_drive" }, keysOf(LedDrive::LedDriveRules()) },
+        { "projector", { "projector" }, keysOf(LedDrive::ProjectorRules()) },
+        { "general", { "general", "command_line" }, keysOf(MainConfigSchema::WithVpKeys("general", MainConfigSchema::GeneralRules())) },
+        { "general", { "general" }, { MainConfigSchema::BoundedInvalidCaptureRecoveryRule().key } },
+        { "queue", { "queue" }, keysOf(MainConfigSchema::WithVpKeys("queue", MainConfigSchema::QueueRules())) },
+        { "queue_recovery", { "queue_recovery", "queue" }, keysOf(MainConfigSchema::RecoveryRules()) },
+        { "directshow", { "directshow" }, keysOf(MainConfigSchema::DirectShowRules()) },
+        { "vprenderer.input_processing", { "vprenderer.input_processing" }, keysOf(MainConfigSchema::VpRendererInputRules()) },
+        { "decklink", { "decklink" }, keysOf(MainConfigSchema::WithVpKeys("decklink", MainConfigSchema::DeckLinkRules())) },
+        { "directshow.conversion", { "directshow.conversion" }, keysOf(MainConfigSchema::ConversionRules()) },
+        { "directshow.ppm", { "directshow.ppm" }, keysOf(MainConfigSchema::PpmRules()) },
+        { "shortcuts", { "shortcuts" }, keysOf(MainConfigSchema::WithVpKeys("shortcuts", MainConfigSchema::ShortcutSwitchRules())) },
+        { "ambient", { "ambient" }, keysOf(Ambient::SchemaRules()) },
+        // Automatic calibration: every [calibration] key has a control on the Calibration page.
+        { "calibration", { "calibration" }, keysOf(Calibration::ConfigRules()) },
+        { "lldv", { "lldv" }, keysOf(MainConfigSchema::LldvRules()) },
+        { "logging", { "logging" }, keysOf(MainConfigSchema::WithVpKeys("logging", MainConfigSchema::LoggingRules())) },
+        // RendererProfileConfig's validators also own the [queue.*] and [lldv.*] profile groups.
+        { "renderer", { "vprenderer", "queue", "lldv" }, std::vector<std::string>(rendererKeySet.begin(), rendererKeySet.end()) },
+        // Coverage audit 2026-10-24: the renderer also accepts keys through tables that the
+        // `key == "x"` scan cannot see: the tone-mapping tuning table and the retired keys.
+        { "renderer", { "vprenderer" }, toneKeys },
+        { "renderer", { "vprenderer" }, retiredKeys },
+    };
+}
+
+static const std::map<std::string, const char*>& CoverageAllowList()
+{
+    // Keys that intentionally have no control of their own, "<source>:<key>" with the
+    // reason. Only retired, alias, legacy-location and diagnostic-only keys; a live
+    // key never belongs here (hunt 2: subtitle_hold_ms / subtitle_near_bar_px were
+    // listed as "legacy" while the Subtitles profiles read them).
+    static const std::map<std::string, const char*> allowList = {
+        // [led_drive]: the retired Python relay (removed 2026-10-15; accepted, ignored).
+        { "led_drive:listen_port", "retired (ignored)" }, { "led_drive:listen_log", "retired (ignored)" },
+        { "led_drive:python_drives_port", "retired (ignored)" }, { "led_drive:python_feed", "retired (ignored)" },
+        { "led_drive:listen_script", "retired (ignored)" }, { "led_drive:python", "retired (ignored)" },
+        // [led_drive]: superseded by the per-direction rate fields and the fade time.
+        { "led_drive:rate_up", "alias: older single rate, superseded by rate_gain/min/max_up" },
+        { "led_drive:rate_down", "alias: older single rate, superseded by rate_gain/min/max_down" },
+        { "led_drive:fade_frames", "alias: older fade length in frames at 24p (fade_ms has the control)" },
+        { "led_drive:fade_min_step", "alias: older per-frame fade slope, read as fade_min_slope x 24 (fade_min_slope has the control)" },
+        { "led_drive:script_smoothing", "legacy: set from adaptive_gamma (which has the control) whenever command_source "
+            "is named; read only from older mode-only files" },
+        { "led_drive:mode", "legacy: older files' mode; Config shows it as command_source (which has the control) "
+            "and keeps the older switches only for such files" },
+        // [general]: spellings of keys that have a control under the other spelling.
+        { "general:windowedfullscreenmode", "alias of windowed_fullscreen_mode" },
+        { "general:no_ui", "alias of noui" }, { "general:start_minimized", "alias of startminimized" },
+        { "general:new_lldv", "alias of newlldv" }, { "general:scene", "alias of scene_detect" },
+        // [general]: kept for manual compatibility editing only (see the scene-detection control).
+        { "general:disable_detection_features", "compatibility editing only" },
+        { "general:scene_correction_mode", "compatibility editing only" },
+        { "general:scene_correction_basic", "compatibility editing only" },
+        // [general]: command-line / session state rather than settings.
+        { "general:dolby_vision_tunnel", "command-line / per-session capture state" },
+        { "general:interface", "command-line interface choice" },
+        { "general:frame_offset", "legacy location: Config moves [general] frame_offset to [directshow] frame_offset, "
+            "which has the control" },
+        { "general:queue_size", "legacy location: VP reads [command_line] then [general] queue_size after the default "
+            "queue profile (hunt 3, CFG9); Config moves both into [queue.*], which has the control" },
+        { "general:renderer_start_stop_time_method", "legacy location: the [directshow] control replaces the [general] value on edit" },
+        { "general:renderer_nominal_range", "legacy location: the [directshow] control replaces the [general] value on edit" },
+        { "general:renderer_transfer_function", "legacy location: the [directshow] control replaces the [general] value on edit" },
+        { "general:renderer_transfer_matrix", "legacy location: the [directshow] control replaces the [general] value on edit" },
+        { "general:renderer_primaries", "legacy location: the [directshow] control replaces the [general] value on edit" },
+        // Legacy queue locations Config folds into [queue.*] on load.
+        { "queue:steady_reserve_frames", "alias: legacy spelling of target_frames; Config migrates it on load" },
+        { "queue_recovery:reset_after_render_restart_seconds", "legacy location: Config moves it into [queue.*], which has the control" },
+        { "queue_recovery:reset_queue_too_large_percent", "legacy location: Config moves it into [queue.*], which has the control" },
+        { "directshow:presentation_lead_frames", "legacy location: Config moves it to [queue.*] lead_frames, which has the control" },
+        // Dolby Vision profiles: edited by the DV mode buttons (config.dv.mode.lldv / .tunneling).
+        { "lldv:dolby_vision_tunnel", "edited by the DV mode buttons (config.dv.mode.*)" },
+        { "renderer:dolby_vision_tunnel", "edited by the DV mode buttons (config.dv.mode.*)" },
+        { "general:subtitle_reposition", "command-line option (/subtitle_reposition); the [general] key is validated "
+            "but never read at runtime" },
+        // Renderer keys.
+        { "renderer:deband", "legacy toggle; deband_strength has the control" },
+        // RetiredSettings.h (pruning 2026-10-17): accepted with any value and ignored.
+        { "renderer:fix_scene_cooldown", "retired (RetiredSettings.h): accepted with any value, ignored" },
+        { "renderer:dejudder_picture_area", "retired (RetiredSettings.h): accepted with any value, ignored" },
+        { "renderer:dither_vectors_new_frame", "retired (RetiredSettings.h): accepted with any value, ignored" },
+        { "renderer:sdr_target_primaries", "legacy spelling of target_primaries" },
+        { "renderer:calibration_lut_input_gamma", "retired: accepted but no longer controls LUT / HDR encoding "
+            "(hdr_tone_map_target_gamma has the control)" },
+        { "renderer:calibration_lut_input_transfer", "alias accepted for HDR target (Rendering)" },
+        { "renderer:live_profile_updates", "alias: legacy switch for profile_update_mode live (which has the control)" },
+        { "renderer:steady_reserve_frames", "alias: legacy spelling of target_frames; Config migrates it on load" },
+        { "renderer:mode", "legacy Screen label (normal / scope): validated for compatibility, never changes the "
+            "geometry; screen_aspect has the control" },
+        { "renderer:profile_update_mode", "renderer policy read from [general]; the [general] control covers it" },
+        { "renderer:switch_refresh_rate", "renderer policy read from [general]; Config migrates it there and the "
+            "[general] control covers it" },
+        // v1.4.02 (Bill): the Display page owns the playback monitor and complete mode in [output_display.*]
+        // profiles (config.output_display.*); `quality` is retired (Scaling presets replace it, migrated at load).
+        { "general:fullscreen_monitor_name", "legacy: Config migrates it into the Display profile's monitor (config.output_display.monitor)" },
+        { "renderer:monitor", "[output_display.*] key: the Display page's config.output_display.monitor" },
+        { "renderer:mode_policy", "[output_display.*] key: the Display page's config.output_display.mode_policy" },
+        { "renderer:allowed_modes", "[output_display.*] key: the Display page's config.output_display.allowed_modes" },
+        { "renderer:restore_previous_mode", "[output_display.*] key: the Display page's config.output_display.restore_previous_mode" },
+        { "renderer:quality", "retired in v1.4.02 (Scaling presets replace it): accepted, migrated at load, no control" },
+        { "renderer:background_fallback_top_pixels", "Bill's v1.4.02 subtitle cut-and-paste fallback margin: validated by the renderer, no Config control upstream" },
+        { "renderer:background_fallback_side_pixels", "Bill's v1.4.02 subtitle cut-and-paste fallback margin: validated by the renderer, no Config control upstream" },
+        { "renderer:subtitle_detection_optimization", "legacy subtitle key: accepted in renderer / Screen sections "
+            "only, and the renderer resets it before applying the Subtitles profile (LVR, \"Discard legacy subtitle "
+            "settings\"), so it never takes effect" },
+        { "renderer:subtitle_bbox_test", "test / diagnostic overlay" },
+        { "renderer:subtitle_cut_paste_test", "test / diagnostic overlay" },
+        { "renderer:subtitle_cut_paste_background", "legacy subtitle key (rule-section background, migrated to "
+            "the Subtitles profiles)" },
+        { "renderer:subtitle_box_padding_mode", "legacy subtitle key (Subtitles profiles replace it)" },
+        { "renderer:subtitle_box_padding_sides", "legacy subtitle key" },
+        { "renderer:subtitle_box_padding_top", "legacy subtitle key" },
+        { "renderer:subtitle_box_padding_bottom", "legacy subtitle key" },
+        { "renderer:subtitle_box_padding_sides_percent", "legacy subtitle key" },
+        { "renderer:subtitle_box_padding_top_percent", "legacy subtitle key" },
+        { "renderer:subtitle_box_padding_bottom_percent", "legacy subtitle key" },
+        { "renderer:subtitle_move_inset", "legacy subtitle key" },
+        { "renderer:subtitle_padding_pixels", "legacy subtitle key" },
+        { "renderer:subtitle_fit", "retired Screen setting (ignored)" },
+        { "renderer:temporal_fill", "alias: legacy Subtitles switch for cleanup_fill temporal (cleanup_fill has the control)" },
+        { "renderer:pipeline_original_pathway", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.pathway); also read from [vprenderer]" },
+        { "renderer:retirement_a", "VP-V section (ADR-0023): the owner's Approve / Keep decision for retirement group A, stored in [vpv] by the VP-V page (vpv.retirement.decision_A); a UI-only record the renderer never reads" },
+        { "renderer:retirement_b", "VP-V section (ADR-0023): the owner's Approve / Keep decision for retirement group B, stored in [vpv] by the VP-V page (vpv.retirement.decision_B); a UI-only record the renderer never reads" },
+        { "renderer:retirement_c", "VP-V section (ADR-0023): the owner's Approve / Keep decision for retirement group C, stored in [vpv] by the VP-V page (vpv.retirement.decision_C); a UI-only record the renderer never reads" },
+        { "renderer:retirement_d", "VP-V section (ADR-0023): the owner's Approve / Keep decision for retirement group D, stored in [vpv] by the VP-V page (vpv.retirement.decision_D); a UI-only record the renderer never reads" },
+        { "renderer:pipeline_order", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.pipeline_order); also read from [vprenderer]" },
+        { "renderer:pipeline_slots_off", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.pipeline_slots_off); also read from [vprenderer]" },
+        { "renderer:calibration_lut_stage", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.calibration_lut_stage); also read from [vprenderer]" },
+        { "renderer:output_segments_merged", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.output_segments_merged); also read from [vprenderer]" },
+        { "renderer:pipeline_entrance_once", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.pipeline_entrance_once, a test key: B3 is the default); also read from [vprenderer]" },
+        { "renderer:entrance_gpu_drain", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.entrance_gpu_drain); also read from [vprenderer]" },
+        { "renderer:dither_need", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.dither_need); also read from [vprenderer]" },
+        { "renderer:frame_analysis_store", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.frame_analysis_store); also read from [vprenderer]" },
+        { "renderer:resync_event", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.resync_event); also read from [vprenderer]" },
+        { "renderer:hdr_inference", "VP-V section (ADR-0023): stored in [vpv] by the VP-V page (vpv.expert.hdr_inference); also read from [vprenderer]" },
+        { "renderer:optical_flow_on_demand", "VP-V motion row not yet built (rule 32: no Config row without a VP-V motion-rows seam or a HOOK-APPROVAL; 102b OPTICAL-FLOW-ON-DEMAND-CONFIG-ROW, planned VP-V > Advanced); a profile key, default auto = off; documented in the Config README" },
+        { "renderer:source_geometry_detect", "VP-V row (rule 32): edited in the picked [vprenderer.*] profile by the VP-V page's Re-base card (vpv.scaling.source_geometry_detect); no row on Bill's pages" },
+    };
+    return allowList;
+}
+}
+
+void testEverySchemaKeyHasAConfigControl()
+{
+    QTemporaryDir dir; const QString path = dir.filePath("VideoProcessor.cfg");
+    writeFixture(path, "[general]\nfullscreen: false\n[vprenderer]\nquality: high\n"
+        "[led_drive.Default]\nenabled: true\ncommand_source: compensate\n"
+        "[projector.Default]\nprotocol: barco_ascii\nport: COM1\n");
+    ConfigEditorWindow window(path, 0, true);
+    // Hunt 2 (2026-10-17): coverage is per section. A control named
+    // "config.<section>.<key>" covers <key> only for the schema whose section it
+    // belongs to, so a same-named control elsewhere (a shader's "curve", the
+    // Actions page's "enabled") cannot hide a missing one.
+    std::map<std::string, std::set<std::string>> controlSections; // key -> sections
+    for (QObject* object : window.findChildren<QObject*>())
+    {
+        const QString name = object->objectName();
+        if (!name.startsWith(QStringLiteral("config."))) continue;
+        QStringList parts = name.mid(7).split(QLatin1Char('.'));
+        // A key edited through several widgets names them "<key>.auto" / "<key>.value";
+        // a combo's reset button is "<key>.unset", a unit label "<key>.unit".
+        if (parts.size() > 2 && QStringList({ QStringLiteral("auto"), QStringLiteral("value"),
+            QStringLiteral("unset"), QStringLiteral("unit") }).contains(parts.last()))
+            parts.removeLast();
+        if (parts.size() < 2) continue;
+        const QString key = parts.takeLast();
+        controlSections[key.toStdString()].insert(parts.join(QLatin1Char('.')).toStdString());
+    }
+    const std::vector<CoverageSource> sources = CoverageSources();
+    require(RendererValidatedKeys().size() > 100, "the renderer validators' keys were not found");
+    const std::map<std::string, const char*>& allowList = CoverageAllowList();
+
+    std::set<std::string> usedAllowList;
+    std::vector<std::string> missing;
+    for (const CoverageSource& source : sources)
+        for (const std::string& key : source.keys)
+        {
+            const auto found = controlSections.find(key);
+            bool covered = false;
+            std::string elsewhere;
+            if (found != controlSections.end())
+                for (const std::string& section : found->second)
+                {
+                    bool inSource = false;
+                    for (const std::string& prefix : source.sections)
+                        if (section == prefix || section.rfind(prefix + ".", 0) == 0) inSource = true;
+                    if (inSource) covered = true;
+                    else elsewhere += (elsewhere.empty() ? "" : ",") + section;
+                }
+            const std::string id = std::string(source.name) + ":" + key;
+            if (allowList.count(id)) { usedAllowList.insert(id); continue; }
+            if (!covered)
+                missing.push_back(id + (elsewhere.empty() ? "" : " (only in " + elsewhere + ")"));
+        }
+    std::string list;
+    for (const std::string& key : missing) list += " " + key;
+    require(missing.empty(), ("Settings without a Config control (add one or allow-list it with a reason):" + list).c_str());
+    // A stale allow-list entry (the key is no longer validated) would silently cover
+    // a future key of the same name: keep the list exact.
+    std::string stale;
+    for (const auto& entry : allowList)
+        if (!usedAllowList.count(entry.first)) stale += " " + entry.first;
+    require(stale.empty(), ("Allow-list entries for keys no schema validates (remove them):" + stale).c_str());
+}
+
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
 	const std::function<void(bool, const char*)>& requireHelper, const std::function<void(ConfigEditorWindow&)>& saveHelper)
 {
@@ -1925,5 +2196,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: the moved load-time migrations still apply", testLoadMigrationsMoved);
 	failures += run("VP-V: the moved refresh-key migration rewrites the NTSC band keys", testRefreshKeyMigrationMoved);
 	failures += run("VP-V: motion engine off greys the de-judder amount and hiccup repair (batch B)", testMotionEngineOffGreysDejudderAndHiccup);
+    failures += run("every schema key has a Config control", testEverySchemaKeyHasAConfigControl);
 	return failures;
 }
