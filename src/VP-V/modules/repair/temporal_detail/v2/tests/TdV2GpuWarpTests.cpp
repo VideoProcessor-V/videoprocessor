@@ -3583,7 +3583,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outYTex.tex, w, h, fmtR32, true, true, true, true), L"outYTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outCleanTex.tex, w, h, fmtR32, true, true, false, true), L"outCleanTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDeltaTex.tex, w, h, fmtRG32, true, true, false, true), L"outDeltaTex alloc");
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtRGBA32, true, true, false, true), L"outMapsTex alloc");
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat), true, true, false, true), L"outMapsTex alloc (td.maps contract format, C21)");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDiagTex.tex, cw, ch, fmtRGBA32, true, true, false, true), L"outDiagTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outGuardTex.tex, cw, ch, fmtRG32, true, true, false, true), L"outGuardTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outWarpDiagTex.tex, cw, ch, fmtRG32, true, true, false, true), L"outWarpDiagTex alloc");
@@ -4969,7 +4969,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outYTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outCleanTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDeltaTex.tex, w, h, fmtRG32, true, true, true, true));
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtRGBA32, true, true, true, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat), true, true, true, true)); // td.maps contract format (C21)
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDiagTex.tex, cw, ch, fmtRGBA32, true, true, true, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outGuardTex.tex, cw, ch, fmtRG32, true, true, true, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outWarpDiagTex.tex, cw, ch, fmtRG32, true, true, true, true));
@@ -4980,11 +4980,16 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				auto dirtyAllTargets = [&]()
 				{
 					std::vector<float> dDelta(static_cast<size_t>(w * h * 2), 99.0f);
-					std::vector<float> dMaps(static_cast<size_t>(cw * 3 * ch * 4), 99.0f);
+					std::vector<uint16_t> dMaps(static_cast<size_t>(cw * 3 * ch * 4), static_cast<uint16_t>(0x5630u)); // 99.0 as an IEEE half (td.maps contract format, C21)
 					std::vector<float> dDiag(static_cast<size_t>(cw * ch * 4), 99.0f);
 					std::vector<float> dCell2(static_cast<size_t>(cw * ch * 2), 99.0f);
 					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outDeltaTex.tex, dDelta.data()));
-					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outMapsTex.tex, dMaps.data()));
+					{
+						pl_tex_transfer_params tpm{};
+						tpm.tex = outMapsTex.tex;
+						tpm.ptr = dMaps.data();
+						Assert::IsTrue(pl_tex_upload(ctx.gpu, &tpm));
+					}
 					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outDiagTex.tex, dDiag.data()));
 					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outGuardTex.tex, dCell2.data()));
 					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outWarpDiagTex.tex, dCell2.data()));
@@ -5010,7 +5015,12 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 							Assert::AreEqual(0.0f, v, label);
 					};
 					checkTexZero(outDeltaTex.tex, static_cast<size_t>(w * h * 2), L"Cut/seed must zero tdDeltaTex");
-					checkTexZero(outMapsTex.tex, static_cast<size_t>(cw * 3 * ch * 4), L"Cut/seed must zero tdMapsTex");
+					{
+						std::vector<float> mbuf(static_cast<size_t>(cw * 3 * ch * 4), 1.0f);
+						Assert::IsTrue(Detail::DownloadTdMapsFloats(ctx.gpu, outMapsTex.tex, mbuf.data()), L"Cut/seed must zero tdMapsTex");
+						for (float v : mbuf)
+							Assert::AreEqual(0.0f, v, L"Cut/seed must zero tdMapsTex");
+					}
 					checkTexZero(outDiagTex.tex, static_cast<size_t>(cw * ch * 4), L"Cut/seed must zero diagFlagsTex");
 					checkTexZero(outGuardTex.tex, static_cast<size_t>(cw * ch * 2), L"Cut/seed must zero guardCellTex");
 					checkTexZero(outWarpDiagTex.tex, static_cast<size_t>(cw * ch * 2), L"Cut/seed must zero warpDiagTex");
@@ -5557,7 +5567,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outYTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outCleanTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDeltaTex.tex, w, h, fmtRG32, true, true, false, true));
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtRGBA32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat), true, true, false, true)); // td.maps contract format (C21)
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDiagTex.tex, cw, ch, fmtRGBA32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outGuardTex.tex, cw, ch, fmtRG32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outWarpDiagTex.tex, cw, ch, fmtRG32, true, true, false, true));
@@ -5987,7 +5997,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outYTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outCleanTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDeltaTex.tex, w, h, fmtRG32, true, true, false, true));
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtRGBA32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat), true, true, false, true)); // td.maps contract format (C21)
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDiagTex.tex, cw, ch, fmtRGBA32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outGuardTex.tex, cw, ch, fmtRG32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outWarpDiagTex.tex, cw, ch, fmtRG32, true, true, false, true));
