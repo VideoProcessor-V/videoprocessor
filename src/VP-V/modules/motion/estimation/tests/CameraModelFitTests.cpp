@@ -402,15 +402,28 @@ namespace VideoProcessorTest
 			return f;
 		}
 
-		TEST_METHOD(TwoLayersSharingTheInlierBandAreAmbiguous)
+		// Round 5 (owner 2026-11-29 option (c)): never confident on the COMPROMISE. Round 3 made this field Ambiguous; since round 5 the
+		// two layers are separated and the larger one (the 55 % move) is the camera, the static 45 % the object layer.
+		TEST_METHOD(TwoLayersSharingTheInlierBandReportTheLargerLayer)
 		{
 			for (const double noise : { 0.15, 0.25 })
 			{
 				const Field f = BoatLikeTwoLayers(noise);
 				Fitter fitter;
 				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
-				Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5,
-					Fmt("static 45 % beside a 1.5 px move", r) + " noise=" + std::to_string(noise));
+				const std::string what = Fmt("static 45 % beside a 1.5 px move", r) + " noise=" + std::to_string(noise);
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && (r.verdictFlags & kVerdictLargerLayer) != 0, what);
+				Require(std::fabs(r.params.h[2] - 1.5) < 0.05 && std::fabs(r.params.h[5] - 1.5) < 0.05, "the larger layer (the move): " + what);
+				Require(r.haveObjectLayer, "the static layer is the object layer: " + what);
+			}
+			// Round 3's verdict on the same field is kept for the shipped test (layerChoiceBySize off = round 4: Ambiguous).
+			Config r4;
+			r4.layerChoiceBySize = false;
+			for (const double noise : { 0.15, 0.25 })
+			{
+				Fitter fitter(r4);
+				const CameraMotion r = fitter.Fit(BoatLikeTwoLayers(noise).Input(1.0 / 30, 5));
+				Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5, Fmt("round 4 on the same field", r) + " noise=" + std::to_string(noise));
 			}
 		}
 
@@ -418,7 +431,11 @@ namespace VideoProcessorTest
 		// never higher than off on any field of the set (two layers, one noisy motion, the crowd case's single pan).
 		TEST_METHOD(ExclusiveDominanceOnlyDemotes)
 		{
-			Config off;
+			// Round 5: this is round 3's property of the exclusive test alone, so the round-5 size choice (which may PROMOTE the
+			// larger layer, owner option (c)) is off on both sides.
+			Config on;
+			on.layerChoiceBySize = false;
+			Config off = on;
 			off.exclusiveDominance = false;
 			std::vector<Field> fields;
 			fields.push_back(BoatLikeTwoLayers(0.15));
@@ -436,7 +453,7 @@ namespace VideoProcessorTest
 			}
 			for (size_t k = 0; k < fields.size(); ++k)
 			{
-				Fitter a, b(off);
+				Fitter a(on), b(off);
 				const CameraMotion on = a.Fit(fields[k].Input(1.0 / 30, 5));
 				const CameraMotion was = b.Fit(fields[k].Input(1.0 / 30, 5));
 				Require(on.signals.ambiguity <= was.signals.ambiguity && on.confidence <= was.confidence,
@@ -444,7 +461,7 @@ namespace VideoProcessorTest
 				Require(SameParams(on.params, was.params), "field " + std::to_string(k) + ": the model is unchanged (confidence only)");
 			}
 			// Field 0 is the change: confident off (the shipped test), not usable on.
-			Fitter a, b(off);
+			Fitter a(on), b(off);
 			const CameraMotion on = a.Fit(fields[0].Input(1.0 / 30, 5));
 			const CameraMotion was = b.Fit(fields[0].Input(1.0 / 30, 5));
 			Require(was.valid && was.reason == Reason::Ok && was.confidence >= 0.5, Fmt("premise: shipped test is confident", was));
@@ -480,20 +497,27 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// Two layers of comparable size stay Ambiguous with the split: 40-45 % static beside the move. The split's decision
-		// layers are rigid (the rival's type), so a winner that bends from one layer into the other cannot claim both layers'
-		// samples and pass as the larger layer (a bending decision layer kept 45 % / noise 0.25 as a confident 0.69 / 0.74 px
-		// camera, between the true 0 and 1.5 px).
-		TEST_METHOD(ComparableSeparatedLayersStayAmbiguous)
+		// Two layers of comparable size: 40-45 % static beside the move. The split's decision layers are rigid (the rival's type), so
+		// a winner that bends from one layer into the other cannot claim both layers' samples and pass as the larger layer (a bending
+		// decision layer kept 45 % / noise 0.25 as a confident 0.69 / 0.74 px camera, between the true 0 and 1.5 px). Round 4 left
+		// them Ambiguous; round 5 (owner option (c)) reports the larger layer, the move, as the camera, never the bend. With the
+		// size choice off (= round 4) they stay Ambiguous.
+		TEST_METHOD(ComparableSeparatedLayersReportTheLargerLayer)
 		{
+			Config r4;
+			r4.layerChoiceBySize = false;
 			for (const double share : { 0.40, 0.45 })
 				for (const double noise : { 0.15, 0.25 })
 				{
 					const Field f = StaticBesideMove(share, noise);
+					const std::string at = " share=" + std::to_string(share) + " noise=" + std::to_string(noise);
 					Fitter fitter;
 					const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
-					Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5,
-						Fmt("static beside a 1.5 px move", r) + " share=" + std::to_string(share) + " noise=" + std::to_string(noise));
+					Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && std::fabs(r.params.h[2] - 1.5) < 0.05 &&
+						std::fabs(r.params.h[5] - 1.5) < 0.05, Fmt("round 5: the larger layer (the move)", r) + at);
+					Fitter old(r4);
+					const CameraMotion o = old.Fit(f.Input(1.0 / 30, 5));
+					Require(o.valid && o.reason == Reason::Ambiguous && o.confidence < 0.5, Fmt("round 4: Ambiguous", o) + at);
 				}
 		}
 
