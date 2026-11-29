@@ -508,6 +508,54 @@ class AuditRound2Tests(RegisterRepo):
         self.assertEqual(rc, 0, out)
 
 
+class PlantedMarkerTests(RegisterRepo):
+    """B1 audit r3 MUST-3. Derived bar: a merge that loses an integration-branch test line is flagged (fix lead 2 ruling);
+    marker-like lines committed into a file must not hide that loss. Real markers never sit in a parent or in a committed
+    result, so such a file is judged fail closed. Negative control: a clean merge of a file holding such text."""
+
+    TEST = AuditRound2Tests.TEST
+    _test_file = AuditRound2Tests._test_file
+    _branch_pair = AuditRound2Tests._branch_pair
+
+    def _planted_merge(self, main_lines, resolution):
+        self._branch_pair(main_lines, ["CHECK(1);", "CHECK(2);", "CHECK(2a);"])
+        r = subprocess.run(["git", "-C", self.r, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff",
+                            "--no-commit", "side"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0, "expected a conflict")
+        self._test_file(resolution)
+        return self._commit("resolve conflict")
+
+    def test_planted_base_marker_does_not_hide_a_lost_test_line(self):
+        merge = self._planted_merge(["CHECK(1);", "CHECK(2);", "/*", "||||||| note", "*/", "CHECK(2b);"],
+                                    ["CHECK(1);", "CHECK(2);", "/*", "*/", "CHECK(2a);"])
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG %s" % merge[:9], out)
+
+    def test_planted_marker_sequence_does_not_hide_a_lost_test_line(self):
+        merge = self._planted_merge(["CHECK(1);", "CHECK(2);", "/*", "=======", "CHECK(2b);", ">>>>>>> x", "<<<<<<< y", "*/"],
+                                    ["CHECK(1);", "CHECK(2);", "/*", "*/", "CHECK(2a);"])
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG %s" % merge[:9], out)
+
+    def test_merge_result_that_keeps_a_real_marker_is_flagged(self):
+        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(2b);"], ["CHECK(1);", "CHECK(2);", "CHECK(2a);"])
+        subprocess.run(["git", "-C", self.r, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-commit",
+                        "side"], capture_output=True, text=True)
+        merge = self._commit("commit the conflict as is")
+        rc, out = self._run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FLAG %s" % merge[:9], out)
+
+    def test_clean_merge_of_a_file_with_marker_like_text_is_not_flagged(self):
+        base = ("CHECK(1);", "CHECK(2);", "=======")
+        self._branch_pair(list(base) + ["CHECK(3);"], ["CHECK(0);"] + list(base), base_lines=base)
+        self._g("merge", "-q", "--no-ff", "-m", "clean merge", "side")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+
+
 class OldWaivesLineTests(RegisterRepo):
     """B1 audit r2 MUST-1. A sha prefix named by a Waives: line in a pre-register or W2-W6 commit must not waive a commit
     after the landing (a ground "vanity" sha could match it). Built here with a side commit X that exists before the old
