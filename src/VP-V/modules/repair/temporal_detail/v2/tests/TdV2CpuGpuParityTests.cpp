@@ -809,6 +809,65 @@ namespace TdV2CpuGpuParityNs
 	{
 		return s == ChromaFocusChangeSource::Own ? "Own" : (s == ChromaFocusChangeSource::LumaOrChroma ? "LumaOrChroma" : "FollowLuma");
 	}
+
+	// TD pkg G2 audit SHOULD-3 a: re-generate a G2ChromaFixture on a w x h luma frame (cells and coded dims follow, ceil) with an
+	// offset luma active rect; same patterns, rack region and refs as the constructor.
+	static void G2Resize(G2ChromaFixture& f, int w, int h, const ActiveRect& lumaActive, G2Kind kind)
+	{
+		f.lumaW = w;
+		f.lumaH = h;
+		f.cw = (w + 15) / 16;
+		f.ch = (h + 15) / 16;
+		const int sx = SubsampleX(f.coded), sy = SubsampleY(f.coded);
+		f.cW = (w + sx - 1) / sx;
+		f.cH = (h + sy - 1) / sy;
+		f.masterCb = TdV2Plane(f.cW, f.cH, 512.0);
+		f.masterCr = TdV2Plane(f.cW, f.cH, 512.0);
+		if (kind != G2Kind::Flat)
+			for (int y = 0; y < f.cH; ++y)
+				for (int x = 0; x < f.cW; ++x)
+				{
+					const double l = 28.0 * std::sin(2.0 * kPi * x / 28.0 + 0.3) * std::cos(2.0 * kPi * y / 22.0);
+					const double m = 18.0 * std::sin(2.0 * kPi * (x / 5.5 + y / 6.5) + 0.8);
+					const double hh = 15.0 * std::cos(2.0 * kPi * (x / 2.4 - y / 2.7) + 1.2);
+					f.masterCb.at(x, y) = 512.0 + l + m + hh;
+					f.masterCr.at(x, y) = 512.0 - 0.85 * l + 0.9 * m - hh;
+				}
+		f.curCb = f.masterCb;
+		f.curCr = f.masterCr;
+		if (kind == G2Kind::Rack)
+		{
+			const TdV2Plane bCb = GaussianBlur(f.masterCb, 3.0);
+			const TdV2Plane bCr = GaussianBlur(f.masterCr, 3.0);
+			for (int y = 16 / sy; y < 48 / sy; ++y)
+				for (int x = 16 / sx; x < 48 / sx; ++x)
+				{
+					f.curCb.at(x, y) = bCb.at(x, y);
+					f.curCr.at(x, y) = bCr.at(x, y);
+				}
+		}
+		f.prevCb = f.masterCb; f.prevCr = f.masterCr; f.nextCb = f.masterCb; f.nextCr = f.masterCr;
+		{
+			std::mt19937 r1(7031u), r2(7032u);
+			std::normal_distribution<double> nd(0.0, 0.35);
+			for (size_t i = 0; i < f.prevCb.v.size(); ++i)
+			{
+				f.prevCb.v[i] += nd(r1); f.prevCr.v[i] += nd(r1);
+				f.nextCb.v[i] += nd(r2); f.nextCr.v[i] += nd(r2);
+			}
+		}
+		f.lumaY = TdV2Plane(w, h, 0.0);
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x)
+				f.lumaY.at(x, y) = 500.0 + 40.0 * std::sin(2.0 * kPi * x / 37.0) * std::cos(2.0 * kPi * y / 29.0);
+		f.still = CellMotionField::Uniform(f.cw, f.ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+		const size_t n = static_cast<size_t>(f.cw * f.ch);
+		f.bokehMask.assign(n, 0u);
+		f.noFocusChange.assign(n, 0u);
+		f.Rebuild();
+		f.in.activeRect = lumaActive;
+		f.in.estimatedStepDelta = 4.0;
+	}
 }
 
 TEST_CLASS(TdV2CpuGpuParityTests)
@@ -1464,6 +1523,166 @@ public:
 			Assert::IsTrue(st.IsActive(StandInKind::BandMemoW2), (W(tag) + L": visible BandMemoW2").c_str());
 			const double d = MaxAbsDiff(base.outputY, withMemo.outputY);
 			Assert::IsTrue(d == 0.0, (W(tag) + Msg(": bypass output must equal the native bands (%.6g)", d)).c_str());
+		}
+	}
+
+	// ======== TD package G2 audit SHOULD fixes (G2-parity2-audit.md SHOULD-1..3) ========
+
+	// (SHOULD-1) TdV2GpuEngine::LastLumaCellDiagFlagsTex() returns the flags written by the LAST frame and null after an
+	// abstain frame (resync, flash), so stale luma focus cells never reach chroma; the per-frame output field agrees.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_LumaDiagFlagsAccessorFreshPerFrame)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_LumaDiagFlagsAccessorFreshPerFrame)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		G2LumaFixture lf(true);
+		const Config lc = MakePreset(Preset::Reference, Mode::On);
+		TdV2GpuEngine eng(lc);
+		const GpuProcessResult r1 = eng.ProcessFrame(ctx.gpu, ctx.dispatch, lf.in, nullptr, nullptr);
+		Assert::IsTrue(r1.succeeded, L"frame 1 failed");
+		Assert::IsNotNull(eng.LastLumaCellDiagFlagsTex(), L"frame 1 wrote diag flags: the accessor must return them");
+		for (int k = 0; k < 2; ++k)
+		{
+			FrameProcessInput ab = lf.in;
+			ab.seq = lf.in.seq + 1u + static_cast<uint64_t>(k);
+			if (k == 0) ab.isResync = true; else ab.isFlash = true;
+			const GpuProcessResult r2 = eng.ProcessFrame(ctx.gpu, ctx.dispatch, ab, nullptr, nullptr);
+			Assert::IsTrue(r2.succeeded, L"abstain frame failed");
+			Assert::IsNull(eng.LastLumaCellDiagFlagsTex(),
+				k == 0 ? L"after a resync frame the accessor must not return the previous frame's flags"
+				       : L"after a flash frame the accessor must not return the previous frame's flags");
+			const GpuProcessResult r3 = eng.ProcessFrame(ctx.gpu, ctx.dispatch, lf.in, nullptr, nullptr);
+			Assert::IsTrue(r3.succeeded, L"recovery frame failed");
+			Assert::IsNotNull(eng.LastLumaCellDiagFlagsTex(), L"a processed frame sets the accessor again");
+		}
+		eng.Release(ctx.gpu);
+		// Zero-copy: the per-frame output field is null on a resync frame too.
+		G2LumaZeroCopy zc(ctx, lc, lf.in);
+		Assert::IsTrue(zc.ok && zc.out.lumaCellDiagFlagsTex != nullptr, L"zero-copy frame 1 must export the flags");
+		Assert::IsTrue(zc.eng.LastLumaCellDiagFlagsTex() == zc.out.lumaCellDiagFlagsTex, L"accessor = this frame's output field");
+	}
+
+	// (SHOULD-2) Under Own no luma map is wanted: a wrong-size luma texture is ignored WITHOUT a ChromaFocusMapAbsent stand-in on
+	// the GPU, exactly like the CPU (same mask, same registry state); under FollowLuma the same texture does engage it.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_OwnIgnoresLumaTextureSilentlyLikeCpu)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_OwnIgnoresLumaTextureSilentlyLikeCpu)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		G2ChromaFixture f(ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv422, SitingSpec::Left(), G2Kind::Rack);
+		pl_tex bad = G2PlaneTex(ctx.gpu, TdV2Plane(f.cw + 1, f.ch, 1.0), false);
+		TdV2ChromaGpuEngine::LumaHandOffTextures lt;
+		lt.cellDiagFlags = bad;
+		const Config own = ChromaCfg();
+		StandInRegistry sc, sg;
+		const ChromaProcessResult cpu = TdV2ChromaEngine(own).ProcessFrame(f.in, &sc);
+		const ChromaGpuProcessResult gr = RunChromaGpuG2(ctx, own, f.in, &sg, &lt);
+		Config fl = own;
+		fl.chromaFocusChangeSource = ChromaFocusChangeSource::FollowLuma;
+		StandInRegistry sf;
+		const ChromaGpuProcessResult gf = RunChromaGpuG2(ctx, fl, f.in, &sf, &lt);
+		pl_tex_destroy(ctx.gpu, &bad);
+		Assert::AreEqual(MaskOf(cpu.focusChangeCells), MaskOf(gr.focusChangeCells), L"Own: CPU / GPU mask");
+		Assert::IsFalse(sc.IsActive(StandInKind::ChromaFocusMapAbsent), L"Own: the CPU engages no ChromaFocusMapAbsent");
+		Assert::IsFalse(sg.IsActive(StandInKind::ChromaFocusMapAbsent), L"Own: the GPU must not claim a missing luma map it does not use");
+		Assert::IsTrue(sf.IsActive(StandInKind::ChromaFocusMapAbsent), L"FollowLuma: the wrong-size texture is a visible missing map");
+	}
+
+	// (SHOULD-3 a) Border cells: an odd 122x58 frame with an odd-edged offset active rect, coded 4:2:0 Center and 4:2:2 Left;
+	// CPU and GPU zero-delta masks, counters and effective masks are identical (the siting rule incl. the clamped last cells).
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_ChromaRackBordersOddSizeOffsetActive)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_ChromaRackBordersOddSizeOffsetActive)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		struct Case { const char* name; ChromaSubsampling coded; SitingSpec siting; };
+		const Case cases[] = { { "420C odd", ChromaSubsampling::Yuv420, SitingSpec::Center() },
+		                       { "422L odd", ChromaSubsampling::Yuv422, SitingSpec::Left() } };
+		const ActiveRect act{ 3, 5, 119, 55 };
+		size_t flaggedTotal = 0;
+		for (const Case& cs : cases)
+		{
+			for (int s = 0; s < 2; ++s)
+			{
+				G2ChromaFixture f(cs.coded, DeliveredChromaFormat::Yuv422, cs.siting, s == 0 ? G2Kind::Rack : G2Kind::Static);
+				G2Resize(f, 122, 58, act, s == 0 ? G2Kind::Rack : G2Kind::Static);
+				const Config c = ChromaCfg();
+				const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(f.in, nullptr);
+				const ChromaGpuProcessResult gr = RunChromaGpu(ctx, c, f.in);
+				const int sx = SubsampleX(cs.coded), sy = SubsampleY(cs.coded);
+				const std::string mc = MaskString(ZeroDeltaCellsSited(cpu.codedDeltaCb, cpu.codedDeltaCr, f.cw, f.ch, 16, cs.siting, sx, sy));
+				const std::string mg = MaskString(ZeroDeltaCellsSited(gr.codedDeltaCb, gr.codedDeltaCr, f.cw, f.ch, 16, cs.siting, sx, sy));
+				const std::string tag = std::string(cs.name) + (s == 0 ? " rack" : " static");
+				Logger::WriteMessage((tag + ": cells " + std::to_string(f.cw) + "x" + std::to_string(f.ch) + " coded " +
+					std::to_string(f.cW) + "x" + std::to_string(f.cH) + " CPU " + mc + " (" + std::to_string(cpu.focusVetoCells) +
+					") GPU " + mg + " (" + std::to_string(gr.focusVetoCells) + ") effective CPU " + MaskOf(cpu.focusChangeCells) +
+					" GPU " + MaskOf(gr.focusChangeCells)).c_str());
+				Assert::AreEqual(mc, mg, (W(tag) + L": zero-delta cell mask CPU/GPU").c_str());
+				Assert::AreEqual(cpu.focusVetoCells, gr.focusVetoCells, (W(tag) + L": focusVetoCells CPU/GPU").c_str());
+				Assert::AreEqual(MaskOf(cpu.focusChangeCells), MaskOf(gr.focusChangeCells), (W(tag) + L": effective mask CPU/GPU").c_str());
+				if (s == 0)
+					flaggedTotal += cpu.focusVetoCells;
+				else
+					Assert::AreEqual(static_cast<size_t>(0), cpu.focusVetoCells, (W(tag) + L": a static scene flags no cell").c_str());
+			}
+		}
+		Assert::IsTrue(flaggedTotal > 0, L"odd-size rack fixtures must flag at least one cell (non-vacuity)");
+	}
+
+	// (SHOULD-3 b) Config::chromaFocusChangeSource on a coded 4:2:2 source: identical CPU / GPU readback / GPU zero-copy masks in
+	// every mode; Own + LumaOrChroma flag the colour-only change, FollowLuma does not; LumaOrChroma / FollowLuma flag luma-only.
+	BEGIN_TEST_METHOD_ATTRIBUTE(ParityG2_Warp_FocusChangeSourceModesCoded422)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(ParityG2_Warp_FocusChangeSourceModesCoded422)
+	{
+		using namespace TdV2CpuGpuParityNs;
+		WarpContext ctx;
+		struct Fx { const char* name; bool lumaRack; G2Kind chroma; bool expOwn, expLoc, expFl; };
+		const Fx fixtures[] = {
+			{ "422 (i) colour-only", false, G2Kind::Rack, true, true, false },
+			{ "422 (ii) luma-only", true, G2Kind::Flat, false, true, true },
+			{ "422 (iii) joint", true, G2Kind::Rack, true, true, true } };
+		const Config lc = MakePreset(Preset::Reference, Mode::On);
+		for (const Fx& fx : fixtures)
+		{
+			G2LumaFixture lf(fx.lumaRack);
+			const FrameProcessResult lcpu = TdV2ReferenceEngine(lc).ProcessFrame(lf.in);
+			const GpuProcessResult lgpu = RunLumaGpu(ctx, lc, lf.in);
+			G2LumaZeroCopy zc(ctx, lc, lf.in);
+			Assert::IsTrue(zc.ok, L"zero-copy luma failed");
+			G2ChromaFixture cf(ChromaSubsampling::Yuv422, DeliveredChromaFormat::Yuv422, SitingSpec::Left(), fx.chroma);
+			for (ChromaFocusChangeSource src : { ChromaFocusChangeSource::Own, ChromaFocusChangeSource::LumaOrChroma, ChromaFocusChangeSource::FollowLuma })
+			{
+				Config c = ChromaCfg();
+				c.chromaFocusChangeSource = src;
+				ChromaProcessInput cin = cf.in;
+				cin.lumaFocusChangeCells = &lcpu.focusChangeCells;
+				const ChromaProcessResult cpu = TdV2ChromaEngine(c).ProcessFrame(cin, nullptr);
+				ChromaProcessInput rin = cf.in;
+				rin.lumaFocusChangeCells = &lgpu.focusChangeCells;
+				const ChromaGpuProcessResult gRead = RunChromaGpuG2(ctx, c, rin, nullptr, nullptr);
+				TdV2ChromaGpuEngine::LumaHandOffTextures lt;
+				lt.cellDiagFlags = zc.out.lumaCellDiagFlagsTex;
+				const ChromaGpuProcessResult gZero = RunChromaGpuG2(ctx, c, cf.in, nullptr, &lt);
+				const std::string tag = std::string(fx.name) + " " + SourceName(src);
+				Logger::WriteMessage((tag + ": luma " + MaskOf(lcpu.focusChangeCells) + " CPU " + MaskOf(cpu.focusChangeCells) +
+					" GPU readback " + MaskOf(gRead.focusChangeCells) + " GPU zero-copy " + MaskOf(gZero.focusChangeCells)).c_str());
+				Assert::AreEqual(MaskOf(cpu.focusChangeCells), MaskOf(gRead.focusChangeCells), (W(tag) + L": CPU / GPU readback mask").c_str());
+				Assert::AreEqual(MaskOf(cpu.focusChangeCells), MaskOf(gZero.focusChangeCells), (W(tag) + L": CPU / GPU zero-copy mask").c_str());
+				Assert::AreEqual(cpu.focusVetoCells, gRead.focusVetoCells, (W(tag) + L": focusVetoCells CPU / GPU").c_str());
+				const bool expect = src == ChromaFocusChangeSource::Own ? fx.expOwn : (src == ChromaFocusChangeSource::LumaOrChroma ? fx.expLoc : fx.expFl);
+				if (expect)
+					Assert::IsTrue(cpu.focusVetoCells > 0, (W(tag) + L": must flag at least one cell").c_str());
+				else
+					Assert::AreEqual(static_cast<size_t>(0), cpu.focusVetoCells, (W(tag) + L": must flag no cell").c_str());
+			}
 		}
 	}
 };
