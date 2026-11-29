@@ -13,6 +13,11 @@ top-left corner and above white (10-bit 1000 / 8-bit 250) at the top-right, so B
 coded pictures. Pixels stay outside the repository (the output folder is the caller's). A scaler-coded.txt copy of
 the manifest (one whitespace-separated line per fixture) is what the C++ test reads.
 
+Masters in use (C2, opus review 2026-11-29 M-3: two grainy masters, not one): sintel (clean CG), merdark (dark, clean),
+boat (grainy) and dinner (D:/testclips/round3/masters/r3_dinner.mkv, Netflix Chimera DinnerScene 4096x2160 10-bit: the
+heaviest flat-area grain of the true-4K candidates, about 8.9 10-bit codes vs boat 4.7, measured by
+D:/codex/reviews-scratch/w6-fix/c2/grain_rank.py; dark low-key flats exercise the dark-flat grain band).
+
 Usage: python -I tools/scaler_coded_fixtures.py --out <folder> --master <name>=<4K master> [--master ...]
        [--frame 4] [--ffmpeg ffmpeg]
 """
@@ -27,6 +32,7 @@ import sys
 CASES = [
     ("1080to2160", 1920, 1080, 3840, 2160),
     ("1080to1600", 1920, 1080, 2844, 1600),
+    ("1080to1440", 1920, 1080, 2560, 1440),   # the FL35 16:9 fit (x1.333) the H5 bench used (opus review 2026-11-29 M-3)
     ("720to2160", 1280, 720, 3840, 2160),
     ("576to2160par", 720, 576, 3840, 2160),
     ("1440to2160", 2560, 1440, 3840, 2160),
