@@ -47,6 +47,8 @@ namespace HardwarePrerequisites
 		case Kind::Corpus: return EnvIsOne("VP_TEST_REQUIRE_CORPUS");
 		case Kind::Bench: return EnvIsOne("VP_TEST_REQUIRE_BENCH");
 		case Kind::ParkedNets: return EnvIsOne("VP_TEST_REQUIRE_NETS");
+		case Kind::Baseline:
+		case Kind::BaselineIncompatible: return EnvIsOne("VP_TEST_REQUIRE_HARDWARE");
 		}
 		return false;
 	}
@@ -63,6 +65,8 @@ namespace HardwarePrerequisites
 		case Kind::Corpus: return "SKIP-NO-CORPUS";
 		case Kind::Bench: return "SKIP-OPT-IN"; // a benchmark is opt-in (VP_TEST_BENCH=1); check_trx_coverage counts it as not executed
 		case Kind::ParkedNets: return "SKIP-PARKED-NETS"; // owner-parked neural-net tests; check_trx_coverage counts it as not executed
+		case Kind::Baseline: return "SKIP-NO-BASELINE"; // run_chain_gate.ps1 lists it under $gpuEvidence (fails the gate)
+		case Kind::BaselineIncompatible: return "SKIP-INCOMPATIBLE-BASELINE"; // likewise
 		}
 		return "SKIP";
 	}
@@ -79,6 +83,8 @@ namespace HardwarePrerequisites
 		case Kind::Corpus: return "VP_TEST_REQUIRE_CORPUS";
 		case Kind::Bench: return "VP_TEST_REQUIRE_BENCH";
 		case Kind::ParkedNets: return "VP_TEST_REQUIRE_NETS";
+		case Kind::Baseline:
+		case Kind::BaselineIncompatible: return "VP_TEST_REQUIRE_HARDWARE";
 		}
 		return "VP_TEST_REQUIRE_ALL";
 	}
@@ -114,6 +120,40 @@ namespace HardwarePrerequisites
 	bool RequireConditionOrSkip(const char* test, bool met, const std::string& reason)
 	{
 		return RequireOrSkip(Kind::Hardware, test, met, reason);
+	}
+
+	std::string BaselineRendererProblem(const char* envName, uint32_t expectedApi, std::string& path, Kind& kind)
+	{
+		char* v = nullptr;
+		size_t n = 0;
+		path = _dupenv_s(&v, &n, envName) == 0 && v ? v : "";
+		std::free(v);
+		kind = Kind::Baseline;
+		if (path.empty())
+			return std::string("set ") + envName + " to the reference VideoProcessorVPRenderer.dll";
+		if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+			return std::string(envName) + " names a missing file: " + path;
+		uint32_t api = 0;
+		HMODULE probe = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+		if (probe)
+		{
+			using GetApi = uint32_t(__cdecl*)();
+			const auto getApi = reinterpret_cast<GetApi>(GetProcAddress(probe, "VideoProcessorLibplaceboGetApiVersion"));
+			if (getApi) api = getApi();
+			FreeLibrary(probe);
+		}
+		kind = Kind::BaselineIncompatible;
+		if (api != expectedApi)
+			return "incompatible baseline DLL " + path + " (renderer API " + std::to_string(api) + ", harness " +
+				std::to_string(expectedApi) + ")";
+		return "";
+	}
+
+	bool BaselineRendererOrSkip(const char* test, const char* envName, uint32_t expectedApi, std::string& path)
+	{
+		Kind kind = Kind::Baseline;
+		const std::string problem = BaselineRendererProblem(envName, expectedApi, path, kind);
+		return RequireOrSkip(kind, test, problem.empty(), problem);
 	}
 
 	// Windows caps a window's size at the maximum tracking size (SM_CX/CYMAXTRACK), which it
