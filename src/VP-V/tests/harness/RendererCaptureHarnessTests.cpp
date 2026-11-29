@@ -6226,6 +6226,25 @@ namespace Tests
 				Assert::AreEqual(0LL, gpuHidden, (wTagPrefix + L"GPU hidden copies of shared units: see the gpu HIDDEN-COPY lines").c_str());
 			};
 
+			// Leg 0 - the SHIPPING configuration, zero overrides (skipped in baseline mode; A2 grant audit condition 1).
+			// OD 11-29 (1): analysis_lane, frame_analysis_store, resync_event and skeleton_gpu_gap are all off. Required units
+			// (each must be counted; parseAndAssertLeg checks presence, plus zero duplicates / gaps / unattributed / hidden
+			// copies over EVERY unit counted), derived from the slots that run at the shipping defaults (not from a run):
+			//   U10 global_motion - motion.estimation: optical_flow on (VpvRendererFields.h:173), motion look-ahead at
+			//       MotionAhead::kDefaultDepth (:171) -> MotionAheadProducer notes U10 per pair (MotionAheadProducer.cpp:412/452);
+			//   U8 active_picture_rect - motion.consumers: the de-judder matcher runs (warmed at source start) and notes the one
+			//       picture rect per frame (DejudderWarp.cpp:4098), independent of the lane;
+			//   U3 half_luma_downsample - the motion producer acquires kP1HalfLuma; with no lane it is served by the zero-wait
+			//       no-lane P1CpuFill owner fill (HubBootstrap.cpp:69 RegisterP1CpuModule; counted at LaneCpuProducts.h:100).
+			// The same set the zero-override leg asserted before W6-1 made the lane default on (e7d39d29e).
+			if (!baseline)
+			{
+				const RunResult rShipping = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "", false, &plan);
+				parseAndAssertLeg(rShipping, "shipping-default", "U3,U8,U10",
+					"== compute-once [shipping-default] expected units: U3,U8,U10 (zero overrides; lane off per OD 11-29 (1); U3 via the no-lane P1CpuFill owner fill)\n",
+					false);
+			}
+
 			// Leg 1 - S-3a lane chain over the defaults (skipped in baseline mode). OD 11-29 (1): analysis_lane is OFF by
 			// default until camera acceptance, so this leg states analysis_lane=on (its only override); P-11 then
 			// demand-raises frame_analysis_store + ResyncExtension FrameSeal while skeleton_gpu_gap stays OFF.
