@@ -88,55 +88,55 @@
   },
   {
    "id": "WAIVER-B1-AUDIT1",
-   "date": "2026-11-29",
-   "finding": "B1 audit round 1: B-1, H-1, M-1, M-2, M-3, L-1, L-4",
-   "reason": "B1: grants bound to their Commits: line (incl. Waives:); revocation/refusal lines fail closed; whole GRANT line and first Grantor line; gate root outside the repo; legacy shas inside W2-W6; duplicate JSON keys refused",
    "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus audits r1/r2/r3 (w6-review\\fix\\audits\\B1-audit*.md); r3 verdict READY after the MUST-3 fix (planted-marker bypass closed, reproduced on a real merge). Round-1 fixes: grants bound to their Commits line; revocation and refusal lines fail closed; GRANT line alone; gate root outside the repo; legacy range and duplicate keys fail rc 2.",
+   "finding": "see waiver-grants/WAIVER-B1-AUDIT1.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-B1-AUDIT1.md",
    "status": "granted"
   },
   {
    "id": "WAIVER-B1-AUDIT1-TESTS",
-   "date": "2026-11-29",
-   "finding": "B1 audit round 1: B-1, H-1, M-1, M-2, M-3, L-4",
-   "reason": "B1: audit round 1 red/green tests; test grant files carry Commits: lines",
    "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus audits r1/r2/r3 (w6-review\\fix\\audits\\B1-audit*.md); r3 verdict READY after the MUST-3 fix (planted-marker bypass closed, reproduced on a real merge). Round-1 tests, mutations M8-M17 red.",
+   "finding": "see waiver-grants/WAIVER-B1-AUDIT1-TESTS.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-B1-AUDIT1-TESTS.md",
    "status": "granted"
   },
   {
    "id": "WAIVER-B1-AUDIT2",
-   "date": "2026-11-29",
-   "finding": "B1 audit round 2: MUST-1, MUST-2, S-1, q5 (S-3); round 1 L-2, L-5, L-6a",
-   "reason": "B1: legacy Waives: lines waive only W2-W6 or older; any revocation line revokes; register vs grant folder cross-check; merges judged by their remerge diff; ledger waivers need the register; summary split",
    "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus audits r1/r2/r3 (w6-review\\fix\\audits\\B1-audit*.md); r3 verdict READY after the MUST-3 fix (planted-marker bypass closed, reproduced on a real merge). Round-2 fixes: MUST-1 (old Waives: lines never cover a new commit), MUST-2 (any revocation line revokes its own grant), register <-> grant-folder cross-check both ways, merges judged by remerge diff (narrowed rule accepted by fix lead 2), L-5, L-2.",
+   "finding": "see waiver-grants/WAIVER-B1-AUDIT2.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-B1-AUDIT2.md",
    "status": "granted"
   },
   {
    "id": "WAIVER-B1-AUDIT2-TESTS",
-   "date": "2026-11-29",
-   "finding": "B1 audit round 2: MUST-1, MUST-2, S-1, q5 (S-3); round 1 L-2, L-5, L-6a",
-   "reason": "B1: audit round 2 red/green tests; other-id and labelled revocations now revoke; summary split",
    "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus audits r1/r2/r3 (w6-review\\fix\\audits\\B1-audit*.md); r3 verdict READY after the MUST-3 fix (planted-marker bypass closed, reproduced on a real merge). Round-2 tests; two assertions tightened (stricter: more revocation forms revoke); mutations M22-M34 red.",
+   "finding": "see waiver-grants/WAIVER-B1-AUDIT2-TESTS.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-B1-AUDIT2-TESTS.md",
    "status": "granted"
   },
   {
    "id": "WAIVER-B1-AUDIT3",
-   "date": "2026-11-29",
-   "finding": "B1 audit round 3: MUST-3 (planted conflict markers)",
-   "reason": "B1: merged paths holding marker-like lines are judged fail closed; a kept conflict is flagged",
    "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus audits r1/r2/r3 (w6-review\\fix\\audits\\B1-audit*.md); r3 verdict READY after the MUST-3 fix (planted-marker bypass closed, reproduced on a real merge). MUST-3 fix (any marker-like line in a parent or result makes every removed line count; a kept extra marker is flagged). 35ff94dea register entries checked by the coordinator against the grant files (A3-COMPLIANCE-FIXES, FACE-PINS, FACE-TU owner, B1-AUDIT3/-TESTS).",
+   "finding": "see waiver-grants/WAIVER-B1-AUDIT3.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-B1-AUDIT3.md",
    "status": "granted"
   },
   {
    "id": "WAIVER-B1-AUDIT3-TESTS",
-   "date": "2026-11-29",
-   "finding": "B1 audit round 3: MUST-3 (planted conflict markers)",
-   "reason": "B1: audit round 3 red/green tests (planted markers, kept conflict, clean-merge control)",
    "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "independent opus audits r1/r2/r3 (w6-review\\fix\\audits\\B1-audit*.md); r3 verdict READY after the MUST-3 fix (planted-marker bypass closed, reproduced on a real merge). Tests added only, no existing assertion changed; 6aa2b4a30 adds the fixture that only the kept-marker rule catches, so M36 now turns red (fix lead 2 condition). CONDITION for merge: the full register + tamper suites and the strict range rerun green at the tip 6aa2b4a30 (B1b reporting).",
+   "finding": "see waiver-grants/WAIVER-B1-AUDIT3-TESTS.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-B1-AUDIT3-TESTS.md",
    "status": "granted"
   },
@@ -534,6 +534,15 @@
    "reason": "Read the diff: Kind::PqOutput appended (marker SKIP-NO-PQ-OUTPUT), armed only by VP_TEST_REQUIRE_HARDWARE, with a CPU env-guard proof incl. negative controls (meter/projector not armed). Additive, stricter.",
    "finding": "see waiver-grants/WAIVER-W6FIX-B2-KIND.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-W6FIX-B2-KIND.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-W6FIX-B2-LATCH",
+   "grantor": "coordinator",
+   "date": "2026-11-29",
+   "reason": "read the diff. It replaces B2's own unreachable bar from 1f5976c22 (\">= 1 uncoded Catmull-Rom tile accepted\"; all 3 uncoded tiles tie at the floor, so Accept is false by its own margin rule) with a per-tile bar: Catmull-Rom residual <= 1.1 x best (KernelInverse::Accept's own margin), with the tie rate logged. Mutation proof: giving the Catmull-Rom candidate lanczos4's kernel turns it red (TRX required at merge). The record commit sha is added here when it exists.",
+   "finding": "see waiver-grants/WAIVER-W6FIX-B2-LATCH.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-W6FIX-B2-LATCH.md",
    "status": "granted"
   },
   {
