@@ -1441,7 +1441,6 @@
         "lookahead": "none"
       },
       "settings_keys": [
-        "preserve_extended_range",
         "extended_range_more_cases"
       ],
       "planned_keys": [],

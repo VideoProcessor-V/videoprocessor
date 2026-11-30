@@ -83,6 +83,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\core\hub\HubBootstrap.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\config\VpvSettingsExports.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\config\VpvRendererSettings.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\config\VpvRetiredKeys.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\config\VpvSettingsModule.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\signal\ResyncExtension.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\input\capture\CaptureExtension.cpp" />

@@ -2882,18 +2882,19 @@ namespace Vpv
 				state->RefreshAll();
 			});
 
-			// W23-CFG-H3 / W6-4a: expose [vpv.skeleton] analysis_lane (default ON on VP-V with unified OverloadArbiter,
-			// off on Original pathway) & experimental camera_link / [vpv.camera] camera_ahead_fit (default OFF).
+			// W23-CFG-H3 / W6-4a: expose [vpv.skeleton] analysis_lane (default OFF until camera acceptance, OD 11-29 (1);
+			// on runs under the unified OverloadArbiter; always off on the Original pathway) & experimental camera_link / [vpv.camera] camera_ahead_fit (default OFF).
 			const QString skelSection = QStringLiteral("vpv.skeleton");
 			const QString camSection = QStringLiteral("vpv.camera");
 			auto* analysisLane = new QComboBox;
 			analysisLane->setObjectName(ObjectName(QStringLiteral("expert.analysis_lane")));
-			analysisLane->addItem(QStringLiteral("On (default \u2014 CPU lane, OverloadArbiter; GPU lane opt-in)"), QString());
+			analysisLane->addItem(QStringLiteral("Off (default \u2014 until the camera is accepted)"), QString());
 			analysisLane->addItem(QStringLiteral("Shadow (CPU lane only)"), QStringLiteral("shadow"));
-			analysisLane->addItem(QStringLiteral("Off (lane disabled)"), QStringLiteral("off"));
-			analysisLane->setToolTip(QStringLiteral("Key analysis_lane ([vpv.skeleton]). On by default on VP-V (off on Original pathway): "
-				"runs CPU analysis lane work by default (GPU lane ahead work is opt-in via skeleton_gpu_gap) under the unified OverloadArbiter "
-				"(sheds optional Fill-class lane work and render-ahead extras before frame drops). Also required for ahead camera guidance."));
+			analysisLane->addItem(QStringLiteral("On (CPU lane, OverloadArbiter; GPU lane opt-in)"), QStringLiteral("on"));
+			analysisLane->setToolTip(QStringLiteral("Key analysis_lane ([vpv.skeleton]). Off by default (it turns on with the camera, after its "
+				"cost is measured); always off on the Original pathway. On runs CPU analysis lane work (GPU lane ahead work is opt-in via "
+				"skeleton_gpu_gap) under the unified OverloadArbiter (sheds optional Fill-class lane work and render-ahead extras before "
+				"frame drops). Also required for ahead camera guidance."));
 			form->addRow(QStringLiteral("Analysis lane"), analysisLane);
 			QObject::connect(analysisLane, qOverload<int>(&QComboBox::currentIndexChanged), analysisLane, [state, analysisLane, skelSection](int i)
 			{
@@ -2976,7 +2977,7 @@ namespace Vpv
 				{
 					const QSignalBlocker blocker(analysisLane);
 					const QString value = getSec(skelSection, "analysis_lane").toLower();
-					analysisLane->setCurrentIndex(value == QStringLiteral("off") ? 2 : value == QStringLiteral("shadow") ? 1 : 0);
+					analysisLane->setCurrentIndex(value == QStringLiteral("on") ? 2 : value == QStringLiteral("shadow") ? 1 : 0);
 					analysisLane->setEnabled(!original);
 					SetGreyReason(analysisLane, origTip);
 				}
@@ -4621,9 +4622,9 @@ namespace Vpv
 				? state->host.value(QStringLiteral("vpv.skeleton"), QStringLiteral("analysis_lane")).trimmed().toLower()
 				: QString();
 			const QString laneText = !state->vpvOn ? QStringLiteral("Off (Original pathway)")
-				: laneRaw == QStringLiteral("off") ? QStringLiteral("Off")
+				: laneRaw == QStringLiteral("on") ? QStringLiteral("On (CPU lane; OverloadArbiter)")
 				: laneRaw == QStringLiteral("shadow") ? QStringLiteral("Shadow (CPU only)")
-				: QStringLiteral("On (CPU lane; OverloadArbiter)");
+				: QStringLiteral("Off");
 			const QString sceneText = state->vpvOn ? QStringLiteral("12-bit active") : QStringLiteral("Off (Original pathway)");
 			pathwayStatus->setText(QStringLiteral("Mode: <b>%1</b> &nbsp;&middot;&nbsp; Rendering profile: <b>%2</b>"
 				"<br>Core pipeline: Analysis lane <b>%3</b> &nbsp;&middot;&nbsp; Scene detection: <b>%4</b>")

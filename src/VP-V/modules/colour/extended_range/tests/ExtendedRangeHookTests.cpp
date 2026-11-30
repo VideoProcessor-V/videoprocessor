@@ -4,6 +4,8 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
+#include <vprenderer/PassTimerHook.h>
 
 namespace VideoProcessorTest
 {
@@ -11,6 +13,67 @@ namespace VideoProcessorTest
 	{
 	public:
 
+		// A2 (OD 11-11 15:09 "BTB/WTW shown as a status line with its cost"): the Ctrl+I BTB/WTW line. CPU only (no GPU
+		// pass runs: the pass timer is fed by hand). Derived bar: the line states kept / not needed with the MEASURED
+		// cost of the passes carrying a "VP extended range:" shader, "cost not measured yet" without a sample, the
+		// timer's own sampling rate, and nothing on the Original pathway (preserve off).
+		TEST_METHOD(ExtendedRangeStatusLineShowsTheMeasuredCostAndIsSilentOnOriginal)
+		{
+			auto space = [](enum pl_color_primaries p, enum pl_color_transfer t)
+			{
+				pl_color_space c{};
+				c.primaries = p;
+				c.transfer = t;
+				return c;
+			};
+			const pl_color_space target = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22);
+			ExtendedRangeStage::Frame f;
+			f.preserve = f.moreCases = true;
+			PassTimerHook::Hook timers;
+			timers.sampler.SetEveryN(4);
+			ExtendedRangeStage::Stage stage;
+			std::vector<const pl_hook*> hooks;
+			pl_color_space source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			stage.Prepare(f, source, target, hooks);
+			Assert::IsTrue(stage.StatusShown(&timers).empty(), L"nothing published before the timer was bound");
+			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			hooks.clear();
+			Assert::IsTrue(stage.Prepare(f, source, target, hooks), L"an SDR power-gamma frame is carried");
+			Assert::AreEqual(std::string("kept (cost not measured yet)"), stage.StatusShown(&timers));
+
+			ExtendedRangeStage::Stage measured;
+			timers.acc.AddGpuPassNs("VP extended range: clipped picture + remainder", 500000);
+			timers.acc.AddGpuPassNs("VP extended range: clipped picture + remainder", 300000);
+			timers.acc.AddGpuPassNs("scaling (ewa_lanczos), VP extended range: restore", 200000);
+			timers.acc.AddGpuPassNs("scaling (ewa_lanczos)", 900000);   // not ours: never counted
+			measured.StatusShown(&timers);
+			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			hooks.clear();
+			measured.Prepare(f, source, target, hooks);
+			const std::string kept = measured.StatusShown(&timers);
+			Assert::AreEqual(std::string("kept (GPU 0.600 ms avg per timed frame over 2 passes, 1 in 4 sampled)"), kept,
+				std::wstring(kept.begin(), kept.end()).c_str());
+
+			ExtendedRangeStage::Stage hdr;
+			hdr.StatusShown(&timers);
+			source = space(PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+			hooks.clear();
+			ExtendedRangeStage::Frame narrow = f;
+			narrow.moreCases = false;
+			hdr.Prepare(narrow, source, target, hooks);
+			const std::string notNeeded = hdr.StatusShown(&timers);
+			Assert::IsTrue(notNeeded.rfind("not needed: ", 0) == 0, std::wstring(notNeeded.begin(), notNeeded.end()).c_str());
+
+			ExtendedRangeStage::Stage original;
+			original.StatusShown(&timers);
+			ExtendedRangeStage::Frame off = f;
+			off.preserve = false;   // ApplyOriginal: the Original pathway's internal off
+			off.slotRuns = false;
+			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			hooks.clear();
+			original.Prepare(off, source, target, hooks);
+			Assert::IsTrue(original.StatusShown(&timers).empty(), L"Original pathway: no BTB/WTW line");
+		}
 
 		// Stage 10: when preserve_extended_range is active, and why not.
 		TEST_METHOD(ExtendedRangeDecision)

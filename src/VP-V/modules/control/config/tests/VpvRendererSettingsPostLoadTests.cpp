@@ -68,6 +68,44 @@ namespace VideoProcessorTest
 			Assert::IsNull(OverrideFor(false, nullptr), L"the VP-V pathway overrode an unknown chroma_upscaler");
 		}
 
+		// A2 / colour-output-drive.md HIGH-2 (OD 11-15 12:20 "preserve_extended_range switch REMOVED (BTB/WTW always
+		// preserved)"; OD 11-11 15:09): an old file with preserve_extended_range off still loads, the VP-V pathway keeps
+		// BTB/WTW, and the Original pathway keeps its internal off (Bill-identical).
+		TEST_METHOD(RetiredPreserveExtendedRangeOffStillPreservesOnVpvAndStaysOffOnOriginal)
+		{
+			char tempDir[MAX_PATH] = {};
+			Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
+			const std::string path = std::string(tempDir) + "vpv_a2_retired_per_" + std::to_string(GetCurrentProcessId()) + ".cfg";
+			struct RemoveGuard { std::string p; ~RemoveGuard() { DeleteFileA(p.c_str()); } } guard{ path };
+			{
+				std::ofstream out(path, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open());
+				out << "[vprenderer]\npreserve_extended_range: off\n";
+			}
+			ConfigFile config;
+			Assert::IsTrue(config.Load(path, ConfigFile::ReadPolicy::Fresh));
+			for (const char* value : { "off", "on", "anything" })
+			{
+				VpvRenderer::Fields vpv;
+				ConfigFile one;
+				{
+					std::ofstream out(path, std::ios::binary | std::ios::trunc);
+					out << "[vprenderer]\npreserve_extended_range: " << value << "\n";
+				}
+				Assert::IsTrue(one.Load(path, ConfigFile::ReadPolicy::Fresh));
+				VpvRendererSettings::ReadProfile(one, "vprenderer", "default", false, vpv);
+				vpv.pipelineOriginalPathway = false;
+				VpvRendererSettings::PostLoad(vpv, false, nullptr);
+				Assert::IsTrue(vpv.preserveExtendedRange, (std::wstring(L"VP-V pathway: BTB/WTW must stay preserved with preserve_extended_range: ") +
+					std::wstring(value, value + std::strlen(value))).c_str());
+			}
+			VpvRenderer::Fields original;
+			VpvRendererSettings::ReadProfile(config, "vprenderer", "default", false, original);
+			original.pipelineOriginalPathway = true;
+			VpvRendererSettings::PostLoad(original, false, nullptr);
+			Assert::IsFalse(original.preserveExtendedRange, L"Original pathway: the internal off stays (Bill-identical)");
+		}
+
 		// S4-L1: PostLoad matches pipeline_slots_off case-insensitively and by exact slot token (no substring match).
 		TEST_METHOD(PipelineSlotsOffIsCaseInsensitiveAndExactTokenMatched)
 		{

@@ -108,7 +108,10 @@ namespace
 		for (const auto& value : values)
 		{
 			std::string note;
-			if (const RetiredSettings::Key* key = RetiredSettings::FindKey(value.first))
+			const RetiredSettings::Key* key = RetiredSettings::FindKey(value.first);
+			if (key == nullptr)
+				key = RetiredSettings::FindVpvKey(value.first);   // A2: VP-V's own retired keys, the same mechanism
+			if (key != nullptr)
 				note = RetiredSettings::KeyNote(section, *key);
 			else if (const RetiredSettings::Value* retired = RetiredSettings::FindValue(value.first, value.second))
 				note = RetiredSettings::ValueNote(section, *retired);
@@ -870,14 +873,9 @@ namespace VpvRendererSettings
 				DebugLog::Log("profile '%s': invalid extended_range_more_cases '%s'; keeping %s",
 					rule.section.c_str(), raw.c_str(), settings.extendedRangeMoreCases ? "on" : "off");
 		}
-		if (tryChoice("preserve_extended_range", raw))
-		{
-			if (raw == "on" || raw == "off")
-				settings.preserveExtendedRange = raw == "on";
-			else
-				DebugLog::Log("profile '%s': invalid preserve_extended_range '%s'; keeping %s",
-					rule.section.c_str(), raw.c_str(), settings.preserveExtendedRange ? "on" : "off");
-		}
+		// A2 (OD 11-15 12:20, OD 11-11 15:09): preserve_extended_range is retired - BTB/WTW are always kept on the VP-V
+		// pathway (VpvRenderer::Fields default; ApplyOriginal keeps the Original pathway's internal off). A stored value
+		// loads, does nothing, and is logged once by LogRetiredSettings (RetiredSettings.h).
 		// Delta 13: the SDR tone shape and headroom.
 		if (tryChoice("sdr_tone_shape", raw))
 		{

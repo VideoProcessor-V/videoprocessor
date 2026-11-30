@@ -26,7 +26,7 @@
   "src/VideoProcessor-ConfigCore/ConfigurationRpcClient.cpp": 60,
   "src/VideoProcessor-ConfigCore/ConfigurationRpcClient.h": 19,
   "src/VideoProcessor-ConfigCore/ConfigurationRpcProtocol.h": 17,
-  "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp": 4098,
+  "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp": 3988,
   "src/VideoProcessor-ConfigTests/VideoProcessor-ConfigTests.vcxproj": 11,
   "src/VideoProcessor-GUI/ConfigurationRpcServer.cpp": 3,
   "src/VideoProcessor-GUI/FullscreenVideoWindow.cpp": 8,
@@ -140,7 +140,7 @@
   "src/VideoProcessor-VPRenderer/VideoProcessor-VPRendererBeta.vcxproj": 4
  },
  "tu": {
-  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 996,
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 995,
   "src/VideoProcessor-Config/ConfigEditorWindow.h": 1188,
   "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp": 916,
   "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 12,
@@ -154,7 +154,7 @@
   "src/VideoProcessor-Lib/LiveEpochConvergenceController.cpp": 83,
   "src/VideoProcessor-Lib/MainConfigSchema.h": 745,
   "src/VideoProcessor-Lib/PPMCorrectionLoader.cpp": 233,
-  "src/VideoProcessor-Lib/RendererProfileConfig.h": 571,
+  "src/VideoProcessor-Lib/RendererProfileConfig.h": 570,
   "src/VideoProcessor-Lib/UnifiedProfileRuntime.cpp": 2,
   "src/VideoProcessor-Lib/microsoft_directshow/MadVRShaderLoader.cpp": 150,
   "src/VideoProcessor-Lib/microsoft_directshow/live_source_filter/CBufferedLiveSourceVideoOutputPin.cpp": 93,
@@ -162,7 +162,7 @@
   "src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp": 90,
   "src/VideoProcessor-Lib/vprenderer/BufferedPictureExpansion.cpp": 90,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 58,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 43469,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 43474,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 2377,
   "src/VideoProcessor-Test/ConfigFileTests.cpp": 501,
   "src/VideoProcessor-Test/DolbyVisionTunnelFormatterTests.cpp": 374,
@@ -172,9 +172,9 @@
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 164
  },
  "combined": {
-  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 1694,
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 1693,
   "src/VideoProcessor-Config/ConfigEditorWindow.h": 1251,
-  "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp": 5014,
+  "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp": 4904,
   "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 74,
   "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 1100,
   "src/VideoProcessor-Lib/ActivePictureTransitionModel.cpp": 94,
@@ -186,7 +186,7 @@
   "src/VideoProcessor-Lib/LiveEpochConvergenceController.cpp": 98,
   "src/VideoProcessor-Lib/MainConfigSchema.h": 948,
   "src/VideoProcessor-Lib/PPMCorrectionLoader.cpp": 256,
-  "src/VideoProcessor-Lib/RendererProfileConfig.h": 725,
+  "src/VideoProcessor-Lib/RendererProfileConfig.h": 724,
   "src/VideoProcessor-Lib/UnifiedProfileRuntime.cpp": 59,
   "src/VideoProcessor-Lib/microsoft_directshow/MadVRShaderLoader.cpp": 212,
   "src/VideoProcessor-Lib/microsoft_directshow/live_source_filter/CBufferedLiveSourceVideoOutputPin.cpp": 143,
@@ -194,7 +194,7 @@
   "src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp": 97,
   "src/VideoProcessor-Lib/vprenderer/BufferedPictureExpansion.cpp": 94,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 123,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 46268,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 46273,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 2566,
   "src/VideoProcessor-Test/ConfigFileTests.cpp": 546,
   "src/VideoProcessor-Test/DolbyVisionTunnelFormatterTests.cpp": 456,
@@ -204,6 +204,7 @@
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 208
  },
  "_updates": [
+    "2026-11-29 A2 (OWNER 11-29 ~10:20, OD log line 1116): raised src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp tu 43469 -> 43474, combined 46268 -> 46273 (the BTB/WTW Ctrl+I cost line: StatusText.h +4, StatusMethods.inl +1). Ratcheted down (owner 11-29 ~11:00: Bill TUs only shrink): src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp h2 4098 -> 3988, combined 5014 -> 4904 (testDejudderBoxPresetsAndMask moved to VpvConfigTests.cpp); src/VideoProcessor-Lib/RendererProfileConfig.h tu 571 -> 570, combined 725 -> 724 and src/VideoProcessor-Config/ConfigEditorWindow.cpp tu 996 -> 995, combined 1694 -> 1693 (removed preserve_extended_range validator line / Config rows).",
   "2026-11-23 WAIVER-W23-4N-RESEED: migration at 1608f2152 (working tree) (docs/audit/hook-lines-baseline.json was seeded with tu measure 2, the checker measures tu 4 (G-CC2 MUST-A / G-CC4 MUST-B: live includes of the lexed text from VP-V .cpp files a .vcxproj really compiles, no Bill-member files): re-seed tu / combined with --write-hook-lines-baseline --migrate WAIVER-<ID>, or on a union merge --rebase-to <union tip> --waiver WAIVER-<ID>): raised src/VideoProcessor-Config/ConfigEditorWindow.cpp tu 440 -> 1833; src/VideoProcessor-Config/ConfigEditorWindow.h tu 745 -> 1588; src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp tu 31 -> 2179; src/VideoProcessor-GUI/VideoProcessorApp.cpp tu 100 -> 565; src/VideoProcessor-GUI/VideoProcessorDlg.cpp tu 245 -> 5790; src/VideoProcessor-GUI/VideoProcessorDlg.h tu 312 -> 7750; src/VideoProcessor-Lib/ActivePictureTransitionModel.cpp tu 0 -> 90; src/VideoProcessor-Lib/AnalysisFrame.cpp tu 5 -> 80; src/VideoProcessor-Lib/AnalysisLumaSource.cpp tu 5 -> 80; src/VideoProcessor-Lib/AnalysisLumaSource.h tu 0 -> 151; src/VideoProcessor-Lib/LiveEpochConvergenceController.cpp tu 0 -> 83; src/VideoProcessor-Lib/MainConfigSchema.h tu 252 -> 1475; src/VideoProcessor-Lib/PPMCorrectionLoader.cpp tu 198 -> 281; src/VideoProcessor-Lib/RendererProfileConfig.h tu 526 -> 571; src/VideoProcessor-Lib/microsoft_directshow/live_source_filter/CBufferedLiveSourceVideoOutputPin.cpp tu 56 -> 146; src/VideoProcessor-Lib/microsoft_directshow/video_renderers/DirectShowVideoRenderer.cpp tu 0 -> 83; src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp tu 0 -> 90; src/VideoProcessor-Lib/vprenderer/BufferedPictureExpansion.cpp tu 0 -> 90; src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp tu 0 -> 58; src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp tu 10828 -> 48978; src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h tu 827 -> 3548; src/VideoProcessor-Test/ConfigFileTests.cpp tu 84 -> 1236; src/VideoProcessor-Test/DolbyVisionTunnelFormatterTests.cpp tu 318 -> 374; src/VideoProcessor-Test/LibplaceboPluginProxyTests.cpp tu 54 -> 560; src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp tu 0 -> 852; src/VideoProcessor-Config/ConfigEditorWindow.cpp combined 1965 -> 3217; src/VideoProcessor-Config/ConfigEditorWindow.h combined 808 -> 1651; src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp combined 4129 -> 6277; src/VideoProcessor-GUI/VideoProcessorApp.cpp combined 334 -> 799; src/VideoProcessor-GUI/VideoProcessorDlg.cpp combined 1716 -> 7261; src/VideoProcessor-GUI/VideoProcessorDlg.h combined 602 -> 8040; src/VideoProcessor-Lib/ActivePictureTransitionModel.cpp combined 4 -> 94; src/VideoProcessor-Lib/AnalysisFrame.cpp combined 59 -> 134; src/VideoProcessor-Lib/AnalysisLumaSource.cpp combined 82 -> 157; src/VideoProcessor-Lib/AnalysisLumaSource.h combined 91 -> 242; src/VideoProcessor-Lib/LiveEpochConvergenceController.cpp combined 15 -> 98; src/VideoProcessor-Lib/MainConfigSchema.h combined 455 -> 1678; src/VideoProcessor-Lib/PPMCorrectionLoader.cpp combined 221 -> 304; src/VideoProcessor-Lib/RendererProfileConfig.h combined 721 -> 766; src/VideoProcessor-Lib/microsoft_directshow/live_source_filter/CBufferedLiveSourceVideoOutputPin.cpp combined 106 -> 196; src/VideoProcessor-Lib/microsoft_directshow/video_renderers/DirectShowVideoRenderer.cpp combined 5 -> 88; src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp combined 7 -> 97; src/VideoProcessor-Lib/vprenderer/BufferedPictureExpansion.cpp combined 4 -> 94; src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp combined 65 -> 123; src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp combined 14070 -> 52220; src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h combined 1017 -> 3738; src/VideoProcessor-Test/ConfigFileTests.cpp combined 129 -> 1281; src/VideoProcessor-Test/DolbyVisionTunnelFormatterTests.cpp combined 400 -> 456; src/VideoProcessor-Test/LibplaceboPluginProxyTests.cpp combined 68 -> 574; src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp combined 71 -> 923",
   "2026-11-21 WAIVER-CC-H2-METRIC: migration at 5035a86dc (working tree) (docs/audit/hook-lines-baseline.json was seeded with tu measure 1, the checker measures tu 2 (G-CC2 MUST-A: live includes from build-listed VP-V .cpp files only, no Bill-member files): re-seed tu / combined with --write-hook-lines-baseline --migrate WAIVER-<ID>): raised src/VideoProcessor-Lib/AnalysisLumaSource.h tu 0 -> 215; src/VideoProcessor-Lib/AnalysisLumaSource.h combined 91 -> 306",
   "2026-11-21 WAIVER-CC-H2-METRIC: migration at working tree (docs/audit/hook-lines-baseline.json has no tu / combined ceilings (G-CC1 (7)): seed them with --write-hook-lines-baseline --migrate WAIVER-<ID>)"

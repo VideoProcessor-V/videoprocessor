@@ -3,7 +3,7 @@
 # Skeleton activation (`control.skeleton`)
 
 Switches the analysis lane (`core/AnalysisLane.h`) on through the VP-V hub, one lane per renderer, and (70b G5) hosts the render-thread
-GPU dispatcher for the GPU products P10 / P11 / P12. **On by default** on the VP-V pathway (W6-1 S-3a): with `[vpv.skeleton] analysis_lane = off` (and in the Original
+GPU dispatcher for the GPU products P10 / P11 / P12. **Off by default** (OD 11-29 (1), restoring OD 11-11: it turns on with the camera, after its cost and P1-skip frequency are measured; W6-1 S-3a had flipped it on): with `[vpv.skeleton] analysis_lane = off` (the default, and always in the Original
 pathway) there is no state, no thread, no source tap, no seal provider, no dispatcher and no status line; the renderer behaves byte for
 byte as before.
 
@@ -17,7 +17,7 @@ pathway = off), on the render thread. An invalid value keeps the default and is 
 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
-| `analysis_lane` | [vpv.skeleton] | enum | off, shadow, on | on | VP-V > Developer > Pipeline & Diagnostics | off (nothing built) | `analysis_lane` (reduced / forced live / at minimum), `skeleton_lane` (waiting for seal or `frame_analysis_store=on`), `skeleton_gpu_shadow` ("shadow: GPU products skipped"), `skeleton_gpu_device` ("GPU products: no render device"), Ctrl+I line, Ctrl+Alt+D | shipping default is the CPU analysis lane (`skeleton_gpu_gap = off`; GPU lane work is opt-in via `skeleton_gpu_gap = after_render`); shadow = CPU lane only, no GPU dispatcher; on + a render device builds the dispatcher (see the shed order under Status and fallbacks) |
+| `analysis_lane` | [vpv.skeleton] | enum | off, shadow, on | off | VP-V > Developer > Pipeline & Diagnostics | off (nothing built) | `analysis_lane` (reduced / forced live / at minimum), `skeleton_lane` (waiting for seal or `frame_analysis_store=on`), `skeleton_gpu_shadow` ("shadow: GPU products skipped"), `skeleton_gpu_device` ("GPU products: no render device"), Ctrl+I line, Ctrl+Alt+D | shipping default is off until camera acceptance (OD 11-29 (1)); with `on` the lane runs CPU work (`skeleton_gpu_gap = off`; GPU lane work is opt-in via `skeleton_gpu_gap = after_render`); shadow = CPU lane only, no GPU dispatcher; on + a render device builds the dispatcher (see the shed order under Status and fallbacks) |
 | `analysis_lane_chunk_us` | [vpv.skeleton] | int | 0..4000000 (0 = derived from the frame period) | 0 | not in Config (cfg-only until the M2 Config page) | n/a (VP-only) | invalid value: `skeleton_settings`, default kept | same on all |
 | `analysis_lane_deterministic` | [vpv.skeleton] | enum | auto, on, off | auto | not in Config (cfg-only until the M2 Config page) | n/a (VP-only) | `analysis_lane_determinism` when frames miss the bounded wait | same on all |
 | `analysis_lane_test_wait_ms` | [vpv.skeleton] | int | 0..4000000 | 0 | not in Config (cfg-only until the M2 Config page; test only) | n/a (VP-only) | invalid value: `skeleton_settings` | same on all |

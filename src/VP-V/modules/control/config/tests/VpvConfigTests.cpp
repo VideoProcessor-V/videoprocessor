@@ -2275,10 +2275,10 @@ namespace
 		Vpv::Skeleton::Settings origSkel{};
 		origSkel.originalPathway = true;
 		const Vpv::Camera::CameraSettings camDefaults{};
-		require(skelDefaults.lane.mode == VpSkeleton::LaneSettings::Mode::On && skelDefaults.LaneWanted() &&
+		require(skelDefaults.lane.mode == VpSkeleton::LaneSettings::Mode::Off && !skelDefaults.LaneWanted() &&
 			!origSkel.LaneWanted() &&
 			skelDefaults.camera == Vpv::Skeleton::CameraLinkMode::Off && !skelDefaults.CameraWanted(),
-			"Vpv::Skeleton::Settings defaults must enable analysis_lane ON (off on Original pathway) while keeping camera_link OFF");
+			"Vpv::Skeleton::Settings defaults must keep analysis_lane OFF (OD 11-29 (1); off on Original pathway) and camera_link OFF");
 		require(!camDefaults.model && !camDefaults.aheadFit && !camDefaults.AnySet(),
 			"Vpv::Camera::CameraSettings defaults must keep camera_model and camera_ahead_fit OFF");
 		const std::vector<std::pair<const char*, std::string>> expected = {
@@ -2292,7 +2292,7 @@ namespace
 			{ "optical_flow_on_demand", fields.opticalFlowOnDemand },
 			{ "deband_vp", fields.debandVp },
 			{ "source_resolution", fields.sourceResolution },
-			{ "preserve_extended_range", fields.preserveExtendedRange ? "on" : "off" },
+			// A2 (OD 11-15 12:20): preserve_extended_range is retired (no Config default, no validator; RetiredSettings::FindVpvKey).
 			{ "downscale_light", fields.downscaleLight },
 			{ "upscale_light", fields.upscaleLight },
 			{ "detail_pulse_stabilise", fields.detailPulseStabilise ? "on" : "off" },
@@ -7030,31 +7030,31 @@ namespace
 				QCoreApplication::processEvents();
 			}
 
-			// 3. analysis_lane default ON + unified OverloadArbiter + explicit 'off' override round-trip.
+			// 3. analysis_lane default OFF (OD 11-29 (1)) + explicit 'on' (unified OverloadArbiter) round-trip.
 			auto* analysisLane = control<QComboBox>(window, Vpv::ObjectName("expert.analysis_lane"));
 			require(analysisLane->currentIndex() == 0 && analysisLane->currentData().toString().isEmpty(),
 				"W6-4a: expert.analysis_lane starts on default unset index 0");
-			require(analysisLane->itemText(0).contains(QStringLiteral("On (default"), Qt::CaseInsensitive) &&
-				analysisLane->itemText(0).contains(QStringLiteral("OverloadArbiter")),
-				("W6-4a: expert.analysis_lane default item must reflect On + OverloadArbiter, got: " + S(analysisLane->itemText(0))).c_str());
+			require(analysisLane->itemText(0).contains(QStringLiteral("Off (default"), Qt::CaseInsensitive),
+				("OD 11-29 (1): expert.analysis_lane default item must read Off (default), got: " + S(analysisLane->itemText(0))).c_str());
 			require(analysisLane->toolTip().contains(QStringLiteral("OverloadArbiter")) &&
 				analysisLane->toolTip().contains(QStringLiteral("Original pathway")),
 				"W6-4a: expert.analysis_lane tooltip must document OverloadArbiter and Original pathway");
-			const int laneOffIdx = analysisLane->findData(QStringLiteral("off"));
-			require(laneOffIdx > 0, "W6-4a: expert.analysis_lane must offer an explicit 'off' choice");
+			const int laneOnIdx = analysisLane->findData(QStringLiteral("on"));
+			require(laneOnIdx > 0 && analysisLane->itemText(laneOnIdx).contains(QStringLiteral("OverloadArbiter")),
+				"OD 11-29 (1): expert.analysis_lane must offer an explicit 'on' choice (OverloadArbiter)");
 
-			// 4. Overview Live Pipeline Status reflects live analysis_lane (OverloadArbiter) & 12-bit scene detection.
+			// 4. Overview Live Pipeline Status reflects live analysis_lane (Off by default) & 12-bit scene detection.
 			auto* pathwayStatus = control<QLabel>(window, Vpv::ObjectName("overview.status.pathway"));
-			require(pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")) &&
+			require(pathwayStatus->text().contains(QStringLiteral("Analysis lane <b>Off</b>")) &&
+				!pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")) &&
 				pathwayStatus->text().contains(QStringLiteral("12-bit active")),
-				("W6-4a: Overview status must show OverloadArbiter and 12-bit scene detection on VP-V, got: " + S(pathwayStatus->text())).c_str());
+				("OD 11-29 (1): Overview status must show the lane Off by default and 12-bit scene detection on VP-V, got: " + S(pathwayStatus->text())).c_str());
 
-			// Negative control: switching analysis_lane -> off updates Overview status away from OverloadArbiter.
-			analysisLane->setCurrentIndex(laneOffIdx);
+			// Positive control: switching analysis_lane -> on updates Overview status to OverloadArbiter.
+			analysisLane->setCurrentIndex(laneOnIdx);
 			QCoreApplication::processEvents();
-			require(!pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")) &&
-				pathwayStatus->text().contains(QStringLiteral("Analysis lane <b>Off</b>")),
-				("W6-4a negative control: setting analysis_lane=off must reflect Off on Overview status, got: " + S(pathwayStatus->text())).c_str());
+			require(pathwayStatus->text().contains(QStringLiteral("OverloadArbiter")),
+				("W6-4a positive control: setting analysis_lane=on must reflect On (OverloadArbiter) on Overview status, got: " + S(pathwayStatus->text())).c_str());
 
 			// Negative control: switching to Original pathway shows Off (Original pathway) for both.
 			auto* pathway = control<QComboBox>(window, Vpv::ObjectName("pathway"));
@@ -7113,24 +7113,173 @@ namespace
 				interpAlwaysRadio->toolTip().contains(QStringLiteral("24/25/29.97/30p")), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
 				"W6-4a: interpolation combo and Always radio tooltips must document Q-9 24/25/29.97/30p");
 
-			// Persist explicit analysis_lane = off and verify clean reload.
+			// Persist explicit analysis_lane = on and verify clean reload.
 			save(window);
 		}
 		{
 			ConfigFile saved;
 			std::string v;
-			require(saved.Load(path.toStdString()), "W6-4a: reload saved explicit analysis_lane=off");
-			require(saved.TryGetString("vpv.skeleton", "analysis_lane", v) && v == "off",
-				"W6-4a: explicit analysis_lane=off must save to [vpv.skeleton]");
+			require(saved.Load(path.toStdString()), "W6-4a: reload saved explicit analysis_lane=on");
+			require(saved.TryGetString("vpv.skeleton", "analysis_lane", v) && v == "on",
+				"W6-4a: explicit analysis_lane=on must save to [vpv.skeleton]");
 			requireVpReads(path);
 
 			ConfigEditorWindow reopened(path, 0, true);
 			QCoreApplication::processEvents();
 			auto* reopenedLane = control<QComboBox>(reopened, Vpv::ObjectName("expert.analysis_lane"));
-			require(reopenedLane->currentData().toString() == QStringLiteral("off"),
-				"W6-4a: explicit analysis_lane=off must reload cleanly into expert.analysis_lane");
+			require(reopenedLane->currentData().toString() == QStringLiteral("on"),
+				"W6-4a: explicit analysis_lane=on must reload cleanly into expert.analysis_lane");
 		}
 	}
+}
+
+// A2 (owner 11-29 ~11:00): testDejudderBoxPresetsAndMask moved here from Bill's ConfigEditorWindowTests.cpp; the three
+// suite helpers it uses, copied verbatim from that file (which keeps its own for its other tests).
+#include <QAction>
+namespace
+{
+QByteArray readBytes(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        throw std::runtime_error("Cannot read test file");
+    return file.readAll();
+}
+
+template <typename T>
+T* requireControl(QObject& root, const QString& name)
+{
+    T* control = root.findChild<T*>(name);
+    if (!control)
+        throw std::runtime_error(QStringLiteral("Missing control: %1").arg(name).toStdString());
+    return control;
+}
+
+void selectData(QComboBox* combo, const QString& value)
+{
+    int index = combo->findData(value, Qt::UserRole, Qt::MatchFixedString);
+    if (index < 0)
+    {
+        combo->addItem(value, value);
+        index = combo->count() - 1;
+    }
+    combo->setCurrentIndex(index);
+    if (combo->isEditable()) combo->setEditText(value);
+    QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection,
+        Q_ARG(int, index));
+    QCoreApplication::processEvents();
+}
+}
+
+void testDejudderBoxPresetsAndMask()
+{
+    // Owner 2026-10-16 (docs/VP-motion-slider.md): the Motion slider. Each position writes exactly the
+    // table's values; an edit shows Custom; Reset to preset restores; unset = Not set; a saved value
+    // that is no position = Custom.
+    QTemporaryDir dir; const QString path = dir.filePath("VideoProcessor.cfg");
+    QFile file(path); require(file.open(QIODevice::WriteOnly), "fixture");
+    file.write("[vprenderer.Cinema]\nquality: high\n[vprenderer.Other]\ndejudder_strength: 0.3\n");
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    auto* profiles = requireControl<QListWidget>(window, "config.vprenderer.profiles");
+    auto* slider = requireControl<QSlider>(window, "config.vprenderer.motion_preset");
+    auto* name = requireControl<QLabel>(window, "config.vprenderer.motion_preset_name");
+    auto* reset = requireControl<QPushButton>(window, "config.vprenderer.motion_preset_reset");
+    auto* strength = requireControl<QLineEdit>(window, "config.vprenderer.dejudder_strength");
+    auto* even = requireControl<QLineEdit>(window, "config.vprenderer.dejudder_strength_even");
+    auto* object = requireControl<QLineEdit>(window, "config.vprenderer.dejudder_object_strength");
+    auto* floor = requireControl<QLineEdit>(window, "config.vprenderer.dejudder_roll_floor");
+    auto* rollLo = requireControl<QLineEdit>(window, "config.vprenderer.dejudder_roll_lo");
+    auto* rollHi = requireControl<QLineEdit>(window, "config.vprenderer.dejudder_roll_hi");
+    auto* evenRates = requireControl<QComboBox>(window, "config.vprenderer.dejudder_even_rates");
+    auto* rolloff = requireControl<QComboBox>(window, "config.vprenderer.dejudder_motion_rolloff");
+    profiles->setCurrentRow(1);
+    QCoreApplication::processEvents();
+    require(name->text() == "Custom", (QByteArray("A saved 0.3 is not shown as Custom: ") + name->text().toUtf8()).constData());
+    profiles->setCurrentRow(0);
+    QCoreApplication::processEvents();
+    require(name->text().startsWith("Not set"), (QByteArray("No motion keys is not shown as Not set: ") + name->text().toUtf8()).constData());
+    struct Row { int position; const char* strength; const char* even; const char* rates; const char* object; const char* rolloff;
+        const char* floor; const char* lo; const char* hi; const char* label; };
+    const Row rows[] = {
+        { 1, "0.15", "0", "whole", "0.4", "on", "0.15", "6", "18", "Film" },
+        { 2, "0.25", "0", "whole", "0.5", "on", "0.25", "8", "24", "Cinema" },
+        { 3, "0.4", "0.5", "whole_and_1001", "0.7", "on", "0.5", "12", "36", "Natural" },
+        { 4, "0.65", "0.8", "whole_and_1001", "0.85", "on", "0.75", "16", "48", "Smooth" },
+        { 5, "1", "1", "whole_and_1001", "1", "off", "1", "16", "48", "Max" },
+        { 0, "0", "0", "whole", "1", "off", "0.25", "8", "24", "As shot" } };
+    for (const Row& r : rows)
+    {
+        slider->setValue(r.position);
+        QCoreApplication::processEvents();
+        const QByteArray at = QByteArray("position ") + r.label + ": ";
+        require(strength->text() == r.strength, (at + "strength " + strength->text().toUtf8()).constData());
+        require(even->text() == r.even, (at + "even strength " + even->text().toUtf8()).constData());
+        require(evenRates->currentData().toString() == r.rates, (at + "even rates").constData());
+        require(object->text() == r.object, (at + "object strength " + object->text().toUtf8()).constData());
+        require(rolloff->currentData().toString() == r.rolloff, (at + "roll-off").constData());
+        require(floor->text() == r.floor && rollLo->text() == r.lo && rollHi->text() == r.hi, (at + "roll-off band").constData());
+        require(name->text().startsWith(r.label), (at + "label " + name->text().toUtf8()).constData());
+    }
+    // Max, then an edit: Custom without moving the slider; reset restores.
+    slider->setValue(5);
+    strength->setText("0.9");
+    QCoreApplication::processEvents();
+    require(name->text() == "Custom" && slider->value() == 5, "Editing a moved key did not show Custom (slider kept)");
+    reset->click();
+    QCoreApplication::processEvents();
+    require(strength->text() == "1" && name->text().startsWith("Max"), "Reset to preset did not restore Max");
+    // Freehand boxes: out-of-range or over-precise values are clamped and rounded when the field is left;
+    // each field's own reset puts it back to the slider position's value.
+    slider->setValue(5);
+    object->setText("0.777");
+    QMetaObject::invokeMethod(object, "editingFinished");
+    QCoreApplication::processEvents();
+    require(object->text() == "0.78", (QByteArray("0.777 was not rounded to the field's 2 decimals: ") + object->text().toUtf8()).constData());
+    rollHi->setText("999");
+    QMetaObject::invokeMethod(rollHi, "editingFinished");
+    QCoreApplication::processEvents();
+    require(rollHi->text() == "400", (QByteArray("999 px was not clamped to 400: ") + rollHi->text().toUtf8()).constData());
+    QAction* objectReset = nullptr;
+    for (QAction* action : object->actions())
+        if (action->objectName().endsWith(".reset")) objectReset = action;
+    require(objectReset != nullptr, "The field has no reset");
+    objectReset->trigger();
+    QCoreApplication::processEvents();
+    require(object->text() == "1", (QByteArray("The field reset did not restore Max's 1: ") + object->text().toUtf8()).constData());
+    reset->click();
+    QCoreApplication::processEvents();
+    require(name->text().startsWith("Max"), "Reset to preset after the edits did not restore Max");
+    require(object->accessibleDescription().contains("0-1"), "No allowed range noted for the field");
+    // Default: one click back to Cinema and its values, from anywhere (here an edited Max).
+    strength->setText("0.9");
+    requireControl<QPushButton>(window, "config.vprenderer.motion_preset_default")->click();
+    QCoreApplication::processEvents();
+    require(slider->value() == 2 && strength->text() == "0.25" && object->text() == "0.5" && name->text().startsWith("Cinema"),
+        "Default did not restore Cinema");
+    // Natural saved, with the mask. A2 (OD 11-15 12:20): the BTB/WTW switch is retired - no control, so nothing saves it.
+    slider->setValue(3);
+    selectData(requireControl<QComboBox>(window, "config.vprenderer.occlusion_mask"), "on");
+    require(window.findChild<QComboBox*>("config.vprenderer.preserve_extended_range") == nullptr, "The retired BTB/WTW switch still has a control");
+    QCoreApplication::processEvents();
+    auto* apply = requireControl<QPushButton>(window, "applyConfiguration");
+    require(apply->isEnabled(), "Motion edits did not enable Apply");
+    apply->click();
+    QCoreApplication::processEvents();
+    const QByteArray saved = readBytes(path);
+    for (const char* expected : { "dejudder_strength: 0.4", "dejudder_strength_even: 0.5", "dejudder_even_rates: whole_and_1001",
+        "dejudder_object_strength: 0.7", "dejudder_motion_rolloff: on", "dejudder_roll_floor: 0.5", "occlusion_mask: on",
+        "dejudder_strength: 0.3" })
+        require(saved.contains(expected), (QByteArray("Motion setting not saved: ") + expected).constData());
+    require(!saved.contains("preserve_extended_range"), "The retired preserve_extended_range key was written");
+    // Reopened: the slider reads the saved fields back as Natural.
+    ConfigEditorWindow reopened(path, 0, true);
+    auto* profiles2 = requireControl<QListWidget>(reopened, "config.vprenderer.profiles");
+    profiles2->setCurrentRow(0);
+    QCoreApplication::processEvents();
+    require(requireControl<QSlider>(reopened, "config.vprenderer.motion_preset")->value() == 3 &&
+        requireControl<QLabel>(reopened, "config.vprenderer.motion_preset_name")->text().startsWith("Natural"),
+        "A reopened Config does not show the saved Natural");
 }
 
 int RunVpvConfigTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -7140,6 +7289,7 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	g_save = saveHelper;
 	int failures = 0;
 	failures += run("VP-V: tier table covers every slot", testTableCoversEverySlot);
+    failures += run("de-judder box presets and mask", testDejudderBoxPresetsAndMask);
 	failures += run("VP-V: tier matching and global tier", testTierMatchingAndGlobal);
 	failures += run("VP-V: delay budget recommended and constant", testDelayBudget);
 	failures += run("VP-V: global tier saves keys and reads back", testPageGlobalTierSavesKeys);

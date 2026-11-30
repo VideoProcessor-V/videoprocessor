@@ -5,7 +5,7 @@
 // Section [vpv.skeleton] of VideoProcessor.cfg: the two switches that activate the skeleton's analysis
 // lane (SkeletonModule) and the camera link's reporting (CameraExtension) through the hub.
 //
-//   analysis_lane                off | shadow | on      (default on; Original forces off)
+//   analysis_lane                off | shadow | on      (default off until camera acceptance, OD 11-29; Original forces off)
 //   analysis_lane_chunk_us       0..4000000             (default 0 = derived from the frame period)
 //   analysis_lane_deterministic  auto | on | off        (default auto)
 //   analysis_lane_test_wait_ms   0..4000000             (default 0 = none)
@@ -46,7 +46,7 @@ namespace Vpv
 
 		struct Settings
 		{
-			VpSkeleton::LaneSettings lane;                 // mode On by default (W6-1 S-3a; Original forces off via LaneWanted)
+			VpSkeleton::LaneSettings lane;                 // mode Off by default (OD 11-29 (1); Original forces off via LaneWanted)
 			CameraLinkMode camera = CameraLinkMode::Off;
 			GpuGapMode gpuGap = GpuGapMode::Off;           // skeleton_gpu_gap
 			GrainStorage grainStorage = GrainStorage::Compact;   // grain_split_storage (default compact: refs/116 D2)
@@ -160,7 +160,7 @@ namespace Vpv
 		}
 
 		// Reads through `loader` (null = the working directory's file). An unreadable file gives defaults
-		// (analysis_lane on on VP-V, camera_link and skeleton_gpu_gap off; Original forces all off).
+		// (everything off: analysis_lane, camera_link and skeleton_gpu_gap; Original forces all off).
 		inline Settings Load(const ConfigLoader& loader = ConfigLoader())
 		{
 			ConfigFile config;

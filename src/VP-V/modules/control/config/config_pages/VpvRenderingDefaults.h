@@ -667,7 +667,6 @@ inline bool IsVpvChoiceKey(const QString& key)
         "optical_flow_global",
         "optical_flow_global_fallback",
         "optical_flow_on_demand",
-        "preserve_extended_range",
         "pulldown_fixes",
         "queue_timing_fixes",
         "rebase_kernel_match",
@@ -722,7 +721,7 @@ inline bool VpvRenderingDefault(const QString& key, QString& out)
             { "dejudder_block_taper", "off" }, { "dither_vectors", "auto" }, { "adaptive_downscale", "off" },
             { "adaptive_chroma_ssim", "off" }, { "adaptive_faithful", "auto" }, { "adaptive_grain_map", "on" },
             { "adaptive_upscale", "off" }, { "adaptive_upscale_superres_scale", "on" }, { "upscale_light", "linear" }, { "upscale_route", "off" }, { "upscale_sharp", "lanczos3" }, { "upscale_safe", "hermite" },
-            { "downscale_light", "linear" }, { "preserve_extended_range", "on" }, { "extended_range_more_cases", "on" }, { "sdr_tone_shape", "off" },
+            { "downscale_light", "linear" }, { "extended_range_more_cases", "on" }, { "sdr_tone_shape", "off" },
             { "motion_ahead_frames", "4" }, { "source_resolution_mixed_guard", "on" }, { "source_resolution_latch_fixes", "on" }, { "source_resolution_cut_fixes", "on" }, { "active_picture_startup_hold", "on" }, { "pulldown_fixes", "on" }, { "timing_continuity_fixes", "on" }, { "cadence_class_fixes", "on" }, { "motion_history_fixes", "on" }, { "vector_demand", "on" }, { "queue_timing_fixes", "on" }, { "general_rate_fixes", "on" }, { "efficiency_fixes", "on" },
             // Render-ahead (docs/VP-render-ahead-design.md).
             { "render_ahead", "off" }, { "dejudder_gate", "auto" }, { "render_ahead_queue_credit", "off" },

@@ -12,9 +12,9 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 49 |
-| Documented rows | 413 |
-| VP-V keys in code (outside Bill's schema lists) | 408 |
-| of which documented | 408 |
+| Documented rows | 412 |
+| VP-V keys in code (outside Bill's schema lists) | 407 |
+| of which documented | 407 |
 | of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
@@ -54,7 +54,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Colour | `colour.dm_pre` | built | [README](../../src/VP-V/modules/colour/dm_pre/README.md) | 1 | 1 | 1/1 |
 | Colour | `colour.tone_gamut` | built | [README](../../src/VP-V/modules/colour/tone_gamut/README.md) | 1 | 5 | 0/5 |
 | Colour | `colour.dm_curve` | built | [README](../../src/VP-V/modules/colour/dm_curve/README.md) | 1 | 2 | 1/2 |
-| Colour | `colour.extended_range` | built | [README](../../src/VP-V/modules/colour/extended_range/README.md) | 2 | 2 | 2/2 |
+| Colour | `colour.extended_range` | built | [README](../../src/VP-V/modules/colour/extended_range/README.md) | 1 | 1 | 1/1 |
 | Colour | `colour.display_mapping` | draft | [README](../../src/VP-V/modules/colour/display_mapping/README.md) | 0 | 0 | 0/0 |
 | Colour | `colour.sdr_tone_shape` | built | [README](../../src/VP-V/modules/colour/sdr_tone_shape/README.md) | 7 | 5 | 5/5 |
 | Colour | `colour.dm_trims` | built | [README](../../src/VP-V/modules/colour/dm_trims/README.md) | 0 | 2 | 0/2 |
@@ -324,7 +324,6 @@ Modules: `colour.dm_pre`, `colour.tone_gamut`, `colour.dm_curve`, `colour.extend
 | `dv_tone_mapping` | `colour.sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | enum | libplacebo, dolby_style | libplacebo | libplacebo | VP-V > Colour > Main > Display mapping | Original pathway sets `libplacebo` (ADR-0019) | Dolby Vision tone mapping: libplacebo's curve, or dolby_style (approximate: a Dolby-style curve from the scene metadata with the trims in ICtCp; not certified) | same on all (not tiered) |
 | `dv_trims` | `colour.sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | 1 | VP-V > Colour > Main > Display mapping | Original pathway sets `off` (ADR-0019) | VP applies the Dolby Vision L2 trims for the display's peak after libplacebo's tone mapping (shaders\DV trims.glsl; a non-certified reimplementation). status line: DV tone mapping: <why>: bt2390[ + trims] | same on all (not tiered) |
 | `extended_range_more_cases` | `colour.extended_range` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | `on` |  | VP-V > Proposed retirement > Proven fixes (all on by default); built beside Bill's Processing rows; moved to Proven fixes | n/a (VP-only) | fix under test, proposed for retirement (group A); `off` = the Stage 10 eligibility; the Original pathway sets it `off` | same on all (not tiered) |
-| `preserve_extended_range` | `colour.extended_range` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | `on` | on | VP-V > Colour > Main > Range and precision; also VP Renderer > Rendering > Processing (upstream copy greyed while VP-V is on) | n/a (VP-only): libplacebo's standard path clips below-black and above-white | `BTB/WTW: clipped (<reason>)` (FallbackCatalog::BtbWtw); the Original pathway sets it `off` | same on all (not tiered) |
 | `saturation` | `colour.tone_gamut` | profile ([vprenderer.Default] and matching profiles) | int | -100 - 100 | 0 |  | VP Renderer > Rendering > Tone mapping: Saturation (-100 to +100) | n/a (VP-only): unchanged by the Original pathway | Profile saturation adjustment in percent (0 = none) | same on all (not tiered) |
 | `sdr_contrast_recovery` | `colour.sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | string | auto, off, or a number 0.0 - 2.0 | auto |  | VP-V > Colour > Advanced > SDR tone shape: values | n/a (VP-only): unchanged by the Original pathway | Contrast recovery used with the SDR tone shape: auto follows the profile's (libplacebo's) value | same on all (not tiered) |
 | `sdr_knee_start` | `colour.sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | float | 0.5 - 0.99 | 0.80 | 0.8 | VP-V > Colour > Advanced > SDR tone shape: values | n/a (VP-only): unchanged by the Original pathway | Where the highlight knee starts (share of the encoded range) | same on all (not tiered) |
@@ -530,7 +529,7 @@ Modules: `control.net_runtime`, `control.diagnostics`, `control.config`, `contro
 | `shortcuts.global_hotkeys` | `control.config` | [shortcuts] | bool | true, false | false |  | Config > VP-V page > Keyboard > Every shortcut works while another application has focus | n/a (VP-only) | off: shortcuts act only while VP has focus, except the actions in global_actions; on: every shortcut also acts while another application has focus. | not tiered |
 | `shortcuts.state_report` | `control.diagnostics` | [shortcuts] | string | a key chord (Ctrl, Alt, Shift plus one key); empty = no shortcut | Ctrl+Alt+D |  | Config > Shortcuts page > Save problem report | n/a (VP-only) | Chord that saves a problem report; a value that does not parse is reported and binds nothing. | not tiered |
 | `stats_overlay` | `control.diagnostics` | general (startup) | bool | true, false | false |  | Config > General page > General behavior > Show statistics overlay | n/a (VP-only) | Shows the statistics overlay at start; the statistics key toggles it until restart. | not tiered |
-| `vpv.skeleton.analysis_lane` | `control.skeleton` | [vpv.skeleton] | enum | off, shadow, on | on |  | VP-V > Developer > Pipeline & Diagnostics | off (nothing built) | `analysis_lane` (reduced / forced live / at minimum), `skeleton_lane` (waiting for seal or `frame_analysis_store=on`), `skeleton_gpu_shadow` ("shadow: GPU products skipped"), `skeleton_gpu_device` ("GPU products: no render device"), Ctrl+I line, Ctrl+Alt+D | shipping default is the CPU analysis lane (`skeleton_gpu_gap = off`; GPU lane work is opt-in via `skeleton_gpu_gap = after_render`); shadow = CPU lane only, no GPU dispatcher; on + a render device builds the dispatcher (see the shed order under Status and fallbacks) |
+| `vpv.skeleton.analysis_lane` | `control.skeleton` | [vpv.skeleton] | enum | off, shadow, on | off |  | VP-V > Developer > Pipeline & Diagnostics | off (nothing built) | `analysis_lane` (reduced / forced live / at minimum), `skeleton_lane` (waiting for seal or `frame_analysis_store=on`), `skeleton_gpu_shadow` ("shadow: GPU products skipped"), `skeleton_gpu_device` ("GPU products: no render device"), Ctrl+I line, Ctrl+Alt+D | shipping default is off until camera acceptance (OD 11-29 (1)); with `on` the lane runs CPU work (`skeleton_gpu_gap = off`; GPU lane work is opt-in via `skeleton_gpu_gap = after_render`); shadow = CPU lane only, no GPU dispatcher; on + a render device builds the dispatcher (see the shed order under Status and fallbacks) |
 | `vpv.skeleton.analysis_lane_chunk_us` | `control.skeleton` | [vpv.skeleton] | int | 0..4000000 (0 = derived from the frame period) | 0 |  | not in Config (cfg-only until the M2 Config page) | n/a (VP-only) | invalid value: `skeleton_settings`, default kept | same on all |
 | `vpv.skeleton.analysis_lane_deterministic` | `control.skeleton` | [vpv.skeleton] | enum | auto, on, off | auto |  | not in Config (cfg-only until the M2 Config page) | n/a (VP-only) | `analysis_lane_determinism` when frames miss the bounded wait | same on all |
 | `vpv.skeleton.analysis_lane_test_wait_ms` | `control.skeleton` | [vpv.skeleton] | int | 0..4000000 | 0 |  | not in Config (cfg-only until the M2 Config page; test only) | n/a (VP-only) | invalid value: `skeleton_settings` | same on all |

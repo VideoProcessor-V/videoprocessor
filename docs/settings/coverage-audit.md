@@ -374,7 +374,6 @@ Flags: **NO CONTROL** = no Config control and no allow-list reason; **allow-list
 | `fbo_float32` | vprenderer | Tone Mapping > Profile details | Overview | - | From input | s6 | DUAL (managed) |
 | `intent_black` | vprenderer | VP-V > Advanced | - | - | Off | s6 |  |
 | `intent_display` | vprenderer | VP-V > Advanced | - | - | Off | s6 |  |
-| `preserve_extended_range` | vprenderer | Tone Mapping > Profile details | Main | - | On | s6 | DUAL (managed) |
 | `sdr_contrast_recovery` | vprenderer | VP-V > Advanced | - | - | Auto | s6 |  |
 | `sdr_knee_start` | vprenderer | VP-V > Advanced | - | - | 0.80 | s6 |  |
 | `sdr_knee_strength` | vprenderer | VP-V > Advanced | - | - | 0.5 | s6 |  |

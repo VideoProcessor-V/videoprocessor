@@ -49,7 +49,7 @@ namespace ProfileSchemaHooks
 		inline Verdict Input(const std::string& key, const std::string& value)
 		{
 			// Pruning 2026-10-17: a retired key loads with any value and is ignored (logged by the renderer).
-			if (RetiredSettings::FindKey(key)) return Verdict::Valid;
+			if (RetiredSettings::FindKey(key) || RetiredSettings::FindVpvKey(key)) return Verdict::Valid;
 			if (key == "saturation")
 			{
 				int parsed = 0; return V(ParseInteger(value, -100, 100, parsed));
@@ -248,8 +248,7 @@ namespace ProfileSchemaHooks
 			if (key == "adaptive_motion_speed_lo" || key == "adaptive_motion_speed_hi") return V(IsNumberInRange(value, 0.0, 10.0));
 			if (key == "adaptive_motion_floor") return V(IsNumberInRange(value, 0.0, 1.0));
 			if (key == "adaptive_motion_smooth_ms") return V(IsNumberInRange(value, 0.0, 10000.0));
-			// Stage 10: BTB/WTW kept through libplacebo's scaling (SDR).
-			if (key == "preserve_extended_range") return V(IsChoice(value, { "on", "off" }));
+			// Stage 10: BTB/WTW always kept (preserve_extended_range is retired: RetiredSettings.h); its wider cases.
 			if (key == "extended_range_more_cases") return V(IsChoice(value, { "on", "off" }));
 			// Delta 13: the SDR tone shape and headroom.
 			if (key == "sdr_tone_shape") return V(IsChoice(value, { "off", "knee" }));

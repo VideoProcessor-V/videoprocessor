@@ -6,8 +6,15 @@
 #include <libplacebo/renderer.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
+
+// vprenderer/PassTimerHook.h: the renderer's shared pass timer (A2 status line).
+namespace PassTimerHook
+{
+	class Hook;
+}
 
 // WP-13 (integration batch 1): the colour.extended_range glue that lived in the renderer host
 // (LibplaceboVideoRenderer.cpp RenderLocked, the hook-failure scan and the crossfade's late
@@ -20,7 +27,8 @@
 //
 // The decision, the colour relabel, the hook placement and the log lines are exactly today's
 // (moved, not changed): the move commit is byte-identical. The maths stays in ExtendedRange.cpp.
-// Threading: render thread only (as the host code it replaces). No locks.
+// Threading: render thread only (as the host code it replaces), except StatusShown (A2): the status thread stores the
+// pass-timer pointer and copies the line under its own lock; every read of the timer stays on the render thread.
 namespace ExtendedRangeStage
 {
 	// What the host knows about this frame (all plain values; the stage reads no host state).
@@ -68,6 +76,13 @@ namespace ExtendedRangeStage
 		// A slot switched off is a choice, not a downgrade (released).
 		FallbackCatalog::Decision Fallback(bool preserveRequested) const;
 
+		// A2 (OD 11-11 15:09 "BTB/WTW shown as a status line with its cost, no viewer off switch"): the Ctrl+I "BTB/WTW:"
+		// line. Status thread: `timers` (the renderer's pass timer, alive as long as the renderer) is stored under the line's lock, and
+		// the line Prepare last published is returned: "kept (GPU <x> ms avg per timed frame, 1 in <N> sampled)",
+		// "kept (cost not measured yet)", "not needed: <reason>", "off (...)" or the clipped text; empty on the Original
+		// pathway (preserve off) and before Prepare ran with a bound timer.
+		std::string StatusShown(const PassTimerHook::Hook* timers);
+
 		// The carry/restore hook objects (status readouts; WP-5 idle release once it lands).
 		ExtendedRange::Hooks& CarryHooks() { return hooks; }
 		const ExtendedRange::Hooks& CarryHooks() const { return hooks; }
@@ -81,5 +96,13 @@ namespace ExtendedRangeStage
 		bool mixLogged = false;     // hunt 2 (08 #2): BTB lost in libplacebo's frame mix, logged
 		bool mixClipsBtb = false;
 		bool slotRuns = true; const pl_custom_lut* scannedLut = nullptr; uint64_t scannedLutSignature = 0;
+		// A2 status line: render thread builds it (PublishStatus, end of Prepare); the status thread reads `shown`.
+		void PublishStatus(bool preserve);
+		const PassTimerHook::Hook* statusTimers = nullptr;   // under shownMutex (stored by the status thread)
+		std::mutex shownMutex;
+		std::string shown;          // under shownMutex
+		std::string published;      // render thread: the last line given to `shown`
+		std::string costText;       // render thread: the last cost figure read from the pass timer
+		double costNextSeconds = 0.0;
 	};
 }
