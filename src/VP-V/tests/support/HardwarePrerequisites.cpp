@@ -48,6 +48,12 @@ namespace HardwarePrerequisites
 		case Kind::Corpus: return EnvIsOne("VP_TEST_REQUIRE_CORPUS");
 		case Kind::Bench: return EnvIsOne("VP_TEST_REQUIRE_BENCH");
 		case Kind::ParkedNets: return EnvIsOne("VP_TEST_REQUIRE_NETS");
+		// Baseline / BaselineIncompatible (W6 fix A1): a reference renderer DLL that an identity test compares against is
+		// missing (SKIP-NO-BASELINE) or cannot be driven by this build's plugin API (SKIP-INCOMPATIBLE-BASELINE). Both are
+		// armed by VP_TEST_REQUIRE_HARDWARE=1 (the chain gate), unlike Corpus, which means an optional input is absent.
+		// PqOutput (W6 fix B2, S2 / tests-tools M4): the renderer's output is not a PQ (HDR10) target, so a PQ leg cannot reach its
+		// subject (SKIP-NO-PQ-OUTPUT). Armed by VP_TEST_REQUIRE_HARDWARE=1 (the chain gate), where the failing leg is a listed known
+		// failure tied to its finding (run_chain_gate.ps1 $knownFailures), never a silent pass.
 		case Kind::Baseline:
 		case Kind::BaselineIncompatible: return EnvIsOne("VP_TEST_REQUIRE_HARDWARE");
 		case Kind::PqOutput: return EnvIsOne("VP_TEST_REQUIRE_HARDWARE");
