@@ -7,6 +7,7 @@
 // is kernel32.dll (present, without the renderer's API export).
 #include "CppUnitTest.h"
 #include "HardwarePrerequisites.h"
+#include "BaselineRenderer.h"
 
 #include <windows.h>
 

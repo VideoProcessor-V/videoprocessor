@@ -22,6 +22,7 @@
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/BaselineRenderer.h>
 
 #include <DisplayMode.h>
 #include <IRenderer.h>

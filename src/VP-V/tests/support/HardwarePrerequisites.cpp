@@ -1,6 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 #include "HardwarePrerequisites.h"
+#include "BaselineRenderer.h"
 
 #include <windows.h>
 #include <d3d11.h>
