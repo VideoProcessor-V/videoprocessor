@@ -191,6 +191,21 @@ vec3 soft_knee(vec3 x, float k)
     return mix(x, rolled, step(vec3(t), x));
 }
 
+// OWNER 11-29 ~10:00 (option 2; A4, waiver check c16bab58a): the knee engages continuously as the gain
+// leaves 1. Width k(g) = min(knee, a (g - 1)), a = 1 / (ln(knee / eps) - 1), eps = one 10-bit limited code
+// below white in the gain domain. The white-edge gap of the knee, k e^{-(g - 1 + k) / k}, then never exceeds
+// one code at any gain (it peaks at g = 1 + knee / a, where k reaches knee), and k -> 0 as g -> 1, where the
+// curve becomes min(x, 1): continuous with gain 1, so near white no longer steps when the gain crosses 1.
+float knee_at(float g, bool linear)
+{
+    if (!(knee > 0.0001))
+        return knee;
+    float eps = linear ? 1.0 - pow(1.0 - 1.0 / 876.0, compensation_eotf) : 1.0 / 876.0;
+    float l = log(knee / eps) - 1.0;
+    float a = l > 1e-3 ? 1.0 / l : 1e9;
+    return min(knee, a * (g - 1.0));
+}
+
 // The picture curve, channel by channel: the boost (with its toe), the lift,
 // then the gain `g` with its knee. Used for the pixel (with uniform `gain`) and,
 // for a pixel partly out of range, inside preserve_extended.
@@ -230,7 +245,8 @@ vec3 compensate_gain(vec3 v, float lift, float g)
     // so the result is still monotonic and WTW detail survives (owner rule:
     // BTB and WTW kept in all cases).
     if (g > 1.0) {
-        x = knee > 0.0001 ? soft_knee(x, knee) : min(x, vec3(1.0));
+        float k = knee_at(g, linear);
+        x = k > 0.0001 ? soft_knee(x, k) : min(x, vec3(1.0));
     }
     return linear ? spow(x, 1.0 / compensation_eotf) : x;
 }
@@ -269,8 +285,11 @@ vec3 preserve_extended(vec3 result, vec3 original, float lift)
     if (!anyAbove && !anyBelow)
         return result;
     float y = dot(original, vec3(0.2126, 0.7152, 0.0722));
-    // True BTB passes bit-identically; true WTW also passes bit-identically when gain == 1.0.
-    if ((btb && (!(y > 0.0) || all(below))) || (wtw && gain == 1.0 && (y > 1.0 || all(above))))
+    // True BTB passes bit-identically at every gain; true WTW passes bit-identically at every gain >= 1
+    // (A4, colour HIGH-1: OD 2026-11-21 14:38 "BTB/WTW exact ... all gains", 14:42 "at gain > 1 match the
+    // neighbours"). The only exception is gain < 1 (OD 14:44 "follow compensated white; no step", 22:48
+    // LED-up smoothing): there true WTW takes the Hermite blend below.
+    if ((btb && (!(y > 0.0) || all(below))) || (wtw && gain >= 1.0 && (y > 1.0 || all(above))))
         return original;
     // W23-C2-S3-H1: keep exact C0 continuity across white (1,1,1) and across y = 1.0 on both neutral and
     // chromatic rays for any gain != 1.0. For y > 1.0, anchor p = vec3(1.0) (matching lim_{y->1-} y + t*d)
