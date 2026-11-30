@@ -1178,19 +1178,31 @@ namespace VideoProcessorTest
 				const std::vector<float> rgbOff = RenderRgba32fWithHook(
 					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
 				// W6 fix B2 (S6): byte-identical to the input AS STORED. With the rgba16f intermediate detected above (input16) the
-				// pass-through is the input rounded to binary16 (round to nearest even), exactly; otherwise the input itself.
-				auto stored = [input16](float v) -> float {
-					if (!input16 || v == 0.0f) return v;
+				// pass-through is the input converted to binary16. D3D11 lets that float32 -> float16 conversion round to nearest even
+				// OR toward zero (D3D11.3 functional spec, 16-bit float rules; the counts of each are logged): each value must be
+				// EXACTLY one of those two conversions of its own input (no tolerance); otherwise (no binary16 storage) the input itself.
+				auto toBinary16 = [](float v, bool nearestEven) -> float {
+					if (v == 0.0f) return v;
 					int e = 0;
 					std::frexp(std::fabs(v), &e);
 					const double spacing = std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
-					return static_cast<float>(std::nearbyint(static_cast<double>(v) / spacing) * spacing);
+					const double q = static_cast<double>(v) / spacing;
+					return static_cast<float>((nearestEven ? std::nearbyint(q) : std::trunc(q)) * spacing);
 				};
 				float maxRgbOffDiff = 0.0f;
+				size_t asNearest = 0, asTruncated = 0;
 				for (size_t i = 0; i + 3 < rgbIn.size(); i += 4)
 					for (int c = 0; c < 3; ++c)
-						maxRgbOffDiff = (std::max)(maxRgbOffDiff,
-							std::fabs(rgbOff[i + static_cast<size_t>(c)] - stored(rgbIn[i + static_cast<size_t>(c)])));
+					{
+						const float in = rgbIn[i + static_cast<size_t>(c)], out = rgbOff[i + static_cast<size_t>(c)];
+						if (!input16) { maxRgbOffDiff = (std::max)(maxRgbOffDiff, std::fabs(out - in)); continue; }
+						const float rne = toBinary16(in, true), rtz = toBinary16(in, false);
+						if (out == rne) ++asNearest;
+						else if (out == rtz) ++asTruncated;
+						maxRgbOffDiff = (std::max)(maxRgbOffDiff, (std::min)(std::fabs(out - rne), std::fabs(out - rtz)));
+					}
+				Logger::WriteMessage((L"RGB-mode active = 0 control: " + std::to_wstring(asNearest) + L" values = nearest-even binary16, " +
+					std::to_wstring(asTruncated) + L" = truncated binary16 only (input16 " + (input16 ? L"yes" : L"no") + L")\n").c_str());
 				Assert::AreEqual(0.0f, maxRgbOffDiff, 0.0f, L"Negative control: RGB mode active=0 must be byte-identical to the input as stored");
 			}
 
