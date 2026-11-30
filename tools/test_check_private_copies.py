@@ -437,5 +437,75 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(N1.main(["--root", tempfile.mkdtemp()]), 2)
 
 
+class TestCopies(unittest.TestCase):
+    """Rule t (W6 fix B2, coordinator 11-29): copies of Bill's test helpers in VP-V tests folders must be declared."""
+
+    BILL = "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp"
+    VPV = M + "control/config/tests/VpvConfigTests.cpp"
+    HELPER = ("static QByteArray readBytes(const QString& path)\n{\n    QFile file(path);\n"
+              "    if (!file.open(QIODevice::ReadOnly)) return QByteArray();\n    return file.readAll();\n}\n")
+
+    def tree(self, declared=None, vpv_text=None):
+        files = {self.BILL: "// Bill\n" + self.HELPER + "void BillTest() { readBytes(\"x\"); }\n",
+                 self.VPV: vpv_text if vpv_text is not None else "// VP-V\n" + self.HELPER,
+                 M + "control/config/ConfigProd.cpp": self.HELPER}   # production files are not rule t's scope
+        root = make_tree(files)
+        if declared is not None:
+            os.makedirs(os.path.join(root, "tools"), exist_ok=True)
+            with open(os.path.join(root, N1.DECLARED), "w", encoding="utf-8") as fh:
+                json.dump({"declared": declared}, fh)
+        return root
+
+    def entry(self, **over):
+        e = {"file": self.VPV, "symbol": "readBytes", "origin": self.BILL + ":2 readBytes", "reason": "pure move",
+             "decision": "owner 11-29"}
+        e.update(over)
+        return e
+
+    def test_undeclared_copy_fails_strict(self):
+        root = self.tree()
+        hits = N1.scan_test_copies(root)
+        self.assertEqual([(h["file"], h["symbol"]) for h in hits], [(self.VPV, "readBytes")])
+        self.assertEqual(N1.main(["--strict", "--root", root]), 1)
+
+    def test_declared_copy_passes(self):
+        root = self.tree([self.entry()])
+        self.assertEqual(N1.compare_test_copies(N1.scan_test_copies(root), N1.load_declared(root))[0], [])
+        self.assertEqual(N1.main(["--strict", "--root", root]), 0)
+
+    def test_removing_the_declaration_turns_it_red(self):
+        # Mutation: the same tree with the entry deleted (or its symbol changed) fails again.
+        self.assertEqual(N1.main(["--strict", "--root", self.tree([])]), 1)
+        self.assertEqual(N1.main(["--strict", "--root", self.tree([self.entry(symbol="readByte")])]), 1)
+
+    def test_declaration_needs_reason_and_decision(self):
+        viol = N1.compare_test_copies([], {"declared": [self.entry(decision="")]})[0]
+        self.assertTrue(any(v.startswith("DECLARED-INCOMPLETE") for v in viol))
+
+    def test_declared_entry_without_a_copy_is_only_reported(self):
+        # An entry for a branch that has not landed (TD A2's copies) does not fail; it is listed as not in this tree.
+        viol, stale = N1.compare_test_copies([], {"declared": [self.entry()]})
+        self.assertEqual(viol, [])
+        self.assertEqual(len(stale), 1)
+
+    def test_a_different_body_with_the_same_name_is_not_a_copy(self):
+        own = ("// VP-V\nstatic QByteArray readBytes(const QString& p)\n{\n"
+               "    return QByteArray::fromStdString(LoadAll(p).toStdString() + std::string(40, 'x'));\n}\n")
+        self.assertEqual(N1.scan_test_copies(self.tree(vpv_text=own)), [])
+
+    def test_a_near_identical_copy_is_a_copy(self):
+        near = "// VP-V\n" + self.HELPER.replace("return file.readAll();", "return file.readAll(); ")
+        self.assertEqual(len(N1.scan_test_copies(self.tree(vpv_text=near))), 1)
+
+    def test_repo_registry_entries_are_complete(self):
+        decl = N1.load_declared(REPO)
+        self.assertTrue(decl.get("declared"), "the declared-copies registry exists")
+        names = {d["symbol"] for d in decl["declared"]}
+        for sym in ("readBytes", "requireControl", "selectData", "RendererValidatedKeys", "CoverageSource", "CoverageSources",
+                    "CoverageAllowList"):
+            self.assertIn(sym, names)
+        self.assertEqual(N1.compare_test_copies([], decl)[0], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <windows.h>
+#include <VP-V/tests/support/VpvTestText.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -44,7 +45,7 @@ namespace VideoProcessorTest
 			double Hz() const { return static_cast<double>(num) / static_cast<double>(den); }
 		};
 
-		std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
+		using VpvTestSupport::Wide;   // W6 fix B2: the one VP-V copy (tests/support/VpvTestText.h)
 
 		std::string RateText(const Rate& rate)
 		{

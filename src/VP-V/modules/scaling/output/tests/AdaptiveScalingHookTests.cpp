@@ -1507,6 +1507,105 @@ namespace VideoProcessorTest
 			return st.grainLo + (st.grainHi - st.grainLo) * 0.5 * (lo + hi);
 		}
 
+		// W6 fix B2 (waiver-full part 03 item 7, 34237c285): the linear- and gamma-light blends build the SAME weight map. Before G9
+		// this was |meanW(linear) - meanW(gamma)| < 0.02 on the stats readback, which G9 retired (step 4 of the hook test kept only a
+		// smoke check). The weight is recovered per output pixel from rendered RGBA32F pixels (GrainRig): w = (Y_out - Y_f) / (Y_s - Y_f)
+		// in the blend's own domain, with Y_s the w = 1 picture (edges off), Y_f the faithful one (w_base = 0); grain held at 1.
+		// DERIVED per-pixel bar for |w_lin - w_gamma|:
+		//   recovery, per domain: |dw| <= (2 + 2 |w|) h / |Y_s - Y_f|, h = half-ULP of the picture storage at max(|Y_out|, |Y_s|, |Y_f|)
+		//     (binary16 when the module reports HalfFloatPictureFallback, else binary32; the RGBA32F target adds 2^-24 |v|);
+		//   edge map: the gamma pass reads the UNORM16 codes as they are; the linear pass re-encodes its linear picture with 1/2.2
+		//     (MeasureDomain mode 1). With a binary16 linear picture (worst case) a code moves by at most 255 * 2^-11 / 2.2 = 0.057,
+		//     the 3x3 Sobel magnitude (0.25-normalised, sum |k| = 8, both axes) by sqrt(2) * 2 * 0.057 = 0.16 codes, and the edge
+		//     term e = smoothstep(edge_lo, edge_hi, grad) by at most 1.5 * 0.16 / (edge_hi - edge_lo).
+		// Only pixels where both domains separate SSIM and faithful by >= 2 / 255 are compared. Negative control: a gamma render
+		// whose edge thresholds are 1.5x (a light-domain-dependent edge map) must exceed the bar.
+		TEST_METHOD(AdaptiveDownscaleWeightMapIsTheSameInBothLightDomains)
+		{
+			GrainRig rig;
+			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
+			std::vector<double> codes(static_cast<size_t>(GrainRig::kSw) * GrainRig::kSh);
+			for (int y = 0; y < GrainRig::kSh; ++y)
+				for (int x = 0; x < GrainRig::kSw; ++x)
+					codes[static_cast<size_t>(y) * GrainRig::kSw + x] = x < GrainRig::kSw / 2 ? (((x / 12) % 2) ? 220.0 : 30.0)
+						: 128.0 + 11.5 * std::sin(x * 1.90) * std::cos(y * 1.90);
+			pl_tex scene = rig.Grey(codes);
+
+			AdaptiveDownscale::Settings st = GrainRig::Ramp();
+			st.edgeLo = 8.0f; st.edgeHi = 40.0f;                       // the defaults (AdaptiveDownscale.h)
+			st.grainLo = 63.0f; st.grainHi = 64.0f; st.grainFloor = 1.0f;   // grain term held at 1: w = w_base (1 - e)
+			AdaptiveDownscale::Settings ssimSt = st;
+			ssimSt.edgeLo = 254.0f; ssimSt.edgeHi = 255.0f;               // e = 0: w = 1, the SSIM picture
+			AdaptiveDownscale::Settings faithSt = st;
+			faithSt.wBase = 0.0f;
+			AdaptiveDownscale::Settings shifted = st;
+			shifted.edgeLo = 12.0f; shifted.edgeHi = 60.0f;               // negative control: a domain-dependent edge map
+
+			bool half = false;
+			auto render = [&](const AdaptiveDownscale::Settings& s, bool gammaLight) {
+				AdaptiveDownscale::Module mod;
+				uint64_t seq = 0;
+				const std::vector<float> px = rig.RenderPixels(&mod, seq, scene, s, gammaLight, nullptr);
+				Assert::IsTrue(mod.Active() && mod.Failures() == 0, L"the blend ran without a GPU failure");
+				half = half || mod.HalfFloatPictureFallback();
+				mod.Release();
+				return px;
+			};
+			struct Domain { std::vector<float> s, f, o; bool gamma; };
+			const Domain lin{ render(ssimSt, false), render(faithSt, false), render(st, false), false };
+			const Domain gam{ render(ssimSt, true), render(faithSt, true), render(st, true), true };
+			const std::vector<float> control = render(shifted, true);
+
+			auto blendDomain = [](float v, bool gamma) -> double {
+				const double c = static_cast<double>(v);
+				return gamma ? c : (c > 0.0 ? std::pow(c, 2.2) : 0.0);
+			};
+			auto halfUlp = [&half](double v) -> double {
+				int e = 0;
+				std::frexp((std::max)(std::fabs(v), 1e-30), &e);
+				const double storage = half ? 0.5 * std::ldexp(1.0, (std::max)(e - 1, -14) - 10) : std::ldexp(std::fabs(v), -24);
+				return storage + std::ldexp(std::fabs(v), -24);
+			};
+			// w and its recovery error in one domain; false when the pixel does not separate the branches.
+			auto recover = [&](const Domain& d, const std::vector<float>& outPx, size_t idx, double& w, double& dw) -> bool {
+				const double s = blendDomain(d.s[idx], d.gamma), f = blendDomain(d.f[idx], d.gamma), o = blendDomain(outPx[idx], d.gamma);
+				if (std::fabs(s - f) < 2.0 / 255.0) return false;
+				w = (o - f) / (s - f);
+				dw = (2.0 + 2.0 * std::fabs(w)) * halfUlp((std::max)({ std::fabs(o), std::fabs(s), std::fabs(f) })) / std::fabs(s - f);
+				return true;
+			};
+			const double edgeTerm = 1.5 * std::sqrt(2.0) * 2.0 * (255.0 * std::ldexp(1.0, -11) / 2.2) / (st.edgeHi - st.edgeLo);
+			int compared = 0, over = 0, controlOver = 0, partial = 0;
+			double worstDiff = 0.0, worstBar = 0.0, worstRatio = 0.0, sumDiff = 0.0;
+			for (int y = 16; y < GrainRig::kDh - 16; ++y)
+				for (int x = 16; x < GrainRig::kDw - 16; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * GrainRig::kDw + x) * 4u + 1u;
+					double wl = 0.0, dl = 0.0, wg = 0.0, dg = 0.0, wc = 0.0, dc = 0.0;
+					if (!recover(lin, lin.o, idx, wl, dl) || !recover(gam, gam.o, idx, wg, dg) || !recover(gam, control, idx, wc, dc))
+						continue;
+					++compared;
+					if (wl > 0.05 && wl < 0.95) ++partial;
+					const double bar = dl + dg + edgeTerm;
+					const double diff = std::fabs(wl - wg);
+					sumDiff += diff;
+					if (diff > bar) ++over;
+					if (std::fabs(wl - wc) > dl + dc + edgeTerm) ++controlOver;
+					if (diff > worstDiff) worstDiff = diff;
+					if (bar > worstBar) worstBar = bar;
+					if (diff / bar > worstRatio) worstRatio = diff / bar;
+				}
+			char line[320];
+			std::snprintf(line, sizeof line, "light-domain weight map: %d pixels compared (%d partial w), %d over their bar; worst |w_lin - w_gamma| %.5f, "
+				"mean %.6f, worst bar %.5f (edge term %.5f, %s picture), worst diff/bar %.3f; negative control (1.5x edge thresholds) over: %d\n",
+				compared, partial, over, worstDiff, compared ? sumDiff / compared : 0.0, worstBar, edgeTerm, half ? "binary16" : "binary32", worstRatio, controlOver);
+			Logger::WriteMessage(line);
+			Assert::IsTrue(compared >= 1000, (L"enough pixels separate SSIM and faithful in both domains: " + ExtendedRangeGpuProbe::ToWide(line)).c_str());
+			Assert::IsTrue(partial >= 1, (L"non-vacuity: some pixels have a partial edge weight: " + ExtendedRangeGpuProbe::ToWide(line)).c_str());
+			Assert::AreEqual(0, over, (L"linear and gamma light build the same weight map: " + ExtendedRangeGpuProbe::ToWide(line)).c_str());
+			Assert::IsTrue(controlOver > 0, (L"negative control: a domain-dependent edge map exceeds the bar: " + ExtendedRangeGpuProbe::ToWide(line)).c_str());
+		}
+
 		TEST_METHOD(AdaptiveGrainSourceUseIsReportedForEveryCase)
 		{
 			using AdaptiveDownscale::GrainSourceUse;

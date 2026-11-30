@@ -8106,13 +8106,15 @@ namespace Tests
 			Assert::IsTrue(r.presented, r.Tail().c_str());
 			Assert::IsTrue(read, L"GetCalibrationOutput reports the output");
 			if (info.transfer != Calibration::SignalTransfer::Pq)
-			{
 				Assert::AreEqual(0u, info.toneCurveCount, L"SDR output must not report a PQ tone curve");
-				Logger::WriteMessage("SKIP-PQ-OUTPUT CalibrationToneCurveReportedWithTheOutput_HdrLeg: "
-					"LibplaceboOutputPolicy currently implements SDR-only DXGI swapchain encodings (verified SDR toneCurveCount=0; "
-					"PQ tone-curve reporting contract verified in CalibrationLutHostTests::SyntheticPqToneCurveReportingMatchesHdrVerifyContract)\n");
+			// W6 fix B2 (S2, tests-tools M4): the PQ leg is a real prerequisite (Kind::PqOutput), not a bare log line. Under
+			// VP_TEST_REQUIRE_HARDWARE=1 (the chain gate) an SDR output FAILS this test, and the gate lists it as the known failure
+			// S5-HIGH-01 (run_chain_gate.ps1 $knownFailures) until the output policy can produce a PQ target.
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::PqOutput, "CalibrationToneCurveReportedWithTheOutput_HdrLeg",
+				info.transfer == Calibration::SignalTransfer::Pq,
+				"the output is not PQ: LibplaceboOutputPolicy implements SDR-only DXGI swapchain encodings (S5-HIGH-01, deferred; SDR "
+				"toneCurveCount=0 verified; the reporting contract is CalibrationLutHostTests::SyntheticPqToneCurveReportingMatchesHdrVerifyContract)"))
 				return;
-			}
 			Assert::IsTrue(info.toneCurveCount >= 2 && info.toneCurveCount <= Calibration::PatternOutputInfo::ToneCurveMax,
 				L"PQ output must report a valid tone curve sample count");
 			Assert::IsTrue(info.targetPeakNits > 0.0f && info.sourcePeakNits > 0.0f && info.targetBlackNits >= 0.0f,

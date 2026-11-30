@@ -15,6 +15,11 @@ global search hides inside the motion owner folder, X1):
   moved               <site>~moved: a seeded copy signature found in a file other than the seeded ones
   b  declared-unread  a ConsumerRow in ProductCatalog.h that declares a product read, while no source file in the
                       row module folder references that product accessor (X8: the declaration is a lie)
+  t  test copy        (tests folders only; W6 fix B2, coordinator 11-29) a function defined in a VP-V test file with the
+                      same name and a near-identical body as a function of a Bill test project (src/VideoProcessor-Test,
+                      -ConfigTests, -BetaTests). Allowed only when declared in tools/private_copies_declared.json (file,
+                      symbol, origin file:symbol, reason, decision); an undeclared copy is a violation. The product rules
+                      a / c / d / b stay production-only: test oracles legitimately name the product signatures.
 
 Ratchet: tools/private_copies_baseline.json holds the allowed hit count per (rule, site, file) with a reason and a
 refs id. A count may only shrink; --strict exits 1 on any rise, any new (rule, site, file), or a seeded site
@@ -420,6 +425,123 @@ def scan(root):
     return hits
 
 
+# Rule t (W6 fix B2): copies of Bill's test helpers inside VP-V test files.
+DECLARED = "tools/private_copies_declared.json"
+BILL_TEST_ROOTS = ["src/VideoProcessor-Test", "src/VideoProcessor-ConfigTests", "src/VideoProcessor-BetaTests"]
+VPV_TEST_ROOT = "src/VP-V"
+T_MIN_BODY = 40          # normalised body characters: shorter bodies (one-line forwarders) are too generic to call copies
+T_SIMILARITY = 0.90      # difflib ratio of the normalised bodies
+_T_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "sizeof", "decltype", "static_assert", "TEST_METHOD",
+               "TEST_CLASS", "TEST_CLASS_INITIALIZE", "TEST_CLASS_CLEANUP", "TEST_METHOD_INITIALIZE", "TEST_METHOD_CLEANUP",
+               "BEGIN_TEST_METHOD_ATTRIBUTE", "END_TEST_METHOD_ATTRIBUTE", "TEST_METHOD_ATTRIBUTE", "Q_OBJECT", "main"}
+_T_DEF = re.compile(r"(?:^|(?<=[;}\n]))[ \t]*(?:template\s*<[^;{}]*>\s*)?(?:(?:static|inline|constexpr|virtual|explicit)\s+)*"
+                    r"[A-Za-z_][\w:<>,\*& \t]*?[ \t\*&]([A-Za-z_]\w*)\s*\(([^;{}()]*(?:\([^;{}()]*\)[^;{}()]*)*)\)\s*"
+                    r"(?:const\s*)?(?:noexcept\s*)?(?:->\s*[\w:<>\s\*&]+)?\{", re.M)
+
+
+def _is_vpv_test(rel):
+    return ("/tests/" in rel) and rel.startswith(VPV_TEST_ROOT + "/")
+
+
+def _test_files(root, roots):
+    for sr in roots:
+        base = os.path.join(root, sr)
+        for d, dirs, files in os.walk(base):
+            dirs[:] = [x for x in dirs if x not in {"x64", ".git", "Debug", "Release", "3rdparty"}]
+            for f in files:
+                if f.lower().endswith((".cpp", ".h", ".hpp", ".inl", ".inc")):
+                    p = os.path.join(d, f)
+                    yield os.path.relpath(p, root).replace("\\", "/"), p
+
+
+def _strip_strings(text):
+    """String literal contents blanked (lengths kept), so braces inside strings do not upset the body matcher."""
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"', lambda m: '"' + " " * (len(m.group(0)) - 2) + '"', text)
+
+
+def function_defs(text):
+    """[(name, normalised body, line)] of the function definitions in comment-stripped C++ text (brace-matched bodies)."""
+    out = []
+    plain = _strip_strings(text)
+    for m in _T_DEF.finditer(plain):
+        name = m.group(1)
+        if name in _T_KEYWORDS:
+            continue
+        start = m.end() - 1
+        depth, i, n = 0, start, len(plain)
+        while i < n:
+            ch = plain[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        body = re.sub(r"\s+", " ", text[start:i + 1]).strip()
+        out.append((name, body, plain.count("\n", 0, m.start(1)) + 1))
+    return out
+
+
+def load_declared(root):
+    p = os.path.join(root, DECLARED)
+    return json.loads(read(p)) if os.path.isfile(p) else {"declared": []}
+
+
+def scan_test_copies(root):
+    """-> list of rule-t findings {rule, site, file, line, symbol, origin, ratio}."""
+    import difflib
+    bill = {}
+    for rel, p in _test_files(root, BILL_TEST_ROOTS):
+        for name, body, ln in function_defs(strip_comments(read(p))):
+            if len(body) >= T_MIN_BODY:
+                bill.setdefault(name, []).append((rel, body, ln))
+    hits = []
+    for rel, p in _test_files(root, [VPV_TEST_ROOT]):
+        if not _is_vpv_test(rel):
+            continue
+        for name, body, ln in function_defs(strip_comments(read(p))):
+            if len(body) < T_MIN_BODY or name not in bill:
+                continue
+            best = None
+            for orel, obody, oln in bill[name]:
+                if body == obody:
+                    r = 1.0
+                else:
+                    sm = difflib.SequenceMatcher(None, body, obody, autojunk=False)
+                    if sm.real_quick_ratio() < T_SIMILARITY or sm.quick_ratio() < T_SIMILARITY:
+                        continue
+                    r = sm.ratio()
+                if best is None or r > best[0]:
+                    best = (r, orel, oln)
+            if best and best[0] >= T_SIMILARITY:
+                hits.append({"rule": "t", "site": "T-copy", "file": rel, "line": ln, "symbol": name,
+                             "origin": "%s:%d" % (best[1], best[2]), "ratio": round(best[0], 3), "product": "-",
+                             "text": "copy of Bill test helper %s (%s, similarity %.2f)" % (name, best[1], best[0])})
+    return hits
+
+
+def compare_test_copies(hits, declared):
+    """Undeclared copies are violations; a declared entry with no copy in this tree is reported only (its branch may not have
+    landed yet, so an entry registered by file:symbol must not fail before it does)."""
+    decl = {(d.get("file"), d.get("symbol")) for d in declared.get("declared", [])}
+    viol, stale = [], []
+    for d in declared.get("declared", []):
+        for k in ("file", "symbol", "origin", "reason", "decision"):
+            if not str(d.get(k, "")).strip():
+                viol.append("DECLARED-INCOMPLETE %s:%s lacks %s" % (d.get("file", "?"), d.get("symbol", "?"), k))
+    seen = set()
+    for h in hits:
+        k = (h["file"], h["symbol"])
+        seen.add(k)
+        if k not in decl:
+            viol.append("UNDECLARED-TEST-COPY %s:%s (line %d) copies %s (similarity %.2f): fold it, or declare it with a ruling"
+                        % (h["file"], h["symbol"], h["line"], h["origin"], h["ratio"]))
+    for k in sorted(decl - seen, key=str):
+        stale.append("declared test copy %s:%s not in this tree (branch not landed, or folded: then delete the entry)" % k)
+    return viol, stale
+
+
 def key(h):
     return "%s|%s|%s" % (h["rule"], h["site"], h["file"] + ("#" + h["product"] if h["rule"] == "b" else ""))
 
@@ -471,6 +593,7 @@ def main(argv=None):
         print("no src/ under " + root, file=sys.stderr)
         return 2
     hits = scan(root)
+    test_hits = scan_test_copies(root)
     base = load_baseline(root)
     if a.update_baseline:
         old = {e["key"]: e for e in base.get("entries", [])}
@@ -495,14 +618,20 @@ def main(argv=None):
             json.dump(base, fh, indent=1)
             fh.write("\n")
     viol, stale = compare(hits, base)
+    t_viol, t_stale = compare_test_copies(test_hits, load_declared(root))
+    viol += t_viol
+    stale += t_stale
     if a.json:
-        print(json.dumps({"hits": hits, "violations": viol, "stale": stale}, indent=1))
+        print(json.dumps({"hits": hits, "test_copies": test_hits, "violations": viol, "stale": stale}, indent=1))
     else:
         per = {}
         for h in hits:
             per.setdefault(h["site"], []).append(h)
         for site, hs in sorted(per.items()):
             print("%-7s %3d  %s" % (site, len(hs), ", ".join(sorted({os.path.basename(h["file"]) for h in hs}))[:150]))
+        if test_hits:
+            print("%-7s %3d  %s" % ("T-copy", len(test_hits),
+                                    ", ".join(sorted({h["file"].split("/")[-1] + ":" + h["symbol"] for h in test_hits}))[:150]))
         for v in viol:
             print("VIOLATION " + v)
         for s in stale:
