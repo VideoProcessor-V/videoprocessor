@@ -13,11 +13,15 @@
 
 #include "CppUnitTest.h"
 
+#include <cstdint>
 #include <string>
 
 namespace HardwarePrerequisites
 {
-	enum class Kind { Hardware, Gpu, Meter, Projector, Footage, Corpus, Bench, ParkedNets };
+	// Baseline / BaselineIncompatible (W6 fix A1): a reference renderer DLL that an identity test compares against is
+	// missing (SKIP-NO-BASELINE) or cannot be driven by this build's plugin API (SKIP-INCOMPATIBLE-BASELINE). Both are
+	// armed by VP_TEST_REQUIRE_HARDWARE=1 (the chain gate), unlike Corpus, which means an optional input is absent.
+	enum class Kind { Hardware, Gpu, Meter, Projector, Footage, Corpus, Bench, ParkedNets, Baseline, BaselineIncompatible };
 
 	// The sustained 4K60 converter budgets are set for the machines VP runs on (the laptop
 	// has 16 logical processors, the cinema PC more); below this count the CPU class cannot
@@ -33,6 +37,14 @@ namespace HardwarePrerequisites
 	bool RequireOrSkip(Kind kind, const char* test, bool met, const std::string& reason);
 	bool BenchOptedIn();
 	bool RequireConditionOrSkip(const char* test, bool met, const std::string& reason);
+	// The reference renderer DLL named by the environment variable `envName`, for an identity test. True with `path` set
+	// when the file exists and its VideoProcessorLibplaceboGetApiVersion export returns `expectedApi` (the harness
+	// drives it through this build's ABI). Otherwise Kind::Baseline / Kind::BaselineIncompatible decides: a marker and
+	// false, or a failure under VP_TEST_REQUIRE_HARDWARE=1 / VP_TEST_REQUIRE_ALL=1. Probes the file only (no device).
+	bool BaselineRendererOrSkip(const char* test, const char* envName, uint32_t expectedApi, std::string& path);
+	// Its decision without logging or failing: "" when the DLL can run (path set), else the reason, with `kind` set to
+	// Kind::Baseline (no DLL) or Kind::BaselineIncompatible (other API version or no API export).
+	std::string BaselineRendererProblem(const char* envName, uint32_t expectedApi, std::string& path, Kind& kind);
 	bool DesktopFitsWindow(int width, int height, std::string& reason);
 	bool PerformanceCpu(std::string& reason);
 	bool HardwareD3D11Renderer(std::string& reason);
