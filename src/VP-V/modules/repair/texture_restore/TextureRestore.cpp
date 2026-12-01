@@ -328,10 +328,14 @@ if (t.x < ts.x && t.y < ts.y) {
         float qBest = -1.0;
         float qE1 = 0.0;
         float qE2 = 0.0;
+        float qN = -1.0;
         for (int dy = -GRAIN_NB; dy <= GRAIN_NB; dy++)
             for (int dx = -GRAIN_NB; dx <= GRAIN_NB; dx++) {
                 ivec2 q = clamp(t + ivec2(dx, dy), ivec2(0), tm);
-                if (texelFetch(grain, q, 0).x >= 0.0) {
+                vec2 qg = texelFetch(grain, q, 0).xy;
+                if (qg.x >= 0.0) {
+                    float qns = qg.x + qg.y;
+                    if (qN < 0.0 || qns < qN) qN = qns;
                     vec2 qe = texelFetch(stats_cur, q, 0).xy;
                     float qs = qe.x + qe.y;
                     if (qBest < 0.0 || qs < qBest) {
@@ -346,16 +350,19 @@ if (t.x < ts.x && t.y < ts.y) {
             float f1 = qE1 / qBest;
             float f2 = qE2 / qBest;
             float sNSum = sN.x + sN.y;
+            float sNBase = qN >= 0.0 ? min(sNSum, qN) : sNSum;
             g2_local = max(gt.y, (gt.x + gt.y) * f2);
-            // Only adapt band grain levels when the quietest 5x5 tile is grain-dominated (qBest <= EXCESS * sNSum),
-            // scaling by the Cauchy-Schwarz D1/D2 cross-covariance ratio so textured neighborhoods never inflate sN.y.
+            // Only adapt band grain levels when the quietest 5x5 tile is grain-dominated (qBest <= EXCESS * sNSum):
+            // sN.x uses the 5x5 minimum sNBase + Cauchy-Schwarz D1/D2 covariance ratio so textured neighborhoods
+            // do not over-subtract fine detail, while sN.y uses unshrunk min(sNSum, qBest) * f2 to protect defocused regions.
             if (sNSum > 0.0 && qBest <= EXCESS * sNSum) {
                 float w1 = sN.x / sNSum;
                 float w2 = sN.y / sNSum;
                 float covScale = min(1.0, (1.0 + sqrt(w1 * w2)) / (1.0 + sqrt(f1 * f2)));
-                float nBand = min(sNSum * covScale, qBest);
-                sN.x = min(sN.x, nBand * f1);
-                sN.y = max(sN.y, nBand * f2);
+                sN.x = min(sN.x, min(sNBase * covScale, qBest) * f1);
+                sN.y = max(sN.y, min(sNSum, qBest) * f2);
+            } else if (sNSum > 0.0) {
+                sN.x = min(sN.x, min(sNBase * (sN.x / sNSum), qE1));
             } else {
                 sN.x = min(sN.x, qE1);
             }
