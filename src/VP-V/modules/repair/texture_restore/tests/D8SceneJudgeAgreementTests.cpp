@@ -645,7 +645,7 @@ namespace D8SceneJudgeAgreementNs
 			if (isSynthetic)
 				luma = synthBase;
 			else
-				Assert::IsTrue(decoder.Next(luma), Wide("D8: the clip ended early at frame " + std::to_string(k) + " of " + clipId).c_str());
+				Assert::IsTrue(decoder.Next(luma), Wide("D8: the clip ended early at frame " + std::to_string(k) + " of " + clip->id).c_str());
 			const bool needed = k + 1 >= begin;   // the frame before the part (its P4 is the first pair's prev) and the part itself
 			if (!needed) continue;
 			ApplySynthetic(synthetic, k, luma);
@@ -1016,8 +1016,8 @@ namespace D8SceneJudgeAgreementNs
 		synthClip.width = 320;
 		synthClip.height = 180;
 		synthClip.frames = kSyntheticFrames;
-		synthClip.fpsNum = 24;
-		synthClip.fpsDen = 1;
+		synthClip.rateNum = 24;
+		synthClip.rateDen = 1;
 		RunRowCore(test, nullptr, &synthClip, synthetic, rowName, part, parts);
 	}
 }

@@ -266,7 +266,8 @@ namespace VideoProcessorTest
 			facts->codeToEightBit = GrainSplit::CodeToEightBitOf(12);
 
 			VpSkeleton::AcquireResult good;
-			good.cause = VpSkeleton::AcquireCause::Ok;
+			good.status = VpSkeleton::AcquireStatus::Present;
+			good.cause = VpSkeleton::AcquireCause::None;
 			good.gpu.textureSet = GrainSplit::LevelGpu::P10gFactsTag();
 			good.gpu.keepAlive = facts;
 			const GrainSplit::LevelGpu::P10gFacts* got = GrainSplit::LevelGpu::FactsOf(good);
@@ -276,6 +277,7 @@ namespace VideoProcessorTest
 
 			// Negative control 1: !r.Ok() -> nullptr.
 			VpSkeleton::AcquireResult failed = good;
+			failed.status = VpSkeleton::AcquireStatus::Unavailable;
 			failed.cause = VpSkeleton::AcquireCause::FrameReleased;
 			Assert::IsNull(GrainSplit::LevelGpu::FactsOf(failed), L"negative control: !Ok returns nullptr");
 

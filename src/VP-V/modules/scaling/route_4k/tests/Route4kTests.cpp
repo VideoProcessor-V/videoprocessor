@@ -18,7 +18,7 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
-#include <VP-V/modules/scaling/shared/MeasureDomain.h>
+#include <VP-V/modules/input/source_analysis/regions/MeasureDomain.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
